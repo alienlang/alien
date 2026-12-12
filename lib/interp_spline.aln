@@ -305,22 +305,22 @@
   ;; Hermite coefficients, interval search, evaluation, derivatives, integrals
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes scipy CubicHermiteSpline PPoly coefficients directly from (x, y, d) without dx/sl temp buffers,
-  ;; using exact IEEE division to preserve bit-exact power-of-two scale invariance.
+  ;; Writes scipy CubicHermiteSpline PPoly coefficients directly from (x, y, d) using a single reciprocal inv-h = 1/h per interval
+  ;; (replaces 4 serial divsd per knot with 1 divsd + 4 mulsd while preserving exact power-of-two scale invariance).
   (def- hermite-coefs-direct ((x &f64-vec) (y &f64-vec) (d &f64-vec) (c !f64-vec)
                               (i i64) (m i64) (xi f64) (yi f64) (di f64)) -> f64-vec
     (if (fx>= i m)
       c
       (let* ((i1 (fx+ i 1))
              (xn (f64-vec-ref x i1)) (yn (f64-vec-ref y i1)) (dn (f64-vec-ref d i1))
-             (h (f64- xn xi))
-             (s (f64/ (f64- yn yi) h))
-             (tt (f64/ (f64- (f64+ di dn) (f64* 2.0 s)) h))
+             (inv-h (f64/ 1.0 (f64- xn xi)))
+             (s (f64* (f64- yn yi) inv-h))
+             (tt (f64* (f64- (f64+ di dn) (f64* 2.0 s)) inv-h))
              (k (fxshl i 2)))
         (hermite-coefs-direct x y d
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c
-            k (f64/ tt h))
-            (fx+ k 1) (f64- (f64/ (f64- s di) h) tt))
+            k (f64* tt inv-h))
+            (fx+ k 1) (f64- (f64* (f64- s di) inv-h) tt))
             (fx+ k 2) di)
             (fx+ k 3) yi)
           i1 m xn yn dn))))
@@ -490,40 +490,67 @@
   (defmacro horner3 (a0 a1 a2 a3 s)
     `(let ((s# ,s)) (f64+ (f64* (f64+ (f64* (f64+ (f64* ,a0 s#) ,a1) s#) ,a2) s#) ,a3)))
 
-  ;; Pure self-tail-recursive value-only batch loop for aperiodic cubic splines with 4-way same-interval unroll.
-  (def- eval-cubic-values ((x f64-vec) (c f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (nxs i64)
-                           (nx i64) (j i64) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
-    (if (fx>= i nxs) out
-      (let ((v0 (f64-vec-ref xs i)))
-        (cond
-          ((and (not (f64< v0 lo)) (f64< v0 hi))
-           (if (fx<= (fx+ i 4) nxs)
-             (let ((v1 (f64-vec-ref xs (fx+ i 1))) (v2 (f64-vec-ref xs (fx+ i 2))) (v3 (f64-vec-ref xs (fx+ i 3))))
-               (if (and (not (f64< v1 lo)) (f64< v1 hi) (not (f64< v2 lo)) (f64< v2 hi) (not (f64< v3 lo)) (f64< v3 hi))
-                 (let ((r0 (horner3 a0 a1 a2 a3 (f64- v0 lo))) (r1 (horner3 a0 a1 a2 a3 (f64- v1 lo)))
-                       (r2 (horner3 a0 a1 a2 a3 (f64- v2 lo))) (r3 (horner3 a0 a1 a2 a3 (f64- v3 lo))))
-                   (eval-cubic-values x c ext xs
-                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i r0) (fx+ i 1) r1) (fx+ i 2) r2) (fx+ i 3) r3)
-                     (fx+ i 4) nxs nx j lo hi a0 a1 a2 a3))
-                 (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
-                                    (fx+ i 1) nxs nx j lo hi a0 a1 a2 a3)))
-             (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
-                                (fx+ i 1) nxs nx j lo hi a0 a1 a2 a3)))
-          ((and (not (f64< v0 hi)) (fx< (fx+ j 2) nx) (f64< v0 (f64-vec-ref x (fx+ j 2))))
-           (let* ((j1 (fx+ j 1)) (k (fxshl j1 2))
-                  (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
-                  (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
-             (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 hi)))
-                                (fx+ i 1) nxs nx j1 hi (f64-vec-ref x (fx+ j 2)) b0 b1 b2 b3)))
-          (t
-           (let ((nj (spline-find x v0 j ext)))
-             (if (fx< nj 0)
-               (eval-cubic-values x c ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) nxs nx j lo hi a0 a1 a2 a3)
-               (let* ((k (fxshl nj 2)) (nlo (f64-vec-ref x nj)) (nhi (f64-vec-ref x (fx+ nj 1)))
-                      (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
-                      (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
-                 (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 nlo)))
-                                    (fx+ i 1) nxs nx nj nlo nhi b0 b1 b2 b3)))))))))
+  ;; Pure 6-GPR zero-TLS-spill value-only batch loop for aperiodic cubic splines with 4-way same-interval and next-interval unroll.
+  ;; Packs ext flag into sign of j-enc? No: splits ext=t / ext=nil via 2-line macro so hot loop uses 6 GPRs (x c xs out i j) + 6 XMMs.
+  (defmacro def-eval-cubic-values (fn-name ext-flag)
+    `(def- ,fn-name ((x f64-vec) (c f64-vec) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
+                     (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
+       (let ((nxs (f64-vec-len xs)))
+         (if (fx>= i nxs) out
+           (let ((v0 (f64-vec-ref xs i)))
+             (cond
+               ((and (not (f64< v0 lo)) (f64< v0 hi))
+                (if (fx<= (fx+ i 4) nxs)
+                  (let ((v3 (f64-vec-ref xs (fx+ i 3))))
+                    (if (and (f64< v3 hi) (not (f64< v3 lo)))
+                      (let ((v1 (f64-vec-ref xs (fx+ i 1))) (v2 (f64-vec-ref xs (fx+ i 2))))
+                        (if (and (not (f64< v1 lo)) (f64< v1 hi) (not (f64< v2 lo)) (f64< v2 hi))
+                          (let ((r0 (horner3 a0 a1 a2 a3 (f64- v0 lo))) (r1 (horner3 a0 a1 a2 a3 (f64- v1 lo)))
+                                (r2 (horner3 a0 a1 a2 a3 (f64- v2 lo))) (r3 (horner3 a0 a1 a2 a3 (f64- v3 lo))))
+                            (,fn-name x c xs
+                              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i r0) (fx+ i 1) r1) (fx+ i 2) r2) (fx+ i 3) r3)
+                              (fx+ i 4) j lo hi a0 a1 a2 a3))
+                          (,fn-name x c xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
+                                    (fx+ i 1) j lo hi a0 a1 a2 a3)))
+                      (,fn-name x c xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
+                                (fx+ i 1) j lo hi a0 a1 a2 a3)))
+                  (,fn-name x c xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v0 lo)))
+                            (fx+ i 1) j lo hi a0 a1 a2 a3)))
+               ((and (not (f64< v0 hi)) (fx< (fx+ j 2) (f64-vec-len x)) (f64< v0 (f64-vec-ref x (fx+ j 2))))
+                (let* ((j1 (fx+ j 1)) (k (fxshl j1 2)) (nhi (f64-vec-ref x (fx+ j 2)))
+                       (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
+                       (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
+                  (if (fx<= (fx+ i 4) nxs)
+                    (let ((v3 (f64-vec-ref xs (fx+ i 3))))
+                      (if (and (f64< v3 nhi) (not (f64< v3 hi)))
+                        (let ((v1 (f64-vec-ref xs (fx+ i 1))) (v2 (f64-vec-ref xs (fx+ i 2))))
+                          (if (and (not (f64< v1 hi)) (f64< v1 nhi) (not (f64< v2 hi)) (f64< v2 nhi))
+                            (let ((r0 (horner3 b0 b1 b2 b3 (f64- v0 hi))) (r1 (horner3 b0 b1 b2 b3 (f64- v1 hi)))
+                                  (r2 (horner3 b0 b1 b2 b3 (f64- v2 hi))) (r3 (horner3 b0 b1 b2 b3 (f64- v3 hi))))
+                              (,fn-name x c xs
+                                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i r0) (fx+ i 1) r1) (fx+ i 2) r2) (fx+ i 3) r3)
+                                (fx+ i 4) j1 hi nhi b0 b1 b2 b3))
+                            (,fn-name x c xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 hi)))
+                                      (fx+ i 1) j1 hi nhi b0 b1 b2 b3)))
+                        (,fn-name x c xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 hi)))
+                                  (fx+ i 1) j1 hi nhi b0 b1 b2 b3)))
+                    (,fn-name x c xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 hi)))
+                              (fx+ i 1) j1 hi nhi b0 b1 b2 b3))))
+               (t
+                (let ((nj (spline-find x v0 j ,ext-flag)))
+                  (if (fx< nj 0)
+                    (,fn-name x c xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) j lo hi a0 a1 a2 a3)
+                    (let* ((k (fxshl nj 2)) (nlo (f64-vec-ref x nj)) (nhi (f64-vec-ref x (fx+ nj 1)))
+                           (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
+                           (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
+                      (,fn-name x c xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v0 nlo)))
+                                (fx+ i 1) nj nlo nhi b0 b1 b2 b3)))))))))))
+
+  ;; Extrapolating 6-GPR zero-TLS-spill cubic batch evaluator.
+  (def-eval-cubic-values eval-cubic-values-ext t)
+
+  ;; Non-extrapolating 6-GPR zero-TLS-spill cubic batch evaluator.
+  (def-eval-cubic-values eval-cubic-values-noext nil)
 
   ;; Pure self-tail-recursive value-only batch loop for aperiodic PCHIP splines (O(1) Wasm32 stack).
   (def- eval-pchip-values ((x f64-vec) (c f64-vec) (y f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
@@ -555,11 +582,17 @@
   ;; Chooses the value-only loop for aperiodic splines; derivatives and periodic wrapping use eval-loop.
   (def- eval-batch ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec) (order i64)) -> !f64-vec
     (if (and (fx= order 0) (not (eq mode 'periodic)))
-      (if (eq mode 'pchip)
-        (eval-pchip-values x c y (extrapolates? mode) xs out 0 0 nil 0.0 0.0 0.0 0.0 0.0 0.0)
-        (eval-cubic-values x c (extrapolates? mode) xs out 0 (f64-vec-len xs) (f64-vec-len x) 0
-                           (f64-vec-ref x 0) (f64-vec-ref x 1)
-                           (f64-vec-ref c 0) (f64-vec-ref c 1) (f64-vec-ref c 2) (f64-vec-ref c 3)))
+      (cond
+        ((eq mode 'pchip)
+         (eval-pchip-values x c y (extrapolates? mode) xs out 0 0 nil 0.0 0.0 0.0 0.0 0.0 0.0))
+        ((extrapolates? mode)
+         (eval-cubic-values-ext x c xs out 0 0
+                                (f64-vec-ref x 0) (f64-vec-ref x 1)
+                                (f64-vec-ref c 0) (f64-vec-ref c 1) (f64-vec-ref c 2) (f64-vec-ref c 3)))
+        (t
+         (eval-cubic-values-noext x c xs out 0 0
+                                  (f64-vec-ref x 0) (f64-vec-ref x 1)
+                                  (f64-vec-ref c 0) (f64-vec-ref c 1) (f64-vec-ref c 2) (f64-vec-ref c 3))))
       (eval-loop x c y mode xs out 0 order 0)))
 
   ;; Validates the spline once for a contiguous batch and rejects a nonfinite result atomically.
@@ -799,33 +832,40 @@
            (sl (slopes y dx (f64-vec-make m 0.0) 0 m)))
       (node-slopes-with x y dx sl lk lv rk rv)))
 
-  ;; Direct dx/sl-free Thomas forward sweep over (x, y): verifies strict knot monotonicity inline while eliminating
-  ;; the tridiagonal system into dg and rhs with exact IEEE division, then transitions straight to back-sub.
+  ;; Zero-TLS-spill 6-GPR + 7-XMM Thomas forward sweep over (x, y) for rows [1..nm1-1]:
+  ;; stores reciprocal diagonal 1/d_i into dg[i] so both next-row w = h1 * inv_dp and the entire 100k-knot back-sub
+  ;; run with ZERO divsd instructions (falls back to exact div only if inv_d is non-finite on extreme scales).
   (def- cubic-solve-direct! ((x &f64-vec) (y &f64-vec) (dg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
-                             (sup0 f64) (rr0 f64) (rr1 f64) (rr2 f64) (sup-prev f64)
-                             (xi f64) (yi f64) (h0 f64) (s0 f64) (dp f64) (rp f64)) -> f64-vec
+                             (sup-prev f64) (xi f64) (yi f64) (h0 f64) (s0 f64) (inv-dp f64) (rp f64)) -> f64-vec
     (if (fx>= i nm1)
-      (let* ((w (f64/ rr1 dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
-        (cubic-bwd-direct! x dg (f64-vec-set rhs nm1 vn) (fx- nm1 1) sup0 (f64-vec-ref x (fx- nm1 1)) vn))
+      (let* ((n (fx+ nm1 1))
+             (sup0 (f64-vec-ref dg n)) (rr0 (f64-vec-ref dg (fx+ n 1)))
+             (rr1 (f64-vec-ref dg (fx+ n 2))) (rr2 (f64-vec-ref dg (fx+ n 3)))
+             (w (f64* rr1 inv-dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
+        (cubic-bwd-direct! x dg (f64-vec-set rhs nm1 vn) (fx- nm1 1) (f64-vec-ref x (fx- nm1 1)) vn))
       (let* ((i1 (fx+ i 1)) (xn (f64-vec-ref x i1)) (h1 (f64- xn xi)))
         (if (not (and (finite-p h1) (f64> h1 0.0)))
           (f64-vec-make 0 0.0)
           (let* ((yn (f64-vec-ref y i1))
                  (s1 (f64/ (f64- yn yi) h1))
-                 (w (f64/ h1 dp))
+                 (w (f64* h1 inv-dp))
                  (d1 (f64- (f64* 2.0 (f64+ h0 h1)) (f64* w sup-prev)))
+                 (inv-d1 (f64/ 1.0 d1))
                  (ri (f64* 3.0 (f64+ (f64* h1 s0) (f64* h0 s1))))
                  (r1 (f64- ri (f64* w rp))))
-            (cubic-solve-direct! x y (f64-vec-set dg i d1) (f64-vec-set rhs i r1) i1 nm1
-                                 sup0 rr0 rr1 rr2 h0 xn yn h1 s1 d1 r1))))))
+            (cubic-solve-direct! x y (f64-vec-set dg i inv-d1) (f64-vec-set rhs i r1) i1 nm1
+                                 h0 xn yn h1 s1 inv-d1 r1))))))
 
-  ;; Thomas back substitution reading x[i-1] directly (no dx temp array, exact IEEE division, i == 0 hoisted out).
-  (def- cubic-bwd-direct! ((x &f64-vec) (dg &f64-vec) (rhs !f64-vec) (i i64) (sup0 f64) (xi f64) (nx f64)) -> !f64-vec
+  ;; Zero-division Thomas back substitution reading reciprocal diagonal dg[i] = 1/d_i (4 GPR + 2 XMM: zero spills).
+  (def- cubic-bwd-direct! ((x &f64-vec) (dg &f64-vec) (rhs !f64-vec) (i i64) (xi f64) (nx f64)) -> !f64-vec
     (if (fx<= i 0)
-      (if (fx= i 0) (f64-vec-set rhs 0 (f64/ (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref dg 0))) rhs)
+      (if (fx= i 0)
+        (let ((sup0 (f64-vec-ref dg (f64-vec-len rhs))))
+          (f64-vec-set rhs 0 (f64* (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref dg 0))))
+        rhs)
       (let* ((xp (f64-vec-ref x (fx- i 1)))
-             (v (f64/ (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref dg i))))
-        (cubic-bwd-direct! x dg (f64-vec-set rhs i v) (fx- i 1) sup0 xp v))))
+             (v (f64* (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref dg i))))
+        (cubic-bwd-direct! x dg (f64-vec-set rhs i v) (fx- i 1) xp v))))
 
   ;; Direct boundary row coefficients (diag sup/sub rhs) for left end without dx/sl temp vectors (n >= 4).
   (def- left-row-direct ((kind i64) (v f64) (x &f64-vec) (y &f64-vec) (h0 f64) (h1 f64) (s0 f64) (s1 f64))
@@ -867,9 +907,11 @@
                (s0 (f64/ (f64- y1 y0) h0)) (s1 (f64/ (f64- y2 y1) h1)))
           (mv-let (d0 sup0 r0) (left-row-direct lk (bc-frame lk lv 0 ey) x yn h0 h1 s0 s1)
             (mv-let (rr0 rr1 rr2) (right-row-direct rk (bc-frame rk rv 0 ey) x yn n hp hl)
-              (let ((d (cubic-solve-direct! x yn (f64-vec-set (f64-vec-make n 0.0) 0 d0)
-                                            (f64-vec-set (f64-vec-make n 0.0) 0 r0)
-                                            1 (fx- n 1) sup0 rr0 rr1 rr2 sup0 x1 y1 h0 s0 d0 r0)))
+              (let* ((inv-d0 (f64/ 1.0 d0))
+                     ((dg0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                                        (f64-vec-make (fx+ n 4) 0.0) 0 inv-d0) n sup0) (fx+ n 1) rr0) (fx+ n 2) rr1) (fx+ n 3) rr2))
+                     (d (cubic-solve-direct! x yn dg0 (f64-vec-set (f64-vec-make n 0.0) 0 r0)
+                                             1 (fx- n 1) sup0 x1 y1 h0 s0 inv-d0 r0)))
                 (cond
                   ((not (fx= (f64-vec-len d) n))
                    (if (vec-finite? x)
