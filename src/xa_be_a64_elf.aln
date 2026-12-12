@@ -800,6 +800,8 @@
                   (cons (list 'cmp-i dst span2) (cdr tail-out))
                   tail-lout l-before-o2)))
              (t nil))))
+        ((or (eq op 'neg-r) (eq op 'mvn-r) (eq op 'add-i) (eq op 'movz) (eq op 'movn))
+         (xa-be-a64-peep-fold-csel-fuse3 ins out lout))
         (t nil)))))
 
 ;; Compute the distance (`0..4`) to the first `(mov-rr ...)` in `out` before any barrier, or `5` when none exists.
@@ -868,7 +870,8 @@
                   (xa-be-a64-peep-bwd-blk-fast rem nlive nout (cons laft tlout)
                     (xa-be-a64-peep-mov-dist nout 0) bcfg))
                 (let ((f3 (if (case op
-                                ((add-r add-r-lsl mul ubfm sbfm ldr-b ldur-b ldr-rb ldr-h ldur-h ldr-rh ldr-w ldur-w ldr-rw) t)
+                                ((add-r add-r-lsl mul ubfm sbfm ldr-b ldur-b ldr-rb ldr-h ldur-h ldr-rh ldr-w ldur-w ldr-rw
+                                  neg-r mvn-r add-i movz movn) t)
                                 (else nil))
                             (xa-be-a64-peep-bwd-fuse3 ins out lout flag-m ft-fdead)
                             nil)))
