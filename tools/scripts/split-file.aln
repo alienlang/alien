@@ -880,7 +880,33 @@
         (check-outputs-loop base-dir (cdr outputs) diffs-rev)
         (check-outputs-loop base-dir (cdr outputs) (cons rel diffs-rev))))))
 
-;; Atomically writes all planned output files, refusing symlinks and preserving 0755 on existing executable destinations.
+;; Walk every path component of `rel` under `base-dir` (or every component of an absolute `rel`), returning the first symlinked prefix or nil.
+(def- output-symlink-hit-loop ((base str) (parts (list str)) (cur str)) -> (? str) (!fs-ro !try)
+  (if (null parts)
+    nil
+    (let* ((seg (car parts))
+           (nxt (cond ((equal seg "") cur)
+                      ((equal cur "") seg)
+                      (t (sh/path-join cur seg)))))
+      (cond
+        ((or (equal seg "") (equal seg ".") (equal seg ".."))
+         (output-symlink-hit-loop base (cdr parts) nxt))
+        ((sh/symlink-p nxt) nxt)
+        (t (output-symlink-hit-loop base (cdr parts) nxt))))))
+
+;; Return the first symlinked ancestor or leaf component of an output path relative to `base-dir`, or nil.
+(def- output-symlink-hit ((base-dir str) (rel str)) -> (? str) (!fs-ro !try)
+  (let* ((abs-p (if (or (equal base-dir ".") (s/starts-with rel "/")) rel (sh/path-join base-dir rel)))
+         (init
+           (cond
+             ((s/starts-with rel "/") "/")
+             ((equal base-dir ".") "")
+             (t base-dir)))
+         (parts (s/split-char rel "/")))
+    (or (output-symlink-hit-loop base-dir parts init)
+        (if (sh/symlink-p abs-p) abs-p nil))))
+
+;; Atomically writes all planned output files, refusing symlinks (leaf or ancestor) and preserving 0755 on existing executable destinations.
 (def- write-outputs-loop ((base-dir str) outputs cnt) (!fs !fs-ro !try)
   (if (null outputs)
     (cons 'ok cnt)
@@ -888,18 +914,24 @@
            (rel (at o 0))
            (txt (at o 1))
            (abs-p (if (equal base-dir ".") rel (sh/path-join base-dir rel)))
-           (mode (let ((er (xa-try (lambda () (sh/exec-p abs-p)))))
-                   (if (and (eq (at er 0) 'ok) (at er 1)) 493 nil))))
+           (shit0 (output-symlink-hit base-dir rel))
+           (mode (if (not (null shit0))
+                   nil
+                   (let ((er (xa-try (lambda () (sh/exec-p abs-p)))))
+                     (if (and (eq (at er 0) 'ok) (at er 1)) 493 nil)))))
       (cond
-        ((sh/symlink-p abs-p)
-         (cons 'err (cat "refusing to overwrite symlink: " abs-p)))
+        ((not (null shit0))
+         (cons 'err (cat "refusing to write through symlink: " shit0)))
         ((not (ensure-parent-dir abs-p))
          (cons 'err (cat "failed to create parent directory for " abs-p)))
-        ((sh/symlink-p abs-p)
-         (cons 'err (cat "refusing to overwrite symlink: " abs-p)))
-        ((not (sh/write-atomic abs-p txt mode))
-         (cons 'err (cat "failed to write output file: " abs-p)))
-        (t (write-outputs-loop base-dir (cdr outputs) (fx+ cnt 1)))))))
+        (t
+         (let ((shit1 (output-symlink-hit base-dir rel)))
+           (cond
+             ((not (null shit1))
+              (cons 'err (cat "refusing to write through symlink: " shit1)))
+             ((not (sh/write-atomic abs-p txt mode))
+              (cons 'err (cat "failed to write output file: " abs-p)))
+             (t (write-outputs-loop base-dir (cdr outputs) (fx+ cnt 1))))))))))
 
 ;; Executes the split pipeline for the given CLI options, returning process exit code.
 (def- run-split ((base-dir str) (manifest-path str) ratchet-path move-map-out
@@ -1302,10 +1334,32 @@
           (read-split-source "." "src/hd.aln" nil "--output=/tmp/pwn")
           "invalid --source-rev")))))
 
+;; Regression: a symlinked ancestor directory inside the workspace cannot escape the workspace during writes.
+(def- self-test-symlink-ancestor () -> (? str) (!io !fs !exec !try)
+  (let ((d (sh/mktemp-dir "alien-split-sym")))
+    (if (null d)
+      "symlink-ancestor: mktemp failed"
+      (let* ((ws (sh/path-join d "ws"))
+             (out (sh/path-join d "outside"))
+             (_m1 (sh/mkdir-p (sh/path-join ws "src")))
+             (_m2 (sh/mkdir-p out))
+             (_ln (sys-exec (list "/bin/ln" "-s" out (sh/path-join ws "evil")) ""))
+             (_w1 (write-file (sh/path-join ws "src/a.aln") "(def f () 1)\n(def g () 2)\n"))
+             (_w2 (write-file (sh/path-join ws "m.sexp")
+                    "(split-manifest (source \"src/a.aln\") (rules (assign (top \"g\") \"evil/pwn.aln\")))\n"))
+             (rc (run-split ws (sh/path-join ws "m.sexp") nil nil nil nil nil nil))
+             (leaked (sh/exists-p (sh/path-join out "pwn.aln"))))
+        (sh/rm-rf d)
+        (cond
+          ((fx= rc 0) "symlink-ancestor: write through symlinked dir succeeded")
+          (leaked "symlink-ancestor: file written outside workspace")
+          (t nil))))))
+
 ;; Runs every self-test case and prints one PASS or FAIL line, returning the process exit code.
 (def- run-self-test () -> i64 (!io !fs !exec !try)
   (let ((err (first-err (list (self-test-roundtrip) (self-test-fuzz 0) (self-test-reader) (self-test-impl-scope)
-                              (self-test-same-line) (self-test-nesting) (self-test-paths)))))
+                              (self-test-same-line) (self-test-nesting) (self-test-paths)
+                              (self-test-symlink-ancestor)))))
     (if (null err)
       (progn
         (print (cat "[PASS] split-file.aln --self-test passed (lossless round-trip, ranges, --source-file, perms, "
@@ -1336,6 +1390,10 @@
       (let ((opts (cdr parsed)))
         (cond
           ((get opts "help") (print usage) 0)
+          ((not (null (get opts "_pos")))
+           (print-err (cat "ERROR: unexpected positional argument: " (car (get opts "_pos"))))
+           (print-err usage)
+           2)
           ((get opts "self-test") (run-self-test))
           ((null (get opts "manifest"))
            (print-err "ERROR: --manifest <file> is required (or pass --self-test)")
