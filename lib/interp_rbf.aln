@@ -230,34 +230,109 @@
         (swap-row (f64-vec-set (f64-vec-set a i q) j p) (fx+ i 1) (fx+ j 1) end))))
 
   ;; Contiguous inner update of one active matrix row and its right-hand side against a private copy of
-  ;; the pivot row segment. One store per step lets the loop vectorizer pair adjacent lanes: the pivot copy
-  ;; never aliases the slab, and each lane reads only the element it writes.
+  ;; the pivot row segment. One store per step lets the loop vectorizer emit 256-bit AVX2+FMA3 lanes.
   (def- eliminate-row ((a !f64-vec) (piv &f64-vec) (base i64) (j i64) (cnt i64) (f f64)) -> !f64-vec
     (if (fx>= j cnt) a
       (let ((k (fx+ base j)))
         (eliminate-row (f64-vec-set a k (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j)))) piv base (fx+ j 1) cnt f))))
 
-  ;; Eliminates rows below one pivot, storing only the upper factor and transformed RHS.
+  ;; Fused 4-pivot-row update of one trailing row against four disjoint pivot copies, cutting slab traffic 4x
+  ;; in exact left-to-right subtraction order while staying within the 256-bit AVX2 SLP register budget.
+  (def- eliminate-row4 ((a !f64-vec) (p0 &f64-vec) (p1 &f64-vec) (p2 &f64-vec) (p3 &f64-vec)
+                        (base i64) (j i64) (cnt i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> !f64-vec
+    (if (fx>= j cnt) a
+      (let* ((k (fx+ base j))
+             (v0 (f64- (f64-vec-ref a k) (f64* f0 (f64-vec-ref p0 j))))
+             (v1 (f64- v0 (f64* f1 (f64-vec-ref p1 j))))
+             (v2 (f64- v1 (f64* f2 (f64-vec-ref p2 j))))
+             (v3 (f64- v2 (f64* f3 (f64-vec-ref p3 j)))))
+        (eliminate-row4 (f64-vec-set a k v3) p0 p1 p2 p3 base (fx+ j 1) cnt f0 f1 f2 f3))))
+
+  ;; Eliminates rows below one pivot across columns [j+1, col-end), storing only the upper factor and RHS.
   (def- eliminate ((a !f64-vec) (piv &f64-vec) (j i64) (i i64) (m i64) (w i64) (cnt i64) (v f64)) -> !f64-vec
     (if (fx= i m) a
       (let* ((base (fx* i w)) (f (f64/ (f64-vec-ref a (fx+ base j)) v)))
         (eliminate (if (f64= f 0.0) a (eliminate-row a piv (fx+ base (fx+ j 1)) 0 cnt f))
                    piv j (fx+ i 1) m w cnt v))))
 
+  ;; Eliminates rows [i, m) inside a narrow 4-column panel [j+1, panel-end), storing multipliers in column j.
+  (def- eliminate-panel ((a !f64-vec) (piv &f64-vec) (j i64) (i i64) (m i64) (w i64) (cnt i64) (v f64)) -> !f64-vec
+    (if (fx= i m) a
+      (let* ((base (fx* i w)) (f (f64/ (f64-vec-ref a (fx+ base j)) v))
+             ((a1 !f64-vec) (f64-vec-set a (fx+ base j) f)))
+        (eliminate-panel (if (f64= f 0.0) a1 (eliminate-row a1 piv (fx+ base (fx+ j 1)) 0 cnt f))
+                         piv j (fx+ i 1) m w cnt v))))
+
+  ;; Applies a factored 4-column panel to trailing rows [i, m) in one fused pass per row.
+  (def- eliminate-trail4 ((a !f64-vec) (p0 &f64-vec) (p1 &f64-vec) (p2 &f64-vec) (p3 &f64-vec)
+                          (j0 i64) (i i64) (m i64) (w i64) (cnt i64)) -> !f64-vec
+    (if (fx= i m) a
+      (let* ((base (fx* i w))
+             (f0 (f64-vec-ref a (fx+ base j0))) (f1 (f64-vec-ref a (fx+ base (fx+ j0 1))))
+             (f2 (f64-vec-ref a (fx+ base (fx+ j0 2)))) (f3 (f64-vec-ref a (fx+ base (fx+ j0 3))))
+             (off (fx+ base (fx+ j0 4))))
+        (eliminate-trail4 (eliminate-row4 a p0 p1 p2 p3 off 0 cnt f0 f1 f2 f3)
+                          p0 p1 p2 p3 j0 (fx+ i 1) m w cnt))))
+
   ;; Copies the active pivot row segment, which no later update of this column reads back from the slab.
   (def- pivot-copy ((a &f64-vec) (src i64) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
     (if (fx= j cnt) out (pivot-copy a src (fx+ j 1) cnt (f64-vec-set out j (f64-vec-ref a (fx+ src j))))))
 
-  ;; Row-pivoted LU handles the indefinite augmented system, unlike Cholesky of its kernel block.
-  ;; One m + 1 lane scratch row holds each pivot segment in turn.
-  (def- factor ((a !f64-vec) (piv !f64-vec) (j i64) (m i64) (w i64)) -> f64-vec
-    (if (fx= j m) a
-      (let* ((row (pivot a j w j m -1 0.0)) (b (fx* j w)))
-        (if (fx< row 0) (f64-vec-make 0 0.0)
-          (let* ((k (fx+ b j)) ((u !f64-vec) (if (fx= row j) a (swap-row a k (fx+ (fx* row w) j) (fx+ b w))))
-                 (v (f64-vec-ref u k)) (cnt (fx- (fx- w j) 1))
-                 ((seg !f64-vec) (pivot-copy u (fx+ k 1) 0 cnt piv)))
-            (factor (eliminate u seg j (fx+ j 1) m w cnt v) seg (fx+ j 1) m w))))))
+  ;; Factors one column inside the 4-column panel [j0, j0+4): swaps full active rows [j0, w) so earlier
+  ;; panel multipliers follow the swapped rows, then eliminates columns [j+1, j0+4).
+  (def- factor-panel-step ((a !f64-vec) (piv &f64-vec) (j0 i64) (j i64) (m i64) (w i64)) -> !f64-vec
+    (let* ((row (pivot a j w j m -1 0.0)) (b (fx* j w)))
+      (if (fx< row 0) (f64-vec-make 0 0.0)
+        (let* (((u !f64-vec) (if (fx= row j) a
+                               (swap-row a (fx+ b j0) (fx+ (fx* row w) j0) (fx+ b w))))
+               (k (fx+ b j)) (v (f64-vec-ref u k)) (pcnt (fx- (fx+ j0 4) (fx+ j 1))))
+          (if (fx= pcnt 0)
+            (eliminate-panel u piv j (fx+ j 1) m w 0 v)
+            (let ((seg (pivot-copy u (fx+ k 1) 0 pcnt (f64-vec-make pcnt 0.0))))
+              (eliminate-panel u seg j (fx+ j 1) m w pcnt v)))))))
+
+  ;; Updates rows [j0+1, j0+4) inside the trailing columns [j0+4, w) using earlier panel rows and fills p1..p3.
+  (def- factor-block4 ((a !f64-vec) (p0 !f64-vec) (p1 !f64-vec) (p2 !f64-vec) (p3 !f64-vec)
+                       (j0 i64) (m i64) (w i64)) -> f64-vec
+    (let (((a0 !f64-vec) (factor-panel-step a p0 j0 j0 m w)))
+      (if (fx= (f64-vec-len a0) 0) a0
+        (let (((a1 !f64-vec) (factor-panel-step a0 p0 j0 (fx+ j0 1) m w)))
+          (if (fx= (f64-vec-len a1) 0) a1
+            (let (((a2 !f64-vec) (factor-panel-step a1 p0 j0 (fx+ j0 2) m w)))
+              (if (fx= (f64-vec-len a2) 0) a2
+                (let (((a3 !f64-vec) (factor-panel-step a2 p0 j0 (fx+ j0 3) m w)))
+                  (if (fx= (f64-vec-len a3) 0) a3
+                    (let* ((j4 (fx+ j0 4)) (cnt (fx- w j4))
+                           ((q0 !f64-vec) (pivot-copy a3 (fx+ (fx* j0 w) j4) 0 cnt p0))
+                           (b1 (fx* (fx+ j0 1) w)) (f10 (f64-vec-ref a3 (fx+ b1 j0)))
+                           ((u1 !f64-vec) (if (f64= f10 0.0) a3 (eliminate-row a3 q0 (fx+ b1 j4) 0 cnt f10)))
+                           ((q1 !f64-vec) (pivot-copy u1 (fx+ b1 j4) 0 cnt p1))
+                           (b2 (fx* (fx+ j0 2) w))
+                           (f20 (f64-vec-ref u1 (fx+ b2 j0))) (f21 (f64-vec-ref u1 (fx+ b2 (fx+ j0 1))))
+                           ((u2a !f64-vec) (if (f64= f20 0.0) u1 (eliminate-row u1 q0 (fx+ b2 j4) 0 cnt f20)))
+                           ((u2 !f64-vec) (if (f64= f21 0.0) u2a (eliminate-row u2a q1 (fx+ b2 j4) 0 cnt f21)))
+                           ((q2 !f64-vec) (pivot-copy u2 (fx+ b2 j4) 0 cnt p2))
+                           (b3 (fx* (fx+ j0 3) w))
+                           (f30 (f64-vec-ref u2 (fx+ b3 j0))) (f31 (f64-vec-ref u2 (fx+ b3 (fx+ j0 1))))
+                           (f32 (f64-vec-ref u2 (fx+ b3 (fx+ j0 2))))
+                           ((u3a !f64-vec) (if (f64= f30 0.0) u2 (eliminate-row u2 q0 (fx+ b3 j4) 0 cnt f30)))
+                           ((u3b !f64-vec) (if (f64= f31 0.0) u3a (eliminate-row u3a q1 (fx+ b3 j4) 0 cnt f31)))
+                           ((u3 !f64-vec) (if (f64= f32 0.0) u3b (eliminate-row u3b q2 (fx+ b3 j4) 0 cnt f32)))
+                           ((q3 !f64-vec) (pivot-copy u3 (fx+ b3 j4) 0 cnt p3)))
+                      (factor (eliminate-trail4 u3 q0 q1 q2 q3 j0 j4 m w cnt) q0 q1 q2 q3 j4 m w)))))))))))
+
+  ;; Row-pivoted blocked LU (bs = 4) handles the indefinite augmented system with exact partial pivoting.
+  (def- factor ((a !f64-vec) (p0 !f64-vec) (p1 !f64-vec) (p2 !f64-vec) (p3 !f64-vec)
+                (j i64) (m i64) (w i64)) -> f64-vec
+    (cond
+      ((fx= j m) a)
+      ((fx<= (fx+ j 4) m) (factor-block4 a p0 p1 p2 p3 j m w))
+      (t (let* ((row (pivot a j w j m -1 0.0)) (b (fx* j w)))
+           (if (fx< row 0) (f64-vec-make 0 0.0)
+             (let* ((k (fx+ b j)) ((u !f64-vec) (if (fx= row j) a (swap-row a k (fx+ (fx* row w) j) (fx+ b w))))
+                    (v (f64-vec-ref u k)) (cnt (fx- (fx- w j) 1))
+                    ((seg !f64-vec) (pivot-copy u (fx+ k 1) 0 cnt p0)))
+               (factor (eliminate u seg j (fx+ j 1) m w cnt v) seg p1 p2 p3 (fx+ j 1) m w)))))))
 
   ;; Reduces the solved part of one upper-triangular equation in a fixed order.
   (def- back-dot ((u f64-vec) (x &f64-vec) (base i64) (j i64) (m i64) (v f64)) -> f64
@@ -301,7 +376,8 @@
            (scale (if (f64= mx 0.0) 1.0 mx))
            ((balanced !f64-vec) (if (f64= scale 1.0) a (scale-radial a 0 n w scale)))
            ((eqs !f64-vec) (equilibrate balanced 0 m w))
-           (u (if (fx= (f64-vec-len eqs) 0) eqs (factor eqs (f64-vec-make w 0.0) 0 m w)))
+           (u (if (fx= (f64-vec-len eqs) 0) eqs
+                (factor eqs (f64-vec-make w 0.0) (f64-vec-make w 0.0) (f64-vec-make w 0.0) (f64-vec-make w 0.0) 0 m w)))
            ((c !f64-vec) (if (fx= (f64-vec-len u) 0) (f64-vec-make 0 0.0)
                            (backsolve u (f64-vec-make m 0.0) (fx- m 1) m)))
            (weights (if (or (fx= (f64-vec-len c) 0) (f64= scale 1.0)) c (scale-row c 0 n scale))))
@@ -454,69 +530,70 @@
              (w (f64* (f64- (f64-vec-ref cz i) qz) eps)) (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
         (cubic3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64* dd (f64sqrt dd)))))))
 
-  ;; Adds the weighted kernel lanes in center order, the summation order of cubic3.
-  (def- weighted-sum ((kv &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
-    (if (fx>= i n) sum (weighted-sum kv c (fx+ i 1) n (f64+ sum (f64* (f64-vec-ref kv i) (f64-vec-ref c i))))))
+  ;; Copies the first n radial weights into an n-lane vector so batch evaluation can use AVX2 f64-vec-dot.
+  (def- copy-rad-weights ((c f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (copy-rad-weights c (fx+ i 1) n (f64-vec-set out i (f64-vec-ref c i)))))
 
-  ;; Adds two queries' weighted cubic lanes as two independent chains, each in cubic3's center order, and leaves
-  ;; the radial sums in out[a] and out[a + 1]; the second chain hides the latency of the first.
-  (def- weighted-sum2 ((ka &f64-vec) (kb &f64-vec) (c f64-vec) (i i64) (n i64) (sa f64) (sb f64) (a i64)
-                       (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) (f64-vec-set (f64-vec-set out a sa) (fx+ a 1) sb)
-      (let ((ci (f64-vec-ref c i)))
-        (weighted-sum2 ka kb c (fx+ i 1) n (f64+ sa (f64* (f64-vec-ref ka i) ci)) (f64+ sb (f64* (f64-vec-ref kb i) ci))
-                       a out))))
+  ;; True when a 3D model has the canonical 4-term affine polynomial basis [1, z, y, x].
+  (def- std-deg1-3d? ((p u8-vec) (deg int) (n i64) (clen i64)) -> bool
+    (and (equal deg 1) (fx= clen (fx+ n 4)) (fx= (u8-vec-len p) 12)
+         (fx= (u8-vec-ref p 0) 0) (fx= (u8-vec-ref p 1) 0) (fx= (u8-vec-ref p 2) 0)
+         (fx= (u8-vec-ref p 3) 0) (fx= (u8-vec-ref p 4) 0) (fx= (u8-vec-ref p 5) 1)
+         (fx= (u8-vec-ref p 6) 0) (fx= (u8-vec-ref p 7) 1) (fx= (u8-vec-ref p 8) 0)
+         (fx= (u8-vec-ref p 9) 1) (fx= (u8-vec-ref p 10) 0) (fx= (u8-vec-ref p 11) 0)))
 
-  ;; Adds the weighted thin-plate kernels of finite squared distances in center order, exactly as tps3 does.
-  (def- tps-sum ((dd &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
-    (if (fx>= i n) sum
-      (let ((v (f64-vec-ref dd i)))
-        (tps-sum dd c (fx+ i 1) n
-          (f64+ sum (f64* (if (f64= v 0.0) 0.0 (f64* (f64* 0.5 v) (math/log v))) (f64-vec-ref c i)))))))
+  ;; Adds the canonical 3D affine polynomial tail [1, z, y, x] directly in registers (bit-identical to polynomial-dot).
+  (def- poly3-deg1 ((qx f64) (qy f64) (qz f64) (fr f64-vec) (c f64-vec) (n i64) (sum f64)) -> f64
+    (let* ((s0 (f64+ sum (f64* 1.0 (f64-vec-ref c n))))
+           (s1 (f64+ s0 (f64* (f64/ (f64- qz (f64-vec-ref fr 2)) (f64-vec-ref fr 5)) (f64-vec-ref c (fx+ n 1)))))
+           (s2 (f64+ s1 (f64* (f64/ (f64- qy (f64-vec-ref fr 1)) (f64-vec-ref fr 4)) (f64-vec-ref c (fx+ n 2))))))
+      (f64+ s2 (f64* (f64/ (f64- qx (f64-vec-ref fr 0)) (f64-vec-ref fr 3)) (f64-vec-ref c (fx+ n 3))))))
 
   ;; Evaluates one 3D query row i in place inside rows3 (pure self-tail macro, zero bind, O(1) Wasm32 stack).
-  (defmacro rows3-one-m (g q k n cx cy cz i count ws ws2 out)
+  (defmacro rows3-one-m (g q k n cx cy cz deg1 i count ws ws2 out)
     `(let ((off# (fx* ,i 3)))
        (if (not (finite-row? ,q off# (fx+ off# 3)))
-         (rows3 ,g ,q ,k ,n ,cx ,cy ,cz (fx+ ,i 1) ,count ,ws ,ws2 (f64-vec-set ,out ,i (f64/ 0.0 0.0)))
+         (rows3 ,g ,q ,k ,n ,cx ,cy ,cz ,deg1 (fx+ ,i 1) ,count ,ws ,ws2 (f64-vec-set ,out ,i (f64/ 0.0 0.0)))
          (let* ((qx# (f64-vec-ref ,q off#)) (qy# (f64-vec-ref ,q (fx+ off# 1))) (qz# (f64-vec-ref ,q (fx+ off# 2)))
                 (eps# (interprbf-eps ,g)) (c# (interprbf-weights ,g))
                 ((w# !f64-vec) (if (fx= ,k 3) (cubic3-cols ,cx ,cy ,cz qx# qy# qz# eps# 0 ,n ,ws)
                                  (dd3-cols ,cx ,cy ,cz qx# qy# qz# eps# 0 ,n ,ws)))
                 (sum# (cond ((not (finite-vec? w#)) (radial-sum (interprbf-centers ,g) ,q off# c# 3 ,k eps# ,n))
                             ((fx= ,k 3) (weighted-sum w# c# 0 ,n 0.0))
-                            (t (tps-sum w# c# 0 ,n 0.0)))))
-           (rows3 ,g ,q ,k ,n ,cx ,cy ,cz (fx+ ,i 1) ,count w# ,ws2
-             (f64-vec-set ,out ,i (polynomial-dot ,q off# (interprbf-frame ,g) (interprbf-powers ,g) c# 3 0 ,n sum#)))))))
+                            (t (tps-sum w# c# 0 ,n 0.0))))
+                (val# (if ,deg1 (poly3-deg1 qx# qy# qz# (interprbf-frame ,g) c# ,n sum#)
+                        (polynomial-dot ,q off# (interprbf-frame ,g) (interprbf-powers ,g) c# 3 0 ,n sum#))))
+           (rows3 ,g ,q ,k ,n ,cx ,cy ,cz ,deg1 (fx+ ,i 1) ,count w# ,ws2 (f64-vec-set ,out ,i val#))))))
 
-  ;; Batch rows for 3D thin-plate (k = 2) and cubic (k = 3) kernels (pure self-tail, O(1) Wasm32 stack).
+  ;; Batch rows for 3D thin-plate (k = 2) and cubic (k = 3) kernels (bit-identical to interp-rbf-at, O(1) Wasm32 stack).
   (def- rows3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
-               (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+               (deg1 bool) (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
     (cond
       ((fx= i count) out)
       ((and (fx= k 3) (fx< (fx+ i 1) count) (finite-row? q (fx* i 3) (fx* (fx+ i 2) 3)))
        (let* ((oa (fx* i 3)) (ob (fx+ oa 3)) (eps (interprbf-eps g)) (c (interprbf-weights g))
-              ((wa !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q oa) (f64-vec-ref q (fx+ oa 1)) (f64-vec-ref q (fx+ oa 2))
-                               eps 0 n ws))
-              ((wb !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q ob) (f64-vec-ref q (fx+ ob 1)) (f64-vec-ref q (fx+ ob 2))
-                               eps 0 n ws2)))
+              (qxa (f64-vec-ref q oa)) (qya (f64-vec-ref q (fx+ oa 1))) (qza (f64-vec-ref q (fx+ oa 2)))
+              (qxb (f64-vec-ref q ob)) (qyb (f64-vec-ref q (fx+ ob 1))) (qzb (f64-vec-ref q (fx+ ob 2)))
+              ((wa !f64-vec) (cubic3-cols cx cy cz qxa qya qza eps 0 n ws))
+              ((wb !f64-vec) (cubic3-cols cx cy cz qxb qyb qzb eps 0 n ws2)))
          (if (not (and (finite-vec? wa) (finite-vec? wb)))
-           (rows3-one-m g q 3 n cx cy cz i count wa wb out)
+           (rows3-one-m g q 3 n cx cy cz deg1 i count wa wb out)
            (let* (((o1 !f64-vec) (weighted-sum2 wa wb c 0 n 0.0 0.0 i out))
                   (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1))
-                  ((o2 !f64-vec) (f64-vec-set o1 i (polynomial-dot q oa fr pw c 3 0 n (f64-vec-ref o1 i)))))
-             (rows3 g q 3 n cx cy cz (fx+ i 2) count wa wb
-               (f64-vec-set o2 i1 (polynomial-dot q ob fr pw c 3 0 n (f64-vec-ref o2 i1))))))))
-      (t (rows3-one-m g q k n cx cy cz i count ws ws2 out))))
+                  (sa (f64-vec-ref o1 i)) (sb (f64-vec-ref o1 i1))
+                  (va (if deg1 (poly3-deg1 qxa qya qza fr c n sa) (polynomial-dot q oa fr pw c 3 0 n sa)))
+                  (vb (if deg1 (poly3-deg1 qxb qyb qzb fr c n sb) (polynomial-dot q ob fr pw c 3 0 n sb))))
+             (rows3 g q 3 n cx cy cz deg1 (fx+ i 2) count wa wb (f64-vec-set (f64-vec-set o1 i va) i1 vb))))))
+      (t (rows3-one-m g q k n cx cy cz deg1 i count ws ws2 out))))
 
-  ;; Chooses the column path for 3D thin-plate and cubic models; its three columns and two scratch rows hold n
-  ;; lanes each, within the lane budget the record already satisfies.
+  ;; Chooses the exact column path for 3D thin-plate and cubic models, reusing small n-lane scratch buffers.
   (def- batch-rows ((g InterpRBF) (q f64-vec) (d i64) (k i64) (n i64) (count i64)) -> f64-vec
     (if (and (fx= d 3) (or (fx= k 2) (fx= k 3)))
-      (let ((x (interprbf-centers g)))
-        (rows3 g q k n (column3 x 0 0 n (f64-vec-make n 0.0)) (column3 x 1 0 n (f64-vec-make n 0.0))
-               (column3 x 2 0 n (f64-vec-make n 0.0)) 0 count (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-               (f64-vec-make count 0.0)))
+      (let* ((x (interprbf-centers g)) (c (interprbf-weights g))
+             (cx (column3 x 0 0 n (f64-vec-make n 0.0))) (cy (column3 x 1 0 n (f64-vec-make n 0.0)))
+             (cz (column3 x 2 0 n (f64-vec-make n 0.0)))
+             (deg1 (std-deg1-3d? (interprbf-powers g) (interprbf-degree g) n (f64-vec-len c))))
+        (rows3 g q k n cx cy cz deg1 0 count (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make count 0.0)))
       (predict-rows g q d k n 0 count (f64-vec-make count 0.0))))
 
   ;; Returns a packed scalar for each query row; validation is atomic for the entire batch.
