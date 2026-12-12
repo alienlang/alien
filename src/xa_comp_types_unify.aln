@@ -165,13 +165,14 @@
         t
         (xa-gtyp-eff-erase-args-bad-p name mode (cdr args) (+ idx 1) subst)))))
 
-;; Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-;; contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-;; (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
+;; Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
+;; invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+;; (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
 (def xa-gtyp-eff-erase-bad-p (t1 subst)
-  (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
-       (or (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
-           (xa-gtyp-erase-neg-p t1 subst))))
+  (or (and (xa-gtyp-vn-p t1) (xa-gtyp-eff-claim-neg-p (nth 2 t1) subst))
+      (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
+           (or (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
+               (xa-gtyp-erase-neg-p t1 subst)))))
 
 ;; Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,
 ;; as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`, or `(pick x r)` of
