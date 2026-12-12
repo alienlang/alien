@@ -374,41 +374,59 @@
                                    (near (f64-vec-ref (sp/solveresult-x r) 0) 1.0e-50 1.0e-10)))
                   ((res/Err _e) nil)))))))))
 
-;; Specialized quadrature & ODE definitions tested for parity and error handling.
+;; User helper named `mu` to verify macro hygiene inside define-rk45-3d, define-rosenbrock-jac-2d, define-quad-avx.
+(def- mu ((x f64)) -> f64 x)
+
+;; Specialized quadrature & ODE definitions tested for parity, hygiene and error handling.
 (ip/define-quad-avx reg-q-avx reg-q-avx-into! reg-q-lo reg-q-hi reg-q-adapt c x
-  (f64+ (f64/ 1.0 (f64+ 1.0 (f64* c (f64* x x)))) (f64sqrt x)))
+  (f64+ (f64/ 1.0 (f64+ 1.0 (f64* c (f64* x x)))) (f64sqrt (mu x))))
 
 (ode/define-rk45-3d reg-lor-3d (tt a b c)
-  ((f64* 10.0 (f64- b a))
+  ((f64* 10.0 (f64- b (mu a)))
    (f64- (f64* a (f64- 28.0 c)) b)
    (f64- (f64* a b) (f64* (f64/ 8.0 3.0) c))))
 
 (ode/define-rosenbrock-jac-2d reg-vdp-2d (tt a b)
-  (b (f64- (f64* 1000.0 (f64* (f64- 1.0 (f64* a a)) b)) a))
+  ((mu b) (f64- (f64* 1000.0 (f64* (f64- 1.0 (f64* a a)) b)) a))
   (0.0 1.0 (f64- (f64* -2000.0 (f64* a b)) 1.0) (f64* 1000.0 (f64- 1.0 (f64* a a)))))
 
-;; Verifies sealed CsrPlan, csr-spmv-into, csr-spmv-par-into bit-exactness and hostile-input rejection.
+(ode/define-rk45-3d reg-nan-3d (tt a b c)
+  ((if (f64> tt 0.05) (f64/ 0.0 0.0) 1.0) 0.0 0.0))
+
+;; Reads an untyped struct slot via raw vec-ref to simulate an adversarial seal-transplantation attack.
+(def- (raw-slot shape out) ((v shape) (i i64)) -> out
+  (let ((w (if (eq 0 1) 0 v))) (vec-ref w i)))
+
+;; Verifies sealed CsrMatrix, >32768-nnz parallel CSR SpMV, csr-spmv-into, and vec-ref seal-transplant rejection.
 (def reg-spmv-plan-into () -> bool
-  (match (sp/csr-poisson-2d 20 20)
+  (match (sp/csr-poisson-2d 90 90)
     ((res/Err _e) nil)
     ((res/Ok p)
-     (let* ((raw (sp/make-csrmatrix (sp/csrmatrix-nrows p) (sp/csrmatrix-ncols p)
+     (let* ((n (sp/csrmatrix-nrows p))
+            (raw (sp/make-csrmatrix n (sp/csrmatrix-ncols p)
                                     (sp/csrmatrix-indptr p) (sp/csrmatrix-indices p) (sp/csrmatrix-data p)))
-            (x (f64-vec-make 400 1.5))
+            (x (f64-vec-make n 1.5))
             (y-seq (match (sp/csr-spmv p x) ((res/Ok v) v) ((res/Err _) (f64-vec-make 0 0.0))))
             (y-raw (match (sp/csr-spmv raw x) ((res/Ok v) v) ((res/Err _) (f64-vec-make 0 0.0))))
             (y-par (match (sp/csr-spmv-par p x) ((res/Ok v) v) ((res/Err _) (f64-vec-make 0 0.0))))
-            (y-in1 (sp/csr-spmv-into p x (f64-vec-make 400 0.0)))
-            (y-in8 (sp/csr-spmv-par-into p x (f64-vec-make 400 0.0)))
-            (x-nan (f64-vec-set (f64-vec-make 400 1.0) 7 (f64/ 0.0 0.0)))
-            (bad-col (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 9)) (f64-vec-from-list '(1.0 1.0)))))
-       (and (equal y-seq y-raw) (equal y-seq y-par) (equal y-seq y-in1) (equal y-seq y-in8)
-            (not (fx= (f64-vec-len (sp/csr-spmv-into p x-nan (f64-vec-make 400 0.0))) 400))
-            (not (fx= (f64-vec-len (sp/csr-spmv-par-into p x-nan (f64-vec-make 400 0.0))) 400))
-            (not (fx= (f64-vec-len (sp/csr-spmv-into p x (f64-vec-make 10 0.0))) 400))
+            (y-in1 (sp/csr-spmv-into p x (f64-vec-make n 0.0)))
+            (y-in8 (sp/csr-spmv-par-into p x (f64-vec-make n 0.0)))
+            (x-nan (f64-vec-set (f64-vec-make n 1.0) 7 (f64/ 0.0 0.0)))
+            (bad-col (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 9)) (f64-vec-from-list '(1.0 1.0))))
+            (stolen (raw-slot p 6))
+            (forged-v (vec '__struct_sparse_core/csrrec 2 2 (i32-vec-from-list '(0 1 2))
+                           (i32-vec-from-list '(0 99)) (f64-vec-from-list '(1.0 1.0)) stolen))
+            (forged-m (if (eq 0 1) p forged-v)))
+       (and (fx> (sp/csr-nnz p) 32768)
+            (equal y-seq y-raw) (equal y-seq y-par) (equal y-seq y-in1) (equal y-seq y-in8)
+            (res/err-p (sp/csr-spmv forged-m (f64-vec-make 2 1.0)))
+            (not (fx= (f64-vec-len (sp/csr-spmv-into forged-m (f64-vec-make 2 1.0) (f64-vec-make 2 0.0))) 2))
+            (not (fx= (f64-vec-len (sp/csr-spmv-into p x-nan (f64-vec-make n 0.0))) n))
+            (not (fx= (f64-vec-len (sp/csr-spmv-par-into p x-nan (f64-vec-make n 0.0))) n))
+            (not (fx= (f64-vec-len (sp/csr-spmv-into p x (f64-vec-make 10 0.0))) n))
             (not (fx= (f64-vec-len (sp/csr-spmv-into bad-col (f64-vec-make 2 1.0) (f64-vec-make 2 0.0))) 2)))))))
 
-;; Verifies spline-eval-vec-into parity, direct cubic-spline monotonicity checks and sealed-struct validation.
+;; Verifies spline-eval-vec-into parity, direct cubic-spline monotonicity checks and vec-ref seal-transplant rejection.
 (def reg-spline-seal-into () -> bool
   (let* ((x (f64-vec-from-list '(0.0 0.4 1.1 2.0 3.3 5.0)))
          (y (f64-vec-from-list '(1.0 1.8 0.5 -0.3 2.1 0.9)))
@@ -418,10 +436,16 @@
          (match (ip/cubic-spline x y 'not-a-knot)
            ((res/Err _e) nil)
            ((res/Ok sp)
-            (let ((v1 (ip/spline-eval-vec sp q))
-                  (v2 (ip/spline-eval-vec-into sp q (f64-vec-make 8 0.0)))
-                  (bad-out (ip/spline-eval-vec-into sp q (f64-vec-make 3 0.0))))
-              (and (equal v1 v2) (fx= (f64-vec-len bad-out) 0))))))))
+            (let* ((v1 (ip/spline-eval-vec sp q))
+                   (v2 (ip/spline-eval-vec-into sp q (f64-vec-make 8 0.0)))
+                   (bad-out (ip/spline-eval-vec-into sp q (f64-vec-make 3 0.0)))
+                   (stolen (raw-slot sp 8))
+                   (forged-v (vec '__struct_interp_spline/spline1d bad-x (raw-slot sp 2) (raw-slot sp 3)
+                                  (raw-slot sp 4) y (raw-slot sp 6) (raw-slot sp 7) stolen))
+                   (forged (if (eq 0 1) sp forged-v)))
+              (and (equal v1 v2) (fx= (f64-vec-len bad-out) 0)
+                   (not (f64= (ip/spline-eval forged 0.5) (ip/spline-eval forged 0.5)))
+                   (fx= (f64-vec-len (ip/spline-eval-vec-into forged q (f64-vec-make 8 0.0))) 0))))))))
 
 ;; Helper loop for vectorized quadrature integrand test.
 (def- reg-qv-eval ((xs &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -429,21 +453,27 @@
     (let ((x (f64-vec-ref xs i)))
       (reg-qv-eval xs (f64-vec-set out i (f64+ (f64/ 1.0 (f64+ 1.0 (f64* 2.5 (f64* x x)))) (f64sqrt x))) (fx+ i 1) n))))
 
-;; Verifies quad-vec and define-quad-avx match scalar quad across finite, reversed, empty, infinite and error cases.
+;; Verifies quad-vec and define-quad-avx match scalar quad across finite, reversed, empty, short-buf and error cases.
 (def reg-quad-vec-avx () -> bool
   (let* ((f-sc (lambda ((x f64)) -> f64 (f64+ (f64/ 1.0 (f64+ 1.0 (f64* 2.5 (f64* x x)))) (f64sqrt x))))
          (f-vc (lambda ((xs f64-vec)) -> f64-vec (let ((n (f64-vec-len xs))) (reg-qv-eval xs (f64-vec-make n 0.0) 0 n))))
+         (tab (ip/gk15-nodes16))
          (q0 (match (ip/quad f-sc 0.0 2.5 1.0e-10 1.0e-10 200) ((res/Ok v) (ip/quadresult-value v)) ((res/Err _) -1.0)))
          (q1 (match (ip/quad-vec f-vc 0.0 2.5 1.0e-10 1.0e-10 200) ((res/Ok v) (ip/quadresult-value v)) ((res/Err _) -2.0)))
          (q2 (match (reg-q-avx 2.5 0.0 2.5 1.0e-10 1.0e-10 200) ((res/Ok v) (ip/quadresult-value v)) ((res/Err _) -3.0)))
          (qr (match (reg-q-avx 2.5 2.5 0.0 1.0e-10 1.0e-10 200) ((res/Ok v) (ip/quadresult-value v)) ((res/Err _) -4.0)))
          (qe (match (reg-q-avx 2.5 1.0 1.0 1.0e-10 1.0e-10 200) ((res/Ok v) (ip/quadresult-value v)) ((res/Err _) -5.0)))
-         (qcap (match (reg-q-avx 2.5 0.0 2.5 1.0e-14 1.0e-14 3) ((res/Ok v) (ip/quadresult-status v)) ((res/Err _) -1))))
+         (qcap (match (reg-q-avx 2.5 0.0 2.5 1.0e-14 1.0e-14 3) ((res/Ok v) (ip/quadresult-status v)) ((res/Err _) -1)))
+         (h-short (reg-q-avx-into! 2.5 tab 0.0 2.5 1.0e-10 1.0e-10 200 (f64-vec-make 4 0.0)))
+         (h-bad (reg-q-avx-into! 2.5 tab 0.0 2.5 -1.0 1.0e-10 200 (f64-vec-make 32 0.0)))
+         (h-min (reg-q-avx-into! 2.5 tab 0.0 2.5 1.0e-10 1.0e-10 200 (f64-vec-make 12 0.0))))
     (and (near q1 q0 1.0e-13) (near q2 q0 1.0e-13) (near qr (f64- 0.0 q0) 1.0e-13) (f64= qe 0.0)
-         (fx= qcap 1) (res/err-p (reg-q-avx 2.5 (f64/ 0.0 0.0) 1.0 1.0e-10 1.0e-10 50))
+         (fx= qcap 1) (f64= (f64-vec-ref h-short 7) -3.0) (f64= (f64-vec-ref h-bad 7) -3.0)
+         (f64= (f64-vec-ref h-min 7) 0.0) (near (f64-vec-ref h-min 4) q0 1.0e-13)
+         (res/err-p (reg-q-avx 2.5 (f64/ 0.0 0.0) 1.0 1.0e-10 1.0e-10 50))
          (res/err-p (reg-q-avx 2.5 0.0 1.0 -1.0 1.0e-10 50)))))
 
-;; Verifies define-rk45-3d and define-rosenbrock-jac-2d match ode-rk45 / ode-rosenbrock-jac on endpoint and multi-teval.
+;; Verifies define-rk45-3d and define-rosenbrock-jac-2d exact step/nfev parity with generic solvers and NaN RHS.
 (def reg-ode-spec () -> bool
   (let* ((y3 (f64-vec-from-list '(1.0 1.0 1.0)))
          (o3 (ode/ode-opts-full 1.0e-9 1.0e-12 100000 (f64/ 1.0 0.0) 0.0 0.0))
@@ -455,6 +485,10 @@
          (r3a (match (ode/ode-rk45 f3 0.0 2.0 y3 (f64-vec-from-list '(2.0)) o3) ((res/Ok r) r) ((res/Err _) (error "r3a"))))
          (r3b (match (reg-lor-3d 0.0 2.0 y3 (f64-vec-from-list '(2.0)) o3) ((res/Ok r) r) ((res/Err _) (error "r3b"))))
          (r3m (match (reg-lor-3d 0.0 2.0 y3 (f64-vec-from-list '(0.5 1.0 2.0)) o3) ((res/Ok r) (len (ode/oderesult-t r))) ((res/Err _) 0)))
+         (fn3 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                (f64-vec-set (f64-vec-make 3 0.0) 0 (if (f64> tt 0.05) (f64/ 0.0 0.0) 1.0))))
+         (rn-a (match (ode/ode-rk45 fn3 0.0 1.0 y3 (f64-vec-from-list '(1.0)) o3) ((res/Ok r) r) ((res/Err _) (error "rna"))))
+         (rn-b (match (reg-nan-3d 0.0 1.0 y3 (f64-vec-from-list '(1.0)) o3) ((res/Ok r) r) ((res/Err _) (error "rnb"))))
          (y2 (f64-vec-from-list '(2.0 0.0)))
          (o2 (ode/ode-opts-full 1.0e-6 1.0e-9 100000 (f64/ 1.0 0.0) 0.0 0.0))
          (f2 (lambda ((tt f64) (y f64-vec)) -> f64-vec
@@ -464,15 +498,21 @@
                (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 1.0) 2 (f64- (f64* -2000.0 (f64* a b)) 1.0))
                               3 (f64* 1000.0 (f64- 1.0 (f64* a a)))))))
-         (r2a (match (ode/ode-rosenbrock-jac f2 j2 0.0 50.0 y2 (f64-vec-from-list '(50.0)) o2) ((res/Ok r) r) ((res/Err _) (error "r2a"))))
-         (r2b (match (reg-vdp-2d 0.0 50.0 y2 (f64-vec-from-list '(50.0)) o2) ((res/Ok r) r) ((res/Err _) (error "r2b"))))
+         (r2a (match (ode/ode-rosenbrock-jac f2 j2 0.0 3000.0 y2 (f64-vec-from-list '(3000.0)) o2) ((res/Ok r) r) ((res/Err _) (error "r2a"))))
+         (r2b (match (reg-vdp-2d 0.0 3000.0 y2 (f64-vec-from-list '(3000.0)) o2) ((res/Ok r) r) ((res/Err _) (error "r2b"))))
          (r2m (match (reg-vdp-2d 0.0 50.0 y2 (f64-vec-from-list '(10.0 50.0)) o2) ((res/Ok r) (len (ode/oderesult-t r))) ((res/Err _) 0))))
     (and (fx= (ode/oderesult-status r3b) 0) (fx= r3m 3)
-         (near (f64-vec-ref (ode/oderesult-y r3b) 0) (f64-vec-ref (ode/oderesult-y r3a) 0) 1.0e-7)
-         (near (f64-vec-ref (ode/oderesult-y r3b) 1) (f64-vec-ref (ode/oderesult-y r3a) 1) 1.0e-7)
-         (near (f64-vec-ref (ode/oderesult-y r3b) 2) (f64-vec-ref (ode/oderesult-y r3a) 2) 1.0e-7)
+         (fx= (ode/oderesult-naccept r3b) (ode/oderesult-naccept r3a))
+         (fx= (ode/oderesult-nreject r3b) (ode/oderesult-nreject r3a))
+         (fx= (ode/oderesult-nfev r3b) (ode/oderesult-nfev r3a))
+         (near (f64-vec-ref (ode/oderesult-y r3b) 0) (f64-vec-ref (ode/oderesult-y r3a) 0) 1.0e-10)
+         (fx= (ode/oderesult-status rn-b) (ode/oderesult-status rn-a))
+         (fx= (ode/oderesult-nfev rn-b) (ode/oderesult-nfev rn-a))
          (fx= (ode/oderesult-status r2b) 0) (fx= r2m 2)
-         (near (f64-vec-ref (ode/oderesult-y r2b) 0) (f64-vec-ref (ode/oderesult-y r2a) 0) 1.0e-5)
+         (fx= (ode/oderesult-naccept r2b) (ode/oderesult-naccept r2a))
+         (fx= (ode/oderesult-nreject r2b) (ode/oderesult-nreject r2a))
+         (fx= (ode/oderesult-nfev r2b) (ode/oderesult-nfev r2a))
+         (f64= (f64-vec-ref (ode/oderesult-y r2b) 0) (f64-vec-ref (ode/oderesult-y r2a) 0))
          (res/err-p (reg-lor-3d 0.0 1.0 y3 (f64-vec-from-list '(1.0)) (ode/ode-opts -1.0 1.0e-9)))
          (res/err-p (reg-vdp-2d 0.0 1.0 y2 (f64-vec-from-list '(1.0)) (ode/ode-opts -1.0 1.0e-9))))))
 
