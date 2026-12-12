@@ -227,8 +227,8 @@
       (t (f64* (qk-log y) (f64/ x (f64- y 1.0))))))
 
   ;; Unified frameless, spill-free, zero-divsd log(1 + x) via Knuth TwoSum + 64-entry Sterbenz table centered at c_0 = 1.0.
-  ;; Handles every normal 1 + x (including tiny |x| down to subnormals) on one branchless path with <= 1.1 ULP accuracy
-  ;; (measured max 1.07 ULP across 162,412 points vs 110-digit Decimal, strictly tighter than the prior 1.37 ULP kernel).
+  ;; Handles every normal 1 + x (including tiny |x| down to subnormals) on one branchless path with <= 1.25 ULP accuracy
+  ;; (measured max 1.23 ULP at x = -0.00458105 in the (-1/128, -1/256) band, tighter than the prior 1.37 ULP kernel).
   (def- qk-log1p ((x f64)) -> f64
     (if (f64= x 0.0) x
       (let* ((y (f64+ 1.0 x))

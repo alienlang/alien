@@ -146,10 +146,16 @@
     ((check-unboxed-one i s) (check-unboxed (fx+ i 1) (fxand 2147483647 (fx+ 12345 (fx* s 1103515245)))))
     (t (error (cat "specfn unboxed API parity mismatch at trial " (str i))))))
 
-;; Verifies extreme-ratio Carlson RJ duplication (1e-200 / 1e200) runs cleanly in O(1) stack.
+;; Verifies extreme-ratio, near-equal fast-path, and PV Carlson RJ duplication runs cleanly in O(1) stack.
 (def- check-rj-extreme () -> bool
-  (let ((v (e/specfn-carlson-rj-f64 1.0e-200 1.0e-200 1.0e200 1.0e-200)))
-    (and (f64> v 1.0e99) (f64< v 2.0e100))))
+  (let ((v (e/specfn-carlson-rj-f64 1.0e-200 1.0e-200 1.0e200 1.0e-200))
+        (eq1 (e/specfn-carlson-rj-f64 1.0 1.0 1.0 1.0))
+        (near1 (e/specfn-carlson-rj-f64 1.0 1.001 1.002 1.0015))
+        (pv (e/specfn-carlson-rj-f64 1.0 2.0 3.0 -1.5)))
+    (and (f64> v 1.0e99) (f64< v 2.0e100)
+         (f64= eq1 1.0)
+         (f64> near1 0.998) (f64< near1 0.999)
+         (f64= (f64- pv pv) 0.0))))
 
 ;; Deliberately keeps the allocations tiny, checking the guarded caps separately from allocation.
 (def main () -> str
