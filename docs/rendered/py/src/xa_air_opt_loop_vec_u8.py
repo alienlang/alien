@@ -5411,7 +5411,11 @@ def xa_air_opt_lv_unbox_1a_param(fn, fx, lp, hps, k: int):
         rb_ok = (
             True
             if (rb < 0)
-            else xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, lp[0])), "lv-bce-fh")
+            else (
+                xa_air_opt_lv_closed_or_trap_p(lp[2], lp[0], lp[1], blocks, fx[1])
+                if al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, lp[0])), "lv-bce-fh"))
+                else None
+            )
         )
         ok = (
             (
@@ -5475,19 +5479,19 @@ def xa_air_opt_lv_unbox_1a_blks(blocks, b: int, nb: int, info, acc):
     else:
         return xa_air_opt_lv_unbox_1a_blks(blocks, al_wrap((b + 1)), nb, info, cons(xa_air_opt_lv_unbox_1a_blk(al_vec_ref(blocks, b), b, info), acc))
 
-# Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
+# Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
 # local
-def xa_air_opt_lv_1b_sel_cnt(blocks, b: int, nb: int, rnm, cset, lset, cnt: int):
+def xa_air_opt_lv_1b_sel_cnt(blocks, b: int, nb: int, rnm, fv, lset, fx, cnt: int):
     if (b >= nb):
         return cnt
     else:
         iv = xa_air_blk_insts(al_vec_ref(blocks, b))
-        c1 = xa_air_opt_lv_1b_sel_i(iv, 0, al_len(iv), rnm, cset, lset, cnt)
-        return xa_air_opt_lv_1b_sel_cnt(blocks, al_wrap((b + 1)), nb, rnm, cset, lset, c1)
+        c1 = xa_air_opt_lv_1b_sel_i(iv, 0, al_len(iv), rnm, fv, lset, fx, cnt)
+        return xa_air_opt_lv_1b_sel_cnt(blocks, al_wrap((b + 1)), nb, rnm, fv, lset, fx, c1)
 
-# Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
+# Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
 # local
-def xa_air_opt_lv_1b_sel_i(iv, i: int, n: int, rnm, cset, lset, cnt: int):
+def xa_air_opt_lv_1b_sel_i(iv, i: int, n: int, rnm, fv, lset, fx, cnt: int):
     if (i >= n):
         return cnt
     else:
@@ -5495,76 +5499,60 @@ def xa_air_opt_lv_1b_sel_i(iv, i: int, n: int, rnm, cset, lset, cnt: int):
         ds = xa_air_inst_dsts(ins)
         as_ = xa_air_inst_args(ins)
         dn = (nth(0, head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
-        hit = (
-            (
-                (
-                    (
-                        (
-                            al_or(
-                                (
-                                    (
-                                        al_bool((nth(1, nth(2, as_)) in cset))
-                                        if al_truthy(xa_air_opt_licm_var_p(nth(2, as_)))
-                                        else None
-                                    )
-                                    if al_equal(nth(1, as_), [sym("var"), rnm])
-                                    else None
-                                ),
-                                lambda: (
-                                    (
-                                        al_bool((nth(1, nth(1, as_)) in cset))
-                                        if al_truthy(xa_air_opt_licm_var_p(nth(1, as_)))
-                                        else None
-                                    )
-                                    if al_equal(nth(2, as_), [sym("var"), rnm])
-                                    else None
-                                )
-                            )
-                            if (not al_equal(nth(1, as_), nth(2, as_)))
-                            else None
-                        )
-                        if al_num_eq(xa_list_len(as_), 3)
-                        else None
-                    )
-                    if al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.select")
-                    else None
-                )
-                if (dn in lset)
-                else None
-            )
-            if (not (dn is None))
+        ent = (
+            lset.get(dn)
+            if ((not (dn is None)) and
+                (dn in lset) and
+                al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.select") and
+                al_num_eq(xa_list_len(as_), 3))
             else None
         )
-        return xa_air_opt_lv_1b_sel_i(iv, al_wrap((i + 1)), n, rnm, cset, lset, (al_wrap((cnt + 1)) if al_truthy(hit) else cnt))
+        rt = (
+            pairp(ent) and
+            (al_equal(nth(1, as_), [sym("var"), rnm]) and al_equal(nth(2, as_), [sym("var"), nth(0, ent)]))
+        )
+        rf = (
+            pairp(ent) and
+            (al_equal(nth(2, as_), [sym("var"), rnm]) and al_equal(nth(1, as_), [sym("var"), nth(0, ent)]))
+        )
+        hit = (
+            xa_air_opt_lv_cache_sel_match_p(nth(0, as_), rt, fv, nth(1, ent), nth(2, ent), fx)
+            if al_truthy((rt if al_truthy(rt) else rf))
+            else None
+        )
+        return xa_air_opt_lv_1b_sel_i(iv, al_wrap((i + 1)), n, rnm, fv, lset, fx, (al_wrap((cnt + 1)) if al_truthy(hit) else cnt))
 
-# Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
+# Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
 # local
-def xa_air_opt_lv_1b_sets(cks, hps, lp, blocks, nb, cset, lset):
+def xa_air_opt_lv_1b_sets(cks, cm, hps, lp, blocks, nb, lset):
     if (cks is None):
-        return cons(cset, lset)
+        return lset
     else:
         ci = head(cks)
         cnm = nth(0, nth(ci, hps))
+        ui = cm.get(ci)
         la = nth(ci, lp[6])
         lnm = (nth(1, la) if al_truthy(xa_air_opt_licm_var_p(la)) else None)
         l1 = (
-            map_put(lset, lnm, True)
-            if ((not (lnm is None)) and al_num_eq(xa_air_opt_lv_var_uses(blocks, 0, nb, la, 0), 1))
+            map_put(lset, lnm, [cnm, nth(0, nth(ui, hps)), nth(ui, lp[6])])
+            if ((not (lnm is None)) and
+                al_num_eq(xa_air_opt_lv_var_uses(blocks, 0, nb, la, 0), 1) and
+                al_num_eq(xa_air_opt_lv_var_uses(blocks, 0, nb, [sym("var"), cnm], 0), 3))
             else lset
         )
-        return xa_air_opt_lv_1b_sets(tail(cks), hps, lp, blocks, nb, map_put(cset, cnm, True), l1)
+        return xa_air_opt_lv_1b_sets(tail(cks), cm, hps, lp, blocks, nb, l1)
 
 # Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
 # local
-def xa_air_opt_lv_unbox_1b_bids(bids, fn, fx, lp, cset, lset):
+def xa_air_opt_lv_unbox_1b_bids(bids, fn, fx, lp, lset):
     if (bids is None):
         return None
     else:
         bid = head(bids)
         blk = al_vec_ref(fx[0], bid)
-        hit = xa_air_opt_lv_unbox_1b_scan(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), lp, fx, cset, lset)
+        hit = xa_air_opt_lv_unbox_1b_scan(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), lp, fx, lset)
         if (hit is None):
-            return xa_air_opt_lv_unbox_1b_bids(tail(bids), fn, fx, lp, cset, lset)
+            return xa_air_opt_lv_unbox_1b_bids(tail(bids), fn, fx, lp, lset)
         else:
             pnm = nth(0, hit)
             rnm = nth(1, hit)
@@ -5580,9 +5568,9 @@ def xa_air_opt_lv_unbox_1b_bids(bids, fn, fx, lp, cset, lset):
             else:
                 return None
 
-# Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
+# Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
 # local
-def xa_air_opt_lv_unbox_1b_scan(iv, i: int, n: int, lp, fx, cset, lset):
+def xa_air_opt_lv_unbox_1b_scan(iv, i: int, n: int, lp, fx, lset):
     if (i >= n):
         return None
     else:
@@ -5599,13 +5587,17 @@ def xa_air_opt_lv_unbox_1b_scan(iv, i: int, n: int, lp, fx, cset, lset):
         blocks = fx[0]
         nb = al_len(blocks)
         tu = (0 if (bt is None) else xa_air_opt_lv_var_uses(blocks, 0, nb, [sym("var"), rnm], 0))
-        su = (xa_air_opt_lv_1b_sel_cnt(blocks, 0, nb, rnm, cset, lset, 0) if (tu > 0) else -1)
+        su = (
+            xa_air_opt_lv_1b_sel_cnt(blocks, 0, nb, rnm, nth(1, bt), lset, fx, 0)
+            if al_num_eq(tu, 1)
+            else -1
+        )
         if (al_num_eq(tu, 1) and
             al_num_eq(tu, su) and
             al_truthy(xa_air_opt_lv_facts_clean_p(blocks, 0, nb, map_put(map_put({}, nth(0, bt), True), rnm, True)))):
             return [nth(0, bt), rnm]
         else:
-            return xa_air_opt_lv_unbox_1b_scan(iv, al_wrap((i + 1)), n, lp, fx, cset, lset)
+            return xa_air_opt_lv_unbox_1b_scan(iv, al_wrap((i + 1)), n, lp, fx, lset)
 
 # Drop dead box triple and prepend `(= (nln val) (h.const nil))` into block `tbid` across `blocks[b..nb)`.
 # local
@@ -5659,12 +5651,16 @@ def xa_air_opt_lv_unbox_hdrs(hdrs, fn, fx):
             return r1
         else:
             cm = ({} if (lp is None) else xa_air_opt_lv_mv_cache_map(lp, iv, fx))
-            cs = (
+            lset = (
                 None
                 if al_num_eq(al_len(cm), 0)
-                else xa_air_opt_lv_1b_sets(map_keys(cm), hps, lp, fx[0], al_len(fx[0]), {}, {})
+                else xa_air_opt_lv_1b_sets(map_keys(cm), cm, hps, lp, fx[0], al_len(fx[0]), {})
             )
-            r2 = (None if (cs is None) else xa_air_opt_lv_unbox_1b_bids(lp[2], fn, fx, lp, head(cs), tail(cs)))
+            r2 = (
+                None
+                if ((lset is None) or al_num_eq(al_len(lset), 0))
+                else xa_air_opt_lv_unbox_1b_bids(lp[2], fn, fx, lp, lset)
+            )
             if (not (r2 is None)):
                 return r2
             else:

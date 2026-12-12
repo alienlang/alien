@@ -3515,7 +3515,7 @@ private func xaAirOptLvFmm2S2(_ la: Any?, _ pn: Any?, _ lp: Any?, _ iv: Any?, _ 
 /// Scan 2-block header params for 1..4 element-first `f64`/`f32` `min`/`max` accumulators (and proven caches): spec or nil.
 private func xaAirOptLvFindFmm2All(_ hps: Any?, _ k: Int64, _ step2P: Any?, _ cmap: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ ety: Any?, _ items: Any?, _ cidxs: Any?) -> Any? {
     if hps == nil {
-        if (pairp(items) && xaListLen(items) <= 4) {
+        if (pairp(items) && xaListLen(items) <= 4 && (xaAirOptLvFmmCidxsOkP(cidxs, items)) != nil) {
             return [
                 ety,
                 reverse(items),
@@ -3539,7 +3539,7 @@ private func xaAirOptLvFindFmm2All(_ hps: Any?, _ k: Int64, _ step2P: Any?, _ cm
         let la = nth(k, lp[6])
         if (k == iv[0] || la == ["var", pn]) {
             return xaAirOptLvFindFmm2All(hps.1, k + 1, step2P, cmap, lp, iv, fx, ety, items, cidxs)
-        } else if ((cmap.index(forKey: k) != nil) && (xaAirOptLvFrCacheLaOkP(la, pn, fx)) != nil) {
+        } else if ((cmap.index(forKey: k) != nil) && (xaAirOptLvFmmCacheLaOkP(la, pn, cmap[k], lp, fx)) != nil) {
             return xaAirOptLvFindFmm2All(hps.1, k + 1, step2P, cmap, lp, iv, fx, ety, items, ((k, cmap[k]), cidxs))
         } else if !(nth(1, p) == "f64") {
             return nil
@@ -5167,21 +5167,12 @@ func xaAirOptLvFrScan(_ wl: Any?, _ lds: Any?, _ scs: Any?, _ hasLd: Any?, _ nop
     }
 }
 
-/// True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+/// True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 func xaAirOptLvFrCacheLaOkP(_ la: Any?, _ cnm: Any?, _ fx: Any?) -> Any? {
-    let op = xaAirOptLoopDefOp(la, fx)
-    let `as` = xaAirOptLoopDefArgs(la, fx)
-    let cv = ["var", cnm]
-    return (la == cv ||
-        (op == "h.const" && `as` == [["imm-nil"]]) ||
-        (op == "l.select" &&
-            xaListLen(`as`) == 3 &&
-            ((nth(2, `as`) == cv &&
-                    xaAirOptLoopDefOp(nth(1, `as`), fx) == "h.const" &&
-                    xaAirOptLoopDefArgs(nth(1, `as`), fx) == [["imm-nil"]]) ||
-                (nth(1, `as`) == cv &&
-                    xaAirOptLoopDefOp(nth(2, `as`), fx) == "h.const" &&
-                    xaAirOptLoopDefArgs(nth(2, `as`), fx) == [["imm-nil"]]))))
+    let blocks = fx[0]
+    return (xaAirOptLoopDefOp(la, fx) == "h.const" &&
+        xaAirOptLoopDefArgs(la, fx) == [["imm-nil"]] &&
+        xaAirOptLvVarUses(blocks, 0, Int64(blocks.count), ["var", cnm], 0) == 2)
 }
 
 /// Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
