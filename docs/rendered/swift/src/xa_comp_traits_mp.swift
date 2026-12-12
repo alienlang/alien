@@ -2503,21 +2503,32 @@ func xaTrmpRwGeneric(_ hn: Any?, _ args: Any?, _ tys: Any?, _ tps: Any?, _ ctx: 
     if xaTrAbsP(tps) != nil {
         let _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn)
         let _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
+        let econs = xaNthSafe(14, g)
+        let esig = (econs == nil ? nil : xaTrefGenSigma(econs, benv, tps, ctx, nil))
+        let rty1 = ((rty == nil || esig == nil) ? rty : xaTrefSubst(rty, esig))
         let call = xaTrefWrapCharge(xaTrefGenCharge(g, benv, tps, ctx), (sym(xaTrChkName(hn)), args))
-        let needTy = (rty != nil &&
+        let needTy = (rty1 != nil &&
             nth(3, g) != nil &&
-            !(pairp(rty) && symbolp(rty.0) && stringDowncase(String(rty.0)) == "values") &&
-            xaTrmpSkolemsBoundP([rty], tps) != nil &&
+            !(pairp(rty1) && symbolp(rty1.0) && stringDowncase(String(rty1.0)) == "values") &&
+            xaTrmpSkolemsBoundP([rty1], tps) != nil &&
             (xaTratHasProjP(nth(4, g), ctx) != nil ||
                 (xaTrmpRetOnlySet(nth(10, g), xaTrmpPtys(ps, nil), ctx, nil)) != nil))
-        return [(needTy != nil ? ["__xa_uniq", nil, call, ["quote", rty]] : call), rty, st]
+        return [(needTy != nil ? ["__xa_uniq", nil, call, ["quote", rty1]] : call), rty1, st]
     } else {
         let idents = xaTrCpIdents(tyargs, cps, hn, nil)
         let _im = xaTrChkImpls(cps, tyargs, ctx)
         let _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
+        let effenv = xaTrefSpecEffenv(
+            xaNthSafe(14, g),
+            xaTrefBangNames(nth(11, g), nil),
+            xaTrmpSpecEnv(tyenv, ctx),
+            hn,
+            ctx
+        )
+        let rty1 = ((rty == nil || effenv == nil) ? rty : xaTrefSubst(rty, effenv))
         let spec = xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, nil))
         let st1 = xaTrEnqueue(hn, spec, idents, tyargs, nil, xaTrxuGenOwner(hn, ctx), st)
-        return [(sym(spec), args), rty, st1]
+        return [(sym(spec), args), rty1, st1]
     }
 }
 

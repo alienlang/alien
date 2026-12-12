@@ -2912,19 +2912,28 @@ xa_trmp_rw_generic(Hn, Args, Tys, Tps, Ctx, St) ->
         true ->
             _En = xa_tr_chk_entail(Cps, Tyargs, Tps, Ctx, Hn),
             _Mu = xa_trmp_chk_gcons(Mu, Eqs, Benv, Tps, Ctx, Hn),
+            Econs = xa_nth_safe(14, G),
+            Esig = case (Econs =:= nil orelse Econs =:= []) of
+                true -> nil;
+                false -> xa_tref_gen_sigma(Econs, Benv, Tps, Ctx, nil)
+            end,
+            Rty1 = case ((Rty =:= nil orelse Rty =:= []) orelse (Esig =:= nil orelse Esig =:= [])) of
+                true -> Rty;
+                false -> xa_tref_subst(Rty, Esig)
+            end,
             Call = xa_tref_wrap_charge(
                 xa_tref_gen_charge(G, Benv, Tps, Ctx),
                 al_cons(al_sym(xa_tr_chk_name(Hn)), Args)
             ),
-            NeedTy = case al_truthy(Rty) of
+            NeedTy = case al_truthy(Rty1) of
                 true ->
                     case al_truthy(al_nth(3, G)) of
                         true ->
-                            case (not ((is_list(Rty) andalso Rty =/= []) andalso
-                                is_atom(al_car(Rty)) andalso
-                                (string:lowercase(al_str(al_car(Rty))) =:= "values"))) of
+                            case (not ((is_list(Rty1) andalso Rty1 =/= []) andalso
+                                is_atom(al_car(Rty1)) andalso
+                                (string:lowercase(al_str(al_car(Rty1))) =:= "values"))) of
                                 true ->
-                                    case al_truthy(xa_trmp_skolems_bound_p([Rty], Tps)) of
+                                    case al_truthy(xa_trmp_skolems_bound_p([Rty1], Tps)) of
                                         true ->
                                             case xa_trat_has_proj_p(al_nth(4, G), Ctx) of
                                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2941,19 +2950,30 @@ xa_trmp_rw_generic(Hn, Args, Tys, Tps, Ctx, St) ->
             end,
             [
                 case al_truthy(NeedTy) of
-                    true -> ['__xa_uniq', nil, Call, [quote, Rty]];
+                    true -> ['__xa_uniq', nil, Call, [quote, Rty1]];
                     false -> Call
                 end,
-                Rty,
+                Rty1,
                 St
             ];
         false ->
             Idents = xa_tr_cp_idents(Tyargs, Cps, Hn, nil),
             _Im = xa_tr_chk_impls(Cps, Tyargs, Ctx),
             _Mu_1 = xa_trmp_chk_gcons(Mu, Eqs, Benv, Tps, Ctx, Hn),
+            Effenv = xa_tref_spec_effenv(
+                xa_nth_safe(14, G),
+                xa_tref_bang_names(al_nth(11, G), nil),
+                xa_trmp_spec_env(Tyenv, Ctx),
+                Hn,
+                Ctx
+            ),
+            Rty1_1 = case ((Rty =:= nil orelse Rty =:= []) orelse (Effenv =:= nil orelse Effenv =:= [])) of
+                true -> Rty;
+                false -> xa_tref_subst(Rty, Effenv)
+            end,
             Spec = xa_tr_spec_name(Hn, xa_tr_cp_comps(Tyargs, Cps, Hn, nil)),
             St1 = xa_tr_enqueue(Hn, Spec, Idents, Tyargs, nil, xa_trxu_gen_owner(Hn, Ctx), St),
-            [al_cons(al_sym(Spec), Args), Rty, St1]
+            [al_cons(al_sym(Spec), Args), Rty1_1, St1]
     end.
 
 %% Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may

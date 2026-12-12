@@ -830,6 +830,9 @@ fun xaMtyTmCoversP(tm: Any?, m: Any?, cls: Any?, ex: Any?, cx: Any?): Any? {
         cls == "R" -> {
             return xaMtySubP(m, tm, cx)
         }
+        (cls == "SYM" && xaSymLitP(tm) != null) -> {
+            return null
+        }
         (cls == "VEC" && xaMtyNom(tm) != null) -> {
             return null
         }

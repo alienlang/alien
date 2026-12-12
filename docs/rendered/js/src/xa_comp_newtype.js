@@ -2446,8 +2446,12 @@ function xaNtRwBinds(bs, stbl, acc) {
     return xaRevPrepend(acc, bs);
   } else if (al_truthy(xaNtTypedBindP(head(bs)))) {
     const b = head(bs);
+    const lhs = head(b);
     return xaNtRwBinds(tail(bs), stbl, cons(
-      cons([head(head(b)), xaNtRwType(nth(1n, head(b)), stbl)], xaNtRwList(tail(b), stbl, null)),
+      cons(
+        cons(head(lhs), cons(xaNtRwType(nth(1n, lhs), stbl), xaNtRwList(tail(tail(lhs)), stbl, null))),
+        xaNtRwList(tail(b), stbl, null)
+      ),
       acc
     ));
   } else if ((pairp(head(bs)) && al_truthy(xaProperListP(head(bs))) && al_equal(xaListLen(head(bs)), 3n))) {
@@ -2460,7 +2464,7 @@ function xaNtRwBinds(bs, stbl, acc) {
   }
 }
 
-/** True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`. */
+/** True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`. */
 function xaNtTypedBindP(b) {
   return (
     pairp(b)
@@ -2473,7 +2477,7 @@ function xaNtTypedBindP(b) {
                   ? (
                     al_truthy(xaProperListP(head(b)))
                       ? (
-                        al_equal(xaListLen(head(b)), 2n) &&
+                        al_bool((xaListLen(head(b)) >= 2n)) &&
                         (symbolp(head(head(b))) && al_bool((!(head(head(b)) === null))))
                       )
                       : null
@@ -2488,7 +2492,7 @@ function xaNtTypedBindP(b) {
   );
 }
 
-/** Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten. */
+/** Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten. */
 function xaNtRwExpr(e, stbl) {
   const hn = xaNtHeadName(e);
   if ((pairp(e) === null)) {
@@ -2504,8 +2508,10 @@ function xaNtRwExpr(e, stbl) {
     );
   } else if ((al_equal(hn, "lambda") && pairp(tail(e)) && al_truthy(xaProperListP(nth(1n, e))))) {
     return cons(head(e), cons(xaNtRwParams(nth(1n, e), stbl, null), xaNtRwTail(tail(tail(e)), stbl)));
-  } else if ((al_truthy(xaStrIn(hn, "let", "let*")) && pairp(tail(e)))) {
+  } else if ((al_truthy(xaStrIn(hn, "let", "let*", "par-let")) && pairp(tail(e)))) {
     return cons(head(e), cons(xaNtRwBinds(nth(1n, e), stbl, null), xaNtRwList(tail(tail(e)), stbl, null)));
+  } else if ((al_truthy(xaStrIn(hn, "bind", "mv-let")) && pairp(tail(e)))) {
+    return cons(head(e), cons(xaNtRwParams(nth(1n, e), stbl, null), xaNtRwList(tail(tail(e)), stbl, null)));
   } else if ((al_truthy(xaStrIn(hn, "struct", "defstruct")) && pairp(tail(e)) && (xaNtCarrierP(e) === null))) {
     return cons(head(e), cons(nth(1n, e), xaNtRwParams(tail(tail(e)), stbl, null)));
   } else if ((al_truthy(xaStrIn(hn, "data", "defdata")) && pairp(tail(e)) && al_truthy(xaProperListP(e)))) {

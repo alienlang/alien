@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1007,13 +1007,20 @@ def xa_tref_spec_parts(g, effenv):
     ]
 
 # Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-# type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
-# variable that happens to be spelled `!e` keeps its name.
+# type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
+# Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
 def xa_tref_subst_body(x, sigma):
     if ((sigma is None) or (pairp(x) is None)):
         return x
     elif al_truthy(xa_trdyn_head_p(x, "quote")):
         return x
+    elif (al_truthy(xa_trdyn_head_p(x, "pack-dyn")) and
+        pairp(tail(x)) and
+        al_truthy(xa_proper_list_p(x))):
+        return cons(
+            head(x),
+            cons(xa_tref_subst(nth(1, x), sigma), xa_tref_subst_body_elems(tail(tail(x)), sigma, None))
+        )
     elif (al_truthy(xa_trdyn_head_p(x, "lambda")) and pairp(tail(x)) and al_truthy(xa_proper_list_p(x))):
         body = nth(4, xa_parse_lambda_hdr(tail(x)))
         nh = (xa_list_len(x) - xa_list_len(body))
@@ -1021,7 +1028,9 @@ def xa_tref_subst_body(x, sigma):
             xa_tref_subst(xa_tref_take(x, nh, None), sigma),
             xa_tref_subst_body_elems(body, sigma, None)
         ), None)
-    elif ((al_truthy(xa_trdyn_head_p(x, "let")) or al_truthy(xa_trdyn_head_p(x, "let*"))) and
+    elif ((al_truthy(xa_trdyn_head_p(x, "let")) or
+            al_truthy(xa_trdyn_head_p(x, "let*")) or
+            al_truthy(xa_trdyn_head_p(x, "par-let"))) and
         pairp(tail(x)) and
         al_truthy(xa_proper_list_p(nth(1, x)))):
         return cons(
@@ -1031,8 +1040,36 @@ def xa_tref_subst_body(x, sigma):
                 xa_tref_subst_body_elems(tail(tail(x)), sigma, None)
             )
         )
+    elif ((al_truthy(xa_trdyn_head_p(x, "bind")) or al_truthy(xa_trdyn_head_p(x, "mv-let"))) and
+        pairp(tail(x)) and
+        al_truthy(xa_proper_list_p(nth(1, x)))):
+        return cons(
+            head(x),
+            cons(
+                xa_tref_subst_params(nth(1, x), sigma, None),
+                xa_tref_subst_body_elems(tail(tail(x)), sigma, None)
+            )
+        )
     else:
         return xa_tref_subst_body_elems(x, sigma, None)
+
+# Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
+def xa_tref_subst_params(ps, sigma, acc):
+    if (pairp(ps) is None):
+        return xa_rev_prepend(acc, ps)
+    else:
+        p = head(ps)
+        return xa_tref_subst_params(tail(ps), sigma, cons(
+            (
+                cons(
+                    head(p),
+                    cons(xa_tref_subst(nth(1, p), sigma), xa_tref_subst_body_elems(tail(tail(p)), sigma, None))
+                )
+                if (pairp(p) and pairp(tail(p)))
+                else p
+            ),
+            acc
+        ))
 
 # `xa-tref-subst-body` over each element of a list (a dotted tail kept as written).
 def xa_tref_subst_body_elems(xs, sigma, acc):

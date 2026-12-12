@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -423,6 +423,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_tref_chk_econs(auto econs, auto tyenv, auto det, auto fname, auto ctx);
 [[nodiscard]] AlVal xa_tref_chk_positions(auto teps, auto vars, auto inst, auto sets, auto det, auto tdisp, auto tys, auto fname);
 [[nodiscard]] AlVal xa_tref_subst_body(auto x, auto sigma);
+[[nodiscard]] AlVal xa_tref_subst_params(auto ps, auto sigma, auto acc);
 [[nodiscard]] AlVal xa_tref_subst_body_elems(auto xs, auto sigma, auto acc);
 [[nodiscard]] AlVal xa_tref_subst_body1(auto x, auto sigma);
 [[nodiscard]] AlVal xa_tref_subst_bnds(auto bs, auto sigma, auto acc);
@@ -1787,13 +1788,17 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-/// type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
-/// variable that happens to be spelled `!e` keeps its name.
+/// type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
+/// Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
 [[nodiscard]] AlVal xa_tref_subst_body(auto x, auto sigma) {
   if (al_is_null(sigma) || al_is_null(al_is_pair(x))) {
     return x;
   } else if (al_truthy(xa_trdyn_head_p(x, "quote"))) {
     return x;
+  } else if (al_truthy(xa_trdyn_head_p(x, "pack-dyn")) &&
+    al_is_pair(al_tail(x)) &&
+    al_truthy(xa_proper_list_p(x))) {
+    return al_cons(al_head(x), al_cons(xa_tref_subst(al_nth(int64_t{1}, x), sigma), xa_tref_subst_body_elems(al_tail(al_tail(x)), sigma, nullptr)));
   } else if (al_truthy(xa_trdyn_head_p(x, "lambda")) &&
     al_is_pair(al_tail(x)) &&
     al_truthy(xa_proper_list_p(x))) {
@@ -1806,12 +1811,32 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       ),
       nullptr
     );
-  } else if ((al_truthy(xa_trdyn_head_p(x, "let")) || al_truthy(xa_trdyn_head_p(x, "let*"))) &&
+  } else if ((al_truthy(xa_trdyn_head_p(x, "let")) ||
+      al_truthy(xa_trdyn_head_p(x, "let*")) ||
+      al_truthy(xa_trdyn_head_p(x, "par-let"))) &&
     al_is_pair(al_tail(x)) &&
     al_truthy(xa_proper_list_p(al_nth(int64_t{1}, x)))) {
     return al_cons(al_head(x), al_cons(xa_tref_subst_bnds(al_nth(int64_t{1}, x), sigma, nullptr), xa_tref_subst_body_elems(al_tail(al_tail(x)), sigma, nullptr)));
+  } else if ((al_truthy(xa_trdyn_head_p(x, "bind")) || al_truthy(xa_trdyn_head_p(x, "mv-let"))) &&
+    al_is_pair(al_tail(x)) &&
+    al_truthy(xa_proper_list_p(al_nth(int64_t{1}, x)))) {
+    return al_cons(al_head(x), al_cons(xa_tref_subst_params(al_nth(int64_t{1}, x), sigma, nullptr), xa_tref_subst_body_elems(al_tail(al_tail(x)), sigma, nullptr)));
   } else {
     return xa_tref_subst_body_elems(x, sigma, nullptr);
+  }
+}
+
+/// Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
+[[nodiscard]] AlVal xa_tref_subst_params(auto ps, auto sigma, auto acc) {
+  if (al_is_null(al_is_pair(ps))) {
+    return xa_rev_prepend(acc, ps);
+  } else {
+    const auto p = al_head(ps);
+    return xa_tref_subst_params(
+      al_tail(ps),
+      sigma,
+      al_cons(al_if((al_is_pair(p) && al_is_pair(al_tail(p))), [&]() { return al_cons(al_head(p), al_cons(xa_tref_subst(al_nth(int64_t{1}, p), sigma), xa_tref_subst_body_elems(al_tail(al_tail(p)), sigma, nullptr))); }, [&]() { return p; }), acc)
+    );
   }
 }
 
