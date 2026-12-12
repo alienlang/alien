@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -461,6 +461,18 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_gtyp_non_num_all_p(auto ms);
 [[nodiscard]] AlVal xa_gtyp_non_num_p(auto t0);
 
+/// Joins opaque `"__unk__"` with `other`, preserving closed union only when `other` carries a negative effect obligation or typed pid.
+[[nodiscard]] AlVal xa_gtyp_join_unk(auto d1, auto d2, auto subst) {
+  if (al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst)) ||
+    al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst)) ||
+    al_truthy(xa_gtyp_type_has_typed_pid_p(d1, subst)) ||
+    al_truthy(xa_gtyp_type_has_typed_pid_p(d2, subst))) {
+    return xa_gtyp_mk_or_in(al_list(d1, d2), subst);
+  } else {
+    return "__unk__";
+  }
+}
+
 /// Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 /// preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
 /// heterogeneous vector literal slots element-wise, unifies `"uv"`s, rejects two differing nominal effect arguments outright
@@ -476,6 +488,8 @@ inline std::string al_string_downcase(std::string s) {
     return xa_gtyp_join_cont(d2, kstk, dyn, n1, strict_p);
   } else if (al_equal(d2, "__err__")) {
     return xa_gtyp_join_cont(d1, kstk, dyn, n1, strict_p);
+  } else if (al_equal(d1, "__unk__") || al_equal(d2, "__unk__")) {
+    return xa_gtyp_join_cont(xa_gtyp_join_unk(d1, d2, subst), kstk, dyn, n1, strict_p);
   } else if ((al_is_null(d1) || al_truthy(xa_gtyp_ea_p(d1))) &&
     al_is_pair(d2) &&
     al_equal(al_head(d2), "eff")) {
@@ -1722,10 +1736,17 @@ inline std::string al_string_downcase(std::string s) {
       } else {
         return nullptr;
       }
-    } else if (al_truthy(xa_gtyp_nom_claim_p(al_cat("struct:", base), subst))) {
+    } else if (al_truthy(xa_gtyp_nom_claim_p(al_cat("struct:", base), subst)) ||
+      al_truthy(xa_gtyp_nom_negclaim_p(al_cat("struct:", base), subst))) {
+      return nullptr;
+    } else if (al_truthy(boxed) &&
+      (!al_is_null(strict)) &&
+      al_truthy(xa_gtyp_subst_strict_p(subst)) &&
+      (!(al_equal(inner, "__err__")))) {
       return nullptr;
     } else if (al_is_null(strict) ||
       al_is_null(inner) ||
+      (al_is_null(boxed) && al_equal(inner, "__unk__")) ||
       al_equal(inner, "vec") ||
       al_equal(inner, "__err__") ||
       (al_is_pair(inner) && (al_equal(al_head(inner), "uv") || al_equal(al_head(inner), "u")))) {
@@ -1740,11 +1761,12 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
+/// Reports whether `inner` is unknown (`any`/`__unk__`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
 [[nodiscard]] AlVal xa_gtyp_narrow_scalar_ok_p(auto inner, auto target) {
   return (al_is_null(inner) ||
     al_equal(inner, target) ||
     al_equal(inner, "__err__") ||
+    al_equal(inner, "__unk__") ||
     (al_is_pair(inner) && (al_equal(al_head(inner), "uv") || al_equal(al_head(inner), "u"))));
 }
 
@@ -1890,7 +1912,7 @@ inline std::string al_string_downcase(std::string s) {
         (al_equal(bn, "f64p") && al_equal(inner, "f64")) ||
         (al_equal(bn, "numberp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
         (al_equal(bn, "integerp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
-        (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
+        (al_equal(bn, "symbolp") && (al_equal(inner, "sym") || al_truthy(xa_sym_lit_p(inner)))) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
         (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
         (al_equal(bn, "ext-bytes-p") && al_equal(inner, "ext-bytes")) ||
@@ -1936,6 +1958,7 @@ inline std::string al_string_downcase(std::string s) {
               al_equal(al_nth(int64_t{1}, inner), "vec")) ||
             (al_is_pair(inner) &&
               al_equal(al_head(inner), "g") &&
+              (!(al_truthy(xa_gtrec_name_p(al_nth(int64_t{1}, inner))))) &&
               (!(al_truthy(xa_str_in(al_nth(int64_t{1}, inner), "list", "pair", "map", "pvec", "future", "pid"))))))))) {
       return al_cons(true, "nil");
     } else {
@@ -1962,6 +1985,8 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(bn, "numberp")) {
     if (al_truthy(xa_str_in(inner, "i64", "int", "num", "f64"))) {
       return al_cons(true, inner);
+    } else if (al_equal(inner, "__unk__")) {
+      return al_cons(true, "int");
     } else {
       return nullptr;
     }
@@ -1985,6 +2010,8 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(bn, "symbolp")) {
     if (al_equal(inner, "bool") || al_equal(inner, "nil")) {
       return nullptr;
+    } else if (al_truthy(xa_sym_lit_p(inner))) {
+      return al_cons(true, inner);
     } else if (al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "sym"))) {
       return al_cons(true, "sym");
     } else {
@@ -2009,7 +2036,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "__err__");
     }
   } else if (al_equal(bn, "pidp")) {
-    if (al_is_pair(inner) &&
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, "__unk__");
+    } else if (al_is_pair(inner) &&
       al_equal(al_head(inner), "g") &&
       al_equal(al_nth(int64_t{1}, inner), "pid")) {
       return al_cons(true, inner);
@@ -2049,7 +2078,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "__err__");
     }
   } else if (al_equal(bn, "pvecp")) {
-    if (al_equal(inner, "pvec") ||
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, al_list("g", "pvec", al_list("__unk__")));
+    } else if (al_equal(inner, "pvec") ||
       (al_is_pair(inner) &&
         al_equal(al_head(inner), "g") &&
         al_equal(al_nth(int64_t{1}, inner), "pvec"))) {
@@ -2060,7 +2091,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "pvec");
     }
   } else if (al_equal(bn, "mapp")) {
-    if (al_equal(inner, "map") ||
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, al_list("g", "map", al_list("__unk__", "__unk__")));
+    } else if (al_equal(inner, "map") ||
       al_truthy(xa_gtrec_term_p(inner)) ||
       (al_is_pair(inner) &&
         (al_equal(al_head(inner), "g") || al_equal(al_head(inner), "m")) &&
@@ -2072,7 +2105,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "map");
     }
   } else if (al_equal(bn, "pairp")) {
-    if (al_equal(inner, "pair") ||
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, al_list("g", "pair", al_list("__unk__", "__unk__")));
+    } else if (al_equal(inner, "pair") ||
       al_equal(inner, "list") ||
       (al_is_pair(inner) &&
         (al_equal(al_head(inner), "g") || al_equal(al_head(inner), "h")) &&
@@ -2084,7 +2119,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "pair");
     }
   } else if (al_equal(bn, "functionp")) {
-    if (al_equal(inner, "fn") || (al_is_pair(inner) && al_equal(al_head(inner), "fn"))) {
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, "__unk__");
+    } else if (al_equal(inner, "fn") || (al_is_pair(inner) && al_equal(al_head(inner), "fn"))) {
       return al_cons(true, inner);
     } else if (al_is_null(inner0)) {
       return nullptr;
@@ -2092,7 +2129,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "fn");
     }
   } else if (al_equal(bn, "futurep")) {
-    if (al_equal(inner, "future") ||
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, al_list("g", "future", al_list("__unk__")));
+    } else if (al_equal(inner, "future") ||
       (al_is_pair(inner) &&
         al_equal(al_head(inner), "g") &&
         al_equal(al_nth(int64_t{1}, inner), "future"))) {
@@ -2103,7 +2142,9 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(true, "future");
     }
   } else if (al_equal(bn, "vecp") || al_equal(bn, "__xa_plain_vec_p")) {
-    if (al_equal(inner, "vec") ||
+    if (al_equal(inner, "__unk__")) {
+      return al_cons(true, al_list("g", "vec", al_list("__unk__")));
+    } else if (al_equal(inner, "vec") ||
       al_equal(inner, "pvec") ||
       (al_is_str(inner) && al_truthy(xa_typ_is_struct_p(inner))) ||
       (al_is_pair(inner) &&
@@ -2111,6 +2152,7 @@ inline std::string al_string_downcase(std::string s) {
         al_equal(al_nth(int64_t{1}, inner), "vec")) ||
       (al_is_pair(inner) &&
         al_equal(al_head(inner), "g") &&
+        (!(al_truthy(xa_gtrec_name_p(al_nth(int64_t{1}, inner))))) &&
         (!(al_truthy(xa_str_in(al_nth(int64_t{1}, inner), "list", "pair", "map", "future", "pid")))))) {
       return al_cons(true, inner);
     } else if (al_is_null(inner0)) {

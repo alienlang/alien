@@ -1328,13 +1328,20 @@ xa_gtyp_chk_else_arm(Hd, Args, Expr, Env, Exp, Rem, State, Dyn) ->
                 false -> case ((Hn =:= "__xa_contract_fail") orelse (Hn =:= "__xa_b_error")) of
                     true -> al_cons(Rem, al_cdr(xa_gtyp_eval(Expr, Env, nil, State, Dyn)));
                     false -> case (Hn =:= "__xa_uniq") of
-                        true -> case (al_pairp(al_cdr(Args)) andalso al_pairp(al_cdr(al_cdr(Args)))) of
-                            true -> al_cons(Rem, xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn));
-                            false ->
-                                al_cons(case al_pairp(al_cdr(Args)) of
+                        true -> Mspec = xa_mty_marker_spec(Args),
+                        case ((is_list(Mspec) andalso Mspec =/= []) andalso
+                            (al_str(al_car(Mspec)) =:= "__xa_mexh") andalso
+                            al_pairp(al_cdr(Args))) of
+                            true -> R = xa_mty_sync(al_nth(1, Mspec), Env, State, Dyn),
+                            _A = xa_mty_analyze(al_car(R), al_nth(2, Mspec), al_nth(3, Mspec), xa_mty_cx(State, al_cdr(R))),
+                            al_cons(al_cons([al_nth(1, Args), Env, Exp], Rem), al_cdr(R));
+                            false -> case (al_pairp(al_cdr(Args)) andalso al_pairp(al_cdr(al_cdr(Args)))) of
+                                true -> al_cons(Rem, xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn));
+                                false -> al_cons(case al_pairp(al_cdr(Args)) of
     true -> al_cons([al_nth(1, Args), Env, Exp], Rem);
     false -> Rem
 end, Dyn)
+                            end
                         end;
                         false -> al_cons(Rem, xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn))
                     end

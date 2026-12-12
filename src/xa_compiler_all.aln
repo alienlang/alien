@@ -358449,6 +358449,13 @@ RH U2 ^ !RH0 xA8w
 ;;; xa_comp_types_join.aln -- Lattice join (`xa-gtyp-join-eval`), environment refinements, narrowing, `vec-ref`/`vec-set`/builtin-arg checking
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Joins opaque `"__unk__"` with `other`, preserving closed union only when `other` carries a negative effect obligation or typed pid.
+(def xa-gtyp-join-unk (d1 d2 subst)
+  (if (or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst)
+          (xa-gtyp-type-has-typed-pid-p d1 subst) (xa-gtyp-type-has-typed-pid-p d2 subst))
+    (xa-gtyp-mk-or-in (list d1 d2) subst)
+    "__unk__"))
+
 ;; Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 ;; preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
 ;; heterogeneous vector literal slots element-wise, unifies `"uv"`s, rejects two differing nominal effect arguments outright
@@ -358463,6 +358470,8 @@ RH U2 ^ !RH0 xA8w
     (cond
       ((equal d1 "__err__") (xa-gtyp-join-cont d2 kstk dyn n1 strict-p))
       ((equal d2 "__err__") (xa-gtyp-join-cont d1 kstk dyn n1 strict-p))
+      ((or (equal d1 "__unk__") (equal d2 "__unk__"))
+       (xa-gtyp-join-cont (xa-gtyp-join-unk d1 d2 subst) kstk dyn n1 strict-p))
       ;; A `nil` effect argument is the unconstrained effect no callback carries (`(NoBox 5)`), so joining it
       ;; with a definite one keeps the definite one: `(if c (HBox io-fn) (NoBox 5))` stays `(Box !io)` instead
       ;; of the unconstrained `(Box nil)`, which a later `(Box !pure)` could claim.
@@ -359102,9 +359111,15 @@ RH U2 ^ !RH0 xA8w
                              (xa-gtyp-struct-tp-narrow-ok-p base st0 subst))))
                (cons t (list "tp" (nth 1 inner) sstr)))
               (t nil))))
-         ((xa-gtyp-nom-claim-p (cat "struct:" base) subst) nil)
+         ((or (xa-gtyp-nom-claim-p (cat "struct:" base) subst)
+              (xa-gtyp-nom-negclaim-p (cat "struct:" base) subst))
+          nil)
+         ((and boxed (not (null strict)) (xa-gtyp-subst-strict-p subst)
+               (not (equal inner "__err__")))
+          nil)
          ((or (null strict)
             (null inner)
+            (and (null boxed) (equal inner "__unk__"))
             (equal inner "vec")
             (equal inner "__err__")
             (and (pairp inner) (or (equal (car inner) "uv") (equal (car inner) "u"))))
@@ -359113,11 +359128,12 @@ RH U2 ^ !RH0 xA8w
       ((and isopt (xa-gtyp-sp-member-must-p base inner)) (cons t "nil"))
       (t nil))))
 
-;; Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
+;; Reports whether `inner` is unknown (`any`/`__unk__`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
 (def xa-gtyp-narrow-scalar-ok-p (inner target)
   (or (null inner)
     (equal inner target)
     (equal inner "__err__")
+    (equal inner "__unk__")
     (and (pairp inner) (or (equal (car inner) "uv") (equal (car inner) "u")))))
 
 ;; Tests whether 1-arg builtin predicate `bn` is exactly the kind test of a length-indexed vector term, so
@@ -359200,7 +359216,7 @@ RH U2 ^ !RH0 xA8w
                (and (equal bn "f64p") (equal inner "f64"))
                (and (equal bn "numberp") (or (equal inner "i64") (equal inner "int")))
                (and (equal bn "integerp") (or (equal inner "i64") (equal inner "int")))
-               (and (equal bn "symbolp") (equal inner "sym"))
+               (and (equal bn "symbolp") (or (equal inner "sym") (xa-sym-lit-p inner)))
                (and (equal bn "slicep") (equal inner "slice"))
                (and (equal bn "strbufp") (equal inner "strbuf"))
                (and (equal bn "ext-bytes-p") (equal inner "ext-bytes"))
@@ -359219,6 +359235,7 @@ RH U2 ^ !RH0 xA8w
                (and (equal bn "vecp") (or (equal inner "vec") (and (stringp inner) (xa-typ-is-struct-p inner))
                                           (and (pairp inner) (equal (car inner) "h") (equal (nth 1 inner) "vec"))
                                           (and (pairp inner) (equal (car inner) "g")
+                                               (not (xa-gtrec-name-p (nth 1 inner)))
                                                (not (xa-str-in (nth 1 inner) "list" "pair" "map" "pvec" "future" "pid")))))))
        (cons t "nil")
        nil))
@@ -359232,6 +359249,7 @@ RH U2 ^ !RH0 xA8w
     ((equal bn "numberp")
      (cond
        ((xa-str-in inner "i64" "int" "num" "f64") (cons t inner))
+       ((equal inner "__unk__") (cons t "int"))
        (t nil)))
     ((equal bn "integerp")
      (cond
@@ -359246,6 +359264,7 @@ RH U2 ^ !RH0 xA8w
     ((equal bn "symbolp")
      (cond
        ((or (equal inner "bool") (equal inner "nil")) nil)
+       ((xa-sym-lit-p inner) (cons t inner))
        ((xa-gtyp-narrow-scalar-ok-p inner "sym") (cons t "sym"))
        (t (cons t "__err__"))))
     ((equal bn "slicep") (if (xa-gtyp-narrow-scalar-ok-p inner "slice") (cons t "slice") (cons t "__err__")))
@@ -359253,6 +359272,7 @@ RH U2 ^ !RH0 xA8w
     ((equal bn "ext-bytes-p") (if (xa-gtyp-narrow-scalar-ok-p inner "ext-bytes") (cons t "ext-bytes") (cons t "__err__")))
     ((equal bn "pidp")
      (cond
+       ((equal inner "__unk__") (cons t "__unk__"))
        ((and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "pid")) (cons t inner))
        ((xa-gtyp-narrow-scalar-ok-p inner "pid") (cons t "pid"))
        (t (cons t "__err__"))))
@@ -359263,18 +359283,21 @@ RH U2 ^ !RH0 xA8w
     ((equal bn "u8-vecp") (if (xa-gtyp-narrow-scalar-ok-p inner "u8-vec") (cons t "u8-vec") (cons t "__err__")))
     ((equal bn "pvecp")
      (cond
+       ((equal inner "__unk__") (cons t (list "g" "pvec" (list "__unk__"))))
        ((or (equal inner "pvec") (and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "pvec")))
         (cons t inner))
        ((null inner0) nil)
        (t (cons t "pvec"))))
     ((equal bn "mapp")
      (cond
+       ((equal inner "__unk__") (cons t (list "g" "map" (list "__unk__" "__unk__"))))
        ((or (equal inner "map") (xa-gtrec-term-p inner) (and (pairp inner) (or (equal (car inner) "g") (equal (car inner) "m")) (equal (nth 1 inner) "map")))
         (cons t inner))
        ((null inner0) nil)
        (t (cons t "map"))))
     ((equal bn "pairp")
      (cond
+       ((equal inner "__unk__") (cons t (list "g" "pair" (list "__unk__" "__unk__"))))
        ((or (equal inner "pair") (equal inner "list")
             (and (pairp inner) (or (equal (car inner) "g") (equal (car inner) "h"))
                  (or (equal (nth 1 inner) "pair") (equal (nth 1 inner) "list"))))
@@ -359283,23 +359306,27 @@ RH U2 ^ !RH0 xA8w
        (t (cons t "pair"))))
     ((equal bn "functionp")
      (cond
+       ((equal inner "__unk__") (cons t "__unk__"))
        ((or (equal inner "fn") (and (pairp inner) (equal (car inner) "fn")))
         (cons t inner))
        ((null inner0) nil)
        (t (cons t "fn"))))
     ((equal bn "futurep")
      (cond
+       ((equal inner "__unk__") (cons t (list "g" "future" (list "__unk__"))))
        ((or (equal inner "future") (and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "future")))
         (cons t inner))
        ((null inner0) nil)
        (t (cons t "future"))))
     ((or (equal bn "vecp") (equal bn "__xa_plain_vec_p"))
      (cond
+       ((equal inner "__unk__") (cons t (list "g" "vec" (list "__unk__"))))
        ((or (equal inner "vec")
             (equal inner "pvec")
             (and (stringp inner) (xa-typ-is-struct-p inner))
             (and (pairp inner) (equal (car inner) "h") (equal (nth 1 inner) "vec"))
             (and (pairp inner) (equal (car inner) "g")
+                 (not (xa-gtrec-name-p (nth 1 inner)))
                  (not (xa-str-in (nth 1 inner) "list" "pair" "map" "future" "pid"))))
         (cons t inner))
        ((null inner0) nil)
@@ -366535,9 +366562,15 @@ RH U2 ^ !RH0 xA8w
         ((or (equal hn "__xa_contract_fail") (equal hn "__xa_b_error"))
          (cons rem (cdr (xa-gtyp-eval expr env nil state dyn))))
         ((equal hn "__xa_uniq")
-         (if (and (pairp (cdr args)) (pairp (cdr (cdr args))))
-           (cons rem (xa-gtyp-chk-ret expr env exp state dyn))
-           (cons (if (pairp (cdr args)) (cons (list (nth 1 args) env exp) rem) rem) dyn)))
+         (let ((mspec (xa-mty-marker-spec args)))
+           (cond
+             ((and (pairp mspec) (equal (str (car mspec)) "__xa_mexh") (pairp (cdr args)))
+              (let* ((r (xa-mty-sync (nth 1 mspec) env state dyn))
+                     (_a (xa-mty-analyze (car r) (nth 2 mspec) (nth 3 mspec) (xa-mty-cx state (cdr r)))))
+                (cons (cons (list (nth 1 args) env exp) rem) (cdr r))))
+             ((and (pairp (cdr args)) (pairp (cdr (cdr args))))
+              (cons rem (xa-gtyp-chk-ret expr env exp state dyn)))
+             (t (cons (if (pairp (cdr args)) (cons (list (nth 1 args) env exp) rem) rem) dyn)))))
         (t (cons rem (xa-gtyp-chk-ret expr env exp state dyn))))
       (cons rem (xa-gtyp-chk-ret expr env exp state dyn)))))
 
@@ -369150,7 +369183,9 @@ RH U2 ^ !RH0 xA8w
                   (strict-pid
                    (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
                      (if (nth 3 ap)
-                       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
+                       (let* ((r0 (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap)))
+                              (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (cdr r0))))
+                         (cons (car r0) dyn1))
                        (let* ((tl (xa-gtyp-deref (cdr (xa-gtyp-split-last (cdr arg_vals) nil)) (car dyn)))
                               (_rt (if (and sp (pairp tl) (equal (car tl) "tp"))
                                      (error
@@ -369168,7 +369203,9 @@ RH U2 ^ !RH0 xA8w
                   (strict-mono
                    (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
                      (if (nth 3 ap)
-                       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
+                       (let* ((r0 (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap)))
+                              (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (cdr r0))))
+                         (cons (car r0) dyn1))
                        (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
                          (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
                   (t
@@ -372950,7 +372987,7 @@ RH U2 ^ !RH0 xA8w
     (cond
       ((and isopt (pairp in) (equal (car in) "?")) (xa-gtyp-f64p-kind in subst))
       ((xa-mty-nt-member-p in (xa-sb-get-val " ?st0" subst)) 'keep)
-      ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "num")) 'f64)
+      ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "__unk__" "num")) 'f64)
       ((and (pairp in) (equal (car in) "uv")) (if isopt 'f64 'keep))
       ((pairp in) (if (xa-str-in (car in) "g" "fn" "h" "values") 'dead 'keep))
       (t 'dead))))
@@ -402517,14 +402554,70 @@ RH U2 ^ !RH0 xA8w
          (xa-mty-open-or-inf-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
         (t (xa-mty-open-or-inf-p rem subst (+ n 1)))))))
 
-;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
-;; must keep every obligation the member owes (`xa-mty-chk-widen`).
+;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+;; keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
 (def xa-mty-clip (idxs ms term cx acc)
   (if (null idxs)
     (reverse acc)
     (let ((m (nth (car idxs) ms)))
       (xa-mty-clip (cdr idxs) ms term cx
-        (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m (xa-mty-chk-widen m term cx)) acc)))))
+        (cons
+          (cond
+            ((or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m)
+            ((equal m "__unk__") (xa-mty-clip-unk-eval term (nth 0 cx) nil))
+            (t (xa-mty-chk-widen m term cx)))
+          acc)))))
+
+;; Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+;; bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+(def xa-mty-clip-unk-eval (t0 subst kstk)
+  (let ((d (xa-gtyp-deref t0 subst)))
+    (cond
+      ((null d) (xa-mty-clip-unk-cont "__unk__" subst kstk))
+      ((xa-str-in d "vec" "tuple") (xa-mty-clip-unk-cont (list "g" "vec" (list "__unk__")) subst kstk))
+      ((equal d "pair") (xa-mty-clip-unk-cont (list "g" "pair" (list "__unk__" "__unk__")) subst kstk))
+      ((equal d "list") (xa-mty-clip-unk-cont (list "g" "list" (list "__unk__")) subst kstk))
+      ((equal d "map") (xa-mty-clip-unk-cont (list "g" "map" (list "__unk__" "__unk__")) subst kstk))
+      ((equal d "pvec") (xa-mty-clip-unk-cont (list "g" "pvec" (list "__unk__")) subst kstk))
+      ((equal d "future") (xa-mty-clip-unk-cont (list "g" "future" (list "__unk__")) subst kstk))
+      ((xa-str-in d "fn" "pid") (xa-mty-clip-unk-cont "__unk__" subst kstk))
+      ((and (pairp d) (equal (car d) "?") (pairp (cdr d)))
+       (xa-mty-clip-unk-eval (nth 1 d) subst (cons (list 'opt) kstk)))
+      ((and (pairp d) (equal (car d) "or") (pairp (cdr d)) (pairp (nth 1 d)))
+       (let ((ms (nth 1 d)))
+         (xa-mty-clip-unk-eval (car ms) subst (cons (list 'or nil (cdr ms)) kstk))))
+      ((xa-gtrec-term-p d)
+       (let* ((fv (xa-gtrec-flat d subst))
+              (fs (xa-gtrec-f-fields fv)))
+         (if (null fs)
+           (xa-mty-clip-unk-cont d subst kstk)
+           (xa-mty-clip-unk-eval (nth 2 (car fs)) subst (cons (list 'rec (car fs) nil (cdr fs) fv) kstk)))))
+      (t (xa-mty-clip-unk-cont d subst kstk)))))
+
+;; Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`.
+(def xa-mty-clip-unk-cont (val subst kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((eq kind 'opt) (xa-mty-clip-unk-cont (xa-gtyp-mk-opt val) subst rem))
+        ((eq kind 'or)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mty-clip-unk-cont (xa-gtyp-mk-or (reverse ndone)) subst rem)
+             (xa-mty-clip-unk-eval (car todo) subst (cons (list 'or ndone (cdr todo)) rem)))))
+        (t
+         (let* ((f0 (nth 1 fr))
+                (nf (list (nth 0 f0) (nth 1 f0) val))
+                (ndone (cons nf (nth 2 fr)))
+                (todo (nth 3 fr))
+                (fv (nth 4 fr)))
+           (if (null todo)
+             (xa-mty-clip-unk-cont (xa-gtrec-mk (reverse ndone) (nth 1 fv) (nth 2 fv) (nth 3 fv)) subst rem)
+             (xa-mty-clip-unk-eval (nth 2 (car todo)) subst (cons (list 'rec (car todo) ndone (cdr todo) fv) rem)))))))))
 
 ;; Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
 ;; `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
@@ -402607,6 +402700,7 @@ RH U2 ^ !RH0 xA8w
 (def xa-mty-member-field (m k mode cx)
   (cond
     ((null m) nil)
+    ((equal m "__unk__") (if (equal mode "opt") (xa-gtyp-mk-opt "__unk__") "__unk__"))
     ((and (pairp m) (equal (car m) "g") (xa-gtrec-name-p (nth 1 m)))
      (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
             (rf (xa-gtrec-field (xa-gtrec-f-fields fv) k)))

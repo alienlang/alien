@@ -1703,7 +1703,9 @@ function xaGtypEvalApplyLike(hn, args_orig, arg_vals, env, state, dyn) {
     const r = (al_truthy(strictPid) ? (() => {
       const ap = xaGtypApplyArgs(ft0, tail(arg_vals), remOrig, env, state, dyn);
       if (al_truthy(nth(3n, ap))) {
-        return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
+        const r0 = xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
+        const dyn1 = xaGtypChkApplyClaims(hn, tail(arg_vals), remOrig, nth(1n, ft0), env, state, tail(r0));
+        return cons(head(r0), dyn1);
       } else {
         const tl = xaGtypDeref(tail(xaGtypSplitLast(tail(arg_vals), null)), head(dyn));
         const _rt = (
@@ -1717,7 +1719,9 @@ function xaGtypEvalApplyLike(hn, args_orig, arg_vals, env, state, dyn) {
     })() : (al_truthy(hasVn) ? xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn) : (al_truthy(strictMono) ? (() => {
       const ap = xaGtypApplyArgs(ft0, tail(arg_vals), remOrig, env, state, dyn);
       if (al_truthy(nth(3n, ap))) {
-        return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
+        const r0 = xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
+        const dyn1 = xaGtypChkApplyClaims(hn, tail(arg_vals), remOrig, nth(1n, ft0), env, state, tail(r0));
+        return cons(head(r0), dyn1);
       } else {
         const dyn1 = xaGtypChkApplyClaims(hn, tail(arg_vals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
         return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, dyn1);

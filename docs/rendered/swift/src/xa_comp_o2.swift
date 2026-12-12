@@ -4123,7 +4123,9 @@ func xaGtypF64pKind(_ tp0: Any?, _ subst: Any?) -> Any? {
         return xaGtypF64pKind(`in`, subst)
     } else if (xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst))) != nil {
         return "keep"
-    } else if (`in` == nil || `in` == 0 || (xaStrIn(`in`, "f64", "float", "any", "__err__", "num")) != nil) {
+    } else if (`in` == nil ||
+        `in` == 0 ||
+        (xaStrIn(`in`, "f64", "float", "any", "__err__", "__unk__", "num")) != nil) {
         return "f64"
     } else if (pairp(`in`) && `in`.0 == "uv") {
         if isopt != nil {

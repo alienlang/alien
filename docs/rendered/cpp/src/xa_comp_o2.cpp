@@ -5808,7 +5808,7 @@ inline std::string al_string_downcase(std::string s) {
     return al_sym("keep");
   } else if (al_is_null(in) ||
     al_equal(in, int64_t{0}) ||
-    al_truthy(xa_str_in(in, "f64", "float", "any", "__err__", "num"))) {
+    al_truthy(xa_str_in(in, "f64", "float", "any", "__err__", "__unk__", "num"))) {
     return al_sym("f64");
   } else if (al_is_pair(in) && al_equal(al_head(in), "uv")) {
     if (al_truthy(isopt)) {

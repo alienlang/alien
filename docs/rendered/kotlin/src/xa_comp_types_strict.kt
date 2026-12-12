@@ -1902,7 +1902,9 @@ fun xaGtypEvalApplyLike(hn: Any?, args_orig: Any?, arg_vals: Any?, env: Any?, st
                     strictPid != null -> {
                         val ap = xaGtypApplyArgs(ft0, arg_vals.second, remOrig, env, state, dyn)
                         if ((nth(3L, ap)) != null) {
-                            xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
+                            val r0 = xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
+                            val dyn1 = xaGtypChkApplyClaims(hn, arg_vals.second, remOrig, nth(1L, ft0), env, state, r0.second)
+                            Pair(r0.first, dyn1)
                         } else {
                             val tl = xaGtypDeref((xaGtypSplitLast(arg_vals.second, null)).second, dyn.first)
                             val _rt = if (sp != null && pairp(tl) && tl.first == "tp") error("Type error in " + state[0] + ": " + hn + " spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, dyn.first, null)) else true
@@ -1916,7 +1918,9 @@ fun xaGtypEvalApplyLike(hn: Any?, args_orig: Any?, arg_vals: Any?, env: Any?, st
                     strictMono != null -> {
                         val ap = xaGtypApplyArgs(ft0, arg_vals.second, remOrig, env, state, dyn)
                         if ((nth(3L, ap)) != null) {
-                            xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
+                            val r0 = xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, nth(2L, ap))
+                            val dyn1 = xaGtypChkApplyClaims(hn, arg_vals.second, remOrig, nth(1L, ft0), env, state, r0.second)
+                            Pair(r0.first, dyn1)
                         } else {
                             val dyn1 = xaGtypChkApplyClaims(hn, arg_vals.second, remOrig, nth(1L, ft0), env, state, nth(2L, ap))
                             xaGtypCallFnType(hn, ft0, nth(0L, ap), nth(1L, ap), env, state, dyn1)

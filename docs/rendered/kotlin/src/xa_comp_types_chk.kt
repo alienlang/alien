@@ -1303,10 +1303,19 @@ private fun xaGtypChkElseArm(hd: Any?, args: Any?, expr: Any?, env: Any?, exp: A
                 return Pair(rem, (xaGtypEval(expr, env, null, state, dyn)).second)
             }
             hn == "__xa_uniq" -> {
-                if (pairp(args.second) && pairp(args.second.second)) {
-                    return Pair(rem, xaGtypChkRet(expr, env, exp, state, dyn))
-                } else {
-                    return Pair(if (pairp(args.second)) Pair(listOf(nth(1L, args), env, exp), rem) else rem, dyn)
+                val mspec = xaMtyMarkerSpec(args)
+                when {
+                    (pairp(mspec) && mspec.first.toString() == "__xa_mexh" && pairp(args.second)) -> {
+                        val r = xaMtySync(nth(1L, mspec), env, state, dyn)
+                        val _a = xaMtyAnalyze(r.first, nth(2L, mspec), nth(3L, mspec), xaMtyCx(state, r.second))
+                        return Pair(Pair(listOf(nth(1L, args), env, exp), rem), r.second)
+                    }
+                    (pairp(args.second) && pairp(args.second.second)) -> {
+                        return Pair(rem, xaGtypChkRet(expr, env, exp, state, dyn))
+                    }
+                    else -> {
+                        return Pair(if (pairp(args.second)) Pair(listOf(nth(1L, args), env, exp), rem) else rem, dyn)
+                    }
                 }
             }
             else -> {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2110,21 +2110,88 @@ pub fn xa_mty_open_or_inf_p(stk: Val, subst: Val, n: Val) -> Val {
     }
 }
 
-/// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
-/// must keep every obligation the member owes (`xa-mty-chk-widen`).
+/// Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+/// keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
 pub fn xa_mty_clip(idxs: Val, ms: Val, term: Val, cx: Val, acc: Val) -> Val {
     if idxs.is_none() {
         reverse(acc)
     } else {
         let m = nth(head(idxs), ms);
         xa_mty_clip(tail(idxs), ms, term, cx, cons(
-            if (al_truthy(&(xa_mty_sub_p(m, term, cx))) || al_truthy(&(xa_mty_same_adt_p(m, term, cx)))) {
-                m
-            } else {
-                xa_mty_chk_widen(m, term, cx)
-            },
+            (if (al_truthy(&(xa_mty_sub_p(m, term, cx))) || al_truthy(&(xa_mty_same_adt_p(m, term, cx)))) { m } else { (if (m == "__unk__") { xa_mty_clip_unk_eval(term, nth(0, cx), None) } else { xa_mty_chk_widen(m, term, cx) }) }),
             acc
         ))
+    }
+}
+
+/// Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+/// bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+pub fn xa_mty_clip_unk_eval(t0: Val, subst: Val, kstk: Val) -> Val {
+    let d = xa_gtyp_deref(t0, subst);
+    if d.is_none() {
+        xa_mty_clip_unk_cont("__unk__", subst, kstk)
+    } else if al_truthy(&(xa_str_in(d, "vec", "tuple"))) {
+        xa_mty_clip_unk_cont(vec!["g", "vec", vec!["__unk__"]], subst, kstk)
+    } else if (d == "pair") {
+        xa_mty_clip_unk_cont(vec!["g", "pair", vec!["__unk__", "__unk__"]], subst, kstk)
+    } else if (d == "list") {
+        xa_mty_clip_unk_cont(vec!["g", "list", vec!["__unk__"]], subst, kstk)
+    } else if (d == "map") {
+        xa_mty_clip_unk_cont(vec!["g", "map", vec!["__unk__", "__unk__"]], subst, kstk)
+    } else if (d == "pvec") {
+        xa_mty_clip_unk_cont(vec!["g", "pvec", vec!["__unk__"]], subst, kstk)
+    } else if (d == "future") {
+        xa_mty_clip_unk_cont(vec!["g", "future", vec!["__unk__"]], subst, kstk)
+    } else if al_truthy(&(xa_str_in(d, "fn", "pid"))) {
+        xa_mty_clip_unk_cont("__unk__", subst, kstk)
+    } else if (pairp(d) && (head(d) == "?") && pairp(tail(d))) {
+        xa_mty_clip_unk_eval(nth(1, d), subst, cons(vec![sym("opt")], kstk))
+    } else if (pairp(d) && (head(d) == "or") && pairp(tail(d)) && pairp(nth(1, d))) {
+        let ms = nth(1, d);
+        xa_mty_clip_unk_eval(head(ms), subst, cons(vec![sym("or"), None, tail(ms)], kstk))
+    } else if al_truthy(&(xa_gtrec_term_p(d))) {
+        let fv = xa_gtrec_flat(d, subst);
+        let fs = xa_gtrec_f_fields(fv);
+        if fs.is_none() {
+            xa_mty_clip_unk_cont(d, subst, kstk)
+        } else {
+            xa_mty_clip_unk_eval(nth(2, head(fs)), subst, cons(vec![sym("rec"), head(fs), None, tail(fs), fv], kstk))
+        }
+    } else {
+        xa_mty_clip_unk_cont(d, subst, kstk)
+    }
+}
+
+/// Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`.
+pub fn xa_mty_clip_unk_cont(val: Val, subst: Val, kstk: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        let kind = head(fr);
+        if al_eq(kind, sym("opt")) {
+            xa_mty_clip_unk_cont(xa_gtyp_mk_opt(val), subst, rem)
+        } else if al_eq(kind, sym("or")) {
+            let ndone = cons(val, nth(1, fr));
+            let todo = nth(2, fr);
+            if todo.is_none() {
+                xa_mty_clip_unk_cont(xa_gtyp_mk_or(reverse(ndone)), subst, rem)
+            } else {
+                xa_mty_clip_unk_eval(head(todo), subst, cons(vec![sym("or"), ndone, tail(todo)], rem))
+            }
+        } else {
+            let f0 = nth(1, fr);
+            let nf = vec![nth(0, f0), nth(1, f0), val];
+            let ndone = cons(nf, nth(2, fr));
+            let todo = nth(3, fr);
+            let fv = nth(4, fr);
+            if todo.is_none() {
+                xa_mty_clip_unk_cont(xa_gtrec_mk(reverse(ndone), nth(1, fv), nth(2, fv), nth(3, fv)), subst, rem)
+            } else {
+                xa_mty_clip_unk_eval(nth(2, head(todo)), subst, cons(vec![sym("rec"), head(todo), ndone, tail(todo), fv], rem))
+            }
+        }
     }
 }
 
@@ -2246,6 +2313,12 @@ pub fn xa_mty_nils(n: Val, acc: Val) -> Val {
 pub fn xa_mty_member_field(m: Val, k: Val, mode: Val, cx: Val) -> Val {
     if m.is_none() {
         None
+    } else if (m == "__unk__") {
+        if (mode == "opt") {
+            xa_gtyp_mk_opt("__unk__")
+        } else {
+            "__unk__"
+        }
     } else if (pairp(m) && (head(m) == "g") && al_truthy(&(xa_gtrec_name_p(nth(1, m))))) {
         let fv = xa_gtrec_flat(m, nth(0, cx));
         let rf = xa_gtrec_field(xa_gtrec_f_fields(fv), k);

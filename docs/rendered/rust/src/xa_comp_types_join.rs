@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -18,6 +18,18 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// Joins opaque `"__unk__"` with `other`, preserving closed union only when `other` carries a negative effect obligation or typed pid.
+pub fn xa_gtyp_join_unk(d1: Val, d2: Val, subst: Val) -> Val {
+    if (al_truthy(&(xa_gtyp_eff_claim_neg_p(d1, subst))) ||
+        al_truthy(&(xa_gtyp_eff_claim_neg_p(d2, subst))) ||
+        al_truthy(&(xa_gtyp_type_has_typed_pid_p(d1, subst))) ||
+        al_truthy(&(xa_gtyp_type_has_typed_pid_p(d2, subst)))) {
+        xa_gtyp_mk_or_in(vec![d1, d2], subst)
+    } else {
+        "__unk__"
+    }
+}
+
 /// Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 /// preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
 /// heterogeneous vector literal slots element-wise, unifies `"uv"`s, rejects two differing nominal effect arguments outright
@@ -33,6 +45,8 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
         xa_gtyp_join_cont(d2, kstk, dyn_, n1, strict_p)
     } else if (d2 == "__err__") {
         xa_gtyp_join_cont(d1, kstk, dyn_, n1, strict_p)
+    } else if ((d1 == "__unk__") || (d2 == "__unk__")) {
+        xa_gtyp_join_cont(xa_gtyp_join_unk(d1, d2, subst), kstk, dyn_, n1, strict_p)
     } else if ((d1.is_none() || al_truthy(&(xa_gtyp_ea_p(d1)))) && pairp(d2) && (head(d2) == "eff")) {
         xa_gtyp_join_cont(d2, kstk, dyn_, n1, strict_p)
     } else if ((d2.is_none() || al_truthy(&(xa_gtyp_ea_p(d2)))) && pairp(d1) && (head(d1) == "eff")) {
@@ -957,10 +971,17 @@ pub fn xa_gtyp_narrow_struct_type(base: Val, cur: Val, truth: Val, strict: Val, 
             } else {
                 None
             }
-        } else if al_truthy(&(xa_gtyp_nom_claim_p(concat("struct:", base), subst))) {
+        } else if (al_truthy(&(xa_gtyp_nom_claim_p(concat("struct:", base), subst))) ||
+            al_truthy(&(xa_gtyp_nom_negclaim_p(concat("struct:", base), subst)))) {
+            None
+        } else if (al_truthy(&(boxed)) &&
+            (!strict.is_none()) &&
+            al_truthy(&(xa_gtyp_subst_strict_p(subst))) &&
+            (!(inner == "__err__"))) {
             None
         } else if (strict.is_none() ||
             inner.is_none() ||
+            (boxed.is_none() && (inner == "__unk__")) ||
             (inner == "vec") ||
             (inner == "__err__") ||
             (pairp(inner) && ((head(inner) == "uv") || (head(inner) == "u")))) {
@@ -975,13 +996,16 @@ pub fn xa_gtyp_narrow_struct_type(base: Val, cur: Val, truth: Val, strict: Val, 
     }
 }
 
-/// Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
+/// Reports whether `inner` is unknown (`any`/`__unk__`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
 pub fn xa_gtyp_narrow_scalar_ok_p(inner: Val, target: Val) -> Val {
     (
         inner.is_none() ||
         (
             (inner == target) ||
-            ((inner == "__err__") || (pairp(inner) && ((head(inner) == "uv") || (head(inner) == "u"))))
+            (
+                (inner == "__err__") ||
+                ((inner == "__unk__") || (pairp(inner) && ((head(inner) == "uv") || (head(inner) == "u"))))
+            )
         )
     )
 }
@@ -1103,7 +1127,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
                 ((bn == "f64p") && (inner == "f64")) ||
                 ((bn == "numberp") && ((inner == "i64") || (inner == "int"))) ||
                 ((bn == "integerp") && ((inner == "i64") || (inner == "int"))) ||
-                ((bn == "symbolp") && (inner == "sym")) ||
+                ((bn == "symbolp") && ((inner == "sym") || al_truthy(&(xa_sym_lit_p(inner))))) ||
                 ((bn == "slicep") && (inner == "slice")) ||
                 ((bn == "strbufp") && (inner == "strbuf")) ||
                 ((bn == "ext-bytes-p") && (inner == "ext-bytes")) ||
@@ -1132,6 +1156,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
                         (pairp(inner) && (head(inner) == "h") && (nth(1, inner) == "vec")) ||
                         (pairp(inner) &&
                             (head(inner) == "g") &&
+                            (!(al_truthy(&(xa_gtrec_name_p(nth(1, inner)))))) &&
                             (!(al_truthy(&(xa_str_in(nth(1, inner), "list", "pair", "map", "pvec", "future", "pid")))))))))) {
             cons(true, "nil")
         } else {
@@ -1158,6 +1183,8 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
     } else if (bn == "numberp") {
         if al_truthy(&(xa_str_in(inner, "i64", "int", "num", "f64"))) {
             cons(true, inner)
+        } else if (inner == "__unk__") {
+            cons(true, "int")
         } else {
             None
         }
@@ -1181,6 +1208,8 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
     } else if (bn == "symbolp") {
         if ((inner == "bool") || (inner == "nil")) {
             None
+        } else if al_truthy(&(xa_sym_lit_p(inner))) {
+            cons(true, inner)
         } else if al_truthy(&(xa_gtyp_narrow_scalar_ok_p(inner, "sym"))) {
             cons(true, "sym")
         } else {
@@ -1205,7 +1234,9 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "__err__")
         }
     } else if (bn == "pidp") {
-        if (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pid")) {
+        if (inner == "__unk__") {
+            cons(true, "__unk__")
+        } else if (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pid")) {
             cons(true, inner)
         } else if al_truthy(&(xa_gtyp_narrow_scalar_ok_p(inner, "pid"))) {
             cons(true, "pid")
@@ -1243,7 +1274,9 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "__err__")
         }
     } else if (bn == "pvecp") {
-        if ((inner == "pvec") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pvec"))) {
+        if (inner == "__unk__") {
+            cons(true, vec!["g", "pvec", vec!["__unk__"]])
+        } else if ((inner == "pvec") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pvec"))) {
             cons(true, inner)
         } else if inner0.is_none() {
             None
@@ -1251,7 +1284,9 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "pvec")
         }
     } else if (bn == "mapp") {
-        if ((inner == "map") ||
+        if (inner == "__unk__") {
+            cons(true, vec!["g", "map", vec!["__unk__", "__unk__"]])
+        } else if ((inner == "map") ||
             al_truthy(&(xa_gtrec_term_p(inner))) ||
             (pairp(inner) && ((head(inner) == "g") || (head(inner) == "m")) && (nth(1, inner) == "map"))) {
             cons(true, inner)
@@ -1261,7 +1296,9 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "map")
         }
     } else if (bn == "pairp") {
-        if ((inner == "pair") ||
+        if (inner == "__unk__") {
+            cons(true, vec!["g", "pair", vec!["__unk__", "__unk__"]])
+        } else if ((inner == "pair") ||
             (inner == "list") ||
             (pairp(inner) &&
                 ((head(inner) == "g") || (head(inner) == "h")) &&
@@ -1273,7 +1310,9 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "pair")
         }
     } else if (bn == "functionp") {
-        if ((inner == "fn") || (pairp(inner) && (head(inner) == "fn"))) {
+        if (inner == "__unk__") {
+            cons(true, "__unk__")
+        } else if ((inner == "fn") || (pairp(inner) && (head(inner) == "fn"))) {
             cons(true, inner)
         } else if inner0.is_none() {
             None
@@ -1281,7 +1320,9 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "fn")
         }
     } else if (bn == "futurep") {
-        if ((inner == "future") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "future"))) {
+        if (inner == "__unk__") {
+            cons(true, vec!["g", "future", vec!["__unk__"]])
+        } else if ((inner == "future") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "future"))) {
             cons(true, inner)
         } else if inner0.is_none() {
             None
@@ -1289,12 +1330,15 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
             cons(true, "future")
         }
     } else if ((bn == "vecp") || (bn == "__xa_plain_vec_p")) {
-        if ((inner == "vec") ||
+        if (inner == "__unk__") {
+            cons(true, vec!["g", "vec", vec!["__unk__"]])
+        } else if ((inner == "vec") ||
             (inner == "pvec") ||
             (stringp(inner) && al_truthy(&(xa_typ_is_struct_p(inner)))) ||
             (pairp(inner) && (head(inner) == "h") && (nth(1, inner) == "vec")) ||
             (pairp(inner) &&
                 (head(inner) == "g") &&
+                (!(al_truthy(&(xa_gtrec_name_p(nth(1, inner)))))) &&
                 (!(al_truthy(&(xa_str_in(nth(1, inner), "list", "pair", "map", "future", "pid"))))))) {
             cons(true, inner)
         } else if inner0.is_none() {

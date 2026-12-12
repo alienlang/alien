@@ -1047,7 +1047,12 @@ private func xaGtypChkElseArm(_ hd: Any?, _ args: Any?, _ expr: Any?, _ env: Any
         } else if (hn == "__xa_contract_fail" || hn == "__xa_b_error") {
             return (rem, (xaGtypEval(expr, env, nil, state, dyn)).1)
         } else if hn == "__xa_uniq" {
-            if (pairp(args.1) && pairp(args.1.1)) {
+            let mspec = xaMtyMarkerSpec(args)
+            if (pairp(mspec) && String(mspec.0) == "__xa_mexh" && pairp(args.1)) {
+                let r = xaMtySync(nth(1, mspec), env, state, dyn)
+                let _a = xaMtyAnalyze(r.0, nth(2, mspec), nth(3, mspec), xaMtyCx(state, r.1))
+                return (([nth(1, args), env, exp], rem), r.1)
+            } else if (pairp(args.1) && pairp(args.1.1)) {
                 return (rem, xaGtypChkRet(expr, env, exp, state, dyn))
             } else {
                 return ((pairp(args.1) ? ([nth(1, args), env, exp], rem) : rem), dyn)

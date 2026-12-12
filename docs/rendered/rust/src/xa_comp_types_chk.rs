@@ -1127,7 +1127,12 @@ fn xa_gtyp_chk_else_arm(hd: Val, args: Val, expr: Val, env: Val, exp: Val, rem: 
         } else if ((hn == "__xa_contract_fail") || (hn == "__xa_b_error")) {
             cons(rem, tail(xa_gtyp_eval(expr, env, None, state, dyn_)))
         } else if (hn == "__xa_uniq") {
-            if (pairp(tail(args)) && pairp(tail(tail(args)))) {
+            let mspec = xa_mty_marker_spec(args);
+            if (pairp(mspec) && (head(mspec).to_string() == "__xa_mexh") && pairp(tail(args))) {
+                let r = xa_mty_sync(nth(1, mspec), env, state, dyn_);
+                let _a = xa_mty_analyze(head(r), nth(2, mspec), nth(3, mspec), xa_mty_cx(state, tail(r)));
+                cons(cons(vec![nth(1, args), env, exp], rem), tail(r))
+            } else if (pairp(tail(args)) && pairp(tail(tail(args)))) {
                 cons(rem, xa_gtyp_chk_ret(expr, env, exp, state, dyn_))
             } else {
                 cons((if pairp(tail(args)) { cons(vec![nth(1, args), env, exp], rem) } else { rem }), dyn_)
