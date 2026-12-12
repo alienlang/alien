@@ -44,7 +44,7 @@
   (string-join
     (append
       (list "(def id1 ((x i64)) -> i64 !io (if (fx< x 0) (print \"x\") nil) x)"
-            "(def- huge-i64 ((x i64)) -> i64 !io"
+            "(def huge-i64 ((x i64)) -> i64 !io"
             "  (let* ("
             "    (v0 (fx+ x 1))")
       (append
