@@ -2415,7 +2415,8 @@
 
 (def- xa-air-ptw-twin-attrs (attrs acc)
   (if (null attrs)
-    (reverse acc)
+    (let ((res (reverse acc)))
+      (if (xa-air-v-has-attr-p res "mod-local") res (cons "mod-local" res)))
     (let ((a (car attrs)))
       (if (or (equal a "entry") (equal a "ffi-export"))
         (xa-air-ptw-twin-attrs (cdr attrs) acc)
