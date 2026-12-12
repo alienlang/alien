@@ -3112,14 +3112,17 @@ def xa_air_lin_sub_ts(bts, ts):
         else:
             return sym("bad")
 
-# Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+# Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow.
 def xa_air_lin_sub(ea, eb, cshift):
-    c0 = ((head(ea) - head(eb)) - cshift)
-    ts = (xa_air_lin_sub_ts(tail(eb), tail(ea)) if al_truthy(xa_air_lin_ok_p(c0)) else sym("bad"))
-    if al_eq(ts, sym("bad")):
+    if ((ea is None) or (eb is None)):
         return None
     else:
-        return cons(c0, ts)
+        c0 = ((head(ea) - head(eb)) - cshift)
+        ts = (xa_air_lin_sub_ts(tail(eb), tail(ea)) if al_truthy(xa_air_lin_ok_p(c0)) else sym("bad"))
+        if al_eq(ts, sym("bad")):
+            return None
+        else:
+            return cons(c0, ts)
 
 # Partition term alist `ts` into `(pos . neg)` with positive magnitudes on both sides.
 # local

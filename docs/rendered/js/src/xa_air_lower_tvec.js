@@ -3645,7 +3645,9 @@ function xaAirWproofLEval(fi, op, fuel) {
     return null;
   } else if ((ins === null)) {
     return xaAirWproofLEvalParam(fi, r, fuel);
-  } else if ((al_equal(o, "h.const") && al_eq(xaAirVOpTag(head(args)), sym("imm-i")))) {
+  } else if ((al_equal(o, "h.const") &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-i")) &&
+    al_truthy(xaAirLinOkP(xaAirVOpArg1(head(args)))))) {
     return cons(xaAirVOpArg1(head(args)), null);
   } else if ((stringp(cn) &&
     (al_equal(cn, "rt_b_len") || al_truthy(xaAirH2lVsTlenRtP(cn))) &&
@@ -3733,7 +3735,10 @@ function xaAirWproofLEvalEds(fi, eds, j, fuel, acc, first) {
       return null;
     } else if ((al_truthy(first) || al_equal(e, acc))) {
       return xaAirWproofLEvalEds(fi, tail(eds), j, fuel, e, null);
-    } else if (al_truthy(xaAirWproofRelEqP(xaAirLinSub(e, acc, 0n), cons(0n, null)))) {
+    } else if (al_truthy((() => {
+      const d = xaAirLinSub(e, acc, 0n);
+      return (pairp(d) && (al_bool((head(d) === 0n)) && al_bool((tail(d) === null))));
+    })())) {
       return xaAirWproofLEvalEds(fi, tail(eds), j, fuel, acc, null);
     } else {
       return null;

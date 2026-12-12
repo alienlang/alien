@@ -1126,7 +1126,15 @@ private fun xaAirRtW2pLockPart05(): Any? {
                                                 listOf("nv", "i64", listOf("load", "i64", listOf("i64->ptr", "cur"), 8L)),
                                                 listOf("fnv", "i64", listOf("call", "rt_w1s_freeze_val", "nv"))
                                             ),
-                                            listOf("store", "i64", listOf("i64->ptr", "cur"), 8L, "fnv"),
+                                            listOf(
+                                                "if",
+                                                listOf("!=", "fnv", "nv"),
+                                                listOf(
+                                                    "progn",
+                                                    listOf("store", "i64", listOf("i64->ptr", "cur"), 8L, "fnv"),
+                                                    listOf("set!", "need_gc", 1L)
+                                                )
+                                            ),
                                             listOf("set!", "pa", listOf("+", "cur", 24L))
                                         )
                                     ),
@@ -1193,6 +1201,7 @@ private fun xaAirRtW2pLockPart05(): Any? {
                                             listOf("fnv", "i64", listOf("call", "rt_w1s_freeze_val", "nv")),
                                             listOf("head", "i64", listOf("loadx", "i64", listOf("i64->ptr", "bkts"), "wbkt", 8L, 0L))
                                         ),
+                                        listOf("if", listOf("!=", "fnv", "nv"), listOf("set!", "need_gc", 1L)),
                                         listOf("store", "i64", listOf("i64->ptr", "wcur"), 8L, "fnv"),
                                         listOf("store", "i64", listOf("i64->ptr", "wcur"), 24L, "head"),
                                         listOf("storex", "i64", listOf("i64->ptr", "bkts"), "wbkt", 8L, 0L, "wcur")

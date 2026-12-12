@@ -3677,14 +3677,18 @@ function xaAirLinSubTs(bts, ts) {
   }
 }
 
-/** Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow. */
+/** Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow. */
 function xaAirLinSub(ea, eb, cshift) {
-  const c0 = ((head(ea) - head(eb)) - cshift);
-  const ts = (al_truthy(xaAirLinOkP(c0)) ? xaAirLinSubTs(tail(eb), tail(ea)) : sym("bad"));
-  if (al_eq(ts, sym("bad"))) {
+  if (((ea === null) || (eb === null))) {
     return null;
   } else {
-    return cons(c0, ts);
+    const c0 = ((head(ea) - head(eb)) - cshift);
+    const ts = (al_truthy(xaAirLinOkP(c0)) ? xaAirLinSubTs(tail(eb), tail(ea)) : sym("bad"));
+    if (al_eq(ts, sym("bad"))) {
+      return null;
+    } else {
+      return cons(c0, ts);
+    }
   }
 }
 

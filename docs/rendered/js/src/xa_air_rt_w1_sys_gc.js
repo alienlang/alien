@@ -2574,6 +2574,16 @@ function xaAirRtW1sGcArenaRoutinesPart06() {
         ],
         [sym("tc-store"), sym("remset-count"), sym("cnt")]
       ],
+      [
+        sym("if"),
+        [sym("u>"), sym("to_p"), sym("ob0")],
+        [
+          sym("memset"),
+          [sym("i64->ptr"), sym("ob0")],
+          [sym("trunc"), sym("i8"), 0n],
+          [sym("-"), sym("to_p"), sym("ob0")]
+        ]
+      ],
       [sym("tc-store"), sym("old-bump"), sym("ob0")],
       [sym("tailcall"), "rt_gc_oom"]
     ],
@@ -2742,6 +2752,24 @@ function xaAirRtW1sGcArenaRoutinesPart06() {
       sym("->"),
       [sym("val")],
       [sym("call-void"), "rt_w1s_arena_do_reset", sym("tc"), sym("saved_hp")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n],
+          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888n]], 0n], 0n],
+          [
+            sym("!="),
+            [
+              sym("and"),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992n]], 0n],
+              4611686018427387904n
+            ],
+            0n
+          ]
+        ],
+        [sym("tailcall"), "rt_w1s_arena_shrink_ret", sym("v")]
+      ],
       [sym("ret"), sym("v")]
     ]
   ];
@@ -2968,6 +2996,23 @@ function xaAirRtW1sGcArenaRoutinesPart07() {
                   16n,
                   [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("outer")], 16n], 1n]
                 ]
+              ],
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888n]], 0n], 0n],
+                  [
+                    sym("!="),
+                    [
+                      sym("and"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992n]], 0n],
+                      4611686018427387904n
+                    ],
+                    0n
+                  ]
+                ],
+                [sym("tailcall"), "rt_w1s_arena_shrink_ret", [sym("i64->val"), sym("evac_v")]]
               ]
             ],
             [sym("ret"), [sym("i64->val"), sym("evac_v")]]
@@ -3064,6 +3109,24 @@ function xaAirRtW1sGcArenaRoutinesPart07() {
           ]
         ],
         [sym("call-void"), "rt_w1s_arena_do_reset", sym("tc"), sym("saved_hp")],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("=="), sym("new_depth"), 0n],
+            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888n]], 0n], 0n],
+            [
+              sym("!="),
+              [
+                sym("and"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122992n]], 0n],
+                4611686018427387904n
+              ],
+              0n
+            ]
+          ],
+          [sym("tailcall"), "rt_w1s_arena_shrink_ret", sym("v")]
+        ],
         [sym("ret"), sym("v")]
       ]
     ],

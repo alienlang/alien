@@ -4551,14 +4551,18 @@ func xaAirLinSubTs(bts any, ts any) any {
 	}
 }
 
-// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+// Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow.
 func xaAirLinSub(ea any, eb any, cshift any) any {
-	c0 := ((alHead(ea) - alHead(eb)) - cshift)
-	ts := func() any { if alTruthy(xaAirLinOkP(c0)) { return xaAirLinSubTs(alTail(eb), alTail(ea)) }; return alSym("bad") }()
-	if alEq(ts, alSym("bad")) {
+	if ((ea == nil) || (eb == nil)) {
 		return nil
 	} else {
-		return alCons(c0, ts)
+		c0 := ((alHead(ea) - alHead(eb)) - cshift)
+		ts := func() any { if alTruthy(xaAirLinOkP(c0)) { return xaAirLinSubTs(alTail(eb), alTail(ea)) }; return alSym("bad") }()
+		if alEq(ts, alSym("bad")) {
+			return nil
+		} else {
+			return alCons(c0, ts)
+		}
 	}
 }
 
