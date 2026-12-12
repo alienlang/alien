@@ -551,6 +551,23 @@
                 (err-has? (dns/dns-encode-compressed-opts real-msg f-opts-bad) "DnsOpts")
                 (err-has? (dns/dns-doh-decode-get-opts "AAAA" f-opts-bad) "DnsOpts"))))))
 
+;; Builds n identical A RRs to exercise compressed encoder O(1) stack depth under Wasm32 --wasm-no-tail-call.
+(def- mk-many-a-rrs ((i i64) (n i64) (nm dns/DnsName) (ip str) (acc (list dns/DnsRR))) -> (list dns/DnsRR)
+  (if (fx>= i n) acc
+    (mk-many-a-rrs (fx+ i 1) n nm ip (cons (res/ok-val (dns/dns-rr nm 1 1 60 (dns/DnsA ip))) acc))))
+
+;; Verifies compressed DNS encoding over 3,500 RRs stays O(1) stack without mutual-recursion overflow.
+(def- test-wasm-stack-compression ((fails (list str))) -> (list str)
+  (let* ((nm (res/ok-val (dns/dns-name-parse "a.example.com.")))
+         (rrs (mk-many-a-rrs 0 3500 nm (bytes-u32 16909060) nil))
+         (hdr (res/ok-val (dns/dns-header 1 t 0 nil nil nil nil nil nil nil 0)))
+         (msg (res/ok-val (dns/dns-message hdr nil rrs nil nil)))
+         (opts (dns/dnsopts-with-max-rrs (dns/dns-default-opts) 4000))
+         (ok (match (dns/dns-encode-compressed-opts msg opts)
+               ((res/Ok w) (fx> (len w) 40000))
+               ((res/Err _) nil))))
+    (if ok fails (cons "wasm-stack 3500-RR compressed encode" fails))))
+
 ;; Runs all pure DNS conformance, security, RFC 3597, EDNS0, TCP, DoH, and M2/M3 regression tests.
 (def main () -> str
   (let ((fails (->> nil
@@ -558,6 +575,7 @@
                  (test-domain-names)
                  (test-all-rr-types-and-rfc3597)
                  (test-hamt-and-large-compression)
+                 (test-wasm-stack-compression)
                  (test-security-and-errors)
                  (test-tcp-and-doh)
                  (test-m2-raw-and-m3-forged))))

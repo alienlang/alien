@@ -48,13 +48,17 @@
   (def bpe-train ((s str) (size i64) (p pre/Pattern) (l BpeLimits)) -> (res/Result BpeModel str)
     (train/train s size p l))
 
-  ;; Encodes one pre-token at a time, then resumes special scanning after this ordinary range.
+  ;; Encodes one pre-token at a time, advancing directly to the next special via self-tail-recursion (O(1) Wasm32 stack).
   (def- encode-range ((b BpeModel) (pat pre/Pattern) (mode i64) (max-piece i64)
                       (s str) (i i64) (end i64) (n i64) (size i64) (id i64)
                       (matches i32-vec) (out !strbuf) (memo (!map str str))) -> (res/Result str str)
     (if (fx= i end)
       (if (fx= size 0) (res/Ok (strbuf-to-str out))
-        (encode-specials b pat mode max-piece s (fx+ end size) n matches (strbuf-push-u32! out id) memo))
+        (let* ((ni (fx+ end size))
+               (j (first-match matches ni n))
+               (code (if (fx= j n) 0 (i32-vec-ref matches j))))
+          (encode-range b pat mode max-piece s ni j n (special/code-size code) (special/code-id code)
+            matches (strbuf-push-u32! out id) memo)))
       (let* ((j (pre/next-piece pat s i end)) (width (fx- j i)))
         (if (fx> width max-piece) (res/Err "bpe: piece exceeds limit")
           (let ((hit (if (or (fx= width 1) (not (fx= mode 1))) (m/rank-at b s i j) -1)))
