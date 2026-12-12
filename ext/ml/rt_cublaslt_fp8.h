@@ -2796,6 +2796,7 @@ static inline RtFp8CacheEntry *rt_fp8_cache_lookup_or_prepare(RtState *st, RtFp8
         int cnt = 0;
         if (lt->heuristic(lt->handle, f.op, f.la, f.lb, f.lc, f.ld,
                           eng->fp8_pref, RT_FP8_LT_HEURISTIC_MAX, hs, &cnt) == CUBLAS_STATUS_SUCCESS) {
+            if (cnt > RT_FP8_LT_HEURISTIC_MAX) cnt = RT_FP8_LT_HEURISTIC_MAX;
             for (int i = 0; i < cnt; ++i) {
                 if (hs[i].state == CUBLAS_STATUS_SUCCESS && hs[i].workspace_size <= RT_FP8_LT_WORKSPACE_BYTES) {
                     f.algo = hs[i].algo;
@@ -3020,6 +3021,7 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
     if (lt->heuristic(lt->handle, hit->op, hit->la, hit->lb, hit->lc, hit->ld,
                       eng->fp8_pref, RT_FP8_LT_HEURISTIC_MAX, hs, &cnt) != CUBLAS_STATUS_SUCCESS || cnt <= 1)
         return;
+    if (cnt > RT_FP8_LT_HEURISTIC_MAX) cnt = RT_FP8_LT_HEURISTIC_MAX;
     size_t d_eb = (hit->key.d_cu_dt == (int)CUDA_R_32F) ? 4u :
                   ((hit->key.d_cu_dt == (int)CUDA_R_16BF || hit->key.d_cu_dt == (int)CUDA_R_16F) ? 2u : 1u);
     size_t tune_bytes = (size_t)hit->key.m * (size_t)hit->key.n * d_eb;
@@ -3088,7 +3090,8 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                 }
                 if (!ok_p || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
                     st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                    st->cu.cuEventElapsedTime(&p_ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS || p_ms <= 0.0f)
+                    st->cu.cuEventElapsedTime(&p_ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
+                    !(p_ms > 0.0f && isfinite(p_ms)))
                     continue;
                 float ms = p_ms / (float)probe_rep;
                 if (n_top < 4 || ms < top_ms[n_top - 1]) {
@@ -3131,7 +3134,8 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                     }
                     if (!ok_c || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
                         st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                        st->cu.cuEventElapsedTime(&ms_s[s], eng->ev_start, eng->ev_stop) != CUDA_SUCCESS) {
+                        st->cu.cuEventElapsedTime(&ms_s[s], eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
+                        !(ms_s[s] > 0.0f && isfinite(ms_s[s]))) {
                         ok_c = false; break;
                     }
                     ms_s[s] /= (float)n_rep;
@@ -3171,7 +3175,7 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                     st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
                     st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
                     st->cu.cuEventElapsedTime(&ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
-                    ms <= 0.0f)
+                    !(ms > 0.0f && isfinite(ms)))
                     continue;
                 if (n_top < 4 || ms < top_ms[n_top - 1]) {
                     int pos = n_top < 4 ? n_top++ : 3;
@@ -3210,7 +3214,7 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                         st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
                         st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
                         st->cu.cuEventElapsedTime(&ms_s[s], eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
-                        ms_s[s] <= 0.0f)
+                        !(ms_s[s] > 0.0f && isfinite(ms_s[s])))
                         ok_c = false;
                 }
                 if (!ok_c) continue;

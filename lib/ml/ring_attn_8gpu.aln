@@ -249,8 +249,10 @@
            (bf (ringattncfg-bf16 cfg)) (dt (if bf "bf16" "f32"))
            (train-fa (use-train-fa2-p cfg))
            (two-w (fx* 2 world)))
-      (if (or (fx< world 1) (not (fx= (fxmod s-tot two-w) 0)))
-        (error "ring-attn-new!: seq must be divisible by 2 * world")
+      (if (or (fx< world 1) (fx< rank 0) (fx>= rank world)
+              (fx<= b 0) (fx<= hq 0) (fx<= hkv 0) (fx<= s-tot 0) (fx<= d 0)
+              (not (fx= (fxmod hq hkv) 0)) (not (fx= (fxmod s-tot two-w) 0)))
+        (error "ring-attn-new!: invalid rank/world/shape (seq must be >0 and divisible by 2*world, hq divisible by hkv)")
         nil)
       (must (scale8-prepare! sess) "scale8 prepare")
       (must (fa/flash-attn-prepare! sess) "fa prepare")
@@ -367,10 +369,19 @@
           ((fx= (rg rs "bwd-final-buf") 0) (rg rs "dv1a"))
           (t (rg rs "dv1b"))))
 
+  ;; Validates Zig-Zag sharding dimensions before computing chunk offsets.
+  (def- check-zigzag-dims ((b i64) (h i64) (s-tot i64) (d i64) (rank i64) (world i64) (ctx str)) -> bool
+    (if (or (fx< world 1) (fx< rank 0) (fx>= rank world)
+            (fx<= b 0) (fx<= h 0) (fx<= s-tot 0) (fx<= d 0)
+            (not (fx= (fxmod s-tot (fx* 2 world)) 0)))
+      (error (cat ctx ": invalid rank/world/shape (seq must be >0 and divisible by 2*world)"))
+      t))
+
   ;; Extracts rank r's Zig-Zag chunks (chunk r and chunk 2*W-1-r) from a full [B, H, S, D] tensor.
   (def ring-attn-split-zigzag! ((sess rt/RtSession) (full-h i64) (dst0 i64) (dst1 i64)
                                 (b i64) (h i64) (s-tot i64) (d i64) (rank i64) (world i64))
     -> any (!io !net !try)
+    (check-zigzag-dims b h s-tot d rank world "ring-attn-split-zigzag!")
     (let* ((c (fx/ s-tot (fx* 2 world)))
            (bh (fx* b h))
            (off0 (fx* rank c))
@@ -382,6 +393,7 @@
   (def ring-attn-gather-zigzag! ((sess rt/RtSession) (src0 i64) (src1 i64) (full-h i64)
                                  (b i64) (h i64) (s-tot i64) (d i64) (rank i64) (world i64))
     -> any (!io !net !try)
+    (check-zigzag-dims b h s-tot d rank world "ring-attn-gather-zigzag!")
     (let* ((c (fx/ s-tot (fx* 2 world)))
            (bh (fx* b h))
            (off0 (fx* rank c))
