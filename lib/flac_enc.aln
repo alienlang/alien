@@ -466,40 +466,48 @@
       (t (let* ((v (i64-vec-ref x i)) (hi (fxand (fxshr v 16) (fx- (fxshl 1 (fx- w 16)) 1))) (lo (fxand v 65535)) (wh (fx- w 16)))
            (put-bits sb acc an hi wh s1 a1 n1 (put-bits s1 a1 n1 lo 16 s2 a2 n2 (emit-raw s2 a2 n2 x (fx+ i 1) n w chunks)))))))
 
-  ;; Writes q zero bits (q >= 0) then continues with the Rice code tail v of width w.
-  (def- emit-zeros ((sb !strbuf) (acc i64) (an i64) (q i64) (v i64) (w i64) (pl Plan) (p i64) (i i64) (stop i64) (k i64)
-                    (chunks (list str))) -> BitW
-    (if (fx> q 28)
-      (put-bits sb acc an 0 28 s1 a1 n1 (emit-zeros s1 a1 n1 (fx- q 28) v w pl p i stop k chunks))
-      (put-bits sb acc an 0 q s1 a1 n1
-        (if (fx<= w 28) (put-bits s1 a1 n1 v w s2 a2 n2 (emit-rice s2 a2 n2 pl p i stop k chunks))
-          (put-bits s1 a1 n1 (fxshr v 16) (fx- w 16) s2 a2 n2
-            (put-bits s2 a2 n2 (fxand v 65535) 16 s3 a3 n3 (emit-rice s3 a3 n3 pl p i stop k chunks)))))))
+  ;; Strictly self-tail-recursive Rice partition & zero-run emitter (O(1) stack under --wasm-no-tail-call).
+  ;; mode: 0 = start partition p, 1 = emit samples [i..stop), 2 = emit q pending zero bits then tail (tv, tw).
+  (def- emit-rice-loop ((sb !strbuf) (acc i64) (an i64) (pl Plan) (p i64) (i i64) (stop i64) (k i64)
+                        (mode i64) (q i64) (tv i64) (tw i64) (chunks (list str))) -> BitW
+    (cond
+      ((fx= mode 2)
+       (if (fx> q 28)
+         (put-bits sb acc an 0 28 s1 a1 n1 (emit-rice-loop s1 a1 n1 pl p i stop k 2 (fx- q 28) tv tw chunks))
+         (put-bits sb acc an 0 q s1 a1 n1
+           (if (fx<= tw 28)
+             (put-bits s1 a1 n1 tv tw s2 a2 n2 (emit-rice-loop s2 a2 n2 pl p i stop k 1 0 0 0 chunks))
+             (put-bits s1 a1 n1 (fxshr tv 16) (fx- tw 16) s2 a2 n2
+               (put-bits s2 a2 n2 (fxand tv 65535) 16 s3 a3 n3 (emit-rice-loop s3 a3 n3 pl p i stop k 1 0 0 0 chunks)))))))
+      ((fx= mode 1)
+       (if (fx>= i stop)
+         (emit-rice-loop sb acc an pl (fx+ p 1) 0 0 0 0 0 0 0 chunks)
+         (let* ((u (fold (i64-vec-ref (plan-res pl) i)))
+                (qq (fxshr u k))
+                (v (fxor (fxshl 1 k) (fxand u (fx- (fxshl 1 k) 1))))
+                (w (fx+ qq (fx+ k 1))))
+           (if (fx<= w 28)
+             (put-bits sb acc an v w s1 a1 n1 (emit-rice-loop s1 a1 n1 pl p (fx+ i 1) stop k 1 0 0 0 chunks))
+             (emit-rice-loop sb acc an pl p (fx+ i 1) stop k 2 qq v (fx+ k 1) chunks)))))
+      (t
+       (let* ((rp (plan-rice pl)) (np (fxshl 1 (riceplan-po rp))))
+         (if (fx>= p np) (make-bitw (cons (strbuf-to-str sb) chunks) acc an)
+           (let* ((bs (len (plan-res pl))) (ps (fxshr bs (riceplan-po rp))) (pb (if (riceplan-rice2 rp) 5 4))
+                  (i0 (if (fx= p 0) (plan-order pl) (fx* p ps))) (i1 (fx* (fx+ p 1) ps))
+                  (pk (i64-vec-ref (riceplan-params rp) p)))
+             (if (fx< pk 0)
+               (let ((w (fx- -1 pk)))
+                 (put-bits sb acc an (fx- (fxshl 1 pb) 1) pb s1 a1 n1
+                   (put-bits s1 a1 n1 w 5 s2 a2 n2
+                     (if (fx= w 0) (emit-rice-loop s2 a2 n2 pl (fx+ p 1) 0 0 0 0 0 0 0 chunks)
+                       (let ((bw (emit-raw s2 a2 n2 (plan-res pl) i0 i1 w chunks)))
+                         (emit-rice-loop (strbuf-new (fx* 4 (fx- i1 i0))) (bitw-acc bw) (bitw-an bw)
+                                         pl (fx+ p 1) 0 0 0 0 0 0 0 (bitw-chunks bw)))))))
+               (put-bits sb acc an pk pb s1 a1 n1 (emit-rice-loop s1 a1 n1 pl p i0 i1 pk 1 0 0 0 chunks)))))))))
 
-  ;; Writes the Rice codes of residuals [i, stop) of partition p with parameter k.
-  (def- emit-rice ((sb !strbuf) (acc i64) (an i64) (pl Plan) (p i64) (i i64) (stop i64) (k i64) (chunks (list str))) -> BitW
-    (if (fx>= i stop) (emit-part sb acc an pl (fx+ p 1) chunks)
-      (let* ((u (fold (i64-vec-ref (plan-res pl) i))) (q (fxshr u k)) (v (fxor (fxshl 1 k) (fxand u (fx- (fxshl 1 k) 1))))
-             (w (fx+ q (fx+ k 1))))
-        (if (fx<= w 28)
-          (put-bits sb acc an v w s1 a1 n1 (emit-rice s1 a1 n1 pl p (fx+ i 1) stop k chunks))
-          (emit-zeros sb acc an q v (fx+ k 1) pl p (fx+ i 1) stop k chunks)))))
-
-  ;; Writes partition p's parameter and samples, then the next partition.
+  ;; Writes partition p's parameter and samples, then remaining partitions in O(1) stack.
   (def- emit-part ((sb !strbuf) (acc i64) (an i64) (pl Plan) (p i64) (chunks (list str))) -> BitW
-    (let* ((rp (plan-rice pl)) (np (fxshl 1 (riceplan-po rp))))
-      (if (fx>= p np) (make-bitw (cons (strbuf-to-str sb) chunks) acc an)
-        (let* ((bs (len (plan-res pl))) (ps (fxshr bs (riceplan-po rp))) (pb (if (riceplan-rice2 rp) 5 4))
-               (i0 (if (fx= p 0) (plan-order pl) (fx* p ps))) (i1 (fx* (fx+ p 1) ps))
-               (k (i64-vec-ref (riceplan-params rp) p)))
-          (if (fx< k 0)
-            (let ((w (fx- -1 k)))
-              (put-bits sb acc an (fx- (fxshl 1 pb) 1) pb s1 a1 n1
-                (put-bits s1 a1 n1 w 5 s2 a2 n2
-                  (if (fx= w 0) (emit-part s2 a2 n2 pl (fx+ p 1) chunks)
-                    (let ((bw (emit-raw s2 a2 n2 (plan-res pl) i0 i1 w chunks)))
-                      (emit-part (strbuf-new (fx* 4 (fx- i1 i0))) (bitw-acc bw) (bitw-an bw) pl (fx+ p 1) (bitw-chunks bw)))))))
-            (put-bits sb acc an k pb s1 a1 n1 (emit-rice s1 a1 n1 pl p i0 i1 k chunks)))))))
+    (emit-rice-loop sb acc an pl p 0 0 0 0 0 0 0 chunks))
 
   ;; Subframe type code of a plan.
   (def- type-code ((pl Plan)) -> i64
