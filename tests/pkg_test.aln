@@ -577,6 +577,10 @@
 
 ;; Tests the round-16 fast paths: the range parser (offsets relative to the window), the streaming JSONL fold, the
 ;; single-builder JSON Lines writer, the decimal fast path, and the sibling shape hints with every fallback.
+;; Repeats s n times into one string for overflow regression tests.
+(def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
 (def test-json-r16-fastpaths ()
   (let ((s "xx[1, {\"a\": \"b\"}, 2.5]yy"))
     (assert-equal "parse-range equals parse of the window" (json/parse (sub s 2 25)) (json/parse-range s 2 25))
@@ -590,17 +594,27 @@
                 (jsonl/fold-lines "1\n\n  \n2\n" nil fold-record))
   (assert-equal "fold-lines reports parse-lines errors" (jsonl/parse-lines "1\n[x]\n") (jsonl/fold-lines "1\n[x]\n" nil fold-record))
   (assert-equal "filter-encode-lines empty input" (cons t "") (jsonl/filter-encode-lines "" (lambda (_v _ln) t)))
+  (assert-equal "filter-encode-lines keeps 1-byte first record" (cons t "1\n2\n")
+                (jsonl/filter-encode-lines "1\n2\n" (lambda (_v _ln) t)))
   (assert-equal "filter-encode-lines streams kept records across blank lines and shape changes"
                 (cons t "{\"b\":1,\"c\":2}\n{\"a\":3,\"b\":4}\n[1,2]\n")
                 (jsonl/filter-encode-lines "{\"b\":1,\"c\":2}\n\n  \n{\"x\":9}\n{\"a\":3,\"b\":4}\n[1,2]\n"
-                  (lambda (v ln) (not (fx= ln 4)))))
+                  (lambda (_v ln) (not (fx= ln 4)))))
+  (assert-equal "filter-encode-lines preserves prior lines on nested array shape change"
+                (cons t "{\"a\":[{\"x\":1}]}\n{\"a\":[{\"x\":1},{\"y\":2}]}\n")
+                (jsonl/filter-encode-lines "{\"a\":[{\"x\":1}]}\n{\"a\":[{\"x\":1},{\"y\":2}]}\n"
+                  (lambda (_v _ln) t)))
+  (assert-equal "filter-encode-lines fails closed on >64 MiB kept output" nil
+                (let* ((chunk (cat "\"" (repeat-str "a" 110000 (strbuf-new 110000)) "\"\n"))
+                       (big (repeat-str chunk 650 (strbuf-new 72000000))))
+                  (car (jsonl/filter-encode-lines big (lambda (_v _ln) t)))))
   (assert-equal "filter-encode-lines reports parse-lines errors" (jsonl/parse-lines "1\n[x]\n")
                 (jsonl/filter-encode-lines "1\n[x]\n" (lambda (_v _ln) t)))
   (let* ((sh (json/stringify-shape (put (put (map) "b" 1) "a" 2)))
-         (sb (json/stringify-line-into (put (put (map) "a" 4) "b" 3) sh
+         (sb (json/stringify-line-into (put (put (map) "d" 4) "c" 3) sh
                (json/stringify-line-into (put (put (map) "b" 1) "a" 2) sh (strbuf-new 64)))))
-    (assert-equal "stringify-line-into emits sorted compact JSON lines"
-                  "{\"a\":2,\"b\":1}\n{\"a\":4,\"b\":3}\n" (strbuf-to-str sb)))
+    (assert-equal "stringify-line-into preserves prior lines across same-size key change"
+                  "{\"a\":2,\"b\":1}\n{\"c\":3,\"d\":4}\n" (strbuf-to-str sb)))
   (assert-equal "stringify-lines writes one line per value" "1\n\"a\"\n{\"k\":[]}\n"
                 (json/stringify-lines (list (parsed "1") (parsed "\"a\"") (parsed "{\"k\":[]}"))))
   (assert-equal "stringify-lines of nothing is empty" "" (json/stringify-lines nil))

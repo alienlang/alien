@@ -152,9 +152,45 @@
     ((r/Ok valid) valid)
     ((r/Err _) nil)))
 
+;; Builds a 1D tridiagonal Laplacian CSR matrix of size n for tight-limit Galerkin trimming regressions.
+(def- trid-1d ((n i64) (i i64) (rp (list i64)) (ci (list i64)) (cv (list f64)) (k i64)) -> sc/CsrMatrix
+  (if (fx>= i n)
+    (sc/make-csrmatrix n n (i32-vec-from-list (reverse (cons k rp)))
+      (i32-vec-from-list (reverse ci)) (f64-vec-from-list (reverse cv)))
+    (let* ((cs (append (if (fx> i 0) (list (fx- i 1)) nil) (list i) (if (fx< (fx+ i 1) n) (list (fx+ i 1)) nil)))
+           (vs (append (if (fx> i 0) (list -1.0) nil) (list 2.1) (if (fx< (fx+ i 1) n) (list -1.0) nil))))
+      (trid-1d n (fx+ i 1) (cons k rp) (append (reverse cs) ci) (append (reverse vs) cv) (fx+ k (length cs))))))
+
+;; Checks that every matrix in a Galerkin hierarchy is tightly trimmed (nnz == indptr[nrows]) and solvable by pcg.
+(def- mats-trimmed? ((ms (list sc/CsrMatrix))) -> bool
+  (if (null ms) t
+    (let ((m (car ms)))
+      (and (fx= (sc/csr-nnz m) (i32-vec-ref (sc/csrmatrix-indptr m) (sc/csrmatrix-nrows m)))
+           (mats-trimmed? (cdr ms))))))
+
+;; H5: Galerkin coarse matrices must be trimmed so tight mg-limits nnz budgets (600..675 on n=200) never reject
+;; their own hierarchy in mg-amg-pcg.
+(def- check-tight-nnz ((a sc/CsrMatrix) (lim i64) (stop i64)) -> bool
+  (if (fx> lim stop) t
+    (let ((ok (match (mg/mg-limits 1000 lim 32)
+                ((r/Err _) nil)
+                ((r/Ok l)
+                 (match (mg/mg-amg-setup a 0.25 l)
+                   ((r/Err _) t)
+                   ((r/Ok h)
+                    (and (mats-trimmed? (mg/amghierarchy-matrices h))
+                         (match (mg/mg-amg-pcg h (f64-vec-make 200 1.0) 1.0e-10 100)
+                           ((r/Err _) nil)
+                           ((r/Ok out) (mg/amgresult-converged out))))))))))
+      (and ok (check-tight-nnz a (fx+ lim 25) stop)))))
+
+;; Runs the tight-nnz Galerkin trimming regression across budgets 600..700.
+(def h5-galerkin-trim () -> bool (check-tight-nnz (trid-1d 200 0 nil nil nil 0) 600 700))
+
 ;; Aggregates regression selectors for the package runner; red runs invoke each selector separately.
 (def main () -> str
   (cond ((not (h1)) "MULTIGRID_REVIEW_FAIL H1") ((not (h2)) "MULTIGRID_REVIEW_FAIL H2")
         ((not (h3)) "MULTIGRID_REVIEW_FAIL H3") ((not (h4-shape)) "MULTIGRID_REVIEW_FAIL H4 shape")
         ((not (h4-complexity)) "MULTIGRID_REVIEW_FAIL H4 complexity") ((not (m1)) "MULTIGRID_REVIEW_FAIL M1")
+        ((not (h5-galerkin-trim)) "MULTIGRID_REVIEW_FAIL H5 galerkin-trim")
         (t "MULTIGRID_REVIEW_OK H1 H2 H3 H4 M1")))

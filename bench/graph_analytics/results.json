@@ -2,59 +2,59 @@
   "cpu": "72",
   "cpu8": "72-79",
   "c_asan_ubsan_lsan": "pass",
-  "uptime_start": "23:26:04 up 2 days, 12:19,  0 users,  load average: 22.52, 21.77, 21.19",
-  "uptime_end": "23:26:59 up 2 days, 12:20,  0 users,  load average: 22.87, 21.75, 21.20",
-  "versions": {
+  "uptime_start": "00:07:46 up 2 days, 13:00,  0 users,  load average: 16.97, 18.62, 19.50",
+  "uptime_end": "00:08:39 up 2 days, 13:01,  0 users,  load average: 14.94, 17.95, 19.24",
+  "tool_versions": {
     "alien": "-O2 --strict-types",
     "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
     "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
-    "python": "Python 3.14.10+meta"
+    "python": "Python 3.14.10"
   },
   "workloads": {
     "PageRank": {
       "checksum": "119405192",
       "median_ms": {
-        "Alien": 64.5,
-        "C": 74.13,
-        "Rust": 80.94,
-        "Go": 124.9,
-        "Node": 137.56,
-        "Python": 8573.86
+        "Alien": 59.99,
+        "C": 73.83,
+        "Rust": 79.8,
+        "Go": 125.65,
+        "Node": 228.75,
+        "Python": 8236.96
       }
     },
     "Brandes 1c": {
       "checksum": "477162851",
       "median_ms": {
-        "Alien": 80.4,
-        "C": 102.18,
-        "Rust": 111.87,
-        "Go": 134.25,
-        "Node": 184.63,
-        "Python": 1502.1
+        "Alien": 80.64,
+        "C": 99.64,
+        "Rust": 111.02,
+        "Go": 124.87,
+        "Node": 143.15,
+        "Python": 1479.41
       }
     },
     "Brandes 8c": {
       "checksum": "477162851",
       "median_ms": {
-        "Alien": 15.22,
-        "C": 26.35,
-        "Rust": 33.21,
-        "Go": 33.32,
-        "Node": 53.17,
-        "Python": 437.32
+        "Alien": 22.57,
+        "C": 25.99,
+        "Rust": 31.45,
+        "Go": 32.29,
+        "Node": 56.64,
+        "Python": 460.55
       }
     },
     "Triangles + k-core + Louvain": {
       "checksum": "1248811520",
       "median_ms": {
-        "Alien": 41.0,
-        "C": 31.75,
-        "Rust": 38.0,
-        "Go": 42.05,
-        "Node": 73.13,
-        "Python": 1300.5
+        "Alien": 42.5,
+        "C": 31.34,
+        "Rust": 36.67,
+        "Go": 42.67,
+        "Node": 66.44,
+        "Python": 1311.96
       }
     }
   }

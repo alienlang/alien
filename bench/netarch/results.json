@@ -511,5 +511,14 @@
       "output_sha256": "78bc368cb485034000fb41ff0ad031a6a6b981ff1003beda0db28bab9c171546",
       "workload": "zip-deflate"
     }
-  ]
+  ],
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10"
+  },
+  "c_asan_ubsan_lsan": "skipped (clang/system libcrypto+libarchive glibc ABI mismatch)"
 }

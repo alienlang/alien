@@ -19,3 +19,16 @@ The runner needs Linux `taskset` and `uptime`, a C compiler, Rust, Go, Node, and
   - **Pinned checksum:** 1248811520
 
 All six arms consume identical seeded edge lists and preserve row order. Brandes 8c runs independent sources in eight-source batches and reduces the results in the same order as 1c. Louvain uses ascending vertex order, strict modularity gain, at most 32 levels and 100 sweeps per level, and no connectedness refinement. Quantization uses half-away-from-zero bins of `1e-11` for PageRank/modularity and `1e-5` for Brandes. The 32-bit checksum includes every output lane, plus global triangle count, community count and modularity for the SBM. A separate instrumented C binary is checked on every workload with ASan, UBSan and integrated leak detection.
+
+## Current Results and Open Compiler Optimization Opportunities
+
+Latest CPU-72 (`72-79` for 8c) GCC 15.2.1 measurements (`results.json`, C ASan+UBSan+LSan pass):
+
+- **`PageRank`:** Alien **59.99 ms** (#1 vs C 73.83 ms, Rust 79.80 ms, Go 125.65 ms, Node 228.75 ms, Python 8236.96 ms)
+- **`Brandes 1c`:** Alien **80.64 ms** (#1 vs C 99.64 ms, Rust 111.02 ms, Go 124.87 ms, Node 143.15 ms, Python 1479.41 ms)
+- **`Brandes 8c`:** Alien **22.57 ms** (#1 vs C 25.99 ms, Rust 31.45 ms, Go 32.29 ms, Node 56.64 ms, Python 460.55 ms)
+- **`Triangles + k-core + Louvain`:** Alien **42.50 ms** (beats Go 42.67 ms, Node 66.44 ms, Python 1311.96 ms; vs C 31.34 ms, Rust 36.67 ms)
+
+Open compiler optimization opportunities on `Triangles + k-core + Louvain`:
+
+- **Indirect-indexed BCE and checked-once CSR invariants:** `scan-unit-simple` (~30% of `communities`) and `arcs-undir-unit-row` (~13%) emit per-edge bounds checks on `adj[p] < n` and community table indices `lt[c]`, and `graph-louvain` re-runs `simple-checked?` to defend against forged struct vectors. Range-proven `i32-vec` indexing and compiler-sealed opaque struct constructors would eliminate both costs.
