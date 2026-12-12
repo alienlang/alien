@@ -11996,7 +11996,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_cons("rt_rem_slot", a0);
       } else if (al_equal(op, "h.clo.new")) {
         if (xa_list_len(args) > int64_t{1}) {
-          return al_cons("rt_alloc_clo", al_cons("rt_alloc_slow", al_cons("rt_gc_run", al_cons("rt_err_arity_clo", a0))));
+          return al_cons("rt_alloc_clo", al_cons("rt_rem_slot", al_cons("rt_alloc_slow", al_cons("rt_gc_run", al_cons("rt_err_arity_clo", a0)))));
         } else {
           return al_cons("rt_err_arity_clo", a0);
         }

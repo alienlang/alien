@@ -637,7 +637,7 @@ function xaBeA64ShakeFnRefsInst(ins, acc) {
   } else if (al_equal(op, "l.sym.addr")) {
     return cons(al_str(xaAirVOpArg1(nth(0n, args))), acc);
   } else if (al_equal(op, "h.clo.new")) {
-    const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", acc) : acc);
+    const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", cons("rt_rem_slot", acc)) : acc);
     return xaBeA64ShakeAddCloRef(xaAirVCalleeName(args), acc1);
   } else if (al_equal(op, "h.const")) {
     if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {

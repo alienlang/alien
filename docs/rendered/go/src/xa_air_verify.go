@@ -1980,11 +1980,16 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 				return xaAirVPushErr(e2, fnName, blkName, src, "l.loadx base must be val or ptr")
 			}
 		}()
-		if ((!(ity == nil)) && alTruthy(xaAirVTypeIsP(ity, "i64"))) {
-			return e3
-		} else {
-			return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64")
-		}
+		return xaAirVCheckIdxTail(
+			rem,
+			nil,
+			valtbl,
+			fnName,
+			blkName,
+			src,
+			"l.loadx",
+			func() any { if ((!(ity == nil)) && alTruthy(xaAirVTypeIsP(ity, "i64"))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64") }(),
+		)
 	} else if (alEqual(opstr, "l.store") ||
 		alEqual(opstr, "l.store.vol") ||
 		alEqual(opstr, "l.store.rel") ||
@@ -1992,7 +1997,8 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
 		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
-		bty := func() any { if pairp(rem) { return xaAirVOpType(alHead(rem), valtbl) }; return nil }()
+		bop := func() any { if pairp(rem) { return alHead(rem) }; return nil }()
+		bty := func() any { if pairp(rem) { return xaAirVOpType(bop, valtbl) }; return nil }()
 		oty := func() any { if (pairp(rem) && pairp(alTail(rem))) { return xaAirVOpType(nth(1, rem), valtbl) }; return nil }()
 		vop := func() any { if (pairp(rem) && pairp(alTail(alTail(rem)))) { return nth(2, rem) }; return nil }()
 		vty := xaAirVOpType(vop, valtbl)
@@ -2006,7 +2012,15 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 			}
 		}()
 		e3 := func() any { if ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, alCat(opstr, " offset must be i64")) }()
-		e4 := func() any { if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, alCat(opstr, " stored value mismatches imm-type")) }()
+		e4 := xaAirVCheckMutBase(
+			bop,
+			privP,
+			fnName,
+			blkName,
+			src,
+			opstr,
+			func() any { if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, alCat(opstr, " stored value mismatches imm-type")) }(),
+		)
 		if (alTruthy(xaAirVTypeIsP(mty, "val")) && (!(alTruthy(xaAirVOpIsValP(vop, valtbl, dataMap))))) {
 			return xaAirVPushErr(e4, fnName, blkName, src, alCat(opstr, " val store requires tagged val operand"))
 		} else {
@@ -2016,7 +2030,8 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
 		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
-		bty := func() any { if pairp(rem) { return xaAirVOpType(alHead(rem), valtbl) }; return nil }()
+		bop := func() any { if pairp(rem) { return alHead(rem) }; return nil }()
+		bty := func() any { if pairp(rem) { return xaAirVOpType(bop, valtbl) }; return nil }()
 		ity := func() any { if (pairp(rem) && pairp(alTail(rem))) { return xaAirVOpType(nth(1, rem), valtbl) }; return nil }()
 		vop := func() any { if pairp(rem) { return alHead(reverse(rem)) }; return nil }()
 		vty := xaAirVOpType(vop, valtbl)
@@ -2029,8 +2044,25 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 				return xaAirVPushErr(e1, fnName, blkName, src, "l.storex base must be val or ptr")
 			}
 		}()
-		e3 := func() any { if ((!(ity == nil)) && alTruthy(xaAirVTypeIsP(ity, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64") }()
-		e4 := func() any { if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type") }()
+		e3 := xaAirVCheckIdxTail(
+			rem,
+			true,
+			valtbl,
+			fnName,
+			blkName,
+			src,
+			"l.storex",
+			func() any { if ((!(ity == nil)) && alTruthy(xaAirVTypeIsP(ity, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64") }(),
+		)
+		e4 := xaAirVCheckMutBase(
+			bop,
+			privP,
+			fnName,
+			blkName,
+			src,
+			"l.storex",
+			func() any { if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type") }(),
+		)
 		if (alTruthy(xaAirVTypeIsP(mty, "val")) && (!(alTruthy(xaAirVOpIsValP(vop, valtbl, dataMap))))) {
 			return xaAirVPushErr(e4, fnName, blkName, src, "l.storex val store requires tagged val operand")
 		} else {
@@ -2345,17 +2377,7 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "b1"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 b1 dst")) }()
 		return xaAirVCheckAllArgsIntOrPtr(args, valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "l.fcmp") {
-		rem := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alTail(args) }; return args }()
-		a0ty := func() any { if pairp(rem) { return xaAirVOpType(nth(0, rem), valtbl) }; return nil }()
-		a1ty := func() any { if (pairp(rem) && pairp(alTail(rem))) { return xaAirVOpType(nth(1, rem), valtbl) }; return nil }()
-		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "b1"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.fcmp must produce 1 b1 dst") }()
-		if (alTruthy(xaAirVFloatTypeP(a0ty)) &&
-			alTruthy(xaAirVFloatTypeP(a1ty)) &&
-			alTruthy(xaAirTypeEqP(a0ty, a1ty))) {
-			return e1
-		} else {
-			return xaAirVPushErr(e1, fnName, blkName, src, "l.fcmp expects matching float operands")
-		}
+		return xaAirVCheckFcmp(args, ndsts, d0ty, valtbl, fnName, blkName, src, errs)
 	} else if alEqual(opstr, "l.select") {
 		cty := func() any { if pairp(args) { return xaAirVOpType(nth(0, args), valtbl) }; return nil }()
 		t1 := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirVOpType(nth(1, args), valtbl) }; return nil }()
@@ -2413,14 +2435,23 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 			}
 		}()
 		e3 := func() any { if ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, "l.cas offset must be i64") }()
+		e3b := xaAirVCheckMutBase(
+			func() any { if pairp(rem) { return nth(0, rem) }; return nil }(),
+			privP,
+			fnName,
+			blkName,
+			src,
+			"l.cas",
+			e3,
+		)
 		if ((!(mty == nil)) &&
 			(!(oldty == nil)) &&
 			(!(newty == nil)) &&
 			alTruthy(xaAirTypeEqP(oldty, mty)) &&
 			alTruthy(xaAirTypeEqP(newty, mty))) {
-			return e3
+			return e3b
 		} else {
-			return xaAirVPushErr(e3, fnName, blkName, src, "l.cas old/new types must match imm-type")
+			return xaAirVPushErr(e3b, fnName, blkName, src, "l.cas old/new types must match imm-type")
 		}
 	} else if (alEqual(opstr, "l.xchg") || alEqual(opstr, "l.xadd")) {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
@@ -2439,10 +2470,19 @@ func xaAirVCheckInstTypingCmp(inst any, valtbl any, blocks any, dataMap any, fnM
 			}
 		}()
 		e3 := func() any { if ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, alCat(opstr, " offset must be i64")) }()
+		e3b := xaAirVCheckMutBase(
+			func() any { if pairp(rem) { return nth(0, rem) }; return nil }(),
+			privP,
+			fnName,
+			blkName,
+			src,
+			opstr,
+			e3,
+		)
 		if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) {
-			return e3
+			return e3b
 		} else {
-			return xaAirVPushErr(e3, fnName, blkName, src, alCat(opstr, " value must match imm-type"))
+			return xaAirVPushErr(e3b, fnName, blkName, src, alCat(opstr, " value must match imm-type"))
 		}
 	} else {
 		return errs
@@ -2702,10 +2742,19 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 			}
 		}()
 		e3 := func() any { if ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, "v.store offset must be i64") }()
+		e3b := xaAirVCheckMutBase(
+			func() any { if pairp(rem) { return nth(0, rem) }; return nil }(),
+			privP,
+			fnName,
+			blkName,
+			src,
+			"v.store",
+			e3,
+		)
 		if (alTruthy(xaAirVVecTypeP(vty)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) {
-			return e3
+			return e3b
 		} else {
-			return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type")
+			return xaAirVPushErr(e3b, fnName, blkName, src, "v.store value must be vec matching imm-type")
 		}
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||

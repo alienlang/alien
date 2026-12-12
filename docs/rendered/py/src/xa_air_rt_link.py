@@ -1222,7 +1222,7 @@ def xa_air_rt_shake_fn_refs_inst(ins, acc):
     elif al_equal(op, "l.sym.addr"):
         return cons((lambda a0: (a0 if stringp(a0) else str(a0)))(xa_air_v_op_arg1(nth(0, args))), acc)
     elif al_equal(op, "h.clo.new"):
-        acc1 = (cons("rt_alloc_clo", acc) if (xa_list_len(args) > 1) else acc)
+        acc1 = (cons("rt_alloc_clo", cons("rt_rem_slot", acc)) if (xa_list_len(args) > 1) else acc)
         return xa_air_rt_shake_add_clo_ref(xa_air_v_callee_name(args), acc1)
     elif (al_equal(op, "h.const") or al_equal(op, "l.const")):
         if pairp(args):

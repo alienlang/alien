@@ -7492,7 +7492,7 @@ func xaBeWasmVlhCommit(cks any, cands any, ivSym any, limOp any, step any, inclP
 		e := alGet(cands, alHead(cks))
 		lo := nth(3, e)
 		hi := nth(4, e)
-		if ((hi > lo) && ((hi - lo) <= 4096)) {
+		if ((hi > lo) && ((hi - lo) <= 4096) && (lo >= -2147483648) && (hi <= 2147483647)) {
 			return xaBeWasmVlhCommit(
 				alTail(cks),
 				cands,

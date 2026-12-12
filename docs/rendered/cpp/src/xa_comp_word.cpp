@@ -6819,16 +6819,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_word_u64_box_to(al_head(rr), dst, nullptr, nullptr, al_tail(rr));
   } else {
     const auto src = xa_air_h2l_st_src(st);
-    const auto brt = xa_air_h2l_ensure_type_trap_blk("div0", src, st);
-    const auto st1 = xa_air_h2l_word_guard(
+    const auto nz = xa_air_h2l_emit_fresh(
+      "b1",
       "l.ne",
       al_list(ob, al_list(al_sym("imm-i"), int64_t{0})),
-      al_head(brt),
-      src,
-      al_tail(brt)
+      st
     );
-    const auto st2 = xa_air_h2l_finish_local_trap_blk("div0", al_head(brt), src, st1);
-    const auto rr = xa_air_h2l_emit_fresh("i64", lop, al_list(oa, ob), st2);
+    const auto bro = xa_air_h2l_fresh_blk(al_tail(nz));
+    const auto brt = xa_air_h2l_ensure_type_trap_blk("div0", src, al_tail(bro));
+    const auto st1 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = al_tail(brt);
+      [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_close_blk(
+        xa_air_h2l_br_term(al_head(nz), al_head(bro), nullptr, al_head(brt), nullptr, src),
+        _x_th_1
+      );
+      [[maybe_unused]] const auto _x_th_3 = xa_air_h2l_finish_local_trap_blk("div0", al_head(brt), src, _x_th_2);
+      return xa_air_h2l_open_blk(al_head(bro), nullptr, nullptr, _x_th_3);
+    }();
+    const auto rr = xa_air_h2l_emit_fresh("i64", lop, al_list(oa, ob), st1);
     return xa_word_u64_box_to(al_head(rr), dst, nullptr, nullptr, al_tail(rr));
   }
 }
