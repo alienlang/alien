@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2532,7 +2532,7 @@ func xaFncapScanLetBnds(bnds any, allb any, body any, obnd any, nbnd any, funs a
 					)
 				}())) {
 				lh := xaParseLambdaHdr(alTail(rhs))
-				lbnd := xaFncapBindLamParams(nth(0, lh), obnd)
+				lbnd := xaFncapBindLamParams(nth(0, lh), xaFncapNoret(obnd, effctx))
 				st1 := func() any { if alTruthy(xaUqPsHasUniqP(nth(0, lh))) { return xaFncapStUniq(st) }; return st }()
 				st2 := xaFncapStUniqBit(
 					st1,
@@ -2598,7 +2598,7 @@ func xaFncapScanLetstarBnds(bnds any, body any, cbnd any, funs any, st any, stk 
 					)
 				}())) {
 				lh := xaParseLambdaHdr(alTail(rhs))
-				lbnd := xaFncapBindLamParams(nth(0, lh), cbnd)
+				lbnd := xaFncapBindLamParams(nth(0, lh), xaFncapNoret(cbnd, effctx))
 				st1 := func() any { if alTruthy(xaUqPsHasUniqP(nth(0, lh))) { return xaFncapStUniq(st) }; return st }()
 				st2 := xaFncapStUniqBit(
 					st1,
@@ -2625,6 +2625,62 @@ func xaFncapScanLetstarBnds(bnds any, body any, cbnd any, funs any, st any, stk 
 					effctx,
 				)
 			}
+		}
+	}
+}
+
+// Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
+func xaFncapPushSeq(bnd any, stk any, exprs any, effctx any) any {
+	if ((xaNthSafe(4, effctx) == nil) || alTruthy(xaSbHasP(" ?noret", bnd))) {
+		return xaPushExprsWith(bnd, stk, exprs)
+	} else {
+		return xaFncapPushBodyLoop(bnd, xaFncapNoret(bnd, effctx), exprs, stk)
+	}
+}
+
+// Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
+// non-final body expressions are marked outside return position (`?noret`).
+func xaFncapPushCondRet(cls any, bnd any, stk any, effctx any) any {
+	if (pairp(cls) == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		s1 := func() any { if pairp(cl) { return func() any { if (alTail(cl) == nil) { return alCons(alCons(alHead(cl), bnd), stk) }; return alCons(alCons(alHead(cl), xaFncapNoret(bnd, effctx)), xaFncapPushSeq(bnd, stk, alTail(cl), effctx)) }() }; return stk }()
+		return xaFncapPushCondRet(alTail(cls), bnd, s1, effctx)
+	}
+}
+
+// Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
+func xaFncapPushCaseRet(cls any, bnd any, stk any, effctx any) any {
+	if (pairp(cls) == nil) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		s1 := func() any { if pairp(cl) { return xaFncapPushSeq(bnd, stk, alTail(cl), effctx) }; return stk }()
+		return xaFncapPushCaseRet(alTail(cls), bnd, s1, effctx)
+	}
+}
+
+// Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+func xaFncapPushIfRet(args any, bnd any, stk any, effctx any) any {
+	if (pairp(args) == nil) {
+		return stk
+	} else {
+		skipTest := alAnd(
+			symbolp(alHead(args)),
+			func() any {
+				return alAnd(
+					xaSbHasP(" ?has_eff_bnd", bnd),
+					func() any {
+						return (!(xaFncapBndPeff(alStr(alHead(args)), bnd) == nil))
+					},
+				)
+			},
+		)
+		if alTruthy(skipTest) {
+			return xaFncapPushExprs(bnd, stk, alTail(args))
+		} else {
+			return alCons(alCons(alHead(args), xaFncapNoret(bnd, effctx)), xaFncapPushExprs(bnd, stk, alTail(args)))
 		}
 	}
 }
@@ -2760,7 +2816,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 						bnds := alHead(args)
 						body := alTail(args)
 						lr := xaFncapScanLetBnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx)
-						return xaFncapScanLoop(xaPushExprsWith(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
+						return xaFncapScanLoop(xaFncapPushSeq(nth(0, lr), nth(2, lr), body, effctx), funs, nth(1, lr), effctx)
 					}
 				case alSym("let*"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
@@ -2768,7 +2824,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 					} else {
 						body := alTail(args)
 						lr := xaFncapScanLetstarBnds(alHead(args), body, bnd, funs, st, rem, effctx)
-						return xaFncapScanLoop(xaPushExprsWith(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
+						return xaFncapScanLoop(xaFncapPushSeq(nth(0, lr), nth(2, lr), body, effctx), funs, nth(1, lr), effctx)
 					}
 				case alSym("mv-let"), alSym("bind"):
 					if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
@@ -2778,7 +2834,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 						_nvok := xaChkBinderNotValuesLoop(alHead(args))
 						nbnd := xaSymSetAddList(xaPureParamNames(alHead(args), nil), bnd)
 						st1 := func() any { if alTruthy(xaPureTypedBinderP(alHead(args))) { return xaFncapStUniqBit(st, 10) }; return st }()
-						s1 := alCons(alCons(nth(1, args), xaFncapNoret(bnd, effctx)), xaPushExprsWith(nbnd, rem, alTail(alTail(args))))
+						s1 := alCons(alCons(nth(1, args), xaFncapNoret(bnd, effctx)), xaFncapPushSeq(nbnd, rem, alTail(alTail(args)), effctx))
 						return xaFncapScanLoop(s1, funs, st1, effctx)
 					}
 				case alSym("lambda"):
@@ -2797,39 +2853,33 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 						return xaFncapScanLoop(rem, funs, xaFncapStEsclam(st2, nbnd, nth(4, lh)), effctx)
 					}
 				case alSym("cond"):
-					return xaFncapScanLoop(xaFncapPushCond(args, bnd, rem), funs, st, effctx)
+					return xaFncapScanLoop(xaFncapPushCondRet(args, bnd, rem, effctx), funs, st, effctx)
 				case alSym("case"):
 					if (pairp(args) == nil) {
 						return xaFncapScanLoop(rem, funs, st, effctx)
 					} else {
-						s1 := alCons(alCons(alHead(args), bnd), rem)
-						return xaFncapScanLoop(xaFncapPushCase(alTail(args), bnd, s1), funs, st, effctx)
+						s1 := alCons(alCons(alHead(args), xaFncapNoret(bnd, effctx)), rem)
+						return xaFncapScanLoop(xaFncapPushCaseRet(alTail(args), bnd, s1, effctx), funs, st, effctx)
 					}
 				case alSym("if"):
-					s1 := func() any {
-						if (pairp(args) &&
-							symbolp(alHead(args)) &&
-							alTruthy(xaSbHasP(" ?has_eff_bnd", bnd)) &&
-							(!(xaFncapBndPeff(alStr(alHead(args)), bnd) == nil))) {
-							return xaFncapPushExprs(bnd, rem, alTail(args))
-						} else {
-							return xaFncapPushExprs(bnd, rem, args)
-						}
-					}()
-					return xaFncapScanLoop(s1, funs, st, effctx)
-				case alSym("and"), alSym("or"), alSym("progn"), alSym("catch-return"), alSym("return-val"):
+					return xaFncapScanLoop(xaFncapPushIfRet(args, bnd, rem, effctx), funs, st, effctx)
+				case alSym("and"), alSym("progn"), alSym("catch-return"):
+					return xaFncapScanLoop(xaFncapPushSeq(bnd, rem, args, effctx), funs, st, effctx)
+				case alSym("or"):
 					return xaFncapScanLoop(xaFncapPushExprs(bnd, rem, args), funs, st, effctx)
+				case alSym("return-val"):
+					return xaFncapScanLoop(xaFncapPushExprs(xaFncapNoret(bnd, effctx), rem, args), funs, st, effctx)
 				case alSym("values"):
 					return xaFncapScanLoop(xaFncapPushValues(args, bnd, rem, effctx), funs, st, effctx)
 				case alSym("with-arena"):
-					return xaFncapScanLoop(xaPushExprsWith(bnd, rem, args), funs, xaFncapStUniq(st), effctx)
+					return xaFncapScanLoop(xaFncapPushSeq(bnd, rem, args, effctx), funs, xaFncapStUniq(st), effctx)
 				default:
 					hn := alStr(hd)
 					if ((alLen(hn) > 0) && (alAt(hn, 0) == 95)) {
 						if alEqual(hn, "__xa_vec_lit") {
 							return xaFncapScanLoop(rem, funs, st, effctx)
 						} else if alEqual(hn, "__xa_setq") {
-							s1 := func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), bnd), rem) }; return rem }()
+							s1 := func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), xaFncapNoret(bnd, effctx)), rem) }; return rem }()
 							return xaFncapScanLoop(s1, funs, xaFncapStUniqBit(st, 4), effctx)
 						} else if (alTruthy(xaNtCastHeadP(hn)) && pairp(alTail(args))) {
 							return xaFncapScanLoop(alCons(alCons(nth(1, args), bnd), rem), funs, st, effctx)
@@ -2841,7 +2891,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 							st1 := xaFncapStUniqBit(st, bits)
 							return xaFncapScanLoop(s1, funs, st1, effctx)
 						} else if alEqual(hn, "__xa_while") {
-							return xaFncapScanLoop(xaPushExprsWith(bnd, rem, args), funs, st, effctx)
+							return xaFncapScanLoop(xaPushExprsWith(xaFncapNoret(bnd, effctx), rem, args), funs, st, effctx)
 						} else {
 							return xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx)
 						}

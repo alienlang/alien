@@ -905,6 +905,8 @@ func xaMtyTmCoversP(tm any, m any, cls any, ex any, cx any) any {
 		return nil
 	} else if alEqual(cls, "R") {
 		return xaMtySubP(m, tm, cx)
+	} else if (alEqual(cls, "SYM") && alTruthy(xaSymLitP(tm))) {
+		return nil
 	} else if (alEqual(cls, "VEC") && (!(xaMtyNom(tm) == nil))) {
 		return nil
 	} else if (alEqual(cls, "MAP") &&

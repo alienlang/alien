@@ -2489,10 +2489,11 @@ xa_nt_rw_binds(Bs, Stbl, Acc) ->
             true -> xa_rev_prepend(Acc, Bs);
             false -> case al_truthy(xa_nt_typed_bind_p(al_car(Bs))) of
                 true -> B = al_car(Bs),
+                Lhs = al_car(B),
                 xa_nt_rw_binds(
                     al_cdr(Bs),
                     Stbl,
-                    al_cons(al_cons([al_car(al_car(B)), xa_nt_rw_type(al_nth(1, al_car(B)), Stbl)], xa_nt_rw_list(al_cdr(B), Stbl, nil)), Acc)
+                    al_cons(al_cons([al_car(Lhs) | al_cons(xa_nt_rw_type(al_nth(1, Lhs), Stbl), xa_nt_rw_list(al_cdr(al_cdr(Lhs)), Stbl, nil))], xa_nt_rw_list(al_cdr(B), Stbl, nil)), Acc)
                 );
                 false -> case (al_pairp(al_car(Bs)) andalso
                     al_truthy(xa_proper_list_p(al_car(Bs))) andalso
@@ -2512,7 +2513,7 @@ xa_nt_rw_binds(Bs, Stbl, Acc) ->
         end
     end.
 
-%% True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+%% True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 xa_nt_typed_bind_p(B) ->
     case (is_list(B) andalso B =/= []) of
         true ->
@@ -2524,7 +2525,7 @@ xa_nt_typed_bind_p(B) ->
                                 true ->
                                     case al_truthy(xa_proper_list_p(al_car(B))) of
                                         true ->
-                                            ((xa_list_len(al_car(B)) =:= 2) andalso
+                                            ((xa_list_len(al_car(B)) >= 2) andalso
                                                 is_atom(al_car(al_car(B))) andalso
                                                 (not al_null(al_car(al_car(B)))));
                                         false -> nil
@@ -2538,7 +2539,7 @@ xa_nt_typed_bind_p(B) ->
         false -> nil
     end.
 
-%% Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+%% Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 xa_nt_rw_expr(E, Stbl) ->
     Hn = xa_nt_head_name(E),
     case al_null((is_list(E) andalso E =/= [])) of
@@ -2553,17 +2554,20 @@ xa_nt_rw_expr(E, Stbl) ->
                     al_pairp(al_cdr(E)) andalso
                     al_truthy(xa_proper_list_p(al_nth(1, E)))) of
                     true -> [al_car(E) | al_cons(xa_nt_rw_params(al_nth(1, E), Stbl, nil), xa_nt_rw_tail(al_cdr(al_cdr(E)), Stbl))];
-                    false -> case (al_truthy(xa_str_in(Hn, "let", "let*")) andalso al_pairp(al_cdr(E))) of
+                    false -> case (al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) andalso al_pairp(al_cdr(E))) of
                         true -> [al_car(E) | al_cons(xa_nt_rw_binds(al_nth(1, E), Stbl, nil), xa_nt_rw_list(al_cdr(al_cdr(E)), Stbl, nil))];
-                        false -> case (al_truthy(xa_str_in(Hn, "struct", "defstruct")) andalso
-                            al_pairp(al_cdr(E)) andalso
-                            al_null(xa_nt_carrier_p(E))) of
-                            true -> [al_car(E) | al_cons(al_nth(1, E), xa_nt_rw_params(al_cdr(al_cdr(E)), Stbl, nil))];
-                            false -> case (al_truthy(xa_str_in(Hn, "data", "defdata")) andalso
+                        false -> case (al_truthy(xa_str_in(Hn, "bind", "mv-let")) andalso al_pairp(al_cdr(E))) of
+                            true -> [al_car(E) | al_cons(xa_nt_rw_params(al_nth(1, E), Stbl, nil), xa_nt_rw_list(al_cdr(al_cdr(E)), Stbl, nil))];
+                            false -> case (al_truthy(xa_str_in(Hn, "struct", "defstruct")) andalso
                                 al_pairp(al_cdr(E)) andalso
-                                al_truthy(xa_proper_list_p(E))) of
-                                true -> [al_car(E) | al_cons(al_nth(1, E), xa_nt_rw_variants(al_cdr(al_cdr(E)), Stbl, nil))];
-                                false -> xa_nt_rw_list(E, Stbl, nil)
+                                al_null(xa_nt_carrier_p(E))) of
+                                true -> [al_car(E) | al_cons(al_nth(1, E), xa_nt_rw_params(al_cdr(al_cdr(E)), Stbl, nil))];
+                                false -> case (al_truthy(xa_str_in(Hn, "data", "defdata")) andalso
+                                    al_pairp(al_cdr(E)) andalso
+                                    al_truthy(xa_proper_list_p(E))) of
+                                    true -> [al_car(E) | al_cons(al_nth(1, E), xa_nt_rw_variants(al_cdr(al_cdr(E)), Stbl, nil))];
+                                    false -> xa_nt_rw_list(E, Stbl, nil)
+                                end
                             end
                         end
                     end

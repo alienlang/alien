@@ -2511,15 +2511,15 @@ xa_trdyn_cty_name(T0) ->
         end
     end.
 
-%% Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
-%% `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+%% Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
+%% `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 xa_trdyn_cty_find(Stk, N) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (N > 256)) of
         true -> nil;
         false -> case (not al_null(xa_trdyn_cty_name(al_car(Stk)))) of
             true -> xa_trdyn_cty_name(al_car(Stk));
             false -> case (al_pairp(al_car(Stk)) andalso
-                (al_car(al_car(Stk)) =:= "or") andalso
+                al_truthy(xa_str_in(al_car(al_car(Stk)), "or", "ja")) andalso
                 al_pairp(al_cdr(al_car(Stk))) andalso
                 al_pairp(al_nth(1, al_car(Stk)))) of
                 true -> xa_trdyn_cty_find(xa_append_fast(al_nth(1, al_car(Stk)), al_cdr(Stk)), (N + 1));
@@ -2558,6 +2558,17 @@ xa_trdyn_bi_opaque(Hn, ArgVals, State, Dyn) ->
         "hash",
         "vec->list",
         "vec-slice",
+        "vec-sub",
+        "vec-append",
+        "vec-take",
+        "vec-drop",
+        "vec-tail",
+        "vec-copy",
+        "vec-concat",
+        "pvec-ref",
+        "pvec-get",
+        "pvec-get-or",
+        "pvec-len",
         "slice",
         "sub",
         "car",
@@ -2585,9 +2596,27 @@ xa_trdyn_bi_opaque(Hn, ArgVals, State, Dyn) ->
             "vec-get-or"
         )) of
             true -> xa_trdyn_opaque_args(Hn, ArgVals, State, Dyn, 0, 2);
-            false -> case (Hn =:= "map") of
-                true -> xa_trdyn_opaque_keys(Hn, ArgVals, State, Dyn);
-                false -> true
+            false -> case al_truthy(xa_str_in(Hn, "vec-push", "pvec-push", "pvec-set")) of
+                true -> xa_trdyn_opaque_args(Hn, ArgVals, State, Dyn, 0, 1);
+                false -> case (Hn =:= "pmap-vec") of
+                    true -> case ((is_list(ArgVals) andalso ArgVals =/= []) andalso al_pairp(al_cdr(ArgVals))) of
+                        true -> xa_trdyn_opaque_chk(Hn, xa_gtyp_deref_raw(al_nth(1, ArgVals), al_car(Dyn)), State);
+                        false -> true
+                    end;
+                    false -> case (Hn =:= "pfold") of
+                        true -> case ((is_list(ArgVals) andalso ArgVals =/= []) andalso
+                            al_pairp(al_cdr(ArgVals)) andalso
+                            al_pairp(al_cdr(al_cdr(ArgVals))) andalso
+                            al_pairp(al_cdr(al_cdr(al_cdr(ArgVals))))) of
+                            true -> xa_trdyn_opaque_chk(Hn, xa_gtyp_deref_raw(al_nth(3, ArgVals), al_car(Dyn)), State);
+                            false -> true
+                        end;
+                        false -> case (Hn =:= "map") of
+                            true -> xa_trdyn_opaque_keys(Hn, ArgVals, State, Dyn);
+                            false -> true
+                        end
+                    end
+                end
             end
         end
     end.
@@ -2596,7 +2625,7 @@ xa_trdyn_bi_opaque(Hn, ArgVals, State, Dyn) ->
 xa_trdyn_opaque_args(Hn, Vals, State, Dyn, I, Lim) ->
     case (al_null((is_list(Vals) andalso Vals =/= [])) orelse (I >= Lim)) of
         true -> true;
-        false -> _C = xa_trdyn_opaque_chk(Hn, xa_gtyp_deref(al_car(Vals), al_car(Dyn)), State),
+        false -> _C = xa_trdyn_opaque_chk(Hn, xa_gtyp_deref_raw(al_car(Vals), al_car(Dyn)), State),
         xa_trdyn_opaque_args(Hn, al_cdr(Vals), State, Dyn, (I + 1), Lim)
     end.
 
@@ -2604,7 +2633,7 @@ xa_trdyn_opaque_args(Hn, Vals, State, Dyn, I, Lim) ->
 xa_trdyn_opaque_keys(Hn, Vals, State, Dyn) ->
     case al_null((is_list(Vals) andalso Vals =/= [])) of
         true -> true;
-        false -> _C = xa_trdyn_opaque_chk(Hn, xa_gtyp_deref(al_car(Vals), al_car(Dyn)), State),
+        false -> _C = xa_trdyn_opaque_chk(Hn, xa_gtyp_deref_raw(al_car(Vals), al_car(Dyn)), State),
         xa_trdyn_opaque_keys(
             Hn,
             case al_pairp(al_cdr(Vals)) of

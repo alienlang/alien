@@ -2384,8 +2384,12 @@ pub fn xa_nt_rw_binds(bs: Val, stbl: Val, acc: Val) -> Val {
         xa_rev_prepend(acc, bs)
     } else if al_truthy(&(xa_nt_typed_bind_p(head(bs)))) {
         let b = head(bs);
+        let lhs = head(b);
         xa_nt_rw_binds(tail(bs), stbl, cons(
-            cons(vec![head(head(b)), xa_nt_rw_type(nth(1, head(b)), stbl)], xa_nt_rw_list(tail(b), stbl, None)),
+            cons(
+                cons(head(lhs), cons(xa_nt_rw_type(nth(1, lhs), stbl), xa_nt_rw_list(tail(tail(lhs)), stbl, None))),
+                xa_nt_rw_list(tail(b), stbl, None)
+            ),
             acc
         ))
     } else if (pairp(head(bs)) && al_truthy(&(xa_proper_list_p(head(bs)))) && (xa_list_len(head(bs)) == 3)) {
@@ -2398,14 +2402,14 @@ pub fn xa_nt_rw_binds(bs: Val, stbl: Val, acc: Val) -> Val {
     }
 }
 
-/// True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+/// True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 pub fn xa_nt_typed_bind_p(b: Val) -> Val {
     if pairp(b) {
         if al_truthy(&(xa_proper_list_p(b))) {
             if (xa_list_len(b) == 2) {
                 if pairp(head(b)) {
                     if al_truthy(&(xa_proper_list_p(head(b)))) {
-                        ((xa_list_len(head(b)) == 2) && (symbolp(head(head(b))) && (!head(head(b)).is_none())))
+                        ((xa_list_len(head(b)) >= 2) && (symbolp(head(head(b))) && (!head(head(b)).is_none())))
                     } else {
                         None
                     }
@@ -2423,7 +2427,7 @@ pub fn xa_nt_typed_bind_p(b: Val) -> Val {
     }
 }
 
-/// Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+/// Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 pub fn xa_nt_rw_expr(e: Val, stbl: Val) -> Val {
     let hn = xa_nt_head_name(e);
     if pairp(e).is_none() {
@@ -2442,8 +2446,13 @@ pub fn xa_nt_rw_expr(e: Val, stbl: Val) -> Val {
         )
     } else if ((hn == "lambda") && pairp(tail(e)) && al_truthy(&(xa_proper_list_p(nth(1, e))))) {
         cons(head(e), cons(xa_nt_rw_params(nth(1, e), stbl, None), xa_nt_rw_tail(tail(tail(e)), stbl)))
-    } else if (al_truthy(&(xa_str_in(hn, "let", "let*"))) && pairp(tail(e))) {
+    } else if (al_truthy(&(xa_str_in(hn, "let", "let*", "par-let"))) && pairp(tail(e))) {
         cons(head(e), cons(xa_nt_rw_binds(nth(1, e), stbl, None), xa_nt_rw_list(tail(tail(e)), stbl, None)))
+    } else if (al_truthy(&(xa_str_in(hn, "bind", "mv-let"))) && pairp(tail(e))) {
+        cons(
+            head(e),
+            cons(xa_nt_rw_params(nth(1, e), stbl, None), xa_nt_rw_list(tail(tail(e)), stbl, None))
+        )
     } else if (al_truthy(&(xa_str_in(hn, "struct", "defstruct"))) &&
         pairp(tail(e)) &&
         xa_nt_carrier_p(e).is_none()) {
