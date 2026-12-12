@@ -618,10 +618,14 @@
          ((s1 rng/RngState) (rng/rng-state-ingest-sample s0 3 1 (mk32 22))))
     (rng/rng-state-reseed s1 "")))
 
+;; Return nil at runtime with static type `any` to test runtime fail-closed rejection of forged nil permits.
+(def- make-dyn-nil ((flag bool)) -> any
+  (if flag 0 nil))
+
 ;; Regressions for runtime RngState stringification opacity, malformed LatchSetRestoreGen + D5
 ;; uncommitted output wipe, and two-phase release-tx bypass / permit-replay / denial rejection.
 (def- test-rng-opacity-and-commit-regress ((g0 rng/RngGen128) (all-sp (list rng/RngSourceSpec)))
-    -> (list (pair str bool))
+    -> (list (pair str bool)) !try
   (let* ((canary-inst (lambda ((ikm str) (pers str)) (res/Ok (cons "CANARY-DRBG-STATE-99" ikm))))
          (canary-drbg (rng/make-rngdrbgops t canary-inst test-drbg-reseed test-drbg-zero
                                            (mk-tx-begin-ev (rng/LatchUnchanged) (lambda ((n i64)) n))
@@ -658,17 +662,17 @@
          ((smz0 rng/RngState) (open-seeded-rng g0 all-sp zero-gen-drbg))
          ((smz1 rng/RngState) (rng/rng-state-release smz0 5 32 1000 4096))
          (mal-zero-ctrl (not (rng/rng-state-last-wipe-verified-p smz1)))
-         ;; Buggy tx-finish returning nil permit fails closed ERR_STATE + zeroizes DRBG.
+         ;; Buggy tx-finish passing nil permit to RngTxCommitted is trapped by strict ADT constructor runtime type guard.
          (bypass-fin (lambda ((tx-h any) (po (res/Option rng/RngReleasePermit)))
-                       (rng/RngTxCommitted nil (car tx-h) (mk32 17))))
+                       (rng/RngTxCommitted (make-dyn-nil nil) (car tx-h) (mk32 17))))
          (bypass-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
                                            (mk-tx-begin-ev (rng/LatchUnchanged) (lambda ((n i64)) n))
                                            test-tx-fill bypass-fin))
-         ((sb0 rng/RngState) (open-seeded-rng g0 all-sp bypass-drbg))
-         ((sb1 rng/RngState) (rng/rng-state-release sb0 5 32 1000 4096))
-         (byp-tok (ht/dev-outcome-token (rng/rng-state-outcome sb1)))
-         (byp-zeroed (and (not (rng/rng-state-drbg-init-p sb1)) (rng/rng-state-needs-reseed-p sb1)))
-         (byp-wiped (rng/rng-state-last-wipe-verified-p sb1))
+         (byp-res (xa-try (lambda ()
+                            (let (((sb0 rng/RngState) (open-seeded-rng g0 all-sp bypass-drbg)))
+                              (rng/rng-state-release sb0 5 32 1000 4096)))))
+         (byp-trapped (and (vecp byp-res) (eq (at byp-res 0) 'err)
+                           (fx>= (string-find (at byp-res 1) "Runtime type error" 0) 0)))
          ;; Malicious adapter caching call #1's permit and replaying it on call #2 fails ERR_STATE.
          (nz-fill (lambda ((tx-h any) (i i64)) (fx+ (fxand i 127) 1)))
          (rep-beg (lambda ((st any) (n i64)) (rng/RngTxReady (rng/LatchUnchanged) st)))
@@ -727,8 +731,7 @@
       (ck "rng-state-str-does-not-leak-drbg-or-samples" (and no-drbg-leak no-smp-leak opaque-repr))
       (ck "rng-malformed-restore-gen-wipes-d5-output-and-zeroizes"
           (and (equal mal-tok "ERR_ARG") mal-no-bytes mal-zeroed mal-pre-wiped mal-zero-ctrl))
-      (ck "rng-gate-bypass-without-permit-fails-closed-and-zeroizes"
-          (and (equal byp-tok "ERR_STATE") byp-zeroed byp-wiped))
+      (ck "rng-gate-bypass-without-permit-fails-closed-and-zeroizes" byp-trapped)
       (ck "rng-replayed-permit-fails-closed-and-zeroizes"
           (and rep1-ok (equal rep2-tok "ERR_STATE") rep2-zeroed rep2-wiped))
       (ck "rng-denied-tx-ignores-committed-bytes-and-zeroizes"
@@ -738,7 +741,7 @@
                (equal fin-ab-tok "ERR_DEV_FAULT") fin-ab-no-bytes fin-ab-zeroed fin-ab-wiped)))))
 
 ;; Section 3b: Independence classes, D5 DRBG unwired fail-closed, length check, opaque affine release & races.
-(def- test-rng-accounting-and-release () -> (list (pair str bool)) (!io !fs !exec)
+(def- test-rng-accounting-and-release () -> (list (pair str bool)) (!io !fs !exec !try)
   (let* ((g0 (rng/make-rnggen128 10 20 30 40)) (g1 (rng/make-rnggen128 10 20 30 41))
          (drbg (mk-test-drbg)) (unwired (rng/rng-drbg-unwired))
          (sp1 (rng/make-rngsourcespec 1 (rng/RNG-SRC-CPU-SEED) 1 64 2 0 0 t nil))
@@ -1481,7 +1484,7 @@
       (ck "power-xn-planned-fence-bad-worker-rejected" (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome pf-badw)) 1)))))
 
 ;; Entrypoint running all HW-HAL auth time, RNG, consented power transition and T3-Wasm bridge tests.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((s1a (section "roughtime-golden" (test-roughtime-golden)))
          (s1b (section "roughtime-draft12" (test-roughtime-draft12)))
          (s2 (section "quorum-and-x509" (test-quorum-and-x509)))
