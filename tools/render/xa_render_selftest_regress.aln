@@ -2085,8 +2085,22 @@
          (cf2 (list 'def (sym "x)y;1") nil (sym "123")))
          (cr1 (try-parse-lisp (xar-fmt-compact-flat cf1)))
          (cr2 (try-parse-lisp (xar-fmt-compact-flat cf2)))
+         (dp-ast (xar-compact-params-list-ctx (cons 'a (cons 'b 'c)) (map) (map) nil nil))
+         (dp-ok (and (pairp dp-ast) (eq (car dp-ast) 'a) (pairp (cdr dp-ast))
+                     (eq (cadr dp-ast) 'b) (eq (cddr dp-ast) 'c)))
+         (sh-src (cat "(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n"
+                      "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n"
+                      "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n"
+                      "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n"))
+         (sh-forms (cdr (xar-parse-lisp sh-src)))
+         (sh-out (xar-compact-src-rewrite sh-src sh-forms))
+         (sh-ok (and (xar-str-contains-p sh-out "(if-some (string-append x)")
+                     (xar-str-contains-p sh-out "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))")
+                     (xar-str-contains-p sh-out "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))")
+                     (xar-str-contains-p sh-out "((record (:cat)) (string-append cat \"!\"))")))
          (cmp-ok (and (eq (at cr1 0) 'ok) (equal (car (at cr1 1)) cf1)
-                      (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)))
+                      (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)
+                      dp-ok sh-ok))
          (ok (and (fx= (len fail) 0) cmp-ok)))
     (xar-st-report "render-malformed"
       ok
