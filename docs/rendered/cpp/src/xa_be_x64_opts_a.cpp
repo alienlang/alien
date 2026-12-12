@@ -8704,26 +8704,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
-// local
-[[nodiscard]] AlVal xa_be_x64_avx_exit_live(auto rev_body, auto live, auto l_hdr, auto lbl_to_bid, auto live_in_m, auto ret_mask) {
-  if (al_is_null(rev_body)) {
+/// Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+/// (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+/// inside the same `lv-split` block can never mask live uses between the first and second backedges).
+[[nodiscard]] AlVal xa_be_x64_avx_exit_live(auto rev_body, auto skip_n, auto live, auto jcc, auto lbl_to_bid, auto live_in_m, auto ret_mask) {
+  if (al_is_null(rev_body) || (skip_n < int64_t{0})) {
     return int64_t{-1};
-  } else {
-    const auto ins = al_head(rev_body);
-    const auto op = al_head(ins);
-    if (((op == int64_t{5}) || (op == int64_t{6})) && al_equal(al_nth(int64_t{2}, ins), l_hdr)) {
+  } else if (skip_n == int64_t{0}) {
+    if (al_equal(al_head(rev_body), jcc)) {
       return live;
     } else {
-      return xa_be_x64_avx_exit_live(
-        al_tail(rev_body),
-        xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, nullptr, ret_mask),
-        l_hdr,
-        lbl_to_bid,
-        live_in_m,
-        ret_mask
-      );
+      return int64_t{-1};
     }
+  } else {
+    return xa_be_x64_avx_exit_live(
+      al_tail(rev_body),
+      al_fx_sub(skip_n, int64_t{1}),
+      xa_be_x64_lv_step(al_head(rev_body), live, lbl_to_bid, live_in_m, nullptr, ret_mask),
+      jcc,
+      lbl_to_bid,
+      live_in_m,
+      ret_mask
+    );
   }
 }
 
@@ -8961,7 +8963,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto ft_live = al_if(al_is_null(ft_raw), [&]() { return int64_t{0}; }, [&]() { return ft_raw; });
         const auto ent_raw = xa_be_x64_lv_get(live_in_m, bid);
         const auto entry_live = al_if(al_is_null(ent_raw), [&]() { return int64_t{131071}; }, [&]() { return ent_raw; });
-        const auto exit_live = xa_be_x64_avx_exit_live(al_at_c<2>(blk), ft_live, lh, lbl_to_bid, live_in_m, ret_mask);
+        const auto exit_live = xa_be_x64_avx_exit_live(
+          al_at_c<2>(blk),
+          al_fx_sub(xa_list_len(al_at_c<2>(blk)), xa_list_len(orig_rev)),
+          ft_live,
+          al_head(orig_rev),
+          lbl_to_bid,
+          live_in_m,
+          ret_mask
+        );
         const auto latch = al_if((exit_live < int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_be_x64_avx_match_latch(al_tail(orig_rev), al_head(orig_rev)); });
         const auto plan = al_if(al_is_null(latch), [&]() { return nullptr; }, [&]() { return xa_be_x64_avx_analyze(latch, exit_live); });
         const auto built = [&]() -> AlVal {

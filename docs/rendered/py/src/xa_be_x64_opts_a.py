@@ -4369,18 +4369,19 @@ def xa_be_x64_avx_build_loop(l_hdr, latch, plan, orig_rev, entry_live, exit_live
                     else:
                         return xa_be_x64_avx_try_pure_v256_nv(l_hdr, latch, plan, info, orig_rev, tmp, cmod, 1)
 
-# Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
-# local
-def xa_be_x64_avx_exit_live(rev_body, live, l_hdr, lbl_to_bid, live_in_m, ret_mask):
-    if (rev_body is None):
+# Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+# (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+# inside the same `lv-split` block can never mask live uses between the first and second backedges).
+def xa_be_x64_avx_exit_live(rev_body, skip_n, live, jcc, lbl_to_bid, live_in_m, ret_mask):
+    if ((rev_body is None) or (skip_n < 0)):
         return -1
-    else:
-        ins = head(rev_body)
-        op = head(ins)
-        if ((al_num_eq(op, 5) or al_num_eq(op, 6)) and al_equal(nth(2, ins), l_hdr)):
+    elif al_num_eq(skip_n, 0):
+        if al_equal(head(rev_body), jcc):
             return live
         else:
-            return xa_be_x64_avx_exit_live(tail(rev_body), xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, None, ret_mask), l_hdr, lbl_to_bid, live_in_m, ret_mask)
+            return -1
+    else:
+        return xa_be_x64_avx_exit_live(tail(rev_body), al_wrap((skip_n - 1)), xa_be_x64_lv_step(head(rev_body), live, lbl_to_bid, live_in_m, None, ret_mask), jcc, lbl_to_bid, live_in_m, ret_mask)
 
 # Collect instructions of a single-block loop starting right after `(0 l-hdr)` up to `(5/6 cc l-hdr)`.
 # Returns `(cons rev-loop-insts-incl-jcc rest-after-jcc)` or nil if another label/branch/call occurs first.
@@ -4541,7 +4542,7 @@ def xa_be_x64_avx_rewrite_ir(xs, ir_all, prev_lbl_p, blks, nb, lbl_to_bid, live_
                 ft_live = (0 if (ft_raw is None) else ft_raw)
                 ent_raw = xa_be_x64_lv_get(live_in_m, bid)
                 entry_live = (131071 if (ent_raw is None) else ent_raw)
-                exit_live = xa_be_x64_avx_exit_live(blk[2], ft_live, lh, lbl_to_bid, live_in_m, ret_mask)
+                exit_live = xa_be_x64_avx_exit_live(blk[2], al_wrap((xa_list_len(blk[2]) - xa_list_len(orig_rev))), ft_live, head(orig_rev), lbl_to_bid, live_in_m, ret_mask)
                 latch = (None if (exit_live < 0) else xa_be_x64_avx_match_latch(tail(orig_rev), head(orig_rev)))
                 plan = (None if (latch is None) else xa_be_x64_avx_analyze(latch, exit_live))
                 built = (xa_be_x64_avx_build_loop(lh, latch, plan, orig_rev, entry_live, exit_live, cmod) if (not (plan is None)) else (None if (exit_live < 0) else (

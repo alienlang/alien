@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3889,6 +3889,78 @@ func xaBeX64AvxFnPrescan(xs any, seen any, hasBack any) any {
 	}
 }
 
+// True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+// local
+func xaBeX64AvxXmmRepP(rep any) any {
+	if (rep == nil) {
+		return nil
+	} else {
+		rk := xaAirRaRepKind(rep)
+		return (alEq(rk, alSym("fp")) || alEq(rk, alSym("simd")))
+	}
+}
+
+// True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+// local
+func xaBeX64AvxVrepVecXmmP(v any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaBeX64AvxXmmRepP(alVecRef(v, i))) {
+		return true
+	} else {
+		return xaBeX64AvxVrepVecXmmP(v, alWrap((i + 1)), n)
+	}
+}
+
+// True when any key in `ks` maps to an XMM/YMM rep in `m`.
+// local
+func xaBeX64AvxVrepMapXmmP(m any, ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaBeX64AvxXmmRepP(alGet(m, alHead(ks)))) {
+		return true
+	} else {
+		return xaBeX64AvxVrepMapXmmP(m, alTail(ks))
+	}
+}
+
+// True when any return type in `rets` lives in an XMM/YMM register.
+// local
+func xaBeX64AvxRetsXmmP(rets any) any {
+	if (rets == nil) {
+		return nil
+	} else if alTruthy(xaBeX64AvxXmmRepP(xaAirRaNormRep(alHead(rets)))) {
+		return true
+	} else {
+		return xaBeX64AvxRetsXmmP(alTail(rets))
+	}
+}
+
+// True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+// local
+func xaBeX64AvxFnHasXmmP(airFn any, fr any) any {
+	vm := func() any { if (fr == nil) { return nil }; return xaBeX64FrVrepM(fr) }()
+	return alOr(
+		(alTail(xaBeX64CountParamsKinds(xaAirFnParams(airFn), 0, 0)) > 0),
+		func() any {
+			return alOr(
+				xaBeX64AvxRetsXmmP(xaAirFnRets(airFn)),
+				func() any {
+					return func() any {
+						if (vm == nil) {
+							return nil
+						} else if vecp(vm) {
+							return xaBeX64AvxVrepVecXmmP(vm, 0, alLen(vm))
+						} else {
+							return xaBeX64AvxVrepMapXmmP(vm, mapKeys(vm))
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
 // True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 func xaBeX64AvxFnOkP(ir any, airFn any, fr any, cmod any) any {
 	if ((ir == nil) ||
@@ -3897,6 +3969,7 @@ func xaBeX64AvxFnOkP(ir any, airFn any, fr any, cmod any) any {
 		alTruthy(xaCmodSandboxP(cmod)) ||
 		alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))) ||
 		alTruthy(xaBeX64FrHasSimd(fr)) ||
+		alTruthy(xaBeX64AvxFnHasXmmP(airFn, fr)) ||
 		alTruthy(xaDwsIrMarkedP(ir))) {
 		return nil
 	} else {
