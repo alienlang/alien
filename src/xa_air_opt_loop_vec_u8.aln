@@ -2802,7 +2802,9 @@
            (bt (if ok0 (xa-air-opt-lv-box-triple rnm lp fx) nil))
            (lds (if (null bt) nil (xa-air-opt-lv-f64-lds blocks 0 nb bp (map))))
            (rb (if (null lds) -2 (xa-air-opt-lv-unbox-find-ret blocks 0 nb (vec-ref lp 1) bp -1)))
-           (rb-ok (or (fx< rb 0) (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0))) "lv-bce-fh")))
+           (rb-ok (or (fx< rb 0)
+                      (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0))) "lv-bce-fh")
+                           (xa-air-opt-lv-closed-or-trap-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1) blocks (vec-ref fx 1)))))
            (ok (and (not (null lds)) (fx> (map-len lds) 0) (not (fx= rb -2)) rb-ok
                     (fx= (fx+ (map-len lds) (if (fx>= rb 0) 1 0)) (xa-air-opt-lv-var-uses blocks 0 nb (list 'var bp) 0))
                     (equal (xa-air-opt-licm-type-of (nth 1 (nth 1 bt)) (vec-ref fx 2)) "f64")
@@ -2827,38 +2829,41 @@
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (xa-air-opt-lv-unbox-1a-blks blocks (fx+ b 1) nb info (cons (xa-air-opt-lv-unbox-1a-blk (vec-ref blocks b) b info) acc))))
 
-;; Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
-(def- xa-air-opt-lv-1b-sel-cnt (blocks (b i64) (nb i64) rnm cset lset (cnt i64))
+;; Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
+(def- xa-air-opt-lv-1b-sel-cnt (blocks (b i64) (nb i64) rnm fv lset fx (cnt i64))
   (if (fx>= b nb) cnt
     (let* ((iv (xa-air-blk-insts (vec-ref blocks b)))
-           (c1 (xa-air-opt-lv-1b-sel-i iv 0 (vec-len iv) rnm cset lset cnt)))
-      (xa-air-opt-lv-1b-sel-cnt blocks (fx+ b 1) nb rnm cset lset c1))))
+           (c1 (xa-air-opt-lv-1b-sel-i iv 0 (vec-len iv) rnm fv lset fx cnt)))
+      (xa-air-opt-lv-1b-sel-cnt blocks (fx+ b 1) nb rnm fv lset fx c1))))
 
-;; Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
-(def- xa-air-opt-lv-1b-sel-i (iv (i i64) (n i64) rnm cset lset (cnt i64))
+;; Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
+(def- xa-air-opt-lv-1b-sel-i (iv (i i64) (n i64) rnm fv lset fx (cnt i64))
   (if (fx>= i n) cnt
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
            (dn (if (and (pairp ds) (null (cdr ds))) (nth 0 (car ds)) nil))
-           (hit (and (not (null dn)) (has lset dn) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.select")
-                     (fx= (xa-list-len as) 3) (not (equal (nth 1 as) (nth 2 as)))
-                     (or (and (equal (nth 1 as) (list 'var rnm)) (xa-air-opt-licm-var-p (nth 2 as)) (has cset (nth 1 (nth 2 as))))
-                         (and (equal (nth 2 as) (list 'var rnm)) (xa-air-opt-licm-var-p (nth 1 as)) (has cset (nth 1 (nth 1 as))))))))
-      (xa-air-opt-lv-1b-sel-i iv (fx+ i 1) n rnm cset lset (if hit (fx+ cnt 1) cnt)))))
+           (ent (if (and (not (null dn)) (has lset dn) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.select")
+                         (fx= (xa-list-len as) 3)) (get lset dn) nil))
+           (rt (and (pairp ent) (equal (nth 1 as) (list 'var rnm)) (equal (nth 2 as) (list 'var (nth 0 ent)))))
+           (rf (and (pairp ent) (equal (nth 2 as) (list 'var rnm)) (equal (nth 1 as) (list 'var (nth 0 ent)))))
+           (hit (and (or rt rf) (xa-air-opt-lv-cache-sel-match-p (nth 0 as) rt fv (nth 1 ent) (nth 2 ent) fx))))
+      (xa-air-opt-lv-1b-sel-i iv (fx+ i 1) n rnm fv lset fx (if hit (fx+ cnt 1) cnt)))))
 
-;; Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
-(def- xa-air-opt-lv-1b-sets (cks hps lp blocks nb cset lset)
-  (if (null cks) (cons cset lset)
-    (let* ((ci (car cks)) (cnm (nth 0 (nth ci hps))) (la (nth ci (vec-ref lp 6)))
+;; Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
+(def- xa-air-opt-lv-1b-sets (cks cm hps lp blocks nb lset)
+  (if (null cks) lset
+    (let* ((ci (car cks)) (cnm (nth 0 (nth ci hps))) (ui (get cm ci)) (la (nth ci (vec-ref lp 6)))
            (lnm (if (xa-air-opt-licm-var-p la) (nth 1 la) nil))
-           (l1 (if (and (not (null lnm)) (fx= (xa-air-opt-lv-var-uses blocks 0 nb la 0) 1)) (put lset lnm t) lset)))
-      (xa-air-opt-lv-1b-sets (cdr cks) hps lp blocks nb (put cset cnm t) l1))))
+           (l1 (if (and (not (null lnm)) (fx= (xa-air-opt-lv-var-uses blocks 0 nb la 0) 1)
+                        (fx= (xa-air-opt-lv-var-uses blocks 0 nb (list 'var cnm) 0) 3))
+                 (put lset lnm (list cnm (nth 0 (nth ui hps)) (nth ui (vec-ref lp 6)))) lset)))
+      (xa-air-opt-lv-1b-sets (cdr cks) cm hps lp blocks nb l1))))
 
 ;; Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
-(def- xa-air-opt-lv-unbox-1b-bids (bids fn fx lp cset lset)
+(def- xa-air-opt-lv-unbox-1b-bids (bids fn fx lp lset)
   (if (null bids) nil
     (let* ((bid (car bids)) (blk (vec-ref (vec-ref fx 0) bid))
-           (hit (xa-air-opt-lv-unbox-1b-scan (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) lp fx cset lset)))
-      (if (null hit) (xa-air-opt-lv-unbox-1b-bids (cdr bids) fn fx lp cset lset)
+           (hit (xa-air-opt-lv-unbox-1b-scan (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) lp fx lset)))
+      (if (null hit) (xa-air-opt-lv-unbox-1b-bids (cdr bids) fn fx lp lset)
         (let* ((pnm (nth 0 hit)) (rnm (nth 1 hit)) (blocks (vec-ref fx 0)) (nb (vec-len blocks))
                (nln (xa-air-opt-licm-fresh "lv_cn" "_" 0 (vec-ref fx 2) (map))) (dd (put (put (map) pnm t) rnm t))
                (blks1 (xa-air-opt-lv-unbox-1b-blks blocks 0 nb bid nln dd pnm nil))
@@ -2866,19 +2871,19 @@
                (nfn (xa-air-opt-rebuild-fn fn blks2)))
           (if (xa-air-opt-loop-fn-ok-p nfn) nfn nil))))))
 
-;; Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
-(def- xa-air-opt-lv-unbox-1b-scan (iv (i i64) (n i64) lp fx cset lset)
+;; Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
+(def- xa-air-opt-lv-unbox-1b-scan (iv (i i64) (n i64) lp fx lset)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
            (rnm (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.tag"))
                   (nth 0 (car ds)) nil))
            (bt (if (null rnm) nil (xa-air-opt-lv-box-triple rnm lp fx))) (blocks (vec-ref fx 0)) (nb (vec-len blocks))
            (tu (if (null bt) 0 (xa-air-opt-lv-var-uses blocks 0 nb (list 'var rnm) 0)))
-           (su (if (fx> tu 0) (xa-air-opt-lv-1b-sel-cnt blocks 0 nb rnm cset lset 0) -1)))
+           (su (if (fx= tu 1) (xa-air-opt-lv-1b-sel-cnt blocks 0 nb rnm (nth 1 bt) lset fx 0) -1)))
       (if (and (fx= tu 1) (fx= tu su)
                (xa-air-opt-lv-facts-clean-p blocks 0 nb (put (put (map) (nth 0 bt) t) rnm t)))
         (list (nth 0 bt) rnm)
-        (xa-air-opt-lv-unbox-1b-scan iv (fx+ i 1) n lp fx cset lset)))))
+        (xa-air-opt-lv-unbox-1b-scan iv (fx+ i 1) n lp fx lset)))))
 
 ;; Drop dead box triple and prepend `(= (nln val) (h.const nil))` into block `tbid` across `blocks[b..nb)`.
 (def- xa-air-opt-lv-unbox-1b-blks (blocks (b i64) (nb i64) (tbid i64) nln dd pnm acc)
@@ -2905,9 +2910,9 @@
            (r1 (if (null lp) nil (xa-air-opt-lv-unbox-1a-param fn fx lp hps 0))))
       (if (not (null r1)) r1
         (let* ((cm (if (null lp) (map) (xa-air-opt-lv-mv-cache-map lp iv fx)))
-               (cs (if (fx= (map-len cm) 0) nil
-                     (xa-air-opt-lv-1b-sets (map-keys cm) hps lp (vec-ref fx 0) (vec-len (vec-ref fx 0)) (map) (map))))
-               (r2 (if (null cs) nil (xa-air-opt-lv-unbox-1b-bids (vec-ref lp 2) fn fx lp (car cs) (cdr cs)))))
+               (lset (if (fx= (map-len cm) 0) nil
+                       (xa-air-opt-lv-1b-sets (map-keys cm) cm hps lp (vec-ref fx 0) (vec-len (vec-ref fx 0)) (map))))
+               (r2 (if (or (null lset) (fx= (map-len lset) 0)) nil (xa-air-opt-lv-unbox-1b-bids (vec-ref lp 2) fn fx lp lset))))
           (if (not (null r2)) r2 (xa-air-opt-lv-unbox-hdrs (cdr hdrs) fn fx)))))))
 
 ;; Unbox loop-carried boxed-`f64` accumulators (Pattern 1A) and `raw-mv` lazy-cache boxes (Pattern 1B), up to `rem` rounds.
