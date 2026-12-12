@@ -523,18 +523,17 @@
       wl
       (push-eq-items a b (fx- i 1) d (cons (make-eqitem (vec-ref a i) (vec-ref b i) d) wl))))
 
-  ;; Binds variable vid to walked term tm after fast-path or DAG-safe occurs check and max-vars budget.
-  (def- unify-bind-var ((vid int) (tm Term) (s Subst) (rest (list EqItem))
-                        (steps i64) (md i64) (mv i64)) -> UnifyStepRes
+  ;; Validates binding vid to walked term tm (occurs check + max-vars), returning UOk with updated Subst or UFail/ULimit.
+  (def- unify-bind-check ((vid int) (tm Term) (s Subst) (steps i64) (md i64) (mv i64)) -> UnifyStepRes
     (match (occurs-fast vid (subst-bindings s) tm steps md)
       ((OccErr e) (ULimit e))
       ((OccFound st2) (UFail "unify: occurs check failed" st2))
       ((OccClear st2)
        (if (fx>= (len (subst-bindings s)) mv)
          (ULimit "unify: max-vars exceeded")
-         (unify-worklist rest (subst-bind s vid tm) st2 md mv)))))
+         (UOk (subst-bind s vid tm) st2)))))
 
-  ;; Core explicit-worklist Robinson unification engine with occurs check and step/depth budgets.
+  ;; Core explicit-worklist Robinson unification engine (100% self-tail-recursive for Wasm32 --wasm-no-tail-call).
   (def- unify-worklist ((wl (list EqItem)) (s Subst) (steps i64) (md i64) (mv i64)) -> UnifyStepRes
     (cond
       ((null wl) (UOk s steps))
@@ -558,11 +557,18 @@
                         ((TVar vr)
                          (if (= vl vr)
                            (unify-worklist rest s st2 md mv)
-                           (unify-bind-var vl r1 s rest st2 md mv)))
-                        (_ (unify-bind-var vl r1 s rest st2 md mv))))
+                           (match (unify-bind-check vl r1 s st2 md mv)
+                             ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
+                             (other other))))
+                        (_ (match (unify-bind-check vl r1 s st2 md mv)
+                             ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
+                             (other other)))))
                      (_
                       (match r1
-                        ((TVar vr) (unify-bind-var vr l1 s rest st2 md mv))
+                        ((TVar vr)
+                         (match (unify-bind-check vr l1 s st2 md mv)
+                           ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
+                           (other other)))
                         ((TAtom sr)
                          (match l1
                            ((TAtom sl)
@@ -640,60 +646,57 @@
   ;; Invariant parameters for apply-enter/apply-return keeping loops compact.
   (struct ApplyCtx (b (map int Term)) (md i64) (mn i64))
 
-  ;; Evaluates a term under substitution s iteratively using 60-bit register cycle guard plus !map for wide IDs.
-  (def- apply-enter ((ctx ApplyCtx) (tm Term) (d i64) (abits i64) (active (!map int bool))
-                     (stk (list ApplyFrame)) (nodes i64) (steps i64)) -> (r/Result Term str)
+  ;; Unified self-tail-recursive substitution applicator (enter?=t descends into tm, nil delivers val to stk; O(1) Wasm32 stack).
+  (def- apply-loop ((ctx ApplyCtx) (enter? bool) (tm Term) (d i64) (abits i64) (active (!map int bool))
+                    (stk (list ApplyFrame)) (nodes i64) (steps i64)) -> (r/Result Term str)
     (cond
-      ((fx> d (applyctx-md ctx)) (r/Err "unify: max-depth exceeded"))
-      ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
-      ((fx>= nodes (applyctx-mn ctx)) (r/Err "unify: max-term-nodes exceeded"))
-      (t
-       (match tm
-         ((TVar id)
-           (cond
-             ((and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60))))
-              (let ((bit (fxshl 1 (fx+ id 0))))
-                (if (not (fx= (fxand abits bit) 0))
-                  (r/Err "unify: cyclic substitution detected")
-                  (let ((nxt (get (applyctx-b ctx) id)))
-                    (if (null nxt)
-                      (apply-return ctx tm abits active stk (fx+ nodes 1) (fx- steps 1))
-                      (apply-enter ctx nxt (fx+ d 1) (fxor abits bit) active (cons (AFPopVar id) stk)
-                        nodes (fx- steps 1)))))))
-             ((has active id) (r/Err "unify: cyclic substitution detected"))
-             (t
-              (let ((nxt (get (applyctx-b ctx) id)))
-                (if (null nxt)
-                  (apply-return ctx tm abits active stk (fx+ nodes 1) (fx- steps 1))
-                  (apply-enter ctx nxt (fx+ d 1) abits (put active id t) (cons (AFPopVar id) stk)
-                    nodes (fx- steps 1)))))))
-         ((TAtom _) (apply-return ctx tm abits active stk (fx+ nodes 1) (fx- steps 1)))
-         ((TInt _) (apply-return ctx tm abits active stk (fx+ nodes 1) (fx- steps 1)))
-         ((TApp fn args)
-          (if (fx= (vec-len args) 0)
-            (apply-return ctx tm abits active stk (fx+ nodes 1) (fx- steps 1))
-            (apply-enter ctx (vec-ref args 0) (fx+ d 1) abits active
-              (cons (AFApp fn nil args 1 d) stk) (fx+ nodes 1) (fx- steps 1))))))))
-
-  ;; Delivers a resolved subterm to the top ApplyFrame continuation without list reversal or variadic apply.
-  (def- apply-return ((ctx ApplyCtx) (val Term) (abits i64) (active (!map int bool))
-                      (stk (list ApplyFrame)) (nodes i64) (steps i64)) -> (r/Result Term str)
-    (cond
-      ((null stk) (r/Ok val))
+      (enter?
+       (cond
+         ((fx> d (applyctx-md ctx)) (r/Err "unify: max-depth exceeded"))
+         ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
+         ((fx>= nodes (applyctx-mn ctx)) (r/Err "unify: max-term-nodes exceeded"))
+         (t
+          (match tm
+            ((TVar id)
+             (cond
+               ((and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60))))
+                (let ((bit (fxshl 1 (fx+ id 0))))
+                  (if (not (fx= (fxand abits bit) 0))
+                    (r/Err "unify: cyclic substitution detected")
+                    (let ((nxt (get (applyctx-b ctx) id)))
+                      (if (null nxt)
+                        (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1))
+                        (apply-loop ctx t nxt (fx+ d 1) (fxor abits bit) active (cons (AFPopVar id) stk)
+                          nodes (fx- steps 1)))))))
+               ((has active id) (r/Err "unify: cyclic substitution detected"))
+               (t
+                (let ((nxt (get (applyctx-b ctx) id)))
+                  (if (null nxt)
+                    (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1))
+                    (apply-loop ctx t nxt (fx+ d 1) abits (put active id t) (cons (AFPopVar id) stk)
+                      nodes (fx- steps 1)))))))
+            ((TAtom _) (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1)))
+            ((TInt _) (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1)))
+            ((TApp fn args)
+             (if (fx= (vec-len args) 0)
+               (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1))
+               (apply-loop ctx t (vec-ref args 0) (fx+ d 1) abits active
+                 (cons (AFApp fn nil args 1 d) stk) (fx+ nodes 1) (fx- steps 1))))))))
+      ((null stk) (r/Ok tm))
       ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
       (t
        (match (car stk)
          ((AFPopVar id)
           (if (and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60))))
-            (apply-return ctx val (fx- abits (fxshl 1 (fx+ id 0))) active (cdr stk) nodes (fx- steps 1))
-            (apply-return ctx val abits (del active id) (cdr stk) nodes (fx- steps 1))))
-         ((AFApp fn done args idx d)
-          (let ((ndone (cons val done)) (alen (vec-len args)))
+            (apply-loop ctx nil tm d (fx- abits (fxshl 1 (fx+ id 0))) active (cdr stk) nodes (fx- steps 1))
+            (apply-loop ctx nil tm d abits (del active id) (cdr stk) nodes (fx- steps 1))))
+         ((AFApp fn done args idx fd)
+          (let ((ndone (cons tm done)) (alen (vec-len args)))
             (if (fx< idx alen)
-              (apply-enter ctx (vec-ref args idx) (fx+ d 1) abits active
-                (cons (AFApp fn ndone args (fx+ idx 1) d) (cdr stk))
+              (apply-loop ctx t (vec-ref args idx) (fx+ fd 1) abits active
+                (cons (AFApp fn ndone args (fx+ idx 1) fd) (cdr stk))
                 nodes (fx- steps 1))
-              (apply-return ctx (TApp fn (list-rev-to-vec ndone alen)) abits active (cdr stk)
+              (apply-loop ctx nil (TApp fn (list-rev-to-vec ndone alen)) fd abits active (cdr stk)
                 nodes (fx- steps 1)))))))))
 
   ;; Fully applies substitution s to term tm under explicit UnifyLimits (cycle-safe, DAG-node-bounded).
@@ -701,11 +704,11 @@
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
       ((r/Ok vlim)
-       (apply-enter
+       (apply-loop
          (make-applyctx (subst-bindings s)
            (lim-i64 (unifylimits-max-depth vlim))
            (lim-i64 (unifylimits-max-term-nodes vlim)))
-         tm 0 0 (map) nil 0 (lim-i64 (unifylimits-max-steps vlim))))))
+         t tm 0 0 (map) nil 0 (lim-i64 (unifylimits-max-steps vlim))))))
 
   ;; Fully applies substitution s to term tm under default-unify-limits.
   (def apply-subst ((s Subst) (tm Term)) -> (r/Result Term str)
@@ -956,60 +959,57 @@
   ;; Invariant parameters for clause renaming.
   (struct RenCtx (qvars (map int bool)) (md i64) (mv i64) (mn i64))
 
-  ;; Enters a term during iterative renaming, using one in-place !map rmap across head and body.
-  (def- rename-enter ((ctx RenCtx) (tm Term) (d i64) (rm (!map int i64)) (nv i64) (vc i64)
-                      (nodes i64) (steps i64) (stk (list RenFrame))) -> (r/Result (tuple Clause i64 i64 i64) str)
-    (cond
-      ((fx> d (renctx-md ctx)) (r/Err "unify: max-depth exceeded"))
-      ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
-      ((fx>= nodes (renctx-mn ctx)) (r/Err "unify: max-term-nodes exceeded"))
-      (t
-       (let ((n1 (fx+ nodes 1))
-             (s1 (fx- steps 1)))
-         (match tm
-           ((TVar id)
-             (let ((existing (get rm id)))
-               (cond
-                 ((not (null existing))
-                  (rename-return ctx (TVar existing) rm nv vc n1 s1 stk))
-                 ((fx>= vc (renctx-mv ctx))
-                  (r/Err "unify: max-vars exceeded"))
-                 (t
-                  (let ((fid (alloc-fresh-id nv (renctx-qvars ctx))))
-                    (rename-return ctx (TVar fid) (put rm id fid) (fx+ fid 1) (fx+ vc 1) n1 s1 stk))))))
-           ((TAtom _) (rename-return ctx tm rm nv vc n1 s1 stk))
-           ((TInt _) (rename-return ctx tm rm nv vc n1 s1 stk))
-           ((TApp fn args)
-            (if (fx= (vec-len args) 0)
-              (rename-return ctx tm rm nv vc n1 s1 stk)
-              (rename-enter ctx (vec-ref args 0) (fx+ d 1) rm nv vc n1 s1
-                (cons (RFApp fn nil args 1 d) stk)))))))))
-
-  ;; Delivers a renamed subterm to top RenFrame, building TApp arg vectors and clause body directly.
-  (def- rename-return ((ctx RenCtx) (val Term) (rm (!map int i64)) (nv i64) (vc i64)
-                       (nodes i64) (steps i64) (stk (list RenFrame))) -> (r/Result (tuple Clause i64 i64 i64) str)
-    (match (car stk)
-      ((RFApp fn done args idx d)
-       (let ((ndone (cons val done)) (alen (vec-len args)))
-         (if (fx< idx alen)
-           (rename-enter ctx (vec-ref args idx) (fx+ d 1) rm nv vc nodes steps
-             (cons (RFApp fn ndone args (fx+ idx 1) d) (cdr stk)))
-           (rename-return ctx (TApp fn (list-rev-to-vec ndone alen)) rm nv vc nodes steps (cdr stk)))))
-      ((RFClauseHead body)
-       (if (null body)
-         (r/Ok (vec (make-clause val nil) nv vc steps))
-         (rename-enter ctx (car body) 0 rm nv vc nodes steps (list (RFClauseBody val nil (cdr body))))))
-      ((RFClauseBody head done rem)
-       (let ((ndone (cons val done)))
-         (if (null rem)
-           (r/Ok (vec (make-clause head (reverse ndone)) nv vc steps))
-           (rename-enter ctx (car rem) 0 rm nv vc nodes steps (list (RFClauseBody head ndone (cdr rem)))))))))
+  ;; Unified self-tail-recursive clause renamer (enter?=t descends into tm, nil delivers to stk; O(1) Wasm32 stack).
+  (def- rename-loop ((ctx RenCtx) (enter? bool) (tm Term) (d i64) (rm (!map int i64)) (nv i64) (vc i64)
+                     (nodes i64) (steps i64) (stk (list RenFrame))) -> (r/Result (tuple Clause i64 i64 i64) str)
+    (if enter?
+      (cond
+        ((fx> d (renctx-md ctx)) (r/Err "unify: max-depth exceeded"))
+        ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
+        ((fx>= nodes (renctx-mn ctx)) (r/Err "unify: max-term-nodes exceeded"))
+        (t
+         (let ((n1 (fx+ nodes 1))
+               (s1 (fx- steps 1)))
+           (match tm
+             ((TVar id)
+              (let ((existing (get rm id)))
+                (cond
+                  ((not (null existing))
+                   (rename-loop ctx nil (TVar existing) d rm nv vc n1 s1 stk))
+                  ((fx>= vc (renctx-mv ctx))
+                   (r/Err "unify: max-vars exceeded"))
+                  (t
+                   (let ((fid (alloc-fresh-id nv (renctx-qvars ctx))))
+                     (rename-loop ctx nil (TVar fid) d (put rm id fid) (fx+ fid 1) (fx+ vc 1) n1 s1 stk))))))
+             ((TAtom _) (rename-loop ctx nil tm d rm nv vc n1 s1 stk))
+             ((TInt _) (rename-loop ctx nil tm d rm nv vc n1 s1 stk))
+             ((TApp fn args)
+              (if (fx= (vec-len args) 0)
+                (rename-loop ctx nil tm d rm nv vc n1 s1 stk)
+                (rename-loop ctx t (vec-ref args 0) (fx+ d 1) rm nv vc n1 s1
+                  (cons (RFApp fn nil args 1 d) stk))))))))
+      (match (car stk)
+        ((RFApp fn done args idx fd)
+         (let ((ndone (cons tm done)) (alen (vec-len args)))
+           (if (fx< idx alen)
+             (rename-loop ctx t (vec-ref args idx) (fx+ fd 1) rm nv vc nodes steps
+               (cons (RFApp fn ndone args (fx+ idx 1) fd) (cdr stk)))
+             (rename-loop ctx nil (TApp fn (list-rev-to-vec ndone alen)) fd rm nv vc nodes steps (cdr stk)))))
+        ((RFClauseHead body)
+         (if (null body)
+           (r/Ok (vec (make-clause tm nil) nv vc steps))
+           (rename-loop ctx t (car body) 0 rm nv vc nodes steps (list (RFClauseBody tm nil (cdr body))))))
+        ((RFClauseBody head done rem)
+         (let ((ndone (cons tm done)))
+           (if (null rem)
+             (r/Ok (vec (make-clause head (reverse ndone)) nv vc steps))
+             (rename-loop ctx t (car rem) 0 rm nv vc nodes steps (list (RFClauseBody head ndone (cdr rem))))))))))
 
   ;; Standardizes clause c apart using collision-free fresh IDs, charging nodes to steps.
   (def- rename-clause ((c Clause) (next-var i64) (var-count i64) (steps i64)
                        (qvars (map int bool)) (md i64) (mv i64) (mn i64))
     -> (r/Result (tuple Clause i64 i64 i64) str)
-    (rename-enter (make-renctx qvars md mv mn) (clause-head c) 0 (map) next-var var-count 0 steps
+    (rename-loop (make-renctx qvars md mv mn) t (clause-head c) 0 (map) next-var var-count 0 steps
       (list (RFClauseHead (clause-body c)))))
 
   ;; Choice-point frame saved on the explicit backtracking stack.
@@ -1050,38 +1050,32 @@
                (r/Ok (cons (get idx k) st1))
                (r/Ok (cons (filter-clauses-key (sldprogram-clauses prog) k nil) st1)))))))))
 
-  ;; Pops the next choice point from stack; returns Err "max-depth exceeded" if search ended after depth cutoff.
-  (def- sld-backtrack ((prog SldProgram) (stk (list ChoicePoint)) (sols (list Subst))
-                       (nsols i64) (steps i64) (depth-hit bool) (qvars (map int bool))
-                       (bud SldBudgets)) -> (r/Result (list Subst) str)
-    (if (null stk)
-      (if depth-hit
-        (r/Err "unify: max-depth exceeded")
-        (r/Ok (reverse sols)))
-      (let* ((cp (car stk))
-             (s-rewound (subst-undo (choicepoint-subst cp) (choicepoint-mark cp))))
-        (sld-loop prog (choicepoint-goals cp) (choicepoint-rem-clauses cp)
-          s-rewound (choicepoint-next-var cp) (choicepoint-var-count cp) (choicepoint-depth cp)
-          (cdr stk) sols nsols steps depth-hit qvars bud))))
-
-  ;; Iterative bounded SLD resolution loop with explicit choice points, trail unwinding, and honest depth-cutoff error.
-  (def- sld-loop ((prog SldProgram) (goals (list Term)) (clauses (list Clause))
+  ;; Self-tail-recursive bounded SLD resolution loop (bt?=t pops next choicepoint; O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- sld-loop ((prog SldProgram) (bt? bool) (goals (list Term)) (clauses (list Clause))
                   (s Subst) (next-var i64) (var-count i64) (depth i64) (stk (list ChoicePoint))
                   (sols (list Subst)) (nsols i64) (steps i64) (depth-hit bool)
                   (qvars (map int bool)) (bud SldBudgets))
     -> (r/Result (list Subst) str)
     (cond
+      (bt?
+       (if (null stk)
+         (if depth-hit (r/Err "unify: max-depth exceeded") (r/Ok (reverse sols)))
+         (let* ((cp (car stk))
+                (s-rewound (subst-undo (choicepoint-subst cp) (choicepoint-mark cp))))
+           (sld-loop prog nil (choicepoint-goals cp) (choicepoint-rem-clauses cp)
+             s-rewound (choicepoint-next-var cp) (choicepoint-var-count cp) (choicepoint-depth cp)
+             (cdr stk) sols nsols steps depth-hit qvars bud))))
       ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
       ((null goals)
        (let ((nsols2 (fx+ nsols 1))
              (sols2 (cons s sols)))
          (if (fx>= nsols2 (sldbudgets-max-solutions bud))
            (r/Ok (reverse sols2))
-           (sld-backtrack prog stk sols2 nsols2 (fx- steps 1) depth-hit qvars bud))))
+           (sld-loop prog t nil nil s next-var var-count depth stk sols2 nsols2 (fx- steps 1) depth-hit qvars bud))))
       ((fx> depth (sldbudgets-max-depth bud))
-       (sld-backtrack prog stk sols nsols (fx- steps 1) t qvars bud))
+       (sld-loop prog t nil nil s next-var var-count depth stk sols nsols (fx- steps 1) t qvars bud))
       ((null clauses)
-       (sld-backtrack prog stk sols nsols (fx- steps 1) depth-hit qvars bud))
+       (sld-loop prog t nil nil s next-var var-count depth stk sols nsols (fx- steps 1) depth-hit qvars bud))
       (t
        (let* ((g (car goals))
               (rest-g (cdr goals))
@@ -1104,15 +1098,15 @@
               (match (unify-worklist (list (make-eqitem g (clause-head rc) 0)) s st1 md mv)
                 ((ULimit msg) (r/Err msg))
                 ((UFail _ st2)
-                 (sld-backtrack prog stk2 sols nsols st2 depth-hit qvars bud))
+                 (sld-loop prog t nil nil s nv2 vc2 depth stk2 sols nsols st2 depth-hit qvars bud))
                 ((UOk s2 st2)
                  (let ((ngoals (append (clause-body rc) rest-g)))
                    (if (null ngoals)
-                     (sld-loop prog nil nil s2 nv2 vc2 (fx+ depth 1) stk2 sols nsols st2 depth-hit qvars bud)
+                     (sld-loop prog nil nil nil s2 nv2 vc2 (fx+ depth 1) stk2 sols nsols st2 depth-hit qvars bud)
                      (match (clauses-for-goal prog (car ngoals) s2 st2)
                        ((r/Err e) (r/Err e))
                        ((r/Ok cpr)
-                        (sld-loop prog ngoals (car cpr) s2 nv2 vc2 (fx+ depth 1)
+                        (sld-loop prog nil ngoals (car cpr) s2 nv2 vc2 (fx+ depth 1)
                           stk2 sols nsols (cdr cpr) depth-hit qvars bud))))))))))))))
 
   ;; Solves a conjunction of goal terms under prog and explicit UnifyLimits, returning up to max-solutions Substs.
@@ -1135,7 +1129,7 @@
                (match (clauses-for-goal prog (car goals) (subst-empty) ms)
                  ((r/Err e) (r/Err e))
                  ((r/Ok cpr)
-                  (sld-loop prog goals (car cpr) (subst-empty) 0 (len qvars) 0 nil nil 0
+                  (sld-loop prog nil goals (car cpr) (subst-empty) 0 (len qvars) 0 nil nil 0
                     (cdr cpr) nil qvars (make-sldbudgets md msol mv mn))))))))))))
 
   ;; Finds all solutions (up to max-solutions) for a single goal term under explicit UnifyLimits.
