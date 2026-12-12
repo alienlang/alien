@@ -1473,7 +1473,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Emit the initial state splats, with payload counters 1..4 (x15 = ctx).
+/// Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 // local
 [[nodiscard]] AlVal xa_a64cc_setup(auto acc) {
   const auto a0 = xa_a64cc_sigma(
@@ -1490,13 +1490,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto a2 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = a1;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{9}, int64_t{1}, int64_t{0}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{9}, int64_t{0}, int64_t{0}), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("v-dup-gpr"), al_sym("s4"), int64_t{16}, int64_t{9}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{2}, int64_t{0}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{1}, int64_t{0}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("v-ins-s"), int64_t{16}, int64_t{10}, int64_t{1}), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{3}, int64_t{0}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{2}, int64_t{0}), _x_th_5);
     [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("v-ins-s"), int64_t{16}, int64_t{10}, int64_t{2}), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{4}, int64_t{0}), _x_th_7);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{3}, int64_t{0}), _x_th_7);
     [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("v-ins-s"), int64_t{16}, int64_t{10}, int64_t{3}), _x_th_8);
     return al_cons(al_list(al_sym("str-q"), int64_t{16}, int64_t{31}, int64_t{192}), _x_th_9);
   }();
@@ -1552,11 +1552,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_cons(al_list(al_sym("str-q"), int64_t{23}, int64_t{31}, (off + int64_t{192})), _x_th_12);
 }
 
-/// Generate one four-block keystream batch and continue with the pending payload chunk.
+/// Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+/// returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
 // local
-[[nodiscard]] AlVal xa_a64cc_batch(auto acc) {
+[[nodiscard]] AlVal xa_a64cc_batch(auto acc, auto p) {
   const auto a0 = xa_a64cc_words(
-    al_cons(al_list(al_sym("lbl"), ".La_cc_batch"), acc),
+    al_cons(al_list(al_sym("lbl"), al_cat(p, "_batch")), acc),
     int64_t{0},
     nullptr
   );
@@ -1564,49 +1565,62 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = a0;
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{14}, int64_t{10}, int64_t{0}), _x_th_1);
-      return al_cons(al_list(al_sym("lbl"), ".La_cc_round"), _x_th_2);
+      return al_cons(al_list(al_sym("lbl"), al_cat(p, "_round")), _x_th_2);
     }()
   );
   const auto a2 = xa_a64cc_words(
     [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = a1;
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("sub-i"), int64_t{14}, int64_t{14}, int64_t{1}), _x_th_1);
-      return al_cons(al_list(al_sym("cbnz"), int64_t{14}, ".La_cc_round"), _x_th_2);
+      return al_cons(al_list(al_sym("cbnz"), int64_t{14}, al_cat(p, "_round")), _x_th_2);
     }(),
     int64_t{0},
     true
   );
-  [[maybe_unused]] const auto _x_th_1 = xa_a64cc_out_group(
-    xa_a64cc_out_group(
-      xa_a64cc_out_group(xa_a64cc_out_group(a2, int64_t{0}), int64_t{1}),
-      int64_t{2}
-    ),
-    int64_t{3}
-  );
-  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{14}, int64_t{4}, int64_t{0}), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("v-dup-gpr"), al_sym("s4"), int64_t{16}, int64_t{14}), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-q"), int64_t{17}, int64_t{31}, int64_t{192}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("v-add"), al_sym("s4"), int64_t{17}, int64_t{17}, int64_t{16}), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("str-q"), int64_t{17}, int64_t{31}, int64_t{192}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{256}, int64_t{0}), _x_th_6);
-  return al_cons(al_list(al_sym("b"), ".La_cc_chunk"), _x_th_7);
+  const auto a3 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64cc_out_group(
+      xa_a64cc_out_group(
+        xa_a64cc_out_group(xa_a64cc_out_group(a2, int64_t{0}), int64_t{1}),
+        int64_t{2}
+      ),
+      int64_t{3}
+    );
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{14}, int64_t{4}, int64_t{0}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("v-dup-gpr"), al_sym("s4"), int64_t{16}, int64_t{14}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-q"), int64_t{17}, int64_t{31}, int64_t{192}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("v-add"), al_sym("s4"), int64_t{17}, int64_t{17}, int64_t{16}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("str-q"), int64_t{17}, int64_t{31}, int64_t{192}), _x_th_5);
+    return al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{256}, int64_t{0}), _x_th_6);
+  }();
+  if (al_equal(p, ".La_cd")) {
+    return al_cons(al_list(al_sym("b"), ".La_cd_chunk"), a3);
+  } else {
+    [[maybe_unused]] const auto _x_th_1 = a3;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("cmp-i"), int64_t{4}, int64_t{3}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("bcond"), "eq", ".La_cc_otk"), _x_th_2);
+    return al_cons(al_list(al_sym("b"), ".La_cc_chunk"), _x_th_3);
+  }
 }
 
-/// Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer).
+/// Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 // local
 [[nodiscard]] AlVal xa_a64cc_poly_key(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
-  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{72}), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_imm64_onto(int64_t{16}, int64_t{1152921487695413247LL}, _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-x"), int64_t{11}, int64_t{14}, int64_t{0}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("ldr-x"), int64_t{12}, int64_t{14}, int64_t{8}), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("and-r"), int64_t{11}, int64_t{11}, int64_t{16}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("and-r"), int64_t{12}, int64_t{12}, int64_t{16}), _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("and-bm"), int64_t{12}, int64_t{12}, int64_t{62}, int64_t{61}), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("add-r-lsr"), int64_t{13}, int64_t{12}, int64_t{12}, int64_t{2}), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("movz"), int64_t{8}, int64_t{0}, int64_t{0}), _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("movz"), int64_t{9}, int64_t{0}, int64_t{0}), _x_th_10);
-  return al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{0}, int64_t{0}), _x_th_11);
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("lbl"), ".La_cc_otk"), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{31}, int64_t{272}), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{31}, int64_t{280}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("str-x"), int64_t{6}, int64_t{31}, int64_t{528}), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("str-x"), int64_t{7}, int64_t{31}, int64_t{536}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit_imm64_onto(int64_t{16}, int64_t{1152921487695413247LL}, _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("ldr-x"), int64_t{11}, int64_t{31}, int64_t{256}), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("ldr-x"), int64_t{12}, int64_t{31}, int64_t{264}), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("and-r"), int64_t{11}, int64_t{11}, int64_t{16}), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("and-r"), int64_t{12}, int64_t{12}, int64_t{16}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("and-bm"), int64_t{12}, int64_t{12}, int64_t{62}, int64_t{61}), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("add-r-lsr"), int64_t{13}, int64_t{12}, int64_t{12}, int64_t{2}), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("movz"), int64_t{8}, int64_t{0}, int64_t{0}), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("movz"), int64_t{9}, int64_t{0}, int64_t{0}), _x_th_14);
+  return al_cons(al_list(al_sym("movz"), int64_t{10}, int64_t{0}, int64_t{0}), _x_th_15);
 }
 
 /// Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
@@ -1648,7 +1662,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_cons(al_list(al_sym("bcond"), "ne", ".La_cc_next"), _x_th_31);
 }
 
-/// Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction.
+/// Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+/// payload (phase 1) is transformed and the output authenticated.
 // local
 [[nodiscard]] AlVal xa_a64cc_chunks(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
@@ -1670,12 +1685,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("str-q"), int64_t{25}, int64_t{1}, int64_t{0}), _x_th_16);
   [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{16}), _x_th_17);
   [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(al_sym("add-i"), int64_t{3}, int64_t{3}, int64_t{16}), _x_th_18);
-  [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(al_sym("cbnz"), int64_t{5}, ".La_cc_auth"), _x_th_19);
-  [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(al_sym("v-mov"), int64_t{24}, int64_t{25}), _x_th_20);
-  [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(al_sym("lbl"), ".La_cc_auth"), _x_th_21);
-  [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(al_sym("v-umov-d"), int64_t{6}, int64_t{24}, int64_t{0}), _x_th_22);
-  [[maybe_unused]] const auto _x_th_24 = al_cons(al_list(al_sym("v-umov-d"), int64_t{7}, int64_t{24}, int64_t{1}), _x_th_23);
-  return al_cons(al_list(al_sym("b"), ".La_cc_poly"), _x_th_24);
+  [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(al_sym("v-mov"), int64_t{24}, int64_t{25}), _x_th_19);
+  [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(al_sym("lbl"), ".La_cc_auth"), _x_th_20);
+  [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(al_sym("v-umov-d"), int64_t{6}, int64_t{24}, int64_t{0}), _x_th_21);
+  [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(al_sym("v-umov-d"), int64_t{7}, int64_t{24}, int64_t{1}), _x_th_22);
+  return al_cons(al_list(al_sym("b"), ".La_cc_poly"), _x_th_23);
 }
 
 /// Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
@@ -1711,22 +1725,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_cons(al_list(al_sym("b"), ".La_cc_poly"), _x_th_27);
 }
 
-/// End the padded AAD or payload phase, then authenticate the original lengths as a final full block.
+/// End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+/// then authenticate the original lengths as a final full block.
 // local
 [[nodiscard]] AlVal xa_a64cc_phase(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
   [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("lbl"), ".La_cc_phase"), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("cbnz"), int64_t{4}, ".La_cc_lengths"), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("movz"), int64_t{4}, int64_t{1}, int64_t{0}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("ldr-x"), int64_t{0}, int64_t{15}, int64_t{32}), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{40}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("ldr-x"), int64_t{1}, int64_t{15}, int64_t{48}), _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{512}, int64_t{0}), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("b"), ".La_cc_next"), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("lbl"), ".La_cc_lengths"), _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("movz"), int64_t{4}, int64_t{2}, int64_t{0}), _x_th_10);
-  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{15}, int64_t{24}), _x_th_11);
-  return al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{15}, int64_t{40}), _x_th_12);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("cmp-i"), int64_t{3}, int64_t{1}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("bcond"), "eq", ".La_cc_lengths"), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("ldr-x"), int64_t{0}, int64_t{15}, int64_t{32}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{40}), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{1}, int64_t{0}), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("cbnz"), int64_t{5}, ".La_cc_next"), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("movz"), int64_t{4}, int64_t{1}, int64_t{0}), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("ldr-x"), int64_t{1}, int64_t{15}, int64_t{48}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{320}, int64_t{0}), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("b"), ".La_cc_next"), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("lbl"), ".La_cc_lengths"), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("movz"), int64_t{4}, int64_t{2}, int64_t{0}), _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{15}, int64_t{24}), _x_th_15);
+  return al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{15}, int64_t{40}), _x_th_16);
 }
 
 /// Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
@@ -1740,56 +1759,77 @@ template <typename C> inline auto al_reverse(const C& xs) {
   [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("cmp-i"), int64_t{10}, int64_t{4}), _x_th_5);
   [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("csel"), int64_t{8}, int64_t{6}, int64_t{8}, "hs"), _x_th_6);
   [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("csel"), int64_t{9}, int64_t{7}, int64_t{9}, "hs"), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{72}), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{14}, int64_t{16}), _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{14}, int64_t{24}), _x_th_10);
-  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("adds-r"), int64_t{8}, int64_t{8}, int64_t{6}), _x_th_11);
-  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("adc"), int64_t{9}, int64_t{9}, int64_t{7}), _x_th_12);
-  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}), _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("cbnz"), int64_t{5}, ".La_cc_verify"), _x_th_14);
-  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{56}), _x_th_15);
-  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("str-x"), int64_t{8}, int64_t{14}, int64_t{0}), _x_th_16);
-  [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(al_sym("str-x"), int64_t{9}, int64_t{14}, int64_t{8}), _x_th_17);
-  [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(al_sym("b"), ".La_cc_exit"), _x_th_18);
-  [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(al_sym("lbl"), ".La_cc_verify"), _x_th_19);
-  [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{56}), _x_th_20);
-  [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{14}, int64_t{0}), _x_th_21);
-  [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{14}, int64_t{8}), _x_th_22);
-  [[maybe_unused]] const auto _x_th_24 = al_cons(al_list(al_sym("eor-r"), int64_t{8}, int64_t{8}, int64_t{6}), _x_th_23);
-  [[maybe_unused]] const auto _x_th_25 = al_cons(al_list(al_sym("eor-r"), int64_t{9}, int64_t{9}, int64_t{7}), _x_th_24);
-  [[maybe_unused]] const auto _x_th_26 = al_cons(al_list(al_sym("orr-r"), int64_t{8}, int64_t{8}, int64_t{9}), _x_th_25);
-  return al_cons(al_list(al_sym("cbz"), int64_t{8}, ".La_cc_exit"), _x_th_26);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{31}, int64_t{528}), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{31}, int64_t{536}), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("adds-r"), int64_t{8}, int64_t{8}, int64_t{6}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("adc"), int64_t{9}, int64_t{9}, int64_t{7}), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("cbnz"), int64_t{5}, ".La_cc_verify"), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{56}), _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(al_sym("str-x"), int64_t{8}, int64_t{14}, int64_t{0}), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("str-x"), int64_t{9}, int64_t{14}, int64_t{8}), _x_th_16);
+  [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(al_sym("b"), ".La_cc_exit"), _x_th_17);
+  [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(al_sym("lbl"), ".La_cc_verify"), _x_th_18);
+  [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{56}), _x_th_19);
+  [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(al_sym("ldr-x"), int64_t{6}, int64_t{14}, int64_t{0}), _x_th_20);
+  [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(al_sym("ldr-x"), int64_t{7}, int64_t{14}, int64_t{8}), _x_th_21);
+  [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(al_sym("eor-r"), int64_t{8}, int64_t{8}, int64_t{6}), _x_th_22);
+  [[maybe_unused]] const auto _x_th_24 = al_cons(al_list(al_sym("eor-r"), int64_t{9}, int64_t{9}, int64_t{7}), _x_th_23);
+  [[maybe_unused]] const auto _x_th_25 = al_cons(al_list(al_sym("orr-r"), int64_t{8}, int64_t{8}, int64_t{9}), _x_th_24);
+  return al_cons(al_list(al_sym("cbz"), int64_t{8}, ".La_cc_decrypt"), _x_th_25);
 }
 
-/// On mismatch, zero the private output (including a byte tail) before exposing the failure result.
+/// A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+/// output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+/// never reaches the hashing or verdict code again, and returns 1.
 // local
-[[nodiscard]] AlVal xa_a64cc_wipe_output(auto acc) {
+[[nodiscard]] AlVal xa_a64cc_open_end(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
-  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("ldr-x"), int64_t{1}, int64_t{15}, int64_t{48}), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{40}), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("v-movi0"), int64_t{0}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("lbl"), ".La_cc_wipe16"), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("cmp-i"), int64_t{2}, int64_t{16}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("bcond"), "lo", ".La_cc_wipe1"), _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("str-q"), int64_t{0}, int64_t{1}, int64_t{0}), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{16}), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("sub-i"), int64_t{2}, int64_t{2}, int64_t{16}), _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("b"), ".La_cc_wipe16"), _x_th_10);
-  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("lbl"), ".La_cc_wipe1"), _x_th_11);
-  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("cbz"), int64_t{2}, ".La_cc_fail"), _x_th_12);
-  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("str-b"), int64_t{31}, int64_t{1}, int64_t{0}), _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{1}), _x_th_14);
-  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(al_sym("sub-i"), int64_t{2}, int64_t{2}, int64_t{1}), _x_th_15);
-  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("b"), ".La_cc_wipe1"), _x_th_16);
-  [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(al_sym("lbl"), ".La_cc_fail"), _x_th_17);
-  return al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}), _x_th_18);
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("b"), ".La_cc_exit"), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("lbl"), ".La_cc_decrypt"), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("ldr-x"), int64_t{0}, int64_t{15}, int64_t{32}), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{40}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("ldr-x"), int64_t{1}, int64_t{15}, int64_t{48}), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{320}, int64_t{0}), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("lbl"), ".La_cd_next"), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("cbz"), int64_t{2}, ".La_cd_done"), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("cmp-i"), int64_t{3}, int64_t{512}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("bcond"), "hs", ".La_cd_batch"), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("lbl"), ".La_cd_chunk"), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("cmp-i"), int64_t{2}, int64_t{16}), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("bcond"), "lo", ".La_cd_tail"), _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(al_sym("ldr-q"), int64_t{24}, int64_t{0}, int64_t{0}), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{16}), _x_th_16);
+  [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(al_sym("sub-i"), int64_t{2}, int64_t{2}, int64_t{16}), _x_th_17);
+  [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(al_sym("ubfm"), int64_t{17}, int64_t{3}, int64_t{0}, int64_t{8}), _x_th_18);
+  [[maybe_unused]] const auto _x_th_20 = al_cons(al_list(al_sym("ldr-rq"), int64_t{25}, int64_t{31}, int64_t{17}, int64_t{0}), _x_th_19);
+  [[maybe_unused]] const auto _x_th_21 = al_cons(al_list(al_sym("v-eor"), int64_t{25}, int64_t{25}, int64_t{24}), _x_th_20);
+  [[maybe_unused]] const auto _x_th_22 = al_cons(al_list(al_sym("str-q"), int64_t{25}, int64_t{1}, int64_t{0}), _x_th_21);
+  [[maybe_unused]] const auto _x_th_23 = al_cons(al_list(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{16}), _x_th_22);
+  [[maybe_unused]] const auto _x_th_24 = al_cons(al_list(al_sym("add-i"), int64_t{3}, int64_t{3}, int64_t{16}), _x_th_23);
+  [[maybe_unused]] const auto _x_th_25 = al_cons(al_list(al_sym("b"), ".La_cd_next"), _x_th_24);
+  [[maybe_unused]] const auto _x_th_26 = al_cons(al_list(al_sym("lbl"), ".La_cd_tail"), _x_th_25);
+  [[maybe_unused]] const auto _x_th_27 = al_cons(al_list(al_sym("movz"), int64_t{16}, int64_t{0}, int64_t{0}), _x_th_26);
+  [[maybe_unused]] const auto _x_th_28 = al_cons(al_list(al_sym("lbl"), ".La_cd_byte"), _x_th_27);
+  [[maybe_unused]] const auto _x_th_29 = al_cons(al_list(al_sym("ldr-rb"), int64_t{6}, int64_t{0}, int64_t{16}, int64_t{0}), _x_th_28);
+  [[maybe_unused]] const auto _x_th_30 = al_cons(al_list(al_sym("add-r"), int64_t{17}, int64_t{3}, int64_t{16}), _x_th_29);
+  [[maybe_unused]] const auto _x_th_31 = al_cons(al_list(al_sym("ubfm"), int64_t{17}, int64_t{17}, int64_t{0}, int64_t{8}), _x_th_30);
+  [[maybe_unused]] const auto _x_th_32 = al_cons(al_list(al_sym("ldr-rb"), int64_t{7}, int64_t{31}, int64_t{17}, int64_t{0}), _x_th_31);
+  [[maybe_unused]] const auto _x_th_33 = al_cons(al_list(al_sym("eor-r"), int64_t{7}, int64_t{7}, int64_t{6}), _x_th_32);
+  [[maybe_unused]] const auto _x_th_34 = al_cons(al_list(al_sym("str-rb"), int64_t{7}, int64_t{1}, int64_t{16}, int64_t{0}), _x_th_33);
+  [[maybe_unused]] const auto _x_th_35 = al_cons(al_list(al_sym("add-i"), int64_t{16}, int64_t{16}, int64_t{1}), _x_th_34);
+  [[maybe_unused]] const auto _x_th_36 = al_cons(al_list(al_sym("cmp-r"), int64_t{16}, int64_t{2}), _x_th_35);
+  [[maybe_unused]] const auto _x_th_37 = al_cons(al_list(al_sym("bcond"), "lo", ".La_cd_byte"), _x_th_36);
+  [[maybe_unused]] const auto _x_th_38 = al_cons(al_list(al_sym("lbl"), ".La_cd_done"), _x_th_37);
+  return al_cons(al_list(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}), _x_th_38);
 }
 
 /// Wipe starting words and keystream two vectors at a time with zero in v0.
 // local
 [[nodiscard]] AlVal xa_a64cc_wipe_pairs(auto acc, auto i) {
   if (i >= int64_t{32}) {
-    return al_cons(al_list(al_sym("str-q"), int64_t{0}, int64_t{31}, int64_t{512}), acc);
+    return al_cons(al_list(al_sym("str-q"), int64_t{0}, int64_t{31}, int64_t{528}), al_cons(al_list(al_sym("str-q"), int64_t{0}, int64_t{31}, int64_t{512}), acc));
   } else {
     return xa_a64cc_wipe_pairs(
       al_cons(al_list(al_sym("stp-q-off"), int64_t{0}, int64_t{0}, int64_t{31}, i), acc),
@@ -1808,25 +1848,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("stp-d-off"), int64_t{10}, int64_t{11}, int64_t{31}, int64_t{2}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("stp-d-off"), int64_t{12}, int64_t{13}, int64_t{31}, int64_t{4}), _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("stp-d-off"), int64_t{14}, int64_t{15}, int64_t{31}, int64_t{6}), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{528}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{544}), _x_th_6);
     return al_cons(al_list(al_sym("mov-rr"), int64_t{15}, int64_t{0}), _x_th_7);
   }();
   const auto a1 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = xa_a64cc_poly_key(xa_a64cc_setup(a0));
+    [[maybe_unused]] const auto _x_th_1 = xa_a64cc_poly_key(
+      [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = xa_a64cc_setup(a0);
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{4}, int64_t{3}, int64_t{0}), _x_th_1);
+        return al_cons(al_list(al_sym("b"), ".La_cc_batch"), _x_th_2);
+      }()
+    );
     [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("ldr-x"), int64_t{0}, int64_t{15}, int64_t{16}), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{24}), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-x"), int64_t{5}, int64_t{15}, int64_t{64}), _x_th_3);
     return al_cons(al_list(al_sym("movz"), int64_t{4}, int64_t{0}, int64_t{0}), _x_th_4);
   }();
   const auto a2 = xa_a64cc_phase(xa_a64cc_tail(xa_a64cc_chunks(a1)));
-  const auto a3 = xa_a64cc_wipe_output(xa_a64cc_tag(xa_a64cc_poly_block(a2)));
+  const auto a3 = xa_a64cc_open_end(xa_a64cc_tag(xa_a64cc_poly_block(a2)));
   const auto wiped = xa_a64cc_wipe_pairs(
     xa_a64ae_wipe_all_vregs(al_cons(al_list(al_sym("lbl"), ".La_cc_exit"), a3)),
     int64_t{0}
   );
   const auto a4 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = wiped;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{528}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{544}), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldp-d-off"), int64_t{8}, int64_t{9}, int64_t{31}, int64_t{0}), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldp-d-off"), int64_t{10}, int64_t{11}, int64_t{31}, int64_t{2}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("ldp-d-off"), int64_t{12}, int64_t{13}, int64_t{31}, int64_t{4}), _x_th_4);
@@ -1851,13 +1897,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
     a4
   );
   return al_reverse(xa_a64cc_batch(
-    [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = a5;
-      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{64}), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}), _x_th_3);
-      return al_cons(al_list(al_sym("ret")), _x_th_4);
-    }()
+    xa_a64cc_batch(
+      [&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = a5;
+        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{64}), _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}), _x_th_3);
+        return al_cons(al_list(al_sym("ret")), _x_th_4);
+      }(),
+      ".La_cc"
+    ),
+    ".La_cd"
   ));
 }
 

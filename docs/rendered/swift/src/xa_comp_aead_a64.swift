@@ -838,19 +838,19 @@ private func xaA64ccSigma(_ acc: Any?, _ ws: Any?, _ i: Any?) -> Any? {
     }
 }
 
-/// Emit the initial state splats, with payload counters 1..4 (x15 = ctx).
+/// Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 private func xaA64ccSetup(_ acc: Any?) -> Any? {
     let a0 = xaA64ccSigma(acc, [1634760805, 857760878, 2036477234, 1797285236], 0)
     let a1 = xaA64ccSplatWords((["ldr-x", 10, 15, 0], a0), 10, 0, 8, 64)
     let a2 = ({
         let __th_1 = a1
-        let __th_2 = (["movz", 9, 1, 0], __th_1)
+        let __th_2 = (["movz", 9, 0, 0], __th_1)
         let __th_3 = (["v-dup-gpr", "s4", 16, 9], __th_2)
-        let __th_4 = (["movz", 10, 2, 0], __th_3)
+        let __th_4 = (["movz", 10, 1, 0], __th_3)
         let __th_5 = (["v-ins-s", 16, 10, 1], __th_4)
-        let __th_6 = (["movz", 10, 3, 0], __th_5)
+        let __th_6 = (["movz", 10, 2, 0], __th_5)
         let __th_7 = (["v-ins-s", 16, 10, 2], __th_6)
-        let __th_8 = (["movz", 10, 4, 0], __th_7)
+        let __th_8 = (["movz", 10, 3, 0], __th_7)
         let __th_9 = (["v-ins-s", 16, 10, 3], __th_8)
         return (["str-q", 16, 31, 192], __th_9)
     }())
@@ -898,49 +898,63 @@ private func xaA64ccOutGroup(_ acc: Any?, _ g: Any?) -> Any? {
     return (["str-q", 23, 31, off + 192], __th_12)
 }
 
-/// Generate one four-block keystream batch and continue with the pending payload chunk.
-private func xaA64ccBatch(_ acc: Any?) -> Any? {
-    let a0 = xaA64ccWords((["lbl", ".La_cc_batch"], acc), 0, nil)
+/// Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+/// returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
+private func xaA64ccBatch(_ acc: Any?, _ p: Any?) -> Any? {
+    let a0 = xaA64ccWords((["lbl", p + "_batch"], acc), 0, nil)
     let a1 = xaA64ccDround(
         ({
             let __th_1 = a0
             let __th_2 = (["movz", 14, 10, 0], __th_1)
-            return (["lbl", ".La_cc_round"], __th_2)
+            return (["lbl", p + "_round"], __th_2)
         }())
     )
     let a2 = xaA64ccWords(
         ({
             let __th_1 = a1
             let __th_2 = (["sub-i", 14, 14, 1], __th_1)
-            return (["cbnz", 14, ".La_cc_round"], __th_2)
+            return (["cbnz", 14, p + "_round"], __th_2)
         }()),
         0,
         true
     )
-    let __th_1 = xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0), 1), 2), 3)
-    let __th_2 = (["movz", 14, 4, 0], __th_1)
-    let __th_3 = (["v-dup-gpr", "s4", 16, 14], __th_2)
-    let __th_4 = (["ldr-q", 17, 31, 192], __th_3)
-    let __th_5 = (["v-add", "s4", 17, 17, 16], __th_4)
-    let __th_6 = (["str-q", 17, 31, 192], __th_5)
-    let __th_7 = (["movz", 3, 256, 0], __th_6)
-    return (["b", ".La_cc_chunk"], __th_7)
+    let a3 = ({
+        let __th_1 = xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0), 1), 2), 3)
+        let __th_2 = (["movz", 14, 4, 0], __th_1)
+        let __th_3 = (["v-dup-gpr", "s4", 16, 14], __th_2)
+        let __th_4 = (["ldr-q", 17, 31, 192], __th_3)
+        let __th_5 = (["v-add", "s4", 17, 17, 16], __th_4)
+        let __th_6 = (["str-q", 17, 31, 192], __th_5)
+        return (["movz", 3, 256, 0], __th_6)
+    }())
+    if p == ".La_cd" {
+        return (["b", ".La_cd_chunk"], a3)
+    } else {
+        let __th_1 = a3
+        let __th_2 = (["cmp-i", 4, 3], __th_1)
+        let __th_3 = (["bcond", "eq", ".La_cc_otk"], __th_2)
+        return (["b", ".La_cc_chunk"], __th_3)
+    }
 }
 
-/// Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer).
+/// Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 private func xaA64ccPolyKey(_ acc: Any?) -> Any? {
     let __th_1 = acc
-    let __th_2 = (["ldr-x", 14, 15, 72], __th_1)
-    let __th_3 = xaBeA64EmitImm64Onto(16, 1152921487695413247, __th_2)
-    let __th_4 = (["ldr-x", 11, 14, 0], __th_3)
-    let __th_5 = (["ldr-x", 12, 14, 8], __th_4)
-    let __th_6 = (["and-r", 11, 11, 16], __th_5)
-    let __th_7 = (["and-r", 12, 12, 16], __th_6)
-    let __th_8 = (["and-bm", 12, 12, 62, 61], __th_7)
-    let __th_9 = (["add-r-lsr", 13, 12, 12, 2], __th_8)
-    let __th_10 = (["movz", 8, 0, 0], __th_9)
-    let __th_11 = (["movz", 9, 0, 0], __th_10)
-    return (["movz", 10, 0, 0], __th_11)
+    let __th_2 = (["lbl", ".La_cc_otk"], __th_1)
+    let __th_3 = (["ldr-x", 6, 31, 272], __th_2)
+    let __th_4 = (["ldr-x", 7, 31, 280], __th_3)
+    let __th_5 = (["str-x", 6, 31, 528], __th_4)
+    let __th_6 = (["str-x", 7, 31, 536], __th_5)
+    let __th_7 = xaBeA64EmitImm64Onto(16, 1152921487695413247, __th_6)
+    let __th_8 = (["ldr-x", 11, 31, 256], __th_7)
+    let __th_9 = (["ldr-x", 12, 31, 264], __th_8)
+    let __th_10 = (["and-r", 11, 11, 16], __th_9)
+    let __th_11 = (["and-r", 12, 12, 16], __th_10)
+    let __th_12 = (["and-bm", 12, 12, 62, 61], __th_11)
+    let __th_13 = (["add-r-lsr", 13, 12, 12, 2], __th_12)
+    let __th_14 = (["movz", 8, 0, 0], __th_13)
+    let __th_15 = (["movz", 9, 0, 0], __th_14)
+    return (["movz", 10, 0, 0], __th_15)
 }
 
 /// Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
@@ -981,7 +995,8 @@ private func xaA64ccPolyBlock(_ acc: Any?) -> Any? {
     return (["bcond", "ne", ".La_cc_next"], __th_31)
 }
 
-/// Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction.
+/// Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+/// payload (phase 1) is transformed and the output authenticated.
 private func xaA64ccChunks(_ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = (["lbl", ".La_cc_next"], __th_1)
@@ -1002,12 +1017,11 @@ private func xaA64ccChunks(_ acc: Any?) -> Any? {
     let __th_17 = (["str-q", 25, 1, 0], __th_16)
     let __th_18 = (["add-i", 1, 1, 16], __th_17)
     let __th_19 = (["add-i", 3, 3, 16], __th_18)
-    let __th_20 = (["cbnz", 5, ".La_cc_auth"], __th_19)
-    let __th_21 = (["v-mov", 24, 25], __th_20)
-    let __th_22 = (["lbl", ".La_cc_auth"], __th_21)
-    let __th_23 = (["v-umov-d", 6, 24, 0], __th_22)
-    let __th_24 = (["v-umov-d", 7, 24, 1], __th_23)
-    return (["b", ".La_cc_poly"], __th_24)
+    let __th_20 = (["v-mov", 24, 25], __th_19)
+    let __th_21 = (["lbl", ".La_cc_auth"], __th_20)
+    let __th_22 = (["v-umov-d", 6, 24, 0], __th_21)
+    let __th_23 = (["v-umov-d", 7, 24, 1], __th_22)
+    return (["b", ".La_cc_poly"], __th_23)
 }
 
 /// Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
@@ -1042,21 +1056,26 @@ private func xaA64ccTail(_ acc: Any?) -> Any? {
     return (["b", ".La_cc_poly"], __th_27)
 }
 
-/// End the padded AAD or payload phase, then authenticate the original lengths as a final full block.
+/// End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+/// then authenticate the original lengths as a final full block.
 private func xaA64ccPhase(_ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = (["lbl", ".La_cc_phase"], __th_1)
     let __th_3 = (["cbnz", 4, ".La_cc_lengths"], __th_2)
-    let __th_4 = (["movz", 4, 1, 0], __th_3)
-    let __th_5 = (["ldr-x", 0, 15, 32], __th_4)
-    let __th_6 = (["ldr-x", 2, 15, 40], __th_5)
-    let __th_7 = (["ldr-x", 1, 15, 48], __th_6)
-    let __th_8 = (["movz", 3, 512, 0], __th_7)
-    let __th_9 = (["b", ".La_cc_next"], __th_8)
-    let __th_10 = (["lbl", ".La_cc_lengths"], __th_9)
-    let __th_11 = (["movz", 4, 2, 0], __th_10)
-    let __th_12 = (["ldr-x", 6, 15, 24], __th_11)
-    return (["ldr-x", 7, 15, 40], __th_12)
+    let __th_4 = (["cmp-i", 3, 1], __th_3)
+    let __th_5 = (["bcond", "eq", ".La_cc_lengths"], __th_4)
+    let __th_6 = (["ldr-x", 0, 15, 32], __th_5)
+    let __th_7 = (["ldr-x", 2, 15, 40], __th_6)
+    let __th_8 = (["movz", 3, 1, 0], __th_7)
+    let __th_9 = (["cbnz", 5, ".La_cc_next"], __th_8)
+    let __th_10 = (["movz", 4, 1, 0], __th_9)
+    let __th_11 = (["ldr-x", 1, 15, 48], __th_10)
+    let __th_12 = (["movz", 3, 320, 0], __th_11)
+    let __th_13 = (["b", ".La_cc_next"], __th_12)
+    let __th_14 = (["lbl", ".La_cc_lengths"], __th_13)
+    let __th_15 = (["movz", 4, 2, 0], __th_14)
+    let __th_16 = (["ldr-x", 6, 15, 24], __th_15)
+    return (["ldr-x", 7, 15, 40], __th_16)
 }
 
 /// Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
@@ -1069,54 +1088,75 @@ private func xaA64ccTag(_ acc: Any?) -> Any? {
     let __th_6 = (["cmp-i", 10, 4], __th_5)
     let __th_7 = (["csel", 8, 6, 8, "hs"], __th_6)
     let __th_8 = (["csel", 9, 7, 9, "hs"], __th_7)
-    let __th_9 = (["ldr-x", 14, 15, 72], __th_8)
-    let __th_10 = (["ldr-x", 6, 14, 16], __th_9)
-    let __th_11 = (["ldr-x", 7, 14, 24], __th_10)
-    let __th_12 = (["adds-r", 8, 8, 6], __th_11)
-    let __th_13 = (["adc", 9, 9, 7], __th_12)
-    let __th_14 = (["movz", 0, 1, 0], __th_13)
-    let __th_15 = (["cbnz", 5, ".La_cc_verify"], __th_14)
-    let __th_16 = (["ldr-x", 14, 15, 56], __th_15)
-    let __th_17 = (["str-x", 8, 14, 0], __th_16)
-    let __th_18 = (["str-x", 9, 14, 8], __th_17)
-    let __th_19 = (["b", ".La_cc_exit"], __th_18)
-    let __th_20 = (["lbl", ".La_cc_verify"], __th_19)
-    let __th_21 = (["ldr-x", 14, 15, 56], __th_20)
-    let __th_22 = (["ldr-x", 6, 14, 0], __th_21)
-    let __th_23 = (["ldr-x", 7, 14, 8], __th_22)
-    let __th_24 = (["eor-r", 8, 8, 6], __th_23)
-    let __th_25 = (["eor-r", 9, 9, 7], __th_24)
-    let __th_26 = (["orr-r", 8, 8, 9], __th_25)
-    return (["cbz", 8, ".La_cc_exit"], __th_26)
+    let __th_9 = (["ldr-x", 6, 31, 528], __th_8)
+    let __th_10 = (["ldr-x", 7, 31, 536], __th_9)
+    let __th_11 = (["adds-r", 8, 8, 6], __th_10)
+    let __th_12 = (["adc", 9, 9, 7], __th_11)
+    let __th_13 = (["movz", 0, 1, 0], __th_12)
+    let __th_14 = (["cbnz", 5, ".La_cc_verify"], __th_13)
+    let __th_15 = (["ldr-x", 14, 15, 56], __th_14)
+    let __th_16 = (["str-x", 8, 14, 0], __th_15)
+    let __th_17 = (["str-x", 9, 14, 8], __th_16)
+    let __th_18 = (["b", ".La_cc_exit"], __th_17)
+    let __th_19 = (["lbl", ".La_cc_verify"], __th_18)
+    let __th_20 = (["ldr-x", 14, 15, 56], __th_19)
+    let __th_21 = (["ldr-x", 6, 14, 0], __th_20)
+    let __th_22 = (["ldr-x", 7, 14, 8], __th_21)
+    let __th_23 = (["eor-r", 8, 8, 6], __th_22)
+    let __th_24 = (["eor-r", 9, 9, 7], __th_23)
+    let __th_25 = (["orr-r", 8, 8, 9], __th_24)
+    return (["cbz", 8, ".La_cc_decrypt"], __th_25)
 }
 
-/// On mismatch, zero the private output (including a byte tail) before exposing the failure result.
-private func xaA64ccWipeOutput(_ acc: Any?) -> Any? {
+/// A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+/// output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+/// never reaches the hashing or verdict code again, and returns 1.
+private func xaA64ccOpenEnd(_ acc: Any?) -> Any? {
     let __th_1 = acc
-    let __th_2 = (["ldr-x", 1, 15, 48], __th_1)
-    let __th_3 = (["ldr-x", 2, 15, 40], __th_2)
-    let __th_4 = (["v-movi0", 0], __th_3)
-    let __th_5 = (["lbl", ".La_cc_wipe16"], __th_4)
-    let __th_6 = (["cmp-i", 2, 16], __th_5)
-    let __th_7 = (["bcond", "lo", ".La_cc_wipe1"], __th_6)
-    let __th_8 = (["str-q", 0, 1, 0], __th_7)
-    let __th_9 = (["add-i", 1, 1, 16], __th_8)
-    let __th_10 = (["sub-i", 2, 2, 16], __th_9)
-    let __th_11 = (["b", ".La_cc_wipe16"], __th_10)
-    let __th_12 = (["lbl", ".La_cc_wipe1"], __th_11)
-    let __th_13 = (["cbz", 2, ".La_cc_fail"], __th_12)
-    let __th_14 = (["str-b", 31, 1, 0], __th_13)
-    let __th_15 = (["add-i", 1, 1, 1], __th_14)
-    let __th_16 = (["sub-i", 2, 2, 1], __th_15)
-    let __th_17 = (["b", ".La_cc_wipe1"], __th_16)
-    let __th_18 = (["lbl", ".La_cc_fail"], __th_17)
-    return (["movz", 0, 0, 0], __th_18)
+    let __th_2 = (["movz", 0, 0, 0], __th_1)
+    let __th_3 = (["b", ".La_cc_exit"], __th_2)
+    let __th_4 = (["lbl", ".La_cc_decrypt"], __th_3)
+    let __th_5 = (["ldr-x", 0, 15, 32], __th_4)
+    let __th_6 = (["ldr-x", 2, 15, 40], __th_5)
+    let __th_7 = (["ldr-x", 1, 15, 48], __th_6)
+    let __th_8 = (["movz", 3, 320, 0], __th_7)
+    let __th_9 = (["lbl", ".La_cd_next"], __th_8)
+    let __th_10 = (["cbz", 2, ".La_cd_done"], __th_9)
+    let __th_11 = (["cmp-i", 3, 512], __th_10)
+    let __th_12 = (["bcond", "hs", ".La_cd_batch"], __th_11)
+    let __th_13 = (["lbl", ".La_cd_chunk"], __th_12)
+    let __th_14 = (["cmp-i", 2, 16], __th_13)
+    let __th_15 = (["bcond", "lo", ".La_cd_tail"], __th_14)
+    let __th_16 = (["ldr-q", 24, 0, 0], __th_15)
+    let __th_17 = (["add-i", 0, 0, 16], __th_16)
+    let __th_18 = (["sub-i", 2, 2, 16], __th_17)
+    let __th_19 = (["ubfm", 17, 3, 0, 8], __th_18)
+    let __th_20 = (["ldr-rq", 25, 31, 17, 0], __th_19)
+    let __th_21 = (["v-eor", 25, 25, 24], __th_20)
+    let __th_22 = (["str-q", 25, 1, 0], __th_21)
+    let __th_23 = (["add-i", 1, 1, 16], __th_22)
+    let __th_24 = (["add-i", 3, 3, 16], __th_23)
+    let __th_25 = (["b", ".La_cd_next"], __th_24)
+    let __th_26 = (["lbl", ".La_cd_tail"], __th_25)
+    let __th_27 = (["movz", 16, 0, 0], __th_26)
+    let __th_28 = (["lbl", ".La_cd_byte"], __th_27)
+    let __th_29 = (["ldr-rb", 6, 0, 16, 0], __th_28)
+    let __th_30 = (["add-r", 17, 3, 16], __th_29)
+    let __th_31 = (["ubfm", 17, 17, 0, 8], __th_30)
+    let __th_32 = (["ldr-rb", 7, 31, 17, 0], __th_31)
+    let __th_33 = (["eor-r", 7, 7, 6], __th_32)
+    let __th_34 = (["str-rb", 7, 1, 16, 0], __th_33)
+    let __th_35 = (["add-i", 16, 16, 1], __th_34)
+    let __th_36 = (["cmp-r", 16, 2], __th_35)
+    let __th_37 = (["bcond", "lo", ".La_cd_byte"], __th_36)
+    let __th_38 = (["lbl", ".La_cd_done"], __th_37)
+    return (["movz", 0, 1, 0], __th_38)
 }
 
 /// Wipe starting words and keystream two vectors at a time with zero in v0.
 private func xaA64ccWipePairs(_ acc: Any?, _ i: Any?) -> Any? {
     if i >= 32 {
-        return (["str-q", 0, 31, 512], acc)
+        return (["str-q", 0, 31, 528], (["str-q", 0, 31, 512], acc))
     } else {
         return xaA64ccWipePairs((["stp-q-off", 0, 0, 31, i], acc), i + 2)
     }
@@ -1131,22 +1171,28 @@ private func xaA64ccIr(_ lbl: Any?) -> Any? {
         let __th_4 = (["stp-d-off", 10, 11, 31, 2], __th_3)
         let __th_5 = (["stp-d-off", 12, 13, 31, 4], __th_4)
         let __th_6 = (["stp-d-off", 14, 15, 31, 6], __th_5)
-        let __th_7 = (["sub-i", 31, 31, 528], __th_6)
+        let __th_7 = (["sub-i", 31, 31, 544], __th_6)
         return (["mov-rr", 15, 0], __th_7)
     }())
     let a1 = ({
-        let __th_1 = xaA64ccPolyKey(xaA64ccSetup(a0))
+        let __th_1 = xaA64ccPolyKey(
+            ({
+                let __th_1 = xaA64ccSetup(a0)
+                let __th_2 = (["movz", 4, 3, 0], __th_1)
+                return (["b", ".La_cc_batch"], __th_2)
+            }())
+        )
         let __th_2 = (["ldr-x", 0, 15, 16], __th_1)
         let __th_3 = (["ldr-x", 2, 15, 24], __th_2)
         let __th_4 = (["ldr-x", 5, 15, 64], __th_3)
         return (["movz", 4, 0, 0], __th_4)
     }())
     let a2 = xaA64ccPhase(xaA64ccTail(xaA64ccChunks(a1)))
-    let a3 = xaA64ccWipeOutput(xaA64ccTag(xaA64ccPolyBlock(a2)))
+    let a3 = xaA64ccOpenEnd(xaA64ccTag(xaA64ccPolyBlock(a2)))
     let wiped = xaA64ccWipePairs(xaA64aeWipeAllVregs((["lbl", ".La_cc_exit"], a3)), 0)
     let a4 = ({
         let __th_1 = wiped
-        let __th_2 = (["add-i", 31, 31, 528], __th_1)
+        let __th_2 = (["add-i", 31, 31, 544], __th_1)
         let __th_3 = (["ldp-d-off", 8, 9, 31, 0], __th_2)
         let __th_4 = (["ldp-d-off", 10, 11, 31, 2], __th_3)
         let __th_5 = (["ldp-d-off", 12, 13, 31, 4], __th_4)
@@ -1157,13 +1203,17 @@ private func xaA64ccIr(_ lbl: Any?) -> Any? {
     let a5 = xaA64aeZeroGprs([6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17], a4)
     return reverse(
         xaA64ccBatch(
-            ({
-                let __th_1 = a5
-                let __th_2 = (["cmp-i", 0, 0], __th_1)
-                let __th_3 = (["add-i", 31, 31, 64], __th_2)
-                let __th_4 = (["str-x", 31, 28, 224], __th_3)
-                return (["ret"], __th_4)
-            }())
+            xaA64ccBatch(
+                ({
+                    let __th_1 = a5
+                    let __th_2 = (["cmp-i", 0, 0], __th_1)
+                    let __th_3 = (["add-i", 31, 31, 64], __th_2)
+                    let __th_4 = (["str-x", 31, 28, 224], __th_3)
+                    return (["ret"], __th_4)
+                }()),
+                ".La_cc"
+            ),
+            ".La_cd"
         )
     )
 }

@@ -863,19 +863,19 @@ private fun xaA64ccSigma(acc: Any?, ws: Any?, i: Any?): Any? {
     }
 }
 
-// Emit the initial state splats, with payload counters 1..4 (x15 = ctx).
+// Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 private fun xaA64ccSetup(acc: Any?): Any? {
     val a0 = xaA64ccSigma(acc, listOf(1634760805L, 857760878L, 2036477234L, 1797285236L), 0L)
     val a1 = xaA64ccSplatWords(Pair(listOf("ldr-x", 10L, 15L, 0L), a0), 10L, 0L, 8L, 64L)
     val a2 = run {
         val __th_1 = a1
-        val __th_2 = Pair(listOf("movz", 9L, 1L, 0L), __th_1)
+        val __th_2 = Pair(listOf("movz", 9L, 0L, 0L), __th_1)
         val __th_3 = Pair(listOf("v-dup-gpr", "s4", 16L, 9L), __th_2)
-        val __th_4 = Pair(listOf("movz", 10L, 2L, 0L), __th_3)
+        val __th_4 = Pair(listOf("movz", 10L, 1L, 0L), __th_3)
         val __th_5 = Pair(listOf("v-ins-s", 16L, 10L, 1L), __th_4)
-        val __th_6 = Pair(listOf("movz", 10L, 3L, 0L), __th_5)
+        val __th_6 = Pair(listOf("movz", 10L, 2L, 0L), __th_5)
         val __th_7 = Pair(listOf("v-ins-s", 16L, 10L, 2L), __th_6)
-        val __th_8 = Pair(listOf("movz", 10L, 4L, 0L), __th_7)
+        val __th_8 = Pair(listOf("movz", 10L, 3L, 0L), __th_7)
         val __th_9 = Pair(listOf("v-ins-s", 16L, 10L, 3L), __th_8)
         Pair(listOf("str-q", 16L, 31L, 192L), __th_9)
     }
@@ -923,49 +923,63 @@ private fun xaA64ccOutGroup(acc: Any?, g: Any?): Any? {
     return Pair(listOf("str-q", 23L, 31L, off + 192L), __th_12)
 }
 
-// Generate one four-block keystream batch and continue with the pending payload chunk.
-private fun xaA64ccBatch(acc: Any?): Any? {
-    val a0 = xaA64ccWords(Pair(listOf("lbl", ".La_cc_batch"), acc), 0L, null)
+// Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
+// returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
+private fun xaA64ccBatch(acc: Any?, p: Any?): Any? {
+    val a0 = xaA64ccWords(Pair(listOf("lbl", p + "_batch"), acc), 0L, null)
     val a1 = xaA64ccDround(
         run {
             val __th_1 = a0
             val __th_2 = Pair(listOf("movz", 14L, 10L, 0L), __th_1)
-            Pair(listOf("lbl", ".La_cc_round"), __th_2)
+            Pair(listOf("lbl", p + "_round"), __th_2)
         }
     )
     val a2 = xaA64ccWords(
         run {
             val __th_1 = a1
             val __th_2 = Pair(listOf("sub-i", 14L, 14L, 1L), __th_1)
-            Pair(listOf("cbnz", 14L, ".La_cc_round"), __th_2)
+            Pair(listOf("cbnz", 14L, p + "_round"), __th_2)
         },
         0L,
         true
     )
-    val __th_1 = xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0L), 1L), 2L), 3L)
-    val __th_2 = Pair(listOf("movz", 14L, 4L, 0L), __th_1)
-    val __th_3 = Pair(listOf("v-dup-gpr", "s4", 16L, 14L), __th_2)
-    val __th_4 = Pair(listOf("ldr-q", 17L, 31L, 192L), __th_3)
-    val __th_5 = Pair(listOf("v-add", "s4", 17L, 17L, 16L), __th_4)
-    val __th_6 = Pair(listOf("str-q", 17L, 31L, 192L), __th_5)
-    val __th_7 = Pair(listOf("movz", 3L, 256L, 0L), __th_6)
-    return Pair(listOf("b", ".La_cc_chunk"), __th_7)
+    val a3 = run {
+        val __th_1 = xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(xaA64ccOutGroup(a2, 0L), 1L), 2L), 3L)
+        val __th_2 = Pair(listOf("movz", 14L, 4L, 0L), __th_1)
+        val __th_3 = Pair(listOf("v-dup-gpr", "s4", 16L, 14L), __th_2)
+        val __th_4 = Pair(listOf("ldr-q", 17L, 31L, 192L), __th_3)
+        val __th_5 = Pair(listOf("v-add", "s4", 17L, 17L, 16L), __th_4)
+        val __th_6 = Pair(listOf("str-q", 17L, 31L, 192L), __th_5)
+        Pair(listOf("movz", 3L, 256L, 0L), __th_6)
+    }
+    if (p == ".La_cd") {
+        return Pair(listOf("b", ".La_cd_chunk"), a3)
+    } else {
+        val __th_1 = a3
+        val __th_2 = Pair(listOf("cmp-i", 4L, 3L), __th_1)
+        val __th_3 = Pair(listOf("bcond", "eq", ".La_cc_otk"), __th_2)
+        return Pair(listOf("b", ".La_cc_chunk"), __th_3)
+    }
 }
 
-// Clamp the one-time r and initialize the Poly1305 accumulator (the pad stays in the caller's OTK buffer).
+// Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 private fun xaA64ccPolyKey(acc: Any?): Any? {
     val __th_1 = acc
-    val __th_2 = Pair(listOf("ldr-x", 14L, 15L, 72L), __th_1)
-    val __th_3 = xaBeA64EmitImm64Onto(16L, 1152921487695413247L, __th_2)
-    val __th_4 = Pair(listOf("ldr-x", 11L, 14L, 0L), __th_3)
-    val __th_5 = Pair(listOf("ldr-x", 12L, 14L, 8L), __th_4)
-    val __th_6 = Pair(listOf("and-r", 11L, 11L, 16L), __th_5)
-    val __th_7 = Pair(listOf("and-r", 12L, 12L, 16L), __th_6)
-    val __th_8 = Pair(listOf("and-bm", 12L, 12L, 62L, 61L), __th_7)
-    val __th_9 = Pair(listOf("add-r-lsr", 13L, 12L, 12L, 2L), __th_8)
-    val __th_10 = Pair(listOf("movz", 8L, 0L, 0L), __th_9)
-    val __th_11 = Pair(listOf("movz", 9L, 0L, 0L), __th_10)
-    return Pair(listOf("movz", 10L, 0L, 0L), __th_11)
+    val __th_2 = Pair(listOf("lbl", ".La_cc_otk"), __th_1)
+    val __th_3 = Pair(listOf("ldr-x", 6L, 31L, 272L), __th_2)
+    val __th_4 = Pair(listOf("ldr-x", 7L, 31L, 280L), __th_3)
+    val __th_5 = Pair(listOf("str-x", 6L, 31L, 528L), __th_4)
+    val __th_6 = Pair(listOf("str-x", 7L, 31L, 536L), __th_5)
+    val __th_7 = xaBeA64EmitImm64Onto(16L, 1152921487695413247L, __th_6)
+    val __th_8 = Pair(listOf("ldr-x", 11L, 31L, 256L), __th_7)
+    val __th_9 = Pair(listOf("ldr-x", 12L, 31L, 264L), __th_8)
+    val __th_10 = Pair(listOf("and-r", 11L, 11L, 16L), __th_9)
+    val __th_11 = Pair(listOf("and-r", 12L, 12L, 16L), __th_10)
+    val __th_12 = Pair(listOf("and-bm", 12L, 12L, 62L, 61L), __th_11)
+    val __th_13 = Pair(listOf("add-r-lsr", 13L, 12L, 12L, 2L), __th_12)
+    val __th_14 = Pair(listOf("movz", 8L, 0L, 0L), __th_13)
+    val __th_15 = Pair(listOf("movz", 9L, 0L, 0L), __th_14)
+    return Pair(listOf("movz", 10L, 0L, 0L), __th_15)
 }
 
 // Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
@@ -1006,7 +1020,8 @@ private fun xaA64ccPolyBlock(acc: Any?): Any? {
     return Pair(listOf("bcond", "ne", ".La_cc_next"), __th_31)
 }
 
-// Read a whole AAD or payload chunk. For payload, keep the ciphertext vector for Poly1305 in either direction.
+// Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
+// payload (phase 1) is transformed and the output authenticated.
 private fun xaA64ccChunks(acc: Any?): Any? {
     val __th_1 = acc
     val __th_2 = Pair(listOf("lbl", ".La_cc_next"), __th_1)
@@ -1027,12 +1042,11 @@ private fun xaA64ccChunks(acc: Any?): Any? {
     val __th_17 = Pair(listOf("str-q", 25L, 1L, 0L), __th_16)
     val __th_18 = Pair(listOf("add-i", 1L, 1L, 16L), __th_17)
     val __th_19 = Pair(listOf("add-i", 3L, 3L, 16L), __th_18)
-    val __th_20 = Pair(listOf("cbnz", 5L, ".La_cc_auth"), __th_19)
-    val __th_21 = Pair(listOf("v-mov", 24L, 25L), __th_20)
-    val __th_22 = Pair(listOf("lbl", ".La_cc_auth"), __th_21)
-    val __th_23 = Pair(listOf("v-umov-d", 6L, 24L, 0L), __th_22)
-    val __th_24 = Pair(listOf("v-umov-d", 7L, 24L, 1L), __th_23)
-    return Pair(listOf("b", ".La_cc_poly"), __th_24)
+    val __th_20 = Pair(listOf("v-mov", 24L, 25L), __th_19)
+    val __th_21 = Pair(listOf("lbl", ".La_cc_auth"), __th_20)
+    val __th_22 = Pair(listOf("v-umov-d", 6L, 24L, 0L), __th_21)
+    val __th_23 = Pair(listOf("v-umov-d", 7L, 24L, 1L), __th_22)
+    return Pair(listOf("b", ".La_cc_poly"), __th_23)
 }
 
 // Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
@@ -1067,21 +1081,26 @@ private fun xaA64ccTail(acc: Any?): Any? {
     return Pair(listOf("b", ".La_cc_poly"), __th_27)
 }
 
-// End the padded AAD or payload phase, then authenticate the original lengths as a final full block.
+// End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
+// then authenticate the original lengths as a final full block.
 private fun xaA64ccPhase(acc: Any?): Any? {
     val __th_1 = acc
     val __th_2 = Pair(listOf("lbl", ".La_cc_phase"), __th_1)
     val __th_3 = Pair(listOf("cbnz", 4L, ".La_cc_lengths"), __th_2)
-    val __th_4 = Pair(listOf("movz", 4L, 1L, 0L), __th_3)
-    val __th_5 = Pair(listOf("ldr-x", 0L, 15L, 32L), __th_4)
-    val __th_6 = Pair(listOf("ldr-x", 2L, 15L, 40L), __th_5)
-    val __th_7 = Pair(listOf("ldr-x", 1L, 15L, 48L), __th_6)
-    val __th_8 = Pair(listOf("movz", 3L, 512L, 0L), __th_7)
-    val __th_9 = Pair(listOf("b", ".La_cc_next"), __th_8)
-    val __th_10 = Pair(listOf("lbl", ".La_cc_lengths"), __th_9)
-    val __th_11 = Pair(listOf("movz", 4L, 2L, 0L), __th_10)
-    val __th_12 = Pair(listOf("ldr-x", 6L, 15L, 24L), __th_11)
-    return Pair(listOf("ldr-x", 7L, 15L, 40L), __th_12)
+    val __th_4 = Pair(listOf("cmp-i", 3L, 1L), __th_3)
+    val __th_5 = Pair(listOf("bcond", "eq", ".La_cc_lengths"), __th_4)
+    val __th_6 = Pair(listOf("ldr-x", 0L, 15L, 32L), __th_5)
+    val __th_7 = Pair(listOf("ldr-x", 2L, 15L, 40L), __th_6)
+    val __th_8 = Pair(listOf("movz", 3L, 1L, 0L), __th_7)
+    val __th_9 = Pair(listOf("cbnz", 5L, ".La_cc_next"), __th_8)
+    val __th_10 = Pair(listOf("movz", 4L, 1L, 0L), __th_9)
+    val __th_11 = Pair(listOf("ldr-x", 1L, 15L, 48L), __th_10)
+    val __th_12 = Pair(listOf("movz", 3L, 320L, 0L), __th_11)
+    val __th_13 = Pair(listOf("b", ".La_cc_next"), __th_12)
+    val __th_14 = Pair(listOf("lbl", ".La_cc_lengths"), __th_13)
+    val __th_15 = Pair(listOf("movz", 4L, 2L, 0L), __th_14)
+    val __th_16 = Pair(listOf("ldr-x", 6L, 15L, 24L), __th_15)
+    return Pair(listOf("ldr-x", 7L, 15L, 40L), __th_16)
 }
 
 // Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
@@ -1094,54 +1113,75 @@ private fun xaA64ccTag(acc: Any?): Any? {
     val __th_6 = Pair(listOf("cmp-i", 10L, 4L), __th_5)
     val __th_7 = Pair(listOf("csel", 8L, 6L, 8L, "hs"), __th_6)
     val __th_8 = Pair(listOf("csel", 9L, 7L, 9L, "hs"), __th_7)
-    val __th_9 = Pair(listOf("ldr-x", 14L, 15L, 72L), __th_8)
-    val __th_10 = Pair(listOf("ldr-x", 6L, 14L, 16L), __th_9)
-    val __th_11 = Pair(listOf("ldr-x", 7L, 14L, 24L), __th_10)
-    val __th_12 = Pair(listOf("adds-r", 8L, 8L, 6L), __th_11)
-    val __th_13 = Pair(listOf("adc", 9L, 9L, 7L), __th_12)
-    val __th_14 = Pair(listOf("movz", 0L, 1L, 0L), __th_13)
-    val __th_15 = Pair(listOf("cbnz", 5L, ".La_cc_verify"), __th_14)
-    val __th_16 = Pair(listOf("ldr-x", 14L, 15L, 56L), __th_15)
-    val __th_17 = Pair(listOf("str-x", 8L, 14L, 0L), __th_16)
-    val __th_18 = Pair(listOf("str-x", 9L, 14L, 8L), __th_17)
-    val __th_19 = Pair(listOf("b", ".La_cc_exit"), __th_18)
-    val __th_20 = Pair(listOf("lbl", ".La_cc_verify"), __th_19)
-    val __th_21 = Pair(listOf("ldr-x", 14L, 15L, 56L), __th_20)
-    val __th_22 = Pair(listOf("ldr-x", 6L, 14L, 0L), __th_21)
-    val __th_23 = Pair(listOf("ldr-x", 7L, 14L, 8L), __th_22)
-    val __th_24 = Pair(listOf("eor-r", 8L, 8L, 6L), __th_23)
-    val __th_25 = Pair(listOf("eor-r", 9L, 9L, 7L), __th_24)
-    val __th_26 = Pair(listOf("orr-r", 8L, 8L, 9L), __th_25)
-    return Pair(listOf("cbz", 8L, ".La_cc_exit"), __th_26)
+    val __th_9 = Pair(listOf("ldr-x", 6L, 31L, 528L), __th_8)
+    val __th_10 = Pair(listOf("ldr-x", 7L, 31L, 536L), __th_9)
+    val __th_11 = Pair(listOf("adds-r", 8L, 8L, 6L), __th_10)
+    val __th_12 = Pair(listOf("adc", 9L, 9L, 7L), __th_11)
+    val __th_13 = Pair(listOf("movz", 0L, 1L, 0L), __th_12)
+    val __th_14 = Pair(listOf("cbnz", 5L, ".La_cc_verify"), __th_13)
+    val __th_15 = Pair(listOf("ldr-x", 14L, 15L, 56L), __th_14)
+    val __th_16 = Pair(listOf("str-x", 8L, 14L, 0L), __th_15)
+    val __th_17 = Pair(listOf("str-x", 9L, 14L, 8L), __th_16)
+    val __th_18 = Pair(listOf("b", ".La_cc_exit"), __th_17)
+    val __th_19 = Pair(listOf("lbl", ".La_cc_verify"), __th_18)
+    val __th_20 = Pair(listOf("ldr-x", 14L, 15L, 56L), __th_19)
+    val __th_21 = Pair(listOf("ldr-x", 6L, 14L, 0L), __th_20)
+    val __th_22 = Pair(listOf("ldr-x", 7L, 14L, 8L), __th_21)
+    val __th_23 = Pair(listOf("eor-r", 8L, 8L, 6L), __th_22)
+    val __th_24 = Pair(listOf("eor-r", 9L, 9L, 7L), __th_23)
+    val __th_25 = Pair(listOf("orr-r", 8L, 8L, 9L), __th_24)
+    return Pair(listOf("cbz", 8L, ".La_cc_decrypt"), __th_25)
 }
 
-// On mismatch, zero the private output (including a byte tail) before exposing the failure result.
-private fun xaA64ccWipeOutput(acc: Any?): Any? {
+// A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
+// output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
+// never reaches the hashing or verdict code again, and returns 1.
+private fun xaA64ccOpenEnd(acc: Any?): Any? {
     val __th_1 = acc
-    val __th_2 = Pair(listOf("ldr-x", 1L, 15L, 48L), __th_1)
-    val __th_3 = Pair(listOf("ldr-x", 2L, 15L, 40L), __th_2)
-    val __th_4 = Pair(listOf("v-movi0", 0L), __th_3)
-    val __th_5 = Pair(listOf("lbl", ".La_cc_wipe16"), __th_4)
-    val __th_6 = Pair(listOf("cmp-i", 2L, 16L), __th_5)
-    val __th_7 = Pair(listOf("bcond", "lo", ".La_cc_wipe1"), __th_6)
-    val __th_8 = Pair(listOf("str-q", 0L, 1L, 0L), __th_7)
-    val __th_9 = Pair(listOf("add-i", 1L, 1L, 16L), __th_8)
-    val __th_10 = Pair(listOf("sub-i", 2L, 2L, 16L), __th_9)
-    val __th_11 = Pair(listOf("b", ".La_cc_wipe16"), __th_10)
-    val __th_12 = Pair(listOf("lbl", ".La_cc_wipe1"), __th_11)
-    val __th_13 = Pair(listOf("cbz", 2L, ".La_cc_fail"), __th_12)
-    val __th_14 = Pair(listOf("str-b", 31L, 1L, 0L), __th_13)
-    val __th_15 = Pair(listOf("add-i", 1L, 1L, 1L), __th_14)
-    val __th_16 = Pair(listOf("sub-i", 2L, 2L, 1L), __th_15)
-    val __th_17 = Pair(listOf("b", ".La_cc_wipe1"), __th_16)
-    val __th_18 = Pair(listOf("lbl", ".La_cc_fail"), __th_17)
-    return Pair(listOf("movz", 0L, 0L, 0L), __th_18)
+    val __th_2 = Pair(listOf("movz", 0L, 0L, 0L), __th_1)
+    val __th_3 = Pair(listOf("b", ".La_cc_exit"), __th_2)
+    val __th_4 = Pair(listOf("lbl", ".La_cc_decrypt"), __th_3)
+    val __th_5 = Pair(listOf("ldr-x", 0L, 15L, 32L), __th_4)
+    val __th_6 = Pair(listOf("ldr-x", 2L, 15L, 40L), __th_5)
+    val __th_7 = Pair(listOf("ldr-x", 1L, 15L, 48L), __th_6)
+    val __th_8 = Pair(listOf("movz", 3L, 320L, 0L), __th_7)
+    val __th_9 = Pair(listOf("lbl", ".La_cd_next"), __th_8)
+    val __th_10 = Pair(listOf("cbz", 2L, ".La_cd_done"), __th_9)
+    val __th_11 = Pair(listOf("cmp-i", 3L, 512L), __th_10)
+    val __th_12 = Pair(listOf("bcond", "hs", ".La_cd_batch"), __th_11)
+    val __th_13 = Pair(listOf("lbl", ".La_cd_chunk"), __th_12)
+    val __th_14 = Pair(listOf("cmp-i", 2L, 16L), __th_13)
+    val __th_15 = Pair(listOf("bcond", "lo", ".La_cd_tail"), __th_14)
+    val __th_16 = Pair(listOf("ldr-q", 24L, 0L, 0L), __th_15)
+    val __th_17 = Pair(listOf("add-i", 0L, 0L, 16L), __th_16)
+    val __th_18 = Pair(listOf("sub-i", 2L, 2L, 16L), __th_17)
+    val __th_19 = Pair(listOf("ubfm", 17L, 3L, 0L, 8L), __th_18)
+    val __th_20 = Pair(listOf("ldr-rq", 25L, 31L, 17L, 0L), __th_19)
+    val __th_21 = Pair(listOf("v-eor", 25L, 25L, 24L), __th_20)
+    val __th_22 = Pair(listOf("str-q", 25L, 1L, 0L), __th_21)
+    val __th_23 = Pair(listOf("add-i", 1L, 1L, 16L), __th_22)
+    val __th_24 = Pair(listOf("add-i", 3L, 3L, 16L), __th_23)
+    val __th_25 = Pair(listOf("b", ".La_cd_next"), __th_24)
+    val __th_26 = Pair(listOf("lbl", ".La_cd_tail"), __th_25)
+    val __th_27 = Pair(listOf("movz", 16L, 0L, 0L), __th_26)
+    val __th_28 = Pair(listOf("lbl", ".La_cd_byte"), __th_27)
+    val __th_29 = Pair(listOf("ldr-rb", 6L, 0L, 16L, 0L), __th_28)
+    val __th_30 = Pair(listOf("add-r", 17L, 3L, 16L), __th_29)
+    val __th_31 = Pair(listOf("ubfm", 17L, 17L, 0L, 8L), __th_30)
+    val __th_32 = Pair(listOf("ldr-rb", 7L, 31L, 17L, 0L), __th_31)
+    val __th_33 = Pair(listOf("eor-r", 7L, 7L, 6L), __th_32)
+    val __th_34 = Pair(listOf("str-rb", 7L, 1L, 16L, 0L), __th_33)
+    val __th_35 = Pair(listOf("add-i", 16L, 16L, 1L), __th_34)
+    val __th_36 = Pair(listOf("cmp-r", 16L, 2L), __th_35)
+    val __th_37 = Pair(listOf("bcond", "lo", ".La_cd_byte"), __th_36)
+    val __th_38 = Pair(listOf("lbl", ".La_cd_done"), __th_37)
+    return Pair(listOf("movz", 0L, 1L, 0L), __th_38)
 }
 
 // Wipe starting words and keystream two vectors at a time with zero in v0.
 private fun xaA64ccWipePairs(acc: Any?, i: Any?): Any? {
     if (i >= 32L) {
-        return Pair(listOf("str-q", 0L, 31L, 512L), acc)
+        return Pair(listOf("str-q", 0L, 31L, 528L), Pair(listOf("str-q", 0L, 31L, 512L), acc))
     } else {
         return xaA64ccWipePairs(Pair(listOf("stp-q-off", 0L, 0L, 31L, i), acc), i + 2L)
     }
@@ -1156,22 +1196,28 @@ private fun xaA64ccIr(lbl: Any?): Any? {
         val __th_4 = Pair(listOf("stp-d-off", 10L, 11L, 31L, 2L), __th_3)
         val __th_5 = Pair(listOf("stp-d-off", 12L, 13L, 31L, 4L), __th_4)
         val __th_6 = Pair(listOf("stp-d-off", 14L, 15L, 31L, 6L), __th_5)
-        val __th_7 = Pair(listOf("sub-i", 31L, 31L, 528L), __th_6)
+        val __th_7 = Pair(listOf("sub-i", 31L, 31L, 544L), __th_6)
         Pair(listOf("mov-rr", 15L, 0L), __th_7)
     }
     val a1 = run {
-        val __th_1 = xaA64ccPolyKey(xaA64ccSetup(a0))
+        val __th_1 = xaA64ccPolyKey(
+            run {
+                val __th_1 = xaA64ccSetup(a0)
+                val __th_2 = Pair(listOf("movz", 4L, 3L, 0L), __th_1)
+                Pair(listOf("b", ".La_cc_batch"), __th_2)
+            }
+        )
         val __th_2 = Pair(listOf("ldr-x", 0L, 15L, 16L), __th_1)
         val __th_3 = Pair(listOf("ldr-x", 2L, 15L, 24L), __th_2)
         val __th_4 = Pair(listOf("ldr-x", 5L, 15L, 64L), __th_3)
         Pair(listOf("movz", 4L, 0L, 0L), __th_4)
     }
     val a2 = xaA64ccPhase(xaA64ccTail(xaA64ccChunks(a1)))
-    val a3 = xaA64ccWipeOutput(xaA64ccTag(xaA64ccPolyBlock(a2)))
+    val a3 = xaA64ccOpenEnd(xaA64ccTag(xaA64ccPolyBlock(a2)))
     val wiped = xaA64ccWipePairs(xaA64aeWipeAllVregs(Pair(listOf("lbl", ".La_cc_exit"), a3)), 0L)
     val a4 = run {
         val __th_1 = wiped
-        val __th_2 = Pair(listOf("add-i", 31L, 31L, 528L), __th_1)
+        val __th_2 = Pair(listOf("add-i", 31L, 31L, 544L), __th_1)
         val __th_3 = Pair(listOf("ldp-d-off", 8L, 9L, 31L, 0L), __th_2)
         val __th_4 = Pair(listOf("ldp-d-off", 10L, 11L, 31L, 2L), __th_3)
         val __th_5 = Pair(listOf("ldp-d-off", 12L, 13L, 31L, 4L), __th_4)
@@ -1182,13 +1228,17 @@ private fun xaA64ccIr(lbl: Any?): Any? {
     val a5 = xaA64aeZeroGprs(listOf(6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L, 14L, 16L, 17L), a4)
     return reverse(
         xaA64ccBatch(
-            run {
-                val __th_1 = a5
-                val __th_2 = Pair(listOf("cmp-i", 0L, 0L), __th_1)
-                val __th_3 = Pair(listOf("add-i", 31L, 31L, 64L), __th_2)
-                val __th_4 = Pair(listOf("str-x", 31L, 28L, 224L), __th_3)
-                Pair(listOf("ret"), __th_4)
-            }
+            xaA64ccBatch(
+                run {
+                    val __th_1 = a5
+                    val __th_2 = Pair(listOf("cmp-i", 0L, 0L), __th_1)
+                    val __th_3 = Pair(listOf("add-i", 31L, 31L, 64L), __th_2)
+                    val __th_4 = Pair(listOf("str-x", 31L, 28L, 224L), __th_3)
+                    Pair(listOf("ret"), __th_4)
+                },
+                ".La_cc"
+            ),
+            ".La_cd"
         )
     )
 }
