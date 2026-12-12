@@ -59,7 +59,7 @@
   (if (fx>= i n)
     (xa-air-list-to-vec (reverse acc))
     (let* ((ins (xa-air-opt-l-clear-batch-inst (vec-ref insts i)))
-           (bval (get batch-map i))
+           (bval (if (null batch-map) nil (get batch-map i)))
            (nins
              (if (null bval)
                ins
@@ -100,19 +100,26 @@
         (t
          (xa-air-opt-l-scan-coalesce insts (fx+ i 1) n leader-idx members total batch-map))))))
 
-;; Annotates coalesced allocation batches within a single basic block.
+;; True when any l.alloc in insts[i..n) carries a prior alloc-batch-total or alloc-batch-member attribute.
+(def xa-air-opt-l-has-batch-attr-p (insts i n)
+  (if (fx>= i n) nil
+    (let ((ins (vec-ref insts i)))
+      (if (and (equal (str (xa-air-inst-op ins)) "l.alloc")
+               (let ((at (xa-air-inst-attrs ins)))
+                 (and (pairp at) (or (xa-air-v-has-attr-p at "alloc-batch-total") (xa-air-v-has-attr-p at "alloc-batch-member")))))
+        t (xa-air-opt-l-has-batch-attr-p insts (fx+ i 1) n)))))
+
+;; Annotates coalesced allocation batches within a single basic block, stripping any stale batch attributes.
 (def xa-air-opt-l-coalesce-blk (blk)
   (let* ((insts (xa-air-blk-insts blk))
-         (n (vec-len insts)))
-    (if (fx< n 2)
+         (n (vec-len insts))
+         (bm (if (fx< n 2) nil (xa-air-opt-l-scan-coalesce insts 0 n -1 nil 0 nil))))
+    (if (and (null bm) (not (xa-air-opt-l-has-batch-attr-p insts 0 n)))
       (cons blk nil)
-      (let ((bm (xa-air-opt-l-scan-coalesce insts 0 n -1 nil 0 nil)))
-        (if (null bm)
-          (cons blk nil)
-          (let ((ninsts (xa-air-opt-l-mark-batch-insts insts 0 n bm nil)))
-            (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
-                    (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))
-                  t)))))))
+      (let ((ninsts (xa-air-opt-l-mark-batch-insts insts 0 n bm nil)))
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
+                (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+              t)))))
 
 ;; Runs allocation-coalescing batch annotation across every block in a block vector.
 (def xa-air-opt-l-coalesce-blks (blocks b nb acc changed)
