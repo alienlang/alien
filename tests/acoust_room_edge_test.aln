@@ -102,10 +102,28 @@
                        ((fx< k 17) (room-reject k j z src mic lim))
                        (t (other-reject k j lim s)))))
       (if pass (campaign (fx+ i 1) z src mic lim s) (error (cat "edge trial unexpectedly succeeded or nonfinite: " (str i)))))))
+;; Quarter-wave stub pole must be rho-invariant (TL = None, s = 0) across densities and not drift from rho*(1/(rho*c)).
+(def- qwave-pole-ok? ((rho f64) (lim room/AcoustLimits)) -> bool
+  (let* ((a (ok (duct/acoust-cylinder 0.37 0.01 0.0))) (st (ok (duct/acoust-stub 0.25 0.01)))
+         (q (ok (duct/acoust-duct-tmm (vec a st a) 1715.0 rho 343.0 lim)))
+         (z0 (f64* rho (f64/ 343.0 0.01))) (tl (ok (duct/acoust-transmission-loss q z0 z0)))
+         (vals (ok (duct/acoust-transfer-values q))))
+    (and (r/none-p tl) (f64= (f64-vec-ref vals 8) 0.0))))
+;; Interior deposit16 must fold u > 0.5 to 1 - u so near-integer delays preserve 1.0 peak to machine precision.
+(def- near-int-rir-ok? ((dx f64) (peak i64) (lim room/AcoustLimits)) -> bool
+  (let* ((rm (ok (room/acoust-room (fvec 300.0 300.0 300.0) (f64-vec-make 6 0.0))))
+         (h (ok (room/acoust-ism-rir rm (fvec 1.0 1.0 1.0) (fvec (f64+ 1.0 dx) 1.0 1.0) 343.0 343.0 400 0 1000.0 lim)))
+         (err (f64- (f64* (f64* 12.566370614359172 dx) (f64-vec-ref h peak)) 1.0)))
+    (f64< (if (f64< err 0.0) (f64- 0.0 err) err) 1e-12)))
+;; Verify exact quarter-wave pole invariance across densities and near-integer interior RIR peak accuracy.
+(def- audit-regressions? ((lim room/AcoustLimits)) -> bool
+  (and (qwave-pole-ok? 1.0 lim) (qwave-pole-ok? 1.2 lim) (qwave-pole-ok? 1.21 lim)
+       (qwave-pole-ok? 1.225 lim) (qwave-pole-ok? 0.9 lim)
+       (near-int-rir-ok? 7.999999999999998 8 lim) (near-int-rir-ok? 99.99999999999999 100 lim)))
 ;; The marker is emitted only after all checks have succeeded under the current heap configuration.
 (def main () -> str
   (let ((lim (room/acoust-default-limits))
         (z (ok (room/acoust-room (fvec 6.0 5.0 4.0) (f64-vec-make 6 0.65))))
         (s (ok (duct/acoust-cylinder 0.1 1.0 0.0))))
-    (if (campaign 0 z (fvec 1.0 1.0 1.0) (fvec 2.0 1.0 1.0) lim s)
+    (if (and (audit-regressions? lim) (campaign 0 z (fvec 1.0 1.0 1.0) (fvec 2.0 1.0 1.0) lim s))
       "ACOUST_EDGE_OK trials=51200 accepted=1600 rejected=49600 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED" "unreachable")))
