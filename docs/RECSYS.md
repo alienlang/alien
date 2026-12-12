@@ -102,15 +102,15 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ## Formal Verification, Adversarial Security & Binary Footprint
 
 - **Lean 4.36.0 Machine-Checked RecSys Proofs (`0 sorry`, `0 axiom`):**
-  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`109` public theorems across Sections 1-6, pure `Init`, `lean -DwarningAsError=true` exit `0`, wired into `Makefile` `verify-ml` and [`tests/ml/m13_lean_ml_proofs_test.aln`](../tests/ml/m13_lean_ml_proofs_test.aln)):
+  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134` public theorems across Sections 1-6, pure `Init`, `lean -DwarningAsError=true` exit `0`, wired into `Makefile` `verify-ml` and [`tests/ml/m13_lean_ml_proofs_test.aln`](../tests/ml/m13_lean_ml_proofs_test.aln)):
     - TBE & Jagged-HSTU CSR offset-table monotonicity, zero-OOB segment bounds, telescoping sum, and serving-pool bucket routing & exact unpadding (`14` theorems).
     - PTX 64-bit byte-span overflow (grid/host bounded) and pointer-disjointness trap guards (`cuda_dcn_tc_dw`, `cuda_mmoe_tower_fused`, `cuda_recsys_cross` 2-bit `accum_dx0` & 4 KB SMEM `colsum_s2` bank-distinct indexing) (`16` theorems).
     - Abstract 4-GPU `AllToAllV` exclusive-prefix partition conservation, disjointness, and unique rank ownership (`12` theorems).
-    - Atomic two-phase hot-reload FSM (`ReloadTxn` / `PoolState` + `ServePool`), inflight worker drain & version convergence, and rollback-safe handle uniqueness (`25` theorems).
-    - Round-to-even (`rt_rne_i32`) `q8_0`/`q4_g32` symmetric quantization and affine unsigned TBE quantization bounds, zero-scale fail-closed safety, and INT4 nibble pack/unpack bijectivity (`21` theorems).
-    - Fisher-Yates epoch shuffle permutation soundness, `seek!` mid-epoch checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`21` theorems).
+    - Pure two-phase hot-reload FSM (`ReloadTxn` / `PoolState`), step-by-step multi-worker commit-barrier dispatch fencing and single-retirement old-handle tracking across ack and worker exclusion (`CommitBarrierState`), inflight worker drain & version convergence, and abstract LRU bucket-pool eviction with explicit retired-victim tracking (`TrackedPoolState`) (`41` theorems).
+    - Ideal exact-arithmetic bounds for round-to-even (`rt_rne_i32`) `q8_0`/`q4_g32` symmetric and affine unsigned TBE quantization, zero-scale fail-closed safety, INT4 nibble pack/unpack bijectivity, plus conditional rounded-arithmetic affine TBE bounds under parameterized rounding budgets and a concrete f32 INT4 slack witness (`25` theorems).
+    - Fisher-Yates epoch shuffle permutation soundness, raw-permutation and live `floor(N/B)` dropped-tail (`emittedEpoch` / `droppedTail`) checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`26` theorems).
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19` compiler-extracted theorems) covering TBE sharding adjacency, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile invariants.
-  - Across all five `bench/verify/ml/*.lean` files (`391` hand-modeled ML Lean proofs), Alien-ML carries **`600` Lean 4 `0 sorry` theorems** (`209` extracted + `391` hand-modeled).
+  - Across all five `bench/verify/ml/*.lean` files (`416` hand-modeled ML Lean proofs), Alien-ML carries **`625` Lean 4 `0 sorry` theorems** (`209` extracted + `416` hand-modeled).
 - **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/m32_recsys_security_fuzz_test.aln`](../tests/ml/m32_recsys_security_fuzz_test.aln), `118` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
 - **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/m32_recsys_binary_size_test.aln`](../tests/ml/m32_recsys_binary_size_test.aln)):**
