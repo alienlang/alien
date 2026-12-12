@@ -2945,6 +2945,69 @@ def xav_a64_isr_x9_pos_cases() -> list[Any]:
                     ]
                 ]
             ]
+        ],
+        [
+            "a64-pos-isr-arg-save-loop",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-alien-s",
+                None,
+                None,
+                [
+                    [
+                        "isr_loop_p",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "isr_loop_p"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stp-off"), 19, 20, 29, -2],
+                            [sym("mov-rr"), 19, 0],
+                            [sym("movz"), 20, 0, 0],
+                            [sym("lbl"), 1],
+                            [sym("cmp-r"), 20, 19],
+                            [sym("bcond"), "ge", 2],
+                            [sym("mov-rr"), 0, 20],
+                            [sym("movz"), 1, 1, 0],
+                            [sym("bl"), "isr_hlp_p"],
+                            [sym("add-i"), 20, 20, 1],
+                            [sym("b"), 1],
+                            [sym("lbl"), 2],
+                            [sym("mov-rr"), 0, 20],
+                            [sym("ldp-off"), 19, 20, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_p",
+                        0,
+                        48,
+                        True,
+                        [
+                            [sym("lbl"), "isr_hlp_p"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 48],
+                            [sym("stp-off"), 3, 2, 29, -2],
+                            [sym("stp-off"), 5, 4, 29, -4],
+                            [sym("stp-off"), 7, 6, 29, -6],
+                            [sym("add-r"), 0, 0, 1],
+                            [sym("ldp-off"), 3, 2, 29, -2],
+                            [sym("ldp-off"), 5, 4, 29, -4],
+                            [sym("ldp-off"), 7, 6, 29, -6],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ]
 
@@ -2999,6 +3062,128 @@ def xav_a64_isr_x9_neg_cases() -> list[Any]:
                 ]
             ],
             "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-arg-mid-reload",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-alien-s",
+                None,
+                None,
+                [
+                    [
+                        "isr_loop_n1",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "isr_loop_n1"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stp-off"), 19, 20, 29, -2],
+                            [sym("mov-rr"), 19, 0],
+                            [sym("movz"), 20, 0, 0],
+                            [sym("lbl"), 1],
+                            [sym("cmp-r"), 20, 19],
+                            [sym("bcond"), "ge", 2],
+                            [sym("mov-rr"), 0, 20],
+                            [sym("movz"), 1, 1, 0],
+                            [sym("bl"), "isr_hlp_n1"],
+                            [sym("add-i"), 20, 20, 1],
+                            [sym("b"), 1],
+                            [sym("lbl"), 2],
+                            [sym("mov-rr"), 0, 20],
+                            [sym("ldp-off"), 19, 20, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_n1",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "isr_hlp_n1"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stp-off"), 3, 2, 29, -2],
+                            [sym("ldur-x"), 0, 29, -16],
+                            [sym("ldp-off"), 3, 2, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x3 to isr_hlp_n1"
+        ],
+        [
+            "a64-neg-isr-arg-mv-store",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-alien-s",
+                None,
+                None,
+                [
+                    [
+                        "isr_loop_n2",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "isr_loop_n2"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stp-off"), 19, 20, 29, -2],
+                            [sym("mov-rr"), 19, 0],
+                            [sym("movz"), 20, 0, 0],
+                            [sym("lbl"), 1],
+                            [sym("cmp-r"), 20, 19],
+                            [sym("bcond"), "ge", 2],
+                            [sym("mov-rr"), 0, 20],
+                            [sym("movz"), 1, 1, 0],
+                            [sym("bl"), "isr_hlp_n2"],
+                            [sym("add-i"), 20, 20, 1],
+                            [sym("b"), 1],
+                            [sym("lbl"), 2],
+                            [sym("mov-rr"), 0, 20],
+                            [sym("ldp-off"), 19, 20, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_n2",
+                        0,
+                        32,
+                        True,
+                        [
+                            [sym("lbl"), "isr_hlp_n2"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 32],
+                            [sym("stp-off"), 3, 2, 29, -2],
+                            [sym("movz"), 16, 4, 0],
+                            [sym("stur-x"), 16, 28, 216],
+                            [sym("add-r"), 0, 0, 1],
+                            [sym("ldp-off"), 3, 2, 29, -2],
+                            [sym("mov-rr"), 31, 29],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x2 to isr_hlp_n2"
         ],
         [
             "a64-neg-isr-x9-sp-ldpoff",

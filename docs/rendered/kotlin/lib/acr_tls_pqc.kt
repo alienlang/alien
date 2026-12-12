@@ -213,7 +213,7 @@ object AcrTlsPqc {
     // Verify a pure ML-DSA signature (empty context) of kind over msg with public key pk (strict FIPS 204 lengths).
     fun tlsMldsaVerify(kind: String, pk: String, msg: String, sig: String): Boolean {
         val lvl = tlsMldsaLevel(kind)
-        return (lvl > 0L && Mldsa.mldsaVerify(lvl, pk, msg, "", sig) != null)
+        return (lvl > 0L && (Mldsa.mldsaVerify(lvl, pk, msg, "", sig)) != null)
     }
 
     // Value of one ASCII hex digit.

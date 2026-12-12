@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 261 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3338,19 +3338,43 @@ func xaAirPtwPruneCallees(ks any, cands any, roFns any, extTc any, chg any) any 
 }
 
 // True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
+// For multi-param twins (`multi-p`), requires every writable arg to carry a non-nil, pairwise-distinct object provenance
+// root (so `v` and `v2 = l.copy v`, or unknown-origin call returns, cannot bypass disjointness on twin-to-twin calls).
 // local
-func xaAirPtwCallArgsOkP(plist any, cargs any, st any, sk any) any {
+func xaAirPtwCallArgsOkLoop(plist any, cargs any, st any, sk any, multiP any, seen any) any {
 	if (plist == nil) {
 		return true
 	} else {
 		ca := nth(alHead(alHead(plist)), cargs)
 		cv := func() any { if (ca == nil) { return nil }; return xaAirPwfVar(ca) }()
-		if ((!(cv == nil)) && alEq(alGet(st, cv), sk)) {
-			return xaAirPtwCallArgsOkP(alTail(plist), cargs, st, sk)
+		ve := func() any { if (cv == nil) { return nil }; return alGet(st, cv) }()
+		vr := xaAirPtwVroot(ve)
+		if ((!(cv == nil)) &&
+			alEq(xaAirPtwVk(ve), sk) &&
+			((!alTruthy(multiP)) || ((!(vr == nil)) && (!(alHas(seen, vr)))))) {
+			return xaAirPtwCallArgsOkLoop(
+				alTail(plist),
+				cargs,
+				st,
+				sk,
+				multiP,
+				func() any { if alTruthy(multiP) { return alPut(seen, vr, true) }; return seen }(),
+			)
 		} else {
 			return nil
 		}
 	}
+}
+
+func xaAirPtwCallArgsOkP(plist any, cargs any, st any, sk any) any {
+	return xaAirPtwCallArgsOkLoop(
+		plist,
+		cargs,
+		st,
+		sk,
+		(pairp(plist) && pairp(alTail(plist))),
+		map[any]any{},
+	)
 }
 
 // local
@@ -3389,7 +3413,7 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, roFns any, re
 						} else if (rk == nil) {
 							return xaAirPwfKill(st, dst)
 						} else {
-							return alPut(st, dst, rk)
+							return alPut(st, dst, alCons(rk, nil))
 						}
 					}()
 					return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
@@ -3410,11 +3434,12 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, roFns any, re
 		} else if (alEqual(op, "call.rt") && alTruthy(xaAirPtwFbipRtP(xaAirVCalleeName(args)))) {
 			fk := xaAirPwfRtKind(xaAirVCalleeName(args))
 			v := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirPwfVar(nth(1, args)) }; return nil }()
-			ok := ((!(v == nil)) && alEq(alGet(st, v), fk))
+			ve := func() any { if (v == nil) { return nil }; return alGet(st, v) }()
+			ok := ((!(v == nil)) && alEq(xaAirPtwVk(ve), fk))
 			if (!alTruthy(ok)) {
 				return alCons(nil, st)
 			} else {
-				st1 := func() any { if (dst == nil) { return st }; return alPut(st, dst, fk) }()
+				st1 := func() any { if (dst == nil) { return st }; return alPut(st, dst, ve) }()
 				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
 			}
 		} else {
@@ -3446,12 +3471,12 @@ func xaAirPtwMeetTwo(ks any, m1 any, m2 any, acc any) any {
 		return acc
 	} else {
 		k := alHead(ks)
-		v1 := alGet(m1, k)
+		mv := xaAirPtwMeetVal(alGet(m1, k), alGet(m2, k))
 		return xaAirPtwMeetTwo(
 			alTail(ks),
 			m1,
 			m2,
-			func() any { if alEq(v1, alGet(m2, k)) { return alPut(acc, k, v1) }; return acc }(),
+			func() any { if (mv == nil) { return acc }; return alPut(acc, k, mv) }(),
 		)
 	}
 }
@@ -3488,19 +3513,8 @@ func xaAirPtwJoinPargs(params any, eargs any, pst any, pacc any, firstP any, idx
 		pn := xaAirVParamName(alHead(params))
 		av := xaAirPwfVar(alHead(eargs))
 		ak := func() any { if (av == nil) { return nil }; return alGet(pst, av) }()
-		np := func() any {
-			if alTruthy(firstP) {
-				if (ak == nil) {
-					return pacc
-				} else {
-					return alPut(pacc, pn, ak)
-				}
-			} else if alEq(alGet(pacc, pn), ak) {
-				return pacc
-			} else {
-				return xaAirPwfKill(pacc, pn)
-			}
-		}()
+		mv := func() any { if alTruthy(firstP) { return ak }; return xaAirPtwMeetVal(alGet(pacc, pn), ak) }()
+		np := func() any { if (mv == nil) { return xaAirPwfKill(pacc, pn) }; return alPut(pacc, pn, mv) }()
 		return xaAirPtwJoinPargs(alTail(params), alTail(eargs), pst, np, firstP, alWrap((idx + 1)))
 	}
 }
@@ -3600,7 +3614,7 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, roFn
 					)
 				} else if alEqual(top, "ret") {
 					rv := func() any { if (pairp(targs) && (alTail(targs) == nil)) { return xaAirPwfVar(alHead(targs)) }; return nil }()
-					rk := func() any { if (rv == nil) { return nil }; return alGet(st1, rv) }()
+					rk := func() any { if (rv == nil) { return nil }; return xaAirPtwVk(alGet(st1, rv)) }()
 					nrk := func() any {
 						if (!alTruthy(retSeen)) {
 							return rk
@@ -3654,7 +3668,7 @@ func xaAirPtwSitesOkP(sites any, exits any) any {
 	} else {
 		s := alHead(sites)
 		st := alGet(exits, nth(0, s))
-		if ((!(st == nil)) && alEq(alGet(st, nth(4, s)), nth(5, s))) {
+		if ((!(st == nil)) && alEq(xaAirPtwVk(alGet(st, nth(4, s))), nth(5, s))) {
 			return xaAirPtwSitesOkP(alTail(sites), exits)
 		} else {
 			return nil
@@ -3917,7 +3931,7 @@ func xaAirPtwExpandColdFbip(blk any, b any, sk any, bSt any, uses any) any {
 		if (!((alTruthy(isI32) || alTruthy(isU8)) &&
 			(!(vnm == nil)) &&
 			(!(bSt == nil)) &&
-			alEq(alGet(bSt, vnm), sk) &&
+			alEq(xaAirPtwVk(alGet(bSt, vnm)), sk) &&
 			(xaAirPtwUseCnt(uses, dst) == xaAirPtwCountVarOps(jops, dst, 0)))) {
 			return nil
 		} else {
@@ -4349,7 +4363,7 @@ func xaAirPtwExpandColdFbox(blk any, b any, sk any, bSt any, uses any) any {
 		(!(alEq(nth(0, m), sk))) ||
 		(vnm == nil) ||
 		(bSt == nil) ||
-		(!(alEq(alGet(bSt, vnm), sk))) ||
+		(!(alEq(xaAirPtwVk(alGet(bSt, vnm)), sk))) ||
 		(!(xaAirPtwUseCnt(uses, nth(7, m)) == 2)) ||
 		(!(xaAirPtwUseCnt(uses, nth(8, m)) == 1)) ||
 		(!(xaAirPtwUseCnt(uses, nth(4, m)) == xaAirPtwCountVarOps(nth(6, m), nth(4, m), 0)))) {
@@ -4784,7 +4798,7 @@ func xaAirPtwExpandColdU8w(blk any, b any, sk any, bSt any, uses any) any {
 		if (!((w > 0) &&
 			(!(vnm == nil)) &&
 			(!(bSt == nil)) &&
-			alEq(alGet(bSt, vnm), alSym("u8")) &&
+			alEq(xaAirPtwVk(alGet(bSt, vnm)), alSym("u8")) &&
 			(xaAirPtwUseCnt(uses, dst) == xaAirPtwCountVarOps(jops, dst, 0)))) {
 			return nil
 		} else {
@@ -5212,7 +5226,7 @@ func xaAirPtwB0KindOkP(rec any, pname any, exits any) any {
 			true,
 			alVecRef(rec, 9),
 		))
-		return alEq(alGet(pm, pname), sk)
+		return alEq(xaAirPtwVk(alGet(pm, pname)), sk)
 	}
 }
 

@@ -3783,14 +3783,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto ta = al_if(al_has(tmap, sk), [&]() { return al_get(tmap, sk); }, [&]() { return nullptr; });
       const auto tag = (al_equal(op, int64_t{92}) ? "(i2f " : "(f32tof64 ");
       return al_put(tmap, dk, al_if(al_is_str(ta), [&]() { return al_cat(tag, ta, ")"); }, [&]() { return al_cat("inst:", al_str(idx)); }));
-    } else if (al_equal(op, int64_t{79}) &&
+    } else if ((al_equal(op, int64_t{79}) || al_equal(op, int64_t{259})) &&
       (xav_list_len(ins) >= int64_t{3}) &&
       al_truthy(fixnump(al_nth(int64_t{1}, ins))) &&
       al_truthy(fixnump(al_nth(int64_t{2}, ins)))) {
       const auto sk = al_cat("g:", al_str(al_nth(int64_t{2}, ins)));
       const auto dk = al_cat("f:", al_str(al_nth(int64_t{1}, ins)));
       return al_put(tmap, dk, al_if(al_has(tmap, sk), [&]() { return al_get(tmap, sk); }, [&]() { return al_cat("inst:", al_str(idx)); }));
-    } else if (al_equal(op, int64_t{80}) &&
+    } else if ((al_equal(op, int64_t{80}) || al_equal(op, int64_t{260})) &&
       (xav_list_len(ins) >= int64_t{3}) &&
       al_truthy(fixnump(al_nth(int64_t{1}, ins))) &&
       al_truthy(fixnump(al_nth(int64_t{2}, ins)))) {

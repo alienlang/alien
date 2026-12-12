@@ -782,7 +782,7 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             xa_be_a64_peep_post_loop_ex(cons(vec![head(ins1), 31, nth(2, ins1), nth(3, ins1)], tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if ((al_eq(op, sym("orr-bm")) || al_eq(op, sym("movn"))) &&
             (!flag_m.is_none()) &&
-            (!(xa_be_a64_peep_fold_swidth_range(ins, rest, flag_m, x16_ok_p, None)).is_none())) {
+            (!((xa_be_a64_peep_fold_swidth_range(ins, rest, flag_m, x16_ok_p, None)).is_none()))) {
             xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_fold_swidth_range(ins, rest, flag_m, x16_ok_p, None), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if (al_eq(op, sym("b")) && al_truthy(&(xa_be_a64_peep_leading_lbl_p(rest, head(tail(ins)))))) {
             xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
@@ -824,7 +824,7 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
                 xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if (al_eq(head(ins1), sym("b")) &&
                 al_truthy(&(xa_be_a64_peep_leading_lbl_p(tail(rest), tgt))) &&
-                (!(xa_be_a64_peep_invert_br(ins, head(tail(ins1)))).is_none())) {
+                (!((xa_be_a64_peep_invert_br(ins, head(tail(ins1)))).is_none()))) {
                 let inv = xa_be_a64_peep_invert_br(ins, head(tail(ins1)));
                 xa_be_a64_peep_post_loop_ex(cons(inv, tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else {
@@ -906,22 +906,23 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             }
         } else if (al_eq(op, sym("and-bm")) &&
             (!flag_m.is_none()) &&
-            (!(xa_be_a64_peep_fold_and_bit(ins, ins1, tail(rest), flag_m, x16_ok_p)).is_none())) {
+            (!((xa_be_a64_peep_fold_and_bit(ins, ins1, tail(rest), flag_m, x16_ok_p)).is_none()))) {
             xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_fold_and_bit(ins, ins1, tail(rest), flag_m, x16_ok_p), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if ((!flag_m.is_none()) &&
             (!xa_be_a64_peep_to_alus(op).is_none()) &&
-            (!(xa_be_a64_peep_fold_alus(ins, ins1, tail(rest), flag_m)).is_none())) {
+            (!((xa_be_a64_peep_fold_alus(ins, ins1, tail(rest), flag_m)).is_none()))) {
             xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_fold_alus(ins, ins1, tail(rest), flag_m), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
-        } else if (al_eq(op, sym("mul")) && (!(xa_be_a64_peep_fold_mul_add_ex(ins, ins1, tail(rest))).is_none())) {
+        } else if (al_eq(op, sym("mul")) &&
+            (!((xa_be_a64_peep_fold_mul_add_ex(ins, ins1, tail(rest))).is_none()))) {
             xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_fold_mul_add_ex(ins, ins1, tail(rest)), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if ((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
-            (!(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest))).is_none())) {
+            (!((xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest))).is_none()))) {
             xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest)), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
-        } else if (!(xa_be_a64_peep_unscale_narrow(ins, rest)).is_none()) {
+        } else if (!((xa_be_a64_peep_unscale_narrow(ins, rest)).is_none())) {
             xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_unscale_narrow(ins, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if ((!(al_eq(op, sym("movk")))) &&
             al_truthy(&(xa_be_a64_peep_single_gpr_def_p(op))) &&
-            (!(xa_be_a64_peep_try_retarget(ins, rest)).is_none())) {
+            (!((xa_be_a64_peep_try_retarget(ins, rest)).is_none()))) {
             xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_try_retarget(ins, rest), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else {
             xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, xa_be_a64_peep_post_cp_step(ins, copy_m), cons(ins, acc), chg)
@@ -998,7 +999,7 @@ pub fn xa_be_a64_peep_has_mov_st_p(xs: Val) -> Val {
             (al_eq(head(ins1), sym("str-x")) || al_eq(head(ins1), sym("stur-x")))) {
             true
         } else if (al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) {
-            (!(xa_be_a64_peep_st_ld_rep(ins, ins1)).is_none())
+            (!((xa_be_a64_peep_st_ld_rep(ins, ins1)).is_none()))
         } else if al_eq(op, sym("mul")) {
             (al_eq(head(ins1), sym("add-r")) || al_eq(head(ins1), sym("sub-r")))
         } else if (al_eq(op, sym("csel")) && (nth(2, ins) == nth(3, ins))) {
@@ -1010,7 +1011,7 @@ pub fn xa_be_a64_peep_has_mov_st_p(xs: Val) -> Val {
             (nth(2, ins) == nth(3, ins))) {
             true
         } else if (al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) {
-            (!(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(tail(xs)))).is_none())
+            (!((xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(tail(xs)))).is_none()))
         } else {
             (if al_eq(head(ins1), sym("mov-rr")) { xa_be_a64_peep_single_gpr_def_p(op) } else { None })
         }
@@ -3835,7 +3836,7 @@ pub fn xa_be_a64_ev_twins_loop(v: Val, mv: Val, j: Val, pp: Val, re: Val, n: Val
     if (j >= mv.len()) {
         reverse(acc)
     } else if ((j >= pp) ||
-        (!(al_at(mv, j)).is_none()) ||
+        (!((al_at(mv, j)).is_none())) ||
         al_truthy(&(member(head(al_at(v, j)), vec![sym("lbl"), sym("mov-rr"), sym("fmov-dd")]))) ||
         al_truthy(&(xa_be_a64_ev_br_p(al_at(v, j))))) {
         xa_be_a64_ev_twins_loop(v, mv, al_wrap((j + 1)), pp, re, n, c, cons(al_at(mv, j), acc))
@@ -4277,7 +4278,7 @@ pub fn xa_be_a64_ev_sel_runs(runs: Val, cold_p: Val, acc: Val) -> Val {
         let o = head(head(runs));
         xa_be_a64_ev_sel_runs(tail(runs), cold_p, if (vecp(o) &&
                 (!al_truthy(&(xa_be_a64_ev_dup_p(o)))) &&
-                al_eq((!(al_at(o, 2)).is_none()), cold_p) &&
+                al_eq((!((al_at(o, 2)).is_none())), cold_p) &&
                 (al_truthy(&(cold_p)) || (al_at(o, 0) >= 0))) {
             cons(head(runs), acc)
         } else {
@@ -4428,7 +4429,7 @@ pub fn xa_be_a64_ev_ra_reg(bind: Val, nm: Val) -> Val {
 /// user, such as a compare feeding a branch, has none and gets no def anchor).
 pub fn xa_be_a64_ev_loc_p(bind: Val, nm: Val) -> Val {
     let vid = xa_air_ra_vmap_get(al_at(bind, 7), nm);
-    ((!vid.is_none()) && (!(xa_be_a64_ra_loc(al_at(bind, 8), vid)).is_none()))
+    ((!vid.is_none()) && (!((xa_be_a64_ra_loc(al_at(bind, 8), vid)).is_none())))
 }
 
 /// Def anchor index of result 0 (RA register `loc`) of the hot run `h` among the hot runs `hs`: the last write of `loc`
@@ -4652,7 +4653,7 @@ pub fn xa_be_a64_ev_next_run(hs: Val, bid: Val, s: Val) -> Val {
 /// True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
 pub fn xa_be_a64_ev_writes_p(ins: Val, loc: Val) -> Val {
     let ds = xa_be_a64_ev_dst_regs(ins);
-    (pairp(ds) && ((loc == "") || (!(member(loc, ds)).is_none())))
+    (pairp(ds) && ((loc == "") || (!((member(loc, ds)).is_none()))))
 }
 
 /// Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single

@@ -1703,7 +1703,7 @@ func xaeTraitChkCtrCapture(_ cs: Any?, _ tps: Any?, _ ips: Any?, _ mlow: String,
     if (hit == nil && vhit == nil) {
         return true
     } else {
-        return xaeRaise("Impl error: a contract of method " + mlow + " of trait " + tname + " carried onto its impl for " + ty + (hit == nil ? " references " : " calls ") + (hit == nil ? vhit : hit) + ", which an impl parameter of the same name shadows there; rename that parameter")
+        return xaeRaise("Impl error: a contract of method " + mlow + " of trait " + tname + " carried onto its impl for " + ty + ((hit == nil ? " references " : " calls ")) + ((hit == nil ? vhit : hit)) + ", which an impl parameter of the same name shadows there; rename that parameter")
     }
 }
 
@@ -2204,7 +2204,7 @@ private func xaeT15ChkPendingSupers(_ smaps: Any?, _ tname: String, _ targets: A
         if xaeT15EntailTupleP(slow, req, tpset, cns, smap, 0) {
             return xaeT15ChkPendingSupers(smaps.1, tname, targets, tpset, cns, smap)
         } else {
-            return xaeRaise("Impl error: " + (req.1 == nil ? "type " + xaeFormatSexp(req.0) : "types " + xaeFormatSexp(req)) + " must implement supertrait " + slow + " required by " + tname)
+            return xaeRaise("Impl error: " + ((req.1 == nil ? "type " + xaeFormatSexp(req.0) : "types " + xaeFormatSexp(req))) + " must implement supertrait " + slow + " required by " + tname)
         }
     }
 }
@@ -2300,9 +2300,9 @@ func xaeEvalImpl(_ args: Any?, _ genv: Any?) -> Any? {
         return nil
     }()) != nil {
         return nil
-    } else if xaeT18bImplNeedsP(args, xaeGenvStructs(genv)) != nil {
+    } else if (xaeT18bImplNeedsP(args, xaeGenvStructs(genv))) != nil {
         return xaeT18bEvalImpl(args, genv)
-    } else if xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv)) != nil {
+    } else if (xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv))) != nil {
         return xaeT15EvalImpl(args, genv)
     } else if (xaeImplParFormP(args) && !(xaeImplPlainHdrP(args.0, xaeGenvStructs(genv)))) {
         return xaeEvalImplPar(args, genv)
@@ -3310,7 +3310,7 @@ func xaeXatChkCons(_ cns: Any?, _ ps: Any?, _ args: Any?, _ hn: String, _ smap: 
 /// type parameters), or "" when the type is generic, container-shaped, unknown, or not well formed. The prescan and
 /// the audits read unvalidated annotations, so a malformed one (dotted, bad arity) is left to the def's own check.
 func xaeXatDeclTyname(_ texpr: Any?, _ tpset: Any?, _ smap: Any?) -> String {
-    if (texpr == nil || !(xaeTypeExprP(texpr, smap, tpset) != nil)) {
+    if (texpr == nil || !((xaeTypeExprP(texpr, smap, tpset)) != nil)) {
         return ""
     } else {
         let typ = xaeExpandType(texpr, smap, tpset, [:], [:])

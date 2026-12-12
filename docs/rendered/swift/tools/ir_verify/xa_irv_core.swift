@@ -463,7 +463,7 @@ func xavStrStartsWithP(_ s: String, _ pfx: String) -> Bool {
 /// Match a literal suffix, rejecting shorter strings before computing the offset.
 func xavStrEndsWithP(_ s: String, _ sfx: String) -> Bool {
     let start = Int64(s.count) - Int64(sfx.count)
-    return (start >= 0 && stringEqAt(s, start, sfx) != nil)
+    return (start >= 0 && (stringEqAt(s, start, sfx)) != nil)
 }
 
 /// Return true if haystack contains the literal substring.
@@ -571,7 +571,7 @@ func xavFileExistsP(_ path: String) -> Bool {
 // !caps: !fs-ro
 func xavExecutableP(_ path: String) -> Bool {
     let st = sysStat(path)
-    return (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0))
+    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
 }
 
 /// Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
@@ -1218,7 +1218,7 @@ func xavValidCcP(_ cc: Any?) -> Bool {
 /// NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!).
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) rejection of non-trap symbols.
 func xavTrapLabelP(_ lbl: Any?) -> Bool {
-    if !(stringp(lbl) && Int64(lbl.count) >= 6 && stringEqAt(lbl, 0, "rt_") != nil) {
+    if !(stringp(lbl) && Int64(lbl.count) >= 6 && (stringEqAt(lbl, 0, "rt_")) != nil) {
         return nil
     } else {
         switch lbl[3] {
@@ -1244,7 +1244,7 @@ func xavTrapLabelP(_ lbl: Any?) -> Bool {
         case 112:
             return lbl == "rt_prim_oob"
         case 115:
-            return (stringEqAt(lbl, 0, "rt_sb_unwind") != nil ||
+            return ((stringEqAt(lbl, 0, "rt_sb_unwind")) != nil ||
                 lbl == "rt_sandbox_fuel_err" ||
                 lbl == "rt_sandbox_mem_err" ||
                 lbl == "rt_sandbox_stack_err" ||
@@ -1269,7 +1269,7 @@ func xavTrapLabelP(_ lbl: Any?) -> Bool {
 
 /// O(1) byte-dispatched check for variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
 func xavRtVariadicNameP(_ lbl: String) -> Bool {
-    if !(Int64(lbl.count) >= 8 && stringEqAt(lbl, 0, "rt_b_") != nil) {
+    if !(Int64(lbl.count) >= 8 && (stringEqAt(lbl, 0, "rt_b_")) != nil) {
         return nil
     } else {
         switch lbl[5] {
@@ -1355,7 +1355,7 @@ func xavRtI64UnboxP(_ tgt: Any?) -> Any? {
         tgt == "rt_ffi_set_last_err" ||
         tgt == "rt_ffi_clear_last_err" ||
         tgt == "rt_ffi_set_last_err_val" ||
-        (stringp(tgt) && stringEqAt(tgt, 0, "rt_ffi_val_to_") != nil) ||
+        (stringp(tgt) && (stringEqAt(tgt, 0, "rt_ffi_val_to_")) != nil) ||
         xavAmirVecScratchSize(tgt) > 0)
 }
 
@@ -2173,7 +2173,7 @@ func xavCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ localL
                     let k = xavLblKey(tgt)
                     if ((localLbls.index(forKey: k) != nil) ||
                         (fnEntries.index(forKey: k) != nil) ||
-                        (stringp(tgt) && stringEqAt(tgt, 0, "rt_") != nil)) {
+                        (stringp(tgt) && (stringEqAt(tgt, 0, "rt_")) != nil)) {
                         return nil
                     } else {
                         return fnName + "@" + String(idx) + ": jmp target neither local nor valid fn entry/rt_*: " + String(tgt)
@@ -2185,7 +2185,7 @@ func xavCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ localL
                 } else {
                     let tgt = xavI1(ins)
                     let k = xavLblKey(tgt)
-                    if ((fnEntries.index(forKey: k) != nil) || (stringp(tgt) && stringEqAt(tgt, 0, "rt_") != nil)) {
+                    if ((fnEntries.index(forKey: k) != nil) || (stringp(tgt) && (stringEqAt(tgt, 0, "rt_")) != nil)) {
                         return nil
                     } else {
                         return fnName + "@" + String(idx) + ": call target not a valid fn entry or rt_* helper: " + String(tgt)
@@ -2405,7 +2405,7 @@ private func xavInstNeedsUbndP(_ ins: [Any], _ op: Int64) -> Bool {
 /// GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 private func xavInstNeedsPtr60P(_ ins: [Any], _ op: Int64) -> Bool {
     switch op {
-    case 10, 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
+    case 10, 17, 26, 72, 73, 74, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171, 259:
         return true
     case 31:
         return (pairp(ins.1) &&
@@ -2487,7 +2487,7 @@ func xavIndexFnLoop(_ insts: [Any], _ idx: Int64, _ curStart: Int64, _ nb: Int64
         let er1 = ({
             if (lrip != nil &&
                 stringFind(xavI2(ins), "xfn", 0) >= 0 &&
-                (xavAmirUserNsP(xavI2(ins), "xfn_") != nil || xavAmirUserNsP(xavI2(ins), "xfn:") != nil)) {
+                ((xavAmirUserNsP(xavI2(ins), "xfn_")) != nil || (xavAmirUserNsP(xavI2(ins), "xfn:")) != nil)) {
                 return (xavI2(ins), erefs)
             } else {
                 return erefs

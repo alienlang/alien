@@ -1898,7 +1898,7 @@ pub fn xa_be_x64_lower_call_op(ins: Val, ctx: Val, st: Val, opstr: Val, args: Va
         let flbl = xa_be_x64_fn_lbl(cname, ctx[0]);
         let exact_p = (
             (xa_list_len(rdsts) > 1) &&
-            (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none())
+            (!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none()))
         );
         let st0 = if ((xa_list_len(rdsts) > 1) && (!al_truthy(&(exact_p)))) {
             xa_be_x64_emit(vec![150, 224, 0], st)

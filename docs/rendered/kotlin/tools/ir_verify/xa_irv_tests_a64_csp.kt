@@ -18,7 +18,7 @@ private fun xavA64CspTCalls(v: List<Any?>, i: Long, acc: List<Any?>): List<Any?>
         i >= v.size -> {
             return reverse(acc)
         }
-        member(v[i.toInt()].first, listOf("bl", "blr")) != null -> {
+        (member(v[i.toInt()].first, listOf("bl", "blr"))) != null -> {
             val o = xavA64CspOrigin(v, i, v.size)
             return xavA64CspTCalls(v, i + 1L, Pair(listOf(i, parseLisp(o.first).first, o.second), acc))
         }
@@ -330,7 +330,89 @@ private fun xavA64CspPosCases(): List<Any?> {
             )
         ),
         listOf("a64-csp-pos-lit-i64", null, xavA64CspLitI64Dump("xfn_liti64_ok", 40L, true)),
-        listOf("a64-r14-pos-air-phi-fixret", null, xavA64R14PhiDump("xfn_phip", "ok"))
+        listOf("a64-r14-pos-air-phi-fixret", null, xavA64R14PhiDump("xfn_phip", "ok")),
+        listOf(
+            "a64-r14-pos-ubfiz-shift3",
+            null,
+            xavA64CspTDump(
+                "xfn_r525p1",
+                6L,
+                listOf(
+                    listOf("lbl", "xfn_r525p1"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 64L),
+                    listOf("movz", 16L, 6L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stp-off", 16L, 16L, 29L, -4L),
+                    listOf("stp-off", 16L, 16L, 29L, -6L),
+                    listOf("stur-x", 16L, 29L, -56L),
+                    listOf("movz", 1L, 5L, 0L),
+                    listOf("ubfm", 1L, 1L, 61L, 0L),
+                    listOf("stur-x", 1L, 29L, -56L),
+                    listOf("bl", "rt_fbip_i64_vec_ecc"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
+        ),
+        listOf(
+            "a64-r14-pos-sbfm-keeps-gpr-tag",
+            null,
+            xavA64CspTDump(
+                "xfn_r525p2",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r525p2"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("and-bm", 10L, 2L, 0L, 2L),
+                    listOf("sbfm", 11L, 3L, 3L, 63L),
+                    listOf("cbnz", 10L, ".Lskip"),
+                    listOf("add-i", 19L, 2L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
+        ),
+        listOf(
+            "a64-r14-pos-popcnt-fixret",
+            null,
+            xavA64CspTDump(
+                "xfn_r525p3",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r525p3"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("bl", "rt_b_i64_popcnt"),
+                    listOf("add-r", 19L, 0L, 0L),
+                    listOf("movz", 1L, 7L, 0L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
+        )
     )
 }
 
@@ -2653,6 +2735,117 @@ private fun xavA64NegGcR14CasesB(): List<Any?> {
             null,
             xavA64R14PhiDump("xfn_phin4", "switch"),
             "R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        listOf(
+            "a64-r14-neg-r1-ubfiz-shift2-raw",
+            null,
+            xavA64R14V1(
+                "xfn_r525n1",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r525n1"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("movz", 8L, 1L, 0L),
+                    listOf("ubfm", 8L, 8L, 62L, 0L),
+                    listOf("stur-x", 8L, 29L, -24L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        listOf(
+            "a64-r14-neg-r1-ubfx-61-61-raw",
+            null,
+            xavA64R14V1(
+                "xfn_r525n2",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r525n2"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("movz", 8L, 1L, 0L),
+                    listOf("ubfm", 8L, 8L, 61L, 61L),
+                    listOf("stur-x", 8L, 29L, -24L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        listOf(
+            "a64-r14-neg-r1-sbfm-clobbers-tag",
+            null,
+            xavA64R14V1(
+                "xfn_r525n3",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r525n3"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("and-bm", 10L, 2L, 0L, 2L),
+                    listOf("sbfm", 10L, 3L, 3L, 63L),
+                    listOf("cbnz", 10L, ".Lskip"),
+                    listOf("add-i", 19L, 2L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lskip"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ),
+        listOf(
+            "a64-r14-neg-r1-csel-unverified-mv",
+            null,
+            xavA64R14V1(
+                "xfn_r525n4",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r525n4"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("movz", 5L, 8L, 0L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("csel", 5L, 5L, 16L, "gt"),
+                    listOf("add-i", 19L, 5L, 8L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
         )
     )
 }
@@ -2975,7 +3168,7 @@ private fun xavA64CspSiteMuts(form: List<Any?>, pick: List<Any?>): List<Any?> {
         k + 1L,
         1L,
         { x: List<Any?> ->
-            (member(x.first, listOf("ldur-x", "ldr-x")) != null && x.second == listOf(r, 29L, off))
+            ((member(x.first, listOf("ldur-x", "ldr-x"))) != null && x.second == listOf(r, 29L, off))
         }
     )
     val sc = if (ri < 0L) -1L else xavA64CspFind(v, ri + 1L, 1L, { x: List<Any?> -> x.second == listOf(16L, 29L, off) })
@@ -3246,7 +3439,8 @@ private fun xavA64CspCaptureMut(form: List<Any?>, pick: List<Any?>): List<Any?> 
                 k + 1L,
                 1L,
                 { x: List<Any?> ->
-                    (member(x.first, listOf("ldur-x", "ldr-x")) != null && x.second == listOf(0L, 29L, nth(2L, x0)))
+                    ((member(x.first, listOf("ldur-x", "ldr-x"))) != null &&
+                        x.second == listOf(0L, 29L, nth(2L, x0)))
                 }
             )
         }
@@ -3287,7 +3481,7 @@ private fun xavA64CspBindMuts(form: List<Any?>, e: Long): List<Any?> {
     val ds = (nth(4L, s)).second
     val d0 = xavListFold(
         { a, d ->
-            if (a == null && !(xavStrStartsWithP(nth(2L, d), "=") != null)) {
+            if (a == null && !((xavStrStartsWithP(nth(2L, d), "=")) != null)) {
                 d
             } else {
                 a

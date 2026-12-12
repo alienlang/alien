@@ -7,7 +7,7 @@ fun xaGtypEffClaimNegP(t0: Any?, subst: Any?): Any? {
     if (stringp(t0)) {
         return xaGtypNomNegclaimP(t0, subst)
     } else {
-        return (pairp(t0) && xaGtypEffClaimPolP(listOf(Pair(t0, null)), subst, 0L) != null)
+        return (pairp(t0) && (xaGtypEffClaimPolP(listOf(Pair(t0, null)), subst, 0L)) != null)
     }
 }
 
@@ -61,10 +61,10 @@ fun xaGtypAnyClaimPairBadP(stk: Any?, subst: Any?, n: Any?): Any? {
             effp != null -> {
                 return xaGtypAnyClaimPairBadP(rem, subst, n + 1L)
             }
-            (a == null && xaGtypEffCastBadAtP("strict", b, subst) != null) -> {
+            (a == null && (xaGtypEffCastBadAtP("strict", b, subst)) != null) -> {
                 return true
             }
-            (b == null && xaGtypEffCastBadAtP("strict", a, subst) != null) -> {
+            (b == null && (xaGtypEffCastBadAtP("strict", a, subst)) != null) -> {
                 return true
             }
             (a == null || b == null) -> {
@@ -81,9 +81,9 @@ fun xaGtypAnyClaimPairBadP(stk: Any?, subst: Any?, n: Any?): Any? {
 fun xaGtypEffCastBadAtP(m: Any?, t2: Any?, subst: Any?): Any? {
     return (t2 != null &&
         !(t2 == "__err__") &&
-        (xaGtypEffClaimP(listOf(t2), subst, 0L) != null ||
-            ((m == "strict" || m == "contra") && xaGtypEffClaimNegP(t2, subst) != null) ||
-            xaGtypBotPosLoop(xaGtypClaimPushPol(listOf(t2), true, null), subst, 0L, null) != null))
+        ((xaGtypEffClaimP(listOf(t2), subst, 0L)) != null ||
+            ((m == "strict" || m == "contra") && (xaGtypEffClaimNegP(t2, subst)) != null) ||
+            (xaGtypBotPosLoop(xaGtypClaimPushPol(listOf(t2), true, null), subst, 0L, null)) != null))
 }
 
 // True when an invariant or contravariant argument position of two same-head generic applications pairs a gradual `any` with a claiming type, which let `(Sink !e any)` forge a `(Sink !e HO)`; a nominal `("eff" ...)` argument is exempt, as in `xa-gtyp-push-g-args`.
@@ -97,7 +97,7 @@ fun xaGtypClaimAnyArgsBadP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: 
         val effp = ((pairp(a) && a.first == "eff") || (pairp(b) && b.first == "eff"))
         if ((m == "strict" || m == "contra" || m == "inv") &&
             effp == null &&
-            xaGtypAnyClaimPairBadP(listOf(Pair(a, b)), subst, 0L) != null) {
+            (xaGtypAnyClaimPairBadP(listOf(Pair(a, b)), subst, 0L)) != null) {
             return true
         } else {
             return xaGtypClaimAnyArgsBadP(name, mode, `as`.second, bs.second, subst, idx + 1L)
@@ -107,7 +107,7 @@ fun xaGtypClaimAnyArgsBadP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: 
 
 // Per-position variance check of two same-head generic applications plus the guard above (the direct unification and its deferred re-check both apply them).
 fun xaGtypInvArgsClaimOkP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any?): Any? {
-    return (xaGtypInvArgsOkP(name, mode, `as`, bs, subst, 0L) != null &&
+    return ((xaGtypInvArgsOkP(name, mode, `as`, bs, subst, 0L)) != null &&
         (xaGtypClaimAnyArgsBadP(name, mode, `as`, bs, subst, 0L)) == null)
 }
 
@@ -123,7 +123,7 @@ fun xaGtypTvarPushMap(args: Any?, pol: Any?, rem: Any?): Any? {
 
 // True when `a` makes a definite effect claim in either polarity.
 fun xaGtypEffClaimEitherP(a: Any?, subst: Any?): Any? {
-    return (xaGtypEffClaimP(listOf(a), subst, 0L) != null || xaGtypEffClaimNegP(a, subst) != null)
+    return ((xaGtypEffClaimP(listOf(a), subst, 0L)) != null || (xaGtypEffClaimNegP(a, subst)) != null)
 }
 
 // True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
@@ -140,9 +140,9 @@ fun xaGtypArgSkipP(ta: Any?, tk: Any?, dyn: Any?): Any? {
 fun xaGtypEraseNegP(t1: Any?, subst: Any?): Any? {
     return (pairp(t1) &&
         (t1.first == "g" || t1.first == "m") &&
-        (xaGtypNomNegclaimP(t1, subst) != null ||
-            xaGtypEraseNegArgsP(nth(1L, t1), xaGtypInvMode(nth(1L, t1)), nth(2L, t1), 0L, subst) != null ||
-            xaGtypAnyNegP(xaNthSafe(3L, t1), subst) != null))
+        ((xaGtypNomNegclaimP(t1, subst)) != null ||
+            (xaGtypEraseNegArgsP(nth(1L, t1), xaGtypInvMode(nth(1L, t1)), nth(2L, t1), 0L, subst)) != null ||
+            (xaGtypAnyNegP(xaNthSafe(3L, t1), subst)) != null))
 }
 
 // Worker of `xa-gtyp-erase-neg-p` over the type arguments `args` of `name` from position `idx`.
@@ -151,7 +151,7 @@ fun xaGtypEraseNegArgsP(name: Any?, mode: Any?, args: Any?, idx: Any?, subst: An
         return null
     } else {
         val m = xaGtypInvModeAt(name, mode, idx, subst)
-        if (!(m == "strict") && !(m == "contra") && xaGtypEffClaimNegP(args.first, subst) != null) {
+        if (!(m == "strict") && !(m == "contra") && (xaGtypEffClaimNegP(args.first, subst)) != null) {
             return true
         } else {
             return xaGtypEraseNegArgsP(name, mode, args.second, idx + 1L, subst)
@@ -165,7 +165,7 @@ fun xaGtypAnyNegP(ts: Any?, subst: Any?): Any? {
         pairp(ts) == null -> {
             return null
         }
-        xaGtypEffClaimNegP(ts.first, subst) != null -> {
+        (xaGtypEffClaimNegP(ts.first, subst)) != null -> {
             return true
         }
         else -> {
@@ -182,7 +182,7 @@ fun xaGtypAnyNegP(ts: Any?, subst: Any?): Any? {
 // no enclosing join can later treat that widened `any` as an explicit `any` and wash it into a claiming member.
 fun xaGtypJoinKeepNeg(r: Any?, d1: Any?, d2: Any?, subst: Any?): Any? {
     when {
-        ((xaGtypEffClaimNegP(d1, subst) != null || xaGtypEffClaimNegP(d2, subst) != null) &&
+        (((xaGtypEffClaimNegP(d1, subst)) != null || (xaGtypEffClaimNegP(d2, subst)) != null) &&
             (xaGtypEffClaimNegP(r, subst)) == null &&
             (xaGtypBotPosLoop(listOf(Pair(r, null)), subst, 0L, null)) == null) -> {
             return xaGtypMkOrIn(listOf(d1, d2), subst)
@@ -200,7 +200,7 @@ fun xaGtypJoinKeepNeg(r: Any?, d1: Any?, d2: Any?, subst: Any?): Any? {
 // arm of `xa-gtyp-join-eval` (`values`, fixed-length vectors, failed variable joins included) keeps the obligation.
 fun xaGtypJoinTopKeepNeg(t1: Any?, t2: Any?, res: Any?): Any? {
     val subst = res.second.first
-    if (xaGtypEffClaimNegP(t1, subst) != null || xaGtypEffClaimNegP(t2, subst) != null) {
+    if ((xaGtypEffClaimNegP(t1, subst)) != null || (xaGtypEffClaimNegP(t2, subst)) != null) {
         return Pair(xaGtypJoinKeepNeg(
             res.first,
             xaGtypResolveEval(t1, subst, null),
@@ -219,7 +219,7 @@ fun xaGtypJoinTopKeepNeg(t1: Any?, t2: Any?, res: Any?): Any? {
 fun xaGtypVecrefNegChk(hn: Any?, t0: Any?, idx: Any?, state: Any?, res: Any?): Any? {
     if ((xaGtypDeref(res.first, res.second.first)) == null &&
         !(idx == 0L && stringp(t0) && xaTypIsStructP(t0) != null) &&
-        xaGtypEffClaimNegP(t0, res.second.first) != null) {
+        (xaGtypEffClaimNegP(t0, res.second.first)) != null) {
         error("Type error in " + state[0] + ": " + hn + " cannot type an element of " + xaGtypFmtEval(t0, res.second.first, null) + ", which holds a value owing an effect obligation (give it a precise type, or read a struct field" + " with a literal index or its accessor)")
     } else {
         return res
@@ -230,7 +230,7 @@ fun xaGtypVecrefNegChk(hn: Any?, t0: Any?, idx: Any?, state: Any?, res: Any?): A
 // (type metadata `tm`): a slot of an ADT owing a negative effect obligation is the closed union of that slot over
 // the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
 fun xaGtypNomAtType(t0: Any?, idx: Any?, tm: Any?, st0: Any?, dyn1: Any?): Any? {
-    val nt = if (tm != null && nth(3L, tm) != null && xaGtypNomNegclaimP(t0, dyn1.first) != null) xaGtypAdtHeldSlots(nth(2L, tm), idx, xaGtypTmOwnTmap(tm), st0, null) else null
+    val nt = if (tm != null && (nth(3L, tm)) != null && (xaGtypNomNegclaimP(t0, dyn1.first)) != null) xaGtypAdtHeldSlots(nth(2L, tm), idx, xaGtypTmOwnTmap(tm), st0, null) else null
     return Pair(if (nt == null) xaGtypNormBase(xaTypStField(t0, idx, st0)) else xaGtypMkOr(nt), dyn1)
 }
 
@@ -297,10 +297,10 @@ fun xaGtypAnyParams(n: Any?, acc: Any?): Any? {
 // a negative effect obligation (after message 18 and positive-claim checks in `xa-gtyp-join-any-keep`), else stays `("ea")`.
 fun xaGtypJoinEa(d1: Any?, d2: Any?, subst: Any?): Any? {
     when {
-        (xaGtypEaP(d1) != null && xaGtypEffClaimNegP(d2, subst) != null) -> {
+        (xaGtypEaP(d1) != null && (xaGtypEffClaimNegP(d2, subst)) != null) -> {
             return xaGtypJoinAnyKeep(d2, subst)
         }
-        (xaGtypEaP(d2) != null && xaGtypEffClaimNegP(d1, subst) != null) -> {
+        (xaGtypEaP(d2) != null && (xaGtypEffClaimNegP(d1, subst)) != null) -> {
             return xaGtypJoinAnyKeep(d1, subst)
         }
         else -> {
@@ -314,11 +314,11 @@ fun xaGtypJoinEa(d1: Any?, d2: Any?, subst: Any?): Any? {
 // union with opaque `"__unk__"` instead of collapsing to the claiming member; otherwise stays `nil`.
 fun xaGtypJoinAnyClaim(d1: Any?, d2: Any?, subst: Any?): Any? {
     when {
-        (d1 == null && xaGtypEffClaimNegP(d2, subst) != null) -> {
+        (d1 == null && (xaGtypEffClaimNegP(d2, subst)) != null) -> {
             val _k = xaGtypJoinAnyKeep(d2, subst)
             return xaGtypMkOrIn(listOf("__unk__", d2), subst)
         }
-        (d2 == null && xaGtypEffClaimNegP(d1, subst) != null) -> {
+        (d2 == null && (xaGtypEffClaimNegP(d1, subst)) != null) -> {
             val _k = xaGtypJoinAnyKeep(d1, subst)
             return xaGtypMkOrIn(listOf(d1, "__unk__"), subst)
         }
@@ -335,7 +335,7 @@ fun xaGtypJoinAnyClaim(d1: Any?, d2: Any?, subst: Any?): Any? {
 // cast the unknown side into that claim, and widening it to `any` would drop the obligation.
 fun xaGtypJoinAnyKeep(d: Any?, subst: Any?): Any? {
     val _r = xaNtGchkRefinedIn(null, d, xaSbGetVal(" ?st0", subst), subst)
-    if (xaGtypEffCastBadP(d, subst) != null) {
+    if ((xaGtypEffCastBadP(d, subst)) != null) {
         error("Type error: a value of type any cannot be joined with " + xaGtypFmtEval(d, subst, null) + ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")
     } else {
         return d
@@ -347,7 +347,7 @@ fun xaGtypJoinAnyKeep(d: Any?, subst: Any?): Any? {
 // to an honest union instead of collapsing to `d`; a positive claim or bottom widens to `u`'s kind, else `d`.
 fun xaGtypFoldUnkJoin(u: Any?, d: Any?, subst: Any?): Any? {
     when {
-        xaGtypEffClaimNegP(d, subst) != null -> {
+        (xaGtypEffClaimNegP(d, subst)) != null -> {
             when {
                 xaGtypEaP(u) != null -> {
                     return xaGtypJoinAnyKeep(d, subst)
@@ -360,7 +360,7 @@ fun xaGtypFoldUnkJoin(u: Any?, d: Any?, subst: Any?): Any? {
                 }
             }
         }
-        xaGtypClaimBotP(listOf(d), subst) != null -> {
+        (xaGtypClaimBotP(listOf(d), subst)) != null -> {
             if (xaGtypEaP(u) != null) {
                 return listOf("ea")
             } else {
@@ -377,7 +377,7 @@ fun xaGtypFoldUnkJoin(u: Any?, d: Any?, subst: Any?): Any? {
 // `ft` once a generic re-check marks it as owing a negative effect obligation: its instance takes a refined newtype or
 // trusts a pure callback, while neither the arguments nor the result are typed here. Returns t otherwise.
 fun xaGtypTpFnNegChk(hn: Any?, ft: Any?, state: Any?, subst: Any?): Any? {
-    if (xaGtypEffClaimNegP(ft, subst) != null) {
+    if ((xaGtypEffClaimNegP(ft, subst)) != null) {
         error("Type error in " + state[0] + ": " + hn + " cannot call functionp-refined type parameter of type " + xaGtypFmtEval(ft, subst, null) + ", whose instance owes an effect obligation (give the parameter a precise function type)")
     } else {
         return true
@@ -447,17 +447,17 @@ fun xaGtypGenPredCallP(hn: Any?, argc: Any?, state: Any?): Any? {
         n > 2L &&
         hn[(n - 2L).toInt()] == 45L &&
         (hn[(n - 1L).toInt()] == 112L || hn[(n - 1L).toInt()] == 80L) &&
-        run {
+        (run {
             val st0 = state[3]
             val base = sub(stringDowncase(hn), 0L, n - 2L)
-            ((xaSbHasP("struct:" + base, st0) != null || xaSbHasP("data:" + base, st0) != null) &&
-                xaGtypGenPredP(hn, base, state[1], st0) != null)
-        } != null)
+            (((xaSbHasP("struct:" + base, st0)) != null || (xaSbHasP("data:" + base, st0)) != null) &&
+                (xaGtypGenPredP(hn, base, state[1], st0)) != null)
+        }) != null)
 }
 
 // Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots, and no function taking a refined newtype may meet the `any` parameter (message 18, `xa-nt-gchk-refined-unk`); a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 fun xaGtypChkAnyArgs(hn: Any?, args: Any?, state: Any?, dyn: Any?): Any? {
-    if (xaGtypGenPredCallP(hn, xaListLen(args), state) != null) {
+    if ((xaGtypGenPredCallP(hn, xaListLen(args), state)) != null) {
         return dyn
     } else {
         val _nt = xaNtGchkRefinedUnk(args, state, dyn)
@@ -471,7 +471,7 @@ fun xaGtypChkAnyArgsLoop(hn: Any?, args: Any?, state: Any?, dyn: Any?): Any? {
         return dyn
     } else {
         val ta = args.first
-        if (xaGtypEffClaimNegP(ta, dyn.first) != null) {
+        if ((xaGtypEffClaimNegP(ta, dyn.first)) != null) {
             error("Type error in " + state[0] + ": argument to " + hn + " expected any, got " + xaGtypFmtEval(ta, dyn.first, null))
         } else {
             return xaGtypChkAnyArgsLoop(hn, args.second, state, dyn)
@@ -495,7 +495,7 @@ private fun xaGtypJaAddNil(acc: Any?): Any? {
         (acc == "ea" || acc == "any" || acc == "over") -> {
             return acc
         }
-        xaGtypOrMemberP("nil", acc.first) != null -> {
+        (xaGtypOrMemberP("nil", acc.first)) != null -> {
             return acc
         }
         else -> {
@@ -539,7 +539,7 @@ fun xaGtypJaAdd(m: Any?, acc: Any?): Any? {
         (pairp(m) && m.first == "or") -> {
             return xaGtypJaAddList(nth(1L, m), acc)
         }
-        xaGtypOrMemberP(m, acc.first) != null -> {
+        (xaGtypOrMemberP(m, acc.first)) != null -> {
             return acc
         }
         m == "nil" -> {
@@ -664,7 +664,7 @@ fun xaGtypJoinJa(d1: Any?, d2: Any?, subst: Any?): Any? {
         (xaGtypJaP(d1) != null && xaGtypJaP(d2) != null) -> {
             return xaGtypMkJa(listOf(d1, d2))
         }
-        (xaGtypEffClaimNegP(d1, subst) != null || xaGtypEffClaimNegP(d2, subst) != null) -> {
+        ((xaGtypEffClaimNegP(d1, subst)) != null || (xaGtypEffClaimNegP(d2, subst)) != null) -> {
             return xaGtypMkOrIn(listOf(d1, d2), subst)
         }
         else -> {
@@ -677,10 +677,10 @@ fun xaGtypJoinJa(d1: Any?, d2: Any?, subst: Any?): Any? {
 // filter `ms` member by member (keeping `"ja"` provenance instead of widening to bare `"pair"`/`"vec"`/`"fn"`, and
 // leaving `'over` un-widened), while scalar tests narrow like `nil`.
 fun xaGtypNarrowJaPred(bn: Any?, inner: Any?, isopt: Any?, truth: Any?, st0: Any?): Any? {
-    if (xaStrIn(
+    if ((xaStrIn(
         bn, "pairp", "vecp", "__xa_plain_vec_p", "mapp", "pvecp", "functionp",
         "futurep", "pidp"
-    ) != null) {
+    )) != null) {
         val ms = nth(1L, inner)
         when {
             pairp(ms) == null -> {

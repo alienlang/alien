@@ -43,11 +43,11 @@ enum Macros {
                 return nil
             } else if low == "unquote-splicing" {
                 return nil
-            } else if stringEqAt(low, 0, "__xa_") != nil {
+            } else if (stringEqAt(low, 0, "__xa_")) != nil {
                 return nil
-            } else if stringEqAt(low, 0, "__xam_") != nil {
+            } else if (stringEqAt(low, 0, "__xam_")) != nil {
                 return nil
-            } else if stringEqAt(low, 0, "xa-std-") != nil {
+            } else if (stringEqAt(low, 0, "xa-std-")) != nil {
                 return nil
             } else {
                 return true
@@ -349,7 +349,7 @@ enum Macros {
         if (bnds == nil || bnds.1 == nil) {
             return nil
         } else {
-            return (stringDowncase(String(bnds.0.0)) == bfLow || doWithShadowedP(bfLow, bnds.1) != nil)
+            return (stringDowncase(String(bnds.0.0)) == bfLow || (doWithShadowedP(bfLow, bnds.1)) != nil)
         }
     }
 

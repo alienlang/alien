@@ -408,8 +408,8 @@ fun xaAcrValAsmRoots(roots: Any?, asmLbls: Any?, stockRt: Any?, stockData: Any?,
             xaAirProperListP(it) != null &&
             xaListLen(it) == 3L &&
             stringp(nth(0L, it)) &&
-            xaAirProperListP(nth(1L, it)) != null &&
-            xaAirProperListP(nth(2L, it)) != null)) {
+            (xaAirProperListP(nth(1L, it))) != null &&
+            (xaAirProperListP(nth(2L, it))) != null)) {
             return xaAcrErr("acr-manifest: malformed asm-roots entry")
         } else {
             val nm = nth(0L, it)
@@ -782,7 +782,7 @@ private fun xaAcrAsmArgsMatch(args: Any?, types: Any?, table: Any?): Any? {
 private fun xaAcrAsmSignatureOk(args: Any?, rets: Any?, table: Any?, rootsM: Any?): Any? {
     val root = xaSbGetVal(xaAirVCalleeName(args), rootsM)
     return (root == null ||
-        (nth(2L, root) == rets && xaAcrAsmArgsMatch(args.second, nth(1L, root), table) != null))
+        (nth(2L, root) == rets && (xaAcrAsmArgsMatch(args.second, nth(1L, root), table)) != null))
 }
 
 // Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
@@ -793,12 +793,12 @@ private fun xaAcrCheckAsmInsts(`is`: Any?, i: Any?, n: Any?, table: Any?, rootsM
         val ins = xaAirVInstAt(`is`, i)
         val op = xaAirInstOp(ins)
         if (xaAirVAnyCallOpP(op) != null &&
-            !(xaAcrAsmSignatureOk(
+            !((xaAcrAsmSignatureOk(
                 xaAirInstArgs(ins),
                 xaAcrParamTypes(xaAirInstDsts(ins), null),
                 table,
                 rootsM
-            ) != null)) {
+            )) != null)) {
             error(pfx + ": ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))
         } else {
             return xaAcrCheckAsmInsts(`is`, i + 1L, n, table, rootsM, pfx)
@@ -817,7 +817,7 @@ private fun xaAcrCheckAsmBlocks(bs: Any?, i: Any?, n: Any?, table: Any?, rets: A
         val op = xaAirTermOp(term)
         xaAcrCheckAsmInsts(`is`, 0L, xaAirVNinsts(`is`), table, rootsM, pfx)
         if ((op == "tailcall.rt" || op == "tailcall" || op == "tailcall.u") &&
-            !(xaAcrAsmSignatureOk(xaAirTermArgs(term), rets, table, rootsM) != null)) {
+            !((xaAcrAsmSignatureOk(xaAirTermArgs(term), rets, table, rootsM)) != null)) {
             error(pfx + ": ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))
         } else {
             return xaAcrCheckAsmBlocks(bs, i + 1L, n, table, rets, rootsM, pfx)
@@ -916,7 +916,7 @@ private fun xaAcrShakeDataNorm(xs: Any?, visited: Any?, aliasM0: Any?, acc: Any?
         if (hit != null) {
             val flbl = nth(1L, hit)
             val canon = xaSbGetVal(flbl, aliasM0)
-            val keep = (canon == null || xaSbHasP(canon, visited) != null)
+            val keep = (canon == null || (xaSbHasP(canon, visited)) != null)
             if (keep != null) {
                 val xs1 = xs.second
                 val xs2 = xs1.second
@@ -1069,8 +1069,8 @@ private fun xaAcrFeatureTarget(target: Any?, nodeP: Any?, reactorP: Any?, stashM
 // Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
 private fun xaAcrReachedReactorP(sigs: Any?, visited: Any?): Any? {
     return (pairp(sigs) &&
-        (xaSbHasP(sigs.first.first, visited) != null ||
-            xaAcrReachedReactorP(sigs.second, visited) != null))
+        ((xaSbHasP(sigs.first.first, visited)) != null ||
+            (xaAcrReachedReactorP(sigs.second, visited)) != null))
 }
 
 // Stock node builtin labels may also be roots (e.g. address-taken aliases).
@@ -1085,7 +1085,7 @@ private fun xaAcrStockNodeRefP(refs: Any?): Any? {
 
 // Return true iff refs contains string name nm.
 fun xaAcrRefsHasP(nm: Any?, refs: Any?): Any? {
-    return (pairp(refs) && (refs.first == nm || xaAcrRefsHasP(nm, refs.second) != null))
+    return (pairp(refs) && (refs.first == nm || (xaAcrRefsHasP(nm, refs.second)) != null))
 }
 
 // Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
@@ -1103,8 +1103,8 @@ fun xaAcrDropStashRefs(refs: Any?, acc: Any?): Any? {
 
 // Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
 fun xaAcrAddStashOptRefs(uRefs: Any?, optRefs: Any?): Any? {
-    val r1 = if (xaAcrRefsHasP("rt_b_recv_stash_put", uRefs) != null) Pair("rt_acr_recv_stash_put", optRefs) else optRefs
-    if (xaAcrRefsHasP("rt_b_recv_stash_take", uRefs) != null) {
+    val r1 = if ((xaAcrRefsHasP("rt_b_recv_stash_put", uRefs)) != null) Pair("rt_acr_recv_stash_put", optRefs) else optRefs
+    if ((xaAcrRefsHasP("rt_b_recv_stash_take", uRefs)) != null) {
         return Pair("rt_acr_recv_stash_take", r1)
     } else {
         return r1
@@ -1114,7 +1114,7 @@ fun xaAcrAddStashOptRefs(uRefs: Any?, optRefs: Any?): Any? {
 // Recognize any node routine or remote registration endpoint, even without a node builtin root.
 private fun xaAcrReachedNodeP(names: Any?): Any? {
     return (pairp(names) &&
-        (xaAcrPStartsWithP(names.first, "rt_acr_node_") != null ||
+        ((xaAcrPStartsWithP(names.first, "rt_acr_node_")) != null ||
             names.first == "rt_acr_rmon_add" ||
             names.first == "rt_acr_rwatch_attach" ||
             xaAcrReachedNodeP(names.second) != null))
@@ -1128,7 +1128,7 @@ private fun xaAcrFeatureReach(roots: Any?, aliases: Any?, bodies: Any?, target: 
     val node1 = (nodeP != null || xaAcrReachedNodeP(mapKeys(seen)) != null)
     val reactor1 = (reactorP != null ||
         node1 != null ||
-        xaAcrReachedReactorP(xaAcrReactorExpectedSigs(), seen) != null)
+        (xaAcrReachedReactorP(xaAcrReactorExpectedSigs(), seen)) != null)
     if (node1 == nodeP && reactor1 == reactorP) {
         return Pair(seen, td)
     } else {
@@ -1163,7 +1163,7 @@ private fun xaAcrPruneAsmLeaves(ir: Any?, lblOp: Any?, leaves: Any?, visited: An
                 (label == null || label == "rt_acr_signal_return_failed") -> {
                     keep
                 }
-                xaSbHasP(label, leaves) != null -> {
+                (xaSbHasP(label, leaves)) != null -> {
                     xaSbHasP(label, visited)
                 }
                 else -> {
@@ -1205,8 +1205,8 @@ fun xaAcrShakeOptBundle(optRforms: Any?, dataNorm: Any?, asmRefs: Any?, userRefs
             pairp(target) -> {
                 "open"
             }
-            (xaAcrRefsHasP("rt_b_recv_stash_put", wl0) != null ||
-                xaAcrRefsHasP("rt_b_recv_stash_take", wl0) != null) -> {
+            ((xaAcrRefsHasP("rt_b_recv_stash_put", wl0)) != null ||
+                (xaAcrRefsHasP("rt_b_recv_stash_take", wl0)) != null) -> {
                 "tracked"
             }
             else -> {
@@ -2073,7 +2073,7 @@ private fun xaAcrStAddAcrBclos(fm: Any?): Any? {
 private fun xaAcrStExpectAuditErr(label: Any?, forms: Any?): Any? {
     val s1 = xaAirM4bStage1User(forms, "all", true, null, null)
     val r = xaTry({ xaAcrAuditAndRewriteMod(nth(4L, s1), nth(2L, s1), nth(6L, s1), true) })
-    if (r[0] == "err" && xaAcrPStartsWithP(r[1], "acr-pass:") != null) {
+    if (r[0] == "err" && (xaAcrPStartsWithP(r[1], "acr-pass:")) != null) {
         return true
     } else {
         error("acr-pass-selftest FAILED (expected acr-pass reject for " + label + "): " + formatSexp(r))
@@ -2084,7 +2084,7 @@ private fun xaAcrStExpectAuditErr(label: Any?, forms: Any?): Any? {
 // rejected for its own reason rather than by an earlier, unrelated check.
 private fun xaAcrStExpectMsg(label: Any?, r: Any?, needle: Any?): Any? {
     if (r[0] == "err" &&
-        xaAcrPStartsWithP(r[1], "acr-pass:") != null &&
+        (xaAcrPStartsWithP(r[1], "acr-pass:")) != null &&
         stringFind(r[1], needle, 0L) >= 0L) {
         return true
     } else {
@@ -2155,7 +2155,7 @@ private fun xaAcrStCapInsts(insts: Any?, i: Any?, n: Any?, rtName: Any?, c: Any?
     } else {
         val ins = xaAirVInstAt(insts, i)
         if (xaAirInstOp(ins).toString() == "call.rt" && xaAirVCalleeName(xaAirInstArgs(ins)) == rtName) {
-            if (xaAcrStAttrsCapP(xaAirInstAttrs(ins), c) != null) {
+            if ((xaAcrStAttrsCapP(xaAirInstAttrs(ins), c)) != null) {
                 return xaAcrStCapInsts(insts, i + 1L, n, rtName, c, miss, pres + 1L)
             } else {
                 return xaAcrStCapInsts(insts, i + 1L, n, rtName, c, miss + 1L, pres)
@@ -2183,7 +2183,7 @@ private fun xaAcrStCapBlks(blks: Any?, b: Any?, nb: Any?, rtName: Any?, c: Any?,
                 !(tailP != null) -> {
                     r
                 }
-                xaAcrStAttrsCapP(xaAirTermAttrs(tm), c) != null -> {
+                (xaAcrStAttrsCapP(xaAirTermAttrs(tm), c)) != null -> {
                     Pair(r.first, r.second + 1L)
                 }
                 else -> {
@@ -2218,7 +2218,7 @@ private fun xaAcrStAssertHookCap(fns: Any?, rtName: Any?, c: Any?, acc: Any?): A
 // !caps: !try
 private fun xaAcrStExpectCfgErrMode(label: Any?, fnName: Any?, ir: Any?, r15P: Any?): Any? {
     val r = xaTry({ xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(ir), null, r15P) })
-    if (r[0] == "err" && xaAcrPStartsWithP(r[1], "acr-cfg:") != null) {
+    if (r[0] == "err" && (xaAcrPStartsWithP(r[1], "acr-cfg:")) != null) {
         return true
     } else {
         error("acr-pass-selftest FAILED (expected acr-cfg reject for " + label + "): " + formatSexp(r))
@@ -2235,7 +2235,7 @@ private fun xaAcrStExpectCfgErr(label: Any?, fnName: Any?, ir: Any?): Any? {
 // !caps: !try
 private fun xaAcrStExpectCfgErrJt(label: Any?, fnName: Any?, ir: Any?, jm: Any?): Any? {
     val r = xaTry({ xaAcrVerifyPostRaCfgOpts(fnName, ir, jm) })
-    if (r[0] == "err" && xaAcrPStartsWithP(r[1], "acr-cfg:") != null) {
+    if (r[0] == "err" && (xaAcrPStartsWithP(r[1], "acr-cfg:")) != null) {
         return true
     } else {
         error("acr-pass-selftest FAILED (expected acr-cfg reject for " + label + "): " + formatSexp(r))
@@ -2810,11 +2810,11 @@ private fun xaAcrStAuditCases(): Any? {
     val aFns = xaAirModFuncs(nth(0L, aR))
     val aRt = (xaAcrStScanMod(aFns, emptyMap(), emptyMap())).first
     xaAcrStAssert(
-        !(xaSbHasP("rt_acr_exit_signal", hRt) != null),
+        !((xaSbHasP("rt_acr_exit_signal", hRt)) != null),
         "suffix-named function rewritten to a hook"
     )
     xaAcrStAssert(
-        !(xaSbHasP("rt_acr_epoll_wait_fd", hRt) != null),
+        !((xaSbHasP("rt_acr_epoll_wait_fd", hRt)) != null),
         "raw-i64 epoll name rewritten to a hook"
     )
     xaAcrStAssert(xaSbHasP("rt_acr_unlink", hRt), "missing rt_acr_unlink hook rewrite")
@@ -3122,19 +3122,19 @@ private fun xaAcrStRewriteProgram(): Any? {
         xaAcrStNoStockActorBclos(bcloNew),
         "stock actor rt_clo_* leaked into bclo-refs-new"
     )
-    xaAcrStAssert(!(xaSbHasP("rt_b_self", rtSeen) != null), "rt_b_self not rewritten")
-    xaAcrStAssert(!(xaSbHasP("rt_b_spawn", rtSeen) != null), "rt_b_spawn not rewritten")
-    xaAcrStAssert(!(xaSbHasP("rt_b_send", rtSeen) != null), "rt_b_send not rewritten")
-    xaAcrStAssert(!(xaSbHasP("rt_b_recv", rtSeen) != null), "rt_b_recv not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_self", rtSeen)) != null), "rt_b_self not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_spawn", rtSeen)) != null), "rt_b_spawn not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_send", rtSeen)) != null), "rt_b_send not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_recv", rtSeen)) != null), "rt_b_recv not rewritten")
     xaAcrStAssert(
-        !(xaSbHasP("rt_b_recv_timeout", rtSeen) != null),
+        !((xaSbHasP("rt_b_recv_timeout", rtSeen)) != null),
         "rt_b_recv_timeout not rewritten"
     )
     xaAcrStAssert(
-        !(xaSbHasP("rt_b_recv_mbox_raw", rtSeen) != null),
+        !((xaSbHasP("rt_b_recv_mbox_raw", rtSeen)) != null),
         "rt_b_recv_mbox_raw not rewritten"
     )
-    xaAcrStAssert(!(xaSbHasP("rt_b_monitor", rtSeen) != null), "rt_b_monitor not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_monitor", rtSeen)) != null), "rt_b_monitor not rewritten")
     xaAcrStAssert(xaSbHasP("rt_acr_self", rtSeen), "missing rt_acr_self")
     xaAcrStAssert(xaSbHasP("rt_acr_spawn", rtSeen), "missing rt_acr_spawn")
     xaAcrStAssert(xaSbHasP("rt_acr_send", rtSeen), "missing rt_acr_send")
@@ -3554,7 +3554,7 @@ private fun xaAcrStJrCycleIr(mid: Any?): Any? {
 private fun xaAcrStExpectCfgMsg(label: Any?, ir: Any?, jm: Any?, needle: Any?): Any? {
     val r = xaTry({ xaAcrVerifyPostRaCfgOpts(label, ir, jm) })
     if (r[0] == "err" &&
-        xaAcrPStartsWithP(r[1], "acr-cfg:") != null &&
+        (xaAcrPStartsWithP(r[1], "acr-cfg:")) != null &&
         stringFind(r[1], needle, 0L) >= 0L) {
         return true
     } else {
@@ -3980,7 +3980,7 @@ private fun xaAcrStInlinePollCases(): Any? {
 private fun xaAcrStExpectCfgPfxMsg(label: Any?, ir: Any?, jm: Any?, pfx: Any?, needle: Any?): Any? {
     val r = xaTry({ xaAcrVerifyPostRaCfgNormPfx(label, ir, jm, null, pfx) })
     if (r[0] == "err" &&
-        xaAcrPStartsWithP(r[1], "acr-cfg:") != null &&
+        (xaAcrPStartsWithP(r[1], "acr-cfg:")) != null &&
         stringFind(r[1], needle, 0L) >= 0L) {
         return true
     } else {
@@ -4103,15 +4103,15 @@ private fun xaAcrStJtblPfxCases(): Any? {
         "extract-jtbls-pfx dropped own prefixed table"
     )
     xaAcrStAssert(
-        !(xaSbHasP("xjtbl_2", ext) != null),
+        !((xaSbHasP("xjtbl_2", ext)) != null),
         "extract-jtbls-pfx accepted unprefixed table"
     )
     xaAcrStAssert(
-        !(xaSbHasP("o99999999_xjtbl_3", ext) != null),
+        !((xaSbHasP("o99999999_xjtbl_3", ext)) != null),
         "extract-jtbls-pfx accepted foreign-unit table"
     )
     xaAcrStAssert(
-        !(xaSbHasP("o16070c67_3_xjtbl_4", ext) != null),
+        !((xaSbHasP("o16070c67_3_xjtbl_4", ext)) != null),
         "extract-jtbls-pfx accepted collision-prefix table"
     )
     xaAcrStAssert(

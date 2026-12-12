@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_lea_dies_p/3, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/12, xa_be_x64_lv_straight_rw_mask/1, xa_be_x64_lv_tgt_in/3, xa_be_x64_lv_rewrite_blk/11, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/5, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_post_peep_raw_opts/3, xa_be_x64_post_peep_raw/1, xa_be_x64_compact_raw_frame/5, xa_be_x64_xs_class/1, xa_be_x64_xs_scalar_ir_p/2, xa_be_x64_xs_ud/1, xa_be_x64_xs_live_before/2, xa_be_x64_xs_dst/1, xa_be_x64_xs_pure_def_p/1, xa_be_x64_xs_retarget/2, xa_be_x64_xs_pair_rw/3, xa_be_x64_xs_bwd_pair/5, xa_be_x64_xs_bwd/4, xa_be_x64_xs_kill_reg/3, xa_be_x64_xs_kill_eq/3, xa_be_x64_xs_kill_slot/4, xa_be_x64_xs_slot_get/2, xa_be_x64_xs_eq_p/3, xa_be_x64_lv_fold_const_swap/10, xa_be_x64_lv_rw_lea/11, xa_be_x64_xs_frame_write/1, xa_be_x64_xs_fwd_step/4, xa_be_x64_xs_fwd/5, xa_be_x64_xs_peep/4, xa_be_x64_avx2_vec_wrap/3]).
 
@@ -3733,61 +3733,19 @@ xa_be_x64_xs_peep(Ir, Fr, HasFpGetP, SafeSlotMin) ->
             xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(S1, nil), nil, nil)
     end.
 
-%% Compute the `pmuludq` power-of-2 multiplier (`2^e`, `1 <= e <= 31`) for SSE2 shift/rotate `(op k)`, or nil for `k=32`.
+%% Scan template DAG `tdag` to compute node use-counts, `iv-uses`, `ones`/`zero`/`mul` flags, and `mul-inv`.
 % local
-% -spec xa_be_x64_avx_sh_mult(any(), integer()) -> any().
-xa_be_x64_avx_sh_mult(Op, K) ->
-    case (K =:= 32) of
-        true -> nil;
-        false ->
-            xa_be_x64_avx_pow2(
-                case (Op =:= shl) of
-                    true -> case (K < 32) of
-                        true -> K;
-                        false -> al_wrap((K - 32))
-                    end;
-                    false -> case (K < 32) of
-                        true -> al_wrap((32 - K));
-                        false -> al_wrap((64 - K))
-                    end
-                end
-            )
-    end.
-
-%% Deduplicate shift multiplier `m` in `sh-m` / `sh-rev`, returning `(cons new-m new-rev)`.
-% local
-xa_be_x64_avx_add_sh(M, ShM, ShRev) ->
-    case ((M =:= nil orelse M =:= []) orelse maps:is_key(M, ShM)) of
-        true -> al_cons(ShM, ShRev);
-        false -> [al_put(ShM, M, true) | al_cons(M, ShRev)]
-    end.
-
-%% Scan template DAG `tdag` to compute node use-counts, shift-mult list, `h2l`/`l2h`/`ones`/`zero`/`mul` flags, and `mul-inv`.
-% local
-xa_be_x64_avx_dag_info_loop(Tdag, I, N, Uses, IvUses, Flg, ShM, ShRev, MulInv) ->
+xa_be_x64_avx_dag_info_loop(Tdag, I, N, Uses, IvUses, Flg, MulInv) ->
     case (I >= N) of
-        true ->
-            [
-                Uses,
-                IvUses,
-                al_nth(0, Flg),
-                al_nth(1, Flg),
-                al_nth(2, Flg),
-                al_nth(3, Flg),
-                al_nth(4, Flg),
-                lists:reverse(ShRev),
-                MulInv
-            ];
+        true -> [Uses, IvUses, al_nth(0, Flg), al_nth(1, Flg), al_nth(2, Flg), MulInv];
         false ->
             Nd = al_at(Tdag, I),
             Tag = al_car(Nd),
-            H2l = al_nth(0, Flg),
-            L2h = al_nth(1, Flg),
-            Ones = al_nth(2, Flg),
-            Zr = al_nth(3, Flg),
-            Hmul = al_nth(4, Flg),
-            case ((Tag =:= iv) orelse (Tag =:= inv)) of
-                true -> xa_be_x64_avx_dag_info_loop(Tdag, al_wrap((I + 1)), N, Uses, IvUses, Flg, ShM, ShRev, MulInv);
+            Ones = al_nth(0, Flg),
+            Zr = al_nth(1, Flg),
+            Hmul = al_nth(2, Flg),
+            case ((Tag =:= iv) orelse (Tag =:= inv) orelse (Tag =:= ld)) of
+                true -> xa_be_x64_avx_dag_info_loop(Tdag, al_wrap((I + 1)), N, Uses, IvUses, Flg, MulInv);
                 false -> case (Tag =:= un) of
                     true -> Op = al_nth(1, Nd),
                     A = al_nth(2, Nd),
@@ -3799,45 +3757,22 @@ xa_be_x64_avx_dag_info_loop(Tdag, I, N, Uses, IvUses, Flg, ShM, ShRev, MulInv) -
                         U1,
                         IvUses,
                         [
-                            H2l,
-                            L2h,
                             case Ones of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (Op =:= 'not') end,
                             case Zr of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> (Op =:= neg) end,
                             Hmul
                         ],
-                        ShM,
-                        ShRev,
                         MulInv
                     );
                     false -> case (Tag =:= sh) of
-                        true -> Op_1 = al_nth(1, Nd),
-                        A_1 = al_nth(2, Nd),
-                        K = al_nth(3, Nd),
+                        true -> A_1 = al_nth(2, Nd),
                         U1_1 = i64_vec_set(Uses, A_1, al_wrap((al_at(Uses, A_1) + 1))),
-                        Sm = xa_be_x64_avx_add_sh(xa_be_x64_avx_sh_mult(Op_1, K), ShM, ShRev),
-                        xa_be_x64_avx_dag_info_loop(
-                            Tdag,
-                            al_wrap((I + 1)),
-                            N,
-                            U1_1,
-                            IvUses,
-                            [
-                                case H2l of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> (Op_1 =:= shr) end,
-                                case L2h of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> (Op_1 =:= shl) end,
-                                Ones,
-                                Zr,
-                                Hmul
-                            ],
-                            al_car(Sm),
-                            al_cdr(Sm),
-                            MulInv
-                        );
-                        false -> Op_2 = al_nth(1, Nd),
+                        xa_be_x64_avx_dag_info_loop(Tdag, al_wrap((I + 1)), N, U1_1, IvUses, Flg, MulInv);
+                        false -> Op_1 = al_nth(1, Nd),
                         A_2 = al_nth(2, Nd),
                         B = al_nth(3, Nd),
                         U1_2 = i64_vec_set(Uses, A_2, al_wrap((al_at(Uses, A_2) + 1))),
                         U2 = i64_vec_set(U1_2, B, al_wrap((al_at(U1_2, B) + 1))),
-                        Mp = (Op_2 =:= mul),
+                        Mp = (Op_1 =:= mul),
                         Mi1 = case al_truthy(Mp) of
                             true ->
                                 Na = al_at(Tdag, A_2),
@@ -3857,15 +3792,7 @@ xa_be_x64_avx_dag_info_loop(Tdag, I, N, Uses, IvUses, Flg, ShM, ShRev, MulInv) -
                             N,
                             U2,
                             IvUses,
-                            [
-                                H2l,
-                                case L2h of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> Mp end,
-                                Ones,
-                                Zr,
-                                case Hmul of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> Mp end
-                            ],
-                            ShM,
-                            ShRev,
+                            [Ones, Zr, case Hmul of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Mp end],
                             Mi1
                         )
                     end
@@ -3904,7 +3831,7 @@ xa_be_x64_avx_dag_sum_ivs(Tdag, I, N, Uses, IvUses) ->
             end
     end.
 
-%% Build a list `(0 1 k k+1 ... 15)` of free XMM register indices with reserved scratch `0` and `1` first.
+%% Build a list `(0 1 k k+1 ... 15)` of free YMM register indices with reserved scratch `0` and `1` first.
 % local
 xa_be_x64_avx_free_list(K, Acc) ->
     case (K >= 16) of
@@ -3912,7 +3839,7 @@ xa_be_x64_avx_free_list(K, Acc) ->
         false -> xa_be_x64_avx_free_list(al_wrap((K + 1)), al_cons(K, Acc))
     end.
 
-%% Allocate sequential XMM registers for list `xs` starting at `nxt`, returning `(list vec-of-xmms next-xmm)`.
+%% Allocate sequential YMM registers for list `xs` starting at `nxt`, returning `(list vec-of-ymms next-ymm)`.
 % local
 xa_be_x64_avx_alloc_seq(Xs, Nxt, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -3920,7 +3847,7 @@ xa_be_x64_avx_alloc_seq(Xs, Nxt, Acc) ->
         false -> xa_be_x64_avx_alloc_seq(al_cdr(Xs), al_wrap((Nxt + 1)), al_cons(Nxt, Acc))
     end.
 
-%% Allocate sequential XMM registers for each key in `ks`, returning `(list map next-xmm)`.
+%% Allocate sequential YMM registers for each key in `ks`, returning `(list map next-ymm)`.
 % local
 xa_be_x64_avx_alloc_map(Ks, Nxt, M) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -3936,8 +3863,8 @@ xa_be_x64_avx_iv_regs(Ivs, Acc) ->
         false -> xa_be_x64_avx_iv_regs(al_cdr(Ivs), al_cons(al_car(al_car(Ivs)), Acc))
     end.
 
-%% Assign pinned XMM registers (starting at `xmm2`, keeping `xmm0`/`xmm1` always free) for `nv` (`1` or `2`) 2-lane groups.
-%% Returns a 13-slot vec: `0:inv-xs 1:mhi-m 2:sh-m 3:h2l-x 4:l2h-x 5:ones-x 6:zero-x 7:delta-m 8:iv0 9:iv1 10:acc0 11:acc1 12:free`.
+%% Assign pinned YMM registers (starting at `ymm2`, keeping `ymm0`/`ymm1` always free) for `nv` (`1` or `2`) 4-lane groups.
+%% Returns a 10-slot vec: `0:inv-ys 1:mhi-m 2:ones-y 3:zero-y 4:delta-m 5:iv0 6:iv1 7:acc0 8:acc1 9:free`.
 % local
 % -spec xa_be_x64_avx_alloc_pins(any(), any(), integer()) -> any().
 xa_be_x64_avx_alloc_pins(Plan, Info, Nv) ->
@@ -3945,50 +3872,30 @@ xa_be_x64_avx_alloc_pins(Plan, Info, Nv) ->
     InvConsts = al_nth(2, Plan),
     AccRoots = al_nth(3, Plan),
     Ivs = al_nth(4, Plan),
-    H2lP = al_nth(2, Info),
-    L2hP = al_nth(3, Info),
-    OnesP = al_nth(4, Info),
-    ZeroP = al_nth(5, Info),
-    ShKs = al_nth(7, Info),
-    MulInv = al_nth(8, Info),
+    OnesP = al_nth(2, Info),
+    ZeroP = al_nth(3, Info),
+    MulInv = al_nth(5, Info),
     R0 = xa_be_x64_avx_alloc_seq(InvConsts, 2, nil),
     R1 = xa_be_x64_avx_alloc_map(maps:keys(MulInv), al_nth(1, R0), #{}),
-    Rsh = xa_be_x64_avx_alloc_map(ShKs, al_nth(1, R1), #{}),
-    N0 = al_nth(1, Rsh),
-    H2lX = case al_truthy(H2lP) of
+    N0 = al_nth(1, R1),
+    OnesY = case al_truthy(OnesP) of
         true -> N0;
         false -> -1
     end,
-    N1 = case al_truthy(H2lP) of
+    N1 = case al_truthy(OnesP) of
         true -> al_wrap((N0 + 1));
         false -> N0
     end,
-    L2hX = case al_truthy(L2hP) of
+    ZeroY = case al_truthy(ZeroP) of
         true -> N1;
         false -> -1
     end,
-    N2 = case al_truthy(L2hP) of
+    N2 = case al_truthy(ZeroP) of
         true -> al_wrap((N1 + 1));
         false -> N1
     end,
-    OnesX = case al_truthy(OnesP) of
-        true -> N2;
-        false -> -1
-    end,
-    N3 = case al_truthy(OnesP) of
-        true -> al_wrap((N2 + 1));
-        false -> N2
-    end,
-    ZeroX = case al_truthy(ZeroP) of
-        true -> N3;
-        false -> -1
-    end,
-    N4 = case al_truthy(ZeroP) of
-        true -> al_wrap((N3 + 1));
-        false -> N3
-    end,
     IvRs = xa_be_x64_avx_iv_regs(Ivs, nil),
-    Rd = xa_be_x64_avx_alloc_map(IvRs, N4, #{}),
+    Rd = xa_be_x64_avx_alloc_map(IvRs, N2, #{}),
     Ri0 = xa_be_x64_avx_alloc_seq(IvVecs, al_nth(1, Rd), nil),
     Ri1 = case (Nv =:= 2) of
         true -> xa_be_x64_avx_alloc_seq(IvVecs, al_nth(1, Ri0), nil);
@@ -3999,24 +3906,21 @@ xa_be_x64_avx_alloc_pins(Plan, Info, Nv) ->
         true -> xa_be_x64_avx_alloc_seq(AccRoots, al_nth(1, Ra0), nil);
         false -> [nil, al_nth(1, Ra0)]
     end,
-    EndX = al_nth(1, Ra1),
-    case (EndX > 16) of
+    EndY = al_nth(1, Ra1),
+    case (EndY > 16) of
         true -> nil;
         false ->
             al_vec([
                 al_nth(0, R0),
                 al_nth(0, R1),
-                al_nth(0, Rsh),
-                H2lX,
-                L2hX,
-                OnesX,
-                ZeroX,
+                OnesY,
+                ZeroY,
                 al_nth(0, Rd),
                 al_nth(0, Ri0),
                 al_nth(0, Ri1),
                 al_nth(0, Ra0),
                 al_nth(0, Ra1),
-                xa_be_x64_avx_free_list(EndX, nil)
+                xa_be_x64_avx_free_list(EndY, nil)
             ])
     end.
 
@@ -4049,103 +3953,102 @@ xa_be_x64_avx_emit_aff_ops(Tmp, Op, Rs, Acc) ->
         false -> xa_be_x64_avx_emit_aff_ops(Tmp, Op, al_cdr(Rs), al_cons([Op, Tmp, al_car(Rs)], Acc))
     end.
 
-%% Emit SSE2 preheader broadcasts for invariant constants and `pshufd $0xB1` high-dword multiplier copies.
+%% Emit 256-bit AVX2 preheader broadcasts for invariant constants and `vpshufd $0xB1` high-dword multiplier copies.
 % local
-xa_be_x64_avx_emit_consts(Ics, I, InvXs, MhiM, Tmp, Acc) ->
+xa_be_x64_avx_emit_consts(Ics, I, InvYs, MhiM, Tmp, Acc) ->
     case (Ics =:= nil orelse Ics =:= []) of
         true -> Acc;
         false ->
             Ck = al_car(Ics),
-            X = al_at(InvXs, I),
+            Y = al_at(InvYs, I),
             A1 = case (al_car(Ck) =:= reg) of
-                true -> xa_be_x64_avx_s2_bcast(X, al_cdr(Ck), Acc);
-                false -> xa_be_x64_avx_s2_bcast_imm(X, al_cdr(Ck), Tmp, Acc)
+                true -> xa_be_x64_avx_v256_bcast(Y, al_cdr(Ck), Acc);
+                false -> xa_be_x64_avx_v256_bcast_imm(Y, al_cdr(Ck), Tmp, Acc)
             end,
             Mh = maps:get(I, MhiM, nil),
             A2 = case (Mh =:= nil orelse Mh =:= []) of
                 true -> A1;
-                false -> al_cons([155, Mh, X, 177], A1)
+                false -> al_cons([255, Mh, Y, 177], A1)
             end,
-            xa_be_x64_avx_emit_consts(al_cdr(Ics), al_wrap((I + 1)), InvXs, MhiM, Tmp, A2)
+            xa_be_x64_avx_emit_consts(al_cdr(Ics), al_wrap((I + 1)), InvYs, MhiM, Tmp, A2)
     end.
 
-%% Emit SSE2 preheader broadcasts for all deduplicated `pmuludq` shift multipliers in `sh-ks`.
+%% Emit 256-bit `ones` (`vpcmpeqb`) and `zero` (`vpxor`) constant masks when needed by `not`/`neg`.
 % local
-xa_be_x64_avx_emit_sh_ks(ShKs, ShM, Tmp, Acc) ->
-    case (ShKs =:= nil orelse ShKs =:= []) of
+xa_be_x64_avx_emit_v256_masks(Pins, Acc) ->
+    Oy = al_at(Pins, 2),
+    A1 = case (Oy < 0) of
         true -> Acc;
-        false ->
-            M = al_car(ShKs),
-            X = maps:get(M, ShM, nil),
-            xa_be_x64_avx_emit_sh_ks(al_cdr(ShKs), ShM, Tmp, xa_be_x64_avx_s2_bcast_imm(X, M, Tmp, Acc))
-    end.
-
-%% Emit `pshufb` shuffle masks (`h2l` and `l2h`), `ones` (`pcmpeqb`), and `zero` (`pxor`) using Stage-0-safe fixnums.
-% local
-xa_be_x64_avx_emit_s2_masks(Pins, Tmp, Acc) ->
-    H2l = al_at(Pins, 3),
-    A1 = case (H2l < 0) of
-        true -> Acc;
-        false -> [[85, H2l, 0] | [[79, 0, Tmp] | [[4, Tmp, -4042388212] | [[79, H2l, Tmp] | al_cons([4, Tmp, -4177132284], Acc)]]]]
+        false -> al_cons([131, Oy, Oy, Oy], Acc)
     end,
-    L2h = al_at(Pins, 4),
-    A2 = case (L2h < 0) of
+    Zy = al_at(Pins, 3),
+    case (Zy < 0) of
         true -> A1;
-        false -> [[85, L2h, 0] | [[79, 0, Tmp] | [[12, Tmp, 1] | [[34, Tmp, 32] | [[4, Tmp, 185207049] | [[79, L2h, Tmp] | [[12, Tmp, 1] | [[34, Tmp, 32] | al_cons([4, Tmp, 50462977], A1)]]]]]]]]
-    end,
-    Ox = al_at(Pins, 5),
-    A3 = case (Ox < 0) of
-        true -> A2;
-        false -> al_cons([82, Ox, Ox], A2)
-    end,
-    Zx = al_at(Pins, 6),
-    case (Zx < 0) of
-        true -> A3;
-        false -> al_cons([168, Zx, Zx], A3)
+        false -> al_cons([113, Zy, Zy, Zy], A1)
     end.
 
-%% Emit SSE2 IV delta broadcasts `xd = (2^doublings) * D` for each IV in `ivs`.
+%% Broadcast `1 * D` into each IV's delta YMM register `delta-m[r]`.
 % local
-% -spec xa_be_x64_avx_emit_deltas(any(), any(), integer(), any(), any()) -> any().
-xa_be_x64_avx_emit_deltas(Ivs, DeltaM, Doublings, Tmp, Acc) ->
+xa_be_x64_avx_emit_deltas1(Ivs, DeltaM, Tmp, Acc) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> Acc;
         false ->
             Ent = al_car(Ivs),
             R = al_car(Ent),
             D = al_cdr(Ent),
-            Xd = maps:get(R, DeltaM, nil),
+            Yd = maps:get(R, DeltaM, nil),
             _Th1 = Acc,
             _Th2 = xa_be_x64_avx_emit_aff(Tmp, nil, al_nth(1, D), al_nth(2, D), al_nth(3, D), _Th1),
-            _Th3 = xa_be_x64_avx_s2_bcast(Xd, Tmp, _Th2),
-            _Th4 = xa_be_x64_avx_double_x(Xd, Doublings, _Th3),
-            xa_be_x64_avx_emit_deltas(al_cdr(Ivs), DeltaM, Doublings, Tmp, _Th4)
+            _Th3 = xa_be_x64_avx_v256_bcast(Yd, Tmp, _Th2),
+            xa_be_x64_avx_emit_deltas1(al_cdr(Ivs), DeltaM, Tmp, _Th3)
     end.
 
-%% Double `xmm_x` `k` times via `(192 x x)` (`paddq`).
+%% Scale every IV delta YMM in `delta-m` from `1 * D` to `scale-k * D` (`1..4`).
 % local
-% -spec xa_be_x64_avx_double_x(any(), integer(), any()) -> any().
-xa_be_x64_avx_double_x(X, K, Acc) ->
-    case (K =< 0) of
+% -spec xa_be_x64_avx_scale_deltas(any(), any(), integer(), any()) -> any().
+xa_be_x64_avx_scale_deltas(Ivs, DeltaM, ScaleK, Acc) ->
+    case (Ivs =:= nil orelse Ivs =:= []) of
         true -> Acc;
-        false -> xa_be_x64_avx_double_x(X, al_wrap((K - 1)), al_cons([192, X, X], Acc))
+        false ->
+            xa_be_x64_avx_scale_deltas(
+                al_cdr(Ivs),
+                DeltaM,
+                ScaleK,
+                xa_be_x64_avx_scale_y(maps:get(al_car(al_car(Ivs)), DeltaM, nil), ScaleK, Acc)
+            )
     end.
 
-%% Pack one 2-lane SSE2 vector `[r + oa, r + ob]` (with optional `+ D` shift when `add-d-p`) into `xmm_x`.
+%% Pack four 64-bit lanes `[r+o0, r+o1, r+o2, r+o3]` into `ymm_y` (`y >= 2`) via 100% VEX ops using scratch `ymm0`/`ymm1`/`tmp`.
 % local
-xa_be_x64_avx_pack2(X, R, Oa, Ob, D, AddDP, Tmp, Acc) ->
-    A0 = xa_be_x64_avx_emit_aff(Tmp, R, al_nth(1, Oa), al_nth(2, Oa), al_nth(3, Oa), Acc),
-    A1 = case al_truthy(AddDP) of
-        true -> xa_be_x64_avx_emit_aff_add(Tmp, D, A0);
-        false -> A0
-    end,
-    A2 = al_cons([79, X, Tmp], A1),
-    A3 = xa_be_x64_avx_emit_aff(Tmp, R, al_nth(1, Ob), al_nth(2, Ob), al_nth(3, Ob), A2),
-    A4 = case al_truthy(AddDP) of
-        true -> xa_be_x64_avx_emit_aff_add(Tmp, D, A3);
-        false -> A3
-    end,
-    [[85, X, 0] | al_cons([79, 0, Tmp], A4)].
+xa_be_x64_avx_pack4(Y, R, O0, O1, O2, O3, Tmp, Acc) ->
+    A0 = al_cons([259, Y, Tmp], xa_be_x64_avx_emit_aff(Tmp, R, al_nth(1, O0), al_nth(2, O0), al_nth(3, O0), Acc)),
+    A1 = [[252, Y, Y, 0] | al_cons([259, 0, Tmp], xa_be_x64_avx_emit_aff(Tmp, R, al_nth(1, O1), al_nth(2, O1), al_nth(3, O1), A0))],
+    A2 = al_cons([259, 0, Tmp], xa_be_x64_avx_emit_aff(Tmp, R, al_nth(1, O2), al_nth(2, O2), al_nth(3, O2), A1)),
+    A3 = [[252, 0, 0, 1] | al_cons([259, 1, Tmp], xa_be_x64_avx_emit_aff(Tmp, R, al_nth(1, O3), al_nth(2, O3), al_nth(3, O3), A2))],
+    al_cons([257, Y, Y, 0, 1], A3).
+
+%% Pack 4-lane AVX2 IV vectors `iv0` (and `iv1 = iv0 + D` when `nv = 2`), optionally shifting `iv0` by `+D` for hybrid modes.
+% local
+% -spec xa_be_x64_avx_pack_ivs(any(), any(), any(), any(), any(), integer(), any(), any(), any()) -> any().
+xa_be_x64_avx_pack_ivs(IvVecs, I, Iv0Ys, Iv1Ys, DeltaM, Nv, Shift0P, Tmp, Acc) ->
+    case (IvVecs =:= nil orelse IvVecs =:= []) of
+        true -> Acc;
+        false ->
+            Ivk = al_car(IvVecs),
+            R = al_nth(0, Ivk),
+            Y0 = al_at(Iv0Ys, I),
+            Yd = maps:get(R, DeltaM, nil),
+            A1 = xa_be_x64_avx_pack4(Y0, R, al_nth(1, Ivk), al_nth(2, Ivk), al_nth(3, Ivk), al_nth(4, Ivk), Tmp, Acc),
+            A2 = case al_truthy(Shift0P) of
+                true -> al_cons([172, Y0, Y0, Yd], A1);
+                false -> A1
+            end,
+            A3 = case (Nv =:= 2) of
+                true -> al_cons([172, al_at(Iv1Ys, I), Y0, Yd], A2);
+                false -> A2
+            end,
+            xa_be_x64_avx_pack_ivs(al_cdr(IvVecs), al_wrap((I + 1)), Iv0Ys, Iv1Ys, DeltaM, Nv, Shift0P, Tmp, A3)
+    end.
 
 %% Add invariant affine delta `d = (nil pos neg imm)` into GPR `tmp`.
 % local
@@ -4158,30 +4061,45 @@ xa_be_x64_avx_emit_aff_add(Tmp, D, Acc) ->
         false -> al_cons([11, Tmp, Im], A2)
     end.
 
-%% Emit identity initialization (`0` via `pxor`, `-1` via `pcmpeqb`) for each SSE2 accumulator in `acc-roots`.
+%% Emit identity initialization (`0` via `vpxor`, `-1` via `vpcmpeqb`) for each 256-bit AVX2 accumulator in `acc-roots`.
 % local
-xa_be_x64_avx_emit_acc_inits(AccRoots, I, AccXs, Acc) ->
+xa_be_x64_avx_emit_acc_inits(AccRoots, I, AccYs, Acc) ->
     case (AccRoots =:= nil orelse AccRoots =:= []) of
         true -> Acc;
         false ->
             Rop = al_nth(1, al_car(AccRoots)),
-            Xa = al_at(AccXs, I),
+            Ya = al_at(AccYs, I),
             Ins = case (Rop =:= 'and') of
-                true -> [82, Xa, Xa];
-                false -> [168, Xa, Xa]
+                true -> [131, Ya, Ya, Ya];
+                false -> [113, Ya, Ya, Ya]
             end,
-            xa_be_x64_avx_emit_acc_inits(al_cdr(AccRoots), al_wrap((I + 1)), AccXs, al_cons(Ins, Acc))
+            xa_be_x64_avx_emit_acc_inits(al_cdr(AccRoots), al_wrap((I + 1)), AccYs, al_cons(Ins, Acc))
     end.
 
-%% Emit common SSE2 preheader constants, shift multipliers, masks, and IV deltas (with `doublings` on `D`).
+%% Emit common 256-bit AVX2 preheader: constants, masks, `1*D` deltas, packed IVs (`iv0`/`iv1`), scaled deltas, and acc inits.
 % local
-% -spec xa_be_x64_avx_emit_s2_base(any(), any(), any(), integer(), any(), any()) -> any().
-xa_be_x64_avx_emit_s2_base(Plan, Info, Pins, Doublings, Tmp, Acc) ->
-    _Th1 = Acc,
-    _Th2 = xa_be_x64_avx_emit_consts(al_nth(2, Plan), 0, al_at(Pins, 0), al_at(Pins, 1), Tmp, _Th1),
-    _Th3 = xa_be_x64_avx_emit_sh_ks(al_nth(7, Info), al_at(Pins, 2), Tmp, _Th2),
-    _Th4 = xa_be_x64_avx_emit_s2_masks(Pins, Tmp, _Th3),
-    xa_be_x64_avx_emit_deltas(al_nth(4, Plan), al_at(Pins, 7), Doublings, Tmp, _Th4).
+% -spec xa_be_x64_avx_emit_v256_pre(any(), any(), integer(), any(), integer(), any(), any()) -> any().
+xa_be_x64_avx_emit_v256_pre(Plan, Pins, Nv, Shift0P, ScaleK, Tmp, Acc) ->
+    A1 = xa_be_x64_avx_emit_consts(al_nth(2, Plan), 0, al_at(Pins, 0), al_at(Pins, 1), Tmp, Acc),
+    A2 = xa_be_x64_avx_emit_v256_masks(Pins, A1),
+    A3 = xa_be_x64_avx_emit_deltas1(al_nth(4, Plan), al_at(Pins, 4), Tmp, A2),
+    A4 = xa_be_x64_avx_pack_ivs(
+        al_nth(1, Plan),
+        0,
+        al_at(Pins, 5),
+        al_at(Pins, 6),
+        al_at(Pins, 4),
+        Nv,
+        Shift0P,
+        Tmp,
+        A3
+    ),
+    A5 = xa_be_x64_avx_scale_deltas(al_nth(4, Plan), al_at(Pins, 4), ScaleK, A4),
+    A6 = xa_be_x64_avx_emit_acc_inits(al_nth(3, Plan), 0, al_at(Pins, 7), A5),
+    case (Nv =:= 2) of
+        true -> xa_be_x64_avx_emit_acc_inits(al_nth(3, Plan), 0, al_at(Pins, 8), A6);
+        false -> A6
+    end.
 
 %% Copy an `i64-vec` of length `n` into a fresh `i64-vec`.
 % local
@@ -4191,9 +4109,9 @@ xa_be_x64_avx_copy_iv(Src, I, N, Dst) ->
         false -> xa_be_x64_avx_copy_iv(Src, al_wrap((I + 1)), N, i64_vec_set(Dst, I, al_at(Src, I)))
     end.
 
-%% Decrement remaining use of `cid`: frees dead temp XMM, or advances IV via `paddq` on final consumer.
+%% Decrement remaining use of `cid`: frees dead temp YMM, or advances IV via `vpaddq` on final consumer.
 % local
-xa_be_x64_avx_s2_dec(Cid, KeepX, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, Free, Acc) ->
+xa_be_x64_avx_v256_dec(Cid, KeepY, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, Free, Acc) ->
     R1 = al_wrap((al_at(Rem, Cid) - 1)),
     Rem1 = i64_vec_set(Rem, Cid, R1),
     Nd = al_at(Tdag, Cid),
@@ -4204,14 +4122,14 @@ xa_be_x64_avx_s2_dec(Cid, KeepX, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, Fr
         Ivr1 = i64_vec_set(IvRem, Idx, Ir1),
         case (Ir1 =:= 0) of
             true ->
-                Xiv = al_at(IvXs, Idx),
-                Xd = maps:get(al_nth(0, al_nth(Idx, IvVecs)), DeltaM, nil),
-                [Rem1, Ivr1, Free, al_cons([192, Xiv, Xd], Acc)];
+                Yiv = al_at(IvYs, Idx),
+                Yd = maps:get(al_nth(0, al_nth(Idx, IvVecs)), DeltaM, nil),
+                [Rem1, Ivr1, Free, al_cons([172, Yiv, Yiv, Yd], Acc)];
             false -> [Rem1, Ivr1, Free, Acc]
         end;
         false -> case (Tag =:= inv) of
             true -> [Rem1, IvRem, Free, Acc];
-            false -> case ((R1 =:= 0) andalso (not (al_at(Loc, Cid) =:= KeepX))) of
+            false -> case ((R1 =:= 0) andalso (not (al_at(Loc, Cid) =:= KeepY))) of
                 true -> [Rem1, IvRem, al_cons(al_at(Loc, Cid), Free), Acc];
                 false -> [Rem1, IvRem, Free, Acc]
             end
@@ -4224,112 +4142,59 @@ xa_be_x64_avx_temp_dies_p(Cid, Tdag, Rem) ->
     Tag = al_car(al_at(Tdag, Cid)),
     ((not (Tag =:= iv)) andalso (not (Tag =:= inv)) andalso (al_at(Rem, Cid) =:= 1)).
 
-%% Emit first-class SSE2/SSSE3 64-bit shift or rotate `(op ra k)` (2×64-bit lanes); returns `(list dst rem iv-rem free acc)` or nil.
+%% Emit first-class 256-bit AVX2 64-bit shift or rotate `(op ra k)` (4×64-bit lanes); returns `(list dst rem iv-rem free acc)` or nil.
 % local
-xa_be_x64_avx_emit_s2_sh(Op, A, K, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, DeltaM, Free, Acc) ->
+xa_be_x64_avx_emit_v256_sh(Op, A, K, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, Free, Acc) ->
     Ra = al_at(Loc, A),
     Reuse = xa_be_x64_avx_temp_dies_p(A, Tdag, Rem),
-    H2l = al_at(Pins, 3),
-    L2h = al_at(Pins, 4),
-    case (K =:= 32) of
-        true -> case ((not al_truthy(Reuse)) andalso (Free =:= nil orelse Free =:= [])) of
+    case ((Op =:= ror) andalso (not (K =:= 32))) of
+        true -> case ((Free =:= nil orelse Free =:= []) orelse
+            ((not al_truthy(Reuse)) andalso al_null(al_cdr(Free)))) of
             true -> nil;
             false ->
-                Dst = case al_truthy(Reuse) of
+                T0 = case al_truthy(Reuse) of
                     true -> Ra;
                     false -> al_car(Free)
                 end,
+                T1 = case al_truthy(Reuse) of
+                    true -> al_car(Free);
+                    false -> al_car(al_cdr(Free))
+                end,
                 F1 = case al_truthy(Reuse) of
-                    true -> Free;
-                    false -> al_cdr(Free)
+                    true -> al_cdr(Free);
+                    false -> al_cdr(al_cdr(Free))
                 end,
-                _Th1 = case (Op =:= ror) of
-                    true -> al_cons([155, Dst, Ra, 177], Acc);
-                    false -> case (Op =:= shr) of
-                        true -> al_cons([156, Dst, H2l], case al_truthy(Reuse) of
-    true -> Acc;
-    false -> al_cons([152, Dst, Ra], Acc)
-end);
-                        false -> al_cons([156, Dst, L2h], case al_truthy(Reuse) of
-    true -> Acc;
-    false -> al_cons([152, Dst, Ra], Acc)
-end)
-                    end
-                end,
-                _Th2 = xa_be_x64_avx_s2_dec(A, Dst, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F1, _Th1),
-                al_cons(Dst, _Th2)
+                A1 = [[174, T0, T0, T1] | [[253, T0, Ra, K] | al_cons([254, T1, Ra, al_wrap((64 - K))], Acc)]],
+                al_cons(T0, xa_be_x64_avx_v256_dec(A, T0, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, al_cons(T1, F1), A1))
         end;
-        false -> case (((Op =:= shr) orelse (Op =:= shl)) andalso (K > 32)) of
-            true -> case ((not al_truthy(Reuse)) andalso (Free =:= nil orelse Free =:= [])) of
-                true -> nil;
-                false ->
-                    Dst_1 = case al_truthy(Reuse) of
-                        true -> Ra;
-                        false -> al_car(Free)
-                    end,
-                    F1_1 = case al_truthy(Reuse) of
-                        true -> Free;
-                        false -> al_cdr(Free)
-                    end,
-                    Xc = maps:get(xa_be_x64_avx_sh_mult(Op, K), al_at(Pins, 2), nil),
-                    _Th1_1 = case (Op =:= shr) of
-                        true -> [[156, Dst_1, H2l] | [[205, Dst_1, Xc] | al_cons([155, Dst_1, Ra, 177], Acc)]];
-                        false ->
-                            [[156, Dst_1, L2h] | al_cons([205, Dst_1, Xc], case al_truthy(Reuse) of
-    true -> Acc;
-    false -> al_cons([152, Dst_1, Ra], Acc)
-end)]
-                    end,
-                    _Th2_1 = xa_be_x64_avx_s2_dec(A, Dst_1, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F1_1, _Th1_1),
-                    al_cons(Dst_1, _Th2_1)
-            end;
-            false -> case ((Free =:= nil orelse Free =:= []) orelse
-                ((not al_truthy(Reuse)) andalso al_null(al_cdr(Free)))) of
-                true -> nil;
-                false ->
-                    T0 = case al_truthy(Reuse) of
-                        true -> Ra;
-                        false -> al_car(Free)
-                    end,
-                    T1 = case al_truthy(Reuse) of
-                        true -> al_car(Free);
-                        false -> al_car(al_cdr(Free))
-                    end,
-                    F1_2 = case al_truthy(Reuse) of
-                        true -> al_cdr(Free);
-                        false -> al_cdr(al_cdr(Free))
-                    end,
-                    Xc_1 = maps:get(xa_be_x64_avx_sh_mult(Op, K), al_at(Pins, 2), nil),
-                    A0 = al_cons([155, T1, Ra, 177], Acc),
-                    A1 = case al_truthy(Reuse) of
-                        true -> A0;
-                        false -> al_cons([152, T0, Ra], A0)
-                    end,
-                    A2 = [[205, T1, Xc_1] | al_cons([205, T0, Xc_1], A1)],
-                    _Th1_2 = case ((Op =:= ror) andalso (K > 32)) of
-                        true -> [[83, T0, T1] | al_cons([155, T1, T1, 177], A2)];
-                        false -> case (Op =:= ror) of
-                            true -> [[83, T0, T1] | al_cons([155, T0, T0, 177], A2)];
-                            false -> case (Op =:= shr) of
-                                true -> [[83, T0, T1] | al_cons([156, T0, H2l], A2)];
-                                false -> [[83, T0, T1] | al_cons([156, T1, L2h], A2)]
-                            end
-                        end
-                    end,
-                    _Th2_2 = xa_be_x64_avx_s2_dec(A, T0, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, al_cons(T1, F1_2), _Th1_2),
-                    al_cons(T0, _Th2_2)
-            end
+        false -> case ((not al_truthy(Reuse)) andalso (Free =:= nil orelse Free =:= [])) of
+            true -> nil;
+            false -> Dst = case al_truthy(Reuse) of
+                true -> Ra;
+                false -> al_car(Free)
+            end,
+            F1_1 = case al_truthy(Reuse) of
+                true -> Free;
+                false -> al_cdr(Free)
+            end,
+            Ins = case (Op =:= shr) of
+                true -> [253, Dst, Ra, K];
+                false -> case (Op =:= shl) of
+                    true -> [254, Dst, Ra, K];
+                    false -> [255, Dst, Ra, 177]
+                end
+            end,
+            al_cons(Dst, xa_be_x64_avx_v256_dec(A, Dst, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, F1_1, al_cons(Ins, Acc)))
         end
     end.
 
-%% Emit first-class SSE2/SSSE3 64-bit multiply `(a * b)` mod 2^64 (invariant or variable); returns `(list dst rem iv-rem free acc)` or nil.
+%% Emit first-class 256-bit AVX2 64-bit multiply `(a * b)` mod 2^64 (invariant or variable); returns `(list dst rem iv-rem free acc)` or nil.
 % local
-xa_be_x64_avx_emit_s2_mul(A, B, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, DeltaM, Free, Acc) ->
+xa_be_x64_avx_emit_v256_mul(A, B, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvYs, DeltaM, Free, Acc) ->
     Na = al_at(Tdag, A),
     Nb = al_at(Tdag, B),
     InvB = (al_car(Nb) =:= inv),
     InvA = ((not al_truthy(InvB)) andalso (al_car(Na) =:= inv)),
-    L2h = al_at(Pins, 4),
     case (al_truthy(InvB) orelse al_truthy(InvA)) of
         true -> Xid = case al_truthy(InvB) of
             true -> A;
@@ -4344,8 +4209,8 @@ xa_be_x64_avx_emit_s2_mul(A, B, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, Delta
     false -> Na
 end),
         Rx = al_at(Loc, Xid),
-        Xm = al_at(al_at(Pins, 0), InvIdx),
-        Xmh = maps:get(InvIdx, al_at(Pins, 1), nil),
+        Ym = al_at(al_at(Pins, 0), InvIdx),
+        Ymh = maps:get(InvIdx, al_at(Pins, 1), nil),
         ReuseX = xa_be_x64_avx_temp_dies_p(Xid, Tdag, Rem),
         case ((Free =:= nil orelse Free =:= []) orelse
             al_null(al_cdr(Free)) orelse
@@ -4368,15 +4233,10 @@ end),
                     true -> al_cdr(al_cdr(Free));
                     false -> al_cdr(al_cdr(al_cdr(Free)))
                 end,
-                A0 = [[152, T2, Rx] | al_cons([155, T1, Rx, 177], Acc)],
-                A1 = case al_truthy(ReuseX) of
-                    true -> A0;
-                    false -> al_cons([152, T0, Rx], A0)
-                end,
-                A2 = [[192, T0, T2] | [[156, T2, L2h] | [[154, T2, T1] | [[205, T2, Xmh] | [[205, T1, Xm] | al_cons([205, T0, Xm], A1)]]]]],
+                A1 = [[172, T0, T0, T1] | [[254, T1, T1, 32] | [[172, T1, T1, T2] | [[251, T1, T1, Ym] | [[251, T0, Rx, Ym] | [[251, T2, Rx, Ymh] | al_cons([255, T1, Rx, 177], Acc)]]]]]],
                 F2 = [T1 | al_cons(T2, F1)],
-                D1 = xa_be_x64_avx_s2_dec(Xid, T0, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F2, A2),
-                D2 = xa_be_x64_avx_s2_dec(
+                D1 = xa_be_x64_avx_v256_dec(Xid, T0, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, F2, A1),
+                D2 = xa_be_x64_avx_v256_dec(
                     Mid,
                     T0,
                     Tdag,
@@ -4384,7 +4244,7 @@ end),
                     al_nth(0, D1),
                     al_nth(1, D1),
                     Loc,
-                    IvXs,
+                    IvYs,
                     DeltaM,
                     al_nth(2, D1),
                     al_nth(3, D1)
@@ -4401,10 +4261,10 @@ end),
             T1_1 = al_car(al_cdr(Free)),
             T2_1 = al_nth(2, Free),
             F1_1 = al_cdr(al_cdr(al_cdr(Free))),
-            A1_1 = [[192, T0_1, T2_1] | [[205, T0_1, Rb] | [[152, T0_1, Ra] | [[156, T2_1, L2h] | [[154, T2_1, T1_1] | [[205, T2_1, Ra] | [[205, T1_1, Rb] | [[155, T2_1, Rb, 177] | al_cons([155, T1_1, Ra, 177], Acc)]]]]]]]],
+            A1_1 = [[172, T0_1, T0_1, T1_1] | [[254, T1_1, T1_1, 32] | [[172, T1_1, T1_1, T2_1] | [[251, T0_1, Ra, Rb] | [[251, T2_1, T2_1, Ra] | [[251, T1_1, T1_1, Rb] | [[255, T2_1, Rb, 177] | al_cons([255, T1_1, Ra, 177], Acc)]]]]]]],
             F2_1 = [T1_1 | al_cons(T2_1, F1_1)],
-            D1_1 = xa_be_x64_avx_s2_dec(A, T0_1, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F2_1, A1_1),
-            D2_1 = xa_be_x64_avx_s2_dec(
+            D1_1 = xa_be_x64_avx_v256_dec(A, T0_1, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, F2_1, A1_1),
+            D2_1 = xa_be_x64_avx_v256_dec(
                 B,
                 T0_1,
                 Tdag,
@@ -4412,7 +4272,7 @@ end),
                 al_nth(0, D1_1),
                 al_nth(1, D1_1),
                 Loc,
-                IvXs,
+                IvYs,
                 DeltaM,
                 al_nth(2, D1_1),
                 al_nth(3, D1_1)
@@ -4421,50 +4281,39 @@ end),
         end
     end.
 
-%% Emit one SSE2 template DAG node `i`, returning `(list loc rem iv-rem free acc)` or nil on XMM exhaustion.
+%% Emit one 256-bit AVX2 template DAG node `i`, returning `(list loc rem iv-rem free acc)` or nil on YMM exhaustion.
 % local
-xa_be_x64_avx_emit_s2_node(I, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, DeltaM, Free, Acc) ->
+xa_be_x64_avx_emit_v256_node(I, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvYs, DeltaM, Free, Acc) ->
     Nd = al_at(Tdag, I),
     Tag = al_car(Nd),
     case (Tag =:= iv) of
-        true -> [i64_vec_set(Loc, I, al_at(IvXs, al_nth(1, Nd))), Rem, IvRem, Free, Acc];
+        true -> [i64_vec_set(Loc, I, al_at(IvYs, al_nth(1, Nd))), Rem, IvRem, Free, Acc];
         false -> case (Tag =:= inv) of
             true -> [i64_vec_set(Loc, I, al_at(al_at(Pins, 0), al_nth(1, Nd))), Rem, IvRem, Free, Acc];
             false -> case (Tag =:= un) of
                 true -> Op = al_nth(1, Nd),
                 A = al_nth(2, Nd),
                 Ra = al_at(Loc, A),
-                case (Op =:= 'not') of
-                    true -> Reuse = xa_be_x64_avx_temp_dies_p(A, Tdag, Rem),
-                    case ((not al_truthy(Reuse)) andalso (Free =:= nil orelse Free =:= [])) of
-                        true -> nil;
-                        false ->
-                            Dst = case al_truthy(Reuse) of
-                                true -> Ra;
-                                false -> al_car(Free)
-                            end,
-                            F1 = case al_truthy(Reuse) of
-                                true -> Free;
-                                false -> al_cdr(Free)
-                            end,
-                            _Th1 = al_cons([168, Dst, al_at(Pins, 5)], case al_truthy(Reuse) of
-    true -> Acc;
-    false -> al_cons([152, Dst, Ra], Acc)
-end),
-                            _Th2 = xa_be_x64_avx_s2_dec(A, Dst, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F1, _Th1),
-                            al_cons(i64_vec_set(Loc, I, Dst), _Th2)
-                    end;
-                    false -> case (Free =:= nil orelse Free =:= []) of
-                        true -> nil;
-                        false -> Dst_1 = al_car(Free),
-                        F1_1 = al_cdr(Free),
-                        _Th1_1 = [[193, Dst_1, Ra] | al_cons([152, Dst_1, al_at(Pins, 6)], Acc)],
-                        _Th2_1 = xa_be_x64_avx_s2_dec(A, Dst_1, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F1_1, _Th1_1),
-                        al_cons(i64_vec_set(Loc, I, Dst_1), _Th2_1)
-                    end
+                Reuse = xa_be_x64_avx_temp_dies_p(A, Tdag, Rem),
+                case ((not al_truthy(Reuse)) andalso (Free =:= nil orelse Free =:= [])) of
+                    true -> nil;
+                    false ->
+                        Dst = case al_truthy(Reuse) of
+                            true -> Ra;
+                            false -> al_car(Free)
+                        end,
+                        F1 = case al_truthy(Reuse) of
+                            true -> Free;
+                            false -> al_cdr(Free)
+                        end,
+                        Ins = case (Op =:= 'not') of
+                            true -> [113, Dst, Ra, al_at(Pins, 2)];
+                            false -> [249, Dst, al_at(Pins, 3), Ra]
+                        end,
+                        al_cons(i64_vec_set(Loc, I, Dst), xa_be_x64_avx_v256_dec(A, Dst, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, F1, al_cons(Ins, Acc)))
                 end;
                 false -> case (Tag =:= sh) of
-                    true -> Sr = xa_be_x64_avx_emit_s2_sh(
+                    true -> Sr = xa_be_x64_avx_emit_v256_sh(
                         al_nth(1, Nd),
                         al_nth(2, Nd),
                         al_nth(3, Nd),
@@ -4473,8 +4322,7 @@ end),
                         Rem,
                         IvRem,
                         Loc,
-                        Pins,
-                        IvXs,
+                        IvYs,
                         DeltaM,
                         Free,
                         Acc
@@ -4488,7 +4336,7 @@ end),
                     B = al_nth(3, Nd),
                     case (Op_1 =:= mul) of
                         true ->
-                            Mr = xa_be_x64_avx_emit_s2_mul(A_1, B, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, DeltaM, Free, Acc),
+                            Mr = xa_be_x64_avx_emit_v256_mul(A_1, B, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvYs, DeltaM, Free, Acc),
                             case (Mr =:= nil orelse Mr =:= []) of
                                 true -> nil;
                                 false -> al_cons(i64_vec_set(Loc, I, al_car(Mr)), al_cdr(Mr))
@@ -4497,48 +4345,38 @@ end),
                             Ra_1 = al_at(Loc, A_1),
                             Rb = al_at(Loc, B),
                             RaOk = xa_be_x64_avx_temp_dies_p(A_1, Tdag, Rem),
-                            RbOk = case (not al_truthy(RaOk)) of
-                                true ->
-                                    case (not (Op_1 =:= sub)) of true -> xa_be_x64_avx_temp_dies_p(B, Tdag, Rem); false -> nil end;
-                                false -> nil
-                            end,
+                            RbOk = case (not al_truthy(RaOk)) of true -> xa_be_x64_avx_temp_dies_p(B, Tdag, Rem); false -> nil end,
                             Reuse_1 = case RaOk of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> RbOk end,
                             case ((not al_truthy(Reuse_1)) andalso (Free =:= nil orelse Free =:= [])) of
                                 true -> nil;
                                 false ->
-                                    Dst_2 = case al_truthy(RaOk) of
+                                    Dst_1 = case al_truthy(RaOk) of
                                         true -> Ra_1;
                                         false -> case al_truthy(RbOk) of
                                             true -> Rb;
                                             false -> al_car(Free)
                                         end
                                     end,
-                                    F1_2 = case al_truthy(Reuse_1) of
+                                    F1_1 = case al_truthy(Reuse_1) of
                                         true -> Free;
                                         false -> al_cdr(Free)
                                     end,
-                                    A1 = case al_truthy(RaOk) of
-                                        true -> al_cons(xa_be_x64_avx_s2_bin(Op_1, Ra_1, Rb), Acc);
-                                        false -> case al_truthy(RbOk) of
-                                            true -> al_cons(xa_be_x64_avx_s2_bin(Op_1, Rb, Ra_1), Acc);
-                                            false -> [xa_be_x64_avx_s2_bin(Op_1, Dst_2, Rb) | al_cons([152, Dst_2, Ra_1], Acc)]
-                                        end
-                                    end,
-                                    D1 = xa_be_x64_avx_s2_dec(A_1, Dst_2, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, F1_2, A1),
-                                    D2 = xa_be_x64_avx_s2_dec(
+                                    A1 = al_cons(xa_be_x64_avx_v256_bin(Op_1, Dst_1, Ra_1, Rb), Acc),
+                                    D1 = xa_be_x64_avx_v256_dec(A_1, Dst_1, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, F1_1, A1),
+                                    D2 = xa_be_x64_avx_v256_dec(
                                         B,
-                                        Dst_2,
+                                        Dst_1,
                                         Tdag,
                                         IvVecs,
                                         al_nth(0, D1),
                                         al_nth(1, D1),
                                         Loc,
-                                        IvXs,
+                                        IvYs,
                                         DeltaM,
                                         al_nth(2, D1),
                                         al_nth(3, D1)
                                     ),
-                                    al_cons(i64_vec_set(Loc, I, Dst_2), D2)
+                                    al_cons(i64_vec_set(Loc, I, Dst_1), D2)
                             end
                     end
                 end
@@ -4546,17 +4384,17 @@ end),
         end
     end.
 
-%% Emit all SSE2 DAG nodes `0..n-1`, returning `(list loc rem iv-rem free acc)` or nil.
+%% Emit all 256-bit AVX2 DAG nodes `0..n-1`, returning `(list loc rem iv-rem free acc)` or nil.
 % local
-xa_be_x64_avx_emit_s2_loop(I, N, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, DeltaM, Free, Acc) ->
+xa_be_x64_avx_emit_v256_loop(I, N, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvYs, DeltaM, Free, Acc) ->
     case (I >= N) of
         true -> [Loc, Rem, IvRem, Free, Acc];
         false ->
-            R = xa_be_x64_avx_emit_s2_node(I, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, DeltaM, Free, Acc),
+            R = xa_be_x64_avx_emit_v256_node(I, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvYs, DeltaM, Free, Acc),
             case (R =:= nil orelse R =:= []) of
                 true -> nil;
                 false ->
-                    xa_be_x64_avx_emit_s2_loop(
+                    xa_be_x64_avx_emit_v256_loop(
                         al_wrap((I + 1)),
                         N,
                         Tdag,
@@ -4565,7 +4403,7 @@ xa_be_x64_avx_emit_s2_loop(I, N, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, Delt
                         al_nth(2, R),
                         al_nth(0, R),
                         Pins,
-                        IvXs,
+                        IvYs,
                         DeltaM,
                         al_nth(3, R),
                         al_nth(4, R)
@@ -4573,19 +4411,31 @@ xa_be_x64_avx_emit_s2_loop(I, N, Tdag, IvVecs, Rem, IvRem, Loc, Pins, IvXs, Delt
             end
     end.
 
-%% Fold each DAG accumulator root into its SSE2 accumulator `acc-xs[j]`.
+%% Fold each DAG accumulator root into its 256-bit AVX2 accumulator `acc-ys[j]`.
 % local
-xa_be_x64_avx_emit_s2_accs(Roots, J, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, AccXs, Free, Acc) ->
+xa_be_x64_avx_emit_v256_accs(Roots, J, Tdag, IvVecs, Rem, IvRem, Loc, IvYs, DeltaM, AccYs, Free, Acc) ->
     case (Roots =:= nil orelse Roots =:= []) of
         true -> Acc;
         false ->
             Rt = al_car(Roots),
             Rop = al_nth(1, Rt),
             Tid = al_nth(2, Rt),
-            Xa = al_at(AccXs, J),
-            Ins = xa_be_x64_avx_s2_bin(Rop, Xa, al_at(Loc, Tid)),
-            D1 = xa_be_x64_avx_s2_dec(Tid, -1, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM, Free, al_cons(Ins, Acc)),
-            xa_be_x64_avx_emit_s2_accs(
+            Ya = al_at(AccYs, J),
+            Ins = xa_be_x64_avx_v256_bin(Rop, Ya, Ya, al_at(Loc, Tid)),
+            D1 = xa_be_x64_avx_v256_dec(
+                Tid,
+                -1,
+                Tdag,
+                IvVecs,
+                Rem,
+                IvRem,
+                Loc,
+                IvYs,
+                DeltaM,
+                Free,
+                al_cons(Ins, Acc)
+            ),
+            xa_be_x64_avx_emit_v256_accs(
                 al_cdr(Roots),
                 al_wrap((J + 1)),
                 Tdag,
@@ -4593,24 +4443,24 @@ xa_be_x64_avx_emit_s2_accs(Roots, J, Tdag, IvVecs, Rem, IvRem, Loc, IvXs, DeltaM
                 al_nth(0, D1),
                 al_nth(1, D1),
                 Loc,
-                IvXs,
+                IvYs,
                 DeltaM,
-                AccXs,
+                AccYs,
                 al_nth(2, D1),
                 al_nth(3, D1)
             )
     end.
 
-%% Emit one complete 2-lane SSE2 DAG body + accumulator updates; returns reversed IR or nil.
+%% Emit one complete 4-lane 256-bit AVX2 DAG body + accumulator updates; returns reversed IR or nil.
 % local
-xa_be_x64_avx_emit_s2_dag(Plan, Info, Pins, IvXs, DeltaM, AccXs, Free, Acc) ->
+xa_be_x64_avx_emit_v256_dag(Plan, Info, Pins, IvYs, DeltaM, AccYs, Free, Acc) ->
     Tdag = al_nth(0, Plan),
     Nt = al_len(Tdag),
     IvVecs = al_nth(1, Plan),
     Ni = xa_list_len(IvVecs),
     Rem = xa_be_x64_avx_copy_iv(al_nth(0, Info), 0, Nt, al_vec(lists:duplicate(Nt, 0))),
     IvRem = xa_be_x64_avx_copy_iv(al_nth(1, Info), 0, Ni, al_vec(lists:duplicate(Ni, 0))),
-    R = xa_be_x64_avx_emit_s2_loop(
+    R = xa_be_x64_avx_emit_v256_loop(
         0,
         Nt,
         Tdag,
@@ -4619,7 +4469,7 @@ xa_be_x64_avx_emit_s2_dag(Plan, Info, Pins, IvXs, DeltaM, AccXs, Free, Acc) ->
         IvRem,
         al_vec(lists:duplicate(Nt, -1)),
         Pins,
-        IvXs,
+        IvYs,
         DeltaM,
         Free,
         Acc
@@ -4627,7 +4477,7 @@ xa_be_x64_avx_emit_s2_dag(Plan, Info, Pins, IvXs, DeltaM, AccXs, Free, Acc) ->
     case (R =:= nil orelse R =:= []) of
         true -> nil;
         false ->
-            xa_be_x64_avx_emit_s2_accs(
+            xa_be_x64_avx_emit_v256_accs(
                 al_nth(3, Plan),
                 0,
                 Tdag,
@@ -4635,9 +4485,9 @@ xa_be_x64_avx_emit_s2_dag(Plan, Info, Pins, IvXs, DeltaM, AccXs, Free, Acc) ->
                 al_nth(1, R),
                 al_nth(2, R),
                 al_nth(0, R),
-                IvXs,
+                IvYs,
                 DeltaM,
-                AccXs,
+                AccYs,
                 al_nth(3, R),
                 al_nth(4, R)
             )
@@ -4928,7 +4778,7 @@ xa_be_x64_avx_stash_gprs(Cands, Forbid, FreeXs, Need, Acc) ->
             end
     end.
 
-%% Emit `(79 x r)` saves for stashed `(r . x)` pairs, prepended onto reversed `acc`.
+%% Emit `(259 x r)` (`vmovq xmm, r`) saves for stashed `(r . x)` pairs, prepended onto reversed `acc`.
 % local
 xa_be_x64_avx_emit_stashes(Stashes, Acc) ->
     case (Stashes =:= nil orelse Stashes =:= []) of
@@ -4936,11 +4786,11 @@ xa_be_x64_avx_emit_stashes(Stashes, Acc) ->
         false ->
             xa_be_x64_avx_emit_stashes(
                 al_cdr(Stashes),
-                al_cons([79, al_cdr(al_car(Stashes)), al_car(al_car(Stashes))], Acc)
+                al_cons([259, al_cdr(al_car(Stashes)), al_car(al_car(Stashes))], Acc)
             )
     end.
 
-%% Emit `(80 r x)` restores for stashed `(r . x)` pairs, prepended onto reversed `acc`.
+%% Emit `(260 r x)` (`vmovq r, xmm`) restores for stashed `(r . x)` pairs, prepended onto reversed `acc`.
 % local
 xa_be_x64_avx_emit_restores(Stashes, Acc) ->
     case (Stashes =:= nil orelse Stashes =:= []) of
@@ -4948,7 +4798,7 @@ xa_be_x64_avx_emit_restores(Stashes, Acc) ->
         false ->
             xa_be_x64_avx_emit_restores(
                 al_cdr(Stashes),
-                al_cons([80, al_car(al_car(Stashes)), al_cdr(al_car(Stashes))], Acc)
+                al_cons([260, al_car(al_car(Stashes)), al_cdr(al_car(Stashes))], Acc)
             )
     end.
 
@@ -4960,36 +4810,36 @@ xa_be_x64_avx_init_sc_acc(R, Rop, Acc) ->
     false -> [163, R, R]
 end, Acc).
 
-%% Merge 2nd-group SSE2 accumulators `acc1-xs` into `acc0-xs`.
+%% Merge 2nd-group 256-bit AVX2 accumulators `acc1-ys` into `acc0-ys`.
 % local
-xa_be_x64_avx_merge_accs(Roots, J, Acc0Xs, Acc1Xs, Acc) ->
+xa_be_x64_avx_merge_accs(Roots, J, Acc0Ys, Acc1Ys, Acc) ->
     case (Roots =:= nil orelse Roots =:= []) of
         true -> Acc;
         false ->
             Rop = al_nth(1, al_car(Roots)),
-            X0 = al_at(Acc0Xs, J),
-            X1 = al_at(Acc1Xs, J),
+            Y0 = al_at(Acc0Ys, J),
+            Y1 = al_at(Acc1Ys, J),
             xa_be_x64_avx_merge_accs(
                 al_cdr(Roots),
                 al_wrap((J + 1)),
-                Acc0Xs,
-                Acc1Xs,
-                al_cons(xa_be_x64_avx_s2_bin(Rop, X0, X1), Acc)
+                Acc0Ys,
+                Acc1Ys,
+                al_cons(xa_be_x64_avx_v256_bin(Rop, Y0, Y0, Y1), Acc)
             )
     end.
 
-%% Horizontally reduce each 2-lane SSE2 accumulator `acc0-xs[j]` into its scalar GPR `r` via `tmp`.
+%% Horizontally reduce each 4-lane 256-bit AVX2 accumulator `acc0-ys[j]` into its scalar GPR `r` via scratch `ymm0`/`tmp`.
 % local
-xa_be_x64_avx_hreduce_accs(Roots, J, Acc0Xs, Tmp, Acc) ->
+xa_be_x64_avx_hreduce_accs(Roots, J, Acc0Ys, Tmp, Acc) ->
     case (Roots =:= nil orelse Roots =:= []) of
         true -> Acc;
         false ->
             Rt = al_car(Roots),
             R = al_nth(0, Rt),
             Rop = al_nth(1, Rt),
-            X0 = al_at(Acc0Xs, J),
-            A1 = [xa_be_x64_avx_sc_bin(Rop, R, Tmp) | [[80, Tmp, X0] | [[153, X0, X0] | [xa_be_x64_avx_sc_bin(Rop, R, Tmp) | al_cons([80, Tmp, X0], Acc)]]]],
-            xa_be_x64_avx_hreduce_accs(al_cdr(Roots), al_wrap((J + 1)), Acc0Xs, Tmp, A1)
+            Y0 = al_at(Acc0Ys, J),
+            A1 = [xa_be_x64_avx_sc_bin(Rop, R, Tmp) | [[260, Tmp, Y0] | [xa_be_x64_avx_v256_bin(Rop, Y0, Y0, 0) | [[255, 0, Y0, 238] | [xa_be_x64_avx_v256_bin(Rop, Y0, Y0, 0) | al_cons([258, 0, Y0, 1], Acc)]]]]],
+            xa_be_x64_avx_hreduce_accs(al_cdr(Roots), al_wrap((J + 1)), Acc0Ys, Tmp, A1)
     end.
 
 %% Locate the first `iv-vec` entry whose base GPR is `r`, returning `(cons index lane0-offset)`.
@@ -5000,9 +4850,9 @@ xa_be_x64_avx_find_iv_vec(R, IvVecs, I) ->
         false -> xa_be_x64_avx_find_iv_vec(R, al_cdr(IvVecs), al_wrap((I + 1)))
     end.
 
-%% Recover final scalar value for each IV `r` as `lane0(xmmIV0) - off_0` (exact mod 2^64).
+%% Recover final scalar value for each IV `r` as `lane0(ymmIV0) - off_0` (exact mod 2^64).
 % local
-xa_be_x64_avx_recover_ivs(Ivs, IvVecs, Iv0Xs, Tmp, Acc) ->
+xa_be_x64_avx_recover_ivs(Ivs, IvVecs, Iv0Ys, Tmp, Acc) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> Acc;
         false ->
@@ -5010,13 +4860,13 @@ xa_be_x64_avx_recover_ivs(Ivs, IvVecs, Iv0Xs, Tmp, Acc) ->
             IvInfo = xa_be_x64_avx_find_iv_vec(R, IvVecs, 0),
             Idx = al_car(IvInfo),
             O0 = al_cdr(IvInfo),
-            A1 = al_cons([80, R, al_at(Iv0Xs, Idx)], Acc),
+            A1 = al_cons([260, R, al_at(Iv0Ys, Idx)], Acc),
             HasOff = (al_pairp(al_nth(1, O0)) orelse al_pairp(al_nth(2, O0)) orelse (not (al_nth(3, O0) =:= 0))),
             A2 = case al_truthy(HasOff) of
                 true -> al_cons([24, R, Tmp], xa_be_x64_avx_emit_aff(Tmp, nil, al_nth(1, O0), al_nth(2, O0), al_nth(3, O0), A1));
                 false -> A1
             end,
-            xa_be_x64_avx_recover_ivs(al_cdr(Ivs), IvVecs, Iv0Xs, Tmp, A2)
+            xa_be_x64_avx_recover_ivs(al_cdr(Ivs), IvVecs, Iv0Ys, Tmp, A2)
     end.
 
 %% Recover scalar IV `r` directly from live scalar `r = s_final + o0` as `r - o0` via `tmp`.
@@ -5131,7 +4981,7 @@ xa_be_x64_avx_reg_list_mask(Rs, M) ->
         false -> xa_be_x64_avx_reg_list_mask(al_cdr(Rs), (M bor al_wrap((1 bsl (al_car(Rs) band 63)))))
     end.
 
-%% Build Hybrid Mode 1 (`4s + 4v` zero-mov 2-round ping-pong = 16 lanes/iter, `vstep = 4 * step`), or nil.
+%% Build Hybrid Mode 1 (`8s + 16v` zero-mov 2-round ping-pong = 24 lanes/iter, `vstep = 6 * step`), or nil.
 % local
 xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp, Cmod) ->
     Kind = al_nth(0, Latch),
@@ -5143,7 +4993,7 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
     AccRoots = al_nth(3, Plan),
     Ivs = al_nth(4, Plan),
     U = al_nth(5, Plan),
-    S4 = al_wrap((4 * Step)),
+    S6 = al_wrap((6 * Step)),
     Ok = case (U =:= 4) of
         true ->
             case (xa_list_len(Ivs) =:= 1) of
@@ -5156,7 +5006,7 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
                                         true ->
                                             case (al_car(al_at(Tdag, 0)) =:= iv) of
                                                 true ->
-                                                    case (not al_truthy(al_nth(6, Info))) of
+                                                    case (not al_truthy(al_nth(4, Info))) of
                                                         true ->
                                                             case (al_len(Tdag) =< 6) of
                                                                 true ->
@@ -5164,12 +5014,12 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
                                                                         true ->
                                                                             case (xa_list_len(FreeGs) >= 4) of
                                                                                 true ->
-                                                                                    case al_truthy(xa_be_x64_i32_fits((4 * Step))) of
+                                                                                    case al_truthy(xa_be_x64_i32_fits((6 * Step))) of
                                                                                         true ->
                                                                                             case (not (Kind =:= 'jl-i')) of
                                                                                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                                                                                 _ ->
-                                                                                                    xa_be_x64_i32_fits((Lim - (4 * Step)))
+                                                                                                    xa_be_x64_i32_fits((Lim - (6 * Step)))
                                                                                             end;
                                                                                         false -> nil
                                                                                     end;
@@ -5212,16 +5062,16 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
                     S1 = al_nth(0, FreeGs),
                     S2 = al_nth(1, FreeGs),
                     S3 = al_nth(2, FreeGs),
-                    St8 = al_nth(3, FreeGs),
+                    St12 = al_nth(3, FreeGs),
                     RestGs = al_cdr(al_cdr(al_cdr(al_cdr(FreeGs)))),
                     NeedSt = al_wrap((3 - xa_list_len(RestGs))),
                     Fb = (ForbidSt bor xa_be_x64_avx_reg_list_mask(FreeGs, 0)),
                     Sr = case (NeedSt > 0) of
-                        true -> xa_be_x64_avx_stash_gprs([7, 8, 9, 10, 11, 0, 1, 2, 6], Fb, al_at(Pins, 12), NeedSt, nil);
-                        false -> [nil, al_at(Pins, 12)]
+                        true -> xa_be_x64_avx_stash_gprs([7, 8, 9, 10, 11, 0, 1, 2, 6], Fb, al_at(Pins, 9), NeedSt, nil);
+                        false -> [nil, al_at(Pins, 9)]
                     end,
                     Stashes = al_nth(0, Sr),
-                    Fxs = al_nth(1, Sr),
+                    Fys = al_nth(1, Sr),
                     Pool = xa_append_fast(RestGs, xa_be_x64_avx_iv_regs(Stashes, nil)),
                     case (xa_list_len(Pool) < 2) of
                         true -> nil;
@@ -5236,32 +5086,32 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
                                 true -> A1;
                                 false -> A0
                             end,
-                            L0 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, true, [148, P0, S0, St8, 0, 0], A0, nil),
-                            L1 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, true, [148, P1, S1, St8, 0, 0], AccB, nil),
-                            L2 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S2, true, [148, S0, S2, St8, 0, 0], A0, nil),
-                            L3 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S3, true, [148, S1, S3, St8, 0, 0], AccB, nil),
-                            L4 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, true, [148, S2, S0, St8, 0, 0], A0, nil),
-                            L5 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, true, [148, S3, S1, St8, 0, 0], AccB, nil),
-                            L6 = xa_be_x64_avx_emit_sc_lane(Plan, Info, P0, true, [148, S0, P0, St8, 0, 0], A0, nil),
-                            L7 = xa_be_x64_avx_emit_sc_lane(Plan, Info, P1, true, [148, S1, P1, St8, 0, 0], AccB, nil),
-                            V0 = xa_be_x64_avx_emit_s2_dag(
+                            L0 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, true, [148, P0, S0, St12, 0, 0], A0, nil),
+                            L1 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, true, [148, P1, S1, St12, 0, 0], AccB, nil),
+                            L2 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S2, true, [148, S0, S2, St12, 0, 0], A0, nil),
+                            L3 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S3, true, [148, S1, S3, St12, 0, 0], AccB, nil),
+                            L4 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, true, [148, S2, S0, St12, 0, 0], A0, nil),
+                            L5 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, true, [148, S3, S1, St12, 0, 0], AccB, nil),
+                            L6 = xa_be_x64_avx_emit_sc_lane(Plan, Info, P0, true, [148, S0, P0, St12, 0, 0], A0, nil),
+                            L7 = xa_be_x64_avx_emit_sc_lane(Plan, Info, P1, true, [148, S1, P1, St12, 0, 0], AccB, nil),
+                            V0 = xa_be_x64_avx_emit_v256_dag(
                                 Plan,
                                 Info,
                                 Pins,
-                                al_at(Pins, 8),
+                                al_at(Pins, 5),
+                                al_at(Pins, 4),
                                 al_at(Pins, 7),
-                                al_at(Pins, 10),
-                                Fxs,
+                                Fys,
                                 nil
                             ),
-                            V1 = xa_be_x64_avx_emit_s2_dag(
+                            V1 = xa_be_x64_avx_emit_v256_dag(
                                 Plan,
                                 Info,
                                 Pins,
-                                al_at(Pins, 9),
-                                al_at(Pins, 7),
-                                al_at(Pins, 11),
-                                Fxs,
+                                al_at(Pins, 6),
+                                al_at(Pins, 4),
+                                al_at(Pins, 8),
+                                Fys,
                                 nil
                             ),
                             case ((L0 =:= nil orelse L0 =:= []) orelse
@@ -5281,39 +5131,35 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
                                     Cm1 = al_cdr(Al),
                                     LHyb = al_nth(0, Ls),
                                     LSc = al_nth(1, Ls),
-                                    P0_1 = xa_be_x64_avx_emit_guard(Kind, Cnt, S4, Lim, Tmp, LSc, [[0, LHdr]]),
+                                    P0_1 = xa_be_x64_avx_emit_guard(Kind, Cnt, S6, Lim, Tmp, LSc, [[0, LHdr]]),
                                     P1_1 = [[5, "e", LSc] | [[28, Tmp, Tmp] | al_cons([16, Tmp, "rt_has_avx2_fma"], P0_1)]],
-                                    P2 = xa_be_x64_avx_emit_s2_base(Plan, Info, Pins, 1, Tmp, P1_1),
-                                    P3 = xa_be_x64_avx_pack2(al_at(al_at(Pins, 8), 0), S0, O0, O1, D, true, Tmp, P2),
-                                    P4 = xa_be_x64_avx_pack2(al_at(al_at(Pins, 9), 0), S0, O2, O3, D, true, Tmp, P3),
-                                    P5 = xa_be_x64_avx_emit_acc_inits(AccRoots, 0, al_at(Pins, 10), P4),
-                                    P6 = xa_be_x64_avx_emit_acc_inits(AccRoots, 0, al_at(Pins, 11), P5),
-                                    P7 = xa_be_x64_avx_emit_aff(S1, S0, al_nth(1, O1), al_nth(2, O1), al_nth(3, O1), P6),
-                                    P8 = xa_be_x64_avx_emit_aff(S2, S0, al_nth(1, O2), al_nth(2, O2), al_nth(3, O2), P7),
-                                    P9 = xa_be_x64_avx_emit_aff(S3, S0, al_nth(1, O3), al_nth(2, O3), al_nth(3, O3), P8),
-                                    P10 = xa_be_x64_avx_emit_aff_add(S0, O0, P9),
-                                    P11 = al_cons([23, St8, St8], xa_be_x64_avx_emit_aff(St8, nil, al_nth(1, D), al_nth(2, D), al_nth(3, D), P10)),
-                                    P12 = xa_be_x64_avx_emit_stashes(Stashes, P11),
-                                    P13 = case (A1 >= 0) of
-                                        true -> xa_be_x64_avx_init_sc_acc(A1, Rop, P12);
-                                        false -> P12
+                                    P2 = xa_be_x64_avx_emit_v256_pre(Plan, Pins, 2, true, 3, Tmp, P1_1),
+                                    P3 = xa_be_x64_avx_emit_aff(S1, S0, al_nth(1, O1), al_nth(2, O1), al_nth(3, O1), P2),
+                                    P4 = xa_be_x64_avx_emit_aff(S2, S0, al_nth(1, O2), al_nth(2, O2), al_nth(3, O2), P3),
+                                    P5 = xa_be_x64_avx_emit_aff(S3, S0, al_nth(1, O3), al_nth(2, O3), al_nth(3, O3), P4),
+                                    P6 = xa_be_x64_avx_emit_aff_add(S0, O0, P5),
+                                    P7 = al_cons([148, St12, St12, St12, 1, 0], xa_be_x64_avx_emit_aff(St12, nil, al_nth(1, D), al_nth(2, D), al_nth(3, D), P6)),
+                                    P8 = xa_be_x64_avx_emit_stashes(Stashes, P7),
+                                    P9 = case (A1 >= 0) of
+                                        true -> xa_be_x64_avx_init_sc_acc(A1, Rop, P8);
+                                        false -> P8
                                     end,
-                                    P14 = xa_be_x64_avx_emit_bias(Kind, Cnt, S4, Lim, Tmp, P13),
-                                    B0 = [[0, LHyb] | al_cons([191], P14)],
+                                    P10 = xa_be_x64_avx_emit_bias(Kind, Cnt, S6, Lim, Tmp, P9),
+                                    B0 = [[0, LHyb] | al_cons([191], P10)],
                                     B1 = xa_be_x64_avx_interleave([L0, L1], lists:reverse(V0), 2, B0),
                                     B2 = xa_be_x64_avx_interleave([L2, L3], lists:reverse(V1), 2, B1),
                                     B3 = xa_be_x64_avx_interleave([L4, L5], lists:reverse(V0), 2, B2),
                                     B4 = xa_be_x64_avx_interleave([L6, L7], lists:reverse(V1), 2, B3),
-                                    E0 = xa_be_x64_avx_emit_latch(Kind, Cnt, S4, Lim, Tmp, LHyb, B4),
+                                    E0 = xa_be_x64_avx_emit_latch(Kind, Cnt, S6, Lim, Tmp, LHyb, B4),
                                     E1 = case (A1 >= 0) of
                                         true -> al_cons(xa_be_x64_avx_sc_bin(Rop, A0, A1), E0);
                                         false -> E0
                                     end,
-                                    E2 = xa_be_x64_avx_merge_accs(AccRoots, 0, al_at(Pins, 10), al_at(Pins, 11), E1),
-                                    E3 = xa_be_x64_avx_hreduce_accs(AccRoots, 0, al_at(Pins, 10), P0, E2),
-                                    E4 = xa_be_x64_avx_emit_restores(Stashes, E3),
+                                    E2 = xa_be_x64_avx_merge_accs(AccRoots, 0, al_at(Pins, 7), al_at(Pins, 8), E1),
+                                    E3 = xa_be_x64_avx_hreduce_accs(AccRoots, 0, al_at(Pins, 7), P0, E2),
+                                    E4 = al_cons([105], xa_be_x64_avx_emit_restores(Stashes, E3)),
                                     E5 = xa_be_x64_avx_recover_sc_iv(S0, O0, S1, E4),
-                                    E6 = xa_be_x64_avx_emit_unbias(Kind, Cnt, S4, E5),
+                                    E6 = xa_be_x64_avx_emit_unbias(Kind, Cnt, S6, E5),
                                     Sc = al_cons([0, LSc], xa_be_x64_avx_retarget_sc(OrigRev, LSc)),
                                     al_cons(xa_rev_prepend(E6, Sc), Cm1)
                             end
@@ -5321,9 +5167,10 @@ xa_be_x64_avx_try_hyb_pp(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp
             end
     end.
 
-%% Build Hybrid Mode 2 (`6s + 2v` = 8 lanes/iter, `vstep = 2 * step`, 2 scalar IVs + interleaved SSE2), or nil.
+%% Build Hybrid Mode 2 (`4s + 8v` = 12 lanes/iter for `nv=2`, or `4s + 4v` = 8 lanes/iter for `nv=1`), or nil.
 % local
-xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp, Cmod) ->
+% -spec xa_be_x64_avx_try_hyb_heavy_nv(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_avx_try_hyb_heavy_nv(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp, Cmod, Nv) ->
     Kind = al_nth(0, Latch),
     Cnt = al_nth(1, Latch),
     Step = al_nth(2, Latch),
@@ -5333,7 +5180,8 @@ xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, T
     AccRoots = al_nth(3, Plan),
     Ivs = al_nth(4, Plan),
     U = al_nth(5, Plan),
-    S2 = al_wrap((2 * Step)),
+    Mult = al_wrap((Nv + 1)),
+    Vstep = al_wrap((Mult * Step)),
     Step2 = case ((U =:= 4) andalso
         (xa_list_len(Ivs) =:= 1) andalso
         (xa_list_len(IvVecs) =:= 1) andalso
@@ -5354,12 +5202,12 @@ xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, T
         true ->
             case (xa_list_len(FreeGs) >= 2) of
                 true ->
-                    case al_truthy(xa_be_x64_i32_fits((2 * Step))) of
+                    case al_truthy(xa_be_x64_i32_fits((Mult * Step))) of
                         true ->
                             case (not (Kind =:= 'jl-i')) of
                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
-                                    xa_be_x64_i32_fits((Lim - (2 * Step)))
+                                    xa_be_x64_i32_fits((Lim - (Mult * Step)))
                             end;
                         false -> nil
                     end;
@@ -5370,38 +5218,36 @@ xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, T
     case (not al_truthy(Ok)) of
         true -> nil;
         false ->
-            Pins = xa_be_x64_avx_alloc_pins(Plan, Info, 1),
+            Pins = xa_be_x64_avx_alloc_pins(Plan, Info, Nv),
             case (Pins =:= nil orelse Pins =:= []) of
                 true -> nil;
                 false ->
                     S0 = al_car(al_car(Ivs)),
-                    D = al_cdr(al_car(Ivs)),
                     Ivk_1 = al_car(IvVecs),
                     O0 = al_nth(1, Ivk_1),
                     O1 = al_nth(2, Ivk_1),
-                    O2 = al_nth(3, Ivk_1),
-                    O3 = al_nth(4, Ivk_1),
                     A0 = al_nth(0, al_car(AccRoots)),
                     Rop = al_nth(1, al_car(AccRoots)),
                     S1 = al_nth(0, FreeGs),
                     St2 = al_nth(1, FreeGs),
                     RestGs = al_cdr(al_cdr(FreeGs)),
-                    NeedSt = al_wrap((3 - xa_list_len(RestGs))),
+                    NeedSt = al_wrap((4 - xa_list_len(RestGs))),
                     Fb = (ForbidSt bor xa_be_x64_avx_reg_list_mask(FreeGs, 0)),
                     Sr = case (NeedSt > 0) of
-                        true -> xa_be_x64_avx_stash_gprs([10, 8, 9, 11, 0, 1, 2, 6, 7], Fb, al_at(Pins, 12), NeedSt, nil);
-                        false -> [nil, al_at(Pins, 12)]
+                        true -> xa_be_x64_avx_stash_gprs([10, 8, 9, 11, 0, 1, 2, 6, 7], Fb, al_at(Pins, 9), NeedSt, nil);
+                        false -> [nil, al_at(Pins, 9)]
                     end,
                     Stashes = al_nth(0, Sr),
-                    Fxs = al_nth(1, Sr),
+                    Fys = al_nth(1, Sr),
                     Pool = xa_append_fast(RestGs, xa_be_x64_avx_iv_regs(Stashes, nil)),
-                    case (xa_list_len(Pool) < 2) of
+                    case (xa_list_len(Pool) < 3) of
                         true -> nil;
                         false ->
                             ScT0 = al_nth(0, Pool),
                             ScT1 = al_nth(1, Pool),
-                            A1 = case (xa_list_len(Pool) >= 3) of
-                                true -> al_nth(2, Pool);
+                            StBig = al_nth(2, Pool),
+                            A1 = case (xa_list_len(Pool) >= 4) of
+                                true -> al_nth(3, Pool);
                                 false -> -1
                             end,
                             AccB = case (A1 >= 0) of
@@ -5411,27 +5257,38 @@ xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, T
                             ScFree = [ScT0, ScT1],
                             L0 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, nil, [23, S0, St2], A0, ScFree),
                             L1 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, nil, [23, S1, St2], AccB, ScFree),
-                            L2 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, nil, [23, S0, St2], A0, ScFree),
-                            L3 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, nil, [23, S1, St2], AccB, ScFree),
-                            L4 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, nil, [148, S0, S0, St2, 1, 0], A0, ScFree),
-                            L5 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, nil, [148, S1, S1, St2, 1, 0], AccB, ScFree),
-                            V0 = xa_be_x64_avx_emit_s2_dag(
+                            L2 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S0, nil, [23, S0, StBig], A0, ScFree),
+                            L3 = xa_be_x64_avx_emit_sc_lane(Plan, Info, S1, nil, [23, S1, StBig], AccB, ScFree),
+                            V0 = xa_be_x64_avx_emit_v256_dag(
                                 Plan,
                                 Info,
                                 Pins,
-                                al_at(Pins, 8),
+                                al_at(Pins, 5),
+                                al_at(Pins, 4),
                                 al_at(Pins, 7),
-                                al_at(Pins, 10),
-                                Fxs,
+                                Fys,
                                 nil
                             ),
+                            V1 = case ((V0 =:= nil orelse V0 =:= []) orelse (Nv =:= 1)) of
+                                true -> V0;
+                                false ->
+                                    xa_be_x64_avx_emit_v256_dag(
+                                        Plan,
+                                        Info,
+                                        Pins,
+                                        al_at(Pins, 6),
+                                        al_at(Pins, 4),
+                                        al_at(Pins, 8),
+                                        Fys,
+                                        nil
+                                    )
+                            end,
                             case ((L0 =:= nil orelse L0 =:= []) orelse
                                 (L1 =:= nil orelse L1 =:= []) orelse
                                 (L2 =:= nil orelse L2 =:= []) orelse
                                 (L3 =:= nil orelse L3 =:= []) orelse
-                                (L4 =:= nil orelse L4 =:= []) orelse
-                                (L5 =:= nil orelse L5 =:= []) orelse
-                                (V0 =:= nil orelse V0 =:= [])) of
+                                (V0 =:= nil orelse V0 =:= []) orelse
+                                (V1 =:= nil orelse V1 =:= [])) of
                                 true -> nil;
                                 false ->
                                     Al = xa_be_x64_avx_alloc_lbls(2, Cmod, nil),
@@ -5439,111 +5296,113 @@ xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, T
                                     Cm1 = al_cdr(Al),
                                     LHyb = al_nth(0, Ls),
                                     LSc = al_nth(1, Ls),
-                                    P0 = xa_be_x64_avx_emit_guard(Kind, Cnt, S2, Lim, Tmp, LSc, [[0, LHdr]]),
+                                    P0 = xa_be_x64_avx_emit_guard(Kind, Cnt, Vstep, Lim, Tmp, LSc, [[0, LHdr]]),
                                     P1 = [[5, "e", LSc] | [[28, Tmp, Tmp] | al_cons([16, Tmp, "rt_has_avx2_fma"], P0)]],
-                                    P2 = xa_be_x64_avx_emit_s2_base(Plan, Info, Pins, 1, Tmp, P1),
-                                    P3 = xa_be_x64_avx_pack2(al_at(al_at(Pins, 8), 0), S0, O2, O3, D, true, Tmp, P2),
-                                    P4 = xa_be_x64_avx_emit_acc_inits(AccRoots, 0, al_at(Pins, 10), P3),
-                                    P5 = xa_be_x64_avx_emit_aff(S1, S0, al_nth(1, O1), al_nth(2, O1), al_nth(3, O1), P4),
-                                    P6 = xa_be_x64_avx_emit_aff_add(S0, O0, P5),
-                                    P7 = xa_be_x64_avx_emit_aff(St2, nil, al_nth(1, Step2), al_nth(2, Step2), al_nth(3, Step2), P6),
-                                    P8 = xa_be_x64_avx_emit_stashes(Stashes, P7),
-                                    P9 = case (A1 >= 0) of
-                                        true -> xa_be_x64_avx_init_sc_acc(A1, Rop, P8);
-                                        false -> P8
+                                    P2 = xa_be_x64_avx_emit_v256_pre(Plan, Pins, Nv, true, Mult, Tmp, P1),
+                                    P3 = xa_be_x64_avx_emit_aff(S1, S0, al_nth(1, O1), al_nth(2, O1), al_nth(3, O1), P2),
+                                    P4 = xa_be_x64_avx_emit_aff_add(S0, O0, P3),
+                                    P5 = xa_be_x64_avx_emit_aff(St2, nil, al_nth(1, Step2), al_nth(2, Step2), al_nth(3, Step2), P4),
+                                    P6 = xa_be_x64_avx_emit_stashes(Stashes, P5),
+                                    P7 = al_cons([
+    148,
+    StBig,
+    St2,
+    St2,
+    case (Nv =:= 2) of
+        true -> 2;
+        false -> 1
+    end,
+    0
+], P6),
+                                    P8 = case (A1 >= 0) of
+                                        true -> xa_be_x64_avx_init_sc_acc(A1, Rop, P7);
+                                        false -> P7
                                     end,
-                                    P10 = xa_be_x64_avx_emit_bias(Kind, Cnt, S2, Lim, Tmp, P9),
-                                    B0 = [[0, LHyb] | al_cons([191], P10)],
-                                    B1 = xa_be_x64_avx_interleave([L0, L1, L2, L3, L4, L5], lists:reverse(V0), 6, B0),
-                                    E0 = xa_be_x64_avx_emit_latch(Kind, Cnt, S2, Lim, Tmp, LHyb, B1),
+                                    P9 = xa_be_x64_avx_emit_bias(Kind, Cnt, Vstep, Lim, Tmp, P8),
+                                    B0 = [[0, LHyb] | al_cons([191], P9)],
+                                    B1 = case (Nv =:= 2) of
+                                        true ->
+                                            xa_be_x64_avx_interleave(
+                                                [L2, L3],
+                                                lists:reverse(V1),
+                                                2,
+                                                xa_be_x64_avx_interleave([L0, L1], lists:reverse(V0), 2, B0)
+                                            );
+                                        false -> xa_be_x64_avx_interleave([L0, L1, L2, L3], lists:reverse(V0), 4, B0)
+                                    end,
+                                    E0 = xa_be_x64_avx_emit_latch(Kind, Cnt, Vstep, Lim, Tmp, LHyb, B1),
                                     E1 = case (A1 >= 0) of
                                         true -> al_cons(xa_be_x64_avx_sc_bin(Rop, A0, A1), E0);
                                         false -> E0
                                     end,
-                                    E2 = xa_be_x64_avx_hreduce_accs(AccRoots, 0, al_at(Pins, 10), ScT0, E1),
-                                    E3 = xa_be_x64_avx_emit_restores(Stashes, E2),
-                                    E4 = xa_be_x64_avx_recover_sc_iv(S0, O0, S1, E3),
-                                    E5 = xa_be_x64_avx_emit_unbias(Kind, Cnt, S2, E4),
+                                    E2 = case (Nv =:= 2) of
+                                        true -> xa_be_x64_avx_merge_accs(AccRoots, 0, al_at(Pins, 7), al_at(Pins, 8), E1);
+                                        false -> E1
+                                    end,
+                                    E3 = xa_be_x64_avx_hreduce_accs(AccRoots, 0, al_at(Pins, 7), ScT0, E2),
+                                    E4 = al_cons([105], xa_be_x64_avx_emit_restores(Stashes, E3)),
+                                    E5 = xa_be_x64_avx_recover_sc_iv(S0, O0, S1, E4),
+                                    E6 = xa_be_x64_avx_emit_unbias(Kind, Cnt, Vstep, E5),
                                     Sc = al_cons([0, LSc], xa_be_x64_avx_retarget_sc(OrigRev, LSc)),
-                                    al_cons(xa_rev_prepend(E5, Sc), Cm1)
+                                    al_cons(xa_rev_prepend(E6, Sc), Cm1)
                             end
                     end
             end
     end.
 
-%% Pack initial 2-lane SSE2 IV vectors for Pure SSE2 mode (`nv = 2`: `[o0,o1]` and `[o2,o3]`; `nv = 1`: `[o0,o1]`).
+%% Build Pure 256-bit AVX2 mode (`0s + 8v` for `u=4, nv=2` or `0s + 4v` for `u=1,2,4, nv=1`), or nil.
 % local
-% -spec xa_be_x64_avx_pack_pure_ivs(any(), any(), any(), any(), integer(), any(), any()) -> any().
-xa_be_x64_avx_pack_pure_ivs(IvVecs, I, Iv0Xs, Iv1Xs, Nv, Tmp, Acc) ->
-    case (IvVecs =:= nil orelse IvVecs =:= []) of
-        true -> Acc;
-        false ->
-            Ivk = al_car(IvVecs),
-            R = al_nth(0, Ivk),
-            A1 = xa_be_x64_avx_pack2(al_at(Iv0Xs, I), R, al_nth(1, Ivk), al_nth(2, Ivk), nil, nil, Tmp, Acc),
-            A2 = case (Nv =:= 2) of
-                true -> xa_be_x64_avx_pack2(al_at(Iv1Xs, I), R, al_nth(3, Ivk), al_nth(4, Ivk), nil, nil, Tmp, A1);
-                false -> A1
-            end,
-            xa_be_x64_avx_pack_pure_ivs(al_cdr(IvVecs), al_wrap((I + 1)), Iv0Xs, Iv1Xs, Nv, Tmp, A2)
-    end.
-
-%% Build Pure SSE2 fallback mode (multi-IV / multi-acc / `U=1,2` / tight GPRs, mul-free when `U=4`), or nil.
-% local
-xa_be_x64_avx_try_pure_s2(LHdr, Latch, Plan, Info, OrigRev, Tmp, Cmod) ->
+% -spec xa_be_x64_avx_try_pure_v256_nv(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_avx_try_pure_v256_nv(LHdr, Latch, Plan, Info, OrigRev, Tmp, Cmod, Nv) ->
     Kind = al_nth(0, Latch),
     Cnt = al_nth(1, Latch),
     Step = al_nth(2, Latch),
     Lim = al_nth(3, Latch),
     U = al_nth(5, Plan),
-    Nv = case (U =:= 4) of
-        true -> 2;
-        false -> 1
+    ScaleK = case U of
+        4 -> Nv;
+        2 -> 2;
+        _ -> 4
     end,
-    Mult = case U of
-        4 -> 1;
-        2 -> 1;
-        _ -> 2
+    Vstep = al_wrap((ScaleK * Step)),
+    LimOk = case al_truthy(xa_be_x64_i32_fits((ScaleK * Step))) of
+        true ->
+            case (not (Kind =:= 'jl-i')) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_be_x64_i32_fits((Lim - (ScaleK * Step)))
+            end;
+        false -> nil
     end,
-    Doub = case (U =:= 1) of
-        true -> 1;
-        false -> 0
-    end,
-    Vstep = al_wrap((Mult * Step)),
-    LimOk = case (not (Kind =:= 'jl-i')) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_be_x64_i32_fits((Lim - Vstep))
-    end,
-    case ((not al_truthy(LimOk)) orelse ((U =:= 4) andalso al_truthy(al_nth(6, Info)))) of
+    case (not al_truthy(LimOk)) of
         true -> nil;
         false ->
             Pins = xa_be_x64_avx_alloc_pins(Plan, Info, Nv),
             case (Pins =:= nil orelse Pins =:= []) of
                 true -> nil;
                 false ->
-                    Fxs = al_at(Pins, 12),
-                    B0 = xa_be_x64_avx_emit_s2_dag(
+                    Fys = al_at(Pins, 9),
+                    B0 = xa_be_x64_avx_emit_v256_dag(
                         Plan,
                         Info,
                         Pins,
-                        al_at(Pins, 8),
+                        al_at(Pins, 5),
+                        al_at(Pins, 4),
                         al_at(Pins, 7),
-                        al_at(Pins, 10),
-                        Fxs,
+                        Fys,
                         nil
                     ),
                     B1 = case ((B0 =:= nil orelse B0 =:= []) orelse (Nv =:= 1)) of
                         true -> B0;
                         false ->
-                            xa_be_x64_avx_emit_s2_dag(
+                            xa_be_x64_avx_emit_v256_dag(
                                 Plan,
                                 Info,
                                 Pins,
-                                al_at(Pins, 9),
-                                al_at(Pins, 7),
-                                al_at(Pins, 11),
-                                Fxs,
+                                al_at(Pins, 6),
+                                al_at(Pins, 4),
+                                al_at(Pins, 8),
+                                Fys,
                                 B0
                             )
                     end,
@@ -5557,30 +5416,24 @@ xa_be_x64_avx_try_pure_s2(LHdr, Latch, Plan, Info, OrigRev, Tmp, Cmod) ->
                             LSc = al_nth(1, Ls),
                             A0 = xa_be_x64_avx_emit_guard(Kind, Cnt, Vstep, Lim, Tmp, LSc, [[0, LHdr]]),
                             A1 = [[5, "e", LSc] | [[28, Tmp, Tmp] | al_cons([16, Tmp, "rt_has_avx2_fma"], A0)]],
-                            A2 = xa_be_x64_avx_emit_s2_base(Plan, Info, Pins, Doub, Tmp, A1),
-                            A3 = xa_be_x64_avx_pack_pure_ivs(al_nth(1, Plan), 0, al_at(Pins, 8), al_at(Pins, 9), Nv, Tmp, A2),
-                            A4 = xa_be_x64_avx_emit_acc_inits(al_nth(3, Plan), 0, al_at(Pins, 10), A3),
-                            A5 = case (Nv =:= 2) of
-                                true -> xa_be_x64_avx_emit_acc_inits(al_nth(3, Plan), 0, al_at(Pins, 11), A4);
-                                false -> A4
+                            A2 = xa_be_x64_avx_emit_v256_pre(Plan, Pins, Nv, nil, ScaleK, Tmp, A1),
+                            A3 = xa_be_x64_avx_emit_bias(Kind, Cnt, Vstep, Lim, Tmp, A2),
+                            A4 = xa_append_fast(B1, [[0, LVec] | al_cons([191], A3)]),
+                            A5 = xa_be_x64_avx_emit_latch(Kind, Cnt, Vstep, Lim, Tmp, LVec, A4),
+                            A6 = case (Nv =:= 2) of
+                                true -> xa_be_x64_avx_merge_accs(al_nth(3, Plan), 0, al_at(Pins, 7), al_at(Pins, 8), A5);
+                                false -> A5
                             end,
-                            A6 = xa_be_x64_avx_emit_bias(Kind, Cnt, Vstep, Lim, Tmp, A5),
-                            A7 = xa_append_fast(B1, [[0, LVec] | al_cons([191], A6)]),
-                            A8 = xa_be_x64_avx_emit_latch(Kind, Cnt, Vstep, Lim, Tmp, LVec, A7),
-                            A9 = case (Nv =:= 2) of
-                                true -> xa_be_x64_avx_merge_accs(al_nth(3, Plan), 0, al_at(Pins, 10), al_at(Pins, 11), A8);
-                                false -> A8
-                            end,
-                            A10 = xa_be_x64_avx_hreduce_accs(al_nth(3, Plan), 0, al_at(Pins, 10), Tmp, A9),
-                            A11 = xa_be_x64_avx_recover_ivs(al_nth(4, Plan), al_nth(1, Plan), al_at(Pins, 8), Tmp, A10),
-                            A12 = xa_be_x64_avx_emit_unbias(Kind, Cnt, Vstep, A11),
+                            A7 = xa_be_x64_avx_hreduce_accs(al_nth(3, Plan), 0, al_at(Pins, 7), Tmp, A6),
+                            A8 = al_cons([105], xa_be_x64_avx_recover_ivs(al_nth(4, Plan), al_nth(1, Plan), al_at(Pins, 5), Tmp, A7)),
+                            A9 = xa_be_x64_avx_emit_unbias(Kind, Cnt, Vstep, A8),
                             Sc = al_cons([0, LSc], xa_be_x64_avx_retarget_sc(OrigRev, LSc)),
-                            al_cons(xa_rev_prepend(A12, Sc), Cm1)
+                            al_cons(xa_rev_prepend(A9, Sc), Cm1)
                     end
             end
     end.
 
-%% Build guarded Hybrid Scalar+SSE2 or Pure SSE2 loop IR for one analyzed loop using 100% first-class opcodes 0..248.
+%% Build guarded Hybrid Scalar+AVX2 or Pure 256-bit AVX2 loop IR using 100% first-class opcodes 0..260.
 % local
 xa_be_x64_avx_build_loop(LHdr, Latch, Plan, OrigRev, EntryLive, ExitLive, Cmod) ->
     Kind = al_nth(0, Latch),
@@ -5615,9 +5468,7 @@ end))))))),
                 Nt,
                 al_vec(lists:duplicate(Nt, 0)),
                 al_vec(lists:duplicate(Ni, 0)),
-                [nil, nil, nil, nil, nil],
-                #{},
-                nil,
+                [nil, nil, nil],
                 #{}
             ),
             U1 = xa_be_x64_avx_dag_add_roots(al_nth(3, Plan), al_nth(0, I0)),
@@ -5627,10 +5478,7 @@ end))))))),
                 al_nth(2, I0),
                 al_nth(3, I0),
                 al_nth(4, I0),
-                al_nth(5, I0),
-                al_nth(6, I0),
-                al_nth(7, I0),
-                al_nth(8, I0)
+                al_nth(5, I0)
             ],
             InvRm = xa_be_x64_avx_inv_reg_mask(al_nth(2, Plan), 0),
             KeepTmp = case ((Kind =:= 'jl-r') orelse (Kind =:= 'jl-m')) of
@@ -5662,10 +5510,23 @@ end)))))))),
             case (not (R1 =:= nil orelse R1 =:= [])) of
                 true -> R1;
                 false ->
-                    R2 = xa_be_x64_avx_try_hyb_6s2v(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp, Cmod),
+                    R2 = xa_be_x64_avx_try_hyb_heavy_nv(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp, Cmod, 2),
                     case (not (R2 =:= nil orelse R2 =:= [])) of
                         true -> R2;
-                        false -> xa_be_x64_avx_try_pure_s2(LHdr, Latch, Plan, Info, OrigRev, Tmp, Cmod)
+                        false ->
+                            R3 = xa_be_x64_avx_try_hyb_heavy_nv(LHdr, Latch, Plan, Info, OrigRev, FreeGs, ForbidSt, Tmp, Cmod, 1),
+                            case (not (R3 =:= nil orelse R3 =:= [])) of
+                                true -> R3;
+                                false ->
+                                    R4 = case (al_nth(5, Plan) =:= 4) of
+                                        true -> xa_be_x64_avx_try_pure_v256_nv(LHdr, Latch, Plan, Info, OrigRev, Tmp, Cmod, 2);
+                                        false -> nil
+                                    end,
+                                    case (not (R4 =:= nil orelse R4 =:= [])) of
+                                        true -> R4;
+                                        false -> xa_be_x64_avx_try_pure_v256_nv(LHdr, Latch, Plan, Info, OrigRev, Tmp, Cmod, 1)
+                                    end
+                            end
                     end
             end
     end.
@@ -5717,10 +5578,153 @@ xa_be_x64_avx_collect_loop(Xs, LHdr, N, Acc) ->
         end
     end.
 
+%% Build guarded 4-lane 256-bit AVX2 u64 load-prep + serial scalar fold loop IR (reusing 8f AVX2 DAG codegen).
+% local
+xa_be_x64_lf_build(Lh, Lf, EntryLive, ExitLive, OrigRev, Cmod) ->
+    Kind = al_nth(0, Lf),
+    Cnt = al_nth(1, Lf),
+    Lim = al_nth(2, Lf),
+    IdxR = al_nth(3, Lf),
+    Step = al_nth(4, Lf),
+    Base = al_nth(5, Lf),
+    Disp = al_nth(6, Lf),
+    Tdag = al_nth(7, Lf),
+    InvConsts = al_nth(8, Lf),
+    KOut = al_nth(9, Lf),
+    KTid = al_nth(10, Lf),
+    Fold = al_nth(11, Lf),
+    LaneWm = al_nth(12, Lf),
+    LaneRm = al_nth(13, Lf),
+    InvRm = al_nth(14, Lf),
+    Busy = (48 bor (EntryLive bor (ExitLive bor (LaneWm bor (LaneRm bor (InvRm bor (al_wrap((1 bsl (Base band 63))) bor (al_wrap((1 bsl (Cnt band 63))) bor case (Kind =:= 'jl-r') of
+    true -> al_wrap((1 bsl (Lim band 63)));
+    false -> 0
+end)))))))),
+    UCands = xa_be_x64_avx_free_gprs(Busy, [9, 10, 11, 2, 8, 6, 7, 0, 1], nil),
+    LimOk = case (Kind =:= 'jl-r') of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(xa_be_x64_i32_fits((Lim + Step))) of
+                true ->
+                    xa_be_x64_i32_fits((4 * Step));
+                false -> nil
+            end
+    end,
+    case ((UCands =:= nil orelse UCands =:= []) orelse (not al_truthy(LimOk))) of
+        true -> nil;
+        false ->
+            UIdx = al_car(UCands),
+            Nt = al_len(Tdag),
+            I0 = xa_be_x64_avx_dag_info_loop(
+                Tdag,
+                0,
+                Nt,
+                al_vec(lists:duplicate(Nt, 0)),
+                al_vec(lists:duplicate(1, 0)),
+                [nil, nil, nil],
+                #{}
+            ),
+            U1 = i64_vec_set(al_nth(0, I0), KTid, al_wrap((al_at(al_nth(0, I0), KTid) + 1))),
+            R0 = xa_be_x64_avx_alloc_seq(InvConsts, 2, nil),
+            R1 = xa_be_x64_avx_alloc_map(maps:keys(al_nth(5, I0)), al_nth(1, R0), #{}),
+            N0 = al_nth(1, R1),
+            Oy = case al_truthy(al_nth(2, I0)) of
+                true -> N0;
+                false -> -1
+            end,
+            N1 = case al_truthy(al_nth(2, I0)) of
+                true -> al_wrap((N0 + 1));
+                false -> N0
+            end,
+            Zy = case al_truthy(al_nth(3, I0)) of
+                true -> N1;
+                false -> -1
+            end,
+            N2 = case al_truthy(al_nth(3, I0)) of
+                true -> al_wrap((N1 + 1));
+                false -> N1
+            end,
+            case (N2 > 13) of
+                true -> nil;
+                false ->
+                    Pins = al_vec([al_nth(0, R0), al_nth(0, R1), Oy, Zy, nil, nil, nil, nil, nil, nil]),
+                    Fys = al_cdr(xa_be_x64_avx_free_list(N2, nil)),
+                    Loc0 = i64_vec_set(al_vec(lists:duplicate(Nt, -1)), 0, 0),
+                    Dr = xa_be_x64_avx_emit_v256_loop(
+                        1,
+                        Nt,
+                        Tdag,
+                        nil,
+                        U1,
+                        al_vec(lists:duplicate(1, 0)),
+                        Loc0,
+                        Pins,
+                        nil,
+                        nil,
+                        Fys,
+                        nil
+                    ),
+                    case ((Dr =:= nil orelse Dr =:= []) orelse
+                        al_null(al_nth(3, Dr)) orelse
+                        al_null(al_cdr(al_nth(3, Dr)))) of
+                        true -> nil;
+                        false ->
+                            ResY = al_at(al_nth(0, Dr), KTid),
+                            TY = al_car(al_nth(3, Dr)),
+                            HiY = al_car(al_cdr(al_nth(3, Dr))),
+                            Al = xa_be_x64_avx_alloc_lbls(3, Cmod, nil),
+                            Ls = al_car(Al),
+                            Cm1 = al_cdr(Al),
+                            LVec = al_nth(0, Ls),
+                            LSc = al_nth(1, Ls),
+                            LDone = al_nth(2, Ls),
+                            P0 = [[5, "ge", LSc] | [case (Kind =:= 'jl-r') of
+    true -> [22, Cnt, Lim];
+    false -> [10, Cnt, Lim]
+end | [[0, Lh]]]],
+                            P1 = case (Kind =:= 'jl-r') of
+                                true -> [[5, "o", LSc] | [[11, UIdx, Step] | al_cons([1, UIdx, Lim], P0)]];
+                                false -> P0
+                            end,
+                            P2 = [[5, "l", LSc] | [[10, UIdx, al_wrap((4 * Step))] | [[5, "o", LSc] | [[24, UIdx, Cnt] | al_cons(case (Kind =:= 'jl-r') of
+    true -> [1, UIdx, Lim];
+    false -> [4, UIdx, Lim]
+end, P1)]]]],
+                            P3 = [[5, "e", LSc] | [[28, UIdx, UIdx] | al_cons([16, UIdx, "rt_has_avx2_fma"], P2)]],
+                            P4 = xa_be_x64_avx_emit_v256_masks(
+                                Pins,
+                                xa_be_x64_avx_emit_consts(InvConsts, 0, al_at(Pins, 0), al_at(Pins, 1), UIdx, P3)
+                            ),
+                            P5 = case (Step =:= 256) of
+                                true -> [[36, UIdx, 3] | al_cons([1, UIdx, Cnt], P4)];
+                                false -> al_cons([1, UIdx, Cnt], P4)
+                            end,
+                            B0 = [[210, 0, Base, UIdx, Disp, 0, 3] | [[0, LVec] | al_cons([191], P5)]],
+                            B1 = xa_append_fast(al_nth(4, Dr), B0),
+                            B2 = xa_rev_prepend(Fold, [[260, KOut, ResY] | al_cons([258, HiY, ResY, 1], B1)]),
+                            B3 = xa_rev_prepend(Fold, [[260, KOut, TY] | al_cons([255, TY, ResY, 238], B2)]),
+                            B4 = xa_rev_prepend(Fold, al_cons([260, KOut, HiY], B3)),
+                            B5 = xa_rev_prepend(Fold, [[260, KOut, TY] | al_cons([255, TY, HiY, 238], B4)]),
+                            B6 = [[5, "l", LVec] | [case (Kind =:= 'jl-r') of
+    true -> [22, Cnt, Lim];
+    false -> [10, Cnt, Lim]
+end | [[11, Cnt, Step] | al_cons([11, UIdx, 32], B5)]]],
+                            E0 = al_cons([105], B6),
+                            E1 = case ((IdxR >= 0) andalso (not ((ExitLive band al_wrap((1 bsl (IdxR band 63)))) =:= 0))) of
+                                true -> [[36, IdxR, 3] | al_cons([1, IdxR, Cnt], E0)];
+                                false -> E0
+                            end,
+                            E2 = al_cons([7, LDone], E1),
+                            Sc = al_cons([0, LSc], xa_append_fast(xa_be_x64_avx_retarget_sc(OrigRev, LSc), [[0, LDone]])),
+                            al_cons(xa_rev_prepend(E2, Sc), Cm1)
+                    end
+            end
+    end.
+
 %% Walk IR `xs`, rewriting eligible single-block counted loops (up to `budget` loops per function).
 % local
-% -spec xa_be_x64_avx_rewrite_ir(any(), any(), any(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
-xa_be_x64_avx_rewrite_ir(Xs, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmod, Budget, Chg, Acc) ->
+% -spec xa_be_x64_avx_rewrite_ir(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
+xa_be_x64_avx_rewrite_ir(Xs, IrAll, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmod, Budget, Chg, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [lists:reverse(Acc), Cmod, Chg];
         false ->
@@ -5743,6 +5747,7 @@ xa_be_x64_avx_rewrite_ir(Xs, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmo
                         true ->
                             xa_be_x64_avx_rewrite_ir(
                                 R1,
+                                IrAll,
                                 true,
                                 Blks,
                                 Nb,
@@ -5781,14 +5786,22 @@ xa_be_x64_avx_rewrite_ir(Xs, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmo
                                 true -> nil;
                                 false -> xa_be_x64_avx_analyze(Latch, ExitLive)
                             end,
-                            Built = case (Plan =:= nil orelse Plan =:= []) of
-                                true -> nil;
-                                false -> xa_be_x64_avx_build_loop(Lh, Latch, Plan, OrigRev, EntryLive, ExitLive, Cmod)
+                            Built = case (not (Plan =:= nil orelse Plan =:= [])) of
+                                true -> xa_be_x64_avx_build_loop(Lh, Latch, Plan, OrigRev, EntryLive, ExitLive, Cmod);
+                                false -> case (ExitLive < 0) of
+                                    true -> nil;
+                                    false -> Lf = xa_be_x64_lf_analyze(OrigRev, Acc, EntryLive, ExitLive, xa_be_x64_lf_count_refs(IrAll, Lh, 0)),
+                                    case (Lf =:= nil orelse Lf =:= []) of
+                                        true -> nil;
+                                        false -> xa_be_x64_lf_build(Lh, Lf, EntryLive, ExitLive, OrigRev, Cmod)
+                                    end
+                                end
                             end,
                             case (Built =:= nil orelse Built =:= []) of
                                 true ->
                                     xa_be_x64_avx_rewrite_ir(
                                         R1,
+                                        IrAll,
                                         true,
                                         Blks,
                                         Nb,
@@ -5803,6 +5816,7 @@ xa_be_x64_avx_rewrite_ir(Xs, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmo
                                 false ->
                                     xa_be_x64_avx_rewrite_ir(
                                         AfterJcc,
+                                        IrAll,
                                         nil,
                                         Blks,
                                         Nb,
@@ -5819,6 +5833,7 @@ xa_be_x64_avx_rewrite_ir(Xs, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmo
                 false ->
                     xa_be_x64_avx_rewrite_ir(
                         R1,
+                        IrAll,
                         (Op =:= 0),
                         Blks,
                         Nb,
@@ -5833,7 +5848,7 @@ xa_be_x64_avx_rewrite_ir(Xs, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMask, Cmo
             end
     end.
 
-%% General-purpose x86-64 Hybrid Scalar + SSE2/SSSE3 counted-loop auto-vectorizer over `(cons ir cmod)`.
+%% General-purpose x86-64 Hybrid Scalar + 256-bit AVX2 counted-loop auto-vectorizer over `(cons ir cmod)`.
 %% Vectorizes pure 64-bit integer affine-IV + associative-reduction loops behind `rt_has_avx2_fma` using first-class MIR opcodes.
 xa_be_x64_avx2_vec_wrap(Pair, AirFn, Fr) ->
     Ir = al_car(Pair),
@@ -5859,7 +5874,7 @@ xa_be_x64_avx2_vec_wrap(Pair, AirFn, Fr) ->
                     case (LiveInM =:= nil orelse LiveInM =:= []) of
                         true -> Pair;
                         false ->
-                            Rw = xa_be_x64_avx_rewrite_ir(Ir, nil, Blks, Nb, LblToBid, LiveInM, RetMask, Cmod, 4, nil, nil),
+                            Rw = xa_be_x64_avx_rewrite_ir(Ir, Ir, nil, Blks, Nb, LblToBid, LiveInM, RetMask, Cmod, 4, nil, nil),
                             case al_truthy(al_nth(2, Rw)) of
                                 true -> al_cons(al_nth(0, Rw), al_nth(1, Rw));
                                 false -> Pair

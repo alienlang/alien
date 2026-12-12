@@ -3661,50 +3661,59 @@ xac_do_lean(Opts, SelfDir, T0) ->
                     true -> xac_err_opts(Opts, "lean", "--lean requires --file <path>", 1, T0);
                     false -> case (not al_truthy(xac_regular_file_p(FileP))) of
                         true -> xac_err_opts(Opts, "lean", ("input file not found: " ++ FileP), 1, T0);
-                        false -> xac_let_tagged(
-                            e(xac_err_opts(Opts, "lean", e, 1, T0)),
-                            bundled,
-                            'work-path0',
-                            bpair,
-                            xac_prepare_bundled_file(Opts, FileP, SelfDir),
-                            xac_let_tagged(
-                                e(
-                                    begin
-                                        xac_cleanup_bundle(bpair),
-                                        xac_err_opts(Opts, "lean", e, 1, T0)
-                                    end
-                                ),
-                                expanded,
-                                'work-path',
-                                mpair,
-                                xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
-                                case al_truthy(maps:get("opt", Opts, nil)) of
-                                    true ->
-                                        xac_let_ok_with(
-                                            e(
+                        false -> case (not al_null(xac_validate_expand_out(Opts, maps:get("lean-out", Opts, nil), ""))) of
+                            true -> xac_err_opts(
+                                Opts,
+                                "lean",
+                                xac_validate_expand_out(Opts, maps:get("lean-out", Opts, nil), ""),
+                                1,
+                                T0
+                            );
+                            false -> xac_let_tagged(
+                                e(xac_err_opts(Opts, "lean", e, 1, T0)),
+                                bundled,
+                                'work-path0',
+                                bpair,
+                                xac_prepare_bundled_file(Opts, FileP, SelfDir),
+                                xac_let_tagged(
+                                    e(
+                                        begin
+                                            xac_cleanup_bundle(bpair),
+                                            xac_err_opts(Opts, "lean", e, 1, T0)
+                                        end
+                                    ),
+                                    expanded,
+                                    'work-path',
+                                    mpair,
+                                    xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
+                                    case al_truthy(maps:get("opt", Opts, nil)) of
+                                        true ->
+                                            xac_let_ok_with(
+                                                e(
+                                                    begin
+                                                        xac_cleanup_mac(mpair),
+                                                        xac_cleanup_bundle(bpair),
+                                                        xac_err_opts(Opts, "opt", e, 1, T0)
+                                                    end
+                                                ),
+                                                (opt_pair(xac_run_egraph_opt(Opts, SelfDir, 'work-path')))(),
                                                 begin
+                                                    Rc = xac_run_lean_on(Opts, SelfDir, al_cdr('opt-pair'), FileP, T0),
+                                                    xac_cleanup_opt_pair('opt-pair'),
                                                     xac_cleanup_mac(mpair),
                                                     xac_cleanup_bundle(bpair),
-                                                    xac_err_opts(Opts, "opt", e, 1, T0)
+                                                    Rc
                                                 end
-                                            ),
-                                            (opt_pair(xac_run_egraph_opt(Opts, SelfDir, 'work-path')))(),
-                                            begin
-                                                Rc = xac_run_lean_on(Opts, SelfDir, al_cdr('opt-pair'), FileP, T0),
-                                                xac_cleanup_opt_pair('opt-pair'),
-                                                xac_cleanup_mac(mpair),
-                                                xac_cleanup_bundle(bpair),
-                                                Rc
-                                            end
-                                        );
-                                    false ->
-                                        Rc_1 = xac_run_lean_on(Opts, SelfDir, 'work-path', FileP, T0),
-                                        xac_cleanup_mac(mpair),
-                                        xac_cleanup_bundle(bpair),
-                                        Rc_1
-                                end
+                                            );
+                                        false ->
+                                            Rc_1 = xac_run_lean_on(Opts, SelfDir, 'work-path', FileP, T0),
+                                            xac_cleanup_mac(mpair),
+                                            xac_cleanup_bundle(bpair),
+                                            Rc_1
+                                    end
+                                )
                             )
-                        )
+                        end
                     end
                 end
             end
@@ -3790,50 +3799,59 @@ xac_do_render(Opts, SelfDir, T0) ->
             true -> xac_err_opts(Opts, "render", "--render requires --file <path>", 1, T0);
             false -> case (not al_truthy(xac_regular_file_p(FileP))) of
                 true -> xac_err_opts(Opts, "render", ("input file not found: " ++ FileP), 1, T0);
-                false -> xac_let_tagged(
-                    e(xac_err_opts(Opts, "render", e, 1, T0)),
-                    bundled,
-                    'work-path0',
-                    bpair,
-                    xac_prepare_bundled_file(Opts, FileP, SelfDir),
-                    xac_let_tagged(
-                        e(
-                            begin
-                                xac_cleanup_bundle(bpair),
-                                xac_err_opts(Opts, "render", e, 1, T0)
-                            end
-                        ),
-                        expanded,
-                        'work-path',
-                        mpair,
-                        xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
-                        case al_truthy(maps:get("opt", Opts, nil)) of
-                            true ->
-                                xac_let_ok_with(
-                                    e(
+                false -> case (not al_null(xac_validate_expand_out(Opts, maps:get("lean-out", Opts, nil), ""))) of
+                    true -> xac_err_opts(
+                        Opts,
+                        "render",
+                        xac_validate_expand_out(Opts, maps:get("lean-out", Opts, nil), ""),
+                        1,
+                        T0
+                    );
+                    false -> xac_let_tagged(
+                        e(xac_err_opts(Opts, "render", e, 1, T0)),
+                        bundled,
+                        'work-path0',
+                        bpair,
+                        xac_prepare_bundled_file(Opts, FileP, SelfDir),
+                        xac_let_tagged(
+                            e(
+                                begin
+                                    xac_cleanup_bundle(bpair),
+                                    xac_err_opts(Opts, "render", e, 1, T0)
+                                end
+                            ),
+                            expanded,
+                            'work-path',
+                            mpair,
+                            xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
+                            case al_truthy(maps:get("opt", Opts, nil)) of
+                                true ->
+                                    xac_let_ok_with(
+                                        e(
+                                            begin
+                                                xac_cleanup_mac(mpair),
+                                                xac_cleanup_bundle(bpair),
+                                                xac_err_opts(Opts, "opt", e, 1, T0)
+                                            end
+                                        ),
+                                        (opt_pair(xac_run_egraph_opt(Opts, SelfDir, 'work-path')))(),
                                         begin
+                                            Rc = xac_run_render_on(Opts, SelfDir, al_cdr('opt-pair'), FileP, T0),
+                                            xac_cleanup_opt_pair('opt-pair'),
                                             xac_cleanup_mac(mpair),
                                             xac_cleanup_bundle(bpair),
-                                            xac_err_opts(Opts, "opt", e, 1, T0)
+                                            Rc
                                         end
-                                    ),
-                                    (opt_pair(xac_run_egraph_opt(Opts, SelfDir, 'work-path')))(),
-                                    begin
-                                        Rc = xac_run_render_on(Opts, SelfDir, al_cdr('opt-pair'), FileP, T0),
-                                        xac_cleanup_opt_pair('opt-pair'),
-                                        xac_cleanup_mac(mpair),
-                                        xac_cleanup_bundle(bpair),
-                                        Rc
-                                    end
-                                );
-                            false ->
-                                Rc_1 = xac_run_render_on(Opts, SelfDir, 'work-path', FileP, T0),
-                                xac_cleanup_mac(mpair),
-                                xac_cleanup_bundle(bpair),
-                                Rc_1
-                        end
+                                    );
+                                false ->
+                                    Rc_1 = xac_run_render_on(Opts, SelfDir, 'work-path', FileP, T0),
+                                    xac_cleanup_mac(mpair),
+                                    xac_cleanup_bundle(bpair),
+                                    Rc_1
+                            end
+                        )
                     )
-                )
+                end
             end
         end
     end.

@@ -737,7 +737,7 @@ pub mod acr_tls_msg {
                 if (n >= 2) {
                     if (al_at(modes, 0) == al_wrap((n - 1))) {
                         if al_truthy(&(tls_psk_check_last_ext(ch))) {
-                            (!(tls_psk_parse_ch_ext(ch, ext.get(41))).is_none())
+                            (!((tls_psk_parse_ch_ext(ch, ext.get(41))).is_none()))
                         } else {
                             None
                         }
@@ -863,7 +863,7 @@ pub mod acr_tls_msg {
                         if (tls_ee_alpn(HashMap::from([(16, h2_body)]), None)).is_none() {
                             if (tls_ee_alpn(HashMap::from([(16, two_body)]), vec!["h2", "http/1.1"])).is_none() {
                                 if (tls_ee_alpn(HashMap::from([(5, "")]), None)).is_none() {
-                                    if (!(tls_parse_server_hello(sh, vec![4867, 4865], vec![29])).is_none()) {
+                                    if (!((tls_parse_server_hello(sh, vec![4867, 4865], vec![29])).is_none())) {
                                         if (tls_parse_server_hello(sh, vec![4867], vec![29])).is_none() {
                                             if (tls_parse_server_hello(sh, vec![4867, 4865], vec![4588])).is_none() {
                                                 if (tls_parse_cert_request(cr) == (&cr[11..cr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
@@ -1254,7 +1254,7 @@ pub mod acr_tls_msg {
             if al_truthy(&(https_wire_atom_p(tlsclientcfg_sni(cfg)))) {
                 (
                     (!(tlsclientcfg_ca_pem(cfg) == "")) &&
-                    (!(x509_parse_roots(pem_parse_certs(tlsclientcfg_ca_pem(cfg)), None)).is_none())
+                    (!((x509_parse_roots(pem_parse_certs(tlsclientcfg_ca_pem(cfg)), None)).is_none()))
                 )
             } else {
                 None
@@ -1437,7 +1437,7 @@ pub mod acr_tls_msg {
                 if (al_wrap((ticket + 2)) <= n) {
                     {
                         let size = u16_be_at(msg, ticket);
-                        ((size > 0) && (!(tls_ext_at(msg, al_wrap((al_wrap((ticket + 2)) + size)))).is_none()))
+                        ((size > 0) && (!((tls_ext_at(msg, al_wrap((al_wrap((ticket + 2)) + size)))).is_none())))
                     }
                 } else {
                     None

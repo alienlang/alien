@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 132 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -917,6 +917,41 @@ fn xav_fp_vex_m1_imm8_p(op: i64) -> bool {
     (((op >= 112) && (op <= 115)) || ((op == 194) || ((op == 196) || ((op == 197) || (op == 198)))))
 }
 
+/// True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+/// `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+/// vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+// local
+fn xav_fp_avx2_int_op_p(map_sel: i64, op: i64) -> bool {
+    (
+        ((map_sel == 2) && (op == 89)) ||
+        (
+            ((map_sel == 3) && ((op == 56) || (op == 57))) ||
+            (
+                (map_sel == 1) &&
+                (
+                    (op == 251) ||
+                    (
+                        (op == 219) ||
+                        (
+                            (op == 244) ||
+                            (
+                                (op == 108) ||
+                                (
+                                    (op == 115) ||
+                                    (
+                                        (op == 112) ||
+                                        ((op == 212) || ((op == 239) || ((op == 235) || ((op == 116) || ((op == 111) || (op == 127))))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 // local
 fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
@@ -930,6 +965,7 @@ fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
         let map_sel = (if al_truthy(&(vex3)) { (b1 & 31) } else { 1 });
         let rex_r = (if ((b1 & 128) == 0) { 1 } else { 0 });
         let rex_b = (if (al_truthy(&(vex3)) && ((b1 & 32) == 0)) { 1 } else { 0 });
+        let vex_l = (!((al_at(s, al_wrap((p + (if al_truthy(&(vex3)) { 2 } else { 1 })))) & 4) == 0));
         let op = al_at(s, al_wrap((p + hdr)));
         let p_mrm = al_wrap((p + al_wrap((hdr + 1))));
         if ((map_sel < 1) || (map_sel > 3)) {
@@ -945,7 +981,7 @@ fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
                 (if (map_sel == 1) { xav_fp_vex_m1_imm8_p(op) } else { None })
             };
             let p_end = (if ((p_imm >= 0) && al_truthy(&(has_imm))) { al_wrap((p_imm + 1)) } else { p_imm });
-            let fpx = (if ((map_sel == 2) && al_truthy(&(xav_fp_fma3_op_p(op)))) { sym("fma") } else { (if (((map_sel == 2) && (op == 19)) || ((map_sel == 3) && (op == 29))) { sym("f16c") } else { None }) });
+            let fpx = (if ((map_sel == 2) && al_truthy(&(xav_fp_fma3_op_p(op)))) { sym("fma") } else { (if (al_truthy(&(vex_l)) && al_truthy(&(xav_fp_avx2_int_op_p(map_sel, op)))) { sym("fma") } else { (if (al_truthy(&(vex3)) && (map_sel == 1) && ((op == 110) || (op == 126))) { sym("fma") } else { (if (((map_sel == 2) && (op == 19)) || ((map_sel == 3) && (op == 29))) { sym("f16c") } else { None }) }) }) });
             let wr_p = ((map_sel == 1) && ((op == 17) || ((op == 127) || ((op == 41) || (op == 214)))));
             let rip_p = al_at(mr, 4);
             let rip_a = if al_truthy(&(rip_p)) {
@@ -3856,6 +3892,48 @@ pub fn xav_fpre_decoder_unit_tests() -> String {
         vec!["gsload", "xa_init_program", sym("stub"), c_gsl, "forbidden RIP-relative access to guard flag"],
         vec!["fscmp", "xa_init_program", sym("stub"), c_fsc, "forbidden RIP-relative access to guard flag"],
         vec!["fma-stub", "xa_init_program", sym("stub"), fma_ret, "contains forbidden FMA/F16C instruction"],
+        vec![
+            "avx2-vpaddq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![197, 245, 212, 194, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpxor-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 225, 117, 239, 194, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vmovdqu-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 225, 126, 111, 193, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpsubq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 225, 117, 251, 194, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx-vmovq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 225, 249, 110, 192, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpaddq-guarded",
+            "xfn_u",
+            sym("user"),
+            concat(xav_fp_u_bytes(vec![76, 139, 29], None), xav_fp_u_rel32(al_wrap((st + 7)), g_fma), xav_fp_u_bytes(vec![77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195], None)),
+            "GUARDED"
+        ],
         vec!["highbyte", "rt_unit", sym("rt"), c_hb1, "UNGUARDED"],
         vec!["highbyte2", "rt_unit", sym("rt"), c_hb2, "UNGUARDED"]
     ];

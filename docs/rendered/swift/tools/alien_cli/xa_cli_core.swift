@@ -762,11 +762,11 @@ func xacFindLineWith(_ s: String, _ pos: Int64, _ n: Int64, _ needle: String) ->
 /// Pick the actual Lean 4 error/warning diagnostic line ahead of informational `#print axioms` stdout lines.
 func xacPickLeanErrMsg(_ out: String, _ err: String, _ fallback: String) -> String {
     let full = err + "\n" + out
-    return (xacFindLineWith(full, 0, Int64(full.count), ": error:") != nil ||
-        xacFindLineWith(full, 0, Int64(full.count), "error:") != nil ||
-        xacFindLineWith(full, 0, Int64(full.count), "sorryAx") != nil ||
-        xacFindLineWith(full, 0, Int64(full.count), ": warning:") != nil ||
-        xacPickErrMsg(out, err, fallback) != nil)
+    return ((xacFindLineWith(full, 0, Int64(full.count), ": error:")) != nil ||
+        (xacFindLineWith(full, 0, Int64(full.count), "error:")) != nil ||
+        (xacFindLineWith(full, 0, Int64(full.count), "sorryAx")) != nil ||
+        (xacFindLineWith(full, 0, Int64(full.count), ": warning:")) != nil ||
+        (xacPickErrMsg(out, err, fallback)) != nil)
 }
 
 /// Format a nanosecond duration as milliseconds rounded to one decimal place.
@@ -873,14 +873,14 @@ func xacTryLstat(_ path: String) -> Any {
 // !caps: (!fs-ro !try)
 func xacRegularFileP(_ path: String) -> Bool {
     let st = xacTryStat(path)
-    return (st != nil && !(nth(3, st) != nil) && (nth(2, st) & 61440) == 32768)
+    return (st != nil && !((nth(3, st)) != nil) && (nth(2, st) & 61440) == 32768)
 }
 
 /// Check via sys-stat that a non-directory path has at least one execute permission bit.
 // !caps: (!fs-ro !try)
 func xacExecutableP(_ path: String) -> Bool {
     let st = xacTryStat(path)
-    return (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0))
+    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
 }
 
 /// Return a file's byte length from sys-stat, or 0 if stat fails.
@@ -896,13 +896,13 @@ func xacAbsPathP(_ p: Any) -> Bool {
 
 /// Check via a precomputed sys-stat tuple whether a path is a regular file (S_IFREG).
 private func xacStatRegularP(_ st: Any) -> Bool {
-    return (st != nil && !(nth(3, st) != nil) && (nth(2, st) & 61440) == 32768)
+    return (st != nil && !((nth(3, st)) != nil) && (nth(2, st) & 61440) == 32768)
 }
 
 /// Check via a precomputed sys-stat tuple whether a path is an executable regular file (S_IFREG + x-bit).
 private func xacStatRegularExecP(_ st: Any) -> Bool {
     return (st != nil &&
-        !(nth(3, st) != nil) &&
+        !((nth(3, st)) != nil) &&
         ({
             let mode = nth(2, st)
             return ((mode & 61440) == 32768 && !((mode & 73) == 0))
@@ -1467,7 +1467,7 @@ func xacExplicitPath(_ p: Any) -> Any {
 // !caps: (!fs-ro !exec !try)
 func xacExecOkP(_ path: String) -> Bool {
     let st = xacTryStat(path)
-    if (st == nil || nth(3, st) != nil || !((nth(2, st) & 61440) == 32768) || (nth(2, st) & 73) == 0) {
+    if (st == nil || (nth(3, st)) != nil || !((nth(2, st) & 61440) == 32768) || (nth(2, st) & 73) == 0) {
         return nil
     } else {
         let rc = nth(0, sysExec(["test", "-x", path], ""))
@@ -4043,16 +4043,16 @@ private func xacWarnLocate(_ src: String, _ w: [Any]) -> [Any] {
     let fn = w[3]
     let tag = w[4]
     if tag == "import" {
-        let hit = (xacWarnFindImport(src, sym, 0, n, 1, 0) != nil ||
-            xacWarnFindTok(src, sym, 0, n, 1, 0, nil) != nil)
+        let hit = ((xacWarnFindImport(src, sym, 0, n, 1, 0)) != nil ||
+            (xacWarnFindTok(src, sym, 0, n, 1, 0, nil)) != nil)
         if hit != nil {
             return [hit[1], hit[2]]
         } else {
             return [1, 1]
         }
     } else if tag == "def" {
-        let hit = (xacWarnFindDef(src, sym, true, 0, n, 1, 0) != nil ||
-            xacWarnFindTok(src, sym, 0, n, 1, 0, nil) != nil)
+        let hit = ((xacWarnFindDef(src, sym, true, 0, n, 1, 0)) != nil ||
+            (xacWarnFindTok(src, sym, 0, n, 1, 0, nil)) != nil)
         if hit != nil {
             return [hit[1], hit[2]]
         } else {
@@ -4066,11 +4066,11 @@ private func xacWarnLocate(_ src: String, _ w: [Any]) -> [Any] {
         let h1 = xacWarnFindTok(src, sym, i0, n, ln0, ls0, Int64(fn.count) > 0)
         let hit = ({
             if (tag == "shadow-local" && h1 != nil) {
-                return (xacWarnFindTok(src, sym, h1[3], n, h1[4], h1[5], true) != nil || h1 != nil)
+                return ((xacWarnFindTok(src, sym, h1[3], n, h1[4], h1[5], true)) != nil || h1 != nil)
             } else {
                 return (h1 != nil ||
-                    xacWarnFindTok(src, sym, i0, n, ln0, ls0, nil) != nil ||
-                    xacWarnFindTok(src, sym, 0, n, 1, 0, nil) != nil)
+                    (xacWarnFindTok(src, sym, i0, n, ln0, ls0, nil)) != nil ||
+                    (xacWarnFindTok(src, sym, 0, n, 1, 0, nil)) != nil)
             }
         }())
         if hit != nil {

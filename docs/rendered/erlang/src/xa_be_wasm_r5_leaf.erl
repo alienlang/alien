@@ -3077,11 +3077,27 @@ xa_be_wasm_f64x2_match_dist(Blks, Bi, Le, IvSym, Bm, Fx) ->
                             HitNm = al_str(xa_air_v_op_arg1(al_nth(1, xa_air_term_args(T1)))),
                             DirRet = case (not al_truthy(maps:get("framed", Fx, nil))) of
                                 true ->
-                                    case (maps:get("res", Fx, nil) =:= [126]) of
+                                    case (not al_truthy(maps:get("cold-wrap", Fx, nil))) of
                                         true ->
-                                            case al_null(xa_air_v_op_arg2(al_nth(1, xa_air_term_args(T1)))) of
+                                            case (not al_truthy(maps:get("has-hnd", Fx, nil))) of
                                                 true ->
-                                                    xa_be_wasm_f64x2_ret_iv_blk_p(Blks, 0, maps:get("nb", Fx, nil), HitNm, IvNm);
+                                                    case (case maps:get("nat", Fx, nil) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            0
+                                                    end =:= 0) of
+                                                        true ->
+                                                            case (maps:get("res", Fx, nil) =:= [126]) of
+                                                                true ->
+                                                                    case al_null(xa_air_v_op_arg2(al_nth(1, xa_air_term_args(T1)))) of
+                                                                        true ->
+                                                                            xa_be_wasm_f64x2_ret_iv_blk_p(Blks, 0, maps:get("nb", Fx, nil), HitNm, IvNm);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
                                                 false -> nil
                                             end;
                                         false -> nil

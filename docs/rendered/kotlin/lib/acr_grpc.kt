@@ -808,7 +808,7 @@ object AcrGrpc {
     // Forward EOF or a protocol error, with an out-of-band teardown on mailbox failure.
     // !caps: (!actors !try)
     private fun gsReaderEnd(coord: Any? /* pid<GsMsg> */, code: Long, detail: String): String {
-        if (Gt.grpcSend(coord, GsMsg.Gsinend(code, detail)) != null) {
+        if ((Gt.grpcSend(coord, GsMsg.Gsinend(code, detail))) != null) {
             return "input-ended"
         } else {
             return gsReaderAbort(coord)
@@ -821,7 +821,7 @@ object AcrGrpc {
         val __match = gsDecodeFrame(buf)
         when {
             else -> {
-                if (!(Gt.grpcSend(coord, GsMsg.Gsinframe(frame, Net.acrMonotonicNs())) != null)) {
+                if (!((Gt.grpcSend(coord, GsMsg.Gsinframe(frame, Net.acrMonotonicNs()))) != null)) {
                     return gsReaderAbort(coord)
                 } else {
                     val __msg = alRecvTimeout(20000L) // recv-match
@@ -1023,7 +1023,7 @@ object AcrGrpc {
             } else {
                 val noff = off + avail
                 val done = noff >= head.size
-                val s1 = (s.copy(sendWin = s.sendWin - avail)).copy(out = if (done != null) out.second else out).copy(outOff = if (done != null) 0L else noff).copy(outBytes = s.outBytes - avail)
+                val s1 = (((s.copy(sendWin = s.sendWin - avail)).copy(out = if (done != null) out.second else out)).copy(outOff = if (done != null) 0L else noff)).copy(outBytes = s.outBytes - avail)
                 val st1 = gsPush(
                     gsBump(st.copy(connSendWin = st.connSendWin - avail)),
                     H2.acrH2EncodeFrame(0L, 0L, sid, sub(head, off, noff))
@@ -1126,7 +1126,7 @@ object AcrGrpc {
     // !caps: !e
     private fun gsQueueMsg(st: GsConn, sid: Long, s: GsStream, wire: String): GsConn {
         val st1 = if (s.respStarted != null) st else gsEmitHeaders(st, sid, Gc.respPairs(), null)
-        val s1 = (s.copy(respStarted = true)).copy(out = append(s.out, listOf(wire))).copy(outBytes = s.outBytes + wire.length)
+        val s1 = ((s.copy(respStarted = true)).copy(out = append(s.out, listOf(wire)))).copy(outBytes = s.outBytes + wire.length)
         return gsPut(st1, sid, s1)
     }
 
@@ -1200,7 +1200,7 @@ object AcrGrpc {
             } else {
                 val in1 = s1.`in`
                 val nbuf = Gs.grpcBufSub(st1.bufBytes, s1.recvBytes)
-                val s2 = (s1.copy(trailers = Gc.statusPairs(status1, message1, md))).copy(finished = true).copy(`in` = GsInState(in1.active, Gs.grpcInputEmpty(), Gs.mqEmpty(), null, null)).copy(recvBytes = 0L)
+                val s2 = (((s1.copy(trailers = Gc.statusPairs(status1, message1, md))).copy(finished = true)).copy(`in` = GsInState(in1.active, Gs.grpcInputEmpty(), Gs.mqEmpty(), null, null))).copy(recvBytes = 0L)
                 gsAckPull(in1.waiter, Gs.grpcrecverr(1L, "stream closed"))
                 return gsDrain(gsPut(st1.copy(bufBytes = nbuf), sid, s2))
             }
@@ -1594,14 +1594,14 @@ object AcrGrpc {
                 when {
                     !(reason == "normal") -> {
                         val trl = gsCrashTrailers(dispatch, info)
-                        if (Gt.grpcSend(coord, GsMsg.Gsfinish(sid, 2L, "handler crashed", "", null, trl)) != null) {
+                        if ((Gt.grpcSend(coord, GsMsg.Gsfinish(sid, 2L, "handler crashed", "", null, trl))) != null) {
                             null
                         } else {
                             Sup.exitActor(coord, "kill")
                         }
                         return "crashed"
                     }
-                    Gt.grpcSend(coord, GsMsg.Gswatchidle(self())) != null -> {
+                    (Gt.grpcSend(coord, GsMsg.Gswatchidle(self()))) != null -> {
                         return gsWatchIdle(coord, dispatch)
                     }
                     else -> {
@@ -1881,7 +1881,7 @@ object AcrGrpc {
             !(ps[":method"] == "POST") -> {
                 return gsRejectHttp(st, sid, es, 405L)
             }
-            !(Gc.grpcContentTypeP(hs.getOrDefault("content-type", "")) != null) -> {
+            !((Gc.grpcContentTypeP(hs.getOrDefault("content-type", ""))) != null) -> {
                 return gsRejectHttp(st, sid, es, 415L)
             }
             !(hs.getOrDefault("te", "") == "trailers") -> {
@@ -1944,7 +1944,7 @@ object AcrGrpc {
         val es = !((flags and 1L) == 0L)
         val block = Gc.stripHeaders(flags, H2.h2framePayload(frame))
         if ((flags and 4L) == 0L) {
-            return (st.copy(contSid = sid)).copy(contChunks = listOf(block)).copy(contEs = es).copy(contAt = atNs)
+            return (((st.copy(contSid = sid)).copy(contChunks = listOf(block))).copy(contEs = es)).copy(contAt = atNs)
         } else {
             return gsFinishHeaders(st, sid, block, es, atNs)
         }
@@ -1969,7 +1969,7 @@ object AcrGrpc {
                 else -> {
                     val es = st.contEs
                     return gsFinishHeaders(
-                        (st.copy(contSid = 0L)).copy(contChunks = null).copy(contEs = null),
+                        ((st.copy(contSid = 0L)).copy(contChunks = null)).copy(contEs = null),
                         sid,
                         bytesConcat(reverse(chunks)),
                         es,
@@ -2041,7 +2041,7 @@ object AcrGrpc {
                 return gsResetChecked(st, sid, 11L)
             } else {
                 val in1 = GsInState(true, Gs.grpcfeedresBuf(fr), popRes.second, if (`in`.err == null) ferr else `in`.err, if (deliverMsg != null || deliverErr != null || deliverEof != null) null else pw)
-                val s1 = (s.copy(recvBytes = newHeld)).copy(recvWin = s.recvWin - n).copy(unacked = s.unacked + n).copy(remoteClosed = es).copy(rxAt = if (data.length > 0L) atNs else s.rxAt).copy(`in` = in1)
+                val s1 = (((((s.copy(recvBytes = newHeld)).copy(recvWin = s.recvWin - n)).copy(unacked = s.unacked + n)).copy(remoteClosed = es)).copy(rxAt = if (data.length > 0L) atNs else s.rxAt)).copy(`in` = in1)
                 val st1 = gsCreditStreamIn(gsPut(gsRxCredit(st.copy(bufBytes = nbuf), data.length), sid, s1), sid)
                 when {
                     (deliverMsg != null && pw != null && popM != null) -> {
@@ -2124,7 +2124,7 @@ object AcrGrpc {
                                 else -> {
                                     val un = s.unacked + n
                                     val credit = (!(es != null) && un >= (gsStreamWindow() / 4L))
-                                    val s1 = (s.copy(chunks = if (dlen > 0L) Pair(data, s.chunks) else s.chunks)).copy(recvBytes = total).copy(recvWin = (s.recvWin - n) + (if (credit != null) un else 0L)).copy(unacked = if (credit != null) 0L else un).copy(remoteClosed = es).copy(rxAt = if (dlen > 0L) atNs else s.rxAt)
+                                    val s1 = (((((s.copy(chunks = if (dlen > 0L) Pair(data, s.chunks) else s.chunks)).copy(recvBytes = total)).copy(recvWin = (s.recvWin - n) + (if (credit != null) un else 0L))).copy(unacked = if (credit != null) 0L else un)).copy(remoteClosed = es)).copy(rxAt = if (dlen > 0L) atNs else s.rxAt)
                                     val st1 = gsPut(
                                         gsRxCredit(
                                             (if (credit != null) gsPush(st0, H2.acrH2FrameWindowUpdate(sid, un)) else st0).copy(bufBytes = nbuf),
@@ -2618,7 +2618,7 @@ object AcrGrpc {
                             __msg is GsMsg.Gsinframe -> {
                                 val frame = __msg.frame
                                 val atNs = __msg.atNs
-                                if (Gt.grpcSend(reader, GsReadAck.Gsreadnext) != null) {
+                                if ((Gt.grpcSend(reader, GsReadAck.Gsreadnext)) != null) {
                                     gsOnFrame(gsCheckDeadlines(s2), frame, atNs)
                                 } else {
                                     gsInputClosed(s2)
@@ -2748,7 +2748,7 @@ object AcrGrpc {
         if (ks == null) {
             return true
         } else {
-            if (Gt.grpcSend(ks.first, GsMsg.Gsstop) != null) {
+            if ((Gt.grpcSend(ks.first, GsMsg.Gsstop)) != null) {
                 null
             } else {
                 Sup.exitActor(ks.first, "kill")
@@ -2813,10 +2813,10 @@ object AcrGrpc {
                 val c: Any? /* pid<GsMsg> */ = spawn({ gsConnRun(tr, dispatch, paths, opts, pc) }, null)
                 monitor(c)
                 when {
-                    Gt.grpcSend(acceptor, Gs.gsacceptacked(deadline, true)) != null -> {
+                    (Gt.grpcSend(acceptor, Gs.gsacceptacked(deadline, true))) != null -> {
                         null
                     }
-                    Gt.grpcSend(c, GsMsg.Gsstop) != null -> {
+                    (Gt.grpcSend(c, GsMsg.Gsstop)) != null -> {
                         null
                     }
                     else -> {
@@ -2894,7 +2894,7 @@ object AcrGrpc {
         val o = gsNormOpts(opts)
         val tmo = Gs.gsHsMsImpl(topts, o.handshakeMs)
         val cfg = run {
-            if (Gs.tlsOptsOkImpl(key, certDer, topts) != null && tmo > 0L) {
+            if ((Gs.tlsOptsOkImpl(key, certDer, topts)) != null && tmo > 0L) {
                 val r = xaTry({ Tls.acrTlsServerCfgOpts(certDer, key, (topts + ("alpn" to "h2"))) })
                 if (vecp(r) && r[0] == "ok") {
                     r[1]

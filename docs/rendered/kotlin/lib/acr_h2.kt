@@ -968,7 +968,7 @@ object AcrH2 {
             return ws
         } else {
             transportClose(ws.tr, 5000L)
-            return (ws.copy(swins = emptyMap())).copy(pending = null).copy(closed = true).copy(out = outbufDropBytes(ws.out))
+            return (((ws.copy(swins = emptyMap())).copy(pending = null)).copy(closed = true)).copy(out = outbufDropBytes(ws.out))
         }
     }
 
@@ -1027,12 +1027,12 @@ object AcrH2 {
             return ws
         } else {
             val cap = writerCap(ws)
-            val ws1 = if (outbufFitsP(ws.out, wire.length, cap) != null) ws else writerFlush(ws, 15000L)
+            val ws1 = if ((outbufFitsP(ws.out, wire.length, cap)) != null) ws else writerFlush(ws, 15000L)
             if (ws1.closed != null) {
                 return ws1
             } else {
                 val ws2 = ws1.copy(out = outbufPush(ws1.out, wire))
-                if (outbufFullP(ws2.out, cap) != null) {
+                if ((outbufFullP(ws2.out, cap)) != null) {
                     return writerFlush(ws2, 15000L)
                 } else {
                     return ws2
@@ -1221,7 +1221,7 @@ object AcrH2 {
             val sw0 = ws.swins
             val sw1 = if (delta == 0L) sw0 else adjustStreamWins(sw0, mapKeys(sw0), delta)
             val ws1 = H2WState(ws.tr, acrH2HpackSetProtoMax(ws.hpack, ht), ws.connWin, iw, mf, sw1, ws.pending, null, ws.srvOwner, ws.cliOwner, ws.out, null)
-            if (streamWinsOverflowP(sw1, mapKeys(sw1)) != null) {
+            if ((streamWinsOverflowP(sw1, mapKeys(sw1))) != null) {
                 return writerClose(writerWrite(ws1, acrH2FrameGoaway(0L, 3L, "initial window size overflow")), 5000L)
             } else {
                 return drainPendingAll(ws1)
@@ -1358,7 +1358,7 @@ object AcrH2 {
                         sid,
                         makeReqMap(method, path, scheme, authority, headers, trailers, body)
                     )
-                    if (srvWorkerVerdict(coord, sysTimeNs() + 10000000000L, 10000L) != null) {
+                    if ((srvWorkerVerdict(coord, sysTimeNs() + 10000000000L, 10000L)) != null) {
                         return h2SrvWorkerLoop(handler, writer, coord, null)
                     } else {
                         return "stopped"
@@ -1584,7 +1584,7 @@ object AcrH2 {
                 send(writer, h2wsendraw(acrH2FrameWindowUpdate(0L, ccons1)))
             }
             when {
-                srvIdleP(ss1, sid) != null -> {
+                (srvIdleP(ss1, sid)) != null -> {
                     return srvGoaway(ss1, 1L, "DATA on idle stream")
                 }
                 !h2srvstateStreams(ss1).containsKey(sid) -> {
@@ -1697,7 +1697,7 @@ object AcrH2 {
                         send(writer, h2wwindowupdate(0L, Hp.readU31Be(payload, 0L)))
                         return ss
                     }
-                    srvIdleP(ss, sid) != null -> {
+                    (srvIdleP(ss, sid)) != null -> {
                         return srvGoaway(ss, 1L, "WINDOW_UPDATE on idle stream")
                     }
                     h2srvstateActive(ss).containsKey(sid) -> {
@@ -1710,7 +1710,7 @@ object AcrH2 {
                 }
             }
             ftype == 3L -> {
-                if (srvIdleP(ss, sid) != null) {
+                if ((srvIdleP(ss, sid)) != null) {
                     return srvGoaway(ss, 1L, "RST_STREAM on idle stream")
                 } else {
                     return srvOnRst(ss, sid)
@@ -2031,7 +2031,7 @@ object AcrH2 {
                 cs.writer,
                 h2wsendreq(sid, item.method, item.path, cs.scheme, cs.authority, item.headers, item.body)
             )
-            return cliDispatch((cs.copy(queue = q.second)).copy(streams = (streams + (sid to st))).copy(lastSent = sid))
+            return cliDispatch(((cs.copy(queue = q.second)).copy(streams = (streams + (sid to st)))).copy(lastSent = sid))
         }
     }
 
@@ -2145,7 +2145,7 @@ object AcrH2 {
 
     // Clear any pending CONTINUATION accumulation.
     private fun cliClearCont(cs: H2CliState): H2CliState {
-        return (cs.copy(contSid = 0L)).copy(contChunks = null).copy(contEs = null)
+        return ((cs.copy(contSid = 0L)).copy(contChunks = null)).copy(contEs = null)
     }
 
     // Handle a CONTINUATION frame while a header block is open on cont-sid.
@@ -2267,7 +2267,7 @@ object AcrH2 {
                     )
                 )
                 cliCtlEmit(acked, acrH2FrameSettingsAck())
-                return cliDispatch((acked.copy(peerMaxFrame = Hp.h2settingsvalsMaxFrame(sv))).copy(peerInitWin = Hp.h2settingsvalsInitWin(sv)).copy(peerHdrTbl = Hp.h2settingsvalsHdrTbl(sv)).copy(peerMaxStreams = Hp.h2settingsvalsMaxStreams(sv)).copy(gotSettings = true))
+                return cliDispatch(((((acked.copy(peerMaxFrame = Hp.h2settingsvalsMaxFrame(sv))).copy(peerInitWin = Hp.h2settingsvalsInitWin(sv))).copy(peerHdrTbl = Hp.h2settingsvalsHdrTbl(sv))).copy(peerMaxStreams = Hp.h2settingsvalsMaxStreams(sv))).copy(gotSettings = true))
             }
         }
     }
@@ -2395,7 +2395,7 @@ object AcrH2 {
                     val es = !((flags and 1L) == 0L)
                     val eh = !((flags and 4L) == 0L)
                     if (!(eh != null)) {
-                        return (cs.copy(contSid = sid)).copy(contChunks = listOf(frag)).copy(contEs = es)
+                        return ((cs.copy(contSid = sid)).copy(contChunks = listOf(frag))).copy(contEs = es)
                     } else {
                         return cliFinishHeaders(cs, sid, frag, es)
                     }

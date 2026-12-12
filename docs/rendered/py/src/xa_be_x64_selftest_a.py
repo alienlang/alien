@@ -1434,7 +1434,11 @@ def xa_be_x64_steady_ovf_r11_ok_p():
         (
             (
                 (
-                    xa_be_x64_ir_has_exact_op_p(out_bsr, [70, 11, 600])
+                    (
+                        al_bool((not al_truthy(xa_be_x64_r11_dead_cfg_p([[1, 0, 7]], {}, None))))
+                        if al_truthy(xa_be_x64_ir_has_exact_op_p(out_bsr, [70, 11, 600]))
+                        else None
+                    )
                     if al_truthy(xa_be_x64_ir_has_exact_op_p(out_live, [70, 0, 600]))
                     else None
                 )

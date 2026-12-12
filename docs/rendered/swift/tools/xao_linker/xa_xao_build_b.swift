@@ -46,7 +46,7 @@ private func xalReadProcEuid() -> Any {
                 let p1 = t1 + 1
                 let t2 = bytesFindByte(txt, p1, 9)
                 let euid = (t2 > p1 ? sub(txt, p1, t2) : "")
-                if (Int64(euid.count) > 0 && xalAllDigitsSlice(euid, 0, Int64(euid.count)) != nil) {
+                if (Int64(euid.count) > 0 && (xalAllDigitsSlice(euid, 0, Int64(euid.count))) != nil) {
                     return euid
                 } else {
                     return nil
@@ -291,10 +291,10 @@ private func xalPreflightBuildEx(_ cacheDir: Any?, _ outElf: Any?, _ compR: Any?
             let (rawKf, _expKf) = xalDefaultKeyFromEnv(envBuf)
             let rawKd = ((rawKf != nil && Int64(rawKf.count) > 1 && rawKf[0] == 47) ? xalStripTrailSlashes(xalPathDirname(rawKf)) : nil)
             let rawOd = xalPathDirname(outElf)
-            let cdirR = ((cdirLst != nil && nth(3, cdirLst) != nil) ? xalRealpathMissing(cdirClean) : nil)
+            let cdirR = ((cdirLst != nil && (nth(3, cdirLst)) != nil) ? xalRealpathMissing(cdirClean) : nil)
             let kdLst = (rawKd != nil ? xalLstatQuiet(rawKd) : nil)
             let kdSym = (kdLst != nil && (nth(2, kdLst) & 61440) == 40960)
-            let kdirR = ((kdLst != nil && nth(3, kdLst) != nil && !(kdSym != nil)) ? xalRealpathMissing(rawKd) : nil)
+            let kdirR = ((kdLst != nil && (nth(3, kdLst)) != nil && !(kdSym != nil)) ? xalRealpathMissing(rawKd) : nil)
             let kfR = (kdirR != nil ? xalPathJoin(kdirR, xalPathBasename(rawKf)) : nil)
             let kfLst = (kfR != nil ? xalLstatQuiet(kfR) : nil)
             let odR = xalRealpathMissing(rawOd)
@@ -308,7 +308,7 @@ private func xalPreflightBuildEx(_ cacheDir: Any?, _ outElf: Any?, _ compR: Any?
                 !((nth(2, kfLst) & 61440) == 32768) ||
                 odR == nil ||
                 odSt == nil ||
-                !(nth(3, odSt) != nil)) {
+                !((nth(3, odSt)) != nil)) {
                 return ("fallback", nil, nil, nil, nil, nil)
             } else {
                 let me = xalReadProcEuid()
@@ -331,7 +331,7 @@ private func xalPreflightBuildEx(_ cacheDir: Any?, _ outElf: Any?, _ compR: Any?
 // !caps: (!fs-ro !exec !try)
 private func xalPreflightBuildSh(_ cdirClean: String, _ cdirR: String, _ rawKd: String, _ kdirR: String, _ kfR: String, _ odR: String) -> Any? {
     let (needTmp, needOld) = xalCacheReapNeeds(cdirR)
-    let script = "set -eu; umask 077; LC_ALL=C; export LC_ALL; " + "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; " + xalBsdHostScript() + xalChkPfxScript() + xalShMeScript() + xalPgsafeDefsScript() + "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; " + "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; " + "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; " + "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; " + "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; " + "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_e=0; _over=0; " + "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do " + "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; " + "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; " + "set -- \"$@\" \"$_e\"; done; " + "if [ \"$_over\" -eq 1 ]; then exit 10; fi; " + "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; " + "_nl=$(printf '\\n_'); _nl=${_nl%_}; " + "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; " + "chk_anc() { [ \"$_f\" = directory ] || exit $2; " + "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; " + "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; " + "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; " + "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; " + "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; " + "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; " + "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && " + "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; " + "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; " + "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; " + "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; " + "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; " + "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && " + "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; " + "shift; done; unset IFS; set +f; " + "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; " + "directory=$cdir; " + (needTmp != nil ? xalReapStaleTmpsScript() : "") + (needOld != nil ? xalReapOldFormatScript() : "") + "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then " + "printf 'P%s' \"$odir\"; " + "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"
+    let script = "set -eu; umask 077; LC_ALL=C; export LC_ALL; " + "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; " + xalBsdHostScript() + xalChkPfxScript() + xalShMeScript() + xalPgsafeDefsScript() + "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; " + "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; " + "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; " + "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; " + "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; " + "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_e=0; _over=0; " + "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do " + "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; " + "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; " + "set -- \"$@\" \"$_e\"; done; " + "if [ \"$_over\" -eq 1 ]; then exit 10; fi; " + "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; " + "_nl=$(printf '\\n_'); _nl=${_nl%_}; " + "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; " + "chk_anc() { [ \"$_f\" = directory ] || exit $2; " + "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; " + "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; " + "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; " + "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; " + "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; " + "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; " + "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && " + "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; " + "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; " + "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; " + "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; " + "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; " + "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && " + "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; " + "shift; done; unset IFS; set +f; " + "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; " + "directory=$cdir; " + ((needTmp != nil ? xalReapStaleTmpsScript() : "")) + ((needOld != nil ? xalReapOldFormatScript() : "")) + "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then " + "printf 'P%s' \"$odir\"; " + "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"
     let res = sysExec(["/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR], "")
     let rc = res.0
     let out = cadr(res)
@@ -374,7 +374,7 @@ func xalCacheDirAccessErr(_ cacheDir: String) -> Any? {
     let st = xalLstatOrErr(c)
     if st == "err" {
         return "Cannot access XAO cache directory (permission denied or not a directory): " + cacheDir
-    } else if (st != nil && nth(3, st) != nil && xalLstatOrErr(xalPathJoin(c, ".")) == "err") {
+    } else if (st != nil && (nth(3, st)) != nil && xalLstatOrErr(xalPathJoin(c, ".")) == "err") {
         return "Cannot access XAO cache directory (permission denied): " + cacheDir
     } else {
         return nil
@@ -585,7 +585,7 @@ func xalBuildManifestTargetTc(_ manifestPath: Any?, _ outElf: Any?, _ compilerBi
         return (nil, cacc)
     } else {
         let compSt = xalStatQuiet(compilerBin)
-        let compReg = (compSt != nil && !(nth(3, compSt) != nil) && (nth(2, compSt) & 61440) == 32768)
+        let compReg = (compSt != nil && !((nth(3, compSt)) != nil) && (nth(2, compSt) & 61440) == 32768)
         let compR = (compReg != nil ? xalRealpathMissing(compilerBin) : nil)
         if !(compReg != nil) {
             return (nil, "Cannot read native compiler: " + compilerBin)
@@ -779,9 +779,9 @@ func xalIncrPipeline(_ userPaths: Any?, _ fstats: Any?, _ srcMap: Any?, _ rtX2: 
             }()),
             bindOk(imap0(lerr), xalXifLoadAll(xifXps, secret, 0, [:])),
             failIf(
-                (xalXifDupCheck(0, Int64(xifXps.count), imap0, userPaths, [:]) != nil ||
+                ((xalXifDupCheck(0, Int64(xifXps.count), imap0, userPaths, [:])) != nil ||
                     ({
-                        if xalXifAnyTraitP(0, Int64(xifXps.count), imap0) != nil {
+                        if (xalXifAnyTraitP(0, Int64(xifXps.count), imap0)) != nil {
                             let nU = Int64(xifXps.count)
                             let modExps = xalPreludeModExports(preTxt, xalImapModExports(0, nU, imap0, [:]))
                             let mowners = xalMergeOwnerMap(
@@ -1402,7 +1402,7 @@ func xalTgenDefP(_ f: Any?, _ nm: String) -> Bool {
                 stringDowncase(String(hdr.0)) == nm &&
                 xalTgenTpsP(hdr.1, nil))
         }()) != nil &&
-        xalXifProperListP(nth(2, f)) != nil &&
+        (xalXifProperListP(nth(2, f))) != nil &&
         xalTgenHasBodyP(cddr(f).1))
 }
 
@@ -1487,7 +1487,7 @@ func xalTgenStubP(_ st: Any?, _ nm: String, _ ar: Int64) -> Bool {
                     stringDowncase(String(hdr.0)) == nm &&
                     xalXifSymListP(hdr.1) != nil))
         }()) != nil &&
-        xalXifProperListP(nth(2, st)) != nil &&
+        (xalXifProperListP(nth(2, st))) != nil &&
         !(xalTgenHasRestP(nth(2, st))) &&
         xalXifParamCount(nth(2, st), 0) == ar)
 }
@@ -1535,7 +1535,7 @@ func xalTgenForms(_ metas: XalStrlist, _ acc: [Any]) -> [Any] {
         return xalTgenForms(
             metas.1,
             ({
-                if stringEqAt(metas.0, 0, "(__xa_tgen_meta") != nil {
+                if (stringEqAt(metas.0, 0, "(__xa_tgen_meta")) != nil {
                     let r = tryParseLisp(metas.0)
                     if (r[0] == "ok" && pairp(r[1])) {
                         return (r[1].0, acc)
@@ -1684,19 +1684,19 @@ func xalTgenAddExternsLoop(_ ks: XalStrlist, _ lm: [String: Any], _ have: XalStr
 /// or impl helper). No source definition can spell such a name (compiler and linker reject it), and every unit derives
 /// it identically from one published template and the manifest's single impl per `(trait, type)`.
 func xalComdatSymP(_ sym: String) -> Bool {
-    return ((stringEqAt(sym, 0, "xfn:") != nil || stringEqAt(sym, 0, "xclo:") != nil) &&
+    return (((stringEqAt(sym, 0, "xfn:")) != nil || (stringEqAt(sym, 0, "xclo:")) != nil) &&
         stringFind(sym, "__xat_", 0) >= 0)
 }
 
 /// Lowercase function name a `xfn:` / `xclo:` symbol carries (the CAP_EXPORT / UNIQ_EXPORT key).
 func xalDupSymFn(_ sym: String) -> String {
-    return stringDowncase(sub(sym, (stringEqAt(sym, 0, "xfn:") != nil ? 4 : 5), Int64(sym.count)))
+    return stringDowncase(sub(sym, ((stringEqAt(sym, 0, "xfn:")) != nil ? 4 : 5), Int64(sym.count)))
 }
 
 /// Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 func xalComdatAgreeP(_ sym: String, _ a: [Any], _ b: [Any]) -> Bool {
     let fn = xalDupSymFn(sym)
-    return (xalT18cComdatBorAgreeP(fn, a, b) != nil &&
+    return ((xalT18cComdatBorAgreeP(fn, a, b)) != nil &&
         xalUnpackU64Map(a[18])[fn] == xalUnpackU64Map(b[18])[fn] &&
         xalUnpackU64Map(a[16])[fn] == xalUnpackU64Map(b[16])[fn])
 }
@@ -1720,7 +1720,7 @@ func xalDupSymsBin(_ bin: String, _ pos: Int64, _ n: Int64, _ idx: Int64, _ obj:
         let slen = xalReadU32At(bin, pos + 4)
         let s0 = pos + 8
         let sym = xalReadSliceAt(bin, s0, slen, "def sym")
-        let prev = ((stringEqAt(sym, 0, "xfn:") != nil || stringEqAt(sym, 0, "xclo:") != nil) ? owners[sym] : nil)
+        let prev = (((stringEqAt(sym, 0, "xfn:")) != nil || (stringEqAt(sym, 0, "xclo:")) != nil) ? owners[sym] : nil)
         if (prev == nil || prev == idx) {
             return xalDupSymsBin(
                 bin,
@@ -1728,7 +1728,7 @@ func xalDupSymsBin(_ bin: String, _ pos: Int64, _ n: Int64, _ idx: Int64, _ obj:
                 n,
                 idx,
                 obj,
-                ((stringEqAt(sym, 0, "xfn:") != nil || stringEqAt(sym, 0, "xclo:") != nil) ? owners.merging([sym: idx]) { _, new in new } : owners),
+                (((stringEqAt(sym, 0, "xfn:")) != nil || (stringEqAt(sym, 0, "xclo:")) != nil) ? owners.merging([sym: idx]) { _, new in new } : owners),
                 objs
             )
         } else if !xalComdatSymP(sym) {
@@ -1815,7 +1815,7 @@ func xalXifSeedImplCaps(_ names: XalStrlist, _ smap: XalVecmap, _ cmap: XalIntma
             names.1,
             smap,
             ({
-                if (stringEqAt(nm, 0, "__xat_impl_") != nil && !(cmap.index(forKey: nm) != nil)) {
+                if ((stringEqAt(nm, 0, "__xat_impl_")) != nil && !(cmap.index(forKey: nm) != nil)) {
                     let r = tryParseLisp(smap[nm][2])
                     let st = ((r[0] == "ok" && pairp(r[1])) ? r[1].0 : nil)
                     let cm = (st == nil ? 0 : xalStubCapMask(st))
@@ -2129,9 +2129,9 @@ private func xalExtEnsureObj(_ target: String, _ topoIdxs: [Int64], _ fvec: [Any
                             let tmpSha = shaPath + ".tmp." + tmpTag
                             let chOk = (sysExec(["/bin/chmod", "0600", tmpObj], "")).0 == 0
                             let pubOk = (chOk != nil &&
-                                bytesWriteFile(dig, tmpSha, 384) != nil &&
-                                sysRename(tmpObj, objPath) != nil &&
-                                sysRename(tmpSha, shaPath) != nil)
+                                (bytesWriteFile(dig, tmpSha, 384)) != nil &&
+                                (sysRename(tmpObj, objPath)) != nil &&
+                                (sysRename(tmpSha, shaPath)) != nil)
                             if pubOk != nil {
                                 return (objPath, bs, nil, nil)
                             } else {
@@ -2236,7 +2236,7 @@ func xalBuildExtTargetManifest(_ target: String, _ manifestPath: String, _ outPa
         if merr != nil {
             return xalFailStaged(stageInfo, merr)
         } else {
-            let planP = outPath + (isWin != nil ? ".win64-link.json" : ".ios-link.json")
+            let planP = outPath + ((isWin != nil ? ".win64-link.json" : ".ios-link.json"))
             let planErr = xalMachoPlanSafeErr(
                 planP,
                 cacheDir,
@@ -2409,7 +2409,7 @@ private func xalDbgLispSlist(_ xs: XalStrlist, _ acc: XalStrlist) -> String {
     } else {
         return xalDbgLispSlist(
             xs.1,
-            ((acc == nil ? "" : " ") + xalDbgLispStrLoop(xs.0, 0, Int64(xs.0.count), nil), acc)
+            (((acc == nil ? "" : " ")) + xalDbgLispStrLoop(xs.0, 0, Int64(xs.0.count), nil), acc)
         )
     }
 }
@@ -2422,7 +2422,7 @@ private func xalDbgLispPlist(_ ps: [XalStrpair], _ acc: XalStrlist) -> String {
         let p = ps.0
         return xalDbgLispPlist(
             ps.1,
-            ((acc == nil ? "" : " ") + "(" + xalDbgLispStrLoop(p.0, 0, Int64(p.0.count), nil) + " . " + xalDbgLispStrLoop(p.1, 0, Int64(p.1.count), nil) + ")", acc)
+            (((acc == nil ? "" : " ")) + "(" + xalDbgLispStrLoop(p.0, 0, Int64(p.0.count), nil) + " . " + xalDbgLispStrLoop(p.1, 0, Int64(p.1.count), nil) + ")", acc)
         )
     }
 }
@@ -2494,11 +2494,11 @@ private func xalDbgCompileArgv(_ compBin: String, _ target: String, _ tcMode: St
     }())
     let argsS = ({
         if !(acr == "") {
-            return "(" + (o2 != nil ? "t " : "nil ") + (acr == "acr-coop" ? "nil " : "t ") + "nil \"all\" nil " + dbgSpec + ")"
+            return "(" + ((o2 != nil ? "t " : "nil ")) + ((acr == "acr-coop" ? "nil " : "t ")) + "nil \"all\" nil " + dbgSpec + ")"
         } else if vir != nil {
-            return "(\"all\" t nil t " + (o2 != nil ? "t " : "nil ") + "nil nil " + (isA64 != nil ? "t " : "nil ") + dbgSpec + ")"
+            return "(\"all\" t nil t " + ((o2 != nil ? "t " : "nil ")) + "nil nil " + ((isA64 != nil ? "t " : "nil ")) + dbgSpec + ")"
         } else {
-            return "(\"all\" t nil t " + (o2 != nil ? "t " : "nil ") + "nil nil " + dbgSpec + ")"
+            return "(\"all\" t nil t " + ((o2 != nil ? "t " : "nil ")) + "nil nil " + dbgSpec + ")"
         }
     }())
     let b0 = [compBin, "--call", entry, "--aln-manifest", manPath, "--args", argsS, "--out-elf", outElf]
@@ -2606,13 +2606,13 @@ private func xalDbgEnsureElf(_ target: String, _ absPaths: XalStrlist, _ ordHash
                             xaTry({ sysUnlink(tmpElf) })
                             return (nil, nil, "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64")
                         } else {
-                            let wroteP = (bssSize == 180224 || bytesWriteFile(bs, tmpElf, 384) != nil)
+                            let wroteP = (bssSize == 180224 || (bytesWriteFile(bs, tmpElf, 384)) != nil)
                             let dig = xalSha256Hex("ELF-DBG-V2\n" + dkey + "\n" + bs)
                             let chOk = (wroteP != nil && (sysExec(["/bin/chmod", "0600", tmpElf], "")).0 == 0)
                             let pubOk = (chOk != nil &&
-                                bytesWriteFile(dig, tmpSha, 384) != nil &&
-                                sysRename(tmpElf, elfPath) != nil &&
-                                sysRename(tmpSha, shaPath) != nil)
+                                (bytesWriteFile(dig, tmpSha, 384)) != nil &&
+                                (sysRename(tmpElf, elfPath)) != nil &&
+                                (sysRename(tmpSha, shaPath)) != nil)
                             if pubOk != nil {
                                 return (bs, nil, nil)
                             } else {
@@ -2682,7 +2682,7 @@ func xalBuildLinuxDbgManifest(_ target: String, _ manifestPath: String, _ outElf
                     } else {
                         let compNs = sysTimeNs() - tComp0
                         let tLnk0 = sysTimeNs()
-                        if !(xalPublishElfWithStage(elfBytes, outElf, stageInfo) != nil) {
+                        if !((xalPublishElfWithStage(elfBytes, outElf, stageInfo)) != nil) {
                             return xalFailStaged(stageInfo, "Failed to publish -g ELF64 atomically to " + outElf)
                         } else {
                             let lnkNs = sysTimeNs() - tLnk0

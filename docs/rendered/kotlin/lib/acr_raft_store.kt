@@ -716,10 +716,10 @@ object AcrRaftStore {
                     }
                     else -> {
                         return (rlen >= 5L &&
-                            run {
+                            (run {
                                 val cnt = decU32(data, pos + 9L)
                                 (cnt >= 0L && cnt <= 1048576L && if (cnt == 0L) rlen == 5L else rlen >= (5L + (cnt * 30L)))
-                            } != null)
+                            }) != null)
                     }
                 }
             }

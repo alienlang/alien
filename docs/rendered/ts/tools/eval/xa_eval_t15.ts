@@ -3099,7 +3099,7 @@ function xaeT15RecExprTy(e: unknown, env: unknown, want: unknown, ctx: unknown):
 /** True when a call head names the builtin itself: neither a local binding nor a user definition shadows it. */
 // local
 function xaeT15BuiltinHeadP(h: string, env: unknown, ctx: unknown): boolean {
-  return (al_bool((!env.has(h))) && al_bool((!(al_at(ctx, 4n)).has(h))));
+  return (al_bool((!env.has(h))) && al_bool((!((al_at(ctx, 4n)).has(h)))));
 }
 
 /**

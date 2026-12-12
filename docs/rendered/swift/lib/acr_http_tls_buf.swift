@@ -74,7 +74,7 @@ enum AcrHttpTlsBuf {
                 return nil
             }
         }()
-        precondition(pair(Tls.tlsconnection, str) != nil, "ensures contract failed")
+        precondition((pair(Tls.tlsconnection, str)) != nil, "ensures contract failed")
         return result
     }
 

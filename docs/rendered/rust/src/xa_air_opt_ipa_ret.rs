@@ -1245,7 +1245,7 @@ pub fn xa_air_ipa_ret_clone(fn_: Val, new_name: Val, sp: Val, lc: Val, names: Va
 /// effect): an `f64` slot of an `mv` spec, or an `f64` or `mix` field of an aggregate one.
 pub fn xa_air_ipa_spec_unbox_p(sp: Val) -> Val {
     if al_eq(head(sp), sym("mv")) {
-        (!(xa_air_ipa_memq_sym(sym("f64"), nth(1, sp))).is_none())
+        (!((xa_air_ipa_memq_sym(sym("f64"), nth(1, sp))).is_none()))
     } else {
         xa_air_ipa_fcls_unbox_p(nth(3, sp))
     }

@@ -682,7 +682,7 @@ func xarT21PatBindersList(ps any, acc any) any {
 	}
 }
 
-// Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+// Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 // local
 func xarT21PatRecBinders(fs any, acc any) any {
 	if (!pairp(fs)) {
@@ -692,10 +692,24 @@ func xarT21PatRecBinders(fs any, acc any) any {
 		return xarT21PatRecBinders(
 			alTail(fs),
 			func() any {
-				if (symbolp(f) && (alLen(alStr(f)) > 1) && (alAt(alStr(f), 0) == 58)) {
+				if alEq(f, alSym("&open")) {
+					return acc
+				} else if (symbolp(f) && (alLen(alStr(f)) > 1) && (alAt(alStr(f), 0) == 58)) {
 					return alCons(alSym(alSub(alStr(f), 1, alLen(alStr(f)))), acc)
-				} else if (pairp(f) && pairp(alTail(f))) {
-					return xarT21PatBinders(alHead(alTail(f)), acc)
+				} else if pairp(f) {
+					n := xarProperListLen(f)
+					k := alHead(f)
+					ks := func() any { if symbolp(k) { return alStr(k) }; return "" }()
+					opt := (pairp(alTail(f)) && alEq(alHead(alTail(f)), alSym(":opt")))
+					if ((n == 1) && (alLen(ks) > 1) && (alAt(ks, 0) == 58)) {
+						return alCons(alSym(alSub(ks, 1, alLen(ks))), acc)
+					} else if (alTruthy(opt) && pairp(alTail(alTail(f)))) {
+						return xarT21PatBinders(nth(2, f), acc)
+					} else if ((!alTruthy(opt)) && pairp(alTail(f))) {
+						return xarT21PatBinders(alHead(alTail(f)), acc)
+					} else {
+						return acc
+					}
 				} else {
 					return acc
 				}

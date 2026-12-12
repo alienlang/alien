@@ -891,12 +891,12 @@
          (three (xcb-simd-three-p op))
          (d (fx+ 16 (nth 1 ins)))
          (avs (cond
-                ((fx= op 79) (list (xcb-reg st (nth 2 ins))))
-                ((or (fx= op 80) (fx= op 84) (fx= op 132) (fx= op 93)) (list (xcb-reg st (fx+ 16 (nth 2 ins)))))
+                ((or (fx= op 79) (fx= op 259)) (list (xcb-reg st (nth 2 ins))))
+                ((or (fx= op 80) (fx= op 84) (fx= op 132) (fx= op 93) (fx= op 260)) (list (xcb-reg st (fx+ 16 (nth 2 ins)))))
                 ((fx= op 92) (list (xcb-reg st d) (xcb-reg st (nth 2 ins))))
                 ((fx= op 94) (list (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st d)))
                 ((or (fx= op 152) (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 173) (fx= op 112) (fx= op 133)
-                     (fx= op 214) (fx= op 225) (fx= op 226))
+                     (fx= op 214) (fx= op 225) (fx= op 226) (fx= op 253) (fx= op 254) (fx= op 255) (fx= op 256) (fx= op 258))
                  (list (xcb-reg st (fx+ 16 (nth 2 ins)))))
                 ((fx= op 220) (list (xcb-reg st d)))
                 ((xcb-fma-p op) (list (xcb-reg st d) (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st (fx+ 16 (nth 3 ins)))))
@@ -906,11 +906,11 @@
          (avs2 (xav-list-fold (lambda ((acc list) v) -> list (if (numberp v) (cons (xcb-reg st v) acc) (cons v acc))) nil avs))
          (r (xct-data avs2))
          (c1 (if (and fl (xct-s r)) (xct-viol c (cat (xcb-where c idx) ": secret operand to floating-point MIR opcode " (str op))) c))
-         (dst (if (or (fx= op 80) (fx= op 84) (fx= op 132) (fx= op 93)) (nth 1 ins) d)))
+         (dst (if (or (fx= op 80) (fx= op 84) (fx= op 132) (fx= op 93) (fx= op 260)) (nth 1 ins) d)))
     (cond
       ((fx= op 91) (values c1 (xcb-set-flags st (xct-s r) nil) 0 nil))
       ((fx= op 94) (values c1 (xcb-set st dst (xct-join (car avs2) (nth 1 avs2))) 0 nil))
-      ((or (fx= op 79) (fx= op 80) (fx= op 152) (fx= op 164)) (values c1 (xcb-set st dst (car avs2)) 0 nil))
+      ((or (fx= op 79) (fx= op 80) (fx= op 152) (fx= op 164) (fx= op 259) (fx= op 260)) (values c1 (xcb-set st dst (car avs2)) 0 nil))
       (t (values c1 (xcb-set st dst r) 0 nil)))))
 
 ;; Floating-point SIMD opcodes (variable latency on subnormals/division).
@@ -926,13 +926,13 @@
 
 ;; Three-operand AVX forms (dst, src1, src2).
 (def xcb-simd-three-p ((op i64)) -> bool
-  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213)))
+  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 249 250 251 252 257)))
 
 ;; Modeled SIMD register opcodes.
 (def xcb-simd-op-p ((op i64)) -> bool
   (or (xcb-simd-float-p op) (xcb-simd-three-p op)
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242))))
+                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242 253 254 255 256 258 259 260))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher

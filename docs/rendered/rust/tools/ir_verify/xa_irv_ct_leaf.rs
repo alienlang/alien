@@ -1371,8 +1371,8 @@ pub fn xcl_audit(code: String, p: i64, size: i64, addr: i64, arch: String, sym_2
         "size",
         size
     ], HashMap::new());
-    let cx = (if ((n == 0) || (!(al_at(r, 2)).is_none())) { cx0 } else { xcl_fix(cx0, 400000) });
-    let cx_2 = (if ((n == 0) || (!(al_at(r, 2)).is_none())) { cx } else { xcl_unreached(cx, 0, n, None) });
+    let cx = (if ((n == 0) || (!((al_at(r, 2)).is_none()))) { cx0 } else { xcl_fix(cx0, 400000) });
+    let cx_2 = (if ((n == 0) || (!((al_at(r, 2)).is_none()))) { cx } else { xcl_unreached(cx, 0, n, None) });
     let nv = xav_list_len(map_keys(cx_2.get("vd")));
     let errs = xcl_mapl((|e| {
         concat(sym_2, e)

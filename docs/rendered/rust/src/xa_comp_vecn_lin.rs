@@ -1475,7 +1475,7 @@ pub fn xa_vlin_sv_if_guard(tst: Val, env: Val, fn_sigs: Val, st: Val) -> Val {
             al_truthy(&(xa_air_proper_list_p(g1))) &&
             (xa_list_len(g1) == 2) &&
             symbolp(nth(1, g1)) &&
-            (!(nth(1, g1)).is_none()) &&
+            (!((nth(1, g1)).is_none())) &&
             (!(al_eq(nth(1, g1), true))))) {
             None
         } else {

@@ -43,7 +43,7 @@ fun xaNteCode(c: Any?, st: Any?): Any? {
         xaNtCodeP(c) != null -> {
             return xaNteNameCode(xaNtCodeName(c), st)
         }
-        (stringp(c) && c.size > 7L && stringEqAt(c, 0L, "opt:nt:") != null) -> {
+        (stringp(c) && c.size > 7L && (stringEqAt(c, 0L, "opt:nt:")) != null) -> {
             return xaNteOpt((xaNteCodes(listOf(sub(c, 4L, c.size)), st, null)).first)
         }
         (pairp(c) && (c.first == "or" || c.first == "or-inf")) -> {
@@ -101,7 +101,7 @@ fun xaNteDedupe(ms: Any?, acc: Any?): Any? {
         ms == null -> {
             return reverse(acc)
         }
-        member(ms.first, acc) != null -> {
+        (member(ms.first, acc)) != null -> {
             return xaNteDedupe(ms.second, acc)
         }
         else -> {
@@ -142,7 +142,7 @@ fun xaNteSt0Loop(ks: Any?, st: Any?, st0: Any?): Any? {
         val k = ks.first
         return xaNteSt0Loop(
             ks.second,
-            if (stringp(k) && (stringEqAt(k, 0L, "struct:") != null || stringEqAt(k, 0L, "data:") != null)) (st + (k to xaNteCode(st[k], st0))) else st,
+            if (stringp(k) && ((stringEqAt(k, 0L, "struct:")) != null || (stringEqAt(k, 0L, "data:")) != null)) (st + (k to xaNteCode(st[k], st0))) else st,
             st0
         )
     }
@@ -169,7 +169,7 @@ fun xaNteAddHelpers(n: Any?, st: Any?, hm: Any?): Any? {
     val h1 = (hm + (mp.first + "make-" + mp.second to listOf("mk", n, code, raw)))
     val h2 = (h1 + (n + "-" + fld to listOf("acc", n, code, raw)))
     val h3 = (h2 + (n + "-with-" + fld to listOf("with", n, code, raw)))
-    if (nth(2L, rep) != null) {
+    if ((nth(2L, rep)) != null) {
         return h3
     } else {
         return (h3 + (n + "-p" to listOf("pred", n, code, raw)))
@@ -262,7 +262,7 @@ fun xaNteCallKind(hn: Any?, e: Any?, cx: Any?): Any? {
         hn == "__xa_ntguard" -> {
             return nth(1L, e)
         }
-        xaSbHasP(hn, nth(6L, cx)) != null -> {
+        (xaSbHasP(hn, nth(6L, cx))) != null -> {
             return null
         }
         pairp(fe) -> {
@@ -289,7 +289,7 @@ fun xaNteCallKind(hn: Any?, e: Any?, cx: Any?): Any? {
 // Guard identity for an erased helper operand: the operand itself when its kind is known, else a let-bound
 // representation test raising the AIR entry-guard error.
 fun xaNteGuardExpr(e: Any?, code: Any?, raw: Any?, cx: Any?): Any? {
-    if (xaNteKnownP(e, code, cx) != null) {
+    if ((xaNteKnownP(e, code, cx)) != null) {
         return e
     } else {
         val g = sym("__xa_ntg")
@@ -378,17 +378,17 @@ fun xaNteExpr(e: Any?, cx: Any?): Any? {
                 hn == "cond" -> {
                     return Pair(e.first, xaNteCondCls(e.second, cx, null))
                 }
-                (hn == "let" && pairp(e.second) && xaProperListP(nth(1L, e)) != null) -> {
+                (hn == "let" && pairp(e.second) && (xaProperListP(nth(1L, e))) != null) -> {
                     return xaNteLet(e, cx)
                 }
-                (hn == "let*" && pairp(e.second) && xaProperListP(nth(1L, e)) != null) -> {
+                (hn == "let*" && pairp(e.second) && (xaProperListP(nth(1L, e))) != null) -> {
                     val r = xaNteLetstarBinds(nth(1L, e), cx, null)
                     return Pair(e.first, Pair(r.first, xaNteList(e.second.second, r.second, null)))
                 }
-                (xaStrIn(hn, "lambda", "fn-lambda") != null && pairp(e.second)) -> {
+                ((xaStrIn(hn, "lambda", "fn-lambda")) != null && pairp(e.second)) -> {
                     return Pair(e.first, Pair(nth(1L, e), xaNteList(e.second.second, xaNteCxForget(cx, nth(1L, e)), null)))
                 }
-                (xaStrIn(hn, "mv-let", "bind", "multiple-value-bind") != null &&
+                ((xaStrIn(hn, "mv-let", "bind", "multiple-value-bind")) != null &&
                     pairp(e.second) &&
                     pairp(e.second.second)) -> {
                     return Pair(e.first, Pair(nth(1L, e), Pair((xaNteList(listOf(nth(2L, e)), cx, null)).first, xaNteList(e.second.second.second, xaNteCxForget(cx, nth(1L, e)), null))))
@@ -704,7 +704,7 @@ fun xaNteRefSyms(names: Any?, funs: Any?, hm: Any?, acc: Any?): Any? {
             names.second,
             funs,
             hm,
-            if (xaSbHasP(names.first, hm) != null || pairp(frec) == null) acc else xaNteSyms(listOf(nth(3L, frec)), null, acc)
+            if ((xaSbHasP(names.first, hm)) != null || pairp(frec) == null) acc else xaNteSyms(listOf(nth(3L, frec)), null, acc)
         )
     }
 }
@@ -722,7 +722,7 @@ fun xaNteLiveOrdLoop(names: Any?, hm: Any?, refs: Any?, exps: Any?, acc: Any?): 
         names == null -> {
             return reverse(acc)
         }
-        (xaSbHasP(names.first, hm) != null &&
+        ((xaSbHasP(names.first, hm)) != null &&
             (xaSbHasP(names.first, refs)) == null &&
             (member(names.first, exps)) == null) -> {
             return xaNteLiveOrdLoop(names.second, hm, refs, exps, acc)
@@ -757,7 +757,7 @@ fun xaNteDropRefinedLoop(ks: Any?, hm: Any?, st: Any?): Any? {
 fun xaNteCmod(mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val st = if (tt == null) null else tt.second.first
-    if (xaNteNeededP(st) == null || xaSbHasP(" ?nt_erased", st) != null) {
+    if (xaNteNeededP(st) == null || (xaSbHasP(" ?nt_erased", st)) != null) {
         return mod
     } else {
         return xaNteFinish(xaNteCmodWith(mod, tt.first, st))
@@ -849,10 +849,10 @@ fun xaNteFnCastLeft(names: Any?, funs: Any?): Any? {
         names == null -> {
             return null
         }
-        run {
+        (run {
             val frec = xaSbGetVal(names.first, funs)
-            (pairp(frec) && xaNteCastLeftP(listOf(nth(3L, frec)), null) != null)
-        } != null -> {
+            (pairp(frec) && (xaNteCastLeftP(listOf(nth(3L, frec)), null)) != null)
+        }) != null -> {
             return names.first
         }
         else -> {
@@ -922,19 +922,19 @@ fun xaNteValidMetaP(m: Any?): Any? {
     return (pairp(m) &&
         xaProperListP(m) != null &&
         xaListLen(m) == 7L &&
-        xaNteLcNameP(nth(1L, m)) != null &&
+        (xaNteLcNameP(nth(1L, m))) != null &&
         numberp(nth(2L, m)) &&
         nth(2L, m) >= 0L &&
-        xaProperListP(nth(3L, m)) != null &&
+        (xaProperListP(nth(3L, m))) != null &&
         xaListLen(nth(3L, m)) == nth(2L, m) &&
-        xaNteLcNamesP(nth(3L, m)) != null &&
+        (xaNteLcNamesP(nth(3L, m))) != null &&
         (symbolp(nth(4L, m)) ||
-            (pairp(nth(4L, m)) && xaProperListP(nth(4L, m)) != null && symbolp((nth(4L, m)).first))) &&
+            (pairp(nth(4L, m)) && (xaProperListP(nth(4L, m))) != null && symbolp((nth(4L, m)).first))) &&
         (nth(4L, m)) != null &&
-        xaNteCleanP(listOf(nth(4L, m))) != null &&
-        xaNteLcNameP(nth(5L, m)) != null &&
-        xaProperListP(nth(6L, m)) != null &&
-        xaNteCleanP(listOf(nth(6L, m))) != null)
+        (xaNteCleanP(listOf(nth(4L, m)))) != null &&
+        (xaNteLcNameP(nth(5L, m))) != null &&
+        (xaProperListP(nth(6L, m))) != null &&
+        (xaNteCleanP(listOf(nth(6L, m)))) != null)
 }
 
 // True for a non-empty lowercase name string.
@@ -968,7 +968,7 @@ fun xaNteCleanP(stk: Any?): Any? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            stringEqAt(stringDowncase(stk.first.toString()), 0L, "__xa_") != null) -> {
+            (stringEqAt(stringDowncase(stk.first.toString()), 0L, "__xa_")) != null) -> {
             return null
         }
         (stk.first == null || symbolp(stk.first) || numberp(stk.first) || stringp(stk.first)) -> {
@@ -1014,7 +1014,7 @@ fun xaNteMentionsP(stk: Any?, ns: Any?): Any? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            member(xaNteStripSigil(stringDowncase(stk.first.toString())), ns) != null) -> {
+            (member(xaNteStripSigil(stringDowncase(stk.first.toString())), ns)) != null) -> {
             return true
         }
         pairp(stk.first) -> {
@@ -1030,18 +1030,18 @@ fun xaNteMentionsP(stk: Any?, ns: Any?): Any? {
 // that mentions a newtype (local or imported).
 fun xaNteIfaceT21P(pubMetas: Any?, defs: Any?, ns: Any?): Any? {
     return ((xaNteMetaNames(pubMetas, null)) != null ||
-        (ns != null && xaNteMentionsP(listOf(defs, pubMetas), ns) != null))
+        (ns != null && (xaNteMentionsP(listOf(defs, pubMetas), ns)) != null))
 }
 
 // True when one interface item is a Wave-T21 record: a newtype record, or a signature mentioning a newtype of `ns`.
 fun xaNteItemT21P(it: Any?, ns: Any?): Any? {
     when {
-        xaXifItemKindP(it, "xif-meta") != null -> {
-            return (xaNtMetaFormP(nth(1L, it)) != null ||
-                (ns != null && pairp(nth(1L, it)) && xaNteMentionsP(listOf((nth(1L, it)).second), ns) != null))
+        (xaXifItemKindP(it, "xif-meta")) != null -> {
+            return ((xaNtMetaFormP(nth(1L, it))) != null ||
+                (ns != null && pairp(nth(1L, it)) && (xaNteMentionsP(listOf((nth(1L, it)).second), ns)) != null))
         }
-        xaXifItemKindP(it, "xif-sig") != null -> {
-            return (ns != null && xaNteMentionsP(listOf(nth(3L, it)), ns) != null)
+        (xaXifItemKindP(it, "xif-sig")) != null -> {
+            return (ns != null && (xaNteMentionsP(listOf(nth(3L, it)), ns)) != null)
         }
         else -> {
             return null
@@ -1055,7 +1055,8 @@ fun xaNteItemNames(items: Any?, acc: Any?): Any? {
         pairp(items) == null -> {
             return acc
         }
-        (xaXifItemKindP(items.first, "xif-meta") != null && xaNtMetaFormP(nth(1L, items.first)) != null) -> {
+        ((xaXifItemKindP(items.first, "xif-meta")) != null &&
+            (xaNtMetaFormP(nth(1L, items.first))) != null) -> {
             return xaNteItemNames(items.second, Pair(nth(1L, nth(1L, items.first)), acc))
         }
         else -> {
@@ -1071,7 +1072,7 @@ fun xaNteChkGroups(items: Any?, ns: Any?, cur: Any?, ok: Any?, acc: Any?): Any? 
         pairp(items) == null -> {
             return reverse(acc)
         }
-        xaXifItemKindP(items.first, "xif-unit") != null -> {
+        (xaXifItemKindP(items.first, "xif-unit")) != null -> {
             val b = items.first
             return xaNteChkGroups(
                 items.second,
@@ -1081,7 +1082,7 @@ fun xaNteChkGroups(items: Any?, ns: Any?, cur: Any?, ok: Any?, acc: Any?): Any? 
                 acc
             )
         }
-        (ok == null && xaNteItemT21P(items.first, ns) != null) -> {
+        (ok == null && (xaNteItemT21P(items.first, ns)) != null) -> {
             error("cross-unit interface of " + (if (numberp(cur)) cur.toString() else cur.toString()) + " uses Wave-T21 records without the t21 marker")
         }
         else -> {
@@ -1096,7 +1097,7 @@ fun xaNteHasUnitsP(items: Any?): Any? {
         pairp(items) == null -> {
             return null
         }
-        xaXifItemKindP(items.first, "xif-unit") != null -> {
+        (xaXifItemKindP(items.first, "xif-unit")) != null -> {
             return true
         }
         else -> {
@@ -1131,7 +1132,7 @@ fun xaNteHasT21MarkerP(items: Any?): Any? {
         pairp(items) == null -> {
             return null
         }
-        (xaXifItemKindP(items.first, "xif-meta") != null &&
+        ((xaXifItemKindP(items.first, "xif-meta")) != null &&
             pairp(nth(1L, items.first)) &&
             symbolp((nth(1L, items.first)).first) &&
             ((nth(1L, items.first)).first).toString() == "__xa_xif_feat" &&
@@ -1199,7 +1200,7 @@ fun xaNteRwItemsLoop(items: Any?, tbl: Any?, acc: Any?): Any? {
         pairp(items) == null -> {
             return reverse(acc)
         }
-        (xaXifItemKindP(items.first, "xif-sig") != null && pairp(items.first.second.second.second)) -> {
+        ((xaXifItemKindP(items.first, "xif-sig")) != null && pairp(items.first.second.second.second)) -> {
             val it = items.first
             return xaNteRwItemsLoop(
                 items.second,

@@ -66,16 +66,16 @@ fun xatRunPhase9(cfg: Any?, td: Any?): Any? {
     val expOut = "(42 198 5 42 33 (0 10 10 2 2 3 3 4 4 5 5 6 6) 9003000 (t nil t 11 22 33) 10 (98 101 101 98) (t t t t t t nil) 69 7 9 nil (6 11 6 48 8) 42 77 31 25 (9 3 18 2 nil t nil 12 21 31 42) ((6 3 4 0 3 4 4 2 3) (98 30 4 99 3 22 33) (4 40 t nil 3 88 99 1) (\"55\" \"3.0\" \"ok\" \"bcde\" \"abcdef\") (foo bcd bar) (3 123 55) (\"\" \"x\" \"ab\" \"abcd\") (\"bcd\" 97)) (bcd \"bcd\" 77) ((4 67 \"2\" dynsym 42 2 4 \"abc\") (3 20 \"1\" dynsym 42 1 3 \"abc\") (3 33 \"2\" dynsym 42 2 3 \"abc\") (4 98 \"0\" dynsym 42 1 4 \"abc\")))"
     val ce1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase9 -O1")
     val ce2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase9 -O2")
-    return (xatFirstErr(listOf(ce1, ce2)) != null ||
-        xatFirstErr(
+    return ((xatFirstErr(listOf(ce1, ce2))) != null ||
+        (xatFirstErr(
             listOf(
                 xatCheckLddStatic(bp1, "Phase9 -O1 ELF64"),
                 xatCheckObjdumpElf(bp1, "Phase9 -O1 ELF64"),
                 xatCheckLddStatic(bp2, "Phase9 -O2 ELF64"),
                 xatCheckObjdumpElf(bp2, "Phase9 -O2 ELF64")
             )
-        ) != null ||
-        xatBindOk(
+        )) != null ||
+        (xatBindOk(
             ok1(out1, err1),
             xatExecCheck(listOf(bp1, "--call", "p9-run-all"), "", "Phase9 -O1 run"),
             xatBindOk(
@@ -104,21 +104,21 @@ fun xatRunPhase9(cfg: Any?, td: Any?): Any? {
                                 if (ok2g == null || !(xatTrim(out2g) == s1)) {
                                     "Phase9 -O2 GC64K mismatch: " + out2g
                                 } else {
-                                    (xatCheckP9TypeErrs(comp, td, xatP9ErrCases()) != null ||
-                                        xatSecTypesRun(cfg, td) != null ||
-                                        run {
+                                    ((xatCheckP9TypeErrs(comp, td, xatP9ErrCases())) != null ||
+                                        (xatSecTypesRun(cfg, td)) != null ||
+                                        (run {
                                             val gcN = xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
                                             val ms = xatMsSince(t0)
                                             println("  [PASS] Phase 9 (" + ms.toString() + " ms): " + "gradual types + unboxed f64 + vec(0..6) + struct->vec + " + "-O1 == -O2 == GC64K(" + gcN.toString() + ") + 4x Type error OK")
                                             null
-                                        } != null)
+                                        }) != null)
                                 }
                             }
                         }
                     }
                 }
             )
-        ) != null)
+        )) != null)
 }
 
 // Return an opaque `(def hide (x) ...)` helper that defeats constant folding so runtime tag/bounds checks execute.
@@ -184,16 +184,16 @@ fun xatSecFnDefsCaps(cases: Any?, idx: Any?, forceCaps: Any?, acc: Any?): Any? {
                 !(forceCaps == "") -> {
                     forceCaps
                 }
-                (xatContains(body, "print \"S\"") != null || xatContains(body, "(shp-") != null) -> {
+                ((xatContains(body, "print \"S\"")) != null || (xatContains(body, "(shp-")) != null) -> {
                     " (!io !dyn)"
                 }
-                (xatContains(body, "(print ") != null || xatContains(body, "(sk6 ") != null) -> {
+                ((xatContains(body, "(print ")) != null || (xatContains(body, "(sk6 ")) != null) -> {
                     " !io"
                 }
-                xatContains(body, "(xa-try ") != null -> {
+                (xatContains(body, "(xa-try ")) != null -> {
                     " !try"
                 }
-                xatContains(body, "(xa-jit-call ") != null -> {
+                (xatContains(body, "(xa-jit-call ")) != null -> {
                     " !jit"
                 }
                 else -> {
@@ -222,12 +222,12 @@ fun xatSecRunBad(bin: Any?, cases: Any?, idx: Any?, label: Any?): Any? {
         return null
     } else {
         val c = cases.first
-        return (xatExpectFailTokens(
+        return ((xatExpectFailTokens(
                 listOf(bin, "--call", "s" + idx.toString()),
                 listOf(nth(2L, c)),
                 label + " " + c.first
-            ) != null ||
-            xatSecRunBad(bin, cases.second, idx + 1L, label) != null)
+            )) != null ||
+            (xatSecRunBad(bin, cases.second, idx + 1L, label)) != null)
     }
 }
 
@@ -363,8 +363,8 @@ fun xatSecD2BadLoop(dm: Any?, comp: Any?, td: Any?, cases: Any?, names: Any?, id
             listOf("Unbound variable: " + names.first),
             "SecD2 -O2 " + c.first
         )
-        return (xatFirstErr(listOf(e2, e3)) != null ||
-            xatSecD2BadLoop(dm, comp, td, cases.second, names.second, idx + 1L) != null)
+        return ((xatFirstErr(listOf(e2, e3))) != null ||
+            (xatSecD2BadLoop(dm, comp, td, cases.second, names.second, idx + 1L)) != null)
     }
 }
 
@@ -391,7 +391,7 @@ fun xatSecD2PureRejLoop(dm: Any?, comp: Any?, td: Any?, cases: Any?, o2: Any?): 
         val c = cases.first
         val lp = xatPutFile(td, "sec_prej_" + c.first + ".aln", nth(1L, c))
         val bp = xatPathJoin(td, "sec_prej_" + c.first + "_elf")
-        return (xatDmExpectFailTokens(
+        return ((xatDmExpectFailTokens(
                 dm,
                 comp,
                 lp,
@@ -399,8 +399,8 @@ fun xatSecD2PureRejLoop(dm: Any?, comp: Any?, td: Any?, cases: Any?, o2: Any?): 
                 o2,
                 listOf("Pure error"),
                 "SecD2 pure-reject " + c.first + (if (o2 != null) " -O2" else " -O1")
-            ) != null ||
-            xatSecD2PureRejLoop(dm, comp, td, cases.second, o2) != null)
+            )) != null ||
+            (xatSecD2PureRejLoop(dm, comp, td, cases.second, o2)) != null)
     }
 }
 
@@ -587,10 +587,10 @@ fun xatSecD3Cmp(b1: Any?, b2: Any?, cases: Any?, idx: Any?): Any? {
             !(r1 == r2g) -> {
                 return "SecD3 -O1 != -O2 GC64K for " + c.first + ": O1=" + xatTrunc(r1, 120L) + " O2g=" + xatTrunc(r2g, 120L)
             }
-            !(xatContains(r1, nth(2L, c)) != null) -> {
+            !((xatContains(r1, nth(2L, c))) != null) -> {
                 return "SecD3 " + c.first + " missing '" + nth(2L, c) + "' in " + xatTrunc(r1, 120L)
             }
-            (xatContains(c.first, "then-print") != null && xatContains(r1, "SIDE-EFFECT") != null) -> {
+            ((xatContains(c.first, "then-print")) != null && (xatContains(r1, "SIDE-EFFECT")) != null) -> {
                 return "SecD3 slice bounds error must precede later side effects: " + xatTrunc(r1, 120L)
             }
             else -> {
@@ -708,9 +708,9 @@ fun xatSecElseCases(): Any? {
 // Run the sunk-slice, trap/effect-preservation, and `cond` `else`/`otherwise` -O1/-O2 parity suites.
 // !caps: (!fs !net !exec)
 fun xatSecParExtra(dm: Any?, comp: Any?, td: Any?): Any? {
-    return (xatSecPar(dm, comp, td, "sk", xatSecHide() + xatSecSinkDefs(), xatSecSinkCases()) != null ||
-        xatSecParCaps(dm, comp, td, "gr", xatSecHide() + xatSecGreadDefs(), " !io", xatSecGreadCases()) != null ||
-        xatSecPar(dm, comp, td, "el", xatSecElseDefs(), xatSecElseCases()) != null)
+    return ((xatSecPar(dm, comp, td, "sk", xatSecHide() + xatSecSinkDefs(), xatSecSinkCases())) != null ||
+        (xatSecParCaps(dm, comp, td, "gr", xatSecHide() + xatSecGreadDefs(), " !io", xatSecGreadCases())) != null ||
+        (xatSecPar(dm, comp, td, "el", xatSecElseDefs(), xatSecElseCases())) != null)
 }
 
 // user-defined slice / consumer functions must not be rewritten away at -O2
@@ -854,13 +854,13 @@ fun xatSecArLoop(dm: Any?, comp: Any?, td: Any?, cases: Any?, idx: Any?): Any? {
         val c = cases.first
         val lp = xatPutFile(td, "sec_ar" + idx.toString() + ".aln", nth(1L, c))
         val bp = xatPathJoin(td, "sec_ar" + idx.toString() + "_elf")
-        return (xatFirstErr(
+        return ((xatFirstErr(
                 listOf(
                     xatDmExpectFailTokens(dm, comp, lp, bp, null, listOf(nth(2L, c)), "SecArity -O1 " + c.first),
                     xatDmExpectFailTokens(dm, comp, lp, bp, true, listOf(nth(2L, c)), "SecArity -O2 " + c.first)
                 )
-            ) != null ||
-            xatSecArLoop(dm, comp, td, cases.second, idx + 1L) != null)
+            )) != null ||
+            (xatSecArLoop(dm, comp, td, cases.second, idx + 1L)) != null)
     }
 }
 
@@ -919,7 +919,7 @@ fun xatSecArXao(linker: Any?, comp: Any?, td: Any?): Any? {
         val xm = xatPathJoin(td, "sec_ax.manifest")
         val xc = xatPathJoin(td, "sec_ax_cache")
         writeFile(xm, xa + "\n" + xb + "\n")
-        return (xatExpectFailTokens(
+        return ((xatExpectFailTokens(
                 listOf(
                     linker,
                     "--manifest",
@@ -933,10 +933,10 @@ fun xatSecArXao(linker: Any?, comp: Any?, td: Any?): Any? {
                 ),
                 listOf("Arity mismatch: fa expects 2 arguments, got 1"),
                 "SecArity xao too few"
-            ) != null ||
-            run {
+            )) != null ||
+            (run {
                 writeFile(xb, "(defun xa-cli-main () (length (fa 1 2 3)))\n")
-                (xatExpectFailTokens(
+                ((xatExpectFailTokens(
                         listOf(
                             linker,
                             "--manifest",
@@ -950,8 +950,8 @@ fun xatSecArXao(linker: Any?, comp: Any?, td: Any?): Any? {
                         ),
                         listOf("Arity mismatch: fa expects 2 arguments, got 3"),
                         "SecArity xao too many"
-                    ) != null ||
-                    run {
+                    )) != null ||
+                    (run {
                         writeFile(xa, "(defun fa (a b c) (list a b c))\n")
                         writeFile(xb, "(defun xa-cli-main () (length (fa 1 2)))\n")
                         xatExpectFailTokens(
@@ -969,8 +969,8 @@ fun xatSecArXao(linker: Any?, comp: Any?, td: Any?): Any? {
                             listOf("Arity mismatch: fa expects 3 arguments, got 2"),
                             "SecArity xao sig change invalidates cache"
                         )
-                    } != null)
-            } != null)
+                    }) != null)
+            }) != null)
     }
 }
 
@@ -1228,11 +1228,11 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
         val sb = xatPutFile(pb, "sec_pz.aln", "(defun xa-cli-main () 99)\n")
         writeFile(ma, sa + "\n")
         writeFile(mb, sb + "\n")
-        return (xatCheckXaoAncestors(linker, comp, td, k1, ma, ca, root) != null ||
-            xatSecAxRun(linker, comp, td, k1, ma, ca, xatPathJoin(root, "e1"), 7L, "SecAuth cold") != null ||
-            xatCheckXaoOutputInputAliases(linker, comp, k1, root) != null ||
-            xatCheckXaoAliasExecBudget(linker, comp, k1, root) != null ||
-            xatSecAxRun(
+        return ((xatCheckXaoAncestors(linker, comp, td, k1, ma, ca, root)) != null ||
+            (xatSecAxRun(linker, comp, td, k1, ma, ca, xatPathJoin(root, "e1"), 7L, "SecAuth cold")) != null ||
+            (xatCheckXaoOutputInputAliases(linker, comp, k1, root)) != null ||
+            (xatCheckXaoAliasExecBudget(linker, comp, k1, root)) != null ||
+            (xatSecAxRun(
                 linker,
                 comp,
                 td,
@@ -1242,8 +1242,8 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                 xatPathJoin(root, "e2"),
                 99L,
                 "SecAuth attacker build"
-            ) != null ||
-            run {
+            )) != null ||
+            (run {
                 val sw = sysExec(
                     listOf(
                         "/bin/sh",
@@ -1255,7 +1255,7 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                     ),
                     ""
                 )
-                (xatSecAxRun(
+                ((xatSecAxRun(
                         linker,
                         comp,
                         td,
@@ -1265,8 +1265,8 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                         xatPathJoin(root, "e3"),
                         7L,
                         "SecAuth swapped object+foreign tag"
-                    ) != null ||
-                    run {
+                    )) != null ||
+                    (run {
                         val sw2 = sysExec(
                             listOf(
                                 "/bin/sh",
@@ -1278,7 +1278,7 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                             ),
                             ""
                         )
-                        (xatSecAxRun(
+                        ((xatSecAxRun(
                                 linker,
                                 comp,
                                 td,
@@ -1288,8 +1288,8 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                                 xatPathJoin(root, "e4"),
                                 7L,
                                 "SecAuth swapped object without tag + tampered plan"
-                            ) != null ||
-                            run {
+                            )) != null ||
+                            (run {
                                 val sw3 = sysExec(
                                     listOf(
                                         "/bin/sh",
@@ -1300,7 +1300,7 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                                     ),
                                     ""
                                 )
-                                (xatSecAxRun(
+                                ((xatSecAxRun(
                                         linker,
                                         comp,
                                         td,
@@ -1310,8 +1310,8 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                                         xatPathJoin(root, "e5"),
                                         7L,
                                         "SecAuth tampered runtime+sigs"
-                                    ) != null ||
-                                    run {
+                                    )) != null ||
+                                    (run {
                                         val ln = sysExec(
                                             listOf(
                                                 "/bin/sh",
@@ -1328,21 +1328,21 @@ fun xatSecXaoAuth(linker: Any?, comp: Any?, td: Any?): Any? {
                                         } else {
                                             null
                                         }
-                                    } != null)
-                            } != null)
-                    } != null)
-            } != null)
+                                    }) != null)
+                            }) != null)
+                    }) != null)
+            }) != null)
     }
 }
 
 // Run the full compile-time/runtime arity, sandbox arity, cross-module XAO arity, and XAO cache-auth regression suite.
 // !caps: (!io !fs !net !exec)
 fun xatSecArity(dm: Any?, cfg: Any?, comp: Any?, td: Any?): Any? {
-    return (xatSecArLoop(dm, comp, td, xatSecArCases(), 0L) != null ||
-        xatSecArOk(dm, comp, td) != null ||
-        xatSecArSandbox(comp, td) != null ||
-        xatSecArXao(cfg["linker"], comp, td) != null ||
-        xatSecXaoAuth(cfg["linker"], comp, td) != null)
+    return ((xatSecArLoop(dm, comp, td, xatSecArCases(), 0L)) != null ||
+        (xatSecArOk(dm, comp, td)) != null ||
+        (xatSecArSandbox(comp, td)) != null ||
+        (xatSecArXao(cfg["linker"], comp, td)) != null ||
+        (xatSecXaoAuth(cfg["linker"], comp, td)) != null)
 }
 
 // -O2 rewrites keyed on a builtin name must not fire when a parameter / let / let* / lambda / mv-let binder or a
@@ -1473,7 +1473,7 @@ fun xatSecShUdefLoop(dm: Any?, comp: Any?, td: Any?, entries: Any?): Any? {
         if (name == "list" || name == "vec") {
             return xatSecShUdefLoop(dm, comp, td, entries.second)
         } else {
-            return (xatSecParCaps(
+            return ((xatSecParCaps(
                     dm,
                     comp,
                     td,
@@ -1481,8 +1481,8 @@ fun xatSecShUdefLoop(dm: Any?, comp: Any?, td: Any?, entries: Any?): Any? {
                     "(def " + name + " (" + xatSecShPlist(k, 0L, null) + ") (error \"USHAD\"))\n",
                     "",
                     xatSecShUdefCases(name, exprs, null)
-                ) != null ||
-                xatSecShUdefLoop(dm, comp, td, entries.second) != null)
+                )) != null ||
+                (xatSecShUdefLoop(dm, comp, td, entries.second)) != null)
         }
     }
 }
@@ -1563,11 +1563,11 @@ fun xatSecShRunBatch(dm: Any?, comp: Any?, td: Any?, pdefs: Any?, cases: Any?): 
                     !(r1 == r2g) -> {
                         "SecShadow -O1 != -O2 GC64K: " + xatDiffSnippet(r1, r2g)
                     }
-                    (!(xatStartswith(r1, "rc=0 out=B\nS\n") != null) ||
-                        !(xatEndswith(r1, " err=") != null) ||
+                    (!((xatStartswith(r1, "rc=0 out=B\nS\n")) != null) ||
+                        !((xatEndswith(r1, " err=")) != null) ||
                         !(nbs == nc) ||
-                        xatContains(r1, "B\nB\n") != null ||
-                        xatContains(r1, "B\n(") != null) -> {
+                        (xatContains(r1, "B\nB\n")) != null ||
+                        (xatContains(r1, "B\n(")) != null) -> {
                         val nl = r1.size
                         "SecShadow binder case mismatch (expected " + nc.toString() + " B/S pairs, got " + nbs.toString() + "): tail=" + sub(r1, if (nl > 240L) nl - 240L else 0L, nl)
                     }
@@ -1585,8 +1585,8 @@ fun xatSecShRunBatch(dm: Any?, comp: Any?, td: Any?, pdefs: Any?, cases: Any?): 
 fun xatSecShadow(dm: Any?, comp: Any?, td: Any?): Any? {
     val entries = xatSecShEntries()
     val (pdefs, cases) = xatSecShBatchEntries(entries, 0L, null, null)
-    return (xatSecShRunBatch(dm, comp, td, pdefs, cases) != null ||
-        xatSecShUdefLoop(dm, comp, td, entries) != null)
+    return ((xatSecShRunBatch(dm, comp, td, pdefs, cases)) != null ||
+        (xatSecShUdefLoop(dm, comp, td, entries)) != null)
 }
 
 // capability checks must hold at every -O level (let/param aliases of gated builtin names are locals, Lisp-1)
@@ -1623,9 +1623,9 @@ fun xatSecCapRunFns(bin: Any?, fns: Any?, label: Any?): Any? {
 // Verify none of the canary `PWNED_*` files were created by capability-bypass attempts.
 // !caps: !fs-ro
 fun xatSecCapNoFiles(dir: Any?, label: Any?): Any? {
-    if (xatStatExists(xatPathJoin(dir, "PWNED_let")) != null ||
-        xatStatExists(xatPathJoin(dir, "PWNED_par")) != null ||
-        xatStatExists(xatPathJoin(dir, "PWNED_ls")) != null) {
+    if ((xatStatExists(xatPathJoin(dir, "PWNED_let"))) != null ||
+        (xatStatExists(xatPathJoin(dir, "PWNED_par"))) != null ||
+        (xatStatExists(xatPathJoin(dir, "PWNED_ls"))) != null) {
         return label + " capability bypass: PWNED file was created"
     } else {
         return null
@@ -1647,7 +1647,8 @@ fun xatSecCapOne(cli: Any?, td: Any?, flags: Any?, tag: Any?): Any? {
             "",
             label
         ),
-        (xatSecCapRunFns(bin, xatSecCapFns(), label) != null || xatSecCapNoFiles(dir, label) != null)
+        ((xatSecCapRunFns(bin, xatSecCapFns(), label)) != null ||
+            (xatSecCapNoFiles(dir, label)) != null)
     )
 }
 
@@ -1660,22 +1661,22 @@ fun xatSecCapDaemon(cli: Any?, comp: Any?, td: Any?): Any? {
     val _m = sysMkdir(dir)
     val _m2 = sysMkdir(ddir)
     val src = xatPutFile(td, "cap_dm.aln", xatSecCapSrc(dir))
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             listOf(cli, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
             listOf("\"ok\":true"),
             "SecCap daemon-start"
-        ) != null ||
-        run {
-            val eRun = (xatExpectOkTokens(
+        )) != null ||
+        (run {
+            val eRun = ((xatExpectOkTokens(
                     listOf(
                         cli, "--fast", "--daemon-dir", ddir, "--file", src, "--caps", "none", "-O2",
                         "--bin", bin, "--json"
                     ),
                     listOf("\"ok\":true", "\"backend\":\"daemon\""),
                     "SecCap --fast -O2"
-                ) != null ||
-                xatSecCapRunFns(bin, xatSecCapFns(), "SecCap --fast -O2") != null ||
-                xatSecCapNoFiles(dir, "SecCap --fast -O2") != null)
+                )) != null ||
+                (xatSecCapRunFns(bin, xatSecCapFns(), "SecCap --fast -O2")) != null ||
+                (xatSecCapNoFiles(dir, "SecCap --fast -O2")) != null)
             val eStop = xatExpectOkTokens(
                 listOf(cli, "--daemon-stop", "--daemon-dir", ddir, "--json"),
                 listOf("\"ok\":true"),
@@ -1686,7 +1687,7 @@ fun xatSecCapDaemon(cli: Any?, comp: Any?, td: Any?): Any? {
             } else {
                 eStop
             }
-        } != null)
+        }) != null)
 }
 
 // Verify unannotated or disallowed `sys-exec` calls fail with `Capability error` at both -O1 and -O2.
@@ -1699,30 +1700,30 @@ fun xatSecCapEvil(cli: Any?, td: Any?): Any? {
         "(def evil () !exec (sys-exec (list \"/bin/true\") \"\"))\n(def evil2 (f) (!exec !dyn) (let ((g sys-exec)) (g (list \"/bin/true\") \"\")))\n"
     )
     val bin = xatPathJoin(td, "cap_evil_elf")
-    return (xatExpectFailTokens(
+    return ((xatExpectFailTokens(
             listOf(cli, "--file", srcU, "-O1", "--out-elf", bin),
             listOf("Capability error"),
             "SecCap evil unann -O1"
-        ) != null ||
-        xatExpectFailTokens(
+        )) != null ||
+        (xatExpectFailTokens(
             listOf(cli, "--file", src, "--caps", "none", "-O1", "--out-elf", bin),
             listOf("Capability error"),
             "SecCap evil -O1"
-        ) != null ||
-        xatExpectFailTokens(
+        )) != null ||
+        (xatExpectFailTokens(
             listOf(cli, "--file", src, "--caps", "none", "-O2", "--out-elf", bin),
             listOf("Capability error"),
             "SecCap evil -O2"
-        ) != null)
+        )) != null)
 }
 
 // Run all capability-enforcement regression checks across -O1, -O2, negative cases, and the compile daemon.
 // !caps: (!fs !exec)
 fun xatSecCap(cli: Any?, comp: Any?, td: Any?): Any? {
-    return (xatSecCapOne(cli, td, listOf("-O1"), "o1") != null ||
-        xatSecCapOne(cli, td, listOf("-O2"), "o2") != null ||
-        xatSecCapEvil(cli, td) != null ||
-        xatSecCapDaemon(cli, comp, td) != null)
+    return ((xatSecCapOne(cli, td, listOf("-O1"), "o1")) != null ||
+        (xatSecCapOne(cli, td, listOf("-O2"), "o2")) != null ||
+        (xatSecCapEvil(cli, td)) != null ||
+        (xatSecCapDaemon(cli, comp, td)) != null)
 }
 
 // Return the `i32-vec-dot` exactness fixture sweeping lengths 0..1025 and extreme INT32_MIN/MAX BigInt products.
@@ -2120,55 +2121,55 @@ fun xatF64vOne(dm: Any?, comp: Any?, td: Any?, o2: Any?): Any? {
         e(bp),
         xatSecCompile(dm, comp, td, if (o2 != null) "fvt2" else "fvt1", xatF64vSrc(), o2),
         run {
-            val r = (xatCallOk(
+            val r = ((xatCallOk(
                     bp,
                     "fvt-all",
                     "(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")",
                     "f64-vec distinct type: predicates/print/equal/hash/at/put"
-                ) != null ||
-                xatCallOk(bp, "fvt-send", "(t nil \"6.0\")", "f64-vec send/recv round trip") != null ||
-                xatCallOk(bp, "fvt-fbip", "\"8994.0\"", "f64-vec FBIP set loop") != null ||
-                xatCmdCallOk(
+                )) != null ||
+                (xatCallOk(bp, "fvt-send", "(t nil \"6.0\")", "f64-vec send/recv round trip")) != null ||
+                (xatCallOk(bp, "fvt-fbip", "\"8994.0\"", "f64-vec FBIP set loop")) != null ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-arena",
                     "(338350 6 3)",
                     "f64-vec in with-arena GC64K (dot, escaping vec in pair)"
-                ) != null ||
-                xatCmdCallOk(
+                )) != null ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-arena2",
                     "(10100 100)",
                     "f64-vec in with-arena GC64K (add, escaping vec in map)"
-                ) != null ||
-                xatCmdCallOk(
+                )) != null ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-arena-reg",
                     "(42 16384 255)",
                     "with-arena dead callee-saved regs GC64K"
-                ) != null ||
-                xatCallOk(
+                )) != null ||
+                (xatCallOk(
                     bp,
                     "fvt-par20k",
                     "(20000 20000 40000 60000 120000 40000 100000 60000)",
                     "f64-vec 20k parallel AVX2+FBIP"
-                ) != null ||
-                xatCmdCallOk(
+                )) != null ||
+                (xatCmdCallOk(
                     bp,
                     "--gc-size",
                     "65536",
                     "fvt-par20k-ws",
                     "(fvt_dyn_42 (20000 20000 40000 60000 120000 40000 100000 60000) (2 3 4))",
                     "f64-vec 20k parallel AVX2 with weak sym + pmap GC64K"
-                ) != null ||
+                )) != null ||
                 xatF64vKeys(bp) != null ||
-                xatCallOk(bp, "fvt-gc", "\"37520002500.0\"", "f64-vec GC torture O-tier") != null ||
-                xatCmdCallOk(bp, "--gc-size", "65536", "fvt-gc", "\"37520002500.0\"", "f64-vec GC64K") != null)
+                (xatCallOk(bp, "fvt-gc", "\"37520002500.0\"", "f64-vec GC torture O-tier")) != null ||
+                (xatCmdCallOk(bp, "--gc-size", "65536", "fvt-gc", "\"37520002500.0\"", "f64-vec GC64K")) != null)
             xatSafeUnlink(bp)
             r
         }
@@ -2180,29 +2181,29 @@ fun xatF64vOne(dm: Any?, comp: Any?, td: Any?, o2: Any?): Any? {
 fun xatF64vKeys(bp: Any?): Any? {
     val exp = "(120 211 212 231)"
     val exp2 = "(0 100 101 199 211 212 213)"
-    return (xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 1") != null ||
-        xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 2") != null ||
-        xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 1") != null ||
-        xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 2") != null ||
-        xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 3") != null)
+    return ((xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 1")) != null ||
+        (xatCallOk(bp, "fvt-keys2", exp2, "f64-vec map-keys empty/-0.0/NaN/ties run 2")) != null ||
+        (xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 1")) != null ||
+        (xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 2")) != null ||
+        (xatCallOk(bp, "fvt-keys", exp, "f64-vec map-keys canonical order run 3")) != null)
 }
 
 // Run the distinct-`f64-vec` verification suite at both -O1 and -O2.
 // !caps: (!fs !net !exec)
 fun xatF64vRun(dm: Any?, comp: Any?, td: Any?): Any? {
-    return (xatF64vOne(dm, comp, td, null) != null || xatF64vOne(dm, comp, td, true) != null)
+    return ((xatF64vOne(dm, comp, td, null)) != null || (xatF64vOne(dm, comp, td, true)) != null)
 }
 
 // Run all runtime numerics, long-`apply`, descriptive error-message, and distinct-`f64-vec` regressions.
 // !caps: (!fs !net !exec)
 fun xatRtfixRun(dm: Any?, comp: Any?, td: Any?): Any? {
-    return (xatRtfixDot(dm, comp, td) != null ||
-        xatRtfixDotSandbox(comp, td) != null ||
-        xatRtfixApply(dm, comp, td) != null ||
-        xatRtfixErrsOne(dm, comp, td, null) != null ||
-        xatRtfixErrsOne(dm, comp, td, true) != null ||
-        xatRtfixTry(dm, comp, td) != null ||
-        xatF64vRun(dm, comp, td) != null)
+    return ((xatRtfixDot(dm, comp, td)) != null ||
+        (xatRtfixDotSandbox(comp, td)) != null ||
+        (xatRtfixApply(dm, comp, td)) != null ||
+        (xatRtfixErrsOne(dm, comp, td, null)) != null ||
+        (xatRtfixErrsOne(dm, comp, td, true)) != null ||
+        (xatRtfixTry(dm, comp, td)) != null ||
+        (xatF64vRun(dm, comp, td)) != null)
 }
 
 // Master runner for Phase 9 security/correctness regressions (D1-D3, sink/trap/else parity, caps, arity, shadowing, rtfix).
@@ -2212,34 +2213,34 @@ fun xatSecTypesRun(cfg: Any?, td: Any?): Any? {
     val dm = xatDmStart(comp, td, "p9")
     val tr = xaTry(
         {
-            (xatSecD1One(dm, comp, td, null) != null ||
-                xatSecD1One(dm, comp, td, true) != null ||
-                xatSecD1OkOne(
+            ((xatSecD1One(dm, comp, td, null)) != null ||
+                (xatSecD1One(dm, comp, td, true)) != null ||
+                (xatSecD1OkOne(
                     dm,
                     comp,
                     td,
                     null,
                     "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err="
-                ) != null ||
-                xatSecD1OkOne(
+                )) != null ||
+                (xatSecD1OkOne(
                     dm,
                     comp,
                     td,
                     true,
                     "rc=0 out=(3 65 \"b\" \"c\" \"abc\" \"x\" \"bc\" \"foo\" \"nil\" \"abc\" q 42 t 2 121 \"c\" 4) err="
-                ) != null ||
-                xatSecD2BadLoop(dm, comp, td, xatSecD2UnboundCases(), xatSecD2Names(), 0L) != null ||
-                xatSecD2OkOne(dm, comp, td, null) != null ||
-                xatSecD2OkOne(dm, comp, td, true) != null ||
-                xatSecD2Sandbox(comp, td) != null ||
-                xatSecD2Xao(cfg["linker"], comp, td) != null ||
-                xatSecD3(dm, comp, td) != null ||
-                xatSecParExtra(dm, comp, td) != null ||
-                xatSecSliceUserFn(dm, comp, td) != null ||
-                xatSecCap(cfg["cli"], comp, td) != null ||
-                xatSecArity(dm, cfg, comp, td) != null ||
-                xatSecShadow(dm, comp, td) != null ||
-                xatRtfixRun(dm, comp, td) != null)
+                )) != null ||
+                (xatSecD2BadLoop(dm, comp, td, xatSecD2UnboundCases(), xatSecD2Names(), 0L)) != null ||
+                (xatSecD2OkOne(dm, comp, td, null)) != null ||
+                (xatSecD2OkOne(dm, comp, td, true)) != null ||
+                (xatSecD2Sandbox(comp, td)) != null ||
+                (xatSecD2Xao(cfg["linker"], comp, td)) != null ||
+                (xatSecD3(dm, comp, td)) != null ||
+                (xatSecParExtra(dm, comp, td)) != null ||
+                (xatSecSliceUserFn(dm, comp, td)) != null ||
+                (xatSecCap(cfg["cli"], comp, td)) != null ||
+                (xatSecArity(dm, cfg, comp, td)) != null ||
+                (xatSecShadow(dm, comp, td)) != null ||
+                (xatRtfixRun(dm, comp, td)) != null)
         }
     )
     xatDmStop(dm)
@@ -2571,12 +2572,12 @@ fun xatRunP10eDaemon(cliBin: Any?, comp: Any?, pPure: Any?, td: Any?): Any? {
     val ddir = xatPathJoin(td, "daemon")
     val fastElf = xatPathJoin(td, "p10_fast_elf")
     val _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             listOf(cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
             listOf("\"ok\":true"),
             "Phase10E daemon-start"
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val eFast = xatFirstErr(
                 listOf(
                     xatExpectOkTokens(
@@ -2597,7 +2598,7 @@ fun xatRunP10eDaemon(cliBin: Any?, comp: Any?, pPure: Any?, td: Any?): Any? {
             } else {
                 eStop
             }
-        } != null)
+        }) != null)
 }
 
 // Verify warm daemon resolves relative paths per client CWD, rejects aliased outputs, preserves binaries on failed builds, and detects compiler replacement.
@@ -2675,21 +2676,21 @@ fun xatCheckDaemonClientDeadline(cli: Any?, comp: Any?, td: Any?): Any? {
         ),
         "\n"
     )
-    return (xatCompileElf(
+    return ((xatCompileElf(
             comp,
             "xa-compile-air-m4b-elf-packed",
             source,
             peer,
             "daemon client deadline fixture"
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val res = sysExec(listOf("/bin/sh", "-c", script, "_", cli, peer, xatPathJoin(td, "daemon-delayed")), "")
             if (res.first == 0L) {
                 null
             } else {
                 "daemon client deadline: " + cadr(res) + nth(2L, res)
             }
-        } != null)
+        }) != null)
 }
 
 // Verify atomic CLI build artifact publication rejects input-aliasing outputs, preserves prior binaries on compiler failure, and creates nested output dirs.
@@ -2883,12 +2884,12 @@ fun xatRunCompilerSafety(comp: Any?, td: Any?): Any? {
             "\n"
         )
     )
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "compiler safety -O1") != null ||
-        xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "compiler safety -O2") != null ||
-        xatCheckCompilerSafetyOutput(bin1, null) != null ||
-        xatCheckCompilerSafetyOutput(bin2, null) != null ||
-        xatCheckCompilerSafetyOutput(bin1, listOf("--gc-size", "65536")) != null ||
-        xatCheckCompilerSafetyOutput(bin2, listOf("--gc-size", "65536")) != null)
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "compiler safety -O1")) != null ||
+        (xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "compiler safety -O2")) != null ||
+        (xatCheckCompilerSafetyOutput(bin1, null)) != null ||
+        (xatCheckCompilerSafetyOutput(bin2, null)) != null ||
+        (xatCheckCompilerSafetyOutput(bin1, listOf("--gc-size", "65536"))) != null ||
+        (xatCheckCompilerSafetyOutput(bin2, listOf("--gc-size", "65536"))) != null)
 }
 
 // Return fixture testing captured slices outliving actor exit, `mmap-file` truncation snapshots, Unix socket ownership/generations, and BigInt multiply fuel.
@@ -2989,18 +2990,18 @@ fun xatRunNativeRuntimeSafety(comp: Any?, td: Any?): Any? {
     val input = xatPutFile(td, "native-runtime-safety.aln", xatNativeRuntimeSafetySrc())
     val bin1 = xatPathJoin(td, "native-runtime-safety-o1")
     val bin2 = xatPathJoin(td, "native-runtime-safety-o2")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "native runtime safety -O1") != null ||
-        xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "native runtime safety -O2") != null ||
-        xatCheckNativeRuntimeSafety(bin1, td) != null ||
-        xatCheckNativeRuntimeSafety(bin2, td) != null ||
-        xatCmdCallOk(
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "native runtime safety -O1")) != null ||
+        (xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "native runtime safety -O2")) != null ||
+        (xatCheckNativeRuntimeSafety(bin1, td)) != null ||
+        (xatCheckNativeRuntimeSafety(bin2, td)) != null ||
+        (xatCmdCallOk(
             comp,
             "--jit-aln",
             input,
             "product-fuel",
             "(err ok)",
             "sandbox BigInt multiply charges fuel"
-        ) != null)
+        )) != null)
 }
 
 // Phase 10: run Proposals 1-5 (10A perf/TCO, 10B contracts + compiler/runtime safety, 10C caps, 10D W^X sandbox, 10E agent DX/daemon).
@@ -3015,17 +3016,17 @@ fun xatRunPhase10(cfg: Any?, td: Any?): Any? {
         return xatBindErr(
             e10a(gcN),
             xatRunP10a(comp, td),
-            (xatRunP10b(cliBin, comp, td) != null ||
-                xatRunCompilerSafety(comp, td) != null ||
-                xatRunNativeRuntimeSafety(comp, td) != null ||
-                xatRunP10c(cliBin, comp, td) != null ||
-                xatRunP10d(comp, td) != null ||
-                xatRunP10e(cliBin, comp, td) != null ||
-                xatPass(
+            ((xatRunP10b(cliBin, comp, td)) != null ||
+                (xatRunCompilerSafety(comp, td)) != null ||
+                (xatRunNativeRuntimeSafety(comp, td)) != null ||
+                (xatRunP10c(cliBin, comp, td)) != null ||
+                (xatRunP10d(comp, td)) != null ||
+                (xatRunP10e(cliBin, comp, td)) != null ||
+                (xatPass(
                     t0,
                     "Phase 10",
                     "f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(" + gcN.toString() + ")) + " + "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK"
-                ) != null)
+                )) != null)
         )
     }
 }
@@ -3400,12 +3401,12 @@ fun xatRunP11d(cliBin: Any?, comp: Any?, td: Any?): Any? {
     val pAdt = xatPathJoin(td, "p11_adt.aln")
     val uxElf = xatPathJoin(td, "p11_ux_elf")
     val _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             listOf(cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
             listOf("\"ok\":true"),
             "Phase11D daemon-start"
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val eBody = xatChecks(
                 _ok(
                     cliBin("--daemon-status", "--daemon-dir", ddir, "--json"),
@@ -3460,7 +3461,7 @@ fun xatRunP11d(cliBin: Any?, comp: Any?, td: Any?): Any? {
             } else {
                 eStop
             }
-        } != null)
+        }) != null)
 }
 
 // Phase 11E: verify `xa-jit-sandbox-stats` telemetry, `--profile-json`, and `--trace` JSON output.
@@ -3503,7 +3504,7 @@ fun xatRunP11e(cliBin: Any?, comp: Any?, td: Any?): Any? {
                 ),
                 run {
                     when {
-                        xatContains(errP, "{\"profile\":[") != null -> {
+                        (xatContains(errP, "{\"profile\":[")) != null -> {
                             null
                         }
                         else -> {
@@ -3525,10 +3526,10 @@ fun xatRunP11e(cliBin: Any?, comp: Any?, td: Any?): Any? {
                 run {
                     val gotT = xatTrim(outT)
                     when {
-                        !(xatContains(gotT, "(t t 5 3 t 9 77 55)") != null) -> {
+                        !((xatContains(gotT, "(t t 5 3 t 9 77 55)")) != null) -> {
                             "Phase11E --trace stdout mismatch: " + xatTrunc(gotT, 160L)
                         }
-                        xatContains(errT, "TRACE {\"fn\":\"eval-expr\"") != null -> {
+                        (xatContains(errT, "TRACE {\"fn\":\"eval-expr\"")) != null -> {
                             null
                         }
                         else -> {
@@ -3553,15 +3554,15 @@ fun xatRunPhase11(cfg: Any?, td: Any?): Any? {
         return xatBindErr(
             e11a(gcN),
             xatRunP11a(comp, td),
-            (xatRunP11b(cliBin, comp, td) != null ||
-                xatRunP11c(cliBin, td) != null ||
-                xatRunP11d(cliBin, comp, td) != null ||
-                xatRunP11e(cliBin, comp, td) != null ||
-                xatPass(
+            ((xatRunP11b(cliBin, comp, td)) != null ||
+                (xatRunP11c(cliBin, td)) != null ||
+                (xatRunP11d(cliBin, comp, td)) != null ||
+                (xatRunP11e(cliBin, comp, td)) != null ||
+                (xatPass(
                     t0,
                     "Phase 11",
                     "SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(" + gcN.toString() + ")) + " + "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + " + "sandbox-stats/--profile-json/--trace OK"
-                ) != null)
+                )) != null)
         )
     }
 }
@@ -3830,7 +3831,7 @@ fun xatRunPhase12(cfg: Any?, td: Any?): Any? {
     val outBad = xatPathJoin(td, "p12_bad_elf")
     val expRt = "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"
     val expSb = "(t t t t t t t t t t t t t t t t t t t)"
-    return (xatChecks(
+    return ((xatChecks(
             xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpRt, bp1, "Phase12 RT -O1"),
             xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpRt, bp2, "Phase12 RT -O2"),
             xatCallOk(bp1, "p12-run-rt", expRt, "Phase12 RT -O1 run"),
@@ -3903,10 +3904,10 @@ fun xatRunPhase12(cfg: Any?, td: Any?): Any? {
                 ),
                 run {
                     when {
-                        !(xatContains(outHt, "\n42") != null) -> {
+                        !((xatContains(outHt, "\n42")) != null) -> {
                             "Phase12 hygienic --trace stdout mismatch: " + xatTrunc(outHt, 120L)
                         }
-                        xatContains(errHt, "TRACE {\"fn\":\"htr\"") != null -> {
+                        (xatContains(errHt, "TRACE {\"fn\":\"htr\"")) != null -> {
                             null
                         }
                         else -> {
@@ -3983,16 +3984,16 @@ fun xatRunPhase12(cfg: Any?, td: Any?): Any? {
                 "Capability"(),
                 "Phase12 --trace cap"
             )
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val ddir = xatPathJoin(td, "p12d")
             val _mk = sysMkdir(ddir)
-            (xatExpectOkTokens(
+            ((xatExpectOkTokens(
                     listOf(cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
                     listOf("\"ok\":true"),
                     "Phase12 daemon-start"
-                ) != null ||
-                run {
+                )) != null ||
+                (run {
                     val eb = xatChecks(
                         _failOut(
                             cliBin(
@@ -4090,8 +4091,8 @@ fun xatRunPhase12(cfg: Any?, td: Any?): Any? {
                             )
                         }
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Return the Phase 13A AVX2+FMA3 fixture sweeping `f64-vec` lengths 0..33, self-aliasing ops, negative indexing, and BigInt-to-f64 sets.

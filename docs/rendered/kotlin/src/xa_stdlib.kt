@@ -914,7 +914,7 @@ fun xaStdDotPenultP(ritems: Any?): Any? {
     return (pairp(ritems) &&
         pairp(ritems.second) &&
         pairp(ritems.second.second) &&
-        xaStdDotP(nth(1L, ritems)) != null)
+        (xaStdDotP(nth(1L, ritems))) != null)
 }
 
 // Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
@@ -1087,7 +1087,7 @@ fun xaStdParseLoop(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: 
 // Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 fun xaStdParseLispTry(src: Any?): Pair<String, Any?> {
     val n = src.length
-    val start = if (n >= 2L && stringEqAt(src, 0L, "#!") != null) xaStdTokComment(src, 2L, n) else 0L
+    val start = if (n >= 2L && (stringEqAt(src, 0L, "#!")) != null) xaStdTokComment(src, 2L, n) else 0L
     return xaStdParseLoop(src, start, n, null, null, 0L, null)
 }
 
@@ -1116,7 +1116,7 @@ fun xaStdSymScan(s: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        xaStdSymBadChar(charCodeAt(s, i)) != null -> {
+        (xaStdSymBadChar(charCodeAt(s, i))) != null -> {
             return true
         }
         else -> {
@@ -1135,7 +1135,7 @@ fun xaStdSymNeedsBar(s: Any?): Any? {
         s == "nil" ||
         ((cc == 45L || cc == 43L || (cc >= 48L && cc <= 57L)) &&
             (xaStdIsIntStr(s) || xaStdFlLitP(s) != null)) ||
-        xaStdSymScan(s, 0L, n) != null)
+        (xaStdSymScan(s, 0L, n)) != null)
 }
 
 // Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
@@ -1416,7 +1416,7 @@ fun xaStdF64FromDigits(all: Any?, f: Any?, ex: Any?, neg: Any?): Any? {
     } else {
         val sig = nl - z
         if (sig > 800L) {
-            val d = (sub(all, z, z + 800L) + (if (xaStdF64AnyNz(all, z + 800L, nl) != null) "1" else "0")).toLong()
+            val d = (sub(all, z, z + 800L) + (if ((xaStdF64AnyNz(all, z + 800L, nl)) != null) "1" else "0")).toLong()
             return xaStdF64Conv(d, (ex - f) + (sig - 801L), 801L, neg)
         } else {
             return xaStdF64Conv((sub(all, z, nl)).toLong(), ex - f, sig, neg)
@@ -1474,7 +1474,7 @@ fun xaStdJxIn(s: Any?, i: Any?, n: Any?, lo: Any?, hi: Any?): Any? {
 
 // Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 fun xaStdJxSeq4(s: Any?, i: Any?, n: Any?, c: Any?): Any? {
-    return (run {
+    return ((run {
             when {
                 c == 240L -> {
                     xaStdJxIn(s, i + 1L, n, 144L, 191L)
@@ -1486,22 +1486,22 @@ fun xaStdJxSeq4(s: Any?, i: Any?, n: Any?, c: Any?): Any? {
                     xaStdJxCont(s, i + 1L, n)
                 }
             }
-        } != null &&
-        xaStdJxCont(s, i + 2L, n) != null &&
-        xaStdJxCont(s, i + 3L, n) != null)
+        }) != null &&
+        (xaStdJxCont(s, i + 2L, n)) != null &&
+        (xaStdJxCont(s, i + 3L, n)) != null)
 }
 
 // Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 fun xaStdJxSeq3(s: Any?, i: Any?, n: Any?, c: Any?): Any? {
     when {
         c == 224L -> {
-            return (xaStdJxIn(s, i + 1L, n, 160L, 191L) != null && xaStdJxCont(s, i + 2L, n) != null)
+            return ((xaStdJxIn(s, i + 1L, n, 160L, 191L)) != null && (xaStdJxCont(s, i + 2L, n)) != null)
         }
         c == 237L -> {
-            return (xaStdJxIn(s, i + 1L, n, 128L, 159L) != null && xaStdJxCont(s, i + 2L, n) != null)
+            return ((xaStdJxIn(s, i + 1L, n, 128L, 159L)) != null && (xaStdJxCont(s, i + 2L, n)) != null)
         }
         else -> {
-            return (xaStdJxCont(s, i + 1L, n) != null && xaStdJxCont(s, i + 2L, n) != null)
+            return ((xaStdJxCont(s, i + 1L, n)) != null && (xaStdJxCont(s, i + 2L, n)) != null)
         }
     }
 }
@@ -1510,20 +1510,20 @@ fun xaStdJxSeq3(s: Any?, i: Any?, n: Any?, c: Any?): Any? {
 fun xaStdJxSeq(s: Any?, i: Any?, n: Any?, c: Any?): Any? {
     when {
         (c >= 194L && c <= 223L) -> {
-            if (xaStdJxCont(s, i + 1L, n) != null) {
+            if ((xaStdJxCont(s, i + 1L, n)) != null) {
                 return 2L
             } else {
                 return 0L
             }
         }
         (c >= 224L && c <= 239L) -> {
-            if (xaStdJxSeq3(s, i, n, c) != null) {
+            if ((xaStdJxSeq3(s, i, n, c)) != null) {
                 return 3L
             } else {
                 return 0L
             }
         }
-        (c >= 240L && c <= 244L && xaStdJxSeq4(s, i, n, c) != null) -> {
+        (c >= 240L && c <= 244L && (xaStdJxSeq4(s, i, n, c)) != null) -> {
             return 4L
         }
         else -> {

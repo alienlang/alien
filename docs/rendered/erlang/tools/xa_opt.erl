@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 15 fns, 0 structs | 9 effectful]
 -module(alien_mod).
 -export([xao_guard_keep_all/1, xao_optimize_program_guarded_res/6, xao_optimize_program_guarded_res_lg/7, xao_optimize_program_guarded_ex/7, xao_optimize_program_guarded/6, xao_law_notes_loop/2, xao_format_stats/8, xao_parse_program_file/2, xao_run_optimize_file/1, xa_cli_main/0]).
 
@@ -165,6 +165,102 @@ xao_parse_program_file(InPath, LibDirs) ->
             end
     end.
 
+%% Return true when `p` contains ASCII control bytes unsafe in file paths.
+% local
+% -spec xao_path_bad_ctrl_p(string(), integer(), integer()) -> boolean().
+xao_path_bad_ctrl_p(P, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            C = al_at(P, I),
+            ((C < 32) orelse (C =:= 127))
+        end) of
+            true -> true;
+            false -> xao_path_bad_ctrl_p(P, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Strip trailing slashes from a path while preserving `"/"`.
+% local
+% -spec xao_strip_slashes(string(), integer()) -> string().
+xao_strip_slashes(P, N) ->
+    case ((N > 1) andalso (al_at(P, al_wrap((N - 1))) =:= 47)) of
+        true -> xao_strip_slashes(P, al_wrap((N - 1)));
+        false -> al_sub(P, 0, N)
+    end.
+
+%% Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+% local
+% !caps: (!fs-ro !try)
+% -spec xao_out_symlink_hit_loop(string(), integer(), integer()) -> any().
+xao_out_symlink_hit_loop(P, I, N) ->
+    case (I > N) of
+        true -> nil;
+        false -> case ((I < N) andalso (not (al_at(P, I) =:= 47))) of
+            true -> xao_out_symlink_hit_loop(P, al_wrap((I + 1)), N);
+            false -> Pfx = al_sub(P, 0, I),
+            case ((al_len(Pfx) =:= 0) orelse (Pfx =:= ".") orelse (Pfx =:= "..")) of
+                true -> xao_out_symlink_hit_loop(P, al_wrap((I + 1)), N);
+                false ->
+                    Lr = al_try(fun() -> sys_lstat(Pfx) end),
+                    St = case ((is_tuple(Lr) andalso element(1, Lr) =:= al_vec) andalso (al_at(Lr, 0) =:= ok)) of
+                        true -> al_at(Lr, 1);
+                        false -> nil
+                    end,
+                    case ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 40960)) of
+                        true -> Pfx;
+                        false -> xao_out_symlink_hit_loop(P, al_wrap((I + 1)), N)
+                    end
+            end
+        end
+    end.
+
+%% Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+% local
+% !caps: (!fs-ro !try)
+% -spec xao_validate_out_path(string(), any()) -> any().
+xao_validate_out_path(Flag, OutPath) ->
+    case (OutPath =:= nil orelse OutPath =:= []) of
+        true -> nil;
+        false -> case ((al_len(OutPath) =:= 0) orelse al_truthy(xao_path_bad_ctrl_p(OutPath, 0, al_len(OutPath)))) of
+            true -> ("invalid " ++ Flag ++ " path: " ++ OutPath);
+            false -> P = xao_strip_slashes(OutPath, al_len(OutPath)),
+            Shit = xao_out_symlink_hit_loop(
+                P,
+                case ((al_len(P) > 0) andalso (al_at(P, 0) =:= 47)) of
+                    true -> 1;
+                    false -> 0
+                end,
+                al_len(P)
+            ),
+            case (not (Shit =:= nil orelse Shit =:= [])) of
+                true -> ("Security error: refusing symlinked " ++ Flag ++ " path: " ++ Shit);
+                false -> case al_truthy(begin
+                    Sr = al_try(fun() -> sys_stat(OutPath) end),
+                    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+                        true -> al_at(Sr, 1);
+                        false -> nil
+                    end,
+                    case (not (St =:= nil orelse St =:= [])) of true -> al_nth(3, St); false -> nil end
+                end) of
+                    true -> (Flag ++ " path is a directory: " ++ OutPath);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
+% local
+% !caps: (!fs !try)
+% -spec xao_safe_write_file(string(), string()) -> any().
+xao_safe_write_file(OutPath, Text) ->
+    Wr = al_try(fun() -> write_file(OutPath, Text) end),
+    case ((is_tuple(Wr) andalso element(1, Wr) =:= al_vec) andalso (al_at(Wr, 0) =:= ok)) of
+        true -> nil;
+        false -> ("cannot write output file: " ++ OutPath)
+    end.
+
 %% Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 % !caps: (!io !fs !try)
 % -spec xao_run_optimize_file(xao_opts_map()) -> integer().
@@ -172,88 +268,102 @@ xao_run_optimize_file(Opts) ->
     InPath = maps:get("file", Opts, nil),
     LawsPath = maps:get("laws", Opts, nil),
     LeanProofPath = maps:get("emit-lean-proof", Opts, nil),
+    OutPath = maps:get("out", Opts, nil),
     LibDirs = lists:reverse(maps:get("lib-dirs", Opts, nil)),
     LibErr = xao_validate_lib_dirs(LibDirs),
+    OutErr = case xao_validate_out_path("--out", OutPath) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xao_validate_out_path("--emit-lean-proof", LeanProofPath)
+    end,
     case (InPath =:= nil orelse InPath =:= []) of
         true -> xao_err("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)");
         false -> case (not (LibErr =:= nil orelse LibErr =:= [])) of
             true -> xao_err(LibErr);
-            false -> case ((not (LawsPath =:= nil orelse LawsPath =:= [])) andalso
-                (not (LeanProofPath =:= nil orelse LeanProofPath =:= []))) of
-                true -> xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
-                false -> case (not al_truthy(xao_regular_file_p(InPath))) of
-                    true -> xao_err(("input file not found: " ++ InPath));
-                    false -> T0 = sys_time_ns(),
-                    BaseLaws = xao_builtin_laws(),
-                    xao_let_ok_or(
-                        'xao-err',
-                        (laws(
-                            case (LawsPath =:= nil orelse LawsPath =:= []) of
-                                true -> al_cons(true, BaseLaws);
-                                false -> xao_let_ok((claws(xao_load_laws_file(LawsPath)))(), al_cons(true, xao_append_fast(BaseLaws, claws)))
-                            end
-                        ))(pf(xao_parse_program_file(InPath, LibDirs))),
-                        begin
-                            Iters = maps:get("iters", Opts, nil),
-                            Ncap = maps:get("node-cap", Opts, nil),
-                            OutPath = maps:get("out", Opts, nil),
-                            WantStats = maps:get("stats", Opts, nil),
-                            {values, Oforms, Sv, Crecs} = xao_optimize_program_guarded_res_lg(
-                                al_at(pf, 0),
-                                laws,
-                                Iters,
-                                Ncap,
-                                (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])),
-                                al_at(pf, 1),
-                                ((LeanProofPath =:= nil orelse LeanProofPath =:= []) andalso
-                                    (not al_truthy(maps:get("equiv-orig", Opts, nil))))
-                            ),
-                            Dcnt = al_at(Sv, 0),
-                            Rcnt = al_at(Sv, 1),
-                            Vcnt = al_at(Sv, 2),
-                            Onodes = al_at(Sv, 3),
-                            Nnodes = al_at(Sv, 4),
-                            OutTxt = xao_format_out(Oforms),
-                            Ms = xao_ms_since(T0),
-                            StLine = xao_format_stats(
-                                Dcnt,
-                                Rcnt,
-                                Vcnt,
-                                al_at(Sv, 5),
-                                (not (LawsPath =:= nil orelse LawsPath =:= [])),
-                                Onodes,
-                                Nnodes,
-                                Ms
-                            ),
-                            case (not (LawsPath =:= nil orelse LawsPath =:= [])) of
-                                true -> xao_law_notes_loop(laws, xao_builtin_law_names_map());
-                                false -> nil
-                            end,
-                            case (not (LawsPath =:= nil orelse LawsPath =:= [])) of
-                                true -> xao_write_stderr(("alien-opt: warning: custom laws from " ++ LawsPath ++ " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=" ++ al_str(al_at(Sv, 5)) ++ ", not verified\n"));
-                                false -> nil
-                            end,
-                            case (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])) of
-                                true -> write_file(LeanProofPath, xao_emit_lean_proof_text(Crecs, laws));
-                                false -> nil
-                            end,
-                            case (not (OutPath =:= nil orelse OutPath =:= [])) of
-                                true ->
-                                    write_file(OutPath, OutTxt),
-                                    case al_truthy(WantStats) of
-                                        true -> print(StLine);
-                                        false -> nil
-                                    end;
-                                false ->
-                                    xao_write_stdout(OutTxt),
-                                    case al_truthy(WantStats) of
-                                        true -> xao_write_stderr((StLine ++ "\n"));
-                                        false -> nil
+            false -> case (not (OutErr =:= nil orelse OutErr =:= [])) of
+                true -> xao_err(OutErr);
+                false -> case ((not (LawsPath =:= nil orelse LawsPath =:= [])) andalso
+                    (not (LeanProofPath =:= nil orelse LeanProofPath =:= []))) of
+                    true -> xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
+                    false -> case (not al_truthy(xao_regular_file_p(InPath))) of
+                        true -> xao_err(("input file not found: " ++ InPath));
+                        false -> T0 = sys_time_ns(),
+                        BaseLaws = xao_builtin_laws(),
+                        xao_let_ok_or(
+                            'xao-err',
+                            (laws(
+                                case (LawsPath =:= nil orelse LawsPath =:= []) of
+                                    true -> al_cons(true, BaseLaws);
+                                    false -> xao_let_ok((claws(xao_load_laws_file(LawsPath)))(), al_cons(true, xao_append_fast(BaseLaws, claws)))
+                                end
+                            ))(pf(xao_parse_program_file(InPath, LibDirs))),
+                            begin
+                                Iters = maps:get("iters", Opts, nil),
+                                Ncap = maps:get("node-cap", Opts, nil),
+                                WantStats = maps:get("stats", Opts, nil),
+                                {values, Oforms, Sv, Crecs} = xao_optimize_program_guarded_res_lg(
+                                    al_at(pf, 0),
+                                    laws,
+                                    Iters,
+                                    Ncap,
+                                    (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])),
+                                    al_at(pf, 1),
+                                    ((LeanProofPath =:= nil orelse LeanProofPath =:= []) andalso
+                                        (not al_truthy(maps:get("equiv-orig", Opts, nil))))
+                                ),
+                                Dcnt = al_at(Sv, 0),
+                                Rcnt = al_at(Sv, 1),
+                                Vcnt = al_at(Sv, 2),
+                                Onodes = al_at(Sv, 3),
+                                Nnodes = al_at(Sv, 4),
+                                OutTxt = xao_format_out(Oforms),
+                                Ms = xao_ms_since(T0),
+                                StLine = xao_format_stats(
+                                    Dcnt,
+                                    Rcnt,
+                                    Vcnt,
+                                    al_at(Sv, 5),
+                                    (not (LawsPath =:= nil orelse LawsPath =:= [])),
+                                    Onodes,
+                                    Nnodes,
+                                    Ms
+                                ),
+                                case (not (LawsPath =:= nil orelse LawsPath =:= [])) of
+                                    true -> xao_law_notes_loop(laws, xao_builtin_law_names_map());
+                                    false -> nil
+                                end,
+                                case (not (LawsPath =:= nil orelse LawsPath =:= [])) of
+                                    true -> xao_write_stderr(("alien-opt: warning: custom laws from " ++ LawsPath ++ " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=" ++ al_str(al_at(Sv, 5)) ++ ", not verified\n"));
+                                    false -> nil
+                                end,
+                                Lerr = case (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])) of
+                                    true -> xao_safe_write_file(LeanProofPath, xao_emit_lean_proof_text(Crecs, laws));
+                                    false -> nil
+                                end,
+                                case (not (Lerr =:= nil orelse Lerr =:= [])) of
+                                    true -> xao_err(Lerr);
+                                    false -> case (not (OutPath =:= nil orelse OutPath =:= [])) of
+                                        true -> Werr = xao_safe_write_file(OutPath, OutTxt),
+                                        case (not (Werr =:= nil orelse Werr =:= [])) of
+                                            true -> xao_err(Werr);
+                                            false ->
+                                                case al_truthy(WantStats) of
+                                                    true -> print(StLine);
+                                                    false -> nil
+                                                end,
+                                                0
+                                        end;
+                                        false -> xao_write_stdout(OutTxt),
+                                        case al_truthy(WantStats) of
+                                            true -> xao_write_stderr((StLine ++ "\n"));
+                                            false -> nil
+                                        end,
+                                        0
                                     end
-                            end,
-                            0
-                        end
-                    )
+                                end
+                            end
+                        )
+                    end
                 end
             end
         end
@@ -298,6 +408,9 @@ al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
 al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
@@ -315,6 +428,16 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

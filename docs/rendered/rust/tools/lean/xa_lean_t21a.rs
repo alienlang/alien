@@ -152,7 +152,7 @@ fn xal_t21a_macro_aliases(forms: Val, acc: Val) -> Val {
                 symbolp(nth(2, f)) &&
                 (string_downcase((nth(2, f)).to_string()) == ":as") &&
                 symbolp(nth(3, f)) &&
-                (!(nth(3, f)).is_none())) {
+                (!((nth(3, f)).is_none()))) {
             map_put(acc, concat(string_downcase((nth(3, f)).to_string()), "/newtype"), true)
         } else {
             acc
@@ -750,7 +750,7 @@ fn xal_t21a_collect_nt_refs_loop(forms: Val, amap: Val, tmap: Val, acc: Val) -> 
             xal_t21a_collect_nt_refs_loop(tail(forms), amap, tmap, acc)
         } else {
             let hdr = xal_parse_type_header(head(tail(f)));
-            if (hdr.is_none() || (!(al_at(hdr, 1)).is_none())) {
+            if (hdr.is_none() || (!((al_at(hdr, 1)).is_none()))) {
                 xal_t21a_collect_nt_refs_loop(tail(forms), amap, tmap, acc)
             } else {
                 let sn = al_at(hdr, 0);
@@ -838,7 +838,7 @@ pub fn xal_t21a_parse_nt_struct(sn: Val, raw: Val, tparams: Val, eparams: Val, a
 
 /// True when a parsed struct descriptor `srec` represents a Wave-T21 Pillar A newtype.
 pub fn xal_t21a_nt_srec_p(srec: Val) -> bool {
-    (vecp(srec) && ((srec.len() >= 8) && (!(al_at(srec, 7)).is_none())))
+    (vecp(srec) && ((srec.len() >= 8) && (!((al_at(srec, 7)).is_none()))))
 }
 
 /// Follows a chain of newtype `srec`s in `smap` to obtain the final erased base type.
@@ -860,7 +860,7 @@ fn xal_t21a_erased_base(ty: Val, smap: Val, depth: i64) -> Val {
         let sr = smap.get(head(ty));
         let bt = head(al_at(sr, 7));
         let tps = al_at(sr, 4);
-        if (symbolp(bt) && (!(member(bt, tps)).is_none())) {
+        if (symbolp(bt) && (!((member(bt, tps)).is_none()))) {
             sym("any")
         } else {
             xal_t21a_erased_base(bt, smap, al_wrap((depth - 1)))
@@ -879,7 +879,7 @@ fn xal_t21a_resolve_srec(srec: Val, smap: Val, dmap: Val) -> Val {
     } else {
         let tparams = al_at(srec, 4);
         let raw_b = head(al_at(srec, 7));
-        let eb = if (symbolp(raw_b) && (!(member(raw_b, tparams)).is_none())) {
+        let eb = if (symbolp(raw_b) && (!((member(raw_b, tparams)).is_none()))) {
             sym("any")
         } else {
             xal_t21a_erased_base(raw_b, smap, 32)

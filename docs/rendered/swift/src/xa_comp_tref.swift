@@ -115,7 +115,7 @@ func xaTrefIns(_ s: Any?, _ xs: Any?, _ acc: Any?) -> Any? {
         return xaTrRevOnto(acc, [s])
     } else if s == xs.0 {
         return xaTrRevOnto(acc, xs)
-    } else if xaTrefStrLt(s, xs.0) != nil {
+    } else if (xaTrefStrLt(s, xs.0)) != nil {
         return xaTrRevOnto(acc, (s, xs))
     } else {
         return xaTrefIns(s, xs.1, (xs.0, acc))
@@ -230,7 +230,7 @@ func xaTrefHdrEps(_ xs: Any?, _ disp: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
         let s = stringDowncase(String(xs.0))
         if nm == nil {
             fatalError("Trait error: invalid effect parameter " + String(xs.0) + " in the header of trait " + disp)
-        } else if xaSbHasP(s, seen) != nil {
+        } else if (xaSbHasP(s, seen)) != nil {
             fatalError("Trait error: trait " + disp + " declares effect parameter " + String(xs.0) + " twice")
         } else {
             return xaTrefHdrEps(xs.1, disp, xaAvlPut(s, true, seen), (s, acc))
@@ -267,15 +267,15 @@ func xaTrefHdrEvars(_ xs: Any?, _ acc: Any?) -> Any? {
 /// effect parameter of the trait.
 func xaTrefEffOkP(_ e: Any?, _ eps: Any?) -> Any? {
     return (xaTrefPureTokP(e) != nil ||
-        xaStrInListP(e, eps) != nil ||
-        (Int64(e.count) > 1 && e[0] == 33 && xaCapNameValidP(sub(e, 1, Int64(e.count))) != nil))
+        (xaStrInListP(e, eps)) != nil ||
+        (Int64(e.count) > 1 && e[0] == 33 && (xaCapNameValidP(sub(e, 1, Int64(e.count)))) != nil))
 }
 
 /// Rule 2: every entry of a method effect clause is a capability, `!pure` or a declared effect parameter.
 func xaTrefChkClause(_ effs: Any?, _ eps: Any?, _ mdisp: Any?, _ tdisp: Any?) -> Any? {
     if pairp(effs) == nil {
         return true
-    } else if xaTrefEffOkP(effs.0, eps) != nil {
+    } else if (xaTrefEffOkP(effs.0, eps)) != nil {
         return xaTrefChkClause(effs.1, eps, mdisp, tdisp)
     } else {
         fatalError("Trait error: undeclared effect variable " + effs.0 + " in method " + mdisp + " of trait " + tdisp)
@@ -312,7 +312,7 @@ func xaTrefOccLoop(_ stk: Any?, _ eps: Any?, _ acc: Any?) -> Any? {
             return xaTrefOccLoop(
                 rem,
                 eps,
-                (xaStrInListP(s, eps) != nil ? xaAvlPut(s + (pol != nil ? "|+" : "|-"), true, acc) : acc)
+                ((xaStrInListP(s, eps)) != nil ? xaAvlPut(s + ((pol != nil ? "|+" : "|-")), true, acc) : acc)
             )
         } else if (pairp(ty) && symbolp(ty.0) && stringDowncase(String(ty.0)) == "fn" && pairp(ty.1)) {
             return xaTrefOccLoop(xaTrefOccFn(ty, pol, rem), eps, acc)
@@ -344,7 +344,7 @@ func xaTrefStrsP(_ xs: Any?) -> Any? {
 func xaTrefCovHeadP(_ h: Any?) -> Any? {
     return (symbolp(h) &&
         h != nil &&
-        xaStrIn(
+        (xaStrIn(
             stringDowncase(String(h)),
             "list",
             "vec",
@@ -356,7 +356,7 @@ func xaTrefCovHeadP(_ h: Any?) -> Any? {
             "map",
             "record",
             "future"
-        ) != nil)
+        )) != nil)
 }
 
 /// Pushes the parts of a `(fn (A ...) R [E])` type: arguments at the flipped polarity, result and effect slot at
@@ -507,7 +507,7 @@ func xaTrefSubst(_ x: Any?, _ sigma: Any?) -> Any? {
     } else if pairp(x) {
         if (symbolp(x.0) && x.0 != nil && stringDowncase(String(x.0)) == "quote") {
             return x
-        } else if (xaProperListP(x) != nil && xaTrefEfflistP(x) != nil && xaTrefMentionsP(x, sigma) != nil) {
+        } else if (xaProperListP(x) != nil && xaTrefEfflistP(x) != nil && (xaTrefMentionsP(x, sigma)) != nil) {
             return xaTrefRender(xaTrefNorm(x, sigma))
         } else if (symbolp(x.0) && x.0 != nil && stringDowncase(String(x.0)) == "lambda") {
             return xaTrefDropPureClause(xaTrefSubstElems(x, sigma, nil), nil)
@@ -542,7 +542,7 @@ func xaTrefDropPureClause(_ xs: Any?, _ acc: Any?) -> Any? {
         String(xs.0) == "->" &&
         pairp(xs.1) &&
         pairp(xs.1.1) &&
-        xaTrefPureSymP(nth(2, xs)) != nil) {
+        (xaTrefPureSymP(nth(2, xs))) != nil) {
         return xaTrRevOnto(acc, (xs.0, (nth(1, xs), xs.1.1.1)))
     } else {
         return xaTrefDropPureClause(xs.1, (xs.0, acc))
@@ -559,7 +559,7 @@ func xaTrefMentionsP(_ x: Any?, _ sigma: Any?) -> Any? {
     if x == nil {
         return nil
     } else if pairp(x) {
-        return (xaTrefMentionsP1(x.0, sigma) != nil || xaTrefMentionsP1(x.1, sigma) != nil)
+        return ((xaTrefMentionsP1(x.0, sigma)) != nil || (xaTrefMentionsP1(x.1, sigma)) != nil)
     } else if symbolp(x) {
         return (xaAvlGet(stringDowncase(String(x)), sigma)) != nil
     } else {
@@ -615,7 +615,7 @@ func xaTrefSigTail(_ tl: Any?, _ sigma: Any?) -> Any? {
         return tl
     } else {
         let sig = xaSplitDefunSig(tl.1)
-        let set = (nth(2, sig) != nil ? xaTrefNorm(nth(3, sig), sigma) : nil)
+        let set = ((nth(2, sig)) != nil ? xaTrefNorm(nth(3, sig), sigma) : nil)
         let rest = (set == nil ? nth(4, sig) : (xaTrefRender(set), nth(4, sig)))
         return (xaTrefSubst(tl.0, sigma), (sig.0 != nil ? ("->", (xaTrefSubst(nth(1, sig), sigma), rest)) : rest))
     }
@@ -679,7 +679,7 @@ func xaTrefPimplSplit(_ xs: Any?, _ tdisp: Any?, _ tps: Any?, _ eps: Any?, _ see
     } else if xaSymBangP(xs.0) != nil {
         let nm = xaTrefEvarName(xs.0)
         let s = stringDowncase(String(xs.0))
-        if (nm == nil || xaSbHasP(s, seen) != nil) {
+        if (nm == nil || (xaSbHasP(s, seen)) != nil) {
             fatalError("Impl error: invalid effect parameter " + String(xs.0) + " of impl of trait " + tdisp)
         } else {
             return xaTrefPimplSplit(xs.1, tdisp, tps, (s, eps), xaAvlPut(s, true, seen))
@@ -700,7 +700,7 @@ func xaTrefEffargSet(_ a: Any?, _ ieps: Any?, _ tdisp: Any?, _ tydisp: Any?, _ p
 func xaTrefChkSetVars(_ xs: Any?, _ set: Any?, _ ieps: Any?, _ tdisp: Any?, _ tydisp: Any?, _ pimpl: Any?) -> Any? {
     if xs == nil {
         return set
-    } else if (xaTrefEffOkP(xs.0, nil) != nil || xaStrInListP(xs.0, ieps) != nil) {
+    } else if ((xaTrefEffOkP(xs.0, nil)) != nil || (xaStrInListP(xs.0, ieps)) != nil) {
         return xaTrefChkSetVars(xs.1, set, ieps, tdisp, tydisp, pimpl)
     } else if pimpl == nil {
         fatalError("Impl error: concrete impl of trait " + tdisp + " for " + tydisp + " cannot use effect variable " + xs.0)
@@ -775,7 +775,7 @@ func xaTrefWcSets(_ `as`: Any?, _ ieps: Any?, _ c: Any?, _ ctxname: Any?, _ acc:
 func xaTrefFirstUndeclared(_ set: Any?, _ ieps: Any?) -> Any? {
     if set == nil {
         return nil
-    } else if (xaTrefEffOkP(set.0, nil) != nil || xaStrInListP(set.0, ieps) != nil) {
+    } else if ((xaTrefEffOkP(set.0, nil)) != nil || (xaStrInListP(set.0, ieps)) != nil) {
         return xaTrefFirstUndeclared(set.1, ieps)
     } else {
         return set.0
@@ -786,7 +786,7 @@ func xaTrefFirstUndeclared(_ set: Any?, _ ieps: Any?) -> Any? {
 func xaTrefDeterminedP(_ e: Any?, _ wcons: Any?) -> Any? {
     if wcons == nil {
         return nil
-    } else if xaTrefInSetsP(e, nth(2, wcons.0)) != nil {
+    } else if (xaTrefInSetsP(e, nth(2, wcons.0))) != nil {
         return true
     } else {
         return xaTrefDeterminedP(e, wcons.1)
@@ -797,7 +797,7 @@ func xaTrefDeterminedP(_ e: Any?, _ wcons: Any?) -> Any? {
 func xaTrefInSetsP(_ e: Any?, _ sets: Any?) -> Any? {
     if sets == nil {
         return nil
-    } else if xaStrInListP(e, sets.0) != nil {
+    } else if (xaStrInListP(e, sets.0)) != nil {
         return true
     } else {
         return xaTrefInSetsP(e, sets.1)
@@ -808,7 +808,7 @@ func xaTrefInSetsP(_ e: Any?, _ sets: Any?) -> Any? {
 func xaTrefChkDetermined(_ ieps: Any?, _ wcons: Any?, _ tdisp: Any?) -> Any? {
     if ieps == nil {
         return true
-    } else if xaTrefDeterminedP(ieps.0, wcons) != nil {
+    } else if (xaTrefDeterminedP(ieps.0, wcons)) != nil {
         return xaTrefChkDetermined(ieps.1, wcons, tdisp)
     } else {
         fatalError("Impl error: effect parameter " + ieps.0 + " of impl of trait " + tdisp + " is not determined by a :where constraint")
@@ -916,7 +916,7 @@ func xaTrefInstEffs(_ tlow: Any?, _ tys: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
         return nil
     } else if ie != nil {
         return ie.1
-    } else if (d > xaTrDepthCap() || (ident != nil && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != nil)) {
+    } else if (d > xaTrDepthCap() || (ident != nil && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != nil)) {
         return xaTrefPad(nil, n, nil)
     } else {
         return xaTrefPimplEffs(tlow, tys, n, ctx, d)
@@ -984,7 +984,7 @@ func xaTrefInstEffs1(_ tlow: Any?, _ tys: Any?, _ ctx: Any?, _ d: Any?) -> Any? 
 func xaTrefUnionAt(_ e: Any?, _ sets: Any?, _ inst: Any?, _ acc: Any?) -> Any? {
     if sets == nil {
         return acc
-    } else if xaStrInListP(e, sets.0) != nil {
+    } else if (xaStrInListP(e, sets.0)) != nil {
         return xaTrefUnionAt(
             e,
             sets.1,
@@ -1018,7 +1018,7 @@ func xaTrefBangNames(_ xs: Any?, _ acc: Any?) -> Any? {
 func xaTrefUndet(_ names: Any?, _ effenv: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return reverse(acc)
-    } else if xaSbHasP("!" + names.0, effenv) != nil {
+    } else if (xaSbHasP("!" + names.0, effenv)) != nil {
         return xaTrefUndet(names.1, effenv, acc)
     } else {
         return xaTrefUndet(names.1, effenv, (names.0, acc))
@@ -1041,7 +1041,7 @@ func xaTrefSpecEffenv(_ econs: Any?, _ eps: Any?, _ tyenv: Any?, _ fname: Any?, 
 func xaTrefDetOnly(_ eps: Any?, _ econs: Any?, _ acc: Any?) -> Any? {
     if eps == nil {
         return reverse(acc)
-    } else if xaTrefDeterminedP(eps.0, econs) != nil {
+    } else if (xaTrefDeterminedP(eps.0, econs)) != nil {
         return xaTrefDetOnly(eps.1, econs, (eps.0, acc))
     } else {
         return xaTrefDetOnly(eps.1, econs, acc)
@@ -1079,7 +1079,7 @@ func xaTrefChkPositions(_ teps: Any?, _ vars: Any?, _ inst: Any?, _ sets: Any?, 
         let eff = (pairp(inst) ? inst.0 : nil)
         let req = xaTrefNorm(sets.0, det)
         let `var` = (pairp(vars) ? vars.0 : "inv")
-        if xaTrefVarOkP(`var`, eff, req) != nil {
+        if (xaTrefVarOkP(`var`, eff, req)) != nil {
             return xaTrefChkPositions(
                 teps.1,
                 (pairp(vars) ? vars.1 : nil),
@@ -1142,26 +1142,26 @@ func xaTrefSpecParts(_ g: Any?, _ effenv: Any?) -> Any? {
 func xaTrefSubstBody(_ x: Any?, _ sigma: Any?) -> Any? {
     if (sigma == nil || pairp(x) == nil) {
         return x
-    } else if xaTrdynHeadP(x, "quote") != nil {
+    } else if (xaTrdynHeadP(x, "quote")) != nil {
         return x
-    } else if (xaTrdynHeadP(x, "pack-dyn") != nil && pairp(x.1) && xaProperListP(x) != nil) {
+    } else if ((xaTrdynHeadP(x, "pack-dyn")) != nil && pairp(x.1) && xaProperListP(x) != nil) {
         return (x.0, (xaTrefSubst(nth(1, x), sigma), xaTrefSubstBodyElems(x.1.1, sigma, nil)))
-    } else if (xaTrdynHeadP(x, "lambda") != nil && pairp(x.1) && xaProperListP(x) != nil) {
+    } else if ((xaTrdynHeadP(x, "lambda")) != nil && pairp(x.1) && xaProperListP(x) != nil) {
         let body = nth(4, xaParseLambdaHdr(x.1))
         let nh = xaListLen(x) - xaListLen(body)
         return xaTrefDropPureClause(
             xaAppendFast(xaTrefSubst(xaTrefTake(x, nh, nil), sigma), xaTrefSubstBodyElems(body, sigma, nil)),
             nil
         )
-    } else if ((xaTrdynHeadP(x, "let") != nil ||
-            xaTrdynHeadP(x, "let*") != nil ||
-            xaTrdynHeadP(x, "par-let") != nil) &&
+    } else if (((xaTrdynHeadP(x, "let")) != nil ||
+            (xaTrdynHeadP(x, "let*")) != nil ||
+            (xaTrdynHeadP(x, "par-let")) != nil) &&
         pairp(x.1) &&
-        xaProperListP(nth(1, x)) != nil) {
+        (xaProperListP(nth(1, x))) != nil) {
         return (x.0, (xaTrefSubstBnds(nth(1, x), sigma, nil), xaTrefSubstBodyElems(x.1.1, sigma, nil)))
-    } else if ((xaTrdynHeadP(x, "bind") != nil || xaTrdynHeadP(x, "mv-let") != nil) &&
+    } else if (((xaTrdynHeadP(x, "bind")) != nil || (xaTrdynHeadP(x, "mv-let")) != nil) &&
         pairp(x.1) &&
-        xaProperListP(nth(1, x)) != nil) {
+        (xaProperListP(nth(1, x))) != nil) {
         return (x.0, (xaTrefSubstParams(nth(1, x), sigma, nil), xaTrefSubstBodyElems(x.1.1, sigma, nil)))
     } else {
         return xaTrefSubstBodyElems(x, sigma, nil)
@@ -1377,7 +1377,7 @@ func xaTrefPosMap(_ csets: Any?, _ sets: Any?, _ acc: Any?) -> Any? {
 func xaTrefKeepMapped(_ set: Any?, _ ceps: Any?, _ sigma: Any?, _ acc: Any?) -> Any? {
     if set == nil {
         return reverse(acc)
-    } else if (xaStrInListP(set.0, ceps) != nil && (xaSbHasP(set.0, sigma)) == nil) {
+    } else if ((xaStrInListP(set.0, ceps)) != nil && (xaSbHasP(set.0, sigma)) == nil) {
         return xaTrefKeepMapped(set.1, ceps, sigma, acc)
     } else {
         return xaTrefKeepMapped(set.1, ceps, sigma, (set.0, acc))
@@ -1415,7 +1415,7 @@ func xaTrefOpenSyms(_ stk: Any?, _ tps: Any?, _ acc: Any?) -> Any? {
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
         xaSymBangP(stk.0) == nil &&
-        xaSbHasP(stringDowncase(String(stk.0)), tps) != nil &&
+        (xaSbHasP(stringDowncase(String(stk.0)), tps)) != nil &&
         (xaStrInListP(stringDowncase(String(stk.0)), xaTrefSymNames(acc, nil))) == nil) {
         return xaTrefOpenSyms(stk.1, tps, (sym(stringDowncase(String(stk.0))), acc))
     } else {
@@ -1575,7 +1575,7 @@ func xaTrefMetaVarsP(_ vs: Any?, _ eps: Any?) -> Any? {
         return true
     } else if (pairp(vs) == nil || pairp(eps) == nil) {
         return nil
-    } else if xaStrIn(vs.0, "co", "contra", "inv") != nil {
+    } else if (xaStrIn(vs.0, "co", "contra", "inv")) != nil {
         return xaTrefMetaVarsP(vs.1, eps.1)
     } else {
         return nil
@@ -1593,9 +1593,9 @@ func xaTrefValidTraitSlotP(_ m: Any?) -> Any? {
             xaListLen(s) == 3 &&
             xaTrefEffKwP(s.0) != nil &&
             pairp(nth(1, s)) &&
-            xaTrefMetaEpsP(nth(1, s), nil) != nil &&
-            xaTrefMetaVarsP(nth(2, s), nth(1, s)) != nil &&
-            xaTrefValidMethEffsP(nth(4, m), nth(1, s)) != nil)
+            (xaTrefMetaEpsP(nth(1, s), nil)) != nil &&
+            (xaTrefMetaVarsP(nth(2, s), nth(1, s))) != nil &&
+            (xaTrefValidMethEffsP(nth(4, m), nth(1, s))) != nil)
     }
 }
 
@@ -1603,7 +1603,7 @@ func xaTrefValidTraitSlotP(_ m: Any?) -> Any? {
 func xaTrefValidMethEffsP(_ ms: Any?, _ eps: Any?) -> Any? {
     if pairp(ms) == nil {
         return true
-    } else if (pairp(ms.0) && xaTrefSetOkP(xaNthSafe(3, ms.0), eps) != nil) {
+    } else if (pairp(ms.0) && (xaTrefSetOkP(xaNthSafe(3, ms.0), eps)) != nil) {
         return xaTrefValidMethEffsP(ms.1, eps)
     } else {
         return nil
@@ -1616,7 +1616,7 @@ func xaTrefSetOkP(_ xs: Any?, _ eps: Any?) -> Any? {
         return true
     } else if pairp(xs) == nil {
         return nil
-    } else if (stringp(xs.0) && xs.0 == stringDowncase(xs.0) && xaTrefEffOkP(xs.0, eps) != nil) {
+    } else if (stringp(xs.0) && xs.0 == stringDowncase(xs.0) && (xaTrefEffOkP(xs.0, eps)) != nil) {
         return xaTrefSetOkP(xs.1, eps)
     } else {
         return nil
@@ -1630,9 +1630,9 @@ func xaTrefMetaEargP(_ e: Any?, _ eps: Any?) -> Any? {
         return xaStrInListP(e, eps)
     } else {
         return (xaProperListP(e) != nil &&
-            xaTrefSetOkP(e, eps) != nil &&
+            (xaTrefSetOkP(e, eps)) != nil &&
             (xaStrInListP("!pure", e)) == nil &&
-            xaTrefSetEqP(e, xaTrefNorm(e, nil)) != nil)
+            (xaTrefSetEqP(e, xaTrefNorm(e, nil))) != nil)
     }
 }
 
@@ -1642,7 +1642,7 @@ func xaTrefMetaEargsP(_ es: Any?, _ eps: Any?) -> Any? {
         return true
     } else if pairp(es) == nil {
         return nil
-    } else if xaTrefMetaEargP(es.0, eps) != nil {
+    } else if (xaTrefMetaEargP(es.0, eps)) != nil {
         return xaTrefMetaEargsP(es.1, eps)
     } else {
         return nil
@@ -1655,8 +1655,8 @@ func xaTrefMetaWconP(_ c: Any?, _ eps: Any?, _ ivs: Any?) -> Any? {
         xaProperListP(c) != nil &&
         xaTrmpMetaNameP(c.0) != nil &&
         pairp(c.1) &&
-        xaTrefMetaTyargP(nth(1, c), ivs) != nil &&
-        xaTrefMetaWconArgsP(c.1, eps, ivs, nil) != nil)
+        (xaTrefMetaTyargP(nth(1, c), ivs)) != nil &&
+        (xaTrefMetaWconArgsP(c.1, eps, ivs, nil)) != nil)
 }
 
 /// Tests whether a published constraint type argument is a slot-4 type variable name or a printed compound type
@@ -1665,7 +1665,7 @@ func xaTrefMetaTyargP(_ x: Any?, _ ivs: Any?) -> Any? {
     return (stringp(x) &&
         Int64(x.count) > 0 &&
         x == stringDowncase(x) &&
-        (xaStrInListP(x, ivs) != nil || x[0] == 40))
+        ((xaStrInListP(x, ivs)) != nil || x[0] == 40))
 }
 
 /// Argument walk of `xa-tref-meta-wcon-p`: type arguments (slot-4 variables) then, once one effect argument is
@@ -1673,9 +1673,9 @@ func xaTrefMetaTyargP(_ x: Any?, _ ivs: Any?) -> Any? {
 func xaTrefMetaWconArgsP(_ xs: Any?, _ eps: Any?, _ ivs: Any?, _ inEffs: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if (inEffs == nil && xaTrefMetaTyargP(xs.0, ivs) != nil) {
+    } else if (inEffs == nil && (xaTrefMetaTyargP(xs.0, ivs)) != nil) {
         return xaTrefMetaWconArgsP(xs.1, eps, ivs, nil)
-    } else if xaTrefMetaEargP(xs.0, eps) != nil {
+    } else if (xaTrefMetaEargP(xs.0, eps)) != nil {
         return xaTrefMetaWconArgsP(xs.1, eps, ivs, true)
     } else {
         return nil
@@ -1686,7 +1686,7 @@ func xaTrefMetaWconArgsP(_ xs: Any?, _ eps: Any?, _ ivs: Any?, _ inEffs: Any?) -
 func xaTrefMetaDetP(_ eps: Any?, _ cs: Any?) -> Any? {
     if eps == nil {
         return true
-    } else if xaTrefMetaNamedP(eps.0, cs) != nil {
+    } else if (xaTrefMetaNamedP(eps.0, cs)) != nil {
         return xaTrefMetaDetP(eps.1, cs)
     } else {
         return nil
@@ -1697,7 +1697,7 @@ func xaTrefMetaDetP(_ eps: Any?, _ cs: Any?) -> Any? {
 func xaTrefMetaNamedP(_ e: Any?, _ cs: Any?) -> Any? {
     if cs == nil {
         return nil
-    } else if xaTrefMetaArgNamesP(e, cs.0.1) != nil {
+    } else if (xaTrefMetaArgNamesP(e, cs.0.1)) != nil {
         return true
     } else {
         return xaTrefMetaNamedP(e, cs.1)
@@ -1710,7 +1710,7 @@ func xaTrefMetaArgNamesP(_ e: Any?, _ xs: Any?) -> Any? {
         return nil
     } else if (stringp(xs.0) && xs.0 == e) {
         return true
-    } else if (pairp(xs.0) && xaStrInListP(e, xs.0) != nil) {
+    } else if (pairp(xs.0) && (xaStrInListP(e, xs.0)) != nil) {
         return true
     } else {
         return xaTrefMetaArgNamesP(e, xs.1)
@@ -1727,15 +1727,15 @@ func xaTrefValidImplSlotP(_ m: Any?, _ ivs: Any?) -> Any? {
             xaProperListP(s) != nil &&
             xaListLen(s) == 4 &&
             xaTrefEffKwP(s.0) != nil &&
-            xaProperListP(nth(1, s)) != nil &&
-            xaTrefMetaEpsP(nth(1, s), nil) != nil &&
+            (xaProperListP(nth(1, s))) != nil &&
+            (xaTrefMetaEpsP(nth(1, s), nil)) != nil &&
             (xaTrefAnyInP(nth(1, s), ivs)) == nil &&
             (pairp(nth(1, s)) || pairp(nth(2, s))) &&
-            xaProperListP(nth(2, s)) != nil &&
-            xaTrefMetaEargsP(nth(2, s), nth(1, s)) != nil &&
-            xaProperListP(nth(3, s)) != nil &&
-            xaTrefMetaWconsP(nth(3, s), nth(1, s), ivs) != nil &&
-            xaTrefMetaDetP(nth(1, s), nth(3, s)) != nil)
+            (xaProperListP(nth(2, s))) != nil &&
+            (xaTrefMetaEargsP(nth(2, s), nth(1, s))) != nil &&
+            (xaProperListP(nth(3, s))) != nil &&
+            (xaTrefMetaWconsP(nth(3, s), nth(1, s), ivs)) != nil &&
+            (xaTrefMetaDetP(nth(1, s), nth(3, s))) != nil)
     }
 }
 
@@ -1745,7 +1745,7 @@ func xaTrefMetaWconsP(_ cs: Any?, _ eps: Any?, _ ivs: Any?) -> Any? {
         return true
     } else if pairp(cs) == nil {
         return nil
-    } else if xaTrefMetaWconP(cs.0, eps, ivs) != nil {
+    } else if (xaTrefMetaWconP(cs.0, eps, ivs)) != nil {
         return xaTrefMetaWconsP(cs.1, eps, ivs)
     } else {
         return nil
@@ -1756,7 +1756,7 @@ func xaTrefMetaWconsP(_ cs: Any?, _ eps: Any?, _ ivs: Any?) -> Any? {
 func xaTrefAnyInP(_ xs: Any?, _ ys: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xaStrInListP(xs.0, ys) != nil {
+    } else if (xaStrInListP(xs.0, ys)) != nil {
         return true
     } else {
         return xaTrefAnyInP(xs.1, ys)
@@ -1869,11 +1869,11 @@ func xaTrefChkItemsT18(_ items: Any?, _ need: Any?, _ have: Any?) -> Any? {
         }
     } else {
         let it = items.0
-        let m = ((xaXifItemKindP(it, "xif-meta") != nil && pairp(it.1)) ? nth(1, it) : nil)
+        let m = (((xaXifItemKindP(it, "xif-meta")) != nil && pairp(it.1)) ? nth(1, it) : nil)
         return xaTrefChkItemsT18(
             items.1,
             (need != nil || xaTrefMetaEffP(m) != nil),
-            (have != nil || (xaTrdynHeadP(m, "__xa_xif_feat") != nil && m.1 == ["t18"]))
+            (have != nil || ((xaTrdynHeadP(m, "__xa_xif_feat")) != nil && m.1 == ["t18"]))
         )
     }
 }
@@ -1933,7 +1933,7 @@ func xaTrefChkSuperArgs(_ effs: Any?, _ eps: Any?, _ disp: Any?) -> Any? {
 func xaTrefEffOkAllP(_ xs: Any?, _ eps: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if xaTrefEffOkP(stringDowncase(String(xs.0)), eps) != nil {
+    } else if (xaTrefEffOkP(stringDowncase(String(xs.0)), eps)) != nil {
         return xaTrefEffOkAllP(xs.1, eps)
     } else {
         return nil
@@ -1959,7 +1959,7 @@ func xaTrefInvMapped(_ eps: Any?, _ vars: Any?, _ seffs: Any?, _ acc: Any?) -> A
             eps.1,
             vars.1,
             seffs,
-            ((xaTrefSeffsMentionP(seffs, stringDowncase(String(eps.0))) != nil ? "inv" : vars.0), acc)
+            (((xaTrefSeffsMentionP(seffs, stringDowncase(String(eps.0)))) != nil ? "inv" : vars.0), acc)
         )
     }
 }
@@ -1968,7 +1968,7 @@ func xaTrefInvMapped(_ eps: Any?, _ vars: Any?, _ seffs: Any?, _ acc: Any?) -> A
 func xaTrefSeffsMentionP(_ seffs: Any?, _ nm: Any?) -> Any? {
     if seffs == nil {
         return nil
-    } else if xaTrefMentionsNameP(seffs.0.1, nm) != nil {
+    } else if (xaTrefMentionsNameP(seffs.0.1, nm)) != nil {
         return true
     } else {
         return xaTrefSeffsMentionP(seffs.1, nm)

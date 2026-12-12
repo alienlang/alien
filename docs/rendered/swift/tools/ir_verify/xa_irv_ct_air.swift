@@ -329,7 +329,7 @@ func xctSer(_ v: Any?) -> String {
     if v == nil {
         return "_"
     } else {
-        return (xctS(v) != nil ? "S" : "P") + String(xctKz(v)) + "/" + String(xctKo(v)) + (xctHz(v) != nil ? "h" : "") + (xctFx(v) != nil ? "f" : "") + xctRsSer(xctRs(v)) + (xctSo(v) == nil ? "" : "@" + String(xctSo(v))) + (xctNn(v) != nil ? "n" : "") + (xctPo(v) == nil ? "" : "p" + String(xctPo(v))) + (xctLn(v) == nil ? "" : "l" + String(mapKeys(xctLn(v)))) + (xctSm(v) != nil ? "q" : "") + (xctLb(v) == nil ? "" : "b" + String(xctLb(v)))
+        return ((xctS(v) != nil ? "S" : "P")) + String(xctKz(v)) + "/" + String(xctKo(v)) + ((xctHz(v) != nil ? "h" : "")) + ((xctFx(v) != nil ? "f" : "")) + xctRsSer(xctRs(v)) + ((xctSo(v) == nil ? "" : "@" + String(xctSo(v)))) + ((xctNn(v) != nil ? "n" : "")) + ((xctPo(v) == nil ? "" : "p" + String(xctPo(v)))) + ((xctLn(v) == nil ? "" : "l" + String(mapKeys(xctLn(v))))) + ((xctSm(v) != nil ? "q" : "")) + ((xctLb(v) == nil ? "" : "b" + String(xctLb(v))))
     }
 }
 
@@ -680,7 +680,7 @@ func xctRgGet(_ c: XaiCfgMap, _ id: String) -> Any? {
         return r
     } else if id == "const" {
         return [nil, nil, true, "obj"]
-    } else if (xavStrStartsWithP(id, "g:") != nil &&
+    } else if ((xavStrStartsWithP(id, "g:")) != nil &&
         (xctConstCellP(sub(id, 2, Int64(id.count))) || !(c["unkst"] != nil))) {
         return [nil, nil, true, "obj"]
     } else {
@@ -784,13 +784,13 @@ func xctMetaLoadP(_ c: XaiCfgMap, _ base: Any?, _ objrel: Any?) -> Bool {
     return (numberp(objrel) &&
         objrel >= 0 &&
         xctRs(base) != nil &&
-        xavListAllP(
+        (xavListAllP(
             { (id: String) -> Bool in
                 let k = (xctRgGet(c, id))[3]
                 return (xctMetaKindP(k) && objrel < xctMetaEnd(k))
             },
             mapKeys(xctRs(base))
-        ) != nil)
+        )) != nil)
 }
 
 /// Tag a metadata load as non-negative, and as a fixnum length word (`xct-sm`) when reading a length/capacity word
@@ -816,7 +816,7 @@ func xctRgReadLoop(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ s: Any?,
     } else {
         let r = xctRgGet(c, ids.0)
         let k = xctCls(r[3], objrel)
-        let ids_2 = (xavStrStartsWithP(ids.0, "hp@") != nil ? (ids.0, ("hp", ids.1)) : ids)
+        let ids_2 = ((xavStrStartsWithP(ids.0, "hp@")) != nil ? (ids.0, ("hp", ids.1)) : ids)
         if k == 0 {
             return xctRgReadLoop(c, ids_2.1, objrel, (s != nil || r[0] != nil), fx)
         } else if k == 1 {
@@ -877,7 +877,7 @@ func xctRgJoinLoop(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ s: Any?,
         let r = xctRgGet(c, id)
         let k = xctCls(r[3], objrel)
         let c1 = ({
-            if xavStrStartsWithP(id, "hp@") != nil {
+            if (xavStrStartsWithP(id, "hp@")) != nil {
                 return xctRgPut(c, "hp", s, s, fx, "obj")
             } else if id == "hp" {
                 return xctHpJoinAll(c, s, fx)
@@ -909,7 +909,7 @@ func xctRgJoinLoop(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ s: Any?,
 func xctHpJoinAll(_ c: XaiCfgMap, _ s: Any?, _ fx: Any?) -> XaiCfgMap {
     return xavListFold(
         { (acc: XaiCfgMap, id: String) -> XaiCfgMap in
-            if xavStrStartsWithP(id, "hp@") != nil {
+            if (xavStrStartsWithP(id, "hp@")) != nil {
                 return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
             } else {
                 return acc
@@ -982,7 +982,8 @@ func xctFldPut(_ c: XaiCfgMap, _ id: String, _ off: Int64, _ v: Any?) -> XaiCfgM
 /// of every tracked region and joins the region-wide bits; any other store (or one through an unattributed pointer)
 /// drops the slots of every region it may reach.
 func xctHeapStore(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ w: Int64, _ v: Any?, _ s: Any?, _ fx: Any?) -> XaiCfgMap {
-    if (xctFldWordP(objrel, w) && !(xavListAnyP({ (id: String) -> Bool in id == "unk" }, ids) != nil)) {
+    if (xctFldWordP(objrel, w) &&
+        !((xavListAnyP({ (id: String) -> Bool in id == "unk" }, ids)) != nil)) {
         return xavListFold(
             { (acc: XaiCfgMap, id: String) -> XaiCfgMap in xctFldPut(acc, id, objrel, v) },
             xctRgJoinLoop(c, ids, objrel, s, fx),
@@ -997,12 +998,12 @@ func xctHeapStore(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ w: Int64,
 /// tracked and holds that slot, else nil (the caller uses the region-wide bits).
 func xctFldLoad(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ w: Int64) -> Any? {
     if (xctFldWordP(objrel, w) &&
-        xavListAllP(
+        (xavListAllP(
             { (id: String) -> Bool in
                 return (xctFldLiveP(c, id) && (c["fld"][id].index(forKey: objrel) != nil))
             },
             ids
-        ) != nil) {
+        )) != nil) {
         return xavListFold({ (acc, id: String) in xctJoin(acc, c["fld"][id][objrel]) }, nil, ids)
     } else {
         return nil
@@ -1043,7 +1044,7 @@ func xctTcInitAv(_ off: Int64) -> Any? {
         0,
         nil,
         nil,
-        (xavTcCleanP(off, 8) != nil ? xctUnkRs() : xctUnkRs().merging(["tcb": true]) { _, new in new }),
+        ((xavTcCleanP(off, 8)) != nil ? xctUnkRs() : xctUnkRs().merging(["tcb": true]) { _, new in new }),
         nil
     )
 }
@@ -1099,9 +1100,9 @@ func xctTcLoadSpan(_ c: XaiCfgMap, _ off: Int64, _ w: Int64, _ `where`: String) 
 /// The value it holds points into constant data, which no code writes (the Level B counterpart of a Level A h.const).
 func xctConstCellP(_ lbl: Any?) -> Bool {
     return (stringp(lbl) &&
-        (xavStrStartsWithP(lbl, "xq_") != nil ||
-            xavStrStartsWithP(lbl, "xsym_") != nil ||
-            xavStrStartsWithP(lbl, "xbig_") != nil ||
+        ((xavStrStartsWithP(lbl, "xq_")) != nil ||
+            (xavStrStartsWithP(lbl, "xsym_")) != nil ||
+            (xavStrStartsWithP(lbl, "xbig_")) != nil ||
             lbl == "rt_val_empty_str"))
 }
 
@@ -1311,7 +1312,7 @@ func xctRtKind(_ name: String) -> Any? {
         name == "rt_b_error" ||
         name == "rt_sb_stack_err" ||
         name == "rt_div_zero" ||
-        xavStrStartsWithP(name, "rt_err_") != nil) {
+        (xavStrStartsWithP(name, "rt_err_")) != nil) {
         return "abort"
     } else {
         return nil
@@ -1861,7 +1862,7 @@ func xctRtAead(_ c: XaiCfgMap, _ kind: String, _ name: String, _ args: [Any], _ 
     let c1 = xctNeedPub(
         xctNeedPub(c, a0, "key pointer passed to " + name, `where`),
         a1,
-        (ecb != nil ? "block" : "nonce/iv") + " pointer passed to " + name,
+        ((ecb != nil ? "block" : "nonce/iv")) + " pointer passed to " + name,
         `where`
     )
     let c2 = ({
@@ -1871,7 +1872,7 @@ func xctRtAead(_ c: XaiCfgMap, _ kind: String, _ name: String, _ args: [Any], _ 
             return xctNeedPub(
                 xctNeedPub(c1, a2, "aad pointer passed to " + name, `where`),
                 a3,
-                (opn != nil ? "ciphertext" : "plaintext") + " pointer passed to " + name,
+                ((opn != nil ? "ciphertext" : "plaintext")) + " pointer passed to " + name,
                 `where`
             )
         }
@@ -2125,7 +2126,7 @@ func xctRtApply(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _
     } else if kind == "meta0" {
         return (xctNeedPub(c, xctArg(args, 0), "pointer passed to " + name, `where`), xctMk(nil, 65534, 0, true, true, nil, nil), true)
     } else if kind == "mulhi" {
-        return (xctNeedFixnum(xctNeedFixnum(c, xctArg(args, 0), name, `where`), xctArg(args, 1), name, `where`), xctFixnumAv((xctS(xctArg(args, 0)) != nil || xctS(xctArg(args, 1)) != nil)), true)
+        return (xctNeedFixnum(xctNeedFixnum(c, xctArg(args, 0), name, `where`), xctArg(args, 1), name, `where`), xctFixnumAv(((xctS(xctArg(args, 0))) != nil || (xctS(xctArg(args, 1))) != nil)), true)
     } else {
         let (c2, r) = xctRtWrite(c, kind, name, args, site, `where`)
         return (c2, r, true)
@@ -2272,10 +2273,10 @@ func xctParseFields(_ s: String, _ i: Int64, _ rawP: Bool, _ acc: [Any]) -> Any?
         } else {
             return "bad"
         }
-    } else if xavListAnyP(
+    } else if (xavListAnyP(
         { (b: Int64) -> Bool in b == s[i] },
         (rawP ? [112, 120] : [112, 120, 80, 115, 83, 118, 86, 110])
-    ) != nil {
+    )) != nil {
         return xctParseFields(s, i + 1, rawP, (sub(s, i, i + 1), acc))
     } else {
         return "bad"
@@ -2284,7 +2285,7 @@ func xctParseFields(_ s: String, _ i: Int64, _ rawP: Bool, _ acc: [Any]) -> Any?
 
 /// True when the function name matches the requested name exactly or after a module "/" prefix.
 func xctNameMatchP(_ fname: String, _ want: String) -> Bool {
-    return (fname == want || xavStrEndsWithP(fname, "/" + want) != nil)
+    return (fname == want || (xavStrEndsWithP(fname, "/" + want)) != nil)
 }
 
 /// Kind of an AIR parameter form: "raw" for unboxed scalars, "fix", "str", "i64vec", or "val" when unknown.
@@ -2306,18 +2307,18 @@ func xctParamKind(_ p: Any?) -> String {
 
 /// True when an AIR facts list contains the bare fact key.
 func xctFactsHasP(_ fs: Any?, _ key: String) -> Bool {
-    return (pairp(fs) && xavListAnyP({ (f) -> Bool in xavAirId(f) == key }, fs) != nil)
+    return (pairp(fs) && (xavListAnyP({ (f) -> Bool in xavAirId(f) == key }, fs)) != nil)
 }
 
 /// True when an AIR facts list contains (kind k).
 func xctFactsKindP(_ fs: Any?, _ k: String) -> Bool {
     return (pairp(fs) &&
-        xavListAnyP(
+        (xavListAnyP(
             { (f) -> Bool in
                 return (pairp(f) && xavAirId(f.0) == "kind" && pairp(f.1) && xavAirId(nth(1, f)) == k)
             },
             fs
-        ) != nil)
+        )) != nil)
 }
 
 /// Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -2442,7 +2443,7 @@ func xctParseBody(_ forms: Any, _ acc: [Any]) -> Any? {
         if ok == nil {
             return (nil, nil, nil, err)
         } else if forms.1 == nil {
-            if xavAirTermOpP(nth(1, p)) != nil {
+            if (xavAirTermOpP(nth(1, p))) != nil {
                 return (true, reverse(acc), p, nil)
             } else {
                 return (nil, nil, nil, "block does not end in a terminator")
@@ -2573,7 +2574,7 @@ func xctResolveName(_ names: [Any], _ want: String) -> Any? {
     )
     if hits == nil {
         return (nil, "function not found: " + want)
-    } else if xavListAnyP({ (n) -> Bool in n == want }, hits) != nil {
+    } else if (xavListAnyP({ (n) -> Bool in n == want }, hits)) != nil {
         return (want, nil)
     } else if hits.1 == nil {
         return (hits.0, nil)
@@ -2924,8 +2925,8 @@ func xctAddNn(_ c: XaiCfgMap, _ xa: Any?, _ a: Any?, _ xb: Any?, _ b: Any?) -> A
             ((symbolp(x) && x != nil && (c["facts"].index(forKey: "ub:" + String(x)) != nil)) ||
                 (vn != nil && (c["facts"].index(forKey: "ub:" + vn) != nil))))
     }
-    if ((ubP(xa, a) != nil && xctKnownP(b) && xctNn(b) != nil) ||
-        (ubP(xb, b) != nil && xctKnownP(a) && xctNn(a) != nil)) {
+    if (((ubP(xa, a)) != nil && xctKnownP(b) && xctNn(b) != nil) ||
+        ((ubP(xb, b)) != nil && xctKnownP(a) && xctNn(a) != nil)) {
         return xctWithNn(r)
     } else {
         return r
@@ -2978,13 +2979,13 @@ func xctOffNnP(_ c: XaiCfgMap, _ vn: String) -> Bool {
             if kk == nil {
                 return acc
             } else {
-                return [(acc.0 != nil || kk <= k), (nth(1, acc) != nil || kk >= k)]
+                return [(acc.0 != nil || kk <= k), ((nth(1, acc)) != nil || kk >= k)]
             }
         },
         [nil, nil],
         mapKeys(c["facts"])
     )
-    return (lh.0 != nil && nth(1, lh) != nil)
+    return (lh.0 != nil && (nth(1, lh)) != nil)
 }
 
 /// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
@@ -3434,7 +3435,7 @@ func xctDoCall(_ c: XaiCfgMap, _ op: String, _ args: [Any], _ dst: String) -> An
         let (c2, r, handled) = xctRtApply(c, name, avs, c["fn"] + "@" + dst, `where`)
         if handled != nil {
             return (c2, r)
-        } else if xavListAnyP({ (v) -> Bool in xctReachSecretP(c2, v) }, avs) != nil {
+        } else if (xavListAnyP({ (v) -> Bool in xctReachSecretP(c2, v) }, avs)) != nil {
             return (xctViol(c2, `where` + ": call to non-CT-summarized function " + name + " with secret input"), r)
         } else {
             return (xavListFold(
@@ -3560,7 +3561,7 @@ func xctResultTailP(_ c: XaiCfgMap, _ bname: String, _ depth: Int64) -> Bool {
     let b = c["pf"][3][bname]
     return (b != nil &&
         depth < 4 &&
-        xavListAllP({ (ins) -> Bool in nth(1, ins) == "h.const" }, b[2]) != nil &&
+        (xavListAllP({ (ins) -> Bool in nth(1, ins) == "h.const" }, b[2])) != nil &&
         ({
             let tm = b[3]
             if nth(1, tm) == "ret" {
@@ -3621,14 +3622,14 @@ func xctBrFacts(_ c: XaiCfgMap, _ condX: Any?) -> ([Any], [Any]) {
             xctKo(nth(2, d)) == 0 &&
             (c["cdefs"].index(forKey: "t7:" + nm) != nil)) {
             return (["t0:" + c["cdefs"]["t7:" + nm]], nil)
-        } else if !(xctNn(nth(2, d)) != nil) {
+        } else if !((xctNn(nth(2, d))) != nil) {
             return (nil, nil)
         } else if (d.0 == "ult" || d.0 == "ule") {
             return (both(""), nil)
         } else if (d.0 == "uge" || d.0 == "ugt") {
             return (nil, both(""))
-        } else if !((xctKnownP(nth(2, d)) || xctHz(nth(2, d)) != nil) &&
-            !(xctS(nth(2, d)) != nil) &&
+        } else if !((xctKnownP(nth(2, d)) || (xctHz(nth(2, d))) != nil) &&
+            !((xctS(nth(2, d))) != nil) &&
             (xctRs(nth(2, d))) == nil) {
             return (nil, nil)
         } else if (d.0 == "lt" || d.0 == "le") {
@@ -3697,7 +3698,7 @@ func xctEvalTerm(_ c: XaiCfgMap, _ term: Any?) -> XaiCfgMap {
         let (c2, r) = xctDoCall(c, (op == "tailcall" ? "call" : "call.rt"), args, "tail")
         return xctAddRet(c2, r)
     } else if op == "trap" {
-        if xavListAnyP({ (v) -> Bool in (v != nil && xctS(v) != nil) }, xctOpnds(c, args.1)) != nil {
+        if (xavListAnyP({ (v) -> Bool in (v != nil && xctS(v) != nil) }, xctOpnds(c, args.1))) != nil {
             return xctViol(c, xctWhere(c) + ": secret payload passed to trap")
         } else {
             return c
@@ -3711,7 +3712,7 @@ func xctEvalTerm(_ c: XaiCfgMap, _ term: Any?) -> XaiCfgMap {
 
 /// True when fact key k ("x", "ub:x", "t0:x", optionally with an "@+k" offset) is about a value defs redefines.
 func xctFactRedefP(_ defs: XctAmap, _ k: String) -> Bool {
-    let k1 = ((xavStrStartsWithP(k, "ub:") != nil || xavStrStartsWithP(k, "t0:") != nil) ? sub(k, 3, Int64(k.count)) : k)
+    let k1 = (((xavStrStartsWithP(k, "ub:")) != nil || (xavStrStartsWithP(k, "t0:")) != nil) ? sub(k, 3, Int64(k.count)) : k)
     let atI = stringFind(k1, "@+", 0)
     return ((defs.index(forKey: k) != nil) ||
         (defs.index(forKey: k1) != nil) ||

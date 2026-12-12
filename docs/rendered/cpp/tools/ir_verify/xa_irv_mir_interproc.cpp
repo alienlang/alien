@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 223 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -567,6 +567,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] bool xav_amir_fn_same_unit_p(std::string lbl);
 [[nodiscard]] bool xav_a64_env_fn_p(auto lbl, XaiStrSet env);
 [[nodiscard]] bool xav_a64_names_9_10_p(auto xs);
+[[nodiscard]] bool xav_a64_reg_slot_ok_p(std::vector<AlVal> imap, int64_t i, int64_t n, int64_t save_idx, int64_t slot, int64_t reg, bool seen_reload, int64_t depth, std::vector<AlVal> bmap, XaiStrIntMap l2b);
 [[nodiscard]] int64_t xav_a64_any_mem_idx_reg(std::vector<AlVal> ins);
 [[nodiscard]] std::vector<AlVal> xav_a64_x9_succs(std::vector<AlVal> imap, std::vector<AlVal> bmap, int64_t b, int64_t nb, XaiStrIntMap l2b, std::vector<AlVal> addr, std::vector<AlVal> jt);
 [[nodiscard]] std::vector<AlVal> xav_a64_br_arms(std::vector<AlVal> imap, int64_t s, int64_t i0, std::vector<AlVal> jt);
@@ -4191,7 +4192,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
 /// `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
 /// which preserves `x0..x7` identically without consuming dead argument lanes.
-// local
 [[nodiscard]] bool xav_a64_arena_uw_bracket_p(std::vector<AlVal> imap, int64_t i, int64_t e) {
   return ((al_fx_add(i, int64_t{13}) <= e) &&
     al_equal(al_at(imap, i), sexp(al_sym("stp-pre"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{-2})) &&
@@ -4276,19 +4276,89 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Return the bitmask of `x1..x7` saved by an ISR prologue store `ins = imap[i]` whose private frame slot is only
+/// restored verbatim in pure epilogue tails (never read/aliased in the body, no `[x28 + 216]` MV count store).
+// local
+[[nodiscard]] int64_t xav_a64_arg_pro_skip(std::vector<AlVal> imap, int64_t i, std::vector<AlVal> ins, std::vector<AlVal> bmap, XaiStrIntMap l2b) {
+  const auto op = al_head(ins);
+  const auto n = al_len(imap);
+  if ((al_eq(op, al_sym("stur-x")) || al_eq(op, al_sym("str-x"))) &&
+    al_equal(xav_i2(ins), int64_t{29}) &&
+    al_truthy(fixnump(xav_i1(ins))) &&
+    al_truthy(fixnump(xav_i3(ins)))) {
+    const auto r = xav_i1(ins);
+    const auto sl = xav_i3(ins);
+    if ((r >= int64_t{1}) &&
+      (r <= int64_t{7}) &&
+      (sl >= int64_t{-4096}) &&
+      (sl <= int64_t{-8}) &&
+      xav_a64_reg_slot_ok_p(imap, int64_t{0}, n, i, sl, r, false, int64_t{0}, bmap, l2b)) {
+      return xav_bit(r);
+    } else {
+      return int64_t{0};
+    }
+  } else if (al_eq(op, al_sym("stp-off")) &&
+    al_equal(xav_i3(ins), int64_t{29}) &&
+    al_truthy(fixnump(xav_i1(ins))) &&
+    al_truthy(fixnump(xav_i2(ins))) &&
+    al_truthy(fixnump(xav_i4(ins))) &&
+    (!(al_equal(xav_i1(ins), xav_i2(ins))))) {
+    const auto r1 = xav_i1(ins);
+    const auto r2 = xav_i2(ins);
+    const auto sl = al_fx_mul(int64_t{8}, xav_i4(ins));
+    const auto m1 = [&]() -> AlVal {
+      if ((r1 >= int64_t{1}) &&
+        (r1 <= int64_t{7}) &&
+        (sl >= int64_t{-4096}) &&
+        (sl <= int64_t{-8}) &&
+        xav_a64_reg_slot_ok_p(imap, int64_t{0}, n, i, sl, r1, false, int64_t{0}, bmap, l2b)) {
+        return xav_bit(r1);
+      } else {
+        return int64_t{0};
+      }
+    }();
+    const auto m2 = [&]() -> AlVal {
+      if ((r2 >= int64_t{1}) &&
+        (r2 <= int64_t{7}) &&
+        (al_fx_add(sl, int64_t{8}) >= int64_t{-4096}) &&
+        (al_fx_add(sl, int64_t{8}) <= int64_t{-8}) &&
+        xav_a64_reg_slot_ok_p(
+          imap,
+          int64_t{0},
+          n,
+          i,
+          al_fx_add(sl, int64_t{8}),
+          r2,
+          false,
+          int64_t{0},
+          bmap,
+          l2b
+        )) {
+        return xav_bit(r2);
+      } else {
+        return int64_t{0};
+      }
+    }();
+    return (m1 | m2);
+  } else {
+    return int64_t{0};
+  }
+}
+
 /// Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
 /// writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
 /// tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
-/// `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
+/// `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`; pure ISR prologue saves of `x1..x7`
+/// in block 0 restored only in epilogue tails do not count as argument reads).
 // local
-[[nodiscard]] std::tuple<int64_t, int64_t, std::vector<AlVal>> xav_a64_arg_blk(std::vector<AlVal> imap, int64_t s, int64_t i, int64_t e, XaiStrIntMap l2b, int64_t use, int64_t def, std::vector<AlVal> cs) {
+[[nodiscard]] std::tuple<int64_t, int64_t, std::vector<AlVal>> xav_a64_arg_blk(std::vector<AlVal> imap, int64_t s, int64_t i, int64_t e, std::vector<AlVal> bmap, XaiStrIntMap l2b, bool entry_p, int64_t use, int64_t def, std::vector<AlVal> cs) {
   if (i >= e) {
     return std::make_tuple(use, def, cs);
   } else {
     const auto ins = al_at(imap, i);
     const auto op = al_head(ins);
     if (al_eq(op, al_sym("stp-pre")) && xav_a64_arena_uw_bracket_p(imap, i, e)) {
-      return xav_a64_arg_blk(imap, s, al_fx_add(i, int64_t{13}), e, l2b, use, def, cs);
+      return xav_a64_arg_blk(imap, s, al_fx_add(i, int64_t{13}), e, bmap, l2b, entry_p, use, def, cs);
     } else {
       const auto avail = (int64_t{255} & (def ^ int64_t{-1}));
       const auto tgt = [&]() -> AlVal {
@@ -4308,13 +4378,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto tg = al_if((al_truthy(rt) && al_equal(tgt, "rt_tail_guard")), [&]() { return xav_a64_blk_reg_src(imap, al_fx_sub(i, int64_t{1}), int64_t{10}, int64_t{256}, true); }, [&]() { return nullptr; });
       const auto tgu = (al_is_str(tg) && (!(al_string_eq_at(tg, int64_t{0}, "rt_"))));
       const auto xu = al_if(al_truthy(tgu), [&]() { return int64_t{0}; }, [&]() { return xav_a64_arg_xfer_use(imap, s, i, ins, op, tgt, al_truthy(rt)); });
-      const auto u1 = (use | (((xav_a64_arg_read_mask(ins) & int64_t{255}) | xu) & avail));
+      const auto pskip = al_if(entry_p, [&]() { return xav_a64_arg_pro_skip(imap, i, ins, bmap, l2b); }, [&]() { return int64_t{0}; });
+      const auto rm = ((xav_a64_arg_read_mask(ins) & int64_t{255}) & (pskip ^ int64_t{-1}));
+      const auto u1 = (use | ((rm | xu) & avail));
       return xav_a64_arg_blk(
         imap,
         s,
         al_fx_add(i, int64_t{1}),
         e,
+        bmap,
         l2b,
+        entry_p,
         u1,
         al_if((al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))), [&]() { return (def | int64_t{255}); }, [&]() { return (def | (xav_a64_gpr_write_mask(ins) & int64_t{255})); }),
         [&]() -> AlVal {
@@ -4339,13 +4413,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return acc;
   } else {
     const auto imap = al_nth(int64_t{0}, cfg);
-    const auto br = al_at(al_nth(int64_t{1}, cfg), b);
+    const auto bmap = al_nth(int64_t{1}, cfg);
+    const auto br = al_at(bmap, b);
     const auto [u, d, cs] = xav_a64_arg_blk(
       imap,
       al_head(br),
       al_head(br),
       al_tail(br),
+      bmap,
       al_nth(int64_t{3}, cfg),
+      (b == int64_t{0}),
       int64_t{0},
       int64_t{0},
       {}
@@ -4358,7 +4435,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         d,
         xav_a64_x9_succs(
           imap,
-          al_nth(int64_t{1}, cfg),
+          bmap,
           b,
           al_nth(int64_t{2}, cfg),
           al_nth(int64_t{3}, cfg),
@@ -5132,12 +5209,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg).
+/// True when `ins` is a load from x29-relative `slot` exclusively into `reg` (and not aliasing `reg` with another reg).
 // local
-[[nodiscard]] bool xav_a64_x9_slot_reload_p(std::vector<AlVal> ins, int64_t slot) {
+[[nodiscard]] bool xav_a64_reg_slot_reload_p(std::vector<AlVal> ins, int64_t slot, int64_t reg) {
   const auto op = al_head(ins);
   if ((al_eq(op, al_sym("ldur-x")) || al_eq(op, al_sym("ldr-x"))) &&
-    al_equal(xav_i1(ins), int64_t{9}) &&
+    al_equal(xav_i1(ins), reg) &&
     al_equal(xav_i2(ins), int64_t{29}) &&
     al_equal(xav_i3(ins), slot)) {
     return true;
@@ -5145,8 +5222,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(xav_i3(ins), int64_t{29}) &&
     al_truthy(fixnump(xav_i4(ins))) &&
     (!(al_equal(xav_i1(ins), xav_i2(ins))))) {
-    return ((al_equal(xav_i1(ins), int64_t{9}) && (al_fx_mul(int64_t{8}, xav_i4(ins)) == slot)) ||
-      (al_equal(xav_i2(ins), int64_t{9}) &&
+    return ((al_equal(xav_i1(ins), reg) && (al_fx_mul(int64_t{8}, xav_i4(ins)) == slot)) ||
+      (al_equal(xav_i2(ins), reg) &&
         (al_fx_add(al_fx_mul(int64_t{8}, xav_i4(ins)), int64_t{8}) == slot)));
   } else {
     return false;
@@ -5168,20 +5245,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
-/// via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
-/// `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
-/// Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
+/// via epilogue reloads into `reg`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+/// `sp` (`depth` tracks push depth and must return to 0), sees at least one such epilogue reload (`seen-reload`), and
+/// for `reg != 9` (ISR callee-saves of `x1..x7`) never stores a multi-value count `[x28 + 216]`.
 // local
-[[nodiscard]] bool xav_a64_x9_slot_ok_p(std::vector<AlVal> imap, int64_t i, int64_t n, int64_t save_idx, int64_t slot, bool seen_reload, int64_t depth, std::vector<AlVal> bmap, XaiStrIntMap l2b) {
+[[nodiscard]] bool xav_a64_reg_slot_ok_p(std::vector<AlVal> imap, int64_t i, int64_t n, int64_t save_idx, int64_t slot, int64_t reg, bool seen_reload, int64_t depth, std::vector<AlVal> bmap, XaiStrIntMap l2b) {
   if (i >= n) {
     return (seen_reload && (depth == int64_t{0}));
   } else if (i == save_idx) {
-    return xav_a64_x9_slot_ok_p(
+    return xav_a64_reg_slot_ok_p(
       imap,
       al_fx_add(i, int64_t{1}),
       n,
       save_idx,
       slot,
+      reg,
       seen_reload,
       depth,
       bmap,
@@ -5191,28 +5269,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ins = al_at(imap, i);
     const auto op = al_head(ins);
     const auto rng = xav_a64_x29_slot_range(ins);
-    if (!al_is_null(rng)) {
+    if ((!(reg == int64_t{9})) &&
+      (al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("stur-x"))) &&
+      al_equal(xav_i2(ins), int64_t{28}) &&
+      al_equal(xav_i3(ins), int64_t{216})) {
+      return false;
+    } else if (!al_is_null(rng)) {
       if ((al_head(rng) < al_fx_add(slot, int64_t{8})) && (al_tail(rng) > slot)) {
-        return (xav_a64_x9_slot_reload_p(ins, slot) &&
+        return (xav_a64_reg_slot_reload_p(ins, slot, reg) &&
           xav_a64_x9_epi_tail_p(imap, al_fx_add(i, int64_t{1}), n, bmap, l2b, int64_t{4}) &&
-          xav_a64_x9_slot_ok_p(
+          xav_a64_reg_slot_ok_p(
             imap,
             al_fx_add(i, int64_t{1}),
             n,
             save_idx,
             slot,
+            reg,
             true,
             depth,
             bmap,
             l2b
           ));
       } else {
-        return xav_a64_x9_slot_ok_p(
+        return xav_a64_reg_slot_ok_p(
           imap,
           al_fx_add(i, int64_t{1}),
           n,
           save_idx,
           slot,
+          reg,
           seen_reload,
           depth,
           bmap,
@@ -5220,12 +5305,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     } else if (al_eq(op, al_sym("lbl"))) {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         depth,
         bmap,
@@ -5237,12 +5323,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ((al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12")) || al_eq(op, al_sym("sub-ext"))) &&
           al_equal(xav_i1(ins), int64_t{31}) &&
           al_equal(xav_i2(ins), int64_t{31})))) {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         depth,
         bmap,
@@ -5253,12 +5340,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_fx_add(i, int64_t{2}) < n) &&
       al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2})) &&
       al_equal(al_at(imap, al_fx_add(i, int64_t{2})), sexp(al_sym("ret")))) {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         depth,
         bmap,
@@ -5270,12 +5358,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(al_at(imap, al_fx_sub(i, int64_t{1})), sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29})) &&
       (al_fx_add(i, int64_t{1}) < n) &&
       al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(al_sym("ret")))) {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         depth,
         bmap,
@@ -5289,12 +5378,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!(al_equal(xav_i2(ins), int64_t{29}))) &&
       (!(al_equal(xav_i1(ins), int64_t{31}))) &&
       (!(al_equal(xav_i2(ins), int64_t{31})))) {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         al_fx_add(depth, int64_t{1}),
         bmap,
@@ -5309,12 +5399,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!(al_equal(xav_i2(ins), int64_t{29}))) &&
       (!(al_equal(xav_i1(ins), int64_t{31}))) &&
       (!(al_equal(xav_i2(ins), int64_t{31})))) {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         al_fx_sub(depth, int64_t{1}),
         bmap,
@@ -5332,12 +5423,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (!((xav_a64_gpr_write_mask(ins) & xav_bit(int64_t{29})) == int64_t{0}))) {
         return false;
       } else {
-        return xav_a64_x9_slot_ok_p(
+        return xav_a64_reg_slot_ok_p(
           imap,
           al_fx_add(i, int64_t{1}),
           n,
           save_idx,
           slot,
+          reg,
           seen_reload,
           depth,
           bmap,
@@ -5357,12 +5449,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(xav_i1(ins), int64_t{31}))) {
       return false;
     } else {
-      return xav_a64_x9_slot_ok_p(
+      return xav_a64_reg_slot_ok_p(
         imap,
         al_fx_add(i, int64_t{1}),
         n,
         save_idx,
         slot,
+        reg,
         seen_reload,
         depth,
         bmap,
@@ -5404,12 +5497,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (entry_p &&
       (sl >= int64_t{-4096}) &&
       (sl <= int64_t{-8}) &&
-      xav_a64_x9_slot_ok_p(
+      xav_a64_reg_slot_ok_p(
         imap,
         int64_t{0},
         al_len(imap),
         i,
         sl,
+        int64_t{9},
         false,
         int64_t{0},
         bmap,

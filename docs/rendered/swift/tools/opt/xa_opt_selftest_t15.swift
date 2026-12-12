@@ -39,7 +39,7 @@ private func xaoStT15Chk(_ name: String, _ src: String, _ present: [String], _ a
 private func xaoStT15AllInP(_ txt: String, _ needles: [String]) -> Bool {
     if needles == nil {
         return true
-    } else if xaoStrContainsP(txt, needles.0) != nil {
+    } else if (xaoStrContainsP(txt, needles.0)) != nil {
         return xaoStT15AllInP(txt, needles.1)
     } else {
         return nil
@@ -50,7 +50,7 @@ private func xaoStT15AllInP(_ txt: String, _ needles: [String]) -> Bool {
 private func xaoStT15NoneInP(_ txt: String, _ needles: [String]) -> Bool {
     if needles == nil {
         return true
-    } else if xaoStrContainsP(txt, needles.0) != nil {
+    } else if (xaoStrContainsP(txt, needles.0)) != nil {
         return nil
     } else {
         return xaoStT15NoneInP(txt, needles.1)
@@ -103,18 +103,18 @@ private func xaoStT15TraitsOk(_ laws: Any?) -> Bool {
         ),
         xaoStReport(
             "t15-shared-pimpl-rule",
-            (xaoOptParamImplFormP(["impl", ["a"], ["seq", ["list", "a"]], ["def", "f", [["x", "i64"]], "->", "i64", "x"]]) != nil &&
-                xaoOptImplFormP(
+            ((xaoOptParamImplFormP(["impl", ["a"], ["seq", ["list", "a"]], ["def", "f", [["x", "i64"]], "->", "i64", "x"]])) != nil &&
+                (xaoOptImplFormP(
                     [
                         "impl",
                         ["seq", "str"],
                         [":type", "elem", "i64"],
                         ["def", "f", [["x", "i64"]], "->", "i64", "x"]
                     ]
-                ) != nil &&
-                xaoOptImplFormP(["impl", ["tr", "i64"], ["def-", "f", [["x", "i64"]], "->", "i64", "x"]]) != nil &&
-                xaoOptImplFormP(["impl", ["tr", "i64"], ["defun-local", "f", [["x", "i64"]], "->", "i64", "x"]]) != nil &&
-                xaoOptImplFormP(["impl", ["convert", "i64", "str"]]) != nil &&
+                )) != nil &&
+                (xaoOptImplFormP(["impl", ["tr", "i64"], ["def-", "f", [["x", "i64"]], "->", "i64", "x"]])) != nil &&
+                (xaoOptImplFormP(["impl", ["tr", "i64"], ["defun-local", "f", [["x", "i64"]], "->", "i64", "x"]])) != nil &&
+                (xaoOptImplFormP(["impl", ["convert", "i64", "str"]])) != nil &&
                 (xaoOptImplFormP(["impl", ["a"], ["seq", ["list", "a"]], ["def", "f", [["x", "i64"]], "->", "i64", "x"]])) == nil &&
                 (xaoOptParamImplFormP(["impl", ["tr", "i64"], ["def-", "f", [["x", "i64"]], "->", "i64", "x"]])) == nil &&
                 (xaoOptParamImplFormP(
@@ -129,8 +129,8 @@ private func xaoStT15TraitsOk(_ laws: Any?) -> Bool {
         ),
         xaoStReport(
             "t15-header-where-grammar",
-            (xaoFnHdrValidP(["f", "a", "b", ":where", ["convert", "a", "b"]]) != nil &&
-                xaoFnHdrValidP(["f", "c", ":where", ["seq", "c"], ["=", ["elem", "c"], "i64"]]) != nil &&
+            ((xaoFnHdrValidP(["f", "a", "b", ":where", ["convert", "a", "b"]])) != nil &&
+                (xaoFnHdrValidP(["f", "c", ":where", ["seq", "c"], ["=", ["elem", "c"], "i64"]])) != nil &&
                 xaoFnHdrTparams(["f", "a", "b", ":where", ["convert", "a", "b"]]) == ["a", "b"] &&
                 (xaoFnHdrValidP(["f", "a", ":where"])) == nil &&
                 (xaoFnHdrValidP(["f", ":where", ["seq", "c"]])) == nil &&
@@ -241,16 +241,16 @@ private func xaoStT15RecGrammar() -> Bool {
     let rs = [:].merging(["r": true]) { _, new in new }
     return xaoStReport(
         "t15-record-type-grammar",
-        (xaoTypeExprPWith(
+        ((xaoTypeExprPWith(
                 ["record", [":host", "str"], [":port", "i64"], [":timeout", ":opt", "i64"]],
                 nil,
                 true
-            ) != nil &&
-            xaoTypeExprPWith(["record"], nil, true) != nil &&
-            xaoTypeExprPWith(["record", "&open"], nil, true) != nil &&
-            xaoTypeExprPWith(["record", [":host", "str"], "&open", "r"], rs, true) != nil &&
-            xaoTypeExprPWith(["!record", [":n", "i64"]], nil, true) != nil &&
-            xaoTypeExprPWith(["record", [":inner", ["record", [":z", ["?", "bool"]]]]], nil, true) != nil &&
+            )) != nil &&
+            (xaoTypeExprPWith(["record"], nil, true)) != nil &&
+            (xaoTypeExprPWith(["record", "&open"], nil, true)) != nil &&
+            (xaoTypeExprPWith(["record", [":host", "str"], "&open", "r"], rs, true)) != nil &&
+            (xaoTypeExprPWith(["!record", [":n", "i64"]], nil, true)) != nil &&
+            (xaoTypeExprPWith(["record", [":inner", ["record", [":z", ["?", "bool"]]]]], nil, true)) != nil &&
             (xaoTypeExprPWith(["record", [":host", "str"], "&open", "r"], nil, true)) == nil &&
             (xaoTypeExprPWith(["record", [":a", "i64"], [":a", "str"]], nil, true)) == nil &&
             (xaoTypeExprPWith(["record", [":a", "i64"], [":a", "str"]], nil, true)) == nil &&
@@ -264,9 +264,9 @@ private func xaoStT15RecGrammar() -> Bool {
             (xaoTypeExprPWith("record", nil, true)) == nil &&
             (xaoTypeExprPWith(" rec:c", nil, true)) == nil &&
             (xaoTypeExprPWith(xaoStT15Nest(17), nil, true)) == nil &&
-            xaoTypeExprPWith(xaoStT15Nest(16), nil, true) != nil &&
+            (xaoTypeExprPWith(xaoStT15Nest(16), nil, true)) != nil &&
             xaoReservedTypeAliasNameP("record") != nil &&
-            xaoReservedTypeAliasNameP(" rec:c") != nil),
+            (xaoReservedTypeAliasNameP(" rec:c")) != nil),
         "fields, optional keys, rows, uniqueness, nesting cap and reserved names"
     )
 }
@@ -473,7 +473,7 @@ private func xaoStT15LitgetModes(_ laws: Any?) -> Bool {
         xaoStReport(
             "t15-litget-flag-reserved",
             (((xaoParseLawForms([["law", xaoT15LitgetFlag(), ["x"], ["fx+", "x", 0], "x"]])).0) == nil &&
-                xaoT15LitgetOnP(nil, [:].merging([xaoT15LitgetFlag(): true]) { _, new in new }) != nil &&
+                (xaoT15LitgetOnP(nil, [:].merging([xaoT15LitgetFlag(): true]) { _, new in new })) != nil &&
                 (xaoT15LitgetOnP(true, [:].merging([xaoT15LitgetFlag(): true]) { _, new in new })) == nil &&
                 (xaoT15LitgetOnP(nil, [:])) == nil),
             "the enabling sentinel cannot be forged by a custom law and is ignored under the Lean mode"
@@ -488,20 +488,20 @@ private func xaoStT15LitgetVerifier() -> Bool {
     let iv = [:].merging(["x": "fix"]) { _, new in new }
     return xaoStReport(
         "t15-litget-verifier",
-        (xaoLitgetVerify(
+        ((xaoLitgetVerify(
                 ["get", ["map", ["quote", ":a"], 1, ["quote", ":b"], 2], ["quote", ":b"]],
                 2,
                 [:],
                 [:],
                 nil
-            ) != nil &&
-            xaoLitgetVerify(
+            )) != nil &&
+            (xaoLitgetVerify(
                 ["f", ["get", ["map", ["quote", ":a"], "x"], ["quote", ":a"]]],
                 ["f", "x"],
                 sh,
                 iv,
                 nil
-            ) != nil &&
+            )) != nil &&
             (xaoLitgetVerify(
                 ["get", ["map", ["quote", ":a"], 1, ["quote", ":b"], 2], ["quote", ":b"]],
                 1,

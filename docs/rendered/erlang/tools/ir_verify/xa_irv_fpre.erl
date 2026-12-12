@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 132 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_fp_decode_one/4, xav_fpre_verify_image_form/4, xav_fpre_verify_image_files/4, xav_fpre_decoder_unit_tests/0]).
 
@@ -1061,6 +1061,28 @@ xav_fp_vex_m1_imm8_p(Op) ->
         (Op =:= 197) orelse
         (Op =:= 198)).
 
+%% True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+%% `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+%% vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+% local
+% -spec xav_fp_avx2_int_op_p(integer(), integer()) -> boolean().
+xav_fp_avx2_int_op_p(MapSel, Op) ->
+    (((MapSel =:= 2) andalso (Op =:= 89)) orelse
+        ((MapSel =:= 3) andalso ((Op =:= 56) orelse (Op =:= 57))) orelse
+        ((MapSel =:= 1) andalso
+            ((Op =:= 251) orelse
+                (Op =:= 219) orelse
+                (Op =:= 244) orelse
+                (Op =:= 108) orelse
+                (Op =:= 115) orelse
+                (Op =:= 112) orelse
+                (Op =:= 212) orelse
+                (Op =:= 239) orelse
+                (Op =:= 235) orelse
+                (Op =:= 116) orelse
+                (Op =:= 111) orelse
+                (Op =:= 127)))).
+
 %% Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 % local
 % -spec xav_fp_dec_vex(string(), integer(), integer(), integer(), integer()) -> list().
@@ -1087,6 +1109,10 @@ xav_fp_dec_vex(S, P0, P, End, Pc) ->
                 true -> 1;
                 false -> 0
             end,
+            VexL = (not ((al_at(S, al_wrap((P + case al_truthy(Vex3) of
+    true -> 2;
+    false -> 1
+end))) band 4) =:= 0)),
             Op = al_at(S, al_wrap((P + Hdr))),
             PMrm = al_wrap((P + al_wrap((Hdr + 1)))),
             case ((MapSel < 1) orelse (MapSel > 3)) of
@@ -1106,9 +1132,15 @@ xav_fp_dec_vex(S, P0, P, End, Pc) ->
                     end,
                     Fpx = case ((MapSel =:= 2) andalso al_truthy(xav_fp_fma3_op_p(Op))) of
                         true -> fma;
-                        false -> case (((MapSel =:= 2) andalso (Op =:= 19)) orelse ((MapSel =:= 3) andalso (Op =:= 29))) of
-                            true -> f16c;
-                            false -> nil
+                        false -> case (al_truthy(VexL) andalso al_truthy(xav_fp_avx2_int_op_p(MapSel, Op))) of
+                            true -> fma;
+                            false -> case (al_truthy(Vex3) andalso (MapSel =:= 1) andalso ((Op =:= 110) orelse (Op =:= 126))) of
+                                true -> fma;
+                                false -> case (((MapSel =:= 2) andalso (Op =:= 19)) orelse ((MapSel =:= 3) andalso (Op =:= 29))) of
+                                    true -> f16c;
+                                    false -> nil
+                                end
+                            end
                         end
                     end,
                     WrP = ((MapSel =:= 1) andalso
@@ -4516,6 +4548,48 @@ xav_fpre_decoder_unit_tests() ->
         ["gsload", "xa_init_program", stub, CGsl, "forbidden RIP-relative access to guard flag"],
         ["fscmp", "xa_init_program", stub, CFsc, "forbidden RIP-relative access to guard flag"],
         ["fma-stub", "xa_init_program", stub, FmaRet, "contains forbidden FMA/F16C instruction"],
+        [
+            "avx2-vpaddq-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([197, 245, 212, 194, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpxor-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 117, 239, 194, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vmovdqu-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 126, 111, 193, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpsubq-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 117, 251, 194, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx-vmovq-unguarded",
+            "xfn_u",
+            user,
+            xav_fp_u_bytes([196, 225, 249, 110, 192, 195], nil),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpaddq-guarded",
+            "xfn_u",
+            user,
+            (xav_fp_u_bytes([76, 139, 29], nil) ++ xav_fp_u_rel32(al_wrap((St + 7)), GFma) ++ xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195], nil)),
+            "GUARDED"
+        ],
         ["highbyte", "rt_unit", rt, CHb1, "UNGUARDED"],
         ["highbyte2", "rt_unit", rt, CHb2, "UNGUARDED"]
     ],

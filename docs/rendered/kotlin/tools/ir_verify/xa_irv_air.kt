@@ -182,7 +182,7 @@ fun xavAirTypeStr(ty: Any?): String {
             xavListLen(ty) == 3L &&
             (xavAirId(ty.first) == "v" || xavAirId(ty.first) == "vec") &&
             xavAirTyInP(xavAirId(nth(1L, ty)), "scalar") &&
-            fixnump(nth(2L, ty)) != null &&
+            (fixnump(nth(2L, ty))) != null &&
             nth(2L, ty) > 0L) -> {
             return "vec:" + xavAirId(nth(1L, ty)) + ":" + (nth(2L, ty)).toString()
         }
@@ -888,7 +888,7 @@ fun xavAirDomPass(rblks: XaiIntList, reach: XaiIntSet, predsM: XaiIntListMap, do
             val inter = xavAirInterPreds(predsM.getOrDefault(b, null), reach, domM, null)
             val nd = ((if (inter == null) emptyMap() else inter) + (b to true))
             val od = domM[b]
-            if (xavSetEqP(od, nd) != null) {
+            if ((xavSetEqP(od, nd)) != null) {
                 return xavAirDomPass(rblks.second, reach, predsM, domM, changed)
             } else {
                 return xavAirDomPass(rblks.second, reach, predsM, (domM + (b to nd)), true)
@@ -1267,9 +1267,9 @@ fun xavAirP1StMerge(s1: XaiP1State, s2: XaiP1State): XaiP1State {
 
 // Check exact equality of two Rule P1 3-set abstract states to detect fixed-point convergence.
 fun xavAirP1StEqP(s1: XaiP1State, s2: XaiP1State): Boolean {
-    return (xavSetEqP(nth(0L, s1), nth(0L, s2)) != null &&
-        xavSetEqP(nth(1L, s1), nth(1L, s2)) != null &&
-        xavSetEqP(nth(2L, s1), nth(2L, s2)) != null)
+    return ((xavSetEqP(nth(0L, s1), nth(0L, s2))) != null &&
+        (xavSetEqP(nth(1L, s1), nth(1L, s2))) != null &&
+        (xavSetEqP(nth(2L, s1), nth(2L, s2))) != null)
 }
 
 // Insert any `ptr`-typed block parameters into the active live-heap-pointer set at block entry.
@@ -2288,7 +2288,7 @@ fun xavAirVarOpndP(x: Any?): Boolean {
 
 // Recognize canonical lane-typed vectors, excluding malformed vector type forms.
 private fun xavAirVecTyP(ty: Any?): Boolean {
-    return (stringp(ty) && xavStrStartsWithP(ty, "vec:") != null)
+    return (stringp(ty) && (xavStrStartsWithP(ty, "vec:")) != null)
 }
 
 // Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
@@ -2788,12 +2788,12 @@ fun xavAirMemValueErr(dsts: XaiStrPairList, op: String, mty: String, rem: Any?, 
             }
         }
         (op == "l.store" || op == "l.store.vol" || op == "l.store.rel" || op == "l.store.sc") -> {
-            return (xavAirNoDstErr(dsts, op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 2L), mty, valTy, op + " stored value") != null)
+            return ((xavAirNoDstErr(dsts, op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 2L), mty, valTy, op + " stored value")) != null)
         }
         op == "l.storex" -> {
-            return (xavAirNoDstErr(dsts, op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, xavListLen(rem) - 1L), mty, valTy, "l.storex stored value") != null)
+            return ((xavAirNoDstErr(dsts, op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, xavListLen(rem) - 1L), mty, valTy, "l.storex stored value")) != null)
         }
         op == "l.store.wb" -> {
             when {
@@ -2812,9 +2812,9 @@ fun xavAirMemValueErr(dsts: XaiStrPairList, op: String, mty: String, rem: Any?, 
             }
         }
         op == "v.store" -> {
-            return (xavAirNoDstErr(dsts, op) != null ||
-                if (xavAirVecTyP(mty)) null else "v.store (type T) must be a vector type" != null ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 2L), "vec", valTy, "v.store value") != null)
+            return ((xavAirNoDstErr(dsts, op)) != null ||
+                (if (xavAirVecTyP(mty)) null else "v.store (type T) must be a vector type") != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 2L), "vec", valTy, "v.store value")) != null)
         }
         op == "l.cas" -> {
             when {
@@ -2828,8 +2828,8 @@ fun xavAirMemValueErr(dsts: XaiStrPairList, op: String, mty: String, rem: Any?, 
                     return "l.cas success destination must be b1 or a raw integer"
                 }
                 else -> {
-                    return (xavAirOpndInErr(xavAirNthOpnd(rem, 2L), mty, valTy, "l.cas expected value") != null ||
-                        xavAirOpndInErr(xavAirNthOpnd(rem, 3L), mty, valTy, "l.cas new value") != null)
+                    return ((xavAirOpndInErr(xavAirNthOpnd(rem, 2L), mty, valTy, "l.cas expected value")) != null ||
+                        (xavAirOpndInErr(xavAirNthOpnd(rem, 3L), mty, valTy, "l.cas new value")) != null)
                 }
             }
         }
@@ -2860,14 +2860,14 @@ fun xavAirMemTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiS
             return op + " has an invalid (type " + mty + ")"
         }
         else -> {
-            return (xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "mem-base", valTy, op + " memory base") != null ||
-                xavAirOpndInErr(
+            return ((xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "mem-base", valTy, op + " memory base")) != null ||
+                (xavAirOpndInErr(
                     xavAirNthOpnd(rem, 1L),
                     "i64",
                     valTy,
                     op + (if (op == "l.loadx" || op == "l.storex") " index" else " offset")
-                ) != null ||
-                xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy) != null)
+                )) != null ||
+                (xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)) != null)
         }
     }
 }
@@ -2959,7 +2959,7 @@ fun xavAirTcTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiSt
         row == null -> {
             return "Unknown or invalid TC slot in " + op
         }
-        (!(nth(3L, row) != null) &&
+        (!((nth(3L, row)) != null) &&
             !(loadP != null &&
                 sname == "sandbox" &&
                 nrem == 1L &&
@@ -2979,7 +2979,7 @@ fun xavAirTcTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiSt
                 d0 == "ptr" -> {
                     return "l.tc.load cannot define a ptr destination (a raw ptr never crosses the TC block)"
                 }
-                (nth(1L, row) != null && !(d0 == "val")) -> {
+                ((nth(1L, row)) != null && !(d0 == "val")) -> {
                     return "GC-scanned TC slot " + sname + " requires a val destination"
                 }
                 nrem == 1L -> {
@@ -3000,8 +3000,8 @@ fun xavAirTcTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiSt
             return xavAirTcStoreValErr(nth(1L, rem), mty, nth(1L, row), sname, valTy)
         }
         nrem == 3L -> {
-            return (xavAirTcIdxErr(nth(1L, rem), op, sname, nth(2L, row), valTy) != null ||
-                xavAirTcStoreValErr(nth(2L, rem), mty, nth(1L, row), sname, valTy) != null)
+            return ((xavAirTcIdxErr(nth(1L, rem), op, sname, nth(2L, row), valTy)) != null ||
+                (xavAirTcStoreValErr(nth(2L, rem), mty, nth(1L, row), sname, valTy)) != null)
         }
         else -> {
             return "Malformed l.tc.store operands"
@@ -3070,8 +3070,8 @@ fun xavAirLMiscTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: Xa
             val rem = if (xavAirSymOpndP(a0)) args.second else args
             val t0 = xavAirOpndTy(xavAirNthOpnd(rem, 0L), valTy)
             val t1 = xavAirOpndTy(xavAirNthOpnd(rem, 1L), valTy)
-            return (xavAirDst1Err(dsts, "b1", op) != null ||
-                if (xavAirTyInP(t0, "float") && t0 == t1) null else "l.fcmp expects matching float operands" != null)
+            return ((xavAirDst1Err(dsts, "b1", op)) != null ||
+                (if (xavAirTyInP(t0, "float") && t0 == t1) null else "l.fcmp expects matching float operands") != null)
         }
         (op == "l.fadd" ||
             op == "l.fsub" ||
@@ -3080,44 +3080,50 @@ fun xavAirLMiscTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: Xa
             op == "l.fsqrt" ||
             op == "l.fma" ||
             op == "l.fmsub") -> {
-            return (xavAirDst1Err(dsts, "float", op) != null || xavAirOpndsInErr(args, d0, valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "float", op)) != null ||
+                (xavAirOpndsInErr(args, d0, valTy, op, 0L)) != null)
         }
         (op == "l.fmin" || op == "l.fmax") -> {
-            return (xavAirDst1Err(dsts, "f64", op) != null || xavAirOpndsInErr(args, "f64", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "f64", op)) != null ||
+                (xavAirOpndsInErr(args, "f64", valTy, op, 0L)) != null)
         }
         op == "l.cvt.i64.f64" -> {
-            return (xavAirDst1Err(dsts, "i64", op) != null || xavAirOpndsInErr(args, "f64", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "i64", op)) != null ||
+                (xavAirOpndsInErr(args, "f64", valTy, op, 0L)) != null)
         }
         op == "l.cvt.f64.i64" -> {
-            return (xavAirDst1Err(dsts, "f64", op) != null || xavAirOpndsInErr(args, "i64", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "f64", op)) != null ||
+                (xavAirOpndsInErr(args, "i64", valTy, op, 0L)) != null)
         }
         op == "l.cvt.f32.f64" -> {
-            return (xavAirDst1Err(dsts, "f32", op) != null || xavAirOpndsInErr(args, "f64", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "f32", op)) != null ||
+                (xavAirOpndsInErr(args, "f64", valTy, op, 0L)) != null)
         }
         op == "l.cvt.f64.f32" -> {
-            return (xavAirDst1Err(dsts, "f64", op) != null || xavAirOpndsInErr(args, "f32", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "f64", op)) != null ||
+                (xavAirOpndsInErr(args, "f32", valTy, op, 0L)) != null)
         }
         op == "l.val.bits" -> {
-            return (xavAirDst1Err(dsts, "i64", op) != null ||
-                xavAirOpndInErr(a0, "val", valTy, "l.val.bits operand") != null)
+            return ((xavAirDst1Err(dsts, "i64", op)) != null ||
+                (xavAirOpndInErr(a0, "val", valTy, "l.val.bits operand")) != null)
         }
         op == "l.fix.word" -> {
-            return (xavAirDst1Err(dsts, "val", op) != null ||
-                xavAirOpndInErr(a0, "i64", valTy, "l.fix.word operand") != null)
+            return ((xavAirDst1Err(dsts, "val", op)) != null ||
+                (xavAirOpndInErr(a0, "i64", valTy, "l.fix.word operand")) != null)
         }
         op == "l.addr" -> {
-            return (xavAirDst1Err(dsts, "ptr", op) != null ||
-                xavAirOpndInErr(a0, "val", valTy, "l.addr operand") != null)
+            return ((xavAirDst1Err(dsts, "ptr", op)) != null ||
+                (xavAirOpndInErr(a0, "val", valTy, "l.addr operand")) != null)
         }
         op == "l.i64.to.ptr" -> {
-            return (xavAirDst1Err(dsts, "ptr", op) != null ||
-                xavAirOpndInErr(a0, "i64", valTy, "l.i64.to.ptr operand") != null)
+            return ((xavAirDst1Err(dsts, "ptr", op)) != null ||
+                (xavAirOpndInErr(a0, "i64", valTy, "l.i64.to.ptr operand")) != null)
         }
         (op == "l.alloc" || op == "l.alloc.fill") -> {
-            return (xavAirDst1Err(dsts, "ptr", op) != null ||
-                xavAirOpndInErr(a0, "i64", valTy, op + " size") != null ||
-                xavAirOpndInErr(a1, "i64", valTy, op + " header") != null ||
-                run {
+            return ((xavAirDst1Err(dsts, "ptr", op)) != null ||
+                (xavAirOpndInErr(a0, "i64", valTy, op + " size")) != null ||
+                (xavAirOpndInErr(a1, "i64", valTy, op + " header")) != null ||
+                (run {
                     if (op == "l.alloc.fill" &&
                         !(xavAirTyInP(xavAirOpndTy(a2, valTy), "scalar") ||
                             xavAirOpndTy(a2, valTy) == "val" ||
@@ -3126,12 +3132,12 @@ fun xavAirLMiscTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: Xa
                     } else {
                         null
                     }
-                } != null)
+                }) != null)
         }
         op == "l.tag" -> {
-            return (xavAirDst1Err(dsts, "val", op) != null ||
-                xavAirOpndInErr(a0, "ptr", valTy, "l.tag operand") != null ||
-                if (xavAirIntImmP(a1) && nth(1L, a1) >= 1L && nth(1L, a1) <= 6L) null else "l.tag tag must be an (i N) in 1..6" != null)
+            return ((xavAirDst1Err(dsts, "val", op)) != null ||
+                (xavAirOpndInErr(a0, "ptr", valTy, "l.tag operand")) != null ||
+                (if (xavAirIntImmP(a1) && nth(1L, a1) >= 1L && nth(1L, a1) <= 6L) null else "l.tag tag must be an (i N) in 1..6") != null)
         }
         op == "l.clo.self" -> {
             return xavAirDst1Err(dsts, "val", op)
@@ -3140,25 +3146,25 @@ fun xavAirLMiscTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: Xa
             return xavAirDst1Err(dsts, "i64", op)
         }
         op == "l.cpu.has" -> {
-            return (xavAirDst1Err(dsts, "b1-or-raw-int", op) != null ||
-                if (xavAirSymOpndP(a0)) null else "l.cpu.has expects a (sym FEATURE)" != null)
+            return ((xavAirDst1Err(dsts, "b1-or-raw-int", op)) != null ||
+                (if (xavAirSymOpndP(a0)) null else "l.cpu.has expects a (sym FEATURE)") != null)
         }
         op == "l.sys" -> {
-            return (xavAirDst1Err(dsts, "i64", op) != null ||
-                if (xavAirSymOpndP(a0)) null else "l.sys operand 0 must be a (sym SYSCALL)" != null ||
-                xavAirOpndsInErr(args.second, "i64-or-ptr", valTy, op, 1L) != null)
+            return ((xavAirDst1Err(dsts, "i64", op)) != null ||
+                (if (xavAirSymOpndP(a0)) null else "l.sys operand 0 must be a (sym SYSCALL)") != null ||
+                (xavAirOpndsInErr(args.second, "i64-or-ptr", valTy, op, 1L)) != null)
         }
         op == "l.memcpy" -> {
-            return (xavAirNoDstErr(dsts, op) != null ||
-                xavAirOpndInErr(a0, "ptr", valTy, "l.memcpy destination") != null ||
-                xavAirOpndInErr(a1, "ptr", valTy, "l.memcpy source") != null ||
-                xavAirOpndInErr(a2, "i64", valTy, "l.memcpy size") != null)
+            return ((xavAirNoDstErr(dsts, op)) != null ||
+                (xavAirOpndInErr(a0, "ptr", valTy, "l.memcpy destination")) != null ||
+                (xavAirOpndInErr(a1, "ptr", valTy, "l.memcpy source")) != null ||
+                (xavAirOpndInErr(a2, "i64", valTy, "l.memcpy size")) != null)
         }
         op == "l.memset" -> {
-            return (xavAirNoDstErr(dsts, op) != null ||
-                xavAirOpndInErr(a0, "ptr", valTy, "l.memset destination") != null ||
-                xavAirOpndInErr(a1, "i64-or-i8", valTy, "l.memset byte") != null ||
-                xavAirOpndInErr(a2, "i64", valTy, "l.memset size") != null)
+            return ((xavAirNoDstErr(dsts, op)) != null ||
+                (xavAirOpndInErr(a0, "ptr", valTy, "l.memset destination")) != null ||
+                (xavAirOpndInErr(a1, "i64-or-i8", valTy, "l.memset byte")) != null ||
+                (xavAirOpndInErr(a2, "i64", valTy, "l.memset size")) != null)
         }
         (op == "l.fence" || op == "l.spin-hint") -> {
             return xavAirNoDstErr(dsts, op)
@@ -3175,8 +3181,8 @@ fun xavAirLMiscTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: Xa
 fun xavAirLTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStrStrMap): String? {
     when {
         xavAirRawIntOpP(op) -> {
-            return (xavAirDst1Err(dsts, "raw-int", op) != null ||
-                xavAirOpndsInErr(args, "raw-int", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "raw-int", op)) != null ||
+                (xavAirOpndsInErr(args, "raw-int", valTy, op, 0L)) != null)
         }
         xavAirOvfOpP(op) -> {
             if (pairp(dsts) &&
@@ -3190,8 +3196,8 @@ fun xavAirLTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
             }
         }
         xavAirIntCmpOpP(op) -> {
-            return (xavAirDst1Err(dsts, "b1", op) != null ||
-                xavAirOpndsInErr(args, "int-or-ptr", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "b1", op)) != null ||
+                (xavAirOpndsInErr(args, "int-or-ptr", valTy, op, 0L)) != null)
         }
         (op == "l.zext" || op == "l.sext" || op == "l.trunc" || op == "l.bitcast") -> {
             return xavAirConvTypingErr(dsts, op, args, valTy)
@@ -3220,44 +3226,46 @@ fun xavAirHTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
             }
         }
         op == "h.f64.unbox" -> {
-            return (xavAirDst1Err(dsts, "f64", op) != null || xavAirOpndsInErr(args, "val", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "f64", op)) != null ||
+                (xavAirOpndsInErr(args, "val", valTy, op, 0L)) != null)
         }
         op == "h.f64.box" -> {
-            return (xavAirDst1Err(dsts, "val", op) != null || xavAirOpndsInErr(args, "f64", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "val", op)) != null ||
+                (xavAirOpndsInErr(args, "f64", valTy, op, 0L)) != null)
         }
         xavAirHPredOpP(op) -> {
-            return (xavAirDst1Err(dsts, "b1", op) != null ||
-                xavAirOpndsInErr(
+            return ((xavAirDst1Err(dsts, "b1", op)) != null ||
+                (xavAirOpndsInErr(
                     if (op == "h.is" && xavAirKindOpndP(args.first)) args.second else args,
                     "val",
                     valTy,
                     op,
                     0L
-                ) != null)
+                )) != null)
         }
         op == "h.const" -> {
             return xavAirDst1Err(dsts, "val", op)
         }
         xavAirHValOpP(op) -> {
-            return (xavAirDst1Err(dsts, "val", op) != null ||
-                xavAirOpndsInErr(
+            return ((xavAirDst1Err(dsts, "val", op)) != null ||
+                (xavAirOpndsInErr(
                     if (op == "h.check" && xavAirKindOpndP(args.first)) args.second else args,
                     "val",
                     valTy,
                     op,
                     0L
-                ) != null)
+                )) != null)
         }
         (op == "h.vec.ref" || op == "h.vec.set" || op == "h.vec.set.reuse" || op == "h.str.byte") -> {
-            return (xavAirDst1Err(dsts, "val", op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(args, 0L), "val", valTy, op + " operand 0") != null ||
-                xavAirOpndInErr(xavAirNthOpnd(args, 1L), "val-or-i64", valTy, op + " index") != null ||
-                if (op == "h.vec.set" || op == "h.vec.set.reuse") xavAirOpndInErr(xavAirNthOpnd(args, 2L), "val", valTy, op + " element") else null != null)
+            return ((xavAirDst1Err(dsts, "val", op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(args, 0L), "val", valTy, op + " operand 0")) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(args, 1L), "val-or-i64", valTy, op + " index")) != null ||
+                (if (op == "h.vec.set" || op == "h.vec.set.reuse") xavAirOpndInErr(xavAirNthOpnd(args, 2L), "val", valTy, op + " element") else null) != null)
         }
         op == "h.arena.exit" -> {
             if (xavListLen(dsts) == xavListLen(args)) {
-                return (xavAirDstsInErr(dsts, "val", op) != null ||
-                    xavAirOpndsInErr(args, "val", valTy, op, 0L) != null)
+                return ((xavAirDstsInErr(dsts, "val", op)) != null ||
+                    (xavAirOpndsInErr(args, "val", valTy, op, 0L)) != null)
             } else {
                 return "h.arena.exit destination count must equal its operand count"
             }
@@ -3281,8 +3289,8 @@ fun xavAirHTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
                     }
                 }
             }
-            return (xavAirDst1Err(dsts, "val", op) != null ||
-                xavAirOpndsInErr(rem, fcls, valTy, op, if (k == null) 0L else 1L) != null)
+            return ((xavAirDst1Err(dsts, "val", op)) != null ||
+                (xavAirOpndsInErr(rem, fcls, valTy, op, if (k == null) 0L else 1L)) != null)
         }
         op == "h.struct.get" -> {
             val nargs = xavListLen(args)
@@ -3304,18 +3312,18 @@ fun xavAirHTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
             if (nargs == 3L && k == null) {
                 return "h.struct.get 3-operand form requires a valid struct kind"
             } else {
-                return (xavAirDst1Err(dsts, dcls, op) != null ||
-                    xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "val", valTy, "h.struct.get struct") != null ||
-                    xavAirOpndInErr(xavAirNthOpnd(rem, 1L), "val-or-i64", valTy, "h.struct.get index") != null)
+                return ((xavAirDst1Err(dsts, dcls, op)) != null ||
+                    (xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "val", valTy, "h.struct.get struct")) != null ||
+                    (xavAirOpndInErr(xavAirNthOpnd(rem, 1L), "val-or-i64", valTy, "h.struct.get index")) != null)
             }
         }
         op == "h.case" -> {
-            return (xavAirDstsInErr(dsts, "val", op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(args, 0L), "val", valTy, "h.case scrutinee") != null)
+            return ((xavAirDstsInErr(dsts, "val", op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(args, 0L), "val", valTy, "h.case scrutinee")) != null)
         }
         op == "h.catch.enter" -> {
-            return (xavAirNoDstErr(dsts, op) != null ||
-                if (pairp(args) && args.second == null && pairp(args.first) && xavAirId(args.first.first) == "blk") null else "h.catch.enter requires exactly 1 (blk HANDLER) argument" != null)
+            return ((xavAirNoDstErr(dsts, op)) != null ||
+                (if (pairp(args) && args.second == null && pairp(args.first) && xavAirId(args.first.first) == "blk") null else "h.catch.enter requires exactly 1 (blk HANDLER) argument") != null)
         }
         (op == "h.catch.exit" || op == "h.arena.enter" || op == "h.fuel") -> {
             return xavAirNoDstErr(dsts, op)
@@ -3333,24 +3341,24 @@ private fun xavAirFpxTypingErr(dsts: XaiStrPairList, op: String, args: Any?, val
     val ty = xavAirOpndTy(b, valTy)
     when {
         op == "l.f16.widen" -> {
-            return (xavAirDst1Err(dsts, "f32", op) != null || xavAirOpndInErr(a, "i64", valTy, op) != null)
+            return ((xavAirDst1Err(dsts, "f32", op)) != null || (xavAirOpndInErr(a, "i64", valTy, op)) != null)
         }
         op == "l.f16.narrow" -> {
-            return (xavAirDst1Err(dsts, "i64", op) != null || xavAirOpndInErr(a, "f32", valTy, op) != null)
+            return ((xavAirDst1Err(dsts, "i64", op)) != null || (xavAirOpndInErr(a, "f32", valTy, op)) != null)
         }
         op == "v.f16.widen" -> {
-            return (xavAirDst1Err(dsts, "vec:f32:4", op) != null ||
-                xavAirOpndInErr(a, "vec:i16:8", valTy, op) != null ||
-                if (xavAirIntImmP(b) && xavListLen(b) == 2L && (nth(1L, b) == 0L || nth(1L, b) == 1L)) null else "v.f16.widen requires an (i 0) or (i 1) half selector" != null)
+            return ((xavAirDst1Err(dsts, "vec:f32:4", op)) != null ||
+                (xavAirOpndInErr(a, "vec:i16:8", valTy, op)) != null ||
+                (if (xavAirIntImmP(b) && xavListLen(b) == 2L && (nth(1L, b) == 0L || nth(1L, b) == 1L)) null else "v.f16.widen requires an (i 0) or (i 1) half selector") != null)
         }
         op == "v.f16.narrow" -> {
-            return (xavAirDst1Err(dsts, "vec:i16:8", op) != null ||
-                xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "vec:i16:8", op)) != null ||
+                (xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0L)) != null)
         }
         else -> {
-            return (xavAirDst1Err(dsts, "vec:i32:4", op) != null ||
-                xavAirOpndInErr(a, "vec:i32:4", valTy, op) != null ||
-                if ((ty == "vec:i16:8" || ty == "vec:i8:16") && ty == xavAirOpndTy(xavAirNthOpnd(args, 2L), valTy)) null else "v.sdot requires matching i8x16 or i16x8 operands" != null)
+            return ((xavAirDst1Err(dsts, "vec:i32:4", op)) != null ||
+                (xavAirOpndInErr(a, "vec:i32:4", valTy, op)) != null ||
+                (if ((ty == "vec:i16:8" || ty == "vec:i8:16") && ty == xavAirOpndTy(xavAirNthOpnd(args, 2L), valTy)) null else "v.sdot requires matching i8x16 or i16x8 operands") != null)
         }
     }
 }
@@ -3374,19 +3382,20 @@ fun xavAirVTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
             op == "v.xor" ||
             op == "v.div" ||
             op == "v.sqrt") -> {
-            return (xavAirDst1Err(dsts, "vec", op) != null || xavAirOpndsInErr(args, "vec", valTy, op, 0L) != null)
+            return ((xavAirDst1Err(dsts, "vec", op)) != null ||
+                (xavAirOpndsInErr(args, "vec", valTy, op, 0L)) != null)
         }
         op == "v.broadcast" -> {
-            return (xavAirDst1Err(dsts, "vec", op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "scalar", valTy, "v.broadcast lane") != null)
+            return ((xavAirDst1Err(dsts, "vec", op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "scalar", valTy, "v.broadcast lane")) != null)
         }
         op == "v.widen" -> {
-            return (xavAirDst1Err(dsts, "vec", op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "vec", valTy, "v.widen operand") != null)
+            return ((xavAirDst1Err(dsts, "vec", op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "vec", valTy, "v.widen operand")) != null)
         }
         op == "v.movemask" -> {
-            return (xavAirDst1Err(dsts, "i64", op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "vec", valTy, "v.movemask operand") != null)
+            return ((xavAirDst1Err(dsts, "i64", op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "vec", valTy, "v.movemask operand")) != null)
         }
         op == "v.extract" -> {
             when {
@@ -3407,8 +3416,8 @@ fun xavAirVTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
         op == "v.reduce" -> {
             val r1 = if (xavAirSymOpndP(args.first)) args.second else args
             val r2 = xavAirAfterTy(r1)
-            return (xavAirDst1Err(dsts, "scalar", op) != null ||
-                xavAirOpndInErr(xavAirNthOpnd(r2, 0L), "vec", valTy, "v.reduce operand") != null)
+            return ((xavAirDst1Err(dsts, "scalar", op)) != null ||
+                (xavAirOpndInErr(xavAirNthOpnd(r2, 0L), "vec", valTy, "v.reduce operand")) != null)
         }
         op == "v.zeroupper" -> {
             if (dsts == null && args == null) {
@@ -3434,8 +3443,8 @@ fun xavAirOpndsMatchErr(xs: Any?, tys: XaiStrList, valTy: XaiStrStrMap, what: St
             return what + " operand count mismatch"
         }
         else -> {
-            return (xavAirOpndInErr(xs.first, tys.first, valTy, what + " operand " + i.toString()) != null ||
-                xavAirOpndsMatchErr(xs.second, tys.second, valTy, what, i + 1L, shortOk) != null)
+            return ((xavAirOpndInErr(xs.first, tys.first, valTy, what + " operand " + i.toString())) != null ||
+                (xavAirOpndsMatchErr(xs.second, tys.second, valTy, what, i + 1L, shortOk)) != null)
         }
     }
 }
@@ -3566,13 +3575,13 @@ fun xavAirCallTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: Xai
             if (sig == null) {
                 return op + " target must be a function of this module (got " + xavAirTyName(xavAirCalleeName(args)) + ")"
             } else {
-                return (xavAirOpndsMatchErr(args.second, sig.first, valTy, op + " argument", 0L, null) != null ||
-                    xavAirDstsMatchErr(dsts, sig.second, op) != null)
+                return ((xavAirOpndsMatchErr(args.second, sig.first, valTy, op + " argument", 0L, null)) != null ||
+                    (xavAirDstsMatchErr(dsts, sig.second, op)) != null)
             }
         }
         (op == "call.clo" || op == "h.mv.call") -> {
-            return (xavAirDstsInErr(dsts, "val", op) != null ||
-                xavAirOpndsInErr(args, "val", valTy, op, 0L) != null)
+            return ((xavAirDstsInErr(dsts, "val", op)) != null ||
+                (xavAirOpndsInErr(args, "val", valTy, op, 0L)) != null)
         }
         xavAirHasPtrDstP(dsts) -> {
             return op + " cannot define a ptr destination (its result types are unchecked)"
@@ -3630,8 +3639,8 @@ fun xavAirOpTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiSt
             return xavAirCallTypingErr(dsts, op, args, valTy, sigm)
         }
         op == "h.clo.new" -> {
-            return (xavAirHTypingErr(dsts, op, args, valTy) != null ||
-                xavAirCloNewErr(args, valTy, sigm, bclos) != null)
+            return ((xavAirHTypingErr(dsts, op, args, valTy)) != null ||
+                (xavAirCloNewErr(args, valTy, sigm, bclos)) != null)
         }
         (op == "v.sdot" ||
             op == "v.f16.widen" ||
@@ -3783,11 +3792,11 @@ fun xavAirCheckInstTypes(ins: Any?, env: List<Any?>, pfx: String): String? {
                 op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track"
             }
             else -> {
-                (xavAirDstsValidErr(dsts, op) != null ||
-                    if (pairp(cls) || op == "l.fence") xavAirFenceOrderErr(op, args, xavAirOrderClauses(cls, null)) else null != null ||
-                    xavAirOpTypingErr(dsts, op, args, valTy, env[1], env[6]) != null ||
-                    xavAirPtrOpndsErr(op, args, args, valTy, 0L) != null ||
-                    if (xavAirHasPtrDstP(dsts) && !(xavAirPtrDstOkP(op, ffiI2pP))) op + " cannot define a ptr destination" else null != null)
+                ((xavAirDstsValidErr(dsts, op)) != null ||
+                    (if (pairp(cls) || op == "l.fence") xavAirFenceOrderErr(op, args, xavAirOrderClauses(cls, null)) else null) != null ||
+                    (xavAirOpTypingErr(dsts, op, args, valTy, env[1], env[6])) != null ||
+                    (xavAirPtrOpndsErr(op, args, args, valTy, 0L)) != null ||
+                    (if (xavAirHasPtrDstP(dsts) && !(xavAirPtrDstOkP(op, ffiI2pP))) op + " cannot define a ptr destination" else null) != null)
             }
         }
     }
@@ -3807,7 +3816,7 @@ fun xavAirEdgesTypesErr(tgts: List<Pair<String, List<Any?>>>, b2p: Map<String, A
     } else {
         val tg = tgts.first
         val ptys = b2p.getOrDefault(tg.first, null)
-        return (run {
+        return ((run {
                 when {
                     (allowOmit && xavAirHasTyP(ptys, "ptr")) -> {
                         pfx + "handler block '" + tg.first + "' cannot take a raw ptr parameter (it is entered after a safepoint)"
@@ -3823,8 +3832,8 @@ fun xavAirEdgesTypesErr(tgts: List<Pair<String, List<Any?>>>, b2p: Map<String, A
                         xavAirOpndsMatchErr(tg.second, ptys, valTy, pfx + "edge to '" + tg.first + "'", 0L, null)
                     }
                 }
-            } != null ||
-            xavAirEdgesTypesErr(tgts.second, b2p, allowOmit, valTy, pfx) != null)
+            }) != null ||
+            (xavAirEdgesTypesErr(tgts.second, b2p, allowOmit, valTy, pfx)) != null)
     }
 }
 
@@ -3935,7 +3944,7 @@ private fun xavAirFenceOrderErr(op: String, args: Any?, orders: List<Any?>): Str
             pairp(raw) &&
             pairp(raw.second) &&
             cddr(raw) == null &&
-            member(xavAirId(raw.first), listOf("sym", "str")) != null) {
+            (member(xavAirId(raw.first), listOf("sym", "str"))) != null) {
             xavAirId(nth(1L, raw))
         } else {
             xavAirId(raw)
@@ -3947,7 +3956,7 @@ private fun xavAirFenceOrderErr(op: String, args: Any?, orders: List<Any?>): Str
             return "multiple ordering clauses"
         }
         fenceP != null -> {
-            if (ioP != null || member(ord, listOf("acq", "rel", "acqrel", "sc")) != null) {
+            if (ioP != null || (member(ord, listOf("acq", "rel", "acqrel", "sc"))) != null) {
                 return null
             } else {
                 return "invalid or missing l.fence ordering"
@@ -3957,10 +3966,10 @@ private fun xavAirFenceOrderErr(op: String, args: Any?, orders: List<Any?>): Str
             return "I/O ordering is only valid on l.fence"
         }
         (pairp(orders) &&
-            !(member(
+            !((member(
                 op,
                 listOf("l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd")
-            ) != null)) -> {
+            )) != null)) -> {
             return "ordering attributes are only valid on atomic ops and l.fence"
         }
         else -> {
@@ -4054,12 +4063,12 @@ fun xavAirTailcallTypesErr(op: String, args: Any?, cls: Any?, env: List<Any?>): 
             return op + " target must be a function of this module (got " + xavAirTyName(cn) + ")"
         }
         directP != null -> {
-            return (xavAirOpndsMatchErr(args.second, sig.first, valTy, op + " argument", 0L, null) != null ||
-                if (rg.first != null) if (xavAirAllValTysP(sig.second)) null else op + " to " + xavAirTyName(cn) + " ret-guard callee must return val results" else xavAirTailRetsErr(op, cn, sig.second, frets) != null)
+            return ((xavAirOpndsMatchErr(args.second, sig.first, valTy, op + " argument", 0L, null)) != null ||
+                (if (rg.first != null) if (xavAirAllValTysP(sig.second)) null else op + " to " + xavAirTyName(cn) + " ret-guard callee must return val results" else xavAirTailRetsErr(op, cn, sig.second, frets)) != null)
         }
         op == "tailcall.clo" -> {
-            return (xavAirOpndsInErr(args, "val", valTy, op, 0L) != null ||
-                if (rg.first != null) null else xavAirTailValRetErr(op, frets) != null)
+            return ((xavAirOpndsInErr(args, "val", valTy, op, 0L)) != null ||
+                (if (rg.first != null) null else xavAirTailValRetErr(op, frets)) != null)
         }
         (rg.first != null && op == "tailcall.rt" && !(xavAirRtReturnsValP(cn, env[1]))) -> {
             return "tailcall.rt ret-guard target must return tagged val: " + xavAirTyName(cn)
@@ -4147,10 +4156,10 @@ fun xavAirCheckBlksTypes(blks: List<Any?>, env: List<Any?>, fnName: String): Str
         val irefs = xavAirPartitionInstBlkRefs(insts, null, null)
         val e1 = xavAirCheckInstsTypes(insts, env, pfx)
         return (e1 != null ||
-            xavAirEdgesTypesErr(irefs.second, env[3], null, env[2], pfx) != null ||
-            xavAirEdgesTypesErr(irefs.first, env[3], true, env[2], pfx) != null ||
-            xavAirCheckTermTypes(nth(4L, blk), env, pfx) != null ||
-            xavAirCheckBlksTypes(blks.second, env, fnName) != null)
+            (xavAirEdgesTypesErr(irefs.second, env[3], null, env[2], pfx)) != null ||
+            (xavAirEdgesTypesErr(irefs.first, env[3], true, env[2], pfx)) != null ||
+            (xavAirCheckTermTypes(nth(4L, blk), env, pfx)) != null ||
+            (xavAirCheckBlksTypes(blks.second, env, fnName)) != null)
     }
 }
 
@@ -4159,8 +4168,8 @@ fun xavAirCheckInstsTypes(insts: List<Any?>, env: List<Any?>, pfx: String): Stri
     if (insts == null) {
         return null
     } else {
-        return (xavAirCheckInstTypes(insts.first, env, pfx) != null ||
-            xavAirCheckInstsTypes(insts.second, env, pfx) != null)
+        return ((xavAirCheckInstTypes(insts.first, env, pfx)) != null ||
+            (xavAirCheckInstsTypes(insts.second, env, pfx)) != null)
     }
 }
 
@@ -4228,9 +4237,9 @@ fun xavAirBlkParamsValidErr(blks: List<Any?>, fnName: String): String? {
 // Signature checks of one function: valid, ptr-free parameter and result types, and a var-results attribute only on
 // the eight-val result signature the multiple-value protocol pads (xa-air-v-verify-fn-opts).
 fun xavAirFnSigErr(fnName: String, ptys: XaiStrList, frets: XaiStrList, vrP: Boolean): String? {
-    val e = (xavAirSigTysErr(ptys, "function parameter") != null ||
-        xavAirSigTysErr(frets, "function result") != null ||
-        if (vrP && !(frets == listOf("val", "val", "val", "val", "val", "val", "val", "val"))) "var-results requires eight val result slots" else null != null)
+    val e = ((xavAirSigTysErr(ptys, "function parameter")) != null ||
+        (xavAirSigTysErr(frets, "function result")) != null ||
+        (if (vrP && !(frets == listOf("val", "val", "val", "val", "val", "val", "val", "val"))) "var-results requires eight val result slots" else null) != null)
     if (e == null) {
         return null
     } else {
@@ -4367,9 +4376,9 @@ fun xavAirVerifyFnForm(fform: Any?, fnEffMap: XaiStrSet, menv: List<Any?>): Any?
                                         )
                                         val tyErr = run {
                                             if (domErr == null) {
-                                                (xavAirFnSigErr(fnName, xavAirPairTys(fparams, null), frets, vrP) != null ||
-                                                    xavAirBlkParamsValidErr(blks, fnName) != null ||
-                                                    xavAirCheckBlksTypes(blks, tenv, fnName) != null)
+                                                ((xavAirFnSigErr(fnName, xavAirPairTys(fparams, null), frets, vrP)) != null ||
+                                                    (xavAirBlkParamsValidErr(blks, fnName)) != null ||
+                                                    (xavAirCheckBlksTypes(blks, tenv, fnName)) != null)
                                             } else {
                                                 null
                                             }
@@ -4570,7 +4579,7 @@ fun xavAirEffPass(fns: List<Any?>, fnEffMap: XaiStrSet, changed: Boolean): Any? 
         val fnForm = fns.first
         val fname = xavAirId(nth(1L, fnForm))
         when {
-            (fname == null || fnEffMap.getOrDefault(fname, null) != null) -> {
+            (fname == null || (fnEffMap.getOrDefault(fname, null)) != null) -> {
                 return xavAirEffPass(fns.second, fnEffMap, changed)
             }
             xavAirEffFnBodySpP(fnForm, fnEffMap) -> {

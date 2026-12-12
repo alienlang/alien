@@ -2248,13 +2248,12 @@ xar_cpp_wrap_recv(S) ->
         true -> "nullptr";
         false ->
             C0 = al_at(S, 0),
-            C1 = al_at(S, -1),
             case ((C0 =:= 45) orelse
                 (C0 =:= 33) orelse
                 (C0 =:= 126) orelse
                 (al_truthy(xar_str_contains_p(S, " ")) andalso
-                    (not ((C0 =:= 40) andalso (C1 =:= 41))) andalso
-                    (not ((C0 =:= 91) andalso (C1 =:= 93))))) of
+                    (not al_truthy(xar_balanced_wrap_p(S, 40, 41))) andalso
+                    (not al_truthy(xar_balanced_wrap_p(S, 91, 93))))) of
                 true -> ("(" ++ S ++ ")");
                 false -> S
             end

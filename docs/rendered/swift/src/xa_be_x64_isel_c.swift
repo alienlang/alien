@@ -14,7 +14,7 @@ func xaBeX64WideOpsP(_ ops: Any?, _ valtbl: Any?) -> Any? {
         let op = ops.0
         return (pairp(op) &&
             ((xaAirVOpTag(op) == "imm-type" && xaBeX64WideTyP(xaAirVOpArg1(op)) != nil) ||
-                (xaAirVOpTag(op) == "var" && xaBeX64WideTyP(xaAirVOpType(op, valtbl)) != nil)))
+                (xaAirVOpTag(op) == "var" && (xaBeX64WideTyP(xaAirVOpType(op, valtbl))) != nil)))
     }()) != nil {
         return true
     } else {
@@ -95,7 +95,7 @@ func xaBeX64WideAbiBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?) -> 
         if hit != nil {
             return hit
         } else if ((top == "ret" || xaAirVTailcallOpP(top) != nil) &&
-            xaBeX64WideOpsP(xaAirTermArgs(tm), valtbl) != nil) {
+            (xaBeX64WideOpsP(xaAirTermArgs(tm), valtbl)) != nil) {
             return "a " + top + " operand"
         } else {
             return xaBeX64WideAbiBlks(blks, b + 1, nb, valtbl)
@@ -112,7 +112,7 @@ func xaBeX64WideAbiInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ valtbl: Any?) ->
         let opstr = String(xaAirInstOp(ins))
         if (xaBeX64CallOpP(opstr) != nil &&
             (xaBeX64WideDstsP(xaAirInstDsts(ins)) != nil ||
-                xaBeX64WideOpsP(xaAirInstArgs(ins), valtbl) != nil)) {
+                (xaBeX64WideOpsP(xaAirInstArgs(ins), valtbl)) != nil)) {
             return "a " + opstr + " argument or result"
         } else {
             return xaBeX64WideAbiInsts(insts, i + 1, n, valtbl)
@@ -980,7 +980,7 @@ func xaBeX64LowerInstOpLc(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?,
         let ldnR = xaBeX64NewLbl(".Lctzd_", lzeroR.1)
         let ldn = ldnR.0
         let st0 = (srcR == ag ? ldnR.1 : xaBeX64LoadOpGpr(opA, 11, locMap, vmap, fr, nil, dataMap, ldnR.1))
-        if xaBeX64NzCtzP(ctx, d0) != nil {
+        if (xaBeX64NzCtzP(ctx, d0)) != nil {
             let __th_1 = (rD == srcR ? st0 : xaBeX64Emit([163, rD, rD], st0))
             let __th_2 = xaBeX64Emit([189, rD, srcR], __th_1)
             return xaBeX64StoreGpr(d0Xloc, rD, __th_2)
@@ -1131,7 +1131,8 @@ func xaBeX64LowerInstOpLc(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?,
 /// `l.f*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 func xaBeX64LowerInstOpLf(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?, _ st: Any?, _ opstr: Any?, _ c0: Any?, _ c2: Any?, _ args: Any?, _ dsts: Any?, _ dataMap: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ valtbl: Any?, _ hasD0: Any?, _ d0: Any?, _ d0Ty: Any?, _ d0Xloc: Any?) -> Any? {
     if opstr == "l.fix.word" {
-        if (xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil || xaBeX64OpShl3P(args.0, airFn) != nil) {
+        if ((xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != nil ||
+            (xaBeX64OpShl3P(args.0, airFn)) != nil) {
             return xaBeX64MoveOpToXloc(d0Xloc, args.0, locMap, vmap, fr, nil, dataMap, st)
         } else {
             let rD = (xaBeX64OpGprId(d0Xloc) >= 0 ? xaBeX64OpGprId(d0Xloc) : 11)
@@ -1458,7 +1459,7 @@ func xaBeX64LowerInstOpLz(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?,
         let __th_1 = ({
             if !(sty == "b1") {
                 return xaBeX64WrapRegWidth(rD, sty, nil, st1)
-            } else if xaAirOptLCmpResultP(srcOp, valtbl) != nil {
+            } else if (xaAirOptLCmpResultP(srcOp, valtbl)) != nil {
                 return st1
             } else {
                 return xaBeX64Emit([31, rD, 1], st1)
@@ -1975,7 +1976,7 @@ func xaBeX64LowerInstOpV(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?, 
     let fast = xaBeX64EmitVFast(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, st)
     if fast != nil {
         return fast
-    } else if xaBeX64VWideInstP(opstr, args, d0Ty, valtbl) != nil {
+    } else if (xaBeX64VWideInstP(opstr, args, d0Ty, valtbl)) != nil {
         fatalError("x64 SIMD: 256-bit " + opstr + " has no lowering for these operands (it needs register-resident vectors and a supported op and lane type): dst " + formatSexp(d0Xloc) + " args " + formatSexp(args))
     } else if opstr == "v.load" {
         let hasTy = (pairp(args) && xaAirVOpTag(args.0) == "imm-type")

@@ -321,7 +321,7 @@ pub fn xa_air_h2l_lower_car_cdr(op: Val, dsts: Val, orig_args: Val, args: Val, a
     let o = head(orig_args);
     let kmap = xa_air_h2l_st_kmap(st);
     let k = xa_air_v_get_attr(attrs, "k0");
-    let nn = (!(xa_air_v_get_attr(attrs, "non-nil")).is_none());
+    let nn = (!((xa_air_v_get_attr(attrs, "non-nil")).is_none()));
     let dst = (if pairp(dsts) { head(head(dsts)) } else { None });
     let off = (if (op == "h.car") { 7 } else { 15 });
     let xk = xa_air_h2l_op_known_kind(x, kmap, valtbl, blocks);
@@ -1542,7 +1542,7 @@ fn xa_air_h2l_const_vec_info(v_op: Val, valtbl: Val, blocks: Val, st: Val) -> Va
                 if vl.is_none() {
                     None
                 } else {
-                    cons(vl, (!(xa_sb_get_val(concat("$vf:", dn), dm)).is_none()))
+                    cons(vl, (!((xa_sb_get_val(concat("$vf:", dn), dm)).is_none())))
                 }
             }
         }
@@ -3618,7 +3618,7 @@ pub fn xa_air_h2l_getor_callee(args: Val, dsts: Val, attrs: Val, valtbl: Val, bl
         (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
         (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
         (xa_air_v_op_type(nth(3, args), valtbl) == "val") &&
-        (!(xa_air_v_get_attr(attrs, "std-getor")).is_none()) &&
+        (!((xa_air_v_get_attr(attrs, "std-getor")).is_none())) &&
         al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(1, args), xa_air_h2l_st_kmap(st), valtbl, blocks, "map"))) &&
         al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(2, args), xa_air_h2l_st_kmap(st), valtbl, blocks, "symbol")))) {
         cn
@@ -4444,8 +4444,8 @@ fn xa_air_h2l_select_num_p(a: Val, b: Val, valtbl: Val, blocks: Val, kmap: Val, 
 /// Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
 /// guards/boxing when proven safe), with cold runtime fallback.
 pub fn xa_air_h2l_emit_f64_bin(lop: Val, rtn: Val, a_op: Val, b_op: Val, ka: Val, kb: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
-    let ka1 = (if al_truthy(&(ka)) { ka } else { (!(xa_air_h2l_lookup_unboxed_f64(a_op, st)).is_none()) });
-    let kb1 = (if al_truthy(&(kb)) { kb } else { (!(xa_air_h2l_lookup_unboxed_f64(b_op, st)).is_none()) });
+    let ka1 = (if al_truthy(&(ka)) { ka } else { (!((xa_air_h2l_lookup_unboxed_f64(a_op, st)).is_none())) });
+    let kb1 = (if al_truthy(&(kb)) { kb } else { (!((xa_air_h2l_lookup_unboxed_f64(b_op, st)).is_none())) });
     if (al_truthy(&(ka1)) && al_truthy(&(kb1))) {
         let src = xa_air_h2l_st_src(st);
         let ar = xa_air_h2l_unbox_f64_chk(a_op, true, None, src, st);
@@ -4483,7 +4483,7 @@ pub fn xa_air_h2l_emit_f64_bin(lop: Val, rtn: Val, a_op: Val, b_op: Val, ka: Val
 /// Lower `rt_b_f64_sqrt` into inline unbox + `l.fsqrt` + box, falling back to the runtime call if the
 /// operand is not known f64.
 pub fn xa_air_h2l_emit_f64_sqrt(a_op: Val, ka: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
-    let ka1 = (if al_truthy(&(ka)) { ka } else { (!(xa_air_h2l_lookup_unboxed_f64(a_op, st)).is_none()) });
+    let ka1 = (if al_truthy(&(ka)) { ka } else { (!((xa_air_h2l_lookup_unboxed_f64(a_op, st)).is_none())) });
     if al_truthy(&(ka1)) {
         let ar = xa_air_h2l_unbox_f64_chk(a_op, true, None, xa_air_h2l_st_src(st), st);
         let vr = xa_air_h2l_emit_fresh("f64", "l.fsqrt", vec![vec![sym("var"), head(ar)]], tail(ar));
@@ -4508,8 +4508,8 @@ pub fn xa_air_h2l_emit_f64_sqrt(a_op: Val, ka: Val, dst: Val, facts: Val, attrs:
 /// Lower `rt_b_f64_{lt,gt,eq}` into inline unbox + `l.fcmp` + `l.select` of `t`/`nil`, with cold runtime
 /// fallback on non-f64 inputs.
 pub fn xa_air_h2l_emit_f64_cmp(pred: Val, rtn: Val, a_op: Val, b_op: Val, ka: Val, kb: Val, dst: Val, st: Val) -> Val {
-    let ka1 = (if al_truthy(&(ka)) { ka } else { (!(xa_air_h2l_lookup_unboxed_f64(a_op, st)).is_none()) });
-    let kb1 = (if al_truthy(&(kb)) { kb } else { (!(xa_air_h2l_lookup_unboxed_f64(b_op, st)).is_none()) });
+    let ka1 = (if al_truthy(&(ka)) { ka } else { (!((xa_air_h2l_lookup_unboxed_f64(a_op, st)).is_none())) });
+    let kb1 = (if al_truthy(&(kb)) { kb } else { (!((xa_air_h2l_lookup_unboxed_f64(b_op, st)).is_none())) });
     if (al_truthy(&(ka1)) && al_truthy(&(kb1))) {
         let src = xa_air_h2l_st_src(st);
         let ar = xa_air_h2l_unbox_f64_chk(a_op, true, None, src, st);
@@ -4769,7 +4769,7 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
             if (!gc.is_none()) {
                 xa_air_h2l_lower_get_or(gc, dsts, args, a0, st0)
             } else {
-                let a1 = if ((!a0.is_none()) && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
+                let a1 = if ((!a0.is_none()) && (!((xa_air_v_get_attr(a0, "bmask")).is_none()))) {
                     xa_air_h2l_drop_attr(a0, "bmask")
                 } else {
                     a0
@@ -5041,7 +5041,7 @@ fn xa_air_h2l_lower_vec_len_op(orig_args: Val, args: Val, valtbl: Val, st0: Val,
                 || al_or(
                     (if al_truthy(&(has_a0)) { xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "vec") } else { None }),
                     || if al_truthy(&(has_a0)) {
-                        (!(xa_air_h2l_vs_hdr_get(nth(0, args), st0)).is_none())
+                        (!((xa_air_h2l_vs_hdr_get(nth(0, args), st0)).is_none()))
                     } else {
                         None
                     }
@@ -5083,7 +5083,7 @@ fn xa_air_h2l_lower_vec_ref_op(orig_args: Val, args: Val, valtbl: Val, blocks: V
                 || al_or(
                     (if al_truthy(&(has_a0)) { xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "vec") } else { None }),
                     || if al_truthy(&(has_a0)) {
-                        (!(xa_air_h2l_vs_hdr_get(nth(0, args), st0)).is_none())
+                        (!((xa_air_h2l_vs_hdr_get(nth(0, args), st0)).is_none()))
                     } else {
                         None
                     }
@@ -5203,7 +5203,7 @@ fn xa_air_h2l_lower_map_get_op(orig_args: Val, args: Val, valtbl: Val, blocks: V
                 if (ak1 == "fix") {
                     true
                 } else {
-                    if (!(xa_air_h2l_const_fixnum(a1, valtbl, blocks)).is_none()) {
+                    if (!((xa_air_h2l_const_fixnum(a1, valtbl, blocks)).is_none())) {
                         true
                     } else {
                         xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
@@ -5410,7 +5410,7 @@ fn xa_air_h2l_lower_rt_len(ins: Val, dsts: Val, orig_args: Val, args: Val, facts
                 xa_air_h2l_op_is_kind_p(oa0, kmap, "vec"),
                 || al_or(
                     xa_air_h2l_op_is_kind_p(a0, kmap, "vec"),
-                    || (!(xa_air_h2l_vs_hdr_get(a0, st0)).is_none())
+                    || (!((xa_air_h2l_vs_hdr_get(a0, st0)).is_none()))
                 )
             )
         }
@@ -5455,7 +5455,7 @@ fn xa_air_h2l_lower_rt_at(ins: Val, dsts: Val, orig_args: Val, args: Val, facts:
                 xa_air_h2l_op_is_kind_p(oa0, kmap, "vec"),
                 || al_or(
                     xa_air_h2l_op_is_kind_p(a0, kmap, "vec"),
-                    || (!(xa_air_h2l_vs_hdr_get(a0, st0)).is_none())
+                    || (!((xa_air_h2l_vs_hdr_get(a0, st0)).is_none()))
                 )
             )
         }
@@ -5559,7 +5559,7 @@ fn xa_air_h2l_fpx_arg(op: Val, single: Val, orig: Val, kmap: Val, st: Val) -> Va
         xa_air_h2l_op_is_kind_p(op, kmap, "f64"),
         || al_or(
             xa_air_h2l_op_is_kind_p(orig, kmap, "f64"),
-            || (!(xa_air_h2l_lookup_unboxed_f64(op, st)).is_none())
+            || (!((xa_air_h2l_lookup_unboxed_f64(op, st)).is_none()))
         )
     );
     let raw = if al_truthy(&(known)) {
@@ -5652,7 +5652,7 @@ fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
         xa_air_h2l_fpx_narrow(nth(1, args), nth(1, orig_args), kmap, dst, st0)
     } else if (al_truthy(&(xa_air_h2l_f2i_p(cname, args, valtbl, dst))) &&
         ((cname == "rt_b_f64_to_int") ||
-            (!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
+            (!((xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none())) ||
             al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))))) {
         xa_air_h2l_emit_f64_to_int(cname, nth(1, args), xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"), dst, st0)
     } else if (((cname == "rt_b_f64") || (cname == "rt_b_f64_i64")) &&
@@ -5900,7 +5900,7 @@ pub fn xa_air_h2l_emit_f64v_sc(site: Val, ins: Val, dsts: Val, orig_args: Val, a
 fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, ak2: Val, cname: Val, tvk: Val, tvk0: Val, blop: Val, cpred: Val) -> Val {
     if al_truthy(&(xa_air_h2l_f64v_red_p(cname, args, dst, valtbl))) {
         xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st0)
-    } else if (!(xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl)).is_none()) {
+    } else if (!((xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl)).is_none())) {
         xa_air_h2l_emit_f64v_sc(xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl), ins, dsts, orig_args, args, facts, src, attrs, kmap, st0)
     } else if ((cname == "rt_b_map_has") &&
         (xa_list_len(args) == 3) &&
@@ -5921,7 +5921,7 @@ fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
             xa_air_h2l_emit_numberp(nth(1, args), dst, st0)
         }
     } else if ((!dst.is_none()) &&
-        (!(xa_air_h2l_vs_len_known(dst, st0)).is_none()) &&
+        (!((xa_air_h2l_vs_len_known(dst, st0)).is_none())) &&
         (al_truthy(&(xa_air_h2l_vs_tlen_rt_p(cname))) || (cname == "rt_b_len")) &&
         (xa_list_len(args) == 2)) {
         xa_air_h2l_emit_const_len(xa_air_h2l_vs_len_known(dst, st0), dst, st0)
@@ -6166,7 +6166,7 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
     let ak0 = (if attrs.is_none() { None } else { tail(xa_air_v_get_attr(attrs, "k0")) });
     let ak1 = (if attrs.is_none() { None } else { tail(xa_air_v_get_attr(attrs, "k1")) });
     let ak2 = (if attrs.is_none() { None } else { tail(xa_air_v_get_attr(attrs, "k2")) });
-    if ((op == "h.vec.len") && (!(xa_air_h2l_vs_len_known(dst, st0)).is_none())) {
+    if ((op == "h.vec.len") && (!((xa_air_h2l_vs_len_known(dst, st0)).is_none()))) {
         xa_air_h2l_emit_const_len(xa_air_h2l_vs_len_known(dst, st0), dst, st0)
     } else if ((op == "h.vec.len") &&
         al_truthy(&(has_a0)) &&
@@ -6360,7 +6360,7 @@ pub fn xa_air_h2l_maybe_fxuse_inst(ins: Val, insts: Val, i: Val, n: Val, valtbl:
     if ((op == "call.rt") &&
         pairp(dsts) &&
         tail(dsts).is_none() &&
-        (!(nth(0, head(dsts))).is_none()) &&
+        (!((nth(0, head(dsts))).is_none())) &&
         (xa_list_len(args) == 3) &&
         al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
         ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_b_i64_vec_ref") &&

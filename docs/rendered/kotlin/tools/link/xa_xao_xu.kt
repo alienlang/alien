@@ -76,14 +76,14 @@ fun xalXuTnameP(s: Any?): Boolean {
         s == stringDowncase(s) &&
         stringFind(s, "__xat_", 0L) < 0L &&
         stringFind(s, " ", 0L) < 0L &&
-        run {
+        (run {
             val sl = stringFind(s, "/", 0L)
             (sl < 0L ||
                 (sl > 0L &&
                     sl < (s.size - 1L) &&
                     stringFind(s, "/", sl + 1L) < 0L &&
                     xalXuModnameP(sub(s, 0L, sl))))
-        } != null)
+        }) != null)
 }
 
 // A module name: 1..64 bytes of dot-separated segments, each a letter or `_` followed by letters, digits, `_` or
@@ -156,7 +156,7 @@ fun xalXuTargetsComp(ts: Any?, ivs: XalStrlist, acc: Any?): Any? {
         val t0 = ts.first
         val c = run {
             when {
-                (symbolp(t0) && t0 != null && xalT15MemberP(stringDowncase(t0.toString()), ivs) != null) -> {
+                (symbolp(t0) && t0 != null && (xalT15MemberP(stringDowncase(t0.toString()), ivs)) != null) -> {
                     "zv"
                 }
                 (symbolp(t0) && t0 != null) -> {
@@ -262,23 +262,23 @@ fun xalXuBdefP(f: Any?, pfx: String): Boolean {
         xalListLen(f) >= 4L &&
         symbolp(f.first) &&
         f.first != null &&
-        xalT15MemberP(stringDowncase(f.first.toString()), listOf("def", "def-", "defun", "defun-local")) != null &&
-        run {
+        (xalT15MemberP(stringDowncase(f.first.toString()), listOf("def", "def-", "defun", "defun-local"))) != null &&
+        (run {
             val hdr = nth(1L, f)
             (pairp(hdr) &&
                 xalXifProperListP(hdr) != null &&
                 symbolp(hdr.first) &&
                 hdr.first != null &&
                 pairp(hdr.second) &&
-                run {
+                (run {
                     val nm = stringDowncase(hdr.first.toString())
                     (nm.length > pfx.length &&
-                        stringEqAt(nm, 0L, pfx) != null &&
+                        (stringEqAt(nm, 0L, pfx)) != null &&
                         xalXuCompP(sub(nm, pfx.length, nm.length)))
-                } != null &&
+                }) != null &&
                 xalXuTpsP(hdr.second))
-        } != null &&
-        xalXifProperListP(nth(2L, f)) != null &&
+        }) != null &&
+        (xalXifProperListP(nth(2L, f))) != null &&
         xalTgenHasBodyP(cddr(f).second) != null)
 }
 
@@ -336,8 +336,8 @@ fun xalXuLinksP(ls: Any?, own: String): Boolean {
         (pairp(ls.first) &&
             xalXifProperListP(ls.first) != null &&
             xalListLen(ls.first) == 6L &&
-            xalTgenNameP(nth(0L, ls.first)) != null &&
-            xalTgenLinksP(listOf(ls.first), xalTgenModOf(nth(0L, ls.first))) != null &&
+            (xalTgenNameP(nth(0L, ls.first))) != null &&
+            (xalTgenLinksP(listOf(ls.first), xalTgenModOf(nth(0L, ls.first)))) != null &&
             (nth(4L, ls.first) == true || (own.length > 0L && xalTgenModOf(nth(0L, ls.first)) == own))) -> {
             return xalXuLinksP(ls.second, own)
         }
@@ -355,32 +355,32 @@ fun xalXuTargetsP(ts: Any?): Boolean {
 // `xal-xif-valid-meta-p` arm for the Wave-T18E heads (mirrors `xa-trxu-valid-meta-p` in the compiler); every
 // record must be spelled in the compiler's lowercase.
 fun xalXuValidP(h: String, m: String, f: Any?): Boolean {
-    return (stringEqAt(m, 0L, "(" + h + " ") != null &&
+    return ((stringEqAt(m, 0L, "(" + h + " ")) != null &&
         xalXuTnameP(nth(1L, f)) &&
-        run {
+        (run {
             when {
                 h == "__xa_pimpl_meta" -> {
                     (xalListLen(f) == 9L &&
                         xalXuCompP(nth(2L, f)) &&
                         xalXuTargetsP(nth(3L, f)) &&
-                        xalXifProperListP(nth(4L, f)) != null &&
+                        (xalXifProperListP(nth(4L, f))) != null &&
                         xalXuIvarsP(nth(4L, f), emptyMap()) &&
                         xalXuOwnerP(nth(5L, f)) &&
-                        xalT15IvarsUsedP(xalT15IvarNames(nth(4L, f), null), nth(3L, f)) != null &&
+                        (xalT15IvarsUsedP(xalT15IvarNames(nth(4L, f), null), nth(3L, f))) != null &&
                         xalXuTargetsComp(nth(3L, f), xalT15IvarNames(nth(4L, f), null), null) == nth(2L, f) &&
                         pairp(nth(6L, f)) &&
                         xalXuBdefsP(nth(6L, f), xalXuBimplPfx(nth(1L, f), nth(2L, f)), emptyMap()) &&
                         xalXuLinksP(nth(7L, f), nth(5L, f)) &&
-                        xalTgenFreesP(nth(8L, f)) != null)
+                        (xalTgenFreesP(nth(8L, f))) != null)
                 }
                 h == "__xa_tdef_meta" -> {
                     (xalListLen(f) == 7L &&
                         xalXuMethP(nth(2L, f)) &&
                         xalXuOwnerP(nth(3L, f)) &&
                         nth(3L, f) == xalTgenModOf(nth(1L, f)) &&
-                        xalTgenDefP(nth(4L, f), xalXuTdefName(nth(1L, f), nth(2L, f))) != null &&
+                        (xalTgenDefP(nth(4L, f), xalXuTdefName(nth(1L, f), nth(2L, f)))) != null &&
                         xalXuLinksP(nth(5L, f), nth(3L, f)) &&
-                        xalTgenFreesP(nth(6L, f)) != null)
+                        (xalTgenFreesP(nth(6L, f))) != null)
                 }
                 h == "__xa_pimpl_none" -> {
                     (xalListLen(f) == 4L && xalXuCompP(nth(2L, f)) && stringp(nth(3L, f)) && (nth(3L, f)).size > 0L)
@@ -392,7 +392,7 @@ fun xalXuValidP(h: String, m: String, f: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Parses one metadata text into its form, or nil.
@@ -509,7 +509,7 @@ fun xalXuPats(ts: Any?, ivs: XalStrlist, acc: List<Any?>): List<Any?> {
             ivs,
             Pair(run {
                 when {
-                    (symbolp(t0) && t0 != null && xalT15MemberP(stringDowncase(t0.toString()), ivs) != null) -> {
+                    (symbolp(t0) && t0 != null && (xalT15MemberP(stringDowncase(t0.toString()), ivs)) != null) -> {
                         t0
                     }
                     (pairp(t0) && symbolp(t0.first)) -> {
@@ -629,7 +629,7 @@ fun xalXuOwnErr(h: String, f: Any?, all: XalStrlist, idx: Long, tm: Map<String, 
                 !(nth(5L, f) == "" || mods.containsKey(nth(5L, f))) -> {
                     return "its owner module is not defined by that unit"
                 }
-                xalXuLinksErr(nth(7L, f), nth(5L, f), mods, sn) != null -> {
+                (xalXuLinksErr(nth(7L, f), nth(5L, f), mods, sn)) != null -> {
                     return xalXuLinksErr(nth(7L, f), nth(5L, f), mods, sn)
                 }
                 tr == null -> {
@@ -659,10 +659,10 @@ fun xalXuOwnErr(h: String, f: Any?, all: XalStrlist, idx: Long, tm: Map<String, 
         (tr == null || !(tr[0] == idx)) -> {
             return "that unit does not publish the trait"
         }
-        !(xalT15MemberP(nth(2L, f), tr[1]) != null) -> {
+        !((xalT15MemberP(nth(2L, f), tr[1])) != null) -> {
             return "the trait declares no such method"
         }
-        (h == "__xa_tdef_meta" && !(tr[2] == "any") && !(xalT15MemberP(nth(2L, f), tr[2]) != null)) -> {
+        (h == "__xa_tdef_meta" && !(tr[2] == "any") && !((xalT15MemberP(nth(2L, f), tr[2])) != null)) -> {
             return "the trait declares no default for that method"
         }
         h == "__xa_tdef_meta" -> {
@@ -680,10 +680,10 @@ fun xalXuTmplNamesOkP(ds: Any?, pfx: String, ms: XalStrlist): Boolean {
         !pairp(ds) -> {
             return true
         }
-        run {
+        (run {
             val nm = stringDowncase(((nth(1L, ds.first)).first).toString())
-            (stringEqAt(nm, 0L, pfx) != null && xalXuZencMemberP(sub(nm, pfx.length, nm.length), ms))
-        } != null -> {
+            ((stringEqAt(nm, 0L, pfx)) != null && xalXuZencMemberP(sub(nm, pfx.length, nm.length), ms))
+        }) != null -> {
             return xalXuTmplNamesOkP(ds.second, pfx, ms)
         }
         else -> {
@@ -713,7 +713,7 @@ fun xalXuPfxNamedP(ns: XalStrlist, pfx: String): Boolean {
         ns == null -> {
             return null
         }
-        stringEqAt(ns.first, 0L, pfx) != null -> {
+        (stringEqAt(ns.first, 0L, pfx)) != null -> {
             return true
         }
         else -> {
@@ -930,10 +930,10 @@ fun xalRunSelfTestXu(): String? {
         !(xalXuZenc("m/ord") == "mz2ford" && xalXuZenc("zed") == "zzed") -> {
             return "Self-test failed: Wave-T18E z-encoding differs from the compiler's naming contract"
         }
-        !(xalXifValidMetaP(nth(0L, ok)) != null &&
-            xalXifValidMetaP(nth(1L, ok)) != null &&
-            xalXifValidMetaP(nth(2L, ok)) != null &&
-            xalXifValidMetaP(nth(3L, ok)) != null) -> {
+        !((xalXifValidMetaP(nth(0L, ok))) != null &&
+            (xalXifValidMetaP(nth(1L, ok))) != null &&
+            (xalXifValidMetaP(nth(2L, ok))) != null &&
+            (xalXifValidMetaP(nth(3L, ok))) != null) -> {
             return "Self-test failed: XIF1 rejected a well-formed Wave-T18E transport or refusal record"
         }
         xalStAnyValidMetaP(bad) != null -> {
@@ -951,78 +951,78 @@ fun xalRunSelfTestXu(): String? {
         (xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, u0))), paths)) != null -> {
             return "Self-test failed: records owned by their unit were rejected: " + (xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, u0))), paths)).toString()
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, listOf(tr, md, pm)))), paths),
             "matches no impl record"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a transport without an impl record of its unit was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(
                 2L,
                 ((emptyMap() + (0L to listOf(null, listOf(tr, md, imv, pm)))) + (1L to listOf(null, listOf(im)))),
                 paths
             ),
             "overlapping impls of trait m/ord"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a transport overlapping another unit's impl was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(
                 2L,
                 ((emptyMap() + (0L to listOf(null, listOf(tr, md)))) + (1L to listOf(null, listOf(im, pm)))),
                 paths
             ),
             "owner module is not defined by that unit"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a transport naming another unit's module as its owner was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(
                 2L,
                 ((emptyMap() + (0L to listOf(null, listOf(tr, md)))) + (1L to listOf(null, listOf(td)))),
                 paths
             ),
             "does not publish the trait"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a default-method record published by a unit that does not own the trait was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(
                 2L,
                 ((emptyMap() + (0L to listOf(null, listOf(tr, md)))) + (1L to listOf(null, listOf(nth(3L, ok))))),
                 paths
             ),
             "does not publish the trait"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a default-method refusal published by a unit that does not own the trait was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(
                 2L,
                 ((emptyMap() + (0L to listOf(null, listOf(tr, md, im)))) + (1L to listOf(null, listOf(nth(2L, ok))))),
                 paths
             ),
             "matches no impl record"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a parameterized-impl refusal published by a unit without that impl was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, listOf(sq, md, tdl)))), paths),
             "declares no default"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a default-method record for a method without a default was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, listOf(tr, md, im, rogue)))), paths),
             "not a method of the trait"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a transport smuggling a template that is no method of the trait was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, listOf(tr, md, im, pubq)))), paths),
             "q/count is not a public function"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a transport link entry claiming another unit's function public was accepted"
         }
         (xalXuCoherence(
@@ -1032,16 +1032,16 @@ fun xalRunSelfTestXu(): String? {
         )) != null -> {
             return "Self-test failed: a transport link entry naming a public function of its unit was rejected"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalXuCoherence(1L, (emptyMap() + (0L to listOf(null, listOf(md, tg)))), paths),
             "its module is not defined by that unit"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a template record of a module its unit does not define was accepted"
         }
         (xalCheckDupSyms(listOf(Pair(0L, o1), Pair(1L, o2)))) != null -> {
             return "Self-test failed: equal transported impl instances in two units were not folded"
         }
-        !(xalStHasP(xalCheckDupSyms(listOf(Pair(0L, o1), Pair(1L, o3))), "differs between") != null) -> {
+        !((xalStHasP(xalCheckDupSyms(listOf(Pair(0L, o1), Pair(1L, o3))), "differs between")) != null) -> {
             return "Self-test failed: transported impl instances with different identities were folded"
         }
         else -> {

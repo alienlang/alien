@@ -302,8 +302,8 @@ pub fn xal_f32_val_safe_p(vexpr: Val, vt: Val) -> Val {
                 al_or(
                     xal_vt_is_fix_p(vt, vexpr),
                     || (
-                        (!(head(xal_vt_get_ibound(vt, vexpr))).is_none()) ||
-                        (!(tail(xal_vt_get_ibound(vt, vexpr))).is_none())
+                        (!((head(xal_vt_get_ibound(vt, vexpr))).is_none())) ||
+                        (!((tail(xal_vt_get_ibound(vt, vexpr))).is_none()))
                     )
                 )
             }
@@ -693,7 +693,7 @@ pub fn xal_unify_type_term(ft: Val, arg_k: Val, tps: Val, tp_env: Val, smap: Val
         } else {
             cons(None, None)
         }
-    } else if (symbolp(ft) && (!(member(ft, tps)).is_none())) {
+    } else if (symbolp(ft) && (!((member(ft, tps)).is_none()))) {
         if tp_env.contains_key(ft) {
             if (tp_env.get(ft) == arg_k) {
                 cons(true, tp_env)
@@ -973,7 +973,7 @@ pub fn xal_boolish_p(r: Val) -> Val {
 pub fn xal_real_bool_head_p(hd: Val, tsigs: Val) -> Val {
     (
         ((!tsigs.is_none()) && tsigs.contains_key(hd)) ||
-        (!(member(
+        (!((member(
             hd,
             vec![
                 sym("eq"),
@@ -1006,7 +1006,7 @@ pub fn xal_real_bool_head_p(hd: Val, tsigs: Val) -> Val {
                 sym("fx>="),
                 sym("fx=")
             ]
-        )).is_none())
+        )).is_none()))
     )
 }
 
@@ -1546,7 +1546,7 @@ pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: 
                     al_truthy(&(xal_boolish_p(rc))) &&
                     (!rb.is_none()) &&
                     (!rr.is_none()) &&
-                    (!(xal_kind_join(head(rb), head(rr))).is_none())) {
+                    (!((xal_kind_join(head(rb), head(rr))).is_none()))) {
                     cons(
                         xal_kind_join(head(rb), head(rr)),
                         concat("(if _h : ", tail(rc), " then ", tail(rb), " else ", tail(rr), ")")
@@ -1640,7 +1640,7 @@ pub fn xal_typed_case_clauses(clauses: Val, svar: Val, sref: Val, sk: Val, vt: V
                 } else {
                     rb0
                 };
-                if ((!rb.is_none()) && (!rr.is_none()) && (!(xal_kind_join(head(rb), head(rr))).is_none())) {
+                if ((!rb.is_none()) && (!rr.is_none()) && (!((xal_kind_join(head(rb), head(rr))).is_none()))) {
                     cons(
                         xal_kind_join(head(rb), head(rr)),
                         concat("(if _h : ", cstr, " then ", tail(rb), " else ", tail(rr), ")")
@@ -1777,7 +1777,7 @@ pub fn xal_clauses_have_fallback_p(clauses: Val, tenv: Val) -> Val {
         let cl = (if vecp(item) { al_at(item, 0) } else { item });
         let from_or = (if vecp(item) { al_at(item, 1) } else { None });
         let sr = xal_split_match_clause(cl);
-        if ((!(al_at(sr, 0)).is_none()) && (al_at(sr, 2)).is_none()) {
+        if ((!((al_at(sr, 0)).is_none())) && (al_at(sr, 2)).is_none()) {
             let p = al_at(sr, 1);
             if ((!(al_truthy(&(from_or)) && al_truthy(&(xal_pat_or_lit_t_p(p))))) &&
                 (al_truthy(&(xal_pat_irrefutable_p(p, tenv))) || (al_eq(p, true) && pairp(clauses)))) {
@@ -1799,7 +1799,7 @@ pub fn xal_clauses_collect_top_ctors(clauses: Val, tenv: Val, m: Val) -> Val {
         let item = head(clauses);
         let cl = (if vecp(item) { al_at(item, 0) } else { item });
         let sr = xal_split_match_clause(cl);
-        if ((!(al_at(sr, 0)).is_none()) && (al_at(sr, 2)).is_none()) {
+        if ((!((al_at(sr, 0)).is_none())) && (al_at(sr, 2)).is_none()) {
             let vn = xal_pat_top_ctor_covered(al_at(sr, 1), tenv);
             xal_clauses_collect_top_ctors(tail(clauses), tenv, (if vn.is_none() { m } else { map_put(m, vn, true) }))
         } else {
@@ -2327,7 +2327,7 @@ pub fn xal_match_clauses_have_guard_p(clauses: Val) -> Val {
         let item = head(clauses);
         let cl = (if vecp(item) { al_at(item, 0) } else { item });
         let sr = xal_split_match_clause(cl);
-        if ((!(al_at(sr, 0)).is_none()) && (!(al_at(sr, 2)).is_none())) {
+        if ((!((al_at(sr, 0)).is_none())) && (!((al_at(sr, 2)).is_none()))) {
             true
         } else {
             xal_match_clauses_have_guard_p(tail(clauses))
@@ -2343,8 +2343,8 @@ pub fn xal_match_clauses_bind_sym_p(clauses: Val, sym_2: Val, vmap: Val) -> Val 
         let item = head(clauses);
         let cl = (if vecp(item) { al_at(item, 0) } else { item });
         let sr = xal_split_match_clause(cl);
-        if ((!(al_at(sr, 0)).is_none()) &&
-            (!(member(sym_2, xal_collect_pat_vars(al_at(sr, 1), vmap, None))).is_none())) {
+        if ((!((al_at(sr, 0)).is_none())) &&
+            (!((member(sym_2, xal_collect_pat_vars(al_at(sr, 1), vmap, None))).is_none()))) {
             true
         } else {
             xal_match_clauses_bind_sym_p(tail(clauses), sym_2, vmap)
@@ -3083,7 +3083,7 @@ pub fn xal_typed_expr(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: Val, 
     xal_opt_coerce_res(if (pairp(expr) &&
             symbolp(head(expr)) &&
             (!vt.contains_key(head(expr))) &&
-            (!(xal_t21a_pred_nt(head(expr), xal_tenv_smap(tenv))).is_none())) {
+            (!((xal_t21a_pred_nt(head(expr), xal_tenv_smap(tenv))).is_none()))) {
         r
     } else {
         xal_taint_result(expr, tsigs, r)
@@ -3757,7 +3757,7 @@ fn xal_typed_expr_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, t
             } else {
                 rn0
             };
-            if ((!rn.is_none()) && (!rs.is_none()) && (!(xal_kind_join(head(rn), head(rs))).is_none())) {
+            if ((!rn.is_none()) && (!rs.is_none()) && (!((xal_kind_join(head(rn), head(rs))).is_none()))) {
                 cons(
                     xal_kind_join(head(rn), head(rs)),
                     concat("(match ", lv, " with | none => ", tail(rn), " | some ", lv, " => ", tail(rs), ")")
@@ -3781,7 +3781,7 @@ fn xal_typed_expr_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, t
                 (!rt.is_none()) &&
                 (!rf.is_none()) &&
                 al_truthy(&(xal_boolish_p(rc))) &&
-                (!(xal_kind_join(head(rt), head(rf))).is_none())) {
+                (!((xal_kind_join(head(rt), head(rf))).is_none()))) {
                 cons(
                     xal_kind_join(head(rt), head(rf)),
                     concat("(if _h : ", tail(rc), " then ", tail(rt), " else ", tail(rf), ")")
@@ -3830,7 +3830,7 @@ fn xal_typed_expr_call(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, tenv
         xal_typed_expr_adt(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap, smap, dmap)
     } else if ((!sop.is_none()) && sop.contains_key(hd)) {
         xal_typed_expr_struct(hd, args, len_2, vt, tsigs, tenv, expected_k, sop, smap, dmap)
-    } else if ((!vt.contains_key(hd)) && (!(xal_t21a_pred_nt(hd, smap)).is_none())) {
+    } else if ((!vt.contains_key(hd)) && (!((xal_t21a_pred_nt(hd, smap)).is_none()))) {
         xal_t21a_typed_pred(xal_t21a_pred_nt(hd, smap), args, vt, tsigs, tenv)
     } else if tsigs.contains_key(hd) {
         let sig = tsigs.get(hd);

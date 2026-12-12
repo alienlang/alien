@@ -1645,7 +1645,7 @@ def xal_t12_let_binders(binds: Any, counts: dict[Any, int], als: dict[Any, Any])
         b = head(binds)
         lp = (xal_let_lhs_parts(head(b)) if (pairp(b) and al_num_eq(xal_proper_list_len(b), 2)) else None)
         if (lp is None):
-            return xal_t12_let_binders(tail(binds), xal_t12_bump(counts, xal_let_lhs_sym(head(b))), als)
+            return xal_t12_let_binders(tail(binds), (xal_t12_bump(counts, xal_let_lhs_sym(head(b))) if pairp(b) else counts), als)
         else:
             v = al_at(lp, 0)
             rhs = head(tail(b))

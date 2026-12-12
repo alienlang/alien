@@ -1431,7 +1431,7 @@ private fun xavFpmEqLoop(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap): Boolean {
         ks == null -> {
             return true
         }
-        run {
+        (run {
             val k = ks.first
             (b.containsKey(k) &&
                 run {
@@ -1439,7 +1439,7 @@ private fun xavFpmEqLoop(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap): Boolean {
                     val vb = b[k]
                     (va == vb || va == vb)
                 })
-        } != null -> {
+        }) != null -> {
             return xavFpmEqLoop(ks.second, a, b)
         }
         else -> {
@@ -1649,10 +1649,10 @@ fun xavInstRwMasks(ins: Any?): Any? {
         77L -> {
             return listOf(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0L, 0L)
         }
-        79L, 92L -> {
+        79L, 92L, 259L -> {
             return listOf(xavBitm(xavI2(ins)), 0L, 0L, xavBitm(xavI1(ins)))
         }
-        80L, 84L, 93L, 132L -> {
+        80L, 84L, 93L, 132L, 260L -> {
             return listOf(0L, xavBitm(xavI1(ins)), xavBitm(xavI2(ins)), 0L)
         }
         81L, 95L, 97L, 106L, 111L, 114L, 121L, 126L, 127L, 134L -> {
@@ -1734,7 +1734,7 @@ fun xavInstRwMasks(ins: Any?): Any? {
                 return listOf(0L, 0L, xavBitm(s1) or xavBitm(s2), xavBitm(d))
             }
         }
-        164L, 165L, 166L, 167L, 173L, 214L, 225L, 226L -> {
+        164L, 165L, 166L, 167L, 173L, 214L, 225L, 226L, 253L, 254L, 255L, 256L, 258L -> {
             return listOf(0L, 0L, xavBitm(xavI2(ins)), xavBitm(xavI1(ins)))
         }
         168L -> {
@@ -1757,7 +1757,7 @@ fun xavInstRwMasks(ins: Any?): Any? {
         171L -> {
             return listOf(xavBitm(xavI2(ins)), 0L, 0L, xavBitm(xavI1(ins)))
         }
-        172L, 174L -> {
+        172L, 174L, 249L, 250L, 251L, 252L, 257L -> {
             return listOf(0L, 0L, xavBitm(xavI2(ins)) or xavBitm(xavI3(ins)), xavBitm(xavI1(ins)))
         }
         175L, 176L -> {
@@ -2107,23 +2107,23 @@ fun xavMemAccessInfo(ins: Any?): Any? {
 fun xavStaticDataTagP(lbl: Any?, tag: Long, codeLbls: XaiStrSet): Boolean {
     if (!stringp(lbl) ||
         (codeLbls != null && codeLbls.containsKey(xavLblKey(lbl))) ||
-        xavAmirUserNsP(lbl, "xfn_") != null ||
-        xavAmirUserNsP(lbl, "xfn:") != null ||
+        (xavAmirUserNsP(lbl, "xfn_")) != null ||
+        (xavAmirUserNsP(lbl, "xfn:")) != null ||
         lbl == "rt_clo_name" ||
         lbl == "rt_clo_name_in_table") {
         return null
     } else {
         when (tag) {
             2L -> {
-                return (xavAmirUserNsP(lbl, "xstr_") != null || xavAmirUserNsP(lbl, "xbx_db_") != null)
+                return ((xavAmirUserNsP(lbl, "xstr_")) != null || (xavAmirUserNsP(lbl, "xbx_db_")) != null)
             }
             4L -> {
-                return (xavAmirUserNsP(lbl, "xclo_") != null ||
-                    xavAmirUserNsP(lbl, "xclo:") != null ||
-                    xavStrStartsWithP(lbl, "rt_clo_") != null)
+                return ((xavAmirUserNsP(lbl, "xclo_")) != null ||
+                    (xavAmirUserNsP(lbl, "xclo:")) != null ||
+                    (xavStrStartsWithP(lbl, "rt_clo_")) != null)
             }
             5L -> {
-                return (xavAmirUserNsP(lbl, "xbx_df64_") != null || xavAmirUserNsP(lbl, "xbx_dtv_") != null)
+                return ((xavAmirUserNsP(lbl, "xbx_df64_")) != null || (xavAmirUserNsP(lbl, "xbx_dtv_")) != null)
             }
             else -> {
                 return null
@@ -2138,9 +2138,9 @@ fun xavRripNonfxLblP(lbl: Any?): Any? {
     return (stringp(lbl) &&
         (lbl == "rt_val_t" ||
             lbl == "rt_val_empty_str" ||
-            xavAmirUserNsP(lbl, "xsym_") != null ||
-            xavAmirUserNsP(lbl, "xbig_") != null ||
-            xavAmirUserNsP(lbl, "xq_") != null))
+            (xavAmirUserNsP(lbl, "xsym_")) != null ||
+            (xavAmirUserNsP(lbl, "xbig_")) != null ||
+            (xavAmirUserNsP(lbl, "xq_")) != null))
 }
 
 // Runtime helpers known to return non-fixnum tagged pointers (never fixnums)
@@ -2163,7 +2163,7 @@ fun xavRtNonfxRetP(tgt: Any?): Any? {
 fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, rsp: Long, framed: Boolean, nslots: Long, vk: Long, rslots: XaiRslotsMap, r10Alloc: Boolean, nfx: Long, codeLbls: XaiStrSet, fpm: XaiFpMap): Any? {
     val op = ins.first
     when (op) {
-        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 177L, 183L, 235L, 236L, 245L, 246L, 247L -> {
+        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 177L, 183L, 235L, 236L, 245L, 246L, 247L, 260L -> {
             val d = xavI1(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
@@ -2182,7 +2182,7 @@ fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, 
                 xavI1(prevIns) == dst &&
                 xavI2(prevIns) == cnt &&
                 xavVkGet(prevVk, dst) == 1L &&
-                !(xavNfxP(prevNfx, dst) != null))
+                !((xavNfxP(prevNfx, dst)) != null))
             when {
                 cnt == 0L -> {
                     return Triple(vk, rslots, nfx)
@@ -2211,7 +2211,7 @@ fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, 
                     cnt >= 3L -> {
                         1L
                     }
-                    (cur == 2L || xavNfxP(nfx, dst) != null) -> {
+                    (cur == 2L || (xavNfxP(nfx, dst)) != null) -> {
                         2L
                     }
                     cur == 1L -> {
@@ -2241,7 +2241,7 @@ fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, 
                     (imm and 7L) == 0L -> {
                         1L
                     }
-                    (sk == 2L || xavNfxP(nfx, src) != null) -> {
+                    (sk == 2L || (xavNfxP(nfx, src)) != null) -> {
                         2L
                     }
                     sk == 1L -> {
@@ -2373,7 +2373,7 @@ private fun xavUpdateVkindMem(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                             (sk == 2L || sk == 0L) -> {
                                 return Triple(vk, xavRsPut(rslots, roff, true), nfx)
                             }
-                            xavNfxP(nfx, src) != null -> {
+                            (xavNfxP(nfx, src)) != null -> {
                                 return Triple(vk, xavRsPut(rslots, roff, "nfx"), nfx)
                             }
                             else -> {
@@ -2462,7 +2462,7 @@ private fun xavUpdateVkindMem(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                     val rt = xavRsGet(rslots, roff)
                     (rt == "nfx" || rt == "nfx-nil")
                 })
-            val dnfx = if (op == 74L) (ln != null || xavNfxP(nfx, 0L) != null) else ln
+            val dnfx = if (op == 74L) (ln != null || (xavNfxP(nfx, 0L)) != null) else ln
             val nrslots = if (fp != null) xavTaintStoreRange(roff, roff + 8L, rslots) else rslots
             return Triple(xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx))
         }
@@ -2557,7 +2557,7 @@ private fun xavUpdateVkindMem(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                     d,
                     run {
                         when {
-                            (dk == 2L || sk == 2L || xavNfxP(nfx, d) != null || xavNfxP(nfx, s) != null) -> {
+                            (dk == 2L || sk == 2L || (xavNfxP(nfx, d)) != null || (xavNfxP(nfx, s)) != null) -> {
                                 2L
                             }
                             (dk == 1L && sk == 1L) -> {
@@ -2585,7 +2585,7 @@ private fun xavUpdateVkindMem(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                 d,
                 run {
                     when {
-                        (dk == 2L || sk == 2L || xavNfxP(nfx, d) != null || xavNfxP(nfx, s) != null) -> {
+                        (dk == 2L || sk == 2L || (xavNfxP(nfx, d)) != null || (xavNfxP(nfx, s)) != null) -> {
                             2L
                         }
                         (dk == 1L && sk == 1L) -> {
@@ -2627,17 +2627,17 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                         run {
                             val pk = xavVkGet(prevVk, d)
                             ((pk == 1L || pk == 3L) &&
-                                !(xavNfxP(prevNfx, d) != null) &&
+                                !((xavNfxP(prevNfx, d)) != null) &&
                                 (sk == 1L || sk == 3L) &&
-                                !(xavNfxP(nfx, s) != null))
+                                !((xavNfxP(nfx, s)) != null))
                         }) ||
                     (nth(1L, prevIns) == s &&
                         run {
                             val pk = xavVkGet(prevVk, s)
                             ((pk == 1L || pk == 3L) &&
-                                !(xavNfxP(prevNfx, s) != null) &&
+                                !((xavNfxP(prevNfx, s)) != null) &&
                                 (dk == 1L || dk == 3L) &&
-                                !(xavNfxP(nfx, d) != null))
+                                !((xavNfxP(nfx, d)) != null))
                         })))
             return Triple(xavVkSet(
                 vk,
@@ -2653,7 +2653,7 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
                         xavImmMovP(prevIns, d, s) -> {
                             xavImulImmKind(nth(2L, prevIns))
                         }
-                        (dk == 2L || sk == 2L || xavNfxP(nfx, d) != null || xavNfxP(nfx, s) != null) -> {
+                        (dk == 2L || sk == 2L || (xavNfxP(nfx, d)) != null || (xavNfxP(nfx, s)) != null) -> {
                             2L
                         }
                         (dk == 1L && sk == 1L) -> {
@@ -2671,7 +2671,7 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
             val dk = xavVkGet(vk, d)
             val k = run {
                 when {
-                    (dk == 2L || xavNfxP(nfx, d) != null) -> {
+                    (dk == 2L || (xavNfxP(nfx, d)) != null) -> {
                         2L
                     }
                     dk == 1L -> {
@@ -2721,7 +2721,7 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
         76L -> {
             val d = nth(2L, ins)
             val s = nth(3L, ins)
-            return Triple(xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, (xavNfxP(nfx, d) != null || xavNfxP(nfx, s) != null)))
+            return Triple(xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, ((xavNfxP(nfx, d)) != null || (xavNfxP(nfx, s)) != null)))
         }
         54L, 55L -> {
             return Triple(xavVkSet(xavVkSet(xavVkSet(vk, 1L, 2L), 6L, 2L), 7L, 2L), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 1L), 6L), 7L))
@@ -2734,8 +2734,8 @@ private fun xavUpdateVkindAlu(ins: List<Any?>, prevIns: Any?, prevVk: Long, prev
             val k = run {
                 if (xavVkGet(vk, 0L) == 2L ||
                     xavVkGet(vk, r) == 2L ||
-                    xavNfxP(nfx, 0L) != null ||
-                    xavNfxP(nfx, r) != null) {
+                    (xavNfxP(nfx, 0L)) != null ||
+                    (xavNfxP(nfx, r)) != null) {
                     2L
                 } else {
                     3L
@@ -2790,7 +2790,7 @@ fun xavGprWriteSuperset(ins: List<Any?>): Long {
         19L -> {
             return xavBitm(xavI1(ins)) or 16L
         }
-        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 60L, 71L, 75L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 136L, 142L, 144L, 150L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 230L, 231L, 232L, 234L, 237L, 239L, 240L, 241L, 242L -> {
+        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 60L, 71L, 75L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 136L, 142L, 144L, 150L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 230L, 231L, 232L, 234L, 237L, 239L, 240L, 241L, 242L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L, 259L -> {
             return 0L
         }
         else -> {
@@ -3022,7 +3022,7 @@ fun xavImplIdiomW(imap: XaiInstVec, lo: Long, idx: Long, f: Long): Long {
 // True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
 private fun xavSlotEqPureOpP(op: Long): Boolean {
     when (op) {
-        0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 16L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 31L, 34L, 35L, 36L, 38L, 40L, 42L, 44L, 52L, 56L, 60L, 63L, 69L, 70L, 75L, 76L, 78L, 79L, 80L, 81L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 95L, 97L, 99L, 100L, 101L, 102L, 114L, 116L, 117L, 118L, 119L, 120L, 135L, 139L, 140L, 141L, 143L, 145L, 148L, 152L, 153L, 154L, 155L, 156L, 157L, 163L, 168L, 169L, 170L, 179L, 180L, 181L, 184L, 185L, 187L, 192L, 193L, 195L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 245L, 246L, 247L -> {
+        0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 16L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 31L, 34L, 35L, 36L, 38L, 40L, 42L, 44L, 52L, 56L, 60L, 63L, 69L, 70L, 75L, 76L, 78L, 79L, 80L, 81L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 95L, 97L, 99L, 100L, 101L, 102L, 114L, 116L, 117L, 118L, 119L, 120L, 135L, 139L, 140L, 141L, 143L, 145L, 148L, 152L, 153L, 154L, 155L, 156L, 157L, 163L, 168L, 169L, 170L, 179L, 180L, 181L, 184L, 185L, 187L, 192L, 193L, 195L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 245L, 246L, 247L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L, 259L, 260L -> {
             return true
         }
         else -> {
@@ -3721,7 +3721,7 @@ private fun xavZeroGuardShape(imap: XaiInstVec, s: Long, i0: Long): Triple<Long,
             numberp(nth(1L, ins1)) &&
             numberp(nth(2L, ins1)) &&
             !(f64p(nth(2L, ins1))) &&
-            xavI32OkP(nth(2L, ins1)) != null &&
+            (xavI32OkP(nth(2L, ins1))) != null &&
             (nth(2L, ins1) and 7L) == 0L) -> {
             return Triple(nth(1L, ins1), cc0, true)
         }
@@ -3729,7 +3729,7 @@ private fun xavZeroGuardShape(imap: XaiInstVec, s: Long, i0: Long): Triple<Long,
             numberp(nth(1L, ins1)) &&
             numberp(nth(2L, ins1)) &&
             !(f64p(nth(2L, ins1))) &&
-            xavI32OkP(nth(2L, ins1)) != null) -> {
+            (xavI32OkP(nth(2L, ins1))) != null) -> {
             return Triple(nth(1L, ins1), cc0, null)
         }
         (op1 == 141L && numberp(nth(1L, ins1)) && (i0 - 2L) >= s) -> {
@@ -3827,7 +3827,7 @@ fun xavNonnilGuardEdge(imap: XaiInstVec, s: Long, e: Long, l2b: XaiStrIntMap, fa
                 numberp(nth(1L, ins1)) &&
                 numberp(nth(2L, ins1)) &&
                 !(f64p(nth(2L, ins1))) &&
-                xavI32OkP(nth(2L, ins1)) != null) {
+                (xavI32OkP(nth(2L, ins1))) != null) {
                 nth(1L, ins1)
             } else {
                 -1L
@@ -4010,7 +4010,7 @@ fun xavA64RoLoadBoundedP(ins: List<Any?>, bc: Long, ub0: Long): Boolean {
             return (rem > 0L &&
                 ub > 0L &&
                 fixnump(sh) != null &&
-                run {
+                (run {
                     when {
                         sh == 0L -> {
                             ((ub - 1L) + w) <= rem
@@ -4022,7 +4022,7 @@ fun xavA64RoLoadBoundedP(ins: List<Any?>, bc: Long, ub0: Long): Boolean {
                             null
                         }
                     }
-                } != null)
+                }) != null)
         }
         else -> {
             return null
@@ -4213,9 +4213,10 @@ fun xavA64HpPreStep(ins: List<Any?>, hpPre: XaiIntIntMap, consts: XaiIntIntMap, 
                 (op == "ubfm" &&
                     fixnump(xavI3(ins)) != null &&
                     fixnump(xavI4(ins)) != null &&
-                    xavI3(ins) >= 33L &&
+                    xavI3(ins) >= 1L &&
                     xavI3(ins) <= 61L &&
-                    xavI3(ins) == (xavI4(ins) + 1L)) -> {
+                    xavI4(ins) >= 0L &&
+                    xavI4(ins) < xavI3(ins)) -> {
                     xavBit(rd)
                 }
                 (op == "mov-rr" &&
@@ -4323,7 +4324,7 @@ fun xavA64ConstsInvalCset(consts: XaiIntIntMap, wmask: Long): XaiIntIntMap {
                 m
             }
         }; val mf_init = consts; val mf_map = consts; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
-        if (run { val mf_fn = { a: Boolean, k: Long, _v -> (a || (k >= 5000L && k < 5030L)) }; val mf_init = null; val mf_map = c1; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } } != null) {
+        if ((run { val mf_fn = { a: Boolean, k: Long, _v -> (a || (k >= 5000L && k < 5030L)) }; val mf_init = null; val mf_map = c1; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null) {
             return c1
         } else {
             return (c1 - 5030L)
@@ -4426,8 +4427,8 @@ private fun xavA64ImapFind(entries: List<Any?>, idx: Long): Any? {
         val e = entries.first
         if (pairp(e) &&
             xavListLen(e) >= 5L &&
-            fixnump(nth(3L, e)) != null &&
-            fixnump(nth(4L, e)) != null &&
+            (fixnump(nth(3L, e))) != null &&
+            (fixnump(nth(4L, e))) != null &&
             nth(3L, e) <= idx &&
             idx < nth(4L, e)) {
             return Pair(nth(0L, e), nth(1L, e))
@@ -4448,7 +4449,7 @@ private fun xavA64ScanXstrFn(insts: List<Any?>, idx: Long, entries: List<Any?>, 
             ins.first == "adr-lbl-add" &&
             xavI3(ins) == 2L &&
             stringp(xavI2(ins)) &&
-            xavAmirUserNsP(xavI2(ins), "xstr_") != null) {
+            (xavAmirUserNsP(xavI2(ins), "xstr_")) != null) {
             val lbl = xavI2(ins)
             val loc = xavA64ImapFind(entries, idx)
             val bl = run {
@@ -4513,7 +4514,7 @@ private fun xavA64InstsHasXstrP(insts: List<Any?>, fl: Long): Boolean {
                     (op == "adr-lbl-add" &&
                         xavI3(ins) == 2L &&
                         stringp(xavI2(ins)) &&
-                        xavAmirUserNsP(xavI2(ins), "xstr_") != null) -> {
+                        (xavAmirUserNsP(xavI2(ins), "xstr_")) != null) -> {
                         fl or 1L
                     }
                     ((op == "add-i" && fixnump(xavI3(ins)) != null && xavI3(ins) >= 14L) ||
@@ -4796,7 +4797,7 @@ fun xavA64SaSpoffStore(op: String, ins: List<Any?>, spRel: Long, spOff: Any?, sp
                 xavI2(ins) == 29L &&
                 xavI3(ins) < 0L &&
                 fixnump(xavI1(ins)) != null &&
-                xavA64TcmNt5P(tcm, xavI1(ins)) != null &&
+                (xavA64TcmNt5P(tcm, xavI1(ins))) != null &&
                 !((xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5) and 1024L) == 0L)) -> {
                 ((if (so1a == null) emptyMap() else so1a) + (380L to xavI3(ins)))
             }
@@ -4805,10 +4806,10 @@ fun xavA64SaSpoffStore(op: String, ins: List<Any?>, spRel: Long, spOff: Any?, sp
             }
             (so1a != null &&
                 so1a.containsKey(380L) &&
-                run {
+                (run {
                     val (isSt, b, lo, hi) = xavA64StoreSpan(ins)
                     (isSt != null && b == 29L && lo < (so1a[380L] + 8L) && hi > so1a[380L])
-                } != null) -> {
+                }) != null) -> {
                 (so1a - 380L)
             }
             else -> {
@@ -5077,9 +5078,9 @@ fun xavA64MvFlagsActiveP(op: Any?, ins: List<Any?>, f0b: Long, isCall: Boolean, 
 // True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
 fun xavA64WordBitOverlapP(m: XaiIntIntMap, lo: Long, hi: Long, bit: Long): Boolean {
     return (m.size > 0L &&
-        run { val mf_fn = { acc: Boolean, k: Long, v ->
+        (run { val mf_fn = { acc: Boolean, k: Long, v ->
             (acc || (k < hi && (k + 8L) > lo && !((v and bit) == 0L)))
-        }; val mf_init = null; val mf_map = m; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } } != null)
+        }; val mf_init = null; val mf_map = m; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null)
 }
 
 // Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.

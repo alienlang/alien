@@ -121,7 +121,7 @@ object AcrGrpcStream {
             return true
         } else {
             val end = Gc.imin(data.length, off + 262144L)
-            return (Gt.trWriteAll(tr, sub(data, off, end), ms) != null && gsWriteLoopImpl(tr, data, end, ms))
+            return ((Gt.trWriteAll(tr, sub(data, off, end), ms)) != null && gsWriteLoopImpl(tr, data, end, ms))
         }
     }
 
@@ -497,7 +497,7 @@ object AcrGrpcStream {
                     (!(status == 200L) && (code < 0L || code == 0L)) -> {
                         return GrpcStreamResponse(Gc.grpcHttpStatusToCode(status), "HTTP status " + status.toString(), null, headers, trailers)
                     }
-                    (!(Gc.grpcContentTypeP(hdrs.getOrDefault("content-type", "")) != null) &&
+                    (!((Gc.grpcContentTypeP(hdrs.getOrDefault("content-type", ""))) != null) &&
                         (code < 0L || code == 0L)) -> {
                         return GrpcStreamResponse(2L, "invalid response content-type", null, headers, trailers)
                     }
@@ -924,7 +924,7 @@ object AcrGrpcStream {
             return st
         } else {
             val s = ss[sid]
-            val s1 = (s.copy(done = true)).copy(status = status).copy(message = message).copy(trailers = trailers)
+            val s1 = (((s.copy(done = true)).copy(status = status)).copy(message = message)).copy(trailers = trailers)
             gcAckBool(s1.sendWaiter, null)
             gcAckBool(s1.closeWaiter, null)
             val rw = s1.recvWaiter
@@ -982,7 +982,7 @@ object AcrGrpcStream {
                 val done = noff >= head.size
                 val restOut = if (done != null) mqPop(out0).second else out0
                 val closeNow = (mqEmptyP(restOut) && s.localClosing != null)
-                val s1 = (s.copy(sendWin = s.sendWin - avail)).copy(out = restOut).copy(outOff = if (done != null) 0L else noff).copy(outBytes = s.outBytes - avail).copy(localClosed = closeNow)
+                val s1 = ((((s.copy(sendWin = s.sendWin - avail)).copy(out = restOut)).copy(outOff = if (done != null) 0L else noff)).copy(outBytes = s.outBytes - avail)).copy(localClosed = closeNow)
                 val frame = H2.acrH2EncodeFrame(0L, if (closeNow != null) 1L else 0L, sid, sub(head, off, noff))
                 val st1 = gcPush(st.copy(connSendWin = st.connSendWin - avail), frame)
                 return GcPass(gcPut(st1, sid, s1), true)
@@ -1324,7 +1324,7 @@ object AcrGrpcStream {
             (!(httpStatus == 200L) && (code < 0L || code == 0L)) -> {
                 return Pair(Gc.grpcHttpStatusToCode(httpStatus), "HTTP status " + httpStatus.toString())
             }
-            (!(Gc.grpcContentTypeP(hdrs.getOrDefault("content-type", "")) != null) &&
+            (!((Gc.grpcContentTypeP(hdrs.getOrDefault("content-type", ""))) != null) &&
                 (code < 0L || code == 0L)) -> {
                 return Pair(2L, "invalid response content-type")
             }
@@ -1446,7 +1446,7 @@ object AcrGrpcStream {
                                 val popRes = if (deliver != null) mqPop(mq1) else Pair(null, mq1)
                                 val popM = popRes.first
                                 val remMq = popRes.second
-                                val s1 = (s.copy(recvWin = swin)).copy(unacked = s.unacked + n).copy(inBuf = fr.buf).copy(inMsgs = remMq).copy(recvWaiter = if (deliver != null) null else rw).copy(recvBytes = nbytes)
+                                val s1 = (((((s.copy(recvWin = swin)).copy(unacked = s.unacked + n)).copy(inBuf = fr.buf)).copy(inMsgs = remMq)).copy(recvWaiter = if (deliver != null) null else rw)).copy(recvBytes = nbytes)
                                 val st1 = gcCreditStream(gcPut(st0, sid, s1), sid)
                                 if (deliver != null && popM != null) {
                                     gcAckRecv(rw, GrpcRecvItem.Grpcrecvmsg(popM))
@@ -1636,7 +1636,7 @@ object AcrGrpcStream {
                         }
                         else -> {
                             return gcFinishHeaders(
-                                (st.copy(contSid = 0L)).copy(contChunks = null).copy(contEs = null),
+                                ((st.copy(contSid = 0L)).copy(contChunks = null)).copy(contEs = null),
                                 sid,
                                 bytesConcat(reverse(chunks)),
                                 st.contEs
@@ -1661,7 +1661,7 @@ object AcrGrpcStream {
                     if (eh != null) {
                         return gcFinishHeaders(st, sid, block, es)
                     } else {
-                        return (st.copy(contSid = sid)).copy(contChunks = listOf(block)).copy(contEs = es)
+                        return ((st.copy(contSid = sid)).copy(contChunks = listOf(block))).copy(contEs = es)
                     }
                 }
             }
@@ -1879,7 +1879,7 @@ object AcrGrpcStream {
         val __match = gsDecodeFrameImpl(buf)
         when {
             else -> {
-                if (!(Gt.grpcSend(coord, GcMsg.Gcinframe(frame)) != null)) {
+                if (!((Gt.grpcSend(coord, GcMsg.Gcinframe(frame))) != null)) {
                     return "coord-gone"
                 } else {
                     val __msg = alRecvTimeout(20000L) // recv-match
@@ -1915,7 +1915,7 @@ object AcrGrpcStream {
             when {
                 __msg is GcMsg.Gcinframe -> {
                     val frame = __msg.frame
-                    if (Gt.grpcSend(reader, GcReadAck.Gcreadnext) != null) {
+                    if ((Gt.grpcSend(reader, GcReadAck.Gcreadnext)) != null) {
                         return gcOnFrame(st, frame)
                     } else {
                         gcShutdown(st, "reader unavailable")
@@ -2034,7 +2034,7 @@ object AcrGrpcStream {
         val initWire = H2.acrH2Preface() + H2.acrH2FrameSettings(listOf(Pair(2L, 0L), Pair(4L, gcStreamWin()), Pair(5L, 16384L), Pair(6L, 65536L))) + H2.acrH2FrameWindowUpdate(0L, gcConnWin() - 65535L)
         val mr = if (maxRecv > 0L) Gc.imin(maxRecv, 16777216L) else 4194304L
         val ms = if (maxSend > 0L) Gc.imin(maxSend, 16777216L) else 4194304L
-        if (!(Gt.trWriteAll(tr, initWire, 10000L) != null)) {
+        if (!((Gt.trWriteAll(tr, initWire, 10000L)) != null)) {
             Gt.trClose(tr)
             return null
         } else {
@@ -2376,8 +2376,8 @@ object AcrGrpcStream {
     // !caps: (!io !actors !try)
     private fun gsHandoff(mgr: Any? /* pid<GsMgrMsg> */, tr: H2.H2transport, pc: String): Boolean {
         val deadline = Net.acrMonotonicNs() + 1000000000L
-        if (Gt.grpcSend(mgr, GsMgrMsg.Gsmgraccept(tr, pc, self(), deadline)) != null &&
-            run {
+        if ((Gt.grpcSend(mgr, GsMgrMsg.Gsmgraccept(tr, pc, self(), deadline))) != null &&
+            (run {
                 val __msg = alRecv() // recv-match
                 when {
                     __msg is GsAcceptAck.Gsacceptacked && __msg.deadline == deadline -> {
@@ -2393,7 +2393,7 @@ object AcrGrpcStream {
                         null
                     }
                 }
-            } != null) {
+            }) != null) {
             return true
         } else {
             Gt.trClose(tr)

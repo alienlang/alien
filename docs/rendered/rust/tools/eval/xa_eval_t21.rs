@@ -1190,7 +1190,11 @@ fn xae_t21_mentioned_p(v: String, occs: Val) -> bool {
             true
         } else {
             al_or(
-                (if al_truthy(&(xae_t21_vlin_p(slot))) { (!(assoc(v, nth(2, slot))).is_none()) } else { None }),
+                if al_truthy(&(xae_t21_vlin_p(slot))) {
+                    (!((assoc(v, nth(2, slot))).is_none()))
+                } else {
+                    None
+                },
                 || xae_t21_mentioned_p(v, tail(occs))
             )
         }

@@ -55,7 +55,7 @@ fun xaQqMkCons(a: Any?, b: Any?): Any? {
             b.first == "quote" &&
             pairp(b.second) &&
             b.second.second == null &&
-            xaProperListP(nth(1L, b)) != null) -> {
+            (xaProperListP(nth(1L, b))) != null) -> {
             return listOf("__xa_b_append", listOf("__xa_b_list", a), b)
         }
         else -> {
@@ -260,10 +260,10 @@ fun xaMacParamsBindMapP(ps: Any?): Any? {
         pairp(ps) == null -> {
             return null
         }
-        run {
+        (run {
             val p = ps.first
             (xaMacSymIsMapP(p) != null || (pairp(p) && xaMacSymIsMapP(p.first) != null))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -278,10 +278,10 @@ fun xaMacBndsBindMapP(bs: Any?): Any? {
         pairp(bs) == null -> {
             return null
         }
-        run {
+        (run {
             val b = bs.first
             (pairp(b) && xaMacSymIsMapP(xaMacBndVar(b)) != null)
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -304,8 +304,8 @@ fun xaMacFormsDefMapP(forms: Any?): Any? {
         if (pairp(f) &&
             symbolp(f.first) &&
             pairp(f.second) &&
-            xaStrIn(stringDowncase(f.first.toString()), "def", "def-", "defun", "defun-local", "defvar") != null &&
-            xaMacSymIsMapP(xaDefHdrName(nth(1L, f))) != null) {
+            (xaStrIn(stringDowncase(f.first.toString()), "def", "def-", "defun", "defun-local", "defvar")) != null &&
+            (xaMacSymIsMapP(xaDefHdrName(nth(1L, f)))) != null) {
             return true
         } else {
             return xaMacFormsDefMapP(forms.second)
@@ -365,7 +365,7 @@ fun xaMacRwEval(expr: Any?, kstk: Any?, stbl: Any?, gid: Any?): Any? {
                 }
                 hn == "lambda" -> {
                     val lh = xaParseLambdaHdr(args)
-                    val pfx = if (nth(2L, lh) != null) listOf(hd, nth(0L, lh), "->", nth(3L, lh)) else listOf(hd, nth(0L, lh))
+                    val pfx = if ((nth(2L, lh)) != null) listOf(hd, nth(0L, lh), "->", nth(3L, lh)) else listOf(hd, nth(0L, lh))
                     val sc = xaMacWithMapShad(xaMacParamsBindMapP(nth(0L, lh)), stbl, Pair(listOf(1L, pfx), kstk))
                     return xaMacRwList(nth(4L, lh), sc.second, sc.first, gid)
                 }
@@ -391,7 +391,7 @@ fun xaMacRwEval(expr: Any?, kstk: Any?, stbl: Any?, gid: Any?): Any? {
                 hn == "match" -> {
                     return xaMacRwEval(args.first, Pair(listOf(6L, args.second), kstk), stbl, gid)
                 }
-                xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != null -> {
+                (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != null -> {
                     val bf = xaMpatBindingForm(hn, args, gid)
                     return xaMacRwEval(bf.first, kstk, stbl, bf.second)
                 }
@@ -453,7 +453,7 @@ fun xaMacRwCont(`val`: Any?, kstk: Any?, stbl: Any?, gid: Any?): Any? {
                     return xaMacRwList(body, sc.second, sc.first, gid)
                 } else {
                     val bn = btodo.first
-                    val sc = xaMacWithMapShad((isStar != null && xaMacSymIsMapP(nth(5L, fr)) != null), stbl, rem)
+                    val sc = xaMacWithMapShad((isStar != null && (xaMacSymIsMapP(nth(5L, fr))) != null), stbl, rem)
                     return xaMacRwEval(
                         nth(1L, bn),
                         Pair(listOf(2L, hd, ndone, btodo.second, body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, sc.first)), sc.second),
@@ -617,7 +617,7 @@ fun xaMacRwGenDefun(f: Any?, stbl: Any?, gid: Any?): Any? {
             val fnstbl = if (pairp(hdr)) xaAvlPut("__fn_tparams", xaStrListToAvl(tps, null), stbl) else stbl
             val rwp = xaMacRwParamPreds(nth(2L, f), fnstbl, gid, null)
             val rwr = xaMacRwRetPred(hasret, nth(1L, sig), fnstbl, rwp.second)
-            val withcap = if (nth(2L, sig) != null) Pair(nth(3L, sig), nth(4L, sig)) else nth(4L, sig)
+            val withcap = if ((nth(2L, sig)) != null) Pair(nth(3L, sig), nth(4L, sig)) else nth(4L, sig)
             val nrest = if (hasret != null) Pair("->", Pair(rwr.first, withcap)) else withcap
             return Pair(Pair(f.first, Pair(hdr, Pair(rwp.first, nrest))), rwr.second)
         }
@@ -875,7 +875,7 @@ fun xaMacModTopStbl(inner: Any?, stbl: Any?): Any? {
         symbolp(inner.first) &&
         pairp(inner.second) &&
         pairp(nth(1L, inner)) &&
-        xaStrIn(stringDowncase(inner.first.toString()), "def", "def-", "defun", "defun-local") != null) {
+        (xaStrIn(stringDowncase(inner.first.toString()), "def", "def-", "defun", "defun-local")) != null) {
         val hi = xaParseFnHdr(nth(1L, inner), "Function error")
         return xaAvlPut("__fn_tparams", xaStrListToAvl(nth(2L, hi), null), stbl)
     } else {
@@ -967,7 +967,7 @@ fun xaMacExpandTopCounted(forms: Any?, stbl: Any?, gid: Any?, acc: Any?, lim: An
                             val rwr = xaMacRwRetPred(hasret, rawret, fnstbl, rwp.second)
                             val bodyStbl = run {
                                 val s0 = xaMacDefScopeStbl(nth(2L, f), body, fnstbl)
-                                if (xaMacParamsBindMapP(nth(2L, f)) != null && (xaSbGetVal(" ?map_shad", s0)) == null) {
+                                if ((xaMacParamsBindMapP(nth(2L, f))) != null && (xaSbGetVal(" ?map_shad", s0)) == null) {
                                     xaAvlPut(" ?map_shad", true, s0)
                                 } else {
                                     s0
@@ -1148,7 +1148,7 @@ fun xaChkBadOpHeadOpts(s: Any?, allowStash: Any?): Any? {
             }
             (low.length > 7L &&
                 sub(low, 0L, 7L) == "__xa_b_" &&
-                xaMtpShieldedBiP(sub(low, 7L, low.length)) != null) -> {
+                (xaMtpShieldedBiP(sub(low, 7L, low.length))) != null) -> {
                 return null
             }
             else -> {
@@ -1232,7 +1232,7 @@ fun xaChkDeclLoop(dstk: Any?): Any? {
         when {
             symbolp(d) -> {
                 val dn = d.toString()
-                if (xaChkBadBindP(dn, null) != null) {
+                if ((xaChkBadBindP(dn, null)) != null) {
                     error("Forbidden internal compiler op in user code: " + dn)
                 } else {
                     return xaChkDeclLoop(rem)
@@ -1274,7 +1274,7 @@ fun xaChkLetBnds(bnds: Any?, acc: Any?): Any? {
                 val _ok = run {
                     when {
                         symbolp(v) -> {
-                            if (xaChkBadBindP(v.toString(), true) != null) {
+                            if ((xaChkBadBindP(v.toString(), true)) != null) {
                                 error("Forbidden internal compiler op in user code: " + v.toString())
                             } else {
                                 true
@@ -1283,7 +1283,7 @@ fun xaChkLetBnds(bnds: Any?, acc: Any?): Any? {
                         pairp(v) -> {
                             val vn = v.first
                             if (symbolp(vn)) {
-                                val _vok = if (xaChkBadBindP(vn.toString(), true) != null) error("Forbidden internal compiler op in user code: " + vn.toString()) else true
+                                val _vok = if ((xaChkBadBindP(vn.toString(), true)) != null) error("Forbidden internal compiler op in user code: " + vn.toString()) else true
                                 xaChkDeclLoop(xaChkPushList(v.second, null))
                             } else {
                                 xaChkDeclLoop(listOf(v))
@@ -1296,7 +1296,7 @@ fun xaChkLetBnds(bnds: Any?, acc: Any?): Any? {
                 }
                 return xaChkLetBnds(bnds.second, xaChkPushExprs(b.second, null, acc))
             } else {
-                val _ok = if (symbolp(b) && xaChkBadBindP(b.toString(), true) != null) error("Forbidden internal compiler op in user code: " + b.toString()) else true
+                val _ok = if (symbolp(b) && (xaChkBadBindP(b.toString(), true)) != null) error("Forbidden internal compiler op in user code: " + b.toString()) else true
                 return xaChkLetBnds(bnds.second, acc)
             }
         }
@@ -1353,7 +1353,7 @@ fun xaChkPatLoop(pstk: Any?): Any? {
         when {
             symbolp(p) -> {
                 val pn = p.toString()
-                if (xaChkBadBindP(pn, null) != null) {
+                if ((xaChkBadBindP(pn, null)) != null) {
                     error("Forbidden internal compiler op in user code: " + pn)
                 } else {
                     return xaChkPatLoop(rem)
@@ -1370,7 +1370,7 @@ fun xaChkPatLoop(pstk: Any?): Any? {
                         (hn == "quote" || hn == "__xa_vec_lit") -> {
                             return xaChkPatLoop(rem)
                         }
-                        xaChkBadBindP(hn, null) != null -> {
+                        (xaChkBadBindP(hn, null)) != null -> {
                             error("Forbidden internal compiler op in user code: " + hd.toString())
                         }
                         else -> {
@@ -1442,7 +1442,7 @@ fun xaChkSymsOrExprs(xs: Any?, allowLicm: Any?, rem: Any?): Any? {
         }
         pairp(xs) == null -> {
             if (symbolp(xs)) {
-                if (xaChkBadBindP(xs.toString(), allowLicm) != null) {
+                if ((xaChkBadBindP(xs.toString(), allowLicm)) != null) {
                     error("Forbidden internal compiler op in user code: " + xs.toString())
                 } else {
                     return rem
@@ -1454,7 +1454,7 @@ fun xaChkSymsOrExprs(xs: Any?, allowLicm: Any?, rem: Any?): Any? {
         else -> {
             val x = xs.first
             if (symbolp(x)) {
-                if (xaChkBadBindP(x.toString(), allowLicm) != null) {
+                if ((xaChkBadBindP(x.toString(), allowLicm)) != null) {
                     error("Forbidden internal compiler op in user code: " + x.toString())
                 } else {
                     return xaChkSymsOrExprs(xs.second, allowLicm, rem)
@@ -1574,7 +1574,7 @@ fun xaChkRestTail(rest: Any?): Any? {
             error("Type error: no parameters may follow &rest")
         }
         symbolp(rest.first) -> {
-            if (xaChkBadBindP(rest.first.toString(), null) != null) {
+            if ((xaChkBadBindP(rest.first.toString(), null)) != null) {
                 error("Forbidden internal compiler op in user code: " + rest.first.toString())
             } else {
                 return true
@@ -1586,10 +1586,10 @@ fun xaChkRestTail(rest: Any?): Any? {
             pairp(rest.first.second) &&
             rest.first.second.second == null) -> {
             when {
-                xaChkBadBindP(rest.first.first.toString(), null) != null -> {
+                (xaChkBadBindP(rest.first.first.toString(), null)) != null -> {
                     error("Forbidden internal compiler op in user code: " + rest.first.first.toString())
                 }
-                xaTypeIsUniqueP(nth(1L, rest.first)) != null -> {
+                (xaTypeIsUniqueP(nth(1L, rest.first))) != null -> {
                     error("Type error: &rest parameter cannot be unique")
                 }
                 else -> {
@@ -1610,7 +1610,7 @@ fun xaChkTypedParams(ps: Any?): Any? {
             return true
         }
         pairp(ps) == null -> {
-            if (symbolp(ps) && xaChkBadBindP(ps.toString(), null) != null) {
+            if (symbolp(ps) && (xaChkBadBindP(ps.toString(), null)) != null) {
                 error("Forbidden internal compiler op in user code: " + ps.toString())
             } else {
                 return true
@@ -1623,7 +1623,7 @@ fun xaChkTypedParams(ps: Any?): Any? {
                     return xaChkRestTail(ps.second)
                 }
                 symbolp(p) -> {
-                    if (xaChkBadBindP(p.toString(), null) != null) {
+                    if ((xaChkBadBindP(p.toString(), null)) != null) {
                         error("Forbidden internal compiler op in user code: " + p.toString())
                     } else {
                         return xaChkTypedParams(ps.second)
@@ -1893,7 +1893,7 @@ fun xaChkShapeLamBindParams(ps: Any?): Any? {
                     return xaChkShapeLamBindParams(ps.second)
                 }
                 (pairp(p) && xaChkPlen(p, 0L) == 2L && symbolp(p.first) && (p.first == null) == null) -> {
-                    if (xaTypeIsUniqueP(nth(1L, p)) != null) {
+                    if ((xaTypeIsUniqueP(nth(1L, p))) != null) {
                         error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
                     } else {
                         val _b = xaBorChkLambdaParam(nth(1L, p))
@@ -2164,7 +2164,7 @@ fun xaChkShapeFormA(hn: Any?, args: Any?, n: Any?): Any? {
                 (pairp(args.second) &&
                     symbolp(nth(1L, args)) &&
                     (nth(1L, args)).toString() == "->" &&
-                    xaLamRetHasUniqP(nth(2L, args)) != null) -> {
+                    (xaLamRetHasUniqP(nth(2L, args))) != null) -> {
                     error("Type error: uniqueness annotation ! is not supported in lambda return type")
                 }
                 else -> {
@@ -2323,7 +2323,7 @@ fun xaChkDefmacroParamsBad(ps: Any?): Any? {
             return true
         }
         symbolp(ps) -> {
-            if (xaChkBadBindP(ps.toString(), null) != null) {
+            if ((xaChkBadBindP(ps.toString(), null)) != null) {
                 error("Forbidden internal compiler op in user code: " + ps.toString())
             } else {
                 return true
@@ -2331,7 +2331,7 @@ fun xaChkDefmacroParamsBad(ps: Any?): Any? {
         }
         pairp(ps) -> {
             val p = ps.first
-            val _ok = if (symbolp(p) && xaChkBadBindP(p.toString(), null) != null) error("Forbidden internal compiler op in user code: " + p.toString()) else true
+            val _ok = if (symbolp(p) && (xaChkBadBindP(p.toString(), null)) != null) error("Forbidden internal compiler op in user code: " + p.toString()) else true
             return xaChkDefmacroParamsBad(ps.second)
         }
         else -> {
@@ -2356,14 +2356,14 @@ fun xaChkInternalFormB(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, a
         }
         (istop != null && hn == "defmacro") -> {
             if (pairp(args) && pairp(args.second) && pairp(args.second.second)) {
-                val _mok = if (symbolp(args.first) && xaChkBadBindP(args.first.toString(), null) != null) error("Forbidden internal compiler op in user code: " + args.first.toString()) else true
+                val _mok = if (symbolp(args.first) && (xaChkBadBindP(args.first.toString(), null)) != null) error("Forbidden internal compiler op in user code: " + args.first.toString()) else true
                 val _pok = xaChkDefmacroParamsBad(nth(1L, args))
                 return xaCheckInternalLoop(xaChkPushExprs(args.second.second, null, rem), allowStash)
             } else {
                 return xaCheckInternalLoop(rem, allowStash)
             }
         }
-        xaChkBadOpHeadOpts(hn, allowStash) != null -> {
+        (xaChkBadOpHeadOpts(hn, allowStash)) != null -> {
             error("Forbidden internal compiler op in user code: " + hd.toString())
         }
         (istop != null && hn == "trait") -> {
@@ -2411,7 +2411,7 @@ fun xaChkInternalFormB(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, a
             if (pairp(args)) {
                 val _pok = xaChkTypedParams(args.first)
                 val lh = xaParseLambdaHdr(args)
-                val _rok = if (nth(2L, lh) != null) xaChkDeclLoop(listOf(nth(3L, lh))) else true
+                val _rok = if ((nth(2L, lh)) != null) xaChkDeclLoop(listOf(nth(3L, lh))) else true
                 return xaCheckInternalLoop(xaChkPushExprs(nth(4L, lh), null, rem), allowStash)
             } else {
                 return xaCheckInternalLoop(xaChkPushExprs(args, null, rem), allowStash)
@@ -2429,7 +2429,7 @@ fun xaChkInternalFormB(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, a
             if (pairp(args)) {
                 val vn = args.first
                 if (symbolp(vn)) {
-                    if (xaChkBadBindP(vn.toString(), hn == "setq") != null) {
+                    if ((xaChkBadBindP(vn.toString(), hn == "setq")) != null) {
                         error("Forbidden internal compiler op in user code: " + vn.toString())
                     } else {
                         return xaCheckInternalLoop(xaChkPushExprs(args.second, null, rem), allowStash)
@@ -2443,8 +2443,8 @@ fun xaChkInternalFormB(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, a
         }
         (istop != null && (hn == "defun" || hn == "def" || hn == "def-" || hn == "defun-local")) -> {
             val fn = if (pairp(args)) xaDefHdrName(args.first) else null
-            if (fn != null && pairp(args.second) && xaChkParamListP(nth(1L, args)) != null) {
-                val _fnok = if (xaChkBadBindP(fn.toString(), null) != null) error("Forbidden internal compiler op in user code: " + fn.toString()) else true
+            if (fn != null && pairp(args.second) && (xaChkParamListP(nth(1L, args))) != null) {
+                val _fnok = if ((xaChkBadBindP(fn.toString(), null)) != null) error("Forbidden internal compiler op in user code: " + fn.toString()) else true
                 val _hdok = if (pairp(args.first)) xaChkDeclLoop(listOf(args.first)) else true
                 val _pok = xaChkTypedParams(nth(1L, args))
                 val rest = args.second.second
@@ -2622,7 +2622,7 @@ fun xaChkIntSymsLoop(stk: Any?, allowStash: Any?): Any? {
                                         return xaChkIntSymsLoop(rem, allowStash)
                                     }
                                 }
-                                xaChkBadOpHeadOpts(hn, allowStash) != null -> {
+                                (xaChkBadOpHeadOpts(hn, allowStash)) != null -> {
                                     error("Forbidden internal compiler op in user code: " + hd.toString())
                                 }
                                 else -> {

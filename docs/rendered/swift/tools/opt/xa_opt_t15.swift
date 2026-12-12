@@ -123,7 +123,7 @@ func xaoT15PimplFormP(_ f: Any?) -> Bool {
     return (pairp(f) &&
         f.0 == "impl" &&
         xaoT15PimplShapeP(f) &&
-        (xaoT15PimplDeclsOkP(cadr(f), [:], 0) || xaoFnHdrValidP(("impl", cadr(f))) != nil) &&
+        (xaoT15PimplDeclsOkP(cadr(f), [:], 0) || (xaoFnHdrValidP(("impl", cadr(f)))) != nil) &&
         xaoT15ImplHeadOkP(nth(2, f)))
 }
 
@@ -172,7 +172,7 @@ func xaoT15TraitFormP(_ f: Any?) -> Bool {
         pairp(cadr(f)) &&
         xaoProperListP(cadr(f)) != nil &&
         xaoT15TvarP(cadr(f).0) &&
-        xaoT18bTraitParamsOkP(cadr(f).1, [:], nil) != nil &&
+        (xaoT18bTraitParamsOkP(cadr(f).1, [:], nil)) != nil &&
         xaoT15TraitBodyOkP(cddr(f)))
 }
 
@@ -253,14 +253,14 @@ func xaoT15ConstraintOkP(_ c: Any?) -> Bool {
         xaoProperListP(c) != nil &&
         ({
             if xaoT15SymIsP(c.0, "=") {
-                return (xaoListLenEq(c, 3) != nil &&
+                return ((xaoListLenEq(c, 3)) != nil &&
                     pairp(cadr(c)) &&
                     xaoProperListP(cadr(c)) != nil &&
                     xaoT15CheadP(cadr(c).0) &&
                     xaoT15CtypesOkP(cadr(c).1, 0) &&
                     xaoT15CtypeOkP(nth(2, c)))
             } else {
-                return (xaoT15CheadP(c.0) && xaoT18bTraitArgsOkP(c.1, xaoT15CtypeOkP, nil) != nil)
+                return (xaoT15CheadP(c.0) && (xaoT18bTraitArgsOkP(c.1, xaoT15CtypeOkP, nil)) != nil)
             }
         }()) != nil)
 }
@@ -345,8 +345,8 @@ func xaoT15RecFieldTypes(_ fs: [Any], _ seen: XaoStrSet, _ tpset: Any?, _ acc: [
         let okShape = (pairp(f) &&
             xaoProperListP(f) != nil &&
             xaoT15RecKeyP(f.0) &&
-            ((xaoListLenEq(f, 2) != nil && !xaoT15KwSymP(cadr(f))) ||
-                (xaoListLenEq(f, 3) != nil && xaoT15SymIsP(cadr(f), ":opt") && !(xaoT15KwSymP(nth(2, f))))))
+            (((xaoListLenEq(f, 2)) != nil && !xaoT15KwSymP(cadr(f))) ||
+                ((xaoListLenEq(f, 3)) != nil && xaoT15SymIsP(cadr(f), ":opt") && !(xaoT15KwSymP(nth(2, f))))))
         let low = (okShape != nil ? stringDowncase(String(f.0)) : "")
         if (!(okShape != nil) || (seen.index(forKey: low) != nil)) {
             return "bad"
@@ -355,7 +355,7 @@ func xaoT15RecFieldTypes(_ fs: [Any], _ seen: XaoStrSet, _ tpset: Any?, _ acc: [
                 fs.1,
                 seen.merging([low: true]) { _, new in new },
                 tpset,
-                ((xaoListLenEq(f, 2) != nil ? cadr(f) : nth(2, f)), acc)
+                (((xaoListLenEq(f, 2)) != nil ? cadr(f) : nth(2, f)), acc)
             )
         }
     }
@@ -423,7 +423,7 @@ private func xaoT15Scan(_ stk: [Any], _ mode: String, _ visiting: XaoStrSet, _ b
         if pairp(e) {
             if (mode == "rec" && xaoT15RecHeadP(e.0)) {
                 return true
-            } else if (member(mode, ["taint", "assoc"]) != nil && xaoT15AssocNameP(e.0, al)) {
+            } else if ((member(mode, ["taint", "assoc"])) != nil && xaoT15AssocNameP(e.0, al)) {
                 return true
             } else {
                 return xaoT15Scan(((e.0, al), ((e.1, al), rem)), mode, visiting, budget - 1)
@@ -432,7 +432,7 @@ private func xaoT15Scan(_ stk: [Any], _ mode: String, _ visiting: XaoStrSet, _ b
             let s = stringDowncase(String(e))
             if (mode == "taint" && (s == "int" || s == "integer" || s == "num" || s == "number")) {
                 return true
-            } else if (member(mode, ["taint", "assoc"]) != nil && xaoT15AssocNameP(e, al)) {
+            } else if ((member(mode, ["taint", "assoc"])) != nil && xaoT15AssocNameP(e, al)) {
                 return true
             } else if (al != nil && (al.index(forKey: s) != nil) && !(visiting.index(forKey: s) != nil)) {
                 let entry = al[s]
@@ -541,7 +541,7 @@ func xaoT15RegAssoc(_ forms: Any?, _ mpfx: String, _ aliases: Any?) -> Any? {
 /// A declaration head whose name is space-led (struct, data, type, defstruct).
 private func xaoT15SpaceDeclP(_ f: Any?) -> Bool {
     return (pairp(f) &&
-        member(f.0, ["struct", "defstruct", "data", "type", "newtype"]) != nil &&
+        (member(f.0, ["struct", "defstruct", "data", "type", "newtype"])) != nil &&
         pairp(f.1) &&
         ({
             let h = (pairp(cadr(f)) ? cadr(f).0 : cadr(f))
@@ -597,7 +597,7 @@ private func xaoT15AnyShadowedP(_ ns: Any?, _ shadow: Any?) -> Bool {
 func xaoT15LitKeyP(_ k: Any?) -> Bool {
     return (pairp(k) &&
         k.0 == "quote" &&
-        xaoListLenEq(k, 2) != nil &&
+        (xaoListLenEq(k, 2)) != nil &&
         xaoNonNilSymP(cadr(k)) != nil &&
         !(cadr(k) == true))
 }
@@ -612,12 +612,12 @@ func xaoT15LitKeyName(_ k: Any?) -> String {
 func xaoT15LitmapEntries(_ m: Any?) -> Any? {
     if !(pairp(m) && xaoProperListP(m) != nil) {
         return "bad"
-    } else if (member(m.0, ["make-map", "map"]) != nil && m.1 == nil) {
+    } else if ((member(m.0, ["make-map", "map"])) != nil && m.1 == nil) {
         return nil
     } else if m.0 == "map" {
         return xaoT15LitmapPairs(m.1, nil)
-    } else if (member(m.0, ["map-put", "put"]) != nil &&
-        xaoListLenEq(m, 4) != nil &&
+    } else if ((member(m.0, ["map-put", "put"])) != nil &&
+        (xaoListLenEq(m, 4)) != nil &&
         xaoT15LitKeyP(nth(2, m))) {
         let base = xaoT15LitmapEntries(cadr(m))
         if base == "bad" {
@@ -658,8 +658,8 @@ private func xaoT15OthersDroppableP(_ es: Any?, _ kn: String, _ shadow: Any?, _ 
         return true
     } else if xaoT15LitKeyName(es.0.0) == kn {
         return xaoT15OthersDroppableP(es.1, kn, shadow, intVars, impureFns)
-    } else if (xaoPureExprShP(es.0.1, shadow, impureFns) != nil &&
-        xaoTotalExprP(es.0.1, shadow, intVars) != nil) {
+    } else if ((xaoPureExprShP(es.0.1, shadow, impureFns)) != nil &&
+        (xaoTotalExprP(es.0.1, shadow, intVars)) != nil) {
         return xaoT15OthersDroppableP(es.1, kn, shadow, intVars, impureFns)
     } else {
         return nil
@@ -681,8 +681,8 @@ private func xaoT15EntryFor(_ es: Any?, _ kn: String) -> Any? {
 /// else `'none`. Absent keys are never folded.
 func xaoT15LitgetStep(_ e: Any?, _ shadow: Any?, _ intVars: Any?, _ impureFns: Any?) -> Any? {
     if !(pairp(e) &&
-        member(e.0, ["get", "map-get"]) != nil &&
-        xaoListLenEq(e, 3) != nil &&
+        (member(e.0, ["get", "map-get"])) != nil &&
+        (xaoListLenEq(e, 3)) != nil &&
         xaoT15LitKeyP(nth(2, e)) &&
         !xaoT15LitgetShadowedP(shadow)) {
         return "none"
@@ -746,9 +746,9 @@ private func xaoT15ClsPatSyms(_ cls: Any?, _ shadow: Any?) -> Any? {
 func xaoT15BinderNames(_ e: Any?) -> Any? {
     if !(pairp(e) && pairp(e.1)) {
         return nil
-    } else if member(e.0, ["let", "let*", "par-let"]) != nil {
+    } else if (member(e.0, ["let", "let*", "par-let"])) != nil {
         return xaoT15LetNames(cadr(e), nil)
-    } else if member(e.0, ["lambda", "bind", "mv-let"]) != nil {
+    } else if (member(e.0, ["lambda", "bind", "mv-let"])) != nil {
         return xaoT15ParamNames(cadr(e), nil)
     } else if e.0 == "match" {
         return mapKeys(xaoT15ClsPatSyms(cddr(e), [:]))
@@ -859,7 +859,7 @@ func xaoT15LgExpr(_ e: Any?, _ shadow: Any?, _ intVars: Any?, _ impureFns: Any?)
         return xaoT18bLitgetPack(e, shadow, intVars, impureFns)
     } else if xaoT15LgOpaqueHeadP(e.0) {
         return (e, 0)
-    } else if member(e.0, ["let", "let*", "par-let"]) != nil {
+    } else if (member(e.0, ["let", "let*", "par-let"])) != nil {
         if pairp(e.1) {
             return xaoT15LgBinding(
                 e,
@@ -885,7 +885,7 @@ func xaoT15LgExpr(_ e: Any?, _ shadow: Any?, _ intVars: Any?, _ impureFns: Any?)
         } else {
             return (e, 0)
         }
-    } else if member(e.0, ["bind", "mv-let"]) != nil {
+    } else if (member(e.0, ["bind", "mv-let"])) != nil {
         if (pairp(e.1) && pairp(cddr(e)) && xaoProperListP(cadr(e)) != nil) {
             return xaoT15LgBinding(
                 e,
@@ -939,9 +939,9 @@ func xaoT15LgExpr(_ e: Any?, _ shadow: Any?, _ intVars: Any?, _ impureFns: Any?)
 func xaoT15FormShadow(_ e: Any?, _ shadow: Any?) -> Any? {
     if !(pairp(e) && pairp(e.1)) {
         return shadow
-    } else if member(e.0, ["let", "let*", "par-let"]) != nil {
+    } else if (member(e.0, ["let", "let*", "par-let"])) != nil {
         return xaoT15LetBinders(cadr(e), shadow)
-    } else if member(e.0, ["lambda", "bind", "mv-let"]) != nil {
+    } else if (member(e.0, ["lambda", "bind", "mv-let"])) != nil {
         if xaoProperListP(cadr(e)) != nil {
             return xaoShadowAddParams(cadr(e), shadow)
         } else {
@@ -1004,7 +1004,7 @@ func xaoT15LitgetOnP(_ requireLeanCert: Bool, _ bmap: Any?) -> Bool {
 func xaoT15AssocBindingP(_ m: Any?) -> Bool {
     return (pairp(m) &&
         xaoProperListP(m) != nil &&
-        xaoListLenEq(m, 3) != nil &&
+        (xaoListLenEq(m, 3)) != nil &&
         xaoT15SymIsP(m.0, ":type") &&
         xaoT15TvarP(cadr(m)))
 }

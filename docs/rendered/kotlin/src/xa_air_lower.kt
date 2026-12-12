@@ -1883,7 +1883,7 @@ fun xaAirLParseParamsCollect(ps: Any?, seen: Any?, rawsRev: Any?): Any? {
         } else {
             val nm = pr.second.first
             val gk = pr.second.second
-            if (xaSbHasP(nm, seen) != null) {
+            if ((xaSbHasP(nm, seen)) != null) {
                 return xaAirErr("air-lower: duplicate parameter " + nm)
             } else {
                 return xaAirLParseParamsCollect(ps.second, xaSbPut(nm, true, seen), Pair(Pair(nm, gk), rawsRev))
@@ -2301,7 +2301,7 @@ private fun xaAirLRetcntHasP(name: Any?, arities: Any?): Any? {
 fun xaAirLInferCallRetcnt(hn: Any?, env: Any?, fnRetMap: Any?): Any? {
     val aliasP = (hn != null && xaBiAliasP(hn) != null)
     val name = if (aliasP != null) xaBiName(hn) else hn
-    val lexicalP = (!(aliasP != null) && name != null && xaSbHasP(name, env) != null)
+    val lexicalP = (!(aliasP != null) && name != null && (xaSbHasP(name, env)) != null)
     val rc = if (aliasP != null || lexicalP != null || name == null) null else xaAirLRetcntGet(name, fnRetMap)
     when {
         rc != null -> {
@@ -2323,7 +2323,7 @@ fun xaAirLInferCallRetcnt(hn: Any?, env: Any?, fnRetMap: Any?): Any? {
 fun xaAirLInferCallRetcntArgs(hn: Any?, args: Any?, env: Any?, fnRetMap: Any?): Any? {
     val aliasP = (hn != null && xaBiAliasP(hn) != null)
     val name = if (aliasP != null) xaBiName(hn) else hn
-    val lexicalP = (!(aliasP != null) && name != null && xaSbHasP(name, env) != null)
+    val lexicalP = (!(aliasP != null) && name != null && (xaSbHasP(name, env)) != null)
     val rc = if (aliasP != null || lexicalP != null || name == null) null else xaAirLRetcntGet(name, fnRetMap)
     when {
         rc != null -> {
@@ -2341,10 +2341,10 @@ fun xaAirLInferCallRetcntArgs(hn: Any?, args: Any?, env: Any?, fnRetMap: Any?): 
                     (tBase == "funcall" || tBase == "apply") -> {
                         return -1L
                     }
-                    (!(tAlias != null) && xaSbHasP(tBase, env) != null) -> {
+                    (!(tAlias != null) && (xaSbHasP(tBase, env)) != null) -> {
                         return -1L
                     }
-                    (!(tAlias != null) && xaAirLRetcntHasP(tBase, fnRetMap) != null) -> {
+                    (!(tAlias != null) && (xaAirLRetcntHasP(tBase, fnRetMap)) != null) -> {
                         return xaAirLRetcntGet(tBase, fnRetMap)
                     }
                     tBase == "ffi-f64-dot-norm-ptr" -> {
@@ -2424,7 +2424,7 @@ private fun xaAirLInferRetcntCall(mode: Any?, args: Any?, env: Any?, inCatch: An
     val bn = if (xaBiAliasP(hn) != null) xaBiName(hn) else hn
     when {
         (inCatch != null &&
-            (rc < 0L || xaAirLRetcntHasP(hn, fnRetMap) != null || bn == "funcall" || bn == "apply")) -> {
+            (rc < 0L || (xaAirLRetcntHasP(hn, fnRetMap)) != null || bn == "funcall" || bn == "apply")) -> {
             return -1L
         }
         !(mode == "tail") -> {
@@ -2679,23 +2679,23 @@ fun xaAirLFnsigsToRetmapDefs(defs: Any?, m: Any?): Any? {
 // The prefilter must admit every call the fixed-point pass could widen.
 fun xaAirLCallCanMvP(hn: Any?, env: Any?, mvSet: Any?, fnRetMap: Any?): Any? {
     return (!(xaAirLInferCallRetcnt(hn, env, fnRetMap) == 1L) ||
-        (hn != null && !(xaBiAliasP(hn) != null) && xaSbHasP(hn, mvSet) != null))
+        (hn != null && !(xaBiAliasP(hn) != null) && (xaSbHasP(hn, mvSet)) != null))
 }
 
 // Prefilter helper checking whether a call (including `funcall`/`apply` of a candidate callee) may yield multiple values.
 fun xaAirLCallCanMvPArgs(hn: Any?, args: Any?, env: Any?, mvSet: Any?, fnRetMap: Any?): Any? {
     return (!(xaAirLInferCallRetcntArgs(hn, args, env, fnRetMap) == 1L) ||
-        (hn != null && !(xaBiAliasP(hn) != null) && xaSbHasP(hn, mvSet) != null) ||
-        run {
+        (hn != null && !(xaBiAliasP(hn) != null) && (xaSbHasP(hn, mvSet)) != null) ||
+        (run {
             val bn = if (hn != null && xaBiAliasP(hn) != null) xaBiName(hn) else hn
             ((bn == "funcall" || bn == "apply") &&
                 pairp(args) &&
                 symbolp(args.first) &&
-                run {
+                (run {
                     val tnm = symbolToString(args.first)
-                    (!(xaBiAliasP(tnm) != null) && xaSbHasP(tnm, mvSet) != null)
-                } != null)
-        } != null)
+                    (!(xaBiAliasP(tnm) != null) && (xaSbHasP(tnm, mvSet)) != null)
+                }) != null)
+        }) != null)
 }
 
 // Fast prefilter worklist checking whether an expression can return multiple values or forward a dynamic
@@ -2715,7 +2715,7 @@ fun xaAirLExprCanMvLoop(stk: Any?, mvSet: Any?, fnRetMap: Any?): Any? {
                 return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)
             }
             !symbolp(e.first) -> {
-                return (mode == "tail" || inCatch != null || xaAirLExprCanMvLoop(rem, mvSet, fnRetMap) != null)
+                return (mode == "tail" || inCatch != null || (xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)) != null)
             }
             else -> {
                 val hn = symbolToString(e.first)
@@ -2856,8 +2856,8 @@ fun xaAirLExprCanMvLoop(stk: Any?, mvSet: Any?, fnRetMap: Any?): Any? {
                                 val step = reverse(args.second).first
                                 val head = if (pairp(step)) step.first else step
                                 val lhn = if (symbolp(head)) symbolToString(head) else null
-                                return (xaAirLCallCanMvP(lhn, env, mvSet, fnRetMap) != null ||
-                                    xaAirLExprCanMvLoop(rem, mvSet, fnRetMap) != null)
+                                return ((xaAirLCallCanMvP(lhn, env, mvSet, fnRetMap)) != null ||
+                                    (xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)) != null)
                             }
                             else -> {
                                 return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)
@@ -2867,13 +2867,13 @@ fun xaAirLExprCanMvLoop(stk: Any?, mvSet: Any?, fnRetMap: Any?): Any? {
                     else -> {
                         val bn = if (xaBiAliasP(hn) != null) xaBiName(hn) else hn
                         return (((inCatch != null || mode == "tail") &&
-                                xaAirLCallCanMvPArgs(hn, args, env, mvSet, fnRetMap) != null) ||
-                            (inCatch != null && (xaSbHasP(hn, fnRetMap) != null || bn == "funcall" || bn == "apply")) ||
-                            xaAirLExprCanMvLoop(
+                                (xaAirLCallCanMvPArgs(hn, args, env, mvSet, fnRetMap)) != null) ||
+                            (inCatch != null && ((xaSbHasP(hn, fnRetMap)) != null || bn == "funcall" || bn == "apply")) ||
+                            (xaAirLExprCanMvLoop(
                                 if (inCatch != null) xaAirLPushAllMode(args, "scan-ret", env, true, rem) else rem,
                                 mvSet,
                                 fnRetMap
-                            ) != null)
+                            )) != null)
                     }
                 }
             }
@@ -2889,7 +2889,7 @@ fun xaAirLBuildMvCandSet(defs: Any?, acc: Any?): Any? {
         val d = defs.first
         return xaAirLBuildMvCandSet(
             defs.second,
-            if (nth(5L, d) != null || nth(8L, d) != null) acc else xaSbPut(nth(0L, d), true, acc)
+            if ((nth(5L, d)) != null || (nth(8L, d)) != null) acc else xaSbPut(nth(0L, d), true, acc)
         )
     }
 }
@@ -3129,14 +3129,14 @@ fun xaAirLStdGetorP(d: Any?, fnSigs: Any?): Any? {
         (nth(7L, d)) == null &&
         (nth(8L, d)) == null &&
         nth(3L, d) == 0L &&
-        xaAirLStdGetorBodyP(nth(4L, d)) != null &&
-        !(xaSbHasP("if", fnSigs) != null ||
-            xaSbHasP("let", fnSigs) != null ||
-            xaSbHasP("null", fnSigs) != null ||
-            xaSbHasP("mapp", fnSigs) != null ||
-            xaSbHasP("map-get", fnSigs) != null ||
-            xaSbHasP("map-has", fnSigs) != null ||
-            xaSbHasP("error", fnSigs) != null))
+        (xaAirLStdGetorBodyP(nth(4L, d))) != null &&
+        !((xaSbHasP("if", fnSigs)) != null ||
+            (xaSbHasP("let", fnSigs)) != null ||
+            (xaSbHasP("null", fnSigs)) != null ||
+            (xaSbHasP("mapp", fnSigs)) != null ||
+            (xaSbHasP("map-get", fnSigs)) != null ||
+            (xaSbHasP("map-has", fnSigs)) != null ||
+            (xaSbHasP("error", fnSigs)) != null))
 }
 
 // Signature-table key of the stdlib marker for function `nm` (see `xa-air-l-std-getor-mark`).
@@ -3158,8 +3158,8 @@ fun xaAirLStdGetorMark(defs: Any?, sigs0: Any?, acc: Any?): Any? {
         defs == null -> {
             return acc
         }
-        (xaAirLStdGetorP(defs.first, sigs0) != null &&
-            !(xaSbHasP(xaAirLStdGetorKey(nth(0L, defs.first)), acc) != null)) -> {
+        ((xaAirLStdGetorP(defs.first, sigs0)) != null &&
+            !((xaSbHasP(xaAirLStdGetorKey(nth(0L, defs.first)), acc)) != null)) -> {
             return xaAirLStdGetorMark(
                 defs.second,
                 sigs0,
@@ -3285,11 +3285,11 @@ fun xaAirLExactMvLoop(stk: Any?, n: Any?, fnRetMap: Any?, sigs: Any?, exactM: An
                         val aliasP = xaBiAliasP(hn)
                         val bn = if (aliasP != null) xaBiName(hn) else hn
                         when {
-                            (!(aliasP != null) && xaSbHasP(hn, env) != null) -> {
+                            (!(aliasP != null) && (xaSbHasP(hn, env)) != null) -> {
                                 return null
                             }
-                            (!(aliasP != null) && (xaSbHasP(hn, fnRetMap) != null || xaSbHasP(hn, sigs) != null)) -> {
-                                if (xaSbGetVal(hn, exactM) != null && xaSbGetVal(hn, fnRetMap) == n) {
+                            (!(aliasP != null) && ((xaSbHasP(hn, fnRetMap)) != null || (xaSbHasP(hn, sigs)) != null)) -> {
+                                if ((xaSbGetVal(hn, exactM)) != null && xaSbGetVal(hn, fnRetMap) == n) {
                                     return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM)
                                 } else {
                                     return null
@@ -3319,7 +3319,7 @@ fun xaAirLExactCands(defs: Any?, fnRetMap: Any?, acc: Any?): Any? {
         return xaAirLExactCands(
             defs.second,
             fnRetMap,
-            if (numberp(rc) && rc >= 2L && !(nth(5L, d) != null) && !(nth(8L, d) != null)) xaSbPut(nth(0L, d), true, acc) else acc
+            if (numberp(rc) && rc >= 2L && !((nth(5L, d)) != null) && !((nth(8L, d)) != null)) xaSbPut(nth(0L, d), true, acc) else acc
         )
     }
 }
@@ -3331,7 +3331,7 @@ fun xaAirLExactFpPass(defs: Any?, fnRetMap: Any?, sigs: Any?, exactM: Any?, chan
     } else {
         val d = defs.first
         val fname = nth(0L, d)
-        if (!(xaSbGetVal(fname, exactM) != null)) {
+        if (!((xaSbGetVal(fname, exactM)) != null)) {
             return xaAirLExactFpPass(defs.second, fnRetMap, sigs, exactM, changed)
         } else {
             val n = xaSbGetVal(fname, fnRetMap)
@@ -3376,7 +3376,7 @@ fun xaAirLScanTopLoop(forms: Any?, fnSigs: Any?, defsRev: Any?, topsRev: Any?, t
                 topsRev == null -> {
                     xaAirOk(listOf(fnSigs, reverse(defsRev)))
                 }
-                xaSbHasP(tfn, fnSigs) != null -> {
+                (xaSbHasP(tfn, fnSigs)) != null -> {
                     xaAirErr("air-lower: top-level expressions conflict with existing " + tfn + " definition")
                 }
                 else -> {
@@ -3404,7 +3404,7 @@ fun xaAirLScanTopLoop(forms: Any?, fnSigs: Any?, defsRev: Any?, topsRev: Any?, t
                     } else {
                         val d = dr.second
                         val fnm = nth(0L, d)
-                        if (xaSbHasP(fnm, fnSigs) != null) {
+                        if ((xaSbHasP(fnm, fnSigs)) != null) {
                             return xaAirErr("air-lower: duplicate function " + fnm)
                         } else {
                             val nsigs = xaSbPut(fnm, listOf(xaListLen(nth(1L, d)), nth(2L, d), nth(3L, d), nth(7L, d)), fnSigs)
@@ -3418,7 +3418,7 @@ fun xaAirLScanTopLoop(forms: Any?, fnSigs: Any?, defsRev: Any?, topsRev: Any?, t
                     val csym = xaFfiExtCSym(d)
                     val ps = xaFfiExtParams(d)
                     val rty = xaFfiExtRet(d)
-                    if (xaSbHasP(anm, fnSigs) != null) {
+                    if ((xaSbHasP(anm, fnSigs)) != null) {
                         return xaAirErr("air-lower: duplicate function " + anm)
                     } else {
                         val nsigs = xaSbPut(
@@ -4554,7 +4554,7 @@ fun xaAirLCheckLetBinds(bs: Any?, seen: Any?): Any? {
             return xaAirErr("air-lower: malformed let binding")
         } else {
             val nm = bn.first
-            if (xaSbHasP(nm, seen) != null) {
+            if ((xaSbHasP(nm, seen)) != null) {
                 return xaAirErr("air-lower: duplicate let binding " + nm)
             } else {
                 return xaAirLCheckLetBinds(bs.second, xaSbPut(nm, true, seen))
@@ -4577,7 +4577,7 @@ fun xaAirLCheckMvVars(vars: Any?, seen: Any?): Any? {
                 nm == null -> {
                     return xaAirErr("air-lower: invalid mv-let/bind variable")
                 }
-                xaSbHasP(nm, seen) != null -> {
+                (xaSbHasP(nm, seen)) != null -> {
                     return xaAirErr("air-lower: duplicate mv-let/bind variable " + nm)
                 }
                 else -> {

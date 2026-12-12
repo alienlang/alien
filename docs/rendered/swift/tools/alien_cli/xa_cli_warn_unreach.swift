@@ -472,7 +472,7 @@ private func xacWuSkipRetEff(_ body: [[Any]]) -> [[Any]] {
     let hcs = (h != nil ? xacWuHead(h) : "")
     if (pairp(b1) &&
         pairp(b1.1) &&
-        (xacStartsWithP(hs, "!") != nil || xacStartsWithP(hcs, "!") != nil)) {
+        ((xacStartsWithP(hs, "!")) != nil || (xacStartsWithP(hcs, "!")) != nil)) {
         return b1.1
     } else {
         return b1
@@ -563,7 +563,7 @@ private func xacWuBindPatStk(_ stk: [[Any]], _ env: XacStrset) -> XacStrset {
             let nm = stringDowncase(p[1])
             return xacWuBindPatStk(
                 rest,
-                ((nm == "_" || nm == "nil" || nm == "t" || nm == "." || xacStartsWithP(nm, ":") != nil) ? env : env.merging([nm: true]) { _, new in new })
+                ((nm == "_" || nm == "nil" || nm == "t" || nm == "." || (xacStartsWithP(nm, ":")) != nil) ? env : env.merging([nm: true]) { _, new in new })
             )
         } else if p[0] == "list" {
             let h = xacWuHead(p)
@@ -602,7 +602,7 @@ private func xacWuMatchCatchallP(_ pat: [Any], _ dvars: XacStrset, _ unqual: Boo
             return true
         } else if (low == "nil" || low == "t" || low == ".") {
             return nil
-        } else if (xacStartsWithP(low, ":") != nil || stringFind(raw, "/", 0) >= 0) {
+        } else if ((xacStartsWithP(low, ":")) != nil || stringFind(raw, "/", 0) >= 0) {
             return nil
         } else if (dvars.index(forKey: low) != nil) {
             return nil

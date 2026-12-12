@@ -8477,6 +8477,75 @@ fn xav_air_neg_group_51() -> Vec<Val> {
             vec![1, 4, 5],
             vec![19, 5],
             vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-avx2-vinserti128-imm2",
+            "xfn_avx2_1",
+            0,
+            true,
+            vec![0, "xfn_avx2_1"],
+            vec![257, 0, 1, 2, 2],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-avx2-vextracti128-imm2",
+            "xfn_avx2_2",
+            0,
+            true,
+            vec![0, "xfn_avx2_2"],
+            vec![258, 0, 1, 2],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-avx2-vpsrlq-imm256",
+            "xfn_avx2_3",
+            0,
+            true,
+            vec![0, "xfn_avx2_3"],
+            vec![253, 0, 1, 256],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-avx2-vmovq-frame-escape",
+            "xfn_avx2_4",
+            0,
+            true,
+            vec![0, "xfn_avx2_4"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![259, 0, 5],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-avx2-vmovq-raw-root",
+            "xfn_avx2_5",
+            1,
+            true,
+            vec![0, "xfn_avx2_5"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 8],
+            vec![142, 5, -16, 7],
+            vec![4, 0, 8],
+            vec![260, 0, 1],
+            vec![3, 5, -16, 0],
+            vec![9, "rt_b_cons"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-avx2-op261-oob",
+            "xfn_avx2_6",
+            0,
+            true,
+            vec![0, "xfn_avx2_6"],
+            vec![261, 0, 1],
+            vec![21]
         )
     ]
 }

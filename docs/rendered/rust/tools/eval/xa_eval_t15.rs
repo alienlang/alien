@@ -1079,11 +1079,11 @@ fn xae_t15_parse_trait_hdr(hdr: Val, smap: Val) -> Val {
             al_truthy(&(xae_t15_kw_sym_p(xae_base_name(low)))) ||
             (!al_truthy(&(xae_qual_name_ok_p(low))))) {
             xae_raise(concat("Trait error: invalid trait name ", low))
-        } else if (!(xae_lookup_trait(low, smap)).is_none()) {
+        } else if (!((xae_lookup_trait(low, smap)).is_none())) {
             xae_raise(concat("Trait error: duplicate trait ", low))
-        } else if ((!(smap.get(string_to_symbol(concat("__stype:", low)))).is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none()) ||
-            (!(xae_lookup_alias(low, smap)).is_none())) {
+        } else if ((!((smap.get(string_to_symbol(concat("__stype:", low)))).is_none())) ||
+            (!((smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) ||
+            (!((xae_lookup_alias(low, smap)).is_none()))) {
             xae_raise(concat("Trait error: trait ", low, " conflicts with an existing type"))
         } else {
             (low, xae_t15_parse_trait_tparams(tail(hdr), low, HashMap::new(), None))
@@ -1268,7 +1268,7 @@ fn xae_t15_mentions_tp_outside_proj_p(texpr: Val, tp: String, smap: Val) -> bool
         None
     } else if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
         let hs = string_downcase(head(texpr).to_string());
-        if (!(xae_t15_lookup_assoc(hs, smap)).is_none()) {
+        if (!((xae_t15_lookup_assoc(hs, smap)).is_none())) {
             None
         } else if al_truthy(&(xae_t15_record_head_p(hs))) {
             xae_t15_rec_fields_mention_tp_p(al_at(xae_t15_parse_record(texpr), 1), tp, smap)
@@ -1391,7 +1391,7 @@ fn xae_t15_parse_trait_method(item: Val, tname: String, tps: Val, tpset: Val, am
             xae_raise(concat("Trait error: invalid method name ", mlow, " in trait ", tname))
         } else if (seen.contains_key(mlow) ||
             (!owner.is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__trait_at:", mlow)))).is_none())) {
+            (!((smap.get(string_to_symbol(concat("__trait_at:", mlow)))).is_none()))) {
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " collides with an existing trait member"))
         } else if ((n < 4) || (!symbolp(arrow)) || (!(string_downcase(arrow.to_string()) == "->"))) {
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " must declare a return type"))
@@ -1575,7 +1575,7 @@ fn xae_t15_list_has_uniq_p(xs: Val) -> bool {
 fn xae_t15_chk_assoc_no_refine(texpr: Val, anm: String, smap: Val, tpset: Val) -> bool {
     if symbolp(texpr) {
         let low = string_downcase(texpr.to_string());
-        if ((!tpset.contains_key(low)) && (!(xae_t12_refine_of(texpr, smap, tpset)).is_none())) {
+        if ((!tpset.contains_key(low)) && (!((xae_t12_refine_of(texpr, smap, tpset)).is_none()))) {
             xae_raise(concat("Type error: associated type ", anm, " cannot be bound to the refined alias ", texpr.to_string(), "; bind its base type"))
         } else {
             true
@@ -2611,7 +2611,7 @@ fn xae_t15_static_ty(texpr: Val, smap: Val, tpset: Val) -> Val {
                     (if pairp(tail(et)) { xae_t15_static_ty(head(tail(et)), smap, tpset) } else { sym("any") })
                 ]
             } else if ((hs == "fn") || (hs == "function")) {
-                vec![sym("fn"), ((xae_proper_list_len_loop(tail(et), 0) == 3) && (!(nth(3, et)).is_none()))]
+                vec![sym("fn"), ((xae_proper_list_len_loop(tail(et), 0) == 3) && (!((nth(3, et)).is_none())))]
             } else {
                 sym("any")
             }
@@ -2716,7 +2716,7 @@ fn xae_t15_chk_flow(act: Val, exp: Val, ctx_kind: Symbol) -> bool {
         } else if (al_eq(act, sym("any")) || al_eq(act, sym("bare-map"))) {
             if (al_eq(ctx_kind, sym("let")) || al_eq(ctx_kind, sym("setq")) || al_eq(ctx_kind, sym("bind"))) {
                 xae_raise(concat("Type error: cannot cast an untyped value into (record ...) at a ", xae_t15r_binder_word(ctx_kind), "; pass it through a typed function parameter"))
-            } else if (!(al_at(exp, 3)).is_none()) {
+            } else if (!((al_at(exp, 3)).is_none())) {
                 xae_raise("Type error: cannot cast an untyped value into a record with a named row variable")
             } else if al_truthy(&(xae_t15_ty_has_eff_claim_p(exp))) {
                 xae_raise("Type error: cannot cast an untyped value into (record ...), whose fields make an effect claim")
@@ -3113,7 +3113,7 @@ fn xae_t15_rec_expr_ty(e: Val, env: Val, want: Val, ctx: Val) -> Val {
 /// True when a call head names the builtin itself: neither a local binding nor a user definition shadows it.
 // local
 fn xae_t15_builtin_head_p(h: String, env: Val, ctx: Val) -> bool {
-    ((!env.contains_key(h)) && (!(al_at(ctx, 4)).contains_key(h)))
+    ((!env.contains_key(h)) && (!((al_at(ctx, 4)).contains_key(h))))
 }
 
 /// A `(list e ...)` / `(vec ...)` / `(pvec ...)` literal checked against an expected container of records: every
@@ -3251,7 +3251,7 @@ fn xae_t15_rec_op_get_or(args: Val, env: Val, ctx: Val) -> Val {
             let fmap = al_at(rt, 2);
             if fmap.contains_key(k) {
                 let fty = al_at(fmap.get(k), 1);
-                if ((!(nth(2, args)).is_none()) && stringp(fty) && stringp(dty) && (!(fty == dty))) {
+                if ((!((nth(2, args)).is_none())) && stringp(fty) && stringp(dty) && (!(fty == dty))) {
                     xae_raise(concat("Type error: default for record key ", k, " expects ", fty, ", got ", dty))
                 } else {
                     fty
@@ -3475,7 +3475,7 @@ fn xae_t15_row_rem_fields(ks: Val, a_fm: Val, e_fm: Val, acc: Val) -> Val {
 // local
 fn xae_t15_subst_row_ret(rty: Val, rmap: Val) -> Val {
     if (al_truthy(&(xae_t15_rec_ty_p(rty))) &&
-        (!(al_at(rty, 3)).is_none()) &&
+        (!((al_at(rty, 3)).is_none())) &&
         rmap.contains_key(al_at(rty, 3))) {
         let rb = rmap.get(al_at(rty, 3));
         let r_cl = al_at(rb, 0);
@@ -3508,7 +3508,7 @@ fn xae_t15_rec_audit_call_args(args: Val, ptys: Val, env: Val, smap: Val, tpset:
         let aty = xae_t15_rec_expr_ty(head(args), env, want, ctx);
         let _ok = (if (!want.is_none()) { xae_t15_chk_flow(aty, want, sym("boundary")) } else { true });
         let rmap2 = if (al_truthy(&(xae_t15_rec_ty_p(want))) &&
-                (!(al_at(want, 3)).is_none()) &&
+                (!((al_at(want, 3)).is_none())) &&
                 al_truthy(&(xae_t15_rec_ty_p(aty)))) {
             map_put(rmap, al_at(want, 3), vec![
                 al_at(aty, 1),
@@ -4207,7 +4207,7 @@ fn xae_t15_chk_cns_traits(trs: Val, ty: Val, ctx: Val) -> bool {
 /// True when `tp` appears in `cns` or in any constraint of `wcons`.
 // local
 fn xae_t15_tp_constrained_p(tp: String, cns: Val, wcons: Val) -> bool {
-    if (!(xae_tcon_traits_of(cns, tp)).is_none()) {
+    if (!((xae_tcon_traits_of(cns, tp)).is_none())) {
         true
     } else {
         xae_t15_wcons_mentions_tp_p(wcons, tp)
@@ -4270,7 +4270,7 @@ fn xae_t15_wcons_has_multi_or_eq_p(wcons: Val, tpset: Val) -> bool {
             (!(pairp(al_at(c, 2)) &&
                 (tail(al_at(c, 2))).is_none() &&
                 symbolp(head(al_at(c, 2))) &&
-                (!(head(al_at(c, 2))).is_none()) &&
+                (!((head(al_at(c, 2))).is_none())) &&
                 tpset.contains_key(string_downcase((head(al_at(c, 2))).to_string()))))
         )
     })) {

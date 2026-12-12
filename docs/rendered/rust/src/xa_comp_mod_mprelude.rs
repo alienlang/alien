@@ -427,7 +427,7 @@ pub fn xa_xao_mac_exported_p(mf: Val, mod_exps: Val) -> Val {
     if (sl < 0) {
         true
     } else {
-        (!(xa_avl_get(mnm, mod_exps)).is_none())
+        (!((xa_avl_get(mnm, mod_exps)).is_none()))
     }
 }
 
@@ -512,7 +512,7 @@ pub fn xa_xao_pick_mset_macs(forms: Val, mset: Val, acc: Val) -> Val {
         if (al_truthy(&(xa_umac_form_is_defmacro_p(f))) &&
             pairp(tail(f)) &&
             symbolp(nth(1, f)) &&
-            (!(xa_avl_get(string_downcase((nth(1, f)).to_string()), mset)).is_none())) {
+            (!((xa_avl_get(string_downcase((nth(1, f)).to_string()), mset)).is_none()))) {
             xa_xao_pick_mset_macs(tail(forms), mset, cons(f, acc))
         } else {
             xa_xao_pick_mset_macs(tail(forms), mset, acc)
@@ -627,7 +627,7 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
             let hn = string_downcase(head(f).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 (xa_list_len(f) >= 4) &&
-                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                (!((xa_def_hdr_name(nth(1, f))).is_none()))) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
                 if al_truthy(&(nth(2, sig))) {
                     xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, tmap, priv_raw, pub_raw)
@@ -699,7 +699,7 @@ pub fn xa_xao_collect_unit_macs(forms: Val, uid: Val, mod_exps: Val, rmap: Val, 
                 let body = tail(tail(tail(f)));
                 if al_truthy(&(xa_umac_reserved_p(mnm))) {
                     panic!("{}", concat("Cannot define defmacro with reserved name: ", mnm));
-                } else if (!(xa_avl_get(mnm, mset)).is_none()) {
+                } else if (!((xa_avl_get(mnm, mset)).is_none())) {
                     panic!("{}", concat("Duplicate defmacro: ", mnm));
                 } else if (pairp(tail(body)) && al_truthy(&(xa_umac_cap_spec_p(head(body))))) {
                     panic!("{}", concat("defmacro must be pure; capability annotations are not allowed on ", mnm));
@@ -745,7 +745,7 @@ pub fn xa_xao_merge_unit_mods(ms: Val, seen: Val, acc: Val) -> Val {
     } else {
         let m = head(ms);
         let mnm = string_downcase(nth(1, m));
-        if (!(xa_sb_has_p(mnm, seen)).is_none()) {
+        if (!((xa_sb_has_p(mnm, seen)).is_none())) {
             panic!("{}", concat("Module error: duplicate module ", mnm));
         } else {
             xa_xao_merge_unit_mods(tail(ms), xa_avl_put(mnm, true, seen), cons(m, acc))
@@ -868,7 +868,7 @@ pub fn xa_xao_dedup_tagged_helpers(tforms: Val, seen: Val, acc: Val) -> Val {
             ""
         };
         let k = concat(kind, concat(uid.to_string(), concat(":", hnm0)));
-        if (!(xa_avl_get(k, seen)).is_none()) {
+        if (!((xa_avl_get(k, seen)).is_none())) {
             xa_xao_dedup_tagged_helpers(tail(tforms), seen, acc)
         } else {
             xa_xao_dedup_tagged_helpers(tail(tforms), xa_avl_put(k, true, seen), cons(it, acc))
@@ -987,7 +987,7 @@ pub fn xa_xao_has_pending_sib_p(tforms: Val, self_uid: Val, pending: Val) -> Val
     if tforms.is_none() {
         None
     } else if ((!(head(head(tforms)) == self_uid)) &&
-        (!(xa_avl_get(head(head(tforms)).to_string(), pending)).is_none())) {
+        (!((xa_avl_get(head(head(tforms)).to_string(), pending)).is_none()))) {
         true
     } else {
         xa_xao_has_pending_sib_p(tail(tforms), self_uid, pending)
@@ -1006,8 +1006,8 @@ pub fn xa_xao_pass1b_pending_init(uinfos: Val, need_uids: Val, acc: Val) -> Val 
         let hasm = nth(4, ui);
         let has_pm = if al_truthy(&(hasm)) {
             (
-                (!(xa_avl_get(uid.to_string(), need_uids)).is_none()) &&
-                (!(nth(0, xa_xao_split_unit_macs(um0, mod_exps, None, None, None))).is_none())
+                (!((xa_avl_get(uid.to_string(), need_uids)).is_none())) &&
+                (!((nth(0, xa_xao_split_unit_macs(um0, mod_exps, None, None, None))).is_none()))
             )
         } else {
             None
@@ -1152,7 +1152,7 @@ pub fn xa_xao_priv_mac_ext_refs(u0: Val, types_avl: Val) -> Val {
         let helpers = head(rr);
         let ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, tail(rr));
         let ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
-        let need_full = if (!(xa_xao_macgen_set(pmacs, None)).is_none()) {
+        let need_full = if (!((xa_xao_macgen_set(pmacs, None)).is_none())) {
             true
         } else {
             (if (!ext_refs.is_none()) { xa_xao_unit_has_unqual_import_stk(vec![u0]) } else { None })
@@ -1368,7 +1368,7 @@ pub fn xa_xao_reach_all_ext(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: V
         if al_truthy(&(is_treq)) {
             let tvis = head(tseen);
             let temit = tail(tseen);
-            if (!(xa_avl_get(nm, tvis)).is_none()) {
+            if (!((xa_avl_get(nm, tvis)).is_none())) {
                 xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
             } else {
                 let hit = xa_avl_get(nm, tmap);
@@ -1380,7 +1380,7 @@ pub fn xa_xao_reach_all_ext(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: V
                     let hf = tail(tagf);
                     let hnm0 = string_downcase((if pairp(nth(1, hf)) { head(nth(1, hf)) } else { nth(1, hf) }).to_string());
                     let tkey = concat(uid.to_string(), concat(":", hnm0));
-                    let already = (!(xa_avl_get(tkey, temit)).is_none());
+                    let already = (!((xa_avl_get(tkey, temit)).is_none()));
                     let tseen1 = cons(xa_avl_put(nm, true, tvis), xa_avl_put(tkey, true, temit));
                     let facc1 = (if al_truthy(&(already)) { facc } else { cons(tagf, facc) });
                     let hsyms = (if al_truthy(&(already)) { None } else { xa_xao_tagged_extra_syms(hf, hmap) });
@@ -1390,7 +1390,7 @@ pub fn xa_xao_reach_all_ext(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: V
         } else {
             let vvis = head(vseen);
             let vemit = tail(vseen);
-            if (!(xa_avl_get(nm, vvis)).is_none()) {
+            if (!((xa_avl_get(nm, vvis)).is_none())) {
                 xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
             } else {
                 let mhit = xa_avl_get(nm, mmap);
@@ -1428,14 +1428,14 @@ pub fn xa_xao_reach_all_ext(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: V
                         if al_truthy(&(is_type)) {
                             let tvis = head(tseen);
                             let temit = tail(tseen);
-                            let already = (!(xa_avl_get(fkey, temit)).is_none());
+                            let already = (!((xa_avl_get(fkey, temit)).is_none()));
                             let vseen1 = cons(xa_avl_put(nm, true, vvis), vemit);
                             let tseen1 = cons(tvis, xa_avl_put(fkey, true, temit));
                             let facc1 = (if al_truthy(&(already)) { facc } else { cons(tagf, facc) });
                             let hsyms = (if al_truthy(&(already)) { None } else { xa_xao_tagged_extra_syms(hf, hmap) });
                             xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1, ext, rmap)
                         } else {
-                            let already = (!(xa_avl_get(fkey, vemit)).is_none());
+                            let already = (!((xa_avl_get(fkey, vemit)).is_none()));
                             let vseen1 = cons(xa_avl_put(nm, true, vvis), xa_avl_put(fkey, true, vemit));
                             let facc1 = (if al_truthy(&(already)) { facc } else { cons(tagf, facc) });
                             let is_def = ((hhd == "def") || ((hhd == "defun") || ((hhd == "def-") || (hhd == "defun-local"))));
@@ -1497,7 +1497,7 @@ pub fn xa_xao_pick_top_calls(forms: Val, mgset: Val, acc: Val) -> Val {
         let f = head(forms);
         if (pairp(f) &&
             symbolp(head(f)) &&
-            (!(xa_avl_get(string_downcase(head(f).to_string()), mgset)).is_none())) {
+            (!((xa_avl_get(string_downcase(head(f).to_string()), mgset)).is_none()))) {
             xa_xao_pick_top_calls(tail(forms), mgset, cons(f, acc))
         } else {
             xa_xao_pick_top_calls(tail(forms), mgset, acc)
@@ -1528,7 +1528,7 @@ pub fn xa_xao_pick_gen_macs(forms: Val, uid: Val, mod_exps: Val, rmap: Val, mset
                 let body = tail(tail(tail(f)));
                 if al_truthy(&(xa_umac_reserved_p(mnm))) {
                     panic!("{}", concat("Cannot define defmacro with reserved name: ", mnm));
-                } else if (!(xa_avl_get(mnm, mset)).is_none()) {
+                } else if (!((xa_avl_get(mnm, mset)).is_none())) {
                     panic!("{}", concat("Duplicate defmacro: ", mnm));
                 } else if (pairp(tail(body)) && al_truthy(&(xa_umac_cap_spec_p(head(body))))) {
                     panic!("{}", concat("defmacro must be pure; capability annotations are not allowed on ", mnm));
@@ -1619,7 +1619,7 @@ pub fn xa_xao_collect_mg_pub_syms(syms: Val, pub_raw: Val, seen: Val, extra_todo
         vec![seen, extra_todo, aliases]
     } else {
         let nm = head(syms);
-        if (!(xa_avl_get(nm, seen)).is_none()) {
+        if (!((xa_avl_get(nm, seen)).is_none())) {
             xa_xao_collect_mg_pub_syms(tail(syms), pub_raw, seen, extra_todo, aliases)
         } else {
             let hit = xa_avl_get(nm, pub_raw);
@@ -1665,7 +1665,7 @@ pub fn xa_xao_collect_mg_priv_syms(syms: Val, muid: Val, priv_raw: Val, pub_raw:
     } else {
         let nm = head(syms);
         let phit = xa_avl_get(concat(muid.to_string(), concat(":", nm)), priv_raw);
-        if (phit.is_none() || (!(xa_avl_get(nm, pub_raw)).is_none())) {
+        if (phit.is_none() || (!((xa_avl_get(nm, pub_raw)).is_none()))) {
             xa_xao_collect_mg_priv_syms(tail(syms), muid, priv_raw, pub_raw, seen, priv_owners, extra_todo, aliases)
         } else {
             let info = tail(phit);
@@ -1673,7 +1673,7 @@ pub fn xa_xao_collect_mg_priv_syms(syms: Val, muid: Val, priv_raw: Val, pub_raw:
             let ohit = xa_avl_get(nm, priv_owners);
             if ((!ohit.is_none()) && (!(tail(ohit) == huid))) {
                 panic!("{}", concat("Ambiguous cross-unit private macro-generator helper: ", nm));
-            } else if (!(xa_avl_get(nm, seen)).is_none()) {
+            } else if (!((xa_avl_get(nm, seen)).is_none())) {
                 xa_xao_collect_mg_priv_syms(tail(syms), muid, priv_raw, pub_raw, seen, priv_owners, extra_todo, aliases)
             } else {
                 let onm = nth(1, info);
@@ -1758,7 +1758,7 @@ pub fn xa_xao_collect_pub_aliases(helpers: Val, pub_raw: Val, seen: Val, acc: Va
         let hf = tail(it);
         if al_truthy(&(xa_xao_is_mangled_helper_p(hf))) {
             let onm = xa_xao_mangled_orig_name((xa_def_hdr_name(nth(1, hf))).to_string());
-            if (onm.is_none() || (!(xa_avl_get(onm, seen)).is_none())) {
+            if (onm.is_none() || (!((xa_avl_get(onm, seen)).is_none()))) {
                 xa_xao_collect_pub_aliases(tail(helpers), pub_raw, seen, acc)
             } else {
                 let hit = xa_avl_get(onm, pub_raw);
@@ -1977,7 +1977,7 @@ pub fn xa_xao_unit_fn_names(forms: Val, acc: Val) -> Val {
         if (pairp(f) && al_truthy(&(xa_proper_list_p(f))) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
-                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                (!((xa_def_hdr_name(nth(1, f))).is_none()))) {
                 xa_xao_unit_fn_names(tail(forms), xa_avl_put(string_downcase((xa_def_hdr_name(nth(1, f))).to_string()), true, acc))
             } else if (((hn == "struct") || (hn == "defstruct")) &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
@@ -2036,7 +2036,7 @@ pub fn xa_xao_extract_other_prelude(pitems: Val, uid_str: Val, ufn_names: Val, a
                 }
             } else if ((tag == "xao-pre-alias") && (xa_list_len(it) == 4)) {
                 if (((nth(1, it)).to_string() == uid_str) ||
-                    (!(xa_avl_get(string_downcase((nth(2, it)).to_string()), ufn_names)).is_none())) {
+                    (!((xa_avl_get(string_downcase((nth(2, it)).to_string()), ufn_names)).is_none()))) {
                     xa_xao_extract_other_prelude(tail(pitems), uid_str, ufn_names, acc)
                 } else {
                     xa_xao_extract_other_prelude(tail(pitems), uid_str, ufn_names, cons(nth(3, it), acc))
@@ -2190,7 +2190,7 @@ pub fn xa_xao_put_type_ext_syms(syms: Val, hmap: Val, tmap: Val, acc: Val) -> Va
     } else {
         let nm = head(syms);
         let thit = xa_avl_get(nm, tmap);
-        let tag = (if (!(xa_avl_get(nm, hmap)).is_none()) { None } else { (if thit.is_none() { concat("@t:", nm) } else { (if al_truthy(&(xa_xao_alias_hit_p(thit))) { concat("@c:", nm) } else { None }) }) });
+        let tag = (if (!((xa_avl_get(nm, hmap)).is_none())) { None } else { (if thit.is_none() { concat("@t:", nm) } else { (if al_truthy(&(xa_xao_alias_hit_p(thit))) { concat("@c:", nm) } else { None }) }) });
         xa_xao_put_type_ext_syms(tail(syms), hmap, tmap, (if tag.is_none() { acc } else { xa_avl_put(tag, true, acc) }))
     }
 }
@@ -2696,7 +2696,7 @@ pub fn xa_air_check_dropped_user_fns(mod1u: Val, mod1s: Val) -> Val {
                     xa_infer_types_mod_chk_subset(rmod, dead)
                 })
             );
-            if ((al_at(r, 0) == sym("ok")) && (!(al_at(r, 1)).is_none())) {
+            if ((al_at(r, 0) == sym("ok")) && (!((al_at(r, 1)).is_none()))) {
                 true
             } else {
                 let _ty = xa_infer_types_mod_opts(rmod, true, None);
@@ -2776,7 +2776,7 @@ pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
         xa_expand_user_macros_pm(forms, allow_stash, None)
     };
     let uforms = head(upm);
-    let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
+    let has_user_std = (!((xa_prep_user_std_defs(uforms, None)).is_none()));
     let hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std);
     let needs_plp = xa_air_rest_apply_plp_p(uforms);
     let need_embed = if no_std_hooks_p.is_none() {
@@ -3162,7 +3162,7 @@ pub fn xa_air_fn_bt_owner(afn: Val, funs: Val) -> Val {
     let a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner");
     let io = (if (pairp(a) && stringp(tail(a))) { tail(a) } else { None });
     if stringp(io) {
-        if ((!funs.is_none()) && (!(xa_sb_get(io, funs)).is_none())) {
+        if ((!funs.is_none()) && (!((xa_sb_get(io, funs)).is_none()))) {
             io
         } else {
             let lo = xa_air_lam_owner(io);
@@ -3172,7 +3172,7 @@ pub fn xa_air_fn_bt_owner(afn: Val, funs: Val) -> Val {
                 io
             }
         }
-    } else if ((!funs.is_none()) && (!(xa_sb_get(fname, funs)).is_none())) {
+    } else if ((!funs.is_none()) && (!((xa_sb_get(fname, funs)).is_none()))) {
         None
     } else {
         xa_air_lam_owner(fname)

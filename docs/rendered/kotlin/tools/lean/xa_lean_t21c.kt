@@ -423,10 +423,10 @@ fun xalT21cTypeHasLinP(ty: Any?): Boolean {
         !(xalProperListP(ty) != null) -> {
             return null
         }
-        run {
+        (run {
             val p = xalT12VecTypeParts(ty)
             (p != null && xalT21cLinShapeP(p.second))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -698,7 +698,7 @@ private fun xalT21cLvElemClashP(types: Any?, lv: Any?, rawret: Any?): Boolean {
         !pairp(types) -> {
             return xalT12TyNonlenMentionsP(rawret, lv)
         }
-        xalT12TyNonlenMentionsP(types.first, lv) != null -> {
+        (xalT12TyNonlenMentionsP(types.first, lv)) != null -> {
             return true
         }
         else -> {
@@ -1143,13 +1143,13 @@ fun xalEmitPreludeT21cExports(): String {
 
 // True when a typed function body contains a proof-carrying Pillar C checked vector call.
 fun xalT21cCheckedBodyP(s: String): Boolean {
-    return (xalStrContainsP(s, "aVecAppendChecked") != null ||
-        xalStrContainsP(s, "aVecPushChecked") != null ||
-        xalStrContainsP(s, "aVecPushIntChecked") != null ||
-        xalStrContainsP(s, "aVecSubChecked") != null ||
-        xalStrContainsP(s, "aVecTakeChecked") != null ||
-        xalStrContainsP(s, "aVecDropChecked") != null ||
-        xalStrContainsP(s, "aVecTailChecked") != null)
+    return ((xalStrContainsP(s, "aVecAppendChecked")) != null ||
+        (xalStrContainsP(s, "aVecPushChecked")) != null ||
+        (xalStrContainsP(s, "aVecPushIntChecked")) != null ||
+        (xalStrContainsP(s, "aVecSubChecked")) != null ||
+        (xalStrContainsP(s, "aVecTakeChecked")) != null ||
+        (xalStrContainsP(s, "aVecDropChecked")) != null ||
+        (xalStrContainsP(s, "aVecTailChecked")) != null)
 }
 
 // True when op is one of the six Wave-T21 Pillar C vector builtins.
@@ -1202,10 +1202,10 @@ private fun xalT21cLowerPush(vExpr: Any?, xExpr: Any?, rv: Any?, vt: Any?, tsigs
         vk == "i64vec" -> {
             val rx = xalT21cSub(xExpr, vt, tsigs, tenv, "int", inC)
             when {
-                (rx == null || !(xalnTagP(rx, "int") != null)) -> {
+                (rx == null || !((xalnTagP(rx, "int")) != null)) -> {
                     return null
                 }
-                xalFix61ExprP(xExpr, vt) != null -> {
+                (xalFix61ExprP(xExpr, vt)) != null -> {
                     return Pair("i64vec", "(aVecPushChecked 33554432 " + vs + " " + rx.second + ")")
                 }
                 else -> {
@@ -1215,7 +1215,7 @@ private fun xalT21cLowerPush(vExpr: Any?, xExpr: Any?, rv: Any?, vt: Any?, tsigs
         }
         vk == "i32vec" -> {
             val rx = xalT21cSub(xExpr, vt, tsigs, tenv, "int", inC)
-            if (rx == null || !(xalnTagP(rx, "int") != null)) {
+            if (rx == null || !((xalnTagP(rx, "int")) != null)) {
                 return null
             } else {
                 return Pair("i32vec", "(aVecPushIntChecked 134217724 (-2147483648) 2147483647 " + vs + " " + rx.second + ")")
@@ -1223,7 +1223,7 @@ private fun xalT21cLowerPush(vExpr: Any?, xExpr: Any?, rv: Any?, vt: Any?, tsigs
         }
         vk == "u8vec" -> {
             val rx = xalT21cSub(xExpr, vt, tsigs, tenv, "int", inC)
-            if (rx == null || !(xalnTagP(rx, "int") != null)) {
+            if (rx == null || !((xalnTagP(rx, "int")) != null)) {
                 return null
             } else {
                 return Pair("u8vec", "(aVecPushIntChecked 268435456 0 255 " + vs + " " + rx.second + ")")
@@ -1283,9 +1283,9 @@ fun xalT21cTypedExpr(hd: String, args: Any?, alen: Long, vt: Any?, tsigs: Any?, 
             if (rv != null &&
                 xalT21cModelledVecKindP(rv.first) &&
                 rlo != null &&
-                xalnTagP(rlo, "int") != null &&
+                (xalnTagP(rlo, "int")) != null &&
                 rhi != null &&
-                xalnTagP(rhi, "int") != null) {
+                (xalnTagP(rhi, "int")) != null) {
                 return Pair(rv.first, "(aVecSubChecked " + rv.second + " " + rlo.second + " " + rhi.second + ")")
             } else {
                 return null
@@ -1294,7 +1294,7 @@ fun xalT21cTypedExpr(hd: String, args: Any?, alen: Long, vt: Any?, tsigs: Any?, 
         ((hd == "vec-take" || hd == "vec-drop") && alen == 2L) -> {
             val rv = xalT21cSub(nth(0L, args), vt, tsigs, tenv, null, inC)
             val rk = xalT21cSub(nth(1L, args), vt, tsigs, tenv, "int", inC)
-            if (rv != null && xalT21cModelledVecKindP(rv.first) && rk != null && xalnTagP(rk, "int") != null) {
+            if (rv != null && xalT21cModelledVecKindP(rv.first) && rk != null && (xalnTagP(rk, "int")) != null) {
                 return Pair(rv.first, "(" + (if (hd == "vec-take") "aVecTakeChecked" else "aVecDropChecked") + " " + rv.second + " " + rk.second + ")")
             } else {
                 return null

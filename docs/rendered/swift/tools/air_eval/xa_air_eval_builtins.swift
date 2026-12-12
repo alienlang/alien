@@ -636,7 +636,7 @@ func xaireCallBuiltinVals(_ bname: String, _ vals: XaaeAnyList, _ st: XaaeState)
                     (da(xaireDerefMem(nth(0, vals), dgen, mem)))(db(xaireDerefMem(nth(1, vals), dgen, mem))),
                     (true, [
                         ({
-                            if (xaireTagHeadP(da, "xaire-href") != nil && xaireTagHeadP(db, "xaire-href") != nil) {
+                            if ((xaireTagHeadP(da, "xaire-href")) != nil && (xaireTagHeadP(db, "xaire-href")) != nil) {
                                 if (nth(1, da) == nth(1, db) && nth(2, da) == nth(2, db)) {
                                     return true
                                 } else {
@@ -964,7 +964,7 @@ func xaireReturnRvals(_ rvals: XaaeAnyList, _ dsts: XaaeAnyList, _ isTail: Bool,
                     } else {
                         return xaireBindDstsLoop(
                             rdsts,
-                            (nth(7, fr) != nil ? xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) : rvals1),
+                            ((nth(7, fr)) != nil ? xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) : rvals1),
                             xaireSaveCallResultCount(rdsts, rvals1, renv),
                             rfacts,
                             chkf,
@@ -1063,7 +1063,7 @@ func xaireExecVecSetOrPut(_ rname: String, _ vals: XaaeAnyList, _ dsts: XaaeAnyL
         let (okd, dv) = xaireDerefLiveHref(nth(0, vals), xaireStDgen(st), xaireStAgen(st))
         if okd == nil {
             return (nil, dv)
-        } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5 && xaireStMem(st) != nil) {
+        } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5 && xaireStMem(st) != nil) {
             let addr = nth(1, dv)
             let hk = xaireHrefHdrKind(addr, xaireStMem(st))
             if (hk == 120 || hk == 152) {
@@ -1141,7 +1141,7 @@ func xaireExecXaTry(_ vals: XaaeAnyList, _ dsts: XaaeAnyList, _ isTail: Bool, _ 
         let (ok, dc) = xaireDeref(cloV, xaireStDgen(st))
         if ok == nil {
             return (nil, dc)
-        } else if !(xaireTagHeadP(dc, "xaire-clo") != nil) {
+        } else if !((xaireTagHeadP(dc, "xaire-clo")) != nil) {
             return (nil, ["trap", "type", "xa-try expects a 0-arg function"])
         } else {
             let nfid = xaireStNfid(st)
@@ -1266,7 +1266,7 @@ func xaireExecMapFold(_ vals: XaaeAnyList, _ dsts: XaaeAnyList, _ isTail: Bool, 
         let (okc, dc) = xaireDeref(cloV, xaireStDgen(st))
         if okc == nil {
             return (nil, dc)
-        } else if !(xaireTagHeadP(dc, "xaire-clo") != nil) {
+        } else if !((xaireTagHeadP(dc, "xaire-clo")) != nil) {
             return (nil, ["trap", "type", "Expected function"])
         } else {
             let (okm, dm) = xaireDerefMem(mapV, xaireStDgen(st), xaireStMem(st))
@@ -1295,7 +1295,7 @@ func xaireExecForce(_ vals: XaaeAnyList, _ dsts: XaaeAnyList, _ isTail: Bool, _ 
         let (okd, dv) = xaireDeref(nth(0, vals), xaireStDgen(st))
         if okd == nil {
             return (nil, dv)
-        } else if !(xaireTagHeadP(dv, "xaire-fut") != nil) {
+        } else if !((xaireTagHeadP(dv, "xaire-fut")) != nil) {
             return (nil, ["trap", "type", "rt_b_force: expected future, got " + xaireFormatVal(nth(0, vals))])
         } else {
             let cstk0 = xaireStCstk(st)
@@ -1381,7 +1381,7 @@ func xaireExecCloCall(_ cloV: Any, _ callArgs: XaaeAnyList, _ dsts: XaaeAnyList,
     let (ok, dc) = xaireDeref(cloV, xaireStDgen(st))
     if ok == nil {
         return (nil, dc)
-    } else if !(xaireTagHeadP(dc, "xaire-clo") != nil) {
+    } else if !((xaireTagHeadP(dc, "xaire-clo")) != nil) {
         return (nil, ["trap", "type", "call.clo: expected closure, got " + xaireFormatVal(cloV)])
     } else {
         let cname = nth(1, dc)
@@ -1879,14 +1879,14 @@ private func xaireExecHVec(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                             } else {
                                 return (true, xaireStWithPc(st, fn, blk, pc + 1, nenv))
                             }
-                        } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+                        } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
                             let (ok2, nenv) = xaireBindDstsLoop(dsts, [xaireListLen(nth(2, dv))], env, facts, chkf, dgen, mem, fn[1])
                             if ok2 == nil {
                                 return (nil, nenv)
                             } else {
                                 return (true, xaireStWithPc(st, fn, blk, pc + 1, nenv))
                             }
-                        } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5) {
+                        } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5) {
                             let addr = nth(1, dv)
                             let hk = xaireHrefHdrKind(addr, mem)
                             let vlen = ({
@@ -1936,7 +1936,7 @@ private func xaireExecHVec(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     return (true, xaireStWithPc(st, fn, blk, pc + 1, nenv))
                                 }
                             }
-                        } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+                        } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
                             let fs = nth(2, dv)
                             let (oki, idx) = xaireResolveIdx(nth(1, vals), xaireListLen(fs), "h.vec.ref")
                             if oki == nil {
@@ -1949,7 +1949,7 @@ private func xaireExecHVec(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     return (true, xaireStWithPc(st, fn, blk, pc + 1, nenv))
                                 }
                             }
-                        } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5) {
+                        } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5) {
                             let addr = nth(1, dv)
                             let hk = xaireHrefHdrKind(addr, mem)
                             if (numberp(hk) && hk == 104) {
@@ -2046,7 +2046,7 @@ private func xaireExecHVecSetStr(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     return (true, xaireStWithPc(st, fn, blk, pc + 1, nenv))
                                 }
                             }
-                        } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+                        } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
                             let fs = nth(2, dv)
                             let sk = nth(1, dv)
                             let (oki, idx) = xaireResolveIdx(nth(1, vals), xaireListLen(fs), op)
@@ -2076,7 +2076,7 @@ private func xaireExecHVecSetStr(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     }
                                 }
                             }
-                        } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5 && mem != nil) {
+                        } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5 && mem != nil) {
                             let addr = nth(1, dv)
                             let hk = xaireHrefHdrKind(addr, mem)
                             if (numberp(hk) && hk == 104) {
@@ -2322,7 +2322,7 @@ private func xaireExecHMapStruct(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                             let idx = xaireUnwrapStrictInt(nth(1, vals))
                             if idx == nil {
                                 return (nil, ["trap", "type", "h.struct.get expects int index"])
-                            } else if xaireTagHeadP(ds, "xaire-struct") != nil {
+                            } else if (xaireTagHeadP(ds, "xaire-struct")) != nil {
                                 if (kname != nil && !(kname == nth(1, ds))) {
                                     return (nil, ["trap", "type", "h.struct.get kind mismatch: expected " + kname])
                                 } else {
@@ -2913,7 +2913,7 @@ private func xaireExecLInt(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                     if ok == nil {
                         return (nil, vals)
                     } else {
-                        let res = (xaireB1TrueP(nth(0, vals)) != nil ? nth(1, vals) : nth(2, vals))
+                        let res = ((xaireB1TrueP(nth(0, vals))) != nil ? nth(1, vals) : nth(2, vals))
                         let (ok2, nenv) = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, fn[1])
                         if ok2 == nil {
                             return (nil, nenv)
@@ -2988,42 +2988,42 @@ private func xaireExecLConv(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                     } else {
                         let v0 = nth(0, vals)
                         let (okr, res) = ({
-                            if (mty == "f64" && (sty == "i64" || xaireTagHeadP(v0, "xaire-i64") != nil)) {
+                            if (mty == "f64" && (sty == "i64" || (xaireTagHeadP(v0, "xaire-i64")) != nil)) {
                                 let (oki, iv) = xaireReqInt(v0, op)
                                 if oki == nil {
                                     return (nil, iv)
                                 } else {
                                     return (true, xaireMkF64(xaireBitsToF64(iv)))
                                 }
-                            } else if (mty == "i64" && (sty == "f64" || xaireTagHeadP(v0, "xaire-f64") != nil)) {
+                            } else if (mty == "i64" && (sty == "f64" || (xaireTagHeadP(v0, "xaire-f64")) != nil)) {
                                 let (okf, fv) = xaireReqF64(v0, op)
                                 if okf == nil {
                                     return (nil, fv)
                                 } else {
                                     return (true, xaireMkI64(xaireF64ToBits(fv)))
                                 }
-                            } else if (mty == "f32" && (sty == "i32" || xaireTagHeadP(v0, "xaire-i64") != nil)) {
+                            } else if (mty == "f32" && (sty == "i32" || (xaireTagHeadP(v0, "xaire-i64")) != nil)) {
                                 let (oki, iv) = xaireReqInt(v0, op)
                                 if oki == nil {
                                     return (nil, iv)
                                 } else {
                                     return (true, xaireMkF64(xaireBits32ToF64(iv)))
                                 }
-                            } else if (mty == "i32" && (sty == "f32" || xaireTagHeadP(v0, "xaire-f64") != nil)) {
+                            } else if (mty == "i32" && (sty == "f32" || (xaireTagHeadP(v0, "xaire-f64")) != nil)) {
                                 let (okf, fv) = xaireReqF64(v0, op)
                                 if okf == nil {
                                     return (nil, fv)
                                 } else {
                                     return (true, xaireMkIntTyped(xaireF64ToBits32(fv), "i32"))
                                 }
-                            } else if (mty == "ptr" && (sty == "i64" || xaireTagHeadP(v0, "xaire-i64") != nil)) {
+                            } else if (mty == "ptr" && (sty == "i64" || (xaireTagHeadP(v0, "xaire-i64")) != nil)) {
                                 let (oki, iv) = xaireReqInt(v0, op)
                                 if oki == nil {
                                     return (nil, iv)
                                 } else {
                                     return (true, xaireMkPtr(iv))
                                 }
-                            } else if (mty == "i64" && (sty == "ptr" || xaireTagHeadP(v0, "xaire-ptr") != nil)) {
+                            } else if (mty == "i64" && (sty == "ptr" || (xaireTagHeadP(v0, "xaire-ptr")) != nil)) {
                                 let (oki, iv) = xaireReqInt(v0, op)
                                 if oki == nil {
                                     return (nil, iv)
@@ -3038,7 +3038,9 @@ private func xaireExecLConv(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     return (true, xaireMkI64(xaireValToWord64(dv)))
                                 }
                             } else if (mty == "val" &&
-                                (sty == "i64" || xaireTagHeadP(v0, "xaire-i64") != nil || xaireTagHeadP(v0, "xaire-ptr") != nil)) {
+                                (sty == "i64" ||
+                                    (xaireTagHeadP(v0, "xaire-i64")) != nil ||
+                                    (xaireTagHeadP(v0, "xaire-ptr")) != nil)) {
                                 let (oki, iv) = xaireReqInt(v0, op)
                                 if oki == nil {
                                     return (nil, iv)
@@ -3074,11 +3076,11 @@ private func xaireExecLConv(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                             return (nil, dv)
                         } else {
                             let w64 = ({
-                                if (xaireTagHeadP(dv, "xaire-href") != nil ||
-                                    xaireTagHeadP(dv, "xaire-ptr") != nil ||
-                                    xaireTagHeadP(dv, "xaire-i64") != nil ||
-                                    xaireTagHeadP(dv, "xaire-f64") != nil ||
-                                    xaireTagHeadP(dv, "xaire-b1") != nil ||
+                                if ((xaireTagHeadP(dv, "xaire-href")) != nil ||
+                                    (xaireTagHeadP(dv, "xaire-ptr")) != nil ||
+                                    (xaireTagHeadP(dv, "xaire-i64")) != nil ||
+                                    (xaireTagHeadP(dv, "xaire-f64")) != nil ||
+                                    (xaireTagHeadP(dv, "xaire-b1")) != nil ||
                                     dv == nil ||
                                     dv == true ||
                                     xaireFixnumP(dv) != nil) {
@@ -3089,9 +3091,9 @@ private func xaireExecLConv(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                     return (xaireStrHash56("S:" + symbolToString(dv)) * 8) + 3
                                 } else if stringp(dv) {
                                     return (xaireStrHash56("T:" + dv) * 8) + 2
-                                } else if xaireTagHeadP(dv, "xaire-clo") != nil {
+                                } else if (xaireTagHeadP(dv, "xaire-clo")) != nil {
                                     return (xaireStrHash56("C:" + formatSexp(dv)) * 8) + 4
-                                } else if xaireTagHeadP(dv, "xaire-hamt-fallback") != nil {
+                                } else if (xaireTagHeadP(dv, "xaire-hamt-fallback")) != nil {
                                     return 341
                                 } else if f64p(dv) {
                                     return (xaireStrHash56("F:" + String(xaireF64ToBits(dv))) * 8) + 5
@@ -3642,7 +3644,7 @@ private func xaireTermRet(_ term: XaaeAnyList, _ st: XaaeState) -> Any? {
                 return (nil, vals)
             } else {
                 let attrs = nth(3, term)
-                let count = (xaireResultCountAttr(attrs, args, env) != nil || xaireRetResultCount(attrs, env) != nil)
+                let count = ((xaireResultCountAttr(attrs, args, env)) != nil || (xaireRetResultCount(attrs, env)) != nil)
                 let rvals = xaireTakeResultCount(vals, count)
                 let cstk = xaireStCstk(st)
                 if cstk == nil {
@@ -3678,7 +3680,7 @@ private func xaireTermRet(_ term: XaaeAnyList, _ st: XaaeState) -> Any? {
                                 } else {
                                     return xaireBindDstsLoop(
                                         rdsts,
-                                        (nth(7, fr) != nil ? xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) : rvals1),
+                                        ((nth(7, fr)) != nil ? xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) : rvals1),
                                         xaireSaveCallResultCount(rdsts, rvals1, renv),
                                         rfacts,
                                         chkf,
@@ -5062,7 +5064,7 @@ func xaireMaterializeRawDataLoop(_ keys: XaaeStrList, _ mdata: XaaeStrMap, _ mem
     } else {
         let k = keys.0
         let v = mdata[k]
-        if xaireTagHeadP(v, "xaire-raw-bytes") != nil {
+        if (xaireTagHeadP(v, "xaire-raw-bytes")) != nil {
             let (nmem, nbytes) = xaireWriteRawBytesLoop(mem, dptr, nth(1, v), 0)
             let step = (nbytes <= 0 ? 8 : ((nbytes + 7) / 8) * 8)
             let nmdata = mdata.merging([k: xaireMkPtr(dptr)]) { _, new in new }

@@ -1797,9 +1797,9 @@ func xcbStepSimd(c XaiCfgMap, st any, ins any, idx int64) any {
 	three := xcbSimdThreeP(op)
 	d := alWrap((16 + nth(1, ins)))
 	avs := func() any {
-		if (op == 79) {
+		if ((op == 79) || (op == 259)) {
 			return []any{xcbReg(st, nth(2, ins))}
-		} else if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) {
+		} else if ((op == 80) || (op == 84) || (op == 132) || (op == 93) || (op == 260)) {
 			return []any{xcbReg(st, alWrap((16 + nth(2, ins))))}
 		} else if (op == 92) {
 			return []any{xcbReg(st, d), xcbReg(st, nth(2, ins))}
@@ -1815,7 +1815,12 @@ func xcbStepSimd(c XaiCfgMap, st any, ins any, idx int64) any {
 			(op == 133) ||
 			(op == 214) ||
 			(op == 225) ||
-			(op == 226)) {
+			(op == 226) ||
+			(op == 253) ||
+			(op == 254) ||
+			(op == 255) ||
+			(op == 256) ||
+			(op == 258)) {
 			return []any{xcbReg(st, alWrap((16 + nth(2, ins))))}
 		} else if (op == 220) {
 			return []any{xcbReg(st, d)}
@@ -1846,12 +1851,12 @@ func xcbStepSimd(c XaiCfgMap, st any, ins any, idx int64) any {
 	)
 	r := xctData(avs2)
 	c1 := func() any { if (alTruthy(fl) && alTruthy(xctS(r))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret operand to floating-point MIR opcode ", alStr(op))) }; return c }()
-	dst := func() any { if ((op == 80) || (op == 84) || (op == 132) || (op == 93)) { return nth(1, ins) }; return d }()
+	dst := func() any { if ((op == 80) || (op == 84) || (op == 132) || (op == 93) || (op == 260)) { return nth(1, ins) }; return d }()
 	if (op == 91) {
 		return alValues(c1, xcbSetFlags(st, xctS(r), nil), 0, nil)
 	} else if (op == 94) {
 		return alValues(c1, xcbSet(st, dst, xctJoin(alHead(avs2), nth(1, avs2))), 0, nil)
-	} else if ((op == 79) || (op == 80) || (op == 152) || (op == 164)) {
+	} else if ((op == 79) || (op == 80) || (op == 152) || (op == 164) || (op == 259) || (op == 260)) {
 		return alValues(c1, xcbSet(st, dst, alHead(avs2)), 0, nil)
 	} else {
 		return alValues(c1, xcbSet(st, dst, r), 0, nil)
@@ -1930,7 +1935,31 @@ func xcbSimdThreeP(op int64) bool {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213},
+		[]any{
+			108,
+			109,
+			110,
+			113,
+			123,
+			124,
+			125,
+			129,
+			130,
+			131,
+			161,
+			162,
+			172,
+			174,
+			175,
+			176,
+			212,
+			213,
+			249,
+			250,
+			251,
+			252,
+			257,
+		},
 	)
 }
 
@@ -1989,6 +2018,13 @@ func xcbSimdOpP(op int64) bool {
 				240,
 				241,
 				242,
+				253,
+				254,
+				255,
+				256,
+				258,
+				259,
+				260,
 			},
 		)))
 }

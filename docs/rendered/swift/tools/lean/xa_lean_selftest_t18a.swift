@@ -118,7 +118,7 @@ private func xalStT18aRejects(_ cases: Any?, _ n: Int64) -> Any? {
             let (ok, msg, _dc, _lc) = xalTranslateProgram(pr.1, "T18aReject")
             if ok != nil {
                 return (nil, "accepted: " + cases.0.0)
-            } else if !(xalStrContainsP(msg, cases.0.1) != nil) {
+            } else if !((xalStrContainsP(msg, cases.0.1)) != nil) {
                 return (nil, "wrong reason (" + msg + ") for: " + cases.0.0)
             } else {
                 return xalStT18aRejects(cases.1, n + 1)
@@ -169,12 +169,12 @@ func xalStPrepT18a(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
         } else {
             let p = tmpDir + "/t18a_patterns.lean"
             let full = xalStT18aInsert(code, "T18aTest", xalStT18aPosThms())
-            let hasModel = (xalStrContainsP(code, "aIsFix61 __xal_m") != nil &&
-                xalStrContainsP(code, "aMapHasB __xal_m (AVal.sym \":timeout\")") != nil &&
-                xalStrContainsP(code, "if aIsErr __xal_t18d0 then __xal_t18d0 else") != nil &&
-                xalStrContainsP(code, "(AVal.err \"Match failure\")") != nil &&
-                xalStrContainsP(code, "aMapLenN __xal_m =") != nil)
-            let noSorrySrc = !(xalStrContainsP(full, "sorry") != nil)
+            let hasModel = ((xalStrContainsP(code, "aIsFix61 __xal_m")) != nil &&
+                (xalStrContainsP(code, "aMapHasB __xal_m (AVal.sym \":timeout\")")) != nil &&
+                (xalStrContainsP(code, "if aIsErr __xal_t18d0 then __xal_t18d0 else")) != nil &&
+                (xalStrContainsP(code, "(AVal.err \"Match failure\")")) != nil &&
+                (xalStrContainsP(code, "aMapLenN __xal_m =")) != nil)
+            let noSorrySrc = !((xalStrContainsP(full, "sorry")) != nil)
             let nr = ({
                 writeFile(p, full)
                 return xalStT18aWriteNegs(xalStT18aNegThms(), code, tmpDir, 0, nil, nil)
@@ -193,10 +193,10 @@ private func xalStT18aRefutedP(_ leanBin: Any?, _ tmpDir: Any?, _ resMap: Any?, 
         let ex = xalStGetLeanRes(leanBin, tmpDir, resMap, keys.0.0, keys.0.1, usePre)
         let both = nth(1, ex) + "\n" + nth(2, ex)
         return (!(nth(0, ex) == 0) &&
-            xalStrContainsP(both, "unsolved goals") != nil &&
-            xalStrContainsP(both, "⊢ False") != nil &&
-            !(xalStrContainsP(both, "sorry") != nil) &&
-            xalStT18aRefutedP(leanBin, tmpDir, resMap, keys.1, usePre) != nil)
+            (xalStrContainsP(both, "unsolved goals")) != nil &&
+            (xalStrContainsP(both, "⊢ False")) != nil &&
+            !((xalStrContainsP(both, "sorry")) != nil) &&
+            (xalStT18aRefutedP(leanBin, tmpDir, resMap, keys.1, usePre)) != nil)
     }
 }
 
@@ -225,7 +225,7 @@ func xalStFinishT18a(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: An
         return xalStReport(
             "t18a-patterns-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 sorryAx=0 warnings=0 defuns=" + String(st[1]) + " positive_theorems=" + String(xalStT18aPosCount()) + " kernel_refuted=" + String(xalProperListLen(st[5])) + " extract_rejected=" + String(st[2]) : "rc=" + String(nth(0, ex)) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (st[4] != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 sorryAx=0 warnings=0 defuns=" + String(st[1]) + " positive_theorems=" + String(xalStT18aPosCount()) + " kernel_refuted=" + String(xalProperListLen(st[5])) + " extract_rejected=" + String(st[2]) : "rc=" + String(nth(0, ex)) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((st[4] != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }

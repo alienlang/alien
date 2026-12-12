@@ -74,7 +74,7 @@ fun xaAirRaLivSmallUses(opnds: Any?, defs: Any?, acc: Any?): Any? {
         return xaAirRaLivSmallUses(
             opnds.second,
             defs,
-            if (xaAirRaMemqInt(v, defs) != null) acc else Pair(v, acc)
+            if ((xaAirRaMemqInt(v, defs)) != null) acc else Pair(v, acc)
         )
     }
 }
@@ -116,7 +116,7 @@ fun xaAirRaLivBsScanUses(opnds: Any?, lim: Any?, defS: Any?, useS: Any?, useAcc:
             (!numberp(v) || v < 0L || v >= lim) -> {
                 return null
             }
-            (xaAirRaBsetHas(defS, v) != null || xaAirRaBsetHas(useS, v) != null) -> {
+            ((xaAirRaBsetHas(defS, v)) != null || (xaAirRaBsetHas(useS, v)) != null) -> {
                 return xaAirRaLivBsScanUses(opnds.second, lim, defS, useS, useAcc)
             }
             else -> {
@@ -136,7 +136,7 @@ fun xaAirRaLivBsScanDefs(opnds: Any?, lim: Any?, defS: Any?, defAcc: Any?): Any?
             (!numberp(v) || v < 0L || v >= lim) -> {
                 return null
             }
-            xaAirRaBsetHas(defS, v) != null -> {
+            (xaAirRaBsetHas(defS, v)) != null -> {
                 return xaAirRaLivBsScanDefs(opnds.second, lim, defS, defAcc)
             }
             else -> {
@@ -325,7 +325,7 @@ fun xaAirRaLpEdgesSuccs(succs: Any?, b: Any?, n: Any?, seen: Any?, acc: Any?): A
         return acc
     } else {
         val s = succs.first
-        if (s >= 0L && s < n && !(xaAirRaMemqInt(s, seen) != null)) {
+        if (s >= 0L && s < n && !((xaAirRaMemqInt(s, seen)) != null)) {
             return xaAirRaLpEdgesSuccs(succs.second, b, n, Pair(s, seen), Pair(Pair(s, b), acc))
         } else {
             return xaAirRaLpEdgesSuccs(succs.second, b, n, seen, acc)
@@ -485,7 +485,7 @@ fun xaAirRaLivQPushPv(pv: Any?, base: Any?, k: Any?, e: Any?, q: Any?, inWl: Any
         return Pair(q, inWl)
     } else {
         val b = pv[(base + k).toInt()]
-        if (xaAirRaBsetHas(inWl, b) != null) {
+        if ((xaAirRaBsetHas(inWl, b)) != null) {
             return xaAirRaLivQPushPv(pv, base, k + 1L, e, q, inWl)
         } else {
             return xaAirRaLivQPushPv(pv, base, k + 1L, e, xaAirRaQPush(b, q), xaAirRaBsetAdd(inWl, b))
@@ -541,7 +541,7 @@ fun xaAirRaLivWlLoop(q: Any?, inWl: Any?, blks: Any?, nblks: Any?, useVec: Any?,
             val keepIn = (outSame != null && oldIn != null)
             val newIn = if (keepIn != null) oldIn else xaAirRaIsetUnionDiff(useVec[bid.toInt()], newOut, defVec[bid.toInt()])
             val liveOut1 = if (outSame != null) liveOut else xaAirRaPaSet(liveOut, bid, newOut)
-            if (keepIn != null || xaAirRaIsetEqP(oldIn, newIn) != null) {
+            if (keepIn != null || (xaAirRaIsetEqP(oldIn, newIn)) != null) {
                 return xaAirRaLivWlLoop(
                     q1,
                     inWl1,
@@ -934,7 +934,7 @@ fun xaAirRaLivenessGeneral(mfn: Any?, order: Any?, maxIters: Any?): Any? {
     val nblks = blks.size
     val vregs = mfn[2]
     val nv = vregs.size
-    val lim = if (nv <= 1024L && xaAirRaLivVregsLimOkP(vregs, 0L, nv, nv) != null) nv else 0L
+    val lim = if (nv <= 1024L && (xaAirRaLivVregsLimOkP(vregs, 0L, nv, nv)) != null) nv else 0L
     val pre = xaAirRaLivPrecomputeLoop(blks, 0L, nblks, lim, null, null, null, null)
     val initFront = reverse(order)
     val effMax = if (numberp(maxIters) && maxIters > 0L) maxIters else nblks * 32L
@@ -2290,7 +2290,7 @@ fun xaAirRaLiveness(mfn: Any?, order: Any?, maxIters: Any?): Any? {
         nblks == 0L -> {
             return listOf(emptyList(), emptyList(), 0L, null, null)
         }
-        (nv <= 60L && xaAirRaLivVregsLimOkP(vregs, 0L, nv, 60L) != null) -> {
+        (nv <= 60L && (xaAirRaLivVregsLimOkP(vregs, 0L, nv, 60L)) != null) -> {
             val pre = xaAirRaLivBmPrecomputeLoop(blks, 0L, nblks, null, null, null, null, null)
             when {
                 pre == null -> {
@@ -2324,22 +2324,22 @@ fun xaAirRaLiveness(mfn: Any?, order: Any?, maxIters: Any?): Any? {
                 }
             }
         }
-        (nv <= 120L && xaAirRaLivVregsLimOkP(vregs, 0L, nv, 120L) != null) -> {
+        (nv <= 120L && (xaAirRaLivVregsLimOkP(vregs, 0L, nv, 120L)) != null) -> {
             return xaAirRaLivBmDispatch(
                 2L, 799L, xaAirRaLivBm2Precompute, xaAirRaLivBm2WlLoop, xaAirRaLivBm2Decode
             )
         }
-        (nv <= 240L && xaAirRaLivVregsLimOkP(vregs, 0L, nv, 240L) != null) -> {
+        (nv <= 240L && (xaAirRaLivVregsLimOkP(vregs, 0L, nv, 240L)) != null) -> {
             return xaAirRaLivBmDispatch(
                 4L, 443L, xaAirRaLivBm4Precompute, xaAirRaLivBm4WlLoop, xaAirRaLivBm4Decode
             )
         }
         (nv <= 2400L &&
-            run {
+            (run {
                 val nw = (nv + 59L) / 60L
                 (((((2L * nw) * nblks) + nblks) + nw) <= 4000L &&
-                    xaAirRaLivVregsLimOkP(vregs, 0L, nv, 60L * nw) != null)
-            } != null) -> {
+                    (xaAirRaLivVregsLimOkP(vregs, 0L, nv, 60L * nw)) != null)
+            }) != null) -> {
             return xaAirRaLivenessBmn(mfn, blks, nblks, (nv + 59L) / 60L, order, maxIters)
         }
         else -> {
@@ -2694,7 +2694,7 @@ fun xaAirRaArenaStkEqP(a: Any?, b: Any?): Any? {
 fun xaAirRaArenaSnapConflictP(s: Any?, stk: Any?, nblks: Any?, arenaIn: Any?): Any? {
     return (s >= 0L &&
         s < nblks &&
-        (!arenaIn.containsKey(s) || !(xaAirRaArenaStkEqP(arenaIn[s], stk) != null)))
+        (!arenaIn.containsKey(s) || !((xaAirRaArenaStkEqP(arenaIn[s], stk)) != null)))
 }
 
 // Returns the first handler block id whose `h.catch.enter` snapshot disagrees with its recorded entry stack, or nil.
@@ -2704,7 +2704,7 @@ fun xaAirRaArenaHsnapConflictBlk(hsnaps: Any?, nblks: Any?, arenaIn: Any?): Any?
     } else {
         val he = hsnaps.first
         val s = nth(0L, he)
-        if (xaAirRaArenaSnapConflictP(s, nth(1L, he), nblks, arenaIn) != null) {
+        if ((xaAirRaArenaSnapConflictP(s, nth(1L, he), nblks, arenaIn)) != null) {
             return s
         } else {
             return xaAirRaArenaHsnapConflictBlk(hsnaps.second, nblks, arenaIn)
@@ -2724,7 +2724,7 @@ fun xaAirRaArenaSuccConflictBlk(succs: Any?, stk: Any?, nblks: Any?, arenaIn: An
             (s < 0L || s >= nblks) -> {
                 return xaAirRaArenaSuccConflictBlk(succs.second, stk, nblks, arenaIn)
             }
-            (!arenaIn.containsKey(s) || !(xaAirRaArenaStkEqP(arenaIn[s], stk) != null)) -> {
+            (!arenaIn.containsKey(s) || !((xaAirRaArenaStkEqP(arenaIn[s], stk)) != null)) -> {
                 return s
             }
             else -> {
@@ -2999,7 +2999,7 @@ private fun xaAirRaIvWalkInsts(minsts: List<Any?>, i: Long, n: Long, blkStart: L
             val ur = run {
                 if (uses == null ||
                     (!(stP != null) &&
-                        if (uses.second == null) !pairp(uses.first[2]) else xaAirRaOpndsPlainP(uses) != null)) {
+                        (if (uses.second == null) !pairp(uses.first[2]) else xaAirRaOpndsPlainP(uses)) != null)) {
                     null
                 } else {
                     xaAirRaIvExtendUses(uses, ipos, stP, spans, fixedEv)
@@ -3010,7 +3010,7 @@ private fun xaAirRaIvWalkInsts(minsts: List<Any?>, i: Long, n: Long, blkStart: L
             val dr = run {
                 if (defs == null ||
                     (!(stP != null) &&
-                        if (defs.second == null) !pairp(defs.first[2]) else xaAirRaOpndsPlainP(defs) != null)) {
+                        (if (defs.second == null) !pairp(defs.first[2]) else xaAirRaOpndsPlainP(defs)) != null)) {
                     null
                 } else {
                     xaAirRaIvExtendDefs(defs, uses, ipos, null, stP, sp1, fm1, tiedEv, arenaM)
@@ -3111,7 +3111,7 @@ private fun xaAirRaIvWalkInstFull(minsts: List<Any?>, i: Long, n: Long, blkStart
     val fclobAcc1 = run {
         if (flagOpen != null &&
             !(fuseP != null) &&
-            (fdefP != null || rcallP != null || (pairp(clobs) && xaAirRaInListP("flags", clobs) != null))) {
+            (fdefP != null || rcallP != null || (pairp(clobs) && (xaAirRaInListP("flags", clobs)) != null))) {
             Pair(ipos, fclobAcc)
         } else {
             fclobAcc
@@ -3138,7 +3138,7 @@ private fun xaAirRaIvWalkInstFull(minsts: List<Any?>, i: Long, n: Long, blkStart
         if (uses == null ||
             (!(stP != null) &&
                 ((coldP != null && !((fl and 2L) == 0L)) ||
-                    if (uses.second == null) !pairp(uses.first[2]) else xaAirRaOpndsPlainP(uses) != null))) {
+                    (if (uses.second == null) !pairp(uses.first[2]) else xaAirRaOpndsPlainP(uses)) != null))) {
             null
         } else {
             xaAirRaIvExtendUses(uses, ipos, stP, spans, fixedEv)
@@ -3150,7 +3150,7 @@ private fun xaAirRaIvWalkInstFull(minsts: List<Any?>, i: Long, n: Long, blkStart
         if (defs == null ||
             (!(stP != null) &&
                 defRid == null &&
-                if (defs.second == null) !pairp(defs.first[2]) else xaAirRaOpndsPlainP(defs) != null)) {
+                (if (defs.second == null) !pairp(defs.first[2]) else xaAirRaOpndsPlainP(defs)) != null)) {
             null
         } else {
             xaAirRaIvExtendDefs(defs, uses, ipos, defRid, stP, sp1, fm1, tiedEv, arenaM)
@@ -3977,7 +3977,7 @@ fun xaAirRaRnglCloseIns(a: Any?, bs: Any?, params: Any?, rng: Any?, lm: Any?, lo
             h != null -> {
                 return xaAirRaRnglCloseIns(a.second, bs, params, rng, lm, Pair(Pair(v, Pair(bs, h)), lout), nloc + 1L)
             }
-            (params != null && xaAirRaMemqInt(v, params) != null) -> {
+            (params != null && (xaAirRaMemqInt(v, params)) != null) -> {
                 return xaAirRaRnglCloseIns(a.second, bs, params, rng, lm, lout, nloc)
             }
             else -> {
@@ -4054,7 +4054,7 @@ fun xaAirRaRnglBoundary(a: Any?, b: Any?, bs: Any?, hi: Any?, params: Any?, rng:
                         nloc + 1L
                     )
                 }
-                (params != null && xaAirRaMemqInt(v, params) != null) -> {
+                (params != null && (xaAirRaMemqInt(v, params)) != null) -> {
                     return xaAirRaRnglBoundary(
                         a.second,
                         b.second,
@@ -4089,7 +4089,7 @@ fun xaAirRaRnglBoundary(a: Any?, b: Any?, bs: Any?, hi: Any?, params: Any?, rng:
                         nloc + 1L
                     )
                 }
-                (params != null && xaAirRaMemqInt(v, params) != null) -> {
+                (params != null && (xaAirRaMemqInt(v, params)) != null) -> {
                     return xaAirRaRnglBoundary(a.second, b, bs, hi, params, rng, lm, lout, nloc)
                 }
                 else -> {
@@ -4130,7 +4130,7 @@ fun xaAirRaRnglLeftovers(ks: Any?, ins: Any?, lm: Any?, entryP: Any?, rng: Any?,
         ks == null -> {
             return Pair(rng, lout)
         }
-        xaAirRaMemqInt(ks.first, ins) != null -> {
+        (xaAirRaMemqInt(ks.first, ins)) != null -> {
             return xaAirRaRnglLeftovers(ks.second, ins, lm, entryP, rng, lout)
         }
         entryP != null -> {
@@ -4232,7 +4232,7 @@ private fun xaAirRaRngdCloseIns(a: Any?, bs: Long, params: Any?, nv: Long, nxt: 
         return xaAirRaRngdBlks(nxt, nv, ctx, rh, rr)
     } else {
         val v = a.first
-        if (params != null && xaAirRaMemqInt(v, params) != null) {
+        if (params != null && (xaAirRaMemqInt(v, params)) != null) {
             return xaAirRaRngdCloseIns(a.second, bs, params, nv, nxt, ctx, rh, rr)
         } else {
             val oh = rh[v.toInt()]
@@ -4281,7 +4281,7 @@ private fun xaAirRaRngdBoundary(a: Any?, b: Any?, bs: Long, hi: Long, params: An
         }
         a.first == b.first -> {
             val v = a.first
-            if (params != null && xaAirRaMemqInt(v, params) != null && rh[v.toInt()] < 0L) {
+            if (params != null && (xaAirRaMemqInt(v, params)) != null && rh[v.toInt()] < 0L) {
                 val rh1: LongArray = i64VecSet(rh, v, hi) // !unique
                 val ek = nv + v
                 return xaAirRaRngdBoundary(
@@ -4302,7 +4302,7 @@ private fun xaAirRaRngdBoundary(a: Any?, b: Any?, bs: Long, hi: Long, params: An
         }
         a.first < b.first -> {
             val v = a.first
-            if (params != null && xaAirRaMemqInt(v, params) != null) {
+            if (params != null && (xaAirRaMemqInt(v, params)) != null) {
                 return xaAirRaRngdBoundary(a.second, b, bs, hi, params, nv, nxt, ctx, rh, rr)
             } else {
                 val oh = rh[v.toInt()]
@@ -4677,7 +4677,7 @@ fun xaAirRaCcValidP(d: Any?, cand: Any?, cnt: Any?): Any? {
 // xa-air-ra-chk-cc-follow bound); nil when the chain is longer, which leaves the copy a class of its own.
 fun xaAirRaCcFollow(v: Any?, cand: Any?, cnt: Any?, k: Any?): Any? {
     when {
-        !(xaAirRaCcValidP(v, cand, cnt) != null) -> {
+        !((xaAirRaCcValidP(v, cand, cnt)) != null) -> {
             return v
         }
         k <= 0L -> {
@@ -4696,7 +4696,7 @@ fun xaAirRaCcRootsLoop(ds: Any?, cand: Any?, cnt: Any?, acc: Any?): Any? {
         ds == null -> {
             return acc
         }
-        xaAirRaCcValidP(ds.first, cand, cnt) != null -> {
+        (xaAirRaCcValidP(ds.first, cand, cnt)) != null -> {
             val r = xaAirRaCcFollow(ds.first, cand, cnt, 64L)
             return xaAirRaCcRootsLoop(ds.second, cand, cnt, if (r == null) acc else Pair(Pair(ds.first, r), acc))
         }
@@ -4808,7 +4808,7 @@ fun xaAirRaCcRoots(cand: Any?, candL: Any?, dlist: Any?, n: Any?): Any? {
     } else {
         return xaAirRaSortCar(
             run {
-                if (n <= 4000L && xaAirRaCcdOkP(candL, cand, n) != null) {
+                if (n <= 4000L && (xaAirRaCcdOkP(candL, cand, n)) != null) {
                     val cnt = xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, i64VecMake(n, -1L)))
                     if (pairp(candL.second.second.second.second)) {
                         xaAirRaCcdRoots(candL, xaAirRaCcdLinks(candL, cand, cnt, i64VecMake(n, -1L)), null)
@@ -4887,7 +4887,7 @@ fun xaAirRaXqPackedVals(ipv: Any?, kv: Any?, k: Any?, n: Any?, cspV: Any?, posMa
         return xaAirListToVec(reverse(acc))
     } else {
         val p = ipv[k.toInt()]
-        val m0 = if (xaAirRaVecHasP(cspV, p) != null) caller else 0L
+        val m0 = if ((xaAirRaVecHasP(cspV, p)) != null) caller else 0L
         val pm = if (posMask == null) null else posMask[p]
         val mk = if (pm == null) m0 else m0 or pm
         return xaAirRaXqPackedVals(
@@ -4910,7 +4910,7 @@ fun xaAirRaXqPosMasks(ipv: Any?, k: Any?, n: Any?, cspV: Any?, posMask: Any?, ca
         return xaAirListToVec(reverse(acc))
     } else {
         val p = ipv[k.toInt()]
-        val m0 = if (xaAirRaVecHasP(cspV, p) != null) caller else 0L
+        val m0 = if ((xaAirRaVecHasP(cspV, p)) != null) caller else 0L
         val pm = if (posMask == null) null else posMask[p]
         return xaAirRaXqPosMasks(
             ipv,
@@ -5446,7 +5446,7 @@ fun xaAirRaBuildIntervalsTgtOpt(mfn: Any?, order: Any?, liveIn: Any?, liveOut: A
             singleBlkP != null -> {
                 null
             }
-            (target != null && nv > 0L && nv <= 4000L && xaAirRaLivVregsLimOkP(vregs, 0L, nv, nv) != null) -> {
+            (target != null && nv > 0L && nv <= 4000L && (xaAirRaLivVregsLimOkP(vregs, 0L, nv, nv)) != null) -> {
                 xaAirRaRngdBuild(reverse(order), blks, liveIn, liveOut, blkSpans, nv)
             }
             else -> {
@@ -5586,7 +5586,7 @@ fun xaAirRaLxConflicts(occ: Any?, rs: Any?, s: Long, acc: Any?): Any? {
         occ == null -> {
             return acc
         }
-        (occ.first.first >= s && xaAirRaRangesMeetP(occ.first.second.first, rs) != null) -> {
+        (occ.first.first >= s && (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null) -> {
             return xaAirRaLxConflicts(occ.second, rs, s, Pair(occ.first, acc))
         }
         else -> {
@@ -5601,7 +5601,7 @@ private fun xaAirRaEvictManyLoop(occ: Any?, rs: Any?, s: Long, hotEnd: Long, wei
         occ == null -> {
             return listOf(wsum, lsum, mend)
         }
-        (occ.first.first >= s && xaAirRaRangesMeetP(occ.first.second.first, rs) != null) -> {
+        (occ.first.first >= s && (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null) -> {
             val ent = occ.first
             val other = ent.second.second
             val w = xaAirRaIvWeight(other[0], weightM)

@@ -4228,10 +4228,10 @@ function xaAirIpaLrInsts(insts: unknown, i: bigint, n: bigint, valtbl: unknown, 
       al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) &&
       (xaAirVOpArg1(nth(2n, args)) === 3n)) ? (() => {
       const lv = xaAirIpaLrValLen(nth(1n, args), lm1);
-      if (al_eq(lv, sym("top"))) {
-        return mapPut(rm, d0, sym("bot"));
-      } else if ((pairp(lv) && al_eq(head(lv), sym("len")))) {
+      if ((pairp(lv) && al_eq(head(lv), sym("len")))) {
         return mapPut(rm, d0, cons(tail(lv), tail(lv)));
+      } else if (rm.has(d0)) {
+        return mapDel(rm, d0);
       } else {
         return rm;
       }

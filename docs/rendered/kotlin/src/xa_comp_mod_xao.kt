@@ -4,7 +4,7 @@
 
 // Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 fun xaXaoTextRel5(opc: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: Any?, chs: Any?, defs: Any?, rels: Any?): Any? {
-    if (!(xaSbHasP(lbl, tbl) != null)) {
+    if (!((xaSbHasP(lbl, tbl)) != null)) {
         return xaXaoTextLoop(
             rem,
             pos + 5L,
@@ -20,7 +20,7 @@ fun xaXaoTextRel5(opc: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: Any?, chs: An
 
 // Encode a 6-byte conditional `jcc` in an XAO `.text` stream, deferring unresolved external labels to relocations.
 fun xaXaoTextJcc(cc: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: Any?, chs: Any?, defs: Any?, rels: Any?): Any? {
-    if (!(xaSbHasP(lbl, tbl) != null)) {
+    if (!((xaSbHasP(lbl, tbl)) != null)) {
         return xaXaoTextJccExt(cc, lbl, pos, rem, tbl, chs, defs, rels)
     } else {
         return xaXaoTextLoop(rem, pos + 6L, tbl, xaEncJccRaw(cc, lbl, pos, tbl, chs), defs, rels)
@@ -37,7 +37,7 @@ fun xaXaoTextJccExt(cc: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: Any?, chs: A
 
 // Encode a 7-byte RIP-relative `lea`/`mov` in an XAO `.text` stream, emitting a relocation when `lbl` is external.
 fun xaXaoTextRipop(opc: Any?, r: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: Any?, chs: Any?, defs: Any?, rels: Any?): Any? {
-    if (!(xaSbHasP(lbl, tbl) != null)) {
+    if (!((xaSbHasP(lbl, tbl)) != null)) {
         return xaXaoTextRipopExt(opc, r, lbl, pos, rem, tbl, chs, defs, rels)
     } else {
         return xaXaoTextLoop(rem, pos + 7L, tbl, xaEncRipopRaw(opc, r, lbl, pos, tbl, chs), defs, rels)
@@ -55,7 +55,7 @@ fun xaXaoTextRipopExt(opc: Any?, r: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: 
 // Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
 fun xaXaoTextMovdquXrip(xmm: Any?, lbl: Any?, pos: Any?, rem: Any?, tbl: Any?, chs: Any?, defs: Any?, rels: Any?): Any? {
     val sz = if (xaRegHi(xaChkReg16(xmm, "movdqu-xrip")) == 1L) 9L else 8L
-    if (!(xaSbHasP(lbl, tbl) != null)) {
+    if (!((xaSbHasP(lbl, tbl)) != null)) {
         return xaXaoTextLoop(
             rem,
             pos + sz,
@@ -810,7 +810,7 @@ fun xaXao6MergeStr(a: XaCompStrList, b: XaCompStrList, acc: XaCompStrList): XaCo
         b == null -> {
             return xaRevPrepend(acc, a)
         }
-        xaXao6StrLt(b.first, a.first) != null -> {
+        (xaXao6StrLt(b.first, a.first)) != null -> {
             return xaXao6MergeStr(a, b.second, Pair(b.first, acc))
         }
         else -> {
@@ -843,7 +843,7 @@ fun xaXao6RunsStr(xs: XaCompStrList, curRev: XaCompStrList, runs: List<XaCompStr
         return reverse(if (curRev == null) runs else Pair(reverse(curRev), runs))
     } else {
         val x = xs.first
-        if (curRev == null || !(xaXao6StrLt(x, curRev.first) != null)) {
+        if (curRev == null || !((xaXao6StrLt(x, curRev.first)) != null)) {
             return xaXao6RunsStr(xs.second, Pair(x, curRev), runs)
         } else {
             return xaXao6RunsStr(xs.second, listOf(x), Pair(reverse(curRev), runs))
@@ -980,8 +980,8 @@ fun xaXao6ObjHasLocalPfx(objId: Any?): Any? {
 
 // Check whether a symbol is internal to the current object (prefixed by `obj-id` or a text `xbody:` label).
 fun xaXao6IsPrivateSym(sym: Any?, objId: Any?, hasPfx: Any?, isText: Any?): Any? {
-    return ((hasPfx != null && stringEqAt(sym, 0L, objId) != null) ||
-        (isText != null && stringEqAt(sym, 0L, "xbody:") != null))
+    return ((hasPfx != null && (stringEqAt(sym, 0L, objId)) != null) ||
+        (isText != null && (stringEqAt(sym, 0L, "xbody:")) != null))
 }
 
 // Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
@@ -996,7 +996,7 @@ fun xaXao6SplitDefsLoop(defs: Any?, objId: Any?, hasPfx: Any?, sec: Any?, secLen
             (off < 0L || off > secLen || off >= 536870912L || ((sec == 1L || sec == 2L) && secLen == 0L)) -> {
                 error("Object " + objId + ": def " + sym + " offset " + off.toString() + " out of range")
             }
-            xaXao6IsPrivateSym(sym, objId, hasPfx, sec == 0L) != null -> {
+            (xaXao6IsPrivateSym(sym, objId, hasPfx, sec == 0L)) != null -> {
                 val code = 2147483648L or ((sec shl 29L) or off)
                 return xaXao6SplitDefsLoop(defs.second, objId, hasPfx, sec, secLen, (locMap + (sym to code)), gacc)
             }
@@ -1032,7 +1032,7 @@ fun xaXao6SplitCdataDefsLoop(defs: Any?, objId: Any?, hasPfx: Any?, clen: Any?, 
             (off < 0L || off > clen || off >= 536870912L || clen == 0L) -> {
                 error("Object " + objId + ": CDATA_DEF " + sym + " offset " + off.toString() + " out of range")
             }
-            xaXao6IsPrivateSym(sym, objId, hasPfx, null) != null -> {
+            (xaXao6IsPrivateSym(sym, objId, hasPfx, null)) != null -> {
                 val code = 2147483648L or (1610612736L or off)
                 return xaXao6SplitCdataDefsLoop(
                     defs.second,
@@ -1045,7 +1045,7 @@ fun xaXao6SplitCdataDefsLoop(defs: Any?, objId: Any?, hasPfx: Any?, clen: Any?, 
                     xacc
                 )
             }
-            (sym.size >= 5L && stringEqAt(sym, 0L, "xclo:") != null) -> {
+            (sym.size >= 5L && (stringEqAt(sym, 0L, "xclo:")) != null) -> {
                 return xaXao6SplitCdataDefsLoop(
                     defs.second,
                     objId,
@@ -1591,7 +1591,7 @@ fun xaXaoEffFnArity(arg: Any?, shad: Any?, funs: Any?, globs: Any?): Any? {
     } else {
         val nm = arg.toString()
         val low = stringDowncase(nm)
-        if (xaSbHasP(nm, shad) != null || xaSbHasP(low, shad) != null) {
+        if ((xaSbHasP(nm, shad)) != null || (xaSbHasP(low, shad)) != null) {
             return -1L
         } else {
             val frec = run {
@@ -1670,7 +1670,7 @@ fun xaXaoEtaWrapApplyArgs(args: Any?, npos: Any?, epmask: Any?, shad: Any?, funs
 // Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`).
 fun xaXaoCalleeEffMask(cname: Any?, nargs: Any?, isApply: Any?, shad: Any?, stypes: Any?): Any? {
     val low = stringDowncase(cname)
-    if (xaSbHasP(cname, shad) != null || xaSbHasP(low, shad) != null || stypes == null) {
+    if ((xaSbHasP(cname, shad)) != null || (xaSbHasP(low, shad)) != null || stypes == null) {
         return null
     } else {
         val gh = xaSbGetVal(" ?gfn:" + low, stypes)
@@ -1786,7 +1786,7 @@ fun xaXaoEtaEval(expr: Any?, shad: Any?, funs: Any?, globs: Any?, stypes: Any?, 
                         val lh = xaParseLambdaHdr(args)
                         val nshad = xaSymSetAddList(nth(1L, lh), shad)
                         val body = nth(4L, lh)
-                        val pfx = if (nth(2L, lh) != null) listOf(hd, args.first, "->", nth(3L, lh)) else listOf(hd, args.first)
+                        val pfx = if ((nth(2L, lh)) != null) listOf(hd, args.first, "->", nth(3L, lh)) else listOf(hd, args.first)
                         if (body == null) {
                             return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
                         } else {
@@ -2150,7 +2150,7 @@ fun xaXaoStdConflict(std: Any?, defs: Any?): Any? {
         val f = std.first
         if (pairp(f) && pairp(f.second) && symbolp(nth(1L, f))) {
             val nm = stringDowncase((nth(1L, f)).toString())
-            if (xaPrepStdNameP(nm) != null && xaSbHasP(nm, defs) != null) {
+            if (xaPrepStdNameP(nm) != null && (xaSbHasP(nm, defs)) != null) {
                 return nm
             } else {
                 return xaXaoStdConflict(std.second, defs)
@@ -2175,7 +2175,7 @@ fun xaXaoChkReservedDefs(forms: Any?): Any? {
             pdef != null -> {
                 error("Reserved internal name: " + pdef)
             }
-            (conflict != null && xaPrepStdMissing(std, defs) != null) -> {
+            (conflict != null && (xaPrepStdMissing(std, defs)) != null) -> {
                 error("Reserved internal name: " + conflict)
             }
             else -> {
@@ -2266,7 +2266,7 @@ fun xaXaoDbasePinOkP(m: Any?): Any? {
         stringp(nth(1L, m)) &&
         (nth(1L, m)).size > 0L &&
         numberp(nth(2L, m)) &&
-        xaFixnumFits(nth(2L, m)) != null &&
+        (xaFixnumFits(nth(2L, m))) != null &&
         nth(2L, m) >= 1000L &&
         nth(2L, m) < 6401000L &&
         ((nth(2L, m) - 1000L) % 64L) == 0L)
@@ -2436,7 +2436,7 @@ fun xaXaoT21TypesChk(stk: Any?, found: Any?): Any? {
                     (hs == "fn" && pairp(x.second) && pairp(x.second.second)) -> {
                         val rem1 = Pair(nth(2L, x), rem)
                         return xaXaoT21TypesChk(
-                            if (xaProperListP(nth(1L, x)) != null) xaAppendFast(nth(1L, x), rem1) else rem1,
+                            if ((xaProperListP(nth(1L, x))) != null) xaAppendFast(nth(1L, x), rem1) else rem1,
                             found
                         )
                     }
@@ -2664,11 +2664,11 @@ fun xaXaoT21ChkMarker(need: Any?, inGrp: Any?, grpId: Any?, grpT21: Any?): Any? 
 fun xaXaoChkMetaItemP(it: Any?, inGrp: Any?, grpT21: Any?): Any? {
     return (pairp(it.second) &&
         it.second.second == null &&
-        run {
+        (run {
             val m = nth(1L, it)
             (pairp(m) &&
                 symbolp(m.first) &&
-                run {
+                (run {
                     val mh = stringDowncase(m.first.toString())
                     (!(inGrp != null && grpT21 == null && mh == "__xa_xif_feat" && m.second == listOf("t21")) &&
                         (mh == "__xa_struct_meta" ||
@@ -2683,8 +2683,8 @@ fun xaXaoChkMetaItemP(it: Any?, inGrp: Any?, grpT21: Any?): Any? {
                             (mh == "__xa_newtype_meta" && xaNteValidMetaP(m) != null) ||
                             (mh == "__xa_xif_feat" &&
                                 (m.second == listOf("t15") || m.second == listOf("t18") || m.second == listOf("t21")))))
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
@@ -2699,7 +2699,7 @@ fun xaXaoChkIfitemsGrp(xs: Any?, inGrp: Any?, grpId: Any?, grpT21: Any?, seenPre
         else -> {
             val it = xs.first
             when {
-                xaXifItemKindP(it, "xif-unit") != null -> {
+                (xaXifItemKindP(it, "xif-unit")) != null -> {
                     when {
                         xaXaoT21UnitOkP(it) == null -> {
                             error("Malformed XAO interface unit item")
@@ -2712,8 +2712,8 @@ fun xaXaoChkIfitemsGrp(xs: Any?, inGrp: Any?, grpId: Any?, grpT21: Any?, seenPre
                         }
                     }
                 }
-                xaXifItemKindP(it, "xif-meta") != null -> {
-                    if (xaXaoChkMetaItemP(it, inGrp, grpT21) != null) {
+                (xaXifItemKindP(it, "xif-meta")) != null -> {
+                    if ((xaXaoChkMetaItemP(it, inGrp, grpT21)) != null) {
                         val neutral = xaXifDbasePinItemP(it)
                         val _t21 = if (neutral != null) true else xaXaoT21ChkMarker(xaXaoT21MetaNeedsP(nth(1L, it)), inGrp, grpId, grpT21)
                         return xaXaoChkIfitemsGrp(
@@ -2727,14 +2727,14 @@ fun xaXaoChkIfitemsGrp(xs: Any?, inGrp: Any?, grpId: Any?, grpT21: Any?, seenPre
                         error("Malformed XAO interface meta item")
                     }
                 }
-                xaXifItemKindP(it, "xif-sig") != null -> {
+                (xaXifItemKindP(it, "xif-sig")) != null -> {
                     if (pairp(it.second) &&
                         pairp(it.second.second) &&
                         pairp(it.second.second.second) &&
                         it.second.second.second.second == null &&
                         stringp(nth(1L, it)) &&
                         numberp(nth(2L, it)) &&
-                        run {
+                        (run {
                             val st = nth(3L, it)
                             (pairp(st) &&
                                 symbolp(st.first) &&
@@ -2748,14 +2748,14 @@ fun xaXaoChkIfitemsGrp(xs: Any?, inGrp: Any?, grpId: Any?, grpT21: Any?, seenPre
                                     val hdn = xaDefHdrName(nth(1L, st))
                                     (symbolp(hdn) && stringDowncase(hdn.toString()) == stringDowncase(nth(1L, it)))
                                 })
-                        } != null) {
+                        }) != null) {
                         val _t21 = xaXaoT21ChkMarker(xaXaoT21StubNeedsP(nth(3L, it)), inGrp, grpId, grpT21)
                         return xaXaoChkIfitemsGrp(xs.second, inGrp, grpId, grpT21, if (inGrp != null) seenPre else true)
                     } else {
                         error("Malformed XAO interface sig item")
                     }
                 }
-                xaXifItemKindP(it, "xif-ustd") != null -> {
+                (xaXifItemKindP(it, "xif-ustd")) != null -> {
                     if (pairp(it.second) &&
                         it.second.second == null &&
                         stringp(nth(1L, it)) &&
@@ -2784,7 +2784,7 @@ fun xaXaoDropUnitItems(xs: Any?, acc: Any?): Any? {
         xs == null -> {
             return reverse(acc)
         }
-        xaXifItemKindP(xs.first, "xif-unit") != null -> {
+        (xaXifItemKindP(xs.first, "xif-unit")) != null -> {
             return xaXaoDropUnitItems(xs.second, acc)
         }
         else -> {
@@ -2874,7 +2874,7 @@ fun xaXaoA64MvRetMap(items: Any?, aliasMetas: Any?, acc: Any?): Any? {
         return acc
     } else {
         val it = items.first
-        if (xaXifItemKindP(it, "xif-sig") != null) {
+        if ((xaXifItemKindP(it, "xif-sig")) != null) {
             val nm = stringDowncase(nth(1L, it))
             val stub0 = nth(3L, it)
             val stub = run {
@@ -3299,7 +3299,7 @@ fun xaMcHex64Loop(s: Any?, i: Any?): Any? {
 
 // Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
 fun xaMcValidFpP(s: Any?): Any? {
-    return (stringp(s) && s.size == 64L && xaMcHex64Loop(s, 0L) != null)
+    return (stringp(s) && s.size == 64L && (xaMcHex64Loop(s, 0L)) != null)
 }
 
 // Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
@@ -3309,7 +3309,7 @@ fun xaMcDirSafeP(mcDir: Any?): Any? {
         {
             val st = sysLstat(mcDir)
             (pairp(st) &&
-                nth(3L, st) != null &&
+                (nth(3L, st)) != null &&
                 (nth(2L, st) and 4095L) == 448L &&
                 pairp(sysLstat(mcDir + "/.")))
         }

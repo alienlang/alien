@@ -824,8 +824,8 @@ function xarKtWrapRecv(s) {
     return "null";
   } else {
     const c0 = al_at(s, 0n);
-    const c1 = al_at(s, al_wrap((n - 1n)));
-    if (((c0 === 45n) || (al_truthy(xarStrContainsP(s, " ")) && (!((c0 === 40n) && (c1 === 41n)))))) {
+    if (((c0 === 45n) ||
+      (al_truthy(xarStrContainsP(s, " ")) && (!(al_truthy(xarBalancedWrapP(s, 40n, 41n))))))) {
       return ("(" + s + ")");
     } else {
       return s;
@@ -1074,7 +1074,7 @@ function xarKtRenderCond(expr, env, stbl) {
     if (al_truthy(xarKtBoolExprP(expr, env, stbl))) {
       return s;
     } else {
-      return (s + " != null");
+      return (xarKtWrapRecv(s) + " != null");
     }
   }
 }

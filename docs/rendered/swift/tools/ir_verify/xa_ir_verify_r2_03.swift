@@ -465,7 +465,7 @@ private func xavAmirAdrCdAlu(_ ins: [Any], _ prevIns: Any?, _ op: Int64, _ st: X
         let clr = (wmask << 21) | (wmask << 37)
         let baseCd = ((cd & clr) == 0 ? cd : cd & (clr ^ -1))
         if (((op == 24 || op == 27 || op == 163) && xavI1(ins) == xavI2(ins)) ||
-            (op == 141 && xavAmirSetccZextP(ins, prevIns) != nil) ||
+            (op == 141 && (xavAmirSetccZextP(ins, prevIns)) != nil) ||
             !(xavAmirAdrAnyP(rmask, st[3], st[8], st[10], cd, 0))) {
             return baseCd
         } else {
@@ -487,7 +487,10 @@ func xavAmirAdrCdFast(_ ins: Any?, _ prevIns: Any?, _ op: Any?, _ mkind: Any?, _
                 ["fx=", wmask, 0],
                 ["fx=", ["map-len", fpm], 0],
                 ["not", ["fx=", mkind, 2]],
-                ["not", ["or", ["fx=", op, 17], ["fx=", op, 71], ["fx=", op, 79], ["fx=", op, 92]]]
+                [
+                    "not",
+                    ["or", ["fx=", op, 17], ["fx=", op, 71], ["fx=", op, 79], ["fx=", op, 92], ["fx=", op, 259]]
+                ]
             ],
             cd0
         ],
@@ -570,7 +573,7 @@ func xavAmirAdrCdFast(_ ins: Any?, _ prevIns: Any?, _ op: Any?, _ mkind: Any?, _
 private func xavAmirAdrCdStep(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ cd: Int64, _ rw: Int64, _ codeLbls: XaiStrSet) -> Int64 {
     let op = ins.0
     switch op {
-    case 0, 5, 6, 7, 8, 9, 10, 13, 18, 20, 21, 22, 28, 41, 43, 45, 46, 47, 48, 49, 50, 51, 59, 60, 75, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 142, 150, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 188, 190, 191, 239, 240, 241, 242, 248:
+    case 0, 5, 6, 7, 8, 9, 10, 13, 18, 20, 21, 22, 28, 41, 43, 45, 46, 47, 48, 49, 50, 51, 59, 60, 75, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 142, 150, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 188, 190, 191, 239, 240, 241, 242, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258:
         return cd
     case 3, 39, 136, 144:
         let fpm = st[10]
@@ -632,10 +635,10 @@ private func xavAmirAdrCdStep(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ 
         let lbl = xavI2(ins)
         let db = xavBitm(d)
         let clr = (db << 21) | (db << 37)
-        let setA = ((xavCdK58P(cd) != nil && stringp(lbl) && xavStrStartsWithP(lbl, "xpc_") != nil) ? db << 21 : 0)
+        let setA = ((xavCdK58P(cd) != nil && stringp(lbl) && (xavStrStartsWithP(lbl, "xpc_")) != nil) ? db << 21 : 0)
         let setP = ({
             if (xavCdNp60P(cd) != nil &&
-                xavAmirRripValLblP(lbl, codeLbls) != nil &&
+                (xavAmirRripValLblP(lbl, codeLbls)) != nil &&
                 xavRripNonfxLblP(lbl) != nil) {
                 return db << 37
             } else {
@@ -663,7 +666,7 @@ private func xavAmirAdrCdStep(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ 
             if (xavAmirAdrRegP(d, amask, aux, fpm, cd) ||
                 xavAmirAdrRegP(s, amask, aux, fpm, cd) ||
                 ((xavAmirNfxPtrP(nfx, cd, d) || xavAmirNfxPtrP(nfx, cd, s)) &&
-                    (xavAmirFxHasP(aux, d) != nil || xavAmirFxHasP(aux, s) != nil))) {
+                    ((xavAmirFxHasP(aux, d)) != nil || (xavAmirFxHasP(aux, s)) != nil))) {
                 return db << 21
             } else {
                 return 0
@@ -712,11 +715,11 @@ private func xavAmirAdrCdStep(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ 
             }
         }())
         return (((cd & clr) == 0 ? cd : cd & (clr ^ -1))) | setA
-    case 80, 84, 93, 132:
+    case 80, 84, 93, 132, 260:
         let db = xavBitm(xavI1(ins)) & 65487
         let clr = (db << 21) | (db << 37)
         return (((cd & clr) == 0 ? cd : cd & (clr ^ -1))) | ((xavCdK57P(cd) != nil ? db << 21 : 0))
-    case 79, 92:
+    case 79, 92, 259:
         if (!(xavCdK57P(cd) != nil) &&
             (xavAmirAdrRegP(xavI2(ins), st[3], st[8], st[10], cd) || xavAmirNfxPtrP(st[9], cd, xavI2(ins)))) {
             return cd | 9007199254740992
@@ -742,7 +745,7 @@ private func xavAmirAdrCdStep(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ 
     case 17:
         if (!(xavCdK58P(cd) != nil) &&
             stringp(xavI1(ins)) &&
-            xavStrStartsWithP(xavI1(ins), "xpc_") != nil &&
+            (xavStrStartsWithP(xavI1(ins), "xpc_")) != nil &&
             (xavAmirAdrRegP(xavI2(ins), st[3], st[8], st[10], cd) || xavAmirNfxPtrP(st[9], cd, xavI2(ins)))) {
             return cd | 18014398509481984
         } else {
@@ -776,11 +779,11 @@ private func xavAmirVkMovMr(_ ins: [Any], _ rsp: Int64, _ framed: Bool, _ amask:
                 return (vk, xavRsPut(rslots, roff, "clob"), nfx)
             } else if xavAmirAdrRegP(src, amask, aux, fpm, cd) {
                 return (vk, xavRsPut(rslots, roff, "adr"), nfx)
-            } else if (sk == 1 && xavAmirFxHasP(aux, src) != nil) {
+            } else if (sk == 1 && (xavAmirFxHasP(aux, src)) != nil) {
                 return (vk, xavRsPut(rslots, roff, "fx"), nfx)
             } else if (sk == 2 || sk == 0) {
                 return (vk, xavRsPut(rslots, roff, true), nfx)
-            } else if xavNfxP(nfx, src) != nil {
+            } else if (xavNfxP(nfx, src)) != nil {
                 return (vk, xavRsPut(
                     rslots,
                     roff,

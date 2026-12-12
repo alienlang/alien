@@ -534,7 +534,7 @@ object AcrQuicTx {
     // Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
     fun skuMigFinishProbe(p1: Qcc.Qpath, sk: QSlotKu, dcid: String, pn: Long, la: Long, raw: String): Pair<Qcc.Qpath, Boolean> {
         val ppkt = skuProtect1rtt(sk, dcid, pn, la, raw, Qcc.pathAmpOk(p1, 1200L))
-        val ok = (ppkt.length > 0L && Qcc.pathAmpOk(p1, ppkt.length) != null)
+        val ok = (ppkt.length > 0L && (Qcc.pathAmpOk(p1, ppkt.length)) != null)
         return Pair(if (ok != null) Qcc.qpathWithProbe(Qcc.pathAddTx(p1, ppkt.length), ppkt) else p1, ok)
     }
 
@@ -677,7 +677,7 @@ object AcrQuicTx {
     private fun hsCliCv(hs: W.Qhs, fl: W.Qflow, body: String, raw: String): HsStepRes {
         val th = Tc.tlsTh(W.qhsCipher(hs), W.qhsTranscript(hs))
         val cv = Qc.tlsParseCv(body)
-        if (cv == null || !(Qc.quicCvVerify(W.qhsPeerKey(hs), cv.first, cv.second, th) != null)) {
+        if (cv == null || !((Qc.quicCvVerify(W.qhsPeerKey(hs), cv.first, cv.second, th)) != null)) {
             return hsErr(307L, "CertificateVerify failed", hs, fl)
         } else {
             return hsOk(W.qhsWithStep(W.qhsWithTranscript(hs, W.qhsTranscript(hs) + raw), 4L), fl)
@@ -687,7 +687,7 @@ object AcrQuicTx {
     // Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
     private fun hsCliFin(hs: W.Qhs, fl: W.Qflow, body: String, raw: String): HsStepRes {
         val expect = W.finishedMac(W.qhsSHs(hs), Tc.tlsTh(W.qhsCipher(hs), W.qhsTranscript(hs)))
-        if (!(W.ctEq(body, expect) != null)) {
+        if (!((W.ctEq(body, expect)) != null)) {
             return hsErr(307L, "server Finished mismatch", hs, fl)
         } else {
             val tr = W.qhsTranscript(hs) + raw
@@ -714,7 +714,7 @@ object AcrQuicTx {
                 kx.second.size == 0L -> {
                     return hsErr(303L, "degenerate key share", hs, fl)
                 }
-                !(Qc.tlsChSigOffered(body, Qc.quicServerScheme(seed, pub)) != null) -> {
+                !((Qc.tlsChSigOffered(body, Qc.quicServerScheme(seed, pub))) != null) -> {
                     return hsErr(296L, "no common signature algorithm", hs, fl)
                 }
                 else -> {
@@ -762,7 +762,7 @@ object AcrQuicTx {
     // Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
     private fun hsSrvFin(hs: W.Qhs, fl: W.Qflow, body: String): HsStepRes {
         val expect = W.finishedMac(W.qhsCHs(hs), Tc.tlsTh(W.qhsCipher(hs), W.qhsTranscript(hs)))
-        if (!(W.ctEq(body, expect) != null)) {
+        if (!((W.ctEq(body, expect)) != null)) {
             return hsErr(307L, "client Finished mismatch", hs, fl)
         } else {
             return HsStepRes(-1L, "", qhsScrub(hs, 12L), fl, "", "", "", "", "", "", true, 2L)
@@ -1209,7 +1209,7 @@ object AcrQuicTx {
             ps == null -> {
                 return true
             }
-            member(ps.first, seen) != null -> {
+            (member(ps.first, seen)) != null -> {
                 return closeAllGeneric(ps.second, seen, msg)
             }
             else -> {

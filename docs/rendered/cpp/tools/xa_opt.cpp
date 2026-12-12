@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 10 fns, 0 structs | 6 effectful]
+// [Alien pure view (cpp) | 15 fns, 0 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,6 +187,32 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -201,6 +227,19 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   } else {
     return c ? AlVal(a()) : AlVal(b());
   }
+}
+inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -217,6 +256,27 @@ template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
   else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
+template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) == static_cast<double>(b);
+  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
+    return std::string_view(a) == std::string_view(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
   else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
   else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
   else { (void)a; (void)b; return false; }
@@ -248,6 +308,12 @@ template <typename C> inline auto al_tail(const C& xs) {
     auto it = xs.begin(); ++it;
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
+}
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
@@ -294,6 +360,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
+template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -308,6 +375,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
+}
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
 }
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
@@ -343,6 +425,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline int64_t al_sys_time_ns() { return 0; }
+inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xao_optimize_program_guarded_res_lg(std::vector<AlVal> forms, auto laws, int64_t max_iters, int64_t node_cap, bool require_lean_cert, std::vector<AlVal> res, bool litget);
@@ -525,18 +608,124 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Return true when `p` contains ASCII control bytes unsafe in file paths.
+// local
+[[nodiscard]] bool xao_path_bad_ctrl_p(std::string p, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto c = al_at(p, i);
+    return ((c < int64_t{32}) || (c == int64_t{127}));
+  }())) {
+    return true;
+  } else {
+    return xao_path_bad_ctrl_p(p, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Strip trailing slashes from a path while preserving `"/"`.
+// local
+[[nodiscard]] std::string xao_strip_slashes(std::string p, int64_t n) {
+  if ((n > int64_t{1}) && (al_at(p, al_fx_sub(n, int64_t{1})) == int64_t{47})) {
+    return xao_strip_slashes(p, al_fx_sub(n, int64_t{1}));
+  } else {
+    return al_sub(p, int64_t{0}, n);
+  }
+}
+
+/// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xao_out_symlink_hit_loop(std::string p, int64_t i, int64_t n) {
+  if (i > n) {
+    return nullptr;
+  } else if ((i < n) && (!(al_at(p, i) == int64_t{47}))) {
+    return xao_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+  } else {
+    const auto pfx = al_sub(p, int64_t{0}, i);
+    if ((al_len(pfx) == int64_t{0}) || al_equal(pfx, ".") || al_equal(pfx, "..")) {
+      return xao_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+    } else {
+      const auto lr = al_try([=]() -> AlVal {
+        return sys_lstat(pfx);
+      });
+      const auto st = al_if((al_is_vec(lr) && al_eq(al_at_c<0>(lr), al_sym("ok"))), [&]() { return al_at_c<1>(lr); }, [&]() { return nullptr; });
+      if ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{40960})) {
+        return pfx;
+      } else {
+        return xao_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+      }
+    }
+  }
+}
+
+/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xao_validate_out_path(std::string flag, auto out_path) {
+  if (al_is_null(out_path)) {
+    return nullptr;
+  } else if ((al_len(out_path) == int64_t{0}) ||
+    xao_path_bad_ctrl_p(al_narrow<std::string>(out_path), int64_t{0}, al_len(out_path))) {
+    return al_cat("invalid ", flag, " path: ", out_path);
+  } else {
+    const auto p = xao_strip_slashes(al_narrow<std::string>(out_path), al_len(out_path));
+    const auto shit = xao_out_symlink_hit_loop(
+      p,
+      (((al_len(p) > int64_t{0}) && (al_at_c<0>(p) == int64_t{47})) ? int64_t{1} : int64_t{0}),
+      al_len(p)
+    );
+    if (!al_is_null(shit)) {
+      return al_cat("Security error: refusing symlinked ", flag, " path: ", shit);
+    } else if (al_truthy([&]() -> AlVal {
+      const auto sr = al_try([=]() -> AlVal {
+        return al_sys_stat(out_path);
+      });
+      const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
+      return al_and((!al_is_null(st)), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
+    }())) {
+      return al_cat(flag, " path is a directory: ", out_path);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
+// local
+// effects: (!fs !try)
+[[nodiscard]] AlVal xao_safe_write_file(std::string out_path, std::string text) {
+  const auto wr = al_try([=]() -> AlVal {
+    return al_write_file(out_path, text);
+  });
+  if (al_is_vec(wr) && al_eq(al_at_c<0>(wr), al_sym("ok"))) {
+    return nullptr;
+  } else {
+    return al_cat("cannot write output file: ", out_path);
+  }
+}
+
 /// Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 // effects: (!io !fs !try)
 [[nodiscard]] int64_t xao_run_optimize_file(XaoOptsMap opts) {
   const auto in_path = al_get(opts, "file");
   const auto laws_path = al_get(opts, "laws");
   const auto lean_proof_path = al_get(opts, "emit-lean-proof");
+  const auto out_path = al_get(opts, "out");
   const auto lib_dirs = al_reverse(al_get(opts, "lib-dirs"));
   const auto lib_err = xao_validate_lib_dirs(lib_dirs);
+  const auto out_err = al_or(
+    xao_validate_out_path("--out", out_path),
+    [&]() -> AlVal {
+      return xao_validate_out_path("--emit-lean-proof", lean_proof_path);
+    }
+  );
   if (al_is_null(in_path)) {
     return xao_err("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)");
   } else if (!al_is_null(lib_err)) {
     return xao_err(lib_err);
+  } else if (!al_is_null(out_err)) {
+    return xao_err(out_err);
   } else if ((!al_is_null(laws_path)) && (!al_is_null(lean_proof_path))) {
     return xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
   } else if (!al_truthy(xao_regular_file_p(in_path))) {
@@ -561,7 +750,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       [&]() -> AlVal {
         const auto iters = al_get(opts, "iters");
         const auto ncap = al_get(opts, "node-cap");
-        const auto out_path = al_get(opts, "out");
         const auto want_stats = al_get(opts, "stats");
         const auto [oforms, sv, crecs] = xao_optimize_program_guarded_res_lg(
           al_at_c<0>(pf),
@@ -595,21 +783,26 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         if (!al_is_null(laws_path)) {
           (void)(xao_write_stderr(al_cat("alien-opt: warning: custom laws from ", laws_path, " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=", al_str(al_at_c<5>(sv)), ", not verified\n")));
         }
-        if (!al_is_null(lean_proof_path)) {
-          (void)(al_write_file(lean_proof_path, xao_emit_lean_proof_text(crecs, laws)));
-        }
-        if (!al_is_null(out_path)) {
-          (void)(al_write_file(out_path, out_txt));
-          if (al_truthy(want_stats)) {
-            (void)(al_print(st_line));
+        const auto lerr = al_if((!al_is_null(lean_proof_path)), [&]() { return xao_safe_write_file(lean_proof_path, xao_emit_lean_proof_text(crecs, laws)); }, [&]() { return nullptr; });
+        if (!al_is_null(lerr)) {
+          return xao_err(lerr);
+        } else if (!al_is_null(out_path)) {
+          const auto werr = xao_safe_write_file(out_path, out_txt);
+          if (!al_is_null(werr)) {
+            return xao_err(werr);
+          } else {
+            if (al_truthy(want_stats)) {
+              (void)(al_print(st_line));
+            }
+            return int64_t{0};
           }
         } else {
           (void)(xao_write_stdout(out_txt));
           if (al_truthy(want_stats)) {
             (void)(xao_write_stderr(al_cat(st_line, "\n")));
           }
+          return int64_t{0};
         }
-        return int64_t{0};
       }()
     );
   }

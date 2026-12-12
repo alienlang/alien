@@ -47,7 +47,7 @@ func xarTyMentionsSymNestedP(_ ty: Any?, _ tyvar: String, _ top: Bool) -> Bool {
         }
     } else if (pairp(ty) && symbolp(ty.0)) {
         let (_isb, hn) = xarStripBang(stringDowncase(String(ty.0)))
-        if xarStrEq2(hn, "fn", "function") != nil {
+        if (xarStrEq2(hn, "fn", "function")) != nil {
             let args = ty.1
             return ((pairp(args) && xarTyListMentionsSymP(args.0, tyvar)) ||
                 (pairp(args) && pairp(args.1) && xarTyMentionsSymNestedP(cadr(args), tyvar, nil)))
@@ -145,7 +145,7 @@ func xarBrTgen(_ tvars: Any?, _ bounds: Any?, _ env: Any?, _ stbl: Any?, _ kw: A
     } else {
         let cs = (bounds == nil ? nil : bounds.0)
         let isTs = lang == "ts"
-        let txt = (cs == nil ? tvars.0 : tvars.0 + (isTs != nil ? " extends " : ": ") + xarBoundsJoin(cs, env, stbl, kw, lang, (isTs != nil ? " & " : " + "), nil) + (isTs != nil ? "" : " + Clone"))
+        let txt = (cs == nil ? tvars.0 : tvars.0 + ((isTs != nil ? " extends " : ": ")) + xarBoundsJoin(cs, env, stbl, kw, lang, (isTs != nil ? " & " : " + "), nil) + ((isTs != nil ? "" : " + Clone")))
         return xarBrTgen(tvars.1, (bounds == nil ? nil : bounds.1), env, stbl, kw, lang, (txt, acc))
     }
 }
@@ -198,7 +198,7 @@ func xarTsExtFwdDecls(_ mlows: Any?, _ tkey: String, _ stbl: Any?, _ kw: Any?, _
             tkey,
             stbl,
             kw,
-            (xarTraitOwnsMethodP(tkey, mlow, stbl) != nil ? ("export let " + xarSanitizeIdent(mlow, "ts", kw) + ": any;\n", acc) : acc)
+            ((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil ? ("export let " + xarSanitizeIdent(mlow, "ts", kw) + ": any;\n", acc) : acc)
         )
     }
 }
@@ -209,7 +209,7 @@ func xarRenderTraitEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> An
     if (lang == "rust" && xarT18bTraitIsDynP(f) != nil) {
         return xarT18bRustDynTrait(f, env, stbl)
     } else if xarT15TraitP(f) != nil {
-        return xarT18bTraitEffComment(f, (lang == "py" ? "# " : "// ")) + xarT15PjtrTrait(f, env, stbl, lang) + (lang == "ts" ? xarT18bTsDynIface(f, env, stbl) : "")
+        return xarT18bTraitEffComment(f, (lang == "py" ? "# " : "// ")) + xarT15PjtrTrait(f, env, stbl, lang) + ((lang == "ts" ? xarT18bTsDynIface(f, env, stbl) : ""))
     } else {
         let (traw, tyvar) = xarTraitHdr(f)
         let kw = xarEnvKw(env)
@@ -226,14 +226,14 @@ func xarRenderTraitEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> An
             if tv == "" {
                 return s
             } else {
-                return s + (lang == "py" ? "[" : "<") + tv + (lang == "py" ? "]" : ">")
+                return s + ((lang == "py" ? "[" : "<")) + tv + ((lang == "py" ? "]" : ">"))
             }
         }
         let dcomp = xarTraitDefaultsCompanion(f, tname, env, stbl, lang, kw)
         if lang == "py" {
-            return "# " + note + "\n" + xarT18bTraitEffComment(f, "# ") + "class " + tname + (tv == "" ? "" : "[" + tv + "]") + "(" + (sups == nil ? "" : stringJoin(xarMapList(sups, supApp), ", ") + ", ") + "Protocol):\n" + (Int64(body.count) == 0 ? "    pass\n" : body) + "\n"
+            return "# " + note + "\n" + xarT18bTraitEffComment(f, "# ") + "class " + tname + ((tv == "" ? "" : "[" + tv + "]")) + "(" + ((sups == nil ? "" : stringJoin(xarMapList(sups, supApp), ", ") + ", ")) + "Protocol):\n" + ((Int64(body.count) == 0 ? "    pass\n" : body)) + "\n"
         } else if lang == "js" {
-            return "/**\n * " + note + "\n" + xarT18bTraitEffComment(f, " * ") + (tv == "" ? "" : " * @template " + tv + "\n") + " * @typedef {Object} " + tname + "\n" + bytesConcat(
+            return "/**\n * " + note + "\n" + xarT18bTraitEffComment(f, " * ") + ((tv == "" ? "" : " * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytesConcat(
                 xarMapList(
                     sups,
                     { (s) in
@@ -245,11 +245,11 @@ func xarRenderTraitEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> An
             let recs = xarTraitImplRecs(tkey, stbl)
             let lmod = (recs == nil ? nil : xarImplRecMod(xarListLast(recs)))
             let extDecls = ((cm != nil && lmod != nil && !(lmod == cm)) ? xarTsExtFwdDecls(xarTraitMethodLows(f, xarTraitImpls(tkey, stbl)), tkey, stbl, kw, nil) : "")
-            return "/** " + note + " */\n" + xarT18bTraitEffComment(f, "// ") + "export interface " + tname + (tv == "" ? "" : "<" + tv + " = unknown>") + (sups == nil ? "" : " extends " + stringJoin(xarMapList(sups, supApp), ", ")) + " {\n" + body + "}\n\n" + xarT18bTsDynIface(f, env, stbl) + dcomp + (Int64(extDecls.count) == 0 ? "" : extDecls + "\n")
+            return "/** " + note + " */\n" + xarT18bTraitEffComment(f, "// ") + "export interface " + tname + ((tv == "" ? "" : "<" + tv + " = unknown>")) + ((sups == nil ? "" : " extends " + stringJoin(xarMapList(sups, supApp), ", "))) + " {\n" + body + "}\n\n" + xarT18bTsDynIface(f, env, stbl) + dcomp + ((Int64(extDecls.count) == 0 ? "" : extDecls + "\n"))
         } else {
             let recs = xarTraitImplRecs(tkey, stbl)
-            let fwd = ((recs != nil && !(xarTraitHasImplInModP(cm, recs) != nil)) ? xarRustTraitForwarders(tkey, env, stbl) : "")
-            return "// " + note + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + (sups == nil ? "" : ": " + stringJoin(sups, " + ")) + " {\n" + body + "}\n\n" + fwd
+            let fwd = ((recs != nil && !((xarTraitHasImplInModP(cm, recs)) != nil)) ? xarRustTraitForwarders(tkey, env, stbl) : "")
+            return "// " + note + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + ((sups == nil ? "" : ": " + stringJoin(sups, " + "))) + " {\n" + body + "}\n\n" + fwd
         }
     }
 }
@@ -285,9 +285,9 @@ func xarTraitDefaultMethodCode(_ d: Any?, _ dd: Any?, _ nm: String, _ ps: String
     )
     let (traw, _tv) = xarTraitHdr(tf)
     if lang == "py" {
-        return "    def " + nm + "(self" + (Int64(ps.count) == 0 ? "" : ", " + ps) + ")" + (rt == nil ? "" : " -> " + rt) + ":\n" + "        return " + xarRenderExpr(xarTraitDefaultRef(tf, stringDowncase(String(cadr(dd)))), env, stbl, lang) + "(" + args + ")\n"
+        return "    def " + nm + "(self" + ((Int64(ps.count) == 0 ? "" : ", " + ps)) + ")" + ((rt == nil ? "" : " -> " + rt)) + ":\n" + "        return " + xarRenderExpr(xarTraitDefaultRef(tf, stringDowncase(String(cadr(dd)))), env, stbl, lang) + "(" + args + ")\n"
     } else {
-        return "    fn " + nm + "(" + ps + ") -> " + (rt == nil ? "Val" : rt) + " where Self: Sized + Clone {\n" + xarRustDefaultBody(tf, dd, env, stbl) + "    }\n"
+        return "    fn " + nm + "(" + ps + ") -> " + ((rt == nil ? "Val" : rt)) + " where Self: Sized + Clone {\n" + xarRustDefaultBody(tf, dd, env, stbl) + "    }\n"
     }
 }
 
@@ -452,7 +452,7 @@ func xarRenderImplRustItems(_ ds: Any?, _ env: Any?, _ stbl: Any?, _ acc: XarStr
 /// Rendered name of one per-impl function defined in `imod`, as referenced from `emit-mod`.
 func xarImplFnNameFor(_ raw: String, _ imod: Any?, _ emitMod: Any?, _ lang: String, _ kw: Any?) -> String {
     let base = xarSanitizeIdent(raw, lang, kw)
-    if (xarStrEq2(lang, "py", "js") != nil && imod != nil) {
+    if ((xarStrEq2(lang, "py", "js")) != nil && imod != nil) {
         return xarFixIdentHead(xarModFlatPfx(imod, lang, kw) + "__" + base, kw)
     } else if (lang == "ts" && imod != nil && !(imod == emitMod)) {
         return xarFmtModPath(imod, "ts", kw) + "." + base
@@ -466,7 +466,7 @@ func xarImplFnNameFor(_ raw: String, _ imod: Any?, _ emitMod: Any?, _ lang: Stri
 /// member without being redeclared on it, since the `impl<...>` line declares them.
 func xarRenderImplRustItemsOf(_ f: Any?, _ env: Any?, _ stbl: Any?) -> String {
     let cs = xarImplCons(f)
-    let ds = xarFilter(xarImplMembers(f), { (d) in !(xarImplMemberStubP(f, d) != nil) })
+    let ds = xarFilter(xarImplMembers(f), { (d) in !((xarImplMemberStubP(f, d)) != nil) })
     let st = (cs == nil ? stbl : (stbl == nil ? [:] : stbl).merging(["__outer_tparams": cs]) { _, new in new })
     return xarRenderImplRustItems(ds, env, st, nil)
 }
@@ -706,7 +706,7 @@ func xarTkeyMod(_ tkey: String, _ stbl: Any?) -> Any? {
     let sl = xarLastSlashLoop(tkey, 0, Int64(tkey.count), -1)
     if (sl > 0 &&
         (sl + 1) < Int64(tkey.count) &&
-        xarModHasTypeP(sub(tkey, 0, sl), sub(tkey, sl + 1, Int64(tkey.count)), stbl) != nil) {
+        (xarModHasTypeP(sub(tkey, 0, sl), sub(tkey, sl + 1, Int64(tkey.count)), stbl)) != nil) {
         return sub(tkey, 0, sl)
     } else {
         return nil
@@ -898,13 +898,13 @@ func xarImplTypeTestEx(_ tlab: String, _ vlen: Int64, _ elem: String, _ vn: Stri
     let vraws = (tkey == nil ? nil : stbl["__adt_vraws_" + tkey])
     let isStruct = (tkey != nil && (stbl.index(forKey: "__is_struct_" + tkey) != nil))
     if lang == "py" {
-        if xarPjtrMStrIn(tlab, "int", "num", "number") != nil {
-            if xarStrEq2(tlab, "num", "number") != nil {
+        if (xarPjtrMStrIn(tlab, "int", "num", "number")) != nil {
+            if (xarStrEq2(tlab, "num", "number")) != nil {
                 return "isinstance(" + vn + ", (int, float)) and not isinstance(" + vn + ", bool)"
             } else {
                 return "isinstance(" + vn + ", int) and not isinstance(" + vn + ", bool)"
             }
-        } else if xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map") != nil {
+        } else if (xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map")) != nil {
             return xarPjtrMStrCase(
                 tlab,
                 "bool"("(" + vn + " is None or isinstance(" + vn + ", bool))"),
@@ -914,11 +914,11 @@ func xarImplTypeTestEx(_ tlab: String, _ vlen: Int64, _ elem: String, _ vn: Stri
                 "sym"("isinstance(" + vn + ", _AlSym)"),
                 `else`("isinstance(" + vn + ", dict)")
             )
-        } else if xarPjtrMStrIn(tlab, "f64-vec", "f32-vec") != nil {
+        } else if (xarPjtrMStrIn(tlab, "f64-vec", "f32-vec")) != nil {
             return xarPyElemGuard(xarImplLenGuard("isinstance(" + vn + ", list)", vn, vlen, "py"), vn, "f64")
-        } else if xarPjtrMStrIn(tlab, "i64-vec", "i32-vec", "u8-vec") != nil {
+        } else if (xarPjtrMStrIn(tlab, "i64-vec", "i32-vec", "u8-vec")) != nil {
             return xarPyElemGuard(xarImplLenGuard("isinstance(" + vn + ", list)", vn, vlen, "py"), vn, "i64")
-        } else if xarPjtrMStrIn(tlab, "list", "vec", "pvec") != nil {
+        } else if (xarPjtrMStrIn(tlab, "list", "vec", "pvec")) != nil {
             return xarPyElemGuard(xarImplLenGuard("isinstance(" + vn + ", list)", vn, vlen, "py"), vn, elem)
         } else if vraws != nil {
             let tmod = xarTkeyMod(tkey, stbl)
@@ -935,13 +935,13 @@ func xarImplTypeTestEx(_ tlab: String, _ vlen: Int64, _ elem: String, _ vn: Stri
         } else {
             return ""
         }
-    } else if xarPjtrMStrIn(tlab, "int", "num", "number") != nil {
-        if xarStrEq2(tlab, "num", "number") != nil {
+    } else if (xarPjtrMStrIn(tlab, "int", "num", "number")) != nil {
+        if (xarStrEq2(tlab, "num", "number")) != nil {
             return "(typeof " + vn + " === \"bigint\" || typeof " + vn + " === \"number\")"
         } else {
             return "typeof " + vn + " === \"bigint\""
         }
-    } else if xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map") != nil {
+    } else if (xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map")) != nil {
         return xarPjtrMStrCase(
             tlab,
             "bool"("(" + vn + " === null || typeof " + vn + " === \"boolean\")"),
@@ -951,7 +951,7 @@ func xarImplTypeTestEx(_ tlab: String, _ vlen: Int64, _ elem: String, _ vn: Stri
             "sym"("typeof " + vn + " === \"symbol\""),
             `else`(vn + " instanceof Map")
         )
-    } else if xarPjtrMStrIn(tlab, "f64-vec", "f32-vec", "i32-vec", "u8-vec") != nil {
+    } else if (xarPjtrMStrIn(tlab, "f64-vec", "f32-vec", "i32-vec", "u8-vec")) != nil {
         let ct = xarPjtrMStrCase(
             tlab,
             "f64-vec"("Float64Array"),
@@ -960,7 +960,7 @@ func xarImplTypeTestEx(_ tlab: String, _ vlen: Int64, _ elem: String, _ vn: Stri
             `else`("Uint8Array")
         )
         return xarImplLenGuard(vn + " instanceof " + ct, vn, vlen, lang)
-    } else if xarPjtrMStrIn(tlab, "i64-vec", "list", "vec", "pvec") != nil {
+    } else if (xarPjtrMStrIn(tlab, "i64-vec", "list", "vec", "pvec")) != nil {
         return xarImplLenGuard("Array.isArray(" + vn + ")", vn, vlen, lang)
     } else if vraws != nil {
         let tmod = xarTkeyMod(tkey, stbl)
@@ -1244,7 +1244,7 @@ func xarTraitMethodLows(_ tf: Any?, _ impls: Any?) -> Any? {
 /// or bare identifier in TS/Rust where the enclosing namespace qualifies it.
 func xarTraitFwdIdent(_ mlow: String, _ tmod: Any?, _ lang: String, _ kw: Any?) -> String {
     let base = xarSanitizeIdent(mlow, lang, kw)
-    if (tmod != nil && xarStrEq2(lang, "py", "js") != nil) {
+    if (tmod != nil && (xarStrEq2(lang, "py", "js")) != nil) {
         return xarFixIdentHead(xarModFlatPfx(tmod, lang, kw) + "__" + base, kw)
     } else {
         return base
@@ -1260,7 +1260,7 @@ func xarRenderTraitForwardersLoop(_ mlows: Any?, _ tkey: String, _ tf: Any?, _ r
         let mlow = mlows.0
         let tmod = xarKeyMod(tkey)
         let entries = xarImplEntriesFor(mlow, tkey, recs, lang, kw, env, emitMod, stbl, nil)
-        let skip = (entries == nil || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != nil))
+        let skip = (entries == nil || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil))
         let nm = xarTraitFwdIdent(mlow, tmod, lang, kw)
         let tsLhs = ((tsAssign && tmod != nil) ? "(" + xarFmtModPath(tmod, "ts", kw) + " as any)." + nm : "")
         let code = ({
@@ -1349,7 +1349,7 @@ func xarRustTraitFwdLoop(_ mlows: Any?, _ tkey: String, _ tf: Any?, _ recs: Any?
             stbl,
             kw,
             ({
-                if (defs == nil || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != nil)) {
+                if (defs == nil || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil)) {
                     return acc
                 } else if (decls != nil && defs.1 == nil && (xarTraitDispatchIdxs(mlow, tf)) == nil) {
                     return (xarRustConcreteForwarder(mlow, tkey, defs.0, env, stbl, kw), acc)
@@ -1379,7 +1379,7 @@ func xarRustGenericForwarder(_ mlow: String, _ decl: Any?, _ tf: Any?, _ tkey: S
     return "// " + xarSanitizeComment(
         "Alien resolves trait method " + mlow + " statically; this view forwards through the trait bound.",
         true
-    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (xarStrInListP(mlow, xarTraitDefaultLows(tf)) != nil ? " + Clone" : "") + ">(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil) + ") -> " + (hasRet != nil ? xarRenderTypeIn(ret, "rust", kw, env, stblTp) : "Val") + " {\n    " + xarT18bRustFwdCall(tf, tv, nm, pn) + "\n}\n\n"
+    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (((xarStrInListP(mlow, xarTraitDefaultLows(tf))) != nil ? " + Clone" : "")) + ">(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil) + ") -> " + ((hasRet != nil ? xarRenderTypeIn(ret, "rust", kw, env, stblTp) : "Val")) + " {\n    " + xarT18bRustFwdCall(tf, tv, nm, pn) + "\n}\n\n"
 }
 
 /// Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
@@ -1399,7 +1399,7 @@ func xarRustConcreteForwarder(_ mlow: String, _ tkey: String, _ rec: Any?, _ env
     return "// " + xarSanitizeComment(
         "Alien resolves trait method " + mlow + " statically; this view forwards to the single impl.",
         true
-    ) + "\n" + "pub fn " + nm + "(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil) + ") -> " + (hasRet != nil ? xarRenderTypeIn(ret, "rust", kw, env, stbl) : "Val") + " {\n    " + target + "(" + stringJoin(pn, ", ") + ")\n}\n\n"
+    ) + "\n" + "pub fn " + nm + "(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil) + ") -> " + ((hasRet != nil ? xarRenderTypeIn(ret, "rust", kw, env, stbl) : "Val")) + " {\n    " + target + "(" + stringJoin(pn, ", ") + ")\n}\n\n"
 }
 
 /// Monomorphic Rust forwarders for one trait, emitted in the trait's declaring module.
@@ -1437,9 +1437,9 @@ func xarTrimTrailingBlank(_ s: String) -> String {
 /// constrained generic classes, factories or `impl<...>` blocks.
 func xarRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> Any? {
     if (lang == "rust" &&
-        xarT18bTkeyIsDynP(xarResolveTraitKeyEnv(String(xarT15ImplTrait(f)), env, stbl), stbl) != nil) {
+        (xarT18bTkeyIsDynP(xarResolveTraitKeyEnv(String(xarT15ImplTrait(f)), env, stbl), stbl)) != nil) {
         return xarT18bRustDynImpl(f, env, stbl)
-    } else if xarT15ImplP(f, env, stbl) != nil {
+    } else if (xarT15ImplP(f, env, stbl)) != nil {
         return xarT15PjtrImpl(f, env, stbl, lang)
     } else {
         let (traw, ty) = xarImplHdr(f)
@@ -1457,7 +1457,7 @@ func xarRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> Any
         let note = xarSanitizeComment("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")", true)
         let recs = xarTraitImplRecs(tkey, stbl)
         let isLast = xarImplIsLastRecP(f, cm, recs)
-        let rsEmitFwd = (hasTrait != nil ? (cm == tmod && xarImplIsLastInModP(f, cm, tmod, recs) != nil) : isLast)
+        let rsEmitFwd = (hasTrait != nil ? (cm == tmod && (xarImplIsLastInModP(f, cm, tmod, recs)) != nil) : isLast)
         let fwd = ({
             if lang == "rust" {
                 if rsEmitFwd != nil {
@@ -1476,19 +1476,19 @@ func xarRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?) -> Any
         let cnote = (tvars == nil ? "" : " requires " + xarBoundsNoteIn(tvars, bounds, env, stbl, kw, lang, nil))
         if lang == "py" {
             let bodies = xarRenderImplBodies(renamed, env, stbl, lang, nil)
-            return bodies + "# " + note + cnote + "\nclass " + label + xarPyTgen(tvars, bounds, env, stbl, kw, nil) + ":\n" + (tbl == nil ? "    pass\n" : xarImplPyBinds(tbl, nil)) + "\n" + fwd
+            return bodies + "# " + note + cnote + "\nclass " + label + xarPyTgen(tvars, bounds, env, stbl, kw, nil) + ":\n" + ((tbl == nil ? "    pass\n" : xarImplPyBinds(tbl, nil))) + "\n" + fwd
         } else if lang == "js" {
             let bodies = xarRenderImplBodies(renamed, env, stbl, lang, nil)
-            return bodies + "/** " + note + xarSanitizeComment(cnote, true) + (tvars == nil ? "" : " @template " + stringJoin(tvars, ", ")) + " @type {" + tname + "<" + xarSanitizeComment(tystr, true) + ">} */\n" + "const " + label + " = Object.freeze({" + (tbl == nil ? "" : " " + xarImplObjEntries(tbl, nil) + " ") + "});\n\n" + fwd
+            return bodies + "/** " + note + xarSanitizeComment(cnote, true) + ((tvars == nil ? "" : " @template " + stringJoin(tvars, ", "))) + " @type {" + tname + "<" + xarSanitizeComment(tystr, true) + ">} */\n" + "const " + label + " = Object.freeze({" + ((tbl == nil ? "" : " " + xarImplObjEntries(tbl, nil) + " ")) + "});\n\n" + fwd
         } else if (lang == "ts" && tvars != nil) {
             let bodies = xarRenderImplBodies(renamed, env, stbl, lang, nil)
             let ents = xarTsImplEntries(f, ty, tbl, xarImplTpsetOf(tvars, f), env, stbl, kw)
-            return bodies + "/** " + note + " */\n" + "const " + label + " = " + xarBrTgen(tvars, bounds, env, stbl, kw, "ts", nil) + "()" + (hasTrait != nil ? ": " + tname + "<" + tystr + ">" : "") + " => ({" + (Int64(ents.count) == 0 ? "" : " " + ents + " ") + "});\n\n" + fwd
+            return bodies + "/** " + note + " */\n" + "const " + label + " = " + xarBrTgen(tvars, bounds, env, stbl, kw, "ts", nil) + "()" + ((hasTrait != nil ? ": " + tname + "<" + tystr + ">" : "")) + " => ({" + ((Int64(ents.count) == 0 ? "" : " " + ents + " ")) + "});\n\n" + fwd
         } else if lang == "ts" {
             let bodies = xarRenderImplBodies(renamed, env, stbl, lang, nil)
             let tann = (hasTrait != nil ? ": " + tname + "<" + tystr + ">" : "")
             let ents = xarTsImplEntries(f, ty, tbl, [:], env, stbl, kw)
-            return bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + (Int64(ents.count) == 0 ? "" : " " + ents + " ") + "};\n\n" + fwd
+            return bodies + "/** " + note + " */\n" + "const " + label + tann + " = {" + ((Int64(ents.count) == 0 ? "" : " " + ents + " ")) + "};\n\n" + fwd
         } else if hasTrait != nil {
             return "// " + note + "\nimpl" + xarBrTgen(tvars, bounds, env, stbl, kw, "rust", nil) + " " + tname + " for " + tystr + " {\n" + xarTrimTrailingBlank(xarRenderImplRustItemsOf(f, env, stbl)) + "}\n\n" + fwd
         } else {
@@ -1630,7 +1630,7 @@ func xarRenderDataRustIn(_ variants: Any?, _ env: Any?, _ tname: Any?, _ tlow: A
 func xarRenderDataTsIn(_ variants: Any?, _ env: Any?, _ tname: Any?, _ tlow: Any?, _ tvars: Any?, _ stbl: Any?, _ kw: Any?, _ dtag: Any?, _ accTy: Any?, _ accFn: Any?) -> Any? {
     let tgen = (tvars == nil ? "" : "<" + stringJoin(tvars, ", ") + ">")
     if variants == nil {
-        let tline = "export type " + tname + tgen + " = " + (accTy == nil ? "never" : stringJoin(reverse(accTy), " | ")) + ";\n"
+        let tline = "export type " + tname + tgen + " = " + ((accTy == nil ? "never" : stringJoin(reverse(accTy), " | "))) + ";\n"
         return tline + bytesConcat(reverse(accFn)) + "\n"
     } else {
         let v = variants.0
@@ -1892,7 +1892,7 @@ func xarRenderImportIn(_ args: Any?, _ lang: Any?, _ stbl: Any?) -> Any? {
     } else {
         let mraw = String(args.0)
         let mlow = stringDowncase(mraw)
-        if (xarStrEq2(lang, "py", "js") != nil && xarInlineModP(mlow, stbl) != nil) {
+        if ((xarStrEq2(lang, "py", "js")) != nil && (xarInlineModP(mlow, stbl)) != nil) {
             return ""
         } else {
             let kw = xarStblKw(stbl, lang)
@@ -1913,7 +1913,7 @@ func xarRenderImportIn(_ args: Any?, _ lang: Any?, _ stbl: Any?) -> Any? {
                 let op = (onlyL != nil ? " (" + stringJoin(onlyL, ", ") + ")" : "")
                 return "// import " + xarSanitizeComment(mraw + ap + op, nil) + "\n\n"
             } else if lang == "ts" {
-                if xarInlineModP(mlow, stbl) != nil {
+                if (xarInlineModP(mlow, stbl)) != nil {
                     let mp = xarFmtModPath(mraw, "ts", kw)
                     if onlyL != nil {
                         let acmt = (hasAl != nil ? " // as " + xarSanitizeComment(String(alias), nil) : "")
@@ -1921,7 +1921,7 @@ func xarRenderImportIn(_ args: Any?, _ lang: Any?, _ stbl: Any?) -> Any? {
                     } else if hasAl != nil {
                         let alLow = stringDowncase(String(alias))
                         let alId = xarSanitizeIdent(String(alias), "ts", kw)
-                        if xarInlineModRootP(alLow, stbl) != nil {
+                        if (xarInlineModRootP(alLow, stbl)) != nil {
                             return "// local namespace alias " + xarSanitizeComment(String(alias), nil) + " -> " + mp + "\n\n"
                         } else {
                             return "import " + alId + " = " + mp + ";\n\n"
@@ -1946,10 +1946,18 @@ func xarRenderImportIn(_ args: Any?, _ lang: Any?, _ stbl: Any?) -> Any? {
                 }
             } else {
                 let mp0 = xarFmtModPath(mraw, "rust", kw)
-                let mp = (xarInlineModP(mlow, stbl) != nil ? "crate::" + mp0 : mp0)
+                let mp = ((xarInlineModP(mlow, stbl)) != nil ? "crate::" + mp0 : mp0)
                 if onlyL != nil {
                     let acmt = (hasAl != nil ? " // as " + xarSanitizeComment(String(alias), nil) : "")
-                    let rsOnly = ((xarInlineModP(mlow, stbl) != nil && stbl != nil && (stbl.index(forKey: "__has_traits") != nil)) ? xarRustOnlySyms(onlys, mlow, stbl, kw, nil) : onlyL)
+                    let rsOnly = ({
+                        if ((xarInlineModP(mlow, stbl)) != nil &&
+                            stbl != nil &&
+                            (stbl.index(forKey: "__has_traits") != nil)) {
+                            return xarRustOnlySyms(onlys, mlow, stbl, kw, nil)
+                        } else {
+                            return onlyL
+                        }
+                    }())
                     return "use " + mp + "::{" + stringJoin(rsOnly, ", ") + "};" + acmt + "\n\n"
                 } else if hasAl != nil {
                     return "use " + mp + " as " + xarSanitizeIdent(String(alias), "rust", kw) + ";\n\n"
@@ -2019,9 +2027,9 @@ func xarCollectTopDefsLoop(_ forms: Any?, _ lang: Any?, _ kw: Any?, _ curmod: An
                 let (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
                 let baseFn = xarSanitizeIdent(fraw, lang, kw)
                 let u1 = used.merging([baseFn: true]) { _, new in new }
-                let u2 = ((curmod != nil && xarStrEq2(lang, "py", "js") != nil) ? u1.merging([xarFixIdentHead(xarModFlatPfx(curmod, lang, kw) + "__" + baseFn, kw): true]) { _, new in new } : u1)
+                let u2 = ((curmod != nil && (xarStrEq2(lang, "py", "js")) != nil) ? u1.merging([xarFixIdentHead(xarModFlatPfx(curmod, lang, kw) + "__" + baseFn, kw): true]) { _, new in new } : u1)
                 return xarCollectTopDefsLoop(rem, lang, kw, curmod, u2)
-            } else if (hn == "module" && flen >= 2 && symbolp(cadr(f)) && xarStrEq2(lang, "py", "js") != nil) {
+            } else if (hn == "module" && flen >= 2 && symbolp(cadr(f)) && (xarStrEq2(lang, "py", "js")) != nil) {
                 let mlow = stringDowncase(String(cadr(f)))
                 let u1 = xarCollectModFlatDefs(cddr(f), lang, kw, mlow, used)
                 return xarCollectTopDefsLoop(rem, lang, kw, curmod, u1)
@@ -2129,7 +2137,7 @@ func xarRenderDocblockLines(_ lines: Any?, _ lang: Any?) -> Any? {
         }
     } else if (lang == "rust" || lang == "cpp" || lang == "swift") {
         return xarRenderDocPrefixLoop(lines, "/// ", "///\n", nil)
-    } else if xarStrEq2(lang, "go", "kotlin") != nil {
+    } else if (xarStrEq2(lang, "go", "kotlin")) != nil {
         return xarRenderDocPrefixLoop(lines, "// ", "//\n", nil)
     } else if lang == "erl" {
         return xarRenderDocPrefixLoop(lines, "%% ", "%%\n", nil)
@@ -2160,7 +2168,7 @@ func xarTsExtImportP(_ f: Any?, _ stbl: Any?) -> Any? {
         String(f.0) == "import" &&
         pairp(f.1) &&
         symbolp(cadr(f)) &&
-        !(xarInlineModP(stringDowncase(String(cadr(f))), stbl) != nil))
+        !((xarInlineModP(stringDowncase(String(cadr(f))), stbl)) != nil))
 }
 
 /// Recursively hoist external ES `import` declarations out of a TypeScript `(module ...)` (including
@@ -2171,7 +2179,7 @@ func xarTsHoistModImports(_ forms: Any?, _ stbl: Any?, _ annotate: Any?, _ seen:
     } else {
         let f = forms.0
         let rem = forms.1
-        if xarTsExtImportP(f, stbl) != nil {
+        if (xarTsExtImportP(f, stbl)) != nil {
             let (code, seen2) = xarTsRenderExtImportSeen(f.1, stbl, seen)
             if Int64(code.count) == 0 {
                 return xarTsHoistModImports(rem, stbl, annotate, seen2, acc)
@@ -2283,7 +2291,7 @@ func xarTsSeedTopTaken(_ forms: Any?, _ kw: Any?, _ stbl: Any?, _ taken: Any?) -
             } else if (hn == "import" &&
                 flen >= 2 &&
                 symbolp(cadr(f)) &&
-                xarInlineModP(stringDowncase(String(cadr(f))), stbl) != nil) {
+                (xarInlineModP(stringDowncase(String(cadr(f))), stbl)) != nil) {
                 let (hasAl, alias, hasOn, onlys) = xarParseImportOpts(cddr(f), nil, nil, nil, nil)
                 let t2 = ({
                     if (hasOn != nil && xarProperListP(onlys) != nil) {
@@ -2306,7 +2314,7 @@ func xarTsSeedTopTaken(_ forms: Any?, _ kw: Any?, _ stbl: Any?, _ taken: Any?) -
                     stbl,
                     taken.merging([xarSanitizeIdent(fraw, "ts", kw): true]) { _, new in new }
                 )
-            } else if (xarStrEq2(hn, "defstruct", "struct") != nil &&
+            } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil &&
                 flen >= 2 &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
                 let (_ssym, sraw, _tps) = xarSplitTypeHdr(cadr(f))
@@ -2365,7 +2373,7 @@ func xarTsPrescanImportsLoop(_ forms: Any?, _ kw: Any?, _ stbl: Any?, _ taken: A
     } else {
         let f = forms.0
         let rem = forms.1
-        if xarTsExtImportP(f, stbl) != nil {
+        if (xarTsExtImportP(f, stbl)) != nil {
             let mraw = String(cadr(f))
             let mlow = stringDowncase(mraw)
             let (hasAl, alias, hasOn, onlys) = xarParseImportOpts(cddr(f), nil, nil, nil, nil)
@@ -2511,7 +2519,7 @@ func xarFfiCfnText(_ ty: Any?, _ lang: String, _ kw: Any?) -> String {
     let rty = stringDowncase(String(nth(3, ty)))
     let mts = stringJoin(xarFfiCfnMemberTys(ps, lang, kw, nil), ", ")
     if lang == "rust" {
-        return "extern \"C\" fn(" + mts + ")" + (rty == "void" ? "" : " -> " + xarFfiRustTy(rty, kw))
+        return "extern \"C\" fn(" + mts + ")" + ((rty == "void" ? "" : " -> " + xarFfiRustTy(rty, kw)))
     } else {
         return "c-fn(" + mts + ") -> " + rty
     }
@@ -2716,7 +2724,7 @@ func xarRenderExportC(_ f: Any?, _ env: Any?, _ lang: Any?) -> String {
         let argsS = xarFfiArgNamesLoop(ps, "rust", kw, nil)
         let isVoid = rname == "void"
         let retS = (isVoid != nil ? "" : " -> " + xarFfiRustTy(rname, kw))
-        let callS = fnSan + "(" + argsS + ")" + (isVoid != nil ? ";" : "")
+        let callS = fnSan + "(" + argsS + ")" + ((isVoid != nil ? ";" : ""))
         return attr + "pub extern \"C\" fn " + cSan + "(" + pstr + ")" + retS + " {\n    " + callS + "\n}\n\n"
     } else {
         let body = xarFfiSanLine("\"" + csym + "\" -> " + afn + "(" + pstr + ") -> " + rname, lang)
@@ -2739,7 +2747,7 @@ func xarTopDeclFormP(_ f: Any?) -> Any? {
                 flen >= 3 &&
                 xarFnHdrP(cadr(f)) != nil) ||
             (hn == "defmacro" && flen >= 3 && symbolp(cadr(f))) ||
-            (xarStrEq2(hn, "defstruct", "struct") != nil &&
+            ((xarStrEq2(hn, "defstruct", "struct")) != nil &&
                 flen >= 2 &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) ||
             (hn == "data" && flen >= 2 && (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) ||
@@ -2769,7 +2777,7 @@ func xarRenderTopFormEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?, _ a
             return xarRenderDefunEnv(f, xarStrEq2(hn, "defun-local", "def-"), env, stbl, lang)
         } else if (hn == "defmacro" && flen >= 3 && symbolp(cadr(f))) {
             return xarRenderDefunEnvEx(f, nil, true, env, stbl, lang)
-        } else if (xarStrEq2(hn, "defstruct", "struct") != nil &&
+        } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil &&
             flen >= 2 &&
             (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
             return xarRenderDefstructEnv(f, env, stbl, lang)
@@ -2786,7 +2794,7 @@ func xarRenderTopFormEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?, _ a
         } else if hn == "export-c" {
             return xarRenderExportC(f, env, lang)
         } else if hn == "import" {
-            if (lang == "ts" && xarEnvCurmod(env) != nil && xarTsExtImportP(f, stbl) != nil) {
+            if (lang == "ts" && xarEnvCurmod(env) != nil && (xarTsExtImportP(f, stbl)) != nil) {
                 return ""
             } else {
                 return xarRenderImportIn(f.1, lang, stbl)
@@ -2800,7 +2808,7 @@ func xarRenderTopFormEnv(_ f: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?, _ a
             return xarRenderImplEnv(f, env, stbl, lang)
         } else if lang == "rust" {
             return "pub fn al_toplevel() {\n" + xarRenderStmts([f], "void", 1, env, stbl, "rust", nil) + "}\n\n"
-        } else if (xarStrEq2(lang, "js", "ts") != nil && xarStmtNeedsBlockP(f, nil) != nil) {
+        } else if ((xarStrEq2(lang, "js", "ts")) != nil && (xarStmtNeedsBlockP(f, nil)) != nil) {
             return "{\n" + xarRenderStmts([f], "void", 1, env, stbl, lang, nil) + "}\n\n"
         } else {
             return xarRenderStmts([f], "void", 0, env, stbl, lang, nil) + "\n"
@@ -2836,7 +2844,7 @@ func xarRenderTopLoopEnvFull(_ forms: Any?, _ stbl: Any?, _ lang: Any?, _ annota
         let env2 = (isImp != nil ? xarEnvApplyImport(env, f, stbl, lang) : env)
         if (lang == "rust" && !(xarTopDeclFormP(f) != nil)) {
             let ann = (annotate != nil ? "    " + xarAnnotateLine(f, "rust") : "")
-            let st0 = (xarStmtNeedsBlockP(f, nil) != nil ? "    {\n" + xarRenderStmts([f], "void", 2, env, stbl, "rust", nil) + "    }\n" : xarRenderStmts([f], "void", 1, env, stbl, "rust", nil))
+            let st0 = ((xarStmtNeedsBlockP(f, nil)) != nil ? "    {\n" + xarRenderStmts([f], "void", 2, env, stbl, "rust", nil) + "    }\n" : xarRenderStmts([f], "void", 1, env, stbl, "rust", nil))
             return xarRenderTopLoopEnvFull(
                 forms.1,
                 stbl,
@@ -2850,7 +2858,7 @@ func xarRenderTopLoopEnvFull(_ forms: Any?, _ stbl: Any?, _ lang: Any?, _ annota
                 (ann + st0, rustTops),
                 acc
             )
-        } else if (isTopTs != nil && isImp != nil && xarTsExtImportP(f, stbl) != nil) {
+        } else if (isTopTs != nil && isImp != nil && (xarTsExtImportP(f, stbl)) != nil) {
             let (code, seen2) = xarTsRenderExtImportSeen(f.1, stbl, seen)
             if Int64(code.count) == 0 {
                 return xarRenderTopLoopEnvFull(

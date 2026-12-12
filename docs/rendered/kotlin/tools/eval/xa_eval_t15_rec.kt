@@ -92,7 +92,7 @@ private fun xaeT15rContOf(ty: Any?, smap: Any?): Any? {
         !(pairp(et) && symbolp(et.first) && et.first != null && pairp(et.second)) -> {
             return null
         }
-        xaeT12RefineP(et, smap, emptyMap()) != null -> {
+        (xaeT12RefineP(et, smap, emptyMap())) != null -> {
             return xaeT15rContOf(et.first, smap)
         }
         else -> {
@@ -409,7 +409,7 @@ private fun xaeT15rAliasHead(ty: Any?, ivs: Any?, smap: Any?, d: Long): Any? {
 // Rejects an impl whose target position is a structural record type, written directly or through an alias, with the
 // native compiler's exact diagnostic (`xa-trmp-chk-rec-targets`) before any other impl validation; returns `args`.
 fun xaeT15rChkRecTargets(args: Any?, smap: Any?): Any? {
-    val isp = (xaeT15ImplParFormP(args) != null && !(xaeImplPlainHdrP(args.first, smap) != null))
+    val isp = (xaeT15ImplParFormP(args) != null && !((xaeImplPlainHdrP(args.first, smap)) != null))
     val hdr = run {
         when {
             isp != null -> {
@@ -438,7 +438,7 @@ private fun xaeT15rChkRecLoop(tys: Any?, ivs: Any?, smap: Any?): Boolean {
         !pairp(tys) -> {
             return true
         }
-        xaeT15RecordFormP(xaeT15rAliasHead(tys.first, ivs, smap, 0L)) != null -> {
+        (xaeT15RecordFormP(xaeT15rAliasHead(tys.first, ivs, smap, 0L))) != null -> {
             return xaeRaise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
         }
         else -> {
@@ -962,7 +962,7 @@ private fun xaeT15rChkMpParams(ps: Any?, sigs: Any?, mlow: String, tname: String
 
 // Compares one impl signature type with the instantiated trait type (effect arguments covariant, as for N = 1).
 private fun xaeT15rChkMpOne(actual: Any?, expected: Any?, pre: String, verb: String, tname: String, disp: String, ttps: Any?, submap: Any?, btp: Any?, smap: Any?, isRet: Boolean): Boolean {
-    if (xaeT15HasOpenTyP(expected, emptyMap(), smap) != null ||
+    if ((xaeT15HasOpenTyP(expected, emptyMap(), smap)) != null ||
         !(xaeTypeTreeProperP(listOf(actual)) != null) ||
         !(xaeTypeTreeProperP(listOf(expected)) != null)) {
         return true
@@ -976,7 +976,7 @@ private fun xaeT15rChkMpOne(actual: Any?, expected: Any?, pre: String, verb: Str
             btp
         )
         val got = xaeImplSigType(xaeT15rStripRefine(actual, smap, btp), smap, btp)
-        if (if (isRet) xaeTyFlowsP(got, want, smap) else xaeTyFlowsP(want, got, smap) != null) {
+        if ((if (isRet) xaeTyFlowsP(got, want, smap) else xaeTyFlowsP(want, got, smap)) != null) {
             return true
         } else {
             return xaeRaise("Impl error: " + pre + " of trait " + tname + " for " + disp + " " + verb + " " + xaeFormatSexp(want))
@@ -987,7 +987,7 @@ private fun xaeT15rChkMpOne(actual: Any?, expected: Any?, pre: String, verb: Str
 // Base type of an inline refinement type `(T v pred)` (the refinement is a contract, not part of the signature the
 // impl checks compare, as the compiler's refinement desugaring leaves it); any other type is returned unchanged.
 fun xaeT15rStripRefine(ty: Any?, smap: Any?, tpset: Any?): Any? {
-    if (xaeT12RefineP(ty, smap, tpset) != null) {
+    if ((xaeT12RefineP(ty, smap, tpset)) != null) {
         return ty.first
     } else {
         return ty

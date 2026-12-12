@@ -577,6 +577,30 @@ export function xaOpIdV2(op: string): bigint {
     return 175n;
   } else if (al_equal(op, "vfmadd213ps-yyy")) {
     return 176n;
+  } else if (al_equal(op, "vpsubq-yyy")) {
+    return 249n;
+  } else if (al_equal(op, "vpand-yyy")) {
+    return 250n;
+  } else if (al_equal(op, "vpmuludq-yyy")) {
+    return 251n;
+  } else if (al_equal(op, "vpunpcklqdq-yyy")) {
+    return 252n;
+  } else if (al_equal(op, "vpsrlq-yyi")) {
+    return 253n;
+  } else if (al_equal(op, "vpsllq-yyi")) {
+    return 254n;
+  } else if (al_equal(op, "vpshufd-yyi")) {
+    return 255n;
+  } else if (al_equal(op, "vpbroadcastq-yx")) {
+    return 256n;
+  } else if (al_equal(op, "vinserti128-yyxi")) {
+    return 257n;
+  } else if (al_equal(op, "vextracti128-xyi")) {
+    return 258n;
+  } else if (al_equal(op, "vmovq-xr")) {
+    return 259n;
+  } else if (al_equal(op, "vmovq-rx")) {
+    return 260n;
   } else {
     return xaOpIdBad(op);
   }
@@ -2776,6 +2800,17 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 224n:
     case 225n:
     case 226n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 257n:
+    case 258n:
+    case 259n:
     {
       return null;
     }
@@ -2836,6 +2871,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 148n:
     case 163n:
     case 177n:
+    case 260n:
     {
       return al_bool((nth(1n, ins) === reg));
     }
@@ -4071,6 +4107,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 178n:
     case 235n:
     case 236n:
+    case 260n:
     {
       return [1n];
     }
@@ -4098,6 +4135,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 79n:
     case 92n:
     case 140n:
+    case 259n:
     {
       return [2n];
     }
@@ -4246,6 +4284,16 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 240n:
     case 241n:
     case 242n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 257n:
+    case 258n:
     {
       return null;
     }
@@ -6002,28 +6050,169 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
       return xaGasMr("  movdqu xmmword ptr ", nth(1n, ins), nth(2n, ins), xaXmmName(nth(3n, ins)));
     }
     case 152n:
-    {
-      return xaGasXx("  movdqa ", nth(1n, ins), nth(2n, ins));
-    }
     case 153n:
-    {
-      return xaGasXx("  punpckhqdq ", nth(1n, ins), nth(2n, ins));
-    }
     case 154n:
-    {
-      return xaGasXx("  paddd ", nth(1n, ins), nth(2n, ins));
-    }
+    case 156n:
+    case 159n:
+    case 160n:
+    case 168n:
+    case 169n:
+    case 170n:
     case 179n:
+    case 181n:
+    case 184n:
+    case 185n:
+    case 192n:
+    case 193n:
+    case 194n:
+    case 195n:
+    case 198n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
+    case 208n:
+    case 209n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
-      return xaGasXx("  paddb ", nth(1n, ins), nth(2n, ins));
+      return xaGasXx((() => {
+        switch (op) {
+          case 152n:
+          {
+            return "  movdqa ";
+          }
+          case 153n:
+          {
+            return "  punpckhqdq ";
+          }
+          case 154n:
+          {
+            return "  paddd ";
+          }
+          case 156n:
+          {
+            return "  pshufb ";
+          }
+          case 159n:
+          {
+            return "  sha256msg1 ";
+          }
+          case 160n:
+          {
+            return "  sha256msg2 ";
+          }
+          case 168n:
+          {
+            return "  pxor ";
+          }
+          case 169n:
+          {
+            return "  addps ";
+          }
+          case 170n:
+          {
+            return "  mulps ";
+          }
+          case 179n:
+          {
+            return "  paddb ";
+          }
+          case 181n:
+          {
+            return "  pcmpgtb ";
+          }
+          case 184n:
+          {
+            return "  minsd ";
+          }
+          case 185n:
+          {
+            return "  maxsd ";
+          }
+          case 192n:
+          {
+            return "  paddq ";
+          }
+          case 193n:
+          {
+            return "  psubq ";
+          }
+          case 194n:
+          {
+            return "  subpd ";
+          }
+          case 195n:
+          {
+            return "  pand ";
+          }
+          case 198n:
+          {
+            return "  subps ";
+          }
+          case 199n:
+          {
+            return "  psubd ";
+          }
+          case 200n:
+          {
+            return "  minps ";
+          }
+          case 201n:
+          {
+            return "  minpd ";
+          }
+          case 202n:
+          {
+            return "  maxps ";
+          }
+          case 203n:
+          {
+            return "  maxpd ";
+          }
+          case 204n:
+          {
+            return "  pcmpgtd ";
+          }
+          case 205n:
+          {
+            return "  pmuludq ";
+          }
+          case 206n:
+          {
+            return "  punpckldq ";
+          }
+          case 208n:
+          {
+            return "  divpd ";
+          }
+          case 209n:
+          {
+            return "  sqrtpd ";
+          }
+          case 240n:
+          {
+            return "  sha1nexte ";
+          }
+          case 241n:
+          {
+            return "  sha1msg1 ";
+          }
+          default:
+          {
+            return "  sha1msg2 ";
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins));
     }
     case 155n:
     {
       return xaCat5("  pshufd ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
-    }
-    case 156n:
-    {
-      return xaGasXx("  pshufb ", nth(1n, ins), nth(2n, ins));
     }
     case 157n:
     {
@@ -6033,29 +6222,9 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     {
       return xaCat5("  sha256rnds2 ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), ", xmm0\n");
     }
-    case 159n:
-    {
-      return xaGasXx("  sha256msg1 ", nth(1n, ins), nth(2n, ins));
-    }
-    case 160n:
-    {
-      return xaGasXx("  sha256msg2 ", nth(1n, ins), nth(2n, ins));
-    }
     case 239n:
     {
       return xaCat5("  sha1rnds4 ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
-    }
-    case 240n:
-    {
-      return xaGasXx("  sha1nexte ", nth(1n, ins), nth(2n, ins));
-    }
-    case 241n:
-    {
-      return xaGasXx("  sha1msg1 ", nth(1n, ins), nth(2n, ins));
-    }
-    case 242n:
-    {
-      return xaGasXx("  sha1msg2 ", nth(1n, ins), nth(2n, ins));
     }
     case 243n:
     {
@@ -6109,41 +6278,49 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     {
       return xaCat5("  vcvtps2pd ", xaYmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), "\n");
     }
-    case 168n:
-    {
-      return xaGasXx("  pxor ", nth(1n, ins), nth(2n, ins));
-    }
-    case 169n:
-    {
-      return xaGasXx("  addps ", nth(1n, ins), nth(2n, ins));
-    }
-    case 170n:
-    {
-      return xaGasXx("  mulps ", nth(1n, ins), nth(2n, ins));
-    }
     case 171n:
     {
       return xaGasYm("  vpmovsxdq ", "xmmword ptr ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
-    }
-    case 172n:
-    {
-      return xaGasYyy("  vpaddq ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
     }
     case 173n:
     {
       return xaCat5("  vpmovsxdq ", xaYmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), "\n");
     }
+    case 172n:
     case 174n:
-    {
-      return xaGasYyy("  vpor ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
-    }
     case 175n:
-    {
-      return xaGasYyy("  vfmadd213pd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
-    }
     case 176n:
+    case 212n:
+    case 213n:
     {
-      return xaGasYyy("  vfmadd213ps ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+      return xaGasYyy((() => {
+        switch (op) {
+          case 172n:
+          {
+            return "  vpaddq ";
+          }
+          case 174n:
+          {
+            return "  vpor ";
+          }
+          case 175n:
+          {
+            return "  vfmadd213pd ";
+          }
+          case 176n:
+          {
+            return "  vfmadd213ps ";
+          }
+          case 212n:
+          {
+            return "  vsubpd ";
+          }
+          default:
+          {
+            return "  vdivpd ";
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), nth(3n, ins));
     }
     case 177n:
     {
@@ -6156,86 +6333,6 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 180n:
     {
       return xaCat5("  movdqu ", xaXmmName(nth(1n, ins)), ", xmmword ptr [rip + ", xaGasLbl(nth(2n, ins)), "]\n");
-    }
-    case 181n:
-    {
-      return xaGasXx("  pcmpgtb ", nth(1n, ins), nth(2n, ins));
-    }
-    case 184n:
-    {
-      return xaGasXx("  minsd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 185n:
-    {
-      return xaGasXx("  maxsd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 192n:
-    {
-      return xaGasXx("  paddq ", nth(1n, ins), nth(2n, ins));
-    }
-    case 193n:
-    {
-      return xaGasXx("  psubq ", nth(1n, ins), nth(2n, ins));
-    }
-    case 194n:
-    {
-      return xaGasXx("  subpd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 195n:
-    {
-      return xaGasXx("  pand ", nth(1n, ins), nth(2n, ins));
-    }
-    case 198n:
-    {
-      return xaGasXx("  subps ", nth(1n, ins), nth(2n, ins));
-    }
-    case 199n:
-    {
-      return xaGasXx("  psubd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 200n:
-    {
-      return xaGasXx("  minps ", nth(1n, ins), nth(2n, ins));
-    }
-    case 201n:
-    {
-      return xaGasXx("  minpd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 202n:
-    {
-      return xaGasXx("  maxps ", nth(1n, ins), nth(2n, ins));
-    }
-    case 203n:
-    {
-      return xaGasXx("  maxpd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 204n:
-    {
-      return xaGasXx("  pcmpgtd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 205n:
-    {
-      return xaGasXx("  pmuludq ", nth(1n, ins), nth(2n, ins));
-    }
-    case 206n:
-    {
-      return xaGasXx("  punpckldq ", nth(1n, ins), nth(2n, ins));
-    }
-    case 208n:
-    {
-      return xaGasXx("  divpd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 209n:
-    {
-      return xaGasXx("  sqrtpd ", nth(1n, ins), nth(2n, ins));
-    }
-    case 212n:
-    {
-      return xaGasYyy("  vsubpd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
-    }
-    case 213n:
-    {
-      return xaGasYyy("  vdivpd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
     }
     case 214n:
     {
@@ -6284,6 +6381,8 @@ export function xaGasInst(ins: unknown): unknown {
     return xaGasInstLow(op, ins);
   } else if ((op < 120n)) {
     return xaGasInstMid(op, ins);
+  } else if ((op >= 249n)) {
+    return xaGasAvx2Int(op, ins);
   } else {
     return xaGasInstHigh(op, ins);
   }

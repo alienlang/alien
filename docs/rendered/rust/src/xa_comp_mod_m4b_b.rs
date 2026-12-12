@@ -194,7 +194,7 @@ fn xa_air_m4b_select_rt_tmpl_alts(index: Val, u_refs: Val, roots: Val, bclo_tbl:
         };
         let seed = if ((!al_truthy(&(compact_p))) &&
                 (!prep.is_none()) &&
-                (!(al_at(prep, 4)).is_none()) &&
+                (!((al_at(prep, 4)).is_none())) &&
                 al_eq(compact_p, al_at(prep, 7)) &&
                 (!al_truthy(&(par_p)))) {
             al_at(prep, 4)
@@ -823,15 +823,15 @@ pub fn xa_air_m4b_defuns_jit_call_p(names: Val, funs: Val) -> Val {
 /// Conservative zero-false-positive pre-JIT check on `cmod0`: true if a JIT host entrypoint is defined or an unshadowed JIT builtin call exists.
 pub fn xa_air_m4b_pre_jit_p(cmod0: Val) -> Val {
     let funs0 = xa_cmod_xcmfuns(cmod0);
-    if ((!(xa_sb_get("xa-jit-compile", funs0)).is_none()) ||
-        (!(xa_sb_get("xa-jit-compile-sandbox", funs0)).is_none()) ||
-        (!(xa_sb_get("xa_jit_compile", funs0)).is_none()) ||
-        (!(xa_sb_get("xa_jit_compile_sandbox", funs0)).is_none())) {
+    if ((!((xa_sb_get("xa-jit-compile", funs0)).is_none())) ||
+        (!((xa_sb_get("xa-jit-compile-sandbox", funs0)).is_none())) ||
+        (!((xa_sb_get("xa_jit_compile", funs0)).is_none())) ||
+        (!((xa_sb_get("xa_jit_compile_sandbox", funs0)).is_none()))) {
         true
-    } else if ((!(xa_sb_get("xa-jit-call", funs0)).is_none()) ||
-        (!(xa_sb_get("xa-jit-sandbox", funs0)).is_none()) ||
-        (!(xa_sb_get("xa-jit-sandbox-stats", funs0)).is_none()) ||
-        (!(xa_sb_get("xa-jit-sandbox-isolated", funs0)).is_none())) {
+    } else if ((!((xa_sb_get("xa-jit-call", funs0)).is_none())) ||
+        (!((xa_sb_get("xa-jit-sandbox", funs0)).is_none())) ||
+        (!((xa_sb_get("xa-jit-sandbox-stats", funs0)).is_none())) ||
+        (!((xa_sb_get("xa-jit-sandbox-isolated", funs0)).is_none()))) {
         None
     } else if al_truthy(&(xa_air_m4b_expr_jit_scan(xa_cmod_xcmtops(cmod0), None))) {
         true
@@ -2352,7 +2352,7 @@ fn xa_m4b_img_rts(rnames: Val, fpre: Val, tbl: Val, code_end_va: Val, seen: Val,
         let nm = head(rnames);
         let va = xa_lbl_get_val(nm, tbl);
         if (numberp(va) && (va >= 4194496) && (va < code_end_va) && (!seen.contains_key(nm))) {
-            xa_m4b_img_rts(tail(rnames), fpre, tbl, code_end_va, map_put(seen, nm, true), cons(vec![nm, sym("rt"), va, (!(xa_sb_get_val(nm, fpre)).is_none())], acc))
+            xa_m4b_img_rts(tail(rnames), fpre, tbl, code_end_va, map_put(seen, nm, true), cons(vec![nm, sym("rt"), va, (!((xa_sb_get_val(nm, fpre)).is_none()))], acc))
         } else {
             xa_m4b_img_rts(tail(rnames), fpre, tbl, code_end_va, seen, acc)
         }

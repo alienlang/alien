@@ -421,7 +421,7 @@ func xaireRotr32(_ a: Any?, _ k: Any?, _ w: Any?) -> Any? {
 
 /// Truncated-toward-zero integer division matching x86-64 IDIV/AIR-L l.sdiv semantics.
 func xaireTruncDiv(_ a: Any?, _ b: Any?) -> Any? {
-    let neg = !(a < 0) == (b < 0)
+    let neg = !((a < 0) == (b < 0))
     let aa = (a < 0 ? 0 - a : a)
     let bb = (b < 0 ? 0 - b : b)
     let q = aa / bb
@@ -1355,7 +1355,7 @@ func xaireUnwrapInt(_ v: Any?) -> Any? {
     } else if xaireTagHeadP(v, "xaire-ptr") {
         return nth(1, v)
     } else if xaireTagHeadP(v, "xaire-b1") {
-        if nth(1, v) != nil {
+        if (nth(1, v)) != nil {
             return 1
         } else {
             return 0
@@ -2372,7 +2372,7 @@ func xaireEvacFinish(_ val: Any, _ stk: XaaeAnyList, _ deadGens: XaaeGenSet, _ o
             let done = (val, nth(3, fr))
             let todo = nth(4, fr)
             if todo == nil {
-                let nclo = (nth(1, fr) != nil ? ["xaire-clo", nth(2, fr), reverse(done), "builtin"] : xaireMkClo(nth(2, fr), reverse(done)))
+                let nclo = ((nth(1, fr)) != nil ? ["xaire-clo", nth(2, fr), reverse(done), "builtin"] : xaireMkClo(nth(2, fr), reverse(done)))
                 return xaireEvacFinish(nclo, rem, deadGens, outerGen, evst)
             } else {
                 return xaireEvacPush(
@@ -2595,7 +2595,7 @@ func xaireFmtLoop(_ stk: XaaeFmtStk, _ out: XaaeStrList) -> String {
         } else if xaireTagHeadP(item, "xaire-f64") {
             return xaireFmtLoop(rem, (xaireFmtF64(nth(1, item)), out))
         } else if xaireTagHeadP(item, "xaire-b1") {
-            return xaireFmtLoop(rem, ((nth(1, item) != nil ? "t" : "nil"), out))
+            return xaireFmtLoop(rem, (((nth(1, item)) != nil ? "t" : "nil"), out))
         } else if xaireTagHeadP(item, "xaire-ptr") {
             return xaireFmtLoop(rem, ("#<ptr 0x" + xaireToHex(nth(1, item)) + ">", out))
         } else if xaireTagHeadP(item, "xaire-href") {

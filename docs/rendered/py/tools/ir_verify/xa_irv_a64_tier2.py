@@ -2456,14 +2456,14 @@ def xav_t2_step_tok_x64(ins, idx: int, rmap, pro_sp, lbl_to_air, tmap):
             ta = (tmap.get(sk) if (sk in tmap) else None)
             tag = ("(i2f " if al_equal(op, 92) else "(f32tof64 ")
             return map_put(tmap, dk, ((tag + ta + ")") if stringp(ta) else ("inst:" + str(idx))))
-        elif (al_equal(op, 79) and
+        elif ((al_equal(op, 79) or al_equal(op, 259)) and
             (xav_list_len(ins) >= 3) and
             al_truthy(fixnump(nth(1, ins))) and
             al_truthy(fixnump(nth(2, ins)))):
             sk = ("g:" + str(nth(2, ins)))
             dk = ("f:" + str(nth(1, ins)))
             return map_put(tmap, dk, (tmap.get(sk) if (sk in tmap) else ("inst:" + str(idx))))
-        elif (al_equal(op, 80) and
+        elif ((al_equal(op, 80) or al_equal(op, 260)) and
             (xav_list_len(ins) >= 3) and
             al_truthy(fixnump(nth(1, ins))) and
             al_truthy(fixnump(nth(2, ins)))):

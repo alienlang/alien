@@ -3578,11 +3578,52 @@ func xaAirOptR496Selftest() any {
 			)
 		},
 	)
+	pst := alPut(alPut(alPut(alPut(map[any]any{}, "v0", alCons(alSym("f64"), "p0")), "v1", alCons(alSym("f64"), "p1")), "v2", alCons(alSym("f64"), "p0")), "v3", alCons(alSym("f64"), nil))
+	pl2 := []any{alCons(0, "a"), alCons(1, "b")}
+	pl1 := []any{alCons(0, "a")}
+	ptwProvOk := alAnd(
+		xaAirPtwCallArgsOkP(
+			pl2,
+			[]any{[]any{alSym("var"), "v0"}, []any{alSym("var"), "v1"}},
+			pst,
+			alSym("f64"),
+		),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xaAirPtwCallArgsOkP(
+					pl2,
+					[]any{[]any{alSym("var"), "v0"}, []any{alSym("var"), "v2"}},
+					pst,
+					alSym("f64"),
+				)))),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xaAirPtwCallArgsOkP(
+							pl2,
+							[]any{[]any{alSym("var"), "v0"}, []any{alSym("var"), "v3"}},
+							pst,
+							alSym("f64"),
+						)))),
+						func() any {
+							return alAnd(
+								xaAirPtwCallArgsOkP(pl1, []any{[]any{alSym("var"), "v3"}}, pst, alSym("f64")),
+								func() any {
+									return (alEqual(xaAirPtwMeetVal(alCons(alSym("f64"), "p0"), alCons(alSym("f64"), "p1")), alCons(alSym("f64"), nil)) &&
+										alEqual(xaAirPtwMeetVal(alCons(alSym("f64"), "p0"), alCons(alSym("f64"), "p0")), alCons(alSym("f64"), "p0")))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	return append(
 		xaAirOptLicmStFails(
 			[]any{
 				xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
 				xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
+				xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard"),
 			},
 			nil,
 		),

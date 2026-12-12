@@ -654,7 +654,7 @@ function xaBeX64IpraIntDstsP(ds) {
 
 /** Records the clobber mask of a just-compiled leaf under its name and every entry label of its IR. */
 function xaBeX64IpraRecord(ipra, fn, ir) {
-  if (((ipra === null) || (!(al_vec_ref(ipra, 0n)).has(xaAirFnName(fn))))) {
+  if (((ipra === null) || (!((al_vec_ref(ipra, 0n)).has(xaAirFnName(fn)))))) {
     return ipra;
   } else {
     const mask = xaBeX64IpraIrMask(ir, xaBeX64IpraOwnLbls(ir, new Map()), al_vec_ref(ipra, 2n), 0n);
@@ -1360,7 +1360,7 @@ function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, che
  * leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
  */
 function xaBeX64IpraAlign(ipra, fn, ir) {
-  if (((ipra === null) || (!(al_vec_ref(ipra, 3n)).has(xaAirFnName(fn))))) {
+  if (((ipra === null) || (!((al_vec_ref(ipra, 3n)).has(xaAirFnName(fn)))))) {
     return ir;
   } else {
     return cons([191n], ir);
@@ -2384,18 +2384,23 @@ function xaBeX64LblTailMap(xs, m) {
   }
 }
 
-/** Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path. */
+/**
+ * Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+ * Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
+ */
 // local
 /** @param {bigint} budget */
 function xaBeX64R11DeadWl(cur, wl, lblM, defs, seen, budget) {
   if ((budget <= 0n)) {
     return null;
-  } else if ((cur === null)) {
+  } else if (al_eq(cur, sym("done"))) {
     if ((wl === null)) {
       return true;
     } else {
       return xaBeX64R11DeadWl(head(wl), tail(wl), lblM, defs, seen, al_wrap((budget - 1n)));
     }
+  } else if ((cur === null)) {
+    return null;
   } else {
     const ins = head(cur);
     const op = head(ins);
@@ -2403,22 +2408,22 @@ function xaBeX64R11DeadWl(cur, wl, lblM, defs, seen, budget) {
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
       if (seen.has(lbl)) {
-        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+        return xaBeX64R11DeadWl(sym("done"), wl, lblM, defs, seen, b1);
       } else {
         return xaBeX64R11DeadWl(tail(cur), wl, lblM, defs, mapPut(seen, lbl, true), b1);
       }
     } else if ((op === 21n)) {
-      return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+      return xaBeX64R11DeadWl(sym("done"), wl, lblM, defs, seen, b1);
     } else if (((op === 7n) || (op === 8n))) {
       const tgt = nth(1n, ins);
       if (lblM.has(tgt)) {
         if (seen.has(tgt)) {
-          return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+          return xaBeX64R11DeadWl(sym("done"), wl, lblM, defs, seen, b1);
         } else {
           return xaBeX64R11DeadWl((lblM.get(tgt) ?? null), wl, lblM, defs, mapPut(seen, tgt, true), b1);
         }
       } else if (al_truthy(xaBeX64R11ExtClobberP(tgt, defs))) {
-        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+        return xaBeX64R11DeadWl(sym("done"), wl, lblM, defs, seen, b1);
       } else {
         return null;
       }
@@ -2435,7 +2440,7 @@ function xaBeX64R11DeadWl(cur, wl, lblM, defs, seen, budget) {
       }
     } else if ((op === 9n)) {
       if (al_truthy(xaBeX64R11ExtClobberP(nth(1n, ins), defs))) {
-        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+        return xaBeX64R11DeadWl(sym("done"), wl, lblM, defs, seen, b1);
       } else {
         return null;
       }
@@ -2451,7 +2456,7 @@ function xaBeX64R11DeadWl(cur, wl, lblM, defs, seen, budget) {
       if ((!((u & 2048n) === 0n))) {
         return null;
       } else if (((a & 2048n) === 0n)) {
-        return xaBeX64R11DeadWl(null, wl, lblM, defs, seen, b1);
+        return xaBeX64R11DeadWl(sym("done"), wl, lblM, defs, seen, b1);
       } else {
         return xaBeX64R11DeadWl(tail(cur), wl, lblM, defs, seen, b1);
       }

@@ -1629,8 +1629,8 @@ private func xaA64pqButterfly(_ p: Any?, _ kem: Any?, _ inv: Any?, _ acc: Any?) 
 private func xaA64pqNttIo(_ p: Any?, _ kem: Any?, _ store: Any?, _ acc: Any?) -> Any? {
     let qop = (store != nil ? "str-q" : "ldr-q")
     let dop = (store != nil ? "str-d" : "ldr-d")
-    let wide = p + (store != nil ? "storeq" : "loadq")
-    let end = p + (store != nil ? "stored" : "loadd")
+    let wide = p + ((store != nil ? "storeq" : "loadq"))
+    let end = p + ((store != nil ? "stored" : "loadd"))
     let a0 = ({
         if kem != nil {
             return acc

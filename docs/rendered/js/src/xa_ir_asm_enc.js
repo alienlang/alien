@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 247 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -496,6 +496,11 @@ function xaInstSize(ins, pos) {
       return 5n;
     }
     case 112n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 257n:
+    case 258n:
     {
       return 6n;
     }
@@ -606,6 +611,13 @@ function xaInstSize(ins, pos) {
     case 212n:
     case 213n:
     case 214n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 256n:
+    case 259n:
+    case 260n:
     {
       return 5n;
     }
@@ -1243,44 +1255,95 @@ function xaEncInstRawMid(ins, vaddr, lbls, acc) {
       return xaEncMovdquxmRaw(nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 82n:
-    {
-      return xaEncXxRaw(102n, 116n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 83n:
+    case 85n:
+    case 91n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
     {
-      return xaEncXxRaw(102n, 235n, nth(1n, ins), nth(2n, ins), acc);
+      return xaEncXxRaw(102n, (() => {
+        switch (op) {
+          case 82n:
+          {
+            return 116n;
+          }
+          case 83n:
+          {
+            return 235n;
+          }
+          case 85n:
+          {
+            return 108n;
+          }
+          case 91n:
+          {
+            return 46n;
+          }
+          case 99n:
+          {
+            return 88n;
+          }
+          case 100n:
+          {
+            return 89n;
+          }
+          case 101n:
+          {
+            return 20n;
+          }
+          default:
+          {
+            return 21n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), acc);
     }
     case 84n:
     {
       return xaEncPmovmskbRaw(nth(1n, ins), nth(2n, ins), acc);
     }
-    case 85n:
-    {
-      return xaEncXxRaw(102n, 108n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 86n:
-    {
-      return xaEncXxRaw(242n, 88n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 87n:
-    {
-      return xaEncXxRaw(242n, 92n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 88n:
-    {
-      return xaEncXxRaw(242n, 89n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 89n:
-    {
-      return xaEncXxRaw(242n, 94n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 90n:
+    case 94n:
+    case 117n:
     {
-      return xaEncXxRaw(242n, 81n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 91n:
-    {
-      return xaEncXxRaw(102n, 46n, nth(1n, ins), nth(2n, ins), acc);
+      return xaEncXxRaw(242n, (() => {
+        switch (op) {
+          case 86n:
+          {
+            return 88n;
+          }
+          case 87n:
+          {
+            return 92n;
+          }
+          case 88n:
+          {
+            return 89n;
+          }
+          case 89n:
+          {
+            return 94n;
+          }
+          case 90n:
+          {
+            return 81n;
+          }
+          case 94n:
+          {
+            return 16n;
+          }
+          default:
+          {
+            return 90n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), acc);
     }
     case 92n:
     {
@@ -1290,41 +1353,47 @@ function xaEncInstRawMid(ins, vaddr, lbls, acc) {
     {
       return xaEncCvttsd2siRaw(nth(1n, ins), nth(2n, ins), acc);
     }
-    case 94n:
-    {
-      return xaEncXxRaw(242n, 16n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 95n:
+    case 97n:
+    case 114n:
     {
-      return xaEncPfxXmemRaw(242n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncPfxXmemRaw((() => {
+        switch (op) {
+          case 95n:
+          {
+            return 242n;
+          }
+          case 97n:
+          {
+            return 102n;
+          }
+          default:
+          {
+            return 243n;
+          }
+        }
+      })(), 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 96n:
-    {
-      return xaEncPfxXmemRaw(242n, 17n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 97n:
-    {
-      return xaEncPfxXmemRaw(102n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
-    }
     case 98n:
+    case 115n:
     {
-      return xaEncPfxXmemRaw(102n, 17n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 99n:
-    {
-      return xaEncXxRaw(102n, 88n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 100n:
-    {
-      return xaEncXxRaw(102n, 89n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 101n:
-    {
-      return xaEncXxRaw(102n, 20n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 102n:
-    {
-      return xaEncXxRaw(102n, 21n, nth(1n, ins), nth(2n, ins), acc);
+      return xaEncPfxXmemRaw((() => {
+        switch (op) {
+          case 96n:
+          {
+            return 242n;
+          }
+          case 98n:
+          {
+            return 102n;
+          }
+          default:
+          {
+            return 243n;
+          }
+        }
+      })(), 17n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
     }
     case 103n:
     {
@@ -1347,12 +1416,25 @@ function xaEncInstRawMid(ins, vaddr, lbls, acc) {
       return xaEncVexYmemRaw(1n, 17n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
     }
     case 108n:
-    {
-      return xaEncVexYyyRaw(1n, 0n, 88n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
-    }
     case 109n:
+    case 113n:
     {
-      return xaEncVexYyyRaw(1n, 0n, 89n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncVexYyyRaw(1n, 0n, (() => {
+        switch (op) {
+          case 108n:
+          {
+            return 88n;
+          }
+          case 109n:
+          {
+            return 89n;
+          }
+          default:
+          {
+            return 239n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 110n:
     {
@@ -1366,33 +1448,26 @@ function xaEncInstRawMid(ins, vaddr, lbls, acc) {
     {
       return xaEncVextractf128Raw(nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
-    case 113n:
-    {
-      return xaEncVexYyyRaw(1n, 0n, 239n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
-    }
-    case 114n:
-    {
-      return xaEncPfxXmemRaw(243n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
-    }
-    case 115n:
-    {
-      return xaEncPfxXmemRaw(243n, 17n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
-    }
     case 116n:
-    {
-      return xaEncXxRaw(243n, 90n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 117n:
-    {
-      return xaEncXxRaw(242n, 90n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 118n:
-    {
-      return xaEncXxRaw(243n, 88n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 119n:
     {
-      return xaEncXxRaw(243n, 89n, nth(1n, ins), nth(2n, ins), acc);
+      return xaEncXxRaw(243n, (() => {
+        switch (op) {
+          case 116n:
+          {
+            return 90n;
+          }
+          case 118n:
+          {
+            return 88n;
+          }
+          default:
+          {
+            return 89n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), acc);
     }
     case 120n:
     {
@@ -1535,20 +1610,167 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
       return xaEncPfxXmemRaw(243n, 127n, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
     }
     case 152n:
-    {
-      return xaEncXxRaw(102n, 111n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 153n:
-    {
-      return xaEncXxRaw(102n, 109n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 154n:
-    {
-      return xaEncXxRaw(102n, 254n, nth(1n, ins), nth(2n, ins), acc);
-    }
+    case 168n:
     case 179n:
+    case 181n:
+    case 192n:
+    case 193n:
+    case 194n:
+    case 195n:
+    case 199n:
+    case 201n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
+    case 208n:
+    case 209n:
     {
-      return xaEncXxRaw(102n, 252n, nth(1n, ins), nth(2n, ins), acc);
+      return xaEncXxRaw(102n, (() => {
+        switch (op) {
+          case 152n:
+          {
+            return 111n;
+          }
+          case 153n:
+          {
+            return 109n;
+          }
+          case 154n:
+          {
+            return 254n;
+          }
+          case 168n:
+          {
+            return 239n;
+          }
+          case 179n:
+          {
+            return 252n;
+          }
+          case 181n:
+          {
+            return 100n;
+          }
+          case 192n:
+          {
+            return 212n;
+          }
+          case 193n:
+          {
+            return 251n;
+          }
+          case 194n:
+          {
+            return 92n;
+          }
+          case 195n:
+          {
+            return 219n;
+          }
+          case 199n:
+          {
+            return 250n;
+          }
+          case 201n:
+          {
+            return 93n;
+          }
+          case 203n:
+          {
+            return 95n;
+          }
+          case 204n:
+          {
+            return 102n;
+          }
+          case 205n:
+          {
+            return 244n;
+          }
+          case 206n:
+          {
+            return 98n;
+          }
+          case 208n:
+          {
+            return 94n;
+          }
+          default:
+          {
+            return 81n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 169n:
+    case 170n:
+    case 198n:
+    case 200n:
+    case 202n:
+    {
+      return xaEnc0fXxRaw((() => {
+        switch (op) {
+          case 169n:
+          {
+            return 88n;
+          }
+          case 170n:
+          {
+            return 89n;
+          }
+          case 198n:
+          {
+            return 92n;
+          }
+          case 200n:
+          {
+            return 93n;
+          }
+          default:
+          {
+            return 95n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 158n:
+    case 159n:
+    case 160n:
+    case 240n:
+    case 241n:
+    case 242n:
+    {
+      return xaEnc0f38XxRaw((() => {
+        switch (op) {
+          case 158n:
+          {
+            return 203n;
+          }
+          case 159n:
+          {
+            return 204n;
+          }
+          case 160n:
+          {
+            return 205n;
+          }
+          case 240n:
+          {
+            return 200n;
+          }
+          case 241n:
+          {
+            return 201n;
+          }
+          default:
+          {
+            return 202n;
+          }
+        }
+      })(), nth(1n, ins), nth(2n, ins), acc);
     }
     case 155n:
     {
@@ -1562,33 +1784,9 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEncPfx0f3aXxiRaw(102n, 15n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
-    case 158n:
-    {
-      return xaEnc0f38XxRaw(203n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 159n:
-    {
-      return xaEnc0f38XxRaw(204n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 160n:
-    {
-      return xaEnc0f38XxRaw(205n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 239n:
     {
       return xaEnc0f3aXxiRaw(204n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
-    }
-    case 240n:
-    {
-      return xaEnc0f38XxRaw(200n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 241n:
-    {
-      return xaEnc0f38XxRaw(201n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 242n:
-    {
-      return xaEnc0f38XxRaw(202n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 243n:
     {
@@ -1642,18 +1840,6 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEncVexYyPpRaw(1n, 0n, 90n, nth(1n, ins), nth(2n, ins), acc);
     }
-    case 168n:
-    {
-      return xaEncXxRaw(102n, 239n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 169n:
-    {
-      return xaEnc0fXxRaw(88n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 170n:
-    {
-      return xaEnc0fXxRaw(89n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 171n:
     {
       return xaEncVexYmemPpRaw(2n, 1n, 37n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
@@ -1690,10 +1876,6 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEncMovdquXripRaw(nth(1n, ins), nth(2n, ins), vaddr, lbls, acc);
     }
-    case 181n:
-    {
-      return xaEncXxRaw(102n, 100n, nth(1n, ins), nth(2n, ins), acc);
-    }
     case 184n:
     {
       return xaEncXxRaw(242n, 93n, nth(1n, ins), nth(2n, ins), acc);
@@ -1701,66 +1883,6 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     case 185n:
     {
       return xaEncXxRaw(242n, 95n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 192n:
-    {
-      return xaEncXxRaw(102n, 212n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 193n:
-    {
-      return xaEncXxRaw(102n, 251n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 194n:
-    {
-      return xaEncXxRaw(102n, 92n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 195n:
-    {
-      return xaEncXxRaw(102n, 219n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 198n:
-    {
-      return xaEnc0fXxRaw(92n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 199n:
-    {
-      return xaEncXxRaw(102n, 250n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 200n:
-    {
-      return xaEnc0fXxRaw(93n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 201n:
-    {
-      return xaEncXxRaw(102n, 93n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 202n:
-    {
-      return xaEnc0fXxRaw(95n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 203n:
-    {
-      return xaEncXxRaw(102n, 95n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 204n:
-    {
-      return xaEncXxRaw(102n, 102n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 205n:
-    {
-      return xaEncXxRaw(102n, 244n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 206n:
-    {
-      return xaEncXxRaw(102n, 98n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 208n:
-    {
-      return xaEncXxRaw(102n, 94n, nth(1n, ins), nth(2n, ins), acc);
-    }
-    case 209n:
-    {
-      return xaEncXxRaw(102n, 81n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 212n:
     {
@@ -1815,36 +1937,69 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
       return xaEncFpxRaw(op, ins, acc);
     }
     case 227n:
+    case 229n:
+    case 230n:
+    case 232n:
+    case 237n:
     {
-      return cons(xaPk1(236n), acc);
+      return cons(
+        xaPk1(
+          (() => {
+            switch (op) {
+              case 227n:
+              {
+                return 236n;
+              }
+              case 229n:
+              {
+                return 237n;
+              }
+              case 230n:
+              {
+                return 238n;
+              }
+              case 232n:
+              {
+                return 239n;
+              }
+              default:
+              {
+                return 244n;
+              }
+            }
+          })()
+        ),
+        acc
+      );
     }
     case 228n:
-    {
-      return cons(xaPk2(102n, 237n), acc);
-    }
-    case 229n:
-    {
-      return cons(xaPk1(237n), acc);
-    }
-    case 230n:
-    {
-      return cons(xaPk1(238n), acc);
-    }
     case 231n:
-    {
-      return cons(xaPk2(102n, 239n), acc);
-    }
-    case 232n:
-    {
-      return cons(xaPk1(239n), acc);
-    }
     case 233n:
-    {
-      return cons(xaPk2(15n, 50n), acc);
-    }
     case 234n:
     {
-      return cons(xaPk2(15n, 48n), acc);
+      return cons(
+        (() => {
+          switch (op) {
+            case 228n:
+            {
+              return xaPk2(102n, 237n);
+            }
+            case 231n:
+            {
+              return xaPk2(102n, 239n);
+            }
+            case 233n:
+            {
+              return xaPk2(15n, 50n);
+            }
+            default:
+            {
+              return xaPk2(15n, 48n);
+            }
+          }
+        })(),
+        acc
+      );
     }
     case 235n:
     {
@@ -1855,10 +2010,6 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       const r = xaChkReg16(nth(1n, ins), "rdseed");
       return cons(xaPk4((72n | xaRegHi(r)), 15n, 199n, (248n | (r & 7n))), acc);
-    }
-    case 237n:
-    {
-      return cons(xaPk1(244n), acc);
     }
     case 238n:
     {
@@ -1906,8 +2057,212 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
     return xaEncInstRawLow(ins, vaddr, lbls, acc);
   } else if ((op < 130n)) {
     return xaEncInstRawMid(ins, vaddr, lbls, acc);
+  } else if ((op >= 249n)) {
+    return xaEncAvx2IntRaw(op, ins, acc);
   } else {
     return xaEncInstRawHigh(ins, vaddr, lbls, acc);
+  }
+}
+
+/** Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1). */
+// local
+function xaChkU1(n, what) {
+  if ((numberp(n) && (!f64p(n)) && ((n === 0n) || (n === 1n)))) {
+    return n;
+  } else {
+    throw new Error(("Invalid 0..1 lane immediate in " + what + ": " + al_str(n)));
+  }
+}
+
+/** Encode first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 (3-byte VEX). */
+function xaEncAvx2IntRaw(op, ins, acc) {
+  const d = xaChkReg16(nth(1n, ins), "avx2-int");
+  const s = xaChkReg16(nth(2n, ins), "avx2-int");
+  switch (op) {
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    {
+      return xaEncVexYyyPpRaw(1n, 1n, 0n, (() => {
+        switch (op) {
+          case 249n:
+          {
+            return 251n;
+          }
+          case 250n:
+          {
+            return 219n;
+          }
+          case 251n:
+          {
+            return 244n;
+          }
+          default:
+          {
+            return 108n;
+          }
+        }
+      })(), d, s, xaChkReg16(nth(3n, ins), "avx2-int"), acc);
+    }
+    case 253n:
+    case 254n:
+    {
+      const b1 = xaVexB1(0n, xaRegHi(s), 1n);
+      const b2 = xaVexB2Pp(0n, d, 1n, 1n);
+      const mrm = xaModrm(3n, ((op === 253n) ? 2n : 6n), xaRegLo(s));
+      const ib = xaChkU8(nth(3n, ins), "vpsrlq/vpsllq");
+      return cons(xaPk6(196n, b1, b2, 115n, mrm, ib), acc);
+    }
+    case 255n:
+    {
+      const b1 = xaVexB1(xaRegHi(d), xaRegHi(s), 1n);
+      const b2 = xaVexB2Pp(0n, 0n, 1n, 1n);
+      const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+      const ib = xaChkU8(nth(3n, ins), "vpshufd");
+      return cons(xaPk6(196n, b1, b2, 112n, mrm, ib), acc);
+    }
+    case 256n:
+    {
+      return xaEncVexYyPpRaw(2n, 1n, 89n, d, s, acc);
+    }
+    case 257n:
+    {
+      const s2 = xaChkReg16(nth(3n, ins), "vinserti128");
+      const ib = xaChkU1(nth(4n, ins), "vinserti128");
+      const b1 = xaVexB1(xaRegHi(d), xaRegHi(s2), 3n);
+      const b2 = xaVexB2Pp(0n, s, 1n, 1n);
+      const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s2));
+      return cons(xaPk6(196n, b1, b2, 56n, mrm, ib), acc);
+    }
+    case 258n:
+    {
+      const ib = xaChkU1(nth(3n, ins), "vextracti128");
+      const b1 = xaVexB1(xaRegHi(s), xaRegHi(d), 3n);
+      const b2 = xaVexB2Pp(0n, 0n, 1n, 1n);
+      const mrm = xaModrm(3n, xaRegLo(s), xaRegLo(d));
+      return cons(xaPk6(196n, b1, b2, 57n, mrm, ib), acc);
+    }
+    case 259n:
+    {
+      return xaEncVexRrrPpRaw(1n, 1n, 1n, 0n, 110n, d, 0n, s, acc);
+    }
+    case 260n:
+    {
+      return xaEncVexRrrPpRaw(1n, 1n, 1n, 0n, 126n, s, 0n, d, acc);
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(op);
+    }
+  }
+}
+
+/** Render first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 in Intel-syntax GAS (same bounds as encoder). */
+function xaGasAvx2Int(op, ins) {
+  const d = xaChkReg16(nth(1n, ins), "avx2-int");
+  const s = xaChkReg16(nth(2n, ins), "avx2-int");
+  switch (op) {
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    {
+      return xaGasYyy(
+        (() => {
+          switch (op) {
+            case 249n:
+            {
+              return "  vpsubq ";
+            }
+            case 250n:
+            {
+              return "  vpand ";
+            }
+            case 251n:
+            {
+              return "  vpmuludq ";
+            }
+            default:
+            {
+              return "  vpunpcklqdq ";
+            }
+          }
+        })(),
+        d,
+        s,
+        xaChkReg16(nth(3n, ins), "avx2-int")
+      );
+    }
+    case 253n:
+    case 254n:
+    case 255n:
+    {
+      return xaCat5(
+        (() => {
+          switch (op) {
+            case 253n:
+            {
+              return "  vpsrlq ";
+            }
+            case 254n:
+            {
+              return "  vpsllq ";
+            }
+            default:
+            {
+              return "  vpshufd ";
+            }
+          }
+        })(),
+        xaYmmName(d),
+        ", ",
+        xaYmmName(s),
+        xaCat3(", ", al_str(xaChkU8(nth(3n, ins), "avx2-int")), "\n")
+      );
+    }
+    case 256n:
+    {
+      return xaCat5("  vpbroadcastq ", xaYmmName(d), ", ", xaXmmName(s), "\n");
+    }
+    case 257n:
+    {
+      return xaCat5(
+        "  vinserti128 ",
+        xaYmmName(d),
+        ", ",
+        xaYmmName(s),
+        xaCat5(
+          ", ",
+          xaXmmName(xaChkReg16(nth(3n, ins), "vinserti128")),
+          ", ",
+          al_str(xaChkU1(nth(4n, ins), "vinserti128")),
+          "\n"
+        )
+      );
+    }
+    case 258n:
+    {
+      return xaCat5(
+        "  vextracti128 ",
+        xaXmmName(d),
+        ", ",
+        xaYmmName(s),
+        xaCat3(", ", al_str(xaChkU1(nth(3n, ins), "vextracti128")), "\n")
+      );
+    }
+    case 259n:
+    {
+      return xaCat5("  vmovq ", xaXmmName(d), ", ", xaRegName(s), "\n");
+    }
+    case 260n:
+    {
+      return xaCat5("  vmovq ", xaRegName(d), ", ", xaXmmName(s), "\n");
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(op);
+    }
   }
 }
 
@@ -1989,9 +2344,9 @@ function xaEncXorrr32Raw(dst, src, acc) {
   }
 }
 
-/** Assert that a register number lies in 0..15 before emitting REX/ModRM bits. */
+/** Assert that a register number lies in 0..15 (exact integer, never f64) before emitting REX/ModRM bits. */
 function xaChkReg16(r, what) {
-  if (((r >= 0n) && (r <= 15n))) {
+  if ((numberp(r) && (!f64p(r)) && (r >= 0n) && (r <= 15n))) {
     return r;
   } else {
     throw new Error((what + ": register out of range 0..15: " + al_str(r)));
@@ -2210,7 +2565,7 @@ function xaEncXxRaw(pfx, opc2, xdst, xsrc, acc) {
 
 /** Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions. */
 function xaChkU8(n, what) {
-  if ((numberp(n) && (n >= 0n) && (n <= 255n))) {
+  if ((numberp(n) && (!f64p(n)) && (n >= 0n) && (n <= 255n))) {
     return n;
   } else {
     throw new Error(("Invalid u8 immediate in " + what + ": " + al_str(n)));
@@ -5425,6 +5780,7 @@ function xaObjX64UnwPreOkP(ins) {
     case 148n:
     case 163n:
     case 183n:
+    case 260n:
     {
       const d = nth(1n, ins);
       return al_bool((!(al_equal(d, 4n) || al_equal(d, 5n))));

@@ -60,14 +60,14 @@ private func xarT21StTryRender(_ src: String, _ lang: String) -> Any? {
 
 /// Check that no internal `__xar_t21_vecop` marker leaked into rendered output.
 private func xarT21StCleanP(_ out: String) -> Bool {
-    return (Int64(out.count) > 0 && !(xarStrContainsP(out, "__xar_t21_vecop") != nil))
+    return (Int64(out.count) > 0 && !((xarStrContainsP(out, "__xar_t21_vecop")) != nil))
 }
 
 /// Check every substring in `needles` appears in `hay`.
 private func xarT21StHasAll(_ hay: String, _ needles: Any?) -> Bool {
     if needles == nil {
         return true
-    } else if xarStrContainsP(hay, needles.0) != nil {
+    } else if (xarStrContainsP(hay, needles.0)) != nil {
         return xarT21StHasAll(hay, needles.1)
     } else {
         return nil
@@ -145,7 +145,7 @@ private func xarT21StAllTargets() -> Bool {
                 "alVecSub("
             ]
         ) &&
-        !(xarStrContainsP(ts, "function joinVec<") != nil) &&
+        !((xarStrContainsP(ts, "function joinVec<")) != nil) &&
         okRs != nil &&
         xarT21StCleanP(rs) &&
         xarT21StHasAll(
@@ -166,7 +166,7 @@ private func xarT21StAllTargets() -> Bool {
                 "al_vec_tail("
             ]
         ) &&
-        !(xarStrContainsP(rs, "fn join_vec<") != nil) &&
+        !((xarStrContainsP(rs, "fn join_vec<")) != nil) &&
         okGo != nil &&
         xarT21StCleanP(go) &&
         xarT21StHasAll(
@@ -185,7 +185,7 @@ private func xarT21StAllTargets() -> Bool {
                 "alVecTail("
             ]
         ) &&
-        !(xarStrContainsP(go, "func joinVec[") != nil) &&
+        !((xarStrContainsP(go, "func joinVec[")) != nil) &&
         okCpp != nil &&
         xarT21StCleanP(cpp) &&
         xarT21StHasAll(
@@ -236,7 +236,7 @@ private func xarT21StAllTargets() -> Bool {
                 "alVecTail("
             ]
         ) &&
-        !(xarStrContainsP(sw, "func joinVec<") != nil) &&
+        !((xarStrContainsP(sw, "func joinVec<")) != nil) &&
         okKt != nil &&
         xarT21StCleanP(kt) &&
         xarT21StHasAll(
@@ -251,7 +251,7 @@ private func xarT21StAllTargets() -> Bool {
                 "alVecTail("
             ]
         ) &&
-        !(xarStrContainsP(kt, "fun <M") != nil) &&
+        !((xarStrContainsP(kt, "fun <M")) != nil) &&
         okCmp != nil &&
         xarT21StHasAll(
             cmp,
@@ -393,7 +393,7 @@ private func xarT21StFailClosedOne(_ src: String, _ expectPfx: String, _ langs: 
         let lang = langs.0
         let (ok, msg) = xarT21StTryRender(src, lang)
         let want = expectPfx + " is not supported in " + lang
-        if (!(ok != nil) && xarStrContainsP(msg, want) != nil) {
+        if (!(ok != nil) && (xarStrContainsP(msg, want)) != nil) {
             return xarT21StFailClosedOne(src, expectPfx, langs.1)
         } else {
             print("  t21c fail-closed [" + lang + "]: ok=" + String(ok) + " got=" + msg + " want=" + want)
@@ -430,12 +430,12 @@ private func xarT21StFailClosedAndShadow() -> Bool {
         okNonv != nil &&
         okShPy != nil &&
         xarT21StCleanP(shPy) &&
-        !(xarStrContainsP(shPy, "al_vec_push(") != nil) &&
+        !((xarStrContainsP(shPy, "al_vec_push(")) != nil) &&
         okShGo != nil &&
         xarT21StCleanP(shGo) &&
-        !(xarStrContainsP(shGo, "alVecPush(") != nil) &&
+        !((xarStrContainsP(shGo, "alVecPush(")) != nil) &&
         okCmpUnk != nil &&
-        xarStrContainsP(cmpUnk, "(vec-push v 1)") != nil)
+        (xarStrContainsP(cmpUnk, "(vec-push v 1)")) != nil)
 }
 
 /// Run optional `tsc --noEmit --strict` and `rustc` checks on rendered TS/Rust views (`[SKIP]` when absent).

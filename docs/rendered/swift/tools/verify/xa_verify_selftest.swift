@@ -833,7 +833,7 @@ func xanStRejectedWhy(_ cases: Any?) -> Any? {
         let r = xanVerifySource(cases.0.0)
         if r.0 != nil {
             return "unexpectedly PASSED: " + cases.0.0
-        } else if !(xanStrContainsP(String(r.1), cases.0.1) != nil) {
+        } else if !((xanStrContainsP(String(r.1), cases.0.1)) != nil) {
             return "rejected for another reason (" + String(r.1) + "), expected '" + cases.0.1 + "': " + cases.0.0
         } else {
             return xanStRejectedWhy(cases.1)
@@ -851,7 +851,7 @@ func xanStEqvRejectedWhy(_ decls: Any?, _ cases: Any?) -> Any? {
         let r = xanVerifyOptEquiv(decls + " " + nth(0, c), decls + " " + nth(1, c))
         if r.0 != nil {
             return "trap-asymmetric pair unexpectedly ACCEPTED: " + nth(0, c)
-        } else if !(xanStrContainsP(String(r.1), nth(2, c)) != nil) {
+        } else if !((xanStrContainsP(String(r.1), nth(2, c))) != nil) {
             return "pair rejected for another reason (" + String(r.1) + "), expected '" + nth(2, c) + "': " + nth(0, c)
         } else {
             return xanStEqvRejectedWhy(decls, cases.1)
@@ -967,7 +967,7 @@ func xanStValuesSlotEvents() -> Any? {
         return "expected exactly one (ret . \"str\") event on the unvalidated slot, got " + String(evs)
     } else if rc.0 != nil {
         return "check mode accepted an unjustified guarded (values ...) str slot re-check"
-    } else if !(xanStrContainsP(String(rc.1), "runtime check") != nil) {
+    } else if !((xanStrContainsP(String(rc.1), "runtime check")) != nil) {
         return "check mode rejected the slot for another reason: " + String(rc.1)
     } else if ru.0 != nil {
         return "an unguarded (values ...) accepted an unvalidated slot"
@@ -1081,15 +1081,15 @@ func xanStIntOkReadbacks() -> Any? {
     let nv = xanStEvent(st, "int", [gv.0])
     let ne = xanStEvent(st, "int", [eid])
     let n0 = xanProperListLen(xanStEvs(st))
-    if !(xanEvIntKnownP(st, xid) != nil) {
+    if !((xanEvIntKnownP(st, xid)) != nil) {
         return "the validated constructor argument itself is not integer-known"
-    } else if !(xanEvIntKnownP(st, gv.0) != nil) {
+    } else if !((xanEvIntKnownP(st, gv.0)) != nil) {
         return "an accessor read-back of a fresh smake argument is not integer-known"
-    } else if !(xanEvIntKnownP(st, ur.0) != nil) {
+    } else if !((xanEvIntKnownP(st, ur.0)) != nil) {
         return "a derivation over read-backs is not integer-known"
-    } else if xanEvIntKnownP(st, eid) != nil {
+    } else if (xanEvIntKnownP(st, eid)) != nil {
         return "a term equal to the argument only through a requires equality is integer-known"
-    } else if xanEvIntKnownP(st, pv.0) != nil {
+    } else if (xanEvIntKnownP(st, pv.0)) != nil {
         return "an accessor on a receiver that is not an smake is integer-known"
     } else if !(nv.0 != nil && xanProperListLen(xanStEvs(nv.1)) == n0) {
         return "a vacuous integer check on a read-back was logged as a trap event"
@@ -1138,7 +1138,7 @@ func xanStValuesForwardEvents() -> Any? {
         return "expected exactly one (ret . \"str\") event on the producer's slot-0 term, got " + String(evs)
     } else if rc.0 != nil {
         return "check mode accepted an unjustified forwarded slot re-check"
-    } else if !(xanStrContainsP(String(rc.1), "runtime check") != nil) {
+    } else if !((xanStrContainsP(String(rc.1), "runtime check")) != nil) {
         return "check mode rejected the forwarded slot for another reason: " + String(rc.1)
     } else if !(rj.0 != nil) {
         return "the bind form's slot event did not justify the forwarded re-check: " + String(rj.1)

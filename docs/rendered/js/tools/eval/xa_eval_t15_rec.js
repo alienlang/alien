@@ -357,7 +357,7 @@ function xaeT15rGetorAgree(h, rt, args, env, ctx) {
 function xaeT15rStaticHookP(h, env, ctx) {
   return (
     (!env.has(h))
-      ? ((!(al_at(ctx, 4n)).has(h)) ? xaeT15rRawHookP(h, al_at(ctx, 0n)) : null)
+      ? ((!((al_at(ctx, 4n)).has(h))) ? xaeT15rRawHookP(h, al_at(ctx, 0n)) : null)
       : null
   );
 }

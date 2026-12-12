@@ -3,11 +3,11 @@
 
 /// Return true when a lowercased name (without leading `!`) is an FBIP unique container base type.
 func xarT18bFbipBaseP(_ nm: String) -> Bool {
-    return (xarStrEq2(nm, "vec", "map") != nil ||
-        xarStrEq2(nm, "record", "strbuf") != nil ||
-        xarStrEq2(nm, "i64-vec", "f64-vec") != nil ||
-        xarStrEq2(nm, "f32-vec", "i32-vec") != nil ||
-        xarStrEq2(nm, "u8-vec", "pvec") != nil)
+    return ((xarStrEq2(nm, "vec", "map")) != nil ||
+        (xarStrEq2(nm, "record", "strbuf")) != nil ||
+        (xarStrEq2(nm, "i64-vec", "f64-vec")) != nil ||
+        (xarStrEq2(nm, "f32-vec", "i32-vec")) != nil ||
+        (xarStrEq2(nm, "u8-vec", "pvec")) != nil)
 }
 
 /// Return true when `x` is an effect symbol (`!pure`, `!cap`, or `!e`), excluding `!`-prefixed FBIP types.
@@ -23,7 +23,7 @@ func xarT18bEffSymP(_ x: Any?) -> Bool {
 /// Return true when `x` is a trait/impl/constraint effect argument: `!e`, `!pure`, `!cap`, or `(!cap ...)`.
 func xarT18bEffArgP(_ x: Any?) -> Bool {
     return (xarT18bEffSymP(x) ||
-        (pairp(x) && xarProperListP(x) != nil && xarAllP(x, xarT18bEffSymP) != nil))
+        (pairp(x) && xarProperListP(x) != nil && (xarAllP(x, xarT18bEffSymP)) != nil))
 }
 
 /// Remove all effect arguments from a trait target, supertrait, or constraint argument list.
@@ -44,7 +44,7 @@ private func xarT18bImplConsTailP(_ xs: Any?) -> Bool {
         return nil
     } else if xs.0 == ":where" {
         return (pairp(xs.1) &&
-            xarAllP(xs.1, { (c) in (pairp(c) && xarProperListP(c) != nil && symbolp(c.0) && pairp(c.1)) }) != nil)
+            (xarAllP(xs.1, { (c) in (pairp(c) && xarProperListP(c) != nil && symbolp(c.0) && pairp(c.1)) })) != nil)
     } else if (symbolp(xs.0) && !(xarT15KeywordP(xs.0) != nil)) {
         return xarT18bImplConsTailP(xs.1)
     } else if (pairp(xs.0) && xarProperListP(xs.0) != nil && symbolp(xs.0.0) && xarAllSymsP(xs.0.1) != nil) {
@@ -303,7 +303,7 @@ func xarT18bActiveP(_ todo: Any?) -> Bool {
         let rest = todo.1
         if !pairp(x) {
             return xarT18bActiveP(rest)
-        } else if (symbolp(x.0) && xarStrEq2(String(x.0), "quote", "quasiquote") != nil) {
+        } else if (symbolp(x.0) && (xarStrEq2(String(x.0), "quote", "quasiquote")) != nil) {
             return xarT18bActiveP(rest)
         } else if (xarT18bDynTypeP(x) || xarT18bPackDynP(x)) {
             return true
@@ -610,7 +610,7 @@ private func xarT18bCollectDynTraits(_ forms: Any?, _ scope: String, _ lang: Str
         let rest = forms.1
         if !pairp(x) {
             return xarT18bCollectDynTraits(rest, scope, lang, tmap, dset)
-        } else if (symbolp(x.0) && xarStrEq2(String(x.0), "quote", "quasiquote") != nil) {
+        } else if (symbolp(x.0) && (xarStrEq2(String(x.0), "quote", "quasiquote")) != nil) {
             return xarT18bCollectDynTraits(rest, scope, lang, tmap, dset)
         } else if (symbolp(x.0) && String(x.0) == "module" && pairp(x.1) && symbolp(cadr(x))) {
             return xarT18bCollectDynTraits(
@@ -670,10 +670,10 @@ private func xarT18bEraseDefEffvars(_ d: Any?, _ evset: Any?) -> Any? {
         let rest = cddr(d).1
         let hasRet = (pairp(rest) &&
             symbolp(rest.0) &&
-            xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+            (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
             pairp(rest.1))
         let after = (hasRet != nil ? cddr(rest) : rest)
-        if (pairp(after) && xarCapSpecValidEvP(after.0, evset) != nil) {
+        if (pairp(after) && (xarCapSpecValidEvP(after.0, evset)) != nil) {
             let (keep, nc) = xarT18bStripEvsetFromCap(after.0, evset)
             let tail = (keep != nil ? (nc, after.1) : after.1)
             let nrest = (hasRet != nil ? (rest.0, (cadr(rest), tail)) : tail)
@@ -896,7 +896,7 @@ private func xarT18bHasDynP(_ todo: Any?) -> Bool {
         let rest = todo.1
         if !pairp(x) {
             return xarT18bHasDynP(rest)
-        } else if (symbolp(x.0) && xarStrEq2(String(x.0), "quote", "quasiquote") != nil) {
+        } else if (symbolp(x.0) && (xarStrEq2(String(x.0), "quote", "quasiquote")) != nil) {
             return xarT18bHasDynP(rest)
         } else if (xarT18bDynTypeP(x) || xarT18bPackDynP(x)) {
             return true
@@ -918,9 +918,9 @@ private func xarT18bDynIndex(_ forms: Any?, _ scope: String, _ idx: Any?) -> Any
                 return xarT18bDynIndex(cddr(f), xarT18bScopeKey(scope, String(cadr(f))), idx)
             } else if xarTraitFormP(f) != nil {
                 return xarT18bDynIdxTrait(f, scope, idx)
-            } else if (xarStrEq2(hn, "struct", "defstruct") != nil && pairp(f.1)) {
+            } else if ((xarStrEq2(hn, "struct", "defstruct")) != nil && pairp(f.1)) {
                 return xarT18bDynIdxStruct(cadr(f), cddr(f), scope, idx)
-            } else if (xarStrEq2(hn, "data", "deftype") != nil && pairp(f.1)) {
+            } else if ((xarStrEq2(hn, "data", "deftype")) != nil && pairp(f.1)) {
                 return xarT18bDynIdxData(cadr(f), cddr(f), scope, idx)
             } else if (hn == "type" && pairp(f.1) && symbolp(cadr(f)) && pairp(cddr(f))) {
                 return idx.merging(["alias/" + xarT18bScopeKey(scope, String(cadr(f))): nth(2, f)]) { _, new in new }
@@ -1297,7 +1297,8 @@ private func xarT18bDynWalkExpr(_ x: Any?, _ vmap: Any?, _ idx: Any?, _ scope: S
     } else if x == true {
         return (x, "bool")
     } else if (symbolp(x) && x != nil) {
-        return (x, (vmap[stringDowncase(String(x))] != nil || xarT18bIdxGet(idx, "ret/", String(x), scope) != nil))
+        return (x, (vmap[stringDowncase(String(x))] != nil ||
+            (xarT18bIdxGet(idx, "ret/", String(x), scope)) != nil))
     } else if !(pairp(x) && xarProperListP(x) != nil) {
         return (x, nil)
     } else if !symbolp(x.0) {
@@ -1305,7 +1306,7 @@ private func xarT18bDynWalkExpr(_ x: Any?, _ vmap: Any?, _ idx: Any?, _ scope: S
         return (es, nil)
     } else {
         let h = stringDowncase(String(x.0))
-        if xarStrEq2(h, "quote", "quasiquote") != nil {
+        if (xarStrEq2(h, "quote", "quasiquote")) != nil {
             return (x, nil)
         } else if xarT18bPackDynP(x) {
             return xarT18bLowerPack(x, vmap, idx, scope, lang)
@@ -1313,7 +1314,7 @@ private func xarT18bDynWalkExpr(_ x: Any?, _ vmap: Any?, _ idx: Any?, _ scope: S
             let (bs, inner) = xarT18bWalkLet(cadr(x), vmap, vmap, h == "let*", idx, scope, lang, nil)
             let (es, ts) = xarT18bWalkExprs(cddr(x), inner, idx, scope, lang, nil, nil)
             return ((x.0, (bs, es)), (ts == nil ? nil : xarListLast(ts)))
-        } else if (xarStrEq2(h, "bind", "mv-let") != nil && pairp(x.1) && pairp(cddr(x))) {
+        } else if ((xarStrEq2(h, "bind", "mv-let")) != nil && pairp(x.1) && pairp(cddr(x))) {
             let (prod, _pt) = xarT18bDynWalkExpr(nth(2, x), vmap, idx, scope, lang)
             let inner = xarT18bBindParams(cadr(x), vmap)
             let (es, ts) = xarT18bWalkExprs(cddr(x).1, inner, idx, scope, lang, nil, nil)
@@ -1339,7 +1340,7 @@ private func xarT18bDynWalkExpr(_ x: Any?, _ vmap: Any?, _ idx: Any?, _ scope: S
             return ((x.0, es), (ts == nil ? nil : xarListLast(ts)))
         } else if h == "cond" {
             return ((x.0, xarT18bWalkClauses(x.1, "cond", vmap, idx, scope, lang, nil)), nil)
-        } else if (xarStrEq2(h, "case", "match") != nil && pairp(x.1)) {
+        } else if ((xarStrEq2(h, "case", "match")) != nil && pairp(x.1)) {
             let (sc, _st) = xarT18bDynWalkExpr(cadr(x), vmap, idx, scope, lang)
             return ((x.0, (sc, xarT18bWalkClauses(cddr(x), h, vmap, idx, scope, lang, nil))), nil)
         } else {
@@ -1354,7 +1355,7 @@ private func xarT18bDynWalkDef(_ f: Any?, _ idx: Any?, _ scope: String, _ lang: 
     let rest = cddr(f).1
     let hasRet = (pairp(rest) &&
         symbolp(rest.0) &&
-        xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+        (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
         pairp(rest.1))
     let afterRet = (hasRet != nil ? cddr(rest) : rest)
     let vmap = xarT18bBindParams(ps, [:])
@@ -1410,9 +1411,9 @@ private func xarT18bDynWalkForms(_ forms: Any?, _ idx: Any?, _ scope: String, _ 
                     return (f.0, (cadr(f), nb))
                 }
             } else if (xarTraitFormP(f) != nil ||
-                xarStrEq2(String(f.0), "struct", "defstruct") != nil ||
-                xarStrEq2(String(f.0), "data", "type") != nil ||
-                xarStrEq2(String(f.0), "export", "import") != nil ||
+                (xarStrEq2(String(f.0), "struct", "defstruct")) != nil ||
+                (xarStrEq2(String(f.0), "data", "type")) != nil ||
+                (xarStrEq2(String(f.0), "export", "import")) != nil ||
                 String(f.0) == "defmacro") {
                 return f
             } else {
@@ -1461,7 +1462,7 @@ func xarT18bRenderDynType(_ ty: Any?, _ lang: String, _ kw: Any?, _ env: Any?, _
         } else if lang == "rust" {
             let tname = xarTraitPascalIn(traw, env, stbl, kw, "rust")
             let eqs = xarT18bRenderRustAssocEqs(anames, bmap, kw, env, stbl, tpset)
-            return "Box<dyn " + tname + (eqs == nil ? "" : "<" + stringJoin(eqs, ", ") + ">") + ">"
+            return "Box<dyn " + tname + ((eqs == nil ? "" : "<" + stringJoin(eqs, ", ") + ">")) + ">"
         } else if lang == "go" {
             let tname = xarGoTraitNameIn(traw, env, stbl, kw)
             let aargs = xarT18bRenderAssocVals(anames, bmap, "go", kw, env, stbl, tpset)
@@ -1475,15 +1476,15 @@ func xarT18bRenderDynType(_ ty: Any?, _ lang: String, _ kw: Any?, _ env: Any?, _
         } else if lang == "cpp" {
             let base = xarCppTraitNameIn(traw, env, stbl, kw) + "Dyn"
             let aargs = xarT18bRenderAssocVals(anames, bmap, "cpp", kw, env, stbl, tpset)
-            return "std::shared_ptr<" + base + (aargs == nil ? "" : "<" + stringJoin(aargs, ", ") + ">") + ">"
+            return "std::shared_ptr<" + base + ((aargs == nil ? "" : "<" + stringJoin(aargs, ", ") + ">")) + ">"
         } else if lang == "swift" {
             let tname = xarSwLookupPascal(traw, env, stbl, kw)
             let aargs = xarT18bRenderAssocVals(anames, bmap, "swift", kw, env, stbl, tpset)
-            return "any " + tname + (aargs == nil ? "" : "<" + stringJoin(aargs, ", ") + ">")
+            return "any " + tname + ((aargs == nil ? "" : "<" + stringJoin(aargs, ", ") + ">"))
         } else if lang == "kotlin" {
             let tname = xarKtLookupPascal(traw, env, stbl, kw)
             let aargs = xarT18bRenderAssocVals(anames, bmap, "kotlin", kw, env, stbl, tpset)
-            return tname + (aargs == nil ? "" : "<" + stringJoin(aargs, ", ") + ">")
+            return tname + ((aargs == nil ? "" : "<" + stringJoin(aargs, ", ") + ">"))
         } else {
             return formatSexp(ty)
         }
@@ -1532,7 +1533,7 @@ func xarT18bTsDynIface(_ f: Any?, _ env: Any?, _ stbl: Any?) -> String {
         let stblTp = xarStblWithTpset(stbl, tpset)
         let allMs = xarT18bDynAllMethods(tkey, stbl)
         let lines = xarT18bTsDynMethods(allMs, env, stblTp, kw, nil)
-        return "export interface " + tname + "Dyn" + (avars == nil ? "" : "<" + stringJoin(xarMapList(avars, { (v) in v + " = unknown" }), ", ") + ">") + " {\n" + lines + "}\n\n"
+        return "export interface " + tname + "Dyn" + ((avars == nil ? "" : "<" + stringJoin(xarMapList(avars, { (v) in v + " = unknown" }), ", ") + ">")) + " {\n" + lines + "}\n\n"
     }
 }
 
@@ -1596,8 +1597,8 @@ func xarT18bRustDynTrait(_ f: Any?, _ env: Any?, _ stbl: Any?) -> String {
     )
     let body = xarT18bRustDynTraitMethods(xarTraitMethods(f), f, env, stblTp, kw, nil)
     let recs = xarTraitImplRecs(tkey, stbl)
-    let fwd = ((!(xarT15TraitP(f) != nil) && recs != nil && !(xarTraitHasImplInModP(cm, recs) != nil)) ? xarRustTraitForwarders(tkey, env, stbl) : "")
-    return "// " + xarSanitizeComment(xarTraitNote(tname), true) + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + (sups == nil ? "" : ": " + stringJoin(sups, " + ")) + " {\n" + adcls + body + "}\n\n" + fwd
+    let fwd = ((!(xarT15TraitP(f) != nil) && recs != nil && !((xarTraitHasImplInModP(cm, recs)) != nil)) ? xarRustTraitForwarders(tkey, env, stbl) : "")
+    return "// " + xarSanitizeComment(xarTraitNote(tname), true) + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + ((sups == nil ? "" : ": " + stringJoin(sups, " + "))) + " {\n" + adcls + body + "}\n\n" + fwd
 }
 
 /// Bind `Self` and `Self::Assoc` into `stbl` for Rust dyn-trait method rendering.
@@ -1676,7 +1677,7 @@ private func xarT18bRustDynMethodBody(_ tf: Any?, _ dd: Any?, _ p0: String, _ do
     let inner = (`open` < 0 ? "" : xarTrimTrailingBlank(sub(code, `open` + 3, Int64(code.count))))
     let n = Int64(inner.count)
     let inner2 = ((n >= 2 && sub(inner, n - 2, n) == "}\n") ? sub(inner, 0, n - 2) : inner)
-    let bindLine = "        let " + p0 + " = " + (doClone ? "self.clone()" : "self") + ";\n"
+    let bindLine = "        let " + p0 + " = " + ((doClone ? "self.clone()" : "self")) + ";\n"
     return bindLine + xarIndentBlock(inner2, "    ")
 }
 
@@ -1691,7 +1692,7 @@ func xarT18bRustDynImpl(_ f: Any?, _ env: Any?, _ stbl: Any?) -> String {
     let tname = xarTraitPascalIn(traw, env, stbl, kw, "rust")
     let note = xarSanitizeComment("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")", true)
     let recs = xarTraitImplRecs(tkey, stbl)
-    let rsEmitFwd = (!(xarT15TraitP(tf) != nil) && cm == tmod && xarImplIsLastInModP(f, cm, tmod, recs) != nil)
+    let rsEmitFwd = (!(xarT15TraitP(tf) != nil) && cm == tmod && (xarImplIsLastInModP(f, cm, tmod, recs)) != nil)
     let fwd = (rsEmitFwd != nil ? xarRustTraitForwarders(tkey, env, stbl) : "")
     let (tvars, bounds, stblIp) = xarImplTparams(f, stbl, "rust", kw)
     let tystr = xarRenderTypeIn(ty, "rust", kw, env, xarStblRustDyn(stblIp, "rust"))
@@ -1703,7 +1704,7 @@ func xarT18bRustDynImpl(_ f: Any?, _ env: Any?, _ stbl: Any?) -> String {
             }
         )
     )
-    let ds = xarFilter(xarImplMembers(f), { (d) in !(xarImplMemberStubP(f, d) != nil) })
+    let ds = xarFilter(xarImplMembers(f), { (d) in !((xarImplMemberStubP(f, d)) != nil) })
     let stM = (xarImplCons(f) == nil ? stbl : (stbl == nil ? [:] : stbl).merging(["__outer_tparams": xarImplCons(f)]) { _, new in new })
     let items = xarT18bRustDynImplItems(ds, tf, env, stM, kw, nil)
     return "// " + note + "\nimpl" + xarBrTgen(tvars, bounds, env, stbl, kw, "rust", nil) + " " + tname + " for " + tystr + " {\n" + asLines + items + "}\n\n" + fwd
@@ -1757,10 +1758,10 @@ private func xarT18bStblHasDynP(_ stbl: Any?) -> Bool {
     return xarT18bAnyP(
         mapKeys(stbl),
         { (k) in
-            return (stringEqAt(k, 0, "__trait_") != nil &&
-                !(stringEqAt(k, 0, "__trait_of_") != nil) &&
-                !(stringEqAt(k, 0, "__trait_pascal_") != nil) &&
-                !(stringEqAt(k, 0, "__trait_methods_") != nil) &&
+            return ((stringEqAt(k, 0, "__trait_")) != nil &&
+                !((stringEqAt(k, 0, "__trait_of_")) != nil) &&
+                !((stringEqAt(k, 0, "__trait_pascal_")) != nil) &&
+                !((stringEqAt(k, 0, "__trait_methods_")) != nil) &&
                 xarT18bTraitIsDynP(stbl[k]))
         }
     )
@@ -1969,9 +1970,9 @@ private func xarT18bRustDynCallArgs(_ rawArgs: Any?, _ vals: Any?, _ params: Any
         let isStr = (p != nil &&
             ({
                 let (_ps, ht, ty) = xarSplitTypedItem(p)
-                return (ht != nil && symbolp(ty) && xarStrEq2(stringDowncase(String(ty)), "str", "string") != nil)
+                return (ht != nil && symbolp(ty) && (xarStrEq2(stringDowncase(String(ty)), "str", "string")) != nil)
             }()) != nil)
-        let out = ((isStr != nil && (stringp(r) || xarInferArgTy(r, stbl) == "str")) ? (xarStrContainsP(v, ".to_string()") != nil ? v : xarWrapRecv(v) + ".to_string()") : v)
+        let out = ((isStr != nil && (stringp(r) || xarInferArgTy(r, stbl) == "str")) ? ((xarStrContainsP(v, ".to_string()")) != nil ? v : xarWrapRecv(v) + ".to_string()") : v)
         return xarT18bRustDynCallArgs(
             (pairp(rawArgs) ? rawArgs.1 : nil),
             vals.1,
@@ -2069,7 +2070,7 @@ func xarT18bGoT15DynIface(_ f: Any?, _ env: Any?, _ stbl: Any?) -> String {
         let stblTp = xarStblWithTpset(stbl, tpset)
         let allMs = xarMapList(xarT18bDynAllMethods(tkey, stbl), cdr)
         let body = xarT18bGoDynIfaceMethods(allMs, env, stblTp, kw, tpset, nil)
-        return "type " + tname + "Dyn" + (avars == nil ? "" : "[" + stringJoin(xarMapList(avars, { (v) in v + " any" }), ", ") + "]") + " interface {\n" + body + "}\n\n"
+        return "type " + tname + "Dyn" + ((avars == nil ? "" : "[" + stringJoin(xarMapList(avars, { (v) in v + " any" }), ", ") + "]")) + " interface {\n" + body + "}\n\n"
     }
 }
 
@@ -2086,7 +2087,7 @@ private func xarT18bGoDynIfaceMethods(_ ms: Any?, _ env: Any?, _ stbl: Any?, _ k
             stbl,
             kw,
             tpset,
-            ("\t" + xarGoSanitizeIdent(mraw, kw) + "(" + xarGoSigParams(restPs, env, stbl, kw, tpset, nil) + ") " + (hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any") + "\n", acc)
+            ("\t" + xarGoSanitizeIdent(mraw, kw) + "(" + xarGoSigParams(restPs, env, stbl, kw, tpset, nil) + ") " + ((hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any")) + "\n", acc)
         )
     }
 }
@@ -2140,7 +2141,7 @@ private func xarT18bGoDirectMethods(_ ds: Any?, _ tystr: String, _ base: String,
             env,
             stbl,
             kw,
-            ("func (x " + tystr + ") " + xarGoSanitizeIdent(mlow, kw) + "(" + xarGoSigParams(restPs, env, stbl, kw, nil, nil) + ") " + (hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any") + " {\n" + "\treturn " + fn + "(" + allArgs + ")\n}\n\n", acc)
+            ("func (x " + tystr + ") " + xarGoSanitizeIdent(mlow, kw) + "(" + xarGoSigParams(restPs, env, stbl, kw, nil, nil) + ") " + ((hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any")) + " {\n" + "\treturn " + fn + "(" + allArgs + ")\n}\n\n", acc)
         )
     }
 }
@@ -2169,7 +2170,7 @@ private func xarT18bGoWrapMethods(_ oms: Any?, _ wn: String, _ ty: Any?, _ bmap:
             env,
             stbl,
             kw,
-            ("func (w " + wn + ") " + xarGoSanitizeIdent(mraw, kw) + "(" + xarGoSigParams(restPs, env, stbl, kw, nil, nil) + ") " + (hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any") + " {\n" + "\treturn " + call + "\n}\n\n", acc)
+            ("func (w " + wn + ") " + xarGoSanitizeIdent(mraw, kw) + "(" + xarGoSigParams(restPs, env, stbl, kw, nil, nil) + ") " + ((hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any")) + " {\n" + "\treturn " + call + "\n}\n\n", acc)
         )
     }
 }
@@ -2206,7 +2207,7 @@ func xarT18bGoDynCall(_ args: Any?, _ env: Any?, _ stbl: Any?) -> String {
     let recvAst = cadr(args)
     let isIdx = (pairp(recvAst) &&
         symbolp(recvAst.0) &&
-        xarStrEq2(stringDowncase(String(recvAst.0)), "vec-ref", "at") != nil &&
+        (xarStrEq2(stringDowncase(String(recvAst.0)), "vec-ref", "at")) != nil &&
         pairp(recvAst.1) &&
         pairp(cddr(recvAst)))
     let iface = xarT18bRenderDynType(["dyn", spec], "go", kw, env, stbl, nil)
@@ -2229,7 +2230,7 @@ func xarT18bGoDynListElem(_ args: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         return nil
     } else {
         let t0 = xarT18bPackRetTy(args.0)
-        if (t0 != nil && xarAllP(args.1, { (a) in xarT18bPackRetTy(a) == t0 }) != nil) {
+        if (t0 != nil && (xarAllP(args.1, { (a) in xarT18bPackRetTy(a) == t0 })) != nil) {
             return xarT18bRenderDynType(t0, "go", xarEnvKw(env), env, stbl, nil)
         } else {
             return nil
@@ -2358,7 +2359,7 @@ private func xarT18bGoPstructMethodsLoop(_ ds: Any?, _ tkey: String, _ base: Str
             env,
             stbl,
             kw,
-            ("func (x " + recvTy + ") " + dm + "(" + xarGoSigParams(restPs, env, stbl, kw, nil, nil) + ") " + (hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any") + " {\n" + "\treturn " + fn + "(" + allArgs + ")\n}\n\n", acc)
+            ("func (x " + recvTy + ") " + dm + "(" + xarGoSigParams(restPs, env, stbl, kw, nil, nil) + ") " + ((hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any")) + " {\n" + "\treturn " + fn + "(" + allArgs + ")\n}\n\n", acc)
         )
     }
 }
@@ -2463,7 +2464,7 @@ private func xarT18bErlDynClauses(_ dname: String, _ tkey: String, _ owner: Stri
         let callFn = (isT15 ? xarT15ErlImplFnRaw(mlow, xarT15ImplTypes(f), kw, stbl) : xarErlFlatFnName(xarImplBaseRawIn(owner, imod, ty) + "-" + mlow, imod, kw, stbl))
         let aList = (pvars == nil ? "Recv" : "Recv, " + stringJoin(pvars, ", "))
         let hArgs = (pvars == nil ? "{dyn, " + tag + ", Recv}" : "{dyn, " + tag + ", Recv}, " + stringJoin(pvars, ", "))
-        let cl = dname + "(" + hArgs + ") ->\n    " + callFn + "(" + aList + ")" + (last != nil ? ".\n\n" : ";\n")
+        let cl = dname + "(" + hArgs + ") ->\n    " + callFn + "(" + aList + ")" + ((last != nil ? ".\n\n" : ";\n"))
         return xarT18bErlDynClauses(dname, tkey, owner, mlow, isT15, recs.1, pvars, kw, stbl, (cl, acc))
     }
 }
@@ -2680,7 +2681,7 @@ func xarT18bCppDynListElem(_ args: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         return nil
     } else {
         let t0 = xarT18bPackRetTy(args.0)
-        if (t0 != nil && xarAllP(args.1, { (a) in xarT18bPackRetTy(a) == t0 }) != nil) {
+        if (t0 != nil && (xarAllP(args.1, { (a) in xarT18bPackRetTy(a) == t0 })) != nil) {
             return xarT18bRenderDynType(t0, "cpp", xarEnvKw(env), env, stbl, nil)
         } else {
             return nil
@@ -2701,7 +2702,7 @@ func xarT18bSwDynTrait(_ f: Any?, _ lvl: Int64, _ env: Any?, _ stbl: Any?) -> St
     let stblTp = xarStblWithTpset(stbl, tpset)
     let atLines = bytesConcat(xarMapList(avars, { (v) in xarSwIndent(lvl + 1) + "associatedtype " + v + "\n" }))
     let msCode = xarT18bSwDynMethods(xarTraitMethods(f), lvl + 1, env, stblTp, kw, tpset, nil)
-    return xarT18bTraitEffComment(f, pad + "// ") + pad + "protocol " + tname + (avars == nil ? "" : "<" + stringJoin(avars, ", ") + ">") + (sups == nil ? "" : ": " + stringJoin(sups, ", ")) + " {\n" + atLines + msCode + pad + "}\n\n"
+    return xarT18bTraitEffComment(f, pad + "// ") + pad + "protocol " + tname + ((avars == nil ? "" : "<" + stringJoin(avars, ", ") + ">")) + ((sups == nil ? "" : ": " + stringJoin(sups, ", "))) + " {\n" + atLines + msCode + pad + "}\n\n"
 }
 
 /// Render receiver-less Swift protocol method signatures for a dyn-used trait.
@@ -2756,7 +2757,7 @@ func xarT18bKtDynTrait(_ f: Any?, _ lvl: Int64, _ env: Any?, _ stbl: Any?) -> St
     let tpset = xarT18bAssocTpset(anames, avars, [:])
     let stblTp = xarStblWithTpset(stbl, tpset)
     let msCode = xarT18bKtDynMethods(xarTraitMethods(f), lvl + 1, env, stblTp, kw, tpset, nil)
-    return xarT18bTraitEffComment(f, pad + "// ") + pad + "interface " + tname + (avars == nil ? "" : "<" + stringJoin(avars, ", ") + ">") + (sups == nil ? "" : " : " + stringJoin(sups, ", ")) + " {\n" + msCode + pad + "}\n\n"
+    return xarT18bTraitEffComment(f, pad + "// ") + pad + "interface " + tname + ((avars == nil ? "" : "<" + stringJoin(avars, ", ") + ">")) + ((sups == nil ? "" : " : " + stringJoin(sups, ", "))) + " {\n" + msCode + pad + "}\n\n"
 }
 
 /// Render receiver-less Kotlin interface method signatures for a dyn-used trait.

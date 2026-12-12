@@ -104,7 +104,7 @@ func xanVcProveValEq(_ st: Any?, _ id1: Any?, _ k1: Any?, _ id2: Any?, _ k2: Any
             d2[1] == tag &&
             xanProperListLen(d1[2]) == xanProperListLen(d2[2])) {
             return xanVcProveValEqList(st, d1[2], sk1.1, d2[2], sk2.1, gEq, smap, dmap, nm, lamDepth)
-        } else if xanKindDecidableEqP(sk1, smap, dmap, [:]) != nil {
+        } else if (xanKindDecidableEqP(sk1, smap, dmap, [:])) != nil {
             return xanVcProveTneDead(st, id1, id2, nm)
         } else {
             return (nil, "Equivalence failed in " + String(nm) + ": unmodeled float/opaque equivalence")
@@ -170,7 +170,7 @@ func xanVcProveValEq(_ st: Any?, _ id1: Any?, _ k1: Any?, _ id2: Any?, _ k2: Any
                 )
             }
         }
-    } else if xanKindDecidableEqP(sk1, smap, dmap, [:]) != nil {
+    } else if (xanKindDecidableEqP(sk1, smap, dmap, [:])) != nil {
         return xanVcProveTneDead(st, id1, id2, nm)
     } else {
         return (nil, "Equivalence failed in " + String(nm) + ": unmodeled float/opaque equivalence")
@@ -186,9 +186,9 @@ func xanVcCheckEquivBrs2(_ id1: Any?, _ k1: Any?, _ brs2: Any?, _ gEq: Any?, _ r
         let id2 = b2[0]
         let k2 = b2[1]
         let st2 = b2[2]
-        if !(xanKindGuardCompatP(k2, retK, nil) != nil &&
-            (xanKindCompatP(xanStripUtd(k1), xanStripUtd(k2)) != nil ||
-                xanKindCompatP(xanStripUtd(k2), xanStripUtd(k1)) != nil)) {
+        if !((xanKindGuardCompatP(k2, retK, nil)) != nil &&
+            ((xanKindCompatP(xanStripUtd(k1), xanStripUtd(k2))) != nil ||
+                (xanKindCompatP(xanStripUtd(k2), xanStripUtd(k1))) != nil)) {
             return (nil, "Equivalence failed in " + String(nm) + ": optimized branch type mismatch")
         } else {
             return xanLetOk(
@@ -372,7 +372,7 @@ func xanVcProveDefunEquiv(_ d1: Any?, _ d2: Any?, _ sig: Any?, _ smap: Any?, _ d
         body1.1 == nil &&
         pairp(body2) &&
         body2.1 == nil &&
-        xanKCheckPolyLaw(pnames, xanStripFxPoly(body1.0), xanStripFxPoly(body2.0)) != nil)
+        (xanKCheckPolyLaw(pnames, xanStripFxPoly(body1.0), xanStripFxPoly(body2.0))) != nil)
     let st0 = xanStInit()
     let pv = xanVcAllocParams(pnames, pkinds, 0, st0, [:], nil, nil, true)
     let st1 = pv[0]
@@ -521,7 +521,7 @@ func xanVerifyOptEquivDefuns(_ ds1: Any?, _ ds2: Any?, _ p1: Any?, _ p2: Any?, _
         let d1 = ds1.0
         let d2 = ds2.0
         let nm = d1[0]
-        if !(xanDefunSigEqualP(d1, d2) != nil) {
+        if !((xanDefunSigEqualP(d1, d2)) != nil) {
             return xanErrCat("Equivalence failed: signature or contract changed for ", String(nm))
         } else if d1[9] == d2[9] {
             return xanVerifyOptEquivDefuns(ds1.1, ds2.1, p1, p2, rwCnt, vcAcc, certAcc)
@@ -644,7 +644,7 @@ private func xanStEquivSuiteFail(_ good: [Any], _ bad: [Any], _ tag: String, _ b
         }
     } else if bad == nil {
         return nil
-    } else if (xanVerifyOptEquiv(bad.0.0, bad.0.1)).0 != nil {
+    } else if ((xanVerifyOptEquiv(bad.0.0, bad.0.1)).0) != nil {
         return badMsg
     } else {
         return xanStEquivSuiteFail(nil, bad.1, tag, badMsg, n)
@@ -671,7 +671,7 @@ private func xanStRejCount(_ badR: Any?, _ srcs: XanStrlist) -> String {
 /// Print a [PASS]/[FAIL] self-test result line and return its boolean outcome.
 // !caps: !io
 func xanStReport(_ name: Any?, _ pass: Any?, _ detail: Any?) -> Any? {
-    print((pass != nil ? "[PASS] " : "[FAIL] ") + name + " -- " + detail)
+    print(((pass != nil ? "[PASS] " : "[FAIL] ")) + name + " -- " + detail)
     return pass
 }
 
@@ -698,10 +698,10 @@ private func xanStDirectCg() -> Bool {
     let hyps = [h1, xanLinConst(0), h2]
     let cert = xanSQuickCg(hyps)
     return (cert != nil &&
-        xanKCheckRefutation(hyps, nil, nil, [:], cert, 0) != nil &&
+        (xanKCheckRefutation(hyps, nil, nil, [:], cert, 0)) != nil &&
         (xanSQuickCg([h1, zeroSum])) == nil &&
-        !(xanKCheckRefutation([h1, xanLinConst(0), zeroSum], nil, nil, [:], cert, 0) != nil) &&
-        xanKCheckRefutation([xanLinConst(big)], nil, nil, [:], xanSQuickCg([xanLinConst(big)]), 0) != nil)
+        !((xanKCheckRefutation([h1, xanLinConst(0), zeroSum], nil, nil, [:], cert, 0)) != nil) &&
+        (xanKCheckRefutation([xanLinConst(big)], nil, nil, [:], xanSQuickCg([xanLinConst(big)]), 0)) != nil)
 }
 
 /// Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
@@ -851,9 +851,9 @@ private func xanStSolverKeys() -> Bool {
         xanSCsHash(xanLinNegCoeffs(mixed, nil), mx, 0) == (0 - hm) &&
         xanSCsHash(mixed, xanSMakeMixes(0), 0) == hm &&
         !(xanSCsHash(same, mx, 0) == hm) &&
-        xanSCsNegP(mixed, xanLinNegCoeffs(mixed, nil)) != nil &&
-        !(xanSCsNegP(mixed, same) != nil) &&
-        !(xanSCsEqP(mixed, [(0, -1)]) != nil) &&
+        (xanSCsNegP(mixed, xanLinNegCoeffs(mixed, nil))) != nil &&
+        !((xanSCsNegP(mixed, same)) != nil) &&
+        !((xanSCsEqP(mixed, [(0, -1)])) != nil) &&
         xanSTableSize(4, 8) == 8 &&
         xanSTableSize(5, 8) == 16 &&
         xanSDedupActive(nil, mx) == (nil, nil) &&
@@ -880,7 +880,7 @@ private func xanStSolverKeys() -> Bool {
         n1[2] == 1 &&
         n1[4] == [row] &&
         first.0 == 1 &&
-        xanKCheckRefutation(hyps, nil, nil, [:], ["cg", nil, first.0], 0) != nil &&
+        (xanKCheckRefutation(hyps, nil, nil, [:], ["cg", nil, first.0], 0)) != nil &&
         xanStDirectCg())
 }
 
@@ -977,7 +977,7 @@ func xanStKernelForgeries() -> Any? {
         ["*", "y", ["+", "x", ["*", "x", "x"]]],
         ["*", ["+", "x", ["*", "x", "x"]], "y"]
     )
-    let allRej = (xanListAllP({ (r) in r == nil }, forged) != nil &&
+    let allRej = ((xanListAllP({ (r) in r == nil }, forged)) != nil &&
         validCg != nil &&
         validD3 != nil &&
         xanStSolverKeys())
@@ -1047,13 +1047,13 @@ func xanStCallGraph() -> Any? {
     let ok = (diamond.0 != nil &&
         diamond.1 == [4, 4, 0, 45, 32] &&
         !(mutual.0 != nil) &&
-        xanStrContainsP(mutual.1, "in entry: mutually recursive typed function") != nil &&
+        (xanStrContainsP(mutual.1, "in entry: mutually recursive typed function")) != nil &&
         !(`self`.0 != nil) &&
-        xanStrContainsP(`self`.1, "inside requires/ensures/decreases") != nil &&
+        (xanStrContainsP(`self`.1, "inside requires/ensures/decreases")) != nil &&
         !(untyped.0 != nil) &&
-        xanStrContainsP(untyped.1, "in first: recursive untyped pure function") != nil &&
+        (xanStrContainsP(untyped.1, "in first: recursive untyped pure function")) != nil &&
         !(direct.0 != nil) &&
-        xanStrContainsP(direct.1, "in direct: recursive untyped pure function") != nil)
+        (xanStrContainsP(direct.1, "in direct: recursive untyped pure function")) != nil)
     return xanStReport(
         "call-graph-recursion",
         ok,
@@ -1411,9 +1411,9 @@ func xanStReader() -> Any? {
         "|a\\"
     ]
     let agree = xanStAllAgree(snips, 0)
-    let f64Rej = (!((xanParseLisp("(def f () 1.5)")).0 != nil) &&
-        !((xanParseLisp("(def f () '(2e3))")).0 != nil) &&
-        (xanParseLisp("(def f () '|1.5|)")).0 != nil)
+    let f64Rej = (!(((xanParseLisp("(def f () 1.5)")).0) != nil) &&
+        !(((xanParseLisp("(def f () '(2e3))")).0) != nil) &&
+        ((xanParseLisp("(def f () '|1.5|)")).0) != nil)
     let barOk = xanStAllRejectedNot(
         [
             "(def |my fn| ((x i64)) -> i64 (ensures (>= result x)) (+ x 0))",
@@ -1437,7 +1437,7 @@ func xanStReader() -> Any? {
     return xanStReport(
         "reader-agrees-with-parse-lisp",
         ok,
-        (ok != nil ? "private reader removed: |...| tokens, bare-dot pairs, #(. 1), errors agree with parse-lisp; f64 literals fail closed" : "snippets=" + (agree.0 != nil ? "ok" : agree.1) + " f64=" + (f64Rej != nil ? "ok" : "BAD") + " bar-ok=" + (barOk.0 != nil ? "ok" : barOk.1) + " bar-bad=" + (barBad.0 != nil ? "ok" : barBad.1))
+        (ok != nil ? "private reader removed: |...| tokens, bare-dot pairs, #(. 1), errors agree with parse-lisp; f64 literals fail closed" : "snippets=" + ((agree.0 != nil ? "ok" : agree.1)) + " f64=" + ((f64Rej != nil ? "ok" : "BAD")) + " bar-ok=" + ((barOk.0 != nil ? "ok" : barOk.1)) + " bar-bad=" + ((barBad.0 != nil ? "ok" : barBad.1)))
     )
 }
 

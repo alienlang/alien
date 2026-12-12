@@ -658,7 +658,7 @@ pub fn xa_be_a64_jtbl_prep_arms(src_bid: Val, arms: Val, kmap: Val, tramps: Val,
             let dst_lbl = xa_be_a64_block_label(al_at(ctx, 6), dst_bid);
             let movs = xa_be_a64_bref_edge_movs(bref, air_fn, ctx);
             let has_ec = al_or(xa_be_a64_edge_has_const_p(xa_air_v_op_arg2(bref)), || pairp(movs));
-            let direct_lbl = if ((!al_truthy(&(has_ec))) && (ctx.len() > 11) && (!(al_at(ctx, 11)).is_none())) {
+            let direct_lbl = if ((!al_truthy(&(has_ec))) && (ctx.len() > 11) && (!((al_at(ctx, 11)).is_none()))) {
                 (al_at(ctx, 11)).get(dst_bid)
             } else {
                 None
@@ -725,7 +725,7 @@ pub fn xa_be_a64_emit_switch_jtbl(src_bid: Val, info: Val, next_bid: Val, air_fn
     let def_local_lbl = xa_be_a64_block_label(al_at(ctx, 6), def_bid);
     let def_movs = xa_be_a64_bref_edge_movs(def_bref, air_fn, ctx);
     let def_has_ec = al_or(xa_be_a64_edge_has_const_p(xa_air_v_op_arg2(def_bref)), || pairp(def_movs));
-    let direct_def_lbl = if ((!al_truthy(&(def_has_ec))) && (ctx.len() > 11) && (!(al_at(ctx, 11)).is_none())) {
+    let direct_def_lbl = if ((!al_truthy(&(def_has_ec))) && (ctx.len() > 11) && (!((al_at(ctx, 11)).is_none()))) {
         (al_at(ctx, 11)).get(def_bid)
     } else {
         None
@@ -3021,7 +3021,7 @@ fn xa_be_a64_lower_blk_insts_fuse(insts: Val, i: Val, n: Val, bstart: Val, air_f
                     (op0 == "l.load.acq") ||
                     (op0 == "l.load.sc") ||
                     (op0 == "l.loadx")) &&
-                (!(xa_be_a64_fusible_load_ext_kind(ins, ins1, use_cnt_m)).is_none())) {
+                (!((xa_be_a64_fusible_load_ext_kind(ins, ins1, use_cnt_m)).is_none()))) {
                 let zext_p = (op1 == "l.zext");
                 let zd0 = head(xa_air_inst_dsts(ins1));
                 let zd0_xloc = xa_be_a64_vreg_loc(xa_air_v_dst_name(zd0), loc_map, vmap, fr);
@@ -3311,7 +3311,7 @@ pub fn xa_be_a64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
 /// dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
 /// `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
 pub fn xa_be_a64_ev_mark(ctx: Val, k: Val, st: Val) -> Val {
-    if ((ctx.len() > 15) && (!(al_at(ctx, 15)).is_none())) {
+    if ((ctx.len() > 15) && (!((al_at(ctx, 15)).is_none()))) {
         let m = vec![sym("air-mark"), k];
         cons(cons(m, head(st)), cons(cons(m, head(tail(st))), tail(tail(st))))
     } else {
@@ -3738,13 +3738,13 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
             errs
         }
     } else if __xar_case_k == sym("bcond") {
-        if (al_truthy(&(xa_be_a64_chk_cc_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+        if (al_truthy(&(xa_be_a64_chk_cc_p(nth(1, ins)))) && (!((nth(2, ins)).is_none()))) {
             errs
         } else {
             cons(concat("invalid bcond operand at #", idx.to_string()), errs)
         }
     } else if __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
-        if (al_truthy(&(xa_be_a64_chk_gpr30_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+        if (al_truthy(&(xa_be_a64_chk_gpr30_p(nth(1, ins)))) && (!((nth(2, ins)).is_none()))) {
             errs
         } else {
             cons(concat("invalid cbz/cbnz operand at #", idx.to_string()), errs)
@@ -3754,20 +3754,20 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
             al_truthy(&(xa_be_a64_chk_fx_p(nth(2, ins)))) &&
             (nth(2, ins) >= 0) &&
             (nth(2, ins) <= 63) &&
-            (!(nth(3, ins)).is_none())) {
+            (!((nth(3, ins)).is_none()))) {
             errs
         } else {
             cons(concat("invalid tbz/tbnz operand at #", idx.to_string()), errs)
         }
     } else if __xar_case_k == sym("adr-lbl") {
-        if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+        if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) && (!((nth(2, ins)).is_none()))) {
             errs
         } else {
             cons(concat("invalid adr-lbl operand at #", idx.to_string()), errs)
         }
     } else if __xar_case_k == sym("adr-lbl-add") {
         if (al_truthy(&(xa_be_a64_chk_gpr30_p(nth(1, ins)))) &&
-            (!(nth(2, ins)).is_none()) &&
+            (!((nth(2, ins)).is_none())) &&
             al_truthy(&(xa_be_a64_chk_fx_p(nth(3, ins)))) &&
             (nth(3, ins) >= 0) &&
             (nth(3, ins) <= 7)) {
@@ -3776,7 +3776,7 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
             cons(concat("invalid adr-lbl-add operand at #", idx.to_string()), errs)
         }
     } else if __xar_case_k == sym("adr-ldr-x") {
-        if (al_truthy(&(xa_be_a64_chk_gpr30_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+        if (al_truthy(&(xa_be_a64_chk_gpr30_p(nth(1, ins)))) && (!((nth(2, ins)).is_none()))) {
             errs
         } else {
             cons(concat("invalid adr-ldr-x operand at #", idx.to_string()), errs)
@@ -3785,7 +3785,7 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
         if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_a64_chk_gpr30_p(nth(2, ins)))) &&
             (!(nth(1, ins) == nth(2, ins))) &&
-            (!(nth(3, ins)).is_none())) {
+            (!((nth(3, ins)).is_none()))) {
             errs
         } else {
             cons(concat("invalid adr-str-x operand at #", idx.to_string()), errs)

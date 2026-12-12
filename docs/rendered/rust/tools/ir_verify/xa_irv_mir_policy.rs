@@ -115,7 +115,7 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 pub fn xav_rt_strict_unpriv_p(rt_tbls: Val) -> bool {
-    (!(xav_rt_tbl(rt_tbls, 6, None)).is_none())
+    (!((xav_rt_tbl(rt_tbls, 6, None)).is_none()))
 }
 
 /// Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
@@ -2969,6 +2969,7 @@ fn xav_amir_clob_dead_mask(ins: Vec<Val>, prev_ins: Val, c0: i64, spill: bool, r
         (op == 70) ||
         (op == 80) ||
         (op == 93) ||
+        (op == 260) ||
         al_truthy(&(xav_amir_setcc_zext_p(ins, prev_ins))) ||
         (((op == 24) || (op == 27) || (op == 163)) && (xav_i1(ins) == xav_i2(ins)))) {
         (c0 & notw)
@@ -3540,16 +3541,16 @@ fn xav_amir_cfi_sib_forged_p(st: XaiAmirSt, base: i64, idx: i64) -> bool {
     let fpm = al_at(st, 10);
     let rsp = al_at(st, 0);
     let framed = xav_flag_pm(al_at(st, 2), 1);
-    if (!(xav_fp_base_ea(base, rsp, framed, fpm)).is_none()) {
+    if (!((xav_fp_base_ea(base, rsp, framed, fpm)).is_none())) {
         true
     } else {
-        if (!(xav_fp_base_ea(idx, rsp, framed, fpm)).is_none()) {
+        if (!((xav_fp_base_ea(idx, rsp, framed, fpm)).is_none())) {
             true
         } else {
-            if (!(xav_fpm_tc_prov(fpm, base)).is_none()) {
+            if (!((xav_fpm_tc_prov(fpm, base)).is_none())) {
                 true
             } else {
-                if (!(xav_fpm_tc_prov(fpm, idx)).is_none()) {
+                if (!((xav_fpm_tc_prov(fpm, idx)).is_none())) {
                     true
                 } else {
                     xav_cfi_has_p(al_at(st, 14), 16, base)
@@ -4448,7 +4449,10 @@ fn xav_amir_cfi_slot_elig_p(st: XaiAmirSt, base: i64, disp: Val) -> bool {
                                 ((ea & 7) == 0) &&
                                 (
                                     (al_wrap((ea + 8)) <= -16) &&
-                                    (((xav_cfm_get(al_at(st, 16), ea) & 5) == 0) && (tag.is_none() || al_eq(tag, sym("nfx"))))
+                                    (
+                                        ((xav_cfm_get(al_at(st, 16), ea) & 5) == 0) &&
+                                        (tag.is_none() || (al_eq(tag, sym("nfx")) || al_eq(tag, sym("nfx-nil"))))
+                                    )
                                 )
                             )
                         }

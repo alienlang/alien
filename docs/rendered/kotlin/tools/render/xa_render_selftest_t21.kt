@@ -25,7 +25,7 @@ private fun xarT21bGoLiveSrc(): String {
 
 // Check Python, TypeScript, Rust, and C++20 rendered text for every Section 3.5 borrow spelling.
 private fun xarT21bChkPrimary(py: String, ts: String, rs: String, cpp: String): Boolean {
-    return (xarHasAll(
+    return ((xarHasAll(
             py,
             "from collections.abc import Mapping, Sequence",
             "v: Sequence[int]",
@@ -38,8 +38,8 @@ private fun xarT21bChkPrimary(py: String, ts: String, rs: String, cpp: String): 
             "f32v: Sequence[float]",
             "s: Strbuf",
             "b: Buf"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             ts,
             "v: readonly bigint[]",
             "pts: readonly Pt[]",
@@ -52,8 +52,8 @@ private fun xarT21bChkPrimary(py: String, ts: String, rs: String, cpp: String): 
             "s: Readonly<Strbuf>",
             "Readonly<AlRecord<{ \":k\": bigint }>>",
             "b: Readonly<Buf>"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             rs,
             "v: &[i64]",
             "pts: &[Pt]",
@@ -70,8 +70,8 @@ private fun xarT21bChkPrimary(py: String, ts: String, rs: String, cpp: String): 
             "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64)",
             "sum_i64(p, 0)",
             "sum_i64(&p, 1)"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cpp,
             "const std::vector<int64_t>& v",
             "const std::vector<Pt>& pts",
@@ -84,12 +84,12 @@ private fun xarT21bChkPrimary(py: String, ts: String, rs: String, cpp: String): 
             "const Strbuf& s",
             "const AlMap& /* record {",
             "const Buf& b"
-        ) != null)
+        )) != null)
 }
 
 // Check Go, Swift, Kotlin, Erlang, and compact rendered text for every Section 3.5 borrow spelling.
 private fun xarT21bChkSecondary(goS: String, sw: String, kt: String, erl: String, cpt: String): Boolean {
-    return (xarHasAll(
+    return ((xarHasAll(
             goS,
             "// &borrow:",
             "v []int64",
@@ -103,8 +103,8 @@ private fun xarT21bChkSecondary(goS: String, sw: String, kt: String, erl: String
             "s Strbuf",
             "r map[any]any /* record {",
             "b Buf"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             sw,
             "_ v: [Int64]",
             "_ pts: [Pt]",
@@ -116,8 +116,8 @@ private fun xarT21bChkSecondary(goS: String, sw: String, kt: String, erl: String
             "_ f32v: [Float]",
             "_ s: Strbuf",
             "_ b: Buf"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             kt,
             "v: List<Long>",
             "pts: List<Pt>",
@@ -129,8 +129,8 @@ private fun xarT21bChkSecondary(goS: String, sw: String, kt: String, erl: String
             "f32v: FloatArray",
             "s: Strbuf",
             "b: Buf"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             erl,
             "% &borrow:",
             "list(integer())",
@@ -139,8 +139,8 @@ private fun xarT21bChkSecondary(goS: String, sw: String, kt: String, erl: String
             "list(float())",
             "strbuf()",
             "buf()"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cpt,
             "(&vec i64)",
             "(&vec Pt)",
@@ -153,7 +153,7 @@ private fun xarT21bChkSecondary(goS: String, sw: String, kt: String, erl: String
             "&strbuf",
             "(&record (:k i64))",
             "&Buf"
-        ) != null &&
+        )) != null &&
         xarParseLisp(cpt).first != null)
 }
 
@@ -198,7 +198,7 @@ private fun xarT21bCppNestedSrc(): String {
 private fun xarT21bChkCppNested(td: Any?): Boolean {
     val src = xarT21bCppNestedSrc()
     val cpp = xarStMRs(src, xarParseLisp(src).second, "cpp", null)
-    val shapeOk = (xarHasAll(
+    val shapeOk = ((xarHasAll(
             cpp,
             "const std::vector<AlMap /* record {:k: int64_t} */>& rs",
             "const AlMap& /* record {:k: int64_t} */ r",
@@ -207,10 +207,10 @@ private fun xarT21bChkCppNested(td: Any?): Boolean {
             "const std::unordered_map<AlMap /* record {:k: int64_t} */, int64_t>& m",
             "const std::vector<std::function<int64_t(AlMap /* record {:k: int64_t} */)>>& fs",
             "const std::vector<int64_t>& /* len=3 */ v"
-        ) != null &&
-        !(xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */>") != null) &&
-        !(xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */)") != null) &&
-        !(xarStrContainsP(cpp, "int64_t>& /* len=3 */>") != null))
+        )) != null &&
+        !((xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */>")) != null) &&
+        !((xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */)")) != null) &&
+        !((xarStrContainsP(cpp, "int64_t>& /* len=3 */>")) != null))
     if (!(shapeOk != null)) {
         println("  t21b-borrows cpp nested: a borrow `&` landed inside a template argument")
     }
@@ -228,7 +228,7 @@ private fun xarT21bChkSymCmt(td: Any?): Boolean {
     val cpp = xarStMRs(src, forms, "cpp", null)
     val js = xarStMRs(src, forms, "js", null)
     val ts = xarStMRs(src, forms, "ts", null)
-    val txtOk = (xarHasAll(
+    val txtOk = ((xarHasAll(
             rs,
             "Symbol /* 'a* /b */",
             "Symbol /* 'c/ *d */",
@@ -237,17 +237,17 @@ private fun xarT21bChkSymCmt(td: Any?): Boolean {
             "Symbol /* '/ ** / * / */",
             "Symbol /* '/ * / */",
             "Symbol /* '* / * */"
-        ) != null &&
-        xarHasAll(goS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */") != null &&
-        xarHasAll(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */") != null &&
-        xarHasAll(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //") != null &&
-        xarHasAll(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //") != null &&
-        !(xarStrContainsP(rs, "'a*/b") != null) &&
-        !(xarStrContainsP(rs, "'c/*d") != null) &&
-        !(xarStrContainsP(rs, "opt/ */bin") != null) &&
-        !(xarStrContainsP(js, "opt/ */bin") != null) &&
-        !(xarStrContainsP(js, "a/ */") != null) &&
-        !(xarStrContainsP(ts, "opt/ */bin") != null))
+        )) != null &&
+        (xarHasAll(goS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */")) != null &&
+        (xarHasAll(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */")) != null &&
+        (xarHasAll(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //")) != null &&
+        (xarHasAll(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //")) != null &&
+        !((xarStrContainsP(rs, "'a*/b")) != null) &&
+        !((xarStrContainsP(rs, "'c/*d")) != null) &&
+        !((xarStrContainsP(rs, "opt/ */bin")) != null) &&
+        !((xarStrContainsP(js, "opt/ */bin")) != null) &&
+        !((xarStrContainsP(js, "a/ */")) != null) &&
+        !((xarStrContainsP(ts, "opt/ */bin")) != null))
     val fJs = xarPathJoin(td, "t21b_symcmt.js")
     val _wj = writeFile(fJs, js)
     val jsOk = run {
@@ -291,16 +291,16 @@ private fun xarT21bChkRecCmt(td: Any?): Boolean {
         xarCppSanitizeComment(":/**/*/", true) == ":/ ** / * /" &&
         xarCppSanitizeComment(":*/*", true) == ":* / *")
     val txtOk = (unitOk != null &&
-        xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64") != null &&
-        xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64") != null &&
-        xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t") != null &&
-        xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64") != null &&
-        xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long") != null &&
-        !(xarStrContainsP(rs, ":p/ */q") != null) &&
-        !(xarStrContainsP(goS, ":p/ */q") != null) &&
-        !(xarStrContainsP(cpp, ":p/ */q") != null) &&
-        !(xarStrContainsP(sw, ":p/ */q") != null) &&
-        !(xarStrContainsP(kt, ":p/ */q") != null))
+        (xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64")) != null &&
+        (xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64")) != null &&
+        (xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t")) != null &&
+        (xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64")) != null &&
+        (xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long")) != null &&
+        !((xarStrContainsP(rs, ":p/ */q")) != null) &&
+        !((xarStrContainsP(goS, ":p/ */q")) != null) &&
+        !((xarStrContainsP(cpp, ":p/ */q")) != null) &&
+        !((xarStrContainsP(sw, ":p/ */q")) != null) &&
+        !((xarStrContainsP(kt, ":p/ */q")) != null))
     val fGo = xarPathJoin(td, "t21b_reccmt.go")
     val _wg = writeFile(fGo, goS)
     val gfOk = run {
@@ -374,15 +374,15 @@ private fun xarT21bCheckToolchains(td: Any?, py: String, js: String, ts: String,
     val rsOk = xarT18StRunRust(td, "t21b_bor", "", rs, rsTail, "48")
     val rsxSrc = xarT21bRustExtraSrc()
     val rsxOut = xarStMRs(rsxSrc, xarParseLisp(rsxSrc).second, "rust", null)
-    val rsxOk = (xarHasAll(rsxOut, "sum_slice(&p_2, -1)", "al_vec_ref(p, -1)") != null &&
-        xarT18StRunRust(
+    val rsxOk = ((xarHasAll(rsxOut, "sum_slice(&p_2, -1)", "al_vec_ref(p, -1)")) != null &&
+        (xarT18StRunRust(
             td,
             "t21b_bor_extra",
             "",
             rsxOut,
             "fn main() { println!(\"{}\", run_rs_bor()); }\n",
             "67"
-        ) != null)
+        )) != null)
     val cppOk = xarT21bRunCpp(td, cpp, "48")
     val fGo = xarPathJoin(td, "t21b_bor.go")
     val _wg = writeFile(fGo, goS)
@@ -394,13 +394,13 @@ private fun xarT21bCheckToolchains(td: Any?, py: String, js: String, ts: String,
     val goxSrc = xarT21bGoLiveSrc()
     val goxOut = xarStMRs(goxSrc, xarParseLisp(goxSrc).second, "go", null)
     val goOk = (gfOk != null &&
-        xarT18StRunGo(
+        (xarT18StRunGo(
             td,
             "t21bbor",
             goxOut,
             "fmt.Println(runGoBor([]int64{10, 20, 30}, []int64{7, 8}))",
             "8"
-        ) != null)
+        )) != null)
     val fErl = xarPathJoin(td, "alien_mod.erl")
     val _we = writeFile(fErl, erl)
     val erlOk = run {

@@ -588,8 +588,8 @@ func xaBeA64EmitFcmpFlags(_ args: Any?, _ valtbl: Any?, _ locMap: Any?, _ vmap: 
     let rem = (hasPred != nil ? args.1 : args)
     let opA = nth(0, rem)
     let opB = nth(1, rem)
-    let f32P = (xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32") != nil ||
-        xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32") != nil)
+    let f32P = ((xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32")) != nil ||
+        (xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32")) != nil)
     let ax = (xaAirVOpTag(opA) == "var" ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opA), locMap, vmap, fr)) : -1)
     let bx = (xaAirVOpTag(opB) == "var" ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr)) : -1)
     let la = ((ax >= 0 && !(f32P != nil)) ? ax : 30)
@@ -1055,7 +1055,7 @@ private func xaBeA64EmitAtomicLse(_ kind: Any?, _ mty: Any?, _ dsts: Any?, _ arg
 
 /// Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 ldaxr/stlxr).
 func xaBeA64EmitAtomic(_ kind: Any?, _ mty: Any?, _ dsts: Any?, _ args: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
-    if xaBeA64UseLseP(nth(2, st)) != nil {
+    if (xaBeA64UseLseP(nth(2, st))) != nil {
         return xaBeA64EmitAtomicLse(kind, mty, dsts, args, locMap, vmap, fr, dataMap, st)
     } else {
         let opBase = nth(0, args)
@@ -1531,7 +1531,7 @@ func xaBeA64EmitVLaneOp(_ opstr: Any?, _ d0Xloc: Any?, _ vty: Any?, _ opA: Any?,
 /// Fails closed (raises) when a `v.*` instruction's result or any operand (variable or `imm-type`) is a vector wider
 /// than 128 bits: the AArch64 lowering stages vectors through 16-byte temps. Returns t otherwise.
 func xaBeA64VChkInst(_ opstr: Any?, _ args: Any?, _ d0Ty: Any?, _ valtbl: Any?) -> Any? {
-    if (xaBeA64VWideTyP(d0Ty) != nil || xaBeA64VWideOpsP(args, valtbl) != nil) {
+    if (xaBeA64VWideTyP(d0Ty) != nil || (xaBeA64VWideOpsP(args, valtbl)) != nil) {
         fatalError("xa_be_a64: " + opstr + " of a vector wider than 128 bits is x86-64 AVX only")
     } else {
         return true
@@ -1551,7 +1551,7 @@ func xaBeA64VWideOpsP(_ ops: Any?, _ valtbl: Any?) -> Any? {
         let op = ops.0
         return (pairp(op) &&
             ((xaAirVOpTag(op) == "imm-type" && xaBeA64VWideTyP(xaAirVOpArg1(op)) != nil) ||
-                (xaAirVOpTag(op) == "var" && xaBeA64VWideTyP(xaAirVOpType(op, valtbl)) != nil)))
+                (xaAirVOpTag(op) == "var" && (xaBeA64VWideTyP(xaAirVOpType(op, valtbl))) != nil)))
     }()) != nil {
         return true
     } else {
@@ -1791,7 +1791,7 @@ private func xaBeA64EmitVsdot(_ dst: Any?, _ args: Any?, _ valtbl: Any?, _ locMa
     let a = nth(1, args)
     let b = nth(2, args)
     let byteP = nth(0, xaBeA64VecInfo(xaAirVOpType(a, valtbl))) == "i8"
-    if (byteP != nil && xaBeA64UseDotprodP(nth(2, st)) != nil) {
+    if (byteP != nil && (xaBeA64UseDotprodP(nth(2, st))) != nil) {
         return xaBeA64EmitVsdotDp(dst, acc, a, b, locMap, vmap, fr, dataMap, st)
     } else {
         let pa = xaBeA64VSrc(a, 30, locMap, vmap, fr, dataMap, st)
@@ -2785,7 +2785,7 @@ func xaBeA64SelArmKind(_ op: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?) -> 
         let xloc = xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr)
         if xloc.0 == "gpr" {
             return ("gpr", xloc.1)
-        } else if (xloc.0 == "mem" && xaBeA64OffDirectP(xloc.1, 8) != nil) {
+        } else if (xloc.0 == "mem" && (xaBeA64OffDirectP(xloc.1, 8)) != nil) {
             return ("dmem", nil)
         } else {
             return ("mem", nil)
@@ -3007,7 +3007,7 @@ private func xaBeA64LowerInstPortable(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, 
             fatalError("Unsupported AIR-L instruction in xa_be_a64: " + opstr)
         }
     } else if c0 == 118 {
-        if !(xaBeA64VChkInst(opstr, args, d0Ty, valtbl) != nil) {
+        if !((xaBeA64VChkInst(opstr, args, d0Ty, valtbl)) != nil) {
             return st
         } else if opstr == "v.load" {
             let hasTy = (pairp(args) && xaAirVOpTag(args.0) == "imm-type")
@@ -3804,7 +3804,7 @@ private func xaBeA64LowerInstOpG4(_ ins: Any?, _ st: Any?, _ opstr: Any?, _ args
     switch (Int64(opstr.count) > 2 ? charCodeAt(opstr, 2) : 0) {
     case 102:
         if opstr == "l.fix.word" {
-            if xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil {
+            if (xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != nil {
                 return xaBeA64MoveOpToXloc(d0Xloc, args.0, locMap, vmap, fr, nil, dataMap, st)
             } else {
                 let rD = (xaBeA64OpGprId(d0Xloc) >= 0 ? xaBeA64OpGprId(d0Xloc) : 16)
@@ -3929,7 +3929,7 @@ private func xaBeA64LowerInstOpG4(_ ins: Any?, _ st: Any?, _ opstr: Any?, _ args
             let __th_1 = ({
                 if !(sty == "b1") {
                     return xaBeA64WrapRegWidth(rD, sty, nil, st1)
-                } else if xaAirOptLCmpResultP(srcOp, valtbl) != nil {
+                } else if (xaAirOptLCmpResultP(srcOp, valtbl)) != nil {
                     return st1
                 } else {
                     return xaBeA64Emit(["and-bm", rD, rD, 0, 0], st1)
@@ -4228,7 +4228,7 @@ private func xaBeA64LowerInstOpG6(_ st: Any?, _ opstr: Any?, _ args: Any?, _ dst
                 let __th_1 = st
                 let __th_2 = xaBeA64LoadOpFprTyped(srcOp, "f32", tx, locMap, vmap, fr, dataMap, __th_1)
                 return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_2)
-            } else if (dty == "f64" && xaBeA64F64ImmToFprP(d0Xloc, srcOp) != nil) {
+            } else if (dty == "f64" && (xaBeA64F64ImmToFprP(d0Xloc, srcOp)) != nil) {
                 return xaBeA64EmitF64ImmToFpr(d0Xloc, srcOp, st)
             } else if dty == "i32" {
                 let s1 = xaBeA64MoveOpToXloc(d0Xloc, srcOp, locMap, vmap, fr, nil, dataMap, st)

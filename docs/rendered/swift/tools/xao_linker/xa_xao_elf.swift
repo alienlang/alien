@@ -915,6 +915,7 @@ private func xalScanAtomHead(_ s: String, _ e: Int64, _ n: Int64, _ depth: Int64
                     (tok == "!unique" ||
                         tok == "!vec" ||
                         tok == "!map" ||
+                        tok == "!record" ||
                         tok == "!i64-vec" ||
                         tok == "!f64-vec" ||
                         tok == "!f32-vec" ||
@@ -1003,7 +1004,7 @@ private func xalScanAtomHead(_ s: String, _ e: Int64, _ n: Int64, _ depth: Int64
 private func xalScanAtom(_ s: String, _ i: Int64, _ n: Int64, _ depth: Int64, _ hst: Int64, _ hkind: Int64, _ hname: String, _ pc: Int64, _ defuns: XalIntmap, _ ldefuns: XalIntmap, _ topOrd: [XalStrintpair], _ refs: XalUniqstrset, _ mst: [Any], _ bdepth: Int64, _ inMod: Bool, _ c: Int64) -> [Any] {
     let (e, hasUp) = (c == 124 ? (xalSkipBarSym(s, i + 1, n), nil) : xalScanLispAtom(s, i + 1, n, (c >= 65 && c <= 90)))
     let isDot = ((e - i) == 1 && c == 46)
-    let isInt = (!(isDot != nil) && (c == 45 || (c >= 48 && c <= 57)) && xalIsIntSlice(s, i, e) != nil)
+    let isInt = (!(isDot != nil) && (c == 45 || (c >= 48 && c <= 57)) && (xalIsIntSlice(s, i, e)) != nil)
     let isSym = (!(isDot != nil) && !(isInt != nil))
     let rawTok = ((isSym != nil || !(hst == 0)) ? (c == 124 ? xalBarName(sub(s, i, e)) : sub(s, i, e)) : "")
     let tok = (hasUp != nil ? stringDowncase(rawTok) : rawTok)
@@ -1300,7 +1301,7 @@ func xalPackImportsLoop(_ keys: XalStrlist, _ selfMods: XalStrset, _ acc: XalStr
 /// 11:bor-bin (Wave-T18 exported `&` borrow masks)
 /// Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 func xalSigScannerVer() -> String {
-    return "xsg8-scan-v9"
+    return "xsg8-scan-v10"
 }
 
 /// Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -1462,7 +1463,7 @@ func xalLoadSigCache(_ key: String, _ cachePath: String) -> XalVecmap {
         return [:]
     } else if Int64(buf.count) < 8 {
         fatalError("Truncated XSG8 sig cache header")
-    } else if !(stringEqAt(buf, 0, "XSG8") != nil) {
+    } else if !((stringEqAt(buf, 0, "XSG8")) != nil) {
         fatalError("Invalid XSG8 sig cache header")
     } else {
         let cnt = xalReadU32At(buf, 4)
@@ -2099,7 +2100,7 @@ func xalCollectTopSyms(_ initSyms: Any?, _ symVa: Any?, _ acc: Any?) -> Any? {
     } else {
         let isym = initSyms.0
         let n = Int64(isym.count)
-        if (n >= 8 && stringEqAt(isym, 0, "xa_init_") != nil) {
+        if (n >= 8 && (stringEqAt(isym, 0, "xa_init_")) != nil) {
             let tsym = "xa_top_" + sub(isym, 8, n)
             return xalCollectTopSyms(initSyms.1, symVa, (symVa[tsym] != nil ? (tsym, acc) : acc))
         } else {
@@ -2860,7 +2861,7 @@ func xalHasXcloSym(_ syms: XalStrlist) -> Bool {
         return nil
     } else {
         let s = syms.0
-        if (Int64(s.count) >= 5 && stringEqAt(s, 0, "xclo:") != nil) {
+        if (Int64(s.count) >= 5 && (stringEqAt(s, 0, "xclo:")) != nil) {
             return true
         } else {
             return xalHasXcloSym(syms.1)
@@ -3882,7 +3883,7 @@ func xalCollectAllUexp(_ iobjs: [XalIdxobjpair], _ mp: XalUniqownermaskmap) -> X
 /// Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
 func xalOptStripU(_ s: String) -> Any? {
     let n = Int64(s.count)
-    if (n >= 3 && stringEqAt(s, n - 2, "$u") != nil) {
+    if (n >= 3 && (stringEqAt(s, n - 2, "$u")) != nil) {
         return sub(s, 0, n - 2)
     } else {
         return nil
@@ -3892,15 +3893,15 @@ func xalOptStripU(_ s: String) -> Any? {
 /// Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks.
 func xalParseRelSym(_ sym: String) -> Any? {
     let n = Int64(sym.count)
-    if (n >= 5 && stringEqAt(sym, 0, "xfn:") != nil) {
+    if (n >= 5 && (stringEqAt(sym, 0, "xfn:")) != nil) {
         let raw = stringDowncase(sub(sym, 4, n))
         return ["fn", raw, xalOptStripU(raw)]
-    } else if (n >= 7 && stringEqAt(sym, 0, "xa_fn_") != nil) {
+    } else if (n >= 7 && (stringEqAt(sym, 0, "xa_fn_")) != nil) {
         let raw = stringDowncase(sub(sym, 6, n))
         return ["fn", raw, xalOptStripU(raw)]
-    } else if (n >= 6 && stringEqAt(sym, 0, "xclo:") != nil) {
+    } else if (n >= 6 && (stringEqAt(sym, 0, "xclo:")) != nil) {
         return ["clo", stringDowncase(sub(sym, 5, n)), nil]
-    } else if (n >= 8 && stringEqAt(sym, 0, "xa_clo_") != nil) {
+    } else if (n >= 8 && (stringEqAt(sym, 0, "xa_clo_")) != nil) {
         return ["clo", stringDowncase(sub(sym, 7, n)), nil]
     } else {
         return nil
@@ -4133,7 +4134,7 @@ func xalLinkXaoObjectsWithThreshStaged(_ objs: XalVeclist, _ outElf: String, _ b
                 failIf(
                     (xalCheckDupSyms(iobjs) != nil ||
                         xalVerifyUniqLinks(iobjs) != nil ||
-                        xalVerifyAbiRels(iobjs, isA64) != nil ||
+                        (xalVerifyAbiRels(iobjs, isA64)) != nil ||
                         xalVerifyBorrowLinks(iobjs) != nil ||
                         xalVerifyCapLinks(iobjs) != nil)
                 ),
@@ -4378,7 +4379,7 @@ func xalLinkEmitElf64(_ st: [Any]) -> Any? {
         ({
             if !(Int64(elfBytes.count) == (dataoff + datasz)) {
                 return (nil, "Internal ELF64 size mismatch")
-            } else if xalPublishElfWithStage(elfBytes, outElf, stageInfo) != nil {
+            } else if (xalPublishElfWithStage(elfBytes, outElf, stageInfo)) != nil {
                 return ([
                     outElf,
                     Int64(elfBytes.count),

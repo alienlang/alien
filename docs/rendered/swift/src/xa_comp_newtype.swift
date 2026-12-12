@@ -23,7 +23,7 @@ func xaNtHeadP(_ hn: Any?, _ als: Any?) -> Any? {
         return true
     } else if hn == "macros/newtype" {
         return true
-    } else if (Int64(hn.count) > 8 && stringEqAt(hn, Int64(hn.count) - 8, "/newtype") != nil) {
+    } else if (Int64(hn.count) > 8 && (stringEqAt(hn, Int64(hn.count) - 8, "/newtype")) != nil) {
         return (member(sub(hn, 0, Int64(hn.count) - 8), als)) != nil
     } else {
         return nil
@@ -34,7 +34,7 @@ func xaNtHeadP(_ hn: Any?, _ als: Any?) -> Any? {
 func xaNtHeadAnyP(_ hn: Any?) -> Any? {
     return (hn != nil &&
         (hn == "newtype" ||
-            (Int64(hn.count) > 8 && stringEqAt(hn, Int64(hn.count) - 8, "/newtype") != nil)))
+            (Int64(hn.count) > 8 && (stringEqAt(hn, Int64(hn.count) - 8, "/newtype")) != nil)))
 }
 
 /// Aliases `m` that `(import macros :as m)` forms in one scope bind.
@@ -152,7 +152,7 @@ func xaNtChkNested(_ cur: Any?, _ stk: Any?) -> Any? {
         let e = cur.0
         let hn = xaNtHeadCand(e)
         let stk2 = (cur.1 == nil ? stk : (cur.1, stk))
-        if xaStrIn(hn, "quote", "quasiquote") != nil {
+        if (xaStrIn(hn, "quote", "quasiquote")) != nil {
             return xaNtChkNested(cur.1, stk)
         } else if (hn == "case" && pairp(e.1) && xaProperListP(e) != nil) {
             return xaNtChkNested((nth(1, e), xaNtCaseBodies(e.1.1, nil)), stk2)
@@ -174,7 +174,7 @@ func xaNtDsList(_ forms: Any?, _ als: Any?, _ acc: Any?) -> Any? {
         let f = forms.0
         let hn = xaNtHeadName(f)
         let nf = ({
-            if xaNtHeadP(hn, als) != nil {
+            if (xaNtHeadP(hn, als)) != nil {
                 return xaNtDesugarForm(f)
             } else if (hn == "module" && pairp(f.1) && xaNtAnyTopP(f.1.1) != nil) {
                 return (f.0, (nth(1, f), xaNtDsBody(f.1.1, xaNtImportAliases(f.1.1, nil), nil)))
@@ -195,7 +195,7 @@ func xaNtDsBody(_ forms: Any?, _ als: Any?, _ acc: Any?) -> Any? {
         return xaNtDsBody(
             forms.1,
             als,
-            ((xaNtHeadP(xaNtHeadName(f), als) != nil ? xaNtDesugarForm(f) : f), acc)
+            (((xaNtHeadP(xaNtHeadName(f), als)) != nil ? xaNtDesugarForm(f) : f), acc)
         )
     }
 }
@@ -209,17 +209,17 @@ func xaNtValidSymP(_ s: Any?) -> Any? {
         let n = Int64(low.count)
         if n == 0 {
             return nil
-        } else if xaStrIn(low, "nil", "t", "&rest", "quote", "quasiquote", "unquote", "unquote-splicing") != nil {
+        } else if (xaStrIn(low, "nil", "t", "&rest", "quote", "quasiquote", "unquote", "unquote-splicing")) != nil {
             return nil
         } else if low[0] == 58 {
             return nil
         } else if low[0] == 33 {
             return nil
-        } else if stringEqAt(low, 0, "__xa_") != nil {
+        } else if (stringEqAt(low, 0, "__xa_")) != nil {
             return nil
-        } else if stringEqAt(low, 0, "__xam_") != nil {
+        } else if (stringEqAt(low, 0, "__xam_")) != nil {
             return nil
-        } else if stringEqAt(low, 0, "xa-std-") != nil {
+        } else if (stringEqAt(low, 0, "xa-std-")) != nil {
             return nil
         } else {
             return true
@@ -302,7 +302,7 @@ func xaNtChkTparams(_ ps: Any?, _ seen: Any?) -> Any? {
                 return xaNtErr("invalid type parameter " + formatSexp(tp))
             }
         }())
-        if member(low, seen) != nil {
+        if (member(low, seen)) != nil {
             return xaNtErr("duplicate type parameter " + formatSexp(tp))
         } else {
             return xaNtChkTparams(ps.1, (low, seen))
@@ -361,9 +361,10 @@ func xaNtLenSlot(_ t0: Any?) -> Any? {
     let hn = ((stringp(hn0) && Int64(hn0.count) > 1 && hn0[0] == 33) ? sub(hn0, 1, Int64(hn0.count)) : hn0)
     if hn == nil {
         return nil
-    } else if (xaStrIn(hn, "vec", "vector") != nil && xaListLen(t0) == 3) {
+    } else if ((xaStrIn(hn, "vec", "vector")) != nil && xaListLen(t0) == 3) {
         return nth(2, t0)
-    } else if (xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec") != nil && xaListLen(t0) == 2) {
+    } else if ((xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) != nil &&
+        xaListLen(t0) == 2) {
         return nth(1, t0)
     } else {
         return nil
@@ -376,7 +377,7 @@ func xaNtChkLenExpr(_ stk: Any?, _ tps: Any?) -> Any? {
         return true
     } else {
         let e = stk.0
-        if (symbolp(e) && e != nil && member(stringDowncase(String(e)), tps) != nil) {
+        if (symbolp(e) && e != nil && (member(stringDowncase(String(e)), tps)) != nil) {
             return xaNtErr("length parameter " + formatSexp(e) + " is not supported in a newtype header")
         } else if pairp(e) {
             return xaNtChkLenExpr((e.0, (e.1, stk.1)), tps)
@@ -431,7 +432,7 @@ func xaNtDesugarForm(_ f: Any?) -> Any? {
 /// Declaration arguments the internal-symbol checks read: a carrier's marker is removed, since a carrier is exactly
 /// the desugared `newtype` it came from (writing it by hand declares the same newtype).
 func xaNtDeclArgs(_ hn: Any?, _ args: Any?) -> Any? {
-    if (xaStrIn(hn, "struct", "defstruct") != nil && xaNtCarrierP(("struct", args)) != nil) {
+    if ((xaStrIn(hn, "struct", "defstruct")) != nil && (xaNtCarrierP(("struct", args))) != nil) {
         let sp = nth(1, args)
         return [args.0, (sp.0, (nth(1, nth(1, sp)), sp.1.1))]
     } else {
@@ -468,12 +469,12 @@ func xaNtStripMarker(_ t0: Any?) -> Any? {
 func xaNtCarrierSpec(_ f: Any?) -> Any? {
     if (pairp(f) &&
         symbolp(f.0) &&
-        xaStrIn(String(f.0), "struct", "defstruct") != nil &&
+        (xaStrIn(String(f.0), "struct", "defstruct")) != nil &&
         pairp(f.1) &&
         pairp(f.1.1) &&
         f.1.1.1 == nil) {
         let sp = nth(2, f)
-        if (pairp(sp) && symbolp(sp.0) && pairp(sp.1) && xaNtMarkerP(nth(1, sp)) != nil) {
+        if (pairp(sp) && symbolp(sp.0) && pairp(sp.1) && (xaNtMarkerP(nth(1, sp))) != nil) {
             return sp
         } else {
             return nil
@@ -581,7 +582,7 @@ func xaNtStepName(_ t0: Any?, _ tbl: Any?) -> Any? {
 func xaNtMentionsP(_ stk: Any?, _ tps: Any?) -> Any? {
     if stk == nil {
         return nil
-    } else if (symbolp(stk.0) && stk.0 != nil && member(stringDowncase(String(stk.0)), tps) != nil) {
+    } else if (symbolp(stk.0) && stk.0 != nil && (member(stringDowncase(String(stk.0)), tps)) != nil) {
         return true
     } else if (pairp(stk.0) && xaProperListP(stk.0) != nil) {
         return xaNtMentionsP(xaRevPrepend(stk.0, stk.1), tps)
@@ -612,7 +613,7 @@ func xaNtFmtPath(_ path: Any?, _ acc: Any?) -> Any? {
 
 /// Follows a newtype chain from `n` to its erased raw base, rejecting cycles; a base naming a parameter is `any`.
 func xaNtResolveChain(_ n: Any?, _ tbl: Any?, _ seen: Any?) -> Any? {
-    if member(n, seen) != nil {
+    if (member(n, seen)) != nil {
         return xaNtErr("cyclic newtype definition " + xaNtFmtPath((n, seen), ""))
     } else {
         let m = xaSbGetVal(" ?ntmeta:" + n, tbl)
@@ -623,7 +624,7 @@ func xaNtResolveChain(_ n: Any?, _ tbl: Any?, _ seen: Any?) -> Any? {
             return xaNtResolveChainNext(nx, base, tps, tbl, (n, seen))
         } else if xaNtAffineRawP(base) != nil {
             return base
-        } else if (tps != nil && xaNtMentionsP([base], xaNtPlainTps(tps, nil)) != nil) {
+        } else if (tps != nil && (xaNtMentionsP([base], xaNtPlainTps(tps, nil))) != nil) {
             return "any"
         } else {
             return base
@@ -647,9 +648,9 @@ func xaNtResolveChainNext(_ nx: Any?, _ base: Any?, _ tps: Any?, _ tbl: Any?, _ 
 /// Representation class of an erased raw base: `"f"` for `f64`, `"i"` for `i64`, else `"o"`.
 func xaNtCodeRk(_ raw: Any?) -> Any? {
     let s = ((symbolp(raw) && raw != nil) ? stringDowncase(String(raw)) : "")
-    if xaStrIn(s, "f64", "float") != nil {
+    if (xaStrIn(s, "f64", "float")) != nil {
         return "f"
-    } else if xaStrIn(s, "i64", "fixnum") != nil {
+    } else if (xaStrIn(s, "i64", "fixnum")) != nil {
         return "i"
     } else {
         return "o"
@@ -798,7 +799,7 @@ func xaNtImportedNames(_ st: Any?, _ ms: Any?) -> Any? {
 func xaNtDropNames(_ ns: Any?, _ local: Any?, _ acc: Any?) -> Any? {
     if pairp(ns) == nil {
         return reverse(acc)
-    } else if member(ns.0, local) != nil {
+    } else if (member(ns.0, local)) != nil {
         return xaNtDropNames(ns.1, local, acc)
     } else {
         return xaNtDropNames(ns.1, local, (ns.0, acc))
@@ -832,7 +833,7 @@ func xaNtHelperNames(_ n: Any?, _ st: Any?) -> Any? {
     let mp = xaSplitModPrefix(n)
     let tl = [n + "-" + fld, n + "-with-" + fld]
     let mk = mp.0 + "make-" + mp.1
-    if (pairp(rep) && nth(2, rep) != nil) {
+    if (pairp(rep) && (nth(2, rep)) != nil) {
         return (mk, tl)
     } else {
         return (mk, (n + "-p", tl))
@@ -841,7 +842,10 @@ func xaNtHelperNames(_ n: Any?, _ st: Any?) -> Any? {
 
 /// Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil.
 func xaNtDefunName(_ f: Any?) -> Any? {
-    if (pairp(f) && symbolp(f.0) && xaStrIn(String(f.0), "defun", "defun-local") != nil && pairp(f.1)) {
+    if (pairp(f) &&
+        symbolp(f.0) &&
+        (xaStrIn(String(f.0), "defun", "defun-local")) != nil &&
+        pairp(f.1)) {
         let h = xaDefHdrName(nth(1, f))
         if (symbolp(h) && h != nil) {
             return stringDowncase(String(h))
@@ -878,7 +882,7 @@ func xaNtChkHelperRedefs(_ forms: Any?, _ st: Any?, _ pend: Any?, _ own: Any?, _
         } else if xaNtMetaFormP(f) != nil {
             return xaNtChkHelperRedefs(forms.1, st, xaNtHelperNames(nth(1, f), st), nth(1, f), hm, defs, nil)
         } else if (stringp(dn) && pairp(pend) && dn == pend.0) {
-            if xaSbHasP(dn, hm) != nil {
+            if (xaSbHasP(dn, hm)) != nil {
                 return xaNtHelperClash(dn, own)
             } else {
                 return xaNtChkHelperRedefs(forms.1, st, pend.1, own, xaSbPut(dn, own, hm), defs, nil)
@@ -895,7 +899,7 @@ func xaNtChkHelperRedefs(_ forms: Any?, _ st: Any?, _ pend: Any?, _ own: Any?, _
 func xaNtChkHelperHits(_ ds: Any?, _ hm: Any?) -> Any? {
     if ds == nil {
         return true
-    } else if xaSbHasP(ds.0, hm) != nil {
+    } else if (xaSbHasP(ds.0, hm)) != nil {
         return xaNtHelperClash(ds.0, xaSbGetVal(ds.0, hm))
     } else {
         return xaNtChkHelperHits(ds.1, hm)
@@ -911,7 +915,7 @@ func xaNtHelperClash(_ h: Any?, _ n: Any?) -> Any? {
 func xaNtGenfnCount(_ f: Any?, _ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let rep = xaNtRep(nth(1, f), (tt == nil ? nil : tt.1.0))
-    if (pairp(rep) && nth(2, rep) != nil) {
+    if (pairp(rep) && (nth(2, rep)) != nil) {
         return 3
     } else {
         return 4
@@ -955,7 +959,7 @@ func xaNtRawRead(_ refop: Any?, _ idx: Any?, _ sp: Any?, _ stbl: Any?) -> Any? {
     let rd = [refop, "__xa_sv", idx]
     let ft = ((pairp(sp) && pairp(sp.1)) ? nth(1, sp) : nil)
     if (symbolp(refop) &&
-        xaStrIn(String(refop), "__xa_raw_f64_ref", "__xa_raw_i64_ref") != nil &&
+        (xaStrIn(String(refop), "__xa_raw_f64_ref", "__xa_raw_i64_ref")) != nil &&
         ft != nil &&
         (xaNtStepName(ft, stbl)) != nil) {
         return ["__xa_ntwrap", ["quote", ft], rd]
@@ -1040,7 +1044,7 @@ func xaNtExpandDecl(_ form: Any?, _ stbl: Any?, _ acc: Any?) -> Any? {
     let rep = xaNtRep(nstr, stbl)
     let raw = (rep == nil ? "any" : rep.0)
     let a1 = (xaNtRwExpr(xaNtMkFn(nstr, hdr, sp), stbl), (meta, acc))
-    let a2 = ((pairp(rep) && nth(2, rep) != nil) ? a1 : (xaNtPredFn(nstr, raw, stbl), a1))
+    let a2 = ((pairp(rep) && (nth(2, rep)) != nil) ? a1 : (xaNtPredFn(nstr, raw, stbl), a1))
     return (xaNtRwExpr(xaNtWithFn(nstr, hdr, sp), stbl), (xaNtRwExpr(xaNtAccFn(nstr, hdr, sp), stbl), a2))
 }
 
@@ -1071,7 +1075,7 @@ func xaNtCodeOfRaw(_ typ: Any?, _ tbl: Any?) -> Any? {
 
 /// Code a newtype-headed raw type normalizes to: the nominal code, or the erased base once the module is erased.
 func xaNtNormCode(_ typ: Any?, _ tbl: Any?) -> Any? {
-    if xaSbHasP(" ?nt_erased", tbl) != nil {
+    if (xaSbHasP(" ?nt_erased", tbl)) != nil {
         return xaNteNameCode(stringDowncase(String((pairp(typ) ? typ.0 : typ))), tbl)
     } else {
         return xaNtCodeOfRaw(typ, tbl)
@@ -1080,7 +1084,7 @@ func xaNtNormCode(_ typ: Any?, _ tbl: Any?) -> Any? {
 
 /// True for a nominal newtype code string.
 func xaNtCodeP(_ c: Any?) -> Any? {
-    return (stringp(c) && Int64(c.count) > 5 && stringEqAt(c, 0, "nt:") != nil)
+    return (stringp(c) && Int64(c.count) > 5 && (stringEqAt(c, 0, "nt:")) != nil)
 }
 
 /// Newtype name inside a nominal code.
@@ -1140,16 +1144,16 @@ func xaNtCodeClsOf(_ c: Any?) -> Any? {
         return "*"
     } else if c == "f64" {
         return "f"
-    } else if (xaStrIn(c, "int", "num", "number") != nil || xaTypIsOptP(c) != nil) {
+    } else if ((xaStrIn(c, "int", "num", "number")) != nil || xaTypIsOptP(c) != nil) {
         return "*"
-    } else if xaStrIn(c, "sym", "bool") != nil {
+    } else if (xaStrIn(c, "sym", "bool")) != nil {
         return "sym"
-    } else if xaStrIn(c, "list", "pair") != nil {
+    } else if (xaStrIn(c, "list", "pair")) != nil {
         return "pair"
-    } else if (xaStrIn(c, "vec", "pvec", "tuple") != nil ||
+    } else if ((xaStrIn(c, "vec", "pvec", "tuple")) != nil ||
         xaTypIsStructP(c) != nil ||
-        stringEqAt(c, 0, "tup:") != nil ||
-        stringEqAt(c, 0, "vecn:") != nil) {
+        (stringEqAt(c, 0, "tup:")) != nil ||
+        (stringEqAt(c, 0, "vecn:")) != nil) {
         return "vec"
     } else if xaTypRecCodeP(c) != nil {
         return "map"
@@ -1201,14 +1205,14 @@ func xaNtOverlap(_ ms: Any?, _ `self`: Any?, _ cls: Any?, _ st: Any?) -> Any? {
     } else if ms.0 == `self` {
         return xaNtOverlap(ms.1, `self`, cls, st)
     } else if ms.0 == "nil" {
-        if xaStrIn(cls, "sym", "pair", "*") != nil {
+        if (xaStrIn(cls, "sym", "pair", "*")) != nil {
             return "nil"
         } else {
             return xaNtOverlap(ms.1, `self`, cls, st)
         }
     } else {
         let mc = xaNtMemberCls(ms.0, st)
-        if xaNtClsOverlapP(mc, cls) != nil {
+        if (xaNtClsOverlapP(mc, cls)) != nil {
             return ms.0
         } else {
             return xaNtOverlap(ms.1, `self`, cls, st)
@@ -1230,7 +1234,7 @@ func xaNtClsOverlapP(_ a: Any?, _ b: Any?) -> Any? {
 /// tells nothing apart, so it overlaps every class and is admitted only against the newtype itself, like `(: x N)`.
 func xaNtChkPredCall(_ n: Any?, _ targ: Any?, _ st: Any?) -> Any? {
     let `self` = xaNtCode(n, st)
-    let cls = (xaMtyNtTestAllP(xaNteNameCode(n, st)) != nil ? "*" : xaNtMemberCls(`self`, st))
+    let cls = ((xaMtyNtTestAllP(xaNteNameCode(n, st))) != nil ? "*" : xaNtMemberCls(`self`, st))
     let bad = (targ == 0 ? 0 : xaNtOverlap(xaNtMembers(targ), `self`, cls, st))
     if bad == nil {
         return true
@@ -1252,8 +1256,8 @@ func xaNtDisp(_ c: Any?) -> Any? {
 func xaNtPredName(_ hn: Any?, _ st: Any?) -> Any? {
     if (stringp(hn) &&
         Int64(hn.count) > 2 &&
-        stringEqAt(hn, Int64(hn.count) - 2, "-p") != nil &&
-        xaSbHasP(" ?nt", st) != nil) {
+        (stringEqAt(hn, Int64(hn.count) - 2, "-p")) != nil &&
+        (xaSbHasP(" ?nt", st)) != nil) {
         let n = sub(hn, 0, Int64(hn.count) - 2)
         let rep = xaNtRep(n, st)
         if (pairp(rep) && (nth(2, rep)) == nil) {
@@ -1315,7 +1319,7 @@ func xaNtAllKnownP(_ ms: Any?) -> Any? {
 func xaNtCommonP(_ m1: Any?, _ m2: Any?) -> Any? {
     if m1 == nil {
         return nil
-    } else if member(m1.0, m2) != nil {
+    } else if (member(m1.0, m2)) != nil {
         return true
     } else {
         return xaNtCommonP(m1.1, m2)
@@ -1358,7 +1362,7 @@ func xaNtIdent(_ c: Any?) -> Any? {
 
 /// True when `c` is a known nominal identity (a newtype, struct, ADT or concrete base) other than `any`.
 func xaNtKnownP(_ c: Any?) -> Any? {
-    return (!(c == 0) && (stringp(c) || c == 1) && !(xaStrIn(c, "nil", "__err__") != nil))
+    return (!(c == 0) && (stringp(c) || c == 1) && !((xaStrIn(c, "nil", "__err__")) != nil))
 }
 
 /// Message 13 for an equality builtin between two fully known static types with a newtype among them and no
@@ -1477,7 +1481,7 @@ func xaNtChkCollCall(_ op: Any?, _ targ: Any?, _ st: Any?) -> Any? {
     if (n != nil && n == targ) {
         let nm = xaNtCodeName(n)
         let m = xaSbGetVal(" ?ntmeta:" + nm, st)
-        fatalError("Type error: " + op + " cannot take newtype " + nm + "; unwrap it with " + nm + "-" + (pairp(m) ? nth(4, m) : "val") + " first")
+        fatalError("Type error: " + op + " cannot take newtype " + nm + "; unwrap it with " + nm + "-" + ((pairp(m) ? nth(4, m) : "val")) + " first")
     } else {
         return true
     }
@@ -1491,7 +1495,7 @@ func xaNtEqOpP(_ hn: Any?) -> Any? {
 /// True when newtype `n` is refined in `st`: its own record or a newtype it is declared over carries a predicate.
 func xaNtRefinedNameP(_ n: Any?, _ st: Any?, _ seen: Any?) -> Any? {
     let m = xaSbGetVal(" ?ntmeta:" + n, st)
-    if (pairp(m) == nil || member(n, seen) != nil) {
+    if (pairp(m) == nil || (member(n, seen)) != nil) {
         return nil
     } else if (nth(5, m)) != nil {
         return true
@@ -1513,7 +1517,7 @@ func xaNtRefinedClaims(_ keys: Any?, _ st0: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let k = keys.0
-        let m = ((stringp(k) && Int64(k.count) > 9 && stringEqAt(k, 0, " ?ntmeta:") != nil) ? st0[k] : nil)
+        let m = ((stringp(k) && Int64(k.count) > 9 && (stringEqAt(k, 0, " ?ntmeta:")) != nil) ? st0[k] : nil)
         return xaNtRefinedClaims(
             keys.1,
             st0,
@@ -1528,7 +1532,7 @@ func xaNtRefinedClaims(_ keys: Any?, _ st0: Any?, _ acc: Any?) -> Any? {
 /// parameter); a position the table does not cover is invariant.
 func xaNtGrefVar(_ name: Any?, _ idx: Any?, _ st: Any?) -> Any? {
     if (xaGtrecNameP(name) != nil ||
-        xaStrIn(name, "list", "vec", "pvec", "pair", "tuple", "map", "future") != nil) {
+        (xaStrIn(name, "list", "vec", "pvec", "pair", "tuple", "map", "future")) != nil) {
         return "cov"
     } else if name == "pid" {
         return "inv"
@@ -1599,16 +1603,16 @@ func xaNtGrefPol(_ stk: Any?, _ subst: Any?, _ st: Any?, _ n: Any?) -> Any? {
         let d = xaGtypDeref(stk.0.0, subst)
         let pos = stk.0.1
         let rem = stk.1
-        if (pos != nil && xaNtCodeP(d) != nil && xaNtRefinedNameP(xaNtCodeName(d), st, nil) != nil) {
+        if (pos != nil && xaNtCodeP(d) != nil && (xaNtRefinedNameP(xaNtCodeName(d), st, nil)) != nil) {
             return xaNtCodeName(d)
         } else if pairp(d) == nil {
             return xaNtGrefPol(rem, subst, st, n + 1)
         } else if (pos != nil &&
-            xaStrIn(d.0, "g", "m") != nil &&
+            (xaStrIn(d.0, "g", "m")) != nil &&
             stringp(nth(1, d)) &&
-            xaNtRefinedNameP(nth(1, d), st, nil) != nil) {
+            (xaNtRefinedNameP(nth(1, d), st, nil)) != nil) {
             return nth(1, d)
-        } else if xaStrIn(d.0, "g", "m") != nil {
+        } else if (xaStrIn(d.0, "g", "m")) != nil {
             return xaNtGrefPol(xaNtGrefPushG(nth(1, d), xaNthSafe(2, d), 0, pos, st, rem), subst, st, n + 1)
         } else if d.0 == "fn" {
             return xaNtGrefPol(
@@ -1617,11 +1621,11 @@ func xaNtGrefPol(_ stk: Any?, _ subst: Any?, _ st: Any?, _ n: Any?) -> Any? {
                 st,
                 n + 1
             )
-        } else if xaStrIn(d.0, "or", "values") != nil {
+        } else if (xaStrIn(d.0, "or", "values")) != nil {
             return xaNtGrefPol(xaNtGrefPushPol(xaNthSafe(1, d), pos, rem), subst, st, n + 1)
         } else if d.0 == "h" {
             return xaNtGrefPol(xaNtGrefPushPol(xaNthSafe(2, d), pos, rem), subst, st, n + 1)
-        } else if xaStrIn(d.0, "?", "u") != nil {
+        } else if (xaStrIn(d.0, "?", "u")) != nil {
             return xaNtGrefPol(xaNtGrefPushPol(d.1, pos, rem), subst, st, n + 1)
         } else if d.0 == "vn" {
             return xaNtGrefPol(((xaNthSafe(2, d), pos), rem), subst, st, n + 1)
@@ -1645,7 +1649,8 @@ func xaNtGrefNeg(_ t0: Any?, _ subst: Any?, _ st: Any?) -> Any? {
 
 /// True for a bare container or `fn` name, a type that stands for every instance of its shape (its positions unknown).
 func xaNtGrefBareNameP(_ d: Any?) -> Any? {
-    return (stringp(d) && xaStrIn(d, "vec", "list", "pvec", "pair", "tuple", "map", "fn", "future") != nil)
+    return (stringp(d) &&
+        (xaStrIn(d, "vec", "list", "pvec", "pair", "tuple", "map", "fn", "future")) != nil)
 }
 
 /// True when bare container or `fn` name `da` (an actual standing for every instance, its positions unknown) meets an
@@ -1653,13 +1658,13 @@ func xaNtGrefBareNameP(_ d: Any?) -> Any? {
 /// vector literal, a bare `pair` or `list` against `(list T)` or `(pair A B)`, `map` against `(map K V)` or a record,
 /// `fn` against a function type.
 func xaNtGrefBareP(_ da: Any?, _ dk: Any?) -> Any? {
-    if (xaStrIn(dk.0, "g", "m") != nil && xaStrIn(da, "pair", "list") != nil) {
+    if ((xaStrIn(dk.0, "g", "m")) != nil && (xaStrIn(da, "pair", "list")) != nil) {
         return xaStrIn(nth(1, dk), "pair", "list")
-    } else if (xaStrIn(dk.0, "g", "m") != nil && xaStrIn(da, "vec", "tuple") != nil) {
+    } else if ((xaStrIn(dk.0, "g", "m")) != nil && (xaStrIn(da, "vec", "tuple")) != nil) {
         return xaStrIn(nth(1, dk), "vec", "tuple")
-    } else if (xaStrIn(dk.0, "g", "m") != nil && da == "map") {
-        return (nth(1, dk) == "map" || xaGtrecNameP(nth(1, dk)) != nil)
-    } else if xaStrIn(dk.0, "g", "m") != nil {
+    } else if ((xaStrIn(dk.0, "g", "m")) != nil && da == "map") {
+        return (nth(1, dk) == "map" || (xaGtrecNameP(nth(1, dk))) != nil)
+    } else if (xaStrIn(dk.0, "g", "m")) != nil {
         return da == nth(1, dk)
     } else if dk.0 == "fn" {
         return da == "fn"
@@ -1690,7 +1695,7 @@ func xaNtGrefLeaf(_ da: Any?, _ dk: Any?, _ subst: Any?, _ st: Any?) -> Any? {
         }
     } else if (pairp(da) && xaNtGrefBareNameP(dk) != nil) {
         return xaNtGrefNeg(da, subst, st)
-    } else if (stringp(da) && pairp(dk) && xaNtGrefBareP(da, dk) != nil) {
+    } else if (stringp(da) && pairp(dk) && (xaNtGrefBareP(da, dk)) != nil) {
         return xaNtGrefPos(dk, subst, st)
     } else {
         return nil
@@ -1735,7 +1740,9 @@ func xaNtGrefStep(_ da: Any?, _ dk: Any?, _ subst: Any?, _ st: Any?, _ rem: Any?
         return ((nth(1, da), dk), rem)
     } else if (xaGtrecTermP(da) != nil && xaGtrecTermP(dk) != nil) {
         return xaNtGrefRecPairs(da, dk, subst, rem)
-    } else if (xaStrIn(da.0, "g", "m") != nil && xaStrIn(dk.0, "g", "m") != nil && nth(1, da) == nth(1, dk)) {
+    } else if ((xaStrIn(da.0, "g", "m")) != nil &&
+        (xaStrIn(dk.0, "g", "m")) != nil &&
+        nth(1, da) == nth(1, dk)) {
         return xaNtGrefZipG(nth(1, dk), xaNthSafe(2, da), xaNthSafe(2, dk), 0, st, rem)
     } else if (da.0 == "fn" && dk.0 == "fn") {
         return ((xaNthSafe(2, da), xaNthSafe(2, dk)), xaNtGrefZip(xaNthSafe(1, dk), xaNthSafe(1, da), rem))
@@ -1782,7 +1789,7 @@ func xaNtGrefRecPairs(_ da: Any?, _ dk: Any?, _ subst: Any?, _ rem: Any?) -> Any
     let c = xaGtrecCmp(xaGtrecFFields(fa), xaGtrecFFields(fk), true, nil, nil, nil)
     return xaGtrecPushPairs(
         nth(1, c),
-        ((nth(1, fa) != nil && (nth(2, fa)) == nil) ? xaNtGrefUnknownFields(nth(3, c), rem) : rem)
+        (((nth(1, fa)) != nil && (nth(2, fa)) == nil) ? xaNtGrefUnknownFields(nth(3, c), rem) : rem)
     )
 }
 
@@ -1802,11 +1809,11 @@ func xaNtGrefSeq(_ d: Any?) -> Any? {
         return ["hom", xaNthSafe(2, d)]
     } else if (d.0 == "h" && pairp(xaNthSafe(2, d))) {
         return ("pos", nth(2, d))
-    } else if (xaStrIn(d.0, "g", "m") != nil &&
-        xaStrIn(nth(1, d), "vec", "list", "pvec") != nil &&
+    } else if ((xaStrIn(d.0, "g", "m")) != nil &&
+        (xaStrIn(nth(1, d), "vec", "list", "pvec")) != nil &&
         pairp(xaNthSafe(2, d))) {
         return ["hom", (nth(2, d)).0]
-    } else if (xaStrIn(d.0, "g", "m") != nil && nth(1, d) == "tuple" && pairp(xaNthSafe(2, d))) {
+    } else if ((xaStrIn(d.0, "g", "m")) != nil && nth(1, d) == "tuple" && pairp(xaNthSafe(2, d))) {
         return ("pos", nth(2, d))
     } else {
         return nil
@@ -1818,17 +1825,17 @@ func xaNtGrefSeq(_ d: Any?) -> Any? {
 /// slot, slots of equal count pair by position, any other slot meets the one element type), and record fields against
 /// the value type of a map, either way round.
 func xaNtGrefElems(_ da: Any?, _ dk: Any?, _ subst: Any?, _ rem: Any?) -> Any? {
-    if (xaNtGrefAppP(da, "pair") != nil && xaNtGrefAppP(dk, "list") != nil) {
+    if ((xaNtGrefAppP(da, "pair")) != nil && (xaNtGrefAppP(dk, "list")) != nil) {
         return (((nth(2, da)).0, (nth(2, dk)).0), ((xaNthSafe(1, nth(2, da)), dk), rem))
-    } else if (xaNtGrefAppP(da, "list") != nil && xaNtGrefAppP(dk, "pair") != nil) {
+    } else if ((xaNtGrefAppP(da, "list")) != nil && (xaNtGrefAppP(dk, "pair")) != nil) {
         return (((nth(2, da)).0, (nth(2, dk)).0), ((da, xaNthSafe(1, nth(2, dk))), rem))
-    } else if (xaGtrecTermP(da) != nil && xaNtGrefAppP(dk, "map") != nil) {
+    } else if (xaGtrecTermP(da) != nil && (xaNtGrefAppP(dk, "map")) != nil) {
         return xaNtGrefEach(
             xaGtrecFieldTypes(xaGtrecFFields(xaGtrecFlat(da, subst)), nil),
             xaNthSafe(1, nth(2, dk)),
             rem
         )
-    } else if (xaNtGrefAppP(da, "map") != nil && xaGtrecTermP(dk) != nil) {
+    } else if ((xaNtGrefAppP(da, "map")) != nil && xaGtrecTermP(dk) != nil) {
         return xaNtGrefToEach(
             xaNthSafe(1, nth(2, da)),
             xaGtrecFieldTypes(xaGtrecFFields(xaGtrecFlat(dk, subst)), nil),
@@ -1841,7 +1848,7 @@ func xaNtGrefElems(_ da: Any?, _ dk: Any?, _ subst: Any?, _ rem: Any?) -> Any? {
 
 /// True for a `("g"/"m" name (args ...))` application of builtin container `name` with at least one argument.
 func xaNtGrefAppP(_ d: Any?, _ name: Any?) -> Any? {
-    return (xaStrIn(d.0, "g", "m") != nil && nth(1, d) == name && pairp(xaNthSafe(2, d)))
+    return ((xaStrIn(d.0, "g", "m")) != nil && nth(1, d) == name && pairp(xaNthSafe(2, d)))
 }
 
 /// Pairs the element views `sa` (actual) and `sk` (expected) of `xa-nt-gref-elems`.
@@ -1932,7 +1939,7 @@ func xaNtGchkRefinedUnk(_ args: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
 func xaNtChkSymVal(_ expr: Any?, _ env: Any?, _ st: Any?) -> Any? {
     if (symbolp(expr) &&
         expr != nil &&
-        xaSbHasP(" ?nt", st) != nil &&
+        (xaSbHasP(" ?nt", st)) != nil &&
         (xaSbHasP(String(expr), env)) == nil) {
         return xaNtChkPredValue(stringDowncase(String(expr)), st)
     } else {
@@ -1944,7 +1951,7 @@ func xaNtChkSymVal(_ expr: Any?, _ env: Any?, _ st: Any?) -> Any? {
 /// (arguments and the expected result); a module without newtypes returns t at once.
 func xaNtChkMonoCall(_ hn: Any?, _ args: Any?, _ expr: Any?, _ env: Any?, _ exp: Any?, _ state: Any?) -> Any? {
     let st = nth(2, state)
-    if (st == nil || (xaSbHasP(" ?nt", st)) == nil || xaSbHasP(hn, env) != nil) {
+    if (st == nil || (xaSbHasP(" ?nt", st)) == nil || (xaSbHasP(hn, env)) != nil) {
         return true
     } else {
         let pn = xaNtPredName(hn, st)
@@ -1982,9 +1989,9 @@ func xaNtGmemberCode(_ t0: Any?, _ st: Any?) -> Any? {
         let c = xaNtCode(nth(1, t0), st)
         if c != nil {
             return c
-        } else if xaStrIn(nth(1, t0), "vec", "list", "pvec", "map", "pair", "tuple") != nil {
+        } else if (xaStrIn(nth(1, t0), "vec", "list", "pvec", "map", "pair", "tuple")) != nil {
             return nth(1, t0)
-        } else if xaGtrecNameP(nth(1, t0)) != nil {
+        } else if (xaGtrecNameP(nth(1, t0))) != nil {
             return "map"
         } else {
             return "struct:" + nth(1, t0)
@@ -2031,7 +2038,7 @@ func xaNtGchkCall(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ state: Any?, _ d
         return xaNtChkCollCall(hn, xaNtGcode(arg_vals.0, dyn, st), st)
     } else if (argc == 1 && (xaNtPredName(hn, st)) != nil) {
         let c = xaNtGcode(arg_vals.0, dyn, st)
-        return xaNtChkPredCall(xaNtPredName(hn, st), ((pairp(c) && member(0, c.1) != nil) ? 0 : c), st)
+        return xaNtChkPredCall(xaNtPredName(hn, st), ((pairp(c) && (member(0, c.1)) != nil) ? 0 : c), st)
     } else {
         return true
     }
@@ -2154,7 +2161,7 @@ func xaNtAmpOf(_ b: Any?) -> Any? {
 /// (`""`, `"!"` or `"&"`), raising messages 14 and 15 for a newtype whose base has no unique form.
 func xaNtRwRef(_ n: Any?, _ raw: Any?, _ pfx: Any?, _ stbl: Any?) -> Any? {
     let rep = xaNtRep(n, stbl)
-    let aff = (pairp(rep) && nth(2, rep) != nil)
+    let aff = (pairp(rep) && (nth(2, rep)) != nil)
     if (pfx == "!" && aff == nil) {
         fatalError("Type error: !" + n + " is not a unique type: newtype " + n + " erases to " + formatSexp(rep.0) + ", which has no unique form")
     } else if pfx == "&" {
@@ -2323,19 +2330,19 @@ func xaNtRwExpr(_ e: Any?, _ stbl: Any?) -> Any? {
     let hn = xaNtHeadName(e)
     if pairp(e) == nil {
         return e
-    } else if xaStrIn(hn, "quote", "quasiquote") != nil {
+    } else if (xaStrIn(hn, "quote", "quasiquote")) != nil {
         return e
-    } else if (xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil && pairp(e.1) && pairp(e.1.1)) {
+    } else if ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil && pairp(e.1) && pairp(e.1.1)) {
         return (e.0, (nth(1, e), (xaNtRwParams(nth(2, e), stbl, nil), xaNtRwTail(e.1.1.1, stbl))))
-    } else if (hn == "lambda" && pairp(e.1) && xaProperListP(nth(1, e)) != nil) {
+    } else if (hn == "lambda" && pairp(e.1) && (xaProperListP(nth(1, e))) != nil) {
         return (e.0, (xaNtRwParams(nth(1, e), stbl, nil), xaNtRwTail(e.1.1, stbl)))
-    } else if (xaStrIn(hn, "let", "let*", "par-let") != nil && pairp(e.1)) {
+    } else if ((xaStrIn(hn, "let", "let*", "par-let")) != nil && pairp(e.1)) {
         return (e.0, (xaNtRwBinds(nth(1, e), stbl, nil), xaNtRwList(e.1.1, stbl, nil)))
-    } else if (xaStrIn(hn, "bind", "mv-let") != nil && pairp(e.1)) {
+    } else if ((xaStrIn(hn, "bind", "mv-let")) != nil && pairp(e.1)) {
         return (e.0, (xaNtRwParams(nth(1, e), stbl, nil), xaNtRwList(e.1.1, stbl, nil)))
-    } else if (xaStrIn(hn, "struct", "defstruct") != nil && pairp(e.1) && xaNtCarrierP(e) == nil) {
+    } else if ((xaStrIn(hn, "struct", "defstruct")) != nil && pairp(e.1) && xaNtCarrierP(e) == nil) {
         return (e.0, (nth(1, e), xaNtRwParams(e.1.1, stbl, nil)))
-    } else if (xaStrIn(hn, "data", "defdata") != nil && pairp(e.1) && xaProperListP(e) != nil) {
+    } else if ((xaStrIn(hn, "data", "defdata")) != nil && pairp(e.1) && xaProperListP(e) != nil) {
         return (e.0, (nth(1, e), xaNtRwVariants(e.1.1, stbl, nil)))
     } else {
         return xaNtRwList(e, stbl, nil)
@@ -2389,14 +2396,14 @@ func xaNtRwTopList(_ forms: Any?, _ stbl: Any?, _ acc: Any?) -> Any? {
         let e = forms.0
         let hn = xaNtHeadName(e)
         let ne = ({
-            if (xaStrIn(hn, "struct", "defstruct") != nil &&
+            if ((xaStrIn(hn, "struct", "defstruct")) != nil &&
                 pairp(e.1) &&
                 xaProperListP(e) != nil &&
                 xaNtCarrierP(e) == nil) {
                 let tpset = xaStrListToAvl(nth(2, xaParseTypeHdr(nth(1, e), "Struct error")), nil)
                 let fs = xaMacRewriteFieldsTypePromote(xaMacStructFieldsInWith(e, stbl, tpset), stbl, tpset, nil)
                 return (e.0, (nth(1, e), xaNtRwParams(fs, stbl, nil)))
-            } else if (xaStrIn(hn, "data", "defdata") != nil && pairp(e.1) && xaProperListP(e) != nil) {
+            } else if ((xaStrIn(hn, "data", "defdata")) != nil && pairp(e.1) && xaProperListP(e) != nil) {
                 let tpset = xaStrListToAvl(nth(2, xaParseTypeHdr(nth(1, e), "Data error")), nil)
                 return (e.0, (nth(1, e), xaNtRwTopVariants(e.1.1, stbl, tpset, nil)))
             } else {
@@ -2442,7 +2449,7 @@ func xaNtAffineAccName(_ hn: Any?, _ ns: Any?, _ st: Any?) -> Any? {
         return (pairp(rep) &&
             pairp(m) &&
             hn == n + "-" + nth(4, m) &&
-            (nth(2, rep) != nil || xaNtAmpBase(rep.0) != nil))
+            ((nth(2, rep)) != nil || xaNtAmpBase(rep.0) != nil))
     }()) != nil {
         return ns.0
     } else {
@@ -2491,7 +2498,7 @@ func xaNtUnprojArgs(_ args: Any?, _ st: Any?, _ vars: Any?, _ acc: Any?) -> Any?
         return args
     } else if pairp(args) == nil {
         return xaRevPrepend(acc, args)
-    } else if xaNtProjCallP(args.0, st, vars) != nil {
+    } else if (xaNtProjCallP(args.0, st, vars)) != nil {
         return xaNtUnprojArgs(args.1, st, vars, (xaNtProjRoot(args.0, st, vars), acc))
     } else {
         return xaNtUnprojArgs(args.1, st, vars, (args.0, acc))

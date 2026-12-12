@@ -70,10 +70,10 @@ func xarErlRenderDefun(_ form: Any?, _ isLocal: Any?, _ isMacro: Any?, _ env0: A
     let ens = (hasRpred != nil ? (rpred, ens0) : ens0)
     let retTy = (hasRet != nil ? xarErlRenderType(retTyExpr, env1, stblTp, tpset) : nil)
     let uniqAll = ((hasRet != nil && xarTyIsUniqueP(retTyExpr) != nil) ? xarAppendFast(uniqPs, ["-> " + String(retTyExpr)]) : uniqPs)
-    let specCmt = ((hasRet != nil || xarErlHasAnyTypeP(ptypes) != nil) ? "% -spec " + fnName + "(" + xarErlFmtSpecParams(ptypes, nil) + ") -> " + (hasRet != nil ? retTy : "any()") + ".\n" : "")
+    let specCmt = ((hasRet != nil || xarErlHasAnyTypeP(ptypes) != nil) ? "% -spec " + fnName + "(" + xarErlFmtSpecParams(ptypes, nil) + ") -> " + ((hasRet != nil ? retTy : "any()")) + ".\n" : "")
     let bounds = xarTparamBounds(tparams, xarHdrConstraints(cadr(form)), nil)
     let benv = [[:], [:], kw, cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)]
-    let reqCmt = ({
+    let reqCmt = (({
         if xarAnyBoundsP(bounds) != nil {
             return "% requires: " + xarSanitizeComment(
                 xarBoundsNoteIn(xarPascalTparams(tparams, kw, nil), bounds, benv, stbl, kw, "py", nil),
@@ -82,7 +82,7 @@ func xarErlRenderDefun(_ form: Any?, _ isLocal: Any?, _ isMacro: Any?, _ env0: A
         } else {
             return ""
         }
-    }()) + xarT15ErlWhereComment(cadr(form), env1, stblTp)
+    }())) + xarT15ErlWhereComment(cadr(form), env1, stblTp)
     let locCmt = ({
         if isMacro != nil {
             return "% @macro\n"
@@ -407,7 +407,7 @@ func xarErlTvarUsedListP(_ tp: Any?, _ xs: Any?) -> Any? {
     if xs == nil {
         return nil
     } else if pairp(xs) {
-        if xarErlTvarUsedP(tp, xs.0) != nil {
+        if (xarErlTvarUsedP(tp, xs.0)) != nil {
             return true
         } else {
             return xarErlTvarUsedListP(tp, xs.1)
@@ -430,25 +430,25 @@ func xarErlTvarUsedP(_ tp: Any?, _ ty: Any?) -> Any? {
         let (_isb, hn) = xarStripBang(stringDowncase(String(ty.0)))
         let args = ty.1
         if (hn == "list" || hn == "vec" || hn == "pvec" || hn == "?") {
-            return (pairp(args) && xarErlTvarUsedP(tp, args.0) != nil)
-        } else if xarStrEq2(hn, "map", "pair") != nil {
-            return ((pairp(args) && xarErlTvarUsedP(tp, args.0) != nil) ||
-                (pairp(args) && pairp(args.1) && xarErlTvarUsedP(tp, cadr(args)) != nil))
-        } else if xarStrEq2(hn, "values", "tuple") != nil {
-            return (xarProperListP(args) != nil && xarErlTvarUsedListP(tp, args) != nil)
+            return (pairp(args) && (xarErlTvarUsedP(tp, args.0)) != nil)
+        } else if (xarStrEq2(hn, "map", "pair")) != nil {
+            return ((pairp(args) && (xarErlTvarUsedP(tp, args.0)) != nil) ||
+                (pairp(args) && pairp(args.1) && (xarErlTvarUsedP(tp, cadr(args))) != nil))
+        } else if (xarStrEq2(hn, "values", "tuple")) != nil {
+            return (xarProperListP(args) != nil && (xarErlTvarUsedListP(tp, args)) != nil)
         } else if hn == "future" {
             return nil
-        } else if xarStrEq2(hn, "fn", "function") != nil {
-            return ((pairp(args) && xarProperListP(args.0) != nil && xarErlTvarUsedListP(tp, args.0) != nil) ||
-                (pairp(args) && pairp(args.1) && xarErlTvarUsedP(tp, cadr(args)) != nil))
+        } else if (xarStrEq2(hn, "fn", "function")) != nil {
+            return ((pairp(args) && xarProperListP(args.0) != nil && (xarErlTvarUsedListP(tp, args.0)) != nil) ||
+                (pairp(args) && pairp(args.1) && (xarErlTvarUsedP(tp, cadr(args))) != nil))
         } else if hn == "struct" {
-            return (pairp(args) && args.1 == nil && xarErlTvarUsedP(tp, args.0) != nil)
+            return (pairp(args) && args.1 == nil && (xarErlTvarUsedP(tp, args.0)) != nil)
         } else if hn == "or" {
-            return (xarProperListP(args) != nil && xarErlTvarUsedListP(tp, args) != nil)
+            return (xarProperListP(args) != nil && (xarErlTvarUsedListP(tp, args)) != nil)
         } else if hn == "pid" {
             return nil
         } else {
-            return (xarProperListP(args) != nil && xarErlTvarUsedListP(tp, args) != nil)
+            return (xarProperListP(args) != nil && (xarErlTvarUsedListP(tp, args)) != nil)
         }
     } else {
         return nil
@@ -462,7 +462,7 @@ func xarErlAliasTparamsVars(_ tps: Any?, _ ty: Any?, _ acc: Any?) -> Any? {
     } else {
         let tp = tps.0
         let v0 = xarErlTvarName(tp)
-        let v = ((xarErlTvarUsedP(tp, ty) != nil || (Int64(v0.count) > 0 && v0[0] == 95)) ? v0 : "_" + v0)
+        let v = (((xarErlTvarUsedP(tp, ty)) != nil || (Int64(v0.count) > 0 && v0[0] == 95)) ? v0 : "_" + v0)
         return xarErlAliasTparamsVars(tps.1, ty, (v, acc))
     }
 }
@@ -472,7 +472,7 @@ func xarErlTypeSafeListP(_ xs: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _
     if xs == nil {
         return true
     } else if pairp(xs) {
-        if xarErlTypeSafeP(xs.0, env, stbl, tpset, safeSet) != nil {
+        if (xarErlTypeSafeP(xs.0, env, stbl, tpset, safeSet)) != nil {
             return xarErlTypeSafeListP(xs.1, env, stbl, tpset, safeSet)
         } else {
             return nil
@@ -488,7 +488,7 @@ func xarErlTypeSafeP(_ ty: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ saf
         return xarT15ErlRecordSafeP(ty, env, stbl, tpset, safeSet)
     } else if xarT18bDynTypeP(ty) != nil {
         return true
-    } else if xarT15ProjectionTrait(ty, stbl) != nil {
+    } else if (xarT15ProjectionTrait(ty, stbl)) != nil {
         return true
     } else if symbolp(ty) {
         let (isb, nm) = xarStripBang(stringDowncase(String(ty)))
@@ -511,14 +511,14 @@ func xarErlTypeSafeP(_ ty: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ saf
             } else {
                 return true
             }
-        } else if xarStrEq2(hn, "map", "pair") != nil {
+        } else if (xarStrEq2(hn, "map", "pair")) != nil {
             return ((pairp(args) ? xarErlTypeSafeP(args.0, env, stbl, tpset, safeSet) : true) != nil &&
                 ((pairp(args) && pairp(args.1)) ? xarErlTypeSafeP(cadr(args), env, stbl, tpset, safeSet) : true) != nil)
-        } else if xarStrEq2(hn, "values", "tuple") != nil {
-            return (xarProperListP(args) != nil && xarErlTypeSafeListP(args, env, stbl, tpset, safeSet) != nil)
+        } else if (xarStrEq2(hn, "values", "tuple")) != nil {
+            return (xarProperListP(args) != nil && (xarErlTypeSafeListP(args, env, stbl, tpset, safeSet)) != nil)
         } else if hn == "future" {
             return true
-        } else if xarStrEq2(hn, "fn", "function") != nil {
+        } else if (xarStrEq2(hn, "fn", "function")) != nil {
             return (((pairp(args) && xarProperListP(args.0) != nil) ? xarErlTypeSafeListP(args.0, env, stbl, tpset, safeSet) : true) != nil &&
                 ((pairp(args) && pairp(args.1)) ? xarErlTypeSafeP(cadr(args), env, stbl, tpset, safeSet) : true) != nil)
         } else if hn == "struct" {
@@ -528,7 +528,7 @@ func xarErlTypeSafeP(_ ty: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ saf
                 return true
             }
         } else if hn == "or" {
-            return (xarProperListP(args) != nil && xarErlTypeSafeListP(args, env, stbl, tpset, safeSet) != nil)
+            return (xarProperListP(args) != nil && (xarErlTypeSafeListP(args, env, stbl, tpset, safeSet)) != nil)
         } else if hn == "pid" {
             return true
         } else if xarPrimVecHeadP(hn) != nil {
@@ -540,7 +540,7 @@ func xarErlTypeSafeP(_ ty: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ saf
             return (!(isRem != nil) &&
                 n >= 0 &&
                 (safeSet.index(forKey: tatom + "/" + String(n)) != nil) &&
-                xarErlTypeSafeListP(vargs, env, stbl, tpset, safeSet) != nil)
+                (xarErlTypeSafeListP(vargs, env, stbl, tpset, safeSet)) != nil)
         }
     } else {
         return true
@@ -644,7 +644,7 @@ func xarErlFilterSafeOnce(_ entries: Any?, _ stbl: Any?, _ safeSet: Any?, _ next
         } else {
             let tpset = (tparams == nil ? nil : xarTparamStrsToSet(tparams, [:]))
             let stblTp = xarStblWithHdrParams(stbl, tpset, tparams0)
-            if xarErlTypeSafeP(target, eenv, stblTp, tpset, safeSet) != nil {
+            if (xarErlTypeSafeP(target, eenv, stblTp, tpset, safeSet)) != nil {
                 return xarErlFilterSafeOnce(
                     entries.1,
                     stbl,
@@ -703,7 +703,7 @@ func xarErlRenderTypeAlias(_ form: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?,
     let tvars = xarErlAliasTparamsVars(tparams, targetTy, nil)
     let rhs = xarErlRenderType(targetTy, env, stblTp, tpset)
     let ann = (annotate != nil ? xarErlAnnotateLine(form) : "")
-    let note = (xarT12RefineP(targetTy, stbl, xarEnvToModCtx(env)) != nil ? "% " + xarT12RefineNote(targetTy) + "\n" : "")
+    let note = ((xarT12RefineP(targetTy, stbl, xarEnvToModCtx(env))) != nil ? "% " + xarT12RefineNote(targetTy) + "\n" : "")
     let spos = (stbl == nil ? nil : stbl["__erl_safe_pos"])
     let pfx = ((spos != nil && (spos.index(forKey: posKey) != nil)) ? "-type " : "%% -type ")
     return ann + doc + note + pfx + tatom + "(" + stringJoin(tvars, ", ") + ") :: " + rhs + ".\n\n"
@@ -797,7 +797,7 @@ func xarErlRenderFormsLoop(_ forms: Any?, _ env: Any?, _ stbl: Any?, _ docs: Any
                     (code, fnAcc),
                     topAcc
                 )
-            } else if (xarStrEq2(hn, "struct", "defstruct") != nil &&
+            } else if ((xarStrEq2(hn, "struct", "defstruct")) != nil &&
                 flen >= 2 &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
                 let (rdecl, hcode, funs2) = xarErlRenderStruct(f, env, stbl, doc, annotate)
@@ -1256,7 +1256,7 @@ func xarErlTraitCallbacks(_ ms: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?, _ t
             stbl,
             kw,
             tpset,
-            ("% -callback " + xarErlFlatFnName(mraw, xarErlEnvCurmod(env), kw, stbl) + "(" + xarErlTraitPtys(params, env, stbl, tpset, nil) + ") -> " + (hasRet != nil ? xarErlRenderType(ret, env, stbl, tpset) : "any()") + ".\n", acc)
+            ("% -callback " + xarErlFlatFnName(mraw, xarErlEnvCurmod(env), kw, stbl) + "(" + xarErlTraitPtys(params, env, stbl, tpset, nil) + ") -> " + ((hasRet != nil ? xarErlRenderType(ret, env, stbl, tpset) : "any()")) + ".\n", acc)
         )
     }
 }
@@ -1272,7 +1272,7 @@ func xarErlRenderTrait(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ anno
         let cm = xarErlEnvCurmod(env)
         let tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
         let tbase = stbl["__trait_pascal_" + tkey, default: xarKeyBase(tkey)]
-        let tname = ((cm != nil && !(xarErlIsSingleModP(cm, stbl) != nil)) ? xarErlModAtom(cm, kw) + "__" + tbase : tbase)
+        let tname = ((cm != nil && !((xarErlIsSingleModP(cm, stbl)) != nil)) ? xarErlModAtom(cm, kw) + "__" + tbase : tbase)
         let tpset = (tyvar == "" ? nil : xarTparamStrsToSet([tyvar], [:]))
         let stblTp = xarStblWithTpset(stbl, tpset)
         let ann = (annotate != nil ? xarErlAnnotateLine(f) : "")
@@ -1389,7 +1389,7 @@ func xarErlStructKeyAtom(_ tkey: String, _ kw: Any?, _ stbl: Any?) -> String {
     let sl = xarLastSlashLoop(tkey, 0, Int64(tkey.count), -1)
     if (sl > 0 &&
         (sl + 1) < Int64(tkey.count) &&
-        xarModHasTypeP(sub(tkey, 0, sl), sub(tkey, sl + 1, Int64(tkey.count)), stbl) != nil) {
+        (xarModHasTypeP(sub(tkey, 0, sl), sub(tkey, sl + 1, Int64(tkey.count)), stbl)) != nil) {
         return xarErlFlatFnName(sub(tkey, sl + 1, Int64(tkey.count)), sub(tkey, 0, sl), kw, stbl)
     } else {
         return xarErlFlatFnName(tkey, nil, kw, stbl)
@@ -1407,9 +1407,9 @@ func xarErlTypeGuard(_ ty: Any?, _ vn: String, _ env: Any?, _ stbl: Any?) -> Str
     let tkey = xarErlImplResolveTkey(tlab, env, stbl)
     let vraws = (tkey == nil ? nil : stbl["__adt_vraws_" + tkey])
     let isStruct = (tkey != nil && (stbl.index(forKey: "__is_struct_" + tkey) != nil))
-    if xarStrEq2(tlab, "i64", "int") != nil {
+    if (xarStrEq2(tlab, "i64", "int")) != nil {
         return "is_integer(" + vn + ")"
-    } else if xarStrEq2(tlab, "num", "number") != nil {
+    } else if (xarStrEq2(tlab, "num", "number")) != nil {
         return "is_number(" + vn + ")"
     } else if tlab == "f64" {
         return "is_float(" + vn + ")"
@@ -1509,7 +1509,7 @@ func xarErlDispatchClauses(_ nm: String, _ tkey: String, _ mlow: String, _ recs:
         let last = recs.1 == nil
         let g = (last != nil ? "" : xarErlTypeGuard(ty, vn, ienv, stbl))
         let call = xarErlFlatFnName(xarImplBaseRawIn(tkey, imod, ty) + "-" + mlow, imod, kw, stbl) + "(" + stringJoin(vars, ", ") + ")"
-        let head = nm + "(" + stringJoin(vars, ", ") + ")" + (Int64(g.count) == 0 ? "" : " when " + g) + " ->\n    " + call + (last != nil ? ".\n\n" : ";\n")
+        let head = nm + "(" + stringJoin(vars, ", ") + ")" + ((Int64(g.count) == 0 ? "" : " when " + g)) + " ->\n    " + call + ((last != nil ? ".\n\n" : ";\n"))
         return xarErlDispatchClauses(nm, tkey, mlow, recs.1, vars, vn, env, kw, stbl, (head, acc))
     }
 }
@@ -1530,7 +1530,7 @@ func xarErlTraitDispatchers(_ mlows: Any?, _ tkey: String, _ recs: Any?, _ env: 
             env,
             stbl,
             ({
-                if (defs == nil || defs.1 == nil || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != nil)) {
+                if (defs == nil || defs.1 == nil || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil)) {
                     return acc
                 } else {
                     let d = (xarFilter(
@@ -1596,7 +1596,7 @@ func xarErlStubDefP(_ d: Any?, _ stbl: Any?) -> Bool {
 /// Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 /// last impl, the monomorphic forwarders under the trait's declaring module.
 func xarErlRenderImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ annotate: Any?) -> Any? {
-    if xarT15ImplP(f, env, stbl) != nil {
+    if (xarT15ImplP(f, env, stbl)) != nil {
         let cm = xarErlEnvCurmod(env)
         let tkey = xarResolveTraitKeyRaw(
             String(xarT15ImplTrait(f)),
@@ -1606,7 +1606,7 @@ func xarErlRenderImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ annot
             stbl
         )
         let recs = xarTraitImplRecs(tkey, stbl)
-        let ddisp = (xarImplIsLastRecP(f, cm, recs) != nil ? xarT18bErlDynDispatchers(tkey, recs, env, stbl) : "")
+        let ddisp = ((xarImplIsLastRecP(f, cm, recs)) != nil ? xarT18bErlDynDispatchers(tkey, recs, env, stbl) : "")
         return xarT15ErlRenderImpl(f, env, stbl, doc, annotate) + ddisp
     } else {
         let (traw, ty) = xarImplHdr(f)
@@ -1615,7 +1615,7 @@ func xarErlRenderImpl(_ f: Any?, _ env: Any?, _ stbl: Any?, _ doc: Any?, _ annot
         let tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
         let tmod = xarKeyMod(tkey)
         let tbase = stbl["__trait_pascal_" + tkey, default: xarKeyBase(tkey)]
-        let tname = ((tmod != nil && !(xarErlIsSingleModP(tmod, stbl) != nil)) ? xarErlModAtom(tmod, kw) + "__" + tbase : tbase)
+        let tname = ((tmod != nil && !((xarErlIsSingleModP(tmod, stbl)) != nil)) ? xarErlModAtom(tmod, kw) + "__" + tbase : tbase)
         let recs = xarTraitImplRecs(tkey, stbl)
         let impls = xarTraitImpls(tkey, stbl)
         let isLast = xarImplIsLastRecP(f, cm, recs)
@@ -1658,7 +1658,7 @@ func xarRenderErlProgramDocs(_ forms0: Any?, _ annotate: Any?, _ cases: Any?, _ 
         let stbl = (smod == nil ? stbl0 : stbl0.merging(["__erl_single_mod": smod]) { _, new in new })
         let modName = (smod == nil ? "alien_mod" : xarErlModAtom(smod, kw))
         let eff = xarFormatEffects(stats)
-        let banner = "% [Alien pure view (erlang) | " + String(df) + " fns, " + String(st) + " structs | " + String(ef) + " effectful]\n" + (eff == nil ? "" : "% effects: " + eff + "\n")
+        let banner = "% [Alien pure view (erlang) | " + String(df) + " fns, " + String(st) + " structs | " + String(ef) + " effectful]\n" + ((eff == nil ? "" : "% effects: " + eff + "\n"))
         let (funs, vars, exps) = xarErlCollectFunsLoop(forms, nil, xarModCtxEmpty(nil), kw, stbl, [:], [:], nil, [:])
         let env0 = xarErlEnvMake([:], [:], kw, nil, [:], [:], funs, vars)
         let (taEntries, taSeen) = xarErlCollectTypeAliasesLoop(forms, env0, stbl, "t:", 0, xarErlBuiltinTypeSet(), [:], nil)
@@ -1677,7 +1677,7 @@ func xarRenderErlProgramDocs(_ forms0: Any?, _ annotate: Any?, _ cases: Any?, _ 
         }())
         let expsAll = (topExprs == nil ? exps : xarAppendFast(exps, ["al_toplevel/0"]))
         let expTypeLine = (expTypes == nil ? "" : "-export_type([" + stringJoin(expTypes, ", ") + "]).\n")
-        let modHdr = "-module(" + modName + ").\n" + (expsAll == nil ? "-export([]).\n" : "-export([" + stringJoin(expsAll, ", ") + "]).\n") + expTypeLine + "\n"
+        let modHdr = "-module(" + modName + ").\n" + ((expsAll == nil ? "-export([]).\n" : "-export([" + stringJoin(expsAll, ", ") + "]).\n")) + expTypeLine + "\n"
         let recStr = bytesConcat(reverse(recAcc))
         let typeStr = bytesConcat(reverse(typeAcc))
         let fnStr = bytesConcat(reverse(fnAcc)) + topFn

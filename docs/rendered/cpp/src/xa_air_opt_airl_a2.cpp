@@ -5818,10 +5818,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("imm-i")) &&
         (xa_air_v_op_arg1(al_nth(int64_t{2}, args)) == int64_t{3})) {
         const auto lv = xa_air_ipa_lr_val_len(al_nth(int64_t{1}, args), lm1);
-        if (al_eq(lv, al_sym("top"))) {
-          return al_put(rm, d0, al_sym("bot"));
-        } else if (al_is_pair(lv) && al_eq(al_head(lv), al_sym("len"))) {
+        if (al_is_pair(lv) && al_eq(al_head(lv), al_sym("len"))) {
           return al_put(rm, d0, al_cons(al_tail(lv), al_tail(lv)));
+        } else if (al_has(rm, d0)) {
+          return al_del(rm, d0);
         } else {
           return rm;
         }

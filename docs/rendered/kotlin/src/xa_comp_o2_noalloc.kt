@@ -7,7 +7,7 @@ fun xaO2HasRawStructDefuns(names: Any?, funs: Any?): Any? {
         return null
     } else {
         val frec = (xaSbGet(names.first, funs)).second
-        if (xaO2HasRawStructLoop(nth(3L, frec)) != null) {
+        if ((xaO2HasRawStructLoop(nth(3L, frec))) != null) {
             return true
         } else {
             return xaO2HasRawStructDefuns(names.second, funs)
@@ -19,7 +19,7 @@ fun xaO2HasRawStructDefuns(names: Any?, funs: Any?): Any? {
 // `vec-ref` assumptions.
 fun xaO2ModHasRawStructP(mod: Any?): Any? {
     return (xaCmodXcmobjpfx(mod).size > 0L ||
-        xaO2HasRawStructDefuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod)) != null ||
+        (xaO2HasRawStructDefuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod))) != null ||
         xaO2HasRawStructLoop(xaCmodXcmtops(mod)) != null)
 }
 
@@ -42,7 +42,7 @@ fun xaO2NoallocBuiltin2P(hn: Any?, args: Any?, hasraw: Any?): Any? {
         return nth(1L, args) == 0L
     } else {
         return (xaWordPure2P(hn) != null ||
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "eq",
                 "fx+",
@@ -67,7 +67,7 @@ fun xaO2NoallocBuiltin2P(hn: Any?, args: Any?, hasraw: Any?): Any? {
                 "bytes-find-html-special",
                 "i32-vec-ref",
                 "u8-vec-ref"
-            ) != null)
+            )) != null)
     }
 }
 
@@ -86,7 +86,7 @@ fun xaO2NoallocBuiltinP(hn: Any?, args: Any?, hasraw: Any?): Any? {
         }
         else -> {
             return (argc == 3L &&
-                xaStrIn(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != null)
+                (xaStrIn(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")) != null)
         }
     }
 }
@@ -253,7 +253,7 @@ fun xaO2NoallocBodyLoop(stk: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any?
                                             return null
                                         }
                                     }
-                                    xaSbHasP(hn, curset) != null -> {
+                                    (xaSbHasP(hn, curset)) != null -> {
                                         return xaO2NoallocBodyLoop(xaPushExprsWith(shad, rem, args), funs, curset, hasraw)
                                     }
                                     else -> {
@@ -261,7 +261,7 @@ fun xaO2NoallocBodyLoop(stk: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any?
                                     }
                                 }
                             }
-                            xaO2NoallocBuiltinP(hn, args, hasraw) != null -> {
+                            (xaO2NoallocBuiltinP(hn, args, hasraw)) != null -> {
                                 return xaO2NoallocBodyLoop(xaPushExprsWith(shad, rem, args), funs, curset, hasraw)
                             }
                             else -> {
@@ -317,7 +317,7 @@ fun xaO2NoallocSeedWith(names: Any?, funs: Any?, hasraw: Any?, mresTbl: Any?, ca
                 val mres = if (mhit != null) mhit else xaAnalyzeFnBodyWith(params, body)
                 if (mres.first == null &&
                     (nth(1L, mres)) == null &&
-                    xaO2NoallocBodyOkP(params, body, funs, null, hasraw) != null) {
+                    (xaO2NoallocBodyOkP(params, body, funs, null, hasraw)) != null) {
                     return xaO2NoallocSeedWith(
                         names.second,
                         funs,
@@ -345,7 +345,7 @@ fun xaO2NoallocFixptStep(todo: Any?, funs: Any?, curset: Any?, hasraw: Any?, nex
     } else {
         val fn = todo.first
         val frec = xaSbGetVal(fn, funs)
-        if (xaO2NoallocBodyOkP(nth(2L, frec), nth(3L, frec), funs, curset, hasraw) != null) {
+        if ((xaO2NoallocBodyOkP(nth(2L, frec), nth(3L, frec), funs, curset, hasraw)) != null) {
             return xaO2NoallocFixptStep(
                 todo.second,
                 funs,
@@ -454,7 +454,7 @@ fun xaO2TotalCandOkP(it: Any?, tset: Any?, funs: Any?, ftypes: Any?, stypes: Any
     val sfenv0 = nth(4L, it)
     val rtype = nth(5L, it)
     val tstate = listOf(fn, ftypes, stypes, null, "sound", funs)
-    return (xaO2TfLoop(
+    return ((xaO2TfLoop(
             xaO2TfPushXs(body, lex0, tenv0, sfenv0, null),
             tset,
             tstate,
@@ -463,9 +463,9 @@ fun xaO2TotalCandOkP(it: Any?, tset: Any?, funs: Any?, ftypes: Any?, stypes: Any
             stypes,
             globs,
             null
-        ) != null &&
+        )) != null &&
         (!(rtype == 1L) ||
-            xaO2StrictFixnumP(xaTypLastExpr(body), sfenv0, lex0, tenv0, tstate, tset, globs) != null))
+            (xaO2StrictFixnumP(xaTypLastExpr(body), sfenv0, lex0, tenv0, tstate, tset, globs)) != null))
 }
 
 // Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
@@ -475,7 +475,7 @@ fun xaO2TotalPrefilter(cands: Any?, candset: Any?, funs: Any?, ftypes: Any?, sty
         return reverse(acc)
     } else {
         val it = cands.first
-        if (xaO2TotalCandOkP(it, candset, funs, ftypes, stypes, globs) != null) {
+        if ((xaO2TotalCandOkP(it, candset, funs, ftypes, stypes, globs)) != null) {
             return xaO2TotalPrefilter(cands.second, candset, funs, ftypes, stypes, globs, Pair(it, acc))
         } else {
             return xaO2TotalPrefilter(cands.second, candset, funs, ftypes, stypes, globs, acc)
@@ -491,7 +491,7 @@ fun xaO2TotalRoundStep(todo: Any?, curset: Any?, funs: Any?, ftypes: Any?, stype
     } else {
         val it = todo.first
         val fn = nth(0L, it)
-        if (xaO2TotalCandOkP(it, curset, funs, ftypes, stypes, globs) != null) {
+        if ((xaO2TotalCandOkP(it, curset, funs, ftypes, stypes, globs)) != null) {
             return xaO2TotalRoundStep(
                 todo.second,
                 curset,
@@ -597,8 +597,8 @@ fun xaO2TotalGuardFree(names: Any?, totaltbl: Any?, ftypes: Any?, acc: Any?): An
     } else {
         val fn = names.first
         val fhit = xaSbGetVal(fn, ftypes)
-        val keep = (xaSbHasP(fn, totaltbl) != null &&
-            xaO2PtypesGuardFreeP(if (fhit == null) null else fhit.first) != null)
+        val keep = ((xaSbHasP(fn, totaltbl)) != null &&
+            (xaO2PtypesGuardFreeP(if (fhit == null) null else fhit.first)) != null)
         return xaO2TotalGuardFree(
             names.second,
             totaltbl,
@@ -773,7 +773,7 @@ fun xaO2BceAddLtbnd(nm: Any?, bnd: Any?, ltbnd: Any?): Any? {
 // Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names.
 fun xaO2BceAddLelen(nm: Any?, vk: Any?, lelen: Any?): Any? {
     val cur = xaSbGetVal(nm, lelen)
-    if (xaStrInListP(vk, cur) != null) {
+    if ((xaStrInListP(vk, cur)) != null) {
         return lelen
     } else {
         return xaAvlPut(nm, Pair(vk, cur), lelen)
@@ -841,7 +841,8 @@ fun xaO2BceFxCmpOpP(hn: Any?): Any? {
 
 // Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`).
 fun xaO2BceKnownFixP(nm: Any?, benv: Any?): Any? {
-    return (xaTypEnvGet(nm, xaO2BceEnvTenv(benv)) == 1L || xaO2BceAvlTrue(nm, xaO2BceEnvGe0(benv)) != null)
+    return (xaTypEnvGet(nm, xaO2BceEnvTenv(benv)) == 1L ||
+        (xaO2BceAvlTrue(nm, xaO2BceEnvGe0(benv))) != null)
 }
 
 // Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`.
@@ -851,7 +852,7 @@ fun xaO2BceLenCallVar(expr: Any?, shad: Any?, funs: Any?, mset: Any?): Any? {
         val a0 = nth(1L, expr)
         val ltp = xaO2BceLenOpTyp(hn)
         if (ltp != null &&
-            xaO2BceUnshadBiP(hn, shad, funs) != null &&
+            (xaO2BceUnshadBiP(hn, shad, funs)) != null &&
             symbolp(a0) &&
             !(a0.toString() == "t") &&
             !(a0.toString() == "nil") &&
@@ -880,7 +881,7 @@ fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, fu
                 val nm2 = e2.toString()
                 val ntenv2 = if (isfx != null) xaAvlPut(nm2, 1L, tenv) else tenv
                 val nge2 = run {
-                    if ((isfx != null || xaO2BceKnownFixP(nm2, benv) != null) &&
+                    if ((isfx != null || (xaO2BceKnownFixP(nm2, benv)) != null) &&
                         ((cop == "lt" && e1 >= -1L) || (cop == "le" && e1 >= 0L))) {
                         xaAvlPut(nm2, true, ge0)
                     } else {
@@ -898,7 +899,7 @@ fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, fu
         else -> {
             val nm = e1.toString()
             val ntenv = if (isfx != null) xaAvlPut(nm, 1L, tenv) else tenv
-            val isfix = (isfx != null || xaO2BceKnownFixP(nm, benv) != null)
+            val isfix = (isfx != null || (xaO2BceKnownFixP(nm, benv)) != null)
             when {
                 (numberp(e2) && xaFixnumFits(e2) != null) -> {
                     val ub = if (cop == "lt") e2 - 1L else e2
@@ -924,7 +925,7 @@ fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, fu
                         }
                         (pairp(e2) && symbolp(e2.first) && xaListLen(e2.second) == 2L) -> {
                             val rhn = e2.first.toString()
-                            if ((rhn == "fx-" || rhn == "-") && xaO2BceUnshadBiP(rhn, shad, funs) != null) {
+                            if ((rhn == "fx-" || rhn == "-") && (xaO2BceUnshadBiP(rhn, shad, funs)) != null) {
                                 val ra0 = nth(1L, e2)
                                 val rk = nth(2L, e2)
                                 if (numberp(rk) && rk >= 0L && xaFixnumFits(rk) != null) {
@@ -936,7 +937,7 @@ fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, fu
                                         }
                                         (symbolp(ra0) &&
                                             (xaSbHasP(ra0.toString(), mset)) == null &&
-                                            xaO2BceAvlTrue(ra0.toString(), ge0) != null) -> {
+                                            (xaO2BceAvlTrue(ra0.toString(), ge0)) != null) -> {
                                             return xaO2BceEnvMk(
                                                 shad,
                                                 ntenv,
@@ -982,7 +983,7 @@ fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, m
             xaFixnumFits(e2) != null) -> {
             val nm = e1.toString()
             val ntenv = if (isfx != null) xaAvlPut(nm, 1L, tenv) else tenv
-            if (isfx != null || xaO2BceKnownFixP(nm, benv) != null) {
+            if (isfx != null || (xaO2BceKnownFixP(nm, benv)) != null) {
                 return xaO2BceEnvMk(
                     shad,
                     ntenv,
@@ -1002,7 +1003,7 @@ fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, m
             xaFixnumFits(e1) != null) -> {
             val nm = e2.toString()
             val ntenv = if (isfx != null) xaAvlPut(nm, 1L, tenv) else tenv
-            if (isfx != null || xaO2BceKnownFixP(nm, benv) != null) {
+            if (isfx != null || (xaO2BceKnownFixP(nm, benv)) != null) {
                 return xaO2BceEnvMk(
                     shad,
                     ntenv,
@@ -1020,7 +1021,7 @@ fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, m
             if (lc2 != null) {
                 val nm = e1.toString()
                 val ntenv = if (isfx != null) xaAvlPut(nm, 1L, tenv) else tenv
-                if (isfx != null || xaO2BceKnownFixP(nm, benv) != null) {
+                if (isfx != null || (xaO2BceKnownFixP(nm, benv)) != null) {
                     return xaO2BceEnvMk(
                         shad,
                         ntenv,
@@ -1037,7 +1038,7 @@ fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, m
                 if (lc1 != null) {
                     val nm = e2.toString()
                     val ntenv = if (isfx != null) xaAvlPut(nm, 1L, tenv) else tenv
-                    if (isfx != null || xaO2BceKnownFixP(nm, benv) != null) {
+                    if (isfx != null || (xaO2BceKnownFixP(nm, benv)) != null) {
                         return xaO2BceEnvMk(
                             shad,
                             ntenv,
@@ -1091,7 +1092,7 @@ fun xaO2BceNarrowLoop(wl: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
                 ((hn == "not" || hn == "null") &&
                     pairp(args) &&
                     args.second == null &&
-                    xaO2BceUnshadBiP(hn, shad, funs) != null) -> {
+                    (xaO2BceUnshadBiP(hn, shad, funs)) != null) -> {
                     return xaO2BceNarrowLoop(Pair(Pair(args.first, wt == null), rem), benv, funs, mset)
                 }
                 (xaO2BceUnshadBiP(hn, shad, funs)) == null -> {
@@ -1153,8 +1154,8 @@ fun xaO2BceNarrow(tst: Any?, wt: Any?, benv: Any?, funs: Any?, mset: Any?): Any?
 
 // Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow.
 fun xaO2BceVarBoundedP(nm: Any?, benv: Any?): Any? {
-    if (xaO2BceAvlTrue(nm, xaO2BceEnvLelen(benv)) != null ||
-        xaO2BceAvlTrue(nm, xaO2BceEnvMaxk(benv)) != null) {
+    if ((xaO2BceAvlTrue(nm, xaO2BceEnvLelen(benv))) != null ||
+        (xaO2BceAvlTrue(nm, xaO2BceEnvMaxk(benv))) != null) {
         return true
     } else {
         val hit = xaAvlGet(nm, xaO2BceEnvLtbnd(benv))
@@ -1176,8 +1177,8 @@ fun xaO2BceLtbndBoundedP(bnds: Any?, benv: Any?): Any? {
             return true
         } else {
             val bnm = b.second
-            if (xaO2BceAvlTrue(bnm, xaO2BceEnvLelen(benv)) != null ||
-                xaO2BceAvlTrue(bnm, xaO2BceEnvMaxk(benv)) != null) {
+            if ((xaO2BceAvlTrue(bnm, xaO2BceEnvLelen(benv))) != null ||
+                (xaO2BceAvlTrue(bnm, xaO2BceEnvMaxk(benv))) != null) {
                 return true
             } else {
                 return xaO2BceLtbndBoundedP(bnds.second, benv)
@@ -1198,7 +1199,7 @@ fun xaO2BceExprBoundedP(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
         }
         (pairp(expr) && symbolp(expr.first) && pairp(expr.second) && expr.second.second == null) -> {
             val hn = expr.first.toString()
-            return (xaO2BceGe0LenOpP(hn) != null && xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) != null)
+            return (xaO2BceGe0LenOpP(hn) != null && (xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs)) != null)
         }
         else -> {
             return null
@@ -1215,15 +1216,15 @@ fun xaO2BceAddGe0PairP(a: Any?, k: Any?, benv: Any?, funs: Any?, mset: Any?): An
         numberp(a) -> {
             return (a >= 0L &&
                 xaFixnumFits(a) != null &&
-                run {
+                (run {
                     val s = a + k
                     (s >= 0L && xaFixnumFits(s) != null)
-                } != null)
+                }) != null)
         }
         else -> {
             return (k <= 1024L &&
-                xaO2BceExprBoundedP(a, benv, funs, mset) != null &&
-                if (symbolp(a)) xaO2BceAvlTrue(a.toString(), xaO2BceEnvGe0(benv)) else pairp(a) != null)
+                (xaO2BceExprBoundedP(a, benv, funs, mset)) != null &&
+                (if (symbolp(a)) xaO2BceAvlTrue(a.toString(), xaO2BceEnvGe0(benv)) else pairp(a)) != null)
         }
     }
 }
@@ -1253,8 +1254,8 @@ fun xaO2BceArgGe0P(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
                     return xaO2BceGe0LenOpP(hn)
                 }
                 (argc == 2L && (hn == "fx+" || hn == "+")) -> {
-                    return (xaO2BceAddGe0PairP(args.first, nth(1L, args), benv, funs, mset) != null ||
-                        xaO2BceAddGe0PairP(nth(1L, args), args.first, benv, funs, mset) != null)
+                    return ((xaO2BceAddGe0PairP(args.first, nth(1L, args), benv, funs, mset)) != null ||
+                        (xaO2BceAddGe0PairP(nth(1L, args), args.first, benv, funs, mset)) != null)
                 }
                 else -> {
                     return null
@@ -1281,7 +1282,7 @@ fun xaO2BceExprLelenPairs(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? 
         }
         (pairp(expr) && symbolp(expr.first) && xaListLen(expr.second) == 2L) -> {
             val hn = expr.first.toString()
-            if ((hn == "fx-" || hn == "-") && xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs) != null) {
+            if ((hn == "fx-" || hn == "-") && (xaO2BceUnshadBiP(hn, xaO2BceEnvShad(benv), funs)) != null) {
                 val c = nth(2L, expr)
                 if (numberp(c) && c >= 0L && c <= 1024L) {
                     val a0 = nth(1L, expr)
@@ -1292,7 +1293,7 @@ fun xaO2BceExprLelenPairs(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? 
                         }
                         symbolp(a0) -> {
                             val hit = xaAvlGet(a0.toString(), xaO2BceEnvLelen(benv))
-                            if (hit != null && xaO2BceAvlTrue(a0.toString(), xaO2BceEnvGe0(benv)) != null) {
+                            if (hit != null && (xaO2BceAvlTrue(a0.toString(), xaO2BceEnvGe0(benv))) != null) {
                                 return xaO2BceWrapAnyVars(hit.second, null)
                             } else {
                                 return null
@@ -1507,7 +1508,7 @@ fun xaO2BceBindOneFact(vn: Any?, rhs: Any?, outerBenv: Any?, curBenv: Any?, tsta
     } else {
         val rt = xaTypInferVal(rhs, xaO2BceEnvTenv(outerBenv), tstate)
         val ntenv = xaAvlPut(vn, rt, xaO2BceEnvTenv(curBenv))
-        val nge0 = if (xaO2BceArgGe0P(rhs, outerBenv, funs, mset) != null) xaAvlPut(vn, true, xaO2BceEnvGe0(curBenv)) else xaO2BceEnvGe0(curBenv)
+        val nge0 = if ((xaO2BceArgGe0P(rhs, outerBenv, funs, mset)) != null) xaAvlPut(vn, true, xaO2BceEnvGe0(curBenv)) else xaO2BceEnvGe0(curBenv)
         val ps = xaO2BceExprLelenPairs(rhs, outerBenv, funs, mset)
         val nlel = xaO2BceAddLelenList(vn, ps, xaO2BceEnvLelen(curBenv))
         val nltb = run {
@@ -1605,7 +1606,7 @@ fun xaO2BceSelfFilterLelen(pairs: Any?, args: Any?, pnames: Any?, pshad: Any?, a
         return reverse(acc)
     } else {
         val pr = pairs.first
-        if (xaO2BceSelfPairOkP(args, pnames, pr.first, pr.second, pshad) != null) {
+        if ((xaO2BceSelfPairOkP(args, pnames, pr.first, pr.second, pshad)) != null) {
             return xaO2BceSelfFilterLelen(pairs.second, args, pnames, pshad, Pair(pr, acc))
         } else {
             return xaO2BceSelfFilterLelen(pairs.second, args, pnames, pshad, acc)
@@ -1623,17 +1624,17 @@ fun xaO2BceFilterExtLelen(pairs: Any?, args: Any?, ptypes: Any?, benv: Any?, fun
         val k = pr.second
         val ak = nth(k, args)
         val ok = (symbolp(ak) &&
-            run {
+            (run {
                 val vnm = ak.toString()
                 (!(vnm == "t") &&
                     !(vnm == "nil") &&
                     (xaSbHasP(vnm, mset)) == null &&
-                    run {
+                    (run {
                         val ps = xaO2BceExprLelenPairs(nth(j, args), benv, funs, mset)
                         val pt_k = if (ptypes == null) 0L else nth(k, ptypes)
                         xaO2BceLelenMatchVkP(ps, vnm, pt_k, xaO2BceEnvTenv(benv))
-                    } != null)
-            } != null)
+                    }) != null)
+            }) != null)
         if (ok != null) {
             return xaO2BceFilterExtLelen(pairs.second, args, ptypes, benv, funs, mset, Pair(pr, acc))
         } else {
@@ -1649,7 +1650,7 @@ fun xaO2BceSelfLelenUbP(ltb: Any?, pshad: Any?, ge0: Any?, lepairs: Any?, pnames
     } else {
         val b = ltb.first
         if (b.first == "len") {
-            if (xaStrInListP(b.second, pnames) != null && (xaSbHasP(b.second, pshad)) == null) {
+            if ((xaStrInListP(b.second, pnames)) != null && (xaSbHasP(b.second, pshad)) == null) {
                 return true
             } else {
                 return xaO2BceSelfLelenUbP(ltb.second, pshad, ge0, lepairs, pnames)
@@ -1657,8 +1658,8 @@ fun xaO2BceSelfLelenUbP(ltb: Any?, pshad: Any?, ge0: Any?, lepairs: Any?, pnames
         } else {
             val bj = b.second
             if ((xaSbHasP(bj, pshad)) == null &&
-                xaO2BceAvlTrue(bj, ge0) != null &&
-                xaO2BceHasPjInPairsP(bj, pnames, lepairs) != null) {
+                (xaO2BceAvlTrue(bj, ge0)) != null &&
+                (xaO2BceHasPjInPairsP(bj, pnames, lepairs)) != null) {
                 return true
             } else {
                 return xaO2BceSelfLelenUbP(ltb.second, pshad, ge0, lepairs, pnames)
@@ -1712,9 +1713,9 @@ fun xaO2BceSelfStepGe0P(arg: Any?, pn: Any?, pshad: Any?, benv: Any?, lepairs: A
                 if (numberp(k) && k >= 1L && k <= 1024L) {
                     val lhit = xaAvlGet(pn, xaO2BceEnvLtbnd(benv))
                     val ge0 = xaO2BceEnvGe0(benv)
-                    return (xaO2BceAvlTrue(pn, ge0) != null &&
-                        (xaO2BceAvlTrue(pn, xaO2BceEnvMaxk(benv)) != null ||
-                            (lhit != null && xaO2BceSelfLelenUbP(lhit.second, pshad, ge0, lepairs, pnames) != null)))
+                    return ((xaO2BceAvlTrue(pn, ge0)) != null &&
+                        ((xaO2BceAvlTrue(pn, xaO2BceEnvMaxk(benv))) != null ||
+                            (lhit != null && (xaO2BceSelfLelenUbP(lhit.second, pshad, ge0, lepairs, pnames)) != null)))
                 } else {
                     return null
                 }
@@ -1751,7 +1752,7 @@ fun xaO2BceMergeSelfGe0(flags: Any?, args: Any?, ps: Any?, pnames: Any?, pshad: 
             val pn = ps.first
             val ok = ((symbolp(a0) && a0.toString() == pn && (xaSbHasP(pn, pshad)) == null) ||
                 (numberp(a0) && a0 >= 0L && xaFixnumFits(a0) != null) ||
-                xaO2BceSelfStepGe0P(a0, pn, pshad, benv, lepairs, funs, pnames) != null)
+                (xaO2BceSelfStepGe0P(a0, pn, pshad, benv, lepairs, funs, pnames)) != null)
             return xaO2BceMergeSelfGe0(
                 flags.second,
                 args.second,
@@ -1797,7 +1798,7 @@ fun xaO2BceMarkEsc(nm: Any?, tbl: Any?): Any? {
         ent == null -> {
             return tbl
         }
-        nth(0L, ent) != null -> {
+        (nth(0L, ent)) != null -> {
             return tbl
         }
         else -> {
@@ -1828,7 +1829,7 @@ fun xaO2BceRecordCall(hn: Any?, args: Any?, curfn: Any?, mode: Any?, benv: Any?,
         ent == null -> {
             return tbl
         }
-        nth(0L, ent) != null -> {
+        (nth(0L, ent)) != null -> {
             return tbl
         }
         else -> {
@@ -1938,7 +1939,7 @@ fun xaO2BcePushCond(cls: Any?, benv: Any?, pshad: Any?, funs: Any?, globs: Any?,
             val cbody = cl.second
             val isdef = xaO2TfCondKwP(tst, xaO2BceEnvShad(benv), funs, globs)
             val tbenv = if (isdef != null) benv else xaO2BceNarrow(tst, true, benv, funs, mset)
-            val nbenv = if (isdef != null || xaCondIsDefaultP(tst, xaAvlGet("t", xaO2BceEnvShad(benv))) != null) benv else xaO2BceNarrow(tst, null, benv, funs, mset)
+            val nbenv = if (isdef != null || (xaCondIsDefaultP(tst, xaAvlGet("t", xaO2BceEnvShad(benv)))) != null) benv else xaO2BceNarrow(tst, null, benv, funs, mset)
             val s1 = xaO2BcePushList(cbody, tbenv, pshad, stk)
             val s2 = if (isdef != null) s1 else Pair(listOf(tst, benv, pshad), s1)
             return xaO2BcePushCond(cls.second, nbenv, pshad, funs, globs, mset, s2)
@@ -1989,7 +1990,7 @@ fun xaO2BcePushListTbl(xs: Any?, benv: Any?, pshad: Any?, tbl: Any?, stk: Any?):
             benv,
             pshad,
             tbl,
-            if (pairp(x) || (symbolp(x) && xaSbHasP(x.toString(), tbl) != null)) Pair(listOf(x, benv, pshad), stk) else stk
+            if (pairp(x) || (symbolp(x) && (xaSbHasP(x.toString(), tbl)) != null)) Pair(listOf(x, benv, pshad), stk) else stk
         )
     }
 }
@@ -2009,7 +2010,7 @@ fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?
         when {
             symbolp(expr) -> {
                 val nm = expr.toString()
-                if (xaSbHasP(nm, tbl) != null && (xaSbHasP(nm, shad)) == null) {
+                if ((xaSbHasP(nm, tbl)) != null && (xaSbHasP(nm, shad)) == null) {
                     return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, xaO2BceMarkEsc(nm, tbl))
                 } else {
                     return xaO2BceScanLoop(rem, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
@@ -2057,7 +2058,7 @@ fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?
                                 val s1 = run {
                                     if (argc == 3L) {
                                         val e2 = nth(2L, args)
-                                        if (pairp(e2) || (symbolp(e2) && xaSbHasP(e2.toString(), tbl) != null)) {
+                                        if (pairp(e2) || (symbolp(e2) && (xaSbHasP(e2.toString(), tbl)) != null)) {
                                             Pair(listOf(e2, xaO2BceNarrow(tst, null, benv, funs, mset), pshad), rem)
                                         } else {
                                             rem
@@ -2067,9 +2068,9 @@ fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?
                                     }
                                 }
                                 val e1 = nth(1L, args)
-                                val s2 = if (pairp(e1) || (symbolp(e1) && xaSbHasP(e1.toString(), tbl) != null)) Pair(listOf(e1, xaO2BceNarrow(tst, true, benv, funs, mset), pshad), s1) else s1
+                                val s2 = if (pairp(e1) || (symbolp(e1) && (xaSbHasP(e1.toString(), tbl)) != null)) Pair(listOf(e1, xaO2BceNarrow(tst, true, benv, funs, mset), pshad), s1) else s1
                                 return xaO2BceScanLoop(
-                                    if (pairp(tst) || (symbolp(tst) && xaSbHasP(tst.toString(), tbl) != null)) Pair(listOf(tst, benv, pshad), s2) else s2,
+                                    if (pairp(tst) || (symbolp(tst) && (xaSbHasP(tst.toString(), tbl)) != null)) Pair(listOf(tst, benv, pshad), s2) else s2,
                                     curfn,
                                     mode,
                                     tstate,
@@ -2241,7 +2242,7 @@ fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?
                                         )
                                     }
                                     else -> {
-                                        val tbl2 = if (xaSbHasP(hn, tbl) != null && (xaSbHasP(hn, shad)) == null) xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) else tbl
+                                        val tbl2 = if ((xaSbHasP(hn, tbl)) != null && (xaSbHasP(hn, shad)) == null) xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) else tbl
                                         return xaO2BceScanLoop(
                                             xaO2BcePushListTbl(args, benv, pshad, tbl2, rem),
                                             curfn,
@@ -2256,7 +2257,7 @@ fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?
                                     }
                                 }
                             } else {
-                                val tbl2 = if (xaSbHasP(hn, tbl) != null && (xaSbHasP(hn, shad)) == null) xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) else tbl
+                                val tbl2 = if ((xaSbHasP(hn, tbl)) != null && (xaSbHasP(hn, shad)) == null) xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl) else tbl
                                 return xaO2BceScanLoop(
                                     xaO2BcePushListTbl(args, benv, pshad, tbl2, rem),
                                     curfn,
@@ -2394,7 +2395,7 @@ fun xaO2BceSeedEqlJ(ps: Any?, pts: Any?, j: Any?, allnames: Any?, alltypes: Any?
             allnames,
             alltypes,
             mset,
-            if (xaO2BceRelParamOkP(ps.first, if (pairp(pts)) pts.first else 0L, allnames, mset) != null) xaO2BceSeedEqlK(ps.second, if (pairp(pts)) pts.second else null, j, j + 1L, allnames, mset, acc) else acc
+            if ((xaO2BceRelParamOkP(ps.first, if (pairp(pts)) pts.first else 0L, allnames, mset)) != null) xaO2BceSeedEqlK(ps.second, if (pairp(pts)) pts.second else null, j, j + 1L, allnames, mset, acc) else acc
         )
     }
 }
@@ -2411,7 +2412,7 @@ fun xaO2BceSeedEqlK(ps: Any?, pts: Any?, j: Any?, k: Any?, allnames: Any?, mset:
             k + 1L,
             allnames,
             mset,
-            if (xaO2BceRelParamOkP(ps.first, if (pairp(pts)) pts.first else 0L, allnames, mset) != null) Pair(Pair(j, k), acc) else acc
+            if ((xaO2BceRelParamOkP(ps.first, if (pairp(pts)) pts.first else 0L, allnames, mset)) != null) Pair(Pair(j, k), acc) else acc
         )
     }
 }
@@ -2451,7 +2452,7 @@ fun xaO2BceSeedLenk(ps: Any?, pts: Any?, j: Any?, allnames: Any?, mset: Any?, ac
             j + 1L,
             allnames,
             mset,
-            if (xaO2BceRelParamOkP(ps.first, if (pairp(pts)) pts.first else 0L, allnames, mset) != null) Pair(Pair(j, null), acc) else acc
+            if ((xaO2BceRelParamOkP(ps.first, if (pairp(pts)) pts.first else 0L, allnames, mset)) != null) Pair(Pair(j, null), acc) else acc
         )
     }
 }
@@ -2474,8 +2475,8 @@ fun xaO2BceArgPtype(arg: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
         return null
     } else {
         val nm = arg.toString()
-        if (xaSbHasP(nm, pshad) != null ||
-            xaSbHasP(nm, mset) != null ||
+        if ((xaSbHasP(nm, pshad)) != null ||
+            (xaSbHasP(nm, mset)) != null ||
             !(xaO2BceNameCount(nm, cinfo.first, 0L) == 1L)) {
             return null
         } else {
@@ -2511,8 +2512,8 @@ fun xaO2BceSameVarP(a1: Any?, a2: Any?, mset: Any?): Any? {
 
 // True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
 fun xaO2BceExtEqlP(a1: Any?, a2: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
-    return (xaO2BceSameVarP(a1, a2, mset) != null ||
-        run {
+    return ((xaO2BceSameVarP(a1, a2, mset)) != null ||
+        (run {
             val t1 = xaO2BceArgPtype(a1, pshad, mset, cinfo)
             val t2 = xaO2BceArgPtype(a2, pshad, mset, cinfo)
             (stringp(t1) &&
@@ -2524,7 +2525,7 @@ fun xaO2BceExtEqlP(a1: Any?, a2: Any?, pshad: Any?, mset: Any?, cinfo: Any?): An
                     val l2 = xaTypVecnLen(t2)
                     ((stringp(s1) && s1 == s2) || (numberp(l1) && numberp(l2) && l1 == l2))
                 })
-        } != null)
+        }) != null)
 }
 
 // True when a self call passes parameter `j` through unchanged (its own unrebound name).
@@ -2543,9 +2544,9 @@ fun xaO2BceEqlFilter(prs: Any?, args: Any?, pnames: Any?, self: Any?, pshad: Any
         val k = prs.first.second
         val ok = run {
             if (self != null) {
-                ((xaO2BceSelfPassP(args, pnames, j, pshad) != null &&
-                        xaO2BceSelfPassP(args, pnames, k, pshad) != null) ||
-                    xaO2BceSameVarP(nth(j, args), nth(k, args), mset) != null)
+                (((xaO2BceSelfPassP(args, pnames, j, pshad)) != null &&
+                        (xaO2BceSelfPassP(args, pnames, k, pshad)) != null) ||
+                    (xaO2BceSameVarP(nth(j, args), nth(k, args), mset)) != null)
             } else {
                 xaO2BceExtEqlP(nth(j, args), nth(k, args), pshad, mset, cinfo)
             }
@@ -2586,7 +2587,7 @@ fun xaO2BceLenkFilter(ens: Any?, args: Any?, pnames: Any?, self: Any?, pshad: An
         val nk = run {
             when {
                 self != null -> {
-                    if (xaO2BceSelfPassP(args, pnames, j, pshad) != null) {
+                    if ((xaO2BceSelfPassP(args, pnames, j, pshad)) != null) {
                         Pair("keep", k)
                     } else {
                         null
@@ -2691,7 +2692,7 @@ fun xaO2BceInitCandsWith(names: Any?, mod: Any?, hasexps: Any?, expset: Any?, tf
                 fid <= 0L ||
                 arity <= 0L ||
                 body == null ||
-                xaTraceMatchesP(tfn, fn) != null ||
+                (xaTraceMatchesP(tfn, fn)) != null ||
                 fn == "xa-std-lparen" ||
                 fn == "xa-std-rparen" ||
                 xaAirLCwHookNameP(fn) != null) {
@@ -2761,7 +2762,7 @@ fun xaO2BceFnBenv0(fn: Any?, funs: Any?, ftypes: Any?, tbl: Any?, finfo: Any?): 
         val shad0 = nth(3L, fi)
         val tenv0 = nth(4L, fi)
         val ent = xaSbGetVal(fn, tbl)
-        if (ent == null || nth(0L, ent) != null) {
+        if (ent == null || (nth(0L, ent)) != null) {
             return xaO2BceEnvMk(shad0, tenv0, null, null, null, null)
         } else {
             val ge0 = xaO2BceSeedFnGe0(pnames, nth(3L, ent), null)
@@ -2962,7 +2963,7 @@ fun xaO2BceFinalize(names: Any?, tbl: Any?, finfo: Any?, out: Any?): Any? {
             ent == null -> {
                 return xaO2BceFinalize(names.second, tbl, finfo, out)
             }
-            (nth(0L, ent) != null || (nth(1L, ent)) == null) -> {
+            ((nth(0L, ent)) != null || (nth(1L, ent)) == null) -> {
                 return xaO2BceFinalize(names.second, tbl, finfo, out)
             }
             else -> {
@@ -3120,10 +3121,10 @@ fun xaO2FbipUnionCands(names: Any?, ccand: Any?, vcand: Any?, mcand: Any?, rcand
         return acc
     } else {
         val fn = names.first
-        if ((ccand != null && xaSbHasP(fn, ccand) != null) ||
-            (vcand != null && xaSbHasP(fn, vcand) != null) ||
-            (mcand != null && xaSbHasP(fn, mcand) != null) ||
-            (rcand != null && xaSbHasP(fn, rcand) != null)) {
+        if ((ccand != null && (xaSbHasP(fn, ccand)) != null) ||
+            (vcand != null && (xaSbHasP(fn, vcand)) != null) ||
+            (mcand != null && (xaSbHasP(fn, mcand)) != null) ||
+            (rcand != null && (xaSbHasP(fn, rcand)) != null)) {
             return xaO2FbipUnionCands(names.second, ccand, vcand, mcand, rcand, xaSbPut(fn, true, acc))
         } else {
             return xaO2FbipUnionCands(names.second, ccand, vcand, mcand, rcand, acc)
@@ -3139,7 +3140,7 @@ fun xaO2FbipFilterCallers(names: Any?, funs: Any?, unionTbl: Any?, acc: Any?): A
         val fn = names.first
         val frec = xaSbGetVal(fn, funs)
         val body = if (frec == null) null else nth(3L, frec)
-        if (body != null && xaO2BodyMentionsTblLoop(body, unionTbl) != null) {
+        if (body != null && (xaO2BodyMentionsTblLoop(body, unionTbl)) != null) {
             return xaO2FbipFilterCallers(names.second, funs, unionTbl, Pair(fn, acc))
         } else {
             return xaO2FbipFilterCallers(names.second, funs, unionTbl, acc)
@@ -3522,8 +3523,8 @@ fun xaO2RwKeepFrecP(frec: Any?): Any? {
                 (arity == 1L &&
                     pairp(params) &&
                     symbolp(params.first) &&
-                    (xaO2AdtAccBodyP(b0, params.first.toString(), null) != null ||
-                        xaO2PredBodyP(b0, params.first.toString(), null) != null)) -> {
+                    ((xaO2AdtAccBodyP(b0, params.first.toString(), null)) != null ||
+                        (xaO2PredBodyP(b0, params.first.toString(), null)) != null)) -> {
                     return (xaAstExceedsDepthP(body, 200L)) == null
                 }
                 else -> {
@@ -3557,8 +3558,8 @@ fun xaO2PrecomputeNoallocRetcnts(names: Any?, noalloc0: Any?, funs: Any?, globs:
         return retcnts
     } else {
         val fn = names.first
-        if (xaSbHasP(fn, noalloc0) != null && (xaSbGetVal(fn, retcnts)) == null) {
-            val v = if (xaO2FunctionSingleRetP(fn, funs, globs, retcnts) != null) 1L else 2L
+        if ((xaSbHasP(fn, noalloc0)) != null && (xaSbGetVal(fn, retcnts)) == null) {
+            val v = if ((xaO2FunctionSingleRetP(fn, funs, globs, retcnts)) != null) 1L else 2L
             return xaO2PrecomputeNoallocRetcnts(names.second, noalloc0, funs, globs, xaSbPut(fn, v, retcnts))
         } else {
             return xaO2PrecomputeNoallocRetcnts(names.second, noalloc0, funs, globs, retcnts)
@@ -3578,7 +3579,7 @@ fun xaO2RwCollectItems(names: Any?, funs: Any?, mresTbl: Any?, safe: Any?, deep:
             (frec == null || body == null) -> {
                 return xaO2RwCollectItems(names.second, funs, mresTbl, safe, deep)
             }
-            xaAstExceedsDepthP(body, 200L) != null -> {
+            (xaAstExceedsDepthP(body, 200L)) != null -> {
                 return xaO2RwCollectItems(names.second, funs, mresTbl, safe, Pair(fn, deep))
             }
             else -> {
@@ -3632,7 +3633,7 @@ fun xaO2RwChunkLoop(items: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: Any
         val fchg = rw.second
         val nacc = run {
             if (fchg != null) {
-                if (xaAstExceedsDepthP(nbody, 200L) != null) {
+                if ((xaAstExceedsDepthP(nbody, 200L)) != null) {
                     Pair(Pair("deep", fn), acc)
                 } else {
                     val nfrec = listOf(nth(0L, frec), nth(1L, frec), params, nbody)
@@ -3803,10 +3804,10 @@ fun xaO2TransformModMresOpts(mod0: Any?, mres0: Any?, skipGchk: Any?): Any? {
     val notc = (xaNthSafe(6L, xaCmodCflags(mod0))) != null
     val hasgen0 = (xaCmodStrictTypesP(mod0) != null ||
         (st0 != null &&
-            (xaSbHasP(" ?has_gen", st0) != null ||
-                (xaSbHasP(" ?has_ho_strong", st0) != null &&
+            ((xaSbHasP(" ?has_gen", st0)) != null ||
+                ((xaSbHasP(" ?has_ho_strong", st0)) != null &&
                     (!(xaTypTableEmptyP(tt0) != null) || xaCmodSandboxP(mod0) == null)) ||
-                (xaSbHasP(" ?has_ho", st0) != null && !(xaTypTableEmptyP(tt0) != null)))))
+                ((xaSbHasP(" ?has_ho", st0)) != null && !(xaTypTableEmptyP(tt0) != null)))))
     val _gchk = run {
         if (skipGchk == null &&
             notc == null &&
@@ -3929,7 +3930,7 @@ fun xaO2BorrowRawtP(rawt: Any?): Any? {
     val h = if (pairp(rawt)) rawt.first else rawt
     return (symbolp(h) &&
         h != null &&
-        xaStrIn(
+        (xaStrIn(
             stringDowncase(h.toString()),
             "&vec",
             "&map",
@@ -3940,7 +3941,7 @@ fun xaO2BorrowRawtP(rawt: Any?): Any? {
             "&f32-vec",
             "&i32-vec",
             "&u8-vec"
-        ) != null)
+        )) != null)
 }
 
 // Element `i` of a list, or nil past its end (or for a non-list).
@@ -3985,7 +3986,7 @@ fun xaO2ParamBorrowP(fname: Any?, pname: Any?, mod: Any?): Any? {
     val gf = if (st == null) null else xaSbGetVal(" ?gfn:" + fname, st)
     return (idx >= 0L &&
         ((pairp(slot) && slot.first == "bor") ||
-            (pairp(gf) && xaO2BorrowRawtP(xaO2NthOrNil(gf.first, idx)) != null)))
+            (pairp(gf) && (xaO2BorrowRawtP(xaO2NthOrNil(gf.first, idx))) != null)))
 }
 
 // `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
@@ -3995,7 +3996,7 @@ fun xaO2BorrowMset(fname: Any?, params: Any?, mod: Any?, mset: Any?): Any? {
         pairp(params) == null -> {
             return mset
         }
-        xaO2ParamBorrowP(fname, params.first.toString(), mod) != null -> {
+        (xaO2ParamBorrowP(fname, params.first.toString(), mod)) != null -> {
             return xaO2BorrowMset(fname, params.second, mod, xaAvlPut(params.first.toString(), true, mset))
         }
         else -> {
@@ -4078,7 +4079,7 @@ fun xaO2PrePushCond(cls: Any?, lex: Any?, funs: Any?, globs: Any?, stk: Any?): A
         } else {
             val tst = cl.first
             val iscatch = ((tst == true && (xaSbHasP("t", lex)) == null) ||
-                ((tst == "else" || tst == "otherwise") && xaO2TfCondKwP(tst, lex, funs, globs) != null))
+                ((tst == "else" || tst == "otherwise") && (xaO2TfCondKwP(tst, lex, funs, globs)) != null))
             if (iscatch != null) {
                 return xaPushExprsWith(lex, stk, cl.second)
             } else {
@@ -4154,7 +4155,7 @@ fun xaO2PreCheckCall(hn: Any?, args: Any?, argc: Any?, lex: Any?, rem: Any?, fun
         (xaNtCastHeadP(hn) != null && argc == 2L) -> {
             return xaO2PreLoop(xaPushExprsWith(lex, rem, args.second), funs, globs, cspec, intop)
         }
-        xaO2PreSpecialCallP(hn, argc) != null -> {
+        (xaO2PreSpecialCallP(hn, argc)) != null -> {
             return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
         }
         else -> {
@@ -4205,7 +4206,7 @@ fun xaO2PreLoop(stk: Any?, funs: Any?, globs: Any?, cspec: Any?, intop: Any?): A
             }
             symbolp(expr) -> {
                 val nm = expr.toString()
-                if (xaSbHasP(nm, lex) != null || nm == "t" || nm == "nil" || xaSbHasP(nm, funs) != null) {
+                if ((xaSbHasP(nm, lex)) != null || nm == "t" || nm == "nil" || (xaSbHasP(nm, funs)) != null) {
                     return xaO2PreLoop(rem, funs, globs, cspec, intop)
                 } else {
                     val bn = xaBiName(nm)

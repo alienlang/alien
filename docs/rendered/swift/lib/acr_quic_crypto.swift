@@ -514,7 +514,7 @@ enum AcrQuicCrypto {
     static func protectLongCipher(_ cipher: Int64, _ ptype: Int64, _ dcid: String, _ scid: String, _ token: String, _ pn: Int64, _ largestAcked: Int64, _ payload: String, _ key: String, _ iv: String, _ hp: String) -> String {
         let pnlen = W.pnEncodeLen(pn, largestAcked)
         let pl = W.padMin(payload, 4 - pnlen)
-        let h0 = W.b1(192 | ((ptype << 4) | (pnlen - 1))) + W.be32(1) + W.b1(Int64(dcid.count)) + dcid + W.b1(Int64(scid.count)) + scid + (ptype == 0 ? W.vlq(Int64(token.count)) + token : "")
+        let h0 = W.b1(192 | ((ptype << 4) | (pnlen - 1))) + W.be32(1) + W.b1(Int64(dcid.count)) + dcid + W.b1(Int64(scid.count)) + scid + ((ptype == 0 ? W.vlq(Int64(token.count)) + token : ""))
         let lenv = W.vlq(pnlen + (Int64(pl.count) + 16))
         let hdr = h0 + lenv + W.pnBytes(pn, pnlen)
         return protectRaw(cipher, hdr, Int64(h0.count) + Int64(lenv.count), pnlen, pn, pl, key, iv, hp, true)
@@ -1433,8 +1433,8 @@ enum AcrQuicCrypto {
     /// constant time; crypto already rejects low-order points, this guards the combined value too).
     private static func hybridSsOk(_ ss: String) -> Bool {
         return (Int64(ss.count) == 64 &&
-            !(W.ctEq(sub(ss, 32, 64), W.zeros(32)) != nil) &&
-            !(W.ctEq(sub(ss, 0, 32), W.zeros(32)) != nil))
+            !((W.ctEq(sub(ss, 32, 64), W.zeros(32))) != nil) &&
+            !((W.ctEq(sub(ss, 0, 32), W.zeros(32))) != nil))
     }
 
     /// Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
@@ -1453,7 +1453,7 @@ enum AcrQuicCrypto {
     static func quicSrvKex(_ priv: String, _ peer: String) -> (String, String) {
         if Int64(peer.count) == 32 {
             let ss = Tls.x25519Scalarmult(priv, peer)
-            if W.ctEq(ss, W.zeros(32)) != nil {
+            if (W.ctEq(ss, W.zeros(32))) != nil {
                 return ("", "")
             } else {
                 return (Tls.x25519Base(priv), ss)
@@ -1480,7 +1480,7 @@ enum AcrQuicCrypto {
     static func quicCliKex(_ priv: String, _ peer: String) -> String {
         if Int64(peer.count) == 32 {
             let ss = Tls.x25519Scalarmult(priv, peer)
-            if W.ctEq(ss, W.zeros(32)) != nil {
+            if (W.ctEq(ss, W.zeros(32))) != nil {
                 return ""
             } else {
                 return ss

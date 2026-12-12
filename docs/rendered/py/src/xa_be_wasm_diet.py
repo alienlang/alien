@@ -8146,7 +8146,6 @@ def xa_be_wasm_exps_fix_p(exps, fns):
                 return None
 
 # Find AIR-L function named `nm` in list `fns`, or nil.
-# local
 def xa_be_wasm_find_fn(nm, fns):
     if (fns is None):
         return None

@@ -3881,6 +3881,69 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         )
       )
     ),
+    al_list(
+      "a64-pos-isr-arg-save-loop",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "isr_loop_p",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "isr_loop_p"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-off"), int64_t{19}, int64_t{20}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{20}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("lbl"), int64_t{1}),
+              sexp(al_sym("cmp-r"), int64_t{20}, int64_t{19}),
+              sexp(al_sym("bcond"), "ge", int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{20}),
+              sexp(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
+              sexp(al_sym("bl"), "isr_hlp_p"),
+              sexp(al_sym("add-i"), int64_t{20}, int64_t{20}, int64_t{1}),
+              sexp(al_sym("b"), int64_t{1}),
+              sexp(al_sym("lbl"), int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{20}),
+              sexp(al_sym("ldp-off"), int64_t{19}, int64_t{20}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "isr_hlp_p",
+            int64_t{0},
+            int64_t{48},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "isr_hlp_p"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{48}),
+              sexp(al_sym("stp-off"), int64_t{3}, int64_t{2}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("stp-off"), int64_t{5}, int64_t{4}, int64_t{29}, int64_t{-4}),
+              sexp(al_sym("stp-off"), int64_t{7}, int64_t{6}, int64_t{29}, int64_t{-6}),
+              sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{1}),
+              sexp(al_sym("ldp-off"), int64_t{3}, int64_t{2}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("ldp-off"), int64_t{5}, int64_t{4}, int64_t{29}, int64_t{-4}),
+              sexp(al_sym("ldp-off"), int64_t{7}, int64_t{6}, int64_t{29}, int64_t{-6}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      )
+    ),
   };
 }
 
@@ -3935,6 +3998,128 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         )
       ),
       "reads x9 as its closure environment"
+    ),
+    al_list(
+      "a64-neg-isr-arg-mid-reload",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "isr_loop_n1",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "isr_loop_n1"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-off"), int64_t{19}, int64_t{20}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{20}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("lbl"), int64_t{1}),
+              sexp(al_sym("cmp-r"), int64_t{20}, int64_t{19}),
+              sexp(al_sym("bcond"), "ge", int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{20}),
+              sexp(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
+              sexp(al_sym("bl"), "isr_hlp_n1"),
+              sexp(al_sym("add-i"), int64_t{20}, int64_t{20}, int64_t{1}),
+              sexp(al_sym("b"), int64_t{1}),
+              sexp(al_sym("lbl"), int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{20}),
+              sexp(al_sym("ldp-off"), int64_t{19}, int64_t{20}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "isr_hlp_n1",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "isr_hlp_n1"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-off"), int64_t{3}, int64_t{2}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("ldur-x"), int64_t{0}, int64_t{29}, int64_t{-16}),
+              sexp(al_sym("ldp-off"), int64_t{3}, int64_t{2}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "call-clobbered dead register passed in x3 to isr_hlp_n1"
+    ),
+    al_list(
+      "a64-neg-isr-arg-mv-store",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "isr_loop_n2",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "isr_loop_n2"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-off"), int64_t{19}, int64_t{20}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{20}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("lbl"), int64_t{1}),
+              sexp(al_sym("cmp-r"), int64_t{20}, int64_t{19}),
+              sexp(al_sym("bcond"), "ge", int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{20}),
+              sexp(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
+              sexp(al_sym("bl"), "isr_hlp_n2"),
+              sexp(al_sym("add-i"), int64_t{20}, int64_t{20}, int64_t{1}),
+              sexp(al_sym("b"), int64_t{1}),
+              sexp(al_sym("lbl"), int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{20}),
+              sexp(al_sym("ldp-off"), int64_t{19}, int64_t{20}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "isr_hlp_n2",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "isr_hlp_n2"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-off"), int64_t{3}, int64_t{2}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("movz"), int64_t{16}, int64_t{4}, int64_t{0}),
+              sexp(al_sym("stur-x"), int64_t{16}, int64_t{28}, int64_t{216}),
+              sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{1}),
+              sexp(al_sym("ldp-off"), int64_t{3}, int64_t{2}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "call-clobbered dead register passed in x2 to isr_hlp_n2"
     ),
     al_list(
       "a64-neg-isr-x9-sp-ldpoff",

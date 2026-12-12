@@ -894,11 +894,10 @@ func xarWrapRecv(s any) any {
 		return "()"
 	} else {
 		c0 := alAt(s, 0)
-		c1 := alAt(s, -1)
 		if ((c0 == 45) ||
 			(alTruthy(xarStrContainsP(s, " ")) &&
-				(!((c0 == 40) && (c1 == 41))) &&
-				(!((c0 == 91) && (c1 == 93))))) {
+				(!(alTruthy(xarBalancedWrapP(s, 40, 41)))) &&
+				(!(alTruthy(xarBalancedWrapP(s, 91, 93)))))) {
 			return alCat("(", s, ")")
 		} else {
 			return s

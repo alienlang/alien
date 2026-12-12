@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 167 fns, 0 structs | 6 effectful]
+// [Alien pure view (cpp) | 169 fns, 0 structs | 6 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3803,5 +3803,128 @@ template <typename K, typename V>
     (al_at_c<0>(s) == int64_t{38}) &&
     (!(al_equal(s, "&rest"))) &&
     (!(al_equal(s, "&open"))));
+}
+
+/// Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`.
+[[nodiscard]] bool xar_balanced_wrap_loop(auto s, int64_t i, int64_t last, int64_t depth, int64_t open, int64_t close, auto in_str, auto esc) {
+  if (i >= last) {
+    return (depth == int64_t{1});
+  } else {
+    const auto c = al_at(s, i);
+    if (al_truthy(in_str)) {
+      if (al_truthy(esc)) {
+        return xar_balanced_wrap_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          last,
+          depth,
+          open,
+          close,
+          true,
+          nullptr
+        );
+      } else if (c == int64_t{92}) {
+        return xar_balanced_wrap_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          last,
+          depth,
+          open,
+          close,
+          true,
+          true
+        );
+      } else if (c == int64_t{34}) {
+        return xar_balanced_wrap_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          last,
+          depth,
+          open,
+          close,
+          nullptr,
+          nullptr
+        );
+      } else {
+        return xar_balanced_wrap_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          last,
+          depth,
+          open,
+          close,
+          true,
+          nullptr
+        );
+      }
+    } else if (c == int64_t{34}) {
+      return xar_balanced_wrap_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        last,
+        depth,
+        open,
+        close,
+        true,
+        nullptr
+      );
+    } else if (c == open) {
+      return xar_balanced_wrap_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        last,
+        al_fx_add(depth, int64_t{1}),
+        open,
+        close,
+        nullptr,
+        nullptr
+      );
+    } else if (c == close) {
+      const auto nd = al_fx_sub(depth, int64_t{1});
+      if (nd <= int64_t{0}) {
+        return false;
+      } else {
+        return xar_balanced_wrap_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          last,
+          nd,
+          open,
+          close,
+          nullptr,
+          nullptr
+        );
+      }
+    } else {
+      return xar_balanced_wrap_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        last,
+        depth,
+        open,
+        close,
+        nullptr,
+        nullptr
+      );
+    }
+  }
+}
+
+/// True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`.
+[[nodiscard]] bool xar_balanced_wrap_p(auto s, int64_t open, int64_t close) {
+  const auto n = al_len(s);
+  return ((n >= int64_t{2}) &&
+    (al_at_c<0>(s) == open) &&
+    (al_at(s, al_fx_sub(n, int64_t{1})) == close) &&
+    xar_balanced_wrap_loop(
+      s,
+      int64_t{1},
+      al_fx_sub(n, int64_t{1}),
+      int64_t{1},
+      open,
+      close,
+      nullptr,
+      nullptr
+    ));
 }
 

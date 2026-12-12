@@ -77,7 +77,7 @@ fun xafDiscValidPrefixCharsP(s: Any?, i: Any?, n: Any?): Any? {
 // Validate `--discover-prefix` so generated macro names are legal, non-reserved, non-gensym identifiers.
 fun xafDiscValidPrefixP(pfx: Any?): Any? {
     val n = pfx.size
-    if (n == 0L || !(xafDiscValidPrefixCharsP(pfx, 0L, n) != null)) {
+    if (n == 0L || !((xafDiscValidPrefixCharsP(pfx, 0L, n)) != null)) {
         return null
     } else {
         val sample = pfx + "1"
@@ -240,7 +240,7 @@ fun xafDiscAlphaParams(pitems: Any?, rmap: Any?, used: Any?, gcnt: Any?, acc: An
     } else {
         val pn = xafItemNode(pitems.first)
         val nm = xafParamLhsSym(pn)
-        if (rmap.containsKey("scoped-binders") && xafDiscFreshBinderP(pn, used) != null) {
+        if (rmap.containsKey("scoped-binders") && (xafDiscFreshBinderP(pn, used)) != null) {
             val gs = "v" + gcnt.toString() + "#"
             return xafDiscAlphaParams(
                 pitems.second,
@@ -335,7 +335,7 @@ fun xafDiscAlphaLetBnds(bitems: Any?, outerRmap: Any?, curRmap: Any?, usedOrig: 
             val rhs = xafItemNode(cadr(bnd[1]))
             val evalRmap = if (seqP != null) curRmap else outerRmap
             val (rhs2, u1, g1) = xafDiscAlphaNode(rhs, evalRmap, usedOrig, gcnt)
-            if (xafDiscFreshBinderP(lhs, u1) != null) {
+            if ((xafDiscFreshBinderP(lhs, u1)) != null) {
                 val sym = lhs[2]
                 val gs = "v" + g1.toString() + "#"
                 val lhs2 = listOf("atom", gs, gs, -1L, -1L, -1L, true)
@@ -578,7 +578,7 @@ fun xafDiscPrepLetBnds(bitems: Any?, evalBound: Any?, curBound: Any?, seqP: Any?
             val lhsIt = bnd[1].first
             val rhsNd = xafItemNode(cadr(bnd[1]))
             val nm = xafBndLhsSym(bnd)
-            val tag = if (xafLhsIsUniqP(xafItemNode(lhsIt), curBound) != null) "uniq" else true
+            val tag = if ((xafLhsIsUniqP(xafItemNode(lhsIt), curBound)) != null) "uniq" else true
             val eb = if (seqP != null) curBound else evalBound
             val nb = if (nm == null) curBound else (curBound + (nm to tag))
             return xafDiscPrepLetBnds(bitems.second, evalBound, nb, seqP, Pair(Pair(rhsNd, eb), acc))
@@ -711,8 +711,8 @@ fun xafDiscSkipFormP(hn: Any?, bound: Any?): Any? {
         hn == "def-" ||
         hn == "defun-local" ||
         (xafTraitImplHeadP(hn) != null && bound[hn] == null) ||
-        xafIsUserMacP(hn, bound) != null ||
-        xafIsT1ActiveHeadP(hn, bound) != null)
+        (xafIsUserMacP(hn, bound)) != null ||
+        (xafIsT1ActiveHeadP(hn, bound)) != null)
 }
 
 // Explicit-stack DFS over expressions inside a file.
@@ -740,7 +740,7 @@ fun xafDiscWalkLoop(stk: Any?, fileIdx: Any?, fnHasCmts: Any?, fileHasInt: Any?,
                 } else {
                     val hd = xafItemNode(items.first)
                     val hn = xafSymLow(hd)
-                    if (xafDiscSkipFormP(hn, bound) != null) {
+                    if ((xafDiscSkipFormP(hn, bound)) != null) {
                         return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, outMap)
                     } else {
                         val inId = seq + 1L
@@ -872,7 +872,7 @@ fun xafDiscCollectTopForms(items: Any?, bound: Any?, fctx: Any?, mmods: Any?, me
                 }
                 (xafDefunHeadP(hn) != null &&
                     xafListLen(xs) >= 4L &&
-                    xafParamSpecNodeP(xafItemNode(nth(2L, xs))) != null) -> {
+                    (xafParamSpecNodeP(xafItemNode(nth(2L, xs)))) != null) -> {
                     val hdrNd = xafItemNode(cadr(xs))
                     val pNd = xafItemNode(nth(2L, xs))
                     val b1 = if (hdrNd[0] == "list") (bound + ("__xaf_fn_tparams__" to xafTypeHdrTparams(hdrNd))) else bound
@@ -1156,7 +1156,7 @@ fun xafDiscFindEqArg(nd: Any?, seen: Any?, idx: Any?): Any? {
         seen == null -> {
             return -1L
         }
-        xafNodeStructEq(nd, seen.first) != null -> {
+        (xafNodeStructEq(nd, seen.first)) != null -> {
             return idx
         }
         else -> {
@@ -1312,7 +1312,7 @@ fun xafDiscExactEqList(xs: Any?, ys: Any?): Any? {
         (xs == null || ys == null) -> {
             return null
         }
-        xafDiscExactEq(xafItemNode(xs.first), xafItemNode(ys.first)) != null -> {
+        (xafDiscExactEq(xafItemNode(xs.first), xafItemNode(ys.first))) != null -> {
             return xafDiscExactEqList(xs.second, ys.second)
         }
         else -> {
@@ -1333,14 +1333,14 @@ fun xafDiscExactEq(a: Any?, b: Any?): Any? {
             return (xafIsSymNode(a) == xafIsSymNode(b) && a[1] == b[1])
         }
         ka == "quote" -> {
-            return (a[1] == b[1] && xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2])) != null)
+            return (a[1] == b[1] && (xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2]))) != null)
         }
         (ka == "list" || ka == "vec") -> {
             return xafDiscExactEqList(a[1], b[1])
         }
         ka == "dot" -> {
-            return (xafDiscExactEqList(a[1], b[1]) != null &&
-                xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2])) != null)
+            return ((xafDiscExactEqList(a[1], b[1])) != null &&
+                (xafDiscExactEq(xafItemNode(a[2]), xafItemNode(b[2]))) != null)
         }
         else -> {
             return null
@@ -1578,7 +1578,7 @@ fun xafDiscLggCaseCls(acls: Any?, bcls: Any?, hcnt: Any?, acc: Any?): Any? {
                 !(bc[0] == "list") ||
                 !(xafListLen(ac[1]) == xafListLen(bc[1])) ||
                 ac[1] == null ||
-                !(xafDiscExactEq(xafItemNode(ac[1].first), xafItemNode(bc[1].first)) != null)) {
+                !((xafDiscExactEq(xafItemNode(ac[1].first), xafItemNode(bc[1].first))) != null)) {
                 return Triple(null, null, hcnt)
             } else {
                 val (okb, b2, hc2) = xafDiscLggItems(ac[1].second, bc[1].second, hcnt, null)
@@ -1613,7 +1613,10 @@ fun xafDiscLggPair(a: Any?, b: Any?, hcnt: Any?): Any? {
             }
         }
         a[0] == "quote" -> {
-            if (a[1] == "'" && b[1] == "'" && xafT2QuoteLiteralOkP(a) != null && xafDiscExactEq(a, b) != null) {
+            if (a[1] == "'" &&
+                b[1] == "'" &&
+                xafT2QuoteLiteralOkP(a) != null &&
+                (xafDiscExactEq(a, b)) != null) {
                 return Pair(xafDiscStripSpans(a), hcnt)
             } else {
                 return Pair(listOf("hole", hcnt), hcnt + 1L)
@@ -1641,7 +1644,7 @@ fun xafDiscLggPair(a: Any?, b: Any?, hcnt: Any?): Any? {
                         ahn == "quote" -> {
                             if (xafListLen(aitems) == 2L &&
                                 xafT2QuoteLiteralOkP(xafItemNode(cadr(aitems))) != null &&
-                                xafDiscExactEq(a, b) != null) {
+                                (xafDiscExactEq(a, b)) != null) {
                                 return Pair(xafDiscStripSpans(a), hcnt)
                             } else {
                                 return Pair(listOf("hole", hcnt), hcnt + 1L)
@@ -1679,10 +1682,10 @@ fun xafDiscLggPair(a: Any?, b: Any?, hcnt: Any?): Any? {
                         }
                         (ahn == "lambda" &&
                             xafListLen(aitems) >= 3L &&
-                            xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems))) != null) -> {
+                            (xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems)))) != null) -> {
                             val (lhdrA, lbodyA) = xafSkipLambdaHeader(cddr(aitems))
                             val (lhdrB, lbodyB) = xafSkipLambdaHeader(cddr(bitems))
-                            if (!(xafDiscExactEqList(lhdrA, lhdrB) != null)) {
+                            if (!((xafDiscExactEqList(lhdrA, lhdrB)) != null)) {
                                 return Pair(listOf("hole", hcnt), hcnt + 1L)
                             } else {
                                 val (okbd, bd2, hc1) = xafDiscLggItems(lbodyA, lbodyB, hcnt, null)
@@ -1698,7 +1701,7 @@ fun xafDiscLggPair(a: Any?, b: Any?, hcnt: Any?): Any? {
                         }
                         ((ahn == "mv-let" || ahn == "bind") &&
                             xafListLen(aitems) >= 4L &&
-                            xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems))) != null) -> {
+                            (xafDiscExactEq(xafItemNode(cadr(aitems)), xafItemNode(cadr(bitems)))) != null) -> {
                             val (p2, hc1) = xafDiscLggPair(xafItemNode(nth(2L, aitems)), xafItemNode(nth(2L, bitems)), hcnt)
                             if (hc1 > 16L) {
                                 return Pair(listOf("hole", hcnt), hcnt + 1L)
@@ -1906,7 +1909,7 @@ fun xafDiscNoteCaptures(names: Any?, nd: Any?, captures: Any?): Any? {
         return xafDiscNoteCaptures(
             names.second,
             nd,
-            if (captures.containsKey(name) || !(xafMentionsSym(nd, name) != null)) captures else (captures + (name to true))
+            if (captures.containsKey(name) || !((xafMentionsSym(nd, name)) != null)) captures else (captures + (name to true))
         )
     }
 }
@@ -1955,7 +1958,7 @@ fun xafDiscExtractHoles(tnd: Any?, nd: Any?, gsMap: Any?, curB: Any?, hmap: Any?
         xafDiscIsHoleP(tnd) != null -> {
             val next = (hmap + (tnd[1] to Pair(nd, curB)))
             val captures = hmap["captures"]
-            return Pair(true, if (xafMentionsAny(nd, gsMap) != null) (next + ("captures" to xafDiscNoteCaptures(mapKeys(gsMap), nd, captures))) else next)
+            return Pair(true, if ((xafMentionsAny(nd, gsMap)) != null) (next + ("captures" to xafDiscNoteCaptures(mapKeys(gsMap), nd, captures))) else next)
         }
         (tnd[0] == "list" && nd[0] == "list") -> {
             val tits = tnd[1]
@@ -2042,7 +2045,7 @@ fun xafDiscUpdatePurity(i: Any?, hcnt: Any?, hmap: Any?, fctx: Any?, pmap: Any?)
     } else {
         val prev = pmap[i]
         val ent = hmap[i]
-        val keep = (prev != null && xafExprPureP(ent.first, ent.second, fctx) != null)
+        val keep = (prev != null && (xafExprPureP(ent.first, ent.second, fctx)) != null)
         return xafDiscUpdatePurity(i + 1L, hcnt, hmap, fctx, (pmap + (i to keep)))
     }
 }
@@ -2062,7 +2065,7 @@ fun xafDiscInitPairsInner(i: Any?, j: Any?, hcnt: Any?, hmap: Any?, pmap: Any?, 
     if (j >= hcnt) {
         return acc
     } else {
-        val ok = (pmap[i] != null && pmap[j] != null && xafDiscExactEq(hmap[i].first, hmap[j].first) != null)
+        val ok = (pmap[i] != null && pmap[j] != null && (xafDiscExactEq(hmap[i].first, hmap[j].first)) != null)
         return xafDiscInitPairsInner(
             i,
             j + 1L,
@@ -2097,7 +2100,9 @@ fun xafDiscFilterPairs(pairs: Any?, hmap: Any?, pmap: Any?, acc: Any?): Any? {
         val pr = pairs.first
         val h1 = pr.first
         val h2 = pr.second
-        val keep = (pmap[h1] != null && pmap[h2] != null && xafDiscExactEq(hmap[h1].first, hmap[h2].first) != null)
+        val keep = (pmap[h1] != null &&
+            pmap[h2] != null &&
+            (xafDiscExactEq(hmap[h1].first, hmap[h2].first)) != null)
         return xafDiscFilterPairs(pairs.second, hmap, pmap, if (keep != null) Pair(pr, acc) else acc)
     }
 }
@@ -2376,7 +2381,7 @@ fun xafDiscValidateCand(params: Any?, tmpl: Any?): Any? {
         val pset = xafDiscMakePset(params, emptyMap())
         val fctx0 = listOf(emptyMap(), null, emptyMap(), emptyMap(), null, emptyMap(), emptyMap(), null, emptyMap())
         val (okt, used) = xafT2ValidateTmpl(tmpl, pset, null, emptyMap(), fctx0)
-        return (okt != null && xafT2AllParamsUsedP(params, used) != null)
+        return (okt != null && (xafT2AllParamsUsedP(params, used)) != null)
     }
 }
 
@@ -2536,14 +2541,14 @@ fun xafDiscChildMatchP(flt: Any?, nc: Any?): Any? {
             }
             fk == "list" -> {
                 return (nc[0] == "list" &&
-                    run {
+                    (run {
                         val its = nc[1]
                         (pairp(its) &&
-                            run {
+                            (run {
                                 val hd = xafItemNode(its.first)
                                 (xafIsSymNode(hd) != null && hd[2] == flt[2] && xafListLen(its) == flt[1])
-                            } != null)
-                    } != null)
+                            }) != null)
+                    }) != null)
             }
             else -> {
                 return (nc[0] == "list" && xafListLen(nc[1]) == flt[1])
@@ -2555,8 +2560,8 @@ fun xafDiscChildMatchP(flt: Any?, nc: Any?): Any? {
 // Apply child-1 and child-2 structural pre-filters to reject non-matching macro sites before running the full Tier 2 matcher.
 fun xafDiscNodeFltOk(f1: Any?, f2: Any?, nd: Any?): Any? {
     val its = nd[1]
-    return ((f1 == null || xafDiscChildMatchP(f1, xafItemNode(cadr(its))) != null) &&
-        (f2 == null || xafDiscChildMatchP(f2, xafItemNode(nth(2L, its))) != null))
+    return ((f1 == null || (xafDiscChildMatchP(f1, xafItemNode(cadr(its)))) != null) &&
+        (f2 == null || (xafDiscChildMatchP(f2, xafItemNode(nth(2L, its)))) != null))
 }
 
 // Count non-overlapping Tier 2 foldable matches and exact AST node savings across candidate sites.
@@ -2578,8 +2583,8 @@ fun xafDiscCountMatchesLoop(spec: Any?, fsyms: Any?, f1: Any?, f2: Any?, sites: 
             val fctx = s[5]
             val sk = if (fidx == curFile) skipUntil else -1L
             if (inId <= sk ||
-                !(xafDiscNodeFltOk(f1, f2, nd) != null) ||
-                xafDiscCapturesBoundP(fsyms, bound) != null) {
+                !((xafDiscNodeFltOk(f1, f2, nd)) != null) ||
+                (xafDiscCapturesBoundP(fsyms, bound)) != null) {
                 return xafDiscCountMatchesLoop(
                     spec,
                     fsyms,
@@ -2670,7 +2675,7 @@ fun xafDiscCountMatches(params: Any?, tmpl: Any?, siteIdx: Any?, minNeed: Any?):
 
 // Validate, deduplicate, and score a candidate template by MDL net node gain (`savings - def_overhead`).
 fun xafDiscScoreTemplate(params: Any?, tmpl: Any?, siteIdx: Any?, minGain: Any?, scopedP: Any?, seen: Any?, cands: Any?): Any? {
-    if (!(xafDiscValidateCand(params, tmpl) != null)) {
+    if (!((xafDiscValidateCand(params, tmpl)) != null)) {
         return Pair(seen, cands)
     } else {
         val canon = xafDiscCanonStr(tmpl)
@@ -2855,7 +2860,7 @@ fun <A> xafDiscMergeLoop(xs: List<A>, ys: List<A>, cmp: XafCmp<A>, acc: List<A>)
         ys == null -> {
             return xafRevAppend(acc, xs)
         }
-        cmp(xs.first, ys.first) != null -> {
+        (cmp(xs.first, ys.first)) != null -> {
             return xafDiscMergeLoop(xs.second, ys, cmp, Pair(xs.first, acc))
         }
         else -> {

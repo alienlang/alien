@@ -17,7 +17,7 @@ func xaRefLow2(_ x: Any?) -> Any? {
 
 /// True when `s` starts with `pfx`, used for the generated `<struct>-with-<field>` updater exemption.
 func xaRefPrefixP(_ s: Any?, _ pfx: Any?) -> Any? {
-    return (Int64(s.count) >= Int64(pfx.count) && stringEqAt(s, 0, pfx) != nil)
+    return (Int64(s.count) >= Int64(pfx.count) && (stringEqAt(s, 0, pfx)) != nil)
 }
 
 /// True when `x` can bind a refinement predicate: a plain non-reserved symbol, never a keyword, number,
@@ -99,7 +99,7 @@ func xaRefPredsShapeP(_ ps: Any?) -> Any? {
 /// `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 func xaRefParamHeadP(_ s: Any?) -> Any? {
     return (xaBorHeadP(s) != nil ||
-        xaStrIn(
+        (xaStrIn(
             s,
             "fn",
             "function",
@@ -127,7 +127,7 @@ func xaRefParamHeadP(_ s: Any?) -> Any? {
             "any",
             "record",
             "!record"
-        ) != nil)
+        )) != nil)
 }
 
 /// True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
@@ -179,7 +179,7 @@ func xaRefSpecKind(_ texpr: Any?, _ tnames: Any?, _ tpset: Any?) -> Any? {
             return 0
         } else if (atomic == nil && (xaSbHasP(xaRefLow2(b), tnames)) != nil) {
             return 0
-        } else if (atomic == nil && symbolp(b) && xaRefTypeHeadP(b, tnames) != nil) {
+        } else if (atomic == nil && symbolp(b) && (xaRefTypeHeadP(b, tnames)) != nil) {
             return 0
         } else if xaRefBinderSymP(b) == nil {
             return 1
@@ -209,7 +209,7 @@ func xaRefCollectTnames(_ forms: Any?, _ acc: Any?) -> Any? {
         if (pairp(f) &&
             symbolp(f.0) &&
             pairp(f.1) &&
-            xaStrIn(xaRefLow(f.0), "type", "struct", "defstruct", "data") != nil) {
+            (xaStrIn(xaRefLow(f.0), "type", "struct", "defstruct", "data")) != nil) {
             let h = xaParseTypeHdr(nth(1, f), "Type error")
             return xaRefCollectTnames(forms.1, xaAvlPut(nth(0, h), nth(1, h), acc))
         } else {
@@ -267,7 +267,7 @@ func xaRefQqFormP(_ x: Any?) -> Any? {
 /// True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template.
 func xaRefQqHoleP(_ x: Any?) -> Any? {
     return (pairp(x) &&
-        xaStrIn(xaRefLow2(x.0), "unquote", "unquote-splicing") != nil &&
+        (xaStrIn(xaRefLow2(x.0), "unquote", "unquote-splicing")) != nil &&
         pairp(x.1) &&
         x.1.1 == nil)
 }
@@ -482,7 +482,7 @@ func xaRefFvPushLamRefs(_ e: Any?, _ nsc: Any?, _ tn: Any?, _ stk: Any?) -> Any?
         xaNthSafe(1, e),
         nsc,
         tn,
-        (nth(0, sig) != nil ? xaRefFvPushLamRet(nth(1, sig), nsc, tn, stk) : stk)
+        ((nth(0, sig)) != nil ? xaRefFvPushLamRet(nth(1, sig), nsc, tn, stk) : stk)
     )
 }
 
@@ -497,7 +497,7 @@ func xaRefFvPushLamRet(_ rawret: Any?, _ sc: Any?, _ tn: Any?, _ stk: Any?) -> A
         xaListLen(rawret) == 2 &&
         (pairp(rawret.0) ||
             (symbolp(rawret.0) && rawret.0 != nil && xaSbGetVal(xaRefLow(rawret.0), tn) == 0)) &&
-        xaRefRetPredFormP(nth(1, rawret), tn, nil) != nil) {
+        (xaRefRetPredFormP(nth(1, rawret), tn, nil)) != nil) {
         return xaRefFvPushSpec(rawret.0, sc, tn, ((nth(1, rawret), xaAvlPut("result", true, sc)), stk))
     } else {
         return xaRefFvPushSpec(rawret, sc, tn, stk)
@@ -667,12 +667,12 @@ func xaRefFvPatNames(_ stk: Any?, _ tn: Any?, _ sc: Any?) -> Any? {
         return sc
     } else if pairp(stk.0) {
         let p = stk.0
-        if (symbolp(p.0) == nil || xaStrIn(xaRefLow(p.0), "quote", "__xa_vec_lit") != nil) {
+        if (symbolp(p.0) == nil || (xaStrIn(xaRefLow(p.0), "quote", "__xa_vec_lit")) != nil) {
             return xaRefFvPatNames(stk.1, tn, sc)
         } else {
             return xaRefFvPatNames(xaRefPushElems(p.1, stk.1), tn, sc)
         }
-    } else if xaRefPatVarP(stk.0, tn) != nil {
+    } else if (xaRefPatVarP(stk.0, tn)) != nil {
         return xaRefFvPatNames(stk.1, tn, xaAvlPut(xaRefLow(stk.0), true, sc))
     } else {
         return xaRefFvPatNames(stk.1, tn, sc)
@@ -687,7 +687,7 @@ func xaRefPatVarP(_ x: Any?, _ tn: Any?) -> Any? {
         !(x == true) &&
         ({
             let s = xaRefLow(x)
-            return (!(xaStrIn(s, "_", "t", "nil") != nil) &&
+            return (!((xaStrIn(s, "_", "t", "nil")) != nil) &&
                 stringFind(s, "/", 0) < 0 &&
                 (xaSbHasP("__data_var:" + s, tn)) == nil)
         }()))
@@ -778,7 +778,7 @@ func xaRefCollectRefs(_ forms: Any?, _ tnames: Any?, _ tab: Any?, _ plains: Any?
             let kind = xaRefSpecKind(tgt, tnames, tps)
             let _chk = xaRefChkSpec(kind, tgt, "type " + nm)
             let _rfv = (xaRecTypeP(tgt) == nil ||
-                xaRefFvChkRec(xaRefRecLeaves([tgt], nil), "type " + nm, tnames, tps) != nil)
+                (xaRefFvChkRec(xaRefRecLeaves([tgt], nil), "type " + nm, tnames, tps)) != nil)
             if tps != nil {
                 return xaRefCollectRefs(forms.1, tnames, tab, plains, order)
             } else if kind == 2 {
@@ -915,8 +915,8 @@ func xaRefAliasPart(_ rawt: Any?, _ to: Any?, _ rtab: Any?, _ tn: Any?, _ tpset:
     } else if (rt != nil && xaRecTypeP(rawt) == nil) {
         return xaRefAliasPartsDecl(xaRefRecLeaves([rt], nil), to, rtab, tn, nil, 0)
     } else if (symbolp(rawt) && rawt != nil) {
-        return (xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset) != nil ||
-            xaRefCtrAliasPart(rawt, to, rtab, tn, tpset) != nil)
+        return ((xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset)) != nil ||
+            (xaRefCtrAliasPart(rawt, to, rtab, tn, tpset)) != nil)
     } else if pairp(rawt) == nil {
         return nil
     } else if xaRecTypeP(rawt) != nil {
@@ -928,7 +928,7 @@ func xaRefAliasPart(_ rawt: Any?, _ to: Any?, _ rtab: Any?, _ tn: Any?, _ tpset:
     } else if (ret != nil &&
         xaProperListP(rawt) != nil &&
         xaListLen(rawt) == 2 &&
-        xaRefRetPredFormP(nth(1, rawt), tn, tpset) != nil) {
+        (xaRefRetPredFormP(nth(1, rawt), tn, tpset)) != nil) {
         return xaRefAliasPart(rawt.0, to, rtab, tn, tpset, nil)
     } else {
         return nil
@@ -1051,8 +1051,8 @@ func xaRefHyChkBinders(_ ps: Any?, _ locals: Any?, _ rtab: Any?, _ tn: Any?, _ t
     if pairp(ps) == nil {
         return true
     } else if (pairp(ps.0) && pairp(ps.0.1) && symbolp(ps.0.0) && ps.0.0 != nil) {
-        return (xaRefHyChk(xaRefAliasPart(nth(1, ps.0), ps.0.0, rtab, tn, tpset, nil), locals, ctx, tn) != nil &&
-            xaRefHyChkBinders(ps.1, locals, rtab, tn, tpset, ctx) != nil)
+        return ((xaRefHyChk(xaRefAliasPart(nth(1, ps.0), ps.0.0, rtab, tn, tpset, nil), locals, ctx, tn)) != nil &&
+            (xaRefHyChkBinders(ps.1, locals, rtab, tn, tpset, ctx)) != nil)
     } else {
         return xaRefHyChkBinders(ps.1, locals, rtab, tn, tpset, ctx)
     }
@@ -1063,9 +1063,9 @@ func xaRefHyChkBinders(_ ps: Any?, _ locals: Any?, _ rtab: Any?, _ tn: Any?, _ t
 /// `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
 func xaRefHyChkDef(_ ps: Any?, _ sig: Any?, _ rtab: Any?, _ tn: Any?, _ tpset: Any?, _ ctx: Any?) -> Any? {
     let locals = xaRefFvAddNames(ps, nil)
-    return (xaRefHyChkBinders(ps, locals, rtab, tn, tpset, ctx) != nil &&
+    return ((xaRefHyChkBinders(ps, locals, rtab, tn, tpset, ctx)) != nil &&
         ((nth(0, sig)) == nil ||
-            xaRefHyChkRet(nth(1, sig), xaAvlPut("result", true, locals), rtab, tn, tpset, ctx) != nil))
+            (xaRefHyChkRet(nth(1, sig), xaAvlPut("result", true, locals), rtab, tn, tpset, ctx)) != nil))
 }
 
 /// Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
@@ -1119,7 +1119,7 @@ func xaRefHyWalk(_ stk: Any?, _ rtab: Any?, _ tn: Any?) -> Any? {
         let x = stk.0.0
         let hs = xaRefLow2(x.0)
         let env = stk.0.1
-        if xaStrIn(hs, "quote", "__xa_vec_lit") != nil {
+        if (xaStrIn(hs, "quote", "__xa_vec_lit")) != nil {
             return xaRefHyWalk(stk.1, rtab, tn)
         } else if hs == "quasiquote" {
             return xaRefHyWalk(xaRefHyPushList(xaRefQqCode(x), env, stk.1), rtab, tn)
@@ -1138,18 +1138,18 @@ func xaRefHyChkNode(_ x: Any?, _ hs: Any?, _ env: Any?, _ rtab: Any?, _ tn: Any?
     let _tp = (env.1 == nil ? true : xaRefTpChkNode(x, hs, env.1, rtab, tn))
     if (hs == "lambda" && xaRefLamFormP(x) != nil) {
         return xaRefHyChkLam(x, xaRefFvAddNames(xaNthSafe(1, x), env.0), rtab, tn, env.1)
-    } else if xaStrIn(hs, "let", "par-let") != nil {
+    } else if (xaStrIn(hs, "let", "par-let")) != nil {
         return xaRefHyChkLetBnds(xaNthSafe(1, x), hs, env.0, rtab, tn, env.1)
     } else if hs == "let*" {
         return xaRefHyChkSeqBnds(xaNthSafe(1, x), env.0, rtab, tn, env.1)
-    } else if xaStrIn(hs, "if-some", "when-some") != nil {
+    } else if (xaStrIn(hs, "if-some", "when-some")) != nil {
         let bs = xaNthSafe(1, x)
         if (pairp(bs) && pairp(bs.0)) {
             return xaRefHyChkSeqBnds(bs, env.0, rtab, tn, env.1)
         } else {
             return true
         }
-    } else if xaStrIn(hs, "bind", "mv-let") != nil {
+    } else if (xaStrIn(hs, "bind", "mv-let")) != nil {
         return xaRefHyChkVars(xaNthSafe(1, x), hs, xaRefFvAddNames(xaNthSafe(1, x), env.0), rtab, tn, env.1)
     } else {
         return true
@@ -1164,19 +1164,19 @@ func xaRefHyChkNode(_ x: Any?, _ hs: Any?, _ env: Any?, _ rtab: Any?, _ tn: Any?
 func xaRefTpChkNode(_ x: Any?, _ hs: Any?, _ tps: Any?, _ rtab: Any?, _ tn: Any?) -> Any? {
     if (hs == "lambda" && xaRefLamFormP(x) != nil) {
         let sig = xaSplitDefunSig(x.1.1)
-        return (xaRefTpChkSpecs(xaNthSafe(1, x), tps, rtab, tn) != nil &&
+        return ((xaRefTpChkSpecs(xaNthSafe(1, x), tps, rtab, tn)) != nil &&
             ((nth(0, sig)) == nil ||
-                xaRefTpChkType(xaRefTpRetHead(nth(1, sig), tn, tps), tps, rtab, tn) != nil))
-    } else if xaStrIn(hs, "let", "let*", "par-let") != nil {
+                (xaRefTpChkType(xaRefTpRetHead(nth(1, sig), tn, tps), tps, rtab, tn)) != nil))
+    } else if (xaStrIn(hs, "let", "let*", "par-let")) != nil {
         return xaRefTpChkBnds(xaNthSafe(1, x), tps, rtab, tn)
-    } else if xaStrIn(hs, "if-some", "when-some") != nil {
+    } else if (xaStrIn(hs, "if-some", "when-some")) != nil {
         let bs = xaNthSafe(1, x)
         if (pairp(bs) && pairp(bs.0)) {
             return xaRefTpChkBnds(bs, tps, rtab, tn)
         } else {
             return true
         }
-    } else if xaStrIn(hs, "bind", "mv-let") != nil {
+    } else if (xaStrIn(hs, "bind", "mv-let")) != nil {
         return xaRefTpChkSpecs(xaNthSafe(1, x), tps, rtab, tn)
     } else {
         return true
@@ -1189,7 +1189,7 @@ func xaRefTpRetHead(_ rawret: Any?, _ tn: Any?, _ tps: Any?) -> Any? {
     if (pairp(rawret) &&
         xaProperListP(rawret) != nil &&
         xaListLen(rawret) == 2 &&
-        xaRefRetPredFormP(nth(1, rawret), tn, tps) != nil) {
+        (xaRefRetPredFormP(nth(1, rawret), tn, tps)) != nil) {
         return rawret.0
     } else {
         return rawret
@@ -1201,8 +1201,8 @@ func xaRefTpChkSpecs(_ ps: Any?, _ tps: Any?, _ rtab: Any?, _ tn: Any?) -> Any? 
     if pairp(ps) == nil {
         return true
     } else if (pairp(ps.0) && pairp(ps.0.1)) {
-        return (xaRefTpChkType(nth(1, ps.0), tps, rtab, tn) != nil &&
-            xaRefTpChkSpecs(ps.1, tps, rtab, tn) != nil)
+        return ((xaRefTpChkType(nth(1, ps.0), tps, rtab, tn)) != nil &&
+            (xaRefTpChkSpecs(ps.1, tps, rtab, tn)) != nil)
     } else {
         return xaRefTpChkSpecs(ps.1, tps, rtab, tn)
     }
@@ -1213,8 +1213,8 @@ func xaRefTpChkBnds(_ bs: Any?, _ tps: Any?, _ rtab: Any?, _ tn: Any?) -> Any? {
     if pairp(bs) == nil {
         return true
     } else if xaRefTypedBndP(bs.0) != nil {
-        return (xaRefTpChkType(nth(1, bs.0.0), tps, rtab, tn) != nil &&
-            xaRefTpChkBnds(bs.1, tps, rtab, tn) != nil)
+        return ((xaRefTpChkType(nth(1, bs.0.0), tps, rtab, tn)) != nil &&
+            (xaRefTpChkBnds(bs.1, tps, rtab, tn)) != nil)
     } else {
         return xaRefTpChkBnds(bs.1, tps, rtab, tn)
     }
@@ -1232,15 +1232,15 @@ func xaRefTpChkType(_ texpr: Any?, _ tps: Any?, _ rtab: Any?, _ tn: Any?) -> Any
     } else if (pairp(u) &&
         xaProperListP(u) != nil &&
         xaListLen(u) >= 3 &&
-        xaRefBaseOkP(u.0, tn) != nil &&
-        xaRefBaseAtomicP(u.0, tn) != nil &&
+        (xaRefBaseOkP(u.0, tn)) != nil &&
+        (xaRefBaseAtomicP(u.0, tn)) != nil &&
         (xaSbHasP(xaRefLow2(u.0), tps)) == nil &&
         xaRefPredsShapeP(u.1.1) != nil &&
         symbolp(nth(1, u)) &&
         (nth(1, u)) != nil &&
         (xaSbHasP(xaRefLow(nth(1, u)), tps)) != nil) {
         let b = xaRefLow(u.0)
-        fatalError("Type error: Type " + ((xaSbHasP(b, rtab) != nil || xaSbHasP(b, xaSbGetVal(" ?recalias", rtab)) != nil) ? "alias " : "") + b + " expects 0 type arguments, got " + String(xaListLen(u) - 1))
+        fatalError("Type error: Type " + ((((xaSbHasP(b, rtab)) != nil || (xaSbHasP(b, xaSbGetVal(" ?recalias", rtab))) != nil) ? "alias " : "")) + b + " expects 0 type arguments, got " + String(xaListLen(u) - 1))
     } else {
         return true
     }
@@ -1251,7 +1251,7 @@ func xaRefTpChkLeaves(_ ts: Any?, _ tps: Any?, _ rtab: Any?, _ tn: Any?) -> Any?
     if ts == nil {
         return true
     } else {
-        return (xaRefTpChkType(ts.0, tps, rtab, tn) != nil && xaRefTpChkLeaves(ts.1, tps, rtab, tn) != nil)
+        return ((xaRefTpChkType(ts.0, tps, rtab, tn)) != nil && (xaRefTpChkLeaves(ts.1, tps, rtab, tn)) != nil)
     }
 }
 
@@ -1281,8 +1281,8 @@ func xaRefHyChkLetBnds(_ bs: Any?, _ hs: Any?, _ locals: Any?, _ rtab: Any?, _ t
     if pairp(bs) == nil {
         return true
     } else if xaRefTypedBndP(bs.0) != nil {
-        return (xaRefHyChkBnd(bs.0.0, hs, xaAvlPut(xaRefLow(bs.0.0.0), true, locals), rtab, tn, tps) != nil &&
-            xaRefHyChkLetBnds(bs.1, hs, locals, rtab, tn, tps) != nil)
+        return ((xaRefHyChkBnd(bs.0.0, hs, xaAvlPut(xaRefLow(bs.0.0.0), true, locals), rtab, tn, tps)) != nil &&
+            (xaRefHyChkLetBnds(bs.1, hs, locals, rtab, tn, tps)) != nil)
     } else {
         return xaRefHyChkLetBnds(bs.1, hs, locals, rtab, tn, tps)
     }
@@ -1295,8 +1295,8 @@ func xaRefHyChkSeqBnds(_ bs: Any?, _ locals: Any?, _ rtab: Any?, _ tn: Any?, _ t
         return true
     } else {
         let nl = xaRefFvAddNames([bs.0], locals)
-        return ((xaRefTypedBndP(bs.0) == nil || xaRefHyChkBnd(bs.0.0, "let*", nl, rtab, tn, tps) != nil) &&
-            xaRefHyChkSeqBnds(bs.1, nl, rtab, tn, tps) != nil)
+        return ((xaRefTypedBndP(bs.0) == nil || (xaRefHyChkBnd(bs.0.0, "let*", nl, rtab, tn, tps)) != nil) &&
+            (xaRefHyChkSeqBnds(bs.1, nl, rtab, tn, tps)) != nil)
     }
 }
 
@@ -1306,8 +1306,8 @@ func xaRefHyChkVars(_ vs: Any?, _ hs: Any?, _ locals: Any?, _ rtab: Any?, _ tn: 
     if pairp(vs) == nil {
         return true
     } else if xaRefTypedVarP(vs.0) != nil {
-        return (xaRefHyChkBnd(vs.0, hs, locals, rtab, tn, tps) != nil &&
-            xaRefHyChkVars(vs.1, hs, locals, rtab, tn, tps) != nil)
+        return ((xaRefHyChkBnd(vs.0, hs, locals, rtab, tn, tps)) != nil &&
+            (xaRefHyChkVars(vs.1, hs, locals, rtab, tn, tps)) != nil)
     } else {
         return xaRefHyChkVars(vs.1, hs, locals, rtab, tn, tps)
     }
@@ -1316,9 +1316,9 @@ func xaRefHyChkVars(_ vs: Any?, _ hs: Any?, _ locals: Any?, _ rtab: Any?, _ tn: 
 /// Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
 func xaRefHyChkLam(_ x: Any?, _ locs: Any?, _ rtab: Any?, _ tn: Any?, _ tps: Any?) -> Any? {
     let sig = xaSplitDefunSig(x.1.1)
-    return (xaRefHyChkBinders(xaNthSafe(1, x), locs, rtab, tn, tps, "lambda") != nil &&
+    return ((xaRefHyChkBinders(xaNthSafe(1, x), locs, rtab, tn, tps, "lambda")) != nil &&
         ((nth(0, sig)) == nil ||
-            xaRefHyChk(xaRefAliasPart(nth(1, sig), "__xa_lrr", rtab, tn, tps, true), locs, "lambda", tn) != nil))
+            (xaRefHyChk(xaRefAliasPart(nth(1, sig), "__xa_lrr", rtab, tn, tps, true), locs, "lambda", tn)) != nil))
 }
 
 /// Type-parameter names a definition, `trait`, parameterized `impl`, or generic `struct` / `defstruct` / `data` form
@@ -1331,7 +1331,7 @@ func xaRefHyChkLam(_ x: Any?, _ locs: Any?, _ rtab: Any?, _ tn: Any?, _ tps: Any
 /// the call's arguments, erasing every `Even` guard there.
 func xaRefScopeTps(_ x: Any?, _ tps: Any?) -> Any? {
     let hs = xaRefLow2(x.0)
-    if ((xaRefDefHeadP(hs) != nil || xaStrIn(hs, "trait", "struct", "defstruct", "data") != nil) &&
+    if ((xaRefDefHeadP(hs) != nil || (xaStrIn(hs, "trait", "struct", "defstruct", "data")) != nil) &&
         pairp(x.1) &&
         pairp(nth(1, x))) {
         return xaRefTpNames((nth(1, x)).1, tps)
@@ -1373,7 +1373,7 @@ func xaRefHyEnvPut(_ s: Any?, _ env: Any?) -> Any? {
 /// the node's own scope. A definition, `trait`, `struct` or `data` head here is a call of a local of that name, whose
 /// arguments are code: reading it as a declaration dropped `(data (funcall (lambda ((a Even)) -> i64 a) y))`'s argument.
 func xaRefHyPush(_ x: Any?, _ hs: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) -> Any? {
-    if xaStrIn(hs, "let", "par-let") != nil {
+    if (xaStrIn(hs, "let", "par-let")) != nil {
         return xaRefHyPushBndSpecs(
             xaNthSafe(1, x),
             env,
@@ -1393,7 +1393,7 @@ func xaRefHyPush(_ x: Any?, _ hs: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) ->
             tn,
             xaRefHyPushSeq(xaNthSafe(1, x), env, xaRefTail(2, x), stk)
         )
-    } else if xaStrIn(hs, "if-some", "when-some") != nil {
+    } else if (xaStrIn(hs, "if-some", "when-some")) != nil {
         let bs0 = xaNthSafe(1, x)
         let sbs = ((pairp(bs0) && symbolp(bs0.0)) ? [bs0] : bs0)
         let rest = xaRefTail(2, x)
@@ -1408,7 +1408,7 @@ func xaRefHyPush(_ x: Any?, _ hs: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) ->
         )
     } else if hs == "lambda" {
         return xaRefHyPushLam(x, env, tn, stk)
-    } else if xaStrIn(hs, "bind", "mv-let") != nil {
+    } else if (xaStrIn(hs, "bind", "mv-let")) != nil {
         let benv = xaRefHyEnvAdd(xaNthSafe(1, x), env)
         return xaRefHyPushVarSpecs(
             xaNthSafe(1, x),
@@ -1435,7 +1435,7 @@ func xaRefHyPush(_ x: Any?, _ hs: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) ->
 func xaRefHyPushDecl(_ f: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) -> Any? {
     let hs = (pairp(f) ? xaRefLow2(f.0) : "")
     if (xaRefDefHeadP(hs) != nil ||
-        xaStrIn(hs, "trait", "impl", "defmacro", "struct", "defstruct", "data") != nil) == nil {
+        (xaStrIn(hs, "trait", "impl", "defmacro", "struct", "defstruct", "data")) != nil) == nil {
         return ((f, env), stk)
     } else {
         let denv = (env.0, xaRefScopeTps(f, env.1))
@@ -1504,7 +1504,7 @@ func xaRefHyPushLam(_ x: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) -> Any? {
     let penv = xaRefHyEnvAdd(xaNthSafe(1, x), env)
     let sig = xaSplitDefunSig(xaRefTail(2, x))
     let s1 = xaRefHyPushSpecs(xaNthSafe(1, x), penv, tn, stk)
-    let s2 = (nth(0, sig) != nil ? xaRefHyPushRet(nth(1, sig), xaRefHyEnvPut("__xa_lrr", penv), tn, true, s1) : s1)
+    let s2 = ((nth(0, sig)) != nil ? xaRefHyPushRet(nth(1, sig), xaRefHyEnvPut("__xa_lrr", penv), tn, true, s1) : s1)
     return xaRefHyPushList(nth(4, sig), penv, s2)
 }
 
@@ -1515,7 +1515,7 @@ func xaRefHyPushDef(_ x: Any?, _ env: Any?, _ tn: Any?, _ stk: Any?) -> Any? {
     let penv = xaRefHyEnvAdd(xaNthSafe(2, x), env)
     let sig = xaSplitDefunSig(xaRefTail(3, x))
     let s1 = xaRefHyPushSpecs(xaNthSafe(2, x), penv, tn, stk)
-    let s2 = (nth(0, sig) != nil ? xaRefHyPushRet(nth(1, sig), penv, tn, nil, s1) : s1)
+    let s2 = ((nth(0, sig)) != nil ? xaRefHyPushRet(nth(1, sig), penv, tn, nil, s1) : s1)
     return xaRefHyPushBody(nth(4, sig), penv, s2)
 }
 
@@ -1526,7 +1526,7 @@ func xaRefHyPushBody(_ body: Any?, _ env: Any?, _ stk: Any?) -> Any? {
         pairp(body.1) &&
         pairp(body.0) &&
         symbolp(body.0.0) &&
-        xaStrIn(xaRefLow2(body.0.0), "requires", "ensures", "decreases") != nil) {
+        (xaStrIn(xaRefLow2(body.0.0), "requires", "ensures", "decreases")) != nil) {
         return xaRefHyPushBody(
             body.1,
             env,
@@ -1602,7 +1602,7 @@ func xaRefHyPushCtrs(_ cs: Any?, _ env: Any?, _ stk: Any?) -> Any? {
         return stk
     } else if (pairp(cs.0) && xaRefLow2(cs.0.0) == "ensures") {
         return xaRefHyPushCtrs(cs.1, env, xaRefHyPushList(cs.0.1, xaRefHyEnvPut("result", env), stk))
-    } else if (pairp(cs.0) && xaStrIn(xaRefLow2(cs.0.0), "requires", "decreases") != nil) {
+    } else if (pairp(cs.0) && (xaStrIn(xaRefLow2(cs.0.0), "requires", "decreases")) != nil) {
         return xaRefHyPushCtrs(cs.1, env, xaRefHyPushList(cs.0.1, env, stk))
     } else {
         return xaRefHyPushCtrs(cs.1, env, ((cs.0, env), stk))
@@ -1942,8 +1942,8 @@ func xaRefRwBinder(_ p: Any?, _ rtab: Any?, _ tnames: Any?, _ tpset: Any?, _ ctx
         symbolp(p.0) == nil ||
         pairp(p.1) == nil ||
         xaListLen(p) > 3 ||
-        xaNtNtuP(nth(1, p)) != nil ||
-        xaNtNtbP(nth(1, p)) != nil) {
+        (xaNtNtuP(nth(1, p))) != nil ||
+        (xaNtNtbP(nth(1, p))) != nil) {
         return p
     } else {
         let nm = p.0
@@ -1986,8 +1986,8 @@ func xaRefRwRet(_ rawret: Any?, _ rtab: Any?, _ tnames: Any?, _ tpset: Any?, _ c
     if (xaNtNtuP(rawret) != nil || xaNtNtbP(rawret) != nil) {
         return rawret
     } else if (symbolp(rawret) && rawret != nil) {
-        let p = (xaRefAliasPredTp(xaRefLow(rawret), "result", rtab, tpset) != nil ||
-            (xaRecRefinePred(rawret, "result", rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))).1 != nil ||
+        let p = ((xaRefAliasPredTp(xaRefLow(rawret), "result", rtab, tpset)) != nil ||
+            ((xaRecRefinePred(rawret, "result", rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))).1) != nil ||
             ((xaSbHasP(xaRefLow(rawret), tpset)) != nil ? nil : (xaRefCtrAliasPred(rawret, "result", rtab, tnames, tpset, ctx)).1) != nil)
         if p == nil {
             return rawret
@@ -1997,7 +1997,7 @@ func xaRefRwRet(_ rawret: Any?, _ rtab: Any?, _ tnames: Any?, _ tpset: Any?, _ c
     } else if (pairp(rawret) &&
         xaProperListP(rawret) != nil &&
         xaListLen(rawret) == 2 &&
-        xaRefRetPredFormP(nth(1, rawret), tnames, tpset) != nil) {
+        (xaRefRetPredFormP(nth(1, rawret), tnames, tpset)) != nil) {
         let r = xaRefTypePred(rawret.0, "result", rtab, tnames, tpset, ctx)
         if r == nil {
             return xaRefRwRetSpec(rawret, rtab, tnames, tpset, ctx)
@@ -2096,7 +2096,7 @@ func xaRefRwDef(_ f: Any?, _ rtab: Any?, _ tnames: Any?) -> Any? {
     }())
     let wbody = xaRefWrBody(nth(4, sig), nth(2, f), rtab, tnames, tpset, ctx)
     let body = ((isvals != nil && vr.1 != nil) ? xaAppendFast(vr.1, wbody) : wbody)
-    let withcap = (nth(2, sig) != nil ? (nth(3, sig), body) : body)
+    let withcap = ((nth(2, sig)) != nil ? (nth(3, sig), body) : body)
     let nrest = (hasret != nil ? ("->", (nret, withcap)) : withcap)
     return (f.0, (hdr, (nps, nrest)))
 }
@@ -2138,7 +2138,7 @@ func xaRefRwStruct(_ f: Any?, _ rtab: Any?, _ tnames: Any?) -> Any? {
     let hdr = nth(1, f)
     let tpset = xaRefHdrTpset(hdr)
     let ctx = "struct " + nth(0, xaParseTypeHdr(hdr, "Struct error"))
-    let fs0 = (xaRefStructGroupedP(f, tnames, tpset) != nil ? nth(2, f) : f.1.1)
+    let fs0 = ((xaRefStructGroupedP(f, tnames, tpset)) != nil ? nth(2, f) : f.1.1)
     let fs = xaRefPromoteFields(fs0, tnames, tpset, nil)
     let _hy = xaRefHyChkFields(fs, rtab, tnames, tpset, ctx)
     return (f.0, (hdr, xaRefRwBinders(fs, rtab, tnames, tpset, ctx, nil)))
@@ -2156,14 +2156,14 @@ func xaRefStructGroupedP(_ f: Any?, _ tnames: Any?, _ tpset: Any?) -> Any? {
             return (symbolp(f0.0) &&
                 pairp(f0.1) &&
                 xaRefFieldTailOkP(f0.1.1) != nil &&
-                xaRefFieldTexprP(nth(1, f0), tnames, tpset) != nil) == nil
+                (xaRefFieldTexprP(nth(1, f0), tnames, tpset)) != nil) == nil
         }()))
 }
 
 /// `xa-mac-field-texpr-p-in` over the unit's declared type names: a type expression, a symbol-headed list, a
 /// qualified name or a declared type name.
 func xaRefFieldTexprP(_ texpr: Any?, _ tnames: Any?, _ tpset: Any?) -> Any? {
-    if xaIsTypeExprLoop([(texpr, nil)], nil, nil, tpset, nil, true) != nil {
+    if (xaIsTypeExprLoop([(texpr, nil)], nil, nil, tpset, nil, true)) != nil {
         return true
     } else if (pairp(texpr) && xaProperListP(texpr) != nil && symbolp(texpr.0)) {
         return true
@@ -2301,7 +2301,7 @@ func xaRefLamFormP(_ x: Any?) -> Any? {
         symbolp(x.0) &&
         xaRefLow(x.0) == "lambda" &&
         pairp(x.1) &&
-        ((nth(1, x)) == nil || (pairp(nth(1, x)) && xaRefLamPlistP(nth(1, x)) != nil)))
+        ((nth(1, x)) == nil || (pairp(nth(1, x)) && (xaRefLamPlistP(nth(1, x))) != nil)))
 }
 
 /// Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
@@ -2327,7 +2327,7 @@ func xaRefLamRetPred(_ rawret: Any?, _ rtab: Any?, _ tnames: Any?, _ tps: Any?) 
         xaProperListP(rawret) != nil &&
         xaListLen(rawret) == 2 &&
         rawret.0 != nil &&
-        xaRefRetPredFormP(nth(1, rawret), tnames, tps) != nil) == nil {
+        (xaRefRetPredFormP(nth(1, rawret), tnames, tps)) != nil) == nil {
         return nil
     } else {
         let r2 = xaRefTypePred(rawret.0, "__xa_lrr", rtab, tnames, tps, "lambda")
@@ -2345,15 +2345,15 @@ func xaRefRwLam(_ x: Any?, _ rtab: Any?, _ tnames: Any?, _ tps: Any?) -> Any? {
     let r = xaRefLamParams(nth(1, x), rtab, tnames, tps, nil, nil)
     let gs = r.1
     let sig = xaSplitDefunSig(x.1.1)
-    let rr = (nth(0, sig) != nil ? xaRefLamRetPred(nth(1, sig), rtab, tnames, tps) : nil)
+    let rr = ((nth(0, sig)) != nil ? xaRefLamRetPred(nth(1, sig), rtab, tnames, tps) : nil)
     if (gs == nil && rr == nil) {
         return x
     } else {
         let body0 = (rr == nil ? nth(4, sig) : [xaRefLamRetGuard(nth(4, sig), rr.1)])
         let body = xaAppendFast(gs, body0)
-        let withcap = (nth(2, sig) != nil ? (nth(3, sig), body) : body)
+        let withcap = ((nth(2, sig)) != nil ? (nth(3, sig), body) : body)
         let rett = (rr == nil ? nth(1, sig) : rr.0)
-        let tail = (nth(0, sig) != nil ? ("->", (rett, withcap)) : withcap)
+        let tail = ((nth(0, sig)) != nil ? ("->", (rett, withcap)) : withcap)
         return (x.0, (r.0, tail))
     }
 }
@@ -2559,11 +2559,11 @@ func xaRefLamFix(_ node: Any?, _ rtab: Any?, _ tnames: Any?, _ tps: Any?) -> Any
         return xaRefRwLam(node, rtab, tnames, tps)
     } else if (pairp(node) && symbolp(node.0)) {
         let hn = xaRefLow(node.0)
-        if xaStrIn(hn, "let", "let*", "par-let") != nil {
+        if (xaStrIn(hn, "let", "let*", "par-let")) != nil {
             return xaRefRwLetForm(node, hn, rtab, tnames, tps)
-        } else if xaStrIn(hn, "if-some", "when-some") != nil {
+        } else if (xaStrIn(hn, "if-some", "when-some")) != nil {
             return xaRefRwSomeForm(node, hn, rtab, tnames, tps)
-        } else if xaStrIn(hn, "bind", "mv-let") != nil {
+        } else if (xaStrIn(hn, "bind", "mv-let")) != nil {
             return xaRefRwBindForm(node, hn, rtab, tnames, tps)
         } else {
             return node
@@ -2603,7 +2603,7 @@ func xaRefLamDecl(_ f: Any?, _ rtab: Any?, _ tnames: Any?, _ tps: Any?) -> Any? 
         return f
     } else {
         let ntps = xaRefScopeTps(f, tps)
-        if xaStrIn(xaRefLow2(f.0), "impl", "trait") != nil {
+        if (xaStrIn(xaRefLow2(f.0), "impl", "trait")) != nil {
             return (f.0, xaRefLamDecls(f.1, rtab, tnames, ntps, nil))
         } else {
             return xaRefLamEval(f, rtab, tnames, ntps, true, nil)
@@ -2658,7 +2658,7 @@ func xaRefLamCont(_ val: Any?, _ rtab: Any?, _ tnames: Any?, _ kstk: Any?) -> An
             return xaRefLamEval(nth(1, fr), rtab, tnames, nth(2, fr), nil, ([1, val, nth(2, fr), nth(3, fr)], rem))
         } else if k == 1 {
             return xaRefLamCont(
-                (nth(3, fr) != nil ? xaRefLamFix((nth(1, fr), val), rtab, tnames, nth(2, fr)) : (nth(1, fr), val)),
+                ((nth(3, fr)) != nil ? xaRefLamFix((nth(1, fr), val), rtab, tnames, nth(2, fr)) : (nth(1, fr), val)),
                 rtab,
                 tnames,
                 rem
@@ -2718,7 +2718,7 @@ func xaRefTyRefinedLoop(_ stk: Any?, _ n: Any?) -> Any? {
             return xaRefTyRefinedLoop(rem, n + 1)
         } else if xaRefSpecMaybeP(ty) != nil {
             return true
-        } else if (symbolp(ty.0) && xaStrIn(xaRefLow(ty.0), "values", "or", "?") != nil) {
+        } else if (symbolp(ty.0) && (xaStrIn(xaRefLow(ty.0), "values", "or", "?")) != nil) {
             return xaRefTyRefinedLoop(xaAppendFast(ty.1, rem), n + 1)
         } else if (xaRecRefScanP(ty) != nil || xaRefCtrScanP(ty) != nil) {
             return true
@@ -2732,7 +2732,7 @@ func xaRefTyRefinedLoop(_ stk: Any?, _ n: Any?) -> Any? {
 
 /// True when raw type `ty` may hold an inline refinement spec at any depth.
 func xaRefTyRefinedP(_ ty: Any?) -> Any? {
-    return (pairp(ty) && xaRefTyRefinedLoop([ty], 0) != nil)
+    return (pairp(ty) && (xaRefTyRefinedLoop([ty], 0)) != nil)
 }
 
 /// True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
@@ -2740,7 +2740,7 @@ func xaRefTyRefinedP(_ ty: Any?) -> Any? {
 func xaRefBindersRefinedP(_ ps: Any?) -> Any? {
     if pairp(ps) == nil {
         return nil
-    } else if (pairp(ps.0) && pairp(ps.0.1) && xaRefTyRefinedP(nth(1, ps.0)) != nil) {
+    } else if (pairp(ps.0) && pairp(ps.0.1) && (xaRefTyRefinedP(nth(1, ps.0))) != nil) {
         return true
     } else {
         return xaRefBindersRefinedP(ps.1)
@@ -2795,7 +2795,7 @@ func xaRefVarsRefinedP(_ vs: Any?) -> Any? {
 /// True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 func xaRefRetRefinedP(_ rest: Any?) -> Any? {
     let sig = xaSplitDefunSig(rest)
-    return (nth(0, sig) != nil && xaRefTyRefinedP(nth(1, sig)) != nil)
+    return ((nth(0, sig)) != nil && (xaRefTyRefinedP(nth(1, sig))) != nil)
 }
 
 /// Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias (or an alias whose
@@ -2812,16 +2812,17 @@ func xaRefNeedsTopP(_ forms: Any?) -> Any? {
             if (hn == "type" &&
                 xaProperListP(f) != nil &&
                 xaListLen(f) == 3 &&
-                xaRefTyRefinedP(nth(2, f)) != nil) {
+                (xaRefTyRefinedP(nth(2, f))) != nil) {
                 return true
-            } else if (xaStrIn(hn, "struct", "defstruct") != nil &&
-                (xaRefBindersRefinedP(f.1.1) != nil || (pairp(f.1.1) && xaRefBindersRefinedP(nth(2, f)) != nil))) {
+            } else if ((xaStrIn(hn, "struct", "defstruct")) != nil &&
+                (xaRefBindersRefinedP(f.1.1) != nil ||
+                    (pairp(f.1.1) && (xaRefBindersRefinedP(nth(2, f))) != nil))) {
                 return true
             } else if (hn == "data" && xaRefVarsRefinedP(f.1.1) != nil) {
                 return true
             } else if (xaRefDefHeadP(hn) != nil && xaRefDefRefinedP(f) != nil) {
                 return true
-            } else if (xaStrIn(hn, "impl", "trait") != nil && xaRefMembersRefinedP(f.1) != nil) {
+            } else if ((xaStrIn(hn, "impl", "trait")) != nil && xaRefMembersRefinedP(f.1) != nil) {
                 return true
             } else {
                 return xaRefNeedsTopP(forms.1)
@@ -2834,7 +2835,7 @@ func xaRefNeedsTopP(_ forms: Any?) -> Any? {
 func xaRefDefRefinedP(_ f: Any?) -> Any? {
     return (pairp(f.1) &&
         pairp(f.1.1) &&
-        (xaRefBindersRefinedP(nth(2, f)) != nil || xaRefRetRefinedP(f.1.1.1) != nil))
+        ((xaRefBindersRefinedP(nth(2, f))) != nil || xaRefRetRefinedP(f.1.1.1) != nil))
 }
 
 /// True when any definition member of a `trait` or `impl` body, or any required trait method, carries an inline
@@ -2850,7 +2851,7 @@ func xaRefMembersRefinedP(_ ms: Any?) -> Any? {
         xaRefDefRefinedP(ms.0) != nil) {
         return true
     } else if (xaRefReqMethodP(ms.0) != nil &&
-        (xaRefBindersRefinedP(nth(1, ms.0)) != nil || xaRefTyRefinedP(nth(3, ms.0)) != nil)) {
+        ((xaRefBindersRefinedP(nth(1, ms.0))) != nil || (xaRefTyRefinedP(nth(3, ms.0))) != nil)) {
         return true
     } else {
         return xaRefMembersRefinedP(ms.1)
@@ -2889,17 +2890,17 @@ func xaRefLamHeadKind(_ c: Any?) -> Any? {
     } else {
         let s = String(c)
         let n = Int64(s.count)
-        if (n >= 3 && n <= 10 && xaRefHasUpperP(s, 0, n) != nil) {
+        if (n >= 3 && n <= 10 && (xaRefHasUpperP(s, 0, n)) != nil) {
             let hs = stringDowncase(s)
-            if xaStrIn(hs, "quote", "quasiquote") != nil {
+            if (xaStrIn(hs, "quote", "quasiquote")) != nil {
                 return 1
             } else if hs == "lambda" {
                 return 2
-            } else if xaStrIn(hs, "let", "let*", "par-let") != nil {
+            } else if (xaStrIn(hs, "let", "let*", "par-let")) != nil {
                 return 3
-            } else if xaStrIn(hs, "bind", "mv-let") != nil {
+            } else if (xaStrIn(hs, "bind", "mv-let")) != nil {
                 return 4
-            } else if xaStrIn(hs, "if-some", "when-some") != nil {
+            } else if (xaStrIn(hs, "if-some", "when-some")) != nil {
                 return 5
             } else {
                 return 0
@@ -2944,7 +2945,7 @@ func xaRefLamRefinedP(_ stk: Any?) -> Any? {
             return xaRefLamRefinedP(xaAppendFast(xaRefQqCode(x), rem))
         } else if (hk == 1 || x.0 == "__xa_vec_lit") {
             return xaRefLamRefinedP(rem)
-        } else if xaRefNodeRefinedP(x, hk) != nil {
+        } else if (xaRefNodeRefinedP(x, hk)) != nil {
             return true
         } else {
             let rem1 = xaRefLamPushSpine(x.1, rem)
@@ -2961,17 +2962,17 @@ func xaRefNodeRefinedP(_ x: Any?, _ hk: Any?) -> Any? {
         return nil
     } else if hk == 2 {
         return (pairp(x.1.1) &&
-            xaRefLamPlistP(nth(1, x)) != nil &&
-            (xaRefLamBindersNeedP(nth(1, x)) != nil || xaRefRetRefinedP(x.1.1) != nil))
+            (xaRefLamPlistP(nth(1, x))) != nil &&
+            ((xaRefLamBindersNeedP(nth(1, x))) != nil || xaRefRetRefinedP(x.1.1) != nil))
     } else if hk == 3 {
-        return (pairp(x.1.1) && xaRefBndsRefinedP(nth(1, x)) != nil)
+        return (pairp(x.1.1) && (xaRefBndsRefinedP(nth(1, x))) != nil)
     } else if hk == 4 {
-        return (pairp(x.1.1) && pairp(x.1.1.1) && xaRefBindersRefinedP(nth(1, x)) != nil)
+        return (pairp(x.1.1) && pairp(x.1.1.1) && (xaRefBindersRefinedP(nth(1, x))) != nil)
     } else if hk == 5 {
         return (pairp(x.1.1) &&
             pairp(nth(1, x)) &&
             pairp((nth(1, x)).0) &&
-            xaRefBndsRefinedP(nth(1, x)) != nil)
+            (xaRefBndsRefinedP(nth(1, x))) != nil)
     } else {
         return nil
     }
@@ -2981,7 +2982,7 @@ func xaRefNodeRefinedP(_ x: Any?, _ hk: Any?) -> Any? {
 func xaRefBndsRefinedP(_ bs: Any?) -> Any? {
     if pairp(bs) == nil {
         return nil
-    } else if (xaRefTypedBndP(bs.0) != nil && xaRefTyRefinedP(nth(1, bs.0.0)) != nil) {
+    } else if (xaRefTypedBndP(bs.0) != nil && (xaRefTyRefinedP(nth(1, bs.0.0))) != nil) {
         return true
     } else {
         return xaRefBndsRefinedP(bs.1)
@@ -3010,7 +3011,7 @@ func xaRefRwTop(_ forms: Any?, _ rtab: Any?, _ tnames: Any?, _ acc: Any?) -> Any
             let hn = xaRefLow(f.0)
             if hn == "type" {
                 return xaRefRwTop(forms.1, rtab, tnames, (xaRefRwTypeForm(f, tnames), acc))
-            } else if xaStrIn(hn, "struct", "defstruct") != nil {
+            } else if (xaStrIn(hn, "struct", "defstruct")) != nil {
                 return xaRefRwTop(forms.1, rtab, tnames, (xaRefRwStruct(f, rtab, tnames), acc))
             } else if hn == "data" {
                 return xaRefRwTop(forms.1, rtab, tnames, (xaRefRwData(f, rtab, tnames), acc))
@@ -3042,7 +3043,7 @@ func xaRefNamesAliasLoop(_ stk: Any?, _ rtab: Any?, _ skip: Any?) -> Any? {
     } else if pairp(stk.0) {
         let x = stk.0
         let hs = xaRefLow2(x.0)
-        if xaStrIn(hs, "quote", "__xa_vec_lit") != nil {
+        if (xaStrIn(hs, "quote", "__xa_vec_lit")) != nil {
             return xaRefNamesAliasLoop(stk.1, rtab, skip)
         } else if hs == "quasiquote" {
             return xaRefNamesAliasLoop(xaAppendFast(xaRefQqCode(x), stk.1), rtab, skip)
@@ -3101,7 +3102,7 @@ func xaRefRecAliasFormP(_ f: Any?) -> Any? {
         xaRefLow2(f.0) == "type" &&
         xaProperListP(f) != nil &&
         xaListLen(f) == 3 &&
-        xaRecTypeP(nth(2, f)) != nil)
+        (xaRecTypeP(nth(2, f))) != nil)
 }
 
 /// Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
@@ -3184,7 +3185,7 @@ func xaRefChkRecCycles(_ forms: Any?, _ ratab: Any?, _ ctab: Any?, _ tnames: Any
     if (forms == nil || ratab == nil) {
         return true
     } else if (xaRefRecAliasFormP(forms.0) != nil &&
-        xaRefRecCycWalk(
+        (xaRefRecCycWalk(
             [nth(2, forms.0)],
             xaRefTypeFormName(nth(1, forms.0)),
             nil,
@@ -3192,7 +3193,7 @@ func xaRefChkRecCycles(_ forms: Any?, _ ratab: Any?, _ ctab: Any?, _ tnames: Any
             ctab,
             tnames,
             0
-        ) != nil) {
+        )) != nil) {
         fatalError("Type error: cyclic type alias " + xaRefTypeFormName(nth(1, forms.0)))
     } else {
         return xaRefChkRecCycles(forms.1, ratab, ctab, tnames)
@@ -3218,7 +3219,7 @@ func xaRefRecCycWalk(_ todo: Any?, _ start: Any?, _ seen: Any?, _ ratab: Any?, _
             }
         }())
         let rest = todo.1
-        if (h != nil && (h == start || xaRefRecChainHitP(h, start, ratab, 0) != nil)) {
+        if (h != nil && (h == start || (xaRefRecChainHitP(h, start, ratab, 0)) != nil)) {
             return true
         } else if xaRecTypeP(u) != nil {
             return xaRefRecCycWalk(
@@ -3365,7 +3366,7 @@ func xaRefRwMemberDef(_ f: Any?, _ rtab: Any?, _ tnames: Any?, _ ctps: Any?) -> 
             return wbody
         }
     }())
-    let withcap = (nth(2, sig) != nil ? (nth(3, sig), body) : body)
+    let withcap = ((nth(2, sig)) != nil ? (nth(3, sig), body) : body)
     let nret = ({
         if isvals != nil {
             return vr.0
@@ -3436,10 +3437,10 @@ func xaRefRwTraitDef(_ f: Any?, _ rtab: Any?, _ tnames: Any?, _ ctps: Any?) -> A
     let sig = xaSplitDefunSig(xaRefTail(3, f))
     let _hy = xaRefHyChkDef(nth(2, f), sig, rtab, tnames, tpset, ctx)
     let pr = xaRefTraitParams(nth(2, f), rtab, tnames, tpset, ctx, nil, nil)
-    let rr = (nth(0, sig) != nil ? xaRefTraitRet(nth(1, sig), rtab, tnames, tpset, ctx) : nil)
+    let rr = ((nth(0, sig)) != nil ? xaRefTraitRet(nth(1, sig), rtab, tnames, tpset, ctx) : nil)
     let body = xaAppendFast(pr.1, xaAppendFast(rr.1, nth(4, sig)))
-    let withcap = (nth(2, sig) != nil ? (nth(3, sig), body) : body)
-    let nrest = (nth(0, sig) != nil ? ("->", ((rr == nil ? nth(1, sig) : rr.0), withcap)) : withcap)
+    let withcap = ((nth(2, sig)) != nil ? (nth(3, sig), body) : body)
+    let nrest = ((nth(0, sig)) != nil ? ("->", ((rr == nil ? nth(1, sig) : rr.0), withcap)) : withcap)
     return (f.0, (hdr, (pr.0, nrest)))
 }
 
@@ -3453,7 +3454,7 @@ func xaRefRwTraitSig(_ m: Any?, _ rtab: Any?, _ tnames: Any?, _ ctps: Any?) -> A
     let pr = xaRefTraitParams(nth(1, m), rtab, tnames, ctps, ctx, nil, nil)
     let rr = xaRefTraitRet(nth(0, sp), rtab, tnames, ctps, ctx)
     let ctrs = xaAppendFast(pr.1, xaAppendFast(rr.1, nth(3, sp)))
-    let tail = (nth(1, sp) != nil ? (nth(2, sp), ctrs) : ctrs)
+    let tail = ((nth(1, sp)) != nil ? (nth(2, sp), ctrs) : ctrs)
     return (m.0, (pr.0, (nth(2, m), ((rr == nil ? nth(0, sp) : rr.0), tail))))
 }
 
@@ -3595,7 +3596,7 @@ func xaRefLowerRatab(_ ks: Any?, _ ratab: Any?, _ rtab1: Any?, _ tnames: Any?, _
                 ({
                     if xaRecTypeP(e) != nil {
                         return xaRefLowerRec(e, rtab1, tnames, nil)
-                    } else if (xaRecPaliasP(e) != nil && xaRecTypeP(nth(2, e)) != nil) {
+                    } else if (xaRecPaliasP(e) != nil && (xaRecTypeP(nth(2, e))) != nil) {
                         return [nth(0, e), nth(1, e), xaRefLowerRec(nth(2, e), rtab1, tnames, xaStrListToAvl(nth(1, e), nil))]
                     } else {
                         return e
@@ -3643,7 +3644,7 @@ func xaRefLowerRecList(_ xs: Any?, _ rtab: Any?, _ tnames: Any?, _ tps: Any?, _ 
 func xaRefLowerRecItems(_ items: Any?, _ rtab: Any?, _ tnames: Any?, _ tps: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return xaRevPrepend(acc, items)
-    } else if xaRecSymIsP(items.0, "&open") != nil {
+    } else if (xaRecSymIsP(items.0, "&open")) != nil {
         return xaRevPrepend(acc, items)
     } else if (pairp(items.0) && xaProperListP(items.0) != nil && xaListLen(items.0) == 2) {
         return xaRefLowerRecItems(
@@ -3695,8 +3696,8 @@ func xaRefChkExported(_ forms: Any?, _ names: Any?, _ rtab: Any?, _ tn: Any?) ->
     if pm == nil {
         return true
     } else {
-        return (xaRefChkExportedLoop(names, rtab, pm) != nil &&
-            xaRefChkExportedRecs(forms, rtab, tn, pm) != nil)
+        return ((xaRefChkExportedLoop(names, rtab, pm)) != nil &&
+            (xaRefChkExportedRecs(forms, rtab, tn, pm)) != nil)
     }
 }
 
@@ -3732,7 +3733,7 @@ func xaRefExportedErr(_ nm: Any?, _ hit: Any?) -> Any? {
 func xaRefChkExportedRecs(_ forms: Any?, _ rtab: Any?, _ tn: Any?, _ pm: Any?) -> Any? {
     if forms == nil {
         return true
-    } else if (xaRefRecAliasFormP(forms.0) != nil || xaRefCtrAliasFormP(forms.0, rtab) != nil) {
+    } else if (xaRefRecAliasFormP(forms.0) != nil || (xaRefCtrAliasFormP(forms.0, rtab)) != nil) {
         let f = forms.0
         let nm = xaRefTypeFormName(nth(1, f))
         let hit = ((xaModLastSlash(nm, 0, -1) < 0 || (xaModPrivHit(nm, pm)) != nil) ? nil : xaRefPrivHit(xaRefRecReach([nth(2, f)], nil, rtab, tn, xaRefHdrTpset(nth(1, f)), nil, 0), pm))
@@ -3879,7 +3880,7 @@ func xaRefUpdParam(_ sp: Any?, _ vsym: Any?) -> Any? {
 
 /// Declared type name inside a `"struct:<name>"` tag, the spelling the encapsulation diagnostic names.
 func xaRefTypeNm(_ v: Any?) -> Any? {
-    if (stringp(v) && Int64(v.count) >= 7 && stringEqAt(v, 0, "struct:") != nil) {
+    if (stringp(v) && Int64(v.count) >= 7 && (stringEqAt(v, 0, "struct:")) != nil) {
         return sub(v, 7, Int64(v.count))
     } else {
         return v
@@ -3896,7 +3897,7 @@ func xaRefVecsetSeal(_ hn: Any?, _ name: Any?) -> Any? {
 /// Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
 func xaRefUnionMemNm(_ m: Any?, _ st0: Any?) -> Any? {
     let nm = ({
-        if (stringp(m) && xaRefPrefixP(m, "struct:") != nil) {
+        if (stringp(m) && (xaRefPrefixP(m, "struct:")) != nil) {
             return sub(m, 7, Int64(m.count))
         } else if (pairp(m) && m.0 == "g" && stringp(nth(1, m))) {
             return nth(1, m)
@@ -4053,7 +4054,7 @@ func xaRefHasAssertP(_ stk: Any?) -> Any? {
 func xaRefLowerAssertEv(_ x: Any?, _ checkP: Any?, _ elem: Any?, _ kstk: Any?) -> Any? {
     if pairp(x) == nil {
         return xaRefLowerAssertCont(x, checkP, kstk)
-    } else if (elem != nil && symbolp(x.0) && xaStrIn(xaRefLow(x.0), "quote", "quasiquote") != nil) {
+    } else if (elem != nil && symbolp(x.0) && (xaStrIn(xaRefLow(x.0), "quote", "quasiquote")) != nil) {
         return xaRefLowerAssertCont(x, checkP, kstk)
     } else {
         return xaRefLowerAssertEv(x.0, checkP, true, ([0, x.1, elem], kstk))
@@ -4073,7 +4074,7 @@ func xaRefLowerAssertCont(_ val: Any?, _ checkP: Any?, _ kstk: Any?) -> Any? {
         } else {
             let node = (nth(1, fr), val)
             let out = ({
-                if (nth(2, fr) != nil &&
+                if ((nth(2, fr)) != nil &&
                     symbolp(node.0) &&
                     String(node.0) == "__xa_contract_assert" &&
                     pairp(node.1) &&
@@ -4083,7 +4084,7 @@ func xaRefLowerAssertCont(_ val: Any?, _ checkP: Any?, _ kstk: Any?) -> Any? {
                     } else {
                         return nil
                     }
-                } else if (nth(2, fr) != nil &&
+                } else if ((nth(2, fr)) != nil &&
                     symbolp(node.0) &&
                     String(node.0) == "__xa_contract_check" &&
                     xaProperListP(node) != nil &&

@@ -122,7 +122,7 @@ fn xa_acr_a64_scan_asm_lbls(insts: Val, seen: Val, acc: Val) -> Val {
             let nm = nth(1, ins);
             if (!stringp(nm)) {
                 xa_acr_err("acr-compile-a64: non-string label in AArch64 ASM IR")
-            } else if (!(xa_sb_get(nm, seen)).is_none()) {
+            } else if (!((xa_sb_get(nm, seen)).is_none())) {
                 xa_acr_err(concat("acr-compile-a64: duplicate AArch64 ASM label: ", nm))
             } else {
                 xa_acr_a64_scan_asm_lbls(tail(insts), xa_sb_put(nm, true, seen), cons(vec![0, nm], acc))
@@ -1639,7 +1639,7 @@ fn xa_acr_a64_ir_bad_android_p(ir: Val, nums: Val, prev: Val) -> Val {
         pairp(prev) &&
         al_eq(head(prev), sym("movz")) &&
         (nth(1, prev) == 8) &&
-        (!(member(nth(2, prev), nums)).is_none())) {
+        (!((member(nth(2, prev), nums)).is_none()))) {
         true
     } else {
         xa_acr_a64_ir_bad_android_p(tail(ir), nums, head(ir))

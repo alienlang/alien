@@ -233,7 +233,7 @@ fun xaBeX64PairsMaxRaw(pairs: Any?, mx: Any?): Any? {
         pairs == null -> {
             return mx
         }
-        xaAirRaRawSlotP(nth(1L, pairs.first)) != null -> {
+        (xaAirRaRawSlotP(nth(1L, pairs.first))) != null -> {
             return xaBeX64PairsMaxRaw(pairs.second, xaBeX64Max2(mx, nth(1L, nth(1L, pairs.first))))
         }
         else -> {
@@ -312,7 +312,7 @@ fun xaBeX64EmitCspRestoresIn(coldP: Any?, saves: Any?, fr: Any?, st: Any?): Any?
             coldP,
             saves.second,
             fr,
-            if (xaAirRaGcSlotP(nth(1L, sv)) != null) xaBeX64EmitIn(coldP, listOf(142L, 5L, sx.second, 7L), st1) else st1
+            if ((xaAirRaGcSlotP(nth(1L, sv))) != null) xaBeX64EmitIn(coldP, listOf(142L, 5L, sx.second, 7L), st1) else st1
         )
     }
 }
@@ -562,7 +562,7 @@ fun xaBeX64EmitAllocFillPost(dstXloc: Any?, opHdr: Any?, valFillP: Any?, tmp0: A
         xaBeX64Emit(listOf(0L, lfend), __th_12)
     }
     if (!(valFillP != null) ||
-        (xaAirVOpTag(opHdr) == "imm-i" && !(xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256L) != null))) {
+        (xaAirVOpTag(opHdr) == "imm-i" && !((xaAirVHdrKindHasValP(xaAirVOpArg1(opHdr) % 256L)) != null))) {
         return xaBeX64StoreGpr(dstXloc, 0L, st7)
     } else {
         return xaBeX64EmitAllocFillWb(dstXloc, opHdr, tmp1, tmp2, tmp3, fillStageOff, st7)
@@ -770,7 +770,7 @@ fun xaBeX64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
         when {
             fpOrSimd != null -> {
                 when {
-                    xaAirIntFpArgRegP(null, fidx) != null -> {
+                    (xaAirIntFpArgRegP(null, fidx)) != null -> {
                         val dstReg = nth(fidx, tfp)
                         if (tag == "var") {
                             val loc0 = locMap[xaAirRaVmapGet(vmap, xaAirVOpArg1(op))]
@@ -802,7 +802,7 @@ fun xaBeX64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
                             )
                         }
                     }
-                    !(xaBeX64ExtraArgSlotOkP(eidx, rk) != null) -> {
+                    !((xaBeX64ExtraArgSlotOkP(eidx, rk)) != null) -> {
                         error("x64 call extra-args overflow at slot " + eidx.toString())
                     }
                     else -> {
@@ -853,7 +853,7 @@ fun xaBeX64SplitCallArgs(args: Any?, gidx: Any?, fidx: Any?, eidx: Any?, vmap: A
                 }
             }
             else -> {
-                if (!(xaBeX64ExtraArgSlotOkP(eidx, "gpr") != null)) {
+                if (!((xaBeX64ExtraArgSlotOkP(eidx, "gpr")) != null)) {
                     error("x64 call extra-args overflow at slot " + eidx.toString())
                 } else {
                     return xaBeX64SplitCallArgs(
@@ -893,7 +893,7 @@ fun xaBeX64StoreExtraCallArgsLoop(extras: Any?, t0: Any?, tmp0: Any?, locMap: An
         val it = extras.first
         val eidx = nth(0L, it)
         val rk = nth(1L, it)
-        val _chk = if (xaBeX64ExtraArgSlotOkP(eidx, rk) != null) null else error("x64 call extra-args overflow at slot " + eidx.toString())
+        val _chk = if ((xaBeX64ExtraArgSlotOkP(eidx, rk)) != null) null else error("x64 call extra-args overflow at slot " + eidx.toString())
         val op = nth(2L, it)
         val off = 512L + (8L * eidx)
         val st1 = run {
@@ -1197,7 +1197,7 @@ fun xaBeX64EmitMvGprRecvCore(raLocs: Any?, xlocs: Any?, liveFlags: Any?, fr: Any
 // Check whether a named AIR vreg has a live RA interval (used to skip storing dead results).
 fun xaBeX64VnameLiveP(vname: Any?, vmap: Any?, liveM: Any?): Any? {
     val vid = xaAirRaVmapGet(vmap, vname)
-    return (vid != null && xaBeX64LiveVidP(liveM, vid) != null)
+    return (vid != null && (xaBeX64LiveVidP(liveM, vid)) != null)
 }
 
 // Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs.
@@ -1216,7 +1216,7 @@ fun xaBeX64SplitRecvDsts(dsts: Any?, locMap: Any?, vmap: Any?, fr: Any?, fidx: A
         val loc = if (rk == "simd" && xaAirRaRawSlotP(loc0) != null) listOf("simd-slot", nth(1L, loc0)) else loc0
         val tfp = listOf("xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7")
         if (fpOrSimd != null) {
-            if (!(xaBeX64FpRetCountOkP(fidx + 1L) != null)) {
+            if (!((xaBeX64FpRetCountOkP(fidx + 1L)) != null)) {
                 error("x64 recv FP overflow: max 8 FP/SIMD return regs, got idx " + fidx.toString())
             } else {
                 val np = if (liveP != null) Pair(Pair(loc, nth(fidx, tfp)), fpPairs) else fpPairs
@@ -1287,7 +1287,7 @@ fun xaBeX64DstsUnusedP(dsts: Any?, useCntM: Any?): Any? {
 // Destinations a call must receive: a multi-result call whose results after the first are never used receives only
 // its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
 fun xaBeX64MvLiveDsts(dsts: Any?, useCntM: Any?): Any? {
-    if (pairp(dsts) && pairp(dsts.second) && xaBeX64DstsUnusedP(dsts.second, useCntM) != null) {
+    if (pairp(dsts) && pairp(dsts.second) && (xaBeX64DstsUnusedP(dsts.second, useCntM)) != null) {
         return listOf(dsts.first)
     } else {
         return dsts
@@ -1376,7 +1376,7 @@ fun xaBeX64EmitCallClo(dsts: Any?, args: Any?, locMap: Any?, vmap: Any?, fr: Any
     val opClo = args.first
     val cargs = args.second
     val argc = xaListLen(cargs)
-    if (argc <= 6L && xaListLen(dsts) <= 1L && xaBeX64ArgsAllGprP(cargs, valtbl) != null) {
+    if (argc <= 6L && xaListLen(dsts) <= 1L && (xaBeX64ArgsAllGprP(cargs, valtbl)) != null) {
         val lslowR = xaBeX64NewLbl(".Lccslw_", st)
         val lslow = lslowR.first
         val ldoneR = xaBeX64NewLbl(".Lccdn_", lslowR.second)

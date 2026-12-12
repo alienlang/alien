@@ -12655,7 +12655,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Find AIR-L function named `nm` in list `fns`, or nil.
-// local
 [[nodiscard]] AlVal xa_be_wasm_find_fn(auto nm, auto fns) {
   if (al_is_null(fns)) {
     return nullptr;

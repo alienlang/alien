@@ -3141,7 +3141,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   const auto params = xa_ffi_exp_params(d);
   const auto ret_ty = al_str(xa_ffi_exp_ret(d));
   const auto on_err = xa_ffi_exp_on_error(d);
-  const auto clone0 = xa_be_x64_leaf_clone_try(d, flbl, idx, td);
+  const auto untag0 = xa_be_x64_leaf_untag_clone_try(d, flbl, idx, td);
+  const auto clone0 = al_if(al_is_null(untag0), [&]() { return xa_be_x64_leaf_clone_try(d, flbl, idx, td); }, [&]() { return untag0; });
+  const auto untag_p = (!al_is_null(untag0));
   const auto cl_res = [&]() -> AlVal {
     if (!al_is_null(clone0)) {
       return al_cons(clone0, need);
@@ -3179,14 +3181,20 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     const auto g0a = al_cons(al_list(int64_t{16}, int64_t{11}, "rt_lib_fs_guard"), al_list(al_list(int64_t{0}, c_sym)));
     const auto g0 = al_if(al_truthy(has64), [&]() { return g0a; }, [&]() { return al_cons(al_list(int64_t{10}, int64_t{11}, int64_t{0}), g0a); });
     const auto g1 = al_cons(al_list(int64_t{5}, "ne", l_slow), xa_be_x64_leaf_chk_args_td(params, nullptr, g0));
-    const auto g2 = xa_be_x64_leaf_tag_args_td(
-      params,
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      nullptr,
-      al_cons(al_list(int64_t{0}, l_tag), g1)
-    );
+    const auto g2 = [&]() -> AlVal {
+      if (al_truthy(untag_p)) {
+        return al_cons(al_list(int64_t{0}, l_tag), g1);
+      } else {
+        return xa_be_x64_leaf_tag_args_td(
+          params,
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          nullptr,
+          al_cons(al_list(int64_t{0}, l_tag), g1)
+        );
+      }
+    }();
     const auto s0 = al_cons(al_list(int64_t{27}, int64_t{11}, int64_t{11}), al_list(al_list(int64_t{0}, l_slow)));
     const auto s1 = al_if(al_truthy(has64), [&]() { return al_cons(al_list(int64_t{5}, "ne", l_ovf), xa_be_x64_leaf_chk_args_td(params, nullptr, s0)); }, [&]() { return s0; });
     const auto s2 = [&]() -> AlVal {
@@ -3988,7 +3996,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   const auto params = xa_ffi_exp_params(d);
   const auto ret_ty = al_str(xa_ffi_exp_ret(d));
   const auto on_err = xa_ffi_exp_on_error(d);
-  const auto clone0 = xa_be_a64_leaf_clone_try(d, flbl, idx);
+  const auto untag0 = xa_be_a64_leaf_untag_clone_try(d, flbl, idx);
+  const auto clone0 = al_if(al_is_null(untag0), [&]() { return xa_be_a64_leaf_clone_try(d, flbl, idx); }, [&]() { return untag0; });
+  const auto untag_p = (!al_is_null(untag0));
   const auto cl_res = [&]() -> AlVal {
     if (!al_is_null(clone0)) {
       return al_cons(clone0, need);
@@ -4048,7 +4058,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       return al_cons(al_list(al_sym("cbnz"), int64_t{9}, l_slow), _x_th_3);
     }();
     const auto g1 = xa_be_a64_leaf_check_args(params, int64_t{0}, l_slow, g0);
-    const auto g2 = xa_be_a64_leaf_tag_args(params, int64_t{0}, al_cons(al_list(al_sym("lbl"), l_tag), g1));
+    const auto g2 = al_if(al_truthy(untag_p), [&]() { return al_cons(al_list(al_sym("lbl"), l_tag), g1); }, [&]() { return xa_be_a64_leaf_tag_args(params, int64_t{0}, al_cons(al_list(al_sym("lbl"), l_tag), g1)); });
     const auto s0 = xa_be_a64_leaf_check_args(
       params,
       int64_t{0},

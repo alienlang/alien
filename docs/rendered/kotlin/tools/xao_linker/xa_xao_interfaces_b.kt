@@ -88,7 +88,7 @@ fun xalXifParseSig(body: String): Any? {
             s2 <= (s1 + 1L) -> {
                 return null
             }
-            !(xalIsIntSlice(body, s1 + 1L, s2) != null) -> {
+            !((xalIsIntSlice(body, s1 + 1L, s2)) != null) -> {
                 return null
             }
             else -> {
@@ -98,7 +98,7 @@ fun xalXifParseSig(body: String): Any? {
                     return null
                 } else {
                     val (ar, ok) = xalParseIntSlice(body, s1 + 1L, s2)
-                    if (ok != null && ar >= 0L && xalXifValidStubArP(nm, ar, stub) != null) {
+                    if (ok != null && ar >= 0L && (xalXifValidStubArP(nm, ar, stub)) != null) {
                         return listOf(nm, ar, stub)
                     } else {
                         return null
@@ -116,7 +116,7 @@ fun xalXifParseLoop(text: String, pos: Long, n: Long, seenT: Boolean, trigs: Xal
             !(xalT18IfaceMetaOkP(metas) != null) -> {
                 return Pair(null, "Malformed interface metadata line")
             }
-            !(xalT21IfaceOkP(metas, sigs) != null) -> {
+            !((xalT21IfaceOkP(metas, sigs)) != null) -> {
                 return Pair(null, "cross-unit interface of unit uses Wave-T21 records without the t21 marker")
             }
             else -> {
@@ -185,7 +185,7 @@ fun xalXifParseLoop(text: String, pos: Long, n: Long, seenT: Boolean, trigs: Xal
 // W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 fun xalXifParse(text: String): Any? {
     when {
-        !(stringEqAt(text, 0L, "XIF1\n") != null) -> {
+        !((stringEqAt(text, 0L, "XIF1\n")) != null) -> {
             return Pair(null, "Invalid interface header")
         }
         !(xaXaoAbiEntryCheck(text) != null) -> {
@@ -353,7 +353,7 @@ fun xalUnitMayHaveIfaceLoop(s: String, i: Long, n: Long, depth: Long, hst: Long)
             else -> {
                 val e = bytesScanAtom(s, i + 1L)
                 when {
-                    ((c == 100L || c == 68L) && xalMacMatchAtP(s, i, n) != null) -> {
+                    ((c == 100L || c == 68L) && (xalMacMatchAtP(s, i, n)) != null) -> {
                         return true
                     }
                     ((e - i) == 6L && (c == 118L || c == 86L) && stringDowncase(sub(s, i, e)) == "values") -> {
@@ -534,7 +534,7 @@ private fun xalIfaceHdrAtom(s: String, i: Long, n: Long, depth: Long, bdepth: Lo
                 (s[e.toInt()] < 32L && !(s[e.toInt()] == 9L || s[e.toInt()] == 10L || s[e.toInt()] == 13L)))) -> {
             return Pair(null, true)
         }
-        ((c == 100L || c == 68L) && xalMacMatchAtP(s, i, n) != null) -> {
+        ((c == 100L || c == 68L) && (xalMacMatchAtP(s, i, n)) != null) -> {
             return Pair(null, true)
         }
         ((e - i) == 6L && (c == 118L || c == 86L) && stringDowncase(sub(s, i, e)) == "values") -> {
@@ -876,7 +876,7 @@ fun xalXifCollectLoopWith(origPaths: Any?, paths: Any?, hashes: Any?, sizes: Any
         val p = paths.first
         val h16 = hashes.first
         val cachedSrc = if (srcMap != null) srcMap[idx] else null
-        val src = (cachedSrc != null || xalReadMatchingSource(p, h16) != null)
+        val src = (cachedSrc != null || (xalReadMatchingSource(p, h16)) != null)
         val (xifKey, mayIf) = xalIfaceHeaderKey(src, h16)
         if (src != null && !(mayIf != null)) {
             return xalXifCollectLoopWith(
@@ -1083,7 +1083,7 @@ fun xalXifOneFieldHitSib(nstr: String, sigs: XalVeclist, tparams: Any?, self: Lo
 // Test whether one `__xa_struct_meta` or `__xa_data_meta` string references any sibling meta trigger in `tmap`.
 fun xalXifSdMetaNeedsP(m: String, sigs: XalVeclist, self: Long, tmap: Map<String, XalIntlist>): Boolean {
     when {
-        stringEqAt(m, 0L, "(__xa_struct_meta") != null -> {
+        (stringEqAt(m, 0L, "(__xa_struct_meta")) != null -> {
             val r = tryParseLisp(m)
             if (!(r[0] == "ok")) {
                 return true
@@ -1105,7 +1105,7 @@ fun xalXifSdMetaNeedsP(m: String, sigs: XalVeclist, self: Long, tmap: Map<String
                 }
             }
         }
-        stringEqAt(m, 0L, "(__xa_data_meta") != null -> {
+        (stringEqAt(m, 0L, "(__xa_data_meta")) != null -> {
             val r = tryParseLisp(m)
             if (!(r[0] == "ok")) {
                 return true
@@ -1168,7 +1168,8 @@ fun xalDbaseAlloc(h: Long, cnt: Long, taken: XalIdxset): Long {
 
 // (name . base) of an XIF1 `__xa_data_meta` or private `__xa_data_base` metadata text, or nil for any other meta.
 fun xalDbaseMetaNb(m: String): Any? {
-    if (!(stringEqAt(m, 0L, "(__xa_data_meta") != null || stringEqAt(m, 0L, "(__xa_data_base") != null)) {
+    if (!((stringEqAt(m, 0L, "(__xa_data_meta")) != null ||
+        (stringEqAt(m, 0L, "(__xa_data_base")) != null)) {
         return null
     } else {
         val r = tryParseLisp(m)
@@ -1282,7 +1283,7 @@ fun xalXifRefinePlan(idx: Any?, mode: Any?, pins: Any?, imap: Any?, ictx: Any?, 
         val needsSib = (!(mode == "pin") &&
             rec != null &&
             (xalXifSdNeedsRefineP(idx, rec, ictx) ||
-                xalT21aNeedsRefineP(idx, rec, ictx) != null ||
+                (xalT21aNeedsRefineP(idx, rec, ictx)) != null ||
                 (hasIface != null && sum[6].size > 0L) ||
                 xalXifTgenRetryP(rec[1])))
         val sib = if (needsSib != null) xalXifMetaTextRefine(idx, sum[5], sum[10], sum[6], ictx) else ""
@@ -1325,7 +1326,7 @@ fun xalXifRefinePlan(idx: Any?, mode: Any?, pins: Any?, imap: Any?, ictx: Any?, 
             val p = paths.first
             val h16 = hashes.first
             val cachedSrc = if (srcMap != null) srcMap[idx] else null
-            val src = (cachedSrc != null || xalReadMatchingSource(p, h16) != null)
+            val src = (cachedSrc != null || (xalReadMatchingSource(p, h16)) != null)
             val nprev = if (mode == "pin") prevItems else (prevItems + (idx to items))
             val (hkey, _may) = xalIfaceHeaderKey(src, h16)
             val xp = xalXifPath(cacheDir, compKey, xalHash16Multi(listOf("xifr3", hkey, items)))
@@ -1393,7 +1394,7 @@ fun xalXifTgenRetryP(metas: XalStrlist): Boolean {
         metas == null -> {
             return null
         }
-        stringEqAt(metas.first, 0L, "(__xa_tgen_retry") != null -> {
+        (stringEqAt(metas.first, 0L, "(__xa_tgen_retry")) != null -> {
             return true
         }
         else -> {
@@ -1626,7 +1627,7 @@ fun xalXifMetaName(m: String): Any? {
 // name, or a (trait, type) impl pair, which two units must never both provide.
 fun xalXifMetaDupKey(m: String): Any? {
     when {
-        xalT15MemberP(xalT15MetaHead(m), listOf("__xa_impl_meta2", "__xa_xif_feat")) != null -> {
+        (xalT15MemberP(xalT15MetaHead(m), listOf("__xa_impl_meta2", "__xa_xif_feat"))) != null -> {
             return null
         }
         xalT15MetaHead(m) == "__xa_newtype_meta" -> {
@@ -1666,11 +1667,12 @@ fun xalXifMetaDupKey1(m: String): Any? {
             nm == null -> {
                 return null
             }
-            (stringEqAt(m, 0L, "(__xa_tgen_meta") != null || stringEqAt(m, 0L, "(__xa_tgen_none") != null) -> {
+            ((stringEqAt(m, 0L, "(__xa_tgen_meta")) != null ||
+                (stringEqAt(m, 0L, "(__xa_tgen_none")) != null) -> {
                 return Pair("tgen", nm)
             }
             else -> {
-                return Pair(if (stringEqAt(m, 0L, "(__xa_mod_meta") != null) "mod" else "typ", nm)
+                return Pair(if ((stringEqAt(m, 0L, "(__xa_mod_meta")) != null) "mod" else "typ", nm)
             }
         }
     }
@@ -1728,7 +1730,7 @@ fun xalXifTraitMethodsOf(ms: XalStrlist, acc: List<Any?>): List<Any?> {
     } else {
         val m = ms.first
         val h = xalT15MetaHead(m)
-        val r = if (xalT15MemberP(h, listOf("__xa_trait_meta", "__xa_trait_meta2")) != null) tryParseLisp(m) else null
+        val r = if ((xalT15MemberP(h, listOf("__xa_trait_meta", "__xa_trait_meta2"))) != null) tryParseLisp(m) else null
         val f = if (r != null && r[0] == "ok" && pairp(r[1])) r[1].first else null
         return xalXifTraitMethodsOf(
             ms.second,
@@ -1958,7 +1960,7 @@ fun xalMergeOwnerMap(src: Map<String, Long>, dst: Map<String, Long>): Map<String
 // Parses the authenticated leading `;; xao-xme-meta: ((macs...) (imps...))` line of an `.xme` file, returning
 // `(macs . imps)` or `nil` when missing or malformed.
 fun xalParseXmeMeta(txt: String): Any? {
-    if (!(stringEqAt(txt, 0L, ";; xao-xme-meta: ") != null)) {
+    if (!((stringEqAt(txt, 0L, ";; xao-xme-meta: ")) != null)) {
         return null
     } else {
         val nl = bytesFindByte(txt, 17L, 10L)
@@ -2058,11 +2060,11 @@ fun xalXifModExpsOf(ms: XalStrlist, acc: Map<String, XalStrlist>): Map<String, X
         return acc
     } else {
         val m = ms.first
-        val r = if (stringEqAt(m, 0L, "(__xa_mod_meta") != null) tryParseLisp(m) else null
+        val r = if ((stringEqAt(m, 0L, "(__xa_mod_meta")) != null) tryParseLisp(m) else null
         val f = if (r != null && r[0] == "ok" && pairp(r[1])) r[1].first else null
         return xalXifModExpsOf(
             ms.second,
-            if (pairp(f) && xalListLen(f) == 6L && stringp(nth(1L, f)) && xalXifStrListP(nth(2L, f)) != null) (acc + (stringDowncase(nth(1L, f)) to nth(2L, f))) else acc
+            if (pairp(f) && xalListLen(f) == 6L && stringp(nth(1L, f)) && (xalXifStrListP(nth(2L, f))) != null) (acc + (stringDowncase(nth(1L, f)) to nth(2L, f))) else acc
         )
     }
 }
@@ -2084,7 +2086,7 @@ fun xalPreModEntries(ents: List<Any?>, acc: Map<String, XalStrlist>): Map<String
         val e = ents.first
         return xalPreModEntries(
             ents.second,
-            if (pairp(e) && xalListLen(e) == 5L && stringp(nth(0L, e)) && xalXifStrListP(nth(1L, e)) != null) (acc + (stringDowncase(nth(0L, e)) to nth(1L, e))) else acc
+            if (pairp(e) && xalListLen(e) == 5L && stringp(nth(0L, e)) && (xalXifStrListP(nth(1L, e))) != null) (acc + (stringDowncase(nth(0L, e)) to nth(1L, e))) else acc
         )
     }
 }
@@ -2443,8 +2445,8 @@ fun xalXifMetaItemsOne(metas: XalStrlist, acc: XalStrlist): XalStrlist {
         metas == null -> {
             return acc
         }
-        (stringEqAt(metas.first, 0L, "(__xa_data_base") != null ||
-            stringEqAt(metas.first, 0L, "(__xa_tgen_retry") != null) -> {
+        ((stringEqAt(metas.first, 0L, "(__xa_data_base")) != null ||
+            (stringEqAt(metas.first, 0L, "(__xa_tgen_retry")) != null) -> {
             return xalXifMetaItemsOne(metas.second, acc)
         }
         else -> {
@@ -2544,8 +2546,8 @@ fun xalXifMetaTrigSyms(txt: String): XalStrlist {
         !(r[0] == "ok") -> {
             return null
         }
-        (stringEqAt(txt, 0L, "(__xa_trait_meta") != null ||
-            stringEqAt(txt, 0L, "(__xa_impl_meta") != null) -> {
+        ((stringEqAt(txt, 0L, "(__xa_trait_meta")) != null ||
+            (stringEqAt(txt, 0L, "(__xa_impl_meta")) != null) -> {
             return xalXifSymsStrLoop(listOf(r[1]), null)
         }
         else -> {
@@ -2688,7 +2690,7 @@ fun xalXifImplNames(metas: XalStrlist, smap: XalVecmap, acc: XalStrset): XalStrs
         return xalXifImplNames(
             metas.second,
             smap,
-            if (stringEqAt(metas.first, 0L, "(__xa_impl_meta") != null) xalXifImplNamesOf(metas.first, smap, acc) else acc
+            if ((stringEqAt(metas.first, 0L, "(__xa_impl_meta")) != null) xalXifImplNamesOf(metas.first, smap, acc) else acc
         )
     }
 }
@@ -2759,7 +2761,7 @@ fun xalXifMarkSigNames(metas: XalStrlist, smap: XalVecmap, acc: XalStrset): XalS
             metas.second,
             smap,
             run {
-                if (stringEqAt(metas.first, 0L, "(__xa_type_meta") != null) {
+                if ((stringEqAt(metas.first, 0L, "(__xa_type_meta")) != null) {
                     val r = tryParseLisp(metas.first)
                     if (r[0] == "ok" &&
                         pairp(r[1]) &&

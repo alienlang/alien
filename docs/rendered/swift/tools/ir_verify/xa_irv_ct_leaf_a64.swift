@@ -448,7 +448,7 @@ func xclA64Simd(_ w: Int64) -> Any? {
         let o = xclAb(w, 12, 4)
         return xclA4(
             [rd],
-            ((member(o, [5, 8, 9, 10, 11]) != nil || (member(o, [4, 6]) != nil && xclAb(w, 30, 1) == 1)) ? [rd, rn, rm] : [rn, rm]),
+            (((member(o, [5, 8, 9, 10, 11])) != nil || ((member(o, [4, 6])) != nil && xclAb(w, 30, 1) == 1)) ? [rd, rn, rm] : [rn, rm]),
             "simd 3-diff"
         )
     } else if ((w & 2671643648) == 236980224 &&
@@ -460,7 +460,7 @@ func xclA64Simd(_ w: Int64) -> Any? {
         let o = xclAb(w, 12, 5)
         return xclA4(
             [rd],
-            ((o == 3 || o == 6 || (member(o, [18, 20, 22]) != nil && xclAb(w, 30, 1) == 1)) ? [rd, rn] : [rn]),
+            ((o == 3 || o == 6 || ((member(o, [18, 20, 22])) != nil && xclAb(w, 30, 1) == 1)) ? [rd, rn] : [rn]),
             "simd 2-misc"
         )
     } else if (w & 2671643648) == 238028800 {
@@ -488,7 +488,7 @@ func xclA64Simd(_ w: Int64) -> Any? {
         let q = xclAb(w, 30, 1)
         return xclA4(
             [rd],
-            ((member(o, [2, 6, 8]) != nil || (o == 10 && u == 1) || (o >= 16 && o <= 19 && q == 1)) ? [rd, rn] : [rn]),
+            (((member(o, [2, 6, 8])) != nil || (o == 10 && u == 1) || (o >= 16 && o <= 19 && q == 1)) ? [rd, rn] : [rn]),
             "simd shift-imm"
         )
     } else {
@@ -881,7 +881,7 @@ func xclSelftestLoop(_ cases: Any?, _ n: Int64) -> Any? {
         let code = xclUnhex(nth(1, c), 0, nil)
         let pol = (xavListLen(c) > 4 ? xclPolicy(nth(0, c), nth(4, c)) : [2, 0])
         let r = xclAudit(code, 0, Int64(code.count), 4194304, nth(0, c), "unit", pol)
-        let ok = (nth(2, c) != nil ? r[0] : (!(r[0] != nil) && xclErrsHas(r[1], nth(3, c))))
+        let ok = ((nth(2, c)) != nil ? r[0] : (!(r[0] != nil) && xclErrsHas(r[1], nth(3, c))))
         if ok != nil {
             return xclSelftestLoop(cases.1, n + 1)
         } else {

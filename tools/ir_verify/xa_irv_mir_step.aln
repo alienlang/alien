@@ -490,7 +490,7 @@
                         (not (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5) (fx= mkind 7)
                                  (fx= op 17) (fx= op 18) (fx= op 53) (fx= op 54) (fx= op 55)
                                  (fx= op 243) (fx= op 244)
-                                 (fx= op 71) (fx= op 79) (fx= op 92) (fx= op 150))))
+                                 (fx= op 71) (fx= op 79) (fx= op 92) (fx= op 150) (fx= op 259))))
                  ""
                  (xav-amir-step-regs-err ins prev-ins st l2b mkind base disp width be
                    (xav-rt-in-raw-mv-p rt-tbls fn-name))))
@@ -2348,8 +2348,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 248)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..248): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 260)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..260): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))

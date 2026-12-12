@@ -67,7 +67,7 @@ pub fn xa_o2_lin_push_case(cls: Val, tail_2: Val, active: Val, shad: Val, stk: V
 
 /// Finds a `let` binding `(tl (cdr active))` that transfers linear-spine ownership from `active` to `tl`.
 pub fn xa_o2_lin_find_cdr_alias(bnds: Val, active: Val, shad: Val, idx: Val) -> Val {
-    if (bnds.is_none() || (!(xa_sb_has_p("cdr", shad)).is_none())) {
+    if (bnds.is_none() || (!((xa_sb_has_p("cdr", shad)).is_none()))) {
         None
     } else {
         let b = head(bnds);
@@ -349,7 +349,7 @@ pub fn xa_o2_lin_if(args: Val, tail_2: Val, active: Val, shad: Val, rem: Val, fn
 
 /// Whitelist of non-escaping reads (`car`, `null`, `pairp`) permitted on an active FBIP linear-spine variable.
 pub fn xa_o2_lin_safe_read_p(hn: Val, args: Val, active: Val, shad: Val) -> Val {
-    if ((!(xa_sb_has_p(hn, shad)).is_none()) || (!(xa_list_len(args) == 1))) {
+    if ((!((xa_sb_has_p(hn, shad)).is_none())) || (!(xa_list_len(args) == 1))) {
         None
     } else {
         let a0 = head(args);
@@ -651,12 +651,12 @@ pub fn xa_o2_lin_scan_defuns(names: Val, mod_: Val, tbl: Val) -> Val {
 /// `null`, or `pairp`.
 pub fn xa_o2_lin_ops_shadowed_p(funs: Val) -> Val {
     (
-        (!(xa_sb_get("car", funs)).is_none()) ||
+        (!((xa_sb_get("car", funs)).is_none())) ||
         (
-            (!(xa_sb_get("cdr", funs)).is_none()) ||
+            (!((xa_sb_get("cdr", funs)).is_none())) ||
             (
-                (!(xa_sb_get("cons", funs)).is_none()) ||
-                ((!(xa_sb_get("null", funs)).is_none()) || (!(xa_sb_get("pairp", funs)).is_none()))
+                (!((xa_sb_get("cons", funs)).is_none())) ||
+                ((!((xa_sb_get("null", funs)).is_none())) || (!((xa_sb_get("pairp", funs)).is_none())))
             )
         )
     )
@@ -715,7 +715,7 @@ pub fn xa_o2_fresh_vec_p(expr: Val, shad: Val, mod_: Val) -> Val {
     } else {
         let hn = head(uexpr).to_string();
         let funs = xa_cmod_xcmfuns(mod_);
-        if ((!(xa_sb_has_p(hn, shad)).is_none()) || (!(xa_sb_get(hn, funs)).is_none())) {
+        if ((!((xa_sb_has_p(hn, shad)).is_none())) || (!((xa_sb_get(hn, funs)).is_none()))) {
             None
         } else {
             let argc = xa_list_len(tail(uexpr));
@@ -867,7 +867,7 @@ pub fn xa_o2_vlin_letstar_step(bnds: Val, lbody: Val, tail_2: Val, active: Val, 
 /// Whitelist of non-escaping vector reads (`*-vec-len`/`sum`/`ref`/`dot`/`find`/`p`, `at`, `len`) allowed on
 /// an active FBIP vector.
 pub fn xa_o2_vlin_safe_read_push(hn: Val, args: Val, active: Val, shad: Val, funs: Val, rem: Val) -> Val {
-    if ((!(xa_sb_has_p(hn, shad)).is_none()) || (!(xa_sb_get(hn, funs)).is_none())) {
+    if ((!((xa_sb_has_p(hn, shad)).is_none())) || (!((xa_sb_get(hn, funs)).is_none()))) {
         None
     } else {
         let argc = xa_list_len(args);
@@ -973,7 +973,7 @@ pub fn xa_o2_vlin_self_arg_k(ak: Val, active: Val, shad: Val, funs: Val) -> Val 
     } else {
         let op = head(ak).to_string();
         let args = tail(ak);
-        if ((!(xa_sb_has_p(op, shad)).is_none()) || (!(xa_sb_get(op, funs)).is_none())) {
+        if ((!((xa_sb_has_p(op, shad)).is_none())) || (!((xa_sb_get(op, funs)).is_none()))) {
             None
         } else if (!(xa_list_len(args) == 3)) {
             None
@@ -1225,7 +1225,7 @@ pub fn xa_o2_vlin_merge_self(args: Val, params: Val, flags: Val, shad: Val, lsha
             xa_o2_vlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod_, cons(0, acc))
         } else if (al_truthy(&(xa_o2_fresh_vec_p(a0, shad, mod_))) ||
             ((xa_sb_has_p(pn, lshad)).is_none() &&
-                (!(xa_o2_vlin_self_arg_k(a0, pn, shad, xa_cmod_xcmfuns(mod_))).is_none()))) {
+                (!((xa_o2_vlin_self_arg_k(a0, pn, shad, xa_cmod_xcmfuns(mod_))).is_none())))) {
             xa_o2_vlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod_, cons(1, acc))
         } else {
             xa_o2_vlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod_, cons(0, acc))
@@ -1459,7 +1459,7 @@ pub fn xa_o2_fresh_map_p(expr: Val, shad: Val, mod_: Val) -> Val {
     } else {
         let hn = head(uexpr).to_string();
         let funs = xa_cmod_xcmfuns(mod_);
-        if ((!(xa_sb_has_p(hn, shad)).is_none()) || (!(xa_sb_get(hn, funs)).is_none())) {
+        if ((!((xa_sb_has_p(hn, shad)).is_none())) || (!((xa_sb_get(hn, funs)).is_none()))) {
             None
         } else {
             ((hn == "make-map") || (hn == "map"))
@@ -1566,8 +1566,8 @@ pub fn xa_o2_mlin_letstar_step(bnds: Val, lbody: Val, tail_2: Val, active: Val, 
 /// `canread` is true.
 pub fn xa_o2_mlin_safe_read_push(hn: Val, args: Val, active: Val, shad: Val, funs: Val, canread: Val, rem: Val) -> Val {
     if (canread.is_none() ||
-        (!(xa_sb_has_p(hn, shad)).is_none()) ||
-        (!(xa_sb_get(hn, funs)).is_none())) {
+        (!((xa_sb_has_p(hn, shad)).is_none())) ||
+        (!((xa_sb_get(hn, funs)).is_none()))) {
         None
     } else {
         let argc = xa_list_len(args);
@@ -1649,7 +1649,7 @@ pub fn xa_o2_join_form_step(hn: Val, args: Val, sh: Val, mode: Val, active: Val,
         vec![None, None, args]
     } else if (al_truthy(&(xa_sb_has_p(hn, sh))) ||
         al_eq(funs, sym("none")) ||
-        (!(xa_sb_get(hn, funs)).is_none())) {
+        (!((xa_sb_get(hn, funs)).is_none()))) {
         if (al_eq(mode, sym("r")) && (hn == "cons") && (argc == 2) && (xa_sb_has_p(hn, sh)).is_none()) {
             vec![vec![cons(nth(1, args), sh)], true, vec![head(args)]]
         } else {
@@ -2003,7 +2003,7 @@ pub fn xa_o2_mlin_merge_self(args: Val, params: Val, flags: Val, shad: Val, lsha
             xa_o2_mlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod_, cons(0, acc))
         } else if (al_truthy(&(xa_o2_fresh_map_p(a0, shad, mod_))) ||
             ((xa_sb_has_p(pn, lshad)).is_none() &&
-                (!(xa_o2_mlin_self_arg_k(a0, pn, shad, xa_cmod_xcmfuns(mod_))).is_none()))) {
+                (!((xa_o2_mlin_self_arg_k(a0, pn, shad, xa_cmod_xcmfuns(mod_))).is_none())))) {
             xa_o2_mlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod_, cons(1, acc))
         } else {
             xa_o2_mlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod_, cons(0, acc))
@@ -2151,14 +2151,14 @@ pub fn xa_o2_mlin_finalize(names: Val, funs: Val, rawtbl: Val, out: Val) -> Val 
 /// `null`, `pairp`, `list`, or `values`.
 pub fn xa_o2_rlin_ops_shadowed_p(funs: Val) -> Val {
     (
-        (!(xa_sb_get("cons", funs)).is_none()) ||
+        (!((xa_sb_get("cons", funs)).is_none())) ||
         (
-            (!(xa_sb_get("reverse", funs)).is_none()) ||
+            (!((xa_sb_get("reverse", funs)).is_none())) ||
             (
-                (!(xa_sb_get("null", funs)).is_none()) ||
+                (!((xa_sb_get("null", funs)).is_none())) ||
                 (
-                    (!(xa_sb_get("pairp", funs)).is_none()) ||
-                    ((!(xa_sb_get("list", funs)).is_none()) || (!(xa_sb_get("values", funs)).is_none()))
+                    (!((xa_sb_get("pairp", funs)).is_none())) ||
+                    ((!((xa_sb_get("list", funs)).is_none())) || (!((xa_sb_get("values", funs)).is_none())))
                 )
             )
         )
@@ -2586,7 +2586,7 @@ pub fn xa_o2_rlin_scan_letstar(bnds: Val, shad: Val, lshad: Val, stk: Val) -> Va
 /// Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
 /// (xa-o2-join-arg-walk).
 pub fn xa_o2_rlin_self_pass_p(arg: Val, pn: Val, shad: Val) -> Val {
-    (!(xa_o2_join_arg_walk(vec![cons(arg, shad)], sym("r"), pn, sym("none"), None, None)).is_none())
+    (!((xa_o2_join_arg_walk(vec![cons(arg, shad)], sym("r"), pn, sym("none"), None, None)).is_none()))
 }
 
 /// Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the

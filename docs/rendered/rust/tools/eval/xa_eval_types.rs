@@ -464,7 +464,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                         xae_validate_targ_list_pos(
                             args,
                             xae_lookup_tdecl_params(s, smap),
-                            (!(xae_lookup_alias(s, smap)).is_none()),
+                            (!((xae_lookup_alias(s, smap)).is_none())),
                             s,
                             smap,
                             tpset,
@@ -1925,7 +1925,7 @@ pub fn xae_norm_sym_type_in(s: String, smap: Val) -> Val {
     if smap.contains_key(string_to_symbol(concat("__nt_erased:", s))) {
         smap.get(string_to_symbol(concat("__nt_erased:", s)))
     } else if (((s == "num") || (s == "number")) &&
-        (!(smap.get(string_to_symbol(concat("__typ_decl:", s)))).is_none())) {
+        (!((smap.get(string_to_symbol(concat("__typ_decl:", s)))).is_none()))) {
         xae_struct_pt(s)
     } else {
         xae_norm_sym_type(s)
@@ -2777,7 +2777,7 @@ pub fn xae_field_texpr_p(texpr: Val, tpset: Val, smap: Val) -> Val {
                     (!smap.get(texpr).is_none()) ||
                     (
                         (!smap.get(string_to_symbol(low)).is_none()) ||
-                        (!(smap.get(string_to_symbol(concat("__typ_decl:", low)))).is_none())
+                        (!((smap.get(string_to_symbol(concat("__typ_decl:", low)))).is_none()))
                     )
                 )
             )
@@ -3075,9 +3075,9 @@ pub fn xae_validate_fields(fields: Val, pfx: String, ctx: String, seen: XaeStrSe
 /// Mirrors the compiler's struct header checks: a struct may reuse neither an evaluated data type's name nor an earlier
 /// struct's (the `__typ_decl:` prescan entries exist for every declaration, so evaluation-only markers are used).
 pub fn xae_chk_struct_redecl(nstr: String, smap: Val) -> bool {
-    if (!(smap.get(string_to_symbol(concat("__dtype:", nstr)))).is_none()) {
+    if (!((smap.get(string_to_symbol(concat("__dtype:", nstr)))).is_none())) {
         xae_raise(concat("Struct error: type ", nstr, " conflicts with existing data type"))
-    } else if (!(smap.get(string_to_symbol(concat("__stype:", nstr)))).is_none()) {
+    } else if (!((smap.get(string_to_symbol(concat("__stype:", nstr)))).is_none())) {
         xae_raise(concat("Struct error: duplicate struct type ", nstr))
     } else {
         true
@@ -3411,7 +3411,8 @@ pub fn xae_data_validate_loop(tstr: Val, variants: Val, k: Val, smap: Val, seen:
             let vsym_raw = (if symbolp(v) { v } else { head(v) });
             let vlow = string_downcase(vsym_raw.to_string());
             let vsym = string_to_symbol(vlow);
-            if (seen.contains_key(vlow) || (!(smap.get(string_to_symbol(concat("__dvar:", vlow)))).is_none())) {
+            if (seen.contains_key(vlow) ||
+                (!((smap.get(string_to_symbol(concat("__dvar:", vlow)))).is_none()))) {
                 xae_raise(concat("Data error: duplicate variant name ", vlow))
             } else {
                 let raw_fields = (if pairp(v) { tail(v) } else { None });
@@ -3633,7 +3634,7 @@ pub fn xae_t15_subst_and_proj(texpr: Val, submap: Val, ctx: Val, depth: i64) -> 
             texpr
         } else if al_truthy(&(xae_t15_record_head_p(h))) {
             cons(head(texpr), xae_t15_subst_proj_rec_args(tail(texpr), submap, ctx, depth, None))
-        } else if (!(xae_t15_lookup_assoc(h, al_at(ctx, 0))).is_none()) {
+        } else if (!((xae_t15_lookup_assoc(h, al_at(ctx, 0))).is_none())) {
             let sargs = xae_t15_subst_proj_list(tail(texpr), submap, ctx, depth, None);
             let res = xae_t15_eval_assoc_proj(h, sargs, ctx);
             if res.is_none() {
@@ -3983,8 +3984,8 @@ fn xae_t15_bind_pat_ty(pat: Val, scr_ty: Val, env: Val, smap: Val) -> Val {
             (s == "t") ||
             (s == "nil") ||
             ((s.len() > 0) && (al_at(s, 0) == 58)) ||
-            (!(smap.get(string_to_symbol(concat("__t15_ctor:", s)))).is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__dvar:", s)))).is_none())) {
+            (!((smap.get(string_to_symbol(concat("__t15_ctor:", s)))).is_none())) ||
+            (!((smap.get(string_to_symbol(concat("__dvar:", s)))).is_none()))) {
             env
         } else {
             map_put(env, s, scr_ty)
@@ -4166,7 +4167,7 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
         let tb = xae_t15_infer_seq_raw_ty(tail(args), xae_t15_bind_some_env(head(args), env, ctx), ctx);
         if tb.is_none() {
             None
-        } else if (!(xae_t15_unwrap_opt_ty(tb, al_at(ctx, 0), 0)).is_none()) {
+        } else if (!((xae_t15_unwrap_opt_ty(tb, al_at(ctx, 0), 0)).is_none())) {
             tb
         } else {
             vec![sym("?"), tb]
@@ -4180,7 +4181,7 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
         let tb = xae_t15_infer_seq_raw_ty(tail(tail(args)), xae_t15_bind_pat_env(head(args), scr_ty, env, ctx), ctx);
         if tb.is_none() {
             None
-        } else if (!(xae_t15_unwrap_opt_ty(tb, al_at(ctx, 0), 0)).is_none()) {
+        } else if (!((xae_t15_unwrap_opt_ty(tb, al_at(ctx, 0), 0)).is_none())) {
             tb
         } else {
             vec![sym("?"), tb]
@@ -4208,7 +4209,7 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
                 let atys = xae_t15_infer_arg_tys(args, env, ctx, None);
                 let (ok, b1) = xae_t15_match_ty_list(al_at(sig, 2), atys, tpset, smap, HashMap::new());
                 if (al_truthy(&(ok)) &&
-                    (!(al_at(sig, 3)).is_none()) &&
+                    (!((al_at(sig, 3)).is_none())) &&
                     al_truthy(&(xae_t15_all_tps_bound_p(tps, b1)))) {
                     xae_t15_subst_and_proj(al_at(sig, 3), b1, ctx, 0)
                 } else {
@@ -4222,22 +4223,22 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
             let atys = xae_t15_infer_arg_tys(args, env, ctx, None);
             let (ok, b1) = xae_t15_match_ty_list(al_at(msig, 2), atys, tpset, smap, HashMap::new());
             if (al_truthy(&(ok)) &&
-                (!(al_at(msig, 3)).is_none()) &&
+                (!((al_at(msig, 3)).is_none())) &&
                 al_truthy(&(xae_t15_all_tps_bound_p(tps, b1)))) {
                 xae_t15_subst_and_proj(al_at(msig, 3), b1, ctx, 0)
             } else {
                 None
             }
-        } else if (!(smap.get(string_to_symbol(concat("__t15_ctor:", h)))).is_none()) {
+        } else if (!((smap.get(string_to_symbol(concat("__t15_ctor:", h)))).is_none())) {
             smap.get(string_to_symbol(concat("__t15_ctor:", h)))
-        } else if (!(smap.get(string_to_symbol(concat("__t15_gctor:", h)))).is_none()) {
+        } else if (!((smap.get(string_to_symbol(concat("__t15_gctor:", h)))).is_none())) {
             xae_t18b_infer_t15_gctor(smap.get(string_to_symbol(concat("__t15_gctor:", h))), args, env, ctx)
         } else if (pairp(al_map_get_or(smap, sym("__nt_names"), None)) &&
-            (!(xae_t21n_helper_ty(h, args, env, ctx)).is_none())) {
+            (!((xae_t21n_helper_ty(h, args, env, ctx)).is_none()))) {
             xae_t21n_helper_ty(h, args, env, ctx)
         } else if ((h.len() > 5) &&
             ((&h[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "make-") &&
-            (!(smap.get(string_to_symbol(concat("__stype:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none()) &&
+            (!((smap.get(string_to_symbol(concat("__stype:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none())) &&
             (smap.get(string_to_symbol(concat("__typ_decl:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) == 0)) {
             string_to_symbol((&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else if al_truthy(&({
@@ -4382,7 +4383,7 @@ fn xae_t15_match_norm(ty: Val, tpset: Val, smap: Val) -> Val {
             (pairp(ty) &&
                 symbolp(head(ty)) &&
                 (!head(ty).is_none()) &&
-                (!(xae_t15_lookup_assoc(string_downcase(head(ty).to_string()), smap)).is_none()))) {
+                (!((xae_t15_lookup_assoc(string_downcase(head(ty).to_string()), smap)).is_none())))) {
         ty
     } else {
         xae_expand_type(ty, smap, tpset, HashMap::new(), HashMap::new())
@@ -4401,7 +4402,7 @@ pub fn xae_t15_match_ty(pat: Val, act: Val, tpset: Val, smap: Val, binds: Val) -
     } else if (pairp(pat) &&
         symbolp(head(pat)) &&
         (!head(pat).is_none()) &&
-        (!(xae_t15_lookup_assoc(string_downcase(head(pat).to_string()), smap)).is_none())) {
+        (!((xae_t15_lookup_assoc(string_downcase(head(pat).to_string()), smap)).is_none()))) {
         (true, binds)
     } else if (symbolp(pat) && (!pat.is_none()) && tpset.contains_key(string_downcase(pat.to_string()))) {
         let pl = string_downcase(pat.to_string());
@@ -4505,7 +4506,7 @@ pub fn xae_t15_has_open_ty_p(texpr: Val, tpset: Val, smap: Val) -> bool {
         let h = string_downcase(head(texpr).to_string());
         if (h == "quote") {
             None
-        } else if (!(xae_t15_lookup_assoc(h, smap)).is_none()) {
+        } else if (!((xae_t15_lookup_assoc(h, smap)).is_none())) {
             true
         } else {
             xae_t15_list_has_open_ty_p(tail(texpr), tpset, smap)
@@ -4538,7 +4539,7 @@ pub fn xae_t15_needs_guard_ty_p(texpr: Val, tpset: Val, smap: Val) -> bool {
         let h = string_downcase(head(texpr).to_string());
         if (h == "quote") {
             None
-        } else if (!(xae_t15_lookup_assoc(h, smap)).is_none()) {
+        } else if (!((xae_t15_lookup_assoc(h, smap)).is_none())) {
             true
         } else if al_truthy(&(xae_t15_record_head_p(h))) {
             xae_t15_has_open_ty_p(texpr, tpset, smap)

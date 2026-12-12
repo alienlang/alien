@@ -771,7 +771,7 @@ func xalMkdirP(_ dir: String) -> Bool {
         return true
     } else {
         let st = sysStat(dir)
-        if (st != nil && nth(3, st) != nil) {
+        if (st != nil && (nth(3, st)) != nil) {
             return true
         } else {
             return xalMkdirPLoop(dir, 1, Int64(dir.count))
@@ -787,7 +787,7 @@ func xalAtomicWriteTs(_ data: String, _ path: String, _ mode: Int64, _ tag: Stri
     let tmp = xalPathJoin(dir, ".tmp_" + tag + "_" + ts + "_" + base)
     xalMkdirP(dir)
     bytesWriteFile(data, tmp, mode)
-    if sysRename(tmp, path) != nil {
+    if (sysRename(tmp, path)) != nil {
         return true
     } else {
         sysUnlink(tmp)
@@ -861,7 +861,7 @@ func xalReadlinkQuiet(_ p: String) -> Any? {
 // !caps: (!fs-ro !try)
 func xalReadRegular(_ path: String) -> Any? {
     let st = xalStatQuiet(path)
-    if (st == nil || nth(3, st) != nil) {
+    if (st == nil || (nth(3, st)) != nil) {
         return nil
     } else {
         return xalReadInput(path)
@@ -1126,7 +1126,7 @@ private func xalPublishFromStaging(_ data: String, _ path: String, _ staging: St
     let file = xalPathJoin(staging, "elf")
     let destination = xalPathJoin(xalPathDirname(staging), xalPathBasename(path))
     let written = xaTry({ bytesWriteFile(data, file, 493) })
-    let published = (written[0] == "ok" && sysRename(file, destination) != nil)
+    let published = (written[0] == "ok" && (sysRename(file, destination)) != nil)
     xalRmEmptyStage(staging)
     return published
 }
@@ -1154,7 +1154,7 @@ func xalPublishElfWithStage(_ data: Any?, _ path: Any?, _ stageInfo: Any?) -> An
         let dest = xalPathJoin(odir, base)
         let tmp = xalPathJoin(odir, ".tmp_elf_" + ts + "_" + sub(xalHash16(base), 0, 8))
         let written = xaTry({ bytesWriteFile(data, tmp, 493) })
-        if (written[0] == "ok" && sysRename(tmp, dest) != nil) {
+        if (written[0] == "ok" && (sysRename(tmp, dest)) != nil) {
             return true
         } else {
             sysUnlink(tmp)
@@ -1448,7 +1448,7 @@ func xalObjHasLocalPfx(_ objId: String) -> Bool {
 /// Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels).
 func xalBodySuffixP(_ sym: String) -> Bool {
     let n = Int64(sym.count)
-    return (n >= 5 && stringEqAt(sym, n - 5, "_body") != nil)
+    return (n >= 5 && (stringEqAt(sym, n - 5, "_body")) != nil)
 }
 
 /// Every compiler-emitted public function has a corresponding closure.
@@ -1460,20 +1460,20 @@ func xalBodyNameClosures(_ defs: [XalStrIntPair], _ acc: XalStrSet) -> XalStrSet
         let sym = defs.0.0
         return xalBodyNameClosures(
             defs.1,
-            ((stringEqAt(sym, 0, "xclo:") != nil && xalBodySuffixP(sym)) ? acc.merging([sym: true]) { _, new in new } : acc)
+            (((stringEqAt(sym, 0, "xclo:")) != nil && xalBodySuffixP(sym)) ? acc.merging([sym: true]) { _, new in new } : acc)
         )
     }
 }
 
 /// Test whether a symbol belongs exclusively to this object unit via its obj-id prefix.
 func xalIsPrivateSym(_ sym: String, _ objId: String, _ hasPfx: Bool) -> Bool {
-    return (hasPfx && stringEqAt(sym, 0, objId) != nil)
+    return (hasPfx && (stringEqAt(sym, 0, objId)) != nil)
 }
 
 /// Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries).
 func xalIsPrivateTextSym(_ sym: String, _ bodyClosures: XalStrSet) -> Bool {
-    return (stringEqAt(sym, 0, "xbody:") != nil ||
-        (stringEqAt(sym, 0, "xfn:") != nil &&
+    return ((stringEqAt(sym, 0, "xbody:")) != nil ||
+        ((stringEqAt(sym, 0, "xfn:")) != nil &&
             xalBodySuffixP(sym) &&
             !(bodyClosures.index(forKey: "xclo:" + xalSliceOpt(sym, 4, Int64(sym.count))) != nil)))
 }
@@ -1548,7 +1548,7 @@ func xalSplitCdataDefsLoop(_ defs: [XalStrIntPair], _ objId: String, _ hasPfx: B
                 gacc,
                 xacc
             )
-        } else if (Int64(sym.count) >= 5 && stringEqAt(sym, 0, "xclo:") != nil) {
+        } else if (Int64(sym.count) >= 5 && (stringEqAt(sym, 0, "xclo:")) != nil) {
             return xalSplitCdataDefsLoop(
                 defs.1,
                 objId,
@@ -1674,7 +1674,7 @@ func xalPackSymsLoop(_ syms: XalStrList, _ acc: XalStrList) -> String {
 
 /// Parse an '@cdata+<off>' reference into a validated .cdata byte offset (or nil if sym is not an @cdata+ token).
 func xalParseCdataRef(_ sym: String, _ clen: Int64, _ need: Int64) -> Any? {
-    if (Int64(sym.count) >= 7 && stringEqAt(sym, 0, "@cdata+") != nil) {
+    if (Int64(sym.count) >= 7 && (stringEqAt(sym, 0, "@cdata+")) != nil) {
         let (off, ok) = xalParseIntSlice(sym, 7, Int64(sym.count))
         if (ok != nil && off >= 0 && (off + need) <= clen) {
             return off
@@ -1802,7 +1802,7 @@ func xalBuildCdataOffMap(_ defs: [XalStrIntPair], _ mp: XalIntMap) -> XalIntMap 
 
 /// Pack one BTBL closure or cstring field as a direct .cdata u32 offset (rejecting out-of-bounds local defs) or external symbol name.
 func xalPackBtblField(_ sym: String, _ cmap: XalIntMap, _ clen: Int64, _ need: Int64, _ acc: XalStrList) -> XalStrList {
-    if (Int64(sym.count) >= 7 && stringEqAt(sym, 0, "@cdata+") != nil) {
+    if (Int64(sym.count) >= 7 && (stringEqAt(sym, 0, "@cdata+")) != nil) {
         let (off, ok) = xalParseIntSlice(sym, 7, Int64(sym.count))
         if (ok != nil && off >= 0 && (off + need) <= clen) {
             return (bytesU32(off), acc)
@@ -2220,7 +2220,7 @@ func xalDecodeXao2(_ raw: String) -> Any? {
     let is8 = xalT18cXao8P(raw)
     let hdr = (is8 != nil ? 100 : 92)
     let last = (is8 != nil ? 22 : 20)
-    if (n < hdr || !(is8 != nil || stringEqAt(raw, 0, "XAO7") != nil)) {
+    if (n < hdr || !(is8 != nil || (stringEqAt(raw, 0, "XAO7")) != nil)) {
         fatalError("Invalid XAO7 magic or truncated header")
     } else {
         let flags = bytesU32At(raw, 4)
@@ -2266,7 +2266,7 @@ func xalDecodeXao2(_ raw: String) -> Any? {
             fatalError("Malformed XAO7 cchk section")
         } else if !(xalValidateBtblBin(raw, pv[19], pv[20], lCb)) {
             fatalError("Malformed XAO7 btbl section")
-        } else if (is8 != nil && !(xalT18cBorSecsOk(raw, pv) != nil)) {
+        } else if (is8 != nil && !((xalT18cBorSecsOk(raw, pv)) != nil)) {
             fatalError("Malformed XAO8 borrow-mask section")
         } else {
             return (apply(
@@ -2558,7 +2558,7 @@ func xalSerializeXao1(_ obj: [Any]) -> String {
     let ute = (Int64(obj.count) > 24 ? obj[24] : nil)
     let a0 = ["XAO1 " + objId + "\n"]
     let a0a = (isA64 != nil ? ("ARCH aarch64\n", a0) : a0)
-    let a1 = ("INIT " + (initSym != nil || "NONE" != nil) + "\n", a0a)
+    let a1 = ("INIT " + ((initSym != nil || "NONE" != nil)) + "\n", a0a)
     let a2 = ("TEXT_LEN " + String(Int64(tb.count)) + "\n", a1)
     let a3 = ("TEXT_HEX " + xalHexEncode(tb) + "\n", a2)
     let a4 = xalSerDefsLoop("TEXT_DEF", td, 0, Int64(td.count), a3)
@@ -2736,7 +2736,7 @@ func xalParseBtblArgs(_ s: String, _ p0: Int64, _ end: Int64) -> Any? {
 
 /// Validate '@cdata+<off>' and local CDATA_DEF symbol refs in parsed XAO1 EXPORT or BTBL entries against .cdata length.
 func xalCheckBtblFieldBounds(_ sym: String, _ cmap: XalIntMap, _ clen: Int64, _ need: Int64, _ objId: String, _ tag: String) -> Any? {
-    if (Int64(sym.count) >= 7 && stringEqAt(sym, 0, "@cdata+") != nil) {
+    if (Int64(sym.count) >= 7 && (stringEqAt(sym, 0, "@cdata+")) != nil) {
         let (off, ok) = xalParseIntSlice(sym, 7, Int64(sym.count))
         if (ok != nil && off >= 0 && (off + need) <= clen) {
             return nil
@@ -2917,14 +2917,14 @@ func xalXao1Finish(_ st: [Any], _ sawEnd: Bool) -> Any? {
     let defErr = (objId != nil &&
         ({
             let cmap = ((exps == nil && btbl == nil) ? [:] : xalBuildCdataOffMap(cdefs, [:]))
-            return (xalCheckDefsBounds(tdefs, Int64(tb.count), nil, "TEXT_DEF", objId) != nil ||
-                xalCheckDefsBounds(gdefs, Int64(gb.count), true, "GDATA_DEF", objId) != nil ||
-                xalCheckDefsBounds(mdefs, Int64(mb.count), true, "MDATA_DEF", objId) != nil ||
-                xalCheckDefsBounds(cdefs, Int64(cb.count), true, "CDATA_DEF", objId) != nil ||
-                xalCheckExportsBounds(exps, cmap, Int64(cb.count), objId) != nil ||
-                xalCheckBtblBounds(btbl, cmap, Int64(cb.count), objId) != nil ||
-                xalCheckRelsBounds(trels, Int64(tb.count), isA64, nil, objId) != nil ||
-                xalCheckRelsBounds(crels, Int64(cb.count), isA64, true, objId) != nil)
+            return ((xalCheckDefsBounds(tdefs, Int64(tb.count), nil, "TEXT_DEF", objId)) != nil ||
+                (xalCheckDefsBounds(gdefs, Int64(gb.count), true, "GDATA_DEF", objId)) != nil ||
+                (xalCheckDefsBounds(mdefs, Int64(mb.count), true, "MDATA_DEF", objId)) != nil ||
+                (xalCheckDefsBounds(cdefs, Int64(cb.count), true, "CDATA_DEF", objId)) != nil ||
+                (xalCheckExportsBounds(exps, cmap, Int64(cb.count), objId)) != nil ||
+                (xalCheckBtblBounds(btbl, cmap, Int64(cb.count), objId)) != nil ||
+                (xalCheckRelsBounds(trels, Int64(tb.count), isA64, nil, objId)) != nil ||
+                (xalCheckRelsBounds(crels, Int64(cb.count), isA64, true, objId)) != nil)
         }()) != nil)
     if objId == nil {
         return (nil, "Missing XAO1 header")
@@ -3564,7 +3564,7 @@ private func xalMachoWriteMetaCache(_ path: String, _ mkey: String, _ meta: (Xal
     let csum = xalSha256Hex("ALNMM1-SUM\n" + mkey + "\n" + payload)
     let body = "ALNMM1\n" + csum + "\n" + payload
     let tmp = path + ".tmp." + String(sysTimeNs())
-    let wr = xaTry({ (bytesWriteFile(body, tmp, 384) != nil && sysRename(tmp, path) != nil) })
+    let wr = xaTry({ ((bytesWriteFile(body, tmp, 384)) != nil && (sysRename(tmp, path)) != nil) })
     if (wr[0] == "ok" && wr[1] != nil) {
         return nil
     } else {
@@ -3600,7 +3600,7 @@ private func xalMachoLoadMetasLoop(_ idx: Int64, _ n: Int64, _ fvec: [Any], _ sr
             )
         } else {
             let cached = (srcMap != nil ? srcMap[idx] : nil)
-            let src = (cached != nil || xalReadMatchingSource(fpath, fhash) != nil || readFile(fpath) != nil)
+            let src = (cached != nil || (xalReadMatchingSource(fpath, fhash)) != nil || readFile(fpath) != nil)
             let meta = xalMachoFileMeta(src)
             xalMachoWriteMetaCache(mpath, mkey, meta)
             return xalMachoLoadMetasLoop(
@@ -3786,7 +3786,7 @@ private func xalMachoJsonArr(_ xs: XalStrList, _ acc: XalStrList) -> String {
     if xs == nil {
         return "[" + bytesConcat(reverse(acc)) + "]"
     } else {
-        return xalMachoJsonArr(xs.1, ((acc == nil ? "" : ", ") + xalJsonStr(xs.0), acc))
+        return xalMachoJsonArr(xs.1, (((acc == nil ? "" : ", ")) + xalJsonStr(xs.0), acc))
     }
 }
 
@@ -3866,13 +3866,13 @@ private func xalMachoStageSrcs(_ idxs: [Int64], _ fvec: [Any], _ srcMap: Any, _ 
         let p = fs[1]
         let fhash = fs[4]
         let cached = (srcMap != nil ? srcMap[midx] : nil)
-        let src = (cached != nil || xalReadMatchingSource(p, fhash) != nil)
+        let src = (cached != nil || (xalReadMatchingSource(p, fhash)) != nil)
         if !stringp(src) {
             return (reverse(acc), "Source changed or unreadable during Mach-O staging: " + p)
         } else {
             let stem = xalSafeStem(xalStripExt(xalPathBasename(p)), "mod")
             let sp = xalPathJoin(stageDir, "u" + String(outI) + "_" + stem + ".aln")
-            if bytesWriteFile(src, sp, 384) != nil {
+            if (bytesWriteFile(src, sp, 384)) != nil {
                 return xalMachoStageSrcs(idxs.1, fvec, srcMap, stageDir, outI + 1, (sp, acc))
             } else {
                 return (reverse(acc), "Cannot write staged Mach-O source snapshot: " + sp)
@@ -3959,9 +3959,9 @@ private func xalMachoEnsureObj(_ topoIdxs: [Int64], _ fvec: [Any], _ orderedHash
                             let tmpSha = shaPath + ".tmp." + tmpTag
                             let chOk = (sysExec(["/bin/chmod", "0600", tmpObj], "")).0 == 0
                             let pubOk = (chOk != nil &&
-                                bytesWriteFile(dig, tmpSha, 384) != nil &&
-                                sysRename(tmpObj, objPath) != nil &&
-                                sysRename(tmpSha, shaPath) != nil)
+                                (bytesWriteFile(dig, tmpSha, 384)) != nil &&
+                                (sysRename(tmpObj, objPath)) != nil &&
+                                (sysRename(tmpSha, shaPath)) != nil)
                             if pubOk != nil {
                                 return (objPath, bs, nil, nil)
                             } else {
@@ -3996,7 +3996,7 @@ private func xalMachoPlanSafeErr(_ planP: String, _ cacheDir: String, _ keyPath:
         return "Refusing symlinked " + lbl + " output: " + planP
     } else if ({
         let st = xalLstatOrErr(planP)
-        return (pairp(st) && nth(3, st) != nil)
+        return (pairp(st) && (nth(3, st)) != nil)
     }()) != nil {
         return lbl + " output is a directory: " + planP
     } else {
@@ -4053,9 +4053,9 @@ private func xalMachoPublishPair(_ outPath: String, _ arBytes: String, _ planP: 
                 return "Cannot write archive: " + outPath
             } else if !(wPl[0] == "ok" && wPl[1] != nil) {
                 return "Cannot write " + lbl + ": " + planP
-            } else if !(sysRename(arTmp, arDst) != nil) {
+            } else if !((sysRename(arTmp, arDst)) != nil) {
                 return "Cannot publish archive: " + outPath
-            } else if !(sysRename(plTmp, plDst) != nil) {
+            } else if !((sysRename(plTmp, plDst)) != nil) {
                 return "Cannot publish " + lbl + ": " + planP
             } else {
                 return nil
@@ -4122,7 +4122,7 @@ private func xalDarwinFinishDsym(_ dsymutil: String, _ stagedExe: String, _ stag
         return "Refusing symlinked Darwin output: " + outDst
     } else if ({
         let ost = xalLstatOrErr(outDst)
-        return (pairp(ost) && nth(3, ost) != nil)
+        return (pairp(ost) && (nth(3, ost)) != nil)
     }()) != nil {
         return "Darwin output is a directory: " + outDst
     } else if xalLstatSymlinkP(dsymDst) != nil {
@@ -4131,9 +4131,9 @@ private func xalDarwinFinishDsym(_ dsymutil: String, _ stagedExe: String, _ stag
         if pairp(xalLstatOrErr(dsymDst)) {
             xalRmTempDir(dsymDst)
         }
-        if !(sysRename(stagedDsym, dsymDst) != nil) {
+        if !((sysRename(stagedDsym, dsymDst)) != nil) {
             return "Cannot publish dSYM bundle: " + dsymDst
-        } else if !(sysRename(stagedExe, outDst) != nil) {
+        } else if !((sysRename(stagedExe, outDst)) != nil) {
             xalRmTempDir(dsymDst)
             return "Cannot publish Darwin executable: " + outDst
         } else {
@@ -4233,7 +4233,7 @@ private func xalDarwinLinkPlain(_ outPath: String, _ objPath: String, _ stageInf
                     return "clang arm64 link failed: " + nth(2, lx)
                 } else if xalLstatSymlinkP(outDst) != nil {
                     return "Refusing symlinked Darwin output: " + outDst
-                } else if !(sysRename(stagedExe, outDst) != nil) {
+                } else if !((sysRename(stagedExe, outDst)) != nil) {
                     return "Cannot publish Darwin executable: " + outDst
                 } else {
                     return nil

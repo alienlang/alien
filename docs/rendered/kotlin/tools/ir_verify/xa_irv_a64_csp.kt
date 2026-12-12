@@ -62,13 +62,13 @@ private fun xavA64CspFindSec(secs: Any?, found: Any?): Any? {
 private fun xavA64CspPath(p: Any?): String {
     val s = if (pairp(p)) xavA64CspHead(p) else xavA64CspAtom(p)
     when {
-        (pairp(p) && s == "rt-cold" && xavListLen(p) == 2L && fixnump(nth(1L, p)) != null) -> {
+        (pairp(p) && s == "rt-cold" && xavListLen(p) == 2L && (fixnump(nth(1L, p))) != null) -> {
             return "rt-cold"
         }
         (pairp(p) &&
             s == "dup" &&
             xavListLen(p) == 2L &&
-            fixnump(nth(1L, p)) != null &&
+            (fixnump(nth(1L, p))) != null &&
             nth(1L, p) >= 1L) -> {
             return "dup"
         }
@@ -118,11 +118,11 @@ private fun xavA64CspImapShapeErr(es: Any?): String? {
             val e = es.first
             !(pairp(e) &&
                 xavListLen(e) == 5L &&
-                fixnump(nth(0L, e)) != null &&
-                fixnump(nth(1L, e)) != null &&
+                (fixnump(nth(0L, e))) != null &&
+                (fixnump(nth(1L, e))) != null &&
                 !(xavA64CspPath(nth(2L, e)) == "") &&
-                fixnump(nth(3L, e)) != null &&
-                fixnump(nth(4L, e)) != null)
+                (fixnump(nth(3L, e))) != null &&
+                (fixnump(nth(4L, e))) != null)
         } -> {
             return "malformed imap range: " + es.first.toString()
         }
@@ -135,18 +135,18 @@ private fun xavA64CspImapShapeErr(es: Any?): String? {
 // True when `as` is a non-empty list of `(PATH MACH-IDX RES-POS)` anchors.
 private fun xavA64CspAnchorsP(`as`: Any?): Boolean {
     return (pairp(`as`) &&
-        xavListFold(
+        (xavListFold(
             { ok: Boolean, a ->
                 (ok &&
                     pairp(a) &&
                     ((xavListLen(a) == 3L && !(xavA64CspPath(nth(0L, a)) == "")) ||
                         (xavListLen(a) == 4L && xavA64CspDupAnchorP(a) && stringp(nth(3L, a)))) &&
-                    fixnump(nth(1L, a)) != null &&
-                    fixnump(nth(2L, a)) != null)
+                    (fixnump(nth(1L, a))) != null &&
+                    (fixnump(nth(2L, a))) != null)
             },
             true,
             `as`
-        ) != null)
+        )) != null)
 }
 
 // True for a duplicate-range anchor `(dup J POS LOC)` (the value computed again by a copy of its position's code, in
@@ -202,9 +202,9 @@ private fun xavA64CspCallsShapeErr(recs: Any?): String? {
             val r = recs.first
             !(pairp(r) &&
                 xavListLen(r) == 3L &&
-                fixnump(nth(0L, r)) != null &&
+                (fixnump(nth(0L, r))) != null &&
                 pairp(nth(1L, r)) &&
-                fixnump(nth(2L, r)) != null)
+                (fixnump(nth(2L, r))) != null)
         } -> {
             return "malformed call record: " + recs.first.toString()
         }
@@ -228,7 +228,7 @@ private fun xavA64CspSitesShapeErr(sites: Any?): String? {
             val s = sites.first
             !(xavA64CspHead(s) == "site" &&
                 xavListLen(s) == 3L &&
-                fixnump(nth(1L, s)) != null &&
+                (fixnump(nth(1L, s))) != null &&
                 xavA64CspHead(nth(2L, s)) == "plan" &&
                 xavA64CspPlanShapeP((nth(2L, s)).second))
         } -> {
@@ -249,17 +249,17 @@ private fun xavA64CspPlanShapeP(ents: Any?): Boolean {
         !pairp(ents) -> {
             return null
         }
-        run {
+        (run {
             val e = ents.first
             (pairp(e) &&
                 xavListLen(e) == 3L &&
                 stringp(nth(0L, e)) &&
-                fixnump(nth(2L, e)) != null &&
+                (fixnump(nth(2L, e))) != null &&
                 run {
                     val c = xavA64CspAtom(nth(1L, e))
                     (c == "val" || c == "raw" || c == "fp")
                 })
-        } != null -> {
+        }) != null -> {
             return xavA64CspPlanShapeP(ents.second)
         }
         else -> {
@@ -335,7 +335,7 @@ private fun xavA64CspBrTgt(ins: List<Any?>): Any? {
 // fuel, capability and out-of-memory traps.
 fun xavA64CspNoreturnP(lbl: Any?): Boolean {
     return (stringp(lbl) &&
-        (xavStrStartsWithP(lbl, "rt_err_") != null ||
+        ((xavStrStartsWithP(lbl, "rt_err_")) != null ||
             lbl == "rt_prim_oob" ||
             lbl == "rt_prim_oob_val" ||
             lbl == "rt_div_zero" ||
@@ -519,7 +519,7 @@ private fun xavA64CspXbStep(ins: List<Any?>, xb: Any?, kb: Any?): Any? {
             }
             "add-i", "sub-i", "add-i12", "sub-i12" -> {
                 if (fixnump(b2) != null) {
-                    val k = if (member(op, listOf("add-i12", "sub-i12")) != null) xavI3(ins) * 4096L else xavI3(ins)
+                    val k = if ((member(op, listOf("add-i12", "sub-i12"))) != null) xavI3(ins) * 4096L else xavI3(ins)
                     if (subP != null) {
                         b2 - k
                     } else {
@@ -599,7 +599,7 @@ private fun xavA64CspFb(r: Any?, xb: Any?): Any? {
 // True when a register of read mask `m` is x29 or x29-derived under `xb`.
 private fun xavA64CspAnyFbP(m: Long, xb: Any?): Boolean {
     return (!((m and xavBit(29L)) == 0L) ||
-        xavListFold({ acc: Boolean, e -> (acc || !((m and xavBit(e.first)) == 0L)) }, null, xb) != null)
+        (xavListFold({ acc: Boolean, e -> (acc || !((m and xavBit(e.first)) == 0L)) }, null, xb)) != null)
 }
 
 // `xb` without the registers of write mask `wm`.
@@ -931,7 +931,7 @@ private fun xavA64CspProStoreErr(v: List<Any?>, p: Long, i: Long, nn: Long, fs: 
         !(((0L - w0) and 7L) == 0L) -> {
             return "@" + i.toString() + ": prologue stores a misaligned word into a GC slot"
         }
-        run {
+        (run {
             when (op) {
                 "stur-x", "str-x" -> {
                     xavA64CspProWordOkP(v, p, i, nn, xavI1(ins), w0)
@@ -950,7 +950,7 @@ private fun xavA64CspProStoreErr(v: List<Any?>, p: Long, i: Long, nn: Long, fs: 
                     null
                 }
             }
-        } != null -> {
+        }) != null -> {
             return null
         }
         else -> {
@@ -1183,8 +1183,8 @@ private fun xavA64CspRtNogcNames(): List<Any?> {
 // nogc runtime routines that are still no no-heap-regs callees (arena, variadic argv, GC metadata and the fixnum
 // helpers that may promote), the verifier's copy of xa-be-a64-rt-nhr-p's exclusions.
 private fun xavA64CspRtNhrExclP(c: String): Boolean {
-    return (xavStrStartsWithP(c, "rt_arena_") != null ||
-        member(
+    return ((xavStrStartsWithP(c, "rt_arena_")) != null ||
+        (member(
             c,
             listOf(
                 "rt_b_vec",
@@ -1218,20 +1218,20 @@ private fun xavA64CspRtNhrExclP(c: String): Boolean {
                 "rt_b_fx_div",
                 "rt_b_fx_mod"
             )
-        ) != null)
+        )) != null)
 }
 
 // AIR-L `l.*` opcodes no no-heap-regs function may contain (allocation, polls, syscalls, barriers, heap and
 // thread-context registers, arenas).
 private fun xavA64CspNhrLBadP(op: String): Boolean {
-    return (member(
+    return ((member(
             op,
             listOf(
                 "l.alloc", "l.alloc.fill", "l.gc.poll", "l.sys", "l.store.wb", "l.fp.get",
                 "l.hp.get", "l.hp.set", "l.hl.get", "l.hl.set", "l.tc.load", "l.tc.store"
             )
-        ) != null ||
-        xavStrStartsWithP(op, "l.arena") != null)
+        )) != null ||
+        (xavStrStartsWithP(op, "l.arena")) != null)
 }
 
 // Callee name of a call's operands (`(sym NAME)`, a string or a symbol first operand), or "".
@@ -1241,7 +1241,7 @@ private fun xavA64CspCallee(args: Any?): String {
     } else {
         val a0 = args.first
         when {
-            (pairp(a0) && member(xavA64CspHead(a0), listOf("sym", "str")) != null && pairp(a0.second)) -> {
+            (pairp(a0) && (member(xavA64CspHead(a0), listOf("sym", "str"))) != null && pairp(a0.second)) -> {
                 return xavA64CspAtom(nth(1L, a0))
             }
             else -> {
@@ -1256,10 +1256,10 @@ private fun xavA64CspCallee(args: Any?): String {
 private fun xavA64CspNhrCall(op: String, args: Any?, cls: Any?, deps: Any?, nogc: Map<Any?, Any?>): Any? {
     val c = xavA64CspCallee(args)
     when {
-        (c == "" || xavAirClausesHasAttrP(cls, "safepoint") != null) -> {
+        (c == "" || (xavAirClausesHasAttrP(cls, "safepoint")) != null) -> {
             return null
         }
-        member(op, listOf("call", "call.u", "tailcall", "tailcall.u")) != null -> {
+        (member(op, listOf("call", "call.u", "tailcall", "tailcall.u"))) != null -> {
             return Pair(c, if (deps == true) null else deps)
         }
         (nogc.containsKey(c) && !xavA64CspRtNhrExclP(c)) -> {
@@ -1278,18 +1278,18 @@ private fun xavA64CspNhrInst(pi: List<Any?>, deps: Any?, nogc: Map<Any?, Any?>):
         deps == null -> {
             return null
         }
-        (member(op, listOf("call", "call.u", "tailcall", "tailcall.u")) != null ||
+        ((member(op, listOf("call", "call.u", "tailcall", "tailcall.u"))) != null ||
             op == "call.rt" ||
             op == "tailcall.rt") -> {
             return xavA64CspNhrCall(op, nth(2L, pi), nth(3L, pi), deps, nogc)
         }
-        (op == "h.const" || op == "h.refine" || xavStrStartsWithP(op, "v.") != null) -> {
+        (op == "h.const" || op == "h.refine" || (xavStrStartsWithP(op, "v.")) != null) -> {
             return deps
         }
-        (xavStrStartsWithP(op, "l.") != null && !xavA64CspNhrLBadP(op)) -> {
+        ((xavStrStartsWithP(op, "l.")) != null && !xavA64CspNhrLBadP(op)) -> {
             return deps
         }
-        member(op, listOf("ret", "jump", "br", "switch", "unreachable")) != null -> {
+        (member(op, listOf("ret", "jump", "br", "switch", "unreachable"))) != null -> {
             return deps
         }
         (op == "trap" && !(xavA64CspCallee(nth(2L, pi)) == "user")) -> {
@@ -1324,7 +1324,7 @@ private fun xavA64CspNhrFnDeps(af: List<Any?>, nogc: Map<Any?, Any?>): Any? {
 private fun xavA64CspNhrFix(cands: Map<Any?, Any?>): Map<Any?, Any?> {
     val next = run { val mf_fn = { acc: Map<Any?, Any?>, k: String, deps ->
         if (pairp(deps) &&
-            !(xavListFold({ ok: Boolean, c -> (ok && cands.containsKey(c)) }, true, deps) != null)) {
+            !((xavListFold({ ok: Boolean, c -> (ok && cands.containsKey(c)) }, true, deps)) != null)) {
             acc
         } else {
             (acc + (k to deps))
@@ -1471,23 +1471,23 @@ private fun xavA64CspFixNames(x: Any?, m: Map<Any?, Any?>): Map<Any?, Any?> {
             (symbolp(nth(0L, x)) || stringp(nth(0L, x))) &&
             xavA64CspAtom(nth(1L, x)) == "val" &&
             pairp(nth(2L, x)) &&
-            xavListFold({ a: Boolean, f -> (a || xavA64CspAtom(f) == "fix") }, null, nth(2L, x)) != null) -> {
+            (xavListFold({ a: Boolean, f -> (a || xavA64CspAtom(f) == "fix") }, null, nth(2L, x))) != null) -> {
             return (m + (xavA64CspAtom(nth(0L, x)) to true))
         }
         (xavA64CspHead(x) == "=" &&
             pairp(x.second) &&
             pairp(nth(1L, x)) &&
             xavListLen(nth(1L, x)) == 2L &&
-            xavListFold(
+            (xavListFold(
                 { acc: Boolean, c ->
                     (acc ||
                         (pairp(c) &&
                             xavA64CspHead(c) == "facts" &&
-                            xavListFold({ a: Boolean, f -> (a || xavA64CspAtom(f) == "fix") }, null, c.second) != null))
+                            (xavListFold({ a: Boolean, f -> (a || xavA64CspAtom(f) == "fix") }, null, c.second)) != null))
                 },
                 null,
                 xavA64CspDrop(x, 3L)
-            ) != null) -> {
+            )) != null) -> {
             return (m + (xavA64CspAtom(nth(0L, nth(1L, x))) to true))
         }
         else -> {
@@ -1504,25 +1504,29 @@ private fun xavA64CspAirFnMk(name: String, blks: List<Any?>, bforms: List<Any?>,
         xavListFold({ m: Map<Any?, Any?>, p -> (m + (p.first to p.second)) }, emptyMap(), fparams),
         bl
     )
-    val hp = xavListFold({ acc: Boolean, b -> (acc || xavAirListHasIdP(b[5], "handler") != null) }, null, bl)
+    val hp = xavListFold(
+        { acc: Boolean, b -> (acc || (xavAirListHasIdP(b[5], "handler")) != null) },
+        null,
+        bl
+    )
     val bad = xavListFold(
         { acc: Boolean, b ->
             (acc ||
-                xavListFold(
+                (xavListFold(
                     { a: Boolean, pi ->
-                        (a || member(nth(1L, pi), listOf("h.catch.enter", "h.arena.enter", "h.arena.exit")) != null)
+                        (a || (member(nth(1L, pi), listOf("h.catch.enter", "h.arena.enter", "h.arena.exit"))) != null)
                     },
                     null,
                     b[3]
-                ) != null)
+                )) != null)
         },
         null,
         bl
     )
     val ok = (!(hp != null) &&
         !(bad != null) &&
-        !(xavAirListHasIdP(fattrs, "isr") != null) &&
-        !(xavAirListHasIdP(fattrs, "acr-preempt") != null))
+        !((xavAirListHasIdP(fattrs, "isr")) != null) &&
+        !((xavAirListHasIdP(fattrs, "acr-preempt")) != null))
     return listOf(
         name,
         bl,
@@ -1774,7 +1778,7 @@ private fun xavA64CspLiveOut(af: List<Any?>, li: Any?, bid: Long): Map<Any?, Any
         { m: Map<Any?, Any?>, e ->
             val ps = af[10][e.first.toInt()][2]
             run { val mf_fn = { a: Map<Any?, Any?>, k: String, v ->
-                if (xavA64CspAlist(k, ps) != null) {
+                if ((xavA64CspAlist(k, ps)) != null) {
                     a
                 } else {
                     (a + (k to true))
@@ -1861,7 +1865,10 @@ private fun xavA64CspAirIns(af: List<Any?>, bid: Long, idx: Long): Any? {
 
 // True for the AIR call opcodes with a machine call per lowering path.
 private fun xavA64CspCallOpP(op: Any?): Boolean {
-    return member(op, listOf("call", "call.u", "call.rt", "call.clo", "call.ext", "call.ext.raw"))
+    return member(
+        op,
+        listOf("call", "call.u", "call.rt", "call.clo", "h.mv.call", "call.ext", "call.ext.raw")
+    )
 }
 
 // Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
@@ -1872,7 +1879,7 @@ fun xavA64CspAirSp(prep: List<Any?>, pi: List<Any?>): Long {
     val c = xavA64CspCallee(nth(2L, pi))
     val spAttr = xavAirClausesHasAttrP(nth(3L, pi), "safepoint")
     when {
-        member(op, listOf("call.ext", "call.ext.raw")) != null -> {
+        (member(op, listOf("call.ext", "call.ext.raw"))) != null -> {
             return 0L
         }
         op == "call.rt" -> {
@@ -1882,7 +1889,7 @@ fun xavA64CspAirSp(prep: List<Any?>, pi: List<Any?>): Long {
                 return 1L
             }
         }
-        member(op, listOf("call", "call.u")) != null -> {
+        (member(op, listOf("call", "call.u"))) != null -> {
             if (!(spAttr != null) && prep[3].containsKey(c)) {
                 return 0L
             } else {
@@ -1923,23 +1930,23 @@ private fun xavA64CspEffMask(xs: Any?, acc: Long): Long {
         !pairp(xs) -> {
             return acc
         }
-        run {
+        (run {
             val c = xs.first
             (pairp(c) &&
-                member(xavA64CspHead(c), listOf("eff", "effects")) != null &&
+                (member(xavA64CspHead(c), listOf("eff", "effects"))) != null &&
                 pairp(c.second) &&
-                fixnump(nth(1L, c)) != null)
-        } != null -> {
+                (fixnump(nth(1L, c))) != null)
+        }) != null -> {
             return xavA64CspEffMask(xs.second, acc or nth(1L, xs.first))
         }
-        run {
+        (run {
             val c = xs.first
             (pairp(c) &&
                 xavA64CspHead(c) == "attr" &&
                 xavListLen(c) == 3L &&
-                member(xavA64CspAtom(nth(1L, c)), listOf("eff", "effects")) != null &&
-                fixnump(nth(2L, c)) != null)
-        } != null -> {
+                (member(xavA64CspAtom(nth(1L, c)), listOf("eff", "effects"))) != null &&
+                (fixnump(nth(2L, c))) != null)
+        }) != null -> {
             return xavA64CspEffMask(xs.second, acc or nth(2L, xs.first))
         }
         else -> {
@@ -1956,7 +1963,7 @@ fun xavA64CspEligibleP(prep: List<Any?>, af: List<Any?>, bid: Long, idx: Long): 
     return (af[8] != null &&
         pairp(pi) &&
         idx < af[10][bid.toInt()][6].size &&
-        member(nth(1L, pi), listOf("call", "call.u", "call.rt")) != null &&
+        (member(nth(1L, pi), listOf("call", "call.u", "call.rt"))) != null &&
         af[10][bid.toInt()][7] != null &&
         xavA64CspAirSp(prep, pi) == 1L)
 }
@@ -2011,7 +2018,7 @@ private fun xavA64CspTjoin(a: Any?, b: Any?, gcs: Map<Any?, Any?>): Any? {
         (xavA64CspTcTokP(a) != null || xavA64CspTcTokP(b) != null) -> {
             return "tcu"
         }
-        (xavA64CspTag0P(a, gcs) != null && xavA64CspTag0P(b, gcs) != null) -> {
+        ((xavA64CspTag0P(a, gcs)) != null && (xavA64CspTag0P(b, gcs)) != null) -> {
             return "tag0"
         }
         (xavA64CspFxkP(a, gcs) && xavA64CspFxkP(b, gcs)) -> {
@@ -2028,7 +2035,7 @@ private fun xavA64CspTjoin(a: Any?, b: Any?, gcs: Map<Any?, Any?>): Any? {
                 (pairp(b) && b.first == "e" && b.second >= 19L && b.second <= 22L))) -> {
             return "eroot"
         }
-        (xavA64CspDpJoinP(a, gcs) != null || xavA64CspDpJoinP(b, gcs) != null) -> {
+        ((xavA64CspDpJoinP(a, gcs)) != null || (xavA64CspDpJoinP(b, gcs)) != null) -> {
             return "dp"
         }
         else -> {
@@ -2056,15 +2063,15 @@ private fun xavA64CspFxkP(x: Any?, gcs: Map<Any?, Any?>): Boolean {
         x.first == "k" -> {
             return (x.second == 7L || x.second == 15L || (x.second and 7L) == 0L)
         }
-        member(x.first, listOf("v", "w")) != null -> {
+        (member(x.first, listOf("v", "w"))) != null -> {
             return (pairp(xavA64CspTnames(x)) &&
-                xavListFold(
+                (xavListFold(
                     { acc: Boolean, nm ->
                         (acc && (member(gcs.getOrDefault(nm, null), listOf("b1", "tag0"))) != null)
                     },
                     true,
                     xavA64CspTnames(x)
-                ) != null)
+                )) != null)
         }
         else -> {
             return null
@@ -2091,7 +2098,7 @@ private fun xavA64CspGcSafeP(x: Any?, gcs: Map<Any?, Any?>): Boolean {
         x.first == "k" -> {
             return (x.second == 7L || x.second == 15L || (x.second and 7L) == 0L)
         }
-        member(x.first, listOf("v", "w")) != null -> {
+        (member(x.first, listOf("v", "w"))) != null -> {
             return xavListFold({ acc: Boolean, nm -> (acc || gcs.containsKey(nm)) }, null, xavA64CspTnames(x))
         }
         else -> {
@@ -2176,7 +2183,7 @@ private fun xavA64CspStrLt(a: String, b: String, i: Long): Boolean {
 private fun xavA64CspTinter(a: List<Any?>, b: List<Any?>): List<Any?> {
     return xavListFold(
         { acc: List<Any?>, nm ->
-            if (member(nm, b) != null) {
+            if ((member(nm, b)) != null) {
                 Pair(nm, acc)
             } else {
                 acc
@@ -2317,7 +2324,7 @@ private fun xavA64CspStEqP(a: List<Any?>, b: List<Any?>): Boolean {
     return (xavA64CspRegEqP(a, b, 0L) &&
         a[65] == b[65] &&
         a[64].size == b[64].size &&
-        run { val mf_fn = { ok: Boolean, k: Long, t1 -> (ok && t1 == b[64].getOrDefault(k, "none")) }; val mf_init = true; val mf_map = a[64]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } } != null)
+        (run { val mf_fn = { ok: Boolean, k: Long, t1 -> (ok && t1 == b[64].getOrDefault(k, "none")) }; val mf_init = true; val mf_map = a[64]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null)
 }
 
 // True when the register slots [r, 64) of `a` and `b` are equal.
@@ -2382,7 +2389,7 @@ private fun xavA64CspRename(st: List<Any?>, pairs: List<Any?>, gcs: Map<Any?, An
                     (pairp(fr) && fr.first == "c" && xavA64CspGcSafeP(x, fr.second)) -> {
                         (m + (pr.first to tn(pr)))
                     }
-                    (pairp(fr) && fr.first == "sel" && xavA64CspSelMatchP(x, fr.second, gcs) != null) -> {
+                    (pairp(fr) && fr.first == "sel" && (xavA64CspSelMatchP(x, fr.second, gcs)) != null) -> {
                         (m + (pr.first to tn(pr)))
                     }
                     else -> {
@@ -2400,7 +2407,7 @@ private fun xavA64CspRename(st: List<Any?>, pairs: List<Any?>, gcs: Map<Any?, An
                 val to_2 = if (fixnump(pr.first) != null) pr.second.second else pr.second
                 val fn = xavA64CspTnames(fr)
                 when {
-                    (!(fixnump(pr.first) != null) && pairp(fr) && member(fr.first, listOf("e", "k")) != null) -> {
+                    (!(fixnump(pr.first) != null) && pairp(fr) && (member(fr.first, listOf("e", "k"))) != null) -> {
                         listOf(acc[0], (acc[1] + (fr to to_2)), acc[2])
                     }
                     fn == null -> {
@@ -2591,7 +2598,7 @@ private fun xavA64CspTaddR(a: Any?, b: Any?, subP: Boolean, fresh: Any?, gcs: Ma
         (xavA64CspTcTokP(a) != null || xavA64CspTcTokP(b) != null) -> {
             return "tcu"
         }
-        (xavA64CspTag0P(a, gcs) != null && xavA64CspTag0P(b, gcs) != null) -> {
+        ((xavA64CspTag0P(a, gcs)) != null && (xavA64CspTag0P(b, gcs)) != null) -> {
             return "tag0"
         }
         else -> {
@@ -2608,7 +2615,7 @@ private fun xavA64CspWriteFresh(st: List<Any?>, wm: Long, fm: Long, j: Long, src
             xavA64CspMaskFrameP(st, src, 0L) -> {
                 "fpu"
             }
-            xavA64CspMaskTcP(st, src, 0L) != null -> {
+            (xavA64CspMaskTcP(st, src, 0L)) != null -> {
                 "tcu"
             }
             dpP -> {
@@ -2782,12 +2789,12 @@ private fun xavA64CspClobRange(st: List<Any?>, r: Long, e: Long, keep: Long, j: 
 // which all its names share, stay a raw word).
 private fun xavA64CspValTokP(x: Any?, vt: Map<Any?, Any?>, raw: Map<Any?, Any?>): Boolean {
     return (!(pairp(x) && x.first == "f0") &&
-        xavListFold(
+        (xavListFold(
             { acc: Boolean, nm -> (acc || vt.getOrDefault(nm, "val") == "val") },
             null,
             xavA64CspTnames(x)
-        ) != null &&
-        !(xavListFold({ acc: Boolean, nm -> (acc || raw.containsKey(nm)) }, null, xavA64CspTnames(x)) != null))
+        )) != null &&
+        !((xavListFold({ acc: Boolean, nm -> (acc || raw.containsKey(nm)) }, null, xavA64CspTnames(x))) != null))
 }
 
 // Safepoint invalidation: `val` tokens and GC-safe words of unknown value (`gcok`, a `val` a join lost the name of) in
@@ -2797,7 +2804,7 @@ private fun xavA64CspStale(st: List<Any?>, vt: Map<Any?, Any?>, nn: Long, raw: M
     val s1 = xavA64CspStaleRegs(st, vt, 23L, 26L, raw)
     val s2 = xavA64CspStaleDpRegs(xavA64CspStaleRegs(s1, vt, 32L, 64L, raw), 19L, 23L)
     return (s2 + (64L to run { val mf_fn = { m: Map<Any?, Any?>, k: Long, t1 ->
-        (m + (k to if (xavA64CspStaleTokP(t1, vt, raw) != null && !(xavA64CspInFpP(k, nn)) && k < 1000000L) "stale" else t1))
+        (m + (k to if ((xavA64CspStaleTokP(t1, vt, raw)) != null && !(xavA64CspInFpP(k, nn)) && k < 1000000L) "stale" else t1))
     }; val mf_init = emptyMap(); val mf_map = s2[64]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }))
 }
 
@@ -2807,7 +2814,7 @@ private fun xavA64CspStaleRegs(st: List<Any?>, vt: Map<Any?, Any?>, r: Long, e: 
         r >= e -> {
             return st
         }
-        xavA64CspStaleTokP(st[r.toInt()], vt, raw) != null -> {
+        (xavA64CspStaleTokP(st[r.toInt()], vt, raw)) != null -> {
             return xavA64CspStaleRegs((st + (r to "stale")), vt, r + 1L, e, raw)
         }
         else -> {
@@ -2845,19 +2852,19 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
             }
         }
         "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i" -> {
-            val k = if (member(op, listOf("add-i12", "sub-i12")) != null) xavI3(ins) * 4096L else xavI3(ins)
+            val k = if ((member(op, listOf("add-i12", "sub-i12"))) != null) xavI3(ins) * 4096L else xavI3(ins)
             val src = xavA64CspGtok(st, xavI2(ins), true)
             val x0 = xavA64CspTadd(
                 src,
-                if (member(op, listOf("sub-i", "sub-i12", "subs-i")) != null) 0L - k else k,
+                if ((member(op, listOf("sub-i", "sub-i12", "subs-i"))) != null) 0L - k else k,
                 fr
             )
             val x = run {
                 when {
-                    (x0 == fr && (k and 7L) == 0L && xavA64CspTag0P(src, cx[6]) != null) -> {
+                    (x0 == fr && (k and 7L) == 0L && (xavA64CspTag0P(src, cx[6])) != null) -> {
                         "tag0"
                     }
-                    (x0 == fr && xavA64CspPtrSrcP(src, cx[2], cx[6]) != null) -> {
+                    (x0 == fr && (xavA64CspPtrSrcP(src, cx[2], cx[6])) != null) -> {
                         Pair("dp", fr.second)
                     }
                     else -> {
@@ -2877,7 +2884,7 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
             val x0 = xavA64CspTaddR(a, b, member(op, listOf("sub-r", "subs-r")), fr, cx[6])
             val x = run {
                 if (x0 == fr &&
-                    (xavA64CspPtrSrcP(a, cx[2], cx[6]) != null || xavA64CspPtrSrcP(b, cx[2], cx[6]) != null)) {
+                    ((xavA64CspPtrSrcP(a, cx[2], cx[6])) != null || (xavA64CspPtrSrcP(b, cx[2], cx[6])) != null)) {
                     Pair("dp", fr.second)
                 } else {
                     x0
@@ -2892,9 +2899,9 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                 !xavA64CspFrameTokP(b) &&
                 !(xavA64CspTcTokP(a) != null) &&
                 !(xavA64CspTcTokP(b) != null) &&
-                !(xavA64CspPtrSrcP(a, cx[2], cx[6]) != null) &&
-                !(xavA64CspPtrSrcP(b, cx[2], cx[6]) != null) &&
-                (xavA64CspTag0P(a, cx[6]) != null || xavA64CspTag0P(b, cx[6]) != null)) {
+                !((xavA64CspPtrSrcP(a, cx[2], cx[6])) != null) &&
+                !((xavA64CspPtrSrcP(b, cx[2], cx[6])) != null) &&
+                ((xavA64CspTag0P(a, cx[6])) != null || (xavA64CspTag0P(b, cx[6])) != null)) {
                 return xavA64CspGset(st, d, "tag0")
             } else {
                 return xavA64CspStepMem(st, ins, j, cx)
@@ -2908,9 +2915,9 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                 }
                 (stringp(sym) &&
                     (sym == "rt_val_empty_str" ||
-                        xavStrStartsWithP(sym, "xsym_") != null ||
-                        xavStrStartsWithP(sym, "xq_") != null ||
-                        xavStrStartsWithP(sym, "xbig_") != null)) -> {
+                        (xavStrStartsWithP(sym, "xsym_")) != null ||
+                        (xavStrStartsWithP(sym, "xq_")) != null ||
+                        (xavStrStartsWithP(sym, "xbig_")) != null)) -> {
                     return xavA64CspGset(st, d, "gcok")
                 }
                 else -> {
@@ -2920,7 +2927,7 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
         }
         "adr-lbl-add" -> {
             val sym = xavI2(ins)
-            if (stringp(sym) && xavStrStartsWithP(sym, "xstr_") != null && xavI3(ins) == 2L) {
+            if (stringp(sym) && (xavStrStartsWithP(sym, "xstr_")) != null && xavI3(ins) == 2L) {
                 return xavA64CspGset(st, d, "gcok")
             } else {
                 return xavA64CspStepMem(st, ins, j, cx)
@@ -2936,11 +2943,13 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
             val c = xavA64CspGtok(st, xavI2(ins), null)
             if (!xavA64CspFrameTokP(c) &&
                 !(xavA64CspTcTokP(c) != null) &&
-                !(xavA64CspPtrSrcP(c, cx[2], cx[6]) != null) &&
+                !((xavA64CspPtrSrcP(c, cx[2], cx[6])) != null) &&
                 fixnump(xavI3(ins)) != null &&
                 fixnump(xavI4(ins)) != null &&
-                xavI3(ins) == (xavI4(ins) + 1L) &&
-                xavI4(ins) <= 60L) {
+                xavI3(ins) >= 1L &&
+                xavI3(ins) <= 61L &&
+                xavI4(ins) >= 0L &&
+                xavI4(ins) < xavI3(ins)) {
                 return xavA64CspGset(st, d, "tag0")
             } else {
                 return xavA64CspStepMem(st, ins, j, cx)
@@ -2962,8 +2971,8 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
             val b = xavA64CspGtok(st, xavI3(ins), null)
             if (!xavA64CspFrameTokP(b) &&
                 !(xavA64CspTcTokP(b) != null) &&
-                !(xavA64CspPtrSrcP(b, cx[2], cx[6]) != null) &&
-                xavA64CspTag0P(b, cx[6]) != null) {
+                !((xavA64CspPtrSrcP(b, cx[2], cx[6])) != null) &&
+                (xavA64CspTag0P(b, cx[6])) != null) {
                 return xavA64CspGset(st, d, xavA64CspCselTok(a, "tag0", cx[6]))
             } else {
                 return xavA64CspStepMem(st, ins, j, cx)
@@ -2977,8 +2986,8 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                 !xavA64CspFrameTokP(b) &&
                 !(xavA64CspTcTokP(a) != null) &&
                 !(xavA64CspTcTokP(b) != null) &&
-                !(xavA64CspPtrSrcP(a, cx[2], cx[6]) != null) &&
-                !(xavA64CspPtrSrcP(b, cx[2], cx[6]) != null) &&
+                !((xavA64CspPtrSrcP(a, cx[2], cx[6])) != null) &&
+                !((xavA64CspPtrSrcP(b, cx[2], cx[6])) != null) &&
                 fixnump(sh) != null &&
                 sh >= 0L &&
                 sh < 64L) {
@@ -2995,8 +3004,8 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                             Pair("k", if (op == "add-r-lsl") a.second + (b.second shl sh) else a.second - (b.second shl sh))
                         )
                     }
-                    ((sh >= 3L || xavA64CspTag0P(b, cx[6]) != null) &&
-                        (op == "and-r-lsl" || xavA64CspTag0P(a, cx[6]) != null)) -> {
+                    ((sh >= 3L || (xavA64CspTag0P(b, cx[6])) != null) &&
+                        (op == "and-r-lsl" || (xavA64CspTag0P(a, cx[6])) != null)) -> {
                         return xavA64CspGset(st, d, "tag0")
                     }
                     else -> {
@@ -3013,7 +3022,7 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                 (op == "and-bm" &&
                     !xavA64CspFrameTokP(c) &&
                     !(xavA64CspTcTokP(c) != null) &&
-                    !(xavA64CspPtrSrcP(c, cx[2], cx[6]) != null) &&
+                    !((xavA64CspPtrSrcP(c, cx[2], cx[6])) != null) &&
                     fixnump(xavI3(ins)) != null &&
                     fixnump(xavI4(ins)) != null &&
                     xavI3(ins) > 0L &&
@@ -3075,7 +3084,7 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                         xavA64CspTcTokP(c) != null -> {
                             "tcu"
                         }
-                        xavA64CspPtrSrcP(c, cx[2], cx[6]) != null -> {
+                        (xavA64CspPtrSrcP(c, cx[2], cx[6])) != null -> {
                             Pair("dp", fr.second)
                         }
                         else -> {
@@ -3107,7 +3116,7 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                     xavA64CspTcTokP(c) != null -> {
                         "tcu"
                     }
-                    xavA64CspPtrSrcP(c, cx[2], cx[6]) != null -> {
+                    (xavA64CspPtrSrcP(c, cx[2], cx[6])) != null -> {
                         Pair("dp", fr.second)
                     }
                     else -> {
@@ -3194,9 +3203,9 @@ private fun xavA64CspStep(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<Any
             val sl = d.second.first
             val src = xavA64CspCopySrc(st, ins, sl)
             val tk = run {
-                if (xavA64CspTag0P(s0[sl.toInt()], cx[6]) != null &&
+                if ((xavA64CspTag0P(s0[sl.toInt()], cx[6])) != null &&
                     pairp(d.first) &&
-                    member(d.first.first, listOf("v", "w")) != null) {
+                    (member(d.first.first, listOf("v", "w"))) != null) {
                     Pair("f0", d.first.second)
                 } else {
                     d.first

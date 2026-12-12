@@ -67,7 +67,7 @@ func xaAirRaLivSmallUses(_ opnds: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let v = opnds.0[1]
-        return xaAirRaLivSmallUses(opnds.1, defs, (xaAirRaMemqInt(v, defs) != nil ? acc : (v, acc)))
+        return xaAirRaLivSmallUses(opnds.1, defs, ((xaAirRaMemqInt(v, defs)) != nil ? acc : (v, acc)))
     }
 }
 
@@ -106,7 +106,7 @@ func xaAirRaLivBsScanUses(_ opnds: Any?, _ lim: Any?, _ defS: Any?, _ useS: Any?
         let v = opnds.0[1]
         if (!numberp(v) || v < 0 || v >= lim) {
             return nil
-        } else if (xaAirRaBsetHas(defS, v) != nil || xaAirRaBsetHas(useS, v) != nil) {
+        } else if ((xaAirRaBsetHas(defS, v)) != nil || (xaAirRaBsetHas(useS, v)) != nil) {
             return xaAirRaLivBsScanUses(opnds.1, lim, defS, useS, useAcc)
         } else {
             return xaAirRaLivBsScanUses(opnds.1, lim, defS, xaAirRaBsetAdd(useS, v), (v, useAcc))
@@ -122,7 +122,7 @@ func xaAirRaLivBsScanDefs(_ opnds: Any?, _ lim: Any?, _ defS: Any?, _ defAcc: An
         let v = opnds.0[1]
         if (!numberp(v) || v < 0 || v >= lim) {
             return nil
-        } else if xaAirRaBsetHas(defS, v) != nil {
+        } else if (xaAirRaBsetHas(defS, v)) != nil {
             return xaAirRaLivBsScanDefs(opnds.1, lim, defS, defAcc)
         } else {
             return xaAirRaLivBsScanDefs(opnds.1, lim, xaAirRaBsetAdd(defS, v), (v, defAcc))
@@ -296,7 +296,7 @@ func xaAirRaLpEdgesSuccs(_ succs: Any?, _ b: Any?, _ n: Any?, _ seen: Any?, _ ac
         return acc
     } else {
         let s = succs.0
-        if (s >= 0 && s < n && !(xaAirRaMemqInt(s, seen) != nil)) {
+        if (s >= 0 && s < n && !((xaAirRaMemqInt(s, seen)) != nil)) {
             return xaAirRaLpEdgesSuccs(succs.1, b, n, (s, seen), ((s, b), acc))
         } else {
             return xaAirRaLpEdgesSuccs(succs.1, b, n, seen, acc)
@@ -452,7 +452,7 @@ func xaAirRaLivQPushPv(_ pv: Any?, _ base: Any?, _ k: Any?, _ e: Any?, _ q: Any?
         return (q, inWl)
     } else {
         let b = pv[base + k]
-        if xaAirRaBsetHas(inWl, b) != nil {
+        if (xaAirRaBsetHas(inWl, b)) != nil {
             return xaAirRaLivQPushPv(pv, base, k + 1, e, q, inWl)
         } else {
             return xaAirRaLivQPushPv(pv, base, k + 1, e, xaAirRaQPush(b, q), xaAirRaBsetAdd(inWl, b))
@@ -505,7 +505,7 @@ func xaAirRaLivWlLoop(_ q: Any?, _ inWl: Any?, _ blks: Any?, _ nblks: Any?, _ us
         let keepIn = (outSame != nil && oldIn != nil)
         let newIn = (keepIn != nil ? oldIn : xaAirRaIsetUnionDiff(useVec[bid], newOut, defVec[bid]))
         let liveOut1 = (outSame != nil ? liveOut : xaAirRaPaSet(liveOut, bid, newOut))
-        if (keepIn != nil || xaAirRaIsetEqP(oldIn, newIn) != nil) {
+        if (keepIn != nil || (xaAirRaIsetEqP(oldIn, newIn)) != nil) {
             return xaAirRaLivWlLoop(
                 q1,
                 inWl1,
@@ -881,7 +881,7 @@ func xaAirRaLivenessGeneral(_ mfn: Any?, _ order: Any?, _ maxIters: Any?) -> Any
     let nblks = Int64(blks.count)
     let vregs = mfn[2]
     let nv = Int64(vregs.count)
-    let lim = ((nv <= 1024 && xaAirRaLivVregsLimOkP(vregs, 0, nv, nv) != nil) ? nv : 0)
+    let lim = ((nv <= 1024 && (xaAirRaLivVregsLimOkP(vregs, 0, nv, nv)) != nil) ? nv : 0)
     let pre = xaAirRaLivPrecomputeLoop(blks, 0, nblks, lim, nil, nil, nil, nil)
     let initFront = reverse(order)
     let effMax = ((numberp(maxIters) && maxIters > 0) ? maxIters : nblks * 32)
@@ -2079,7 +2079,7 @@ func xaAirRaLiveness(_ mfn: Any?, _ order: Any?, _ maxIters: Any?) -> Any? {
     let nv = Int64(vregs.count)
     if nblks == 0 {
         return [[], [], 0, nil, nil]
-    } else if (nv <= 60 && xaAirRaLivVregsLimOkP(vregs, 0, nv, 60) != nil) {
+    } else if (nv <= 60 && (xaAirRaLivVregsLimOkP(vregs, 0, nv, 60)) != nil) {
         let pre = xaAirRaLivBmPrecomputeLoop(blks, 0, nblks, nil, nil, nil, nil, nil)
         if pre == nil {
             return xaAirRaLivenessGeneral(mfn, order, maxIters)
@@ -2108,15 +2108,15 @@ func xaAirRaLiveness(_ mfn: Any?, _ order: Any?, _ maxIters: Any?) -> Any? {
             let sets = xaAirRaLivBmDecode(0, nblks, nth(0, res), nil, nil)
             return [sets.0, sets.1, nth(1, res), nth(2, res), nth(4, pre)]
         }
-    } else if (nv <= 120 && xaAirRaLivVregsLimOkP(vregs, 0, nv, 120) != nil) {
+    } else if (nv <= 120 && (xaAirRaLivVregsLimOkP(vregs, 0, nv, 120)) != nil) {
         return xaAirRaLivBmDispatch(2, 799, xaAirRaLivBm2Precompute, xaAirRaLivBm2WlLoop, xaAirRaLivBm2Decode)
-    } else if (nv <= 240 && xaAirRaLivVregsLimOkP(vregs, 0, nv, 240) != nil) {
+    } else if (nv <= 240 && (xaAirRaLivVregsLimOkP(vregs, 0, nv, 240)) != nil) {
         return xaAirRaLivBmDispatch(4, 443, xaAirRaLivBm4Precompute, xaAirRaLivBm4WlLoop, xaAirRaLivBm4Decode)
     } else if (nv <= 2400 &&
         ({
             let nw = (nv + 59) / 60
             return (((((2 * nw) * nblks) + nblks) + nw) <= 4000 &&
-                xaAirRaLivVregsLimOkP(vregs, 0, nv, 60 * nw) != nil)
+                (xaAirRaLivVregsLimOkP(vregs, 0, nv, 60 * nw)) != nil)
         }()) != nil) {
         return xaAirRaLivenessBmn(mfn, blks, nblks, (nv + 59) / 60, order, maxIters)
     } else {
@@ -2457,7 +2457,7 @@ func xaAirRaArenaStkEqP(_ a: Any?, _ b: Any?) -> Any? {
 func xaAirRaArenaSnapConflictP(_ s: Any?, _ stk: Any?, _ nblks: Any?, _ arenaIn: Any?) -> Any? {
     return (s >= 0 &&
         s < nblks &&
-        (!(arenaIn.index(forKey: s) != nil) || !(xaAirRaArenaStkEqP(arenaIn[s], stk) != nil)))
+        (!(arenaIn.index(forKey: s) != nil) || !((xaAirRaArenaStkEqP(arenaIn[s], stk)) != nil)))
 }
 
 /// Returns the first handler block id whose `h.catch.enter` snapshot disagrees with its recorded entry stack, or nil.
@@ -2467,7 +2467,7 @@ func xaAirRaArenaHsnapConflictBlk(_ hsnaps: Any?, _ nblks: Any?, _ arenaIn: Any?
     } else {
         let he = hsnaps.0
         let s = nth(0, he)
-        if xaAirRaArenaSnapConflictP(s, nth(1, he), nblks, arenaIn) != nil {
+        if (xaAirRaArenaSnapConflictP(s, nth(1, he), nblks, arenaIn)) != nil {
             return s
         } else {
             return xaAirRaArenaHsnapConflictBlk(hsnaps.1, nblks, arenaIn)
@@ -2485,7 +2485,7 @@ func xaAirRaArenaSuccConflictBlk(_ succs: Any?, _ stk: Any?, _ nblks: Any?, _ ar
         let s = succs.0
         if (s < 0 || s >= nblks) {
             return xaAirRaArenaSuccConflictBlk(succs.1, stk, nblks, arenaIn)
-        } else if (!(arenaIn.index(forKey: s) != nil) || !(xaAirRaArenaStkEqP(arenaIn[s], stk) != nil)) {
+        } else if (!(arenaIn.index(forKey: s) != nil) || !((xaAirRaArenaStkEqP(arenaIn[s], stk)) != nil)) {
             return s
         } else {
             return xaAirRaArenaSuccConflictBlk(succs.1, stk, nblks, arenaIn)
@@ -2886,7 +2886,7 @@ private func xaAirRaIvWalkInstFull(_ minsts: [Any], _ i: Int64, _ n: Int64, _ bl
     let fclobAcc1 = ({
         if (flagOpen != nil &&
             !(fuseP != nil) &&
-            (fdefP != nil || rcallP != nil || (pairp(clobs) && xaAirRaInListP("flags", clobs) != nil))) {
+            (fdefP != nil || rcallP != nil || (pairp(clobs) && (xaAirRaInListP("flags", clobs)) != nil))) {
             return (ipos, fclobAcc)
         } else {
             return fclobAcc
@@ -3649,7 +3649,7 @@ func xaAirRaRnglCloseIns(_ a: Any?, _ bs: Any?, _ params: Any?, _ rng: Any?, _ l
         let h = (lm == nil ? nil : xaAirRaLmGet(lm, v))
         if h != nil {
             return xaAirRaRnglCloseIns(a.1, bs, params, rng, lm, ((v, (bs, h)), lout), nloc + 1)
-        } else if (params != nil && xaAirRaMemqInt(v, params) != nil) {
+        } else if (params != nil && (xaAirRaMemqInt(v, params)) != nil) {
             return xaAirRaRnglCloseIns(a.1, bs, params, rng, lm, lout, nloc)
         } else {
             return xaAirRaRnglCloseIns(a.1, bs, params, xaAirRaRngClose(v, bs, bs, rng), lm, lout, nloc)
@@ -3713,7 +3713,7 @@ func xaAirRaRnglBoundary(_ a: Any?, _ b: Any?, _ bs: Any?, _ hi: Any?, _ params:
                 lout,
                 nloc + 1
             )
-        } else if (params != nil && xaAirRaMemqInt(v, params) != nil) {
+        } else if (params != nil && (xaAirRaMemqInt(v, params)) != nil) {
             return xaAirRaRnglBoundary(a.1, b.1, bs, hi, params, xaAirRaRngOpen(v, hi, rng), lm, lout, nloc)
         } else {
             return xaAirRaRnglBoundary(a.1, b.1, bs, hi, params, rng, lm, lout, nloc)
@@ -3723,7 +3723,7 @@ func xaAirRaRnglBoundary(_ a: Any?, _ b: Any?, _ bs: Any?, _ hi: Any?, _ params:
         let h = (lm == nil ? nil : xaAirRaLmGet(lm, v))
         if h != nil {
             return xaAirRaRnglBoundary(a.1, b, bs, hi, params, rng, lm, ((v, (bs, h)), lout), nloc + 1)
-        } else if (params != nil && xaAirRaMemqInt(v, params) != nil) {
+        } else if (params != nil && (xaAirRaMemqInt(v, params)) != nil) {
             return xaAirRaRnglBoundary(a.1, b, bs, hi, params, rng, lm, lout, nloc)
         } else {
             return xaAirRaRnglBoundary(a.1, b, bs, hi, params, xaAirRaRngClose(v, bs, bs, rng), lm, lout, nloc)
@@ -3738,7 +3738,7 @@ func xaAirRaRnglBoundary(_ a: Any?, _ b: Any?, _ bs: Any?, _ hi: Any?, _ params:
 func xaAirRaRnglLeftovers(_ ks: Any?, _ ins: Any?, _ lm: Any?, _ entryP: Any?, _ rng: Any?, _ lout: Any?) -> Any? {
     if ks == nil {
         return (rng, lout)
-    } else if xaAirRaMemqInt(ks.0, ins) != nil {
+    } else if (xaAirRaMemqInt(ks.0, ins)) != nil {
         return xaAirRaRnglLeftovers(ks.1, ins, lm, entryP, rng, lout)
     } else if entryP != nil {
         return xaAirRaRnglLeftovers(ks.1, ins, lm, entryP, rng, ((ks.0, (0, xaAirRaLmGet(lm, ks.0))), lout))
@@ -3825,7 +3825,7 @@ private func xaAirRaRngdCloseIns(_ a: Any?, _ bs: Int64, _ params: Any?, _ nv: I
         return xaAirRaRngdBlks(nxt, nv, ctx, rh, rr)
     } else {
         let v = a.0
-        if (params != nil && xaAirRaMemqInt(v, params) != nil) {
+        if (params != nil && (xaAirRaMemqInt(v, params)) != nil) {
             return xaAirRaRngdCloseIns(a.1, bs, params, nv, nxt, ctx, rh, rr)
         } else {
             let oh = rh[v]
@@ -3871,7 +3871,7 @@ private func xaAirRaRngdBoundary(_ a: Any?, _ b: Any?, _ bs: Int64, _ hi: Int64,
         return xaAirRaRngdCloseIns(a, bs, params, nv, nxt, ctx, rh, rr)
     } else if a.0 == b.0 {
         let v = a.0
-        if (params != nil && xaAirRaMemqInt(v, params) != nil && rh[v] < 0) {
+        if (params != nil && (xaAirRaMemqInt(v, params)) != nil && rh[v] < 0) {
             let rh1: [Int64] = i64VecSet(rh, v, hi) // !unique
             let ek = nv + v
             return xaAirRaRngdBoundary(
@@ -3891,7 +3891,7 @@ private func xaAirRaRngdBoundary(_ a: Any?, _ b: Any?, _ bs: Int64, _ hi: Int64,
         }
     } else if a.0 < b.0 {
         let v = a.0
-        if (params != nil && xaAirRaMemqInt(v, params) != nil) {
+        if (params != nil && (xaAirRaMemqInt(v, params)) != nil) {
             return xaAirRaRngdBoundary(a.1, b, bs, hi, params, nv, nxt, ctx, rh, rr)
         } else {
             let oh = rh[v]
@@ -4249,7 +4249,7 @@ func xaAirRaCcValidP(_ d: Any?, _ cand: Any?, _ cnt: Any?) -> Any? {
 /// Class root of qualifying copy `v`: follows copy sources while they qualify, at most `k` hops (the checker's
 /// xa-air-ra-chk-cc-follow bound); nil when the chain is longer, which leaves the copy a class of its own.
 func xaAirRaCcFollow(_ v: Any?, _ cand: Any?, _ cnt: Any?, _ k: Any?) -> Any? {
-    if !(xaAirRaCcValidP(v, cand, cnt) != nil) {
+    if !((xaAirRaCcValidP(v, cand, cnt)) != nil) {
         return v
     } else if k <= 0 {
         return nil
@@ -4263,7 +4263,7 @@ func xaAirRaCcFollow(_ v: Any?, _ cand: Any?, _ cnt: Any?, _ k: Any?) -> Any? {
 func xaAirRaCcRootsLoop(_ ds: Any?, _ cand: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
     if ds == nil {
         return acc
-    } else if xaAirRaCcValidP(ds.0, cand, cnt) != nil {
+    } else if (xaAirRaCcValidP(ds.0, cand, cnt)) != nil {
         let r = xaAirRaCcFollow(ds.0, cand, cnt, 64)
         return xaAirRaCcRootsLoop(ds.1, cand, cnt, (r == nil ? acc : ((ds.0, r), acc)))
     } else {
@@ -4369,7 +4369,7 @@ func xaAirRaCcRoots(_ cand: Any?, _ candL: Any?, _ dlist: Any?, _ n: Any?) -> An
     } else {
         return xaAirRaSortCar(
             ({
-                if (n <= 4000 && xaAirRaCcdOkP(candL, cand, n) != nil) {
+                if (n <= 4000 && (xaAirRaCcdOkP(candL, cand, n)) != nil) {
                     let cnt = xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, i64VecMake(n, -1)))
                     if pairp(candL.1.1.1.1) {
                         return xaAirRaCcdRoots(candL, xaAirRaCcdLinks(candL, cand, cnt, i64VecMake(n, -1)), nil)
@@ -4439,7 +4439,7 @@ func xaAirRaXqPackedVals(_ ipv: Any?, _ kv: Any?, _ k: Any?, _ n: Any?, _ cspV: 
         return xaAirListToVec(reverse(acc))
     } else {
         let p = ipv[k]
-        let m0 = (xaAirRaVecHasP(cspV, p) != nil ? caller : 0)
+        let m0 = ((xaAirRaVecHasP(cspV, p)) != nil ? caller : 0)
         let pm = (posMask == nil ? nil : posMask[p])
         let mk = (pm == nil ? m0 : m0 | pm)
         return xaAirRaXqPackedVals(ipv, kv, k + 1, n, cspV, posMask, caller, ((mk << 4) | kv[k], acc))
@@ -4453,7 +4453,7 @@ func xaAirRaXqPosMasks(_ ipv: Any?, _ k: Any?, _ n: Any?, _ cspV: Any?, _ posMas
         return xaAirListToVec(reverse(acc))
     } else {
         let p = ipv[k]
-        let m0 = (xaAirRaVecHasP(cspV, p) != nil ? caller : 0)
+        let m0 = ((xaAirRaVecHasP(cspV, p)) != nil ? caller : 0)
         let pm = (posMask == nil ? nil : posMask[p])
         return xaAirRaXqPosMasks(ipv, k + 1, n, cspV, posMask, caller, ((pm == nil ? m0 : m0 | pm), acc))
     }
@@ -4909,7 +4909,7 @@ func xaAirRaBuildIntervalsTgtOpt(_ mfn: Any?, _ order: Any?, _ liveIn: Any?, _ l
     let rngs = ({
         if singleBlkP != nil {
             return nil
-        } else if (target != nil && nv > 0 && nv <= 4000 && xaAirRaLivVregsLimOkP(vregs, 0, nv, nv) != nil) {
+        } else if (target != nil && nv > 0 && nv <= 4000 && (xaAirRaLivVregsLimOkP(vregs, 0, nv, nv)) != nil) {
             return xaAirRaRngdBuild(reverse(order), blks, liveIn, liveOut, blkSpans, nv)
         } else {
             return xaAirRaRngBuild(reverse(order), blks, liveIn, liveOut, blkSpans)
@@ -5041,7 +5041,7 @@ func xaAirRaRangesLenHot(_ rs: Any?, _ fromS: Int64, _ hotEnd: Int64) -> Int64 {
 func xaAirRaLxConflicts(_ occ: Any?, _ rs: Any?, _ s: Int64, _ acc: Any?) -> Any? {
     if occ == nil {
         return acc
-    } else if (occ.0.0 >= s && xaAirRaRangesMeetP(occ.0.1.0, rs) != nil) {
+    } else if (occ.0.0 >= s && (xaAirRaRangesMeetP(occ.0.1.0, rs)) != nil) {
         return xaAirRaLxConflicts(occ.1, rs, s, (occ.0, acc))
     } else {
         return xaAirRaLxConflicts(occ.1, rs, s, acc)
@@ -5052,7 +5052,7 @@ func xaAirRaLxConflicts(_ occ: Any?, _ rs: Any?, _ s: Int64, _ acc: Any?) -> Any
 private func xaAirRaEvictManyLoop(_ occ: Any?, _ rs: Any?, _ s: Int64, _ hotEnd: Int64, _ weightM: Any?, _ wsum: Int64, _ lsum: Int64, _ mend: Int64) -> Any? {
     if occ == nil {
         return [wsum, lsum, mend]
-    } else if (occ.0.0 >= s && xaAirRaRangesMeetP(occ.0.1.0, rs) != nil) {
+    } else if (occ.0.0 >= s && (xaAirRaRangesMeetP(occ.0.1.0, rs)) != nil) {
         let ent = occ.0
         let other = ent.1.1
         let w = xaAirRaIvWeight(other[0], weightM)

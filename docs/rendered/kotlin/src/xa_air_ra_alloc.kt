@@ -28,11 +28,11 @@ fun xaAirRaParcopySimdLocP(loc: Any?): Any? {
                 (loc.first == "raw-slot" && pairp(loc.second.second) && nth(2L, loc) == "simd"))
         }
         stringp(loc) -> {
-            return (xaAirRaParcopyStartsWithP(loc, "ymm") != null ||
-                xaAirRaParcopyStartsWithP(loc, "zmm") != null ||
+            return ((xaAirRaParcopyStartsWithP(loc, "ymm")) != null ||
+                (xaAirRaParcopyStartsWithP(loc, "zmm")) != null ||
                 (loc.size >= 2L &&
                     (charCodeAt(loc, 0L) == 113L || charCodeAt(loc, 0L) == 118L) &&
-                    xaAirRaParcopyDigitP(charCodeAt(loc, 1L)) != null))
+                    (xaAirRaParcopyDigitP(charCodeAt(loc, 1L))) != null))
         }
         else -> {
             return null
@@ -68,7 +68,7 @@ fun xaAirRaParcopyValidateL(copies: Any?, tmpReg: Any?, seen: Any?): Any? {
             (d == tmpReg || s == tmpReg) -> {
                 return listOf("err", "parcopy tmp-reg conflict: " + formatSexp(tmpReg))
             }
-            xaAirRaInListP(d, seen) != null -> {
+            (xaAirRaInListP(d, seen)) != null -> {
                 return listOf("err", "parcopy duplicate destination: " + formatSexp(d))
             }
             else -> {
@@ -141,7 +141,7 @@ fun xaAirRaParcopyFpSimdP(loc: Any?): Any? {
                         return xaAirRaParcopyStartsWithP(loc, "zmm")
                     }
                     (c0 == 113L || c0 == 118L || c0 == 100L) -> {
-                        return (n >= 2L && xaAirRaParcopyDigitP(charCodeAt(loc, 1L)) != null)
+                        return (n >= 2L && (xaAirRaParcopyDigitP(charCodeAt(loc, 1L))) != null)
                     }
                     else -> {
                         return null
@@ -178,8 +178,9 @@ fun xaAirRaParcopyHasYmmP(copies: Any?): Any? {
         copies == null -> {
             return null
         }
-        ((stringp(copies.first.first) && xaAirRaParcopyStartsWithP(copies.first.first, "ymm") != null) ||
-            (stringp(copies.first.second) && xaAirRaParcopyStartsWithP(copies.first.second, "ymm") != null)) -> {
+        ((stringp(copies.first.first) && (xaAirRaParcopyStartsWithP(copies.first.first, "ymm")) != null) ||
+            (stringp(copies.first.second) &&
+                (xaAirRaParcopyStartsWithP(copies.first.second, "ymm")) != null)) -> {
             return true
         }
         else -> {
@@ -297,7 +298,7 @@ fun xaAirRaParcopyFindReadyL(rem: Any?, all: Any?, prevRev: Any?): Any? {
         return null
     } else {
         val p = rem.first
-        if (xaAirRaParcopyReadP(all, p.first) != null) {
+        if ((xaAirRaParcopyReadP(all, p.first)) != null) {
             return xaAirRaParcopyFindReadyL(rem.second, all, Pair(p, prevRev))
         } else {
             return Pair(p, xaRevPrepend(prevRev, rem.second))
@@ -430,7 +431,7 @@ fun xaAirRaParcopyLoop(rem: Any?, cycleTmp: Any?, memTmp: Any?, slotCycleTmp: An
             return listOf("err", "parcopy iteration cap exceeded")
         }
         else -> {
-            val ready = if (xaAirRaLenLeP(rem, 8L) != null) xaAirRaParcopyFindReadyL(rem, rem, null) else xaAirRaParcopyFindReady(rem, xaAirRaParcopySrcCounts(rem, emptyMap()), null)
+            val ready = if ((xaAirRaLenLeP(rem, 8L)) != null) xaAirRaParcopyFindReadyL(rem, rem, null) else xaAirRaParcopyFindReady(rem, xaAirRaParcopySrcCounts(rem, emptyMap()), null)
             if (ready != null) {
                 val p = ready.first
                 val nrem = ready.second
@@ -499,14 +500,14 @@ fun xaAirRaResolveParcopy(copies: Any?, tmpReg: Any?): Any? {
 // then move through `r11` and FP cycles break through `fp-reg` (the free FP scratch `xmm15`) or `r11`, never through a
 // frame slot.
 fun xaAirRaResolveParcopyFp(copies: Any?, tmpReg: Any?, fpo: Any?): Any? {
-    val verr = if (xaAirRaLenLeP(copies, 8L) != null) xaAirRaParcopyValidateL(copies, tmpReg, null) else xaAirRaParcopyValidate(copies, tmpReg, emptyMap())
+    val verr = if ((xaAirRaLenLeP(copies, 8L)) != null) xaAirRaParcopyValidateL(copies, tmpReg, null) else xaAirRaParcopyValidate(copies, tmpReg, emptyMap())
     if (verr != null) {
         return verr
     } else {
         val filtered = xaAirRaParcopyFilterSelf(copies, null)
         val isA64 = tmpReg == "x16"
         val scalP = (pairp(fpo) && !(isA64 != null))
-        val fpr = if (scalP != null && fpo.first != null && !(xaAirRaParcopyTouchesP(filtered, fpo.first) != null)) fpo.first else null
+        val fpr = if (scalP != null && fpo.first != null && !((xaAirRaParcopyTouchesP(filtered, fpo.first)) != null)) fpo.first else null
         when {
             filtered == null -> {
                 return null
@@ -891,7 +892,7 @@ fun xaAirRaEnsureIset(xs: Any?): Any? {
         xs.second == null -> {
             return xs
         }
-        xaAirRaStrictAscLoop(xs.second, xs.first) != null -> {
+        (xaAirRaStrictAscLoop(xs.second, xs.first)) != null -> {
             return xs
         }
         else -> {
@@ -964,8 +965,8 @@ fun xaAirRaRegClobberedP(preg: Any?, s: Any?, e: Any?, clobMap: Any?): Any? {
         val expM = clobMap[2]
         when {
             (cspV != null &&
-                (xaAirRaTgtIsScratchP(tgt, preg) != null || xaAirRaTgtIsFpP(tgt, preg) != null) &&
-                xaAirRaVecAnyBetweenP(cspV, s, e) != null) -> {
+                ((xaAirRaTgtIsScratchP(tgt, preg)) != null || (xaAirRaTgtIsFpP(tgt, preg)) != null) &&
+                (xaAirRaVecAnyBetweenP(cspV, s, e)) != null) -> {
                 return true
             }
             expM.size == 0L -> {
@@ -990,10 +991,10 @@ fun xaAirRaRegClobberedAtLoop(ps: Any?, allP: Any?, cspV: Any?, ev: Any?): Any? 
         ps == null -> {
             return null
         }
-        (allP != null && xaAirRaVecHasP(cspV, ps.first) != null) -> {
+        (allP != null && (xaAirRaVecHasP(cspV, ps.first)) != null) -> {
             return true
         }
-        (ev != null && xaAirRaVecHasP(ev, ps.first) != null) -> {
+        (ev != null && (xaAirRaVecHasP(ev, ps.first)) != null) -> {
             return true
         }
         else -> {
@@ -1011,7 +1012,7 @@ fun xaAirRaRegClobberedAtP(preg: Any?, ps: Any?, clobMap: Any?): Any? {
         val cspV = clobMap[1]
         val expM = clobMap[2]
         val allP = (cspV != null &&
-            (xaAirRaTgtIsScratchP(tgt, preg) != null || xaAirRaTgtIsFpP(tgt, preg) != null))
+            ((xaAirRaTgtIsScratchP(tgt, preg)) != null || (xaAirRaTgtIsFpP(tgt, preg)) != null))
         return xaAirRaRegClobberedAtLoop(ps, allP, cspV, if (expM.size == 0L) null else expM[preg])
     }
 }
@@ -1082,7 +1083,7 @@ fun xaAirRaLxFits1P(occ: Any?, lo: Any?, hi: Any?): Any? {
                         return xaAirRaLxFits1P(occ.second, lo, hi)
                     }
                 }
-                xaAirRaRangesMeet1P(ors, lo, hi) != null -> {
+                (xaAirRaRangesMeet1P(ors, lo, hi)) != null -> {
                     return null
                 }
                 else -> {
@@ -1102,7 +1103,7 @@ fun xaAirRaLxFitsP(occ: Any?, rs: Any?, s: Any?): Any? {
         (pairp(rs) && rs.second == null) -> {
             return xaAirRaLxFits1P(occ, rs.first.first, rs.first.second)
         }
-        (occ.first.first >= s && xaAirRaRangesMeetP(occ.first.second.first, rs) != null) -> {
+        (occ.first.first >= s && (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null) -> {
             return null
         }
         else -> {
@@ -1119,7 +1120,7 @@ fun xaAirRaLxFitsClassP(occ: Any?, rs: Any?, s: Any?, cls: Any?): Any? {
         }
         (occ.first.first >= s &&
             !(xaAirRaIvClass(occ.first.second.second) == cls) &&
-            xaAirRaRangesMeetP(occ.first.second.first, rs) != null) -> {
+            (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null) -> {
             return null
         }
         else -> {
@@ -1135,7 +1136,7 @@ fun xaAirRaLxCopyFitsP(occ: Any?, iv: Any?, rs: Any?, s: Any?): Any? {
     return (r != null &&
         iv[4] == null &&
         !(xaAirRaIvXp(iv) == "csp") &&
-        xaAirRaLxFitsClassP(occ, rs, s, r) != null)
+        (xaAirRaLxFitsClassP(occ, rs, s, r)) != null)
 }
 
 // Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
@@ -1163,7 +1164,7 @@ private fun xaAirRaLxConflict(occ: Any?, rs: Any?, s: Any?, first: Any?): Any? {
         occ == null -> {
             return first
         }
-        (occ.first.first >= s && xaAirRaRangesMeetP(occ.first.second.first, rs) != null) -> {
+        (occ.first.first >= s && (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null) -> {
             if (first == null) {
                 return xaAirRaLxConflict(occ.second, rs, s, occ.first)
             } else {
@@ -1221,14 +1222,14 @@ fun xaAirRaLxFreePass(cands: Any?, active: Any?, rs: Any?, s: Any?, cm: Any?, so
     } else {
         val i = cands.first
         if ((cm and (1L shl i)) == 0L &&
-            run {
+            (run {
                 val occ = active[i.toInt()]
-                (occ == null || xaAirRaLxFitsP(occ, rs, s) != null)
-            } != null &&
+                (occ == null || (xaAirRaLxFitsP(occ, rs, s)) != null)
+            }) != null &&
             (softv == null ||
                 run {
                     val ps = softv[i.toInt()]
-                    (ps == null || !(xaAirRaSoftHitP(ps, vid, rs) != null))
+                    (ps == null || !((xaAirRaSoftHitP(ps, vid, rs)) != null))
                 })) {
             return i
         } else {
@@ -1691,7 +1692,7 @@ fun xaAirRaLxFitsAllP(occ: Any?, rs: Any?): Any? {
         occ == null -> {
             return true
         }
-        xaAirRaRangesMeetP(occ.first.second.first, rs) != null -> {
+        (xaAirRaRangesMeetP(occ.first.second.first, rs)) != null -> {
             return null
         }
         else -> {
@@ -1712,7 +1713,7 @@ fun xaAirRaLxRelocPick(cands: Any?, q: Any?, v: Any?, vrs: Any?, vcm: Any?, acti
             (vcm and (1L shl r)) == 0L &&
             (!(usedOnly != null) || !((used and (1L shl r)) == 0L)) &&
             pm[r.toInt()] < v[2] &&
-            xaAirRaLxFitsAllP(active[r.toInt()], vrs) != null) {
+            (xaAirRaLxFitsAllP(active[r.toInt()], vrs)) != null) {
             return r
         } else {
             return xaAirRaLxRelocPick(cands.second, q, v, vrs, vcm, active, pm, used, usedOnly)
@@ -1812,7 +1813,7 @@ fun xaAirRaParamPrefs(params: Any?, vregs: Any?, target: Any?, lay: Any?, gidx: 
             val reg = run {
                 when {
                     fpP != null -> {
-                        if (xaAirIntFpArgRegP(lay, fidx) != null) {
+                        if ((xaAirIntFpArgRegP(lay, fidx)) != null) {
                             nth(fidx, xaAirRaTgtFp(target))
                         } else {
                             null
@@ -1975,7 +1976,7 @@ fun xaAirRaLxXpMask(xp: Any?, cspV: Any?, posMask: Any?, caller: Any?, acc: Any?
         return acc
     } else {
         val p = xp.first
-        val a1 = if (xaAirRaVecHasP(cspV, p) != null) acc or caller else acc
+        val a1 = if ((xaAirRaVecHasP(cspV, p)) != null) acc or caller else acc
         val pm = if (posMask == null) null else posMask[p]
         return xaAirRaLxXpMask(xp.second, cspV, posMask, caller, if (pm == null) a1 else a1 or pm)
     }
@@ -1991,7 +1992,7 @@ fun xaAirRaLxSpanMask(iv: Any?, clobMap: Any?, names: Any?, i: Any?, acc: Any?):
             clobMap,
             names,
             i + 1L,
-            if (xaAirRaRegClobberedP(names[i.toInt()], iv[2], iv[3], clobMap) != null) acc or (1L shl i) else acc
+            if ((xaAirRaRegClobberedP(names[i.toInt()], iv[2], iv[3], clobMap)) != null) acc or (1L shl i) else acc
         )
     }
 }
@@ -2347,7 +2348,7 @@ private fun xaAirRaLxStepLiveU(iv: Any?, s: Long, cands: Any?, cmask: Any?, rest
                 pm
             )
         }
-        xaAirRaLxFitsP(active[fi.toInt()], rs, s) != null -> {
+        (xaAirRaLxFitsP(active[fi.toInt()], rs, s)) != null -> {
             return xaAirRaLxAssignU(
                 iv,
                 rs,
@@ -2473,20 +2474,20 @@ private fun xaAirRaLxStepHintsU(iv: Any?, s: Long, rs: Any?, cm: Any?, cands: An
         val ti = if (stringp(tloc)) xaAirRaLxCandIdx(tloc, idxM, cmask) else -1L
         val tiOk = (ti >= 0L &&
             (cm and (1L shl ti)) == 0L &&
-            run {
+            (run {
                 val tocc = active[ti.toInt()]
-                (xaAirRaLxFitsP(tocc, rs, s) != null || xaAirRaLxCopyFitsP(tocc, iv, rs, s) != null)
-            } != null)
+                ((xaAirRaLxFitsP(tocc, rs, s)) != null || (xaAirRaLxCopyFitsP(tocc, iv, rs, s)) != null)
+            }) != null)
         val t2 = xaAirRaIvTied2(iv)
         val t2loc = if (t2 == null) null else locMap[t2]
         val t2i = if (stringp(t2loc)) xaAirRaLxCandIdx(t2loc, idxM, cmask) else -1L
         val t2Ok = (t2i >= 0L &&
             !(t2i == ti) &&
             (cm and (1L shl t2i)) == 0L &&
-            run {
+            (run {
                 val t2occ = active[t2i.toInt()]
-                (xaAirRaLxFitsP(t2occ, rs, s) != null || xaAirRaLxCopyFitsP(t2occ, iv, rs, s) != null)
-            } != null)
+                ((xaAirRaLxFitsP(t2occ, rs, s)) != null || (xaAirRaLxCopyFitsP(t2occ, iv, rs, s)) != null)
+            }) != null)
         when {
             (tiOk != null && t2Ok != null) -> {
                 val hasLink = (xaAirRaIvEin(iv) != null ||
@@ -2575,7 +2576,7 @@ private fun xaAirRaLxStepRestU(iv: Any?, s: Long, rs: Any?, cm: Any?, cands: Any
     } else {
         val cp = xaAirRaLxChainPartner(iv, cmask, active, rs, s, cm, locMap, idxM, cx)
         val pf = if (cp >= 0L) cp else xaAirRaLxCandIdx(iv[10], idxM, cmask)
-        if (pf >= 0L && (cm and (1L shl pf)) == 0L && xaAirRaLxFitsP(active[pf.toInt()], rs, s) != null) {
+        if (pf >= 0L && (cm and (1L shl pf)) == 0L && (xaAirRaLxFitsP(active[pf.toInt()], rs, s)) != null) {
             return xaAirRaLxAssignU(
                 iv,
                 rs,
@@ -2665,7 +2666,7 @@ private fun xaAirRaLsLoopU(sortedIvs: Any?, cx: Any?, locMap: Any?, active: Any?
         val code0 = xaAirRaLxCandCode(iv, cx[3])
         val rp = cx[12]
         val valP = (numberp(code0) && code0 == 1L && s >= 0L)
-        val hot = (valP != null && rp != null && xaAirRaRawHotP(rp, xaAirRaIvRanges(iv)) != null)
+        val hot = (valP != null && rp != null && (xaAirRaRawHotP(rp, xaAirRaIvRanges(iv))) != null)
         val code = if (hot != null) 9L else code0
         val cands = if (code == null) null else cx[6][code.toInt()]
         val pmask = cx[7]
@@ -2986,7 +2987,7 @@ fun xaAirRaLiveAcrossAeLocs(ivs: Any?, aePos: Any?, locMap: Any?, accM: Any?): A
         val vid = iv[0]
         val rk = xaAirRaRepKind(iv[1])
         val s = iv[2]
-        val liveP = (s >= 0L && s < aePos && xaAirRaRangesAcrossP(xaAirRaIvRanges(iv), aePos) != null)
+        val liveP = (s >= 0L && s < aePos && (xaAirRaRangesAcrossP(xaAirRaIvRanges(iv), aePos)) != null)
         if (liveP != null && rk == "val") {
             val loc = locMap[vid]
             if (loc != null) {
@@ -3010,12 +3011,12 @@ fun xaAirRaScrubLocsForAe(ivs: Any?, closingRid: Any?, resVids: Any?, liveLocs: 
         val rk = xaAirRaRepKind(iv[1])
         val abRid = iv[8]
         val matchesRegion = (abRid != null && (closingRid == null || abRid == closingRid))
-        if (matchesRegion != null && rk == "val" && !(xaAirRaInListP(vid, resVids) != null)) {
+        if (matchesRegion != null && rk == "val" && !((xaAirRaInListP(vid, resVids)) != null)) {
             val loc = locMap[vid]
             if (loc == null) {
                 return xaAirRaScrubLocsForAe(ivs.second, closingRid, resVids, liveLocs, locMap, target, seen, acc)
             } else {
-                val scrubbable = (xaAirRaGcSlotP(loc) != null || (stringp(loc) && xaAirRaTgtIsRootP(target, loc) != null))
+                val scrubbable = (xaAirRaGcSlotP(loc) != null || (stringp(loc) && (xaAirRaTgtIsRootP(target, loc)) != null))
                 if (scrubbable != null && !liveLocs.containsKey(loc) && !seen.containsKey(loc)) {
                     return xaAirRaScrubLocsForAe(
                         ivs.second,
@@ -3481,7 +3482,7 @@ fun xaAirRaAeSpanCands(ivs: Any?, aePos: Any?, locMap: Any?, cands: Any?, locs: 
             s < aePos &&
             xaAirRaRepKind(iv[1]) == "val" &&
             loc != null &&
-            xaAirRaRangesAcrossP(xaAirRaIvRanges(iv), aePos) != null) {
+            (xaAirRaRangesAcrossP(xaAirRaIvRanges(iv), aePos)) != null) {
             return xaAirRaAeSpanCands(ivs.second, aePos, locMap, (cands + (vid to true)), (locs + (vid to loc)))
         } else {
             return xaAirRaAeSpanCands(ivs.second, aePos, locMap, cands, locs)
@@ -3757,7 +3758,7 @@ fun xaAirRaSaveGroup(ivs: Any?, csps: Any?, cspM: Any?, cspV: Any?, locMap: Any?
         val vid = iv[0]
         val loc = if (xp == null) null else locMap[vid]
         if (stringp(loc) &&
-            (xaAirRaTgtIsScratchP(target, loc) != null || xaAirRaTgtIsFpP(target, loc) != null)) {
+            ((xaAirRaTgtIsScratchP(target, loc)) != null || (xaAirRaTgtIsFpP(target, loc)) != null)) {
             val listP = (!(xp == "span") && !(xp == "csp"))
             val cm = if (listP != null && cspM == null) xaAirRaWlSetLoop(csps, emptyMap()) else cspM
             return xaAirRaSaveGroup(
@@ -4015,7 +4016,7 @@ fun xaAirRaFinalizeFrameAndResLive(mode: Any?, mfn: Any?, target: Any?, order: A
                 null
             }
             mode == "fast" -> {
-                val cstkIn = if (xaAirRaAeAnyAbnP(aeList, blks, order, blkSpans) != null) nth(3L, xaAirRaArenaCfgProbe(blks)) else emptyMap()
+                val cstkIn = if ((xaAirRaAeAnyAbnP(aeList, blks, order, blkSpans)) != null) nth(3L, xaAirRaArenaCfgProbe(blks)) else emptyMap()
                 xaAirRaBuildScrubPlanFastCs(
                     aeList,
                     blks,
@@ -4030,7 +4031,7 @@ fun xaAirRaFinalizeFrameAndResLive(mode: Any?, mfn: Any?, target: Any?, order: A
                     null
                 )
             }
-            (liveIn != null && xaAirRaAeAnyAbnP(aeList, blks, order, blkSpans) != null) -> {
+            (liveIn != null && (xaAirRaAeAnyAbnP(aeList, blks, order, blkSpans)) != null) -> {
                 xaAirRaBuildScrubPlanAbn(
                     aeList,
                     blks,
@@ -4051,7 +4052,7 @@ fun xaAirRaFinalizeFrameAndResLive(mode: Any?, mfn: Any?, target: Any?, order: A
         }
     }
     val parcopies = run {
-        if (skipParcopyP != null || !(xaAirRaHasAnyEcsP(order, blks) != null)) {
+        if (skipParcopyP != null || !((xaAirRaHasAnyEcsP(order, blks)) != null)) {
             null
         } else {
             val resv = xaAirRaTgtReserved(target)
@@ -4181,7 +4182,7 @@ fun xaAirRaBlksMayStageP(blks: Any?, i: Any?, n: Any?): Any? {
         return null
     } else {
         val minsts = blks[i.toInt()][4]
-        if (xaAirRaInstsMayStageP(minsts, 0L, minsts.size) != null) {
+        if ((xaAirRaInstsMayStageP(minsts, 0L, minsts.size)) != null) {
             return true
         } else {
             return xaAirRaBlksMayStageP(blks, i + 1L, n)
@@ -4201,7 +4202,7 @@ fun xaAirRaMinstsNoLiveInP(minsts: Any?, i: Any?, n: Any?, defs: Any?): Any? {
         return true
     } else {
         val mi = minsts[i.toInt()]
-        if (xaAirRaOpndsDefinedP(mi[1], defs) != null) {
+        if ((xaAirRaOpndsDefinedP(mi[1], defs)) != null) {
             return xaAirRaMinstsNoLiveInP(minsts, i + 1L, n, xaAirRaOpndsAddDefs(mi[2], defs))
         } else {
             return null
@@ -4241,10 +4242,10 @@ fun xaAirRaSinkableExitP(blk: Any?, bid: Any?, coldV: Any?): Any? {
         blk[3] == null &&
         !(blk[7] != null) &&
         coldV[bid.toInt()] != null &&
-        run {
+        (run {
             val minsts = blk[4]
             xaAirRaMinstsNoLiveInP(minsts, 0L, minsts.size, emptyMap())
-        } != null)
+        }) != null)
 }
 
 // Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
@@ -4257,7 +4258,7 @@ fun xaAirRaSinkExitsLoop(ord: Any?, blks: Any?, coldV: Any?, keep: Any?, sink: A
         }
     } else {
         val bid = ord.first
-        if (xaAirRaSinkableExitP(blks[bid.toInt()], bid, coldV) != null) {
+        if ((xaAirRaSinkableExitP(blks[bid.toInt()], bid, coldV)) != null) {
             return xaAirRaSinkExitsLoop(ord.second, blks, coldV, keep, Pair(bid, sink))
         } else {
             return xaAirRaSinkExitsLoop(ord.second, blks, coldV, Pair(bid, keep), sink)
@@ -4311,7 +4312,7 @@ fun xaAirRaUniquePredsSuccs(succs: Any?, p: Any?, n: Any?, want: Any?, m: Any?):
         return m
     } else {
         val s = succs.first
-        if (!(s >= 0L && s < n && xaAirRaBsetHas(want, s) != null)) {
+        if (!(s >= 0L && s < n && (xaAirRaBsetHas(want, s)) != null)) {
             return xaAirRaUniquePredsSuccs(succs.second, p, n, want, m)
         } else {
             val cur = m[s]
@@ -4385,8 +4386,8 @@ fun xaAirRaHoistableTrapP(blk: Any?, bid: Any?, preds: Any?, coldV: Any?): Any? 
         coldV[bid.toInt()] != null &&
         numberp(p) &&
         p >= 0L &&
-        !(xaAirRaMinstsFlagP(minsts, 0L, nm, 243L) != null) &&
-        !(xaAirRaMinstsNoLiveInP(minsts, 0L, nm, emptyMap()) != null))
+        !((xaAirRaMinstsFlagP(minsts, 0L, nm, 243L)) != null) &&
+        !((xaAirRaMinstsNoLiveInP(minsts, 0L, nm, emptyMap())) != null))
 }
 
 // True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
@@ -4412,8 +4413,8 @@ fun xaAirRaTrapHoistMap(ord: Any?, blks: Any?, want: Any?, preds: Any?, coldV: A
         return listOf(k, hs, ps, pm)
     } else {
         val bid = ord.first
-        if (xaAirRaBsetHas(want, bid) != null &&
-            xaAirRaHoistableTrapP(blks[bid.toInt()], bid, preds, coldV) != null) {
+        if ((xaAirRaBsetHas(want, bid)) != null &&
+            (xaAirRaHoistableTrapP(blks[bid.toInt()], bid, preds, coldV)) != null) {
             val p = preds[bid]
             return xaAirRaTrapHoistMap(
                 ord.second,
@@ -4422,7 +4423,7 @@ fun xaAirRaTrapHoistMap(ord: Any?, blks: Any?, want: Any?, preds: Any?, coldV: A
                 preds,
                 coldV,
                 xaAirRaBsetAdd(hs, bid),
-                if (xaAirRaBsetHas(ps, p) != null) ps else xaAirRaBsetAdd(ps, p),
+                if ((xaAirRaBsetHas(ps, p)) != null) ps else xaAirRaBsetAdd(ps, p),
                 (pm + (p to Pair(bid, pm[p]))),
                 k + 1L
             )
@@ -4439,10 +4440,10 @@ fun xaAirRaHoistTrapsLoop(ord: Any?, hs: Any?, ps: Any?, pm: Any?, acc: Any?): A
         return reverse(acc)
     } else {
         val bid = ord.first
-        if (xaAirRaBsetHas(hs, bid) != null) {
+        if ((xaAirRaBsetHas(hs, bid)) != null) {
             return xaAirRaHoistTrapsLoop(ord.second, hs, ps, pm, acc)
         } else {
-            val hl = if (xaAirRaBsetHas(ps, bid) != null) pm[bid] else null
+            val hl = if ((xaAirRaBsetHas(ps, bid)) != null) pm[bid] else null
             return xaAirRaHoistTrapsLoop(
                 ord.second,
                 hs,
@@ -4609,9 +4610,9 @@ fun xaAirRaRematScanInsts(insts: Any?, i: Long, n: Long, tname: Any?, defs: Any?
                 (nth(1L, dsts.first)).toString() == "val" &&
                 pairp(args) &&
                 args.second == null &&
-                xaAirRaRematImmP(args.first, tname) != null) ||
-            xaAirRaRematF64P(op, dsts, args, tname) != null ||
-            xaAirRaRematI64P(op, dsts, args, tname) != null)
+                (xaAirRaRematImmP(args.first, tname)) != null) ||
+            (xaAirRaRematF64P(op, dsts, args, tname)) != null ||
+            (xaAirRaRematI64P(op, dsts, args, tname)) != null)
         val dn = if (cand != null) nth(0L, dsts.first) else null
         return xaAirRaRematScanInsts(
             insts,
@@ -4924,7 +4925,7 @@ fun xaAirRaRematBlks(blocks: Any?, b: Long, nb: Long, split: Any?, defs: Any?, v
 fun xaAirRaRematFn(airFn: Any?, mfn: Any?, raRes: Any?, target: Any?): Any? {
     val vregs = mfn[2]
     val locMap = xaAirRaResLocMap(raRes)
-    if (!(xaAirRaRematAnyValSlotP(vregs, 0L, vregs.size, locMap) != null)) {
+    if (!((xaAirRaRematAnyValSlotP(vregs, 0L, vregs.size, locMap)) != null)) {
         return null
     } else {
         val blocks = xaAirFnBlocks(airFn)
@@ -4938,11 +4939,11 @@ fun xaAirRaRematFn(airFn: Any?, mfn: Any?, raRes: Any?, target: Any?): Any? {
             (nv <= (xaAirRaRematVregsPerSlot() * ns) ||
                 (nv <= 520L &&
                     nv <= (256L * ns) &&
-                    run {
+                    (run {
                         val bi0 = xaAirFnBlkidx(airFn)
                         val bmap = if (mapp(bi0) && bi0.size == nb) bi0 else xaAirRaBridgeBlkMapLoop(blocks, 0L, nb, emptyMap())
                         xaAirOptLicmHasRetreatP(blocks, 0L, nb, bmap)
-                    } != null)))
+                    }) != null)))
         if (!(capOk != null)) {
             return null
         } else {
@@ -4967,11 +4968,11 @@ fun xaAirRaRematAnyValSlotP(vregs: Any?, i: Long, n: Long, locMap: Any?): Any? {
         i >= n -> {
             return null
         }
-        run {
+        (run {
             val rep = vregs[i.toInt()][2]
             ((rep == "val" || rep == "f64" || rep == "i64") &&
                 xaAirRaAnySlotP(locMap[vregs[i.toInt()][0]]) != null)
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -5044,8 +5045,8 @@ private fun xaAirRaRematPreScan(blocks: List<Any?>, b: Long, nb: Long, i: Long, 
                     } &&
                     pairp(args) &&
                     args.second == null &&
-                    xaAirRaRematImmP(args.first, tname) != null) ||
-                xaAirRaRematF64P(op, dsts, args, tname) != null)
+                    (xaAirRaRematImmP(args.first, tname)) != null) ||
+                (xaAirRaRematF64P(op, dsts, args, tname)) != null)
             val dn = if (cand != null) nth(0L, dsts.first) else null
             val dup = (cand != null && defs.containsKey(dn))
             val sp = xaAirRaRematSpOpP(op)
@@ -5272,7 +5273,7 @@ fun xaAirRaRematPresplit(airFn0: Any?, target: Any?): Any? {
             )
         }
     }
-    if (sc == null || !(nth(4L, sc) != null) || (nth(0L, sc)).size == 0L) {
+    if (sc == null || !((nth(4L, sc)) != null) || (nth(0L, sc)).size == 0L) {
         return airFn
     } else {
         val split = xaAirRaRematPresplitKeepBlks(

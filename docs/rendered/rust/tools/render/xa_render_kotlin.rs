@@ -759,8 +759,8 @@ pub fn xar_kt_wrap_recv(s: String) -> String {
         "null"
     } else {
         let c0 = al_at(s, 0);
-        let c1 = al_at(s, al_wrap((n - 1)));
-        if ((c0 == 45) || (al_truthy(&(xar_str_contains_p(s, " "))) && (!((c0 == 40) && (c1 == 41))))) {
+        if ((c0 == 45) ||
+            (al_truthy(&(xar_str_contains_p(s, " "))) && (!(al_truthy(&(xar_balanced_wrap_p(s, 40, 41))))))) {
             concat("(", s, ")")
         } else {
             s
@@ -830,9 +830,9 @@ pub fn xar_kt_bool_expr_p(expr: Val, env: Val, stbl: Val) -> bool {
                 None
             }
         } else if ((xar_proper_list_len(args) == 1) &&
-            (!(xar_kt_prescan_lookup("__kt_preds", hn, env, stbl)).is_none())) {
+            (!((xar_kt_prescan_lookup("__kt_preds", hn, env, stbl)).is_none()))) {
             true
-        } else if (!(xar_kt_prescan_lookup("__kt_bfns", hn, env, stbl)).is_none()) {
+        } else if (!((xar_kt_prescan_lookup("__kt_bfns", hn, env, stbl)).is_none())) {
             true
         } else {
             None
@@ -955,9 +955,9 @@ pub fn xar_kt_str_expr_p(expr: Val, env: Val, stbl: Val) -> bool {
                 None
             }
         } else if ((xar_proper_list_len(args) == 1) &&
-            (!(xar_kt_prescan_lookup("__kt_saccs", hn, env, stbl)).is_none())) {
+            (!((xar_kt_prescan_lookup("__kt_saccs", hn, env, stbl)).is_none()))) {
             true
-        } else if (!(xar_kt_prescan_lookup("__kt_sfns", hn, env, stbl)).is_none()) {
+        } else if (!((xar_kt_prescan_lookup("__kt_sfns", hn, env, stbl)).is_none())) {
             true
         } else {
             None
@@ -998,7 +998,7 @@ pub fn xar_kt_render_cond(expr: Val, env: Val, stbl: Val) -> String {
         if al_truthy(&(xar_kt_bool_expr_p(expr, env, stbl))) {
             s
         } else {
-            concat(s, " != null")
+            concat(xar_kt_wrap_recv(s), " != null")
         }
     }
 }

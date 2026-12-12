@@ -691,7 +691,7 @@ fun xaSbAstForm(hd: Any?, hn: Any?, args: Any?, depth: Any?, rem: Any?, nodes: A
             } else {
                 val nn = xaSbCheckLamParams(args.first, depth, nodes)
                 val lh = xaParseLambdaHdr(args)
-                val rn = if (nth(2L, lh) != null) xaSbCheckDeclLoop(listOf(Pair(nth(3L, lh), depth + 1L)), nn) else nn
+                val rn = if ((nth(2L, lh)) != null) xaSbCheckDeclLoop(listOf(Pair(nth(3L, lh), depth + 1L)), nn) else nn
                 val pr = xaSbPushListChecked(nth(4L, lh), depth + 1L, rem, rn)
                 return xaSbAstLoop(pr.first, pr.second, ormult)
             }
@@ -1051,7 +1051,7 @@ fun xaPureSyntaxLoop(stk: Any?): Any? {
                         } else {
                             val _idok = xaPureIdChk(xaRefLamStripPreds(args.first))
                             val lh = xaParseLambdaHdr(args)
-                            val _retok = if (nth(2L, lh) != null && xaLamRetHasUniqP(nth(3L, lh)) != null) error("Type error: uniqueness annotation ! is not supported in lambda return type") else true
+                            val _retok = if ((nth(2L, lh)) != null && (xaLamRetHasUniqP(nth(3L, lh))) != null) error("Type error: uniqueness annotation ! is not supported in lambda return type") else true
                             val nbnd = xaSymSetAddList(nth(1L, lh), bnd)
                             return xaPureSyntaxLoop(xaPurePushItems(nth(4L, lh), nbnd, null, rem))
                         }
@@ -1119,7 +1119,7 @@ fun xaPureIdChkLoop(ps: Any?): Any? {
                     (p.first == null) == null &&
                     pairp(p.second) &&
                     p.second.second == null) -> {
-                    if (xaTypeIsUniqueP(nth(1L, p)) != null) {
+                    if ((xaTypeIsUniqueP(nth(1L, p))) != null) {
                         error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
                     } else {
                         val _b = xaBorChkLambdaParam(nth(1L, p))
@@ -1147,7 +1147,7 @@ fun xaChkBinderUniqLoop(ps: Any?): Any? {
         pairp(ps) == null -> {
             return true
         }
-        (pairp(ps.first) && pairp(ps.first.second) && xaTypeIsUniqueP(nth(1L, ps.first)) != null) -> {
+        (pairp(ps.first) && pairp(ps.first.second) && (xaTypeIsUniqueP(nth(1L, ps.first))) != null) -> {
             error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
         }
         (pairp(ps.first) && pairp(ps.first.second)) -> {
@@ -1184,10 +1184,10 @@ fun xaChkLamHdrTypes(lh: Any?): Any? {
     val _uq = xaChkBinderUniqLoop(ps)
     val _nv = xaChkBinderNotValuesLoop(ps)
     when {
-        (nth(2L, lh) != null && xaLamRetHasUniqP(nth(3L, lh)) != null) -> {
+        ((nth(2L, lh)) != null && (xaLamRetHasUniqP(nth(3L, lh))) != null) -> {
             error("Type error: uniqueness annotation ! is not supported in lambda/bind")
         }
-        nth(2L, lh) != null -> {
+        (nth(2L, lh)) != null -> {
             return xaBorChkNotHere(nth(3L, lh))
         }
         else -> {
@@ -1322,30 +1322,30 @@ private fun xaFevThreadLoop(cur: Any?, steps: Any?): Any? {
 // True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 private fun xaFevBiArityOkP(hn: Any?, argc: Any?): Any? {
     when {
-        xaStrIn(hn, "list", "append", "cat", "string-append") != null -> {
+        (xaStrIn(hn, "list", "append", "cat", "string-append")) != null -> {
             return true
         }
-        xaStrIn(
+        (xaStrIn(
             hn, "car", "cdr", "caar", "cadr", "cdar", "cddr", "reverse", "null", "not",
             "pairp", "symbolp", "stringp", "numberp", "f64p", "vecp", "str",
             "symbol-to-string", "sym", "string-to-symbol", "string-downcase", "len",
             "length", "string-length", "bytes-concat", "bytes-byte", "bytes-u32",
             "format-sexp", "error", "__xam_spl", "xa-std-proper-list-p"
-        ) != null -> {
+        )) != null -> {
             return argc == 1L
         }
-        xaStrIn(
+        (xaStrIn(
             hn, "cons", "nth", "eq", "equal", "member", "assoc", "char-code-at", "at",
             "byte", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx=", "fx<", "fx>", "fx<=",
             "fx>=", "-", "/", "mod", "=", "<", ">", "<=", ">=", "__xam_mg", "__xam_len",
             "__xam_drop"
-        ) != null -> {
+        )) != null -> {
             return argc == 2L
         }
         (hn == "+" || hn == "*") -> {
             return argc >= 2L
         }
-        xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at") != null -> {
+        (xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at")) != null -> {
             return argc == 3L
         }
         else -> {
@@ -1367,7 +1367,7 @@ private fun xaFevLetBndsOkP(bs: Any?, isStar: Any?, seen: Any?): Any? {
             bs.first.first != null &&
             !(bs.first.first == true)) -> {
             val bn = stringDowncase(bs.first.first.toString())
-            if ((xaChkBadBindP(bn, null) != null && !(bn == "__xa_qs")) ||
+            if (((xaChkBadBindP(bn, null)) != null && !(bn == "__xa_qs")) ||
                 (!(isStar != null) && seen.containsKey(bn))) {
                 return null
             } else {
@@ -1388,7 +1388,7 @@ private fun xaFevLamParamsOk(ps: Any?, seen: Any?, acc: Any?): Any? {
         }
         (pairp(ps) && symbolp(ps.first) && ps.first != null && !(ps.first == true)) -> {
             val bn = stringDowncase(ps.first.toString())
-            if (bn == "&rest" || xaChkBadBindP(bn, null) != null || seen.containsKey(bn)) {
+            if (bn == "&rest" || (xaChkBadBindP(bn, null)) != null || seen.containsKey(bn)) {
                 return null
             } else {
                 return xaFevLamParamsOk(ps.second, (seen + (bn to true)), Pair(sym(bn), acc))
@@ -1520,7 +1520,7 @@ private fun xaFevPrepEv(e: Any?, lex: Any?, harity: Any?, kstk: Any?): Any? {
                     }
                 }
                 hn == "quasiquote" -> {
-                    if (pairp(args) && args.second == null && xaFevQqOkP(listOf(Pair(args.first, 0L))) != null) {
+                    if (pairp(args) && args.second == null && (xaFevQqOkP(listOf(Pair(args.first, 0L)))) != null) {
                         return xaFevPrepEv(xaQqExpandArgs(args), lex, harity, kstk)
                     } else {
                         return null
@@ -1551,7 +1551,7 @@ private fun xaFevPrepEv(e: Any?, lex: Any?, harity: Any?, kstk: Any?): Any? {
                 }
                 (hn == "let" || hn == "let*") -> {
                     val isSt = hn == "let*"
-                    if (pairp(args) && pairp(args.second) && xaFevLetBndsOkP(args.first, isSt, emptyMap()) != null) {
+                    if (pairp(args) && pairp(args.second) && (xaFevLetBndsOkP(args.first, isSt, emptyMap())) != null) {
                         return xaFevPrepBnds(args.first, null, args.second, hd, lex, lex, isSt, harity, kstk)
                     } else {
                         return null
@@ -1594,7 +1594,7 @@ private fun xaFevPrepEv(e: Any?, lex: Any?, harity: Any?, kstk: Any?): Any? {
                         return null
                     }
                 }
-                xaFevBiArityOkP(hn, xaFevPlen(args, 0L)) != null -> {
+                (xaFevBiArityOkP(hn, xaFevPlen(args, 0L))) != null -> {
                     return xaFevPrepList(args, lex, harity, Pair(listOf(1L, hd), kstk))
                 }
                 else -> {
@@ -1798,7 +1798,7 @@ private fun xaFevParseHparams(ps: Any?, nacc: Any?, tacc: Any?): Any? {
             when {
                 (symbolp(p) && p != null && !(p == true) && !(stringDowncase(p.toString()) == "&rest")) -> {
                     val bn = stringDowncase(p.toString())
-                    if (xaChkBadBindP(bn, null) != null) {
+                    if ((xaChkBadBindP(bn, null)) != null) {
                         return null
                     } else {
                         return xaFevParseHparams(ps.second, Pair(bn, nacc), Pair(null, tacc))
@@ -1811,7 +1811,7 @@ private fun xaFevParseHparams(ps: Any?, nacc: Any?, tacc: Any?): Any? {
                     !(p.first == true)) -> {
                     val bn = stringDowncase(p.first.toString())
                     val ty = xaFevScalarTy(nth(1L, p))
-                    if (ty == null || xaChkBadBindP(bn, null) != null) {
+                    if (ty == null || (xaChkBadBindP(bn, null)) != null) {
                         return null
                     } else {
                         return xaFevParseHparams(ps.second, Pair(bn, nacc), Pair(ty, tacc))
@@ -1908,7 +1908,7 @@ private fun xaFevIndexHelpers(helpers: Any?, harity: Any?, fnMap: Any?, typedP: 
             val body = nth(4L, sig)
             if (lex0 == null ||
                 rty == null ||
-                nth(2L, sig) != null ||
+                (nth(2L, sig)) != null ||
                 xaFevHasVeclitP(body) != null ||
                 (nth(0L, cs)) != null ||
                 (nth(1L, cs)) != null ||
@@ -2018,7 +2018,7 @@ private fun xaFevTchkUargsP(atys: Any?, ptys: Any?): Any? {
         (atys.first == "lam-p" && ptys.first != null && !(ptys.first == "any")) -> {
             return null
         }
-        xaFevTyCompatP(atys.first, ptys.first) != null -> {
+        (xaFevTyCompatP(atys.first, ptys.first)) != null -> {
             return xaFevTchkUargsP(atys.second, ptys.second)
         }
         else -> {
@@ -2076,7 +2076,7 @@ private fun xaFevTchkArgsP(atys: Any?, ptys: Any?): Any? {
         (atys == null || ptys == null) -> {
             return null
         }
-        xaFevTyCompatP(atys.first, ptys.first) != null -> {
+        (xaFevTyCompatP(atys.first, ptys.first)) != null -> {
             return xaFevTchkArgsP(atys.second, ptys.second)
         }
         else -> {
@@ -2091,7 +2091,7 @@ private fun xaFevTchkAllP(atys: Any?, exp: Any?): Any? {
         atys == null -> {
             return true
         }
-        xaFevTyCompatP(atys.first, exp) != null -> {
+        (xaFevTyCompatP(atys.first, exp)) != null -> {
             return xaFevTchkAllP(atys.second, exp)
         }
         else -> {
@@ -2162,49 +2162,49 @@ private fun xaFevBiTchk(hn: Any?, atys: Any?): Any? {
         hn == "error" -> {
             return "bot"
         }
-        xaStrIn(hn, "cat", "string-append", "string-downcase") != null -> {
-            if (xaFevTchkAllP(atys, "str") != null) {
+        (xaStrIn(hn, "cat", "string-append", "string-downcase")) != null -> {
+            if ((xaFevTchkAllP(atys, "str")) != null) {
                 return "str"
             } else {
                 return null
             }
         }
-        xaStrIn(hn, "sub", "substring") != null -> {
-            if (xaFevTchkArgsP(atys, listOf("str", "i64", "i64")) != null) {
+        (xaStrIn(hn, "sub", "substring")) != null -> {
+            if ((xaFevTchkArgsP(atys, listOf("str", "i64", "i64"))) != null) {
                 return "str"
             } else {
                 return null
             }
         }
         hn == "string-find" -> {
-            if (xaFevTchkArgsP(atys, listOf("str", "str", "i64")) != null) {
+            if ((xaFevTchkArgsP(atys, listOf("str", "str", "i64"))) != null) {
                 return "i64"
             } else {
                 return null
             }
         }
         hn == "string-eq-at" -> {
-            if (xaFevTchkArgsP(atys, listOf("str", "i64", "str")) != null) {
+            if ((xaFevTchkArgsP(atys, listOf("str", "i64", "str"))) != null) {
                 return "bool"
             } else {
                 return null
             }
         }
-        xaStrIn(hn, "char-code-at", "byte") != null -> {
-            if (xaFevTchkArgsP(atys, listOf("str", "i64")) != null) {
+        (xaStrIn(hn, "char-code-at", "byte")) != null -> {
+            if ((xaFevTchkArgsP(atys, listOf("str", "i64"))) != null) {
                 return "i64"
             } else {
                 return null
             }
         }
         hn == "string-length" -> {
-            if (xaFevTchkArgsP(atys, listOf("str")) != null) {
+            if ((xaFevTchkArgsP(atys, listOf("str"))) != null) {
                 return "i64"
             } else {
                 return null
             }
         }
-        xaStrIn(hn, "len", "length") != null -> {
+        (xaStrIn(hn, "len", "length")) != null -> {
             if (xaFevFnTyP(atys.first) != null) {
                 return null
             } else {
@@ -2212,7 +2212,7 @@ private fun xaFevBiTchk(hn: Any?, atys: Any?): Any? {
             }
         }
         hn == "at" -> {
-            if (!(xaFevFnTyP(atys.first) != null) && xaFevTyCompatP(nth(1L, atys), "i64") != null) {
+            if (!(xaFevFnTyP(atys.first) != null) && (xaFevTyCompatP(nth(1L, atys), "i64")) != null) {
                 val a0 = atys.first
                 when {
                     a0 == "str" -> {
@@ -2232,62 +2232,62 @@ private fun xaFevBiTchk(hn: Any?, atys: Any?): Any? {
                 return null
             }
         }
-        xaStrIn(hn, "str", "format-sexp") != null -> {
+        (xaStrIn(hn, "str", "format-sexp")) != null -> {
             return "str"
         }
         hn == "symbol-to-string" -> {
-            if (xaFevTchkArgsP(atys, listOf("sym")) != null) {
+            if ((xaFevTchkArgsP(atys, listOf("sym"))) != null) {
                 return "str"
             } else {
                 return null
             }
         }
-        xaStrIn(hn, "bytes-byte", "bytes-u32") != null -> {
-            if (xaFevTchkArgsP(atys, listOf("i64")) != null) {
+        (xaStrIn(hn, "bytes-byte", "bytes-u32")) != null -> {
+            if ((xaFevTchkArgsP(atys, listOf("i64"))) != null) {
                 return "str"
             } else {
                 return null
             }
         }
         hn == "bytes-concat" -> {
-            if (xaFevTchkArgsP(atys, listOf("list")) != null) {
+            if ((xaFevTchkArgsP(atys, listOf("list"))) != null) {
                 return "str"
             } else {
                 return null
             }
         }
-        xaStrIn(hn, "sym", "string-to-symbol") != null -> {
+        (xaStrIn(hn, "sym", "string-to-symbol")) != null -> {
             return "sym"
         }
-        xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod") != null -> {
-            if (xaFevTchkArgsP(atys, listOf("i64", "i64")) != null) {
+        (xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod")) != null -> {
+            if ((xaFevTchkArgsP(atys, listOf("i64", "i64"))) != null) {
                 return "i64"
             } else {
                 return null
             }
         }
         (hn == "+" || hn == "*") -> {
-            if (xaFevTchkAllP(atys, "i64") != null) {
+            if ((xaFevTchkAllP(atys, "i64")) != null) {
                 return "i64"
             } else {
                 return null
             }
         }
-        xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=", "=", "<", ">", "<=", ">=") != null -> {
-            if (xaFevTchkArgsP(atys, listOf("i64", "i64")) != null) {
+        (xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=", "=", "<", ">", "<=", ">=")) != null -> {
+            if ((xaFevTchkArgsP(atys, listOf("i64", "i64"))) != null) {
                 return "bool"
             } else {
                 return null
             }
         }
-        xaStrIn(
+        (xaStrIn(
             hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "f64p", "vecp",
             "eq", "equal", "xa-std-proper-list-p"
-        ) != null -> {
+        )) != null -> {
             return "bool"
         }
         hn == "nth" -> {
-            if (xaFevTyCompatP(atys.first, "i64") != null) {
+            if ((xaFevTyCompatP(atys.first, "i64")) != null) {
                 val a1 = nth(1L, atys)
                 when {
                     (pairp(a1) && a1.first == "list-of") -> {
@@ -2304,25 +2304,25 @@ private fun xaFevBiTchk(hn: Any?, atys: Any?): Any? {
                 return null
             }
         }
-        xaStrIn(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr") != null -> {
+        (xaStrIn(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr")) != null -> {
             return xaFevBiListAcc(hn, atys.first)
         }
         hn == "__xam_mg" -> {
-            if (xaFevTchkArgsP(atys, listOf("i64", "str")) != null) {
+            if ((xaFevTchkArgsP(atys, listOf("i64", "str"))) != null) {
                 return "sym"
             } else {
                 return null
             }
         }
         hn == "__xam_len" -> {
-            if (xaFevTyCompatP(nth(1L, atys), "i64") != null) {
+            if ((xaFevTyCompatP(nth(1L, atys), "i64")) != null) {
                 return "i64"
             } else {
                 return null
             }
         }
         hn == "__xam_drop" -> {
-            if (xaFevTyCompatP(atys.first, "i64") != null) {
+            if ((xaFevTyCompatP(atys.first, "i64")) != null) {
                 return "any"
             } else {
                 return null
@@ -2571,7 +2571,7 @@ private fun xaFevTchkList(xs: Any?, tenv: Any?, fnMap: Any?, kstk: Any?): Any? {
 // Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
 private fun xaFevTchkCond(cls: Any?, accTy: Any?, hasDef: Any?, tenv: Any?, fnMap: Any?, req: Any?, kstk: Any?): Any? {
     if (cls == null) {
-        if (!(hasDef != null) && req != null && !(xaFevTyCompatP("nil", req) != null)) {
+        if (!(hasDef != null) && req != null && !((xaFevTyCompatP("nil", req)) != null)) {
             return null
         } else {
             return xaFevTchkCo(
@@ -2602,7 +2602,7 @@ private fun xaFevTchkCond(cls: Any?, accTy: Any?, hasDef: Any?, tenv: Any?, fnMa
 // Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
 private fun xaFevTchkCase(cls: Any?, accTy: Any?, hasDef: Any?, tenv: Any?, fnMap: Any?, req: Any?, kstk: Any?): Any? {
     if (cls == null) {
-        if (!(hasDef != null) && req != null && !(xaFevTyCompatP("nil", req) != null)) {
+        if (!(hasDef != null) && req != null && !((xaFevTyCompatP("nil", req)) != null)) {
             return null
         } else {
             return xaFevTchkCo(
@@ -2630,7 +2630,7 @@ private fun xaFevTchkCase(cls: Any?, accTy: Any?, hasDef: Any?, tenv: Any?, fnMa
 private fun xaFevTchkCall(hd: Any?, atys: Any?, fnMap: Any?, req: Any?, kstk: Any?): Any? {
     if (fnMap.containsKey(hd)) {
         val hf = fnMap[hd]
-        if (xaFevTchkUargsP(atys, nth(1L, hf)) != null) {
+        if ((xaFevTchkUargsP(atys, nth(1L, hf))) != null) {
             return xaFevTchkCo(
                 run {
                     val rt = nth(2L, hf)
@@ -2665,7 +2665,7 @@ private fun xaFevTchkCall(hd: Any?, atys: Any?, fnMap: Any?, req: Any?, kstk: An
 // Continuation dispatcher for `xa-fev-tchk-ev`, failing closed (`nil`) on any type mismatch against `req`.
 private fun xaFevTchkCo(ty: Any?, fnMap: Any?, req: Any?, kstk: Any?): Any? {
     when {
-        (req != null && !(xaFevTyCompatP(ty, req) != null)) -> {
+        (req != null && !((xaFevTyCompatP(ty, req)) != null)) -> {
             return null
         }
         kstk == null -> {
@@ -2746,7 +2746,7 @@ private fun xaFevTchkCo(ty: Any?, fnMap: Any?, req: Any?, kstk: Any?): Any? {
                     return xaFevTchkCo(
                         run {
                             when {
-                                nth(1L, fr) != null -> {
+                                (nth(1L, fr)) != null -> {
                                     xaFevTyJoinAll(ty, "bot")
                                 }
                                 reverse(ty).first == "bool" -> {
@@ -2857,14 +2857,14 @@ private fun xaFevExprHasLamP(stk: Any?): Any? {
 private fun xaFevEnvHasLamP(fks: Any?, fnMap: Any?, mks: Any?, macMap: Any?): Any? {
     when {
         pairp(fks) -> {
-            if (xaFevExprHasLamP(listOf(nth(3L, fnMap[fks.first]))) != null) {
+            if ((xaFevExprHasLamP(listOf(nth(3L, fnMap[fks.first])))) != null) {
                 return true
             } else {
                 return xaFevEnvHasLamP(fks.second, fnMap, mks, macMap)
             }
         }
         pairp(mks) -> {
-            if (xaFevExprHasLamP(listOf(nth(3L, macMap[mks.first]))) != null) {
+            if ((xaFevExprHasLamP(listOf(nth(3L, macMap[mks.first])))) != null) {
                 return true
             } else {
                 return xaFevEnvHasLamP(null, fnMap, mks.second, macMap)
@@ -2979,7 +2979,7 @@ fun xaFevBuildEnv(ready: Any?, helpers: Any?, forms: Any?): Any? {
                     (fnMap == null || macMap == null) -> {
                         return null
                     }
-                    ((typedP != null || xaFevEnvHasLamP(mapKeys(fnMap), fnMap, mapKeys(macMap), macMap) != null) &&
+                    ((typedP != null || (xaFevEnvHasLamP(mapKeys(fnMap), fnMap, mapKeys(macMap), macMap)) != null) &&
                         ((xaFevTchkHelpers(mapKeys(fnMap), fnMap)) == null ||
                             (xaFevTchkMacros(mapKeys(macMap), macMap, fnMap)) == null)) -> {
                         return null
@@ -3222,7 +3222,7 @@ private fun xaFevCaseStep(v: Any?, cls: Any?, env: Any?, fnMap: Any?, fuel: Any?
             mr == null -> {
                 return null
             }
-            nth(1L, mr) != null -> {
+            (nth(1L, mr)) != null -> {
                 return xaFevEvalSeq(cl.second, env, fnMap, nth(2L, mr), mem, depth, kstk)
             }
             else -> {
@@ -3636,7 +3636,7 @@ fun xaFevCallMacro(mname: Any?, args: Any?, mid: Any?, fenv: Any?, fuel: Any?, m
             return null
         } else {
             val r = xaFevEval(nth(3L, mspec), menv, fnMap, fuel, mem, 0L, null)
-            if (r == null || xaFevHasCloP(listOf(nth(1L, r))) != null) {
+            if (r == null || (xaFevHasCloP(listOf(nth(1L, r)))) != null) {
                 return null
             } else {
                 return r

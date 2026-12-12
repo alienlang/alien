@@ -137,7 +137,7 @@ fun xaTrefIns(s: Any?, xs: Any?, acc: Any?): Any? {
         s == xs.first -> {
             return xaTrRevOnto(acc, xs)
         }
-        xaTrefStrLt(s, xs.first) != null -> {
+        (xaTrefStrLt(s, xs.first)) != null -> {
             return xaTrRevOnto(acc, Pair(s, xs))
         }
         else -> {
@@ -285,7 +285,7 @@ fun xaTrefHdrEps(xs: Any?, disp: Any?, seen: Any?, acc: Any?): Any? {
                 nm == null -> {
                     error("Trait error: invalid effect parameter " + xs.first.toString() + " in the header of trait " + disp)
                 }
-                xaSbHasP(s, seen) != null -> {
+                (xaSbHasP(s, seen)) != null -> {
                     error("Trait error: trait " + disp + " declares effect parameter " + xs.first.toString() + " twice")
                 }
                 else -> {
@@ -334,8 +334,8 @@ fun xaTrefHdrEvars(xs: Any?, acc: Any?): Any? {
 // effect parameter of the trait.
 fun xaTrefEffOkP(e: Any?, eps: Any?): Any? {
     return (xaTrefPureTokP(e) != null ||
-        xaStrInListP(e, eps) != null ||
-        (e.size > 1L && e[0] == 33L && xaCapNameValidP(sub(e, 1L, e.size)) != null))
+        (xaStrInListP(e, eps)) != null ||
+        (e.size > 1L && e[0] == 33L && (xaCapNameValidP(sub(e, 1L, e.size))) != null))
 }
 
 // Rule 2: every entry of a method effect clause is a capability, `!pure` or a declared effect parameter.
@@ -344,7 +344,7 @@ fun xaTrefChkClause(effs: Any?, eps: Any?, mdisp: Any?, tdisp: Any?): Any? {
         pairp(effs) == null -> {
             return true
         }
-        xaTrefEffOkP(effs.first, eps) != null -> {
+        (xaTrefEffOkP(effs.first, eps)) != null -> {
             return xaTrefChkClause(effs.second, eps, mdisp, tdisp)
         }
         else -> {
@@ -391,7 +391,7 @@ fun xaTrefOccLoop(stk: Any?, eps: Any?, acc: Any?): Any? {
                 return xaTrefOccLoop(
                     rem,
                     eps,
-                    if (xaStrInListP(s, eps) != null) xaAvlPut(s + (if (pol != null) "|+" else "|-"), true, acc) else acc
+                    if ((xaStrInListP(s, eps)) != null) xaAvlPut(s + (if (pol != null) "|+" else "|-"), true, acc) else acc
                 )
             }
             (pairp(ty) &&
@@ -439,7 +439,7 @@ fun xaTrefStrsP(xs: Any?): Any? {
 fun xaTrefCovHeadP(h: Any?): Any? {
     return (symbolp(h) &&
         h != null &&
-        xaStrIn(
+        (xaStrIn(
             stringDowncase(h.toString()),
             "list",
             "vec",
@@ -451,7 +451,7 @@ fun xaTrefCovHeadP(h: Any?): Any? {
             "map",
             "record",
             "future"
-        ) != null)
+        )) != null)
 }
 
 // Pushes the parts of a `(fn (A ...) R [E])` type: arguments at the flipped polarity, result and effect slot at
@@ -622,7 +622,7 @@ fun xaTrefSubst(x: Any?, sigma: Any?): Any? {
                 (symbolp(x.first) && x.first != null && stringDowncase(x.first.toString()) == "quote") -> {
                     return x
                 }
-                (xaProperListP(x) != null && xaTrefEfflistP(x) != null && xaTrefMentionsP(x, sigma) != null) -> {
+                (xaProperListP(x) != null && xaTrefEfflistP(x) != null && (xaTrefMentionsP(x, sigma)) != null) -> {
                     return xaTrefRender(xaTrefNorm(x, sigma))
                 }
                 (symbolp(x.first) && x.first != null && stringDowncase(x.first.toString()) == "lambda") -> {
@@ -664,7 +664,7 @@ fun xaTrefDropPureClause(xs: Any?, acc: Any?): Any? {
             xs.first.toString() == "->" &&
             pairp(xs.second) &&
             pairp(xs.second.second) &&
-            xaTrefPureSymP(nth(2L, xs)) != null) -> {
+            (xaTrefPureSymP(nth(2L, xs))) != null) -> {
             return xaTrRevOnto(acc, Pair(xs.first, Pair(nth(1L, xs), xs.second.second.second)))
         }
         else -> {
@@ -685,7 +685,7 @@ fun xaTrefMentionsP(x: Any?, sigma: Any?): Any? {
             return null
         }
         pairp(x) -> {
-            return (xaTrefMentionsP1(x.first, sigma) != null || xaTrefMentionsP1(x.second, sigma) != null)
+            return ((xaTrefMentionsP1(x.first, sigma)) != null || (xaTrefMentionsP1(x.second, sigma)) != null)
         }
         symbolp(x) -> {
             return (xaAvlGet(stringDowncase(x.toString()), sigma)) != null
@@ -752,7 +752,7 @@ fun xaTrefSigTail(tl: Any?, sigma: Any?): Any? {
         return tl
     } else {
         val sig = xaSplitDefunSig(tl.second)
-        val set = if (nth(2L, sig) != null) xaTrefNorm(nth(3L, sig), sigma) else null
+        val set = if ((nth(2L, sig)) != null) xaTrefNorm(nth(3L, sig), sigma) else null
         val rest = if (set == null) nth(4L, sig) else Pair(xaTrefRender(set), nth(4L, sig))
         return Pair(xaTrefSubst(tl.first, sigma), if (sig.first != null) Pair("->", Pair(xaTrefSubst(nth(1L, sig), sigma), rest)) else rest)
     }
@@ -824,7 +824,7 @@ fun xaTrefPimplSplit(xs: Any?, tdisp: Any?, tps: Any?, eps: Any?, seen: Any?): A
             val nm = xaTrefEvarName(xs.first)
             val s = stringDowncase(xs.first.toString())
             when {
-                (nm == null || xaSbHasP(s, seen) != null) -> {
+                (nm == null || (xaSbHasP(s, seen)) != null) -> {
                     error("Impl error: invalid effect parameter " + xs.first.toString() + " of impl of trait " + tdisp)
                 }
                 else -> {
@@ -851,7 +851,7 @@ fun xaTrefChkSetVars(xs: Any?, set: Any?, ieps: Any?, tdisp: Any?, tydisp: Any?,
         xs == null -> {
             return set
         }
-        (xaTrefEffOkP(xs.first, null) != null || xaStrInListP(xs.first, ieps) != null) -> {
+        ((xaTrefEffOkP(xs.first, null)) != null || (xaStrInListP(xs.first, ieps)) != null) -> {
             return xaTrefChkSetVars(xs.second, set, ieps, tdisp, tydisp, pimpl)
         }
         pimpl == null -> {
@@ -939,7 +939,7 @@ fun xaTrefFirstUndeclared(set: Any?, ieps: Any?): Any? {
         set == null -> {
             return null
         }
-        (xaTrefEffOkP(set.first, null) != null || xaStrInListP(set.first, ieps) != null) -> {
+        ((xaTrefEffOkP(set.first, null)) != null || (xaStrInListP(set.first, ieps)) != null) -> {
             return xaTrefFirstUndeclared(set.second, ieps)
         }
         else -> {
@@ -954,7 +954,7 @@ fun xaTrefDeterminedP(e: Any?, wcons: Any?): Any? {
         wcons == null -> {
             return null
         }
-        xaTrefInSetsP(e, nth(2L, wcons.first)) != null -> {
+        (xaTrefInSetsP(e, nth(2L, wcons.first))) != null -> {
             return true
         }
         else -> {
@@ -969,7 +969,7 @@ fun xaTrefInSetsP(e: Any?, sets: Any?): Any? {
         sets == null -> {
             return null
         }
-        xaStrInListP(e, sets.first) != null -> {
+        (xaStrInListP(e, sets.first)) != null -> {
             return true
         }
         else -> {
@@ -984,7 +984,7 @@ fun xaTrefChkDetermined(ieps: Any?, wcons: Any?, tdisp: Any?): Any? {
         ieps == null -> {
             return true
         }
-        xaTrefDeterminedP(ieps.first, wcons) != null -> {
+        (xaTrefDeterminedP(ieps.first, wcons)) != null -> {
             return xaTrefChkDetermined(ieps.second, wcons, tdisp)
         }
         else -> {
@@ -1115,7 +1115,7 @@ fun xaTrefInstEffs(tlow: Any?, tys: Any?, ctx: Any?, d: Any?): Any? {
         ie != null -> {
             return ie.second
         }
-        (d > xaTrDepthCap() || (ident != null && xaSbHasP("i:" + xaTrK2(tlow, ident), ctx) != null)) -> {
+        (d > xaTrDepthCap() || (ident != null && (xaSbHasP("i:" + xaTrK2(tlow, ident), ctx)) != null)) -> {
             return xaTrefPad(null, n, null)
         }
         else -> {
@@ -1194,7 +1194,7 @@ fun xaTrefUnionAt(e: Any?, sets: Any?, inst: Any?, acc: Any?): Any? {
         sets == null -> {
             return acc
         }
-        xaStrInListP(e, sets.first) != null -> {
+        (xaStrInListP(e, sets.first)) != null -> {
             return xaTrefUnionAt(
                 e,
                 sets.second,
@@ -1232,7 +1232,7 @@ fun xaTrefUndet(names: Any?, effenv: Any?, acc: Any?): Any? {
         names == null -> {
             return reverse(acc)
         }
-        xaSbHasP("!" + names.first, effenv) != null -> {
+        (xaSbHasP("!" + names.first, effenv)) != null -> {
             return xaTrefUndet(names.second, effenv, acc)
         }
         else -> {
@@ -1259,7 +1259,7 @@ fun xaTrefDetOnly(eps: Any?, econs: Any?, acc: Any?): Any? {
         eps == null -> {
             return reverse(acc)
         }
-        xaTrefDeterminedP(eps.first, econs) != null -> {
+        (xaTrefDeterminedP(eps.first, econs)) != null -> {
             return xaTrefDetOnly(eps.second, econs, Pair(eps.first, acc))
         }
         else -> {
@@ -1301,7 +1301,7 @@ fun xaTrefChkPositions(teps: Any?, vars: Any?, inst: Any?, sets: Any?, det: Any?
             val eff = if (pairp(inst)) inst.first else null
             val req = xaTrefNorm(sets.first, det)
             val `var` = if (pairp(vars)) vars.first else "inv"
-            if (xaTrefVarOkP(`var`, eff, req) != null) {
+            if ((xaTrefVarOkP(`var`, eff, req)) != null) {
                 return xaTrefChkPositions(
                     teps.second,
                     if (pairp(vars)) vars.second else null,
@@ -1367,13 +1367,13 @@ fun xaTrefSubstBody(x: Any?, sigma: Any?): Any? {
         (sigma == null || pairp(x) == null) -> {
             return x
         }
-        xaTrdynHeadP(x, "quote") != null -> {
+        (xaTrdynHeadP(x, "quote")) != null -> {
             return x
         }
-        (xaTrdynHeadP(x, "pack-dyn") != null && pairp(x.second) && xaProperListP(x) != null) -> {
+        ((xaTrdynHeadP(x, "pack-dyn")) != null && pairp(x.second) && xaProperListP(x) != null) -> {
             return Pair(x.first, Pair(xaTrefSubst(nth(1L, x), sigma), xaTrefSubstBodyElems(x.second.second, sigma, null)))
         }
-        (xaTrdynHeadP(x, "lambda") != null && pairp(x.second) && xaProperListP(x) != null) -> {
+        ((xaTrdynHeadP(x, "lambda")) != null && pairp(x.second) && xaProperListP(x) != null) -> {
             val body = nth(4L, xaParseLambdaHdr(x.second))
             val nh = xaListLen(x) - xaListLen(body)
             return xaTrefDropPureClause(
@@ -1384,16 +1384,16 @@ fun xaTrefSubstBody(x: Any?, sigma: Any?): Any? {
                 null
             )
         }
-        ((xaTrdynHeadP(x, "let") != null ||
-                xaTrdynHeadP(x, "let*") != null ||
-                xaTrdynHeadP(x, "par-let") != null) &&
+        (((xaTrdynHeadP(x, "let")) != null ||
+                (xaTrdynHeadP(x, "let*")) != null ||
+                (xaTrdynHeadP(x, "par-let")) != null) &&
             pairp(x.second) &&
-            xaProperListP(nth(1L, x)) != null) -> {
+            (xaProperListP(nth(1L, x))) != null) -> {
             return Pair(x.first, Pair(xaTrefSubstBnds(nth(1L, x), sigma, null), xaTrefSubstBodyElems(x.second.second, sigma, null)))
         }
-        ((xaTrdynHeadP(x, "bind") != null || xaTrdynHeadP(x, "mv-let") != null) &&
+        (((xaTrdynHeadP(x, "bind")) != null || (xaTrdynHeadP(x, "mv-let")) != null) &&
             pairp(x.second) &&
-            xaProperListP(nth(1L, x)) != null) -> {
+            (xaProperListP(nth(1L, x))) != null) -> {
             return Pair(x.first, Pair(xaTrefSubstParams(nth(1L, x), sigma, null), xaTrefSubstBodyElems(x.second.second, sigma, null)))
         }
         else -> {
@@ -1627,7 +1627,7 @@ fun xaTrefKeepMapped(set: Any?, ceps: Any?, sigma: Any?, acc: Any?): Any? {
         set == null -> {
             return reverse(acc)
         }
-        (xaStrInListP(set.first, ceps) != null && (xaSbHasP(set.first, sigma)) == null) -> {
+        ((xaStrInListP(set.first, ceps)) != null && (xaSbHasP(set.first, sigma)) == null) -> {
             return xaTrefKeepMapped(set.second, ceps, sigma, acc)
         }
         else -> {
@@ -1674,7 +1674,7 @@ fun xaTrefOpenSyms(stk: Any?, tps: Any?, acc: Any?): Any? {
         (symbolp(stk.first) &&
             stk.first != null &&
             xaSymBangP(stk.first) == null &&
-            xaSbHasP(stringDowncase(stk.first.toString()), tps) != null &&
+            (xaSbHasP(stringDowncase(stk.first.toString()), tps)) != null &&
             (xaStrInListP(stringDowncase(stk.first.toString()), xaTrefSymNames(acc, null))) == null) -> {
             return xaTrefOpenSyms(stk.second, tps, Pair(sym(stringDowncase(stk.first.toString())), acc))
         }
@@ -1862,7 +1862,7 @@ fun xaTrefMetaVarsP(vs: Any?, eps: Any?): Any? {
         (pairp(vs) == null || pairp(eps) == null) -> {
             return null
         }
-        xaStrIn(vs.first, "co", "contra", "inv") != null -> {
+        (xaStrIn(vs.first, "co", "contra", "inv")) != null -> {
             return xaTrefMetaVarsP(vs.second, eps.second)
         }
         else -> {
@@ -1882,9 +1882,9 @@ fun xaTrefValidTraitSlotP(m: Any?): Any? {
             xaListLen(s) == 3L &&
             xaTrefEffKwP(s.first) != null &&
             pairp(nth(1L, s)) &&
-            xaTrefMetaEpsP(nth(1L, s), null) != null &&
-            xaTrefMetaVarsP(nth(2L, s), nth(1L, s)) != null &&
-            xaTrefValidMethEffsP(nth(4L, m), nth(1L, s)) != null)
+            (xaTrefMetaEpsP(nth(1L, s), null)) != null &&
+            (xaTrefMetaVarsP(nth(2L, s), nth(1L, s))) != null &&
+            (xaTrefValidMethEffsP(nth(4L, m), nth(1L, s))) != null)
     }
 }
 
@@ -1894,7 +1894,7 @@ fun xaTrefValidMethEffsP(ms: Any?, eps: Any?): Any? {
         pairp(ms) == null -> {
             return true
         }
-        (pairp(ms.first) && xaTrefSetOkP(xaNthSafe(3L, ms.first), eps) != null) -> {
+        (pairp(ms.first) && (xaTrefSetOkP(xaNthSafe(3L, ms.first), eps)) != null) -> {
             return xaTrefValidMethEffsP(ms.second, eps)
         }
         else -> {
@@ -1914,7 +1914,7 @@ fun xaTrefSetOkP(xs: Any?, eps: Any?): Any? {
         }
         (stringp(xs.first) &&
             xs.first == stringDowncase(xs.first) &&
-            xaTrefEffOkP(xs.first, eps) != null) -> {
+            (xaTrefEffOkP(xs.first, eps)) != null) -> {
             return xaTrefSetOkP(xs.second, eps)
         }
         else -> {
@@ -1932,9 +1932,9 @@ fun xaTrefMetaEargP(e: Any?, eps: Any?): Any? {
         }
         else -> {
             return (xaProperListP(e) != null &&
-                xaTrefSetOkP(e, eps) != null &&
+                (xaTrefSetOkP(e, eps)) != null &&
                 (xaStrInListP("!pure", e)) == null &&
-                xaTrefSetEqP(e, xaTrefNorm(e, null)) != null)
+                (xaTrefSetEqP(e, xaTrefNorm(e, null))) != null)
         }
     }
 }
@@ -1948,7 +1948,7 @@ fun xaTrefMetaEargsP(es: Any?, eps: Any?): Any? {
         pairp(es) == null -> {
             return null
         }
-        xaTrefMetaEargP(es.first, eps) != null -> {
+        (xaTrefMetaEargP(es.first, eps)) != null -> {
             return xaTrefMetaEargsP(es.second, eps)
         }
         else -> {
@@ -1963,8 +1963,8 @@ fun xaTrefMetaWconP(c: Any?, eps: Any?, ivs: Any?): Any? {
         xaProperListP(c) != null &&
         xaTrmpMetaNameP(c.first) != null &&
         pairp(c.second) &&
-        xaTrefMetaTyargP(nth(1L, c), ivs) != null &&
-        xaTrefMetaWconArgsP(c.second, eps, ivs, null) != null)
+        (xaTrefMetaTyargP(nth(1L, c), ivs)) != null &&
+        (xaTrefMetaWconArgsP(c.second, eps, ivs, null)) != null)
 }
 
 // Tests whether a published constraint type argument is a slot-4 type variable name or a printed compound type
@@ -1973,7 +1973,7 @@ fun xaTrefMetaTyargP(x: Any?, ivs: Any?): Any? {
     return (stringp(x) &&
         x.size > 0L &&
         x == stringDowncase(x) &&
-        (xaStrInListP(x, ivs) != null || x[0] == 40L))
+        ((xaStrInListP(x, ivs)) != null || x[0] == 40L))
 }
 
 // Argument walk of `xa-tref-meta-wcon-p`: type arguments (slot-4 variables) then, once one effect argument is
@@ -1983,10 +1983,10 @@ fun xaTrefMetaWconArgsP(xs: Any?, eps: Any?, ivs: Any?, inEffs: Any?): Any? {
         xs == null -> {
             return true
         }
-        (inEffs == null && xaTrefMetaTyargP(xs.first, ivs) != null) -> {
+        (inEffs == null && (xaTrefMetaTyargP(xs.first, ivs)) != null) -> {
             return xaTrefMetaWconArgsP(xs.second, eps, ivs, null)
         }
-        xaTrefMetaEargP(xs.first, eps) != null -> {
+        (xaTrefMetaEargP(xs.first, eps)) != null -> {
             return xaTrefMetaWconArgsP(xs.second, eps, ivs, true)
         }
         else -> {
@@ -2001,7 +2001,7 @@ fun xaTrefMetaDetP(eps: Any?, cs: Any?): Any? {
         eps == null -> {
             return true
         }
-        xaTrefMetaNamedP(eps.first, cs) != null -> {
+        (xaTrefMetaNamedP(eps.first, cs)) != null -> {
             return xaTrefMetaDetP(eps.second, cs)
         }
         else -> {
@@ -2016,7 +2016,7 @@ fun xaTrefMetaNamedP(e: Any?, cs: Any?): Any? {
         cs == null -> {
             return null
         }
-        xaTrefMetaArgNamesP(e, cs.first.second) != null -> {
+        (xaTrefMetaArgNamesP(e, cs.first.second)) != null -> {
             return true
         }
         else -> {
@@ -2034,7 +2034,7 @@ fun xaTrefMetaArgNamesP(e: Any?, xs: Any?): Any? {
         (stringp(xs.first) && xs.first == e) -> {
             return true
         }
-        (pairp(xs.first) && xaStrInListP(e, xs.first) != null) -> {
+        (pairp(xs.first) && (xaStrInListP(e, xs.first)) != null) -> {
             return true
         }
         else -> {
@@ -2053,15 +2053,15 @@ fun xaTrefValidImplSlotP(m: Any?, ivs: Any?): Any? {
             xaProperListP(s) != null &&
             xaListLen(s) == 4L &&
             xaTrefEffKwP(s.first) != null &&
-            xaProperListP(nth(1L, s)) != null &&
-            xaTrefMetaEpsP(nth(1L, s), null) != null &&
+            (xaProperListP(nth(1L, s))) != null &&
+            (xaTrefMetaEpsP(nth(1L, s), null)) != null &&
             (xaTrefAnyInP(nth(1L, s), ivs)) == null &&
             (pairp(nth(1L, s)) || pairp(nth(2L, s))) &&
-            xaProperListP(nth(2L, s)) != null &&
-            xaTrefMetaEargsP(nth(2L, s), nth(1L, s)) != null &&
-            xaProperListP(nth(3L, s)) != null &&
-            xaTrefMetaWconsP(nth(3L, s), nth(1L, s), ivs) != null &&
-            xaTrefMetaDetP(nth(1L, s), nth(3L, s)) != null)
+            (xaProperListP(nth(2L, s))) != null &&
+            (xaTrefMetaEargsP(nth(2L, s), nth(1L, s))) != null &&
+            (xaProperListP(nth(3L, s))) != null &&
+            (xaTrefMetaWconsP(nth(3L, s), nth(1L, s), ivs)) != null &&
+            (xaTrefMetaDetP(nth(1L, s), nth(3L, s))) != null)
     }
 }
 
@@ -2074,7 +2074,7 @@ fun xaTrefMetaWconsP(cs: Any?, eps: Any?, ivs: Any?): Any? {
         pairp(cs) == null -> {
             return null
         }
-        xaTrefMetaWconP(cs.first, eps, ivs) != null -> {
+        (xaTrefMetaWconP(cs.first, eps, ivs)) != null -> {
             return xaTrefMetaWconsP(cs.second, eps, ivs)
         }
         else -> {
@@ -2089,7 +2089,7 @@ fun xaTrefAnyInP(xs: Any?, ys: Any?): Any? {
         xs == null -> {
             return null
         }
-        xaStrInListP(xs.first, ys) != null -> {
+        (xaStrInListP(xs.first, ys)) != null -> {
             return true
         }
         else -> {
@@ -2219,11 +2219,11 @@ fun xaTrefChkItemsT18(items: Any?, need: Any?, have: Any?): Any? {
         }
         else -> {
             val it = items.first
-            val m = if (xaXifItemKindP(it, "xif-meta") != null && pairp(it.second)) nth(1L, it) else null
+            val m = if ((xaXifItemKindP(it, "xif-meta")) != null && pairp(it.second)) nth(1L, it) else null
             return xaTrefChkItemsT18(
                 items.second,
                 (need != null || xaTrefMetaEffP(m) != null),
-                (have != null || (xaTrdynHeadP(m, "__xa_xif_feat") != null && m.second == listOf("t18")))
+                (have != null || ((xaTrdynHeadP(m, "__xa_xif_feat")) != null && m.second == listOf("t18")))
             )
         }
     }
@@ -2294,7 +2294,7 @@ fun xaTrefEffOkAllP(xs: Any?, eps: Any?): Any? {
         xs == null -> {
             return true
         }
-        xaTrefEffOkP(stringDowncase(xs.first.toString()), eps) != null -> {
+        (xaTrefEffOkP(stringDowncase(xs.first.toString()), eps)) != null -> {
             return xaTrefEffOkAllP(xs.second, eps)
         }
         else -> {
@@ -2322,7 +2322,7 @@ fun xaTrefInvMapped(eps: Any?, vars: Any?, seffs: Any?, acc: Any?): Any? {
             eps.second,
             vars.second,
             seffs,
-            Pair(if (xaTrefSeffsMentionP(seffs, stringDowncase(eps.first.toString())) != null) "inv" else vars.first, acc)
+            Pair(if ((xaTrefSeffsMentionP(seffs, stringDowncase(eps.first.toString()))) != null) "inv" else vars.first, acc)
         )
     }
 }
@@ -2333,7 +2333,7 @@ fun xaTrefSeffsMentionP(seffs: Any?, nm: Any?): Any? {
         seffs == null -> {
             return null
         }
-        xaTrefMentionsNameP(seffs.first.second, nm) != null -> {
+        (xaTrefMentionsNameP(seffs.first.second, nm)) != null -> {
             return true
         }
         else -> {

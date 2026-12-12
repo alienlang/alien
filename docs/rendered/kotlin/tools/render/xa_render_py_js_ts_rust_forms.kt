@@ -88,7 +88,7 @@ private fun xarPjtrMTraitMethods(ms: Any?, tyvar: String, env: Any?, stblTp: Any
         val (nm, ps, rt) = xarTraitMethodSig(d, env, stblTp, lang, kw)
         val line = run {
             when {
-                (xarStrEq2(lang, "py", "rust") != null && xarTraitDfltOf(d, stblTp) != null) -> {
+                ((xarStrEq2(lang, "py", "rust")) != null && (xarTraitDfltOf(d, stblTp)) != null) -> {
                     xarTraitDefaultMethodCode(d, xarTraitDfltOf(d, stblTp), nm, ps, rt, env, stblTp, lang, kw)
                 }
                 lang == "py" -> {
@@ -101,7 +101,7 @@ private fun xarPjtrMTraitMethods(ms: Any?, tyvar: String, env: Any?, stblTp: Any
                     "  " + nm + "(" + ps + "): " + (if (rt == null) "unknown" else rt) + ";\n"
                 }
                 else -> {
-                    val sized = if (xarTraitMethodNeedsSizedP(d, tyvar) != null) " where Self: Sized" else ""
+                    val sized = if ((xarTraitMethodNeedsSizedP(d, tyvar)) != null) " where Self: Sized" else ""
                     "    fn " + nm + "(" + ps + ") -> " + (if (rt == null) "Val" else rt) + sized + ";\n"
                 }
             }
@@ -133,7 +133,7 @@ fun xarEmitRetStr(s: Any?, mode: Any?, lvl: Any?, lang: Any?): Any? {
         lang == "py" -> {
             return pad + "return " + s2 + "\n"
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             return pad + "return " + s2 + ";\n"
         }
         else -> {
@@ -169,7 +169,7 @@ fun xarUnwrapFnType(ty: Any?): Any? {
             (hn == "struct" && pairp(args) && args.second == null) -> {
                 return xarUnwrapFnType(args.first)
             }
-            (xarStrEq2(hn, "fn", "function") != null &&
+            ((xarStrEq2(hn, "fn", "function")) != null &&
                 pairp(args) &&
                 xarProperListP(args.first) != null &&
                 pairp(args.second) &&
@@ -222,7 +222,7 @@ fun xarBoundsHasTvLoop(ks: List<String>, bm: Any?, tv: String): Boolean {
         ks == null -> {
             return null
         }
-        xarStrInListP(tv, bm[ks.first]) != null -> {
+        (xarStrInListP(tv, bm[ks.first])) != null -> {
             return true
         }
         else -> {
@@ -245,11 +245,11 @@ fun xarRustRhsBoundedVarP(rhs: Any?, stbl: Any?): Boolean {
         return (symbolp(aty) &&
             tpset != null &&
             bm != null &&
-            run {
+            (run {
                 val (_isb, nm) = xarStripBang(stringDowncase(aty.toString()))
                 val tv = tpset[nm]
                 (tv != null && xarBoundsHasTvLoop(mapKeys(bm), bm, tv))
-            } != null)
+            }) != null)
     } else {
         return null
     }
@@ -763,7 +763,7 @@ fun xarRenderCaseIf(kvar: Any?, clauses: Any?, mode: Any?, lvl: Any?, env: Any?,
                 }
             } else {
                 val keys = xarCaseKeys(kpat)
-                val eqOp = if (xarStrEq2(lang, "js", "ts") != null) " === " else " == "
+                val eqOp = if ((xarStrEq2(lang, "js", "ts")) != null) " === " else " == "
                 val orOp = if (lang == "py") " or " else " || "
                 val condS = if (keys == null) xarLitFalse(lang) else xarCaseIfCond(kvar, keys, eqOp, orOp, lang, null)
                 val hdr = run {
@@ -771,7 +771,7 @@ fun xarRenderCaseIf(kvar: Any?, clauses: Any?, mode: Any?, lvl: Any?, env: Any?,
                         lang == "py" -> {
                             pad + (if (first != null) "if " else "elif ") + condS + ":\n"
                         }
-                        xarStrEq2(lang, "js", "ts") != null -> {
+                        (xarStrEq2(lang, "js", "ts")) != null -> {
                             pad + (if (first != null) "if (" else "} else if (") + condS + ") {\n"
                         }
                         else -> {
@@ -917,7 +917,7 @@ fun xarRenderCaseStmt(key: Any?, clauses: Any?, mode: Any?, lvl: Any?, env: Any?
                 return pad + kv + " = " + kstr + "\n" + xarRenderCaseIf(kv, clauses, mode, lvl, env2, stbl, "py", true, null)
             }
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             return pad + "switch (" + kstr + ") {\n" + xarRenderJsSwitch(clauses, mode, lvl + 1L, env, stbl, lang, null, null) + pad + "}\n"
         }
         else -> {
@@ -999,16 +999,16 @@ fun xarRenderRustCaseMatch(clauses: Any?, mode: Any?, lvl: Any?, env: Any?, stbl
 fun xarRenderMatchClausesOnVar(mv: Any?, clauses: Any?, mode: Any?, lvl: Any?, env2: Any?, stbl: Any?, lang: Any?, isAdt: Any?): Any? {
     when {
         lang == "py" -> {
-            if (xarPyMatchAllOkInP(clauses, env2, stbl) != null) {
+            if ((xarPyMatchAllOkInP(clauses, env2, stbl)) != null) {
                 return xarLangIndent(lang, lvl) + "match " + mv + ":\n" + xarRenderPyMatchClauses(clauses, mode, lvl + 1L, env2, stbl, isAdt, null)
             } else {
                 return xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, "py", true, isAdt, null)
             }
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             return xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, lang, true, isAdt, null)
         }
-        xarRustMatchAllOkInP(clauses, env2, stbl) != null -> {
+        (xarRustMatchAllOkInP(clauses, env2, stbl)) != null -> {
             return xarLangIndent(lang, lvl) + "match " + mv + " {\n" + xarRenderRustMatchClauses(clauses, mode, lvl + 1L, env2, stbl, isAdt, null, null) + xarLangIndent(lang, lvl) + "}\n"
         }
         else -> {
@@ -1025,18 +1025,18 @@ fun xarRenderMatchStmt(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?, env: A
     val isAdt = xarMatchAdtInP(clauses, env, stbl)
     when {
         lang == "py" -> {
-            if (xarPyMatchAllOkInP(clauses, env, stbl) != null) {
+            if ((xarPyMatchAllOkInP(clauses, env, stbl)) != null) {
                 return pad + "match " + sstr + ":\n" + xarRenderPyMatchClauses(clauses, mode, lvl + 1L, env, stbl, isAdt, null)
             } else {
                 val (mv, env2) = xarEnvAlloc("__xar_m", env, "py", true)
                 return pad + mv + " = " + sstr + "\n" + xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, "py", true, isAdt, null)
             }
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             val (mv, env2) = xarEnvAlloc("__xar_m", env, lang, true)
             return pad + "const " + mv + " = " + sstr + ";\n" + xarRenderIfMatchClauses(mv, clauses, mode, lvl, env2, stbl, lang, true, isAdt, null)
         }
-        xarRustMatchAllOkInP(clauses, env, stbl) != null -> {
+        (xarRustMatchAllOkInP(clauses, env, stbl)) != null -> {
             val stblM = if (stbl != null && (stbl.containsKey("__cur_bounds") || stbl.containsKey("__has_traits"))) (stbl + ("__cur_match_scrut_ty" to xarInferArgTy(scrut, stbl))) else stbl
             return pad + "match " + sstr + " {\n" + xarRenderRustMatchClauses(clauses, mode, lvl + 1L, env, stblM, isAdt, null, null) + pad + "}\n"
         }
@@ -1061,7 +1061,7 @@ fun xarRenderRecvMatchStmt(clauses: Any?, mode: Any?, lvl: Any?, env: Any?, stbl
             lang == "py" -> {
                 return pad + mv + " = recv()  # recv-match\n" + (if (pcls == null) xarEmitPass(mode, lvl, lang) else xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stbl, lang, isAdt))
             }
-            xarStrEq2(lang, "js", "ts") != null -> {
+            (xarStrEq2(lang, "js", "ts")) != null -> {
                 return pad + "const " + mv + " = recv(); // recv-match\n" + (if (pcls == null) xarEmitPass(mode, lvl, lang) else xarRenderMatchClausesOnVar(mv, pcls, mode, lvl, env2, stbl, lang, isAdt))
             }
             else -> {
@@ -1079,7 +1079,7 @@ fun xarRenderRecvMatchStmt(clauses: Any?, mode: Any?, lvl: Any?, env: Any?, stbl
             lang == "py" -> {
                 return pad + msgv + " = recv_timeout(" + tstr + ")  # recv-match\n" + pad + "if " + msgv + " is None:\n" + astr + pad + "else:\n" + (if (pcls == null) "" else pad1 + mv + " = " + msgv + "[1]\n") + mstr
             }
-            xarStrEq2(lang, "js", "ts") != null -> {
+            (xarStrEq2(lang, "js", "ts")) != null -> {
                 return pad + "const " + msgv + " = recvTimeout(" + tstr + "); // recv-match\n" + pad + "if (" + msgv + " === null) {\n" + astr + pad + "} else {\n" + (if (pcls == null) "" else pad1 + "const " + mv + " = " + msgv + "[1];\n") + mstr + pad + "}\n"
             }
             else -> {
@@ -1098,7 +1098,7 @@ fun xarStmtsAnyNeedBlockP(xs: Any?, wrapArena: Any?): Any? {
         !pairp(xs) -> {
             return null
         }
-        xarStmtNeedsBlockP(xs.first, wrapArena) != null -> {
+        (xarStmtNeedsBlockP(xs.first, wrapArena)) != null -> {
             return true
         }
         else -> {
@@ -1197,7 +1197,7 @@ private fun xarMonadicParse(expr: Any?): Any? {
                     return listOf("", "", null, null)
                 }
             }
-            xarStrEq2(bare, "let-result", "let-some") != null -> {
+            (xarStrEq2(bare, "let-result", "let-some")) != null -> {
                 val (ok, bnds, body) = xarMonadicParseAdtLet(args)
                 if (ok != null) {
                     return listOf(bare, pfx, bnds, body)
@@ -1240,7 +1240,7 @@ private fun xarMonadicWrapRhs(kind: String, qual: String, rstr: String, lang: St
             return qual + (if (xarIsCamel(lang) != null) "osTry(" else "os_try(") + rstr + ")"
         }
         lang == "rust" -> {
-            val needsP = ((rstr.length >= 3L && stringEqAt(rstr, 0L, "if ") != null) ||
+            val needsP = ((rstr.length >= 3L && (stringEqAt(rstr, 0L, "if ")) != null) ||
                 (rstr.length > 0L && rstr[0] == 45L))
             if (needsP != null) {
                 return "(" + rstr + ")?"
@@ -1259,7 +1259,7 @@ private fun xarMonadicWrapRhs(kind: String, qual: String, rstr: String, lang: St
 
 // Allocate a sequential monadic binder, keeping `_` unrenamed in Python/Rust while deduplicating in JS/TS.
 private fun xarMonadicAllocVar(vsym: Any?, env: Any?, lang: String): Any? {
-    val dedup = if (symbolp(vsym) && vsym.toString() == "_" && !(xarStrEq2(lang, "js", "ts") != null)) null else true
+    val dedup = if (symbolp(vsym) && vsym.toString() == "_" && !((xarStrEq2(lang, "js", "ts")) != null)) null else true
     return xarEnvAllocWild(vsym, env, lang, dedup)
 }
 
@@ -1373,7 +1373,7 @@ private fun xarRenderStmtArena(args: Any?, mode: Any?, lvl: Long, env: Any?, stb
         lang == "py" -> {
             return bytesConcat(reverse(Pair(pad + "# with-arena\n" + xarRenderStmts(cbody, mode, lvl, env, stbl, "py", null), acc)))
         }
-        (xarStrEq2(lang, "js", "ts") != null && !(mode == "result")) -> {
+        ((xarStrEq2(lang, "js", "ts")) != null && !(mode == "result")) -> {
             val pad1 = xarLangIndent(lang, lvl + 1L)
             val bstr = xarRenderStmts(cbody, mode, lvl + 1L, env, stbl, lang, null)
             return bytesConcat(reverse(Pair(pad + "{\n" + pad1 + "// with-arena\n" + bstr + pad + "}\n", acc)))
@@ -1411,7 +1411,7 @@ private fun xarRenderStmtCatchReturn(args: Any?, mode: Any?, lvl: Long, env: Any
                     }
                 }
             }
-            xarStrEq2(lang, "js", "ts") != null -> {
+            (xarStrEq2(lang, "js", "ts")) != null -> {
                 pad + "try {\n" + bstr + pad + "} catch (_rv) {\n" + xarIndent2(lvl + 1L) + (if (mode == "ret") "return _rv;\n" else "void _rv;\n") + pad + "}\n"
             }
             else -> {
@@ -1432,7 +1432,7 @@ fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, la
         when {
             pairp(rem) -> {
                 val s1 = run {
-                    if (!(lang == "py") && xarStmtNeedsBlockP(cur, null) != null) {
+                    if (!(lang == "py") && (xarStmtNeedsBlockP(cur, null)) != null) {
                         val pad = xarLangIndent(lang, lvl)
                         pad + "{\n" + xarRenderStmts(listOf(cur), "void", lvl + 1L, env, stbl, lang, null) + pad + "}\n"
                     } else {
@@ -1455,7 +1455,7 @@ fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, la
                     hn == "with-arena" -> {
                         return xarRenderStmtArena(args, mode, lvl, env, stbl, lang, acc)
                     }
-                    (xarStrEq2(hn, "let", "par-let") != null && pairp(args)) -> {
+                    ((xarStrEq2(hn, "let", "par-let")) != null && pairp(args)) -> {
                         val bnds = args.first
                         val body = if (args.second == null) listOf(null) else args.second
                         val isPar = hn == "par-let"
@@ -1482,7 +1482,7 @@ fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, la
                             return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, Pair(bstr, acc))
                         }
                     }
-                    (xarStrEq2(hn, "mv-let", "bind") != null && pairp(args) && pairp(args.second)) -> {
+                    ((xarStrEq2(hn, "mv-let", "bind")) != null && pairp(args) && pairp(args.second)) -> {
                         val vars = args.first
                         val prod = cadr(args)
                         val body = if (cddr(args) == null) listOf(null) else cddr(args)
@@ -1530,7 +1530,7 @@ fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, la
                                 lang == "py" -> {
                                     pad + "raise RuntimeError(" + argS + ")\n"
                                 }
-                                xarStrEq2(lang, "js", "ts") != null -> {
+                                (xarStrEq2(lang, "js", "ts")) != null -> {
                                     pad + "throw new Error(" + argS + ");\n"
                                 }
                                 else -> {
@@ -1551,7 +1551,7 @@ fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, la
                                 lang == "py" -> {
                                     pad + "raise ReturnVal(" + vstr + ")\n"
                                 }
-                                xarStrEq2(lang, "js", "ts") != null -> {
+                                (xarStrEq2(lang, "js", "ts")) != null -> {
                                     pad + "throw " + vstr + ";\n"
                                 }
                                 else -> {
@@ -1568,7 +1568,7 @@ fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, la
                                 xarProperListLen(vals) == 1L -> {
                                     vals.first
                                 }
-                                xarStrEq2(lang, "js", "ts") != null -> {
+                                (xarStrEq2(lang, "js", "ts")) != null -> {
                                     "[" + stringJoin(vals, ", ") + "]"
                                 }
                                 xarProperListLen(vals) == 0L -> {
@@ -1746,8 +1746,8 @@ fun xarFmtTsParamsEx(pnames: Any?, ptypes: Any?, hasRest: Any?, acc: Any?): Any?
         val entry = run {
             if (isRest != null) {
                 val arr = run {
-                    if (xarStrContainsP(et, "=>") != null ||
-                        xarStrContainsP(et, " | ") != null ||
+                    if ((xarStrContainsP(et, "=>")) != null ||
+                        (xarStrContainsP(et, " | ")) != null ||
                         (et.size >= 9L && sub(et, 0L, 9L) == "readonly ")) {
                         "readonly (" + et + ")[]"
                     } else {
@@ -1909,7 +1909,7 @@ fun xarEnvApplyImport(env: Any?, f: Any?, stbl: Any?, lang: Any?): Any? {
         val kw = xarEnvKw(env)
         val al0 = xarEnvAliases(env)
         val al1a = ((if (al0 == null) emptyMap() else al0) + (apfx to tm))
-        val isTsExt = (lang == "ts" && !(xarInlineModP(tm, stbl) != null))
+        val isTsExt = (lang == "ts" && !((xarInlineModP(tm, stbl)) != null))
         val hasOnlyL = (hasOn != null && xarProperListP(onlys) != null && onlys != null)
         val al1 = run {
             if (isTsExt != null && !(hasOnlyL != null)) {
@@ -2092,7 +2092,7 @@ fun xarRenderDefunEnvEx(form: Any?, isLocal: Any?, isMacro: Any?, env0: Any?, st
     val inTraitImpl = (stbl != null && stbl.containsKey("__in_trait_impl"))
     val baseFn0 = xarSanitizeIdent(fnRaw, lang, kw)
     val baseFn = if (lang == "rust" && baseFn0 == "_") "_wild" else baseFn0
-    val fnName = if (cm != null && xarStrEq2(lang, "py", "js") != null) xarFixIdentHead(xarModFlatPfx(cm, lang, kw) + "__" + baseFn, kw) else baseFn
+    val fnName = if (cm != null && (xarStrEq2(lang, "py", "js")) != null) xarFixIdentHead(xarModFlatPfx(cm, lang, kw) + "__" + baseFn, kw) else baseFn
     val modCtx = xarEnvToModCtx(env0)
     val (tvars, tpset0) = xarDisambigTparams(tparams, kw, null)
     val outer = if (stbl == null) null else stbl["__outer_tparams"]

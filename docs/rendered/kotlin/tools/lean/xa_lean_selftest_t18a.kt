@@ -120,7 +120,7 @@ private fun xalStT18aRejects(cases: Any?, n: Long): Any? {
                 ok != null -> {
                     return Pair(null, "accepted: " + cases.first.first)
                 }
-                !(xalStrContainsP(msg, cases.first.second) != null) -> {
+                !((xalStrContainsP(msg, cases.first.second)) != null) -> {
                     return Pair(null, "wrong reason (" + msg + ") for: " + cases.first.first)
                 }
                 else -> {
@@ -183,12 +183,12 @@ fun xalStPrepT18a(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
             } else {
                 val p = tmpDir + "/t18a_patterns.lean"
                 val full = xalStT18aInsert(code, "T18aTest", xalStT18aPosThms())
-                val hasModel = (xalStrContainsP(code, "aIsFix61 __xal_m") != null &&
-                    xalStrContainsP(code, "aMapHasB __xal_m (AVal.sym \":timeout\")") != null &&
-                    xalStrContainsP(code, "if aIsErr __xal_t18d0 then __xal_t18d0 else") != null &&
-                    xalStrContainsP(code, "(AVal.err \"Match failure\")") != null &&
-                    xalStrContainsP(code, "aMapLenN __xal_m =") != null)
-                val noSorrySrc = !(xalStrContainsP(full, "sorry") != null)
+                val hasModel = ((xalStrContainsP(code, "aIsFix61 __xal_m")) != null &&
+                    (xalStrContainsP(code, "aMapHasB __xal_m (AVal.sym \":timeout\")")) != null &&
+                    (xalStrContainsP(code, "if aIsErr __xal_t18d0 then __xal_t18d0 else")) != null &&
+                    (xalStrContainsP(code, "(AVal.err \"Match failure\")")) != null &&
+                    (xalStrContainsP(code, "aMapLenN __xal_m =")) != null)
+                val noSorrySrc = !((xalStrContainsP(full, "sorry")) != null)
                 val nr = run {
                     writeFile(p, full)
                     xalStT18aWriteNegs(xalStT18aNegThms(), code, tmpDir, 0L, null, null)
@@ -214,10 +214,10 @@ private fun xalStT18aRefutedP(leanBin: Any?, tmpDir: Any?, resMap: Any?, keys: A
             val ex = xalStGetLeanRes(leanBin, tmpDir, resMap, keys.first.first, keys.first.second, usePre)
             val both = nth(1L, ex) + "\n" + nth(2L, ex)
             return (!(nth(0L, ex) == 0L) &&
-                xalStrContainsP(both, "unsolved goals") != null &&
-                xalStrContainsP(both, "⊢ False") != null &&
-                !(xalStrContainsP(both, "sorry") != null) &&
-                xalStT18aRefutedP(leanBin, tmpDir, resMap, keys.second, usePre) != null)
+                (xalStrContainsP(both, "unsolved goals")) != null &&
+                (xalStrContainsP(both, "⊢ False")) != null &&
+                !((xalStrContainsP(both, "sorry")) != null) &&
+                (xalStT18aRefutedP(leanBin, tmpDir, resMap, keys.second, usePre)) != null)
         }
     }
 }

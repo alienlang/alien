@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 4 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 5 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
@@ -378,6 +381,22 @@ func xanParseArgs(args XanStrlist, opts map[string]any) XanRespair {
 	}
 }
 
+// Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+// local
+// !caps: (!fs-ro !try)
+func xanSafeReadFile(fp string) XanRespair {
+	rd := xaTry(
+		func() any {
+			return readFile(fp)
+		},
+	)
+	if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok"))) {
+		return alCons(true, alAt(rd, 1))
+	} else {
+		return alCons(nil, alCat("cannot read input file: ", fp))
+	}
+}
+
 // Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 // !caps: (!io !fs-ro !try)
 func xaCliMain() any {
@@ -406,9 +425,9 @@ func xaCliMain() any {
 				} else if ((!(origFp == nil)) && (!alTruthy(xanRegularFileP(origFp)))) {
 					return xanErr(alCat("original file not found: ", origFp))
 				} else if (!(origFp == nil)) {
-					origSrc := readFile(origFp)
-					optSrc := readFile(fp)
-					er := xanVerifyOptEquiv(origSrc, optSrc)
+					rdOrig := xanSafeReadFile(origFp)
+					rdOpt := func() any { if alTruthy(alHead(rdOrig)) { return xanSafeReadFile(fp) }; return rdOrig }()
+					er := func() any { if alTruthy(alHead(rdOpt)) { return xanVerifyOptEquiv(alTail(rdOrig), alTail(rdOpt)) }; return rdOpt }()
 					ms := xanFormatMs((sysTimeNs() - t0))
 					if (alHead(er) == nil) {
 						if alTruthy(alGet(opts, "json")) {
@@ -431,8 +450,8 @@ func xaCliMain() any {
 						return 0
 					}
 				} else {
-					src := readFile(fp)
-					vr := xanVerifySource(src)
+					rd := xanSafeReadFile(fp)
+					vr := func() any { if alTruthy(alHead(rd)) { return xanVerifySource(alTail(rd)) }; return rd }()
 					ms := xanFormatMs((sysTimeNs() - t0))
 					if (alHead(vr) == nil) {
 						if alTruthy(alGet(opts, "json")) {

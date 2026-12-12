@@ -426,7 +426,7 @@ pub fn xa_be_x64_ir_refs_fuel_p(ir: Val) -> Val {
         xa_be_x64_ir_has_exact_op_p(ir, vec![5, "l", "rt_sandbox_fuel_err"]),
         || al_or(
             xa_be_x64_ir_has_exact_op_p(ir, vec![9, "rt_sandbox_fuel_err"]),
-            || (!(xa_be_x64_ir_fuel_tick_tgts(ir, None)).is_none())
+            || (!((xa_be_x64_ir_fuel_tick_tgts(ir, None)).is_none()))
         )
     )
 }
@@ -1502,7 +1502,11 @@ fn xa_be_x64_steady_ovf_r11_ok_p() -> Val {
         if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_dead, vec![70, 0, 600]))) {
             if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_live, vec![70, 11, 600]))) {
                 if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_live, vec![70, 0, 600]))) {
-                    xa_be_x64_ir_has_exact_op_p(out_bsr, vec![70, 11, 600])
+                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_bsr, vec![70, 11, 600]))) {
+                        (!(al_truthy(&(xa_be_x64_r11_dead_cfg_p(vec![vec![1, 0, 7]], HashMap::new(), None)))))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

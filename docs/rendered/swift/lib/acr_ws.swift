@@ -1028,7 +1028,7 @@ enum AcrWs {
             let code = (sp2 >= 0 ? sub(line, sp1 + 1, sp2) : sub(line, sp1 + 1, Int64(line.count)))
             return (ver == "HTTP/1.1" &&
                 code == "101" &&
-                (sp2 < 0 || H1x.allFieldBytesLoop(line, sp2 + 1, Int64(line.count)) != nil))
+                (sp2 < 0 || (H1x.allFieldBytesLoop(line, sp2 + 1, Int64(line.count))) != nil))
         }
     }
 
@@ -1063,7 +1063,7 @@ enum AcrWs {
                             block,
                             hdrs,
                             ({
-                                if wsClientRespOkP(hdrs, expectedAccept) != nil {
+                                if (wsClientRespOkP(hdrs, expectedAccept)) != nil {
                                     return wsMakeConn(fd, true, opts, rest, reqPath, hdrs, nil)
                                 } else {
                                     Net.acrTcpClose(fd)
@@ -2609,7 +2609,7 @@ enum AcrWs {
                     block,
                     hdrs,
                     ({
-                        if wsClientRespOkP(hdrs, expectedAccept) != nil {
+                        if (wsClientRespOkP(hdrs, expectedAccept)) != nil {
                             return wssMakeConn(c2, true, opts, rest, reqPath, hdrs, nil)
                         } else {
                             Tls.acrTlsClose(c2)

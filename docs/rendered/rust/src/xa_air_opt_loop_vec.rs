@@ -1644,7 +1644,7 @@ pub fn xa_air_opt_lv_map_expr(val: Val, ety: Val, kind: Val, sc: i64, lp: Val, i
     } else if ((ety == "i8") &&
         al_truthy(&(tr_p)) &&
         (op == "l.and") &&
-        (!(xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx)).is_none())) {
+        (!((xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx)).is_none()))) {
         xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx)
     } else if (vop.is_none() || (!(xa_list_len(args) == 2))) {
         None

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -522,7 +522,7 @@ pub fn xae_mfl_specs(forms: Val, acc: Val) -> Val {
                 if ((hn == "defmacro") && symbolp(nth(1, f))) {
                     cons(vec![true, "", tail(tail(tail(f)))], acc)
                 } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
-                    (!(xae_def_hdr_name(nth(1, f))).is_none())) {
+                    (!((xae_def_hdr_name(nth(1, f))).is_none()))) {
                     cons(
                         vec![None, string_downcase((xae_def_hdr_name(nth(1, f))).to_string()), xae_mfl_def_body(f)],
                         acc
@@ -554,7 +554,7 @@ pub fn xae_mfl_pass(specs: Val, fv: Val, acc: Val) -> Val {
         acc
     } else {
         let sp = head(specs);
-        xae_mfl_pass(tail(specs), fv, if (al_truthy(&(nth(0, sp))) || (!(fv.get(nth(1, sp))).is_none())) {
+        xae_mfl_pass(tail(specs), fv, if (al_truthy(&(nth(0, sp))) || (!((fv.get(nth(1, sp))).is_none()))) {
             xae_mfl_body_loop(nth(2, sp), fv, acc)
         } else {
             acc
@@ -646,7 +646,7 @@ pub fn xae_mtp_sym(s: Val, sc: Val, env: Val) -> Val {
     let sl = xae_mod_last_slash(nm, 0, -1);
     if ((sl >= 0) &&
         ((sl <= 0) ||
-            (al_at(env, 5)).get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)).is_none())) {
+            ((al_at(env, 5)).get((&nm[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */))).is_none())) {
         s
     } else {
         xae_mod_rw_sym(s, sc, None, env)
@@ -995,7 +995,7 @@ pub fn xae_mtp_pred_call_p(p0: Val, typs: Val, aliases: Val, modmap: Val, tpset:
             (s == "opt") ||
             (s == "or") ||
             tpset.contains_key(s) ||
-            (!(xae_mod_lookup_type_arity(s, typs, aliases, modmap)).is_none())))
+            (!((xae_mod_lookup_type_arity(s, typs, aliases, modmap)).is_none()))))
     }
 }
 
@@ -1453,6 +1453,79 @@ pub fn xae_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
     }
 }
 
+/// Scope-aware template rewriter for (if-some/when-some bnds body...), scoping binders over then/body only.
+pub fn xae_mtp_some_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if pairp(tail(f)).is_none() {
+        xae_mtp_opaque(f, mlex, env)
+    } else {
+        let spec = nth(1, f);
+        let rest = tail(tail(f));
+        if al_truthy(&(xae_mtp_hole_p(spec))) {
+            cons(head(f), cons(xae_mtp_hole(spec, mlex, env), xae_mtp_list(rest, sc, mlex, env)))
+        } else if (pairp(spec) &&
+            (symbolp(head(spec)) || al_truthy(&(xae_mtp_hole_p(head(spec))))) &&
+            al_truthy(&(xae_proper_list_p(spec))) &&
+            (xae_proper_list_len_loop(spec, 0) == 2)) {
+            let br = xae_mtp_bnds_loop(vec![spec], sc, true, sc, mlex, env, None);
+            let nspec = head(head(br));
+            let bsc = tail(br);
+            if (al_truthy(&(is_if)) && pairp(rest)) {
+                cons(
+                    head(f),
+                    cons(nspec, cons(xae_mtp_sub(head(rest), bsc, mlex, env), xae_mtp_list(tail(rest), sc, mlex, env)))
+                )
+            } else {
+                cons(head(f), cons(nspec, xae_mtp_list(rest, bsc, mlex, env)))
+            }
+        } else if (pairp(spec) && al_truthy(&(xae_mtp_bnds_ok(spec)))) {
+            let br = xae_mtp_bnds_loop(spec, sc, true, sc, mlex, env, None);
+            let bsc = tail(br);
+            if (al_truthy(&(is_if)) && pairp(rest)) {
+                cons(
+                    head(f),
+                    cons(
+                        head(br),
+                        cons(xae_mtp_sub(head(rest), bsc, mlex, env), xae_mtp_list(tail(rest), sc, mlex, env))
+                    )
+                )
+            } else {
+                cons(head(f), cons(head(br), xae_mtp_list(rest, bsc, mlex, env)))
+            }
+        } else {
+            xae_mtp_opaque(f, mlex, env)
+        }
+    }
+}
+
+/// Scope-aware template rewriter for (if-match/when-match pat scrut body...), scoping pattern binders over then/body only.
+pub fn xae_mtp_ifmatch_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if (pairp(tail(f)).is_none() || pairp(tail(tail(f))).is_none()) {
+        xae_mtp_opaque(f, mlex, env)
+    } else {
+        let pat = nth(1, f);
+        let nscrut = xae_mtp_sub(nth(2, f), sc, mlex, env);
+        let rest = tail(tail(tail(f)));
+        let pr = if al_truthy(&(xae_mtp_pat_has_hole(vec![pat]))) {
+            cons(xae_mtp_opaque(pat, mlex, env), xae_mtp_pat_syms(vec![pat], sc))
+        } else {
+            xae_mod_pat_eval(pat, None, env, sc)
+        };
+        let npat = head(pr);
+        let psc = tail(pr);
+        if (al_truthy(&(is_if)) && pairp(rest)) {
+            cons(
+                head(f),
+                cons(
+                    npat,
+                    cons(nscrut, cons(xae_mtp_sub(head(rest), psc, mlex, env), xae_mtp_list(tail(rest), sc, mlex, env)))
+                )
+            )
+        } else {
+            cons(head(f), cons(npat, cons(nscrut, xae_mtp_list(rest, psc, mlex, env))))
+        }
+    }
+}
+
 /// Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 pub fn xae_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     if vecp(f) {
@@ -1490,6 +1563,10 @@ pub fn xae_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
             xae_mtp_lambda(f, sc, mlex, env)
         } else if ((hn == "bind") || (hn == "mv-let")) {
             xae_mtp_bind_form(f, sc, mlex, env)
+        } else if ((hn == "if-some") || (hn == "when-some")) {
+            xae_mtp_some_form(f, (hn == "if-some"), sc, mlex, env)
+        } else if ((hn == "if-match") || (hn == "when-match")) {
+            xae_mtp_ifmatch_form(f, (hn == "if-match"), sc, mlex, env)
         } else if ((hn == "def") ||
             (hn == "defun") ||
             (hn == "def-") ||
@@ -1614,8 +1691,8 @@ pub fn xae_mod_rw_csym(s: Val, lex: Val, env: Val, callp: Val) -> Val {
     let r = xae_mod_rw_sym(s, lex, None, env);
     if (al_truthy(&(callp)) &&
         (env.len() > 10) &&
-        (!(al_at(env, 7)).is_none()) &&
-        (!(al_at(env, 0)).is_none()) &&
+        (!((al_at(env, 7)).is_none())) &&
+        (!((al_at(env, 0)).is_none())) &&
         symbolp(s) &&
         (!s.is_none())) {
         let nm = string_downcase(s.to_string());
@@ -1684,7 +1761,7 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
             if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 if ((hn == "quote") &&
                     (env.len() > 7) &&
-                    (!(al_at(env, 7)).is_none()) &&
+                    (!((al_at(env, 7)).is_none())) &&
                     pairp(args) &&
                     al_truthy(&(xae_mfl_memq(expr, al_at(env, 8))))) {
                     vec![hd, xae_mtp_sym(head(args), HashMap::new(), env)]
@@ -1698,7 +1775,7 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
                     vec![
                         hd,
                         if ((env.len() > 7) &&
-                                (!(al_at(env, 7)).is_none()) &&
+                                (!((al_at(env, 7)).is_none())) &&
                                 al_truthy(&(xae_mfl_memq(expr, al_at(env, 8))))) {
                             xae_mod_tpl_root(head(args), lex, env)
                         } else {

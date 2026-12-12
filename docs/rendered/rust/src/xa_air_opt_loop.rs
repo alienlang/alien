@@ -515,7 +515,7 @@ pub fn xa_air_opt_loop_len_opnd_p(n: Val, lp: Val, fx: Val, d: i64) -> Val {
         None
     } else if (al_truthy(&(xa_air_opt_loop_len_load_p(nop, nargs, fx))) ||
         al_truthy(&(xa_air_opt_loop_hoisted_len_p(nth(1, n), nop, nargs, lp, fx))) ||
-        (!(xa_air_opt_loop_stable_len_hp(nop, nargs, lp, fx, xa_air_opt_loop_identity_am(lp, fx))).is_none())) {
+        (!((xa_air_opt_loop_stable_len_hp(nop, nargs, lp, fx, xa_air_opt_loop_identity_am(lp, fx))).is_none()))) {
         true
     } else {
         if (d == 0) {
@@ -570,7 +570,7 @@ pub fn xa_air_opt_loop_mat_var(vn: Val, lp: Val, fx: Val, am: Val, ms: Val, d: V
         None
     } else if (!(lp[1].contains_key(nth(0, site)))) {
         cons(vec![sym("var"), vn], ms)
-    } else if (!(nth(1, site)).is_none()) {
+    } else if (!((nth(1, site)).is_none())) {
         xa_air_opt_loop_mat_ins(nth(1, site), lp, fx, am, ms, d)
     } else if ((nth(0, site) == lp[0]) &&
         am.contains_key(vn) &&
@@ -699,7 +699,7 @@ pub fn xa_air_opt_loop_mat_ins(ins: Val, lp: Val, fx: Val, am: Val, ms: Val, d: 
         al_truthy(&(xa_air_opt_loop_bits_ok_p(op, args, lp, fx))) &&
         (al_eq(xa_air_opt_licm_op_class(op), sym("pure")) ||
             al_truthy(&(xa_air_opt_loop_len_load_p(op, args, fx))) ||
-            (!(xa_air_opt_loop_stable_len_hp(op, args, lp, fx, am)).is_none())))) {
+            (!((xa_air_opt_loop_stable_len_hp(op, args, lp, fx, am)).is_none()))))) {
         None
     } else {
         let hp = xa_air_opt_loop_stable_len_hp(op, args, lp, fx, am);
@@ -743,7 +743,7 @@ pub fn xa_air_opt_loop_mat_args(args: Val, lp: Val, fx: Val, am: Val, ms: Val, d
 
 /// True when operand `a` is loop invariant (a dry materialization succeeds).
 pub fn xa_air_opt_loop_inv_p(a: Val, lp: Val, fx: Val) -> Val {
-    (!(xa_air_opt_loop_mat(a, lp, fx, xa_air_opt_loop_identity_am(lp, fx), xa_air_opt_loop_ms(HashMap::new()), 0)).is_none())
+    (!((xa_air_opt_loop_mat(a, lp, fx, xa_air_opt_loop_identity_am(lp, fx), xa_air_opt_loop_ms(HashMap::new()), 0)).is_none()))
 }
 
 /// Parameter map sending each header parameter to itself (for invariance probes).
@@ -3468,7 +3468,7 @@ pub fn xa_air_opt_loop_in_set(ids: Val, rs: Val, acc: Val) -> Val {
 pub fn xa_air_opt_loop_ident(v: Val, lp: Val, fx: Val, rs: Val, n: i64) -> Val {
     let site = xa_air_opt_licm_site(v, fx[2], fx[0]);
     let b = (if pairp(site) { nth(0, site) } else { None });
-    if (b.is_none() || (!(nth(1, site)).is_none()) || (n > 8)) {
+    if (b.is_none() || (!((nth(1, site)).is_none())) || (n > 8)) {
         None
     } else if (b == lp[0]) {
         if al_truthy(&(xa_air_opt_loop_lenstable_p(v, lp, fx))) {
@@ -3552,7 +3552,7 @@ pub fn xa_air_opt_loop_wf_sites(bids: Val, blocks: Val, preds: Val, defs: Val, u
         let s = xa_air_pwf_site(blocks, head(bids), preds, defs, uses, blkidx);
         if s.is_none() {
             xa_air_opt_loop_wf_sites(tail(bids), blocks, preds, defs, uses, blkidx, body, acc)
-        } else if ((!(nth(6, s)).is_none()) ||
+        } else if ((!((nth(6, s)).is_none())) ||
             (!(body.contains_key(nth(0, s)))) ||
             (!(body.contains_key(nth(2, s)))) ||
             (!(body.contains_key(nth(3, s))))) {

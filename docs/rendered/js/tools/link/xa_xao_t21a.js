@@ -46,6 +46,10 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
 function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
   if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
   const idx = al_idx(i);
@@ -794,8 +798,10 @@ function xalT21aStRecords() {
   const tmap = mapPut(new Map(), "buf", [0n]);
   const [hk1, may1] = xalIfaceHeaderKey("(newtype UserId i64)\n", "0123456789abcdef");
   const [hk2, may2] = xalIfaceHeaderKey("(newtype UserId f64)\n", "fedcba9876543210");
-  if ((!(al_equal(xalSigScannerVer(), "xsg8-scan-v9")))) {
-    return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9";
+  if ((!(al_equal(xalSigScannerVer(), "xsg8-scan-v10")))) {
+    return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10";
+  } else if ((!(al_map_get_or(al_at(xalScanSigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"), 8n), "f-rec", 0n) === 1n))) {
+    return "Self-test failed: xal-scan-sigs missed !record uniqueness bit";
   } else if ((!(al_truthy(xalXifValidMetaP("(__xa_xif_feat \"t21\")")) &&
     (xalXifMetaDupKey("(__xa_xif_feat \"t21\")") === null)))) {
     return "Self-test failed: t21a feature marker validation or dup key";

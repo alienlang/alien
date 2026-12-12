@@ -2239,7 +2239,15 @@ xal_t12_let_binders(Binds, Counts, Als) ->
                 false -> nil
             end,
             case (Lp =:= nil orelse Lp =:= []) of
-                true -> xal_t12_let_binders(al_cdr(Binds), xal_t12_bump(Counts, xal_let_lhs_sym(al_car(B))), Als);
+                true ->
+                    xal_t12_let_binders(
+                        al_cdr(Binds),
+                        case (is_list(B) andalso B =/= []) of
+                            true -> xal_t12_bump(Counts, xal_let_lhs_sym(al_car(B)));
+                            false -> Counts
+                        end,
+                        Als
+                    );
                 false ->
                     V = al_at(Lp, 0),
                     Rhs = al_car(al_cdr(B)),

@@ -171,7 +171,7 @@ private fun xalAsUsesOracleP(wl: List<Any?>, ectx: List<Any?>): Boolean {
         } else {
             val op = x.first
             when {
-                xalAsIoActiveP(op, ectx[3], ectx[4]) != null -> {
+                (xalAsIoActiveP(op, ectx[3], ectx[4])) != null -> {
                     return true
                 }
                 op == "call-leaf" -> {
@@ -648,7 +648,7 @@ private fun xalAsEmitMemStmt(s: List<Any?>, op: String, ectx: List<Any?>, est: L
             return Pair(r[1], r[2])
         }
         (op == "fence-acq" || op == "fence-rel" || op == "fence-seq") -> {
-            if (xalAsIoActiveP(op, ectx[3], ectx[4]) != null) {
+            if ((xalAsIoActiveP(op, ectx[3], ectx[4])) != null) {
                 val kind = run {
                     when {
                         op == "fence-acq" -> {
@@ -679,7 +679,7 @@ private fun xalAsEmitMemStmt(s: List<Any?>, op: String, ectx: List<Any?>, est: L
 
 // Formats a single Lean parameter binding `(nm : Ty)`, prefixing `_` when unused in `body`.
 private fun xalAsFmtParam(nm: String, ty: String, body: String): String {
-    val pnm = if (xalAsIdentUsedP(nm, body) != null) nm else "_" + nm
+    val pnm = if ((xalAsIdentUsedP(nm, body)) != null) nm else "_" + nm
     return "(" + pnm + " : " + ty + ")"
 }
 
@@ -812,7 +812,7 @@ private fun xalAsEmitWhile(s: List<Any?>, rest: List<Any?>, ectx: List<Any?>, es
         rc[2],
         "if !(" + rc[0] + ") then\n" + "  SRes.ok (Flow.next " + exitLs + ") " + exitMs + "\n" + "else\n" + xalAsIndent(rb.first, "  ")
     )
-    val fPat = if (xalAsIdentUsedP(fvar, stepBody) != null) fvar else "_"
+    val fPat = if ((xalAsIdentUsedP(fvar, stepBody)) != null) fvar else "_"
     val zeroMs = xalAsPackMs(ectx[5], lEst0[4])
     val lBody = "match fuel with\n" + "| 0 => SRes.outOfFuel " + zeroMs + "\n" + "| " + fPat + " + 1 =>\n" + xalAsIndent(stepBody, "  ")
     val allPdecls = xalAppendFast(outr[0], xalAppendFast(mutr[0], msr[0]))

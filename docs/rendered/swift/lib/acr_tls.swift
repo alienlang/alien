@@ -477,8 +477,8 @@ enum AcrTls {
         return (bPt != nil &&
             kbPt != nil &&
             edBaseEncode5(lb) == idEnc &&
-            edVerifyFlat5(kbPt, bPt, k, zeroBytes(32)) != nil &&
-            edVerifyFlat5(bPt, kbPt, bytesByte(1) + zeroBytes(31), zeroBytes(32)) != nil)
+            (edVerifyFlat5(kbPt, bPt, k, zeroBytes(32))) != nil &&
+            (edVerifyFlat5(bPt, kbPt, bytesByte(1) + zeroBytes(31), zeroBytes(32))) != nil)
     }
 
     /// ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
@@ -749,7 +749,7 @@ enum AcrTls {
                 }
             }
         }()
-        precondition(pair(word64, str) != nil, "ensures contract failed")
+        precondition((pair(word64, str)) != nil, "ensures contract failed")
         return result
     }
 
@@ -777,7 +777,7 @@ enum AcrTls {
     // !caps: !io
     private static func tlsReadHs(_ fd: Int64, _ deadline: Int64, _ key: String, _ iv: String, _ seq: Word64, _ buf: String, _ expectedType: Int64, _ allowCcs: Bool) -> Tlshandshake? {
         let n = Int64(buf.count)
-        if (n > 0 && !(tlsHsTypeOk(byte(buf, 0), expectedType) != nil)) {
+        if (n > 0 && !((tlsHsTypeOk(byte(buf, 0), expectedType)) != nil)) {
             return nil
         } else if n < 4 {
             let part = tlsReadHsFragment(fd, deadline, key, iv, seq, (allowCcs && n == 0))
@@ -864,7 +864,7 @@ enum AcrTls {
     /// Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
     private static func tlsSharedSecret(_ priv: String, _ peer: String) -> String? {
         let shared = x25519Scalarmult(priv, peer)
-        if bytesCtEq(shared, zeroKey()) != nil {
+        if (bytesCtEq(shared, zeroKey())) != nil {
             return nil
         } else {
             return shared
@@ -908,11 +908,11 @@ enum AcrTls {
         let inner = tlsStripInner(pad, Int64(pad.count) - 1)
         let full = tlsStripInner(zeroBytes(16384) + bytesByte(23) + zeroBytes(239), 16623)
         let priv = "abcd" + zeroBytes(28)
-        return (tlsRecordHeaderOk(tlsHeader(22, 16384)) != nil &&
-            !(tlsRecordHeaderOk(tlsHeader(22, 16385)) != nil) &&
-            tlsRecordHeaderOk(tlsHeader(23, 16640)) != nil &&
-            !(tlsRecordHeaderOk(tlsHeader(23, 16641)) != nil) &&
-            !(tlsRecordHeaderOk(tlsHeader(23, 16)) != nil) &&
+        return ((tlsRecordHeaderOk(tlsHeader(22, 16384))) != nil &&
+            !((tlsRecordHeaderOk(tlsHeader(22, 16385))) != nil) &&
+            (tlsRecordHeaderOk(tlsHeader(23, 16640))) != nil &&
+            !((tlsRecordHeaderOk(tlsHeader(23, 16641))) != nil) &&
+            !((tlsRecordHeaderOk(tlsHeader(23, 16))) != nil) &&
             tlsSeqOk(last) != nil &&
             !(tlsSeqOk(spent) != nil) &&
             word64Be(carry) == bytesU32Be(1) + bytesU32Be(0) &&
@@ -954,11 +954,11 @@ enum AcrTls {
             aes128GcmDecrypt(k, iv, "", tc2) == zeroBytes(16) &&
             (aes128GcmDecrypt(k, iv, "", bad)) == nil &&
             (aes128GcmDecrypt(k, iv, "x", tc2)) == nil &&
-            tlsAlpnCsvOk("", 0) != nil &&
-            tlsAlpnCsvOk("h2,http/1.1", 0) != nil &&
-            !(tlsAlpnCsvOk(",h2", 0) != nil) &&
-            !(tlsAlpnCsvOk("h2,", 0) != nil) &&
-            !(tlsAlpnCsvOk("a,,b", 0) != nil) &&
+            (tlsAlpnCsvOk("", 0)) != nil &&
+            (tlsAlpnCsvOk("h2,http/1.1", 0)) != nil &&
+            !((tlsAlpnCsvOk(",h2", 0)) != nil) &&
+            !((tlsAlpnCsvOk("h2,", 0)) != nil) &&
+            !((tlsAlpnCsvOk("a,,b", 0)) != nil) &&
             tlsAlpnCsv("h2,http/1.1", 0, nil) == ["h2", "http/1.1"] &&
             tlsAlpnParse(bytesU16Be(Int64(wire.count)) + wire) == ["h2", "http/1.1"] &&
             (tlsAlpnParse(bytesU16Be(3) + bytesByte(0) + "h2")) == nil &&
@@ -1074,8 +1074,8 @@ enum AcrTls {
                     if (shares != nil &&
                         tkt != nil &&
                         now > 0 &&
-                        tlsPskClientFreshP(tkt, now) != nil &&
-                        i64Member(tlsclientticketCipher(tkt), tlsclientcfgCiphers(cfg)) != nil) {
+                        (tlsPskClientFreshP(tkt, now)) != nil &&
+                        (i64Member(tlsclientticketCipher(tkt), tlsclientcfgCiphers(cfg))) != nil) {
                         return tlsPskAppendChExt(ch0, tkt, now, "")
                     } else {
                         return ch0
@@ -1202,9 +1202,9 @@ enum AcrTls {
             groups == nil ||
             ident == nil ||
             timeout < 0 ||
-            !(tlsAlpnCsvOk(alpnS, 0) != nil) ||
+            !((tlsAlpnCsvOk(alpnS, 0)) != nil) ||
             !(pin == "" || Int64(pin.count) == 32) ||
-            !(member(Int64((opts["ephemeral-seed", default: ""]).count), [0, 32]) != nil) ||
+            !((member(Int64((opts["ephemeral-seed", default: ""]).count), [0, 32])) != nil) ||
             !(insecure != nil || verifyOpt == "false") ||
             (caArg == "" && pin == "" && !(insecure != nil)) ||
             (!(caArg == "") && !(httpsWireAtomP(idName) != nil))) {
@@ -1230,7 +1230,7 @@ enum AcrTls {
             let now = x509NowSeconds()
             let baseNs = sysTimeNs()
             let baseSec = (now > 0 ? now : 0)
-            let tkt = ((baseSec > 0 && Int64(tktRaw.count) > 32 && bytesCtEq(sub(tktRaw, 0, 32), scope) != nil) ? tlsPskDecodeClientTicket(sub(tktRaw, 32, Int64(tktRaw.count)), baseSec) : nil)
+            let tkt = ((baseSec > 0 && Int64(tktRaw.count) > 32 && (bytesCtEq(sub(tktRaw, 0, 32), scope)) != nil) ? tlsPskDecodeClientTicket(sub(tktRaw, 32, Int64(tktRaw.count)), baseSec) : nil)
             return tlsConnectPskImpl(
                 host,
                 port,
@@ -1278,8 +1278,8 @@ enum AcrTls {
             return makeX509pathres(nil, budget)
         } else if budget <= 0 {
             return makeX509pathres(nil, 0)
-        } else if (!(x509EkuPermits(roots.0, clientAuth) != nil) ||
-            !(x509IssuerEligible(cert, roots.0, now, caBelow) != nil)) {
+        } else if (!((x509EkuPermits(roots.0, clientAuth)) != nil) ||
+            !((x509IssuerEligible(cert, roots.0, now, caBelow)) != nil)) {
             return x509TryRoots(cert, roots.1, now, caBelow, clientAuth, budget)
         } else if x509VerifySignature(cert, roots.0) {
             return makeX509pathres(true, budget - 1)
@@ -1301,8 +1301,8 @@ enum AcrTls {
             return makeX509pathres(nil, 0)
         } else {
             let cand = cands.0
-            if (!(x509EkuPermits(cand, clientAuth) != nil) ||
-                !(x509IssuerEligible(cert, cand, now, caBelow) != nil)) {
+            if (!((x509EkuPermits(cand, clientAuth)) != nil) ||
+                !((x509IssuerEligible(cert, cand, now, caBelow)) != nil)) {
                 return x509TryIntermediates(cert, cands.1, allInter, roots, now, caBelow, depth, clientAuth, budget)
             } else if !(x509VerifySignature(cert, cand)) {
                 return x509TryIntermediates(
@@ -1380,17 +1380,17 @@ enum AcrTls {
             Int64(chain.count) <= tlsMaxPeerChain() &&
             ({
                 let leaf = chain.0
-                return (x509TimeValid(leaf, now) != nil &&
-                    x509LeafUsageOk(leaf, nil) != nil &&
+                return ((x509TimeValid(leaf, now)) != nil &&
+                    (x509LeafUsageOk(leaf, nil)) != nil &&
                     x509certificateSanPresent(leaf) != nil &&
-                    x509EndpointMatch(
+                    (x509EndpointMatch(
                         hostname,
                         x509certificateSanDnsNames(leaf),
                         x509certificateSanIpNames(leaf),
                         "",
                         true
-                    ) != nil &&
-                    x509pathresOk(x509ValidatePathLoop(leaf, chain.1, roots, now, 0, 0, nil, x509MaxSigChecks())) != nil)
+                    )) != nil &&
+                    (x509pathresOk(x509ValidatePathLoop(leaf, chain.1, roots, now, 0, 0, nil, x509MaxSigChecks()))) != nil)
             }()) != nil)
     }
 
@@ -1403,9 +1403,9 @@ enum AcrTls {
             Int64(chain.count) <= tlsMaxPeerChain() &&
             ({
                 let leaf = chain.0
-                return (x509TimeValid(leaf, now) != nil &&
-                    x509LeafUsageOk(leaf, true) != nil &&
-                    x509pathresOk(x509ValidatePathLoop(leaf, chain.1, roots, now, 0, 0, true, x509MaxSigChecks())) != nil)
+                return ((x509TimeValid(leaf, now)) != nil &&
+                    (x509LeafUsageOk(leaf, true)) != nil &&
+                    (x509pathresOk(x509ValidatePathLoop(leaf, chain.1, roots, now, 0, 0, true, x509MaxSigChecks()))) != nil)
             }()) != nil)
     }
 
@@ -1426,7 +1426,7 @@ enum AcrTls {
                 let mk = tlsMldsaSchemeKind(scheme)
                 if !(mk == "none") {
                     return (x509publickeyKind(certPub) == mk &&
-                        tlsMldsaVerify(mk, x509publickeyKey(certPub), ctx, sig) != nil)
+                        (tlsMldsaVerify(mk, x509publickeyKey(certPub), ctx, sig)) != nil)
                 } else if (scheme == 2055 && x509publickeyKind(certPub) == "ed25519" && sigLen == 64) {
                     return ed25519Verify(x509publickeyKey(certPub), ctx, sig)
                 } else if (scheme == 1027 && x509publickeyKind(certPub) == "p256") {
@@ -1516,7 +1516,7 @@ enum AcrTls {
                 let pinned = (pin == "" ||
                     (key != nil &&
                         x509publickeyKind(key) == "ed25519" &&
-                        bytesCtEq(x509publickeyKey(key), pin) != nil))
+                        (bytesCtEq(x509publickeyKey(key), pin)) != nil))
                 if (key == nil || !(trusted != nil) || !(pinned != nil)) {
                     return tlsAbort(fd)
                 } else {
@@ -1559,7 +1559,7 @@ enum AcrTls {
                     return tlsAbort(fd)
                 }
             } else if expected == 20 {
-                if (rest == "" && tlsFinishedOk(msg, hk["s-hs"], tlsTh(cipher, tr)) != nil) {
+                if (rest == "" && (tlsFinishedOk(msg, hk["s-hs"], tlsTh(cipher, tr))) != nil) {
                     return tlsClientSendFinished(fd, hk, cfg, tr + msg, cipher, alpn, creq, peer, resumed)
                 } else {
                     return tlsAbort(fd)
@@ -1609,7 +1609,7 @@ enum AcrTls {
         let asked = !(creq == "")
         let useCert = (asked != nil &&
             tlsclientcfgCertChain(cfg) != nil &&
-            tlsIdOffered(creq, 2, tlsKeyScheme(kind)) != nil)
+            (tlsIdOffered(creq, 2, tlsKeyScheme(kind))) != nil)
         let certMsg = ({
             if !(asked != nil) {
                 return ""
@@ -1700,13 +1700,13 @@ enum AcrTls {
         let groups = tlsGroupsOpt(opts["groups", default: ""], tlsServerGroupsDefault())
         let timeout = tlsOptMs(opts, "timeout-ms", 10000)
         let tkRaw = opts["ticket-key", default: ""]
-        let tkOn = (!(tkRaw == "") || tlsOptFlag(opts, "session-tickets") != nil)
+        let tkOn = (!(tkRaw == "") || (tlsOptFlag(opts, "session-tickets")) != nil)
         let tlife = tlsOptMs(opts, "ticket-lifetime", 3600)
         if (kind == "none" ||
             !(Int64(key.count) == 32) ||
             (kind == "p256" && !(p256ScalarOk(key) != nil)) ||
             certDer == "" ||
-            !(tlsAlpnCsvOk(alpnS, 0) != nil) ||
+            !((tlsAlpnCsvOk(alpnS, 0)) != nil) ||
             pref < 0 ||
             timeout < 0 ||
             groups == nil ||
@@ -1758,7 +1758,7 @@ enum AcrTls {
         let cipher = ({
             if pref == 0 {
                 return suites.0
-            } else if i64Member(pref, suites) != nil {
+            } else if (i64Member(pref, suites)) != nil {
                 return pref
             } else {
                 return 0
@@ -1766,7 +1766,7 @@ enum AcrTls {
         }())
         let salpn = cfg.alpn
         let calpn = hello[3]
-        if (cipher == 0 || !(tlsIdOffered(hello[4], 2, tlsKeyScheme(cfg.keyKind)) != nil)) {
+        if (cipher == 0 || !((tlsIdOffered(hello[4], 2, tlsKeyScheme(cfg.keyKind))) != nil)) {
             return 0
         } else if (salpn != nil && calpn != nil && tlsAlpnSelect(salpn, calpn) == "") {
             return 0
@@ -1828,7 +1828,7 @@ enum AcrTls {
             } else if (tlsHelloShare(hello, group) == "" ||
                 !(hello[1] == sid) ||
                 tlsServerPick(hello, cfg) == 0 ||
-                !(i64Member(cipher, hello[2]) != nil)) {
+                !((i64Member(cipher, hello[2])) != nil)) {
                 return tlsAbort(fd)
             } else {
                 return tlsServerHello(
@@ -1881,7 +1881,7 @@ enum AcrTls {
                 }
             }
         }()
-        precondition(pair(i64, tlsserverticket) != nil, "ensures contract failed")
+        precondition((pair(i64, tlsserverticket)) != nil, "ensures contract failed")
         return result
     }
 
@@ -2072,7 +2072,7 @@ enum AcrTls {
             return tlsAbort(fd)
         } else {
             let finHash = tlsTh(cipher, ftr)
-            if !(tlsFinishedOk(fin[0], hk["c-hs"], finHash) != nil) {
+            if !((tlsFinishedOk(fin[0], hk["c-hs"], finHash)) != nil) {
                 return tlsAbort(fd)
             } else {
                 let hs = hk["hs-secret"]
@@ -2151,7 +2151,7 @@ enum AcrTls {
                 return e + 1
             }
         }())
-        if ((!(lane == 0) && !(lane == dir)) || !(acrTcpOwnerCas(c.fd, lane, e, next) != nil)) {
+        if ((!(lane == 0) && !(lane == dir)) || !((acrTcpOwnerCas(c.fd, lane, e, next)) != nil)) {
             return nil
         } else if (!retire && next == -1) {
             return tlsAbortConnBang(c)
@@ -2328,7 +2328,7 @@ enum AcrTls {
     // !caps: !io
     static func acrTlsHandoffDuplex(_ conn: TLSConnection) -> (TLSConnection, TLSConnection)? {
         let m = conn.meta
-        if (m.lane == 0 && acrTcpOwnerCas(conn.fd, 0, m.epoch, -2) != nil) {
+        if (m.lane == 0 && (acrTcpOwnerCas(conn.fd, 0, m.epoch, -2)) != nil) {
             let cli = conn.client
             let mTx0 = (cli != nil ? tlsconnmetaWithSSecSlot(tlsconnmetaWithSKeySlot(m, 0), 0) : tlsconnmetaWithCSecSlot(tlsconnmetaWithCKeySlot(m, 0), 0))
             let mRx0 = (cli != nil ? tlsconnmetaWithCSecSlot(tlsconnmetaWithCKeySlot(m, 0), 0) : tlsconnmetaWithSSecSlot(tlsconnmetaWithSKeySlot(m, 0), 0))
@@ -2569,7 +2569,7 @@ enum AcrTls {
                 }
             }
         }()
-        precondition(tuple(tlsrecord, str, i64) != nil, "ensures contract failed")
+        precondition((tuple(tlsrecord, str, i64)) != nil, "ensures contract failed")
         return result
     }
 

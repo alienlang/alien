@@ -66,7 +66,7 @@ fun xaXaoCollectPrivRmap(forms: Any?, uid: Any?, rmap: Any?): Any? {
             if (hn == "def-" || hn == "defun-local") {
                 val sig = xaSplitDefunSig(f.second.second.second)
                 val nm = stringDowncase(fn.toString())
-                if (nth(2L, sig) != null) {
+                if ((nth(2L, sig)) != null) {
                     return xaXaoCollectPrivRmap(forms.second, uid, rmap)
                 } else {
                     val mangled = sym("__xam_p" + uid.toString() + "_" + nm)
@@ -555,7 +555,7 @@ fun xaXaoArwDefForm(f: Any?, rmap: Any?): Any? {
         val sig = xaSplitDefunSig(f.second.second.second)
         val nret = if (sig.first != null) xaXaoArwRet(nth(1L, sig), rmap, lex) else null
         val nbody = xaXaoArwExprs(nth(4L, sig), rmap, lex, null)
-        val withcap = if (nth(2L, sig) != null) Pair(nth(3L, sig), nbody) else nbody
+        val withcap = if ((nth(2L, sig)) != null) Pair(nth(3L, sig), nbody) else nbody
         val nrest = if (sig.first != null) Pair("->", Pair(nret, withcap)) else withcap
         return Pair(outHd, Pair(outHdr, Pair(nps, nrest)))
     }
@@ -596,7 +596,7 @@ fun xaXaoCollectPubRmap(forms: Any?, uid: Any?, rmap: Any?): Any? {
             if (hn == "def" || hn == "defun") {
                 val sig = xaSplitDefunSig(f.second.second.second)
                 val nm = stringDowncase(fn.toString())
-                if (nth(2L, sig) != null) {
+                if ((nth(2L, sig)) != null) {
                     return xaXaoCollectPubRmap(forms.second, uid, rmap)
                 } else {
                     val mangled = sym("__xam_p" + uid.toString() + "_" + nm)
@@ -641,7 +641,7 @@ fun xaXaoSplitUnitMacs(forms: Any?, modExps: Any?, privMacs: Any?, expMacs: Any?
             xaProperListP(f) != null &&
             xaListLen(f) >= 4L &&
             symbolp(nth(1L, f))) {
-            if (xaXaoMacExportedP(f, modExps) != null) {
+            if ((xaXaoMacExportedP(f, modExps)) != null) {
                 return xaXaoSplitUnitMacs(forms.second, modExps, privMacs, Pair(f, expMacs), otherForms)
             } else {
                 return xaXaoSplitUnitMacs(forms.second, modExps, Pair(f, privMacs), expMacs, otherForms)
@@ -744,7 +744,7 @@ fun xaXaoExpandPrivModMacsWith(um: Any?, modExps: Any?, sibForms: Any?): Any? {
         return um
     } else {
         val pmset = (xaUmacCollectMacros(pmacs, null, null)).first
-        if ((xaUmacMentionsAny(emacs, pmset) != null || xaUmacMentionsAny(others, pmset) != null) == null) {
+        if (((xaUmacMentionsAny(emacs, pmset)) != null || (xaUmacMentionsAny(others, pmset)) != null) == null) {
             return um
         } else {
             val startId = xaUmacMaxMgLoop(listOf(sibForms, um), 0L) + 1L
@@ -780,7 +780,7 @@ fun xaXaoIndexUnitHelpers(forms: Any?, uid: Any?, rmap: Any?, hmap: Any?, tmap: 
                     xaListLen(f) >= 4L &&
                     (xaDefHdrName(nth(1L, f))) != null) -> {
                     val sig = xaSplitDefunSig(f.second.second.second)
-                    if (nth(2L, sig) != null) {
+                    if ((nth(2L, sig)) != null) {
                         return xaXaoIndexUnitHelpers(forms.second, uid, rmap, hmap, tmap, privRaw, pubRaw)
                     } else {
                         val origNm = stringDowncase((xaDefHdrName(nth(1L, f))).toString())
@@ -869,7 +869,7 @@ fun xaXaoCollectUnitMacs(forms: Any?, uid: Any?, modExps: Any?, rmap: Any?, mset
                     }
                     else -> {
                         val _pchk = xaUmacParseParamsLoop(nth(2L, f), null, null, mnm)
-                        if (xaXaoMacExportedP(f, modExps) != null) {
+                        if ((xaXaoMacExportedP(f, modExps)) != null) {
                             val nf = xaXaoArwMacForm(f, rmap)
                             return xaXaoCollectUnitMacs(
                                 forms.second,
@@ -948,7 +948,7 @@ fun xaXaoOtherModMetas(forms: Any?, allMods: Any?, acc: Any?): Any? {
     } else {
         val m = allMods.first
         val mnm = stringDowncase(nth(1L, m))
-        if (xaXaoUnitDefinesModP(forms, mnm) != null) {
+        if ((xaXaoUnitDefinesModP(forms, mnm)) != null) {
             return xaXaoOtherModMetas(forms, allMods.second, acc)
         } else {
             return xaXaoOtherModMetas(forms, allMods.second, Pair(m, acc))
@@ -1238,7 +1238,7 @@ fun xaXaoPass1bWave(uinfos: Any?, pubRmap0: Any?, hmap: Any?, tmap: Any?, pubRaw
                 null,
                 rmap
             )).first
-            val blocked = (force == null && xaXaoHasPendingSibP(h0, uid, pending) != null)
+            val blocked = (force == null && (xaXaoHasPendingSibP(h0, uid, pending)) != null)
             if (blocked != null) {
                 return xaXaoPass1bWave(
                     uinfos.second,
@@ -1589,10 +1589,10 @@ fun xaXaoTaggedExtraSyms(hf: Any?, hmap: Any?): Any? {
 
 // Record an unresolved type reference into `ext` unless it is a builtin type name.
 private fun xaXaoExtPutType(nm: Any?, ext: Any?): Any? {
-    if (xaStrIn(
+    if ((xaStrIn(
         nm, "i64", "f64", "bool", "str", "sym", "any", "vec", "list", "map", "pair",
         "pvec", "slice", "fn"
-    ) != null) {
+    )) != null) {
         return ext
     } else {
         return xaAvlPut(nm, true, ext)
@@ -1862,7 +1862,7 @@ fun xaXaoPickGenMacs(forms: Any?, uid: Any?, modExps: Any?, rmap: Any?, mset: An
                     }
                     else -> {
                         val _pchk = xaUmacParseParamsLoop(nth(2L, f), null, null, mnm)
-                        if (xaXaoMacExportedP(f, modExps) != null) {
+                        if ((xaXaoMacExportedP(f, modExps)) != null) {
                             val nf = xaXaoArwMacForm(f, rmap)
                             return xaXaoPickGenMacs(
                                 forms.second,
@@ -2267,7 +2267,7 @@ fun xaXaoCheckUnitSrcs(srcs: Any?, n: Any?): Any? {
 // Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
 fun xaXaoParseUnitWorker(s: Any?): Any? {
     val parsed = xaStdParseLisp(s)
-    if (xaAstExceedsDepthP(parsed, 200L) != null) {
+    if ((xaAstExceedsDepthP(parsed, 200L)) != null) {
         return "__xa_deep_unit"
     } else {
         return parsed
@@ -2453,7 +2453,7 @@ fun xaXaoReadPreTypes(entries: Any?, acc: Any?): Any? {
                 pairp(e.second) &&
                 e.second.second == null &&
                 numberp(nth(1L, e)) &&
-                xaFixnumFits(nth(1L, e)) != null &&
+                (xaFixnumFits(nth(1L, e))) != null &&
                 nth(1L, e) >= 0L) {
                 return xaXaoReadPreTypes(entries.second, xaAvlPut(stringDowncase(e.first), nth(1L, e), acc))
             } else {
@@ -2703,7 +2703,7 @@ fun xaAirAddDefLblsLoop(defs: Any?, sigs: Any?, m: Any?): Any? {
         defs == null -> {
             return m
         }
-        xaSbHasP(nth(0L, defs.first), m) != null -> {
+        (xaSbHasP(nth(0L, defs.first), m)) != null -> {
             return xaAirAddDefLblsLoop(defs.second, sigs, m)
         }
         else -> {
@@ -2758,7 +2758,7 @@ fun xaAirExtraPubStdP(nm: Any?): Any? {
 fun xaAirEmbeddedStdFnP(nm: Any?, locals: Any?): Any? {
     val n = nm.size
     return ((n >= 7L && sub(nm, 0L, 7L) == "xa-std-") ||
-        (n >= 8L && sub(nm, 0L, 8L) == "xa-pvec-" && xaSbGetVal(nm, locals) != null) ||
+        (n >= 8L && sub(nm, 0L, 8L) == "xa-pvec-" && (xaSbGetVal(nm, locals)) != null) ||
         xaStdTwinNameP(nm) != null ||
         xaPubStdNameP(nm) != null ||
         xaAirExtraPubStdP(nm) != null)
@@ -2773,7 +2773,7 @@ fun xaAirCollectUserRoots(names: Any?, locals: Any?, acc: Any?): Any? {
         return xaAirCollectUserRoots(
             names.second,
             locals,
-            if (xaAirEmbeddedStdFnP(nm, locals) != null) acc else Pair(nm, acc)
+            if ((xaAirEmbeddedStdFnP(nm, locals)) != null) acc else Pair(nm, acc)
         )
     }
 }
@@ -2950,8 +2950,8 @@ fun xaAirShakePubRoots(names: Any?, locals: Any?, st: Any?, acc: Any?): Any? {
         val localP = xaSbGetVal(nm, locals)
         val keep = (xaTrmImplFnP(nm) != null ||
             (localP == null &&
-                (!(xaAirEmbeddedStdFnP(nm, locals) != null) ||
-                    (xaPubStdNameP(nm) != null && xaSbGetVal(" ?user_std:" + nm, st) != null))))
+                (!((xaAirEmbeddedStdFnP(nm, locals)) != null) ||
+                    (xaPubStdNameP(nm) != null && (xaSbGetVal(" ?user_std:" + nm, st)) != null))))
         return xaAirShakePubRoots(names.second, locals, st, if (keep != null) Pair(nm, acc) else acc)
     }
 }
@@ -2999,8 +2999,8 @@ fun xaAirDroppedUserFns(names: Any?, kept: Any?, locals: Any?, st: Any?, acc: An
         (pairp(kept) && names.first == kept.first) -> {
             return xaAirDroppedUserFns(names.second, kept.second, locals, st, acc)
         }
-        (xaAirEmbeddedStdFnP(names.first, locals) != null &&
-            !(xaSbGetVal(" ?user_std:" + names.first, st) != null)) -> {
+        ((xaAirEmbeddedStdFnP(names.first, locals)) != null &&
+            !((xaSbGetVal(" ?user_std:" + names.first, st)) != null)) -> {
             return xaAirDroppedUserFns(names.second, kept, locals, st, acc)
         }
         else -> {
@@ -3250,17 +3250,17 @@ fun xaAirOptHlMergeLoop(resVec: Any?, idx: Any?, n: Any?, accRev: Any?): Any? {
 fun xaAirPtwForbidAttrP(fn: Any?): Any? {
     val attrs = xaAirFnAttrs(fn)
     val fname = xaAirFnName(fn)
-    return (xaAirVHasAttrP(attrs, "raw-f64-v2") != null ||
-        xaAirVHasAttrP(attrs, "raw-mv") != null ||
-        xaAirVHasAttrP(attrs, "wproof-body") != null ||
-        xaAirVHasAttrP(attrs, "no-tc") != null ||
-        xaAirVHasAttrP(attrs, "isr") != null ||
-        xaAirVHasAttrP(attrs, "noguard") != null ||
-        xaAirVHasAttrP(attrs, "abi-entry") != null ||
-        xaAirVHasAttrP(attrs, "prof") != null ||
-        xaAirVHasAttrP(attrs, "prof-id") != null ||
-        xaAirVHasAttrP(attrs, "prof-fid") != null ||
-        xaAirVHasAttrP(attrs, "trace") != null ||
+    return ((xaAirVHasAttrP(attrs, "raw-f64-v2")) != null ||
+        (xaAirVHasAttrP(attrs, "raw-mv")) != null ||
+        (xaAirVHasAttrP(attrs, "wproof-body")) != null ||
+        (xaAirVHasAttrP(attrs, "no-tc")) != null ||
+        (xaAirVHasAttrP(attrs, "isr")) != null ||
+        (xaAirVHasAttrP(attrs, "noguard")) != null ||
+        (xaAirVHasAttrP(attrs, "abi-entry")) != null ||
+        (xaAirVHasAttrP(attrs, "prof")) != null ||
+        (xaAirVHasAttrP(attrs, "prof-id")) != null ||
+        (xaAirVHasAttrP(attrs, "prof-fid")) != null ||
+        (xaAirVHasAttrP(attrs, "trace")) != null ||
         xaAirWproofWorkerSymP(fname) != null)
 }
 
@@ -3272,7 +3272,7 @@ private fun xaAirPtwMaskFns(fns: Any?, acc: Any?, origs: Any?): Any? {
     } else {
         val fn = fns.first
         val attrs = xaAirFnAttrs(fn)
-        if (xaAirPtwForbidAttrP(fn) != null && !(xaAirVHasAttrP(attrs, "ffi-export") != null)) {
+        if (xaAirPtwForbidAttrP(fn) != null && !((xaAirVHasAttrP(attrs, "ffi-export")) != null)) {
             val mfn = xaAirMkFn(
                 xaAirFnName(fn),
                 xaAirFnParams(fn),
@@ -3452,8 +3452,8 @@ fun xaAirStripSroaEnv(fname: Any?): Any? {
     val p = us - 6L
     if (p > 0L &&
         (us + 4L) < n &&
-        stringEqAt(fname, p, "__sroa_env") != null &&
-        xaStrDigitsFromP(fname, us + 4L, n) != null) {
+        (stringEqAt(fname, p, "__sroa_env")) != null &&
+        (xaStrDigitsFromP(fname, us + 4L, n)) != null) {
         return xaAirStripSroaEnv(sub(fname, 0L, p))
     } else {
         return fname
@@ -3567,7 +3567,7 @@ fun xaAirEmitLamClosLoop(funcs: Any?, fnLblMap: Any?, topFn: Any?, funs: Any?, d
     } else {
         val afn = funcs.first
         val fname = xaAirFnName(afn)
-        if (((xaSbGet(fname, funs)) == null || xaAirLamPairP(xaSbGetVal(fname, fnLblMap)) != null) &&
+        if (((xaSbGet(fname, funs)) == null || (xaAirLamPairP(xaSbGetVal(fname, fnLblMap))) != null) &&
             !(fname == topFn)) {
             val hit = xaSbGet(fname, fnLblMap)
             if (hit == null) {
@@ -3591,7 +3591,7 @@ fun xaAirLamPairP(e: Any?): Any? {
         pairp(e.second) &&
         stringp(nth(1L, e)) &&
         (nth(1L, e)).size > 10L &&
-        stringEqAt(nth(1L, e), 0L, "xclo_lam_f") != null)
+        (stringEqAt(nth(1L, e), 0L, "xclo_lam_f")) != null)
 }
 
 // Append static closure records for all lifted AIR lambdas onto `cmod`'s data section.
@@ -4078,7 +4078,7 @@ fun xaDumpAirA64FnsEvLoop(funcs: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?
             val entry = xaCat5(
                 xaCat5("(", xaIrSexpEsc(flbl), " ", (nth(1L, nth(2L, payload))).toString(), " "),
                 (nth(2L, nth(2L, payload))).toString(),
-                if (xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard") != null) " t\n" else " nil\n",
+                if ((xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")) != null) " t\n" else " nil\n",
                 xaDumpAirA64Insts(irList),
                 xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), nth(3L, payload), ")\n")
             )
@@ -4292,19 +4292,19 @@ fun xaW13StAirChecks(bad: Any?): Any? {
         ),
         listOf("shape", "")
     )
-    val b1 = if (xaW13StAllP(good, true) != null && xaW13StAllP(badf, null) != null) b0 else Pair("fact-schema", b0)
+    val b1 = if ((xaW13StAllP(good, true)) != null && (xaW13StAllP(badf, null)) != null) b0 else Pair("fact-schema", b0)
     val b2 = run {
-        if (xaAirFactDynP(listOf("shape", "pt")) != null &&
-            !(xaAirFactDynP(listOf("len-lin", 3L)) != null) &&
-            xaAirFactPeerP(listOf("len-lin", 0L, listOf(1L, "n"))) != null &&
-            !(xaAirFactPeerP(listOf("len-lin", 3L)) != null)) {
+        if ((xaAirFactDynP(listOf("shape", "pt"))) != null &&
+            !((xaAirFactDynP(listOf("len-lin", 3L))) != null) &&
+            (xaAirFactPeerP(listOf("len-lin", 0L, listOf(1L, "n")))) != null &&
+            !((xaAirFactPeerP(listOf("len-lin", 3L))) != null)) {
             b1
         } else {
             Pair("fact-dyn-peer", b1)
         }
     }
     val p0 = xaAirParseStr(xaW13StSrc(0L))
-    val b3 = if (p0.first != null && (xaAirVerifyModOpts(p0.second, true)).first != null) b2 else Pair("clean-fixture", b2)
+    val b3 = if (p0.first != null && ((xaAirVerifyModOpts(p0.second, true)).first) != null) b2 else Pair("clean-fixture", b2)
     val b5 = xaW13StRejectChecks(
         listOf(
             listOf(1L, "reserved (abi ...) clause", "abi-clause"),
@@ -4318,7 +4318,7 @@ fun xaW13StAirChecks(bad: Any?): Any? {
         b3
     )
     val p3 = xaAirParseStr(xaW13StSrc(3L))
-    if (p3.first != null && !((xaAirVerifyModOpts(p3.second, true)).first != null)) {
+    if (p3.first != null && !(((xaAirVerifyModOpts(p3.second, true)).first) != null)) {
         return b5
     } else {
         return Pair("sdot-typing", b5)
@@ -4428,20 +4428,20 @@ fun xaW13StBeChecks(bad: Any?): Any? {
         }
     }
     val b4 = run {
-        if (xaW13StRaisesP({ xaInstSize(listOf(999L, 0L, 1L), 0L) }, "Unknown x86-64 MIR opcode: 999") != null &&
-            xaW13StRaisesP(
+        if ((xaW13StRaisesP({ xaInstSize(listOf(999L, 0L, 1L), 0L) }, "Unknown x86-64 MIR opcode: 999")) != null &&
+            (xaW13StRaisesP(
                 { xaEncInstRaw(listOf(999L, 0L, 1L, 0L), 0L, emptyMap(), null) },
                 "Unknown x86-64 MIR opcode"
-            ) != null &&
-            xaW13StRaisesP(
+            )) != null &&
+            (xaW13StRaisesP(
                 { xaEncInstRaw(listOf(146L, 0L, 1L), 0L, emptyMap(), null) },
                 "Unknown x86-64 MIR opcode"
-            ) != null &&
-            xaW13StRaisesP(
+            )) != null &&
+            (xaW13StRaisesP(
                 { xaEncInstRaw(listOf(-1L, 0L), 0L, emptyMap(), null) },
                 "Unknown x86-64 MIR opcode"
-            ) != null &&
-            xaW13StRaisesP({ xaGasInst(listOf(999L, 0L, 1L, 2L)) }, "Unknown x86-64 MIR opcode") != null &&
+            )) != null &&
+            (xaW13StRaisesP({ xaGasInst(listOf(999L, 0L, 1L, 2L)) }, "Unknown x86-64 MIR opcode")) != null &&
             xaInstSize(listOf(66L, 1L), 0L) == 3L &&
             xaEncChunksLen(xaEncInstRaw(listOf(66L, 1L), 0L, emptyMap(), null), 0L) == 3L &&
             xaGasInst(listOf(37L, 1L, 2L)) == "  imul rcx, rdx\n") {
@@ -4477,10 +4477,10 @@ fun xaW13StLayoutChecks(bad: Any?): Any? {
         xaAirIntRetSlot(la, 2L) == listOf("gpr", "x1") &&
         xaAirIntRetSlot(lx, 4L) == listOf("mv-root", 0L) &&
         xaAirIntRetSlot(lx, 5L) == listOf("fp", "xmm0") &&
-        xaAirIntFpArgRegP(null, 7L) != null &&
-        !(xaAirIntFpArgRegP(null, 8L) != null) &&
-        xaAirIntFpArgRegP(la, 7L) != null &&
-        !(xaAirIntFpRetRegP(la, 8L) != null) &&
+        (xaAirIntFpArgRegP(null, 7L)) != null &&
+        !((xaAirIntFpArgRegP(null, 8L)) != null) &&
+        (xaAirIntFpArgRegP(la, 7L)) != null &&
+        !((xaAirIntFpRetRegP(la, 8L)) != null) &&
         (xaAirIntCallLayout(null, a64)) == null)
     if (ok != null) {
         return bad
@@ -4625,7 +4625,7 @@ private fun xaAirShakeScanU(stk: Any?, work: Any?, funs: Any?, vis: Map<Any?, An
                 } else {
                     val nm = symbolToString(expr)
                     val ns: Map<Any?, Any?> = (seen + (expr to true)) // !unique
-                    if (xaSbHasP(nm, funs) != null && !vis.containsKey(nm)) {
+                    if ((xaSbHasP(nm, funs)) != null && !vis.containsKey(nm)) {
                         return xaAirShakeScanU(rem, Pair(nm, work), funs, (vis + (nm to true)), ns, stopAt)
                     } else {
                         return xaAirShakeScanU(rem, work, funs, vis, ns, stopAt)
@@ -4647,7 +4647,7 @@ private fun xaAirShakeScanU(stk: Any?, work: Any?, funs: Any?, vis: Map<Any?, An
                     }
                     (hd == "__xa_ffi_cb" && pairp(args) && stringp(args.first)) -> {
                         val nm = args.first
-                        if (xaSbHasP(nm, funs) != null && !vis.containsKey(nm)) {
+                        if ((xaSbHasP(nm, funs)) != null && !vis.containsKey(nm)) {
                             return xaAirShakeScanU(rem, Pair(nm, work), funs, (vis + (nm to true)), seen, stopAt)
                         } else {
                             return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
@@ -4706,7 +4706,7 @@ private fun xaAirShakeScanU(stk: Any?, work: Any?, funs: Any?, vis: Map<Any?, An
                         } else {
                             val nm = symbolToString(hd)
                             val ns: Map<Any?, Any?> = (seen + (hd to true)) // !unique
-                            if (xaSbHasP(nm, funs) != null && !vis.containsKey(nm)) {
+                            if ((xaSbHasP(nm, funs)) != null && !vis.containsKey(nm)) {
                                 return xaAirShakeScanU(s1, Pair(nm, work), funs, (vis + (nm to true)), ns, stopAt)
                             } else {
                                 return xaAirShakeScanU(s1, work, funs, vis, ns, stopAt)
@@ -4725,7 +4725,7 @@ private fun xaAirShakeSeed2U(names1: Any?, names2: Any?, tops: Any?, funs: Any?,
     when {
         pairp(names1) -> {
             val nm = names1.first
-            if (xaSbHasP(nm, funs) != null && !vis.containsKey(nm)) {
+            if ((xaSbHasP(nm, funs)) != null && !vis.containsKey(nm)) {
                 return xaAirShakeSeed2U(
                     names1.second,
                     names2,
@@ -4741,7 +4741,7 @@ private fun xaAirShakeSeed2U(names1: Any?, names2: Any?, tops: Any?, funs: Any?,
         }
         pairp(names2) -> {
             val nm = names2.first
-            if (xaSbHasP(nm, funs) != null && !vis.containsKey(nm)) {
+            if ((xaSbHasP(nm, funs)) != null && !vis.containsKey(nm)) {
                 return xaAirShakeSeed2U(null, names2.second, tops, funs, (vis + (nm to true)), Pair(nm, work), stopAt)
             } else {
                 return xaAirShakeSeed2U(null, names2.second, tops, funs, vis, work, stopAt)

@@ -87,10 +87,10 @@ fun xaModRwRetSig(rawret: Any?, lex: Any?, env: Any?): Any? {
         val resIsTp = (fntps != null && (xaSbHasP("result", fntps)) != null)
         val mentRes = (resIsTp == null && xaRetMentionsResultP(p0) != null)
         when {
-            (pairp(t0) && xaRefRetPredFormP(p0, xaModResultTn(env), fntps) != null) -> {
+            (pairp(t0) && (xaRefRetPredFormP(p0, xaModResultTn(env), fntps)) != null) -> {
                 return listOf(xaModRwTypeLex(t0, fntps, env, rlex), xaModRwExpr(p0, rlex, env))
             }
-            xaModRetResultP(t0, p0, env, fntps) != null -> {
+            (xaModRetResultP(t0, p0, env, fntps)) != null -> {
                 return listOf(xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env))
             }
             pairp(p0) == null -> {
@@ -99,20 +99,20 @@ fun xaModRwRetSig(rawret: Any?, lex: Any?, env: Any?): Any? {
             symbolp(t0) -> {
                 val ts = stringDowncase(t0.toString())
                 if (xaXifLenvecRetP(rawret) != null ||
-                    xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record") != null) {
+                    (xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) != null) {
                     return xaModRwTypeLex(
                         rawret,
                         fntps,
                         env,
-                        if (xaStrIn(ts, "values", "?", "record", "!record") != null) rlex else null
+                        if ((xaStrIn(ts, "values", "?", "record", "!record")) != null) rlex else null
                     )
                 } else {
                     val ar = xaModTypeArity(t0, env)
                     if ((ar != null && ar == 1L && mentRes == null) ||
-                        (xaStrIn(ts, "list", "vec", "pvec", "!vec", "future", "pid") != null &&
+                        ((xaStrIn(ts, "list", "vec", "pvec", "!vec", "future", "pid")) != null &&
                             mentRes == null &&
                             (xaRetPredHeadCtxP(p0, listOf("env", env))) == null) ||
-                        xaModCtrSpecP(rawret, fntps, env) != null) {
+                        (xaModCtrSpecP(rawret, fntps, env)) != null) {
                         return xaModRwTypeLex(rawret, fntps, env, rlex)
                     } else {
                         return listOf(xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env))
@@ -709,7 +709,7 @@ fun xaModRwImplMethod(d: Any?, curmod: Any?, env: Any?, tdisp: Any?): Any? {
     if ((pairp(d) &&
         symbolp(d.first) &&
         xaProperListP(d) != null &&
-        xaStrIn(stringDowncase(d.first.toString()), "def", "defun", "def-", "defun-local") != null &&
+        (xaStrIn(stringDowncase(d.first.toString()), "def", "defun", "def-", "defun-local")) != null &&
         pairp(d.second) &&
         symbolp(nth(1L, d)) &&
         (nth(1L, d)) != null &&
@@ -1505,11 +1505,11 @@ fun xaModValidMetaP(m: Any?): Any? {
         symbolp(m.first) &&
         stringDowncase(m.first.toString()) == "__xa_mod_meta" &&
         stringp(nth(1L, m)) &&
-        xaModValidNameP(stringDowncase(nth(1L, m))) != null &&
-        xaModValidStrListP(nth(2L, m)) != null &&
-        xaModValidTypListP(nth(3L, m)) != null &&
-        xaModValidStrListP(nth(4L, m)) != null &&
-        xaModValidStrListP(nth(5L, m)) != null)
+        (xaModValidNameP(stringDowncase(nth(1L, m)))) != null &&
+        (xaModValidStrListP(nth(2L, m))) != null &&
+        (xaModValidTypListP(nth(3L, m))) != null &&
+        (xaModValidStrListP(nth(4L, m))) != null &&
+        (xaModValidStrListP(nth(5L, m))) != null)
 }
 
 // Inserts every lowercased string in `xs` into an AVL map bound to `val`.
@@ -1594,7 +1594,7 @@ fun xaModExportedNullaries(ks: Any?, adtset: Any?, expmap: Any?, acc: Any?): Any
         return reverse(acc)
     } else {
         val k = ks.first
-        if ((xaSbHasP(k, expmap)) != null && xaModIsNullaryAdtP(k, adtset) != null) {
+        if ((xaSbHasP(k, expmap)) != null && (xaModIsNullaryAdtP(k, adtset)) != null) {
             return xaModExportedNullaries(ks.second, adtset, expmap, Pair(k, acc))
         } else {
             return xaModExportedNullaries(ks.second, adtset, expmap, acc)
@@ -1757,7 +1757,7 @@ fun xaModAnyVmetaPubP(vmeta: Any?, pubSet: Any?, pubKeys: Any?): Any? {
         val vpfx = vname + "-"
         if ((xaSbHasP(vname, pubSet)) != null ||
             (xaSbHasP(vname + "-p", pubSet)) != null ||
-            xaModAnyKeyPrefixP(pubKeys, vpfx, vpfx.length) != null) {
+            (xaModAnyKeyPrefixP(pubKeys, vpfx, vpfx.length)) != null) {
             return true
         } else {
             return xaModAnyVmetaPubP(vmeta.second, pubSet, pubKeys)
@@ -1785,7 +1785,7 @@ fun xaModFilterPubMetas(metas: Any?, privmap: Any?, pubSet: Any?, pubKeys: Any?,
                     mh == "__xa_type_meta" -> {
                         ((xaSbHasP(nm, privmap)) == null || inSig != null)
                     }
-                    xaStrIn(mh, "__xa_struct_meta", "__xa_newtype_meta") != null -> {
+                    (xaStrIn(mh, "__xa_struct_meta", "__xa_newtype_meta")) != null -> {
                         if ((xaSbHasP(nm, privmap)) == null || inSig != null) {
                             true
                         } else {
@@ -1794,7 +1794,7 @@ fun xaModFilterPubMetas(metas: Any?, privmap: Any?, pubSet: Any?, pubKeys: Any?,
                             val spfx = nm + "-"
                             ((xaSbHasP(mk, pubSet)) != null ||
                                 (xaSbHasP(nm + "-p", pubSet)) != null ||
-                                xaModAnyKeyPrefixP(pubKeys, spfx, spfx.length) != null)
+                                (xaModAnyKeyPrefixP(pubKeys, spfx, spfx.length)) != null)
                         }
                     }
                     mh == "__xa_data_meta" -> {
@@ -1802,7 +1802,7 @@ fun xaModFilterPubMetas(metas: Any?, privmap: Any?, pubSet: Any?, pubKeys: Any?,
                             true
                         } else {
                             ((xaSbHasP(nm + "-p", pubSet)) != null ||
-                                (pairp(m.second.second.second) && xaModAnyVmetaPubP(nth(3L, m), pubSet, pubKeys) != null))
+                                (pairp(m.second.second.second) && (xaModAnyVmetaPubP(nth(3L, m), pubSet, pubKeys)) != null))
                         }
                     }
                     else -> {
@@ -2285,7 +2285,7 @@ fun xaModChkPrivLoopEx(stk: Any?, privmap: Any?, ownmod: Any?, chkTypesP: Any?):
                             val _tok = run {
                                 if (chkTypesP != null) {
                                     val ts0 = xaModPushParamTypes(nth(0L, lh), null)
-                                    val ts1 = if (nth(2L, lh) != null) Pair(nth(3L, lh), ts0) else ts0
+                                    val ts1 = if ((nth(2L, lh)) != null) Pair(nth(3L, lh), ts0) else ts0
                                     xaModChkPrivQuote(ts1, privmap, ownmod)
                                 } else {
                                     true
@@ -2449,7 +2449,7 @@ fun xaModChkMtopInnerDef(inner: Any?): Any? {
                     return xaModChkMtopMembers(hn, inner)
                 }
             }
-            xaStrIn(hn, "trait", "impl", "extern-c") != null -> {
+            (xaStrIn(hn, "trait", "impl", "extern-c")) != null -> {
                 return xaModChkNamesOwn(xaModDeclNames(hn, inner), null)
             }
             else -> {
@@ -2527,7 +2527,7 @@ fun xaModImplMembers(xs: Any?, acc: Any?): Any? {
                 if (pairp(x) &&
                     symbolp(x.first) &&
                     x.first != null &&
-                    xaStrIn(stringDowncase(x.first.toString()), "def", "defun", "def-", "defun-local") != null &&
+                    (xaStrIn(stringDowncase(x.first.toString()), "def", "defun", "def-", "defun-local")) != null &&
                     pairp(x.second) &&
                     symbolp(nth(1L, x)) &&
                     (nth(1L, x)) != null) {
@@ -2693,7 +2693,7 @@ fun xaModEnforceLoop(forms: Any?, privmap: Any?, hasauth: Any?, authcounts: Any?
                     val _ok = xaModChkExportPriv(f.second, privmap)
                     return xaModEnforceLoop(forms.second, privmap, hasauth, authcounts, chkTypesP, Pair(f, acc))
                 }
-                xaStrIn(hn, "trait", "impl", "extern-c") != null -> {
+                (xaStrIn(hn, "trait", "impl", "extern-c")) != null -> {
                     val names = xaModDeclNames(hn, f)
                     val own = if (names == null || hn == "extern-c") null else xaTrNameMod(names.first)
                     val _m = xaModChkNamesOwn(names, own)
@@ -2702,7 +2702,7 @@ fun xaModEnforceLoop(forms: Any?, privmap: Any?, hasauth: Any?, authcounts: Any?
                     val _ok = xaModChkPrivLoopEx(listOf(f), privmap, own, chkTypesP)
                     return xaModEnforceLoop(forms.second, privmap, hasauth, cr.second, chkTypesP, Pair(f, acc))
                 }
-                xaStrIn(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta") != null -> {
+                (xaStrIn(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta")) != null -> {
                     if (hasauth != null &&
                         pairp(f.second) &&
                         stringp(nth(1L, f)) &&
@@ -2822,7 +2822,7 @@ fun xaModGenScan(rest: Any?, units: Any?, seen: Any?, pins: Any?, decls: Any?): 
         val hn = xaModGenHead(f)
         val r = run {
             when {
-                xaStrIn(hn, "def", "def-", "defun", "defun-local") != null -> {
+                (xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null -> {
                     val nm = xaModGenHdrStr(f)
                     if (nm == "" || stringFind(nm, "/", 0L) >= 0L) {
                         Pair(seen, pins)
@@ -2830,7 +2830,7 @@ fun xaModGenScan(rest: Any?, units: Any?, seen: Any?, pins: Any?, decls: Any?): 
                         xaModGenNote(
                             nm,
                             own,
-                            Pair(if (xaStrIn(hn, "def", "defun") != null) "def" else "def-", f.second),
+                            Pair(if ((xaStrIn(hn, "def", "defun")) != null) "def" else "def-", f.second),
                             units,
                             seen,
                             pins,
@@ -2838,7 +2838,7 @@ fun xaModGenScan(rest: Any?, units: Any?, seen: Any?, pins: Any?, decls: Any?): 
                         )
                     }
                 }
-                xaStrIn(hn, "struct", "defstruct", "data") != null -> {
+                (xaStrIn(hn, "struct", "defstruct", "data")) != null -> {
                     val _m = xaModChkDeclMembers(hn, f, decls)
                     xaModGenNoteAll(
                         xaModGenDeclNames(hn, f, decls),
@@ -2886,10 +2886,10 @@ fun xaModGenNote(nm: Any?, own: Any?, form: Any?, units: Any?, seen: Any?, pins:
         else -> {
             val e = hit.second
             val pins1 = if (pins != null || nth(3L, e) == form) pins else listOf(xaModGenPins(units, null, decls))
-            if (xaModGenSameP(nth(3L, e), form, pins1.first) != null) {
-                return Pair(if (nth(1L, e) != null) seen else xaAvlPut(nm, listOf(nth(0L, e), true, own, nth(3L, e)), seen), pins1)
+            if ((xaModGenSameP(nth(3L, e), form, pins1.first)) != null) {
+                return Pair(if ((nth(1L, e)) != null) seen else xaAvlPut(nm, listOf(nth(0L, e), true, own, nth(3L, e)), seen), pins1)
             } else {
-                error("Module error: generated definition `" + nm + "` in " + xaModGenScope(own) + " conflicts with the one in " + xaModGenScope(if (nth(1L, e) != null && own == nth(0L, e)) nth(2L, e) else nth(0L, e)) + " (macro-generated definition names are global; give each expansion a distinct name)")
+                error("Module error: generated definition `" + nm + "` in " + xaModGenScope(own) + " conflicts with the one in " + xaModGenScope(if ((nth(1L, e)) != null && own == nth(0L, e)) nth(2L, e) else nth(0L, e)) + " (macro-generated definition names are global; give each expansion a distinct name)")
             }
         }
     }
@@ -2938,7 +2938,7 @@ fun xaModGenSfields(hdr: Any?, r2: Any?, decls: Any?): Any? {
         (symbolp(f0.first) &&
             pairp(f0.second) &&
             xaRefFieldTailOkP(f0.second.second) != null &&
-            xaModGenSureTypeP(nth(1L, f0), hdr, decls) != null) -> {
+            (xaModGenSureTypeP(nth(1L, f0), hdr, decls)) != null) -> {
             return r2
         }
         else -> {
@@ -2961,7 +2961,7 @@ fun xaModGenSureTypeP(x: Any?, hdr: Any?, decls: Any?): Any? {
                 (s.length > 1L && s[0] == 33L) ||
                 xaModGenBuiltinTypeP(s) != null ||
                 (xaAvlGet(s, decls)) != null ||
-                (pairp(hdr) && xaModGenSymInP(s, hdr.second) != null))
+                (pairp(hdr) && (xaModGenSymInP(s, hdr.second)) != null))
         }
         else -> {
             return null
@@ -2973,10 +2973,10 @@ fun xaModGenSureTypeP(x: Any?, hdr: Any?, decls: Any?): Any? {
 // `num` and `number`, types even when a declaration shadows them) but the keywords `xa-is-type-expr-loop` refuses.
 fun xaModGenBuiltinTypeP(s: Any?): Any? {
     return (xaPrimTypeNameP(s) != null &&
-        !(xaStrIn(
+        !((xaStrIn(
             s, "values", "struct", "data", "type", "module", "import", "t", "nil", "_",
             "?", "or", "tuple"
-        ) != null))
+        )) != null))
 }
 
 // The lowercase names (a set) of the struct, defstruct, data and type declarations the struct reader knows as declared
@@ -2991,7 +2991,7 @@ fun xaModGenDecls(forms: Any?, acc: Any?): Any? {
         val declP = (pairp(f) &&
             symbolp(f.first) &&
             pairp(f.second) &&
-            xaStrIn(stringDowncase(f.first.toString()), "struct", "defstruct", "data", "type") != null)
+            (xaStrIn(stringDowncase(f.first.toString()), "struct", "defstruct", "data", "type")) != null)
         val nm = if (declP != null) xaModGenHdrStr(f) else ""
         return xaModGenDecls(forms.second, if (nm == "") acc else xaAvlPut(nm, true, acc))
     }
@@ -3104,10 +3104,10 @@ fun xaModGenVariantNames(vars: Any?, acc: Any?): Any? {
 // own expansion's quoted tag, never compare equal.
 fun xaModGenSameP(a: Any?, b: Any?, pins: Any?): Any? {
     return (a == b ||
-        xaMpmTokensEq(
+        (xaMpmTokensEq(
             xaModGenCanon(listOf(a), null, null, 0L, pins),
             xaModGenCanon(listOf(b), null, null, 0L, pins)
-        ) != null)
+        )) != null)
 }
 
 // `xa-mpm-canon-loop` keeping every symbol of `pins` (lowercase names) as a plain symbol.
@@ -3167,10 +3167,10 @@ fun xaModGenPins(units: Any?, acc: Any?, decls: Any?): Any? {
             units.second,
             run {
                 when {
-                    xaStrIn(hn, "def", "def-", "defun", "defun-local") != null -> {
+                    (xaStrIn(hn, "def", "def-", "defun", "defun-local")) != null -> {
                         xaModGenPinWalk(listOf(Pair(f, null)), xaModGenPinStrs(listOf(xaModGenHdrStr(f)), acc))
                     }
-                    xaStrIn(hn, "struct", "defstruct", "data") != null -> {
+                    (xaStrIn(hn, "struct", "defstruct", "data")) != null -> {
                         xaModGenPinWalk(
                             listOf(Pair(f, null)),
                             xaModGenPinStrs(Pair(xaModGenHdrStr(f), xaModGenDeclNames(hn, f, decls)), acc)
@@ -3220,7 +3220,7 @@ fun xaModGenPinWalk(stk: Any?, acc: Any?): Any? {
                     if (d != null) xaModGenPinStrs(listOf(stringDowncase(x.toString())), acc) else acc
                 )
             }
-            xaStrIn(hn, "quote", "__xa_vec_lit") != null -> {
+            (xaStrIn(hn, "quote", "__xa_vec_lit")) != null -> {
                 return xaModGenPinWalk(Pair(Pair(x.second, true), rem), acc)
             }
             hn == "quasiquote" -> {
@@ -3241,13 +3241,13 @@ fun xaModGenPinWalk(stk: Any?, acc: Any?): Any? {
                     acc
                 )
             }
-            (xaStrIn(hn, "unquote", "unquote-splicing") != null && numberp(d)) -> {
+            ((xaStrIn(hn, "unquote", "unquote-splicing")) != null && numberp(d)) -> {
                 return xaModGenPinWalk(Pair(Pair(x.second, if (d > 1L) d - 1L else null), rem), acc)
             }
             (hn == "case" && pairp(x.second)) -> {
                 return xaModGenPinWalk(Pair(Pair(nth(1L, x), d), xaModGenPinClauses(x.second.second, d, rem)), acc)
             }
-            xaStrIn(hn, "record", "!record") != null -> {
+            (xaStrIn(hn, "record", "!record")) != null -> {
                 return xaModGenPinWalk(xaModGenPinRec(x.second, d, rem), acc)
             }
             pairp(x) -> {
@@ -3468,10 +3468,10 @@ fun xaTaValidMetaP(m: Any?): Any? {
     return (pairp(m) &&
         xaProperListP(m) != null &&
         (xaListLen(m) == 5L ||
-            (xaListLen(m) == 6L && (nth(5L, m) == true || xaRefMarkShapeP(nth(5L, m)) != null))) &&
+            (xaListLen(m) == 6L && (nth(5L, m) == true || (xaRefMarkShapeP(nth(5L, m))) != null))) &&
         symbolp(m.first) &&
         stringDowncase(m.first.toString()) == "__xa_type_meta" &&
-        run {
+        (run {
             val nm = nth(1L, m)
             val ar = nth(2L, m)
             val tps = nth(3L, m)
@@ -3482,9 +3482,9 @@ fun xaTaValidMetaP(m: Any?): Any? {
                 numberp(ar) &&
                 xaFixnumFits(ar) != null &&
                 ar >= 0L &&
-                xaTaValidTparamsP(tps, null) != null &&
+                (xaTaValidTparamsP(tps, null)) != null &&
                 xaListLen(tps) == ar)
-        } != null)
+        }) != null)
 }
 
 // Seeds the type-alias table from sibling-module `(__xa_type_meta name arity tparams target)` XIF records,
@@ -3790,7 +3790,7 @@ fun xaTaExpCont(`val`: Any?, sdmap: Any?, tamap: Any?, kstk: Any?, steps: Any?):
                 }
             }
             kind == 2L -> {
-                if (nth(3L, fr) != null) {
+                if ((nth(3L, fr)) != null) {
                     return xaTaExpCont(listOf(nth(1L, fr), nth(2L, fr), `val`, nth(4L, fr)), sdmap, tamap, rem, steps)
                 } else {
                     return xaTaExpCont(listOf(nth(1L, fr), nth(2L, fr), `val`), sdmap, tamap, rem, steps)
@@ -3889,7 +3889,7 @@ fun xaTaUnwrapNt(ty: Any?, submap: Any?, nts: Any?): Any? {
             symbolp(nth(1L, ty)) &&
             (nth(1L, ty)) != null) -> {
             val low = stringDowncase((nth(1L, ty)).toString())
-            if (xaSbHasP(low, nts) != null && (xaAvlGet(low, submap)) == null) {
+            if ((xaSbHasP(low, nts)) != null && (xaAvlGet(low, submap)) == null) {
                 return nth(1L, ty)
             } else {
                 return ty
@@ -3926,7 +3926,7 @@ fun xaTaCheckTarget(etgt: Any?, declstbl: Any?, tpset: Any?): Any? {
                 (s.length > 0L && s[0] == 33L) -> {
                     return true
                 }
-                xaPrimTypeNameInP(s, declstbl, null) != null -> {
+                (xaPrimTypeNameInP(s, declstbl, null)) != null -> {
                     if (s == "values" ||
                         s == "struct" ||
                         s == "data" ||
@@ -4197,7 +4197,7 @@ fun xaTaRwNeedExpr(x: Any?, kind: Any?, rest: Any?, stk: Any?): Any? {
             else -> {
                 val hn = hd.toString()
                 when {
-                    xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != null -> {
+                    (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != null -> {
                         return true
                     }
                     hn == "__xa_vec_lit" -> {
@@ -4268,13 +4268,13 @@ fun xaTaRwExprEval(expr: Any?, submap: Any?, sdmap: Any?, tamap: Any?, tlim: Any
                     if (pairp(args)) {
                         val lh = xaParseLambdaHdr(args)
                         val nps = xaTaRwParams(nth(0L, lh), submap, sdmap, tamap, tlim, null)
-                        val pfx = if (nth(2L, lh) != null) listOf(hd, nps, "->", xaTaRwType(nth(3L, lh), submap, sdmap, tamap, tlim)) else listOf(hd, nps)
+                        val pfx = if ((nth(2L, lh)) != null) listOf(hd, nps, "->", xaTaRwType(nth(3L, lh), submap, sdmap, tamap, tlim)) else listOf(hd, nps)
                         return xaTaRwExprList(nth(4L, lh), submap, sdmap, tamap, tlim, Pair(listOf(1L, pfx), kstk))
                     } else {
                         return xaTaRwExprCont(expr, submap, sdmap, tamap, tlim, kstk)
                     }
                 }
-                (xaStrIn(hn, "if-some", "when-some") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "if-some", "when-some")) != null && pairp(args)) -> {
                     return xaTaRwExprList(
                         args.second,
                         submap,
@@ -4284,7 +4284,7 @@ fun xaTaRwExprEval(expr: Any?, submap: Any?, sdmap: Any?, tamap: Any?, tlim: Any
                         Pair(listOf(1L, listOf(hd, xaTaRwSomeSpec(args.first, submap, sdmap, tamap, tlim))), kstk)
                     )
                 }
-                (xaStrIn(hn, "if-match", "when-match") != null && pairp(args)) -> {
+                ((xaStrIn(hn, "if-match", "when-match")) != null && pairp(args)) -> {
                     return xaTaRwExprList(
                         args.second,
                         submap,
@@ -4555,7 +4555,7 @@ fun xaTaRwRet(rawret: Any?, submap: Any?, sdmap: Any?, tamap: Any?, tlim: Any?):
                     }
                 }
                 (ts == "list" || ts == "vec" || ts == "pvec" || ts == "!vec" || ts == "future" || ts == "pid") -> {
-                    if (mentRes != null || xaRetPredHeadCtxP(p0, listOf("ta", sdmap, tamap)) != null) {
+                    if (mentRes != null || (xaRetPredHeadCtxP(p0, listOf("ta", sdmap, tamap))) != null) {
                         return listOf(
                             xaTaRwType(t0, submap, sdmap, tamap, tlim),
                             xaTaRwExprEval(p0, submap, sdmap, tamap, tlim, null)
@@ -4741,7 +4741,7 @@ fun xaTaRwTopLoop(forms: Any?, sdmap: Any?, declstbl: Any?, tamap: Any?, tlim: A
                     val hascap = nth(2L, sig)
                     val rawcap = nth(3L, sig)
                     val body = nth(4L, sig)
-                    val nbody = if (xaRwNeedLoop(0L, body, null, 1L) != null) xaTaRwExprList(body, sub0, sdmap, tamap, tlim, null) else body
+                    val nbody = if ((xaRwNeedLoop(0L, body, null, 1L)) != null) xaTaRwExprList(body, sub0, sdmap, tamap, tlim, null) else body
                     val withcap = if (hascap != null) Pair(rawcap, nbody) else nbody
                     val nrest = if (hasret != null) Pair("->", Pair(nret, withcap)) else withcap
                     return xaTaRwTopLoop(

@@ -62,7 +62,7 @@ fun xafT15PimplHdrP(a0: List<Any?>, a1: List<Any?>): Boolean {
     return (a1[0] == "list" &&
         pairp(a1[1]) &&
         pairp(a1[1].second) &&
-        run {
+        (run {
             val h1 = xafSymLow(xafItemNode(a1[1].first))
             (h1 != null &&
                 !(xafDefunHeadP(h1) != null) &&
@@ -72,18 +72,18 @@ fun xafT15PimplHdrP(a0: List<Any?>, a1: List<Any?>): Boolean {
                     (a0[0] == "list" &&
                         pairp(a0[1]) &&
                         pairp(a0[1].second) &&
-                        run {
+                        (run {
                             val vset = xafT15BareTyvarSet(a0[1], emptyMap())
                             (vset != null &&
-                                xafAnyP(a1[1].second, { it -> xafT15NodeUsesVarP(xafItemNode(it), vset) }) != null)
-                        } != null)))
-        } != null)
+                                (xafAnyP(a1[1].second, { it -> xafT15NodeUsesVarP(xafItemNode(it), vset) })) != null)
+                        }) != null)))
+        }) != null)
 }
 
 // True when a trait or impl form is N-ary (>= 2 type arguments) or carries `:type` associated-type entries,
 // preventing macro folding inside its members while preserving Wave-T11 unary folding behavior.
 fun xafT15NoFoldTraitImplP(hn: String, hdr: List<List<Any?>>, members: List<List<Any?>>): Boolean {
-    return (xafAnyP(members, { it -> xafT15AssocEntryP(xafItemNode(it)) }) != null ||
+    return ((xafAnyP(members, { it -> xafT15AssocEntryP(xafItemNode(it)) })) != null ||
         run {
             val appIt = if (hn == "impl" && pairp(hdr.second)) cadr(hdr) else hdr.first
             val appNd = xafItemNode(appIt)
@@ -158,7 +158,7 @@ fun xafT15XformRecordType(nd: Any?, items: Any?, bound: Any?, flags: Any?, src: 
     val args = items.second
     val (chg, args2) = xafT15XformRecArgs(args, bound, flags, null, null)
     val newArgs = if (chg != null) args2 else args
-    val wrapP = (!(chg != null) && pairp(args) && pairp(args.second) && xafNodeOverColP(nd, src, 88L) != null)
+    val wrapP = (!(chg != null) && pairp(args) && pairp(args.second) && (xafNodeOverColP(nd, src, 88L)) != null)
     if (chg != null || wrapP != null) {
         return Pair(true, xafT15MkRecNode(Pair(hdIt, newArgs), nd[2]))
     } else {
@@ -186,11 +186,12 @@ fun xafT15XformWhereHdr(hdrNd: Any?, bound: Any?): Any? {
     if (!(hdrNd[0] == "list" && pairp(hdrNd[1]))) {
         return Pair(null, hdrNd)
     } else {
-        val (_pre, wIt, ctrs) = xafT15SplitWhere(hdrNd[1], null)
-        if (wIt != null &&
+        val (pre, wIt, ctrs) = xafT15SplitWhere(hdrNd[1], null)
+        if (pairp(pre) &&
+            wIt != null &&
             pairp(ctrs) &&
-            (xafNodeOverColP(hdrNd, bound["__xaf_src__"], 80L) != null ||
-                xafT18bTraitHdrChangeP(ctrs, bound) != null)) {
+            ((xafNodeOverColP(hdrNd, bound["__xaf_src__"], 80L)) != null ||
+                (xafT18bTraitHdrChangeP(ctrs, bound)) != null)) {
             return Pair(true, xafT15MkWhereHdrNode(hdrNd[1], hdrNd[2]))
         } else {
             return Pair(null, hdrNd)
@@ -267,8 +268,20 @@ fun xafT15EmitWhereHdr(src: Any?, nd: Any?, col: Any?): Any? {
         }
         else -> {
             val (pre, wIt, ctrs) = xafT15SplitWhere(items, null)
-            val preInl = xafEmitInlineArgs(src, pre, col + 1L, null)
-            val preS = if (preInl != null) sub(preInl, 1L, preInl.size) else xafEmitLinesLoop(src, pre, col + 2L, null)
+            val preInl = if (pre == null) null else xafEmitInlineArgs(src, pre, col + 1L, null)
+            val preS = run {
+                when {
+                    pre == null -> {
+                        ""
+                    }
+                    (preInl != null && preInl.size > 0L) -> {
+                        sub(preInl, 1L, preInl.size)
+                    }
+                    else -> {
+                        xafEmitLinesLoop(src, pre, col + 2L, null)
+                    }
+                }
+            }
             val wS = xafEmitItemBody(src, wIt, col + 2L)
             val c0 = ctrs.first
             val onSameCol = col + 3L + preS.size + wS.size
@@ -320,6 +333,11 @@ private fun xafStT15Traits(): Any? {
             "t15-where-long-wraps-under-first",
             "(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n" + "  (convert (convert x)))\n",
             "(def (transform-seq-values a b c :where (Convert a b)\n" + "                                        (Convert b c)\n" + "                                        (Show a)\n" + "                                        (Show c))\n" + "  ((x a)) -> c\n" + "  (convert (convert x)))\n",
+            all
+        ),
+        xafStUnchanged(
+            "t15-where-empty-prefix-malformed-no-corrupt",
+            "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
             all
         ),
         xafStUnchanged(

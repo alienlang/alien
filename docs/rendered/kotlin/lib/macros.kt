@@ -58,13 +58,13 @@ object Macros {
                 low == "unquote-splicing" -> {
                     return null
                 }
-                stringEqAt(low, 0L, "__xa_") != null -> {
+                (stringEqAt(low, 0L, "__xa_")) != null -> {
                     return null
                 }
-                stringEqAt(low, 0L, "__xam_") != null -> {
+                (stringEqAt(low, 0L, "__xam_")) != null -> {
                     return null
                 }
-                stringEqAt(low, 0L, "xa-std-") != null -> {
+                (stringEqAt(low, 0L, "xa-std-")) != null -> {
                     return null
                 }
                 else -> {
@@ -420,7 +420,7 @@ object Macros {
             return null
         } else {
             return (stringDowncase(bnds.first.first.toString()) == bfLow ||
-                doWithShadowedP(bfLow, bnds.second) != null)
+                (doWithShadowedP(bfLow, bnds.second)) != null)
         }
     }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -815,6 +815,49 @@ def xav_fp_vex_m1_imm8_p(op: int) -> bool:
         )
     )
 
+# True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+# `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+# vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+# local
+def xav_fp_avx2_int_op_p(map_sel: int, op: int) -> bool:
+    return (
+        (al_bool(al_num_eq(map_sel, 2)) and al_bool(al_num_eq(op, 89))) or
+        (
+            (al_bool(al_num_eq(map_sel, 3)) and (al_bool(al_num_eq(op, 56)) or al_bool(al_num_eq(op, 57)))) or
+            (
+                al_bool(al_num_eq(map_sel, 1)) and
+                (
+                    al_bool(al_num_eq(op, 251)) or
+                    (
+                        al_bool(al_num_eq(op, 219)) or
+                        (
+                            al_bool(al_num_eq(op, 244)) or
+                            (
+                                al_bool(al_num_eq(op, 108)) or
+                                (
+                                    al_bool(al_num_eq(op, 115)) or
+                                    (
+                                        al_bool(al_num_eq(op, 112)) or
+                                        (
+                                            al_bool(al_num_eq(op, 212)) or
+                                            (
+                                                al_bool(al_num_eq(op, 239)) or
+                                                (
+                                                    al_bool(al_num_eq(op, 235)) or
+                                                    (al_bool(al_num_eq(op, 116)) or (al_bool(al_num_eq(op, 111)) or al_bool(al_num_eq(op, 127))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 # local
 def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
@@ -828,6 +871,7 @@ def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
         map_sel = ((b1 & 31) if al_truthy(vex3) else 1)
         rex_r = (1 if al_num_eq((b1 & 128), 0) else 0)
         rex_b = (1 if (al_truthy(vex3) and al_num_eq((b1 & 32), 0)) else 0)
+        vex_l = al_bool((not al_num_eq((al_at(s, al_wrap((p + (2 if al_truthy(vex3) else 1)))) & 4), 0)))
         op = al_at(s, al_wrap((p + hdr)))
         p_mrm = al_wrap((p + al_wrap((hdr + 1))))
         if ((map_sel < 1) or (map_sel > 3)):
@@ -843,7 +887,7 @@ def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
                 else (xav_fp_vex_m1_imm8_p(op) if al_num_eq(map_sel, 1) else None)
             )
             p_end = (al_wrap((p_imm + 1)) if ((p_imm >= 0) and al_truthy(has_imm)) else p_imm)
-            fpx = (sym("fma") if (al_num_eq(map_sel, 2) and al_truthy(xav_fp_fma3_op_p(op))) else (sym("f16c") if ((al_num_eq(map_sel, 2) and al_num_eq(op, 19)) or (al_num_eq(map_sel, 3) and al_num_eq(op, 29))) else None))
+            fpx = (sym("fma") if (al_num_eq(map_sel, 2) and al_truthy(xav_fp_fma3_op_p(op))) else (sym("fma") if (al_truthy(vex_l) and al_truthy(xav_fp_avx2_int_op_p(map_sel, op))) else (sym("fma") if (al_truthy(vex3) and al_num_eq(map_sel, 1) and (al_num_eq(op, 110) or al_num_eq(op, 126))) else (sym("f16c") if ((al_num_eq(map_sel, 2) and al_num_eq(op, 19)) or (al_num_eq(map_sel, 3) and al_num_eq(op, 29))) else None))))
             wr_p = (
                 al_bool(al_num_eq(map_sel, 1)) and
                 (
@@ -3506,6 +3550,48 @@ def xav_fpre_decoder_unit_tests() -> str:
         ["gsload", "xa_init_program", sym("stub"), c_gsl, "forbidden RIP-relative access to guard flag"],
         ["fscmp", "xa_init_program", sym("stub"), c_fsc, "forbidden RIP-relative access to guard flag"],
         ["fma-stub", "xa_init_program", sym("stub"), fma_ret, "contains forbidden FMA/F16C instruction"],
+        [
+            "avx2-vpaddq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([197, 245, 212, 194, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpxor-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 225, 117, 239, 194, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vmovdqu-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 225, 126, 111, 193, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpsubq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 225, 117, 251, 194, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx-vmovq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 225, 249, 110, 192, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpaddq-guarded",
+            "xfn_u",
+            sym("user"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_fma) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195], None)),
+            "GUARDED"
+        ],
         ["highbyte", "rt_unit", sym("rt"), c_hb1, "UNGUARDED"],
         ["highbyte2", "rt_unit", sym("rt"), c_hb2, "UNGUARDED"]
     ]

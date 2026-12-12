@@ -111,7 +111,7 @@ private func xanStT21cAllBad(_ cases: Any?, _ n: Int64) -> Any? {
         let r = xanVerifySource(c.0)
         if r.0 != nil {
             return (nil, "unexpectedly verified: " + c.0)
-        } else if !(xanStrContainsP(String(r.1), c.1) != nil) {
+        } else if !((xanStrContainsP(String(r.1), c.1)) != nil) {
             return (nil, "wrong diagnostic '" + String(r.1) + "' (expected '" + c.1 + "') in: " + c.0)
         } else {
             return xanStT21cAllBad(cases.1, n + 1)

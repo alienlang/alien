@@ -143,7 +143,7 @@ object AcrCluster {
     // Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID.
     private fun localWatchKey(p: ServicePid, nid: Long): String {
         val key = formatSexp(p)
-        if (stringEqAt(key, 0L, "#<pid:0.") != null) {
+        if ((stringEqAt(key, 0L, "#<pid:0.")) != null) {
             return "#<pid:" + nid.toString() + sub(key, 7L, key.length)
         } else {
             return key
@@ -678,7 +678,7 @@ object AcrCluster {
                 Tls.acrTlsRead(conn, ms)
             }
         }
-        check(pair(Tls.tlsconnection, r) != null) { "ensures contract failed" }
+        check((pair(Tls.tlsconnection, r)) != null) { "ensures contract failed" }
         return result
     }
 
@@ -1215,7 +1215,7 @@ object AcrCluster {
                 }
             }
         }
-        check(pair(Tls.tlsconnection, str) != null) { "ensures contract failed" }
+        check((pair(Tls.tlsconnection, str)) != null) { "ensures contract failed" }
         return result
     }
 

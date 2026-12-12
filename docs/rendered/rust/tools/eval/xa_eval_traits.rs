@@ -89,8 +89,8 @@ pub fn xae_impl_target_ok_p(ty: String, smap: Val) -> bool {
                             (
                                 (ty == "num") ||
                                 (
-                                    (!(smap.get(string_to_symbol(concat("__stype:", ty)))).is_none()) ||
-                                    (!(smap.get(string_to_symbol(concat("__dtype:", ty)))).is_none())
+                                    (!((smap.get(string_to_symbol(concat("__stype:", ty)))).is_none())) ||
+                                    (!((smap.get(string_to_symbol(concat("__dtype:", ty)))).is_none()))
                                 )
                             )
                         )
@@ -204,7 +204,7 @@ pub fn xae_trait_cand_ok_p(c: String, v: Val) -> bool {
 pub fn xae_trait_pick_impl_val(tr: String, cands: Val, v: Val, smap: Val) -> Val {
     if (!pairp(cands)) {
         None
-    } else if ((!(xae_lookup_impl(tr, head(cands), smap)).is_none()) &&
+    } else if ((!((xae_lookup_impl(tr, head(cands), smap)).is_none())) &&
         al_truthy(&(xae_trait_cand_ok_p(head(cands), v)))) {
         head(cands)
     } else {
@@ -229,7 +229,7 @@ pub fn xae_trait_name_cands(ty: String) -> Val {
 pub fn xae_trait_pick_impl(tr: String, cands: Val, smap: Val) -> Val {
     if (!pairp(cands)) {
         None
-    } else if (!(xae_lookup_impl(tr, head(cands), smap)).is_none()) {
+    } else if (!((xae_lookup_impl(tr, head(cands), smap)).is_none())) {
         head(cands)
     } else {
         xae_trait_pick_impl(tr, tail(cands), smap)
@@ -327,7 +327,7 @@ pub fn xae_trait_disp_key_trec(trec: Val, tr: String, m: String, self_: i64, arg
     } else {
         xae_trait_join_keys(al_at(rec, 1), arg_vals, al_at(trec, 1), tr, smap, "")
     };
-    if ((!(j == "")) && (!(xae_lookup_impl(tr, j, smap)).is_none())) {
+    if ((!(j == "")) && (!((xae_lookup_impl(tr, j, smap)).is_none()))) {
         j
     } else {
         xae_trait_resolve_val(tr, nth(self_, arg_vals), smap)
@@ -546,7 +546,7 @@ pub fn xae_trait_param_want(pty: Val, tp: String, ty: String, smap: Val) -> Stri
         let nm = string_downcase(pty.to_string());
         if (nm == tp) {
             ty
-        } else if (!(xae_lookup_alias(nm, smap)).is_none()) {
+        } else if (!((xae_lookup_alias(nm, smap)).is_none())) {
             ""
         } else if al_truthy(&(xae_impl_target_ok_p(nm, smap))) {
             nm
@@ -641,11 +641,11 @@ pub fn xae_parse_trait_hdr(hdr: Val, smap: Val) -> Val {
             al_truthy(&(xae_t15_kw_sym_p(xae_base_name(low)))) ||
             (!al_truthy(&(xae_qual_name_ok_p(low))))) {
             xae_raise(concat("Trait error: invalid trait name ", low))
-        } else if (!(xae_lookup_trait(low, smap)).is_none()) {
+        } else if (!((xae_lookup_trait(low, smap)).is_none())) {
             xae_raise(concat("Trait error: duplicate trait ", low))
-        } else if ((!(smap.get(string_to_symbol(concat("__stype:", low)))).is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none()) ||
-            (!(xae_lookup_alias(low, smap)).is_none())) {
+        } else if ((!((smap.get(string_to_symbol(concat("__stype:", low)))).is_none())) ||
+            (!((smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) ||
+            (!((xae_lookup_alias(low, smap)).is_none()))) {
             xae_raise(concat("Trait error: trait ", low, " conflicts with an existing type"))
         } else {
             (low, tplow)
@@ -2300,7 +2300,7 @@ fn xae_t15_entail_tuple_p(tr: String, req: Val, tpset: Val, cns: Val, smap: Val,
         if (symbolp(ty) && (!ty.is_none()) && tpset.contains_key(string_downcase(ty.to_string()))) {
             xae_t15_traits_cover_p(xae_tcon_traits_of(cns, string_downcase(ty.to_string())), tr, smap, 0)
         } else if (symbolp(ty) && (!ty.is_none())) {
-            if (!(xae_trait_resolve_name(tr, string_downcase(ty.to_string()), smap)).is_none()) {
+            if (!((xae_trait_resolve_name(tr, string_downcase(ty.to_string()), smap)).is_none())) {
                 true
             } else {
                 xae_t15_entail_pats_loop(al_map_get_or(smap, string_to_symbol(concat("__impl_pats:", tr)), None), vec![ty], tpset, cns, smap, depth)
@@ -2322,7 +2322,7 @@ fn xae_t15_entail_tuple_p(tr: String, req: Val, tpset: Val, cns: Val, smap: Val,
         let ereq = xae_t15_expand_req_tuple(req, tpset, smap, None);
         al_or(
             if al_truthy(&(xae_t15_all_conc_syms_p(ereq, tpset))) {
-                (!(xae_lookup_impl(tr, xae_t15_tuple_key(xae_t15_req_sym_strs(ereq, None)), smap)).is_none())
+                (!((xae_lookup_impl(tr, xae_t15_tuple_key(xae_t15_req_sym_strs(ereq, None)), smap)).is_none()))
             } else {
                 None
             },
@@ -2473,7 +2473,7 @@ pub fn xae_eval_impl(args: Val, genv: Val) -> Val {
             xae_raise(concat("Impl error: invalid target type ", xae_format_sexp(tysym), " for trait ", tname))
         } else if (!(al_truthy(&(xae_impl_target_ok_p(ty, smap))))) {
             xae_raise(concat("Impl error: invalid target type ", ty, " for trait ", tname))
-        } else if (!(xae_lookup_impl(tname, ty, smap)).is_none()) {
+        } else if (!((xae_lookup_impl(tname, ty, smap)).is_none())) {
             xae_raise(concat("Impl error: duplicate impl of trait ", tname, " for ", ty))
         } else {
             xae_impl_finish(tail(args), trec, tname, ty, tysym, HashMap::new(), None, genv)
@@ -2502,7 +2502,7 @@ pub fn xae_impl_plain_hdr_p(h: Val, smap: Val) -> bool {
                         symbolp(head(tail(h))) &&
                         (
                             (!head(tail(h)).is_none()) &&
-                            (!(xae_lookup_trait(string_downcase(head(h).to_string()), smap)).is_none())
+                            (!((xae_lookup_trait(string_downcase(head(h).to_string()), smap)).is_none()))
                         )
                     )
                 )
@@ -2519,8 +2519,8 @@ pub fn xae_impl_par_ctor(ctor: String, smap: Val) -> Val {
         (ctor, 1)
     } else if (ctor == "pair") {
         (ctor, 2)
-    } else if (((!(smap.get(string_to_symbol(concat("__stype:", ctor)))).is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__dtype:", ctor)))).is_none())) &&
+    } else if (((!((smap.get(string_to_symbol(concat("__stype:", ctor)))).is_none())) ||
+            (!((smap.get(string_to_symbol(concat("__dtype:", ctor)))).is_none()))) &&
         numberp(xae_lookup_tdecl_arity(ctor, smap)) &&
         (xae_lookup_tdecl_arity(ctor, smap) > 0)) {
         ("user", xae_lookup_tdecl_arity(ctor, smap))
@@ -2621,7 +2621,7 @@ pub fn xae_eval_impl_par(args: Val, genv: Val) -> Val {
             xae_raise(concat("Impl error: parameterized impl of trait ", tname, " for ", key, " declares no type parameters"))
         } else if (!(xae_proper_list_len_loop(tail(tysym), 0) == arity)) {
             xae_raise(concat("Impl error: target type ", xae_format_sexp(tysym), " of impl ", tname, " expects ", arity.to_string(), " type arguments"))
-        } else if (!(xae_lookup_impl(tname, key, smap)).is_none()) {
+        } else if (!((xae_lookup_impl(tname, key, smap)).is_none())) {
             xae_raise(concat("Impl error: duplicate impl of trait ", tname, " for ", key))
         } else {
             let _cv = xae_impl_par_chk_cons(cns, tname, key, smap);
@@ -2945,7 +2945,7 @@ pub fn xae_tcall_drop_pat_loop(pat: Val, pmap: Val, smap: Val) -> Val {
         pmap
     } else if symbolp(pat) {
         let s = string_downcase(pat.to_string());
-        if ((s == "_") || (s == "nil") || (s == "t") || (!(xae_dvar_lookup(pat, smap)).is_none())) {
+        if ((s == "_") || (s == "nil") || (s == "t") || (!((xae_dvar_lookup(pat, smap)).is_none()))) {
             pmap
         } else {
             map_del(pmap, s)
@@ -3538,7 +3538,7 @@ pub fn xae_xat_call_ret_ty(hn: String, atys: Val, smap: Val) -> String {
         }
     } else if ((hn.len() > 5) &&
         ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "make-") &&
-        (!(smap.get(string_to_symbol(concat("__stype:", (&hn[5..hn.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none())) {
+        (!((smap.get(string_to_symbol(concat("__stype:", (&hn[5..hn.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none()))) {
         (&hn[5..hn.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         let own = xae_xat_dvar_owner(string_to_symbol(hn), smap);
@@ -3639,7 +3639,7 @@ pub fn xae_xat_shadow_pat_loop(stk: Val, sh: Val, smap: Val) -> Val {
             xae_xat_shadow_pat_loop(rem, sh, smap)
         } else if symbolp(p) {
             let s = string_downcase(p.to_string());
-            if ((s == "_") || (s == "nil") || (s == "t") || (!(xae_dvar_lookup(p, smap)).is_none())) {
+            if ((s == "_") || (s == "nil") || (s == "t") || (!((xae_dvar_lookup(p, smap)).is_none()))) {
                 xae_xat_shadow_pat_loop(rem, sh, smap)
             } else {
                 xae_xat_shadow_pat_loop(rem, map_put(sh, s, ""), smap)
@@ -4036,9 +4036,9 @@ pub fn xae_xat_audit_form(f: Val, sh: Val, smap: Val, chk_impls: bool) -> String
         let s = string_downcase(f.to_string());
         if sh.contains_key(s) {
             al_map_get_or(sh, s, "")
-        } else if (!(xae_trait_of_method(s, smap)).is_none()) {
+        } else if (!((xae_trait_of_method(s, smap)).is_none())) {
             xae_raise(concat("Unbound variable: ", f.to_string()))
-        } else if (!(smap.get(string_to_symbol(concat("__xat_gcons:", s)))).is_none()) {
+        } else if (!((smap.get(string_to_symbol(concat("__xat_gcons:", s)))).is_none())) {
             xae_raise(concat("Unbound variable: ", f.to_string()))
         } else {
             ""

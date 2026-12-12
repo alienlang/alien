@@ -514,7 +514,7 @@ fun xaMacMfldHint(rawt: Any?, tname: Any?, tps: Any?, vs: Any?, stbl: Any?): Any
         }
     }
     val h = xaMacTySubstEval(rawt, tps, targs, null)
-    if (xaMacTyOpaqueP(listOf(h), stbl) != null) {
+    if ((xaMacTyOpaqueP(listOf(h), stbl)) != null) {
         return null
     } else {
         return h
@@ -534,7 +534,7 @@ fun xaMacTyOpaqueP(stk: Any?, stbl: Any?): Any? {
         (symbolp(stk.first) &&
             stk.first != null &&
             (stk.first.toString()[0] == 33L ||
-                xaMacFnTparamP(stringDowncase(stk.first.toString()), stbl) != null)) -> {
+                (xaMacFnTparamP(stringDowncase(stk.first.toString()), stbl)) != null)) -> {
             return true
         }
         (pairp(stk.first) && stk.first.first == "quote") -> {
@@ -621,7 +621,7 @@ fun xaMacPbLoop(stk: Any?, allowAdt: Any?, bnds: Any?, stbl: Any?, gid: Any?): A
         val p = top.first
         val ve = top.second
         when {
-            if (xaMacPatIsVarP(p) != null) (allowAdt == null || (xaSbHasP("__data_var:" + stringDowncase(p.toString()), stbl)) == null) else null != null -> {
+            (if (xaMacPatIsVarP(p) != null) (allowAdt == null || (xaSbHasP("__data_var:" + stringDowncase(p.toString()), stbl)) == null) else null) != null -> {
                 return xaMacPbLoop(rem, allowAdt, Pair(listOf(p, ve), bnds), stbl, gid)
             }
             pairp(p) == null -> {
@@ -814,7 +814,7 @@ fun xaMacPatFlatVarsLoop(stk: Any?, allowAdt: Any?, stbl: Any?, vset: Any?): Any
         val p = stk.first
         val rem = stk.second
         when {
-            xaMacPatVarSymP(p, allowAdt, stbl) != null -> {
+            (xaMacPatVarSymP(p, allowAdt, stbl)) != null -> {
                 return xaMacPatFlatVarsLoop(
                     rem,
                     allowAdt,
@@ -903,7 +903,7 @@ fun xaMacCheckOrAltsLoop(alts: Any?, ref: Any?, allowAdt: Any?, stbl: Any?): Any
         return true
     } else {
         val vi = xaMacPatFlatVarsLoop(listOf(alts.first), allowAdt, stbl, null)
-        if (xaMacAvlSetEqP(ref, vi) != null) {
+        if ((xaMacAvlSetEqP(ref, vi)) != null) {
             return xaMacCheckOrAltsLoop(alts.second, ref, allowAdt, stbl)
         } else {
             error("Match error: or-pattern alternatives must bind identical variables")
@@ -1186,7 +1186,7 @@ fun xaMacPatBind(pat: Any?, vsym: Any?, allowAdt: Any?, body: Any?, stbl: Any?, 
         xaMacPatHasVarsP(pat) == null -> {
             return Pair(body, gid)
         }
-        xaMacPatHasOrVarsP(pat, allowAdt, stbl) != null -> {
+        (xaMacPatHasOrVarsP(pat, allowAdt, stbl)) != null -> {
             val disjs = xaMacPatDistOrs(listOf(pat), null, 0L)
             val vnames = reverse(xaMacAvlValsStk(listOf(xaMacPatFlatVarsLoop(listOf(pat), allowAdt, stbl, null)), null))
             return xaMacOrBindOnce(disjs, vsym, allowAdt, vnames, null, true, body, null, stbl, gid, null)
@@ -1382,7 +1382,7 @@ fun xaMacHasAnyAdtP(clauses: Any?, stbl: Any?): Any? {
         return null
     } else {
         val cl = clauses.first
-        if (pairp(cl) && xaMacHasAnyAdtPat(listOf(cl.first), stbl) != null) {
+        if (pairp(cl) && (xaMacHasAnyAdtPat(listOf(cl.first), stbl)) != null) {
             return true
         } else {
             return xaMacHasAnyAdtP(clauses.second, stbl)
@@ -1396,7 +1396,7 @@ fun xaMacHasAnyAdtRecv(pcls: Any?, stbl: Any?): Any? {
         return null
     } else {
         val cl = pcls.first
-        if (pairp(cl) && pairp(cl.first) && xaMacHasAnyAdtPat(listOf(cl.first.first), stbl) != null) {
+        if (pairp(cl) && pairp(cl.first) && (xaMacHasAnyAdtPat(listOf(cl.first.first), stbl)) != null) {
             return true
         } else {
             return xaMacHasAnyAdtRecv(pcls.second, stbl)
@@ -1502,7 +1502,7 @@ fun xaMacMatRowWildP(row: Any?, stbl: Any?): Any? {
         row == null -> {
             return true
         }
-        xaMacMatIsWildP(row.first, stbl) != null -> {
+        (xaMacMatIsWildP(row.first, stbl)) != null -> {
             return xaMacMatRowWildP(row.second, stbl)
         }
         else -> {
@@ -1517,7 +1517,7 @@ fun xaMacMatAnyWildRowP(rows: Any?, stbl: Any?): Any? {
         rows == null -> {
             return null
         }
-        xaMacMatRowWildP(rows.first, stbl) != null -> {
+        (xaMacMatRowWildP(rows.first, stbl)) != null -> {
             return true
         }
         else -> {
@@ -1601,7 +1601,7 @@ fun xaMacMatColHasNonwildP(rows: Any?, c: Any?, stbl: Any?): Any? {
         rows == null -> {
             return null
         }
-        xaMacMatIsWildP(nth(c, rows.first), stbl) != null -> {
+        (xaMacMatIsWildP(nth(c, rows.first), stbl)) != null -> {
             return xaMacMatColHasNonwildP(rows.second, c, stbl)
         }
         else -> {
@@ -1616,7 +1616,7 @@ fun xaMacMatFindCol(rows: Any?, c: Any?, ncols: Any?, stbl: Any?): Any? {
         c >= ncols -> {
             return -1L
         }
-        xaMacMatColHasNonwildP(rows, c, stbl) != null -> {
+        (xaMacMatColHasNonwildP(rows, c, stbl)) != null -> {
             return c
         }
         else -> {
@@ -1645,7 +1645,7 @@ fun xaMacMatResolve(rt: Any?, stbl: Any?): Any? {
         }
         symbolp(rt) -> {
             val s = stringDowncase(rt.toString())
-            if (xaAllTparamsTypeP(s, stbl, null) != null || xaMacFnTparamP(s, stbl) != null) {
+            if ((xaAllTparamsTypeP(s, stbl, null)) != null || (xaMacFnTparamP(s, stbl)) != null) {
                 return null
             } else {
                 val d = xaSbGetVal("__data_type:" + s, stbl)
@@ -1769,7 +1769,7 @@ fun xaMacMatSpecRows(rows: Any?, c: Any?, vname: Any?, varity: Any?, stbl: Any?,
         val row = rows.first
         val pc = nth(c, row)
         when {
-            xaMacMatIsWildP(pc, stbl) != null -> {
+            (xaMacMatIsWildP(pc, stbl)) != null -> {
                 val nr = xaMacMatReplaceCol(row, c, xaMacMatMkWilds(varity, null), null)
                 return xaMacMatSpecRows(rows.second, c, vname, varity, stbl, Pair(nr, acc))
             }
@@ -1827,7 +1827,7 @@ fun xaMacMatExhaustLoop(work: Any?, stbl: Any?): Any? {
             rows == null -> {
                 return null
             }
-            xaMacMatAnyWildRowP(rows, stbl) != null -> {
+            (xaMacMatAnyWildRowP(rows, stbl)) != null -> {
                 return xaMacMatExhaustLoop(rem, stbl)
             }
             else -> {
@@ -1855,7 +1855,7 @@ fun xaMacAdtUngVrows(scls: Any?, vn: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val scl = scls.first
-        if (nth(1L, scl) != null) {
+        if ((nth(1L, scl)) != null) {
             return xaMacAdtUngVrows(scls.second, vn, acc)
         } else {
             val subs = xaMacAdtCollectSubs(listOf(scl), vn, null)
@@ -1917,7 +1917,7 @@ fun xaMacAdtCheckExhaust(vmeta: Any?, seen: Any?, tname: Any?, scls: Any?, targs
             val drec = xaSbGetVal("__data_type:" + tname, stbl)
             val raw = (assoc(vn, nth(5L, drec))).second
             val types = xaMacMatFieldDomains(nth(3L, vmeta.first), raw, nth(4L, drec), targs, null)
-            if (rows != null && xaMacMatExhaustLoop(listOf(Pair(rows, types)), stbl) != null) {
+            if (rows != null && (xaMacMatExhaustLoop(listOf(Pair(rows, types)), stbl)) != null) {
                 return xaMacAdtCheckExhaust(vmeta.second, seen, tname, scls, targs, stbl)
             } else {
                 error("Non-exhaustive match on " + tname + ": missing variant " + vn)
@@ -1980,11 +1980,11 @@ fun xaMacAdtOrCheck2(stk: Any?, tname: Any?, stbl: Any?, hasg: Any?, preseen: An
                                     (xaSbHasP(hn, preseen)) != null -> {
                                         error("Match error: duplicate pattern for variant " + hn)
                                     }
-                                    (hasg == null && xaMacAdtPatInListP(p, seenpats) != null) -> {
+                                    (hasg == null && (xaMacAdtPatInListP(p, seenpats)) != null) -> {
                                         error("Match error: duplicate pattern for variant " + hn)
                                     }
                                     else -> {
-                                        val nseen = if (hasg == null && xaMacAdtSimpleFieldsP(fargs, stbl) != null) xaAvlPut(hn, true, seen) else seen
+                                        val nseen = if (hasg == null && (xaMacAdtSimpleFieldsP(fargs, stbl)) != null) xaAvlPut(hn, true, seen) else seen
                                         val nspats = if (hasg != null) seenpats else Pair(p, seenpats)
                                         return xaMacAdtOrCheck2(rem, tname, stbl, hasg, preseen, nseen, nspats, owild, true)
                                     }
@@ -2016,7 +2016,7 @@ fun xaMacAdtOrCheck2(stk: Any?, tname: Any?, stbl: Any?, hasg: Any?, preseen: An
                                 (xaSbHasP(sn, preseen)) != null -> {
                                     error("Match error: duplicate pattern for variant " + sn)
                                 }
-                                (hasg == null && xaMacAdtPatInListP(p, seenpats) != null) -> {
+                                (hasg == null && (xaMacAdtPatInListP(p, seenpats)) != null) -> {
                                     error("Match error: duplicate pattern for variant " + sn)
                                 }
                                 else -> {
@@ -2095,12 +2095,12 @@ fun xaMacAdtValidateScls(scls: Any?, tname: Any?, stbl: Any?, seen: Any?, seenpa
                                         (xaSbHasP(hn, seen)) != null -> {
                                             error("Match error: duplicate pattern for variant " + hn)
                                         }
-                                        (hasg == null && xaMacAdtPatInListP(pat, seenpats) != null) -> {
+                                        (hasg == null && (xaMacAdtPatInListP(pat, seenpats)) != null) -> {
                                             error("Match error: duplicate pattern for variant " + hn)
                                         }
                                         else -> {
                                             val nj = if (sawgwild != null) null else canjtbl
-                                            val nseen = if (hasg == null && xaMacAdtSimpleFieldsP(fargs, stbl) != null) xaAvlPut(hn, true, seen) else seen
+                                            val nseen = if (hasg == null && (xaMacAdtSimpleFieldsP(fargs, stbl)) != null) xaAvlPut(hn, true, seen) else seen
                                             val nspats = if (hasg != null) seenpats else Pair(pat, seenpats)
                                             return xaMacAdtValidateScls(scls.second, tname, stbl, nseen, nspats, haswild, sawgwild, nj)
                                         }
@@ -2140,7 +2140,7 @@ fun xaMacAdtValidateScls(scls: Any?, tname: Any?, stbl: Any?, seen: Any?, seenpa
                                     (xaSbHasP(sn, seen)) != null -> {
                                         error("Match error: duplicate pattern for variant " + sn)
                                     }
-                                    (hasg == null && xaMacAdtPatInListP(pat, seenpats) != null) -> {
+                                    (hasg == null && (xaMacAdtPatInListP(pat, seenpats)) != null) -> {
                                         error("Match error: duplicate pattern for variant " + sn)
                                     }
                                     else -> {
@@ -2194,7 +2194,7 @@ fun xaMacAdtSplitWilds(scls: Any?, stbl: Any?, vacc: Any?): Any? {
         return Pair(reverse(vacc), null)
     } else {
         val scl = scls.first
-        if (xaMacAdtPatHasWildLoop(listOf(nth(0L, scl)), stbl) != null) {
+        if ((xaMacAdtPatHasWildLoop(listOf(nth(0L, scl)), stbl)) != null) {
             return Pair(reverse(vacc), scls)
         } else {
             return xaMacAdtSplitWilds(scls.second, stbl, Pair(scl, vacc))
@@ -2317,7 +2317,7 @@ fun xaMacAdtFieldsHasOrVarsP(fargs: Any?, stbl: Any?): Any? {
         fargs == null -> {
             return null
         }
-        xaMacPatHasOrVarsP(fargs.first, true, stbl) != null -> {
+        (xaMacPatHasOrVarsP(fargs.first, true, stbl)) != null -> {
             return true
         }
         else -> {
@@ -2471,7 +2471,7 @@ fun xaMacAdtBuildArms(vmeta: Any?, vcls: Any?, vsym: Any?, stbl: Any?, elsebody:
             val s0 = subs.first
             if (subs.second == null &&
                 (nth(1L, s0)) == null &&
-                xaMacAdtSimpleFieldsP(nth(0L, s0), stbl) != null) {
+                (xaMacAdtSimpleFieldsP(nth(0L, s0), stbl)) != null) {
                 val bnds = xaMacAdtBuildBnds(nth(0L, s0), vsym, 1L, vname, stbl, null)
                 val bexpr = xaMacMkProgn(nth(3L, s0))
                 val armbody0 = if (bnds == null) bexpr else listOf("let", bnds, bexpr)
@@ -2529,7 +2529,7 @@ fun xaMacPatDupLoop(stk: Any?, seen: Any?, alts: Any?, allowAdt: Any?, stbl: Any
             val p = stk.first
             val rem = stk.second
             when {
-                if (xaMacPatIsVarP(p) != null) if (allowAdt != null) (xaSbHasP("__data_var:" + stringDowncase(p.toString()), stbl)) == null else true else null != null -> {
+                (if (xaMacPatIsVarP(p) != null) if (allowAdt != null) (xaSbHasP("__data_var:" + stringDowncase(p.toString()), stbl)) == null else true else null) != null -> {
                     val nm = p.toString()
                     val low = stringDowncase(nm)
                     if ((xaSbHasP(low, seen)) != null) {
@@ -2653,7 +2653,7 @@ fun xaMacAdtNeedsSequentialOrP(vcls: Any?, stbl: Any?): Any? {
     } else {
         val pat = nth(0L, vcls.first)
         if (pairp(pat) && symbolp(pat.first) && stringDowncase(pat.first.toString()) == "or") {
-            if (nth(1L, vcls.first) != null || xaMacAdtOrMultiP(pat.second, null) != null) {
+            if ((nth(1L, vcls.first)) != null || (xaMacAdtOrMultiP(pat.second, null)) != null) {
                 return true
             } else {
                 return xaMacAdtNeedsSequentialOrP(vcls.second, stbl)
@@ -2742,7 +2742,7 @@ fun xaMacExpandMatch(scrut: Any?, clauses: Any?, stbl: Any?, gid: Any?): Any? {
 fun xaMacExpandMatchBase(scrut: Any?, clauses: Any?, stbl0: Any?, gid0: Any?): Any? {
     val scls0 = xaMacSplitAllClauses(clauses, null)
     val adt = xaMacAdtDetect(clauses, stbl0)
-    val allowAdt = (adt != null || xaMacHasAnyAdtP(clauses, stbl0) != null)
+    val allowAdt = (adt != null || (xaMacHasAnyAdtP(clauses, stbl0)) != null)
     val _dup = xaMacCheckClauseDups(scls0, allowAdt, stbl0)
     val gp = xaMacGensym(gid0)
     val vsym = gp.first
@@ -2764,7 +2764,7 @@ fun xaMacExpandMatchBase(scrut: Any?, clauses: Any?, stbl0: Any?, gid0: Any?): A
             val targs = xaMacScrutTargs(scrut, tname, stbl)
             val _ok = if (haswild == null) xaMacAdtCheckExhaust(vmeta, seen, tname, scls, targs, stbl) else true
             val sp = if (canjtbl != null) xaMacAdtSplitWilds(scls, stbl, null) else null
-            if (canjtbl == null || xaMacAdtNeedsSequentialOrP(sp.first, stbl) != null) {
+            if (canjtbl == null || (xaMacAdtNeedsSequentialOrP(sp.first, stbl)) != null) {
                 val cr = xaMacMatchSclsLoop(
                     reverse(scls),
                     vsym,
@@ -2891,7 +2891,7 @@ fun xaMacRwBndTypeIn(b: Any?, stbl: Any?): Any? {
                 rawt.first.toString() == "?" &&
                 pairp(rawt.second) &&
                 rawt.second.second == null &&
-                xaTypeIsUniqueP(nth(1L, rawt)) != null)
+                (xaTypeIsUniqueP(nth(1L, rawt))) != null)
             val chkT = if (optU != null) listOf("?", xaStripUniqType(nth(1L, rawt))) else rawt
             val _chk = xaNormTypeValIn(chkT, stbl, null, fntp, true)
             val _bchk = xaBorChkNotHere(rawt)
@@ -3023,7 +3023,7 @@ fun xaMacRecvToClausesLoop(pcls: Any?, acc: Any?): Any? {
 // Appends any `:after` timeout arm under `__xa_after_tag` onto the encoded `recv-match` clause list.
 fun xaMacRecvToClauses(parsed: Any?): Any? {
     val base = xaMacRecvToClausesLoop(parsed.first, null)
-    if (nth(1L, parsed) != null) {
+    if ((nth(1L, parsed)) != null) {
         return xaAppendFast(base, listOf(Pair(listOf("__xa_after_tag"), nth(2L, parsed))))
     } else {
         return base
@@ -3187,7 +3187,7 @@ fun xaMacRecvHasGuardP(pcls: Any?): Any? {
         pcls == null -> {
             return null
         }
-        nth(1L, pcls.first.first) != null -> {
+        (nth(1L, pcls.first.first)) != null -> {
             return true
         }
         else -> {
@@ -3420,7 +3420,7 @@ fun xaMacExpandRecvMatch(rws: Any?, stbl: Any?, gid: Any?): Any? {
     val hasafter = nth(1L, sp)
     val aspec = nth(2L, sp)
     val anyG = xaMacRecvHasGuardP(pcls)
-    val allowAdt = ((xaMacAdtDetectRecv(pcls, stbl)) != null || xaMacHasAnyAdtRecv(pcls, stbl) != null)
+    val allowAdt = ((xaMacAdtDetectRecv(pcls, stbl)) != null || (xaMacHasAnyAdtRecv(pcls, stbl)) != null)
     val g0 = xaMacGensym(gid)
     val dlsym = g0.first
     val g1 = xaMacGensym(g0.second)

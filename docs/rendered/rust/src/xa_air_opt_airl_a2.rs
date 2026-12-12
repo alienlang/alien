@@ -2519,7 +2519,7 @@ fn xa_air_opt_l_sbpos_try_split_loop(rpo: Val, blocks: Val, preds: Val, in_m: Va
                     (!(al_truthy(&(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bt_op), vsb, veq))))) &&
                     (!(al_truthy(&(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bf_op), vsb, veq))))) &&
                     (!(al_truthy(&(xa_air_opt_l_sbpos_used_other_p(blocks, 0, nb, b, vsb, veq))))) &&
-                    (!(xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none()) &&
+                    (!((xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none())) &&
                     (!(al_truthy(&(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, ppfx.len(), v_sb2, v_eq2)))))) {
                     let pp = xa_air_opt_l_sbpos_mk_pre_params(xa_air_blk_params(blk), ppfx, 0, None, None);
                     let pi0 = xa_air_mk_inst(
@@ -3126,7 +3126,7 @@ fn xa_air_ipa2_cand_p(fn_: Val, esc_m: Val, called_m: Val) -> Val {
     if (blks.len() > 0) {
         if al_truthy(&(al_or(
                 xa_air_v_has_attr_p(attrs, "mod-local"),
-                || (!(xa_air_v_get_attr(attrs, "ipa-owner")).is_none())
+                || (!((xa_air_v_get_attr(attrs, "ipa-owner")).is_none()))
             ))) {
             (
                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))))) &&
@@ -3252,7 +3252,7 @@ fn xa_air_ipa_pl_load_bp(ps: Val, key_pfx: Val, idx: i64, src_m: Val, lm: Val) -
         lm
     } else {
         let p = head(ps);
-        xa_air_ipa_pl_load_bp(tail(ps), key_pfx, al_wrap((idx + 1)), src_m, if (!(src_m.get(concat(key_pfx, idx.to_string()))).is_none()) {
+        xa_air_ipa_pl_load_bp(tail(ps), key_pfx, al_wrap((idx + 1)), src_m, if (!((src_m.get(concat(key_pfx, idx.to_string()))).is_none())) {
             map_put(lm, xa_air_v_param_name(p), true)
         } else {
             lm
@@ -4262,10 +4262,10 @@ fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, lpre
             al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) &&
             (xa_air_v_op_arg1(nth(2, args)) == 3)) { {
             let lv = xa_air_ipa_lr_val_len(nth(1, args), lm1);
-            if al_eq(lv, sym("top")) {
-                map_put(rm, d0, sym("bot"))
-            } else if (pairp(lv) && al_eq(head(lv), sym("len"))) {
+            if (pairp(lv) && al_eq(head(lv), sym("len"))) {
                 map_put(rm, d0, cons(tail(lv), tail(lv)))
+            } else if rm.contains_key(d0) {
+                map_del(rm, d0)
             } else {
                 rm
             }

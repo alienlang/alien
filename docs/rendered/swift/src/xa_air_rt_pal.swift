@@ -408,7 +408,8 @@ private func xaAirRtPalCoreOpenFlags() -> Any? {
                         ["if", ["!=", ["and", "pal_flags", 64], 0], ["set!", "out", ["or", "out", 16777216]]],
                         ["if", ["!=", ["and", "pal_flags", 128], 0], ["set!", "out", ["or", "out", 256]]],
                         ["if", ["!=", ["and", "pal_flags", 256], 0], ["set!", "out", ["or", "out", 1048576]]],
-                        ["if", ["!=", ["and", "pal_flags", 512], 0], ["set!", "out", ["or", "out", 2048]]]
+                        ["if", ["!=", ["and", "pal_flags", 512], 0], ["set!", "out", ["or", "out", 2048]]],
+                        ["if", ["!=", ["and", "pal_flags", 1024], 0], ["set!", "out", ["or", "out", 131072]]]
                     ],
                     [
                         "aarch64",
@@ -419,7 +420,8 @@ private func xaAirRtPalCoreOpenFlags() -> Any? {
                         ["if", ["!=", ["and", "pal_flags", 64], 0], ["set!", "out", ["or", "out", 524288]]],
                         ["if", ["!=", ["and", "pal_flags", 128], 0], ["set!", "out", ["or", "out", 32768]]],
                         ["if", ["!=", ["and", "pal_flags", 256], 0], ["set!", "out", ["or", "out", 16384]]],
-                        ["if", ["!=", ["and", "pal_flags", 512], 0], ["set!", "out", ["or", "out", 128]]]
+                        ["if", ["!=", ["and", "pal_flags", 512], 0], ["set!", "out", ["or", "out", 128]]],
+                        ["if", ["!=", ["and", "pal_flags", 1024], 0], ["set!", "out", ["or", "out", 256]]]
                     ],
                     [
                         "portable",
@@ -430,7 +432,8 @@ private func xaAirRtPalCoreOpenFlags() -> Any? {
                         ["if", ["!=", ["and", "pal_flags", 64], 0], ["set!", "out", ["or", "out", 524288]]],
                         ["if", ["!=", ["and", "pal_flags", 128], 0], ["set!", "out", ["or", "out", 131072]]],
                         ["if", ["!=", ["and", "pal_flags", 256], 0], ["set!", "out", ["or", "out", 65536]]],
-                        ["if", ["!=", ["and", "pal_flags", 512], 0], ["set!", "out", ["or", "out", 128]]]
+                        ["if", ["!=", ["and", "pal_flags", 512], 0], ["set!", "out", ["or", "out", 128]]],
+                        ["if", ["!=", ["and", "pal_flags", 1024], 0], ["set!", "out", ["or", "out", 256]]]
                     ]
                 ],
                 ["ret", "out"]
@@ -3609,6 +3612,7 @@ private func xaAirRtPalCompatMemoryAndTime() -> Any? {
                         ["if", ["!=", ["and", "lfl", 524288], 0], ["set!", "pfl", ["or", "pfl", 64]]],
                         ["if", ["!=", ["and", "lfl", 32768], 0], ["set!", "pfl", ["or", "pfl", 128]]],
                         ["if", ["!=", ["and", "lfl", 16384], 0], ["set!", "pfl", ["or", "pfl", 256]]],
+                        ["if", ["!=", ["and", "lfl", 256], 0], ["set!", "pfl", ["or", "pfl", 1024]]],
                         [
                             "let*",
                             [

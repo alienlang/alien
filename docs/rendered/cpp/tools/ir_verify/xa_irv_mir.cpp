@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1291,10 +1291,35 @@ template <typename V = AlVal>
   }
 }
 
+/// Validate 128-bit lane-selector AVX2 opcodes `257` (`vinserti128 y, y, x, 0|1`) and `258` (`vextracti128 x, y, 0|1`).
+// local
+[[nodiscard]] std::optional<std::string> xav_amir_check_avx2_lane(auto ins, std::string fn_name, int64_t idx, int64_t op, int64_t alen) {
+  if (op == int64_t{257}) {
+    if ((alen == int64_t{5}) &&
+      al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i3(ins))) &&
+      al_truthy(fixnump(xav_i4(ins))) &&
+      ((xav_i4(ins) == int64_t{0}) || (xav_i4(ins) == int64_t{1}))) {
+      return std::nullopt;
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid vinserti128 operand in op 257");
+    }
+  } else if ((alen == int64_t{4}) &&
+    al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+    al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
+    al_truthy(fixnump(xav_i3(ins))) &&
+    ((xav_i3(ins) == int64_t{0}) || (xav_i3(ins) == int64_t{1}))) {
+    return std::nullopt;
+  } else {
+    return al_cat(fn_name, "@", al_str(idx), ": invalid vextracti128 operand in op 258");
+  }
+}
+
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-/// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
+/// SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
 template <typename V = AlVal>
 [[nodiscard]] AlVal xav_amir_check_inst_bounds(auto ins, std::string fn_name, int64_t idx, std::unordered_map<std::string, V> local_lbls, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, auto bopts) {
@@ -1305,12 +1330,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{248}) ||
+      (op > int64_t{260}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..248: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..260: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1359,6 +1384,9 @@ template <typename V = AlVal>
           case int64_t{170}:
           case int64_t{173}:
           case int64_t{214}:
+          case int64_t{256}:
+          case int64_t{259}:
+          case int64_t{260}:
           {
             if ((alen == int64_t{3}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1408,6 +1436,10 @@ template <typename V = AlVal>
           case int64_t{176}:
           case int64_t{212}:
           case int64_t{213}:
+          case int64_t{249}:
+          case int64_t{250}:
+          case int64_t{251}:
+          case int64_t{252}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1640,6 +1672,9 @@ template <typename V = AlVal>
           case int64_t{155}:
           case int64_t{157}:
           case int64_t{239}:
+          case int64_t{253}:
+          case int64_t{254}:
+          case int64_t{255}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1651,6 +1686,11 @@ template <typename V = AlVal>
             } else {
               return al_cat(fn_name, "@", al_str(idx), ": invalid SSE/SSSE3 xxi imm8 operand in op ", al_str(op));
             }
+          }
+          case int64_t{257}:
+          case int64_t{258}:
+          {
+            return xav_amir_check_avx2_lane(ins, fn_name, idx, op, alen);
           }
           case int64_t{161}:
           case int64_t{162}:
@@ -2877,7 +2917,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{248}) ||
+      (op > int64_t{260}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
@@ -4636,6 +4676,7 @@ template <typename V = AlVal>
       case int64_t{71}:
       case int64_t{79}:
       case int64_t{92}:
+      case int64_t{259}:
       {
         return xav_i2(ins);
       }
@@ -4686,7 +4727,9 @@ template <typename V = AlVal>
     return "";
   } else if (al_head(ins) == int64_t{18}) {
     return "frame-derived address escapes through push";
-  } else if ((al_head(ins) == int64_t{79}) || (al_head(ins) == int64_t{92})) {
+  } else if ((al_head(ins) == int64_t{79}) ||
+    (al_head(ins) == int64_t{92}) ||
+    (al_head(ins) == int64_t{259})) {
     return "frame-derived address escapes into an XMM register";
   } else {
     return "frame-derived address escapes through a memory store";
@@ -4716,7 +4759,7 @@ template <typename V = AlVal>
       return "";
     } else if (op == int64_t{18}) {
       return "thread-context address escapes through push";
-    } else if ((op == int64_t{79}) || (op == int64_t{92})) {
+    } else if ((op == int64_t{79}) || (op == int64_t{92}) || (op == int64_t{259})) {
       return "thread-context address escapes into an XMM register";
     } else {
       return "thread-context address escapes through a memory store";
@@ -5538,6 +5581,7 @@ template <typename V = AlVal>
     } else if ((op == int64_t{4}) ||
       (op == int64_t{80}) ||
       (op == int64_t{93}) ||
+      (op == int64_t{260}) ||
       xav_amir_setcc_zext_p(ins, prev_ins) ||
       (((op == int64_t{24}) || (op == int64_t{27}) || (op == int64_t{163})) &&
         al_equal(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins)))) {
@@ -5765,7 +5809,7 @@ template <typename V = AlVal>
     if ((src < int64_t{0}) ||
       ((al_map_get_or(fpm, int64_t{37}, int64_t{0}) & xav_bitm(src)) == int64_t{0})) {
       return "";
-    } else if ((op == int64_t{79}) || (op == int64_t{92})) {
+    } else if ((op == int64_t{79}) || (op == int64_t{92}) || (op == int64_t{259})) {
       return "rip-relative label address escapes into an XMM register";
     } else if ((op == int64_t{18}) || (!al_is_null(be))) {
       return "rip-relative label address escapes into a frame slot";

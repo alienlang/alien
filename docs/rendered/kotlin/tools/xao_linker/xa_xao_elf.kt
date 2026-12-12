@@ -1031,6 +1031,7 @@ private fun xalScanAtomHead(s: String, e: Long, n: Long, depth: Long, hst: Long,
                             (tok == "!unique" ||
                                 tok == "!vec" ||
                                 tok == "!map" ||
+                                tok == "!record" ||
                                 tok == "!i64-vec" ||
                                 tok == "!f64-vec" ||
                                 tok == "!f32-vec" ||
@@ -1114,7 +1115,7 @@ private fun xalScanAtomHead(s: String, e: Long, n: Long, depth: Long, hst: Long,
 private fun xalScanAtom(s: String, i: Long, n: Long, depth: Long, hst: Long, hkind: Long, hname: String, pc: Long, defuns: XalIntmap, ldefuns: XalIntmap, topOrd: List<XalStrintpair>, refs: XalUniqstrset, mst: List<Any?>, bdepth: Long, inMod: Boolean, c: Long): List<Any?> {
     val (e, hasUp) = if (c == 124L) Pair(xalSkipBarSym(s, i + 1L, n), null) else xalScanLispAtom(s, i + 1L, n, (c >= 65L && c <= 90L))
     val isDot = ((e - i) == 1L && c == 46L)
-    val isInt = (!(isDot != null) && (c == 45L || (c >= 48L && c <= 57L)) && xalIsIntSlice(s, i, e) != null)
+    val isInt = (!(isDot != null) && (c == 45L || (c >= 48L && c <= 57L)) && (xalIsIntSlice(s, i, e)) != null)
     val isSym = (!(isDot != null) && !(isInt != null))
     val rawTok = if (isSym != null || !(hst == 0L)) if (c == 124L) xalBarName(sub(s, i, e)) else sub(s, i, e) else ""
     val tok = if (hasUp != null) stringDowncase(rawTok) else rawTok
@@ -1378,7 +1379,7 @@ fun xalPackImportsLoop(keys: XalStrlist, selfMods: XalStrset, acc: XalStrlist): 
 // 11:bor-bin (Wave-T18 exported `&` borrow masks)
 // Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 fun xalSigScannerVer(): String {
-    return "xsg8-scan-v9"
+    return "xsg8-scan-v10"
 }
 
 // Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -1546,7 +1547,7 @@ fun xalLoadSigCache(key: String, cachePath: String): XalVecmap {
         buf.size < 8L -> {
             error("Truncated XSG8 sig cache header")
         }
-        !(stringEqAt(buf, 0L, "XSG8") != null) -> {
+        !((stringEqAt(buf, 0L, "XSG8")) != null) -> {
             error("Invalid XSG8 sig cache header")
         }
         else -> {
@@ -2253,7 +2254,7 @@ fun xalCollectTopSyms(initSyms: Any?, symVa: Any?, acc: Any?): Any? {
     } else {
         val isym = initSyms.first
         val n = isym.size
-        if (n >= 8L && stringEqAt(isym, 0L, "xa_init_") != null) {
+        if (n >= 8L && (stringEqAt(isym, 0L, "xa_init_")) != null) {
             val tsym = "xa_top_" + sub(isym, 8L, n)
             return xalCollectTopSyms(initSyms.second, symVa, if (symVa[tsym] != null) Pair(tsym, acc) else acc)
         } else {
@@ -3058,7 +3059,7 @@ fun xalHasXcloSym(syms: XalStrlist): Boolean {
         return null
     } else {
         val s = syms.first
-        if (s.size >= 5L && stringEqAt(s, 0L, "xclo:") != null) {
+        if (s.size >= 5L && (stringEqAt(s, 0L, "xclo:")) != null) {
             return true
         } else {
             return xalHasXcloSym(syms.second)
@@ -3202,7 +3203,7 @@ fun xalBuildExpsSlowObj(bin: String, pos: Long, n: Long, cinfo: XalIntpair, dups
                     xalBuildExpsSlowObj(bin, np, n, cinfo, dups, dupDone, symVa, mm, mr, chunks)
                 } else {
                     val ndone = if (drec != null) (dupDone + (fn to true)) else dupDone
-                    val row = (drec != null || listOf(cloV, cstrV, ar) != null)
+                    val row = (drec != null || (listOf(cloV, cstrV, ar)) != null)
                     val (mm2, mr2, ch2) = xalSlowRow(row[2], row[0], row[1], symVa, mm, mr, chunks)
                     xalBuildExpsSlowObj(bin, np, n, cinfo, dups, ndone, symVa, mm2, mr2, ch2)
                 }
@@ -4139,7 +4140,7 @@ fun xalCollectAllUexp(iobjs: List<XalIdxobjpair>, mp: XalUniqownermaskmap): XalU
 // Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
 fun xalOptStripU(s: String): Any? {
     val n = s.length
-    if (n >= 3L && stringEqAt(s, n - 2L, "\$u") != null) {
+    if (n >= 3L && (stringEqAt(s, n - 2L, "\$u")) != null) {
         return sub(s, 0L, n - 2L)
     } else {
         return null
@@ -4150,18 +4151,18 @@ fun xalOptStripU(s: String): Any? {
 fun xalParseRelSym(sym: String): Any? {
     val n = sym.length
     when {
-        (n >= 5L && stringEqAt(sym, 0L, "xfn:") != null) -> {
+        (n >= 5L && (stringEqAt(sym, 0L, "xfn:")) != null) -> {
             val raw = stringDowncase(sub(sym, 4L, n))
             return listOf("fn", raw, xalOptStripU(raw))
         }
-        (n >= 7L && stringEqAt(sym, 0L, "xa_fn_") != null) -> {
+        (n >= 7L && (stringEqAt(sym, 0L, "xa_fn_")) != null) -> {
             val raw = stringDowncase(sub(sym, 6L, n))
             return listOf("fn", raw, xalOptStripU(raw))
         }
-        (n >= 6L && stringEqAt(sym, 0L, "xclo:") != null) -> {
+        (n >= 6L && (stringEqAt(sym, 0L, "xclo:")) != null) -> {
             return listOf("clo", stringDowncase(sub(sym, 5L, n)), null)
         }
-        (n >= 8L && stringEqAt(sym, 0L, "xa_clo_") != null) -> {
+        (n >= 8L && (stringEqAt(sym, 0L, "xa_clo_")) != null) -> {
             return listOf("clo", stringDowncase(sub(sym, 7L, n)), null)
         }
         else -> {
@@ -4419,7 +4420,7 @@ fun xalLinkXaoObjectsWithThreshStaged(objs: XalVeclist, outElf: String, bssSize:
                     failIf(
                         (xalCheckDupSyms(iobjs) != null ||
                             xalVerifyUniqLinks(iobjs) != null ||
-                            xalVerifyAbiRels(iobjs, isA64) != null ||
+                            (xalVerifyAbiRels(iobjs, isA64)) != null ||
                             xalVerifyBorrowLinks(iobjs) != null ||
                             xalVerifyCapLinks(iobjs) != null)
                     ),
@@ -4649,7 +4650,7 @@ fun xalLinkEmitElf64(st: List<Any?>): Any? {
                 !(elfBytes.size == (dataoff + datasz)) -> {
                     Pair(null, "Internal ELF64 size mismatch")
                 }
-                xalPublishElfWithStage(elfBytes, outElf, stageInfo) != null -> {
+                (xalPublishElfWithStage(elfBytes, outElf, stageInfo)) != null -> {
                     Pair(listOf(
                         outElf,
                         elfBytes.size,

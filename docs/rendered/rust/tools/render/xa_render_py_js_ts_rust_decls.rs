@@ -1114,12 +1114,12 @@ pub fn xar_order_entries(entries: Val, lang: String, vn: String, env: Val, stbl:
 
 /// Check whether an impl defines a given trait method.
 pub fn xar_impl_has_member_p(f: Val, mlow: String) -> bool {
-    (!(xar_filter(
+    (!((xar_filter(
         xar_impl_members(f),
         (|d| {
             (string_downcase(xar_impl_member_name(d)) == mlow)
         })
-    )).is_none())
+    )).is_none()))
 }
 
 /// Collect `(function-name head-label rendered-type sized-len elem-head impl-env)` for every impl record
@@ -1475,7 +1475,7 @@ pub fn xar_rust_concrete_forwarder(mlow: String, tkey: String, rec: Val, env: Va
     let impl_ = xar_impl_rec_form(rec);
     let imod = xar_impl_rec_mod(rec);
     let (_traw, ty) = xar_impl_hdr(impl_);
-    let has_trait = (!(xar_trait_form_of(tkey, stbl)).is_none());
+    let has_trait = (!((xar_trait_form_of(tkey, stbl)).is_none()));
     let d = head(xar_filter(
         xar_impl_members(impl_),
         (|m| {
@@ -1537,7 +1537,7 @@ pub fn xar_render_impl_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
         let cm = xar_env_curmod(env);
         let tkey = xar_resolve_trait_key_env(traw, env, stbl);
         let tmod = xar_key_mod(tkey);
-        let has_trait = (!(xar_trait_form_of(tkey, stbl)).is_none());
+        let has_trait = (!((xar_trait_form_of(tkey, stbl)).is_none()));
         let tname = xar_trait_pascal_in(traw, env, stbl, kw, lang);
         let label = xar_impl_label_in(tkey, tname, ty, env, stbl, kw, lang);
         let ds = xar_impl_members(f);

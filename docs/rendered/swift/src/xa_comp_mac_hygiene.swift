@@ -28,7 +28,7 @@ func xaModValidSegP(_ s: Any?) -> Any? {
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
         xaModAlphaP(s[0]) != nil &&
-        xaModValidSegLoop(s, 1, Int64(s.count)) != nil)
+        (xaModValidSegLoop(s, 1, Int64(s.count))) != nil)
 }
 
 /// Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
@@ -62,7 +62,7 @@ func xaModValidNameP(_ s: Any?) -> Any? {
     return (stringp(s) &&
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
-        xaModValidNameLoop(s, 0, Int64(s.count), 0, 1) != nil)
+        (xaModValidNameLoop(s, 0, Int64(s.count), 0, 1)) != nil)
 }
 
 /// Tail-recursively locates the last `/` byte index in a symbol name (or `-1` if unqualified).
@@ -432,7 +432,7 @@ func xaModScanImpOpts(_ opts: Any?, _ hasas: Any?, _ hasonly: Any?, _ onlyset: A
                     return [true, nil, nil]
                 }
             } else if ks == ":only" {
-                if (pairp(opts.1) && xaProperListP(nth(1, opts)) != nil) {
+                if (pairp(opts.1) && (xaProperListP(nth(1, opts))) != nil) {
                     return xaModScanImpOpts(opts.1.1, hasas, true, xaModPrescanExpSyms(nth(1, opts), onlyset))
                 } else {
                     return [true, nil, nil]
@@ -1034,7 +1034,7 @@ func xaModIsAdtCtorP(_ nm: Any?, _ unqual: Any?, _ env: Any?) -> Any? {
     let curmod = nth(0, env)
     let adtset = nth(3, env)
     let modmap = nth(6, env)
-    if (curmod != nil && xaModIsNullaryAdtP(nm, adtset) != nil) {
+    if (curmod != nil && (xaModIsNullaryAdtP(nm, adtset)) != nil) {
         return true
     } else {
         let uhit = xaAvlGet(nm, unqual)
@@ -1047,7 +1047,7 @@ func xaModIsAdtCtorP(_ nm: Any?, _ unqual: Any?, _ env: Any?) -> Any? {
                 return nil
             } else {
                 let mrec = mhit.1
-                return ((xaSbHasP(nm, nth(0, mrec))) != nil && xaModIsNullaryAdtP(nm, nth(3, mrec)) != nil)
+                return ((xaSbHasP(nm, nth(0, mrec))) != nil && (xaModIsNullaryAdtP(nm, nth(3, mrec))) != nil)
             }
         }
     }
@@ -1092,7 +1092,7 @@ func xaModRwSym(_ s: Any?, _ lex: Any?, _ istype: Any?, _ env: Any?) -> Any? {
                     } else {
                         let rec = ahit.1
                         let tm = nth(0, rec)
-                        if (pairp(rec.1.1.1) && nth(3, rec) != nil) {
+                        if (pairp(rec.1.1.1) && (nth(3, rec)) != nil) {
                             return sym(tm + "/" + mem)
                         } else if (xaSbHasP(mem, nth(2, rec))) == nil {
                             fatalError("Module error: symbol " + mem + " is not exported by module " + tm)
@@ -1108,7 +1108,7 @@ func xaModRwSym(_ s: Any?, _ lex: Any?, _ istype: Any?, _ env: Any?) -> Any? {
                     return sym(curmod + "/" + nm)
                 } else {
                     let uhit = xaAvlGet(nm, unqual)
-                    if (uhit != nil && xaModIsExportedTypeP(uhit.1.0, nm, modmap) != nil) {
+                    if (uhit != nil && (xaModIsExportedTypeP(uhit.1.0, nm, modmap)) != nil) {
                         return sym(uhit.1.1)
                     } else {
                         return s
@@ -1208,7 +1208,7 @@ func xaModRwTypeLex(_ texpr: Any?, _ tpset: Any?, _ env: Any?, _ lex: Any?) -> A
         return (texpr.0, xaModRwWrapTypes(texpr.1, tpset, env, lex, nil))
     } else if xaRecTypeP(texpr) != nil {
         return (texpr.0, xaModRwRecItems(texpr.1, tpset, env, lex, nil))
-    } else if xaModCtrTypeP(texpr, env) != nil {
+    } else if (xaModCtrTypeP(texpr, env)) != nil {
         return (xaModRwTypeEval(texpr.0, tpset, env, nil), xaModRwWrapTypes(texpr.1, tpset, env, lex, nil))
     } else if xaModRspecShapeP(texpr) != nil {
         return xaModRwRtype(texpr, tpset, env, lex)
@@ -1228,7 +1228,7 @@ func xaModCtrTypeP(_ texpr: Any?, _ env: Any?) -> Any? {
 /// checks read (`xa-ref-spec-leaves`): `-> (vec (i64 p (> p (len result))))` is that container type, its spec reading
 /// `result`, while `-> (vec (non-empty result))` stays a `(T pred)` return.
 func xaModCtrSpecP(_ texpr: Any?, _ tpset: Any?, _ env: Any?) -> Any? {
-    return (xaModCtrTypeP(texpr, env) != nil && xaModSpecLeafP(texpr.1, tpset, env, 0) != nil)
+    return ((xaModCtrTypeP(texpr, env)) != nil && (xaModSpecLeafP(texpr.1, tpset, env, 0)) != nil)
 }
 
 /// Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
@@ -1241,7 +1241,7 @@ func xaModSpecLeafP(_ stk: Any?, _ tpset: Any?, _ env: Any?, _ n: Any?) -> Any? 
             return true
         } else if xaRecTypeP(u) != nil {
             return xaModSpecLeafP(xaRefRecLeaves([u], stk.1), tpset, env, n + 1)
-        } else if xaModCtrTypeP(u, env) != nil {
+        } else if (xaModCtrTypeP(u, env)) != nil {
             return xaModSpecLeafP(xaAppendFast(u.1, stk.1), tpset, env, n + 1)
         } else {
             return xaModSpecLeafP(stk.1, tpset, env, n + 1)
@@ -1372,7 +1372,7 @@ func xaMtpRtype(_ texpr: Any?, _ tpset: Any?, _ mlex: Any?, _ env: Any?, _ sc: A
         return (texpr.0, xaMtpWrapTypes(texpr.1, tpset, mlex, env, sc, nil))
     } else if (xaRecTypeP(texpr) != nil && xaProperListP(texpr) != nil && xaMtpNoHoleTailP(texpr.1) != nil) {
         return (texpr.0, xaMtpRecItems(texpr.1, tpset, mlex, env, sc, nil))
-    } else if (xaModCtrTypeP(texpr, env) != nil && xaMtpNoHoleTailP(texpr.1) != nil) {
+    } else if ((xaModCtrTypeP(texpr, env)) != nil && xaMtpNoHoleTailP(texpr.1) != nil) {
         return (xaMtpType(texpr.0, tpset, mlex, env), xaMtpWrapTypes(texpr.1, tpset, mlex, env, sc, nil))
     } else if (xaModRspecShapeP(texpr) != nil && xaModRspecKind(texpr, tpset, env) == 2) {
         return (xaMtpType(texpr.0, tpset, mlex, env), (nth(1, texpr), xaMtpList(texpr.1.1, xaMtpBind(nth(1, texpr), sc), mlex, env, tpset)))
@@ -1487,11 +1487,11 @@ func xaModPatEval(_ pat: Any?, _ headp: Any?, _ env: Any?, _ pvars: Any?, _ kstk
             return xaModPatCont(pat, pvars, env, kstk)
         } else if headp != nil {
             return xaModPatCont(xaModRwSym(pat, nil, nil, env), pvars, env, kstk)
-        } else if (xaModLastSlash(sn, 0, -1) >= 0 || xaModIsAdtCtorP(sn, nth(4, env), env) != nil) {
+        } else if (xaModLastSlash(sn, 0, -1) >= 0 || (xaModIsAdtCtorP(sn, nth(4, env), env)) != nil) {
             return xaModPatCont(xaModRwSym(pat, nil, nil, env), pvars, env, kstk)
         } else if ((xaModIsNullaryAdtP(sn, nth(3, env))) == nil &&
             (xaAvlGet(sn, nth(4, env))) == nil &&
-            xaModIsNullaryAdtP(sn, xaNthSafe(13, env)) != nil) {
+            (xaModIsNullaryAdtP(sn, xaNthSafe(13, env))) != nil) {
             return xaModPatCont(pat, pvars, env, kstk)
         } else {
             return xaModPatCont(pat, xaAvlPut(sn, true, pvars), env, kstk)
@@ -1547,7 +1547,7 @@ func xaModPatRichSlots(_ slots: Any?, _ env: Any?, _ lex: Any?, _ pvars: Any?, _
 /// Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 /// initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
 func xaModRwBform(_ hd: Any?, _ hn: Any?, _ args: Any?, _ lex: Any?, _ env: Any?) -> Any? {
-    if xaStrIn(hn, "if-match", "when-match") != nil {
+    if (xaStrIn(hn, "if-match", "when-match")) != nil {
         if (pairp(args) && pairp(args.1)) {
             let pr = xaModPatEval(args.0, nil, env, lex, nil)
             let ne = xaModRwExpr(nth(1, args), lex, env)
@@ -1805,7 +1805,7 @@ func xaMflNameInP(_ v: Any?, _ fv: Any?) -> Any? {
 func xaMflNamesInP(_ vs: Any?, _ fv: Any?) -> Any? {
     if pairp(vs) == nil {
         return nil
-    } else if xaMflNameInP(vs.0, fv) != nil {
+    } else if (xaMflNameInP(vs.0, fv)) != nil {
         return true
     } else {
         return xaMflNamesInP(vs.1, fv)
@@ -1893,7 +1893,7 @@ func xaMflListArgs(_ xs: Any?, _ fv: Any?, _ acc: Any?) -> Any? {
             xs.1.1,
             true,
             fv,
-            xaMflSub(nth(1, xs), !(xaMflQuoteFormP(nth(1, xs)) != nil), fv, acc)
+            xaMflSub(nth(1, xs), !((xaMflQuoteFormP(nth(1, xs))) != nil), fv, acc)
         )
     } else {
         return xaMflList(xs, true, fv, acc)
@@ -2161,7 +2161,7 @@ func xaMflPass(_ specs: Any?, _ fv: Any?, _ acc: Any?) -> Any? {
         return xaMflPass(
             specs.1,
             fv,
-            ((nth(0, sp) != nil || (xaSbHasP(nth(1, sp), fv)) != nil) ? xaMflBodyLoop(nth(2, sp), fv, acc) : acc)
+            (((nth(0, sp)) != nil || (xaSbHasP(nth(1, sp), fv)) != nil) ? xaMflBodyLoop(nth(2, sp), fv, acc) : acc)
         )
     }
 }
@@ -2421,7 +2421,7 @@ func xaMtpParams(_ ps: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: Any
 /// Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 /// opaque on exotic shapes.
 func xaMtpLambda(_ f: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: Any?) -> Any? {
-    if (pairp(f.1) && xaMtpParamsOk(nth(1, f)) != nil) {
+    if (pairp(f.1) && (xaMtpParamsOk(nth(1, f))) != nil) {
         let pr = xaMtpParams(nth(1, f), sc, mlex, env, tpset)
         let rest = f.1.1
         if xaDefunHasRetP(rest) != nil {
@@ -2509,17 +2509,17 @@ func xaMtpRetRefinedP(_ rawret: Any?, _ env: Any?, _ tpset: Any?) -> Any? {
     let mentRes = (resIsTp == nil && xaMtpMentionsResultP([p0]) != nil)
     if (pairp(t0) && xaMtpHoleP(t0) == nil) {
         return xaRefRetPredFormP(p0, xaModResultTn(env), tpset)
-    } else if xaModRetResultP(t0, p0, env, tpset) != nil {
+    } else if (xaModRetResultP(t0, p0, env, tpset)) != nil {
         return true
     } else if xaMtpHoleP(p0) != nil {
         return nil
     } else if pairp(p0) == nil {
         return nil
     } else if xaMtpHoleP(t0) != nil {
-        return (xaRetPredHeadCtxP(p0, ["env", env]) != nil || (xaMtpTypeCallP(p0, env, tpset)) == nil)
+        return ((xaRetPredHeadCtxP(p0, ["env", env])) != nil || (xaMtpTypeCallP(p0, env, tpset)) == nil)
     } else if symbolp(t0) {
         let ts = stringDowncase(String(t0))
-        if xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record") != nil {
+        if (xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) != nil {
             return nil
         } else if (xaModTypeArity(t0, env) == 1 && mentRes == nil) {
             return nil
@@ -2527,7 +2527,7 @@ func xaMtpRetRefinedP(_ rawret: Any?, _ env: Any?, _ tpset: Any?) -> Any? {
             mentRes == nil &&
             (xaRetPredHeadCtxP(p0, ["env", env])) == nil) {
             return nil
-        } else if xaModCtrSpecP(rawret, tpset, env) != nil {
+        } else if (xaModCtrSpecP(rawret, tpset, env)) != nil {
             return nil
         } else {
             return true
@@ -2548,7 +2548,7 @@ func xaMtpTypeCallP(_ p0: Any?, _ env: Any?, _ tpset: Any?) -> Any? {
         xaRetPredHeadSymP(h) != nil ||
         xaSymBangP(h) != nil ||
         xaPrimTypeNameP(stringDowncase(String(h))) != nil ||
-        xaStrIn(stringDowncase(String(h)), "quote", "opt", "record") != nil ||
+        (xaStrIn(stringDowncase(String(h)), "quote", "opt", "record")) != nil ||
         xaRecKwName(h) != nil ||
         (xaSbHasP(stringDowncase(String(h)), tpset)) != nil ||
         (xaModTypeArity(h, env)) != nil)
@@ -2565,7 +2565,7 @@ func xaMtpRet(_ rawret: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: An
     let rsc = xaAvlPut("result", true, sc)
     if xaMtpHoleP(rawret) != nil {
         return xaMtpHole(rawret, mlex, env)
-    } else if (two != nil && xaMtpRetRefinedP(rawret, env, tpset) != nil) {
+    } else if (two != nil && (xaMtpRetRefinedP(rawret, env, tpset)) != nil) {
         return [
             xaMtpRtype(rawret.0, tpset, mlex, env, rsc),
             xaMtpExprTp(nth(1, rawret), rsc, mlex, env, tpset)
@@ -2626,7 +2626,7 @@ func xaMtpDef(_ f: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: Any?) -
         pairp(f.1.1) &&
         xaMtpDefHdrOk(hdr) != nil &&
         (symbolp(hdr) || xaMtpHoleP(hdr) != nil || (stringDowncase(String(f.0)) == "defmacro") == nil) &&
-        xaMtpParamsOk(nth(2, f)) != nil)
+        (xaMtpParamsOk(nth(2, f))) != nil)
     let isdm = stringDowncase(String(f.0)) == "defmacro"
     let sig = ({
         if shapeOk == nil {
@@ -2651,10 +2651,10 @@ func xaMtpDef(_ f: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: Any?) -
                 return hdr
             }
         }())
-        let nret = (nth(0, sig) != nil ? xaMtpRet(nth(1, sig), bsc, mlex, env, tpset1) : nil)
+        let nret = ((nth(0, sig)) != nil ? xaMtpRet(nth(1, sig), bsc, mlex, env, tpset1) : nil)
         let nbody = (isdm != nil ? xaMtpList(nth(4, sig), bsc, mlex, env, tpset1) : xaMtpContractsBody(nth(4, sig), bsc, mlex, env, tpset1, nil))
-        let withcap = (nth(2, sig) != nil ? (xaMtpOpaque(nth(3, sig), mlex, env), nbody) : nbody)
-        return (f.0, (nhdr, (pr.0, (nth(0, sig) != nil ? ("->", (nret, withcap)) : withcap))))
+        let withcap = ((nth(2, sig)) != nil ? (xaMtpOpaque(nth(3, sig), mlex, env), nbody) : nbody)
+        return (f.0, (nhdr, (pr.0, ((nth(0, sig)) != nil ? ("->", (nret, withcap)) : withcap))))
     } else {
         return xaMtpOpaque(f, mlex, env)
     }
@@ -2744,7 +2744,7 @@ func xaMtpLet(_ f: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: Any?) -
 
 /// Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
 func xaMtpBindForm(_ f: Any?, _ sc: Any?, _ mlex: Any?, _ env: Any?, _ tpset: Any?) -> Any? {
-    if (pairp(f.1) && pairp(f.1.1) && xaMtpParamsOk(nth(1, f)) != nil) {
+    if (pairp(f.1) && pairp(f.1.1) && (xaMtpParamsOk(nth(1, f))) != nil) {
         let pr = xaMtpParams(nth(1, f), sc, mlex, env, tpset)
         return (f.0, (pr.0, (xaMtpSub(nth(2, f), sc, mlex, env, tpset), xaMtpList(f.1.1.1, pr.1, mlex, env, tpset))))
     } else {
@@ -3155,11 +3155,11 @@ func xaModRwExprEval(_ expr: Any?, _ lex: Any?, _ env: Any?, _ kstk: Any?) -> An
             return xaModRwExprList(expr, lex, env, kstk)
         } else {
             let hn = stringDowncase(String(hd))
-            if xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != nil {
+            if (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != nil {
                 return xaModRwExprCont(xaModRwBform(hd, hn, args, lex, env), lex, env, kstk)
             } else if (hn == "quote" || hn == "__xa_vec_lit") {
                 return xaModRwExprCont(
-                    ((hn == "quote" && (nth(7, env)) != nil && pairp(args) && xaMflMemq(expr, nth(8, env)) != nil) ? [hd, xaMtpSym(args.0, nil, env)] : expr),
+                    ((hn == "quote" && (nth(7, env)) != nil && pairp(args) && (xaMflMemq(expr, nth(8, env))) != nil) ? [hd, xaMtpSym(args.0, nil, env)] : expr),
                     lex,
                     env,
                     kstk
@@ -3169,7 +3169,7 @@ func xaModRwExprEval(_ expr: Any?, _ lex: Any?, _ env: Any?, _ kstk: Any?) -> An
                     return xaModRwExprCont(
                         [
                             hd,
-                            (((nth(7, env)) != nil && xaMflMemq(expr, nth(8, env)) != nil) ? xaModTplRoot(args.0, lex, env) : xaModRwQqEval(args.0, 0, lex, env, nil))
+                            (((nth(7, env)) != nil && (xaMflMemq(expr, nth(8, env))) != nil) ? xaModTplRoot(args.0, lex, env) : xaModRwQqEval(args.0, 0, lex, env, nil))
                         ],
                         lex,
                         env,
@@ -3208,7 +3208,7 @@ func xaModRwExprEval(_ expr: Any?, _ lex: Any?, _ env: Any?, _ kstk: Any?) -> An
             } else if (hn == "lambda" && pairp(args) && xaModProperListP(args.0) != nil) {
                 let lh = xaParseLambdaHdr(args)
                 let pr = xaModRwParams(nth(0, lh), lex, env)
-                let pfx = (nth(2, lh) != nil ? [hd, nth(0, pr), "->", xaModRwRetSig(nth(3, lh), nth(1, pr), env)] : [hd, nth(0, pr)])
+                let pfx = ((nth(2, lh)) != nil ? [hd, nth(0, pr), "->", xaModRwRetSig(nth(3, lh), nth(1, pr), env)] : [hd, nth(0, pr)])
                 return xaModRwExprList(nth(4, lh), nth(1, pr), env, ([1, pfx], kstk))
             } else if (hn == "case" && pairp(args) && xaModAllProperPairsP(args.1) != nil) {
                 return xaModRwExprEval(args.0, lex, env, ([4, hd, args.1, lex], kstk))
@@ -3373,7 +3373,7 @@ func xaModRwExprCont(_ val: Any?, _ lex: Any?, _ env: Any?, _ kstk: Any?) -> Any
                 return xaModRwExprCont(reverse(ndone), lex, env, rem)
             } else {
                 let nxt = todo.0
-                if (nth(4, fr) != nil &&
+                if ((nth(4, fr)) != nil &&
                     pairp(nxt.0) &&
                     symbolp(nxt.0.0) &&
                     stringDowncase(String(nxt.0.0)) == ":after") {

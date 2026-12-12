@@ -104,7 +104,7 @@ private func xarSwMvletAnyMutP(_ vars: Any?, _ body: Any?, _ stbl: Any?) -> Bool
         return nil
     } else {
         let (sym, _ht, _ty) = xarSplitLetLhs(vars.0)
-        if xarSkSymMutP(sym, body, "__sw_muts", stbl) != nil {
+        if (xarSkSymMutP(sym, body, "__sw_muts", stbl)) != nil {
             return true
         } else {
             return xarSwMvletAnyMutP(vars.1, body, stbl)
@@ -141,7 +141,7 @@ private func xarSwEmitMvlet(_ vars: Any?, _ prod: Any?, _ body: Any?, _ lvl: Int
 private func xarSwRenderIfChain(_ tst: Any?, _ thn: Any?, _ els: Any?, _ mode: String, _ lvl: Int64, _ env: Any?, _ stbl: Any?, _ isFirst: Bool, _ acc: Any?) -> String {
     let pad = xarSwIndent(lvl)
     let cstr = xarIndentCont(xarSwRenderCond(tst, env, stbl), pad)
-    let hdr = pad + (isFirst ? "if " : "} else if ") + cstr + " {\n"
+    let hdr = pad + ((isFirst ? "if " : "} else if ")) + cstr + " {\n"
     let thnS = xarSwRenderStmts([thn], mode, lvl + 1, env, stbl, nil)
     let acc1 = (thnS, (hdr, acc))
     if (pairp(els) && symbolp(els.0) && els.0 == "if" && xarProperListLen(els.1) >= 2) {
@@ -190,7 +190,7 @@ private func xarSwRenderCondChain(_ clauses: Any?, _ mode: String, _ lvl: Int64,
                 }
             } else {
                 let cstr = xarIndentCont(xarSwRenderCond(tst, env, stbl), pad)
-                let hdr = pad + (isFirst ? "if " : "} else if ") + cstr + " {\n"
+                let hdr = pad + ((isFirst ? "if " : "} else if ")) + cstr + " {\n"
                 let bstr = xarSwRenderStmts(body, mode, lvl + 1, env, stbl, nil)
                 return xarSwRenderCondChain(rem, mode, lvl, env, stbl, nil, (bstr, (hdr, acc)))
             }
@@ -211,7 +211,7 @@ private func xarSwCaseKeysList(_ ks: Any?, _ acc: Any?) -> String {
 private func xarSwRenderCaseClauses(_ clauses: Any?, _ mode: String, _ lvl: Int64, _ env: Any?, _ stbl: Any?, _ hasDef: Bool, _ acc: Any?) -> String {
     if clauses == nil {
         let pad = xarSwIndent(lvl)
-        let acc2 = (hasDef ? acc : (pad + "default:\n" + (mode == "void" ? xarSwIndent(lvl + 1) + "break\n" : xarSwEmitPass(mode, lvl + 1)), acc))
+        let acc2 = (hasDef ? acc : (pad + "default:\n" + ((mode == "void" ? xarSwIndent(lvl + 1) + "break\n" : xarSwEmitPass(mode, lvl + 1))), acc))
         return bytesConcat(reverse(acc2))
     } else {
         let cl = clauses.0
@@ -300,7 +300,7 @@ private func xarSwCollectPatAdt(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ ownerK
                 return String(pat)
             } else if (pairp(pat) &&
                 symbolp(pat.0) &&
-                xarAllP(
+                (xarAllP(
                     pat.1,
                     { (a) in
                         return (symbolp(a) &&
@@ -308,7 +308,7 @@ private func xarSwCollectPatAdt(_ pat: Any?, _ env: Any?, _ stbl: Any?, _ ownerK
                             !(String(a) == "t") &&
                             (xarSwPrescanLookup("__sw_adts", String(a), env, stbl)) == nil)
                     }
-                ) != nil) {
+                )) != nil) {
                 return String(pat.0)
             } else {
                 return nil
@@ -368,7 +368,7 @@ private func xarSwAdtExhaustiveP(_ clauses: Any?, _ env: Any?, _ stbl: Any?) -> 
     } else {
         let vraws = stbl["__adt_vraws_" + okey]
         return (pairp(vraws) &&
-            xarAllP(vraws, { (vr) in (seen.index(forKey: stringDowncase(String(vr))) != nil) }) != nil)
+            (xarAllP(vraws, { (vr) in (seen.index(forKey: stringDowncase(String(vr))) != nil) })) != nil)
     }
 }
 
@@ -459,7 +459,7 @@ private func xarSwRenderSwitchPat(_ pat: Any?, _ env: Any?, _ stbl: Any?) -> Any
 
 /// Check whether a Swift switch pattern is an unconditional catch-all (`_` or bare variable `let x`).
 private func xarSwCatchallPatP(_ pstr: String, _ hasG: Bool) -> Bool {
-    return (!hasG && (pstr == "_" || (Int64(pstr.count) > 4 && stringEqAt(pstr, 0, "let ") != nil)))
+    return (!hasG && (pstr == "_" || (Int64(pstr.count) > 4 && (stringEqAt(pstr, 0, "let ")) != nil)))
 }
 
 /// Format a Swift `case ...:` header, attaching `where <guard>` to each alternative of a guarded `(or ...)` pattern.
@@ -481,7 +481,7 @@ private func xarSwFmtSwitchCaseHdr(_ pat: Any?, _ hasG: Any?, _ `guard`: Any?, _
 private func xarSwRenderMatchSwitchClauses(_ clauses: Any?, _ mode: String, _ lvl: Int64, _ env: Any?, _ stbl: Any?, _ isAdt: Bool, _ isExh: Bool, _ hasDef: Bool, _ acc: Any?) -> String {
     if clauses == nil {
         let pad = xarSwIndent(lvl)
-        let acc2 = ((hasDef || isExh) ? acc : (pad + "default:\n" + (mode == "void" ? xarSwIndent(lvl + 1) + "break\n" : xarSwEmitPass(mode, lvl + 1)), acc))
+        let acc2 = ((hasDef || isExh) ? acc : (pad + "default:\n" + ((mode == "void" ? xarSwIndent(lvl + 1) + "break\n" : xarSwEmitPass(mode, lvl + 1))), acc))
         return bytesConcat(reverse(acc2))
     } else {
         let cl = clauses.0
@@ -606,7 +606,7 @@ private func xarSwPatCond(_ pat: Any?, _ scrut: String, _ env: Any?, _ stbl: Any
                 let (bstr, cstr) = xarSwPatAdtCondArgs(pat.1, 0, env, stbl, nil, nil)
                 return "({ if case " + qcase + "(" + bstr + ") = " + scrut + " { return " + cstr + " }; return false }())"
             }
-        } else if xarStblHasInP(String(pat.0), env, stbl) != nil {
+        } else if (xarStblHasInP(String(pat.0), env, stbl)) != nil {
             return xarSwJoinConds((scrut + " is " + xarSwLookupPascal(String(pat.0), env, stbl, kw), xarSwPatFieldConds(xarStblGetFieldsIn(String(pat.0), env, stbl), pat.1, scrut, env, stbl, nil)))
         } else {
             return "true"
@@ -677,7 +677,7 @@ private func xarSwPatBinds(_ pat: Any?, _ access: String, _ env: Any?, _ stbl: A
         if vinfo != nil {
             let qcase = xarSwQualType(vinfo[0], vinfo[1], env, xarEnvKw(env)) + "." + vinfo[2]
             return xarSwPatAdtBinds(qcase, xarProperListLen(pat.1), pat.1, 0, access, env, stbl, acc)
-        } else if xarStblHasInP(String(pat.0), env, stbl) != nil {
+        } else if (xarStblHasInP(String(pat.0), env, stbl)) != nil {
             return xarSwPatFieldBinds(xarStblGetFieldsIn(String(pat.0), env, stbl), pat.1, access, env, stbl, acc)
         } else {
             return acc
@@ -913,7 +913,7 @@ private func xarSwRenderMatchIfClauses(_ scrut: String, _ clauses: Any?, _ mode:
                     return condBase + " && " + gstr
                 }
             }())
-            let hdr = pad + (first ? "if " : "} else if ") + cfull + " {\n"
+            let hdr = pad + ((first ? "if " : "} else if ")) + cfull + " {\n"
             let (env2, bs) = xarSwEmitPatBinds(bnds, lvl + 1, env, nil)
             let bstr = xarSwRenderStmts(body, mode, lvl + 1, env2, stbl, nil)
             return xarSwRenderMatchIfClauses(scrut, clauses.1, mode, lvl, env, stbl, nil, (bstr, (bs, (hdr, acc))))
@@ -942,7 +942,7 @@ private func xarSwRenderRecvMatchStmt(_ clauses: Any?, _ mode: String, _ lvl: In
     let pad = xarSwIndent(lvl)
     if !(hasAfter != nil) {
         let (mv, env2) = xarSwEnvAlloc("__msg", env)
-        return pad + "let " + mv + " = alRecv() // recv-match\n" + (pcls == nil ? xarSwEmitPass(mode, lvl) : xarSwRenderMatchStmt(sym(mv), pcls, mode, lvl, env2, stbl))
+        return pad + "let " + mv + " = alRecv() // recv-match\n" + ((pcls == nil ? xarSwEmitPass(mode, lvl) : xarSwRenderMatchStmt(sym(mv), pcls, mode, lvl, env2, stbl)))
     } else {
         let (mv, env2) = xarSwEnvAlloc("__msg", env)
         let tstr = xarSwRenderExpr(toE, env, stbl)
@@ -968,7 +968,7 @@ private func xarSwRenderOneStmt(_ cur: Any?, _ mode: String, _ lvl: Int64, _ env
         } else if hn == "with-arena" {
             let pad = xarSwIndent(lvl)
             return bytesConcat(reverse((pad + "// with-arena\n" + xarSwRenderStmts((args == nil ? [nil] : args), mode, lvl, env, stbl, nil), acc)))
-        } else if xarStrEq2(hn, "let", "par-let") != nil {
+        } else if (xarStrEq2(hn, "let", "par-let")) != nil {
             if !pairp(args) {
                 return bytesConcat(reverse((xarSwEmitPass(mode, lvl), acc)))
             } else {
@@ -996,7 +996,7 @@ private func xarSwRenderOneStmt(_ cur: Any?, _ mode: String, _ lvl: Int64, _ env
                     return xarSwRenderStmts(body, mode, lvl, env2, stbl2, (bstr, acc))
                 }
             }
-        } else if xarStrEq2(hn, "mv-let", "bind") != nil {
+        } else if (xarStrEq2(hn, "mv-let", "bind")) != nil {
             if !(pairp(args) && pairp(args.1)) {
                 return bytesConcat(reverse((xarSwEmitPass(mode, lvl), acc)))
             } else {
@@ -1334,7 +1334,7 @@ private func xarSwRenderDataEnv(_ form: Any?, _ lvl: Int64, _ env: Any?, _ stbl:
     let (tvars, tpset) = xarDisambigTparams(tparams, kw, true)
     let tdecl = (tvars == nil ? "" : "<" + stringJoin(tvars, ", ") + ">")
     let stblTp = xarStblWithHdrParams(stbl, tpset, tparams)
-    return pad + (isRec != nil ? "indirect enum " : "enum ") + tname + tdecl + " {\n" + xarSwRenderDataCases(vs, lvl + 1, env, stblTp, kw, tpset, nil) + pad + "}\n\n"
+    return pad + ((isRec != nil ? "indirect enum " : "enum ")) + tname + tdecl + " {\n" + xarSwRenderDataCases(vs, lvl + 1, env, stblTp, kw, tpset, nil) + pad + "}\n\n"
 }
 
 /// Render `(type Alias Target)` as a Swift `typealias`.
@@ -1389,7 +1389,7 @@ private func xarSwRenderTraitEnv(_ f: Any?, _ lvl: Int64, _ env: Any?, _ stbl: A
 
 /// Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 private func xarSwRenderImplEnv(_ f: Any?, _ lvl: Int64, _ inMod: Bool, _ env: Any?, _ stbl: Any?) -> String {
-    if xarT15ImplP(f, env, stbl) != nil {
+    if (xarT15ImplP(f, env, stbl)) != nil {
         return xarT15SwRenderImpl(f, lvl, env, stbl)
     } else {
         let (traw, ty) = xarImplHdr(f)
@@ -1423,7 +1423,7 @@ private func xarSwRenderImport(_ args: Any?, _ lvl: Int64, _ stbl: Any?) -> Stri
     } else {
         let mraw = String(args.0)
         let mlow = stringDowncase(mraw)
-        if xarInlineModP(mlow, stbl) != nil {
+        if (xarInlineModP(mlow, stbl)) != nil {
             return ""
         } else {
             let (hasAl, alias, hasOn, onlys) = xarParseImportOpts(args.1, nil, nil, nil, nil)
@@ -1459,7 +1459,7 @@ private func xarSwRenderTopForm(_ f: Any?, _ lvl: Int64, _ inMod: Bool, _ env: A
                     xarFnHdrP(cadr(f)) != nil) ||
                 (hn == "defmacro" && symbolp(cadr(f))))) {
             let ktag = ({
-                if xarStrEq2(hn, "defun-local", "def-") != nil {
+                if (xarStrEq2(hn, "defun-local", "def-")) != nil {
                     return "local"
                 } else if hn == "defmacro" {
                     return "macro"
@@ -1468,7 +1468,7 @@ private func xarSwRenderTopForm(_ f: Any?, _ lvl: Int64, _ inMod: Bool, _ env: A
                 }
             }())
             return xarSwRenderDefunEnv(f, ktag, lvl, inMod, env, stbl)
-        } else if (xarStrEq2(hn, "defstruct", "struct") != nil &&
+        } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil &&
             flen >= 2 &&
             (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
             return xarSwRenderStructEnv(f, lvl, env, stbl)
@@ -1481,7 +1481,7 @@ private func xarSwRenderTopForm(_ f: Any?, _ lvl: Int64, _ inMod: Bool, _ env: A
         } else if (hn == "defvar" && flen >= 2 && symbolp(cadr(f))) {
             let vnm = xarSwSanitizeIdent(String(cadr(f)), xarEnvKw(env))
             let vval = (flen >= 3 ? xarSwRenderExpr(cddr(f).0, env, stbl) : "nil")
-            return pad + (inMod ? "static " : "") + "var " + vnm + " = " + vval + "\n\n"
+            return pad + ((inMod ? "static " : "")) + "var " + vnm + " = " + vval + "\n\n"
         } else if hn == "export" {
             return pad + "// export: " + xarSanitizeComment(stringJoin(xarExportNames(f.1, nil), ", "), nil) + "\n\n"
         } else if hn == "extern-c" {
@@ -1625,12 +1625,12 @@ private func xarSwPrescanExtras(_ forms: Any?, _ modPfx: Any?, _ kw: Any?, _ stb
                 let (hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _bd) = xarSplitDefunPartsEv(cddr(f).1, nil)
                 let isB = (hasRet != nil &&
                     symbolp(rawRet) &&
-                    xarStrEq2(stringDowncase(String(rawRet)), "bool", "boolean") != nil)
+                    (xarStrEq2(stringDowncase(String(rawRet)), "bool", "boolean")) != nil)
                 let fkey = (modPfx == nil ? stringDowncase(fraw) : modPfx + "/" + stringDowncase(fraw))
                 let s1 = (isB != nil ? xarSwPutIn(stbl, "__sw_bfns", fkey, true) : stbl)
                 let s2 = (hasRet != nil ? s1.merging(["__t15_ret_" + fkey: rawRet]) { _, new in new } : s1)
                 return xarSwPrescanExtras(rem, modPfx, kw, s2)
-            } else if (xarStrEq2(hn, "struct", "defstruct") != nil &&
+            } else if ((xarStrEq2(hn, "struct", "defstruct")) != nil &&
                 flen >= 2 &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
                 let (_ssym, sraw, _tps) = xarSplitTypeHdr(cadr(f))

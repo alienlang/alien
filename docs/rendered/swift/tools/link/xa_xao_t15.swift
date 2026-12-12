@@ -68,10 +68,10 @@ func xalT15MethodsP(_ ms: Any?, _ eparams: XalStrlist) -> Bool {
             xalXifProperListP(m) != nil &&
             xalListLen(m) == 5 &&
             xalT15StrP(nth(0, m)) &&
-            xalXifTraitParamsP(nth(1, m)) != nil &&
+            (xalXifTraitParamsP(nth(1, m))) != nil &&
             (nth(2, m)) != nil &&
-            xalT18MethodEffsP(nth(3, m), eparams) != nil &&
-            ((nth(4, m)) == nil || xalXifTraitCtrsP(nth(4, m)) != nil) &&
+            (xalT18MethodEffsP(nth(3, m), eparams)) != nil &&
+            ((nth(4, m)) == nil || (xalXifTraitCtrsP(nth(4, m))) != nil) &&
             xalT15MethodsP(ms.1, eparams))
     }
 }
@@ -114,7 +114,7 @@ func xalT15AssocsP(_ `as`: Any?) -> Bool {
 func xalT15Trait2P(_ f: Any?) -> Bool {
     let n = xalListLen(f)
     return ((n == 8 || n == 9) &&
-        (n == 8 || xalT18TraitEffP(nth(8, f)) != nil) &&
+        (n == 8 || (xalT18TraitEffP(nth(8, f))) != nil) &&
         ({
             let eps = (n == 9 ? nth(1, nth(8, f)) : nil)
             return (xalT15NameP(nth(1, f)) &&
@@ -281,27 +281,27 @@ func xalT15Impl2P(_ f: Any?) -> Bool {
     return ((n == 6 || n == 7) &&
         xalT15NameP(nth(1, f)) &&
         pairp(nth(2, f)) &&
-        xalXifProperListP(nth(2, f)) != nil &&
-        xalXifProperListP(nth(4, f)) != nil &&
+        (xalXifProperListP(nth(2, f))) != nil &&
+        (xalXifProperListP(nth(4, f))) != nil &&
         xalT15IvarsP(nth(4, f)) &&
         ({
             let ivs = xalT15IvarNames(nth(4, f), nil)
             return (xalT15PatsP(nth(2, f), ivs, [:], nil) &&
                 xalT15IvarsUsedP(ivs, nth(2, f)) &&
-                xalXifProperListP(nth(3, f)) != nil &&
-                xalXifImplMethodsP(nth(3, f)) != nil &&
-                xalXifProperListP(nth(5, f)) != nil &&
+                (xalXifProperListP(nth(3, f))) != nil &&
+                (xalXifImplMethodsP(nth(3, f))) != nil &&
+                (xalXifProperListP(nth(5, f))) != nil &&
                 xalT15BindsP(nth(5, f)) &&
-                (n == 6 || xalT18ImplEffP(nth(6, f), ivs) != nil))
+                (n == 6 || (xalT18ImplEffP(nth(6, f), ivs)) != nil))
         }()) != nil)
 }
 
 /// `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker.
 func xalXifValidMeta2P(_ h: String, _ m: String, _ f: Any?) -> Bool {
     if h == "__xa_trait_meta2" {
-        return (stringEqAt(m, 0, "(__xa_trait_meta2 ") != nil && xalT15Trait2P(f))
+        return ((stringEqAt(m, 0, "(__xa_trait_meta2 ")) != nil && xalT15Trait2P(f))
     } else if h == "__xa_impl_meta2" {
-        return (stringEqAt(m, 0, "(__xa_impl_meta2 ") != nil && xalT15Impl2P(f))
+        return ((stringEqAt(m, 0, "(__xa_impl_meta2 ")) != nil && xalT15Impl2P(f))
     } else if h == "__xa_newtype_meta" {
         return xalT21aMetaP(m, f)
     } else if h == "__xa_xif_feat" {
@@ -476,7 +476,7 @@ func xalRunSelfTestT15() -> String? {
         xalXifValidMetaP(pm2) != nil &&
         xalXifValidMetaP(bl2) != nil &&
         xalXifValidMetaP(sb2) != nil &&
-        xalXifValidMetaP("(__xa_xif_feat \"t15\")") != nil) {
+        (xalXifValidMetaP("(__xa_xif_feat \"t15\")")) != nil) {
         return "Self-test failed: XIF1 rejected a well-formed Wave-T15 meta2 record or the feature marker"
     } else if xalStAnyValidMetaP(bad) != nil {
         return "Self-test failed: XIF1 accepted a malformed Wave-T15 meta2 record"
@@ -486,15 +486,15 @@ func xalRunSelfTestT15() -> String? {
         return "Self-test failed: Wave-T15 exact head matching"
     } else if !(xalXifTraitMethodsOf([seq2], nil) == [("elem", "seq"), ("seq-len", "seq")]) {
         return "Self-test failed: associated types are not counted as trait members"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalT15OverlapCheck(0, 3, imap, paths, nil),
         "overlapping impls of trait convert: (i64 str) in b.xao"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a concrete impl overlapping a parameterized impl of another unit was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalT15OverlapCheck(0, 3, imap.merging([1: [nil, nil]]) { _, new in new }, paths, nil),
         "in c.xao"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: two parameterized impls overlapping across units were accepted"
     } else if (xalT15OverlapCheck(0, 1, imap, paths, nil)) != nil {
         return "Self-test failed: impls of one unit were reported by the manifest-wide overlap pass"

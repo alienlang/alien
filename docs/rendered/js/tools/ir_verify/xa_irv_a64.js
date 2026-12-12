@@ -4511,7 +4511,7 @@ function xavA64LoadEligP(base, off, st) {
         (
           al_bool(((al_map_get_or(al_at(st, 24n), w, 0n) & 1n) === 0n)) &&
           (
-            al_bool((!(al_at(st, 24n)).has(-16n))) &&
+            al_bool((!((al_at(st, 24n)).has(-16n)))) &&
             (
               (al_bool((w >= 232n)) && al_bool((w < 264n))) ||
               (al_bool((w >= 512n)) && al_bool((w < 8704n)))
@@ -4635,8 +4635,8 @@ function xavA64EligGen(ins, st, rbit, nconsts) {
       if (((!(b === 31n)) &&
         (!(b === 29n)) &&
         (!(b === 28n)) &&
-        (!(al_at(st, 14n)).has(b)) &&
-        (!(al_at(st, 15n)).has(b)) &&
+        (!((al_at(st, 14n)).has(b))) &&
+        (!((al_at(st, 15n)).has(b))) &&
         al_truthy(xavA64HeapIndexP(x, st)) &&
         al_truthy(xavA64LoadEligP(b, 0n, st)))) {
         return rbit;

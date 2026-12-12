@@ -87,7 +87,7 @@ fun xaEuvLoop(stk: Any?, vname: Any?): Any? {
                         hn == "let" -> {
                             val bnds = args.first
                             val s1 = xaPushMcRhss(bnds, rem)
-                            if (xaEuvBndsHasP(bnds, vname) != null) {
+                            if ((xaEuvBndsHasP(bnds, vname)) != null) {
                                 return xaEuvLoop(s1, vname)
                             } else {
                                 return xaEuvLoop(xaRevPrepend(args.second, s1), vname)
@@ -98,14 +98,14 @@ fun xaEuvLoop(stk: Any?, vname: Any?): Any? {
                         }
                         hn == "mv-let" -> {
                             val s1 = Pair(nth(1L, args), rem)
-                            if (xaEuvSymInListP(args.first, vname) != null) {
+                            if ((xaEuvSymInListP(args.first, vname)) != null) {
                                 return xaEuvLoop(s1, vname)
                             } else {
                                 return xaEuvLoop(xaRevPrepend(args.second.second, s1), vname)
                             }
                         }
                         hn == "lambda" -> {
-                            if (xaEuvSymInListP(args.first, vname) != null) {
+                            if ((xaEuvSymInListP(args.first, vname)) != null) {
                                 return xaEuvLoop(rem, vname)
                             } else {
                                 return xaEuvLoop(xaRevPrepend(args.second, rem), vname)
@@ -360,7 +360,7 @@ fun xaO2CcScan(stk: Any?, curfn: Any?, funs: Any?, cnts: Any?): Any? {
                         return xaO2CcScan(xaRevPrepend(args.second, rem), curfn, funs, cnts)
                     }
                     else -> {
-                        val ncnts = if (!(hn == curfn) && xaSbHasP(hn, funs) != null) xaO2CcInc(hn, cnts) else cnts
+                        val ncnts = if (!(hn == curfn) && (xaSbHasP(hn, funs)) != null) xaO2CcInc(hn, cnts) else cnts
                         return xaO2CcScan(xaRevPrepend(args, rem), curfn, funs, ncnts)
                     }
                 }
@@ -572,7 +572,7 @@ fun xaO2ScCond(cls: Any?, shads: Any?, inLam: Any?, kstk: Any?, slname: Any?, sn
         if (pairp(cl0) == null) {
             return null
         } else {
-            val isdef = (cls.second == null && xaCondIsDefaultP(cl0.first, xaAvlGet("t", shads.second)) != null)
+            val isdef = (cls.second == null && (xaCondIsDefaultP(cl0.first, xaAvlGet("t", shads.second))) != null)
             return xaO2ScEval(
                 cl0.first,
                 shads,
@@ -679,7 +679,7 @@ fun xaO2ScConsumerP(hn: Any?, args: Any?, slname: Any?, immShad: Any?, opShad: A
                 return xaO2IsVarP(nth(1L, args), slname)
             }
             (argc == 2L && hn == "slice-eq") -> {
-                return (xaO2IsVarP(args.first, slname) != null || xaO2IsVarP(nth(1L, args), slname) != null)
+                return ((xaO2IsVarP(args.first, slname)) != null || (xaO2IsVarP(nth(1L, args), slname)) != null)
             }
             else -> {
                 return null
@@ -693,7 +693,7 @@ fun xaO2ScConsumerP(hn: Any?, args: Any?, slname: Any?, immShad: Any?, opShad: A
 fun xaO2ScConsumer(hn: Any?, args: Any?, shads: Any?, inLam: Any?, kstk: Any?, slname: Any?, sn: Any?, `in`: Any?, jn: Any?): Any? {
     val immShad = shads.first
     when {
-        (inLam != null || xaO2AnyShadP(immShad, sn, `in`, jn) != null) -> {
+        (inLam != null || (xaO2AnyShadP(immShad, sn, `in`, jn)) != null) -> {
             return null
         }
         (hn == "slice-to-symbol" || hn == "slice-to-string" || hn == "sym" || hn == "str") -> {
@@ -702,7 +702,7 @@ fun xaO2ScConsumer(hn: Any?, args: Any?, shads: Any?, inLam: Any?, kstk: Any?, s
         (hn == "map-get" || hn == "get") -> {
             return xaO2ScEval(args.first, shads, inLam, Pair(listOf(12L), kstk), slname, sn, `in`, jn)
         }
-        xaO2IsVarP(args.first, slname) != null -> {
+        (xaO2IsVarP(args.first, slname)) != null -> {
             return xaO2ScEval(nth(1L, args), shads, inLam, Pair(listOf(12L), kstk), slname, sn, `in`, jn)
         }
         else -> {
@@ -720,7 +720,7 @@ fun xaO2ScEval(expr: Any?, shads: Any?, inLam: Any?, kstk: Any?, slname: Any?, s
         symbolp(expr) -> {
             if (expr.toString() == slname && (xaSbHasP(slname, immShad)) == null) {
                 if (inLam != null ||
-                    xaO2AnyShadP(immShad, sn, `in`, jn) != null ||
+                    (xaO2AnyShadP(immShad, sn, `in`, jn)) != null ||
                     (xaO2ShadowedP("slice", opShad)) != null) {
                     return null
                 } else {
@@ -747,7 +747,7 @@ fun xaO2ScEval(expr: Any?, shads: Any?, inLam: Any?, kstk: Any?, slname: Any?, s
                     (hn == slname && (xaSbHasP(slname, immShad)) == null) -> {
                         return null
                     }
-                    xaO2ScConsumerP(hn, args, slname, immShad, opShad) != null -> {
+                    (xaO2ScConsumerP(hn, args, slname, immShad, opShad)) != null -> {
                         return xaO2ScConsumer(hn, args, shads, inLam, kstk, slname, sn, `in`, jn)
                     }
                     else -> {
@@ -954,7 +954,7 @@ fun xaO2ScForm(hn: Any?, args: Any?, shads: Any?, inLam: Any?, kstk: Any?, slnam
             return xaO2ScSeq(args, Pair(0L, 1L), shads, inLam, true, true, kstk, slname, sn, `in`, jn)
         }
         else -> {
-            val istf = ((xaO2ShadowedP(hn, opShad)) == null && xaO2TrapfreeOpP(hn, xaListLen(args)) != null)
+            val istf = ((xaO2ShadowedP(hn, opShad)) == null && (xaO2TrapfreeOpP(hn, xaListLen(args))) != null)
             return xaO2ScSeq(args, Pair(0L, 1L), shads, inLam, true, istf, kstk, slname, sn, `in`, jn)
         }
     }
@@ -982,13 +982,13 @@ fun xaO2ScCont(`val`: Any?, kstk: Any?, slname: Any?, sn: Any?, `in`: Any?, jn: 
                         val todo = nth(2L, fr)
                         if (todo == null) {
                             val res = run {
-                                if (nth(5L, fr) != null) {
+                                if ((nth(5L, fr)) != null) {
                                     Pair(nacc.first, run {
                                         when {
                                             nacc.second == 2L -> {
                                                 2L
                                             }
-                                            (nacc.second == 1L && nth(6L, fr) != null) -> {
+                                            (nacc.second == 1L && (nth(6L, fr)) != null) -> {
                                                 1L
                                             }
                                             else -> {
@@ -1093,7 +1093,7 @@ fun xaO2ScCont(`val`: Any?, kstk: Any?, slname: Any?, sn: Any?, `in`: Any?, jn: 
                     )
                 }
                 kind == 7L -> {
-                    if (nth(3L, fr) != null) {
+                    if ((nth(3L, fr)) != null) {
                         return xaO2ScSeq(
                             nth(1L, fr),
                             Pair(0L, 1L),
@@ -1283,7 +1283,7 @@ fun xaO2SrwEval(expr: Any?, shads: Any?, kstk: Any?, slname: Any?, s: Any?, i: A
                     (hn == "quote" || hn == "__xa_vec_lit") -> {
                         return xaO2SrwCont(expr, kstk, slname, s, i, j)
                     }
-                    xaO2ScConsumerP(hn, args, slname, immShad, opShad) != null -> {
+                    (xaO2ScConsumerP(hn, args, slname, immShad, opShad)) != null -> {
                         return xaO2SrwConsumer(hn, args, shads, kstk, slname, s, i, j)
                     }
                     else -> {
@@ -1308,7 +1308,7 @@ fun xaO2SrwConsumer(hn: Any?, args: Any?, shads: Any?, kstk: Any?, slname: Any?,
         (hn == "map-get" || hn == "get") -> {
             return xaO2SrwEval(args.first, shads, Pair(listOf(6L, s, i, j), kstk), slname, s, i, j)
         }
-        xaO2IsVarP(args.first, slname) != null -> {
+        (xaO2IsVarP(args.first, slname)) != null -> {
             return xaO2SrwEval(nth(1L, args), shads, Pair(listOf(7L, s, i, j), kstk), slname, s, i, j)
         }
         else -> {
@@ -1568,7 +1568,7 @@ fun xaO2AllPureLexP(xs: Any?, lex: Any?): Any? {
         xs == null -> {
             return true
         }
-        xaO2PureAtomLexP(xs.first, lex) != null -> {
+        (xaO2PureAtomLexP(xs.first, lex)) != null -> {
             return xaO2AllPureLexP(xs.second, lex)
         }
         else -> {
@@ -1616,7 +1616,7 @@ fun xaO2SimplifyIf(hd: Any?, args: Any?, argc: Any?, shad: Any?): Any? {
             val tst = args.first
             val thn = nth(1L, args)
             when {
-                xaO2IsTrueLitP(tst, shad) != null -> {
+                (xaO2IsTrueLitP(tst, shad)) != null -> {
                     return thn
                 }
                 xaO2IsFalseLitP(tst) != null -> {
@@ -1629,7 +1629,7 @@ fun xaO2SimplifyIf(hd: Any?, args: Any?, argc: Any?, shad: Any?): Any? {
                     } else {
                         val x = na.first
                         when {
-                            xaO2IsTrueLitP(x, shad) != null -> {
+                            (xaO2IsTrueLitP(x, shad)) != null -> {
                                 return null
                             }
                             xaO2IsFalseLitP(x) != null -> {
@@ -1648,7 +1648,7 @@ fun xaO2SimplifyIf(hd: Any?, args: Any?, argc: Any?, shad: Any?): Any? {
             val thn = nth(1L, args)
             val els = nth(2L, args)
             when {
-                xaO2IsTrueLitP(tst, shad) != null -> {
+                (xaO2IsTrueLitP(tst, shad)) != null -> {
                     return thn
                 }
                 xaO2IsFalseLitP(tst) != null -> {
@@ -1661,7 +1661,7 @@ fun xaO2SimplifyIf(hd: Any?, args: Any?, argc: Any?, shad: Any?): Any? {
                     } else {
                         val x = na.first
                         when {
-                            xaO2IsTrueLitP(x, shad) != null -> {
+                            (xaO2IsTrueLitP(x, shad)) != null -> {
                                 return els
                             }
                             xaO2IsFalseLitP(x) != null -> {
@@ -1816,13 +1816,13 @@ fun xaO2SimplifySra(hd: Any?, hn: Any?, args: Any?, argc: Any?, shad: Any?): Any
                 val b = nth(2L, inner)
                 when {
                     hn == "car" -> {
-                        if (xaO2PureAtomLexP(b, shad) != null) {
+                        if ((xaO2PureAtomLexP(b, shad)) != null) {
                             return a
                         } else {
                             return Pair(hd, args)
                         }
                     }
-                    xaO2PureAtomLexP(a, shad) != null -> {
+                    (xaO2PureAtomLexP(a, shad)) != null -> {
                         return b
                     }
                     else -> {
@@ -1840,7 +1840,7 @@ fun xaO2SimplifySra(hd: Any?, hn: Any?, args: Any?, argc: Any?, shad: Any?): Any
             if (pairp(varg) &&
                 symbolp(varg.first) &&
                 (xaO2ShadowedP(varg.first.toString(), shad)) == null &&
-                run {
+                (run {
                     when {
                         hn == "__xa_raw_f64_ref" -> {
                             varg.first.toString() == "__xa_raw_f64_struct"
@@ -1852,13 +1852,13 @@ fun xaO2SimplifySra(hd: Any?, hn: Any?, args: Any?, argc: Any?, shad: Any?): Any
                             varg.first.toString() == "vec"
                         }
                     }
-                } != null) {
+                }) != null) {
                 val vargs = varg.second
                 val minidx = if (hn == "__xa_raw_f64_ref" || hn == "__xa_raw_i64_ref") 1L else 0L
                 if (numberp(idx) &&
                     idx >= minidx &&
                     idx < xaListLen(vargs) &&
-                    xaO2AllPureLexP(vargs, shad) != null) {
+                    (xaO2AllPureLexP(vargs, shad)) != null) {
                     return nth(idx, vargs)
                 } else {
                     return Pair(hd, args)
@@ -1876,7 +1876,7 @@ fun xaO2SimplifySra(hd: Any?, hn: Any?, args: Any?, argc: Any?, shad: Any?): Any
                     varg.first.toString() == "__xa_raw_f64_struct" ||
                     varg.first.toString() == "__xa_raw_i64_struct")) {
                 val vargs = varg.second
-                if (xaO2AllPureLexP(vargs, shad) != null) {
+                if ((xaO2AllPureLexP(vargs, shad)) != null) {
                     return xaListLen(vargs)
                 } else {
                     return Pair(hd, args)
@@ -1999,7 +1999,7 @@ fun xaO2BshadLoop(stk: Any?, acc: Any?): Any? {
 
 // Matches a 3-arg `(slice s i j)` subexpression only when neither the consumer op nor `slice` is shadowed.
 fun xaO2SliceCallSh(expr: Any?, hn: Any?, shad: Any?): Any? {
-    if (xaO2ShadowedP(hn, shad) != null || xaO2ShadowedP("slice", shad) != null) {
+    if ((xaO2ShadowedP(hn, shad)) != null || (xaO2ShadowedP("slice", shad)) != null) {
         return null
     } else {
         return xaO2SliceCallP(expr)
@@ -2036,7 +2036,7 @@ fun xaO2SimplifySliceCall(hd: Any?, hn: Any?, args: Any?, argc: Any?, shad: Any?
         }
         (argc == 2L && hn == "slice-eq") -> {
             val sl1 = xaO2SliceCallSh(args.first, hn, shad)
-            if ((sl1 == null) == null && xaO2TrapfreePureP(nth(1L, args), shad) != null) {
+            if ((sl1 == null) == null && (xaO2TrapfreePureP(nth(1L, args), shad)) != null) {
                 return xaAppendFast(Pair("__xa_str_range_eq", sl1), listOf(nth(1L, args)))
             } else {
                 val sl2 = xaO2SliceCallSh(nth(1L, args), hn, shad)
@@ -2146,7 +2146,7 @@ fun xaO2SimplifyAndLoop(xs: Any?, acc: Any?, shad: Any?): Any? {
                     return Pair("and", reverse(Pair(x, acc)))
                 }
             }
-            xaO2IsTrueLitP(x, shad) != null -> {
+            (xaO2IsTrueLitP(x, shad)) != null -> {
                 return xaO2SimplifyAndLoop(xs.second, acc, shad)
             }
             xaO2IsFalseLitP(x) != null -> {
@@ -2185,7 +2185,7 @@ fun xaO2SimplifyOrLoop(xs: Any?, acc: Any?, shad: Any?): Any? {
             xaO2IsFalseLitP(x) != null -> {
                 return xaO2SimplifyOrLoop(xs.second, acc, shad)
             }
-            xaO2IsTrueLitP(x, shad) != null -> {
+            (xaO2IsTrueLitP(x, shad)) != null -> {
                 if (acc == null) {
                     return x
                 } else {
@@ -2312,7 +2312,7 @@ fun xaO2SimplifyCall(hd: Any?, args: Any?, shad: Any?): Any? {
     if ((hn == "if") == null &&
         (hn == "and") == null &&
         (hn == "or") == null &&
-        xaO2ShadowedP(hn, shad) != null) {
+        (xaO2ShadowedP(hn, shad)) != null) {
         return Pair(hd, args)
     } else {
         return xaO2SimplifyCallCore(hd, args, shad)
@@ -2333,7 +2333,7 @@ fun xaO2SimplifyCallCore(hd: Any?, args: Any?, shad: Any?): Any? {
         hn == "or" -> {
             return xaO2SimplifyOr(args, shad)
         }
-        xaAvlGet(hn, shad) != null -> {
+        (xaAvlGet(hn, shad)) != null -> {
             return Pair(hd, args)
         }
         hn == "eq" -> {
@@ -2434,7 +2434,7 @@ fun xaO2LetOtherBindsP(bnds: Any?, idx: Any?, cur: Any?, nm: Any?): Any? {
 // regardless of operand values.
 fun xaO2TrapfreeOpP(hn: Any?, argc: Any?): Any? {
     when {
-        xaStrIn(hn, "list", "vec") != null -> {
+        (xaStrIn(hn, "list", "vec")) != null -> {
             return true
         }
         argc == 1L -> {
@@ -2447,7 +2447,7 @@ fun xaO2TrapfreeOpP(hn: Any?, argc: Any?): Any? {
             return xaStrIn(hn, "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")
         }
         else -> {
-            return (argc == 2L && xaStrIn(hn, "cons", "eq") != null)
+            return (argc == 2L && (xaStrIn(hn, "cons", "eq")) != null)
         }
     }
 }
@@ -2455,15 +2455,15 @@ fun xaO2TrapfreeOpP(hn: Any?, argc: Any?): Any? {
 // Checks whether an expression is a trap-free pure atom or single-level trap-free builtin call over pure lexical atoms.
 fun xaO2TrapfreePureP(expr: Any?, lex: Any?): Any? {
     when {
-        xaO2PureAtomLexP(expr, lex) != null -> {
+        (xaO2PureAtomLexP(expr, lex)) != null -> {
             return true
         }
         (pairp(expr) && symbolp(expr.first)) -> {
             val hn = expr.first.toString()
             val args = expr.second
             return ((xaO2ShadowedP(hn, lex)) == null &&
-                xaO2TrapfreeOpP(hn, xaListLen(args)) != null &&
-                xaO2AllPureLexP(args, lex) != null)
+                (xaO2TrapfreeOpP(hn, xaListLen(args))) != null &&
+                (xaO2AllPureLexP(args, lex)) != null)
         }
         else -> {
             return null
@@ -2477,7 +2477,7 @@ fun xaO2FunsPureRawP(fname: Any?, funs: Any?, fncaps: Any?, globs: Any?, tfn: An
         (fname == null || fname.size == 0L) -> {
             return null
         }
-        xaTraceMatchesP(tfn, fname) != null -> {
+        (xaTraceMatchesP(tfn, fname)) != null -> {
             return null
         }
         else -> {
@@ -2530,7 +2530,7 @@ fun xaO2TfTypMatchP(arg: Any?, atyp: Any?, pt: Any?, stypes: Any?): Any? {
 // Checks whether a type denotes a non-generic 1–6 field all-`i64` raw struct (whose fields can hold full
 // 64-bit ints, not just 61-bit fixnums).
 fun xaO2RawI64StructP(tp: Any?, stypes: Any?): Any? {
-    if (stringp(tp) == null || stypes == null || xaTypStypesGenericP(tp, stypes) != null) {
+    if (stringp(tp) == null || stypes == null || (xaTypStypesGenericP(tp, stypes)) != null) {
         return null
     } else {
         val rec = xaTypStypesRec(tp, stypes)
@@ -2554,7 +2554,7 @@ fun xaO2RawI64CtorBodyP(fname: Any?, body: Any?, typtbl: Any?): Any? {
         val fhit = xaSbGetVal(fname, ftypes)
         val rt = if (fhit == null) 0L else fhit.second
         return ((xaO2RawI64StructP(rt, stypes)) != null &&
-            xaTypStypesHasRi64CtorP(fname, body, stypes) != null)
+            (xaTypStypesHasRi64CtorP(fname, body, stypes)) != null)
     }
 }
 
@@ -2616,7 +2616,7 @@ fun xaO2SfFxOpP(hn: Any?, argc: Any?): Any? {
         return (argc == 1L || argc == 2L)
     } else {
         return (argc == 2L &&
-            xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi") != null)
+            (xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi")) != null)
     }
 }
 
@@ -2625,7 +2625,7 @@ fun xaO2SfSmallIntBiP(hn: Any?, argc: Any?): Any? {
     return ((argc == 1L && hn == "char-code") ||
         (argc == 2L &&
             (xaWordPure2P(hn) != null ||
-                xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte") != null)))
+                (xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")) != null)))
 }
 
 // Collects `cond` branch tails up to an unconditional default (`t`/`else`/`otherwise`) for strict-fixnum proof.
@@ -2639,8 +2639,8 @@ fun xaO2SfCondExprs(cls: Any?, lex: Any?, funs: Any?, globs: Any?, acc: Any?): A
         } else {
             val tst = cl.first
             val nacc = Pair(xaTypLastExpr(cl.second), acc)
-            if (xaCondIsDefaultP(tst, xaAvlGet("t", lex)) != null ||
-                xaO2TfCondKwP(tst, lex, funs, globs) != null) {
+            if ((xaCondIsDefaultP(tst, xaAvlGet("t", lex))) != null ||
+                (xaO2TfCondKwP(tst, lex, funs, globs)) != null) {
                 return reverse(nacc)
             } else {
                 return xaO2SfCondExprs(cls.second, lex, funs, globs, nacc)
@@ -2662,7 +2662,7 @@ fun xaO2SfEval(expr: Any?, sfenv: Any?, lex: Any?, tenv: Any?, kstk: Any?, sfctx
         symbolp(expr) -> {
             val nm = expr.toString()
             val mset = nth(3L, nth(1L, sfctx))
-            return xaO2SfCont(((xaSbHasP(nm, mset)) == null && xaO2BceAvlTrue(nm, sfenv) != null), kstk, sfctx)
+            return xaO2SfCont(((xaSbHasP(nm, mset)) == null && (xaO2BceAvlTrue(nm, sfenv)) != null), kstk, sfctx)
         }
         (pairp(expr) == null || xaProperListP(expr) == null || symbolp(expr.first) == null) -> {
             return xaO2SfCont(null, kstk, sfctx)
@@ -2800,7 +2800,7 @@ fun xaO2SfEval(expr: Any?, sfenv: Any?, lex: Any?, tenv: Any?, kstk: Any?, sfctx
                     }
                 }
                 (hn == "or" ||
-                    (xaO2SfFxOpP(hn, argc) != null &&
+                    ((xaO2SfFxOpP(hn, argc)) != null &&
                         (xaSbHasP(hn, lex)) == null &&
                         (xaSbHasP(hn, nth(5L, nth(1L, sfctx)))) == null)) -> {
                     if (args == null) {
@@ -2830,13 +2830,13 @@ fun xaO2SfEval(expr: Any?, sfenv: Any?, lex: Any?, tenv: Any?, kstk: Any?, sfctx
                             val fthit = xaSbGetVal(hn, ftypes)
                             val okfn = (totalset != null &&
                                 !(hn == tstate.first) &&
-                                xaSbHasP(hn, totalset) != null &&
+                                (xaSbHasP(hn, totalset)) != null &&
                                 argc == nth(1L, frec) &&
                                 fthit != null &&
                                 fthit.second == 1L)
                             return xaO2SfCont(okfn, kstk, sfctx)
                         }
-                        xaO2ShadowedP(hn, lex) != null -> {
+                        (xaO2ShadowedP(hn, lex)) != null -> {
                             return xaO2SfCont(null, kstk, sfctx)
                         }
                         (argc == 1L && xaO2SfLenOpP(hn) != null) -> {
@@ -2981,10 +2981,10 @@ fun xaO2TfFxOpP(hn: Any?, argc: Any?): Any? {
         return (argc == 1L || argc == 2L)
     } else {
         return (argc == 2L &&
-            xaStrIn(
+            (xaStrIn(
                 hn, "fx+", "fx*", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor",
                 "fxxor", "fxshl", "fxshr", "fxmulhi"
-            ) != null)
+            )) != null)
     }
 }
 
@@ -3010,17 +3010,17 @@ fun xaO2TfLenTypP(hn: Any?, ty: Any?): Any? {
 // (excluding `equal`).
 fun xaO2TfSafeBiP(hn: Any?, args: Any?, argc: Any?, sfenv: Any?, lex: Any?, tenv: Any?, tstate: Any?, totalset: Any?, globs: Any?): Any? {
     when {
-        xaO2TrapfreeOpP(hn, argc) != null -> {
+        (xaO2TrapfreeOpP(hn, argc)) != null -> {
             return true
         }
         (argc == 1L &&
-            xaStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp") != null) -> {
+            (xaStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp")) != null) -> {
             return true
         }
-        (argc == 1L && xaO2TfLenTypP(hn, xaTypInferVal(args.first, tenv, tstate)) != null) -> {
+        (argc == 1L && (xaO2TfLenTypP(hn, xaTypInferVal(args.first, tenv, tstate))) != null) -> {
             return true
         }
-        xaO2TfFxOpP(hn, argc) != null -> {
+        (xaO2TfFxOpP(hn, argc)) != null -> {
             return xaO2TfAllFixnumP(args, sfenv, lex, tenv, tstate, totalset, globs)
         }
         else -> {
@@ -3035,7 +3035,7 @@ fun xaO2TfAllFixnumP(args: Any?, sfenv: Any?, lex: Any?, tenv: Any?, tstate: Any
         args == null -> {
             return true
         }
-        xaO2StrictFixnumP(args.first, sfenv, lex, tenv, tstate, totalset, globs) != null -> {
+        (xaO2StrictFixnumP(args.first, sfenv, lex, tenv, tstate, totalset, globs)) != null -> {
             return xaO2TfAllFixnumP(args.second, sfenv, lex, tenv, tstate, totalset, globs)
         }
         else -> {
@@ -3074,7 +3074,7 @@ fun xaO2TfPushCond(cls: Any?, lex: Any?, tenv: Any?, sfenv: Any?, funs: Any?, gl
         if (pairp(cl) == null || xaProperListP(cl) == null) {
             return null
         } else {
-            val s1 = if (xaO2TfCondKwP(cl.first, lex, funs, globs) != null) xaO2TfPushXs(cl.second, lex, tenv, sfenv, stk) else xaO2TfPushXs(cl, lex, tenv, sfenv, stk)
+            val s1 = if ((xaO2TfCondKwP(cl.first, lex, funs, globs)) != null) xaO2TfPushXs(cl.second, lex, tenv, sfenv, stk) else xaO2TfPushXs(cl, lex, tenv, sfenv, stk)
             return xaO2TfPushCond(cls.second, lex, tenv, sfenv, funs, globs, s1)
         }
     }
@@ -3340,7 +3340,7 @@ fun xaO2TfLoop(stk: Any?, totalset: Any?, tstate: Any?, funs: Any?, ftypes: Any?
                                 } else {
                                     val fthit = xaSbGetVal(hn, ftypes)
                                     val ptypes = if (fthit == null) null else fthit.first
-                                    if (xaO2TfArgsMatchP(args, ptypes, sfenv, lex, tenv, tstate, totalset, globs) != null) {
+                                    if ((xaO2TfArgsMatchP(args, ptypes, sfenv, lex, tenv, tstate, totalset, globs)) != null) {
                                         return xaO2TfLoop(
                                             xaO2TfPushXs(args, lex, tenv, sfenv, rem),
                                             totalset,
@@ -3357,7 +3357,7 @@ fun xaO2TfLoop(stk: Any?, totalset: Any?, tstate: Any?, funs: Any?, ftypes: Any?
                                 }
                             }
                             ((xaO2ShadowedP(hn, lex)) == null &&
-                                xaO2TfSafeBiP(hn, args, argc, sfenv, lex, tenv, tstate, totalset, globs) != null) -> {
+                                (xaO2TfSafeBiP(hn, args, argc, sfenv, lex, tenv, tstate, totalset, globs)) != null) -> {
                                 return xaO2TfLoop(
                                     xaO2TfPushXs(args, lex, tenv, sfenv, rem),
                                     totalset,
@@ -3414,7 +3414,7 @@ fun xaO2CseRawStructP(tp: Any?, typtbl: Any?): Any? {
         return null
     } else {
         val stypes = typtbl.second.first
-        if (stypes == null || xaTypStypesGenericP(tp, stypes) != null) {
+        if (stypes == null || (xaTypStypesGenericP(tp, stypes)) != null) {
             return null
         } else {
             val rec = xaTypStypesRec(tp, stypes)
@@ -3492,18 +3492,18 @@ fun xaO2CseBi2P(hn: Any?, args: Any?, rtenv: Any?, mset: Any?, ctxinfo: Any?): A
         hn == "at" -> {
             val t0 = xaO2RwInferTyp(args.first, rtenv, mset, ctxinfo)
             val hasraw = xaO2CtxHasrawP(ctxinfo)
-            return (xaStrIn(t0, "str", "slice", "i32-vec", "u8-vec", "map") != null ||
+            return ((xaStrIn(t0, "str", "slice", "i32-vec", "u8-vec", "map")) != null ||
                 (t0 == "vec" && hasraw == null) ||
-                xaO2CseBoxedStructOrAdtP(t0, nth(3L, ctxinfo)) != null)
+                (xaO2CseBoxedStructOrAdtP(t0, nth(3L, ctxinfo))) != null)
         }
         hn == "vec-ref" -> {
             val t0 = xaO2RwInferTyp(args.first, rtenv, mset, ctxinfo)
             val hasraw = xaO2CtxHasrawP(ctxinfo)
-            return ((t0 == "vec" && hasraw == null) || xaO2CseBoxedStructOrAdtP(t0, nth(3L, ctxinfo)) != null)
+            return ((t0 == "vec" && hasraw == null) || (xaO2CseBoxedStructOrAdtP(t0, nth(3L, ctxinfo))) != null)
         }
         else -> {
             return (xaWordPure2P(hn) != null ||
-                xaStrIn(
+                (xaStrIn(
                     hn,
                     "char-code-at",
                     "byte",
@@ -3540,7 +3540,7 @@ fun xaO2CseBi2P(hn: Any?, args: Any?, rtenv: Any?, mset: Any?, ctxinfo: Any?): A
                     "bytes-u32-at",
                     "bytes-crc32c",
                     "bytes-find-html-special"
-                ) != null)
+                )) != null)
         }
     }
 }
@@ -3566,12 +3566,12 @@ fun xaO2CseOpOkP(opname: Any?, args: Any?, argc: Any?, oshad: Any?, rtenv: Any?,
                     }
                     else -> {
                         val noalloc0 = xaNthSafe(5L, ctxinfo)
-                        return (xaSbHasP(opname, noalloc0) != null &&
-                            xaO2FunctionSingleRetP(opname, funs, nth(7L, ctxinfo), xaNthSafe(9L, ctxinfo)) != null)
+                        return ((xaSbHasP(opname, noalloc0)) != null &&
+                            (xaO2FunctionSingleRetP(opname, funs, nth(7L, ctxinfo), xaNthSafe(9L, ctxinfo))) != null)
                     }
                 }
             }
-            xaO2ShadowedP(opname, oshad) != null -> {
+            (xaO2ShadowedP(opname, oshad)) != null -> {
                 return null
             }
             else -> {
@@ -3672,7 +3672,7 @@ fun xaO2CseOtherBindsP(watched: Any?, allb: Any?, idx: Any?, cur: Any?): Any? {
         watched == null -> {
             return null
         }
-        xaO2LetOtherBindsP(allb, idx, cur, watched.first) != null -> {
+        (xaO2LetOtherBindsP(allb, idx, cur, watched.first)) != null -> {
             return true
         }
         else -> {
@@ -3704,7 +3704,7 @@ fun xaO2CsePushLetstar(bnds: Any?, body: Any?, shad: Any?, stk: Any?, watched: A
         val b0 = bnds.first
         val s1 = Pair(Pair(nth(1L, b0), shad), stk)
         val nshad = xaAvlPut(xaMacBndVar(b0).toString(), true, shad)
-        if (xaO2CseAnyShadP(watched, nshad) != null) {
+        if ((xaO2CseAnyShadP(watched, nshad)) != null) {
             return s1
         } else {
             return xaO2CsePushLetstar(bnds.second, body, nshad, s1, watched)
@@ -3722,10 +3722,10 @@ fun xaO2CseOccursLoop(stk: Any?, rhs: Any?, watched: Any?): Any? {
         val expr = top.first
         val shad = top.second
         when {
-            (pairp(expr) == null || xaO2CseAnyShadP(watched, shad) != null) -> {
+            (pairp(expr) == null || (xaO2CseAnyShadP(watched, shad)) != null) -> {
                 return xaO2CseOccursLoop(rem, rhs, watched)
             }
-            xaAstEqualP(expr, rhs) != null -> {
+            (xaAstEqualP(expr, rhs)) != null -> {
                 return true
             }
             else -> {
@@ -3743,7 +3743,7 @@ fun xaO2CseOccursLoop(stk: Any?, rhs: Any?, watched: Any?): Any? {
                             val bnds = args.first
                             val nshad = xaSymSetAddList(xaO2LetBndNames(bnds, null), shad)
                             val s1 = xaPushLetRhss(bnds, shad, rem)
-                            val s2 = if (xaO2CseAnyShadP(watched, nshad) != null) s1 else xaPushExprsWith(nshad, s1, args.second)
+                            val s2 = if ((xaO2CseAnyShadP(watched, nshad)) != null) s1 else xaPushExprsWith(nshad, s1, args.second)
                             return xaO2CseOccursLoop(s2, rhs, watched)
                         }
                         hn == "let*" -> {
@@ -3752,12 +3752,12 @@ fun xaO2CseOccursLoop(stk: Any?, rhs: Any?, watched: Any?): Any? {
                         hn == "mv-let" -> {
                             val nshad = xaSymSetAddList(args.first, shad)
                             val s1 = Pair(Pair(nth(1L, args), shad), rem)
-                            val s2 = if (xaO2CseAnyShadP(watched, nshad) != null) s1 else xaPushExprsWith(nshad, s1, args.second.second)
+                            val s2 = if ((xaO2CseAnyShadP(watched, nshad)) != null) s1 else xaPushExprsWith(nshad, s1, args.second.second)
                             return xaO2CseOccursLoop(s2, rhs, watched)
                         }
                         hn == "lambda" -> {
                             val nshad = xaSymSetAddList(args.first, shad)
-                            val s1 = if (xaO2CseAnyShadP(watched, nshad) != null) rem else xaPushExprsWith(nshad, rem, args.second)
+                            val s1 = if ((xaO2CseAnyShadP(watched, nshad)) != null) rem else xaPushExprsWith(nshad, rem, args.second)
                             return xaO2CseOccursLoop(s1, rhs, watched)
                         }
                         hn == "cond" -> {
@@ -3816,7 +3816,7 @@ fun xaO2CseRwClauses(cls: Any?, shad: Any?, kstk: Any?, rhs: Any?, repl: Any?, w
 // Explicit-stack CSE rewriter for `let*` stopping substitution once any watched name is shadowed.
 fun xaO2CseRwLetstar(bnds: Any?, body: Any?, shad: Any?, kstk: Any?, rhs: Any?, repl: Any?, watched: Any?): Any? {
     if (bnds == null) {
-        if (xaO2CseAnyShadP(watched, shad) != null) {
+        if ((xaO2CseAnyShadP(watched, shad)) != null) {
             return xaO2CseRwCont(Pair("let*", Pair(null, body)), kstk, rhs, repl, watched)
         } else {
             return xaO2CseRwList(body, shad, Pair(listOf(1L, listOf("let*", null)), kstk), rhs, repl, watched)
@@ -3838,10 +3838,10 @@ fun xaO2CseRwLetstar(bnds: Any?, body: Any?, shad: Any?, kstk: Any?, rhs: Any?, 
 // variable `repl`.
 fun xaO2CseRwEval(expr: Any?, shad: Any?, kstk: Any?, rhs: Any?, repl: Any?, watched: Any?): Any? {
     when {
-        (pairp(expr) == null || xaO2CseAnyShadP(watched, shad) != null) -> {
+        (pairp(expr) == null || (xaO2CseAnyShadP(watched, shad)) != null) -> {
             return xaO2CseRwCont(expr, kstk, rhs, repl, watched)
         }
-        xaAstEqualP(expr, rhs) != null -> {
+        (xaAstEqualP(expr, rhs)) != null -> {
             return xaO2CseRwCont(repl, kstk, rhs, repl, watched)
         }
         else -> {
@@ -3922,7 +3922,7 @@ fun xaO2CseRwForm(hd: Any?, hn: Any?, args: Any?, shad: Any?, kstk: Any?, rhs: A
         }
         hn == "lambda" -> {
             val nshad = xaSymSetAddList(args.first, shad)
-            if (xaO2CseAnyShadP(watched, nshad) != null) {
+            if ((xaO2CseAnyShadP(watched, nshad)) != null) {
                 return xaO2CseRwCont(Pair(hd, args), kstk, rhs, repl, watched)
             } else {
                 return xaO2CseRwList(
@@ -3991,7 +3991,7 @@ fun xaO2CseRwCont(`val`: Any?, kstk: Any?, rhs: Any?, repl: Any?, watched: Any?)
                 if (btodo == null) {
                     val rbnds = reverse(ndone)
                     val fshad = if (isstar != null) nshad else xaSymSetAddList(xaO2LetBndNames(rbnds, null), cshad)
-                    if (xaO2CseAnyShadP(watched, fshad) != null) {
+                    if ((xaO2CseAnyShadP(watched, fshad)) != null) {
                         return xaO2CseRwCont(Pair(hd, Pair(rbnds, body)), rem, rhs, repl, watched)
                     } else {
                         return xaO2CseRwList(body, fshad, Pair(listOf(1L, listOf(hd, rbnds)), rem), rhs, repl, watched)
@@ -4056,7 +4056,7 @@ fun xaO2CseRwCont(`val`: Any?, kstk: Any?, rhs: Any?, repl: Any?, watched: Any?)
                 val vars = nth(1L, fr)
                 val body = nth(2L, fr)
                 val nshad = nth(3L, fr)
-                if (xaO2CseAnyShadP(watched, nshad) != null) {
+                if ((xaO2CseAnyShadP(watched, nshad)) != null) {
                     return xaO2CseRwCont(Pair("mv-let", Pair(vars, Pair(`val`, body))), rem, rhs, repl, watched)
                 } else {
                     return xaO2CseRwList(
@@ -4220,18 +4220,18 @@ fun xaO2TryCseIn(vname: Any?, rhs: Any?, scope: Any?, allb: Any?, idx: Any?, iss
                 } else {
                     val watched = ai.second
                     when {
-                        (isstar == null && xaO2CseOtherBindsP(watched, allb, idx, 0L) != null) -> {
+                        (isstar == null && (xaO2CseOtherBindsP(watched, allb, idx, 0L)) != null) -> {
                             return null
                         }
                         (ctxinfo != null &&
                             (xaSbGetVal(opname, nth(1L, ctxinfo))) != null &&
-                            run {
+                            (run {
                                 val chk = if (isstar == null) xaAppendFast(xaO2CseLaterRhses(allb, idx, 0L, null), scope) else scope
                                 xaO2CseScopeHasFfiP(chk, nth(1L, ctxinfo), ctxinfo)
-                            } != null) -> {
+                            }) != null) -> {
                             return null
                         }
-                        xaO2CseOccursLoop(xaPushExprsWith(null, null, scope), rhs, watched) != null -> {
+                        (xaO2CseOccursLoop(xaPushExprsWith(null, null, scope), rhs, watched)) != null -> {
                             return xaO2CseRwList(scope, null, null, rhs, sym(vname), watched)
                         }
                         else -> {
@@ -4345,7 +4345,16 @@ fun xaO2UniqBndsAdd(bnds: Any?, acc: Any?): Any? {
         val b = bnds.first
         return xaO2UniqBndsAdd(
             bnds.second,
-            if (pairp(b) && pairp(b.second) && xaUqWrapP(nth(1L, b)) != null && (nth(1L, nth(1L, b))) != null) xaAvlPut(xaMacBndVar(b).toString(), true, acc) else acc
+            run {
+                if (pairp(b) &&
+                    pairp(b.second) &&
+                    (xaUqWrapP(nth(1L, b))) != null &&
+                    (nth(1L, nth(1L, b))) != null) {
+                    xaAvlPut(xaMacBndVar(b).toString(), true, acc)
+                } else {
+                    acc
+                }
+            }
         )
     }
 }
@@ -4410,21 +4419,21 @@ fun xaO2VarNotBoundLoop(stk: Any?, yn: Any?): Any? {
                         return xaO2VarNotBoundLoop(rem, yn)
                     }
                     (hn == "let" || hn == "let*") -> {
-                        if (xaEuvBndsHasP(args.first, yn) != null) {
+                        if ((xaEuvBndsHasP(args.first, yn)) != null) {
                             return null
                         } else {
                             return xaO2VarNotBoundLoop(xaRevPrepend(args.second, xaPushMcRhss(args.first, rem)), yn)
                         }
                     }
                     hn == "mv-let" -> {
-                        if (xaEuvSymInListP(args.first, yn) != null) {
+                        if ((xaEuvSymInListP(args.first, yn)) != null) {
                             return null
                         } else {
                             return xaO2VarNotBoundLoop(Pair(nth(1L, args), xaRevPrepend(args.second.second, rem)), yn)
                         }
                     }
                     hn == "lambda" -> {
-                        if (xaEuvSymInListP(args.first, yn) != null) {
+                        if ((xaEuvSymInListP(args.first, yn)) != null) {
                             return null
                         } else {
                             return xaO2VarNotBoundLoop(xaRevPrepend(args.second, rem), yn)
@@ -4531,10 +4540,10 @@ fun xaO2SubstEval(expr: Any?, shad: Any?, kstk: Any?, vname: Any?, repl: Any?): 
 // Identifies control/internal heads (`if`, `progn`, `and`, `or`, `__xa_*`) that are never substituted as
 // call-position variables.
 fun xaO2NoncallHeadP(hn: Any?): Any? {
-    return (xaStrIn(
+    return ((xaStrIn(
             hn, "if", "progn", "and", "or", "__xa_while", "values", "with-arena",
             "catch-return", "return-val"
-        ) != null ||
+        )) != null ||
         xaInternalOpNameP(hn) != null)
 }
 
@@ -4747,7 +4756,7 @@ fun xaO2LetBndNames(bnds: Any?, acc: Any?): Any? {
 // Attempts `-O2` copy/constant propagation for a single parallel `let` binding, respecting shadowing and mutation.
 fun xaO2TryCopyPropLet(vname: Any?, rhs: Any?, allb: Any?, idx: Any?, body: Any?, mset: Any?, globs: Any?, tshad: Any?, lex: Any?): Any? {
     when {
-        ((xaSbHasP(vname, mset)) != null || xaO2LetOtherBindsP(allb, idx, 0L, vname) != null) -> {
+        ((xaSbHasP(vname, mset)) != null || (xaO2LetOtherBindsP(allb, idx, 0L, vname)) != null) -> {
             return null
         }
         (xaO2CopyPropRhsP(rhs, vname, mset, globs, tshad, lex)) == null -> {
@@ -4756,7 +4765,7 @@ fun xaO2TryCopyPropLet(vname: Any?, rhs: Any?, allb: Any?, idx: Any?, body: Any?
         else -> {
             val yn = xaO2CopyPropSymName(rhs)
             if (yn == null ||
-                ((xaO2LetOtherBindsP(allb, idx, 0L, yn)) == null && xaO2VarNotBoundInP(body, yn) != null)) {
+                ((xaO2LetOtherBindsP(allb, idx, 0L, yn)) == null && (xaO2VarNotBoundInP(body, yn)) != null)) {
                 return Pair(true, xaO2SubstExprs(body, vname, rhs))
             } else {
                 return null
@@ -4776,7 +4785,7 @@ fun xaO2TryCopyPropLetstar(vname: Any?, rhs: Any?, scope: Any?, mset: Any?, glob
         }
         else -> {
             val yn = xaO2CopyPropSymName(rhs)
-            if (yn == null || xaO2VarNotBoundInP(scope, yn) != null) {
+            if (yn == null || (xaO2VarNotBoundInP(scope, yn)) != null) {
                 return Pair(true, xaO2SubstExprs(scope, vname, rhs))
             } else {
                 return null
@@ -4791,7 +4800,7 @@ fun xaO2AllTrapfreePureRhssP(bnds: Any?, shad: Any?): Any? {
         return true
     } else {
         val b = bnds.first
-        if (pairp(b) && pairp(b.second) && xaO2TrapfreePureP(nth(1L, b), shad) != null) {
+        if (pairp(b) && pairp(b.second) && (xaO2TrapfreePureP(nth(1L, b), shad)) != null) {
             return xaO2AllTrapfreePureRhssP(bnds.second, shad)
         } else {
             return null
@@ -4812,9 +4821,9 @@ fun xaO2TrySinkSlice(vname: Any?, rhs: Any?, scope: Any?, mset: Any?, globs: Any
             val s = nth(0L, sl)
             val i = nth(1L, sl)
             val j = nth(2L, sl)
-            if (xaO2SimpleImmP(s, vname, mset, globs, rhsShad) != null &&
-                xaO2SimpleImmP(i, vname, mset, globs, rhsShad) != null &&
-                xaO2SimpleImmP(j, vname, mset, globs, rhsShad) != null) {
+            if ((xaO2SimpleImmP(s, vname, mset, globs, rhsShad)) != null &&
+                (xaO2SimpleImmP(i, vname, mset, globs, rhsShad)) != null &&
+                (xaO2SimpleImmP(j, vname, mset, globs, rhsShad)) != null) {
                 val sn = xaO2ImmName(s)
                 val `in` = xaO2ImmName(i)
                 val jn = xaO2ImmName(j)
@@ -4991,10 +5000,10 @@ fun xaGtypF64pKind(tp0: Any?, subst: Any?): Any? {
         (isopt != null && pairp(`in`) && `in`.first == "?") -> {
             return xaGtypF64pKind(`in`, subst)
         }
-        xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst)) != null -> {
+        (xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst))) != null -> {
             return "keep"
         }
-        (`in` == null || `in` == 0L || xaStrIn(`in`, "f64", "float", "any", "__err__", "num") != null) -> {
+        (`in` == null || `in` == 0L || (xaStrIn(`in`, "f64", "float", "any", "__err__", "num")) != null) -> {
             return "f64"
         }
         (pairp(`in`) && `in`.first == "uv") -> {
@@ -5005,7 +5014,7 @@ fun xaGtypF64pKind(tp0: Any?, subst: Any?): Any? {
             }
         }
         pairp(`in`) -> {
-            if (xaStrIn(`in`.first, "g", "fn", "h", "values") != null) {
+            if ((xaStrIn(`in`.first, "g", "fn", "h", "values")) != null) {
                 return "dead"
             } else {
                 return "keep"

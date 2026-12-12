@@ -131,7 +131,7 @@ pub fn xan_t12_or_symlits_ok_p(xs: Val, allow_symlit: Val) -> Val {
     } else {
         if (!allow_symlit.is_none()) {
             if al_truthy(&(xan_t12_quoted_arms_ok_p(xs))) {
-                (!(head(xan_t12_symlit_names(xs, None))).is_none())
+                (!((head(xan_t12_symlit_names(xs, None))).is_none()))
             } else {
                 None
             }
@@ -154,7 +154,7 @@ pub fn xan_t12_closed_symset_type_p(ty: Val) -> Val {
         if al_truthy(&(xan_t12_quoted_arms_ok_p(tail(ty)))) {
             (
                 (xan_t12_drop_quoted(tail(ty), None)).is_none() &&
-                (!(head(xan_t12_symlit_names(tail(ty), None))).is_none())
+                (!((head(xan_t12_symlit_names(tail(ty), None))).is_none()))
             )
         } else {
             None
@@ -659,7 +659,7 @@ pub fn xan_t12_tvars_loop(stk: Val, tps: Val, acc: Val) -> Val {
     } else {
         let e = head(stk);
         let rem = tail(stk);
-        if (symbolp(e) && (!(member(e, tps)).is_none())) {
+        if (symbolp(e) && (!((member(e, tps)).is_none()))) {
             xan_t12_tvars_loop(rem, tps, cons(e, acc))
         } else if pairp(e) {
             xan_t12_tvars_loop(cons(head(e), cons(tail(e), rem)), tps, acc)
@@ -697,7 +697,7 @@ pub fn xan_t12_len_tvars(tys: Val, tp_set: Val, acc: Val) -> Val {
 pub fn xan_t12_first_member(xs: Val, ys: Val) -> Val {
     if xs.is_none() {
         None
-    } else if (!(member(head(xs), ys)).is_none()) {
+    } else if (!((member(head(xs), ys)).is_none())) {
         head(xs)
     } else {
         xan_t12_first_member(tail(xs), ys)
@@ -1219,7 +1219,7 @@ pub fn xan_t12_inherit_one(anames: Val, amap: Val, rawmap: Val, changed: Val) ->
         let tgt = (if arec.is_none() { None } else { al_at(arec, 1) });
         if (rawmap.contains_key(an) ||
             arec.is_none() ||
-            (!(al_at(arec, 0)).is_none()) ||
+            (!((al_at(arec, 0)).is_none())) ||
             (!symbolp(tgt)) ||
             (!rawmap.contains_key(tgt))) {
             xan_t12_inherit_one(tail(anames), amap, rawmap, changed)
@@ -1400,7 +1400,7 @@ pub fn xan_t12_mentions_refine_loop(stk: Val, norm_amap: Val, tp_set: Val) -> Va
     } else {
         let e = head(stk);
         let rem = tail(stk);
-        if (symbolp(e) && (!(xan_t12_type_refine_in(e, norm_amap, tp_set)).is_none())) {
+        if (symbolp(e) && (!((xan_t12_type_refine_in(e, norm_amap, tp_set)).is_none()))) {
             true
         } else if pairp(e) {
             xan_t12_mentions_refine_loop(cons(head(e), cons(tail(e), rem)), norm_amap, tp_set)
@@ -1417,7 +1417,7 @@ pub fn xan_t12_data_ref_args_ok_p(args: Val, norm_amap: Val, tp_set: Val) -> Val
         true
     } else if (!pairp(args)) {
         None
-    } else if ((!(xan_t12_type_refine_in(head(args), norm_amap, tp_set)).is_none()) ||
+    } else if ((!((xan_t12_type_refine_in(head(args), norm_amap, tp_set)).is_none())) ||
         (!(al_truthy(&(xan_t12_mentions_refine_loop(vec![head(args)], norm_amap, tp_set)))))) {
         xan_t12_data_ref_args_ok_p(tail(args), norm_amap, tp_set)
     } else {
@@ -1485,10 +1485,10 @@ pub fn xan_t12_opt_wrap_facts(fs: Val, subj: Val) -> Val {
 /// type there. Anywhere else the predicate would be erased, so it fails closed.
 pub fn xan_t12_check_refine_pos_in(ty: Val, tmap: Val, norm_amap: Val, tp_set: Val, ctx: Val, allow_top: Val) -> Val {
     let top = if al_truthy(&(allow_top)) {
-        if (!(xan_t12_type_refine_in(ty, norm_amap, tp_set)).is_none()) {
+        if (!((xan_t12_type_refine_in(ty, norm_amap, tp_set)).is_none())) {
             true
         } else {
-            if (!(xan_t12_opt_type_refine_in(ty, norm_amap, tp_set)).is_none()) {
+            if (!((xan_t12_opt_type_refine_in(ty, norm_amap, tp_set)).is_none())) {
                 true
             } else {
                 al_or(
@@ -1646,7 +1646,7 @@ pub fn xan_t12_mk_refined_field(base: Val, binder: Val, preds: Val, tmap: Val, a
             None,
             concat("Refinement binder '", binder.to_string(), "' in ", ctx, " shadows a declared type or a builtin operation")
         )
-    } else if (!(xan_t12_pred_free_bad(preds, binder)).is_none()) {
+    } else if (!((xan_t12_pred_free_bad(preds, binder)).is_none())) {
         cons(
             None,
             concat("Refined field in ", ctx, " uses the free name '", (xan_t12_pred_free_bad(preds, binder)).to_string(), "' in its predicate; a refinement may only constrain its own binder '", binder.to_string(), "'")
@@ -1677,7 +1677,7 @@ pub fn xan_t12_resolve_field_type(fty: Val, tmap: Val, norm_amap: Val, tp_set: V
         } else if (!oref.is_none()) {
             xan_t12_mk_refined_field(vec![sym("?"), al_at(norm_amap.get(head(tail(fty))), 1)], al_at(oref, 0), xan_t12_opt_wrap_facts(al_at(oref, 1), al_at(oref, 0)), tmap, norm_amap, tp_set, ctx)
         } else if al_truthy(&(xan_t12_refine_shape_p(fty, tmap))) {
-            if (!(xan_t12_type_refine_in(head(fty), norm_amap, tp_set)).is_none()) {
+            if (!((xan_t12_type_refine_in(head(fty), norm_amap, tp_set)).is_none())) {
                 cons(
                     None,
                     concat("Inline refined field in ", ctx, " may not refine another refinement alias; name the chained refinement with (type ...)")
@@ -2158,7 +2158,7 @@ pub fn xan_t12_collect_inv_fns_loop(names: Val, tsigs: Val, inv_set: Val, acc: V
         let nm = head(names);
         let sig = tsigs.get(nm);
         let has_inv = if (!sig.is_none()) {
-            if (!(al_at(sig, 3)).is_none()) {
+            if (!((al_at(sig, 3)).is_none())) {
                 true
             } else {
                 xan_t12_params_have_inv_p(al_at(sig, 1), inv_set)

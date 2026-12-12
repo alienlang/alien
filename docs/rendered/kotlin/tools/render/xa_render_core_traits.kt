@@ -10,7 +10,7 @@ fun xarTyIsUniqueP(ty: Any?): Any? {
         }
         (pairp(ty) && symbolp(ty.first)) -> {
             val (isb, hn) = xarStripBang(stringDowncase(ty.first.toString()))
-            return (isb != null && (xarStrEq2(hn, "vec", "map") != null || hn == "record"))
+            return (isb != null && ((xarStrEq2(hn, "vec", "map")) != null || hn == "record"))
         }
         else -> {
             return null
@@ -82,7 +82,7 @@ fun xarSplitTypeHdr(hdr: Any?): Any? {
 
 // Return true when every element of a proper list is a symbol (validating generic type parameter lists).
 fun xarAllSymsP(xs: Any?): Boolean {
-    return (xarProperListP(xs) != null && xarAllP(xs, { x -> symbolp(x) }) != null)
+    return (xarProperListP(xs) != null && (xarAllP(xs, { x -> symbolp(x) })) != null)
 }
 
 // Recognize a Wave-T9C constrained generic header element `(a Ord Show)`: a type-parameter symbol
@@ -326,10 +326,10 @@ fun xarStblWithParamTys(stbl: Any?, params: Any?): Any? {
 fun xarTyIsFnP(ty: Any?): Boolean {
     return (pairp(ty) &&
         symbolp(ty.first) &&
-        run {
+        (run {
             val (_isb, hn) = xarStripBang(stringDowncase(ty.first.toString()))
             xarStrEq2(hn, "fn", "function")
-        } != null)
+        }) != null)
 }
 
 // Extract the compile-time length of a sized vector type (`(f64-vec N)`, `(vec T N)`, `(pvec T N)`),
@@ -558,8 +558,8 @@ fun xarFpxHelper(hn: String, n: Long, lang: String): String {
 
 // Keep the exact builtin dispatch separate from ordinary target name mangling.
 fun xarFpxBuiltinP(hn: String): Boolean {
-    return (xarStrEq2(hn, "f64-fma", "f32-fma") != null ||
-        xarStrEq2(hn, "f16-bits->f32", "f32->f16-bits") != null)
+    return ((xarStrEq2(hn, "f64-fma", "f32-fma")) != null ||
+        (xarStrEq2(hn, "f16-bits->f32", "f32->f16-bits")) != null)
 }
 
 // Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type
@@ -737,7 +737,7 @@ fun xarStblPatTysLoop(pat: Any?, hint: Any?, env: Any?, stbl: Any?, vt: Any?): A
         }
         symbolp(pat) -> {
             val nm = pat.toString()
-            if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != null) {
+            if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != null) {
                 return vt
             } else {
                 return (vt + (stringDowncase(nm) to hint))
@@ -1112,15 +1112,15 @@ fun xarTraitHdr(f: Any?): Any? {
 fun xarTraitDefaultDefP(d: Any?): Boolean {
     return (pairp(d) &&
         symbolp(d.first) &&
-        (xarStrEq2(d.first.toString(), "def", "def-") != null ||
-            xarStrEq2(d.first.toString(), "defun", "defun-local") != null) &&
+        ((xarStrEq2(d.first.toString(), "def", "def-")) != null ||
+            (xarStrEq2(d.first.toString(), "defun", "defun-local")) != null) &&
         xarProperListP(d) != null &&
         xarProperListLen(d) >= 4L &&
         symbolp(cadr(d)) &&
         xarProperListP(cddr(d).first) != null &&
         run {
             val rest = cddr(d).second
-            if (symbolp(rest.first) && xarStrEq2(rest.first.toString(), "->", "|->|") != null) {
+            if (symbolp(rest.first) && (xarStrEq2(rest.first.toString(), "->", "|->|")) != null) {
                 xarProperListLen(rest) >= 3L
             } else {
                 true
@@ -1133,8 +1133,8 @@ fun xarTraitDefaultDefP(d: Any?): Boolean {
 fun xarTraitBodylessDefP(d: Any?): Boolean {
     return (pairp(d) &&
         symbolp(d.first) &&
-        (xarStrEq2(d.first.toString(), "def", "def-") != null ||
-            xarStrEq2(d.first.toString(), "defun", "defun-local") != null) &&
+        ((xarStrEq2(d.first.toString(), "def", "def-")) != null ||
+            (xarStrEq2(d.first.toString(), "defun", "defun-local")) != null) &&
         xarProperListP(d) != null &&
         xarProperListLen(d) >= 3L &&
         symbolp(cadr(d)) &&
@@ -1163,7 +1163,7 @@ fun xarDefaultAsDecl(d: Any?): Any? {
     val rest = cddr(d).second
     if (pairp(rest) &&
         symbolp(rest.first) &&
-        xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+        (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
         pairp(rest.second)) {
         return listOf(cadr(d), cddr(d).first, rest.first, cadr(rest))
     } else {
@@ -1199,8 +1199,8 @@ private fun xarTraitItemsLoop(xs: Any?, acc: Any?): Any? {
                         symbolp(d.first) &&
                         xarProperListP(d) != null &&
                         xarProperListLen(d) >= 2L &&
-                        !(xarStrEq2(d.first.toString(), "def", "def-") != null) &&
-                        !(xarStrEq2(d.first.toString(), "defun", "defun-local") != null)) {
+                        !((xarStrEq2(d.first.toString(), "def", "def-")) != null) &&
+                        !((xarStrEq2(d.first.toString(), "defun", "defun-local")) != null)) {
                         Pair(d, acc)
                     } else {
                         acc
@@ -1251,7 +1251,7 @@ fun xarTraitSupers(f: Any?): Any? {
         }
         (pairp(x) &&
             xarProperListP(x) != null &&
-            xarAllP(x, { h -> (pairp(h) && symbolp(h.first)) }) != null) -> {
+            (xarAllP(x, { h -> (pairp(h) && symbolp(h.first)) })) != null) -> {
             return x
         }
         else -> {
@@ -1318,7 +1318,7 @@ fun xarTraitMethodParts(d: Any?): Any? {
     val rest = cddr(d)
     val hasRet = (pairp(rest) &&
         symbolp(rest.first) &&
-        xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+        (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
         pairp(rest.second))
     return listOf(raw, params, hasRet, if (hasRet != null) cadr(rest) else null)
 }
@@ -1332,7 +1332,7 @@ fun xarImplFormP(f: Any?): Boolean {
         xarProperListLen(f) >= 2L &&
         pairp(cadr(f)) &&
         xarProperListP(cadr(f)) != null &&
-        if (xarT15ParamImplP(f) != null) (xarImplConsShapeP(cadr(f)) && pairp((nth(2L, f)).second)) else (symbolp(cadr(f).first) && pairp(cadr(f).second)) != null)
+        (if (xarT15ParamImplP(f) != null) (xarImplConsShapeP(cadr(f)) && pairp((nth(2L, f)).second)) else (symbolp(cadr(f).first) && pairp(cadr(f).second))) != null)
 }
 
 // Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl.
@@ -1372,8 +1372,8 @@ fun xarImplMembers(f: Any?): Any? {
         { d ->
             (pairp(d) &&
                 symbolp(d.first) &&
-                (xarStrEq2(d.first.toString(), "def", "def-") != null ||
-                    xarStrEq2(d.first.toString(), "defun", "defun-local") != null) &&
+                ((xarStrEq2(d.first.toString(), "def", "def-")) != null ||
+                    (xarStrEq2(d.first.toString(), "defun", "defun-local")) != null) &&
                 xarProperListLen(d) >= 3L &&
                 xarFnHdrP(cadr(d)) != null)
         }
@@ -1606,7 +1606,7 @@ fun xarTraitFwdDefsLoop(mlows: Any?, tkey: Any?, recs: Any?, stbl: Any?, acc: An
             tkey,
             recs,
             stbl,
-            if (defs == null || defs.second != null || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != null)) acc else Pair(xarMakeForwarderDefIn(mlow, tkey, defs.first), acc)
+            if (defs == null || defs.second != null || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null)) acc else Pair(xarMakeForwarderDefIn(mlow, tkey, defs.first), acc)
         )
     }
 }
@@ -1631,7 +1631,7 @@ fun xarTraitDispDefsLoop(mlows: Any?, tkey: Any?, recs: Any?, stbl: Any?, acc: A
             tkey,
             recs,
             stbl,
-            if (defs == null || defs.second == null || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != null)) acc else Pair(xarMakeForwarderDefIn(mlow, tkey, defs.first), acc)
+            if (defs == null || defs.second == null || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null)) acc else Pair(xarMakeForwarderDefIn(mlow, tkey, defs.first), acc)
         )
     }
 }
@@ -1648,7 +1648,7 @@ fun xarTraitDispatchDefs(tkey: String, stbl: Any?): Any? {
 fun xarImplExpansionPartsIn(f: Any?, tkey: String, implMod: Any?, stbl: Any?): Any? {
     val mems = xarImplRenamedMembersIn(f, tkey, implMod)
     val recs = xarTraitImplRecs(tkey, stbl)
-    val fwds = if (!(xarT15ImplP(f, null, stbl) != null) && xarImplIsLastRecP(f, implMod, recs) != null) xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl)) else null
+    val fwds = if (!((xarT15ImplP(f, null, stbl)) != null) && (xarImplIsLastRecP(f, implMod, recs)) != null) xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl)) else null
     return Pair(mems, fwds)
 }
 
@@ -1887,7 +1887,7 @@ fun xarDefaultParts(d: Any?): Any? {
     val rest = cddr(d).second
     val hasRet = (pairp(rest) &&
         symbolp(rest.first) &&
-        xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+        (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
         pairp(rest.second))
     return listOf(
         params,
@@ -2314,7 +2314,7 @@ private fun xarT11ScopeDefaultFns(tlows: Any?, tbl: Any?, lang: String, acc: Any
                 xarMapList(
                     xarFilter(
                         xarTraitDefaults(tf),
-                        { d -> !(xarStrEq2(lang, "cpp", "go") != null && xarDefaultMonoP(tf, d)) }
+                        { d -> !((xarStrEq2(lang, "cpp", "go")) != null && xarDefaultMonoP(tf, d)) }
                     ),
                     { d -> xarTraitDefaultFnDef(tf, d, lang) }
                 ),
@@ -2424,7 +2424,7 @@ fun xarNumKindOfType(ty: Any?): Any? {
             s == "int" -> {
                 return "int"
             }
-            xarStrEq2(s, "num", "number") != null -> {
+            (xarStrEq2(s, "num", "number")) != null -> {
                 return "num"
             }
             else -> {

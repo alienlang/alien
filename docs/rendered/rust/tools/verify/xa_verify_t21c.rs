@@ -349,7 +349,7 @@ pub fn xan_t21c_parse_lin(expr: Val, tp_set: Val) -> Val {
 /// True when x is a valid compound linear length slot under tp-set (admitted by xan-t12-tylen-slot-p).
 pub fn xan_t21c_lin_slot_p(x: Val, tp_set: Val) -> Val {
     if al_truthy(&(xan_t21c_lin_shape_p(x))) {
-        (!(head(xan_t21c_parse_lin(x, tp_set))).is_none())
+        (!((head(xan_t21c_parse_lin(x, tp_set))).is_none()))
     } else {
         None
     }
@@ -526,7 +526,7 @@ fn xan_t21c_count_var_params(pents: Val, v: Val, n: Val) -> Val {
     if pents.is_none() {
         n
     } else {
-        let has_v = (!(assoc(v, tail(al_at(head(pents), 3)))).is_none());
+        let has_v = (!((assoc(v, tail(al_at(head(pents), 3)))).is_none()));
         xan_t21c_count_var_params(tail(pents), v, (if al_truthy(&(has_v)) { al_wrap((n + 1)) } else { n }))
     }
 }

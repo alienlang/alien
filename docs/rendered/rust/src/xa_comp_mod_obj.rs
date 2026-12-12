@@ -103,7 +103,7 @@ pub fn xa_air_prep_cmod_mt_stash(forms: Val, caps_str: Val, shk: Val, o2: Val, c
     let cflags = xa_cflags_with_mt(cflags1, mt_opts);
     let upm = xa_expand_user_macros_pm(forms, allow_stash, None);
     let uforms = head(upm);
-    let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
+    let has_user_std = (!((xa_prep_user_std_defs(uforms, None)).is_none()));
     let hmask = xa_air_needed_hook_mask(uforms, true, has_user_std);
     let needs_plp = xa_air_rest_apply_plp_p(uforms);
     let need_embed = if al_truthy(&(has_user_std)) {
@@ -2892,7 +2892,7 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
         xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2_real, contracts, tc_mode, mt_opts, allow_stash),
         fp_contract
     );
-    let wdbg = if (al_truthy(&(xa_tgt_wasm_p(td))) && (!(nth(8, td)).is_none())) {
+    let wdbg = if (al_truthy(&(xa_tgt_wasm_p(td))) && (!((nth(8, td)).is_none()))) {
         (nth(8, td)).get("dbg")
     } else {
         None
@@ -3725,7 +3725,7 @@ pub fn xa_mpm_macro_names(forms: Val, acc: Val) -> Val {
         if ((xa_mpm_head(f) == "defmacro") &&
             pairp(tail(f)) &&
             symbolp(nth(1, f)) &&
-            (!(nth(1, f)).is_none())) {
+            (!((nth(1, f)).is_none()))) {
             xa_mpm_macro_names(tail(forms), xa_avl_put(string_downcase((nth(1, f)).to_string()), true, acc))
         } else {
             xa_mpm_macro_names(tail(forms), acc)
@@ -3745,7 +3745,7 @@ pub fn xa_mpm_chk_export_syms(syms: Val, mset: Val) -> Val {
             xa_mpm_reject("(export *) may export a macro")
         } else if (symbolp(s) &&
             (!s.is_none()) &&
-            (!(xa_avl_get(string_downcase(s.to_string()), mset)).is_none())) {
+            (!((xa_avl_get(string_downcase(s.to_string()), mset)).is_none()))) {
             xa_mpm_reject(concat("exported defmacro ", string_downcase(s.to_string())))
         } else {
             xa_mpm_chk_export_syms(tail(syms), mset)
@@ -3815,7 +3815,7 @@ pub fn xa_mpm_def_names(forms: Val, acc: Val) -> Val {
 pub fn xa_mpm_chk_exports_kept(names: Val, before: Val, after: Val) -> Val {
     if names.is_none() {
         true
-    } else if ((!(xa_avl_get(head(names), before)).is_none()) && (xa_avl_get(head(names), after)).is_none()) {
+    } else if ((!((xa_avl_get(head(names), before)).is_none())) && (xa_avl_get(head(names), after)).is_none()) {
         xa_mpm_reject(concat("expansion dropped exported definition ", head(names)))
     } else {
         xa_mpm_chk_exports_kept(tail(names), before, after)
@@ -3903,7 +3903,7 @@ pub fn xa_mpm_chk_wave_syms_loop(stk: Val, allowed: Val) -> Val {
         let rem = tail(stk);
         if symbolp(x) {
             let low = string_downcase(x.to_string());
-            if ((!(xa_avl_get(low, allowed)).is_none()) ||
+            if ((!((xa_avl_get(low, allowed)).is_none())) ||
                 (!xa_mpm_mg_span(low).is_none()) ||
                 (string_find(low, "/", 0) >= 0) ||
                 (low == "__xa_vec_lit") ||

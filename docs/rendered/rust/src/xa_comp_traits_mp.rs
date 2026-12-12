@@ -594,7 +594,7 @@ pub fn xa_trmp_pimpl_form_p(f: Val) -> Val {
                         (
                             symbolp(head(nth(2, f))) &&
                             (
-                                (!(head(nth(2, f))).is_none()) &&
+                                (!((head(nth(2, f))).is_none())) &&
                                 (
                                     (xa_trmp_kw_p(head(nth(2, f)))).is_none() &&
                                     (xa_str_in(
@@ -2690,7 +2690,7 @@ pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: 
                     if al_truthy(&(xa_trmp_skolems_bound_p(vec![rty1], tps))) {
                         al_or(
                             xa_trat_has_proj_p(nth(4, g), ctx),
-                            || (!(xa_trmp_ret_only_set(nth(10, g), xa_trmp_ptys(ps, None), ctx, None)).is_none())
+                            || (!((xa_trmp_ret_only_set(nth(10, g), xa_trmp_ptys(ps, None), ctx, None)).is_none()))
                         )
                     } else {
                         None
@@ -3290,7 +3290,7 @@ pub fn xa_trmp_iface_methods(ds: Val, tlow: Val, comp: Val, pimpl: Val, acc: Val
                 symbolp(head(d)) &&
                 pairp(tail(d)) &&
                 symbolp(nth(1, d)) &&
-                (!(nth(1, d)).is_none()) &&
+                (!((nth(1, d)).is_none())) &&
                 al_truthy(&(xa_trm_def_head_p(string_downcase(head(d).to_string()))))) {
             xa_tr_base_name(string_downcase((nth(1, d)).to_string()))
         } else {

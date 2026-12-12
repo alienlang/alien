@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 9 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 14 fns, 0 structs | 6 effectful]
+# effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8,6 +9,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -45,6 +47,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -152,15 +157,102 @@ def xar_parse_args_loop(args: XarStrlist, opts: dict[Any, Any]) -> XarParseres:
 def xar_format_stats(lang: str, df: int, st: int, ef: int, lines: int, ms: int) -> str:
     return ("RENDER lang=" + lang + " defuns=" + str(df) + " structs=" + str(st) + " effectful=" + str(ef) + " lines=" + str(lines) + " ms=" + str(ms))
 
+# Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths.
+# local
+def xar_path_bad_ctrl_p(p: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy((lambda c: (al_bool((c < 32)) or al_bool(al_num_eq(c, 127))))(al_at(p, i))):
+        return True
+    else:
+        return xar_path_bad_ctrl_p(p, al_wrap((i + 1)), n)
+
+# Strip trailing slashes from a path while preserving `"/"`.
+# local
+def xar_strip_slashes(p: str, n: int) -> str:
+    if ((n > 1) and al_num_eq(al_at(p, al_wrap((n - 1))), 47)):
+        return xar_strip_slashes(p, al_wrap((n - 1)))
+    else:
+        return al_sub(p, 0, n)
+
+# Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+# local
+# !caps: (!fs-ro !try)
+def xar_out_symlink_hit_loop(p: str, i: int, n: int):
+    if (i > n):
+        return None
+    elif ((i < n) and (not al_num_eq(al_at(p, i), 47))):
+        return xar_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+    else:
+        pfx = al_sub(p, 0, i)
+        if (al_num_eq(al_len(pfx), 0) or al_equal(pfx, ".") or al_equal(pfx, "..")):
+            return xar_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+        else:
+            lr = xa_try((lambda : sys_lstat(pfx)))
+            st = (al_at(lr, 1) if (vecp(lr) and al_eq(al_at(lr, 0), sym("ok"))) else None)
+            if ((not (st is None)) and al_num_eq((nth(2, st) & 61440), 40960)):
+                return pfx
+            else:
+                return xar_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+
+# Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+# local
+# !caps: (!fs-ro !exec !try)
+def xar_same_file_p(a: str, b: str) -> bool:
+    ra = xa_try((lambda : sys_stat(a)))
+    rb = xa_try((lambda : sys_stat(b)))
+    sa = (al_at(ra, 1) if (vecp(ra) and al_eq(al_at(ra, 0), sym("ok"))) else None)
+    sb = (al_at(rb, 1) if (vecp(rb) and al_eq(al_at(rb, 0), sym("ok"))) else None)
+    if ((sa is None) or (sb is None)):
+        return None
+    elif ((not al_equal(nth(0, sa), nth(0, sb))) or
+        (not al_equal(nth(1, sa), nth(1, sb))) or
+        (not al_num_eq(nth(2, sa), nth(2, sb)))):
+        return None
+    elif al_equal(a, b):
+        return True
+    else:
+        return al_bool(al_num_eq(head(sys_exec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b], "")), 0))
+
+# Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+# local
+# !caps: (!fs-ro !exec !try)
+def xar_validate_out_path(out_path, in_path: str):
+    if (out_path is None):
+        return None
+    elif (al_num_eq(al_len(out_path), 0) or
+        al_truthy(xar_path_bad_ctrl_p(out_path, 0, al_len(out_path)))):
+        return ("invalid --out path: " + out_path)
+    else:
+        p = xar_strip_slashes(out_path, al_len(out_path))
+        shit = xar_out_symlink_hit_loop(p, (1 if ((al_len(p) > 0) and al_num_eq(al_at(p, 0), 47)) else 0), al_len(p))
+        if (not (shit is None)):
+            return ("Security error: refusing symlinked --out path: " + shit)
+        elif al_truthy(xar_same_file_p(out_path, in_path)):
+            return ("refusing to overwrite input file: " + out_path)
+        elif al_truthy((
+            lambda sr:
+                (
+                    lambda st:
+                        (nth(3, st) if (not (st is None)) else None)
+                )((al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None))
+        )(xa_try((lambda : sys_stat(out_path))))):
+            return ("--out path is a directory: " + out_path)
+        else:
+            return None
+
 # Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 # catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
-# !caps: (!io !fs !try)
+# !caps: (!io !fs !exec !try)
 def xar_run_render_file(opts: dict[Any, Any]) -> int:
     in_path = opts.get("file")
+    out_path = opts.get("out")
     if (in_path is None):
         return xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)")
     elif (not al_truthy(xar_regular_file_p(in_path))):
         return xar_err(("input file not found: " + in_path))
+    elif (not (xar_validate_out_path(out_path, in_path) is None)):
+        return xar_err(xar_validate_out_path(out_path, in_path))
     else:
         t0 = sys_time_ns()
         rd = xa_try((lambda : read_file(in_path)))
@@ -173,7 +265,7 @@ def xar_run_render_file(opts: dict[Any, Any]) -> int:
                 return xar_err(("parse error in " + in_path + ": " + tail(pres)))
             else:
                 lang = al_map_get_or(opts, "lang", "py")
-                out_path = opts.get("out")
+                out_path_2 = opts.get("out")
                 want_ann = opts.get("annotate")
                 want_stats = opts.get("stats")
                 tr = xa_try(
@@ -197,10 +289,10 @@ def xar_run_render_file(opts: dict[Any, Any]) -> int:
                     lines = al_at(res, 4)
                     ms = xar_ms_since(t0)
                     st_line = xar_format_stats(lang, df, st, ef, lines, ms)
-                    if (not (out_path is None)):
-                        wr = xa_try((lambda : write_file(out_path, out)))
+                    if (not (out_path_2 is None)):
+                        wr = xa_try((lambda : write_file(out_path_2, out)))
                         if (not (vecp(wr) and al_eq(al_at(wr, 0), sym("ok")))):
-                            return xar_err(("cannot write output file: " + out_path))
+                            return xar_err(("cannot write output file: " + out_path_2))
                         else:
                             if al_truthy(want_stats):
                                 print(st_line)
@@ -232,7 +324,7 @@ def xa_cli_main():
         return xar_err("no arguments given (use --help for usage)")
     elif (al_equal(head(args), "--st-case") and pairp(tail(args)) and pairp(tail(tail(args)))):
         sidx = head(tail(args))
-        if (not al_truthy(xar_digits_only_p(sidx, 0, al_len(sidx)))):
+        if ((al_len(sidx) > 9) or (not al_truthy(xar_digits_only_p(sidx, 0, al_len(sidx))))):
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)

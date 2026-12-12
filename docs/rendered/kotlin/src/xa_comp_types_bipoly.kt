@@ -4,23 +4,23 @@
 // Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
 // `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
 fun xaGtypEvalBiPoly(hn: Any?, argc: Any?, args_orig: Any?, arg_vals: Any?, state: Any?, dyn: Any?): Any? {
-    return (xaGtypEvalBiPolyVec(hn, argc, arg_vals, state, dyn) != null ||
-        xaGtypEvalBiPolyActor(hn, argc, arg_vals, state, dyn) != null ||
-        xaGtypEvalBiPolyCons(hn, argc, args_orig, arg_vals, state, dyn) != null ||
-        xaGtypReadNegChk(hn, arg_vals.first, state, xaGtypEvalBiPolyCxr(hn, argc, arg_vals, state, dyn)) != null ||
-        xaGtypReadNegChk(
+    return ((xaGtypEvalBiPolyVec(hn, argc, arg_vals, state, dyn)) != null ||
+        (xaGtypEvalBiPolyActor(hn, argc, arg_vals, state, dyn)) != null ||
+        (xaGtypEvalBiPolyCons(hn, argc, args_orig, arg_vals, state, dyn)) != null ||
+        (xaGtypReadNegChk(hn, arg_vals.first, state, xaGtypEvalBiPolyCxr(hn, argc, arg_vals, state, dyn))) != null ||
+        (xaGtypReadNegChk(
             hn,
             arg_vals.first,
             state,
             xaGtypEvalBiPolyCaar(hn, argc, arg_vals, state, dyn)
-        ) != null ||
-        xaGtypReadNegChk(
+        )) != null ||
+        (xaGtypReadNegChk(
             hn,
             if (hn == "nth") nth(1L, arg_vals) else arg_vals.first,
             state,
             xaGtypEvalBiPolySeq(hn, argc, args_orig, arg_vals, state, dyn)
-        ) != null ||
-        xaGtypEvalBiPolyMap(hn, argc, args_orig, arg_vals, state, dyn) != null)
+        )) != null ||
+        (xaGtypEvalBiPolyMap(hn, argc, args_orig, arg_vals, state, dyn)) != null)
 }
 
 // `eval-bi-poly` answer `res` of a read (`car`/`cdr`/`cadr`/`cddr`, `nth`, `elt`) from the container type `tc`, refused
@@ -46,7 +46,7 @@ private fun xaGtypEvalBiPolyVec(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
                 xaGtypIsPvecTypeP(t0) != null -> {
                     error("Type error in " + state[0] + ": argument to vec-len expected vec, got " + xaGtypFmtEval(t0, dyn.first, null))
                 }
-                (xaGtypNoLenP(t0) != null || (xaGtypOrP(t0) != null && xaGtypOrNonVecP(nth(1L, t0)) != null)) -> {
+                (xaGtypNoLenP(t0) != null || (xaGtypOrP(t0) != null && (xaGtypOrNonVecP(nth(1L, t0))) != null)) -> {
                     error("Type error in " + state[0] + ": argument to vec-len expected vec, got " + xaGtypFmtEval(t0, dyn.first, null))
                 }
                 (xaGtypVecTpP(t0) != null ||
@@ -54,7 +54,7 @@ private fun xaGtypEvalBiPolyVec(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
                     t0 == "__err__" ||
                     (pairp(t0) &&
                         t0.first == "g" &&
-                        !(xaStrIn(nth(1L, t0), "list", "pair", "map", "pvec", "future", "pid") != null))) -> {
+                        !((xaStrIn(nth(1L, t0), "list", "pair", "map", "pvec", "future", "pid")) != null))) -> {
                     return Pair("i64", dyn)
                 }
                 (pairp(t0) && t0.first == "tp") -> {
@@ -72,7 +72,7 @@ private fun xaGtypEvalBiPolyVec(hn: Any?, argc: Any?, arg_vals: Any?, state: Any
         (hn == "len" && argc == 1L) -> {
             val t0 = xaGtypDeref(arg_vals.first, dyn.first)
             if (xaGtypNoLenP(t0) != null ||
-                (xaGtypOrP(t0) != null && xaGtypOrNonLenP(nth(1L, t0)) != null) ||
+                (xaGtypOrP(t0) != null && (xaGtypOrNonLenP(nth(1L, t0))) != null) ||
                 (xaGtypNolenKnownP(t0) != null && xaGtypGenCtxP(state) != null)) {
                 error("Type error in " + state[0] + ": argument to len expected str, vec, map, slice, or list, got " + xaGtypFmtEval(t0, dyn.first, null))
             } else {
@@ -142,7 +142,7 @@ private fun xaGtypEvalBiPolyActor(hn: Any?, argc: Any?, arg_vals: Any?, state: A
                 (pairp(t0) && t0.first == "g" && nth(1L, t0) == "pid" && xaListLen(nth(2L, t0)) == 1L) -> {
                     return Pair(null, xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf((nth(2L, t0)).first), state, dyn))
                 }
-                (xaGtypOrP(t0) != null && xaGtypAllPidP(nth(1L, t0)) != null) -> {
+                (xaGtypOrP(t0) != null && (xaGtypAllPidP(nth(1L, t0))) != null) -> {
                     return Pair(null, xaGtypSendOrMsg(nth(1L, t0), nth(1L, arg_vals), state, dyn))
                 }
                 else -> {
@@ -162,7 +162,7 @@ private fun xaGtypEvalBiPolyActor(hn: Any?, argc: Any?, arg_vals: Any?, state: A
                 (pairp(t0) && t0.first == "g" && nth(1L, t0) == "pid") -> {
                     return Pair(null, dyn)
                 }
-                (xaGtypOrP(t0) != null && xaGtypAllPidP(nth(1L, t0)) != null) -> {
+                (xaGtypOrP(t0) != null && (xaGtypAllPidP(nth(1L, t0))) != null) -> {
                     return Pair(null, dyn)
                 }
                 else -> {
@@ -220,7 +220,7 @@ private fun xaGtypEvalBiConsArm(args_orig: Any?, arg_vals: Any?, state: Any?, dy
     val ta = xaGtypStripVecTp(ta0)
     val tb = xaGtypDerefRaw(nth(1L, arg_vals), dyn.first)
     when {
-        (xaGtypLitNilP(nth(1L, args_orig)) != null || tb == "nil") -> {
+        ((xaGtypLitNilP(nth(1L, args_orig))) != null || tb == "nil") -> {
             when {
                 (ta == null || ta == "__err__") -> {
                     return Pair("pair", dyn)
@@ -234,12 +234,13 @@ private fun xaGtypEvalBiConsArm(args_orig: Any?, arg_vals: Any?, state: Any?, dy
             val eb = xaGtypDeref((nth(2L, tb)).first, dyn.first)
             val sp = state[10]
             when {
-                xaGtypJaWashP(ta, (nth(2L, tb)).first, dyn.first) != null -> {
+                (xaGtypJaWashP(ta, (nth(2L, tb)).first, dyn.first)) != null -> {
                     return Pair(listOf("g", "pair", listOf(ta, tb)), dyn)
                 }
                 (sp != null &&
-                    (xaGtypTypeHasTypedPidP(ta, dyn.first) != null || xaGtypTypeHasTypedPidP(eb, dyn.first) != null) &&
-                    (xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2L, tb)).first, dyn.first), dyn)).first != null) -> {
+                    ((xaGtypTypeHasTypedPidP(ta, dyn.first)) != null ||
+                        (xaGtypTypeHasTypedPidP(eb, dyn.first)) != null) &&
+                    ((xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2L, tb)).first, dyn.first), dyn)).first) != null) -> {
                     val jr = xaGtypJoinList(listOf(ta, eb), dyn, true)
                     if (jr.first == null || jr.first == "__het__") {
                         return Pair(listOf("g", "pair", listOf(ta, tb)), dyn)
@@ -652,7 +653,7 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf("i64"), state, dyn)
                     return Pair("nil", dyn1)
                 }
-                xaStrIn(xaGtypTpRefKind(t0), "vec", "pair") != null -> {
+                (xaStrIn(xaGtypTpRefKind(t0), "vec", "pair")) != null -> {
                     val dyn1 = xaGtypChkArgPairs(hn, listOf(nth(1L, arg_vals)), listOf("i64"), state, dyn)
                     return Pair(if (state[10] != null) xaGtypTpElem(t0, "#e") else null, dyn1)
                 }
@@ -668,8 +669,8 @@ private fun xaGtypEvalBiPolySeq(hn: Any?, argc: Any?, args_orig: Any?, arg_vals:
                     (pairp(t0) && t0.first == "fn") ||
                     (pairp(t0) &&
                         t0.first == "tp" &&
-                        !(xaStrIn(xaGtypTpRefKind(t0), "vec", "str", "pair", "nil") != null)) ||
-                    (xaGtypOrP(t0) != null && xaGtypOrNonIdxP(nth(1L, t0)) != null) ||
+                        !((xaStrIn(xaGtypTpRefKind(t0), "vec", "str", "pair", "nil")) != null)) ||
+                    (xaGtypOrP(t0) != null && (xaGtypOrNonIdxP(nth(1L, t0))) != null) ||
                     (pairp(t0) &&
                         (t0.first == "g" || t0.first == "m") &&
                         (nth(1L, t0) == "map" || nth(1L, t0) == "future"))) -> {
@@ -1391,7 +1392,7 @@ fun xaGtypHasUvGeP(stk: Any?, min_gid: Any?, subst: Any?): Any? {
                 return xaGtypHasUvGeP(Pair(nth(1L, t0), Pair(nth(2L, t0), rem)), min_gid, subst)
             }
             xaGtypVnP(t0) != null -> {
-                if (xaVluLenHasUvGeP(nth(3L, t0), min_gid, subst) != null) {
+                if ((xaVluLenHasUvGeP(nth(3L, t0), min_gid, subst)) != null) {
                     return true
                 } else {
                     return xaGtypHasUvGeP(Pair(nth(2L, t0), rem), min_gid, subst)
@@ -1410,7 +1411,7 @@ fun xaGtypCurfnUntypedP(state: Any?): Any? {
     val fn = state[0]
     return (state[10] == null &&
         !(fn == "<top>") &&
-        xaGtypRawsigUntypedP(xaGtypRawSignature(fn, state)) != null)
+        (xaGtypRawsigUntypedP(xaGtypRawSignature(fn, state))) != null)
 }
 
 // Widens one inferred (non-explicit) `"nil"`, `("?" T 'inf)`, or single-arg container carrying it.
@@ -1465,7 +1466,7 @@ fun xaGtypBindValType(vn: Any?, `val`: Any?, bgid: Any?, mset: Any?, subst: Any?
     } else {
         val rval = xaGtypResolveEval(`val`, subst, null)
         when {
-            (pairp(rval) && rval.first == "fn" && xaGtypHasUvGeP(listOf(rval), bgid, subst) != null) -> {
+            (pairp(rval) && rval.first == "fn" && (xaGtypHasUvGeP(listOf(rval), bgid, subst)) != null) -> {
                 val refs = if (subst == null) null else subst[" ?efftp-refs"]
                 val prefs = if (refs == null) null else xaGtypEffRefsGe(refs, bgid, subst, null)
                 if (prefs == null) {
@@ -1525,7 +1526,7 @@ fun xaGtypAnyConcreteP(xs: Any?, subst: Any?): Any? {
 fun xaGtypFnHasConcreteP(ft: Any?, subst: Any?): Any? {
     return (pairp(ft) &&
         ft.first == "fn" &&
-        xaGtypAnyConcreteP(Pair(nth(2L, ft), nth(1L, ft)), subst) != null)
+        (xaGtypAnyConcreteP(Pair(nth(2L, ft), nth(1L, ft)), subst)) != null)
 }
 
 // Checks whether an `ft2` gradual signature `(ptypes . rtype)` has all-0 (completely unannotated) types.
@@ -1632,7 +1633,7 @@ fun xaGtypFnCapEff(nm: Any?, st0: Any?): Any? {
     } else {
         val globs = xaSbGetVal(" ?xfglobs", st0)
         val hit = if (globs == null) null else xaSbGet(" ?xf " + stringDowncase(nm), globs)
-        val efdecl = if (xaSbHasP(" ?has_fneffdecl", st0) != null) xaSbGetVal(" ?fneffdecl:" + nm, st0) else null
+        val efdecl = if ((xaSbHasP(" ?has_fneffdecl", st0)) != null) xaSbGetVal(" ?fneffdecl:" + nm, st0) else null
         when {
             hit != null -> {
                 return listOf("eff", hit.second, efdecl)
@@ -1664,7 +1665,7 @@ fun xaGtypInstEffVars(evs: Any?, fneff: Any?, acc: Any?): Any? {
         return xaGtypInstEffVars(
             evs.second,
             fneff,
-            Pair(if (stringp(ev) && xaStrInListP(ev, fneff) != null) listOf("euv", ev) else ev, acc)
+            Pair(if (stringp(ev) && (xaStrInListP(ev, fneff)) != null) listOf("euv", ev) else ev, acc)
         )
     }
 }
@@ -1675,7 +1676,7 @@ fun xaGtypEvarsAnyInP(evs: Any?, fneff: Any?): Any? {
         evs == null -> {
             return null
         }
-        (stringp(evs.first) && xaStrInListP(evs.first, fneff) != null) -> {
+        (stringp(evs.first) && (xaStrInListP(evs.first, fneff)) != null) -> {
             return true
         }
         else -> {
@@ -1700,7 +1701,7 @@ fun xaGtypSubstEffVarsLoop(evs: Any?, fneff: Any?, emap: Any?, mask: Any?, outev
         }
     } else {
         val ev = evs.first
-        if (stringp(ev) && xaStrInListP(ev, fneff) != null) {
+        if (stringp(ev) && (xaStrInListP(ev, fneff)) != null) {
             val hit = xaAvlGet(ev, emap)
             val hv = if (hit == null) null else hit.second
             when {
@@ -1728,7 +1729,7 @@ fun xaGtypSubstEffVarsLoop(evs: Any?, fneff: Any?, emap: Any?, mask: Any?, outev
                 fneff,
                 emap,
                 mask,
-                if (stringp(ev) && xaStrInListP(ev, outevs) != null) outevs else Pair(ev, outevs),
+                if (stringp(ev) && (xaStrInListP(ev, outevs)) != null) outevs else Pair(ev, outevs),
                 nomty,
                 open
             )
@@ -1742,7 +1743,7 @@ fun xaGtypEvarsMinus(evs: Any?, fneff: Any?, acc: Any?): Any? {
         evs == null -> {
             return reverse(acc)
         }
-        (stringp(evs.first) && xaStrInListP(evs.first, fneff) != null) -> {
+        (stringp(evs.first) && (xaStrInListP(evs.first, fneff)) != null) -> {
             return xaGtypEvarsMinus(evs.second, fneff, acc)
         }
         else -> {
@@ -1778,7 +1779,7 @@ fun xaGtypEffSubstOne(ef: Any?, fneff: Any?, emap: Any?, mode: Any?, nomp: Any?)
             }
         }
         else -> {
-            if (xaGtypEvarsAnyInP(nth(2L, ef), fneff) != null) {
+            if ((xaGtypEvarsAnyInP(nth(2L, ef), fneff)) != null) {
                 return xaGtypSubstEffVarsLoop(
                     nth(2L, ef),
                     fneff,
@@ -2015,7 +2016,7 @@ fun xaGtypBindEffEvarsK(pevs: Any?, aef: Any?, fneff: Any?, emap: Any?, invp: An
         return emap
     } else {
         val ev = pevs.first
-        if (stringp(ev) && xaStrInListP(ev, fneff) != null) {
+        if (stringp(ev) && (xaStrInListP(ev, fneff)) != null) {
             val hit = xaAvlGet(ev, emap)
             val _ic = xaGtypChkEffInvariant(ev, hit, aef, invp)
             val nval = run {
@@ -2078,7 +2079,7 @@ fun xaGtypBindEffInvUnk(evs: Any?, fneff: Any?, imap: Any?): Any? {
         return imap
     } else {
         val ev = evs.first
-        if (stringp(ev) && xaStrInListP(ev, fneff) != null) {
+        if (stringp(ev) && (xaStrInListP(ev, fneff)) != null) {
             val hit = xaAvlGet(ev, imap)
             if (hit != null && pairp(hit.second) && xaGtypEffDefiniteP(hit.second) != null) {
                 error("Type error: effect argument !" + ev + " of an invariant type is bound to both " + xaGtypFmtEff(hit.second) + " and !dyn")
@@ -2146,7 +2147,7 @@ fun xaGtypPushEffOr(ms: Any?, at: Any?, invp: Any?, stk: Any?): Any? {
         ms == null -> {
             return stk
         }
-        xaGtypEffOrShapeP(ms.first, at) != null -> {
+        (xaGtypEffOrShapeP(ms.first, at)) != null -> {
             return xaGtypPushEffOr(ms.second, at, invp, Pair(listOf(ms.first, at, invp), stk))
         }
         else -> {
@@ -2176,10 +2177,10 @@ fun xaGtypEffVecElems(at: Any?): Any? {
         at.first == "vn" -> {
             return listOf(nth(2L, at))
         }
-        (at.first == "g" && xaStrIn(nth(1L, at), "vec", "tuple", "list", "pvec") != null) -> {
+        (at.first == "g" && (xaStrIn(nth(1L, at), "vec", "tuple", "list", "pvec")) != null) -> {
             return nth(2L, at)
         }
-        (at.first == "h" && xaStrIn(nth(1L, at), "vec", "list") != null) -> {
+        (at.first == "h" && (xaStrIn(nth(1L, at), "vec", "list")) != null) -> {
             return nth(2L, at)
         }
         else -> {
@@ -2201,7 +2202,7 @@ fun xaGtypBindEffMark(evs: Any?, fneff: Any?, emap: Any?, `val`: Any?): Any? {
         return emap
     } else {
         val ev = evs.first
-        if (stringp(ev) && xaStrInListP(ev, fneff) != null) {
+        if (stringp(ev) && (xaStrInListP(ev, fneff)) != null) {
             val hit = xaAvlGet(ev, emap)
             return xaGtypBindEffMark(
                 evs.second,
@@ -2245,7 +2246,7 @@ fun xaGtypPushEffGPairs(name: Any?, mode: Any?, pts: Any?, ats: Any?, invp: Any?
         val m = xaGtypInvModeAt(name, mode, idx, subst)
         val ninv = run {
             when {
-                (invp == null && xaGtypEffCovAtP(name, idx, subst) != null) -> {
+                (invp == null && (xaGtypEffCovAtP(name, idx, subst)) != null) -> {
                     "cov"
                 }
                 (invp != null || m == "strict" || m == "contra") -> {
@@ -2393,7 +2394,7 @@ fun xaGtypReconcileEffMaps(fneff: Any?, emap: Any?, imap: Any?): Any? {
                     return xaGtypReconcileEffMaps(fneff.second, xaAvlPut(ev, ihit.second, emap), imap)
                 }
             }
-            xaGtypEffSubP(chit.second, ihit.second) != null -> {
+            (xaGtypEffSubP(chit.second, ihit.second)) != null -> {
                 return xaGtypReconcileEffMaps(fneff.second, xaAvlPut(ev, ihit.second, emap), imap)
             }
             else -> {
@@ -2492,7 +2493,7 @@ fun xaGtypEffAtUnknownP(pt: Any?, at: Any?): Any? {
             return true
         }
         stringp(at) -> {
-            return ((pt.first == "g" || pt.first == "m") && xaGtypGradualCompatP(pt, at) != null)
+            return ((pt.first == "g" || pt.first == "m") && (xaGtypGradualCompatP(pt, at)) != null)
         }
         at.first == "uv" -> {
             return true
@@ -2524,7 +2525,7 @@ fun xaGtypBindEffWork(stk: Any?, fneff: Any?, subst: Any?, emap: Any?, imap: Any
         } else {
             val tg = pt.first
             when {
-                ((xaStrIn(tg, "eff", "fn", "?", "or")) == null && xaGtypEffAtUnknownP(pt, at) != null) -> {
+                ((xaStrIn(tg, "eff", "fn", "?", "or")) == null && (xaGtypEffAtUnknownP(pt, at)) != null) -> {
                     val res = xaGtypBindEffUnknownPair(listOf(pt), invp, fneff, subst, emap, imap)
                     return xaGtypBindEffWork(rem, fneff, subst, res.first, res.second)
                 }
@@ -2547,8 +2548,8 @@ fun xaGtypBindEffWork(stk: Any?, fneff: Any?, subst: Any?, emap: Any?, imap: Any
                     val pef = xaGtypFnEff(pt)
                     val atfn = (pairp(at) && at.first == "fn")
                     val aef0 = if (atfn != null) xaGtypFnEff(at) else null
-                    val aef = if (pairp(aef0) && xaGtypEvarsHasEuvP(nth(2L, aef0)) != null) null else aef0
-                    val hasp = (pef != null && xaGtypEvarsAnyInP(nth(2L, pef), fneff) != null)
+                    val aef = if (pairp(aef0) && (xaGtypEvarsHasEuvP(nth(2L, aef0))) != null) null else aef0
+                    val hasp = (pef != null && (xaGtypEvarsAnyInP(nth(2L, pef), fneff)) != null)
                     val emap1 = if (invp == null && hasp != null) xaGtypBindEffEvars(nth(2L, pef), aef, fneff, emap) else emap
                     val imap1 = if (invp != null && hasp != null) if (aef != null) xaGtypBindEffEvarsK(nth(2L, pef), aef, fneff, imap, true) else xaGtypBindEffInvUnk(nth(2L, pef), fneff, imap) else imap
                     if (atfn != null) {
@@ -2645,7 +2646,7 @@ fun xaGtypBindEffWork(stk: Any?, fneff: Any?, subst: Any?, emap: Any?, imap: Any
                     )
                 }
                 (tg == "g" &&
-                    xaGtypEffSeqTagP(nth(1L, pt)) != null &&
+                    (xaGtypEffSeqTagP(nth(1L, pt))) != null &&
                     xaListLen(nth(2L, pt)) == 1L &&
                     pairp(xaGtypEffVecElems(at))) -> {
                     return xaGtypBindEffWork(
@@ -2766,14 +2767,14 @@ fun xaGtypLamEffHoArg(targ: Any?, shad: Any?, env: Any?, state: Any?, subst: Any
         symbolp(targ) -> {
             val tn = targ.toString()
             when {
-                xaSbHasP(tn, shad) != null -> {
+                (xaSbHasP(tn, shad)) != null -> {
                     return null
                 }
                 (xaAvlGet(tn, env.first)) != null -> {
                     val vt = xaGtypDeref(xaGtypUnwrapPoly((xaAvlGet(tn, env.first)).second), subst)
                     if (pairp(vt) && vt.first == "fn" && xaGtypFnEff(vt) != null) {
                         val ve = xaGtypFnEff(vt)
-                        if (xaGtypEvarsHasEuvP(nth(2L, ve)) != null) {
+                        if ((xaGtypEvarsHasEuvP(nth(2L, ve))) != null) {
                             return null
                         } else {
                             return listOf(rem, mask or nth(1L, ve), xaFncapUnionCaps(nth(2L, ve), evs))
@@ -2782,7 +2783,7 @@ fun xaGtypLamEffHoArg(targ: Any?, shad: Any?, env: Any?, state: Any?, subst: Any
                         return null
                     }
                 }
-                xaSbHasP(tn, state[1]) != null -> {
+                (xaSbHasP(tn, state[1])) != null -> {
                     if ((xaSbGetVal(" ?fneffdecl:" + tn, state[3])) != null ||
                         (xaFncapCalleeEffParams(tn, state[3])) != null) {
                         return null
@@ -2829,15 +2830,15 @@ fun xaGtypRawtHasEvarP(stk: Any?, efdecl: Any?): Any? {
             val hs = stringDowncase(t0.first.toString())
             val `as` = t0.second
             when {
-                (hs == "fn" && xaListLen(`as`) == 3L && xaProperListP(nth(0L, `as`)) != null) -> {
+                (hs == "fn" && xaListLen(`as`) == 3L && (xaProperListP(nth(0L, `as`))) != null) -> {
                     val pe = xaParseFnTypeEff(nth(2L, `as`), null, null)
-                    if (pe != null && xaFncapAnyInListP(nth(2L, pe), efdecl) != null) {
+                    if (pe != null && (xaFncapAnyInListP(nth(2L, pe), efdecl)) != null) {
                         return true
                     } else {
                         return xaGtypRawtHasEvarP(Pair(nth(1L, `as`), xaRevPrepend(nth(0L, `as`), rem)), efdecl)
                     }
                 }
-                (hs == "fn" && xaListLen(`as`) == 2L && xaProperListP(nth(0L, `as`)) != null) -> {
+                (hs == "fn" && xaListLen(`as`) == 2L && (xaProperListP(nth(0L, `as`))) != null) -> {
                     return xaGtypRawtHasEvarP(Pair(nth(1L, `as`), xaRevPrepend(nth(0L, `as`), rem)), efdecl)
                 }
                 xaEffListTargP(t0) != null -> {
@@ -2849,7 +2850,7 @@ fun xaGtypRawtHasEvarP(stk: Any?, efdecl: Any?): Any? {
             }
         } else {
             val ev = xaEffTokenName(t0)
-            if (stringp(ev) && xaStrInListP(ev, efdecl) != null) {
+            if (stringp(ev) && (xaStrInListP(ev, efdecl)) != null) {
                 return true
             } else {
                 return xaGtypRawtHasEvarP(rem, efdecl)
@@ -2864,7 +2865,7 @@ fun xaGtypRawpsCoverEfdeclP(efdecl: Any?, rawps: Any?): Any? {
         efdecl == null -> {
             return true
         }
-        xaGtypRawtHasEvarP(rawps, listOf(efdecl.first)) != null -> {
+        (xaGtypRawtHasEvarP(rawps, listOf(efdecl.first))) != null -> {
             return xaGtypRawpsCoverEfdeclP(efdecl.second, rawps)
         }
         else -> {
@@ -2902,7 +2903,7 @@ fun xaGtypLamEffTyFold(stk: Any?, efdecl: Any?, subst: Any?, mask: Any?, evs: An
         val rawp = pr.first
         val vt = xaGtypDeref(xaGtypUnwrapPoly(pr.second), subst)
         when {
-            !(xaGtypRawtHasEvarP(listOf(rawp), efdecl) != null) -> {
+            !((xaGtypRawtHasEvarP(listOf(rawp), efdecl)) != null) -> {
                 return xaGtypLamEffTyFold(rem, efdecl, subst, mask, evs)
             }
             (pairp(vt) && vt.first == "u") -> {
@@ -2929,15 +2930,15 @@ fun xaGtypLamEffTyFold(stk: Any?, efdecl: Any?, subst: Any?, mask: Any?, evs: An
                 val hs = if (hs0.length > 1L && hs0[0] == 33L) sub(hs0, 1L, hs0.length) else hs0
                 val `as` = rawp.second
                 when {
-                    (hs == "fn" && xaListLen(`as`) == 3L && xaProperListP(nth(0L, `as`)) != null) -> {
+                    (hs == "fn" && xaListLen(`as`) == 3L && (xaProperListP(nth(0L, `as`))) != null) -> {
                         if (!(pairp(vt) && vt.first == "fn")) {
                             return null
                         } else {
                             val pe = xaParseFnTypeEff(nth(2L, `as`), null, null)
-                            val hasOut = (pe != null && xaFncapAnyInListP(nth(2L, pe), efdecl) != null)
+                            val hasOut = (pe != null && (xaFncapAnyInListP(nth(2L, pe), efdecl)) != null)
                             val hasIn = xaGtypRawtHasEvarP(Pair(nth(1L, `as`), nth(0L, `as`)), efdecl)
                             val ve = xaGtypFnEff(vt)
-                            if (hasOut != null && (ve == null || xaGtypEvarsHasEuvP(nth(2L, ve)) != null)) {
+                            if (hasOut != null && (ve == null || (xaGtypEvarsHasEuvP(nth(2L, ve))) != null)) {
                                 return null
                             } else {
                                 val m1 = if (hasOut != null) mask or nth(1L, ve) else mask
@@ -2960,7 +2961,7 @@ fun xaGtypLamEffTyFold(stk: Any?, efdecl: Any?, subst: Any?, mask: Any?, evs: An
                             }
                         }
                     }
-                    (hs == "fn" && xaListLen(`as`) == 2L && xaProperListP(nth(0L, `as`)) != null) -> {
+                    (hs == "fn" && xaListLen(`as`) == 2L && (xaProperListP(nth(0L, `as`))) != null) -> {
                         if (pairp(vt) && vt.first == "fn" && xaListLen(nth(0L, `as`)) == xaListLen(nth(1L, vt))) {
                             return xaGtypLamEffTyFold(
                                 Pair(Pair(nth(1L, `as`), nth(2L, vt)), xaGtypPushTypePairs(nth(0L, `as`), nth(1L, vt), rem)),
@@ -3065,7 +3066,7 @@ fun xaGtypLamEffPolyWork(stk: Any?, efdecl: Any?, shad: Any?, env: Any?, state: 
         val rawp = pr.first
         val arg = pr.second
         when {
-            !(xaGtypRawtHasEvarP(listOf(rawp), efdecl) != null) -> {
+            !((xaGtypRawtHasEvarP(listOf(rawp), efdecl)) != null) -> {
                 return xaGtypLamEffPolyWork(
                     srem,
                     efdecl,
@@ -3122,8 +3123,8 @@ fun xaGtypLamEffPolyWork(stk: Any?, efdecl: Any?, shad: Any?, env: Any?, state: 
                 val `as` = rawp.second
                 val lhit = if (symbolp(arg) && arg != null && (xaSbHasP(arg.toString(), shad)) == null) xaAvlGet(arg.toString(), env.first) else null
                 when {
-                    (hs == "fn" && xaListLen(`as`) == 3L && xaProperListP(nth(0L, `as`)) != null) -> {
-                        if (xaGtypRawtHasEvarP(Pair(nth(1L, `as`), nth(0L, `as`)), efdecl) != null) {
+                    (hs == "fn" && xaListLen(`as`) == 3L && (xaProperListP(nth(0L, `as`))) != null) -> {
+                        if ((xaGtypRawtHasEvarP(Pair(nth(1L, `as`), nth(0L, `as`)), efdecl)) != null) {
                             if (lhit == null) {
                                 return null
                             } else {
@@ -3188,10 +3189,10 @@ fun xaGtypLamEffPolyWork(stk: Any?, efdecl: Any?, shad: Any?, env: Any?, state: 
                                 val ahn = arg.first.toString()
                                 val abn = xaBiName(ahn)
                                 when {
-                                    (xaSbHasP(ahn, shad) != null ||
-                                        xaSbHasP(ahn, state[1]) != null ||
+                                    ((xaSbHasP(ahn, shad)) != null ||
+                                        (xaSbHasP(ahn, state[1])) != null ||
                                         (xaAvlGet(ahn, env.first)) != null ||
-                                        xaExternCP(ahn, state[3]) != null) -> {
+                                        (xaExternCP(ahn, state[3])) != null) -> {
                                         return null
                                     }
                                     abn == "list" -> {
@@ -3492,14 +3493,14 @@ fun xaGtypLamEffLoop(stk: Any?, env: Any?, state: Any?, subst: Any?, mask: Any?,
                             evs
                         )
                     }
-                    xaSbHasP(hn, shad) != null -> {
+                    (xaSbHasP(hn, shad)) != null -> {
                         return null
                     }
                     (xaAvlGet(hn, env.first)) != null -> {
                         val vt = xaGtypDeref(xaGtypUnwrapPoly((xaAvlGet(hn, env.first)).second), subst)
                         if (pairp(vt) && vt.first == "fn" && xaGtypFnEff(vt) != null) {
                             val ve = xaGtypFnEff(vt)
-                            if (xaGtypEvarsHasEuvP(nth(2L, ve)) != null) {
+                            if ((xaGtypEvarsHasEuvP(nth(2L, ve))) != null) {
                                 return null
                             } else {
                                 return xaGtypLamEffLoop(
@@ -3515,7 +3516,7 @@ fun xaGtypLamEffLoop(stk: Any?, env: Any?, state: Any?, subst: Any?, mask: Any?,
                             return null
                         }
                     }
-                    xaSbHasP(hn, state[1]) != null -> {
+                    (xaSbHasP(hn, state[1])) != null -> {
                         val st0 = state[3]
                         val fe = xaGtypFnCapEff(hn, st0)
                         val efdecl = xaSbGetVal(" ?fneffdecl:" + hn, st0)
@@ -3531,7 +3532,7 @@ fun xaGtypLamEffLoop(stk: Any?, env: Any?, state: Any?, subst: Any?, mask: Any?,
                                 val rawps = if (ghit == null) null else ghit.first
                                 if (ghit == null ||
                                     !(xaListLen(args) == xaListLen(rawps)) ||
-                                    !(xaGtypRawpsCoverEfdeclP(efdecl, rawps) != null)) {
+                                    !((xaGtypRawpsCoverEfdeclP(efdecl, rawps)) != null)) {
                                     return null
                                 } else {
                                     val pr = xaGtypLamEffPolyArgs(
@@ -3555,7 +3556,7 @@ fun xaGtypLamEffLoop(stk: Any?, env: Any?, state: Any?, subst: Any?, mask: Any?,
                             }
                         }
                     }
-                    xaExternCP(hn, state[3]) != null -> {
+                    (xaExternCP(hn, state[3])) != null -> {
                         return xaGtypLamEffLoop(
                             xaPushExprsWith(shad, rem, args),
                             env,
@@ -3854,7 +3855,7 @@ fun xaGtypBindMvletAny(vars: Any?, prod: Any?, env: Any?, state: Any?, dyn: Any?
             val _nt = if (prod == "__err__") true else xaNtGchkRefined(null, declt, state, dyn)
             val _c = run {
                 if (!(prod == "__err__") &&
-                    (xaGtypEffCastBadP(declt, dyn.first) != null ||
+                    ((xaGtypEffCastBadP(declt, dyn.first)) != null ||
                         (state[10] != null && declt != null && xaGtypEaP(declt) == null))) {
                     error("Type error in " + state[0] + ": bind/mv-let binder " + nm + " expected " + xaGtypFmtEval(declt, dyn.first, null) + ", got any")
                 } else {
@@ -3968,7 +3969,7 @@ fun xaGtypFnRefType(nm: Any?, state: Any?, dyn: Any?): Any? {
                 }
                 else -> {
                     val rbase = if (fhit == null) null else xaGtypNormBase(fhit.second)
-                    val iret = if (xaTypStypesGenericP(rbase, st0) != null) null else rbase
+                    val iret = if ((xaTypStypesGenericP(rbase, st0)) != null) null else rbase
                     return Pair(xaGtypMkFn(iptypes, iret, feff1), Pair(subst1, gid1))
                 }
             }
@@ -3985,7 +3986,7 @@ fun xaGtypFnRefType(nm: Any?, state: Any?, dyn: Any?): Any? {
                 }
                 else -> {
                     val rbase = xaGtypNormBase(fhit.second)
-                    val iret = if (xaTypStypesGenericP(rbase, st0) != null) null else rbase
+                    val iret = if ((xaTypStypesGenericP(rbase, st0)) != null) null else rbase
                     return Pair(xaGtypMkFn(ptypes, iret, feff), dyn)
                 }
             }
@@ -4043,7 +4044,7 @@ fun xaGtypChkCallEffAllowed(callee: Any?, feff: Any?, state: Any?): Any? {
             } else {
                 val efdecl = xaSbGetVal(" ?fneffdecl:" + curfn, st0)
                 val allowed = listOf("eff", dmask, efdecl)
-                if (xaGtypEffSubP(feff, allowed) != null) {
+                if ((xaGtypEffSubP(feff, allowed)) != null) {
                     return true
                 } else {
                     error("Capability error in " + curfn + ": calling " + callee + " requires effect " + xaGtypFmtEff(feff) + " not declared on " + curfn)
@@ -4074,7 +4075,7 @@ fun xaGtypCallFnType(callee: Any?, ftype: Any?, arg_vals: Any?, args_orig: Any?,
     val ft = xaGtypDeref(ftype, dyn.first)
     when {
         (ft == null || ft == "fn" || ft == "__err__") -> {
-            if (state[10] != null && !(ft == "__err__") && xaGtypAnyTypedPidP(arg_vals, dyn.first) != null) {
+            if (state[10] != null && !(ft == "__err__") && (xaGtypAnyTypedPidP(arg_vals, dyn.first)) != null) {
                 error("Type error in " + state[0] + ": cannot pass typed (pid ...) argument to untyped callable " + callee + " under --strict-types")
             } else {
                 val _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn)
@@ -4310,8 +4311,8 @@ fun xaGtypRefineLambdaArgs(hn: Any?, args_orig: Any?, arg_vals: Any?, exps: Any?
                         } else {
                             val dyn1b = run {
                                 if (state[10] != null &&
-                                    xaGtypTypeHasBarePidP(fret, dyn1.first) != null &&
-                                    xaGtypTypeHasTypedPidP(declret, dyn1.first) != null) {
+                                    (xaGtypTypeHasBarePidP(fret, dyn1.first)) != null &&
+                                    (xaGtypTypeHasTypedPidP(declret, dyn1.first)) != null) {
                                     val rb = xaGtypStrictPidRebindLoop(listOf(Pair(declret, nth(2L, et))), dyn1, 0L, null)
                                     if (rb.first != null) {
                                         rb.second
@@ -4336,11 +4337,11 @@ fun xaGtypRefineLambdaArgs(hn: Any?, args_orig: Any?, arg_vals: Any?, exps: Any?
                         }
                     }
                     (fret != null && !(pairp(fret) && fret.first == "uv")) -> {
-                        if (state[10] != null && xaGtypTypeHasBarePidP(fret, dyn0.first) != null) {
+                        if (state[10] != null && (xaGtypTypeHasBarePidP(fret, dyn0.first)) != null) {
                             val er = xaGtypEval(xaMacMkProgn(lbody), nenv, null, state, dyn0)
                             val tr = er.first
                             val dyn1 = er.second
-                            if (tr != null && !(tr == "__err__") && xaGtypTypeHasTypedPidP(tr, dyn1.first) != null) {
+                            if (tr != null && !(tr == "__err__") && (xaGtypTypeHasTypedPidP(tr, dyn1.first)) != null) {
                                 val rb = xaGtypStrictPidRebindLoop(listOf(Pair(tr, nth(2L, et))), dyn1, 0L, null)
                                 when {
                                     rb.first != null -> {
@@ -4349,7 +4350,7 @@ fun xaGtypRefineLambdaArgs(hn: Any?, args_orig: Any?, arg_vals: Any?, exps: Any?
                                         val dyn3 = xaGtypChkLoop(xaGtypChkPushSeq(lbody, nenv, nfret, null), state, dyn2)
                                         return xaGtypRefineLambdaArgs(hn, args_orig.second, arg_vals.second, exps.second, env, state, dyn3)
                                     }
-                                    xaGtypStrictPidBareErasureLoop(listOf(Pair(tr, fret)), dyn1, 0L) != null -> {
+                                    (xaGtypStrictPidBareErasureLoop(listOf(Pair(tr, fret)), dyn1, 0L)) != null -> {
                                         error("Type error in " + state[0] + ": argument to " + hn + " expected return " + xaGtypFmtEval(fret, dyn1.first, null) + ", got " + xaGtypFmtEval(tr, dyn1.first, null))
                                     }
                                     else -> {
@@ -4397,7 +4398,7 @@ fun xaGtypRefineLambdaArgs(hn: Any?, args_orig: Any?, arg_vals: Any?, exps: Any?
                 et.first == "fn" &&
                 pairp(ao) &&
                 xaGtypTailLambdaP(listOf(ao)) != null &&
-                xaGtypFnHasConcreteP(et, dyn.first) != null) -> {
+                (xaGtypFnHasConcreteP(et, dyn.first)) != null) -> {
                 val dyn1 = xaGtypChkLoop(listOf(listOf(ao, env, xaGtypResolveEval(et, dyn.first, null))), state, dyn)
                 return xaGtypRefineLambdaArgs(hn, args_orig.second, arg_vals.second, exps.second, env, state, dyn1)
             }
@@ -4443,7 +4444,7 @@ fun xaGtypApplyVecElem(args_orig: Any?, arg_vals: Any?, env: Any?, state: Any?, 
     if (pairp(args_orig) &&
         symbolp(args_orig.first) &&
         xaBiName(args_orig.first.toString()) == "vec" &&
-        xaGtypBuiltinHeadP(args_orig.first.toString(), env, state) != null) {
+        (xaGtypBuiltinHeadP(args_orig.first.toString(), env, state)) != null) {
         val lt = xaGtypDeref(nth(1L, arg_vals), subst)
         if (pairp(lt) && lt.first == "g" && nth(1L, lt) == "list" && xaListLen(nth(2L, lt)) == 1L) {
             return listOf(xaGtypResolveEval((nth(2L, lt)).first, subst, null))
@@ -4462,9 +4463,9 @@ fun xaGtypApplyVecElem(args_orig: Any?, arg_vals: Any?, env: Any?, state: Any?, 
 fun xaGtypGetClaimVal(vt: Any?, subst: Any?): Any? {
     val r = xaGtypResolveEval(vt, subst, null)
     if (r != null &&
-        (xaGtypEffClaimP(listOf(r), subst, 0L) != null ||
-            xaGtypEffClaimNegP(r, subst) != null ||
-            (xaGtypSubstStrictP(subst) != null && xaGtypTypeHasTypedPidP(r, subst) != null))) {
+        ((xaGtypEffClaimP(listOf(r), subst, 0L)) != null ||
+            (xaGtypEffClaimNegP(r, subst)) != null ||
+            (xaGtypSubstStrictP(subst) != null && (xaGtypTypeHasTypedPidP(r, subst)) != null))) {
         return r
     } else {
         return null
@@ -4493,7 +4494,7 @@ fun xaGtypChkPureHoIdxs(hn: Any?, pidxs: Any?, arg_vals: Any?, state: Any?, dyn:
         return true
     } else {
         val at = xaGtypDeref(xaNthSafe(pidxs.first, arg_vals), dyn.first)
-        if (pairp(at) && at.first == "fn" && xaGtypEffClaimP(nth(1L, at), dyn.first, 0L) != null) {
+        if (pairp(at) && at.first == "fn" && (xaGtypEffClaimP(nth(1L, at), dyn.first, 0L)) != null) {
             error("Capability error in " + hn + ": dynamic closure call requires !dyn when module has escaping effectful closures (argument " + (pidxs.first + 1L).toString() + " passed in " + state[0] + " has type " + xaGtypFmtEval(at, dyn.first, null) + ", whose parameter types make effect claims the dynamic call cannot check)")
         } else {
             return xaGtypChkPureHoIdxs(hn, pidxs.second, arg_vals, state, dyn)
@@ -4562,7 +4563,7 @@ fun xaGtypChkApplyRestClaims(hn: Any?, lt: Any?, lo: Any?, ps: Any?, env: Any?, 
         (pairp(lo) &&
             symbolp(lo.first) &&
             xaBiName(lo.first.toString()) == "list" &&
-            xaGtypBuiltinHeadP(lo.first.toString(), env, state) != null &&
+            (xaGtypBuiltinHeadP(lo.first.toString(), env, state)) != null &&
             xaProperListP(lo) != null) -> {
             return xaGtypChkApplyLitClaims(hn, lo.second, ps, env, state, dyn)
         }
@@ -4662,10 +4663,10 @@ fun xaGtypChkApplySameClaims(hn: Any?, ets: Any?, ps: Any?, state: Any?, dyn: An
 fun xaGtypChkApplyEachClaim(hn: Any?, ets: Any?, tk: Any?, state: Any?, dyn: Any?): Any? {
     val _bs = xaGtypChkApplySinks(hn, ets, tk, state, dyn)
     val sp = state[10]
-    if (xaGtypEffClaimP(listOf(tk), dyn.first, 0L) != null ||
-        xaGtypTypeHasNtP(tk, state[3], dyn.first) != null ||
+    if ((xaGtypEffClaimP(listOf(tk), dyn.first, 0L)) != null ||
+        (xaGtypTypeHasNtP(tk, state[3], dyn.first)) != null ||
         (sp != null &&
-            (xaGtypTypeHasTypedPidP(tk, dyn.first) != null || xaGtypTypeHasFnP(tk, dyn.first) != null))) {
+            ((xaGtypTypeHasTypedPidP(tk, dyn.first)) != null || (xaGtypTypeHasFnP(tk, dyn.first)) != null))) {
         return xaGtypChkApplyHardLoop(hn, ets, tk, state, dyn)
     } else {
         val neg = xaGtypApplyNegEts(ets, dyn.first, true, null)
@@ -4684,7 +4685,7 @@ fun xaGtypApplyNegEts(ets: Any?, subst: Any?, want: Any?, acc: Any?): Any? {
             ets.second,
             subst,
             want,
-            if (!(xaGtypEffClaimNegP(ets.first, subst) != null) == !(want != null)) Pair(ets.first, acc) else acc
+            if (!((xaGtypEffClaimNegP(ets.first, subst)) != null) == !(want != null)) Pair(ets.first, acc) else acc
         )
     }
 }
@@ -4708,9 +4709,9 @@ fun xaGtypChkApplyHardLoop(hn: Any?, ets: Any?, tk: Any?, state: Any?, dyn: Any?
         val ta = ets.first
         if (ta == null &&
             state[10] != null &&
-            (xaGtypTypeHasTypedPidP(tk, dyn.first) != null ||
-                xaGtypTypeHasFnP(tk, dyn.first) != null ||
-                xaGtypTypeHasNtP(tk, state[3], dyn.first) != null)) {
+            ((xaGtypTypeHasTypedPidP(tk, dyn.first)) != null ||
+                (xaGtypTypeHasFnP(tk, dyn.first)) != null ||
+                (xaGtypTypeHasNtP(tk, state[3], dyn.first)) != null)) {
             error("Type error in " + state[0] + ": argument to " + hn + " expected " + xaGtypFmtEval(tk, dyn.first, null) + ", got any")
         } else {
             return xaGtypChkApplyHardLoop(

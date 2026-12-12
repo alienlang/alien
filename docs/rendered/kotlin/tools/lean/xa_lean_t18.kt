@@ -804,7 +804,7 @@ private fun xalT18IntTerm(e: Any?, binder: Any?, bvar: String, bkind: String): S
                         return "(0 - " + a + ")"
                     }
                 }
-                (member(hd, listOf("+", "-", "*")) != null && n == 2L) -> {
+                ((member(hd, listOf("+", "-", "*"))) != null && n == 2L) -> {
                     val a = xalT18IntTerm(nth(0L, args), binder, bvar, bkind)
                     val b = xalT18IntTerm(nth(1L, args), binder, bvar, bkind)
                     if (a == null || b == null) {
@@ -813,7 +813,7 @@ private fun xalT18IntTerm(e: Any?, binder: Any?, bvar: String, bkind: String): S
                         return "(" + a + " " + hd.toString() + " " + b + ")"
                     }
                 }
-                (member(hd, listOf("/", "mod")) != null &&
+                ((member(hd, listOf("/", "mod"))) != null &&
                     n == 2L &&
                     numberp(nth(1L, args)) &&
                     !(f64p(nth(1L, args))) &&
@@ -861,7 +861,7 @@ fun xalT18PredBool(p: Any?, binder: Any?, bvar: String, bkind: String): String? 
                         return "(!" + r + ")"
                     }
                 }
-                (member(hd, listOf("<", "<=", ">", ">=", "=")) != null && n == 2L) -> {
+                ((member(hd, listOf("<", "<=", ">", ">=", "="))) != null && n == 2L) -> {
                     val a = xalT18IntTerm(nth(0L, args), binder, bvar, bkind)
                     val b = xalT18IntTerm(nth(1L, args), binder, bvar, bkind)
                     val op = run {
@@ -1037,7 +1037,7 @@ fun xalT18HasRefAnywhereP(ty: Any?, amap: Any?, tmap: Any?, depth: Long): Boolea
         ty.first == "quote" -> {
             return null
         }
-        xalT12RefineFormP(ty, tmap) != null -> {
+        (xalT12RefineFormP(ty, tmap)) != null -> {
             return true
         }
         else -> {
@@ -1206,7 +1206,7 @@ private fun xalT18RwCtrElem(ty: Any?, ck: Any?, kty: Any?, elem: Any?, subject: 
         !(xalT18HasRefAnywhereP(elem, amap, tmap, 16L)) -> {
             return listOf("none")
         }
-        xalT12RefineFormP(elem, tmap) != null -> {
+        (xalT12RefineFormP(elem, tmap)) != null -> {
             return listOf(
                 null,
                 "Type error: inline refinement inside container " + formatSexp(ty) + " is not allowed; declare a (type ...) alias"
@@ -1306,7 +1306,7 @@ fun xalT18CtrKind(ty: Any?): Any? {
 
 // True when `k` is one of the Wave-T18 AVal-backed container or record kinds.
 fun xalT18AvalKindP(k: Any?): Boolean {
-    return (pairp(k) && member(k.first, listOf("rlist", "rvec", "rpvec", "rmap", "rec")) != null)
+    return (pairp(k) && (member(k.first, listOf("rlist", "rvec", "rpvec", "rmap", "rec"))) != null)
 }
 
 // Boundary compatibility for Wave-T18 kinds: same container tag and scalar element/key kind (Lean proves pred entailment).
@@ -1314,9 +1314,9 @@ fun xalT18KindFlowOkP(actual: Any?, expected: Any?): Boolean {
     return (pairp(actual) &&
         pairp(expected) &&
         actual.first == expected.first &&
-        run {
+        (run {
             when {
-                member(actual.first, listOf("rlist", "rvec", "rpvec")) != null -> {
+                (member(actual.first, listOf("rlist", "rvec", "rpvec"))) != null -> {
                     cadr(actual) == cadr(expected)
                 }
                 actual.first == "rmap" -> {
@@ -1329,7 +1329,7 @@ fun xalT18KindFlowOkP(actual: Any?, expected: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Maps an internal `(__xal_t18_ctr ...)` type to its shallow AVal runtime guard predicate name.
@@ -1726,7 +1726,7 @@ fun xalT18PureAddTypedParams(params: Any?, ptypes: Any?, acc: Any?): Any? {
         val p = params.first
         val pt = if (pairp(ptypes)) ptypes.first else null
         val s = if (symbolp(pt) && pt != null) stringDowncase(pt.toString()) else ""
-        val v = if (member(s, listOf("str", "string", "sym", "symbol", "i64", "fixnum", "int", "integer")) != null) 1L else true
+        val v = if ((member(s, listOf("str", "string", "sym", "symbol", "i64", "fixnum", "int", "integer"))) != null) 1L else true
         return xalT18PureAddTypedParams(
             params.second,
             if (pairp(ptypes)) ptypes.second else null,
@@ -1741,10 +1741,10 @@ fun xalT18HasRefinedTypesP(defuns: Any?, rmap: Any?): Boolean {
         defuns == null -> {
             return null
         }
-        run {
+        (run {
             val d = defuns.first
             (xalT18TyRefinedP(d[4], rmap) || xalT18AnyRefinedP(d[3], rmap))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -1851,7 +1851,7 @@ private fun xalT18ExactKindOkP(actual: Any?, expected: Any?): Boolean {
     return (!(xalUtdP(actual) != null) &&
         !(actual == "tbool") &&
         (actual == expected ||
-            xalT12SymsetFlowOkP(actual, expected) != null ||
+            (xalT12SymsetFlowOkP(actual, expected)) != null ||
             xalT18KindFlowOkP(actual, expected)))
 }
 
@@ -2119,11 +2119,11 @@ private fun xalT18RvecOp(hd: Any?, args: Any?, len: Any?, r0: Any?, vt: Any?, ts
             return Pair("int", "(aUnboxInt (aVecLen " + r0.second + "))")
         }
         ((hd == "vec-ref" || hd == "at") && len == 2L) -> {
-            if (!(xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt) != null)) {
+            if (!((xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)) != null)) {
                 return null
             } else {
                 val ri = xalT18Sub(nth(1L, args), vt, tsigs, tenv, "int", inC)
-                if (ri == null || !(xalnTagP(ri, "int") != null)) {
+                if (ri == null || !((xalnTagP(ri, "int")) != null)) {
                     return null
                 } else {
                     return xalT18Unbox(ek, "(aVecRef " + r0.second + " (AVal.int " + ri.second + "))")
@@ -2134,7 +2134,7 @@ private fun xalT18RvecOp(hd: Any?, args: Any?, len: Any?, r0: Any?, vt: Any?, ts
             val ri = xalT18Sub(nth(1L, args), vt, tsigs, tenv, "int", inC)
             val rd = xalT18Sub(nth(2L, args), vt, tsigs, tenv, ek, inC)
             if (ri == null ||
-                !(xalnTagP(ri, "int") != null) ||
+                !((xalnTagP(ri, "int")) != null) ||
                 rd == null ||
                 !(xalT18ExactKindOkP(rd.first, ek))) {
                 return null
@@ -2148,13 +2148,13 @@ private fun xalT18RvecOp(hd: Any?, args: Any?, len: Any?, r0: Any?, vt: Any?, ts
             }
         }
         ((hd == "vec-set" || hd == "put") && len == 3L) -> {
-            if (!(xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt) != null)) {
+            if (!((xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)) != null)) {
                 return null
             } else {
                 val ri = xalT18Sub(nth(1L, args), vt, tsigs, tenv, "int", inC)
                 val rv = xalT18Sub(nth(2L, args), vt, tsigs, tenv, ek, inC)
                 if (ri == null ||
-                    !(xalnTagP(ri, "int") != null) ||
+                    !((xalnTagP(ri, "int")) != null) ||
                     rv == null ||
                     !(xalT18ExactKindOkP(rv.first, ek))) {
                     return null
@@ -2279,11 +2279,11 @@ fun xalT18ExprDispatch(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: Any?, t
             val r1 = xalT18Sub(nth(1L, args), vt, tsigs, tenv, null, inC)
             if (r1 == null ||
                 !(pairp(r1.first) && r1.first.first == "rlist") ||
-                !(xalVecIdxSafeP(nth(1L, args), nth(0L, args), vt) != null)) {
+                !((xalVecIdxSafeP(nth(1L, args), nth(0L, args), vt)) != null)) {
                 return null
             } else {
                 val ri = xalT18Sub(nth(0L, args), vt, tsigs, tenv, "int", inC)
-                if (ri == null || !(xalnTagP(ri, "int") != null)) {
+                if (ri == null || !((xalnTagP(ri, "int")) != null)) {
                     return null
                 } else {
                     return xalT18Unbox(cadr(r1.first), "(aNth (AVal.int " + ri.second + ") " + r1.second + ")")
@@ -2334,7 +2334,7 @@ fun xalT18ExprDispatch(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: Any?, t
             }
         }
         (len >= 1L &&
-            member(
+            (member(
                 hd,
                 listOf(
                     "null", "len", "length", "car", "cdr", "reverse", "list-head-or", "append",
@@ -2342,7 +2342,7 @@ fun xalT18ExprDispatch(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: Any?, t
                     "get-or", "map-get-or", "has", "map-has", "put", "map-put", "del",
                     "map-del", "map-len"
                 )
-            ) != null) -> {
+            )) != null) -> {
             val r0 = xalT18Sub(nth(0L, args), vt, tsigs, tenv, null, inC)
             when {
                 (r0 == null || !pairp(r0.first)) -> {

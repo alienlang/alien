@@ -2738,7 +2738,7 @@ pub fn xan_parse_defun(f: Val, tmap: Val, norm_amap: Val) -> Val {
                                     } else {
                                         vec![sym("pure"), None, ""]
                                     };
-                                    if (!(al_at(cinfo, 1)).is_none()) {
+                                    if (!((al_at(cinfo, 1)).is_none())) {
                                         cons(None, al_at(cinfo, 1))
                                     } else {
                                         xan_let_ok(
@@ -2981,7 +2981,7 @@ pub fn xan_collect_decls(forms: Val, tmap: Val, norm_amap: Val, smap: Val, sname
                                 concat("Name collision: function '", nm.to_string(), "' collides with existing function or struct/data op")
                             )
                         } else if (al_eq(cap_mode, sym("effect")) &&
-                            ((!(al_at(d, 6)).is_none()) || (!(al_at(d, 7)).is_none()) || (!(al_at(d, 8)).is_none()))) {
+                            ((!((al_at(d, 6)).is_none())) || (!((al_at(d, 7)).is_none())) || (!((al_at(d, 8)).is_none())))) {
                             cons(
                                 None,
                                 concat("Verification error in ", nm.to_string(), ": effectful function cannot have requires/ensures/decreases contracts")
@@ -3354,7 +3354,7 @@ pub fn xan_all_variants_cov_p(vlist: Val, cov_map: Val) -> Val {
 pub fn xan_items_has_adt_p(items: Val, vmap: Val) -> Val {
     if items.is_none() {
         None
-    } else if (!(xan_pat_adt_type(al_at(head(items), 0), vmap)).is_none()) {
+    } else if (!((xan_pat_adt_type(al_at(head(items), 0), vmap)).is_none())) {
         true
     } else {
         xan_items_has_adt_p(tail(items), vmap)

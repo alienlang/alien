@@ -31,7 +31,7 @@ pub fn xa_tr_env_ty(nm: Val, env: Val) -> Val {
 /// Tests whether a name is bound by an enclosing parameter, `let` or `lambda` binder, which shadows
 /// both trait methods and constrained generics in head position.
 pub fn xa_tr_env_has_p(nm: Val, env: Val) -> Val {
-    (!(xa_avl_get(nm, env)).is_none())
+    (!((xa_avl_get(nm, env)).is_none()))
 }
 
 /// Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
@@ -110,7 +110,7 @@ pub fn xa_tr_vecref_var(e: Val) -> Val {
         al_truthy(&(xa_tr_vecref_head_p(string_downcase(head(e).to_string())))) &&
         pairp(tail(e)) &&
         symbolp(nth(1, e)) &&
-        (!(nth(1, e)).is_none()) &&
+        (!((nth(1, e)).is_none())) &&
         pairp(tail(tail(e))) &&
         numberp(nth(2, e)) &&
         (f64p(nth(2, e))).is_none()) {
@@ -1923,7 +1923,7 @@ pub fn xa_tr_collect_sigs(forms: Val, ctx: Val) -> Val {
         } else if (al_truthy(&(xa_str_in(hn, "defmacro", "extern-c"))) &&
             pairp(tail(f)) &&
             symbolp(nth(1, f)) &&
-            (!(nth(1, f)).is_none())) {
+            (!((nth(1, f)).is_none()))) {
             xa_tr_collect_sigs(tail(forms), xa_avl_put(concat("x:", string_downcase((nth(1, f)).to_string())), true, ctx))
         } else {
             xa_tr_collect_sigs(tail(forms), ctx)
@@ -1940,7 +1940,7 @@ pub fn xa_tr_macro_names(forms: Val, acc: Val) -> Val {
         pairp(tail(head(forms))) &&
         (string_downcase(head(head(forms)).to_string()) == "defmacro") &&
         symbolp(nth(1, head(forms))) &&
-        (!(nth(1, head(forms))).is_none())) {
+        (!((nth(1, head(forms))).is_none()))) {
         xa_tr_macro_names(tail(forms), xa_avl_put(string_downcase((nth(1, head(forms))).to_string()), true, acc))
     } else {
         xa_tr_macro_names(tail(forms), acc)
@@ -2777,7 +2777,7 @@ pub fn xa_prep_first_private_def(forms: Val, priv_: Val) -> Val {
         };
         if ((!nm.is_none()) &&
             al_truthy(&(xa_prep_def_head_p(string_downcase(head(f).to_string())))) &&
-            (!(xa_sb_has_p(string_downcase(nm.to_string()), priv_)).is_none())) {
+            (!((xa_sb_has_p(string_downcase(nm.to_string()), priv_)).is_none()))) {
             nm.to_string()
         } else {
             xa_prep_first_private_def(tail(forms), priv_)
@@ -2807,7 +2807,7 @@ pub fn xa_prep_user_std_defs(forms: Val, acc: Val) -> Val {
         if (pairp(f) && symbolp(head(f))) {
             if (al_truthy(&(xa_prep_def_head_p(string_downcase(head(f).to_string())))) &&
                 pairp(tail(f)) &&
-                (!(xa_def_hdr_name(nth(1, f))).is_none()) &&
+                (!((xa_def_hdr_name(nth(1, f))).is_none())) &&
                 al_truthy(&(xa_prep_std_name_p((xa_def_hdr_name(nth(1, f))).to_string())))) {
                 xa_prep_user_std_defs(tail(forms), xa_avl_put(string_downcase((xa_def_hdr_name(nth(1, f))).to_string()), true, acc))
             } else {

@@ -1652,17 +1652,17 @@
         (error "xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail")))))
 
 ;;; ============================================================================
-;;; 8e. General-purpose x86-64 Hybrid Scalar + SSE2/SSSE3 counted-loop vectorizer
+;;; 8e. General-purpose x86-64 Hybrid Scalar + 256-bit AVX2 counted-loop vectorizer
 ;;; ============================================================================
 
-;; Emit a first-class 128-bit SSE2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s)`.
-(def xa-be-x64-avx-s2-bin (op d s)
+;; Emit a first-class 256-bit AVX2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s1, s2)`.
+(def xa-be-x64-avx-v256-bin (op d s1 s2)
   (case op
-    (xor (list 168 d s))
-    (add (list 192 d s))
-    (sub (list 193 d s))
-    (or (list 83 d s))
-    (else (list 195 d s))))
+    (xor (list 113 d s1 s2))
+    (add (list 172 d s1 s2))
+    (sub (list 249 d s1 s2))
+    (or (list 174 d s1 s2))
+    (else (list 250 d s1 s2))))
 
 ;; Emit a first-class 64-bit scalar GPR binop (`xor`/`add`/`sub`/`or`/`and`/`mul`) on `(d, s)`.
 (def xa-be-x64-avx-sc-bin (op d s)
@@ -1674,13 +1674,13 @@
     (and (list 26 d s))
     (else (list 37 d s))))
 
-;; Broadcast 64-bit GPR `r` into both 64-bit lanes of `xmm_x` (`movq x, r; punpcklqdq x, x`).
-(def xa-be-x64-avx-s2-bcast (x r acc)
-  (cons (list 85 x x) (cons (list 79 x r) acc)))
+;; Broadcast 64-bit GPR `r` into all four 64-bit lanes of `ymm_y` (`vmovq xmm_y, r; vpbroadcastq ymm_y, xmm_y`).
+(def xa-be-x64-avx-v256-bcast (y r acc)
+  (cons (list 256 y y) (cons (list 259 y r) acc)))
 
-;; Broadcast 64-bit immediate `k` into both 64-bit lanes of `xmm_x` via scratch GPR `tmp`.
-(def xa-be-x64-avx-s2-bcast-imm (x k tmp acc)
-  (xa-be-x64-avx-s2-bcast x tmp (cons (list 4 tmp k) acc)))
+;; Broadcast 64-bit immediate `k` into all four 64-bit lanes of `ymm_y` via scratch GPR `tmp`.
+(def xa-be-x64-avx-v256-bcast-imm (y k tmp acc)
+  (xa-be-x64-avx-v256-bcast y tmp (cons (list 4 tmp k) acc)))
 
 ;; Insert integer `x` into ascending list `xs` (length <= 12).
 (def- xa-be-x64-avx-ins-int ((x i64) xs rev-pfx)
@@ -1730,9 +1730,13 @@
           h
           nil)))))
 
-;; Compute 2^e as a 64-bit integer for `0 <= e <= 31` (exact shift multiplier for SSE2 `pmuludq`).
-(def xa-be-x64-avx-pow2 ((e i64))
-  (if (fx= e 31) 2147483648 (fxshl 1 e)))
+;; Scale 4-lane `ymm_y` (`y >= 2`) by small positive factor `k` (`1`, `2`, `3`, or `4`) using `vpaddq` and scratch `ymm0`.
+(def xa-be-x64-avx-scale-y (y (k i64) acc)
+  (case k
+    (2 (cons (list 172 y y y) acc))
+    (3 (cons (list 172 y y 0) (cons (list 172 0 y y) acc)))
+    (4 (cons (list 172 y y y) (cons (list 172 y y y) acc)))
+    (else acc)))
 
 ;; Prescan `xs`: fail closed on any XMM/YMM op, indirect jump (60), or data label (47); require a backward local jcc.
 (def- xa-be-x64-avx-fn-prescan (xs seen has-back)
@@ -2319,3 +2323,326 @@
                     (if (fx< (vec-len tdag) 2)
                       nil
                       (list tdag iv-vecs inv-consts acc-roots ivs u def-m use-m))))))))))))
+
+;;; ============================================================================
+;;; 8g. General-purpose 4-lane AVX2 u64 load-prep + serial scalar fold analyzer
+;;; ============================================================================
+
+;; Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+(def xa-be-x64-lf-count-refs (ir lh (n i64)) -> i64
+  (if (null ir) n
+    (let* ((ins (car ir)) (op (car ins))
+           (hit (cond
+                  ((or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) lh))
+                  ((or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (nth 1 ins) lh))
+                  (t nil))))
+      (xa-be-x64-lf-count-refs (cdr ir) lh (if hit (fx+ n 1) n)))))
+
+;; True when reversed prefix `acc` immediately before `(0 lh)` defines `idx-r = cnt >> 3` via `(1 idx-r cnt) (36 idx-r 3)`.
+(def- xa-be-x64-lf-pre-idx-ok-p (acc cnt idx-r)
+  (if (null acc) nil
+    (let* ((ins (car acc)) (op (car ins)))
+      (cond
+        ((or (fx= op 51) (fx= op 191) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28))
+         (xa-be-x64-lf-pre-idx-ok-p (cdr acc) cnt idx-r))
+        ((and (fx= op 36) (fx= (nth 1 ins) idx-r) (fx= (nth 2 ins) 3) (pairp (cdr acc)))
+         (let ((p (car (cdr acc))))
+           (and (fx= (car p) 1) (fx= (nth 1 p) idx-r) (fx= (nth 2 p) cnt))))
+        (t nil)))))
+
+;; Return `(cons read-mask write-mask)` for pure 64-bit register ALU instructions (forbidding rsp/rbp writes), else nil.
+(def- xa-be-x64-lf-alu-rw (ins)
+  (let ((op (car ins)))
+    (cond
+      ((fx= op 1)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (if (or (fx= d 4) (fx= d 5) (fx= s 4) (fx= s 5)) nil (cons (fxshl 1 s) (fxshl 1 d)))))
+      ((fx= op 4)
+       (let ((d (nth 1 ins))) (if (or (fx= d 4) (fx= d 5)) nil (cons 0 (fxshl 1 d)))))
+      ((or (fx= op 11) (fx= op 12) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 183))
+       (let ((d (nth 1 ins))) (if (or (fx= d 4) (fx= d 5)) nil (cons (fxshl 1 d) (fxshl 1 d)))))
+      ((fx= op 14)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (if (or (fx= d 4) (fx= d 5) (fx= s 4) (fx= s 5)) nil (cons (fxshl 1 s) (fxshl 1 d)))))
+      ((or (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 37))
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (if (or (fx= d 4) (fx= d 5) (fx= s 4) (fx= s 5)) nil (cons (fxor (fxshl 1 d) (fxshl 1 s)) (fxshl 1 d)))))
+      ((fx= op 148)
+       (let ((d (nth 1 ins)) (b (nth 2 ins)) (x (nth 3 ins)))
+         (if (or (fx= d 4) (fx= d 5) (fx= b 4) (fx= b 5) (fx= x 4) (fx= x 5)) nil
+           (cons (fxor (fxshl 1 b) (fxshl 1 x)) (fxshl 1 d)))))
+      ((fx= op 163)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)))
+         (if (or (fx= d 4) (fx= d 5) (fx= s 4) (fx= s 5)) nil
+           (cons (if (fx= d s) 0 (fxor (fxshl 1 d) (fxshl 1 s))) (fxshl 1 d)))))
+      (t nil))))
+
+;; Compute `(list live-in-mask read-mask write-mask)` for a pure-ALU sequence `xs`, or nil if any op is non-ALU.
+(def- xa-be-x64-lf-seq-rw (xs lin rm wm)
+  (if (null xs) (list lin rm wm)
+    (let ((rw (xa-be-x64-lf-alu-rw (car xs))))
+      (if (null rw) nil
+        (let ((r (car rw)) (w (cdr rw)))
+          (xa-be-x64-lf-seq-rw (cdr xs) (fxor lin (fxand r (fxxor wm -1))) (fxor rm r) (fxor wm w)))))))
+
+;; Sink flag-free `lea d, [cnt + k]` past non-`lea` pure-ALU ops that neither read/write `d` nor write `cnt`.
+(def- xa-be-x64-lf-sink1 (ins xs cnt moved acc)
+  (let* ((d (nth 1 ins)) (dm (fxshl 1 d)) (dwm (fxor dm (fxshl 1 cnt))))
+    (if (null xs)
+      (cons moved (reverse (cons ins acc)))
+      (let* ((nxt (car xs)) (rw (if (fx= (car nxt) 14) nil (xa-be-x64-lf-alu-rw nxt))))
+        (if (and (not (null rw)) (fx= (fxand (car rw) dm) 0) (fx= (fxand (cdr rw) dwm) 0))
+          (xa-be-x64-lf-sink1 ins (cdr xs) cnt t (cons nxt acc))
+          (cons moved (xa-rev-prepend (cons ins acc) xs)))))))
+
+;; Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+(def- xa-be-x64-lf-norm-leas (xs cnt acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (r1 (cdr xs))
+           (hoist-p (and (fx= (car ins) 14) (fx= (nth 2 ins) cnt)
+                         (let ((d (nth 1 ins)) (k (nth 3 ins)))
+                           (or (and (fx= d cnt) (fx= k 256))
+                               (and (not (fx= d cnt)) (or (fx= k 64) (fx= k 128) (fx= k 192))))))))
+      (if hoist-p
+        (let ((sr (xa-be-x64-lf-sink1 ins r1 cnt nil nil)))
+          (if (car sr)
+            (xa-be-x64-lf-norm-leas (cdr sr) cnt acc)
+            (xa-be-x64-lf-norm-leas r1 cnt (cons ins acc))))
+        (xa-be-x64-lf-norm-leas r1 cnt (cons ins acc))))))
+
+;; Match a 4-lane load-fold latch at the tail of `orig-rev`: `(step) [untag] (cmp cnt lim) (5/6 "l" lh)`.
+(def- xa-be-x64-lf-match-latch (orig-rev acc)
+  (let* ((jcc (car orig-rev)) (r0 (cdr orig-rev)))
+    (if (or (null r0) (not (and (or (fx= (car jcc) 5) (fx= (car jcc) 6)) (equal (nth 1 jcc) "l")))) nil
+      (let* ((cmp (car r0)) (cop (car cmp)) (r1-raw (cdr r0))
+             (cm (cond
+                   ((and (fx= cop 22) (not (fx= (nth 1 cmp) (nth 2 cmp)))
+                         (not (fx= (nth 1 cmp) 4)) (not (fx= (nth 1 cmp) 5))
+                         (not (fx= (nth 2 cmp) 4)) (not (fx= (nth 2 cmp) 5)))
+                    (list 'jl-r (nth 1 cmp) (nth 2 cmp)))
+                   ((and (fx= cop 10) (not (fx= (nth 1 cmp) 4)) (not (fx= (nth 1 cmp) 5)))
+                    (list 'jl-i (nth 1 cmp) (nth 2 cmp)))
+                   (t nil))))
+        (if (or (null cm) (null r1-raw)) nil
+          (let* ((kind (nth 0 cm)) (cnt (nth 1 cm)) (lim (nth 2 cm))
+                 (r1 (reverse (xa-be-x64-lf-norm-leas (reverse r1-raw) cnt nil)))
+                 (i0 (car r1))
+                 (has-u (and (fx= (car i0) 36) (fx= (nth 2 i0) 3) (pairp (cdr r1))
+                             (let ((p (car (cdr r1))))
+                               (and (fx= (car p) 1) (fx= (nth 1 p) (nth 1 i0)) (fx= (nth 2 p) cnt)
+                                    (not (fx= (nth 1 i0) cnt)) (not (fx= (nth 1 i0) 4)) (not (fx= (nth 1 i0) 5))))))
+                 (idx-r (if has-u (nth 1 i0) -1))
+                 (r2 (if has-u (cdr (cdr r1)) r1)))
+            (if (or (null r2) (and has-u (not (xa-be-x64-lf-pre-idx-ok-p acc cnt idx-r)))) nil
+              (let* ((st (car r2)) (sop (car st))
+                     (step (cond
+                             ((and (fx= sop 14) (fx= (nth 1 st) cnt) (fx= (nth 2 st) cnt)) (nth 3 st))
+                             ((and (fx= sop 11) (fx= (nth 1 st) cnt)) (nth 2 st))
+                             (t 0))))
+                (if (or (fx= step 256) (and (not has-u) (fx= step 32)))
+                  (list kind cnt lim idx-r step (reverse (cdr r2)))
+                  nil)))))))))
+
+;; Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
+(def- xa-be-x64-lf-lane-hdr (xs (j i64) (step i64) cnt idx-r)
+  (cond
+    ((fx= step 32)
+     (if (null xs) nil
+       (let ((i0 (car xs)))
+         (if (and (fx= (car i0) 187) (fx= (nth 3 i0) cnt))
+           (list (nth 1 i0) (nth 2 i0) (fx- (xa-be-x64-avx-imm4 i0) (fx* 8 j)) -1 (cdr xs))
+           nil))))
+    ((and (fx= j 0) (fx>= idx-r 0))
+     (if (null xs) nil
+       (let ((i0 (car xs)))
+         (if (and (fx= (car i0) 187) (fx= (nth 3 i0) idx-r))
+           (list (nth 1 i0) (nth 2 i0) (xa-be-x64-avx-imm4 i0) idx-r (cdr xs))
+           nil))))
+    ((or (null xs) (null (cdr xs)) (null (cdr (cdr xs)))) nil)
+    (t
+     (let* ((i0 (car xs))
+            (i1 (cadr xs))
+            (i2 (nth 2 xs))
+            (o0 (car i0))
+            (ix
+              (cond
+                ((fx= j 0)
+                 (if (and (fx= o0 1) (fx= (nth 2 i0) cnt)) (nth 1 i0) -1))
+                ((and (fx= o0 14) (fx= (nth 2 i0) cnt) (fx= (nth 3 i0) (fx* 64 j)))
+                 (nth 1 i0))
+                (t -1))))
+       (if (and (fx>= ix 0) (not (fx= ix 4)) (not (fx= ix 5)) (not (fx= ix cnt))
+                (fx= (car i1) 36) (fx= (nth 1 i1) ix) (fx= (nth 2 i1) 3)
+                (fx= (car i2) 187) (fx= (nth 3 i2) ix))
+         (list (nth 1 i2) (nth 2 i2) (xa-be-x64-avx-imm4 i2) ix (cdr (cdr (cdr xs))))
+         nil)))))
+
+;; Return explicit 5th-operand displacement of `(187 dst base idx [disp])` (0 when omitted).
+(def- xa-be-x64-avx-imm4 (ins) (if (pairp (cdr (cdr (cdr (cdr ins))))) (nth 4 ins) 0))
+
+;; Scan forward in `xs` collecting one lane's instructions until the next lane header `j+1` (or end when `j=3`).
+(def- xa-be-x64-lf-take-lane (xs (j i64) (step i64) cnt idx-r acc)
+  (cond
+    ((null xs) (if (fx= j 3) (cons (reverse acc) nil) nil))
+    ((and (fx< j 3) (not (null (xa-be-x64-lf-lane-hdr xs (fx+ j 1) step cnt idx-r))))
+     (cons (reverse acc) xs))
+    ((null (xa-be-x64-lf-alu-rw (car xs))) nil)
+    (t (xa-be-x64-lf-take-lane (cdr xs) j step cnt idx-r (cons (car xs) acc)))))
+
+;; Split a 4-lane contiguous u64 load loop body into `(list dst base disp idx-mask lane0)` when all 4 lanes match.
+(def- xa-be-x64-lf-split-lanes (body (step i64) cnt idx-r)
+  (let ((h0 (xa-be-x64-lf-lane-hdr body 0 step cnt idx-r)))
+    (if (null h0) nil
+      (let* ((dst (nth 0 h0)) (base (nth 1 h0)) (disp (nth 2 h0)) (ix0 (nth 3 h0))
+             (t0 (xa-be-x64-lf-take-lane (nth 4 h0) 0 step cnt idx-r nil)))
+        (if (or (null t0) (fx= base 4) (fx= base 5) (fx= base cnt) (fx= dst 4) (fx= dst 5)
+                (fx= dst base) (fx= dst cnt) (not (xa-be-x64-i32-fits disp)))
+          nil
+          (let* ((l0 (car t0)) (h1 (xa-be-x64-lf-lane-hdr (cdr t0) 1 step cnt idx-r))
+                 (t1 (if (null h1) nil (xa-be-x64-lf-take-lane (nth 4 h1) 1 step cnt idx-r nil)))
+                 (h2 (if (null t1) nil (xa-be-x64-lf-lane-hdr (cdr t1) 2 step cnt idx-r)))
+                 (t2 (if (null h2) nil (xa-be-x64-lf-take-lane (nth 4 h2) 2 step cnt idx-r nil)))
+                 (h3 (if (null t2) nil (xa-be-x64-lf-lane-hdr (cdr t2) 3 step cnt idx-r)))
+                 (t3 (if (null h3) nil (xa-be-x64-lf-take-lane (nth 4 h3) 3 step cnt idx-r nil))))
+            (if (or (null t3) (not (null (cdr t3)))
+                    (not (and (fx= (nth 0 h1) dst) (fx= (nth 1 h1) base) (fx= (nth 2 h1) disp)))
+                    (not (and (fx= (nth 0 h2) dst) (fx= (nth 1 h2) base) (fx= (nth 2 h2) disp)))
+                    (not (and (fx= (nth 0 h3) dst) (fx= (nth 1 h3) base) (fx= (nth 2 h3) disp)))
+                    (not (and (equal l0 (car t1)) (equal l0 (car t2)) (equal l0 (car t3)))))
+              nil
+              (let ((ixm (fxor (if (fx>= ix0 0) (fxshl 1 ix0) 0)
+                           (fxor (if (fx>= (nth 3 h1) 0) (fxshl 1 (nth 3 h1)) 0)
+                             (fxor (if (fx>= (nth 3 h2) 0) (fxshl 1 (nth 3 h2)) 0)
+                                   (if (fx>= (nth 3 h3) 0) (fxshl 1 (nth 3 h3)) 0))))))
+                (list dst base disp ixm l0)))))))))
+
+;; Intern invariant `(tag . val)` into `inv-m`/`inv-rev` and append `('inv idx)` to reversed `nodes`.
+(def- xa-be-x64-lf-inv (ck nodes nn inv-m inv-rev)
+  (let ((hit (get inv-m ck)))
+    (if (not (null hit))
+      (list (cdr hit) nodes nn inv-m inv-rev)
+      (let ((idx (map-len inv-m)))
+        (list nn (cons (list 'inv idx) nodes) (fx+ nn 1) (put inv-m ck (cons idx nn)) (cons ck inv-rev))))))
+
+;; Resolve source register `r` in `prep` DAG: either already computed in `env` or strictly loop-invariant (`not in lane-wmask`).
+(def- xa-be-x64-lf-src (r env lane-wmask nodes nn inv-m inv-rev)
+  (cond
+    ((has env r) (list (get env r) nodes nn inv-m inv-rev))
+    ((and (not (fx= r 4)) (not (fx= r 5)) (fx= (fxand lane-wmask (fxshl 1 r)) 0))
+     (xa-be-x64-lf-inv (cons 'reg r) nodes nn inv-m inv-rev))
+    (t nil)))
+
+;; Build the longest pure-ALU `prep` DAG prefix of `lane`, stopping at the first loop-carried `fold` instruction.
+(def- xa-be-x64-lf-build-prep (xs lane-wmask env nodes nn inv-m inv-rev pwm has-mul)
+  (if (null xs)
+    (list nil env nodes inv-rev pwm has-mul)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
+      (cond
+        ((fx= op 1)
+         (let ((sr (xa-be-x64-lf-src (nth 2 ins) env lane-wmask nodes nn inv-m inv-rev)))
+           (if (null sr) (list xs env nodes inv-rev pwm has-mul)
+             (xa-be-x64-lf-build-prep r1 lane-wmask (put env (nth 1 ins) (nth 0 sr))
+               (nth 1 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr) (fxor pwm (fxshl 1 (nth 1 ins))) has-mul))))
+        ((fx= op 4)
+         (let ((k (nth 2 ins)))
+           (if (not (and (numberp k) (not (f64p k)))) (list xs env nodes inv-rev pwm has-mul)
+             (let ((ir (xa-be-x64-lf-inv (cons 'imm k) nodes nn inv-m inv-rev)))
+               (xa-be-x64-lf-build-prep r1 lane-wmask (put env (nth 1 ins) (nth 0 ir))
+                 (nth 1 ir) (nth 2 ir) (nth 3 ir) (nth 4 ir) (fxor pwm (fxshl 1 (nth 1 ins))) has-mul)))))
+        ((and (fx= op 163) (fx= (nth 1 ins) (nth 2 ins)))
+         (let ((ir (xa-be-x64-lf-inv (cons 'imm 0) nodes nn inv-m inv-rev)))
+           (xa-be-x64-lf-build-prep r1 lane-wmask (put env (nth 1 ins) (nth 0 ir))
+             (nth 1 ir) (nth 2 ir) (nth 3 ir) (nth 4 ir) (fxor pwm (fxshl 1 (nth 1 ins))) has-mul)))
+        ((or (fx= op 11) (fx= op 12) (fx= op 14))
+         (let* ((d (nth 1 ins))
+                (s (if (fx= op 14) (nth 2 ins) d))
+                (k (if (fx= op 14) (nth 3 ins) (nth 2 ins)))
+                (sr (if (and (numberp k) (not (f64p k)))
+                      (xa-be-x64-lf-src s env lane-wmask nodes nn inv-m inv-rev)
+                      nil)))
+           (cond
+             ((null sr) (list xs env nodes inv-rev pwm has-mul))
+             ((fx= k 0)
+              (xa-be-x64-lf-build-prep r1 lane-wmask (put env d (nth 0 sr))
+                (nth 1 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr) (fxor pwm (fxshl 1 d)) has-mul))
+             (t
+              (let* ((ir (xa-be-x64-lf-inv (cons 'imm k) (nth 1 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr)))
+                     (bop (if (fx= op 12) 'sub 'add))
+                     (nd (list 'bin bop (nth 0 sr) (nth 0 ir))))
+                (xa-be-x64-lf-build-prep r1 lane-wmask (put env d (nth 2 ir))
+                  (cons nd (nth 1 ir)) (fx+ (nth 2 ir) 1) (nth 3 ir) (nth 4 ir) (fxor pwm (fxshl 1 d)) has-mul))))))
+        ((or (fx= op 34) (fx= op 35) (fx= op 183))
+         (let* ((d (nth 1 ins)) (k (nth 2 ins))
+                (sr (if (and (fx>= k 1) (fx<= k 63)) (xa-be-x64-lf-src d env lane-wmask nodes nn inv-m inv-rev) nil)))
+           (if (null sr) (list xs env nodes inv-rev pwm has-mul)
+             (let ((nd (list 'sh (case op (34 'shl) (35 'shr) (else 'ror)) (nth 0 sr) k)))
+               (xa-be-x64-lf-build-prep r1 lane-wmask (put env d (nth 2 sr))
+                 (cons nd (nth 1 sr)) (fx+ (nth 2 sr) 1) (nth 3 sr) (nth 4 sr) (fxor pwm (fxshl 1 d)) has-mul)))))
+        ((or (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 37))
+         (let* ((d (nth 1 ins)) (s (nth 2 ins))
+                (sa (xa-be-x64-lf-src d env lane-wmask nodes nn inv-m inv-rev))
+                (sb (if (null sa) nil (xa-be-x64-lf-src s env lane-wmask (nth 1 sa) (nth 2 sa) (nth 3 sa) (nth 4 sa)))))
+           (if (null sb) (list xs env nodes inv-rev pwm has-mul)
+             (let ((nd (list 'bin (case op (23 'add) (24 'sub) (25 'or) (26 'and) (27 'xor) (else 'mul)) (nth 0 sa) (nth 0 sb))))
+               (xa-be-x64-lf-build-prep r1 lane-wmask (put env d (nth 2 sb))
+                 (cons nd (nth 1 sb)) (fx+ (nth 2 sb) 1) (nth 3 sb) (nth 4 sb) (fxor pwm (fxshl 1 d))
+                 (or has-mul (fx= op 37)))))))
+        (t (list xs env nodes inv-rev pwm has-mul))))))
+
+;; Return the sole bit index (`0..15`) when 16-bit mask `m` is a power of two, else `-1`.
+(def- xa-be-x64-lf-single-bit ((m i64) (i i64)) -> i64
+  (cond
+    ((or (fx<= m 0) (not (fx= (fxand m (fx- m 1)) 0))) -1)
+    ((not (fx= (fxand m (fxshl 1 i)) 0)) i)
+    (t (xa-be-x64-lf-single-bit m (fx+ i 1)))))
+
+;; Analyze a single-block counted loop for 4-lane AVX2 u64 load-prep + serial scalar fold; returns plan list or nil.
+(def xa-be-x64-lf-analyze (orig-rev acc entry-live exit-live (ref-cnt i64))
+  (if (or (not (fx= ref-cnt 1)) (not (fx= (fxand entry-live 65536) 0)) (not (fx= (fxand exit-live 65536) 0))) nil
+    (let ((lm (xa-be-x64-lf-match-latch orig-rev acc)))
+      (if (null lm) nil
+        (let* ((kind (nth 0 lm)) (cnt (nth 1 lm)) (lim (nth 2 lm)) (idx-r (nth 3 lm)) (step (nth 4 lm))
+               (sp (xa-be-x64-lf-split-lanes (nth 5 lm) step cnt idx-r)))
+          (if (null sp) nil
+            (let* ((dst (nth 0 sp)) (base (nth 1 sp)) (disp (nth 2 sp)) (ixm (nth 3 sp)) (lane0 (nth 4 sp))
+                   (lrw (xa-be-x64-lf-seq-rw lane0 0 0 0)))
+              (if (null lrw) nil
+                (let* ((lane-wm (fxor (nth 2 lrw) (fxor ixm (fxshl 1 dst))))
+                       (lim-m (if (eq kind 'jl-r) (fxshl 1 lim) 0))
+                       (fix-m (fxor (fxshl 1 base) (fxor (fxshl 1 cnt) lim-m))))
+                  (if (not (fx= (fxand lane-wm fix-m) 0)) nil
+                    (let* ((non-inv-wm (fxor lane-wm (fxor (fxshl 1 cnt) (if (fx>= idx-r 0) (fxshl 1 idx-r) 0))))
+                           (pr (xa-be-x64-lf-build-prep lane0 non-inv-wm (put (map) dst 0)
+                                 (list (list 'ld)) 1 (map) nil (fxor ixm (fxshl 1 dst)) nil))
+                           (fold (nth 0 pr)) (env (nth 1 pr)) (nodes-rev (nth 2 pr)) (inv-rev (nth 3 pr))
+                           (pwm (nth 4 pr)) (has-mul (nth 5 pr))
+                           (frw (if (or (not has-mul) (null fold)) nil (xa-be-x64-lf-seq-rw fold 0 0 0))))
+                      (if (null frw) nil
+                        (let* ((flin (nth 0 frw)) (fwm (nth 2 frw))
+                               (k-out (xa-be-x64-lf-single-bit (fxand pwm flin) 0))
+                               (dead-pm (fxand pwm (fxxor (fxor (if (fx>= k-out 0) (fxshl 1 k-out) 0)
+                                                                (if (fx>= idx-r 0) (fxshl 1 idx-r) 0)) -1)))
+                               (inv-consts (reverse inv-rev))
+                               (inv-rm (xa-be-x64-avx-inv-reg-mask inv-consts 0)))
+                          (if (or (fx< k-out 0) (not (has env k-out))
+                                  (not (fx= (fxand dead-pm exit-live) 0))
+                                  (not (fx= (fxand fwm inv-rm) 0)))
+                            nil
+                            (list kind cnt lim idx-r step base disp (xa-air-list-to-vec (reverse nodes-rev))
+                                  inv-consts k-out (get env k-out) fold lane-wm (nth 1 lrw) inv-rm)))))))))))))))
+
+;; Validate arity, register bounds, and imm8/lane bounds for 256-bit AVX2 integer & VEX.128 vmovq MIR opcodes 249..260.
+(def xa-be-x64-chk-avx2-int-ok (op ins)
+  (and (xa-proper-list-p ins)
+       (fx= (xa-list-len ins) (case op ((256 259 260) 3) (257 5) (else 4)))
+       (xa-be-x64-chk-reg-p (nth 1 ins))
+       (xa-be-x64-chk-reg-p (nth 2 ins))
+       (case op
+         ((249 250 251 252) (xa-be-x64-chk-reg-p (nth 3 ins)))
+         ((253 254 255) (and (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255)))
+         (257 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (or (fx= (nth 4 ins) 0) (fx= (nth 4 ins) 1))))
+         (258 (and (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (or (fx= (nth 3 ins) 0) (fx= (nth 3 ins) 1))))
+         (else t))))

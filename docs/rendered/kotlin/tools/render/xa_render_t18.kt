@@ -431,7 +431,7 @@ private fun xarT18ValueStrDisjointP(v: Any?, aliases: Map<Any?, Any?>): Boolean 
 // True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
 private fun xarT18SkSymDisjointP(ty: Any?, v: Any?, aliases: Map<Any?, Any?>, lang: String): Boolean {
     return ((lang == "swift" || lang == "kotlin") &&
-        xarStrEq2(xarT18StTyName(ty), "sym", "symbol") != null &&
+        (xarStrEq2(xarT18StTyName(ty), "sym", "symbol")) != null &&
         xarT18ValueStrDisjointP(v, aliases))
 }
 
@@ -572,7 +572,7 @@ private fun xarT18Plan(p: Any?, v: Any?, aliases: Any?, lang: String): Any? {
 
 // A default belongs to the whole arm and has no defined order inside an alternative.
 private fun xarT18DefaultBindsP(bs: Any?): Boolean {
-    return (pairp(bs) && (nth(2L, bs.first) != null || xarT18DefaultBindsP(bs.second)))
+    return (pairp(bs) && ((nth(2L, bs.first)) != null || xarT18DefaultBindsP(bs.second)))
 }
 
 // Match refutable alternatives that bind nothing; binding alternatives need a selection slot.
@@ -610,7 +610,7 @@ private fun xarT18Field(f: Any?): Any? {
         (!pairp(f) || n < 1L || n > 4L || (opt != null && n < 3L) || (!(opt != null) && n > 2L)) -> {
             error("Match error: malformed record field pattern " + formatSexp(f) + ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")
         }
-        !(ks.length > 1L && stringEqAt(ks, 0L, ":") != null) -> {
+        !(ks.length > 1L && (stringEqAt(ks, 0L, ":")) != null) -> {
             error("Match error: record pattern key must be a keyword symbol, got " + formatSexp(k))
         }
         else -> {
@@ -856,7 +856,7 @@ private fun xarT18Binds(bs: Any?, used: Map<Any?, Any?>, gate: Any?, observe: An
         val b = bs.first
         val name = b.first
         val rhs = cadr(b)
-        if (nth(2L, b) != null) {
+        if ((nth(2L, b)) != null) {
             val live = (!(name == "_") && xarT18UsesP(name, observe))
             val tmp = if (live != null) xarT18Fresh(used) else "_"
             return xarT18Binds(
@@ -1020,7 +1020,7 @@ private fun xarT18ProbePattern(p: Any?, v: Any?, aliases: Any?, lang: String, st
                 xarT18ProbeTest(xarT18Op("__xar_t18_nominal", p.first, v), state)
             )
         }
-        (symbolp(p) && xarT18Owner(p, aliases) != null) -> {
+        (symbolp(p) && (xarT18Owner(p, aliases)) != null) -> {
             return xarT18ProbeTest(xarT18Op("__xar_t18_nominal", p, v), state)
         }
         else -> {
@@ -1031,7 +1031,7 @@ private fun xarT18ProbePattern(p: Any?, v: Any?, aliases: Any?, lang: String, st
 
 // Only declared structs and variants have a stable target projection.
 private fun xarT18KnownNominalP(h: Any?, index: Map<Any?, Any?>): Boolean {
-    return (symbolp(h) && (index.containsKey("struct:" + h.toString()) || xarT18Owner(h, index) != null))
+    return (symbolp(h) && (index.containsKey("struct:" + h.toString()) || (xarT18Owner(h, index)) != null))
 }
 
 // Descend through nominal fields in source order without executing an outer binder early.
@@ -1164,8 +1164,8 @@ private fun xarT18Arms(cs: Any?, v: Any?, end: Any?, aliases: Any?, used: Map<An
         val (pat, hasGuard, guard, body) = xarSplitMatchClause(cs.first)
         val next = xarT18Arms(cs.second, v, end, aliases, used, lang)
         if (!xarT18PatternP(pat) &&
-            (xarT18Owner(pat, aliases) != null || (pairp(pat) && !(pat.first == "quote")))) {
-            if (xarT18Owner(pat, aliases) != null && lang == "rust") {
+            ((xarT18Owner(pat, aliases)) != null || (pairp(pat) && !(pat.first == "quote")))) {
+            if ((xarT18Owner(pat, aliases)) != null && lang == "rust") {
                 return xarT18Unsupported("mixed nominal match", lang)
             } else {
                 return listOf("match", v, cs.first, listOf("_", next))
@@ -1445,7 +1445,7 @@ private fun xarT18ClearTparams(tps: Any?, index: Map<Any?, Any?>): Map<Any?, Any
         val tn = if (pairp(tp)) tp.first else tp
         return xarT18ClearTparams(
             tps.second,
-            if (symbolp(tn) && tn != null && !(stringEqAt(tn.toString(), 0L, "!") != null)) xarT18ClearTypeKeys(index, tn) else index
+            if (symbolp(tn) && tn != null && !((stringEqAt(tn.toString(), 0L, "!")) != null)) xarT18ClearTypeKeys(index, tn) else index
         )
     }
 }
@@ -1478,7 +1478,7 @@ private fun xarT18ClearRecBinders(fs: Any?, index: Map<Any?, Any?>): Map<Any?, A
                     f == "&open" -> {
                         index
                     }
-                    (symbolp(f) && f.toString().length > 1L && stringEqAt(f.toString(), 0L, ":") != null) -> {
+                    (symbolp(f) && f.toString().length > 1L && (stringEqAt(f.toString(), 0L, ":")) != null) -> {
                         xarT18ClearPatBinders(sym(sub(f.toString(), 1L, f.toString().length)), index)
                     }
                     pairp(f) -> {
@@ -1487,7 +1487,7 @@ private fun xarT18ClearRecBinders(fs: Any?, index: Map<Any?, Any?>): Map<Any?, A
                         val ks = if (symbolp(k)) k.toString() else ""
                         val opt = (pairp(f.second) && cadr(f) == ":opt")
                         when {
-                            (n == 1L && ks.length > 1L && stringEqAt(ks, 0L, ":") != null) -> {
+                            (n == 1L && ks.length > 1L && (stringEqAt(ks, 0L, ":")) != null) -> {
                                 xarT18ClearPatBinders(sym(sub(ks, 1L, ks.length)), index)
                             }
                             (opt != null && pairp(cddr(f))) -> {
@@ -1524,7 +1524,7 @@ private fun xarT18ClearPatBinders(pat: Any?, index: Map<Any?, Any?>): Map<Any?, 
                 s == "t" ||
                 s == "&rest" ||
                 s == "&open" ||
-                stringEqAt(s, 0L, ":") != null) {
+                (stringEqAt(s, 0L, ":")) != null) {
                 return index
             } else {
                 return (index + ("value:" + s to null))
@@ -1721,7 +1721,7 @@ fun xarT18Forms(forms: Any?, lang: String): Any? {
 // Identify internal-only target operations emitted by match lowering.
 fun xarT18MarkerP(e: Any?): Boolean {
     return (pairp(e) &&
-        run {
+        (run {
             val h = e.first
             ((h == "__xar_t18_kind" ||
                     h == "__xar_t18_as" ||
@@ -1739,7 +1739,7 @@ fun xarT18MarkerP(e: Any?): Boolean {
                     h == "__xar_t18_nonnil" ||
                     h == "__xar_t18_rs_some") &&
                 xarT18SealedP(e.second))
-        } != null)
+        }) != null)
 }
 
 // Let host condition emitters consume raw predicates without Alien truth conversion.
@@ -1859,7 +1859,7 @@ private fun xarT18JsKind(ty: Any?, v: String, lang: String): String {
 // Keep ordinary Alien symbols named true/false disjoint from BEAM's boolean atoms.
 fun xarT18ErlSymbolSpelling(raw: String): String {
     val prefix = "\$alien:sym:"
-    if (raw == "true" || raw == "false" || stringEqAt(raw, 0L, prefix) != null) {
+    if (raw == "true" || raw == "false" || (stringEqAt(raw, 0L, prefix)) != null) {
         return prefix + raw
     } else {
         return raw
@@ -2062,7 +2062,7 @@ private fun xarT18EqualExpr(e: Any?, env: Any?, stbl: Any?, lang: String): Strin
             return "(" + a + " =:= " + b + ")"
         }
         lang == "go" -> {
-            if (fixnump(nth(2L, e)) != null) {
+            if ((fixnump(nth(2L, e))) != null) {
                 return "func(v any) bool { switch n := v.(type) { case int64: return n == int64(" + b + "); " + "case int: return int64(n) == int64(" + b + "); case *int64: return n != nil && *n == int64(" + b + "); " + "default: return false } }(" + a + ")"
             } else {
                 return "alEqual(" + a + ", " + b + ")"
@@ -2156,7 +2156,7 @@ private fun xarT18ExactParts(xs: Any?, env: Any?, stbl: Any?, lang: String, acc:
 // Remember source types inherited by generated Go lets so pointer-backed optionals can be unwrapped.
 fun xarT18GoLetType(name: Any?, rhs: Any?, env: Any?, stbl: Any?): Any? {
     if (symbolp(name) &&
-        stringEqAt(name.toString(), 0L, "__xar_t18_tmp") != null &&
+        (stringEqAt(name.toString(), 0L, "__xar_t18_tmp")) != null &&
         symbolp(rhs) &&
         stbl != null) {
         return stbl["__go_ltype_" + xarGoEnvLookup(rhs.toString(), env, stbl)]
@@ -2167,7 +2167,7 @@ fun xarT18GoLetType(name: Any?, rhs: Any?, env: Any?, stbl: Any?): Any? {
 
 // Emit Swift's typed optional projection only for generated bodies that use it.
 fun xarT18SwiftPrelude(body: String): String {
-    if (xarStrContainsP(body, "__alienT18Unwrap(") != null) {
+    if ((xarStrContainsP(body, "__alienT18Unwrap(")) != null) {
         return "private func __alienT18Unwrap<T>(_ value: T?) -> T { value! }\n\n"
     } else {
         return ""
@@ -2207,7 +2207,7 @@ private fun xarT18NonnilExpr(e: Any?, env: Any?, stbl: Any?, lang: String): Stri
     when {
         (lang == "go" && symbolp(arg) && stbl != null) -> {
             val tgt = stbl["__go_ltype_" + v]
-            if (stringp(tgt) && stringEqAt(tgt, 0L, "*") != null) {
+            if (stringp(tgt) && (stringEqAt(tgt, 0L, "*")) != null) {
                 return "(*" + v + ")"
             } else {
                 return v
@@ -2469,25 +2469,25 @@ private fun xarT18StGoKind(ty0: Any?, opExpr: Any?, v: String, env: Any?, stbl: 
         nm == "nil" -> {
             return xarT18StGoNilKind(opExpr, v, env, stbl)
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "func(x any) bool { switch n := x.(type) { " + "case int64: return n >= -(int64(1)<<60) && n < (int64(1)<<60); " + "case int: m := int64(n); return m >= -(int64(1)<<60) && m < (int64(1)<<60); " + "case *int64: return n != nil && *n >= -(int64(1)<<60) && *n < (int64(1)<<60); " + "default: return false } }(" + v + ")"
         }
         nm == "int" -> {
             return "func(x any) bool { switch n := x.(type) { " + "case int64, int: return true; case *int64: return n != nil; default: return false } }(" + v + ")"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "func(x any) bool { switch n := x.(type) { " + "case float64: return true; case *float64: return n != nil; default: return false } }(" + v + ")"
         }
-        xarStrEq2(nm, "num", "number") != null -> {
+        (xarStrEq2(nm, "num", "number")) != null -> {
             return "func(x any) bool { switch n := x.(type) { " + "case int64, int, float64: return true; case *int64: return n != nil; " + "case *float64: return n != nil; default: return false } }(" + v + ")"
         }
         (nm == "str" || nm == "string") -> {
             return "func(x any) bool { switch s := x.(type) { " + "case string: return true; case *string: return s != nil; default: return false } }(" + v + ")"
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return "func(x any) bool { switch s := x.(type) { " + "case AlSym: return true; case *AlSym: return s != nil; " + "case bool: return s; case *bool: return s != nil && *s; default: return false } }(" + v + ")"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "func(x any) bool { switch p := x.(type) { " + "case nil, bool, *bool: return true; " + "case *int64: return p == nil; case *int: return p == nil; " + "case *float64: return p == nil; case *string: return p == nil; " + "case *AlSym: return p == nil; case *map[any]any: return p == nil; " + "default: return false } }(" + v + ")"
         }
         nm == "map" -> {
@@ -2519,16 +2519,16 @@ private fun xarT18StGoAs(ty0: Any?, v: String, env: Any?, stbl: Any?): String {
         (nm == "i64" || nm == "fixnum" || nm == "int") -> {
             return "alNarrow[int64](" + v + ")"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "func(x any) float64 { if p, ok := x.(*float64); ok && p != nil { return *p }; return x.(float64) }(" + v + ")"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(" + v + ")"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "func(x any) bool { switch b := x.(type) { case bool: return b; case *bool: return b != nil && *b; default: return false } }(" + v + ")"
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return "func(x any) AlSym { switch s := x.(type) { case AlSym: return s; case *AlSym: if s != nil { return *s }; case bool: if s { return alSym(\"t\") } }; return x.(AlSym) }(" + v + ")"
         }
         (nm == "map" || xarT15RecordP(ty) != null) -> {
@@ -2558,7 +2558,7 @@ private fun xarT18StGoAs(ty0: Any?, v: String, env: Any?, stbl: Any?): String {
 
 // Emit a Go map-kind guard handling `map[any]any`, `map[AlSym]any`, pointer optionals, and typed maps.
 private fun xarT18StGoMapKind(lt: Any?, v: String): String {
-    if (stringp(lt) && stringEqAt(lt, 0L, "map[") != null) {
+    if (stringp(lt) && (stringEqAt(lt, 0L, "map[")) != null) {
         return "(" + v + " != nil)"
     } else {
         return "func(x any) bool { switch m := x.(type) { " + "case map[any]any: return m != nil; " + "case *map[any]any: return m != nil && *m != nil; " + "case map[AlSym]any: return m != nil; " + "case *map[AlSym]any: return m != nil && *m != nil; " + "default: return false } }(" + v + ")"
@@ -2567,15 +2567,15 @@ private fun xarT18StGoMapKind(lt: Any?, v: String): String {
 
 // True when a Go local type string is a typed map whose key type accepts `AlSym` (`map[AlSym]...`).
 private fun xarT18StGoAlsymMapP(lt: Any?): Boolean {
-    return (stringp(lt) && stringEqAt(lt, 0L, "map[AlSym]") != null)
+    return (stringp(lt) && (stringEqAt(lt, 0L, "map[AlSym]")) != null)
 }
 
 // True when a Go local type string is a typed map with a non-`any`, non-`AlSym` key type.
 private fun xarT18StGoOtherMapP(lt: Any?): Boolean {
     return (stringp(lt) &&
-        stringEqAt(lt, 0L, "map[") != null &&
-        !(stringEqAt(lt, 0L, "map[any]") != null) &&
-        !(stringEqAt(lt, 0L, "map[AlSym]") != null))
+        (stringEqAt(lt, 0L, "map[")) != null &&
+        !((stringEqAt(lt, 0L, "map[any]")) != null) &&
+        !((stringEqAt(lt, 0L, "map[AlSym]")) != null))
 }
 
 // Dispatch all Wave-T18 internal markers for Go.
@@ -2635,7 +2635,7 @@ private fun xarT18StGoExpr(expr: Any?, env: Any?, stbl: Any?): String {
             val mop = cadr(expr)
             val lt = xarT18StGoLtype(mop, env, stbl)
             val m = xarT18RenderOperand(mop, env, stbl, "go")
-            if (stringp(lt) && stringEqAt(lt, 0L, "map[") != null) {
+            if (stringp(lt) && (stringEqAt(lt, 0L, "map[")) != null) {
                 return "func() int { if " + m + " == nil { return -1 }; return len(" + m + ") }()"
             } else {
                 return "func(m any) int { switch mp := m.(type) { " + "case map[any]any: return len(mp); " + "case *map[any]any: if mp == nil || *mp == nil { return -1 }; return len(*mp); " + "case map[AlSym]any: return len(mp); " + "case *map[AlSym]any: if mp == nil || *mp == nil { return -1 }; return len(*mp); " + "default: return -1 } }(" + m + ")"
@@ -2657,25 +2657,25 @@ private fun xarT18StCppKind(ty0: Any?, v: String, env: Any?, stbl: Any?): String
         nm == "nil" -> {
             return "al_is_null(" + v + ")"
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_integral_v<_D> && !std::is_same_v<_D, bool>) { " + "const int64_t _n = static_cast<int64_t>(_x); return _n >= -(int64_t{1} << 60) && _n < (int64_t{1} << 60); } " + "else if constexpr (std::is_same_v<_D, AlVal>) { " + "return _x.is_int() && _x.iv >= -(int64_t{1} << 60) && _x.iv < (int64_t{1} << 60); } " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; " + "const AlVal _v(*_x); return _v.is_int() && _v.iv >= -(int64_t{1} << 60) && _v.iv < (int64_t{1} << 60); } " + "else { (void)_x; return false; } }(" + v + "))"
         }
         nm == "int" -> {
             return "al_is_int(" + v + ")"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "al_is_f64(" + v + ")"
         }
-        xarStrEq2(nm, "num", "number") != null -> {
+        (xarStrEq2(nm, "num", "number")) != null -> {
             return "([&](const auto& _x) -> bool { return al_is_int(_x) || al_is_f64(_x); }(" + v + "))"
         }
         (nm == "str" || nm == "string") -> {
             return "al_is_str(" + v + ")"
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_same_v<_D, bool>) return _x; " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.is_sym() || _x.kind == AlVal::Kind::Bool; " + "else if constexpr (requires { _x.name; requires std::is_same_v<std::decay_t<decltype(_x.name)>, std::string>; }) { (void)_x; return true; } " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; " + "const AlVal _v(*_x); return _v.is_sym() || _v.kind == AlVal::Kind::Bool; } " + "else { (void)_x; return false; } }(" + v + "))"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_same_v<_D, bool> || std::is_same_v<_D, std::nullptr_t>) { (void)_x; return true; } " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.kind == AlVal::Kind::Nil || _x.kind == AlVal::Kind::Bool; " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return true; " + "const AlVal _v(*_x); return _v.kind == AlVal::Kind::Nil || _v.kind == AlVal::Kind::Bool; } " + "else { (void)_x; return false; } }(" + v + "))"
         }
         nm == "map" -> {
@@ -2707,16 +2707,16 @@ private fun xarT18StCppAs(ty0: Any?, v: String, env: Any?, stbl: Any?): String {
         (nm == "i64" || nm == "fixnum" || nm == "int") -> {
             return "al_narrow<int64_t>(" + v + ")"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "al_narrow<double>(" + v + ")"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "al_narrow<std::string>(" + v + ")"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "al_narrow<bool>(" + v + ")"
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return "([&](const auto& _x) -> AlSym { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_same_v<_D, bool>) return al_sym(_x ? \"t\" : \"nil\"); " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.kind == AlVal::Kind::Bool ? al_sym(\"t\") : AlSym{_x.sv}; " + "else return al_narrow<AlSym>(_x); }(" + v + "))"
         }
         (nm == "map" || xarT15RecordP(ty) != null) -> {
@@ -2786,22 +2786,22 @@ private fun xarT18StSwKind(ty0: Any?, v: String, env: Any?, stbl: Any?): String 
         nm == "nil" -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return true }; " + "if let b = v as? Bool { return !b }; " + "if case Optional<Any>.none = v { return true }; return false }(" + v + "))"
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; " + "if let n = v as? Int64 { return n >= -(Int64(1) << 60) && n < (Int64(1) << 60) }; " + "if let n = v as? Int { let m = Int64(n); return m >= -(Int64(1) << 60) && m < (Int64(1) << 60) }; " + "return false }(" + v + "))"
         }
         nm == "int" -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return (v is Int64) || (v is Int) }(" + v + "))"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is Double }(" + v + "))"
         }
-        xarStrEq2(nm, "num", "number") != null -> {
+        (xarStrEq2(nm, "num", "number")) != null -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return (v is Int64) || (v is Int) || (v is Double) }(" + v + "))"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is String }(" + v + "))"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "({ (_ x: Any?) -> Bool in guard let v = x else { return true }; " + "if v is Bool { return true }; if case Optional<Any>.none = v { return true }; return false }(" + v + "))"
         }
         nm == "map" -> {
@@ -2827,19 +2827,19 @@ private fun xarT18StSwAs(ty0: Any?, v: String, env: Any?, stbl: Any?): String {
     val pv = xarT18StPackedVecType(nm, "swift")
     val nom = xarT18StMonoNominalKey(ty, env, stbl)
     when {
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "({ (_ x: Any?) -> Int64 in if let n = x as? Int64 { return n }; " + "if let n = x as? Int { return Int64(n) }; fatalError(\"Match narrow failed\") }(" + v + "))"
         }
         nm == "int" -> {
             return "({ (_ x: Any?) -> Int in if let n = x as? Int { return n }; " + "if let n = x as? Int64 { return Int(n) }; fatalError(\"Match narrow failed\") }(" + v + "))"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "({ (_ x: Any?) -> Double in x as! Double }(" + v + "))"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "({ (_ x: Any?) -> String in x as! String }(" + v + "))"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "({ (_ x: Any?) -> Bool in (x as? Bool) ?? false }(" + v + "))"
         }
         (nm == "map" || xarT15RecordP(ty) != null) -> {
@@ -2915,22 +2915,22 @@ private fun xarT18StKtKind(ty0: Any?, v: String, env: Any?, stbl: Any?): String 
         nm == "nil" -> {
             return "((" + v + " as Any?).let { _x -> _x == null || _x == false })"
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "((" + v + " as Any?).let { _x -> when (_x) { " + "is Long -> _x >= -(1L shl 60) && _x < (1L shl 60); " + "is Int -> true; else -> false } })"
         }
         nm == "int" -> {
             return "((" + v + " as Any?).let { _x -> _x is Long || _x is Int || _x is java.math.BigInteger })"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "((" + v + " as Any?) is Double)"
         }
-        xarStrEq2(nm, "num", "number") != null -> {
+        (xarStrEq2(nm, "num", "number")) != null -> {
             return "((" + v + " as Any?).let { _x -> _x is Long || _x is Int || _x is java.math.BigInteger || _x is Double })"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "((" + v + " as Any?) is String)"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "((" + v + " as Any?).let { _x -> _x == null || _x is Boolean })"
         }
         nm == "map" -> {
@@ -2964,13 +2964,13 @@ private fun xarT18StKtAs(ty0: Any?, v: String, env: Any?, stbl: Any?): String {
         (nm == "i64" || nm == "fixnum" || nm == "int") -> {
             return "((" + v + " as Any?).let { _x -> when (_x) { is Long -> _x; is Int -> _x.toLong(); else -> _x as Long } })"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "((" + v + " as Any?) as Double)"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "((" + v + " as Any?) as String)"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "((" + v + " as Any?).let { _x -> (_x as? Boolean) ?: false })"
         }
         (nm == "map" || xarT15RecordP(ty) != null) -> {
@@ -3044,7 +3044,7 @@ private fun xarT18StRsAllRecordsP(ms: Any?, env: Any?, stbl: Any?): Boolean {
         ms == null -> {
             return true
         }
-        xarT15RecordP(xarT18StResolveTy(ms.first, env, stbl)) != null -> {
+        (xarT15RecordP(xarT18StResolveTy(ms.first, env, stbl))) != null -> {
             return xarT18StRsAllRecordsP(ms.second, env, stbl)
         }
         else -> {
@@ -3105,25 +3105,25 @@ private fun xarT18StRsClassify(rawTy: Any?, env: Any?, stbl: Any?): List<Any?> {
             val nm = xarT18StTyName(ty)
             val nom = xarT18StMonoNominalKey(ty, env, stbl)
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return listOf("i64", null)
                 }
                 nm == "int" -> {
                     return listOf("int", null)
                 }
-                xarStrEq2(nm, "f64", "float") != null -> {
+                (xarStrEq2(nm, "f64", "float")) != null -> {
                     return listOf("f64", null)
                 }
-                xarStrEq2(nm, "num", "number") != null -> {
+                (xarStrEq2(nm, "num", "number")) != null -> {
                     return listOf("num", null)
                 }
-                xarStrEq2(nm, "bool", "boolean") != null -> {
+                (xarStrEq2(nm, "bool", "boolean")) != null -> {
                     return listOf("bool", null)
                 }
                 (nm == "str" || nm == "string" || nm == "slice") -> {
                     return listOf("str", null)
                 }
-                xarStrEq2(nm, "sym", "symbol") != null -> {
+                (xarStrEq2(nm, "sym", "symbol")) != null -> {
                     return listOf("sym", null)
                 }
                 nm == "map" -> {
@@ -3174,15 +3174,15 @@ private fun xarT18StRsClassify(rawTy: Any?, env: Any?, stbl: Any?): List<Any?> {
 // True when `ty` names a concrete Rust-decidable kind (used to return `false` on disjoint concrete values).
 private fun xarT18StRsKnownKindP(nm: String, ty: Any?, env: Any?, stbl: Any?): Boolean {
     return (nm == "nil" ||
-        xarStrEq2(nm, "i64", "fixnum") != null ||
+        (xarStrEq2(nm, "i64", "fixnum")) != null ||
         nm == "int" ||
-        xarStrEq2(nm, "f64", "float") != null ||
-        xarStrEq2(nm, "num", "number") != null ||
-        xarStrEq2(nm, "bool", "boolean") != null ||
+        (xarStrEq2(nm, "f64", "float")) != null ||
+        (xarStrEq2(nm, "num", "number")) != null ||
+        (xarStrEq2(nm, "bool", "boolean")) != null ||
         nm == "str" ||
         nm == "string" ||
         nm == "slice" ||
-        xarStrEq2(nm, "sym", "symbol") != null ||
+        (xarStrEq2(nm, "sym", "symbol")) != null ||
         nm == "map" ||
         (xarT18StPackedVecType(nm, "rust")) != null ||
         (xarT18StMonoNominalKey(ty, env, stbl)) != null)
@@ -3200,10 +3200,10 @@ private fun xarT18StRsKindConcrete(cls: List<Any?>, ty0: Any?, ty: Any?, nm: Str
         }
         tag == "i64" -> {
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "((" + v + ") >= -(1_i64 << 60) && (" + v + ") < (1_i64 << 60))"
                 }
-                (nm == "int" || xarStrEq2(nm, "num", "number") != null) -> {
+                (nm == "int" || (xarStrEq2(nm, "num", "number")) != null) -> {
                     return "true"
                 }
                 else -> {
@@ -3213,10 +3213,10 @@ private fun xarT18StRsKindConcrete(cls: List<Any?>, ty0: Any?, ty: Any?, nm: Str
         }
         tag == "int" -> {
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "((" + v + ") >= -(1_i128 << 60) && (" + v + ") < (1_i128 << 60))"
                 }
-                (nm == "int" || xarStrEq2(nm, "num", "number") != null) -> {
+                (nm == "int" || (xarStrEq2(nm, "num", "number")) != null) -> {
                     return "true"
                 }
                 else -> {
@@ -3226,16 +3226,16 @@ private fun xarT18StRsKindConcrete(cls: List<Any?>, ty0: Any?, ty: Any?, nm: Str
         }
         tag == "num" -> {
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "matches!(" + v + ", " + nname + "::Int(__n) if __n >= -(1_i128 << 60) && __n < (1_i128 << 60))"
                 }
                 nm == "int" -> {
                     return "matches!(" + v + ", " + nname + "::Int(_))"
                 }
-                xarStrEq2(nm, "f64", "float") != null -> {
+                (xarStrEq2(nm, "f64", "float")) != null -> {
                     return "matches!(" + v + ", " + nname + "::F64(_))"
                 }
-                xarStrEq2(nm, "num", "number") != null -> {
+                (xarStrEq2(nm, "num", "number")) != null -> {
                     return "true"
                 }
                 else -> {
@@ -3244,7 +3244,7 @@ private fun xarT18StRsKindConcrete(cls: List<Any?>, ty0: Any?, ty: Any?, nm: Str
             }
         }
         tag == "f64" -> {
-            if (xarStrEq2(nm, "f64", "float") != null || xarStrEq2(nm, "num", "number") != null) {
+            if ((xarStrEq2(nm, "f64", "float")) != null || (xarStrEq2(nm, "num", "number")) != null) {
                 return "true"
             } else {
                 return "false"
@@ -3255,10 +3255,10 @@ private fun xarT18StRsKindConcrete(cls: List<Any?>, ty0: Any?, ty: Any?, nm: Str
                 nm == "nil" -> {
                     return "(!(" + v + "))"
                 }
-                xarStrEq2(nm, "bool", "boolean") != null -> {
+                (xarStrEq2(nm, "bool", "boolean")) != null -> {
                     return "true"
                 }
-                xarStrEq2(nm, "sym", "symbol") != null -> {
+                (xarStrEq2(nm, "sym", "symbol")) != null -> {
                     return "(" + v + ")"
                 }
                 else -> {
@@ -3274,7 +3274,7 @@ private fun xarT18StRsKindConcrete(cls: List<Any?>, ty0: Any?, ty: Any?, nm: Str
             }
         }
         tag == "sym" -> {
-            if (xarStrEq2(nm, "sym", "symbol") != null) {
+            if ((xarStrEq2(nm, "sym", "symbol")) != null) {
                 return "true"
             } else {
                 return "false"
@@ -3316,25 +3316,25 @@ private fun xarT18StRsKindDyn(nm: String, v: String): String {
         nm == "map" -> {
             return "mapp(" + v + ")"
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return "fixnump(" + v + ")"
         }
         nm == "int" -> {
             return "intp(" + v + ")"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "f64p(" + v + ")"
         }
-        xarStrEq2(nm, "num", "number") != null -> {
+        (xarStrEq2(nm, "num", "number")) != null -> {
             return "numberp(" + v + ")"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "boolp(" + v + ")"
         }
         (nm == "str" || nm == "string" || nm == "slice") -> {
             return "stringp(" + v + ")"
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return "symbolp(" + v + ")"
         }
         nm == "vec" -> {
@@ -3374,7 +3374,7 @@ private fun xarT18StRsKindOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v:
                 return "(" + v + ").is_none()"
             }
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             if (itag == "bool") {
                 return "true"
             } else {
@@ -3383,10 +3383,10 @@ private fun xarT18StRsKindOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v:
         }
         itag == "i64" -> {
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "(" + v + ").map_or(false, |__n| __n >= -(1_i64 << 60) && __n < (1_i64 << 60))"
                 }
-                (nm == "int" || xarStrEq2(nm, "num", "number") != null) -> {
+                (nm == "int" || (xarStrEq2(nm, "num", "number")) != null) -> {
                     return "(" + v + ").is_some()"
                 }
                 else -> {
@@ -3396,10 +3396,10 @@ private fun xarT18StRsKindOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v:
         }
         itag == "int" -> {
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "(" + v + ").map_or(false, |__n| __n >= -(1_i128 << 60) && __n < (1_i128 << 60))"
                 }
-                (nm == "int" || xarStrEq2(nm, "num", "number") != null) -> {
+                (nm == "int" || (xarStrEq2(nm, "num", "number")) != null) -> {
                     return "(" + v + ").is_some()"
                 }
                 else -> {
@@ -3409,16 +3409,16 @@ private fun xarT18StRsKindOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v:
         }
         itag == "num" -> {
             when {
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "(" + v + ").as_ref().map_or(false, |__v| matches!(__v, " + nname + "::Int(__n) if *__n >= -(1_i128 << 60) && *__n < (1_i128 << 60)))"
                 }
                 nm == "int" -> {
                     return "(" + v + ").as_ref().map_or(false, |__v| matches!(__v, " + nname + "::Int(_)))"
                 }
-                xarStrEq2(nm, "f64", "float") != null -> {
+                (xarStrEq2(nm, "f64", "float")) != null -> {
                     return "(" + v + ").as_ref().map_or(false, |__v| matches!(__v, " + nname + "::F64(_)))"
                 }
-                xarStrEq2(nm, "num", "number") != null -> {
+                (xarStrEq2(nm, "num", "number")) != null -> {
                     return "(" + v + ").is_some()"
                 }
                 else -> {
@@ -3427,14 +3427,14 @@ private fun xarT18StRsKindOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v:
             }
         }
         itag == "bool" -> {
-            if (xarStrEq2(nm, "sym", "symbol") != null) {
+            if ((xarStrEq2(nm, "sym", "symbol")) != null) {
                 return "(" + v + ").unwrap_or(false)"
             } else {
                 return "false"
             }
         }
         itag == "f64" -> {
-            if (xarStrEq2(nm, "f64", "float") != null || xarStrEq2(nm, "num", "number") != null) {
+            if ((xarStrEq2(nm, "f64", "float")) != null || (xarStrEq2(nm, "num", "number")) != null) {
                 return "(" + v + ").is_some()"
             } else {
                 return "false"
@@ -3448,7 +3448,7 @@ private fun xarT18StRsKindOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v:
             }
         }
         itag == "sym" -> {
-            if (xarStrEq2(nm, "sym", "symbol") != null) {
+            if ((xarStrEq2(nm, "sym", "symbol")) != null) {
                 return "(" + v + ").is_some()"
             } else {
                 return "false"
@@ -3489,33 +3489,33 @@ private fun xarT18StRsAsOpt(innerTy: Any?, ty0: Any?, ty: Any?, nm: String, v: S
     val nname = xarT11NumName(stbl)
     val nom = xarT18StMonoNominalKey(ty, env, stbl)
     when {
-        (itag == "i64" && xarStrEq2(nm, "i64", "fixnum") != null) -> {
+        (itag == "i64" && (xarStrEq2(nm, "i64", "fixnum")) != null) -> {
             return "((" + v + ").as_ref().unwrap().clone())"
         }
         (itag == "i64" && nm == "int") -> {
             return "(*((" + v + ").as_ref().unwrap()) as i128)"
         }
-        (itag == "int" && xarStrEq2(nm, "i64", "fixnum") != null) -> {
+        (itag == "int" && (xarStrEq2(nm, "i64", "fixnum")) != null) -> {
             return "(*((" + v + ").as_ref().unwrap()) as i64)"
         }
         (itag == "int" && nm == "int") -> {
             return "((" + v + ").as_ref().unwrap().clone())"
         }
-        (itag == "num" && xarStrEq2(nm, "i64", "fixnum") != null) -> {
+        (itag == "num" && (xarStrEq2(nm, "i64", "fixnum")) != null) -> {
             return "(match (" + v + ").as_ref().unwrap() { " + nname + "::Int(__n) => *__n as i64, _ => panic!(\"Match narrow failed\") })"
         }
         (itag == "num" && nm == "int") -> {
             return "(match (" + v + ").as_ref().unwrap() { " + nname + "::Int(__n) => *__n, _ => panic!(\"Match narrow failed\") })"
         }
-        (itag == "num" && xarStrEq2(nm, "f64", "float") != null) -> {
+        (itag == "num" && (xarStrEq2(nm, "f64", "float")) != null) -> {
             return "(match (" + v + ").as_ref().unwrap() { " + nname + "::F64(__f) => *__f, _ => panic!(\"Match narrow failed\") })"
         }
-        (itag == "bool" && xarStrEq2(nm, "bool", "boolean") != null) -> {
+        (itag == "bool" && (xarStrEq2(nm, "bool", "boolean")) != null) -> {
             return "((" + v + ").unwrap_or(false))"
         }
-        ((itag == "f64" && xarStrEq2(nm, "f64", "float") != null) ||
+        ((itag == "f64" && (xarStrEq2(nm, "f64", "float")) != null) ||
             (itag == "str" && (nm == "str" || nm == "string" || nm == "slice")) ||
-            (itag == "sym" && xarStrEq2(nm, "sym", "symbol") != null) ||
+            (itag == "sym" && (xarStrEq2(nm, "sym", "symbol")) != null) ||
             ((itag == "hmap" || itag == "umap") && (nm == "map" || xarT15RecordP(ty) != null)) ||
             (itag == "pvec" && idet == nm) ||
             (itag == "nom" && nom != null && idet == nom)) -> {
@@ -3543,36 +3543,36 @@ private fun xarT18StRsAs(ty0: Any?, opExpr: Any?, v: String, env: Any?, stbl: An
         tag == "dyn" -> {
             return "((" + v + ").clone())"
         }
-        (tag == "i64" && xarStrEq2(nm, "i64", "fixnum") != null) -> {
+        (tag == "i64" && (xarStrEq2(nm, "i64", "fixnum")) != null) -> {
             return v
         }
         (tag == "i64" && nm == "int") -> {
             return "((" + v + ") as i128)"
         }
-        (tag == "int" && xarStrEq2(nm, "i64", "fixnum") != null) -> {
+        (tag == "int" && (xarStrEq2(nm, "i64", "fixnum")) != null) -> {
             return "((" + v + ") as i64)"
         }
         (tag == "int" && nm == "int") -> {
             return v
         }
-        (tag == "num" && xarStrEq2(nm, "i64", "fixnum") != null) -> {
+        (tag == "num" && (xarStrEq2(nm, "i64", "fixnum")) != null) -> {
             return "(match (" + v + ") { " + nname + "::Int(__n) => __n as i64, _ => panic!(\"Match narrow failed\") })"
         }
         (tag == "num" && nm == "int") -> {
             return "(match (" + v + ") { " + nname + "::Int(__n) => __n, _ => panic!(\"Match narrow failed\") })"
         }
-        (tag == "num" && xarStrEq2(nm, "f64", "float") != null) -> {
+        (tag == "num" && (xarStrEq2(nm, "f64", "float")) != null) -> {
             return "(match (" + v + ") { " + nname + "::F64(__f) => __f, _ => panic!(\"Match narrow failed\") })"
         }
-        (tag == "num" && xarStrEq2(nm, "num", "number") != null) -> {
+        (tag == "num" && (xarStrEq2(nm, "num", "number")) != null) -> {
             return v
         }
-        ((tag == "f64" && xarStrEq2(nm, "f64", "float") != null) ||
-            (tag == "bool" && xarStrEq2(nm, "bool", "boolean") != null)) -> {
+        ((tag == "f64" && (xarStrEq2(nm, "f64", "float")) != null) ||
+            (tag == "bool" && (xarStrEq2(nm, "bool", "boolean")) != null)) -> {
             return v
         }
         ((tag == "str" && (nm == "str" || nm == "string" || nm == "slice")) ||
-            (tag == "sym" && xarStrEq2(nm, "sym", "symbol") != null) ||
+            (tag == "sym" && (xarStrEq2(nm, "sym", "symbol")) != null) ||
             ((tag == "hmap" || tag == "umap") && (nm == "map" || xarT15RecordP(ty) != null)) ||
             (tag == "pvec" && det == nm) ||
             (tag == "nom" && nom != null && det == nom)) -> {

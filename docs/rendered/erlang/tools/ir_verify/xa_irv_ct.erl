@@ -1889,9 +1889,9 @@ xcb_step_simd(C, St, Ins, Idx) ->
     Fl = xcb_simd_float_p(Op),
     Three = xcb_simd_three_p(Op),
     D = al_wrap((16 + al_nth(1, Ins))),
-    Avs = case (Op =:= 79) of
+    Avs = case ((Op =:= 79) orelse (Op =:= 259)) of
         true -> [xcb_reg(St, al_nth(2, Ins))];
-        false -> case ((Op =:= 80) orelse (Op =:= 84) orelse (Op =:= 132) orelse (Op =:= 93)) of
+        false -> case ((Op =:= 80) orelse (Op =:= 84) orelse (Op =:= 132) orelse (Op =:= 93) orelse (Op =:= 260)) of
             true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
             false -> case (Op =:= 92) of
                 true -> [xcb_reg(St, D), xcb_reg(St, al_nth(2, Ins))];
@@ -1907,7 +1907,12 @@ xcb_step_simd(C, St, Ins, Idx) ->
                         (Op =:= 133) orelse
                         (Op =:= 214) orelse
                         (Op =:= 225) orelse
-                        (Op =:= 226)) of
+                        (Op =:= 226) orelse
+                        (Op =:= 253) orelse
+                        (Op =:= 254) orelse
+                        (Op =:= 255) orelse
+                        (Op =:= 256) orelse
+                        (Op =:= 258)) of
                         true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
                         false -> case (Op =:= 220) of
                             true -> [xcb_reg(St, D)];
@@ -1944,7 +1949,7 @@ xcb_step_simd(C, St, Ins, Idx) ->
         true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret operand to floating-point MIR opcode " ++ al_str(Op)));
         false -> C
     end,
-    Dst = case ((Op =:= 80) orelse (Op =:= 84) orelse (Op =:= 132) orelse (Op =:= 93)) of
+    Dst = case ((Op =:= 80) orelse (Op =:= 84) orelse (Op =:= 132) orelse (Op =:= 93) orelse (Op =:= 260)) of
         true -> al_nth(1, Ins);
         false -> D
     end,
@@ -1952,7 +1957,12 @@ xcb_step_simd(C, St, Ins, Idx) ->
         true -> {values, C1, xcb_set_flags(St, xct_s(R), nil), 0, nil};
         false -> case (Op =:= 94) of
             true -> {values, C1, xcb_set(St, Dst, xct_join(al_car(Avs2), al_nth(1, Avs2))), 0, nil};
-            false -> case ((Op =:= 79) orelse (Op =:= 80) orelse (Op =:= 152) orelse (Op =:= 164)) of
+            false -> case ((Op =:= 79) orelse
+                (Op =:= 80) orelse
+                (Op =:= 152) orelse
+                (Op =:= 164) orelse
+                (Op =:= 259) orelse
+                (Op =:= 260)) of
                 true -> {values, C1, xcb_set(St, Dst, al_car(Avs2)), 0, nil};
                 false -> {values, C1, xcb_set(St, Dst, R), 0, nil}
             end
@@ -2023,7 +2033,31 @@ xcb_fma_p(Op) ->
 xcb_simd_three_p(Op) ->
     xav_list_any_p(
         fun(X) -> (X =:= Op) end,
-        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
+        [
+            108,
+            109,
+            110,
+            113,
+            123,
+            124,
+            125,
+            129,
+            130,
+            131,
+            161,
+            162,
+            172,
+            174,
+            175,
+            176,
+            212,
+            213,
+            249,
+            250,
+            251,
+            252,
+            257
+        ]
     ).
 
 %% Modeled SIMD register opcodes.
@@ -2083,7 +2117,14 @@ xcb_simd_op_p(Op) ->
                             239,
                             240,
                             241,
-                            242
+                            242,
+                            253,
+                            254,
+                            255,
+                            256,
+                            258,
+                            259,
+                            260
                         ]
                     )
             end

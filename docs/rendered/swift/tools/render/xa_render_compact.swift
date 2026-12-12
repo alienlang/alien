@@ -355,17 +355,17 @@ func xarCompactExprCtx(_ expr: Any?, _ bound: Any?, _ stbl: Any?, _ modCtx: Any?
             return (xarCompactExprCtx(hd, bound, stbl, modCtx), xarCompactExprListCtx(args, bound, stbl, modCtx, nil))
         } else {
             let hn = String(hd)
-            if xarStrEq2(hn, "quote", "__xa_vec_lit") != nil {
+            if (xarStrEq2(hn, "quote", "__xa_vec_lit")) != nil {
                 return expr
             } else if (hn == "quasiquote" && xarProperListLen(args) == 1) {
                 return [hd, xarCompactQqCtx(args.0, 1, bound, stbl, modCtx)]
-            } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1)) {
+            } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1)) {
                 let vars = args.0
                 let prod2 = xarCompactExprCtx(cadr(args), bound, stbl, modCtx)
                 let bound2 = xarCompactBindVarList(vars, bound)
                 let body2 = xarCompactExprListCtx(cddr(args), bound2, stbl, modCtx, nil)
                 return ("bind", (vars, (prod2, body2)))
-            } else if (xarStrEq2(hn, "let", "par-let") != nil && pairp(args) && xarProperListP(args.0) != nil) {
+            } else if ((xarStrEq2(hn, "let", "par-let")) != nil && pairp(args) && xarProperListP(args.0) != nil) {
                 let (bnds2, bound2) = xarCompactLetBndsCtx(args.0, bound, bound, stbl, modCtx, nil)
                 return ((hn == "par-let" ? "par-let" : "let"), (bnds2, xarCompactExprListCtx(args.1, bound2, stbl, modCtx, nil)))
             } else if (hn == "let*" && pairp(args) && xarProperListP(args.0) != nil) {
@@ -387,7 +387,7 @@ func xarCompactExprCtx(_ expr: Any?, _ bound: Any?, _ stbl: Any?, _ modCtx: Any?
                 return ("recv-match", xarCompactRecvClausesCtx(args, bound, stbl, modCtx, nil))
             } else if (hn == "pack-dyn" && pairp(args) && pairp(args.1)) {
                 return (hd, (args.0, xarCompactExprListCtx(args.1, bound, stbl, modCtx, nil)))
-            } else if xarStrEq2(hn, "with-arena", "->>") != nil {
+            } else if (xarStrEq2(hn, "with-arena", "->>")) != nil {
                 return (hd, xarCompactExprListCtx(args, bound, stbl, modCtx, nil))
             } else if (hn == "make-map" && args == nil) {
                 if ((bound.index(forKey: "make-map") != nil) || (bound.index(forKey: "map") != nil)) {
@@ -417,7 +417,7 @@ func xarCompactTopFormCtxB(_ f: Any?, _ topBound: Any?, _ stbl: Any?, _ modCtx: 
             xarFnHdrP(cadr(f)) != nil) {
             let (_fsym, _fraw, tps0) = xarSplitFnHdr(cadr(f))
             let (tps, evs) = xarPartitionTparams(tps0)
-            let nhd = (xarStrEq2(hn, "defun", "def") != nil ? "def" : "def-")
+            let nhd = ((xarStrEq2(hn, "defun", "def")) != nil ? "def" : "def-")
             let fname = cadr(f)
             let tpset = (tps == nil ? nil : xarTparamStrsToSet(tps, [:]))
             let evset = (evs == nil ? nil : xarTparamStrsToSet(evs, [:]))
@@ -440,7 +440,7 @@ func xarCompactTopFormCtxB(_ f: Any?, _ topBound: Any?, _ stbl: Any?, _ modCtx: 
             let body = cddr(f).1
             let bound = xarCompactBindParams(params, topBound)
             return (f.0, (cadr(f), (params, xarCompactExprListCtx(body, bound, stbl, modCtx, nil))))
-        } else if (xarStrEq2(hn, "defstruct", "struct") != nil &&
+        } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil &&
             flen >= 2 &&
             (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
             return ("struct", f.1)
@@ -450,7 +450,7 @@ func xarCompactTopFormCtxB(_ f: Any?, _ topBound: Any?, _ stbl: Any?, _ modCtx: 
             return f
         } else if xarT21aNewtypeFormP(f) != nil {
             return f
-        } else if xarStrEq2(hn, "export", "import") != nil {
+        } else if (xarStrEq2(hn, "export", "import")) != nil {
             return f
         } else if (hn == "module" && flen >= 2 && symbolp(cadr(f))) {
             let mpfx = stringDowncase(String(cadr(f)))
@@ -562,7 +562,7 @@ func xarFmtCompactFlatLoop(_ stk: Any?, _ out: Any?) -> Any? {
             } else if (symbolp(item.0) &&
                 (item.0 == "fn" || item.0 == "function") &&
                 xarProperListLen(item) == 4 &&
-                xarEffSpecValidP(nth(3, item)) != nil &&
+                (xarEffSpecValidP(nth(3, item))) != nil &&
                 (cadr(item) == nil || (nth(3, item)) == nil)) {
                 let pitem = cadr(item)
                 let ritem = nth(2, item)
@@ -713,7 +713,7 @@ func xarFmtCompactDefun(_ hn: Any?, _ node: Any?, _ col: Any?) -> Any? {
     let hdr1 = (hasRet != nil ? hdr0 + " -> " + xarFmtCompactFlat(cadr(rest)) : hdr0)
     let rest1 = (hasRet != nil ? cddr(rest) : rest)
     let hasCap = (pairp(rest1) &&
-        (xarCapSpecValidEvP(rest1.0, evset) != nil || xarT18bEffArgP(rest1.0) != nil) &&
+        ((xarCapSpecValidEvP(rest1.0, evset)) != nil || xarT18bEffArgP(rest1.0) != nil) &&
         pairp(rest1.1))
     let hdr = (hasCap != nil ? hdr1 + " " + xarFmtCompactFlat(rest1.0) : hdr1)
     let body = (hasCap != nil ? rest1.1 : rest1)
@@ -842,22 +842,22 @@ func xarFmtCompactNode(_ node: Any?, _ col: Any?) -> Any? {
                     let bcol = col + 2
                     let sep = "\n" + xarSpacesLoop(bcol, nil)
                     return "(" + hn + xarT15CompactRecordItems(node.1, bcol, sep, nil) + ")"
-                } else if (xarStrEq2(hn, "fn", "function") != nil &&
+                } else if ((xarStrEq2(hn, "fn", "function")) != nil &&
                     ((len == 3 && cadr(node) == nil) ||
                         (len == 4 &&
-                            xarEffSpecValidP(nth(3, node)) != nil &&
+                            (xarEffSpecValidP(nth(3, node))) != nil &&
                             (cadr(node) == nil || (nth(3, node)) == nil)))) {
                     let bcol = col + 2
                     let sep = "\n" + xarSpacesLoop(bcol, nil)
                     let pS = (cadr(node) == nil ? " ()" : sep + xarFmtCompactNode(cadr(node), bcol))
                     let rS = xarFmtCompactNode(nth(2, node), bcol)
-                    let eS = (len == 4 ? sep + ((nth(3, node)) == nil ? "()" : xarFmtCompactNode(nth(3, node), bcol)) : "")
+                    let eS = (len == 4 ? sep + (((nth(3, node)) == nil ? "()" : xarFmtCompactNode(nth(3, node), bcol))) : "")
                     return "(" + hn + pS + sep + rS + eS + ")"
                 } else if ((hn == "let" || hn == "par-let" || hn == "let*") &&
                     len >= 2 &&
                     xarProperListP(cadr(node)) != nil) {
                     return xarFmtCompactLet(hn, node, col)
-                } else if (xarStrEq2(hn, "bind", "mv-let") != nil && len >= 3) {
+                } else if ((xarStrEq2(hn, "bind", "mv-let")) != nil && len >= 3) {
                     return xarFmtCompactBind(hn, node, col)
                 } else if (hn == "if" && (len == 3 || len == 4)) {
                     return xarFmtCompactIf(node, col)
@@ -865,7 +865,7 @@ func xarFmtCompactNode(_ node: Any?, _ col: Any?) -> Any? {
                     let bcol = col + 2
                     let sep = "\n" + xarSpacesLoop(bcol, nil)
                     return "(cond" + xarFmtCompactClauses(node.1, bcol, sep, nil) + ")"
-                } else if (xarStrEq2(hn, "case", "match") != nil && len >= 2) {
+                } else if ((xarStrEq2(hn, "case", "match")) != nil && len >= 2) {
                     let scrut = cadr(node)
                     let sflat = xarFmtCompactFlat(scrut)
                     let scol = col + (Int64(hn.count) + 2)
@@ -1187,7 +1187,7 @@ func xarCsBarTokP(_ s: Any?, _ i: Any?, _ end: Any?) -> Any? {
 }
 
 func xarCsDecodeSym(_ s: Any?, _ i: Any?, _ end: Any?) -> Any? {
-    if xarCsBarTokP(s, i, end) != nil {
+    if (xarCsBarTokP(s, i, end)) != nil {
         return stringDowncase(xarCsBarNameLoop(s, i + 1, end - 1, nil))
     } else {
         return stringDowncase(sub(s, i, end))
@@ -1200,7 +1200,7 @@ func xarCsBindableSym(_ s: Any?, _ i: Any?, _ end: Any?) -> Any? {
     let len = end - i
     if len <= 0 {
         return nil
-    } else if xarCsBarTokP(s, i, end) != nil {
+    } else if (xarCsBarTokP(s, i, end)) != nil {
         let low = stringDowncase(xarCsBarNameLoop(s, i + 1, end - 1, nil))
         if low == "_" {
             return nil
@@ -1226,7 +1226,7 @@ func xarCsBindableSym(_ s: Any?, _ i: Any?, _ end: Any?) -> Any? {
             return nil
         } else {
             let low = stringDowncase(sub(s, i, end))
-            if xarStrEq2(low, "nil", "t") != nil {
+            if (xarStrEq2(low, "nil", "t")) != nil {
                 return nil
             } else {
                 return low
@@ -1293,7 +1293,7 @@ func xarCsCloseFrame(_ stk: Any?) -> Any? {
             if (pk == "expr" &&
                 par[1] >= 1 &&
                 par[5] == nil &&
-                !(xarCsMSymIn(fk, params, paramPair, bnd, bnds, bndsStar, pat) != nil)) {
+                !((xarCsMSymIn(fk, params, paramPair, bnd, bnds, bndsStar, pat)) != nil)) {
                 return rem
             } else {
                 let fextra = fr[4]
@@ -1308,7 +1308,7 @@ func xarCsCloseFrame(_ stk: Any?) -> Any? {
                         return fextra
                     } else if (fk == "bnd" && pk == "bnds-star") {
                         return fextra
-                    } else if (xarCsMSymIn(fk, bnds, bndsStar) != nil && xarCsMSymIn(pk, `let`, parLet, letStar) != nil) {
+                    } else if ((xarCsMSymIn(fk, bnds, bndsStar)) != nil && (xarCsMSymIn(pk, `let`, parLet, letStar)) != nil) {
                         return fextra
                     } else if (fk == "pat" && pk == "match-cl") {
                         return fextra
@@ -1319,9 +1319,9 @@ func xarCsCloseFrame(_ stk: Any?) -> Any? {
                 let ne = ({
                     if (fk == "params" && pk == "bind") {
                         return fextra
-                    } else if (fk == "param-pair" && xarCsMSymIn(pk, params, bnd) != nil) {
+                    } else if (fk == "param-pair" && (xarCsMSymIn(pk, params, bnd)) != nil) {
                         return fextra
-                    } else if (fk == "bnd" && xarCsMSymIn(pk, bnds, bndsStar) != nil) {
+                    } else if (fk == "bnd" && (xarCsMSymIn(pk, bnds, bndsStar)) != nil) {
                         return fextra
                     } else if (fk == "pat" && pk == "pat") {
                         return fextra
@@ -1499,7 +1499,7 @@ func xarCsHandleAtom(_ src: Any?, _ i: Any?, _ end: Any?, _ n: Any?, _ topfns: A
             } else if (fk == "expr" && fidx == 0) {
                 let hn = xarCsDecodeSym(src, i, end)
                 let isBar = xarCsBarTokP(src, i, end)
-                if xarPjtrMStrIn(hn, "quote", "export", "import", ":type") != nil {
+                if (xarPjtrMStrIn(hn, "quote", "export", "import", ":type")) != nil {
                     return (([fk, 1, 1, fbound, fextra, nil, 0], rem), spanStart, out)
                 } else if hn == "pack-dyn" {
                     return ((["pack-dyn", 1, 0, fbound, fextra, nil, 0], rem), spanStart, out)
@@ -1520,7 +1520,7 @@ func xarCsHandleAtom(_ src: Any?, _ i: Any?, _ end: Any?, _ n: Any?, _ topfns: A
                     } else {
                         return ((nfr, rem), spanStart, out)
                     }
-                } else if xarPjtrMStrIn(
+                } else if (xarPjtrMStrIn(
                     hn,
                     "defun",
                     "def",
@@ -1540,7 +1540,7 @@ func xarCsHandleAtom(_ src: Any?, _ i: Any?, _ end: Any?, _ n: Any?, _ topfns: A
                     "struct",
                     "data",
                     "type"
-                ) != nil {
+                )) != nil {
                     let nfr = xarPjtrMStrCase(
                         hn,
                         ("defun"("def", "defun-local", "def-", "defmacro"))(["defun", 1, 0, fbound, fextra, nil, 0]),
@@ -1807,7 +1807,7 @@ func xarMnormCheckAlts(_ alts: Any?, _ vars: Any?, _ ref: Any?) -> Any? {
         return true
     } else {
         let vs = xarMnormAltVars(alts.0, vars, [:])
-        if (Int64(vs.count) == Int64(ref.count) && xarMapSameKeysLoop(mapKeys(vs), ref) != nil) {
+        if (Int64(vs.count) == Int64(ref.count) && (xarMapSameKeysLoop(mapKeys(vs), ref)) != nil) {
             return xarMnormCheckAlts(alts.1, vars, ref)
         } else {
             fatalError("Match error: or-pattern alternatives must bind identical variables")
@@ -1836,7 +1836,7 @@ func xarMnormDisjointP(_ p1: Any?, _ p2: Any?, _ vars: Any?) -> Any? {
     let c2 = xarMnormCtor(p2, vars)
     if (c1 != nil && c2 != nil) {
         if c1 == c2 {
-            return (pairp(p1) && pairp(p2) && xarMnormDisjointListP(p1.1, p2.1, vars) != nil)
+            return (pairp(p1) && pairp(p2) && (xarMnormDisjointListP(p1.1, p2.1, vars)) != nil)
         } else {
             return true
         }
@@ -1875,8 +1875,8 @@ func xarMnormDisjointP(_ p1: Any?, _ p2: Any?, _ vars: Any?) -> Any? {
         } else {
             return true
         }
-    } else if ((xarMnormSeqKindP(p1, "list") != nil && xarMnormSeqKindP(p2, "vec") != nil) ||
-        (xarMnormSeqKindP(p1, "vec") != nil && xarMnormSeqKindP(p2, "list") != nil)) {
+    } else if (((xarMnormSeqKindP(p1, "list")) != nil && (xarMnormSeqKindP(p2, "vec")) != nil) ||
+        ((xarMnormSeqKindP(p1, "vec")) != nil && (xarMnormSeqKindP(p2, "list")) != nil)) {
         return true
     } else {
         return nil
@@ -1892,7 +1892,7 @@ func xarMnormSeqKindP(_ p: Any?, _ kind: Any?) -> Any? {
 func xarMnormDisjointListP(_ ps1: Any?, _ ps2: Any?, _ vars: Any?) -> Any? {
     if (!pairp(ps1) || !pairp(ps2)) {
         return nil
-    } else if xarMnormDisjointP(ps1.0, ps2.0, vars) != nil {
+    } else if (xarMnormDisjointP(ps1.0, ps2.0, vars)) != nil {
         return true
     } else {
         return xarMnormDisjointListP(ps1.1, ps2.1, vars)
@@ -1903,7 +1903,7 @@ func xarMnormDisjointListP(_ ps1: Any?, _ ps2: Any?, _ vars: Any?) -> Any? {
 func xarMnormAltsDisjointP(_ alts: Any?, _ vars: Any?) -> Any? {
     if alts == nil {
         return true
-    } else if xarMnormDisjointAllP(alts.0, alts.1, vars) != nil {
+    } else if (xarMnormDisjointAllP(alts.0, alts.1, vars)) != nil {
         return xarMnormAltsDisjointP(alts.1, vars)
     } else {
         return nil
@@ -1914,7 +1914,7 @@ func xarMnormAltsDisjointP(_ alts: Any?, _ vars: Any?) -> Any? {
 func xarMnormDisjointAllP(_ p: Any?, _ ps: Any?, _ vars: Any?) -> Any? {
     if ps == nil {
         return true
-    } else if xarMnormDisjointP(p, ps.0, vars) != nil {
+    } else if (xarMnormDisjointP(p, ps.0, vars)) != nil {
         return xarMnormDisjointAllP(p, ps.1, vars)
     } else {
         return nil
@@ -1932,7 +1932,7 @@ func xarMnormBadOrP(_ pat: Any?, _ vars: Any?, _ lang: Any?, _ hasg: Any?) -> An
         Int64((xarMnormAltVars(pat, vars, [:])).count) > 0 &&
         hasg != nil &&
         (lang == "rust" || lang == "erl") &&
-        !(xarMnormAltsDisjointP(pat.1, vars) != nil)) {
+        !((xarMnormAltsDisjointP(pat.1, vars)) != nil)) {
         return true
     } else {
         return xarMnormBadOrListP(pat.1, vars, lang, hasg)
@@ -1943,7 +1943,7 @@ func xarMnormBadOrP(_ pat: Any?, _ vars: Any?, _ lang: Any?, _ hasg: Any?) -> An
 func xarMnormBadOrListP(_ pats: Any?, _ vars: Any?, _ lang: Any?, _ hasg: Any?) -> Any? {
     if !pairp(pats) {
         return nil
-    } else if xarMnormBadOrP(pats.0, vars, lang, hasg) != nil {
+    } else if (xarMnormBadOrP(pats.0, vars, lang, hasg)) != nil {
         return true
     } else {
         return xarMnormBadOrListP(pats.1, vars, lang, hasg)
@@ -1971,7 +1971,7 @@ func xarMnormClauses(_ cls: Any?, _ vars: Any?, _ lang: Any?, _ racc: Any?) -> A
             return xarMnormClauses(cls.1, vars, lang, (("_", cl.1), racc))
         } else {
             xarMnormCheckPat(pat, vars)
-            if xarMnormBadOrP(pat, vars, lang, hasg) != nil {
+            if (xarMnormBadOrP(pat, vars, lang, hasg)) != nil {
                 fatalError("Match error: " + lang + " rendering does not support a guarded variable-binding or-pattern" + " with overlapping alternatives")
             }
             return xarMnormClauses(cls.1, vars, lang, (cl, racc))
@@ -2115,7 +2115,7 @@ func xarPyHasParamAnnLoop(_ body: Any?, _ i: Any?, _ n: Any?) -> Any? {
         let nl = bytesFindByte(body, i, 10)
         let eol = (nl < 0 ? n : nl)
         let llen = eol - i
-        if (llen >= 6 && stringEqAt(body, i, "def ") != nil) {
+        if (llen >= 6 && (stringEqAt(body, i, "def ")) != nil) {
             let lp = bytesFindByte(body, i + 4, 40)
             if (lp >= 0 && lp < eol) {
                 let col = stringFind(body, ": ", lp + 1)
@@ -2135,7 +2135,7 @@ func xarPyHasParamAnnLoop(_ body: Any?, _ i: Any?, _ n: Any?) -> Any? {
             let col = stringFind(body, ": ", i)
             if (col > i &&
                 col < eol &&
-                xarPyIdentSpanP(body, i, col) != nil &&
+                (xarPyIdentSpanP(body, i, col)) != nil &&
                 ({
                     let eqp = stringFind(body, " = ", col + 2)
                     return (eqp >= 0 && eqp < eol)
@@ -2155,19 +2155,19 @@ func xarPyHasParamAnnLoop(_ body: Any?, _ i: Any?, _ n: Any?) -> Any? {
 /// `from __future__ import annotations`.
 func xarPyNeedsFutureAnnP(_ body: Any?, _ stbl: Any?) -> Any? {
     return ((stbl.index(forKey: "__has_type_alias") != nil) ||
-        xarStrContainsP(body, "Callable[") != nil ||
-        xarStrContainsP(body, "Future[") != nil ||
-        xarStrContainsP(body, ": Any") != nil ||
-        xarStrContainsP(body, "-> Any") != nil ||
-        xarStrContainsP(body, "[Any") != nil ||
-        xarStrContainsP(body, ", Any") != nil ||
-        xarStrContainsP(body, "Any |") != nil ||
-        xarStrContainsP(body, ": Pid") != nil ||
-        xarStrContainsP(body, "-> Pid") != nil ||
-        xarStrContainsP(body, "[Pid") != nil ||
-        xarStrContainsP(body, ", Pid") != nil ||
-        xarStrContainsP(body, ") -> ") != nil ||
-        xarPyHasParamAnnLoop(body, 0, Int64(body.count)) != nil)
+        (xarStrContainsP(body, "Callable[")) != nil ||
+        (xarStrContainsP(body, "Future[")) != nil ||
+        (xarStrContainsP(body, ": Any")) != nil ||
+        (xarStrContainsP(body, "-> Any")) != nil ||
+        (xarStrContainsP(body, "[Any")) != nil ||
+        (xarStrContainsP(body, ", Any")) != nil ||
+        (xarStrContainsP(body, "Any |")) != nil ||
+        (xarStrContainsP(body, ": Pid")) != nil ||
+        (xarStrContainsP(body, "-> Pid")) != nil ||
+        (xarStrContainsP(body, "[Pid")) != nil ||
+        (xarStrContainsP(body, ", Pid")) != nil ||
+        (xarStrContainsP(body, ") -> ")) != nil ||
+        (xarPyHasParamAnnLoop(body, 0, Int64(body.count))) != nil)
 }
 
 /// Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
@@ -2219,8 +2219,8 @@ func xarRenderProgramDispatch(_ forms: Any?, _ lang: Any?, _ annotate: Any?, _ c
             )
             let banner1 = ({
                 if (lang == "py" &&
-                    !(xarStrContainsP(banner0, "from __future__ import annotations") != nil) &&
-                    xarPyNeedsFutureAnnP(body, stbl) != nil) {
+                    !((xarStrContainsP(banner0, "from __future__ import annotations")) != nil) &&
+                    (xarPyNeedsFutureAnnP(body, stbl)) != nil) {
                     return banner0 + "from __future__ import annotations\n"
                 } else {
                     return banner0

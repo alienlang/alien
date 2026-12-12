@@ -2606,6 +2606,7 @@ def xav_amir_clob_dead_mask(ins: list[Any], prev_ins, c0: int, spill: bool, rsp:
         al_num_eq(op, 70) or
         al_num_eq(op, 80) or
         al_num_eq(op, 93) or
+        al_num_eq(op, 260) or
         al_truthy(xav_amir_setcc_zext_p(ins, prev_ins)) or
         ((al_num_eq(op, 24) or al_num_eq(op, 27) or al_num_eq(op, 163)) and
             al_equal(xav_i1(ins), xav_i2(ins)))):
@@ -3918,7 +3919,7 @@ def xav_amir_cfi_slot_elig_p(st: XaiAmirSt, base: int, disp) -> bool:
                                                 al_bool((al_wrap((ea + 8)) <= -16)) and
                                                 (
                                                     al_bool(al_num_eq((xav_cfm_get(al_at(st, 16), ea) & 5), 0)) and
-                                                    (al_bool((tag is None)) or al_eq(tag, sym("nfx")))
+                                                    (al_bool((tag is None)) or (al_eq(tag, sym("nfx")) or al_eq(tag, sym("nfx-nil"))))
                                                 )
                                             )
                                         )

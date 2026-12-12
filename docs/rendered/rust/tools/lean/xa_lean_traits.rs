@@ -538,7 +538,7 @@ fn xal_t9c_rw_trait_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec
                     } else {
                         cons(true, vec![cons(head(e), al_at(ar, 0)), rt])
                     } } else { (if (!(al_truthy(&(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7)))) ||
-                        al_truthy(&(xal_t9c_container_ty_p(rty, al_at(ctx, 7)))))) { cons(None, concat("Trait error: unconstrained trait method call ", hn)) } else { (if (!(al_at(ctx, 2)).contains_key(concat(tlow, "/", rkey))) { cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rkey)) } else { cons(true, vec![cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt]) }) }) })
+                        al_truthy(&(xal_t9c_container_ty_p(rty, al_at(ctx, 7)))))) { cons(None, concat("Trait error: unconstrained trait method call ", hn)) } else { (if (!((al_at(ctx, 2)).contains_key(concat(tlow, "/", rkey)))) { cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rkey)) } else { cons(true, vec![cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt]) }) }) })
                 )
             }
         )

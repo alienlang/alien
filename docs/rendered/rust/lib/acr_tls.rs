@@ -3032,10 +3032,10 @@ pub mod acr_tls {
                             (
                                 (tkt0.len() > 32) &&
                                 (
-                                    (!(tls_psk_decode_client_ticket(
+                                    (!((tls_psk_decode_client_ticket(
                                         (&tkt0[32..tkt0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                                         1796577727
-                                    )).is_none()) &&
+                                    )).is_none())) &&
                                     (
                                         (tkt1.len() > 32) &&
                                         (
@@ -3044,10 +3044,10 @@ pub mod acr_tls {
                                                 1796577727
                                             )).is_none() &&
                                             (
-                                                (!(tls_psk_decode_client_ticket(
+                                                (!((tls_psk_decode_client_ticket(
                                                     (&tkt1[32..tkt1.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                                                     1796577728
-                                                )).is_none()) &&
+                                                )).is_none())) &&
                                                 (
                                                     (!half.is_none()) &&
                                                     (

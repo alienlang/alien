@@ -300,8 +300,8 @@ func xaBeX64EmitFcmpFlags(_ args: Any?, _ valtbl: Any?, _ locMap: Any?, _ vmap: 
     let rem = (hasPred != nil ? args.1 : args)
     let opA = nth(0, rem)
     let opB = nth(1, rem)
-    let f32P = (xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32") != nil ||
-        xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32") != nil)
+    let f32P = ((xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32")) != nil ||
+        (xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32")) != nil)
     let swapP = (pred == "olt" ||
         pred == "lt" ||
         pred == "ole" ||
@@ -512,7 +512,7 @@ func xaBeX64EmitTcLoad(_ dstXloc: Any?, _ args: Any?, _ d0Ty: Any?, _ locMap: An
     let opIdx = (hasIdx != nil ? nth(1, rem) : nil)
     let idxImm = (hasIdx != nil &&
         xaAirVOpTag(opIdx) == "imm-i" &&
-        xaBeX64I32Fits(off + (8 * xaAirVOpArg1(opIdx))) != nil)
+        (xaBeX64I32Fits(off + (8 * xaAirVOpArg1(opIdx)))) != nil)
     let effOff = (idxImm != nil ? off + (8 * xaAirVOpArg1(opIdx)) : off)
     if (!(hasIdx != nil) || idxImm != nil) {
         if xaAirVFloatTypeP(d0Ty) != nil {
@@ -593,7 +593,7 @@ func xaBeX64EmitTcStore(_ args: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, 
     } else {
         let opIdx = nth(1, rem)
         let opV = nth(2, rem)
-        let idxImm = (xaAirVOpTag(opIdx) == "imm-i" && xaBeX64I32Fits(off + (8 * xaAirVOpArg1(opIdx))) != nil)
+        let idxImm = (xaAirVOpTag(opIdx) == "imm-i" && (xaBeX64I32Fits(off + (8 * xaAirVOpArg1(opIdx)))) != nil)
         let vg = (xaAirVOpTag(opV) == "var" ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opV), locMap, vmap, fr)) : -1)
         let mty = (hasTy != nil ? String(xaAirVOpArg1(args.0)) : "i64")
         if idxImm != nil {
@@ -1344,7 +1344,7 @@ private func xaBeX64FpxSave(_ xs: Any?, _ off: Any?, _ save: Any?, _ fr: Any?, _
 private func xaBeX64F16Widen(_ vecP: Any?, _ dst: Any?, _ a: Any?, _ hi: Any?, _ lm: Any?, _ vm: Any?, _ fr: Any?, _ dm: Any?, _ st: Any?) -> Any? {
     let dx = xaBeX64OpXmmId(dst)
     let r = (dx >= 0 ? dx : xaBeX64PickXmmTemp(nil))
-    let saved = ((dx < 0 && !(xaBeX64XmmFreeP(fr, r) != nil)) ? [r] : nil)
+    let saved = ((dx < 0 && !((xaBeX64XmmFreeP(fr, r)) != nil)) ? [r] : nil)
     let nb = (xaBeX64FrHasSimd(fr) != nil ? 32 : 16)
     let s = ({
         if saved != nil {
@@ -1382,7 +1382,7 @@ private func xaBeX64F16Widen(_ vecP: Any?, _ dst: Any?, _ a: Any?, _ hi: Any?, _
 /// Narrow one lane and canonicalize every half NaN in the integer domain, ignoring the converted NaN's sign/payload.
 private func xaBeX64F16NarrowS(_ dst: Any?, _ x: Any?, _ lm: Any?, _ vm: Any?, _ fr: Any?, _ dm: Any?, _ st: Any?) -> Any? {
     let r = xaBeX64PickXmmTemp(nil)
-    let saved = (xaBeX64XmmFreeP(fr, r) != nil ? nil : [r])
+    let saved = ((xaBeX64XmmFreeP(fr, r)) != nil ? nil : [r])
     let nb = (xaBeX64FrHasSimd(fr) != nil ? 32 : 16)
     let nan = xaBeX64NewLbl(".Lf16nan_", st)
     let done = xaBeX64NewLbl(".Lf16ok_", nan.1)
@@ -1492,10 +1492,10 @@ func xaBeX64EmitHwFmaEx(_ packedP: Any?, _ subP: Any?, _ ety: Any?, _ dst: Any?,
         }
     }())
     let saved = xaAppendFast(
-        ((dx < 0 && !(xaBeX64XmmFreeP(fr, rd) != nil)) ? [rd] : nil),
+        ((dx < 0 && !((xaBeX64XmmFreeP(fr, rd)) != nil)) ? [rd] : nil),
         xaAppendFast(
-            ((saveA != nil && !(xaBeX64XmmFreeP(fr, ra) != nil)) ? [ra] : nil),
-            ((saveB != nil && !(xaBeX64XmmFreeP(fr, rb) != nil)) ? [rb] : nil)
+            ((saveA != nil && !((xaBeX64XmmFreeP(fr, ra)) != nil)) ? [ra] : nil),
+            ((saveB != nil && !((xaBeX64XmmFreeP(fr, rb)) != nil)) ? [rb] : nil)
         )
     )
     let nb = xaListLen(saved) * ((xaBeX64FrHasSimd(fr) != nil ? 32 : 16))
@@ -1987,8 +1987,8 @@ func xaBeX64EmitSelBranch(_ d0Xloc: Any?, _ opC: Any?, _ opT: Any?, _ opF: Any?,
 func xaBeX64EmitSelect(_ d0Xloc: Any?, _ opC: Any?, _ opT: Any?, _ opF: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     let dg = xaBeX64OpGprId(d0Xloc)
     if !(dg >= 0 &&
-        xaBeX64SelArmOkP(opT, locMap, vmap, fr) != nil &&
-        xaBeX64SelArmOkP(opF, locMap, vmap, fr) != nil) {
+        (xaBeX64SelArmOkP(opT, locMap, vmap, fr)) != nil &&
+        (xaBeX64SelArmOkP(opF, locMap, vmap, fr)) != nil) {
         return xaBeX64EmitSelBranch(d0Xloc, opC, opT, opF, locMap, vmap, fr, dataMap, st)
     } else {
         let tg = xaBeX64SelOpGpr(opT, locMap, vmap, fr)
@@ -2637,7 +2637,7 @@ func xaBeX64VFastExtract(_ srcOp: Any?, _ k: Any?, _ d0Xloc: Any?, _ d0Ty: Any?,
 /// Whether a SIMD instruction touches a 32-byte vector (its result, stored value or movemask source), whose only
 /// lowering is the register-resident fast path: the 16-byte memory-staged paths would silently truncate it.
 func xaBeX64VWideInstP(_ opstr: Any?, _ args: Any?, _ d0Ty: Any?, _ valtbl: Any?) -> Any? {
-    return (xaBeX64WideTyP(d0Ty) != nil || xaBeX64WideOpsP(args, valtbl) != nil)
+    return (xaBeX64WideTyP(d0Ty) != nil || (xaBeX64WideOpsP(args, valtbl)) != nil)
 }
 
 /// Memory-staged `v.extract` from a source of at most 16 bytes in any location (spilled vector, integer lane, 16-byte

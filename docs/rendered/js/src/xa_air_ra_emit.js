@@ -4570,7 +4570,7 @@ function xaAirRaLxRecoalLoop(ivs, cx, locMap, occ, used) {
         (al_vec_ref(iv, 7n) === null) &&
         (xaAirRaIvTied2(iv) === null) &&
         (xaAirRaIvCroot(iv) === null) &&
-        (!(al_vec_ref(cx, 13n)).has(vid)))
+        (!((al_vec_ref(cx, 13n)).has(vid))))
         ? (locMap.get(vid) ?? null)
         : null
     );

@@ -447,7 +447,7 @@ private fun xaAcrX64AndroidStubLoop(ir: Any?, acc: Any?): Any? {
         ir == null -> {
             return reverse(acc)
         }
-        (ir.first.first == 0L && xaAcrAndroidBlockedStubP(nth(1L, ir.first)) != null) -> {
+        (ir.first.first == 0L && (xaAcrAndroidBlockedStubP(nth(1L, ir.first))) != null) -> {
             return xaAcrX64AndroidStubLoop(
                 xaAcrX64DropToRet(ir.second),
                 Pair(listOf(21L), Pair(listOf(4L, 0L, -38L), Pair(ir.first, acc)))
@@ -485,7 +485,7 @@ private fun xaAcrA64AndroidStubLoop(ir: Any?, acc: Any?): Any? {
         ir == null -> {
             return reverse(acc)
         }
-        (ir.first.first == "lbl" && xaAcrAndroidBlockedStubP(nth(1L, ir.first)) != null) -> {
+        (ir.first.first == "lbl" && (xaAcrAndroidBlockedStubP(nth(1L, ir.first))) != null) -> {
             return xaAcrA64AndroidStubLoop(
                 xaAcrA64DropToRet(ir.second),
                 Pair(listOf("ret"), Pair(listOf("movn", 0L, 37L, 0L), Pair(ir.first, acc)))

@@ -1939,15 +1939,18 @@ def xa_be_x64_lbl_tail_map(xs, m):
         return xa_be_x64_lbl_tail_map(tail(xs), (map_put(m, nth(1, ins), tail(xs)) if al_num_eq(head(ins), 0) else m))
 
 # Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+# Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 # local
 def xa_be_x64_r11_dead_wl(cur, wl, lbl_m, defs, seen, budget: int):
     if (budget <= 0):
         return None
-    elif (cur is None):
+    elif al_eq(cur, sym("done")):
         if (wl is None):
             return True
         else:
             return xa_be_x64_r11_dead_wl(head(wl), tail(wl), lbl_m, defs, seen, al_wrap((budget - 1)))
+    elif (cur is None):
+        return None
     else:
         ins = head(cur)
         op = head(ins)
@@ -1955,20 +1958,20 @@ def xa_be_x64_r11_dead_wl(cur, wl, lbl_m, defs, seen, budget: int):
         if al_num_eq(op, 0):
             lbl = nth(1, ins)
             if (lbl in seen):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                return xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             else:
                 return xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, map_put(seen, lbl, True), b1)
         elif al_num_eq(op, 21):
-            return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+            return xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
         elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
             tgt = nth(1, ins)
             if (tgt in lbl_m):
                 if (tgt in seen):
-                    return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                    return xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
                 else:
                     return xa_be_x64_r11_dead_wl(lbl_m.get(tgt), wl, lbl_m, defs, map_put(seen, tgt, True), b1)
             elif al_truthy(xa_be_x64_r11_ext_clobber_p(tgt, defs)):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                return xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             else:
                 return None
         elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
@@ -1983,7 +1986,7 @@ def xa_be_x64_r11_dead_wl(cur, wl, lbl_m, defs, seen, budget: int):
                 return None
         elif al_num_eq(op, 9):
             if al_truthy(xa_be_x64_r11_ext_clobber_p(nth(1, ins), defs)):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                return xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             else:
                 return None
         elif (al_num_eq(op, 78) or al_num_eq(op, 139)):
@@ -1997,7 +2000,7 @@ def xa_be_x64_r11_dead_wl(cur, wl, lbl_m, defs, seen, budget: int):
             if (not al_num_eq((u & 2048), 0)):
                 return None
             elif al_num_eq((a & 2048), 0):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
+                return xa_be_x64_r11_dead_wl(sym("done"), wl, lbl_m, defs, seen, b1)
             else:
                 return xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
 

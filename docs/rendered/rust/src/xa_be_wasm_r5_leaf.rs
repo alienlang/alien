@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -3076,9 +3077,21 @@ pub fn xa_be_wasm_f64x2_match_dist(blks: Val, bi: Val, le: Val, iv_sym: Val, bm:
                 (!fx.get("tv3").is_none())) {
                 let hit_nm = (xa_air_v_op_arg1(nth(1, xa_air_term_args(t1)))).to_string();
                 let dir_ret = if (!al_truthy(&(fx.get("framed")))) {
-                    if (fx.get("res") == vec![126]) {
-                        if (xa_air_v_op_arg2(nth(1, xa_air_term_args(t1)))).is_none() {
-                            xa_be_wasm_f64x2_ret_iv_blk_p(blks, 0, fx.get("nb"), hit_nm, iv_nm)
+                    if (!al_truthy(&(fx.get("cold-wrap")))) {
+                        if (!al_truthy(&(fx.get("has-hnd")))) {
+                            if (al_or(fx.get("nat"), || 0) == 0) {
+                                if (fx.get("res") == vec![126]) {
+                                    if (xa_air_v_op_arg2(nth(1, xa_air_term_args(t1)))).is_none() {
+                                        xa_be_wasm_f64x2_ret_iv_blk_p(blks, 0, fx.get("nb"), hit_nm, iv_nm)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }

@@ -915,6 +915,14 @@ def xac_lean_alien_s_pre_err(opts: XacOpts) -> Any:
     elif ((not (out_p is None)) and
         (al_num_eq(al_len(out_p), 0) or al_truthy(xac_has_bad_path_ctrl_p(out_p)))):
         return cons("lean", ("invalid --out path: " + out_p))
+    elif ((not (out_p is None)) and
+        (not al_truthy(opts.get("check"))) and
+        (not (xac_path_symlink_hit(out_p) is None))):
+        return cons("lean", ("Security error: refusing symlinked --out path: " + xac_path_symlink_hit(out_p)))
+    elif ((not (out_p is None)) and
+        (not al_truthy(opts.get("check"))) and
+        al_truthy((lambda st: (nth(3, st) if al_truthy(st) else None))(xac_try_stat(out_p)))):
+        return cons("lean", ("--out path is a directory: " + out_p))
     elif ((not (file_p is None)) and
         (not (out_p is None)) and
         al_truthy(xac_fs_paths_alias_p(file_p, out_p))):

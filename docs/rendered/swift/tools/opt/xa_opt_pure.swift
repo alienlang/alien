@@ -370,9 +370,9 @@ func xaoBindVarSym(_ b: Any?) -> Any? {
         return "__xa_nil_sym"
     } else if (symbolp(b.0) && !xaoRestKwP(b.0)) {
         return b.0
-    } else if (pairp(b.0) && xaoListLenEq(b.0, 2) != nil && b.0.0 == nil) {
+    } else if (pairp(b.0) && (xaoListLenEq(b.0, 2)) != nil && b.0.0 == nil) {
         return "__xa_nil_sym"
-    } else if (pairp(b.0) && xaoListLenEq(b.0, 2) != nil && symbolp(b.0.0) && !xaoRestKwP(b.0.0)) {
+    } else if (pairp(b.0) && (xaoListLenEq(b.0, 2)) != nil && symbolp(b.0.0) && !xaoRestKwP(b.0.0)) {
         return b.0.0
     } else {
         return nil
@@ -490,7 +490,7 @@ func xaoIntvarsDelMutSyms(_ syms: [Any], _ iv: XaoSymAnyMap) -> XaoSymAnyMap {
         if symbolp(s) {
             return xaoIntvarsDelMutSyms(
                 syms.1,
-                iv.merging([s: (xaoVarIsNonfixTypedP(s, iv) != nil ? "num" : "non-int")]) { _, new in new }
+                iv.merging([s: ((xaoVarIsNonfixTypedP(s, iv)) != nil ? "num" : "non-int")]) { _, new in new }
             )
         } else {
             return xaoIntvarsDelMutSyms(syms.1, iv)
@@ -945,7 +945,7 @@ func xaoDefLengthClashP(_ params: Any?, _ rawret: Any?, _ tpset: Any?, _ aliases
 /// `'nil`, `'t`, `'3`, `'"s"` and `'(a b)` are not singleton symbol types.
 private func xaoSymLitTypeP(_ x: Any?) -> Bool {
     return (pairp(x) &&
-        xaoListLenEq(x, 2) != nil &&
+        (xaoListLenEq(x, 2)) != nil &&
         x.0 == "quote" &&
         xaoNonNilSymP(cadr(x)) != nil &&
         !(cadr(x) == true) &&
@@ -1716,8 +1716,8 @@ func xaoTypeExprSymStep(_ expr: Any?, _ intarg: Any?, _ subst: Any?, _ visiting:
         }
     } else if (Int64(s.count) >= 1 && s[0] == 33) {
         if (intarg == nil &&
-            ((Int64(s.count) > 1 && xaoTypeFbipBaseP(sub(s, 1, Int64(s.count))) != nil) ||
-                xaoT21aBangNewtypeP(s, curAl) != nil)) {
+            ((Int64(s.count) > 1 && (xaoTypeFbipBaseP(sub(s, 1, Int64(s.count)))) != nil) ||
+                (xaoT21aBangNewtypeP(s, curAl)) != nil)) {
             return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
         } else if (intarg == "uarg" && xaoValidFnEffSpecCtxP(expr, epset, subst, depth)) {
             return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
@@ -1802,13 +1802,13 @@ func xaoTypeExprAppStep(_ expr: Any?, _ intarg: Any?, _ subst: Any?, _ visiting:
     } else if s == "dyn" {
         let payload = xaoT18bDynTypes(args)
         return (!(payload == "bad") &&
-            xaoTypeExprLoopEffCtx(
+            (xaoTypeExprLoopEffCtx(
                 xaoPushTargsCtxAl(payload, "field", subst, visiting, depth, curAl, rem),
                 tpset,
                 epset,
                 allowUser,
                 aliases
-            ) != nil)
+            )) != nil)
     } else if xaoT15RecHeadP(hd) != nil {
         let fts = xaoT15RecAppFields(expr, intarg, tpset)
         if fts == "bad" {
@@ -2153,7 +2153,7 @@ private func xaoExtractStructFieldsWithAliases(_ r2: Any?, _ tpset: XaoStrSet, _
         let f0 = r2.0
         if pairp(f0.0) {
             return f0
-        } else if (xaoListLenEq(f0, 2) != nil &&
+        } else if ((xaoListLenEq(f0, 2)) != nil &&
             (xaoKnownFieldTypeP(cadr(f0)) != nil ||
                 (symbolp(cadr(f0)) &&
                     ({
@@ -2190,11 +2190,11 @@ private func xaoValidateFieldSpecsLoop(_ fields: Any?, _ tpset: Any?, _ epset: A
                     seen.merging([fnm: true]) { _, new in new }
                 )
             }
-        } else if (pairp(sp) && xaoListLenEq(sp, 2) != nil && xaoNonNilSymP(sp.0) != nil) {
+        } else if (pairp(sp) && (xaoListLenEq(sp, 2)) != nil && xaoNonNilSymP(sp.0) != nil) {
             let fnm = stringDowncase(String(sp.0))
             if (Int64(fnm.count) == 0 || (seen.index(forKey: fnm) != nil)) {
                 return nil
-            } else if xaoTypeExprLoopEffCtx([[cadr(sp), "field", nil, [:], 0, nil]], tpset, epset, true, aliases) != nil {
+            } else if (xaoTypeExprLoopEffCtx([[cadr(sp), "field", nil, [:], 0, nil]], tpset, epset, true, aliases)) != nil {
                 return xaoValidateFieldSpecsLoop(
                     fields.1,
                     tpset,
@@ -2272,7 +2272,7 @@ private func xaoCollectTypeDeclsLoop(_ forms: Any?, _ aliases: Any?, _ decls: An
         if (pairp(f) && symbolp(f.0)) {
             let hd = f.0
             if hd == "type" {
-                if !(xaoProperListP(f) != nil && xaoListLenEq(f, 3) != nil && xaoTypeHdrValidP(cadr(f))) {
+                if !(xaoProperListP(f) != nil && (xaoListLenEq(f, 3)) != nil && xaoTypeHdrValidP(cadr(f))) {
                     return [nil, aliases, nil, seen]
                 } else {
                     let hdr = cadr(f)
@@ -2384,19 +2384,19 @@ private func xaoValidateTypeDeclsLoop(_ decls: Any?, _ aliases: Any?, _ seenVars
         let tpset = psets.0
         let epset = psets.1
         if entry[0] == "alias" {
-            if xaoTypeExprLoopEffCtx(
+            if (xaoTypeExprLoopEffCtx(
                 [[entry[2], nil, nil, [:].merging([k: true]) { _, new in new }, 0, nil]],
                 tpset,
                 epset,
                 true,
                 aliases
-            ) != nil {
+            )) != nil {
                 return xaoValidateTypeDeclsLoop(decls.1, aliases, seenVars)
             } else {
                 return nil
             }
         } else if entry[3] == "newtype" {
-            if xaoT21aValidateBase(entry[2], tpset, epset, aliases) != nil {
+            if (xaoT21aValidateBase(entry[2], tpset, epset, aliases)) != nil {
                 return xaoValidateTypeDeclsLoop(decls.1, aliases, seenVars)
             } else {
                 return nil
@@ -2640,7 +2640,7 @@ private func xaoRetMentionsResultLoopWith(_ stk: Any?, _ tpset: Any?, _ epset: A
                 stringDowncase(String(hd)) == "result" &&
                 pairp(expr.1) &&
                 xaoProperListP(expr.1) != nil &&
-                xaoTypeExprLoopEff(xaoPushTargsTag(reverse(expr.1), true, nil), tpset, epset, true) != nil) {
+                (xaoTypeExprLoopEff(xaoPushTargsTag(reverse(expr.1), true, nil), tpset, epset, true)) != nil) {
                 return xaoRetMentionsResultLoopWith((expr.1, rem), tpset, epset)
             } else {
                 return xaoRetMentionsResultLoopWith((expr.0, (expr.1, rem)), tpset, epset)
@@ -2730,8 +2730,8 @@ func xaoOrLooksLikePredLoop(_ stk: Any?, _ valEnv: Any?) -> Bool {
             } else if (xaoT21AnyPackedVecCtorP(hs) != nil && !(valEnv != nil && valEnv[hd, default: nil] == true)) {
                 return xaoOrLooksLikePredLoop(rem, valEnv)
             } else if ((hs == "vec" || hs == "!vec" || hs == "&vec") &&
-                xaoListLenEq(e.1, 2) != nil &&
-                xaoT21LenShapeP(nth(2, e)) != nil) {
+                (xaoListLenEq(e.1, 2)) != nil &&
+                (xaoT21LenShapeP(nth(2, e))) != nil) {
                 return xaoOrLooksLikePredLoop((cadr(e), rem), valEnv)
             } else if xaoSymLitTypeP(e) {
                 return xaoOrLooksLikePredLoop(rem, valEnv)
@@ -2768,7 +2768,7 @@ func xaoOrLooksLikePredP(_ p0: Any?) -> Bool {
 
 /// Distinguish a refinement predicate from a nested type argument using optional `val-env` for defined predicate functions.
 func xaoRetIsPredWithP(_ p0: Any?, _ tpset: Any?, _ epset: Any?, _ valEnv: Any?) -> Bool {
-    if xaoRetMentionsResultWithP(p0, tpset, epset) != nil {
+    if (xaoRetMentionsResultWithP(p0, tpset, epset)) != nil {
         return true
     } else if (pairp(p0) &&
         xaoProperListP(p0) != nil &&
@@ -2879,7 +2879,7 @@ func xaoTypeHdrEparams(_ hdr: Any?) -> Any? {
 /// Split a return spec into (base-type . pred-or-nil), decoding reader float atoms and respecting parameterized containers, length-indexed vectors, effect-parameterized types, unions, pids, type/effect scopes, aliases, and defined predicate functions in `val-env`.
 func xaoSplitRetRefinementWithCtx(_ rawret: Any?, _ tpset: Any?, _ epset: Any?, _ valEnv: Any?) -> Any? {
     if (pairp(rawret) &&
-        xaoListLenEq(rawret, 2) != nil &&
+        (xaoListLenEq(rawret, 2)) != nil &&
         pairp(cadr(rawret)) &&
         !(xaoFlFormP(cadr(rawret)) != nil)) {
         let t0 = rawret.0
@@ -2908,7 +2908,7 @@ func xaoSplitRetRefinementWithCtx(_ rawret: Any?, _ tpset: Any?, _ epset: Any?, 
                 } else {
                     return (rawret, nil)
                 }
-            } else if (xaoT21AnyPackedVecCtorP(ts) != nil && xaoT21LenHeadP(p0, tpset, epset) != nil) {
+            } else if (xaoT21AnyPackedVecCtorP(ts) != nil && (xaoT21LenHeadP(p0, tpset, epset)) != nil) {
                 return (rawret, nil)
             } else if (xaoSymBangP(t0) != nil ||
                 xaoBuiltinTypeNameP(ts) != nil ||
@@ -2921,7 +2921,7 @@ func xaoSplitRetRefinementWithCtx(_ rawret: Any?, _ tpset: Any?, _ epset: Any?, 
                 p0.0 != nil &&
                 (stringDowncase(String(p0.0)) == "or" || xaoValidCapSymP(p0.0) || xaoEparamSymP(p0.0) != nil)) {
                 return (rawret, nil)
-            } else if xaoTypeExprLoopEff([(p0, true)], tpset, epset, true) != nil {
+            } else if (xaoTypeExprLoopEff([(p0, true)], tpset, epset, true)) != nil {
                 return (rawret, nil)
             } else {
                 return (t0, p0)
@@ -3005,7 +3005,7 @@ func xaoDefRootClass(_ fhdr: Any?, _ prefix: Any?, _ body: Any?) -> Any? {
     if (rt == nil ||
         !symbolp(rt) ||
         pairp(fhdr) ||
-        !(xaoListLenEq(body, 1) != nil) ||
+        !((xaoListLenEq(body, 1)) != nil) ||
         xaoPrefixHasEnsuresP(prefix)) {
         return nil
     } else {
@@ -3281,7 +3281,7 @@ func xaoBinderTypeOkP(_ ty: Any?) -> Bool {
 func xaoValidTypedBinderWithP(_ b: Any?, _ epset: Any?) -> Bool {
     if (b == nil || (symbolp(b) && !xaoRestKwP(b))) {
         return true
-    } else if (pairp(b) && xaoListLenEq(b, 2) != nil && (b.0 == nil || (symbolp(b.0) && !xaoRestKwP(b.0)))) {
+    } else if (pairp(b) && (xaoListLenEq(b, 2)) != nil && (b.0 == nil || (symbolp(b.0) && !xaoRestKwP(b.0)))) {
         return xaoBinderTypeOkWithP(cadr(b), epset)
     } else {
         return nil
@@ -3321,7 +3321,7 @@ func xaoValidRestParamWithP(_ p: Any?, _ allowRef: Bool, _ tpset: Any?, _ epset:
         let n = xaoProperListLen(p)
         return ((n == 2 || (allowRef && n == 3)) &&
             xaoExpandAliasForListP(cadr(p), xaoTctxAliases(epset)) &&
-            xaoTypeExprLoopEff([(cadr(p), true)], tpset, epset, true) != nil)
+            (xaoTypeExprLoopEff([(cadr(p), true)], tpset, epset, true)) != nil)
     } else {
         return nil
     }
@@ -3335,7 +3335,7 @@ func xaoValidDefParamWithP(_ p: Any?, _ tpset: Any?, _ epset: Any?) -> Bool {
         let n = xaoProperListLen(p)
         return ((n == 2 || n == 3) &&
             !(xaoInlineRefineTypeP(cadr(p), tpset, epset)) &&
-            xaoTypeExprPWithEff(cadr(p), tpset, epset, true) != nil)
+            (xaoTypeExprPWithEff(cadr(p), tpset, epset, true)) != nil)
     } else {
         return nil
     }
@@ -3370,7 +3370,7 @@ func xaoParseParamsLoop(_ rem: Any?, _ allowRef: Bool, _ allowUniq: Bool, _ tpse
             if (pairp(rem.1) &&
                 cddr(rem) == nil &&
                 xaoValidRestParamWithP(cadr(rem), allowRef, tpset, epset) &&
-                (xaoParamSeenAdd(cadr(rem), seen)).0 != nil) {
+                ((xaoParamSeenAdd(cadr(rem), seen)).0) != nil) {
                 return (true, reverse(acc), cadr(rem))
             } else {
                 return (nil, nil, nil)
@@ -3535,14 +3535,14 @@ func xaoNonzeroIntLitP(_ x: Any?) -> Any? {
 
 /// Validate one let/let*/par-let binding pair `(var rhs)` or `((var T) rhs)` under type/effect scopes (allowing top-level `!unique`, rejecting `&rest` and invalid types).
 func xaoValidLetBindWithP(_ b: Any?, _ tpset: Any?, _ epset: Any?) -> Bool {
-    if !(pairp(b) && xaoListLenEq(b, 2) != nil) {
+    if !(pairp(b) && (xaoListLenEq(b, 2)) != nil) {
         return nil
     } else {
         let lhs = b.0
         if (lhs == nil || (symbolp(lhs) && !xaoRestKwP(lhs))) {
             return true
         } else if (pairp(lhs) &&
-            xaoListLenEq(lhs, 2) != nil &&
+            (xaoListLenEq(lhs, 2)) != nil &&
             (lhs.0 == nil || (symbolp(lhs.0) && !xaoRestKwP(lhs.0)))) {
             return xaoTypeExprPWithEff(cadr(lhs), tpset, epset, true)
         } else {
@@ -3764,8 +3764,8 @@ func xaoPureExprLoopCtx(_ stk: Any?, _ impureFns: Any?, _ tctx: Any?) -> Any? {
             } else if ((sh.index(forKey: hd) != nil) || (impureFns != nil && (impureFns.index(forKey: hd) != nil))) {
                 return nil
             } else if ((hd == "/" || hd == "mod") &&
-                xaoListLenEq(expr.1, 2) != nil &&
-                xaoNonzeroIntLitP(nth(2, expr)) != nil) {
+                (xaoListLenEq(expr.1, 2)) != nil &&
+                (xaoNonzeroIntLitP(nth(2, expr))) != nil) {
                 return xaoPureExprLoopCtx(xaoPushExprsSh(expr.1, sh, rem), impureFns, tctx)
             } else if xaoPureOpP(hd) != nil {
                 if xaoProperListP(expr.1) != nil {
@@ -3823,7 +3823,7 @@ private func xaoExtractFieldTypes(_ fields: [Any], _ acc: Any?) -> [Any] {
         let sp = fields.0
         return xaoExtractFieldTypes(
             fields.1,
-            (((pairp(sp) && xaoListLenEq(sp, 2) != nil && symbolp(sp.0)) ? cadr(sp) : "any"), acc)
+            (((pairp(sp) && (xaoListLenEq(sp, 2)) != nil && symbolp(sp.0)) ? cadr(sp) : "any"), acc)
         )
     }
 }
@@ -4003,7 +4003,7 @@ func xaoScanDefunsImpurePassModA(_ forms: [Any], _ modPfx: Any?, _ imp: XaoSymSe
                 let hasEff = (eparams != nil || xaoPrefixHasCapP(pre, epset))
                 if (pok != nil &&
                     hasEff == nil &&
-                    xaoPureExprLoopCtx(xaoPushExprsSh(body, sh, nil), imp, tctx) != nil) {
+                    (xaoPureExprLoopCtx(xaoPushExprsSh(body, sh, nil), imp, tctx)) != nil) {
                     return xaoScanDefunsImpurePassModA(forms.1, modPfx, imp, chg, aliases)
                 } else {
                     return xaoScanDefunsImpurePassModA(

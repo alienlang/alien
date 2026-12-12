@@ -682,9 +682,8 @@ def xar_kt_wrap_recv(s: str) -> str:
         return "null"
     else:
         c0 = al_at(s, 0)
-        c1 = al_at(s, al_wrap((n - 1)))
         if (al_num_eq(c0, 45) or
-            (al_truthy(xar_str_contains_p(s, " ")) and (not (al_num_eq(c0, 40) and al_num_eq(c1, 41))))):
+            (al_truthy(xar_str_contains_p(s, " ")) and (not al_truthy(xar_balanced_wrap_p(s, 40, 41))))):
             return ("(" + s + ")")
         else:
             return s
@@ -912,7 +911,7 @@ def xar_kt_render_cond(expr, env, stbl) -> str:
         if al_truthy(xar_kt_bool_expr_p(expr, env, stbl)):
             return s
         else:
-            return (s + " != null")
+            return (xar_kt_wrap_recv(s) + " != null")
 
 # Map Alien arithmetic, bitwise, and comparison primitives to Kotlin infix operator tokens.
 # local

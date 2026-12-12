@@ -3918,6 +3918,14 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     return xac_err_opts(opts, "lean", "--lean requires --file <path>", int64_t{1}, t0);
   } else if (!al_truthy(xac_regular_file_p(file_p))) {
     return xac_err_opts(opts, "lean", al_cat("input file not found: ", file_p), int64_t{1}, t0);
+  } else if (!(al_is_null(xac_validate_expand_out(opts, al_get(opts, "lean-out"), "")))) {
+    return xac_err_opts(
+      opts,
+      "lean",
+      xac_validate_expand_out(opts, al_get(opts, "lean-out"), ""),
+      int64_t{1},
+      t0
+    );
   } else {
     return xac_let_tagged(
       e(xac_err_opts(opts, "lean", e, int64_t{1}, t0)),
@@ -4031,6 +4039,14 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     return xac_err_opts(opts, "render", "--render requires --file <path>", int64_t{1}, t0);
   } else if (!al_truthy(xac_regular_file_p(file_p))) {
     return xac_err_opts(opts, "render", al_cat("input file not found: ", file_p), int64_t{1}, t0);
+  } else if (!(al_is_null(xac_validate_expand_out(opts, al_get(opts, "lean-out"), "")))) {
+    return xac_err_opts(
+      opts,
+      "render",
+      xac_validate_expand_out(opts, al_get(opts, "lean-out"), ""),
+      int64_t{1},
+      t0
+    );
   } else {
     return xac_let_tagged(
       e(xac_err_opts(opts, "render", e, int64_t{1}, t0)),

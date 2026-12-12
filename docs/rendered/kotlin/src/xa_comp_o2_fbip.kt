@@ -77,7 +77,7 @@ fun xaO2LinFindCdrAlias(bnds: Any?, active: Any?, shad: Any?, idx: Any?): Any? {
         return null
     } else {
         val b = bnds.first
-        if (xaO2IsCdrOfP(nth(1L, b), active) != null) {
+        if ((xaO2IsCdrOfP(nth(1L, b), active)) != null) {
             return Pair(idx, xaMacBndVar(b).toString())
         } else {
             return xaO2LinFindCdrAlias(bnds.second, active, shad, idx + 1L)
@@ -118,10 +118,10 @@ fun xaO2LinLet(args: Any?, tail: Any?, active: Any?, shad: Any?, rem: Any?): Any
             val aidx = ahit.first
             val aname = ahit.second
             when {
-                xaO2LetOtherBindsP(bnds, aidx, 0L, aname) != null -> {
+                (xaO2LetOtherBindsP(bnds, aidx, 0L, aname)) != null -> {
                     return null
                 }
-                (!(aname == active) && xaExprsUseVarP(lbody, active) != null) -> {
+                (!(aname == active) && (xaExprsUseVarP(lbody, active)) != null) -> {
                     return null
                 }
                 else -> {
@@ -153,8 +153,8 @@ fun xaO2LinLetstar(args: Any?, tail: Any?, active: Any?, shad: Any?, rem: Any?):
                 val rest = bnds.second
                 val rscope = if (rest == null) lbody else listOf(Pair("let*", Pair(rest, lbody)))
                 val nshad = xaAvlPut(v0, true, shad)
-                if (active != null && (xaSbHasP("cdr", shad)) == null && xaO2IsCdrOfP(rhs0, active) != null) {
-                    if (!(v0 == active) && xaExprsUseVarP(rscope, active) != null) {
+                if (active != null && (xaSbHasP("cdr", shad)) == null && (xaO2IsCdrOfP(rhs0, active)) != null) {
+                    if (!(v0 == active) && (xaExprsUseVarP(rscope, active)) != null) {
                         return null
                     } else {
                         return Pair(true, xaO2LinPushSeq(rscope, tail, v0, nshad, rem))
@@ -173,10 +173,10 @@ fun xaO2LinLetstar(args: Any?, tail: Any?, active: Any?, shad: Any?, rem: Any?):
 // `(cons e (cdr active))` (`2`).
 fun xaO2LinSelfArgK(ak: Any?, active: Any?, shad: Any?): Any? {
     when {
-        xaO2IsVarP(ak, active) != null -> {
+        (xaO2IsVarP(ak, active)) != null -> {
             return Pair(0L, null)
         }
-        ((xaSbHasP("cdr", shad)) == null && xaO2IsCdrOfP(ak, active) != null) -> {
+        ((xaSbHasP("cdr", shad)) == null && (xaO2IsCdrOfP(ak, active)) != null) -> {
             return Pair(0L, null)
         }
         (pairp(ak) &&
@@ -187,10 +187,10 @@ fun xaO2LinSelfArgK(ak: Any?, active: Any?, shad: Any?): Any? {
             val e = nth(1L, ak)
             val tl = nth(2L, ak)
             when {
-                xaO2IsVarP(tl, active) != null -> {
+                (xaO2IsVarP(tl, active)) != null -> {
                     return Pair(1L, e)
                 }
-                ((xaSbHasP("cdr", shad)) == null && xaO2IsCdrOfP(tl, active) != null) -> {
+                ((xaSbHasP("cdr", shad)) == null && (xaO2IsCdrOfP(tl, active)) != null) -> {
                     return Pair(2L, e)
                 }
                 else -> {
@@ -264,7 +264,7 @@ fun xaO2LinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasReuse: Any?): A
                             return xaO2LinLoop(rem, fname, arity, k, hasReuse)
                         }
                         hn == "with-arena" -> {
-                            if (active != null && xaExprsUseVarP(args, active) != null) {
+                            if (active != null && (xaExprsUseVarP(args, active)) != null) {
                                 return null
                             } else {
                                 return xaO2LinLoop(xaO2LinPushAllNontail(args, null, shad, rem), fname, arity, k, hasReuse)
@@ -335,7 +335,7 @@ fun xaO2LinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasReuse: Any?): A
                                 return null
                             } else {
                                 val vars = args.first
-                                val nact = if (active != null && xaEuvSymInListP(vars, active) != null) null else active
+                                val nact = if (active != null && (xaEuvSymInListP(vars, active)) != null) null else active
                                 val nshad = xaSymSetAddList(vars, shad)
                                 val s1 = xaO2LinPushSeq(args.second.second, tail, nact, nshad, rem)
                                 return xaO2LinLoop(Pair(listOf(nth(1L, args), null, active, shad), s1), fname, arity, k, hasReuse)
@@ -347,8 +347,8 @@ fun xaO2LinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasReuse: Any?): A
                                     return null
                                 }
                                 (active != null &&
-                                    !(xaEuvSymInListP(args.first, active) != null) &&
-                                    xaExprsUseVarP(args.second, active) != null) -> {
+                                    !((xaEuvSymInListP(args.first, active)) != null) &&
+                                    (xaExprsUseVarP(args.second, active)) != null) -> {
                                     return null
                                 }
                                 else -> {
@@ -370,7 +370,7 @@ fun xaO2LinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasReuse: Any?): A
                                 }
                             }
                         }
-                        (active != null && xaO2LinSafeReadP(hn, args, active, shad) != null) -> {
+                        (active != null && (xaO2LinSafeReadP(hn, args, active, shad)) != null) -> {
                             return xaO2LinLoop(rem, fname, arity, k, hasReuse)
                         }
                         (hn == fname && (xaSbHasP(hn, shad)) == null) -> {
@@ -429,8 +429,8 @@ fun xaO2LinSafeReadP(hn: Any?, args: Any?, active: Any?, shad: Any?): Any? {
                 return xaO2IsVarP(a0, active)
             }
             (hn == "null" || hn == "pairp") -> {
-                return (xaO2IsVarP(a0, active) != null ||
-                    ((xaSbHasP("cdr", shad)) == null && xaO2IsCdrOfP(a0, active) != null))
+                return ((xaO2IsVarP(a0, active)) != null ||
+                    ((xaSbHasP("cdr", shad)) == null && (xaO2IsCdrOfP(a0, active)) != null))
             }
             else -> {
                 return null
@@ -466,7 +466,7 @@ fun xaO2LinInitFlags(fname: Any?, arity: Any?, params: Any?, idx: Any?, allparam
         val ok = ((xaSbHasP(pn, mset)) == null &&
             (xaSbHasP(pn, cset)) == null &&
             xaO2LinReadsUnshadowedP(bs) != null &&
-            xaO2CheckLinearBody(fname, arity, idx, pn, allparams, body) != null)
+            (xaO2CheckLinearBody(fname, arity, idx, pn, allparams, body)) != null)
         val flg = if (ok != null) 1L else 0L
         val nh = if (ok != null) true else has1
         return xaO2LinInitFlags(
@@ -492,7 +492,7 @@ fun xaO2BodyMentionsSpine(e: Any?, stk: Any?, tbl: Any?): Any? {
             val hd = e.first
             when {
                 symbolp(hd) -> {
-                    if (xaSbHasP(hd.toString(), tbl) != null) {
+                    if ((xaSbHasP(hd.toString(), tbl)) != null) {
                         return true
                     } else {
                         return xaO2BodyMentionsSpine(e.second, stk, tbl)
@@ -506,7 +506,7 @@ fun xaO2BodyMentionsSpine(e: Any?, stk: Any?, tbl: Any?): Any? {
                 }
             }
         }
-        (symbolp(e) && xaSbHasP(e.toString(), tbl) != null) -> {
+        (symbolp(e) && (xaSbHasP(e.toString(), tbl)) != null) -> {
             return true
         }
         else -> {
@@ -527,7 +527,7 @@ fun xaO2BodyMentionsTblLoop(stk: Any?, tbl: Any?): Any? {
                 return xaO2BodyMentionsSpine(e, rem, tbl)
             }
             symbolp(e) -> {
-                if (xaSbHasP(e.toString(), tbl) != null) {
+                if ((xaSbHasP(e.toString(), tbl)) != null) {
                     return true
                 } else {
                     return xaO2BodyMentionsTblLoop(rem, tbl)
@@ -652,7 +652,7 @@ fun xaO2LinMergeExt(args: Any?, flags: Any?, shad: Any?, mod: Any?, acc: Any?): 
             flg == 0L -> {
                 return xaO2LinMergeExt(args.second, flags.second, shad, mod, Pair(0L, acc))
             }
-            xaO2FreshSpineP(args.first, shad, mod) != null -> {
+            (xaO2FreshSpineP(args.first, shad, mod)) != null -> {
                 return xaO2LinMergeExt(args.second, flags.second, shad, mod, Pair(1L, acc))
             }
             else -> {
@@ -1024,13 +1024,13 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
         val argc = xaListLen(args)
         when {
             argc == 1L -> {
-                if (xaStrIn(
+                if ((xaStrIn(
                         hn, "i64-vec-len", "i64-vec-sum", "vec-len", "f64-vec-len", "f64-vec-sum",
                         "f64-vecp", "f32-vec-len", "f32-vec-sum", "f32-vecp", "i32-vec-len",
                         "i32-vec-sum", "i32-vecp", "u8-vec-len", "u8-vec-sum", "u8-vecp", "len",
                         "vecp", "i64-vecp"
-                    ) != null &&
-                    xaO2IsVarP(args.first, active) != null) {
+                    )) != null &&
+                    (xaO2IsVarP(args.first, active)) != null) {
                     return Pair(true, rem)
                 } else {
                     return null
@@ -1038,28 +1038,28 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
             }
             argc == 2L -> {
                 when {
-                    xaStrIn(
+                    (xaStrIn(
                         hn, "i64-vec-ref", "vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref",
                         "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "at"
-                    ) != null -> {
-                        if (xaO2IsVarP(args.first, active) != null) {
+                    )) != null -> {
+                        if ((xaO2IsVarP(args.first, active)) != null) {
                             return Pair(true, Pair(listOf(nth(1L, args), null, active, shad), rem))
                         } else {
                             return null
                         }
                     }
-                    xaStrIn(hn, "f64-vec-dot", "f32-vec-dot", "i32-vec-dot") != null -> {
+                    (xaStrIn(hn, "f64-vec-dot", "f32-vec-dot", "i32-vec-dot")) != null -> {
                         val a0 = args.first
                         val a1 = nth(1L, args)
                         when {
-                            xaO2IsVarP(a0, active) != null -> {
-                                if (xaO2IsVarP(a1, active) != null) {
+                            (xaO2IsVarP(a0, active)) != null -> {
+                                if ((xaO2IsVarP(a1, active)) != null) {
                                     return Pair(true, rem)
                                 } else {
                                     return Pair(true, Pair(listOf(a1, null, active, shad), rem))
                                 }
                             }
-                            xaO2IsVarP(a1, active) != null -> {
+                            (xaO2IsVarP(a1, active)) != null -> {
                                 return Pair(true, Pair(listOf(a0, null, active, shad), rem))
                             }
                             else -> {
@@ -1072,7 +1072,7 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
                     }
                 }
             }
-            (argc == 3L && hn == "u8-vec-find" && xaO2IsVarP(args.first, active) != null) -> {
+            (argc == 3L && hn == "u8-vec-find" && (xaO2IsVarP(args.first, active)) != null) -> {
                 return Pair(true, Pair(listOf(nth(1L, args), null, active, shad), Pair(listOf(nth(2L, args), null, active, shad), rem)))
             }
             (argc == 5L && hn == "u8-vec-eq-range") -> {
@@ -1083,14 +1083,14 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
                 val o4 = listOf(nth(4L, args), null, active, shad)
                 val base = Pair(o1, Pair(o3, Pair(o4, rem)))
                 when {
-                    xaO2IsVarP(a0, active) != null -> {
-                        if (xaO2IsVarP(a2, active) != null) {
+                    (xaO2IsVarP(a0, active)) != null -> {
+                        if ((xaO2IsVarP(a2, active)) != null) {
                             return Pair(true, base)
                         } else {
                             return Pair(true, Pair(listOf(a2, null, active, shad), base))
                         }
                     }
-                    xaO2IsVarP(a2, active) != null -> {
+                    (xaO2IsVarP(a2, active)) != null -> {
                         return Pair(true, Pair(listOf(a0, null, active, shad), base))
                     }
                     else -> {
@@ -1109,7 +1109,7 @@ fun xaO2VlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
 // arguments for flat-vector FBIP.
 fun xaO2VlinSelfArgK(ak: Any?, active: Any?, shad: Any?, funs: Any?): Any? {
     when {
-        xaO2IsVarP(ak, active) != null -> {
+        (xaO2IsVarP(ak, active)) != null -> {
             return Pair(0L, null)
         }
         (pairp(ak) == null || symbolp(ak.first) == null) -> {
@@ -1135,13 +1135,13 @@ fun xaO2VlinSelfArgK(ak: Any?, active: Any?, shad: Any?, funs: Any?): Any? {
                     op == "u8-vec-set-u16" ||
                     op == "u8-vec-set-u32" ||
                     op == "u8-vec-set-u56") -> {
-                    if (xaO2IsVarP(args.first, active) != null) {
+                    if ((xaO2IsVarP(args.first, active)) != null) {
                         return Pair(1L, listOf(nth(1L, args), nth(2L, args)))
                     } else {
                         return null
                     }
                 }
-                (op == "f64-vec-axpy" && xaO2IsVarP(nth(2L, args), active) != null) -> {
+                (op == "f64-vec-axpy" && (xaO2IsVarP(nth(2L, args), active)) != null) -> {
                     return Pair(1L, listOf(args.first, nth(1L, args)))
                 }
                 else -> {
@@ -1194,7 +1194,7 @@ fun xaO2VlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                             return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse)
                         }
                         hn == "with-arena" -> {
-                            if (active != null && xaExprsUseVarP(args, active) != null) {
+                            if (active != null && (xaExprsUseVarP(args, active)) != null) {
                                 return null
                             } else {
                                 return xaO2VlinLoop(xaO2VlinPushNontail(args, null, shad, rem), fname, arity, k, funs, hasReuse)
@@ -1261,7 +1261,7 @@ fun xaO2VlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                                 return null
                             } else {
                                 val bnds = args.first
-                                val nact = if (active != null && xaEuvBndsHasP(bnds, active) != null) null else active
+                                val nact = if (active != null && (xaEuvBndsHasP(bnds, active)) != null) null else active
                                 val nshad = xaSymSetAddList(xaLetBindNames(bnds, null), shad)
                                 val s1 = xaO2VlinPushSeq(args.second, tail, nact, nshad, rem)
                                 return xaO2VlinLoop(
@@ -1290,7 +1290,7 @@ fun xaO2VlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                             if (pairp(args) == null || pairp(args.second) == null || pairp(args.second.second) == null) {
                                 return null
                             } else {
-                                val nact = if (active != null && xaEuvSymInListP(args.first, active) != null) null else active
+                                val nact = if (active != null && (xaEuvSymInListP(args.first, active)) != null) null else active
                                 val nshad = xaSymSetAddList(args.first, shad)
                                 val s1 = xaO2VlinPushSeq(args.second.second, tail, nact, nshad, rem)
                                 return xaO2VlinLoop(
@@ -1306,8 +1306,8 @@ fun xaO2VlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                         hn == "lambda" -> {
                             if (pairp(args) == null ||
                                 (active != null &&
-                                    !(xaEuvSymInListP(args.first, active) != null) &&
-                                    xaExprsUseVarP(args.second, active) != null)) {
+                                    !((xaEuvSymInListP(args.first, active)) != null) &&
+                                    (xaExprsUseVarP(args.second, active)) != null)) {
                                 return null
                             } else {
                                 val nshad = xaSymSetAddList(args.first, shad)
@@ -1393,7 +1393,7 @@ fun xaO2VlinInitFlags(fname: Any?, arity: Any?, params: Any?, idx: Any?, allpara
         val pn = params.first.toString()
         val ok = ((xaSbHasP(pn, mset)) == null &&
             (xaSbHasP(pn, cset)) == null &&
-            xaO2CheckVlinBody(fname, arity, idx, pn, allparams, body, funs) != null)
+            (xaO2CheckVlinBody(fname, arity, idx, pn, allparams, body, funs)) != null)
         val flg = if (ok != null) 1L else 0L
         val nh = if (ok != null) true else has1
         return xaO2VlinInitFlags(
@@ -1422,7 +1422,7 @@ fun xaO2VlinMergeExt(args: Any?, flags: Any?, shad: Any?, mod: Any?, acc: Any?):
             flg == 0L -> {
                 return xaO2VlinMergeExt(args.second, flags.second, shad, mod, Pair(0L, acc))
             }
-            xaO2FreshVecP(args.first, shad, mod) != null -> {
+            (xaO2FreshVecP(args.first, shad, mod)) != null -> {
                 return xaO2VlinMergeExt(args.second, flags.second, shad, mod, Pair(1L, acc))
             }
             else -> {
@@ -1445,7 +1445,7 @@ fun xaO2VlinMergeSelf(args: Any?, params: Any?, flags: Any?, shad: Any?, lshad: 
             flg == 0L -> {
                 return xaO2VlinMergeSelf(args.second, params.second, flags.second, shad, lshad, mod, Pair(0L, acc))
             }
-            (xaO2FreshVecP(a0, shad, mod) != null ||
+            ((xaO2FreshVecP(a0, shad, mod)) != null ||
                 ((xaSbHasP(pn, lshad)) == null && (xaO2VlinSelfArgK(a0, pn, shad, xaCmodXcmfuns(mod))) != null)) -> {
                 return xaO2VlinMergeSelf(args.second, params.second, flags.second, shad, lshad, mod, Pair(1L, acc))
             }
@@ -1760,7 +1760,7 @@ fun xaO2MlinPushValues(args: Any?, active: Any?, shad: Any?, stk: Any?, seen: An
         return stk
     } else {
         val a = args.first
-        if (seen == null && xaO2IsVarP(a, active) != null) {
+        if (seen == null && (xaO2IsVarP(a, active)) != null) {
             return xaO2MlinPushValues(
                 args.second,
                 active,
@@ -1879,7 +1879,7 @@ fun xaO2MlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
         val argc = xaListLen(args)
         when {
             argc == 1L -> {
-                if ((hn == "map-len" || hn == "len") && xaO2IsVarP(args.first, active) != null) {
+                if ((hn == "map-len" || hn == "len") && (xaO2IsVarP(args.first, active)) != null) {
                     return Pair(true, rem)
                 } else {
                     return null
@@ -1887,7 +1887,7 @@ fun xaO2MlinSafeReadPush(hn: Any?, args: Any?, active: Any?, shad: Any?, funs: A
             }
             (argc == 2L &&
                 (hn == "map-get" || hn == "get" || hn == "map-has" || hn == "has") &&
-                xaO2IsVarP(args.first, active) != null) -> {
+                (xaO2IsVarP(args.first, active)) != null) -> {
                 return Pair(true, Pair(listOf(nth(1L, args), null, active, shad, null), rem))
             }
             else -> {
@@ -1911,7 +1911,7 @@ fun xaO2JoinArgWalk(stk: Any?, mode: Any?, active: Any?, funs: Any?, upd: Any?, 
         val sh = stk.first.second
         when {
             symbolp(e) -> {
-                if (xaO2IsVarP(e, active) != null) {
+                if ((xaO2IsVarP(e, active)) != null) {
                     return xaO2JoinArgWalk(stk.second, mode, active, funs, upd, checks)
                 } else {
                     return null
@@ -1930,7 +1930,7 @@ fun xaO2JoinArgWalk(stk: Any?, mode: Any?, active: Any?, funs: Any?, upd: Any?, 
                         mode,
                         active,
                         funs,
-                        (upd != null || nth(1L, r) != null),
+                        (upd != null || (nth(1L, r)) != null),
                         xaAppendFast(nth(2L, r), checks)
                     )
                 }
@@ -1975,7 +1975,7 @@ fun xaO2JoinFormStep(hn: Any?, args: Any?, sh: Any?, mode: Any?, active: Any?, f
         (hn == "return-val" || hn == "__xa_b_error") -> {
             return listOf(null, null, args)
         }
-        (xaSbHasP(hn, sh) != null || funs == "none" || (xaSbGet(hn, funs)) != null) -> {
+        ((xaSbHasP(hn, sh)) != null || funs == "none" || (xaSbGet(hn, funs)) != null) -> {
             if (mode == "r" && hn == "cons" && argc == 2L && (xaSbHasP(hn, sh)) == null) {
                 return listOf(listOf(Pair(nth(1L, args), sh)), true, listOf(args.first))
             } else {
@@ -2013,7 +2013,7 @@ fun xaO2JoinCond(cls: Any?, sh: Any?, funs: Any?, arms: Any?, checks: Any?): Any
                 Pair(cls.first.first, xaO2JoinButlast(cls.first.second, checks))
             )
         }
-        xaTypCondCatchAllP(cls.first.first, sh, if (funs == "none") null else funs) != null -> {
+        (xaTypCondCatchAllP(cls.first.first, sh, if (funs == "none") null else funs)) != null -> {
             return listOf(
                 Pair(Pair(xaO2JoinLast(cls.first.second), sh), arms),
                 null,
@@ -2060,7 +2060,7 @@ fun xaO2JoinLet(args: Any?, sh: Any?, active: Any?): Any? {
     if (pairp(args) &&
         pairp(args.second) &&
         xaProperListP(args.first) != null &&
-        xaO2JoinBndsOkP(args.first, active) != null) {
+        (xaO2JoinBndsOkP(args.first, active)) != null) {
         val nsh = xaSymSetAddList(xaO2LetBndNames(args.first, null), sh)
         return listOf(
             listOf(Pair(xaO2JoinLast(args.second), nsh)),
@@ -2083,7 +2083,7 @@ fun xaO2JoinBndsOkP(bnds: Any?, active: Any?): Any? {
             bnds.first.first != null &&
             pairp(bnds.first.second) &&
             bnds.first.second.second == null &&
-            !(xaO2IsVarP(bnds.first.first, active) != null)) -> {
+            !((xaO2IsVarP(bnds.first.first, active)) != null)) -> {
             return xaO2JoinBndsOkP(bnds.second, active)
         }
         else -> {
@@ -2167,7 +2167,7 @@ fun xaO2MlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                             return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse)
                         }
                         hn == "with-arena" -> {
-                            if (active != null && xaExprsUseVarP(args, active) != null) {
+                            if (active != null && (xaExprsUseVarP(args, active)) != null) {
                                 return null
                             } else {
                                 return xaO2MlinLoop(
@@ -2284,7 +2284,7 @@ fun xaO2MlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                                 return null
                             } else {
                                 val bnds = args.first
-                                val nact = if (active != null && xaEuvBndsHasP(bnds, active) != null) null else active
+                                val nact = if (active != null && (xaEuvBndsHasP(bnds, active)) != null) null else active
                                 val nshad = xaSymSetAddList(xaLetBindNames(bnds, null), shad)
                                 val s1 = xaO2MlinPushSeq(args.second, tail, nact, nshad, canread, rem)
                                 return xaO2MlinLoop(
@@ -2313,7 +2313,7 @@ fun xaO2MlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                             if (pairp(args) == null || pairp(args.second) == null || pairp(args.second.second) == null) {
                                 return null
                             } else {
-                                val nact = if (active != null && xaEuvSymInListP(args.first, active) != null) null else active
+                                val nact = if (active != null && (xaEuvSymInListP(args.first, active)) != null) null else active
                                 val nshad = xaSymSetAddList(args.first, shad)
                                 val s1 = xaO2MlinPushSeq(args.second.second, tail, nact, nshad, canread, rem)
                                 return xaO2MlinLoop(
@@ -2329,8 +2329,8 @@ fun xaO2MlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, funs: Any?, hasRe
                         hn == "lambda" -> {
                             if (pairp(args) == null ||
                                 (active != null &&
-                                    !(xaEuvSymInListP(args.first, active) != null) &&
-                                    xaExprsUseVarP(args.second, active) != null)) {
+                                    !((xaEuvSymInListP(args.first, active)) != null) &&
+                                    (xaExprsUseVarP(args.second, active)) != null)) {
                                 return null
                             } else {
                                 val nshad = xaSymSetAddList(args.first, shad)
@@ -2423,7 +2423,7 @@ fun xaO2MlinInitFlags(fname: Any?, arity: Any?, params: Any?, idx: Any?, allpara
         val pn = params.first.toString()
         val ok = ((xaSbHasP(pn, mset)) == null &&
             (xaSbHasP(pn, cset)) == null &&
-            xaO2CheckMlinBody(fname, arity, idx, pn, allparams, body, funs) != null)
+            (xaO2CheckMlinBody(fname, arity, idx, pn, allparams, body, funs)) != null)
         val flg = if (ok != null) 1L else 0L
         val nh = if (ok != null) true else has1
         return xaO2MlinInitFlags(
@@ -2452,7 +2452,7 @@ fun xaO2MlinMergeExt(args: Any?, flags: Any?, shad: Any?, mod: Any?, acc: Any?):
             flg == 0L -> {
                 return xaO2MlinMergeExt(args.second, flags.second, shad, mod, Pair(0L, acc))
             }
-            xaO2FreshMapP(args.first, shad, mod) != null -> {
+            (xaO2FreshMapP(args.first, shad, mod)) != null -> {
                 return xaO2MlinMergeExt(args.second, flags.second, shad, mod, Pair(1L, acc))
             }
             else -> {
@@ -2475,7 +2475,7 @@ fun xaO2MlinMergeSelf(args: Any?, params: Any?, flags: Any?, shad: Any?, lshad: 
             flg == 0L -> {
                 return xaO2MlinMergeSelf(args.second, params.second, flags.second, shad, lshad, mod, Pair(0L, acc))
             }
-            (xaO2FreshMapP(a0, shad, mod) != null ||
+            ((xaO2FreshMapP(a0, shad, mod)) != null ||
                 ((xaSbHasP(pn, lshad)) == null && (xaO2MlinSelfArgK(a0, pn, shad, xaCmodXcmfuns(mod))) != null)) -> {
                 return xaO2MlinMergeSelf(args.second, params.second, flags.second, shad, lshad, mod, Pair(1L, acc))
             }
@@ -2762,7 +2762,7 @@ fun xaO2RlinRevOfP(expr: Any?, active: Any?, shad: Any?): Any? {
         expr.first.toString() == "reverse" &&
         (xaSbHasP("reverse", shad)) == null &&
         xaListLen(expr.second) == 1L &&
-        xaO2IsVarP(nth(1L, expr), active) != null)
+        (xaO2IsVarP(nth(1L, expr), active)) != null)
 }
 
 // Splits a tail `(values ...)` arg list to verify `(reverse active)` occurs at most once alongside
@@ -2772,7 +2772,7 @@ fun xaO2RlinValuesSplit(args: Any?, active: Any?, shad: Any?, revseen: Any?, oth
         return Pair(revseen, reverse(others))
     } else {
         val a = args.first
-        if (revseen == null && xaO2RlinRevOfP(a, active, shad) != null) {
+        if (revseen == null && (xaO2RlinRevOfP(a, active, shad)) != null) {
             return xaO2RlinValuesSplit(args.second, active, shad, true, others)
         } else {
             return xaO2RlinValuesSplit(args.second, active, shad, revseen, Pair(a, others))
@@ -2785,7 +2785,7 @@ fun xaO2RlinSafePredP(hn: Any?, args: Any?, active: Any?, shad: Any?): Any? {
     return ((xaSbHasP(hn, shad)) == null &&
         xaListLen(args) == 1L &&
         (hn == "null" || hn == "pairp") &&
-        xaO2IsVarP(args.first, active) != null)
+        (xaO2IsVarP(args.first, active)) != null)
 }
 
 // Explicit-stack FBIP `rlin` verifier proving an accumulator is only extended via `cons`, never escapes,
@@ -2829,7 +2829,7 @@ fun xaO2RlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasRev: Any?): An
                             return xaO2RlinLoop(rem, fname, arity, k, hasRev)
                         }
                         hn == "with-arena" -> {
-                            if (xaExprsUseVarP(args, active) != null) {
+                            if ((xaExprsUseVarP(args, active)) != null) {
                                 return null
                             } else {
                                 return xaO2RlinLoop(rem, fname, arity, k, hasRev)
@@ -2896,7 +2896,7 @@ fun xaO2RlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasRev: Any?): An
                             } else {
                                 val bnds = args.first
                                 val bnames = xaO2LetBndNames(bnds, null)
-                                val nact = if (xaEuvSymInListP(bnames, active) != null) null else active
+                                val nact = if ((xaEuvSymInListP(bnames, active)) != null) null else active
                                 val nshad = xaSymSetAddList(bnames, shad)
                                 val s1 = xaO2RlinPushSeq(args.second, tail, nact, nshad, rem)
                                 return xaO2RlinLoop(
@@ -2928,7 +2928,7 @@ fun xaO2RlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasRev: Any?): An
                                 return null
                             } else {
                                 val vars = args.first
-                                val nact = if (xaEuvSymInListP(vars, active) != null) null else active
+                                val nact = if ((xaEuvSymInListP(vars, active)) != null) null else active
                                 val nshad = xaSymSetAddList(vars, shad)
                                 val s1 = xaO2RlinPushSeq(args.second.second, tail, nact, nshad, rem)
                                 return xaO2RlinLoop(Pair(listOf(nth(1L, args), null, active, shad), s1), fname, arity, k, hasRev)
@@ -2939,7 +2939,8 @@ fun xaO2RlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasRev: Any?): An
                                 (pairp(args) == null || xaO2ScAllSymsP(args.first) == null) -> {
                                     return null
                                 }
-                                (!(xaEuvSymInListP(args.first, active) != null) && xaExprsUseVarP(args.second, active) != null) -> {
+                                (!((xaEuvSymInListP(args.first, active)) != null) &&
+                                    (xaExprsUseVarP(args.second, active)) != null) -> {
                                     return null
                                 }
                                 else -> {
@@ -2961,16 +2962,16 @@ fun xaO2RlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasRev: Any?): An
                             }
                         }
                         hn == "__xa_while" -> {
-                            if (xaExprsUseVarP(args, active) != null) {
+                            if ((xaExprsUseVarP(args, active)) != null) {
                                 return null
                             } else {
                                 return xaO2RlinLoop(rem, fname, arity, k, hasRev)
                             }
                         }
-                        xaO2RlinSafePredP(hn, args, active, shad) != null -> {
+                        (xaO2RlinSafePredP(hn, args, active, shad)) != null -> {
                             return xaO2RlinLoop(rem, fname, arity, k, hasRev)
                         }
-                        xaO2RlinRevOfP(expr, active, shad) != null -> {
+                        (xaO2RlinRevOfP(expr, active, shad)) != null -> {
                             if (tail == null) {
                                 return null
                             } else {
@@ -2980,7 +2981,7 @@ fun xaO2RlinLoop(stk: Any?, fname: Any?, arity: Any?, k: Any?, hasRev: Any?): An
                         (hn == "values" && tail != null && (xaSbHasP("values", shad)) == null) -> {
                             val vr = xaO2RlinValuesSplit(args, active, shad, null, null)
                             if (vr.first != null) {
-                                if (xaExprsUseVarP(vr.second, active) != null) {
+                                if ((xaExprsUseVarP(vr.second, active)) != null) {
                                     return null
                                 } else {
                                     return xaO2RlinLoop(xaO2RlinPushNontail(vr.second, active, shad, rem), fname, arity, k, true)
@@ -3047,7 +3048,7 @@ fun xaO2RlinInitFlags(fname: Any?, arity: Any?, params: Any?, idx: Any?, allpara
             (xaSbHasP(pn, mset)) == null &&
             (xaSbHasP(pn, cset)) == null &&
             xaO2RlinCountSym(pn, allparams, 0L) == 1L &&
-            xaO2CheckRlinBody(fname, arity, idx, pn, allparams, body) != null)
+            (xaO2CheckRlinBody(fname, arity, idx, pn, allparams, body)) != null)
         val flg = if (ok != null) 1L else 0L
         val nh = if (ok != null) true else has1
         return xaO2RlinInitFlags(
@@ -3146,7 +3147,7 @@ fun xaO2RlinSelfChecks(ak: Any?, others: Any?, active: Any?, shad: Any?): Any? {
         return "bad"
     } else {
         val chk = xaAppendFast(jr.second, others)
-        if (xaExprsUseVarP(chk, active) != null) {
+        if ((xaExprsUseVarP(chk, active)) != null) {
             return "bad"
         } else {
             return chk
@@ -3167,8 +3168,8 @@ fun xaO2RlinMergeSelf(args: Any?, params: Any?, flags: Any?, shad: Any?, lshad: 
             flg == 0L -> {
                 return xaO2RlinMergeSelf(args.second, params.second, flags.second, shad, lshad, mod, Pair(0L, acc))
             }
-            (xaO2FreshSpineP(a0, shad, mod) != null ||
-                ((xaSbHasP(pn, lshad)) == null && xaO2RlinSelfPassP(a0, pn, shad) != null)) -> {
+            ((xaO2FreshSpineP(a0, shad, mod)) != null ||
+                ((xaSbHasP(pn, lshad)) == null && (xaO2RlinSelfPassP(a0, pn, shad)) != null)) -> {
                 return xaO2RlinMergeSelf(args.second, params.second, flags.second, shad, lshad, mod, Pair(1L, acc))
             }
             else -> {

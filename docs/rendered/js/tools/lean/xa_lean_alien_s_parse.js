@@ -1353,7 +1353,7 @@ function xalAsCheckMemExpr(x, op, n, env, ctx, st) {
           fnm(xalAsValidName(nth(2n, x))),
           slnm(xalAsCheckSliceArg(nth(3n, x), env, null))
         ),
-        ((!smap.has(snm)) ? cons(null, ("Alien-S: unknown struct-layout " + snm)) : ((!(al_at((smap.get(snm) ?? null), 5n)).has(fnm)) ? cons(null, ("Alien-S: unknown field " + fnm + " in " + snm)) : xalLetOk(
+        ((!smap.has(snm)) ? cons(null, ("Alien-S: unknown struct-layout " + snm)) : ((!((al_at((smap.get(snm) ?? null), 5n)).has(fnm))) ? cons(null, ("Alien-S: unknown field " + fnm + " in " + snm)) : xalLetOk(
           (st1(xalAsCheckExpr(nth(4n, x), sym("i64"), env, ctx, st)))(),
           xalAsMarkSlice(st1, slnm, 1n)
         )))
@@ -1481,7 +1481,7 @@ function xalAsCheckExprForm(x, op, n, want, env, ctx, st) {
     } else {
       return xalLetOk(
         (snm(xalAsValidName(nth(1n, x))))(fnm(xalAsValidName(nth(2n, x)))),
-        ((!(al_at(ctx, 1n)).has(snm)) ? cons(null, ("Alien-S: unknown struct-layout " + snm)) : ((!(al_at(((al_at(ctx, 1n)).get(snm) ?? null), 5n)).has(fnm)) ? cons(null, ("Alien-S: unknown field " + fnm + " in " + snm)) : cons(true, st)))
+        ((!((al_at(ctx, 1n)).has(snm))) ? cons(null, ("Alien-S: unknown struct-layout " + snm)) : ((!((al_at(((al_at(ctx, 1n)).get(snm) ?? null), 5n)).has(fnm))) ? cons(null, ("Alien-S: unknown field " + fnm + " in " + snm)) : cons(true, st)))
       );
     }
   } else if ((al_eq(op, sym("call-leaf")) && (n >= 2n))) {
@@ -1684,7 +1684,7 @@ function xalAsCheckMemStmt(x, op, n, env, ctx, st) {
           fnm(xalAsValidName(nth(2n, x))),
           slnm(xalAsCheckSliceArg(nth(3n, x), env, true))
         ),
-        ((!smap.has(snm)) ? cons(null, ("Alien-S: unknown struct-layout " + snm)) : ((!(al_at((smap.get(snm) ?? null), 5n)).has(fnm)) ? cons(null, ("Alien-S: unknown field " + fnm + " in " + snm)) : xalLetOk(
+        ((!smap.has(snm)) ? cons(null, ("Alien-S: unknown struct-layout " + snm)) : ((!((al_at((smap.get(snm) ?? null), 5n)).has(fnm))) ? cons(null, ("Alien-S: unknown field " + fnm + " in " + snm)) : xalLetOk(
           (st1(xalAsCheckI64List([nth(4n, x), nth(5n, x)], env, ctx, st)))(st2(xalAsMarkSlice(st1, slnm, 1n))),
           cons(true, cons(null, st2))
         )))

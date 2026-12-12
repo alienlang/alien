@@ -2505,7 +2505,7 @@ pub fn xat_verify_os_builtins(td: Val) -> Val {
             if (st_f.is_none() ||
                 (!(head(st_f) == 9)) ||
                 (head(tail(st_f)) <= 0) ||
-                (!(nth(3, st_f)).is_none())) {
+                (!((nth(3, st_f)).is_none()))) {
                 "Phase6 sys-stat file failed"
             } else if ((!(xat_list_len(rd) == 1)) || (!(head(rd) == "f1.txt"))) {
                 concat("Phase6 sys-readdir mismatch: ", format_sexp(rd))

@@ -25,7 +25,7 @@ private func xarT21bGoLiveSrc() -> String {
 
 /// Check Python, TypeScript, Rust, and C++20 rendered text for every Section 3.5 borrow spelling.
 private func xarT21bChkPrimary(_ py: String, _ ts: String, _ rs: String, _ cpp: String) -> Bool {
-    return (xarHasAll(
+    return ((xarHasAll(
             py,
             "from collections.abc import Mapping, Sequence",
             "v: Sequence[int]",
@@ -38,8 +38,8 @@ private func xarT21bChkPrimary(_ py: String, _ ts: String, _ rs: String, _ cpp: 
             "f32v: Sequence[float]",
             "s: Strbuf",
             "b: Buf"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             ts,
             "v: readonly bigint[]",
             "pts: readonly Pt[]",
@@ -52,8 +52,8 @@ private func xarT21bChkPrimary(_ py: String, _ ts: String, _ rs: String, _ cpp: 
             "s: Readonly<Strbuf>",
             "Readonly<AlRecord<{ \":k\": bigint }>>",
             "b: Readonly<Buf>"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             rs,
             "v: &[i64]",
             "pts: &[Pt]",
@@ -70,8 +70,8 @@ private func xarT21bChkPrimary(_ py: String, _ ts: String, _ rs: String, _ cpp: 
             "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64)",
             "sum_i64(p, 0)",
             "sum_i64(&p, 1)"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             cpp,
             "const std::vector<int64_t>& v",
             "const std::vector<Pt>& pts",
@@ -84,12 +84,12 @@ private func xarT21bChkPrimary(_ py: String, _ ts: String, _ rs: String, _ cpp: 
             "const Strbuf& s",
             "const AlMap& /* record {",
             "const Buf& b"
-        ) != nil)
+        )) != nil)
 }
 
 /// Check Go, Swift, Kotlin, Erlang, and compact rendered text for every Section 3.5 borrow spelling.
 private func xarT21bChkSecondary(_ goS: String, _ sw: String, _ kt: String, _ erl: String, _ cpt: String) -> Bool {
-    return (xarHasAll(
+    return ((xarHasAll(
             goS,
             "// &borrow:",
             "v []int64",
@@ -103,8 +103,8 @@ private func xarT21bChkSecondary(_ goS: String, _ sw: String, _ kt: String, _ er
             "s Strbuf",
             "r map[any]any /* record {",
             "b Buf"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             sw,
             "_ v: [Int64]",
             "_ pts: [Pt]",
@@ -116,8 +116,8 @@ private func xarT21bChkSecondary(_ goS: String, _ sw: String, _ kt: String, _ er
             "_ f32v: [Float]",
             "_ s: Strbuf",
             "_ b: Buf"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             kt,
             "v: List<Long>",
             "pts: List<Pt>",
@@ -129,8 +129,8 @@ private func xarT21bChkSecondary(_ goS: String, _ sw: String, _ kt: String, _ er
             "f32v: FloatArray",
             "s: Strbuf",
             "b: Buf"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             erl,
             "% &borrow:",
             "list(integer())",
@@ -139,8 +139,8 @@ private func xarT21bChkSecondary(_ goS: String, _ sw: String, _ kt: String, _ er
             "list(float())",
             "strbuf()",
             "buf()"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             cpt,
             "(&vec i64)",
             "(&vec Pt)",
@@ -153,7 +153,7 @@ private func xarT21bChkSecondary(_ goS: String, _ sw: String, _ kt: String, _ er
             "&strbuf",
             "(&record (:k i64))",
             "&Buf"
-        ) != nil &&
+        )) != nil &&
         xarParseLisp(cpt).0 != nil)
 }
 
@@ -198,7 +198,7 @@ private func xarT21bCppNestedSrc() -> String {
 private func xarT21bChkCppNested(_ td: Any?) -> Bool {
     let src = xarT21bCppNestedSrc()
     let cpp = xarStMRs(src, xarParseLisp(src).1, "cpp", nil)
-    let shapeOk = (xarHasAll(
+    let shapeOk = ((xarHasAll(
             cpp,
             "const std::vector<AlMap /* record {:k: int64_t} */>& rs",
             "const AlMap& /* record {:k: int64_t} */ r",
@@ -207,10 +207,10 @@ private func xarT21bChkCppNested(_ td: Any?) -> Bool {
             "const std::unordered_map<AlMap /* record {:k: int64_t} */, int64_t>& m",
             "const std::vector<std::function<int64_t(AlMap /* record {:k: int64_t} */)>>& fs",
             "const std::vector<int64_t>& /* len=3 */ v"
-        ) != nil &&
-        !(xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */>") != nil) &&
-        !(xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */)") != nil) &&
-        !(xarStrContainsP(cpp, "int64_t>& /* len=3 */>") != nil))
+        )) != nil &&
+        !((xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */>")) != nil) &&
+        !((xarStrContainsP(cpp, "AlMap& /* record {:k: int64_t} */)")) != nil) &&
+        !((xarStrContainsP(cpp, "int64_t>& /* len=3 */>")) != nil))
     if !(shapeOk != nil) {
         print("  t21b-borrows cpp nested: a borrow `&` landed inside a template argument")
     }
@@ -228,7 +228,7 @@ private func xarT21bChkSymCmt(_ td: Any?) -> Bool {
     let cpp = xarStMRs(src, forms, "cpp", nil)
     let js = xarStMRs(src, forms, "js", nil)
     let ts = xarStMRs(src, forms, "ts", nil)
-    let txtOk = (xarHasAll(
+    let txtOk = ((xarHasAll(
             rs,
             "Symbol /* 'a* /b */",
             "Symbol /* 'c/ *d */",
@@ -237,17 +237,17 @@ private func xarT21bChkSymCmt(_ td: Any?) -> Bool {
             "Symbol /* '/ ** / * / */",
             "Symbol /* '/ * / */",
             "Symbol /* '* / * */"
-        ) != nil &&
-        xarHasAll(goS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */") != nil &&
-        xarHasAll(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */") != nil &&
-        xarHasAll(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //") != nil &&
-        xarHasAll(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //") != nil &&
-        !(xarStrContainsP(rs, "'a*/b") != nil) &&
-        !(xarStrContainsP(rs, "'c/*d") != nil) &&
-        !(xarStrContainsP(rs, "opt/ */bin") != nil) &&
-        !(xarStrContainsP(js, "opt/ */bin") != nil) &&
-        !(xarStrContainsP(js, "a/ */") != nil) &&
-        !(xarStrContainsP(ts, "opt/ */bin") != nil))
+        )) != nil &&
+        (xarHasAll(goS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */")) != nil &&
+        (xarHasAll(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */")) != nil &&
+        (xarHasAll(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //")) != nil &&
+        (xarHasAll(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //")) != nil &&
+        !((xarStrContainsP(rs, "'a*/b")) != nil) &&
+        !((xarStrContainsP(rs, "'c/*d")) != nil) &&
+        !((xarStrContainsP(rs, "opt/ */bin")) != nil) &&
+        !((xarStrContainsP(js, "opt/ */bin")) != nil) &&
+        !((xarStrContainsP(js, "a/ */")) != nil) &&
+        !((xarStrContainsP(ts, "opt/ */bin")) != nil))
     let fJs = xarPathJoin(td, "t21b_symcmt.js")
     let _wj = writeFile(fJs, js)
     let jsOk = ({
@@ -291,16 +291,16 @@ private func xarT21bChkRecCmt(_ td: Any?) -> Bool {
         xarCppSanitizeComment(":/**/*/", true) == ":/ ** / * /" &&
         xarCppSanitizeComment(":*/*", true) == ":* / *")
     let txtOk = (unitOk != nil &&
-        xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64") != nil &&
-        xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64") != nil &&
-        xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t") != nil &&
-        xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64") != nil &&
-        xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long") != nil &&
-        !(xarStrContainsP(rs, ":p/ */q") != nil) &&
-        !(xarStrContainsP(goS, ":p/ */q") != nil) &&
-        !(xarStrContainsP(cpp, ":p/ */q") != nil) &&
-        !(xarStrContainsP(sw, ":p/ */q") != nil) &&
-        !(xarStrContainsP(kt, ":p/ */q") != nil))
+        (xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64")) != nil &&
+        (xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64")) != nil &&
+        (xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t")) != nil &&
+        (xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64")) != nil &&
+        (xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long")) != nil &&
+        !((xarStrContainsP(rs, ":p/ */q")) != nil) &&
+        !((xarStrContainsP(goS, ":p/ */q")) != nil) &&
+        !((xarStrContainsP(cpp, ":p/ */q")) != nil) &&
+        !((xarStrContainsP(sw, ":p/ */q")) != nil) &&
+        !((xarStrContainsP(kt, ":p/ */q")) != nil))
     let fGo = xarPathJoin(td, "t21b_reccmt.go")
     let _wg = writeFile(fGo, goS)
     let gfOk = ({
@@ -374,15 +374,15 @@ private func xarT21bCheckToolchains(_ td: Any?, _ py: String, _ js: String, _ ts
     let rsOk = xarT18StRunRust(td, "t21b_bor", "", rs, rsTail, "48")
     let rsxSrc = xarT21bRustExtraSrc()
     let rsxOut = xarStMRs(rsxSrc, xarParseLisp(rsxSrc).1, "rust", nil)
-    let rsxOk = (xarHasAll(rsxOut, "sum_slice(&p_2, -1)", "al_vec_ref(p, -1)") != nil &&
-        xarT18StRunRust(
+    let rsxOk = ((xarHasAll(rsxOut, "sum_slice(&p_2, -1)", "al_vec_ref(p, -1)")) != nil &&
+        (xarT18StRunRust(
             td,
             "t21b_bor_extra",
             "",
             rsxOut,
             "fn main() { println!(\"{}\", run_rs_bor()); }\n",
             "67"
-        ) != nil)
+        )) != nil)
     let cppOk = xarT21bRunCpp(td, cpp, "48")
     let fGo = xarPathJoin(td, "t21b_bor.go")
     let _wg = writeFile(fGo, goS)
@@ -394,13 +394,13 @@ private func xarT21bCheckToolchains(_ td: Any?, _ py: String, _ js: String, _ ts
     let goxSrc = xarT21bGoLiveSrc()
     let goxOut = xarStMRs(goxSrc, xarParseLisp(goxSrc).1, "go", nil)
     let goOk = (gfOk != nil &&
-        xarT18StRunGo(
+        (xarT18StRunGo(
             td,
             "t21bbor",
             goxOut,
             "fmt.Println(runGoBor([]int64{10, 20, 30}, []int64{7, 8}))",
             "8"
-        ) != nil)
+        )) != nil)
     let fErl = xarPathJoin(td, "alien_mod.erl")
     let _we = writeFile(fErl, erl)
     let erlOk = ({

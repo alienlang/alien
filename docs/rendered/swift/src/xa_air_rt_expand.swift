@@ -46,7 +46,7 @@ func xaAirRtSSlice(_ x: Any?, _ env: Any?) -> Any? {
 /// Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
 func xaAirRtSMutSlice(_ x: Any?, _ env: Any?) -> Any? {
     let b = xaAirRtSBinding(x, env)
-    if (pairp(b) && nth(2, b) != nil) {
+    if (pairp(b) && (nth(2, b)) != nil) {
         return b
     } else {
         fatalError("Alien-S: put! requires a (slice u8 mut) parameter")
@@ -59,7 +59,7 @@ func xaAirRtSParams(_ ps: Any?, _ env: Any?, _ abiRev: Any?, _ ptrRev: Any?) -> 
         return [env, reverse(abiRev), reverse(ptrRev)]
     } else {
         let p = ps.0
-        let valid = (xaAirRtSFormP(p, 2) != nil ? true : fatalError("Alien-S: expected (name type) parameter"))
+        let valid = ((xaAirRtSFormP(p, 2)) != nil ? true : fatalError("Alien-S: expected (name type) parameter"))
         let nm = xaAirRtSName(p.0)
         let ty = nth(1, p)
         if (xaSbGet(nm, env)) != nil {
@@ -196,7 +196,7 @@ func xaAirRtSDirectP(_ fs: Any?, _ a: Any?, _ b: Any?, _ c: Any?) -> Any? {
 
 /// Returns true if a - b <= c follows from fs.
 func xaAirRtSProve(_ fs: Any?, _ a: Any?, _ b: Any?, _ c: Any?) -> Any? {
-    if xaAirRtSDirectP(fs, a, b, c) != nil {
+    if (xaAirRtSDirectP(fs, a, b, c)) != nil {
         return true
     } else {
         let k = xaAirRtSBound(fs, a, b)
@@ -220,8 +220,8 @@ func xaAirRtSAtoms(_ fs: Any?, _ acc: Any?) -> Any? {
     } else {
         let a = nth(0, fs.0)
         let b = nth(1, fs.0)
-        let acc1 = (xaAirRtInListP(a, acc) != nil ? acc : (a, acc))
-        return xaAirRtSAtoms(fs.1, (xaAirRtInListP(b, acc1) != nil ? acc1 : (b, acc1)))
+        let acc1 = ((xaAirRtInListP(a, acc)) != nil ? acc : (a, acc))
+        return xaAirRtSAtoms(fs.1, ((xaAirRtInListP(b, acc1)) != nil ? acc1 : (b, acc1)))
     }
 }
 
@@ -299,7 +299,7 @@ func xaAirRtSSarOfLenP(_ a: Any?, _ lenNm: Any?) -> Any? {
     return (alen > (9 + slen) &&
         substring(a, 0, 9) == "xa-s-sar-" &&
         substring(a, alen - slen, alen) == "-" + lenNm &&
-        xaAirRtSDigitsP(a, 9, alen - slen) != nil)
+        (xaAirRtSDigitsP(a, 9, alen - slen)) != nil)
 }
 
 /// Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
@@ -308,7 +308,7 @@ func xaAirRtSSarAtomsFor(_ atoms: Any?, _ lenNm: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let a = atoms.0
-        return xaAirRtSSarAtomsFor(atoms.1, lenNm, (xaAirRtSSarOfLenP(a, lenNm) != nil ? (a, acc) : acc))
+        return xaAirRtSSarAtomsFor(atoms.1, lenNm, ((xaAirRtSSarOfLenP(a, lenNm)) != nil ? (a, acc) : acc))
     }
 }
 
@@ -430,7 +430,7 @@ func xaAirRtSJoinSrc(_ srcs: Any?, _ atoms: Any?, _ f1: Any?, _ f2: Any?, _ acc:
 func xaAirRtSCommon(_ xs: Any?, _ ys: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
-    } else if xaAirRtInListP(xs.0, ys) != nil {
+    } else if (xaAirRtInListP(xs.0, ys)) != nil {
         return xaAirRtSCommon(xs.1, ys, (xs.0, acc))
     } else {
         return xaAirRtSCommon(xs.1, ys, acc)
@@ -466,7 +466,7 @@ func xaAirRtSMentionsP(_ stk: Any?, _ names: Any?) -> Any? {
     if stk == nil {
         return nil
     } else if symbolp(stk.0) {
-        if xaAirRtInListP(stk.0, names) != nil {
+        if (xaAirRtInListP(stk.0, names)) != nil {
             return true
         } else {
             return xaAirRtSMentionsP(stk.1, names)
@@ -486,7 +486,7 @@ func xaAirRtSAssigned(_ stk: Any?, _ acc: Any?) -> Any? {
         return xaAirRtSAssigned(stk.1, acc)
     } else if (stk.0.0 == "set!" && pairp(stk.0.1) && symbolp(nth(1, stk.0))) {
         let nm = symbolToString(nth(1, stk.0))
-        return xaAirRtSAssigned(stk.1, (xaAirRtInListP(nm, acc) != nil ? acc : (nm, acc)))
+        return xaAirRtSAssigned(stk.1, ((xaAirRtInListP(nm, acc)) != nil ? acc : (nm, acc)))
     } else {
         return xaAirRtSAssigned((stk.0.0, (stk.0.1, stk.1)), acc)
     }
@@ -546,7 +546,10 @@ func xaAirRtSSyms(_ stk: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else if symbolp(stk.0) {
-        return xaAirRtSSyms(stk.1, ((stk.0 == nil || xaAirRtInListP(stk.0, acc) != nil) ? acc : (stk.0, acc)))
+        return xaAirRtSSyms(
+            stk.1,
+            ((stk.0 == nil || (xaAirRtInListP(stk.0, acc)) != nil) ? acc : (stk.0, acc))
+        )
     } else if pairp(stk.0) {
         return xaAirRtSSyms((stk.0.0, (stk.0.1, stk.1)), acc)
     } else {
@@ -562,10 +565,10 @@ func xaAirRtSFlowSyms(_ stk: Any?, _ acc: Any?) -> Any? {
     } else if symbolp(stk.0) {
         return xaAirRtSFlowSyms(
             stk.1,
-            ((stk.0 == nil || xaAirRtInListP(stk.0, acc) != nil) ? acc : (stk.0, acc))
+            ((stk.0 == nil || (xaAirRtInListP(stk.0, acc)) != nil) ? acc : (stk.0, acc))
         )
     } else if (pairp(stk.0) &&
-        xaAirRtInListP(stk.0.0, ["at", "at-unchecked", "load-u16", "load-u32", "load-u64", "field-get"]) != nil) {
+        (xaAirRtInListP(stk.0.0, ["at", "at-unchecked", "load-u16", "load-u32", "load-u64", "field-get"])) != nil) {
         return xaAirRtSFlowSyms(stk.1, acc)
     } else if pairp(stk.0) {
         return xaAirRtSFlowSyms((stk.0.0, (stk.0.1, stk.1)), acc)
@@ -581,13 +584,13 @@ func xaAirRtSValueSyms(_ stk: Any?, _ acc: Any?) -> Any? {
     } else {
         let x = stk.0
         if symbolp(x) {
-            return xaAirRtSValueSyms(stk.1, ((x == nil || xaAirRtInListP(x, acc) != nil) ? acc : (x, acc)))
-        } else if (xaAirRtSFormP(x, 2) != nil && x.0 == "len") {
+            return xaAirRtSValueSyms(stk.1, ((x == nil || (xaAirRtInListP(x, acc)) != nil) ? acc : (x, acc)))
+        } else if ((xaAirRtSFormP(x, 2)) != nil && x.0 == "len") {
             return xaAirRtSValueSyms((nth(1, x), stk.1), acc)
-        } else if (xaAirRtSFormP(x, 3) != nil &&
-            xaAirRtInListP(x.0, ["+", "-", "*", "bit-and", "shr", "shl", "sar"]) != nil) {
+        } else if ((xaAirRtSFormP(x, 3)) != nil &&
+            (xaAirRtInListP(x.0, ["+", "-", "*", "bit-and", "shr", "shl", "sar"])) != nil) {
             return xaAirRtSValueSyms((nth(1, x), (nth(2, x), stk.1)), acc)
-        } else if (xaAirRtSFormP(x, 4) != nil && x.0 == "if") {
+        } else if ((xaAirRtSFormP(x, 4)) != nil && x.0 == "if") {
             return xaAirRtSValueSyms((nth(2, x), (nth(3, x), stk.1)), acc)
         } else {
             return xaAirRtSValueSyms(stk.1, acc)
@@ -599,7 +602,7 @@ func xaAirRtSValueSyms(_ stk: Any?, _ acc: Any?) -> Any? {
 func xaAirRtSRelAdd(_ xs: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
     if xs == nil {
         return (changed, rel)
-    } else if xaAirRtInListP(xs.0, rel) != nil {
+    } else if (xaAirRtInListP(xs.0, rel)) != nil {
         return xaAirRtSRelAdd(xs.1, rel, changed)
     } else {
         return xaAirRtSRelAdd(xs.1, (xs.0, rel), true)
@@ -610,7 +613,7 @@ func xaAirRtSRelAdd(_ xs: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
 func xaAirRtSRelAnyP(_ xs: Any?, _ rel: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xaAirRtInListP(xs.0, rel) != nil {
+    } else if (xaAirRtInListP(xs.0, rel)) != nil {
         return true
     } else {
         return xaAirRtSRelAnyP(xs.1, rel)
@@ -621,9 +624,9 @@ func xaAirRtSRelAnyP(_ xs: Any?, _ rel: Any?) -> Any? {
 /// e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
 func xaAirRtSRelFlow(_ x: Any?, _ e: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
     let xs = xaAirRtSValueSyms([e], nil)
-    if xaAirRtInListP(x, rel) != nil {
+    if (xaAirRtInListP(x, rel)) != nil {
         return xaAirRtSRelAdd(xs, rel, changed)
-    } else if xaAirRtSRelAnyP(xs, rel) != nil {
+    } else if (xaAirRtSRelAnyP(xs, rel)) != nil {
         return xaAirRtSRelAdd([x], rel, changed)
     } else {
         return (changed, rel)
@@ -634,7 +637,7 @@ func xaAirRtSRelFlow(_ x: Any?, _ e: Any?, _ rel: Any?, _ changed: Any?) -> Any?
 func xaAirRtSRelBinds(_ bs: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
     if !pairp(bs) {
         return (changed, rel)
-    } else if (xaAirRtSFormP(bs.0, 3) != nil && symbolp(bs.0.0)) {
+    } else if ((xaAirRtSFormP(bs.0, 3)) != nil && symbolp(bs.0.0)) {
         let r = xaAirRtSRelFlow(bs.0.0, nth(2, bs.0), rel, changed)
         return xaAirRtSRelBinds(bs.1, r.1, r.0)
     } else {
@@ -646,7 +649,7 @@ func xaAirRtSRelBinds(_ bs: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
 private func xaAirRtSConstLoopVar(_ f: Any?) -> Any? {
     let c = nth(1, f)
     let body = f.1.1
-    if (xaAirRtSFormP(c, 3) != nil &&
+    if ((xaAirRtSFormP(c, 3)) != nil &&
         (c.0 == "<" || c.0 == "<=") &&
         symbolp(nth(1, c)) &&
         pairp(body) &&
@@ -657,10 +660,10 @@ private func xaAirRtSConstLoopVar(_ f: Any?) -> Any? {
         }())) {
         let v = nth(1, c)
         let last = (xaAirRtSSplitLast(body, nil)).1
-        if (xaAirRtSFormP(last, 3) != nil &&
+        if ((xaAirRtSFormP(last, 3)) != nil &&
             last.0 == "set!" &&
             nth(1, last) == v &&
-            xaAirRtSFormP(nth(2, last), 3) != nil &&
+            (xaAirRtSFormP(nth(2, last), 3)) != nil &&
             (nth(2, last)).0 == "+" &&
             nth(1, nth(2, last)) == v &&
             numberp(nth(2, nth(2, last))) &&
@@ -689,7 +692,7 @@ func xaAirRtSRelPass(_ stk: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
             let op = f.0
             let n = xaListLen(f)
             let r = ({
-                if (xaAirRtInListP(
+                if ((xaAirRtInListP(
                         op,
                         [
                             "at",
@@ -713,7 +716,7 @@ func xaAirRtSRelPass(_ stk: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
                             "atomic-cas-u64!",
                             "atomic-xadd-u64!"
                         ]
-                    ) != nil &&
+                    )) != nil &&
                     n >= 3) {
                     return xaAirRtSRelAdd(xaAirRtSSyms([nth(2, f)], nil), rel, changed)
                 } else if ((op == "field-get" || op == "field-put!") && n >= 5) {
@@ -730,9 +733,9 @@ func xaAirRtSRelPass(_ stk: Any?, _ rel: Any?, _ changed: Any?) -> Any? {
                         return xaAirRtSRelAdd(cv, rel, changed)
                     }
                 } else if (n == 3 &&
-                    xaAirRtInListP(op, ["<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="]) != nil) {
+                    (xaAirRtInListP(op, ["<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="])) != nil) {
                     let xs = xaAirRtSFlowSyms(f.1, nil)
-                    if xaAirRtSRelAnyP(xs, rel) != nil {
+                    if (xaAirRtSRelAnyP(xs, rel)) != nil {
                         return xaAirRtSRelAdd(xs, rel, changed)
                     } else {
                         return (changed, rel)
@@ -767,7 +770,7 @@ func xaAirRtSRelevant(_ body: Any?, _ seeds: Any?) -> Any? {
 func xaAirRtSSliceSyms(_ ps: Any?, _ acc: Any?) -> Any? {
     if !pairp(ps) {
         return acc
-    } else if (xaAirRtSFormP(ps.0, 2) != nil && pairp(nth(1, ps.0)) && symbolp(ps.0.0)) {
+    } else if ((xaAirRtSFormP(ps.0, 2)) != nil && pairp(nth(1, ps.0)) && symbolp(ps.0.0)) {
         return xaAirRtSSliceSyms(ps.1, (ps.0.0, acc))
     } else {
         return xaAirRtSSliceSyms(ps.1, acc)
@@ -790,7 +793,7 @@ func xaAirRtSRelP(_ a: Any?, _ env: Any?) -> Any? {
         a == xaAirRtSZero() ||
         (Int64(a.count) >= 9 && substring(a, 0, 9) == "xa-s-len-") ||
         (Int64(a.count) >= 9 && substring(a, 0, 9) == "xa-s-sar-") ||
-        xaSbHasP(a, rel) != nil)
+        (xaSbHasP(a, rel)) != nil)
 }
 
 /// Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
@@ -807,14 +810,14 @@ func xaAirRtSConstForm(_ x: Any?, _ env: Any?) -> Any? {
     let stbl = xaSbGetVal("xa-s-structs", env)
     if (stbl == nil || !pairp(x)) {
         return nil
-    } else if (xaAirRtSFormP(x, 2) != nil && x.0 == "sizeof" && symbolp(nth(1, x))) {
+    } else if ((xaAirRtSFormP(x, 2)) != nil && x.0 == "sizeof" && symbolp(nth(1, x))) {
         let se = xaSbGet(symbolToString(nth(1, x)), stbl)
         if se == nil {
             return nil
         } else {
             return nth(0, se.1)
         }
-    } else if (xaAirRtSFormP(x, 3) != nil && x.0 == "offsetof" && symbolp(nth(1, x)) && symbolp(nth(2, x))) {
+    } else if ((xaAirRtSFormP(x, 3)) != nil && x.0 == "offsetof" && symbolp(nth(1, x)) && symbolp(nth(2, x))) {
         let se = xaSbGet(symbolToString(nth(1, x)), stbl)
         if se == nil {
             return nil
@@ -863,16 +866,16 @@ func xaAirRtSLinAtom(_ x: Any?, _ env: Any?) -> Any? {
         } else {
             return nil
         }
-    } else if (xaAirRtSFormP(x, 2) != nil && x.0 == "len" && symbolp(nth(1, x))) {
+    } else if ((xaAirRtSFormP(x, 2)) != nil && x.0 == "len" && symbolp(nth(1, x))) {
         let e = ((nth(1, x)) == nil ? nil : xaSbGet(symbolToString(nth(1, x)), env))
         if (e != nil && pairp(e.1)) {
             return (symbolToString(nth(1, e.1)), 0)
         } else {
             return nil
         }
-    } else if (xaAirRtSFormP(x, 3) != nil &&
+    } else if ((xaAirRtSFormP(x, 3)) != nil &&
         x.0 == "sar" &&
-        xaAirRtSFormP(nth(1, x), 2) != nil &&
+        (xaAirRtSFormP(nth(1, x), 2)) != nil &&
         (nth(1, x)).0 == "len" &&
         symbolp(nth(1, nth(1, x)))) {
         let sh = xaAirRtSSmallLitEnv(nth(2, x), env)
@@ -890,7 +893,7 @@ func xaAirRtSLinAtom(_ x: Any?, _ env: Any?) -> Any? {
 /// Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 /// Returns (innermost-term . constants innermost-first).
 func xaAirRtSLinPeel(_ x: Any?, _ env: Any?, _ ks: Any?) -> Any? {
-    if (xaAirRtSFormP(x, 3) != nil && (x.0 == "+" || x.0 == "-")) {
+    if ((xaAirRtSFormP(x, 3)) != nil && (x.0 == "+" || x.0 == "-")) {
         let kr = xaAirRtSSmallLitEnv(nth(2, x), env)
         let kl = (x.0 == "+" ? xaAirRtSSmallLitEnv(nth(1, x), env) : nil)
         if kr != nil {
@@ -911,7 +914,7 @@ func xaAirRtSLinSum(_ fs: Any?, _ p: Any?, _ k: Any?, _ ks: Any?) -> Any? {
         return (p, k)
     } else {
         let k1 = k + ks.0
-        if (xaAirRtSSmallP(k1) != nil && xaAirRtSRoomP(fs, p, k1) != nil) {
+        if (xaAirRtSSmallP(k1) != nil && (xaAirRtSRoomP(fs, p, k1)) != nil) {
             return xaAirRtSLinSum(fs, p, k1, ks.1)
         } else {
             return nil
@@ -942,7 +945,7 @@ func xaAirRtSFactLin(_ fs: Any?, _ la: Any?, _ lb: Any?, _ c: Any?) -> Any? {
 /// Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
 func xaAirRtSRelLin(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
     let l = xaAirRtSLin(x, env, fs)
-    if (l != nil && xaAirRtSRelP(l.0, env) != nil) {
+    if (l != nil && (xaAirRtSRelP(l.0, env)) != nil) {
         return l
     } else {
         return nil
@@ -951,7 +954,7 @@ func xaAirRtSRelLin(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
 
 /// Returns true if linear term l is provably >= 0.
 func xaAirRtSNonnegP(_ fs: Any?, _ l: Any?) -> Any? {
-    return (l != nil && xaAirRtSProve(fs, xaAirRtSZero(), l.0, l.1) != nil)
+    return (l != nil && (xaAirRtSProve(fs, xaAirRtSZero(), l.0, l.1)) != nil)
 }
 
 /// Adds the facts implied by comparison `(op a b)` evaluating to pol.
@@ -992,9 +995,9 @@ func xaAirRtSCmpFactsLin(_ op: Any?, _ a: Any?, _ b: Any?, _ pol: Any?, _ env: A
         return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, la, lb, 0), lb, la, 0)
     } else if (op == "u<" || op == "u<=") {
         let strict = (op == "u<" ? -1 : 0)
-        if (pol != nil && xaAirRtSNonnegP(fs_2, lb) != nil) {
+        if (pol != nil && (xaAirRtSNonnegP(fs_2, lb)) != nil) {
             return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0), la, lb, strict)
-        } else if (!(pol != nil) && xaAirRtSNonnegP(fs_2, la) != nil) {
+        } else if (!(pol != nil) && (xaAirRtSNonnegP(fs_2, la)) != nil) {
             return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, lb, 0), lb, la, -1 - strict)
         } else {
             return fs_2
@@ -1026,7 +1029,7 @@ func xaAirRtSCondFacts(_ c: Any?, _ pol: Any?, _ env: Any?, _ fs: Any?) -> Any? 
                 return xaAirRtSConjFacts(c.1, nil, env, fs)
             }
         } else if (n == 3 &&
-            xaAirRtInListP(op, ["<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="]) != nil) {
+            (xaAirRtInListP(op, ["<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="])) != nil) {
             return xaAirRtSCmpFacts(op, nth(1, c), nth(2, c), pol, env, fs)
         } else {
             return fs
@@ -1067,7 +1070,7 @@ func xaAirRtSMaskUpper(_ e: Any?, _ env: Any?, _ fs: Any?) -> Any? {
     let c = xaAirRtSConstForm(e, env)
     let k = (numberp(e) ? e : c)
     let hi = (k == nil ? xaAirRtSUpper(e, env, fs) : k)
-    if (hi != nil && hi >= 0 && (k != nil || xaAirRtSNonnegP(fs, xaAirRtSLin(e, env, fs)) != nil)) {
+    if (hi != nil && hi >= 0 && (k != nil || (xaAirRtSNonnegP(fs, xaAirRtSLin(e, env, fs))) != nil)) {
         return hi
     } else {
         return nil
@@ -1084,7 +1087,7 @@ func xaAirRtSUpperAtom(_ e: Any?, _ env: Any?, _ fs: Any?) -> Any? {
         } else {
             return nil
         }
-    } else if (xaAirRtSFormP(e, 3) != nil && e.0 == "shr") {
+    } else if ((xaAirRtSFormP(e, 3)) != nil && e.0 == "shr") {
         let k = nth(2, e)
         let n = (numberp(k) ? ((k % 64) + 64) % 64 : 0)
         if n > 0 {
@@ -1130,8 +1133,8 @@ func xaAirRtSUpperLoop(_ work: Any?, _ vals: Any?, _ env: Any?, _ fs: Any?) -> A
         let rest = work.1
         if op == "expr" {
             let e = nth(1, work.0)
-            let bin = (xaAirRtSFormP(e, 3) != nil ? e.0 : nil)
-            if xaAirRtInListP(bin, ["bit-and", "+", "*"]) != nil {
+            let bin = ((xaAirRtSFormP(e, 3)) != nil ? e.0 : nil)
+            if (xaAirRtInListP(bin, ["bit-and", "+", "*"])) != nil {
                 return xaAirRtSUpperLoop((["expr", nth(1, e)], (["expr", nth(2, e)], ([bin], rest))), vals, env, fs)
             } else if (bin == "shl" &&
                 ({
@@ -1182,7 +1185,7 @@ func xaAirRtSPow2Shift(_ c: Any?) -> Any? {
 
 /// Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
 func xaAirRtSScaleExpr(_ e: Any?, _ env: Any?) -> Any? {
-    if !(xaAirRtSFormP(e, 3) != nil) {
+    if !((xaAirRtSFormP(e, 3)) != nil) {
         return nil
     } else {
         let op = e.0
@@ -1212,7 +1215,7 @@ func xaAirRtSScaleExpr(_ e: Any?, _ env: Any?) -> Any? {
 /// Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
 /// Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
 func xaAirRtSSarMargin(_ fs: Any?, _ lb: Any?, _ sarAtom: Any?, _ k: Any?) -> Any? {
-    if !(xaAirRtSNonnegP(fs, lb) != nil) {
+    if !((xaAirRtSNonnegP(fs, lb)) != nil) {
         return nil
     } else {
         let ub = xaAirRtSBound(fs, lb.0, sarAtom)
@@ -1282,7 +1285,7 @@ func xaAirRtSSarBounds(_ fs: Any?, _ e: Any?, _ env: Any?) -> Any? {
         let lb = xaAirRtSLin(sc.0, env, fs)
         let k = sc.1
         let pfx = "xa-s-sar-" + String(k) + "-"
-        if xaAirRtSNonnegP(fs, lb) != nil {
+        if (xaAirRtSNonnegP(fs, lb)) != nil {
             return xaAirRtSSarBoundsLoop(xaAirRtSAtoms(fs, nil), pfx, Int64(pfx.count), fs, lb, k, nil)
         } else {
             return nil
@@ -1315,15 +1318,15 @@ func xaAirRtSScaledInboundsP(_ idx: Any?, _ n: Any?, _ w: Any?, _ env: Any?, _ f
         let k = sc.1
         let sarAtom = xaAirRtSSarAtom(k, n)
         let margin = (lb == nil ? nil : xaAirRtSSarMargin(fs, lb, sarAtom, k))
-        return (margin != nil && margin >= w && xaAirRtSDispSafeP(pk.1, 0, margin - w) != nil)
+        return (margin != nil && margin >= w && (xaAirRtSDispSafeP(pk.1, 0, margin - w)) != nil)
     }
 }
 
 /// Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
 func xaAirRtSAssign(_ fs: Any?, _ x: Any?, _ e: Any?, _ env: Any?) -> Any? {
-    if !(xaAirRtSRelP(x, env) != nil) {
+    if !((xaAirRtSRelP(x, env)) != nil) {
         return xaAirRtSElim(fs, x)
-    } else if (xaAirRtSFormP(e, 4) != nil && e.0 == "if") {
+    } else if ((xaAirRtSFormP(e, 4)) != nil && e.0 == "if") {
         return xaAirRtSAssignIf(fs, x, e, env)
     } else {
         let l = xaAirRtSRelLin(e, env, fs)
@@ -1355,14 +1358,14 @@ func xaAirRtSCheckMode(_ idx: Any?, _ sl: Any?, _ w: Any?, _ env: Any?, _ fs: An
     let l = xaAirRtSLin(idx, env, fs)
     let n = symbolToString(nth(1, sl))
     let lo = xaAirRtSNonnegP(fs, l)
-    let hi = (l != nil && xaAirRtSProve(fs, l.0, n, 0 - (l.1 + w)) != nil)
-    if ((lo != nil && hi != nil) || xaAirRtSScaledInboundsP(idx, n, w, env, fs) != nil) {
+    let hi = (l != nil && (xaAirRtSProve(fs, l.0, n, 0 - (l.1 + w))) != nil)
+    if ((lo != nil && hi != nil) || (xaAirRtSScaledInboundsP(idx, n, w, env, fs)) != nil) {
         return "none"
     } else if hi != nil {
         return "neg"
-    } else if (w > 1 && xaAirRtSProve(fs, xaAirRtSZero(), n, 0 - w) != nil) {
+    } else if (w > 1 && (xaAirRtSProve(fs, xaAirRtSZero(), n, 0 - w)) != nil) {
         return "range"
-    } else if (lo != nil && w > 1 && xaAirRtSSmallTopP(fs, l, w) != nil) {
+    } else if (lo != nil && w > 1 && (xaAirRtSSmallTopP(fs, l, w)) != nil) {
         return "bounded"
     } else if lo != nil {
         return "end"
@@ -1387,7 +1390,7 @@ func xaAirRtSProvable(_ fs: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
         return xaAirRtSProvable(
             fs,
             cands.1,
-            (xaAirRtSProve(fs, nth(0, c), nth(1, c), nth(2, c)) != nil ? (c, acc) : acc)
+            ((xaAirRtSProve(fs, nth(0, c), nth(1, c), nth(2, c))) != nil ? (c, acc) : acc)
         )
     }
 }
@@ -1398,8 +1401,8 @@ func xaAirRtSCandsYs(_ ys: Any?, _ x: Any?, _ dfw: Any?, _ dbw: Any?, _ assigned
         return acc
     } else {
         let y = ys.0
-        let ef = ((dfw == nil || xaAirRtInListP(y, assigned) != nil) ? nil : xaSbGetVal(y, dfw))
-        let eb = ((dbw == nil || xaAirRtInListP(y, assigned) != nil) ? nil : xaSbGetVal(y, dbw))
+        let ef = ((dfw == nil || (xaAirRtInListP(y, assigned)) != nil) ? nil : xaSbGetVal(y, dfw))
+        let eb = ((dbw == nil || (xaAirRtInListP(y, assigned)) != nil) ? nil : xaSbGetVal(y, dbw))
         let acc1 = (ef == nil ? acc : xaAirRtSFactAdd(acc, y, x, ef))
         return xaAirRtSCandsYs(
             ys.1,
@@ -1480,42 +1483,42 @@ func xaAirRtSExprType(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
         }
     } else if (pairp(x) && xaAirProperListP(x) != nil) {
         let op = x.0
-        if (op == "len" && xaAirRtSFormP(x, 2) != nil) {
+        if (op == "len" && (xaAirRtSFormP(x, 2)) != nil) {
             return ("i64", nth(1, xaAirRtSSlice(nth(1, x), env)))
-        } else if (op == "at" && xaAirRtSFormP(x, 3) != nil) {
+        } else if (op == "at" && (xaAirRtSFormP(x, 3)) != nil) {
             let sl = xaAirRtSSlice(nth(1, x), env)
             let idx = xaAirRtSExpr(nth(2, x), "i64", env, fs)
             let mode = xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
             return ("i64", (mode == "none" ? xaAirRtSEmitElidedLoad(1, 0, sl, nth(2, x), idx, env, fs) : ["xa-s-byte-at", mode, sl.0, nth(1, sl), idx]))
-        } else if (op == "at-unchecked" && xaAirRtSFormP(x, 3) != nil) {
+        } else if (op == "at-unchecked" && (xaAirRtSFormP(x, 3)) != nil) {
             let sl = xaAirRtSSlice(nth(1, x), env)
             let idx = xaAirRtSExpr(nth(2, x), "i64", env, fs)
             return ("i64", ["zext", "i64", ["load", "i8", sl.0, idx]])
-        } else if (op == "load-u64" && xaAirRtSFormP(x, 3) != nil) {
+        } else if (op == "load-u64" && (xaAirRtSFormP(x, 3)) != nil) {
             let sl = xaAirRtSSlice(nth(1, x), env)
             let idx = xaAirRtSExpr(nth(2, x), "i64", env, fs)
             let mode = xaAirRtSCheckMode(nth(2, x), sl, 8, env, fs)
             return ("i64", (mode == "none" ? xaAirRtSEmitElidedLoad(8, 0, sl, nth(2, x), idx, env, fs) : ["xa-s-load-u64", mode, sl.0, nth(1, sl), idx]))
-        } else if ((op == "load-u16" || op == "load-u32") && xaAirRtSFormP(x, 3) != nil) {
+        } else if ((op == "load-u16" || op == "load-u32") && (xaAirRtSFormP(x, 3)) != nil) {
             let w = (op == "load-u16" ? 2 : 4)
             let sl = xaAirRtSSlice(nth(1, x), env)
             let idx = xaAirRtSExpr(nth(2, x), "i64", env, fs)
             let mode = xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
             return ("i64", (mode == "none" ? xaAirRtSEmitElidedLoad(w, 0, sl, nth(2, x), idx, env, fs) : ["xa-s-load-w", w, 0, mode, sl.0, nth(1, sl), idx]))
-        } else if (xaAirRtInListP(op, ["mmio-load-u8", "mmio-load-u16", "mmio-load-u32", "mmio-load-u64"]) != nil &&
-            xaAirRtSFormP(x, 3) != nil) {
+        } else if ((xaAirRtInListP(op, ["mmio-load-u8", "mmio-load-u16", "mmio-load-u32", "mmio-load-u64"])) != nil &&
+            (xaAirRtSFormP(x, 3)) != nil) {
             return ("i64", xaAirRtSMmioForm(x, env, fs, nil))
         } else if xaAirRtSIsaExprP(op) != nil {
             return ("i64", xaAirRtSExpandIsaExpr(x, env, fs))
-        } else if ((op == "atomic-load-acq-u64" && xaAirRtSFormP(x, 3) != nil) ||
-            (op == "atomic-xadd-u64!" && xaAirRtSFormP(x, 4) != nil) ||
-            (op == "atomic-cas-u64!" && xaAirRtSFormP(x, 5) != nil)) {
+        } else if ((op == "atomic-load-acq-u64" && (xaAirRtSFormP(x, 3)) != nil) ||
+            (op == "atomic-xadd-u64!" && (xaAirRtSFormP(x, 4)) != nil) ||
+            (op == "atomic-cas-u64!" && (xaAirRtSFormP(x, 5)) != nil)) {
             return ("i64", xaAirRtSAtomicForm(x, env, fs))
-        } else if (op == "sizeof" && xaAirRtSFormP(x, 2) != nil) {
+        } else if (op == "sizeof" && (xaAirRtSFormP(x, 2)) != nil) {
             return ("i64", nth(0, xaAirRtSLookupStruct(nth(1, x), env)))
-        } else if (op == "offsetof" && xaAirRtSFormP(x, 3) != nil) {
+        } else if (op == "offsetof" && (xaAirRtSFormP(x, 3)) != nil) {
             return ("i64", nth(0, xaAirRtSLookupField(nth(1, x), nth(2, x), env)))
-        } else if (op == "field-get" && xaAirRtSFormP(x, 5) != nil) {
+        } else if (op == "field-get" && (xaAirRtSFormP(x, 5)) != nil) {
             let fld = xaAirRtSLookupField(nth(1, x), nth(2, x), env)
             let off = nth(0, fld)
             let w = nth(1, fld)
@@ -1525,27 +1528,27 @@ func xaAirRtSExprType(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
             return ("i64", (mode == "none" ? xaAirRtSEmitElidedLoad(w, off, sl, nth(4, x), idx, env, fs) : ["xa-s-load-w", w, off, mode, sl.0, nth(1, sl), idx]))
         } else if (op == "call-leaf" && xaListLen(x) >= 2) {
             return ("i64", xaAirRtSExpandCallLeaf(nth(1, x), x.1.1, env, fs))
-        } else if (xaAirRtSUnopP(op) != nil && xaAirRtSFormP(x, 2) != nil) {
-            let _isr = ((op == "popcnt" && xaSbGetVal("xa-s-isr", env) != nil) ? fatalError("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves") : true)
+        } else if (xaAirRtSUnopP(op) != nil && (xaAirRtSFormP(x, 2)) != nil) {
+            let _isr = ((op == "popcnt" && (xaSbGetVal("xa-s-isr", env)) != nil) ? fatalError("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves") : true)
             let e = xaAirRtSExpr(nth(1, x), "i64", env, fs)
             return ("i64", (op == "bit-not" ? ["xor", e, -1] : [op, e]))
         } else if (op == "if" &&
-            xaAirRtSFormP(x, 4) != nil &&
+            (xaAirRtSFormP(x, 4)) != nil &&
             (xaAirRtSBlIf(nth(1, x), nth(2, x), nth(3, x), env, fs)) != nil) {
             return ("i64", xaAirRtSBlIf(nth(1, x), nth(2, x), nth(3, x), env, fs))
-        } else if (op == "if" && xaAirRtSFormP(x, 4) != nil) {
+        } else if (op == "if" && (xaAirRtSFormP(x, 4)) != nil) {
             let c = xaAirRtSExpr(nth(1, x), "bool", env, fs)
             let a = xaAirRtSExpr(nth(2, x), "i64", env, xaAirRtSCondFacts(nth(1, x), true, env, fs))
             let b = xaAirRtSExpr(nth(3, x), "i64", env, xaAirRtSCondFacts(nth(1, x), nil, env, fs))
             return ("i64", ({
                 if ((xaSbGet("xa-s-fns", env)) != nil &&
-                    xaAirRtSBlCondP(nth(1, x), env) != nil &&
-                    ((xaAirRtSFormP(nth(2, x), 3) != nil &&
+                    (xaAirRtSBlCondP(nth(1, x), env)) != nil &&
+                    (((xaAirRtSFormP(nth(2, x), 3)) != nil &&
                             (nth(2, x)).0 == "-" &&
                             nth(1, nth(2, x)) == 0 &&
                             symbolp(nth(3, x)) &&
                             nth(2, nth(2, x)) == nth(3, x)) ||
-                        (xaAirRtSFormP(nth(3, x), 3) != nil &&
+                        ((xaAirRtSFormP(nth(3, x), 3)) != nil &&
                             (nth(3, x)).0 == "-" &&
                             nth(1, nth(3, x)) == 0 &&
                             symbolp(nth(2, x)) &&
@@ -1557,14 +1560,14 @@ func xaAirRtSExprType(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
             }()))
         } else if ((op == "and" || op == "or") && xaListLen(x) >= 2) {
             return ("bool", (op, xaAirRtSBoolArgs(x.1, op == "and", env, fs, nil)))
-        } else if (op == "not" && xaAirRtSFormP(x, 2) != nil) {
+        } else if (op == "not" && (xaAirRtSFormP(x, 2)) != nil) {
             return ("bool", ["not", xaAirRtSExpr(nth(1, x), "bool", env, fs)])
-        } else if (xaAirRtSFormP(x, 3) != nil && xaAirRtSBinopP(op) != nil) {
+        } else if ((xaAirRtSFormP(x, 3)) != nil && xaAirRtSBinopP(op) != nil) {
             let math = xaAirRtInListP(op, ["+", "-", "*", "umulh", "mulh", "bit-and", "bit-or", "bit-xor"])
             let a = xaAirRtSExpr(nth(1, x), "i64", env, fs)
             let b = xaAirRtSExpr(nth(2, x), "i64", env, fs)
             return ((math != nil ? "i64" : "bool"), [xaAirRtSBinopTarget(op), a, b])
-        } else if (xaAirRtSFormP(x, 3) != nil && xaAirRtSShiftP(op) != nil) {
+        } else if ((xaAirRtSFormP(x, 3)) != nil && xaAirRtSShiftP(op) != nil) {
             let a = xaAirRtSExpr(nth(1, x), "i64", env, fs)
             let b = xaAirRtSExpr(nth(2, x), "i64", env, fs)
             return ("i64", xaAirRtSShiftExpr(op, a, b))
@@ -1678,7 +1681,7 @@ func xaAirRtSEqRoot(_ fs: Any?, _ cur: Any?, _ atom: Any?, _ baseK: Any?, _ maxO
             xaSbGetVal(b, env) == "i64" &&
             (baseK + d) >= 0 &&
             (baseK + d) <= maxOff &&
-            xaAirRtSDirectP(fs, b, atom, 0 - d) != nil) {
+            (xaAirRtSDirectP(fs, b, atom, 0 - d)) != nil) {
             return xaAirRtSEqRoot(fs, cur.1, atom, baseK, maxOff, env, b, d)
         } else {
             return xaAirRtSEqRoot(fs, cur.1, atom, baseK, maxOff, env, bestR, bestD)
@@ -1750,7 +1753,7 @@ func xaAirRtSValAtomInRangeP(_ e: Any?, _ vmax: Any?, _ env: Any?, _ fs: Any?) -
         return (rw < 8 && (xaAirOptPow2Val(8 * rw, 1) - 1) <= vmax)
     } else {
         let l = xaAirRtSLin(e, env, fs)
-        let hi = (xaAirRtSNonnegP(fs, l) != nil ? xaAirRtSUpper(e, env, fs) : nil)
+        let hi = ((xaAirRtSNonnegP(fs, l)) != nil ? xaAirRtSUpper(e, env, fs) : nil)
         return (hi != nil && hi <= vmax)
     }
 }
@@ -1769,18 +1772,18 @@ func xaAirRtSValRangeLoop(_ stk: Any?, _ env: Any?, _ fuel: Any?) -> Any? {
         let fs = nth(2, it)
         if vmax < 0 {
             return nil
-        } else if xaAirRtSValAtomInRangeP(e, vmax, env, fs) != nil {
+        } else if (xaAirRtSValAtomInRangeP(e, vmax, env, fs)) != nil {
             return xaAirRtSValRangeLoop(rest, env, fuel - 1)
-        } else if (xaAirRtSFormP(e, 3) != nil && e.0 == "bit-and") {
-            if (xaAirRtSValAtomInRangeP(nth(1, e), vmax, env, fs) != nil ||
-                xaAirRtSValAtomInRangeP(nth(2, e), vmax, env, fs) != nil) {
+        } else if ((xaAirRtSFormP(e, 3)) != nil && e.0 == "bit-and") {
+            if ((xaAirRtSValAtomInRangeP(nth(1, e), vmax, env, fs)) != nil ||
+                (xaAirRtSValAtomInRangeP(nth(2, e), vmax, env, fs)) != nil) {
                 return xaAirRtSValRangeLoop(rest, env, fuel - 1)
             } else {
                 return xaAirRtSValRangeLoop(([nth(2, e), vmax, fs], rest), env, fuel - 1)
             }
-        } else if (xaAirRtSFormP(e, 3) != nil && (e.0 == "bit-or" || e.0 == "bit-xor")) {
+        } else if ((xaAirRtSFormP(e, 3)) != nil && (e.0 == "bit-or" || e.0 == "bit-xor")) {
             return xaAirRtSValRangeLoop(([nth(1, e), vmax, fs], ([nth(2, e), vmax, fs], rest)), env, fuel - 1)
-        } else if (xaAirRtSFormP(e, 3) != nil && e.0 == "shr" && numberp(nth(2, e)) && !(f64p(nth(2, e)))) {
+        } else if ((xaAirRtSFormP(e, 3)) != nil && e.0 == "shr" && numberp(nth(2, e)) && !(f64p(nth(2, e)))) {
             let n = ((nth(2, e) % 64) + 64) % 64
             if (n > 0 && (xaAirOptPow2Val(64 - n, 1) - 1) <= vmax) {
                 return xaAirRtSValRangeLoop(rest, env, fuel - 1)
@@ -1794,7 +1797,7 @@ func xaAirRtSValRangeLoop(_ stk: Any?, _ env: Any?, _ fuel: Any?) -> Any? {
             } else {
                 return nil
             }
-        } else if (xaAirRtSFormP(e, 4) != nil && e.0 == "if") {
+        } else if ((xaAirRtSFormP(e, 4)) != nil && e.0 == "if") {
             return xaAirRtSValRangeLoop(
                 ([nth(2, e), vmax, xaAirRtSCondFacts(nth(1, e), true, env, fs)], ([nth(3, e), vmax, xaAirRtSCondFacts(nth(1, e), nil, env, fs)], rest)),
                 env,
@@ -1850,7 +1853,7 @@ func xaAirRtSEmitElidedStore(_ w: Any?, _ extraOff: Any?, _ sl: Any?, _ idxSrc: 
     let ms = xaAirRtSMemSym(w)
     let vmax = xaAirRtSVmax(w)
     let litOk = (vmax >= 0 && numberp(val) && !f64p(val) && val >= 0 && val <= vmax)
-    let valOk = (w == 8 || litOk != nil || xaAirRtSValInRangeP(valSrc, vmax, env, fs, 8) != nil)
+    let valOk = (w == 8 || litOk != nil || (xaAirRtSValInRangeP(valSrc, vmax, env, fs, 8)) != nil)
     let sp = xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs)
     let vform = (w == 8 ? val : ["trunc", ms, val])
     if (valOk != nil && sp != nil && sp.0 == "const") {
@@ -1900,7 +1903,7 @@ func xaAirRtSMmioAlignedP(_ sl: Any?, _ idx: Any?, _ w: Any?, _ fs: Any?) -> Any
         (numberp(idx) &&
             !f64p(idx) &&
             (idx % w) == 0 &&
-            xaAirRtSDirectP(
+            (xaAirRtSDirectP(
                 fs,
                 ({
                     if w == 8 {
@@ -1913,14 +1916,14 @@ func xaAirRtSMmioAlignedP(_ sl: Any?, _ idx: Any?, _ w: Any?, _ fs: Any?) -> Any
                 }()) + symbolToString(nth(1, sl)),
                 xaAirRtSZero(),
                 0
-            ) != nil))
+            )) != nil))
 }
 
 /// Describes a checked read as (slice index span width), or nil for a different expression.
 func xaAirRtSReadSpan(_ e: Any?, _ env: Any?) -> Any? {
     if !pairp(e) {
         return nil
-    } else if xaAirRtSFormP(e, 3) != nil {
+    } else if (xaAirRtSFormP(e, 3)) != nil {
         let op = e.0
         if op == "at" {
             return [nth(1, e), nth(2, e), 1, 1]
@@ -1943,11 +1946,11 @@ func xaAirRtSReadSpan(_ e: Any?, _ env: Any?) -> Any? {
         } else {
             return nil
         }
-    } else if (e.0 == "atomic-xadd-u64!" && xaAirRtSFormP(e, 4) != nil) {
+    } else if (e.0 == "atomic-xadd-u64!" && (xaAirRtSFormP(e, 4)) != nil) {
         return [nth(1, e), nth(2, e), 8, 8]
-    } else if (e.0 == "atomic-cas-u64!" && xaAirRtSFormP(e, 5) != nil) {
+    } else if (e.0 == "atomic-cas-u64!" && (xaAirRtSFormP(e, 5)) != nil) {
         return [nth(1, e), nth(2, e), 8, 8]
-    } else if (e.0 == "field-get" && xaAirRtSFormP(e, 5) != nil) {
+    } else if (e.0 == "field-get" && (xaAirRtSFormP(e, 5)) != nil) {
         let fld = xaAirRtSLookupField(nth(1, e), nth(2, e), env)
         return [nth(3, e), nth(4, e), nth(0, fld) + nth(1, fld), nth(1, fld)]
     } else {
@@ -2023,7 +2026,7 @@ func xaAirRtSBindings(_ bs: Any?, _ env: Any?, _ fs: Any?, _ acc: Any?, _ names:
         return [reverse(acc), env, fs, names]
     } else {
         let b = bs.0
-        let valid = ((xaAirRtSFormP(b, 3) != nil && nth(1, b) == "i64") ? true : fatalError("Alien-S: expected (name i64 initializer)"))
+        let valid = (((xaAirRtSFormP(b, 3)) != nil && nth(1, b) == "i64") ? true : fatalError("Alien-S: expected (name i64 initializer)"))
         let nm = xaAirRtSName(b.0)
         let e = nth(2, b)
         let `init` = xaAirRtSExpr(e, "i64", env, fs)
@@ -2045,12 +2048,12 @@ func xaAirRtSLetBindings(_ bs: Any?, _ outerEnv: Any?, _ bodyEnv: Any?, _ fs0: A
         return [reverse(acc), bodyEnv, fs, xaAirRtSSymNames(syms, nil)]
     } else {
         let b = bs.0
-        let valid = ((xaAirRtSFormP(b, 3) != nil && nth(1, b) == "i64") ? true : fatalError("Alien-S: expected (name i64 initializer)"))
+        let valid = (((xaAirRtSFormP(b, 3)) != nil && nth(1, b) == "i64") ? true : fatalError("Alien-S: expected (name i64 initializer)"))
         let nm = xaAirRtSName(b.0)
         let dup = ((xaSbGet(nm, seen)) == nil ? true : fatalError("Alien-S: duplicate let binding " + nm))
         let e = nth(2, b)
         let `init` = xaAirRtSExpr(e, "i64", outerEnv, fs0)
-        let fs1 = (xaAirRtSMentionsP([e], syms) != nil ? xaAirRtSElim(fs, nm) : xaAirRtSAssign(xaAirRtSAfterRead(e, outerEnv, fs0, fs), nm, e, outerEnv))
+        let fs1 = ((xaAirRtSMentionsP([e], syms)) != nil ? xaAirRtSElim(fs, nm) : xaAirRtSAssign(xaAirRtSAfterRead(e, outerEnv, fs0, fs), nm, e, outerEnv))
         return xaAirRtSLetBindings(
             bs.1,
             outerEnv,
@@ -2084,10 +2087,10 @@ func xaAirRtSStmts(_ xs: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?, _ acc: Any?
         return xaAirRtSStmts(
             ys.1,
             env,
-            (nth(2, r) != nil ? fs : nth(1, r)),
+            ((nth(2, r)) != nil ? fs : nth(1, r)),
             nth(3, r),
             (nth(0, r), acc),
-            (exits != nil || nth(2, r) != nil)
+            (exits != nil || (nth(2, r)) != nil)
         )
     }
 }
@@ -2113,9 +2116,9 @@ func xaAirRtSArm(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?) -> Any? {
 /// Returns `(i-sym k bound-form bound-atom)` when `c` is `(<=|< (+ i K) bound)` (or `(+ K i)`) with `1 <= K <= 4096`
 /// and loop-invariant `i64` `bound` (local symbol or `(len s)`), else `nil`.
 private func xaAirRtSMatchAddCmp(_ c: Any?, _ env: Any?, _ assigned: Any?) -> Any? {
-    if !(xaAirRtSFormP(c, 3) != nil &&
+    if !((xaAirRtSFormP(c, 3)) != nil &&
         (c.0 == "<=" || c.0 == "<") &&
-        xaAirRtSFormP(nth(1, c), 3) != nil &&
+        (xaAirRtSFormP(nth(1, c), 3)) != nil &&
         (nth(1, c)).0 == "+") {
         return nil
     } else {
@@ -2148,9 +2151,9 @@ private func xaAirRtSMatchAddCmp(_ c: Any?, _ env: Any?, _ assigned: Any?) -> An
             let bat = ({
                 if (symbolp(rhs) &&
                     xaAirRtSBinding(rhs, env) == "i64" &&
-                    !(xaAirRtInListP(symbolToString(rhs), assigned) != nil)) {
+                    !((xaAirRtInListP(symbolToString(rhs), assigned)) != nil)) {
                     return symbolToString(rhs)
-                } else if (xaAirRtSFormP(rhs, 2) != nil && rhs.0 == "len" && symbolp(nth(1, rhs))) {
+                } else if ((xaAirRtSFormP(rhs, 2)) != nil && rhs.0 == "len" && symbolp(nth(1, rhs))) {
                     let e = xaSbGet(symbolToString(nth(1, rhs)), env)
                     if (e != nil && pairp(e.1)) {
                         return symbolToString(nth(1, e.1))
@@ -2174,8 +2177,8 @@ private func xaAirRtSMatchAddCmp(_ c: Any?, _ env: Any?, _ assigned: Any?) -> An
 private func xaAirRtSRewriteAddCmp(_ c: Any?, _ env: Any?, _ fs: Any?, _ assigned: Any?) -> Any? {
     let m = xaAirRtSMatchAddCmp(c, env, assigned)
     if (m != nil &&
-        xaAirRtSRoomP(fs, symbolToString(nth(0, m)), nth(1, m)) != nil &&
-        xaAirRtSRoomP(fs, nth(3, m), 0 - nth(1, m)) != nil) {
+        (xaAirRtSRoomP(fs, symbolToString(nth(0, m)), nth(1, m))) != nil &&
+        (xaAirRtSRoomP(fs, nth(3, m), 0 - nth(1, m))) != nil) {
         return [c.0, nth(0, m), ["-", nth(2, m), nth(1, m)]]
     } else {
         return c
@@ -2188,7 +2191,7 @@ func xaAirRtSWhileFix(_ x: Any?, _ env: Any?, _ base: Any?, _ cands: Any?, _ brk
     let c0 = xaAirRtSRewriteAddCmp(xaAirRtSFoldAnd(nth(1, x), env, head), env, head, assigned)
     let c = xaAirRtSExpr(c0, "bool", env, head)
     let r = xaAirRtSStmts(x.1.1, env, xaAirRtSCondFacts(nth(1, x), true, env, head), nil, nil, nil)
-    let kept = (nth(2, r) != nil ? cands : xaAirRtSProvable(nth(1, r), cands, nil))
+    let kept = ((nth(2, r)) != nil ? cands : xaAirRtSProvable(nth(1, r), cands, nil))
     if xaListLen(kept) < xaListLen(cands) {
         return xaAirRtSWhileFix(x, env, base, kept, brk, assigned)
     } else {
@@ -2260,7 +2263,7 @@ func xaAirRtSMmioForm(_ x: Any?, _ env: Any?, _ fs: Any?, _ writeP: Any?) -> Any
     let args = [(w, mode), sl.0, nth(1, sl), nth(3, sl), idx]
     if writeP != nil {
         return ("xa-s-mmio-put", append(args, [xaAirRtSExpr(nth(3, x), "i64", env, fs)]))
-    } else if (mode == "none" && xaAirRtSMmioAlignedP(sl, idx, w, fs) != nil) {
+    } else if (mode == "none" && (xaAirRtSMmioAlignedP(sl, idx, w, fs)) != nil) {
         if w == 8 {
             return ["load-vol", "i64", sl.0, idx]
         } else {
@@ -2328,7 +2331,7 @@ func xaAirRtSStmt(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?) -> Any? {
                 nil,
                 brk
             ]
-        } else if (xaAirRtInListP(op, ["mmio-put-u8!", "mmio-put-u16!", "mmio-put-u32!", "mmio-put-u64!"]) != nil &&
+        } else if ((xaAirRtInListP(op, ["mmio-put-u8!", "mmio-put-u16!", "mmio-put-u32!", "mmio-put-u64!"])) != nil &&
             n == 4) {
             let w = ({
                 if op == "mmio-put-u8!" {
@@ -2350,7 +2353,7 @@ func xaAirRtSStmt(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?) -> Any? {
             ]
         } else if xaAirRtSIsaStmtP(op) != nil {
             return [xaAirRtSExpandIsaStmt(x, env, fs), fs, nil, brk]
-        } else if (op == "let-mv" && n >= 4 && xaAirProperListP(nth(1, x)) != nil) {
+        } else if (op == "let-mv" && n >= 4 && (xaAirProperListP(nth(1, x))) != nil) {
             return xaAirRtSExpandLetMv(x, env, fs, brk)
         } else if (((op == "atomic-store-rel-u64!" || op == "atomic-xadd-u64!") && n == 4) ||
             (op == "atomic-cas-u64!" && n == 5)) {
@@ -2361,7 +2364,7 @@ func xaAirRtSStmt(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?) -> Any? {
                 nil,
                 brk
             ]
-        } else if (n == 1 && xaAirRtInListP(op, ["fence-acq", "fence-rel", "fence-seq"]) != nil) {
+        } else if (n == 1 && (xaAirRtInListP(op, ["fence-acq", "fence-rel", "fence-seq"])) != nil) {
             return [
                 [
                     "fence",
@@ -2401,14 +2404,14 @@ func xaAirRtSStmt(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?) -> Any? {
             } else {
                 return [["break"], fs, true, (fs, brk)]
             }
-        } else if (op == "let" && n >= 3 && xaAirProperListP(nth(1, x)) != nil) {
+        } else if (op == "let" && n >= 3 && (xaAirProperListP(nth(1, x))) != nil) {
             return xaAirRtSScope(
                 "let",
                 xaAirRtSLetBindings(nth(1, x), env, env, fs, fs, [:], nil, nil),
                 x.1.1,
                 brk
             )
-        } else if (op == "let*" && n >= 3 && xaAirProperListP(nth(1, x)) != nil) {
+        } else if (op == "let*" && n >= 3 && (xaAirProperListP(nth(1, x))) != nil) {
             return xaAirRtSScope("let*", xaAirRtSBindings(nth(1, x), env, fs, nil, nil), x.1.1, brk)
         } else if (op == "if" && (n == 3 || n == 4)) {
             let c = xaAirRtSExpr(xaAirRtSFoldCond(nth(1, x), env, fs), "bool", env, fs)
@@ -2463,14 +2466,14 @@ func xaAirRtSBlAtomP(_ x: Any?, _ env: Any?) -> Any? {
 
 /// True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps).
 func xaAirRtSBlTermP(_ x: Any?, _ env: Any?) -> Any? {
-    if xaAirRtSBlAtomP(x, env) != nil {
+    if (xaAirRtSBlAtomP(x, env)) != nil {
         return true
-    } else if (xaAirRtSFormP(x, 2) != nil && xaAirRtSUnopP(x.0) != nil) {
+    } else if ((xaAirRtSFormP(x, 2)) != nil && xaAirRtSUnopP(x.0) != nil) {
         return xaAirRtSBlAtomP(nth(1, x), env)
-    } else if (xaAirRtSFormP(x, 3) != nil &&
-        (xaAirRtInListP(x.0, ["+", "-", "*", "bit-and", "bit-or", "bit-xor"]) != nil ||
+    } else if ((xaAirRtSFormP(x, 3)) != nil &&
+        ((xaAirRtInListP(x.0, ["+", "-", "*", "bit-and", "bit-or", "bit-xor"])) != nil ||
             xaAirRtSShiftP(x.0) != nil)) {
-        return (xaAirRtSBlAtomP(nth(1, x), env) != nil && xaAirRtSBlAtomP(nth(2, x), env) != nil)
+        return ((xaAirRtSBlAtomP(nth(1, x), env)) != nil && (xaAirRtSBlAtomP(nth(2, x), env)) != nil)
     } else {
         return nil
     }
@@ -2486,15 +2489,15 @@ func xaAirRtSBlCondLoop(_ stk: Any?, _ env: Any?, _ k: Any?) -> Any? {
         let c = stk.0
         if !(pairp(c) && xaAirProperListP(c) != nil) {
             return nil
-        } else if (c.0 == "not" && xaAirRtSFormP(c, 2) != nil) {
+        } else if (c.0 == "not" && (xaAirRtSFormP(c, 2)) != nil) {
             return xaAirRtSBlCondLoop((nth(1, c), stk.1), env, k)
         } else if ((c.0 == "and" || c.0 == "or") && xaListLen(c) >= 2) {
             return xaAirRtSBlCondLoop(xaAppendFast(c.1, stk.1), env, k)
-        } else if (xaAirRtSFormP(c, 3) != nil &&
-            xaAirRtInListP(c.0, ["<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="]) != nil) {
-            return (xaAirRtSBlTermP(nth(1, c), env) != nil &&
-                xaAirRtSBlTermP(nth(2, c), env) != nil &&
-                xaAirRtSBlCondLoop(stk.1, env, k + 1) != nil)
+        } else if ((xaAirRtSFormP(c, 3)) != nil &&
+            (xaAirRtInListP(c.0, ["<", "<=", ">", ">=", "=", "!=", "u<", "u<=", "u>", "u>="])) != nil) {
+            return ((xaAirRtSBlTermP(nth(1, c), env)) != nil &&
+                (xaAirRtSBlTermP(nth(2, c), env)) != nil &&
+                (xaAirRtSBlCondLoop(stk.1, env, k + 1)) != nil)
         } else {
             return nil
         }
@@ -2570,17 +2573,17 @@ func xaAirRtSBlBitsArgs(_ xs: Any?, _ pol: Any?, _ env: Any?, _ fs: Any?, _ acc:
 
 /// Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
 func xaAirRtSBlIf(_ c: Any?, _ a: Any?, _ b: Any?, _ env: Any?, _ fs: Any?) -> Any? {
-    if !(xaAirRtSBlCondP(c, env) != nil) {
+    if !((xaAirRtSBlCondP(c, env)) != nil) {
         return nil
     } else if ((xaSbGet("xa-s-fns", env)) != nil &&
         a == -1 &&
-        xaAirRtSFormP(c, 3) != nil &&
+        (xaAirRtSFormP(c, 3)) != nil &&
         c.0 == "<" &&
-        xaAirRtSFormP(b, 4) != nil &&
+        (xaAirRtSFormP(b, 4)) != nil &&
         b.0 == "if" &&
         nth(2, b) == 1 &&
         nth(3, b) == 0 &&
-        xaAirRtSFormP(nth(1, b), 3) != nil &&
+        (xaAirRtSFormP(nth(1, b), 3)) != nil &&
         (nth(1, b)).0 == ">" &&
         nth(1, c) == nth(1, nth(1, b)) &&
         nth(2, c) == nth(2, nth(1, b))) {
@@ -2610,15 +2613,15 @@ func xaAirRtSBlIf(_ c: Any?, _ a: Any?, _ b: Any?, _ env: Any?, _ fs: Any?) -> A
 func xaAirRtSBlRetPair(_ xs: Any?, _ env: Any?) -> Any? {
     let s1 = xs.0
     let s2 = (pairp(xs.1) ? xs.1.0 : nil)
-    if (xaAirRtSFormP(s1, 3) != nil &&
+    if ((xaAirRtSFormP(s1, 3)) != nil &&
         s1.0 == "if" &&
-        xaAirRtSFormP(nth(2, s1), 2) != nil &&
+        (xaAirRtSFormP(nth(2, s1), 2)) != nil &&
         (nth(2, s1)).0 == "return" &&
-        xaAirRtSFormP(s2, 2) != nil &&
+        (xaAirRtSFormP(s2, 2)) != nil &&
         s2.0 == "return" &&
-        xaAirRtSI64LitP(nth(1, nth(2, s1))) != nil &&
-        xaAirRtSI64LitP(nth(1, s2)) != nil &&
-        xaAirRtSBlCondP(nth(1, s1), env) != nil) {
+        (xaAirRtSI64LitP(nth(1, nth(2, s1)))) != nil &&
+        (xaAirRtSI64LitP(nth(1, s2))) != nil &&
+        (xaAirRtSBlCondP(nth(1, s1), env)) != nil) {
         return (["return", ["if", nth(1, s1), nth(1, nth(2, s1)), nth(1, s2)]], xs.1.1)
     } else {
         return xs
@@ -2627,8 +2630,8 @@ func xaAirRtSBlRetPair(_ xs: Any?, _ env: Any?) -> Any? {
 
 /// True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory.
 func xaAirRtSProvenP(_ c: Any?, _ env: Any?, _ fs: Any?) -> Any? {
-    return (xaAirRtSBlCondP(c, env) != nil &&
-        !(xaAirRtSFeasibleP(xaAirRtSCondFacts(c, nil, env, fs)) != nil))
+    return ((xaAirRtSBlCondP(c, env)) != nil &&
+        !((xaAirRtSFeasibleP(xaAirRtSCondFacts(c, nil, env, fs))) != nil))
 }
 
 /// Drops the operands of a top-level `and` that the facts (plus the earlier operands) already prove, keeping at
@@ -2657,7 +2660,7 @@ func xaAirRtSFoldAndLoop(_ xs: Any?, _ env: Any?, _ fs: Any?, _ acc: Any?) -> An
             xs.1,
             env,
             xaAirRtSCondFacts(xs.0, true, env, fs),
-            (xaAirRtSProvenP(xs.0, env, fs) != nil ? acc : (xs.0, acc))
+            ((xaAirRtSProvenP(xs.0, env, fs)) != nil ? acc : (xs.0, acc))
         )
     }
 }
@@ -2672,11 +2675,11 @@ func xaAirRtSGuardCount(_ stk: Any?, _ k: Any?) -> Any? {
         let f = stk.0
         let hd = f.0
         let mode = ({
-            if (xaAirRtInListP(hd, ["xa-s-byte-at", "xa-s-load-u64", "xa-s-byte-put"]) != nil && pairp(f.1)) {
+            if ((xaAirRtInListP(hd, ["xa-s-byte-at", "xa-s-load-u64", "xa-s-byte-put"])) != nil && pairp(f.1)) {
                 return nth(1, f)
-            } else if (xaAirRtInListP(hd, ["xa-s-load-w", "xa-s-put-w"]) != nil && xaListLen(f) >= 4) {
+            } else if ((xaAirRtInListP(hd, ["xa-s-load-w", "xa-s-put-w"])) != nil && xaListLen(f) >= 4) {
                 return nth(3, f)
-            } else if (xaAirRtInListP(
+            } else if ((xaAirRtInListP(
                     hd,
                     [
                         "xa-s-mmio-load",
@@ -2686,7 +2689,7 @@ func xaAirRtSGuardCount(_ stk: Any?, _ k: Any?) -> Any? {
                         "xa-s-atomic-cas",
                         "xa-s-atomic-xadd"
                     ]
-                ) != nil &&
+                )) != nil &&
                 pairp(f.1) &&
                 pairp(nth(1, f))) {
                 return (nth(1, f)).1
@@ -2702,7 +2705,7 @@ func xaAirRtSGuardCount(_ stk: Any?, _ k: Any?) -> Any? {
 private func xaAirRtSSymEqAnyP(_ sym: Any?, _ xs: Any?, _ fs: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xaAirRtSSymEqP(sym, xs.0, fs) != nil {
+    } else if (xaAirRtSSymEqP(sym, xs.0, fs)) != nil {
         return true
     } else {
         return xaAirRtSSymEqAnyP(sym, xs.1, fs)
@@ -2711,8 +2714,8 @@ private func xaAirRtSSymEqAnyP(_ sym: Any?, _ xs: Any?, _ fs: Any?) -> Any? {
 
 /// True when atom `nm` is already proven to lie in `[0, 2^62 - 1]` under `fs`.
 private func xaAirRtSLenInRangeP(_ fs: Any?, _ nm: Any?) -> Any? {
-    return (xaAirRtSProve(fs, xaAirRtSZero(), nm, 0) != nil &&
-        xaAirRtSProve(fs, nm, xaAirRtSZero(), 4611686018427387903) != nil)
+    return ((xaAirRtSProve(fs, xaAirRtSZero(), nm, 0)) != nil &&
+        (xaAirRtSProve(fs, nm, xaAirRtSZero(), 4611686018427387903)) != nil)
 }
 
 /// Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
@@ -2728,8 +2731,8 @@ func xaAirRtSLoopLens(_ syms: Any?, _ env: Any?, _ fs: Any?, _ acc: Any?) -> Any
             fs,
             ({
                 if (ln == nil ||
-                    xaAirRtSSymEqAnyP(ln, acc, fs) != nil ||
-                    xaAirRtSLenInRangeP(fs, symbolToString(ln)) != nil) {
+                    (xaAirRtSSymEqAnyP(ln, acc, fs)) != nil ||
+                    (xaAirRtSLenInRangeP(fs, symbolToString(ln))) != nil) {
                     return acc
                 } else {
                     return (ln, acc)
@@ -2744,8 +2747,8 @@ private func xaAirRtSAddCondBound(_ c: Any?, _ env: Any?, _ fs: Any?, _ assigned
     let m = xaAirRtSMatchAddCmp(c, env, assigned)
     if (m != nil &&
         symbolp(nth(2, m)) &&
-        !(xaAirRtSSymEqAnyP(nth(2, m), lens, fs) != nil) &&
-        !(xaAirRtSLenInRangeP(fs, nth(3, m)) != nil)) {
+        !((xaAirRtSSymEqAnyP(nth(2, m), lens, fs)) != nil) &&
+        !((xaAirRtSLenInRangeP(fs, nth(3, m))) != nil)) {
         return (nth(2, m), lens)
     } else {
         return lens
@@ -2781,7 +2784,7 @@ func xaAirRtSLensTest(_ lens: Any?) -> Any? {
 
 /// True when `rhs` is `(+ v step)` or `(+ step v)` matching `k` (`k == 0` accepts any literal `1..4096`; `k > 0` requires exact `k`).
 private func xaAirRtSStepRhsP(_ v: Any?, _ rhs: Any?, _ k: Any?) -> Any? {
-    return (xaAirRtSFormP(rhs, 3) != nil &&
+    return ((xaAirRtSFormP(rhs, 3)) != nil &&
         rhs.0 == "+" &&
         ({
             let c = ({
@@ -2806,12 +2809,12 @@ private func xaAirRtSStepWalk(_ stk: Any?, _ v: Any?, _ k: Any?, _ seen: Any?) -
     } else {
         let f = stk.0
         if (f.0 == "set!" && pairp(f.1) && nth(1, f) == v) {
-            if (xaAirRtSFormP(f, 3) != nil && xaAirRtSStepRhsP(v, nth(2, f), k) != nil) {
+            if ((xaAirRtSFormP(f, 3)) != nil && (xaAirRtSStepRhsP(v, nth(2, f), k)) != nil) {
                 return xaAirRtSStepWalk(stk.1, v, k, true)
             } else {
                 return nil
             }
-        } else if ((f.0 == "let" || f.0 == "let*") && pairp(f.1) && xaAirRtSBindsSymP(nth(1, f), v) != nil) {
+        } else if ((f.0 == "let" || f.0 == "let*") && pairp(f.1) && (xaAirRtSBindsSymP(nth(1, f), v)) != nil) {
             return nil
         } else {
             return xaAirRtSStepWalk((f.0, (f.1, stk.1)), v, k, seen)
@@ -2829,9 +2832,9 @@ private func xaAirRtSMonoIvs(_ assigned: Any?, _ body: Any?, _ env: Any?, _ fs: 
         let e = xaSbGet(nm, env)
         let ok = (e != nil &&
             e.1 == "i64" &&
-            xaAirRtSRelP(nm, env) != nil &&
-            !(xaAirRtSProve(fs, xaAirRtSZero(), nm, 0) != nil) &&
-            xaAirRtSStepWalk(body, sym, 0, nil) != nil)
+            (xaAirRtSRelP(nm, env)) != nil &&
+            !((xaAirRtSProve(fs, xaAirRtSZero(), nm, 0)) != nil) &&
+            (xaAirRtSStepWalk(body, sym, 0, nil)) != nil)
         return xaAirRtSMonoIvs(assigned.1, body, env, fs, (ok != nil ? (sym, acc) : acc))
     }
 }
@@ -2855,7 +2858,7 @@ func xaAirRtSInvAtomP(_ x: Any?, _ assigned: Any?) -> Any? {
     if numberp(x) {
         return !f64p(x)
     } else if (symbolp(x) && x != nil && !(x == true)) {
-        return !(xaAirRtInListP(symbolToString(x), assigned) != nil)
+        return !((xaAirRtInListP(symbolToString(x), assigned)) != nil)
     } else {
         return nil
     }
@@ -2864,17 +2867,17 @@ func xaAirRtSInvAtomP(_ x: Any?, _ assigned: Any?) -> Any? {
 /// True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 /// are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
 func xaAirRtSInvP(_ x: Any?, _ assigned: Any?) -> Any? {
-    return (xaAirRtSFormP(x, 3) != nil &&
-        xaAirRtInListP(x.0, ["+", "-", "*", "shl", "shr", "sar", "xor"]) != nil &&
-        xaAirRtSInvAtomP(nth(1, x), assigned) != nil &&
-        xaAirRtSInvAtomP(nth(2, x), assigned) != nil &&
+    return ((xaAirRtSFormP(x, 3)) != nil &&
+        (xaAirRtInListP(x.0, ["+", "-", "*", "shl", "shr", "sar", "xor"])) != nil &&
+        (xaAirRtSInvAtomP(nth(1, x), assigned)) != nil &&
+        (xaAirRtSInvAtomP(nth(2, x), assigned)) != nil &&
         !(numberp(nth(1, x)) && numberp(nth(2, x))))
 }
 
 /// Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
 /// st is (next-K . reversed let bindings). Returns (x' . st').
 func xaAirRtSInvTerm(_ x: Any?, _ assigned: Any?, _ pfx: Any?, _ st: Any?) -> Any? {
-    if xaAirRtSInvP(x, assigned) != nil {
+    if (xaAirRtSInvP(x, assigned)) != nil {
         let nm = stringToSymbol(pfx + String(st.0))
         return (nm, (st.0 + 1, ([nm, "i64", x], st.1)))
     } else if (pairp(x) && xaAirProperListP(x) != nil) {
@@ -2902,7 +2905,7 @@ private func xaAirRtSInvertProven(_ stmt: Any?, _ srcC: Any?, _ env: Any?, _ fs:
         stmt.0 == "while" &&
         !(nth(1, stmt) == ["==", 1, 1]) &&
         xaAirRtSFeasibleP(fs) != nil &&
-        xaAirRtSProvenP(srcC, env, fs) != nil &&
+        (xaAirRtSProvenP(srcC, env, fs)) != nil &&
         !(xaAirRtSHasContinueP(stmt.1.1) != nil)) {
         return ("while", (["==", 1, 1], append(stmt.1.1, [["if", ["not", nth(1, stmt)], ["break"]]])))
     } else {
@@ -2970,7 +2973,7 @@ private func xaAirRtSUnrollBodyOkP(_ wl: Any?, _ v: Any?, _ lim: Int64) -> Any? 
             let hd = f.0
             if hd == v {
                 return nil
-            } else if xaAirRtInListP(
+            } else if (xaAirRtInListP(
                 hd,
                 [
                     "while",
@@ -3021,17 +3024,17 @@ private func xaAirRtSUnrollBodyOkP(_ wl: Any?, _ v: Any?, _ lim: Int64) -> Any? 
                     "a64-dsb-ishst",
                     "a64-isb"
                 ]
-            ) != nil {
+            )) != nil {
                 return nil
             } else if (hd == "set!" && pairp(f.1) && nth(1, f) == v) {
                 return nil
-            } else if ((hd == "let" || hd == "let*") && pairp(f.1) && xaAirRtSBindsSymP(nth(1, f), v) != nil) {
+            } else if ((hd == "let" || hd == "let*") && pairp(f.1) && (xaAirRtSBindsSymP(nth(1, f), v)) != nil) {
                 return nil
             } else if ((hd == "field-get" || hd == "field-put!") &&
                 xaListLen(f) >= 4 &&
                 (nth(1, f) == v || nth(2, f) == v || nth(3, f) == v)) {
                 return nil
-            } else if (xaAirRtInListP(
+            } else if ((xaAirRtInListP(
                     hd,
                     [
                         "sizeof",
@@ -3051,7 +3054,7 @@ private func xaAirRtSUnrollBodyOkP(_ wl: Any?, _ v: Any?, _ lim: Int64) -> Any? 
                         "atomic-xadd-u64!",
                         "atomic-cas-u64!"
                     ]
-                ) != nil &&
+                )) != nil &&
                 pairp(f.1) &&
                 nth(1, f) == v) {
                 return nil
@@ -3070,7 +3073,7 @@ private func xaAirRtSSubstKeepN(_ hd: Any?) -> Any? {
         return 4
     } else if hd == "set!" {
         return 2
-    } else if xaAirRtInListP(
+    } else if (xaAirRtInListP(
         hd,
         [
             "len",
@@ -3088,7 +3091,7 @@ private func xaAirRtSSubstKeepN(_ hd: Any?) -> Any? {
             "atomic-xadd-u64!",
             "atomic-cas-u64!"
         ]
-    ) != nil {
+    )) != nil {
         return 2
     } else {
         return 1
@@ -3167,7 +3170,7 @@ private func xaAirRtSSubstStkLoop(_ work: Any?, _ vals: Any?, _ v: Any?, _ k: An
                 return xaAirRtSSubstStkLoop(rest, (k, vals), v, k)
             } else if !pairp(nd) {
                 return xaAirRtSSubstStkLoop(rest, (nd, vals), v, k)
-            } else if xaAirRtInListP(nd.0, ["quote", "quasiquote", "sizeof", "offsetof"]) != nil {
+            } else if (xaAirRtInListP(nd.0, ["quote", "quasiquote", "sizeof", "offsetof"])) != nil {
                 return xaAirRtSSubstStkLoop(rest, (nd, vals), v, k)
             } else if ((nd.0 == "let" || nd.0 == "let*") && pairp(nd.1) && pairp(nth(1, nd))) {
                 let wBody = xaAirRtSPushForm(cddr(nd), 0, (("up", xaListLen(nd)), rest))
@@ -3246,10 +3249,10 @@ private func xaAirRtSXorTree(_ xs: Any?) -> Any? {
 
 /// True when `e` matches `(- 0 (bit-and acc 1))` or `(- 0 (bit-and 1 acc))`.
 private func xaAirRtSBit0MaskP(_ e: Any?, _ acc: Any?) -> Any? {
-    return (xaAirRtSFormP(e, 3) != nil &&
+    return ((xaAirRtSFormP(e, 3)) != nil &&
         e.0 == "-" &&
         nth(1, e) == 0 &&
-        xaAirRtSFormP(nth(2, e), 3) != nil &&
+        (xaAirRtSFormP(nth(2, e), 3)) != nil &&
         (nth(2, e)).0 == "bit-and" &&
         ((nth(1, nth(2, e)) == acc && nth(2, nth(2, e)) == 1) ||
             (nth(1, nth(2, e)) == 1 && nth(2, nth(2, e)) == acc)))
@@ -3257,7 +3260,7 @@ private func xaAirRtSBit0MaskP(_ e: Any?, _ acc: Any?) -> Any? {
 
 /// Matches `(bit-and C (- 0 (bit-and acc 1)))` (either operand order) for non-negative constant `C < 2^60`; returns `C` or `nil`.
 private func xaAirRtSLfsrPoly(_ e: Any?, _ acc: Any?) -> Any? {
-    if !(xaAirRtSFormP(e, 3) != nil && e.0 == "bit-and") {
+    if !((xaAirRtSFormP(e, 3)) != nil && e.0 == "bit-and") {
         return nil
     } else {
         let a = nth(1, e)
@@ -3266,13 +3269,13 @@ private func xaAirRtSLfsrPoly(_ e: Any?, _ acc: Any?) -> Any? {
             !f64p(a) &&
             a >= 1 &&
             a <= 1152921504606846975 &&
-            xaAirRtSBit0MaskP(b, acc) != nil) {
+            (xaAirRtSBit0MaskP(b, acc)) != nil) {
             return a
         } else if (numberp(b) &&
             !f64p(b) &&
             b >= 1 &&
             b <= 1152921504606846975 &&
-            xaAirRtSBit0MaskP(a, acc) != nil) {
+            (xaAirRtSBit0MaskP(a, acc)) != nil) {
             return b
         } else {
             return nil
@@ -3287,11 +3290,11 @@ private func xaAirRtSMatchLfsr(_ prefix: Any?, _ v: Any?) -> Any? {
         return nil
     } else {
         let s = prefix.0
-        if !(xaAirRtSFormP(s, 3) != nil &&
+        if !((xaAirRtSFormP(s, 3)) != nil &&
             s.0 == "set!" &&
             symbolp(nth(1, s)) &&
             !(nth(1, s) == v) &&
-            xaAirRtSFormP(nth(2, s), 3) != nil &&
+            (xaAirRtSFormP(nth(2, s), 3)) != nil &&
             (nth(2, s)).0 == "bit-xor") {
             return nil
         } else {
@@ -3299,8 +3302,8 @@ private func xaAirRtSMatchLfsr(_ prefix: Any?, _ v: Any?) -> Any? {
             let x = nth(2, s)
             let a = nth(1, x)
             let b = nth(2, x)
-            let sa = (xaAirRtSFormP(a, 3) != nil && a.0 == "shr" && nth(1, a) == acc && nth(2, a) == 1)
-            let sb = (xaAirRtSFormP(b, 3) != nil && b.0 == "shr" && nth(1, b) == acc && nth(2, b) == 1)
+            let sa = ((xaAirRtSFormP(a, 3)) != nil && a.0 == "shr" && nth(1, a) == acc && nth(2, a) == 1)
+            let sb = ((xaAirRtSFormP(b, 3)) != nil && b.0 == "shr" && nth(1, b) == acc && nth(2, b) == 1)
             let poly = ({
                 if sa != nil {
                     return xaAirRtSLfsrPoly(b, acc)
@@ -3347,7 +3350,7 @@ private func xaAirRtSUnrollBuild(_ prefix: Any?, _ v: Any?, _ cur: Int64, _ step
 private func xaAirRtSTryUnrollConst(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: Any?) -> Any? {
     let c = nth(1, x)
     let body = x.1.1
-    if !(xaAirRtSFormP(c, 3) != nil &&
+    if !((xaAirRtSFormP(c, 3)) != nil &&
         (c.0 == "<" || c.0 == "<=") &&
         symbolp(nth(1, c)) &&
         xaAirRtSBinding(nth(1, c), env) == "i64" &&
@@ -3367,10 +3370,10 @@ private func xaAirRtSTryUnrollConst(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: A
         let prefix = sp.0
         let last = sp.1
         let step = ({
-            if (xaAirRtSFormP(last, 3) != nil &&
+            if ((xaAirRtSFormP(last, 3)) != nil &&
                 last.0 == "set!" &&
                 nth(1, last) == v &&
-                xaAirRtSFormP(nth(2, last), 3) != nil &&
+                (xaAirRtSFormP(nth(2, last), 3)) != nil &&
                 (nth(2, last)).0 == "+" &&
                 nth(1, nth(2, last)) == v &&
                 numberp(nth(2, nth(2, last))) &&
@@ -3392,9 +3395,9 @@ private func xaAirRtSTryUnrollConst(_ x: Any?, _ env: Any?, _ fs: Any?, _ brk: A
                 ntrips <= 8 &&
                 endv <= 2147483647 &&
                 endv >= -2147483648 &&
-                !(xaAirRtInListP(vn, pAsgn) != nil) &&
-                !(xaAirRtSMentionsP([nth(2, c)], xaAirRtSAssigned(body, nil)) != nil) &&
-                xaAirRtSUnrollBodyOkP(prefix, v, 80) != nil) {
+                !((xaAirRtInListP(vn, pAsgn)) != nil) &&
+                !((xaAirRtSMentionsP([nth(2, c)], xaAirRtSAssigned(body, nil))) != nil) &&
+                (xaAirRtSUnrollBodyOkP(prefix, v, 80)) != nil) {
                 let lfsr = xaAirRtSMatchLfsr(prefix, v)
                 let unrolled = (lfsr == nil ? xaAirRtSUnrollBuild(prefix, v, lo, step, ntrips, nil) : xaAirRtSLfsrUnroll(lfsr.0, lfsr.1, ntrips, v, endv))
                 let r = xaAirRtSStmts(unrolled, env, fs, brk, nil, nil)
@@ -3447,7 +3450,7 @@ private func xaAirRtSRoSmallP(_ wl: Any?, _ lim: Int64) -> Any? {
     } else {
         let hd = wl.0.0
         if (symbolp(hd) &&
-            xaAirRtInListP(
+            (xaAirRtInListP(
                 hd,
                 [
                     "+",
@@ -3492,7 +3495,7 @@ private func xaAirRtSRoSmallP(_ wl: Any?, _ lim: Int64) -> Any? {
                     "sizeof",
                     "offsetof"
                 ]
-            ) != nil) {
+            )) != nil) {
             return xaAirRtSRoSmallP(xaAppendFast(wl.0.1, wl.1), lim - 1)
         } else {
             return nil
@@ -3505,10 +3508,10 @@ private func xaAirRtSRoBindsP(_ bs: Any?, _ iv: Any?, _ lim: Int64) -> Any? {
     if bs == nil {
         return true
     } else if (pairp(bs) &&
-        xaAirRtSFormP(bs.0, 3) != nil &&
+        (xaAirRtSFormP(bs.0, 3)) != nil &&
         symbolp(bs.0.0) &&
         !(bs.0.0 == iv) &&
-        xaAirRtSRoSmallP([nth(2, bs.0)], lim) != nil) {
+        (xaAirRtSRoSmallP([nth(2, bs.0)], lim)) != nil) {
         return xaAirRtSRoBindsP(bs.1, iv, lim)
     } else {
         return nil
@@ -3520,11 +3523,11 @@ private func xaAirRtSRoBindsP(_ bs: Any?, _ iv: Any?, _ lim: Int64) -> Any? {
 private func xaAirRtSBindsStrictHit(_ bs: Any?, _ iv: Any?, _ minW: Any?, _ env: Any?) -> Any? {
     if !pairp(bs) {
         return "cont"
-    } else if (xaAirRtSFormP(bs.0, 3) != nil && symbolp(bs.0.0)) {
+    } else if ((xaAirRtSFormP(bs.0, 3)) != nil && symbolp(bs.0.0)) {
         let `init` = nth(2, bs.0)
-        if !(xaAirRtSRoSmallP([`init`], 64) != nil) {
+        if !((xaAirRtSRoSmallP([`init`], 64)) != nil) {
             return "stop"
-        } else if xaAirRtSExprStrictHitP([`init`], iv, minW, env) != nil {
+        } else if (xaAirRtSExprStrictHitP([`init`], iv, minW, env)) != nil {
             return "hit"
         } else if bs.0.0 == iv {
             return "stop"
@@ -3559,9 +3562,9 @@ private func xaAirRtSStrictAccessP(_ xs: Any?, _ iv: Any?, _ minW: Any?, _ env: 
                 }
             } else if (op == "set!" && n == 3) {
                 let rhs = nth(2, s)
-                if !(xaAirRtSRoSmallP([rhs], 64) != nil) {
+                if !((xaAirRtSRoSmallP([rhs], 64)) != nil) {
                     return nil
-                } else if xaAirRtSExprStrictHitP([rhs], iv, minW, env) != nil {
+                } else if (xaAirRtSExprStrictHitP([rhs], iv, minW, env)) != nil {
                     return true
                 } else if nth(1, s) == iv {
                     return nil
@@ -3569,12 +3572,12 @@ private func xaAirRtSStrictAccessP(_ xs: Any?, _ iv: Any?, _ minW: Any?, _ env: 
                     return xaAirRtSStrictAccessP(xs.1, iv, minW, env)
                 }
             } else if (op == "if" && (n == 3 || n == 4)) {
-                return (xaAirRtSRoSmallP([nth(1, s)], 64) != nil &&
-                    xaAirRtSExprStrictHitP([nth(1, s)], iv, minW, env) != nil)
+                return ((xaAirRtSRoSmallP([nth(1, s)], 64)) != nil &&
+                    (xaAirRtSExprStrictHitP([nth(1, s)], iv, minW, env)) != nil)
             } else if (op == "return" && n == 2) {
-                return (xaAirRtSRoSmallP([nth(1, s)], 64) != nil &&
-                    xaAirRtSExprStrictHitP([nth(1, s)], iv, minW, env) != nil)
-            } else if (xaAirRtInListP(op, ["put!", "put-u16!", "put-u32!", "put-u64!"]) != nil && n == 4) {
+                return ((xaAirRtSRoSmallP([nth(1, s)], 64)) != nil &&
+                    (xaAirRtSExprStrictHitP([nth(1, s)], iv, minW, env)) != nil)
+            } else if ((xaAirRtInListP(op, ["put!", "put-u16!", "put-u32!", "put-u64!"])) != nil && n == 4) {
                 let w = ({
                     if op == "put!" {
                         return 1
@@ -3586,9 +3589,9 @@ private func xaAirRtSStrictAccessP(_ xs: Any?, _ iv: Any?, _ minW: Any?, _ env: 
                         return 8
                     }
                 }())
-                return (xaAirRtSRoSmallP([nth(2, s), nth(3, s)], 64) != nil &&
+                return ((xaAirRtSRoSmallP([nth(2, s), nth(3, s)], 64)) != nil &&
                     ((nth(2, s) == iv && w >= minW) ||
-                        xaAirRtSExprStrictHitP([nth(2, s), nth(3, s)], iv, minW, env) != nil))
+                        (xaAirRtSExprStrictHitP([nth(2, s), nth(3, s)], iv, minW, env)) != nil))
             } else if op == "progn" {
                 return xaAirRtSStrictAccessP(xaAppendFast(s.1, xs.1), iv, minW, env)
             } else {
@@ -3642,10 +3645,10 @@ private func xaAirRtSScanToBreak(_ body: Any?, _ iSym: Any?, _ k: Any?) -> Any? 
     let sp = xaAirRtSSplitLast(body, nil)
     let prefix = sp.0
     let last = sp.1
-    let stepOk = (xaAirRtSFormP(last, 3) != nil &&
+    let stepOk = ((xaAirRtSFormP(last, 3)) != nil &&
         last.0 == "set!" &&
         nth(1, last) == iSym &&
-        xaAirRtSFormP(nth(2, last), 3) != nil &&
+        (xaAirRtSFormP(nth(2, last), 3)) != nil &&
         (nth(2, last)).0 == "+" &&
         ((nth(1, nth(2, last)) == iSym && nth(2, nth(2, last)) == k) ||
             (nth(1, nth(2, last)) == k && nth(2, nth(2, last)) == iSym)))
@@ -3653,22 +3656,22 @@ private func xaAirRtSScanToBreak(_ body: Any?, _ iSym: Any?, _ k: Any?) -> Any? 
         return nil
     } else {
         let s = prefix.0
-        if (xaAirRtSFormP(s, 3) != nil &&
+        if ((xaAirRtSFormP(s, 3)) != nil &&
             s.0 == "if" &&
-            xaAirRtSExitStmtP(nth(2, s)) != nil &&
-            xaAirRtSRoSmallP([nth(1, s)], 30) != nil) {
-            let litRet = (xaAirRtSFormP(nth(2, s), 2) != nil &&
+            (xaAirRtSExitStmtP(nth(2, s))) != nil &&
+            (xaAirRtSRoSmallP([nth(1, s)], 30)) != nil) {
+            let litRet = ((xaAirRtSFormP(nth(2, s), 2)) != nil &&
                 (nth(2, s)).0 == "return" &&
-                xaAirRtSI64LitP(nth(1, nth(2, s))) != nil)
+                (xaAirRtSI64LitP(nth(1, nth(2, s)))) != nil)
             return (litRet, [["if", nth(1, s), (litRet != nil ? nth(2, s) : ["break"])]])
         } else if (pairp(s) &&
             (s.0 == "let*" || s.0 == "let") &&
             xaListLen(s) == 3 &&
-            xaAirRtSFormP(nth(2, s), 3) != nil &&
+            (xaAirRtSFormP(nth(2, s), 3)) != nil &&
             (nth(2, s)).0 == "if" &&
-            xaAirRtSExitStmtP(nth(2, nth(2, s))) != nil &&
-            xaAirRtSRoBindsP(nth(1, s), iSym, 30) != nil &&
-            xaAirRtSRoSmallP([nth(1, nth(2, s))], 25) != nil) {
+            (xaAirRtSExitStmtP(nth(2, nth(2, s)))) != nil &&
+            (xaAirRtSRoBindsP(nth(1, s), iSym, 30)) != nil &&
+            (xaAirRtSRoSmallP([nth(1, nth(2, s))], 25)) != nil) {
             return (nil, [[s.0, nth(1, s), ["if", nth(1, nth(2, s)), ["break"]]]])
         } else {
             return nil
@@ -3725,7 +3728,7 @@ private func xaAirRtSTryZeroSlowAdd(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: 
     let c = nth(1, x)
     let body = x.1.1
     if !((xaSbGet("xa-s-fns", env)) != nil &&
-        xaAirRtSFormP(c, 3) != nil &&
+        (xaAirRtSFormP(c, 3)) != nil &&
         c.0 == "<=" &&
         !(xaAirRtSHasContinueP(body) != nil)) {
         return nil
@@ -3740,10 +3743,10 @@ private func xaAirRtSTryZeroSlowAdd(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: 
             let bAtom = nth(3, m)
             let iNm = symbolToString(iSym)
             let z = xaAirRtSZero()
-            if !(xaAirRtSProve(fs, z, iNm, 0) != nil &&
-                xaAirRtSProve(fs, iNm, z, 0) != nil &&
-                xaAirRtSStepWalk(body, iSym, k, nil) != nil &&
-                xaAirRtSStrictAccessP(body, iSym, k, env) != nil) {
+            if !((xaAirRtSProve(fs, z, iNm, 0)) != nil &&
+                (xaAirRtSProve(fs, iNm, z, 0)) != nil &&
+                (xaAirRtSStepWalk(body, iSym, k, nil)) != nil &&
+                (xaAirRtSStrictAccessP(body, iSym, k, env)) != nil) {
                 return nil
             } else {
                 let fsF = xaAirRtSFactAdd(fs, z, bAtom, 0 - k)
@@ -3781,11 +3784,11 @@ private func xaAirRtSTryZeroSlowIv(_ x: Any?, _ env: Any?, _ fs: Any?, _ ivs: An
     if !((xaSbGet("xa-s-fns", env)) != nil &&
         pairp(ivs) &&
         ivs.1 == nil &&
-        xaAirRtSFormP(c, 3) != nil &&
+        (xaAirRtSFormP(c, 3)) != nil &&
         (c.0 == "<" || c.0 == "<=") &&
         nth(1, c) == ivs.0 &&
         !(xaAirRtSHasContinueP(body) != nil) &&
-        xaAirRtSStrictAccessP(body, ivs.0, 1, env) != nil) {
+        (xaAirRtSStrictAccessP(body, ivs.0, 1, env)) != nil) {
         return nil
     } else {
         let iSym = ivs.0
@@ -3881,19 +3884,19 @@ private func xaAirRtSTryUnroll2xG0(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: A
     let sb = ({
         if ((xaSbGet("xa-s-fns", env)) != nil &&
             (xaSbGet("xa-s-nover", env)) == nil &&
-            xaAirRtSFormP(c, 3) != nil &&
+            (xaAirRtSFormP(c, 3)) != nil &&
             (c.0 == "<" || c.0 == "<=") &&
             symbolp(nth(1, c)) &&
             symbolp(nth(2, c)) &&
             assigned == [symbolToString(nth(1, c))] &&
-            !(xaAirRtInListP(symbolToString(nth(2, c)), assigned) != nil) &&
+            !((xaAirRtInListP(symbolToString(nth(2, c)), assigned)) != nil) &&
             xaAirRtSBinding(nth(1, c), env) == "i64" &&
             xaAirRtSBinding(nth(2, c), env) == "i64" &&
-            xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1, c)), 0) != nil &&
+            (xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1, c)), 0)) != nil &&
             !(xaAirRtSHasContinueP(body) != nil) &&
             pairp(body) &&
             pairp(body.1) &&
-            xaAirRtSStepWalk(body, nth(1, c), 8, nil) != nil) {
+            (xaAirRtSStepWalk(body, nth(1, c), 8, nil)) != nil) {
             return xaAirRtSScanToBreak(body, nth(1, c), 8)
         } else {
             return nil
@@ -4022,7 +4025,7 @@ func xaAirRtSParseFields(_ fs: Any?, _ packedP: Any?, _ off: Any?, _ maxa: Any?,
         }
     } else {
         let f = fs.0
-        let ok = (xaAirRtSFormP(f, 2) != nil ? true : fatalError("Alien-S: expected (field type) in struct-layout"))
+        let ok = ((xaAirRtSFormP(f, 2)) != nil ? true : fatalError("Alien-S: expected (field type) in struct-layout"))
         let fnm = xaAirRtSName(f.0)
         let dup = ((xaSbGet(fnm, fmap)) == nil ? true : fatalError("Alien-S: duplicate struct field " + fnm))
         let w = xaAirRtSFieldWidth(nth(1, f))
@@ -4057,13 +4060,13 @@ func xaAirRtSPfxP(_ s: Any?, _ pfx: Any?) -> Any? {
 /// Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
 func xaAirRtSModFnName(_ x: Any?) -> Any? {
     let nm = xaAirRtSName(x)
-    if (xaAirRtSPfxP(nm, "rt_") != nil ||
-        xaAirRtSPfxP(nm, "_") != nil ||
-        xaAirRtSPfxP(nm, "xa_") != nil ||
-        xaAirRtSPfxP(nm, "m4b_") != nil ||
-        xaAirRtSPfxP(nm, "acr_") != nil ||
-        xaAirRtSPfxP(nm, "xfn_") != nil ||
-        xaAirRtSPfxP(nm, "alien_") != nil ||
+    if ((xaAirRtSPfxP(nm, "rt_")) != nil ||
+        (xaAirRtSPfxP(nm, "_")) != nil ||
+        (xaAirRtSPfxP(nm, "xa_")) != nil ||
+        (xaAirRtSPfxP(nm, "m4b_")) != nil ||
+        (xaAirRtSPfxP(nm, "acr_")) != nil ||
+        (xaAirRtSPfxP(nm, "xfn_")) != nil ||
+        (xaAirRtSPfxP(nm, "alien_")) != nil ||
         nm == "main") {
         fatalError("Alien-S: reserved leaf name " + nm)
     } else {
@@ -4081,7 +4084,7 @@ func xaAirRtSParamKinds(_ ps: Any?, _ kindsRev: Any?, _ nwords: Any?) -> Any? {
         }
     } else {
         let p = ps.0
-        let ok = (xaAirRtSFormP(p, 2) != nil ? true : fatalError("Alien-S: expected (name type) parameter"))
+        let ok = ((xaAirRtSFormP(p, 2)) != nil ? true : fatalError("Alien-S: expected (name type) parameter"))
         let ty = nth(1, p)
         if ty == "i64" {
             return xaAirRtSParamKinds(ps.1, ("i64", kindsRev), nwords + 1)
@@ -4158,7 +4161,7 @@ func xaAirRtSExpandCallLeaf(_ callee: Any?, _ args: Any?, _ env: Any?, _ fs: Any
         let info = e.1
         let calleeIsr = info.0
         let kinds = info.1
-        let _isr = ((xaSbGetVal("xa-s-isr", env) != nil && !(calleeIsr != nil)) ? fatalError("Alien-S: ISR leaf cannot call non-ISR leaf " + cnm) : true)
+        let _isr = (((xaSbGetVal("xa-s-isr", env)) != nil && !(calleeIsr != nil)) ? fatalError("Alien-S: ISR leaf cannot call non-ISR leaf " + cnm) : true)
         let syncs = xaSbGetVal("xa-s-syncs", env)
         let op = (xaSbGetVal(cnm, syncs) == "sync" ? "xa-s-call-leaf-sync" : "xa-s-call-leaf")
         return (op, (cnm, xaAirRtSCallArgs(args, kinds, env, fs, [:], nil)))
@@ -4218,7 +4221,7 @@ func xaAirRtSCollectDeps(_ stk: Any?, _ callees: Any?, _ sync: Any?) -> Any? {
                 return xaAirRtSCollectDeps(xaAppendFast(args.1, rest), callees, sync)
             } else if (op == "call-leaf" && pairp(args) && symbolp(args.0)) {
                 let nm = symbolToString(args.0)
-                let cs = (xaAirRtInListP(nm, callees) != nil ? callees : (nm, callees))
+                let cs = ((xaAirRtInListP(nm, callees)) != nil ? callees : (nm, callees))
                 return xaAirRtSCollectDeps(xaAppendFast(args.1, rest), cs, sync)
             } else {
                 let tail = xaAppendFast(args, rest)
@@ -4251,7 +4254,7 @@ func xaAirRtSDagDfs(_ stk: Any?, _ edges: Any?, _ state: Any?) -> Any? {
         let mark = xaSbGetVal(nm, state)
         if kind == "done" {
             let dep = xaSbGetVal(nm, edges)
-            let sync = (pairp(dep) && (dep.1 != nil || xaAirRtSSyncCalleeP(dep.0, state) != nil))
+            let sync = (pairp(dep) && (dep.1 != nil || (xaAirRtSSyncCalleeP(dep.0, state)) != nil))
             return xaAirRtSDagDfs(stk.1, edges, xaSbPut(nm, (sync != nil ? "sync" : "nosync"), state))
         } else if mark == "gray" {
             fatalError("Alien-S: recursive call-leaf cycle involving " + nm)
@@ -4298,7 +4301,7 @@ func xaAirRtSScanMod(_ forms: Any?, _ stbl: Any?, _ ftbl: Any?, _ edges: Any?, _
             return xaAirRtSScanMod(forms.1, xaAirRtSParseStruct(f, stbl), ftbl, edges, defs, names)
         } else if (f.0 == "def" &&
             xaListLen(f) >= 6 &&
-            xaAirProperListP(nth(2, f)) != nil &&
+            (xaAirProperListP(nth(2, f))) != nil &&
             nth(3, f) == "->" &&
             nth(4, f) == "i64") {
             let nm = xaAirRtSModFnName(nth(1, f))
@@ -4328,7 +4331,7 @@ func xaAirRtSExpandIn(_ form: Any?, _ stbl: Any?, _ ftbl: Any?, _ syncs: Any?) -
         xaAirProperListP(form) != nil &&
         xaListLen(form) >= 6 &&
         form.0 == "def" &&
-        xaAirProperListP(nth(2, form)) != nil &&
+        (xaAirProperListP(nth(2, form))) != nil &&
         nth(3, form) == "->" &&
         nth(4, form) == "i64") {
         fatalError("Alien-S: expected (def name (params...) -> i64 statements...)")
@@ -4392,7 +4395,7 @@ func xaAirRtSExpandMod(_ forms: Any?) -> Any? {
 
 /// Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).
 private func xaAirRtSUrangeK(_ c: Any?, _ env: Any?, _ hiP: Any?) -> Any? {
-    if !(xaAirRtSFormP(c, 3) != nil) {
+    if !((xaAirRtSFormP(c, 3)) != nil) {
         return nil
     } else {
         let op = c.0
@@ -4430,7 +4433,7 @@ private func xaAirRtSUrangeK(_ c: Any?, _ env: Any?, _ hiP: Any?) -> Any? {
 private func xaAirRtSZeroCmpSym(_ c: Any?, _ env: Any?, _ orP: Any?) -> Any? {
     let o1 = (orP != nil ? "<" : ">=")
     let o2 = (orP != nil ? ">" : "<=")
-    if !(xaAirRtSFormP(c, 3) != nil) {
+    if !((xaAirRtSFormP(c, 3)) != nil) {
         return nil
     } else {
         let s = ({
@@ -4453,8 +4456,8 @@ private func xaAirRtSZeroCmpSym(_ c: Any?, _ env: Any?, _ orP: Any?) -> Any? {
 /// Fuses adjacent 1-bit-differing `(!= e C1)`+`(!= e C2)` (`and`) or `(= e C1)`+`(= e C2)` (`or`) on `i64` local `e`.
 private func xaAirRtSFuse1bit(_ c1: Any?, _ c2: Any?, _ env: Any?, _ orP: Any?) -> Any? {
     let op = (orP != nil ? "=" : "!=")
-    if (xaAirRtSFormP(c1, 3) != nil &&
-        xaAirRtSFormP(c2, 3) != nil &&
+    if ((xaAirRtSFormP(c1, 3)) != nil &&
+        (xaAirRtSFormP(c2, 3)) != nil &&
         c1.0 == op &&
         c2.0 == op &&
         symbolp(nth(1, c1)) &&
@@ -4530,13 +4533,13 @@ func xaAirRtSFoldCond(_ c: Any?, _ env: Any?, _ fs: Any?) -> Any? {
         } else {
             return c1
         }
-    } else if (xaAirRtSFormP(c, 3) != nil &&
+    } else if ((xaAirRtSFormP(c, 3)) != nil &&
         (c.0 == ">=" || c.0 == "<") &&
-        xaAirRtSFormP(nth(2, c), 3) != nil &&
+        (xaAirRtSFormP(nth(2, c), 3)) != nil &&
         (nth(2, c)).0 == "+" &&
         symbolp(nth(1, nth(2, c))) &&
         nth(2, nth(2, c)) == 1 &&
-        xaAirRtSProve(fs, symbolToString(nth(1, nth(2, c))), xaAirRtSZero(), 4294967295) != nil) {
+        (xaAirRtSProve(fs, symbolToString(nth(1, nth(2, c))), xaAirRtSZero(), 4294967295)) != nil) {
         return [(c.0 == ">=" ? ">" : "<="), nth(1, c), nth(1, nth(2, c))]
     } else {
         return c
@@ -4553,7 +4556,7 @@ func xaAirRtSFoldOrLoop(_ cs: Any?, _ env: Any?, _ fs: Any?, _ acc: Any?) -> Any
         }
     } else if (cs.1 == nil && acc == nil) {
         return cs.0
-    } else if xaAirRtSProvenP(["not", cs.0], env, fs) != nil {
+    } else if (xaAirRtSProvenP(["not", cs.0], env, fs)) != nil {
         return xaAirRtSFoldOrLoop(cs.1, env, fs, acc)
     } else {
         return xaAirRtSFoldOrLoop(cs.1, env, xaAirRtSCondFacts(cs.0, nil, env, fs), (cs.0, acc))
@@ -4568,11 +4571,11 @@ func xaAirRtSEmitIfFused(_ c: Any?, _ thenS: Any?, _ elseS: Any?, _ hasElse: Any
         let c1 = nth(1, c)
         let c2 = nth(2, c)
         let rest = c.1.1.1
-        if (xaAirRtSFormP(c1, 3) != nil &&
+        if ((xaAirRtSFormP(c1, 3)) != nil &&
             c1.0 == "<" &&
             symbolp(nth(1, c1)) &&
             nth(2, c1) == 0 &&
-            xaAirRtSFormP(c2, 3) != nil &&
+            (xaAirRtSFormP(c2, 3)) != nil &&
             c2.0 == "<" &&
             symbolp(nth(1, c2)) &&
             ({
@@ -4584,7 +4587,7 @@ func xaAirRtSEmitIfFused(_ c: Any?, _ thenS: Any?, _ elseS: Any?, _ hasElse: Any
             let k = nth(2, c2)
             if (pairp(rest) &&
                 rest.1 == nil &&
-                xaAirRtSFormP(rest.0, 3) != nil &&
+                (xaAirRtSFormP(rest.0, 3)) != nil &&
                 rest.0.0 == ">" &&
                 nth(2, rest.0) == ["-", b, k]) {
                 let lim = "xa-s-lim-0"
@@ -4641,7 +4644,7 @@ func xaAirRtSSymEqP(_ a: Any?, _ b: Any?, _ fs: Any?) -> Any? {
             ({
                 let an = symbolToString(a)
                 let bn = symbolToString(b)
-                return (xaAirRtSProve(fs, an, bn, 0) != nil && xaAirRtSProve(fs, bn, an, 0) != nil)
+                return ((xaAirRtSProve(fs, an, bn, 0)) != nil && (xaAirRtSProve(fs, bn, an, 0)) != nil)
             }()) != nil))
 }
 
@@ -4654,13 +4657,13 @@ func xaAirRtSTryInvertVersioned(_ lens: Any?, _ slowHoisted: Any?, _ fastStmt: A
     } else {
         let condE = nth(1, fastStmt)
         let body = fastStmt.1.1
-        if (xaAirRtSFormP(condE, 3) != nil &&
+        if ((xaAirRtSFormP(condE, 3)) != nil &&
             condE.0 == "<=" &&
             symbolp(nth(1, condE)) &&
-            xaAirRtSFormP(nth(2, condE), 3) != nil &&
+            (xaAirRtSFormP(nth(2, condE), 3)) != nil &&
             (nth(2, condE)).0 == "-" &&
             symbolp(nth(1, nth(2, condE))) &&
-            !(xaAirRtInListP(symbolToString(nth(1, nth(2, condE))), assigned) != nil) &&
+            !((xaAirRtInListP(symbolToString(nth(1, nth(2, condE))), assigned)) != nil) &&
             ({
                 let k = nth(2, nth(2, condE))
                 let bs = nth(1, nth(2, condE))
@@ -4668,12 +4671,13 @@ func xaAirRtSTryInvertVersioned(_ lens: Any?, _ slowHoisted: Any?, _ fastStmt: A
                     !f64p(k) &&
                     k >= 1 &&
                     k <= 4096 &&
-                    (xaAirRtSSymEqAnyP(bs, lens, fs) != nil || xaAirRtSRoomP(fs, symbolToString(bs), 0 - k) != nil))
+                    ((xaAirRtSSymEqAnyP(bs, lens, fs)) != nil ||
+                        (xaAirRtSRoomP(fs, symbolToString(bs), 0 - k)) != nil))
             }()) != nil &&
             ({
                 let vn = symbolToString(nth(1, condE))
-                return (xaAirRtSProve(fs, xaAirRtSZero(), vn, 0) != nil &&
-                    xaAirRtSProve(fs, vn, xaAirRtSZero(), 0) != nil)
+                return ((xaAirRtSProve(fs, xaAirRtSZero(), vn, 0)) != nil &&
+                    (xaAirRtSProve(fs, vn, xaAirRtSZero(), 0)) != nil)
             }()) != nil &&
             !(xaAirRtSHasContinueP(body) != nil)) {
             let vSym = nth(1, condE)
@@ -4774,7 +4778,7 @@ func xaAirRtSExpandIsaExpr(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
         return ["isa", "a64-mrs", xaAirRtSChkSysreg(nth(1, x), "r")]
     } else if (op == "x64-rdtsc" && n == 1) {
         return ["isa", "x64-rdtsc"]
-    } else if (xaAirRtInListP(op, ["x64-in8", "x64-in16", "x64-in32", "x64-rdmsr"]) != nil && n == 2) {
+    } else if ((xaAirRtInListP(op, ["x64-in8", "x64-in16", "x64-in32", "x64-rdmsr"])) != nil && n == 2) {
         return ["isa", symbolToString(op), xaAirRtSExpr(nth(1, x), "i64", env, fs)]
     } else {
         fatalError("Alien-S: wrong operand count for ISA intrinsic " + symbolToString(op))
@@ -4792,16 +4796,16 @@ func xaAirRtSExpandIsaStmt(_ x: Any?, _ env: Any?, _ fs: Any?) -> Any? {
             xaAirRtSChkSysreg(nth(1, x), "w"),
             xaAirRtSExpr(nth(2, x), "i64", env, fs)
         ]
-    } else if (xaAirRtInListP(
+    } else if ((xaAirRtInListP(
             op,
             ["x64-hlt", "a64-wfi", "a64-dsb-sy", "a64-dsb-ish", "a64-dsb-ishst", "a64-isb"]
-        ) != nil &&
+        )) != nil &&
         n == 1) {
         return ["isa-void", symbolToString(op)]
-    } else if (xaAirRtInListP(op, ["a64-dc-cvac", "a64-dc-civac", "a64-dc-ivac", "a64-ic-ivau"]) != nil &&
+    } else if ((xaAirRtInListP(op, ["a64-dc-cvac", "a64-dc-civac", "a64-dc-ivac", "a64-ic-ivau"])) != nil &&
         n == 2) {
         return ["isa-void", symbolToString(op), xaAirRtSExpr(nth(1, x), "i64", env, fs)]
-    } else if (xaAirRtInListP(op, ["x64-out8!", "x64-out16!", "x64-out32!", "x64-wrmsr!"]) != nil && n == 3) {
+    } else if ((xaAirRtInListP(op, ["x64-out8!", "x64-out16!", "x64-out32!", "x64-wrmsr!"])) != nil && n == 3) {
         let kind = ({
             if op == "x64-out8!" {
                 return "x64-out8"
@@ -4830,7 +4834,7 @@ private func xaAirRtSMvBinds(_ bs: Any?, _ env: Any?, _ fs: Any?, _ seen: Any?, 
         return [reverse(acc), env, fs, names]
     } else {
         let b = bs.0
-        let _ok = ((xaAirRtSFormP(b, 2) != nil && nth(1, b) == "i64") ? true : fatalError("Alien-S: let-mv binding must be (name i64)"))
+        let _ok = (((xaAirRtSFormP(b, 2)) != nil && nth(1, b) == "i64") ? true : fatalError("Alien-S: let-mv binding must be (name i64)"))
         let nm = xaAirRtSName(b.0)
         let _dup = ((xaSbGet(nm, seen)) == nil ? true : fatalError("Alien-S: duplicate let-mv binding " + nm))
         return xaAirRtSMvBinds(

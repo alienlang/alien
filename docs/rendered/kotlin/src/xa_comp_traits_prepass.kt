@@ -80,7 +80,7 @@ fun xaScanPreParamsHasParamP(ps: Any?): Any? {
         return null
     } else {
         val p = ps.first
-        if (pairp(p) && pairp(p.second) && xaRawTypeHasParamP(nth(1L, p)) != null) {
+        if (pairp(p) && pairp(p.second) && (xaRawTypeHasParamP(nth(1L, p))) != null) {
             return true
         } else {
             return xaScanPreParamsHasParamP(ps.second)
@@ -98,7 +98,7 @@ fun xaScanPreDefunHasParamP(f: Any?, stypes: Any?): Any? {
         pairp(nth(1L, f)) -> {
             return true
         }
-        xaScanPreParamsHasParamP(nth(2L, f)) != null -> {
+        (xaScanPreParamsHasParamP(nth(2L, f))) != null -> {
             return true
         }
         else -> {
@@ -118,7 +118,7 @@ fun xaScanPreMarkGen(mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val ft = if (tt == null) null else tt.first
     val st = if (tt == null) null else tt.second.first
-    if (st != null && xaSbHasP(" ?has_gen", st) != null) {
+    if (st != null && (xaSbHasP(" ?has_gen", st)) != null) {
         return mod
     } else {
         return xaCmodSetTyptbl(mod, listOf(ft, xaSbPut(" ?has_gen", true, st)))
@@ -234,12 +234,12 @@ fun xaScanPreHasTypedP(stk: Any?): Any? {
                     (hn == "quote" || hn == "__xa_vec_lit") -> {
                         return xaScanPreHasTypedP(rem)
                     }
-                    xaRecKwPutP(hn, args) != null -> {
+                    (xaRecKwPutP(hn, args)) != null -> {
                         return true
                     }
                     (hn == "lambda" && pairp(args)) -> {
                         val lh = xaParseLambdaHdr(args)
-                        if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) {
+                        if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) {
                             return true
                         } else {
                             return xaScanPreHasTypedP(xaRevPrepend(nth(4L, lh), rem))
@@ -301,7 +301,7 @@ fun xaScanPreHoLoop(stk: Any?, best: Any?): Any? {
                     (hn == "quote" || hn == "__xa_vec_lit") -> {
                         return xaScanPreHoLoop(rem, best)
                     }
-                    xaRecKwPutP(hn, args) != null -> {
+                    (xaRecKwPutP(hn, args)) != null -> {
                         return 3L
                     }
                     hn == "xa-try" -> {
@@ -320,7 +320,7 @@ fun xaScanPreHoLoop(stk: Any?, best: Any?): Any? {
                     hn == "lambda" -> {
                         if (pairp(args)) {
                             val lh = xaParseLambdaHdr(args)
-                            if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) {
+                            if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) {
                                 return 3L
                             } else {
                                 val nlex = xaScanPreAddSyms(nth(1L, lh), lex)
@@ -464,7 +464,7 @@ fun xaScanPreMarkHo(mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val ft = if (tt == null) null else tt.first
     val st = if (tt == null) null else tt.second.first
-    if (st != null && (xaSbHasP(" ?has_gen", st) != null || xaSbHasP(" ?has_ho", st) != null)) {
+    if (st != null && ((xaSbHasP(" ?has_gen", st)) != null || (xaSbHasP(" ?has_ho", st)) != null)) {
         return mod
     } else {
         return xaCmodSetTyptbl(mod, listOf(ft, xaSbPut(" ?has_ho", true, st)))
@@ -476,7 +476,8 @@ fun xaScanPreMarkHoStrong(mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val ft = if (tt == null) null else tt.first
     val st = if (tt == null) null else tt.second.first
-    if (st != null && (xaSbHasP(" ?has_gen", st) != null || xaSbHasP(" ?has_ho_strong", st) != null)) {
+    if (st != null &&
+        ((xaSbHasP(" ?has_gen", st)) != null || (xaSbHasP(" ?has_ho_strong", st)) != null)) {
         return mod
     } else {
         return xaCmodSetTyptbl(mod, listOf(ft, xaSbPut(" ?has_ho_strong", true, st)))
@@ -602,13 +603,13 @@ fun xaScanPreMetasLoop(forms: Any?, mod: Any?, instd: Any?, genleft: Any?, stric
                 val mod1 = if (instd == null && fn0 != null && xaPubStdNameP(fn0.toString()) != null) xaScanPreMarkUserStd(fn0.toString(), mod0b) else mod0b
                 val tt = xaCmodTyptbl(mod1)
                 val st = if (tt == null) null else tt.second.first
-                val hasg = (st != null && xaSbHasP(" ?has_gen", st) != null)
-                val hasla = (st != null && xaSbHasP(" ?has_let_ann", st) != null)
+                val hasg = (st != null && (xaSbHasP(" ?has_gen", st)) != null)
+                val hasla = (st != null && (xaSbHasP(" ?has_let_ann", st)) != null)
                 when {
                     (hasg != null && hasla != null) -> {
                         return xaScanPreMetasLoop(forms.second, mod1, instd, ngl, strictP)
                     }
-                    (hasg == null && xaScanPreDefunHasParamP(f, st) != null) -> {
+                    (hasg == null && (xaScanPreDefunHasParamP(f, st)) != null) -> {
                         val mod2 = xaScanPreMarkGen(mod1)
                         val mod3 = if (instd == null && hasla == null && xaScanPreDefunHo(f) == 3L) xaScanPreMarkLetAnn(mod2) else mod2
                         return xaScanPreMetasLoop(forms.second, mod3, instd, ngl, strictP)
@@ -641,8 +642,8 @@ fun xaScanPreMetasLoop(forms: Any?, mod: Any?, instd: Any?, genleft: Any?, stric
             else -> {
                 val tt = xaCmodTyptbl(mod)
                 val st = if (tt == null) null else tt.second.first
-                val hasg = (st != null && xaSbHasP(" ?has_gen", st) != null)
-                val hasla = (st != null && xaSbHasP(" ?has_let_ann", st) != null)
+                val hasg = (st != null && (xaSbHasP(" ?has_gen", st)) != null)
+                val hasla = (st != null && (xaSbHasP(" ?has_let_ann", st)) != null)
                 if (instd == null && (hasg == null || hasla == null)) {
                     val hk = xaScanPreHoLoop(listOf(Pair(f, null)), 0L)
                     when {
@@ -861,7 +862,7 @@ fun xaScanHasFfiCbP(stk: Any?): Any? {
                         else -> {
                             val s = hd.toString()
                             val n = s.length
-                            if (n > 0L && xaStrHasUpperP(s, 0L, n) != null) {
+                            if (n > 0L && (xaStrHasUpperP(s, 0L, n)) != null) {
                                 val low = stringDowncase(s)
                                 when {
                                     (low == "quote" || low == "__xa_vec_lit") -> {
@@ -1124,7 +1125,7 @@ fun xaScanRecordRest(fname: Any?, rawps: Any?, mod: Any?): Any? {
             val __th_5 = listOf(ft, __th_4)
             return xaCmodSetTyptbl(mod, __th_5)
         }
-        (xaRestAnyP(st) != null && xaSbHasP(" ?rest:" + fname, st) != null) -> {
+        (xaRestAnyP(st) != null && (xaSbHasP(" ?rest:" + fname, st)) != null) -> {
             return xaCmodSetTyptbl(mod, listOf(ft, (st - " ?rest:" + fname)))
         }
         else -> {
@@ -1137,7 +1138,7 @@ fun xaScanRecordRest(fname: Any?, rawps: Any?, mod: Any?): Any? {
 // definition (`" ?has_rest"`) or an imported variadic sibling was registered (`" ?rest_ext"`). Without either,
 // the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
 fun xaRestAnyP(st: Any?): Any? {
-    return (xaSbHasP(" ?has_rest", st) != null || xaSbHasP(" ?rest_ext", st) != null)
+    return ((xaSbHasP(" ?has_rest", st)) != null || (xaSbHasP(" ?rest_ext", st)) != null)
 }
 
 // Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions.
@@ -1194,7 +1195,7 @@ fun xaScanRecordFnmeta(fname: Any?, paramu: Any?, runiq: Any?, cspec: Any?, mod:
     val ut0 = xaSbPut(fname, uval, xaCmodUtbl(mod))
     val low = stringDowncase(fname)
     val ut1 = if (low == fname) ut0 else xaSbPut(low, uval, ut0)
-    val ut2 = if (xaSbHasP(" ?saw_fnmeta", ut1) != null) ut1 else xaSbPut(" ?saw_fnmeta", true, ut1)
+    val ut2 = if ((xaSbHasP(" ?saw_fnmeta", ut1)) != null) ut1 else xaSbPut(" ?saw_fnmeta", true, ut1)
     val ut3 = if (hasu != null && (xaSbHasP(" ?has_uniq", ut2)) == null) xaSbPut(" ?has_uniq", true, ut2) else ut2
     val ut4 = if (haspu != null) xaSbPut(" ?uq_pfns", Pair(fname, xaSbGetVal(" ?uq_pfns", ut3)), ut3) else ut3
     val mod1 = xaCmodSetUtbl(mod, ut4)
@@ -1282,7 +1283,7 @@ fun xaScanRecordDeclaredRetcnt(fname: Any?, hasret: Any?, rawret: Any?, mod: Any
     val pend = xaNthSafe(7L, cf)
     val strict = xaNthSafe(8L, cf)
     val mt = xaNthSafe(9L, cf)
-    if (hasret == null && !(xaSbHasP(fname, declared) != null)) {
+    if (hasret == null && !((xaSbHasP(fname, declared)) != null)) {
         return mod
     } else {
         val arity = if (hasret != null) xaAirLRetCountFromType(rawret) else null
@@ -1351,7 +1352,7 @@ fun xaScanRecordPendingContract(fname: Any?, spec: Any?, mod: Any?): Any? {
     val pend = xaNthSafe(7L, cf)
     val strict = xaNthSafe(8L, cf)
     val mt = xaNthSafe(9L, cf)
-    if (spec == null && (pend == null || !(xaSbHasP(fname, pend) != null))) {
+    if (spec == null && (pend == null || !((xaSbHasP(fname, pend)) != null))) {
         return mod
     } else {
         val updated = xaSbPut(fname, spec, pend)
@@ -1555,7 +1556,7 @@ fun xaScanFinishPendingContracts(mod: Any?): Any? {
 fun xaScanRecordRawI64Fn(fname: Any?, body: Any?, rtype: Any?, mod: Any?): Any? {
     val isref = xaTypBodyIsRawI64RefP(body)
     val isctor = (!(isref != null) &&
-        xaTypStructAllI64P(rtype, mod) != null &&
+        (xaTypStructAllI64P(rtype, mod)) != null &&
         xaTypBodyIsRawI64CtorP(body) != null)
     val tt = xaCmodTyptbl(mod)
     val ft = if (tt == null) null else tt.first
@@ -1571,9 +1572,9 @@ fun xaScanRecordRawI64Fn(fname: Any?, body: Any?, rtype: Any?, mod: Any?): Any? 
             val __th_5 = listOf(ft, __th_4)
             return xaCmodSetTyptbl(mod, __th_5)
         }
-        (st0 != null && (xaSbHasP(rk, st0) != null || xaSbHasP(ck, st0) != null)) -> {
-            val st1 = if (xaSbHasP(rk, st0) != null) xaSbPut(rk, null, st0) else st0
-            val st2 = if (xaSbHasP(ck, st1) != null) xaSbPut(ck, null, st1) else st1
+        (st0 != null && ((xaSbHasP(rk, st0)) != null || (xaSbHasP(ck, st0)) != null)) -> {
+            val st1 = if ((xaSbHasP(rk, st0)) != null) xaSbPut(rk, null, st0) else st0
+            val st2 = if ((xaSbHasP(ck, st1)) != null) xaSbPut(ck, null, st1) else st1
             return xaCmodSetTyptbl(mod, listOf(ft, st2))
         }
         else -> {
@@ -1646,7 +1647,7 @@ fun xaScanDefun(f: Any?, isloc: Any?, rem: Any?, mod: Any?): Any? {
     val _effok = if (hastyp != null || sig.first != null || xaListHasNonnilP(rawptypes) != null) xaValidateFnTypeEffs(if (sig.first != null) Pair(rawret, rawptypes) else rawptypes, fneffset) else true
     val runiq = if (sig.first != null && xaTypeIsUniqueP(rawret) != null) xaTypeUniqueBase(rawret) else null
     val _bret = if (sig.first != null) xaBorChkNotHere(rawret) else true
-    val cres = if (nth(2L, sig) != null) xaParseFnCapSpecIn(nth(3L, sig), fneffset) else null
+    val cres = if ((nth(2L, sig)) != null) xaParseFnCapSpecIn(nth(3L, sig), fneffset) else null
     val cspec = if (cres == null) null else nth(0L, cres)
     val fneffdecl = if (cres == null) null else nth(1L, cres)
     val cr = xaSplitDefunContracts(nth(4L, sig), null, null, null)
@@ -2535,7 +2536,7 @@ fun xaOpStdioFdCallP(nm: Any?, args: Any?): Any? {
 // Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
 // call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
 fun xaOpCallRequiredCap(hname0: Any?, args: Any?): Any? {
-    if (xaOpStdioFdCallP(xaBiName(hname0), args) != null) {
+    if ((xaOpStdioFdCallP(xaBiName(hname0), args)) != null) {
         return "io"
     } else {
         return xaOpRequiredCap(hname0)
@@ -2841,7 +2842,7 @@ fun xaCapCheckForm(hd: Any?, hname: Any?, args: Any?, bnd: Any?, rem: Any?, allo
             hname == "with-arena") -> {
             return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname)
         }
-        (xaOpStdioFdCallP(xaBiName(hname), args) != null &&
+        ((xaOpStdioFdCallP(xaBiName(hname), args)) != null &&
             (xaBiAliasP(hname) != null ||
                 ((xaSbHasP(hname, bnd)) == null && (xaExternCP(hname, exts)) == null))) -> {
             if (xaCapAllowedP("io", allowed)) {
@@ -3077,7 +3078,7 @@ fun xaRefScanSym(nm: Any?, rem: Any?, funs: Any?, vis: Any?, work: Any?): Any? {
         (xaSbHasP(nm, funs)) == null -> {
             return xaRefScanLoop(rem, funs, vis, work)
         }
-        xaSbHasP(nm, vis) != null -> {
+        (xaSbHasP(nm, vis)) != null -> {
             return xaRefScanLoop(rem, funs, vis, work)
         }
         else -> {
@@ -3115,7 +3116,7 @@ fun xaShakeSeedNames(names: Any?, funs: Any?, vis: Any?, work: Any?): Any? {
             (xaSbHasP(nm, funs)) == null -> {
                 return xaShakeSeedNames(names.second, funs, vis, work)
             }
-            xaSbHasP(nm, vis) != null -> {
+            (xaSbHasP(nm, vis)) != null -> {
                 return xaShakeSeedNames(names.second, funs, vis, work)
             }
             else -> {
@@ -3147,7 +3148,7 @@ fun xaShakeFilterOrd(names: Any?, vis: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val nm = names.first
-        if (xaSbHasP(nm, vis) != null) {
+        if ((xaSbHasP(nm, vis)) != null) {
             return xaShakeFilterOrd(names.second, vis, Pair(nm, acc))
         } else {
             return xaShakeFilterOrd(names.second, vis, acc)
@@ -3225,11 +3226,11 @@ fun xaStaticFixExprP(expr: Any?, pfix: Any?, funs: Any?): Any? {
                 return null
             } else {
                 val hn = hd.toString()
-                if ((xaSbHasP(hn, pfix)) != null || xaSbHasP(hn, funs) != null) {
+                if ((xaSbHasP(hn, pfix)) != null || (xaSbHasP(hn, funs)) != null) {
                     return null
                 } else {
                     return (xaWordPure2P(hn) != null ||
-                        xaStrIn(
+                        (xaStrIn(
                             hn,
                             "fx+",
                             "fx-",
@@ -3274,7 +3275,7 @@ fun xaStaticFixExprP(expr: Any?, pfix: Any?, funs: Any?): Any? {
                             "u8-vec-len",
                             "u8-vec-ref",
                             "u8-vec-sum"
-                        ) != null)
+                        )) != null)
                 }
             }
         }
@@ -3373,7 +3374,7 @@ fun xaFpPfixHasP(nm: Any?, pfix: Any?): Any? {
 // Tests whether a call argument is statically a fixnum expression or a known fixnum local variable.
 fun xaFpArgFixP(expr: Any?, pfix: Any?, funs: Any?): Any? {
     when {
-        xaStaticFixExprP(expr, pfix, funs) != null -> {
+        (xaStaticFixExprP(expr, pfix, funs)) != null -> {
             return true
         }
         symbolp(expr) -> {
@@ -3401,7 +3402,7 @@ fun xaFpMergeArgs(args: Any?, pnames: Any?, flags: Any?, isself: Any?, pfix: Any
                 (isself != null && symbolp(a0) && a0.toString() == pn) -> {
                     return xaFpMergeArgs(args.second, pnames.second, flags.second, isself, pfix, funs, Pair(1L, acc))
                 }
-                xaFpArgFixP(a0, pfix, funs) != null -> {
+                (xaFpArgFixP(a0, pfix, funs)) != null -> {
                     return xaFpMergeArgs(args.second, pnames.second, flags.second, isself, pfix, funs, Pair(1L, acc))
                 }
                 else -> {
@@ -3482,7 +3483,7 @@ fun xaFpLetBodyPfix(bnds: Any?, outerpfix: Any?, mset: Any?, funs: Any?, npfix: 
         val b = bnds.first
         val vn = b.first.toString()
         val rhs = nth(1L, b)
-        if ((xaSbHasP(vn, mset)) == null && xaFpArgFixP(rhs, outerpfix, funs) != null) {
+        if ((xaSbHasP(vn, mset)) == null && (xaFpArgFixP(rhs, outerpfix, funs)) != null) {
             return xaFpLetBodyPfix(bnds.second, outerpfix, mset, funs, xaAvlPut(vn, true, npfix))
         } else {
             return xaFpLetBodyPfix(bnds.second, outerpfix, mset, funs, xaAvlPut(vn, null, npfix))
@@ -3499,7 +3500,7 @@ fun xaFpPushLetstar(bnds: Any?, curpfix: Any?, mset: Any?, funs: Any?, stk: Any?
         val vn = b.first.toString()
         val rhs = nth(1L, b)
         val s1 = Pair(Pair(rhs, curpfix), stk)
-        val npfix = if ((xaSbHasP(vn, mset)) == null && xaFpArgFixP(rhs, curpfix, funs) != null) xaAvlPut(vn, true, curpfix) else xaAvlPut(vn, null, curpfix)
+        val npfix = if ((xaSbHasP(vn, mset)) == null && (xaFpArgFixP(rhs, curpfix, funs)) != null) xaAvlPut(vn, true, curpfix) else xaAvlPut(vn, null, curpfix)
         return xaFpPushLetstar(bnds.second, npfix, mset, funs, s1)
     }
 }
@@ -3513,7 +3514,7 @@ fun xaFpPushExprsTbl(pfix: Any?, tbl: Any?, acc: Any?, xs: Any?): Any? {
         return xaFpPushExprsTbl(
             pfix,
             tbl,
-            if (pairp(x) || (symbolp(x) && xaSbHasP(x.toString(), tbl) != null)) Pair(Pair(x, pfix), acc) else acc,
+            if (pairp(x) || (symbolp(x) && (xaSbHasP(x.toString(), tbl)) != null)) Pair(Pair(x, pfix), acc) else acc,
             xs.second
         )
     }
@@ -3536,7 +3537,7 @@ fun xaFpScanLoop(stk: Any?, curfn: Any?, mset: Any?, mod: Any?, tbl: Any?): Any?
                     curfn,
                     mset,
                     mod,
-                    if (xaSbHasP(nm, tbl) != null) xaFpMarkEscape(nm, tbl) else tbl
+                    if ((xaSbHasP(nm, tbl)) != null) xaFpMarkEscape(nm, tbl) else tbl
                 )
             }
             pairp(expr) == null -> {
@@ -3593,12 +3594,12 @@ fun xaFpScanLoop(stk: Any?, curfn: Any?, mset: Any?, mod: Any?, tbl: Any?): Any?
                                         )
                                     }
                                     else -> {
-                                        val tbl2 = if (xaSbHasP(hname, tbl) != null && (xaSbHasP(hname, pfix)) == null) xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) else tbl
+                                        val tbl2 = if ((xaSbHasP(hname, tbl)) != null && (xaSbHasP(hname, pfix)) == null) xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) else tbl
                                         return xaFpScanLoop(xaFpPushExprsTbl(pfix, tbl2, rem, args), curfn, mset, mod, tbl2)
                                     }
                                 }
                             } else {
-                                val tbl2 = if (xaSbHasP(hname, tbl) != null && (xaSbHasP(hname, pfix)) == null) xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) else tbl
+                                val tbl2 = if ((xaSbHasP(hname, tbl)) != null && (xaSbHasP(hname, pfix)) == null) xaFpRecordCall(hname, args, curfn, pfix, mod, tbl) else tbl
                                 return xaFpScanLoop(xaFpPushExprsTbl(pfix, tbl2, rem, args), curfn, mset, mod, tbl2)
                             }
                         }

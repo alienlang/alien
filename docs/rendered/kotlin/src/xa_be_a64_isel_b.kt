@@ -649,8 +649,8 @@ fun xaBeA64EmitFcmpFlags(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr:
     val rem = if (hasPred != null) args.second else args
     val opA = nth(0L, rem)
     val opB = nth(1L, rem)
-    val f32P = (xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32") != null ||
-        xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32") != null)
+    val f32P = ((xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32")) != null ||
+        (xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32")) != null)
     val ax = if (xaAirVOpTag(opA) == "var") xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opA), locMap, vmap, fr)) else -1L
     val bx = if (xaAirVOpTag(opB) == "var") xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr)) else -1L
     val la = if (ax >= 0L && !(f32P != null)) ax else 30L
@@ -1230,7 +1230,7 @@ private fun xaBeA64EmitAtomicLse(kind: Any?, mty: Any?, dsts: Any?, args: Any?, 
 
 // Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 ldaxr/stlxr).
 fun xaBeA64EmitAtomic(kind: Any?, mty: Any?, dsts: Any?, args: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
-    if (xaBeA64UseLseP(nth(2L, st)) != null) {
+    if ((xaBeA64UseLseP(nth(2L, st))) != null) {
         return xaBeA64EmitAtomicLse(kind, mty, dsts, args, locMap, vmap, fr, dataMap, st)
     } else {
         val opBase = nth(0L, args)
@@ -1761,7 +1761,7 @@ fun xaBeA64EmitVLaneOp(opstr: Any?, d0Xloc: Any?, vty: Any?, opA: Any?, opB: Any
 // Fails closed (raises) when a `v.*` instruction's result or any operand (variable or `imm-type`) is a vector wider
 // than 128 bits: the AArch64 lowering stages vectors through 16-byte temps. Returns t otherwise.
 fun xaBeA64VChkInst(opstr: Any?, args: Any?, d0Ty: Any?, valtbl: Any?): Any? {
-    if (xaBeA64VWideTyP(d0Ty) != null || xaBeA64VWideOpsP(args, valtbl) != null) {
+    if (xaBeA64VWideTyP(d0Ty) != null || (xaBeA64VWideOpsP(args, valtbl)) != null) {
         error("xa_be_a64: " + opstr + " of a vector wider than 128 bits is x86-64 AVX only")
     } else {
         return true
@@ -1779,12 +1779,12 @@ fun xaBeA64VWideOpsP(ops: Any?, valtbl: Any?): Any? {
         !pairp(ops) -> {
             return null
         }
-        run {
+        (run {
             val op = ops.first
             (pairp(op) &&
                 ((xaAirVOpTag(op) == "imm-type" && xaBeA64VWideTyP(xaAirVOpArg1(op)) != null) ||
-                    (xaAirVOpTag(op) == "var" && xaBeA64VWideTyP(xaAirVOpType(op, valtbl)) != null)))
-        } != null -> {
+                    (xaAirVOpTag(op) == "var" && (xaBeA64VWideTyP(xaAirVOpType(op, valtbl))) != null)))
+        }) != null -> {
             return true
         }
         else -> {
@@ -2067,7 +2067,7 @@ private fun xaBeA64EmitVsdot(dst: Any?, args: Any?, valtbl: Any?, locMap: Any?, 
     val a = nth(1L, args)
     val b = nth(2L, args)
     val byteP = nth(0L, xaBeA64VecInfo(xaAirVOpType(a, valtbl))) == "i8"
-    if (byteP != null && xaBeA64UseDotprodP(nth(2L, st)) != null) {
+    if (byteP != null && (xaBeA64UseDotprodP(nth(2L, st))) != null) {
         return xaBeA64EmitVsdotDp(dst, acc, a, b, locMap, vmap, fr, dataMap, st)
     } else {
         val pa = xaBeA64VSrc(a, 30L, locMap, vmap, fr, dataMap, st)
@@ -3289,7 +3289,7 @@ fun xaBeA64SelArmKind(op: Any?, locMap: Any?, vmap: Any?, fr: Any?): Any? {
                 xloc.first == "gpr" -> {
                     return Pair("gpr", xloc.second)
                 }
-                (xloc.first == "mem" && xaBeA64OffDirectP(xloc.second, 8L) != null) -> {
+                (xloc.first == "mem" && (xaBeA64OffDirectP(xloc.second, 8L)) != null) -> {
                     return Pair("dmem", null)
                 }
                 else -> {
@@ -3544,7 +3544,7 @@ private fun xaBeA64LowerInstPortable(ins: Any?, ipos: Any?, airFn: Any?, ctx: An
         }
         c0 == 118L -> {
             when {
-                !(xaBeA64VChkInst(opstr, args, d0Ty, valtbl) != null) -> {
+                !((xaBeA64VChkInst(opstr, args, d0Ty, valtbl)) != null) -> {
                     return st
                 }
                 opstr == "v.load" -> {
@@ -4426,7 +4426,7 @@ private fun xaBeA64LowerInstOpG4(ins: Any?, st: Any?, opstr: Any?, args: Any?, d
         102L -> {
             when {
                 opstr == "l.fix.word" -> {
-                    if (xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != null) {
+                    if ((xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != null) {
                         return xaBeA64MoveOpToXloc(d0Xloc, args.first, locMap, vmap, fr, null, dataMap, st)
                     } else {
                         val rD = if (xaBeA64OpGprId(d0Xloc) >= 0L) xaBeA64OpGprId(d0Xloc) else 16L
@@ -4576,7 +4576,7 @@ private fun xaBeA64LowerInstOpG4(ins: Any?, st: Any?, opstr: Any?, args: Any?, d
                         !(sty == "b1") -> {
                             xaBeA64WrapRegWidth(rD, sty, null, st1)
                         }
-                        xaAirOptLCmpResultP(srcOp, valtbl) != null -> {
+                        (xaAirOptLCmpResultP(srcOp, valtbl)) != null -> {
                             st1
                         }
                         else -> {
@@ -4914,7 +4914,7 @@ private fun xaBeA64LowerInstOpG6(st: Any?, opstr: Any?, args: Any?, dsts: Any?, 
                             val __th_2 = xaBeA64LoadOpFprTyped(srcOp, "f32", tx, locMap, vmap, fr, dataMap, __th_1)
                             return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_2)
                         }
-                        (dty == "f64" && xaBeA64F64ImmToFprP(d0Xloc, srcOp) != null) -> {
+                        (dty == "f64" && (xaBeA64F64ImmToFprP(d0Xloc, srcOp)) != null) -> {
                             return xaBeA64EmitF64ImmToFpr(d0Xloc, srcOp, st)
                         }
                         dty == "i32" -> {

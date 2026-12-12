@@ -822,7 +822,7 @@ enum AcrGrpc {
     /// Forward EOF or a protocol error, with an out-of-band teardown on mailbox failure.
     // !caps: (!actors !try)
     private static func gsReaderEnd(_ coord: Any /* pid<GsMsg> */, _ code: Int64, _ detail: String) -> String {
-        if Gt.grpcSend(coord, GsMsg.gsinend(code, detail)) != nil {
+        if (Gt.grpcSend(coord, GsMsg.gsinend(code, detail))) != nil {
             return "input-ended"
         } else {
             return gsReaderAbort(coord)
@@ -833,7 +833,7 @@ enum AcrGrpc {
     // !caps: (!io !actors !try)
     private static func gsReaderLoop(_ tr: H2.H2transport, _ buf: String, _ coord: Any /* pid<GsMsg> */) -> String {
         let __match = gsDecodeFrame(buf)
-        if !(Gt.grpcSend(coord, GsMsg.gsinframe(frame, Net.acrMonotonicNs())) != nil) {
+        if !((Gt.grpcSend(coord, GsMsg.gsinframe(frame, Net.acrMonotonicNs()))) != nil) {
             return gsReaderAbort(coord)
         } else {
             let __msg = alRecvTimeout(20000) // recv-match
@@ -1521,12 +1521,12 @@ enum AcrGrpc {
             let reason = __match[2]
             if !(reason == "normal") {
                 let trl = gsCrashTrailers(dispatch, info)
-                if Gt.grpcSend(coord, GsMsg.gsfinish(sid, 2, "handler crashed", "", nil, trl)) != nil {
+                if (Gt.grpcSend(coord, GsMsg.gsfinish(sid, 2, "handler crashed", "", nil, trl))) != nil {
                 } else {
                     Sup.exitActor(coord, "kill")
                 }
                 return "crashed"
-            } else if Gt.grpcSend(coord, GsMsg.gswatchidle(`self`())) != nil {
+            } else if (Gt.grpcSend(coord, GsMsg.gswatchidle(`self`()))) != nil {
                 return gsWatchIdle(coord, dispatch)
             } else {
                 Sup.exitActor(coord, "kill")
@@ -1767,7 +1767,7 @@ enum AcrGrpc {
             return gsResetChecked(st, sid, 1)
         } else if !(ps[":method"] == "POST") {
             return gsRejectHttp(st, sid, es, 405)
-        } else if !(Gc.grpcContentTypeP(hs["content-type", default: ""]) != nil) {
+        } else if !((Gc.grpcContentTypeP(hs["content-type", default: ""])) != nil) {
             return gsRejectHttp(st, sid, es, 415)
         } else if !(hs["te", default: ""] == "trailers") {
             return gsReject(st, sid, es, 13, "te: trailers required")
@@ -2407,7 +2407,7 @@ enum AcrGrpc {
                     if ({ if case GsMsg.gsinframe(let _p0, let _p1) = __match { return true }; return false }()) {
                         let frame = ({ if case GsMsg.gsinframe(let _e, _) = __match { return _e }; fatalError("match") }())
                         let atNs = ({ if case GsMsg.gsinframe(_, let _e) = __match { return _e }; fatalError("match") }())
-                        if Gt.grpcSend(reader, GsReadAck.gsreadnext) != nil {
+                        if (Gt.grpcSend(reader, GsReadAck.gsreadnext)) != nil {
                             return gsOnFrame(gsCheckDeadlines(s2), frame, atNs)
                         } else {
                             return gsInputClosed(s2)
@@ -2520,7 +2520,7 @@ enum AcrGrpc {
         if ks == nil {
             return true
         } else {
-            if Gt.grpcSend(ks.0, GsMsg.gsstop) != nil {
+            if (Gt.grpcSend(ks.0, GsMsg.gsstop)) != nil {
             } else {
                 Sup.exitActor(ks.0, "kill")
             }
@@ -2577,8 +2577,8 @@ enum AcrGrpc {
             let opts = m.opts
             let c: Any /* pid<GsMsg> */ = spawn({ gsConnRun(tr, dispatch, paths, opts, pc) }, nil)
             monitor(c)
-            if Gt.grpcSend(acceptor, Gs.gsacceptacked(deadline, true)) != nil {
-            } else if Gt.grpcSend(c, GsMsg.gsstop) != nil {
+            if (Gt.grpcSend(acceptor, Gs.gsacceptacked(deadline, true))) != nil {
+            } else if (Gt.grpcSend(c, GsMsg.gsstop)) != nil {
             } else {
                 Sup.exitActor(c, "kill")
             }
@@ -2664,7 +2664,7 @@ enum AcrGrpc {
         let o = gsNormOpts(opts)
         let tmo = Gs.gsHsMsImpl(topts, o.handshakeMs)
         let cfg = ({
-            if (Gs.tlsOptsOkImpl(key, certDer, topts) != nil && tmo > 0) {
+            if ((Gs.tlsOptsOkImpl(key, certDer, topts)) != nil && tmo > 0) {
                 let r = xaTry(
                     { () -> Tls.Tlsservercfg? in
                         return Tls.acrTlsServerCfgOpts(certDer, key, topts.merging(["alpn": "h2"]) { _, new in new })

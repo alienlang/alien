@@ -898,7 +898,7 @@ object AcrNet {
                 return dnsResolvLoop(txt, nextPos, n, acc)
             } else {
                 val k1 = dnsScanTok(txt, k0, lim)
-                if ((k1 - k0) == 10L && stringEqAt(txt, k0, "nameserver") != null) {
+                if ((k1 - k0) == 10L && (stringEqAt(txt, k0, "nameserver")) != null) {
                     val v0 = dnsSkipWs(txt, k1, lim)
                     if (v0 >= lim) {
                         return dnsResolvLoop(txt, nextPos, n, acc)

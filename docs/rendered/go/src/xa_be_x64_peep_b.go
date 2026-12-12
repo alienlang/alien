@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3719,20 +3719,20 @@ func xaBeX64PeepKeepCallTrap(ir any, keepCallTrapP any) any {
 	}
 }
 
-// Emit a first-class 128-bit SSE2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s)`.
-func xaBeX64AvxS2Bin(op any, d any, s any) any {
+// Emit a first-class 256-bit AVX2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s1, s2)`.
+func xaBeX64AvxV256Bin(op any, d any, s1 any, s2 any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
 	case alSym("xor"):
-		return []any{168, d, s}
+		return []any{113, d, s1, s2}
 	case alSym("add"):
-		return []any{192, d, s}
+		return []any{172, d, s1, s2}
 	case alSym("sub"):
-		return []any{193, d, s}
+		return []any{249, d, s1, s2}
 	case alSym("or"):
-		return []any{83, d, s}
+		return []any{174, d, s1, s2}
 	default:
-		return []any{195, d, s}
+		return []any{250, d, s1, s2}
 	}
 }
 
@@ -3755,14 +3755,14 @@ func xaBeX64AvxScBin(op any, d any, s any) any {
 	}
 }
 
-// Broadcast 64-bit GPR `r` into both 64-bit lanes of `xmm_x` (`movq x, r; punpcklqdq x, x`).
-func xaBeX64AvxS2Bcast(x any, r any, acc any) any {
-	return alCons([]any{85, x, x}, alCons([]any{79, x, r}, acc))
+// Broadcast 64-bit GPR `r` into all four 64-bit lanes of `ymm_y` (`vmovq xmm_y, r; vpbroadcastq ymm_y, xmm_y`).
+func xaBeX64AvxV256Bcast(y any, r any, acc any) any {
+	return alCons([]any{256, y, y}, alCons([]any{259, y, r}, acc))
 }
 
-// Broadcast 64-bit immediate `k` into both 64-bit lanes of `xmm_x` via scratch GPR `tmp`.
-func xaBeX64AvxS2BcastImm(x any, k any, tmp any, acc any) any {
-	return xaBeX64AvxS2Bcast(x, tmp, alCons([]any{4, tmp, k}, acc))
+// Broadcast 64-bit immediate `k` into all four 64-bit lanes of `ymm_y` via scratch GPR `tmp`.
+func xaBeX64AvxV256BcastImm(y any, k any, tmp any, acc any) any {
+	return xaBeX64AvxV256Bcast(y, tmp, alCons([]any{4, tmp, k}, acc))
 }
 
 // Insert integer `x` into ascending list `xs` (length <= 12).
@@ -3842,12 +3842,18 @@ func xaBeX64AvxStep2(o0 any, o1 any, o2 any, o3 any, d any) any {
 	}
 }
 
-// Compute 2^e as a 64-bit integer for `0 <= e <= 31` (exact shift multiplier for SSE2 `pmuludq`).
-func xaBeX64AvxPow2(e int64) any {
-	if (e == 31) {
-		return 2147483648
-	} else {
-		return alWrap(alShl(1, e))
+// Scale 4-lane `ymm_y` (`y >= 2`) by small positive factor `k` (`1`, `2`, `3`, or `4`) using `vpaddq` and scratch `ymm0`.
+func xaBeX64AvxScaleY(y any, k int64, acc any) any {
+	__xar_case_k := k
+	switch __xar_case_k {
+	case 2:
+		return alCons([]any{172, y, y, y}, acc)
+	case 3:
+		return alCons([]any{172, y, y, 0}, alCons([]any{172, 0, y, y}, acc))
+	case 4:
+		return alCons([]any{172, y, y, y}, alCons([]any{172, y, y, y}, acc))
+	default:
+		return acc
 	}
 }
 
@@ -5020,5 +5026,765 @@ func xaBeX64AvxAnalyze(latch any, exitLive any) any {
 			}
 		}
 	}
+}
+
+// Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+func xaBeX64LfCountRefs(ir any, lh any, n int64) int64 {
+	if (ir == nil) {
+		return n
+	} else {
+		ins := alHead(ir)
+		op := alHead(ins)
+		hit := func() any {
+			if ((op == 5) || (op == 6)) {
+				return alEqual(nth(2, ins), lh)
+			} else if ((op == 7) || (op == 8) || (op == 9)) {
+				return alEqual(nth(1, ins), lh)
+			} else {
+				return nil
+			}
+		}()
+		return xaBeX64LfCountRefs(
+			alTail(ir),
+			lh,
+			func() any { if alTruthy(hit) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
+}
+
+// True when reversed prefix `acc` immediately before `(0 lh)` defines `idx-r = cnt >> 3` via `(1 idx-r cnt) (36 idx-r 3)`.
+// local
+func xaBeX64LfPreIdxOkP(acc any, cnt any, idxR any) any {
+	if (acc == nil) {
+		return nil
+	} else {
+		ins := alHead(acc)
+		op := alHead(ins)
+		if ((op == 51) || (op == 191) || (op == 5) || (op == 6) || (op == 10) || (op == 22) || (op == 28)) {
+			return xaBeX64LfPreIdxOkP(alTail(acc), cnt, idxR)
+		} else if ((op == 36) && (nth(1, ins) == idxR) && (nth(2, ins) == 3) && pairp(alTail(acc))) {
+			p := alHead(alTail(acc))
+			return ((alHead(p) == 1) && (nth(1, p) == idxR) && (nth(2, p) == cnt))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return `(cons read-mask write-mask)` for pure 64-bit register ALU instructions (forbidding rsp/rbp writes), else nil.
+// local
+func xaBeX64LfAluRw(ins any) any {
+	op := alHead(ins)
+	if (op == 1) {
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5) || (s == 4) || (s == 5)) {
+			return nil
+		} else {
+			return alCons(alWrap(alShl(1, s)), alWrap(alShl(1, d)))
+		}
+	} else if (op == 4) {
+		d := nth(1, ins)
+		if ((d == 4) || (d == 5)) {
+			return nil
+		} else {
+			return alCons(0, alWrap(alShl(1, d)))
+		}
+	} else if ((op == 11) || (op == 12) || (op == 34) || (op == 35) || (op == 36) || (op == 183)) {
+		d := nth(1, ins)
+		if ((d == 4) || (d == 5)) {
+			return nil
+		} else {
+			return alCons(alWrap(alShl(1, d)), alWrap(alShl(1, d)))
+		}
+	} else if (op == 14) {
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5) || (s == 4) || (s == 5)) {
+			return nil
+		} else {
+			return alCons(alWrap(alShl(1, s)), alWrap(alShl(1, d)))
+		}
+	} else if ((op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 37)) {
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5) || (s == 4) || (s == 5)) {
+			return nil
+		} else {
+			return alCons((alWrap(alShl(1, d)) | alWrap(alShl(1, s))), alWrap(alShl(1, d)))
+		}
+	} else if (op == 148) {
+		d := nth(1, ins)
+		b := nth(2, ins)
+		x := nth(3, ins)
+		if ((d == 4) || (d == 5) || (b == 4) || (b == 5) || (x == 4) || (x == 5)) {
+			return nil
+		} else {
+			return alCons((alWrap(alShl(1, b)) | alWrap(alShl(1, x))), alWrap(alShl(1, d)))
+		}
+	} else if (op == 163) {
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5) || (s == 4) || (s == 5)) {
+			return nil
+		} else {
+			return alCons(func() any { if (d == s) { return 0 }; return (alWrap(alShl(1, d)) | alWrap(alShl(1, s))) }(), alWrap(alShl(1, d)))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Compute `(list live-in-mask read-mask write-mask)` for a pure-ALU sequence `xs`, or nil if any op is non-ALU.
+// local
+func xaBeX64LfSeqRw(xs any, lin any, rm any, wm any) any {
+	if (xs == nil) {
+		return []any{lin, rm, wm}
+	} else {
+		rw := xaBeX64LfAluRw(alHead(xs))
+		if (rw == nil) {
+			return nil
+		} else {
+			r := alHead(rw)
+			w := alTail(rw)
+			return xaBeX64LfSeqRw(alTail(xs), (lin | (r & (wm ^ -1))), (rm | r), (wm | w))
+		}
+	}
+}
+
+// Sink flag-free `lea d, [cnt + k]` past non-`lea` pure-ALU ops that neither read/write `d` nor write `cnt`.
+// local
+func xaBeX64LfSink1(ins any, xs any, cnt any, moved any, acc any) any {
+	d := nth(1, ins)
+	dm := alWrap(alShl(1, d))
+	dwm := (dm | alWrap(alShl(1, cnt)))
+	if (xs == nil) {
+		return alCons(moved, reverse(alCons(ins, acc)))
+	} else {
+		nxt := alHead(xs)
+		rw := func() any { if (alHead(nxt) == 14) { return nil }; return xaBeX64LfAluRw(nxt) }()
+		if ((!(rw == nil)) && ((alHead(rw) & dm) == 0) && ((alTail(rw) & dwm) == 0)) {
+			return xaBeX64LfSink1(ins, alTail(xs), cnt, true, alCons(nxt, acc))
+		} else {
+			return alCons(moved, xaRevPrepend(alCons(ins, acc), xs))
+		}
+	}
+}
+
+// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+// local
+func xaBeX64LfNormLeas(xs any, cnt any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		hoistP := alAnd(
+			(alHead(ins) == 14),
+			func() any {
+				return alAnd(
+					(nth(2, ins) == cnt),
+					func() any {
+						return func() any {
+							d := nth(1, ins)
+							k := nth(3, ins)
+							return (((d == cnt) && (k == 256)) || ((!(d == cnt)) && ((k == 64) || (k == 128) || (k == 192))))
+						}()
+					},
+				)
+			},
+		)
+		if alTruthy(hoistP) {
+			sr := xaBeX64LfSink1(ins, r1, cnt, nil, nil)
+			if alTruthy(alHead(sr)) {
+				return xaBeX64LfNormLeas(alTail(sr), cnt, acc)
+			} else {
+				return xaBeX64LfNormLeas(r1, cnt, alCons(ins, acc))
+			}
+		} else {
+			return xaBeX64LfNormLeas(r1, cnt, alCons(ins, acc))
+		}
+	}
+}
+
+// Match a 4-lane load-fold latch at the tail of `orig-rev`: `(step) [untag] (cmp cnt lim) (5/6 "l" lh)`.
+// local
+func xaBeX64LfMatchLatch(origRev any, acc any) any {
+	jcc := alHead(origRev)
+	r0 := alTail(origRev)
+	if ((r0 == nil) || (!(((alHead(jcc) == 5) || (alHead(jcc) == 6)) && alEqual(nth(1, jcc), "l")))) {
+		return nil
+	} else {
+		cmp := alHead(r0)
+		cop := alHead(cmp)
+		r1Raw := alTail(r0)
+		cm := func() any {
+			if ((cop == 22) &&
+				(!(nth(1, cmp) == nth(2, cmp))) &&
+				(!(nth(1, cmp) == 4)) &&
+				(!(nth(1, cmp) == 5)) &&
+				(!(nth(2, cmp) == 4)) &&
+				(!(nth(2, cmp) == 5))) {
+				return []any{alSym("jl-r"), nth(1, cmp), nth(2, cmp)}
+			} else if ((cop == 10) && (!(nth(1, cmp) == 4)) && (!(nth(1, cmp) == 5))) {
+				return []any{alSym("jl-i"), nth(1, cmp), nth(2, cmp)}
+			} else {
+				return nil
+			}
+		}()
+		if ((cm == nil) || (r1Raw == nil)) {
+			return nil
+		} else {
+			kind := nth(0, cm)
+			cnt := nth(1, cm)
+			lim := nth(2, cm)
+			r1 := reverse(xaBeX64LfNormLeas(reverse(r1Raw), cnt, nil))
+			i0 := alHead(r1)
+			hasU := alAnd(
+				(alHead(i0) == 36),
+				func() any {
+					return alAnd(
+						(nth(2, i0) == 3),
+						func() any {
+							return alAnd(
+								pairp(alTail(r1)),
+								func() any {
+									return func() any {
+										p := alHead(alTail(r1))
+										return ((alHead(p) == 1) &&
+											(nth(1, p) == nth(1, i0)) &&
+											(nth(2, p) == cnt) &&
+											(!(nth(1, i0) == cnt)) &&
+											(!(nth(1, i0) == 4)) &&
+											(!(nth(1, i0) == 5)))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+			idxR := func() any { if alTruthy(hasU) { return nth(1, i0) }; return -1 }()
+			r2 := func() any { if alTruthy(hasU) { return alTail(alTail(r1)) }; return r1 }()
+			if ((r2 == nil) || (alTruthy(hasU) && (!(alTruthy(xaBeX64LfPreIdxOkP(acc, cnt, idxR)))))) {
+				return nil
+			} else {
+				st := alHead(r2)
+				sop := alHead(st)
+				step := func() any {
+					if ((sop == 14) && (nth(1, st) == cnt) && (nth(2, st) == cnt)) {
+						return nth(3, st)
+					} else if ((sop == 11) && (nth(1, st) == cnt)) {
+						return nth(2, st)
+					} else {
+						return 0
+					}
+				}()
+				if ((step == 256) || ((!alTruthy(hasU)) && (step == 32))) {
+					return []any{kind, cnt, lim, idxR, step, reverse(alTail(r2))}
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
+// local
+func xaBeX64LfLaneHdr(xs any, j int64, step int64, cnt any, idxR any) any {
+	if (step == 32) {
+		if (xs == nil) {
+			return nil
+		} else {
+			i0 := alHead(xs)
+			if ((alHead(i0) == 187) && (nth(3, i0) == cnt)) {
+				return []any{nth(1, i0), nth(2, i0), alWrap((xaBeX64AvxImm4(i0) - alWrap((8 * j)))), -1, alTail(xs)}
+			} else {
+				return nil
+			}
+		}
+	} else if ((j == 0) && (idxR >= 0)) {
+		if (xs == nil) {
+			return nil
+		} else {
+			i0 := alHead(xs)
+			if ((alHead(i0) == 187) && (nth(3, i0) == idxR)) {
+				return []any{nth(1, i0), nth(2, i0), xaBeX64AvxImm4(i0), idxR, alTail(xs)}
+			} else {
+				return nil
+			}
+		}
+	} else if ((xs == nil) || (alTail(xs) == nil) || (alTail(alTail(xs)) == nil)) {
+		return nil
+	} else {
+		i0 := alHead(xs)
+		i1 := alHead(alTail(xs))
+		i2 := nth(2, xs)
+		o0 := alHead(i0)
+		ix := func() any {
+			if (j == 0) {
+				if ((o0 == 1) && (nth(2, i0) == cnt)) {
+					return nth(1, i0)
+				} else {
+					return -1
+				}
+			} else if ((o0 == 14) && (nth(2, i0) == cnt) && (nth(3, i0) == alWrap((64 * j)))) {
+				return nth(1, i0)
+			} else {
+				return -1
+			}
+		}()
+		if ((ix >= 0) &&
+			(!(ix == 4)) &&
+			(!(ix == 5)) &&
+			(!(ix == cnt)) &&
+			(alHead(i1) == 36) &&
+			(nth(1, i1) == ix) &&
+			(nth(2, i1) == 3) &&
+			(alHead(i2) == 187) &&
+			(nth(3, i2) == ix)) {
+			return []any{nth(1, i2), nth(2, i2), xaBeX64AvxImm4(i2), ix, alTail(alTail(alTail(xs)))}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return explicit 5th-operand displacement of `(187 dst base idx [disp])` (0 when omitted).
+// local
+func xaBeX64AvxImm4(ins any) any {
+	if pairp(alTail(alTail(alTail(alTail(ins))))) {
+		return nth(4, ins)
+	} else {
+		return 0
+	}
+}
+
+// Scan forward in `xs` collecting one lane's instructions until the next lane header `j+1` (or end when `j=3`).
+// local
+func xaBeX64LfTakeLane(xs any, j int64, step int64, cnt any, idxR any, acc any) any {
+	if (xs == nil) {
+		if (j == 3) {
+			return alCons(reverse(acc), nil)
+		} else {
+			return nil
+		}
+	} else if ((j < 3) && (!(xaBeX64LfLaneHdr(xs, alWrap((j + 1)), step, cnt, idxR) == nil))) {
+		return alCons(reverse(acc), xs)
+	} else if (xaBeX64LfAluRw(alHead(xs)) == nil) {
+		return nil
+	} else {
+		return xaBeX64LfTakeLane(alTail(xs), j, step, cnt, idxR, alCons(alHead(xs), acc))
+	}
+}
+
+// Split a 4-lane contiguous u64 load loop body into `(list dst base disp idx-mask lane0)` when all 4 lanes match.
+// local
+func xaBeX64LfSplitLanes(body any, step int64, cnt any, idxR any) any {
+	h0 := xaBeX64LfLaneHdr(body, 0, step, cnt, idxR)
+	if (h0 == nil) {
+		return nil
+	} else {
+		dst := nth(0, h0)
+		base := nth(1, h0)
+		disp := nth(2, h0)
+		ix0 := nth(3, h0)
+		t0 := xaBeX64LfTakeLane(nth(4, h0), 0, step, cnt, idxR, nil)
+		if ((t0 == nil) ||
+			(base == 4) ||
+			(base == 5) ||
+			(base == cnt) ||
+			(dst == 4) ||
+			(dst == 5) ||
+			(dst == base) ||
+			(dst == cnt) ||
+			(!alTruthy(xaBeX64I32Fits(disp)))) {
+			return nil
+		} else {
+			l0 := alHead(t0)
+			h1 := xaBeX64LfLaneHdr(alTail(t0), 1, step, cnt, idxR)
+			t1 := func() any { if (h1 == nil) { return nil }; return xaBeX64LfTakeLane(nth(4, h1), 1, step, cnt, idxR, nil) }()
+			h2 := func() any { if (t1 == nil) { return nil }; return xaBeX64LfLaneHdr(alTail(t1), 2, step, cnt, idxR) }()
+			t2 := func() any { if (h2 == nil) { return nil }; return xaBeX64LfTakeLane(nth(4, h2), 2, step, cnt, idxR, nil) }()
+			h3 := func() any { if (t2 == nil) { return nil }; return xaBeX64LfLaneHdr(alTail(t2), 3, step, cnt, idxR) }()
+			t3 := func() any { if (h3 == nil) { return nil }; return xaBeX64LfTakeLane(nth(4, h3), 3, step, cnt, idxR, nil) }()
+			if ((t3 == nil) ||
+				(!(alTail(t3) == nil)) ||
+				(!((nth(0, h1) == dst) && (nth(1, h1) == base) && (nth(2, h1) == disp))) ||
+				(!((nth(0, h2) == dst) && (nth(1, h2) == base) && (nth(2, h2) == disp))) ||
+				(!((nth(0, h3) == dst) && (nth(1, h3) == base) && (nth(2, h3) == disp))) ||
+				(!(alEqual(l0, alHead(t1)) && alEqual(l0, alHead(t2)) && alEqual(l0, alHead(t3))))) {
+				return nil
+			} else {
+				ixm := (func() any { if (ix0 >= 0) { return alWrap(alShl(1, ix0)) }; return 0 }() | (func() any { if (nth(3, h1) >= 0) { return alWrap(alShl(1, nth(3, h1))) }; return 0 }() | (func() any { if (nth(3, h2) >= 0) { return alWrap(alShl(1, nth(3, h2))) }; return 0 }() | func() any { if (nth(3, h3) >= 0) { return alWrap(alShl(1, nth(3, h3))) }; return 0 }())))
+				return []any{dst, base, disp, ixm, l0}
+			}
+		}
+	}
+}
+
+// Intern invariant `(tag . val)` into `inv-m`/`inv-rev` and append `('inv idx)` to reversed `nodes`.
+// local
+func xaBeX64LfInv(ck any, nodes any, nn any, invM any, invRev any) any {
+	hit := alGet(invM, ck)
+	if (!(hit == nil)) {
+		return []any{alTail(hit), nodes, nn, invM, invRev}
+	} else {
+		idx := alLen(invM)
+		return []any{
+			nn,
+			alCons([]any{alSym("inv"), idx}, nodes),
+			alWrap((nn + 1)),
+			alPut(invM, ck, alCons(idx, nn)),
+			alCons(ck, invRev),
+		}
+	}
+}
+
+// Resolve source register `r` in `prep` DAG: either already computed in `env` or strictly loop-invariant (`not in lane-wmask`).
+// local
+func xaBeX64LfSrc(r any, env any, laneWmask any, nodes any, nn any, invM any, invRev any) any {
+	if alHas(env, r) {
+		return []any{alGet(env, r), nodes, nn, invM, invRev}
+	} else if ((!(r == 4)) && (!(r == 5)) && ((laneWmask & alWrap(alShl(1, r))) == 0)) {
+		return xaBeX64LfInv(alCons(alSym("reg"), r), nodes, nn, invM, invRev)
+	} else {
+		return nil
+	}
+}
+
+// Build the longest pure-ALU `prep` DAG prefix of `lane`, stopping at the first loop-carried `fold` instruction.
+// local
+func xaBeX64LfBuildPrep(xs any, laneWmask any, env any, nodes any, nn any, invM any, invRev any, pwm any, hasMul any) any {
+	if (xs == nil) {
+		return []any{nil, env, nodes, invRev, pwm, hasMul}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (op == 1) {
+			sr := xaBeX64LfSrc(nth(2, ins), env, laneWmask, nodes, nn, invM, invRev)
+			if (sr == nil) {
+				return []any{xs, env, nodes, invRev, pwm, hasMul}
+			} else {
+				return xaBeX64LfBuildPrep(
+					r1,
+					laneWmask,
+					alPut(env, nth(1, ins), nth(0, sr)),
+					nth(1, sr),
+					nth(2, sr),
+					nth(3, sr),
+					nth(4, sr),
+					(pwm | alWrap(alShl(1, nth(1, ins)))),
+					hasMul,
+				)
+			}
+		} else if (op == 4) {
+			k := nth(2, ins)
+			if (!(numberp(k) && (!f64p(k)))) {
+				return []any{xs, env, nodes, invRev, pwm, hasMul}
+			} else {
+				ir := xaBeX64LfInv(alCons(alSym("imm"), k), nodes, nn, invM, invRev)
+				return xaBeX64LfBuildPrep(
+					r1,
+					laneWmask,
+					alPut(env, nth(1, ins), nth(0, ir)),
+					nth(1, ir),
+					nth(2, ir),
+					nth(3, ir),
+					nth(4, ir),
+					(pwm | alWrap(alShl(1, nth(1, ins)))),
+					hasMul,
+				)
+			}
+		} else if ((op == 163) && (nth(1, ins) == nth(2, ins))) {
+			ir := xaBeX64LfInv(alCons(alSym("imm"), 0), nodes, nn, invM, invRev)
+			return xaBeX64LfBuildPrep(
+				r1,
+				laneWmask,
+				alPut(env, nth(1, ins), nth(0, ir)),
+				nth(1, ir),
+				nth(2, ir),
+				nth(3, ir),
+				nth(4, ir),
+				(pwm | alWrap(alShl(1, nth(1, ins)))),
+				hasMul,
+			)
+		} else if ((op == 11) || (op == 12) || (op == 14)) {
+			d := nth(1, ins)
+			s := func() any { if (op == 14) { return nth(2, ins) }; return d }()
+			k := func() any { if (op == 14) { return nth(3, ins) }; return nth(2, ins) }()
+			sr := func() any { if (numberp(k) && (!f64p(k))) { return xaBeX64LfSrc(s, env, laneWmask, nodes, nn, invM, invRev) }; return nil }()
+			if (sr == nil) {
+				return []any{xs, env, nodes, invRev, pwm, hasMul}
+			} else if (k == 0) {
+				return xaBeX64LfBuildPrep(
+					r1,
+					laneWmask,
+					alPut(env, d, nth(0, sr)),
+					nth(1, sr),
+					nth(2, sr),
+					nth(3, sr),
+					nth(4, sr),
+					(pwm | alWrap(alShl(1, d))),
+					hasMul,
+				)
+			} else {
+				ir := xaBeX64LfInv(alCons(alSym("imm"), k), nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr))
+				bop := func() any { if (op == 12) { return alSym("sub") }; return alSym("add") }()
+				nd := []any{alSym("bin"), bop, nth(0, sr), nth(0, ir)}
+				return xaBeX64LfBuildPrep(
+					r1,
+					laneWmask,
+					alPut(env, d, nth(2, ir)),
+					alCons(nd, nth(1, ir)),
+					alWrap((nth(2, ir) + 1)),
+					nth(3, ir),
+					nth(4, ir),
+					(pwm | alWrap(alShl(1, d))),
+					hasMul,
+				)
+			}
+		} else if ((op == 34) || (op == 35) || (op == 183)) {
+			d := nth(1, ins)
+			k := nth(2, ins)
+			sr := func() any { if ((k >= 1) && (k <= 63)) { return xaBeX64LfSrc(d, env, laneWmask, nodes, nn, invM, invRev) }; return nil }()
+			if (sr == nil) {
+				return []any{xs, env, nodes, invRev, pwm, hasMul}
+			} else {
+				nd := []any{
+					alSym("sh"),
+					func() any {
+						__xar_case_k := op
+						switch __xar_case_k {
+						case 34:
+							return alSym("shl")
+						case 35:
+							return alSym("shr")
+						default:
+							return alSym("ror")
+						}
+					}(),
+					nth(0, sr),
+					k,
+				}
+				return xaBeX64LfBuildPrep(
+					r1,
+					laneWmask,
+					alPut(env, d, nth(2, sr)),
+					alCons(nd, nth(1, sr)),
+					alWrap((nth(2, sr) + 1)),
+					nth(3, sr),
+					nth(4, sr),
+					(pwm | alWrap(alShl(1, d))),
+					hasMul,
+				)
+			}
+		} else if ((op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 37)) {
+			d := nth(1, ins)
+			s := nth(2, ins)
+			sa := xaBeX64LfSrc(d, env, laneWmask, nodes, nn, invM, invRev)
+			sb := func() any { if (sa == nil) { return nil }; return xaBeX64LfSrc(s, env, laneWmask, nth(1, sa), nth(2, sa), nth(3, sa), nth(4, sa)) }()
+			if (sb == nil) {
+				return []any{xs, env, nodes, invRev, pwm, hasMul}
+			} else {
+				nd := []any{
+					alSym("bin"),
+					func() any {
+						__xar_case_k := op
+						switch __xar_case_k {
+						case 23:
+							return alSym("add")
+						case 24:
+							return alSym("sub")
+						case 25:
+							return alSym("or")
+						case 26:
+							return alSym("and")
+						case 27:
+							return alSym("xor")
+						default:
+							return alSym("mul")
+						}
+					}(),
+					nth(0, sa),
+					nth(0, sb),
+				}
+				return xaBeX64LfBuildPrep(
+					r1,
+					laneWmask,
+					alPut(env, d, nth(2, sb)),
+					alCons(nd, nth(1, sb)),
+					alWrap((nth(2, sb) + 1)),
+					nth(3, sb),
+					nth(4, sb),
+					(pwm | alWrap(alShl(1, d))),
+					alOr(hasMul, func() any { return (op == 37) }),
+				)
+			}
+		} else {
+			return []any{xs, env, nodes, invRev, pwm, hasMul}
+		}
+	}
+}
+
+// Return the sole bit index (`0..15`) when 16-bit mask `m` is a power of two, else `-1`.
+// local
+func xaBeX64LfSingleBit(m int64, i int64) int64 {
+	if ((m <= 0) || (!((m & alWrap((m - 1))) == 0))) {
+		return -1
+	} else if (!((m & alWrap(alShl(1, i))) == 0)) {
+		return i
+	} else {
+		return xaBeX64LfSingleBit(m, alWrap((i + 1)))
+	}
+}
+
+// Analyze a single-block counted loop for 4-lane AVX2 u64 load-prep + serial scalar fold; returns plan list or nil.
+func xaBeX64LfAnalyze(origRev any, acc any, entryLive any, exitLive any, refCnt int64) any {
+	if ((!(refCnt == 1)) || (!((entryLive & 65536) == 0)) || (!((exitLive & 65536) == 0))) {
+		return nil
+	} else {
+		lm := xaBeX64LfMatchLatch(origRev, acc)
+		if (lm == nil) {
+			return nil
+		} else {
+			kind := nth(0, lm)
+			cnt := nth(1, lm)
+			lim := nth(2, lm)
+			idxR := nth(3, lm)
+			step := nth(4, lm)
+			sp := xaBeX64LfSplitLanes(nth(5, lm), step, cnt, idxR)
+			if (sp == nil) {
+				return nil
+			} else {
+				dst := nth(0, sp)
+				base := nth(1, sp)
+				disp := nth(2, sp)
+				ixm := nth(3, sp)
+				lane0 := nth(4, sp)
+				lrw := xaBeX64LfSeqRw(lane0, 0, 0, 0)
+				if (lrw == nil) {
+					return nil
+				} else {
+					laneWm := (nth(2, lrw) | (ixm | alWrap(alShl(1, dst))))
+					limM := func() any { if alEq(kind, alSym("jl-r")) { return alWrap(alShl(1, lim)) }; return 0 }()
+					fixM := (alWrap(alShl(1, base)) | (alWrap(alShl(1, cnt)) | limM))
+					if (!((laneWm & fixM) == 0)) {
+						return nil
+					} else {
+						nonInvWm := (laneWm | (alWrap(alShl(1, cnt)) | func() any { if (idxR >= 0) { return alWrap(alShl(1, idxR)) }; return 0 }()))
+						pr := xaBeX64LfBuildPrep(
+							lane0,
+							nonInvWm,
+							alPut(map[any]any{}, dst, 0),
+							[]any{[]any{alSym("ld")}},
+							1,
+							map[any]any{},
+							nil,
+							(ixm | alWrap(alShl(1, dst))),
+							nil,
+						)
+						fold := nth(0, pr)
+						env := nth(1, pr)
+						nodesRev := nth(2, pr)
+						invRev := nth(3, pr)
+						pwm := nth(4, pr)
+						hasMul := nth(5, pr)
+						frw := func() any { if ((!alTruthy(hasMul)) || (fold == nil)) { return nil }; return xaBeX64LfSeqRw(fold, 0, 0, 0) }()
+						if (frw == nil) {
+							return nil
+						} else {
+							flin := nth(0, frw)
+							fwm := nth(2, frw)
+							kOut := xaBeX64LfSingleBit((pwm & flin), 0)
+							deadPm := (pwm & ((func() any { if (kOut >= 0) { return alWrap(alShl(1, kOut)) }; return 0 }() | func() any { if (idxR >= 0) { return alWrap(alShl(1, idxR)) }; return 0 }()) ^ -1))
+							invConsts := reverse(invRev)
+							invRm := xaBeX64AvxInvRegMask(invConsts, 0)
+							if ((kOut < 0) ||
+								(!(alHas(env, kOut))) ||
+								(!((deadPm & exitLive) == 0)) ||
+								(!((fwm & invRm) == 0))) {
+								return nil
+							} else {
+								return []any{
+									kind,
+									cnt,
+									lim,
+									idxR,
+									step,
+									base,
+									disp,
+									xaAirListToVec(reverse(nodesRev)),
+									invConsts,
+									kOut,
+									alGet(env, kOut),
+									fold,
+									laneWm,
+									nth(1, lrw),
+									invRm,
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Validate arity, register bounds, and imm8/lane bounds for 256-bit AVX2 integer & VEX.128 vmovq MIR opcodes 249..260.
+func xaBeX64ChkAvx2IntOk(op any, ins any) any {
+	return alAnd(
+		xaProperListP(ins),
+		func() any {
+			return alAnd(
+				(xaListLen(ins) == func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 256, 259, 260:
+						return 3
+					case 257:
+						return 5
+					default:
+						return 4
+					}
+				}()),
+				func() any {
+					return alAnd(
+						xaBeX64ChkRegP(nth(1, ins)),
+						func() any {
+							return alAnd(
+								xaBeX64ChkRegP(nth(2, ins)),
+								func() any {
+									return func() any {
+										__xar_case_k := op
+										switch __xar_case_k {
+										case 249, 250, 251, 252:
+											return xaBeX64ChkRegP(nth(3, ins))
+										case 253, 254, 255:
+											return (numberp(nth(3, ins)) && (!(f64p(nth(3, ins)))) && (nth(3, ins) >= 0) && (nth(3, ins) <= 255))
+										case 257:
+											return alAnd(
+												xaBeX64ChkRegP(nth(3, ins)),
+												func() any {
+													return (numberp(nth(4, ins)) && (!(f64p(nth(4, ins)))) && ((nth(4, ins) == 0) || (nth(4, ins) == 1)))
+												},
+											)
+										case 258:
+											return (numberp(nth(3, ins)) && (!(f64p(nth(3, ins)))) && ((nth(3, ins) == 0) || (nth(3, ins) == 1)))
+										default:
+											return true
+										}
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 

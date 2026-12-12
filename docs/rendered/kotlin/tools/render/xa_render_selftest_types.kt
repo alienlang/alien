@@ -103,7 +103,7 @@ fun xarStT9bTsOk(ts: Any?): Any? {
 // Assert the Rust view erases effect parameters from struct and alias generics and lowers every
 // length-indexed vector to a native fixed-size array `[T; N]`.
 fun xarStT9bRsOk(rs: Any?, rsLive: Any?): Any? {
-    return (xarStMChk(
+    return ((xarStMChk(
             rs,
             _has(
                 "pub struct Route<V, W> {",
@@ -116,8 +116,8 @@ fun xarStT9bRsOk(rs: Any?, rsLive: Any?): Any? {
                 "    pub cells: [f64; 4],"
             ),
             _no("<Io>")
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             rsLive,
             "pub type RouterPure = Router;",
             "pub type RouteFs = Route<String, i64>;",
@@ -131,7 +131,7 @@ fun xarStT9bRsOk(rs: Any?, rsLive: Any?): Any? {
             "pub fn t9b_rs_router(r: Router) -> Router {",
             "pub fn t9b_rs_route(r: Route<String, i64>) -> Route<String, i64> {",
             "pub fn t9b_rs_res(r: Res<i64>) -> Res<i64> {"
-        ) != null)
+        )) != null)
 }
 
 // Assert the Go view erases effect arguments from instantiations and documents each slice length in
@@ -217,7 +217,7 @@ fun xarStT9bCppOk(cppOut: Any?): Any? {
 fun xarStT9bCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
     return (xarParseLisp(cmpSrc).first != null &&
         xarParseLisp(cmpAst).first != null &&
-        xarHasAll(
+        (xarHasAll(
             cmpSrc,
             "(struct (Router !e) (id i64))",
             "(struct (Route v w !e) (k v) (val w))",
@@ -230,8 +230,8 @@ fun xarStT9bCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "(type Grid (vec (vec i64 2) 3))",
             "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))",
             "(def t9b-tag-count ((ts (vec str 3))) -> i64"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cmpAst,
             "(struct (router !e) (id i64))",
             "(struct (route v w !e) (k v) (val w))",
@@ -242,7 +242,7 @@ fun xarStT9bCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "(type cells (f64-vec 4))",
             "(type grid (vec (vec i64 2) 3))",
             "(def t9b-tag-count ((ts (vec str 3))) -> i64"
-        ) != null)
+        )) != null)
 }
 
 // Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
@@ -292,19 +292,19 @@ fun xarStT9bExtOk(): Any? {
         val erlOut = xarStT9bExtView(src, forms, "erl")
         val cppOut = xarStT9bExtView(src, forms, "cpp")
         val cmp = xarStT9bExtView(src, forms, "compact")
-        return (xarStMHasNone(py, "Extrouter[E]", "Extrouter[Any]", "Extbox[A, E]") != null &&
-            xarStMHasNone(js, "Extrouter<E>", "Extrouter<unknown>", "Extbox<A, E>") != null &&
-            xarStMHasNone(ts, "Extrouter<E>", "Extrouter<unknown>", "<A, E>") != null &&
-            xarStMHasNone(rs, "Extrouter<E>", "Extrouter<Val>", "<A, E>") != null &&
-            xarStMHasNone(goOut, "Extrouter[E]", "Extrouter[any]", "[A any, E any]") != null &&
-            xarStMHasNone(erlOut, "extrouter(e())", "extrouter(any())") != null &&
-            xarStMHasNone(cppOut, "Extrouter<E>", "Extrouter<AlVal>", "typename A, typename E") != null &&
-            xarHasAll(
+        return ((xarStMHasNone(py, "Extrouter[E]", "Extrouter[Any]", "Extbox[A, E]")) != null &&
+            (xarStMHasNone(js, "Extrouter<E>", "Extrouter<unknown>", "Extbox<A, E>")) != null &&
+            (xarStMHasNone(ts, "Extrouter<E>", "Extrouter<unknown>", "<A, E>")) != null &&
+            (xarStMHasNone(rs, "Extrouter<E>", "Extrouter<Val>", "<A, E>")) != null &&
+            (xarStMHasNone(goOut, "Extrouter[E]", "Extrouter[any]", "[A any, E any]")) != null &&
+            (xarStMHasNone(erlOut, "extrouter(e())", "extrouter(any())")) != null &&
+            (xarStMHasNone(cppOut, "Extrouter<E>", "Extrouter<AlVal>", "typename A, typename E")) != null &&
+            (xarHasAll(
                 pyPoly,
                 "from typing import Annotated",
                 "def t9b_poly_vec[A](v: Annotated[list[A], 4]) -> int:"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 py,
                 "class ExtBox1:\n    r: Extrouter",
                 "type ExtAlias = Extrouter",
@@ -315,8 +315,8 @@ fun xarStT9bExtOk(): Any? {
                 "def t9b_ext_ret(r: Extrouter) -> Extrouter:",
                 "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:",
                 "def t9b_ext_uniq(r: Extrouter[Node]) -> int:"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 js,
                 "/** @typedef {{ tag: \"MkW\", r: Extrouter }} ExtWrap */",
                 "/** @typedef {Extrouter} ExtAlias */",
@@ -326,8 +326,8 @@ fun xarStT9bExtOk(): Any? {
                 "/** @param {Extrouter} r @caps !e @returns {Extrouter} */",
                 "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */",
                 "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 ts,
                 "export interface ExtBox1 {\n  readonly r: Extrouter;\n}",
                 "export type ExtWrap = { tag: \"MkW\"; r: Extrouter };",
@@ -339,8 +339,8 @@ fun xarStT9bExtOk(): Any? {
                 "export function t9bExtRet(r: Extrouter): Extrouter {",
                 "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {",
                 "export function t9bExtUniq(r: Extrouter<Node>): bigint {"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 rs,
                 "pub struct ExtBox1 {\n    pub r: Extrouter,\n}",
                 "pub fn make_extbox1(r: Extrouter) -> ExtBox1 {",
@@ -353,8 +353,8 @@ fun xarStT9bExtOk(): Any? {
                 "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {",
                 "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {",
                 "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 goOut,
                 "type ExtBox1 struct {\n\tR Extrouter\n}",
                 "func makeExtbox1(r Extrouter) ExtBox1 {",
@@ -366,8 +366,8 @@ fun xarStT9bExtOk(): Any? {
                 "func t9bExtRet(r Extrouter) Extrouter {",
                 "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {",
                 "func t9bExtUniq(r Extrouter[Node]) int64 {"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 erlOut,
                 "make_extbox1(R) -> #extbox1{r = R}.",
                 "%% -type extwrap() :: {mkw, extrouter()}.",
@@ -379,8 +379,8 @@ fun xarStT9bExtOk(): Any? {
                 "% -spec t9b_ext_ret(extrouter()) -> extrouter().",
                 "% -spec t9b_ext_val(extbox(A)) -> extbox(A).",
                 "% -spec t9b_ext_uniq(extrouter(node())) -> integer()."
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 cppOut,
                 "struct ExtBox1 {\n  Extrouter r;\n};",
                 "[[nodiscard]] inline ExtBox1 make_extbox1(Extrouter r) {",
@@ -392,8 +392,8 @@ fun xarStT9bExtOk(): Any? {
                 "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {",
                 "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {",
                 "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {"
-            ) != null &&
-            xarHasAll(
+            )) != null &&
+            (xarHasAll(
                 cmp,
                 "(struct (ExtBox1 !e) (r (ExtRouter !e)))",
                 "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))",
@@ -405,7 +405,7 @@ fun xarStT9bExtOk(): Any? {
                 "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)",
                 "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)",
                 "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"
-            ) != null)
+            )) != null)
     }
 }
 
@@ -710,7 +710,7 @@ fun xarStT9cCppOk(cpp: Any?): Any? {
 // Assert both compact paths round-trip the trait, impl and constrained generic headers unchanged,
 // the source-backed path keeping the declaration casing and the AST path the parsed lowercase names.
 fun xarStT9cCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
-    return (xarHasAll(
+    return ((xarHasAll(
             cmpSrc,
             "(trait (Ord a)",
             "  (cmp ((x a) (y a)) -> i64)",
@@ -719,8 +719,8 @@ fun xarStT9cCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "(def (max-of (a Ord)) ((x a) (y a)) -> a",
             "(def (rank (a Eq Ord)) ((x a) (y a)) -> i64",
             "(def (tagged (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> i64 !e"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cmpAst,
             "(trait (ord a) (cmp ((x a) (y a)) -> i64)",
             "(impl (ord i64)",
@@ -728,7 +728,7 @@ fun xarStT9cCmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "(def (max-of (a ord)) ((x a) (y a)) -> a",
             "(def (rank (a eq ord)) ((x a) (y a)) -> i64",
             "(def (tagged (a ord) (b show) !e)"
-        ) != null)
+        )) != null)
 }
 
 // Alien source for the Wave-T9C edge battery: a method-free trait, an empty impl, a trait method
@@ -742,15 +742,15 @@ fun xarStT9cEdgeSrc(): Any? {
 // function that owns a trait method's name as the only holder of that name, and still reaches a
 // single-impl method from a bare call.
 fun xarStT9cEdgeOk(py: Any?, rs: Any?, goOut: Any?, cpp: Any?): Any? {
-    return (xarHasAll(
+    return ((xarHasAll(
             cpp,
             "concept Empty = true;",
             "[[nodiscard]] int64_t ord_cmp(int64_t x, int64_t y);",
             "{ ord_cmp(cmp_x, cmp_y) } -> std::convertible_to<int64_t>;",
             "[[nodiscard]] int64_t cmp(int64_t a, int64_t b) {",
             "[[nodiscard]] int64_t tick(int64_t x) {"
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             rs,
             _has(
                 "pub trait Empty {",
@@ -760,8 +760,8 @@ fun xarStT9cEdgeOk(py: Any?, rs: Any?, goOut: Any?, cpp: Any?): Any? {
                 "    A::tick(x)"
             ),
             _no("pub fn cmp(x: i64, y: i64)")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             py,
             _has(
                 "class Empty[A](Protocol):",
@@ -771,8 +771,8 @@ fun xarStT9cEdgeOk(py: Any?, rs: Any?, goOut: Any?, cpp: Any?): Any? {
                 "tick = late_i64_tick"
             ),
             _no("cmp = ord_i64_cmp")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             goOut,
             _has(
                 "type Empty[A any] interface {",
@@ -780,7 +780,7 @@ fun xarStT9cEdgeOk(py: Any?, rs: Any?, goOut: Any?, cpp: Any?): Any? {
                 "func tick(x any) int64 {"
             ),
             _no("func cmp(x int64, y int64) int64 {")
-        ) != null)
+        )) != null)
 }
 
 // Render and live-validate the Wave-T9C edge battery, the shapes a trait with no methods, a name
@@ -1017,11 +1017,11 @@ fun xarStW10AbCheck(td: Any?): Any? {
                             "size(x_2)",
                             "C::cmp(z.clone(), z.clone())"
                         )
-                        val b1Txt = (xarStMChk(rsb1, _has("pub fn ghost_i64_boo"), _no("impl Ghost", "as Ghost")) != null &&
-                            !(xarStrContainsP(gob1, "var _ Ghost") != null) &&
-                            !(xarStrContainsP(tsb1, ": Ghost<") != null) &&
-                            !(xarStrContainsP(pyb1, "from typing import Protocol") != null))
-                        val b2Txt = (xarStMChk(
+                        val b1Txt = ((xarStMChk(rsb1, _has("pub fn ghost_i64_boo"), _no("impl Ghost", "as Ghost"))) != null &&
+                            !((xarStrContainsP(gob1, "var _ Ghost")) != null) &&
+                            !((xarStrContainsP(tsb1, ": Ghost<")) != null) &&
+                            !((xarStrContainsP(pyb1, "from typing import Protocol")) != null))
+                        val b2Txt = ((xarStMChk(
                                 rsb2,
                                 _has(
                                     "fn fold1(x: Self, f: impl Fn(Self, i64) -> i64) -> i64 where Self: Sized;",
@@ -1030,8 +1030,8 @@ fun xarStW10AbCheck(td: Any?): Any? {
                                     "A::fold2(x.clone(), &g)"
                                 ),
                                 _no("f.clone()")
-                            ) != null &&
-                            xarStrContainsP(cppb2, "std::type_identity_t<std::function<int64_t(A, int64_t)>>") != null)
+                            )) != null &&
+                            (xarStrContainsP(cppb2, "std::type_identity_t<std::function<int64_t(A, int64_t)>>")) != null)
                         val ok = (oka != null &&
                             okb1 != null &&
                             okb2 != null &&
@@ -1122,7 +1122,7 @@ fun xarStW10CCheck(td: Any?): Any? {
                             td + "/x"
                         )
                         val pyRun = xarStRunPy(td, "w10-c2 python", c2Py, "print(main())\n", "1120")
-                        val c1Txt = (xarStMChk(
+                        val c1Txt = ((xarStMChk(
                                 c1Go,
                                 _has(
                                     "func choose(x any, y any) any {",
@@ -1130,30 +1130,30 @@ fun xarStW10CCheck(td: Any?): Any? {
                                     "return pickStrTag(k.(int64), n.(string))"
                                 ),
                                 _no("s1.(string)")
-                            ) != null &&
-                            xarStrContainsP(c1Cpp, "pick_str_zero()") != null)
-                        val c2Txt = (xarHasAll(
+                            )) != null &&
+                            (xarStrContainsP(c1Cpp, "pick_str_zero()")) != null)
+                        val c2Txt = ((xarHasAll(
                                 c2Ts,
                                 "x instanceof Float64Array && x.length === 4",
                                 "x instanceof Float64Array && x.length === 8",
                                 "Array.isArray(x) && x.length === 4"
-                            ) != null &&
-                            xarHasAll(
+                            )) != null &&
+                            (xarHasAll(
                                 c2Go,
                                 "len(x.([]float64 /* len=4 */)) == 4",
                                 "len(x.([]float64 /* len=8 */)) == 8",
                                 "func pairUp(x any, v any) any {"
-                            ) != null &&
-                            xarHasAll(
+                            )) != null &&
+                            (xarHasAll(
                                 c2Erl,
                                 "element(1, X) =:= al_vec",
                                 "length(element(2, X)) =:= 4",
                                 "length(element(2, X)) =:= 8",
                                 "is_float(hd(element(2, X)))"
-                            ) != null &&
-                            xarStrContainsP(c2Cpp, "score_f64_vec_8_score") != null)
-                        val c3Txt = (xarStrContainsP(c3Erl, "m__cmp(X, Y).") != null &&
-                            xarStrContainsP(c3Go, "return m__ordI64Cmp(x, y)") != null)
+                            )) != null &&
+                            (xarStrContainsP(c2Cpp, "score_f64_vec_8_score")) != null)
+                        val c3Txt = ((xarStrContainsP(c3Erl, "m__cmp(X, Y).")) != null &&
+                            (xarStrContainsP(c3Go, "return m__ordI64Cmp(x, y)")) != null)
                         val ok = (okc1 != null &&
                             okc2 != null &&
                             okg1 != null &&
@@ -1855,7 +1855,7 @@ fun xarStT11ErlOk(erl: Any?): Any? {
 // Assert the C++20 typed view: the checked `AlInt` preamble, supertrait-conjoined concepts, and
 // parameterized impl overloads declared unconstrained above the concept that must see them.
 fun xarStT11CppOk(cpp: Any?): Any? {
-    return (xarStMChk(
+    return ((xarStMChk(
             cpp,
             _has(
                 "using AlInt = int64_t;",
@@ -1871,13 +1871,13 @@ fun xarStT11CppOk(cpp: Any?): Any? {
                 "[[nodiscard]] int64_t unit();"
             ),
             _no(":super")
-        ) != null &&
+        )) != null &&
         stringFind(cpp, "[[nodiscard]] bool eqv(std::vector<A> x, std::vector<A> y);", 0L) < stringFind(cpp, "concept Eq = ", 0L))
 }
 
 // Assert both compact paths keep `:super`, `defun` defaults and parameterized impl headers verbatim.
 fun xarStT11CmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
-    return (xarHasAll(
+    return ((xarHasAll(
             cmpSrc,
             "(trait (Ord a) :super (Eq a)",
             "(trait (Pretty a) :super ((Eq a) (Show a))",
@@ -1886,14 +1886,14 @@ fun xarStT11CmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "(impl ((a Eq)) (Eq (list a))",
             "(impl ((a Eq) (b Eq)) (Eq (pair a b))",
             "(def keep ((k number)) -> number k)"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cmpAst,
             "(trait (ord a) :super (eq a)",
             "(trait (pretty a) :super ((eq a) (show a))",
             "(impl ((a eq)) (eq (list a))",
             "(def bump ((n int)) -> int"
-        ) != null)
+        )) != null)
 }
 
 // Render one source to a target, returning only the output text.
@@ -2076,7 +2076,7 @@ fun xarStT11ColCheck(td: Any?): Any? {
         val (ok, _e) = xarStMVal(td, "t11v2_col.rs", rs, "rust")
         ok
     }
-    val txt = (xarHasAll(
+    val txt = ((xarHasAll(
             rs,
             "pub type AlienInt2 = i128;",
             "pub enum AlienNum2 {",
@@ -2084,36 +2084,36 @@ fun xarStT11ColCheck(td: Any?): Any? {
             "        (\"AlienSelfTy fn foo<T>(x)\").to_string()",
             "        (\"fn bar<U>(y)\").to_string()",
             "impl Fmt for AlienInt2 {"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             go,
             "type AlInt2 = int64",
             "type OrdDefaults2[A any] struct{}",
             "func bump(n AlInt2) AlInt2 {"
-        ) != null &&
-        xarHasAll(cpp, "using AlInt2 = int64_t;", "struct AlInt {") != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(cpp, "using AlInt2 = int64_t;", "struct AlInt {")) != null &&
+        (xarHasAll(
             ts,
             "export const OrdDefaults2 = { le: ordDefaultLe2 } as const;",
             "const Ord_i642: Ord<bigint> = {"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             py,
             "class Ord_i642:",
             "def ord_default_le2[A: Ord](x: A, y: A) -> bool:",
             "def ord_default_le(x: int, y: int) -> bool:"
-        ) != null &&
-        xarHasAll(erl, "ord_default_le2(X, Y) ->", "ord_default_le(X, Y) ->") != null)
+        )) != null &&
+        (xarHasAll(erl, "ord_default_le2(X, Y) ->", "ord_default_le(X, Y) ->")) != null)
     val m1src = ";; *big.Int AlienInt AlienNum AlInt\n" + "(def s () -> str \"*big.Int AlienInt AlienNum AlInt al_int_add( alIntAdd( al_num_add(\")\n"
-    val m1 = (xarStMHasNone(
+    val m1 = ((xarStMHasNone(
             xarStT11R(m1src, "rust"),
             "pub type AlienInt",
             "pub enum AlienNum",
             "pub fn al_int_add"
-        ) != null &&
-        xarStMHasNone(xarStT11R(m1src, "cpp"), "using AlInt", "inline AlInt al_int_add") != null &&
-        xarStMHasNone(xarStT11R(m1src, "go"), "type AlInt", "math/big", "func alIntAdd") != null &&
-        xarStMHasNone(xarStT11R(m1src, "py"), "def al_num_add") != null)
+        )) != null &&
+        (xarStMHasNone(xarStT11R(m1src, "cpp"), "using AlInt", "inline AlInt al_int_add")) != null &&
+        (xarStMHasNone(xarStT11R(m1src, "go"), "type AlInt", "math/big", "func alIntAdd")) != null &&
+        (xarStMHasNone(xarStT11R(m1src, "py"), "def al_num_add")) != null)
     val ann = xarStMChk(
         pyAnn,
         _has(
@@ -2184,7 +2184,7 @@ fun xarStT11FixScopeSrc(): Any? {
 // Assert every code target binds each module's impl to that module's own default and leaves `ma`'s
 // same-labelled `Point` impl without `mb`'s extra `trip` method.
 private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any?, erl: Any?, cpp: Any?): Boolean {
-    return (xarStMChk(
+    return ((xarStMChk(
             py,
             _has(
                 "def ma__ord_default_le[A: Ma__Ord](x: A, y: A) -> int:\n    return 111",
@@ -2193,8 +2193,8 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "def mb__ord_i64_le(x: int, y: int) -> int:\n    return mb__ord_default_le(x, y)"
             ),
             _no("ma__shape_default_trip", "ma__shape_point_trip", "ma__ord_default_le2")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             js,
             _has(
                 "function ma__ordDefaultLe(x, y) {\n  return 111n;",
@@ -2203,8 +2203,8 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "const Mb__ShapeDefaults = Object.freeze({ dbl: mb__shapeDefaultDbl, trip: mb__shapeDefaultTrip });"
             ),
             _no("ma__shapeDefaultTrip", "ma__shapePointTrip")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             ts,
             _has(
                 "export namespace ma {",
@@ -2215,8 +2215,8 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "  export const ShapeDefaults = { dbl: shapeDefaultDbl, trip: shapeDefaultTrip } as const;"
             ),
             _no("ma.ordDefaultLe", "mb.ordDefaultLe")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             go,
             _has(
                 "func ma__ordDefaultLe[A any](x A, y A) int64 {\n\treturn 111",
@@ -2227,8 +2227,8 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "\tMb__ShapeDefaults[Mb__Point]"
             ),
             _no("func (Ma__ShapeDefaults[A]) trip(", "ma__shapeDefaultTrip")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             rs,
             _has(
                 "pub mod ma {",
@@ -2239,8 +2239,8 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "            (3 * Self::area(x.clone()))"
             ),
             _no("ma::ord_default_le")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             erl,
             _has(
                 "ma__ord_default_le(X, Y) ->\n    111.",
@@ -2249,8 +2249,8 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "mb__ord_i64_le(X, Y) ->\n    mb__ord_default_le(X, Y)."
             ),
             _no("ma__shape_default_trip", "ma__shape_point_trip")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             cpp,
             _has(
                 "namespace ma {",
@@ -2260,7 +2260,7 @@ private fun xarStT11FixScopeText(py: Any?, js: Any?, ts: Any?, go: Any?, rs: Any
                 "[[nodiscard]] int64_t shape_default_trip(A x);"
             ),
             _no("}  // namespace ma\n\nnamespace mb {\n\n[[nodiscard]] int64_t trip(Point x);\n[[nodiscard]] int64_t quad(")
-        ) != null)
+        )) != null)
 }
 
 // Self-test case 47 (check 50): Wave-T11 adversarial review finding Tools-C1. Two modules declaring
@@ -2362,15 +2362,15 @@ fun xarStT11FixOrDefaults(td: Any?): Any? {
     )
     val okGo = xarStGoBuild(td, "t11fixor", go)
     val okRs = xarStRunRust(td, "t11fix_or", rs, "fn main() { println!(\"{}\", drive()); }\n", "11")
-    val txt = (xarStMChk(
+    val txt = ((xarStMChk(
             go,
             _has(
                 "func ordDefaultLe[A any](x A, y A) bool {\n\treturn (alTruthy(eqv(x, y)) || (cmp(x, y) < 0))",
                 "func eqListAEqv[A any](x []A, y []A) bool {\n\treturn (alTruthy(same(7, 7)) || alTruthy(same(1, 2)))"
             ),
             _no("alOr(", "alAnd(")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             rs,
             _has(
                 "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } }",
@@ -2379,8 +2379,8 @@ fun xarStT11FixOrDefaults(td: Any?): Any? {
                 "        al_or(same(7, 7), || same(1, 2))"
             ),
             _no("pub fn al_or")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             py,
             _has(
                 "def al_or(a, b): return a if al_truthy(a) else b()",
@@ -2388,29 +2388,29 @@ fun xarStT11FixOrDefaults(td: Any?): Any? {
                 "    return al_or(same(7, 7), lambda: same(1, 2))"
             ),
             _no(":alien")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             js,
             _has(
                 "const al_or = (a, b) => (al_truthy(a) ? a : b());",
                 "  return al_or(same(7n, 7n), () => same(1n, 2n));"
             ),
             _no(":alien")
-        ) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(
             ts,
             _has(
                 "const al_or = (a: any, b: any) => (al_truthy(a) ? a : b());",
                 "  return al_or(same(7n, 7n), () => same(1n, 2n));"
             ),
             _no(":alien")
-        ) != null &&
-        xarStMChk(erl, _has("ord_default_le(X, Y) ->\n    case eqv(X, Y) of"), _no(":alien")) != null &&
-        xarStMChk(
+        )) != null &&
+        (xarStMChk(erl, _has("ord_default_le(X, Y) ->\n    case eqv(X, Y) of"), _no(":alien"))) != null &&
+        (xarStMChk(
             cpp,
             _has("[[nodiscard]] bool ord_default_le(A x, A y) {\n  return (al_truthy(eqv(x, y)) || (cmp(x, y) < int64_t{0}));"),
             _no(":alien")
-        ) != null)
+        )) != null)
     val ok = (okPy != null &&
         okJs != null &&
         okTs != null &&
@@ -2597,7 +2597,7 @@ fun xarStT12CppOk(cpp: Any?): Any? {
 // Assert that both compact paths keep every Wave-T12 spelling verbatim: quoted singletons, the
 // symbolic vector length and the refinement binder with its predicates.
 fun xarStT12CmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
-    return (xarHasAll(
+    return ((xarHasAll(
             cmpSrc,
             "(type Port (i64 p (and (>= p 1) (<= p 65535))))",
             "(type PrivPort (Port p (<= p 1023)))",
@@ -2606,14 +2606,14 @@ fun xarStT12CmpOk(cmpSrc: Any?, cmpAst: Any?): Any? {
             "(type Status 'ok)",
             "(struct Interval (lo i64) (hi (i64 h (>= h 0))))",
             "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64"
-        ) != null &&
-        xarHasAll(
+        )) != null &&
+        (xarHasAll(
             cmpAst,
             "(type port (i64 p (and (>= p 1) (<= p 65535))))",
             "(type method (or 'get 'post 'put 'delete))",
             "(type status 'ok)",
             "(def (dot n) ((a (f64-vec n)) (b (f64-vec n))) -> f64"
-        ) != null)
+        )) != null)
 }
 
 // Run the Wave-T12 fixture on Python, JavaScript, TypeScript, Erlang, C++20 and Rust: every view

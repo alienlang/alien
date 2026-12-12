@@ -473,7 +473,7 @@ object AcrTlsCrypto {
             val y = X509c.bytesToUint(sub(wire, 33L, 65L))
             if (x >= pp ||
                 y >= pp ||
-                !((y * y) % pp) == (((((x * x) * x) - (3L * x)) + java.math.BigInteger("41058363725152142129326129780047268409114441015993725554835256314039467401291")) % pp)) {
+                !(((y * y) % pp) == (((((x * x) * x) - (3L * x)) + java.math.BigInteger("41058363725152142129326129780047268409114441015993725554835256314039467401291")) % pp))) {
                 return null
             } else {
                 return P256Point(x.toString(), y.toString(), "1")

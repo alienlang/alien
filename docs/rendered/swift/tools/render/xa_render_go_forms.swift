@@ -48,8 +48,8 @@ func xarGoLetPrepLoop(_ bnds: Any?, _ outerEnv: Any?, _ env: Any?, _ stbl: Any?,
         let tyS = (hasTy != nil ? xarGoRenderType(ty, xarEnvKw(env), outerEnv, stbl) : nil)
         let ity = ({
             if tyS == nil {
-                return (xarT18GoLetType(sym, rhs, outerEnv, stbl) != nil ||
-                    xarT15GoLetInferredTy(rhs, outerEnv, stbl) != nil)
+                return ((xarT18GoLetType(sym, rhs, outerEnv, stbl)) != nil ||
+                    (xarT15GoLetInferredTy(rhs, outerEnv, stbl)) != nil)
             } else {
                 return tyS
             }
@@ -140,7 +140,7 @@ func xarGoEmitMvlet(_ vars: Any?, _ prod: Any?, _ body: Any?, _ lvl: Any?, _ env
 func xarGoRenderIfChain(_ tst: Any?, _ thn: Any?, _ els: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?, _ isFirst: Any?, _ multiRet: Any?, _ acc: Any?) -> Any? {
     let pad = xarGoIndent(lvl)
     let cstr = xarIndentCont(xarGoRenderCond(tst, env, stbl), pad)
-    let hdr = pad + (isFirst != nil ? "if " : "} else if ") + cstr + " {\n"
+    let hdr = pad + ((isFirst != nil ? "if " : "} else if ")) + cstr + " {\n"
     let thnS = xarGoRenderStmts([thn], mode, lvl + 1, env, stbl, multiRet, nil)
     let acc1 = (thnS, (hdr, acc))
     if (pairp(els) && symbolp(els.0) && els.0 == "if" && xarProperListLen(els.1) >= 2) {
@@ -196,12 +196,12 @@ func xarGoRenderCondChain(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any
             } else if noBody != nil {
                 let (cv, env2) = xarGoEnvAlloc("__xar_cond", env)
                 let tstr = xarIndentCont(xarGoRenderExpr(tst, env, stbl), pad)
-                let hdr = pad + (isFirst != nil ? "if " : "} else if ") + cv + " := " + tstr + "; alTruthy(" + cv + ") {\n"
+                let hdr = pad + ((isFirst != nil ? "if " : "} else if ")) + cv + " := " + tstr + "; alTruthy(" + cv + ") {\n"
                 let bstr = xarGoEmitRetStr(cv, mode, lvl + 1, multiRet)
                 return xarGoRenderCondChain(rem, mode, lvl, env2, stbl, nil, multiRet, (bstr, (hdr, acc)))
             } else {
                 let cstr = xarIndentCont(xarGoRenderCond(tst, env, stbl), pad)
-                let hdr = pad + (isFirst != nil ? "if " : "} else if ") + cstr + " {\n"
+                let hdr = pad + ((isFirst != nil ? "if " : "} else if ")) + cstr + " {\n"
                 let bstr = xarGoRenderStmts(body, mode, lvl + 1, env, stbl, multiRet, nil)
                 return xarGoRenderCondChain(rem, mode, lvl, env, stbl, nil, multiRet, (bstr, (hdr, acc)))
             }
@@ -271,16 +271,16 @@ func xarGoRenderMatchStmt(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: A
     let pad = xarGoIndent(lvl)
     let sstr = xarIndentCont(xarGoRenderExpr(scrut, env, stbl), pad)
     let isAdt = xarMatchAdtInP(clauses, env, stbl)
-    let isAdtLit = ((pairp(scrut) && symbolp(scrut.0) && xarAdtCtorHeadP(String(scrut.0), env, stbl) != nil) ||
+    let isAdtLit = ((pairp(scrut) && symbolp(scrut.0) && (xarAdtCtorHeadP(String(scrut.0), env, stbl)) != nil) ||
         (symbolp(scrut) &&
             xarEnvRmap(env)[String(scrut)] == nil &&
-            xarAdtZeroFieldInP(scrut, env, stbl) != nil))
+            (xarAdtZeroFieldInP(scrut, env, stbl)) != nil))
     let (mv, env2) = xarGoEnvAlloc("__xar_m", env)
     let slt = ((symbolp(scrut) && stbl != nil) ? stbl["__go_ltype_" + sstr] : nil)
     let stbl2 = (stringp(slt) ? stbl.merging(["__go_ltype_" + mv: slt]) { _, new in new } : stbl)
     let mstr = xarGoRenderMatchClauses(mv, clauses, mode, lvl, env2, stbl2, true, isAdt, multiRet, nil)
     let bindS = ({
-        if !(xarStrContainsP(mstr, mv) != nil) {
+        if !((xarStrContainsP(mstr, mv)) != nil) {
             return pad + "_ = " + sstr + "\n"
         } else if isAdtLit != nil {
             return pad + "var " + mv + " any = " + sstr + "\n"
@@ -298,7 +298,7 @@ func xarGoRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env:
     let isAdt = xarMatchAdtInP(pcls, env, stbl)
     if !(hasAfter != nil) {
         let (mv, env2) = xarGoEnvAlloc("__xar_msg", env)
-        return pad + mv + " := alRecv() // recv-match\n" + (pcls == nil ? xarGoEmitPass(mode, lvl, multiRet) : xarGoRenderMatchClauses(mv, pcls, mode, lvl, env2, stbl, true, isAdt, multiRet, nil))
+        return pad + mv + " := alRecv() // recv-match\n" + ((pcls == nil ? xarGoEmitPass(mode, lvl, multiRet) : xarGoRenderMatchClauses(mv, pcls, mode, lvl, env2, stbl, true, isAdt, multiRet, nil)))
     } else {
         let (msgv, env1) = xarGoEnvAlloc("__xar_msg", env)
         let (mv, env2) = xarGoEnvAlloc("__xar_m", env1)
@@ -306,7 +306,7 @@ func xarGoRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env:
         let pad1 = xarGoIndent(lvl + 1)
         let astr = xarGoRenderStmts(abody, mode, lvl + 1, env1, stbl, multiRet, nil)
         let mstr = (pcls == nil ? xarGoEmitPass(mode, lvl + 1, multiRet) : xarGoRenderMatchClauses(mv, pcls, mode, lvl + 1, env2, stbl, true, isAdt, multiRet, nil))
-        return pad + msgv + " := alRecvTimeout(" + tstr + ") // recv-match\n" + pad + "if " + msgv + " == nil {\n" + astr + pad + "} else {\n" + (pcls == nil ? "" : pad1 + mv + " := alAt(" + msgv + ", 1)\n") + mstr + pad + "}\n"
+        return pad + msgv + " := alRecvTimeout(" + tstr + ") // recv-match\n" + pad + "if " + msgv + " == nil {\n" + astr + pad + "} else {\n" + ((pcls == nil ? "" : pad1 + mv + " := alAt(" + msgv + ", 1)\n")) + mstr + pad + "}\n"
     }
 }
 
@@ -320,7 +320,7 @@ func xarGoRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ s
         let rem = stmts.1
         if pairp(rem) {
             let s1 = ({
-                if xarStmtNeedsBlockP(cur, true) != nil {
+                if (xarStmtNeedsBlockP(cur, true)) != nil {
                     let pad = xarGoIndent(lvl)
                     return pad + "{\n" + xarGoRenderStmts([cur], "void", lvl + 1, env, stbl, nil, nil) + pad + "}\n"
                 } else {
@@ -341,7 +341,7 @@ func xarGoRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ s
                 let pad = xarGoIndent(lvl)
                 let cbody = (args == nil ? [nil] : args)
                 return bytesConcat(reverse((pad + "// with-arena\n" + xarGoRenderStmts(cbody, mode, lvl, env, stbl, multiRet, nil), acc)))
-            } else if (xarStrEq2(hn, "let", "par-let") != nil && pairp(args)) {
+            } else if ((xarStrEq2(hn, "let", "par-let")) != nil && pairp(args)) {
                 let bnds = args.0
                 let body = (args.1 == nil ? [nil] : args.1)
                 let isPar = hn == "par-let"
@@ -363,7 +363,7 @@ func xarGoRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ s
                     let (env2, stbl2, bstr) = xarGoLetstarEmitLoop(bnds, lvl, env, stbl, nil)
                     return xarGoRenderStmts(body, mode, lvl, env2, stbl2, multiRet, (bstr, acc))
                 }
-            } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1)) {
+            } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1)) {
                 let vars = args.0
                 let prod = cadr(args)
                 let body = (cddr(args) == nil ? [nil] : cddr(args))
@@ -561,7 +561,7 @@ func xarGoRenderDefunEnv(_ form: Any?, _ kindTag: Any?, _ env0: Any?, _ stbl: An
     let kw = xarEnvKw(env0)
     let cm = xarEnvCurmod(env0)
     let baseFn = xarGoSanitizeIdent(fnRaw, kw)
-    let fnName = ((cm != nil && !(xarGoSoleModP(cm, stbl) != nil)) ? xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + baseFn, kw) : baseFn)
+    let fnName = ((cm != nil && !((xarGoSoleModP(cm, stbl)) != nil)) ? xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + baseFn, kw) : baseFn)
     let modCtx = xarEnvToModCtx(env0)
     let (tvars0, tpset0) = xarDisambigTparams(tparams, kw, true)
     let tpset = xarT12TpsetWithLens(tpset0, lenvs)
@@ -667,7 +667,7 @@ func xarGoTraitNameIn(_ traw: String, _ env: Any?, _ stbl: Any?, _ kw: Any?) -> 
     let tmod = xarKeyMod(tkey)
     let tbase = xarKeyBase(tkey)
     let pbase = xarGoPascalIdent(stbl["__trait_pascal_" + tkey, default: tbase], kw)
-    if (tmod != nil && !(xarGoSoleModP(tmod, stbl) != nil)) {
+    if (tmod != nil && !((xarGoSoleModP(tmod, stbl)) != nil)) {
         return xarGoFixHead(xarGoModPascalPfx(tmod, kw) + "__" + pbase, kw)
     } else {
         return pbase
@@ -691,7 +691,7 @@ func xarGoSigParams(_ params: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?, _ tps
             stbl,
             kw,
             tpset,
-            (xarGoSanitizeIdent(String(psym), kw) + " " + (hasTy != nil ? xarGoRenderTypeTp(ty, kw, env, stbl, tpset) : "any"), acc)
+            (xarGoSanitizeIdent(String(psym), kw) + " " + ((hasTy != nil ? xarGoRenderTypeTp(ty, kw, env, stbl, tpset) : "any")), acc)
         )
     }
 }
@@ -718,7 +718,7 @@ func xarGoTraitMethods(_ ms: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?, _ tpse
             stbl,
             kw,
             tpset,
-            ("\t" + xarGoSanitizeIdent(mraw, kw) + "(" + xarGoSigParams(params, env, stbl, kw, tpset, nil) + ") " + (hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any") + "\n", acc)
+            ("\t" + xarGoSanitizeIdent(mraw, kw) + "(" + xarGoSigParams(params, env, stbl, kw, tpset, nil) + ") " + ((hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any")) + "\n", acc)
         )
     }
 }
@@ -741,10 +741,10 @@ func xarGoRenderTraitEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let sups = xarMapList(
             xarTraitSuperRaws(f),
             { (r) in
-                return "\t" + xarGoTraitNameIn(r, env, stbl, kw) + (tv == "" ? "" : "[" + tv + "]") + "\n"
+                return "\t" + xarGoTraitNameIn(r, env, stbl, kw) + ((tv == "" ? "" : "[" + tv + "]")) + "\n"
             }
         )
-        return "// " + xarSanitizeComment(xarTraitNote(tname), nil) + "\n" + xarT18bTraitEffComment(f, "// ") + "type " + tname + (tv == "" ? "" : "[" + tv + " any]") + " interface {\n" + bytesConcat(sups) + body + "}\n\n" + xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset)
+        return "// " + xarSanitizeComment(xarTraitNote(tname), nil) + "\n" + xarT18bTraitEffComment(f, "// ") + "type " + tname + ((tv == "" ? "" : "[" + tv + " any]")) + " interface {\n" + bytesConcat(sups) + body + "}\n\n" + xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset)
     }
 }
 
@@ -762,7 +762,7 @@ func xarGoDefaultsName(_ tname: String, _ stbl: Any?) -> String {
 /// Emit a trait's Go default-method helper: an empty generic struct whose methods forward to the
 /// shared default functions, which every impl struct embeds so an omitted method is promoted from it.
 func xarGoTraitDefaults(_ f: Any?, _ tname: String, _ tv: String, _ env: Any?, _ stbl: Any?, _ kw: Any?, _ tpset: Any?) -> String {
-    let ds = xarFilter(xarTraitDefaults(f), { (d) in !(xarDefaultMonoP(f, d) != nil) })
+    let ds = xarFilter(xarTraitDefaults(f), { (d) in !((xarDefaultMonoP(f, d)) != nil) })
     if ds == nil {
         return ""
     } else {
@@ -770,12 +770,12 @@ func xarGoTraitDefaults(_ f: Any?, _ tname: String, _ tv: String, _ env: Any?, _
         let dn = xarGoDefaultsName(tname, stbl)
         let recv = (tv == "" ? dn : dn + "[" + tv + "]")
         let tlow = stringDowncase(traw)
-        return "// " + dn + " supplies " + tname + "'s default methods: an impl struct embeds it and inherits each method it omits.\n" + "type " + dn + (tv == "" ? "" : "[" + tv + " any]") + " struct{}\n\n" + bytesConcat(
+        return "// " + dn + " supplies " + tname + "'s default methods: an impl struct embeds it and inherits each method it omits.\n" + "type " + dn + ((tv == "" ? "" : "[" + tv + " any]")) + " struct{}\n\n" + bytesConcat(
             xarMapList(
                 ds,
                 { (d) in
                     let (params, hasRet, ret, _body) = xarDefaultParts(d)
-                    return "func (" + recv + ") " + xarGoSanitizeIdent(String(cadr(d)), kw) + "(" + xarGoSigParams(params, env, stbl, kw, tpset, nil) + ") " + (hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any") + " {\n" + "\treturn " + xarGoDefaultRef(f, stringDowncase(String(cadr(d))), env, stbl, kw) + "(" + xarGoSigArgs(params, kw, nil) + ")\n}\n\n"
+                    return "func (" + recv + ") " + xarGoSanitizeIdent(String(cadr(d)), kw) + "(" + xarGoSigParams(params, env, stbl, kw, tpset, nil) + ") " + ((hasRet != nil ? xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) : "any")) + " {\n" + "\treturn " + xarGoDefaultRef(f, stringDowncase(String(cadr(d))), env, stbl, kw) + "(" + xarGoSigArgs(params, kw, nil) + ")\n}\n\n"
                 }
             )
         )
@@ -786,7 +786,7 @@ func xarGoTraitDefaults(_ f: Any?, _ tname: String, _ tv: String, _ env: Any?, _
 /// inline-module prefix when `mod` is non-nil and not the sole package module.
 func xarGoModFnNameFor(_ raw: String, _ mod: Any?, _ stbl: Any?, _ kw: Any?) -> String {
     let base = xarGoSanitizeIdent(raw, kw)
-    if (mod != nil && !(xarGoSoleModP(mod, stbl) != nil)) {
+    if (mod != nil && !((xarGoSoleModP(mod, stbl)) != nil)) {
         return xarGoFixHead(xarGoModFlatPfx(mod, kw) + "__" + base, kw)
     } else {
         return base
@@ -807,7 +807,7 @@ func xarGoImplMethods(_ ds: Any?, _ recv: String, _ base: String, _ env: Any?, _
         let d = ds.0
         let mlow = stringDowncase(xarImplMemberName(d))
         let lb = stringFind(recv, "[", 0)
-        let fn = xarGoModFnName(base + "-" + mlow, env, stbl, kw) + (lb < 0 ? "" : sub(recv, lb, Int64(recv.count)))
+        let fn = xarGoModFnName(base + "-" + mlow, env, stbl, kw) + ((lb < 0 ? "" : sub(recv, lb, Int64(recv.count))))
         let (params, hasRet, ret) = xarDefSigParts(d)
         return xarGoImplMethods(
             ds.1,
@@ -816,7 +816,7 @@ func xarGoImplMethods(_ ds: Any?, _ recv: String, _ base: String, _ env: Any?, _
             env,
             stbl,
             kw,
-            ("func (" + recv + ") " + xarGoSanitizeIdent(mlow, kw) + "(" + xarGoSigParams(params, env, stbl, kw, nil, nil) + ") " + (hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any") + " {\n" + "\treturn " + fn + "(" + xarGoSigArgs(params, kw, nil) + ")\n}\n\n", acc)
+            ("func (" + recv + ") " + xarGoSanitizeIdent(mlow, kw) + "(" + xarGoSigParams(params, env, stbl, kw, nil, nil) + ") " + ((hasRet != nil ? xarGoRenderRetType(ret, kw, env, stbl) : "any")) + " {\n" + "\treturn " + fn + "(" + xarGoSigArgs(params, kw, nil) + ")\n}\n\n", acc)
         )
     }
 }
@@ -867,7 +867,7 @@ func xarGoForwarderClauses(_ recs: Any?, _ tkey: String, _ mlow: String, _ fname
         let last = recs.1 == nil
         let d = (xarFilter(xarImplMembers(f), { (m) in stringDowncase(xarImplMemberName(m)) == mlow })).0
         let cs = xarImplCons(f)
-        let fn = xarGoModFnNameFor(xarImplBaseRawIn(tkey, imod, ty) + "-" + mlow, imod, stbl, kw) + (cs == nil ? "" : "[" + stringJoin(xarMapList(cs, { (_c) in "any" }), ", ") + "]")
+        let fn = xarGoModFnNameFor(xarImplBaseRawIn(tkey, imod, ty) + "-" + mlow, imod, stbl, kw) + ((cs == nil ? "" : "[" + stringJoin(xarMapList(cs, { (_c) in "any" }), ", ") + "]"))
         let stblA = xarGoAnyTparamsStbl(f, stbl)
         let gty = xarGoRenderType(ty, kw, ienv, stblA)
         let vlen = xarTySizedLen(ty)
@@ -939,7 +939,7 @@ func xarGoTraitForwarders(_ mlows: Any?, _ tkey: String, _ tf: Any?, _ recs: Any
         let mlow = mlows.0
         let tmod = xarKeyMod(tkey)
         let defs = xarFilter(recs, { (r) in xarImplHasMemberP(xarImplRecForm(r), mlow) })
-        let skip = (defs == nil || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != nil))
+        let skip = (defs == nil || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil))
         return xarGoTraitForwarders(
             mlows.1,
             tkey,
@@ -991,7 +991,7 @@ func xarGoImplTyLabel(_ ty: Any?, _ env: Any?, _ stbl: Any?) -> String {
             let (tmod, mem) = xarResolveModSym(raw, true, env, stbl)
             if tmod == nil {
                 return stringDowncase(raw)
-            } else if xarGoSoleModP(tmod, stbl) != nil {
+            } else if (xarGoSoleModP(tmod, stbl)) != nil {
                 return stringDowncase(mem)
             } else {
                 return xarSlashToDash(tmod) + "-" + stringDowncase(mem)
@@ -1011,7 +1011,7 @@ func xarGoImplTyLabel(_ ty: Any?, _ env: Any?, _ stbl: Any?) -> String {
 /// the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
 /// impls of declared traits), and the monomorphic forwarders.
 func xarGoRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
-    if xarT15ImplP(f, env, stbl) != nil {
+    if (xarT15ImplP(f, env, stbl)) != nil {
         return xarT15GoRenderImpl(f, env, stbl) + xarT18bGoDynImplExtra(f, env, stbl)
     } else {
         let (traw, ty) = xarImplHdr(f)
@@ -1029,8 +1029,8 @@ func xarGoRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let ds = xarFilter(
             xarImplMembers(f),
             { (d) in
-                return (!(xarImplMemberStubP(f, d) != nil) ||
-                    xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f)) != nil)
+                return (!((xarImplMemberStubP(f, d)) != nil) ||
+                    (xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))) != nil)
             }
         )
         let bodies = xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, nil)
@@ -1047,11 +1047,11 @@ func xarGoRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         }())
         let tystr = xarGoRenderType(ty, kw, env, stblIp)
         let embeds = (tf == nil ? nil : xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw))
-        let conf = ((tf == nil || cs != nil || isDyn != nil) ? "" : "var _ " + tname + (gen != nil ? "[" + tystr + "]" : "") + " = " + recv0 + "{}\n\n")
+        let conf = ((tf == nil || cs != nil || isDyn != nil) ? "" : "var _ " + tname + ((gen != nil ? "[" + tystr + "]" : "")) + " = " + recv0 + "{}\n\n")
         let dynExtra = (isDyn != nil ? xarT18bGoDynImplExtra(f, env, stbl) : "")
         let pstructExtra = xarT18bGoPstructMethods(f, tkey, base, tvars, stblIp, env, stbl, kw)
         let fwd = ({
-            if xarImplIsLastRecP(f, cm, recs) != nil {
+            if (xarImplIsLastRecP(f, cm, recs)) != nil {
                 return xarGoTraitForwarders(
                     xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)),
                     tkey,
@@ -1066,7 +1066,7 @@ func xarGoRenderImplEnv(_ f: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 return ""
             }
         }())
-        return bodies + pstructExtra + "// " + xarSanitizeComment("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")", nil) + "\n" + (isDyn != nil ? "" : "type " + recv0 + (tvars == nil ? "" : "[" + stringJoin(xarMapList(tvars, { (v) in v + " any" }), ", ") + "]") + (embeds == nil ? " struct{}\n\n" : " struct {\n" + bytesConcat(xarMapList(embeds, { (e) in "\t" + e + "\n" })) + "}\n\n") + xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil)) + conf + dynExtra + fwd
+        return bodies + pstructExtra + "// " + xarSanitizeComment("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")", nil) + "\n" + ((isDyn != nil ? "" : "type " + recv0 + ((tvars == nil ? "" : "[" + stringJoin(xarMapList(tvars, { (v) in v + " any" }), ", ") + "]")) + ((embeds == nil ? " struct{}\n\n" : " struct {\n" + bytesConcat(xarMapList(embeds, { (e) in "\t" + e + "\n" })) + "}\n\n")) + xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil))) + conf + dynExtra + fwd
     }
 }
 
@@ -1094,7 +1094,7 @@ func xarGoImplEmbeds(_ f: Any?, _ tf: Any?, _ ty: Any?, _ tystr: String, _ gen: 
             let i = xarImplRecForm(r)
             let ienv = xarImplRecEnv(r, env)
             let cs = xarImplCons(i)
-            return xarGoImplRecvIn(i, ienv, stbl, kw) + ({
+            return xarGoImplRecvIn(i, ienv, stbl, kw) + (({
                 if cs == nil {
                     return ""
                 } else {
@@ -1109,7 +1109,7 @@ func xarGoImplEmbeds(_ f: Any?, _ tf: Any?, _ ty: Any?, _ tystr: String, _ gen: 
                         ", "
                     ) + "]"
                 }
-            }())
+            }()))
         }
     )
     let dflt = ({
@@ -1117,7 +1117,7 @@ func xarGoImplEmbeds(_ f: Any?, _ tf: Any?, _ ty: Any?, _ tystr: String, _ gen: 
             return nil
         } else {
             let (traw, _tv) = xarTraitHdr(tf)
-            return [xarGoDefaultsName(xarGoTraitNameIn(traw, env, stbl, kw), stbl) + (gen != nil ? "[" + tystr + "]" : "")]
+            return [xarGoDefaultsName(xarGoTraitNameIn(traw, env, stbl, kw), stbl) + ((gen != nil ? "[" + tystr + "]" : ""))]
         }
     }())
     return xarAppendFast(supFields, dflt)
@@ -1258,7 +1258,7 @@ func xarGoRenderDefstructEnv(_ form: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     let makeRaw = "make-" + snameRaw
     let userHasMake = xarEnvRmap(env)[makeRaw] != nil
     let makeBase = xarGoSanitizeIdent(makeRaw, kw)
-    let makeFn = ((cm != nil && !(xarGoSoleModP(cm, stbl) != nil)) ? xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + makeBase, kw) : makeBase)
+    let makeFn = ((cm != nil && !((xarGoSoleModP(cm, stbl)) != nil)) ? xarGoFixHead(xarGoModFlatPfx(cm, kw) + "__" + makeBase, kw) : makeBase)
     let ctor = (userHasMake != nil ? "" : "func " + makeFn + tdecl + "(" + xarGoCtorParams(pnames, ftypes, nil) + ") " + cname + tuse + " {\n" + "\treturn " + cname + tuse + "{" + xarGoCtorInits(fnames, pnames, nil) + "}\n" + "}\n\n")
     return tdef + ctor
 }
@@ -1325,7 +1325,7 @@ func xarGoRenderImport(_ args: Any?, _ stbl: Any?) -> Any? {
     } else {
         let mraw = String(args.0)
         let mlow = stringDowncase(mraw)
-        if xarInlineModP(mlow, stbl) != nil {
+        if (xarInlineModP(mlow, stbl)) != nil {
             return ""
         } else {
             let (hasAl, alias, hasOn, onlys) = xarParseImportOpts(args.1, nil, nil, nil, nil)
@@ -1357,7 +1357,7 @@ func xarGoRenderTopForm(_ f: Any?, _ env: Any?, _ stbl: Any?, _ annotate: Any?, 
                     xarFnHdrP(cadr(f)) != nil) ||
                 (hn == "defmacro" && symbolp(cadr(f))))) {
             let ktag = ({
-                if xarStrEq2(hn, "defun-local", "def-") != nil {
+                if (xarStrEq2(hn, "defun-local", "def-")) != nil {
                     return "local"
                 } else if hn == "defmacro" {
                     return "macro"
@@ -1366,7 +1366,7 @@ func xarGoRenderTopForm(_ f: Any?, _ env: Any?, _ stbl: Any?, _ annotate: Any?, 
                 }
             }())
             return xarGoRenderDefunEnv(f, ktag, env, stbl)
-        } else if (xarStrEq2(hn, "defstruct", "struct") != nil &&
+        } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil &&
             flen >= 2 &&
             (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) {
             return xarGoRenderDefstructEnv(f, env, stbl)
@@ -1901,14 +1901,14 @@ private func xarGoFpxPrelude(_ used: [AnyHashable: Any]) -> String {
 func xarGoRenderPrelude(_ body: Any?) -> Any? {
     let names = xarHelpersUsedLoop(xarGoHelperNames(), body, nil)
     let u0 = xarListToSet(names)
-    let u0b = (xarStrContainsP(body, "alNarrow[") != nil ? u0.merging(["alNarrow": true]) { _, new in new } : u0)
+    let u0b = ((xarStrContainsP(body, "alNarrow[")) != nil ? u0.merging(["alNarrow": true]) { _, new in new } : u0)
     let u1 = (((u0b.index(forKey: "alAnd") != nil) || (u0b.index(forKey: "alOr") != nil)) ? u0b.merging(["alTruthy": true]) { _, new in new } : u0b)
     let u2 = ((u1.index(forKey: "alVecRef") != nil) ? u1.merging(["alAt": true]) { _, new in new } : u1)
     let u2b = ((u2.index(forKey: "alEqual") != nil) ? u2.merging(["alEq": true]) { _, new in new } : u2)
-    let u3 = (xarStrContainsP(body, "AlSym") != nil ? u2b.merging(["AlSym": true]) { _, new in new } : u2b)
-    let u4 = (xarStrContainsP(body, "AlPid") != nil ? u3.merging(["AlPid": true]) { _, new in new } : u3)
+    let u3 = ((xarStrContainsP(body, "AlSym")) != nil ? u2b.merging(["AlSym": true]) { _, new in new } : u2b)
+    let u4 = ((xarStrContainsP(body, "AlPid")) != nil ? u3.merging(["AlPid": true]) { _, new in new } : u3)
     let u5 = ({
-        if (xarStrContainsP(body, "AlPair") != nil ||
+        if ((xarStrContainsP(body, "AlPair")) != nil ||
             (u4.index(forKey: "alListHeadOr") != nil) ||
             (u4.index(forKey: "alVecFromList") != nil) ||
             (u4.index(forKey: "alLen") != nil) ||
@@ -2048,7 +2048,7 @@ func xarRenderGoProgramFull(_ forms0: Any?, _ annotate: Any?, _ cases: Any?, _ d
         let body = xarGoRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0, nil)
         let prelude = xarGoRenderPrelude(body)
         let numpre = xarT11NumPrelude("go", stbl)
-        let out = xarGoFixUtf8((Int64(body.count) == 0 ? banner : banner + (xarStrContainsP(prelude, "alMath.") != nil ? "import alMath \"math\"\n\n" : "") + prelude + numpre + body))
+        let out = xarGoFixUtf8((Int64(body.count) == 0 ? banner : banner + (((xarStrContainsP(prelude, "alMath.")) != nil ? "import alMath \"math\"\n\n" : "")) + prelude + numpre + body))
         return [out, stats[0], stats[1], stats[2], xarCountLines(out)]
     }())
     return (r[0], r[1], r[2], r[3], r[4])

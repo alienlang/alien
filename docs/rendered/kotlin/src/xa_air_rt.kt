@@ -289,7 +289,7 @@ fun xaAirRtStSetLoops(st: Any?, loops: Any?): Any? {
 // Probes prefixed numeric candidates until finding an unused SSA value or block name.
 fun xaAirRtFreshNameLoop(pfx: Any?, id: Any?, used: Any?): Any? {
     val cand = pfx + id.toString()
-    if (xaSbHasP(cand, used) != null) {
+    if ((xaSbHasP(cand, used)) != null) {
         return xaAirRtFreshNameLoop(pfx, id + 1L, used)
     } else {
         return listOf(cand, id + 1L, xaSbPut(cand, true, used))
@@ -1212,8 +1212,8 @@ fun xaAirRtConstTrueP(form: Any?): Any? {
     if (pairp(form) &&
         xaAirProperListP(form) != null &&
         xaListLen(form) == 3L &&
-        xaAirRtIntLitP(nth(1L, form)) != null &&
-        xaAirRtIntLitP(nth(2L, form)) != null) {
+        (xaAirRtIntLitP(nth(1L, form))) != null &&
+        (xaAirRtIntLitP(nth(2L, form))) != null) {
         val hd = xaAirRtKwStr(form.first)
         return ((hd == "==" && nth(1L, form) == nth(2L, form)) ||
             (hd == "!=" && !(nth(1L, form) == nth(2L, form))))
@@ -1316,13 +1316,13 @@ fun xaAirRtPeelI64Const(expr: Any?, acc: Any?): Any? {
         val a = nth(1L, expr)
         val b = nth(2L, expr)
         when {
-            (hd == "+" && xaAirRtIntLitP(b) != null && xaAirRtDispOkP(acc + b) != null) -> {
+            (hd == "+" && xaAirRtIntLitP(b) != null && (xaAirRtDispOkP(acc + b)) != null) -> {
                 return xaAirRtPeelI64Const(a, acc + b)
             }
-            (hd == "+" && xaAirRtIntLitP(a) != null && xaAirRtDispOkP(acc + a) != null) -> {
+            (hd == "+" && xaAirRtIntLitP(a) != null && (xaAirRtDispOkP(acc + a)) != null) -> {
                 return xaAirRtPeelI64Const(b, acc + a)
             }
-            (hd == "-" && xaAirRtIntLitP(b) != null && xaAirRtDispOkP(acc - b) != null) -> {
+            (hd == "-" && xaAirRtIntLitP(b) != null && (xaAirRtDispOkP(acc - b)) != null) -> {
                 return xaAirRtPeelI64Const(a, acc - b)
             }
             else -> {
@@ -1362,8 +1362,8 @@ fun xaAirRtPeelBase(baseForm: Any?): Any? {
             }
             (hd == "ptr+" &&
                 n == 3L &&
-                xaAirRtIntLitP(nth(2L, baseForm)) != null &&
-                xaAirRtDispOkP(nth(2L, baseForm)) != null) -> {
+                (xaAirRtIntLitP(nth(2L, baseForm))) != null &&
+                (xaAirRtDispOkP(nth(2L, baseForm))) != null) -> {
                 return Pair(nth(1L, baseForm), nth(2L, baseForm))
             }
             else -> {
@@ -1433,7 +1433,7 @@ fun xaAirRtFoldMem(mty: Any?, baseForm: Any?, offForm: Any?): Any? {
     val tot = k0 + k1
     val sc = xaAirRtNativeSibScale(mty)
     when {
-        (xaAirRtIntLitP(o0) != null && xaAirRtDispOkP(o0 + tot) != null) -> {
+        (xaAirRtIntLitP(o0) != null && (xaAirRtDispOkP(o0 + tot)) != null) -> {
             val cdisp = o0 + tot
             if (sc > 0L &&
                 pairp(b0) &&
@@ -1441,7 +1441,7 @@ fun xaAirRtFoldMem(mty: Any?, baseForm: Any?, offForm: Any?): Any? {
                 xaListLen(b0) == 2L &&
                 xaAirRtKwStr(b0.first) == "i64->ptr" &&
                 pairp(nth(1L, b0)) &&
-                xaAirProperListP(nth(1L, b0)) != null &&
+                (xaAirProperListP(nth(1L, b0))) != null &&
                 xaListLen(nth(1L, b0)) == 3L &&
                 xaAirRtKwStr((nth(1L, b0)).first) == "+") {
                 val a1 = nth(1L, nth(1L, b0))
@@ -1463,7 +1463,7 @@ fun xaAirRtFoldMem(mty: Any?, baseForm: Any?, offForm: Any?): Any? {
                 when {
                     idx2 != null -> {
                         val bp2 = xaAirRtPeelBase(listOf("i64->ptr", a1))
-                        if (xaAirRtDispOkP(cdisp + bp2.second) != null) {
+                        if ((xaAirRtDispOkP(cdisp + bp2.second)) != null) {
                             return listOf("loadx", bp2.first, idx2, sc, cdisp + bp2.second)
                         } else {
                             return listOf("load", b0, cdisp)
@@ -1471,7 +1471,7 @@ fun xaAirRtFoldMem(mty: Any?, baseForm: Any?, offForm: Any?): Any? {
                     }
                     (idx1 != null && symbolp(a2)) -> {
                         val bp2 = xaAirRtPeelBase(listOf("i64->ptr", a2))
-                        if (xaAirRtDispOkP(cdisp + bp2.second) != null) {
+                        if ((xaAirRtDispOkP(cdisp + bp2.second)) != null) {
                             return listOf("loadx", bp2.first, idx1, sc, cdisp + bp2.second)
                         } else {
                             return listOf("load", b0, cdisp)
@@ -1532,7 +1532,7 @@ fun xaAirRtStepCond(condE: Any?, tb: Any?, targs: Any?, fb: Any?, fargs: Any?, k
                 (hd == "and" && n == 2L) -> {
                     return xaAirRtStepCond(nth(1L, condE), tb, targs, fb, fargs, kstk, st)
                 }
-                (hd == "and" && n >= 3L && xaAirRtB1ExprP(nth(1L, condE)) != null) -> {
+                (hd == "and" && n >= 3L && (xaAirRtB1ExprP(nth(1L, condE))) != null) -> {
                     val brm = xaAirRtFreshBlk("ca_", st)
                     val mid = brm.first
                     val restE = if (n == 3L) nth(2L, condE) else Pair("and", condE.second.second)
@@ -1552,7 +1552,7 @@ fun xaAirRtStepCond(condE: Any?, tb: Any?, targs: Any?, fb: Any?, fargs: Any?, k
                 (hd == "or" && n == 2L) -> {
                     return xaAirRtStepCond(nth(1L, condE), tb, targs, fb, fargs, kstk, st)
                 }
-                (hd == "or" && n >= 3L && xaAirRtB1ExprP(nth(1L, condE)) != null) -> {
+                (hd == "or" && n >= 3L && (xaAirRtB1ExprP(nth(1L, condE))) != null) -> {
                     val brm = xaAirRtFreshBlk("co_", st)
                     val mid = brm.first
                     val restE = if (n == 3L) nth(2L, condE) else Pair("or", condE.second.second)
@@ -1584,7 +1584,7 @@ fun xaAirRtTcSlotTy(sname: Any?): Any? {
         info == null -> {
             error("xa-air-rt: unknown TC slot " + sname)
         }
-        nth(1L, info) != null -> {
+        (nth(1L, info)) != null -> {
             return "val"
         }
         else -> {
@@ -2001,7 +2001,7 @@ fun xaAirRtSPutW(w: Any?, off: Any?, mode: Any?, ptr: Any?, len: Any?, idx: Any?
             }
         }
     }
-    val litP = (vmax >= 0L && xaAirRtSImmFitsP(`val`, vmax) != null)
+    val litP = (vmax >= 0L && (xaAirRtSImmFitsP(`val`, vmax)) != null)
     val specs = if (vmax >= 0L && !(litP != null)) xaAppendFast(ispecs, listOf(listOf("l.ugt", `val`, listOf("imm-i", vmax)))) else ispecs
     val st1 = if (specs == null) st else xaAirRtSGuarded(specs, st)
     val ad = xaAirRtSAddr(ptr, idx, off, st1)
@@ -2045,7 +2045,7 @@ fun xaAirRtSMmioChecked(w: Any?, mode: Any?, len: Any?, base: Any?, idx: Any?, `
             }
         }
     }
-    val nativeP = if (xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))) != null) error("Alien-S: MMIO is not supported on wasm32") else true
+    val nativeP = if ((xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) != null) error("Alien-S: MMIO is not supported on wasm32") else true
     val vmax = run {
         when {
             w == 1L -> {
@@ -2063,7 +2063,7 @@ fun xaAirRtSMmioChecked(w: Any?, mode: Any?, len: Any?, base: Any?, idx: Any?, `
         }
     }
     val bchecks = xaAirRtSIdxSpecs(mode, len, idx, w)
-    val vchecks = if (`val` != null && vmax >= 0L && !(xaAirRtSImmFitsP(`val`, vmax) != null)) xaAppendFast(bchecks, listOf(listOf("l.ugt", `val`, listOf("imm-i", vmax)))) else bchecks
+    val vchecks = if (`val` != null && vmax >= 0L && !((xaAirRtSImmFitsP(`val`, vmax)) != null)) xaAppendFast(bchecks, listOf(listOf("l.ugt", `val`, listOf("imm-i", vmax)))) else bchecks
     if (mask == 0L) {
         if (vchecks == null) {
             return st
@@ -2099,14 +2099,14 @@ private fun xaAirRtIsaAttrs(kind: Any?, sysreg: Any?, st: Any?): Any? {
     val _tgt = run {
         when {
             arch == "x64" -> {
-                if (xaAirRtInListP("x86-64", chain) != null) {
+                if ((xaAirRtInListP("x86-64", chain)) != null) {
                     true
                 } else {
                     error("Alien-S: x86-64 ISA intrinsic " + kind + " is not supported on this target")
                 }
             }
             arch == "a64" -> {
-                if (xaAirRtInListP("aarch64", chain) != null) {
+                if ((xaAirRtInListP("aarch64", chain)) != null) {
                     true
                 } else {
                     error("Alien-S: AArch64 ISA intrinsic " + kind + " is not supported on this target")
@@ -2170,7 +2170,7 @@ fun xaAirRtSMmioPut(extra: Any?, vals: Any?, st: Any?): Any? {
 fun xaAirRtSAtomicChecked(extra: Any?, len: Any?, base: Any?, idx: Any?, st: Any?): Any? {
     val alP = extra.first
     val mode = xaAirRtKwStr(extra.second)
-    val _chk = if (xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))) != null) error("Alien-S: atomic slice ops are not supported on wasm32") else true
+    val _chk = if ((xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) != null) error("Alien-S: atomic slice ops are not supported on wasm32") else true
     val bchecks = xaAirRtSIdxSpecs(mode, len, idx, 8L)
     if (alP != null) {
         if (bchecks == null) {
@@ -2281,7 +2281,7 @@ fun xaAirRtSCallLeaf(callee: Any?, vals: Any?, st: Any?): Any? {
 
 // Emits a volatile load after rejecting wasm32 targets.
 private fun xaAirRtEmitLoadVol(mty: Any?, vals: Any?, st: Any?): Any? {
-    val _chk = if (xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))) != null) error("Alien-S: MMIO is not supported on wasm32") else true
+    val _chk = if ((xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) != null) error("Alien-S: MMIO is not supported on wasm32") else true
     return xaAirRtEmit1(
         "lv_",
         mty,
@@ -2585,7 +2585,8 @@ fun xaAirRtFinishExprCall(kind: Any?, extra: Any?, vals: Any?, st: Any?): Any? {
                 !(xaAirVVecTypeP(vty) != null) -> {
                     error("xa-air-rt: vred expects a (vec ELEM LANES) operand")
                 }
-                (xaAirVFloatTypeP(nth(1L, vty)) != null && (extra == "and" || extra == "or" || extra == "xor")) -> {
+                ((xaAirVFloatTypeP(nth(1L, vty))) != null &&
+                    (extra == "and" || extra == "or" || extra == "xor")) -> {
                     error("xa-air-rt: vred and/or/xor needs integer lanes")
                 }
                 else -> {
@@ -3473,7 +3474,7 @@ fun xaAirRtStepExpr(form: Any?, kstk: Any?, st: Any?): Any? {
                     }
                 }
                 hd == "arch-id" -> {
-                    val aid = if (xaAirRtInListP("aarch64", xaAirRtTargetChain(xaAirRtStTarget(st))) != null) 1L else 0L
+                    val aid = if ((xaAirRtInListP("aarch64", xaAirRtTargetChain(xaAirRtStTarget(st)))) != null) 1L else 0L
                     return xaAirRtApplyKVal(Pair(listOf("imm-i", aid), "i64"), kstk, st)
                 }
                 hd == "alloca" -> {
@@ -3678,9 +3679,9 @@ private fun xaAirRtStepExprAlu(hd: Any?, form: Any?, kstk: Any?, st: Any?): Any?
         }
         hd == "select" -> {
             if (xaListLen(form) == 4L &&
-                xaAirRtB1ExprP(nth(1L, form)) != null &&
-                xaAirRtIntLitP(nth(2L, form)) != null &&
-                xaAirRtIntLitP(nth(3L, form)) != null &&
+                (xaAirRtB1ExprP(nth(1L, form))) != null &&
+                (xaAirRtIntLitP(nth(2L, form))) != null &&
+                (xaAirRtIntLitP(nth(3L, form))) != null &&
                 nth(2L, form) == 1L &&
                 nth(3L, form) == 0L) {
                 return xaAirRtEvalArgs("ty-unop", Pair("l.zext", "i64"), listOf(nth(1L, form)), null, kstk, st)
@@ -4010,7 +4011,7 @@ private fun xaAirRtStepExprSimd(hd: Any?, form: Any?, kstk: Any?, st: Any?): Any
         hd == "vzero" -> {
             val vty = xaAirRtParseTy(nth(1L, form))
             val chk = if (xaAirVVecTypeP(vty) != null) true else error("xa-air-rt: vzero expects (vec ELEM LANES)")
-            val z = if (xaAirVFloatTypeP(nth(1L, vty)) != null) listOf("imm-f", "0.0") else listOf("imm-i", 0L)
+            val z = if ((xaAirVFloatTypeP(nth(1L, vty))) != null) listOf("imm-f", "0.0") else listOf("imm-i", 0L)
             val res = xaAirRtEmit1("vz_", vty, "v.broadcast", listOf(listOf("imm-type", vty), z), st)
             return xaAirRtApplyKVal(res.first, kstk, res.second)
         }

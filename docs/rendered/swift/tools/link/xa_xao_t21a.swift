@@ -46,7 +46,7 @@ private func xalT21aCleanP(_ stk: [Any], _ n: Int64) -> Bool {
 
 /// Validates a 7-element `(__xa_newtype_meta name ntparams tparams base-raw field preds)` XIF1 record.
 func xalT21aMetaP(_ m: String, _ f: Any?) -> Bool {
-    return (stringEqAt(m, 0, "(__xa_newtype_meta ") != nil &&
+    return ((stringEqAt(m, 0, "(__xa_newtype_meta ")) != nil &&
         xalListLen(f) == 7 &&
         ({
             let nm = nth(1, f)
@@ -413,7 +413,7 @@ private func xalT21aNtMetaNeedsP(_ m: String, _ `self`: Int64, _ tmap: [String: 
 private func xalT21aNtMetasRefineP(_ metas: XalStrlist, _ `self`: Int64, _ tmap: [String: XalIntlist]) -> Bool {
     if metas == nil {
         return nil
-    } else if (stringEqAt(metas.0, 0, "(__xa_newtype_meta ") != nil &&
+    } else if ((stringEqAt(metas.0, 0, "(__xa_newtype_meta ")) != nil &&
         xalT21aNtMetaNeedsP(metas.0, `self`, tmap)) {
         return true
     } else {
@@ -428,7 +428,7 @@ private func xalT21aSigsRefineP(_ sigs: XalVeclist, _ `self`: Int64, _ ntNames: 
     } else if ({
         let stub = sigs.0[2]
         return (xalT21aSigNeedsT21P(stub, ntNames) &&
-            xalXifSymsHitSib(xalXifMetaTrigSyms(stub), nil, `self`, tmap) != nil)
+            (xalXifSymsHitSib(xalXifMetaTrigSyms(stub), nil, `self`, tmap)) != nil)
     }()) != nil {
         return true
     } else {
@@ -496,7 +496,7 @@ private func xalT21aGroupItemsLoop(_ pids: XalIntlist, _ mods: XalIdxset, _ snam
         if (mRev == nil && sRev == nil) {
             return xalT21aGroupItemsLoop(pids.1, mods, snames, ictx, acc)
         } else {
-            let bnd = "(xif-unit " + String(p) + " " + (xalT21aProdHasMarkerP(p, ictx) ? "t" : "nil") + ")\n"
+            let bnd = "(xif-unit " + String(p) + " " + ((xalT21aProdHasMarkerP(p, ictx) ? "t" : "nil")) + ")\n"
             let __th_1 = acc
             let __th_2 = (bnd, __th_1)
             let __th_3 = xalT21aPushRev(reverse(mRev), __th_2)
@@ -596,9 +596,11 @@ private func xalT21aStRecords() -> String? {
     let tmap = [:].merging(["buf": [0]]) { _, new in new }
     let (hk1, may1) = xalIfaceHeaderKey("(newtype UserId i64)\n", "0123456789abcdef")
     let (hk2, may2) = xalIfaceHeaderKey("(newtype UserId f64)\n", "fedcba9876543210")
-    if !(xalSigScannerVer() == "xsg8-scan-v9") {
-        return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9"
-    } else if !(xalXifValidMetaP("(__xa_xif_feat \"t21\")") != nil &&
+    if !(xalSigScannerVer() == "xsg8-scan-v10") {
+        return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10"
+    } else if !(((xalScanSigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"))[8])["f-rec", default: 0] == 1) {
+        return "Self-test failed: xal-scan-sigs missed !record uniqueness bit"
+    } else if !((xalXifValidMetaP("(__xa_xif_feat \"t21\")")) != nil &&
         (xalXifMetaDupKey("(__xa_xif_feat \"t21\")")) == nil) {
         return "Self-test failed: t21a feature marker validation or dup key"
     } else if !(xalXifValidMetaP(nt1) != nil &&
@@ -669,26 +671,26 @@ private func xalT21aStProducers() -> String? {
     let cUse = bytesConcat([bytesU32(6), "use-id"])
     let cBoth = bytesConcat([bytesU32(6), "userid", bytesU32(5), "plain"])
     let cGrow = bytesConcat([bytesU32(4), "grow"])
-    return (xalT21aStExpectErr(
+    return ((xalT21aStExpectErr(
             "meta-without-marker",
             "cross-unit interface of 0 uses Wave-T21 records without the t21 marker",
             { xalXifMetaTextFor(1, cUid, "", "", icNomk) }
-        ) != nil ||
-        xalT21aStExpectErr(
+        )) != nil ||
+        (xalT21aStExpectErr(
             "sig-only-without-marker",
             "cross-unit interface of 1 uses Wave-T21 records without the t21 marker",
             { xalXifTextFor(2, cUse, "", "", icSigBad) }
-        ) != nil ||
-        xalT21aStExpectErr(
+        )) != nil ||
+        (xalT21aStExpectErr(
             "two-prods-ba-rej",
             "cross-unit interface of 0 uses Wave-T21 records without the t21 marker",
             { xalXifTextFor(2, cUse, "", "", icRevBad) }
-        ) != nil ||
-        xalT21aStExpectErr(
+        )) != nil ||
+        (xalT21aStExpectErr(
             "compound-len-without-marker",
             "cross-unit interface of 0 uses Wave-T21 records without the t21 marker",
             { xalXifTextFor(1, cGrow, "", "", icClBad) }
-        ) != nil ||
+        )) != nil ||
         ({
             let ok1 = xalXifTextFor(2, cUse, "", "", icSigOk)
             let ok2 = xalXifTextFor(2, cBoth, "", "", icAbOk)

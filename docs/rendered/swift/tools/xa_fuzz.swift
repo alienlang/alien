@@ -102,7 +102,7 @@ func xafScanLeftWhile(_ s: String, _ idx: Int64, _ n: Int64, _ pred: (Int64) -> 
 func xafScanRightWhile(_ s: String, _ end: Int64, _ lo: Int64, _ pred: (Int64) -> Bool) -> Int64 {
     if end <= lo {
         return lo
-    } else if pred(s[end - 1]) != nil {
+    } else if (pred(s[end - 1])) != nil {
         return xafScanRightWhile(s, end - 1, lo, pred)
     } else {
         return end
@@ -167,7 +167,7 @@ func xafFileExistsP(_ path: String) -> Bool {
 // !caps: !fs-ro
 func xafExecutableP(_ path: String) -> Bool {
     let st = sysStat(path)
-    return (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0))
+    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
 }
 
 /// Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -248,7 +248,7 @@ func xafFilterFixVars(_ vars: XafzVarList, _ seen: XafzStrList, _ acc: XafzVarLi
     } else {
         let ent = vars.0
         let nm = ent.0
-        if member(nm, seen) != nil {
+        if (member(nm, seen)) != nil {
             return xafFilterFixVars(vars.1, seen, acc)
         } else {
             return xafFilterFixVars(vars.1, (nm, seen), (ent.1 != nil ? (ent, acc) : acc))
@@ -1311,7 +1311,7 @@ private func xafProcEnvFind(_ buf: String, _ pos: Int64, _ n: Int64, _ name: Str
         let nul = bytesFindByte(buf, pos, 0)
         let end = (nul < 0 ? n : nul)
         let elen = end - pos
-        if (elen > nlen && buf[pos + nlen] == 61 && stringEqAt(buf, pos, name) != nil) {
+        if (elen > nlen && buf[pos + nlen] == 61 && (stringEqAt(buf, pos, name)) != nil) {
             return sub(buf, pos + (nlen + 1), end)
         } else {
             return xafProcEnvFind(buf, end + 1, n, name, nlen)
@@ -1384,7 +1384,7 @@ private func xafPrepareLeanPrelude(_ leanTool: String, _ td: String) -> String? 
                 return nil
             } else {
                 let st = sysStat(probeLean)
-                if (st == nil || nth(3, st) != nil || nth(0, st) <= 0) {
+                if (st == nil || (nth(3, st)) != nil || nth(0, st) <= 0) {
                     return nil
                 } else {
                     let rr = xaTry({ () -> String in readFile(probeLean) })
@@ -1426,7 +1426,7 @@ private func xafCompileLeanPrelude(_ leanBin: String, _ td: String) -> Bool {
     let err = xafTrim(nth(2, res))
     if (rc == 0 && Int64(out.count) == 0 && Int64(err.count) == 0) {
         let st = sysStat(olean)
-        return (st != nil && !(nth(3, st) != nil) && nth(0, st) > 0)
+        return (st != nil && !((nth(3, st)) != nil) && nth(0, st) > 0)
     } else {
         return nil
     }
@@ -1447,7 +1447,7 @@ private func xafLeanExtractCase(_ leanTool: String, _ td: String, _ caseId: Stri
             return msgEx
         } else {
             let st = sysStat(leanFile)
-            if (st != nil && !(nth(3, st) != nil) && nth(0, st) > 0) {
+            if (st != nil && !((nth(3, st)) != nil) && nth(0, st) > 0) {
                 return nil
             } else {
                 return caseId + " alien-lean produced no output file: " + leanFile
@@ -1468,7 +1468,7 @@ private func xafLeanOracleThm(_ lsrc: String, _ nativeOut: String) -> String {
     let hasNested = xafContains(lsrc, "def nested_chk")
     let hasMixfp = xafContains(lsrc, "def mix_fp")
     let caseLem = (hasCase != nil ? "-- A NaN or data-tag/int comparison against the key depends on the interpretation.\n" + "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" + "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" + "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n" + "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n" + "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n" + "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n" : "")
-    let simpArgs = "FuzzCheck.fuzz_main" + (hasFhelp != nil ? ", FuzzCheck.f_help" : "") + (hasNested != nil ? ", FuzzCheck.nested_chk" : "") + (hasMixfp != nil ? ", FuzzCheck.mix_fp" : "") + (hasCase != nil ? ", aCaseHit_int" : "")
+    let simpArgs = "FuzzCheck.fuzz_main" + ((hasFhelp != nil ? ", FuzzCheck.f_help" : "")) + ((hasNested != nil ? ", FuzzCheck.nested_chk" : "")) + ((hasMixfp != nil ? ", FuzzCheck.mix_fp" : "")) + ((hasCase != nil ? ", aCaseHit_int" : ""))
     let unfoldDec = "(apply of_decide_eq_true; with_unfolding_all rfl)"
     let tactic = "by\n  first\n  | decide\n  | decide +kernel\n" + "  | (simp [" + simpArgs + "]; first | rfl | decide | " + unfoldDec + ")\n" + "  | (simp only [" + simpArgs + "]; first | decide | " + unfoldDec + ")\n" + "  | " + unfoldDec
     let lhs = ({
@@ -1567,7 +1567,7 @@ private func xafLeanCheckExtracted(_ leanBin: String, _ td: String, _ caseId: St
             let useFast = (preludeOk &&
                 preludePrefix != nil &&
                 xafLeanPathDirSafeP(td) &&
-                stringEqAt(lsrc, 0, preludePrefix) != nil)
+                (stringEqAt(lsrc, 0, preludePrefix)) != nil)
             let res = ({
                 if useFast != nil {
                     let fastFile = xafPathJoin(td, caseId + "_fast.lean")
@@ -1650,15 +1650,15 @@ private func xafIrPassSummaryP(_ out: String, _ pos: Int64, _ n: Int64, _ seen: 
         return seen
     } else {
         let end = xafFindNl(out, pos, n)
-        if stringEqAt(out, pos, "IR-VERIFY FAIL") != nil {
+        if (stringEqAt(out, pos, "IR-VERIFY FAIL")) != nil {
             return nil
-        } else if stringEqAt(out, pos, "IR-VERIFY PASS (") != nil {
+        } else if (stringEqAt(out, pos, "IR-VERIFY PASS (")) != nil {
             let start = pos + 16
             let after = xafIrSummaryDigits(out, start, end)
             return (!seen &&
                 after > start &&
                 (after + 6) < end &&
-                stringEqAt(out, after, " ms): ") != nil &&
+                (stringEqAt(out, after, " ms): ")) != nil &&
                 xafIrPassSummaryP(out, end + 1, n, true))
         } else {
             return xafIrPassSummaryP(out, end + 1, n, seen)
@@ -1982,7 +1982,7 @@ private func xafVerifyPureCaseEx(_ cfg: XafzCfg, _ td: String, _ caseId: String,
                 if eIr != nil {
                     return (eIr, "", irSk)
                 } else if (cfg["lean-oracle"] != nil && (mode == 0 || mode == 1)) {
-                    if cfg["defer-lean", default: nil] != nil {
+                    if (cfg["defer-lean", default: nil]) != nil {
                         let eEx = xafLeanExtractCase(cfg["lean"], td, caseId, lp)
                         if eEx != nil {
                             return (eEx, "", irSk)
@@ -2537,7 +2537,7 @@ private func xafRunJitShard(_ cfg: XafzCfg, _ td: String, _ drvLp: String, _ sha
     } else {
         let (pok1, resMap, t2Cnt, perr1) = xafParseBatchOutLoop(out1, 0, Int64(out1.count), shardN, expT2, [:], nil, 0)
         if pok1 == nil {
-            return ("jit-batch Run 1 failed: " + (perr1 != nil || "unknown" != nil), 0, 0)
+            return ("jit-batch Run 1 failed: " + ((perr1 != nil || "unknown" != nil)), 0, 0)
         } else {
             let (ok2, out2) = xafRunCmd(
                 [
@@ -2558,7 +2558,7 @@ private func xafRunJitShard(_ cfg: XafzCfg, _ td: String, _ drvLp: String, _ sha
             } else {
                 let (pok2, resMap2, _t22, perr2) = xafParseBatchOutLoop(out2, 0, Int64(out2.count), shardN, 0, [:], nil, 0)
                 if pok2 == nil {
-                    return ("jit-batch Run 2 failed: " + (perr2 != nil || "unknown" != nil), 0, 0)
+                    return ("jit-batch Run 2 failed: " + ((perr2 != nil || "unknown" != nil)), 0, 0)
                 } else {
                     let derr = xafDiffResMaps(resMap, resMap2, startI, endI, "GC64K_T1")
                     if derr != nil {
@@ -3473,7 +3473,7 @@ private func xafFinishRun(_ td: String, _ t0: Any, _ cfg: XafzCfg, _ selfTest: B
             td,
             t0,
             banner,
-            "cases=" + String(tot) + " curated=" + String(curN) + " random=" + String(count) + " seed=" + seedS + " lean_oracles=" + String(leanC1) + (leanSkip ? "(SKIPPED: " + leanSkipWhy + ")" : "") + " air_eval=" + String(airC1) + " ir_verified=" + String(irC1) + (irSkip ? "(SKIPPED: alien-ir-verify not found)" : "") + " ir_skips=" + String(irSk) + " jit_batch=" + String(jitN) + " tier2_seccomp=" + String(t2N) + " jit_eval=" + String(jeN) + " mismatches=0 crashes=0",
+            "cases=" + String(tot) + " curated=" + String(curN) + " random=" + String(count) + " seed=" + seedS + " lean_oracles=" + String(leanC1) + ((leanSkip ? "(SKIPPED: " + leanSkipWhy + ")" : "")) + " air_eval=" + String(airC1) + " ir_verified=" + String(irC1) + ((irSkip ? "(SKIPPED: alien-ir-verify not found)" : "")) + " ir_skips=" + String(irSk) + " jit_batch=" + String(jitN) + " tier2_seccomp=" + String(t2N) + " jit_eval=" + String(jeN) + " mismatches=0 crashes=0",
             keepWork
         )
     }

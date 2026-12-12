@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 223 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -121,6 +121,21 @@ function xaBeWasmEpi(fx, mc, acc) {
   }
 }
 
+/** True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`). */
+// local
+function xaBeWasmNfFatalRtP(nm) {
+  return (
+    al_equal(nm, "rt_err_i64_val") ||
+    (
+      al_equal(nm, "rt_err_not_num") ||
+      (
+        al_equal(nm, "rt_err_type") ||
+        (al_equal(nm, "rt_err_pair") || al_equal(nm, "rt_wasm_error_str"))
+      )
+    )
+  );
+}
+
 /**
  * Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
  * Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
@@ -136,7 +151,11 @@ function xaBeWasmNfScanInsts(insts, i, n, coldP, known, nogc, ab, ac, hb, hc) {
     } else {
       const dirP = (al_equal(op, "call") || (al_equal(op, "call.u") || al_equal(op, "call.rt")));
       const nm = (al_truthy(dirP) ? xaAirVCalleeName(xaAirInstArgs(ins)) : null);
-      const rtLeaf = (al_equal(op, "call.rt") ? (stringp(nm) ? xaBeWasmRtNogcP(nm) : null) : null);
+      const rtLeaf = (
+        al_equal(op, "call.rt")
+          ? (stringp(nm) ? al_or(xaBeWasmRtNogcP(nm), () => xaBeWasmNfFatalRtP(nm)) : null)
+          : null
+      );
       const knownP = (al_truthy(dirP) ? (stringp(nm) && al_bool((!((known.get(nm) ?? null) === null)))) : null);
       const cwrapSp = (al_truthy(coldP) ? xaBeWasmSafepointP(ins, nogc) : null);
       const ab1 = (al_truthy(ab) ? ab : (al_bool((!al_truthy(rtLeaf))) && al_bool((!al_truthy(knownP)))));

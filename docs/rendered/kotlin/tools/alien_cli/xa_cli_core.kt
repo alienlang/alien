@@ -863,11 +863,11 @@ fun xacFindLineWith(s: String, pos: Long, n: Long, needle: String): Any? {
 // Pick the actual Lean 4 error/warning diagnostic line ahead of informational `#print axioms` stdout lines.
 fun xacPickLeanErrMsg(out: String, err: String, fallback: String): String {
     val full = err + "\n" + out
-    return (xacFindLineWith(full, 0L, full.length, ": error:") != null ||
-        xacFindLineWith(full, 0L, full.length, "error:") != null ||
-        xacFindLineWith(full, 0L, full.length, "sorryAx") != null ||
-        xacFindLineWith(full, 0L, full.length, ": warning:") != null ||
-        xacPickErrMsg(out, err, fallback) != null)
+    return ((xacFindLineWith(full, 0L, full.length, ": error:")) != null ||
+        (xacFindLineWith(full, 0L, full.length, "error:")) != null ||
+        (xacFindLineWith(full, 0L, full.length, "sorryAx")) != null ||
+        (xacFindLineWith(full, 0L, full.length, ": warning:")) != null ||
+        (xacPickErrMsg(out, err, fallback)) != null)
 }
 
 // Format a nanosecond duration as milliseconds rounded to one decimal place.
@@ -986,14 +986,14 @@ fun xacTryLstat(path: String): Any? {
 // !caps: (!fs-ro !try)
 fun xacRegularFileP(path: String): Boolean {
     val st = xacTryStat(path)
-    return (st != null && !(nth(3L, st) != null) && (nth(2L, st) and 61440L) == 32768L)
+    return (st != null && !((nth(3L, st)) != null) && (nth(2L, st) and 61440L) == 32768L)
 }
 
 // Check via sys-stat that a non-directory path has at least one execute permission bit.
 // !caps: (!fs-ro !try)
 fun xacExecutableP(path: String): Boolean {
     val st = xacTryStat(path)
-    return (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L))
+    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Return a file's byte length from sys-stat, or 0 if stat fails.
@@ -1009,13 +1009,13 @@ fun xacAbsPathP(p: Any?): Boolean {
 
 // Check via a precomputed sys-stat tuple whether a path is a regular file (S_IFREG).
 private fun xacStatRegularP(st: Any?): Boolean {
-    return (st != null && !(nth(3L, st) != null) && (nth(2L, st) and 61440L) == 32768L)
+    return (st != null && !((nth(3L, st)) != null) && (nth(2L, st) and 61440L) == 32768L)
 }
 
 // Check via a precomputed sys-stat tuple whether a path is an executable regular file (S_IFREG + x-bit).
 private fun xacStatRegularExecP(st: Any?): Boolean {
     return (st != null &&
-        !(nth(3L, st) != null) &&
+        !((nth(3L, st)) != null) &&
         run {
             val mode = nth(2L, st)
             ((mode and 61440L) == 32768L && !((mode and 73L) == 0L))
@@ -1529,22 +1529,22 @@ private fun xacStagingDirSafeForFileP(dir: String): Boolean {
             val st = xacTryLstat(dir)
             return (st != null &&
                 (nth(3L, st)) != null &&
-                run {
+                (run {
                     val mode = nth(2L, st)
                     ((mode and 61440L) == 16384L &&
                         !((mode and 512L) == 0L) &&
                         xacProcEuidNonzeroP() &&
                         xacProtectedSymlinksP())
-                } != null)
+                }) != null)
         }
         else -> {
             val st = xacTryStat(dir)
             return (st != null &&
                 (nth(3L, st)) != null &&
-                run {
+                (run {
                     val mode = nth(2L, st)
                     ((mode and 61440L) == 16384L && (mode and 18L) == 0L && xacProcEuidNonzeroP())
-                } != null)
+                }) != null)
         }
     }
 }
@@ -1608,7 +1608,7 @@ fun xacExplicitPath(p: Any?): Any? {
 fun xacExecOkP(path: String): Boolean {
     val st = xacTryStat(path)
     if (st == null ||
-        nth(3L, st) != null ||
+        (nth(3L, st)) != null ||
         !((nth(2L, st) and 61440L) == 32768L) ||
         (nth(2L, st) and 73L) == 0L) {
         return null
@@ -3832,7 +3832,7 @@ private fun xacWarnPushMatchFree(cls: Any?, target: String, ctors: XacStrSet, st
         if (pairp(cl)) {
             val dflts = xacWarnCollectPatDflts(listOf(cl.first), null)
             val s1 = xacWarnPushQlist(dflts, 0L, stk)
-            val s2 = if (!(xacWarnBindPatStk(listOf(cl.first), ctors, emptyMap())).containsKey(target)) xacWarnPushQlist(cl.second, 0L, s1) else s1
+            val s2 = if (!((xacWarnBindPatStk(listOf(cl.first), ctors, emptyMap())).containsKey(target))) xacWarnPushQlist(cl.second, 0L, s1) else s1
             return xacWarnPushMatchFree(cls.second, target, ctors, s2)
         } else {
             return xacWarnPushMatchFree(cls.second, target, ctors, stk)
@@ -4571,8 +4571,8 @@ private fun xacWarnLocate(src: String, w: List<Any?>): List<Any?> {
     val tag = w[4]
     when {
         tag == "import" -> {
-            val hit = (xacWarnFindImport(src, sym, 0L, n, 1L, 0L) != null ||
-                xacWarnFindTok(src, sym, 0L, n, 1L, 0L, null) != null)
+            val hit = ((xacWarnFindImport(src, sym, 0L, n, 1L, 0L)) != null ||
+                (xacWarnFindTok(src, sym, 0L, n, 1L, 0L, null)) != null)
             if (hit != null) {
                 return listOf(hit[1], hit[2])
             } else {
@@ -4580,8 +4580,8 @@ private fun xacWarnLocate(src: String, w: List<Any?>): List<Any?> {
             }
         }
         tag == "def" -> {
-            val hit = (xacWarnFindDef(src, sym, true, 0L, n, 1L, 0L) != null ||
-                xacWarnFindTok(src, sym, 0L, n, 1L, 0L, null) != null)
+            val hit = ((xacWarnFindDef(src, sym, true, 0L, n, 1L, 0L)) != null ||
+                (xacWarnFindTok(src, sym, 0L, n, 1L, 0L, null)) != null)
             if (hit != null) {
                 return listOf(hit[1], hit[2])
             } else {
@@ -4596,11 +4596,11 @@ private fun xacWarnLocate(src: String, w: List<Any?>): List<Any?> {
             val h1 = xacWarnFindTok(src, sym, i0, n, ln0, ls0, fn.size > 0L)
             val hit = run {
                 if (tag == "shadow-local" && h1 != null) {
-                    (xacWarnFindTok(src, sym, h1[3], n, h1[4], h1[5], true) != null || h1 != null)
+                    ((xacWarnFindTok(src, sym, h1[3], n, h1[4], h1[5], true)) != null || h1 != null)
                 } else {
                     (h1 != null ||
-                        xacWarnFindTok(src, sym, i0, n, ln0, ls0, null) != null ||
-                        xacWarnFindTok(src, sym, 0L, n, 1L, 0L, null) != null)
+                        (xacWarnFindTok(src, sym, i0, n, ln0, ls0, null)) != null ||
+                        (xacWarnFindTok(src, sym, 0L, n, 1L, 0L, null)) != null)
                 }
             }
             if (hit != null) {

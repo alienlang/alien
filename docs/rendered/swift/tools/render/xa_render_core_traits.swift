@@ -8,7 +8,7 @@ func xarTyIsUniqueP(_ ty: Any?) -> Any? {
         return (Int64(s.count) > 1 && s[0] == 33)
     } else if (pairp(ty) && symbolp(ty.0)) {
         let (isb, hn) = xarStripBang(stringDowncase(String(ty.0)))
-        return (isb != nil && (xarStrEq2(hn, "vec", "map") != nil || hn == "record"))
+        return (isb != nil && ((xarStrEq2(hn, "vec", "map")) != nil || hn == "record"))
     } else {
         return nil
     }
@@ -70,7 +70,7 @@ func xarSplitTypeHdr(_ hdr: Any?) -> Any? {
 
 /// Return true when every element of a proper list is a symbol (validating generic type parameter lists).
 func xarAllSymsP(_ xs: Any?) -> Bool {
-    return (xarProperListP(xs) != nil && xarAllP(xs, { (x) in symbolp(x) }) != nil)
+    return (xarProperListP(xs) != nil && (xarAllP(xs, { (x) in symbolp(x) })) != nil)
 }
 
 /// Recognize a Wave-T9C constrained generic header element `(a Ord Show)`: a type-parameter symbol
@@ -456,7 +456,7 @@ func xarInferArgTy(_ arg: Any?, _ stbl: Any?) -> Any? {
 func xarFpxHelper(_ hn: String, _ n: Int64, _ lang: String) -> String {
     let fma = xarStrEq2(hn, "f64-fma", "f32-fma")
     if !(n == ((fma != nil ? 3 : 1))) {
-        fatalError(hn + ": expected " + (fma != nil ? "three operands" : "one operand"))
+        fatalError(hn + ": expected " + ((fma != nil ? "three operands" : "one operand")))
     } else if lang == "go" {
         switch hn {
         case "f64-fma":
@@ -484,8 +484,8 @@ func xarFpxHelper(_ hn: String, _ n: Int64, _ lang: String) -> String {
 
 /// Keep the exact builtin dispatch separate from ordinary target name mangling.
 func xarFpxBuiltinP(_ hn: String) -> Bool {
-    return (xarStrEq2(hn, "f64-fma", "f32-fma") != nil ||
-        xarStrEq2(hn, "f16-bits->f32", "f32->f16-bits") != nil)
+    return ((xarStrEq2(hn, "f64-fma", "f32-fma")) != nil ||
+        (xarStrEq2(hn, "f16-bits->f32", "f32->f16-bits")) != nil)
 }
 
 /// Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type
@@ -645,7 +645,7 @@ func xarStblPatTysLoop(_ pat: Any?, _ hint: Any?, _ env: Any?, _ stbl: Any?, _ v
         return vt
     } else if symbolp(pat) {
         let nm = String(pat)
-        if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+        if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
             return vt
         } else {
             return vt.merging([stringDowncase(nm): hint]) { _, new in new }
@@ -999,15 +999,15 @@ func xarTraitHdr(_ f: Any?) -> Any? {
 func xarTraitDefaultDefP(_ d: Any?) -> Bool {
     return (pairp(d) &&
         symbolp(d.0) &&
-        (xarStrEq2(String(d.0), "def", "def-") != nil ||
-            xarStrEq2(String(d.0), "defun", "defun-local") != nil) &&
+        ((xarStrEq2(String(d.0), "def", "def-")) != nil ||
+            (xarStrEq2(String(d.0), "defun", "defun-local")) != nil) &&
         xarProperListP(d) != nil &&
         xarProperListLen(d) >= 4 &&
         symbolp(cadr(d)) &&
         xarProperListP(cddr(d).0) != nil &&
         ({
             let rest = cddr(d).1
-            if (symbolp(rest.0) && xarStrEq2(String(rest.0), "->", "|->|") != nil) {
+            if (symbolp(rest.0) && (xarStrEq2(String(rest.0), "->", "|->|")) != nil) {
                 return xarProperListLen(rest) >= 3
             } else {
                 return true
@@ -1020,8 +1020,8 @@ func xarTraitDefaultDefP(_ d: Any?) -> Bool {
 func xarTraitBodylessDefP(_ d: Any?) -> Bool {
     return (pairp(d) &&
         symbolp(d.0) &&
-        (xarStrEq2(String(d.0), "def", "def-") != nil ||
-            xarStrEq2(String(d.0), "defun", "defun-local") != nil) &&
+        ((xarStrEq2(String(d.0), "def", "def-")) != nil ||
+            (xarStrEq2(String(d.0), "defun", "defun-local")) != nil) &&
         xarProperListP(d) != nil &&
         xarProperListLen(d) >= 3 &&
         symbolp(cadr(d)) &&
@@ -1050,7 +1050,7 @@ func xarDefaultAsDecl(_ d: Any?) -> Any? {
     let rest = cddr(d).1
     if (pairp(rest) &&
         symbolp(rest.0) &&
-        xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+        (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
         pairp(rest.1)) {
         return [cadr(d), cddr(d).0, rest.0, cadr(rest)]
     } else {
@@ -1080,8 +1080,8 @@ private func xarTraitItemsLoop(_ xs: Any?, _ acc: Any?) -> Any? {
                     symbolp(d.0) &&
                     xarProperListP(d) != nil &&
                     xarProperListLen(d) >= 2 &&
-                    !(xarStrEq2(String(d.0), "def", "def-") != nil) &&
-                    !(xarStrEq2(String(d.0), "defun", "defun-local") != nil)) {
+                    !((xarStrEq2(String(d.0), "def", "def-")) != nil) &&
+                    !((xarStrEq2(String(d.0), "defun", "defun-local")) != nil)) {
                     return (d, acc)
                 } else {
                     return acc
@@ -1125,7 +1125,7 @@ func xarTraitSupers(_ f: Any?) -> Any? {
         return [x]
     } else if (pairp(x) &&
         xarProperListP(x) != nil &&
-        xarAllP(x, { (h) in (pairp(h) && symbolp(h.0)) }) != nil) {
+        (xarAllP(x, { (h) in (pairp(h) && symbolp(h.0)) })) != nil) {
         return x
     } else {
         return nil
@@ -1182,7 +1182,7 @@ func xarTraitMethodParts(_ d: Any?) -> Any? {
     let rest = cddr(d)
     let hasRet = (pairp(rest) &&
         symbolp(rest.0) &&
-        xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+        (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
         pairp(rest.1))
     return (raw, params, hasRet, (hasRet != nil ? cadr(rest) : nil))
 }
@@ -1236,8 +1236,8 @@ func xarImplMembers(_ f: Any?) -> Any? {
         { (d) in
             return (pairp(d) &&
                 symbolp(d.0) &&
-                (xarStrEq2(String(d.0), "def", "def-") != nil ||
-                    xarStrEq2(String(d.0), "defun", "defun-local") != nil) &&
+                ((xarStrEq2(String(d.0), "def", "def-")) != nil ||
+                    (xarStrEq2(String(d.0), "defun", "defun-local")) != nil) &&
                 xarProperListLen(d) >= 3 &&
                 xarFnHdrP(cadr(d)) != nil)
         }
@@ -1460,7 +1460,7 @@ func xarTraitFwdDefsLoop(_ mlows: Any?, _ tkey: Any?, _ recs: Any?, _ stbl: Any?
             tkey,
             recs,
             stbl,
-            ((defs == nil || defs.1 != nil || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != nil)) ? acc : (xarMakeForwarderDefIn(mlow, tkey, defs.0), acc))
+            ((defs == nil || defs.1 != nil || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil)) ? acc : (xarMakeForwarderDefIn(mlow, tkey, defs.0), acc))
         )
     }
 }
@@ -1485,7 +1485,7 @@ func xarTraitDispDefsLoop(_ mlows: Any?, _ tkey: Any?, _ recs: Any?, _ stbl: Any
             tkey,
             recs,
             stbl,
-            ((defs == nil || defs.1 == nil || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != nil)) ? acc : (xarMakeForwarderDefIn(mlow, tkey, defs.0), acc))
+            ((defs == nil || defs.1 == nil || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != nil)) ? acc : (xarMakeForwarderDefIn(mlow, tkey, defs.0), acc))
         )
     }
 }
@@ -1502,7 +1502,7 @@ func xarTraitDispatchDefs(_ tkey: String, _ stbl: Any?) -> Any? {
 func xarImplExpansionPartsIn(_ f: Any?, _ tkey: String, _ implMod: Any?, _ stbl: Any?) -> Any? {
     let mems = xarImplRenamedMembersIn(f, tkey, implMod)
     let recs = xarTraitImplRecs(tkey, stbl)
-    let fwds = ((!(xarT15ImplP(f, nil, stbl) != nil) && xarImplIsLastRecP(f, implMod, recs) != nil) ? xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl)) : nil)
+    let fwds = ((!((xarT15ImplP(f, nil, stbl)) != nil) && (xarImplIsLastRecP(f, implMod, recs)) != nil) ? xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl)) : nil)
     return (mems, fwds)
 }
 
@@ -1719,7 +1719,7 @@ func xarDefaultParts(_ d: Any?) -> Any? {
     let rest = cddr(d).1
     let hasRet = (pairp(rest) &&
         symbolp(rest.0) &&
-        xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+        (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
         pairp(rest.1))
     return (params, hasRet, (hasRet != nil ? cadr(rest) : nil), (hasRet != nil ? cddr(rest) : rest))
 }
@@ -2099,7 +2099,7 @@ private func xarT11ScopeDefaultFns(_ tlows: Any?, _ tbl: Any?, _ lang: String, _
                 xarMapList(
                     xarFilter(
                         xarTraitDefaults(tf),
-                        { (d) in !(xarStrEq2(lang, "cpp", "go") != nil && xarDefaultMonoP(tf, d)) }
+                        { (d) in !((xarStrEq2(lang, "cpp", "go")) != nil && xarDefaultMonoP(tf, d)) }
                     ),
                     { (d) in xarTraitDefaultFnDef(tf, d, lang) }
                 ),
@@ -2198,7 +2198,7 @@ func xarNumKindOfType(_ ty: Any?) -> Any? {
         let s = stringDowncase(String(ty))
         if s == "int" {
             return "int"
-        } else if xarStrEq2(s, "num", "number") != nil {
+        } else if (xarStrEq2(s, "num", "number")) != nil {
             return "num"
         } else {
             return nil

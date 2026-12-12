@@ -90,7 +90,7 @@ func xaeCliEvalFile(_ path: Any?, _ callFn: Any?, _ argsStr: Any?, _ rawFlag: An
     if st == nil {
         print("Error: file not found:", path)
         return 1
-    } else if nth(3, st) != nil {
+    } else if (nth(3, st)) != nil {
         print("Error: cannot read file:", path)
         return 1
     } else {

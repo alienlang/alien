@@ -382,10 +382,22 @@
     ((not (fx= alen 1)) (cat fn-name "@" (str idx) ": unexpected operands on 0-arg op " (str op)))
     (t nil)))
 
+;; Validate 128-bit lane-selector AVX2 opcodes `257` (`vinserti128 y, y, x, 0|1`) and `258` (`vextracti128 x, y, 0|1`).
+(def- xav-amir-check-avx2-lane (ins (fn-name str) (idx i64) (op i64) (alen i64)) -> (? str)
+  (cond
+    ((fx= op 257)
+     (if (and (fx= alen 5) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
+              (fixnump (xav-i4 ins)) (or (fx= (xav-i4 ins) 0) (fx= (xav-i4 ins) 1)))
+       nil (cat fn-name "@" (str idx) ": invalid vinserti128 operand in op 257")))
+    ((and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins))
+          (fixnump (xav-i3 ins)) (or (fx= (xav-i3 ins) 0) (fx= (xav-i3 ins) 1)))
+     nil)
+    (t (cat fn-name "@" (str idx) ": invalid vextracti128 operand in op 258"))))
+
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 ;; Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 ;; minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-;; SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
+;; SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
                                      (code-lbls xai-str-set) (strict-p bool) bopts)
@@ -393,8 +405,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 248) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..248: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 260) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..260: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -405,7 +417,7 @@
              ((fx= op 177)
               (cat fn-name "@" (str idx) ": forbidden rdgsbase: the GS base is the thread-context pointer"))
              (t (cat fn-name "@" (str idx) ": forbidden wrgsbase: the GS base is the thread-context pointer"))))
-          ((164 165 166 167 168 169 170 173 214)
+          ((164 165 166 167 168 169 170 173 214 256 259 260)
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid SIMD reg-reg operand in op " (str op))))
           (171
@@ -417,7 +429,7 @@
                  (cat fn-name "@" (str idx) ": numeric SIMD opcode requires byte-grounded CPU feature evidence"))))
           ((217 218 219 220 221 222 223 224)
            (xav-check-fpx-inst ins fn-name idx op alen))
-          ((172 174 175 176 212 213)
+          ((172 174 175 176 212 213 249 250 251 252)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
           ((40 42 44 187 120 246 247)
@@ -493,10 +505,11 @@
           ((152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 240 241 242)
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid SSE/SHA-NI reg-reg operand in op " (str op))))
-          ((155 157 239)
+          ((155 157 239 253 254 255)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins))
                     (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) 255))
              nil (cat fn-name "@" (str idx) ": invalid SSE/SSSE3 xxi imm8 operand in op " (str op))))
+          ((257 258) (xav-amir-check-avx2-lane ins fn-name idx op alen))
           ((161 162)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid scalar FMA operands")))
@@ -515,7 +528,6 @@
           (186
            (if (and (fx= alen 2) (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 2))
              nil (cat fn-name "@" (str idx) ": fence kind out of 0..2 in op 186")))
-;; 190: (190 base idx src disp alu) -- alu qword [base+idx+disp], src for alu add/sub/or/and/xor (23..27)
           (190
            (cond
              ((not (and (fx= alen 6) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
@@ -524,15 +536,12 @@
              ((fx= (xav-i2 ins) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op 190"))
              (t nil)))
-          ;; 191: (191) or relaxed (191 pad) -- align32 code padding of 0..31 bytes
           (191
            (if (or (fx= alen 1) (and (fx= alen 2) (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 31)))
              nil (cat fn-name "@" (str idx) ": invalid align32 operand in op 191")))
-          ;; 189: (189 dst src) -- tzcnt r64, r64 (bsf before BMI1; the backend selects it for a proven-nonzero source)
           (189
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid tzcnt-rr operands")))
-          ;; 207: (207 dst) -- bswap r64; 238: (238 src) -- div r32
           ((207 238)
            (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
              nil (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))
@@ -1106,7 +1115,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 248) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 260) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
@@ -1885,7 +1894,7 @@
 (def xav-amir-escape-src ((ins list)) -> i64
   (case (car ins)
     ((3 39 41 43 45 188 190 248 72 73 74 136 144) (xav-i3 ins))
-    ((17 71 79 92) (xav-i2 ins))
+    ((17 71 79 92 259) (xav-i2 ins))
     (18 (xav-i1 ins))
     ((243 244) 0)
     (else -1)))
@@ -1914,7 +1923,7 @@
       ((null (xav-fp-base-ea src rsp framed fpm)) "")
       ((xav-amir-escape-allowed-p ins rsp framed fpm) "")
       ((fx= (car ins) 18) "frame-derived address escapes through push")
-      ((or (fx= (car ins) 79) (fx= (car ins) 92)) "frame-derived address escapes into an XMM register")
+      ((or (fx= (car ins) 79) (fx= (car ins) 92) (fx= (car ins) 259)) "frame-derived address escapes into an XMM register")
       (t "frame-derived address escapes through a memory store"))))
 
 ;; TC escape check: "" or why `ins` copies a TC-derived GPR (any kind, offset or 'raw) out of the register file,
@@ -1934,7 +1943,7 @@
          "")
         ((and (fx= op 71) (equal (xav-i1 ins) 208)) "")
         ((fx= op 18) "thread-context address escapes through push")
-        ((or (fx= op 79) (fx= op 92)) "thread-context address escapes into an XMM register")
+        ((or (fx= op 79) (fx= op 92) (fx= op 259)) "thread-context address escapes into an XMM register")
         (t "thread-context address escapes through a memory store")))))
 
 ;; True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
@@ -2427,7 +2436,7 @@
                ((fx= op 53) (fxor (fxand m0 (fxand (fxxor 2051 65535) 65535)) 2))
                ((or (fx= m0 0) (fx= wmask 0)) m0)
                ((or (fx= op 9) (fx= op 59)) m0)
-               ((or (fx= op 4) (fx= op 80) (fx= op 93) (xav-amir-setcc-zext-p ins prev-ins)
+               ((or (fx= op 4) (fx= op 80) (fx= op 93) (fx= op 260) (xav-amir-setcc-zext-p ins prev-ins)
                     (and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (nth 1 ins) (nth 2 ins))))
                 (fxand m0 (fxand (fxxor wmask 65535) 65535)))
                ((or (and (fx= op 11) (xav-amir-static-tag-p prev-ins (nth 1 ins) (nth 2 ins) code-lbls))
@@ -2551,7 +2560,7 @@
           (op (car ins)))
       (cond
         ((or (fx< src 0) (fx= (fxand (get-or fpm 37 0) (xav-bitm src)) 0)) "")
-        ((or (fx= op 79) (fx= op 92)) "rip-relative label address escapes into an XMM register")
+        ((or (fx= op 79) (fx= op 92) (fx= op 259)) "rip-relative label address escapes into an XMM register")
         ((or (fx= op 18) (not (null be))) "rip-relative label address escapes into a frame slot")
         ((or (fx= op 71) (not (null tcbp))) "rip-relative label address escapes into the thread context")
         ((fx= op 17) "rip-relative label address escapes into a global")

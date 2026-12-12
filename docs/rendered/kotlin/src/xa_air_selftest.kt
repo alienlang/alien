@@ -141,7 +141,7 @@ fun xaAirVPushUnvisited(succs: Any?, wl: Any?, visited: Any?): Any? {
         return Pair(wl, visited)
     } else {
         val s = succs.first
-        if (xaSbHasP(s, visited) != null) {
+        if ((xaSbHasP(s, visited)) != null) {
             return xaAirVPushUnvisited(succs.second, wl, visited)
         } else {
             return xaAirVPushUnvisited(succs.second, Pair(s, wl), xaSbPut(s, true, visited))
@@ -536,7 +536,7 @@ fun xaAirVAddArenaDsts(dsts: Any?, ad: Any?, avals: Any?, killed: Any?): Any? {
         val nm = xaAirVDstName(d)
         val ty = xaAirVDstType(d)
         val k2 = xaAirVSetDel(nm, killed)
-        val a2 = if (ad > 0L && xaAirVTypeIsP(ty, "val") != null) xaSbPut(nm, ad, avals) else avals
+        val a2 = if (ad > 0L && (xaAirVTypeIsP(ty, "val")) != null) xaSbPut(nm, ad, avals) else avals
         return xaAirVAddArenaDsts(dsts.second, ad, a2, k2)
     }
 }
@@ -547,7 +547,7 @@ fun xaAirVCheckKilledVars(vars: Any?, killed: Any?, emitP: Any?, fnName: Any?, b
         return errs
     } else {
         val vn = vars.first
-        if (!(xaSbHasP(vn, killed) != null)) {
+        if (!((xaSbHasP(vn, killed)) != null)) {
             return xaAirVCheckKilledVars(vars.second, killed, emitP, fnName, blkName, src, errs)
         } else {
             return xaAirVCheckKilledVars(
@@ -782,9 +782,9 @@ fun xaAirVArenaEdgeParams(argOps: Any?, params: Any?, tbAd: Any?, aout: Any?, ko
         val bty = xaAirVParamType(bp)
         if (xaAirVOpTag(aop) == "var") {
             val anm = xaAirVOpArg1(aop)
-            val k2 = if (!(xaSbHasP(anm, kout) != null)) kacc else xaSbPut(bnm, true, kacc)
+            val k2 = if (!((xaSbHasP(anm, kout)) != null)) kacc else xaSbPut(bnm, true, kacc)
             val ad = xaSbGetVal(anm, aout)
-            val a2 = if (xaAirVTypeIsP(bty, "val") != null && ad != null) xaSbPut(bnm, ad, aacc) else aacc
+            val a2 = if ((xaAirVTypeIsP(bty, "val")) != null && ad != null) xaSbPut(bnm, ad, aacc) else aacc
             return xaAirVArenaEdgeParams(argOps.second, params.second, tbAd, aout, kout, a2, k2)
         } else {
             return xaAirVArenaEdgeParams(argOps.second, params.second, tbAd, aout, kout, aacc, kacc)
@@ -830,8 +830,8 @@ fun xaAirVPropArenaEdges(edges: Any?, aout: Any?, kout: Any?, blocks: Any?, rsta
         }
         val newK = if (seenP == null) edgeK else xaAirVSetUnion(oldKh.second, edgeK, orderedVars)
         val changed = (seenP == null ||
-            !(xaAirVArenaValsEqP(oldAh.second, newA, orderedVars) != null) ||
-            xaAirVSetGrewP(oldKh.second, newK) != null)
+            !((xaAirVArenaValsEqP(oldAh.second, newA, orderedVars)) != null) ||
+            (xaAirVSetGrewP(oldKh.second, newK)) != null)
         val wp = if (changed != null) xaAirVWlPush(tb, wl, inWl) else Pair(wl, inWl)
         return xaAirVPropArenaEdges(
             edges.second,
@@ -1028,7 +1028,7 @@ fun xaAirVCheckUnreachRegions(blocks: Any?, b: Any?, nb: Any?, rstackM: Any?, bl
         b >= nb -> {
             return errs
         }
-        xaSbHasP(b, rstackM) != null -> {
+        (xaSbHasP(b, rstackM)) != null -> {
             return xaAirVCheckUnreachRegions(blocks, b + 1L, nb, rstackM, blkidx, succsM, valtbl, fnName, errs)
         }
         else -> {
@@ -1148,7 +1148,7 @@ fun xaAirVArgsAnyInMapP(args: Any?, m: Any?): Any? {
         return null
     } else {
         val a = args.first
-        if (xaAirVOpTag(a) == "var" && xaSbHasP(xaAirVOpArg1(a), m) != null) {
+        if (xaAirVOpTag(a) == "var" && (xaSbHasP(xaAirVOpArg1(a), m)) != null) {
             return true
         } else {
             return xaAirVArgsAnyInMapP(args.second, m)
@@ -1167,7 +1167,7 @@ fun xaAirVInstDefinesHeapPtrP(inst: Any?, hptrs: Any?): Any? {
         (opstr == "l.addr" || opstr == "l.alloc" || opstr == "l.alloc.fill") -> {
             return true
         }
-        xaAirVTypeIsP(xaAirVDstType(dsts.first), "ptr") != null -> {
+        (xaAirVTypeIsP(xaAirVDstType(dsts.first), "ptr")) != null -> {
             return xaAirVArgsAnyInMapP(xaAirInstArgs(inst), hptrs)
         }
         else -> {
@@ -1183,9 +1183,9 @@ fun xaAirVHeapPtrInsts(insts: Any?, i: Any?, n: Any?, m: Any?, changed: Any?): A
     } else {
         val inst = xaAirVInstAt(insts, i)
         val dsts = xaAirInstDsts(inst)
-        if (pairp(dsts) && xaAirVInstDefinesHeapPtrP(inst, m) != null) {
+        if (pairp(dsts) && (xaAirVInstDefinesHeapPtrP(inst, m)) != null) {
             val dnm = xaAirVDstName(dsts.first)
-            if (!(xaSbHasP(dnm, m) != null)) {
+            if (!((xaSbHasP(dnm, m)) != null)) {
                 return xaAirVHeapPtrInsts(insts, i + 1L, n, xaSbPut(dnm, true, m), true)
             } else {
                 return xaAirVHeapPtrInsts(insts, i + 1L, n, m, changed)
@@ -1204,8 +1204,8 @@ fun xaAirVHeapPtrEdgeParams(argOps: Any?, params: Any?, hptrs: Any?, changed: An
         val aop = argOps.first
         val pname = xaAirVParamName(params.first)
         if (xaAirVOpTag(aop) == "var" &&
-            xaSbHasP(xaAirVOpArg1(aop), hptrs) != null &&
-            !(xaSbHasP(pname, hptrs) != null)) {
+            (xaSbHasP(xaAirVOpArg1(aop), hptrs)) != null &&
+            !((xaSbHasP(pname, hptrs)) != null)) {
             return xaAirVHeapPtrEdgeParams(argOps.second, params.second, xaSbPut(pname, true, hptrs), true)
         } else {
             return xaAirVHeapPtrEdgeParams(argOps.second, params.second, hptrs, changed)
@@ -1303,7 +1303,7 @@ fun xaAirVAnyOpIsValP(ops: Any?, valtbl: Any?): Any? {
         ops == null -> {
             return null
         }
-        xaAirVTypeIsP(xaAirVOpType(ops.first, valtbl), "val") != null -> {
+        (xaAirVTypeIsP(xaAirVOpType(ops.first, valtbl), "val")) != null -> {
             return true
         }
         else -> {
@@ -1327,14 +1327,14 @@ fun xaAirVCheckWbInst(inst: Any?, valtbl: Any?, hptrs: Any?, yset: Any?, emitP: 
             val rem = if (hasTy != null) args.second else args
             val baseOp = if (pairp(rem)) rem.first else null
             val valOps = xaAirVWbValOps(opstr, args)
-            val isValStore = (xaAirVTypeIsP(mty, "val") != null || xaAirVAnyOpIsValP(valOps, valtbl) != null)
+            val isValStore = ((xaAirVTypeIsP(mty, "val")) != null || (xaAirVAnyOpIsValP(valOps, valtbl)) != null)
             if (isValStore == null || !(xaAirVOpTag(baseOp) == "var")) {
                 return errs
             } else {
                 val bname = xaAirVOpArg1(baseOp)
                 val bty = xaAirVValType(bname, valtbl)
-                val needsYoung = (xaAirVTypeIsP(bty, "val") != null || xaSbHasP(bname, hptrs) != null)
-                if (needsYoung != null && !(xaSbHasP(bname, yset) != null)) {
+                val needsYoung = ((xaAirVTypeIsP(bty, "val")) != null || (xaSbHasP(bname, hptrs)) != null)
+                if (needsYoung != null && !((xaSbHasP(bname, yset)) != null)) {
                     return xaAirVPushErr(
                         errs,
                         fnName,
@@ -1376,10 +1376,10 @@ fun xaAirVCheckYoungDsts(dsts: Any?, opstr: Any?, args: Any?, valtbl: Any?, inst
     } else {
         val dname = xaAirVDstName(dsts.first)
         val vfacts = xaAirVValFacts(dname, valtbl)
-        val hasY = (xaAirVHasFactP(vfacts, "young") != null ||
-            xaAirVHasFactP(instFacts, "young") != null ||
+        val hasY = ((xaAirVHasFactP(vfacts, "young")) != null ||
+            (xaAirVHasFactP(instFacts, "young")) != null ||
             (opstr == "h.refine" && xaAirVArgsHaveYoungFactP(args) != null))
-        if (hasY != null && !(xaSbHasP(dname, yset) != null)) {
+        if (hasY != null && !((xaSbHasP(dname, yset)) != null)) {
             return xaAirVCheckYoungDsts(
                 dsts.second,
                 opstr,
@@ -1422,7 +1422,7 @@ fun xaAirVStepYoungInsts(insts: Any?, i: Any?, n: Any?, yset: Any?, valtbl: Any?
         val src = xaAirInstSrc(inst)
         val flags = xaAirVOpFlags(xaAirOpInfo(op))
         val e1 = if (privP != null) errs else xaAirVCheckWbInst(inst, valtbl, hptrs, yset, emitP, fnName, blkName, errs)
-        val killsY = (xaAirVSafepointOpP(inst, opstr, flags, fnMap, privP) != null ||
+        val killsY = ((xaAirVSafepointOpP(inst, opstr, flags, fnMap, privP)) != null ||
             !((flags and 96L) == 0L) ||
             opstr == "h.arena.enter" ||
             opstr == "h.arena.exit")
@@ -1445,7 +1445,7 @@ fun xaAirVStepYoungInsts(insts: Any?, i: Any?, n: Any?, yset: Any?, valtbl: Any?
                     if (pairp(dsts) &&
                         pairp(args) &&
                         xaAirVOpTag(args.first) == "var" &&
-                        xaSbHasP(xaAirVOpArg1(args.first), y1) != null) {
+                        (xaSbHasP(xaAirVOpArg1(args.first), y1)) != null) {
                         xaSbPut(xaAirVDstName(dsts.first), true, y1)
                     } else {
                         y1
@@ -1481,7 +1481,7 @@ fun xaAirVYoungEdgeParams(argOps: Any?, params: Any?, yout: Any?, m: Any?): Any?
     } else {
         val aop = argOps.first
         val pname = xaAirVParamName(params.first)
-        if (xaAirVOpTag(aop) == "var" && xaSbHasP(xaAirVOpArg1(aop), yout) != null) {
+        if (xaAirVOpTag(aop) == "var" && (xaSbHasP(xaAirVOpArg1(aop), yout)) != null) {
             return xaAirVYoungEdgeParams(argOps.second, params.second, yout, xaSbPut(pname, true, m))
         } else {
             return xaAirVYoungEdgeParams(argOps.second, params.second, yout, m)
@@ -1567,7 +1567,7 @@ fun xaAirVYoungDfLoop(wl: Any?, inWl: Any?, blocks: Any?, succsM: Any?, inEdgesM
         val oldYoutH = xaSbGet(b, youtM)
         val needRun = (oldYoutH == null ||
             oldYinH == null ||
-            !(xaAirVSetEqP(oldYinH.second, newYin, orderedVars) != null))
+            !((xaAirVSetEqP(oldYinH.second, newYin, orderedVars)) != null))
         if (needRun == null) {
             return xaAirVYoungDfLoop(
                 remWl, remIwl, blocks, succsM, inEdgesM, yinM, youtM, valtbl, hptrs, fnMap,
@@ -1591,7 +1591,7 @@ fun xaAirVYoungDfLoop(wl: Any?, inWl: Any?, blocks: Any?, succsM: Any?, inEdgesM
             )
             val newYout = sres.first
             val succs = xaSbGetVal(b, succsM)
-            val wp = if (oldYoutH == null || !(xaAirVSetEqP(oldYoutH.second, newYout, orderedVars) != null)) xaAirVWlPushList(succs, remWl, remIwl) else Pair(remWl, remIwl)
+            val wp = if (oldYoutH == null || !((xaAirVSetEqP(oldYoutH.second, newYout, orderedVars)) != null)) xaAirVWlPushList(succs, remWl, remIwl) else Pair(remWl, remIwl)
             return xaAirVYoungDfLoop(
                 wp.first,
                 wp.second,
@@ -1619,8 +1619,8 @@ fun xaAirVCheckYoungBlkParams(params: Any?, yin: Any?, valtbl: Any?, fnName: Any
         val nm = xaAirVParamName(p)
         val pfacts = xaAirVParamFacts(p)
         val vfacts = xaAirVValFacts(nm, valtbl)
-        val hasY = (xaAirVHasFactP(pfacts, "young") != null || xaAirVHasFactP(vfacts, "young") != null)
-        if (hasY != null && !(xaSbHasP(nm, yin) != null)) {
+        val hasY = ((xaAirVHasFactP(pfacts, "young")) != null || (xaAirVHasFactP(vfacts, "young")) != null)
+        if (hasY != null && !((xaSbHasP(nm, yin)) != null)) {
             return xaAirVCheckYoungBlkParams(
                 params.second,
                 yin,
@@ -1649,7 +1649,7 @@ fun xaAirVYoungEmitBlks(blocks: Any?, b: Any?, nb: Any?, rpoNum: Any?, yinM: Any
         val blk = xaAirVBlkAt(blocks, b)
         val bname = xaAirBlkName(blk)
         val yin = run {
-            if (!(xaSbHasP(b, rpoNum) != null)) {
+            if (!((xaSbHasP(b, rpoNum)) != null)) {
                 emptyMap()
             } else {
                 val h = xaSbGet(b, yinM)
@@ -1725,7 +1725,7 @@ fun xaAirVCheckP1Vars(vars: Any?, poisoned: Any?, emitP: Any?, fnName: Any?, blk
         return errs
     } else {
         val vn = vars.first
-        if (!(xaSbHasP(vn, poisoned) != null)) {
+        if (!((xaSbHasP(vn, poisoned)) != null)) {
             return xaAirVCheckP1Vars(vars.second, poisoned, emitP, fnName, blkName, src, errs)
         } else {
             return xaAirVCheckP1Vars(
@@ -1753,7 +1753,7 @@ fun xaAirVCheckP1CallPtrs(vars: Any?, defd: Any?, emitP: Any?, opstr: Any?, fnNa
         return errs
     } else {
         val vn = vars.first
-        if (!(xaSbHasP(vn, defd) != null)) {
+        if (!((xaSbHasP(vn, defd)) != null)) {
             return xaAirVCheckP1CallPtrs(vars.second, defd, emitP, opstr, fnName, blkName, src, errs)
         } else {
             return xaAirVCheckP1CallPtrs(
@@ -1782,7 +1782,7 @@ fun xaAirVPoisonAll(keys: Any?, defd: Any?, poisoned: Any?): Any? {
         return poisoned
     } else {
         val k = keys.first
-        if (!(xaSbHasP(k, defd) != null)) {
+        if (!((xaSbHasP(k, defd)) != null)) {
             return xaAirVPoisonAll(keys.second, defd, poisoned)
         } else {
             return xaAirVPoisonAll(keys.second, defd, xaSbPut(k, true, poisoned))
@@ -1796,7 +1796,7 @@ fun xaAirVAddPtrDsts(dsts: Any?, defd: Any?): Any? {
         return defd
     } else {
         val d = dsts.first
-        val nd = if (xaAirVTypeIsP(xaAirVDstType(d), "ptr") != null) xaSbPut(xaAirVDstName(d), true, defd) else defd
+        val nd = if ((xaAirVTypeIsP(xaAirVDstType(d), "ptr")) != null) xaSbPut(xaAirVDstName(d), true, defd) else defd
         return xaAirVAddPtrDsts(dsts.second, nd)
     }
 }
@@ -1807,7 +1807,7 @@ fun xaAirVPoisonPtrDsts(dsts: Any?, poisoned: Any?): Any? {
         return poisoned
     } else {
         val d = dsts.first
-        val np = if (xaAirVTypeIsP(xaAirVDstType(d), "ptr") != null) xaSbPut(xaAirVDstName(d), true, poisoned) else poisoned
+        val np = if ((xaAirVTypeIsP(xaAirVDstType(d), "ptr")) != null) xaSbPut(xaAirVDstName(d), true, poisoned) else poisoned
         return xaAirVPoisonPtrDsts(dsts.second, np)
     }
 }
@@ -1821,10 +1821,10 @@ fun xaAirVP1MemKey(): Any? {
 // True when a store or atomic writes a live SSA ptr (a member of `defd`) into memory.
 fun xaAirVP1StoresPtrP(opstr: Any?, args: Any?, defd: Any?): Any? {
     return (xaAirVPtrMemStoreOpP(opstr) != null &&
-        run {
+        (run {
             val v = xaAirVLastArg(args)
-            (xaAirVOpTag(v) == "var" && xaSbHasP(xaAirVOpArg1(v), defd) != null)
-        } != null)
+            (xaAirVOpTag(v) == "var" && (xaSbHasP(xaAirVOpArg1(v), defd)) != null)
+        }) != null)
 }
 
 // True iff every block in vector `blks[i..n)` already holds vector-form instructions.
@@ -1908,7 +1908,7 @@ fun xaAirVP1Run(fn: Any?, rpoNum: Any?, rstackM: Any?, fnMap: Any?, privP: Any?,
             1L,
             null
         )
-        if (!(nth(2L, c1) != null)) {
+        if (!((nth(2L, c1)) != null)) {
             return errs
         } else {
             val pmap = nth(0L, c1)
@@ -1940,8 +1940,8 @@ fun xaAirVP1EdgeParams(argOps: Any?, params: Any?, dout: Any?, pout: Any?, dacc:
         val pname = xaAirVParamName(params.first)
         if (xaAirVOpTag(aop) == "var") {
             val anm = xaAirVOpArg1(aop)
-            val d2 = if (!(xaSbHasP(anm, dout) != null)) dacc else xaSbPut(pname, true, dacc)
-            val p2 = if (!(xaSbHasP(anm, pout) != null)) pacc else xaSbPut(pname, true, pacc)
+            val d2 = if (!((xaSbHasP(anm, dout)) != null)) dacc else xaSbPut(pname, true, dacc)
+            val p2 = if (!((xaSbHasP(anm, pout)) != null)) pacc else xaSbPut(pname, true, pacc)
             return xaAirVP1EdgeParams(argOps.second, params.second, dout, pout, d2, p2)
         } else {
             return xaAirVP1EdgeParams(argOps.second, params.second, dout, pout, dacc, pacc)
@@ -1970,8 +1970,8 @@ fun xaAirVP1PropEdges(edges: Any?, dout: Any?, pout: Any?, blocks: Any?, dinM: A
         val newD = if (seenP == null) edgeD else xaAirVSetUnion(oldDh.second, edgeD, orderedVars)
         val newP = if (seenP == null) edgeP else xaAirVSetUnion(oldPh.second, edgeP, orderedVars)
         val changed = (seenP == null ||
-            xaAirVSetGrewP(oldDh.second, newD) != null ||
-            xaAirVSetGrewP(oldPh.second, newP) != null)
+            (xaAirVSetGrewP(oldDh.second, newD)) != null ||
+            (xaAirVSetGrewP(oldPh.second, newP)) != null)
         val wp = if (changed != null) xaAirVWlPush(tb, wl, inWl) else Pair(wl, inWl)
         return xaAirVP1PropEdges(
             edges.second,
@@ -2317,7 +2317,7 @@ fun xaAirVCheckReqOffs(req: Any?, wmap: Any?, anyP: Any?, pname: Any?, fnName: A
         }
         else -> {
             val off = req.first
-            if (!(xaSbHasP(off, wmap) != null)) {
+            if (!((xaSbHasP(off, wmap)) != null)) {
                 return xaAirVCheckReqOffs(
                     req.second,
                     wmap,
@@ -2352,7 +2352,7 @@ fun xaAirVEmitUntaggedErrs(keys: Any?, untagged: Any?, msgSfx: Any?, fnName: Any
         return errs
     } else {
         val k = keys.first
-        if (!(xaSbHasP(k, untagged) != null)) {
+        if (!((xaSbHasP(k, untagged)) != null)) {
             return xaAirVEmitUntaggedErrs(keys.second, untagged, msgSfx, fnName, blkName, src, errs)
         } else {
             return xaAirVEmitUntaggedErrs(
@@ -2374,7 +2374,7 @@ fun xaAirVCheckAllocImmArgs(opstr: Any?, args: Any?, valtbl: Any?, dataMap: Any?
     val a1 = if (pairp(args) && pairp(args.second)) nth(1L, args) else null
     val a2 = if (pairp(args) && pairp(args.second) && pairp(args.second.second)) nth(2L, args) else null
     val isFill = opstr == "l.alloc.fill"
-    val fillValP = (isFill != null && xaAirVOpIsValP(a2, valtbl, dataMap) != null)
+    val fillValP = (isFill != null && (xaAirVOpIsValP(a2, valtbl, dataMap)) != null)
     val hasSz = xaAirVOpTag(a0) == "imm-i"
     val sz = if (hasSz != null) xaAirVOpArg1(a0) else null
     val e1 = run {
@@ -2420,7 +2420,7 @@ fun xaAirVCheckAllocImmArgs(opstr: Any?, args: Any?, valtbl: Any?, dataMap: Any?
             val hsz = (hdr - kind) / 256L
             val ea = if (xaAirVHdrKindValidP(kind) != null) e1 else xaAirVPushErr(e1, fnName, blkName, src, opstr + " unknown header kind " + kind.toString())
             val ea2 = run {
-                if (xaAirVHdrKindValidP(kind) != null && !(xaAirVHdrKindSizeOkP(kind, hsz) != null)) {
+                if (xaAirVHdrKindValidP(kind) != null && !((xaAirVHdrKindSizeOkP(kind, hsz)) != null)) {
                     xaAirVPushErr(
                         ea,
                         fnName,
@@ -2518,8 +2518,8 @@ fun xaAirVCheckUntaggedStore(opstr: Any?, args: Any?, st: Any?, valtbl: Any?, da
     val offOp = nth(2L, mops)
     val valOp = nth(3L, mops)
     val vty = xaAirVOpType(valOp, valtbl)
-    val valStoreOk = ((opstr == "l.store.wb" || mty == null || xaAirVTypeIsP(mty, "val") != null) &&
-        xaAirVOpIsValP(valOp, valtbl, dataMap) != null)
+    val valStoreOk = ((opstr == "l.store.wb" || mty == null || (xaAirVTypeIsP(mty, "val")) != null) &&
+        (xaAirVOpIsValP(valOp, valtbl, dataMap)) != null)
     val hdr = st.first
     val wmap = nth(1L, st)
     val pref = nth(2L, st)
@@ -2576,7 +2576,7 @@ fun xaAirVCheckUntaggedStore(opstr: Any?, args: Any?, st: Any?, valtbl: Any?, da
                     }
                     return Pair(st, e1)
                 }
-                (hasHdr != null && xaAirVHdrRangeHitsValP(kind, hsz, off, sw) != null) -> {
+                (hasHdr != null && (xaAirVHdrRangeHitsValP(kind, hsz, off, sw)) != null) -> {
                     if (valStoreOk != null && sw == 8L && (off % 8L) == 0L) {
                         return Pair(listOf(hdr, xaSbPut(off, true, wmap), pref), errs)
                     } else {
@@ -2604,7 +2604,7 @@ fun xaAirVCheckUntaggedStore(opstr: Any?, args: Any?, st: Any?, valtbl: Any?, da
                 (privP == null && hasHdr != null && kind == 104L && off < 16L) -> {
                     if (off == 8L &&
                         sw == 8L &&
-                        xaAirVTypeIsP(vty, "i64") != null &&
+                        (xaAirVTypeIsP(vty, "i64")) != null &&
                         xaAirVOpTag(valOp) == "imm-i" &&
                         xaAirVOpArg1(valOp) >= 0L &&
                         xaAirVOpArg1(valOp) <= ((hsz - 16L) / 8L)) {
@@ -2674,7 +2674,7 @@ fun xaAirVStepAllocInsts(insts: Any?, i: Any?, n: Any?, rstk: Any?, untagged: An
                     pairp(args) &&
                     pairp(args.second) &&
                     pairp(args.second.second) &&
-                    xaAirVOpIsValP(nth(2L, args), valtbl, dataMap) != null)
+                    (xaAirVOpIsValP(nth(2L, args), valtbl, dataMap)) != null)
                 val u2 = if (pairp(dsts)) xaSbPut(xaAirVDstName(dsts.first), listOf(hdr, emptyMap(), prefilled), u1) else u1
                 return xaAirVStepAllocInsts(
                     insts,
@@ -2784,7 +2784,7 @@ fun xaAirVStepAllocInsts(insts: Any?, i: Any?, n: Any?, rstk: Any?, untagged: An
                                 hdr >= 0L &&
                                 (hdr % 8L) == 0L &&
                                 (hdr % 256L) == 104L &&
-                                !(xaSbHasP("vec-len-ok", nth(1L, st)) != null)) {
+                                !((xaSbHasP("vec-len-ok", nth(1L, st))) != null)) {
                                 xaAirVPushErr(
                                     eTag,
                                     fnName,
@@ -2796,7 +2796,7 @@ fun xaAirVStepAllocInsts(insts: Any?, i: Any?, n: Any?, rstk: Any?, untagged: An
                                 eTag
                             }
                         }
-                        val req = if (nth(2L, st) != null) null else xaAirVReqInitOffsets(hdr)
+                        val req = if ((nth(2L, st)) != null) null else xaAirVReqInitOffsets(hdr)
                         xaAirVCheckReqOffs(req, nth(1L, st), nth(2L, st), pname, fnName, blkName, src, eVlen)
                     }
                 }
@@ -2823,7 +2823,7 @@ fun xaAirVStepAllocInsts(insts: Any?, i: Any?, n: Any?, rstk: Any?, untagged: An
                 val e0 = run {
                     if (wbase != null &&
                         xaAirVOpTag(wbase) == "var" &&
-                        xaSbHasP(xaAirVOpArg1(wbase), untagged) != null) {
+                        (xaSbHasP(xaAirVOpArg1(wbase), untagged)) != null) {
                         xaAirVPushErr(
                             errs,
                             fnName,
@@ -2908,7 +2908,7 @@ fun xaAirVAllocMergeWmapLoop(offs: Any?, w1: Any?, w2: Any?, acc: Any?): Any? {
         return acc
     } else {
         val off = offs.first
-        if (xaSbHasP(off, w1) != null && xaSbHasP(off, w2) != null) {
+        if ((xaSbHasP(off, w1)) != null && (xaSbHasP(off, w2)) != null) {
             return xaAirVAllocMergeWmapLoop(offs.second, w1, w2, xaSbPut(off, true, acc))
         } else {
             return xaAirVAllocMergeWmapLoop(offs.second, w1, w2, acc)
@@ -2939,7 +2939,7 @@ fun xaAirVAllocMergeOne(st1: Any?, st2: Any?): Any? {
     val w1 = nth(1L, st1)
     val w2 = nth(1L, st2)
     val w = xaAirVAllocMergeWmapLoop(mapKeys(w1), w1, w2, emptyMap())
-    val anyp = (nth(2L, st1) != null && nth(2L, st2) != null)
+    val anyp = ((nth(2L, st1)) != null && (nth(2L, st2)) != null)
     return listOf(hdr, w, anyp)
 }
 
@@ -2986,7 +2986,7 @@ fun xaAirVAllocEqLoop(keys: Any?, u1: Any?, u2: Any?): Any? {
             else -> {
                 if (s1.first == s2.first &&
                     nth(2L, s1) == nth(2L, s2) &&
-                    xaAirVAllocWmapEqP(nth(1L, s1), nth(1L, s2)) != null) {
+                    (xaAirVAllocWmapEqP(nth(1L, s1), nth(1L, s2))) != null) {
                     return xaAirVAllocEqLoop(keys.second, u1, u2)
                 } else {
                     return null
@@ -3061,7 +3061,7 @@ fun xaAirVAllocPropEdges(edges: Any?, uout: Any?, blocks: Any?, uinM: Any?, wl: 
                 }
             }
         }
-        val changed = (oldH == null || !(xaAirVAllocEqP(oldH.second, newU, orderedVars) != null))
+        val changed = (oldH == null || !((xaAirVAllocEqP(oldH.second, newU, orderedVars)) != null))
         val wp = if (changed != null) xaAirVWlPush(tb, wl, inWl) else Pair(wl, inWl)
         return xaAirVAllocPropEdges(
             edges.second,
@@ -3147,7 +3147,7 @@ fun xaAirVAllocEmitBlks(blocks: Any?, b: Any?, nb: Any?, rpoNum: Any?, rstackM: 
         val rh = xaSbGet(b, rstackM)
         val rstk = if (rh == null) null else rh.second
         val ui = run {
-            if (!(xaSbHasP(b, rpoNum) != null)) {
+            if (!((xaSbHasP(b, rpoNum)) != null)) {
                 emptyMap()
             } else {
                 val h = xaSbGet(b, uinM)
@@ -3230,7 +3230,7 @@ fun xaAirVSeedPtrParams(params: Any?, valtbl: Any?, acc: Any?): Any? {
         val nm = xaAirVParamName(p)
         val ty = xaAirVParamType(p)
         val vty = xaAirVValType(nm, valtbl)
-        val nacc = if (xaAirVTypeIsP(ty, "ptr") != null || xaAirVTypeIsP(vty, "ptr") != null) xaSbPut(nm, true, acc) else acc
+        val nacc = if ((xaAirVTypeIsP(ty, "ptr")) != null || (xaAirVTypeIsP(vty, "ptr")) != null) xaSbPut(nm, true, acc) else acc
         return xaAirVSeedPtrParams(params.second, valtbl, nacc)
     }
 }
@@ -3285,7 +3285,7 @@ fun xaAirVCheckP1AndAlloc(fn: Any?, rpoNum: Any?, rstackM: Any?, fnMap: Any?, pr
 // Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op.
 fun xaAirVVarConsumedP(vn: Any?, consumed: Any?, valtbl: Any?, blocks: Any?): Any? {
     val root = xaAirVRefineRoot(vn, valtbl, blocks, emptyMap(), 0L)
-    return (xaSbHasP(vn, consumed) != null || xaSbHasP(root, consumed) != null)
+    return ((xaSbHasP(vn, consumed)) != null || (xaSbHasP(root, consumed)) != null)
 }
 
 // Emits diagnostics when an instruction or terminator reads a value already consumed by a reuse op.
@@ -3400,7 +3400,7 @@ fun xaAirVStepConsumeInsts(insts: Any?, i: Any?, n: Any?, rstk: Any?, consumed: 
                 if (pairp(cargs) && xaAirVOpTag(cargs.first) == "var") {
                     val xnm = xaAirVOpArg1(cargs.first)
                     val ea = run {
-                        if (xaAirVChainHasFactLoop(xnm, "unique", valtbl, blocks, emptyMap(), 0L) != null &&
+                        if ((xaAirVChainHasFactLoop(xnm, "unique", valtbl, blocks, emptyMap(), 0L)) != null &&
                             (xaAirVValConstOriginLoop(xnm, valtbl, blocks, emptyMap(), 0L)) == null) {
                             e1
                         } else {
@@ -3415,7 +3415,7 @@ fun xaAirVStepConsumeInsts(insts: Any?, i: Any?, n: Any?, rstk: Any?, consumed: 
                     }
                     val restVars = xaAirVCollectVarsWl(cargs.second, null)
                     val eb = run {
-                        if (xaAirVInListP(xnm, restVars) != null) {
+                        if ((xaAirVInListP(xnm, restVars)) != null) {
                             xaAirVPushErr(
                                 ea,
                                 fnName,
@@ -3573,7 +3573,7 @@ fun xaAirVConsumeEdgeParams(argOps: Any?, params: Any?, cout: Any?, valtbl: Any?
         val aop = argOps.first
         val pname = xaAirVParamName(params.first)
         if (xaAirVOpTag(aop) == "var" &&
-            xaAirVVarConsumedP(xaAirVOpArg1(aop), cout, valtbl, blocks) != null) {
+            (xaAirVVarConsumedP(xaAirVOpArg1(aop), cout, valtbl, blocks)) != null) {
             return xaAirVConsumeEdgeParams(
                 argOps.second,
                 params.second,
@@ -3601,7 +3601,7 @@ fun xaAirVConsumeProp(edges: Any?, cout: Any?, blocks: Any?, cinM: Any?, wl: Any
         val edgeC = xaAirVConsumeEdgeParams(argOps, tparams, cout, valtbl, blocks, cclean)
         val oldH = xaSbGet(tb, cinM)
         val newC = if (oldH == null) edgeC else xaAirVSetUnion(oldH.second, edgeC, orderedVars)
-        val changed = (oldH == null || xaAirVSetGrewP(oldH.second, newC) != null)
+        val changed = (oldH == null || (xaAirVSetGrewP(oldH.second, newC)) != null)
         val wp = if (changed != null) xaAirVWlPush(tb, wl, inWl) else Pair(wl, inWl)
         return xaAirVConsumeProp(
             edges.second,
@@ -3721,7 +3721,7 @@ fun xaAirVConsumeEmitBlks(blocks: Any?, b: Any?, nb: Any?, rpoNum: Any?, rstackM
         val rh = xaSbGet(b, rstackM)
         val rstk = if (rh == null) null else rh.second
         val ci = run {
-            if (!(xaSbHasP(b, rpoNum) != null)) {
+            if (!((xaSbHasP(b, rpoNum)) != null)) {
                 emptyMap()
             } else {
                 val h = xaSbGet(b, cinM)
@@ -3926,7 +3926,7 @@ fun xaAirM4aCheckRejectMsg(cases: Any?, privOpt: Any?, errs: Any?): Any? {
                     vr.first != null -> {
                         Pair(tag + ": expected reject, got pass", errs)
                     }
-                    xaAirM4aErrsHaveP(nth(1L, vr), nth(2L, c)) != null -> {
+                    (xaAirM4aErrsHaveP(nth(1L, vr), nth(2L, c))) != null -> {
                         errs
                     }
                     else -> {
@@ -4704,7 +4704,7 @@ fun xaAirM4aEffCapsCloStage(errs: Any?): Any? {
             !(vt.first != null) -> {
                 Pair("effcap-ext-dyn-thunk: expected pass, got " + (nth(1L, vt)).toString(), errs)
             }
-            (vs.first != null || !(xaAirM4aErrsHaveP(nth(1L, vs), "call mk: requires 1") != null)) -> {
+            (vs.first != null || !((xaAirM4aErrsHaveP(nth(1L, vs), "call mk: requires 1")) != null)) -> {
                 Pair("effcap-ext-sibling: expected call mk: requires 1, got " + (nth(1L, vs)).toString(), errs)
             }
             else -> {
@@ -4902,7 +4902,7 @@ private fun xaAirM4aListP1Stage(acc: Any?): Any? {
     val e1 = run {
         if (pairp(rBad) &&
             rBad.first == null &&
-            xaAirM4aErrsHaveP(nth(1L, rBad), "Rule P1 violation: ptr p1 used after a safepoint") != null) {
+            (xaAirM4aErrsHaveP(nth(1L, rBad), "Rule P1 violation: ptr p1 used after a safepoint")) != null) {
             acc
         } else {
             Pair(listOf("list-form-p1-reject", rBad), acc)
@@ -5141,7 +5141,7 @@ fun xaAirW13bSelftest(): Any? {
                 nth(0L, rec0) == "abi-desc" &&
                 stringp(wsym) &&
                 wsym.size > 24L &&
-                stringEqAt(wsym, 0L, "__air_w_") != null &&
+                (stringEqAt(wsym, 0L, "__air_w_")) != null &&
                 sub(wsym, wsym.size - 5L, wsym.size) == "_pt-x" &&
                 nth(2L, rec0) == listOf("params", listOf(0L, "f64", "fp", "xmm0")) &&
                 nth(3L, rec0) == listOf("rets", listOf(0L, "f64", "fp", "xmm0")) &&

@@ -71,7 +71,7 @@ func xalStPrepBytes(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 let hasBytes = xalStrContainsP(leanCode, "(AVal.str ([97] : List UInt8))")
                 let extra = "\n-- Exact fxmulhi and byte-string model kernel checks\n" + xalStBytesFxmulhiThms() + xalStBytesLoadThms() + xalStBytesBuilderThms() + xalStBytesAxiomLines(xalStBytesThmNames(), nil)
                 let fullLean = leanCode + xalStLeanModelScope("BytesTest") + extra
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return ["run", [["bytes", lpath]], [lpath, dcnt, lcnt, hasTyped, hasBytes, noSorrySrc]]
             }
@@ -99,7 +99,7 @@ func xalStFinishBytes(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: A
         return xalStReport(
             "bytes-fxmulhi-exact-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(xalProperListLen(xalStBytesThmNames())) + " defuns=" + String(st[1]) + " lean_lines=" + String(st[2]) : "rc=" + String(rc) + " typed=" + (st[3] != nil ? "t" : "nil") + " bytes=" + (st[4] != nil ? "t" : "nil") + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(xalProperListLen(xalStBytesThmNames())) + " defuns=" + String(st[1]) + " lean_lines=" + String(st[2]) : "rc=" + String(rc) + " typed=" + ((st[3] != nil ? "t" : "nil")) + " bytes=" + ((st[4] != nil ? "t" : "nil")) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }

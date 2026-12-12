@@ -3786,7 +3786,11 @@ def xa_air_ipa_lr_insts(insts, i: int, n: int, valtbl, cands, lpres, rlen_m, rrn
                 )((None if (head(vr) is None) else (head(vr) * 8)), (None if (tail(vr) is None) else (tail(vr) * 8))) if pairp(vr) else rm))
         )(xa_air_ipa_lr_val_rng(head(args), vrm1)) if (al_equal(op, "l.val.bits") and pairp(args)) else ((
             lambda lv:
-                (map_put(rm, d0, sym("bot")) if al_eq(lv, sym("top")) else (map_put(rm, d0, cons(tail(lv), tail(lv))) if (pairp(lv) and al_eq(head(lv), sym("len"))) else rm))
+                (
+                    map_put(rm, d0, cons(tail(lv), tail(lv)))
+                    if (pairp(lv) and al_eq(head(lv), sym("len")))
+                    else (map_del(rm, d0) if (d0 in rm) else rm)
+                )
         )(xa_air_ipa_lr_val_len(nth(1, args), lm1)) if (al_equal(op, "l.load") and
             al_num_eq(xa_list_len(args), 3) and
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) and

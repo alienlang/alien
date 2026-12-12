@@ -37,7 +37,7 @@ func xaMpatRecItems(_ args: Any?, _ acc: Any?) -> Any? {
         return (reverse(acc), nil)
     } else if pairp(args) == nil {
         fatalError("Match error: &open must end a record pattern")
-    } else if xaRecSymIsP(args.0, "&open") != nil {
+    } else if (xaRecSymIsP(args.0, "&open")) != nil {
         if args.1 == nil {
             return (reverse(acc), true)
         } else {
@@ -55,7 +55,9 @@ func xaMpatBadField(_ it: Any?) -> Any? {
 
 /// True for `t` and `nil`, the literal patterns that may never bind.
 func xaMpatTnilP(_ x: Any?) -> Any? {
-    return (x == nil || x == true || (symbolp(x) && xaStrIn(stringDowncase(String(x)), "t", "nil") != nil))
+    return (x == nil ||
+        x == true ||
+        (symbolp(x) && (xaStrIn(stringDowncase(String(x)), "t", "nil")) != nil))
 }
 
 /// Rejects a pun or a defaulted binder that would bind `t` or `nil`.
@@ -88,16 +90,16 @@ func xaMpatParseField(_ it: Any?) -> Any? {
             fatalError("Match error: record pattern key must be a keyword symbol, got " + formatSexp(k))
         } else if n == 1 {
             let nm = stringDowncase(sub(kstr, 1, Int64(kstr.count)))
-            if xaStrIn(nm, "t", "nil") != nil {
+            if (xaStrIn(nm, "t", "nil")) != nil {
                 return xaMpatTnilErr(it, kstr, nm)
             } else {
                 return [kstr, "req", stringToSymbol(nm), nil, true]
             }
         } else if (n == 2 && (xaRecSymIsP(nth(1, it), ":opt")) == nil) {
             return [kstr, "req", nth(1, it), nil]
-        } else if (n == 3 && xaRecSymIsP(nth(1, it), ":opt") != nil) {
+        } else if (n == 3 && (xaRecSymIsP(nth(1, it), ":opt")) != nil) {
             return [kstr, "opt", nth(2, it), nil]
-        } else if (n == 4 && xaRecSymIsP(nth(1, it), ":opt") != nil) {
+        } else if (n == 4 && (xaRecSymIsP(nth(1, it), ":opt")) != nil) {
             return xaMpatParseDflt(it, kstr)
         } else {
             return xaMpatBadField(it)
@@ -214,13 +216,13 @@ func xaMpatChkVarBinders(_ fs: Any?, _ stbl: Any?) -> Any? {
         return true
     } else if ({
         let f = fs.0
-        return ((nth(4, f) != nil || nth(1, f) == "dflt") &&
+        return (((nth(4, f)) != nil || nth(1, f) == "dflt") &&
             symbolp(nth(2, f)) &&
             (nth(2, f)) != nil &&
             pairp(xaSbGetVal("__data_var:" + stringDowncase(String(nth(2, f))), stbl)))
     }()) != nil {
         let f = fs.0
-        if nth(4, f) != nil {
+        if (nth(4, f)) != nil {
             fatalError("Match error: record pattern pun (" + f.0 + ") names a variant; write (" + f.0 + " name)")
         } else {
             fatalError("Match error: record pattern default for " + f.0 + " needs a binder or _ (a variant is not a binder)")
@@ -372,7 +374,7 @@ func xaMpatRecompose(_ data: Any?, _ kids: Any?) -> Any? {
         return [nth(1, data), kids.0, nth(2, data)]
     } else if kind == "rec" {
         let items = xaMpatFieldItems(nth(2, data), kids, nil)
-        return (nth(1, data), (nth(3, data) != nil ? xaAppendFast(items, ["&open"]) : items))
+        return (nth(1, data), ((nth(3, data)) != nil ? xaAppendFast(items, ["&open"]) : items))
     } else {
         return (nth(1, data), kids)
     }
@@ -479,19 +481,19 @@ func xaMpatFixTest(_ v: Any?) -> Any? {
 func xaMpatTtPrim(_ nm: Any?, _ v: Any?) -> Any? {
     if nm == "any" {
         return true
-    } else if xaStrIn(nm, "i64", "fixnum") != nil {
+    } else if (xaStrIn(nm, "i64", "fixnum")) != nil {
         return xaMpatFixTest(v)
-    } else if xaStrIn(nm, "int", "integer") != nil {
+    } else if (xaStrIn(nm, "int", "integer")) != nil {
         return ["and", ["__xa_b_numberp", v], ["__xa_b_not", ["__xa_b_f64p", v]]]
-    } else if xaStrIn(nm, "num", "number") != nil {
+    } else if (xaStrIn(nm, "num", "number")) != nil {
         return ["or", ["__xa_b_numberp", v], ["__xa_b_f64p", v]]
-    } else if xaStrIn(nm, "f64", "float") != nil {
+    } else if (xaStrIn(nm, "f64", "float")) != nil {
         return ["__xa_b_f64p", v]
-    } else if xaStrIn(nm, "str", "string") != nil {
+    } else if (xaStrIn(nm, "str", "string")) != nil {
         return ["__xa_b_stringp", v]
-    } else if xaStrIn(nm, "sym", "symbol") != nil {
+    } else if (xaStrIn(nm, "sym", "symbol")) != nil {
         return ["__xa_b_symbolp", v]
-    } else if xaStrIn(nm, "bool", "boolean") != nil {
+    } else if (xaStrIn(nm, "bool", "boolean")) != nil {
         return ["or", ["__xa_b_eq", v, ["quote", true]], ["__xa_b_null", v]]
     } else if nm == "nil" {
         return ["__xa_b_null", v]
@@ -499,13 +501,13 @@ func xaMpatTtPrim(_ nm: Any?, _ v: Any?) -> Any? {
         return ["or", ["__xa_b_null", v], ["__xa_b_pairp", v]]
     } else if nm == "pair" {
         return ["__xa_b_pairp", v]
-    } else if xaStrIn(nm, "vec", "vector", "tuple") != nil {
+    } else if (xaStrIn(nm, "vec", "vector", "tuple")) != nil {
         return ["__xa_b_vecp", v]
     } else if nm == "map" {
         return ["__xa_b_mapp", v]
-    } else if xaStrIn(nm, "fn", "function") != nil {
+    } else if (xaStrIn(nm, "fn", "function")) != nil {
         return ["__xa_b_functionp", v]
-    } else if xaStrIn(
+    } else if (xaStrIn(
         nm,
         "slice",
         "strbuf",
@@ -518,7 +520,7 @@ func xaMpatTtPrim(_ nm: Any?, _ v: Any?) -> Any? {
         "f32-vec",
         "i32-vec",
         "u8-vec"
-    ) != nil {
+    )) != nil {
         return xaInlineTypeGuardBase(v, nm, nil)
     } else {
         return nil
@@ -594,7 +596,7 @@ func xaMpatRefineFormP(_ rt: Any?) -> Any? {
 /// Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
 func xaMpatTtRecStart(_ rt: Any?, _ v: Any?, _ stbl: Any?, _ gid: Any?, _ kstk: Any?) -> Any? {
     let pr = xaRecParse(rt)
-    let fr = ["rec", v, nth(0, pr), nil, nil, 0, nil, !(nth(1, pr) != nil), nil]
+    let fr = ["rec", v, nth(0, pr), nil, nil, 0, nil, !((nth(1, pr)) != nil), nil]
     return xaMpatTtRecNext(fr, stbl, gid, kstk)
 }
 
@@ -622,7 +624,7 @@ func xaMpatTtRecDone(_ fr: Any?) -> Any? {
     let v = nth(1, fr)
     let conj = nth(3, fr)
     let cnt = xaMpatCountExpr(nth(5, fr), nth(6, fr))
-    let conj2 = (nth(7, fr) != nil ? (["__xa_b_fx=", xaMpatMany(["__xa_b_map-len", v]), cnt], conj) : conj)
+    let conj2 = ((nth(7, fr)) != nil ? (["__xa_b_fx=", xaMpatMany(["__xa_b_map-len", v]), cnt], conj) : conj)
     let body = xaMacMkAnd(reverse(conj2))
     if ((nth(4, fr)) == nil && body == true) {
         return ["__xa_b_mapp", v]
@@ -682,7 +684,7 @@ func xaMpatTtEval(_ rt: Any?, _ v: Any?, _ stbl: Any?, _ gid: Any?, _ kstk: Any?
             return xaMpatTtEval(stringToSymbol(xaTypeUniqueBase(rt)), v, stbl, gid, kstk)
         } else if xaMpatRefineFormP(rt) != nil {
             return xaMpatTtEval(rt.0, v, stbl, gid, kstk)
-        } else if xaStrIn(
+        } else if (xaStrIn(
             hs,
             "vec",
             "vector",
@@ -695,7 +697,7 @@ func xaMpatTtEval(_ rt: Any?, _ v: Any?, _ stbl: Any?, _ gid: Any?, _ kstk: Any?
             "future",
             "fn",
             "function"
-        ) != nil {
+        )) != nil {
             return xaMpatTtCont(xaMpatTtPrim(hs, v), stbl, gid, kstk)
         } else {
             let nom = xaMpatTtNominal(hs, v, stbl, gid)
@@ -901,7 +903,7 @@ func xaMpatRawtNonnilLoop(_ stk: Any?, _ stbl: Any?, _ tps: Any?) -> Any? {
         } else if symbolp(rt) {
             let nm = stringDowncase(String(rt))
             if ((tps == nil || (xaSbHasP(nm, tps)) == nil) &&
-                (xaStrIn(
+                ((xaStrIn(
                         nm,
                         "i64",
                         "fixnum",
@@ -931,8 +933,8 @@ func xaMpatRawtNonnilLoop(_ stk: Any?, _ stbl: Any?, _ tps: Any?) -> Any? {
                         "f32-vec",
                         "i32-vec",
                         "u8-vec"
-                    ) != nil ||
-                    xaMpatNomInStblP(nm, stbl) != nil)) {
+                    )) != nil ||
+                    (xaMpatNomInStblP(nm, stbl)) != nil)) {
                 return xaMpatRawtNonnilLoop(rem, stbl, tps)
             } else {
                 return nil
@@ -961,7 +963,7 @@ func xaMpatRawtNonnilLoop(_ stk: Any?, _ stbl: Any?, _ tps: Any?) -> Any? {
                 } else {
                     return nil
                 }
-            } else if xaStrIn(
+            } else if (xaStrIn(
                 hs,
                 "vec",
                 "vector",
@@ -992,11 +994,11 @@ func xaMpatRawtNonnilLoop(_ stk: Any?, _ stbl: Any?, _ tps: Any?) -> Any? {
                 "&f32-vec",
                 "&i32-vec",
                 "&u8-vec"
-            ) != nil {
+            )) != nil {
                 return xaMpatRawtNonnilLoop(rem, stbl, tps)
             } else if xaMpatRefineFormP(rt) != nil {
                 return xaMpatRawtNonnilLoop((rt.0, rem), stbl, tps)
-            } else if xaMpatNomInStblP(hs, stbl) != nil {
+            } else if (xaMpatNomInStblP(hs, stbl)) != nil {
                 return xaMpatRawtNonnilLoop(rem, stbl, tps)
             } else {
                 return nil
@@ -1023,19 +1025,19 @@ func xaMpatRejectsNilP(_ p: Any?, _ allowAdt: Any?, _ stbl: Any?) -> Any? {
         let s = stringDowncase(String(p))
         return (s == "t" ||
             (allowAdt != nil &&
-                !(xaStrIn(s, "nil", "_") != nil) &&
+                !((xaStrIn(s, "nil", "_")) != nil) &&
                 pairp(xaSbGetVal("__data_var:" + s, stbl))))
     } else if pairp(p) {
         let hn = xaMpatHn(p)
         if hn == "quote" {
             return (pairp(p.1) && (nth(1, p)) != nil)
-        } else if (hn == "__xa_vec_lit" || xaStrIn(hn, "cons", "vec", "record") != nil) {
+        } else if (hn == "__xa_vec_lit" || (xaStrIn(hn, "cons", "vec", "record")) != nil) {
             return true
         } else if hn == "list" {
             return pairp(p.1)
         } else if hn == ":" {
             if (xaProperListP(p) != nil && xaListLen(p) == 3) {
-                if xaMpatRawtNonnilP(nth(2, p), stbl) != nil {
+                if (xaMpatRawtNonnilP(nth(2, p), stbl)) != nil {
                     return true
                 } else {
                     return xaMpatRejectsNilP(nth(1, p), allowAdt, stbl)
@@ -1058,7 +1060,7 @@ func xaMpatSrtFieldsLoop(_ items: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else if !pairp(items) {
         return nil
-    } else if xaRecSymIsP(items.0, "&open") != nil {
+    } else if (xaRecSymIsP(items.0, "&open")) != nil {
         if (items.1 == nil || (items.1.1 == nil && symbolp(nth(1, items)))) {
             return reverse(acc)
         } else {
@@ -1073,7 +1075,7 @@ func xaMpatSrtFieldsLoop(_ items: Any?, _ acc: Any?) -> Any? {
                 return nil
             } else if n == 2 {
                 return xaMpatSrtFieldsLoop(items.1, ([kstr, true, nth(1, it)], acc))
-            } else if (n == 3 && xaRecSymIsP(nth(1, it), ":opt") != nil) {
+            } else if (n == 3 && (xaRecSymIsP(nth(1, it), ":opt")) != nil) {
                 return xaMpatSrtFieldsLoop(items.1, ([kstr, nil, nth(2, it)], acc))
             } else {
                 return nil
@@ -1088,7 +1090,7 @@ func xaMpatSrtFieldsLoop(_ items: Any?, _ acc: Any?) -> Any? {
 func xaMpatSrtRec(_ srt: Any?) -> Any? {
     if (xaRecTypeP(srt) != nil && xaProperListP(srt) != nil) {
         let fs = xaMpatSrtFieldsLoop(srt.1, nil)
-        if (fs != nil || srt.1 == nil || xaRecSymIsP(srt.1.0, "&open") != nil) {
+        if (fs != nil || srt.1 == nil || (xaRecSymIsP(srt.1.0, "&open")) != nil) {
             return (true, fs)
         } else {
             return nil
@@ -1105,12 +1107,12 @@ func xaMpatFieldHkind(_ f: Any?, _ closed: Any?, _ top: Any?, _ ctx: Any?) -> An
     let mode = nth(1, f)
     let rinfo = (top != nil ? nth(4, ctx) : nil)
     let rf = ((pairp(rinfo) && rinfo.1 != nil) ? xaRecFieldOf(rinfo.1, kstr) : nil)
-    let fnn = (rf != nil && xaMpatRawtNonnilP(nth(2, rf), nth(3, ctx)) != nil)
-    let freq = (fnn != nil && nth(1, rf) != nil)
+    let fnn = (rf != nil && (xaMpatRawtNonnilP(nth(2, rf), nth(3, ctx))) != nil)
+    let freq = (fnn != nil && (nth(1, rf)) != nil)
     if mode == "req" {
         if freq != nil {
             return "always"
-        } else if xaMpatRejectsNilP(nth(2, f), nth(2, ctx), nth(3, ctx)) != nil {
+        } else if (xaMpatRejectsNilP(nth(2, f), nth(2, ctx), nth(3, ctx))) != nil {
             return "skip"
         } else if fnn != nil {
             return "rk"
@@ -1186,7 +1188,7 @@ func xaMpatPcFields(_ fs: Any?, _ m: Any?, _ msdx: Any?, _ top: Any?, _ closed: 
 /// per-field probe items and the closed count test.
 func xaMpatPcRecord(_ p: Any?, _ v: Any?, _ sdx: Any?, _ top: Any?, _ rem: Any?, _ steps: Any?, _ gid: Any?, _ ctx: Any?) -> Any? {
     let pr = xaMpatParseRec(p)
-    let closed = !(nth(1, pr) != nil)
+    let closed = !((nth(1, pr)) != nil)
     let rsum = xaMpatSummary(p, nth(2, ctx), nth(3, ctx))
     let sm = (top != nil ? nth(6, ctx) : nil)
     let steps1 = ({
@@ -1211,7 +1213,7 @@ func xaMpatPcField(_ it: Any?, _ rem: Any?, _ steps: Any?, _ dflts: Any?, _ gid:
     let msdx = nth(3, it)
     let rk = nth(4, it)
     let hk = nth(5, it)
-    let pri = (nth(6, it) != nil ? nth(1, ctx) : nil)
+    let pri = ((nth(6, it)) != nil ? nth(1, ctx) : nil)
     let cached = nth(7, it)
     let hkd = nth(8, it)
     let deferP = nth(9, it)
@@ -1293,7 +1295,7 @@ func xaMpatPcPat(_ it: Any?, _ rem: Any?, _ steps: Any?, _ outs: Any?, _ gid: An
     let allowAdt = nth(2, ctx)
     let stbl = nth(3, ctx)
     let hn = xaMpatHn(p)
-    if xaMacPatVarSymP(p, allowAdt, stbl) != nil {
+    if (xaMacPatVarSymP(p, allowAdt, stbl)) != nil {
         return [rem, steps, ([p, v, sdx], outs), gid]
     } else if xaMpatWildP(p) != nil {
         return [rem, steps, outs, gid]
@@ -1542,7 +1544,7 @@ func xaMpatMsrc(_ sdxl: Any?, _ i: Any?, _ acc: Any?) -> Any? {
         return ("__xa_msrc", reverse(acc))
     } else {
         let d = nth(i, sdxl.0)
-        return xaMpatMsrc(sdxl.1, i, (xaMpatMemberEqualP(d, acc) != nil ? acc : (d, acc)))
+        return xaMpatMsrc(sdxl.1, i, ((xaMpatMemberEqualP(d, acc)) != nil ? acc : (d, acc)))
     }
 }
 
@@ -1598,7 +1600,7 @@ func xaMpatSymsIn(_ stk: Any?, _ acc: Any?) -> Any? {
 func xaMpatNeededBinds(_ steps: Any?, _ need: Any?, _ acc: Any?) -> Any? {
     if steps == nil {
         return acc
-    } else if (steps.0.0 == "b" && xaSbHasP(String(nth(1, steps.0)), need) != nil) {
+    } else if (steps.0.0 == "b" && (xaSbHasP(String(nth(1, steps.0)), need)) != nil) {
         return xaMpatNeededBinds(
             steps.1,
             xaMpatSymsIn([nth(2, steps.0)], need),
@@ -1743,14 +1745,14 @@ func xaMpatMvArm(_ alts: Any?, _ vnames: Any?, _ nv: Any?, _ hasg: Any?, _ `guar
 
 /// True for an irrefutable sub-pattern: a binder or `_`.
 func xaMpatIrrefP(_ p: Any?, _ allowAdt: Any?, _ stbl: Any?) -> Any? {
-    return (xaMpatWildP(p) != nil || xaMacPatVarSymP(p, allowAdt, stbl) != nil)
+    return (xaMpatWildP(p) != nil || (xaMacPatVarSymP(p, allowAdt, stbl)) != nil)
 }
 
 /// True when every pattern of `ps` is irrefutable.
 func xaMpatAllIrrefP(_ ps: Any?, _ allowAdt: Any?, _ stbl: Any?) -> Any? {
     if ps == nil {
         return true
-    } else if xaMpatIrrefP(ps.0, allowAdt, stbl) != nil {
+    } else if (xaMpatIrrefP(ps.0, allowAdt, stbl)) != nil {
         return xaMpatAllIrrefP(ps.1, allowAdt, stbl)
     } else {
         return nil
@@ -1769,9 +1771,9 @@ func xaMpatSumAtom(_ p: Any?) -> Any? {
         return ["lit", "f64"]
     } else if numberp(p) {
         return ["lit", (xaFixnumFits(p) != nil ? "fix" : "big")]
-    } else if (symbolp(p) && xaStrIn(stringDowncase(String(p)), "nil") != nil) {
+    } else if (symbolp(p) && (xaStrIn(stringDowncase(String(p)), "nil")) != nil) {
         return ["nil"]
-    } else if (symbolp(p) && xaStrIn(stringDowncase(String(p)), "t") != nil) {
+    } else if (symbolp(p) && (xaStrIn(stringDowncase(String(p)), "t")) != nil) {
         return ["t"]
     } else if xaMpatHn(p) == "quote" {
         let qv = nth(1, p)
@@ -1811,7 +1813,7 @@ func xaMpatSumNominal(_ hn: Any?, _ args: Any?, _ allowAdt: Any?, _ stbl: Any?) 
 /// Explicit-stack summary builder (records and `or` recurse through frames).
 func xaMpatSumEval(_ p: Any?, _ allowAdt: Any?, _ stbl: Any?, _ kstk: Any?) -> Any? {
     let hn = xaMpatHn(p)
-    if xaMpatIrrefP(p, allowAdt, stbl) != nil {
+    if (xaMpatIrrefP(p, allowAdt, stbl)) != nil {
         return xaMpatSumCont(["w"], allowAdt, stbl, kstk)
     } else if (symbolp(p) &&
         p != nil &&
@@ -1842,9 +1844,14 @@ func xaMpatSumEval(_ p: Any?, _ allowAdt: Any?, _ stbl: Any?, _ kstk: Any?) -> A
     } else if hn == "record" {
         let pr = xaMpatParseRec(p)
         if pr.0 == nil {
-            return xaMpatSumCont(["rec", !(nth(1, pr) != nil), nil], allowAdt, stbl, kstk)
+            return xaMpatSumCont(["rec", !((nth(1, pr)) != nil), nil], allowAdt, stbl, kstk)
         } else {
-            return xaMpatSumEval(nth(2, pr.0.0), allowAdt, stbl, (["rec", !(nth(1, pr) != nil), nil, pr.0], kstk))
+            return xaMpatSumEval(
+                nth(2, pr.0.0),
+                allowAdt,
+                stbl,
+                (["rec", !((nth(1, pr)) != nil), nil, pr.0], kstk)
+            )
         }
     } else if hn == "or" {
         if p.1 == nil {
@@ -1918,7 +1925,7 @@ func xaMpatSumDatas(_ sums: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let d = xaMpatSumData(sums.0)
-        return xaMpatSumDatas(sums.1, ((d == nil || xaMpatMemberEqualP(d, acc) != nil) ? acc : (d, acc)))
+        return xaMpatSumDatas(sums.1, ((d == nil || (xaMpatMemberEqualP(d, acc)) != nil) ? acc : (d, acc)))
     }
 }
 
@@ -1941,7 +1948,7 @@ func xaMpatMissingVars(_ vmeta: Any?, _ drec: Any?, _ dscls: Any?, _ stbl: Any?,
         let rows = xaMacAdtUngVrows(dscls, vn, nil)
         let raw = (assoc(vn, nth(5, drec))).1
         let types = xaMacMatFieldDomains(nth(3, vent), raw, nth(4, drec), nil, nil)
-        let ok = (rows != nil && xaMacMatExhaustLoop([(rows, types)], stbl) != nil)
+        let ok = (rows != nil && (xaMacMatExhaustLoop([(rows, types)], stbl)) != nil)
         return xaMpatMissingVars(vmeta.1, drec, dscls, stbl, (ok != nil ? acc : (vn, acc)))
     }
 }
@@ -2050,7 +2057,7 @@ func xaMpatScanAlts(_ scls: Any?, _ stbl: Any?, _ rich: Any?, _ top: Any?, _ nil
             rich,
             (top != nil || xaMpatRecP(p) != nil || xaMpatTyP(p) != nil),
             (nilp != nil || p == nil || (symbolp(p) && stringDowncase(String(p)) == "nil")),
-            ((d == nil || xaMpatMemberEqualP(d, datas) != nil) ? datas : (d, datas)),
+            ((d == nil || (xaMpatMemberEqualP(d, datas)) != nil) ? datas : (d, datas)),
             alts.1
         )
     }
@@ -2062,9 +2069,9 @@ func xaMpatMatchKind(_ scls: Any?, _ stbl: Any?) -> Any? {
     let sc = xaMpatScanScls(scls, stbl, nil, nil, nil, nil)
     let rich = nth(0, sc)
     let datas = nth(3, sc)
-    if nth(1, sc) != nil {
+    if (nth(1, sc)) != nil {
         return "typed"
-    } else if (nth(2, sc) != nil && datas != nil) {
+    } else if ((nth(2, sc)) != nil && datas != nil) {
         return "typed"
     } else if (pairp(datas) && pairp(datas.1)) {
         return "typed"
@@ -2121,7 +2128,7 @@ func xaMpatPriors(_ scls: Any?, _ sums: Any?, _ acc: Any?, _ out: Any?) -> Any? 
     if scls == nil {
         return reverse(out)
     } else {
-        return xaMpatPriors(scls.1, sums.1, (nth(1, scls.0) != nil ? acc : (sums.0, acc)), (acc, out))
+        return xaMpatPriors(scls.1, sums.1, ((nth(1, scls.0)) != nil ? acc : (sums.0, acc)), (acc, out))
     }
 }
 
@@ -2140,7 +2147,7 @@ func xaMpatTypedArm(_ scl: Any?, _ sum: Any?, _ pri: Any?, _ g: Any?, _ allowAdt
         let vn = gp.0
         let mr = xaMacMatchClauseOne(pat, hasg, `guard`, body, vn, true, stbl, gp.1, next)
         return (["let", [[vn, xaMpatMark(g, ["__xa_mty", stringToSymbol(d), nil, "variant"])]], mr.0], mr.1)
-    } else if xaMacPatVarSymP(pat, allowAdt, stbl) != nil {
+    } else if (xaMacPatVarSymP(pat, allowAdt, stbl)) != nil {
         let b = [[pat, xaMpatMark(g, ["__xa_mty", "any", pri])]]
         return ((hasg != nil ? ["if", ["let", b, `guard`], ["let", b, body], next] : ["let", b, body]), gid)
     } else {
@@ -2191,7 +2198,7 @@ func xaMpatSelectHoist(_ order: Any?, _ fset: Any?, _ cnts: Any?, _ lim: Any?, _
     } else {
         let k = order.0
         let c = xaSbGetVal(k, cnts)
-        if (c >= 2 && (xaSbHasP(k, fset) != nil || c >= 3)) {
+        if (c >= 2 && ((xaSbHasP(k, fset)) != nil || c >= 3)) {
             return xaMpatSelectHoist(order.1, fset, cnts, lim - 1, (k, acc))
         } else {
             return xaMpatSelectHoist(order.1, fset, cnts, lim, acc)
@@ -2218,7 +2225,7 @@ func xaMpatAllocFcache(_ keys: Any?, _ g: Any?, _ mok: Any?, _ gid: Any?, _ fcac
 func xaMpatChunkArms(_ scls: Any?, _ sums: Any?, _ pris: Any?, _ rScls: Any?, _ rSums: Any?, _ rPris: Any?, _ acc: Any?) -> Any? {
     if scls == nil {
         return xaMpatFlushRun(rScls, rSums, rPris, acc)
-    } else if xaMpatRecP(nth(0, scls.0)) != nil {
+    } else if (xaMpatRecP(nth(0, scls.0))) != nil {
         return xaMpatChunkArms(
             scls.1,
             (sums == nil ? nil : sums.1),
@@ -2261,7 +2268,7 @@ func xaMpatCompileRecRun(_ ch: Any?, _ g: Any?, _ allowAdt: Any?, _ stbl: Any?, 
     let st = xaMpatRunKeyStats(nth(4, ch), true, nil, nil, nil)
     let hkeys = xaMpatSelectHoist(nth(2, st), nth(0, st), nth(1, st), 8, nil)
     let knownRec = rinfo != nil
-    let smallAcc = (!(knownRec != nil) && xaMpatSmallExprP(acc, 24) != nil)
+    let smallAcc = (!(knownRec != nil) && (xaMpatSmallExprP(acc, 24)) != nil)
     let mgp = ((knownRec != nil || smallAcc != nil) ? (nil, gid) : xaMacGensym(gid))
     let mok = mgp.0
     let fc = xaMpatAllocFcache(hkeys, g, mok, mgp.1, nil, nil)
@@ -2348,7 +2355,7 @@ func xaMpatMexhArms(_ scls: Any?, _ sums: Any?, _ synidx: Any?, _ i: Any?, _ acc
 /// Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
 func xaMpatSynSplit(_ scls: Any?) -> Any? {
     let n = xaListLen(scls)
-    if (n > 0 && xaMpatSynP((nth(n - 1, scls)).0) != nil) {
+    if (n > 0 && (xaMpatSynP((nth(n - 1, scls)).0)) != nil) {
         return (n - 1, xaMpatDesynClauses(scls, nil))
     } else {
         return (-1, scls)
@@ -2362,7 +2369,7 @@ func xaMpatExpandMatch(_ scrut: Any?, _ scls0: Any?, _ stbl0: Any?, _ gid0: Any?
     let _v = xaMpatValidateAll(scls, stbl0)
     let view = xaMpatViewScls(scls, "dup", nil)
     let adt = xaMacAdtDetect(view, stbl0)
-    let allowAdt = (adt != nil || xaMacHasAnyAdtP(view, stbl0) != nil)
+    let allowAdt = (adt != nil || (xaMacHasAnyAdtP(view, stbl0)) != nil)
     let _dup = xaMacCheckClauseDups(view, allowAdt, stbl0)
     let gp = xaMacGensym(gid0)
     let g = gp.0
@@ -2736,7 +2743,7 @@ func xaMpatRefMarkSlots(_ slots: Any?, _ rtab: Any?, _ acc: Any?) -> Any? {
         return xaMpatRefMarkSlots(
             slots.1,
             rtab,
-            (((s.0 == "T" && xaMpatNamesRefinedP([v], rtab) != nil) ? ["__xa_refined", v, formatSexp(v)] : v), acc)
+            (((s.0 == "T" && (xaMpatNamesRefinedP([v], rtab)) != nil) ? ["__xa_refined", v, formatSexp(v)] : v), acc)
         )
     }
 }
@@ -2768,7 +2775,9 @@ func xaMpatRefMarkEval(_ e: Any?, _ rtab: Any?, _ kstk: Any?) -> Any? {
             rtab,
             kstk
         )
-    } else if (xaStrIn(xaMpatHn(e), "if-match", "when-match") != nil && pairp(e.1) && xaProperListP(e) != nil) {
+    } else if ((xaStrIn(xaMpatHn(e), "if-match", "when-match")) != nil &&
+        pairp(e.1) &&
+        xaProperListP(e) != nil) {
         let p = nth(1, e)
         return xaMpatRefMarkEval(
             ((xaMpatHn(e) == "if-match" ? "__xa_mrm_if_match" : "__xa_mrm_when_match"), ((xaMpatPslotsP(p) != nil ? xaMpatPfill(p, xaMpatRefMarkSlots(xaMpatPslots(p), rtab, nil)) : p), e.1.1)),
@@ -2871,7 +2880,7 @@ func xaMpatRefClosure(_ defs: Any?, _ rtab: Any?, _ n: Any?) -> Any? {
 func xaMpatRefClosureStep(_ defs: Any?, _ rtab: Any?, _ changed: Any?) -> Any? {
     if defs == nil {
         return (rtab, changed)
-    } else if ((xaAvlGet(defs.0.0, rtab)) == nil && xaMpatNamesRefinedP([defs.0.1], rtab) != nil) {
+    } else if ((xaAvlGet(defs.0.0, rtab)) == nil && (xaMpatNamesRefinedP([defs.0.1], rtab)) != nil) {
         return xaMpatRefClosureStep(defs.1, xaAvlPut(defs.0.0, true, rtab), true)
     } else {
         return xaMpatRefClosureStep(defs.1, rtab, changed)

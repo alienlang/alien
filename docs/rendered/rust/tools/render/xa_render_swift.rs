@@ -965,11 +965,10 @@ pub fn xar_sw_wrap_recv(s: String) -> String {
         "nil"
     } else {
         let c0 = al_at(s, 0);
-        let c1 = al_at(s, al_wrap((n - 1)));
         if ((c0 == 45) ||
             (al_truthy(&(xar_str_contains_p(s, " "))) &&
-                (!((c0 == 40) && (c1 == 41))) &&
-                (!((c0 == 91) && (c1 == 93))))) {
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 40, 41))))) &&
+                (!(al_truthy(&(xar_balanced_wrap_p(s, 91, 93))))))) {
             concat("(", s, ")")
         } else {
             s
@@ -1039,9 +1038,9 @@ pub fn xar_sw_bool_expr_p(expr: Val, env: Val, stbl: Val) -> bool {
                 None
             }
         } else if ((xar_proper_list_len(args) == 1) &&
-            (!(xar_sw_prescan_lookup("__sw_preds", hn, env, stbl)).is_none())) {
+            (!((xar_sw_prescan_lookup("__sw_preds", hn, env, stbl)).is_none()))) {
             true
-        } else if (!(xar_sw_prescan_lookup("__sw_bfns", hn, env, stbl)).is_none()) {
+        } else if (!((xar_sw_prescan_lookup("__sw_bfns", hn, env, stbl)).is_none())) {
             true
         } else {
             None
@@ -1082,7 +1081,7 @@ pub fn xar_sw_render_cond(expr: Val, env: Val, stbl: Val) -> String {
         if al_truthy(&(xar_sw_bool_expr_p(expr, env, stbl))) {
             s
         } else {
-            concat(s, " != nil")
+            concat(xar_sw_wrap_recv(s), " != nil")
         }
     }
 }
@@ -1495,13 +1494,12 @@ fn xar_sw_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
     } else if ((hn == "null") && (n == 1)) {
         concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), " == nil")
     } else if ((hn == "string-append") || (hn == "cat") || (hn == "str-cat")) {
-        let vals = xar_sw_render_expr_list(args, env, stbl, None);
-        if vals.is_none() {
+        if args.is_none() {
             "\"\""
-        } else if tail(vals).is_none() {
-            head(vals)
+        } else if tail(args).is_none() {
+            xar_sw_render_expr(head(args), env, stbl)
         } else {
-            string_join(vals, " + ")
+            string_join(xar_sw_render_infix_args(args, env, stbl, None), " + ")
         }
     } else if (((hn == "str") || (hn == "int->str") || (hn == "number-to-string")) && (n == 1)) {
         concat("String(", xar_sw_render_expr(head(args), env, stbl), ")")

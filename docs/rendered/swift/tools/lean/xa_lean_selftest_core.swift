@@ -198,7 +198,7 @@ func xalStPrepLive(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 let lpath = tmpDir + "/live.lean"
                 let extraChecks = "\n-- Live kernel theorem checks on extracted defs\n" + "theorem st_poly_eq (a b c : Int) : SelfTest.poly_expanded_int a b c = SelfTest.poly_factored_int a b c := by\n" + "  simp [SelfTest.poly_expanded_int, SelfTest.poly_factored_int, Int.mul_add]\n" + "theorem st_env_same (env v : SelfTest.AVal) (s : String) : SelfTest.env_get (SelfTest.env_put env (.sym s) v) (.sym s) = v := by\n" + "  cases env <;> simp [SelfTest.env_get, SelfTest.env_put]\n" + "theorem st_even_4 : SelfTest.even_p 10 (.int 4) = SelfTest.aTrue := by rfl\n" + "theorem st_rev_123 : SelfTest.list_rev 10 (SelfTest.aList [.int 1, .int 2, .int 3]) = SelfTest.aList [.int 3, .int 2, .int 1] := by rfl\n" + "#print axioms SelfTest.law_mul_distrib\n" + "#print axioms SelfTest.law_sub_add_cancel\n" + "#print axioms SelfTest.law_car_cons\n" + "#print axioms st_poly_eq\n" + "#print axioms st_env_same\n"
                 let fullLean = leanCode + xalStLeanModelScope("SelfTest") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return ["run", [["live", lpath]], [lpath, dcnt, lcnt, noSorrySrc]]
             }
@@ -256,7 +256,7 @@ func xalStPrepTyped(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 let hasPair = xalStrContainsP(leanCode, "structure Tpair where")
                 let extraChecks = "\n-- Typed native Lean 4 kernel checks\n" + "example : TypedTest.Tpoint := { x := 3, y := 4 }\n" + "example : TypedTest.Tbox := { val := 42 }\n" + "example : TypedTest.Tpair := { fst := 1, snd := 2 }\n" + "theorem st_tadd_comm (x y : Int) : TypedTest.tadd_typed x y = TypedTest.tadd_typed y x := by\n" + "  simp [TypedTest.tadd_typed]; omega\n" + "theorem st_tclamp_bounds (x lo hi : Int) (h : lo <= hi) :\n" + "    lo <= TypedTest.tclamp_typed x lo hi ∧ TypedTest.tclamp_typed x lo hi <= hi := by\n" + "  simp [TypedTest.tclamp_typed]; split <;> (try split) <;> omega\n" + "theorem st_tin_range (x lo hi : Int) : TypedTest.tin_range_typed x lo hi = true <-> (lo <= x ∧ x <= hi) := by\n" + "  simp [TypedTest.tin_range_typed]\n" + "theorem st_tpoint_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpt_sum (TypedTest.make_tpoint (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpt_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_tpair_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n" + "    TypedTest.tpair_sum (TypedTest.make_tpair (.int a) (.int b)) = .int (a + b) := by\n" + "  have h1 : -9223372036854775808 ≤ a := by omega\n" + "  have h2 : a ≤ 9223372036854775807 := by omega\n" + "  have h3 : -9223372036854775808 ≤ b := by omega\n" + "  have h4 : b ≤ 9223372036854775807 := by omega\n" + "  simp [TypedTest.tpair_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n" + "theorem st_short_demo :\n" + "    TypedTest.short_demo (.str \"ABC\") (.vec [.int 7]) =\n" + "      TypedTest.aList [.int 3, .int 7, .sym \"ab6\", .int 0, .vec [.int 99]] := by\n" + "  model_decide\n" + "theorem st_fdiv_neg : TypedTest.tdiv_typed 7 (-2) = -4 ∧ TypedTest.tmod_typed 7 (-2) = -1 := by model_decide\n" + "theorem st_safe_div : TypedTest.safe_div_typed 7 (-2) = -4 ∧ TypedTest.safe_div_typed 7 0 = 0 := by model_decide\n" + "theorem st_div0_err : TypedTest.aDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aMod (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxMod (.int 7) (.int 0) = .err \"div0\" := by model_decide\n" + "theorem st_i64vec_disjoint : TypedTest.aI64VecP (.vec [.str \"a\"]) = .nil ∧ TypedTest.aVecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = .nil ∧ TypedTest.aI64VecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = TypedTest.aTrue := by model_decide\n" + "theorem st_neg_idx_set : TypedTest.aVecSet (.vec [.int 1, .int 2]) (.int (-1)) (.int 9) = .vec [.int 1, .int 9] ∧ TypedTest.aI64VecRef (TypedTest.aI64VecSet (TypedTest.aI64VecMake (.int 3) (.int 1)) (.int (-1)) (.int 7)) (.int (-1)) = .int 7 := by model_decide\n" + "theorem st_i64vec_sum_exact : TypedTest.aI64VecSum (TypedTest.aI64VecFromList (TypedTest.aList [.int 1152921504606846975, .int 1])) = .int 1152921504606846976 := by model_decide\n" + "open TypedTest in\n" + "theorem st_f32_int_single_round :\n" + "    aValToF32Bits (.int 9007199791611904) = 1509949440 ∧\n" + "    aValToF32Bits (.int (-9007199791611905)) = 3657433089 ∧\n" + "    aPut (aF32VecMake (.int 1) (.int 0)) (.int 0) (.int 9007199791611905) = .f32vec [1509949441] := by model_decide\n" + "theorem st_utf8_bytes : TypedTest.aLen (.str \"\\u00e9\") = .int 2 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 0) = .int 195 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 1) = .int 169 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int (-1)) = .int 169 ∧ TypedTest.aSubstring (.str \"\\u00e9a\") (.int 0) (.int 2) = .str \"\\u00e9\" := by model_decide\n" + "theorem st_eq_heap_err : TypedTest.aEq (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = .err \"eq-heap\" ∧ TypedTest.aEq (.int 1152921504606846976) (.int 1152921504606846976) = .err \"eq-bigint\" ∧ TypedTest.aEqual (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = TypedTest.aTrue := by simp\n" + "theorem st_map_eq_order : TypedTest.aEqual (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"a\") (.int 1)) (.sym \"b\") (.int 2)) (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"b\") (.int 2)) (.sym \"a\") (.int 1)) = TypedTest.aTrue := by simp\n" + "open TypedTest in\n" + "theorem st_extracted_nested_keys : nested_keys = aList [.int 7, aTrue, .int 1, .int 8, .int 0, .int 1, .int 7] := by simp [nested_keys]\n" + "#print axioms st_extracted_nested_keys\n" + "theorem st_fx_bigint_err : TypedTest.aFxAdd (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" ∧ TypedTest.aFxLt (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" := by model_decide\n" + "theorem st_fx_wrap : TypedTest.tfxadd_typed 1152921504606846975 1 = -1152921504606846976 := by model_decide\n" + "theorem st_plet_par : TypedTest.tplet_int 10 = 11 := by rfl\n" + "theorem st_at_str_byte : TypedTest.aAt (.str \"ABC\") (.int 0) = .int 65 ∧ TypedTest.aAt (.str \"ABC\") (.int (-1)) = .int 67 := by model_decide\n" + "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by model_decide\n" + "#print axioms st_tadd_comm\n" + "#print axioms st_tclamp_bounds\n" + "#print axioms st_tpoint_sum\n" + "#print axioms st_tpair_sum\n" + "#print axioms st_short_demo\n" + "#print axioms st_fdiv_neg\n" + "#print axioms st_safe_div\n" + "#print axioms st_div0_err\n" + "#print axioms st_i64vec_disjoint\n" + "#print axioms st_neg_idx_set\n" + "#print axioms st_i64vec_sum_exact\n" + "#print axioms st_f32_int_single_round\n" + "#print axioms st_utf8_bytes\n" + "#print axioms st_eq_heap_err\n" + "#print axioms st_map_eq_order\n" + "#print axioms st_fx_bigint_err\n" + "#print axioms st_fx_wrap\n" + "#print axioms st_plet_par\n" + "#print axioms st_at_str_byte\n" + "#print axioms st_map_overwrite_len\n"
                 let fullLean = leanCode + xalStLeanModelScope("TypedTest") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return ["run", [["typed", lpath]], [lpath, dcnt, lcnt, hasDoc, hasStruct, hasBox, hasPair, noSorrySrc]]
             }
@@ -297,7 +297,7 @@ func xalStFinishTyped(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: A
         return xalStReport(
             "typed-lean4-kernel",
             pass,
-            (pass != nil ? "exit=0 sorry=0 typed_defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " has_doc=" + (hasDoc != nil ? "t" : "nil") + " has_struct=" + (hasStruct != nil ? "t" : "nil") + " has_box=" + (hasBox != nil ? "t" : "nil") + " has_pair=" + (hasPair != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 typed_defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " has_doc=" + ((hasDoc != nil ? "t" : "nil")) + " has_struct=" + ((hasStruct != nil ? "t" : "nil")) + " has_box=" + ((hasBox != nil ? "t" : "nil")) + " has_pair=" + ((hasPair != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -332,7 +332,7 @@ func xalStPrepContracts(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                 let hasAxioms = xalStrContainsP(leanCode, "#print axioms clamp_spec")
                 let extraChecks = "\n-- Contract auto-proof axiom verification\n" + "#print axioms ContractsTest.clamp_spec\n" + "#print axioms ContractsTest.abs_val_spec\n" + "#print axioms ContractsTest.max2_spec\n" + "#print axioms ContractsTest.half_nonneg_spec\n" + "#print axioms ContractsTest.plet_contract_spec\n" + "#print axioms ContractsTest.sum_pos_spec\n" + "#print axioms ContractsTest.make_len_spec\n" + "#print axioms ContractsTest.set_len_spec\n" + "#print axioms ContractsTest.ref_set_same_spec\n" + "#print axioms ContractsTest.list_nonneg_spec\n" + "#print axioms ContractsTest.list_empty_len_spec\n" + "theorem st_vec_smoke : ContractsTest.vec_smoke (ContractsTest.aI64VecFromList (ContractsTest.aList [.int 1, .int 2, .int 3])) (.f64vec []) = .int 9 := by rfl\n"
                 let fullLean = leanCode + xalStLeanModelScope("ContractsTest") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return [
                     "run",
@@ -412,7 +412,7 @@ func xalStFinishContracts(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMa
         return xalStReport(
             "contracts-lean4-auto-proof",
             pass,
-            (pass != nil ? "exit=0 sorry=0 theorems=11 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " clamp=" + (hasClamp != nil ? "t" : "nil") + " abs=" + (hasAbs != nil ? "t" : "nil") + " max2=" + (hasMax2 != nil ? "t" : "nil") + " half=" + (hasHalf != nil ? "t" : "nil") + " plet=" + (hasPlet != nil ? "t" : "nil") + " sumpos=" + (hasSumpos != nil ? "t" : "nil") + " makelen=" + (hasMakelen != nil ? "t" : "nil") + " setlen=" + (hasSetlen != nil ? "t" : "nil") + " refset=" + (hasRefset != nil ? "t" : "nil") + " listnn=" + (hasListnn != nil ? "t" : "nil") + " listemp=" + (hasListemp != nil ? "t" : "nil") + " axioms=" + (hasAxioms != nil ? "t" : "nil") + " no_sorry=" + (noSorrySrc != nil ? "t" : "nil") + " no_warn=" + (noWarn != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 theorems=11 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " clamp=" + ((hasClamp != nil ? "t" : "nil")) + " abs=" + ((hasAbs != nil ? "t" : "nil")) + " max2=" + ((hasMax2 != nil ? "t" : "nil")) + " half=" + ((hasHalf != nil ? "t" : "nil")) + " plet=" + ((hasPlet != nil ? "t" : "nil")) + " sumpos=" + ((hasSumpos != nil ? "t" : "nil")) + " makelen=" + ((hasMakelen != nil ? "t" : "nil")) + " setlen=" + ((hasSetlen != nil ? "t" : "nil")) + " refset=" + ((hasRefset != nil ? "t" : "nil")) + " listnn=" + ((hasListnn != nil ? "t" : "nil")) + " listemp=" + ((hasListemp != nil ? "t" : "nil")) + " axioms=" + ((hasAxioms != nil ? "t" : "nil")) + " no_sorry=" + ((noSorrySrc != nil ? "t" : "nil")) + " no_warn=" + ((noWarn != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -438,7 +438,7 @@ func xalStPrepAdt(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 let hasSpec = xalStrContainsP(leanCode, "theorem size_expr_spec")
                 let extraChecks = "\n-- Live ADT inductive + structural induction kernel checks\n" + "theorem st_eval_expr_typed : AdtTest.eval_expr_typed AdtTest.sample_expr_typed = 5 := by rfl\n" + "theorem st_eval_expr_aval : AdtTest.eval_expr 10 AdtTest.sample_expr = .int 5 := by rfl\n" + "theorem st_size_expr_typed : AdtTest.size_expr_typed (.add (.lit 1) (.add (.lit 2) (.lit 3))) = 5 := by rfl\n" + "theorem st_wild_t : AdtTest.is_lit_typed AdtTest.sample_expr_typed = 0 ∧ AdtTest.is_lit AdtTest.sample_expr = .int 0 := by model_decide\n" + "theorem st_wild_else : AdtTest.is_add_typed (.lit 9) = 0 ∧ AdtTest.is_add (.vec [.err \"__data_4:expr:lit\", .int 9]) = .int 0 := by model_decide\n" + "#print axioms AdtTest.size_expr_spec\n" + "#print axioms st_eval_expr_typed\n" + "#print axioms st_eval_expr_aval\n" + "#print axioms st_wild_t\n" + "#print axioms st_wild_else\n"
                 let fullLean = leanCode + xalStLeanModelScope("AdtTest") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return ["run", [["adt", lpath]], [lpath, dcnt, lcnt, hasInd, hasEval, hasSpec, noSorrySrc]]
             }
@@ -477,7 +477,7 @@ func xalStFinishAdt(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: Any
         return xalStReport(
             "adt-inductive-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 inductive=Expr defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " ind=" + (hasInd != nil ? "t" : "nil") + " eval=" + (hasEval != nil ? "t" : "nil") + " spec=" + (hasSpec != nil ? "t" : "nil") + " no_sorry=" + (noSorrySrc != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 inductive=Expr defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " ind=" + ((hasInd != nil ? "t" : "nil")) + " eval=" + ((hasEval != nil ? "t" : "nil")) + " spec=" + ((hasSpec != nil ? "t" : "nil")) + " no_sorry=" + ((noSorrySrc != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -511,7 +511,7 @@ func xalStPrepDecreases(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                     let hasFact = xalStrContainsP(leanCode, "theorem fact_spec")
                     let extraChecks = "\n-- Live recursive termination_by + fun_induction kernel checks\n" + "theorem st_sum_to_5 : DecTest.sum_to_typed 5 = 15 := by simp [DecTest.sum_to_typed]\n" + "theorem st_double_down_4 : DecTest.double_down_typed 4 = 8 := by simp [DecTest.double_down_typed]\n" + "theorem st_fact_5 : DecTest.fact_typed 5 = 120 := by simp [DecTest.fact_typed]\n" + "#print axioms DecTest.sum_to_spec\n" + "#print axioms DecTest.double_down_spec\n" + "#print axioms DecTest.fact_spec\n"
                     let fullLean = leanCode + xalStLeanModelScope("DecTest") + extraChecks
-                    let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                    let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                     writeFile(lpath, fullLean)
                     writeFile(bpath, bleanCode)
                     return [
@@ -552,7 +552,7 @@ func xalStFinishDecreases(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMa
         let brc = nth(0, bex)
         let bdiag = nth(1, bex) + "\n" + nth(2, bex)
         let buggyRejected = (brc == 1 &&
-            xalStrContainsP(bdiag, "could not synthesize default value for parameter '_h_req0'") != nil &&
+            (xalStrContainsP(bdiag, "could not synthesize default value for parameter '_h_req0'")) != nil &&
             xalStErrLines(bdiag) != nil)
         let noSorryAx = xalStNoSorryAxP(out, err)
         let pass = (rc == 0 &&
@@ -566,7 +566,7 @@ func xalStFinishDecreases(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMa
         return xalStReport(
             "recursive-decreases-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " brc=" + String(brc) + " term=" + (hasTerm != nil ? "t" : "nil") + " sum=" + (hasSum != nil ? "t" : "nil") + " dbl=" + (hasDbl != nil ? "t" : "nil") + " fact=" + (hasFact != nil ? "t" : "nil") + " no_sorry=" + (noSorrySrc != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " brc=" + String(brc) + " term=" + ((hasTerm != nil ? "t" : "nil")) + " sum=" + ((hasSum != nil ? "t" : "nil")) + " dbl=" + ((hasDbl != nil ? "t" : "nil")) + " fact=" + ((hasFact != nil ? "t" : "nil")) + " no_sorry=" + ((noSorrySrc != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -702,7 +702,7 @@ func xalStPrepHardening(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                 let hasResBinder = xalStrContainsP(leanCode, "let __xal_result := res_inc_typed __xal_var_result")
                 let extraChecks = "\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n" + "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by model_decide\n" + "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by model_decide\n" + "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by model_decide\n" + "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by model_decide\n" + "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by model_decide\n" + "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by model_decide\n" + "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by model_decide\n" + "#print axioms HardTest.hy_contract_spec\n" + "#print axioms HardTest.string_identity_spec\n" + "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by model_decide\n" + "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by model_decide\n" + "#print axioms HardTest.else_pat_id_spec\n" + "#print axioms HardTest.else_top_spec\n" + "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by model_decide\n" + "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by model_decide\n" + "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by model_decide\n" + "#print axioms HardTest.cond_else_spec\n" + "#print axioms HardTest.nonrec_inc_spec\n" + "#print axioms HardTest.mb_spec\n" + "#print axioms HardTest.match_or_spec\n" + "#print axioms HardTest.f_kw_spec\n" + "#print axioms HardTest.res_inc_spec\n" + "#print axioms HardTest.proc_item_spec\n" + "#print axioms HardTest.ok_i32_quoted_spec\n" + "#print axioms HardTest.ok_u8_quoted_spec\n" + "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by model_decide\n"
                 let fullLean = leanCode + xalStLeanModelScope("HardTest") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return [
                     "run",
@@ -747,7 +747,7 @@ func xalStFinishHardening(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMa
         return xalStReport(
             "hardening-f1-f7-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt) : "rc=" + String(rc) + " rej=" + (allRej != nil ? "t" : "nil") + " opt=" + (hasOpt != nil ? "t" : "nil") + " btrue=" + (hasBoolTrue != nil ? "t" : "nil") + " resb=" + (hasResBinder != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt) : "rc=" + String(rc) + " rej=" + ((allRej != nil ? "t" : "nil")) + " opt=" + ((hasOpt != nil ? "t" : "nil")) + " btrue=" + ((hasBoolTrue != nil ? "t" : "nil")) + " resb=" + ((hasResBinder != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -808,8 +808,8 @@ func xalStPrepSprint234(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                     let (ok2, msg2, _dc2, _lc2) = xalTranslateProgram(p2.1, "RejMix")
                     return (ok1 == nil &&
                         ok2 == nil &&
-                        xalStrContainsP(msg1, "!pure is removed") != nil &&
-                        xalStrContainsP(msg2, "!pure is removed") != nil)
+                        (xalStrContainsP(msg1, "!pure is removed")) != nil &&
+                        (xalStrContainsP(msg2, "!pure is removed")) != nil)
                 }()) != nil)
         }())
         let valLeakOk = ({
@@ -826,8 +826,8 @@ func xalStPrepSprint234(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                     return (r1.0 == nil &&
                         r2.0 == nil &&
                         r3.0 != nil &&
-                        xalStrContainsP(r1.1, "effectful op/function cannot be used as value") != nil &&
-                        xalStrContainsP(r2.1, "effectful op/function cannot be used as value") != nil)
+                        (xalStrContainsP(r1.1, "effectful op/function cannot be used as value")) != nil &&
+                        (xalStrContainsP(r2.1, "effectful op/function cannot be used as value")) != nil)
                 }()) != nil)
         }())
         let goodSrc = xalStSprint234PositiveSrc()
@@ -840,8 +840,8 @@ func xalStPrepSprint234(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                 return ["done", nil, leanCode]
             } else {
                 let lpath = tmpDir + "/sprint234.lean"
-                let skippedIo = !(xalStrContainsP(leanCode, "io_logger") != nil)
-                let skippedDyn = !(xalStrContainsP(leanCode, "dyn_wrapper") != nil)
+                let skippedIo = !((xalStrContainsP(leanCode, "io_logger")) != nil)
+                let skippedDyn = !((xalStrContainsP(leanCode, "dyn_wrapper")) != nil)
                 let hasGenOpt = xalStrContainsP(leanCode, "inductive MathOption (a : Type)")
                 let hasGenRes = xalStrContainsP(leanCode, "inductive MathResult (o : Type) (e : Type)")
                 let hasGenBox = xalStrContainsP(leanCode, "structure MathBox (a : Type)")
@@ -852,7 +852,7 @@ func xalStPrepSprint234(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any?
                 let hasArenaSpec = xalStrContainsP(leanCode, "theorem arena_uniq_demo_spec")
                 let extraChecks = "\n-- Sprint 2-4 Parity Lean 4 Kernel Verification\n" + "#print axioms Sprint234Test.math_add_pos_spec\n" + "#print axioms Sprint234Test.app_bumped_spec\n" + "#print axioms Sprint234Test.caller_bumped_spec\n" + "#print axioms Sprint234Test.opt_positive_or_spec\n" + "#print axioms Sprint234Test.when_fallthrough_spec\n" + "#print axioms Sprint234Test.when_or_test_spec\n" + "#print axioms Sprint234Test.arena_uniq_demo_spec\n" + "#print axioms Sprint234Test.box_str_len_spec\n" + "#print axioms Sprint234Test.pt_pos_spec\n" + "#print axioms Sprint234Test.list_ne_spec\n" + "#print axioms Sprint234Test.i32_safe_add_len_spec\n" + "#print axioms Sprint234Test.f32_safe_add_len_spec\n" + "#print axioms Sprint234Test.req_pos_spec\n" + "#print axioms Sprint234Test.use_req_let_spec\n" + "#print axioms Sprint234Test.use_req_contract_spec\n" + "#print axioms Sprint234Test.par_let_shadow_spec\n" + "#print axioms Sprint234Test.law_math_add_zero\n" + "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some ⟨42⟩ ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by model_decide\n" + "theorem st_when_fall : Sprint234Test.when_fallthrough_typed 12 = 24 ∧ Sprint234Test.when_fallthrough_typed 5 = 5 ∧ Sprint234Test.when_fallthrough_typed (-3) = 0 := by model_decide\n" + "theorem st_when_or : Sprint234Test.when_or_test_typed 2 = 12 ∧ Sprint234Test.when_or_test_typed 9 = 1 := by model_decide\n" + "theorem st_packed_smoke : Sprint234Test.packed_aval_smoke .nil = Sprint234Test.aList [.int 2, .int 32, .int 1, .int 160] := by model_decide\n" + "theorem st_box_str : Sprint234Test.box_str_len_typed ⟨\"abcd\"⟩ = 4 := by model_decide\n" + "theorem st_par_let_shadow : Sprint234Test.par_let_shadow_typed 5 3 = 23 ∧ Sprint234Test.par_let_shadow_int 5 3 = 23 := by model_decide\n" + "theorem st_par_let_aval : Sprint234Test.par_let_aval (.int 5) = Sprint234Test.aList [.int 10, .int 5] := by model_decide\n" + "#print axioms st_nested_res\n" + "#print axioms st_when_fall\n" + "#print axioms st_when_or\n" + "#print axioms st_packed_smoke\n" + "#print axioms st_box_str\n" + "#print axioms st_par_let_shadow\n" + "#print axioms st_par_let_aval\n"
                 let fullLean = leanCode + xalStLeanModelScope("Sprint234Test") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return [
                     "run",
@@ -937,7 +937,7 @@ func xalStFinishSprint234(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMa
         return xalStReport(
             "sprint234-parity-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warns=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " rej=" + (allRej != nil ? "t" : "nil") + " pure_err=" + (pureErrOk != nil ? "t" : "nil") + " val_leak=" + (valLeakOk != nil ? "t" : "nil") + " skip_io=" + (skippedIo != nil ? "t" : "nil") + " skip_dyn=" + (skippedDyn != nil ? "t" : "nil") + " gen_opt=" + (hasGenOpt != nil ? "t" : "nil") + " gen_res=" + (hasGenRes != nil ? "t" : "nil") + " gen_box=" + (hasGenBox != nil ? "t" : "nil") + " add_spec=" + (hasAddSpec != nil ? "t" : "nil") + " bump_spec=" + (hasBumpSpec != nil ? "t" : "nil") + " opt_spec=" + (hasOptSpec != nil ? "t" : "nil") + " when_spec=" + (hasWhenSpec != nil ? "t" : "nil") + " arena_spec=" + (hasArenaSpec != nil ? "t" : "nil") + " no_warn=" + (noWarn != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warns=0 rejected=" + String(rejCnt) + " defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " rej=" + ((allRej != nil ? "t" : "nil")) + " pure_err=" + ((pureErrOk != nil ? "t" : "nil")) + " val_leak=" + ((valLeakOk != nil ? "t" : "nil")) + " skip_io=" + ((skippedIo != nil ? "t" : "nil")) + " skip_dyn=" + ((skippedDyn != nil ? "t" : "nil")) + " gen_opt=" + ((hasGenOpt != nil ? "t" : "nil")) + " gen_res=" + ((hasGenRes != nil ? "t" : "nil")) + " gen_box=" + ((hasGenBox != nil ? "t" : "nil")) + " add_spec=" + ((hasAddSpec != nil ? "t" : "nil")) + " bump_spec=" + ((hasBumpSpec != nil ? "t" : "nil")) + " opt_spec=" + ((hasOptSpec != nil ? "t" : "nil")) + " when_spec=" + ((hasWhenSpec != nil ? "t" : "nil")) + " arena_spec=" + ((hasArenaSpec != nil ? "t" : "nil")) + " no_warn=" + ((noWarn != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -1121,7 +1121,7 @@ func xalStErrLines(_ out: Any?) -> Any? {
 func xalStSublistP(_ xs: Any?, _ ys: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if member(xs.0, ys) != nil {
+    } else if (member(xs.0, ys)) != nil {
         return xalStSublistP(xs.1, ys)
     } else {
         return nil
@@ -1154,7 +1154,7 @@ func xalStNextErr(_ out: Any?, _ i: Any?, _ n: Any?) -> Any? {
 func xalStAnyContainsP(_ hay: Any?, _ needles: Any?) -> Any? {
     if needles == nil {
         return nil
-    } else if xalStrContainsP(hay, needles.0) != nil {
+    } else if (xalStrContainsP(hay, needles.0)) != nil {
         return true
     } else {
         return xalStAnyContainsP(hay, needles.1)
@@ -1166,7 +1166,7 @@ func xalStAnyContainsP(_ hay: Any?, _ needles: Any?) -> Any? {
 /// to discharge a real precondition at a call site, and its companion diagnostic is the losing tactic's own
 /// "could not prove the goal". Neither can be produced by an unknown name, a parse error or an ill-typed statement.
 func xalStRefutationKindP(_ chunk: Any?) -> Any? {
-    return (!(xalStAnyContainsP(
+    return (!((xalStAnyContainsP(
             chunk,
             [
                 "nknown identifier",
@@ -1181,8 +1181,8 @@ func xalStRefutationKindP(_ chunk: Any?) -> Any? {
                 "Type mismatch",
                 "application type mismatch"
             ]
-        ) != nil) &&
-        xalStAnyContainsP(
+        )) != nil) &&
+        (xalStAnyContainsP(
             chunk,
             [
                 "proved that the proposition",
@@ -1195,7 +1195,7 @@ func xalStRefutationKindP(_ chunk: Any?) -> Any? {
                 "could not synthesize default value for parameter",
                 "could not prove the goal"
             ]
-        ) != nil)
+        )) != nil)
 }
 
 /// Validates that every `: error` diagnostic chunk in Lean output satisfies `xal-st-refutation-kind-p`.
@@ -1205,7 +1205,7 @@ func xalStKindsLoop(_ out: Any?, _ i: Any?, _ n: Any?) -> Any? {
         return true
     } else {
         let k = xalStNextErr(out, j + 7, n)
-        return (xalStRefutationKindP(sub(out, j, k)) != nil && xalStKindsLoop(out, j + 7, n) != nil)
+        return ((xalStRefutationKindP(sub(out, j, k))) != nil && (xalStKindsLoop(out, j + 7, n)) != nil)
     }
 }
 
@@ -1233,8 +1233,8 @@ func xalStFidEvalNeg(_ nx: Any?, _ want: Any?) -> Any? {
     let nout = nth(1, nx) + nth(2, nx)
     let got = xalStErrLines(nout)
     let ok = (!(nx.0 == 0) &&
-        xalStSublistP(want, got) != nil &&
-        xalStSublistP(got, want) != nil &&
+        (xalStSublistP(want, got)) != nil &&
+        (xalStSublistP(got, want)) != nil &&
         xalStErrKindsOk(nout) != nil)
     return [
         ok,
@@ -1261,7 +1261,7 @@ func xalStPrepModelFidelity(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> 
                 let tab = xalStFidTable()
                 let posPath = tmpDir + "/fid_pos.lean"
                 let posLean = scoped + "\ntheorem st_fid_ext : FidTest.f_sym_eq = FidTest.aTrue ∧ FidTest.f_symstr = .str \"abc\" ∧ FidTest.f_pr = .str \"(1 2)\" := by first | model_decide | (simp [FidTest.f_sym_eq, FidTest.f_symstr, FidTest.f_pr] <;> model_decide)\n" + xalStFidPosChecks() + "\n-- TRUE counterparts of every negative below (same tactic): the negatives fail only because they are false\n" + xalJoin(xalStFidPosLines(tab), "\n") + "\n"
-                let noSorrySrc = !(xalStrContainsP(posLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(posLean, "sorry")) != nil)
                 let negPrep = xalStFidPrepNeg(tmpDir, "fid", scoped, xalStFidNegLines(tab))
                 let negPath = negPrep[0]
                 let want = negPrep[1]
@@ -1369,7 +1369,7 @@ func xalStReaderParity() -> Any? {
     return xalStReport(
         "reader-parity-parse-lisp",
         pass,
-        (pass != nil ? "corpus=" + String(xalProperListLen(xalStReaderCorpus())) + " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected" : "agree=" + (agree != nil ? "t" : "nil") + " bad_rej=" + (badRej != nil ? "t" : "nil") + " two_args=" + (twoArgs != nil ? "t" : "nil") + " sym=" + (symOk != nil ? "t" : "nil") + " esc=" + (escOk != nil ? "t" : "nil") + " lean=" + (leanOk != nil ? "t" : "nil"))
+        (pass != nil ? "corpus=" + String(xalProperListLen(xalStReaderCorpus())) + " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected" : "agree=" + ((agree != nil ? "t" : "nil")) + " bad_rej=" + ((badRej != nil ? "t" : "nil")) + " two_args=" + ((twoArgs != nil ? "t" : "nil")) + " sym=" + ((symOk != nil ? "t" : "nil")) + " esc=" + ((escOk != nil ? "t" : "nil")) + " lean=" + ((leanOk != nil ? "t" : "nil")))
     )
 }
 
@@ -1377,13 +1377,13 @@ func xalStReaderParity() -> Any? {
 // !caps: !io
 func xalStKernelTrustReject() -> Any? {
     let clean = xalStNoSorryAxP("'st_ok' does not depend on any axioms\n", "")
-    let sorryRej = !(xalStNoSorryAxP("'st_bad' depends on axioms: [sorryAx]\n", "") != nil)
-    let natRej = !(xalStNoSorryAxP("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", "") != nil)
-    let ndRej = !(xalStNoSorryAxP("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n") != nil)
-    let orbRej = !(xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", "") != nil)
-    let tcRej = !(xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.trustCompiler]\n", "") != nil)
+    let sorryRej = !((xalStNoSorryAxP("'st_bad' depends on axioms: [sorryAx]\n", "")) != nil)
+    let natRej = !((xalStNoSorryAxP("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", "")) != nil)
+    let ndRej = !((xalStNoSorryAxP("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n")) != nil)
+    let orbRej = !((xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", "")) != nil)
+    let tcRej = !((xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.trustCompiler]\n", "")) != nil)
     let allowOk = xalStNoSorryAxP("'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n", "")
-    let otherRej = !(xalStNoSorryAxP("'st_bad' depends on axioms: [propext, Evil.ax]\n", "") != nil)
+    let otherRej = !((xalStNoSorryAxP("'st_bad' depends on axioms: [propext, Evil.ax]\n", "")) != nil)
     let pass = (clean != nil &&
         sorryRej != nil &&
         natRej != nil &&
@@ -1395,7 +1395,7 @@ func xalStKernelTrustReject() -> Any? {
     return xalStReport(
         "kernel-trust-axioms-rejected",
         pass,
-        (pass != nil ? "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed" : "clean=" + (clean != nil ? "t" : "nil") + " sorry=" + (sorryRej != nil ? "t" : "nil") + " native=" + (natRej != nil ? "t" : "nil") + " native_decide=" + (ndRej != nil ? "t" : "nil") + " ofReduceBool=" + (orbRej != nil ? "t" : "nil") + " trustCompiler=" + (tcRej != nil ? "t" : "nil") + " allowlist=" + (allowOk != nil ? "t" : "nil") + " other_axiom=" + (otherRej != nil ? "t" : "nil"))
+        (pass != nil ? "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed" : "clean=" + ((clean != nil ? "t" : "nil")) + " sorry=" + ((sorryRej != nil ? "t" : "nil")) + " native=" + ((natRej != nil ? "t" : "nil")) + " native_decide=" + ((ndRej != nil ? "t" : "nil")) + " ofReduceBool=" + ((orbRej != nil ? "t" : "nil")) + " trustCompiler=" + ((tcRej != nil ? "t" : "nil")) + " allowlist=" + ((allowOk != nil ? "t" : "nil")) + " other_axiom=" + ((otherRej != nil ? "t" : "nil")))
     )
 }
 
@@ -1415,7 +1415,7 @@ func xalStBareCtorReject() -> Any? {
     return xalStReport(
         "bare-nullary-ctor-fail-closed",
         pass,
-        (pass != nil ? "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted" : "rejected=" + (rej != nil ? "t" : "nil") + " good=" + (goodOk != nil ? "t" : "nil"))
+        (pass != nil ? "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted" : "rejected=" + ((rej != nil ? "t" : "nil")) + " good=" + ((goodOk != nil ? "t" : "nil")))
     )
 }
 
@@ -1479,7 +1479,7 @@ func xalStNativePrimReject() -> Any? {
     let callRej = xalStAllRejectedWithP(calls, needle)
     let valRej = xalStAllRejectedWithP(append(values, alias), needle)
     let sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a "
-    let t9cRej = (xalStAllRejectedWithP(
+    let t9cRej = ((xalStAllRejectedWithP(
             [
                 sh + "(bytes-find-byte s 0 60))",
                 sh + "(bytes-find-html-special s 0))",
@@ -1492,8 +1492,8 @@ func xalStNativePrimReject() -> Any? {
                 sh + "(u8-vec-u56-at (u8-vec-make 8 0) 0))"
             ],
             "Trait error: return in constrained generic bad expected a, got i64"
-        ) != nil &&
-        xalStAllRejectedWithP(
+        )) != nil &&
+        (xalStAllRejectedWithP(
             [
                 sh + "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))",
                 sh + "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))",
@@ -1502,12 +1502,12 @@ func xalStNativePrimReject() -> Any? {
                 sh + "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))"
             ],
             "Trait error: return in constrained generic bad expected a, got u8-vec"
-        ) != nil)
+        )) != nil)
     let pass = (callRej != nil && valRej != nil && goodOk != nil && t9cRej != nil)
     return xalStReport(
         "native-primitive-fail-closed",
         pass,
-        (pass != nil ? "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; " + "i64 byte-scan results returned as a type variable fail the T9C audit" : "calls=" + (callRej != nil ? "t" : "nil") + " values=" + (valRej != nil ? "t" : "nil") + " good=" + (goodOk != nil ? "t" : "nil") + " t9c=" + (t9cRej != nil ? "t" : "nil"))
+        (pass != nil ? "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; " + "i64 byte-scan results returned as a type variable fail the T9C audit" : "calls=" + ((callRej != nil ? "t" : "nil")) + " values=" + ((valRej != nil ? "t" : "nil")) + " good=" + ((goodOk != nil ? "t" : "nil")) + " t9c=" + ((t9cRej != nil ? "t" : "nil")))
     )
 }
 
@@ -1727,7 +1727,7 @@ func xalStPrepSoundness2(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any
                 let tab = xalStSound2Entries()
                 let posPath = tmpDir + "/sound2_pos.lean"
                 let posLean = scoped + "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n" + xalJoin(xalStSound2PlainLines(xalStSound2Plain()), "\n") + "\n" + xalJoin(xalStFidPosLines(tab), "\n") + "\n" + "-- R29: aPrint has no depth-256 vector truncation (length at depth 257 is 772, matching rt_b_format_sexp).\n" + "def mkNestR29 : Nat -> Fid2.AVal | 0 => .int 0 | n + 1 => .vec [mkNestR29 n]\n" + "theorem pos2_print_nest_len (n : Nat) : (Fid2.aPrint (mkNestR29 n)).utf8ByteSize = 3 * n + 1 := by\n" + "  induction n with\n" + "  | zero => simp [mkNestR29, Fid2.aPrint]; decide\n" + "  | succ k ih =>\n" + "    have h1 : \"#(\".utf8ByteSize = 2 := by decide\n" + "    have h2 : \")\".utf8ByteSize = 1 := by decide\n" + "    simp [mkNestR29, Fid2.aPrint, Fid2.aPrintItems, Fid2.aPrintItemsTail, String.utf8ByteSize_append, ih, h1, h2]; omega\n" + "theorem pos2_print_depth_257 : (Fid2.aPrint (mkNestR29 257)).utf8ByteSize = 772 := by\n" + "  simpa using pos2_print_nest_len 257\n" + "#print axioms pos_data_str\n#print axioms pos_i64_ret_ovf\n#print axioms pos2_data_match\n#print axioms pos2_print_depth_257\n"
-                let noSorrySrc = !(xalStrContainsP(posLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(posLean, "sorry")) != nil)
                 let negPrep = xalStFidPrepNeg(tmpDir, "sound2", scoped, xalStFidNegLines(tab))
                 let negPath = negPrep[0]
                 let want = negPrep[1]
@@ -1794,7 +1794,7 @@ func xalStPrepThread(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
         let pr = xalParseLisp("(def b8 () (->> 1 (+ 2) . 3))")
         if pr.0 != nil {
             let (ok, msg, _d, _l) = xalTranslateProgram(pr.1, "ImpTest")
-            return (ok == nil && xalStrContainsP(msg, "Malformed ->>") != nil)
+            return (ok == nil && (xalStrContainsP(msg, "Malformed ->>")) != nil)
         } else {
             return nil
         }
@@ -1835,7 +1835,7 @@ func xalStPrepThread(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
         } else {
             let p = tmpDir + "/thread_test.lean"
             let full = leanCode + xalStLeanModelScope("ThreadTest") + "\ntheorem st_thread_eval : ThreadTest.pipe_test_typed 5 = 28 ∧ ThreadTest.pipe_id_typed 42 = 42 ∧ ThreadTest.mt_run_typed 3 = 8 ∧ ThreadTest.cond_t_typed 2 = 20 ∧ ThreadTest.cond_shadow_else = .int 2 := by model_decide\n" + "#print axioms st_thread_eval\n"
-            let noSorrySrc = !(xalStrContainsP(full, "sorry") != nil)
+            let noSorrySrc = !((xalStrContainsP(full, "sorry")) != nil)
             writeFile(p, full)
             return ["run", [["thread_test", p]], [p, dcnt, noSorrySrc]]
         }
@@ -1895,7 +1895,7 @@ func xalStPrepDepIfReq(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? 
                 let hasTryUnfold = xalStrContainsP(leanCode, "try unfold")
                 let extraChecks = "\n-- W5 dependent-if + requires-only helper axiom verification\n" + "#print axioms W5DepIfReq.strict_eq_spec\n" + "#print axioms W5DepIfReq.strict_neq_spec\n" + "#print axioms W5DepIfReq.agent_check_spec\n" + "#print axioms W5DepIfReq.caller_spec\n"
                 let fullLean = leanCode + xalStLeanModelScope("W5DepIfReq") + extraChecks
-                let noSorrySrc = !(xalStrContainsP(fullLean, "sorry") != nil)
+                let noSorrySrc = !((xalStrContainsP(fullLean, "sorry")) != nil)
                 writeFile(lpath, fullLean)
                 return [
                     "run",
@@ -1941,7 +1941,7 @@ func xalStFinishDepIfReq(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap
         return xalStReport(
             "w5-dep-if-req-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 theorems=4 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " agent=" + (hasAgent != nil ? "t" : "nil") + " caller=" + (hasCaller != nil ? "t" : "nil") + " try_unfold=" + (hasTryUnfold != nil ? "t" : "nil") + " no_sorry=" + (noSorrySrc != nil ? "t" : "nil") + " no_warn=" + (noWarn != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 theorems=4 defuns=" + String(dcnt) + " lean_lines=" + String(lcnt) : "rc=" + String(rc) + " agent=" + ((hasAgent != nil ? "t" : "nil")) + " caller=" + ((hasCaller != nil ? "t" : "nil")) + " try_unfold=" + ((hasTryUnfold != nil ? "t" : "nil")) + " no_sorry=" + ((noSorrySrc != nil ? "t" : "nil")) + " no_warn=" + ((noWarn != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -1999,8 +1999,8 @@ func xalStR5Soundness() -> Any? {
         if p1.0 != nil {
             let (ok, lc, _dc, _lc) = xalTranslateProgram(p1.1, "R5M")
             return (ok != nil &&
-                !(xalStrContainsP(lc, "AVal.err \"match-failure\"") != nil) &&
-                xalStrContainsP(lc, "then (AVal.int 10) else AVal.nil") != nil)
+                !((xalStrContainsP(lc, "AVal.err \"match-failure\"")) != nil) &&
+                (xalStrContainsP(lc, "then (AVal.int 10) else AVal.nil")) != nil)
         } else {
             return nil
         }
@@ -2011,16 +2011,16 @@ func xalStR5Soundness() -> Any? {
         if p2.0 != nil {
             let (ok, lc, _dc, _lc) = xalTranslateProgram(p2.1, "R5N")
             return (ok != nil &&
-                xalStrContainsP(lc, "aF64IsNaN") != nil &&
-                xalStrContainsP(lc, "aF32IsNaN") != nil &&
-                xalStrContainsP(lc, "aHasNaN") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"equal-nan\"") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"map-get-nan\"") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"map-put-nan\"") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"map-has-nan\"") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"map-del-nan\"") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"assoc-nan\"") != nil &&
-                xalStrContainsP(lc, "aUnmodelled \"member-nan\"") != nil)
+                (xalStrContainsP(lc, "aF64IsNaN")) != nil &&
+                (xalStrContainsP(lc, "aF32IsNaN")) != nil &&
+                (xalStrContainsP(lc, "aHasNaN")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"equal-nan\"")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"map-get-nan\"")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"map-put-nan\"")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"map-has-nan\"")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"map-del-nan\"")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"assoc-nan\"")) != nil &&
+                (xalStrContainsP(lc, "aUnmodelled \"member-nan\"")) != nil)
         } else {
             return nil
         }
@@ -2031,11 +2031,11 @@ func xalStR5Soundness() -> Any? {
         if p3.0 != nil {
             let (ok, lc, _dc, _lc) = xalTranslateProgram(p3.1, "R5V")
             return (ok != nil &&
-                !(xalStrContainsP(lc, "aAdd __xal_var_x") != nil) &&
-                xalStrContainsP(
+                !((xalStrContainsP(lc, "aAdd __xal_var_x")) != nil) &&
+                (xalStrContainsP(
                     lc,
                     "(AVal.vec [(AVal.pair (AVal.sym \"+\") (AVal.pair (AVal.sym \"x\") (AVal.pair (AVal.int 1) AVal.nil))), (AVal.int 2)])"
-                ) != nil)
+                )) != nil)
         } else {
             return nil
         }
@@ -2051,7 +2051,7 @@ func xalStR5Soundness() -> Any? {
     return xalStReport(
         "r5-soundness-regression",
         pass,
-        (pass != nil ? "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity" : "r1=" + (r1 != nil ? "t" : "nil") + " r2=" + (r2 != nil ? "t" : "nil") + " r3=" + (r3 != nil ? "t" : "nil") + " r4=" + (r4 != nil ? "t" : "nil"))
+        (pass != nil ? "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity" : "r1=" + ((r1 != nil ? "t" : "nil")) + " r2=" + ((r2 != nil ? "t" : "nil")) + " r3=" + ((r3 != nil ? "t" : "nil")) + " r4=" + ((r4 != nil ? "t" : "nil")))
     )
 }
 
@@ -2064,7 +2064,7 @@ func xalStAllRejectedWithP(_ srcs: Any?, _ needle: Any?) -> Any? {
             p(xalParseLisp(srcs.0))(),
             ({
                 let (ok, msg, _dc, _lc) = xalTranslateProgram(p, "RejectTest")
-                if (ok == nil && xalStrContainsP(msg, needle) != nil) {
+                if (ok == nil && (xalStrContainsP(msg, needle)) != nil) {
                     return xalStAllRejectedWithP(srcs.1, needle)
                 } else {
                     return nil
@@ -2198,14 +2198,14 @@ func xalStPrepWave2(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
         } else {
             let p = tmpDir + "/wave2_test.lean"
             let full = leanCode + xalStLeanModelScope("Wave2Test") + "\ntheorem st_wave2_eval :\n" + "    Wave2Test.id (.int 7) = .int 7 ∧\n" + "    Wave2Test.swap (.pair (.int 1) (.str \"a\")) = .pair (.str \"a\") (.int 1) ∧\n" + "    Wave2Test.add_scores_typed 3 4 (by omega) (by omega) = 7 ∧\n" + "    Wave2Test.outcome_pts_typed (Wave2Test.Outcome.win 99) = 99 ∧\n" + "    Wave2Test.m_mbump_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.n_use_m_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.toprefmod_get_top_typed (Wave2Test.ToprefmodWraptop.mk 77) = 77 ∧\n" + "    Wave2Test.len_shadow_typed [.int 1, .str \"b\"] = 2 ∧\n" + "    Wave2Test.m_mswap (.pair (.int 2) (.int 3)) = .pair (.int 3) (.int 2) := by model_decide\n" + "#print axioms st_wave2_eval\n"
-            let noSorrySrc = !(xalStrContainsP(full, "sorry") != nil)
-            let hasSpecs = (xalStrContainsP(leanCode, "theorem add_scores_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem m_mbump_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem n_use_m_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem len_shadow_spec") != nil &&
-                xalStrContainsP(leanCode, "def len_shadow_typed (__xal_var_xs : List AVal) : Int") != nil &&
-                xalStrContainsP(leanCode, "theorem law_swap_involutive") != nil &&
-                xalStrContainsP(leanCode, "theorem law_mod_swap_invol") != nil)
+            let noSorrySrc = !((xalStrContainsP(full, "sorry")) != nil)
+            let hasSpecs = ((xalStrContainsP(leanCode, "theorem add_scores_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem m_mbump_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem n_use_m_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem len_shadow_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def len_shadow_typed (__xal_var_xs : List AVal) : Int")) != nil &&
+                (xalStrContainsP(leanCode, "theorem law_swap_involutive")) != nil &&
+                (xalStrContainsP(leanCode, "theorem law_mod_swap_invol")) != nil)
             writeFile(p, full)
             return ["run", [["wave2_test", p]], [p, dcnt, noSorrySrc, hasSpecs]]
         }
@@ -2236,7 +2236,7 @@ func xalStFinishWave2(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: A
         return xalStReport(
             "wave2-typing-parity-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" + String(dcnt) : "rc=" + String(rc) + " has_specs=" + (hasSpecs != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" + String(dcnt) : "rc=" + String(rc) + " has_specs=" + ((hasSpecs != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }

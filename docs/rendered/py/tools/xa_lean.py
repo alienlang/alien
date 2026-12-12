@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 13 effectful]
-# effects: sys-exec=5
+# [Alien pure view (python) | 36 fns, 0 structs | 19 effectful]
+# effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9,6 +9,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -260,7 +261,10 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
         elif al_equal(a, "--self-test"):
             return xal_parse_args_loop(rest, map_put(opts, "self-test", True))
         elif al_equal(a, "--"):
-            return cons(True, opts)
+            if (rest is None):
+                return cons(True, opts)
+            else:
+                return cons(None, ("unexpected argument after --: " + head(rest)))
         else:
             return cons(None, ("unknown argument: " + a))
 
@@ -473,21 +477,32 @@ def xal_as_finish_output(opts: dict[str, Any], mod_name: str, res: str, import_p
             return xal_err("--check requires --out <existing.lean>")
         elif (not al_truthy(xal_regular_file_p(out_path))):
             return xal_err(("--check target not found: " + out_path))
-        elif (not al_equal(read_file(out_path), res)):
-            return xal_err(("--check drift detected: " + out_path + " differs from freshly extracted Lean 4"))
         else:
-            return 0
+            rd = xal_safe_read_file(out_path)
+            if (head(rd) is None):
+                return xal_err(tail(rd))
+            elif (not al_equal(tail(rd), res)):
+                return xal_err(("--check drift detected: " + out_path + " differs from freshly extracted Lean 4"))
+            else:
+                return 0
     else:
         st_line = (
             ("ALIEN-S prelude=1 lines=" + str(xal_count_lines(res)) + " ms=" + str(xal_ms_since(t0)))
             if (stats is None)
             else ("ALIEN-S structs=" + str(al_at(stats, 0)) + " leaves=" + str(al_at(stats, 1)) + " isr_leaves=" + str(al_at(stats, 2)) + " priv_leaves=" + str(al_at(stats, 3)) + " lines=" + str(al_at(stats, 4)) + " ms=" + str(xal_ms_since(t0)))
         )
+        inputs = (
+            lambda f, srcs:
+                (srcs if (f is None) else cons(f, srcs))
+        )(al_map_get_or(opts, "file", None), xal_source_paths(al_map_get_or(opts, "sources", None), None))
         if (not (out_path is None)):
-            write_file(out_path, res)
-            if al_truthy(want_stats):
-                print(st_line)
-            return 0
+            werr = xal_safe_write_out(out_path, res, inputs)
+            if (not (werr is None)):
+                return xal_err(werr)
+            else:
+                if al_truthy(want_stats):
+                    print(st_line)
+                return 0
         else:
             xal_write_stdout(res)
             if al_truthy(want_stats):
@@ -594,58 +609,205 @@ def xal_check_no_alien_s_flags(opts: dict[str, Any]) -> str | None:
     else:
         return None
 
+# Return true when `p` contains ASCII control bytes unsafe in file paths.
+# local
+def xal_path_bad_ctrl_p(p: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy((lambda c: (al_bool((c < 32)) or al_bool(al_num_eq(c, 127))))(al_at(p, i))):
+        return True
+    else:
+        return xal_path_bad_ctrl_p(p, al_wrap((i + 1)), n)
+
+# Strip trailing slashes from a path while preserving `"/"`.
+# local
+def xal_strip_slashes(p: str, n: int) -> str:
+    if ((n > 1) and al_num_eq(al_at(p, al_wrap((n - 1))), 47)):
+        return xal_strip_slashes(p, al_wrap((n - 1)))
+    else:
+        return al_sub(p, 0, n)
+
+# Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+# local
+# !caps: (!fs-ro !try)
+def xal_out_symlink_hit_loop(p: str, i: int, n: int):
+    if (i > n):
+        return None
+    elif ((i < n) and (not al_num_eq(al_at(p, i), 47))):
+        return xal_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+    else:
+        pfx = al_sub(p, 0, i)
+        if (al_num_eq(al_len(pfx), 0) or al_equal(pfx, ".") or al_equal(pfx, "..")):
+            return xal_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+        else:
+            lr = xa_try((lambda : sys_lstat(pfx)))
+            st = (al_at(lr, 1) if (vecp(lr) and al_eq(al_at(lr, 0), sym("ok"))) else None)
+            if ((not (st is None)) and al_num_eq((nth(2, st) & 61440), 40960)):
+                return pfx
+            else:
+                return xal_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+
+# Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+# local
+# !caps: (!fs-ro !exec !try)
+def xal_same_file_p(a: str, b: str) -> bool:
+    ra = xa_try((lambda : sys_stat(a)))
+    rb = xa_try((lambda : sys_stat(b)))
+    sa = (al_at(ra, 1) if (vecp(ra) and al_eq(al_at(ra, 0), sym("ok"))) else None)
+    sb = (al_at(rb, 1) if (vecp(rb) and al_eq(al_at(rb, 0), sym("ok"))) else None)
+    if ((sa is None) or (sb is None)):
+        return None
+    elif ((not al_equal(nth(0, sa), nth(0, sb))) or
+        (not al_equal(nth(1, sa), nth(1, sb))) or
+        (not al_num_eq(nth(2, sa), nth(2, sb)))):
+        return None
+    elif al_equal(a, b):
+        return True
+    else:
+        return al_bool(al_num_eq(head(sys_exec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b], "")), 0))
+
+# Check whether `out-path` aliases any input path in `inputs`.
+# local
+# !caps: (!fs-ro !exec !try)
+def xal_aliases_any_p(out_path: str, inputs) -> bool:
+    if (inputs is None):
+        return None
+    elif (stringp(head(inputs)) and al_truthy(xal_same_file_p(out_path, head(inputs)))):
+        return True
+    else:
+        return xal_aliases_any_p(out_path, tail(inputs))
+
+# Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+# local
+# !caps: (!fs-ro !exec !try)
+def xal_validate_out_path(out_path, inputs):
+    if (out_path is None):
+        return None
+    elif (al_num_eq(al_len(out_path), 0) or
+        al_truthy(xal_path_bad_ctrl_p(out_path, 0, al_len(out_path)))):
+        return ("invalid --out path: " + out_path)
+    else:
+        p = xal_strip_slashes(out_path, al_len(out_path))
+        shit = xal_out_symlink_hit_loop(p, (1 if ((al_len(p) > 0) and al_num_eq(al_at(p, 0), 47)) else 0), al_len(p))
+        if (not (shit is None)):
+            return ("Security error: refusing symlinked --out path: " + shit)
+        elif al_truthy(xal_aliases_any_p(out_path, inputs)):
+            return ("refusing to overwrite input file: " + out_path)
+        elif al_truthy((
+            lambda sr:
+                (
+                    lambda st:
+                        (nth(3, st) if (not (st is None)) else None)
+                )((al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None))
+        )(xa_try((lambda : sys_stat(out_path))))):
+            return ("--out path is a directory: " + out_path)
+        else:
+            return None
+
+# Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+# local
+def xal_source_paths(srcs, acc):
+    if (srcs is None):
+        return reverse(acc)
+    else:
+        s = head(srcs)
+        c = bytes_find_byte(s, 0, 58)
+        p = (al_sub(s, 0, c) if (c > 0) else s)
+        return xal_source_paths(tail(srcs), cons(p, cons(s, acc)))
+
+# Write `text` to `out-path` after validating safety, returning nil on success or an error message string.
+# local
+# !caps: (!fs !fs-ro !exec !try)
+def xal_safe_write_out(out_path: str, text: str, inputs):
+    oerr = xal_validate_out_path(out_path, inputs)
+    if (not (oerr is None)):
+        return oerr
+    else:
+        wr = xa_try((lambda : write_file(out_path, text)))
+        if (vecp(wr) and al_eq(al_at(wr, 0), sym("ok"))):
+            return None
+        else:
+            return ("cannot write output file: " + out_path)
+
+# Read `path` under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+# local
+# !caps: (!fs-ro !try)
+def xal_safe_read_file(path: str):
+    rd = xa_try((lambda : read_file(path)))
+    if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok"))):
+        return cons(True, al_at(rd, 1))
+    else:
+        return cons(None, ("cannot read file: " + path))
+
 # Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
-# !caps: (!io !fs)
+# !caps: (!io !fs !exec !try)
 def xal_run_extract_file(opts: dict[str, Any]) -> int:
     in_path = al_map_get_or(opts, "file", None)
+    out_path = al_map_get_or(opts, "out", None)
     if (in_path is None):
         return xal_err("missing --file <in.aln> (or pass --self-test / --help)")
     elif (not al_truthy(xal_regular_file_p(in_path))):
         return xal_err(("input file not found: " + in_path))
+    elif (not (xal_validate_out_path(out_path, [in_path]) is None)):
+        return xal_err(xal_validate_out_path(out_path, [in_path]))
     else:
         t0 = sys_time_ns()
         roots_s = al_map_get_or(opts, "roots", None)
         roots = (None if (roots_s is None) else xal_split_commas(roots_s, 0, 0, None))
-        src = read_file(in_path)
-        pres = (cons(None, "--roots needs at least one name") if ((not (roots_s is None)) and (roots is None)) else (xal_parse_lisp_guarded(src) if (roots is None) else xal_parse_lisp_for_roots(src)))
-        if (head(pres) is None):
-            return xal_err(("parse error in " + in_path + ": " + tail(pres)))
+        rd = xal_safe_read_file(in_path)
+        if (head(rd) is None):
+            return xal_err(tail(rd))
         else:
-            mod_name = al_map_get_or(opts, "module", "AlienExtracted")
-            out_path = al_map_get_or(opts, "out", None)
-            want_stats = al_map_get_or(opts, "stats", None)
-            ok, res, dcnt, lcnt = xal_translate_program_roots(
+            src = tail(rd)
+            pres = (cons(None, "--roots needs at least one name") if ((not (roots_s is None)) and (roots is None)) else (xal_parse_lisp_guarded(src) if (roots is None) else xal_parse_lisp_for_roots(src)))
+            if (head(pres) is None):
+                return xal_err(("parse error in " + in_path + ": " + tail(pres)))
+            else:
+                mod_name = al_map_get_or(opts, "module", "AlienExtracted")
+                want_stats = al_map_get_or(opts, "stats", None)
+                if (not al_truthy(xal_as_valid_lean_mod_p(mod_name))):
+                    return xal_err(("invalid Lean --module name: " + mod_name))
+                else:
+                    ok, res, dcnt, lcnt = xal_translate_program_roots(
     xal_t18c_lean_erase_forms(tail(pres), None),
     mod_name,
     (sym("open") if al_truthy(opts.get("import-prelude")) else None),
     roots
 )
-            if (ok is None):
-                return xal_err(res)
-            else:
-                ms = xal_ms_since(t0)
-                st_line = xal_format_stats(dcnt, True, lcnt, ms)
-                if (not (out_path is None)):
-                    write_file(out_path, res)
-                    if al_truthy(want_stats):
-                        print(st_line)
-                else:
-                    xal_write_stdout(res)
-                    if al_truthy(want_stats):
-                        xal_write_stderr((st_line + "\n"))
-                return 0
+                    if (ok is None):
+                        return xal_err(res)
+                    else:
+                        ms = xal_ms_since(t0)
+                        st_line = xal_format_stats(dcnt, True, lcnt, ms)
+                        if (not (out_path is None)):
+                            werr = xal_safe_write_out(out_path, res, [in_path])
+                            if (not (werr is None)):
+                                return xal_err(werr)
+                            else:
+                                if al_truthy(want_stats):
+                                    print(st_line)
+                                return 0
+                        else:
+                            xal_write_stdout(res)
+                            if al_truthy(want_stats):
+                                xal_write_stderr((st_line + "\n"))
+                            return 0
 
 # Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
 # local
-# !caps: (!io !fs)
+# !caps: (!io !fs !exec !try)
 def xal_run_emit_prelude(opts: dict[str, Any]) -> int:
     out_path = al_map_get_or(opts, "out", None)
     res = xal_emit_prelude_standalone()
     if (not (out_path is None)):
-        write_file(out_path, res)
+        werr = xal_safe_write_out(out_path, res, None)
+        if (not (werr is None)):
+            return xal_err(werr)
+        else:
+            return 0
     else:
         xal_write_stdout(res)
-    return 0
+        return 0
 
 # Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 # !caps: (!io !fs !exec !actors !try)

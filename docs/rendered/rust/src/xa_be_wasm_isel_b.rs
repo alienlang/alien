@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 223 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -26,12 +26,12 @@ pub fn xa_be_wasm_outlined_frame_p(fx: Val, mc: Val) -> Val {
     (
         (!al_truthy(&(fx.get("has-hnd")))) &&
         (
-            (!(xa_be_wasm_fn_info("__wasm_epi", mc)).is_none()) &&
+            (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
             (
-                (!(xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none()) &&
+                (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
                 (
-                    (!(xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none()) &&
-                    (!(xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none())
+                    (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none())) &&
+                    (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none()))
                 )
             )
         )
@@ -91,6 +91,18 @@ pub fn xa_be_wasm_epi(fx: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
+/// True when runtime callee `nm` is a non-recursive fatal error leaf (bounded one-shot exit depth, safe for `noframe-nat`).
+// local
+fn xa_be_wasm_nf_fatal_rt_p(nm: Val) -> Val {
+    (
+        (nm == "rt_err_i64_val") ||
+        (
+            (nm == "rt_err_not_num") ||
+            ((nm == "rt_err_type") || ((nm == "rt_err_pair") || (nm == "rt_wasm_error_str")))
+        )
+    )
+}
+
 /// Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 /// Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
 pub fn xa_be_wasm_nf_scan_insts(insts: Val, i: Val, n: Val, cold_p: Val, known: Val, nogc: Val, ab: Val, ac: Val, hb: Val, hc: Val) -> Val {
@@ -105,7 +117,11 @@ pub fn xa_be_wasm_nf_scan_insts(insts: Val, i: Val, n: Val, cold_p: Val, known: 
             let dir_p = ((op == "call") || ((op == "call.u") || (op == "call.rt")));
             let nm = (if al_truthy(&(dir_p)) { xa_air_v_callee_name(xa_air_inst_args(ins)) } else { None });
             let rt_leaf = if (op == "call.rt") {
-                (if stringp(nm) { xa_be_wasm_rt_nogc_p(nm) } else { None })
+                if stringp(nm) {
+                    al_or(xa_be_wasm_rt_nogc_p(nm), || xa_be_wasm_nf_fatal_rt_p(nm))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1172,7 +1188,7 @@ pub fn xa_be_wasm_unsup_term(tm: Val, mc: Val) -> Val {
             }
         } else if (op == "trap") {
             let kind = xa_air_v_op_arg1(head(args)).to_string();
-            if ((kind == "user") || (!(xa_be_wasm_fn_info(xa_be_wasm_trap_fn(kind), mc)).is_none())) {
+            if ((kind == "user") || (!((xa_be_wasm_fn_info(xa_be_wasm_trap_fn(kind), mc)).is_none()))) {
                 None
             } else {
                 concat("trap stub ", xa_be_wasm_trap_fn(kind))
@@ -1780,15 +1796,15 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
             (r == 0) &&
             (
                 (!(al_truthy(&(nth(3, scan))))) &&
-                ((nat0 <= 2048) && (pairp(nf_sets) && (!(nth(2, nf_sets)).get(fn_nm).is_none())))
+                ((nat0 <= 2048) && (pairp(nf_sets) && (!(((nth(2, nf_sets)).get(fn_nm)).is_none()))))
             )
         )
     );
     let cw_nf_ok = (
         pairp(nf_sets) &&
         (
-            (!(nth(0, nf_sets)).get(fn_nm).is_none()) ||
-            ((nat0 <= 2048) && (!(nth(1, nf_sets)).get(fn_nm).is_none()))
+            (!(((nth(0, nf_sets)).get(fn_nm)).is_none())) ||
+            ((nat0 <= 2048) && (!(((nth(1, nf_sets)).get(fn_nm)).is_none())))
         )
     );
     let cold_wrap = if (!al_truthy(&(no_nat_pure))) {
@@ -1855,14 +1871,14 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
                             (
                                 (nat > 0) &&
                                 (
-                                    (!(xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_nat_ng" } else { "__wasm_pro_nat" }), mc)).is_none()) &&
+                                    (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_nat_ng" } else { "__wasm_pro_nat" }), mc)).is_none())) &&
                                     (
-                                        (!(xa_be_wasm_fn_info("__wasm_epi", mc)).is_none()) &&
+                                        (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
                                         (
-                                            (!(xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none()) &&
+                                            (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
                                             (
-                                                (!(xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none()) &&
-                                                (!(xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none())
+                                                (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none())) &&
+                                                (!((xa_be_wasm_fn_info((if al_truthy(&(ng)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none()))
                                             )
                                         )
                                     )
@@ -1880,11 +1896,11 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
         (
             (nat <= 384) &&
             (
-                (!(xa_be_wasm_fn_info(
+                (!((xa_be_wasm_fn_info(
                     (if al_truthy(&(ng)) { "__wasm_pro_ssp384_ng" } else { "__wasm_pro_ssp384" }),
                     mc
-                )).is_none()) &&
-                (!(xa_be_wasm_fn_info("__wasm_epi_ssp384", mc)).is_none())
+                )).is_none())) &&
+                (!((xa_be_wasm_fn_info("__wasm_epi_ssp384", mc)).is_none()))
             )
         )
     } else {
@@ -1971,10 +1987,10 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
             if (al_truthy(&(framed)) &&
                 (!al_truthy(&(has_hnd))) &&
                 al_truthy(&(xa_be_wasm_o(mc, "compact"))) &&
-                (!(xa_be_wasm_fn_info("__wasm_epi", mc)).is_none()) &&
-                (!(xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none()) &&
-                (!(xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none()) &&
-                (!(xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none())) {
+                (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none()))) {
                 xa_be_wasm_slot_fidx_map("__wasm_r", 0, 16, mc, HashMap::new())
             } else {
                 None
@@ -1989,10 +2005,10 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
             if (al_truthy(&(framed)) &&
                 (!al_truthy(&(has_hnd))) &&
                 al_truthy(&(xa_be_wasm_o(mc, "compact"))) &&
-                (!(xa_be_wasm_fn_info("__wasm_epi", mc)).is_none()) &&
-                (!(xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none()) &&
-                (!(xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none()) &&
-                (!(xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none())) {
+                (!((xa_be_wasm_fn_info("__wasm_epi", mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info("__wasm_epi1", mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro_ng" } else { "__wasm_pro" }), mc)).is_none())) &&
+                (!((xa_be_wasm_fn_info((if al_truthy(&(ng_2)) { "__wasm_pro0_ng" } else { "__wasm_pro0" }), mc)).is_none()))) {
                 xa_be_wasm_slot_fidx_map("__wasm_w", 0, 12, mc, HashMap::new())
             } else {
                 None
@@ -2027,14 +2043,14 @@ pub fn xa_be_wasm_emit_insts(insts: Val, i: Val, n: Val, bi: Val, fx: Val, mc: V
         let ds = xa_air_inst_dsts(ins);
         let dn = (if (pairp(ds) && tail(ds).is_none()) { xa_air_v_dst_name(head(ds)) } else { None });
         if ((!dn.is_none()) &&
-            ((!(xa_be_wasm_tree_of(dn, fx)).is_none()) || (!fx.get("dead-add16").get(dn).is_none()))) {
+            ((!((xa_be_wasm_tree_of(dn, fx)).is_none())) || (!fx.get("dead-add16").get(dn).is_none()))) {
             xa_be_wasm_emit_insts(insts, al_wrap((i + 1)), n, bi, fx, mc, acc)
-        } else if (!(fx.get("vpair-pos").get(al_wrap((al_wrap((bi * 4294967296)) + i)))).is_none()) {
+        } else if (!((fx.get("vpair-pos").get(al_wrap((al_wrap((bi * 4294967296)) + i)))).is_none())) {
             let r = xa_be_wasm_emit_vpair(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), bi, i, fx, mc, acc);
             xa_be_wasm_emit_insts(insts, al_wrap((i + 2)), n, bi, fx, tail(r), head(r))
         } else {
             let src = xa_air_inst_src(ins);
-            let acc0 = if ((!src.is_none()) && (!(xa_be_wasm_o(mc, "dbg")).is_none())) {
+            let acc0 = if ((!src.is_none()) && (!((xa_be_wasm_o(mc, "dbg")).is_none()))) {
                 cons(vec![sym("dbg"), src], acc)
             } else {
                 acc
@@ -4211,7 +4227,7 @@ fn xa_be_wasm_inlif_all_skipped_p(insts: Val, i: Val, n: Val, fx: Val) -> Val {
         let ds = xa_air_inst_dsts(ins);
         let dn = (if (pairp(ds) && tail(ds).is_none()) { xa_air_v_dst_name(head(ds)) } else { None });
         if ((!dn.is_none()) &&
-            ((!fx.get("kconst").get(dn).is_none()) || (!(xa_be_wasm_tree_of(dn, fx)).is_none()))) {
+            ((!fx.get("kconst").get(dn).is_none()) || (!((xa_be_wasm_tree_of(dn, fx)).is_none())))) {
             xa_be_wasm_inlif_all_skipped_p(insts, al_wrap((i + 1)), n, fx)
         } else {
             None

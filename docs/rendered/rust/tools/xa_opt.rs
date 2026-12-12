@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 10 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 15 fns, 0 structs | 9 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,8 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
 pub fn xao_guard_keep_all(forms: Vec<Val>) -> Val {
@@ -157,18 +159,123 @@ pub fn xao_parse_program_file(in_path: String, lib_dirs: XaoStrList) -> (bool, V
     }
 }
 
+/// Return true when `p` contains ASCII control bytes unsafe in file paths.
+// local
+fn xao_path_bad_ctrl_p(p: String, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let c = al_at(p, i);
+        ((c < 32) || (c == 127))
+    })) {
+        true
+    } else {
+        xao_path_bad_ctrl_p(p, al_wrap((i + 1)), n)
+    }
+}
+
+/// Strip trailing slashes from a path while preserving `"/"`.
+// local
+fn xao_strip_slashes(p: String, n: i64) -> String {
+    if ((n > 1) && (al_at(p, al_wrap((n - 1))) == 47)) {
+        xao_strip_slashes(p, al_wrap((n - 1)))
+    } else {
+        (&p[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// !caps: (!fs-ro !try)
+fn xao_out_symlink_hit_loop(p: String, i: i64, n: i64) -> Val {
+    if (i > n) {
+        None
+    } else if ((i < n) && (!(al_at(p, i) == 47))) {
+        xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+    } else {
+        let pfx = (&p[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if ((pfx.len() == 0) || (pfx == ".") || (pfx == "..")) {
+            xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+        } else {
+            let lr = xa_try(
+                (|| {
+                    sys_lstat(pfx)
+                })
+            );
+            let st = (if (vecp(lr) && al_eq(al_at(lr, 0), sym("ok"))) { al_at(lr, 1) } else { None });
+            if ((!st.is_none()) && ((nth(2, st) & 61440) == 40960)) {
+                pfx
+            } else {
+                xao_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+            }
+        }
+    }
+}
+
+/// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+// local
+// !caps: (!fs-ro !try)
+fn xao_validate_out_path(flag: String, out_path: Val) -> Val {
+    if out_path.is_none() {
+        None
+    } else if ((out_path.len() == 0) || al_truthy(&(xao_path_bad_ctrl_p(out_path, 0, out_path.len())))) {
+        concat("invalid ", flag, " path: ", out_path)
+    } else {
+        let p = xao_strip_slashes(out_path, out_path.len());
+        let shit = xao_out_symlink_hit_loop(p, (if ((p.len() > 0) && (al_at(p, 0) == 47)) { 1 } else { 0 }), p.len());
+        if (!shit.is_none()) {
+            concat("Security error: refusing symlinked ", flag, " path: ", shit)
+        } else if al_truthy(&({
+            let sr = xa_try(
+                (|| {
+                    sys_stat(out_path)
+                })
+            );
+            let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+            (if (!st.is_none()) { nth(3, st) } else { None })
+        })) {
+            concat(flag, " path is a directory: ", out_path)
+        } else {
+            None
+        }
+    }
+}
+
+/// Safely write `text` to `out-path` under `xa-try`, returning nil on success or an error message string.
+// local
+// !caps: (!fs !try)
+fn xao_safe_write_file(out_path: String, text: String) -> Val {
+    let wr = xa_try(
+        (|| {
+            write_file(out_path, text)
+        })
+    );
+    if (vecp(wr) && al_eq(al_at(wr, 0), sym("ok"))) {
+        None
+    } else {
+        concat("cannot write output file: ", out_path)
+    }
+}
+
 /// Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
 // !caps: (!io !fs !try)
 pub fn xao_run_optimize_file(opts: XaoOptsMap) -> i64 {
     let in_path = opts.get("file");
     let laws_path = opts.get("laws");
     let lean_proof_path = opts.get("emit-lean-proof");
+    let out_path = opts.get("out");
     let lib_dirs = reverse(opts.get("lib-dirs"));
     let lib_err = xao_validate_lib_dirs(lib_dirs);
+    let out_err = al_or(
+        xao_validate_out_path("--out", out_path),
+        || xao_validate_out_path("--emit-lean-proof", lean_proof_path)
+    );
     if in_path.is_none() {
         xao_err("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)")
     } else if (!lib_err.is_none()) {
         xao_err(lib_err)
+    } else if (!out_err.is_none()) {
+        xao_err(out_err)
     } else if ((!laws_path.is_none()) && (!lean_proof_path.is_none())) {
         xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
     } else if (!al_truthy(&(xao_regular_file_p(in_path)))) {
@@ -188,7 +295,6 @@ pub fn xao_run_optimize_file(opts: XaoOptsMap) -> i64 {
             {
                 let iters = opts.get("iters");
                 let ncap = opts.get("node-cap");
-                let out_path = opts.get("out");
                 let want_stats = opts.get("stats");
                 let (oforms, sv, crecs) = xao_optimize_program_guarded_res_lg(al_at(pf, 0), laws, iters, ncap, (!lean_proof_path.is_none()), al_at(pf, 1), (lean_proof_path.is_none() && (!al_truthy(&(opts.get("equiv-orig"))))));
                 let dcnt = al_at(sv, 0);
@@ -205,21 +311,30 @@ pub fn xao_run_optimize_file(opts: XaoOptsMap) -> i64 {
                 if (!laws_path.is_none()) {
                     xao_write_stderr(concat("alien-opt: warning: custom laws from ", laws_path, " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=", (al_at(sv, 5)).to_string(), ", not verified\n"));
                 }
-                if (!lean_proof_path.is_none()) {
-                    write_file(lean_proof_path, xao_emit_lean_proof_text(crecs, laws));
-                }
-                if (!out_path.is_none()) {
-                    write_file(out_path, out_txt);
-                    if al_truthy(&(want_stats)) {
-                        print(st_line);
+                let lerr = if (!lean_proof_path.is_none()) {
+                    xao_safe_write_file(lean_proof_path, xao_emit_lean_proof_text(crecs, laws))
+                } else {
+                    None
+                };
+                if (!lerr.is_none()) {
+                    xao_err(lerr)
+                } else if (!out_path.is_none()) {
+                    let werr = xao_safe_write_file(out_path, out_txt);
+                    if (!werr.is_none()) {
+                        xao_err(werr)
+                    } else {
+                        if al_truthy(&(want_stats)) {
+                            print(st_line);
+                        }
+                        0
                     }
                 } else {
                     xao_write_stdout(out_txt);
                     if al_truthy(&(want_stats)) {
                         xao_write_stderr(concat(st_line, "\n"));
                     }
+                    0
                 }
-                0
             }
         )
     }

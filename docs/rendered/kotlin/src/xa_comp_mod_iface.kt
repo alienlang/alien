@@ -392,7 +392,7 @@ fun xaAirXaoX64InitIrAcr(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?
     val buf_4 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_3)
     val buf_5 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_4)
     val buf_6 = xaAirXaoX64QuotesBuf(nth(2L, pi), qenv, buf_5)
-    val hasTop = (xaCmodXcmtops(smod2) != null || xaSbHasP(topFn, fnLblMap) != null)
+    val hasTop = (xaCmodXcmtops(smod2) != null || (xaSbHasP(topFn, fnLblMap)) != null)
     val topcode = if (hasTop != null) xaAsm(null, call(xaBeX64FnLbl(topFn, fnLblMap))) else null
     val splitP = (allowskip != null && xaCmodSandboxP(smod2) == null)
     val tpr = run {
@@ -1401,7 +1401,7 @@ fun xaXifPick(forms: Any?, names: Any?, acc: Any?): Any? {
         return xaXifPick(
             forms.second,
             names,
-            if (xaXifHeadInP(forms.first, names) != null) Pair(forms.first, acc) else acc
+            if ((xaXifHeadInP(forms.first, names)) != null) Pair(forms.first, acc) else acc
         )
     }
 }
@@ -1499,7 +1499,7 @@ fun xaXifLenvecRetP(rawret: Any?): Any? {
         symbolp(rawret.first) &&
         rawret.first != null &&
         xaXifLenvecHeadP(stringDowncase(rawret.first.toString())) != null &&
-        (!(pairp(nth(1L, rawret))) || xaXifLenIndexP(nth(1L, rawret)) != null))
+        (!(pairp(nth(1L, rawret))) || (xaXifLenIndexP(nth(1L, rawret))) != null))
 }
 
 // Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
@@ -1534,7 +1534,7 @@ fun xaXifStripRetRef(rawret: Any?, fntpset: Any?): Any? {
                     stringDowncase(t0.toString()) == "!record")) -> {
                 return rawret
             }
-            xaXifUnionTypeArgP(p0, mentRes) != null -> {
+            (xaXifUnionTypeArgP(p0, mentRes)) != null -> {
                 return rawret
             }
             (mentRes != null || xaRetPredHeadP(p0) != null) -> {
@@ -1603,10 +1603,10 @@ fun xaXifRawHasFnEffP(stk: Any?): Any? {
                 pairp(x.second) &&
                 pairp(x.second.second) &&
                 pairp(x.second.second.second) &&
-                run {
+                (run {
                     val ef = nth(3L, x)
                     (xaSymBangP(ef) != null || (pairp(ef) && xaSymBangP(ef.first) != null))
-                } != null) -> {
+                }) != null) -> {
                 return true
             }
             pairp(x) -> {
@@ -1845,7 +1845,7 @@ fun xaXifCanonVlinRaw(ty: Any?): Any? {
                 return Pair(ty.first, xaXifCanonVlinRec(ty.second, null))
             }
             (hs == "fn" && pairp(ty.second) && pairp(ty.second.second)) -> {
-                val ps = if (xaProperListP(nth(1L, ty)) != null) xaXifCanonVlinList(nth(1L, ty), null) else nth(1L, ty)
+                val ps = if ((xaProperListP(nth(1L, ty))) != null) xaXifCanonVlinList(nth(1L, ty), null) else nth(1L, ty)
                 val rt = xaXifCanonVlinRaw1(nth(2L, ty))
                 return Pair(ty.first, Pair(ps, Pair(rt, ty.second.second.second)))
             }
@@ -2106,7 +2106,7 @@ fun xaXifSigLinesT21(defs: Any?, stypes: Any?, isgen: Any?, seen: Any?, acc: Any
         else -> {
             val f = defs.first
             val nm = stringDowncase((xaDefHdrName(nth(1L, f))).toString())
-            if (xaSbGet(nm, seen) != null) {
+            if ((xaSbGet(nm, seen)) != null) {
                 return xaXifSigLinesT21(defs.second, stypes, isgen, seen, acc, t21p)
             } else {
                 val pr = xaXifSigLinePair(f, stypes, isgen)
@@ -2140,7 +2140,7 @@ fun xaXifDefShapeOkP(f: Any?): Any? {
     return (xaProperListP(f) != null &&
         pairp(f.second) &&
         pairp(f.second.second) &&
-        xaProperListP(nth(2L, f)) != null)
+        (xaProperListP(nth(2L, f))) != null)
 }
 
 // Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
@@ -2275,13 +2275,13 @@ fun xaXifStripDef(f: Any?): Any? {
                     val tail = f.second.second.second
                     val sig = xaSplitDefunSig(tail)
                     when {
-                        (sig.first != null && nth(2L, sig) != null) -> {
+                        (sig.first != null && (nth(2L, sig)) != null) -> {
                             return listOf(f.first, nth(1L, f), nth(2L, f), "->", nth(1L, sig), nth(3L, sig), null)
                         }
                         sig.first != null -> {
                             return listOf(f.first, nth(1L, f), nth(2L, f), "->", nth(1L, sig), null)
                         }
-                        nth(2L, sig) != null -> {
+                        (nth(2L, sig)) != null -> {
                             return listOf(f.first, nth(1L, f), nth(2L, f), nth(3L, sig), null)
                         }
                         else -> {
@@ -2495,7 +2495,7 @@ fun xaXaoIfaceCore(forms0: Any?, ifm: Any?, pins: Any?, partial: Any?, xmeP: Any
     val dynp = xaTrdynFormsUseP(listOf(udefs, gdefs))
     val feat0 = run {
         if (xaTrmpHasMeta2P(trmetas) != null ||
-            xaRecFormsUseP(listOf(udefs, gdefs, metas0)) != null ||
+            (xaRecFormsUseP(listOf(udefs, gdefs, metas0))) != null ||
             dynp != null) {
             if (dynp != null || xaTrefXifT18P(trmetas) != null) {
                 listOf(listOf("__xa_xif_feat", "t15"), listOf("__xa_xif_feat", "t18"))
@@ -2506,9 +2506,9 @@ fun xaXaoIfaceCore(forms0: Any?, ifm: Any?, pins: Any?, partial: Any?, xmeP: Any
             null
         }
     }
-    val t21p = (nth(2L, r2) != null ||
+    val t21p = ((nth(2L, r2)) != null ||
         xaXifMetasNeedT21P(metas0) != null ||
-        xaNteIfaceT21P(pubMetas, listOf(udefs, gdefs), xaNteMetaNames(xaAppendFast(sdmetas, ifm), null)) != null)
+        (xaNteIfaceT21P(pubMetas, listOf(udefs, gdefs), xaNteMetaNames(xaAppendFast(sdmetas, ifm), null))) != null)
     val feat = if (t21p != null) xaAppendFast(feat0, listOf(listOf("__xa_xif_feat", "t21"))) else feat0
     val metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))
     val trigs0 = xaTgxTriggerNames(
@@ -2539,9 +2539,9 @@ fun xaXifPickItemMetas(items: Any?, acc: Any?): Any? {
         return xaXifPickItemMetas(
             items.second,
             run {
-                if (xaXifItemKindP(it, "xif-meta") != null &&
+                if ((xaXifItemKindP(it, "xif-meta")) != null &&
                     !(xaXifDbasePinItemP(it) != null) &&
-                    !(xaTgxMetaP(nth(1L, it)) != null) &&
+                    !((xaTgxMetaP(nth(1L, it))) != null) &&
                     !(xaXifAbiItemP(it) != null)) {
                     Pair(nth(1L, it), acc)
                 } else {
@@ -2567,7 +2567,7 @@ fun xaXifPickDbasePins(items: Any?, acc: Any?): Any? {
         val it = items.first
         return xaXifPickDbasePins(
             items.second,
-            if (xaXifItemKindP(it, "xif-meta") != null && xaXifDbasePinItemP(it) != null) Pair(nth(1L, it), acc) else acc
+            if ((xaXifItemKindP(it, "xif-meta")) != null && xaXifDbasePinItemP(it) != null) Pair(nth(1L, it), acc) else acc
         )
     }
 }
@@ -2668,7 +2668,7 @@ fun xaXifTypeKnownP(rawt: Any?, stypes: Any?, fntpset: Any?): Any? {
 // struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 // an alias name as a struct.
 fun xaXifChkKnownType(rawt: Any?, stypes: Any?, fntpset: Any?, name: Any?): Any? {
-    if (xaXifTypeKnownP(rawt, stypes, fntpset) != null) {
+    if ((xaXifTypeKnownP(rawt, stypes, fntpset)) != null) {
         return true
     } else {
         error("Link error: interface of " + name + " references unknown type " + xaStdFormatSexp(rawt))
@@ -2726,10 +2726,10 @@ fun xaXifApplySigIf(name: Any?, stub0: Any?, ifm: Any?, mod: Any?): Any? {
     val params = xaXifSanitizeParams(rawparams, stypes, fntpset, name, null)
     val pr = xaParseTypedParamsTp(params, stypes, fntpset, null, null, null, null, null)
     val sig = xaSplitDefunSig(stub.second.second.second)
-    val rawret0 = if (sig.first != null) if (xaXifLenvecRetP(nth(1L, sig)) != null) nth(1L, sig) else (xaSplitRetRefinementTp(nth(1L, sig), stypes, true, fntpset)).first else null
+    val rawret0 = if (sig.first != null) if ((xaXifLenvecRetP(nth(1L, sig))) != null) nth(1L, sig) else (xaSplitRetRefinementTp(nth(1L, sig), stypes, true, fntpset)).first else null
     val retOk = (sig.first != null &&
         !stringp(rawret0) &&
-        xaXifChkKnownType(rawret0, stypes, fntpset, name) != null)
+        (xaXifChkKnownType(rawret0, stypes, fntpset, name)) != null)
     val rawret = if (retOk != null) rawret0 else null
     val rtype = if (retOk != null) xaNormTypeValIn(rawret, stypes, true, fntpset, true) else 0L
     val runiq = if (sig.first != null && xaTypeIsUniqueP(rawret0) != null) xaTypeUniqueBase(rawret0) else null
@@ -2748,12 +2748,12 @@ fun xaXifApplySigIf(name: Any?, stub0: Any?, ifm: Any?, mod: Any?): Any? {
     }
     val rawptypes = nth(4L, pr)
     val _effok = xaValidateFnTypeEffs(if (retOk != null) Pair(rawret, rawptypes) else rawptypes, effset)
-    val cres = if (nth(2L, sig) != null) xaParseFnCapSpecIn(nth(3L, sig), effset) else null
+    val cres = if ((nth(2L, sig)) != null) xaParseFnCapSpecIn(nth(3L, sig), effset) else null
     val fneffdecl = if (cres == null) null else nth(1L, cres)
     val needGen = (isgenfn != null ||
         fneff != null ||
         fneffdecl != null ||
-        xaXifRawHasParamP(if (retOk != null) Pair(rawret, rawptypes) else rawptypes, stypes) != null)
+        (xaXifRawHasParamP(if (retOk != null) Pair(rawret, rawptypes) else rawptypes, stypes)) != null)
     val mod1 = xaBorRecordXb(
         name,
         pu.first,
@@ -2842,7 +2842,7 @@ fun xaXifApplySigsLoop(items: Any?, ifm: Any?, mod: Any?): Any? {
     } else {
         val it = items.first
         when {
-            xaXifItemKindP(it, "xif-sig") != null -> {
+            (xaXifItemKindP(it, "xif-sig")) != null -> {
                 val fx_2 = xaTrdynStubFix(nth(3L, it), ifm, mod)
                 return xaXifApplySigsLoop(
                     items.second,
@@ -2850,7 +2850,7 @@ fun xaXifApplySigsLoop(items: Any?, ifm: Any?, mod: Any?): Any? {
                     xaXifApplySigIf(nth(1L, it), fx_2.first, ifm, fx_2.second)
                 )
             }
-            xaXifItemKindP(it, "xif-ustd") != null -> {
+            (xaXifItemKindP(it, "xif-ustd")) != null -> {
                 return xaXifApplySigsLoop(items.second, ifm, xaScanPreMarkUserStd(nth(1L, it), mod))
             }
             else -> {
@@ -2894,7 +2894,7 @@ fun xaXifSigsNeedGenP(items: Any?, ifm: Any?, stypes: Any?): Any? {
         return null
     } else {
         val it = items.first
-        if (xaXifItemKindP(it, "xif-sig") != null) {
+        if ((xaXifItemKindP(it, "xif-sig")) != null) {
             val stub0 = nth(3L, it)
             val stub = run {
                 if (ifm == null) {
@@ -2909,7 +2909,7 @@ fun xaXifSigsNeedGenP(items: Any?, ifm: Any?, stypes: Any?): Any? {
                 }
             }
             val hdr = if (pairp(stub.second)) nth(1L, stub) else null
-            if (pairp(hdr) || xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes) != null) {
+            if (pairp(hdr) || (xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes)) != null) {
                 return true
             } else {
                 return xaXifSigsNeedGenP(items.second, ifm, stypes)
@@ -2926,10 +2926,10 @@ fun xaXifPreMarkGen(items: Any?, ifm: Any?, mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val st = if (tt == null) null else tt.second.first
     when {
-        (st != null && xaSbHasP(" ?has_gen", st) != null) -> {
+        (st != null && (xaSbHasP(" ?has_gen", st)) != null) -> {
             return mod
         }
-        xaXifSigsNeedGenP(items, ifm, st) != null -> {
+        (xaXifSigsNeedGenP(items, ifm, st)) != null -> {
             return xaScanPreMarkGen(mod)
         }
         else -> {
@@ -3436,11 +3436,11 @@ fun xaUxdDispatchControl(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
             xaUxdReplyClose(cfd, "ERR daemon request too large\n")
             return true
         }
-        stringEqAt(line, 0L, "(eval ") != null -> {
+        (stringEqAt(line, 0L, "(eval ")) != null -> {
             xaUxdHandleEval(cfd, line)
             return true
         }
-        stringEqAt(line, 0L, "(compile-v2 ") != null -> {
+        (stringEqAt(line, 0L, "(compile-v2 ")) != null -> {
             return "compile"
         }
         else -> {
@@ -3487,7 +3487,7 @@ fun xaUxdLoopAir(lfd: Any?, sockPath: Any?, fingerprint: Any?): Any? {
                 unixClose(cfd)
                 return xaUxdLoopAir(lfd, sockPath, fingerprint)
             }
-            xaUxdDispatchAir(cfd, line, fingerprint) != null -> {
+            (xaUxdDispatchAir(cfd, line, fingerprint)) != null -> {
                 return xaUxdLoopAir(lfd, sockPath, fingerprint)
             }
             else -> {
@@ -3652,7 +3652,7 @@ fun xaLeanInstChecks(ins: Any?, va: Any?, tbl: Any?, acc: Any?): Any? {
             }
         }
         47L -> {
-            if (!(xaSbHasP(nth(1L, ins), tbl) != null)) {
+            if (!((xaSbHasP(nth(1L, ins), tbl)) != null)) {
                 return xaLeanPushInvalid(47L, acc)
             } else {
                 return acc
@@ -3752,7 +3752,7 @@ fun xaLeanInstChecks(ins: Any?, va: Any?, tbl: Any?, acc: Any?): Any? {
             }
         }
         190L -> {
-            if (xaBeX64RmwAluP(nth(5L, ins)) != null) {
+            if ((xaBeX64RmwAluP(nth(5L, ins))) != null) {
                 return xaLeanPushSib(190L, nth(3L, ins), nth(1L, ins), nth(2L, ins), 0L, nth(4L, ins), acc)
             } else {
                 return xaLeanPushInvalid(190L, acc)
@@ -4283,7 +4283,7 @@ fun xaXifAbiField(m: Any?, k: Any?): Any? {
         !pairp(m) -> {
             return null
         }
-        xaXifAbiFieldP(m.first, k) != null -> {
+        (xaXifAbiFieldP(m.first, k)) != null -> {
             return m.first
         }
         else -> {
@@ -4303,7 +4303,7 @@ fun xaXifAbiNoObj(fs: Any?, acc: Any?): Any? {
         fs == null -> {
             return reverse(acc)
         }
-        xaXifAbiFieldP(fs.first, "obj") != null -> {
+        (xaXifAbiFieldP(fs.first, "obj")) != null -> {
             return xaXifAbiNoObj(fs.second, acc)
         }
         else -> {
@@ -4478,15 +4478,15 @@ fun xaXifAbiEntryValidP(m: Any?): Any? {
         pairp(wk.second) &&
         wk.second.second == null &&
         symbolp(nth(1L, wk)) &&
-        xaXifAbiWorkerKindOkP((nth(1L, wk)).toString(), nth(1L, tg), ps.second, rs.second) != null &&
+        (xaXifAbiWorkerKindOkP((nth(1L, wk)).toString(), nth(1L, tg), ps.second, rs.second)) != null &&
         nth(2L, m) == xaXifAbiEntryWsym(m))
 }
 
 // True for an interface item `(xif-meta (abi-entry ...))`.
 fun xaXifAbiItemP(it: Any?): Any? {
-    return (xaXifItemKindP(it, "xif-meta") != null &&
+    return ((xaXifItemKindP(it, "xif-meta")) != null &&
         pairp(it.second) &&
-        xaXifAbiEntryP(nth(1L, it)) != null)
+        (xaXifAbiEntryP(nth(1L, it))) != null)
 }
 
 // Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
@@ -4496,7 +4496,7 @@ fun xaXifAbiEntryStaleLoop(items: Any?, acc: Any?): Any? {
         items == null -> {
             return reverse(acc)
         }
-        (xaXifAbiItemP(items.first) != null && !(xaXifAbiEntryValidP(nth(1L, items.first)) != null)) -> {
+        (xaXifAbiItemP(items.first) != null && !((xaXifAbiEntryValidP(nth(1L, items.first))) != null)) -> {
             return xaXifAbiEntryStaleLoop(items.second, acc)
         }
         else -> {
@@ -4617,7 +4617,7 @@ fun xaXifAbiEntrySelftest(): Any? {
             )
         )),
         Pair("provider-h16", (xaXifAbiEntryValidP(r2) != null && !(nth(2L, r) == nth(2L, r2)))),
-        Pair("no-provider", !(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", listOf("provider", ""))) != null)),
+        Pair("no-provider", !((xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", listOf("provider", "")))) != null)),
         Pair("tampered", !(xaXifAbiEntryValidP(badName) != null)),
         Pair("version", !(xaXifAbiEntryValidP(badAbi) != null)),
         Pair("win64-v2", !(xaXifAbiEntryValidP(badW64V2) != null)),
@@ -4645,7 +4645,7 @@ fun xaXifAbiStSetLoop(fs: Any?, k: Any?, f: Any?, acc: Any?): Any? {
         fs == null -> {
             return reverse(acc)
         }
-        xaXifAbiFieldP(fs.first, k) != null -> {
+        (xaXifAbiFieldP(fs.first, k)) != null -> {
             return xaXifAbiStSetLoop(fs.second, k, f, Pair(f, acc))
         }
         else -> {
@@ -4769,7 +4769,7 @@ fun xaXaoModBodyExpMacP(body: Any?, exps: Any?): Any? {
                     val allS = xaUmacAllSymsLoop(listOf(f.second.second.second), null)
                     if (xaUmacReservedP(mnm) != null ||
                         (xaAvlGet(mnm, exps)) != null ||
-                        xaXaoSymInListP("defmacro", allS) != null) {
+                        (xaXaoSymInListP("defmacro", allS)) != null) {
                         return true
                     } else {
                         return xaXaoModBodyExpMacP(body.second, exps)
@@ -4802,7 +4802,7 @@ fun xaXaoUnitHasExpMacP(forms: Any?): Any? {
                 pairp(f.second) &&
                 symbolp(nth(1L, f))) -> {
                 val body = f.second.second
-                if (xaXaoModBodyExpMacP(body, xaXaoModExportSet(body, null)) != null) {
+                if ((xaXaoModBodyExpMacP(body, xaXaoModExportSet(body, null))) != null) {
                     return true
                 } else {
                     return xaXaoUnitHasExpMacP(forms.second)
@@ -4820,11 +4820,11 @@ fun xaXaoUnitHasExpMacP(forms: Any?): Any? {
 
 // True only for non-overridable syntax/special forms that cannot be shadowed by top-level user definitions.
 fun xaXaoSpecialFormP(nm: Any?): Any? {
-    return (xaStrIn(
+    return ((xaStrIn(
             nm, "t", "nil", "quote", "quasiquote", "unquote", "unquote-splicing", "if",
             "cond", "let", "let*", "progn"
-        ) != null ||
-        xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values") != null)
+        )) != null ||
+        (xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values")) != null)
 }
 
 // Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
@@ -4898,10 +4898,10 @@ fun xaXaoCollectTodoExtRefs(todo: Any?, hmap: Any?, tmap: Any?, mmap: Any?, acc:
         val skip = run {
             if (it.first != null) {
                 ((xaAvlGet(nm, tmap)) != null ||
-                    xaStrIn(
+                    (xaStrIn(
                         nm, "i64", "f64", "bool", "str", "sym", "any", "vec", "list", "map", "pair",
                         "pvec", "slice", "fn"
-                    ) != null)
+                    )) != null)
             } else {
                 ((xaAvlGet(nm, hmap)) != null || (xaAvlGet(nm, mmap)) != null || xaXaoSpecialFormP(nm) != null)
             }

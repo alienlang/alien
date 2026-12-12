@@ -398,7 +398,7 @@ fun xaFfiParseParamsLoopOpts(ps: Any?, seen: Any?, acc: Any?, ctx: Any?, allowCf
             val pnm = p.first.toString()
             val rawTy = nth(1L, p)
             when {
-                xaFfiStrInP(pnm, seen) != null -> {
+                (xaFfiStrInP(pnm, seen)) != null -> {
                     error("FFI error in " + ctx + ": duplicate parameter name " + pnm)
                 }
                 xaFfiRawCFnFormP(rawTy) != null -> {
@@ -801,7 +801,7 @@ fun xaFfiParamTypesEqP(p1: Any?, p2: Any?): Any? {
         (p1 == null || p2 == null) -> {
             return null
         }
-        xaFfiTypeEqP(p1.first.second, p2.first.second) != null -> {
+        (xaFfiTypeEqP(p1.first.second, p2.first.second)) != null -> {
             return xaFfiParamTypesEqP(p1.second, p2.second)
         }
         else -> {
@@ -812,7 +812,7 @@ fun xaFfiParamTypesEqP(p1: Any?, p2: Any?): Any? {
 
 // Return true when two FFI declarations have structurally identical C parameter types and return type.
 fun xaFfiSigsEqualP(p1: Any?, r1: Any?, p2: Any?, r2: Any?): Any? {
-    return (xaFfiTypeEqP(r1, r2) != null && xaFfiParamTypesEqP(p1, p2) != null)
+    return ((xaFfiTypeEqP(r1, r2)) != null && (xaFfiParamTypesEqP(p1, p2)) != null)
 }
 
 // Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
@@ -872,7 +872,7 @@ fun xaFfiExportReservedWhy(s: Any?, palImports: Any?): Any? {
         (s.size >= 8L && sub(s, 0L, 8L) == "pthread_") -> {
             return "the pthread namespace the runtime imports"
         }
-        xaFfiStrInP(s, palImports) != null -> {
+        (xaFfiStrInP(s, palImports)) != null -> {
             return "a libc/libSystem symbol the Alien runtime imports"
         }
         xaFfiLibcReservedP(s) != null -> {
@@ -959,7 +959,7 @@ fun xaFfiValidateExternsLoop(exts: Any?, isa: Any?, symPfx: Any?, funs: Any?, tb
                 error("FFI error: extern-c symbol " + csym + " uses the internal runtime namespace " + ip)
             }
             (ahit != null &&
-                !(ahit.first == csym && xaFfiSigsEqualP(ps, rty, nth(1L, ahit), nth(2L, ahit)) != null)) -> {
+                !(ahit.first == csym && (xaFfiSigsEqualP(ps, rty, nth(1L, ahit), nth(2L, ahit))) != null)) -> {
                 error("FFI error: duplicate extern-c binding " + anm + " with a different C symbol or signature")
             }
             (funs != null && (xaSbGetVal(stringDowncase(anm), funs)) != null) -> {
@@ -975,7 +975,7 @@ fun xaFfiValidateExternsLoop(exts: Any?, isa: Any?, symPfx: Any?, funs: Any?, tb
                 )
             }
             hit.first == "extern-c" -> {
-                if (xaFfiSigsEqualP(ps, rty, nth(1L, hit), nth(2L, hit)) != null) {
+                if ((xaFfiSigsEqualP(ps, rty, nth(1L, hit), nth(2L, hit))) != null) {
                     return xaFfiValidateExternsLoop(
                         exts.second,
                         isa,
@@ -1074,10 +1074,10 @@ fun xaFfiCheckExpParamsLoopOpts(ffiPs: Any?, normPs: Any?, rawPs: Any?, idx: Any
         val nty = if (pairp(normPs)) normPs.first else 0L
         val rty = if (pairp(rawPs)) rawPs.first else null
         when {
-            (strictP != null && xaFfiStrictI64NarrowP(fty, nty, rty) != null) -> {
+            (strictP != null && (xaFfiStrictI64NarrowP(fty, nty, rty)) != null) -> {
                 return xaFfiStrictI64Err("export-c " + csym, idx, afn, rty)
             }
-            xaFfiAlienTypeCompatP(fty, nty, rty, null) != null -> {
+            (xaFfiAlienTypeCompatP(fty, nty, rty, null)) != null -> {
                 return xaFfiCheckExpParamsLoopOpts(
                     ffiPs.second,
                     if (pairp(normPs)) normPs.second else null,
@@ -1108,7 +1108,7 @@ fun xaFfiOptionalParamP(ps: Any?): Any? {
 
 // Use scanner metadata to detect variadic functions even after &rest was normalized to a list parameter.
 fun xaFfiFixedTargetP(afn: Any?, frec: Any?, stypes: Any?): Any? {
-    return ((xaSbGet(" ?rest:" + afn, stypes)) == null && !(xaFfiOptionalParamP(nth(2L, frec)) != null))
+    return ((xaSbGet(" ?rest:" + afn, stypes)) == null && !((xaFfiOptionalParamP(nth(2L, frec))) != null))
 }
 
 // Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
@@ -1139,7 +1139,7 @@ fun xaFfiValidateExportsLoop(exps: Any?, mod: Any?, isa: Any?, symPfx: Any?, fun
                 frec == null -> {
                     error("FFI error in export-c " + csym + ": undefined target function " + afn)
                 }
-                !(xaFfiFixedTargetP(afn, frec, stypes) != null) -> {
+                !((xaFfiFixedTargetP(afn, frec, stypes)) != null) -> {
                     error("FFI error in export-c " + csym + ": target must have fixed arity (no &rest or &optional): " + afn)
                 }
                 ((xaSbGetVal(" ?gfntp:" + afn, stypes)) != null ||
@@ -1266,7 +1266,7 @@ fun xaFfiCbEncode(cb: Any?): Any? {
 
 // Return true when `e` is a canonical `(__xa_ffi_cb "afn" "names" "sig")` form with three string operands.
 fun xaFfiCbCanonP(e: Any?): Any? {
-    return (xaFfiHeadIsP(e, "__xa_ffi_cb") != null &&
+    return ((xaFfiHeadIsP(e, "__xa_ffi_cb")) != null &&
         xaFfiListLen(e) == 4L &&
         stringp(nth(1L, e)) &&
         stringp(nth(2L, e)) &&
@@ -1369,10 +1369,10 @@ fun xaFfiCbHasP(stk: Any?): Any? {
             pairp(e) == null -> {
                 return xaFfiCbHasP(rem)
             }
-            (xaFfiHeadIsP(e, "quote") != null || xaFfiHeadIsP(e, "__xa_vec_lit") != null) -> {
+            ((xaFfiHeadIsP(e, "quote")) != null || (xaFfiHeadIsP(e, "__xa_vec_lit")) != null) -> {
                 return xaFfiCbHasP(rem)
             }
-            xaFfiHeadIsP(e, "ffi-callback") != null -> {
+            (xaFfiHeadIsP(e, "ffi-callback")) != null -> {
                 return true
             }
             else -> {
@@ -1389,31 +1389,31 @@ fun xaFfiCbRwExpr(e: Any?, afns: Any?): Any? {
         pairp(e) == null -> {
             return Pair(e, afns)
         }
-        (xaFfiHeadIsP(e, "quote") != null || xaFfiHeadIsP(e, "__xa_vec_lit") != null) -> {
+        ((xaFfiHeadIsP(e, "quote")) != null || (xaFfiHeadIsP(e, "__xa_vec_lit")) != null) -> {
             return Pair(e, afns)
         }
-        xaFfiHeadIsP(e, "ffi-callback") != null -> {
+        (xaFfiHeadIsP(e, "ffi-callback")) != null -> {
             val cb = xaFfiParseCallback(e)
             return Pair(xaFfiCbEncode(cb), Pair(nth(1L, cb), afns))
         }
-        ((xaFfiHeadIsP(e, "let") != null || xaFfiHeadIsP(e, "let*") != null) && pairp(e.second)) -> {
+        (((xaFfiHeadIsP(e, "let")) != null || (xaFfiHeadIsP(e, "let*")) != null) && pairp(e.second)) -> {
             val rb = xaFfiCbRwBnds(nth(1L, e), null, afns)
             val rr = xaFfiCbRwList(e.second.second, null, rb.second)
             return Pair(Pair(e.first, Pair(rb.first, rr.first)), rr.second)
         }
-        ((xaFfiHeadIsP(e, "lambda") != null ||
-                xaFfiHeadIsP(e, "mv-let") != null ||
-                xaFfiHeadIsP(e, "__xa_setq") != null) &&
+        (((xaFfiHeadIsP(e, "lambda")) != null ||
+                (xaFfiHeadIsP(e, "mv-let")) != null ||
+                (xaFfiHeadIsP(e, "__xa_setq")) != null) &&
             pairp(e.second)) -> {
             val rr = xaFfiCbRwList(e.second.second, null, afns)
             return Pair(Pair(e.first, Pair(nth(1L, e), rr.first)), rr.second)
         }
-        (xaFfiHeadIsP(e, "case") != null && pairp(e.second)) -> {
+        ((xaFfiHeadIsP(e, "case")) != null && pairp(e.second)) -> {
             val rk = xaFfiCbRwList(listOf(nth(1L, e)), null, afns)
             val rc = xaFfiCbRwClauses(e.second.second, true, null, rk.second)
             return Pair(Pair(e.first, Pair(rk.first.first, rc.first)), rc.second)
         }
-        xaFfiHeadIsP(e, "cond") != null -> {
+        (xaFfiHeadIsP(e, "cond")) != null -> {
             val rc = xaFfiCbRwClauses(e.second, null, null, afns)
             return Pair(Pair(e.first, rc.first), rc.second)
         }
@@ -1528,7 +1528,7 @@ fun xaFfiCollectCbsLoop(stk: Any?, seen: Any?, idx: Any?, acc: Any?): Any? {
             pairp(e) == null -> {
                 return xaFfiCollectCbsLoop(rem, seen, idx, acc)
             }
-            (xaFfiHeadIsP(e, "quote") != null || xaFfiHeadIsP(e, "__xa_vec_lit") != null) -> {
+            ((xaFfiHeadIsP(e, "quote")) != null || (xaFfiHeadIsP(e, "__xa_vec_lit")) != null) -> {
                 return xaFfiCollectCbsLoop(rem, seen, idx, acc)
             }
             xaFfiCbCanonP(e) != null -> {
@@ -1640,10 +1640,10 @@ fun xaFfiCheckCbParamsLoopOpts(ffiPs: Any?, normPs: Any?, rawPs: Any?, idx: Any?
         val nty = if (pairp(normPs)) normPs.first else 0L
         val rty = if (pairp(rawPs)) rawPs.first else null
         when {
-            (strictP != null && xaFfiStrictI64NarrowP(fty, nty, rty) != null) -> {
+            (strictP != null && (xaFfiStrictI64NarrowP(fty, nty, rty)) != null) -> {
                 return xaFfiStrictI64Err("ffi-callback " + afn, idx, afn, rty)
             }
-            xaFfiAlienTypeCompatP(fty, nty, rty, null) != null -> {
+            (xaFfiAlienTypeCompatP(fty, nty, rty, null)) != null -> {
                 return xaFfiCheckCbParamsLoopOpts(
                     ffiPs.second,
                     if (pairp(normPs)) normPs.second else null,
@@ -1680,7 +1680,7 @@ fun xaFfiValidateCallbacksLoop(cbs: Any?, mod: Any?, isa: Any?, funs: Any?, ftyp
             frec == null -> {
                 error("FFI error in ffi-callback: target must be a defined top-level def function: " + afn)
             }
-            !(xaFfiFixedTargetP(afn, frec, stypes) != null) -> {
+            !((xaFfiFixedTargetP(afn, frec, stypes)) != null) -> {
                 error("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): " + afn)
             }
             ((xaSbGetVal(" ?gfntp:" + afn, stypes)) != null ||
@@ -1791,7 +1791,7 @@ fun xaFfiCbProveLoop(stk: Any?, env: Any?, proven: Any?): Any? {
         when {
             pairp(cb) -> {
                 if (proven == null ||
-                    xaFfiSigsEqualP(nth(2L, cb), nth(3L, cb), nth(2L, proven), nth(3L, proven)) != null) {
+                    (xaFfiSigsEqualP(nth(2L, cb), nth(3L, cb), nth(2L, proven), nth(3L, proven))) != null) {
                     return xaFfiCbProveLoop(rem, env, cb)
                 } else {
                     return null
@@ -1827,13 +1827,13 @@ fun xaFfiCheckExtCallArgs(extName: Any?, args: Any?, params: Any?, idx: Any?, cb
             val expRty = xaFfiCFnRet(fty)
             val cb = xaFfiCbProveLoop(listOf(arg), cbEnv, null)
             when {
-                (xaFfiHeadIsP(arg, "lambda") != null || xaFfiHeadIsP(arg, "fn") != null) -> {
+                ((xaFfiHeadIsP(arg, "lambda")) != null || (xaFfiHeadIsP(arg, "fn")) != null) -> {
                     error("FFI error in call to extern-c " + extName + " parameter " + idx.toString() + ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)")
                 }
                 cb == null -> {
                     error("FFI error in call to extern-c " + extName + " parameter " + idx.toString() + ": ffi-callback passed to c-fn parameter must be statically known on every path")
                 }
-                !(xaFfiSigsEqualP(nth(2L, cb), nth(3L, cb), expPs, expRty) != null) -> {
+                !((xaFfiSigsEqualP(nth(2L, cb), nth(3L, cb), expPs, expRty)) != null) -> {
                     return xaFfiCbMismatchErr(extName, idx, cb, expPs, expRty)
                 }
                 else -> {
@@ -1858,7 +1858,7 @@ fun xaFfiCbEnvBindLoop(bnds: Any?, curEnv: Any?, origEnv: Any?, seqP: Any?, stk:
                 val rhs = xaFfiLastElem(b)
                 val lookupEnv = if (seqP != null) curEnv else origEnv
                 val mutated = curEnv["ffi-mutated"]
-                val cb = if (xaAvlGet(vn, mutated) != null) null else xaFfiCbProveLoop(listOf(rhs), lookupEnv, null)
+                val cb = if ((xaAvlGet(vn, mutated)) != null) null else xaFfiCbProveLoop(listOf(rhs), lookupEnv, null)
                 val nenv = (curEnv + (vn to if (cb != null) cb else true))
                 return xaFfiCbEnvBindLoop(bnds.second, nenv, origEnv, seqP, Pair(Pair(rhs, lookupEnv), stk))
             }
@@ -2281,7 +2281,7 @@ fun xaFfiCStdintNameP(s: Any?): Any? {
         listOf("uint_fast", "int_fast", "uint_least", "int_least", "uint", "int")
     )
     return (p != null &&
-        xaFfiStrInP(sub(s, p.size, s.size), listOf("8_t", "16_t", "32_t", "64_t")) != null)
+        (xaFfiStrInP(sub(s, p.size, s.size), listOf("8_t", "16_t", "32_t", "64_t"))) != null)
 }
 
 // Reject implementation-reserved names and standard header macros that could change a declaration.
@@ -2289,7 +2289,7 @@ fun xaFfiCHeaderReservedP(s: Any?): Any? {
     return (s[0] == 95L ||
         xaFfiCKeywordP(s) != null ||
         xaFfiCStdintNameP(s) != null ||
-        xaFfiInternalSymPrefix(
+        (xaFfiInternalSymPrefix(
             s,
             listOf(
                 "ALIEN_FFI_", "INT8_", "INT16_", "INT32_", "INT64_", "UINT8_", "UINT16_",
@@ -2297,7 +2297,7 @@ fun xaFfiCHeaderReservedP(s: Any?): Any? {
                 "INTPTR_", "UINTPTR_", "INTMAX_", "UINTMAX_", "PTRDIFF_", "SIG_ATOMIC_",
                 "SIZE_", "RSIZE_", "WCHAR_", "WINT_"
             )
-        ) != null)
+        )) != null)
 }
 
 // Replace non-C-identifier characters in parameter name `s` with `_` for clean C99/C++ prototypes.
@@ -2987,7 +2987,7 @@ fun xaFfiModulemapPathSafeP(path: Any?, i: Any?, n: Any?): Any? {
             !(c == 127L) &&
             !(c == 34L) &&
             !(c == 92L) &&
-            xaFfiModulemapPathSafeP(path, i + 1L, n) != null)
+            (xaFfiModulemapPathSafeP(path, i + 1L, n)) != null)
     }
 }
 
@@ -2995,20 +2995,20 @@ fun xaFfiModulemapPathSafeP(path: Any?, i: Any?, n: Any?): Any? {
 fun xaFfiEmitModulemap(modName: Any?, hdrFile: Any?): Any? {
     when {
         (!(xaFfiCIdentP(modName) != null) ||
-            xaFfiStrInP(
+            (xaFfiStrInP(
                 modName,
                 listOf(
                     "module", "explicit", "framework", "extern", "export", "export_as", "use",
                     "requires", "header", "umbrella", "textual", "private", "exclude", "link",
                     "config_macros", "conflict"
                 )
-            ) != null) -> {
+            )) != null) -> {
             error("FFI error: invalid modulemap module name: " + modName.toString())
         }
         (stringp(hdrFile) == null || hdrFile.size == 0L) -> {
             error("FFI error: modulemap header path must be a non-empty string")
         }
-        !(xaFfiModulemapPathSafeP(hdrFile, 0L, hdrFile.size) != null) -> {
+        !((xaFfiModulemapPathSafeP(hdrFile, 0L, hdrFile.size)) != null) -> {
             error("FFI error: modulemap header path cannot contain quotes, backslashes, or control bytes")
         }
         else -> {
@@ -3070,9 +3070,9 @@ fun xaFfiCstrRtFixP(nm: Any?): Any? {
 // Report whether runtime routine `nm` is a cold trap or arithmetic overflow fallback safe to convert into leaf bailout.
 fun xaFfiCstrRtBailP(nm: Any?): Any? {
     return (stringp(nm) &&
-        ((nm.size >= 7L && stringEqAt(nm, 0L, "rt_err_") != null) ||
-            (nm.size >= 11L && stringEqAt(nm, 0L, "rt_w1d_err_") != null) ||
-            xaBeX64LeafInP(
+        ((nm.size >= 7L && (stringEqAt(nm, 0L, "rt_err_")) != null) ||
+            (nm.size >= 11L && (stringEqAt(nm, 0L, "rt_w1d_err_")) != null) ||
+            (xaBeX64LeafInP(
                 nm,
                 listOf(
                     "rt_prim_oob", "rt_prim_oob_val", "rt_div_zero", "rt_b_error",
@@ -3080,7 +3080,7 @@ fun xaFfiCstrRtBailP(nm: Any?): Any? {
                     "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_b_lt", "rt_b_le", "rt_b_gt",
                     "rt_b_ge", "rt_b_num_eq"
                 )
-            ) != null))
+            )) != null))
 }
 
 // Report whether an AIR-L fact list carries `(kind string)`.
@@ -3131,7 +3131,7 @@ private fun xaFfiCstrOpSym(o: Any?): Any? {
 // Report whether an AIR-L opcode is an allowed pure scalar instruction for `c-str` leaf closures.
 private fun xaFfiCstrAirOpOkP(op: Any?): Any? {
     return (xaBeX64LeafAirOpOkP(op) != null ||
-        xaBeX64LeafInP(op, listOf("l.add.ovf", "l.sub.ovf", "l.mul.ovf")) != null)
+        (xaBeX64LeafInP(op, listOf("l.add.ovf", "l.sub.ovf", "l.mul.ovf"))) != null)
 }
 
 // Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
@@ -3438,8 +3438,8 @@ private fun xaFfiCstrScanBlks(blks: Any?, b: Any?, nb: Any?, entry: Any?, fnLblM
                 }
                 (top == "br" &&
                     xaListLen(targs) == 3L &&
-                    xaBeX64LeafBrefP(nth(1L, targs)) != null &&
-                    xaBeX64LeafBrefP(nth(2L, targs)) != null &&
+                    (xaBeX64LeafBrefP(nth(1L, targs))) != null &&
+                    (xaBeX64LeafBrefP(nth(2L, targs))) != null &&
                     !(nth(1L, nth(1L, targs)) == entry) &&
                     !(nth(1L, nth(2L, targs)) == entry)) -> {
                     return xaFfiCstrScanBlks(
@@ -3588,10 +3588,10 @@ private fun xaFfiCstrAnyInP(os: Any?, m: Any?): Any? {
         os == null -> {
             return null
         }
-        run {
+        (run {
             val v = xaFfiCstrOpVar(os.first)
             (v != null && m[v] != null)
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -3606,7 +3606,7 @@ private fun xaFfiCstrBsSweep(rules: Any?, bsm: Any?, changed: Any?): Any? {
         return Pair(bsm, changed)
     } else {
         val r = rules.first
-        if (!(bsm[r.first] != null) && (r.second == null || xaFfiCstrAnyInP(r.second, bsm) != null)) {
+        if (!(bsm[r.first] != null) && (r.second == null || (xaFfiCstrAnyInP(r.second, bsm)) != null)) {
             return xaFfiCstrBsSweep(rules.second, (bsm + (r.first to true)), true)
         } else {
             return xaFfiCstrBsSweep(rules.second, bsm, changed)
@@ -3657,19 +3657,19 @@ private fun xaFfiCstrCollectBsBits(insts: Any?, i: Any?, n: Any?, bsm: Any?, bb:
             (op == "l.val.bits" &&
                 d0 != null &&
                 pairp(args) &&
-                run {
+                (run {
                     val v = xaFfiCstrOpVar(args.first)
                     (v != null && bsm[v] != null)
-                } != null) -> {
+                }) != null) -> {
                 return xaFfiCstrCollectBsBits(insts, i + 1L, n, bsm, (bb + (d0 to true)), bs)
             }
             (op == "l.sub" &&
                 d0 != null &&
                 xaListLen(args) == 2L &&
-                run {
+                (run {
                     val v = xaFfiCstrOpVar(nth(0L, args))
                     (v != null && bb[v] != null)
-                } != null &&
+                }) != null &&
                 xaFfiCstrOpImmi(nth(1L, args)) == 2L) -> {
                 return xaFfiCstrCollectBsBits(insts, i + 1L, n, bsm, bb, (bs + (d0 to true)))
             }
@@ -3706,34 +3706,34 @@ private fun xaFfiCstrCheckInstUses(insts: Any?, i: Any?, n: Any?, bsm: Any?, bb:
             }
             (usesBsm != null &&
                 op == "l.select" &&
-                run {
+                (run {
                     val cv = xaFfiCstrOpVar(args.first)
                     (cv != null && bsm[cv] != null)
-                } != null) -> {
+                }) != null) -> {
                 return null
             }
             (usesBsm != null &&
                 (op == "l.loadx" || op == "l.loadx.zext") &&
-                run {
+                (run {
                     val rem = if (pairp(args) && xaAirVOpTag(args.first) == "imm-type") args.second else args
                     val iv = xaFfiCstrOpVar(nth(1L, rem))
                     (iv != null && bsm[iv] != null)
-                } != null) -> {
+                }) != null) -> {
                 return null
             }
             (usesBb != null &&
-                !((op == "l.and" && xaFfiCstrBinImmP(args, bb, 7L) != null) ||
-                    ((op == "l.eq" || op == "l.ne") && xaFfiCstrBinImmP(args, bb, 7L) != null) ||
+                !((op == "l.and" && (xaFfiCstrBinImmP(args, bb, 7L)) != null) ||
+                    ((op == "l.eq" || op == "l.ne") && (xaFfiCstrBinImmP(args, bb, 7L)) != null) ||
                     (op == "l.sub" &&
                         xaListLen(args) == 2L &&
-                        run {
+                        (run {
                             val v0 = xaFfiCstrOpVar(nth(0L, args))
                             (v0 != null && bb[v0] != null)
-                        } != null &&
+                        }) != null &&
                         xaFfiCstrOpImmi(nth(1L, args)) == 2L))) -> {
                 return null
             }
-            (usesBs != null && !(op == "l.and" && xaFfiCstrBinImmP(args, bs, 7L) != null)) -> {
+            (usesBs != null && !(op == "l.and" && (xaFfiCstrBinImmP(args, bs, 7L)) != null)) -> {
                 return null
             }
             else -> {
@@ -3759,31 +3759,31 @@ private fun xaFfiCstrCheckBlksUses(blks: Any?, b: Any?, nb: Any?, bblks: Any?, b
             bblks[bname] != null -> {
                 return xaFfiCstrCheckBlksUses(blks, b + 1L, nb, bblks, bsm, bb, bs)
             }
-            !(xaFfiCstrCheckInstUses(insts, 0L, ni, bsm, bb, bs) != null) -> {
+            !((xaFfiCstrCheckInstUses(insts, 0L, ni, bsm, bb, bs)) != null) -> {
                 return null
             }
             (top == "ret" &&
-                (xaFfiCstrAnyInP(targs, bsm) != null ||
-                    xaFfiCstrAnyInP(targs, bb) != null ||
-                    xaFfiCstrAnyInP(targs, bs) != null)) -> {
+                ((xaFfiCstrAnyInP(targs, bsm)) != null ||
+                    (xaFfiCstrAnyInP(targs, bb)) != null ||
+                    (xaFfiCstrAnyInP(targs, bs)) != null)) -> {
                 return null
             }
             (top == "br" &&
-                run {
+                (run {
                     val cv = xaFfiCstrOpVar(targs.first)
                     (cv != null && (bsm[cv] != null || bb[cv] != null || bs[cv] != null))
-                } != null) -> {
+                }) != null) -> {
                 return null
             }
             ((top == "jump" || top == "br") &&
-                run {
+                (run {
                     val ea = if (top == "jump") nth(2L, targs.first) else xaAppendFast(nth(2L, nth(1L, targs)), nth(2L, nth(2L, targs)))
-                    (xaFfiCstrAnyInP(ea, bb) != null || xaFfiCstrAnyInP(ea, bs) != null)
-                } != null) -> {
+                    ((xaFfiCstrAnyInP(ea, bb)) != null || (xaFfiCstrAnyInP(ea, bs)) != null)
+                }) != null) -> {
                 return null
             }
             ((top == "tailcall" || top == "tailcall.rt") &&
-                (xaFfiCstrAnyInP(targs.second, bb) != null || xaFfiCstrAnyInP(targs.second, bs) != null)) -> {
+                ((xaFfiCstrAnyInP(targs.second, bb)) != null || (xaFfiCstrAnyInP(targs.second, bs)) != null)) -> {
                 return null
             }
             else -> {
@@ -3856,7 +3856,7 @@ private fun xaFfiCstrVerifyOne(fn: Any?, bsMask: Any?, strMask: Any?, fixMask: A
         if (b0 == null ||
             defs0 == "fail" ||
             !(xaBeX64LeafAllValP(fps) != null) ||
-            !(pairp(rets) && rets.second == null && xaAirVTypeIsP(rets.first, "val") != null) ||
+            !(pairp(rets) && rets.second == null && (xaAirVTypeIsP(rets.first, "val")) != null) ||
             !(xaListLen(fps) == xaListLen(bsMask)) ||
             !(xaBeX64LeafNames(xaAirBlkParams(b0), null) == xaBeX64LeafNames(fps, null))) {
             "fail"
@@ -3895,13 +3895,13 @@ private fun xaFfiCstrVerifyOne(fn: Any?, bsMask: Any?, strMask: Any?, fixMask: A
     if (sm == "fail" ||
         bsm == "fail" ||
         fmLocal == "fail" ||
-        !(xaBeX64LeafAllFixP(nth(5L, st), sm) != null)) {
+        !((xaBeX64LeafAllFixP(nth(5L, st), sm)) != null)) {
         return "fail"
     } else {
         val bblks = nth(11L, st)
         val p1 = xaFfiCstrBlksBsBits(blks, 0L, nb, bblks, bsm, emptyMap(), emptyMap())
         val p2 = xaFfiCstrBlksBsBits(blks, 0L, nb, bblks, bsm, p1.first, p1.second)
-        if (!(xaFfiCstrCheckBlksUses(blks, 0L, nb, bblks, bsm, p2.first, p2.second) != null)) {
+        if (!((xaFfiCstrCheckBlksUses(blks, 0L, nb, bblks, bsm, p2.first, p2.second)) != null)) {
             return "fail"
         } else {
             return listOf(fr, nth(8L, st), nth(4L, st), nth(6L, st), bsm, sm, fmLocal)
@@ -3958,7 +3958,7 @@ private fun xaFfiCstrEnqCalls(ucalls: Any?, bsm: Any?, sm: Any?, fmLoc: Any?, ma
 // Check operand `o` under fixnum map `fm` and closure return-fixnum map `fn-fm`.
 private fun xaFfiCstrOpFixP(o: Any?, fm: Any?, fnFm: Any?): Any? {
     when {
-        xaBeX64LeafFixOpndP(o, fm) != null -> {
+        (xaBeX64LeafFixOpndP(o, fm)) != null -> {
             return true
         }
         (pairp(o) && o.first == "fn-ret") -> {
@@ -3976,7 +3976,7 @@ private fun xaFfiCstrAllOpFixP(os: Any?, fm: Any?, fnFm: Any?): Any? {
         os == null -> {
             return true
         }
-        xaFfiCstrOpFixP(os.first, fm, fnFm) != null -> {
+        (xaFfiCstrOpFixP(os.first, fm, fnFm)) != null -> {
             return xaFfiCstrAllOpFixP(os.second, fm, fnFm)
         }
         else -> {
@@ -3991,7 +3991,7 @@ private fun xaFfiCstrFmSweep(rules: Any?, fm: Any?, fnFm: Any?, changed: Any?): 
         return Pair(fm, changed)
     } else {
         val r = rules.first
-        if (fm[r.first] != null && !(xaFfiCstrAllOpFixP(r.second, fm, fnFm) != null)) {
+        if (fm[r.first] != null && !((xaFfiCstrAllOpFixP(r.second, fm, fnFm)) != null)) {
             return xaFfiCstrFmSweep(rules.second, (fm + (r.first to null)), fnFm, true)
         } else {
             return xaFfiCstrFmSweep(rules.second, fm, fnFm, changed)
@@ -4028,7 +4028,7 @@ private fun xaFfiCstrFnFixSweep(order: Any?, summaries: Any?, fnFm: Any?, change
             val fr = nth(0L, sum)
             val rets = nth(1L, sum)
             val fm = xaFfiCstrFmFix(fr, xaBeX64LeafFmInit(fr, emptyMap()), fnFm, xaListLen(fr) + 1L)
-            if (!(fm == "fail") && xaFfiCstrAllOpFixP(rets, fm, fnFm) != null) {
+            if (!(fm == "fail") && (xaFfiCstrAllOpFixP(rets, fm, fnFm)) != null) {
                 return xaFfiCstrFnFixSweep(order.second, summaries, fnFm, changed)
             } else {
                 return xaFfiCstrFnFixSweep(order.second, summaries, (fnFm + (lbl to null)), true)
@@ -4100,10 +4100,10 @@ private fun xaFfiCstrUAcyclicP(u: Any?, ucalls: Any?, cg: Any?): Any? {
         ucalls == null -> {
             return true
         }
-        nth(3L, ucalls.first) != null -> {
+        (nth(3L, ucalls.first)) != null -> {
             return xaFfiCstrUAcyclicP(u, ucalls.second, cg)
         }
-        xaFfiCstrCgReachesP(listOf(nth(0L, ucalls.first)), u, cg, emptyMap()) != null -> {
+        (xaFfiCstrCgReachesP(listOf(nth(0L, ucalls.first)), u, cg, emptyMap())) != null -> {
             return null
         }
         else -> {
@@ -4118,7 +4118,7 @@ private fun xaFfiCstrCgAcyclicP(order: Any?, cg: Any?): Any? {
         order == null -> {
             return true
         }
-        xaFfiCstrUAcyclicP(order.first, cg[order.first], cg) != null -> {
+        (xaFfiCstrUAcyclicP(order.first, cg[order.first], cg)) != null -> {
             return xaFfiCstrCgAcyclicP(order.second, cg)
         }
         else -> {
@@ -4153,7 +4153,7 @@ private fun xaFfiCstrVerifyClosureWl(wl: Any?, fnLblMap: Any?, idx: Any?, masks:
                     wl.second,
                     order
                 )
-                val lit1 = (hasLit != null || nth(2L, res) != null)
+                val lit1 = (hasLit != null || (nth(2L, res)) != null)
                 return xaFfiCstrVerifyClosureWl(
                     nth(1L, enq),
                     fnLblMap,
@@ -4193,7 +4193,7 @@ fun xaFfiCstrAirClosureOk(flbl: Any?, params: Any?, retTy: Any?, fnLblMap: Any?,
         val cg = nth(3L, r)
         val rcalled = xaFfiCstrCgReachesP(xaFfiCstrUcLbls(cg[flbl], null), flbl, cg, emptyMap())
         when {
-            !(xaFfiCstrCgAcyclicP(order, cg) != null) -> {
+            !((xaFfiCstrCgAcyclicP(order, cg)) != null) -> {
                 return null
             }
             !(xaFfiCstrRetFixP(retTy) != null) -> {

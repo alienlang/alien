@@ -8034,6 +8034,75 @@ private func xavAirNegGroup51() -> [Any] {
             [1, 4, 5],
             [19, 5],
             [21]
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vinserti128-imm2",
+            "xfn_avx2_1",
+            0,
+            true,
+            [0, "xfn_avx2_1"],
+            [257, 0, 1, 2, 2],
+            [21]
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vextracti128-imm2",
+            "xfn_avx2_2",
+            0,
+            true,
+            [0, "xfn_avx2_2"],
+            [258, 0, 1, 2],
+            [21]
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vpsrlq-imm256",
+            "xfn_avx2_3",
+            0,
+            true,
+            [0, "xfn_avx2_3"],
+            [253, 0, 1, 256],
+            [21]
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vmovq-frame-escape",
+            "xfn_avx2_4",
+            0,
+            true,
+            [0, "xfn_avx2_4"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [259, 0, 5],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-vmovq-raw-root",
+            "xfn_avx2_5",
+            1,
+            true,
+            [0, "xfn_avx2_5"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [12, 4, 8],
+            [142, 5, -16, 7],
+            [4, 0, 8],
+            [260, 0, 1],
+            [3, 5, -16, 0],
+            [9, "rt_b_cons"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xavAmirNeg(
+            "air-mir-neg-avx2-op261-oob",
+            "xfn_avx2_6",
+            0,
+            true,
+            [0, "xfn_avx2_6"],
+            [261, 0, 1],
+            [21]
         )
     ]
 }

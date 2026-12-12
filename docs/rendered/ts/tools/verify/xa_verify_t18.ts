@@ -329,7 +329,7 @@ function xanT18ProveKnownElems(eids: unknown, fallbackK: unknown, refK: unknown,
 /** Walk a finite container term DAG in `st` and prove `ref-k` on every element; fails closed on opaque terms. */
 // local
 function xanT18WalkKnownContainer(vid: unknown, ak: unknown, expK: unknown, refK: unknown, st: unknown, genv: unknown, desc: unknown, fuel: unknown): unknown {
-  if (((fuel <= 0n) || (!(al_at(st, 1n)).has(vid)))) {
+  if (((fuel <= 0n) || (!((al_at(st, 1n)).has(vid))))) {
     return cons(
       null,
       ("Cannot discharge element refinement in " + desc + ": container has unrefined type " + al_str(ak))

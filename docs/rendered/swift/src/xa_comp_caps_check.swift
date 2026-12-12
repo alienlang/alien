@@ -15,7 +15,7 @@ func xaFncapInitCands(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ info: Any?,
     } else {
         let fn = names.0
         let rec = xaSbGetVal(fn, info)
-        if (rec == nil || (nth(1, rec)) == nil || xaFncapTargsHasDynP(nth(10, rec)) != nil) {
+        if (rec == nil || (nth(1, rec)) == nil || (xaFncapTargsHasDynP(nth(10, rec))) != nil) {
             return xaFncapInitCands(names.1, fncaps, funs, info, globs, stypes, acc)
         } else {
             let chit = xaSbGet(fn, fncaps)
@@ -139,7 +139,7 @@ func xaFncapPureHoArgP(_ arg: Any?, _ sh: Any?, _ allLex: Any?, _ curFn: Any?, _
             (xaFncapHasUnknownExtP(nth(3, lr), funs, globs)) == nil)
     } else if (symbolp(arg) && (xaSbHasP(String(arg), allLex)) == nil) {
         let anm = String(arg)
-        if xaSbHasP(anm, funs) != nil {
+        if (xaSbHasP(anm, funs)) != nil {
             let arec = xaSbGetVal(anm, info)
             return (xaFncapFnMask(anm, info, globs) == 0 &&
                 (xaFncapUnknownExtP(anm, funs, info, globs)) == nil &&
@@ -163,7 +163,7 @@ func xaFncapPureHoArgP(_ arg: Any?, _ sh: Any?, _ allLex: Any?, _ curFn: Any?, _
 func xaFncapCandArgsOkP(_ pidxs: Any?, _ args: Any?, _ sh: Any?, _ allLex: Any?, _ curFn: Any?, _ curPmap: Any?, _ targetFn: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ fncaps: Any?, _ stypes: Any?) -> Any? {
     if pidxs == nil {
         return true
-    } else if xaFncapPureHoArgP(
+    } else if (xaFncapPureHoArgP(
         nth(pidxs.0, args),
         sh,
         allLex,
@@ -176,7 +176,7 @@ func xaFncapCandArgsOkP(_ pidxs: Any?, _ args: Any?, _ sh: Any?, _ allLex: Any?,
         globs,
         fncaps,
         stypes
-    ) != nil {
+    )) != nil {
         return xaFncapCandArgsOkP(
             pidxs.1,
             args,
@@ -378,7 +378,7 @@ func xaFncapVerifySitesLoop(_ stk: Any?, _ curFn: Any?, _ curPmap: Any?, _ funs:
                         let frec = xaSbGetVal(hn, funs)
                         let ok = (frec != nil &&
                             xaListLen(args) == nth(1, frec) &&
-                            xaFncapCandArgsOkP(
+                            (xaFncapCandArgsOkP(
                                 ce.1,
                                 args,
                                 sh,
@@ -391,7 +391,7 @@ func xaFncapVerifySitesLoop(_ stk: Any?, _ curFn: Any?, _ curPmap: Any?, _ funs:
                                 globs,
                                 fncaps,
                                 stypes
-                            ) != nil)
+                            )) != nil)
                         let cands1 = (ok != nil ? cands : xaSbPut(hn, nil, cands))
                         return xaFncapVerifySitesLoop(
                             xaFncapSPush(args, sh, allLex, rem),
@@ -626,10 +626,10 @@ func xaCheckFnCapsMod(_ mod: Any?, _ checkModP: Any?) -> Any? {
         ee3
     )
     let hasEe = (ee4 != nil ||
-        xaFncapTargsDynEeP(nth(10, trec), funs, fncaps, info1, globs0, stypes) != nil ||
-        xaFncapDepsExtDyneffP(nth(2, trec), info1, globs0) != nil ||
-        xaFncapTargsContEeP(nth(10, trec), nil, funs, info1, globs0, stypes) != nil ||
-        xaFncapAnyContEeP(names, funs, info1, globs0, stypes) != nil)
+        (xaFncapTargsDynEeP(nth(10, trec), funs, fncaps, info1, globs0, stypes)) != nil ||
+        (xaFncapDepsExtDyneffP(nth(2, trec), info1, globs0)) != nil ||
+        (xaFncapTargsContEeP(nth(10, trec), nil, funs, info1, globs0, stypes)) != nil ||
+        (xaFncapAnyContEeP(names, funs, info1, globs0, stypes)) != nil)
     let pi0 = xaFncapCheckPmapInd("<top-level>", nth(6, trec), nth(7, trec), info1, stypes, hasEe, nil)
     let _tind = ({
         if (nth(1, trec) == true && hasEe != nil) {
@@ -659,7 +659,7 @@ func xaCheckFnCapsMod(_ mod: Any?, _ checkModP: Any?) -> Any? {
     let hasRealU = !((hasu & 1) == 0)
     let hasLetAnn = !((hasu & 2) == 0)
     let ut0 = xaCmodUtbl(mod1)
-    let ut1 = (xaSbHasP(" ?saw_uq_scan", ut0) != nil ? ut0 : xaSbPut(" ?saw_uq_scan", true, ut0))
+    let ut1 = ((xaSbHasP(" ?saw_uq_scan", ut0)) != nil ? ut0 : xaSbPut(" ?saw_uq_scan", true, ut0))
     let ut2 = ((hasRealU != nil && (xaSbHasP(" ?has_uniq_use", ut1)) == nil) ? xaSbPut(" ?has_uniq_use", true, ut1) : ut1)
     let ut3 = ((globs0 == nil && (xaSbHasP(" ?no_xu", ut2)) == nil) ? xaSbPut(" ?no_xu", true, ut2) : ut2)
     let ut4 = xaSbPut(
@@ -697,7 +697,7 @@ func xaUqDeadHasP(_ uid: Any?, _ dead: Any?) -> Any? {
 
 /// Marks unique variable id `uid` as consumed in `dead` (idempotently recording it in both map and branch log).
 func xaUqDeadMark(_ uid: Any?, _ dead: Any?) -> Any? {
-    if xaUqDeadHasP(uid, dead) != nil {
+    if (xaUqDeadHasP(uid, dead)) != nil {
         return dead
     } else {
         return (xaSbPut(uid, true, dead.0), (uid, dead.1))
@@ -769,7 +769,7 @@ func xaUqConsumeAny(_ val: Any?, _ env: Any?, _ dead: Any?, _ fn: Any?) -> Any? 
         let vuid = nth(2, val)
         let vnm = nth(3, val)
         let vbld = nth(4, val)
-        if xaUqDeadHasP(vuid, dead) != nil {
+        if (xaUqDeadHasP(vuid, dead)) != nil {
             fatalError("Uniqueness error: aliased/double use of unique variable " + vnm)
         } else if vbld < xaUqEnvLdepth(env) {
             fatalError("Uniqueness error: cannot consume outer unique variable " + vnm + " inside loop")
@@ -826,7 +826,7 @@ func xaUqConsumeToUniq(_ val: Any?, _ want: Any?, _ msg: Any?, _ env: Any?, _ de
         let vbld = nth(4, val)
         if !(want == "!any" || ubase == want) {
             fatalError(msg + " (expected !" + want + ", got !" + ubase + ")")
-        } else if xaUqDeadHasP(vuid, dead) != nil {
+        } else if (xaUqDeadHasP(vuid, dead)) != nil {
             fatalError("Uniqueness error: aliased/double use of unique variable " + vnm)
         } else if vbld < xaUqEnvLdepth(env) {
             fatalError("Uniqueness error: cannot consume outer unique variable " + vnm + " inside loop")
@@ -955,29 +955,29 @@ func xaUqRo2argP(_ hn: Any?) -> Any? {
 func xaUqFreshProdType(_ hn: Any?, _ argc: Any?) -> Any? {
     if (argc == 1 && hn == "strbuf-new") {
         return "strbuf"
-    } else if xaStrIn(hn, "vec", "__xa_par_vec") != nil {
+    } else if (xaStrIn(hn, "vec", "__xa_par_vec")) != nil {
         return "vec"
     } else if (hn == "make-map" && argc == 0) {
         return "map"
     } else if (hn == "map" && (argc % 2) == 0) {
         return "map"
-    } else if ((argc == 2 && xaStrIn(hn, "i64-vec-make", "ffi-read-i64-vec") != nil) ||
+    } else if ((argc == 2 && (xaStrIn(hn, "i64-vec-make", "ffi-read-i64-vec")) != nil) ||
         (argc == 1 && hn == "i64-vec-from-list")) {
         return "i64-vec"
     } else if ((argc == 1 && hn == "f64-vec-from-list") ||
         (argc == 2 &&
-            xaStrIn(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec") != nil)) {
+            (xaStrIn(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")) != nil)) {
         return "f64-vec"
     } else if ((argc == 1 && hn == "f32-vec-from-list") ||
-        (argc == 2 && xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale") != nil)) {
+        (argc == 2 && (xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")) != nil)) {
         return "f32-vec"
     } else if ((argc == 1 && hn == "i32-vec-from-list") ||
-        (argc == 2 && xaStrIn(hn, "i32-vec-make", "i32-vec-add") != nil)) {
+        (argc == 2 && (xaStrIn(hn, "i32-vec-make", "i32-vec-add")) != nil)) {
         return "i32-vec"
     } else if ((argc == 1 && hn == "u8-vec-from-list") ||
-        (argc == 2 && xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes") != nil)) {
+        (argc == 2 && (xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")) != nil)) {
         return "u8-vec"
-    } else if ((argc == 2 && xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop") != nil) ||
+    } else if ((argc == 2 && (xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop")) != nil) ||
         (argc == 3 && hn == "vec-sub") ||
         (argc == 1 && hn == "vec-tail")) {
         return "!vecx"
@@ -989,7 +989,7 @@ func xaUqFreshProdType(_ hn: Any?, _ argc: Any?) -> Any? {
 /// Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
 func xaUqFreshRoP(_ hn: Any?, _ argc: Any?) -> Any? {
     return ((argc == 2 &&
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "f64-vec-add",
                 "f64-vec-mul",
@@ -1000,7 +1000,7 @@ func xaUqFreshRoP(_ hn: Any?, _ argc: Any?) -> Any? {
                 "vec-append",
                 "vec-take",
                 "vec-drop"
-            ) != nil) ||
+            )) != nil) ||
         (argc == 3 && hn == "vec-sub") ||
         (argc == 1 && hn == "vec-tail"))
 }
@@ -1018,12 +1018,12 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
     } else if (argc == 9 && hn == "u8-vec-png-unfilter-row") {
         return 2
     } else if ((argc == 8 && hn == "u8-vec-byte-op") ||
-        (argc == 6 && xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf") != nil)) {
+        (argc == 6 && (xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")) != nil)) {
         return 1
     } else if ((argc == 8 &&
-            xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16") != nil) ||
+            (xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16")) != nil) ||
         (argc == 7 &&
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "u8-vec-deinterleave",
                 "u8-vec-interleave",
@@ -1031,13 +1031,13 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
                 "secret-slot-aead-open-into",
                 "i32-vec-argon2-fill-block",
                 "i64-vec-jpeg-fdct8x8"
-            ) != nil) ||
-        (argc == 6 && xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4") != nil) ||
-        (argc == 5 && xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8") != nil)) {
+            )) != nil) ||
+        (argc == 6 && (xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4")) != nil) ||
+        (argc == 5 && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")) != nil)) {
         return 0
     } else if (argc == 7 && hn == "f32-vec-dot-rows") {
         return 6
-    } else if (argc == 6 && xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows") != nil) {
+    } else if (argc == 6 && (xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")) != nil) {
         return 5
     } else if ((argc == 4 && hn == "f64-beam-reset") ||
         (argc == 7 && hn == "f64-beam-merge") ||
@@ -1046,7 +1046,7 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
         (argc == 10 && hn == "f32-vec-rng-select") ||
         (argc == 10 && hn == "f32-beam-step") ||
         (argc == 10 && hn == "f32-beam-search") ||
-        (argc == 4 && xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != nil)) {
+        (argc == 4 && (xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")) != nil)) {
         return 0
     } else {
         return -1
@@ -1080,7 +1080,7 @@ func xaUqDropBorrowNm(_ bs: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
 /// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any? {
     let bs = xaUqCollectRoBorrows(ro, env, nil)
-    if (xaStrIn(
+    if ((xaStrIn(
             hn,
             "u8-vec-blit-2d",
             "u8-vec-copy",
@@ -1096,7 +1096,7 @@ func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any?
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
             "i32-vec-argon2-fill-block"
-        ) != nil &&
+        )) != nil &&
         symbolp(targ) &&
         targ != nil) {
         return xaUqDropBorrowNm(bs, String(targ), nil)
@@ -1127,7 +1127,7 @@ func xaUqUpdResultBase(_ hn: Any?, _ vbase: Any?) -> Any? {
         return "f32-vec"
     } else if hn == "i32-vec-set" {
         return "i32-vec"
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "u8-vec-set",
         "u8-vec-set-u16",
@@ -1136,7 +1136,7 @@ func xaUqUpdResultBase(_ hn: Any?, _ vbase: Any?) -> Any? {
         "u8-vec-copy-str",
         "u8-vec-copy-str-2d",
         "u8-vec-fill"
-    ) != nil {
+    )) != nil {
         return "u8-vec"
     } else if hn == "vec-set" {
         return "vec"
@@ -1150,7 +1150,7 @@ func xaUqUpdResultBase(_ hn: Any?, _ vbase: Any?) -> Any? {
 /// Returns the argument index of the consumed container target for an in-place updater (`2` for
 /// `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 func xaUqUpdTargetIdx(_ hn: Any?, _ argc: Any?) -> Any? {
-    if (xaStrbufUpdateP(hn, argc) != nil || (argc == 1 && hn == "strbuf-clear!")) {
+    if ((xaStrbufUpdateP(hn, argc)) != nil || (argc == 1 && hn == "strbuf-clear!")) {
         return 0
     } else if (argc == 3 && hn == "f64-vec-axpy") {
         return 2
@@ -1196,8 +1196,8 @@ func xaUqSymReadableEnt(_ nm: Any?, _ borrowP: Any?, _ env: Any?, _ dead: Any?) 
             let vbld = nth(1, ent)
             let vbad = nth(2, ent)
             let vuid = nth(3, ent)
-            if xaUqDeadHasP(vuid, dead) != nil {
-                fatalError((borrowP != nil ? "Uniqueness error: use after consume of " : "Uniqueness error: aliased/double use of unique variable ") + nm)
+            if (xaUqDeadHasP(vuid, dead)) != nil {
+                fatalError(((borrowP != nil ? "Uniqueness error: use after consume of " : "Uniqueness error: aliased/double use of unique variable ")) + nm)
             } else if vuid < xaUqEnvLamfloor(env) {
                 fatalError("Uniqueness error: cannot capture unique variable in closure: " + nm)
             } else if borrowP != nil {
@@ -1241,7 +1241,7 @@ func xaUqHasUniqParamP(_ fname: Any?, _ state: Any?) -> Any? {
 /// across `funcall`/`apply`).
 func xaUqChkFnVal(_ sym: Any?, _ env: Any?, _ state: Any?) -> Any? {
     let nm = String(sym)
-    if ((xaSbHasP(nm, xaUqEnvVars(env))) == nil && xaUqHasUniqParamP(nm, state) != nil) {
+    if ((xaSbHasP(nm, xaUqEnvVars(env))) == nil && (xaUqHasUniqParamP(nm, state)) != nil) {
         fatalError("Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " + nm)
     } else {
         return true
@@ -1256,7 +1256,7 @@ func xaUqChkQuoteFn(_ arg: Any?, _ env: Any?, _ state: Any?) -> Any? {
         pairp(arg.1) &&
         symbolp(nth(1, arg))) {
         let qnm = String(nth(1, arg))
-        if xaUqHasUniqParamP(qnm, state) != nil {
+        if (xaUqHasUniqParamP(qnm, state)) != nil {
             fatalError("Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " + qnm)
         } else {
             return true
@@ -1322,7 +1322,7 @@ func xaUqEvalForm(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
     if hn == "__xa_uniq" {
         let ubase = (pairp(args) ? args.0 : nil)
         let rhs = (pairp(args.1) ? nth(1, args) : nil)
-        if xaCcCopyTagP(xaNthSafe(2, args)) != nil {
+        if (xaCcCopyTagP(xaNthSafe(2, args))) != nil {
             return xaUqEval(rhs, nil, env, dead, uid, (["ret-fresh", ubase], kstk), state)
         } else if (ubase == nil && xaNthSafe(2, args) == "cc-borrow") {
             return xaUqEval(rhs, true, env, dead, uid, (["ret-shared"], kstk), state)
@@ -1366,7 +1366,7 @@ func xaUqEvalForm(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
         } else {
             let lh = xaParseLambdaHdr(args)
             let ps = nth(0, lh)
-            let _lchk = ((xaParseParamUniques(ps, nil, nil)).1 != nil ? fatalError("Uniqueness error: lambda cannot have !unique parameters") : true)
+            let _lchk = (((xaParseParamUniques(ps, nil, nil)).1) != nil ? fatalError("Uniqueness error: lambda cannot have !unique parameters") : true)
             let pnames = nth(1, lh)
             let pr = xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
             let lenv = [pr.0, xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid]
@@ -1475,7 +1475,9 @@ func xaUqEvalCond(_ cls: Any?, _ env: Any?, _ tdead: Any?, _ rootuids: Any?, _ a
         } else {
             let tst = cl.0
             let hasb = pairp(cl.1)
-            let isdef = (hasb != nil && cls.1 == nil && xaTypCondCatchAllP(tst, xaUqEnvVars(env), nth(0, state)) != nil)
+            let isdef = (hasb != nil &&
+                cls.1 == nil &&
+                (xaTypCondCatchAllP(tst, xaUqEnvVars(env), nth(0, state))) != nil)
             return xaUqEval(
                 tst,
                 (hasb != nil ? symbolp(tst) : nil),
@@ -1572,7 +1574,7 @@ func xaUqEvalSetq(_ args: Any?, _ env: Any?, _ dead: Any?, _ uid: Any?, _ kstk: 
             let _pchk = xaBorpChkSetq(vn, hit, kstk)
             if (xaUqEnvAdepth(env) > 0 && (hit == nil || nth(2, hit.1) < xaUqEnvAdepth(env))) {
                 fatalError("with-arena forbids mutating outer/global state")
-            } else if (hit != nil && xaBorSlotP(nth(0, hit.1)) != nil) {
+            } else if (hit != nil && (xaBorSlotP(nth(0, hit.1))) != nil) {
                 return xaBorErrSlot(vn, nth(0, hit.1), "be assigned")
             } else if (hit != nil && (nth(0, hit.1)) != nil) {
                 fatalError("Uniqueness error: cannot assign to unique variable " + vn)
@@ -1636,7 +1638,7 @@ func xaUqCheckBorrows(_ borrows: Any?, _ dead: Any?) -> Any? {
         return true
     } else {
         let b = borrows.0
-        if xaUqDeadHasP(b.0, dead) != nil {
+        if (xaUqDeadHasP(b.0, dead)) != nil {
             fatalError("Uniqueness error: cannot consume borrowed unique variable " + b.1 + " in sibling argument")
         } else {
             return xaUqCheckBorrows(borrows.1, dead)
@@ -1778,23 +1780,23 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
                         )
                     } else if (argc == 2 && bhn == "vec-push") {
                         return xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state)
-                    } else if xaUqApplyVecP(bhn, args, env, state) != nil {
+                    } else if (xaUqApplyVecP(bhn, args, env, state)) != nil {
                         return xaUqEvalFnArgs(args, 0, nil, bhn, env, dead, uid, (["ret-fresh", "vec"], kstk), state)
                     } else if ((argc == 1 && xaUqRo1argP(bhn) != nil) ||
                         (argc == 2 && xaUqRo2argP(bhn) != nil) ||
                         (argc == 3 &&
-                            xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != nil) ||
+                            (xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")) != nil) ||
                         (argc == 4 &&
-                            xaStrIn(
+                            (xaStrIn(
                                 bhn,
                                 "crc32c-u8-vec",
                                 "crc32-ieee-u8-vec",
                                 "adler32-update",
                                 "ext-bytes-f32-dot-at",
                                 "ext-bytes-f32-l2-at"
-                            ) != nil) ||
+                            )) != nil) ||
                         (argc == 5 &&
-                            xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range") != nil)) {
+                            (xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")) != nil)) {
                         return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)
                     } else if xaUqRoUpdIdx(bhn, argc) >= 0 {
                         return xaUqEvalRoUpd(bhn, args, xaUqRoUpdIdx(bhn, argc), env, dead, uid, kstk, state)
@@ -1806,7 +1808,7 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
                             let fprod = xaUqFreshProdType(bhn, argc)
                             if fprod != nil {
                                 let rbase = (fprod == "!vecx" ? xaUqVecxResBase(args, env) : fprod)
-                                if xaUqFreshRoP(bhn, argc) != nil {
+                                if (xaUqFreshRoP(bhn, argc)) != nil {
                                     return xaUqEvalRoArgs(args, env, dead, uid, (["ret-fresh", rbase], kstk), state)
                                 } else {
                                     return xaUqEvalFnArgs(args, 0, nil, bhn, env, dead, uid, (["ret-fresh", rbase], kstk), state)
@@ -1857,7 +1859,7 @@ func xaUqPlainFreshCallP(_ e: Any?, _ env: Any?, _ state: Any?) -> Any? {
                     ((xaSbHasP(hn, xaUqEnvVars(env))) == nil && (xaSbGetVal(hn, nth(0, state))) == nil)) &&
                 ((xaUqFreshProdType(bhn, argc)) != nil ||
                     (argc == 2 && bhn == "vec-make") ||
-                    xaUqApplyVecP(bhn, args, env, state) != nil))
+                    (xaUqApplyVecP(bhn, args, env, state)) != nil))
         }()) != nil)
 }
 
@@ -2043,7 +2045,7 @@ func xaUqCont2(_ kind: Any?, _ fr: Any?, _ val: Any?, _ dead: Any?, _ uid: Any?,
         let env = nth(4, fr)
         let c = xaUqConsumeAny(val, env, dead, nth(3, state))
         let predead = nth(3, fr)
-        if nth(2, fr) != nil {
+        if (nth(2, fr)) != nil {
             return xaUqEval(nth(1, fr), nil, env, predead, uid, (["if-done", c.0, c.1, predead, env], rem), state)
         } else {
             return xaUqCont(xaUqJoinVals(c.0, "shared"), c.1, uid, rem, state)
@@ -2289,7 +2291,7 @@ func xaUqUpsetFromList(_ fns: Any?, _ utbl: Any?, _ sm: Any?, _ lm: Any?) -> Any
         }
     } else {
         let fn = fns.0
-        if xaUqFnHasUparamP(fn, utbl) != nil {
+        if (xaUqFnHasUparamP(fn, utbl)) != nil {
             let pr = xaUqUpsetAdd(fn, sm, lm)
             return xaUqUpsetFromList(fns.1, utbl, pr.0, pr.1)
         } else {
@@ -2309,8 +2311,8 @@ func xaUqUpsetFromKeys(_ ks: Any?, _ utbl: Any?, _ sm: Any?, _ lm: Any?) -> Any?
     } else {
         let k = ks.0
         if (stringp(k) &&
-            !(Int64(k.count) >= 2 && stringEqAt(k, 0, " ?") != nil) &&
-            xaUqFnHasUparamP(k, utbl) != nil) {
+            !(Int64(k.count) >= 2 && (stringEqAt(k, 0, " ?")) != nil) &&
+            (xaUqFnHasUparamP(k, utbl)) != nil) {
             let pr = xaUqUpsetAdd(k, sm, lm)
             return xaUqUpsetFromKeys(ks.1, utbl, pr.0, pr.1)
         } else {
@@ -2323,7 +2325,7 @@ func xaUqUpsetFromKeys(_ ks: Any?, _ utbl: Any?, _ sm: Any?, _ lm: Any?) -> Any?
 func xaUqBuildUpset(_ utbl: Any?) -> Any? {
     if utbl == nil {
         return nil
-    } else if xaSbHasP(" ?saw_fnmeta", utbl) != nil {
+    } else if (xaSbHasP(" ?saw_fnmeta", utbl)) != nil {
         return xaUqUpsetFromList(xaSbGetVal(" ?uq_pfns", utbl), utbl, [:], [:])
     } else {
         return xaUqUpsetFromKeys(mapKeys(utbl), utbl, [:], [:])
@@ -2337,7 +2339,7 @@ func xaUqSymInUpsetP(_ a: Any?, _ sm: Any?, _ lm: Any?) -> Any? {
     } else {
         let s = String(a)
         let n = Int64(s.count)
-        return (xaStrHasUpperP(s, 0, n) != nil && (lm.index(forKey: stringDowncase(s)) != nil))
+        return ((xaStrHasUpperP(s, 0, n)) != nil && (lm.index(forKey: stringDowncase(s)) != nil))
     }
 }
 
@@ -2348,7 +2350,7 @@ func xaUqMentionsSpine(_ e: Any?, _ stk: Any?, _ sm: Any?, _ lm: Any?) -> Any? {
         if pairp(a) {
             return xaUqMentionsSpine(e.1, (a, stk), sm, lm)
         } else if symbolp(a) {
-            if xaUqSymInUpsetP(a, sm, lm) != nil {
+            if (xaUqSymInUpsetP(a, sm, lm)) != nil {
                 return true
             } else {
                 return xaUqMentionsSpine(e.1, stk, sm, lm)
@@ -2356,7 +2358,7 @@ func xaUqMentionsSpine(_ e: Any?, _ stk: Any?, _ sm: Any?, _ lm: Any?) -> Any? {
         } else {
             return xaUqMentionsSpine(e.1, stk, sm, lm)
         }
-    } else if (symbolp(e) && xaUqSymInUpsetP(e, sm, lm) != nil) {
+    } else if (symbolp(e) && (xaUqSymInUpsetP(e, sm, lm)) != nil) {
         return true
     } else {
         return xaUqMentionsLoop(stk, sm, lm)
@@ -2370,13 +2372,13 @@ func xaUqMentionsLoop(_ stk: Any?, _ sm: Any?, _ lm: Any?) -> Any? {
     } else {
         let e = stk.0
         if pairp(e) == nil {
-            if (symbolp(e) && xaUqSymInUpsetP(e, sm, lm) != nil) {
+            if (symbolp(e) && (xaUqSymInUpsetP(e, sm, lm)) != nil) {
                 return true
             } else {
                 return xaUqMentionsLoop(stk.1, sm, lm)
             }
         } else if e.0 == "quote" {
-            if (pairp(e.1) && symbolp(e.1.0) && xaUqSymInUpsetP(e.1.0, sm, lm) != nil) {
+            if (pairp(e.1) && symbolp(e.1.0) && (xaUqSymInUpsetP(e.1.0, sm, lm)) != nil) {
                 return true
             } else {
                 return xaUqMentionsLoop(stk.1, sm, lm)
@@ -2408,14 +2410,14 @@ func xaUqCheckFunsFast(_ names: Any?, _ funs: Any?, _ utbl: Any?, _ globs: Any?,
             let need = (pu != nil ||
                 ru != nil ||
                 (sawHasu != nil ? (hasuMap != nil && (hasuMap.index(forKey: fn) != nil)) : xaUqScanExprsP(body)) != nil ||
-                (upset != nil && xaUqMentionsLoop(body, upset.0, upset.1) != nil))
+                (upset != nil && (xaUqMentionsLoop(body, upset.0, upset.1)) != nil))
             if need == nil {
                 return xaUqCheckFunsFast(names.1, funs, utbl, globs, stypes, sawHasu, hasuMap, upset)
             } else {
                 let bp = xaUqBindParams(params, xaBorEnvPu(pu, fn, nil), nil, 1)
                 let env0 = [bp.0, 0, 0, 0]
                 let res = xaUqEvalSeq(body, env0, (nil, nil), bp.1, nil, [funs, utbl, globs, fn, stypes])
-                let _bret = (xaBorValP(nth(0, res)) != nil ? xaBorErr(nth(0, res), "be returned") : true)
+                let _bret = ((xaBorValP(nth(0, res))) != nil ? xaBorErr(nth(0, res), "be returned") : true)
                 let _rchk = ({
                     if ru == nil {
                         return true
@@ -2513,7 +2515,7 @@ func xaUqBuildTblLoop(_ ks: Any?, _ globs: Any?, _ funs: Any?, _ utbl: Any?) -> 
         return utbl
     } else {
         let k = ks.0
-        if (Int64(k.count) >= 6 && stringEqAt(k, 0, " ?xu ") != nil) {
+        if (Int64(k.count) >= 6 && (stringEqAt(k, 0, " ?xu ")) != nil) {
             let nm = sub(k, 5, Int64(k.count))
             let vhit = xaSbGet(k, globs)
             let umask = (vhit == nil ? 0 : vhit.1)
@@ -2524,7 +2526,7 @@ func xaUqBuildTblLoop(_ ks: Any?, _ globs: Any?, _ funs: Any?, _ utbl: Any?) -> 
                     if ar > 0 {
                         let pu = xaUqMaskToPu(umask, 0, ar, nil)
                         let ut1 = xaSbPut(" ?has_uniq", true, xaSbPut(nm, (pu, nil), utbl))
-                        let ut2 = (xaSbHasP(" ?saw_fnmeta", ut1) != nil ? xaSbPut(" ?uq_pfns", (nm, xaSbGetVal(" ?uq_pfns", ut1)), ut1) : ut1)
+                        let ut2 = ((xaSbHasP(" ?saw_fnmeta", ut1)) != nil ? xaSbPut(" ?uq_pfns", (nm, xaSbGetVal(" ?uq_pfns", ut1)), ut1) : ut1)
                         return xaUqBuildTblLoop(ks.1, globs, funs, ut2)
                     } else {
                         return xaUqBuildTblLoop(ks.1, globs, funs, utbl)
@@ -2543,7 +2545,7 @@ func xaUqBuildTblLoop(_ ks: Any?, _ globs: Any?, _ funs: Any?, _ utbl: Any?) -> 
 
 /// Augments the module's uniqueness table with external `.xao2` uniqueness metadata from `globs`.
 func xaUqBuildTbl(_ funs: Any?, _ utbl: Any?, _ globs: Any?) -> Any? {
-    if (globs == nil || xaSbHasP(" ?no_xu", utbl) != nil) {
+    if (globs == nil || (xaSbHasP(" ?no_xu", utbl)) != nil) {
         return utbl
     } else {
         let ks = mapKeys(globs)
@@ -2566,7 +2568,7 @@ func xaUqUtblAnyNonnilP(_ ks: Any?, _ utbl: Any?) -> Any? {
 func xaUqUtblNonemptyP(_ utbl: Any?) -> Any? {
     if utbl == nil {
         return nil
-    } else if (xaSbHasP(" ?saw_fnmeta", utbl) != nil || xaSbHasP(" ?saw_uq_scan", utbl) != nil) {
+    } else if ((xaSbHasP(" ?saw_fnmeta", utbl)) != nil || (xaSbHasP(" ?saw_uq_scan", utbl)) != nil) {
         return xaSbHasP(" ?has_uniq", utbl)
     } else {
         return xaUqUtblAnyNonnilP(mapKeys(utbl), utbl)
@@ -2580,7 +2582,7 @@ func xaUqPsHasUniqP(_ ps: Any?) -> Any? {
         return nil
     } else {
         let p = ps.0
-        if (pairp(p) && pairp(p.1) && xaTypeIsUniqueP(nth(1, p)) != nil) {
+        if (pairp(p) && pairp(p.1) && (xaTypeIsUniqueP(nth(1, p))) != nil) {
             return true
         } else {
             return xaUqPsHasUniqP(ps.1)
@@ -2637,7 +2639,7 @@ func xaUqScanFunsUsesP(_ names: Any?, _ funs: Any?) -> Any? {
         return nil
     } else {
         let frec = xaSbGetVal(names.0, funs)
-        if (frec != nil && (nth(3, frec)) != nil && xaUqScanExprsP(nth(3, frec)) != nil) {
+        if (frec != nil && (nth(3, frec)) != nil && (xaUqScanExprsP(nth(3, frec))) != nil) {
             return true
         } else {
             return xaUqScanFunsUsesP(names.1, funs)
@@ -2655,7 +2657,7 @@ func xaCheckUniqueMod(_ mod: Any?) -> Any? {
     let utbl = xaUqBuildTbl(funs, xaCmodUtbl(mod), globs)
     let tops = xaCmodXcmtops(mod)
     if (xaUqUtblNonemptyP(utbl) == nil &&
-        (xaSbHasP(" ?saw_uq_scan", utbl) != nil ? (xaSbHasP(" ?has_uniq_use", utbl)) == nil : ((xaUqScanFunsUsesP(names, funs)) == nil && xaUqScanExprsP(tops) == nil))) {
+        ((xaSbHasP(" ?saw_uq_scan", utbl)) != nil ? (xaSbHasP(" ?has_uniq_use", utbl)) == nil : ((xaUqScanFunsUsesP(names, funs)) == nil && xaUqScanExprsP(tops) == nil))) {
         return mod
     } else {
         let tt = xaCmodTyptbl(mod)
@@ -2736,7 +2738,7 @@ func xaRstlLamRidx(_ e: Any?) -> Any? {
         symbolp(e.0) &&
         stringDowncase(String(e.0)) == "lambda" &&
         pairp(e.1) &&
-        xaProperListP(nth(1, e)) != nil) {
+        (xaProperListP(nth(1, e))) != nil) {
         return xaRestMarkerIdx(nth(1, e), 0)
     } else {
         return -1
@@ -2807,7 +2809,7 @@ func xaRstlTailProperP(_ e: Any?, _ rmap: Any?) -> Any? {
         if hn == "__xa_b_list" {
             return true
         } else if hn == "quote" {
-            return (pairp(e.1) && xaProperListP(nth(1, e)) != nil)
+            return (pairp(e.1) && (xaProperListP(nth(1, e))) != nil)
         } else if hn == "list" {
             return (xaRstlGet("list", rmap)) == nil
         } else {
@@ -2877,7 +2879,7 @@ func xaRstlApplyErr(_ shape: Any?, _ k: Any?, _ nlead: Any?) -> Any? {
             "__xa_b_cat",
             [
                 "__xa_b_cat",
-                "Arity mismatch: " + (shape.0 == "d" ? String(shape.1) : "function") + " expects at least " + String(k) + (k == 1 ? " argument, got " : " arguments, got "),
+                "Arity mismatch: " + ((shape.0 == "d" ? String(shape.1) : "function")) + " expects at least " + String(k) + ((k == 1 ? " argument, got " : " arguments, got ")),
                 ["__xa_b_number-to-string", ["__xa_b_fx+", nlead, ["__xa_b_len", "__xa_rest_apply_tail"]]]
             ],
             "\n"
@@ -2988,7 +2990,7 @@ func xaRstlLambda(_ e: Any?, _ rmap: Any?, _ kstk: Any?) -> Any? {
     let sig = xaSplitDefunSig(e.1.1)
     let pre0 = [e.0, xaRstlStripParams(ps)]
     let pre1 = (sig.0 != nil ? xaAppendFast(pre0, ["->", nth(1, sig)]) : pre0)
-    let pre = (nth(2, sig) != nil ? xaAppendFast(pre1, [nth(3, sig)]) : pre1)
+    let pre = ((nth(2, sig)) != nil ? xaAppendFast(pre1, [nth(3, sig)]) : pre1)
     return xaRstlList(nth(4, sig), xaRstlMaskBinders(ps, rmap), ([1, pre], kstk))
 }
 
@@ -3442,7 +3444,7 @@ func xaRstlAnyLamRestP(_ names: Any?, _ funs: Any?, _ tops: Any?) -> Any? {
         return nil
     } else {
         let frec = xaSbGetVal(names.0, funs)
-        if (frec != nil && xaRstlHasRestLoop(nth(3, frec)) != nil) {
+        if (frec != nil && (xaRstlHasRestLoop(nth(3, frec))) != nil) {
             return true
         } else {
             return xaRstlAnyLamRestP(names.1, funs, tops)
@@ -3472,7 +3474,7 @@ func xaRstlFnLoop(_ names: Any?, _ funs: Any?, _ rmap: Any?) -> Any? {
 /// Masks one builtin name the module redefines as a function or global (a variadic user definition keeps its
 /// own rest-map entry).
 func xaRstlMaskUserName(_ nm: Any?, _ funs: Any?, _ globs: Any?, _ rmap: Any?) -> Any? {
-    if ((xaSbHasP(nm, funs) != nil || xaSbHasP(nm, globs) != nil) && (xaRstlGet(nm, rmap)) == nil) {
+    if (((xaSbHasP(nm, funs)) != nil || (xaSbHasP(nm, globs)) != nil) && (xaRstlGet(nm, rmap)) == nil) {
         return xaRstlMask(nm, rmap)
     } else {
         return rmap
@@ -3503,14 +3505,14 @@ func xaRstlLowerCmod(_ cmod: Any?) -> Any? {
     let tt = xaCmodTyptbl(cmod)
     let ft = (tt == nil ? nil : tt.0)
     let st0 = (tt == nil ? nil : tt.1.0)
-    if (xaSbHasP(" ?rest_lowered", st0) != nil || xaSbHasP(" ?rest_none", st0) != nil) {
+    if ((xaSbHasP(" ?rest_lowered", st0)) != nil || (xaSbHasP(" ?rest_none", st0)) != nil) {
         return cmod
     } else {
         let names = xaCmodXcmfunord(cmod)
         let funs = xaCmodXcmfuns(cmod)
         let tops = xaCmodXcmtops(cmod)
         let rmap = (xaRestAnyP(st0) != nil ? xaRstlCollect(names, st0, xaRstlCollect(xaSbGetVal(" ?rest_ext", st0), st0, nil)) : nil)
-        if (rmap != nil || xaRstlAnyLamRestP(names, funs, tops) != nil) {
+        if (rmap != nil || (xaRstlAnyLamRestP(names, funs, tops)) != nil) {
             let rmap1 = xaRstlMaskUserBuiltins(funs, xaCmodXcmglobs(cmod), rmap)
             return xaCmodUpd(
                 xaCmodSetTyptbl(cmod, [ft, xaSbPut(" ?rest_lowered", true, st0)]),
@@ -3641,7 +3643,7 @@ func xaTypNumFold(_ args: Any?, _ env: Any?, _ state: Any?, _ acc: Any?) -> Any?
 func xaTypBiArgk(_ hn: Any?, _ argc: Any?, _ args: Any?, _ idx: Any?, _ env: Any?, _ state: Any?) -> Any? {
     let _x = ({
         if (idx == 0 &&
-            xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "=") != nil &&
+            (xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "=")) != nil &&
             xaTypNumFold(args, env, state, nil) == "bad") {
             return xaNumExactErr(state.0, hn)
         } else {

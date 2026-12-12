@@ -238,8 +238,9 @@ def xaf_t15_xform_where_hdr(hdr_nd, bound):
     if (not (al_eq(al_at(hdr_nd, 0), sym("list")) and pairp(al_at(hdr_nd, 1)))):
         return (None, hdr_nd)
     else:
-        _pre, w_it, ctrs = xaf_t15_split_where(al_at(hdr_nd, 1), None)
-        if ((not (w_it is None)) and
+        pre, w_it, ctrs = xaf_t15_split_where(al_at(hdr_nd, 1), None)
+        if (pairp(pre) and
+            (not (w_it is None)) and
             pairp(ctrs) and
             (al_truthy(xaf_node_over_col_p(hdr_nd, bound.get("__xaf_src__"), 80)) or
                 al_truthy(xaf_t18b_trait_hdr_change_p(ctrs, bound)))):
@@ -312,12 +313,8 @@ def xaf_t15_emit_where_hdr(src, nd, col):
         return ("(" + al_sub(inl, 1, al_len(inl)) + ")")
     else:
         pre, w_it, ctrs = xaf_t15_split_where(items, None)
-        pre_inl = xaf_emit_inline_args(src, pre, al_wrap((col + 1)), None)
-        pre_s = (
-            al_sub(pre_inl, 1, al_len(pre_inl))
-            if (not (pre_inl is None))
-            else xaf_emit_lines_loop(src, pre, al_wrap((col + 2)), None)
-        )
+        pre_inl = (None if (pre is None) else xaf_emit_inline_args(src, pre, al_wrap((col + 1)), None))
+        pre_s = ("" if (pre is None) else (al_sub(pre_inl, 1, al_len(pre_inl)) if ((not (pre_inl is None)) and (al_len(pre_inl) > 0)) else xaf_emit_lines_loop(src, pre, al_wrap((col + 2)), None)))
         w_s = xaf_emit_item_body(src, w_it, al_wrap((col + 2)))
         c0 = head(ctrs)
         on_same_col = (col + 3 + al_len(pre_s) + al_len(w_s))
@@ -374,6 +371,11 @@ def xaf_st_t15_traits():
             "t15-where-long-wraps-under-first",
             ("(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n" + "  (convert (convert x)))\n"),
             ("(def (transform-seq-values a b c :where (Convert a b)\n" + "                                        (Convert b c)\n" + "                                        (Show a)\n" + "                                        (Show c))\n" + "  ((x a)) -> c\n" + "  (convert (convert x)))\n"),
+            all
+        ),
+        xaf_st_unchanged(
+            "t15-where-empty-prefix-malformed-no-corrupt",
+            "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
             all
         ),
         xaf_st_unchanged(

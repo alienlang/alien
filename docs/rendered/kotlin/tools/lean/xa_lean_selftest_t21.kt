@@ -79,7 +79,7 @@ private fun xalStT21ChkBad(cases: Any?, n: Long): Any? {
             r[0] != null -> {
                 return Pair(null, "accepted fail-closed case " + c[0])
             }
-            !(xalStrContainsP(r[1], c[2]) != null) -> {
+            !((xalStrContainsP(r[1], c[2])) != null) -> {
                 return Pair(null, c[0] + ": wrong diagnostic (" + r[1] + ") expected (" + c[2] + ")")
             }
             else -> {
@@ -400,8 +400,8 @@ fun xalStPrepT21(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
 // A clean run: exit 0, no sorry / sorryAx, no warnings, standard axioms only.
 private fun xalStT21CleanP(e: Any?): Boolean {
     return (nth(0L, e) == 0L &&
-        xalStNoSorryAxP(nth(1L, e), nth(2L, e)) != null &&
-        xalStNoWarnP(nth(1L, e), nth(2L, e)) != null &&
+        (xalStNoSorryAxP(nth(1L, e), nth(2L, e))) != null &&
+        (xalStNoWarnP(nth(1L, e), nth(2L, e))) != null &&
         xalStT21StdAxiomsP(nth(1L, e) + "\n" + nth(2L, e), 0L))
 }
 

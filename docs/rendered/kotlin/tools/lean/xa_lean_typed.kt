@@ -7,10 +7,10 @@ fun xalVtAddCmpBounds(hd: Any?, a: Any?, b: Any?, isFx: Any?, vt: Any?): Any? {
     val bl = xalVecLenExprSym(b, vt)
     val ba = xalExprIbound(a, vt)
     val bb = xalExprIbound(b, vt)
-    val blo = if (xalSafeBoundForCmp(bb.first, isFx) != null) bb.first else null
-    val bhi = if (xalSafeBoundForCmp(bb.second, isFx) != null) bb.second else null
-    val alo = if (xalSafeBoundForCmp(ba.first, isFx) != null) ba.first else null
-    val ahi = if (xalSafeBoundForCmp(ba.second, isFx) != null) ba.second else null
+    val blo = if ((xalSafeBoundForCmp(bb.first, isFx)) != null) bb.first else null
+    val bhi = if ((xalSafeBoundForCmp(bb.second, isFx)) != null) bb.second else null
+    val alo = if ((xalSafeBoundForCmp(ba.first, isFx)) != null) ba.first else null
+    val ahi = if ((xalSafeBoundForCmp(ba.second, isFx)) != null) ba.second else null
     when {
         (hd == ">=" || hd == "fx>=") -> {
             val vt1 = if (symbolp(a) && blo != null) xalVtRefineIbound(vt, a, blo, null) else vt
@@ -77,7 +77,7 @@ fun xalFix61ExprListP(args: Any?, vt: Any?): Any? {
         args == null -> {
             return true
         }
-        xalFix61ExprP(args.first, vt) != null -> {
+        (xalFix61ExprP(args.first, vt)) != null -> {
             return xalFix61ExprListP(args.second, vt)
         }
         else -> {
@@ -103,7 +103,7 @@ fun xalFix61ExprP(expr: Any?, vt: Any?): Any? {
                     return xalFix61ExprListP(args, vt)
                 }
                 (hd == "if" && xalProperListLen(args) == 3L) -> {
-                    return (xalFix61ExprP(nth(1L, args), vt) != null && xalFix61ExprP(nth(2L, args), vt) != null)
+                    return ((xalFix61ExprP(nth(1L, args), vt)) != null && (xalFix61ExprP(nth(2L, args), vt)) != null)
                 }
                 xalVtIsFix61CallP(vt, hd) -> {
                     return true
@@ -175,10 +175,10 @@ fun xalVtAddNzFromPred(pred: Any?, vt: Any?): Any? {
                             val b = nth(1L, iargs)
                             val isFx = ihd == "fx="
                             when {
-                                (symbolp(a) && xalZeroLitP(b, isFx) != null) -> {
+                                (symbolp(a) && (xalZeroLitP(b, isFx)) != null) -> {
                                     return xalVtMarkNz(vt, a, isFx)
                                 }
-                                (symbolp(b) && xalZeroLitP(a, isFx) != null) -> {
+                                (symbolp(b) && (xalZeroLitP(a, isFx)) != null) -> {
                                     return xalVtMarkNz(vt, b, isFx)
                                 }
                                 else -> {
@@ -224,10 +224,10 @@ fun xalVtAddNzFromPred(pred: Any?, vt: Any?): Any? {
                     when {
                         (hd == ">" || hd == "fx>") -> {
                             when {
-                                (symbolp(a) && xalSafeConstForCmp(b, isFx) != null && b >= 0L) -> {
+                                (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != null && b >= 0L) -> {
                                     xalVtMarkNz(vt, a, isFx)
                                 }
-                                (symbolp(b) && xalSafeConstForCmp(a, isFx) != null && a <= 0L) -> {
+                                (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != null && a <= 0L) -> {
                                     xalVtMarkNz(vt, b, isFx)
                                 }
                                 else -> {
@@ -237,10 +237,10 @@ fun xalVtAddNzFromPred(pred: Any?, vt: Any?): Any? {
                         }
                         (hd == "<" || hd == "fx<") -> {
                             when {
-                                (symbolp(a) && xalSafeConstForCmp(b, isFx) != null && b <= 0L) -> {
+                                (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != null && b <= 0L) -> {
                                     xalVtMarkNz(vt, a, isFx)
                                 }
-                                (symbolp(b) && xalSafeConstForCmp(a, isFx) != null && a >= 0L) -> {
+                                (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != null && a >= 0L) -> {
                                     xalVtMarkNz(vt, b, isFx)
                                 }
                                 else -> {
@@ -250,10 +250,10 @@ fun xalVtAddNzFromPred(pred: Any?, vt: Any?): Any? {
                         }
                         (hd == ">=" || hd == "fx>=") -> {
                             when {
-                                (symbolp(a) && xalSafeConstForCmp(b, isFx) != null && b >= 1L) -> {
+                                (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != null && b >= 1L) -> {
                                     xalVtMarkNz(vt, a, isFx)
                                 }
-                                (symbolp(b) && xalSafeConstForCmp(a, isFx) != null && a <= -1L) -> {
+                                (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != null && a <= -1L) -> {
                                     xalVtMarkNz(vt, b, isFx)
                                 }
                                 else -> {
@@ -263,10 +263,10 @@ fun xalVtAddNzFromPred(pred: Any?, vt: Any?): Any? {
                         }
                         (hd == "<=" || hd == "fx<=") -> {
                             when {
-                                (symbolp(a) && xalSafeConstForCmp(b, isFx) != null && b <= -1L) -> {
+                                (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != null && b <= -1L) -> {
                                     xalVtMarkNz(vt, a, isFx)
                                 }
-                                (symbolp(b) && xalSafeConstForCmp(a, isFx) != null && a >= 1L) -> {
+                                (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != null && a >= 1L) -> {
                                     xalVtMarkNz(vt, b, isFx)
                                 }
                                 else -> {
@@ -276,10 +276,10 @@ fun xalVtAddNzFromPred(pred: Any?, vt: Any?): Any? {
                         }
                         (hd == "=" || hd == "fx=") -> {
                             when {
-                                (symbolp(a) && xalNonzeroLitP(b, isFx) != null) -> {
+                                (symbolp(a) && (xalNonzeroLitP(b, isFx)) != null) -> {
                                     xalVtMarkNz(vt, a, isFx)
                                 }
-                                (symbolp(b) && xalNonzeroLitP(a, isFx) != null) -> {
+                                (symbolp(b) && (xalNonzeroLitP(a, isFx)) != null) -> {
                                     xalVtMarkNz(vt, b, isFx)
                                 }
                                 else -> {
@@ -330,7 +330,7 @@ fun xalVecLenArgSafeP(nexpr: Any?, maxcap: Any?, vt: Any?): Any? {
 
 // Proves a packed lane is either a fixnum or an integer within the full signed 64-bit range.
 fun xalI64ValSafeP(vexpr: Any?, vt: Any?): Any? {
-    return (xalFix61ExprP(vexpr, vt) != null ||
+    return ((xalFix61ExprP(vexpr, vt)) != null ||
         run {
             val b = xalExprIbound(vexpr, vt)
             (b.first != null && b.first >= xalI64MinVal() && b.second != null && b.second <= xalI64MaxVal())
@@ -355,7 +355,7 @@ fun xalF32ArgsSafeP(args: Any?, vt: Any?): Any? {
         args == null -> {
             return true
         }
-        xalF32ValSafeP(args.first, vt) != null -> {
+        (xalF32ValSafeP(args.first, vt)) != null -> {
             return xalF32ArgsSafeP(args.second, vt)
         }
         else -> {
@@ -373,8 +373,8 @@ fun xalF32ValSafeP(vexpr: Any?, vt: Any?): Any? {
         symbolp(vexpr) -> {
             val k = vt[vexpr]
             return (k == "float" ||
-                (k == "int" && !(xalVtIsExactIntP(vt, vexpr) != null)) ||
-                xalVtIsFixP(vt, vexpr) != null ||
+                (k == "int" && !((xalVtIsExactIntP(vt, vexpr)) != null)) ||
+                (xalVtIsFixP(vt, vexpr)) != null ||
                 ((xalVtGetIbound(vt, vexpr)).first) != null ||
                 ((xalVtGetIbound(vt, vexpr)).second) != null)
         }
@@ -387,13 +387,13 @@ fun xalF32ValSafeP(vexpr: Any?, vt: Any?): Any? {
                     return xalF32ArgsSafeP(args, vt)
                 }
                 hd == "-" -> {
-                    return (alen >= 1L && xalF32ArgsSafeP(args, vt) != null)
+                    return (alen >= 1L && (xalF32ArgsSafeP(args, vt)) != null)
                 }
                 (hd == "/" || hd == "mod") -> {
                     return (alen == 2L &&
-                        xalF32ValSafeP(nth(0L, args), vt) != null &&
-                        xalF32ValSafeP(nth(1L, args), vt) != null &&
-                        xalDivDivisorSafeP(nth(1L, args), vt, null) != null)
+                        (xalF32ValSafeP(nth(0L, args), vt)) != null &&
+                        (xalF32ValSafeP(nth(1L, args), vt)) != null &&
+                        (xalDivDivisorSafeP(nth(1L, args), vt, null)) != null)
                 }
                 (hd == "f32-vec-ref" ||
                     hd == "i32-vec-ref" ||
@@ -437,7 +437,7 @@ fun xalVecElemsSafeP(kind: Any?, xs: Any?, vt: Any?, quoted: Any?): Any? {
         val x = xs.first
         val litOk = (quoted == null || numberp(x) || (kind == "f32" && f64p(x)))
         val ok = (litOk != null &&
-            run {
+            (run {
                 when {
                     kind == "i64" -> {
                         xalI64ValSafeP(x, vt)
@@ -452,7 +452,7 @@ fun xalVecElemsSafeP(kind: Any?, xs: Any?, vt: Any?, quoted: Any?): Any? {
                         xalF32ValSafeP(x, vt)
                     }
                 }
-            } != null)
+            }) != null)
         if (ok != null) {
             return xalVecElemsSafeP(kind, xs.second, vt, quoted)
         } else {
@@ -467,7 +467,9 @@ fun xalVecFromListSafeP(kind: Any?, lexpr: Any?, maxcap: Any?, vt: Any?): Any? {
         elems(xalLiteralListElems(lexpr))(),
         run {
             val k = xalProperListLen(elems)
-            (k >= 0L && k <= maxcap && xalVecElemsSafeP(kind, elems, vt, xalnTagP(lexpr, "quote")) != null)
+            (k >= 0L &&
+                k <= maxcap &&
+                (xalVecElemsSafeP(kind, elems, vt, xalnTagP(lexpr, "quote"))) != null)
         }
     )
 }
@@ -485,7 +487,7 @@ fun xalT12LtVlenPeerP(pairs: Any?, vt: Any?, isym: Any?, vexpr: Any?): Any? {
         pairs == null -> {
             return null
         }
-        (pairs.first.first == isym && xalVecSameLenP(pairs.first.second, vexpr, vt) != null) -> {
+        (pairs.first.first == isym && (xalVecSameLenP(pairs.first.second, vexpr, vt)) != null) -> {
             return true
         }
         else -> {
@@ -508,9 +510,9 @@ fun xalVecIdxSafeP(vexpr: Any?, iexpr: Any?, vt: Any?): Any? {
             val lsym = xalVecExprLenSym(vexpr, vt)
             return (ib.first != null &&
                 ib.first >= 0L &&
-                ((vsym != null && xalVtIsLtVlenP(vt, iexpr, vsym) != null) ||
-                    (lsym != null && xalVtIsLtVlenP(vt, iexpr, lsym) != null) ||
-                    (vsym != null && xalVtLtVlenViaEqP(vt, iexpr, vsym) != null)))
+                ((vsym != null && (xalVtIsLtVlenP(vt, iexpr, vsym)) != null) ||
+                    (lsym != null && (xalVtIsLtVlenP(vt, iexpr, lsym)) != null) ||
+                    (vsym != null && (xalVtLtVlenViaEqP(vt, iexpr, vsym)) != null)))
         }
         else -> {
             return null
@@ -537,8 +539,8 @@ fun xalVecStartSafeP(vexpr: Any?, sexpr: Any?, vt: Any?): Any? {
             val lsym = xalVecExprLenSym(vexpr, vt)
             return (sb.first != null &&
                 sb.first >= 0L &&
-                ((vsym != null && xalVtIsLeVlenP(vt, sexpr, vsym) != null) ||
-                    (lsym != null && xalVtIsLeVlenP(vt, sexpr, lsym) != null)))
+                ((vsym != null && (xalVtIsLeVlenP(vt, sexpr, vsym)) != null) ||
+                    (lsym != null && (xalVtIsLeVlenP(vt, sexpr, lsym)) != null)))
         }
         else -> {
             return null
@@ -577,8 +579,8 @@ fun xalVecSafeP(op: Any?, args: Any?, vt: Any?): Any? {
     val alen = xalProperListLen(args)
     when {
         (op == "i64-vec-make" && alen == 2L) -> {
-            return (xalVecLenArgSafeP(nth(0L, args), xalI64vecMaxLen(), vt) != null &&
-                xalI64ValSafeP(nth(1L, args), vt) != null)
+            return ((xalVecLenArgSafeP(nth(0L, args), xalI64vecMaxLen(), vt)) != null &&
+                (xalI64ValSafeP(nth(1L, args), vt)) != null)
         }
         (op == "i64-vec-from-list" && alen == 1L) -> {
             return xalVecFromListSafeP("i64", nth(0L, args), xalI64vecMaxLen(), vt)
@@ -587,12 +589,12 @@ fun xalVecSafeP(op: Any?, args: Any?, vt: Any?): Any? {
             return xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)
         }
         (op == "i64-vec-set" && alen == 3L) -> {
-            return (xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt) != null &&
-                xalI64ValSafeP(nth(2L, args), vt) != null)
+            return ((xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)) != null &&
+                (xalI64ValSafeP(nth(2L, args), vt)) != null)
         }
         (op == "i32-vec-make" && alen == 2L) -> {
-            return (xalVecLenArgSafeP(nth(0L, args), xalI32vecMaxLen(), vt) != null &&
-                xalI32ValSafeP(nth(1L, args), vt) != null)
+            return ((xalVecLenArgSafeP(nth(0L, args), xalI32vecMaxLen(), vt)) != null &&
+                (xalI32ValSafeP(nth(1L, args), vt)) != null)
         }
         (op == "i32-vec-from-list" && alen == 1L) -> {
             return xalVecFromListSafeP("i32", nth(0L, args), xalI32vecMaxLen(), vt)
@@ -601,15 +603,15 @@ fun xalVecSafeP(op: Any?, args: Any?, vt: Any?): Any? {
             return xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)
         }
         (op == "i32-vec-set" && alen == 3L) -> {
-            return (xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt) != null &&
-                xalI32ValSafeP(nth(2L, args), vt) != null)
+            return ((xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)) != null &&
+                (xalI32ValSafeP(nth(2L, args), vt)) != null)
         }
         ((op == "i32-vec-add" || op == "i32-vec-dot") && alen == 2L) -> {
             return xalVecSameLenP(nth(0L, args), nth(1L, args), vt)
         }
         (op == "u8-vec-make" && alen == 2L) -> {
-            return (xalVecLenArgSafeP(nth(0L, args), xalU8vecMaxLen(), vt) != null &&
-                xalU8ValSafeP(nth(1L, args), vt) != null)
+            return ((xalVecLenArgSafeP(nth(0L, args), xalU8vecMaxLen(), vt)) != null &&
+                (xalU8ValSafeP(nth(1L, args), vt)) != null)
         }
         (op == "u8-vec-from-list" && alen == 1L) -> {
             return xalVecFromListSafeP("u8", nth(0L, args), xalU8vecMaxLen(), vt)
@@ -618,16 +620,16 @@ fun xalVecSafeP(op: Any?, args: Any?, vt: Any?): Any? {
             return xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)
         }
         (op == "u8-vec-set" && alen == 3L) -> {
-            return (xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt) != null &&
-                xalU8ValSafeP(nth(2L, args), vt) != null)
+            return ((xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)) != null &&
+                (xalU8ValSafeP(nth(2L, args), vt)) != null)
         }
         (op == "u8-vec-find" && alen == 3L) -> {
-            return (xalU8ValSafeP(nth(1L, args), vt) != null &&
-                xalVecStartSafeP(nth(0L, args), nth(2L, args), vt) != null)
+            return ((xalU8ValSafeP(nth(1L, args), vt)) != null &&
+                (xalVecStartSafeP(nth(0L, args), nth(2L, args), vt)) != null)
         }
         (op == "f32-vec-make" && alen == 2L) -> {
-            return (xalVecLenArgSafeP(nth(0L, args), xalF32vecMaxLen(), vt) != null &&
-                xalF32ValSafeP(nth(1L, args), vt) != null)
+            return ((xalVecLenArgSafeP(nth(0L, args), xalF32vecMaxLen(), vt)) != null &&
+                (xalF32ValSafeP(nth(1L, args), vt)) != null)
         }
         (op == "f32-vec-from-list" && alen == 1L) -> {
             return xalVecFromListSafeP("f32", nth(0L, args), xalF32vecMaxLen(), vt)
@@ -636,8 +638,8 @@ fun xalVecSafeP(op: Any?, args: Any?, vt: Any?): Any? {
             return xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)
         }
         (op == "f32-vec-set" && alen == 3L) -> {
-            return (xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt) != null &&
-                xalF32ValSafeP(nth(2L, args), vt) != null)
+            return ((xalVecIdxSafeP(nth(0L, args), nth(1L, args), vt)) != null &&
+                (xalF32ValSafeP(nth(2L, args), vt)) != null)
         }
         ((op == "f32-vec-add" || op == "f32-vec-dot") && alen == 2L) -> {
             return xalVecSameLenP(nth(0L, args), nth(1L, args), vt)
@@ -727,7 +729,7 @@ fun xalUnifyTypeTerm(ft: Any?, argK: Any?, tps: Any?, tpEnv: Any?, smap: Any?, d
                 rk == null -> {
                     return xalUnifyTypeTerm(cadr(ft), argK, tps, tpEnv, smap, dmap)
                 }
-                xalKindBoundaryOkP(argK, xalT14ValueKind(rk), true) != null -> {
+                (xalKindBoundaryOkP(argK, xalT14ValueKind(rk), true)) != null -> {
                     return Pair(true, tpEnv)
                 }
                 else -> {
@@ -754,15 +756,15 @@ fun xalUnifyTypeTerm(ft: Any?, argK: Any?, tps: Any?, tpEnv: Any?, smap: Any?, d
                     return xalUnifyTypeTerm(fargs.first, cadr(argK), tps, tpEnv, smap, dmap)
                 }
                 (pairp(argK) &&
-                    (xalnTagP(argK, "data") != null || xalnTagP(argK, "struct") != null) &&
-                    xalnTagP(ft, cadr(argK)) != null) -> {
+                    ((xalnTagP(argK, "data")) != null || (xalnTagP(argK, "struct")) != null) &&
+                    (xalnTagP(ft, cadr(argK))) != null) -> {
                     val nm = cadr(argK)
                     val allPs = run {
                         when {
-                            (xalnTagP(argK, "data") != null && dmap != null && dmap.containsKey(nm)) -> {
+                            ((xalnTagP(argK, "data")) != null && dmap != null && dmap.containsKey(nm)) -> {
                                 xalDarecAllParams(dmap[nm])
                             }
-                            (xalnTagP(argK, "struct") != null && smap != null && smap.containsKey(nm)) -> {
+                            ((xalnTagP(argK, "struct")) != null && smap != null && smap.containsKey(nm)) -> {
                                 xalSrecAllParams(smap[nm])
                             }
                             else -> {
@@ -821,7 +823,7 @@ fun xalTypedInferCtorArgs(args: Any?, ftypes: Any?, tps: Any?, tpEnv: Any?, vt: 
         else -> {
             val ft = ftypes.first
             val ref = if (xalT14RefTypeP(ft) != null) xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv)) else null
-            val ek = if (symbolp(ft) && member(ft, tps) != null && tpEnv.containsKey(ft)) tpEnv[ft] else null
+            val ek = if (symbolp(ft) && (member(ft, tps)) != null && tpEnv.containsKey(ft)) tpEnv[ft] else null
             val ar = xalTypedExpr(args.first, vt, tsigs, tenv, null, ek)
             if (ar == null) {
                 return Pair(null, null)
@@ -857,7 +859,7 @@ fun xalContractInferCtorArgs(args: Any?, ftypes: Any?, tps: Any?, tpEnv: Any?, v
         else -> {
             val ft = ftypes.first
             val ref = if (xalT14RefTypeP(ft) != null) xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv)) else null
-            val ek = if (symbolp(ft) && member(ft, tps) != null && tpEnv.containsKey(ft)) tpEnv[ft] else null
+            val ek = if (symbolp(ft) && (member(ft, tps)) != null && tpEnv.containsKey(ft)) tpEnv[ft] else null
             val ar = xalContractTerm(args.first, vt, tsigs, tenv, ek)
             if (ar == null) {
                 return Pair(null, null)
@@ -897,7 +899,7 @@ fun xalTaintKind(k: Any?): Any? {
 
 // True for an unvalidated (utd . K) kind.
 fun xalUtdP(k: Any?): Any? {
-    return (pairp(k) && xalnTagP(k, "utd") != null)
+    return (pairp(k) && (xalnTagP(k, "utd")) != null)
 }
 
 // Strip a top-level unvalidated wrapper.
@@ -936,8 +938,8 @@ fun xalKindBoundaryOkP(actual: Any?, expected: Any?, allowTbool: Any?): Any? {
     return (actual == expected ||
         (xalUtdP(actual) != null && actual.second == expected && !(expected == "bool")) ||
         (allowTbool != null && actual == "tbool" && expected == "bool") ||
-        xalT12SymsetFlowOkP(xalStripUtd(actual), expected) != null ||
-        xalT18KindFlowOkP(xalStripUtd(actual), expected) != null)
+        (xalT12SymsetFlowOkP(xalStripUtd(actual), expected)) != null ||
+        (xalT18KindFlowOkP(xalStripUtd(actual), expected)) != null)
 }
 
 // Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
@@ -956,7 +958,7 @@ fun xalKindJoin(a: Any?, b: Any?): Any? {
         (xalT12SymsetKindP(a) != null && xalT12SymsetKindP(b) != null) -> {
             return xalT12SymsetJoin(a, b)
         }
-        xalT18KindFlowOkP(a, b) != null -> {
+        (xalT18KindFlowOkP(a, b)) != null -> {
             return a
         }
         else -> {
@@ -1030,7 +1032,7 @@ fun xalIntKindsLoop(ks: Any?): Any? {
 
 // Checks whether a typed expression result carries either a trusted `'bool` or truthiness-only `'tbool` kind.
 fun xalBoolishP(r: Any?): Any? {
-    return (r != null && (xalnTagP(r, "bool") != null || xalnTagP(r, "tbool") != null))
+    return (r != null && ((xalnTagP(r, "bool")) != null || (xalnTagP(r, "tbool")) != null))
 }
 
 // Lists operators and typed user functions guaranteed to return canonical runtime booleans (`t`/`nil`).
@@ -1053,7 +1055,7 @@ fun xalTaintResult(expr: Any?, tsigs: Any?, r: Any?): Any? {
         r.first == "bool" &&
         pairp(expr) &&
         symbolp(expr.first) &&
-        !(xalRealBoolHeadP(expr.first, tsigs) != null)) {
+        !((xalRealBoolHeadP(expr.first, tsigs)) != null)) {
         return Pair("tbool", r.second)
     } else {
         return r
@@ -1284,7 +1286,7 @@ fun xalTypedCallArgs(args: Any?, paramKinds: Any?, vt: Any?, tsigs: Any?, tenv: 
             val storage = paramKinds.first
             val base = xalT14ValueKind(storage)
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, base)
-            if (r == null || !(xalKindBoundaryOkP(r.first, base, true) != null)) {
+            if (r == null || !((xalKindBoundaryOkP(r.first, base, true)) != null)) {
                 return Pair(null, null)
             } else {
                 return xalTypedCallArgs(
@@ -1481,7 +1483,7 @@ private fun xalExprExactVecLen(expr: Any?, vt: Any?, tsigs: Any?): Any? {
                     val sig = tsigs[hd]
                     val rvl = sig[3]
                     val pvlens = sig[2]
-                    if (rvl != null && xalCallVlensOkP(args, pvlens, vt, tsigs) != null) {
+                    if (rvl != null && (xalCallVlensOkP(args, pvlens, vt, tsigs)) != null) {
                         return rvl
                     } else {
                         return null
@@ -1491,7 +1493,7 @@ private fun xalExprExactVecLen(expr: Any?, vt: Any?, tsigs: Any?): Any? {
                     val ent = (xalVtGetMapK(vt, 14L))[hd]
                     val rvl = ent.first
                     val pvlens = ent.second
-                    if (rvl != null && xalCallVlensOkP(args, pvlens, vt, tsigs) != null) {
+                    if (rvl != null && (xalCallVlensOkP(args, pvlens, vt, tsigs)) != null) {
                         return rvl
                     } else {
                         return null
@@ -1568,7 +1570,7 @@ fun xalTypedLetBindsIn(binds: Any?, vt: Any?, tsigs: Any?, tenv: Any?, seqP: Any
                 } else {
                     val vt1 = xalVtPutVar(vtCur, vsym, r.first)
                     val vt1x = if (hasTy != null && xalIntExactTypeP(vty) != null) xalVtMarkExactInt(vt1, vsym) else vt1
-                    val vt2a = if (xalnTagP(r, "int") != null && xalFix61ExprP(cadr(b), evVt) != null) xalVtMarkFix(vt1x, vsym) else vt1x
+                    val vt2a = if ((xalnTagP(r, "int")) != null && (xalFix61ExprP(cadr(b), evVt)) != null) xalVtMarkFix(vt1x, vsym) else vt1x
                     val vt2b = xalVtBindI64vecInfoIn(vt2a, vsym, cadr(b), evVt, boundSet)
                     val vt2 = if (rhsVl == null) vt2b else xalVtMarkVlenExact(vt2b, vsym, rhsVl)
                     return xalTypedLetBindsIn(
@@ -1711,7 +1713,7 @@ fun xalTypedCaseOneKey(k: Any?, svar: Any?, sk: Any?): Any? {
         (xalT12SymishP(sk) != null && xalT12SymOkP(k) != null) -> {
             return "(" + svar + " = (AVal.sym " + xalLeanStr(k.toString()) + "))"
         }
-        (sk == "int" && numberp(k) && xalSafeConstForCmp(k, null) != null) -> {
+        (sk == "int" && numberp(k) && (xalSafeConstForCmp(k, null)) != null) -> {
             return "(" + svar + " = " + (if (k < 0L) "(" + k.toString() + " : Int)" else "(" + k.toString() + " : Int)") + ")"
         }
         (sk == "str" && stringp(k)) -> {
@@ -1808,7 +1810,7 @@ fun xalTypedCaseClauses(clauses: Any?, svar: Any?, sref: Any?, sk: Any?, vt: Any
 
 // Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean.
 fun xalTypedCase(scrut: Any?, clauses: Any?, vt: Any?, tsigs: Any?, tenv: Any?, expectedK: Any?): Any? {
-    if (clauses == null || !(xalValidCaseClausesP(clauses, null) != null)) {
+    if (clauses == null || !((xalValidCaseClausesP(clauses, null)) != null)) {
         return null
     } else {
         val rs = xalTypedExpr(scrut, vt, tsigs, tenv, null, null)
@@ -1846,7 +1848,7 @@ fun xalPatListIrrefutableP(pats: Any?, tenv: Any?): Any? {
         pats == null -> {
             return true
         }
-        xalPatIrrefutableP(pats.first, tenv) != null -> {
+        (xalPatIrrefutableP(pats.first, tenv)) != null -> {
             return xalPatListIrrefutableP(pats.second, tenv)
         }
         else -> {
@@ -1915,7 +1917,7 @@ fun xalPatTopCtorCovered(pat: Any?, tenv: Any?): Any? {
             symbolp(pat.first) &&
             vmap != null &&
             vmap.containsKey(pat.first) &&
-            xalPatListIrrefutableP(pat.second, tenv) != null) -> {
+            (xalPatListIrrefutableP(pat.second, tenv)) != null) -> {
             return vmap[pat.first][1]
         }
         else -> {
@@ -1951,7 +1953,7 @@ fun xalClausesHaveFallbackP(clauses: Any?, tenv: Any?): Any? {
         if (sr[0] != null && sr[2] == null) {
             val p = sr[1]
             if (!(fromOr != null && xalPatOrLitTP(p) != null) &&
-                (xalPatIrrefutableP(p, tenv) != null || (p == true && pairp(clauses)))) {
+                ((xalPatIrrefutableP(p, tenv)) != null || (p == true && pairp(clauses)))) {
                 return true
             } else {
                 return xalClausesHaveFallbackP(clauses.second, tenv)
@@ -2014,7 +2016,7 @@ fun xalTypedMatchSubpats(pats: Any?, ftypes: Any?, tpEnv: Any?, vt: Any?, tenv: 
                 run {
                     val pstr = pinfo[0]
                     val vt1 = pinfo[1]
-                    val seg = if (xalStrContainsP(pstr, " ") != null) "(" + pstr + ")" else pstr
+                    val seg = if ((xalStrContainsP(pstr, " ")) != null) "(" + pstr + ")" else pstr
                     xalTypedMatchSubpats(pats.second, ftypes.second, tpEnv, vt1, tenv, Pair(seg, acc))
                 }
             )
@@ -2034,7 +2036,7 @@ fun xalLiteralPatP(pat: Any?): Any? {
         pat == true ||
         numberp(pat) ||
         stringp(pat) ||
-        (pairp(pat) && xalnTagP(pat, "quote") != null))
+        (pairp(pat) && (xalnTagP(pat, "quote")) != null))
 }
 
 // Pattern compiler behind xal-typed-match-pat: `expected-k` drives the structural checks, `bind-k` is the kind a
@@ -2042,7 +2044,7 @@ fun xalLiteralPatP(pat: Any?): Any? {
 fun xalTypedMatchPatCore(pat: Any?, expectedK: Any?, bindK: Any?, vt: Any?, tenv: Any?, topP: Any?, isLast: Any?): Any? {
     when {
         (topP != null &&
-            (pat == "_" || (pat == true && pairp(expectedK) && xalnTagP(expectedK, "data") != null))) -> {
+            (pat == "_" || (pat == true && pairp(expectedK) && (xalnTagP(expectedK, "data")) != null))) -> {
             return Pair(true, listOf("_", vt))
         }
         (xalUtdP(bindK) != null && xalLiteralPatP(pat) != null) -> {
@@ -2086,7 +2088,7 @@ fun xalTypedMatchPatCore(pat: Any?, expectedK: Any?, bindK: Any?, vt: Any?, tenv
                     vmap.containsKey(pat) &&
                     vmap[pat][2] == null &&
                     pairp(expectedK) &&
-                    xalnTagP(expectedK, "data") != null &&
+                    (xalnTagP(expectedK, "data")) != null &&
                     cadr(expectedK) == vmap[pat][0]) -> {
                     val vi = vmap[pat]
                     return Pair(true, listOf("." + xalLeanVariantIdent(vi[1]), vt))
@@ -2130,7 +2132,7 @@ fun xalTypedMatchPatCore(pat: Any?, expectedK: Any?, bindK: Any?, vt: Any?, tenv
                     val ftypes = vi[3]
                     val tps = vi[4]
                     if (!(pairp(expectedK) &&
-                        xalnTagP(expectedK, "data") != null &&
+                        (xalnTagP(expectedK, "data")) != null &&
                         cadr(expectedK) == tname &&
                         xalProperListLen(args) == xalProperListLen(fields))) {
                         return Pair(null, null)
@@ -2158,7 +2160,7 @@ fun xalTypedMatchPatCore(pat: Any?, expectedK: Any?, bindK: Any?, vt: Any?, tenv
                     val ftypes = srec[2]
                     val tps = srec[4]
                     if (!(pairp(expectedK) &&
-                        xalnTagP(expectedK, "struct") != null &&
+                        (xalnTagP(expectedK, "struct")) != null &&
                         cadr(expectedK) == hd &&
                         xalProperListLen(args) == xalProperListLen(fields))) {
                         return Pair(null, null)
@@ -2197,7 +2199,7 @@ fun xalPatBoolLit(pat: Any?): Any? {
         }
         (pairp(pat) &&
             xalProperListP(pat) != null &&
-            xalnTagP(pat, "quote") != null &&
+            (xalnTagP(pat, "quote")) != null &&
             xalProperListLen(pat) == 2L) -> {
             val q = cadr(pat)
             when {
@@ -2227,9 +2229,9 @@ fun xalMatchCovCompleteP(sk: Any?, seenCtors: Any?, covWild: Any?, tenv: Any?): 
         sk == "bool" -> {
             return (seenCtors.containsKey("bool_true") && seenCtors.containsKey("bool_false"))
         }
-        (pairp(sk) && xalnTagP(sk, "data") != null) -> {
+        (pairp(sk) && (xalnTagP(sk, "data")) != null) -> {
             val drec = xalTenvDmap(tenv)[cadr(sk)]
-            return (drec != null && xalAllVariantsCoveredP(drec[1], seenCtors) != null)
+            return (drec != null && (xalAllVariantsCoveredP(drec[1], seenCtors)) != null)
         }
         else -> {
             return null
@@ -2240,10 +2242,10 @@ fun xalMatchCovCompleteP(sk: Any?, seenCtors: Any?, covWild: Any?, tenv: Any?): 
 // True iff pattern `p` is catch-all-like (including inside `(or ...)` alternatives) for V-05 nested-payload checks.
 fun xalPatWildOrP(p: Any?, tenv: Any?): Any? {
     when {
-        xalPatCatchAllLikeP(p, tenv) != null -> {
+        (xalPatCatchAllLikeP(p, tenv)) != null -> {
             return true
         }
-        (pairp(p) && xalProperListP(p) != null && xalnTagP(p, "or") != null) -> {
+        (pairp(p) && xalProperListP(p) != null && (xalnTagP(p, "or")) != null) -> {
             return xalPatsAnyWildOrP(p.second, tenv)
         }
         else -> {
@@ -2258,7 +2260,7 @@ fun xalPatsAnyWildOrP(ps: Any?, tenv: Any?): Any? {
         !pairp(ps) -> {
             return null
         }
-        xalPatWildOrP(ps.first, tenv) != null -> {
+        (xalPatWildOrP(ps.first, tenv)) != null -> {
             return true
         }
         else -> {
@@ -2275,7 +2277,7 @@ fun xalPatCtorRefutP(p: Any?, tenv: Any?): Any? {
         (symbolp(p) && p != null && vmap != null && vmap.containsKey(p) && vmap[p][2] == null) -> {
             return true
         }
-        (pairp(p) && xalProperListP(p) != null && xalnTagP(p, "or") != null) -> {
+        (pairp(p) && xalProperListP(p) != null && (xalnTagP(p, "or")) != null) -> {
             return xalPatsAnyCtorRefutP(p.second, tenv)
         }
         (pairp(p) &&
@@ -2296,7 +2298,7 @@ fun xalPatsAnyCtorRefutP(ps: Any?, tenv: Any?): Any? {
         !pairp(ps) -> {
             return null
         }
-        xalPatCtorRefutP(ps.first, tenv) != null -> {
+        (xalPatCtorRefutP(ps.first, tenv)) != null -> {
             return true
         }
         else -> {
@@ -2322,10 +2324,10 @@ fun xalPrescanNestedPat(pat: Any?, tenv: Any?, marks: Any?): Any? {
 // Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
 fun xalPrescanCtorArg(k: Any?, a: Any?, tenv: Any?, marks: Any?): Any? {
     when {
-        (pairp(a) && xalProperListP(a) != null && xalnTagP(a, "or") != null) -> {
+        (pairp(a) && xalProperListP(a) != null && (xalnTagP(a, "or")) != null) -> {
             return xalPrescanArgOr(k, a.second, tenv, marks)
         }
-        (marks.containsKey(k) && xalPatWildOrP(a, tenv) != null) -> {
+        (marks.containsKey(k) && (xalPatWildOrP(a, tenv)) != null) -> {
             return Pair(null, true)
         }
         else -> {
@@ -2333,7 +2335,7 @@ fun xalPrescanCtorArg(k: Any?, a: Any?, tenv: Any?, marks: Any?): Any? {
             if (r.first == null) {
                 return r
             } else {
-                return Pair(true, if (xalPatCtorRefutP(a, tenv) != null) (r.second + (k to true)) else r.second)
+                return Pair(true, if ((xalPatCtorRefutP(a, tenv)) != null) (r.second + (k to true)) else r.second)
             }
         }
     }
@@ -2371,10 +2373,10 @@ fun xalPrescanCtorArgs(cname: Any?, args: Any?, idx: Any?, tenv: Any?, marks: An
 // Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
 fun xalPrescanTopPat(pat: Any?, tenv: Any?, marks: Any?): Any? {
     when {
-        (pairp(pat) && xalProperListP(pat) != null && xalnTagP(pat, "or") != null) -> {
+        (pairp(pat) && xalProperListP(pat) != null && (xalnTagP(pat, "or")) != null) -> {
             return xalPrescanTopOr(pat.second, tenv, marks)
         }
-        (marks.size > 0L && xalPatWildOrP(pat, tenv) != null) -> {
+        (marks.size > 0L && (xalPatWildOrP(pat, tenv)) != null) -> {
             return Pair(null, true)
         }
         else -> {
@@ -2462,9 +2464,9 @@ fun xalEtaFlatBinders(args: Any?, idx: Any?, vmap: Any?, acc: Any?): Any? {
 // constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
 fun xalTypedMatchCtorEta(pat: Any?, body: Any?, origScrut: Any?, bk: Any?, retK: Any?, tenv: Any?): Any? {
     if (!(pairp(bk) &&
-        xalnTagP(bk, "data") != null &&
+        (xalnTagP(bk, "data")) != null &&
         pairp(retK) &&
-        xalnTagP(retK, "data") != null &&
+        (xalnTagP(retK, "data")) != null &&
         cadr(bk) == cadr(retK) &&
         !(bk == retK) &&
         pairp(body) &&
@@ -2628,7 +2630,7 @@ fun xalAnyAllIrrefRowP(rows: Any?, tenv: Any?): Any? {
         rows == null -> {
             return null
         }
-        xalPatListIrrefutableP(rows.first, tenv) != null -> {
+        (xalPatListIrrefutableP(rows.first, tenv)) != null -> {
             return true
         }
         else -> {
@@ -2652,7 +2654,7 @@ fun xalSpecRowsCtor(vn: Any?, nf: Any?, rows: Any?, tenv: Any?, acc: Any?): Any?
             (pairp(p0) && p0.first == vn && xalProperListLen(p0.second) == nf) -> {
                 return xalSpecRowsCtor(vn, nf, rows.second, tenv, Pair(xalAppendFast(p0.second, rest), acc))
             }
-            xalPatIrrefutableP(p0, tenv) != null -> {
+            (xalPatIrrefutableP(p0, tenv)) != null -> {
                 return xalSpecRowsCtor(
                     vn,
                     nf,
@@ -2674,7 +2676,7 @@ fun xalFilterIrrefCol0(rows: Any?, tenv: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val row = rows.first
-        if (xalPatIrrefutableP(row.first, tenv) != null) {
+        if ((xalPatIrrefutableP(row.first, tenv)) != null) {
             return xalFilterIrrefCol0(rows.second, tenv, Pair(row.second, acc))
         } else {
             return xalFilterIrrefCol0(rows.second, tenv, acc)
@@ -2691,7 +2693,7 @@ fun xalAllVariantsRowsCovP(vlist: Any?, rows: Any?, tenv: Any?, depth: Any?): An
         val vn = v[0]
         val nf = xalProperListLen(v[1])
         val srows = xalSpecRowsCtor(vn, nf, rows, tenv, null)
-        if (xalSubpatRowsExhaustiveP(srows, tenv, depth + 1L) != null) {
+        if ((xalSubpatRowsExhaustiveP(srows, tenv, depth + 1L)) != null) {
             return xalAllVariantsRowsCovP(vlist.second, rows, tenv, depth)
         } else {
             return null
@@ -2708,7 +2710,7 @@ fun xalSubpatRowsExhaustiveP(rows: Any?, tenv: Any?, depth: Any?): Any? {
         rows.first == null -> {
             return true
         }
-        xalAnyAllIrrefRowP(rows, tenv) != null -> {
+        (xalAnyAllIrrefRowP(rows, tenv)) != null -> {
             return true
         }
         else -> {
@@ -2739,7 +2741,7 @@ fun xalAdtPatsExhaustiveP(dname: Any?, pats: Any?, tenv: Any?): Any? {
     return (dname != null &&
         dmap != null &&
         dmap.containsKey(dname) &&
-        xalAllVariantsRowsCovP(dmap[dname][1], xalPatsToRows(pats, null), tenv, 0L) != null)
+        (xalAllVariantsRowsCovP(dmap[dname][1], xalPatsToRows(pats, null), tenv, 0L)) != null)
 }
 
 // Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
@@ -2749,7 +2751,7 @@ fun xalTypedMatchWrapAcc(acc: Any?, scrutStr: Any?, bk: Any?, synCtors: Any?, sy
         acc == null -> {
             return gexpr
         }
-        xalMatchCovCompleteP(bk, synCtors, synWild, tenv) != null -> {
+        (xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) != null -> {
             return "(match " + scrutStr + " with " + xalJoin(reverse(acc), " ") + ")"
         }
         else -> {
@@ -2770,11 +2772,11 @@ fun xalTypedMatchGuardAlts(alts: Any?, fromOr: Any?, guard: Any?, body: Any?, sc
     } else {
         val pat = alts.first
         val isOrTElse = (fromOr != null && xalPatOrLitTP(pat) != null)
-        if ((isOrTElse != null && pairp(bk) && xalnTagP(bk, "data") != null) ||
+        if ((isOrTElse != null && pairp(bk) && (xalnTagP(bk, "data")) != null) ||
             (xalUtdP(sk) != null &&
                 pairp(bk) &&
-                (xalnTagP(bk, "data") != null || xalnTagP(bk, "struct") != null) &&
-                xalPatCatchAllLikeP(pat, tenv) != null)) {
+                ((xalnTagP(bk, "data")) != null || (xalnTagP(bk, "struct")) != null) &&
+                (xalPatCatchAllLikeP(pat, tenv)) != null)) {
             return Pair(null, null)
         } else {
             return xalLetOkOr(
@@ -2847,7 +2849,7 @@ fun xalTypedMatchGuardAlts(alts: Any?, fromOr: Any?, guard: Any?, body: Any?, sc
 // without a fallback, earlier unguarded constructor arms they miss are re-added so the nested match stays exhaustive.
 fun xalTypedMatchRemExpr(rem0: Any?, bk: Any?, seenUng: Any?, scrutStr: Any?, origScrut: Any?, sk: Any?, vt: Any?, tsigs: Any?, tenv: Any?, rk: Any?): Any? {
     val remCls = run {
-        if (pairp(bk) && bk.first == "data" && !(xalClausesHaveFallbackP(rem0, tenv) != null)) {
+        if (pairp(bk) && bk.first == "data" && !((xalClausesHaveFallbackP(rem0, tenv)) != null)) {
             val rct = xalClausesCollectTopCtors(rem0, tenv, emptyMap())
             xalAppendFast(xalFilterMissingUnguarded(reverse(seenUng), rct, null), rem0)
         } else {
@@ -2876,11 +2878,11 @@ fun xalTypedMatchRemExpr(rem0: Any?, bk: Any?, seenUng: Any?, scrutStr: Any?, or
 // Track exhaustiveness and avoid emitting redundant constructors while lowering unguarded arms.
 private fun xalTypedMatchUnguardedArm(clauses: Any?, scrutStr: Any?, origScrut: Any?, sk: Any?, vt: Any?, tsigs: Any?, tenv: Any?, retK: Any?, acc: Any?, seenCtors: Any?, seenUng: Any?, covWild: Any?, synCtors: Any?, synWild: Any?, ungPats: Any?, bk: Any?, pat: Any?, body: Any?, fromOr: Any?, isLast: Any?, item: Any?): Any? {
     val isOrTElse = (fromOr != null && xalPatOrLitTP(pat) != null)
-    if ((isOrTElse != null && pairp(bk) && xalnTagP(bk, "data") != null) ||
+    if ((isOrTElse != null && pairp(bk) && (xalnTagP(bk, "data")) != null) ||
         (xalUtdP(sk) != null &&
             pairp(bk) &&
-            (xalnTagP(bk, "data") != null || xalnTagP(bk, "struct") != null) &&
-            xalPatCatchAllLikeP(pat, tenv) != null)) {
+            ((xalnTagP(bk, "data")) != null || (xalnTagP(bk, "struct")) != null) &&
+            (xalPatCatchAllLikeP(pat, tenv)) != null)) {
         return Pair(null, null)
     } else {
         return xalLetOkOr(
@@ -2929,10 +2931,10 @@ private fun xalTypedMatchUnguardedArm(clauses: Any?, scrutStr: Any?, origScrut: 
                     val syc2 = if (cv == null) synCtors else (synCtors + (cv to true))
                     val su2 = if (cv == null) seenUng else Pair(Pair(cv, item), seenUng)
                     val prevAllSyn = (acc != null &&
-                        (xalMatchCovCompleteP(bk, synCtors, synWild, tenv) != null ||
+                        ((xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) != null ||
                             (pairp(bk) &&
-                                xalnTagP(bk, "data") != null &&
-                                xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv) != null)))
+                                (xalnTagP(bk, "data")) != null &&
+                                (xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv)) != null)))
                     val dupCtor = (cv != null && synCtors.containsKey(cv))
                     val acc2 = if (prevAllSyn != null || dupCtor != null) acc else Pair(arm, acc)
                     xalTypedMatchClausesWith(
@@ -2963,11 +2965,11 @@ private fun xalTypedMatchGuardedArm(clauses: Any?, scrutStr: Any?, origScrut: An
     val isOrTElse = (fromOr != null && xalPatOrLitTP(pat) != null)
     val rem0 = clauses.second
     if (rem0 == null ||
-        (isOrTElse != null && pairp(bk) && xalnTagP(bk, "data") != null) ||
+        (isOrTElse != null && pairp(bk) && (xalnTagP(bk, "data")) != null) ||
         (xalUtdP(sk) != null &&
             pairp(bk) &&
-            (xalnTagP(bk, "data") != null || xalnTagP(bk, "struct") != null) &&
-            xalPatCatchAllLikeP(pat, tenv) != null)) {
+            ((xalnTagP(bk, "data")) != null || (xalnTagP(bk, "struct")) != null) &&
+            (xalPatCatchAllLikeP(pat, tenv)) != null)) {
         return Pair(null, null)
     } else {
         return xalLetOkOr(
@@ -2999,7 +3001,7 @@ private fun xalTypedMatchGuardedArm(clauses: Any?, scrutStr: Any?, origScrut: An
                     val pvars = if (irref != null) xalCollectPatVars(pat, xalTenvVmap(tenv), null) else null
                     val safeVtRem = (irref != null &&
                         (pvars == null ||
-                            !(xalExprMentionsAnySymWork(listOf(guard), xalSymsToMap(pvars, emptyMap())) != null)))
+                            !((xalExprMentionsAnySymWork(listOf(guard), xalSymsToMap(pvars, emptyMap()))) != null)))
                     val vtRem = if (safeVtRem != null) xalVtAddNzFromPred(listOf("not", guard), vt) else vt
                     val rr = xalTypedMatchRemExpr(rem0, bk, seenUng, scrutStr, origScrut, sk, vtRem, tsigs, tenv, jk)
                     if (rr.first == null) {
@@ -3026,10 +3028,10 @@ private fun xalTypedMatchGuardedArm(clauses: Any?, scrutStr: Any?, origScrut: An
                             }
                             val isWildSyn = (irref != null || (!(fromOr != null) && pat == true && pairp(bk) && bk.first == "data"))
                             val prevAllSyn = (acc != null &&
-                                (xalMatchCovCompleteP(bk, synCtors, synWild, tenv) != null ||
+                                ((xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) != null ||
                                     (pairp(bk) &&
-                                        xalnTagP(bk, "data") != null &&
-                                        xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv) != null)))
+                                        (xalnTagP(bk, "data")) != null &&
+                                        (xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv)) != null)))
                             when {
                                 prevAllSyn != null -> {
                                     Pair(kres, "(match " + scrutStr + " with " + xalJoin(reverse(acc), " ") + ")")
@@ -3087,10 +3089,10 @@ private fun xalTypedMatchGuardedOr(clauses: Any?, scrutStr: Any?, origScrut: Any
 fun xalTypedMatchClausesWith(clauses: Any?, scrutStr: Any?, origScrut: Any?, sk: Any?, vt: Any?, tsigs: Any?, tenv: Any?, retK: Any?, acc: Any?, seenCtors: Any?, seenUng: Any?, covWild: Any?, synCtors: Any?, synWild: Any?, ungPats: Any?): Any? {
     val bk = xalStripUtd(sk)
     if (clauses == null) {
-        val covOk = (xalMatchCovCompleteP(bk, seenCtors, covWild, tenv) != null ||
+        val covOk = ((xalMatchCovCompleteP(bk, seenCtors, covWild, tenv)) != null ||
             (pairp(bk) &&
-                xalnTagP(bk, "data") != null &&
-                xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv) != null))
+                (xalnTagP(bk, "data")) != null &&
+                (xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv)) != null))
         if (retK == null || !(covOk != null)) {
             return Pair(null, null)
         } else {
@@ -3109,7 +3111,7 @@ fun xalTypedMatchClausesWith(clauses: Any?, scrutStr: Any?, origScrut: Any?, sk:
             val hasg = sr[2]
             val guard = sr[3]
             val body = sr[4]
-            val topOr = (pairp(pat) && xalProperListP(pat) != null && xalnTagP(pat, "or") != null)
+            val topOr = (pairp(pat) && xalProperListP(pat) != null && (xalnTagP(pat, "or")) != null)
             val nestedOr = (!(topOr != null) && xalPatHasOrP(pat) != null)
             val isOrPat = (topOr != null || nestedOr != null)
             when {
@@ -3174,10 +3176,10 @@ fun xalTypedMatch(scrut: Any?, clauses: Any?, vt: Any?, tsigs: Any?, tenv: Any?,
             val tcls = xalTagMatchClauses(clauses, null, null)
             val useLet = (!symbolp(scrut) ||
                 (xalMatchClausesHaveGuardP(tcls) != null &&
-                    xalMatchClausesBindSymP(tcls, scrut, xalTenvVmap(tenv)) != null))
+                    (xalMatchClausesBindSymP(tcls, scrut, xalTenvVmap(tenv))) != null))
             val scId = if (useLet != null) "__xal_tm" else sstr
             val cr = run {
-                if (xalMatchHasUnsafeNestedCatchallP(tcls, tenv, emptyMap()) != null) {
+                if ((xalMatchHasUnsafeNestedCatchallP(tcls, tenv, emptyMap())) != null) {
                     Pair(null, null)
                 } else {
                     xalTypedMatchClausesWith(
@@ -3232,7 +3234,7 @@ fun xalOptCoerceRes(r: Any?, expK: Any?): Any? {
         }
         (xalOptKindP(expK) != null &&
             !(xalOptKindP(xalStripUtd(r.first)) != null) &&
-            xalKindBoundaryOkP(r.first, cadr(expK), null) != null) -> {
+            (xalKindBoundaryOkP(r.first, cadr(expK), null)) != null) -> {
             return Pair(expK, "(some " + r.second + ")")
         }
         else -> {
@@ -3280,10 +3282,10 @@ fun xalTypedAsFloat(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?): Any? {
         r == null -> {
             return null
         }
-        xalnTagP(r, "float") != null -> {
+        (xalnTagP(r, "float")) != null -> {
             return r.second
         }
-        xalnTagP(r, "int") != null -> {
+        (xalnTagP(r, "int")) != null -> {
             return "(aIntToF32Float " + r.second + ")"
         }
         else -> {
@@ -3312,7 +3314,7 @@ fun xalTypedIntList(xs: Any?, vt: Any?, tsigs: Any?, tenv: Any?, wrapFn: Any?, a
         return Pair(true, reverse(acc))
     } else {
         val r = xalTypedExpr(xs.first, vt, tsigs, tenv, null, "int")
-        if (r == null || !(xalnTagP(r, "int") != null)) {
+        if (r == null || !((xalnTagP(r, "int")) != null)) {
             return Pair(null, null)
         } else {
             return xalTypedIntList(
@@ -3474,7 +3476,7 @@ private fun xalTypedExprAdt(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: An
             return null
         }
         tps == null -> {
-            if (xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap) != null) {
+            if ((xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap)) != null) {
                 return null
             } else {
                 val fkinds = xalFieldKindsList(ftypes, smap, dmap, null)
@@ -3485,10 +3487,10 @@ private fun xalTypedExprAdt(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: An
             }
         }
         else -> {
-            val expTargs = if (pairp(expectedK) && xalnTagP(expectedK, "data") != null && cadr(expectedK) == tname) xalKindTargs(expectedK) else null
+            val expTargs = if (pairp(expectedK) && (xalnTagP(expectedK, "data")) != null && cadr(expectedK) == tname) xalKindTargs(expectedK) else null
             if (expTargs != null) {
                 val tpEnv = xalMakeTpEnv(tps, expTargs, emptyMap())
-                if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != null) {
+                if ((xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != null) {
                     return null
                 } else {
                     val fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null)
@@ -3507,7 +3509,7 @@ private fun xalTypedExprAdt(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: An
                 } else {
                     val tpEnv = cadr(ir)
                     val astrs = cddr(ir)
-                    if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != null) {
+                    if ((xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != null) {
                         return null
                     } else {
                         return xalLetOkNil(
@@ -3540,7 +3542,7 @@ private fun xalTypedExprStruct(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs:
                     return null
                 }
                 tps == null -> {
-                    if (xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap) != null) {
+                    if ((xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap)) != null) {
                         return null
                     } else {
                         val fkinds = xalFieldKindsList(ftypes, smap, dmap, null)
@@ -3551,10 +3553,10 @@ private fun xalTypedExprStruct(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs:
                     }
                 }
                 else -> {
-                    val expTargs = if (pairp(expectedK) && xalnTagP(expectedK, "struct") != null && cadr(expectedK) == sn) xalKindTargs(expectedK) else null
+                    val expTargs = if (pairp(expectedK) && (xalnTagP(expectedK, "struct")) != null && cadr(expectedK) == sn) xalKindTargs(expectedK) else null
                     if (expTargs != null) {
                         val tpEnv = xalMakeTpEnv(tps, expTargs, emptyMap())
-                        if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != null) {
+                        if ((xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != null) {
                             return null
                         } else {
                             val fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null)
@@ -3573,7 +3575,7 @@ private fun xalTypedExprStruct(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs:
                         } else {
                             val tpEnv = cadr(ir)
                             val astrs = cddr(ir)
-                            if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != null) {
+                            if ((xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != null) {
                                 return null
                             } else {
                                 return xalLetOkNil(
@@ -3594,12 +3596,12 @@ private fun xalTypedExprStruct(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs:
             val r0 = xalTypedExpr(args.first, vt, tsigs, tenv, null, null)
             if (r0 == null ||
                 !pairp(xalStripUtd(r0.first)) ||
-                !(xalnTagP(xalStripUtd(r0.first), "struct") != null) ||
+                !((xalnTagP(xalStripUtd(r0.first), "struct")) != null) ||
                 !(cadr(xalStripUtd(r0.first)) == sn)) {
                 return null
             } else {
                 val tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(r0.first)), emptyMap())
-                if (xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap) != null) {
+                if ((xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap)) != null) {
                     return null
                 } else {
                     val fk0 = xalFieldTypeKindIn(opinfo[3], tpEnv, smap, dmap)
@@ -3612,17 +3614,17 @@ private fun xalTypedExprStruct(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs:
             val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, null)
             if (r0 == null ||
                 !pairp(xalStripUtd(r0.first)) ||
-                !(xalnTagP(xalStripUtd(r0.first), "struct") != null) ||
+                !((xalnTagP(xalStripUtd(r0.first), "struct")) != null) ||
                 !(cadr(xalStripUtd(r0.first)) == sn)) {
                 return null
             } else {
                 val tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(r0.first)), emptyMap())
-                if (xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap) != null) {
+                if ((xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap)) != null) {
                     return null
                 } else {
                     val fk = xalFieldTypeKindIn(opinfo[3], tpEnv, smap, dmap)
                     val r1 = xalTypedExpr(nth(1L, args), vt, tsigs, tenv, null, fk)
-                    if (r1 != null && xalKindBoundaryOkP(r1.first, fk, true) != null) {
+                    if (r1 != null && (xalKindBoundaryOkP(r1.first, fk, true)) != null) {
                         return Pair(xalStripUtd(r0.first), "{ " + r0.second + " with " + xalLeanIdent(opinfo[2]) + " := " + r1.second + " }")
                     } else {
                         return null
@@ -3644,19 +3646,19 @@ private fun xalTypedExprI64Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
         }
         (hd == "i64-vec-len" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "i64vec")
-            if (r != null && xalnTagP(r, "i64vec") != null) {
+            if (r != null && (xalnTagP(r, "i64vec")) != null) {
                 return Pair("int", "(aI64VecLenTyped " + r.second + ")")
             } else {
                 return null
             }
         }
         (hd == "i64-vec-make" && len == 2L) -> {
-            if (!(xalI64vecSafeP("i64-vec-make", args, vt) != null)) {
+            if (!((xalI64vecSafeP("i64-vec-make", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "int")
                 val r1 = xalTypedExpr(nth(1L, args), vt, tsigs, tenv, null, "int")
-                if (r0 != null && r1 != null && xalnTagP(r0, "int") != null && xalnTagP(r1, "int") != null) {
+                if (r0 != null && r1 != null && (xalnTagP(r0, "int")) != null && (xalnTagP(r1, "int")) != null) {
                     return Pair("i64vec", "(aI64VecMakeTyped " + r0.second + " " + r1.second + ")")
                 } else {
                     return null
@@ -3664,12 +3666,12 @@ private fun xalTypedExprI64Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i64-vec-ref" && len == 2L) -> {
-            if (!(xalI64vecSafeP("i64-vec-ref", args, vt) != null)) {
+            if (!((xalI64vecSafeP("i64-vec-ref", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "i64vec")
                 val r1 = xalTypedExpr(nth(1L, args), vt, tsigs, tenv, null, "int")
-                if (r0 != null && r1 != null && xalnTagP(r0, "i64vec") != null && xalnTagP(r1, "int") != null) {
+                if (r0 != null && r1 != null && (xalnTagP(r0, "i64vec")) != null && (xalnTagP(r1, "int")) != null) {
                     return Pair("int", "(aI64VecRefTyped " + r0.second + " " + r1.second + ")")
                 } else {
                     return null
@@ -3677,7 +3679,7 @@ private fun xalTypedExprI64Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i64-vec-set" && len == 3L) -> {
-            if (!(xalI64vecSafeP("i64-vec-set", args, vt) != null)) {
+            if (!((xalI64vecSafeP("i64-vec-set", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "i64vec")
@@ -3686,9 +3688,9 @@ private fun xalTypedExprI64Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
                 if (r0 != null &&
                     r1 != null &&
                     r2 != null &&
-                    xalnTagP(r0, "i64vec") != null &&
-                    xalnTagP(r1, "int") != null &&
-                    xalnTagP(r2, "int") != null) {
+                    (xalnTagP(r0, "i64vec")) != null &&
+                    (xalnTagP(r1, "int")) != null &&
+                    (xalnTagP(r2, "int")) != null) {
                     return Pair("i64vec", "(aI64VecSetTyped " + r0.second + " " + r1.second + " " + r2.second + ")")
                 } else {
                     return null
@@ -3697,7 +3699,7 @@ private fun xalTypedExprI64Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
         }
         (hd == "i64-vec-sum" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "i64vec")
-            if (r != null && xalnTagP(r, "i64vec") != null) {
+            if (r != null && (xalnTagP(r, "i64vec")) != null) {
                 return Pair("int", "(aSumInts " + r.second + ")")
             } else {
                 return null
@@ -3716,19 +3718,19 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
     when {
         (hd == "f32-vec-len" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "f32vec")
-            if (r != null && xalnTagP(r, "f32vec") != null) {
+            if (r != null && (xalnTagP(r, "f32vec")) != null) {
                 return Pair("int", "(aF32VecLenTyped " + r.second + ")")
             } else {
                 return null
             }
         }
         (hd == "f32-vec-make" && len == 2L) -> {
-            if (!(xalVecSafeP("f32-vec-make", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-make", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "int")
                 val s1 = xalTypedAsFloat(nth(1L, args), vt, tsigs, tenv)
-                if (r0 != null && xalnTagP(r0, "int") != null && s1 != null) {
+                if (r0 != null && (xalnTagP(r0, "int")) != null && s1 != null) {
                     return Pair("f32vec", "(aF32VecMakeTyped " + r0.second + " " + s1 + ")")
                 } else {
                     return null
@@ -3736,7 +3738,7 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "f32-vec-from-list" && len == 1L) -> {
-            if (!(xalVecSafeP("f32-vec-from-list", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-from-list", args, vt)) != null)) {
                 return null
             } else {
                 return xalLetOkNil(
@@ -3746,7 +3748,7 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "f32-vec-ref" && len == 2L) -> {
-            if (!(xalVecSafeP("f32-vec-ref", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-ref", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3760,7 +3762,7 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "f32-vec-set" && len == 3L) -> {
-            if (!(xalVecSafeP("f32-vec-set", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-set", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "f32vec")
@@ -3769,8 +3771,8 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
                 if (r0 != null &&
                     r1 != null &&
                     s2 != null &&
-                    xalnTagP(r0, "f32vec") != null &&
-                    xalnTagP(r1, "int") != null) {
+                    (xalnTagP(r0, "f32vec")) != null &&
+                    (xalnTagP(r1, "int")) != null) {
                     return Pair("f32vec", "(aF32VecSetTyped " + r0.second + " " + r1.second + " " + s2 + ")")
                 } else {
                     return null
@@ -3778,7 +3780,7 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "f32-vec-add" && len == 2L) -> {
-            if (!(xalVecSafeP("f32-vec-add", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-add", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3792,12 +3794,12 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "f32-vec-scale" && len == 2L) -> {
-            if (!(xalVecSafeP("f32-vec-scale", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-scale", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "f32vec")
                 val s1 = xalTypedAsFloat(nth(1L, args), vt, tsigs, tenv)
-                if (r0 != null && xalnTagP(r0, "f32vec") != null && s1 != null) {
+                if (r0 != null && (xalnTagP(r0, "f32vec")) != null && s1 != null) {
                     return Pair("f32vec", "(aF32VecScaleTyped " + r0.second + " " + s1 + ")")
                 } else {
                     return null
@@ -3805,7 +3807,7 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "f32-vec-dot" && len == 2L) -> {
-            if (!(xalVecSafeP("f32-vec-dot", args, vt) != null)) {
+            if (!((xalVecSafeP("f32-vec-dot", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3820,7 +3822,7 @@ private fun xalTypedExprF32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
         }
         (hd == "f32-vec-sum" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "f32vec")
-            if (r != null && xalnTagP(r, "f32vec") != null) {
+            if (r != null && (xalnTagP(r, "f32vec")) != null) {
                 return Pair("float", "(aF32VecSumTyped " + r.second + ")")
             } else {
                 return null
@@ -3839,14 +3841,14 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
     when {
         (hd == "i32-vec-len" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "i32vec")
-            if (r != null && xalnTagP(r, "i32vec") != null) {
+            if (r != null && (xalnTagP(r, "i32vec")) != null) {
                 return Pair("int", "(aI32VecLenTyped " + r.second + ")")
             } else {
                 return null
             }
         }
         (hd == "i32-vec-make" && len == 2L) -> {
-            if (!(xalVecSafeP("i32-vec-make", args, vt) != null)) {
+            if (!((xalVecSafeP("i32-vec-make", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3860,7 +3862,7 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i32-vec-from-list" && len == 1L) -> {
-            if (!(xalVecSafeP("i32-vec-from-list", args, vt) != null)) {
+            if (!((xalVecSafeP("i32-vec-from-list", args, vt)) != null)) {
                 return null
             } else {
                 return xalLetOkNil(
@@ -3870,7 +3872,7 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i32-vec-ref" && len == 2L) -> {
-            if (!(xalVecSafeP("i32-vec-ref", args, vt) != null)) {
+            if (!((xalVecSafeP("i32-vec-ref", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3884,7 +3886,7 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i32-vec-set" && len == 3L) -> {
-            if (!(xalVecSafeP("i32-vec-set", args, vt) != null)) {
+            if (!((xalVecSafeP("i32-vec-set", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "i32vec")
@@ -3893,9 +3895,9 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
                 if (r0 != null &&
                     r1 != null &&
                     r2 != null &&
-                    xalnTagP(r0, "i32vec") != null &&
-                    xalnTagP(r1, "int") != null &&
-                    xalnTagP(r2, "int") != null) {
+                    (xalnTagP(r0, "i32vec")) != null &&
+                    (xalnTagP(r1, "int")) != null &&
+                    (xalnTagP(r2, "int")) != null) {
                     return Pair("i32vec", "(aI32VecSetTyped " + r0.second + " " + r1.second + " " + r2.second + ")")
                 } else {
                     return null
@@ -3903,7 +3905,7 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i32-vec-add" && len == 2L) -> {
-            if (!(xalVecSafeP("i32-vec-add", args, vt) != null)) {
+            if (!((xalVecSafeP("i32-vec-add", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3917,7 +3919,7 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
             }
         }
         (hd == "i32-vec-dot" && len == 2L) -> {
-            if (!(xalVecSafeP("i32-vec-dot", args, vt) != null)) {
+            if (!((xalVecSafeP("i32-vec-dot", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3932,7 +3934,7 @@ private fun xalTypedExprI32Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, ts
         }
         (hd == "i32-vec-sum" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "i32vec")
-            if (r != null && xalnTagP(r, "i32vec") != null) {
+            if (r != null && (xalnTagP(r, "i32vec")) != null) {
                 return Pair("int", "(aSumInts ((" + r.second + ").map aI32Wrap))")
             } else {
                 return null
@@ -3949,14 +3951,14 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
     when {
         (hd == "u8-vec-len" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "u8vec")
-            if (r != null && xalnTagP(r, "u8vec") != null) {
+            if (r != null && (xalnTagP(r, "u8vec")) != null) {
                 return Pair("int", "(aU8VecLenTyped " + r.second + ")")
             } else {
                 return null
             }
         }
         (hd == "u8-vec-make" && len == 2L) -> {
-            if (!(xalVecSafeP("u8-vec-make", args, vt) != null)) {
+            if (!((xalVecSafeP("u8-vec-make", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3970,7 +3972,7 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
             }
         }
         (hd == "u8-vec-from-list" && len == 1L) -> {
-            if (!(xalVecSafeP("u8-vec-from-list", args, vt) != null)) {
+            if (!((xalVecSafeP("u8-vec-from-list", args, vt)) != null)) {
                 return null
             } else {
                 return xalLetOkNil(
@@ -3980,7 +3982,7 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
             }
         }
         (hd == "u8-vec-ref" && len == 2L) -> {
-            if (!(xalVecSafeP("u8-vec-ref", args, vt) != null)) {
+            if (!((xalVecSafeP("u8-vec-ref", args, vt)) != null)) {
                 return null
             } else {
                 return xalnEmitBinop(
@@ -3994,7 +3996,7 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
             }
         }
         (hd == "u8-vec-set" && len == 3L) -> {
-            if (!(xalVecSafeP("u8-vec-set", args, vt) != null)) {
+            if (!((xalVecSafeP("u8-vec-set", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "u8vec")
@@ -4003,9 +4005,9 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
                 if (r0 != null &&
                     r1 != null &&
                     r2 != null &&
-                    xalnTagP(r0, "u8vec") != null &&
-                    xalnTagP(r1, "int") != null &&
-                    xalnTagP(r2, "int") != null) {
+                    (xalnTagP(r0, "u8vec")) != null &&
+                    (xalnTagP(r1, "int")) != null &&
+                    (xalnTagP(r2, "int")) != null) {
                     return Pair("u8vec", "(aU8VecSetTyped " + r0.second + " " + r1.second + " " + r2.second + ")")
                 } else {
                     return null
@@ -4013,7 +4015,7 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
             }
         }
         (hd == "u8-vec-find" && len == 3L) -> {
-            if (!(xalVecSafeP("u8-vec-find", args, vt) != null)) {
+            if (!((xalVecSafeP("u8-vec-find", args, vt)) != null)) {
                 return null
             } else {
                 val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, "u8vec")
@@ -4022,9 +4024,9 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
                 if (r0 != null &&
                     r1 != null &&
                     r2 != null &&
-                    xalnTagP(r0, "u8vec") != null &&
-                    xalnTagP(r1, "int") != null &&
-                    xalnTagP(r2, "int") != null) {
+                    (xalnTagP(r0, "u8vec")) != null &&
+                    (xalnTagP(r1, "int")) != null &&
+                    (xalnTagP(r2, "int")) != null) {
                     return Pair("int", "(aU8VecFindTyped " + r0.second + " " + r1.second + " " + r2.second + ")")
                 } else {
                     return null
@@ -4033,7 +4035,7 @@ private fun xalTypedExprU8Vectors(hd: Any?, args: Any?, len: Any?, vt: Any?, tsi
         }
         (hd == "u8-vec-sum" && len == 1L) -> {
             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "u8vec")
-            if (r != null && xalnTagP(r, "u8vec") != null) {
+            if (r != null && (xalnTagP(r, "u8vec")) != null) {
                 return Pair("int", "(aSumInts ((" + r.second + ").map aU8Wrap))")
             } else {
                 return null
@@ -4077,7 +4079,7 @@ private fun xalTypedExprControl(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs
                 r == null -> {
                     return null
                 }
-                (xalnTagP(r, "str") != null && (hd == "len" || hd == "string-length")) -> {
+                ((xalnTagP(r, "str")) != null && (hd == "len" || hd == "string-length")) -> {
                     return Pair("int", "(Int.ofNat (" + r.second + ").length)")
                 }
                 (hd == "vec-len" && r.first == "bvec") -> {
@@ -4108,7 +4110,7 @@ private fun xalTypedExprControl(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs
                         return null
                     }
                 }
-                xalExprHasTsigsCallP(args.second, tsigs) != null -> {
+                (xalExprHasTsigsCallP(args.second, tsigs)) != null -> {
                     return xalTypedAndDep(args, vt, tsigs, tenv)
                 }
                 else -> {
@@ -4134,7 +4136,7 @@ private fun xalTypedExprControl(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs
                         return null
                     }
                 }
-                xalExprHasTsigsCallP(args.second, tsigs) != null -> {
+                (xalExprHasTsigsCallP(args.second, tsigs)) != null -> {
                     return xalTypedOrDep(args, vt, tsigs, tenv)
                 }
                 else -> {
@@ -4270,7 +4272,7 @@ private fun xalTypedExprCall(hd: Any?, args: Any?, len: Any?, vt: Any?, tsigs: A
             val rk = sig[0]
             val pks = sig[1]
             val pvlens = sig[2]
-            if (!(xalCallVlensOkP(args, pvlens, vt, tsigs) != null)) {
+            if (!((xalCallVlensOkP(args, pvlens, vt, tsigs)) != null)) {
                 return null
             } else {
                 return xalLetOkNil(
@@ -4333,7 +4335,7 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                         tps == null -> {
                             return Pair(listOf("data", tname, null), cname)
                         }
-                        (pairp(expectedK) && xalnTagP(expectedK, "data") != null && cadr(expectedK) == tname) -> {
+                        (pairp(expectedK) && (xalnTagP(expectedK, "data")) != null && cadr(expectedK) == tname) -> {
                             return Pair(expectedK, "(" + cname + " : " + xalKindLeanType(expectedK) + ")")
                         }
                         else -> {
@@ -4369,7 +4371,7 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                 aop != null -> {
                     when {
                         (aop == "Int.fdiv" || aop == "Int.fmod") -> {
-                            if (!(len == 2L) || !(xalDivDivisorSafeP(nth(1L, args), vt, null) != null)) {
+                            if (!(len == 2L) || !((xalDivDivisorSafeP(nth(1L, args), vt, null)) != null)) {
                                 return null
                             } else {
                                 return xalLetOkNil(
@@ -4394,7 +4396,7 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                         len == 1L -> {
                             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "int")
                             when {
-                                (r == null || !(xalnTagP(r, "int") != null || xalUtdIntP(r.first) != null)) -> {
+                                (r == null || !((xalnTagP(r, "int")) != null || xalUtdIntP(r.first) != null)) -> {
                                     return null
                                 }
                                 aop == "-" -> {
@@ -4415,12 +4417,12 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                 }
                 fxop != null -> {
                     when {
-                        !(xalFix61ExprListP(args, vt) != null) -> {
+                        !((xalFix61ExprListP(args, vt)) != null) -> {
                             return null
                         }
                         (hd == "fx-" && len == 1L) -> {
                             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "int")
-                            if (r == null || !(xalnTagP(r, "int") != null)) {
+                            if (r == null || !((xalnTagP(r, "int")) != null)) {
                                 return null
                             } else {
                                 return Pair("int", "(aFxSubInt 0 " + r.second + ")")
@@ -4428,14 +4430,14 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                         }
                         ((hd == "fx+" || hd == "fx*") && len == 1L) -> {
                             val r = xalTypedExpr(args.first, vt, tsigs, tenv, null, "int")
-                            if (r == null || !(xalnTagP(r, "int") != null)) {
+                            if (r == null || !((xalnTagP(r, "int")) != null)) {
                                 return null
                             } else {
                                 return Pair("int", "(aFxWrap " + r.second + ")")
                             }
                         }
                         xalFxDivOpP(hd) != null -> {
-                            if (!(len == 2L) || !(xalDivDivisorSafeP(nth(1L, args), vt, true) != null)) {
+                            if (!(len == 2L) || !((xalDivDivisorSafeP(nth(1L, args), vt, true)) != null)) {
                                 return null
                             } else {
                                 return xalLetOkNil(
@@ -4456,15 +4458,15 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                     }
                 }
                 cop != null -> {
-                    if (!(len == 2L) || (xalFxCmpOpP(hd) != null && !(xalFix61ExprListP(args, vt) != null))) {
+                    if (!(len == 2L) || (xalFxCmpOpP(hd) != null && !((xalFix61ExprListP(args, vt)) != null))) {
                         return null
                     } else {
                         val r0 = xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, null)
                         val r1 = xalTypedExpr(nth(1L, args), vt, tsigs, tenv, null, null)
                         if (r0 != null &&
                             r1 != null &&
-                            (xalIntOperandPairOkP(r0.first, r1.first, xalFxCmpOpP(hd)) != null ||
-                                (r0.first == r1.first && xalT21aNtCmpKindP(hd, r0.first, tenv) != null))) {
+                            ((xalIntOperandPairOkP(r0.first, r1.first, xalFxCmpOpP(hd))) != null ||
+                                (r0.first == r1.first && (xalT21aNtCmpKindP(hd, r0.first, tenv)) != null))) {
                             val isFx = xalFxCmpOpP(hd)
                             val s0 = if (isFx != null) "(aFxWrap " + r0.second + ")" else xalT21aNtCmpTerm(r0.first, r0.second, tenv)
                             val s1 = if (isFx != null) "(aFxWrap " + r1.second + ")" else xalT21aNtCmpTerm(r1.first, r1.second, tenv)
@@ -4484,8 +4486,8 @@ fun xalTypedExprCore(expr: Any?, vt: Any?, tsigs: Any?, tenv: Any?, propCtx: Any
                         val r0 = if (r0a == null && r1 != null) xalTypedExpr(nth(0L, args), vt, tsigs, tenv, null, r1.first) else r0a
                         if (r0 != null &&
                             r1 != null &&
-                            (xalT12SymCmpOkP(r0.first, r1.first) != null ||
-                                (r0.first == r1.first && xalComparisonKindP(hd, r0.first, tenv) != null))) {
+                            ((xalT12SymCmpOkP(r0.first, r1.first)) != null ||
+                                (r0.first == r1.first && (xalComparisonKindP(hd, r0.first, tenv)) != null))) {
                             val cmp = xalT21aNtCmpTerm(r0.first, r0.second, tenv) + " = " + xalT21aNtCmpTerm(r1.first, r1.second, tenv)
                             return Pair("bool", if (propCtx != null) cmp else "(decide (" + cmp + "))")
                         } else {

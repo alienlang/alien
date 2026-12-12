@@ -23,7 +23,8 @@ func xaAirRtW1fData() -> Any? {
 }
 
 /// Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-/// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+/// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+/// When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 func xaAirRtW1fOpenFlagsRoutine() -> Any? {
     return [
         "routine",
@@ -44,12 +45,15 @@ func xaAirRtW1fOpenFlagsRoutine() -> Any? {
                 ["!=", ["and", "af", 64], 0],
                 ["set!", "kf", ["or", "kf", ["if", ["==", ["arch-id"], 0], 131072, 32768]]]
             ],
+            ["if", ["!=", ["and", "af", 128], 0], ["set!", "kf", ["or", "kf", 2048]]],
+            ["if", ["!=", ["and", "af", 384], 0], ["set!", "kf", ["or", "kf", 256]]],
             ["ret", ["or", "kf", ["if", ["==", ["arch-id"], 0], 524288, 524288]]]
         ]
     ]
 }
 
 /// Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+/// When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 func xaAirRtW1fFdOpenRoutine() -> Any? {
     return [
         "routine",
@@ -83,6 +87,23 @@ func xaAirRtW1fFdOpenRoutine() -> Any? {
                 ["rc", "i64", -4]
             ],
             ["while", ["==", "rc", -4], ["set!", "rc", ["sys", "openat", -100, "cpath", "kf", "am"]]],
+            [
+                "if",
+                ["and", [">=", "rc", 0], ["!=", ["and", "af", 256], 0]],
+                [
+                    "let*",
+                    [
+                        ["st", "ptr", ["alloca", 48]],
+                        ["src", "i64", ["call", "rt_w1s_stat_fd", "rc", "st"]],
+                        ["fmode", "i64", ["if", ["<", "src", 0], 0, ["load", "i64", "st", 0]]]
+                    ],
+                    [
+                        "if",
+                        ["or", ["<", "src", 0], ["!=", ["and", "fmode", 61440], 32768]],
+                        ["progn", ["sys-void", "close", "rc"], ["set!", "rc", -22]]
+                    ]
+                ]
+            ],
             ["ret", ["fix-word", ["shl", "rc", 3]]]
         ]
     ]

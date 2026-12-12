@@ -3536,7 +3536,7 @@ fn xa_air_m4b_rmv_analyze(names: Val, cands: Val, esc: Val, bad_mv: Val, bad: Va
         };
         let lc = (if al_truthy(&(skip)) { None } else { xa_air_m4b_rmv_local(cands.get(nm), dk, mask) });
         let sp0 = (if lc.is_none() { None } else { nth(3, lc) });
-        xa_air_m4b_rmv_analyze(tail(names), cands, esc, bad_mv, bad, nstail, ncm, dk, (if lc.is_none() { lcs } else { map_put(lcs, nm, lc) }), (if lc.is_none() { specs } else { (if (!sp0.is_none()) { map_put(specs, nm, sp0) } else { (if (!(nth(1, lc)).is_none()) { map_put(specs, nm, sym("pending")) } else { specs }) }) }))
+        xa_air_m4b_rmv_analyze(tail(names), cands, esc, bad_mv, bad, nstail, ncm, dk, (if lc.is_none() { lcs } else { map_put(lcs, nm, lc) }), (if lc.is_none() { specs } else { (if (!sp0.is_none()) { map_put(specs, nm, sp0) } else { (if (!((nth(1, lc)).is_none())) { map_put(specs, nm, sym("pending")) } else { specs }) }) }))
     }
 }
 

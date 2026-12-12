@@ -3239,6 +3239,8 @@ function xacDoLean(opts, selfDir, t0) {
     return xacErrOpts(opts, "lean", "--lean requires --file <path>", 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(fileP)))) {
     return xacErrOpts(opts, "lean", ("input file not found: " + fileP), 1n, t0);
+  } else if ((!(xacValidateExpandOut(opts, (opts.get("lean-out") ?? null), "") === null))) {
+    return xacErrOpts(opts, "lean", xacValidateExpandOut(opts, (opts.get("lean-out") ?? null), ""), 1n, t0);
   } else {
     return xacLetTagged(
       e(xacErrOpts(opts, "lean", e, 1n, t0)),
@@ -3356,6 +3358,8 @@ function xacDoRender(opts, selfDir, t0) {
     return xacErrOpts(opts, "render", "--render requires --file <path>", 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(fileP)))) {
     return xacErrOpts(opts, "render", ("input file not found: " + fileP), 1n, t0);
+  } else if ((!(xacValidateExpandOut(opts, (opts.get("lean-out") ?? null), "") === null))) {
+    return xacErrOpts(opts, "render", xacValidateExpandOut(opts, (opts.get("lean-out") ?? null), ""), 1n, t0);
   } else {
     return xacLetTagged(
       e(xacErrOpts(opts, "render", e, 1n, t0)),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -372,6 +372,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -525,6 +532,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_aluri_size(auto dst, auto imm);
 [[nodiscard]] AlVal xa_shiftri_size(auto cnt);
 [[nodiscard]] AlVal xa_enc_fence_raw(auto k, auto acc);
+[[nodiscard]] AlVal xa_enc_avx2_int_raw(auto op, auto ins, auto acc);
 [[nodiscard]] AlVal xa_enc_gsbase_raw(auto ext, auto r, auto acc);
 [[nodiscard]] AlVal xa_enc_jmps_raw_to(auto lbl, auto vaddr, auto lbls, auto acc);
 [[nodiscard]] AlVal xa_enc_jccs_raw(auto cc, auto lbl, auto vaddr, auto lbls, auto acc);
@@ -553,6 +561,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_pfx_xmem_raw(auto pfx, auto opc2, auto xmm, auto base, auto disp, auto acc);
 [[nodiscard]] AlVal xa_enc_movdquxm_raw(auto xmm, auto base, auto disp, auto acc);
 [[nodiscard]] AlVal xa_enc_xx_raw(auto pfx, auto opc2, auto xdst, auto xsrc, auto acc);
+[[nodiscard]] AlVal xa_chk_u8(auto n, auto what);
 [[nodiscard]] AlVal xa_enc_xxi_raw(auto pfx, auto opc2, auto xdst, auto xsrc, auto imm8, auto acc);
 [[nodiscard]] AlVal xa_enc_pfx_0f38_xx_raw(auto pfx, auto opc3, auto xdst, auto xsrc, auto acc);
 [[nodiscard]] AlVal xa_enc_pfx_0f3a_xxi_raw(auto pfx, auto opc3, auto xdst, auto xsrc, auto imm8, auto acc);
@@ -561,6 +570,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_0f_xx_raw(auto opc2, auto xdst, auto xsrc, auto acc);
 [[nodiscard]] AlVal xa_enc_pmovmskb_raw(auto gpr, auto xsrc, auto acc);
 [[nodiscard]] AlVal xa_enc_cvttsd2si_raw(auto gpr, auto xmm, auto acc);
+[[nodiscard]] AlVal xa_vex_b1(auto r, auto b, auto m5);
+[[nodiscard]] AlVal xa_vex_b2_pp(auto w, auto vreg, auto l, auto pp);
 [[nodiscard]] AlVal xa_enc_vex_rrr_pp_raw(auto m5, auto pp, auto w, auto l, auto opc, auto dst, auto src1, auto src2, auto acc);
 [[nodiscard]] AlVal xa_enc_vex_yyy_pp_raw(auto m5, auto pp, auto w, auto opc, auto ydst, auto ysrc1, auto ysrc2, auto acc);
 [[nodiscard]] AlVal xa_enc_vex_yyy_raw(auto m5, auto w, auto opc, auto ydst, auto ysrc1, auto ysrc2, auto acc);
@@ -1054,6 +1065,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return int64_t{5};
       }
       case int64_t{112}:
+      case int64_t{253}:
+      case int64_t{254}:
+      case int64_t{255}:
+      case int64_t{257}:
+      case int64_t{258}:
       {
         return int64_t{6};
       }
@@ -1167,6 +1183,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{212}:
       case int64_t{213}:
       case int64_t{214}:
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      case int64_t{256}:
+      case int64_t{259}:
+      case int64_t{260}:
       {
         return int64_t{5};
       }
@@ -1960,20 +1983,53 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
       }
       case int64_t{82}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{116},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{83}:
+      case int64_t{85}:
+      case int64_t{91}:
+      case int64_t{99}:
+      case int64_t{100}:
+      case int64_t{101}:
+      case int64_t{102}:
       {
         return xa_enc_xx_raw(
           int64_t{102},
-          int64_t{235},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{82}:
+                {
+                  return int64_t{116};
+                }
+                case int64_t{83}:
+                {
+                  return int64_t{235};
+                }
+                case int64_t{85}:
+                {
+                  return int64_t{108};
+                }
+                case int64_t{91}:
+                {
+                  return int64_t{46};
+                }
+                case int64_t{99}:
+                {
+                  return int64_t{88};
+                }
+                case int64_t{100}:
+                {
+                  return int64_t{89};
+                }
+                case int64_t{101}:
+                {
+                  return int64_t{20};
+                }
+                default: break;
+              }
+            }
+            return int64_t{21};
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
@@ -1983,71 +2039,49 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       {
         return xa_enc_pmovmskb_raw(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
       }
-      case int64_t{85}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{108},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{86}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{242},
-          int64_t{88},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{87}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{242},
-          int64_t{92},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{88}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{242},
-          int64_t{89},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{89}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{242},
-          int64_t{94},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{90}:
+      case int64_t{94}:
+      case int64_t{117}:
       {
         return xa_enc_xx_raw(
           int64_t{242},
-          int64_t{81},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{91}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{46},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{86}:
+                {
+                  return int64_t{88};
+                }
+                case int64_t{87}:
+                {
+                  return int64_t{92};
+                }
+                case int64_t{88}:
+                {
+                  return int64_t{89};
+                }
+                case int64_t{89}:
+                {
+                  return int64_t{94};
+                }
+                case int64_t{90}:
+                {
+                  return int64_t{81};
+                }
+                case int64_t{94}:
+                {
+                  return int64_t{16};
+                }
+                default: break;
+              }
+            }
+            return int64_t{90};
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
@@ -2067,20 +2101,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       {
         return xa_enc_cvttsd2si_raw(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
       }
-      case int64_t{94}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{242},
-          int64_t{16},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{95}:
+      case int64_t{97}:
+      case int64_t{114}:
       {
         return xa_enc_pfx_xmem_raw(
-          int64_t{242},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{95}:
+                {
+                  return int64_t{242};
+                }
+                case int64_t{97}:
+                {
+                  return int64_t{102};
+                }
+                default: break;
+              }
+            }
+            return int64_t{243};
+          }(),
           int64_t{16},
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
@@ -2089,73 +2131,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
       }
       case int64_t{96}:
-      {
-        return xa_enc_pfx_xmem_raw(
-          int64_t{242},
-          int64_t{17},
-          al_nth(int64_t{3}, ins),
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{97}:
-      {
-        return xa_enc_pfx_xmem_raw(
-          int64_t{102},
-          int64_t{16},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins),
-          acc
-        );
-      }
       case int64_t{98}:
+      case int64_t{115}:
       {
         return xa_enc_pfx_xmem_raw(
-          int64_t{102},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{96}:
+                {
+                  return int64_t{242};
+                }
+                case int64_t{98}:
+                {
+                  return int64_t{102};
+                }
+                default: break;
+              }
+            }
+            return int64_t{243};
+          }(),
           int64_t{17},
           al_nth(int64_t{3}, ins),
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{99}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{88},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{100}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{89},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{101}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{20},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{102}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{21},
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
@@ -2196,23 +2194,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
       }
       case int64_t{108}:
-      {
-        return xa_enc_vex_yyy_raw(
-          int64_t{1},
-          int64_t{0},
-          int64_t{88},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins),
-          acc
-        );
-      }
       case int64_t{109}:
+      case int64_t{113}:
       {
         return xa_enc_vex_yyy_raw(
           int64_t{1},
           int64_t{0},
-          int64_t{89},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{108}:
+                {
+                  return int64_t{88};
+                }
+                case int64_t{109}:
+                {
+                  return int64_t{89};
+                }
+                default: break;
+              }
+            }
+            return int64_t{239};
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           al_nth(int64_t{3}, ins),
@@ -2253,75 +2257,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           acc
         );
       }
-      case int64_t{113}:
-      {
-        return xa_enc_vex_yyy_raw(
-          int64_t{1},
-          int64_t{0},
-          int64_t{239},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins),
-          acc
-        );
-      }
-      case int64_t{114}:
-      {
-        return xa_enc_pfx_xmem_raw(
-          int64_t{243},
-          int64_t{16},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          al_nth(int64_t{3}, ins),
-          acc
-        );
-      }
-      case int64_t{115}:
-      {
-        return xa_enc_pfx_xmem_raw(
-          int64_t{243},
-          int64_t{17},
-          al_nth(int64_t{3}, ins),
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{116}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{243},
-          int64_t{90},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{117}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{242},
-          int64_t{90},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{118}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{243},
-          int64_t{88},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{119}:
       {
         return xa_enc_xx_raw(
           int64_t{243},
-          int64_t{89},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{116}:
+                {
+                  return int64_t{90};
+                }
+                case int64_t{118}:
+                {
+                  return int64_t{88};
+                }
+                default: break;
+              }
+            }
+            return int64_t{89};
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
@@ -2644,40 +2602,182 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         );
       }
       case int64_t{152}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{111},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{153}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{109},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{154}:
+      case int64_t{168}:
+      case int64_t{179}:
+      case int64_t{181}:
+      case int64_t{192}:
+      case int64_t{193}:
+      case int64_t{194}:
+      case int64_t{195}:
+      case int64_t{199}:
+      case int64_t{201}:
+      case int64_t{203}:
+      case int64_t{204}:
+      case int64_t{205}:
+      case int64_t{206}:
+      case int64_t{208}:
+      case int64_t{209}:
       {
         return xa_enc_xx_raw(
           int64_t{102},
-          int64_t{254},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{152}:
+                {
+                  return int64_t{111};
+                }
+                case int64_t{153}:
+                {
+                  return int64_t{109};
+                }
+                case int64_t{154}:
+                {
+                  return int64_t{254};
+                }
+                case int64_t{168}:
+                {
+                  return int64_t{239};
+                }
+                case int64_t{179}:
+                {
+                  return int64_t{252};
+                }
+                case int64_t{181}:
+                {
+                  return int64_t{100};
+                }
+                case int64_t{192}:
+                {
+                  return int64_t{212};
+                }
+                case int64_t{193}:
+                {
+                  return int64_t{251};
+                }
+                case int64_t{194}:
+                {
+                  return int64_t{92};
+                }
+                case int64_t{195}:
+                {
+                  return int64_t{219};
+                }
+                case int64_t{199}:
+                {
+                  return int64_t{250};
+                }
+                case int64_t{201}:
+                {
+                  return int64_t{93};
+                }
+                case int64_t{203}:
+                {
+                  return int64_t{95};
+                }
+                case int64_t{204}:
+                {
+                  return int64_t{102};
+                }
+                case int64_t{205}:
+                {
+                  return int64_t{244};
+                }
+                case int64_t{206}:
+                {
+                  return int64_t{98};
+                }
+                case int64_t{208}:
+                {
+                  return int64_t{94};
+                }
+                default: break;
+              }
+            }
+            return int64_t{81};
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
         );
       }
-      case int64_t{179}:
+      case int64_t{169}:
+      case int64_t{170}:
+      case int64_t{198}:
+      case int64_t{200}:
+      case int64_t{202}:
       {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{252},
+        return xa_enc_0f_xx_raw(
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{169}:
+                {
+                  return int64_t{88};
+                }
+                case int64_t{170}:
+                {
+                  return int64_t{89};
+                }
+                case int64_t{198}:
+                {
+                  return int64_t{92};
+                }
+                case int64_t{200}:
+                {
+                  return int64_t{93};
+                }
+                default: break;
+              }
+            }
+            return int64_t{95};
+          }(),
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          acc
+        );
+      }
+      case int64_t{158}:
+      case int64_t{159}:
+      case int64_t{160}:
+      case int64_t{240}:
+      case int64_t{241}:
+      case int64_t{242}:
+      {
+        return xa_enc_0f38_xx_raw(
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{158}:
+                {
+                  return int64_t{203};
+                }
+                case int64_t{159}:
+                {
+                  return int64_t{204};
+                }
+                case int64_t{160}:
+                {
+                  return int64_t{205};
+                }
+                case int64_t{240}:
+                {
+                  return int64_t{200};
+                }
+                case int64_t{241}:
+                {
+                  return int64_t{201};
+                }
+                default: break;
+              }
+            }
+            return int64_t{202};
+          }(),
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
@@ -2715,18 +2815,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           acc
         );
       }
-      case int64_t{158}:
-      {
-        return xa_enc_0f38_xx_raw(int64_t{203}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{159}:
-      {
-        return xa_enc_0f38_xx_raw(int64_t{204}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{160}:
-      {
-        return xa_enc_0f38_xx_raw(int64_t{205}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
       case int64_t{239}:
       {
         return xa_enc_0f3a_xxi_raw(
@@ -2736,18 +2824,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_nth(int64_t{3}, ins),
           acc
         );
-      }
-      case int64_t{240}:
-      {
-        return xa_enc_0f38_xx_raw(int64_t{200}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{241}:
-      {
-        return xa_enc_0f38_xx_raw(int64_t{201}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{242}:
-      {
-        return xa_enc_0f38_xx_raw(int64_t{202}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
       }
       case int64_t{243}:
       {
@@ -2880,24 +2956,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           acc
         );
       }
-      case int64_t{168}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{239},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{169}:
-      {
-        return xa_enc_0f_xx_raw(int64_t{88}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{170}:
-      {
-        return xa_enc_0f_xx_raw(int64_t{89}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
       case int64_t{171}:
       {
         return xa_enc_vex_ymem_pp_raw(
@@ -2990,16 +3048,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           acc
         );
       }
-      case int64_t{181}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{100},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
       case int64_t{184}:
       {
         return xa_enc_xx_raw(
@@ -3015,138 +3063,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_enc_xx_raw(
           int64_t{242},
           int64_t{95},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{192}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{212},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{193}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{251},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{194}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{92},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{195}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{219},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{198}:
-      {
-        return xa_enc_0f_xx_raw(int64_t{92}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{199}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{250},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{200}:
-      {
-        return xa_enc_0f_xx_raw(int64_t{93}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{201}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{93},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{202}:
-      {
-        return xa_enc_0f_xx_raw(int64_t{95}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
-      }
-      case int64_t{203}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{95},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{204}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{102},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{205}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{244},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{206}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{98},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{208}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{94},
-          al_nth(int64_t{1}, ins),
-          al_nth(int64_t{2}, ins),
-          acc
-        );
-      }
-      case int64_t{209}:
-      {
-        return xa_enc_xx_raw(
-          int64_t{102},
-          int64_t{81},
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           acc
@@ -3264,36 +3180,65 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_enc_fpx_raw(op, ins, acc);
       }
       case int64_t{227}:
+      case int64_t{229}:
+      case int64_t{230}:
+      case int64_t{232}:
+      case int64_t{237}:
       {
-        return al_cons(xa_pk1(int64_t{236}), acc);
+        return al_cons(xa_pk1(
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{227}:
+                {
+                  return int64_t{236};
+                }
+                case int64_t{229}:
+                {
+                  return int64_t{237};
+                }
+                case int64_t{230}:
+                {
+                  return int64_t{238};
+                }
+                case int64_t{232}:
+                {
+                  return int64_t{239};
+                }
+                default: break;
+              }
+            }
+            return int64_t{244};
+          }()
+        ), acc);
       }
       case int64_t{228}:
-      {
-        return al_cons(xa_pk2(int64_t{102}, int64_t{237}), acc);
-      }
-      case int64_t{229}:
-      {
-        return al_cons(xa_pk1(int64_t{237}), acc);
-      }
-      case int64_t{230}:
-      {
-        return al_cons(xa_pk1(int64_t{238}), acc);
-      }
       case int64_t{231}:
-      {
-        return al_cons(xa_pk2(int64_t{102}, int64_t{239}), acc);
-      }
-      case int64_t{232}:
-      {
-        return al_cons(xa_pk1(int64_t{239}), acc);
-      }
       case int64_t{233}:
-      {
-        return al_cons(xa_pk2(int64_t{15}, int64_t{50}), acc);
-      }
       case int64_t{234}:
       {
-        return al_cons(xa_pk2(int64_t{15}, int64_t{48}), acc);
+        return al_cons([&]() -> AlVal {
+          const auto xar_case_k_2 = op;
+          if (al_is_int(xar_case_k_2)) {
+            switch (al_int(xar_case_k_2)) {
+              case int64_t{228}:
+              {
+                return xa_pk2(int64_t{102}, int64_t{237});
+              }
+              case int64_t{231}:
+              {
+                return xa_pk2(int64_t{102}, int64_t{239});
+              }
+              case int64_t{233}:
+              {
+                return xa_pk2(int64_t{15}, int64_t{50});
+              }
+              default: break;
+            }
+          }
+          return xa_pk2(int64_t{15}, int64_t{48});
+        }(), acc);
       }
       case int64_t{235}:
       {
@@ -3314,10 +3259,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           int64_t{199},
           (int64_t{248} | (r & int64_t{7}))
         ), acc);
-      }
-      case int64_t{237}:
-      {
-        return al_cons(xa_pk1(int64_t{244}), acc);
       }
       case int64_t{238}:
       {
@@ -3371,9 +3312,247 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return xa_enc_inst_raw_low(ins, vaddr, lbls, acc);
   } else if (op < int64_t{130}) {
     return xa_enc_inst_raw_mid(ins, vaddr, lbls, acc);
+  } else if (op >= int64_t{249}) {
+    return xa_enc_avx2_int_raw(op, ins, acc);
   } else {
     return xa_enc_inst_raw_high(ins, vaddr, lbls, acc);
   }
+}
+
+/// Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
+// local
+[[nodiscard]] AlVal xa_chk_u1(auto n, auto what) {
+  if (al_is_int(n) && (!al_is_f64(n)) && ((n == int64_t{0}) || (n == int64_t{1}))) {
+    return n;
+  } else {
+    throw std::runtime_error(al_str(al_cat("Invalid 0..1 lane immediate in ", what, ": ", al_str(n))));
+  }
+}
+
+/// Encode first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 (3-byte VEX).
+[[nodiscard]] AlVal xa_enc_avx2_int_raw(auto op, auto ins, auto acc) {
+  const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "avx2-int");
+  const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "avx2-int");
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      {
+        return xa_enc_vex_yyy_pp_raw(
+          int64_t{1},
+          int64_t{1},
+          int64_t{0},
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{249}:
+                {
+                  return int64_t{251};
+                }
+                case int64_t{250}:
+                {
+                  return int64_t{219};
+                }
+                case int64_t{251}:
+                {
+                  return int64_t{244};
+                }
+                default: break;
+              }
+            }
+            return int64_t{108};
+          }(),
+          d,
+          s,
+          xa_chk_reg16(al_nth(int64_t{3}, ins), "avx2-int"),
+          acc
+        );
+      }
+      case int64_t{253}:
+      case int64_t{254}:
+      {
+        const auto b1 = xa_vex_b1(int64_t{0}, xa_reg_hi(s), int64_t{1});
+        const auto b2 = xa_vex_b2_pp(int64_t{0}, d, int64_t{1}, int64_t{1});
+        const auto mrm = xa_modrm(int64_t{3}, ((op == int64_t{253}) ? int64_t{2} : int64_t{6}), xa_reg_lo(s));
+        const auto ib = xa_chk_u8(al_nth(int64_t{3}, ins), "vpsrlq/vpsllq");
+        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{115}, mrm, ib), acc);
+      }
+      case int64_t{255}:
+      {
+        const auto b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s), int64_t{1});
+        const auto b2 = xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, int64_t{1});
+        const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s));
+        const auto ib = xa_chk_u8(al_nth(int64_t{3}, ins), "vpshufd");
+        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{112}, mrm, ib), acc);
+      }
+      case int64_t{256}:
+      {
+        return xa_enc_vex_yy_pp_raw(int64_t{2}, int64_t{1}, int64_t{89}, d, s, acc);
+      }
+      case int64_t{257}:
+      {
+        const auto s2 = xa_chk_reg16(al_nth(int64_t{3}, ins), "vinserti128");
+        const auto ib = xa_chk_u1(al_nth(int64_t{4}, ins), "vinserti128");
+        const auto b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), int64_t{3});
+        const auto b2 = xa_vex_b2_pp(int64_t{0}, s, int64_t{1}, int64_t{1});
+        const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s2));
+        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{56}, mrm, ib), acc);
+      }
+      case int64_t{258}:
+      {
+        const auto ib = xa_chk_u1(al_nth(int64_t{3}, ins), "vextracti128");
+        const auto b1 = xa_vex_b1(xa_reg_hi(s), xa_reg_hi(d), int64_t{3});
+        const auto b2 = xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, int64_t{1});
+        const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(s), xa_reg_lo(d));
+        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{57}, mrm, ib), acc);
+      }
+      case int64_t{259}:
+      {
+        return xa_enc_vex_rrr_pp_raw(
+          int64_t{1},
+          int64_t{1},
+          int64_t{1},
+          int64_t{0},
+          int64_t{110},
+          d,
+          int64_t{0},
+          s,
+          acc
+        );
+      }
+      case int64_t{260}:
+      {
+        return xa_enc_vex_rrr_pp_raw(
+          int64_t{1},
+          int64_t{1},
+          int64_t{1},
+          int64_t{0},
+          int64_t{126},
+          s,
+          int64_t{0},
+          d,
+          acc
+        );
+      }
+      default: break;
+    }
+  }
+  return xa_x64_mir_unknown_err(op);
+}
+
+/// Render first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 in Intel-syntax GAS (same bounds as encoder).
+[[nodiscard]] AlVal xa_gas_avx2_int(auto op, auto ins) {
+  const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "avx2-int");
+  const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "avx2-int");
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{249}:
+      case int64_t{250}:
+      case int64_t{251}:
+      case int64_t{252}:
+      {
+        return xa_gas_yyy(
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{249}:
+                {
+                  return "  vpsubq ";
+                }
+                case int64_t{250}:
+                {
+                  return "  vpand ";
+                }
+                case int64_t{251}:
+                {
+                  return "  vpmuludq ";
+                }
+                default: break;
+              }
+            }
+            return "  vpunpcklqdq ";
+          }(),
+          d,
+          s,
+          xa_chk_reg16(al_nth(int64_t{3}, ins), "avx2-int")
+        );
+      }
+      case int64_t{253}:
+      case int64_t{254}:
+      case int64_t{255}:
+      {
+        return xa_cat5(
+          [&]() -> AlVal {
+            const auto xar_case_k_2 = op;
+            if (al_is_int(xar_case_k_2)) {
+              switch (al_int(xar_case_k_2)) {
+                case int64_t{253}:
+                {
+                  return "  vpsrlq ";
+                }
+                case int64_t{254}:
+                {
+                  return "  vpsllq ";
+                }
+                default: break;
+              }
+            }
+            return "  vpshufd ";
+          }(),
+          xa_ymm_name(d),
+          ", ",
+          xa_ymm_name(s),
+          xa_cat3(", ", al_str(xa_chk_u8(al_nth(int64_t{3}, ins), "avx2-int")), "\n")
+        );
+      }
+      case int64_t{256}:
+      {
+        return xa_cat5("  vpbroadcastq ", xa_ymm_name(d), ", ", xa_xmm_name(s), "\n");
+      }
+      case int64_t{257}:
+      {
+        return xa_cat5(
+          "  vinserti128 ",
+          xa_ymm_name(d),
+          ", ",
+          xa_ymm_name(s),
+          xa_cat5(
+            ", ",
+            xa_xmm_name(xa_chk_reg16(al_nth(int64_t{3}, ins), "vinserti128")),
+            ", ",
+            al_str(xa_chk_u1(al_nth(int64_t{4}, ins), "vinserti128")),
+            "\n"
+          )
+        );
+      }
+      case int64_t{258}:
+      {
+        return xa_cat5(
+          "  vextracti128 ",
+          xa_xmm_name(d),
+          ", ",
+          xa_ymm_name(s),
+          xa_cat3(", ", al_str(xa_chk_u1(al_nth(int64_t{3}, ins), "vextracti128")), "\n")
+        );
+      }
+      case int64_t{259}:
+      {
+        return xa_cat5("  vmovq ", xa_xmm_name(d), ", ", xa_reg_name(s), "\n");
+      }
+      case int64_t{260}:
+      {
+        return xa_cat5("  vmovq ", xa_reg_name(d), ", ", xa_xmm_name(s), "\n");
+      }
+      default: break;
+    }
+  }
+  return xa_x64_mir_unknown_err(op);
 }
 
 /// Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
@@ -3457,9 +3636,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
+/// Assert that a register number lies in 0..15 (exact integer, never f64) before emitting REX/ModRM bits.
 [[nodiscard]] AlVal xa_chk_reg16(auto r, auto what) {
-  if ((r >= int64_t{0}) && (r <= int64_t{15})) {
+  if (al_is_int(r) && (!al_is_f64(r)) && (r >= int64_t{0}) && (r <= int64_t{15})) {
     return r;
   } else {
     throw std::runtime_error(al_str(al_cat(what, ": register out of range 0..15: ", al_str(r))));
@@ -3674,7 +3853,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
 [[nodiscard]] AlVal xa_chk_u8(auto n, auto what) {
-  if (al_is_int(n) && (n >= int64_t{0}) && (n <= int64_t{255})) {
+  if (al_is_int(n) && (!al_is_f64(n)) && (n >= int64_t{0}) && (n <= int64_t{255})) {
     return n;
   } else {
     throw std::runtime_error(al_str(al_cat("Invalid u8 immediate in ", what, ": ", al_str(n))));
@@ -8153,6 +8332,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{148}:
       case int64_t{163}:
       case int64_t{183}:
+      case int64_t{260}:
       {
         const auto d = al_nth(int64_t{1}, ins);
         return (!(al_equal(d, int64_t{4}) || al_equal(d, int64_t{5})));

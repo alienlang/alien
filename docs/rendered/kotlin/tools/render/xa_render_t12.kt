@@ -118,10 +118,10 @@ fun xarT12LenVarP(x: Any?, stbl: Any?, tpset: Any?): Boolean {
     return (symbolp(x) &&
         x != null &&
         !(x == true) &&
-        run {
+        (run {
             val nm = stringDowncase(x.toString())
-            ((tpset != null && tpset.containsKey(nm)) || xarAllTparamsHasP(nm, stbl) != null)
-        } != null)
+            ((tpset != null && tpset.containsKey(nm)) || (xarAllTparamsHasP(nm, stbl)) != null)
+        }) != null)
 }
 
 // Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
@@ -132,7 +132,7 @@ fun xarT12VecTailLenSym(args: Any?, stbl: Any?, tpset: Any?): String {
             xarT12LenVarP(slot, stbl, tpset) -> {
                 return slot.toString()
             }
-            xarT21CompoundLenP(slot, stbl, tpset) != null -> {
+            (xarT21CompoundLenP(slot, stbl, tpset)) != null -> {
                 return xarT21LenRawStr(slot)
             }
             else -> {
@@ -152,7 +152,7 @@ fun xarT12PrimVecLenSym(args: Any?, stbl: Any?, tpset: Any?): String {
             xarT12LenVarP(slot, stbl, tpset) -> {
                 return slot.toString()
             }
-            xarT21CompoundLenP(slot, stbl, tpset) != null -> {
+            (xarT21CompoundLenP(slot, stbl, tpset)) != null -> {
                 return xarT21LenRawStr(slot)
             }
             else -> {
@@ -304,7 +304,7 @@ fun xarT12StripLenTps(tps: Any?, lens: Any?, acc: Any?): Any? {
         tps == null -> {
             return reverse(acc)
         }
-        xarStrInListP(tps.first, lens) != null -> {
+        (xarStrInListP(tps.first, lens)) != null -> {
             return xarT12StripLenTps(tps.second, lens, acc)
         }
         else -> {
@@ -369,7 +369,7 @@ fun xarT12AtomicBaseP(nm: String): Boolean {
 // A refinement base names a non-parameterized type: an atomic type, a 0-arity user type, or another
 // refinement alias.
 fun xarT12RefineBaseOkP(nm: String, stbl: Any?, modCtx: Any?): Boolean {
-    return (xarT12AtomicBaseP(nm) || xarHasZeroTypeInCtxP(nm, stbl, modCtx) != null)
+    return (xarT12AtomicBaseP(nm) || (xarHasZeroTypeInCtxP(nm, stbl, modCtx)) != null)
 }
 
 // Every element of a list is a pair: the shape that tells a refinement's predicates apart from the

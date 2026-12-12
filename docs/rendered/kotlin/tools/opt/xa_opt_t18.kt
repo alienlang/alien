@@ -84,7 +84,7 @@ fun xaoT18CollectRecPatVars(args: Any?, acc: Any?): Any? {
                         (n == 3L && xaoT18OptKwP(cadr(el))) -> {
                             xaoCollectMatchSubpatVars(nth(2L, el), acc)
                         }
-                        (n == 4L && xaoT18OptKwP(cadr(el)) && xaoNonNilSymP(nth(2L, el)) != null) -> {
+                        (n == 4L && xaoT18OptKwP(cadr(el)) && (xaoNonNilSymP(nth(2L, el))) != null) -> {
                             val bx = nth(2L, el)
                             val blow = stringDowncase(bx.toString())
                             if (blow == "_" || blow == "t" || blow == "nil") {
@@ -223,7 +223,7 @@ fun xaoT18ParseSome(expr: Any?, tctx: Any?): Any? {
                                 }
                             }
                             pairp(bnds.first) -> {
-                                if (xaoValidLetBindsWithP(bnds, null, tctx) != null && xaoT18SomeBndsVarsOkP(bnds)) {
+                                if ((xaoValidLetBindsWithP(bnds, null, tctx)) != null && xaoT18SomeBndsVarsOkP(bnds)) {
                                     Pair(null, bnds)
                                 } else {
                                     null
@@ -411,7 +411,7 @@ fun xaoT18PatWalkRec(args: Any?, ctors: Any?, aliases: Any?, acc: Any?): Any? {
                         (n == 3L && xaoT18OptKwP(cadr(el))) -> {
                             xaoPatWalk(nth(2L, el), null, null, null, null, ctors, aliases, acc)
                         }
-                        (n == 4L && xaoT18OptKwP(cadr(el)) && xaoNonNilSymP(nth(2L, el)) != null) -> {
+                        (n == 4L && xaoT18OptKwP(cadr(el)) && (xaoNonNilSymP(nth(2L, el))) != null) -> {
                             val bx = nth(2L, el)
                             val blow = stringDowncase(bx.toString())
                             if (blow == "_" || blow == "t" || blow == "nil") {
@@ -754,14 +754,14 @@ fun xaoT18VstepPat(p1: Any?, p2: Any?, ruleName: Any?, dir: Any?, lawMap: Any?, 
             xaoProperListP(p2) != null &&
             xaoNonNilSymP(p1.first) != null &&
             p1.first == p2.first &&
-            xaoListLenEq(p1, xaoProperListLen(p2)) != null) -> {
+            (xaoListLenEq(p1, xaoProperListLen(p2))) != null) -> {
             return null
         }
         (p1.first == "quote" || p1.first == "__xa_vec_lit") -> {
             return null
         }
         xaoT18TyPatP(p1) -> {
-            return (xaoListLenEq(p1, 3L) != null &&
+            return ((xaoListLenEq(p1, 3L)) != null &&
                 nth(2L, p1) == nth(2L, p2) &&
                 xaoT18VstepPat(cadr(p1), cadr(p2), ruleName, dir, lawMap, impureFns, shadow, intVars, tctx))
         }
@@ -785,7 +785,7 @@ private fun xaoT18VstepRecField(f1: Any?, f2: Any?, ruleName: Any?, dir: Any?, l
         pairp(f2) &&
         xaoProperListP(f1) != null &&
         xaoProperListP(f2) != null &&
-        xaoListLenEq(f1, xaoProperListLen(f2)) != null &&
+        (xaoListLenEq(f1, xaoProperListLen(f2))) != null &&
         f1.first == f2.first)) {
         return null
     } else {
@@ -852,18 +852,18 @@ fun xaoT18VstepSome(hd: Any?, from: Any?, to_2: Any?, ruleName: Any?, dir: Any?,
                 val (bsh, biv) = xaoLetstarFinalEnvsCtx(b1, shadow, iv0, muts, tctx)
                 val d = xaoFindSingleDiffPrefix(bd1, bd2, biv, null)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, bsh, rec[2], tctx)
-                    } != null)
+                    }) != null)
             }
             (bd1 == bd2 && el1 == el2) -> {
                 val d = xaoFindLetstarBindDiffCtx(b1, b2, shadow, iv0, muts, null, tctx)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, rec[2], rec[3], tctx)
-                    } != null)
+                    }) != null)
             }
             else -> {
                 return null
@@ -913,10 +913,10 @@ fun xaoT18VstepIfmatch(hd: Any?, from: Any?, to_2: Any?, ruleName: Any?, dir: An
                 val civ = xaoMatchClauseIv(p1, s1, scrutK, shadow, iv1, tctx)
                 val d = xaoFindSingleDiffPrefix(bd1, bd2, civ, null)
                 return (d != null &&
-                    run {
+                    (run {
                         val rec = d.second
                         xaoVerifyOneStepCtxEff(rec[0], rec[1], ruleName, dir, lawMap, impureFns, csh, rec[2], tctx)
-                    } != null)
+                    }) != null)
             }
             else -> {
                 return null

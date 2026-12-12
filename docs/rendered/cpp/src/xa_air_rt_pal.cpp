@@ -1192,6 +1192,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_sym("if"),
               sexp(al_sym("!="), sexp(al_sym("and"), al_sym("pal_flags"), int64_t{512}), int64_t{0}),
               sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("out"), int64_t{2048}))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("pal_flags"), int64_t{1024}), int64_t{0}),
+              sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("out"), int64_t{131072}))
             )
           ),
           sexp(
@@ -1235,6 +1240,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_sym("if"),
               sexp(al_sym("!="), sexp(al_sym("and"), al_sym("pal_flags"), int64_t{512}), int64_t{0}),
               sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("out"), int64_t{128}))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("pal_flags"), int64_t{1024}), int64_t{0}),
+              sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("out"), int64_t{256}))
             )
           ),
           sexp(
@@ -1278,6 +1288,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_sym("if"),
               sexp(al_sym("!="), sexp(al_sym("and"), al_sym("pal_flags"), int64_t{512}), int64_t{0}),
               sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("out"), int64_t{128}))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("pal_flags"), int64_t{1024}), int64_t{0}),
+              sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("out"), int64_t{256}))
             )
           )
         ),
@@ -8220,6 +8235,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_sym("if"),
               sexp(al_sym("!="), sexp(al_sym("and"), al_sym("lfl"), int64_t{16384}), int64_t{0}),
               sexp(al_sym("set!"), al_sym("pfl"), sexp(al_sym("or"), al_sym("pfl"), int64_t{256}))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("and"), al_sym("lfl"), int64_t{256}), int64_t{0}),
+              sexp(al_sym("set!"), al_sym("pfl"), sexp(al_sym("or"), al_sym("pfl"), int64_t{1024}))
             ),
             sexp(
               al_sym("let*"),

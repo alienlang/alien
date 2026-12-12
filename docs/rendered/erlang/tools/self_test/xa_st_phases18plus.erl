@@ -2798,6 +2798,16 @@ xat_p21_defmacro_run(Dm, Cfg, Td) ->
                                     ("def p21m_plus10")(),
                                     "Phase21 CLI --render py defmacro"
                                 ),
+                                a__fail(
+                                    Cli("--compiler", Comp, "--render", "py", "--file", Lp, "--out", Lp),
+                                    ("aliases")(),
+                                    "Phase21 CLI --render --out input alias rejected"
+                                ),
+                                a__fail(
+                                    Cli("--compiler", Comp, "--lean", "--file", Lp, "--out", Lp),
+                                    ("aliases")(),
+                                    "Phase21 CLI --lean --out input alias rejected"
+                                ),
                                 a__ok(
                                     Cli("--compiler", Comp, "--verify-native", "--file", VnatLp),
                                     ("[VERIFIED-NATIVE]")(),

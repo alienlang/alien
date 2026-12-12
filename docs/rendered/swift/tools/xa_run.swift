@@ -14,16 +14,16 @@ func xaCliMain() -> Int64 {
             e(xarErr(e, 2)),
             (opts(xarParseArgsLoop(args, xarDefaultOpts())))(),
             ({
-                if opts["help", default: nil] != nil {
+                if (opts["help", default: nil]) != nil {
                     return xarPrintHelp()
-                } else if opts["self-test", default: nil] != nil {
+                } else if (opts["self-test", default: nil]) != nil {
                     let selfExe = xarRealSelfExe(argv0)
                     let selfDir = (xarAbsPathP(selfExe) != nil ? xarDirname(selfExe) : "")
                     let mnts = xarLoadMountinfo()
                     return xarRunSelfTest(opts, selfExe, selfDir, mnts)
-                } else if (opts["strict-types", default: nil] != nil && opts["no-typecheck", default: nil] != nil) {
+                } else if ((opts["strict-types", default: nil]) != nil && (opts["no-typecheck", default: nil]) != nil) {
                     return xarErr("--strict-types cannot be combined with --no-typecheck", 2)
-                } else if (opts["build-only", default: nil] != nil && opts["no-cache", default: nil] != nil) {
+                } else if ((opts["build-only", default: nil]) != nil && (opts["no-cache", default: nil]) != nil) {
                     return xarErr("--build-only cannot be combined with --no-cache", 2)
                 } else if (opts["script", default: nil]) == nil {
                     return xarErr("missing <script.aln> (use --help for usage)", 2)
@@ -59,8 +59,8 @@ func xaCliMain() -> Int64 {
                                     (libDir(xarResolveLibDir(opts["lib-dir", default: nil], repoRoot)))(),
                                     ({
                                         let envNoCache = xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE") == "1"
-                                        let noCache = (opts["no-cache", default: nil] != nil ||
-                                            (envNoCache != nil && !(opts["build-only", default: nil] != nil)))
+                                        let noCache = ((opts["no-cache", default: nil]) != nil ||
+                                            (envNoCache != nil && !((opts["build-only", default: nil]) != nil)))
                                         if noCache != nil {
                                             return xarRunNoCache(opts, cli, compiler, libDir)
                                         } else {

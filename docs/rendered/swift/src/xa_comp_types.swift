@@ -148,7 +148,7 @@ func xaTypF64TestVars(_ stk: Any?, _ env: Any?, _ funs: Any?, _ mset: Any?, _ ac
                 let tgt = (symbolp(args.0) ? xaTypScalarPredFact(name, truth) : nil)
                 if !(isnot != nil || tgt != nil) {
                     return xaTypF64TestVars(rem, env, funs, mset, acc)
-                } else if (!(isAl != nil) && (xaSbHasP(hn, env) != nil || xaSbHasP(hn, funs) != nil)) {
+                } else if (!(isAl != nil) && ((xaSbHasP(hn, env)) != nil || (xaSbHasP(hn, funs)) != nil)) {
                     return xaTypF64TestVars(rem, env, funs, mset, acc)
                 } else if isnot != nil {
                     return xaTypF64TestVars(((args.0, truth == nil), rem), env, funs, mset, acc)
@@ -159,7 +159,7 @@ func xaTypF64TestVars(_ stk: Any?, _ env: Any?, _ funs: Any?, _ mset: Any?, _ ac
                         env,
                         funs,
                         mset,
-                        ((xaSbHasP(vn, env) != nil && (xaSbHasP(vn, mset)) == nil) ? ((vn, tgt), acc) : acc)
+                        (((xaSbHasP(vn, env)) != nil && (xaSbHasP(vn, mset)) == nil) ? ((vn, tgt), acc) : acc)
                     )
                 }
             } else {
@@ -187,7 +187,7 @@ func xaTypPredRefineOne(_ tp: Any?, _ tgt: Any?) -> Any? {
     } else if tgt == "f64" {
         if (tp == 1 ||
             (stringp(tp) &&
-                !(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num") != nil))) {
+                !((xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num")) != nil))) {
             return "dead"
         } else {
             return "f64"
@@ -199,7 +199,7 @@ func xaTypPredRefineOne(_ tp: Any?, _ tgt: Any?) -> Any? {
             return "int"
         } else if stringp(tp) == nil {
             return "int"
-        } else if xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__") != nil {
+        } else if (xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) != nil {
             return "int"
         } else {
             return "dead"
@@ -211,7 +211,7 @@ func xaTypPredRefineOne(_ tp: Any?, _ tgt: Any?) -> Any? {
             return 1
         } else if stringp(tp) == nil {
             return 1
-        } else if xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__") != nil {
+        } else if (xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) != nil {
             return 1
         } else {
             return "dead"
@@ -322,14 +322,14 @@ func xaTypStructMatchAlwaysTrueP(_ test: Any?, _ env: Any?, _ state: Any?) -> An
     } else {
         let vnm = pr.0
         let sn = pr.1
-        let hit = (xaSbHasP(vnm, nth(3, state)) != nil ? nil : xaAvlGet(vnm, env))
+        let hit = ((xaSbHasP(vnm, nth(3, state))) != nil ? nil : xaAvlGet(vnm, env))
         return (hit != nil && hit.1 == "struct:" + sn)
     }
 }
 
 /// Applies float facts to the selected branch of a test, pruning unreachable `else` branches of `match` struct checks.
 func xaTypF64TestEnv(_ test: Any?, _ truth: Any?, _ env: Any?, _ state: Any?) -> Any? {
-    if (truth == nil && xaTypStructMatchAlwaysTrueP(test, env, state) != nil) {
+    if (truth == nil && (xaTypStructMatchAlwaysTrueP(test, env, state)) != nil) {
         return nil
     } else {
         return xaTypF64Refine(xaTypF64TestVars([(test, truth)], env, nth(5, state), nth(3, state), nil), env)
@@ -383,7 +383,7 @@ func xaGtypStructMatchAlwaysTrueP(_ test: Any?, _ env: Any?, _ state: Any?, _ su
     } else {
         let vnm = pr.0
         let sn = pr.1
-        let hit = (xaSbHasP(vnm, state[4]) != nil ? nil : xaAvlGet(vnm, env.0))
+        let hit = ((xaSbHasP(vnm, state[4])) != nil ? nil : xaAvlGet(vnm, env.0))
         let cur = (hit == nil ? nil : xaGtypDeref(hit.1, subst))
         return (cur == "struct:" + sn || (pairp(cur) && cur.0 == "g" && nth(1, cur) == sn))
     }
@@ -392,7 +392,7 @@ func xaGtypStructMatchAlwaysTrueP(_ test: Any?, _ env: Any?, _ state: Any?, _ su
 /// Applies float facts after resolving any substitutions already established by the test, and prunes
 /// unreachable `else` branches of `match`-generated struct checks when the scrutinee already has that struct type.
 func xaGtypF64TestEnv(_ test: Any?, _ truth: Any?, _ env: Any?, _ state: Any?, _ subst: Any?) -> Any? {
-    if (truth == nil && xaGtypStructMatchAlwaysTrueP(test, env, state, subst) != nil) {
+    if (truth == nil && (xaGtypStructMatchAlwaysTrueP(test, env, state, subst)) != nil) {
         return nil
     } else {
         return xaGtypF64Refine(xaTypF64TestVars([(test, truth)], env.0, state[1], state[4], nil), env, subst)
@@ -529,7 +529,7 @@ func xaTypCondLocalNeverNilP(_ test: Any?, _ env: Any?, _ state: Any?, _ `defer`
                 (`defer` != nil &&
                     xaTypIsOptP(hit.1) != nil &&
                     stypes != nil &&
-                    xaSbHasP(" ?has_gen", stypes) != nil)))
+                    (xaSbHasP(" ?has_gen", stypes)) != nil)))
     }
 }
 
@@ -551,7 +551,7 @@ func xaTypCondExprs(_ cls: Any?, _ env: Any?, _ state: Any?, _ acc: Any?, _ exh:
             let branch = xaTypF64TestEnv(test, true, env, state)
             let next = xaTypF64TestEnv(test, nil, env, state)
             let nacc = (branch != nil ? ((xaTypLastExpr(cl.1), branch.1), acc) : acc)
-            if (next == nil || xaTypCondCatchAllP(test, env, nth(5, state)) != nil) {
+            if (next == nil || (xaTypCondCatchAllP(test, env, nth(5, state))) != nil) {
                 return reverse(nacc)
             } else {
                 return xaTypCondExprs(
@@ -559,7 +559,7 @@ func xaTypCondExprs(_ cls: Any?, _ env: Any?, _ state: Any?, _ acc: Any?, _ exh:
                     next.1,
                     state,
                     nacc,
-                    (exh != nil || xaTypCondLocalNeverNilP(test, env, state, nil) != nil)
+                    (exh != nil || (xaTypCondLocalNeverNilP(test, env, state, nil)) != nil)
                 )
             }
         }
@@ -822,7 +822,7 @@ func xaTypBodyIsRawI64CtorP(_ body: Any?) -> Any? {
 func xaTypStypesHasRi64RefP(_ fname: Any?, _ body: Any?, _ stypes: Any?) -> Any? {
     if xaTypBodyIsRawI64RefP(body) == nil {
         return nil
-    } else if (stypes != nil && xaSbHasP(" ?ri64_tracked", stypes) != nil) {
+    } else if (stypes != nil && (xaSbHasP(" ?ri64_tracked", stypes)) != nil) {
         return (xaSbGetVal(" ?ri64ref:" + fname, stypes)) != nil
     } else {
         return true
@@ -833,7 +833,7 @@ func xaTypStypesHasRi64RefP(_ fname: Any?, _ body: Any?, _ stypes: Any?) -> Any?
 func xaTypStypesHasRi64CtorP(_ fname: Any?, _ body: Any?, _ stypes: Any?) -> Any? {
     if xaTypBodyIsRawI64CtorP(body) == nil {
         return nil
-    } else if (stypes != nil && xaSbHasP(" ?ri64_tracked", stypes) != nil) {
+    } else if (stypes != nil && (xaSbHasP(" ?ri64_tracked", stypes)) != nil) {
         return (xaSbGetVal(" ?ri64ctor:" + fname, stypes)) != nil
     } else {
         return true
@@ -877,7 +877,9 @@ func xaTypEvalFnRet(_ hn: Any?, _ kstk: Any?, _ state: Any?) -> Any? {
     let fhit = xaSbGetVal(hn, nth(1, state))
     let rt = (fhit == nil ? 0 : fhit.1)
     if !(rt == 0) {
-        if ((nth(4, state)) != nil && rt == 1 && xaTypFnIsRawI64P(hn, nth(5, state), nth(2, state)) != nil) {
+        if ((nth(4, state)) != nil &&
+            rt == 1 &&
+            (xaTypFnIsRawI64P(hn, nth(5, state), nth(2, state))) != nil) {
             return xaTypCont(0, kstk, state)
         } else {
             return xaTypCont(rt, kstk, state)
@@ -902,7 +904,7 @@ func xaTypEvalCall(_ hn0: Any?, _ args: Any?, _ env: Any?, _ kstk: Any?, _ state
         return xaTypCont(xaNtCastCode(args, nth(2, state), state.0), kstk, state)
     } else if (xaSbHasP(hn0, env)) != nil {
         return xaTypCont(0, kstk, state)
-    } else if xaSbHasP(hn0, nth(5, state)) != nil {
+    } else if (xaSbHasP(hn0, nth(5, state))) != nil {
         let fhit = xaSbGetVal(hn0, nth(1, state))
         let rt = (fhit == nil ? 0 : fhit.1)
         if (rt == 0 &&
@@ -953,13 +955,13 @@ func xaTypEvalCall(_ hn0: Any?, _ args: Any?, _ env: Any?, _ kstk: Any?, _ state
             return xaTypEval(args.0, env, ([6, nth(1, args)], kstk), state)
         } else if (hn == "put" && argc == 3) {
             return xaTypEval(args.0, env, ([7, args, env], kstk), state)
-        } else if (xaStrIn(hn, "get", "map-get") != nil && argc == 2 && xaRecKwLitP(nth(1, args)) != nil) {
+        } else if ((xaStrIn(hn, "get", "map-get")) != nil && argc == 2 && (xaRecKwLitP(nth(1, args))) != nil) {
             return xaTypEval(args.0, env, ([15, String(nth(1, nth(1, args)))], kstk), state)
         } else if (hn == "int" && argc == 1) {
             return xaTypEval(args.0, env, ([8], kstk), state)
         } else if (argc == 2 && (hn == "+" || hn == "-" || hn == "*" || hn == "/")) {
             return xaTypEval(args.0, env, ([9, nth(1, args), env], kstk), state)
-        } else if xaVluBiP(hn, argc) != nil {
+        } else if (xaVluBiP(hn, argc)) != nil {
             return xaTypEval(
                 args.0,
                 env,
@@ -1014,7 +1016,7 @@ func xaTypAnnWiden(_ d: Any?, _ val: Any?) -> Any? {
             return val
         }
     } else if d == "num" {
-        if (val == 1 || (stringp(val) && xaStrIn(val, "int", "num", "f64", "float") != nil)) {
+        if (val == 1 || (stringp(val) && (xaStrIn(val, "int", "num", "f64", "float")) != nil)) {
             return "num"
         } else {
             return val
@@ -1114,7 +1116,7 @@ func xaTypEval(_ expr: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?) -> Any? {
                 return xaTypCont(xaTypQuoteType(args.0), kstk, state)
             } else if hn == "__xa_vec_lit" {
                 return xaTypCont(
-                    (xaTypNullaryAdtLiteral(args, nth(0, state), nth(2, state)) != nil || "vec" != nil),
+                    ((xaTypNullaryAdtLiteral(args, nth(0, state), nth(2, state))) != nil || "vec" != nil),
                     kstk,
                     state
                 )
@@ -1129,11 +1131,11 @@ func xaTypEval(_ expr: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?) -> Any? {
                     return xaTypEvalMtyMarker(args, env, kstk, state)
                 } else if xaTrdynMspec(args) != nil {
                     return xaTypCont(0, kstk, state)
-                } else if xaTypMfldHint(args, env, state) != nil {
+                } else if (xaTypMfldHint(args, env, state)) != nil {
                     return xaTypCont(xaTypMfldHint(args, env, state), kstk, state)
-                } else if xaTypMfldCall(args, env) != nil {
+                } else if (xaTypMfldCall(args, env)) != nil {
                     return xaTypEval(xaTypMfldCall(args, env), env, kstk, state)
-                } else if (pairp(args.1) && pairp(args.1.1) && xaCcCopyTagP(nth(2, args)) != nil) {
+                } else if (pairp(args.1) && pairp(args.1.1) && (xaCcCopyTagP(nth(2, args))) != nil) {
                     return xaTypEval(nth(1, nth(2, args)), env, kstk, state)
                 } else if pairp(args.1) {
                     let d = (pairp(args.1.1) ? xaTypAnnNumName(nth(2, args), state) : nil)
@@ -1507,8 +1509,8 @@ func xaTypInferRound(_ names: Any?, _ funs: Any?, _ ftypes: Any?, _ stypes: Any?
 /// Expected argument-type table for `f32-vec`, `i32-vec`, and `u8-vec` builtins indexed by call arity and
 /// argument position.
 func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
-    if ((argc == 1 && xaStrIn(hn, "f32-vec-len", "f32-vec-sum") != nil) ||
-        (argc == 2 && xaStrIn(hn, "f32-vec-dot", "f32-vec-add") != nil)) {
+    if ((argc == 1 && (xaStrIn(hn, "f32-vec-len", "f32-vec-sum")) != nil) ||
+        (argc == 2 && (xaStrIn(hn, "f32-vec-dot", "f32-vec-add")) != nil)) {
         return "f32-vec"
     } else if (argc == 2 && hn == "f32-vec-scale") {
         if idx == 0 {
@@ -1530,8 +1532,8 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return 0
         }
-    } else if ((argc == 1 && xaStrIn(hn, "i32-vec-len", "i32-vec-sum") != nil) ||
-        (argc == 2 && xaStrIn(hn, "i32-vec-add", "i32-vec-dot") != nil)) {
+    } else if ((argc == 1 && (xaStrIn(hn, "i32-vec-len", "i32-vec-sum")) != nil) ||
+        (argc == 2 && (xaStrIn(hn, "i32-vec-add", "i32-vec-dot")) != nil)) {
         return "i32-vec"
     } else if ((argc == 2 && hn == "i32-vec-ref") || (argc == 3 && hn == "i32-vec-set")) {
         if idx == 0 {
@@ -1541,12 +1543,12 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         }
     } else if (argc == 2 && hn == "i32-vec-make") {
         return 1
-    } else if (argc == 1 && xaStrIn(hn, "u8-vec-len", "u8-vec-sum") != nil) {
+    } else if (argc == 1 && (xaStrIn(hn, "u8-vec-len", "u8-vec-sum")) != nil) {
         return "u8-vec"
     } else if ((argc == 2 &&
-            xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at") != nil) ||
+            (xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at")) != nil) ||
         (argc == 3 &&
-            xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find") != nil) ||
+            (xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find")) != nil) ||
         (argc == 4 && hn == "u8-vec-fill")) {
         if idx == 0 {
             return "u8-vec"
@@ -1571,7 +1573,7 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return 1
         }
-    } else if (argc == 5 && xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range") != nil) {
+    } else if (argc == 5 && (xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range")) != nil) {
         if (idx == 0 || idx == 2) {
             return "u8-vec"
         } else {
@@ -1665,11 +1667,11 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
 /// Recognize the arity of each strbuf append for typing and ownership transfer.
 func xaStrbufUpdateP(_ hn: Any?, _ argc: Any?) -> Any? {
     return ((argc == 2 &&
-            (xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!") != nil ||
+            ((xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")) != nil ||
                 xaWordPushP(hn) != nil ||
                 xaWordPushfP(hn) != nil)) ||
         (argc == ((hn == "strbuf-push-backref!" ? 3 : 4)) &&
-            xaStrIn(hn, "strbuf-push-slice!", "strbuf-push-backref!") != nil))
+            (xaStrIn(hn, "strbuf-push-slice!", "strbuf-push-backref!")) != nil))
 }
 
 /// Filters builtin signatures by initial byte before checking arity and argument position.
@@ -1684,14 +1686,14 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             } else if (argc == 1 && hn == "ext-bytes-len") {
                 return "ext-bytes"
             } else if (argc == 2 &&
-                xaStrIn(
+                (xaStrIn(
                     hn,
                     "ext-bytes-u8-at",
                     "ext-bytes-u16-at",
                     "ext-bytes-u32-at",
                     "ext-bytes-i64-at",
                     "ext-bytes-u64-at"
-                ) != nil) {
+                )) != nil) {
                 if idx == 0 {
                     return "ext-bytes"
                 } else {
@@ -1699,7 +1701,7 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 }
             } else if (argc == 2 && hn == "ext-bytes-eq") {
                 return "ext-bytes"
-            } else if (argc == 3 && xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str") != nil) {
+            } else if (argc == 3 && (xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str")) != nil) {
                 if idx == 0 {
                     return "ext-bytes"
                 } else {
@@ -1727,7 +1729,7 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 } else {
                     return 1
                 }
-            } else if (argc == 4 && xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at") != nil) {
+            } else if (argc == 4 && (xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")) != nil) {
                 if idx == 0 {
                     return "ext-bytes"
                 } else if idx == 2 {
@@ -1771,7 +1773,7 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 return 1
             } else if ((hn == "fx-" && (argc == 1 || argc == 2)) ||
                 (argc == 2 &&
-                    xaStrIn(
+                    (xaStrIn(
                         hn,
                         "fx+",
                         "fx*",
@@ -1788,13 +1790,13 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                         "fxshl",
                         "fxshr",
                         "fxmulhi"
-                    ) != nil)) {
+                    )) != nil)) {
                 return 1
-            } else if ((argc == 1 && xaStrIn(hn, "f64sqrt", "f64->int", "f64->str", "f64->bits") != nil) ||
-                (argc == 2 && xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=") != nil)) {
+            } else if ((argc == 1 && (xaStrIn(hn, "f64sqrt", "f64->int", "f64->str", "f64->bits")) != nil) ||
+                (argc == 2 && (xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")) != nil)) {
                 return "f64"
-            } else if ((argc == 1 && xaStrIn(hn, "f64-vec-len", "f64-vec-sum") != nil) ||
-                (argc == 2 && xaStrIn(hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul") != nil)) {
+            } else if ((argc == 1 && (xaStrIn(hn, "f64-vec-len", "f64-vec-sum")) != nil) ||
+                (argc == 2 && (xaStrIn(hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul")) != nil)) {
                 return "f64-vec"
             } else if (argc == 2 && hn == "f64-vec-scale") {
                 if idx == 0 {
@@ -1833,11 +1835,11 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 }
             }
         case 105:
-            if (argc == 1 && xaStrIn(hn, "i64-popcnt", "i64-ctz", "i64-clz") != nil) {
+            if (argc == 1 && (xaStrIn(hn, "i64-popcnt", "i64-ctz", "i64-clz")) != nil) {
                 return "int"
             } else if (argc == 2 && hn == "i64-vec-make") {
                 return 1
-            } else if (argc == 1 && xaStrIn(hn, "i64-vec-len", "i64-vec-sum") != nil) {
+            } else if (argc == 1 && (xaStrIn(hn, "i64-vec-len", "i64-vec-sum")) != nil) {
                 return "i64-vec"
             } else if (argc == 2 && hn == "i64-vec-ref") {
                 if idx == 0 {
@@ -1871,14 +1873,14 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         case 98, 99, 104, 110, 115, 116:
             if (argc == 1 && hn == "strbuf-new") {
                 return 1
-            } else if (argc == 1 && xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!") != nil) {
+            } else if (argc == 1 && (xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!")) != nil) {
                 return "strbuf"
-            } else if xaStrbufUpdateP(hn, argc) != nil {
+            } else if (xaStrbufUpdateP(hn, argc)) != nil {
                 if idx == 0 {
                     return "strbuf"
                 } else if hn == "strbuf-push-i64!" {
                     return 0
-                } else if (idx == 1 && xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!") != nil) {
+                } else if (idx == 1 && (xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")) != nil) {
                     return "str"
                 } else if xaWordPushfP(hn) != nil {
                     return "num"
@@ -1890,7 +1892,7 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                     }
                 }
             } else if ((argc == 4 && hn == "bytes-find-byte-in") ||
-                (argc == 3 && xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws") != nil) ||
+                (argc == 3 && (xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")) != nil) ||
                 (argc == 2 && hn == "bytes-find-html-special")) {
                 if idx == 0 {
                     return "str"
@@ -1903,13 +1905,13 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 } else {
                     return "str"
                 }
-            } else if (xaStrIn(hn, "string-append", "cat") != nil ||
+            } else if ((xaStrIn(hn, "string-append", "cat")) != nil ||
                 (argc == 2 && hn == "hmac-sha256") ||
                 (argc == 1 &&
-                    xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp") != nil)) {
+                    (xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")) != nil)) {
                 return "str"
-            } else if ((argc == 2 && xaStrIn(hn, "string-ref", "char-code-at", "byte") != nil) ||
-                (argc == 3 && xaStrIn(hn, "substring", "sub") != nil)) {
+            } else if ((argc == 2 && (xaStrIn(hn, "string-ref", "char-code-at", "byte")) != nil) ||
+                (argc == 3 && (xaStrIn(hn, "substring", "sub")) != nil)) {
                 if idx == 0 {
                     return "str"
                 } else {
@@ -1931,11 +1933,11 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 return "pid"
             } else if (argc == 2 && hn == "mod") {
                 return "int"
-            } else if ((argc == 1 && xaStrIn(hn, "map-len", "map-keys") != nil) ||
+            } else if ((argc == 1 && (xaStrIn(hn, "map-len", "map-keys")) != nil) ||
                 (argc == 2 &&
                     (hn == "map-merge" ||
-                        (idx == 0 && xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del") != nil))) ||
-                (argc == 3 && idx == 0 && xaStrIn(hn, "map-put", "map-get-or", "get-or") != nil) ||
+                        (idx == 0 && (xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del")) != nil))) ||
+                (argc == 3 && idx == 0 && (xaStrIn(hn, "map-put", "map-get-or", "get-or")) != nil) ||
                 (argc == 3 && idx == 2 && hn == "map-fold")) {
                 return "map"
             } else {
@@ -1943,11 +1945,11 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             }
         case 112:
             if ((argc == 1 && hn == "pvec-len") ||
-                (argc == 2 && idx == 0 && xaStrIn(hn, "pvec-ref", "pvec-push") != nil) ||
-                (argc == 3 && idx == 0 && xaStrIn(hn, "pvec-set", "pvec-get-or") != nil)) {
+                (argc == 2 && idx == 0 && (xaStrIn(hn, "pvec-ref", "pvec-push")) != nil) ||
+                (argc == 3 && idx == 0 && (xaStrIn(hn, "pvec-set", "pvec-get-or")) != nil)) {
                 return "pvec"
             } else if ((argc == 2 && idx == 1 && hn == "pvec-ref") ||
-                (argc == 3 && idx == 1 && xaStrIn(hn, "pvec-set", "pvec-get-or") != nil)) {
+                (argc == 3 && idx == 1 && (xaStrIn(hn, "pvec-set", "pvec-get-or")) != nil)) {
                 return 1
             } else if (argc == 2 && idx == 1 && hn == "pmap-vec") {
                 return "vec"
@@ -2025,11 +2027,11 @@ func xaTypChkTestOnly(_ test: Any?, _ env: Any?, _ exp: Any?, _ state: Any?) -> 
     if exp == 0 {
         return true
     } else {
-        let tr = (xaTypCondCatchAllP(test, env, nth(5, state)) != nil ? "bool" : xaTypEval(test, env, nil, state))
+        let tr = ((xaTypCondCatchAllP(test, env, nth(5, state))) != nil ? "bool" : xaTypEval(test, env, nil, state))
         let vt = (xaTypIsOptP(tr) != nil ? xaTypOptInner(tr) : tr)
         if (tr == "nil" || tr == "__err__") {
             return true
-        } else if xaTypCompatP(vt, exp) != nil {
+        } else if (xaTypCompatP(vt, exp)) != nil {
             return true
         } else {
             fatalError("Type error in " + state.0 + ": return expected " + xaTypName(exp) + ", got " + xaTypName(vt))
@@ -2067,7 +2069,7 @@ func xaTypChkCondCls(_ cls: Any?, _ env: Any?, _ exp: Any?, _ stk: Any?, _ state
                     return testStk
                 }
             }())
-            if (next == nil || xaTypCondCatchAllP(test, env, nth(5, state)) != nil) {
+            if (next == nil || (xaTypCondCatchAllP(test, env, nth(5, state))) != nil) {
                 return bodyStk
             } else {
                 return xaTypChkCondCls(
@@ -2076,7 +2078,7 @@ func xaTypChkCondCls(_ cls: Any?, _ env: Any?, _ exp: Any?, _ stk: Any?, _ state
                     exp,
                     bodyStk,
                     state,
-                    (exh != nil || xaTypCondLocalNeverNilP(test, env, state, true) != nil)
+                    (exh != nil || (xaTypCondLocalNeverNilP(test, env, state, true)) != nil)
                 )
             }
         }
@@ -2119,7 +2121,7 @@ func xaTypOptDeferP(_ ta: Any?, _ exp: Any?, _ stypes: Any?) -> Any? {
     return (xaTypOptLikeP(ta) != nil &&
         (xaTypOptLikeP(exp) != nil || exp == "nil" || exp == "bool" || exp == "list") &&
         stypes != nil &&
-        xaSbHasP(" ?has_gen", stypes) != nil)
+        (xaSbHasP(" ?has_gen", stypes)) != nil)
 }
 
 /// Recognizes both nullable runtime descriptor forms: the `"opt:<inner>"` string and the `(opt . inner)` pair.
@@ -2137,7 +2139,7 @@ func xaTypChkFnArgs(_ hn: Any?, _ args: Any?, _ ptypes: Any?, _ env: Any?, _ sta
             return xaTypChkFnArgs(hn, args.1, ptypes.1, env, state)
         } else {
             let ta = xaTypInferVal(args.0, env, state)
-            if (xaTypCompatP(ta, tk) != nil || xaTypOptDeferP(ta, tk, nth(2, state)) != nil) {
+            if ((xaTypCompatP(ta, tk)) != nil || (xaTypOptDeferP(ta, tk, nth(2, state))) != nil) {
                 return xaTypChkFnArgs(hn, args.1, ptypes.1, env, state)
             } else {
                 fatalError("Type error in " + state.0 + ": argument to " + hn + " expected " + xaTypName(tk) + ", got " + xaTypName(ta))
@@ -2230,7 +2232,7 @@ func xaTypNullElseEnv(_ test: Any?, _ env: Any?, _ state: Any?) -> Any? {
         if (bn == "null" && unshad != nil) {
             let vn = String(nth(1, test))
             let mset = nth(4, state)
-            let cur = (xaSbHasP(vn, mset) != nil ? 0 : xaTypEnvGet(vn, env))
+            let cur = ((xaSbHasP(vn, mset)) != nil ? 0 : xaTypEnvGet(vn, env))
             if (stringp(cur) && Int64(cur.count) >= 5 && sub(cur, 0, 4) == "opt:") {
                 return xaAvlPut(vn, xaTypUnwrapOptStr(cur), env)
             } else {
@@ -2267,7 +2269,7 @@ func xaTypPairpEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?) -> Any? {
             let cur = xaTypEnvGet(vn, env)
             return xaTypPairpEnvLoop(
                 rem,
-                ((unshad == nil || xaSbHasP(vn, mset) != nil || cur == "pair" || cur == "list") ? env : xaAvlPut(vn, "pair", env)),
+                ((unshad == nil || (xaSbHasP(vn, mset)) != nil || cur == "pair" || cur == "list") ? env : xaAvlPut(vn, "pair", env)),
                 state
             )
         } else {
@@ -2279,7 +2281,7 @@ func xaTypPairpEnvLoop(_ stk: Any?, _ env: Any?, _ state: Any?) -> Any? {
 /// Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 /// `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 func xaTypChkBiArgs(_ hn: Any?, _ argc: Any?, _ args: Any?, _ idx: Any?, _ env: Any?, _ state: Any?) -> Any? {
-    if (idx == 0 && xaVluBiP(hn, argc) != nil) {
+    if (idx == 0 && (xaVluBiP(hn, argc)) != nil) {
         return xaVluMonoChkBi(hn, argc, args, env, state)
     } else if args == nil {
         return true
@@ -2287,13 +2289,13 @@ func xaTypChkBiArgs(_ hn: Any?, _ argc: Any?, _ args: Any?, _ idx: Any?, _ env: 
         let tk = xaTypBiArgk(hn, argc, args, idx, env, state)
         if !(tk == 0) {
             let ta = xaTypInferVal(args.0, env, state)
-            let ok = ((hn == "symbol-to-string" && argc == 1) ? (xaTypCompatP(ta, "sym") != nil || xaTypCompatP(ta, "bool") != nil) : xaTypCompatP(ta, tk))
+            let ok = ((hn == "symbol-to-string" && argc == 1) ? ((xaTypCompatP(ta, "sym")) != nil || (xaTypCompatP(ta, "bool")) != nil) : xaTypCompatP(ta, tk))
             if ok != nil {
                 return xaTypChkBiArgs(hn, argc, args.1, idx + 1, env, state)
             } else {
                 fatalError("Type error in " + state.0 + ": argument to " + hn + " expected " + xaTypName(tk) + ", got " + xaTypName(ta))
             }
-        } else if xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=") != nil {
+        } else if (xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=")) != nil {
             let ta = xaTypInferVal(args.0, env, state)
             if xaTypNonNumP(ta) != nil {
                 fatalError("Type error in " + state.0 + ": argument to " + hn + " expected numeric, got " + xaTypName(ta))
@@ -2322,9 +2324,9 @@ func xaTypChkRet(_ expr: Any?, _ env: Any?, _ exp: Any?, _ state: Any?) -> Any? 
         let tr = xaTypEval(expr, env, nil, state)
         if tr == "__err__" {
             return true
-        } else if xaTypCompatP(tr, exp) != nil {
+        } else if (xaTypCompatP(tr, exp)) != nil {
             return true
-        } else if xaTypOptDeferP(tr, exp, nth(2, state)) != nil {
+        } else if (xaTypOptDeferP(tr, exp, nth(2, state))) != nil {
             return true
         } else {
             fatalError("Type error in " + state.0 + ": return expected " + xaTypName(exp) + ", got " + xaTypName(tr))
@@ -2343,7 +2345,7 @@ func xaTypChkCall(_ hn: Any?, _ args: Any?, _ expr: Any?, _ env: Any?, _ exp: An
             if fhit != nil {
                 let ptypes = fhit.0
                 if (xaListLen(args) == xaListLen(ptypes) &&
-                    (xaRestAnyP(nth(2, state)) != nil && xaSbGet(" ?rest:" + hn, nth(2, state)) != nil) == nil) {
+                    ((xaRestAnyP(nth(2, state))) != nil && (xaSbGet(" ?rest:" + hn, nth(2, state))) != nil) == nil) {
                     return xaTypChkFnArgs(hn, args, ptypes, env, state)
                 } else {
                     return true
@@ -2370,9 +2372,9 @@ func xaTypChkSetq(_ args: Any?, _ env: Any?, _ exp: Any?, _ rem: Any?, _ state: 
     let rhs = (pairp(args.1) ? nth(1, args) : nil)
     let trhs = xaTypInferVal(rhs, env, state)
     let tv = ((pairp(args) && symbolp(args.0)) ? xaTypEnvGet(String(args.0), env) : 0)
-    if (!(tv == 0) && !(xaTypCompatP(trhs, tv) != nil)) {
+    if (!(tv == 0) && !((xaTypCompatP(trhs, tv)) != nil)) {
         fatalError("Type error in " + state.0 + ": setq expected " + xaTypName(tv) + ", got " + xaTypName(trhs))
-    } else if (!(exp == 0) && !(xaTypCompatP(trhs, exp) != nil)) {
+    } else if (!(exp == 0) && !((xaTypCompatP(trhs, exp)) != nil)) {
         fatalError("Type error in " + state.0 + ": return expected " + xaTypName(exp) + ", got " + xaTypName(trhs))
     } else {
         return xaTypChkLoop((pairp(args.1) ? ([rhs, env, 0], rem) : rem), state)
@@ -2407,8 +2409,8 @@ func xaTypChkLoop(_ stk: Any?, _ state: Any?) -> Any? {
         let env = nth(1, item)
         let exp = nth(2, item)
         if pairp(expr) == nil {
-            if (xaNtChkSymVal(expr, env, nth(2, state)) != nil &&
-                (exp == 0 || xaTypChkRet(expr, env, exp, state) != nil)) {
+            if ((xaNtChkSymVal(expr, env, nth(2, state))) != nil &&
+                (exp == 0 || (xaTypChkRet(expr, env, exp, state)) != nil)) {
                 return xaTypChkLoop(rem, state)
             } else {
                 return nil
@@ -2421,7 +2423,7 @@ func xaTypChkLoop(_ stk: Any?, _ state: Any?) -> Any? {
             } else {
                 switch hd {
                 case "quote":
-                    if (exp == 0 || xaTypChkRet(expr, env, exp, state) != nil) {
+                    if (exp == 0 || (xaTypChkRet(expr, env, exp, state)) != nil) {
                         return xaTypChkLoop(rem, state)
                     } else {
                         return nil
@@ -2439,7 +2441,7 @@ func xaTypChkLoop(_ stk: Any?, _ state: Any?) -> Any? {
                     let nenv = xaTypEnvShadow(args.0, env)
                     return xaTypChkLoop(xaTypChkPushSeq(args.1.1, nenv, exp, s1), state)
                 case "lambda":
-                    if xaTypChkRet(expr, env, exp, state) != nil {
+                    if (xaTypChkRet(expr, env, exp, state)) != nil {
                         let lh = xaParseLambdaHdr(args)
                         let nenv = xaTypEnvShadow(nth(1, lh), env)
                         return xaTypChkLoop(xaTypChkPushAll0(nth(4, lh), nenv, rem), state)
@@ -2472,7 +2474,7 @@ func xaTypChkLoop(_ stk: Any?, _ state: Any?) -> Any? {
                     let s3 = (pairp(args) ? ([args.0, env, 0], s2) : s2)
                     return xaTypChkLoop(s3, state)
                 case "and", "or":
-                    if xaTypChkRet(expr, env, exp, state) != nil {
+                    if (xaTypChkRet(expr, env, exp, state)) != nil {
                         return xaTypChkLoop(xaTypChkShortCircuit(args, hd == "and", env, rem, state), state)
                     } else {
                         return nil
@@ -2507,7 +2509,7 @@ func xaTypChkLoop(_ stk: Any?, _ state: Any?) -> Any? {
                     let hn = String(hd)
                     if (Int64(hn.count) > 0 && hn[0] == 95) {
                         if hn == "__xa_vec_lit" {
-                            if xaTypChkRet(expr, env, exp, state) != nil {
+                            if (xaTypChkRet(expr, env, exp, state)) != nil {
                                 return xaTypChkLoop(rem, state)
                             } else {
                                 return nil
@@ -2524,12 +2526,12 @@ func xaTypChkLoop(_ stk: Any?, _ state: Any?) -> Any? {
                             } else if xaTrdynMspec(args) != nil {
                                 return xaTypChkLoop(rem, state)
                             } else if xaGtypMfldSpec(args) != nil {
-                                if xaTypChkRet(expr, env, exp, state) != nil {
+                                if (xaTypChkRet(expr, env, exp, state)) != nil {
                                     return xaTypChkLoop(rem, state)
                                 } else {
                                     return nil
                                 }
-                            } else if (pairp(args.1) && pairp(args.1.1) && xaCcCopyTagP(nth(2, args)) != nil) {
+                            } else if (pairp(args.1) && pairp(args.1.1) && (xaCcCopyTagP(nth(2, args))) != nil) {
                                 return xaTypChkLoop(([nth(1, nth(2, args)), env, exp], rem), state)
                             } else if pairp(args.1) {
                                 return xaTypChkLoop(([nth(1, args), env, exp], rem), state)
@@ -2704,7 +2706,7 @@ func xaGtypOrAdd(_ m: Any?, _ acc: Any?) -> Any? {
         return xaGtypOrAdd(nth(1, m), (acc.0, true))
     } else if (pairp(m) && m.0 == "or") {
         return xaGtypOrAddList(nth(1, m), acc)
-    } else if xaGtypOrMemberP(m, acc.0) != nil {
+    } else if (xaGtypOrMemberP(m, acc.0)) != nil {
         return acc
     } else {
         return ((m, acc.0), acc.1)
@@ -2842,7 +2844,7 @@ func xaGtypNoLenP(_ t0: Any?) -> Any? {
         t0 == "future" ||
         t0 == "strbuf" ||
         (pairp(t0) && t0.0 == "fn") ||
-        (pairp(t0) && (t0.0 == "g" || t0.0 == "m") && xaStrIn(nth(1, t0), "pid", "future") != nil))
+        (pairp(t0) && (t0.0 == "g" || t0.0 == "m") && (xaStrIn(nth(1, t0), "pid", "future")) != nil))
 }
 
 /// Tests whether any member of a closed union carries no length or index, so an un-narrowed union never
@@ -2885,7 +2887,7 @@ func xaGtypOrNonIdxP(_ ms: Any?) -> Any? {
         return nil
     } else if (pairp(ms.0) &&
         ms.0.0 == "tp" &&
-        !(xaStrIn(
+        !((xaStrIn(
             xaGtypTpRefKind(ms.0),
             "vec",
             "str",
@@ -2897,7 +2899,7 @@ func xaGtypOrNonIdxP(_ ms: Any?) -> Any? {
             "f32-vec",
             "i32-vec",
             "u8-vec"
-        ) != nil) &&
+        )) != nil) &&
         !(stringp(xaGtypTpRefKind(ms.0)) && xaTypIsStructP(xaGtypTpRefKind(ms.0)) != nil)) {
         return true
     } else if ({
@@ -3028,7 +3030,7 @@ func xaGtypEffVarMemP(_ v: Any?, _ xs: Any?) -> Any? {
 func xaGtypEffAddUniq(_ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
-    } else if xaGtypEffVarMemP(xs.0, acc) != nil {
+    } else if (xaGtypEffVarMemP(xs.0, acc)) != nil {
         return xaGtypEffAddUniq(xs.1, acc)
     } else {
         return xaGtypEffAddUniq(xs.1, (xs.0, acc))
@@ -3056,7 +3058,7 @@ func xaGtypSubstEffLoop(_ evs: Any?, _ tmap: Any?, _ mask: Any?, _ acc: Any?) ->
         if (hit != nil && pairp(hit.1) && hit.1.0 == "eff") {
             return xaGtypSubstEffLoop(evs.1, tmap, mask | nth(1, hit.1), xaGtypEffAddUniq(nth(2, hit.1), acc))
         } else {
-            return xaGtypSubstEffLoop(evs.1, tmap, mask, (xaGtypEffVarMemP(ev, acc) != nil ? acc : (ev, acc)))
+            return xaGtypSubstEffLoop(evs.1, tmap, mask, ((xaGtypEffVarMemP(ev, acc)) != nil ? acc : (ev, acc)))
         }
     }
 }
@@ -3086,7 +3088,7 @@ func xaGtypChkEffVarNames(_ evs: Any?) -> Any? {
 /// an effect parameter (`!e`) demands an effect argument (`!io`, `!pure`, `!e2`) and a type parameter
 /// demands a type, because the two live in different kinds and are substituted by different machinery.
 func xaGtypKindErr(_ hs: Any?, _ param: Any?, _ arg: Any?, _ wantEff: Any?) -> Any? {
-    fatalError("Type error: Type " + hs + (wantEff != nil ? " expects an effect argument for " : " expects a type argument for ") + param + ", got " + String(arg))
+    fatalError("Type error: Type " + hs + ((wantEff != nil ? " expects an effect argument for " : " expects a type argument for ")) + param + ", got " + String(arg))
 }
 
 /// Checks every written type argument of a parameterized nominal type against its declared parameter's
@@ -3115,7 +3117,7 @@ func xaGtypChkTargKinds(_ hs: Any?, _ params: Any?, _ args: Any?) -> Any? {
 func xaGtypSymType(_ low: Any?, _ st0: Any?) -> Any? {
     if (xaNtCodeOfRaw(sym(low), st0)) != nil {
         return xaNtNormCode(sym(low), st0)
-    } else if (xaNumPrimNameP(low) != nil && xaTdeclAnyP(low, st0) != nil) {
+    } else if (xaNumPrimNameP(low) != nil && (xaTdeclAnyP(low, st0)) != nil) {
         return "struct:" + low
     } else {
         return xaNormSymType(low)
@@ -3174,7 +3176,7 @@ func xaGtypRawEval(_ rawt: Any?, _ tmap: Any?, _ st0: Any?, _ kstk: Any?) -> Any
                 return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk)
             } else if (xaTparamShadowedP(low, st0, true)) == nil {
                 return xaGtypRawCont(["tp", low], tmap, st0, kstk)
-            } else if xaGtypLrSlotP(kstk, st0) != nil {
+            } else if (xaGtypLrSlotP(kstk, st0)) != nil {
                 return xaGtypRawCont(xaGtypLrTerm(low, tmap), tmap, st0, kstk)
             } else {
                 return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk)
@@ -3399,7 +3401,7 @@ func xaGtypLrKey(_ nm: Any?) -> Any? {
 
 /// Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
 func xaGtypLrPlain(_ k: Any?) -> Any? {
-    if (stringp(k) && Int64(k.count) > 5 && stringEqAt(k, 0, " ?lr:") != nil) {
+    if (stringp(k) && Int64(k.count) > 5 && (stringEqAt(k, 0, " ?lr:")) != nil) {
         return sub(k, 5, Int64(k.count))
     } else {
         return k
@@ -3511,7 +3513,10 @@ func xaGtypTparamRole(_ hs: Any?, _ idx: Any?, _ st0: Any?) -> Any? {
 
 /// Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT.
 func xaGtypTmRoleItems(_ tm: Any?) -> Any? {
-    return xaVecnRolesPushArgs((nth(3, tm) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm)), nil)
+    return xaVecnRolesPushArgs(
+        ((nth(3, tm)) != nil ? xaDataVarsRawTypes(nth(2, tm), nil) : nth(2, tm)),
+        nil
+    )
 }
 
 /// Visited-set key of the `idx`-th parameter of declared generic type `hs` in `xa-gtyp-trole-loop`.
@@ -3634,7 +3639,7 @@ func xaGtypVariantBottom(_ params: Any?, _ used: Any?, _ tmap: Any?) -> Any? {
         return xaGtypVariantBottom(
             params.1,
             used,
-            (xaSbHasP(params.0, used) != nil ? tmap : xaAvlPut(params.0, "__err__", tmap))
+            ((xaSbHasP(params.0, used)) != nil ? tmap : xaAvlPut(params.0, "__err__", tmap))
         )
     }
 }
@@ -4264,9 +4269,9 @@ func xaGtypHetOblCollect(_ ts: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let d = xaGtypDeref(ts.0, subst)
-        if xaGtypEffClaimNegP(d, subst) != nil {
+        if (xaGtypEffClaimNegP(d, subst)) != nil {
             let r = xaGtypResolveEval(d, subst, nil)
-            return xaGtypHetOblCollect(ts.1, subst, (xaGtypOrMemberP(r, acc) != nil ? acc : (r, acc)))
+            return xaGtypHetOblCollect(ts.1, subst, ((xaGtypOrMemberP(r, acc)) != nil ? acc : (r, acc)))
         } else {
             return xaGtypHetOblCollect(ts.1, subst, acc)
         }
@@ -4277,7 +4282,7 @@ func xaGtypHetOblCollect(_ ts: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
 func xaGtypHetOblUnion(_ a: Any?, _ b: Any?) -> Any? {
     if b == nil {
         return a
-    } else if xaGtypOrMemberP(b.0, a) != nil {
+    } else if (xaGtypOrMemberP(b.0, a)) != nil {
         return xaGtypHetOblUnion(a, b.1)
     } else {
         return xaGtypHetOblUnion(xaAppendFast(a, [b.0]), b.1)
@@ -4291,7 +4296,7 @@ func xaGtypHetDistinct(_ ts: Any?, _ subst: Any?, _ acc: Any?, _ n: Any?) -> Any
         return reverse(acc)
     } else {
         let d = xaGtypDeref(ts.0, subst)
-        if xaGtypOrMemberP(d, acc) != nil {
+        if (xaGtypOrMemberP(d, acc)) != nil {
             return xaGtypHetDistinct(ts.1, subst, acc, n)
         } else if n >= xaGtypOrLim() {
             return nil
@@ -4355,7 +4360,7 @@ func xaGtypHetListElemsP(_ h: Any?) -> Any? {
 /// Tests whether a dereferenced element type is a closed union or a nullable closed union.
 func xaGtypOrElemTypeP(_ d: Any?, _ subst: Any?) -> Any? {
     return (xaGtypOrP(d) != nil ||
-        (pairp(d) && d.0 == "?" && xaGtypOrP(xaGtypDeref(nth(1, d), subst)) != nil))
+        (pairp(d) && d.0 == "?" && (xaGtypOrP(xaGtypDeref(nth(1, d), subst))) != nil))
 }
 
 /// True when a heterogeneous list literal type meets `(list E)` with a closed-union element `E`: the unifier
@@ -4364,7 +4369,7 @@ func xaGtypHetOrElemP(_ h: Any?, _ g: Any?, _ subst: Any?) -> Any? {
     return (xaGtypHetListElemsP(h) != nil &&
         nth(1, g) == "list" &&
         xaListLen(nth(2, g)) == 1 &&
-        xaGtypOrElemTypeP(xaGtypDeref((nth(2, g)).0, subst), subst) != nil)
+        (xaGtypOrElemTypeP(xaGtypDeref((nth(2, g)).0, subst), subst)) != nil)
 }
 
 /// Branch join of two heterogeneous list types: the result records the element types of both sides, or none
@@ -4404,7 +4409,7 @@ func xaGtypEvarsSubsetP(_ evs1: Any?, _ evs2: Any?) -> Any? {
         return true
     } else if pairp(evs1.0) {
         return xaGtypEvarsSubsetP(evs1.1, evs2)
-    } else if xaStrInListP(evs1.0, evs2) != nil {
+    } else if (xaStrInListP(evs1.0, evs2)) != nil {
         return xaGtypEvarsSubsetP(evs1.1, evs2)
     } else {
         return nil

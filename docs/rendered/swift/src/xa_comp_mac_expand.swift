@@ -44,7 +44,7 @@ func xaQqMkCons(_ a: Any?, _ b: Any?) -> Any? {
         }
     } else if (pairp(b) && b.0 == "__xa_b_append") {
         return ["__xa_b_append", ["__xa_b_list", a], b]
-    } else if (pairp(b) && b.0 == "quote" && pairp(b.1) && b.1.1 == nil && xaProperListP(nth(1, b)) != nil) {
+    } else if (pairp(b) && b.0 == "quote" && pairp(b.1) && b.1.1 == nil && (xaProperListP(nth(1, b))) != nil) {
         return ["__xa_b_append", ["__xa_b_list", a], b]
     } else {
         return ["__xa_b_cons", a, b]
@@ -249,8 +249,8 @@ func xaMacFormsDefMapP(_ forms: Any?) -> Any? {
         if (pairp(f) &&
             symbolp(f.0) &&
             pairp(f.1) &&
-            xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local", "defvar") != nil &&
-            xaMacSymIsMapP(xaDefHdrName(nth(1, f))) != nil) {
+            (xaStrIn(stringDowncase(String(f.0)), "def", "def-", "defun", "defun-local", "defvar")) != nil &&
+            (xaMacSymIsMapP(xaDefHdrName(nth(1, f)))) != nil) {
             return true
         } else {
             return xaMacFormsDefMapP(forms.1)
@@ -300,7 +300,7 @@ func xaMacRwEval(_ expr: Any?, _ kstk: Any?, _ stbl: Any?, _ gid: Any?) -> Any? 
                 return xaMacRwCond(hd, args, kstk, stbl, gid)
             } else if hn == "lambda" {
                 let lh = xaParseLambdaHdr(args)
-                let pfx = (nth(2, lh) != nil ? [hd, nth(0, lh), "->", nth(3, lh)] : [hd, nth(0, lh)])
+                let pfx = ((nth(2, lh)) != nil ? [hd, nth(0, lh), "->", nth(3, lh)] : [hd, nth(0, lh)])
                 let sc = xaMacWithMapShad(xaMacParamsBindMapP(nth(0, lh)), stbl, ([1, pfx], kstk))
                 return xaMacRwList(nth(4, lh), sc.1, sc.0, gid)
             } else if (hn == "mv-let" || hn == "bind") {
@@ -316,7 +316,7 @@ func xaMacRwEval(_ expr: Any?, _ kstk: Any?, _ stbl: Any?, _ gid: Any?) -> Any? 
                 return xaMacRwEval(args.0, ([5, hd, args.1], kstk), stbl, gid)
             } else if hn == "match" {
                 return xaMacRwEval(args.0, ([6, args.1], kstk), stbl, gid)
-            } else if xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != nil {
+            } else if (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != nil {
                 let bf = xaMpatBindingForm(hn, args, gid)
                 return xaMacRwEval(bf.0, kstk, stbl, bf.1)
             } else if hn == "recv-match" {
@@ -371,7 +371,7 @@ func xaMacRwCont(_ val: Any?, _ kstk: Any?, _ stbl: Any?, _ gid: Any?) -> Any? {
                 return xaMacRwList(body, sc.1, sc.0, gid)
             } else {
                 let bn = btodo.0
-                let sc = xaMacWithMapShad((isStar != nil && xaMacSymIsMapP(nth(5, fr)) != nil), stbl, rem)
+                let sc = xaMacWithMapShad((isStar != nil && (xaMacSymIsMapP(nth(5, fr))) != nil), stbl, rem)
                 return xaMacRwEval(
                     nth(1, bn),
                     ([2, hd, ndone, btodo.1, body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, sc.0)], sc.1),
@@ -504,7 +504,7 @@ func xaMacRwGenDefun(_ f: Any?, _ stbl: Any?, _ gid: Any?) -> Any? {
             let fnstbl = (pairp(hdr) ? xaAvlPut("__fn_tparams", xaStrListToAvl(tps, nil), stbl) : stbl)
             let rwp = xaMacRwParamPreds(nth(2, f), fnstbl, gid, nil)
             let rwr = xaMacRwRetPred(hasret, nth(1, sig), fnstbl, rwp.1)
-            let withcap = (nth(2, sig) != nil ? (nth(3, sig), nth(4, sig)) : nth(4, sig))
+            let withcap = ((nth(2, sig)) != nil ? (nth(3, sig), nth(4, sig)) : nth(4, sig))
             let nrest = (hasret != nil ? ("->", (rwr.0, withcap)) : withcap)
             return ((f.0, (hdr, (rwp.0, nrest))), rwr.1)
         }
@@ -725,7 +725,7 @@ func xaMacModTopStbl(_ inner: Any?, _ stbl: Any?) -> Any? {
         symbolp(inner.0) &&
         pairp(inner.1) &&
         pairp(nth(1, inner)) &&
-        xaStrIn(stringDowncase(String(inner.0)), "def", "def-", "defun", "defun-local") != nil) {
+        (xaStrIn(stringDowncase(String(inner.0)), "def", "def-", "defun", "defun-local")) != nil) {
         let hi = xaParseFnHdr(nth(1, inner), "Function error")
         return xaAvlPut("__fn_tparams", xaStrListToAvl(nth(2, hi), nil), stbl)
     } else {
@@ -802,7 +802,7 @@ func xaMacExpandTopCounted(_ forms: Any?, _ stbl: Any?, _ gid: Any?, _ acc: Any?
                     let rwr = xaMacRwRetPred(hasret, rawret, fnstbl, rwp.1)
                     let bodyStbl = ({
                         let s0 = xaMacDefScopeStbl(nth(2, f), body, fnstbl)
-                        if (xaMacParamsBindMapP(nth(2, f)) != nil && (xaSbGetVal(" ?map_shad", s0)) == nil) {
+                        if ((xaMacParamsBindMapP(nth(2, f))) != nil && (xaSbGetVal(" ?map_shad", s0)) == nil) {
                             return xaAvlPut(" ?map_shad", true, s0)
                         } else {
                             return s0
@@ -967,7 +967,7 @@ func xaChkBadOpHeadOpts(_ s: Any?, _ allowStash: Any?) -> Any? {
             return nil
         } else if (Int64(low.count) > 7 &&
             sub(low, 0, 7) == "__xa_b_" &&
-            xaMtpShieldedBiP(sub(low, 7, Int64(low.count))) != nil) {
+            (xaMtpShieldedBiP(sub(low, 7, Int64(low.count)))) != nil) {
             return nil
         } else {
             return sub(low, 0, 5) == "__xa_"
@@ -1032,7 +1032,7 @@ func xaChkDeclLoop(_ dstk: Any?) -> Any? {
         let rem = dstk.1
         if symbolp(d) {
             let dn = String(d)
-            if xaChkBadBindP(dn, nil) != nil {
+            if (xaChkBadBindP(dn, nil)) != nil {
                 fatalError("Forbidden internal compiler op in user code: " + dn)
             } else {
                 return xaChkDeclLoop(rem)
@@ -1064,7 +1064,7 @@ func xaChkLetBnds(_ bnds: Any?, _ acc: Any?) -> Any? {
             let v = b.0
             let _ok = ({
                 if symbolp(v) {
-                    if xaChkBadBindP(String(v), true) != nil {
+                    if (xaChkBadBindP(String(v), true)) != nil {
                         fatalError("Forbidden internal compiler op in user code: " + String(v))
                     } else {
                         return true
@@ -1072,7 +1072,7 @@ func xaChkLetBnds(_ bnds: Any?, _ acc: Any?) -> Any? {
                 } else if pairp(v) {
                     let vn = v.0
                     if symbolp(vn) {
-                        let _vok = (xaChkBadBindP(String(vn), true) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(vn)) : true)
+                        let _vok = ((xaChkBadBindP(String(vn), true)) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(vn)) : true)
                         return xaChkDeclLoop(xaChkPushList(v.1, nil))
                     } else {
                         return xaChkDeclLoop([v])
@@ -1083,7 +1083,7 @@ func xaChkLetBnds(_ bnds: Any?, _ acc: Any?) -> Any? {
             }())
             return xaChkLetBnds(bnds.1, xaChkPushExprs(b.1, nil, acc))
         } else {
-            let _ok = ((symbolp(b) && xaChkBadBindP(String(b), true) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(b)) : true)
+            let _ok = ((symbolp(b) && (xaChkBadBindP(String(b), true)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(b)) : true)
             return xaChkLetBnds(bnds.1, acc)
         }
     }
@@ -1130,7 +1130,7 @@ func xaChkPatLoop(_ pstk: Any?) -> Any? {
         let rem = pstk.1
         if symbolp(p) {
             let pn = String(p)
-            if xaChkBadBindP(pn, nil) != nil {
+            if (xaChkBadBindP(pn, nil)) != nil {
                 fatalError("Forbidden internal compiler op in user code: " + pn)
             } else {
                 return xaChkPatLoop(rem)
@@ -1143,7 +1143,7 @@ func xaChkPatLoop(_ pstk: Any?) -> Any? {
                 let hn = stringDowncase(String(hd))
                 if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaChkPatLoop(rem)
-                } else if xaChkBadBindP(hn, nil) != nil {
+                } else if (xaChkBadBindP(hn, nil)) != nil {
                     fatalError("Forbidden internal compiler op in user code: " + String(hd))
                 } else {
                     return xaChkPatLoop(xaChkPushList(p.1, rem))
@@ -1202,7 +1202,7 @@ func xaChkSymsOrExprs(_ xs: Any?, _ allowLicm: Any?, _ rem: Any?) -> Any? {
         return rem
     } else if pairp(xs) == nil {
         if symbolp(xs) {
-            if xaChkBadBindP(String(xs), allowLicm) != nil {
+            if (xaChkBadBindP(String(xs), allowLicm)) != nil {
                 fatalError("Forbidden internal compiler op in user code: " + String(xs))
             } else {
                 return rem
@@ -1213,7 +1213,7 @@ func xaChkSymsOrExprs(_ xs: Any?, _ allowLicm: Any?, _ rem: Any?) -> Any? {
     } else {
         let x = xs.0
         if symbolp(x) {
-            if xaChkBadBindP(String(x), allowLicm) != nil {
+            if (xaChkBadBindP(String(x), allowLicm)) != nil {
                 fatalError("Forbidden internal compiler op in user code: " + String(x))
             } else {
                 return xaChkSymsOrExprs(xs.1, allowLicm, rem)
@@ -1307,7 +1307,7 @@ func xaChkRestTail(_ rest: Any?) -> Any? {
     } else if rest.1 != nil {
         fatalError("Type error: no parameters may follow &rest")
     } else if symbolp(rest.0) {
-        if xaChkBadBindP(String(rest.0), nil) != nil {
+        if (xaChkBadBindP(String(rest.0), nil)) != nil {
             fatalError("Forbidden internal compiler op in user code: " + String(rest.0))
         } else {
             return true
@@ -1317,9 +1317,9 @@ func xaChkRestTail(_ rest: Any?) -> Any? {
         symbolp(rest.0.0) &&
         pairp(rest.0.1) &&
         rest.0.1.1 == nil) {
-        if xaChkBadBindP(String(rest.0.0), nil) != nil {
+        if (xaChkBadBindP(String(rest.0.0), nil)) != nil {
             fatalError("Forbidden internal compiler op in user code: " + String(rest.0.0))
-        } else if xaTypeIsUniqueP(nth(1, rest.0)) != nil {
+        } else if (xaTypeIsUniqueP(nth(1, rest.0))) != nil {
             fatalError("Type error: &rest parameter cannot be unique")
         } else {
             return xaChkDeclLoop([rest.0])
@@ -1334,7 +1334,7 @@ func xaChkTypedParams(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if pairp(ps) == nil {
-        if (symbolp(ps) && xaChkBadBindP(String(ps), nil) != nil) {
+        if (symbolp(ps) && (xaChkBadBindP(String(ps), nil)) != nil) {
             fatalError("Forbidden internal compiler op in user code: " + String(ps))
         } else {
             return true
@@ -1344,7 +1344,7 @@ func xaChkTypedParams(_ ps: Any?) -> Any? {
         if xaRestMarkerP(p) != nil {
             return xaChkRestTail(ps.1)
         } else if symbolp(p) {
-            if xaChkBadBindP(String(p), nil) != nil {
+            if (xaChkBadBindP(String(p), nil)) != nil {
                 fatalError("Forbidden internal compiler op in user code: " + String(p))
             } else {
                 return xaChkTypedParams(ps.1)
@@ -1431,7 +1431,7 @@ func xaChkCaseKeys(_ ks: Any?, _ seen: Any?) -> Any? {
     } else {
         let tag = xaChkCaseKeyTag(ks.0)
         if ((xaSbHasP(tag, seen)) == nil) == nil {
-            fatalError("Duplicate case key " + (ks.0 == nil ? "nil" : String(ks.0)))
+            fatalError("Duplicate case key " + ((ks.0 == nil ? "nil" : String(ks.0))))
         } else {
             return xaChkCaseKeys(ks.1, xaAvlPut(tag, true, seen))
         }
@@ -1597,7 +1597,7 @@ func xaChkShapeLamBindParams(_ ps: Any?) -> Any? {
         if (symbolp(p) && (p == nil) == nil) {
             return xaChkShapeLamBindParams(ps.1)
         } else if (pairp(p) && xaChkPlen(p, 0) == 2 && symbolp(p.0) && (p.0 == nil) == nil) {
-            if xaTypeIsUniqueP(nth(1, p)) != nil {
+            if (xaTypeIsUniqueP(nth(1, p))) != nil {
                 fatalError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
             } else {
                 let _b = xaBorChkLambdaParam(nth(1, p))
@@ -1813,7 +1813,7 @@ func xaChkShapeFormA(_ hn: Any?, _ args: Any?, _ n: Any?) -> Any? {
         } else if (pairp(args.1) &&
             symbolp(nth(1, args)) &&
             String(nth(1, args)) == "->" &&
-            xaLamRetHasUniqP(nth(2, args)) != nil) {
+            (xaLamRetHasUniqP(nth(2, args))) != nil) {
             fatalError("Type error: uniqueness annotation ! is not supported in lambda return type")
         } else {
             return xaChkShapeLamBindParams(xaRefLamStripPreds(args.0))
@@ -1945,14 +1945,14 @@ func xaChkDefmacroParamsBad(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if symbolp(ps) {
-        if xaChkBadBindP(String(ps), nil) != nil {
+        if (xaChkBadBindP(String(ps), nil)) != nil {
             fatalError("Forbidden internal compiler op in user code: " + String(ps))
         } else {
             return true
         }
     } else if pairp(ps) {
         let p = ps.0
-        let _ok = ((symbolp(p) && xaChkBadBindP(String(p), nil) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(p)) : true)
+        let _ok = ((symbolp(p) && (xaChkBadBindP(String(p), nil)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(p)) : true)
         return xaChkDefmacroParamsBad(ps.1)
     } else {
         return true
@@ -1972,13 +1972,13 @@ func xaChkInternalFormB(_ hd: Any?, _ hn: Any?, _ args: Any?, _ istop: Any?, _ r
         }
     } else if (istop != nil && hn == "defmacro") {
         if (pairp(args) && pairp(args.1) && pairp(args.1.1)) {
-            let _mok = ((symbolp(args.0) && xaChkBadBindP(String(args.0), nil) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
+            let _mok = ((symbolp(args.0) && (xaChkBadBindP(String(args.0), nil)) != nil) ? fatalError("Forbidden internal compiler op in user code: " + String(args.0)) : true)
             let _pok = xaChkDefmacroParamsBad(nth(1, args))
             return xaCheckInternalLoop(xaChkPushExprs(args.1.1, nil, rem), allowStash)
         } else {
             return xaCheckInternalLoop(rem, allowStash)
         }
-    } else if xaChkBadOpHeadOpts(hn, allowStash) != nil {
+    } else if (xaChkBadOpHeadOpts(hn, allowStash)) != nil {
         fatalError("Forbidden internal compiler op in user code: " + String(hd))
     } else if (istop != nil && hn == "trait") {
         return xaCheckInternalLoop(xaChkTraitArgs(args, rem), allowStash)
@@ -2015,7 +2015,7 @@ func xaChkInternalFormB(_ hd: Any?, _ hn: Any?, _ args: Any?, _ istop: Any?, _ r
         if pairp(args) {
             let _pok = xaChkTypedParams(args.0)
             let lh = xaParseLambdaHdr(args)
-            let _rok = (nth(2, lh) != nil ? xaChkDeclLoop([nth(3, lh)]) : true)
+            let _rok = ((nth(2, lh)) != nil ? xaChkDeclLoop([nth(3, lh)]) : true)
             return xaCheckInternalLoop(xaChkPushExprs(nth(4, lh), nil, rem), allowStash)
         } else {
             return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
@@ -2031,7 +2031,7 @@ func xaChkInternalFormB(_ hd: Any?, _ hn: Any?, _ args: Any?, _ istop: Any?, _ r
         if pairp(args) {
             let vn = args.0
             if symbolp(vn) {
-                if xaChkBadBindP(String(vn), hn == "setq") != nil {
+                if (xaChkBadBindP(String(vn), hn == "setq")) != nil {
                     fatalError("Forbidden internal compiler op in user code: " + String(vn))
                 } else {
                     return xaCheckInternalLoop(xaChkPushExprs(args.1, nil, rem), allowStash)
@@ -2044,8 +2044,8 @@ func xaChkInternalFormB(_ hd: Any?, _ hn: Any?, _ args: Any?, _ istop: Any?, _ r
         }
     } else if (istop != nil && (hn == "defun" || hn == "def" || hn == "def-" || hn == "defun-local")) {
         let fn = (pairp(args) ? xaDefHdrName(args.0) : nil)
-        if (fn != nil && pairp(args.1) && xaChkParamListP(nth(1, args)) != nil) {
-            let _fnok = (xaChkBadBindP(String(fn), nil) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(fn)) : true)
+        if (fn != nil && pairp(args.1) && (xaChkParamListP(nth(1, args))) != nil) {
+            let _fnok = ((xaChkBadBindP(String(fn), nil)) != nil ? fatalError("Forbidden internal compiler op in user code: " + String(fn)) : true)
             let _hdok = (pairp(args.0) ? xaChkDeclLoop([args.0]) : true)
             let _pok = xaChkTypedParams(nth(1, args))
             let rest = args.1.1
@@ -2192,7 +2192,7 @@ func xaChkIntSymsLoop(_ stk: Any?, _ allowStash: Any?) -> Any? {
                         } else {
                             return xaChkIntSymsLoop(rem, allowStash)
                         }
-                    } else if xaChkBadOpHeadOpts(hn, allowStash) != nil {
+                    } else if (xaChkBadOpHeadOpts(hn, allowStash)) != nil {
                         fatalError("Forbidden internal compiler op in user code: " + String(hd))
                     } else {
                         return xaChkIntSymsSpine(xaNtDeclArgs(hn, tl), rem, allowStash)

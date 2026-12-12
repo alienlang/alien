@@ -1692,6 +1692,7 @@ export function xavInstRwMasks(ins: unknown): unknown {
     }
     case 79n:
     case 92n:
+    case 259n:
     {
       return [xavBitm(xavI2(ins)), 0n, 0n, xavBitm(xavI1(ins))];
     }
@@ -1699,6 +1700,7 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 84n:
     case 93n:
     case 132n:
+    case 260n:
     {
       return [0n, xavBitm(xavI1(ins)), xavBitm(xavI2(ins)), 0n];
     }
@@ -1887,6 +1889,11 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 214n:
     case 225n:
     case 226n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 258n:
     {
       return [0n, 0n, xavBitm(xavI2(ins)), xavBitm(xavI1(ins))];
     }
@@ -1924,6 +1931,11 @@ export function xavInstRwMasks(ins: unknown): unknown {
     }
     case 172n:
     case 174n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 257n:
     {
       return [0n, 0n, (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins))];
     }
@@ -2421,6 +2433,7 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
     case 245n:
     case 246n:
     case 247n:
+    case 260n:
     {
       const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
@@ -3142,6 +3155,17 @@ export function xavGprWriteSuperset(ins: readonly unknown[]): bigint {
     case 240n:
     case 241n:
     case 242n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 257n:
+    case 258n:
+    case 259n:
     {
       return 0n;
     }
@@ -3456,6 +3480,18 @@ function xavSlotEqPureOpP(op: bigint): boolean {
     case 245n:
     case 246n:
     case 247n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 257n:
+    case 258n:
+    case 259n:
+    case 260n:
     {
       return true;
     }
@@ -4484,9 +4520,10 @@ export function xavA64HpPreStep(ins: readonly unknown[], hpPre: XaiIntIntMap, co
     const a8Gen = (((rd < 0n) || (rd >= 31n)) ? 0n : ((al_eq(op, sym("and-bm")) && al_equal(xavI3(ins), 61n) && al_equal(xavI4(ins), 60n)) ? xavBit(rd) : ((al_eq(op, sym("ubfm")) &&
       al_truthy(fixnump(xavI3(ins))) &&
       al_truthy(fixnump(xavI4(ins))) &&
-      (xavI3(ins) >= 33n) &&
+      (xavI3(ins) >= 1n) &&
       (xavI3(ins) <= 61n) &&
-      (xavI3(ins) === al_wrap((xavI4(ins) + 1n)))) ? xavBit(rd) : ((al_eq(op, sym("mov-rr")) &&
+      (xavI4(ins) >= 0n) &&
+      (xavI4(ins) < xavI3(ins))) ? xavBit(rd) : ((al_eq(op, sym("mov-rr")) &&
       al_truthy(fixnump(xavI2(ins))) &&
       (xavI2(ins) < 31n) &&
       (!((a8In & xavBit(xavI2(ins))) === 0n))) ? xavBit(rd) : (((al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&

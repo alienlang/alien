@@ -721,17 +721,17 @@ fun xacRcCorpusPath(): Any? {
 // !caps: (!io !fs-ro !try)
 fun xacReaderSelfTest(): Long {
     val e1 = xacRcCheckAll(xacRcSnippets(), 0L)
-    val impOk = (xacMayHaveImportP("(def a () '|\"|) (import m)") != null &&
-        xacMayHaveImportP("(def a () '|;|) (IMPORT m)") != null &&
-        xacMayHaveImportP("(ImPoRt m)") != null &&
-        xacMayHaveImportP("(|i\\mport| m)") != null &&
+    val impOk = ((xacMayHaveImportP("(def a () '|\"|) (import m)")) != null &&
+        (xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) != null &&
+        (xacMayHaveImportP("(ImPoRt m)")) != null &&
+        (xacMayHaveImportP("(|i\\mport| m)")) != null &&
         xacMayHaveImportP("\\") != null &&
-        !(xacMayHaveImportP("(def a () 1)") != null))
+        !((xacMayHaveImportP("(def a () 1)")) != null))
     val argsOk = (xacValidateArgs("").first != null &&
-        (xacValidateArgs("  ")).first != null &&
-        (xacValidateArgs("; comment")).first != null &&
+        ((xacValidateArgs("  ")).first) != null &&
+        ((xacValidateArgs("; comment")).first) != null &&
         xacValidateArgs("()").first != null &&
-        (xacValidateArgs("(|a b| 2.5) ; comment")).first != null &&
+        ((xacValidateArgs("(|a b| 2.5) ; comment")).first) != null &&
         ((xacValidateArgs("(42) (43)")).first) == null &&
         ((xacValidateArgs("(42) tail")).first) == null &&
         ((xacValidateArgs("(42 . 43)")).first) == null)
@@ -1256,9 +1256,9 @@ fun xacActiveNonCompileFlag(opts: XacOpts): Any? {
 private fun xacVerifyIrConflictErr(opts: XacOpts): Any? {
     if (opts["verify-ir"] != null) {
         val other = (xacActiveNonCompileFlag(opts) != null ||
-            if (opts["check-only"] != null) "--check-only" else null != null ||
-            if (opts["assemble"] != null) "--assemble" else null != null ||
-            if (opts["acr"] != null) "--acr" else null != null)
+            (if (opts["check-only"] != null) "--check-only" else null) != null ||
+            (if (opts["assemble"] != null) "--assemble" else null) != null ||
+            (if (opts["acr"] != null) "--acr" else null) != null)
         if (other != null) {
             return Pair("cli", "--verify-ir cannot be combined with " + other)
         } else {
@@ -1449,7 +1449,7 @@ fun xaCliMain(): Long {
         }
         else -> {
             return xacLetOkWith(
-                e(if (xacListContainsP(args, "--json") != null) xacEmitJsonErr("cli", e, 1L, t0) else xacErr(e)),
+                e(if ((xacListContainsP(args, "--json")) != null) xacEmitJsonErr("cli", e, 1L, t0) else xacErr(e)),
                 (opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts0["args"]))),
                 run {
                     val sourceOutputErr = xacSourceOutputConflictErr(opts0)

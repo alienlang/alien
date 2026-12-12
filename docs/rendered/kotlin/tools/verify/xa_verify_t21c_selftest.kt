@@ -113,7 +113,7 @@ private fun xanStT21cAllBad(cases: Any?, n: Long): Any? {
             r.first != null -> {
                 return Pair(null, "unexpectedly verified: " + c.first)
             }
-            !(xanStrContainsP(r.second.toString(), c.second) != null) -> {
+            !((xanStrContainsP(r.second.toString(), c.second)) != null) -> {
                 return Pair(null, "wrong diagnostic '" + r.second.toString() + "' (expected '" + c.second + "') in: " + c.first)
             }
             else -> {

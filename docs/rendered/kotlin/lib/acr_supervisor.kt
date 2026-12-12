@@ -172,7 +172,7 @@ object AcrSupervisor {
                     !(pairp(sp) && pairp(sp.second) && pairp(sp.second.second) && sp.second.second.second == null) -> {
                         error("supervisor: child spec must be (list id fn args)")
                     }
-                    !(functionp(nth(1L, sp)) != null) -> {
+                    !((functionp(nth(1L, sp))) != null) -> {
                         error("supervisor: child fn must be callable for id: " + (nth(0L, sp)).toString())
                     }
                     !(supProperListP(nth(2L, sp))) -> {

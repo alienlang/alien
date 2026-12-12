@@ -17,7 +17,7 @@ func xatSecSandboxRun(_ cfg: Any?, _ td: Any?) -> Any? {
     )
     let outBad = xatPathJoin(td, "sec_bad_elf")
     let exp = "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"
-    return (xatChecks(
+    return ((xatChecks(
             xatCmdCallOk(comp, "--jit-aln", lp, "sec-run", exp, "SecSandbox caps/nesting/stack"),
             _exact(
                 comp("--gc-size", "65536", "--jit-aln", lp, "--call", "sec-run"),
@@ -39,15 +39,15 @@ func xatSecSandboxRun(_ cfg: Any?, _ td: Any?) -> Any? {
                 "Capability"("jit"),
                 "SecSandbox try does not grant xa-jit-call"
             )
-        ) != nil ||
+        )) != nil ||
         ({
             let ddir = xatPathJoin(td, "secd")
             let _mk = sysMkdir(ddir)
-            return (xatExpectOkTokens(
+            return ((xatExpectOkTokens(
                     [cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"],
                     ["\"ok\":true"],
                     "SecSandbox daemon-start"
-                ) != nil ||
+                )) != nil ||
                 ({
                     let ed = xatChecks(
                         _failOut(
@@ -126,7 +126,7 @@ func xatRunPhase13Core(_ cfg: Any?, _ td: Any?) -> Any? {
 /// Phase 13: run the JIT sandbox security suite followed by AVX2+FMA3, flat-vector FBIP, and LICM/regalloc checks.
 // !caps: (!io !fs !exec)
 func xatRunPhase13(_ cfg: Any?, _ td: Any?) -> Any? {
-    return (xatSecSandboxRun(cfg, td) != nil || xatRunPhase13Core(cfg, td) != nil)
+    return ((xatSecSandboxRun(cfg, td)) != nil || (xatRunPhase13Core(cfg, td)) != nil)
 }
 
 /// Write an executable canary script at a path to test that tools never execute planted CWD or sibling binaries.
@@ -164,7 +164,7 @@ func xatSecToolchainA1(_ comp: Any?, _ td: Any?) -> Any? {
         let r1 = sysExec(["/bin/sh", "-c", run, "_", evil, bp, "sx-bare"], "")
         let marker1 = xatStatExists(xatPathJoin(evil, "planted_marker"))
         if (marker1 != nil || !(xatTrim(cadr(r1)) == "0")) {
-            return "SecA1 sys-exec bare 'true' executed ./true from CWD (marker=" + (marker1 != nil ? "yes" : "no") + ", out=" + xatTrunc(cadr(r1), 80) + ")"
+            return "SecA1 sys-exec bare 'true' executed ./true from CWD (marker=" + ((marker1 != nil ? "yes" : "no")) + ", out=" + xatTrunc(cadr(r1), 80) + ")"
         } else {
             let r2 = sysExec(["/bin/sh", "-c", run, "_", evil, bp, "sx-rel"], "")
             let marker2 = xatStatExists(xatPathJoin(evil, "planted_marker"))
@@ -205,10 +205,10 @@ func xatSecToolchainA2(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     let script2 = "cli=$(readlink -f \"$1\") && cd \"$3\" && \"$cli\" --file \"$2/app.aln\" --compiler alien-compiler --run main"
     let res2 = sysExec(["/bin/sh", "-c", script2, "_", cliBin, repo, bindir], "")
     if (m1 != nil || m2 != nil || m3 != nil) {
-        return "SecA2 CLI executed a planted tool from the CWD (sh=" + (m1 != nil ? "yes" : "no") + ", alien-compiler=" + (m2 != nil ? "yes" : "no") + ", mktemp=" + (m3 != nil ? "yes" : "no") + ")"
-    } else if !(res.0 == 0 && xatContains(cadr(res), "42") != nil) {
+        return "SecA2 CLI executed a planted tool from the CWD (sh=" + ((m1 != nil ? "yes" : "no")) + ", alien-compiler=" + ((m2 != nil ? "yes" : "no")) + ", mktemp=" + ((m3 != nil ? "yes" : "no")) + ")"
+    } else if !(res.0 == 0 && (xatContains(cadr(res), "42")) != nil) {
         return "SecA2 PATH-invoked CLI failed to run the real sibling compiler: rc=" + String(res.0) + " out=" + xatTrunc(cadr(res), 100) + " err=" + xatTrunc(nth(2, res), 120)
-    } else if (res2.0 == 0 && xatContains(cadr(res2), "42") != nil) {
+    } else if (res2.0 == 0 && (xatContains(cadr(res2), "42")) != nil) {
         return nil
     } else {
         return "SecA2 explicit bare --compiler name failed: rc=" + String(res2.0) + " out=" + xatTrunc(cadr(res2), 100) + " err=" + xatTrunc(nth(2, res2), 120)
@@ -229,9 +229,9 @@ func xatSecToolchainA3(_ cliBin: Any?, _ td: Any?) -> Any? {
     let res = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "")
     let out = cadr(res)
     if (res.0 == 0 &&
-        xatContains(out, "\"textconv\":\"'/") != nil &&
-        xatContains(out, "/a3/rel/alien-render'") != nil &&
-        !(xatContains(out, "\"textconv\":\"'rel/") != nil)) {
+        (xatContains(out, "\"textconv\":\"'/")) != nil &&
+        (xatContains(out, "/a3/rel/alien-render'")) != nil &&
+        !((xatContains(out, "\"textconv\":\"'rel/")) != nil)) {
         return nil
     } else {
         return "SecA3 textconv path is not absolute/canonical: rc=" + String(res.0) + " out=" + xatTrunc(out, 240)
@@ -271,11 +271,11 @@ func xatSecToolchainA4(_ comp: Any?, _ td: Any?) -> Any? {
         "\n"
     )
     let _w2 = writeFile(lp, src)
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile") != nil ||
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile")) != nil ||
         ({
             let r = sysExec([bp, "--call", "sx-mm"], "")
             let out = xatTrim(cadr(r))
-            if (r.0 == 0 && xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)") != nil) {
+            if (r.0 == 0 && (xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)")) != nil) {
                 return nil
             } else {
                 return "SecA4 mmap-file not a snapshot (rc=" + String(r.0) + " out=" + xatTrunc(out, 160) + " err=" + xatTrunc(nth(2, r), 80) + ")"
@@ -289,12 +289,12 @@ func xatSecToolchainA5(_ cliBin: Any?) -> Any? {
     let mk = readFile("Makefile")
     let rb = readFile("bench/run_bench.aln")
     let rv = readFile("bench/verify/run_verify.aln")
-    if xatContains(mk, "/tmp/english32_x86_cache") != nil {
+    if (xatContains(mk, "/tmp/english32_x86_cache")) != nil {
         return "SecA5 Makefile still falls back to a fixed /tmp bootstrap binary"
-    } else if (xatContains(rb, "_$$") != nil ||
-        !(xatContains(rb, "mktemp-dir") != nil) ||
-        xatContains(rv, "_$$") != nil ||
-        !(xatContains(rv, "mktemp-dir") != nil)) {
+    } else if ((xatContains(rb, "_$$")) != nil ||
+        !((xatContains(rb, "mktemp-dir")) != nil) ||
+        (xatContains(rv, "_$$")) != nil ||
+        !((xatContains(rv, "mktemp-dir")) != nil)) {
         return "SecA5 bench scripts still use predictable /tmp dirs"
     } else {
         return xatChecks(
@@ -337,16 +337,16 @@ func xatSecToolchainA6(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     )
     let script = "cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --file w.aln --out-elf barebin --run demo"
     let r1 = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "")
-    if !(r1.0 == 0 && xatContains(cadr(r1), "7") != nil) {
+    if !(r1.0 == 0 && (xatContains(cadr(r1), "7")) != nil) {
         return "SecA6 bare --out-elf name did not run: rc=" + String(r1.0) + " out=" + xatTrunc(cadr(r1), 100) + " err=" + xatTrunc(nth(2, r1), 100)
     } else {
         let r2 = sysExec(["/bin/sh", "-c", "cd \"$1\" && ./barebin --call nf", "_", d], "")
-        if !(xatContains(cadr(r2), "cannot execute 'no-such-cmd-xyz'") != nil &&
-            xatContains(cadr(r2), "bare names resolve only") != nil) {
+        if !((xatContains(cadr(r2), "cannot execute 'no-such-cmd-xyz'")) != nil &&
+            (xatContains(cadr(r2), "bare names resolve only")) != nil) {
             return "SecA6 failed sys-exec left no diagnostic: " + xatTrunc(cadr(r2), 160)
         } else {
             let r2b = sysExec(["/bin/sh", "-c", "cd \"$1\" && ./barebin --call nf2", "_", d], "")
-            let _chk = (xatContains(cadr(r2b), "bare names") != nil ? 1 : 0)
+            let _chk = ((xatContains(cadr(r2b), "bare names")) != nil ? 1 : 0)
             let g = xatPathJoin(d, "g")
             let _g1 = sysMkdir(g)
             let _v = writeFile(xatPathJoin(d, "victim.txt"), "orig\n")
@@ -378,7 +378,7 @@ func xatSecToolchainA7(_ cliBin: Any?, _ td: Any?) -> Any? {
     let m1 = xatStatExists(xatPathJoin(d, "pwned_symlink_compiler"))
     if m1 != nil {
         return "SecA7 CLI invoked via symlink ran the compiler planted next to the symlink"
-    } else if !(r1.0 == 0 && xatContains(cadr(r1), "7") != nil) {
+    } else if !(r1.0 == 0 && (xatContains(cadr(r1), "7")) != nil) {
         return "SecA7 symlink-invoked CLI failed: rc=" + String(r1.0) + " out=" + xatTrunc(cadr(r1), 100) + " err=" + xatTrunc(nth(2, r1), 100)
     } else {
         let g = xatPathJoin(d, "g")
@@ -389,7 +389,7 @@ func xatSecToolchainA7(_ cliBin: Any?, _ td: Any?) -> Any? {
         let ga = readFile(xatPathJoin(g, ".gitattributes"))
         if (r2.0 == 0 &&
             readFile(xatPathJoin(d, "victim.txt")) == "orig\n" &&
-            xatContains(ga, "diff=alien") != nil) {
+            (xatContains(ga, "diff=alien")) != nil) {
             return nil
         } else {
             return "SecA7 .gitattributes was written through a hardlink/symlink or not updated: rc=" + String(r2.0) + " err=" + xatTrunc(nth(2, r2), 100)
@@ -413,17 +413,17 @@ func xatSecToolchainA8(_ cliBin: Any?, _ td: Any?) -> Any? {
     let script3 = "cli=$(readlink -f \"$1\") && cd \"$2\" && git init -q . && chmod 555 . && \"$cli\" --setup-git-diff py --render-bin \"$cli\"; echo \"rc=$?\"; ls -a; git config diff.alien.textconv || echo NOCONFIG; chmod 755 ."
     let r3 = sysExec(["/bin/sh", "-c", script3, "_", cliBin, nd], "")
     let uid = xatTrim(cadr(sysExec(["/usr/bin/id", "-u"], "")))
-    if !(xatContains(cadr(r1), "rc=0") != nil &&
-        xatContains(cadr(r1), "664") != nil &&
-        xatContains(cadr(r1), "Ensured .gitattributes") != nil) {
+    if !((xatContains(cadr(r1), "rc=0")) != nil &&
+        (xatContains(cadr(r1), "664")) != nil &&
+        (xatContains(cadr(r1), "Ensured .gitattributes")) != nil) {
         return "SecA8 mode not preserved (want 664): " + xatTrunc(cadr(r1), 200)
-    } else if (xatContains(cadr(r2), "Ensured") != nil || xatContains(cadr(r2), "rc=0") != nil) {
+    } else if ((xatContains(cadr(r2), "Ensured")) != nil || (xatContains(cadr(r2), "rc=0")) != nil) {
         return "SecA8 read-only .gitattributes was replaced/reported ok: " + xatTrunc(cadr(r2), 200)
     } else if uid == "0" {
         return nil
-    } else if (xatContains(cadr(r3), "Ensured") != nil ||
-        xatContains(cadr(r3), "rc=0") != nil ||
-        !(xatContains(cadr(r3), "NOCONFIG") != nil)) {
+    } else if ((xatContains(cadr(r3), "Ensured")) != nil ||
+        (xatContains(cadr(r3), "rc=0")) != nil ||
+        !((xatContains(cadr(r3), "NOCONFIG")) != nil)) {
         return "SecA8 unwritable repo dir still reported success/configured git: " + xatTrunc(cadr(r3), 200)
     } else {
         return nil
@@ -440,9 +440,9 @@ func xatSecToolchainA9(_ cliBin: Any?, _ td: Any?) -> Any? {
     let script = "cli=$(readlink -f \"$1\"); lean=${cli%/*}/alien-lean; cd \"$2\" && " + "printf 'EARLIER\\n' > log && \"$cli\" --file bad.aln --run f >> log 2>&1; " + "printf 'KEEP2\\n' > log2 && \"$lean\" --file nonexistent-a9.aln >> log2 2>&1; " + "printf '== log\\n'; cat log; printf '== log2\\n'; cat log2"
     let r = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "")
     let out = cadr(r)
-    if (xatContains(out, "== log\nEARLIER\n") != nil &&
-        xatContains(out, "undefined-thing-a9") != nil &&
-        xatContains(out, "== log2\nKEEP2\n") != nil) {
+    if ((xatContains(out, "== log\nEARLIER\n")) != nil &&
+        (xatContains(out, "undefined-thing-a9")) != nil &&
+        (xatContains(out, "== log2\nKEEP2\n")) != nil) {
         return nil
     } else {
         return "SecA9 redirected stderr was truncated/clobbered: " + xatTrunc(out, 300)
@@ -460,14 +460,14 @@ func xatSecToolchainA10(_ cliBin: Any?, _ td: Any?) -> Any? {
     let script = "cli=$(readlink -f \"$1\") && cd \"$2\" && out=$(\"$cli\" --file j.aln --run f --json); " + "printf '%s' \"$out\" | /usr/bin/iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1; echo \"ic=$?\"; " + "printf '%s\\n' \"$out\""
     let r = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "")
     let out = cadr(r)
-    if (xatContains(out, "ic=0\n") != nil &&
-        xatContains(out, "A\\u00ff") != nil &&
-        xatContains(out, "\\u00e0\\u0080\\u0080") != nil &&
-        xatContains(out, "\\u00ed\\u00a0\\u0080") != nil &&
-        xatContains(out, "\\u00e2\\u0082Z\\u0080") != nil &&
-        xatContains(out, "\\u00f4\\u0090\\u0080\\u0080") != nil &&
-        xatContains(out, "é") != nil &&
-        xatContains(out, "😀") != nil) {
+    if ((xatContains(out, "ic=0\n")) != nil &&
+        (xatContains(out, "A\\u00ff")) != nil &&
+        (xatContains(out, "\\u00e0\\u0080\\u0080")) != nil &&
+        (xatContains(out, "\\u00ed\\u00a0\\u0080")) != nil &&
+        (xatContains(out, "\\u00e2\\u0082Z\\u0080")) != nil &&
+        (xatContains(out, "\\u00f4\\u0090\\u0080\\u0080")) != nil &&
+        (xatContains(out, "é")) != nil &&
+        (xatContains(out, "😀")) != nil) {
         return nil
     } else {
         return "SecA10 --json output not valid UTF-8 / wrong escapes: " + xatTrunc(out, 400)
@@ -499,12 +499,12 @@ func xatSecToolchainA12(_ cliBin: Any?, _ td: Any?) -> Any? {
     let script = "cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --daemon-start --daemon-dir \"$2/dm\" > /dev/null 2>&1; " + "\"$cli\" --eval-fast '(def f (' --run f --json --daemon-dir \"$2/dm\"; " + "\"$cli\" --eval-fast '(def f () \"abc' --run f --json --daemon-dir \"$2/dm\"; " + "\"$cli\" --eval-fast '(def f () 7)' --run f --json --daemon-dir \"$2/dm\"; " + "\"$cli\" --daemon-stop --daemon-dir \"$2/dm\" > /dev/null 2>&1"
     let r = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "")
     let out = cadr(r)
-    if (xatContains(out, "\"kind\":\"parse_error\"") != nil &&
-        xatContains(out, "unclosed") != nil &&
-        xatContains(out, "unterminated string") != nil &&
-        xatContains(out, "\"result\":\"7\"") != nil &&
-        !(xatContains(out, "Unknown exported") != nil) &&
-        !(xatContains(out, "resource limit") != nil)) {
+    if ((xatContains(out, "\"kind\":\"parse_error\"")) != nil &&
+        (xatContains(out, "unclosed")) != nil &&
+        (xatContains(out, "unterminated string")) != nil &&
+        (xatContains(out, "\"result\":\"7\"")) != nil &&
+        !((xatContains(out, "Unknown exported")) != nil) &&
+        !((xatContains(out, "resource limit")) != nil)) {
         return nil
     } else {
         return "SecA12 eval-fast parse errors misreported: " + xatTrunc(out, 400)
@@ -520,9 +520,9 @@ func xatSecToolchainA13(_ cliBin: Any?, _ td: Any?) -> Any? {
     let script = "cli=$(readlink -f \"$1\") && cd \"$2\" && " + "printf '%s\\n' '(def marker () 7)' " + "'(def h (forms) (if (and (pairp forms) (equal (car forms) (quote (def marker () 7)))) 42 0))' " + "| \"$cli\" --jit-aln /dev/stdin --aln-file-arg /dev/stdin --call h 2>&1 | tail -n 1; " + "PATH=\"$HOME/.local/lean4/bin:$HOME/.local/bin:$HOME/.elan/bin:$PATH\"; " + "if command -v lean >/dev/null 2>&1; then " + "printf '(def h () 1)\\n' | \"$cli\" --verify --json --file /dev/stdin 2>&1 | grep -o '\"file\":\"[^\"]*\"'; " + "else echo '\"file\":\"/dev/stdin\"'; fi"
     let r = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "")
     let out = cadr(r)
-    if (xatContains(out, "42") != nil &&
-        !(xatContains(out, "Unknown exported") != nil) &&
-        xatContains(out, "\"file\":\"/dev/stdin\"") != nil) {
+    if ((xatContains(out, "42")) != nil &&
+        !((xatContains(out, "Unknown exported")) != nil) &&
+        (xatContains(out, "\"file\":\"/dev/stdin\"")) != nil) {
         return nil
     } else {
         return "SecA13 stream snapshot/verify label: " + xatTrunc(out, 400)
@@ -573,7 +573,7 @@ func xatSecToolchainA14(_ linker: Any?, _ comp: Any?, _ td: Any?) -> Any? {
     )
     if r1.0 == 0 {
         return "SecA14 conflicting struct definitions linked"
-    } else if !(xatContains(cadr(r1) + nth(2, r1), "duplicate struct") != nil) {
+    } else if !((xatContains(cadr(r1) + nth(2, r1), "duplicate struct")) != nil) {
         return "SecA14 wrong error: " + xatTrunc(cadr(r1) + nth(2, r1), 300)
     } else if !(r2.0 == 0) {
         return "SecA14 struct user module failed to link: " + xatTrunc(cadr(r2) + nth(2, r2), 300)
@@ -758,7 +758,7 @@ func xatRunSecToolchain(_ cfg: Any?, _ td: Any?) -> Any? {
     let t0 = sysTimeNs()
     let comp = cfg["compiler"]
     let cli = cfg["cli"]
-    return (xatFirstErr(
+    return ((xatFirstErr(
             [
                 xatSecToolchainA1(comp, td),
                 xatSecToolchainA2(cli, comp, td),
@@ -778,7 +778,7 @@ func xatRunSecToolchain(_ cfg: Any?, _ td: Any?) -> Any? {
                 xatSecPgFixtures(cfg["linker"], cli, td),
                 xatSecToolchainA16(cli, comp, cfg["eval"], td, cfg["linker"])
             ]
-        ) != nil ||
+        )) != nil ||
         ({
             print("  [PASS] Security/toolchain (" + String(xatMsSince(t0)) + " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK")
             return nil
@@ -1426,9 +1426,11 @@ func xatP14dMiniAuditRun(_ bin: Any?, _ okLp: Any?, _ errLp: Any?, _ label: Any?
         } else {
             let s1 = xatTrim(out1)
             let s2 = xatTrim(out2)
-            if (!(xatContains(s1, "AUDIT defuns=4 forms=5 ") != nil) || !(xatContains(s1, " issues=0") != nil)) {
+            if (!((xatContains(s1, "AUDIT defuns=4 forms=5 ")) != nil) ||
+                !((xatContains(s1, " issues=0")) != nil)) {
                 return (label + " ok mismatch: " + s1, "")
-            } else if (!(xatContains(s2, "AUDIT defuns=2 forms=2 ") != nil) || !(xatContains(s2, " issues=1") != nil)) {
+            } else if (!((xatContains(s2, "AUDIT defuns=2 forms=2 ")) != nil) ||
+                !((xatContains(s2, " issues=1")) != nil)) {
                 return (label + " err mismatch: " + s2, "")
             } else {
                 return (nil, s1 + "\n" + s2)
@@ -1752,7 +1754,7 @@ func xatCheckP14dR2(_ comp: Any?, _ td: Any?) -> Any? {
                             } else {
                                 let m1 = xatTrim(out1)
                                 let m2 = xatTrim(out2)
-                                if (!(xatContains(m1, "out of bounds") != nil) || xatContains(m1, "Not a map") != nil) {
+                                if (!((xatContains(m1, "out of bounds")) != nil) || (xatContains(m1, "Not a map")) != nil) {
                                     return ("Phase14D-r2 oob -O1 unexpected msg: " + m1, 0)
                                 } else if !(m1 == m2) {
                                     return ("Phase14D-r2 oob -O1 != -O2: " + m1 + " vs " + m2, 0)
@@ -2503,7 +2505,7 @@ func xatCheckP15SeccompKernel(_ comp: Any?, _ td: Any?) -> Any? {
     let tokNnp = "NoNewPrivs:" + bytesByte(9) + "1"
     if !(rc == 0) {
         return "Phase15D B-M3 live kernel seccomp probe exited rc=" + String(rc) + " err=" + xatTrunc(err, 200)
-    } else if (xatContains(out, tokSc) != nil && xatContains(out, tokNnp) != nil) {
+    } else if ((xatContains(out, tokSc)) != nil && (xatContains(out, tokNnp)) != nil) {
         return nil
     } else {
         return "Phase15D B-M3 live kernel seccomp FAILED (expected Seccomp:2 + NoNewPrivs:1), got: " + xatTrunc(out, 200)
@@ -2530,7 +2532,7 @@ func xatRunP15dCli(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
         let fFargProg = xatPutFile(td, "p15_cli_farg_prog.aln", "(def main (s) (cat \"GOT:\" s))\n")
         let fFargDat = xatPutFile(td, "p15_cli_farg_dat.txt", "hello-safe-jit")
         writeFile(fBig, "(def main () " + d400k + ")\n")
-        return (xatChecks(
+        return ((xatChecks(
                 _exact(
                     cliBin("--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--call", "main"),
                     "42",
@@ -2647,7 +2649,7 @@ func xatRunP15dCli(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     nil,
                     "Phase15D cli --sandbox bad-file"
                 )
-            ) != nil ||
+            )) != nil ||
             ({
                 let t0 = sysTimeNs()
                 let res = sysExec(
@@ -2673,7 +2675,7 @@ func xatRunP15dCli(_ cliBin: Any?, _ comp: Any?, _ td: Any?) -> Any? {
                     return "Phase15D cli --safe-jit timeout expected non-zero rc, got 0"
                 } else if ms >= 2500 {
                     return "Phase15D cli --safe-jit timeout took too long: " + String(ms) + " ms"
-                } else if !(xatContains(comb, "timeout") != nil) {
+                } else if !((xatContains(comb, "timeout")) != nil) {
                     return "Phase15D cli --safe-jit timeout missing 'timeout' token in: " + xatTrunc(comb, 200)
                 } else {
                     let t1 = sysTimeNs()
@@ -2827,7 +2829,7 @@ func xatP15uNamesLoop(_ comp: Any?, _ lp: Any?, _ gc: Any?, _ names: Any?) -> An
     } else {
         let n = names.0
         let base = (gc != nil ? [comp, "--gc-size", "65536", "--jit-aln", lp] : [comp, "--jit-aln", lp])
-        return (xatFirstErr(
+        return ((xatFirstErr(
                 [
                     xatExpectOkExact(
                         append(base, ["--call", "p15u-" + n + "-sb"]),
@@ -2845,8 +2847,8 @@ func xatP15uNamesLoop(_ comp: Any?, _ lp: Any?, _ gc: Any?, _ names: Any?) -> An
                         "Phase15E unique entry param " + n + " jit-call"
                     )
                 ]
-            ) != nil ||
-            xatP15uNamesLoop(comp, lp, gc, names.1) != nil)
+            )) != nil ||
+            (xatP15uNamesLoop(comp, lp, gc, names.1)) != nil)
     }
 }
 
@@ -3041,7 +3043,7 @@ func xatRunPhase15(_ cfg: Any?, _ td: Any?) -> Any? {
     let lp1 = xatPutFile(td, "p15_tier1.aln", xatP15Tier1Src())
     let lp2 = xatPutFile(td, "p15_tier2.aln", xatP15Tier2Src())
     let lp3 = xatPutFile(td, "p15_iso_64m.aln", xatP15Iso64mSrc())
-    return (xatChecks(
+    return ((xatChecks(
             xatCmdCallOk(comp, "--jit-aln", lp1, "p15-tier1-run", "\"OK\"", "Phase15A Tier1 untrusted JIT"),
             _exact(
                 comp("--gc-size", "65536", "--jit-aln", lp1, "--call", "p15-tier1-run"),
@@ -3074,12 +3076,12 @@ func xatRunPhase15(_ cfg: Any?, _ td: Any?) -> Any? {
             xatCheckP15PeepF3(comp),
             xatCheckP15F1(comp, td),
             xatRunP15dCli(cliBin, comp, td)
-        ) != nil ||
-        xatPass(
+        )) != nil ||
+        (xatPass(
             t0,
             "Phase 15",
             "Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + " + "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + " + "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"
-        ) != nil)
+        )) != nil)
 }
 
 /// Write and compile a list of negative `.aln` cases via the CLI, asserting each fails with its required diagnostic tokens.
@@ -3097,8 +3099,8 @@ func xatCheckCliRejectsLoop(_ cliBin: Any?, _ comp: Any?, _ td: Any?, _ cases: A
         let lp = xatPutFile(td, stem + ".aln", src)
         let bp = xatPathJoin(td, stem + "_bad_elf")
         let argv = append([cliBin, "--compiler", comp, "--file", lp], append(flags, ["--bin", bp]))
-        return (xatExpectFailTokens(argv, toks, lbl) != nil ||
-            xatCheckCliRejectsLoop(cliBin, comp, td, cases.1) != nil)
+        return ((xatExpectFailTokens(argv, toks, lbl)) != nil ||
+            (xatCheckCliRejectsLoop(cliBin, comp, td, cases.1)) != nil)
     }
 }
 

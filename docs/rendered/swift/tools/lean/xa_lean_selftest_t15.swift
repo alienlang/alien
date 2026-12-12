@@ -69,7 +69,7 @@ private func xalStT15PredName(_ alias: String, _ ref: Bool, _ forms: Any?) -> St
     let aliases = xalT15CollectAliases(forms, [:])
     let ra = xalT15RegAliases(mapKeys(aliases), xalT15Rctx([:], [:], [:], [:], aliases, nil))
     let sn = ra[2][0][alias, default: ""]
-    return (ref ? "aIsRecRef_" : "aIsRec_") + sub(sn, Int64(xalT15RecPfx().count), Int64(sn.count))
+    return ((ref ? "aIsRecRef_" : "aIsRec_")) + sub(sn, Int64(xalT15RecPfx().count), Int64(sn.count))
 }
 
 /// Lean map literal text over `(key . value-text)` entries.
@@ -229,11 +229,11 @@ private func xalStT15PrepMods(_ tmpDir: String, _ usePre: Any?) -> Any? {
             return ["T15 module positive failed to extract: " + code]
         } else {
             let p = tmpDir + "/t15_mods.lean"
-            let hasModel = (!(xalStrContainsP(code, "sorry") != nil) &&
-                xalStrContainsP(code, "theorem demo1_spec") != nil &&
-                xalStrContainsP(code, "theorem demo2_spec") != nil &&
-                xalStrContainsP(code, "theorem m2_z_spec") != nil &&
-                xalStrContainsP(code, "def __xt15_impl_sqz2fseq_str_sqz2fseqz2dlen") != nil)
+            let hasModel = (!((xalStrContainsP(code, "sorry")) != nil) &&
+                (xalStrContainsP(code, "theorem demo1_spec")) != nil &&
+                (xalStrContainsP(code, "theorem demo2_spec")) != nil &&
+                (xalStrContainsP(code, "theorem m2_z_spec")) != nil &&
+                (xalStrContainsP(code, "def __xt15_impl_sqz2fseq_str_sqz2fseqz2dlen")) != nil)
             let nr = ({
                 writeFile(p, code)
                 return xalStT15WriteModNegs(xalStT15ModKernelNegs(), tmpDir, usePre, 0, nil, nil)
@@ -271,18 +271,18 @@ func xalStPrepT15(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
             let opn = xalStT15PredName("opn", nil, forms)
             let p = tmpDir + "/t15_types.lean"
             let full = xalStT15Insert(leanCode, "T15Test", xalStT15PosThms(rec, ref, opn))
-            let hasModel = (xalStrContainsP(leanCode, "def " + rec + " (v : AVal) : Bool") != nil &&
-                xalStrContainsP(leanCode, "aMapNoDup v") != nil &&
-                xalStrContainsP(
+            let hasModel = ((xalStrContainsP(leanCode, "def " + rec + " (v : AVal) : Bool")) != nil &&
+                (xalStrContainsP(leanCode, "aMapNoDup v")) != nil &&
+                (xalStrContainsP(
                     leanCode,
                     "decide (aMapLenN v = 3 + (if aMapHasB v (AVal.sym \":timeout\") then 1 else 0))"
-                ) != nil &&
-                xalStrContainsP(leanCode, "def " + ref + " (v : AVal) : Bool") != nil &&
-                xalStrContainsP(leanCode, "def __xt15_impl_convert_i64__bool_convert") != nil &&
-                xalStrContainsP(leanCode, "def __xt15_impl_seq_z28listz20i64z29_seqz2dlen") != nil &&
-                xalStrContainsP(leanCode, "def sum_seq__xt15_z28listz20i64z29") != nil &&
-                xalStrContainsP(leanCode, "theorem demo4_spec") != nil)
-            let noSorrySrc = !(xalStrContainsP(full, "sorry") != nil)
+                )) != nil &&
+                (xalStrContainsP(leanCode, "def " + ref + " (v : AVal) : Bool")) != nil &&
+                (xalStrContainsP(leanCode, "def __xt15_impl_convert_i64__bool_convert")) != nil &&
+                (xalStrContainsP(leanCode, "def __xt15_impl_seq_z28listz20i64z29_seqz2dlen")) != nil &&
+                (xalStrContainsP(leanCode, "def sum_seq__xt15_z28listz20i64z29")) != nil &&
+                (xalStrContainsP(leanCode, "theorem demo4_spec")) != nil)
+            let noSorrySrc = !((xalStrContainsP(full, "sorry")) != nil)
             let nr = ({
                 writeFile(p, full)
                 return xalStT15WriteNegs(xalStT15NegThms(rec, ref, opn), leanCode, tmpDir, 0, nil, nil)
@@ -311,9 +311,9 @@ private func xalStT15NegsRefutedP(_ leanBin: Any?, _ tmpDir: Any?, _ resMap: Any
         let ex = xalStGetLeanRes(leanBin, tmpDir, resMap, keys.0.0, keys.0.1, usePre)
         let both = nth(1, ex) + "\n" + nth(2, ex)
         return (!(nth(0, ex) == 0) &&
-            xalStrContainsP(both, "unsolved goals") != nil &&
-            xalStrContainsP(both, "⊢ False") != nil &&
-            xalStT15NegsRefutedP(leanBin, tmpDir, resMap, keys.1, usePre) != nil)
+            (xalStrContainsP(both, "unsolved goals")) != nil &&
+            (xalStrContainsP(both, "⊢ False")) != nil &&
+            (xalStT15NegsRefutedP(leanBin, tmpDir, resMap, keys.1, usePre)) != nil)
     }
 }
 
@@ -337,9 +337,9 @@ func xalStFinishT15(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: Any
         let mex = xalStGetLeanRes(leanBin, tmpDir, resMap, "t15_mods", mp[2], usePre)
         let modsOk = (nth(0, mex) == 0 &&
             mp[3] != nil &&
-            xalStNoSorryAxP(nth(1, mex), nth(2, mex)) != nil &&
-            xalStNoWarnP(nth(1, mex), nth(2, mex)) != nil &&
-            xalStT15NegsRefutedP(leanBin, tmpDir, resMap, mp[4], usePre) != nil)
+            (xalStNoSorryAxP(nth(1, mex), nth(2, mex))) != nil &&
+            (xalStNoWarnP(nth(1, mex), nth(2, mex))) != nil &&
+            (xalStT15NegsRefutedP(leanBin, tmpDir, resMap, mp[4], usePre)) != nil)
         let pass = (nth(0, ex) == 0 &&
             st[3] != nil &&
             noSorryAx != nil &&
@@ -350,7 +350,7 @@ func xalStFinishT15(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: Any
         return xalStReport(
             "t15-traits-records-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(st[1]) + " rejected=" + String(st[2]) + " kernel_refuted=" + String(xalProperListLen(st[5])) + " positive_theorems=10" + " module_rejected=" + String(xalProperListLen(xalStT15ModExtractNegs())) + " module_kernel_refuted=" + String(xalProperListLen(mp[4])) : "rc=" + String(nth(0, ex)) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (st[4] != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " mods_ok=" + (modsOk != nil ? "t" : "nil") + " mods_rc=" + String(nth(0, mex)) + " mods_err=" + nth(2, mex) + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(st[1]) + " rejected=" + String(st[2]) + " kernel_refuted=" + String(xalProperListLen(st[5])) + " positive_theorems=10" + " module_rejected=" + String(xalProperListLen(xalStT15ModExtractNegs())) + " module_kernel_refuted=" + String(xalProperListLen(mp[4])) : "rc=" + String(nth(0, ex)) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((st[4] != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " mods_ok=" + ((modsOk != nil ? "t" : "nil")) + " mods_rc=" + String(nth(0, mex)) + " mods_err=" + nth(2, mex) + " err=" + err + " out=" + out)
         )
     }
 }

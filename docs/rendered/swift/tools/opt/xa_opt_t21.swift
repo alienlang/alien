@@ -351,7 +351,7 @@ func xaoT21LenHeadP(_ p0: Any?, _ tpset: Any?, _ epset: Any?) -> Bool {
     return (pairp(p0) &&
         xaoProperListP(p0) != nil &&
         xaoT21LenOpSymP(p0.0) &&
-        !(xaoRetMentionsResultWithP(p0, tpset, epset) != nil))
+        !((xaoRetMentionsResultWithP(p0, tpset, epset)) != nil))
 }
 
 /// Recognize a length-slot token (literal, symbol, or `+`/`-`/`*` compound length) for union-vs-predicate disambiguation.

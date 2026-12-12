@@ -3001,7 +3001,7 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
                 let sb = xa_be_a64_pp_store_bits(head(head(r1)));
                 if (sb > 0) {
                     if (sb <= al_wrap((nth(4, ins) + 1))) {
-                        if (!(xa_be_a64_pp_retgt_store(head(r1), nth(1, ins), nth(2, ins))).is_none()) {
+                        if (!((xa_be_a64_pp_retgt_store(head(r1), nth(1, ins), nth(2, ins))).is_none())) {
                             xa_be_a64_pp_dead_after_p(nth(1, ins), tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)
                         } else {
                             None
@@ -3019,7 +3019,7 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
             (nth(2, ins) == 0) &&
             (nth(3, ins) == 0) &&
             pairp(r1) &&
-            (!(xa_be_a64_pp_retgt_store(head(r1), nth(1, ins), 31)).is_none()) &&
+            (!((xa_be_a64_pp_retgt_store(head(r1), nth(1, ins), 31)).is_none())) &&
             al_truthy(&(xa_be_a64_pp_dead_after_p(nth(1, ins), tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32)))) {
             let nst = xa_be_a64_pp_retgt_store(head(r1), nth(1, ins), 31);
             xa_be_a64_post_peep_loop(tail(r1), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(nst, acc))
@@ -3057,7 +3057,7 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
         } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("neg-r")) || al_eq(op, sym("mvn-r"))) &&
             pairp(r1) &&
             al_eq(head(head(r1)), sym("csel")) &&
-            (!(xa_be_a64_peep_fold_csel_op(ins, head(r1))).is_none()) &&
+            (!((xa_be_a64_peep_fold_csel_op(ins, head(r1))).is_none())) &&
             ((nth(1, head(r1)) == nth(1, ins)) ||
                 al_truthy(&(xa_be_a64_pp_dead_after_p(nth(1, ins), tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 32))))) {
             xa_be_a64_post_peep_loop(tail(r1), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(xa_be_a64_peep_fold_csel_op(ins, head(r1)), acc))
@@ -3090,7 +3090,7 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
                 xa_be_a64_post_peep_loop(tail(r1), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(vec![sym("bcond"), eff_cc, tgt], acc))
             }
         } else if (al_eq(op, sym("cset")) &&
-            (!(xa_be_a64_pp_fold_cset_csel(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)).is_none())) {
+            (!((xa_be_a64_pp_fold_cset_csel(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)).is_none()))) {
             let ch = xa_be_a64_pp_fold_cset_csel(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
             let out_xs = head(ch);
             let tail_2 = tail(ch);
@@ -3102,7 +3102,7 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
                         let p = head(acc);
                         if (al_eq(head(p), sym("add-i")) || al_eq(head(p), sym("neg-r")) || al_eq(head(p), sym("mvn-r"))) {
                             if (!(nth(2, p) == nth(1, ins))) {
-                                if (!(xa_be_a64_peep_fold_csel_op(p, cs1)).is_none()) {
+                                if (!((xa_be_a64_peep_fold_csel_op(p, cs1)).is_none())) {
                                     if (nth(1, cs1) == nth(1, p)) {
                                         true
                                     } else {
@@ -3128,7 +3128,7 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
                 xa_be_a64_post_peep_loop(tail_2, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, xa_rev_prepend(out_xs, acc))
             }
         } else if ((al_eq(op, sym("and-bm")) || al_eq(op, sym("and-bm0")) || al_eq(op, sym("and-r"))) &&
-            (!(xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)).is_none())) {
+            (!((xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)).is_none()))) {
             let rw = xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
             xa_be_a64_post_peep_loop(tail(rw), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(head(rw), acc))
         } else {

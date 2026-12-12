@@ -1921,6 +1921,8 @@ func xaeT12FvBinderHeadP(s string) bool {
 		alEqual(s, "par-let") ||
 		alEqual(s, "bind") ||
 		alEqual(s, "mv-let") ||
+		alEqual(s, "if-some") ||
+		alEqual(s, "when-some") ||
 		alEqual(s, "case") ||
 		alEqual(s, "match") ||
 		alEqual(s, "recv-match") ||
@@ -2580,6 +2582,19 @@ func xaeT12FvPushBinder(e any, sc any, smap any, rem any) any {
 			true,
 			smap,
 			xaeT12FvPushInitsSeq(bs, sc, xaeT12FvPushBody(alTail(alTail(e)), nsc, rem)),
+		)
+	} else if (alEqual(hs, "if-some") || alEqual(hs, "when-some")) {
+		sbs := func() any { if (pairp(bs) && symbolp(alHead(bs))) { return []any{bs} }; return bs }()
+		snsc := xaeT12FvAddNames(sbs, sc)
+		rest := alTail(alTail(e))
+		thenEs := func() any { if alEqual(hs, "if-some") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-some") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaeT12FvPushBndSpecs(
+			sbs,
+			sc,
+			true,
+			smap,
+			xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem))),
 		)
 	} else if (alEqual(hs, "bind") || alEqual(hs, "mv-let")) {
 		return xaeT12FvPushVarSpecs(
@@ -3934,6 +3949,19 @@ func xaeT12ScPush(x any, hs string, env any, stk any, smap any) any {
 			xaeT12ScPushSeq(xaeT12NthOr(1, x), env, xaeT12Tail(2, x), stk),
 			smap,
 		)
+	} else if (alEqual(hs, "if-some") || alEqual(hs, "when-some")) {
+		bs0 := xaeT12NthOr(1, x)
+		sbs := func() any { if (pairp(bs0) && symbolp(alHead(bs0))) { return []any{bs0} }; return bs0 }()
+		rest := xaeT12Tail(2, x)
+		thenEs := func() any { if alEqual(hs, "if-some") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-some") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaeT12ScPushBndSpecs(
+			sbs,
+			env,
+			true,
+			xaeT12ScPushSeq(sbs, env, thenEs, xaeT12ScPushList(elseEs, env, stk)),
+			smap,
+		)
 	} else if alEqual(hs, "lambda") {
 		return xaeT12ScPushLam(xaeT12NthOr(1, x), xaeT12Tail(2, x), env, stk, smap)
 	} else if (alEqual(hs, "bind") || alEqual(hs, "mv-let")) {
@@ -4350,6 +4378,13 @@ func xaeT12ScChkNode(x any, hs string, env any, smap any) any {
 		return xaeT12ScChkLet(xaeT12NthOr(1, x), hs, alHead(env), smap, tps)
 	} else if alEqual(hs, "let*") {
 		return xaeT12ScChkSeq(xaeT12NthOr(1, x), alHead(env), smap, tps)
+	} else if (alEqual(hs, "if-some") || alEqual(hs, "when-some")) {
+		bs := xaeT12NthOr(1, x)
+		if (pairp(bs) && pairp(alHead(bs))) {
+			return xaeT12ScChkSeq(bs, alHead(env), smap, tps)
+		} else {
+			return true
+		}
 	} else if (alEqual(hs, "bind") || alEqual(hs, "mv-let")) {
 		return xaeT12ScChkVars(
 			xaeT12NthOr(1, x),

@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=16, spawn=2
+// effects: sys-exec=17, spawn=2
 package alien
 
 // Alien semantics helpers used below
@@ -7235,6 +7235,18 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		xaoStTestT18b(laws),
 		xaoStTestT21(laws),
 		xaoStTestT21a(laws),
+		func() any {
+			symTgt := alCat(tmpDir, "/opt_sym_tgt.txt")
+			symOut := alCat(tmpDir, "/opt_sym.out")
+			_w := writeFile(symTgt, "KEEP")
+			_l := sysExec([]any{"/bin/ln", "-s", symTgt, symOut}, "")
+			eSym := xaoValidateOutPath("--out", symOut)
+			eDir := xaoValidateOutPath("--out", tmpDir)
+			eOk := xaoValidateOutPath("--out", alCat(tmpDir, "/opt_ok.aln"))
+			outOk := ((!(eSym == nil)) && (!(eDir == nil)) && (eOk == nil) && alEqual(readFile(symTgt), "KEEP"))
+			print(alCat("  [", func() any { if alTruthy(outOk) { return "PASS" }; return "FAIL" }(), "] cli-out-symlink-and-dir-guard"))
+			return outOk
+		}(),
 		xaoStFinishLeanChain(chain, certs),
 	)
 	ms := xaoFormatMs((sysTimeNs() - t0))

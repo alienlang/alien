@@ -772,7 +772,7 @@ func xaBeA64EmitSwitchJtbl(_ srcBid: Any?, _ info: Any?, _ nextBid: Any?, _ airF
     let st4 = ({
         if (mn == 0 && !(scrutValP != nil) && sg >= 0 && sg < 31 && !(sg == 16) && !(sg == 17)) {
             let sChk = ({
-                if xaBeA64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span) != nil {
+                if (xaBeA64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span)) != nil {
                     return st3
                 } else {
                     let __th_1 = st3
@@ -1091,7 +1091,7 @@ func xaBeA64BrefSubstSafeLoop(_ cname: Any?, _ bparams: Any?, _ ops: Any?) -> An
         return true
     } else if (xaAirVOpTag(ops.0) == "var" &&
         xaAirVOpArg1(ops.0) == cname &&
-        xaAirVTypeIsP(xaAirVParamType(bparams.0), "val") != nil) {
+        (xaAirVTypeIsP(xaAirVParamType(bparams.0), "val")) != nil) {
         return nil
     } else {
         return xaBeA64BrefSubstSafeLoop(cname, bparams.1, ops.1)
@@ -1140,7 +1140,7 @@ private func xaBeA64BrefHasVarP(_ cname: Any?, _ ops: Any?) -> Any? {
 /// Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 func xaBeA64BrefSubst(_ cname: Any?, _ immVal: Any?, _ bref: Any?) -> Any? {
     let bargs = xaAirVOpArg2(bref)
-    if (bargs == nil || !(xaBeA64BrefHasVarP(cname, bargs) != nil)) {
+    if (bargs == nil || !((xaBeA64BrefHasVarP(cname, bargs)) != nil)) {
         return bref
     } else {
         return ["blk-ref", xaAirVOpArg1(bref), xaBeA64BrefSubstArgs(cname, immVal, bargs, nil)]
@@ -1159,8 +1159,8 @@ func xaBeA64BrCondOnlyInTermP(_ cname: Any?, _ targs: Any?, _ useCntM: Any?, _ a
         uc == (1 + ne) &&
         (ne == 0 ||
             (airFn != nil &&
-                xaBeA64BrefSubstSafeP(cname, tbref, airFn, bmap) != nil &&
-                xaBeA64BrefSubstSafeP(cname, fbref, airFn, bmap) != nil)))
+                (xaBeA64BrefSubstSafeP(cname, tbref, airFn, bmap)) != nil &&
+                (xaBeA64BrefSubstSafeP(cname, fbref, airFn, bmap)) != nil)))
 }
 
 /// Pattern-match `l.and x, (1 << bit)` + `l.eq`/`l.ne 0|mask` + `br` for fusion into AArch64 `tbz`/`tbnz`, or nil.
@@ -1180,7 +1180,7 @@ func xaBeA64MatchTbzBrEx(_ insts: Any?, _ ni: Any?, _ term: Any?, _ useCntM: Any
                 !pairp(ldsts) ||
                 ldsts.1 != nil ||
                 !(xaAirVDstName(ldsts.0) == cname) ||
-                !(xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) != nil)) {
+                !((xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP)) != nil)) {
                 return nil
             } else {
                 let prevIns = xaAirVInstAt(insts, ni - 2)
@@ -1293,7 +1293,7 @@ func xaBeA64MatchTstBrEx(_ insts: Any?, _ ni: Any?, _ term: Any?, _ useCntM: Any
                 !pairp(ldsts) ||
                 ldsts.1 != nil ||
                 !(xaAirVDstName(ldsts.0) == cname) ||
-                !(xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != nil)) {
+                !((xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != nil)) {
                 return nil
             } else {
                 let prevIns = xaAirVInstAt(insts, ni - 2)
@@ -1457,7 +1457,7 @@ func xaBeA64FusibleBrPEx(_ insts: Any?, _ ni: Any?, _ term: Any?, _ useCntM: Any
                 return (pairp(ldsts) &&
                     ldsts.1 == nil &&
                     xaAirVDstName(ldsts.0) == cname &&
-                    xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) != nil)
+                    (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP)) != nil)
             } else if (lop == "l.add.ovf" ||
                 lop == "l.sub.ovf" ||
                 lop == "l.mul.ovf" ||
@@ -1466,7 +1466,7 @@ func xaBeA64FusibleBrPEx(_ insts: Any?, _ ni: Any?, _ term: Any?, _ useCntM: Any
                 return (pairp(ldsts) &&
                     pairp(ldsts.1) &&
                     xaAirVDstName(nth(1, ldsts)) == cname &&
-                    xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) != nil)
+                    (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP)) != nil)
             } else {
                 return nil
             }
@@ -1507,7 +1507,7 @@ func xaBeA64MatchShiftCmpBrEx(_ insts: Any?, _ ni: Any?, _ term: Any?, _ useCntM
                 !pairp(ldsts) ||
                 ldsts.1 != nil ||
                 !(xaAirVDstName(ldsts.0) == cname) ||
-                !(xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != nil)) {
+                !((xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != nil)) {
                 return nil
             } else {
                 let prevIns = xaAirVInstAt(insts, ni - 2)
@@ -2070,7 +2070,7 @@ func xaBeA64BoolJoinInfo(_ blk: Any?, _ bid: Any?, _ useCntM: Any?) -> Any? {
     } else {
         let battrs = xaAirBlkAttrs(blk)
         if (pairp(battrs) &&
-            (xaAirVHasAttrP(battrs, "handler") != nil || xaAirVHasAttrP(battrs, "loop-header") != nil)) {
+            ((xaAirVHasAttrP(battrs, "handler")) != nil || (xaAirVHasAttrP(battrs, "loop-header")) != nil)) {
             return nil
         } else {
             let params = xaAirBlkParams(blk)
@@ -2088,7 +2088,7 @@ func xaBeA64BoolJoinInfo(_ blk: Any?, _ bid: Any?, _ useCntM: Any?) -> Any? {
                 let fbref = nth(2, targs)
                 let insts = xaAirBlkInsts(blk)
                 let ni = xaAirVNinsts(insts)
-                if (xaAirVTypeIsP(pty, "val") != nil ||
+                if ((xaAirVTypeIsP(pty, "val")) != nil ||
                     !(xaAirVOpTag(tc) == "var") ||
                     !(xaBeA64UseCntGet(useCntM, pname) == 1) ||
                     xaAirVOpArg1(tbref) == bname ||
@@ -2126,7 +2126,7 @@ func xaBeA64BoolJoinInfo(_ blk: Any?, _ bid: Any?, _ useCntM: Any?) -> Any? {
                             } else {
                                 return [tbref, fbref]
                             }
-                        } else if (xaAirVTypeIsP(pty, "b1") != nil &&
+                        } else if ((xaAirVTypeIsP(pty, "b1")) != nil &&
                             op0 == "l.and" &&
                             ({
                                 let x0 = nth(0, a0s)
@@ -2141,7 +2141,7 @@ func xaBeA64BoolJoinInfo(_ blk: Any?, _ bid: Any?, _ useCntM: Any?) -> Any? {
                                         xaAirVOpArg1(x0) == 1))
                             }())) {
                             return [tbref, fbref]
-                        } else if (xaAirVTypeIsP(pty, "b1") != nil && op0 == "l.zext") {
+                        } else if ((xaAirVTypeIsP(pty, "b1")) != nil && op0 == "l.zext") {
                             let hasTy = (pairp(a0s) && xaAirVOpTag(a0s.0) == "imm-type")
                             let s0 = (hasTy != nil ? nth(1, a0s) : a0s.0)
                             if (xaAirVOpTag(s0) == "var" && xaAirVOpArg1(s0) == pname) {
@@ -2703,7 +2703,7 @@ func xaBeA64MatchShiftAlu(_ ins0: Any?, _ ins1: Any?, _ useCntM: Any?, _ locMap:
                     let srcOp = nth(0, a0s)
                     let og = xaBeA64OpGprReg(otherOp, locMap, vmap, fr)
                     let sg = xaBeA64OpGprReg(srcOp, locMap, vmap, fr)
-                    if ((og < 0 && sg < 0) || xaBeA64AluImm1insnP(op1, otherOp) != nil) {
+                    if ((og < 0 && sg < 0) || (xaBeA64AluImm1insnP(op1, otherOp)) != nil) {
                         return nil
                     } else {
                         return [
@@ -3082,7 +3082,7 @@ private func xaBeA64MatchBrFusion(_ insts: Any?, _ ni: Any?, _ term: Any?, _ use
             if !(pairp(ldsts) &&
                 ldsts.1 == nil &&
                 xaAirVDstName(ldsts.0) == cname &&
-                xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != nil) {
+                (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != nil) {
                 return nil
             } else if (ni < 2 || lop == "l.fcmp") {
                 return "fuse"
@@ -3120,7 +3120,7 @@ private func xaBeA64MatchBrFusion(_ insts: Any?, _ ni: Any?, _ term: Any?, _ use
             if (pairp(ldsts) &&
                 pairp(ldsts.1) &&
                 xaAirVDstName(nth(1, ldsts)) == cname &&
-                xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != nil) {
+                (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != nil) {
                 return "fuse"
             } else {
                 return nil
@@ -3148,12 +3148,12 @@ func xaBeA64LowerBlksLoop(_ ord: Any?, _ airFn: Any?, _ ctx: Any?, _ st: Any?) -
         let jlbl = (jmap == nil ? nil : jmap[bid])
         let st0a = (jlbl == nil ? st0 : xaBeA64Emit(["lbl", jlbl], st0))
         let battrs = xaAirBlkAttrs(blk)
-        let lhTickP = (xaCmodSandboxP(nth(2, st0a)) != nil &&
+        let lhTickP = ((xaCmodSandboxP(nth(2, st0a))) != nil &&
             pairp(battrs) &&
-            xaAirVHasAttrP(battrs, "loop-header") != nil &&
-            !(xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard") != nil))
+            (xaAirVHasAttrP(battrs, "loop-header")) != nil &&
+            !((xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard")) != nil))
         let st0b = (lhTickP != nil ? xaBeA64EmitSbFuel(st0a) : st0a)
-        let handlerP = (pairp(battrs) && xaAirVHasAttrP(battrs, "handler") != nil)
+        let handlerP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "handler")) != nil)
         let st1 = (handlerP != nil ? xaBeA64EmitHandlerEntry(blk, ctx, st0b) : st0b)
         let insts = xaAirBlkInsts(blk)
         let ni = xaAirVNinsts(insts)
@@ -3223,7 +3223,7 @@ func xaBeA64PartitionColdOrderEx(_ ord: Any?, _ blks: Any?, _ bjoinM: Any?, _ ho
         let blk = xaAirVBlkAt(blks, bid)
         let top = xaAirInstOp(xaAirBlkTerm(blk))
         let coldP = (!(bid == 0) &&
-            ((pairp(xaAirBlkAttrs(blk)) && xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil) ||
+            ((pairp(xaAirBlkAttrs(blk)) && (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != nil) ||
                 top == "trap" ||
                 top == "trap" ||
                 top == "unreachable" ||
@@ -3336,11 +3336,11 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return errs
             }
         case "movz", "movk", "movn":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkFxP(nth(2, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(2, ins))) != nil &&
                 nth(2, ins) >= 0 &&
                 nth(2, ins) <= 65535 &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 3) {
                 return errs
@@ -3348,15 +3348,15 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid movw operand at #" + String(idx), errs)
             }
         case "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "fsqrt-d", "fmov-dd", "fmov-dx", "fmov-xd", "scvtf-dx", "fcvtzs-xd", "fsqrt-s", "fmov-ss", "fmov-sx", "fmov-xs", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "cnt-8b", "addv-8b", "ldar-x", "stlr-x", "ldar-w", "stlr-w", "ldar-h", "stlr-h", "ldar-b", "stlr-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "fcmp-d", "fcmp-s", "cmp-r", "cmp-sp", "cmp-r-asr63", "tst-r":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil && xaBeA64ChkReg31P(nth(2, ins)) != nil) {
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil && (xaBeA64ChkReg31P(nth(2, ins))) != nil) {
                 return errs
             } else {
                 return ("invalid 2-reg operand at #" + String(idx), errs)
             }
         case "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
                 !(nth(1, ins) == nth(2, ins)) &&
                 !(nth(1, ins) == nth(3, ins))) {
                 return errs
@@ -3364,18 +3364,18 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid stlxr operand at #" + String(idx), errs)
             }
         case "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha256h", "v-sha256h2", "v-sha256su1", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(3, ins)) != nil) {
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(3, ins))) != nil) {
                 return errs
             } else {
                 return ("invalid 3-reg operand at #" + String(idx), errs)
             }
         case "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-                xaBeA64ChkFxP(nth(4, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(4, ins))) != nil &&
                 nth(4, ins) >= 0 &&
                 nth(4, ins) <= 63) {
                 return errs
@@ -3383,9 +3383,9 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid shifted 3-reg operand at #" + String(idx), errs)
             }
         case "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 63) {
                 return errs
@@ -3393,18 +3393,18 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid shifted cmp/tst operand at #" + String(idx), errs)
             }
         case "msub", "madd", "fmadd-d", "fmadd-s", "fmsub-d", "fmsub-s":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(4, ins)) != nil) {
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(4, ins))) != nil) {
                 return errs
             } else {
                 return ("invalid 4-reg operand at #" + String(idx), errs)
             }
         case "add-i", "add-i12", "sub-i", "sub-i12", "adds-i", "adds-i12", "subs-i", "subs-i12":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 4095) {
                 return errs
@@ -3412,8 +3412,8 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid imm12 operand at #" + String(idx), errs)
             }
         case "cmp-i", "cmp-i12", "cmn-i", "cmn-i12":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkFxP(nth(2, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(2, ins))) != nil &&
                 nth(2, ins) >= 0 &&
                 nth(2, ins) <= 4095) {
                 return errs
@@ -3421,22 +3421,22 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid cmp-i operand at #" + String(idx), errs)
             }
         case "ccmp-i":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkFxP(nth(2, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(2, ins))) != nil &&
                 nth(2, ins) >= 0 &&
                 nth(2, ins) <= 31 &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 15 &&
-                xaBeA64ChkCcP(nth(4, ins)) != nil) {
+                (xaBeA64ChkCcP(nth(4, ins))) != nil) {
                 return errs
             } else {
                 return ("invalid ccmp-i operand at #" + String(idx), errs)
             }
         case "ror-i32":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 31) {
                 return errs
@@ -3444,9 +3444,9 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid ror-i32 operand at #" + String(idx), errs)
             }
         case "ror-i64":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 63) {
                 return errs
@@ -3454,12 +3454,12 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid ror-i64 operand at #" + String(idx), errs)
             }
         case "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "ubfm", "sbfm":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 63 &&
-                xaBeA64ChkFxP(nth(4, ins)) != nil &&
+                (xaBeA64ChkFxP(nth(4, ins))) != nil &&
                 nth(4, ins) >= 0 &&
                 nth(4, ins) <= 63) {
                 return errs
@@ -3467,11 +3467,11 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid bitfield operand at #" + String(idx), errs)
             }
         case "tst-bm", "tst-bm0":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkFxP(nth(2, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(2, ins))) != nil &&
                 nth(2, ins) >= 0 &&
                 nth(2, ins) <= 63 &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= 63) {
                 return errs
@@ -3479,24 +3479,24 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid tst-bm operand at #" + String(idx), errs)
             }
         case "csel", "csinc", "csinv", "csneg", "fcsel-d":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-                xaBeA64ChkCcP(nth(4, ins)) != nil) {
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+                (xaBeA64ChkCcP(nth(4, ins))) != nil) {
                 return errs
             } else {
                 return ("invalid csel operand at #" + String(idx), errs)
             }
         case "cset":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil && xaBeA64ChkCcP(nth(2, ins)) != nil) {
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil && (xaBeA64ChkCcP(nth(2, ins))) != nil) {
                 return errs
             } else {
                 return ("invalid cset operand at #" + String(idx), errs)
             }
         case "ldur-x", "stur-x", "ldur-w", "stur-w", "ldursw-x", "ldur-h", "stur-h", "ldursh-x", "ldur-b", "stur-b", "ldursb-x", "ldur-d", "stur-d", "ldur-s", "stur-s", "ldur-q", "stur-q":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= -256 &&
                 nth(3, ins) <= 255) {
                 return errs
@@ -3517,9 +3517,9 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                     return 1
                 }
             }())
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) >= 0 &&
                 nth(3, ins) <= (4095 * sc) &&
                 (nth(3, ins) % sc) == 0) {
@@ -3528,10 +3528,10 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
                 return ("invalid scaled mem operand at #" + String(idx), errs)
             }
         case "ldr-rx", "str-rx", "ldr-rw", "str-rw", "ldrsw-rx", "ldr-rh", "str-rh", "ldrsh-rx", "ldr-rb", "str-rb", "ldrsb-rx", "ldr-rd", "str-rd", "ldr-rs", "str-rs", "ldr-rq", "str-rq":
-            if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-                xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-                xaBeA64ChkFxP(nth(4, ins)) != nil &&
+            if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+                (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+                (xaBeA64ChkFxP(nth(4, ins))) != nil &&
                 (nth(4, ins) == 0 || nth(4, ins) == 1)) {
                 return errs
             } else {
@@ -3548,10 +3548,10 @@ func xaBeA64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
 private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: Any?) -> Any? {
     switch op {
     case "stp-pre", "stp-off", "stp-d-off", "stp-q-off":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-            xaBeA64ChkFxP(nth(4, ins)) != nil &&
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+            (xaBeA64ChkFxP(nth(4, ins))) != nil &&
             nth(4, ins) >= -64 &&
             nth(4, ins) <= 63) {
             return errs
@@ -3559,11 +3559,11 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
             return ("invalid stp pair operand at #" + String(idx), errs)
         }
     case "ldp-post", "ldp-off", "ldp-d-off", "ldp-q-off":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
             !(nth(1, ins) == nth(2, ins)) &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-            xaBeA64ChkFxP(nth(4, ins)) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+            (xaBeA64ChkFxP(nth(4, ins))) != nil &&
             nth(4, ins) >= -64 &&
             nth(4, ins) <= 63) {
             return errs
@@ -3577,20 +3577,20 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
             return errs
         }
     case "bcond":
-        if (xaBeA64ChkCcP(nth(1, ins)) != nil && (nth(2, ins)) != nil) {
+        if ((xaBeA64ChkCcP(nth(1, ins))) != nil && (nth(2, ins)) != nil) {
             return errs
         } else {
             return ("invalid bcond operand at #" + String(idx), errs)
         }
     case "cbz", "cbnz":
-        if (xaBeA64ChkGpr30P(nth(1, ins)) != nil && (nth(2, ins)) != nil) {
+        if ((xaBeA64ChkGpr30P(nth(1, ins))) != nil && (nth(2, ins)) != nil) {
             return errs
         } else {
             return ("invalid cbz/cbnz operand at #" + String(idx), errs)
         }
     case "tbz", "tbnz":
-        if (xaBeA64ChkGpr30P(nth(1, ins)) != nil &&
-            xaBeA64ChkFxP(nth(2, ins)) != nil &&
+        if ((xaBeA64ChkGpr30P(nth(1, ins))) != nil &&
+            (xaBeA64ChkFxP(nth(2, ins))) != nil &&
             nth(2, ins) >= 0 &&
             nth(2, ins) <= 63 &&
             (nth(3, ins)) != nil) {
@@ -3599,15 +3599,15 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
             return ("invalid tbz/tbnz operand at #" + String(idx), errs)
         }
     case "adr-lbl":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil && (nth(2, ins)) != nil) {
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil && (nth(2, ins)) != nil) {
             return errs
         } else {
             return ("invalid adr-lbl operand at #" + String(idx), errs)
         }
     case "adr-lbl-add":
-        if (xaBeA64ChkGpr30P(nth(1, ins)) != nil &&
+        if ((xaBeA64ChkGpr30P(nth(1, ins))) != nil &&
             (nth(2, ins)) != nil &&
-            xaBeA64ChkFxP(nth(3, ins)) != nil &&
+            (xaBeA64ChkFxP(nth(3, ins))) != nil &&
             nth(3, ins) >= 0 &&
             nth(3, ins) <= 7) {
             return errs
@@ -3615,14 +3615,14 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
             return ("invalid adr-lbl-add operand at #" + String(idx), errs)
         }
     case "adr-ldr-x":
-        if (xaBeA64ChkGpr30P(nth(1, ins)) != nil && (nth(2, ins)) != nil) {
+        if ((xaBeA64ChkGpr30P(nth(1, ins))) != nil && (nth(2, ins)) != nil) {
             return errs
         } else {
             return ("invalid adr-ldr-x operand at #" + String(idx), errs)
         }
     case "adr-str-x":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkGpr30P(nth(2, ins)) != nil &&
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkGpr30P(nth(2, ins))) != nil &&
             !(nth(1, ins) == nth(2, ins)) &&
             (nth(3, ins)) != nil) {
             return errs
@@ -3630,14 +3630,14 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
             return ("invalid adr-str-x operand at #" + String(idx), errs)
         }
     case "br", "blr", "msr-tpidr", "mrs-tpidr", "mrs-cntvct", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "mrs-ctr-el0":
-        if xaBeA64ChkReg31P(nth(1, ins)) != nil {
+        if (xaBeA64ChkReg31P(nth(1, ins))) != nil {
             return errs
         } else {
             return ("invalid single-reg operand at #" + String(idx), errs)
         }
     case "mrs-sysreg", "msr-sysreg":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkFxP(nth(2, ins)) != nil &&
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkFxP(nth(2, ins))) != nil &&
             nth(2, ins) >= 0 &&
             nth(2, ins) <= 32767) {
             return errs
@@ -3647,47 +3647,47 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
     case "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex":
         return errs
     case "svc", "hvc", "smc", "brk":
-        if (xaBeA64ChkFxP(nth(1, ins)) != nil && nth(1, ins) >= 0 && nth(1, ins) <= 65535) {
+        if ((xaBeA64ChkFxP(nth(1, ins))) != nil && nth(1, ins) >= 0 && nth(1, ins) <= 65535) {
             return errs
         } else {
             return ("invalid svc/brk imm at #" + String(idx), errs)
         }
     case "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl":
-        if (xaBeA64ChkVArrP(op, nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(4, ins)) != nil) {
+        if ((xaBeA64ChkVArrP(op, nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(4, ins))) != nil) {
             return errs
         } else {
             return ("invalid NEON 3-reg operand at #" + String(idx), errs)
         }
     case "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-sdot-s4":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil) {
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil) {
             return errs
         } else {
             return ("invalid signed-dot 3-reg operand at #" + String(idx), errs)
         }
     case "v-mov", "v-fcvtl", "v-fcvtl2", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-sxtl", "v-addp-d", "v-faddp-d", "v-rev32", "v-sha1h", "v-sha1su1", "v-sha256su0", "v-saddlp-s4":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil && xaBeA64ChkReg31P(nth(2, ins)) != nil) {
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil && (xaBeA64ChkReg31P(nth(2, ins))) != nil) {
             return errs
         } else {
             return ("invalid NEON 2-reg operand at #" + String(idx), errs)
         }
     case "v-addv", "v-sminv", "v-smaxv", "v-dup-gpr", "v-fsqrt":
-        if (xaBeA64ChkVArrP(op, nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil) {
+        if ((xaBeA64ChkVArrP(op, nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil) {
             return errs
         } else {
             return ("invalid NEON arrangement/register operand at #" + String(idx), errs)
         }
     case "v-ushr", "v-usra":
-        if (xaBeA64ChkVArrP(op, nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-            xaBeA64ChkFxP(nth(4, ins)) != nil &&
+        if ((xaBeA64ChkVArrP(op, nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+            (xaBeA64ChkFxP(nth(4, ins))) != nil &&
             nth(4, ins) >= 1 &&
             nth(4, ins) <= xaBeA64VArrEbits(nth(1, ins))) {
             return errs
@@ -3695,18 +3695,18 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
             return ("invalid NEON shift operand at #" + String(idx), errs)
         }
     case "v-dup-elt":
-        if (xaBeA64ChkVArrP(op, nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(3, ins)) != nil &&
-            xaBeA64ChkVLaneP(xaBeA64VArrEbits(nth(1, ins)), nth(4, ins)) != nil) {
+        if ((xaBeA64ChkVArrP(op, nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(3, ins))) != nil &&
+            (xaBeA64ChkVLaneP(xaBeA64VArrEbits(nth(1, ins)), nth(4, ins))) != nil) {
             return errs
         } else {
             return ("invalid NEON dup-element operand at #" + String(idx), errs)
         }
     case "v-dup-s", "v-dup-d", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkReg31P(nth(2, ins)) != nil &&
-            xaBeA64ChkVLaneP(
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkReg31P(nth(2, ins))) != nil &&
+            (xaBeA64ChkVLaneP(
                 ({
                     switch op {
                     case "v-umov-b", "v-smov-b":
@@ -3720,20 +3720,20 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
                     }
                 }()),
                 nth(3, ins)
-            ) != nil) {
+            )) != nil) {
             return errs
         } else {
             return ("invalid NEON lane-move operand at #" + String(idx), errs)
         }
     case "v-movi0":
-        if xaBeA64ChkReg31P(nth(1, ins)) != nil {
+        if (xaBeA64ChkReg31P(nth(1, ins))) != nil {
             return errs
         } else {
             return ("invalid NEON movi operand at #" + String(idx), errs)
         }
     case "fmov-di":
-        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
-            xaBeA64ChkFxP(nth(2, ins)) != nil &&
+        if ((xaBeA64ChkReg31P(nth(1, ins))) != nil &&
+            (xaBeA64ChkFxP(nth(2, ins))) != nil &&
             nth(2, ins) >= 0 &&
             nth(2, ins) <= 255) {
             return errs
@@ -3815,7 +3815,7 @@ func xaBeA64ChkNegFpP(_ ins: Any?) -> Any? {
                     op == "ldur-q" ||
                     op == "stur-q") &&
                 nth(2, ins) == 29 &&
-                xaBeA64ChkFxP(nth(3, ins)) != nil &&
+                (xaBeA64ChkFxP(nth(3, ins))) != nil &&
                 nth(3, ins) < 0) ||
             ((op == "stp-off" ||
                     op == "ldp-off" ||
@@ -3824,7 +3824,7 @@ func xaBeA64ChkNegFpP(_ ins: Any?) -> Any? {
                     op == "stp-q-off" ||
                     op == "ldp-q-off") &&
                 nth(3, ins) == 29 &&
-                xaBeA64ChkFxP(nth(4, ins)) != nil &&
+                (xaBeA64ChkFxP(nth(4, ins))) != nil &&
                 nth(4, ins) < 0) ||
             ((op == "sub-i" || op == "sub-i12") && nth(2, ins) == 29))
     }
@@ -4090,7 +4090,7 @@ func xaBeA64ChkGuardAtP(_ xs: Any?, _ minFrame: Any?) -> Any? {
             (pairp(nth(1, xs)) &&
                 (nth(1, xs)).0 == "cbz" &&
                 nth(1, nth(1, xs)) == 16 &&
-                xaBeA64ChkGuardTailP(xs.1.1, 5, nth(2, nth(1, xs)), minFrame, nil) != nil)))
+                (xaBeA64ChkGuardTailP(xs.1.1, 5, nth(2, nth(1, xs)), minFrame, nil)) != nil)))
 }
 
 /// Single-pass IR scanner verifying instruction legality, `[x28+504]` stack guard, `stp`/`mov x29, sp` order,
@@ -4102,7 +4102,7 @@ func xaBeA64ChkScanLoop(_ xs: Any?, _ idx: Any?, _ hasGuard: Any?, _ hasStp: Any
         let ins = xs.0
         let op = (pairp(ins) ? ins.0 : nil)
         let e1 = xaBeA64ChkOneInst(ins, idx, errs)
-        let hg1 = (hasGuard != nil || xaBeA64ChkGuardAtP(xs, minFrame) != nil)
+        let hg1 = (hasGuard != nil || (xaBeA64ChkGuardAtP(xs, minFrame)) != nil)
         let hstp = (hasStp != nil || ins == ["stp-pre", 29, 30, 31, -2])
         let hmfp = (hasMovfp != nil || (hasStp != nil && ins == ["mov-rr", 29, 31]))
         let unfp = (usesNegFp != nil || xaBeA64ChkNegFpP(ins) != nil)

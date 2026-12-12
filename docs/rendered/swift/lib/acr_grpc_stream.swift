@@ -143,7 +143,7 @@ enum AcrGrpcStream {
             return true
         } else {
             let end = Gc.imin(Int64(data.count), off + 262144)
-            return (Gt.trWriteAll(tr, sub(data, off, end), ms) != nil && gsWriteLoopImpl(tr, data, end, ms))
+            return ((Gt.trWriteAll(tr, sub(data, off, end), ms)) != nil && gsWriteLoopImpl(tr, data, end, ms))
         }
     }
 
@@ -487,7 +487,7 @@ enum AcrGrpcStream {
         let msg = Gc.grpcPctDecode(src["grpc-message", default: ""])
         if (!(status == 200) && (code < 0 || code == 0)) {
             return GrpcStreamResponse(status: Gc.grpcHttpStatusToCode(status), message: "HTTP status " + String(status), messages: nil, headers: headers, trailers: trailers)
-        } else if (!(Gc.grpcContentTypeP(hdrs["content-type", default: ""]) != nil) && (code < 0 || code == 0)) {
+        } else if (!((Gc.grpcContentTypeP(hdrs["content-type", default: ""])) != nil) && (code < 0 || code == 0)) {
             return GrpcStreamResponse(status: 2, message: "invalid response content-type", messages: nil, headers: headers, trailers: trailers)
         } else if code < 0 {
             return GrpcStreamResponse(status: 13, message: "missing or malformed grpc-status", messages: nil, headers: headers, trailers: trailers)
@@ -645,7 +645,7 @@ enum AcrGrpcStream {
             return nil
         } else {
             let tr = link.transport
-            let auth = (Int64(sni.count) > 0 ? sni : host) + ":" + String(port)
+            let auth = ((Int64(sni.count) > 0 ? sni : host)) + ":" + String(port)
             let c = H2.acrH2ConnectTransportOpts(tr, auth, "https", 16777221)
             if c == nil {
                 return nil
@@ -1250,7 +1250,7 @@ enum AcrGrpcStream {
         let msg = Gc.grpcPctDecode(src["grpc-message", default: ""])
         if (!(httpStatus == 200) && (code < 0 || code == 0)) {
             return (Gc.grpcHttpStatusToCode(httpStatus), "HTTP status " + String(httpStatus))
-        } else if (!(Gc.grpcContentTypeP(hdrs["content-type", default: ""]) != nil) && (code < 0 || code == 0)) {
+        } else if (!((Gc.grpcContentTypeP(hdrs["content-type", default: ""])) != nil) && (code < 0 || code == 0)) {
             return (2, "invalid response content-type")
         } else if code < 0 {
             return (13, "missing or malformed grpc-status")
@@ -1701,7 +1701,7 @@ enum AcrGrpcStream {
     // !caps: (!io !actors !try)
     private static func gcReaderLoop(_ tr: H2.H2transport, _ buf: String, _ coord: Any /* pid<GcMsg> */) -> String {
         let __match = gsDecodeFrameImpl(buf)
-        if !(Gt.grpcSend(coord, GcMsg.gcinframe(frame)) != nil) {
+        if !((Gt.grpcSend(coord, GcMsg.gcinframe(frame))) != nil) {
             return "coord-gone"
         } else {
             let __msg = alRecvTimeout(20000) // recv-match
@@ -1732,7 +1732,7 @@ enum AcrGrpcStream {
             let __match = __msg
             if ({ if case GcMsg.gcinframe(let _p0) = __match { return true }; return false }()) {
                 let frame = ({ if case GcMsg.gcinframe(let _e) = __match { return _e }; fatalError("match") }())
-                if Gt.grpcSend(reader, GcReadAck.gcreadnext) != nil {
+                if (Gt.grpcSend(reader, GcReadAck.gcreadnext)) != nil {
                     return gcOnFrame(st, frame)
                 } else {
                     gcShutdown(st, "reader unavailable")
@@ -1837,7 +1837,7 @@ enum AcrGrpcStream {
         let initWire = H2.acrH2Preface() + H2.acrH2FrameSettings([(2, 0), (4, gcStreamWin()), (5, 16384), (6, 65536)]) + H2.acrH2FrameWindowUpdate(0, gcConnWin() - 65535)
         let mr = (maxRecv > 0 ? Gc.imin(maxRecv, 16777216) : 4194304)
         let ms = (maxSend > 0 ? Gc.imin(maxSend, 16777216) : 4194304)
-        if !(Gt.trWriteAll(tr, initWire, 10000) != nil) {
+        if !((Gt.trWriteAll(tr, initWire, 10000)) != nil) {
             Gt.trClose(tr)
             return nil
         } else {
@@ -1896,7 +1896,7 @@ enum AcrGrpcStream {
         if link == nil {
             return nil
         } else {
-            let auth = (Int64(sni.count) > 0 ? sni : host) + ":" + String(port)
+            let auth = ((Int64(sni.count) > 0 ? sni : host)) + ":" + String(port)
             return gcStartConn(
                 link.transport,
                 link.ctl,
@@ -2152,7 +2152,7 @@ enum AcrGrpcStream {
     // !caps: (!io !actors !try)
     private static func gsHandoff(_ mgr: Any /* pid<GsMgrMsg> */, _ tr: H2.H2transport, _ pc: String) -> Bool {
         let deadline = Net.acrMonotonicNs() + 1000000000
-        if (Gt.grpcSend(mgr, GsMgrMsg.gsmgraccept(tr, pc, `self`(), deadline)) != nil &&
+        if ((Gt.grpcSend(mgr, GsMgrMsg.gsmgraccept(tr, pc, `self`(), deadline))) != nil &&
             ({
                 let __msg = alRecv() // recv-match
                 let __match = __msg

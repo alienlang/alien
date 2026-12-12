@@ -2521,7 +2521,7 @@ pub mod acr_observer {
             let _mon = monitor(pusher);
             let aref = next_rpc_ref();
             if (al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsWsAttach(self_(), aref, pusher)))) &&
-                (!(await_obs_reply_opt(aref, 1500)).is_none())) {
+                (!((await_obs_reply_opt(aref, 1500)).is_none()))) {
                 let sref = next_rpc_ref();
                 let __xar_t18_tmp738 = rpc_json_opt(engine, sref, acr_observer::ObsCmd::ObsGetSnapshotJson(self_(), sref), 1500);
                 if (__xar_t18_tmp738).is_none() {

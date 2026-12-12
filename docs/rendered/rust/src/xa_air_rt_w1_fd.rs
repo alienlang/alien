@@ -28,7 +28,8 @@ pub fn xa_air_rt_w1f_data() -> Val {
 }
 
 /// Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
-/// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
+/// Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW 128=NONBLOCK 256=REGONLY.
+/// When NONBLOCK or REGONLY is set, also OR O_NOCTTY (256) so opening a tty device never acquires a controlling terminal.
 pub fn xa_air_rt_w1f_open_flags_routine() -> Val {
     vec![
         sym("routine"),
@@ -73,6 +74,16 @@ pub fn xa_air_rt_w1f_open_flags_routine() -> Val {
                 ]
             ],
             vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), sym("af"), 128], 0],
+                vec![sym("set!"), sym("kf"), vec![sym("or"), sym("kf"), 2048]]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), sym("af"), 384], 0],
+                vec![sym("set!"), sym("kf"), vec![sym("or"), sym("kf"), 256]]
+            ],
+            vec![
                 sym("ret"),
                 vec![
                     sym("or"),
@@ -85,6 +96,7 @@ pub fn xa_air_rt_w1f_open_flags_routine() -> Val {
 }
 
 /// Returns the fd-open builtin routine: opens a file by path with portable flags, returns fd or -errno.
+/// When portable flag 256 (REGONLY) is set, verifies S_IFREG on the open fd via kernel rt_w1s_stat_fd (zero /proc dep).
 pub fn xa_air_rt_w1f_fd_open_routine() -> Val {
     vec![
         sym("routine"),
@@ -128,6 +140,39 @@ pub fn xa_air_rt_w1f_fd_open_routine() -> Val {
                     sym("set!"),
                     sym("rc"),
                     vec![sym("sys"), sym("openat"), -100, sym("cpath"), sym("kf"), sym("am")]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym(">="), sym("rc"), 0],
+                    vec![sym("!="), vec![sym("and"), sym("af"), 256], 0]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("st"), sym("ptr"), vec![sym("alloca"), 48]],
+                        vec![sym("src"), sym("i64"), vec![sym("call"), "rt_w1s_stat_fd", sym("rc"), sym("st")]],
+                        vec![
+                            sym("fmode"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym("<"), sym("src"), 0], 0, vec![sym("load"), sym("i64"), sym("st"), 0]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("<"), sym("src"), 0],
+                            vec![sym("!="), vec![sym("and"), sym("fmode"), 61440], 32768]
+                        ],
+                        vec![
+                            sym("progn"),
+                            vec![sym("sys-void"), sym("close"), sym("rc")],
+                            vec![sym("set!"), sym("rc"), -22]
+                        ]
+                    ]
                 ]
             ],
             vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("rc"), 3]]]

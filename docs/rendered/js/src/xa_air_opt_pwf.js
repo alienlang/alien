@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 270 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 271 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -129,12 +129,8 @@ function xaAirPwfImmP(op, k) {
   return (al_eq(xaAirVOpTag(op), sym("imm-i")) && al_equal(xaAirVOpArg1(op), k));
 }
 
-/**
- * Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
- * plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
- * thread context or an arena, or returns abnormally except by a noreturn trap.
- */
-function xaAirPwfSafeOpP(op) {
+/** Strictly read-only pure/load op allowlist for `ro-fns` (zero stores, atomics, calls, allocs, or TC writes). */
+function xaAirPwfRoOpP(op) {
   return (
     al_equal(op, "h.const") ||
     (
@@ -216,72 +212,66 @@ function xaAirPwfSafeOpP(op) {
                                                                                 (
                                                                                   al_equal(op, "l.tc.load") ||
                                                                                   (
-                                                                                    al_equal(op, "l.store") ||
+                                                                                    al_equal(op, "l.fix.word") ||
                                                                                     (
-                                                                                      al_equal(op, "l.storex") ||
+                                                                                      al_equal(op, "l.val.bits") ||
                                                                                       (
-                                                                                        al_equal(op, "l.fix.word") ||
+                                                                                        al_equal(op, "l.tag") ||
                                                                                         (
-                                                                                          al_equal(op, "l.val.bits") ||
+                                                                                          al_equal(op, "l.untag") ||
                                                                                           (
-                                                                                            al_equal(op, "l.tag") ||
+                                                                                            al_equal(op, "l.i64.to.ptr") ||
                                                                                             (
-                                                                                              al_equal(op, "l.untag") ||
+                                                                                              al_equal(op, "l.ptr.to.i64") ||
                                                                                               (
-                                                                                                al_equal(op, "l.i64.to.ptr") ||
+                                                                                                al_equal(op, "l.ptr.add") ||
                                                                                                 (
-                                                                                                  al_equal(op, "l.ptr.to.i64") ||
+                                                                                                  al_equal(op, "l.trunc") ||
                                                                                                   (
-                                                                                                    al_equal(op, "l.ptr.add") ||
+                                                                                                    al_equal(op, "l.zext") ||
                                                                                                     (
-                                                                                                      al_equal(op, "l.trunc") ||
+                                                                                                      al_equal(op, "l.sext") ||
                                                                                                       (
-                                                                                                        al_equal(op, "l.zext") ||
+                                                                                                        al_equal(op, "l.fadd") ||
                                                                                                         (
-                                                                                                          al_equal(op, "l.sext") ||
+                                                                                                          al_equal(op, "l.fsub") ||
                                                                                                           (
-                                                                                                            al_equal(op, "l.fadd") ||
+                                                                                                            al_equal(op, "l.fmul") ||
                                                                                                             (
-                                                                                                              al_equal(op, "l.fsub") ||
+                                                                                                              al_equal(op, "l.fdiv") ||
                                                                                                               (
-                                                                                                                al_equal(op, "l.fmul") ||
+                                                                                                                al_equal(op, "l.fsqrt") ||
                                                                                                                 (
-                                                                                                                  al_equal(op, "l.fdiv") ||
+                                                                                                                  al_equal(op, "l.fma") ||
                                                                                                                   (
-                                                                                                                    al_equal(op, "l.fsqrt") ||
+                                                                                                                    al_equal(op, "l.fmsub") ||
                                                                                                                     (
-                                                                                                                      al_equal(op, "l.fma") ||
+                                                                                                                      al_equal(op, "l.fmin") ||
                                                                                                                       (
-                                                                                                                        al_equal(op, "l.fmsub") ||
+                                                                                                                        al_equal(op, "l.fmax") ||
                                                                                                                         (
-                                                                                                                          al_equal(op, "l.fmin") ||
+                                                                                                                          al_equal(op, "l.fcmp") ||
                                                                                                                           (
-                                                                                                                            al_equal(op, "l.fmax") ||
+                                                                                                                            al_equal(op, "l.cvt.i64.f64") ||
                                                                                                                             (
-                                                                                                                              al_equal(op, "l.fcmp") ||
+                                                                                                                              al_equal(op, "l.cvt.f64.i64") ||
                                                                                                                               (
-                                                                                                                                al_equal(op, "l.cvt.i64.f64") ||
+                                                                                                                                al_equal(op, "l.cvt.f32.f64") ||
                                                                                                                                 (
-                                                                                                                                  al_equal(op, "l.cvt.f64.i64") ||
+                                                                                                                                  al_equal(op, "l.cvt.f64.f32") ||
                                                                                                                                   (
-                                                                                                                                    al_equal(op, "l.cvt.f32.f64") ||
+                                                                                                                                    al_equal(op, "l.bitcast") ||
                                                                                                                                     (
-                                                                                                                                      al_equal(op, "l.cvt.f64.f32") ||
+                                                                                                                                      al_equal(op, "l.bits.f64") ||
                                                                                                                                       (
-                                                                                                                                        al_equal(op, "l.bitcast") ||
+                                                                                                                                        al_equal(op, "l.f64.bits") ||
                                                                                                                                         (
-                                                                                                                                          al_equal(op, "l.bits.f64") ||
+                                                                                                                                          al_equal(op, "l.clz") ||
                                                                                                                                           (
-                                                                                                                                            al_equal(op, "l.f64.bits") ||
+                                                                                                                                            al_equal(op, "l.ctz") ||
                                                                                                                                             (
-                                                                                                                                              al_equal(op, "l.clz") ||
-                                                                                                                                              (
-                                                                                                                                                al_equal(op, "l.ctz") ||
-                                                                                                                                                (
-                                                                                                                                                  al_equal(op, "l.popcnt") ||
-                                                                                                                                                  (al_equal(op, "l.bswap") || (al_equal(op, "l.rotr32") || al_equal(op, "l.nop")))
-                                                                                                                                                )
-                                                                                                                                              )
+                                                                                                                                              al_equal(op, "l.popcnt") ||
+                                                                                                                                              (al_equal(op, "l.bswap") || (al_equal(op, "l.rotr32") || al_equal(op, "l.nop")))
                                                                                                                                             )
                                                                                                                                           )
                                                                                                                                         )
@@ -352,6 +342,15 @@ function xaAirPwfSafeOpP(op) {
       )
     )
   );
+}
+
+/**
+ * Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
+ * plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
+ * thread context or an arena, or returns abnormally except by a noreturn trap.
+ */
+function xaAirPwfSafeOpP(op) {
+  return al_or(xaAirPwfRoOpP(op), () => (al_equal(op, "l.store") || al_equal(op, "l.storex")));
 }
 
 /** True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes. */
@@ -1000,9 +999,7 @@ function xaAirPwfRoInstsP(insts, i, n) {
     return true;
   } else {
     const op = xaAirPwfOp(xaAirVInstAt(insts, i));
-    if ((al_truthy(xaAirPwfSafeOpP(op)) &&
-      (!(al_equal(op, "l.store"))) &&
-      (!(al_equal(op, "l.storex"))))) {
+    if (al_truthy(xaAirPwfRoOpP(op))) {
       return xaAirPwfRoInstsP(insts, al_wrap((i + 1n)), n);
     } else {
       return null;

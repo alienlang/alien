@@ -2276,7 +2276,7 @@ pub fn xan_s_dedup_active(act: Vec<Val>, mixes: Vec<i64>) -> Val {
 /// Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized.
 pub fn xan_s_norm_and_dedup(st: Val, wm: i64) -> Val {
     let nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None, wm);
-    if (!(al_at(nr, 0)).is_none()) {
+    if (!((al_at(nr, 0)).is_none())) {
         cons(al_at(nr, 0), vec![al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), None, al_at(st, 4)])
     } else {
         let dr = xan_s_dedup_active(al_at(nr, 4), al_at(st, 0));
@@ -2761,7 +2761,7 @@ pub fn xan_s_elim_unit_eqs(st: Val, nl_vars: Val, eq_trace: Val, max_iters: Val)
             let pos_it = (if (c == 1) { it1 } else { it2 });
             let neg_it = (if (c == 1) { it2 } else { it1 });
             let sr = xan_s_subst_var_loop(al_at(st, 3), v, head(pos_it), tail(pos_it), head(neg_it), tail(neg_it), al_at(st, 0), al_at(st, 1), al_at(st, 2), None);
-            if (!(al_at(sr, 0)).is_none()) {
+            if (!((al_at(sr, 0)).is_none())) {
                 vec![al_at(sr, 0), vec![al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), None, al_at(st, 4)], eq_trace]
             } else {
                 let st1 = vec![al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), al_at(sr, 4), al_at(st, 4)];
@@ -2952,7 +2952,7 @@ pub fn xan_s_fm_cross(pos: Val, bnegs: Val, v: Val, mixes: Val, bn: Val, srev: V
         let lp = tail(pit);
         let a = xan_lin_coeff(tail(lp), v);
         let ir = xan_s_fm_cross_inner(ip, lp, a, bnegs, mixes, bn, srev, out_act, lim);
-        if (!(al_at(ir, 0)).is_none()) {
+        if (!((al_at(ir, 0)).is_none())) {
             ir
         } else {
             xan_s_fm_cross(tail(pos), bnegs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
@@ -2985,7 +2985,7 @@ pub fn xan_s_fm_loop(st: Val, trace: Val) -> Val {
                 let cr = xan_s_fm_cross(pos, xan_s_neg_weights(neg, v, None), v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4));
                 if al_eq(al_at(cr, 0), sym("budget")) {
                     vec![sym("budget"), None, st, trace]
-                } else if (!(al_at(cr, 0)).is_none()) {
+                } else if (!((al_at(cr, 0)).is_none())) {
                     vec![
                         sym("contra"),
                         al_at(cr, 0),
@@ -3295,7 +3295,7 @@ pub fn xan_s_refute_lia_ex(hyps_le: Val, hyps_teq: Val, all_tids: Val, terms: Va
                     poly_hit
                 } else {
                     let ue = xan_s_elim_unit_eqs(tail(nr1), nl_vars, None, 40);
-                    if (!(al_at(ue, 0)).is_none()) {
+                    if (!((al_at(ue, 0)).is_none())) {
                         vec![sym("cg"), reverse(al_at(al_at(ue, 1), 2)), al_at(ue, 0)]
                     } else {
                         let st4 = al_at(ue, 1);

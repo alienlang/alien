@@ -415,7 +415,7 @@ fun xaMachoSortRelocsDesc(rels: Any?): Any? {
         (rels == null || rels.second == null) -> {
             return rels
         }
-        xaMachoRelocsDescP(rels.second, rels.first.first) != null -> {
+        (xaMachoRelocsDescP(rels.second, rels.first.first)) != null -> {
             return rels
         }
         else -> {
@@ -667,7 +667,7 @@ fun xaMachoScanWordSpan(w: Any?, pos: Any?, end: Any?, curStart: Any?, curNext: 
     when {
         (op6 == 335544320L || op6 == 2483027968L) -> {
             val tgt = pos + (xaMachoSext(w and 67108863L, 33554432L, 67108864L) * 4L)
-            if (tgt >= 0L && tgt < end && !(xaMachoI64vHasP(candsVec, tgt) != null)) {
+            if (tgt >= 0L && tgt < end && !((xaMachoI64vHasP(candsVec, tgt)) != null)) {
                 return xaMachoAddSpan(pos, tgt, curStart, curNext, spans)
             } else {
                 return spans
@@ -838,7 +838,7 @@ fun xaMachoStreamB26Back(s: Any?, pos: Any?, end: Any?, remTr: Any?, rootsVec: A
             val op6 = w and 4227858432L
             if (op6 == 335544320L || op6 == 2483027968L) {
                 val tgt = pos + (xaMachoSext(w and 67108863L, 33554432L, 67108864L) * 4L)
-                if (tgt >= 0L && tgt < end && xaMachoI64vHasP(candsVec, tgt) != null) {
+                if (tgt >= 0L && tgt < end && (xaMachoI64vHasP(candsVec, tgt)) != null) {
                     val srcRoot = rootsVec[ridx1.toInt()]
                     val dstRoot = xaMachoI64vFloor(rootsVec, tgt)
                     if (dstRoot < 0L || srcRoot == dstRoot) {
@@ -1081,7 +1081,7 @@ fun xaMachoBuildLocals(locals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?, s
         val `val` = xaMachoSecBase(ord, dataAddr, bssAddr) + off
         val mname = "l_xa_" + idx.toString()
         val pk = xaMachoPosKey(ord, off)
-        val isPrim = (xaMachoAtomRootP(ord, off, rootsVec, nth(0L, secSzs)) != null &&
+        val isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0L, secSzs))) != null &&
             !gpos.containsKey(pk) &&
             !primUsed.containsKey(pk))
         val ndesc = if (isPrim != null) 0L else 512L
@@ -1129,7 +1129,7 @@ fun xaMachoBuildGlobals(globals: Any?, idx: Any?, dataAddr: Any?, bssAddr: Any?,
         val `val` = xaMachoSecBase(ord, dataAddr, bssAddr) + off
         val mname = "_" + nm
         val pk = xaMachoPosKey(ord, off)
-        val isPrim = (xaMachoAtomRootP(ord, off, rootsVec, nth(0L, secSzs)) != null && !primUsed.containsKey(pk))
+        val isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0L, secSzs))) != null && !primUsed.containsKey(pk))
         val ndesc = if (isPrim != null) 0L else 512L
         val pu1 = if (isPrim != null) (primUsed + (pk to true)) else primUsed
         val os1 = if (needB26 != null && ord == 1L && (isPrim != null || !offSym.containsKey(off))) (offSym + (off to idx)) else offSym

@@ -44,7 +44,7 @@ func xarCgeMTwin(_ forms: Any?...) -> Any? {
     let walk = { (`self`, x, lang, idx) in
         if (symbolp(x) && x != nil) {
             let s = String(x)
-            if (Int64(s.count) > 6 && stringEqAt(stringDowncase(s), 0, "xar-l-") != nil) {
+            if (Int64(s.count) > 6 && (stringEqAt(stringDowncase(s), 0, "xar-l-")) != nil) {
                 return sym("xar-" + lang + "-" + sub(s, 6, Int64(s.count)))
             } else {
                 return x
@@ -443,7 +443,7 @@ xarCgeMTwin(
 )
 /// Ensure a Go identifier is non-empty, not underscore-only, does not start with a digit, and appends `_` on keyword collisions.
 func xarGoFixHead(_ s: Any?, _ kw: Any?) -> Any? {
-    let s1 = ((Int64(s.count) == 0 || xarGoAllUnderP(s, 0, Int64(s.count)) != nil) ? "v_" : s)
+    let s1 = ((Int64(s.count) == 0 || (xarGoAllUnderP(s, 0, Int64(s.count))) != nil) ? "v_" : s)
     let c0 = s1[0]
     let s2 = ((c0 >= 48 && c0 <= 57) ? "_" + s1 : s1)
     if (kw.index(forKey: s2) != nil) {
@@ -478,7 +478,7 @@ func xarGoSanitizeIdentBase(_ raw: Any?, _ kw: Any?) -> Any? {
     } else {
         let n = Int64(raw.count)
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/" || bytesFindByte(raw, 0, 47) < 0) ? -1 : xarLastSlashLoop(raw, 0, n, -1))
-        if (sl > 0 && (sl + 1) < n && xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil) {
+        if (sl > 0 && (sl + 1) < n && (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil) {
             let pfx = sub(raw, 0, sl)
             let mem = sub(raw, sl + 1, n)
             return xarGoFmtModPath(pfx, kw) + "." + xarGoSanitizeIdent(mem, kw)
@@ -791,7 +791,7 @@ func xarGoLookupPascal(_ raw: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?) -> An
         let qlow = tmod + "/" + stringDowncase(mem)
         let hit = (stbl == nil ? nil : stbl["__pascal_" + qlow])
         let mbase = (hit == nil ? xarPascalLoop(mem, 0, Int64(mem.count), true, nil) : hit)
-        if xarGoSoleModP(tmod, stbl) != nil {
+        if (xarGoSoleModP(tmod, stbl)) != nil {
             return xarGoFixHead(mbase, kw)
         } else {
             return xarGoFixHead(xarGoModPascalPfx(tmod, kw) + "__" + mbase, kw)
@@ -801,8 +801,8 @@ func xarGoLookupPascal(_ raw: Any?, _ env: Any?, _ stbl: Any?, _ kw: Any?) -> An
         let sl = ((raw == "/" || raw == "fx/" || raw == "f64/") ? -1 : xarLastSlashLoop(raw, 0, n, -1))
         if (sl > 0 &&
             (sl + 1) < n &&
-            xarQualPrefixOk(raw, sub(raw, 0, sl), kw) != nil &&
-            !(xarTopTypeP(raw, stbl) != nil)) {
+            (xarQualPrefixOk(raw, sub(raw, 0, sl), kw)) != nil &&
+            !((xarTopTypeP(raw, stbl)) != nil)) {
             let pfx = sub(raw, 0, sl)
             let mem_2 = sub(raw, sl + 1, n)
             let low = stringDowncase(raw)
@@ -827,7 +827,7 @@ func xarGoEnvLookup(_ raw: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         let kw = xarEnvKw(env)
         let (tmod, mem) = xarResolveModSym(raw, nil, env, stbl)
         if tmod != nil {
-            if xarGoSoleModP(tmod, stbl) != nil {
+            if (xarGoSoleModP(tmod, stbl)) != nil {
                 return xarGoSanitizeIdent(mem, kw)
             } else {
                 return xarGoFixHead(xarGoModFlatPfx(tmod, kw) + "__" + xarGoSanitizeIdent(mem, kw), kw)
@@ -907,7 +907,7 @@ func xarGoCollectModFlatDefs(_ forms: Any?, _ kw: Any?, _ mlow: Any?, _ stbl: An
                 (f.0 == "defmacro" && symbolp(cadr(f))))) {
             let (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
             let baseFn = xarGoSanitizeIdent(fraw, kw)
-            let flatFn = (xarGoSoleModP(mlow, stbl) != nil ? baseFn : xarGoFixHead(xarGoModFlatPfx(mlow, kw) + "__" + baseFn, kw))
+            let flatFn = ((xarGoSoleModP(mlow, stbl)) != nil ? baseFn : xarGoFixHead(xarGoModFlatPfx(mlow, kw) + "__" + baseFn, kw))
             return xarGoCollectModFlatDefs(rem, kw, mlow, stbl, used.merging([flatFn: true]) { _, new in new })
         } else {
             return xarGoCollectModFlatDefs(rem, kw, mlow, stbl, used)
@@ -934,7 +934,7 @@ func xarGoCollectTopDefs(_ forms: Any?, _ kw: Any?, _ curmod: Any?, _ stbl: Any?
                 let (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
                 let baseFn = xarGoSanitizeIdent(fraw, kw)
                 let u1 = used.merging([baseFn: true]) { _, new in new }
-                let u2 = ((curmod != nil && !(xarGoSoleModP(curmod, stbl) != nil)) ? u1.merging([xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + baseFn, kw): true]) { _, new in new } : u1)
+                let u2 = ((curmod != nil && !((xarGoSoleModP(curmod, stbl)) != nil)) ? u1.merging([xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + baseFn, kw): true]) { _, new in new } : u1)
                 return xarGoCollectTopDefs(rem, kw, curmod, stbl, u2)
             } else if (hn == "module" && flen >= 2 && symbolp(cadr(f))) {
                 let mlow = stringDowncase(String(cadr(f)))
@@ -961,7 +961,7 @@ func xarGoSeedDefNames(_ forms: Any?, _ rmap: Any?, _ kw: Any?, _ curmod: Any?, 
                 (f.0 == "defmacro" && symbolp(cadr(f))))) {
             let (_fsym, raw, _tps) = xarSplitFnHdr(cadr(f))
             let base = xarGoSanitizeIdent(raw, kw)
-            let nm = ((curmod != nil && !(xarGoSoleModP(curmod, stbl) != nil)) ? xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + base, kw) : base)
+            let nm = ((curmod != nil && !((xarGoSoleModP(curmod, stbl)) != nil)) ? xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + base, kw) : base)
             return xarGoSeedDefNames(forms.1, rmap.merging([raw: nm]) { _, new in new }, kw, curmod, stbl)
         } else {
             return xarGoSeedDefNames(forms.1, rmap, kw, curmod, stbl)
@@ -1006,7 +1006,7 @@ func xarGoRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
     let effTp = xarEffTpset(tpset, stbl)
     if xarT12SymLitP(ty) != nil {
         return xarT12SymUnionAlsym([xarT12SymLitName(ty)])
-    } else if xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != nil {
+    } else if (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != nil {
         return xarT12RefineDecorate(
             xarGoRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
             xarT12RefineNote(ty),
@@ -1016,7 +1016,7 @@ func xarGoRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
         return xarT15RenderRecord(ty, "go", kw, env, stbl, effTp)
     } else if xarT18bDynTypeP(ty) != nil {
         return xarT18bRenderDynType(ty, "go", kw, env, stbl, effTp)
-    } else if xarT15ProjectionTrait(ty, stbl) != nil {
+    } else if (xarT15ProjectionTrait(ty, stbl)) != nil {
         return xarT15GoProjType(ty, kw, env, stbl, effTp)
     } else if symbolp(ty) {
         let (isb, nm) = xarStripBang(stringDowncase(String(ty)))
@@ -1028,19 +1028,19 @@ func xarGoRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
             } else {
                 return xarGoPascalIdent(nm, kw)
             }
-        } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+        } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "int64"
         } else if nm == "int" {
             return xarT11IntName(stbl, "go")
-        } else if xarStrEq2(nm, "num", "number") != nil {
+        } else if (xarStrEq2(nm, "num", "number")) != nil {
             return "any"
-        } else if xarStrEq2(nm, "f64", "float") != nil {
+        } else if (xarStrEq2(nm, "f64", "float")) != nil {
             return "float64"
-        } else if xarStrEq2(nm, "bool", "boolean") != nil {
+        } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
             return "bool"
         } else if (nm == "str" || nm == "string" || nm == "slice") {
             return "string"
-        } else if xarStrEq2(nm, "sym", "symbol") != nil {
+        } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return "AlSym"
         } else if nm == "f64-vec" {
             return "[]float64"
@@ -1093,7 +1093,7 @@ func xarGoRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
                 return "[]" + elem + xarT12LenCmtS(slen)
             } else if vlen < 0 {
                 return "[]" + elem
-            } else if xarStrContainsP(elem, "/* len=") != nil {
+            } else if (xarStrContainsP(elem, "/* len=")) != nil {
                 return "[]" + xarLenCmt(vlen) + " " + elem
             } else {
                 return "[]" + elem + xarLenCmt(vlen)
@@ -1122,7 +1122,7 @@ func xarGoRenderTypeTp(_ ty0: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tps
             } else {
                 return "[]any"
             }
-        } else if xarStrEq2(hn, "fn", "function") != nil {
+        } else if (xarStrEq2(hn, "fn", "function")) != nil {
             let ps = ((pairp(args) && xarProperListP(args.0) != nil) ? xarGoRenderTypeList(args.0, kw, env, stbl, tpset, nil) : nil)
             let rt = ((pairp(args) && pairp(args.1)) ? xarGoRenderRetTypeTp(cadr(args), kw, env, stbl, tpset) : "any")
             if Int64(rt.count) == 0 {
@@ -1416,9 +1416,10 @@ func xarGoWrapRecv(_ s: Any?) -> Any? {
         return "nil"
     } else {
         let c0 = s[0]
-        let c1 = s[-1]
         if (c0 == 45 ||
-            (xarStrContainsP(s, " ") != nil && !(c0 == 40 && c1 == 41) && !(c0 == 91 && c1 == 93))) {
+            ((xarStrContainsP(s, " ")) != nil &&
+                !((xarBalancedWrapP(s, 40, 41)) != nil) &&
+                !((xarBalancedWrapP(s, 91, 93)) != nil))) {
             return "(" + s + ")"
         } else {
             return s
@@ -1443,11 +1444,11 @@ func xarGoRenderCond(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         return xarT18Expr(expr, env, stbl, "go")
     } else if (!(local != nil) && hn == "not" && n == 1) {
         return "(!" + xarGoWrapRecv(xarGoRenderCond(args.0, env, stbl)) + ")"
-    } else if (!(local != nil) && xarStrEq2(hn, "and", "or") != nil && n >= 2) {
+    } else if (!(local != nil) && (xarStrEq2(hn, "and", "or")) != nil && n >= 2) {
         return xarFmtBinChain(xarGoRenderCondList(args, env, stbl, nil), (hn == "and" ? "&&" : "||"), "\t", 96)
     } else {
         let s = xarGoRenderExpr(expr, env, stbl)
-        if xarStaticBoolP(expr, env) != nil {
+        if (xarStaticBoolP(expr, env)) != nil {
             return s
         } else {
             return "alTruthy(" + s + ")"
@@ -1466,7 +1467,7 @@ func xarGoRenderAndor(_ hn: Any?, _ args: Any?, _ env: Any?, _ stbl: Any?) -> An
         }
     } else if n == 1 {
         return xarGoRenderExpr(args.0, env, stbl)
-    } else if xarAllStaticBoolP(args, env) != nil {
+    } else if (xarAllStaticBoolP(args, env)) != nil {
         let vals = xarGoRenderExprList(args, env, stbl, nil)
         return xarFmtBinChain(vals, (hn == "and" ? "&&" : "||"), "\t", 96)
     } else {
@@ -1552,7 +1553,7 @@ func xarGoRenderInfixRaw(_ hn: Any?, _ args: Any?, _ env: Any?, _ stbl: Any?) ->
         }
     } else if (xarGoCmpOpP(op) != nil && n >= 3) {
         return xarGoRenderCmpChain(op, xarGoRenderExprList(args, env, stbl, nil), nil)
-    } else if (xarStrEq2(hn, "fxshl", "fxshr") != nil && n == 2) {
+    } else if ((xarStrEq2(hn, "fxshl", "fxshr")) != nil && n == 2) {
         let a0 = xarGoRenderExpr(args.0, env, stbl)
         let a1 = xarGoRenderExpr(cadr(args), env, stbl)
         let fn = (hn == "fxshl" ? "alShl" : "alShr")
@@ -1642,7 +1643,7 @@ xarCgeMTwin(
             if (stringp(tyStr) &&
                 stringp(adtName) &&
                 Int64(tyStr.count) > Int64(adtName.count) &&
-                stringEqAt(tyStr, 0, adtName + xarLPick("[", "<")) != nil) {
+                (stringEqAt(tyStr, 0, adtName + xarLPick("[", "<"))) != nil) {
                 return sub(tyStr, Int64(adtName.count), Int64(tyStr.count))
             } else {
                 return ""
@@ -1683,12 +1684,12 @@ func xarGoRenderCallArgs(_ xs: Any?, _ ptys: Any?, _ env: Any?, _ stbl: Any?, _ 
         let et = (pairp(ptys) ? ptys.0 : nil)
         let remPt = ((pairp(ptys) && pairp(ptys.1)) ? ptys.1 : ptys)
         let s = ({
-            if (et != nil && pairp(a) && symbolp(a.0) && xarAdtCtorHeadP(String(a.0), env, stbl) != nil) {
+            if (et != nil && pairp(a) && symbolp(a.0) && (xarAdtCtorHeadP(String(a.0), env, stbl)) != nil) {
                 return xarGoRenderAdtLitTy(String(a.0), a.1, env, stbl, xarGoRenderType(et, xarEnvKw(env), env, stbl))
             } else if (et != nil &&
                 symbolp(a) &&
                 xarEnvRmap(env)[String(a)] == nil &&
-                xarAdtZeroFieldInP(a, env, stbl) != nil) {
+                (xarAdtZeroFieldInP(a, env, stbl)) != nil) {
                 return xarGoRenderAdtLitTy(String(a), nil, env, stbl, xarGoRenderType(et, xarEnvKw(env), env, stbl))
             } else {
                 return xarGoRenderExpr(a, env, stbl)
@@ -1783,22 +1784,22 @@ func xarGoRenderRetExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         Int64(rty.count) > 0 &&
         pairp(expr) &&
         symbolp(expr.0) &&
-        xarAdtCtorHeadP(String(expr.0), env, stbl) != nil) {
+        (xarAdtCtorHeadP(String(expr.0), env, stbl)) != nil) {
         return xarGoRenderAdtLitTy(String(expr.0), expr.1, env, stbl, rty)
     } else if (stringp(rty) &&
         Int64(rty.count) > 0 &&
         symbolp(expr) &&
         xarEnvRmap(env)[String(expr)] == nil &&
-        xarAdtZeroFieldInP(expr, env, stbl) != nil) {
+        (xarAdtZeroFieldInP(expr, env, stbl)) != nil) {
         return xarGoRenderAdtLitTy(String(expr), nil, env, stbl, rty)
     } else if (rty == "bool" &&
         pairp(expr) &&
         symbolp(expr.0) &&
-        xarStrEq2(String(expr.0), "and", "or") != nil &&
+        (xarStrEq2(String(expr.0), "and", "or")) != nil &&
         xarEnvRmap(env)[String(expr.0)] == nil &&
         xarProperListP(expr.1) != nil &&
         xarProperListLen(expr.1) >= 2 &&
-        !(xarAllStaticBoolP(expr.1, env) != nil)) {
+        !((xarAllStaticBoolP(expr.1, env)) != nil)) {
         return xarGoRenderCond(expr, env, stbl)
     } else if (stringp(rty) && Int64(rty.count) > 0) {
         let t15Hit = xarT15GoRenderRetHook(expr, rty, env, stbl)
@@ -1867,7 +1868,7 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
         (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)),
         "alEq"(2, "eq"),
         "alEqual"(2, "equal"),
-        (xarStrEq2(hn, "/", "fx/") != nil && n >= 2)(
+        ((xarStrEq2(hn, "/", "fx/")) != nil && n >= 2)(
             ({
                 let vals = xarGoRenderExprList(args, env, stbl, nil)
                 let folded = xarRenderHelperFold("alDiv", vals.1, vals.0)
@@ -1878,7 +1879,7 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 }
             }())
         ),
-        (xarStrEq2(hn, "mod", "fxmod") != nil && n >= 2)(
+        ((xarStrEq2(hn, "mod", "fxmod")) != nil && n >= 2)(
             ({
                 let vals = xarGoRenderExprList(args, env, stbl, nil)
                 return xarRenderHelperFold("alMod", vals.1, vals.0)
@@ -1892,9 +1893,9 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 let c = xarGoRenderCond(args.0, env, stbl)
                 let th = xarGoRenderExpr(cadr(args), env, stbl)
                 let el = (n >= 3 ? xarGoRenderExpr(cddr(args).0, env, stbl) : "nil")
-                if (xarStrContainsP(c, "\n") != nil ||
-                    xarStrContainsP(th, "\n") != nil ||
-                    xarStrContainsP(el, "\n") != nil) {
+                if ((xarStrContainsP(c, "\n")) != nil ||
+                    (xarStrContainsP(th, "\n")) != nil ||
+                    (xarStrContainsP(el, "\n")) != nil) {
                     return xarGoRenderIife(expr, env, stbl)
                 } else {
                     return "func() any { if " + c + " { return " + th + " }; return " + el + " }()"
@@ -1920,8 +1921,8 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
             "u8-vec-from-list"
         ),
         "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
-        (xarStrEq2(hn, "map-get", "get") != nil && n == 2)(xarT15GoRenderMapRead(hn, args, env, stbl)),
-        (xarStrEq2(hn, "map-get-or", "get-or") != nil && n == 3)(xarT15GoRenderMapRead(hn, args, env, stbl)),
+        ((xarStrEq2(hn, "map-get", "get")) != nil && n == 2)(xarT15GoRenderMapRead(hn, args, env, stbl)),
+        ((xarStrEq2(hn, "map-get-or", "get-or")) != nil && n == 3)(xarT15GoRenderMapRead(hn, args, env, stbl)),
         "alVecGetOr"(3, "vec-get-or", "pvec-get-or"),
         "alListHeadOr"(2, "list-head-or"),
         "alHas"(2, "map-has", "has"),
@@ -1986,7 +1987,7 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
             ({
                 let de = xarT18bGoDynListElem(args, env, stbl)
                 return xarFmtDelim(
-                    "[]" + (de == nil ? "any" : de) + "{",
+                    "[]" + ((de == nil ? "any" : de)) + "{",
                     "}",
                     xarGoRenderExprList(args, env, stbl, nil),
                     "\t",
@@ -2031,7 +2032,7 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
                 return "alCatchReturn(func() any {\n" + bstr + "})"
             }())
         ),
-        (hn == "return-val")("alReturnVal(" + (args == nil ? "nil" : xarGoRenderExpr(args.0, env, stbl)) + ")"),
+        (hn == "return-val")("alReturnVal(" + ((args == nil ? "nil" : xarGoRenderExpr(args.0, env, stbl))) + ")"),
         (hn == "error")(
             ({
                 let vals = xarGoRenderExprList(args, env, stbl, nil)
@@ -2054,7 +2055,7 @@ func xarGoRenderBuiltinExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
             ({
                 if (hn == "setq" && !(xarProperListLen(args) == 2 && symbolp(args.0))) {
                     return "nil"
-                } else if (xarStrEq2(hn, "mv-let", "bind") != nil && !(pairp(args) && pairp(args.1))) {
+                } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && !(pairp(args) && pairp(args.1))) {
                     return "nil"
                 } else if ((hn == "let" ||
                         hn == "par-let" ||
@@ -2091,7 +2092,7 @@ func xarGoRenderExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     } else if stringp(expr) {
         return xarGoEscapeStr(expr)
     } else if symbolp(expr) {
-        if (xarEnvRmap(env)[String(expr)] == nil && xarAdtZeroFieldInP(expr, env, stbl) != nil) {
+        if (xarEnvRmap(env)[String(expr)] == nil && (xarAdtZeroFieldInP(expr, env, stbl)) != nil) {
             return xarGoAdtVname(String(expr), env, stbl, xarEnvKw(env)) + "{}"
         } else {
             return xarGoEnvLookup(String(expr), env, stbl)
@@ -2167,7 +2168,7 @@ xarCgeMTwin(
                 let lt = stbl[xarLPick("__go_ltype_", "__cpp_ltype_") + scrut]
                 return (stringp(lt) &&
                     (lt == sname ||
-                        (Int64(lt.count) > Int64(sname.count) && stringEqAt(lt, 0, sname + xarLPick("[", "<")) != nil)))
+                        (Int64(lt.count) > Int64(sname.count) && (stringEqAt(lt, 0, sname + xarLPick("[", "<"))) != nil)))
             }
         }())
     ),
@@ -2233,7 +2234,7 @@ func xarGoPatStruct(_ hn: Any?, _ fields: Any?, _ args: Any?, _ scrut: Any?, _ e
     let kw = xarGoStblKw(stbl)
     let sname = xarGoPatStructName(hn, scrut, env, stbl, kw)
     let isSingle = xarGoSingleAdtP(hn, env, stbl)
-    let direct = (isSingle != nil && xarGoScrutIsStructP(scrut, sname, stbl) != nil)
+    let direct = (isSingle != nil && (xarGoScrutIsStructP(scrut, sname, stbl)) != nil)
     let hdr = ({
         if direct != nil {
             return "true"
@@ -2292,7 +2293,7 @@ func xarGoPatCond(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any?
             return "(" + scrut + " == nil)"
         } else if nm == "t" {
             return "(" + scrut + " == true)"
-        } else if xarAdtZeroFieldInP(pat, env, stbl) != nil {
+        } else if (xarAdtZeroFieldInP(pat, env, stbl)) != nil {
             return xarGoPatStruct(nm, nil, nil, scrut, env, stbl)
         } else {
             return "true"
@@ -2318,7 +2319,7 @@ func xarGoPatCond(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any?
             return xarGoPatList(args, scrut, env, stbl)
         } else if hn == "vec" {
             return xarGoPatVec(args, 0, xarProperListLen(args), scrut, env, stbl, nil)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             return xarGoPatStruct(hn, xarStblGetFieldsIn(hn, env, stbl), args, scrut, env, stbl)
         } else {
             return "false"
@@ -2398,7 +2399,7 @@ func xarGoPatCollectBinds(_ pat: Any?, _ access: Any?, _ env: Any?, _ stbl: Any?
         return acc
     } else if symbolp(pat) {
         let nm = String(pat)
-        if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+        if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
             return acc
         } else {
             return ((pat, access), acc)
@@ -2422,10 +2423,10 @@ func xarGoPatCollectBinds(_ pat: Any?, _ access: Any?, _ env: Any?, _ stbl: Any?
             return xarGoPatCollectListBinds(args, access, env, stbl, acc)
         } else if hn == "vec" {
             return xarGoPatCollectVecBinds(args, 0, access, env, stbl, acc)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             let sname = xarGoPatStructName(hn, access, env, stbl, xarGoStblKw(stbl))
             let isSingle = xarGoSingleAdtP(hn, env, stbl)
-            let direct = (isSingle != nil && xarGoScrutIsStructP(access, sname, stbl) != nil)
+            let direct = (isSingle != nil && (xarGoScrutIsStructP(access, sname, stbl)) != nil)
             return xarGoPatCollectStructBinds(
                 sname,
                 direct,
@@ -2478,17 +2479,17 @@ func xarGoPatCollectStructBindsDirect(_ fields: Any?, _ args: Any?, _ sv: Any?, 
 /// `(values t sname fields pargs is-single direct)` with generic/multi-variant resolution.
 func xarGoMatchStructPatInfo(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     let kw = xarGoStblKw(stbl)
-    if (symbolp(pat) && xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+    if (symbolp(pat) && (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
         let hn = String(pat)
         let sname = xarGoPatStructName(hn, scrut, env, stbl, kw)
         let isSingle = xarGoSingleAdtP(hn, env, stbl)
-        let direct = (isSingle != nil && xarGoScrutIsStructP(scrut, sname, stbl) != nil)
+        let direct = (isSingle != nil && (xarGoScrutIsStructP(scrut, sname, stbl)) != nil)
         return (true, sname, nil, nil, isSingle, direct)
-    } else if (pairp(pat) && symbolp(pat.0) && xarStblHasInP(String(pat.0), env, stbl) != nil) {
+    } else if (pairp(pat) && symbolp(pat.0) && (xarStblHasInP(String(pat.0), env, stbl)) != nil) {
         let hn = String(pat.0)
         let sname = xarGoPatStructName(hn, scrut, env, stbl, kw)
         let isSingle = xarGoSingleAdtP(hn, env, stbl)
-        let direct = (isSingle != nil && xarGoScrutIsStructP(scrut, sname, stbl) != nil)
+        let direct = (isSingle != nil && (xarGoScrutIsStructP(scrut, sname, stbl)) != nil)
         return (true, sname, xarStblGetFieldsIn(hn, env, stbl), pat.1, isSingle, direct)
     } else {
         return (nil, nil, nil, nil, nil, nil)
@@ -2579,7 +2580,7 @@ func xarGoRenderRetMatchOrGuarded(_ scrut: Any?, _ alts: Any?, _ `guard`: Any?, 
         let c1 = (baseTrue != nil ? gstr : condBase + " && " + gstr)
         let condS = xarIndentCont(xarPrependPrevNegs(prevConds, c1, "go"), pad)
         let bstr = xarGoRenderStmts(body, mode, lvl + 1, env2, stbl, multiRet, nil)
-        let hdr = pad + (first != nil ? "if " : "} else if ") + condS + " {\n"
+        let hdr = pad + ((first != nil ? "if " : "} else if ")) + condS + " {\n"
         return xarGoRenderRetMatchOrGuarded(
             scrut,
             alts.1,
@@ -2612,7 +2613,7 @@ func xarGoRenderRetMatchClauses(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ 
         } else {
             let (pat, hasG, `guard`, rawBody) = xarSplitMatchClause(cl)
             let body = (rawBody == nil ? [nil] : rawBody)
-            if xarPatHasOrBindsInP(pat, env, stbl) != nil {
+            if (xarPatHasOrBindsInP(pat, env, stbl)) != nil {
                 let alts = xarPatExpandOrsIn(pat, env, stbl)
                 if hasG != nil {
                     return xarGoRenderRetMatchOrGuarded(
@@ -2686,7 +2687,7 @@ func xarGoRenderRetMatchClauses(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ 
                             return xarGoRenderRetMatchClauses(scrut, rem, mode, lvl, env, stbl, isAdt, multiRet, (blk, acc))
                         } else {
                             let subC = (subConds.1 == nil ? subConds.0 : xarFmtBinChain(subConds, "&&", "\t", 92))
-                            let svUsed = (bnds != nil || xarStrContainsP(subC, sv) != nil)
+                            let svUsed = (bnds != nil || (xarStrContainsP(subC, sv)) != nil)
                             let svLhs = (svUsed != nil ? sv : "_")
                             let pad2 = xarGoIndent(lvl + 2)
                             let (env2, bndS) = xarGoEmitPatBinds(bnds, lvl + 2, envS, nil)
@@ -2746,7 +2747,7 @@ func xarGoRenderMatchOrGuarded(_ scrut: Any?, _ alts: Any?, _ `guard`: Any?, _ b
         let c1 = (baseTrue != nil ? gstr : condBase + " && " + gstr)
         let condS = xarIndentCont(xarPrependPrevNegs(prevConds, c1, "go"), pad)
         let bstr = xarGoRenderStmts(body, mode, lvl + 1, env2, stbl, multiRet, nil)
-        let hdr = pad + (first != nil ? "if " : "} else if ") + condS + " {\n"
+        let hdr = pad + ((first != nil ? "if " : "} else if ")) + condS + " {\n"
         return xarGoRenderMatchOrGuarded(
             scrut,
             alts.1,
@@ -2788,7 +2789,7 @@ func xarGoRenderMatchClauses(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl
         } else {
             let (pat, hasG, `guard`, rawBody) = xarSplitMatchClause(cl)
             let body = (rawBody == nil ? [nil] : rawBody)
-            if xarPatHasOrBindsInP(pat, env, stbl) != nil {
+            if (xarPatHasOrBindsInP(pat, env, stbl)) != nil {
                 let alts = xarPatExpandOrsIn(pat, env, stbl)
                 if hasG != nil {
                     return xarGoRenderMatchOrGuarded(
@@ -2888,7 +2889,7 @@ func xarGoCallStmtP(_ s: Any?) -> Any? {
         }()) &&
         ({
             let p = stringFind(s, "(", 0)
-            return (p > 0 && !(xarStrContainsP(sub(s, 0, p), " ") != nil))
+            return (p > 0 && !((xarStrContainsP(sub(s, 0, p), " ")) != nil))
         }()))
 }
 

@@ -67,7 +67,7 @@ private fun xaoStT18ReservedAndThread(): Boolean {
             ((xaoParseProgram("(def f () (->> 1 (if-some (x 2))))")).first) == null &&
             ((xaoParseProgram("(def f () (->> 1 (when-match _ 2)))")).first) == null &&
             ((xaoParseProgram("(def f (v) (match v ((record (:a :opt x (->>))) x)))")).first) == null &&
-            (xaoParseProgram("(def f (v) (match v ((record (:a :opt x (->> 1 inc))) x)))")).first != null),
+            ((xaoParseProgram("(def f (v) (match v ((record (:a :opt x (->> 1 inc))) x)))")).first) != null),
         "if-some/when-some/if-match/when-match reserved and bad ->> heads; defaults checked for ->>"
     )
 }
@@ -77,7 +77,7 @@ private fun xaoStT18ReservedAndThread(): Boolean {
 private fun xaoStT18Purity(): Boolean {
     return xaoStReport(
         "t18-purity-defaults-and-binding-forms",
-        (xaoPureExprP(
+        ((xaoPureExprP(
                 listOf(
                     "match",
                     "v",
@@ -86,7 +86,7 @@ private fun xaoStT18Purity(): Boolean {
                         listOf("+", "x", "y")
                     )
                 )
-            ) != null &&
+            )) != null &&
             (xaoPureExprP(
                 listOf(
                     "match",
@@ -97,14 +97,14 @@ private fun xaoStT18Purity(): Boolean {
                     )
                 )
             )) == null &&
-            xaoPureExprP(
+            (xaoPureExprP(
                 listOf(
                     "if-some",
                     listOf(listOf("x", 1L), listOf("y", listOf("+", "x", 2L))),
                     listOf("+", "x", "y"),
                     0L
                 )
-            ) != null &&
+            )) != null &&
             (xaoPureExprP(
                 listOf(
                     "if-some",
@@ -114,8 +114,8 @@ private fun xaoStT18Purity(): Boolean {
                 )
             )) == null &&
             (xaoPureExprP(listOf("if-some", listOf("x", 1L), "x", listOf("print", 0L)))) == null &&
-            xaoPureExprP(listOf("when-some", listOf("x", 1L), listOf("+", "x", 2L))) != null &&
-            xaoPureExprP(
+            (xaoPureExprP(listOf("when-some", listOf("x", 1L), listOf("+", "x", 2L)))) != null &&
+            (xaoPureExprP(
                 listOf(
                     "if-match",
                     listOf("record", listOf(":a", "x"), listOf(":b", ":opt", "y", listOf("+", 1L, 2L))),
@@ -123,7 +123,7 @@ private fun xaoStT18Purity(): Boolean {
                     listOf("+", "x", "y"),
                     0L
                 )
-            ) != null &&
+            )) != null &&
             (xaoPureExprP(
                 listOf(
                     "if-match",
@@ -133,7 +133,7 @@ private fun xaoStT18Purity(): Boolean {
                     0L
                 )
             )) == null &&
-            xaoPureExprP(listOf("when-match", listOf(":", "x", "i64"), "v", listOf("+", "x", 1L))) != null),
+            (xaoPureExprP(listOf("when-match", listOf(":", "x", "i64"), "v", listOf("+", "x", 1L)))) != null),
         "record defaults and if-some/when-some/if-match/when-match purity classification"
     )
 }
@@ -237,7 +237,7 @@ private fun xaoStT18Verifier(laws: Any?): Boolean {
     val iv = (emptyMap() + ("x" to "fix"))
     return xaoStReport(
         "t18-pattern-congruence-verifier",
-        (xaoT18VstepPat(
+        ((xaoT18VstepPat(
                 listOf("record", listOf(":a", ":opt", "y", listOf("fx+", "x", 0L))),
                 listOf("record", listOf(":a", ":opt", "y", "x")),
                 "fxadd-zero-r",
@@ -247,7 +247,7 @@ private fun xaoStT18Verifier(laws: Any?): Boolean {
                 emptyMap(),
                 iv,
                 null
-            ) != null &&
+            )) != null &&
             (xaoT18VstepPat(
                 listOf(":", "y", listOf("fx+", "x", 0L)),
                 listOf(":", "y", "x"),

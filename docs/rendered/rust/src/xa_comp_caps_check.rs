@@ -218,7 +218,7 @@ pub fn xa_fncap_verify_sites_loop(stk: Val, cur_fn: Val, cur_pmap: Val, funs: Va
         let all_lex = nth(2, it);
         if symbolp(expr) {
             let nm = expr.to_string();
-            if ((xa_sb_has_p(nm, all_lex)).is_none() && (!(xa_sb_get_val(nm, cands)).is_none())) {
+            if ((xa_sb_has_p(nm, all_lex)).is_none() && (!((xa_sb_get_val(nm, cands)).is_none()))) {
                 xa_fncap_verify_sites_loop(rem, cur_fn, cur_pmap, funs, info, globs, fncaps, stypes, xa_sb_put(nm, None, cands))
             } else {
                 xa_fncap_verify_sites_loop(rem, cur_fn, cur_pmap, funs, info, globs, fncaps, stypes, cands)
@@ -293,7 +293,7 @@ pub fn xa_fncap_verify_sites_loop(stk: Val, cur_fn: Val, cur_pmap: Val, funs: Va
                         xa_fncap_verify_sites_loop(s1, cur_fn, cur_pmap, funs, info, globs, fncaps, stypes, cands)
                     } else if (hn == "__xa_while") {
                         xa_fncap_verify_sites_loop(xa_fncap_s_push(args, sh, all_lex, rem), cur_fn, cur_pmap, funs, info, globs, fncaps, stypes, cands)
-                    } else if ((xa_sb_has_p(hn, all_lex)).is_none() && (!(xa_sb_get_val(hn, cands)).is_none())) {
+                    } else if ((xa_sb_has_p(hn, all_lex)).is_none() && (!((xa_sb_get_val(hn, cands)).is_none()))) {
                         let ce = xa_sb_get_val(hn, cands);
                         let frec = xa_sb_get_val(hn, funs);
                         let ok = if (!frec.is_none()) {
@@ -369,7 +369,7 @@ pub fn xa_fncap_pass2_loop(names: Val, fncaps: Val, info: Val, stypes: Val, has_
                 if al_truthy(&(has_ee)) {
                     if (al_truthy(&(hasdyn)) ||
                         al_truthy(&(trkd)) ||
-                        ((!safe_info.is_none()) && (!(xa_sb_get_val(fn_, safe_info)).is_none()))) {
+                        ((!safe_info.is_none()) && (!((xa_sb_get_val(fn_, safe_info)).is_none())))) {
                         xa_fncap_pass2_loop(tail(names), fncaps, info, stypes, has_ee, pi0, safe_info)
                     } else {
                         panic!("{}", concat("Capability error in ", concat(fn_, ": dynamic closure call requires !dyn when module has escaping effectful closures")));
@@ -446,7 +446,7 @@ pub fn xa_check_fn_caps_mod(mod_: Val, check_mod_p: Val) -> Val {
     let modcaps = xa_cmod_caps(mod_);
     let hasmc = (!modcaps.is_none());
     let allowed = (if al_truthy(&(hasmc)) { tail(modcaps) } else { None });
-    let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none());
+    let notc = (!((xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none()));
     let ut_pre = xa_uq_build_tbl(funs, xa_cmod_utbl(mod_), globs0);
     let upstr = xa_fncap_build_upstr(ut_pre);
     let fidx = xa_fncap_build_idx(stypes, upstr);
@@ -1455,7 +1455,7 @@ pub fn xa_uq_eval_setq(args: Val, env: Val, dead: Val, uid: Val, kstk: Val, stat
                 panic!("{}", "with-arena forbids mutating outer/global state");
             } else if ((!hit.is_none()) && al_truthy(&(xa_bor_slot_p(nth(0, tail(hit)))))) {
                 xa_bor_err_slot(vn, nth(0, tail(hit)), "be assigned")
-            } else if ((!hit.is_none()) && (!(nth(0, tail(hit))).is_none())) {
+            } else if ((!hit.is_none()) && (!((nth(0, tail(hit))).is_none()))) {
                 panic!("{}", concat("Uniqueness error: cannot assign to unique variable ", vn));
             } else if pairp(tail(args)) {
                 xa_uq_eval(nth(1, args), None, env, dead, uid, cons(vec![sym("drop-shared"), env, sym("setq")], kstk), state)
@@ -1496,7 +1496,7 @@ pub fn xa_uq_collect_ro_borrows(args: Val, env: Val, acc: Val) -> Val {
         if symbolp(a0) {
             let nm = a0.to_string();
             let hit = xa_avl_get(nm, xa_uq_env_vars(env));
-            if ((!hit.is_none()) && (!(nth(0, tail(hit))).is_none())) {
+            if ((!hit.is_none()) && (!((nth(0, tail(hit))).is_none()))) {
                 xa_uq_collect_ro_borrows(tail(args), env, cons(cons(nth(3, tail(hit)), nm), acc))
             } else {
                 xa_uq_collect_ro_borrows(tail(args), env, acc)
@@ -1572,7 +1572,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
         let bhn = (if al_truthy(&(is_bi)) { xa_bi_name(hn) } else { hn });
         let vars = xa_uq_env_vars(env);
         let funs = nth(0, state);
-        if (is_bi.is_none() && (!(xa_sb_has_p(hn, vars)).is_none())) {
+        if (is_bi.is_none() && (!((xa_sb_has_p(hn, vars)).is_none()))) {
             let _chk = xa_uq_sym_readable_ent(hn, None, env, dead);
             xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
         } else {
@@ -1719,7 +1719,7 @@ pub fn xa_uq_plain_fresh_call_p(e: Val, env: Val, state: Val) -> Val {
                                 (xa_sb_get_val(hn, nth(0, state))).is_none()
                             )
                         ))) {
-                        if (!(xa_uq_fresh_prod_type(bhn, argc)).is_none()) {
+                        if (!((xa_uq_fresh_prod_type(bhn, argc)).is_none())) {
                             true
                         } else {
                             if ((argc == 2) && (bhn == "vec-make")) {
@@ -2439,7 +2439,7 @@ pub fn xa_uq_build_tbl(funs: Val, utbl: Val, globs: Val) -> Val {
 pub fn xa_uq_utbl_any_nonnil_p(ks: Val, utbl: Val) -> Val {
     if ks.is_none() {
         None
-    } else if (!(xa_sb_get_val(head(ks), utbl)).is_none()) {
+    } else if (!((xa_sb_get_val(head(ks), utbl)).is_none())) {
         true
     } else {
         xa_uq_utbl_any_nonnil_p(tail(ks), utbl)
@@ -2523,7 +2523,7 @@ pub fn xa_uq_scan_funs_uses_p(names: Val, funs: Val) -> Val {
     } else {
         let frec = xa_sb_get_val(head(names), funs);
         if ((!frec.is_none()) &&
-            (!(nth(3, frec)).is_none()) &&
+            (!((nth(3, frec)).is_none())) &&
             al_truthy(&(xa_uq_scan_exprs_p(nth(3, frec))))) {
             true
         } else {
@@ -3070,7 +3070,7 @@ pub fn xa_rstl_expr(e: Val, rmap: Val, kstk: Val) -> Val {
 /// True when a name is bound by an enclosing binder or masked as a module definition, so a head spelled
 /// `funcall` or `apply` names that value instead of the builtin.
 pub fn xa_rstl_shadowed_p(nm: Val, rmap: Val) -> Val {
-    (!(xa_sb_get(nm, rmap)).is_none())
+    (!((xa_sb_get(nm, rmap)).is_none()))
 }
 
 /// Dispatches one compound form: `quote` and `#(...)` literals are data and stay untouched, binding forms

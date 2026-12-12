@@ -224,8 +224,8 @@ pub fn xa_air_sroa_scan_allocs(insts: Val, i: Val, n: Val, b: Val, allocs: Val) 
                 (
                     (xa_list_len(args) == 2) &&
                     (
-                        (!(xa_air_sroa_imm_int(nth(0, args))).is_none()) &&
-                        (!(xa_air_sroa_imm_int(nth(1, args))).is_none())
+                        (!((xa_air_sroa_imm_int(nth(0, args))).is_none())) &&
+                        (!((xa_air_sroa_imm_int(nth(1, args))).is_none()))
                     )
                 )
             )
@@ -257,8 +257,8 @@ pub fn xa_air_sroa_scan_ptr_uses(insts: Val, i: Val, n: Val, b: Val, allocs: Val
         let stores = if (al_truthy(&(hit)) &&
                 (op == "l.store") &&
                 (xa_list_len(args) == 4) &&
-                (!(xa_air_sroa_imm_type(nth(0, args))).is_none()) &&
-                (!(xa_air_sroa_imm_int(nth(2, args))).is_none())) {
+                (!((xa_air_sroa_imm_type(nth(0, args))).is_none())) &&
+                (!((xa_air_sroa_imm_int(nth(2, args))).is_none()))) {
             map_put(nth(0, st), p, cons(
                 vec![b, i, xa_air_sroa_imm_type(nth(0, args)), xa_air_sroa_imm_int(nth(2, args)), nth(3, args)],
                 (nth(0, st)).get(p)
@@ -270,7 +270,7 @@ pub fn xa_air_sroa_scan_ptr_uses(insts: Val, i: Val, n: Val, b: Val, allocs: Val
                 (op == "l.tag") &&
                 (xa_list_len(args) == 2) &&
                 (!xa_air_sroa_dst1(ins).is_none()) &&
-                (!(xa_air_sroa_imm_int(nth(1, args))).is_none())) {
+                (!((xa_air_sroa_imm_int(nth(1, args))).is_none()))) {
             map_put(nth(1, st), p, cons(vec![b, i, xa_air_sroa_dst1(ins), xa_air_sroa_imm_int(nth(1, args))], (nth(1, st)).get(p)))
         } else {
             nth(1, st)
@@ -1504,7 +1504,7 @@ pub fn xa_air_sroa_rw_params(ps: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: V
         reverse(acc)
     } else if al_truthy(&(xa_air_sroa_int_in_p(j, dj))) {
         xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, sp, tbl, acc)
-    } else if (!(xa_air_sroa_assq(j, sp)).is_none()) {
+    } else if (!((xa_air_sroa_assq(j, sp)).is_none())) {
         xa_air_sroa_rw_params(tail(ps), al_wrap((j + 1)), dj, sp, tbl, xa_air_sroa_spec_params(tail(xa_air_sroa_assq(j, sp)), acc))
     } else {
         let p = head(ps);
@@ -3304,7 +3304,7 @@ pub fn xa_air_sroa_clo_analyze(fn_: Val, roots: Val, fm: Val) -> Val {
 pub fn xa_air_sroa_clo_pick(rns: Val, an: Val) -> Val {
     if rns.is_none() {
         None
-    } else if ((!(nth(3, an)).contains_key(head(rns))) && pairp((nth(4, an)).get(head(rns)))) {
+    } else if ((!((nth(3, an)).contains_key(head(rns)))) && pairp((nth(4, an)).get(head(rns)))) {
         head(rns)
     } else {
         xa_air_sroa_clo_pick(tail(rns), an)
@@ -4359,7 +4359,7 @@ fn xa_air_bsw_ubound_p(vn: Val, lim: Val, defs: Val, valtbl: Val) -> Val {
         } else if ((op == "l.shl") &&
             (xa_list_len(as_) == 2) &&
             (xa_air_bsw_imm(nth(1, as_)) == 3) &&
-            (!(xa_air_bsw_var(nth(0, as_))).is_none())) {
+            (!((xa_air_bsw_var(nth(0, as_))).is_none()))) {
             xa_air_bsw_ubound_p(xa_air_bsw_var(nth(0, as_)), (lim >> 3), defs, valtbl)
         } else {
             None
@@ -4687,7 +4687,7 @@ fn xa_air_bsw_rw_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, valtbl: Val, 
             (op == "l.sar") &&
             (xa_list_len(as_) == 2) &&
             (xa_air_bsw_imm(nth(1, as_)) == 3) &&
-            (!(xa_air_bsw_var(nth(0, as_))).is_none())) {
+            (!((xa_air_bsw_var(nth(0, as_))).is_none()))) {
             let di = defs.get(xa_air_bsw_peel_bits(xa_air_bsw_var(nth(0, as_)), defs));
             let sh = (if di.is_none() { None } else { xa_air_bsw_sh_vk(di, 0) });
             let zv = (if ((!sh.is_none()) && (tail(sh) == 3)) { head(sh) } else { None });
@@ -4702,7 +4702,7 @@ fn xa_air_bsw_rw_insts(insts: Vec<Val>, i: i64, n: i64, defs: Val, valtbl: Val, 
         } else if ((!d.is_none()) &&
             (op == "l.trunc") &&
             (xa_list_len(as_) == 2) &&
-            (!(xa_air_bsw_var(nth(1, as_))).is_none())) {
+            (!((xa_air_bsw_var(nth(1, as_))).is_none()))) {
             let zi = defs.get(xa_air_bsw_var(nth(1, as_)));
             let zas = (if ((!zi.is_none()) && (xa_air_bsw_op(zi) == "l.zext")) { xa_air_inst_args(zi) } else { None });
             let xv = (if (pairp(zas) && (xa_list_len(zas) == 2)) { xa_air_bsw_var(nth(1, zas)) } else { None });

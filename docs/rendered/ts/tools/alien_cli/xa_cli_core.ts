@@ -3701,7 +3701,7 @@ function xacWarnPushMatchFree(cls: unknown, target: string, ctors: XacStrSet, st
       const dflts = xacWarnCollectPatDflts([head(cl)], null);
       const s1 = xacWarnPushQlist(dflts, 0n, stk);
       const s2 = (
-        (!(xacWarnBindPatStk([head(cl)], ctors, new Map())).has(target))
+        (!((xacWarnBindPatStk([head(cl)], ctors, new Map())).has(target)))
           ? xacWarnPushQlist(tail(cl), 0n, s1)
           : s1
       );

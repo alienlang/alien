@@ -392,7 +392,7 @@ export function xaAirOptLoopJoinInArgs(u: unknown, lp: unknown, fx: unknown): un
   const m = ((pairp(site) && (nth(1n, site) === null)) ? nth(0n, site) : null);
   const mb = (numberp(m) ? al_vec_ref(al_vec_ref(fx, 0n), m) : null);
   const as = (
-    ((mb === null) || (m === al_vec_ref(lp, 0n)) || (!(al_vec_ref(lp, 1n)).has(m)))
+    ((mb === null) || (m === al_vec_ref(lp, 0n)) || (!((al_vec_ref(lp, 1n)).has(m))))
       ? sym("no")
       : xaAirOptLoopInArgs(xaAirOptLoopParamIdx(xaAirBlkParams(mb), nth(1n, u), 0n), ((al_vec_ref(fx, 3n)).get(m) ?? null), al_vec_ref(fx, 0n), xaAirBlkName(mb), null)
   );
@@ -604,7 +604,7 @@ export function xaAirOptLoopMatVar(vn: unknown, lp: unknown, fx: unknown, am: un
   const site = xaAirOptLicmSite(vn, al_vec_ref(fx, 2n), al_vec_ref(fx, 0n));
   if ((site === null)) {
     return null;
-  } else if ((!(al_vec_ref(lp, 1n)).has(nth(0n, site)))) {
+  } else if ((!((al_vec_ref(lp, 1n)).has(nth(0n, site))))) {
     return cons([sym("var"), vn], ms);
   } else if ((!(nth(1n, site) === null))) {
     return xaAirOptLoopMatIns(nth(1n, site), lp, fx, am, ms, d);
@@ -904,7 +904,7 @@ export function xaAirOptLoopGuardAt(b: unknown, lp: unknown, fx: unknown, gm: bi
     return null;
   } else {
     const a1 = ((al_vec_ref(fx, 1n)).get(nth(1n, nth(1n, args))) ?? null);
-    const inv = al_bool((!(al_vec_ref(lp, 1n)).has(a1)));
+    const inv = al_bool((!((al_vec_ref(lp, 1n)).has(a1))));
     const ti = ((al_vec_ref(fx, 1n)).get(nth(1n, nth((al_truthy(inv) ? 2n : 1n), args))) ?? null);
     const ei = ((al_vec_ref(fx, 1n)).get(nth(1n, nth((al_truthy(inv) ? 1n : 2n), args))) ?? null);
     const tps = (numberp(ti) ? ((al_vec_ref(fx, 3n)).get(ti) ?? null) : null);
@@ -915,7 +915,7 @@ export function xaAirOptLoopGuardAt(b: unknown, lp: unknown, fx: unknown, gm: bi
       numberp(ti) &&
       numberp(ei) &&
       (al_vec_ref(lp, 1n)).has(ti) &&
-      (!(al_vec_ref(lp, 1n)).has(ei)) &&
+      (!((al_vec_ref(lp, 1n)).has(ei))) &&
       pairp(tps) &&
       (tail(tps) === null) &&
       (head(tps) === b))) {
@@ -1149,7 +1149,7 @@ export function xaAirOptLoopOvfStep(u: unknown, lp: unknown, p: unknown, fx: unk
       : null
   );
   const m = ((pairp(site) && (nth(1n, site) === null)) ? nth(0n, site) : null);
-  if (((m === null) || (m === al_vec_ref(lp, 0n)) || (!(al_vec_ref(lp, 1n)).has(m)))) {
+  if (((m === null) || (m === al_vec_ref(lp, 0n)) || (!((al_vec_ref(lp, 1n)).has(m))))) {
     return null;
   } else {
     const mblk = al_vec_ref(al_vec_ref(fx, 0n), m);
@@ -1629,7 +1629,7 @@ export function xaAirOptLoopPropHdrs(rpo: unknown, fx: unknown, rm: unknown, fm:
     return cons(rm, changed);
   } else {
     const h = head(rpo);
-    if ((!(al_vec_ref(fx, 6n)).has(h))) {
+    if ((!((al_vec_ref(fx, 6n)).has(h)))) {
       return xaAirOptLoopPropHdrs(tail(rpo), fx, rm, fm, changed);
     } else {
       const blocks = al_vec_ref(fx, 0n);
@@ -3310,7 +3310,7 @@ export function xaAirOptLoopLeneqSrcs(vn: unknown, lp: unknown, fx: unknown): un
   const ins = (pairp(site) ? nth(1n, site) : null);
   const op = ((ins === null) ? "" : xaAirOptLicmOpstr(xaAirInstOp(ins)));
   const args = ((ins === null) ? null : xaAirInstArgs(ins));
-  if (((b === null) || (!(al_vec_ref(lp, 1n)).has(b)))) {
+  if (((b === null) || (!((al_vec_ref(lp, 1n)).has(b))))) {
     return sym("no");
   } else if ((ins === null)) {
     if ((b === al_vec_ref(lp, 0n))) {
@@ -3516,7 +3516,7 @@ export function xaAirOptLoopIdent(v: unknown, lp: unknown, fx: unknown, rs: unkn
     } else {
       return null;
     }
-  } else if ((!(al_vec_ref(lp, 1n)).has(b))) {
+  } else if ((!((al_vec_ref(lp, 1n)).has(b)))) {
     return null;
   } else {
     const blk = al_vec_ref(al_vec_ref(fx, 0n), b);

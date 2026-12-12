@@ -981,7 +981,7 @@ func xaDwlApplyLoads(_ mask: Any?, _ slots: Any?, _ loads: Any?, _ a64: Any?) ->
         let r = ld.0
         let d = ld.1
         let m1 = mask & xaDwlNot(xaDwlBit(r), a64)
-        let m2 = (xaDwlSlotHasP(slots, d) != nil ? m1 | xaDwlBit(r) : m1)
+        let m2 = ((xaDwlSlotHasP(slots, d)) != nil ? m1 | xaDwlBit(r) : m1)
         return xaDwlApplyLoads(m2, slots, loads.1, a64)
     }
 }
@@ -1062,7 +1062,7 @@ func xaDwlStepInst(_ st: Any?, _ s: Any?, _ off: Any?, _ rel: Any?, _ nxt: Any?,
     let x16o = st[1]
     let x17o = st[2]
     let setupP = kind == 5
-    let tdP = (!(setupP != nil) && xaDwlFrameTeardownP(pk, a64) != nil)
+    let tdP = (!(setupP != nil) && (xaDwlFrameTeardownP(pk, a64)) != nil)
     let fp1 = ({
         if setupP != nil {
             return true
@@ -1222,7 +1222,7 @@ func xaDwlHomeValidP(_ home: Any?, _ p: Any?) -> Any? {
 /// Choose the best home for parameter state `p`: keep `cur-home` if still valid, else prefer callee-saved GPR,
 /// else lowest GPR, else first frame slot, else nil.
 func xaDwlPickHome(_ curHome: Any?, _ p: Any?, _ a64: Any?) -> Any? {
-    if xaDwlHomeValidP(curHome, p) != nil {
+    if (xaDwlHomeValidP(curHome, p)) != nil {
         return curHome
     } else {
         let m = p.0
@@ -1355,7 +1355,7 @@ func xaDwlFnLocsJtInv(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ n: Any?, _ a64: A
             let decs = dec.1
             let tlist0 = xaDwcFnTargets(decs, fnlen, nil, a64)
             let tlist = xaDwcDedup(xaDwcIsort(append(tlist0, jtRels)), -1, nil)
-            if !(xaDwcFnCheckTargets(s, off, off + fnlen, off, tlist, a64) != nil) {
+            if !((xaDwcFnCheckTargets(s, off, off + fnlen, off, tlist, a64)) != nil) {
                 return nil
             } else {
                 let tgts = xaDwlTargetCounts(tlist, [:])
@@ -1397,7 +1397,7 @@ func xaDwlDwreg(_ r: Any?, _ a64: Any?) -> Any? {
 
 /// True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
 func xaDwlPtrTypeP(_ ty: Any?) -> Any? {
-    return (stringp(ty) && (xaDwPrefixP(ty, "struct:") != nil || xaDwPrefixP(ty, "data:") != nil))
+    return (stringp(ty) && ((xaDwPrefixP(ty, "struct:")) != nil || (xaDwPrefixP(ty, "data:")) != nil))
 }
 
 /// Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
@@ -1484,7 +1484,7 @@ func xaDwlCuParams(_ fs: Any?, _ funs: Any?, _ ftypes: Any?, _ img: Any?, _ vb: 
         return (m, xaDwJoin(reverse(loc)))
     } else {
         let f = fs.0
-        let rec = ((f[3] != nil && f[6] == 0 && !(xaDwlF64FnP(f[2], ftypes) != nil)) ? xaSbGetVal(f[2], funs) : nil)
+        let rec = ((f[3] != nil && f[6] == 0 && !((xaDwlF64FnP(f[2], ftypes)) != nil)) ? xaSbGetVal(f[2], funs) : nil)
         let names = (rec == nil ? nil : xaDwlParams(rec))
         if names == nil {
             return xaDwlCuParams(fs.1, funs, ftypes, img, vb, m, pos, loc, a64)
@@ -2008,9 +2008,9 @@ func xaDwlJtAddrs(_ lbls: Any?, _ tbl: Any?, _ lo: Any?, _ hi: Any?, _ acc: Any?
     } else {
         let l = lbls.0
         if (stringp(l) &&
-            (xaDwPrefixP(l, "xjta_") != nil ||
-                xaDwPrefixP(l, "xjtd_") != nil ||
-                xaDwPrefixP(l, "xjtb_") != nil)) {
+            ((xaDwPrefixP(l, "xjta_")) != nil ||
+                (xaDwPrefixP(l, "xjtd_")) != nil ||
+                (xaDwPrefixP(l, "xjtb_")) != nil)) {
             let a = xaDwLblAddr(tbl[l])
             return xaDwlJtAddrs(lbls.1, tbl, lo, hi, ((numberp(a) && a >= lo && a < hi) ? (a, acc) : acc))
         } else {
@@ -2186,7 +2186,7 @@ func xaDwlMemWrittenP(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ cur: Any?, _ soff
             return nil
         } else {
             let pk = (a64 != nil ? xaDwaDecode(s, off + prel, off + fnlen) : xaDwcDecode(s, off + prel, off + fnlen))
-            if (pk == 0 || xaDwlFrameTeardownP(pk, a64) != nil) {
+            if (pk == 0 || (xaDwlFrameTeardownP(pk, a64)) != nil) {
                 return nil
             } else {
                 let w = (a64 != nil ? xaDwaWord(s, off + prel) : 0)
@@ -2246,7 +2246,7 @@ func xaDwlTryOneVar(_ rec: Any?, _ fstarts: Any?, _ flo: Any?, _ fhi: Any?, _ im
             let off = flo - vb
             let fnlen = fhi - flo
             let prel = (mapp(pmap) ? pmap[soff] : nil)
-            let wOk = (xloc.0 == "mem" ? xaDwlMemWrittenP(img, off, fnlen, soff, soff, xloc.1, tcnt, nofall, pmap, a64, 4) : (numberp(prel) && xaDwlInstWritesLocP(img, off + prel, off + soff, xloc, a64) != nil))
+            let wOk = (xloc.0 == "mem" ? xaDwlMemWrittenP(img, off, fnlen, soff, soff, xloc.1, tcnt, nofall, pmap, a64, 4) : (numberp(prel) && (xaDwlInstWritesLocP(img, off + prel, off + soff, xloc, a64)) != nil))
             if !(wOk != nil) {
                 return nil
             } else {
@@ -2400,7 +2400,7 @@ func xaDwlParamLocRels(_ rs: Any?, _ pos: Any?, _ rel1: Any?, _ a64: Any?, _ ptr
 func xaDwlParamTypeKey(_ ty: Any?) -> Any? {
     if stringp(ty) {
         let s = stringDowncase(ty)
-        if (xaDwPrefixP(s, "struct:") != nil || xaDwPrefixP(s, "data:") != nil) {
+        if ((xaDwPrefixP(s, "struct:")) != nil || (xaDwPrefixP(s, "data:")) != nil) {
             return s
         } else {
             return "val"
@@ -2476,7 +2476,7 @@ func xaDwlCuAll(_ fs: Any?, _ funs: Any?, _ ftypes: Any?, _ img: Any?, _ vb: Any
         let flo = f[0]
         let fhi = f[1]
         let jts1 = xaDwsSkipBelow(jts, flo)
-        let rec = ((funs != nil && f[3] != nil && f[6] == 0 && !(xaDwlF64FnP(f[2], ftypes) != nil)) ? xaSbGetVal(f[2], funs) : nil)
+        let rec = ((funs != nil && f[3] != nil && f[6] == 0 && !((xaDwlF64FnP(f[2], ftypes)) != nil)) ? xaSbGetVal(f[2], funs) : nil)
         let pnames = (rec == nil ? nil : xaDwlParams(rec))
         let ptys = (pnames == nil ? nil : xaDwlFnPtypes(f[2], ftypes))
         let im = (pnames == nil ? (0, 0) : xaDwlFnInv(f[2], rec, pnames))

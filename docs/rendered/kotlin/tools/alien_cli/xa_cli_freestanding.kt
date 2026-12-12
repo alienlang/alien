@@ -220,7 +220,7 @@ private fun xacFsTrapModeErr(opts: XacOpts): Any? {
             return null
         }
         (tm == "extern" ||
-            (xacStartsWithP(tm, "sym:") != null && tm.size > 4L && !(xacHasBadPathCtrlP(tm) != null))) -> {
+            ((xacStartsWithP(tm, "sym:")) != null && tm.size > 4L && !(xacHasBadPathCtrlP(tm) != null))) -> {
             when {
                 opts["out-obj"] == null -> {
                     return "--trap-mode " + tm + " requires --out-obj"
@@ -397,10 +397,10 @@ private fun xacFsCheckOutPaths(specs: List<List<Any?>>): Any? {
                     shit != null -> {
                         return "Security error: refusing symlinked " + flag + " path: " + shit
                     }
-                    run {
+                    (run {
                         val st = xacTryStat(outP)
-                        (st != null && nth(3L, st) != null)
-                    } != null -> {
+                        (st != null && (nth(3L, st)) != null)
+                    }) != null -> {
                         return flag + " path is a directory: " + outP
                     }
                     else -> {
@@ -677,7 +677,7 @@ private fun xacFsPublishStaged(staged: List<List<Any?>>): Any? {
         staged == null -> {
             return null
         }
-        !(sysRename(staged.first[3], staged.first[2]) != null) -> {
+        !((sysRename(staged.first[3], staged.first[2])) != null) -> {
             return "could not publish output: " + staged.first[2]
         }
         else -> {
@@ -735,7 +735,7 @@ private fun xacFsExecStaged(opts: XacOpts, compiler: String, irvBin: Any?, stage
                 return xacErr(missErr)
             }
         } else {
-            val mirPath = (tmpMir != null || xacFsFindStaged(staged, "emit-mir") != null)
+            val mirPath = (tmpMir != null || (xacFsFindStaged(staged, "emit-mir")) != null)
             val ivRes = if (opts["verify-ir"] != null) xacFsRunIrVerify(opts, irvBin, mirPath, t0) else Pair(true, 0L)
             if (ivRes.first == null) {
                 xacFsRmDirs(allDirs)
@@ -774,8 +774,8 @@ fun xacDispatchFreestanding(opts: XacOpts, selfDir: String, t0: Long): Long {
                     e(xacErrOpts(opts, "verify-ir", e, 1L, t0)),
                     (irvBin(if (opts["verify-ir"] != null) xacResolveIrVerifyBin(opts, selfDir) else Pair(true, null)))(),
                     run {
-                        val tErr = (xacFsCheckToolAlias(specs, compiler, "compiler") != null ||
-                            if (stringp(irvBin)) xacFsCheckToolAlias(specs, irvBin, "ir verifier") else null != null)
+                        val tErr = ((xacFsCheckToolAlias(specs, compiler, "compiler")) != null ||
+                            (if (stringp(irvBin)) xacFsCheckToolAlias(specs, irvBin, "ir verifier") else null) != null)
                         if (tErr != null) {
                             xacErrOpts(opts, "compile", tErr, 1L, t0)
                         } else {
@@ -957,6 +957,17 @@ fun xacLeanAlienSPreErr(opts: XacOpts): Any? {
         (outP != null && (outP.size == 0L || xacHasBadPathCtrlP(outP) != null)) -> {
             return Pair("lean", "invalid --out path: " + outP)
         }
+        (outP != null && !(opts["check"] != null) && xacPathSymlinkHit(outP) != null) -> {
+            return Pair("lean", "Security error: refusing symlinked --out path: " + xacPathSymlinkHit(outP))
+        }
+        (outP != null &&
+            !(opts["check"] != null) &&
+            (run {
+                val st = xacTryStat(outP)
+                (st != null && (nth(3L, st)) != null)
+            }) != null) -> {
+            return Pair("lean", "--out path is a directory: " + outP)
+        }
         (fileP != null && outP != null && xacFsPathsAliasP(fileP, outP)) -> {
             return Pair("lean", "path alias: --file and --out refer to the same path (" + fileP + ")")
         }
@@ -976,7 +987,7 @@ private fun xacLeanAlienSArgv(opts: XacOpts, leanBin: String): XacStrlist {
     val r2 = xacFsPushRep(r1, "--source", reverse(opts.getOrDefault("sources-rev", null)))
     val tgt = opts["target"]
     val oracle = (opts["isa-oracle"] != null ||
-        run {
+        (run {
             when {
                 tgt == "x86-64-none" -> {
                     "x86-64"
@@ -988,7 +999,7 @@ private fun xacLeanAlienSArgv(opts: XacOpts, leanBin: String): XacStrlist {
                     null
                 }
             }
-        } != null)
+        }) != null)
     val opts2 = if (oracle == null) opts else (opts + ("isa-oracle" to oracle))
     val __th_1 = null
     val __th_2 = opts.getOrDefault("quoted-defs-rev", __th_1)
@@ -1043,7 +1054,7 @@ fun xacDoLeanAlienS(opts: XacOpts, selfDir: String, t0: Long): Long {
                     val out = nth(1L, ex)
                     val err = nth(2L, ex)
                     val nrc = xacNormRc(rc)
-                    val label = (xacOrigLabel(opts, "file") != null || "" != null)
+                    val label = ((xacOrigLabel(opts, "file")) != null || "" != null)
                     if (opts["json"] != null) {
                         if (rc == 0L) {
                             println(bytesConcat(

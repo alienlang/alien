@@ -219,7 +219,7 @@ private func xarStMVal(_ td: Any?, _ fname: Any?, _ content: Any?, _ kind: Any?)
 /// outcome.
 // !caps: !io
 func xarStReport(_ name: Any?, _ ok: Any?, _ detail: Any?) -> Any? {
-    print((ok != nil ? "[PASS] " : "[FAIL] ") + name + (Int64(detail.count) == 0 ? "" : " -- " + detail))
+    print(((ok != nil ? "[PASS] " : "[FAIL] ")) + name + ((Int64(detail.count) == 0 ? "" : " -- " + detail)))
     return ok
 }
 
@@ -230,7 +230,7 @@ func xarStReport(_ name: Any?, _ ok: Any?, _ detail: Any?) -> Any? {
 // !caps: !fs-ro
 func xarExecFileP(_ p: Any?) -> Any? {
     let st = sysStat(p)
-    return (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0))
+    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
 }
 
 /// Check that a system directory/binary (e.g. /usr/local/bin/python3) is not world-writable and
@@ -288,7 +288,7 @@ func xarWhichPyLoop(_ cands: Any?, _ firstAny: Any?, _ checkTrust: Any?) -> Any?
         if (Int64(p.count) > 0 &&
             xarExecFileP(p) != nil &&
             (!(checkTrust != nil) ||
-                !(stringEqAt(p, 0, "/usr/local/") != nil) ||
+                !((stringEqAt(p, 0, "/usr/local/")) != nil) ||
                 xarTrustedSysPathP(p) != nil)) {
             if xarPy310OkP(p) != nil {
                 return (true, p)
@@ -378,7 +378,7 @@ func xarWhichCached(_ name: Any?, _ refPath: Any?) -> Any? {
     let cf = (td == "" ? "" : td + "/tool_" + name + ".path")
     if (Int64(cf.count) > 0 && sysStat(cf) != nil && xarCacheDirSafeP(td) != nil) {
         let p = readFile(cf)
-        if xarTrustedCachedToolP(name, p) != nil {
+        if (xarTrustedCachedToolP(name, p)) != nil {
             return p
         } else {
             return xarWhich(name)
@@ -415,7 +415,7 @@ func xarSkipTdOf(_ path: Any?) -> Any? {
             return path
         } else {
             let nxt = sl + 1
-            if stringEqAt(path, nxt, "c_") != nil {
+            if (stringEqAt(path, nxt, "c_")) != nil {
                 let sl2 = stringFind(path, "/", nxt)
                 if sl2 < 0 {
                     return path
@@ -539,17 +539,17 @@ func xarPreflightTd(_ td: Any?) -> Any? {
     xarWriteToolCache(td, "g++", gp)
     xarWriteToolCache(td, "swiftc", sw)
     xarWriteToolCache(td, "kotlinc", kt)
-    print("  python3: " + (py == "" ? "MISSING" : py))
-    print("  node: " + (nd == "" ? "MISSING" : nd))
-    print("  tsc: " + (tsc == "" ? "MISSING" : tsc))
-    print("  gofmt: " + (gf == "" ? "MISSING" : gf))
-    print("  erlc: " + (el == "" ? "MISSING" : el))
-    print("  erl: " + (erl == "" ? "MISSING" : erl))
-    print("  rustc: " + (rs == "" ? "MISSING" : rs))
-    print("  g++: " + (gp == "" ? "MISSING" : gp))
-    print("  go: " + (go == "" ? "MISSING" : go))
-    print("  swiftc: " + (sw == "" ? "MISSING" : sw))
-    print("  kotlinc: " + (kt == "" ? "MISSING" : kt))
+    print("  python3: " + ((py == "" ? "MISSING" : py)))
+    print("  node: " + ((nd == "" ? "MISSING" : nd)))
+    print("  tsc: " + ((tsc == "" ? "MISSING" : tsc)))
+    print("  gofmt: " + ((gf == "" ? "MISSING" : gf)))
+    print("  erlc: " + ((el == "" ? "MISSING" : el)))
+    print("  erl: " + ((erl == "" ? "MISSING" : erl)))
+    print("  rustc: " + ((rs == "" ? "MISSING" : rs)))
+    print("  g++: " + ((gp == "" ? "MISSING" : gp)))
+    print("  go: " + ((go == "" ? "MISSING" : go)))
+    print("  swiftc: " + ((sw == "" ? "MISSING" : sw)))
+    print("  kotlinc: " + ((kt == "" ? "MISSING" : kt)))
     return print("--- end preflight ---")
 }
 
@@ -567,15 +567,15 @@ func xarPreflight() -> Any? {
     let gp = xarWhich("g++")
     let sw = xarWhich("swiftc")
     let kt = xarWhich("kotlinc")
-    print("  python3: " + (py == "" ? "MISSING" : py))
-    print("  node: " + (nd == "" ? "MISSING" : nd))
-    print("  tsc: " + (tsc == "" ? "MISSING" : tsc))
-    print("  gofmt: " + (gf == "" ? "MISSING" : gf))
-    print("  erlc: " + (el == "" ? "MISSING" : el))
-    print("  erl: " + (erl == "" ? "MISSING" : erl))
-    print("  g++: " + (gp == "" ? "MISSING" : gp))
-    print("  swiftc: " + (sw == "" ? "MISSING" : sw))
-    print("  kotlinc: " + (kt == "" ? "MISSING" : kt))
+    print("  python3: " + ((py == "" ? "MISSING" : py)))
+    print("  node: " + ((nd == "" ? "MISSING" : nd)))
+    print("  tsc: " + ((tsc == "" ? "MISSING" : tsc)))
+    print("  gofmt: " + ((gf == "" ? "MISSING" : gf)))
+    print("  erlc: " + ((el == "" ? "MISSING" : el)))
+    print("  erl: " + ((erl == "" ? "MISSING" : erl)))
+    print("  g++: " + ((gp == "" ? "MISSING" : gp)))
+    print("  swiftc: " + ((sw == "" ? "MISSING" : sw)))
+    print("  kotlinc: " + ((kt == "" ? "MISSING" : kt)))
     return print("--- end preflight ---")
 }
 
@@ -781,12 +781,12 @@ func xarStSynthetic(_ td: Any?) -> Any? {
                 jsOk,
                 jsErr,
                 ({
-                    let hasPure = (xarHasAll(pyOut, "pure view (python)", "0 effectful") != nil &&
-                        xarHasAll(jsOut, "pure view (js)", "0 effectful") != nil)
-                    let hasIdioms = (xarHasAll(pyOut, "@dataclass(frozen=True)", "match ") != nil &&
-                        xarStrContainsP(jsOut, "function ") != nil &&
-                        xarStrContainsP(tsOut, "export interface ") != nil &&
-                        xarStrContainsP(rsOut, "pub struct ") != nil)
+                    let hasPure = ((xarHasAll(pyOut, "pure view (python)", "0 effectful")) != nil &&
+                        (xarHasAll(jsOut, "pure view (js)", "0 effectful")) != nil)
+                    let hasIdioms = ((xarHasAll(pyOut, "@dataclass(frozen=True)", "match ")) != nil &&
+                        (xarStrContainsP(jsOut, "function ")) != nil &&
+                        (xarStrContainsP(tsOut, "export interface ")) != nil &&
+                        (xarStrContainsP(rsOut, "pub struct ")) != nil)
                     let ok = (pyOk != nil && jsOk != nil && hasPure != nil && hasIdioms != nil)
                     return xarStReport(
                         "synthetic-all-features",
@@ -826,30 +826,30 @@ func xarStEffectsPureByDefault(_ td: Any?) -> Any? {
                         jsErr,
                         ({
                             let reCmp = xarParseLisp(cmpOut)
-                            let noLegacy = (!(xarStrContainsP(pyOut, "!IMPURE") != nil) &&
-                                !(xarStrContainsP(jsOut, "!IMPURE") != nil) &&
-                                !(xarStrContainsP(pyOut, "!pure") != nil) &&
-                                !(xarStrContainsP(jsOut, "@pure") != nil))
+                            let noLegacy = (!((xarStrContainsP(pyOut, "!IMPURE")) != nil) &&
+                                !((xarStrContainsP(jsOut, "!IMPURE")) != nil) &&
+                                !((xarStrContainsP(pyOut, "!pure")) != nil) &&
+                                !((xarStrContainsP(jsOut, "@pure")) != nil))
                             let hasBanner = (ef1 == 4 &&
                                 ef5 == 4 &&
-                                xarHasAll(
+                                (xarHasAll(
                                     pyOut,
                                     "[Alien pure view (python) | 5 fns, 0 structs | 4 effectful]",
                                     "effects: sys-exec=1"
-                                ) != nil &&
-                                xarStrContainsP(jsOut, "[Alien pure view (js) | 5 fns, 0 structs | 4 effectful]") != nil)
-                            let hasCaps = (xarHasAll(
+                                )) != nil &&
+                                (xarStrContainsP(jsOut, "[Alien pure view (js) | 5 fns, 0 structs | 4 effectful]")) != nil)
+                            let hasCaps = ((xarHasAll(
                                     pyOut,
                                     "# !caps: !io\n",
                                     "# !caps: (!io !fs-ro)\n",
                                     "# !caps: !dyn\n",
                                     "# !caps: !exec\n"
-                                ) != nil &&
-                                xarHasAll(jsOut, "@caps !io", "@caps (!io !fs-ro)", "@caps !dyn") != nil &&
-                                xarStrContainsP(tsOut, "@caps !dyn") != nil &&
-                                xarHasAll(rsOut, "// !caps: !dyn\n", "// !caps: (!io !fs-ro)\n") != nil &&
+                                )) != nil &&
+                                (xarHasAll(jsOut, "@caps !io", "@caps (!io !fs-ro)", "@caps !dyn")) != nil &&
+                                (xarStrContainsP(tsOut, "@caps !dyn")) != nil &&
+                                (xarHasAll(rsOut, "// !caps: !dyn\n", "// !caps: (!io !fs-ro)\n")) != nil &&
                                 reCmp.0 != nil &&
-                                xarHasAll(cmpOut, "-> i64 !io", "-> i64 (!io !fs-ro)", "-> i64 !dyn") != nil)
+                                (xarHasAll(cmpOut, "-> i64 !io", "-> i64 (!io !fs-ro)", "-> i64 !dyn")) != nil)
                             let ok = (pyOk != nil && jsOk != nil && noLegacy != nil && hasBanner != nil && hasCaps != nil)
                             return xarStReport(
                                 "effects-pure-by-default",
@@ -1227,7 +1227,7 @@ func xarStAdtAndDecreases(_ td: Any?) -> Any? {
                         )
                         let cmpFast = xarParseLisp(cmpOut)
                         let cmpChk = (cmpFast.0 != nil &&
-                            xarHasAll(cmpOut, "(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))", "(decreases n)") != nil)
+                            (xarHasAll(cmpOut, "(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))", "(decreases n)")) != nil)
                         let ok = (pyOk != nil &&
                             jsOk != nil &&
                             pyChk != nil &&
@@ -1284,7 +1284,7 @@ func xarStSecurityFixes(_ td: Any?) -> Any? {
                 ({
                     let sanNl = xarSanitizeComment("a\nb*/c", true) == "a b* /c"
                     let pyChk = (sanNl != nil &&
-                        xarHasAll(
+                        (xarHasAll(
                             pyOut,
                             "return None_()",
                             "case None_():",
@@ -1294,7 +1294,7 @@ func xarStSecurityFixes(_ td: Any?) -> Any? {
                             "case EmptyVal():",
                             "_xa_m0",
                             "# decreases: \"a\\nb\""
-                        ) != nil)
+                        )) != nil)
                     let jsChk = xarStMChk(
                         jsOut,
                         _has(
@@ -1438,7 +1438,7 @@ func xarStSprint234(_ td: Any?) -> Any? {
                         )
                         let cmpChk = (reSrc.0 != nil &&
                             reAst.0 != nil &&
-                            xarHasAll(
+                            (xarHasAll(
                                 cmpSrc,
                                 "(Option a)",
                                 "!f32-vec",
@@ -1451,8 +1451,8 @@ func xarStSprint234(_ td: Any?) -> Any? {
                                 "(par-let",
                                 "(recv-match",
                                 "(module Geo"
-                            ) != nil &&
-                            xarHasAll(
+                            )) != nil &&
+                            (xarHasAll(
                                 cmpAst,
                                 "!f32-vec",
                                 "(!io !fs-ro)",
@@ -1464,7 +1464,7 @@ func xarStSprint234(_ td: Any?) -> Any? {
                                 "(pfold",
                                 "(recv-match",
                                 "(module geo"
-                            ) != nil)
+                            )) != nil)
                         let ok = (pyOk != nil &&
                             jsOk != nil &&
                             pyChk != nil &&
@@ -1567,18 +1567,18 @@ func xarStFidelity(_ td: Any?) -> Any? {
                     let tTs = xarStrContainsP(ts, "al_truthy(x)")
                     let eJs = xarHasAll(js, "al_equal(a, b)", "al_eq(a, b)", "function al_equal(a, b)")
                     let ePy = xarHasAll(py, "al_eq(a, b)", "def al_eq(a, b)")
-                    let iAll = (xarStrContainsP(py, "al_at(v, -1)") != nil &&
-                        xarStrContainsP(js, "al_at(v, -1n)") != nil &&
-                        xarStrContainsP(rs, "al_vec_ref(v, -2)") != nil &&
-                        xarStrContainsP(js, "al_vec_ref(v, 1n)") != nil &&
-                        xarStrContainsP(py, "v[1]") != nil)
-                    let wAll = (xarHasAll(py, "al_wrap((a + 1))", "def al_wrap(x)") != nil &&
-                        xarStrContainsP(js, "al_wrap((a * a))") != nil &&
-                        xarStrContainsP(rs, "al_wrap((a << 3))") != nil &&
-                        xarStrContainsP(ts, "al_wrap((-a))") != nil)
-                    let bAll = (xarStrContainsP(js, "100000000000000000000n") != nil &&
-                        xarStrContainsP(py, "return 100000000000000000000") != nil &&
-                        xarStrContainsP(rs, "100000000000000000000i128") != nil)
+                    let iAll = ((xarStrContainsP(py, "al_at(v, -1)")) != nil &&
+                        (xarStrContainsP(js, "al_at(v, -1n)")) != nil &&
+                        (xarStrContainsP(rs, "al_vec_ref(v, -2)")) != nil &&
+                        (xarStrContainsP(js, "al_vec_ref(v, 1n)")) != nil &&
+                        (xarStrContainsP(py, "v[1]")) != nil)
+                    let wAll = ((xarHasAll(py, "al_wrap((a + 1))", "def al_wrap(x)")) != nil &&
+                        (xarStrContainsP(js, "al_wrap((a * a))")) != nil &&
+                        (xarStrContainsP(rs, "al_wrap((a << 3))")) != nil &&
+                        (xarStrContainsP(ts, "al_wrap((-a))")) != nil)
+                    let bAll = ((xarStrContainsP(js, "100000000000000000000n")) != nil &&
+                        (xarStrContainsP(py, "return 100000000000000000000")) != nil &&
+                        (xarStrContainsP(rs, "100000000000000000000i128")) != nil)
                     let ok = (pyOk != nil &&
                         jsOk != nil &&
                         mPy != nil &&
@@ -1654,8 +1654,8 @@ func xarStCompactFidelity() -> Any? {
                     xarStCfKept(out2) != nil &&
                     xarStCfSafe(out) != nil &&
                     xarStCfSafe(out2) != nil &&
-                    xarStrContainsP(out, "(substring \"ab\" 0 1)") != nil &&
-                    xarStrContainsP(out2, "(substring \"ab\" 0 1)") != nil)
+                    (xarStrContainsP(out, "(substring \"ab\" 0 1)")) != nil &&
+                    (xarStrContainsP(out2, "(substring \"ab\" 0 1)")) != nil)
                 return xarStReport(
                     "compact-fidelity",
                     ok,
@@ -1729,21 +1729,21 @@ func xarStModScopeAndRefinements(_ td: Any?) -> Any? {
                             ),
                             _no("// import alpha", "// import beta")
                         )
-                        let tsRsCmpChk = (xarHasAll(tsOut, "Box<Option<bigint>>", "@ensures (pointX(result) > 0n)", "import al = alpha;") != nil &&
-                            xarHasAll(
+                        let tsRsCmpChk = ((xarHasAll(tsOut, "Box<Option<bigint>>", "@ensures (pointX(result) > 0n)", "import al = alpha;")) != nil &&
+                            (xarHasAll(
                                 rsOut,
                                 "Box<Option<i64>>",
                                 "pub mod foo_bar",
                                 "pub mod foo_bar_2",
                                 "use crate::alpha as al;",
                                 "debug_assert!((point_x(result) > 0));"
-                            ) != nil &&
-                            xarHasAll(
+                            )) != nil &&
+                            (xarHasAll(
                                 cmpAst,
                                 "-> (box (option i64))",
                                 "-> (point (> (point-x result) 0))",
                                 "-> (list (not (null result)))"
-                            ) != nil)
+                            )) != nil)
                         let ok = (pyOk != nil && jsOk != nil && pyChk != nil && jsChk != nil && tsRsCmpChk != nil)
                         return xarStReport(
                             "mod-scope-and-refinements",
@@ -1814,26 +1814,26 @@ func xarStFloatCheck(_ td: Any?, _ py: Any?, _ js: Any?, _ ts: Any?, _ rs: Any?)
         "float-literals node execution",
         jsp
     )
-    let txtOk = (xarHasAll(
+    let txtOk = ((xarHasAll(
             py,
             "(3.14159 * (r * r))",
             "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0, [2.5, sym(\"a\")], [1.5, 2]]",
             "al_equal(__xar_m, 1.5)",
             "sym(\"a.b\"), sym(\"1e\"), sym(\"e5\"), sym(\"1.\"), sym(\".5\"), sym(\"1.2.3\"), sym(\"1/2\"), sym(\"0x1f\")"
-        ) != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(
             js,
             "(3.14159 * (r * r))",
             "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,",
             "(__xar_m === 1.5)"
-        ) != nil &&
-        xarHasAll(ts, "(3.14159 * (r * r))", "-0.0") != nil &&
-        xarHasAll(
+        )) != nil &&
+        (xarHasAll(ts, "(3.14159 * (r * r))", "-0.0")) != nil &&
+        (xarHasAll(
             rs,
             "(3.14159 * (r * r))",
             "vec![1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,",
             "1.5 =>"
-        ) != nil)
+        )) != nil)
     let runOk = (pyRun != nil && jsRun != nil)
     let ok = (pyOk != nil && jsOk != nil && txtOk != nil && runOk != nil)
     xarSafeUnlink(pyp)
@@ -1856,18 +1856,18 @@ private func xarStFpxCheck(_ td: Any?) -> Any? {
             forms,
             py("py")(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")),
             ({
-                let txtOk = (xarHasAll(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)") != nil &&
-                    xarHasAll(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n") != nil &&
-                    xarHasAll(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()") != nil &&
-                    xarHasAll(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)") != nil &&
-                    xarHasAll(
+                let txtOk = ((xarHasAll(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)")) != nil &&
+                    (xarHasAll(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n")) != nil &&
+                    (xarHasAll(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()")) != nil &&
+                    (xarHasAll(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)")) != nil &&
+                    (xarHasAll(
                         go,
                         "import alMath \"math\"",
                         "alMath.FMA",
                         "alMath.Nextafter",
                         "alMath.Float32bits",
                         "alF16Narrow(alNegZero())"
-                    ) != nil)
+                    )) != nil)
                 let nodeb = xarWhichCached("node", td)
                 let pyb = xarWhichCached("python3", td)
                 let (jsOk, jsDet) = xarExecExpect(
@@ -1945,8 +1945,8 @@ func xarStJsInts(_ td: Any?) -> Any? {
                     td + "/x"
                 )
                 let ok = (jsRun != nil &&
-                    xarHasAll(js, "9007199254740993n", "integer model: every Alien integer is a BigInt") != nil &&
-                    xarStrContainsP(ts, "bigint") != nil)
+                    (xarHasAll(js, "9007199254740993n", "integer model: every Alien integer is a BigInt")) != nil &&
+                    (xarStrContainsP(ts, "bigint")) != nil)
                 return xarStReport(
                     "js-integers",
                     ok,
@@ -1992,9 +1992,9 @@ func xarStBytesCase(_ td: Any?) -> Any? {
                 )
                 let ok = (pyRun != nil &&
                     jsRun != nil &&
-                    !(xarStrContainsP(py, "case None") != nil) &&
-                    !(xarStrContainsP(js, "case null") != nil) &&
-                    xarStMChk(rs, _has("approximate: byte-string sub"), _no("None =>")) != nil)
+                    !((xarStrContainsP(py, "case None")) != nil) &&
+                    !((xarStrContainsP(js, "case null")) != nil) &&
+                    (xarStMChk(rs, _has("approximate: byte-string sub"), _no("None =>"))) != nil)
                 return xarStReport(
                     "bytes-and-nil-case",
                     ok,
@@ -2126,10 +2126,10 @@ func xarStThreadLast(_ td: Any?) -> Any? {
                 let cmpChk = xarStrContainsP(cmpOut, "(->> 5 inc (- 20) inc)")
                 let badChk = (!(xarThreadStepOkP(42) != nil) &&
                     !(xarThreadStepOkP(true) != nil) &&
-                    !(xarThreadStepOkP([true, 1]) != nil) &&
-                    !(xarThreadStepOkP([nil, 2]) != nil) &&
-                    !(xarThreadStepOkP([42, 2]) != nil) &&
-                    !(xarThreadStepOkP(["let", [["x", 1]], "x"]) != nil))
+                    !((xarThreadStepOkP([true, 1])) != nil) &&
+                    !((xarThreadStepOkP([nil, 2])) != nil) &&
+                    !((xarThreadStepOkP([42, 2])) != nil) &&
+                    !((xarThreadStepOkP(["let", [["x", 1]], "x"])) != nil))
                 let ok = (pyOk != nil && jsChk != nil && rsChk != nil && cmpChk != nil && badChk != nil)
                 return xarStReport(
                     "thread-last-render",
@@ -2178,7 +2178,7 @@ func xarRcCheck(_ txt: Any?) -> Any? {
     if b[0] == "ok" {
         if m.0 == nil {
             return "tool rejects input the compiler accepts"
-        } else if xarRcSame(xarVl(b[1]), m.1) != nil {
+        } else if (xarRcSame(xarVl(b[1]), m.1)) != nil {
             return nil
         } else {
             return "AST differs from the compiler's reader"
@@ -2259,15 +2259,15 @@ func xarStReaderParity(_ td: Any?) -> Any? {
     if cp == nil {
         xarSkip("tests/reader_corpus.aln", "reader-corpus", td + "/x")
     } else {
-        print((e2 == nil ? "[PASS] " : "[FAIL] ") + "reader-corpus " + cp + (e2 == nil ? "" : ": " + e2))
+        print(((e2 == nil ? "[PASS] " : "[FAIL] ")) + "reader-corpus " + cp + ((e2 == nil ? "" : ": " + e2)))
     }
     let ok1 = e1 == nil
     let ok2 = e2 == nil
-    print((ok1 != nil ? "[PASS] " : "[FAIL] ") + "reader-snippets" + (ok1 != nil ? "" : ": " + e1))
+    print(((ok1 != nil ? "[PASS] " : "[FAIL] ")) + "reader-snippets" + ((ok1 != nil ? "" : ": " + e1)))
     let cpy = xarStMR(cres.1, "py", nil)
     let names = xarRcPyDefNames("\n" + cpy, 0, Int64(cpy.count), nil)
     let ok3 = (Int64(names.count) == 5 && xarRcDistinctP(names, [:]))
-    print((ok3 != nil ? "[PASS] " : "[FAIL] ") + "mangled-names-distinct (|a b| a_b |a-b| |a;b|): " + formatSexp(names))
+    print(((ok3 != nil ? "[PASS] " : "[FAIL] ")) + "mangled-names-distinct (|a b| a_b |a-b| |a;b|): " + formatSexp(names))
     if src == nil {
         return (ok1 != nil && ok3 != nil)
     } else {
@@ -2277,7 +2277,7 @@ func xarStReaderParity(_ td: Any?) -> Any? {
             ({
                 let cmp = xarCompactSrcRewrite(src, forms)
                 let cmpAst = xarParseLisp(cmp)
-                let ok4 = (cmpAst.0 != nil && xarRcSame(cmpAst.1, forms) != nil)
+                let ok4 = (cmpAst.0 != nil && (xarRcSame(cmpAst.1, forms)) != nil)
                 let pyp = xarPathJoin(td, "rc.py")
                 let jsp = xarPathJoin(td, "rc.js")
                 writeFile(pyp, py)
@@ -2290,10 +2290,10 @@ func xarStReaderParity(_ td: Any?) -> Any? {
                     ok4 != nil &&
                     pyOk != nil &&
                     jsOk != nil &&
-                    xarHasAll(py, "sym(\";\")", "sym(\"a b\")", "(x + 1000)") != nil &&
-                    xarStrContainsP(js, "(x + 1000n)") != nil &&
-                    xarStrContainsP(rs, "(x + 1000)") != nil &&
-                    xarStrContainsP(ts, "(x + 1000n)") != nil)
+                    (xarHasAll(py, "sym(\";\")", "sym(\"a b\")", "(x + 1000)")) != nil &&
+                    (xarStrContainsP(js, "(x + 1000n)")) != nil &&
+                    (xarStrContainsP(rs, "(x + 1000)")) != nil &&
+                    (xarStrContainsP(ts, "(x + 1000n)")) != nil)
                 xarSafeUnlink(pyp)
                 xarSafeUnlink(jsp)
                 return xarStReport(
@@ -2341,46 +2341,46 @@ func xarStFix3(_ td: Any?) -> Any? {
     let r3 = xarStRenderPy("(def main () (+ 1e999 (+ -1e999 '(1e999)))) (def two () (list 1e999 -1e999 '(1e999 2.5))) (def minf (x) (match x (1e999 1) (-1e999 -1) (_ 0)))\n")
     let r4 = xarStRenderPy("(def main () (len \"a" + bytesByte(255) + "b" + bytesByte(128) + "\"))\n(def u () \"caf" + bytesByte(195) + bytesByte(169) + "\")\n")
     let ok1 = (r1.0 != nil &&
-        !(xarStrContainsP(cadr(r1), "a.b") != nil) &&
-        !(xarStrContainsP(cadr(r1), "c.d") != nil) &&
-        !(xarStrContainsP(nth(2, r1), "a.b") != nil) &&
-        !(xarStrContainsP(nth(3, r1), "a::b") != nil) &&
-        xarStRunPy(td, "slash-binders python execution", cadr(r1), "print(main())", "[6, 3, 100]") != nil)
+        !((xarStrContainsP(cadr(r1), "a.b")) != nil) &&
+        !((xarStrContainsP(cadr(r1), "c.d")) != nil) &&
+        !((xarStrContainsP(nth(2, r1), "a.b")) != nil) &&
+        !((xarStrContainsP(nth(3, r1), "a::b")) != nil) &&
+        (xarStRunPy(td, "slash-binders python execution", cadr(r1), "print(main())", "[6, 3, 100]")) != nil)
     let ok2 = (r2.0 != nil &&
-        xarStrContainsP(cadr(r2), "sym_2(1)") != nil &&
-        !(xarStrContainsP(cadr(r2), "string_to_symbol") != nil) &&
-        xarStrContainsP(cadr(r2), "return sym(\"a\")") != nil &&
-        xarStrContainsP(nth(2, r2), "len_2(2n)") != nil &&
-        xarStrContainsP(nth(3, r2), "len_2(2)") != nil &&
-        !(xarStrContainsP(cadr(r2), "al_len") != nil) &&
-        xarStRunPy(
+        (xarStrContainsP(cadr(r2), "sym_2(1)")) != nil &&
+        !((xarStrContainsP(cadr(r2), "string_to_symbol")) != nil) &&
+        (xarStrContainsP(cadr(r2), "return sym(\"a\")")) != nil &&
+        (xarStrContainsP(nth(2, r2), "len_2(2n)")) != nil &&
+        (xarStrContainsP(nth(3, r2), "len_2(2)")) != nil &&
+        !((xarStrContainsP(cadr(r2), "al_len")) != nil) &&
+        (xarStRunPy(
             td,
             "shadowed-builtins python execution",
             cadr(r2),
             "sym = lambda s: s\nprint(main())",
             "73"
-        ) != nil)
+        )) != nil)
     let ok3 = (r3.0 != nil &&
-        xarStrContainsP(cadr(r3), "float('inf')") != nil &&
-        xarStrContainsP(nth(2, r3), "Infinity") != nil &&
-        xarStrContainsP(nth(3, r3), "f64::INFINITY") != nil &&
-        xarStrContainsP(nth(3, r3), "f64::NEG_INFINITY") != nil &&
-        !(xarStrContainsP(cadr(r3), "case inf:") != nil) &&
-        !(xarStrContainsP(nth(3, r3), "inf =>") != nil) &&
-        xarStRunPy(
+        (xarStrContainsP(cadr(r3), "float('inf')")) != nil &&
+        (xarStrContainsP(nth(2, r3), "Infinity")) != nil &&
+        (xarStrContainsP(nth(3, r3), "f64::INFINITY")) != nil &&
+        (xarStrContainsP(nth(3, r3), "f64::NEG_INFINITY")) != nil &&
+        !((xarStrContainsP(cadr(r3), "case inf:")) != nil) &&
+        !((xarStrContainsP(nth(3, r3), "inf =>")) != nil) &&
+        (xarStRunPy(
             td,
             "inf-literals python execution",
             cadr(r3),
             "print(two(), [minf(float('inf')), minf(-float('inf')), minf(42)])",
             "[inf, -inf, [inf, 2.5]] [1, -1, 0]"
-        ) != nil)
+        )) != nil)
     let ok4 = (r4.0 != nil &&
-        xarStrContainsP(cadr(r4), "\\udcff") != nil &&
-        xarStrContainsP(cadr(r4), "\\udc80") != nil &&
-        xarStrContainsP(cadr(r4), "caf" + bytesByte(195) + bytesByte(169)) != nil &&
-        xarStrContainsP(nth(2, r4), "\\udcff") != nil &&
-        xarStrContainsP(nth(3, r4), "\\u{FFFD}") != nil &&
-        xarStRunPy(td, "non-utf8-bytes python execution", cadr(r4), "print(main())", "4") != nil)
+        (xarStrContainsP(cadr(r4), "\\udcff")) != nil &&
+        (xarStrContainsP(cadr(r4), "\\udc80")) != nil &&
+        (xarStrContainsP(cadr(r4), "caf" + bytesByte(195) + bytesByte(169))) != nil &&
+        (xarStrContainsP(nth(2, r4), "\\udcff")) != nil &&
+        (xarStrContainsP(nth(3, r4), "\\u{FFFD}")) != nil &&
+        (xarStRunPy(td, "non-utf8-bytes python execution", cadr(r4), "print(main())", "4")) != nil)
     let ok = (ok1 != nil && ok2 != nil && ok3 != nil && ok4 != nil)
     return xarStReport(
         "fix3-slash-shadow-inf-bytes",
@@ -2426,8 +2426,8 @@ func xarStSymCase(_ td: Any?) -> Any? {
                 )
                 let ok = (pyRun != nil &&
                     jsRun != nil &&
-                    xarHasAll(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):") != nil &&
-                    xarStMChk(rs, _has("== sym(\"a\")"), _no("const sym")) != nil)
+                    (xarHasAll(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):")) != nil &&
+                    (xarStMChk(rs, _has("== sym(\"a\")"), _no("const sym"))) != nil)
                 return xarStReport(
                     "symbol-case-keys",
                     ok,
@@ -2478,7 +2478,7 @@ func xarStDocblocks(_ td: Any?) -> Any? {
                     jsaOk,
                     jsaErr,
                     ({
-                        let pyChk = (xarHasAll(
+                        let pyChk = ((xarHasAll(
                                 pyOut,
                                 "# Core math module.\n# module doc.math",
                                 "# Tagged value ADT.\n",
@@ -2486,9 +2486,9 @@ func xarStDocblocks(_ td: Any?) -> Any? {
                                 "# Private helper after elided inline import.\n# local\ndef helper_double",
                                 "# Pipe-escaped function docblock.\n",
                                 "# Macro docblock.\n"
-                            ) != nil &&
-                            xarHasAll(pyAnn, "# Alien: ", "# Private helper after elided inline import.") != nil &&
-                            xarStMHasNone(
+                            )) != nil &&
+                            (xarHasAll(pyAnn, "# Alien: ", "# Private helper after elided inline import.")) != nil &&
+                            (xarStMHasNone(
                                 pyOut,
                                 "FILE-HEADER-MUST-NOT-ATTACH",
                                 "SECTION-BANNER-MUST-NOT-ATTACH",
@@ -2496,24 +2496,24 @@ func xarStDocblocks(_ td: Any?) -> Any? {
                                 "========",
                                 "--------",
                                 "\r"
-                            ) != nil)
-                        let jsChk = (xarHasAll(
+                            )) != nil)
+                        let jsChk = ((xarHasAll(
                                 jsOut,
                                 "/** Core math module. */\n// module doc.math",
                                 "/** Tagged value ADT. */\n",
                                 "/**\n * Adds x and y; handles tricky chars: * / alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n *\n *   - preserves extra leading space\n */\n",
                                 "/** Private helper after elided inline import. */\n// local\n",
                                 "/** Macro docblock. */\n"
-                            ) != nil &&
-                            xarHasAll(jsAnn, "// Alien: ", "/** Private helper after elided inline import. */") != nil &&
-                            xarStMHasNone(
+                            )) != nil &&
+                            (xarHasAll(jsAnn, "// Alien: ", "/** Private helper after elided inline import. */")) != nil &&
+                            (xarStMHasNone(
                                 jsOut,
                                 "*/ alert(1)",
                                 "FILE-HEADER-MUST-NOT-ATTACH",
                                 "SECTION-BANNER-MUST-NOT-ATTACH",
                                 "TRAILING-MUST-NOT-ATTACH",
                                 "========"
-                            ) != nil)
+                            )) != nil)
                         let tsChk = xarStMChk(
                             tsOut,
                             _has(
@@ -2529,22 +2529,22 @@ func xarStDocblocks(_ td: Any?) -> Any? {
                                 "TRAILING-MUST-NOT-ATTACH"
                             )
                         )
-                        let rsChk = (xarHasAll(
+                        let rsChk = ((xarHasAll(
                                 rsOut,
                                 "/// Core math module.\npub mod doc {",
                                 "        /// Tagged value ADT.\n",
                                 "        /// Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n        ///\n        ///   - preserves extra leading space\n        pub fn add_safe",
                                 "/// Private helper after elided inline import.\n// local\nfn helper_double",
                                 "/// Macro docblock.\n"
-                            ) != nil &&
-                            xarHasAll(rsAnn, "// Alien: ", "/// Private helper after elided inline import.") != nil &&
-                            xarStMHasNone(
+                            )) != nil &&
+                            (xarHasAll(rsAnn, "// Alien: ", "/// Private helper after elided inline import.")) != nil &&
+                            (xarStMHasNone(
                                 rsOut,
                                 "FILE-HEADER-MUST-NOT-ATTACH",
                                 "SECTION-BANNER-MUST-NOT-ATTACH",
                                 "TRAILING-MUST-NOT-ATTACH",
                                 "========"
-                            ) != nil)
+                            )) != nil)
                         let goChk = xarStMChk(
                             goOut,
                             _has(
@@ -2673,7 +2673,7 @@ func xarStGo(_ td: Any?) -> Any? {
                     ),
                     _no("alIsStruct", "func punctArg(_ ", "import \"")
                 )
-                let docChk = (xarStMChk(
+                let docChk = ((xarStMChk(
                         goRich,
                         _has(
                             "// Core ADT module.\n// module adt.core\n",
@@ -2684,12 +2684,12 @@ func xarStGo(_ td: Any?) -> Any? {
                             "// Injective mangling + Go keywords + literals + actors.\nfunc fooBar"
                         ),
                         _no("Should NOT attach", "Detached comment")
-                    ) != nil &&
-                    xarHasAll(
+                    )) != nil &&
+                    (xarHasAll(
                         goRichAnn,
                         "// Alien: ",
                         "// Injective mangling + Go keywords + literals + actors.\nfunc fooBar"
-                    ) != nil)
+                    )) != nil)
                 let ok = (normOk != nil &&
                     ok1 != nil &&
                     ok2 != nil &&
@@ -2730,7 +2730,7 @@ func xarStErl(_ td: Any?) -> Any? {
             "-module(alien_mod).",
             "-export([actor_demo/1, foo_bar/1, foo_bar_2/1, case_/1, guard_truthy/1, under_arg/1])."
         )
-        let okNoPriv = !(xarStrContainsP(out, "helper_inc/1") != nil)
+        let okNoPriv = !((xarStrContainsP(out, "helper_inc/1")) != nil)
         let okStructs = xarHasAll(
             out,
             "-record(pt, {x, y}).",
@@ -2765,8 +2765,8 @@ func xarStErl(_ td: Any?) -> Any? {
             ),
             _no("when al_truthy(", "when (al_truthy(", "under_arg(_)")
         )
-        let okNoUnusedHelpers = !(xarStrContainsP(out, "al_div(") != nil)
-        let okDocs = (xarStMChk(
+        let okNoUnusedHelpers = !((xarStrContainsP(out, "al_div(")) != nil)
+        let okDocs = ((xarStMChk(
                 out,
                 _has(
                     "%% Option ADT for testing tagged tuples.\n%% -type option(A)",
@@ -2775,9 +2775,9 @@ func xarStErl(_ td: Any?) -> Any? {
                     "%% Actor demo with spawn, send, recv-match, and timeout.\n% !caps: !actors"
                 ),
                 _no("Detached comment", "Section 1: Erlang self-test")
-            ) != nil &&
-            xarHasAll(outAnn, "% Alien: (def actor-demo", "%% Actor demo with spawn") != nil &&
-            xarStMChk(outNodoc, _has("-module(alien_mod)."), _no("%% Actor demo with spawn")) != nil)
+            )) != nil &&
+            (xarHasAll(outAnn, "% Alien: (def actor-demo", "%% Actor demo with spawn")) != nil &&
+            (xarStMChk(outNodoc, _has("-module(alien_mod)."), _no("%% Actor demo with spawn"))) != nil)
         let okCounts = (df == 7 && st == 2 && ef == 1)
         let ok = (erlcOk != nil &&
             okHdr != nil &&
@@ -2806,7 +2806,8 @@ func xarStCompactShadowKeptP(_ src: String) -> Bool {
         let forms = pres.1
         let (cmp, _a, _b, _c, _d) = xarRenderCompact(forms, "", nil)
         let cs = xarStMRcmpSrc(src, forms, nil)
-        return (xarStrContainsP(cmp, "(map-get-or m") != nil && xarStrContainsP(cs, "(map-get-or m") != nil)
+        return ((xarStrContainsP(cmp, "(map-get-or m")) != nil &&
+            (xarStrContainsP(cs, "(map-get-or m")) != nil)
     }
 }
 
@@ -2855,7 +2856,7 @@ func xarStContainersAndHelpers(_ td: Any?) -> Any? {
                             td + "/x"
                         )
                         let pyOk = (pyRun != nil &&
-                            xarHasAll(
+                            (xarHasAll(
                                 py,
                                 "pv: list[int]",
                                 "uv: list[str]",
@@ -2863,8 +2864,8 @@ func xarStContainersAndHelpers(_ td: Any?) -> Any? {
                                 "pr: tuple[str, int]",
                                 "u: list[int] = v  # !unique",
                                 "try_parse_lisp(s)"
-                            ) != nil)
-                        let jsOk = (jsRun != nil && xarStrContainsP(js, "tryParseLisp(s)") != nil)
+                            )) != nil)
+                        let jsOk = (jsRun != nil && (xarStrContainsP(js, "tryParseLisp(s)")) != nil)
                         let tsOk = xarHasAll(
                             ts,
                             "pv: readonly bigint[]",
@@ -2887,7 +2888,7 @@ func xarStContainersAndHelpers(_ td: Any?) -> Any? {
                             "try_parse_lisp(s)"
                         )
                         let goOk = (goFmtOk != nil &&
-                            xarHasAll(
+                            (xarHasAll(
                                 goOut,
                                 "Pv []int64",
                                 "Uv []string",
@@ -2897,9 +2898,9 @@ func xarStContainersAndHelpers(_ td: Any?) -> Any? {
                                 "alVecGetOr(",
                                 "alListHeadOr(",
                                 "tryParseLisp(s)"
-                            ) != nil)
+                            )) != nil)
                         let erlOk = (erlcOk != nil &&
-                            xarHasAll(
+                            (xarHasAll(
                                 erlOut,
                                 "list(integer())",
                                 "#{string() => integer()}",
@@ -2907,14 +2908,14 @@ func xarStContainersAndHelpers(_ td: Any?) -> Any? {
                                 "al_vec_get_or(",
                                 "al_list_head_or(",
                                 "al_try_parse_lisp(S)"
-                            ) != nil)
+                            )) != nil)
                         let cmpRe = xarParseLisp(cmp)
                         let shOk = (xarStCompactShadowKeptP("(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n") &&
                             xarStCompactShadowKeptP("(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n") &&
                             xarStCompactShadowKeptP("(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n") &&
                             xarStCompactShadowKeptP("(import ext :only (get-or))\n(def f (m) (map-get-or m \"a\" 1))\n"))
                         let cmpOk = (cmpRe.0 != nil &&
-                            xarHasAll(
+                            (xarHasAll(
                                 cmp,
                                 "(pvec i64)",
                                 "(!vec i64)",
@@ -2924,7 +2925,7 @@ func xarStContainersAndHelpers(_ td: Any?) -> Any? {
                                 "(pvec-get-or p",
                                 "(list-head-or xs",
                                 "(try-parse-lisp s)"
-                            ) != nil &&
+                            )) != nil &&
                             shOk != nil)
                         let ok = (pyOk != nil &&
                             jsOk != nil &&
@@ -3035,7 +3036,7 @@ func xarStRenderRaisesP(_ forms: Any?, _ lang: Any?) -> Any? {
 func xarStRenderRaisesAllP(_ forms: Any?, _ langs: Any?) -> Any? {
     if langs == nil {
         return true
-    } else if xarStRenderRaisesP(forms, langs.0) != nil {
+    } else if (xarStRenderRaisesP(forms, langs.0)) != nil {
         return xarStRenderRaisesAllP(forms, langs.1)
     } else {
         return nil
@@ -3096,8 +3097,8 @@ func xarStElseOrPatterns(_ td: Any?) -> Any? {
                             "else-pattern node execution",
                             td + "/x"
                         )
-                        let rsOk = !(xarStrContainsP(rs, "WrapElse(_)") != nil)
-                        let erOk = !(xarStrContainsP(er, "{wrapelse, _} -> Else") != nil)
+                        let rsOk = !((xarStrContainsP(rs, "WrapElse(_)")) != nil)
+                        let erOk = !((xarStrContainsP(er, "{wrapelse, _} -> Else")) != nil)
                         let goOk = xarHasAll(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2")
                         let rejAsym = xarStRenderRaisesAllP(aforms, ["py", "js", "ts", "rust", "go", "erl"])
                         let rejGuard = xarStRenderRaisesAllP(forms, ["rust", "erl"])
@@ -3333,40 +3334,40 @@ func xarStWave2EdgeChecks(_ td: Any?) -> Any? {
                 xarSafeUnlink(gp)
                 xarSafeUnlink(ep)
                 xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"))
-                let h2Ok = (xarHasAll(
+                let h2Ok = ((xarHasAll(
                         py,
                         "AB = TypeVar(\"AB\")",
                         "AB2 = TypeVar(\"AB2\")",
                         "class ColBox(Generic[AB, AB2]):",
                         "type ColAlias[AB, AB2] = tuple[AB, AB2]",
                         "def collide[AB, AB2](x: AB, y: AB2) -> tuple[AB, AB2]:"
-                    ) != nil &&
-                    xarHasAll(
+                    )) != nil &&
+                    (xarHasAll(
                         ts,
                         "export type ColAlias<AB, AB2> = [AB, AB2];",
                         "export function collide<AB, AB2>(x: AB, y: AB2): [AB, AB2]"
-                    ) != nil &&
-                    xarHasAll(
+                    )) != nil &&
+                    (xarHasAll(
                         rs,
                         "pub type ColAlias<AB, AB2> = (AB, AB2);",
                         "pub fn collide<AB, AB2>(x: AB, y: AB2) -> (AB, AB2)"
-                    ) != nil &&
-                    xarHasAll(
+                    )) != nil &&
+                    (xarHasAll(
                         goOut,
                         "type ColAlias[AB any, AB2 any] = struct{ Head AB; Tail AB2 }",
                         "func collide[AB any, AB2 any](x AB, y AB2) struct{ Head AB; Tail AB2 }"
-                    ) != nil)
-                let m4Ok = (xarStrContainsP(py, "def take_uniq[A](x: A) -> A:") != nil &&
-                    xarStrContainsP(js, "@template A @param {A} x @unique x: !a, -> !a @returns {A}") != nil &&
-                    xarStrContainsP(ts, "export function takeUniq<A>(x: A): A") != nil &&
-                    xarStrContainsP(rs, "pub fn take_uniq<A>(x: A) -> A") != nil &&
-                    xarStrContainsP(goOut, "func takeUniq[A any](x A) A") != nil &&
-                    xarStrContainsP(erlOut, "-spec take_uniq(A) -> A.") != nil)
+                    )) != nil)
+                let m4Ok = ((xarStrContainsP(py, "def take_uniq[A](x: A) -> A:")) != nil &&
+                    (xarStrContainsP(js, "@template A @param {A} x @unique x: !a, -> !a @returns {A}")) != nil &&
+                    (xarStrContainsP(ts, "export function takeUniq<A>(x: A): A")) != nil &&
+                    (xarStrContainsP(rs, "pub fn take_uniq<A>(x: A) -> A")) != nil &&
+                    (xarStrContainsP(goOut, "func takeUniq[A any](x A) A")) != nil &&
+                    (xarStrContainsP(erlOut, "-spec take_uniq(A) -> A.")) != nil)
                 let m6Ok = xarStMChk(cmpAst, _has("(fn ()"), _no("(fn nil"))
                 let m8Ok = xarStrContainsP(rs, "pub fn higher(f: impl Fn(Box<dyn Fn(i64) -> i64>) -> i64) -> i64")
                 let erlOk = (erlcOk != nil &&
-                    !(xarStrContainsP(erlcErr, "local redefinition of built-in type") != nil) &&
-                    xarStMChk(
+                    !((xarStrContainsP(erlcErr, "local redefinition of built-in type")) != nil) &&
+                    (xarStMChk(
                         erlOut,
                         _has(
                             "inner__deepalias/0",
@@ -3384,7 +3385,7 @@ func xarStWave2EdgeChecks(_ td: Any?) -> Any? {
                             "%% -type list(A) :: A."
                         ),
                         _no("valonly__foo()", "node/0", "list/1")
-                    ) != nil)
+                    )) != nil)
                 let ok = (pyOk != nil &&
                     jsOk != nil &&
                     goOk != nil &&

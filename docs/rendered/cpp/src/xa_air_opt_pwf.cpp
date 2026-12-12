@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 270 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 271 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -598,10 +598,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return (al_eq(xa_air_v_op_tag(op), al_sym("imm-i")) && al_equal(xa_air_v_op_arg1(op), k));
 }
 
-/// Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
-/// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
-/// thread context or an arena, or returns abnormally except by a noreturn trap.
-[[nodiscard]] AlVal xa_air_pwf_safe_op_p(auto op) {
+/// Strictly read-only pure/load op allowlist for `ro-fns` (zero stores, atomics, calls, allocs, or TC writes).
+[[nodiscard]] AlVal xa_air_pwf_ro_op_p(auto op) {
   return (al_equal(op, "h.const") ||
     al_equal(op, "h.refine") ||
     al_equal(op, "l.add") ||
@@ -642,8 +640,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(op, "l.loadx") ||
     al_equal(op, "l.load.imm") ||
     al_equal(op, "l.tc.load") ||
-    al_equal(op, "l.store") ||
-    al_equal(op, "l.storex") ||
     al_equal(op, "l.fix.word") ||
     al_equal(op, "l.val.bits") ||
     al_equal(op, "l.tag") ||
@@ -677,6 +673,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(op, "l.bswap") ||
     al_equal(op, "l.rotr32") ||
     al_equal(op, "l.nop"));
+}
+
+/// Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
+/// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
+/// thread context or an arena, or returns abnormally except by a noreturn trap.
+[[nodiscard]] AlVal xa_air_pwf_safe_op_p(auto op) {
+  return al_or(
+    xa_air_pwf_ro_op_p(op),
+    [&]() -> AlVal {
+      return (al_equal(op, "l.store") || al_equal(op, "l.storex"));
+    }
+  );
 }
 
 /// True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
@@ -1408,9 +1416,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return true;
   } else {
     const auto op = xa_air_pwf_op(xa_air_v_inst_at(insts, i));
-    if (al_truthy(xa_air_pwf_safe_op_p(op)) &&
-      (!(al_equal(op, "l.store"))) &&
-      (!(al_equal(op, "l.storex")))) {
+    if (al_truthy(xa_air_pwf_ro_op_p(op))) {
       return xa_air_pwf_ro_insts_p(insts, al_fx_add(i, int64_t{1}), n);
     } else {
       return nullptr;

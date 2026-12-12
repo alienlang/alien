@@ -116,7 +116,7 @@ private fun xarT21LenNodeOkP(x: Any?, stbl: Any?, tpset: Any?, depth: Long, budg
         xarT21LenLitP(x) -> {
             return Pair(true, b1)
         }
-        xarT12LenVarP(x, stbl, tpset) != null -> {
+        (xarT12LenVarP(x, stbl, tpset)) != null -> {
             return Pair(true, b1)
         }
         (pairp(x) && xarProperListP(x) != null && xarT21LenOpP(x.first)) -> {
@@ -159,7 +159,7 @@ private fun xarT21LenNodeOkP(x: Any?, stbl: Any?, tpset: Any?, depth: Long, budg
 
 // Return true when `x` is a compound linear length expression (`+`/`-`/`*`) valid under `stbl`/`tpset`.
 fun xarT21CompoundLenP(x: Any?, stbl: Any?, tpset: Any?): Boolean {
-    return (xarT21LenShapeP(x) && (xarT21LenNodeOkP(x, stbl, tpset, 0L, 32L)).first != null)
+    return (xarT21LenShapeP(x) && ((xarT21LenNodeOkP(x, stbl, tpset, 0L, 32L)).first) != null)
 }
 
 // Print a compound length expression in lowercase canonical S-exp form (`(+ m n)`) for `xar-t12-len-ident`.
@@ -1079,10 +1079,10 @@ fun xarT21RenderPjtr(args: Any?, env: Any?, stbl: Any?, lang: String): String {
         else -> {
             val fn = xarT21RustHelper(op, fam)
             val raws = cddr(args)
-            val a0 = if (xarT21RustIsBorVarP(raws.first, stbl) != null) vals.first else "&(" + vals.first + ")"
+            val a0 = if ((xarT21RustIsBorVarP(raws.first, stbl)) != null) vals.first else "&(" + vals.first + ")"
             when {
                 op == "vec-append" -> {
-                    val a1 = if (xarT21RustIsBorVarP(cadr(raws), stbl) != null) cadr(vals) else "&(" + cadr(vals) + ")"
+                    val a1 = if ((xarT21RustIsBorVarP(cadr(raws), stbl)) != null) cadr(vals) else "&(" + cadr(vals) + ")"
                     return fn + "(" + a0 + ", " + a1 + ")"
                 }
                 op == "vec-tail" -> {

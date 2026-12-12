@@ -277,7 +277,7 @@ private func xavSipFinalIrLoop(_ comp: String, _ cases: [Any]) -> String {
         let c = cases.0
         let r = sysExec([comp, "--call", "xa-be-x64-final-ir-err", "--args", "(\"f\" " + c.0 + ")"], "")
         let out = nth(1, r)
-        if (r.0 == 0 && stringEqAt(out, 0, nth(1, c)) != nil) {
+        if (r.0 == 0 && (stringEqAt(out, 0, nth(1, c))) != nil) {
             return xavSipFinalIrLoop(comp, cases.1)
         } else {
             return "final x86-64 IR check, expected " + nth(1, c) + ": " + out + nth(2, r)
@@ -770,7 +770,7 @@ func xavRunVscrUnitTests() -> Any? {
         xavAmirRtUseMask("rt_fma_soft_v2f64") == 128 &&
         xavAmirRtUseMask("rt_f16_widen_v") == 192) {
         return (nil, "vscr unit failed: vector scratch helper arity/use-mask mismatch")
-    } else if !(xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame") != nil) {
+    } else if !((xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame")) != nil) {
         return (nil, "vscr unit failed: unframed end overlap check missed: " + unfErr)
     } else {
         return (true, nil)

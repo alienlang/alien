@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 141 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2594,7 +2594,71 @@ function xaBeWasmRotlPair(op64: unknown, a0: unknown, a1: unknown, fx: unknown):
   }
 }
 
-/** Push a binary integer ALU expression onto the Wasm stack (peepholes `i64.rotl`, `& 0xffffffff`, `+ 0`, `- 0`). */
+/** Tail-recursively verify every leaf in worklist `wl` is a treed `l.zext (imm-type "i64") b1` over `l.and`. */
+// local
+function xaBeWasmZextB1WlP(wl: unknown, fx: unknown, rem: unknown): unknown {
+  if ((wl === null)) {
+    return true;
+  } else if ((rem <= 0n)) {
+    return null;
+  } else {
+    const opnd = head(wl);
+    const rest = tail(wl);
+    if ((!(al_eq(xaAirVOpTag(opnd), sym("var"))))) {
+      return null;
+    } else {
+      const tr = xaBeWasmTreeOf(xaAirVOpArg1(opnd), fx);
+      if ((tr === null)) {
+        return null;
+      } else {
+        const op = al_str(xaAirInstOp(tr));
+        const as = xaAirInstArgs(tr);
+        if ((al_equal(op, "l.zext") &&
+          (xaListLen(as) === 2n) &&
+          al_equal(xaBeWasmOpty(nth(1n, as), fx), "b1"))) {
+          return xaBeWasmZextB1WlP(rest, fx, al_wrap((rem - 1n)));
+        } else if ((al_equal(op, "l.and") && (xaListLen(as) === 2n))) {
+          return xaBeWasmZextB1WlP(cons(nth(0n, as), cons(nth(1n, as), rest)), fx, al_wrap((rem - 1n)));
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Tail-recursively flatten treed `l.zext b1` / `l.and` conjunction into its `b1` leaf operands (left-to-right). */
+// local
+function xaBeWasmZextB1Leaves(wl: unknown, fx: unknown, acc: unknown): unknown {
+  if ((wl === null)) {
+    return reverse(acc);
+  } else {
+    const opnd = head(wl);
+    const rest = tail(wl);
+    const tr = xaBeWasmTreeOf(xaAirVOpArg1(opnd), fx);
+    const op = al_str(xaAirInstOp(tr));
+    const as = xaAirInstArgs(tr);
+    if (al_equal(op, "l.zext")) {
+      return xaBeWasmZextB1Leaves(rest, fx, cons(nth(1n, as), acc));
+    } else {
+      return xaBeWasmZextB1Leaves(cons(nth(0n, as), cons(nth(1n, as), rest)), fx, acc);
+    }
+  }
+}
+
+/** Emit `b1` leaf operands combined with `i32.and` onto `acc`, leaving an `i32` 0/1 result on stack. */
+// local
+function xaBeWasmEmitB1AndI32(bs: unknown, firstP: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return cons(acc, mc);
+  } else {
+    const r = xaBeWasmOp(head(bs), 127n, null, fx, mc, acc);
+    const a1 = (al_truthy(firstP) ? head(r) : cons(113n, head(r)));
+    return xaBeWasmEmitB1AndI32(tail(bs), null, fx, tail(r), a1);
+  }
+}
+
+/** Push a binary integer ALU expression onto the Wasm stack (peepholes `i64.rotl`, `i32.and` of `zext b1`, `& 0xffffffff`, `+ 0`, `- 0`). */
 export function xaBeWasmPushAlu(ins: unknown, op64: unknown, op32: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const d = head(xaAirInstDsts(ins));
   const dt = xaBeWasmTyname(xaAirVDstType(d));
@@ -2609,6 +2673,10 @@ export function xaBeWasmPushAlu(ins: unknown, op64: unknown, op32: unknown, fx: 
   } else if ((!(rot === null))) {
     const r = xaBeWasmOp(head(rot), 126n, null, fx, mc, acc);
     return [cons(137n, xaObjWasmI64Const(tail(rot), head(r))), tail(r), 126n];
+  } else if ((al_equal(dt, "i64") && (op64 === 131n) && al_truthy(xaBeWasmZextB1WlP([a0, a1], fx, 16n)))) {
+    const bs = xaBeWasmZextB1Leaves([a0, a1], fx, null);
+    const r = xaBeWasmEmitB1AndI32(bs, true, fx, mc, acc);
+    return [cons(173n, head(r)), tail(r), 126n];
   } else if (((op64 === 131n) && al_eq(xaAirVOpTag(a1), sym("imm-i")) && (xaAirVOpArg1(a1) === 4294967295n))) {
     const r = xaBeWasmOp(a0, 126n, null, fx, mc, acc);
     return [xaBeWasmWrap(dt, cons(173n, cons(167n, head(r)))), tail(r), 126n];
@@ -3043,35 +3111,642 @@ export function xaBeWasmInitSyncMemlim(mc: unknown, acc: unknown): unknown {
  * Uses a single cold-path branch for init/reset/lasterr-clear and inline 61-bit fixnum marshaling (zero runtime calls on hot path).
  */
 export function xaBeWasmGenExportMcu(csym: unknown, pvts: unknown, rvt: unknown, ps: unknown, info: unknown, ret: unknown, mc: unknown): unknown {
-  const rloc = xaListLen(pvts);
-  const needRloc = (() => {
-    const s = al_str(ret);
-    return (al_equal(s, "i64") || al_equal(s, "int"));
-  })();
-  const call0 = xaObjWasmCall(nth(0n, info), xaBeWasmMcuExpParams(ps, 0n, mc, null));
-  const call = (
-    (xaBeWasmInfoRvt(info) === null)
-      ? xaObjWasmI64Const(7n, call0)
-      : xaBeWasmConv(xaBeWasmInfoRvt(info), 126n, xaBeWasmCallLegacy(info, call0))
+  const wlm = (mc.get("wleaf-map") ?? null);
+  const wle = (
+    ((!(wlm === null)) && (((mc.get("caps") ?? null).get("has-big") ?? null) === null))
+      ? (wlm.get(csym) ?? null)
+      : null
   );
-  const wo = (mc.get("wo") ?? null);
-  const fixed1P = (al_bool((!(wo === null))) && al_equal((wo.get("max-pages") ?? null), 1n));
+  if ((!(wle === null))) {
+    return xaBeWasmGenExportLeaf(csym, pvts, rvt, ps, wle, ret, mc);
+  } else {
+    const rloc = xaListLen(pvts);
+    const needRloc = (() => {
+      const s = al_str(ret);
+      return (al_equal(s, "i64") || al_equal(s, "int"));
+    })();
+    const call0 = xaObjWasmCall(nth(0n, info), xaBeWasmMcuExpParams(ps, 0n, mc, null));
+    const call = (
+      (xaBeWasmInfoRvt(info) === null)
+        ? xaObjWasmI64Const(7n, call0)
+        : xaBeWasmConv(xaBeWasmInfoRvt(info), 126n, xaBeWasmCallLegacy(info, call0))
+    );
+    const wo = (mc.get("wo") ?? null);
+    const fixed1P = (al_bool((!(wo === null))) && al_equal((wo.get("max-pages") ?? null), 1n));
+    const le = xaBeWasmLasterr(mc);
+    const scr24 = (xaBeWasmScratch(mc) + 24n);
+    const a0 = xaBeWasmAsm(
+      null,
+      gget(xaBeWasmGInited()),
+      i32(2n),
+      op(115n),
+      gget(xaBeWasmGAct()),
+      op(114n),
+      i32(le),
+      mem(45n, 0n, 0n),
+      op(114n),
+      i32(scr24),
+      mem(40n, 2n, 0n),
+      op(114n),
+      if_(64n),
+      gget(xaBeWasmGAct()),
+      if_(64n),
+      callFn("rt_wasm_reset_state", mc),
+      end(),
+      i32(1n),
+      gset(xaBeWasmGAct()),
+      gget(xaBeWasmGInited()),
+      i32(2n),
+      op(72n),
+      if_(64n),
+      callFn("__wasm_rt_init", mc),
+      end(),
+      i32(le),
+      i32(0n),
+      mem(58n, 0n, 0n),
+      i32(scr24),
+      i32(0n),
+      mem(54n, 2n, 0n),
+      i32(2n),
+      gset(xaBeWasmGInited()),
+      end(),
+      i32(1n),
+      gset(xaBeWasmGAct())
+    );
+    const a1 = (al_truthy(fixed1P) ? a0 : xaBeWasmAsm(a0, callFn("rt_wasm_sync_memlim", mc)));
+    const a2 = xaBeWasmAsm(a1, xaBeWasmAccAppend(call), xaBeWasmMcuFfiOutFast(ret, rloc, mc), xaBeWasmLeave());
+    return [csym, pvts, ((rvt === null) ? null : [rvt]), (al_truthy(needRloc) ? [126n] : null), a2];
+  }
+}
+
+/**
+ * Match one pure 1-inst `l.lt`/`l.eq`/`l.ne` decision node on `scrut` (`i64`) in `blk`.
+ * Returns `(list kind scrut key tref eref)` where `kind` is `'lt` or `'eq`, or nil.
+ */
+// local
+function xaBeWasmDtMatchBlk(blk: unknown, b: unknown, scrut: unknown, fdef: unknown, valtbl: unknown, singleP: unknown): unknown {
+  const insts = xaAirBlkInsts(blk);
+  const ni = al_len(insts);
+  const tm = xaAirBlkTerm(blk);
+  const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+  const ta = ((tm === null) ? null : xaAirTermArgs(tm));
+  if ((!(al_equal(top, "br") &&
+    (xaListLen(ta) === 3n) &&
+    al_eq(xaAirVOpTag(nth(0n, ta)), sym("var")) &&
+    al_eq(xaAirVOpTag(nth(1n, ta)), sym("blk-ref")) &&
+    al_eq(xaAirVOpTag(nth(2n, ta)), sym("blk-ref")) &&
+    al_truthy((al_truthy(singleP) ? al_bool((ni === 1n)) : al_bool((ni >= 1n))))))) {
+    return null;
+  } else {
+    const cn = xaAirVOpArg1(nth(0n, ta));
+    const ci = (al_truthy(singleP) ? al_vec_ref(insts, 0n) : (fdef.get(cn) ?? null));
+    const ds = ((ci === null) ? null : xaAirInstDsts(ci));
+    const dstOk = (
+      al_bool((!al_truthy(singleP))) ||
+      (pairp(ds) && (al_bool((tail(ds) === null)) && al_equal(xaAirVDstName(head(ds)), cn)))
+    );
+    const cop = (((ci === null) || (!al_truthy(dstOk))) ? "" : al_str(xaAirInstOp(ci)));
+    const as = (((ci === null) || (!al_truthy(dstOk))) ? null : xaAirInstArgs(ci));
+    if ((al_equal(cop, "l.lt") &&
+      (xaListLen(as) === 2n) &&
+      al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) &&
+      ((scrut === null) || al_equal(xaAirVOpArg1(nth(0n, as)), scrut)) &&
+      al_truthy(xaAirOptLAfS60P(xaAirVOpArg1(nth(1n, as)))) &&
+      al_equal(al_str(xaAirVOpType(nth(0n, as), valtbl)), "i64") &&
+      (nth(2n, nth(1n, ta)) === null) &&
+      (nth(2n, nth(2n, ta)) === null))) {
+      return [sym("lt"), xaAirVOpArg1(nth(0n, as)), xaAirVOpArg1(nth(1n, as)), nth(1n, ta), nth(2n, ta)];
+    } else if (((al_equal(cop, "l.eq") || al_equal(cop, "l.ne")) &&
+      (xaListLen(as) === 2n) &&
+      (nth(2n, nth(1n, ta)) === null) &&
+      (nth(2n, nth(2n, ta)) === null))) {
+      const vi = xaAirOptLAfVarImm(as);
+      if (((!(vi === null)) &&
+        ((scrut === null) || al_equal(head(vi), scrut)) &&
+        al_truthy(xaAirOptLAfS60P(tail(vi))) &&
+        al_equal(al_str(xaAirVOpType([sym("var"), head(vi)], valtbl)), "i64"))) {
+        if (al_equal(cop, "l.eq")) {
+          return [sym("eq"), head(vi), tail(vi), nth(1n, ta), nth(2n, ta)];
+        } else {
+          return [sym("eq"), head(vi), tail(vi), nth(2n, ta), nth(1n, ta)];
+        }
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Tail-recursively walk internal single-pred decision-tree blocks `wl` (items `(list nid lo hi)`) on `scrut`,
+ * enforcing that every `l.eq` arm key lies strictly within the `[lo, hi]` interval implied by dominating `l.lt` edges.
+ */
+// local
+function xaBeWasmDtWalk(wl: unknown, scrut: unknown, blks: unknown, blkidx: unknown, ic: unknown, fdef: unknown, vt: unknown, ublk: unknown, dref: unknown, arms: unknown, keys: unknown, seen: unknown): unknown {
+  if ((wl === null)) {
+    if ((dref === null)) {
+      return null;
+    } else {
+      return [arms, dref, seen];
+    }
+  } else {
+    const it = head(wl);
+    const rest = tail(wl);
+    const nid = nth(0n, it);
+    const lo = nth(1n, it);
+    const hi = nth(2n, it);
+    if (((nid === 0n) ||
+      seen.has(nid) ||
+      (!((ic.get(nid) ?? null) === 1n)) ||
+      ((!(lo === null)) && (!(hi === null)) && (lo > hi)))) {
+      return null;
+    } else {
+      const blk = al_vec_ref(blks, nid);
+      if ((!(xaAirBlkParams(blk) === null))) {
+        return null;
+      } else {
+        const m = xaBeWasmDtMatchBlk(blk, nid, scrut, fdef, vt, true);
+        if ((m === null)) {
+          return null;
+        } else {
+          const ds = xaAirInstDsts(al_vec_ref(xaAirBlkInsts(blk), 0n));
+          const cn = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+          const u = ((cn === null) ? -1n : (ublk.get(cn) ?? null));
+          if ((!((u === null) || (u === nid)))) {
+            return null;
+          } else {
+            const seen1 = mapPut(seen, nid, true);
+            if (al_eq(nth(0n, m), sym("lt"))) {
+              const piv = nth(2n, m);
+              const lid = (blkidx.get(nth(1n, nth(3n, m))) ?? null);
+              const rid = (blkidx.get(nth(1n, nth(4n, m))) ?? null);
+              const lHi = (((hi === null) || ((piv - 1n) < hi)) ? (piv - 1n) : hi);
+              const rLo = (((lo === null) || (piv > lo)) ? piv : lo);
+              if (((lid === null) || (rid === null))) {
+                return null;
+              } else {
+                return xaBeWasmDtWalk(cons([lid, lo, lHi], cons([rid, rLo, hi], rest)), scrut, blks, blkidx, ic, fdef, vt, ublk, dref, arms, keys, seen1);
+              }
+            } else {
+              const kv = nth(2n, m);
+              const aref = nth(3n, m);
+              const eref = nth(4n, m);
+              if ((keys.has(kv) || ((!(lo === null)) && (kv < lo)) || ((!(hi === null)) && (kv > hi)))) {
+                return null;
+              } else {
+                const arms1 = cons(cons(kv, aref), arms);
+                const keys1 = mapPut(keys, kv, true);
+                if (((nth(2n, eref) === null) &&
+                  al_truthy((() => {
+                    const eid = (blkidx.get(nth(1n, eref)) ?? null);
+                    return (
+                      al_bool((!(eid === null))) &&
+                      (
+                        al_bool(((ic.get(eid) ?? null) === 1n)) &&
+                        (
+                          al_bool((!seen1.has(eid))) &&
+                          al_bool((!(xaBeWasmDtMatchBlk(al_vec_ref(blks, eid), eid, scrut, fdef, vt, true) === null)))
+                        )
+                      )
+                    );
+                  })()))) {
+                  return xaBeWasmDtWalk(cons([(blkidx.get(nth(1n, eref)) ?? null), lo, hi], rest), scrut, blks, blkidx, ic, fdef, vt, ublk, dref, arms1, keys1, seen1);
+                } else if (((dref === null) || al_equal(dref, eref))) {
+                  return xaBeWasmDtWalk(rest, scrut, blks, blkidx, ic, fdef, vt, ublk, eref, arms1, keys1, seen1);
+                } else {
+                  return null;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Check whether all keys in `arms` are multiples of 8 (and find `lo, hi` bounds). */
+// local
+function xaBeWasmDtKeysInfo(arms: unknown, all8: unknown, lo: unknown, hi: unknown): unknown {
+  if ((arms === null)) {
+    return [all8, lo, hi];
+  } else {
+    const k = head(head(arms));
+    const d8 = (al_truthy(all8) ? al_bool((al_mod(k, 8n) === 0n)) : null);
+    return xaBeWasmDtKeysInfo(tail(arms), d8, (((lo === null) || (k < lo)) ? k : lo), (((hi === null) || (k > hi)) ? k : hi));
+  }
+}
+
+/** Build `(sw-arm key bref)` list from `(key . bref)` pairs, optionally dividing keys by 8 for `val` switch. */
+// local
+function xaBeWasmDtMkArms(arms: unknown, div8: unknown, acc: unknown): unknown {
+  if ((arms === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(arms);
+    const k = (al_truthy(div8) ? al_div(head(p), 8n) : head(p));
+    return xaBeWasmDtMkArms(tail(arms), div8, cons([sym("sw-arm"), k, tail(p)], acc));
+  }
+}
+
+/** Scan blocks `b..nb-1` for a pure `l.lt`/`l.eq` decision tree convertible to a dense Wasm `switch` (`br_table`). */
+// local
+function xaBeWasmDtScan(blks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, fdef: unknown, vt: unknown, ublk: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const m = xaBeWasmDtMatchBlk(blk, b, null, fdef, vt, null);
+    if ((m === null)) {
+      return xaBeWasmDtScan(blks, al_wrap((b + 1n)), nb, blkidx, ic, fdef, vt, ublk);
+    } else {
+      const scrut = nth(1n, m);
+      const wk = (
+        al_eq(nth(0n, m), sym("lt"))
+          ? (() => {
+            const piv = nth(2n, m);
+            const lid = (blkidx.get(nth(1n, nth(3n, m))) ?? null);
+            const rid = (blkidx.get(nth(1n, nth(4n, m))) ?? null);
+            if (((lid === null) || (rid === null))) {
+              return null;
+            } else {
+              return xaBeWasmDtWalk([[lid, null, (piv - 1n)], [rid, piv, null]], scrut, blks, blkidx, ic, fdef, vt, ublk, null, null, new Map(), mapPut(new Map(), b, true));
+            }
+          })()
+          : (() => {
+            const eref = nth(4n, m);
+            if ((!(nth(2n, eref) === null))) {
+              return null;
+            } else {
+              const eid = (blkidx.get(nth(1n, eref)) ?? null);
+              if ((eid === null)) {
+                return null;
+              } else {
+                return xaBeWasmDtWalk([[eid, null, null]], scrut, blks, blkidx, ic, fdef, vt, ublk, null, [cons(nth(2n, m), nth(3n, m))], mapPut(new Map(), nth(2n, m), true), mapPut(new Map(), b, true));
+              }
+            }
+          })()
+      );
+      if ((wk === null)) {
+        return xaBeWasmDtScan(blks, al_wrap((b + 1n)), nb, blkidx, ic, fdef, vt, ublk);
+      } else {
+        const arms = nth(0n, wk);
+        const dref = nth(1n, wk);
+        const seen = nth(2n, wk);
+        const narms = xaListLen(arms);
+        if (((narms < 4n) || (!(al_truthy(xaAirOptLAfTargetsSafeP(arms, dref, seen, blkidx)))))) {
+          return xaBeWasmDtScan(blks, al_wrap((b + 1n)), nb, blkidx, ic, fdef, vt, ublk);
+        } else {
+          const ki = xaBeWasmDtKeysInfo(arms, true, null, null);
+          const si = (fdef.get(scrut) ?? null);
+          const vScrut = (
+            (al_truthy(nth(0n, ki)) &&
+              (!(si === null)) &&
+              al_equal(al_str(xaAirInstOp(si)), "l.val.bits") &&
+              pairp(xaAirInstArgs(si)) &&
+              al_eq(xaAirVOpTag(head(xaAirInstArgs(si))), sym("var")))
+              ? head(xaAirInstArgs(si))
+              : null
+          );
+          const div8 = al_bool((!(vScrut === null)));
+          const lo = (al_truthy(div8) ? al_div(nth(1n, ki), 8n) : nth(1n, ki));
+          const hi = (al_truthy(div8) ? al_div(nth(2n, ki), 8n) : nth(2n, ki));
+          const span = (hi - lo);
+          if (((span <= 255n) && (span <= al_wrap((3n * narms))))) {
+            return [
+              b,
+              (al_truthy(div8) ? vScrut : [sym("var"), scrut]),
+              xaBeWasmDtMkArms(xaAirOptLAfSortArms(arms, null), div8, null),
+              dref
+            ];
+          } else {
+            return xaBeWasmDtScan(blks, al_wrap((b + 1n)), nb, blkidx, ic, fdef, vt, ublk);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Convert dense `l.lt`/`l.eq` decision trees in `fn` into O(1) `switch` (`br_table`) for Wasm32. */
+export function xaBeWasmDtreeToSwitchFn(fn: unknown): unknown {
+  const blks = xaAirFnBlocks(fn);
+  const nb = al_len(blks);
+  if (((nb < 5n) ||
+    al_truthy(xaAirOptHasHandlerP(blks, 0n, nb)) ||
+    al_truthy(xaAirOptLIcHasHcaseP(blks, 0n, nb)))) {
+    return fn;
+  } else {
+    const bi = xaAirFnBlkidx(fn);
+    const vt = xaAirFnValtbl(fn);
+    const ic = xaAirOptLIcIncnts(blks, 0n, nb, bi, new Map());
+    const fdef = xaAirOptLAfFdefBlks(blks, 0n, nb, new Map());
+    const ub = xaAirOptLAfVarUblk(blks, 0n, nb, new Map());
+    const hit = xaBeWasmDtScan(blks, 0n, nb, bi, ic, fdef, vt, ub);
+    if ((hit === null)) {
+      return fn;
+    } else {
+      const b0 = nth(0n, hit);
+      const blk = al_vec_ref(blks, b0);
+      const nterm = xaAirMkTerm(
+        "switch",
+        cons(nth(1n, hit), xaAppendFast(nth(2n, hit), [nth(3n, hit)])),
+        xaAirTermSrc(xaAirBlkTerm(blk)),
+        null
+      );
+      const nblk = xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        xaAirBlkInsts(blk),
+        nterm,
+        xaAirBlkAttrs(blk)
+      );
+      const nb2 = xaAirOptLFdRebuild(blks, 0n, nb, mapPut(new Map(), b0, nblk), null);
+      return xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFnBi(fn, nb2, bi)));
+    }
+  }
+}
+
+/** Peel linear entry fixnum guards off pure-scalar leaf `fn` into a guard-free tagged clone named `cnm`, or nil. */
+// local
+function xaBeWasmPeelTaggedLeaf(fn: unknown, cnm: unknown, params: unknown, retTy: unknown): unknown {
+  if ((!((al_equal(retTy, "i64") || al_equal(retTy, "int")) &&
+    al_truthy(xaBeX64LeafAirOkP(fn, params, retTy))))) {
+    return null;
+  } else {
+    const blks = xaAirFnBlocks(fn);
+    const nb = al_len(blks);
+    const bi = xaAirFnBlkidx(fn);
+    const ic = xaAirOptLIcIncnts(blks, 0n, nb, bi, new Map());
+    const pl = xaBeLeafUtPeel(0n, blks, bi, ic, new Map(), 8n, null);
+    const bodyBid = nth(0n, pl);
+    const aliases = reverse(nth(1n, pl));
+    const rc = xaBeLeafUtReach([bodyBid], blks, bi, new Map(), null);
+    const ord = tail(rc);
+    if (((bodyBid === 0n) || (!(al_truthy(xaBeLeafUtCfgOkP(ord, bodyBid, blks)))))) {
+      return null;
+    } else {
+      const alI = xaBeWasmPeelBitsInsts(aliases, null);
+      const nblks = xaBeWasmPeelRebuild(ord, 0n, blks, bodyBid, xaAirFnParams(fn), alI, null);
+      const fn0 = xaAirMkFn(cnm, xaAirFnParams(fn), xaAirFnRets(fn), 0n, 0n, nblks, null, null, null, ["loop-opt"]);
+      const fn1 = xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFn(fn0, nblks)));
+      const chk = xaAirVerifyModOpts(xaAirMkMod("wlt_chk", null, [fn1], null), null);
+      if (al_truthy(head(chk))) {
+        return fn1;
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+// local
+function xaBeWasmPeelBitsInsts(aliases: unknown, acc: unknown): unknown {
+  if ((aliases === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(aliases);
+    return xaBeWasmPeelBitsInsts(tail(aliases), cons(xaAirMkInst([[head(a), "i64"]], "l.val.bits", [[sym("var"), tail(a)]], null, null, null), acc));
+  }
+}
+
+// local
+function xaBeWasmPeelRebuild(ord: unknown, idx: unknown, blks: unknown, bodyBid: unknown, fps: unknown, alI: unknown, acc: unknown): unknown {
+  if ((ord === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = head(ord);
+    const blk = al_vec_ref(blks, b);
+    const isE = al_bool((b === bodyBid));
+    const bi = xaAirBlkInsts(blk);
+    const ni = (
+      al_truthy(isE)
+        ? xaAirListToVec(xaAppendFast(alI, reverse(xaAirOptLIcPushVec(bi, 0n, al_len(bi), null))))
+        : bi
+    );
+    const nb = xaAirMkBlk(
+      idx,
+      xaAirBlkName(blk),
+      (al_truthy(isE) ? fps : null),
+      ni,
+      xaAirBlkTerm(blk),
+      xaAirBlkAttrs(blk)
+    );
+    return xaBeWasmPeelRebuild(tail(ord), al_wrap((idx + 1n)), blks, bodyBid, fps, null, cons(nb, acc));
+  }
+}
+
+/** Map all user functions through `xa-be-wasm-dtree-to-switch-fn`. */
+// local
+function xaBeWasmDtreeFns(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeWasmDtreeFns(tail(fns), cons(xaBeWasmDtreeToSwitchFn(head(fns)), acc));
+  }
+}
+
+/** True when every param type in `ps` is an inline-checkable integer for `xa-be-wasm-gen-export-leaf`. */
+// local
+function xaBeWasmLeafPsOkP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const s = al_str(tail(head(ps)));
+    return (
+      al_equal(s, "i64") ||
+      (al_equal(s, "int") || (al_equal(s, "u64") || (al_equal(s, "i32") || al_equal(s, "u32"))))
+    );
+  })())) {
+    return xaBeWasmLeafPsOkP(tail(ps));
+  } else {
+    return null;
+  }
+}
+
+/** Build pure-scalar leaf clones for qualifying `export-c` entries; returns `(cons extra-fns wleaf-map)`. */
+// local
+function xaBeWasmCollectLeafClones(exps: unknown, ufns: unknown, extra: unknown, wlm: unknown): unknown {
+  if ((exps === null)) {
+    return cons(reverse(extra), wlm);
+  } else {
+    const d = head(exps);
+    const csym = xaFfiExpCSym(d);
+    const afnNm = al_str(xaFfiExpAlienFn(d));
+    const ps = xaFfiExpParams(d);
+    const retTy = al_str(xaFfiExpRet(d));
+    const fn = (
+      ((al_equal(retTy, "i64") || al_equal(retTy, "int")) && al_truthy(xaBeWasmLeafPsOkP(ps)))
+        ? xaBeWasmFindFn(afnNm, ufns)
+        : null
+    );
+    if ((fn === null)) {
+      return xaBeWasmCollectLeafClones(tail(exps), ufns, extra, wlm);
+    } else {
+      const ut = xaBeLeafUntagAir(fn, ps, retTy);
+      if ((!(ut === null))) {
+        const cnm = ("xa__wlu_" + csym);
+        const cfn = xaBeWasmDtreeToSwitchFn(xaAirMkFn(
+          cnm,
+          xaAirFnParams(ut),
+          xaAirFnRets(ut),
+          xaAirFnEffects(ut),
+          xaAirFnCaps(ut),
+          xaAirFnBlocks(ut),
+          xaAirFnValtbl(ut),
+          xaAirFnValord(ut),
+          xaAirFnBlkidx(ut),
+          ["loop-opt"]
+        ));
+        return xaBeWasmCollectLeafClones(tail(exps), ufns, cons(cfn, extra), mapPut(wlm, csym, cons(sym("untagged"), cnm)));
+      } else {
+        const tl = xaBeWasmPeelTaggedLeaf(fn, ("xa__wlt_" + csym), ps, retTy);
+        if ((!(tl === null))) {
+          const cfn = xaBeWasmDtreeToSwitchFn(tl);
+          return xaBeWasmCollectLeafClones(tail(exps), ufns, cons(cfn, extra), mapPut(wlm, csym, cons(sym("tagged"), ("xa__wlt_" + csym))));
+        } else {
+          return xaBeWasmCollectLeafClones(tail(exps), ufns, extra, wlm);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Prepare Wasm32 user module before `spec-f64-mod`: attach pure-leaf export clones + convert decision trees to `switch`.
+ * Returns `(cons lmod-out wleaf-map)`.
+ */
+export function xaBeWasmPrepLeafMod(lmod: unknown, exps: unknown, td: unknown): unknown {
+  const ufns = xaAirModFuncs(lmod);
+  const wo = ((td === null) ? null : nth(8n, td));
+  const cl = (
+    (pairp(exps) && (!(wo === null)) && (!((wo.get("no-eh") ?? null) === null)))
+      ? xaBeWasmCollectLeafClones(exps, ufns, null, new Map())
+      : cons(null, new Map())
+  );
+  const ufns2 = xaAppendFast(xaBeWasmDtreeFns(ufns, null), head(cl));
+  return cons(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), ufns2, xaAirModAttrs(lmod)), tail(cl));
+}
+
+/** Emit combined `i32` 61-bit range-overflow check across `i64`/`int`/`u64` params onto `acc`; returns `(cons has-chk acc)`. */
+// local
+function xaBeWasmLeafI64Or(ps: unknown, i: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    if (al_truthy(seen)) {
+      return cons(true, xaBeWasmAsm(acc, i64(61n), op(136n), i64(0n), op(82n)));
+    } else {
+      return cons(null, acc);
+    }
+  } else {
+    const s = al_str(tail(head(ps)));
+    if ((al_equal(s, "i64") || al_equal(s, "int"))) {
+      const a1 = xaBeWasmAsm(acc, lget(i), i64(1152921504606846976n), op(124n));
+      return xaBeWasmLeafI64Or(tail(ps), al_wrap((i + 1n)), true, (al_truthy(seen) ? cons(132n, a1) : a1));
+    } else {
+      return xaBeWasmLeafI64Or(tail(ps), al_wrap((i + 1n)), seen, acc);
+    }
+  }
+}
+
+// local
+function xaBeWasmLeafU64Or(ps: unknown, i: unknown, hasI32: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return cons(hasI32, acc);
+  } else if (al_equal(al_str(tail(head(ps))), "u64")) {
+    const a1 = xaBeWasmAsm(acc, lget(i), i64(60n), op(136n), i64(0n), op(82n));
+    return xaBeWasmLeafU64Or(tail(ps), al_wrap((i + 1n)), true, (al_truthy(hasI32) ? cons(114n, a1) : a1));
+  } else {
+    return xaBeWasmLeafU64Or(tail(ps), al_wrap((i + 1n)), hasI32, acc);
+  }
+}
+
+// local
+function xaBeWasmLeafOvfI32(ps: unknown, acc: unknown): unknown {
+  const r1 = xaBeWasmLeafI64Or(ps, 0n, null, acc);
+  return xaBeWasmLeafU64Or(ps, 0n, head(r1), tail(r1));
+}
+
+/** Emit cold-path overflow calls `rt_ffi_{i64,u64}_to_val` to trigger exact `lasterr` + trap when an arg overflows 61 bits. */
+// local
+function xaBeWasmLeafColdOvf(ps: unknown, i: unknown, mc: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return xaObjWasmUnreachable(acc);
+  } else {
+    const s = al_str(tail(head(ps)));
+    if ((al_equal(s, "i64") || al_equal(s, "int"))) {
+      return xaBeWasmLeafColdOvf(tail(ps), al_wrap((i + 1n)), mc, xaBeWasmAsm(acc, lget(i), callFn("rt_ffi_i64_to_val", mc), op(26n)));
+    } else if (al_equal(s, "u64")) {
+      return xaBeWasmLeafColdOvf(tail(ps), al_wrap((i + 1n)), mc, xaBeWasmAsm(acc, lget(i), callFn("rt_ffi_u64_to_val", mc), op(26n)));
+    } else {
+      return xaBeWasmLeafColdOvf(tail(ps), al_wrap((i + 1n)), mc, acc);
+    }
+  }
+}
+
+/** Push leaf-export args onto Wasm stack (`untagged`: raw `local.get`; `tagged`: `shl 3` directly, zero range re-check). */
+// local
+function xaBeWasmLeafPushArgs(ps: unknown, i: unknown, untagP: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const s = al_str(tail(head(ps)));
+    if (al_truthy(untagP)) {
+      return xaBeWasmLeafPushArgs(tail(ps), al_wrap((i + 1n)), true, xaObjWasmLocalGet(i, acc));
+    } else if (al_equal(s, "i32")) {
+      return xaBeWasmLeafPushArgs(tail(ps), al_wrap((i + 1n)), null, xaBeWasmAsm(acc, lget(i), op(172n), i64(3n), op(134n)));
+    } else if (al_equal(s, "u32")) {
+      return xaBeWasmLeafPushArgs(tail(ps), al_wrap((i + 1n)), null, xaBeWasmAsm(acc, lget(i), op(173n), i64(3n), op(134n)));
+    } else {
+      return xaBeWasmLeafPushArgs(tail(ps), al_wrap((i + 1n)), null, xaBeWasmAsm(acc, lget(i), i64(3n), op(134n)));
+    }
+  }
+}
+
+/** Index compiled `xa__wlu_*` untagged leaf function records by name for zero-call export-c inlining. */
+export function xaBeWasmIndexWleafRecs(recs: unknown, m: unknown): unknown {
+  if ((recs === null)) {
+    return m;
+  } else {
+    const r = head(recs);
+    const nm = head(r);
+    return xaBeWasmIndexWleafRecs(tail(recs), (
+      (stringp(nm) && (al_len(nm) >= 8n) && al_truthy(stringEqAt(nm, 0n, "xa__wlu_")))
+        ? mapPut(m, nm, r)
+        : m
+    ));
+  }
+}
+
+/**
+ * Ultra-fast zero-frame Wasm32 export-c wrapper for proven pure-scalar leaves (`--wasm-no-eh`, `uses-heap=nil`, `has-big=nil`).
+ * Single cold branch checks `((g_inited ^ 2) | g_act | arg_ovf)` with ZERO linear-memory loads, ZERO `memory.size`,
+ * ZERO `g_act` writes, ZERO tag checks, and for untagged leaves inlines the compiled body directly (ZERO `call`!).
+ */
+// local
+function xaBeWasmGenExportLeaf(csym: unknown, pvts: unknown, rvt: unknown, ps: unknown, wle: unknown, ret: unknown, mc: unknown): unknown {
+  const untagP = al_eq(head(wle), sym("untagged"));
+  const cnm = tail(wle);
+  const cinfo = xaBeWasmFnInfo(cnm, mc);
+  const wlr = (mc.get("wleaf-recs") ?? null);
+  const crec = ((al_truthy(untagP) && (!(wlr === null))) ? (wlr.get(cnm) ?? null) : null);
+  const inlP = (
+    al_bool((!(crec === null))) &&
+    (al_equal(nth(1n, crec), pvts) && al_equal(nth(2n, crec), ((rvt === null) ? null : [rvt])))
+  );
+  const cLocs = (al_truthy(inlP) ? nth(3n, crec) : null);
   const le = xaBeWasmLasterr(mc);
   const scr24 = (xaBeWasmScratch(mc) + 24n);
-  const a0 = xaBeWasmAsm(
-    null,
-    gget(xaBeWasmGInited()),
-    i32(2n),
-    op(115n),
-    gget(xaBeWasmGAct()),
-    op(114n),
-    i32(le),
-    mem(45n, 0n, 0n),
-    op(114n),
-    i32(scr24),
-    mem(40n, 2n, 0n),
-    op(114n),
-    if_(64n),
+  const ovloc = al_wrap((xaListLen(pvts) + xaListLen(cLocs)));
+  const st0 = xaBeWasmAsm(null, gget(xaBeWasmGInited()), i32(2n), op(115n), gget(xaBeWasmGAct()), op(114n));
+  const ov = xaBeWasmLeafOvfI32(ps, st0);
+  const hasOv = head(ov);
+  const a0 = (al_truthy(hasOv) ? xaBeWasmAsm(tail(ov), ltee(ovloc), op(114n)) : tail(ov));
+  const cold0 = xaBeWasmAsm(
+    xaObjWasmIf(64n, a0),
     gget(xaBeWasmGAct()),
     if_(64n),
     callFn("rt_wasm_reset_state", mc),
@@ -3080,7 +3755,7 @@ export function xaBeWasmGenExportMcu(csym: unknown, pvts: unknown, rvt: unknown,
     gset(xaBeWasmGAct()),
     gget(xaBeWasmGInited()),
     i32(2n),
-    op(71n),
+    op(72n),
     if_(64n),
     callFn("__wasm_rt_init", mc),
     end(),
@@ -3090,13 +3765,29 @@ export function xaBeWasmGenExportMcu(csym: unknown, pvts: unknown, rvt: unknown,
     i32(scr24),
     i32(0n),
     mem(54n, 2n, 0n),
-    end(),
-    i32(1n),
-    gset(xaBeWasmGAct())
+    i32(2n),
+    gset(xaBeWasmGInited())
   );
-  const a1 = (al_truthy(fixed1P) ? a0 : xaBeWasmAsm(a0, callFn("rt_wasm_sync_memlim", mc)));
-  const a2 = xaBeWasmAsm(a1, xaBeWasmAccAppend(call), xaBeWasmMcuFfiOutFast(ret, rloc, mc), xaBeWasmLeave());
-  return [csym, pvts, ((rvt === null) ? null : [rvt]), (al_truthy(needRloc) ? [126n] : null), a2];
+  const cold1 = (
+    al_truthy(hasOv)
+      ? xaObjWasmEnd(xaBeWasmLeafColdOvf(ps, 0n, mc, xaObjWasmIf(64n, xaObjWasmLocalGet(ovloc, cold0))))
+      : cold0
+  );
+  const cold2 = xaObjWasmEnd(xaBeWasmAsm(cold1, i32(0n), gset(xaBeWasmGAct())));
+  const a2 = (
+    al_truthy(inlP)
+      ? xaAppendFast(nth(4n, crec), cold2)
+      : (() => {
+        const call0 = xaObjWasmCall(nth(0n, cinfo), xaBeWasmLeafPushArgs(ps, 0n, untagP, cold2));
+        if (al_truthy(untagP)) {
+          return call0;
+        } else {
+          return xaBeWasmAsm(call0, i64(3n), op(135n));
+        }
+      })()
+  );
+  const locsOut = (al_truthy(hasOv) ? xaAppendFast(cLocs, [127n]) : cLocs);
+  return [csym, pvts, ((rvt === null) ? null : [rvt]), locsOut, a2];
 }
 
 /** Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB) from `owndata`. */

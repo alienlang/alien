@@ -165,7 +165,7 @@ pub fn xa_air_l_cond_fixnum_and_sym(args: Val) -> Val {
             (xa_list_len(c0) == 2) &&
             al_truthy(&(xa_air_l_sym_eq(head(c0), "__xa_b_numberp"))) &&
             symbolp(nth(1, c0)) &&
-            (!(nth(1, c0)).is_none()) &&
+            (!((nth(1, c0)).is_none())) &&
             (!(al_eq(nth(1, c0), true))))) {
             None
         } else {

@@ -79,7 +79,7 @@ fun xarPjtrMPrelude(used: Any?, vararg pairs: Any?): Any? {
 
 // Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 fun xarLitNil(lang: Any?): Any? {
-    if (xarStrEq2(lang, "js", "ts") != null) {
+    if ((xarStrEq2(lang, "js", "ts")) != null) {
         return "null"
     } else {
         return "None"
@@ -109,7 +109,7 @@ fun xarLitFalse(lang: Any?): Any? {
 // `compile_error!`, so a too-wide literal never compiles to a wrong value.
 fun xarRenderIntLit(q: Any?, lang: Any?): Any? {
     when {
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             return q.toString() + "n"
         }
         lang == "rust" -> {
@@ -160,8 +160,8 @@ fun xarStaticBoolP(expr: Any?, env: Any?): Any? {
                 xarEnvRmap(env)[hn] != null -> {
                     return null
                 }
-                xarStrEq2(hn, "and", "or") != null -> {
-                    return (xarProperListP(expr.second) != null && xarAllStaticBoolP(expr.second, env) != null)
+                (xarStrEq2(hn, "and", "or")) != null -> {
+                    return (xarProperListP(expr.second) != null && (xarAllStaticBoolP(expr.second, env)) != null)
                 }
                 else -> {
                     return xarBoolHeadP(hn)
@@ -234,7 +234,7 @@ fun xarCmpHeadP(hn: Any?): Any? {
 
 // Wrap a native boolean expression in `al_bool(...)` for Python/JS/TS so Alien predicates yield `True`/`None` or `true`/`null`.
 fun xarWrapAlBool(s: Any?, lang: Any?): Any? {
-    if (lang == "py" || xarStrEq2(lang, "js", "ts") != null) {
+    if (lang == "py" || (xarStrEq2(lang, "js", "ts")) != null) {
         return "al_bool(" + s + ")"
     } else {
         return s
@@ -243,9 +243,9 @@ fun xarWrapAlBool(s: Any?, lang: Any?): Any? {
 
 // Return true when `(hn ...)` with arity `n` renders directly as a host boolean expression.
 fun xarRawBoolCallP(hn: Any?, n: Any?): Any? {
-    return ((xarStrEq2(hn, "not", "null") != null && n == 1L) ||
-        (xarStrEq2(hn, "map-has", "has") != null && n == 2L) ||
-        (xarPjtrMStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp") != null &&
+    return (((xarStrEq2(hn, "not", "null")) != null && n == 1L) ||
+        ((xarStrEq2(hn, "map-has", "has")) != null && n == 2L) ||
+        ((xarPjtrMStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) != null &&
             n == 1L) ||
         (xarCmpHeadP(hn) != null && n >= 2L))
 }
@@ -282,7 +282,7 @@ fun xarRenderRawBoolCall(hn: Any?, args: Any?, n: Any?, env: Any?, stbl: Any?, l
                 lang == "py" -> {
                     return "(" + a0 + " is None)"
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     return "(" + a0 + " === null)"
                 }
                 else -> {
@@ -290,14 +290,14 @@ fun xarRenderRawBoolCall(hn: Any?, args: Any?, n: Any?, env: Any?, stbl: Any?, l
                 }
             }
         }
-        (xarStrEq2(hn, "map-has", "has") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "map-has", "has")) != null && n == 2L) -> {
             val m = xarRenderExpr(args.first, env, stbl, lang)
             val k = xarRenderExpr(cadr(args), env, stbl, lang)
             when {
                 lang == "py" -> {
                     return "(" + k + " in " + m + ")"
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     return xarWrapRecv(m) + ".has(" + k + ")"
                 }
                 else -> {
@@ -335,7 +335,7 @@ fun xarRenderRawBoolCall(hn: Any?, args: Any?, n: Any?, env: Any?, stbl: Any?, l
                 lang == "py" -> {
                     return "isinstance(" + v + ", list)"
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     if (jsCtor == null) {
                         return "Array.isArray(" + v + ")"
                     } else {
@@ -372,7 +372,7 @@ fun xarRenderCond(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
         (!(local != null) && hn == "not" && n == 1L) -> {
             return xarNotStr(xarRenderCond(args.first, env, stbl, lang), lang)
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             return xarFmtBinChain(
                 xarRenderCondList(args, env, stbl, lang, null),
                 xarCondOp(hn, lang),
@@ -386,7 +386,7 @@ fun xarRenderCond(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                 return rb
             } else {
                 val s = xarRenderExpr(expr, env, stbl, lang)
-                if (xarStaticBoolP(expr, env) != null) {
+                if ((xarStaticBoolP(expr, env)) != null) {
                     return s
                 } else {
                     return xarTruthyCall(s, lang)
@@ -408,7 +408,7 @@ fun xarAllStaticBoolP(xs: Any?, env: Any?): Any? {
         xs == null -> {
             return true
         }
-        xarStaticBoolP(xs.first, env) != null -> {
+        (xarStaticBoolP(xs.first, env)) != null -> {
             return xarAllStaticBoolP(xs.second, env)
         }
         else -> {
@@ -559,7 +559,7 @@ fun xarHelpersUsedLoop(hs: Any?, body: Any?, acc: Any?): Any? {
         return xarHelpersUsedLoop(
             hs.second,
             body,
-            if (xarStrContainsP(body, hs.first + "(") != null) Pair(hs.first, acc) else acc
+            if ((xarStrContainsP(body, hs.first + "(")) != null) Pair(hs.first, acc) else acc
         )
     }
 }
@@ -650,7 +650,7 @@ fun xarDropName(xs: Any?, n: Any?): Any? {
 // including transitive dependencies.
 fun xarRenderPrelude(body: Any?, lang: Any?): Any? {
     val names0 = xarHelpersUsedLoop(xarHelperNames(), body, null)
-    val names1 = if (lang == "py" && xarStrContainsP(body, "_AlSym") != null) Pair("sym", names0) else names0
+    val names1 = if (lang == "py" && (xarStrContainsP(body, "_AlSym")) != null) Pair("sym", names0) else names0
     val names = if (lang == "rust") xarDropName(names1, "sym") else names1
     val t15Pre = xarT15PjtrPrelude(body, lang)
     val t21Pre = xarT21PjtrPrelude(body, lang)
@@ -698,9 +698,10 @@ fun xarWrapRecv(s: Any?): Any? {
         return "()"
     } else {
         val c0 = s[0]
-        val c1 = s[-1]
         if (c0 == 45L ||
-            (xarStrContainsP(s, " ") != null && !(c0 == 40L && c1 == 41L) && !(c0 == 91L && c1 == 93L))) {
+            ((xarStrContainsP(s, " ")) != null &&
+                !((xarBalancedWrapP(s, 40L, 41L)) != null) &&
+                !((xarBalancedWrapP(s, 91L, 93L)) != null))) {
             return "(" + s + ")"
         } else {
             return s
@@ -848,7 +849,7 @@ fun xarRenderQqList(xs: Any?, env: Any?, stbl: Any?, lang: Any?, depth: Any?, pr
                         lang == "py" -> {
                             "*" + xarWrapRecv(es)
                         }
-                        xarStrEq2(lang, "js", "ts") != null -> {
+                        (xarStrEq2(lang, "js", "ts")) != null -> {
                             "..." + xarWrapRecv(es)
                         }
                         else -> {
@@ -966,7 +967,7 @@ fun xarInfixOp(hn: Any?, lang: Any?): Any? {
         ("<="("fx<=", "f64<="))("<="),
         (">"("fx>", "f64>"))(">"),
         (">="("fx>=", "f64>="))(">="),
-        ("="("fx=", "f64=", "eq", "equal"))(if (xarStrEq2(lang, "js", "ts") != null) "===" else "=="),
+        ("="("fx=", "f64=", "eq", "equal"))(if ((xarStrEq2(lang, "js", "ts")) != null) "===" else "=="),
         "and"(if (lang == "py") "and" else "&&"),
         "or"(if (lang == "py") "or" else "||"),
         `else`(null)
@@ -1014,10 +1015,10 @@ fun xarRenderInfixRaw(hn: Any?, args: Any?, env: Any?, stbl: Any?, lang: Any?): 
         n == 1L -> {
             val a0 = xarRenderExpr(args.first, env, stbl, lang)
             when {
-                xarPjtrMStrIn(hn, "-", "fx-", "f64-") != null -> {
+                (xarPjtrMStrIn(hn, "-", "fx-", "f64-")) != null -> {
                     return "(-" + xarWrapRecv(a0) + ")"
                 }
-                xarPjtrMStrIn(hn, "+", "fx+", "f64+", "*", "fx*", "f64*", "and", "or") != null -> {
+                (xarPjtrMStrIn(hn, "+", "fx+", "f64+", "*", "fx*", "f64*", "and", "or")) != null -> {
                     return a0
                 }
                 else -> {
@@ -1025,7 +1026,7 @@ fun xarRenderInfixRaw(hn: Any?, args: Any?, env: Any?, stbl: Any?, lang: Any?): 
                 }
             }
         }
-        (xarStrEq2(hn, "fxshl", "fxshr") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "fxshl", "fxshr")) != null && n == 2L) -> {
             val a0 = xarRenderExpr(args.first, env, stbl, lang)
             val a1Ast = cadr(args)
             val a1 = xarRenderExpr(a1Ast, env, stbl, lang)
@@ -1283,7 +1284,7 @@ fun xarFmtUntypedParams(ps: Any?, hasRest: Any?, lang: Any?, acc: Any?): Any? {
                 (hasRest != null && isLast != null && lang == "py") -> {
                     "*" + nm
                 }
-                (hasRest != null && isLast != null && xarStrEq2(lang, "js", "ts") != null) -> {
+                (hasRest != null && isLast != null && (xarStrEq2(lang, "js", "ts")) != null) -> {
                     "..." + nm
                 }
                 else -> {
@@ -1322,8 +1323,8 @@ fun xarFmtTsLambdaParams(pnames: Any?, ptypes: Any?, hasRest: Any?, acc: Any?): 
         val entry = run {
             if (isRest != null) {
                 val arr = run {
-                    if (xarStrContainsP(et, "=>") != null ||
-                        xarStrContainsP(et, " | ") != null ||
+                    if ((xarStrContainsP(et, "=>")) != null ||
+                        (xarStrContainsP(et, " | ")) != null ||
                         (et.size >= 9L && sub(et, 0L, 9L) == "readonly ")) {
                         "readonly (" + et + ")[]"
                     } else {
@@ -1409,15 +1410,15 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
     val args = expr.second
     val hn = hd.toString()
     when {
-        (xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match") != null ||
+        ((xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) != null ||
             xarMonadicFormP(expr) != null) -> {
             val badArity = (!(xarMonadicFormP(expr) != null) &&
-                if (xarStrEq2(hn, "mv-let", "bind") != null) !(pairp(args) && pairp(args.second)) else !pairp(args))
+                if ((xarStrEq2(hn, "mv-let", "bind")) != null) !(pairp(args) && pairp(args.second)) else !pairp(args))
             when {
                 badArity != null -> {
                     return xarLitNil(lang)
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     val bstr = xarRenderStmts(listOf(expr), "ret", 1L, env, stbl, lang, null)
                     return "(() => {\n" + bstr + "})()"
                 }
@@ -1428,13 +1429,13 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                 xarMonadicFormP(expr) != null -> {
                     return xarPyMonadicExpr(expr, env, stbl)
                 }
-                xarStrEq2(hn, "let", "par-let") != null -> {
+                (xarStrEq2(hn, "let", "par-let")) != null -> {
                     return xarPyLetExpr(args.first, args.second, env, stbl)
                 }
                 hn == "let*" -> {
                     return xarPyLetstarExpr(args.first, args.second, env, stbl)
                 }
-                xarStrEq2(hn, "mv-let", "bind") != null -> {
+                (xarStrEq2(hn, "mv-let", "bind")) != null -> {
                     return xarPyMvletExpr(args.first, cadr(args), cddr(args), env, stbl)
                 }
                 hn == "case" -> {
@@ -1455,7 +1456,7 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                 }
             }
         }
-        xarStrEq2(hn, "progn", "with-arena") != null -> {
+        (xarStrEq2(hn, "progn", "with-arena")) != null -> {
             return xarRenderPrognExpr(args, env, stbl, lang)
         }
         hn == "cond" -> {
@@ -1475,7 +1476,7 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                 lang == "py" -> {
                     return "raise_err(" + argS + ")"
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     return "(() => { throw new Error(" + argS + "); })()"
                 }
                 else -> {
@@ -1484,7 +1485,7 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
             }
         }
         hn == "catch-return" -> {
-            if (xarStrEq2(lang, "js", "ts") != null) {
+            if ((xarStrEq2(lang, "js", "ts")) != null) {
                 val bstr = xarRenderStmts(listOf(expr), "ret", 1L, env, stbl, lang, null)
                 return "(() => {\n" + bstr + "})()"
             } else {
@@ -1746,14 +1747,14 @@ private fun xarPjtrMCallList(fn: String, args: Any?, env: Any?, stbl: Any?, lang
 // Render typed arrays, indexing, maps and scalar conversions for the shared targets.
 private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?, n: Long, env: Any?, stbl: Any?, lang: String): String {
     when {
-        (xarPjtrMStrIn(
+        ((xarPjtrMStrIn(
                 hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref",
                 "i32-vec-ref", "u8-vec-ref"
-            ) != null &&
+            )) != null &&
             n == 2L) -> {
             val v0 = xarRenderExpr(args.first, env, stbl, lang)
             val i = xarRenderExpr(cadr(args), env, stbl, lang)
-            val litOk = (numberp(cadr(args)) && cadr(args) >= 0L && xarStrEq2(lang, "py", "rust") != null)
+            val litOk = (numberp(cadr(args)) && cadr(args) >= 0L && (xarStrEq2(lang, "py", "rust")) != null)
             when {
                 hn == "at" -> {
                     return "al_at(" + v0 + ", " + i + ")"
@@ -1766,10 +1767,10 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                 }
             }
         }
-        (xarPjtrMStrIn(
+        ((xarPjtrMStrIn(
                 hn, "vec-make", "i64-vec-make", "f64-vec-make", "f32-vec-make",
                 "i32-vec-make", "u8-vec-make"
-            ) != null &&
+            )) != null &&
             n == 2L) -> {
             val cnt = xarRenderExpr(args.first, env, stbl, lang)
             val fill = xarRenderExpr(cadr(args), env, stbl, lang)
@@ -1784,14 +1785,14 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
             return xarLangCase(
                 lang,
                 "([" + (if (hn == "f64-vec-make") "float(" + fill + ")" else fill) + "] * " + xarWrapRecv(cnt) + ")",
-                if (jsCtor == null) "new Array(al_idx(" + cnt + ")).fill(" + fill + ")" else "new " + jsCtor + "(al_idx(" + cnt + ")).fill(" + (if (xarPjtrMStrIn(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make") != null) "Number(" + fill + ")" else fill) + ")",
+                if (jsCtor == null) "new Array(al_idx(" + cnt + ")).fill(" + fill + ")" else "new " + jsCtor + "(al_idx(" + cnt + ")).fill(" + (if ((xarPjtrMStrIn(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make")) != null) "Number(" + fill + ")" else fill) + ")",
                 "vec![" + (if (hn == "f64-vec-make") "(" + fill + ") as f64" else fill) + "; (" + cnt + ") as usize]"
             )
         }
-        (xarPjtrMStrIn(
+        ((xarPjtrMStrIn(
                 hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list",
                 "i32-vec-from-list", "u8-vec-from-list"
-            ) != null &&
+            )) != null &&
             n == 1L) -> {
             val xs = xarRenderExpr(args.first, env, stbl, lang)
             val jsCtor = xarPjtrMStrCase(
@@ -1810,7 +1811,7 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                         jsCtor == null -> {
                             "[..." + xs + "]"
                         }
-                        xarPjtrMStrIn(hn, "f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list") != null -> {
+                        (xarPjtrMStrIn(hn, "f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list")) != null -> {
                             jsCtor + ".from(" + xs + ", Number)"
                         }
                         else -> {
@@ -1821,7 +1822,7 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                 xarWrapRecv(xs) + ".clone()"
             )
         }
-        (xarPjtrMStrIn(hn, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum") != null &&
+        ((xarPjtrMStrIn(hn, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")) != null &&
             n == 1L) -> {
             val v = xarRenderExpr(args.first, env, stbl, lang)
             return xarLangCase(
@@ -1832,7 +1833,7 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                         hn == "i64-vec-sum" -> {
                             xarWrapRecv(v) + ".reduce((a, b) => a + b, 0n)"
                         }
-                        xarStrEq2(hn, "i32-vec-sum", "u8-vec-sum") != null -> {
+                        (xarStrEq2(hn, "i32-vec-sum", "u8-vec-sum")) != null -> {
                             xarWrapRecv(v) + ".reduce((a, b) => a + BigInt(b), 0n)"
                         }
                         else -> {
@@ -1858,28 +1859,28 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                 }
             )
         }
-        (xarStrEq2(hn, "map-get", "get") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "map-get", "get")) != null && n == 2L) -> {
             return xarT15PjtrRenderGet(args, env, stbl, lang)
         }
-        (xarStrEq2(hn, "map-get-or", "get-or") != null && n == 3L) -> {
+        ((xarStrEq2(hn, "map-get-or", "get-or")) != null && n == 3L) -> {
             return xarPjtrMCallList("al_map_get_or", args, env, stbl, lang)
         }
         (hn == "map-fold" && n == 3L) -> {
             return xarPjtrMCallList("al_map_fold", args, env, stbl, lang)
         }
-        (xarStrEq2(hn, "vec-get-or", "pvec-get-or") != null && n == 3L) -> {
+        ((xarStrEq2(hn, "vec-get-or", "pvec-get-or")) != null && n == 3L) -> {
             return xarPjtrMCallList("al_vec_get_or", args, env, stbl, lang)
         }
         (hn == "list-head-or" && n == 2L) -> {
             return xarPjtrMCallList("al_list_head_or", args, env, stbl, lang)
         }
-        (xarStrEq2(hn, "map-put", "put") != null && n == 3L) -> {
+        ((xarStrEq2(hn, "map-put", "put")) != null && n == 3L) -> {
             return xarPjtrMCallList(xarEnvLookupStr("map-put", env, lang), args, env, stbl, lang)
         }
-        (xarStrEq2(hn, "map-del", "del") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "map-del", "del")) != null && n == 2L) -> {
             return xarPjtrMCallList(xarEnvLookupStr("map-del", env, lang), args, env, stbl, lang)
         }
-        (xarPjtrMStrIn(hn, "slice", "substring", "sub") != null && n == 3L) -> {
+        ((xarPjtrMStrIn(hn, "slice", "substring", "sub")) != null && n == 3L) -> {
             val s = xarWrapRecv(xarRenderExpr(args.first, env, stbl, lang))
             val i = xarRenderExpr(cadr(args), env, stbl, lang)
             val j = xarRenderExpr(cddr(args).first, env, stbl, lang)
@@ -1889,14 +1890,14 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                 return "al_sub(" + s + ", " + i + ", " + j + ")"
             }
         }
-        (xarStrEq2(hn, "char-code-at", "byte") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "char-code-at", "byte")) != null && n == 2L) -> {
             return "al_at(" + xarRenderExpr(args.first, env, stbl, lang) + ", " + xarRenderExpr(cadr(args), env, stbl, lang) + ")"
         }
-        (xarPjtrMStrIn(
+        ((xarPjtrMStrIn(
                 hn, "string-length", "vec-len", "map-len", "length", "slice-len",
                 "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len",
                 "len"
-            ) != null &&
+            )) != null &&
             n == 1L) -> {
             val x = xarRenderExpr(args.first, env, stbl, lang)
             if (lang == "rust") {
@@ -1905,7 +1906,7 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
                 return "al_len(" + x + ")"
             }
         }
-        xarStrEq2(hn, "string-append", "cat") != null -> {
+        (xarStrEq2(hn, "string-append", "cat")) != null -> {
             val vals = xarRenderExprList(args, env, stbl, lang, null)
             when {
                 lang == "rust" -> {
@@ -1926,7 +1927,7 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
             val x = xarRenderExpr(args.first, env, stbl, lang)
             return xarLangCase(lang, "str(" + x + ")", "al_str(" + x + ")", xarWrapRecv(x) + ".to_string()")
         }
-        (xarStrEq2(hn, "string-to-symbol", "sym") != null && n == 1L) -> {
+        ((xarStrEq2(hn, "string-to-symbol", "sym")) != null && n == 1L) -> {
             return xarEnvLookupStr("string-to-symbol", env, lang) + "(" + xarRenderExpr(args.first, env, stbl, lang) + ")"
         }
         (hn == "int" && n == 1L) -> {
@@ -1946,7 +1947,7 @@ private fun xarRenderPrimitiveCall(expr: Any?, hd: Any?, hn: String, args: Any?,
 // Render compound and constructor calls before falling back to the scoped function.
 private fun xarRenderCompoundCall(expr: Any?, hd: Any?, hn: String, args: Any?, n: Long, env: Any?, stbl: Any?, lang: String): String {
     when {
-        (xarStrEq2(hn, "car", "cdr") != null && n == 1L) -> {
+        ((xarStrEq2(hn, "car", "cdr")) != null && n == 1L) -> {
             return xarT15PjtrRenderCarcdr(hn, args.first, env, stbl, lang)
         }
         (hn == "cadr" && n == 1L) -> {
@@ -1958,7 +1959,7 @@ private fun xarRenderCompoundCall(expr: Any?, hd: Any?, hn: String, args: Any?, 
         (hn == "list" && n == 0L) -> {
             return xarLitNil(lang)
         }
-        xarStrEq2(hn, "list", "vec") != null -> {
+        (xarStrEq2(hn, "list", "vec")) != null -> {
             return xarFmtDelim(
                 if (lang == "rust") "vec![" else "[",
                 "]",
@@ -1996,7 +1997,7 @@ private fun xarRenderCompoundCall(expr: Any?, hd: Any?, hn: String, args: Any?, 
                 xarProperListLen(vals) == 1L -> {
                     return vals.first
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     return "[" + stringJoin(vals, ", ") + "]"
                 }
                 else -> {
@@ -2004,15 +2005,15 @@ private fun xarRenderCompoundCall(expr: Any?, hd: Any?, hn: String, args: Any?, 
                 }
             }
         }
-        (xarPjtrMStrIn(
+        ((xarPjtrMStrIn(
                 hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena",
                 "cond", "case", "match", "recv-match", "lambda", "error", "catch-return",
                 "return-val"
-            ) != null ||
+            )) != null ||
             xarMonadicFormP(expr) != null) -> {
             return xarRenderCompoundExpr(expr, env, stbl, lang)
         }
-        xarPjtrMStrIn(
+        (xarPjtrMStrIn(
             hn,
             "mmap-file",
             "f64-vec-axpy",
@@ -2034,13 +2035,13 @@ private fun xarRenderCompoundCall(expr: Any?, hd: Any?, hn: String, args: Any?, 
             "unix-read-line",
             "unix-write",
             "unix-close"
-        ) != null -> {
+        )) != null -> {
             return xarPjtrMCallList(xarEnvLookupStr(hn, env, lang), args, env, stbl, lang)
         }
-        xarT21aCallP(hn, env, stbl) != null -> {
+        (xarT21aCallP(hn, env, stbl)) != null -> {
             return xarT21aPjtrCall(hn, args, env, stbl, lang)
         }
-        xarAdtCtorHeadP(hn, env, stbl) != null -> {
+        (xarAdtCtorHeadP(hn, env, stbl)) != null -> {
             val (adtKey, baseKey, vmem, tmod) = xarResolveAdtVar(hn, env, stbl)
             val kw = xarEnvKw(env)
             val vname = xarLookupPascalIn(hn, env, stbl, kw, lang)
@@ -2082,11 +2083,11 @@ private fun xarRenderCompoundCall(expr: Any?, hd: Any?, hn: String, args: Any?, 
                         stbl != null &&
                         xarEnvRmap(env)[rawHd] == null &&
                         ((stbl.containsKey("__has_traits") &&
-                                run {
+                                (run {
                                     val (tl, mlow) = xarMethodTraitIn(rawHd, env, stbl)
-                                    (tl != null && xarTraitOwnsMethodP(tl, mlow, stbl) != null)
-                                } != null) ||
-                            xarT15PjtrRustWhereFnP(rawHd, env, stbl) != null)) -> {
+                                    (tl != null && (xarTraitOwnsMethodP(tl, mlow, stbl)) != null)
+                                }) != null) ||
+                            (xarT15PjtrRustWhereFnP(rawHd, env, stbl)) != null)) -> {
                         xarRustCoerceTraitStrArgs(args, vals1, stbl, null)
                     }
                     else -> {
@@ -2139,7 +2140,7 @@ fun xarRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                     vals0
                 }
             }
-            val vals = if (lang == "rust" && xarT15PjtrRustWhereFnP(hn, env, stbl) != null) xarRustCoerceTraitStrArgs(args, vals1, stbl, null) else vals1
+            val vals = if (lang == "rust" && (xarT15PjtrRustWhereFnP(hn, env, stbl)) != null) xarRustCoerceTraitStrArgs(args, vals1, stbl, null) else vals1
             val fn = xarEnvLookupInOpt(hn, env, stbl, lang, null)
             return fn + "(" + stringJoin(vals, ", ") + ")"
         }
@@ -2177,13 +2178,13 @@ fun xarRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                 return "[" + inner + "]"
             }
         }
-        xarStrEq2(hn, "and", "or") != null -> {
+        (xarStrEq2(hn, "and", "or")) != null -> {
             return xarRenderAndor(hn, args, env, stbl, lang)
         }
         (hn == "eq" && n == 2L) -> {
             return xarPjtrMCallList("al_eq", args, env, stbl, lang)
         }
-        (hn == "equal" && n == 2L && (lang == "py" || xarStrEq2(lang, "js", "ts") != null)) -> {
+        (hn == "equal" && n == 2L && (lang == "py" || (xarStrEq2(lang, "js", "ts")) != null)) -> {
             return xarPjtrMCallList("al_equal", args, env, stbl, lang)
         }
         (hn == "f64/" && lang == "py" && n >= 2L) -> {
@@ -2198,14 +2199,14 @@ fun xarRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
             val vals = xarRenderExprList(args, env, stbl, lang, null)
             return xarFxWrap(xarRenderHelperFold("al_div", vals.second, vals.first))
         }
-        (xarStrEq2(hn, "mod", "fxmod") != null && n >= 2L && !(lang == "py")) -> {
+        ((xarStrEq2(hn, "mod", "fxmod")) != null && n >= 2L && !(lang == "py")) -> {
             val vals = xarRenderExprList(args, env, stbl, lang, null)
             return xarRenderHelperFold("al_mod", vals.second, vals.first)
         }
-        xarRawBoolCallP(hn, n) != null -> {
+        (xarRawBoolCallP(hn, n)) != null -> {
             return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang)
         }
-        xarInfixOp(hn, lang) != null -> {
+        (xarInfixOp(hn, lang)) != null -> {
             return xarRenderInfix(hn, args, env, stbl, lang)
         }
         (hn == "if" && n >= 2L) -> {
@@ -2327,10 +2328,10 @@ fun xarResolveAdtVarBare(raw: Any?, env: Any?, stbl: Any?): Any? {
 // Decide whether a slash-bearing variant symbol is a real `module/variant` reference, so a top-level
 // variant whose own name contains a slash (`|V/a|`) is never split at that slash.
 fun xarAdtVarQualP(raw: Any?, tm: Any?, meml: Any?, stbl: Any?): Any? {
-    if (xarModHasTypeP(tm, meml, stbl) != null) {
+    if ((xarModHasTypeP(tm, meml, stbl)) != null) {
         return true
     } else {
-        return !(xarTopTypeP(raw, stbl) != null)
+        return !((xarTopTypeP(raw, stbl)) != null)
     }
 }
 
@@ -2350,7 +2351,7 @@ fun xarResolveAdtVar(raw: Any?, env: Any?, stbl: Any?): Any? {
             val tm = if (al == null) pfx else al.getOrDefault(pfx, pfx)
             val bk = tm + "/" + meml
             val ak = "__adt_" + bk
-            if (stbl.containsKey(ak) && xarAdtVarQualP(raw, tm, meml, stbl) != null) {
+            if (stbl.containsKey(ak) && (xarAdtVarQualP(raw, tm, meml, stbl)) != null) {
                 return listOf(ak, bk, mem, tm)
             } else {
                 return xarResolveAdtVarBare(raw, env, stbl)
@@ -2471,7 +2472,7 @@ fun xarRenderExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
             return xarEscapeStr(expr)
         }
         symbolp(expr) -> {
-            if (xarEnvRmap(env)[expr.toString()] == null && xarAdtZeroFieldInP(expr, env, stbl) != null) {
+            if (xarEnvRmap(env)[expr.toString()] == null && (xarAdtZeroFieldInP(expr, env, stbl)) != null) {
                 val (ak, _bk, _m, tmod) = xarResolveAdtVar(expr.toString(), env, stbl)
                 val kw = xarEnvKw(env)
                 val vname = xarLookupPascalIn(expr.toString(), env, stbl, kw, lang)
@@ -2568,7 +2569,7 @@ private fun xarPjtrMPatCondIn(pat: Any?, scrut: Any?, env: Any?, stbl: Any?, lan
                 nm == "t" -> {
                     return trueChk
                 }
-                xarAdtZeroFieldInP(pat, env, stbl) != null -> {
+                (xarAdtZeroFieldInP(pat, env, stbl)) != null -> {
                     return xarPjtrMPatStructIn(nm, null, null, scrut, env, stbl, lang)
                 }
                 else -> {
@@ -2631,7 +2632,7 @@ private fun xarPjtrMPatCondIn(pat: Any?, scrut: Any?, env: Any?, stbl: Any?, lan
                 hn == "vec" -> {
                     return xarPjtrMPatVecIn(args, 0L, xarProperListLen(args), scrut, env, stbl, lang, null)
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     return xarPjtrMPatStructIn(hn, xarStblGetFieldsIn(hn, env, stbl), args, scrut, env, stbl, lang)
                 }
                 else -> {
@@ -2813,7 +2814,7 @@ fun xarPatCollectBindsIn(pat: Any?, access: Any?, env: Any?, stbl: Any?, lang: A
         }
         symbolp(pat) -> {
             val nm = pat.toString()
-            if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != null) {
+            if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != null) {
                 return acc
             } else {
                 return Pair(Pair(pat, access), acc)
@@ -2848,7 +2849,7 @@ fun xarPatCollectBindsIn(pat: Any?, access: Any?, env: Any?, stbl: Any?, lang: A
                 hn == "vec" -> {
                     return xarPatCollectVecBindsIn(args, 0L, access, env, stbl, lang, acc)
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     return xarPatCollectStructBindsIn(
                         xarStblGetFieldsIn(hn, env, stbl),
                         args,
@@ -2931,7 +2932,7 @@ fun xarPatBindVarsIn(pat: Any?, env: Any?, stbl: Any?, acc: Any?): Any? {
         }
         symbolp(pat) -> {
             val nm = pat.toString()
-            if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != null) {
+            if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != null) {
                 return acc
             } else {
                 return (acc + (nm to true))
@@ -2975,7 +2976,7 @@ fun xarMapSameKeysLoop(ks: Any?, b: Any?): Any? {
 }
 
 fun xarMapSameKeysP(a: Any?, b: Any?): Any? {
-    return (a.size == b.size && xarMapSameKeysLoop(mapKeys(a), b) != null)
+    return (a.size == b.size && (xarMapSameKeysLoop(mapKeys(a), b)) != null)
 }
 
 fun xarOrSameVarsLoop(ps: Any?, v0: Any?, env: Any?, stbl: Any?): Any? {
@@ -2983,7 +2984,7 @@ fun xarOrSameVarsLoop(ps: Any?, v0: Any?, env: Any?, stbl: Any?): Any? {
         ps == null -> {
             return true
         }
-        !(xarMapSameKeysP(v0, xarPatBindVarsIn(ps.first, env, stbl, emptyMap())) != null) -> {
+        !((xarMapSameKeysP(v0, xarPatBindVarsIn(ps.first, env, stbl, emptyMap()))) != null) -> {
             return null
         }
         else -> {
@@ -3033,7 +3034,7 @@ fun xarPatsHasOrBindsInP(ps: Any?, env: Any?, stbl: Any?): Any? {
         ps == null -> {
             return null
         }
-        xarPatHasOrBindsInP(ps.first, env, stbl) != null -> {
+        (xarPatHasOrBindsInP(ps.first, env, stbl)) != null -> {
             return true
         }
         else -> {
@@ -3095,7 +3096,7 @@ fun xarPatExpandOrList(ps: Any?, env: Any?, stbl: Any?, acc: Any?): Any? {
 
 fun xarPatExpandOrsIn(pat: Any?, env: Any?, stbl: Any?): Any? {
     when {
-        !(xarPatHasOrBindsInP(pat, env, stbl) != null) -> {
+        !((xarPatHasOrBindsInP(pat, env, stbl)) != null) -> {
             return listOf(pat)
         }
         pat.first.toString() == "or" -> {
@@ -3176,18 +3177,18 @@ fun xarPatIsAdtInP(pat: Any?, env: Any?, stbl: Any?): Any? {
         (pairp(pat) && symbolp(pat.first) && pat.first.toString() == "or") -> {
             return xarPatsAnyAdtInP(pat.second, env, stbl)
         }
-        (pairp(pat) && symbolp(pat.first) && xarAdtCtorHeadP(pat.first.toString(), env, stbl) != null) -> {
+        (pairp(pat) && symbolp(pat.first) && (xarAdtCtorHeadP(pat.first.toString(), env, stbl)) != null) -> {
             return true
         }
         (symbolp(pat) &&
-            run {
+            (run {
                 val sn = stringDowncase(pat.toString())
                 (!(sn == "_") &&
                     !(sn == "else") &&
                     !(sn == "t") &&
                     !(sn == "nil") &&
-                    xarAdtCtorHeadP(pat.toString(), env, stbl) != null)
-            } != null) -> {
+                    (xarAdtCtorHeadP(pat.toString(), env, stbl)) != null)
+            }) != null) -> {
             return true
         }
         else -> {
@@ -3201,7 +3202,7 @@ fun xarPatsAnyAdtInP(ps: Any?, env: Any?, stbl: Any?): Any? {
         ps == null -> {
             return null
         }
-        xarPatIsAdtInP(ps.first, env, stbl) != null -> {
+        (xarPatIsAdtInP(ps.first, env, stbl)) != null -> {
             return true
         }
         else -> {
@@ -3221,7 +3222,7 @@ fun xarMatchAdtInP(clauses: Any?, env: Any?, stbl: Any?): Any? {
             !pairp(cl) -> {
                 return xarMatchAdtInP(clauses.second, env, stbl)
             }
-            xarPatIsAdtInP(cl.first, env, stbl) != null -> {
+            (xarPatIsAdtInP(cl.first, env, stbl)) != null -> {
                 return true
             }
             else -> {
@@ -3280,7 +3281,7 @@ fun xarPyMatchExprLoop(mv: Any?, clauses: Any?, env: Any?, stbl: Any?, isAdt: An
         } else {
             val (pat, hasG, guard, rawBody) = xarSplitMatchClause(cl)
             val body = if (rawBody == null) listOf(null) else rawBody
-            if (xarPatHasOrBindsInP(pat, env, stbl) != null) {
+            if ((xarPatHasOrBindsInP(pat, env, stbl)) != null) {
                 val alts = xarPatExpandOrsIn(pat, env, stbl)
                 if (hasG != null) {
                     return xarPyMatchExprOrAlts(mv, alts, guard, body, rem, env, stbl, isAdt, null)
@@ -3371,7 +3372,7 @@ fun xarPyPatIsVarInP(pat: Any?, env: Any?, stbl: Any?): Any? {
             (!(nm == "_") &&
                 !(nm == "nil") &&
                 !(nm == "t") &&
-                !(xarAdtZeroFieldInP(pat, env, stbl) != null))
+                !((xarAdtZeroFieldInP(pat, env, stbl)) != null))
         })
 }
 
@@ -3406,7 +3407,7 @@ fun xarPyPatsAnyBindInP(ps: Any?, env: Any?, stbl: Any?): Any? {
         ps == null -> {
             return null
         }
-        xarPyPatHasBindsInP(ps.first, env, stbl) != null -> {
+        (xarPyPatHasBindsInP(ps.first, env, stbl)) != null -> {
             return true
         }
         else -> {
@@ -3439,7 +3440,7 @@ fun xarPyConsFlatten(pat: Any?, env: Any?, stbl: Any?, acc: Any?): Any? {
         (symbolp(pat) && pat.toString() == "_") -> {
             return Triple(reverse(acc), "_", true)
         }
-        xarPyPatIsVarInP(pat, env, stbl) != null -> {
+        (xarPyPatIsVarInP(pat, env, stbl)) != null -> {
             return Triple(reverse(acc), pat, true)
         }
         else -> {
@@ -3462,7 +3463,7 @@ fun xarPyPatCanMatchInP(pat: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? {
         }
         symbolp(pat) -> {
             val nm = pat.toString()
-            return (nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != null || isLast != null)
+            return (nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != null || isLast != null)
         }
         !pairp(pat) -> {
             return null
@@ -3478,24 +3479,24 @@ fun xarPyPatCanMatchInP(pat: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? {
             val args = pat.second
             when {
                 hn == "or" -> {
-                    return (xarOrSameVarsInP(args, env, stbl) != null &&
+                    return ((xarOrSameVarsInP(args, env, stbl)) != null &&
                         xarPyPatsNoQuoteP(args) != null &&
-                        xarPyPatsCanMatchOrInP(args, env, stbl, isLast) != null)
+                        (xarPyPatsCanMatchOrInP(args, env, stbl, isLast)) != null)
                 }
                 hn == "cons" -> {
                     if (xarProperListLen(args) == 2L) {
                         val (heads, _tail, okF) = xarPyConsFlatten(pat, env, stbl, null)
-                        return (okF != null && xarPyPatsCanMatchInP(heads, env, stbl, true) != null)
+                        return (okF != null && (xarPyPatsCanMatchInP(heads, env, stbl, true)) != null)
                     } else {
                         return null
                     }
                 }
-                xarStrEq2(hn, "list", "vec") != null -> {
+                (xarStrEq2(hn, "list", "vec")) != null -> {
                     return xarPyPatsCanMatchInP(args, env, stbl, true)
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     return (xarProperListLen(args) == xarProperListLen(xarStblGetFieldsIn(hn, env, stbl)) &&
-                        xarPyPatsCanMatchInP(args, env, stbl, true) != null)
+                        (xarPyPatsCanMatchInP(args, env, stbl, true)) != null)
                 }
                 else -> {
                     return null
@@ -3514,7 +3515,7 @@ fun xarPyPatsCanMatchInP(ps: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? {
         ps == null -> {
             return true
         }
-        xarPyPatCanMatchInP(ps.first, env, stbl, isLast) != null -> {
+        (xarPyPatCanMatchInP(ps.first, env, stbl, isLast)) != null -> {
             return xarPyPatsCanMatchInP(ps.second, env, stbl, isLast)
         }
         else -> {
@@ -3533,7 +3534,7 @@ fun xarPyPatsCanMatchOrInP(ps: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? 
         ps.second == null -> {
             return xarPyPatCanMatchInP(ps.first, env, stbl, isLast)
         }
-        xarPyPatCanMatchInP(ps.first, env, stbl, null) != null -> {
+        (xarPyPatCanMatchInP(ps.first, env, stbl, null)) != null -> {
             return xarPyPatsCanMatchOrInP(ps.second, env, stbl, isLast)
         }
         else -> {
@@ -3580,7 +3581,7 @@ fun xarPyMatchAllOkLoop(clauses: Any?, env: Any?, stbl: Any?, isAdt: Any?): Any?
                 (isAdt != null && pat == true && !(allowWild != null)) -> {
                     return null
                 }
-                xarPyPatCanMatchInP(pat, env, stbl, allowWild) != null -> {
+                (xarPyPatCanMatchInP(pat, env, stbl, allowWild)) != null -> {
                     return xarPyMatchAllOkLoop(rem, env, stbl, isAdt)
                 }
                 else -> {
@@ -3677,7 +3678,7 @@ fun xarPyCompilePatIn(pat: Any?, env: Any?, stbl: Any?, guards: Any?, stars: Any
                 nm == "t" -> {
                     return listOf("True", guards, stars, env, gid)
                 }
-                xarAdtZeroFieldInP(pat, env, stbl) != null -> {
+                (xarAdtZeroFieldInP(pat, env, stbl)) != null -> {
                     return listOf(
                         xarLookupPascalIn(nm, env, stbl, xarStblKw(stbl, "py"), "py") + "()",
                         guards,
@@ -3741,7 +3742,7 @@ fun xarPyCompilePatIn(pat: Any?, env: Any?, stbl: Any?, guards: Any?, stars: Any
                         val (tstr, g2, s2, env2, gid2) = xarPyCompilePatIn(tailPat, env1, stbl, g1, s1, gid1, shared)
                         val isW = tstr == "_"
                         val restP = if (isW != null) "*_" else "*" + tstr
-                        val s3 = if (isW != null || xarStrListHasP(s2, tstr) != null) s2 else Pair(tstr, s2)
+                        val s3 = if (isW != null || (xarStrListHasP(s2, tstr)) != null) s2 else Pair(tstr, s2)
                         return listOf("[" + stringJoin(xarAppendFast(ps, listOf(restP)), ", ") + "]", g2, s3, env2, gid2)
                     }
                 }
@@ -3866,7 +3867,7 @@ fun xarEmitPatBinds(bnds: Any?, lvl: Any?, env: Any?, lang: Any?, acc: Any?): An
                 lang == "py" -> {
                     pad + nm + " = " + aexpr + "\n"
                 }
-                xarStrEq2(lang, "js", "ts") != null -> {
+                (xarStrEq2(lang, "js", "ts")) != null -> {
                     pad + "const " + nm + " = " + aexpr + ";\n"
                 }
                 else -> {
@@ -3903,7 +3904,7 @@ fun xarRenderGuardWithBinds(guard: Any?, bnds: Any?, env2: Any?, stbl: Any?, lan
             lang == "py" -> {
                 return "(lambda " + stringJoin(pnames, ", ") + ": " + gstr + ")(" + stringJoin(accs, ", ") + ")"
             }
-            xarStrEq2(lang, "js", "ts") != null -> {
+            (xarStrEq2(lang, "js", "ts")) != null -> {
                 return "((" + stringJoin(pnames, ", ") + ") => " + gstr + ")(" + stringJoin(accs, ", ") + ")"
             }
             else -> {
@@ -3998,7 +3999,7 @@ fun xarFmtIfHdr(pad: String, kw: String, cstr: String, lang: String): String {
             val wc = xarIndentCont(xarWrapPyCond(cstr), pad)
             return pad + kw + " " + wc + ":\n"
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             return pad + kw + " (" + xarIndentCont(cstr, pad) + ") {\n"
         }
         else -> {
@@ -4020,7 +4021,7 @@ fun xarRenderJsRetMatchClauses(scrut: Any?, clauses: Any?, lvl: Any?, env: Any?,
         } else {
             val (pat, hasG, guard, rawBody) = xarSplitMatchClause(cl)
             val body = if (rawBody == null) listOf(null) else rawBody
-            if (xarPatHasOrBindsInP(pat, env, stbl) != null) {
+            if ((xarPatHasOrBindsInP(pat, env, stbl)) != null) {
                 val alts = xarPatExpandOrsIn(pat, env, stbl)
                 if (hasG != null) {
                     return xarRenderIfMatchOrGuarded(
@@ -4095,7 +4096,7 @@ fun xarRenderJsRetMatchClauses(scrut: Any?, clauses: Any?, lvl: Any?, env: Any?,
 // fallback, JS/TS, and Rust fallback.
 fun xarRenderIfMatchClauses(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, lang: Any?, first: Any?, isAdt: Any?, acc: Any?): Any? {
     when {
-        (first != null && acc == null && xarStrEq2(lang, "js", "ts") != null && mode == "ret") -> {
+        (first != null && acc == null && (xarStrEq2(lang, "js", "ts")) != null && mode == "ret") -> {
             return xarRenderJsRetMatchClauses(scrut, clauses, lvl, env, stbl, lang, isAdt, null)
         }
         clauses == null -> {
@@ -4110,7 +4111,7 @@ fun xarRenderIfMatchClauses(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?, e
                                 pad + "else:\n" + xarEmitRetStr("None", mode, lvl + 1L, lang)
                             }
                         }
-                        xarStrEq2(lang, "js", "ts") != null -> {
+                        (xarStrEq2(lang, "js", "ts")) != null -> {
                             if (first != null) {
                                 pad + "return null;\n"
                             } else {
@@ -4140,7 +4141,7 @@ fun xarRenderIfMatchClauses(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?, e
             } else {
                 val (pat, hasG, guard, rawBody) = xarSplitMatchClause(cl)
                 val body = if (rawBody == null) listOf(null) else rawBody
-                if (xarPatHasOrBindsInP(pat, env, stbl) != null) {
+                if ((xarPatHasOrBindsInP(pat, env, stbl)) != null) {
                     val alts = xarPatExpandOrsIn(pat, env, stbl)
                     if (hasG != null) {
                         return xarRenderIfMatchOrGuarded(
@@ -4288,7 +4289,7 @@ fun xarRustPatOkInP(pat: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? {
             return (nm == "_" ||
                 nm == "nil" ||
                 nm == "t" ||
-                xarAdtZeroFieldInP(pat, env, stbl) != null ||
+                (xarAdtZeroFieldInP(pat, env, stbl)) != null ||
                 isLast != null)
         }
         !pairp(pat) -> {
@@ -4302,11 +4303,12 @@ fun xarRustPatOkInP(pat: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? {
             val args = pat.second
             when {
                 hn == "or" -> {
-                    return (xarOrSameVarsInP(args, env, stbl) != null && xarRustPatsOkInP(args, env, stbl, isLast) != null)
+                    return ((xarOrSameVarsInP(args, env, stbl)) != null &&
+                        (xarRustPatsOkInP(args, env, stbl, isLast)) != null)
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     return (xarProperListLen(args) == xarProperListLen(xarStblGetFieldsIn(hn, env, stbl)) &&
-                        xarRustPatsOkInP(args, env, stbl, true) != null)
+                        (xarRustPatsOkInP(args, env, stbl, true)) != null)
                 }
                 else -> {
                     return null
@@ -4325,7 +4327,7 @@ fun xarRustPatsOkInP(ps: Any?, env: Any?, stbl: Any?, isLast: Any?): Any? {
         ps == null -> {
             return true
         }
-        xarRustPatOkInP(ps.first, env, stbl, isLast) != null -> {
+        (xarRustPatOkInP(ps.first, env, stbl, isLast)) != null -> {
             return xarRustPatsOkInP(ps.second, env, stbl, isLast)
         }
         else -> {
@@ -4346,7 +4348,7 @@ fun xarRustMatchAllOkInP(clauses: Any?, env: Any?, stbl: Any?): Any? {
             return null
         } else {
             val (pat, hasG, _g, _b) = xarSplitMatchClause(cl)
-            if (xarRustPatOkInP(pat, env, stbl, (rem == null || hasG != null)) != null) {
+            if ((xarRustPatOkInP(pat, env, stbl, (rem == null || hasG != null))) != null) {
                 return xarRustMatchAllOkInP(rem, env, stbl)
             } else {
                 return null
@@ -4383,7 +4385,7 @@ fun xarRustCompilePatIn(pat: Any?, env: Any?, stbl: Any?, shared: Any?): Any? {
                 nm == "t" -> {
                     return Pair("true", env)
                 }
-                xarAdtZeroFieldInP(pat, env, stbl) != null -> {
+                (xarAdtZeroFieldInP(pat, env, stbl)) != null -> {
                     val (ak, _bk, _m, tmod) = xarResolveAdtVar(nm, env, stbl)
                     val kw = xarStblKw(stbl, "rust")
                     val sname = xarLookupPascalIn(nm, env, stbl, kw, "rust")
@@ -4426,7 +4428,7 @@ fun xarRustCompilePatIn(pat: Any?, env: Any?, stbl: Any?, shared: Any?): Any? {
                         sname
                     }
                 }
-                if (ak == null && xarStblHasInP(hn, env, stbl) != null) {
+                if (ak == null && (xarStblHasInP(hn, env, stbl)) != null) {
                     return xarRustCompileStructPat(sname, xarStblGetFieldsIn(hn, env, stbl), args, env, stbl, shared, kw)
                 } else {
                     val (ps, env2) = xarRustCompilePatListIn(args, env, stbl, shared, null)

@@ -1836,6 +1836,8 @@ xae_t12_fv_binder_head_p(S) ->
         (S =:= "par-let") orelse
         (S =:= "bind") orelse
         (S =:= "mv-let") orelse
+        (S =:= "if-some") orelse
+        (S =:= "when-some") orelse
         (S =:= "case") orelse
         (S =:= "match") orelse
         (S =:= "recv-match") orelse
@@ -2555,30 +2557,61 @@ xae_t12_fv_push_binder(E, Sc, Smap, Rem) ->
                     Smap,
                     xae_t12_fv_push_inits_seq(Bs, Sc, xae_t12_fv_push_body(al_cdr(al_cdr(E)), Nsc, Rem))
                 );
-                false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
-                    true -> xae_t12_fv_push_var_specs(
-                        Bs,
-                        Nsc,
-                        Smap,
-                        al_cons(al_cons(case al_pairp(al_cdr(al_cdr(E))) of
-                            true -> al_car(al_cdr(al_cdr(E)));
-                            false -> nil
-                        end, Sc), xae_t12_fv_push_body(
-                            case al_pairp(al_cdr(al_cdr(E))) of
-                                true -> al_cdr(al_cdr(al_cdr(E)));
+                false -> case ((Hs =:= "if-some") orelse (Hs =:= "when-some")) of
+                    true -> Sbs = case ((is_list(Bs) andalso Bs =/= []) andalso is_atom(al_car(Bs))) of
+                        true -> [Bs];
+                        false -> Bs
+                    end,
+                    Snsc = xae_t12_fv_add_names(Sbs, Sc),
+                    Rest = al_cdr(al_cdr(E)),
+                    ThenEs = case (Hs =:= "if-some") of
+                        true ->
+                            case (is_list(Rest) andalso Rest =/= []) of
+                                true -> [al_car(Rest)];
                                 false -> nil
-                            end,
-                            Nsc,
-                            Rem
-                        ))
+                            end;
+                        false -> Rest
+                    end,
+                    ElseEs = case ((Hs =:= "if-some") andalso (is_list(Rest) andalso Rest =/= [])) of
+                        true -> al_cdr(Rest);
+                        false -> nil
+                    end,
+                    xae_t12_fv_push_bnd_specs(
+                        Sbs,
+                        Sc,
+                        true,
+                        Smap,
+                        xae_t12_fv_push_inits_seq(
+                            Sbs,
+                            Sc,
+                            xae_t12_fv_push_body(ThenEs, Snsc, xae_t12_fv_push_body(ElseEs, Sc, Rem))
+                        )
                     );
-                    false -> case (Hs =:= "cond") of
-                        true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 0, Smap, Rem);
-                        false -> case (Hs =:= "case") of
-                            true -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Smap, Rem));
-                            false -> case (Hs =:= "recv-match") of
-                                true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 2, Smap, Rem);
-                                false -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Smap, Rem))
+                    false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
+                        true -> xae_t12_fv_push_var_specs(
+                            Bs,
+                            Nsc,
+                            Smap,
+                            al_cons(al_cons(case al_pairp(al_cdr(al_cdr(E))) of
+                                true -> al_car(al_cdr(al_cdr(E)));
+                                false -> nil
+                            end, Sc), xae_t12_fv_push_body(
+                                case al_pairp(al_cdr(al_cdr(E))) of
+                                    true -> al_cdr(al_cdr(al_cdr(E)));
+                                    false -> nil
+                                end,
+                                Nsc,
+                                Rem
+                            ))
+                        );
+                        false -> case (Hs =:= "cond") of
+                            true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 0, Smap, Rem);
+                            false -> case (Hs =:= "case") of
+                                true -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Smap, Rem));
+                                false -> case (Hs =:= "recv-match") of
+                                    true -> xae_t12_fv_push_clauses(al_cdr(E), Sc, 2, Smap, Rem);
+                                    false -> al_cons(al_cons(Bs, Sc), xae_t12_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Smap, Rem))
+                                end
                             end
                         end
                     end
@@ -4022,23 +4055,50 @@ xae_t12_sc_push(X, Hs, Env, Stk, Smap) ->
                 xae_t12_sc_push_seq(xae_t12_nth_or(1, X), Env, xae_t12_tail(2, X), Stk),
                 Smap
             );
-            false -> case (Hs =:= "lambda") of
-                true -> xae_t12_sc_push_lam(xae_t12_nth_or(1, X), xae_t12_tail(2, X), Env, Stk, Smap);
-                false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
-                    true -> Benv = xae_t12_sc_env_add(xae_t12_nth_or(1, X), Env),
-                    xae_t12_sc_push_var_specs(
-                        xae_t12_nth_or(1, X),
-                        Benv,
-                        al_cons(al_cons(xae_t12_nth_or(2, X), Env), xae_t12_sc_push_list(xae_t12_tail(3, X), Benv, Stk)),
-                        Smap
-                    );
-                    false -> case (Hs =:= "match") of
-                        true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_cls(xae_t12_tail(2, X), Env, Stk, Smap));
-                        false -> case (Hs =:= "recv-match") of
-                            true -> xae_t12_sc_push_cls(al_cdr(X), Env, Stk, Smap);
-                            false -> case (Hs =:= "case") of
-                                true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_case(xae_t12_tail(2, X), Env, Stk));
-                                false -> xae_t12_sc_push_list(X, Env, Stk)
+            false -> case ((Hs =:= "if-some") orelse (Hs =:= "when-some")) of
+                true -> Bs0 = xae_t12_nth_or(1, X),
+                Sbs = case ((is_list(Bs0) andalso Bs0 =/= []) andalso is_atom(al_car(Bs0))) of
+                    true -> [Bs0];
+                    false -> Bs0
+                end,
+                Rest = xae_t12_tail(2, X),
+                ThenEs = case (Hs =:= "if-some") of
+                    true ->
+                        case (is_list(Rest) andalso Rest =/= []) of
+                            true -> [al_car(Rest)];
+                            false -> nil
+                        end;
+                    false -> Rest
+                end,
+                ElseEs = case ((Hs =:= "if-some") andalso (is_list(Rest) andalso Rest =/= [])) of
+                    true -> al_cdr(Rest);
+                    false -> nil
+                end,
+                xae_t12_sc_push_bnd_specs(
+                    Sbs,
+                    Env,
+                    true,
+                    xae_t12_sc_push_seq(Sbs, Env, ThenEs, xae_t12_sc_push_list(ElseEs, Env, Stk)),
+                    Smap
+                );
+                false -> case (Hs =:= "lambda") of
+                    true -> xae_t12_sc_push_lam(xae_t12_nth_or(1, X), xae_t12_tail(2, X), Env, Stk, Smap);
+                    false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
+                        true -> Benv = xae_t12_sc_env_add(xae_t12_nth_or(1, X), Env),
+                        xae_t12_sc_push_var_specs(
+                            xae_t12_nth_or(1, X),
+                            Benv,
+                            al_cons(al_cons(xae_t12_nth_or(2, X), Env), xae_t12_sc_push_list(xae_t12_tail(3, X), Benv, Stk)),
+                            Smap
+                        );
+                        false -> case (Hs =:= "match") of
+                            true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_cls(xae_t12_tail(2, X), Env, Stk, Smap));
+                            false -> case (Hs =:= "recv-match") of
+                                true -> xae_t12_sc_push_cls(al_cdr(X), Env, Stk, Smap);
+                                false -> case (Hs =:= "case") of
+                                    true -> al_cons(al_cons(xae_t12_nth_or(1, X), Env), xae_t12_sc_push_case(xae_t12_tail(2, X), Env, Stk));
+                                    false -> xae_t12_sc_push_list(X, Env, Stk)
+                                end
                             end
                         end
                     end
@@ -4465,15 +4525,22 @@ xae_t12_sc_chk_node(X, Hs, Env, Smap) ->
             true -> xae_t12_sc_chk_let(xae_t12_nth_or(1, X), Hs, al_car(Env), Smap, Tps);
             false -> case (Hs =:= "let*") of
                 true -> xae_t12_sc_chk_seq(xae_t12_nth_or(1, X), al_car(Env), Smap, Tps);
-                false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
-                    true -> xae_t12_sc_chk_vars(
-                        xae_t12_nth_or(1, X),
-                        Hs,
-                        xae_t12_fv_add_names(xae_t12_nth_or(1, X), al_car(Env)),
-                        Smap,
-                        Tps
-                    );
-                    false -> true
+                false -> case ((Hs =:= "if-some") orelse (Hs =:= "when-some")) of
+                    true -> Bs = xae_t12_nth_or(1, X),
+                    case ((is_list(Bs) andalso Bs =/= []) andalso al_pairp(al_car(Bs))) of
+                        true -> xae_t12_sc_chk_seq(Bs, al_car(Env), Smap, Tps);
+                        false -> true
+                    end;
+                    false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
+                        true -> xae_t12_sc_chk_vars(
+                            xae_t12_nth_or(1, X),
+                            Hs,
+                            xae_t12_fv_add_names(xae_t12_nth_or(1, X), al_car(Env)),
+                            Smap,
+                            Tps
+                        );
+                        false -> true
+                    end
                 end
             end
         end

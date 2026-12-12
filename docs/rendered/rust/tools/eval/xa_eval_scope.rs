@@ -471,7 +471,7 @@ pub fn xae_mod_import_binds(body: Val, modmap: HashMap<String, Vec<Val>>, uses: 
         } else {
             xae_mod_parse_imp_opts(tail(tail(f)), tname, al_at(mrec, 0), None, HashMap::new(), None)
         };
-        let ks = if (opts.is_none() || (!(al_at(opts, 0)).is_none())) {
+        let ks = if (opts.is_none() || (!((al_at(opts, 0)).is_none()))) {
             None
         } else {
             map_keys((if al_truthy(&(al_at(opts, 2))) { al_at(opts, 1) } else { al_at(mrec, 0) }))

@@ -8426,6 +8426,75 @@ function xavAirNegGroup51() {
       [1n, 4n, 5n],
       [19n, 5n],
       [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-avx2-vinserti128-imm2",
+      "xfn_avx2_1",
+      0n,
+      true,
+      [0n, "xfn_avx2_1"],
+      [257n, 0n, 1n, 2n, 2n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-avx2-vextracti128-imm2",
+      "xfn_avx2_2",
+      0n,
+      true,
+      [0n, "xfn_avx2_2"],
+      [258n, 0n, 1n, 2n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-avx2-vpsrlq-imm256",
+      "xfn_avx2_3",
+      0n,
+      true,
+      [0n, "xfn_avx2_3"],
+      [253n, 0n, 1n, 256n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-avx2-vmovq-frame-escape",
+      "xfn_avx2_4",
+      0n,
+      true,
+      [0n, "xfn_avx2_4"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [259n, 0n, 5n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-avx2-vmovq-raw-root",
+      "xfn_avx2_5",
+      1n,
+      true,
+      [0n, "xfn_avx2_5"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [12n, 4n, 8n],
+      [142n, 5n, -16n, 7n],
+      [4n, 0n, 8n],
+      [260n, 0n, 1n],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-avx2-op261-oob",
+      "xfn_avx2_6",
+      0n,
+      true,
+      [0n, "xfn_avx2_6"],
+      [261n, 0n, 1n],
+      [21n]
     )
   ];
 }

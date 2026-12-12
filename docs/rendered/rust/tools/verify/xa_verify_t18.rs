@@ -28,10 +28,10 @@ pub fn xan_t18_ref_container_app_p(ty: Val, norm_amap: Val, tp_set: Val) -> Val 
         let bs = xan_unbang_type_str(head(ty));
         let n = xan_proper_list_len(tail(ty));
         if (((bs == "list") || (bs == "pvec")) && (n == 1)) {
-            (!(xan_t12_type_refine_in(head(tail(ty)), norm_amap, tp_set)).is_none())
+            (!((xan_t12_type_refine_in(head(tail(ty)), norm_amap, tp_set)).is_none()))
         } else if ((bs == "vec") && ((n == 1) || (n == 2))) {
             (
-                (!(xan_t12_type_refine_in(head(tail(ty)), norm_amap, tp_set)).is_none()) &&
+                (!((xan_t12_type_refine_in(head(tail(ty)), norm_amap, tp_set)).is_none())) &&
                 (
                     (n == 1) ||
                     (!(al_truthy(&(xan_t12_mentions_refine_loop(vec![nth(2, ty)], norm_amap, tp_set)))))
@@ -40,7 +40,7 @@ pub fn xan_t18_ref_container_app_p(ty: Val, norm_amap: Val, tp_set: Val) -> Val 
         } else if ((bs == "map") && (n == 2)) {
             (
                 (!(al_truthy(&(xan_t12_mentions_refine_loop(vec![head(tail(ty))], norm_amap, tp_set))))) &&
-                (!(xan_t12_type_refine_in(nth(2, ty), norm_amap, tp_set)).is_none())
+                (!((xan_t12_type_refine_in(nth(2, ty), norm_amap, tp_set)).is_none()))
             )
         } else {
             None
@@ -300,7 +300,7 @@ fn xan_t18_prove_known_elems(eids: Val, fallback_k: Val, ref_k: Val, st: Val, ge
 /// Walk a finite container term DAG in `st` and prove `ref-k` on every element; fails closed on opaque terms.
 // local
 fn xan_t18_walk_known_container(vid: Val, ak: Val, exp_k: Val, ref_k: Val, st: Val, genv: Val, desc: Val, fuel: Val) -> Val {
-    if ((fuel <= 0) || (!(al_at(st, 1)).contains_key(vid))) {
+    if ((fuel <= 0) || (!((al_at(st, 1)).contains_key(vid)))) {
         cons(
             None,
             concat("Cannot discharge element refinement in ", desc, ": container has unrefined type ", ak.to_string())
@@ -1692,10 +1692,10 @@ fn xan_t18_rec_nonnil_p(ty: Val) -> bool {
         symbolp(ty) &&
         (
             (!ty.is_none()) &&
-            (!(member(
+            (!((member(
                 string_downcase(ty.to_string()),
                 vec!["i64", "fixnum", "int", "integer", "num", "number", "f64", "str", "string", "sym", "symbol"]
-            )).is_none())
+            )).is_none()))
         )
     )
 }

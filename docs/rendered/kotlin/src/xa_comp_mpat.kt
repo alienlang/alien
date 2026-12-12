@@ -40,7 +40,7 @@ fun xaMpatRecItems(args: Any?, acc: Any?): Any? {
         pairp(args) == null -> {
             error("Match error: &open must end a record pattern")
         }
-        xaRecSymIsP(args.first, "&open") != null -> {
+        (xaRecSymIsP(args.first, "&open")) != null -> {
             if (args.second == null) {
                 return Pair(reverse(acc), true)
             } else {
@@ -62,7 +62,7 @@ fun xaMpatBadField(it: Any?): Any? {
 fun xaMpatTnilP(x: Any?): Any? {
     return (x == null ||
         x == true ||
-        (symbolp(x) && xaStrIn(stringDowncase(x.toString()), "t", "nil") != null))
+        (symbolp(x) && (xaStrIn(stringDowncase(x.toString()), "t", "nil")) != null))
 }
 
 // Rejects a pun or a defaulted binder that would bind `t` or `nil`.
@@ -101,7 +101,7 @@ fun xaMpatParseField(it: Any?): Any? {
             }
             n == 1L -> {
                 val nm = stringDowncase(sub(kstr, 1L, kstr.size))
-                if (xaStrIn(nm, "t", "nil") != null) {
+                if ((xaStrIn(nm, "t", "nil")) != null) {
                     return xaMpatTnilErr(it, kstr, nm)
                 } else {
                     return listOf(kstr, "req", stringToSymbol(nm), null, true)
@@ -110,10 +110,10 @@ fun xaMpatParseField(it: Any?): Any? {
             (n == 2L && (xaRecSymIsP(nth(1L, it), ":opt")) == null) -> {
                 return listOf(kstr, "req", nth(1L, it), null)
             }
-            (n == 3L && xaRecSymIsP(nth(1L, it), ":opt") != null) -> {
+            (n == 3L && (xaRecSymIsP(nth(1L, it), ":opt")) != null) -> {
                 return listOf(kstr, "opt", nth(2L, it), null)
             }
-            (n == 4L && xaRecSymIsP(nth(1L, it), ":opt") != null) -> {
+            (n == 4L && (xaRecSymIsP(nth(1L, it), ":opt")) != null) -> {
                 return xaMpatParseDflt(it, kstr)
             }
             else -> {
@@ -246,15 +246,15 @@ fun xaMpatChkVarBinders(fs: Any?, stbl: Any?): Any? {
         fs == null -> {
             return true
         }
-        run {
+        (run {
             val f = fs.first
-            ((nth(4L, f) != null || nth(1L, f) == "dflt") &&
+            (((nth(4L, f)) != null || nth(1L, f) == "dflt") &&
                 symbolp(nth(2L, f)) &&
                 (nth(2L, f)) != null &&
                 pairp(xaSbGetVal("__data_var:" + stringDowncase((nth(2L, f)).toString()), stbl)))
-        } != null -> {
+        }) != null -> {
             val f = fs.first
-            if (nth(4L, f) != null) {
+            if ((nth(4L, f)) != null) {
                 error("Match error: record pattern pun (" + f.first + ") names a variant; write (" + f.first + " name)")
             } else {
                 error("Match error: record pattern default for " + f.first + " needs a binder or _ (a variant is not a binder)")
@@ -434,7 +434,7 @@ fun xaMpatRecompose(data: Any?, kids: Any?): Any? {
         }
         kind == "rec" -> {
             val items = xaMpatFieldItems(nth(2L, data), kids, null)
-            return Pair(nth(1L, data), if (nth(3L, data) != null) xaAppendFast(items, listOf("&open")) else items)
+            return Pair(nth(1L, data), if ((nth(3L, data)) != null) xaAppendFast(items, listOf("&open")) else items)
         }
         else -> {
             return Pair(nth(1L, data), kids)
@@ -560,25 +560,25 @@ fun xaMpatTtPrim(nm: Any?, v: Any?): Any? {
         nm == "any" -> {
             return true
         }
-        xaStrIn(nm, "i64", "fixnum") != null -> {
+        (xaStrIn(nm, "i64", "fixnum")) != null -> {
             return xaMpatFixTest(v)
         }
-        xaStrIn(nm, "int", "integer") != null -> {
+        (xaStrIn(nm, "int", "integer")) != null -> {
             return listOf("and", listOf("__xa_b_numberp", v), listOf("__xa_b_not", listOf("__xa_b_f64p", v)))
         }
-        xaStrIn(nm, "num", "number") != null -> {
+        (xaStrIn(nm, "num", "number")) != null -> {
             return listOf("or", listOf("__xa_b_numberp", v), listOf("__xa_b_f64p", v))
         }
-        xaStrIn(nm, "f64", "float") != null -> {
+        (xaStrIn(nm, "f64", "float")) != null -> {
             return listOf("__xa_b_f64p", v)
         }
-        xaStrIn(nm, "str", "string") != null -> {
+        (xaStrIn(nm, "str", "string")) != null -> {
             return listOf("__xa_b_stringp", v)
         }
-        xaStrIn(nm, "sym", "symbol") != null -> {
+        (xaStrIn(nm, "sym", "symbol")) != null -> {
             return listOf("__xa_b_symbolp", v)
         }
-        xaStrIn(nm, "bool", "boolean") != null -> {
+        (xaStrIn(nm, "bool", "boolean")) != null -> {
             return listOf("or", listOf("__xa_b_eq", v, listOf("quote", true)), listOf("__xa_b_null", v))
         }
         nm == "nil" -> {
@@ -590,19 +590,19 @@ fun xaMpatTtPrim(nm: Any?, v: Any?): Any? {
         nm == "pair" -> {
             return listOf("__xa_b_pairp", v)
         }
-        xaStrIn(nm, "vec", "vector", "tuple") != null -> {
+        (xaStrIn(nm, "vec", "vector", "tuple")) != null -> {
             return listOf("__xa_b_vecp", v)
         }
         nm == "map" -> {
             return listOf("__xa_b_mapp", v)
         }
-        xaStrIn(nm, "fn", "function") != null -> {
+        (xaStrIn(nm, "fn", "function")) != null -> {
             return listOf("__xa_b_functionp", v)
         }
-        xaStrIn(
+        (xaStrIn(
             nm, "slice", "strbuf", "ext-bytes", "pid", "future", "pvec", "i64-vec",
             "f64-vec", "f32-vec", "i32-vec", "u8-vec"
-        ) != null -> {
+        )) != null -> {
             return xaInlineTypeGuardBase(v, nm, null)
         }
         else -> {
@@ -685,16 +685,16 @@ fun xaMpatRefineFormP(rt: Any?): Any? {
         symbolp(nth(1L, rt)) &&
         (nth(1L, rt)) != null &&
         pairp(nth(2L, rt)) &&
-        run {
+        (run {
             val s = stringDowncase(rt.first.toString())
             (xaRefParamHeadP(s) == null && (xaBuiltinTypeNameP(s) != null || xaNumPrimNameP(s) != null))
-        } != null)
+        }) != null)
 }
 
 // Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
 fun xaMpatTtRecStart(rt: Any?, v: Any?, stbl: Any?, gid: Any?, kstk: Any?): Any? {
     val pr = xaRecParse(rt)
-    val fr = listOf("rec", v, nth(0L, pr), null, null, 0L, null, !(nth(1L, pr) != null), null)
+    val fr = listOf("rec", v, nth(0L, pr), null, null, 0L, null, !((nth(1L, pr)) != null), null)
     return xaMpatTtRecNext(fr, stbl, gid, kstk)
 }
 
@@ -732,7 +732,7 @@ fun xaMpatTtRecDone(fr: Any?): Any? {
     val v = nth(1L, fr)
     val conj = nth(3L, fr)
     val cnt = xaMpatCountExpr(nth(5L, fr), nth(6L, fr))
-    val conj2 = if (nth(7L, fr) != null) Pair(listOf("__xa_b_fx=", xaMpatMany(listOf("__xa_b_map-len", v)), cnt), conj) else conj
+    val conj2 = if ((nth(7L, fr)) != null) Pair(listOf("__xa_b_fx=", xaMpatMany(listOf("__xa_b_map-len", v)), cnt), conj) else conj
     val body = xaMacMkAnd(reverse(conj2))
     if ((nth(4L, fr)) == null && body == true) {
         return listOf("__xa_b_mapp", v)
@@ -818,10 +818,10 @@ fun xaMpatTtEval(rt: Any?, v: Any?, stbl: Any?, gid: Any?, kstk: Any?): Any? {
                 xaMpatRefineFormP(rt) != null -> {
                     return xaMpatTtEval(rt.first, v, stbl, gid, kstk)
                 }
-                xaStrIn(
+                (xaStrIn(
                     hs, "vec", "vector", "list", "map", "pvec", "pair", "tuple", "pid",
                     "future", "fn", "function"
-                ) != null -> {
+                )) != null -> {
                     return xaMpatTtCont(xaMpatTtPrim(hs, v), stbl, gid, kstk)
                 }
                 else -> {
@@ -1062,13 +1062,13 @@ fun xaMpatRawtNonnilLoop(stk: Any?, stbl: Any?, tps: Any?): Any? {
             symbolp(rt) -> {
                 val nm = stringDowncase(rt.toString())
                 if ((tps == null || (xaSbHasP(nm, tps)) == null) &&
-                    (xaStrIn(
+                    ((xaStrIn(
                             nm, "i64", "fixnum", "int", "integer", "num", "number", "f64", "float",
                             "str", "string", "pair", "vec", "vector", "tuple", "pvec", "map", "fn",
                             "function", "slice", "strbuf", "ext-bytes", "pid", "future", "i64-vec",
                             "f64-vec", "f32-vec", "i32-vec", "u8-vec"
-                        ) != null ||
-                        xaMpatNomInStblP(nm, stbl) != null)) {
+                        )) != null ||
+                        (xaMpatNomInStblP(nm, stbl)) != null)) {
                     return xaMpatRawtNonnilLoop(rem, stbl, tps)
                 } else {
                     return null
@@ -1104,18 +1104,18 @@ fun xaMpatRawtNonnilLoop(stk: Any?, stbl: Any?, tps: Any?): Any? {
                             return null
                         }
                     }
-                    xaStrIn(
+                    (xaStrIn(
                         hs, "vec", "vector", "map", "pvec", "pair", "tuple", "pid", "future", "fn",
                         "function", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "!vec",
                         "!map", "!i64-vec", "!f64-vec", "!f32-vec", "!i32-vec", "!u8-vec", "&vec",
                         "&map", "&i64-vec", "&f64-vec", "&f32-vec", "&i32-vec", "&u8-vec"
-                    ) != null -> {
+                    )) != null -> {
                         return xaMpatRawtNonnilLoop(rem, stbl, tps)
                     }
                     xaMpatRefineFormP(rt) != null -> {
                         return xaMpatRawtNonnilLoop(Pair(rt.first, rem), stbl, tps)
                     }
-                    xaMpatNomInStblP(hs, stbl) != null -> {
+                    (xaMpatNomInStblP(hs, stbl)) != null -> {
                         return xaMpatRawtNonnilLoop(rem, stbl, tps)
                     }
                     else -> {
@@ -1149,7 +1149,7 @@ fun xaMpatRejectsNilP(p: Any?, allowAdt: Any?, stbl: Any?): Any? {
             val s = stringDowncase(p.toString())
             return (s == "t" ||
                 (allowAdt != null &&
-                    !(xaStrIn(s, "nil", "_") != null) &&
+                    !((xaStrIn(s, "nil", "_")) != null) &&
                     pairp(xaSbGetVal("__data_var:" + s, stbl))))
         }
         pairp(p) -> {
@@ -1158,7 +1158,7 @@ fun xaMpatRejectsNilP(p: Any?, allowAdt: Any?, stbl: Any?): Any? {
                 hn == "quote" -> {
                     return (pairp(p.second) && (nth(1L, p)) != null)
                 }
-                (hn == "__xa_vec_lit" || xaStrIn(hn, "cons", "vec", "record") != null) -> {
+                (hn == "__xa_vec_lit" || (xaStrIn(hn, "cons", "vec", "record")) != null) -> {
                     return true
                 }
                 hn == "list" -> {
@@ -1166,7 +1166,7 @@ fun xaMpatRejectsNilP(p: Any?, allowAdt: Any?, stbl: Any?): Any? {
                 }
                 hn == ":" -> {
                     if (xaProperListP(p) != null && xaListLen(p) == 3L) {
-                        if (xaMpatRawtNonnilP(nth(2L, p), stbl) != null) {
+                        if ((xaMpatRawtNonnilP(nth(2L, p), stbl)) != null) {
                             return true
                         } else {
                             return xaMpatRejectsNilP(nth(1L, p), allowAdt, stbl)
@@ -1196,7 +1196,7 @@ fun xaMpatSrtFieldsLoop(items: Any?, acc: Any?): Any? {
         !pairp(items) -> {
             return null
         }
-        xaRecSymIsP(items.first, "&open") != null -> {
+        (xaRecSymIsP(items.first, "&open")) != null -> {
             if (items.second == null || (items.second.second == null && symbolp(nth(1L, items)))) {
                 return reverse(acc)
             } else {
@@ -1215,7 +1215,7 @@ fun xaMpatSrtFieldsLoop(items: Any?, acc: Any?): Any? {
                     n == 2L -> {
                         return xaMpatSrtFieldsLoop(items.second, Pair(listOf(kstr, true, nth(1L, it)), acc))
                     }
-                    (n == 3L && xaRecSymIsP(nth(1L, it), ":opt") != null) -> {
+                    (n == 3L && (xaRecSymIsP(nth(1L, it), ":opt")) != null) -> {
                         return xaMpatSrtFieldsLoop(items.second, Pair(listOf(kstr, null, nth(2L, it)), acc))
                     }
                     else -> {
@@ -1233,7 +1233,7 @@ fun xaMpatSrtFieldsLoop(items: Any?, acc: Any?): Any? {
 fun xaMpatSrtRec(srt: Any?): Any? {
     if (xaRecTypeP(srt) != null && xaProperListP(srt) != null) {
         val fs = xaMpatSrtFieldsLoop(srt.second, null)
-        if (fs != null || srt.second == null || xaRecSymIsP(srt.second.first, "&open") != null) {
+        if (fs != null || srt.second == null || (xaRecSymIsP(srt.second.first, "&open")) != null) {
             return Pair(true, fs)
         } else {
             return null
@@ -1250,15 +1250,15 @@ fun xaMpatFieldHkind(f: Any?, closed: Any?, top: Any?, ctx: Any?): Any? {
     val mode = nth(1L, f)
     val rinfo = if (top != null) nth(4L, ctx) else null
     val rf = if (pairp(rinfo) && rinfo.second != null) xaRecFieldOf(rinfo.second, kstr) else null
-    val fnn = (rf != null && xaMpatRawtNonnilP(nth(2L, rf), nth(3L, ctx)) != null)
-    val freq = (fnn != null && nth(1L, rf) != null)
+    val fnn = (rf != null && (xaMpatRawtNonnilP(nth(2L, rf), nth(3L, ctx))) != null)
+    val freq = (fnn != null && (nth(1L, rf)) != null)
     when {
         mode == "req" -> {
             when {
                 freq != null -> {
                     return "always"
                 }
-                xaMpatRejectsNilP(nth(2L, f), nth(2L, ctx), nth(3L, ctx)) != null -> {
+                (xaMpatRejectsNilP(nth(2L, f), nth(2L, ctx), nth(3L, ctx))) != null -> {
                     return "skip"
                 }
                 fnn != null -> {
@@ -1349,7 +1349,7 @@ fun xaMpatPcFields(fs: Any?, m: Any?, msdx: Any?, top: Any?, closed: Any?, rsum:
 // per-field probe items and the closed count test.
 fun xaMpatPcRecord(p: Any?, v: Any?, sdx: Any?, top: Any?, rem: Any?, steps: Any?, gid: Any?, ctx: Any?): Any? {
     val pr = xaMpatParseRec(p)
-    val closed = !(nth(1L, pr) != null)
+    val closed = !((nth(1L, pr)) != null)
     val rsum = xaMpatSummary(p, nth(2L, ctx), nth(3L, ctx))
     val sm = if (top != null) nth(6L, ctx) else null
     val steps1 = run {
@@ -1378,7 +1378,7 @@ fun xaMpatPcField(it: Any?, rem: Any?, steps: Any?, dflts: Any?, gid: Any?, ctx:
     val msdx = nth(3L, it)
     val rk = nth(4L, it)
     val hk = nth(5L, it)
-    val pri = if (nth(6L, it) != null) nth(1L, ctx) else null
+    val pri = if ((nth(6L, it)) != null) nth(1L, ctx) else null
     val cached = nth(7L, it)
     val hkd = nth(8L, it)
     val deferP = nth(9L, it)
@@ -1474,7 +1474,7 @@ fun xaMpatPcPat(it: Any?, rem: Any?, steps: Any?, outs: Any?, gid: Any?, ctx: An
     val stbl = nth(3L, ctx)
     val hn = xaMpatHn(p)
     when {
-        xaMacPatVarSymP(p, allowAdt, stbl) != null -> {
+        (xaMacPatVarSymP(p, allowAdt, stbl)) != null -> {
             return listOf(rem, steps, Pair(listOf(p, v, sdx), outs), gid)
         }
         xaMpatWildP(p) != null -> {
@@ -1792,7 +1792,7 @@ fun xaMpatMsrc(sdxl: Any?, i: Any?, acc: Any?): Any? {
         return Pair("__xa_msrc", reverse(acc))
     } else {
         val d = nth(i, sdxl.first)
-        return xaMpatMsrc(sdxl.second, i, if (xaMpatMemberEqualP(d, acc) != null) acc else Pair(d, acc))
+        return xaMpatMsrc(sdxl.second, i, if ((xaMpatMemberEqualP(d, acc)) != null) acc else Pair(d, acc))
     }
 }
 
@@ -1859,7 +1859,7 @@ fun xaMpatNeededBinds(steps: Any?, need: Any?, acc: Any?): Any? {
         steps == null -> {
             return acc
         }
-        (steps.first.first == "b" && xaSbHasP((nth(1L, steps.first)).toString(), need) != null) -> {
+        (steps.first.first == "b" && (xaSbHasP((nth(1L, steps.first)).toString(), need)) != null) -> {
             return xaMpatNeededBinds(
                 steps.second,
                 xaMpatSymsIn(listOf(nth(2L, steps.first)), need),
@@ -2029,7 +2029,7 @@ fun xaMpatMvArm(alts: Any?, vnames: Any?, nv: Any?, hasg: Any?, guard: Any?, bod
 
 // True for an irrefutable sub-pattern: a binder or `_`.
 fun xaMpatIrrefP(p: Any?, allowAdt: Any?, stbl: Any?): Any? {
-    return (xaMpatWildP(p) != null || xaMacPatVarSymP(p, allowAdt, stbl) != null)
+    return (xaMpatWildP(p) != null || (xaMacPatVarSymP(p, allowAdt, stbl)) != null)
 }
 
 // True when every pattern of `ps` is irrefutable.
@@ -2038,7 +2038,7 @@ fun xaMpatAllIrrefP(ps: Any?, allowAdt: Any?, stbl: Any?): Any? {
         ps == null -> {
             return true
         }
-        xaMpatIrrefP(ps.first, allowAdt, stbl) != null -> {
+        (xaMpatIrrefP(ps.first, allowAdt, stbl)) != null -> {
             return xaMpatAllIrrefP(ps.second, allowAdt, stbl)
         }
         else -> {
@@ -2065,10 +2065,10 @@ fun xaMpatSumAtom(p: Any?): Any? {
         numberp(p) -> {
             return listOf("lit", if (xaFixnumFits(p) != null) "fix" else "big")
         }
-        (symbolp(p) && xaStrIn(stringDowncase(p.toString()), "nil") != null) -> {
+        (symbolp(p) && (xaStrIn(stringDowncase(p.toString()), "nil")) != null) -> {
             return listOf("nil")
         }
-        (symbolp(p) && xaStrIn(stringDowncase(p.toString()), "t") != null) -> {
+        (symbolp(p) && (xaStrIn(stringDowncase(p.toString()), "t")) != null) -> {
             return listOf("t")
         }
         xaMpatHn(p) == "quote" -> {
@@ -2124,7 +2124,7 @@ fun xaMpatSumNominal(hn: Any?, args: Any?, allowAdt: Any?, stbl: Any?): Any? {
 fun xaMpatSumEval(p: Any?, allowAdt: Any?, stbl: Any?, kstk: Any?): Any? {
     val hn = xaMpatHn(p)
     when {
-        xaMpatIrrefP(p, allowAdt, stbl) != null -> {
+        (xaMpatIrrefP(p, allowAdt, stbl)) != null -> {
             return xaMpatSumCont(listOf("w"), allowAdt, stbl, kstk)
         }
         (symbolp(p) &&
@@ -2174,13 +2174,13 @@ fun xaMpatSumEval(p: Any?, allowAdt: Any?, stbl: Any?, kstk: Any?): Any? {
         hn == "record" -> {
             val pr = xaMpatParseRec(p)
             if (pr.first == null) {
-                return xaMpatSumCont(listOf("rec", !(nth(1L, pr) != null), null), allowAdt, stbl, kstk)
+                return xaMpatSumCont(listOf("rec", !((nth(1L, pr)) != null), null), allowAdt, stbl, kstk)
             } else {
                 return xaMpatSumEval(
                     nth(2L, pr.first.first),
                     allowAdt,
                     stbl,
-                    Pair(listOf("rec", !(nth(1L, pr) != null), null, pr.first), kstk)
+                    Pair(listOf("rec", !((nth(1L, pr)) != null), null, pr.first), kstk)
                 )
             }
         }
@@ -2270,7 +2270,7 @@ fun xaMpatSumDatas(sums: Any?, acc: Any?): Any? {
         val d = xaMpatSumData(sums.first)
         return xaMpatSumDatas(
             sums.second,
-            if (d == null || xaMpatMemberEqualP(d, acc) != null) acc else Pair(d, acc)
+            if (d == null || (xaMpatMemberEqualP(d, acc)) != null) acc else Pair(d, acc)
         )
     }
 }
@@ -2299,7 +2299,7 @@ fun xaMpatMissingVars(vmeta: Any?, drec: Any?, dscls: Any?, stbl: Any?, acc: Any
         val rows = xaMacAdtUngVrows(dscls, vn, null)
         val raw = (assoc(vn, nth(5L, drec))).second
         val types = xaMacMatFieldDomains(nth(3L, vent), raw, nth(4L, drec), null, null)
-        val ok = (rows != null && xaMacMatExhaustLoop(listOf(Pair(rows, types)), stbl) != null)
+        val ok = (rows != null && (xaMacMatExhaustLoop(listOf(Pair(rows, types)), stbl)) != null)
         return xaMpatMissingVars(vmeta.second, drec, dscls, stbl, if (ok != null) acc else Pair(vn, acc))
     }
 }
@@ -2420,7 +2420,7 @@ fun xaMpatScanAlts(scls: Any?, stbl: Any?, rich: Any?, top: Any?, nilp: Any?, da
             rich,
             (top != null || xaMpatRecP(p) != null || xaMpatTyP(p) != null),
             (nilp != null || p == null || (symbolp(p) && stringDowncase(p.toString()) == "nil")),
-            if (d == null || xaMpatMemberEqualP(d, datas) != null) datas else Pair(d, datas),
+            if (d == null || (xaMpatMemberEqualP(d, datas)) != null) datas else Pair(d, datas),
             alts.second
         )
     }
@@ -2433,10 +2433,10 @@ fun xaMpatMatchKind(scls: Any?, stbl: Any?): Any? {
     val rich = nth(0L, sc)
     val datas = nth(3L, sc)
     when {
-        nth(1L, sc) != null -> {
+        (nth(1L, sc)) != null -> {
             return "typed"
         }
-        (nth(2L, sc) != null && datas != null) -> {
+        ((nth(2L, sc)) != null && datas != null) -> {
             return "typed"
         }
         (pairp(datas) && pairp(datas.second)) -> {
@@ -2505,7 +2505,7 @@ fun xaMpatPriors(scls: Any?, sums: Any?, acc: Any?, out: Any?): Any? {
         return xaMpatPriors(
             scls.second,
             sums.second,
-            if (nth(1L, scls.first) != null) acc else Pair(sums.first, acc),
+            if ((nth(1L, scls.first)) != null) acc else Pair(sums.first, acc),
             Pair(acc, out)
         )
     }
@@ -2541,7 +2541,7 @@ fun xaMpatTypedArm(scl: Any?, sum: Any?, pri: Any?, g: Any?, allowAdt: Any?, stb
                 mr.first
             ), mr.second)
         }
-        xaMacPatVarSymP(pat, allowAdt, stbl) != null -> {
+        (xaMacPatVarSymP(pat, allowAdt, stbl)) != null -> {
             val b = listOf(listOf(pat, xaMpatMark(g, listOf("__xa_mty", "any", pri))))
             return Pair(if (hasg != null) listOf("if", listOf("let", b, guard), listOf("let", b, body), next) else listOf("let", b, body), gid)
         }
@@ -2602,7 +2602,7 @@ fun xaMpatSelectHoist(order: Any?, fset: Any?, cnts: Any?, lim: Any?, acc: Any?)
         else -> {
             val k = order.first
             val c = xaSbGetVal(k, cnts)
-            if (c >= 2L && (xaSbHasP(k, fset) != null || c >= 3L)) {
+            if (c >= 2L && ((xaSbHasP(k, fset)) != null || c >= 3L)) {
                 return xaMpatSelectHoist(order.second, fset, cnts, lim - 1L, Pair(k, acc))
             } else {
                 return xaMpatSelectHoist(order.second, fset, cnts, lim, acc)
@@ -2639,7 +2639,7 @@ fun xaMpatChunkArms(scls: Any?, sums: Any?, pris: Any?, rScls: Any?, rSums: Any?
         scls == null -> {
             return xaMpatFlushRun(rScls, rSums, rPris, acc)
         }
-        xaMpatRecP(nth(0L, scls.first)) != null -> {
+        (xaMpatRecP(nth(0L, scls.first))) != null -> {
             return xaMpatChunkArms(
                 scls.second,
                 if (sums == null) null else sums.second,
@@ -2698,7 +2698,7 @@ fun xaMpatCompileRecRun(ch: Any?, g: Any?, allowAdt: Any?, stbl: Any?, rinfo: An
     val st = xaMpatRunKeyStats(nth(4L, ch), true, null, null, null)
     val hkeys = xaMpatSelectHoist(nth(2L, st), nth(0L, st), nth(1L, st), 8L, null)
     val knownRec = rinfo != null
-    val smallAcc = (!(knownRec != null) && xaMpatSmallExprP(acc, 24L) != null)
+    val smallAcc = (!(knownRec != null) && (xaMpatSmallExprP(acc, 24L)) != null)
     val mgp = if (knownRec != null || smallAcc != null) Pair(null, gid) else xaMacGensym(gid)
     val mok = mgp.first
     val fc = xaMpatAllocFcache(hkeys, g, mok, mgp.second, null, null)
@@ -2824,7 +2824,7 @@ fun xaMpatMexhArms(scls: Any?, sums: Any?, synidx: Any?, i: Any?, acc: Any?): An
 // Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
 fun xaMpatSynSplit(scls: Any?): Any? {
     val n = xaListLen(scls)
-    if (n > 0L && xaMpatSynP((nth(n - 1L, scls)).first) != null) {
+    if (n > 0L && (xaMpatSynP((nth(n - 1L, scls)).first)) != null) {
         return Pair(n - 1L, xaMpatDesynClauses(scls, null))
     } else {
         return Pair(-1L, scls)
@@ -2838,7 +2838,7 @@ fun xaMpatExpandMatch(scrut: Any?, scls0: Any?, stbl0: Any?, gid0: Any?, kind: A
     val _v = xaMpatValidateAll(scls, stbl0)
     val view = xaMpatViewScls(scls, "dup", null)
     val adt = xaMacAdtDetect(view, stbl0)
-    val allowAdt = (adt != null || xaMacHasAnyAdtP(view, stbl0) != null)
+    val allowAdt = (adt != null || (xaMacHasAnyAdtP(view, stbl0)) != null)
     val _dup = xaMacCheckClauseDups(view, allowAdt, stbl0)
     val gp = xaMacGensym(gid0)
     val g = gp.first
@@ -3291,7 +3291,7 @@ fun xaMpatRefMarkSlots(slots: Any?, rtab: Any?, acc: Any?): Any? {
         return xaMpatRefMarkSlots(
             slots.second,
             rtab,
-            Pair(if (s.first == "T" && xaMpatNamesRefinedP(listOf(v), rtab) != null) listOf("__xa_refined", v, formatSexp(v)) else v, acc)
+            Pair(if (s.first == "T" && (xaMpatNamesRefinedP(listOf(v), rtab)) != null) listOf("__xa_refined", v, formatSexp(v)) else v, acc)
         )
     }
 }
@@ -3335,7 +3335,7 @@ fun xaMpatRefMarkEval(e: Any?, rtab: Any?, kstk: Any?): Any? {
                 kstk
             )
         }
-        (xaStrIn(xaMpatHn(e), "if-match", "when-match") != null &&
+        ((xaStrIn(xaMpatHn(e), "if-match", "when-match")) != null &&
             pairp(e.second) &&
             xaProperListP(e) != null) -> {
             val p = nth(1L, e)
@@ -3465,7 +3465,7 @@ fun xaMpatRefClosureStep(defs: Any?, rtab: Any?, changed: Any?): Any? {
             return Pair(rtab, changed)
         }
         ((xaAvlGet(defs.first.first, rtab)) == null &&
-            xaMpatNamesRefinedP(listOf(defs.first.second), rtab) != null) -> {
+            (xaMpatNamesRefinedP(listOf(defs.first.second), rtab)) != null) -> {
             return xaMpatRefClosureStep(defs.second, xaAvlPut(defs.first.first, true, rtab), true)
         }
         else -> {

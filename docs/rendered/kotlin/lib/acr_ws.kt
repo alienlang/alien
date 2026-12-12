@@ -1186,7 +1186,7 @@ object AcrWs {
             val code = if (sp2 >= 0L) sub(line, sp1 + 1L, sp2) else sub(line, sp1 + 1L, line.length)
             return (ver == "HTTP/1.1" &&
                 code == "101" &&
-                (sp2 < 0L || H1x.allFieldBytesLoop(line, sp2 + 1L, line.length) != null))
+                (sp2 < 0L || (H1x.allFieldBytesLoop(line, sp2 + 1L, line.length)) != null))
         }
     }
 
@@ -1225,7 +1225,7 @@ object AcrWs {
                                 block,
                                 hdrs,
                                 run {
-                                    if (wsClientRespOkP(hdrs, expectedAccept) != null) {
+                                    if ((wsClientRespOkP(hdrs, expectedAccept)) != null) {
                                         wsMakeConn(fd, true, opts, rest, reqPath, hdrs, null)
                                     } else {
                                         Net.acrTcpClose(fd)
@@ -2968,7 +2968,7 @@ object AcrWs {
                         block,
                         hdrs,
                         run {
-                            if (wsClientRespOkP(hdrs, expectedAccept) != null) {
+                            if ((wsClientRespOkP(hdrs, expectedAccept)) != null) {
                                 wssMakeConn(c2, true, opts, rest, reqPath, hdrs, null)
                             } else {
                                 Tls.acrTlsClose(c2)

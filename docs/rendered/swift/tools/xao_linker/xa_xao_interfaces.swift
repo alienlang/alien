@@ -29,7 +29,7 @@ func xalReadInput(_ path: String) -> Any? {
 // !caps: !fs-ro
 func xalReadInputNotry(_ path: String) -> Any? {
     let st = sysStat(path)
-    if (st == nil || nth(3, st) != nil) {
+    if (st == nil || (nth(3, st)) != nil) {
         return nil
     } else {
         return readFile(path)
@@ -242,7 +242,7 @@ func xalReadMatchingSourceNotry(_ path: String, _ expected: String) -> Any? {
 // !caps: (!fs-ro !try)
 func xalScanMatchingSourceWith(_ job: Any?, _ srcMap: Any?) -> Any? {
     let cached = (srcMap != nil ? srcMap[job[0]] : nil)
-    let source = (cached != nil || xalReadMatchingSource(job[1], job[4]) != nil)
+    let source = (cached != nil || (xalReadMatchingSource(job[1], job[4])) != nil)
     if source == nil {
         return nil
     } else {
@@ -505,16 +505,16 @@ private func xalCompileOneXaoMode(_ cmd: XalStrlist, _ outXao2: String, _ label:
             return "Compiler produced empty .xao for " + label
         } else {
             let raw = readFile(tmpXao1)
-            if ((Int64(raw.count) >= 92 && stringEqAt(raw, 0, "XAO7") != nil) || xalT18cXao8P(raw) != nil) {
+            if ((Int64(raw.count) >= 92 && (stringEqAt(raw, 0, "XAO7")) != nil) || xalT18cXao8P(raw) != nil) {
                 xalDecodeXao2(raw)
-                if (sysRename(tmpXao1, outXao2) != nil &&
-                    xalAtomicWriteTs(
+                if ((sysRename(tmpXao1, outXao2)) != nil &&
+                    (xalAtomicWriteTs(
                         hmacSha256(key, xalMacMsg(outXao2, raw)),
                         xalMacPath(outXao2),
                         384,
                         tag + "m",
                         ts
-                    ) != nil) {
+                    )) != nil) {
                     return nil
                 } else {
                     sysUnlink(tmpXao1)
@@ -527,7 +527,7 @@ private func xalCompileOneXaoMode(_ cmd: XalStrlist, _ outXao2: String, _ label:
                     return "Failed parsing XAO1 for " + label + ": " + perr
                 } else {
                     let x2 = xalEncodeXao2(obj)
-                    if xalAtomicWriteAuthTs(key, x2, outXao2, 420, tag, ts) != nil {
+                    if (xalAtomicWriteAuthTs(key, x2, outXao2, 420, tag, ts)) != nil {
                         return nil
                     } else {
                         return "Failed writing XAO2 for " + label
@@ -621,7 +621,7 @@ func xalExecIfaceJobNt(_ job: [Any], _ ts: String) -> Any? {
                 let (_rec, perr) = xalXifParse(txt)
                 if perr != nil {
                     return "Compiler produced malformed interface for " + origPath + ": " + perr
-                } else if xalAtomicWriteAuthTs(job[7], txt, out, 420, "xif" + String(idx), ts) != nil {
+                } else if (xalAtomicWriteAuthTs(job[7], txt, out, 420, "xif" + String(idx), ts)) != nil {
                     return nil
                 } else {
                     return "Failed writing interface for " + origPath
@@ -703,7 +703,7 @@ func xalExecMexpJobNt(_ job: [Any], _ ts: String) -> Any? {
                 sysUnlink(outTmp)
                 if (xalParseXmeMeta(txt) == nil || !(tryParseLisp(txt)[0] == "ok")) {
                     return "Compiler produced malformed macro expansion for " + srcPath
-                } else if xalAtomicWriteAuthTs(secret, txt, out, 420, "xme" + String(idx), ts) != nil {
+                } else if (xalAtomicWriteAuthTs(secret, txt, out, 420, "xme" + String(idx), ts)) != nil {
                     return nil
                 } else {
                     return "Failed writing macro expansion for " + srcPath
@@ -1213,7 +1213,7 @@ private func xalValidPlanPathP(_ p: String, _ cacheDir: String) -> Bool {
     } else {
         let start = (byte(cacheDir, cn - 1) == 47 ? cn : cn + 1)
         return (start < pn &&
-            stringEqAt(p, 0, cacheDir) != nil &&
+            (stringEqAt(p, 0, cacheDir)) != nil &&
             byte(p, start - 1) == 47 &&
             bytesFindByte(p, start, 47) < 0 &&
             !(xalBadPlanSegmentP(p, start, pn)))
@@ -1257,9 +1257,9 @@ private func xalDecPlanPaths(_ buf: String, _ pos: Int64, _ n: Int64, _ rem: Int
 private func xalPlanPaths(_ buf: String, _ mkey: String, _ cacheDir: String, _ workers: Int64) -> Any? {
     if Int64(buf.count) < 76 {
         fatalError("Truncated _plan_v2.bin header")
-    } else if !(stringEqAt(buf, 0, "XPL2") != nil) {
+    } else if !((stringEqAt(buf, 0, "XPL2")) != nil) {
         fatalError("Invalid _plan_v2.bin header")
-    } else if !(stringEqAt(buf, 4, mkey) != nil) {
+    } else if !((stringEqAt(buf, 4, mkey)) != nil) {
         return (nil, nil, nil, nil)
     } else {
         let incStd = !(xalReadU32At(buf, 68) == 0)
@@ -1967,13 +1967,13 @@ func xalXifValidMetaP(_ m: String) -> Bool {
                                 xalXifImplMethodsP(nth(3, f)) &&
                                 (xalListLen(f) == 4 || (xalXifProperListP(nth(4, f)) && xalXifImplConstraintsP(nth(4, f)))))
                         } else if h == "__xa_tgen_meta" {
-                            return (stringEqAt(m, 0, "(__xa_tgen_meta ") != nil && xalTgenValidP(f) != nil)
+                            return ((stringEqAt(m, 0, "(__xa_tgen_meta ")) != nil && xalTgenValidP(f) != nil)
                         } else if h == "__xa_tgen_retry" {
                             return (m == "(__xa_tgen_retry)" && xalListLen(f) == 1)
                         } else if h == "__xa_tgen_none" {
-                            return (stringEqAt(m, 0, "(__xa_tgen_none ") != nil &&
+                            return ((stringEqAt(m, 0, "(__xa_tgen_none ")) != nil &&
                                 xalListLen(f) == 3 &&
-                                xalTgenNameP(nth(1, f)) != nil &&
+                                (xalTgenNameP(nth(1, f))) != nil &&
                                 stringp(nth(2, f)) &&
                                 Int64((nth(2, f)).count) > 0)
                         } else if h == "__xa_xif_feat" {
@@ -1986,7 +1986,7 @@ func xalXifValidMetaP(_ m: String) -> Bool {
                                 xalXifTypListP(nth(3, f)) &&
                                 xalXifStrListP(nth(4, f)) &&
                                 xalXifStrListP(nth(5, f)))
-                        } else if xalT15MemberP(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"]) != nil {
+                        } else if (xalT15MemberP(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"])) != nil {
                             return xalXifValidMeta2P(h, m, f)
                         } else if xalXuHeadP(h) != nil {
                             return xalXuValidP(h, m, f)
@@ -2273,7 +2273,7 @@ func xalXifRecordsOkP(_ stk: Any?, _ n: Int64) -> Bool {
     } else if !pairp(stk.0) {
         return xalXifRecordsOkP(stk.1, n + 1)
     } else if xalXifRecHeadP(stk.0.0) {
-        return (xalXifRecItemsOkP(stk.0.1, nil) != nil &&
+        return ((xalXifRecItemsOkP(stk.0.1, nil)) != nil &&
             xalT21RecFieldsOkP(stk.0.1) != nil &&
             xalXifRecordsOkP(xalXifRecPushTypes(stk.0.1, stk.1), n + 1))
     } else if xalT18DynHeadP(stk.0.0) != nil {

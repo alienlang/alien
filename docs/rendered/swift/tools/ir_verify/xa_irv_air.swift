@@ -150,7 +150,7 @@ func xavAirTypeStr(_ ty: Any?) -> String {
         xavListLen(ty) == 3 &&
         (xavAirId(ty.0) == "v" || xavAirId(ty.0) == "vec") &&
         xavAirTyInP(xavAirId(nth(1, ty)), "scalar") &&
-        fixnump(nth(2, ty)) != nil &&
+        (fixnump(nth(2, ty))) != nil &&
         nth(2, ty) > 0) {
         return "vec:" + xavAirId(nth(1, ty)) + ":" + String(nth(2, ty))
     } else {
@@ -759,7 +759,7 @@ func xavAirDomPass(_ rblks: XaiIntList, _ reach: XaiIntSet, _ predsM: XaiIntList
             let inter = xavAirInterPreds(predsM[b, default: nil], reach, domM, nil)
             let nd = (inter == nil ? [:] : inter).merging([b: true]) { _, new in new }
             let od = domM[b]
-            if xavSetEqP(od, nd) != nil {
+            if (xavSetEqP(od, nd)) != nil {
                 return xavAirDomPass(rblks.1, reach, predsM, domM, changed)
             } else {
                 return xavAirDomPass(rblks.1, reach, predsM, domM.merging([b: nd]) { _, new in new }, true)
@@ -1117,9 +1117,9 @@ func xavAirP1StMerge(_ s1: XaiP1State, _ s2: XaiP1State) -> XaiP1State {
 
 /// Check exact equality of two Rule P1 3-set abstract states to detect fixed-point convergence.
 func xavAirP1StEqP(_ s1: XaiP1State, _ s2: XaiP1State) -> Bool {
-    return (xavSetEqP(nth(0, s1), nth(0, s2)) != nil &&
-        xavSetEqP(nth(1, s1), nth(1, s2)) != nil &&
-        xavSetEqP(nth(2, s1), nth(2, s2)) != nil)
+    return ((xavSetEqP(nth(0, s1), nth(0, s2))) != nil &&
+        (xavSetEqP(nth(1, s1), nth(1, s2))) != nil &&
+        (xavSetEqP(nth(2, s1), nth(2, s2))) != nil)
 }
 
 /// Insert any `ptr`-typed block parameters into the active live-heap-pointer set at block entry.
@@ -2120,7 +2120,7 @@ func xavAirVarOpndP(_ x: Any?) -> Bool {
 
 /// Recognize canonical lane-typed vectors, excluding malformed vector type forms.
 private func xavAirVecTyP(_ ty: Any?) -> Bool {
-    return (stringp(ty) && xavStrStartsWithP(ty, "vec:") != nil)
+    return (stringp(ty) && (xavStrStartsWithP(ty, "vec:")) != nil)
 }
 
 /// Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
@@ -2546,11 +2546,11 @@ func xavAirMemValueErr(_ dsts: XaiStrPairList, _ op: String, _ mty: String, _ re
             return nil
         }
     } else if (op == "l.store" || op == "l.store.vol" || op == "l.store.rel" || op == "l.store.sc") {
-        return (xavAirNoDstErr(dsts, op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(rem, 2), mty, valTy, op + " stored value") != nil)
+        return ((xavAirNoDstErr(dsts, op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(rem, 2), mty, valTy, op + " stored value")) != nil)
     } else if op == "l.storex" {
-        return (xavAirNoDstErr(dsts, op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(rem, xavListLen(rem) - 1), mty, valTy, "l.storex stored value") != nil)
+        return ((xavAirNoDstErr(dsts, op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(rem, xavListLen(rem) - 1), mty, valTy, "l.storex stored value")) != nil)
     } else if op == "l.store.wb" {
         if dsts != nil {
             return "l.store.wb cannot have destinations"
@@ -2562,9 +2562,9 @@ func xavAirMemValueErr(_ dsts: XaiStrPairList, _ op: String, _ mty: String, _ re
             return xavAirOpndInErr(xavAirNthOpnd(rem, 2), "val", valTy, "l.store.wb value")
         }
     } else if op == "v.store" {
-        return (xavAirNoDstErr(dsts, op) != nil ||
+        return ((xavAirNoDstErr(dsts, op)) != nil ||
             (xavAirVecTyP(mty) ? nil : "v.store (type T) must be a vector type") != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(rem, 2), "vec", valTy, "v.store value") != nil)
+            (xavAirOpndInErr(xavAirNthOpnd(rem, 2), "vec", valTy, "v.store value")) != nil)
     } else if op == "l.cas" {
         if !(xavListLen(dsts) == 1 || xavListLen(dsts) == 2) {
             return "l.cas must have 1 or 2 destinations"
@@ -2573,8 +2573,8 @@ func xavAirMemValueErr(_ dsts: XaiStrPairList, _ op: String, _ mty: String, _ re
         } else if (pairp(dsts.1) && !(xavAirTyInP((nth(1, dsts)).1, "b1-or-raw-int"))) {
             return "l.cas success destination must be b1 or a raw integer"
         } else {
-            return (xavAirOpndInErr(xavAirNthOpnd(rem, 2), mty, valTy, "l.cas expected value") != nil ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 3), mty, valTy, "l.cas new value") != nil)
+            return ((xavAirOpndInErr(xavAirNthOpnd(rem, 2), mty, valTy, "l.cas expected value")) != nil ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 3), mty, valTy, "l.cas new value")) != nil)
         }
     } else if (op == "l.xchg" || op == "l.xadd") {
         if (pairp(dsts) && dsts.1 == nil && d0 == mty) {
@@ -2598,14 +2598,14 @@ func xavAirMemTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ va
     } else if (mty != nil && !xavAirValidTyP(mty)) {
         return op + " has an invalid (type " + mty + ")"
     } else {
-        return (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "mem-base", valTy, op + " memory base") != nil ||
-            xavAirOpndInErr(
+        return ((xavAirOpndInErr(xavAirNthOpnd(rem, 0), "mem-base", valTy, op + " memory base")) != nil ||
+            (xavAirOpndInErr(
                 xavAirNthOpnd(rem, 1),
                 "i64",
                 valTy,
-                op + ((op == "l.loadx" || op == "l.storex") ? " index" : " offset")
-            ) != nil ||
-            xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy) != nil)
+                op + (((op == "l.loadx" || op == "l.storex") ? " index" : " offset"))
+            )) != nil ||
+            (xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)) != nil)
     }
 }
 
@@ -2674,7 +2674,7 @@ func xavAirTcTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ val
         return op + " has an invalid (type " + mty + ")"
     } else if row == nil {
         return "Unknown or invalid TC slot in " + op
-    } else if (!(nth(3, row) != nil) &&
+    } else if (!((nth(3, row)) != nil) &&
         !(loadP != nil && sname == "sandbox" && nrem == 1 && pairp(dsts) && dsts.1 == nil && d0 == "i64")) {
         return op + " on privileged TC slot requires privileged module: " + sname
     } else if loadP != nil {
@@ -2684,7 +2684,7 @@ func xavAirTcTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ val
             return "l.tc.load destination type mismatches (type T)"
         } else if d0 == "ptr" {
             return "l.tc.load cannot define a ptr destination (a raw ptr never crosses the TC block)"
-        } else if (nth(1, row) != nil && !(d0 == "val")) {
+        } else if ((nth(1, row)) != nil && !(d0 == "val")) {
             return "GC-scanned TC slot " + sname + " requires a val destination"
         } else if nrem == 1 {
             return nil
@@ -2698,8 +2698,8 @@ func xavAirTcTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ val
     } else if nrem == 2 {
         return xavAirTcStoreValErr(nth(1, rem), mty, nth(1, row), sname, valTy)
     } else if nrem == 3 {
-        return (xavAirTcIdxErr(nth(1, rem), op, sname, nth(2, row), valTy) != nil ||
-            xavAirTcStoreValErr(nth(2, rem), mty, nth(1, row), sname, valTy) != nil)
+        return ((xavAirTcIdxErr(nth(1, rem), op, sname, nth(2, row), valTy)) != nil ||
+            (xavAirTcStoreValErr(nth(2, rem), mty, nth(1, row), sname, valTy)) != nil)
     } else {
         return "Malformed l.tc.store operands"
     }
@@ -2752,7 +2752,7 @@ func xavAirLMiscTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ 
         let rem = (xavAirSymOpndP(a0) ? args.1 : args)
         let t0 = xavAirOpndTy(xavAirNthOpnd(rem, 0), valTy)
         let t1 = xavAirOpndTy(xavAirNthOpnd(rem, 1), valTy)
-        return (xavAirDst1Err(dsts, "b1", op) != nil ||
+        return ((xavAirDst1Err(dsts, "b1", op)) != nil ||
             ((xavAirTyInP(t0, "float") && t0 == t1) ? nil : "l.fcmp expects matching float operands") != nil)
     } else if (op == "l.fadd" ||
         op == "l.fsub" ||
@@ -2761,33 +2761,38 @@ func xavAirLMiscTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ 
         op == "l.fsqrt" ||
         op == "l.fma" ||
         op == "l.fmsub") {
-        return (xavAirDst1Err(dsts, "float", op) != nil || xavAirOpndsInErr(args, d0, valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "float", op)) != nil || (xavAirOpndsInErr(args, d0, valTy, op, 0)) != nil)
     } else if (op == "l.fmin" || op == "l.fmax") {
-        return (xavAirDst1Err(dsts, "f64", op) != nil || xavAirOpndsInErr(args, "f64", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "f64", op)) != nil ||
+            (xavAirOpndsInErr(args, "f64", valTy, op, 0)) != nil)
     } else if op == "l.cvt.i64.f64" {
-        return (xavAirDst1Err(dsts, "i64", op) != nil || xavAirOpndsInErr(args, "f64", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "i64", op)) != nil ||
+            (xavAirOpndsInErr(args, "f64", valTy, op, 0)) != nil)
     } else if op == "l.cvt.f64.i64" {
-        return (xavAirDst1Err(dsts, "f64", op) != nil || xavAirOpndsInErr(args, "i64", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "f64", op)) != nil ||
+            (xavAirOpndsInErr(args, "i64", valTy, op, 0)) != nil)
     } else if op == "l.cvt.f32.f64" {
-        return (xavAirDst1Err(dsts, "f32", op) != nil || xavAirOpndsInErr(args, "f64", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "f32", op)) != nil ||
+            (xavAirOpndsInErr(args, "f64", valTy, op, 0)) != nil)
     } else if op == "l.cvt.f64.f32" {
-        return (xavAirDst1Err(dsts, "f64", op) != nil || xavAirOpndsInErr(args, "f32", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "f64", op)) != nil ||
+            (xavAirOpndsInErr(args, "f32", valTy, op, 0)) != nil)
     } else if op == "l.val.bits" {
-        return (xavAirDst1Err(dsts, "i64", op) != nil ||
-            xavAirOpndInErr(a0, "val", valTy, "l.val.bits operand") != nil)
+        return ((xavAirDst1Err(dsts, "i64", op)) != nil ||
+            (xavAirOpndInErr(a0, "val", valTy, "l.val.bits operand")) != nil)
     } else if op == "l.fix.word" {
-        return (xavAirDst1Err(dsts, "val", op) != nil ||
-            xavAirOpndInErr(a0, "i64", valTy, "l.fix.word operand") != nil)
+        return ((xavAirDst1Err(dsts, "val", op)) != nil ||
+            (xavAirOpndInErr(a0, "i64", valTy, "l.fix.word operand")) != nil)
     } else if op == "l.addr" {
-        return (xavAirDst1Err(dsts, "ptr", op) != nil ||
-            xavAirOpndInErr(a0, "val", valTy, "l.addr operand") != nil)
+        return ((xavAirDst1Err(dsts, "ptr", op)) != nil ||
+            (xavAirOpndInErr(a0, "val", valTy, "l.addr operand")) != nil)
     } else if op == "l.i64.to.ptr" {
-        return (xavAirDst1Err(dsts, "ptr", op) != nil ||
-            xavAirOpndInErr(a0, "i64", valTy, "l.i64.to.ptr operand") != nil)
+        return ((xavAirDst1Err(dsts, "ptr", op)) != nil ||
+            (xavAirOpndInErr(a0, "i64", valTy, "l.i64.to.ptr operand")) != nil)
     } else if (op == "l.alloc" || op == "l.alloc.fill") {
-        return (xavAirDst1Err(dsts, "ptr", op) != nil ||
-            xavAirOpndInErr(a0, "i64", valTy, op + " size") != nil ||
-            xavAirOpndInErr(a1, "i64", valTy, op + " header") != nil ||
+        return ((xavAirDst1Err(dsts, "ptr", op)) != nil ||
+            (xavAirOpndInErr(a0, "i64", valTy, op + " size")) != nil ||
+            (xavAirOpndInErr(a1, "i64", valTy, op + " header")) != nil ||
             ({
                 if (op == "l.alloc.fill" &&
                     !(xavAirTyInP(xavAirOpndTy(a2, valTy), "scalar") ||
@@ -2799,30 +2804,30 @@ func xavAirLMiscTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ 
                 }
             }()) != nil)
     } else if op == "l.tag" {
-        return (xavAirDst1Err(dsts, "val", op) != nil ||
-            xavAirOpndInErr(a0, "ptr", valTy, "l.tag operand") != nil ||
+        return ((xavAirDst1Err(dsts, "val", op)) != nil ||
+            (xavAirOpndInErr(a0, "ptr", valTy, "l.tag operand")) != nil ||
             ((xavAirIntImmP(a1) && nth(1, a1) >= 1 && nth(1, a1) <= 6) ? nil : "l.tag tag must be an (i N) in 1..6") != nil)
     } else if op == "l.clo.self" {
         return xavAirDst1Err(dsts, "val", op)
     } else if op == "l.cycles" {
         return xavAirDst1Err(dsts, "i64", op)
     } else if op == "l.cpu.has" {
-        return (xavAirDst1Err(dsts, "b1-or-raw-int", op) != nil ||
+        return ((xavAirDst1Err(dsts, "b1-or-raw-int", op)) != nil ||
             (xavAirSymOpndP(a0) ? nil : "l.cpu.has expects a (sym FEATURE)") != nil)
     } else if op == "l.sys" {
-        return (xavAirDst1Err(dsts, "i64", op) != nil ||
+        return ((xavAirDst1Err(dsts, "i64", op)) != nil ||
             (xavAirSymOpndP(a0) ? nil : "l.sys operand 0 must be a (sym SYSCALL)") != nil ||
-            xavAirOpndsInErr(args.1, "i64-or-ptr", valTy, op, 1) != nil)
+            (xavAirOpndsInErr(args.1, "i64-or-ptr", valTy, op, 1)) != nil)
     } else if op == "l.memcpy" {
-        return (xavAirNoDstErr(dsts, op) != nil ||
-            xavAirOpndInErr(a0, "ptr", valTy, "l.memcpy destination") != nil ||
-            xavAirOpndInErr(a1, "ptr", valTy, "l.memcpy source") != nil ||
-            xavAirOpndInErr(a2, "i64", valTy, "l.memcpy size") != nil)
+        return ((xavAirNoDstErr(dsts, op)) != nil ||
+            (xavAirOpndInErr(a0, "ptr", valTy, "l.memcpy destination")) != nil ||
+            (xavAirOpndInErr(a1, "ptr", valTy, "l.memcpy source")) != nil ||
+            (xavAirOpndInErr(a2, "i64", valTy, "l.memcpy size")) != nil)
     } else if op == "l.memset" {
-        return (xavAirNoDstErr(dsts, op) != nil ||
-            xavAirOpndInErr(a0, "ptr", valTy, "l.memset destination") != nil ||
-            xavAirOpndInErr(a1, "i64-or-i8", valTy, "l.memset byte") != nil ||
-            xavAirOpndInErr(a2, "i64", valTy, "l.memset size") != nil)
+        return ((xavAirNoDstErr(dsts, op)) != nil ||
+            (xavAirOpndInErr(a0, "ptr", valTy, "l.memset destination")) != nil ||
+            (xavAirOpndInErr(a1, "i64-or-i8", valTy, "l.memset byte")) != nil ||
+            (xavAirOpndInErr(a2, "i64", valTy, "l.memset size")) != nil)
     } else if (op == "l.fence" || op == "l.spin-hint") {
         return xavAirNoDstErr(dsts, op)
     } else {
@@ -2835,8 +2840,8 @@ func xavAirLMiscTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ 
 /// rules.
 func xavAirLTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valTy: XaiStrStrMap) -> String? {
     if xavAirRawIntOpP(op) {
-        return (xavAirDst1Err(dsts, "raw-int", op) != nil ||
-            xavAirOpndsInErr(args, "raw-int", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "raw-int", op)) != nil ||
+            (xavAirOpndsInErr(args, "raw-int", valTy, op, 0)) != nil)
     } else if xavAirOvfOpP(op) {
         if (pairp(dsts) &&
             pairp(dsts.1) &&
@@ -2848,8 +2853,8 @@ func xavAirLTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
             return op + " must have destinations (i64 b1)"
         }
     } else if xavAirIntCmpOpP(op) {
-        return (xavAirDst1Err(dsts, "b1", op) != nil ||
-            xavAirOpndsInErr(args, "int-or-ptr", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "b1", op)) != nil ||
+            (xavAirOpndsInErr(args, "int-or-ptr", valTy, op, 0)) != nil)
     } else if (op == "l.zext" || op == "l.sext" || op == "l.trunc" || op == "l.bitcast") {
         return xavAirConvTypingErr(dsts, op, args, valTy)
     } else {
@@ -2873,37 +2878,40 @@ func xavAirHTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
             return "h.refine destination type must match its input type"
         }
     } else if op == "h.f64.unbox" {
-        return (xavAirDst1Err(dsts, "f64", op) != nil || xavAirOpndsInErr(args, "val", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "f64", op)) != nil ||
+            (xavAirOpndsInErr(args, "val", valTy, op, 0)) != nil)
     } else if op == "h.f64.box" {
-        return (xavAirDst1Err(dsts, "val", op) != nil || xavAirOpndsInErr(args, "f64", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "val", op)) != nil ||
+            (xavAirOpndsInErr(args, "f64", valTy, op, 0)) != nil)
     } else if xavAirHPredOpP(op) {
-        return (xavAirDst1Err(dsts, "b1", op) != nil ||
-            xavAirOpndsInErr(
+        return ((xavAirDst1Err(dsts, "b1", op)) != nil ||
+            (xavAirOpndsInErr(
                 ((op == "h.is" && xavAirKindOpndP(args.0)) ? args.1 : args),
                 "val",
                 valTy,
                 op,
                 0
-            ) != nil)
+            )) != nil)
     } else if op == "h.const" {
         return xavAirDst1Err(dsts, "val", op)
     } else if xavAirHValOpP(op) {
-        return (xavAirDst1Err(dsts, "val", op) != nil ||
-            xavAirOpndsInErr(
+        return ((xavAirDst1Err(dsts, "val", op)) != nil ||
+            (xavAirOpndsInErr(
                 ((op == "h.check" && xavAirKindOpndP(args.0)) ? args.1 : args),
                 "val",
                 valTy,
                 op,
                 0
-            ) != nil)
+            )) != nil)
     } else if (op == "h.vec.ref" || op == "h.vec.set" || op == "h.vec.set.reuse" || op == "h.str.byte") {
-        return (xavAirDst1Err(dsts, "val", op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(args, 0), "val", valTy, op + " operand 0") != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(args, 1), "val-or-i64", valTy, op + " index") != nil ||
+        return ((xavAirDst1Err(dsts, "val", op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(args, 0), "val", valTy, op + " operand 0")) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(args, 1), "val-or-i64", valTy, op + " index")) != nil ||
             ((op == "h.vec.set" || op == "h.vec.set.reuse") ? xavAirOpndInErr(xavAirNthOpnd(args, 2), "val", valTy, op + " element") : nil) != nil)
     } else if op == "h.arena.exit" {
         if xavListLen(dsts) == xavListLen(args) {
-            return (xavAirDstsInErr(dsts, "val", op) != nil || xavAirOpndsInErr(args, "val", valTy, op, 0) != nil)
+            return ((xavAirDstsInErr(dsts, "val", op)) != nil ||
+                (xavAirOpndsInErr(args, "val", valTy, op, 0)) != nil)
         } else {
             return "h.arena.exit destination count must equal its operand count"
         }
@@ -2921,8 +2929,8 @@ func xavAirHTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
                 return "val"
             }
         }())
-        return (xavAirDst1Err(dsts, "val", op) != nil ||
-            xavAirOpndsInErr(rem, fcls, valTy, op, (k == nil ? 0 : 1)) != nil)
+        return ((xavAirDst1Err(dsts, "val", op)) != nil ||
+            (xavAirOpndsInErr(rem, fcls, valTy, op, (k == nil ? 0 : 1))) != nil)
     } else if op == "h.struct.get" {
         let nargs = xavListLen(args)
         let k = (nargs == 3 ? xavAirStructKind(args.0, valTy) : nil)
@@ -2939,15 +2947,15 @@ func xavAirHTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
         if (nargs == 3 && k == nil) {
             return "h.struct.get 3-operand form requires a valid struct kind"
         } else {
-            return (xavAirDst1Err(dsts, dcls, op) != nil ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 0), "val", valTy, "h.struct.get struct") != nil ||
-                xavAirOpndInErr(xavAirNthOpnd(rem, 1), "val-or-i64", valTy, "h.struct.get index") != nil)
+            return ((xavAirDst1Err(dsts, dcls, op)) != nil ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "val", valTy, "h.struct.get struct")) != nil ||
+                (xavAirOpndInErr(xavAirNthOpnd(rem, 1), "val-or-i64", valTy, "h.struct.get index")) != nil)
         }
     } else if op == "h.case" {
-        return (xavAirDstsInErr(dsts, "val", op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(args, 0), "val", valTy, "h.case scrutinee") != nil)
+        return ((xavAirDstsInErr(dsts, "val", op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(args, 0), "val", valTy, "h.case scrutinee")) != nil)
     } else if op == "h.catch.enter" {
-        return (xavAirNoDstErr(dsts, op) != nil ||
+        return ((xavAirNoDstErr(dsts, op)) != nil ||
             ((pairp(args) && args.1 == nil && pairp(args.0) && xavAirId(args.0.0) == "blk") ? nil : "h.catch.enter requires exactly 1 (blk HANDLER) argument") != nil)
     } else if (op == "h.catch.exit" || op == "h.arena.enter" || op == "h.fuel") {
         return xavAirNoDstErr(dsts, op)
@@ -2962,19 +2970,19 @@ private func xavAirFpxTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: An
     let b = xavAirNthOpnd(args, 1)
     let ty = xavAirOpndTy(b, valTy)
     if op == "l.f16.widen" {
-        return (xavAirDst1Err(dsts, "f32", op) != nil || xavAirOpndInErr(a, "i64", valTy, op) != nil)
+        return ((xavAirDst1Err(dsts, "f32", op)) != nil || (xavAirOpndInErr(a, "i64", valTy, op)) != nil)
     } else if op == "l.f16.narrow" {
-        return (xavAirDst1Err(dsts, "i64", op) != nil || xavAirOpndInErr(a, "f32", valTy, op) != nil)
+        return ((xavAirDst1Err(dsts, "i64", op)) != nil || (xavAirOpndInErr(a, "f32", valTy, op)) != nil)
     } else if op == "v.f16.widen" {
-        return (xavAirDst1Err(dsts, "vec:f32:4", op) != nil ||
-            xavAirOpndInErr(a, "vec:i16:8", valTy, op) != nil ||
+        return ((xavAirDst1Err(dsts, "vec:f32:4", op)) != nil ||
+            (xavAirOpndInErr(a, "vec:i16:8", valTy, op)) != nil ||
             ((xavAirIntImmP(b) && xavListLen(b) == 2 && (nth(1, b) == 0 || nth(1, b) == 1)) ? nil : "v.f16.widen requires an (i 0) or (i 1) half selector") != nil)
     } else if op == "v.f16.narrow" {
-        return (xavAirDst1Err(dsts, "vec:i16:8", op) != nil ||
-            xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "vec:i16:8", op)) != nil ||
+            (xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0)) != nil)
     } else {
-        return (xavAirDst1Err(dsts, "vec:i32:4", op) != nil ||
-            xavAirOpndInErr(a, "vec:i32:4", valTy, op) != nil ||
+        return ((xavAirDst1Err(dsts, "vec:i32:4", op)) != nil ||
+            (xavAirOpndInErr(a, "vec:i32:4", valTy, op)) != nil ||
             (((ty == "vec:i16:8" || ty == "vec:i8:16") && ty == xavAirOpndTy(xavAirNthOpnd(args, 2), valTy)) ? nil : "v.sdot requires matching i8x16 or i16x8 operands") != nil)
     }
 }
@@ -2997,16 +3005,17 @@ func xavAirVTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
         op == "v.xor" ||
         op == "v.div" ||
         op == "v.sqrt") {
-        return (xavAirDst1Err(dsts, "vec", op) != nil || xavAirOpndsInErr(args, "vec", valTy, op, 0) != nil)
+        return ((xavAirDst1Err(dsts, "vec", op)) != nil ||
+            (xavAirOpndsInErr(args, "vec", valTy, op, 0)) != nil)
     } else if op == "v.broadcast" {
-        return (xavAirDst1Err(dsts, "vec", op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(rem, 0), "scalar", valTy, "v.broadcast lane") != nil)
+        return ((xavAirDst1Err(dsts, "vec", op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "scalar", valTy, "v.broadcast lane")) != nil)
     } else if op == "v.widen" {
-        return (xavAirDst1Err(dsts, "vec", op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.widen operand") != nil)
+        return ((xavAirDst1Err(dsts, "vec", op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.widen operand")) != nil)
     } else if op == "v.movemask" {
-        return (xavAirDst1Err(dsts, "i64", op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.movemask operand") != nil)
+        return ((xavAirDst1Err(dsts, "i64", op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.movemask operand")) != nil)
     } else if op == "v.extract" {
         if !(stringp(mty) && (xavAirVecTyP(mty) || xavAirTyInP(mty, "scalar"))) {
             return "v.extract needs a leading lane or vector (type T)"
@@ -3020,8 +3029,8 @@ func xavAirVTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
     } else if op == "v.reduce" {
         let r1 = (xavAirSymOpndP(args.0) ? args.1 : args)
         let r2 = xavAirAfterTy(r1)
-        return (xavAirDst1Err(dsts, "scalar", op) != nil ||
-            xavAirOpndInErr(xavAirNthOpnd(r2, 0), "vec", valTy, "v.reduce operand") != nil)
+        return ((xavAirDst1Err(dsts, "scalar", op)) != nil ||
+            (xavAirOpndInErr(xavAirNthOpnd(r2, 0), "vec", valTy, "v.reduce operand")) != nil)
     } else if op == "v.zeroupper" {
         if (dsts == nil && args == nil) {
             return nil
@@ -3041,8 +3050,8 @@ func xavAirOpndsMatchErr(_ xs: Any?, _ tys: XaiStrList, _ valTy: XaiStrStrMap, _
     } else if (xs == nil || tys == nil) {
         return what + " operand count mismatch"
     } else {
-        return (xavAirOpndInErr(xs.0, tys.0, valTy, what + " operand " + String(i)) != nil ||
-            xavAirOpndsMatchErr(xs.1, tys.1, valTy, what, i + 1, shortOk) != nil)
+        return ((xavAirOpndInErr(xs.0, tys.0, valTy, what + " operand " + String(i))) != nil ||
+            (xavAirOpndsMatchErr(xs.1, tys.1, valTy, what, i + 1, shortOk)) != nil)
     }
 }
 
@@ -3142,11 +3151,12 @@ func xavAirCallTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ v
         if sig == nil {
             return op + " target must be a function of this module (got " + xavAirTyName(xavAirCalleeName(args)) + ")"
         } else {
-            return (xavAirOpndsMatchErr(args.1, sig.0, valTy, op + " argument", 0, nil) != nil ||
-                xavAirDstsMatchErr(dsts, sig.1, op) != nil)
+            return ((xavAirOpndsMatchErr(args.1, sig.0, valTy, op + " argument", 0, nil)) != nil ||
+                (xavAirDstsMatchErr(dsts, sig.1, op)) != nil)
         }
     } else if (op == "call.clo" || op == "h.mv.call") {
-        return (xavAirDstsInErr(dsts, "val", op) != nil || xavAirOpndsInErr(args, "val", valTy, op, 0) != nil)
+        return ((xavAirDstsInErr(dsts, "val", op)) != nil ||
+            (xavAirOpndsInErr(args, "val", valTy, op, 0)) != nil)
     } else if xavAirHasPtrDstP(dsts) {
         return op + " cannot define a ptr destination (its result types are unchecked)"
     } else {
@@ -3191,8 +3201,8 @@ func xavAirOpTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ val
     } else if xavAirIsAnyCallP(op) {
         return xavAirCallTypingErr(dsts, op, args, valTy, sigm)
     } else if op == "h.clo.new" {
-        return (xavAirHTypingErr(dsts, op, args, valTy) != nil ||
-            xavAirCloNewErr(args, valTy, sigm, bclos) != nil)
+        return ((xavAirHTypingErr(dsts, op, args, valTy)) != nil ||
+            (xavAirCloNewErr(args, valTy, sigm, bclos)) != nil)
     } else if (op == "v.sdot" ||
         op == "v.f16.widen" ||
         op == "v.f16.narrow" ||
@@ -3316,10 +3326,10 @@ func xavAirCheckInstTypes(_ ins: Any?, _ env: [Any], _ pfx: String) -> String? {
         } else if xavAirHasPtrTypeArgP(args) {
             return op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track"
         } else {
-            return (xavAirDstsValidErr(dsts, op) != nil ||
+            return ((xavAirDstsValidErr(dsts, op)) != nil ||
                 ((pairp(cls) || op == "l.fence") ? xavAirFenceOrderErr(op, args, xavAirOrderClauses(cls, nil)) : nil) != nil ||
-                xavAirOpTypingErr(dsts, op, args, valTy, env[1], env[6]) != nil ||
-                xavAirPtrOpndsErr(op, args, args, valTy, 0) != nil ||
+                (xavAirOpTypingErr(dsts, op, args, valTy, env[1], env[6])) != nil ||
+                (xavAirPtrOpndsErr(op, args, args, valTy, 0)) != nil ||
                 ((xavAirHasPtrDstP(dsts) && !(xavAirPtrDstOkP(op, ffiI2pP))) ? op + " cannot define a ptr destination" : nil) != nil)
         }
     }())
@@ -3352,7 +3362,7 @@ func xavAirEdgesTypesErr(_ tgts: [(String, [Any])], _ b2p: [String: Any], _ allo
                     return xavAirOpndsMatchErr(tg.1, ptys, valTy, pfx + "edge to '" + tg.0 + "'", 0, nil)
                 }
             }()) != nil ||
-            xavAirEdgesTypesErr(tgts.1, b2p, allowOmit, valTy, pfx) != nil)
+            (xavAirEdgesTypesErr(tgts.1, b2p, allowOmit, valTy, pfx)) != nil)
     }
 }
 
@@ -3446,7 +3456,7 @@ private func xavAirFenceOrderErr(_ op: String, _ args: Any?, _ orders: [Any]) ->
             pairp(raw) &&
             pairp(raw.1) &&
             cddr(raw) == nil &&
-            member(xavAirId(raw.0), ["sym", "str"]) != nil) {
+            (member(xavAirId(raw.0), ["sym", "str"])) != nil) {
             return xavAirId(nth(1, raw))
         } else {
             return xavAirId(raw)
@@ -3456,7 +3466,7 @@ private func xavAirFenceOrderErr(_ op: String, _ args: Any?, _ orders: [Any]) ->
     if (pairp(orders) && (pairp(orders.1) || (fenceP != nil && pairp(args)))) {
         return "multiple ordering clauses"
     } else if fenceP != nil {
-        if (ioP != nil || member(ord, ["acq", "rel", "acqrel", "sc"]) != nil) {
+        if (ioP != nil || (member(ord, ["acq", "rel", "acqrel", "sc"])) != nil) {
             return nil
         } else {
             return "invalid or missing l.fence ordering"
@@ -3464,10 +3474,10 @@ private func xavAirFenceOrderErr(_ op: String, _ args: Any?, _ orders: [Any]) ->
     } else if ioP != nil {
         return "I/O ordering is only valid on l.fence"
     } else if (pairp(orders) &&
-        !(member(
+        !((member(
             op,
             ["l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd"]
-        ) != nil)) {
+        )) != nil)) {
         return "ordering attributes are only valid on atomic ops and l.fence"
     } else {
         return nil
@@ -3541,10 +3551,10 @@ func xavAirTailcallTypesErr(_ op: String, _ args: Any?, _ cls: Any?, _ env: [Any
     } else if (directP != nil && sig == nil) {
         return op + " target must be a function of this module (got " + xavAirTyName(cn) + ")"
     } else if directP != nil {
-        return (xavAirOpndsMatchErr(args.1, sig.0, valTy, op + " argument", 0, nil) != nil ||
+        return ((xavAirOpndsMatchErr(args.1, sig.0, valTy, op + " argument", 0, nil)) != nil ||
             (rg.0 != nil ? (xavAirAllValTysP(sig.1) ? nil : op + " to " + xavAirTyName(cn) + " ret-guard callee must return val results") : xavAirTailRetsErr(op, cn, sig.1, frets)) != nil)
     } else if op == "tailcall.clo" {
-        return (xavAirOpndsInErr(args, "val", valTy, op, 0) != nil ||
+        return ((xavAirOpndsInErr(args, "val", valTy, op, 0)) != nil ||
             (rg.0 != nil ? nil : xavAirTailValRetErr(op, frets)) != nil)
     } else if (rg.0 != nil && op == "tailcall.rt" && !(xavAirRtReturnsValP(cn, env[1]))) {
         return "tailcall.rt ret-guard target must return tagged val: " + xavAirTyName(cn)
@@ -3616,10 +3626,10 @@ func xavAirCheckBlksTypes(_ blks: [Any], _ env: [Any], _ fnName: String) -> Stri
         let irefs = xavAirPartitionInstBlkRefs(insts, nil, nil)
         let e1 = xavAirCheckInstsTypes(insts, env, pfx)
         return (e1 != nil ||
-            xavAirEdgesTypesErr(irefs.1, env[3], nil, env[2], pfx) != nil ||
-            xavAirEdgesTypesErr(irefs.0, env[3], true, env[2], pfx) != nil ||
-            xavAirCheckTermTypes(nth(4, blk), env, pfx) != nil ||
-            xavAirCheckBlksTypes(blks.1, env, fnName) != nil)
+            (xavAirEdgesTypesErr(irefs.1, env[3], nil, env[2], pfx)) != nil ||
+            (xavAirEdgesTypesErr(irefs.0, env[3], true, env[2], pfx)) != nil ||
+            (xavAirCheckTermTypes(nth(4, blk), env, pfx)) != nil ||
+            (xavAirCheckBlksTypes(blks.1, env, fnName)) != nil)
     }
 }
 
@@ -3628,8 +3638,8 @@ func xavAirCheckInstsTypes(_ insts: [Any], _ env: [Any], _ pfx: String) -> Strin
     if insts == nil {
         return nil
     } else {
-        return (xavAirCheckInstTypes(insts.0, env, pfx) != nil ||
-            xavAirCheckInstsTypes(insts.1, env, pfx) != nil)
+        return ((xavAirCheckInstTypes(insts.0, env, pfx)) != nil ||
+            (xavAirCheckInstsTypes(insts.1, env, pfx)) != nil)
     }
 }
 
@@ -3695,8 +3705,8 @@ func xavAirBlkParamsValidErr(_ blks: [Any], _ fnName: String) -> String? {
 /// Signature checks of one function: valid, ptr-free parameter and result types, and a var-results attribute only on
 /// the eight-val result signature the multiple-value protocol pads (xa-air-v-verify-fn-opts).
 func xavAirFnSigErr(_ fnName: String, _ ptys: XaiStrList, _ frets: XaiStrList, _ vrP: Bool) -> String? {
-    let e = (xavAirSigTysErr(ptys, "function parameter") != nil ||
-        xavAirSigTysErr(frets, "function result") != nil ||
+    let e = ((xavAirSigTysErr(ptys, "function parameter")) != nil ||
+        (xavAirSigTysErr(frets, "function result")) != nil ||
         ((vrP && !(frets == ["val", "val", "val", "val", "val", "val", "val", "val"])) ? "var-results requires eight val result slots" : nil) != nil)
     if e == nil {
         return nil
@@ -3809,9 +3819,9 @@ func xavAirVerifyFnForm(_ fform: Any?, _ fnEffMap: XaiStrSet, _ menv: [Any]) -> 
                                 let tenv = [menv[0], menv[1], valTy, xavAirBlkParamTys(blks, [:]), frets, vrP, menv[2], fnFfiP]
                                 let tyErr = ({
                                     if domErr == nil {
-                                        return (xavAirFnSigErr(fnName, xavAirPairTys(fparams, nil), frets, vrP) != nil ||
-                                            xavAirBlkParamsValidErr(blks, fnName) != nil ||
-                                            xavAirCheckBlksTypes(blks, tenv, fnName) != nil)
+                                        return ((xavAirFnSigErr(fnName, xavAirPairTys(fparams, nil), frets, vrP)) != nil ||
+                                            (xavAirBlkParamsValidErr(blks, fnName)) != nil ||
+                                            (xavAirCheckBlksTypes(blks, tenv, fnName)) != nil)
                                     } else {
                                         return nil
                                     }
@@ -3993,7 +4003,7 @@ func xavAirEffPass(_ fns: [Any], _ fnEffMap: XaiStrSet, _ changed: Bool) -> Any?
     } else {
         let fnForm = fns.0
         let fname = xavAirId(nth(1, fnForm))
-        if (fname == nil || fnEffMap[fname, default: nil] != nil) {
+        if (fname == nil || (fnEffMap[fname, default: nil]) != nil) {
             return xavAirEffPass(fns.1, fnEffMap, changed)
         } else if xavAirEffFnBodySpP(fnForm, fnEffMap) {
             return xavAirEffPass(fns.1, fnEffMap.merging([fname: true]) { _, new in new }, true)

@@ -17,7 +17,7 @@ fun xaRefLow2(x: Any?): Any? {
 
 // True when `s` starts with `pfx`, used for the generated `<struct>-with-<field>` updater exemption.
 fun xaRefPrefixP(s: Any?, pfx: Any?): Any? {
-    return (s.size >= pfx.size && stringEqAt(s, 0L, pfx) != null)
+    return (s.size >= pfx.size && (stringEqAt(s, 0L, pfx)) != null)
 }
 
 // True when `x` can bind a refinement predicate: a plain non-reserved symbol, never a keyword, number,
@@ -79,12 +79,12 @@ fun xaRefConj(a: Any?, b: Any?): Any? {
 // refinement of `map` and `(> p 0)` always is.
 fun xaRefTypeHeadP(hd: Any?, tnames: Any?): Any? {
     return (symbolp(hd) &&
-        run {
+        (run {
             val s = xaRefLow(hd)
             (xaBuiltinTypeNameP(s) != null ||
                 xaNumericTypeNameP(s) != null ||
                 (xaSbHasP(s, tnames)) != null)
-        } != null)
+        }) != null)
 }
 
 // True when every element of `ps` is a call-shaped predicate form, the locked refinement grammar for the
@@ -110,11 +110,11 @@ fun xaRefPredsShapeP(ps: Any?): Any? {
 // `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 fun xaRefParamHeadP(s: Any?): Any? {
     return (xaBorHeadP(s) != null ||
-        xaStrIn(
+        (xaStrIn(
             s, "fn", "function", "values", "struct", "data", "type", "module", "import",
             "?", "tuple", "or", "opt", "map", "vec", "vector", "pvec", "list", "pair",
             "future", "pid", "t", "nil", "_", "any", "record", "!record"
-        ) != null)
+        )) != null)
 }
 
 // True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
@@ -122,7 +122,7 @@ fun xaRefParamHeadP(s: Any?): Any? {
 fun xaRefBaseOkP(hd: Any?, tnames: Any?): Any? {
     return (symbolp(hd) &&
         hd != null &&
-        run {
+        (run {
             val s = xaRefLow(hd)
             (s.size > 0L &&
                 !(s[0] == 33L) &&
@@ -131,7 +131,7 @@ fun xaRefBaseOkP(hd: Any?, tnames: Any?): Any? {
                     val ar = xaSbGetVal(s, tnames)
                     (ar == null || ar == 0L)
                 })
-        } != null)
+        }) != null)
 }
 
 // True when the base of a refinement spec provably takes no type arguments: an atomic builtin or numeric
@@ -140,10 +140,10 @@ fun xaRefBaseOkP(hd: Any?, tnames: Any?): Any? {
 // binder, or a binder named after a sibling struct) is still a binder, not a type argument.
 fun xaRefBaseAtomicP(hd: Any?, tnames: Any?): Any? {
     return (symbolp(hd) &&
-        run {
+        (run {
             val s = xaRefLow(hd)
             (xaBuiltinTypeNameP(s) != null || xaNumericTypeNameP(s) != null || xaSbGetVal(s, tnames) == 0L)
-        } != null)
+        }) != null)
 }
 
 // Classifies a type expression: 2 for a well-formed refinement spec `(Base binder pred ...)`, 1 for an attempt
@@ -172,7 +172,7 @@ fun xaRefSpecKind(texpr: Any?, tnames: Any?, tpset: Any?): Any? {
             (atomic == null && (xaSbHasP(xaRefLow2(b), tnames)) != null) -> {
                 return 0L
             }
-            (atomic == null && symbolp(b) && xaRefTypeHeadP(b, tnames) != null) -> {
+            (atomic == null && symbolp(b) && (xaRefTypeHeadP(b, tnames)) != null) -> {
                 return 0L
             }
             xaRefBinderSymP(b) == null -> {
@@ -205,7 +205,7 @@ fun xaRefCollectTnames(forms: Any?, acc: Any?): Any? {
         if (pairp(f) &&
             symbolp(f.first) &&
             pairp(f.second) &&
-            xaStrIn(xaRefLow(f.first), "type", "struct", "defstruct", "data") != null) {
+            (xaStrIn(xaRefLow(f.first), "type", "struct", "defstruct", "data")) != null) {
             val h = xaParseTypeHdr(nth(1L, f), "Type error")
             return xaRefCollectTnames(forms.second, xaAvlPut(nth(0L, h), nth(1L, h), acc))
         } else {
@@ -252,7 +252,7 @@ fun xaRefQqFormP(x: Any?): Any? {
 // True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template.
 fun xaRefQqHoleP(x: Any?): Any? {
     return (pairp(x) &&
-        xaStrIn(xaRefLow2(x.first), "unquote", "unquote-splicing") != null &&
+        (xaStrIn(xaRefLow2(x.first), "unquote", "unquote-splicing")) != null &&
         pairp(x.second) &&
         x.second.second == null)
 }
@@ -514,7 +514,7 @@ fun xaRefFvPushLamRefs(e: Any?, nsc: Any?, tn: Any?, stk: Any?): Any? {
         xaNthSafe(1L, e),
         nsc,
         tn,
-        if (nth(0L, sig) != null) xaRefFvPushLamRet(nth(1L, sig), nsc, tn, stk) else stk
+        if ((nth(0L, sig)) != null) xaRefFvPushLamRet(nth(1L, sig), nsc, tn, stk) else stk
     )
 }
 
@@ -529,7 +529,7 @@ fun xaRefFvPushLamRet(rawret: Any?, sc: Any?, tn: Any?, stk: Any?): Any? {
         xaListLen(rawret) == 2L &&
         (pairp(rawret.first) ||
             (symbolp(rawret.first) && rawret.first != null && xaSbGetVal(xaRefLow(rawret.first), tn) == 0L)) &&
-        xaRefRetPredFormP(nth(1L, rawret), tn, null) != null) {
+        (xaRefRetPredFormP(nth(1L, rawret), tn, null)) != null) {
         return xaRefFvPushSpec(
             rawret.first,
             sc,
@@ -739,13 +739,13 @@ fun xaRefFvPatNames(stk: Any?, tn: Any?, sc: Any?): Any? {
         }
         pairp(stk.first) -> {
             val p = stk.first
-            if (symbolp(p.first) == null || xaStrIn(xaRefLow(p.first), "quote", "__xa_vec_lit") != null) {
+            if (symbolp(p.first) == null || (xaStrIn(xaRefLow(p.first), "quote", "__xa_vec_lit")) != null) {
                 return xaRefFvPatNames(stk.second, tn, sc)
             } else {
                 return xaRefFvPatNames(xaRefPushElems(p.second, stk.second), tn, sc)
             }
         }
-        xaRefPatVarP(stk.first, tn) != null -> {
+        (xaRefPatVarP(stk.first, tn)) != null -> {
             return xaRefFvPatNames(stk.second, tn, xaAvlPut(xaRefLow(stk.first), true, sc))
         }
         else -> {
@@ -762,7 +762,7 @@ fun xaRefPatVarP(x: Any?, tn: Any?): Any? {
         !(x == true) &&
         run {
             val s = xaRefLow(x)
-            (!(xaStrIn(s, "_", "t", "nil") != null) &&
+            (!((xaStrIn(s, "_", "t", "nil")) != null) &&
                 stringFind(s, "/", 0L) < 0L &&
                 (xaSbHasP("__data_var:" + s, tn)) == null)
         })
@@ -866,7 +866,7 @@ fun xaRefCollectRefs(forms: Any?, tnames: Any?, tab: Any?, plains: Any?, order: 
             val kind = xaRefSpecKind(tgt, tnames, tps)
             val _chk = xaRefChkSpec(kind, tgt, "type " + nm)
             val _rfv = (xaRecTypeP(tgt) == null ||
-                xaRefFvChkRec(xaRefRecLeaves(listOf(tgt), null), "type " + nm, tnames, tps) != null)
+                (xaRefFvChkRec(xaRefRecLeaves(listOf(tgt), null), "type " + nm, tnames, tps)) != null)
             when {
                 tps != null -> {
                     return xaRefCollectRefs(forms.second, tnames, tab, plains, order)
@@ -1018,8 +1018,8 @@ fun xaRefAliasPart(rawt: Any?, to: Any?, rtab: Any?, tn: Any?, tpset: Any?, ret:
             return xaRefAliasPartsDecl(xaRefRecLeaves(listOf(rt), null), to, rtab, tn, null, 0L)
         }
         (symbolp(rawt) && rawt != null) -> {
-            return (xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset) != null ||
-                xaRefCtrAliasPart(rawt, to, rtab, tn, tpset) != null)
+            return ((xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset)) != null ||
+                (xaRefCtrAliasPart(rawt, to, rtab, tn, tpset)) != null)
         }
         pairp(rawt) == null -> {
             return null
@@ -1036,7 +1036,7 @@ fun xaRefAliasPart(rawt: Any?, to: Any?, rtab: Any?, tn: Any?, tpset: Any?, ret:
         (ret != null &&
             xaProperListP(rawt) != null &&
             xaListLen(rawt) == 2L &&
-            xaRefRetPredFormP(nth(1L, rawt), tn, tpset) != null) -> {
+            (xaRefRetPredFormP(nth(1L, rawt), tn, tpset)) != null) -> {
             return xaRefAliasPart(rawt.first, to, rtab, tn, tpset, null)
         }
         else -> {
@@ -1182,13 +1182,13 @@ fun xaRefHyChkBinders(ps: Any?, locals: Any?, rtab: Any?, tn: Any?, tpset: Any?,
             return true
         }
         (pairp(ps.first) && pairp(ps.first.second) && symbolp(ps.first.first) && ps.first.first != null) -> {
-            return (xaRefHyChk(
+            return ((xaRefHyChk(
                     xaRefAliasPart(nth(1L, ps.first), ps.first.first, rtab, tn, tpset, null),
                     locals,
                     ctx,
                     tn
-                ) != null &&
-                xaRefHyChkBinders(ps.second, locals, rtab, tn, tpset, ctx) != null)
+                )) != null &&
+                (xaRefHyChkBinders(ps.second, locals, rtab, tn, tpset, ctx)) != null)
         }
         else -> {
             return xaRefHyChkBinders(ps.second, locals, rtab, tn, tpset, ctx)
@@ -1201,9 +1201,9 @@ fun xaRefHyChkBinders(ps: Any?, locals: Any?, rtab: Any?, tn: Any?, tpset: Any?,
 // `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
 fun xaRefHyChkDef(ps: Any?, sig: Any?, rtab: Any?, tn: Any?, tpset: Any?, ctx: Any?): Any? {
     val locals = xaRefFvAddNames(ps, null)
-    return (xaRefHyChkBinders(ps, locals, rtab, tn, tpset, ctx) != null &&
+    return ((xaRefHyChkBinders(ps, locals, rtab, tn, tpset, ctx)) != null &&
         ((nth(0L, sig)) == null ||
-            xaRefHyChkRet(nth(1L, sig), xaAvlPut("result", true, locals), rtab, tn, tpset, ctx) != null))
+            (xaRefHyChkRet(nth(1L, sig), xaAvlPut("result", true, locals), rtab, tn, tpset, ctx)) != null))
 }
 
 // Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
@@ -1261,7 +1261,7 @@ fun xaRefHyWalk(stk: Any?, rtab: Any?, tn: Any?): Any? {
             val hs = xaRefLow2(x.first)
             val env = stk.first.second
             when {
-                xaStrIn(hs, "quote", "__xa_vec_lit") != null -> {
+                (xaStrIn(hs, "quote", "__xa_vec_lit")) != null -> {
                     return xaRefHyWalk(stk.second, rtab, tn)
                 }
                 hs == "quasiquote" -> {
@@ -1286,13 +1286,13 @@ fun xaRefHyChkNode(x: Any?, hs: Any?, env: Any?, rtab: Any?, tn: Any?): Any? {
         (hs == "lambda" && xaRefLamFormP(x) != null) -> {
             return xaRefHyChkLam(x, xaRefFvAddNames(xaNthSafe(1L, x), env.first), rtab, tn, env.second)
         }
-        xaStrIn(hs, "let", "par-let") != null -> {
+        (xaStrIn(hs, "let", "par-let")) != null -> {
             return xaRefHyChkLetBnds(xaNthSafe(1L, x), hs, env.first, rtab, tn, env.second)
         }
         hs == "let*" -> {
             return xaRefHyChkSeqBnds(xaNthSafe(1L, x), env.first, rtab, tn, env.second)
         }
-        xaStrIn(hs, "if-some", "when-some") != null -> {
+        (xaStrIn(hs, "if-some", "when-some")) != null -> {
             val bs = xaNthSafe(1L, x)
             if (pairp(bs) && pairp(bs.first)) {
                 return xaRefHyChkSeqBnds(bs, env.first, rtab, tn, env.second)
@@ -1300,7 +1300,7 @@ fun xaRefHyChkNode(x: Any?, hs: Any?, env: Any?, rtab: Any?, tn: Any?): Any? {
                 return true
             }
         }
-        xaStrIn(hs, "bind", "mv-let") != null -> {
+        (xaStrIn(hs, "bind", "mv-let")) != null -> {
             return xaRefHyChkVars(
                 xaNthSafe(1L, x),
                 hs,
@@ -1325,14 +1325,14 @@ fun xaRefTpChkNode(x: Any?, hs: Any?, tps: Any?, rtab: Any?, tn: Any?): Any? {
     when {
         (hs == "lambda" && xaRefLamFormP(x) != null) -> {
             val sig = xaSplitDefunSig(x.second.second)
-            return (xaRefTpChkSpecs(xaNthSafe(1L, x), tps, rtab, tn) != null &&
+            return ((xaRefTpChkSpecs(xaNthSafe(1L, x), tps, rtab, tn)) != null &&
                 ((nth(0L, sig)) == null ||
-                    xaRefTpChkType(xaRefTpRetHead(nth(1L, sig), tn, tps), tps, rtab, tn) != null))
+                    (xaRefTpChkType(xaRefTpRetHead(nth(1L, sig), tn, tps), tps, rtab, tn)) != null))
         }
-        xaStrIn(hs, "let", "let*", "par-let") != null -> {
+        (xaStrIn(hs, "let", "let*", "par-let")) != null -> {
             return xaRefTpChkBnds(xaNthSafe(1L, x), tps, rtab, tn)
         }
-        xaStrIn(hs, "if-some", "when-some") != null -> {
+        (xaStrIn(hs, "if-some", "when-some")) != null -> {
             val bs = xaNthSafe(1L, x)
             if (pairp(bs) && pairp(bs.first)) {
                 return xaRefTpChkBnds(bs, tps, rtab, tn)
@@ -1340,7 +1340,7 @@ fun xaRefTpChkNode(x: Any?, hs: Any?, tps: Any?, rtab: Any?, tn: Any?): Any? {
                 return true
             }
         }
-        xaStrIn(hs, "bind", "mv-let") != null -> {
+        (xaStrIn(hs, "bind", "mv-let")) != null -> {
             return xaRefTpChkSpecs(xaNthSafe(1L, x), tps, rtab, tn)
         }
         else -> {
@@ -1355,7 +1355,7 @@ fun xaRefTpRetHead(rawret: Any?, tn: Any?, tps: Any?): Any? {
     if (pairp(rawret) &&
         xaProperListP(rawret) != null &&
         xaListLen(rawret) == 2L &&
-        xaRefRetPredFormP(nth(1L, rawret), tn, tps) != null) {
+        (xaRefRetPredFormP(nth(1L, rawret), tn, tps)) != null) {
         return rawret.first
     } else {
         return rawret
@@ -1369,8 +1369,8 @@ fun xaRefTpChkSpecs(ps: Any?, tps: Any?, rtab: Any?, tn: Any?): Any? {
             return true
         }
         (pairp(ps.first) && pairp(ps.first.second)) -> {
-            return (xaRefTpChkType(nth(1L, ps.first), tps, rtab, tn) != null &&
-                xaRefTpChkSpecs(ps.second, tps, rtab, tn) != null)
+            return ((xaRefTpChkType(nth(1L, ps.first), tps, rtab, tn)) != null &&
+                (xaRefTpChkSpecs(ps.second, tps, rtab, tn)) != null)
         }
         else -> {
             return xaRefTpChkSpecs(ps.second, tps, rtab, tn)
@@ -1385,8 +1385,8 @@ fun xaRefTpChkBnds(bs: Any?, tps: Any?, rtab: Any?, tn: Any?): Any? {
             return true
         }
         xaRefTypedBndP(bs.first) != null -> {
-            return (xaRefTpChkType(nth(1L, bs.first.first), tps, rtab, tn) != null &&
-                xaRefTpChkBnds(bs.second, tps, rtab, tn) != null)
+            return ((xaRefTpChkType(nth(1L, bs.first.first), tps, rtab, tn)) != null &&
+                (xaRefTpChkBnds(bs.second, tps, rtab, tn)) != null)
         }
         else -> {
             return xaRefTpChkBnds(bs.second, tps, rtab, tn)
@@ -1409,15 +1409,15 @@ fun xaRefTpChkType(texpr: Any?, tps: Any?, rtab: Any?, tn: Any?): Any? {
         (pairp(u) &&
             xaProperListP(u) != null &&
             xaListLen(u) >= 3L &&
-            xaRefBaseOkP(u.first, tn) != null &&
-            xaRefBaseAtomicP(u.first, tn) != null &&
+            (xaRefBaseOkP(u.first, tn)) != null &&
+            (xaRefBaseAtomicP(u.first, tn)) != null &&
             (xaSbHasP(xaRefLow2(u.first), tps)) == null &&
             xaRefPredsShapeP(u.second.second) != null &&
             symbolp(nth(1L, u)) &&
             (nth(1L, u)) != null &&
             (xaSbHasP(xaRefLow(nth(1L, u)), tps)) != null) -> {
             val b = xaRefLow(u.first)
-            error("Type error: Type " + (if (xaSbHasP(b, rtab) != null || xaSbHasP(b, xaSbGetVal(" ?recalias", rtab)) != null) "alias " else "") + b + " expects 0 type arguments, got " + (xaListLen(u) - 1L).toString())
+            error("Type error: Type " + (if ((xaSbHasP(b, rtab)) != null || (xaSbHasP(b, xaSbGetVal(" ?recalias", rtab))) != null) "alias " else "") + b + " expects 0 type arguments, got " + (xaListLen(u) - 1L).toString())
         }
         else -> {
             return true
@@ -1430,8 +1430,8 @@ fun xaRefTpChkLeaves(ts: Any?, tps: Any?, rtab: Any?, tn: Any?): Any? {
     if (ts == null) {
         return true
     } else {
-        return (xaRefTpChkType(ts.first, tps, rtab, tn) != null &&
-            xaRefTpChkLeaves(ts.second, tps, rtab, tn) != null)
+        return ((xaRefTpChkType(ts.first, tps, rtab, tn)) != null &&
+            (xaRefTpChkLeaves(ts.second, tps, rtab, tn)) != null)
     }
 }
 
@@ -1467,15 +1467,15 @@ fun xaRefHyChkLetBnds(bs: Any?, hs: Any?, locals: Any?, rtab: Any?, tn: Any?, tp
             return true
         }
         xaRefTypedBndP(bs.first) != null -> {
-            return (xaRefHyChkBnd(
+            return ((xaRefHyChkBnd(
                     bs.first.first,
                     hs,
                     xaAvlPut(xaRefLow(bs.first.first.first), true, locals),
                     rtab,
                     tn,
                     tps
-                ) != null &&
-                xaRefHyChkLetBnds(bs.second, hs, locals, rtab, tn, tps) != null)
+                )) != null &&
+                (xaRefHyChkLetBnds(bs.second, hs, locals, rtab, tn, tps)) != null)
         }
         else -> {
             return xaRefHyChkLetBnds(bs.second, hs, locals, rtab, tn, tps)
@@ -1491,8 +1491,8 @@ fun xaRefHyChkSeqBnds(bs: Any?, locals: Any?, rtab: Any?, tn: Any?, tps: Any?): 
     } else {
         val nl = xaRefFvAddNames(listOf(bs.first), locals)
         return ((xaRefTypedBndP(bs.first) == null ||
-                xaRefHyChkBnd(bs.first.first, "let*", nl, rtab, tn, tps) != null) &&
-            xaRefHyChkSeqBnds(bs.second, nl, rtab, tn, tps) != null)
+                (xaRefHyChkBnd(bs.first.first, "let*", nl, rtab, tn, tps)) != null) &&
+            (xaRefHyChkSeqBnds(bs.second, nl, rtab, tn, tps)) != null)
     }
 }
 
@@ -1504,8 +1504,8 @@ fun xaRefHyChkVars(vs: Any?, hs: Any?, locals: Any?, rtab: Any?, tn: Any?, tps: 
             return true
         }
         xaRefTypedVarP(vs.first) != null -> {
-            return (xaRefHyChkBnd(vs.first, hs, locals, rtab, tn, tps) != null &&
-                xaRefHyChkVars(vs.second, hs, locals, rtab, tn, tps) != null)
+            return ((xaRefHyChkBnd(vs.first, hs, locals, rtab, tn, tps)) != null &&
+                (xaRefHyChkVars(vs.second, hs, locals, rtab, tn, tps)) != null)
         }
         else -> {
             return xaRefHyChkVars(vs.second, hs, locals, rtab, tn, tps)
@@ -1516,9 +1516,9 @@ fun xaRefHyChkVars(vs: Any?, hs: Any?, locals: Any?, rtab: Any?, tn: Any?, tps: 
 // Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
 fun xaRefHyChkLam(x: Any?, locs: Any?, rtab: Any?, tn: Any?, tps: Any?): Any? {
     val sig = xaSplitDefunSig(x.second.second)
-    return (xaRefHyChkBinders(xaNthSafe(1L, x), locs, rtab, tn, tps, "lambda") != null &&
+    return ((xaRefHyChkBinders(xaNthSafe(1L, x), locs, rtab, tn, tps, "lambda")) != null &&
         ((nth(0L, sig)) == null ||
-            xaRefHyChk(xaRefAliasPart(nth(1L, sig), "__xa_lrr", rtab, tn, tps, true), locs, "lambda", tn) != null))
+            (xaRefHyChk(xaRefAliasPart(nth(1L, sig), "__xa_lrr", rtab, tn, tps, true), locs, "lambda", tn)) != null))
 }
 
 // Type-parameter names a definition, `trait`, parameterized `impl`, or generic `struct` / `defstruct` / `data` form
@@ -1532,7 +1532,7 @@ fun xaRefHyChkLam(x: Any?, locs: Any?, rtab: Any?, tn: Any?, tps: Any?): Any? {
 fun xaRefScopeTps(x: Any?, tps: Any?): Any? {
     val hs = xaRefLow2(x.first)
     when {
-        ((xaRefDefHeadP(hs) != null || xaStrIn(hs, "trait", "struct", "defstruct", "data") != null) &&
+        ((xaRefDefHeadP(hs) != null || (xaStrIn(hs, "trait", "struct", "defstruct", "data")) != null) &&
             pairp(x.second) &&
             pairp(nth(1L, x))) -> {
             return xaRefTpNames((nth(1L, x)).second, tps)
@@ -1583,7 +1583,7 @@ fun xaRefHyEnvPut(s: Any?, env: Any?): Any? {
 // arguments are code: reading it as a declaration dropped `(data (funcall (lambda ((a Even)) -> i64 a) y))`'s argument.
 fun xaRefHyPush(x: Any?, hs: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
     when {
-        xaStrIn(hs, "let", "par-let") != null -> {
+        (xaStrIn(hs, "let", "par-let")) != null -> {
             return xaRefHyPushBndSpecs(
                 xaNthSafe(1L, x),
                 env,
@@ -1605,7 +1605,7 @@ fun xaRefHyPush(x: Any?, hs: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
                 xaRefHyPushSeq(xaNthSafe(1L, x), env, xaRefTail(2L, x), stk)
             )
         }
-        xaStrIn(hs, "if-some", "when-some") != null -> {
+        (xaStrIn(hs, "if-some", "when-some")) != null -> {
             val bs0 = xaNthSafe(1L, x)
             val sbs = if (pairp(bs0) && symbolp(bs0.first)) listOf(bs0) else bs0
             val rest = xaRefTail(2L, x)
@@ -1622,7 +1622,7 @@ fun xaRefHyPush(x: Any?, hs: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
         hs == "lambda" -> {
             return xaRefHyPushLam(x, env, tn, stk)
         }
-        xaStrIn(hs, "bind", "mv-let") != null -> {
+        (xaStrIn(hs, "bind", "mv-let")) != null -> {
             val benv = xaRefHyEnvAdd(xaNthSafe(1L, x), env)
             return xaRefHyPushVarSpecs(
                 xaNthSafe(1L, x),
@@ -1654,7 +1654,7 @@ fun xaRefHyPush(x: Any?, hs: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
 fun xaRefHyPushDecl(f: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
     val hs = if (pairp(f)) xaRefLow2(f.first) else ""
     if ((xaRefDefHeadP(hs) != null ||
-        xaStrIn(hs, "trait", "impl", "defmacro", "struct", "defstruct", "data") != null) == null) {
+        (xaStrIn(hs, "trait", "impl", "defmacro", "struct", "defstruct", "data")) != null) == null) {
         return Pair(Pair(f, env), stk)
     } else {
         val denv = Pair(env.first, xaRefScopeTps(f, env.second))
@@ -1734,7 +1734,7 @@ fun xaRefHyPushLam(x: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
     val penv = xaRefHyEnvAdd(xaNthSafe(1L, x), env)
     val sig = xaSplitDefunSig(xaRefTail(2L, x))
     val s1 = xaRefHyPushSpecs(xaNthSafe(1L, x), penv, tn, stk)
-    val s2 = if (nth(0L, sig) != null) xaRefHyPushRet(nth(1L, sig), xaRefHyEnvPut("__xa_lrr", penv), tn, true, s1) else s1
+    val s2 = if ((nth(0L, sig)) != null) xaRefHyPushRet(nth(1L, sig), xaRefHyEnvPut("__xa_lrr", penv), tn, true, s1) else s1
     return xaRefHyPushList(nth(4L, sig), penv, s2)
 }
 
@@ -1745,7 +1745,7 @@ fun xaRefHyPushDef(x: Any?, env: Any?, tn: Any?, stk: Any?): Any? {
     val penv = xaRefHyEnvAdd(xaNthSafe(2L, x), env)
     val sig = xaSplitDefunSig(xaRefTail(3L, x))
     val s1 = xaRefHyPushSpecs(xaNthSafe(2L, x), penv, tn, stk)
-    val s2 = if (nth(0L, sig) != null) xaRefHyPushRet(nth(1L, sig), penv, tn, null, s1) else s1
+    val s2 = if ((nth(0L, sig)) != null) xaRefHyPushRet(nth(1L, sig), penv, tn, null, s1) else s1
     return xaRefHyPushBody(nth(4L, sig), penv, s2)
 }
 
@@ -1756,7 +1756,7 @@ fun xaRefHyPushBody(body: Any?, env: Any?, stk: Any?): Any? {
         pairp(body.second) &&
         pairp(body.first) &&
         symbolp(body.first.first) &&
-        xaStrIn(xaRefLow2(body.first.first), "requires", "ensures", "decreases") != null) {
+        (xaStrIn(xaRefLow2(body.first.first), "requires", "ensures", "decreases")) != null) {
         return xaRefHyPushBody(
             body.second,
             env,
@@ -1844,7 +1844,7 @@ fun xaRefHyPushCtrs(cs: Any?, env: Any?, stk: Any?): Any? {
                 xaRefHyPushList(cs.first.second, xaRefHyEnvPut("result", env), stk)
             )
         }
-        (pairp(cs.first) && xaStrIn(xaRefLow2(cs.first.first), "requires", "decreases") != null) -> {
+        (pairp(cs.first) && (xaStrIn(xaRefLow2(cs.first.first), "requires", "decreases")) != null) -> {
             return xaRefHyPushCtrs(cs.second, env, xaRefHyPushList(cs.first.second, env, stk))
         }
         else -> {
@@ -2256,8 +2256,8 @@ fun xaRefRwBinder(p: Any?, rtab: Any?, tnames: Any?, tpset: Any?, ctx: Any?): An
         symbolp(p.first) == null ||
         pairp(p.second) == null ||
         xaListLen(p) > 3L ||
-        xaNtNtuP(nth(1L, p)) != null ||
-        xaNtNtbP(nth(1L, p)) != null) {
+        (xaNtNtuP(nth(1L, p))) != null ||
+        (xaNtNtbP(nth(1L, p))) != null) {
         return p
     } else {
         val nm = p.first
@@ -2317,9 +2317,9 @@ fun xaRefRwRet(rawret: Any?, rtab: Any?, tnames: Any?, tpset: Any?, ctx: Any?): 
             return rawret
         }
         (symbolp(rawret) && rawret != null) -> {
-            val p = (xaRefAliasPredTp(xaRefLow(rawret), "result", rtab, tpset) != null ||
-                (xaRecRefinePred(rawret, "result", rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))).second != null ||
-                if ((xaSbHasP(xaRefLow(rawret), tpset)) != null) null else (xaRefCtrAliasPred(rawret, "result", rtab, tnames, tpset, ctx)).second != null)
+            val p = ((xaRefAliasPredTp(xaRefLow(rawret), "result", rtab, tpset)) != null ||
+                ((xaRecRefinePred(rawret, "result", rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))).second) != null ||
+                (if ((xaSbHasP(xaRefLow(rawret), tpset)) != null) null else (xaRefCtrAliasPred(rawret, "result", rtab, tnames, tpset, ctx)).second) != null)
             if (p == null) {
                 return rawret
             } else {
@@ -2329,7 +2329,7 @@ fun xaRefRwRet(rawret: Any?, rtab: Any?, tnames: Any?, tpset: Any?, ctx: Any?): 
         (pairp(rawret) &&
             xaProperListP(rawret) != null &&
             xaListLen(rawret) == 2L &&
-            xaRefRetPredFormP(nth(1L, rawret), tnames, tpset) != null) -> {
+            (xaRefRetPredFormP(nth(1L, rawret), tnames, tpset)) != null) -> {
             val r = xaRefTypePred(rawret.first, "result", rtab, tnames, tpset, ctx)
             if (r == null) {
                 return xaRefRwRetSpec(rawret, rtab, tnames, tpset, ctx)
@@ -2443,7 +2443,7 @@ fun xaRefRwDef(f: Any?, rtab: Any?, tnames: Any?): Any? {
     }
     val wbody = xaRefWrBody(nth(4L, sig), nth(2L, f), rtab, tnames, tpset, ctx)
     val body = if (isvals != null && vr.second != null) xaAppendFast(vr.second, wbody) else wbody
-    val withcap = if (nth(2L, sig) != null) Pair(nth(3L, sig), body) else body
+    val withcap = if ((nth(2L, sig)) != null) Pair(nth(3L, sig), body) else body
     val nrest = if (hasret != null) Pair("->", Pair(nret, withcap)) else withcap
     return Pair(f.first, Pair(hdr, Pair(nps, nrest)))
 }
@@ -2498,7 +2498,7 @@ fun xaRefRwStruct(f: Any?, rtab: Any?, tnames: Any?): Any? {
     val hdr = nth(1L, f)
     val tpset = xaRefHdrTpset(hdr)
     val ctx = "struct " + nth(0L, xaParseTypeHdr(hdr, "Struct error"))
-    val fs0 = if (xaRefStructGroupedP(f, tnames, tpset) != null) nth(2L, f) else f.second.second
+    val fs0 = if ((xaRefStructGroupedP(f, tnames, tpset)) != null) nth(2L, f) else f.second.second
     val fs = xaRefPromoteFields(fs0, tnames, tpset, null)
     val _hy = xaRefHyChkFields(fs, rtab, tnames, tpset, ctx)
     return Pair(f.first, Pair(hdr, xaRefRwBinders(fs, rtab, tnames, tpset, ctx, null)))
@@ -2516,7 +2516,7 @@ fun xaRefStructGroupedP(f: Any?, tnames: Any?, tpset: Any?): Any? {
             (symbolp(f0.first) &&
                 pairp(f0.second) &&
                 xaRefFieldTailOkP(f0.second.second) != null &&
-                xaRefFieldTexprP(nth(1L, f0), tnames, tpset) != null) == null
+                (xaRefFieldTexprP(nth(1L, f0), tnames, tpset)) != null) == null
         })
 }
 
@@ -2524,7 +2524,7 @@ fun xaRefStructGroupedP(f: Any?, tnames: Any?, tpset: Any?): Any? {
 // qualified name or a declared type name.
 fun xaRefFieldTexprP(texpr: Any?, tnames: Any?, tpset: Any?): Any? {
     when {
-        xaIsTypeExprLoop(listOf(Pair(texpr, null)), null, null, tpset, null, true) != null -> {
+        (xaIsTypeExprLoop(listOf(Pair(texpr, null)), null, null, tpset, null, true)) != null -> {
             return true
         }
         (pairp(texpr) && xaProperListP(texpr) != null && symbolp(texpr.first)) -> {
@@ -2688,7 +2688,7 @@ fun xaRefLamFormP(x: Any?): Any? {
         symbolp(x.first) &&
         xaRefLow(x.first) == "lambda" &&
         pairp(x.second) &&
-        ((nth(1L, x)) == null || (pairp(nth(1L, x)) && xaRefLamPlistP(nth(1L, x)) != null)))
+        ((nth(1L, x)) == null || (pairp(nth(1L, x)) && (xaRefLamPlistP(nth(1L, x))) != null)))
 }
 
 // Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
@@ -2721,7 +2721,7 @@ fun xaRefLamRetPred(rawret: Any?, rtab: Any?, tnames: Any?, tps: Any?): Any? {
             xaProperListP(rawret) != null &&
             xaListLen(rawret) == 2L &&
             rawret.first != null &&
-            xaRefRetPredFormP(nth(1L, rawret), tnames, tps) != null) == null -> {
+            (xaRefRetPredFormP(nth(1L, rawret), tnames, tps)) != null) == null -> {
             return null
         }
         else -> {
@@ -2741,15 +2741,15 @@ fun xaRefRwLam(x: Any?, rtab: Any?, tnames: Any?, tps: Any?): Any? {
     val r = xaRefLamParams(nth(1L, x), rtab, tnames, tps, null, null)
     val gs = r.second
     val sig = xaSplitDefunSig(x.second.second)
-    val rr = if (nth(0L, sig) != null) xaRefLamRetPred(nth(1L, sig), rtab, tnames, tps) else null
+    val rr = if ((nth(0L, sig)) != null) xaRefLamRetPred(nth(1L, sig), rtab, tnames, tps) else null
     if (gs == null && rr == null) {
         return x
     } else {
         val body0 = if (rr == null) nth(4L, sig) else listOf(xaRefLamRetGuard(nth(4L, sig), rr.second))
         val body = xaAppendFast(gs, body0)
-        val withcap = if (nth(2L, sig) != null) Pair(nth(3L, sig), body) else body
+        val withcap = if ((nth(2L, sig)) != null) Pair(nth(3L, sig), body) else body
         val rett = if (rr == null) nth(1L, sig) else rr.first
-        val tail = if (nth(0L, sig) != null) Pair("->", Pair(rett, withcap)) else withcap
+        val tail = if ((nth(0L, sig)) != null) Pair("->", Pair(rett, withcap)) else withcap
         return Pair(x.first, Pair(r.first, tail))
     }
 }
@@ -2992,13 +2992,13 @@ fun xaRefLamFix(node: Any?, rtab: Any?, tnames: Any?, tps: Any?): Any? {
         (pairp(node) && symbolp(node.first)) -> {
             val hn = xaRefLow(node.first)
             when {
-                xaStrIn(hn, "let", "let*", "par-let") != null -> {
+                (xaStrIn(hn, "let", "let*", "par-let")) != null -> {
                     return xaRefRwLetForm(node, hn, rtab, tnames, tps)
                 }
-                xaStrIn(hn, "if-some", "when-some") != null -> {
+                (xaStrIn(hn, "if-some", "when-some")) != null -> {
                     return xaRefRwSomeForm(node, hn, rtab, tnames, tps)
                 }
-                xaStrIn(hn, "bind", "mv-let") != null -> {
+                (xaStrIn(hn, "bind", "mv-let")) != null -> {
                     return xaRefRwBindForm(node, hn, rtab, tnames, tps)
                 }
                 else -> {
@@ -3048,7 +3048,7 @@ fun xaRefLamDecl(f: Any?, rtab: Any?, tnames: Any?, tps: Any?): Any? {
         return f
     } else {
         val ntps = xaRefScopeTps(f, tps)
-        if (xaStrIn(xaRefLow2(f.first), "impl", "trait") != null) {
+        if ((xaStrIn(xaRefLow2(f.first), "impl", "trait")) != null) {
             return Pair(f.first, xaRefLamDecls(f.second, rtab, tnames, ntps, null))
         } else {
             return xaRefLamEval(f, rtab, tnames, ntps, true, null)
@@ -3124,7 +3124,7 @@ fun xaRefLamCont(`val`: Any?, rtab: Any?, tnames: Any?, kstk: Any?): Any? {
             }
             k == 1L -> {
                 return xaRefLamCont(
-                    if (nth(3L, fr) != null) xaRefLamFix(Pair(nth(1L, fr), `val`), rtab, tnames, nth(2L, fr)) else Pair(nth(1L, fr), `val`),
+                    if ((nth(3L, fr)) != null) xaRefLamFix(Pair(nth(1L, fr), `val`), rtab, tnames, nth(2L, fr)) else Pair(nth(1L, fr), `val`),
                     rtab,
                     tnames,
                     rem
@@ -3207,7 +3207,7 @@ fun xaRefTyRefinedLoop(stk: Any?, n: Any?): Any? {
                 xaRefSpecMaybeP(ty) != null -> {
                     return true
                 }
-                (symbolp(ty.first) && xaStrIn(xaRefLow(ty.first), "values", "or", "?") != null) -> {
+                (symbolp(ty.first) && (xaStrIn(xaRefLow(ty.first), "values", "or", "?")) != null) -> {
                     return xaRefTyRefinedLoop(xaAppendFast(ty.second, rem), n + 1L)
                 }
                 (xaRecRefScanP(ty) != null || xaRefCtrScanP(ty) != null) -> {
@@ -3226,7 +3226,7 @@ fun xaRefTyRefinedLoop(stk: Any?, n: Any?): Any? {
 
 // True when raw type `ty` may hold an inline refinement spec at any depth.
 fun xaRefTyRefinedP(ty: Any?): Any? {
-    return (pairp(ty) && xaRefTyRefinedLoop(listOf(ty), 0L) != null)
+    return (pairp(ty) && (xaRefTyRefinedLoop(listOf(ty), 0L)) != null)
 }
 
 // True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
@@ -3236,7 +3236,7 @@ fun xaRefBindersRefinedP(ps: Any?): Any? {
         pairp(ps) == null -> {
             return null
         }
-        (pairp(ps.first) && pairp(ps.first.second) && xaRefTyRefinedP(nth(1L, ps.first)) != null) -> {
+        (pairp(ps.first) && pairp(ps.first.second) && (xaRefTyRefinedP(nth(1L, ps.first))) != null) -> {
             return true
         }
         else -> {
@@ -3313,7 +3313,7 @@ fun xaRefVarsRefinedP(vs: Any?): Any? {
 // True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 fun xaRefRetRefinedP(rest: Any?): Any? {
     val sig = xaSplitDefunSig(rest)
-    return (nth(0L, sig) != null && xaRefTyRefinedP(nth(1L, sig)) != null)
+    return ((nth(0L, sig)) != null && (xaRefTyRefinedP(nth(1L, sig))) != null)
 }
 
 // Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias (or an alias whose
@@ -3331,12 +3331,12 @@ fun xaRefNeedsTopP(forms: Any?): Any? {
                 (hn == "type" &&
                     xaProperListP(f) != null &&
                     xaListLen(f) == 3L &&
-                    xaRefTyRefinedP(nth(2L, f)) != null) -> {
+                    (xaRefTyRefinedP(nth(2L, f))) != null) -> {
                     return true
                 }
-                (xaStrIn(hn, "struct", "defstruct") != null &&
+                ((xaStrIn(hn, "struct", "defstruct")) != null &&
                     (xaRefBindersRefinedP(f.second.second) != null ||
-                        (pairp(f.second.second) && xaRefBindersRefinedP(nth(2L, f)) != null))) -> {
+                        (pairp(f.second.second) && (xaRefBindersRefinedP(nth(2L, f))) != null))) -> {
                     return true
                 }
                 (hn == "data" && xaRefVarsRefinedP(f.second.second) != null) -> {
@@ -3345,7 +3345,7 @@ fun xaRefNeedsTopP(forms: Any?): Any? {
                 (xaRefDefHeadP(hn) != null && xaRefDefRefinedP(f) != null) -> {
                     return true
                 }
-                (xaStrIn(hn, "impl", "trait") != null && xaRefMembersRefinedP(f.second) != null) -> {
+                ((xaStrIn(hn, "impl", "trait")) != null && xaRefMembersRefinedP(f.second) != null) -> {
                     return true
                 }
                 else -> {
@@ -3360,7 +3360,7 @@ fun xaRefNeedsTopP(forms: Any?): Any? {
 fun xaRefDefRefinedP(f: Any?): Any? {
     return (pairp(f.second) &&
         pairp(f.second.second) &&
-        (xaRefBindersRefinedP(nth(2L, f)) != null || xaRefRetRefinedP(f.second.second.second) != null))
+        ((xaRefBindersRefinedP(nth(2L, f))) != null || xaRefRetRefinedP(f.second.second.second) != null))
 }
 
 // True when any definition member of a `trait` or `impl` body, or any required trait method, carries an inline
@@ -3379,7 +3379,8 @@ fun xaRefMembersRefinedP(ms: Any?): Any? {
             return true
         }
         (xaRefReqMethodP(ms.first) != null &&
-            (xaRefBindersRefinedP(nth(1L, ms.first)) != null || xaRefTyRefinedP(nth(3L, ms.first)) != null)) -> {
+            ((xaRefBindersRefinedP(nth(1L, ms.first))) != null ||
+                (xaRefTyRefinedP(nth(3L, ms.first))) != null)) -> {
             return true
         }
         else -> {
@@ -3431,22 +3432,22 @@ fun xaRefLamHeadKind(c: Any?): Any? {
         else -> {
             val s = c.toString()
             val n = s.length
-            if (n >= 3L && n <= 10L && xaRefHasUpperP(s, 0L, n) != null) {
+            if (n >= 3L && n <= 10L && (xaRefHasUpperP(s, 0L, n)) != null) {
                 val hs = stringDowncase(s)
                 when {
-                    xaStrIn(hs, "quote", "quasiquote") != null -> {
+                    (xaStrIn(hs, "quote", "quasiquote")) != null -> {
                         return 1L
                     }
                     hs == "lambda" -> {
                         return 2L
                     }
-                    xaStrIn(hs, "let", "let*", "par-let") != null -> {
+                    (xaStrIn(hs, "let", "let*", "par-let")) != null -> {
                         return 3L
                     }
-                    xaStrIn(hs, "bind", "mv-let") != null -> {
+                    (xaStrIn(hs, "bind", "mv-let")) != null -> {
                         return 4L
                     }
-                    xaStrIn(hs, "if-some", "when-some") != null -> {
+                    (xaStrIn(hs, "if-some", "when-some")) != null -> {
                         return 5L
                     }
                     else -> {
@@ -3505,7 +3506,7 @@ fun xaRefLamRefinedP(stk: Any?): Any? {
                 (hk == 1L || x.first == "__xa_vec_lit") -> {
                     return xaRefLamRefinedP(rem)
                 }
-                xaRefNodeRefinedP(x, hk) != null -> {
+                (xaRefNodeRefinedP(x, hk)) != null -> {
                     return true
                 }
                 else -> {
@@ -3527,22 +3528,22 @@ fun xaRefNodeRefinedP(x: Any?, hk: Any?): Any? {
         }
         hk == 2L -> {
             return (pairp(x.second.second) &&
-                xaRefLamPlistP(nth(1L, x)) != null &&
-                (xaRefLamBindersNeedP(nth(1L, x)) != null || xaRefRetRefinedP(x.second.second) != null))
+                (xaRefLamPlistP(nth(1L, x))) != null &&
+                ((xaRefLamBindersNeedP(nth(1L, x))) != null || xaRefRetRefinedP(x.second.second) != null))
         }
         hk == 3L -> {
-            return (pairp(x.second.second) && xaRefBndsRefinedP(nth(1L, x)) != null)
+            return (pairp(x.second.second) && (xaRefBndsRefinedP(nth(1L, x))) != null)
         }
         hk == 4L -> {
             return (pairp(x.second.second) &&
                 pairp(x.second.second.second) &&
-                xaRefBindersRefinedP(nth(1L, x)) != null)
+                (xaRefBindersRefinedP(nth(1L, x))) != null)
         }
         hk == 5L -> {
             return (pairp(x.second.second) &&
                 pairp(nth(1L, x)) &&
                 pairp((nth(1L, x)).first) &&
-                xaRefBndsRefinedP(nth(1L, x)) != null)
+                (xaRefBndsRefinedP(nth(1L, x))) != null)
         }
         else -> {
             return null
@@ -3556,7 +3557,7 @@ fun xaRefBndsRefinedP(bs: Any?): Any? {
         pairp(bs) == null -> {
             return null
         }
-        (xaRefTypedBndP(bs.first) != null && xaRefTyRefinedP(nth(1L, bs.first.first)) != null) -> {
+        (xaRefTypedBndP(bs.first) != null && (xaRefTyRefinedP(nth(1L, bs.first.first))) != null) -> {
             return true
         }
         else -> {
@@ -3589,7 +3590,7 @@ fun xaRefRwTop(forms: Any?, rtab: Any?, tnames: Any?, acc: Any?): Any? {
                 hn == "type" -> {
                     return xaRefRwTop(forms.second, rtab, tnames, Pair(xaRefRwTypeForm(f, tnames), acc))
                 }
-                xaStrIn(hn, "struct", "defstruct") != null -> {
+                (xaStrIn(hn, "struct", "defstruct")) != null -> {
                     return xaRefRwTop(forms.second, rtab, tnames, Pair(xaRefRwStruct(f, rtab, tnames), acc))
                 }
                 hn == "data" -> {
@@ -3635,7 +3636,7 @@ fun xaRefNamesAliasLoop(stk: Any?, rtab: Any?, skip: Any?): Any? {
             val x = stk.first
             val hs = xaRefLow2(x.first)
             when {
-                xaStrIn(hs, "quote", "__xa_vec_lit") != null -> {
+                (xaStrIn(hs, "quote", "__xa_vec_lit")) != null -> {
                     return xaRefNamesAliasLoop(stk.second, rtab, skip)
                 }
                 hs == "quasiquote" -> {
@@ -3700,7 +3701,7 @@ fun xaRefRecAliasFormP(f: Any?): Any? {
         xaRefLow2(f.first) == "type" &&
         xaProperListP(f) != null &&
         xaListLen(f) == 3L &&
-        xaRecTypeP(nth(2L, f)) != null)
+        (xaRecTypeP(nth(2L, f))) != null)
 }
 
 // Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
@@ -3793,7 +3794,7 @@ fun xaRefChkRecCycles(forms: Any?, ratab: Any?, ctab: Any?, tnames: Any?): Any? 
             return true
         }
         (xaRefRecAliasFormP(forms.first) != null &&
-            xaRefRecCycWalk(
+            (xaRefRecCycWalk(
                 listOf(nth(2L, forms.first)),
                 xaRefTypeFormName(nth(1L, forms.first)),
                 null,
@@ -3801,7 +3802,7 @@ fun xaRefChkRecCycles(forms: Any?, ratab: Any?, ctab: Any?, tnames: Any?): Any? 
                 ctab,
                 tnames,
                 0L
-            ) != null) -> {
+            )) != null) -> {
             error("Type error: cyclic type alias " + xaRefTypeFormName(nth(1L, forms.first)))
         }
         else -> {
@@ -3838,7 +3839,7 @@ fun xaRefRecCycWalk(todo: Any?, start: Any?, seen: Any?, ratab: Any?, ctab: Any?
         }
         val rest = todo.second
         when {
-            (h != null && (h == start || xaRefRecChainHitP(h, start, ratab, 0L) != null)) -> {
+            (h != null && (h == start || (xaRefRecChainHitP(h, start, ratab, 0L)) != null)) -> {
                 return true
             }
             xaRecTypeP(u) != null -> {
@@ -4015,7 +4016,7 @@ fun xaRefRwMemberDef(f: Any?, rtab: Any?, tnames: Any?, ctps: Any?): Any? {
             }
         }
     }
-    val withcap = if (nth(2L, sig) != null) Pair(nth(3L, sig), body) else body
+    val withcap = if ((nth(2L, sig)) != null) Pair(nth(3L, sig), body) else body
     val nret = run {
         when {
             isvals != null -> {
@@ -4118,10 +4119,10 @@ fun xaRefRwTraitDef(f: Any?, rtab: Any?, tnames: Any?, ctps: Any?): Any? {
     val sig = xaSplitDefunSig(xaRefTail(3L, f))
     val _hy = xaRefHyChkDef(nth(2L, f), sig, rtab, tnames, tpset, ctx)
     val pr = xaRefTraitParams(nth(2L, f), rtab, tnames, tpset, ctx, null, null)
-    val rr = if (nth(0L, sig) != null) xaRefTraitRet(nth(1L, sig), rtab, tnames, tpset, ctx) else null
+    val rr = if ((nth(0L, sig)) != null) xaRefTraitRet(nth(1L, sig), rtab, tnames, tpset, ctx) else null
     val body = xaAppendFast(pr.second, xaAppendFast(rr.second, nth(4L, sig)))
-    val withcap = if (nth(2L, sig) != null) Pair(nth(3L, sig), body) else body
-    val nrest = if (nth(0L, sig) != null) Pair("->", Pair(if (rr == null) nth(1L, sig) else rr.first, withcap)) else withcap
+    val withcap = if ((nth(2L, sig)) != null) Pair(nth(3L, sig), body) else body
+    val nrest = if ((nth(0L, sig)) != null) Pair("->", Pair(if (rr == null) nth(1L, sig) else rr.first, withcap)) else withcap
     return Pair(f.first, Pair(hdr, Pair(pr.first, nrest)))
 }
 
@@ -4135,7 +4136,7 @@ fun xaRefRwTraitSig(m: Any?, rtab: Any?, tnames: Any?, ctps: Any?): Any? {
     val pr = xaRefTraitParams(nth(1L, m), rtab, tnames, ctps, ctx, null, null)
     val rr = xaRefTraitRet(nth(0L, sp), rtab, tnames, ctps, ctx)
     val ctrs = xaAppendFast(pr.second, xaAppendFast(rr.second, nth(3L, sp)))
-    val tail = if (nth(1L, sp) != null) Pair(nth(2L, sp), ctrs) else ctrs
+    val tail = if ((nth(1L, sp)) != null) Pair(nth(2L, sp), ctrs) else ctrs
     return Pair(m.first, Pair(pr.first, Pair(nth(2L, m), Pair(if (rr == null) nth(0L, sp) else rr.first, tail))))
 }
 
@@ -4287,7 +4288,7 @@ fun xaRefLowerRatab(ks: Any?, ratab: Any?, rtab1: Any?, tnames: Any?, acc: Any?)
                         xaRecTypeP(e) != null -> {
                             xaRefLowerRec(e, rtab1, tnames, null)
                         }
-                        (xaRecPaliasP(e) != null && xaRecTypeP(nth(2L, e)) != null) -> {
+                        (xaRecPaliasP(e) != null && (xaRecTypeP(nth(2L, e))) != null) -> {
                             listOf(
                                 nth(0L, e),
                                 nth(1L, e),
@@ -4354,7 +4355,7 @@ fun xaRefLowerRecItems(items: Any?, rtab: Any?, tnames: Any?, tps: Any?, acc: An
         pairp(items) == null -> {
             return xaRevPrepend(acc, items)
         }
-        xaRecSymIsP(items.first, "&open") != null -> {
+        (xaRecSymIsP(items.first, "&open")) != null -> {
             return xaRevPrepend(acc, items)
         }
         (pairp(items.first) && xaProperListP(items.first) != null && xaListLen(items.first) == 2L) -> {
@@ -4418,8 +4419,8 @@ fun xaRefChkExported(forms: Any?, names: Any?, rtab: Any?, tn: Any?): Any? {
     if (pm == null) {
         return true
     } else {
-        return (xaRefChkExportedLoop(names, rtab, pm) != null &&
-            xaRefChkExportedRecs(forms, rtab, tn, pm) != null)
+        return ((xaRefChkExportedLoop(names, rtab, pm)) != null &&
+            (xaRefChkExportedRecs(forms, rtab, tn, pm)) != null)
     }
 }
 
@@ -4457,7 +4458,7 @@ fun xaRefChkExportedRecs(forms: Any?, rtab: Any?, tn: Any?, pm: Any?): Any? {
         forms == null -> {
             return true
         }
-        (xaRefRecAliasFormP(forms.first) != null || xaRefCtrAliasFormP(forms.first, rtab) != null) -> {
+        (xaRefRecAliasFormP(forms.first) != null || (xaRefCtrAliasFormP(forms.first, rtab)) != null) -> {
             val f = forms.first
             val nm = xaRefTypeFormName(nth(1L, f))
             val hit = run {
@@ -4639,7 +4640,7 @@ fun xaRefUpdParam(sp: Any?, vsym: Any?): Any? {
 
 // Declared type name inside a `"struct:<name>"` tag, the spelling the encapsulation diagnostic names.
 fun xaRefTypeNm(v: Any?): Any? {
-    if (stringp(v) && v.size >= 7L && stringEqAt(v, 0L, "struct:") != null) {
+    if (stringp(v) && v.size >= 7L && (stringEqAt(v, 0L, "struct:")) != null) {
         return sub(v, 7L, v.size)
     } else {
         return v
@@ -4657,7 +4658,7 @@ fun xaRefVecsetSeal(hn: Any?, name: Any?): Any? {
 fun xaRefUnionMemNm(m: Any?, st0: Any?): Any? {
     val nm = run {
         when {
-            (stringp(m) && xaRefPrefixP(m, "struct:") != null) -> {
+            (stringp(m) && (xaRefPrefixP(m, "struct:")) != null) -> {
                 sub(m, 7L, m.size)
             }
             (pairp(m) && m.first == "g" && stringp(nth(1L, m))) -> {
@@ -4847,7 +4848,9 @@ fun xaRefLowerAssertEv(x: Any?, checkP: Any?, elem: Any?, kstk: Any?): Any? {
         pairp(x) == null -> {
             return xaRefLowerAssertCont(x, checkP, kstk)
         }
-        (elem != null && symbolp(x.first) && xaStrIn(xaRefLow(x.first), "quote", "quasiquote") != null) -> {
+        (elem != null &&
+            symbolp(x.first) &&
+            (xaStrIn(xaRefLow(x.first), "quote", "quasiquote")) != null) -> {
             return xaRefLowerAssertCont(x, checkP, kstk)
         }
         else -> {
@@ -4870,7 +4873,7 @@ fun xaRefLowerAssertCont(`val`: Any?, checkP: Any?, kstk: Any?): Any? {
             val node = Pair(nth(1L, fr), `val`)
             val out = run {
                 when {
-                    (nth(2L, fr) != null &&
+                    ((nth(2L, fr)) != null &&
                         symbolp(node.first) &&
                         node.first.toString() == "__xa_contract_assert" &&
                         pairp(node.second) &&
@@ -4881,7 +4884,7 @@ fun xaRefLowerAssertCont(`val`: Any?, checkP: Any?, kstk: Any?): Any? {
                             null
                         }
                     }
-                    (nth(2L, fr) != null &&
+                    ((nth(2L, fr)) != null &&
                         symbolp(node.first) &&
                         node.first.toString() == "__xa_contract_check" &&
                         xaProperListP(node) != null &&

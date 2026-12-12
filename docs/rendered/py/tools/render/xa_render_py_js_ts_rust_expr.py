@@ -689,11 +689,10 @@ def xar_wrap_recv(s):
         return "()"
     else:
         c0 = al_at(s, 0)
-        c1 = al_at(s, -1)
         if (al_num_eq(c0, 45) or
             (al_truthy(xar_str_contains_p(s, " ")) and
-                (not (al_num_eq(c0, 40) and al_num_eq(c1, 41))) and
-                (not (al_num_eq(c0, 91) and al_num_eq(c1, 93))))):
+                (not al_truthy(xar_balanced_wrap_p(s, 40, 41))) and
+                (not al_truthy(xar_balanced_wrap_p(s, 91, 93))))):
             return ("(" + s + ")")
         else:
             return s

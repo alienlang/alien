@@ -604,7 +604,7 @@ fn xav_amir_adr_cd_alu(ins: Vec<Val>, prev_ins: Val, op: i64, st: XaiAmirSt, cd:
 /// 6-register-argument `xav-amir-adr-cd-step` with zero `gs:[512..]` extra-args on the remaining instructions.
 // macro
 pub fn xav_amir_adr_cd_fast(ins: Val, prev_ins: Val, op: Val, mkind: Val, base: Val, st: Val, cd0: Val, fpm: Val, amask: Val, aux: Val, rmask: Val, wmask: Val, code_lbls: Val) -> Val {
-    vec![sym("cond"), vec![vec![sym("and"), vec![sym("fx="), wmask, 0], vec![sym("fx="), vec![sym("map-len"), fpm], 0], vec![sym("not"), vec![sym("fx="), mkind, 2]], vec![sym("not"), vec![sym("or"), vec![sym("fx="), op, 17], vec![sym("fx="), op, 71], vec![sym("fx="), op, 79], vec![sym("fx="), op, 92]]]], cd0], vec![vec![sym("or"), vec![sym("fx="), op, 9], vec![sym("fx="), op, 18], vec![sym("fx="), op, 20], vec![sym("fx="), op, 59]], cd0], vec![vec![sym("or"), vec![sym("fx="), op, 4], vec![sym("fx="), op, 15], vec![sym("fx="), op, 53], vec![sym("and"), vec![sym("fx="), op, 2], vec![sym("fx="), vec![sym("map-len"), fpm], 0], vec![sym("not"), vec![sym("fx="), base, 4]], vec![sym("not"), vec![sym("fx="), base, 5]], vec![sym("not"), vec![sym("xav-cd-k59-p"), cd0]]]], vec![sym("let"), vec![vec![sym("_clr"), vec![sym("fxor"), vec![sym("fxshl"), wmask, 21], vec![sym("fxshl"), wmask, 37]]]], vec![sym("if"), vec![sym("fx="), vec![sym("fxand"), cd0, sym("_clr")], 0], cd0, vec![sym("fxand"), cd0, vec![sym("fxxor"), sym("_clr"), -1]]]]], vec![vec![sym("and"), vec![sym("fx="), op, 1], vec![sym("fx="), vec![sym("map-len"), fpm], 0]], vec![sym("let"), vec![vec![sym("_d"), vec![sym("xav-i1"), ins]], vec![sym("_s"), vec![sym("xav-i2"), ins]]], vec![sym("if"), vec![sym("or"), vec![sym("fx="), sym("_d"), 4], vec![sym("fx="), sym("_d"), 5]], cd0, vec![sym("let*"), vec![vec![sym("_db"), vec![sym("xav-bitm"), sym("_d")]], vec![sym("_sb"), vec![sym("xav-bitm"), sym("_s")]], vec![sym("_clr"), vec![sym("fxor"), vec![sym("fxshl"), sym("_db"), 21], vec![sym("fxshl"), sym("_db"), 37]]], vec![sym("_sa"), vec![sym("not"), vec![sym("fx="), vec![sym("fxand"), vec![sym("fxor"), 12336, vec![sym("fxor"), amask, vec![sym("fxor"), vec![sym("fxand"), vec![sym("fxshr"), aux, 32], 65535], vec![sym("xav-cd-adr"), cd0]]]], sym("_sb")], 0]]], vec![sym("_sp"), vec![sym("not"), vec![sym("fx="), vec![sym("fxand"), vec![sym("xav-cd-ptr60"), cd0], sym("_sb")], 0]]]], vec![sym("fxor"), vec![sym("if"), vec![sym("fx="), vec![sym("fxand"), cd0, sym("_clr")], 0], cd0, vec![sym("fxand"), cd0, vec![sym("fxxor"), sym("_clr"), -1]]], vec![sym("fxor"), vec![sym("if"), sym("_sa"), vec![sym("fxshl"), sym("_db"), 21], 0], vec![sym("if"), sym("_sp"), vec![sym("fxshl"), sym("_db"), 37], 0]]]]]]], vec![true, vec![sym("xav-amir-adr-cd-step"), ins, prev_ins, st, cd0, vec![sym("fxor"), rmask, vec![sym("fxshl"), wmask, 16]], code_lbls]]]
+    vec![sym("cond"), vec![vec![sym("and"), vec![sym("fx="), wmask, 0], vec![sym("fx="), vec![sym("map-len"), fpm], 0], vec![sym("not"), vec![sym("fx="), mkind, 2]], vec![sym("not"), vec![sym("or"), vec![sym("fx="), op, 17], vec![sym("fx="), op, 71], vec![sym("fx="), op, 79], vec![sym("fx="), op, 92], vec![sym("fx="), op, 259]]]], cd0], vec![vec![sym("or"), vec![sym("fx="), op, 9], vec![sym("fx="), op, 18], vec![sym("fx="), op, 20], vec![sym("fx="), op, 59]], cd0], vec![vec![sym("or"), vec![sym("fx="), op, 4], vec![sym("fx="), op, 15], vec![sym("fx="), op, 53], vec![sym("and"), vec![sym("fx="), op, 2], vec![sym("fx="), vec![sym("map-len"), fpm], 0], vec![sym("not"), vec![sym("fx="), base, 4]], vec![sym("not"), vec![sym("fx="), base, 5]], vec![sym("not"), vec![sym("xav-cd-k59-p"), cd0]]]], vec![sym("let"), vec![vec![sym("_clr"), vec![sym("fxor"), vec![sym("fxshl"), wmask, 21], vec![sym("fxshl"), wmask, 37]]]], vec![sym("if"), vec![sym("fx="), vec![sym("fxand"), cd0, sym("_clr")], 0], cd0, vec![sym("fxand"), cd0, vec![sym("fxxor"), sym("_clr"), -1]]]]], vec![vec![sym("and"), vec![sym("fx="), op, 1], vec![sym("fx="), vec![sym("map-len"), fpm], 0]], vec![sym("let"), vec![vec![sym("_d"), vec![sym("xav-i1"), ins]], vec![sym("_s"), vec![sym("xav-i2"), ins]]], vec![sym("if"), vec![sym("or"), vec![sym("fx="), sym("_d"), 4], vec![sym("fx="), sym("_d"), 5]], cd0, vec![sym("let*"), vec![vec![sym("_db"), vec![sym("xav-bitm"), sym("_d")]], vec![sym("_sb"), vec![sym("xav-bitm"), sym("_s")]], vec![sym("_clr"), vec![sym("fxor"), vec![sym("fxshl"), sym("_db"), 21], vec![sym("fxshl"), sym("_db"), 37]]], vec![sym("_sa"), vec![sym("not"), vec![sym("fx="), vec![sym("fxand"), vec![sym("fxor"), 12336, vec![sym("fxor"), amask, vec![sym("fxor"), vec![sym("fxand"), vec![sym("fxshr"), aux, 32], 65535], vec![sym("xav-cd-adr"), cd0]]]], sym("_sb")], 0]]], vec![sym("_sp"), vec![sym("not"), vec![sym("fx="), vec![sym("fxand"), vec![sym("xav-cd-ptr60"), cd0], sym("_sb")], 0]]]], vec![sym("fxor"), vec![sym("if"), vec![sym("fx="), vec![sym("fxand"), cd0, sym("_clr")], 0], cd0, vec![sym("fxand"), cd0, vec![sym("fxxor"), sym("_clr"), -1]]], vec![sym("fxor"), vec![sym("if"), sym("_sa"), vec![sym("fxshl"), sym("_db"), 21], 0], vec![sym("if"), sym("_sp"), vec![sym("fxshl"), sym("_db"), 37], 0]]]]]]], vec![true, vec![sym("xav-amir-adr-cd-step"), ins, prev_ins, st, cd0, vec![sym("fxor"), rmask, vec![sym("fxshl"), wmask, 16]], code_lbls]]]
 }
 
 /// Advance packed R2-03 fields in slot-13 `cd` (`adr` 21..36, `ptr60` 37..52, sticky `k57..k59` 53..55) across one
@@ -613,7 +613,7 @@ pub fn xav_amir_adr_cd_fast(ins: Val, prev_ins: Val, op: Val, mkind: Val, base: 
 fn xav_amir_adr_cd_step(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, cd: i64, rw: i64, code_lbls: XaiStrSet) -> i64 {
     let op = head(ins);
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 59 | 60 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 142 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 239 | 240 | 241 | 242 | 248 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 59 | 60 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 142 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 239 | 240 | 241 | 242 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 => {
             cd
         }
         3 | 39 | 136 | 144 => {
@@ -772,20 +772,20 @@ fn xav_amir_adr_cd_step(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, cd: i64, rw
             let fpm = al_at(st, 10);
             let db = (xav_bitm(xav_i1(ins)) & 65487);
             let clr = (al_wrap((db << 21)) | al_wrap((db << 37)));
-            let set_a = if ((!(xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none()) ||
-                    (!(xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none())) {
+            let set_a = if ((!((xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none())) ||
+                    (!((xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none()))) {
                 al_wrap((db << 21))
             } else {
                 0
             };
             ((if ((cd & clr) == 0) { cd } else { (cd & (clr ^ -1)) }) | set_a)
         }
-        80 | 84 | 93 | 132 => {
+        80 | 84 | 93 | 132 | 260 => {
             let db = (xav_bitm(xav_i1(ins)) & 65487);
             let clr = (al_wrap((db << 21)) | al_wrap((db << 37)));
             ((if ((cd & clr) == 0) { cd } else { (cd & (clr ^ -1)) }) | (if al_truthy(&(xav_cd_k57_p(cd))) { al_wrap((db << 21)) } else { 0 }))
         }
-        79 | 92 => {
+        79 | 92 | 259 => {
             if ((!al_truthy(&(xav_cd_k57_p(cd)))) &&
                 (al_truthy(&(xav_amir_adr_reg_p(xav_i2(ins), al_at(st, 3), al_at(st, 8), al_at(st, 10), cd))) ||
                     al_truthy(&(xav_amir_nfx_ptr_p(al_at(st, 9), cd, xav_i2(ins)))))) {

@@ -21,22 +21,22 @@ private fun xanT21aCarrierP(f: Any?): Boolean {
         xanProperListLen(f) == 3L &&
         symbolp(f.first) &&
         (f.first == "struct" || f.first == "defstruct") &&
-        run {
+        (run {
             val fld = nth(2L, f)
             (pairp(fld) &&
                 xanProperListP(fld) != null &&
                 xanProperListLen(fld) >= 2L &&
                 symbolp(fld.first) &&
                 fld.first != null &&
-                run {
+                (run {
                     val bt = cadr(fld)
                     (pairp(bt) &&
                         xanProperListP(bt) != null &&
                         xanProperListLen(bt) == 2L &&
                         symbolp(bt.first) &&
                         stringDowncase(bt.first.toString()) == "__xa_ntbase")
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Collects `"<alias>/newtype"` keys from `(import macros :as <alias>)` forms in the current scope.
@@ -131,7 +131,7 @@ private fun xanT21aValidTparamP(p: Any?): Boolean {
     return (symbolp(p) &&
         p != null &&
         !(p == true) &&
-        run {
+        (run {
             val low = stringDowncase(p.toString())
             when {
                 low.length == 0L -> {
@@ -144,16 +144,16 @@ private fun xanT21aValidTparamP(p: Any?): Boolean {
                         !(rest == "unique") &&
                         !(xanBangBaseP(rest) != null) &&
                         !(rest == "strbuf") &&
-                        !(member(
+                        !((member(
                             rest,
                             listOf("io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi")
-                        ) != null))
+                        )) != null))
                 }
                 else -> {
                     (!(low[0] == 58L) && !(low[0] == 38L) && !xanT21aReservedTypeP(low))
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Validates a non-empty list of newtype type parameters with no duplicates.
@@ -213,10 +213,10 @@ private fun xanT21aChkHdr(hdr: Any?): XanRespair {
 private fun xanT21aValidBangSymP(low: String): Boolean {
     return (low.length > 1L &&
         low[0] == 33L &&
-        run {
+        (run {
             val rest = sub(low, 1L, low.length)
             (xanBangBaseP(rest) != null || rest == "strbuf" || rest == "record")
-        } != null)
+        }) != null)
 }
 
 // Validates the surface base type expression of a newtype declaration.
@@ -354,7 +354,7 @@ private fun xanT21aParseDecl(f: Any?): XanRespair {
 
 // Extracts the unrefined base type head from `base` (stripping `(Base binder pred ...)` if refined).
 private fun xanT21aUnrefine(base: Any?): Any? {
-    if (xanT12RefineShapeP(base, null) != null) {
+    if ((xanT12RefineShapeP(base, null)) != null) {
         return base.first
     } else {
         return base
@@ -381,7 +381,7 @@ private fun xanT21aDirectAffineP(base: Any?): Boolean {
 
 // Follows a chain of local newtype declarations to find the underlying base type, failing on any cycle.
 private fun xanT21aResolveBase(nm: String, ntmap: Map<String, Any?>, vis: List<String>): XanRespair {
-    if (member(nm, vis) != null) {
+    if ((member(nm, vis)) != null) {
         return Pair(null, "newtype: cyclic newtype definition " + stringJoin(reverse(Pair(nm, vis)), " -> "))
     } else {
         val d = ntmap[nm]

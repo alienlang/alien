@@ -25,7 +25,7 @@ private fun xafCollectCmtsLoop(s: String, i: Long, n: Long, acc: XafStrlist): Xa
                     return reverse(acc)
                 }
             }
-            xafSpliceAtP(s, p, n) != null -> {
+            (xafSpliceAtP(s, p, n)) != null -> {
                 return xafCollectCmtsLoop(s, p + 2L, n, acc)
             }
             else -> {
@@ -485,12 +485,12 @@ fun xafRunDiscoverSelfTests(): Any? {
             val dcfgC = listOf(true, "my-mac-", 1L, 1L, null)
             val (ok1, out1, top1) = xafDiscoverSources(pairs, dcfgC)
             val (ok2, out2, top2) = xafDiscoverSources(pairs, dcfgC)
-            if ((ok1 != null &&
+            if (ok1 != null &&
                 ok2 != null &&
                 out1 == out2 &&
                 xafListLen(top1) == 1L &&
                 stringFind(out1, "(defmacro my-mac-1 ", 0L) >= 0L &&
-                stringFind(out1, "files=2", 0L) >= 0L)) {
+                stringFind(out1, "files=2", 0L) >= 0L) {
                 println("  [PASS] discover-deterministic-multifile-prefix-max")
                 true
             } else {
@@ -572,9 +572,9 @@ fun xafRunAuditRegressionTests(): Any? {
         run {
             val sCol = "(def auto-mac-1 (x) (+ x 99))\n(def f (a b c d)\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))))\n"
             val (dok, dout, dtop) = xafDiscoverSources(listOf(Pair("h6.aln", sCol)), listOf(true, "auto-mac-", 10L, 1L, null))
-            if ((dok != null &&
+            if (dok != null &&
                 stringFind(dout, "(defmacro auto-mac-2 (p0)", 0L) >= 0L &&
-                stringFind(dout, "(defmacro auto-mac-1 ", 0L) < 0L)) {
+                stringFind(dout, "(defmacro auto-mac-1 ", 0L) < 0L) {
                 println("  [PASS] audit-h6-discover-collision-free-name")
                 true
             } else {
@@ -629,10 +629,10 @@ fun xafRunAuditRegressionTests(): Any? {
             val sJ = "(defmacro inc1 (a) `(+ ,a 1))\n(def f (x)\n  (let* ((a (g x))\n         (a (+ a 1)))\n    (h a)))\n"
             val (ok1, c1, o1) = xafFormatSource(sJ, allFold)
             val (ok2, c2, o2) = xafFormatSource(o1, allFold)
-            if ((ok1 != null &&
+            if (ok1 != null &&
                 ok2 != null &&
                 c2 == null &&
-                (stringFind(o1, "->>", 0L) < 0L || stringFind(o1, "(inc1", 0L) < 0L))) {
+                (stringFind(o1, "->>", 0L) < 0L || stringFind(o1, "(inc1", 0L) < 0L)) {
                 println("  [PASS] audit-r2-h2-thread-then-fold-idempotent")
                 true
             } else {
@@ -1049,12 +1049,12 @@ fun xafRunN08N09SelfTests(): Any? {
             "(def f (c1 c2)\n  (list\n    (if (and c1 c2)\n      42\n      \"foo\")\n    (if (and c1 c2)\n      42\n      'x)\n    (if (and c1 c2)\n      42\n      t)))\n",
             all
         ),
-        (xafStUnchanged(
+        ((xafStUnchanged(
                 "n09-nonliteral-bar-x-if-unchanged",
                 "(def f (c1 c2 x)\n  (if c1\n    (if c2\n      42\n      |x|)\n    x))\n",
                 all
-            ) != null &&
-            run {
+            )) != null &&
+            (run {
                 val (ok, its, _tr) = xafParseCst("\"foo\" |\"foo\"| |\"FOO\"| 123 |123| nil |nil| x |x|")
                 val a0 = xafItemNode(nth(0L, its))
                 val a1 = xafItemNode(nth(1L, its))
@@ -1066,14 +1066,14 @@ fun xafRunN08N09SelfTests(): Any? {
                 val a7 = xafItemNode(nth(7L, its))
                 val a8 = xafItemNode(nth(8L, its))
                 val chk = (ok != null &&
-                    !(xafNodeStructEq(a0, a1) != null) &&
-                    xafNodeStructEq(a1, a2) != null &&
-                    !(xafNodeStructEq(a3, a4) != null) &&
-                    !(xafNodeStructEq(a5, a6) != null) &&
-                    xafNodeStructEq(a7, a8) != null)
+                    !((xafNodeStructEq(a0, a1)) != null) &&
+                    (xafNodeStructEq(a1, a2)) != null &&
+                    !((xafNodeStructEq(a3, a4)) != null) &&
+                    !((xafNodeStructEq(a5, a6)) != null) &&
+                    (xafNodeStructEq(a7, a8)) != null)
                 println((if (chk != null) "  [PASS] " else "[FAIL] ") + "n09-struct-eq-atom-kinds")
                 chk
-            } != null)
+            }) != null)
     )
 }
 
@@ -2104,7 +2104,7 @@ private fun xafStCoreScoping(): Any? {
             all
         ),
         (xafStCmtOk("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all) &&
-            run {
+            (run {
                 val s = " \t\r\npre|mid ; first  \r\n|escaped\\|;inside| ; second\n\"escaped\\\";inside\nnext\" ; third\n"
                 val ok = xafCollectCmtsLoop(s, 0L, s.length, null) == listOf("; first", "; second", "; third")
                 if (ok != null) {
@@ -2113,7 +2113,7 @@ private fun xafStCoreScoping(): Any? {
                     println("[FAIL] comment scanner token boundaries")
                     null
                 }
-            } != null &&
+            }) != null &&
             xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all) &&
             xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all))
     )
@@ -2575,15 +2575,15 @@ private fun xafStSpliceLiterals(): Any? {
                 (xafScanMode(", @|foo", 0L, 7L, null, null)) == null &&
                 (xafScanMode("a@|foo", 0L, 6L, null, null)) == null &&
                 (xafLineHasCmtLoop("`(,@|a;b|)", 0L, 10L, null, null)) == null &&
-                xafLineHasCmtLoop("`(,@a ;b", 0L, 8L, null, null) != null &&
+                (xafLineHasCmtLoop("`(,@a ;b", 0L, 8L, null, null)) != null &&
                 xafCollectCmtsLoop("`(,@|a;b|) ; real", 0L, 17L, null) == listOf("; real"))
             println((if (ok != null) "  [PASS] " else "[FAIL] ") + "splice-token-raw-scanners-match-reader")
             ok
         },
         run {
-            val ok = (xafIndSameFormsP("(a\n      b)", "(a\n  b)") != null &&
-                !(xafIndSameFormsP("(f |a\n  b|)", "(f |a\nb|)") != null) &&
-                !(xafIndSameFormsP("(f \"a\n  b\")", "(f \"a\nb\")") != null))
+            val ok = ((xafIndSameFormsP("(a\n      b)", "(a\n  b)")) != null &&
+                !((xafIndSameFormsP("(f |a\n  b|)", "(f |a\nb|)")) != null) &&
+                !((xafIndSameFormsP("(f \"a\n  b\")", "(f \"a\nb\")")) != null))
             println((if (ok != null) "  [PASS] " else "[FAIL] ") + "indent-normalize-one-reader-backstop")
             ok
         }

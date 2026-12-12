@@ -72,11 +72,11 @@ object AcrGrpcHealth {
                 }
                 (b0 >= 224L && b0 <= 239L) -> {
                     return ((i + 3L) <= n &&
-                        run {
+                        (run {
                             val b1 = byte(s, i + 1L)
                             val b2 = byte(s, i + 2L)
                             (utf8ContP(b2) &&
-                                run {
+                                (run {
                                     when {
                                         b0 == 224L -> {
                                             (b1 >= 160L && b1 <= 191L)
@@ -88,19 +88,19 @@ object AcrGrpcHealth {
                                             utf8ContP(b1)
                                         }
                                     }
-                                } != null &&
+                                }) != null &&
                                 utf8ValidLoop(s, i + 3L, n))
-                        } != null)
+                        }) != null)
                 }
                 (b0 >= 240L && b0 <= 244L) -> {
                     return ((i + 4L) <= n &&
-                        run {
+                        (run {
                             val b1 = byte(s, i + 1L)
                             val b2 = byte(s, i + 2L)
                             val b3 = byte(s, i + 3L)
                             (utf8ContP(b2) &&
                                 utf8ContP(b3) &&
-                                run {
+                                (run {
                                     when {
                                         b0 == 240L -> {
                                             (b1 >= 144L && b1 <= 191L)
@@ -112,9 +112,9 @@ object AcrGrpcHealth {
                                             utf8ContP(b1)
                                         }
                                     }
-                                } != null &&
+                                }) != null &&
                                 utf8ValidLoop(s, i + 4L, n))
-                        } != null)
+                        }) != null)
                 }
                 else -> {
                     return null

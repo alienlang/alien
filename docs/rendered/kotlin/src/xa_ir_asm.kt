@@ -714,6 +714,42 @@ fun xaOpIdV2(op: String): Long {
         op == "vfmadd213ps-yyy" -> {
             return 176L
         }
+        op == "vpsubq-yyy" -> {
+            return 249L
+        }
+        op == "vpand-yyy" -> {
+            return 250L
+        }
+        op == "vpmuludq-yyy" -> {
+            return 251L
+        }
+        op == "vpunpcklqdq-yyy" -> {
+            return 252L
+        }
+        op == "vpsrlq-yyi" -> {
+            return 253L
+        }
+        op == "vpsllq-yyi" -> {
+            return 254L
+        }
+        op == "vpshufd-yyi" -> {
+            return 255L
+        }
+        op == "vpbroadcastq-yx" -> {
+            return 256L
+        }
+        op == "vinserti128-yyxi" -> {
+            return 257L
+        }
+        op == "vextracti128-xyi" -> {
+            return 258L
+        }
+        op == "vmovq-xr" -> {
+            return 259L
+        }
+        op == "vmovq-rx" -> {
+            return 260L
+        }
         else -> {
             return xaOpIdBad(op)
         }
@@ -2991,10 +3027,10 @@ fun xaPeepO2FoldLea(prev: Any?, ins: Any?, op2: Any?, acc: Any?, rem: Any?): Any
 fun xaPeepOpModifiesRegP(ins: Any?, reg: Any?): Any? {
     val op = ins.first
     when (op) {
-        3L, 10L, 13L, 17L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 71L, 75L, 136L, 142L, 144L, 150L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
+        3L, 10L, 13L, 17L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 71L, 75L, 136L, 142L, 144L, 150L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L, 259L -> {
             return null
         }
-        1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 187L, 245L, 246L, 247L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 70L, 77L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 183L, 138L, 207L, 139L, 141L, 143L, 148L, 163L, 177L -> {
+        1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 187L, 245L, 246L, 247L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 70L, 77L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 183L, 138L, 207L, 139L, 141L, 143L, 148L, 163L, 177L, 260L -> {
             return nth(1L, ins) == reg
         }
         76L, 140L, 145L -> {
@@ -3086,7 +3122,7 @@ fun xaPeepO2DeadBeforeStore(prev: Any?, ins: Any?, acc: Any?, rem: Any?): Any? {
         if (op2a == 1L || op2a == 4L || op2a == 14L || (op2a == 2L && prev2.second.second.first == 5L)) {
             val ra = prev2.second.first
             val op1 = prev.first
-            if (xaO2OverwritesRegP(ins, ra) != null &&
+            if ((xaO2OverwritesRegP(ins, ra)) != null &&
                 !(prev.second.first == ra) &&
                 (op1 == 142L || !(prev.second.second.second.first == ra))) {
                 return xaPeepO2Emit(ins, Pair(prev, acc.second.second), rem)
@@ -3138,9 +3174,9 @@ private fun xaPeepO2EmitMov(prev: Any?, op1: Any?, ins: Any?, acc: Any?, rem: An
 fun xaPeepO2ZeroRi(ins: Any?, acc: Any?, rem: Any?): Any? {
     if (ins.second.second.first == 0L &&
         !(pairp(rem) &&
-            (xaO2OverwritesRegP(rem.first, ins.second.first) != null ||
+            ((xaO2OverwritesRegP(rem.first, ins.second.first)) != null ||
                 (rem.first.first == 1L && nth(2L, rem.first) == ins.second.first))) &&
-        xaPeepEflagsDeadP(rem, 3L) != null) {
+        (xaPeepEflagsDeadP(rem, 3L)) != null) {
         return Pair(listOf(27L, ins.second.first, ins.second.first), acc)
     } else {
         return Pair(ins, acc)
@@ -3571,12 +3607,12 @@ fun xaPeepO2EmitLbl(ins: Any?, acc: Any?, rem: Any?): Any? {
     val lbl = nth(1L, ins)
     val prev = acc.first
     when {
-        xaO2BranchToP(prev, lbl) != null -> {
+        (xaO2BranchToP(prev, lbl)) != null -> {
             return xaPeepO2Emit(ins, acc.second, rem)
         }
         ((prev.first == 51L || prev.first == 191L) &&
             acc.second != null &&
-            xaO2BranchToP(acc.second.first, lbl) != null) -> {
+            (xaO2BranchToP(acc.second.first, lbl)) != null) -> {
             return xaPeepO2Emit(ins, Pair(prev, acc.second.second), rem)
         }
         else -> {
@@ -3622,7 +3658,7 @@ fun xaPeepO2EmitCopy3(prev: Any?, ins: Any?, acc: Any?, rem: Any?): Any? {
             (xaPeepO2Copy3SrcP(op2a) != null &&
                 prev.second.second.first == prev2.second.first &&
                 !(prev.second.first == prev.second.second.first) &&
-                xaO2OverwritesRegP(ins, prev2.second.first) != null) -> {
+                (xaO2OverwritesRegP(ins, prev2.second.first)) != null) -> {
                 val rc = prev.second.first
                 if (op2a == 1L && rc == prev2.second.second.first) {
                     return xaPeepO2Emit(ins, acc.second.second, rem)
@@ -3634,7 +3670,7 @@ fun xaPeepO2EmitCopy3(prev: Any?, ins: Any?, acc: Any?, rem: Any?): Any? {
                 prev.second.second.first == prev2.second.first &&
                 !(prev.second.first == prev.second.second.first) &&
                 acc.second.second != null &&
-                xaO2OverwritesRegP(ins, prev2.second.first) != null) -> {
+                (xaO2OverwritesRegP(ins, prev2.second.first)) != null) -> {
                 val prev3 = acc.second.second.first
                 if (prev3.first == 1L &&
                     nth(1L, prev3) == prev2.second.first &&
@@ -4026,7 +4062,7 @@ fun xaGcdRegpos(op: Any?): Any? {
         1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L, 78L, 189L, 139L, 163L -> {
             return listOf(1L, 2L)
         }
-        4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 15L, 16L, 18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 70L, 80L, 84L, 93L, 132L, 137L, 183L, 138L, 207L, 141L, 177L, 178L, 235L, 236L -> {
+        4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 15L, 16L, 18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 70L, 80L, 84L, 93L, 132L, 137L, 183L, 138L, 207L, 141L, 177L, 178L, 235L, 236L, 260L -> {
             return listOf(1L)
         }
         2L, 14L, 38L, 135L, 143L, 245L -> {
@@ -4035,7 +4071,7 @@ fun xaGcdRegpos(op: Any?): Any? {
         3L, 39L, 136L, 144L, 72L, 73L, 74L -> {
             return listOf(3L)
         }
-        17L, 71L, 79L, 92L, 140L -> {
+        17L, 71L, 79L, 92L, 140L, 259L -> {
             return listOf(2L)
         }
         40L, 42L, 44L, 187L, 120L, 148L, 246L, 247L -> {
@@ -4053,7 +4089,7 @@ fun xaGcdRegpos(op: Any?): Any? {
         76L, 145L -> {
             return listOf(2L, 3L)
         }
-        81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 239L, 240L, 241L, 242L -> {
+        81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 239L, 240L, 241L, 242L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L -> {
             return null
         }
         else -> {
@@ -4215,7 +4251,7 @@ fun xaGcdJtTouchP(ins: Any?, rb: Any?): Any? {
     val mo = xaGcdMemop(ins)
     return (xaSysMemq(op, listOf(0L, 5L, 6L, 7L, 8L, 9L, 21L, 46L, 47L, 48L, 49L, 59L, 60L)) ||
         rp == "unk" ||
-        xaGcdRegAtP(ins, rp, rb) != null ||
+        (xaGcdRegAtP(ins, rp, rb)) != null ||
         (mo != null && mo.first == rb))
 }
 
@@ -4228,7 +4264,7 @@ fun xaGcdJtGapOkP(xs: Any?, jins: Any?, rb: Any?, k: Any?): Any? {
         xs.first == jins -> {
             return true
         }
-        (k <= 0L || xaGcdJtTouchP(xs.first, rb) != null) -> {
+        (k <= 0L || (xaGcdJtTouchP(xs.first, rb)) != null) -> {
             return null
         }
         else -> {
@@ -4247,7 +4283,7 @@ fun xaGcdJtMatchP(tail: Any?, jins: Any?): Any? {
         ld.first == 44L &&
         nth(2L, ld) == nth(1L, lea) &&
         nth(1L, ld) == nth(1L, jins) &&
-        xaGcdJtGapOkP(tail.second.second, jins, nth(1L, jins), 2L) != null)
+        (xaGcdJtGapOkP(tail.second.second, jins, nth(1L, jins), 2L)) != null)
 }
 
 // Ids of a jump table's targets, or 'all when a target is not a label of this function.
@@ -4301,7 +4337,7 @@ fun xaGcdFwdRbp(ins: Any?, i: Any?, mo: Any?, gen: Any?, kill: Any?, st: Any?): 
         (knd == 1L && (nth(1L, mo) and 7L) == 0L && m == (m and (0L - m))) -> {
             return listOf(gen, kill or m, st)
         }
-        (knd == 4L && xaGcdScratchRegP(nth(1L, ins)) != null && !(xaSysMemq(nth(1L, ins), pregs))) -> {
+        (knd == 4L && (xaGcdScratchRegP(nth(1L, ins))) != null && !(xaSysMemq(nth(1L, ins), pregs))) -> {
             return listOf(
                 gen,
                 kill,
@@ -4322,10 +4358,10 @@ fun xaGcdFwdMem(ins: Any?, i: Any?, gen: Any?, kill: Any?, st: Any?): Any? {
         rp == "unk" -> {
             return "bail"
         }
-        xaGcdRegAtP(ins, rp, 5L) != null -> {
+        (xaGcdRegAtP(ins, rp, 5L)) != null -> {
             return "bail"
         }
-        (pregs != null && !(xaGcdWindowOkP(ins, pregs) != null)) -> {
+        (pregs != null && !((xaGcdWindowOkP(ins, pregs)) != null)) -> {
             return "bail"
         }
         ins.first == 15L -> {
@@ -4542,7 +4578,7 @@ fun xaGcdFwd(xs: Any?, i: Any?, gen: Any?, kill: Any?, evs: Any?, st: Any?): Any
                     else -> {
                         val tl = st[7]
                         val jt = st[10]
-                        val tids = if (tl != null && pairp(st[8]) && jt.containsKey(tl) && xaGcdJtMatchP(st[8], ins) != null) xaGcdTableIds(jt[tl], st[0], null) else "all"
+                        val tids = if (tl != null && pairp(st[8]) && jt.containsKey(tl) && (xaGcdJtMatchP(st[8], ins)) != null) xaGcdTableIds(jt[tl], st[0], null) else "all"
                         return xaGcdFwd(xs.second, i + 1L, 0L, 0L, Pair(listOf(5L, tids, i), xaGcdFlush(gen, kill, evs)), st)
                     }
                 }
@@ -4916,7 +4952,7 @@ fun xaGcdLoopFloor(recs: Any?, cold: Any?, ivs: Any?, pos: Any?, m: Any?): Any? 
             cold,
             ivs,
             pos,
-            if (h > m && rc[0] < cold && k > 0L && xaGcdLoopHeadP(pos[(k - 1L).toInt()], ivs, cold) != null) h else m
+            if (h > m && rc[0] < cold && k > 0L && (xaGcdLoopHeadP(pos[(k - 1L).toInt()], ivs, cold)) != null) h else m
         )
     }
 }
@@ -4987,7 +5023,7 @@ fun xaGcdRunEx(chunks: Any?, ns: Any?, base: Any?, dnew: Any?, dold: Any?, nogc:
         val lp = xaGcdLabelIds(chunks.first, chunks.second, 0L, emptyMap(), null, null)
         val ids = lp.first
         val hids = xaGcdLocalIds(nth(1L, lp), ids, null)
-        val jt = if (nth(2L, lp) != null) xaGcdJtables(xaGcdNewData(dnew, dold, null), null, emptyMap()) else emptyMap()
+        val jt = if ((nth(2L, lp)) != null) xaGcdJtables(xaGcdNewData(dnew, dold, null), null, emptyMap()) else emptyMap()
         val st0 = listOf(
             ids,
             hids != null,
@@ -5012,7 +5048,7 @@ fun xaGcdRunEx(chunks: Any?, ns: Any?, base: Any?, dnew: Any?, dold: Any?, nogc:
                 return null
             } else {
                 val fl = run {
-                    if (!(xaGcdNeedsAboveP(sol.second, base) != null)) {
+                    if (!((xaGcdNeedsAboveP(sol.second, base)) != null)) {
                         base
                     } else {
                         val pos = apply(vec, xaGcdLabelPos(fw.first, null))
@@ -5766,17 +5802,108 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         151L -> {
             return xaGasMr("  movdqu xmmword ptr ", nth(1L, ins), nth(2L, ins), xaXmmName(nth(3L, ins)))
         }
-        152L -> {
-            return xaGasXx("  movdqa ", nth(1L, ins), nth(2L, ins))
-        }
-        153L -> {
-            return xaGasXx("  punpckhqdq ", nth(1L, ins), nth(2L, ins))
-        }
-        154L -> {
-            return xaGasXx("  paddd ", nth(1L, ins), nth(2L, ins))
-        }
-        179L -> {
-            return xaGasXx("  paddb ", nth(1L, ins), nth(2L, ins))
+        152L, 153L, 154L, 156L, 159L, 160L, 168L, 169L, 170L, 179L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 240L, 241L, 242L -> {
+            return xaGasXx(
+                run {
+                    when (op) {
+                        152L -> {
+                            "  movdqa "
+                        }
+                        153L -> {
+                            "  punpckhqdq "
+                        }
+                        154L -> {
+                            "  paddd "
+                        }
+                        156L -> {
+                            "  pshufb "
+                        }
+                        159L -> {
+                            "  sha256msg1 "
+                        }
+                        160L -> {
+                            "  sha256msg2 "
+                        }
+                        168L -> {
+                            "  pxor "
+                        }
+                        169L -> {
+                            "  addps "
+                        }
+                        170L -> {
+                            "  mulps "
+                        }
+                        179L -> {
+                            "  paddb "
+                        }
+                        181L -> {
+                            "  pcmpgtb "
+                        }
+                        184L -> {
+                            "  minsd "
+                        }
+                        185L -> {
+                            "  maxsd "
+                        }
+                        192L -> {
+                            "  paddq "
+                        }
+                        193L -> {
+                            "  psubq "
+                        }
+                        194L -> {
+                            "  subpd "
+                        }
+                        195L -> {
+                            "  pand "
+                        }
+                        198L -> {
+                            "  subps "
+                        }
+                        199L -> {
+                            "  psubd "
+                        }
+                        200L -> {
+                            "  minps "
+                        }
+                        201L -> {
+                            "  minpd "
+                        }
+                        202L -> {
+                            "  maxps "
+                        }
+                        203L -> {
+                            "  maxpd "
+                        }
+                        204L -> {
+                            "  pcmpgtd "
+                        }
+                        205L -> {
+                            "  pmuludq "
+                        }
+                        206L -> {
+                            "  punpckldq "
+                        }
+                        208L -> {
+                            "  divpd "
+                        }
+                        209L -> {
+                            "  sqrtpd "
+                        }
+                        240L -> {
+                            "  sha1nexte "
+                        }
+                        241L -> {
+                            "  sha1msg1 "
+                        }
+                        else -> {
+                            "  sha1msg2 "
+                        }
+                    }
+                },
+                nth(1L, ins),
+                nth(2L, ins)
+            )
         }
         155L -> {
             return xaCat5(
@@ -5786,9 +5913,6 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
                 xaXmmName(nth(2L, ins)),
                 xaCat3(", ", (nth(3L, ins)).toString(), "\n")
             )
-        }
-        156L -> {
-            return xaGasXx("  pshufb ", nth(1L, ins), nth(2L, ins))
         }
         157L -> {
             return xaCat5(
@@ -5802,12 +5926,6 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         158L -> {
             return xaCat5("  sha256rnds2 ", xaXmmName(nth(1L, ins)), ", ", xaXmmName(nth(2L, ins)), ", xmm0\n")
         }
-        159L -> {
-            return xaGasXx("  sha256msg1 ", nth(1L, ins), nth(2L, ins))
-        }
-        160L -> {
-            return xaGasXx("  sha256msg2 ", nth(1L, ins), nth(2L, ins))
-        }
         239L -> {
             return xaCat5(
                 "  sha1rnds4 ",
@@ -5816,15 +5934,6 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
                 xaXmmName(nth(2L, ins)),
                 xaCat3(", ", (nth(3L, ins)).toString(), "\n")
             )
-        }
-        240L -> {
-            return xaGasXx("  sha1nexte ", nth(1L, ins), nth(2L, ins))
-        }
-        241L -> {
-            return xaGasXx("  sha1msg1 ", nth(1L, ins), nth(2L, ins))
-        }
-        242L -> {
-            return xaGasXx("  sha1msg2 ", nth(1L, ins), nth(2L, ins))
         }
         243L -> {
             return "  rep stosb\n"
@@ -5894,32 +6003,40 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         167L -> {
             return xaCat5("  vcvtps2pd ", xaYmmName(nth(1L, ins)), ", ", xaXmmName(nth(2L, ins)), "\n")
         }
-        168L -> {
-            return xaGasXx("  pxor ", nth(1L, ins), nth(2L, ins))
-        }
-        169L -> {
-            return xaGasXx("  addps ", nth(1L, ins), nth(2L, ins))
-        }
-        170L -> {
-            return xaGasXx("  mulps ", nth(1L, ins), nth(2L, ins))
-        }
         171L -> {
             return xaGasYm("  vpmovsxdq ", "xmmword ptr ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
-        }
-        172L -> {
-            return xaGasYyy("  vpaddq ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
         }
         173L -> {
             return xaCat5("  vpmovsxdq ", xaYmmName(nth(1L, ins)), ", ", xaXmmName(nth(2L, ins)), "\n")
         }
-        174L -> {
-            return xaGasYyy("  vpor ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
-        }
-        175L -> {
-            return xaGasYyy("  vfmadd213pd ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
-        }
-        176L -> {
-            return xaGasYyy("  vfmadd213ps ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
+        172L, 174L, 175L, 176L, 212L, 213L -> {
+            return xaGasYyy(
+                run {
+                    when (op) {
+                        172L -> {
+                            "  vpaddq "
+                        }
+                        174L -> {
+                            "  vpor "
+                        }
+                        175L -> {
+                            "  vfmadd213pd "
+                        }
+                        176L -> {
+                            "  vfmadd213ps "
+                        }
+                        212L -> {
+                            "  vsubpd "
+                        }
+                        else -> {
+                            "  vdivpd "
+                        }
+                    }
+                },
+                nth(1L, ins),
+                nth(2L, ins),
+                nth(3L, ins)
+            )
         }
         177L -> {
             return xaCat3("  rdgsbase ", xaRegName(nth(1L, ins)), "\n")
@@ -5935,66 +6052,6 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
                 xaGasLbl(nth(2L, ins)),
                 "]\n"
             )
-        }
-        181L -> {
-            return xaGasXx("  pcmpgtb ", nth(1L, ins), nth(2L, ins))
-        }
-        184L -> {
-            return xaGasXx("  minsd ", nth(1L, ins), nth(2L, ins))
-        }
-        185L -> {
-            return xaGasXx("  maxsd ", nth(1L, ins), nth(2L, ins))
-        }
-        192L -> {
-            return xaGasXx("  paddq ", nth(1L, ins), nth(2L, ins))
-        }
-        193L -> {
-            return xaGasXx("  psubq ", nth(1L, ins), nth(2L, ins))
-        }
-        194L -> {
-            return xaGasXx("  subpd ", nth(1L, ins), nth(2L, ins))
-        }
-        195L -> {
-            return xaGasXx("  pand ", nth(1L, ins), nth(2L, ins))
-        }
-        198L -> {
-            return xaGasXx("  subps ", nth(1L, ins), nth(2L, ins))
-        }
-        199L -> {
-            return xaGasXx("  psubd ", nth(1L, ins), nth(2L, ins))
-        }
-        200L -> {
-            return xaGasXx("  minps ", nth(1L, ins), nth(2L, ins))
-        }
-        201L -> {
-            return xaGasXx("  minpd ", nth(1L, ins), nth(2L, ins))
-        }
-        202L -> {
-            return xaGasXx("  maxps ", nth(1L, ins), nth(2L, ins))
-        }
-        203L -> {
-            return xaGasXx("  maxpd ", nth(1L, ins), nth(2L, ins))
-        }
-        204L -> {
-            return xaGasXx("  pcmpgtd ", nth(1L, ins), nth(2L, ins))
-        }
-        205L -> {
-            return xaGasXx("  pmuludq ", nth(1L, ins), nth(2L, ins))
-        }
-        206L -> {
-            return xaGasXx("  punpckldq ", nth(1L, ins), nth(2L, ins))
-        }
-        208L -> {
-            return xaGasXx("  divpd ", nth(1L, ins), nth(2L, ins))
-        }
-        209L -> {
-            return xaGasXx("  sqrtpd ", nth(1L, ins), nth(2L, ins))
-        }
-        212L -> {
-            return xaGasYyy("  vsubpd ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
-        }
-        213L -> {
-            return xaGasYyy("  vdivpd ", nth(1L, ins), nth(2L, ins), nth(3L, ins))
         }
         214L -> {
             return xaCat5("  vsqrtpd ", xaYmmName(nth(1L, ins)), ", ", xaYmmName(nth(2L, ins)), "\n")
@@ -6036,6 +6093,9 @@ fun xaGasInst(ins: Any?): Any? {
         }
         op < 120L -> {
             return xaGasInstMid(op, ins)
+        }
+        op >= 249L -> {
+            return xaGasAvx2Int(op, ins)
         }
         else -> {
             return xaGasInstHigh(op, ins)

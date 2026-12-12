@@ -66,7 +66,7 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, argc: Any?, args: Any?, env: Any
                 (inTail != null ||
                     !(wantMv == 1L) ||
                     !stringp(args.first) ||
-                    xaCcBorrowReadP(nth(1L, args)) != null) -> {
+                    (xaCcBorrowReadP(nth(1L, args))) != null) -> {
                     return xaAirLEval(nth(1L, args), env, inTail, wantMv, kstk, st)
                 }
                 else -> {
@@ -205,7 +205,7 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, argc: Any?, args: Any?, env: Any
                 val nf = nth(1L, args)
                 val tagSym = xaAirLUnwrapTagSym(nth(2L, args))
                 when {
-                    (!numberp(nf) || f64p(nf) || nf < 0L || !(xaAirLFixnumFits(nf + 1L) != null)) -> {
+                    (!numberp(nf) || f64p(nf) || nf < 0L || !((xaAirLFixnumFits(nf + 1L)) != null)) -> {
                         return xaAirLCont(listOf("err", "air-lower: " + hn + " expects valid field count"), kstk, st)
                     }
                     !symbolp(tagSym) -> {
@@ -548,7 +548,7 @@ fun xaAirLEvalCallRegion(hd: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: An
 // Plan and lower a non-special-form symbol-headed call (direct function, builtin, FBIP, or closure).
 fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
     when {
-        (argc > 1030L && !(xaBiAliasP(hn) != null) && xaSbHasP(hn, env) != null) -> {
+        (argc > 1030L && !(xaBiAliasP(hn) != null) && (xaSbHasP(hn, env)) != null) -> {
             return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
         }
         (argc > 1031L &&
@@ -576,7 +576,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                         !(args.first == true) &&
                         run {
                             val fnm = symbolToString(args.first)
-                            val sig = if (xaBiAliasP(fnm) != null || xaSbHasP(fnm, env) != null) null else xaSbGetVal(fnm, fnSigs)
+                            val sig = if (xaBiAliasP(fnm) != null || (xaSbHasP(fnm, env)) != null) null else xaSbGetVal(fnm, fnSigs)
                             (sig != null && xaListLen(args.second) == nth(0L, sig))
                         }) -> {
                         val fnm = symbolToString(args.first)
@@ -593,7 +593,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                     (tag == "prim-call-rt" &&
                         nth(0L, data) == "rt_b_apply" &&
                         inTail != null &&
-                        xaAirLApplySpreadP(args, env, fnSigs) != null) -> {
+                        (xaAirLApplySpreadP(args, env, fnSigs)) != null) -> {
                         return xaAirLEval(
                             Pair(stringToSymbol("__xa_b_funcall"), xaAirLApplySpreadArgs(args, null)),
                             env,
@@ -606,7 +606,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                     (tag == "prim-call-rt" &&
                         nth(0L, data) == "rt_b_apply" &&
                         argc == 2L &&
-                        xaAirLApplyVecP("apply", args, env, st) != null) -> {
+                        (xaAirLApplyVecP("apply", args, env, st)) != null) -> {
                         return xaAirLEvalArgs(
                             args.second,
                             env,
@@ -627,7 +627,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                         xaAirLStCstack(st) == null &&
                         (xaAirLPureCloOkP(st) != null ||
                             (nth(1L, data)) != null ||
-                            xaAirLDirectCalleeSymP(args.first, env, fnSigs) != null) &&
+                            (xaAirLDirectCalleeSymP(args.first, env, fnSigs)) != null) &&
                         run {
                             val tg = xaAirLTailRetguardKind(st)
                             (tg == null || stringp(tg))
@@ -637,10 +637,10 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                     (tag == "prim-call-rt" &&
                         nth(0L, data) == "rt_b_f64" &&
                         argc == 1L &&
-                        run {
+                        (run {
                             val a0 = args.first
                             (f64p(a0) || (numberp(a0) && xaAirLFixnumFits(a0) != null))
-                        } != null) -> {
+                        }) != null) -> {
                         val a0 = args.first
                         val r = xaAirLEmitF64(if (f64p(a0)) a0 else a0.toDouble(), st)
                         return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
@@ -656,7 +656,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                     (tag == "prim-call-rt" &&
                         nth(0L, data) == "rt_b_reverse" &&
                         argc == 1L &&
-                        xaAirLFbipVarP(0L, args.first, env, st) != null) -> {
+                        (xaAirLFbipVarP(0L, args.first, env, st)) != null) -> {
                         return xaAirLEvalArgs(
                             args,
                             env,
@@ -669,7 +669,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                     (tag == "prim-h" &&
                         nth(0L, data) == "h.map.put" &&
                         argc == 3L &&
-                        xaAirLFbipVarP(1L, args.first, env, st) != null) -> {
+                        (xaAirLFbipVarP(1L, args.first, env, st)) != null) -> {
                         return xaAirLEvalArgs(
                             args,
                             env,
@@ -691,12 +691,12 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                             (tag == "prim-call-rt" && nth(0L, data) == "rt_b_at")) &&
                         numberp(nth(1L, args)) &&
                         !(f64p(nth(1L, args))) &&
-                        run {
+                        (run {
                             val kn = xaAirLKnownRawStructNf(104L, args.first, env, st)
                             val idx = nth(1L, args)
                             val isAt = tag == "prim-call-rt"
                             (numberp(kn) && ((idx >= 0L && idx < kn) || (isAt != null && idx < 0L && (kn + idx) >= 0L)))
-                        } != null) -> {
+                        }) != null) -> {
                         val kn = xaAirLKnownRawStructNf(104L, args.first, env, st)
                         val idx = nth(1L, args)
                         val slot = if (idx < 0L) kn + idx else idx
@@ -712,7 +712,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                     }
                     ((tag == "prim-h" || tag == "prim-call-rt") &&
                         (argc == 3L ||
-                            stringEqAt(xaBiName(hn), 0L, "strbuf-") != null ||
+                            (stringEqAt(xaBiName(hn), 0L, "strbuf-")) != null ||
                             xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0L ||
                             (argc == 4L && xaBiName(hn) == "u8-vec-fill") ||
                             (argc == 5L && xaBiName(hn) == "u8-vec-copy-str-2d")) &&
@@ -782,7 +782,7 @@ fun xaAirLFbipVarP(kindIdx: Any?, argExpr: Any?, env: Any?, st: Any?): Any? {
             return null
         } else {
             val vh = xaSbGetVal(symbolToString(argExpr), env)
-            return (stringp(vh) && xaSbHasP(vh, fm) != null)
+            return (stringp(vh) && (xaSbHasP(vh, fm)) != null)
         }
     }
 }
@@ -846,14 +846,14 @@ fun xaAirLUniqBind(st: Any?, nm: Any?, v: Any?): Any? {
         !stringp(v) -> {
             return st
         }
-        (pm != null && xaSbHasP(v, pm) != null) -> {
+        (pm != null && (xaSbHasP(v, pm)) != null) -> {
             return xaAirLStSetFbipAt(
                 xaAirLStSetFbipAt(st, 4L, (pm - v)),
                 3L,
                 xaSbPut(xaAirLUniqKey(nm, v), xaSbGetVal(v, pm), if (um == null) emptyMap() else um)
             )
         }
-        (um != null && xaSbHasP(xaAirLUniqKey(nm, v), um) != null) -> {
+        (um != null && (xaSbHasP(xaAirLUniqKey(nm, v), um)) != null) -> {
             return xaAirLStSetFbipAt(st, 3L, (um - xaAirLUniqKey(nm, v)))
         }
         else -> {
@@ -871,9 +871,9 @@ fun xaAirLRefineOwnCopy(sym: Any?, v: Any?, nv: Any?, st: Any?): Any? {
     val mm = xaAirLNthOrNil(fb, 1L)
     val um = xaAirLNthOrNil(fb, 3L)
     val uk = xaAirLUniqKey(sym, v)
-    val st1 = if (rm != null && xaSbHasP(v, rm) != null) xaAirLStSetFbipAt(st, 0L, xaSbPut(nv, true, rm)) else st
-    val st2 = if (mm != null && xaSbHasP(v, mm) != null) xaAirLStSetFbipAt(st1, 1L, xaSbPut(nv, true, mm)) else st1
-    if (um != null && xaSbHasP(uk, um) != null) {
+    val st1 = if (rm != null && (xaSbHasP(v, rm)) != null) xaAirLStSetFbipAt(st, 0L, xaSbPut(nv, true, rm)) else st
+    val st2 = if (mm != null && (xaSbHasP(v, mm)) != null) xaAirLStSetFbipAt(st1, 1L, xaSbPut(nv, true, mm)) else st1
+    if (um != null && (xaSbHasP(uk, um)) != null) {
         return xaAirLStSetFbipAt(st2, 3L, xaSbPut(xaAirLUniqKey(sym, nv), xaSbGetVal(uk, um), um))
     } else {
         return st2
@@ -1041,7 +1041,7 @@ fun xaAirLRoUpdBase(bn: Any?): Any? {
 // Argument index of the container an ownership-preserving update builtin returns, else -1.
 fun xaAirLUniqUpdIdx(bn: Any?, argc: Any?): Any? {
     when {
-        (xaStrbufUpdateP(bn, argc) != null || (argc == 1L && bn == "strbuf-clear!")) -> {
+        ((xaStrbufUpdateP(bn, argc)) != null || (argc == 1L && bn == "strbuf-clear!")) -> {
             return 0L
         }
         (argc == 3L && bn == "f64-vec-axpy") -> {
@@ -1097,7 +1097,9 @@ fun xaAirLApplyVecP(bn: Any?, args: Any?, env: Any?, st: Any?): Any? {
         run {
             val fnm = symbolToString(args.first)
             (fnm == "__xa_b_vec" ||
-                (fnm == "vec" && !(xaSbHasP(fnm, env) != null) && !(xaSbHasP(fnm, xaAirLStFnsigs(st)) != null)))
+                (fnm == "vec" &&
+                    !((xaSbHasP(fnm, env)) != null) &&
+                    !((xaSbHasP(fnm, xaAirLStFnsigs(st))) != null)))
         })
 }
 
@@ -1136,8 +1138,8 @@ fun xaAirLStInheritUret(st: Any?, stLam: Any?): Any? {
 fun xaAirLFbipUpdLbl(hn: Any?, args: Any?, env: Any?, st: Any?): Any? {
     val bn = xaBiName(hn)
     when {
-        (stringEqAt(bn, 0L, "strbuf-") != null &&
-            (xaStrbufUpdateP(bn, xaListLen(args)) != null ||
+        ((stringEqAt(bn, 0L, "strbuf-")) != null &&
+            ((xaStrbufUpdateP(bn, xaListLen(args))) != null ||
                 ((bn == "strbuf-clear!" || bn == "strbuf-to-str") && xaListLen(args) == 1L))) -> {
             if (xaAirLUniqExprBase(args.first, env, st) == "strbuf") {
                 return "rt_fbip" + sub(nth(1L, xaBuiltinInfo(bn)), 4L, (nth(1L, xaBuiltinInfo(bn))).size)
@@ -1271,8 +1273,8 @@ fun xaAirLCmodFbipPnamesLoop(fname: Any?, pnames: Any?, cmod: Any?, rAcc: Any?, 
             fname,
             pnames.second,
             cmod,
-            if (xaO2ParamRlinP(fname, pn, cmod) != null) Pair(pn, rAcc) else rAcc,
-            if (xaO2ParamMlinP(fname, pn, cmod) != null) Pair(pn, mAcc) else mAcc
+            if ((xaO2ParamRlinP(fname, pn, cmod)) != null) Pair(pn, rAcc) else rAcc,
+            if ((xaO2ParamMlinP(fname, pn, cmod)) != null) Pair(pn, mAcc) else mAcc
         )
     }
 }
@@ -1389,7 +1391,7 @@ fun xaAirLApplySpreadP(args: Any?, env: Any?, fnSigs: Any?): Any? {
     return (pairp(args) &&
         pairp(args.second) &&
         xaAirProperListP(args) != null &&
-        run {
+        (run {
             val l = reverse(args).first
             (pairp(l) &&
                 xaAirProperListP(l) != null &&
@@ -1398,7 +1400,7 @@ fun xaAirLApplySpreadP(args: Any?, env: Any?, fnSigs: Any?): Any? {
                 (xaSbHasP("list", env)) == null &&
                 (xaSbHasP("list", fnSigs)) == null &&
                 (xaListLen(args) + xaListLen(l.second)) <= 1031L)
-        } != null)
+        }) != null)
 }
 
 // Splice the trailing literal `(list ...)` elements directly into the preceding `apply` argument list.
@@ -1512,7 +1514,7 @@ fun xaAirLEval(expr: Any?, env: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st
                     }
                     (xaAirLBuiltinSymP(bnm) != null &&
                         bnm == "ffi-ext-bytes-wrap" &&
-                        xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != null) -> {
+                        (xaSbHasP(" ?wasm", xaAirLStFnsigs(st))) != null) -> {
                         return xaAirLCont(listOf("err", "ffi-ext-bytes-wrap is not supported on wasm32"), kstk, st)
                     }
                     xaAirLBuiltinSymP(bnm) != null -> {
@@ -2207,7 +2209,7 @@ private fun xaAirLContCondJoinHf(vres: Any?, fr: Any?, rem: Any?, st: Any?): Any
                 "cond-done",
                 nth(1L, vres),
                 nth(2L, vres),
-                (hadF != null || nth(3L, vres) != null),
+                (hadF != null || (nth(3L, vres)) != null),
                 nth(4L, vres),
                 origEnv
             ),
@@ -2232,7 +2234,7 @@ private fun xaAirLContCondJoinHt(vres: Any?, fr: Any?, rem: Any?, st: Any?): Any
             listOf(
                 "cond-done",
                 nth(1L, vres),
-                (hadT != null || nth(2L, vres) != null),
+                (hadT != null || (nth(2L, vres)) != null),
                 nth(3L, vres),
                 origEnv,
                 nth(5L, vres)
@@ -3484,7 +3486,7 @@ fun xaAirLParamsHaveFactsP(params: Any?): Any? {
         params == null -> {
             return null
         }
-        xaAirVInListP(listOf("kind", "f64"), nth(2L, params.first)) != null -> {
+        (xaAirVInListP(listOf("kind", "f64"), nth(2L, params.first))) != null -> {
             return true
         }
         else -> {
@@ -3883,7 +3885,7 @@ fun xaAirLS1PureP(stk: Any?): Any? {
                 (hn == "" || hn == "__xa_b_error") -> {
                     return null
                 }
-                (xaAirLCmodInStrListP(hn, xaAirLCmodGuardReservedNames()) != null ||
+                ((xaAirLCmodInStrListP(hn, xaAirLCmodGuardReservedNames())) != null ||
                     (hn.size > 10L && sub(hn, 0L, 10L) == "__xa_recg_")) -> {
                     return xaAirLS1PureP(xaAppendFast(e.second, stk.second))
                 }
@@ -3919,7 +3921,7 @@ fun xaAirLS1Peel(e: Any?, acc: Any?): Any? {
         xaAirProperListP(e) != null &&
         xaListLen(e) == 4L &&
         e.first == "if" &&
-        xaAirLS1ErrP(nth(3L, e)) != null) {
+        (xaAirLS1ErrP(nth(3L, e))) != null) {
         return xaAirLS1Peel(nth(2L, e), Pair(nth(1L, e), acc))
     } else {
         return Pair(reverse(acc), e)
@@ -3999,7 +4001,7 @@ fun xaAirLS1Plan(fname: Any?, body: Any?, params: Any?, rawPnames: Any?, ptys: A
         if (gs == null ||
             !(xaAirLHasNonnilP(gmask) != null) ||
             !(xaAirLS1PureP(gs) != null) ||
-            !(xaAirLS1MentionsP(listOf(pc.second), stringToSymbol(fname)) != null)) {
+            !((xaAirLS1MentionsP(listOf(pc.second), stringToSymbol(fname))) != null)) {
             return null
         } else {
             return Pair(listOf(xaAirLS1Wrap(reverse(gs), listOf("__xa_self_hdr", pc.second))), listOf("self1", gmask, names, ptys, xaAirLS1Col(params, 2L, null), null, null, null))
@@ -4159,7 +4161,7 @@ fun xaAirLS1SelfJump(vnames: Any?, cvargs: Any?, selfTgt: Any?, st: Any?): Any? 
     val plan = xaAirLStSelf1(st)
     if (plan != null &&
         stringp(nth(5L, plan)) &&
-        xaAirLS1VerbatimP(vnames, nth(6L, plan), nth(1L, plan)) != null) {
+        (xaAirLS1VerbatimP(vnames, nth(6L, plan), nth(1L, plan))) != null) {
         return xaAirLCloseBlk(
             xaAirMkTerm(
                 "jump",
@@ -4179,7 +4181,7 @@ fun xaAirLS1SelfJump(vnames: Any?, cvargs: Any?, selfTgt: Any?, st: Any?): Any? 
 
 // Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
 fun xaAirLS1MarkHdr(rawBlks: Any?, plan: Any?): Any? {
-    if (plan == null || !(nth(7L, plan) != null)) {
+    if (plan == null || !((nth(7L, plan)) != null)) {
         return rawBlks
     } else {
         return xaAirLS1MarkLoop(rawBlks, nth(5L, plan), null)
@@ -4361,7 +4363,7 @@ fun xaAirLHasBackEdgeDfs(stk: Any?, vis: Any?, onStk: Any?, blocks: Any?, blkidx
             val s = rem.first
             val nstk = Pair(Pair(b, rem.second), stk.second)
             when {
-                xaSbHasP(s, onStk) != null -> {
+                (xaSbHasP(s, onStk)) != null -> {
                     return true
                 }
                 (xaSbHasP(s, vis)) == null -> {
@@ -4411,7 +4413,7 @@ fun xaAirLFnLocalInfo(fn: Any?, fnMap: Any?, privP: Any?): Any? {
             (nb <= 0L || !((leff0 and 64L) == 0L)) -> {
                 0L
             }
-            xaAirLHasBackEdgeFastP(blocks, blkidx) != null -> {
+            (xaAirLHasBackEdgeFastP(blocks, blkidx)) != null -> {
                 64L
             }
             else -> {
@@ -4555,7 +4557,7 @@ fun xaAirLTarjanDfs(dfsStk: Any?, leffM: Any?, adjM: Any?, idxM: Any?, lowM: Any
                         effM
                     )
                 }
-                xaSbHasP(v, onScc) != null -> {
+                (xaSbHasP(v, onScc)) != null -> {
                     val uLow = xaSbGetVal(u, lowM)
                     val low1 = if (vIdx < uLow) xaSbPut(u, vIdx, lowM) else lowM
                     return xaAirLTarjanDfs(dfs1, leffM, adjM, idxM, low1, nextIdx, sccStk, onScc, effM)
@@ -4589,10 +4591,10 @@ fun xaAirLTarjanDfs(dfsStk: Any?, leffM: Any?, adjM: Any?, idxM: Any?, lowM: Any
                 val sccStk1 = nth(1L, pr)
                 val onScc1 = nth(2L, pr)
                 val cycP = (pairp(nodes.second) ||
-                    run {
+                    (run {
                         val ah = xaSbGet(u, adjM)
                         (ah != null && xaAirLHasStrP(ah.second, u))
-                    } != null)
+                    }) != null)
                 val baseEff = if (cycP != null) 64L else 0L
                 val sccEff = xaAirLSccComputeEff(nodes, leffM, adjM, effM, baseEff)
                 val effM1 = xaAirLSccStoreEff(nodes, sccEff, effM)
@@ -4608,7 +4610,7 @@ fun xaAirLTarjanOuter(infos: Any?, leffM: Any?, adjM: Any?, idxM: Any?, lowM: An
         return effM
     } else {
         val u = nth(0L, infos.first)
-        if (xaSbHasP(u, idxM) != null) {
+        if ((xaSbHasP(u, idxM)) != null) {
             return xaAirLTarjanOuter(infos.second, leffM, adjM, idxM, lowM, nextIdx, sccStk, onScc, effM)
         } else {
             val ah = xaSbGet(u, adjM)

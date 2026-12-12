@@ -41,7 +41,7 @@ func xaeT12sWrap(_ tag: Any?, _ inner: Any?) -> Any? {
 func xaeT12sUniq(_ ms: Any?, _ acc: Any?) -> Any? {
     if !pairp(ms) {
         return reverse(acc)
-    } else if xaeT12MemP(ms.0, acc) != nil {
+    } else if (xaeT12MemP(ms.0, acc)) != nil {
         return xaeT12sUniq(ms.1, acc)
     } else {
         return xaeT12sUniq(ms.1, (ms.0, acc))
@@ -52,7 +52,7 @@ func xaeT12sUniq(_ ms: Any?, _ acc: Any?) -> Any? {
 func xaeT12sSubsetP(_ a: Any?, _ b: Any?) -> Bool {
     if !pairp(a) {
         return true
-    } else if xaeT12MemP(a.0, b) != nil {
+    } else if (xaeT12MemP(a.0, b)) != nil {
         return xaeT12sSubsetP(a.1, b)
     } else {
         return nil
@@ -656,7 +656,7 @@ func xaeT12sLitListLen(_ x: Any?, _ env: Any?, _ cx: Any?) -> Any? {
 /// Packed kind constructed by a 1-argument `<kind>-from-list`, or nil.
 func xaeT12sFromlistKind(_ hn: String) -> Any? {
     let n = Int64(hn.count)
-    if (n > 10 && sub(hn, n - 10, n) == "-from-list" && xaeTypedVecHeadP(sub(hn, 0, n - 10)) != nil) {
+    if (n > 10 && sub(hn, n - 10, n) == "-from-list" && (xaeTypedVecHeadP(sub(hn, 0, n - 10))) != nil) {
         return sub(hn, 0, n - 10)
     } else {
         return nil
@@ -666,7 +666,7 @@ func xaeT12sFromlistKind(_ hn: String) -> Any? {
 /// Packed kind constructed by a 2-argument `<kind>-make`, or nil.
 func xaeT12sMakeKind(_ hn: String) -> Any? {
     let n = Int64(hn.count)
-    if (n > 5 && sub(hn, n - 5, n) == "-make" && xaeTypedVecHeadP(sub(hn, 0, n - 5)) != nil) {
+    if (n > 5 && sub(hn, n - 5, n) == "-make" && (xaeTypedVecHeadP(sub(hn, 0, n - 5))) != nil) {
         return sub(hn, 0, n - 5)
     } else {
         return nil
@@ -982,7 +982,7 @@ func xaeT12sNarrowEq(_ c: Any?, _ pol: Bool, _ env: Any?) -> Any? {
                 return env
             }
         } else if (tg == "syms" && pol) {
-            if xaeT12MemP(nm, ty[1]) != nil {
+            if (xaeT12MemP(nm, ty[1])) != nil {
                 return env.merging([k: ["syms", [nm]]]) { _, new in new }
             } else {
                 return xaeT12sDead(env)

@@ -1288,7 +1288,7 @@ fn xa_air_opt_l_sl_blk_insts(insts: Val, i: Val, n: Val, cands: Val, self_nm: Va
         let body_b = (if desc.is_none() { None } else { nth(1, desc) });
         let rv0 = (if body_b.is_none() { None } else { xa_air_opt_l_ic_ret1(body_b) });
         let need_f0 = xa_air_inst_facts(ins);
-        let need_f = if ((!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "ret-guard")).is_none()) &&
+        let need_f = if ((!((xa_air_v_get_attr(xa_air_inst_attrs(ins), "ret-guard")).is_none())) &&
                 (!(al_truthy(&(xa_air_v_has_fact_p(need_f0, "fix")))))) {
             cons("fix", need_f0)
         } else {
@@ -1973,7 +1973,7 @@ fn xa_air_opt_l_sl_find_nt_loop(insts: Val, i: Val, n: Val, lcands: Val, self_nm
             let ent = (if (stringp(cnm) && (!(cnm == self_nm))) { lcands.get(cnm) } else { None });
             let d0 = head(dsts);
             if (pairp(ent) &&
-                (!(nth(1, ent)).is_none()) &&
+                (!((nth(1, ent)).is_none())) &&
                 al_truthy(&({
                     let cfn = nth(0, ent);
                     let bps = nth(2, ent);
@@ -3932,7 +3932,7 @@ fn xa_air_opt_l_af_try_btbr(blk: Val, b: Val, blks: Val, blkidx: Val, ic: Val, u
 /// Directional helper for 4A.3: `b` jumps to `tref` when `cn1 == jtrue1`, else falls to single-pred `nref`.
 // local
 fn xa_air_opt_l_af_btbr_dir(blk: Val, b: Val, cn1: Val, jtrue1: Val, tref: Val, nref: Val, blks: Val, blkidx: Val, ic: Val, ublk: Val, fdef: Val, valtbl: Val, dead: Val, k: Val, used: Val) -> Val {
-    if (!(nth(2, nref)).is_none()) {
+    if (!((nth(2, nref)).is_none())) {
         None
     } else {
         let nid = blkidx.get(nth(1, nref));
@@ -3962,8 +3962,8 @@ fn xa_air_opt_l_af_btbr_dir(blk: Val, b: Val, cn1: Val, jtrue1: Val, tref: Val, 
                     let bt2 = xa_air_opt_l_af_bittest_of(xa_air_v_op_arg1(nth(0, nta)), m_true, fdef, valtbl);
                     let fin_ref = (if al_truthy(&(m_true)) { ne1 } else { nt1 });
                     if (bt2.is_none() ||
-                        (!(nth(2, fin_ref)).is_none()) ||
-                        (!(nth(2, tref)).is_none()) ||
+                        (!((nth(2, fin_ref)).is_none())) ||
+                        (!((nth(2, tref)).is_none())) ||
                         (!(nth(0, bt1) == nth(0, bt2))) ||
                         (!((nth(1, bt1) & nth(1, bt2)) == 0)) ||
                         (nth(1, fin_ref) == xa_air_blk_name(nb))) {
@@ -4123,8 +4123,8 @@ fn xa_air_opt_l_af_eq_walk(nid: Val, scrut: Val, blks: Val, blkidx: Val, ic: Val
         if (eb.is_none() ||
             (!(nth(0, eb) == scrut)) ||
             keys.contains_key(nth(1, eb)) ||
-            (!(nth(2, nth(2, eb))).is_none()) ||
-            (!(nth(2, nth(3, eb))).is_none())) {
+            (!((nth(2, nth(2, eb))).is_none())) ||
+            (!((nth(2, nth(3, eb))).is_none()))) {
             vec![arms, cids, vec![sym("blk-ref"), xa_air_blk_name(blk), None]]
         } else {
             let nref = nth(3, eb);
@@ -4299,7 +4299,7 @@ fn xa_air_opt_l_af_bsearch_scan(blks: Val, b: Val, nb: Val, blkidx: Val, ic: Val
     } else {
         let blk = al_vec_ref(blks, b);
         let eb = xa_air_opt_l_af_eq_br(blk, b, fdef, vt, ublk, None);
-        if (eb.is_none() || (!(nth(2, nth(2, eb))).is_none()) || (!(nth(2, nth(3, eb))).is_none())) {
+        if (eb.is_none() || (!((nth(2, nth(2, eb))).is_none())) || (!((nth(2, nth(3, eb))).is_none()))) {
             xa_air_opt_l_af_bsearch_scan(blks, al_wrap((b + 1)), nb, blkidx, ic, fdef, vt, ublk)
         } else {
             let nid = blkidx.get(nth(1, nth(3, eb)));

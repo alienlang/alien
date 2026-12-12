@@ -179,7 +179,7 @@ private fun xalStT18bChkNegs(cases: Any?, n: Long): Any? {
                 ok != null -> {
                     return Pair(null, "accepted negative case: " + src)
                 }
-                !(xalStrContainsP(msg, want) != null) -> {
+                !((xalStrContainsP(msg, want)) != null) -> {
                     return Pair(null, "wrong diagnostic (" + msg + ") expected (" + want + ")")
                 }
                 else -> {
@@ -238,16 +238,16 @@ fun xalStPrepT18b(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                             val f2 = tmpDir + "/t18b_roots.lean"
                             val f3 = tmpDir + "/t18b_mod.lean"
                             val f4 = tmpDir + "/t18b_kneg.lean"
-                            val hasModel = (!(xalStrContainsP(c1, "sorry") != null) &&
-                                !(xalStrContainsP(c2, "sorry") != null) &&
-                                !(xalStrContainsP(c3, "sorry") != null) &&
-                                xalStrContainsP(c1, "theorem demo1_spec") != null &&
-                                xalStrContainsP(c1, "theorem demo2_spec") != null &&
-                                xalStrContainsP(c1, "theorem demo3_spec") != null &&
-                                xalStrContainsP(c1, "theorem demo4_spec") != null &&
-                                xalStrContainsP(c1, "theorem demo5_spec") != null &&
-                                xalStrContainsP(c2, "theorem pure_ok_spec") != null &&
-                                xalStrContainsP(c3, "theorem demo_spec") != null)
+                            val hasModel = (!((xalStrContainsP(c1, "sorry")) != null) &&
+                                !((xalStrContainsP(c2, "sorry")) != null) &&
+                                !((xalStrContainsP(c3, "sorry")) != null) &&
+                                (xalStrContainsP(c1, "theorem demo1_spec")) != null &&
+                                (xalStrContainsP(c1, "theorem demo2_spec")) != null &&
+                                (xalStrContainsP(c1, "theorem demo3_spec")) != null &&
+                                (xalStrContainsP(c1, "theorem demo4_spec")) != null &&
+                                (xalStrContainsP(c1, "theorem demo5_spec")) != null &&
+                                (xalStrContainsP(c2, "theorem pure_ok_spec")) != null &&
+                                (xalStrContainsP(c3, "theorem demo_spec")) != null)
                             writeFile(f1, c1)
                             writeFile(f2, c2)
                             writeFile(f3, c3)
@@ -288,16 +288,16 @@ fun xalStFinishT18b(leanBin: Any?, tmpDir: Any?, prep: Any?, resMap: Any?, usePr
             val e3 = xalStGetLeanRes(leanBin, tmpDir, resMap, "t18b_mod", st[2], usePre)
             val e4 = xalStGetLeanRes(leanBin, tmpDir, resMap, "t18b_kneg", st[3], usePre)
             val ok1 = (nth(0L, e1) == 0L &&
-                xalStNoSorryAxP(nth(1L, e1), nth(2L, e1)) != null &&
-                xalStNoWarnP(nth(1L, e1), nth(2L, e1)) != null)
+                (xalStNoSorryAxP(nth(1L, e1), nth(2L, e1))) != null &&
+                (xalStNoWarnP(nth(1L, e1), nth(2L, e1))) != null)
             val ok2 = (nth(0L, e2) == 0L &&
-                xalStNoSorryAxP(nth(1L, e2), nth(2L, e2)) != null &&
-                xalStNoWarnP(nth(1L, e2), nth(2L, e2)) != null)
+                (xalStNoSorryAxP(nth(1L, e2), nth(2L, e2))) != null &&
+                (xalStNoWarnP(nth(1L, e2), nth(2L, e2))) != null)
             val ok3 = (nth(0L, e3) == 0L &&
-                xalStNoSorryAxP(nth(1L, e3), nth(2L, e3)) != null &&
-                xalStNoWarnP(nth(1L, e3), nth(2L, e3)) != null)
+                (xalStNoSorryAxP(nth(1L, e3), nth(2L, e3))) != null &&
+                (xalStNoWarnP(nth(1L, e3), nth(2L, e3))) != null)
             val k4Out = nth(1L, e4) + "\n" + nth(2L, e4)
-            val ok4 = (!(nth(0L, e4) == 0L) && xalStrContainsP(k4Out, "unsolved goals") != null)
+            val ok4 = (!(nth(0L, e4) == 0L) && (xalStrContainsP(k4Out, "unsolved goals")) != null)
             val pass = (st[6] != null && ok1 != null && ok2 != null && ok3 != null && ok4 != null)
             return xalStReport(
                 "t18b-eff-traits-dyn-lean4",

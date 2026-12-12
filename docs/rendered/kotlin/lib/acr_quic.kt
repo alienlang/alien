@@ -287,7 +287,7 @@ object AcrQuic {
                 return decInts(s, p, end, 2L, { v: List<Long> -> QFrame.Fstopsending(nth(0L, v), nth(1L, v)) })
             }
             ft == 6L -> {
-                if (!(vlqOk(s, p, end) != null)) {
+                if (!((vlqOk(s, p, end)) != null)) {
                     return null
                 } else {
                     val rs = decLenbytes(s, p + vlqSizeAt(s, p), end)
@@ -346,7 +346,7 @@ object AcrQuic {
                 }
             }
             ft == 25L -> {
-                if (!(vlqOk(s, p, end) != null)) {
+                if (!((vlqOk(s, p, end)) != null)) {
                     return null
                 } else {
                     return Pair(QFrame.Fretireconnid(vlqAt(s, p)), p + vlqSizeAt(s, p))
@@ -377,7 +377,7 @@ object AcrQuic {
             off >= end -> {
                 return reverse(acc)
             }
-            !(vlqOk(s, off, end) != null) -> {
+            !((vlqOk(s, off, end)) != null) -> {
                 return null
             }
             else -> {
@@ -916,7 +916,7 @@ object AcrQuic {
 
     // Install traffic keys for space i.
     private fun installKeys(c: QConn, i: Long, tx: QKeys, rx: QKeys): QConn {
-        return cset(c, i, (cspace(c, i)).copy(tx = tx).copy(rx = rx))
+        return cset(c, i, ((cspace(c, i)).copy(tx = tx)).copy(rx = rx))
     }
 
     // Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
@@ -928,7 +928,7 @@ object AcrQuic {
         return (cset(
             c,
             i,
-            (sp.copy(tx = noKeys())).copy(rx = noKeys()).copy(sent = sntip()).copy(pending = null).copy(ackPending = null)
+            ((((sp.copy(tx = noKeys())).copy(rx = noKeys())).copy(sent = sntip())).copy(pending = null)).copy(ackPending = null)
         )).copy(cc = qcongWithBif(cc, imax(0L, qcongBif(cc) - freed)))
     }
 
@@ -1084,7 +1084,7 @@ object AcrQuic {
                 if (!(rxinsOk(ins) != null)) {
                     return fail(c, 13L, "too many CRYPTO fragments")
                 } else {
-                    val sp2 = (sp.copy(cryptoRx = rxinsChunks(ins))).copy(cryptoRxOff = rxinsOff(ins)).copy(cryptoBuf = bytesConcat(Pair(sp.cryptoBuf, rxinsData(ins))))
+                    val sp2 = ((sp.copy(cryptoRx = rxinsChunks(ins))).copy(cryptoRxOff = rxinsOff(ins))).copy(cryptoBuf = bytesConcat(Pair(sp.cryptoBuf, rxinsData(ins))))
                     return hsDrive(cset(c, i, sp2), i)
                 }
             }
@@ -1264,7 +1264,7 @@ object AcrQuic {
 
     // Append sid to the round-robin send queue unless already present.
     private fun enqueueSend(c: QConn, sid: Long): QConn {
-        if (member(sid, c.sendq) != null) {
+        if ((member(sid, c.sendq)) != null) {
             return c
         } else {
             return c.copy(sendq = append(c.sendq, listOf(sid)))
@@ -1297,7 +1297,7 @@ object AcrQuic {
                 return c
             }
             else -> {
-                return (c.copy(streams = Qtx.streampartresStreams(r))).copy(newStreams = Qtx.streampartresNew(r)).copy(flow = Qtx.streampartresFlow(r))
+                return ((c.copy(streams = Qtx.streampartresStreams(r))).copy(newStreams = Qtx.streampartresNew(r))).copy(flow = Qtx.streampartresFlow(r))
             }
         }
     }
@@ -1309,7 +1309,7 @@ object AcrQuic {
         } else {
             val local = localSid(c, sid)
             val uni = uniSid(sid)
-            if (!(Qtx.streamGcReady(c.streams[sid], local, uni) != null)) {
+            if (!((Qtx.streamGcReady(c.streams[sid], local, uni)) != null)) {
                 return c
             } else {
                 val c1 = (c.copy(streams = (c.streams - sid))).copy(newStreams = dropSid(c.newStreams, sid, null))
@@ -1604,7 +1604,7 @@ object AcrQuic {
             is QFrame.Fpathresponse -> {
                 val d = f.data
                 val ch = Qcc.qpathChallenge(c.path)
-                if (ch.size > 0L && ctEq(d, ch) != null) {
+                if (ch.size > 0L && (ctEq(d, ch)) != null) {
                     return c.copy(path = Qcc.pathClear(c.path))
                 } else {
                     return c
@@ -1684,7 +1684,7 @@ object AcrQuic {
         val pn = up.pn
         val fs = quicDecodeFrames(up.payload)
         when {
-            reservedSet(h.long, up.first) != null -> {
+            (reservedSet(h.long, up.first)) != null -> {
                 return fail(c, 10L, "reserved header bits set")
             }
             quicPnWindowDup(sp.rxRanges, sp.rxFloor, pn) -> {
@@ -1699,7 +1699,7 @@ object AcrQuic {
             }
             else -> {
                 val win = quicPnWindowAdd(sp.rxRanges, sp.rxFloor, pn)
-                val sp2 = (sp.copy(rxRanges = win.first)).copy(rxFloor = win.second).copy(largestRx = imax(pn, sp.largestRx)).copy(ackPending = (sp.ackPending != null || framesEliciting(fs)))
+                val sp2 = (((sp.copy(rxRanges = win.first)).copy(rxFloor = win.second)).copy(largestRx = imax(pn, sp.largestRx))).copy(ackPending = (sp.ackPending != null || framesEliciting(fs)))
                 val c1 = cset(c, i, sp2)
                 val c2 = if (c1.client != null && i < 2L && c1.dcid == c1.odcid) c1.copy(dcid = h.scid) else c1
                 val cnt = c2.cnt
@@ -1769,7 +1769,7 @@ object AcrQuic {
             (st == 2L && !(c.state == 1L)) -> {
                 return fail(c, 14L, "KEY_UPDATE_ERROR")
             }
-            (st == 2L && reservedSet(null, Qtx.skuopenresB0(res)) != null) -> {
+            (st == 2L && (reservedSet(null, Qtx.skuopenresB0(res))) != null) -> {
                 return fail(c, 10L, "reserved header bits set")
             }
             (st == 2L && quicPnWindowDup(sp.rxRanges, sp.rxFloor, Qtx.skuopenresPn(res))) -> {
@@ -1816,7 +1816,7 @@ object AcrQuic {
             }
         }
         val dcid = h.dcid
-        val dcidOk = (Qcc.cidsHasLocal(c.cids, dcid) != null || (!(c.client != null) && i < 2L && dcid == c.odcid))
+        val dcidOk = ((Qcc.cidsHasLocal(c.cids, dcid)) != null || (!(c.client != null) && i < 2L && dcid == c.odcid))
         if (i < 0L || !(dcidOk != null) || (c.client != null && i == 0L && h.token.length > 0L)) {
             return c
         } else {
@@ -1880,7 +1880,7 @@ object AcrQuic {
     // Find a PATH_RESPONSE matching want in fs.
     private fun hasPathResp(fs: List<QFrame>, want: String): Boolean {
         return (fs != null &&
-            (run {
+            ((run {
                     val __match = fs.first
                     when (__match) {
                         is QFrame.Fpathresponse -> {
@@ -1891,7 +1891,7 @@ object AcrQuic {
                             null
                         }
                     }
-                } != null ||
+                }) != null ||
                 hasPathResp(fs.second, want)))
     }
 
@@ -1924,7 +1924,7 @@ object AcrQuic {
             val h = quicParseHeader(d, 8L)
             if (h == null ||
                 h.long != null ||
-                !(Qcc.cidsHasLocal(c.cids, h.dcid) != null) ||
+                !((Qcc.cidsHasLocal(c.cids, h.dcid)) != null) ||
                 !(Qtx.skuLiveP(c.ku) != null)) {
                 return c
             } else {
@@ -1937,7 +1937,7 @@ object AcrQuic {
                     st == 0L -> {
                         return openFailed(cEx, ku2)
                     }
-                    reservedSet(null, Qtx.skuopenresB0(res)) != null -> {
+                    (reservedSet(null, Qtx.skuopenresB0(res))) != null -> {
                         return fail(cEx, 10L, "reserved header bits set")
                     }
                     quicPnWindowDup(sp2.rxRanges, sp2.rxFloor, Qtx.skuopenresPn(res)) -> {
@@ -1958,7 +1958,7 @@ object AcrQuic {
                                 hasPathResp(fs, Qcc.qpathChallenge(p0))) {
                                 val c1 = c0.copy(cc = Qcc.cubicOnPathChange(c0.cc, c0.ip, ip))
                                 return acceptPacket(
-                                    (c1.copy(ip = ip)).copy(port = port).copy(path = Qcc.pathClear(p0)),
+                                    ((c1.copy(ip = ip)).copy(port = port)).copy(path = Qcc.pathClear(p0)),
                                     2L,
                                     h,
                                     up,
@@ -2149,7 +2149,7 @@ object AcrQuic {
     // Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
     fun quicDebugAcks(cfg: QuicConfig, n: Long, step: Long, fs: List<QFrame>, now: Long, ptos: Long): List<Long> {
         val sec = sha256("acr_quic debug acks")
-        val c0 = (debugConn(null, "", 0L, cfg, sha256("acr_quic debug"))).copy(state = 1L).copy(ku = Qtx.skuInit(Qc.cipherChacha20Poly1305(), sec, sec))
+        val c0 = ((debugConn(null, "", 0L, cfg, sha256("acr_quic debug"))).copy(state = 1L)).copy(ku = Qtx.skuInit(Qc.cipherChacha20Poly1305(), sec, sec))
         val sp = cspace(c0, 2L)
         val sent = debugSent(0L, n, imax(step, 1L), sntip())
         val c1 = (cset(c0, 2L, (sp.copy(sent = sent)).copy(nextPn = n))).copy(cc = qcongWithBif(c0.cc, sentBytes(snAll(sent, null), 0L)))
@@ -2187,7 +2187,7 @@ object AcrQuic {
         val sec = sha256("acr_quic debug mig")
         val cc0 = qcongWithSrtt(qcongWithCwnd(Qcc.cubicNewCong(), 60000L), 20000000L)
         val c00 = debugConn(null, "10.0.0.1", 4433L, cfg, seed)
-        val c0 = (c00.copy(state = 1L)).copy(ku = Qtx.skuInit(Qc.cipherChacha20Poly1305(), sec, sec)).copy(cc = cc0).copy(hs = qhsWithCipher(c00.hs, Qc.cipherChacha20Poly1305()))
+        val c0 = (((c00.copy(state = 1L)).copy(ku = Qtx.skuInit(Qc.cipherChacha20Poly1305(), sec, sec))).copy(cc = cc0)).copy(hs = qhsWithCipher(c00.hs, Qc.cipherChacha20Poly1305()))
         val c = debugMigLoop(c0, ds, 1000L)
         val _w = Qtx.skuWipeBang(c.ku)
         return listOf(
@@ -2207,7 +2207,7 @@ object AcrQuic {
             confLim
         )
         val c00 = debugConn(st0 == 0L, "10.0.0.1", 4433L, cfg, sha256("debug-ku"))
-        val c0 = (c00.copy(state = st0)).copy(hs = qhsWithCipher(c00.hs, cipher)).copy(ku = ku0).copy(flow = qflowWithPeerMaxUdp(qflowWithPeerMaxData(c00.flow, 65536L), 65527L))
+        val c0 = (((c00.copy(state = st0)).copy(hs = qhsWithCipher(c00.hs, cipher))).copy(ku = ku0)).copy(flow = qflowWithPeerMaxUdp(qflowWithPeerMaxData(c00.flow, 65536L), 65527L))
         val res = run {
             when {
                 mode == 0L -> {
@@ -2273,7 +2273,7 @@ object AcrQuic {
                     return fillStreams(c.copy(sendq = rest), room, acc, tries + 1L)
                 } else {
                     val nq = if (Qtx.fillstepMore(fs) != null) append(rest, listOf(sid)) else rest
-                    val c1 = (putStream(c, Qtx.fillstepSt(fs))).copy(sendq = nq).copy(flow = Qtx.fillstepFl(fs))
+                    val c1 = ((putStream(c, Qtx.fillstepSt(fs))).copy(sendq = nq)).copy(flow = Qtx.fillstepFl(fs))
                     val c2 = if (Qtx.fillstepFin(fs) != null) maybeGc(c1, sid) else c1
                     return fillStreams(
                         c2,
@@ -2328,7 +2328,7 @@ object AcrQuic {
     // and flag client Initial discard upon sending the first Handshake packet (RFC 9001 Section 4.9.1).
     private fun buildPacket(c0: QConn, i: Long, fs: List<QFrame>, now: Long): Pair<QConn, String> {
         val ku0 = c0.ku
-        val c = if (i == 2L && Qtx.qslotkuTxPkts(ku0) >= (Qtx.qslotkuConfLimit(ku0) - 1L)) if (Qtx.skuCanInitiate(ku0, c0.sp2.largestAcked) != null) rotateTxKeys(c0) else fail(c0, 15L, "AEAD_LIMIT_REACHED") else c0
+        val c = if (i == 2L && Qtx.qslotkuTxPkts(ku0) >= (Qtx.qslotkuConfLimit(ku0) - 1L)) if ((Qtx.skuCanInitiate(ku0, c0.sp2.largestAcked)) != null) rotateTxKeys(c0) else fail(c0, 15L, "AEAD_LIMIT_REACHED") else c0
         if (connDone(c)) {
             return Pair(c, "")
         } else {
@@ -2380,7 +2380,7 @@ object AcrQuic {
             )
             val c1 = if (i == 2L) c.copy(ku = Qtx.skuIncTxPkts(c.ku)) else c
             val c2 = if (c1.client != null && i == 1L && keysOk(c1.sp0.tx)) c1.copy(discard = c1.discard or 1L) else c1
-            return Pair(addTx((cset(c2, i, sp2)).copy(cc = cc2).copy(cnt = cnt2), pkt.size), if (drop != null) "" else pkt)
+            return Pair(addTx(((cset(c2, i, sp2)).copy(cc = cc2)).copy(cnt = cnt2), pkt.size), if (drop != null) "" else pkt)
         }
     }
 
@@ -2528,7 +2528,7 @@ object AcrQuic {
         val _s = if (sendable != null) AcrNet.acrUdpSendToOpt(c.fd, c.ip, c.port, pkt, 0L) else null
         val c1 = if (i == 2L && pkt.size > 0L) c.copy(ku = Qtx.skuIncTxPkts(ku)) else c
         return addTx(
-            (c1.copy(state = 2L)).copy(closeDgram = pkt).copy(localCode = code),
+            ((c1.copy(state = 2L)).copy(closeDgram = pkt)).copy(localCode = code),
             if (sendable != null) pkt.size else 0L
         )
     }
@@ -2794,7 +2794,7 @@ object AcrQuic {
             val c1 = detectLoss(detectLoss(detectLoss(c0, 0L, now), 1L, now), 2L, now)
             val pto = ptoAny(c1)
             val c2 = if (pto >= 0L && pto <= now) onPto(c1) else c1
-            if (Qtx.connIdleExpired(
+            if ((Qtx.connIdleExpired(
                 now,
                 c2.lastRx,
                 c2.cfg.idleMs,
@@ -2802,7 +2802,7 @@ object AcrQuic {
                 c2.state,
                 c2.born,
                 hsTimeoutNs(c2)
-            ) != null) {
+            )) != null) {
                 return c2.copy(state = 3L)
             } else {
                 return c2
@@ -2915,7 +2915,7 @@ object AcrQuic {
             val _cl = if (oldRd == null) true else Qtx.closeAfterReaderGeneric(oldRd, c.fd)
             val nt = Qcc.pathNextToken(c.path, c.ip, c.port)
             val p1 = Qcc.pathRecordClientChal(nt.first, nt.second, sysTimeNs())
-            val c1 = (c.copy(fd = nfd)).copy(rd = nrd).copy(path = p1).copy(cids = popped.first).copy(dcid = popped.second.second)
+            val c1 = ((((c.copy(fd = nfd)).copy(rd = nrd)).copy(path = p1)).copy(cids = popped.first)).copy(dcid = popped.second.second)
             val c2 = queueFrame(
                 queueFrame(c1, 2L, QFrame.Fpathchallenge(nt.second)),
                 2L,
@@ -2988,7 +2988,7 @@ object AcrQuic {
 
     // Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
     private fun apiKeyUpdate(c: QConn): Pair<QConn, Boolean> {
-        if (c.state == 1L && Qtx.skuCanInitiate(c.ku, c.sp2.largestAcked) != null) {
+        if (c.state == 1L && (Qtx.skuCanInitiate(c.ku, c.sp2.largestAcked)) != null) {
             return Pair(queueFrame(rotateTxKeys(c), 2L, QFrame.Fping), true)
         } else {
             return Pair(c, null)
@@ -3163,7 +3163,7 @@ object AcrQuic {
     private fun checkHsDeadline(c: QConn, now: Long): QConn {
         if (!(c.client != null) &&
             c.state == 0L &&
-            Qtx.connIdleExpired(now, c.lastRx, c.cfg.idleMs, null, 0L, c.born, hsTimeoutNs(c)) != null) {
+            (Qtx.connIdleExpired(now, c.lastRx, c.cfg.idleMs, null, 0L, c.born, hsTimeoutNs(c))) != null) {
             return c.copy(state = 3L)
         } else {
             return c
@@ -3294,7 +3294,7 @@ object AcrQuic {
                     send(reply, QReply.Qrbool(tag, true))
                     return connStep(c)
                 } else {
-                    return connStep((c.copy(closeReq = QPend(reply, tag, -1L, deadlineAfter(sysTimeNs(), 2000L), null))).copy(closeCode = code).copy(closeReason = reason))
+                    return connStep(((c.copy(closeReq = QPend(reply, tag, -1L, deadlineAfter(sysTimeNs(), 2000L), null))).copy(closeCode = code)).copy(closeReason = reason))
                 }
             }
             is QMsg.Qmigrate -> {
@@ -3570,7 +3570,7 @@ object AcrQuic {
     private fun epDown(ep: QEp, p: Any? /* pid<QMsg> */): QEp {
         val conns = ep.conns
         val live = ep.live
-        return (ep.copy(conns = mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, null)))).copy(live = if (live.containsKey(p)) (live - p) else live).copy(ready = listDropEq(ep.ready, p, null))
+        return ((ep.copy(conns = mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, null)))).copy(live = if (live.containsKey(p)) (live - p) else live)).copy(ready = listDropEq(ep.ready, p, null))
     }
 
     // Match ready connections with accept waiters and expire waiters.
@@ -3604,7 +3604,7 @@ object AcrQuic {
         val ms = if (dl < 0L) 60000L else imax(0L, imin(60000L, ((dl - now) + 999999L) / 1000000L))
         when {
             (st != null && (ep.live.size == 0L || (st.deadline <= now && ep.kills >= 10L))) -> {
-                val clean = (ep.live.size == 0L && Qtx.stopReaderGeneric(rd, 10L) != null)
+                val clean = (ep.live.size == 0L && (Qtx.stopReaderGeneric(rd, 10L)) != null)
                 if (clean != null) {
                     AcrNet.acrUdpClose(ep.fd)
                 }

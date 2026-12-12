@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1119,7 +1119,7 @@ function xavA64CspClobReadErr(st: readonly unknown[], ins: readonly unknown[], j
     )
   );
   const gm0 = (xavA64CspGprReads(ins) | (al_eq(head(ins), sym("ret")) ? (xavBit(30n) | al_wrap((127n << 19n))) : 0n));
-  const gm = (al_truthy(frameP) ? (xavA64CspStoreSrcMask(ins) | ((head(ss) < 31n) ? xavBit(head(ss)) : 0n)) : (((!al_truthy(airP)) && al_truthy(xavA64CspSpPushP(ins))) ? 0n : (al_truthy(xavA64CspFarX16SaveP(v, j)) ? 0n : gm0)));
+  const gm = (al_truthy(frameP) ? (xavA64CspStoreSrcMask(ins) | ((head(ss) < 31n) ? xavBit(head(ss)) : 0n)) : (((!al_truthy(airP)) && al_truthy(xavA64CspSpPushP(ins))) ? 0n : (al_truthy(xavA64CspFarX16SaveP(v, j)) ? 0n : (al_truthy(xavA64CspArenaUwPushP(v, j)) ? 0n : gm0))));
   const fm = (al_truthy(frameP) ? 0n : xavA64CspFpReads(ins));
   const g = xavA64CspFirstClob(st, gm, 0n, 31n, 0n);
   const f = xavA64CspFirstClob(st, fm, 0n, 32n, 32n);
@@ -1134,6 +1134,40 @@ function xavA64CspClobReadErr(st: readonly unknown[], ins: readonly unknown[], j
   } else {
     return null;
   }
+}
+
+/**
+ * True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+ * save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+ */
+// local
+function xavA64CspArenaUwPushP(v: readonly unknown[], j: bigint): boolean {
+  const n = al_len(v);
+  return (
+    (j >= 0n)
+      ? (
+        (j < n)
+          ? (
+            al_eq(head(al_at(v, j)), sym("stp-pre"))
+              ? al_or(
+                xavA64ArenaUwBracketP(v, j, n),
+                () => al_or(
+                  ((j >= 1n) ? xavA64ArenaUwBracketP(v, al_wrap((j - 1n)), n) : null),
+                  () => al_or(
+                    ((j >= 2n) ? xavA64ArenaUwBracketP(v, al_wrap((j - 2n)), n) : null),
+                    () => al_or(
+                      ((j >= 3n) ? xavA64ArenaUwBracketP(v, al_wrap((j - 3n)), n) : null),
+                      () => ((j >= 4n) ? xavA64ArenaUwBracketP(v, al_wrap((j - 4n)), n) : null)
+                    )
+                  )
+                )
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /**

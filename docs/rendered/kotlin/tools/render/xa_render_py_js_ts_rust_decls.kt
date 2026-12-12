@@ -59,7 +59,7 @@ fun xarTyMentionsSymNestedP(ty: Any?, tyvar: String, top: Boolean): Boolean {
         }
         (pairp(ty) && symbolp(ty.first)) -> {
             val (_isb, hn) = xarStripBang(stringDowncase(ty.first.toString()))
-            if (xarStrEq2(hn, "fn", "function") != null) {
+            if ((xarStrEq2(hn, "fn", "function")) != null) {
                 val args = ty.second
                 return ((pairp(args) && xarTyListMentionsSymP(args.first, tyvar)) ||
                     (pairp(args) && pairp(args.second) && xarTyMentionsSymNestedP(cadr(args), tyvar, null)))
@@ -225,7 +225,7 @@ fun xarTsExtFwdDecls(mlows: Any?, tkey: String, stbl: Any?, kw: Any?, acc: XarSt
             tkey,
             stbl,
             kw,
-            if (xarTraitOwnsMethodP(tkey, mlow, stbl) != null) Pair("export let " + xarSanitizeIdent(mlow, "ts", kw) + ": any;\n", acc) else acc
+            if ((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null) Pair("export let " + xarSanitizeIdent(mlow, "ts", kw) + ": any;\n", acc) else acc
         )
     }
 }
@@ -282,7 +282,7 @@ fun xarRenderTraitEnv(f: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                 }
                 else -> {
                     val recs = xarTraitImplRecs(tkey, stbl)
-                    val fwd = if (recs != null && !(xarTraitHasImplInModP(cm, recs) != null)) xarRustTraitForwarders(tkey, env, stbl) else ""
+                    val fwd = if (recs != null && !((xarTraitHasImplInModP(cm, recs)) != null)) xarRustTraitForwarders(tkey, env, stbl) else ""
                     return "// " + note + "\n" + xarT18bTraitEffComment(f, "// ") + "pub trait " + tname + (if (sups == null) "" else ": " + stringJoin(sups, " + ")) + " {\n" + body + "}\n\n" + fwd
                 }
             }
@@ -489,7 +489,7 @@ fun xarRenderImplRustItems(ds: Any?, env: Any?, stbl: Any?, acc: XarStrlist): St
 fun xarImplFnNameFor(raw: String, imod: Any?, emitMod: Any?, lang: String, kw: Any?): String {
     val base = xarSanitizeIdent(raw, lang, kw)
     when {
-        (xarStrEq2(lang, "py", "js") != null && imod != null) -> {
+        ((xarStrEq2(lang, "py", "js")) != null && imod != null) -> {
             return xarFixIdentHead(xarModFlatPfx(imod, lang, kw) + "__" + base, kw)
         }
         (lang == "ts" && imod != null && !(imod == emitMod)) -> {
@@ -506,7 +506,7 @@ fun xarImplFnNameFor(raw: String, imod: Any?, emitMod: Any?, lang: String, kw: A
 // member without being redeclared on it, since the `impl<...>` line declares them.
 fun xarRenderImplRustItemsOf(f: Any?, env: Any?, stbl: Any?): String {
     val cs = xarImplCons(f)
-    val ds = xarFilter(xarImplMembers(f), { d -> !(xarImplMemberStubP(f, d) != null) })
+    val ds = xarFilter(xarImplMembers(f), { d -> !((xarImplMemberStubP(f, d)) != null) })
     val st = if (cs == null) stbl else ((if (stbl == null) emptyMap() else stbl) + ("__outer_tparams" to cs))
     return xarRenderImplRustItems(ds, env, st, null)
 }
@@ -770,7 +770,7 @@ fun xarTkeyMod(tkey: String, stbl: Any?): Any? {
     val sl = xarLastSlashLoop(tkey, 0L, tkey.length, -1L)
     if (sl > 0L &&
         (sl + 1L) < tkey.length &&
-        xarModHasTypeP(sub(tkey, 0L, sl), sub(tkey, sl + 1L, tkey.length), stbl) != null) {
+        (xarModHasTypeP(sub(tkey, 0L, sl), sub(tkey, sl + 1L, tkey.length), stbl)) != null) {
         return sub(tkey, 0L, sl)
     } else {
         return null
@@ -979,14 +979,14 @@ fun xarImplTypeTestEx(tlab: String, vlen: Long, elem: String, vn: String, lang: 
     when {
         lang == "py" -> {
             when {
-                xarPjtrMStrIn(tlab, "int", "num", "number") != null -> {
-                    if (xarStrEq2(tlab, "num", "number") != null) {
+                (xarPjtrMStrIn(tlab, "int", "num", "number")) != null -> {
+                    if ((xarStrEq2(tlab, "num", "number")) != null) {
                         return "isinstance(" + vn + ", (int, float)) and not isinstance(" + vn + ", bool)"
                     } else {
                         return "isinstance(" + vn + ", int) and not isinstance(" + vn + ", bool)"
                     }
                 }
-                xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map") != null -> {
+                (xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map")) != null -> {
                     return xarPjtrMStrCase(
                         tlab,
                         "bool"("(" + vn + " is None or isinstance(" + vn + ", bool))"),
@@ -997,13 +997,13 @@ fun xarImplTypeTestEx(tlab: String, vlen: Long, elem: String, vn: String, lang: 
                         `else`("isinstance(" + vn + ", dict)")
                     )
                 }
-                xarPjtrMStrIn(tlab, "f64-vec", "f32-vec") != null -> {
+                (xarPjtrMStrIn(tlab, "f64-vec", "f32-vec")) != null -> {
                     return xarPyElemGuard(xarImplLenGuard("isinstance(" + vn + ", list)", vn, vlen, "py"), vn, "f64")
                 }
-                xarPjtrMStrIn(tlab, "i64-vec", "i32-vec", "u8-vec") != null -> {
+                (xarPjtrMStrIn(tlab, "i64-vec", "i32-vec", "u8-vec")) != null -> {
                     return xarPyElemGuard(xarImplLenGuard("isinstance(" + vn + ", list)", vn, vlen, "py"), vn, "i64")
                 }
-                xarPjtrMStrIn(tlab, "list", "vec", "pvec") != null -> {
+                (xarPjtrMStrIn(tlab, "list", "vec", "pvec")) != null -> {
                     return xarPyElemGuard(xarImplLenGuard("isinstance(" + vn + ", list)", vn, vlen, "py"), vn, elem)
                 }
                 vraws != null -> {
@@ -1029,14 +1029,14 @@ fun xarImplTypeTestEx(tlab: String, vlen: Long, elem: String, vn: String, lang: 
                 }
             }
         }
-        xarPjtrMStrIn(tlab, "int", "num", "number") != null -> {
-            if (xarStrEq2(tlab, "num", "number") != null) {
+        (xarPjtrMStrIn(tlab, "int", "num", "number")) != null -> {
+            if ((xarStrEq2(tlab, "num", "number")) != null) {
                 return "(typeof " + vn + " === \"bigint\" || typeof " + vn + " === \"number\")"
             } else {
                 return "typeof " + vn + " === \"bigint\""
             }
         }
-        xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map") != null -> {
+        (xarPjtrMStrIn(tlab, "bool", "i64", "f64", "str", "sym", "map")) != null -> {
             return xarPjtrMStrCase(
                 tlab,
                 "bool"("(" + vn + " === null || typeof " + vn + " === \"boolean\")"),
@@ -1047,7 +1047,7 @@ fun xarImplTypeTestEx(tlab: String, vlen: Long, elem: String, vn: String, lang: 
                 `else`(vn + " instanceof Map")
             )
         }
-        xarPjtrMStrIn(tlab, "f64-vec", "f32-vec", "i32-vec", "u8-vec") != null -> {
+        (xarPjtrMStrIn(tlab, "f64-vec", "f32-vec", "i32-vec", "u8-vec")) != null -> {
             val ct = xarPjtrMStrCase(
                 tlab,
                 "f64-vec"("Float64Array"),
@@ -1057,7 +1057,7 @@ fun xarImplTypeTestEx(tlab: String, vlen: Long, elem: String, vn: String, lang: 
             )
             return xarImplLenGuard(vn + " instanceof " + ct, vn, vlen, lang)
         }
-        xarPjtrMStrIn(tlab, "i64-vec", "list", "vec", "pvec") != null -> {
+        (xarPjtrMStrIn(tlab, "i64-vec", "list", "vec", "pvec")) != null -> {
             return xarImplLenGuard("Array.isArray(" + vn + ")", vn, vlen, lang)
         }
         vraws != null -> {
@@ -1363,7 +1363,7 @@ fun xarTraitMethodLows(tf: Any?, impls: Any?): Any? {
 // or bare identifier in TS/Rust where the enclosing namespace qualifies it.
 fun xarTraitFwdIdent(mlow: String, tmod: Any?, lang: String, kw: Any?): String {
     val base = xarSanitizeIdent(mlow, lang, kw)
-    if (tmod != null && xarStrEq2(lang, "py", "js") != null) {
+    if (tmod != null && (xarStrEq2(lang, "py", "js")) != null) {
         return xarFixIdentHead(xarModFlatPfx(tmod, lang, kw) + "__" + base, kw)
     } else {
         return base
@@ -1379,7 +1379,7 @@ fun xarRenderTraitForwardersLoop(mlows: Any?, tkey: String, tf: Any?, recs: Any?
         val mlow = mlows.first
         val tmod = xarKeyMod(tkey)
         val entries = xarImplEntriesFor(mlow, tkey, recs, lang, kw, env, emitMod, stbl, null)
-        val skip = (entries == null || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != null))
+        val skip = (entries == null || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null))
         val nm = xarTraitFwdIdent(mlow, tmod, lang, kw)
         val tsLhs = if (tsAssign && tmod != null) "(" + xarFmtModPath(tmod, "ts", kw) + " as any)." + nm else ""
         val code = run {
@@ -1469,7 +1469,7 @@ fun xarRustTraitFwdLoop(mlows: Any?, tkey: String, tf: Any?, recs: Any?, env: An
             kw,
             run {
                 when {
-                    (defs == null || !(xarTraitOwnsMethodP(tkey, mlow, stbl) != null)) -> {
+                    (defs == null || !((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null)) -> {
                         acc
                     }
                     (decls != null && defs.second == null && (xarTraitDispatchIdxs(mlow, tf)) == null) -> {
@@ -1504,7 +1504,7 @@ fun xarRustGenericForwarder(mlow: String, decl: Any?, tf: Any?, tkey: String, en
     return "// " + xarSanitizeComment(
         "Alien resolves trait method " + mlow + " statically; this view forwards through the trait bound.",
         true
-    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (if (xarStrInListP(mlow, xarTraitDefaultLows(tf)) != null) " + Clone" else "") + ">(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", null) + ") -> " + (if (hasRet != null) xarRenderTypeIn(ret, "rust", kw, env, stblTp) else "Val") + " {\n    " + xarT18bRustFwdCall(tf, tv, nm, pn) + "\n}\n\n"
+    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (if ((xarStrInListP(mlow, xarTraitDefaultLows(tf))) != null) " + Clone" else "") + ">(" + xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", null) + ") -> " + (if (hasRet != null) xarRenderTypeIn(ret, "rust", kw, env, stblTp) else "Val") + " {\n    " + xarT18bRustFwdCall(tf, tv, nm, pn) + "\n}\n\n"
 }
 
 // Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
@@ -1563,10 +1563,10 @@ fun xarTrimTrailingBlank(s: String): String {
 fun xarRenderImplEnv(f: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
     when {
         (lang == "rust" &&
-            xarT18bTkeyIsDynP(xarResolveTraitKeyEnv(xarT15ImplTrait(f).toString(), env, stbl), stbl) != null) -> {
+            (xarT18bTkeyIsDynP(xarResolveTraitKeyEnv(xarT15ImplTrait(f).toString(), env, stbl), stbl)) != null) -> {
             return xarT18bRustDynImpl(f, env, stbl)
         }
-        xarT15ImplP(f, env, stbl) != null -> {
+        (xarT15ImplP(f, env, stbl)) != null -> {
             return xarT15PjtrImpl(f, env, stbl, lang)
         }
         else -> {
@@ -1585,7 +1585,7 @@ fun xarRenderImplEnv(f: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
             val note = xarSanitizeComment("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")", true)
             val recs = xarTraitImplRecs(tkey, stbl)
             val isLast = xarImplIsLastRecP(f, cm, recs)
-            val rsEmitFwd = if (hasTrait != null) (cm == tmod && xarImplIsLastInModP(f, cm, tmod, recs) != null) else isLast
+            val rsEmitFwd = if (hasTrait != null) (cm == tmod && (xarImplIsLastInModP(f, cm, tmod, recs)) != null) else isLast
             val fwd = run {
                 when {
                     lang == "rust" -> {
@@ -2071,7 +2071,7 @@ fun xarRenderImportIn(args: Any?, lang: Any?, stbl: Any?): Any? {
     } else {
         val mraw = args.first.toString()
         val mlow = stringDowncase(mraw)
-        if (xarStrEq2(lang, "py", "js") != null && xarInlineModP(mlow, stbl) != null) {
+        if ((xarStrEq2(lang, "py", "js")) != null && (xarInlineModP(mlow, stbl)) != null) {
             return ""
         } else {
             val kw = xarStblKw(stbl, lang)
@@ -2099,7 +2099,7 @@ fun xarRenderImportIn(args: Any?, lang: Any?, stbl: Any?): Any? {
                     return "// import " + xarSanitizeComment(mraw + ap + op, null) + "\n\n"
                 }
                 lang == "ts" -> {
-                    if (xarInlineModP(mlow, stbl) != null) {
+                    if ((xarInlineModP(mlow, stbl)) != null) {
                         val mp = xarFmtModPath(mraw, "ts", kw)
                         when {
                             onlyL != null -> {
@@ -2109,7 +2109,7 @@ fun xarRenderImportIn(args: Any?, lang: Any?, stbl: Any?): Any? {
                             hasAl != null -> {
                                 val alLow = stringDowncase(alias.toString())
                                 val alId = xarSanitizeIdent(alias.toString(), "ts", kw)
-                                if (xarInlineModRootP(alLow, stbl) != null) {
+                                if ((xarInlineModRootP(alLow, stbl)) != null) {
                                     return "// local namespace alias " + xarSanitizeComment(alias.toString(), null) + " -> " + mp + "\n\n"
                                 } else {
                                     return "import " + alId + " = " + mp + ";\n\n"
@@ -2141,11 +2141,11 @@ fun xarRenderImportIn(args: Any?, lang: Any?, stbl: Any?): Any? {
                 }
                 else -> {
                     val mp0 = xarFmtModPath(mraw, "rust", kw)
-                    val mp = if (xarInlineModP(mlow, stbl) != null) "crate::" + mp0 else mp0
+                    val mp = if ((xarInlineModP(mlow, stbl)) != null) "crate::" + mp0 else mp0
                     when {
                         onlyL != null -> {
                             val acmt = if (hasAl != null) " // as " + xarSanitizeComment(alias.toString(), null) else ""
-                            val rsOnly = if (xarInlineModP(mlow, stbl) != null && stbl != null && stbl.containsKey("__has_traits")) xarRustOnlySyms(onlys, mlow, stbl, kw, null) else onlyL
+                            val rsOnly = if ((xarInlineModP(mlow, stbl)) != null && stbl != null && stbl.containsKey("__has_traits")) xarRustOnlySyms(onlys, mlow, stbl, kw, null) else onlyL
                             return "use " + mp + "::{" + stringJoin(rsOnly, ", ") + "};" + acmt + "\n\n"
                         }
                         hasAl != null -> {
@@ -2220,10 +2220,10 @@ fun xarCollectTopDefsLoop(forms: Any?, lang: Any?, kw: Any?, curmod: Any?, used:
                     val (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
                     val baseFn = xarSanitizeIdent(fraw, lang, kw)
                     val u1 = (used + (baseFn to true))
-                    val u2 = if (curmod != null && xarStrEq2(lang, "py", "js") != null) (u1 + (xarFixIdentHead(xarModFlatPfx(curmod, lang, kw) + "__" + baseFn, kw) to true)) else u1
+                    val u2 = if (curmod != null && (xarStrEq2(lang, "py", "js")) != null) (u1 + (xarFixIdentHead(xarModFlatPfx(curmod, lang, kw) + "__" + baseFn, kw) to true)) else u1
                     return xarCollectTopDefsLoop(rem, lang, kw, curmod, u2)
                 }
-                (hn == "module" && flen >= 2L && symbolp(cadr(f)) && xarStrEq2(lang, "py", "js") != null) -> {
+                (hn == "module" && flen >= 2L && symbolp(cadr(f)) && (xarStrEq2(lang, "py", "js")) != null) -> {
                     val mlow = stringDowncase(cadr(f).toString())
                     val u1 = xarCollectModFlatDefs(cddr(f), lang, kw, mlow, used)
                     return xarCollectTopDefsLoop(rem, lang, kw, curmod, u1)
@@ -2338,7 +2338,7 @@ fun xarRenderDocblockLines(lines: Any?, lang: Any?): Any? {
         (lang == "rust" || lang == "cpp" || lang == "swift") -> {
             return xarRenderDocPrefixLoop(lines, "/// ", "///\n", null)
         }
-        xarStrEq2(lang, "go", "kotlin") != null -> {
+        (xarStrEq2(lang, "go", "kotlin")) != null -> {
             return xarRenderDocPrefixLoop(lines, "// ", "//\n", null)
         }
         lang == "erl" -> {
@@ -2372,7 +2372,7 @@ fun xarTsExtImportP(f: Any?, stbl: Any?): Any? {
         f.first.toString() == "import" &&
         pairp(f.second) &&
         symbolp(cadr(f)) &&
-        !(xarInlineModP(stringDowncase(cadr(f).toString()), stbl) != null))
+        !((xarInlineModP(stringDowncase(cadr(f).toString()), stbl)) != null))
 }
 
 // Recursively hoist external ES `import` declarations out of a TypeScript `(module ...)` (including
@@ -2384,7 +2384,7 @@ fun xarTsHoistModImports(forms: Any?, stbl: Any?, annotate: Any?, seen: Any?, ac
         val f = forms.first
         val rem = forms.second
         when {
-            xarTsExtImportP(f, stbl) != null -> {
+            (xarTsExtImportP(f, stbl)) != null -> {
                 val (code, seen2) = xarTsRenderExtImportSeen(f.second, stbl, seen)
                 if (code.size == 0L) {
                     return xarTsHoistModImports(rem, stbl, annotate, seen2, acc)
@@ -2515,7 +2515,7 @@ fun xarTsSeedTopTaken(forms: Any?, kw: Any?, stbl: Any?, taken: Any?): Any? {
                 (hn == "import" &&
                     flen >= 2L &&
                     symbolp(cadr(f)) &&
-                    xarInlineModP(stringDowncase(cadr(f).toString()), stbl) != null) -> {
+                    (xarInlineModP(stringDowncase(cadr(f).toString()), stbl)) != null) -> {
                     val (hasAl, alias, hasOn, onlys) = xarParseImportOpts(cddr(f), null, null, null, null)
                     val t2 = run {
                         when {
@@ -2539,7 +2539,7 @@ fun xarTsSeedTopTaken(forms: Any?, kw: Any?, stbl: Any?, taken: Any?): Any? {
                     val (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
                     return xarTsSeedTopTaken(rem, kw, stbl, (taken + (xarSanitizeIdent(fraw, "ts", kw) to true)))
                 }
-                (xarStrEq2(hn, "defstruct", "struct") != null &&
+                ((xarStrEq2(hn, "defstruct", "struct")) != null &&
                     flen >= 2L &&
                     (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                     val (_ssym, sraw, _tps) = xarSplitTypeHdr(cadr(f))
@@ -2588,7 +2588,7 @@ fun xarTsPrescanImportsLoop(forms: Any?, kw: Any?, stbl: Any?, taken: Any?): Any
         val f = forms.first
         val rem = forms.second
         when {
-            xarTsExtImportP(f, stbl) != null -> {
+            (xarTsExtImportP(f, stbl)) != null -> {
                 val mraw = cadr(f).toString()
                 val mlow = stringDowncase(mraw)
                 val (hasAl, alias, hasOn, onlys) = xarParseImportOpts(cddr(f), null, null, null, null)
@@ -3026,7 +3026,7 @@ fun xarTopDeclFormP(f: Any?): Any? {
                 flen >= 3L &&
                 xarFnHdrP(cadr(f)) != null) ||
             (hn == "defmacro" && flen >= 3L && symbolp(cadr(f))) ||
-            (xarStrEq2(hn, "defstruct", "struct") != null &&
+            ((xarStrEq2(hn, "defstruct", "struct")) != null &&
                 flen >= 2L &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) ||
             (hn == "data" && flen >= 2L && (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) ||
@@ -3060,7 +3060,7 @@ fun xarRenderTopFormEnv(f: Any?, env: Any?, stbl: Any?, lang: Any?, annotate: An
                 (hn == "defmacro" && flen >= 3L && symbolp(cadr(f))) -> {
                     return xarRenderDefunEnvEx(f, null, true, env, stbl, lang)
                 }
-                (xarStrEq2(hn, "defstruct", "struct") != null &&
+                ((xarStrEq2(hn, "defstruct", "struct")) != null &&
                     flen >= 2L &&
                     (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                     return xarRenderDefstructEnv(f, env, stbl, lang)
@@ -3084,7 +3084,7 @@ fun xarRenderTopFormEnv(f: Any?, env: Any?, stbl: Any?, lang: Any?, annotate: An
                     return xarRenderExportC(f, env, lang)
                 }
                 hn == "import" -> {
-                    if (lang == "ts" && xarEnvCurmod(env) != null && xarTsExtImportP(f, stbl) != null) {
+                    if (lang == "ts" && xarEnvCurmod(env) != null && (xarTsExtImportP(f, stbl)) != null) {
                         return ""
                     } else {
                         return xarRenderImportIn(f.second, lang, stbl)
@@ -3103,7 +3103,7 @@ fun xarRenderTopFormEnv(f: Any?, env: Any?, stbl: Any?, lang: Any?, annotate: An
                 lang == "rust" -> {
                     return "pub fn al_toplevel() {\n" + xarRenderStmts(listOf(f), "void", 1L, env, stbl, "rust", null) + "}\n\n"
                 }
-                (xarStrEq2(lang, "js", "ts") != null && xarStmtNeedsBlockP(f, null) != null) -> {
+                ((xarStrEq2(lang, "js", "ts")) != null && (xarStmtNeedsBlockP(f, null)) != null) -> {
                     return "{\n" + xarRenderStmts(listOf(f), "void", 1L, env, stbl, lang, null) + "}\n\n"
                 }
                 else -> {
@@ -3145,7 +3145,7 @@ fun xarRenderTopLoopEnvFull(forms: Any?, stbl: Any?, lang: Any?, annotate: Any?,
         when {
             (lang == "rust" && !(xarTopDeclFormP(f) != null)) -> {
                 val ann = if (annotate != null) "    " + xarAnnotateLine(f, "rust") else ""
-                val st0 = if (xarStmtNeedsBlockP(f, null) != null) "    {\n" + xarRenderStmts(listOf(f), "void", 2L, env, stbl, "rust", null) + "    }\n" else xarRenderStmts(listOf(f), "void", 1L, env, stbl, "rust", null)
+                val st0 = if ((xarStmtNeedsBlockP(f, null)) != null) "    {\n" + xarRenderStmts(listOf(f), "void", 2L, env, stbl, "rust", null) + "    }\n" else xarRenderStmts(listOf(f), "void", 1L, env, stbl, "rust", null)
                 return xarRenderTopLoopEnvFull(
                     forms.second,
                     stbl,
@@ -3160,7 +3160,7 @@ fun xarRenderTopLoopEnvFull(forms: Any?, stbl: Any?, lang: Any?, annotate: Any?,
                     acc
                 )
             }
-            (isTopTs != null && isImp != null && xarTsExtImportP(f, stbl) != null) -> {
+            (isTopTs != null && isImp != null && (xarTsExtImportP(f, stbl)) != null) -> {
                 val (code, seen2) = xarTsRenderExtImportSeen(f.second, stbl, seen)
                 if (code.size == 0L) {
                     return xarRenderTopLoopEnvFull(

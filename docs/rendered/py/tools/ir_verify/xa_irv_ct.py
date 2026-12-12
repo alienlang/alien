@@ -1291,7 +1291,11 @@ def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
     fl = xcb_simd_float_p(op)
     three = xcb_simd_three_p(op)
     d = al_wrap((16 + nth(1, ins)))
-    avs = ([xcb_reg(st, nth(2, ins))] if al_num_eq(op, 79) else ([xcb_reg(st, al_wrap((16 + nth(2, ins))))] if (al_num_eq(op, 80) or al_num_eq(op, 84) or al_num_eq(op, 132) or al_num_eq(op, 93)) else ([xcb_reg(st, d), xcb_reg(st, nth(2, ins))] if al_num_eq(op, 92) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, d)] if al_num_eq(op, 94) else ([xcb_reg(st, al_wrap((16 + nth(2, ins))))] if (al_num_eq(op, 152) or
+    avs = ([xcb_reg(st, nth(2, ins))] if (al_num_eq(op, 79) or al_num_eq(op, 259)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins))))] if (al_num_eq(op, 80) or
+        al_num_eq(op, 84) or
+        al_num_eq(op, 132) or
+        al_num_eq(op, 93) or
+        al_num_eq(op, 260)) else ([xcb_reg(st, d), xcb_reg(st, nth(2, ins))] if al_num_eq(op, 92) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, d)] if al_num_eq(op, 94) else ([xcb_reg(st, al_wrap((16 + nth(2, ins))))] if (al_num_eq(op, 152) or
         al_num_eq(op, 164) or
         al_num_eq(op, 165) or
         al_num_eq(op, 166) or
@@ -1301,7 +1305,12 @@ def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
         al_num_eq(op, 133) or
         al_num_eq(op, 214) or
         al_num_eq(op, 225) or
-        al_num_eq(op, 226)) else ([xcb_reg(st, d)] if al_num_eq(op, 220) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))])))))))))
+        al_num_eq(op, 226) or
+        al_num_eq(op, 253) or
+        al_num_eq(op, 254) or
+        al_num_eq(op, 255) or
+        al_num_eq(op, 256) or
+        al_num_eq(op, 258)) else ([xcb_reg(st, d)] if al_num_eq(op, 220) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))])))))))))
     avs2 = xav_list_fold(
         (lambda acc, v: (cons(xcb_reg(st, v), acc) if numberp(v) else cons(v, acc))),
         None,
@@ -1315,14 +1324,23 @@ def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
     )
     dst = (
         nth(1, ins)
-        if (al_num_eq(op, 80) or al_num_eq(op, 84) or al_num_eq(op, 132) or al_num_eq(op, 93))
+        if (al_num_eq(op, 80) or
+            al_num_eq(op, 84) or
+            al_num_eq(op, 132) or
+            al_num_eq(op, 93) or
+            al_num_eq(op, 260))
         else d
     )
     if al_num_eq(op, 91):
         return (c1, xcb_set_flags(st, xct_s(r), None), 0, None)
     elif al_num_eq(op, 94):
         return (c1, xcb_set(st, dst, xct_join(head(avs2), nth(1, avs2))), 0, None)
-    elif (al_num_eq(op, 79) or al_num_eq(op, 80) or al_num_eq(op, 152) or al_num_eq(op, 164)):
+    elif (al_num_eq(op, 79) or
+        al_num_eq(op, 80) or
+        al_num_eq(op, 152) or
+        al_num_eq(op, 164) or
+        al_num_eq(op, 259) or
+        al_num_eq(op, 260)):
         return (c1, xcb_set(st, dst, head(avs2)), 0, None)
     else:
         return (c1, xcb_set(st, dst, r), 0, None)
@@ -1388,7 +1406,31 @@ def xcb_fma_p(op: int) -> bool:
 def xcb_simd_three_p(op: int) -> bool:
     return xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
+        [
+            108,
+            109,
+            110,
+            113,
+            123,
+            124,
+            125,
+            129,
+            130,
+            131,
+            161,
+            162,
+            172,
+            174,
+            175,
+            176,
+            212,
+            213,
+            249,
+            250,
+            251,
+            252,
+            257
+        ]
     )
 
 # Modeled SIMD register opcodes.
@@ -1445,7 +1487,14 @@ def xcb_simd_op_p(op: int) -> bool:
                     239,
                     240,
                     241,
-                    242
+                    242,
+                    253,
+                    254,
+                    255,
+                    256,
+                    258,
+                    259,
+                    260
                 ]
             )
         )

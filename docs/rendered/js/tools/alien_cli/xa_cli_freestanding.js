@@ -1065,6 +1065,17 @@ function xacLeanAlienSPreErr(opts) {
     );
   } else if (((!(outP === null)) && ((al_len(outP) === 0n) || al_truthy(xacHasBadPathCtrlP(outP))))) {
     return cons("lean", ("invalid --out path: " + outP));
+  } else if (((!(outP === null)) &&
+    (!(al_truthy((opts.get("check") ?? null)))) &&
+    (!(xacPathSymlinkHit(outP) === null)))) {
+    return cons("lean", ("Security error: refusing symlinked --out path: " + xacPathSymlinkHit(outP)));
+  } else if (((!(outP === null)) &&
+    (!(al_truthy((opts.get("check") ?? null)))) &&
+    al_truthy((() => {
+      const st = xacTryStat(outP);
+      return (al_truthy(st) ? nth(3n, st) : null);
+    })()))) {
+    return cons("lean", ("--out path is a directory: " + outP));
   } else if (((!(fileP === null)) && (!(outP === null)) && al_truthy(xacFsPathsAliasP(fileP, outP)))) {
     return cons("lean", ("path alias: --file and --out refer to the same path (" + fileP + ")"));
   } else if (((!(srcs === null)) && (!(outP === null)) && (!(xacLeanSourcesAliasErr(srcs, outP) === null)))) {

@@ -152,7 +152,7 @@ func xaDwaClsLdst(_ w: Any?) -> Any? {
         let pair = (w & 973078528) == 671088640
         let wb = ((rn == 29 || rn == 31) ? xaDwaLdstWbP(w, pair) : nil)
         let wFp = ((rn == 29 && wb != nil) ||
-            ((rt == 29 || rt2 == 29 || (rs & 30) == 28) && xaDwaLdstWritesX29P(w, pair) != nil))
+            ((rt == 29 || rt2 == 29 || (rs & 30) == 28) && (xaDwaLdstWritesX29P(w, pair)) != nil))
         let wSp = (rn == 31 && wb != nil)
         if (w & 4290805759) == 2843769853 {
             return xaDwcPk(4, 19, -8 * xaDwaSext((w >> 15) & 127, 7))
@@ -233,11 +233,11 @@ func xaDwaMarkCallBrackets(_ evs: Any?, _ fnlen: Any?, _ tgts: Any?, _ acc: Any?
             e1.0 == (p0 + 4) &&
             xaDwcPkKind(e1.1) == 18 &&
             xaDwcEvTarget(e1, fnlen, true) < 0 &&
-            !(xaDwcCsTargetInP(tgts, p0 + 4) != nil) &&
+            !((xaDwcCsTargetInP(tgts, p0 + 4)) != nil) &&
             e2.0 == (p0 + 8) &&
             xaDwcPkKind(e2.1) == 20 &&
             xaDwcPkArg(e2.1) == 16 &&
-            !(xaDwcCsTargetInP(tgts, p0 + 8) != nil)) {
+            !((xaDwcCsTargetInP(tgts, p0 + 8)) != nil)) {
             return xaDwaMarkCallBrackets(r2.1, fnlen, tgts, ((e2.0, xaDwcPk(4, 22, 16)), (e1, (e0, acc))))
         } else {
             return xaDwaMarkCallBrackets(r1, fnlen, tgts, (e0, acc))
@@ -310,7 +310,7 @@ func xaDwaCsRec(_ r: Any?, _ slot: Any?, _ p: Any?, _ dirty: Any?, _ st: Any?) -
     } else {
         let seen = st[0]
         let acc = st[1]
-        if xaDwaCsSlotUsedP(acc, slot) != nil {
+        if (xaDwaCsSlotUsedP(acc, slot)) != nil {
             return "clobber"
         } else if (xaDwaCsRegP(r) != nil &&
             slot > 0 &&
@@ -351,7 +351,7 @@ func xaDwaCsStore(_ w: Any?, _ p: Any?, _ fpD: Any?, _ spD: Any?, _ dirty: Any?,
 /// Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
 /// tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
 func xaDwaCsWalk(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ p: Any?, _ fpD: Any?, _ spD: Any?, _ tgts: Any?, _ left: Any?, _ dirty: Any?, _ st: Any?) -> Any? {
-    if (p >= fnlen || left <= 0 || xaDwcCsTargetInP(tgts, p) != nil) {
+    if (p >= fnlen || left <= 0 || (xaDwcCsTargetInP(tgts, p)) != nil) {
         if st[1] == nil {
             return nil
         } else {
@@ -417,11 +417,11 @@ func xaDwaCsScan(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ evs: Any?, _ tgts: Any
     } else {
         let p0 = stp.0
         let n = xaDwcPkArg(stp.1)
-        if !(xaDwaPreCleanP(s, off, 0, p0) != nil) {
+        if !((xaDwaPreCleanP(s, off, 0, p0)) != nil) {
             return nil
         } else {
             let p1 = p0 + 4
-            let hasFp = (p1 < fnlen && !(xaDwcCsTargetInP(tgts, p1) != nil) && xaDwaWord(s, off + p1) == 2432697341)
+            let hasFp = (p1 < fnlen && !((xaDwcCsTargetInP(tgts, p1)) != nil) && xaDwaWord(s, off + p1) == 2432697341)
             return xaDwaCsWalk(
                 s,
                 off,

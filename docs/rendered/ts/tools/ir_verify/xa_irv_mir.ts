@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1107,11 +1107,36 @@ function xavAmirCheckD4aIsa(ins: unknown, fnName: string, idx: bigint, strictP: 
   }
 }
 
+/** Validate 128-bit lane-selector AVX2 opcodes `257` (`vinserti128 y, y, x, 0|1`) and `258` (`vextracti128 x, y, 0|1`). */
+// local
+function xavAmirCheckAvx2Lane(ins: unknown, fnName: string, idx: bigint, op: bigint, alen: bigint): string | null {
+  if ((op === 257n)) {
+    if (((alen === 5n) &&
+      al_truthy(xavRegOkP(xavI1(ins))) &&
+      al_truthy(xavRegOkP(xavI2(ins))) &&
+      al_truthy(xavRegOkP(xavI3(ins))) &&
+      al_truthy(fixnump(xavI4(ins))) &&
+      ((xavI4(ins) === 0n) || (xavI4(ins) === 1n)))) {
+      return null;
+    } else {
+      return (fnName + "@" + al_str(idx) + ": invalid vinserti128 operand in op 257");
+    }
+  } else if (((alen === 4n) &&
+    al_truthy(xavRegOkP(xavI1(ins))) &&
+    al_truthy(xavRegOkP(xavI2(ins))) &&
+    al_truthy(fixnump(xavI3(ins))) &&
+    ((xavI3(ins) === 0n) || (xavI3(ins) === 1n)))) {
+    return null;
+  } else {
+    return (fnName + "@" + al_str(idx) + ": invalid vextracti128 operand in op 258");
+  }
+}
+
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
  * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
  * minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
- * SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
+ * SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
  * probe 182); label ops route to `xav-amir-check-inst-labels`.
  */
 export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: bigint, localLbls: ReadonlyMap<string, V>, fnEntries: XaiStrSet, codeLbls: XaiStrSet, strictP: boolean, bopts: unknown): unknown {
@@ -1122,12 +1147,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 248n) ||
+      (op > 260n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..248: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..260: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1164,6 +1189,9 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 170n:
         case 173n:
         case 214n:
+        case 256n:
+        case 259n:
+        case 260n:
         {
           if (((alen === 3n) && al_truthy(xavRegOkP(xavI1(ins))) && al_truthy(xavRegOkP(xavI2(ins))))) {
             return null;
@@ -1213,6 +1241,10 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 176n:
         case 212n:
         case 213n:
+        case 249n:
+        case 250n:
+        case 251n:
+        case 252n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1437,6 +1469,9 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 155n:
         case 157n:
         case 239n:
+        case 253n:
+        case 254n:
+        case 255n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1448,6 +1483,11 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
           } else {
             return (fnName + "@" + al_str(idx) + ": invalid SSE/SSSE3 xxi imm8 operand in op " + al_str(op));
           }
+        }
+        case 257n:
+        case 258n:
+        {
+          return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen);
         }
         case 161n:
         case 162n:
@@ -2734,7 +2774,7 @@ function xavAmirNhrScanInsts(insts: readonly unknown[], idx: bigint, blkStart: b
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 248n) ||
+      (op > 260n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
@@ -4406,6 +4446,7 @@ export function xavAmirEscapeSrc(ins: readonly unknown[]): bigint {
     case 71n:
     case 79n:
     case 92n:
+    case 259n:
     {
       return xavI2(ins);
     }
@@ -4464,7 +4505,7 @@ export function xavAmirEscapeErr(ins: readonly unknown[], rsp: bigint, framed: b
     return "";
   } else if ((head(ins) === 18n)) {
     return "frame-derived address escapes through push";
-  } else if (((head(ins) === 79n) || (head(ins) === 92n))) {
+  } else if (((head(ins) === 79n) || (head(ins) === 92n) || (head(ins) === 259n))) {
     return "frame-derived address escapes into an XMM register";
   } else {
     return "frame-derived address escapes through a memory store";
@@ -4496,7 +4537,7 @@ export function xavAmirTcEscapeErr(ins: readonly unknown[], fpm: XaiFpMap): stri
       return "";
     } else if ((op === 18n)) {
       return "thread-context address escapes through push";
-    } else if (((op === 79n) || (op === 92n))) {
+    } else if (((op === 79n) || (op === 92n) || (op === 259n))) {
       return "thread-context address escapes into an XMM register";
     } else {
       return "thread-context address escapes through a memory store";
@@ -5363,6 +5404,7 @@ function xavAmirLlblStep(ins: readonly unknown[], prevIns: unknown, fpm: XaiFpMa
   })() : ((op === 53n) ? ((m0 & ((2051n ^ 65535n) & 65535n)) | 2n) : (((m0 === 0n) || (wmask === 0n)) ? m0 : (((op === 9n) || (op === 59n)) ? m0 : (((op === 4n) ||
     (op === 80n) ||
     (op === 93n) ||
+    (op === 260n) ||
     al_truthy(xavAmirSetccZextP(ins, prevIns)) ||
     (((op === 24n) || (op === 27n) || (op === 163n)) && al_equal(nth(1n, ins), nth(2n, ins)))) ? (m0 & ((wmask ^ 65535n) & 65535n)) : ((((op === 11n) && al_truthy(xavAmirStaticTagP(prevIns, nth(1n, ins), nth(2n, ins), codeLbls))) ||
     ((op === 14n) && al_truthy(xavAmirStaticTagP(prevIns, nth(2n, ins), nth(3n, ins), codeLbls)))) ? (m0 & ((wmask ^ 65535n) & 65535n)) : ((op === 1n) ? (() => {
@@ -5620,7 +5662,7 @@ function xavAmirElblEscapeErr(ins: readonly unknown[], be: unknown, tcbp: unknow
     const op = head(ins);
     if (((src < 0n) || ((al_map_get_or(fpm, 37n, 0n) & xavBitm(src)) === 0n))) {
       return "";
-    } else if (((op === 79n) || (op === 92n))) {
+    } else if (((op === 79n) || (op === 92n) || (op === 259n))) {
       return "rip-relative label address escapes into an XMM register";
     } else if (((op === 18n) || (!(be === null)))) {
       return "rip-relative label address escapes into a frame slot";

@@ -619,7 +619,7 @@ func xaXaoAeRelDiagCached(_ sym: String, _ oi: Int64, _ obj: [Any], _ ctx: [Any]
         }
     } else {
         let (lay, lc1) = xaXaoAeX64LayoutCached(oi, obj, lcache)
-        let derr = (lay[0] != nil || xaXaoAeX64Direct(lay[1], trels, oid, sym) != nil)
+        let derr = (lay[0] != nil || (xaXaoAeX64Direct(lay[1], trels, oid, sym)) != nil)
         if derr != nil {
             return (derr, lc1)
         } else {
@@ -691,7 +691,7 @@ func xaXaoAbiEntryCheckAt(_ text: String, _ pos: Int64) -> Bool {
 
 /// True unless line `[s, e)` of an interface is an `M` line naming an `abi-entry` that is not one valid record.
 func xaXaoAeLineOkP(_ text: String, _ s: Int64, _ e: Int64) -> Bool {
-    let mP = ((e - s) > 2 && stringEqAt(text, s, "M ") != nil)
+    let mP = ((e - s) > 2 && (stringEqAt(text, s, "M ")) != nil)
     let body = (mP != nil ? xalXifUnescLine(text, s + 2, e) : nil)
     let r = (stringp(body) ? tryParseLisp(body) : nil)
     let fs = ((vecp(r) && r[0] == "ok") ? r[1] : nil)
@@ -975,7 +975,7 @@ func xaXaoAbiEntryObjRels(_ rbin: String, _ pos: Int64, _ n: Int64, _ oi: Int64,
         return (nil, lcache)
     } else {
         let (sym, npos) = xalReadStrAt(rbin, pos)
-        if stringEqAt(sym, 0, "__air_w_") != nil {
+        if (stringEqAt(sym, 0, "__air_w_")) != nil {
             let (err, lc1) = xaXaoAeRelDiagCached(sym, oi, obj, ctx, lcache)
             if err != nil {
                 return (err, lc1)

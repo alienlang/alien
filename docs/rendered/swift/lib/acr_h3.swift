@@ -808,7 +808,7 @@ enum AcrH3 {
             let typeOk = Qw.vlqOk(wire, off, size)
             let ft = (typeOk != nil ? Qw.vlqAt(wire, off) : -1)
             let lo = (typeOk != nil ? off + Qw.vlqSizeAt(wire, off) : off)
-            let lenOk = (typeOk != nil && Qw.vlqOk(wire, lo, size) != nil)
+            let lenOk = (typeOk != nil && (Qw.vlqOk(wire, lo, size)) != nil)
             let p = (lenOk != nil ? lo + Qw.vlqSizeAt(wire, lo) : off)
             let n = (lenOk != nil ? Qw.vlqAt(wire, lo) : 0)
             let rem = (ignorableFrame(ft, n) ? left - 1 : left)
@@ -1058,7 +1058,7 @@ enum AcrH3 {
             let typeOk = Qw.vlqOk(b, start, Int64(b.count))
             let ty = (typeOk != nil ? Qw.vlqAt(b, start) : -1)
             let lo = (typeOk != nil ? start + Qw.vlqSizeAt(b, start) : start)
-            let lenOk = (typeOk != nil && Qw.vlqOk(b, lo, Int64(b.count)) != nil)
+            let lenOk = (typeOk != nil && (Qw.vlqOk(b, lo, Int64(b.count))) != nil)
             if (reqForbidden(ty) || (!(lenOk != nil) && (Int64(b.count) - lo) >= 8)) {
                 return H3Scan(ft: -2, rem: 0, data: n, hb: "", left: left, hdrs: hdrs, phase: phase)
             } else if lenOk != nil {
@@ -3072,7 +3072,7 @@ enum AcrH3 {
             return nil
         } else {
             let ctl = Q.quicOpenStream(c, nil)
-            if (ctl < 0 || !(Q.quicStreamSend(c, ctl, controlPreface(qc, qb), nil) != nil)) {
+            if (ctl < 0 || !((Q.quicStreamSend(c, ctl, controlPreface(qc, qb), nil)) != nil)) {
                 Q.quicClose(c, 258, "control stream")
                 return nil
             } else {

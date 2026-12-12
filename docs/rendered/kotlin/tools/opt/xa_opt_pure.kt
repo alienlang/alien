@@ -501,11 +501,11 @@ fun xaoBindVarSym(b: Any?): Any? {
         (symbolp(b.first) && !xaoRestKwP(b.first)) -> {
             return b.first
         }
-        (pairp(b.first) && xaoListLenEq(b.first, 2L) != null && b.first.first == null) -> {
+        (pairp(b.first) && (xaoListLenEq(b.first, 2L)) != null && b.first.first == null) -> {
             return "__xa_nil_sym"
         }
         (pairp(b.first) &&
-            xaoListLenEq(b.first, 2L) != null &&
+            (xaoListLenEq(b.first, 2L)) != null &&
             symbolp(b.first.first) &&
             !xaoRestKwP(b.first.first)) -> {
             return b.first.first
@@ -637,7 +637,7 @@ fun xaoIntvarsDelMutSyms(syms: List<Any?>, iv: XaoSymAnyMap): XaoSymAnyMap {
         if (symbolp(s)) {
             return xaoIntvarsDelMutSyms(
                 syms.second,
-                (iv + (s to if (xaoVarIsNonfixTypedP(s, iv) != null) "num" else "non-int"))
+                (iv + (s to if ((xaoVarIsNonfixTypedP(s, iv)) != null) "num" else "non-int"))
             )
         } else {
             return xaoIntvarsDelMutSyms(syms.second, iv)
@@ -1152,7 +1152,7 @@ fun xaoDefLengthClashP(params: Any?, rawret: Any?, tpset: Any?, aliases: Any?): 
 // `'nil`, `'t`, `'3`, `'"s"` and `'(a b)` are not singleton symbol types.
 private fun xaoSymLitTypeP(x: Any?): Boolean {
     return (pairp(x) &&
-        xaoListLenEq(x, 2L) != null &&
+        (xaoListLenEq(x, 2L)) != null &&
         x.first == "quote" &&
         xaoNonNilSymP(cadr(x)) != null &&
         !(cadr(x) == true) &&
@@ -1302,11 +1302,11 @@ fun xaoInlineRefineTypeP(ty: Any?, tpset: Any?, tctx: Any?): Boolean {
         xaoProperListP(ty) != null &&
         xaoNonNilSymP(ty.first) != null &&
         xaoRefineTypeFormP(ty, al, null) &&
-        run {
+        (run {
             val s = stringDowncase(ty.first.toString())
             (!(xaoDeclGenericHeadP(s, al)) &&
                 (xaoRefineBaseKnownP(s, tpset, al) || xaoBuiltinTypeCtorP(s) != null))
-        } != null)
+        }) != null)
 }
 
 // A refinement rides on a parameter, return or field declaration; a nested container position cannot discharge the
@@ -1998,8 +1998,8 @@ fun xaoTypeExprSymStep(expr: Any?, intarg: Any?, subst: Any?, visiting: Any?, de
         (s.length >= 1L && s[0] == 33L) -> {
             when {
                 (intarg == null &&
-                    ((s.length > 1L && xaoTypeFbipBaseP(sub(s, 1L, s.length)) != null) ||
-                        xaoT21aBangNewtypeP(s, curAl) != null)) -> {
+                    ((s.length > 1L && (xaoTypeFbipBaseP(sub(s, 1L, s.length))) != null) ||
+                        (xaoT21aBangNewtypeP(s, curAl)) != null)) -> {
                     return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
                 }
                 (intarg == "uarg" && xaoValidFnEffSpecCtxP(expr, epset, subst, depth)) -> {
@@ -2101,13 +2101,13 @@ fun xaoTypeExprAppStep(expr: Any?, intarg: Any?, subst: Any?, visiting: Any?, de
         s == "dyn" -> {
             val payload = xaoT18bDynTypes(args)
             return (!(payload == "bad") &&
-                xaoTypeExprLoopEffCtx(
+                (xaoTypeExprLoopEffCtx(
                     xaoPushTargsCtxAl(payload, "field", subst, visiting, depth, curAl, rem),
                     tpset,
                     epset,
                     allowUser,
                     aliases
-                ) != null)
+                )) != null)
         }
         xaoT15RecHeadP(hd) != null -> {
             val fts = xaoT15RecAppFields(expr, intarg, tpset)
@@ -2494,7 +2494,7 @@ private fun xaoExtractStructFieldsWithAliases(r2: Any?, tpset: XaoStrSet, aliase
                 pairp(f0.first) -> {
                     return f0
                 }
-                (xaoListLenEq(f0, 2L) != null &&
+                ((xaoListLenEq(f0, 2L)) != null &&
                     (xaoKnownFieldTypeP(cadr(f0)) != null ||
                         (symbolp(cadr(f0)) &&
                             run {
@@ -2534,19 +2534,19 @@ private fun xaoValidateFieldSpecsLoop(fields: Any?, tpset: Any?, epset: Any?, al
                         return xaoValidateFieldSpecsLoop(fields.second, tpset, epset, aliases, (seen + (fnm to true)))
                     }
                 }
-                (pairp(sp) && xaoListLenEq(sp, 2L) != null && xaoNonNilSymP(sp.first) != null) -> {
+                (pairp(sp) && (xaoListLenEq(sp, 2L)) != null && xaoNonNilSymP(sp.first) != null) -> {
                     val fnm = stringDowncase(sp.first.toString())
                     when {
                         (fnm.length == 0L || seen.containsKey(fnm)) -> {
                             return null
                         }
-                        xaoTypeExprLoopEffCtx(
+                        (xaoTypeExprLoopEffCtx(
                             listOf(listOf(cadr(sp), "field", null, emptyMap(), 0L, null)),
                             tpset,
                             epset,
                             true,
                             aliases
-                        ) != null -> {
+                        )) != null -> {
                             return xaoValidateFieldSpecsLoop(fields.second, tpset, epset, aliases, (seen + (fnm to true)))
                         }
                         else -> {
@@ -2636,7 +2636,7 @@ private fun xaoCollectTypeDeclsLoop(forms: Any?, aliases: Any?, decls: Any?, see
             val hd = f.first
             when {
                 hd == "type" -> {
-                    if (!(xaoProperListP(f) != null && xaoListLenEq(f, 3L) != null && xaoTypeHdrValidP(cadr(f)))) {
+                    if (!(xaoProperListP(f) != null && (xaoListLenEq(f, 3L)) != null && xaoTypeHdrValidP(cadr(f)))) {
                         return listOf(null, aliases, null, seen)
                     } else {
                         val hdr = cadr(f)
@@ -2748,20 +2748,20 @@ private fun xaoValidateTypeDeclsLoop(decls: Any?, aliases: Any?, seenVars: Any?)
         val epset = psets.second
         when {
             entry[0] == "alias" -> {
-                if (xaoTypeExprLoopEffCtx(
+                if ((xaoTypeExprLoopEffCtx(
                     listOf(listOf(entry[2], null, null, (emptyMap() + (k to true)), 0L, null)),
                     tpset,
                     epset,
                     true,
                     aliases
-                ) != null) {
+                )) != null) {
                     return xaoValidateTypeDeclsLoop(decls.second, aliases, seenVars)
                 } else {
                     return null
                 }
             }
             entry[3] == "newtype" -> {
-                if (xaoT21aValidateBase(entry[2], tpset, epset, aliases) != null) {
+                if ((xaoT21aValidateBase(entry[2], tpset, epset, aliases)) != null) {
                     return xaoValidateTypeDeclsLoop(decls.second, aliases, seenVars)
                 } else {
                     return null
@@ -3015,7 +3015,7 @@ private fun xaoRetMentionsResultLoopWith(stk: Any?, tpset: Any?, epset: Any?): A
                         stringDowncase(hd.toString()) == "result" &&
                         pairp(expr.second) &&
                         xaoProperListP(expr.second) != null &&
-                        xaoTypeExprLoopEff(xaoPushTargsTag(reverse(expr.second), true, null), tpset, epset, true) != null) -> {
+                        (xaoTypeExprLoopEff(xaoPushTargsTag(reverse(expr.second), true, null), tpset, epset, true)) != null) -> {
                         return xaoRetMentionsResultLoopWith(Pair(expr.second, rem), tpset, epset)
                     }
                     else -> {
@@ -3117,8 +3117,8 @@ fun xaoOrLooksLikePredLoop(stk: Any?, valEnv: Any?): Boolean {
                         return xaoOrLooksLikePredLoop(rem, valEnv)
                     }
                     ((hs == "vec" || hs == "!vec" || hs == "&vec") &&
-                        xaoListLenEq(e.second, 2L) != null &&
-                        xaoT21LenShapeP(nth(2L, e)) != null) -> {
+                        (xaoListLenEq(e.second, 2L)) != null &&
+                        (xaoT21LenShapeP(nth(2L, e))) != null) -> {
                         return xaoOrLooksLikePredLoop(Pair(cadr(e), rem), valEnv)
                     }
                     xaoSymLitTypeP(e) -> {
@@ -3164,7 +3164,7 @@ fun xaoOrLooksLikePredP(p0: Any?): Boolean {
 // Distinguish a refinement predicate from a nested type argument using optional `val-env` for defined predicate functions.
 fun xaoRetIsPredWithP(p0: Any?, tpset: Any?, epset: Any?, valEnv: Any?): Boolean {
     when {
-        xaoRetMentionsResultWithP(p0, tpset, epset) != null -> {
+        (xaoRetMentionsResultWithP(p0, tpset, epset)) != null -> {
             return true
         }
         (pairp(p0) &&
@@ -3293,7 +3293,7 @@ fun xaoTypeHdrEparams(hdr: Any?): Any? {
 // Split a return spec into (base-type . pred-or-nil), decoding reader float atoms and respecting parameterized containers, length-indexed vectors, effect-parameterized types, unions, pids, type/effect scopes, aliases, and defined predicate functions in `val-env`.
 fun xaoSplitRetRefinementWithCtx(rawret: Any?, tpset: Any?, epset: Any?, valEnv: Any?): Any? {
     if (pairp(rawret) &&
-        xaoListLenEq(rawret, 2L) != null &&
+        (xaoListLenEq(rawret, 2L)) != null &&
         pairp(cadr(rawret)) &&
         !(xaoFlFormP(cadr(rawret)) != null)) {
         val t0 = rawret.first
@@ -3327,7 +3327,7 @@ fun xaoSplitRetRefinementWithCtx(rawret: Any?, tpset: Any?, epset: Any?, valEnv:
                             return Pair(rawret, null)
                         }
                     }
-                    (xaoT21AnyPackedVecCtorP(ts) != null && xaoT21LenHeadP(p0, tpset, epset) != null) -> {
+                    (xaoT21AnyPackedVecCtorP(ts) != null && (xaoT21LenHeadP(p0, tpset, epset)) != null) -> {
                         return Pair(rawret, null)
                     }
                     (xaoSymBangP(t0) != null ||
@@ -3346,7 +3346,7 @@ fun xaoSplitRetRefinementWithCtx(rawret: Any?, tpset: Any?, epset: Any?, valEnv:
                             xaoEparamSymP(p0.first) != null)) -> {
                         return Pair(rawret, null)
                     }
-                    xaoTypeExprLoopEff(listOf(Pair(p0, true)), tpset, epset, true) != null -> {
+                    (xaoTypeExprLoopEff(listOf(Pair(p0, true)), tpset, epset, true)) != null -> {
                         return Pair(rawret, null)
                     }
                     else -> {
@@ -3446,7 +3446,7 @@ fun xaoDefRootClass(fhdr: Any?, prefix: Any?, body: Any?): Any? {
     if (rt == null ||
         !symbolp(rt) ||
         pairp(fhdr) ||
-        !(xaoListLenEq(body, 1L) != null) ||
+        !((xaoListLenEq(body, 1L)) != null) ||
         xaoPrefixHasEnsuresP(prefix)) {
         return null
     } else {
@@ -3582,11 +3582,11 @@ fun xaoCapNameValidP(low: Any?): Any? {
 // Validate a single capability symbol such as !io, !fs-ro, or !dyn.
 fun xaoValidCapSymP(sym: Any?): Boolean {
     return (xaoSymBangP(sym) != null &&
-        run {
+        (run {
             val raw = sym.toString()
             val low = stringDowncase(sub(raw, 1L, raw.length))
             xaoCapNameValidP(low)
-        } != null)
+        }) != null)
 }
 
 // Validate a capability symbol or an in-scope effect variable !e declared in `epset`.
@@ -3739,7 +3739,7 @@ fun xaoValidTypedBinderWithP(b: Any?, epset: Any?): Boolean {
             return true
         }
         (pairp(b) &&
-            xaoListLenEq(b, 2L) != null &&
+            (xaoListLenEq(b, 2L)) != null &&
             (b.first == null || (symbolp(b.first) && !xaoRestKwP(b.first)))) -> {
             return xaoBinderTypeOkWithP(cadr(b), epset)
         }
@@ -3788,7 +3788,7 @@ fun xaoValidRestParamWithP(p: Any?, allowRef: Boolean, tpset: Any?, epset: Any?)
             val n = xaoProperListLen(p)
             return ((n == 2L || (allowRef && n == 3L)) &&
                 xaoExpandAliasForListP(cadr(p), xaoTctxAliases(epset)) &&
-                xaoTypeExprLoopEff(listOf(Pair(cadr(p), true)), tpset, epset, true) != null)
+                (xaoTypeExprLoopEff(listOf(Pair(cadr(p), true)), tpset, epset, true)) != null)
         }
         else -> {
             return null
@@ -3808,7 +3808,7 @@ fun xaoValidDefParamWithP(p: Any?, tpset: Any?, epset: Any?): Boolean {
             val n = xaoProperListLen(p)
             return ((n == 2L || n == 3L) &&
                 !(xaoInlineRefineTypeP(cadr(p), tpset, epset)) &&
-                xaoTypeExprPWithEff(cadr(p), tpset, epset, true) != null)
+                (xaoTypeExprPWithEff(cadr(p), tpset, epset, true)) != null)
         }
         else -> {
             return null
@@ -3852,7 +3852,7 @@ fun xaoParseParamsLoop(rem: Any?, allowRef: Boolean, allowUniq: Boolean, tpset: 
                 if (pairp(rem.second) &&
                     cddr(rem) == null &&
                     xaoValidRestParamWithP(cadr(rem), allowRef, tpset, epset) &&
-                    (xaoParamSeenAdd(cadr(rem), seen)).first != null) {
+                    ((xaoParamSeenAdd(cadr(rem), seen)).first) != null) {
                     return Triple(true, reverse(acc), cadr(rem))
                 } else {
                     return Triple(null, null, null)
@@ -4018,7 +4018,7 @@ fun xaoNonzeroIntLitP(x: Any?): Any? {
 
 // Validate one let/let*/par-let binding pair `(var rhs)` or `((var T) rhs)` under type/effect scopes (allowing top-level `!unique`, rejecting `&rest` and invalid types).
 fun xaoValidLetBindWithP(b: Any?, tpset: Any?, epset: Any?): Boolean {
-    if (!(pairp(b) && xaoListLenEq(b, 2L) != null)) {
+    if (!(pairp(b) && (xaoListLenEq(b, 2L)) != null)) {
         return null
     } else {
         val lhs = b.first
@@ -4027,7 +4027,7 @@ fun xaoValidLetBindWithP(b: Any?, tpset: Any?, epset: Any?): Boolean {
                 return true
             }
             (pairp(lhs) &&
-                xaoListLenEq(lhs, 2L) != null &&
+                (xaoListLenEq(lhs, 2L)) != null &&
                 (lhs.first == null || (symbolp(lhs.first) && !xaoRestKwP(lhs.first)))) -> {
                 return xaoTypeExprPWithEff(cadr(lhs), tpset, epset, true)
             }
@@ -4283,8 +4283,8 @@ fun xaoPureExprLoopCtx(stk: Any?, impureFns: Any?, tctx: Any?): Any? {
                     return null
                 }
                 ((hd == "/" || hd == "mod") &&
-                    xaoListLenEq(expr.second, 2L) != null &&
-                    xaoNonzeroIntLitP(nth(2L, expr)) != null) -> {
+                    (xaoListLenEq(expr.second, 2L)) != null &&
+                    (xaoNonzeroIntLitP(nth(2L, expr))) != null) -> {
                     return xaoPureExprLoopCtx(xaoPushExprsSh(expr.second, sh, rem), impureFns, tctx)
                 }
                 xaoPureOpP(hd) != null -> {
@@ -4345,7 +4345,7 @@ private fun xaoExtractFieldTypes(fields: List<Any?>, acc: Any?): List<Any?> {
         val sp = fields.first
         return xaoExtractFieldTypes(
             fields.second,
-            Pair(if (pairp(sp) && xaoListLenEq(sp, 2L) != null && symbolp(sp.first)) cadr(sp) else "any", acc)
+            Pair(if (pairp(sp) && (xaoListLenEq(sp, 2L)) != null && symbolp(sp.first)) cadr(sp) else "any", acc)
         )
     }
 }
@@ -4541,7 +4541,7 @@ fun xaoScanDefunsImpurePassModA(forms: List<Any?>, modPfx: Any?, imp: XaoSymSet,
                     val hasEff = (eparams != null || xaoPrefixHasCapP(pre, epset))
                     if (pok != null &&
                         hasEff == null &&
-                        xaoPureExprLoopCtx(xaoPushExprsSh(body, sh, null), imp, tctx) != null) {
+                        (xaoPureExprLoopCtx(xaoPushExprsSh(body, sh, null), imp, tctx)) != null) {
                         return xaoScanDefunsImpurePassModA(forms.second, modPfx, imp, chg, aliases)
                     } else {
                         return xaoScanDefunsImpurePassModA(

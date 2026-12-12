@@ -242,13 +242,13 @@ func xaAirH2lLowerCarCdr(_ op: Any?, _ dsts: Any?, _ origArgs: Any?, _ args: Any
     let off = (op == "h.car" ? 7 : 15)
     let xk = xaAirH2lOpKnownKind(x, kmap, valtbl, blocks)
     let kp = (k.1 == "pair" ||
-        xaAirH2lOpIsKindP(o, kmap, "pair") != nil ||
-        xaAirH2lOpIsKindP(x, kmap, "pair") != nil)
+        (xaAirH2lOpIsKindP(o, kmap, "pair")) != nil ||
+        (xaAirH2lOpIsKindP(x, kmap, "pair")) != nil)
     let kl = (!(kp != nil) &&
         (k.1 == "list" ||
-            xaAirH2lOpIsKindP(o, kmap, "list") != nil ||
-            xaAirH2lOpIsKindP(x, kmap, "list") != nil))
-    if (!(kp != nil) && !(kl != nil) && !(xaAirH2lKindMayBeP(xk, "pair") != nil)) {
+            (xaAirH2lOpIsKindP(o, kmap, "list")) != nil ||
+            (xaAirH2lOpIsKindP(x, kmap, "list")) != nil))
+    if (!(kp != nil) && !(kl != nil) && !((xaAirH2lKindMayBeP(xk, "pair")) != nil)) {
         if xk == "nil" {
             return xaAirH2lEmitDst(dst, "val", "h.const", [["imm-nil"]], nil, st)
         } else {
@@ -510,7 +510,7 @@ private func xaAirH2lEmitFfiF64Write(_ f32P: Any?, _ args: Any?, _ origArgs: Any
     let kp = xaAirH2lArgFixP(1, nil, origArgs, args, kmap, valtbl, blocks)
     let koff = xaAirH2lArgFixP(2, nil, origArgs, args, kmap, valtbl, blocks)
     let bo = xaAirH2lEmitFfiBaseOff(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
-    let kx = (uvX != nil || xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64") != nil)
+    let kx = (uvX != nil || (xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64")) != nil)
     let fr = xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2, bo))
     let lane = (f32P != nil ? xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", [["var", fr.0]], fr.1) : fr)
     let mty = (f32P != nil ? "f32" : "f64")
@@ -707,8 +707,8 @@ func xaAirH2lEmitTvecLen(_ xOp: Any?, _ sub: Any?, _ known: Any?, _ rtn: Any?, _
 /// entry of the operand before or after substitution.
 func xaAirH2lArgKindP(_ j: Any?, _ ak: Any?, _ origArgs: Any?, _ args: Any?, _ kmap: Any?, _ kind: Any?) -> Any? {
     return (ak == kind ||
-        (j < xaListLen(origArgs) && xaAirH2lOpIsKindP(nth(j, origArgs), kmap, kind) != nil) ||
-        (j < xaListLen(args) && xaAirH2lOpIsKindP(nth(j, args), kmap, kind) != nil))
+        (j < xaListLen(origArgs) && (xaAirH2lOpIsKindP(nth(j, origArgs), kmap, kind)) != nil) ||
+        (j < xaListLen(args) && (xaAirH2lOpIsKindP(nth(j, args), kmap, kind)) != nil))
 }
 
 /// Header subtag of a typed vector or map kind whose length `rt_b_len` reads at +3, else nil.
@@ -1013,16 +1013,16 @@ private func xaAirH2lStrByteIdxP(_ idxOp: Any?, _ valtbl: Any?) -> Any? {
 /// True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
 private func xaAirH2lIdxNonnegP(_ idxOp: Any?, _ constK: Any?, _ valtbl: Any?) -> Any? {
     return (constK != nil ||
-        xaAirH2lStrByteIdxP(idxOp, valtbl) != nil ||
+        (xaAirH2lStrByteIdxP(idxOp, valtbl)) != nil ||
         (xaAirVOpTag(idxOp) == "var" &&
-            xaAirH2lFactsNonnegP(xaAirVValFacts(xaAirVOpArg1(idxOp), valtbl)) != nil))
+            (xaAirH2lFactsNonnegP(xaAirVValFacts(xaAirVOpArg1(idxOp), valtbl))) != nil))
 }
 
 /// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
 /// with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
 /// `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
 func xaAirH2lEmitVecRef(_ vOp: Any?, _ idxOp: Any?, _ isI64Idx: Any?, _ knownFixIdx: Any?, _ nonnegIdx: Any?, _ knownVecNew: Any?, _ knownVec: Any?, _ constK: Any?, _ cviInb: Any?, _ cviFix: Any?, _ dst: Any?, _ st: Any?) -> Any? {
-    let inb = (cviInb != nil || ((constK != nil || !(isI64Idx != nil)) && xaAirH2lVsInbP(dst, st) != nil))
+    let inb = (cviInb != nil || ((constK != nil || !(isI64Idx != nil)) && (xaAirH2lVsInbP(dst, st)) != nil))
     let efacts = (cviFix != nil ? ["fix"] : nil)
     if (knownVecNew != nil && inb != nil && constK != nil) {
         return xaAirH2lEmitFacts(
@@ -1309,7 +1309,7 @@ func xaAirH2lShortStrConst(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ dkmap
             let inst = xaAirVInstAt(xaAirBlkInsts(xaAirVBlkAt(blocks, nth(3, ve))), nth(4, ve))
             let iargs = xaAirInstArgs(inst)
             let s = ((pairp(iargs) && xaAirVOpTag(iargs.0) == "imm-data") ? xaSbGetVal("$s:" + String(xaAirVOpArg1(iargs.0)), dkmap) : nil)
-            if (stringp(s) && xaAirH2lAsciiP(s, 0, Int64(s.count)) != nil) {
+            if (stringp(s) && (xaAirH2lAsciiP(s, 0, Int64(s.count))) != nil) {
                 return s
             } else {
                 return nil
@@ -2176,8 +2176,8 @@ func xaAirH2lGetorCallee(_ args: Any?, _ dsts: Any?, _ attrs: Any?, _ valtbl: An
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
         xaAirVOpType(nth(3, args), valtbl) == "val" &&
         (xaAirVGetAttr(attrs, "std-getor")) != nil &&
-        xaAirH2lOpMayBeKindP(nth(1, args), xaAirH2lStKmap(st), valtbl, blocks, "map") != nil &&
-        xaAirH2lOpMayBeKindP(nth(2, args), xaAirH2lStKmap(st), valtbl, blocks, "symbol") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(1, args), xaAirH2lStKmap(st), valtbl, blocks, "map")) != nil &&
+        (xaAirH2lOpMayBeKindP(nth(2, args), xaAirH2lStKmap(st), valtbl, blocks, "symbol")) != nil) {
         return cn
     } else {
         return nil
@@ -2188,8 +2188,8 @@ func xaAirH2lGetorCallee(_ args: Any?, _ dsts: Any?, _ attrs: Any?, _ valtbl: An
 func xaAirH2lLowerGetOr(_ cn: Any?, _ dsts: Any?, _ args: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
     let kmap = xaAirH2lStKmap(st)
     let km = xaAirH2lOpIsKindP(nth(1, args), kmap, "map")
-    let ks = (xaAirH2lOpIsKindP(nth(2, args), kmap, "symbol") != nil ||
-        xaAirH2lOpIsKindP(nth(2, args), kmap, "sym") != nil)
+    let ks = ((xaAirH2lOpIsKindP(nth(2, args), kmap, "symbol")) != nil ||
+        (xaAirH2lOpIsKindP(nth(2, args), kmap, "sym")) != nil)
     return xaAirH2lEmitGetOr(
         cn,
         nth(1, args),
@@ -2297,7 +2297,7 @@ func xaAirH2lContractBlks(_ bs: Any?, _ i: Int64, _ n: Int64, _ uses: Any?, _ fn
 
 /// Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree.
 func xaAirH2lContractFn(_ fn: Any?) -> Any? {
-    if xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast") != nil {
+    if (xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast")) != nil {
         let bs = xaAirFnBlocks(fn)
         let n = Int64(bs.count)
         let uses = xaAirOptCountUsesBlks(bs, 0, n, [:])
@@ -2311,14 +2311,15 @@ func xaAirH2lContractFn(_ fn: Any?) -> Any? {
 func xaAirH2lFmaInlineP(_ cname: Any?, _ args: Any?, _ orig: Any?, _ kmap: Any?) -> Any? {
     return ((cname == "rt_b_f64_fma" || cname == "rt_b_f32_fma") &&
         xaListLen(args) == 4 &&
-        xaAirH2lFmaKnownP(args.1, orig.1, kmap) != nil)
+        (xaAirH2lFmaKnownP(args.1, orig.1, kmap)) != nil)
 }
 
 /// Check both the original and substituted names for the f64 proofs used by the raw FMA path.
 func xaAirH2lFmaKnownP(_ args: Any?, _ orig: Any?, _ kmap: Any?) -> Any? {
     return (args == nil ||
-        ((xaAirH2lOpIsKindP(orig.0, kmap, "f64") != nil || xaAirH2lOpIsKindP(args.0, kmap, "f64") != nil) &&
-            xaAirH2lFmaKnownP(args.1, orig.1, kmap) != nil))
+        (((xaAirH2lOpIsKindP(orig.0, kmap, "f64")) != nil ||
+                (xaAirH2lOpIsKindP(args.0, kmap, "f64")) != nil) &&
+            (xaAirH2lFmaKnownP(args.1, orig.1, kmap)) != nil))
 }
 
 /// Let each proven float input reach an inline FMA unboxed where its raw definition dominates.
@@ -2405,7 +2406,7 @@ func xaAirH2lBoxF64To(_ fvar: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _
         return xaAirH2lEmitFresh("val", "l.tag", [["var", p], ["imm-i", 5]], st1)
     } else {
         let stRec = xaAirH2lStSetF64map(st, xaSbPut(dst, fvar, xaAirH2lStF64map(st)))
-        if xaSbHasP(dst, xaAirH2lStElidebox(stRec)) != nil {
+        if (xaSbHasP(dst, xaAirH2lStElidebox(stRec))) != nil {
             return (dst, stRec)
         } else {
             let pr = xaAirH2lEmitFresh("ptr", "l.alloc", [["imm-i", 16], ["imm-i", 4312]], stRec)
@@ -2483,7 +2484,7 @@ func xaAirH2lEmitF64ToInt(_ rtn: Any?, _ xOp: Any?, _ kf: Any?, _ dst: Any?, _ s
 /// conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
 /// delegating to unboxed lowering when `elidebox` hits.
 func xaAirH2lEmitF64Num(_ numOp: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
-    if (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st)) != nil) {
+    if (dst != nil && (xaSbHasP(dst, xaAirH2lStElidebox(st))) != nil) {
         return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, true, st)
     } else {
         let src = xaAirH2lStSrc(st)
@@ -2601,8 +2602,8 @@ private func xaAirH2lRtNumRetP(_ rtn: Any?) -> Any? {
         rtn == "rt_b_i64_popcnt" ||
         rtn == "rt_b_i64_ctz" ||
         rtn == "rt_b_i64_clz" ||
-        stringEqAt(rtn, 0, "rt_b_fx") != nil ||
-        stringEqAt(rtn, 0, "rt_b_u64") != nil)
+        (stringEqAt(rtn, 0, "rt_b_fx")) != nil ||
+        (stringEqAt(rtn, 0, "rt_b_u64")) != nil)
 }
 
 /// Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
@@ -2611,7 +2612,7 @@ private func xaAirH2lPhiEdgesNumP(_ ops: Any?, _ bname: Any?, _ pos: Any?, _ val
         return seenAny
     } else if (xaAirVOpTag(ops.0) == "blk-ref" && xaAirVOpArg1(ops.0) == bname) {
         let ea = xaAirVOpArg2(ops.0)
-        if (pos < xaListLen(ea) && xaAirH2lOpIsNumP(nth(pos, ea), valtbl, blocks, kmap, fuel) != nil) {
+        if (pos < xaListLen(ea) && (xaAirH2lOpIsNumP(nth(pos, ea), valtbl, blocks, kmap, fuel)) != nil) {
             return xaAirH2lPhiEdgesNumP(ops.1, bname, pos, valtbl, blocks, kmap, fuel, true)
         } else {
             return "fail"
@@ -2666,7 +2667,7 @@ private func xaAirH2lOpIsNumP(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ km
             return nil
         } else if ({
             let kk = xaAirH2lOpKnownKind(opnd, kmap, valtbl, blocks)
-            return (kk == "fix" || kk == "f64" || kk == "bigint" || xaAirVHasFactP(nth(2, ve), "fix") != nil)
+            return (kk == "fix" || kk == "f64" || kk == "bigint" || (xaAirVHasFactP(nth(2, ve), "fix")) != nil)
         }()) != nil {
             return true
         } else if (numberp(nth(3, ve)) &&
@@ -2685,7 +2686,7 @@ private func xaAirH2lOpIsNumP(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ km
                 op == "h.mod" ||
                 op == "h.f64.box" ||
                 op == "l.fix.word" ||
-                stringEqAt(op, 0, "h.fx.") != nil) {
+                (stringEqAt(op, 0, "h.fx.")) != nil) {
                 return true
             } else if (op == "h.const" &&
                 pairp(ias) &&
@@ -2708,9 +2709,9 @@ private func xaAirH2lOpIsNumP(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ km
             nth(3, ve) < Int64(blocks.count)) {
             let blk = blocks[nth(3, ve)]
             let pos = xaAirH2lBparamPos(xaAirBlkParams(blk), vn, 0)
-            return (!(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil) &&
+            return (!((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil) &&
                 pos >= 0 &&
-                xaAirH2lPhiBlksNumP(
+                (xaAirH2lPhiBlksNumP(
                     blocks,
                     0,
                     Int64(blocks.count),
@@ -2720,7 +2721,7 @@ private func xaAirH2lOpIsNumP(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ km
                     kmap,
                     fuel - 1,
                     nil
-                ) != nil)
+                )) != nil)
         } else {
             return nil
         }
@@ -2729,8 +2730,8 @@ private func xaAirH2lOpIsNumP(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?, _ km
 
 /// Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
 private func xaAirH2lSelectNumP(_ a: Any?, _ b: Any?, _ valtbl: Any?, _ blocks: Any?, _ kmap: Any?, _ fuel: Any?) -> Any? {
-    return (xaAirH2lOpIsNumP(a, valtbl, blocks, kmap, fuel) != nil &&
-        xaAirH2lOpIsNumP(b, valtbl, blocks, kmap, fuel) != nil)
+    return ((xaAirH2lOpIsNumP(a, valtbl, blocks, kmap, fuel)) != nil &&
+        (xaAirH2lOpIsNumP(b, valtbl, blocks, kmap, fuel)) != nil)
 }
 
 /// Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
@@ -2831,7 +2832,7 @@ func xaAirH2lEmitF64Cmp(_ pred: Any?, _ rtn: Any?, _ aOp: Any?, _ bOp: Any?, _ k
 /// with cold `rt_f64_unbox` fallback.
 func xaAirH2lEmitF64Unbox(_ xOp: Any?, _ knownF64: Any?, _ dst: Any?, _ st: Any?) -> Any? {
     let uv = xaAirH2lLookupUnboxedF64(xOp, st)
-    if (uv != nil && dst != nil && xaSbHasP(dst, xaAirH2lStLocalf(st)) != nil) {
+    if (uv != nil && dst != nil && (xaSbHasP(dst, xaAirH2lStLocalf(st))) != nil) {
         return xaAirH2lStSetSubst(st, xaSbPut(dst, uv, xaAirH2lStSubst(st)))
     } else if uv != nil {
         return xaAirH2lEmitDst(dst, "f64", "l.fsub", [["var", uv], ["imm-f", "0.0"]], nil, st)
@@ -2872,7 +2873,7 @@ func xaAirH2lBoxI64IdxOp(_ op: Any?, _ args: Any?, _ valtbl: Any?, _ st: Any?) -
 func xaAirH2lReuseAttrs(_ op: Any?, _ attrs: Any?) -> Any? {
     if ((op == "h.vec.set.reuse" || op == "h.map.put.reuse" || op == "h.rev.reuse") &&
         (xaAirVGetAttr(attrs, "reuse")) == nil &&
-        !(xaAirVInListP("reuse", attrs) != nil)) {
+        !((xaAirVInListP("reuse", attrs)) != nil)) {
         return (["reuse", true], attrs)
     } else {
         return attrs
@@ -2906,7 +2907,7 @@ func xaAirH2lEmitF64ToStr(_ ins: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: A
     let a0 = nth(1, args)
     let oa0 = ((pairp(origArgs) && pairp(origArgs.1)) ? nth(1, origArgs) : a0)
     let uv = xaAirH2lLookupUnboxedF64(a0, st)
-    let kf = (xaAirH2lOpIsKindP(oa0, kmap, "f64") != nil || xaAirH2lOpIsKindP(a0, kmap, "f64") != nil)
+    let kf = ((xaAirH2lOpIsKindP(oa0, kmap, "f64")) != nil || (xaAirH2lOpIsKindP(a0, kmap, "f64")) != nil)
     if uv != nil {
         return xaAirH2lEmitFacts(
             dsts,
@@ -3004,7 +3005,7 @@ func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> An
                     st0
                 )
             }
-        } else if ((c0 == 108 && stringEqAt(op, 0, "l.") != nil) || (c0 == 99 && op == "call.clo")) {
+        } else if ((c0 == 108 && (stringEqAt(op, 0, "l.")) != nil) || (c0 == 99 && op == "call.clo")) {
             return xaAirH2lEmitInst(
                 ({
                     if args == origArgs {
@@ -3083,7 +3084,7 @@ private func xaAirH2lInstH(_ ins: Any?, _ op0: Any?, _ op: Any?, _ dsts: Any?, _
             }
         }
     } else if (op == "h.check" &&
-        xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), xaAirH2lStKmap(st0)) != nil) {
+        (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), xaAirH2lStKmap(st0))) != nil) {
         return st0
     } else if op == "h.check" {
         let kind = xaAirVOpArg1(nth(0, args))
@@ -3156,12 +3157,12 @@ private func xaAirH2lInstH(_ ins: Any?, _ op0: Any?, _ op: Any?, _ dsts: Any?, _
         } else if (s1 != nil &&
             hasA0 != nil &&
             xaAirVOpTag(nth(0, args)) == "var" &&
-            xaAirH2lOpMayBeKindP(nth(0, args), xaAirH2lStKmap(st0), valtbl, blocks, "string") != nil) {
+            (xaAirH2lOpMayBeKindP(nth(0, args), xaAirH2lStKmap(st0), valtbl, blocks, "string")) != nil) {
             return xaAirH2lEmitEqualStr(nth(0, args), s1, dst, st0)
         } else if (s0 != nil &&
             hasA1 != nil &&
             xaAirVOpTag(nth(1, args)) == "var" &&
-            xaAirH2lOpMayBeKindP(nth(1, args), xaAirH2lStKmap(st0), valtbl, blocks, "string") != nil) {
+            (xaAirH2lOpMayBeKindP(nth(1, args), xaAirH2lStKmap(st0), valtbl, blocks, "string")) != nil) {
             return xaAirH2lEmitEqualStr(nth(1, args), s0, dst, st0)
         } else {
             let srr = xaAirH2lEmitFresh("val", "call.rt", (["imm-sym", "rt_b_equal"], args), st0)
@@ -3180,20 +3181,20 @@ private func xaAirH2lInstH(_ ins: Any?, _ op0: Any?, _ op: Any?, _ dsts: Any?, _
 /// Check the kind attribute and the operand's aliases before looking up its defining AIR instruction.
 func xaAirH2lArgFixP(_ j: Any?, _ ak: Any?, _ origArgs: Any?, _ args: Any?, _ kmap: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     return (ak == "fix" ||
-        xaAirH2lOpIsKindP(nth(j, origArgs), kmap, "fix") != nil ||
+        (xaAirH2lOpIsKindP(nth(j, origArgs), kmap, "fix")) != nil ||
         ({
             let a = nth(j, args)
-            return (xaAirH2lOpIsKindP(a, kmap, "fix") != nil || xaAirH2lOpKnownFixP(a, valtbl, blocks) != nil)
+            return ((xaAirH2lOpIsKindP(a, kmap, "fix")) != nil || (xaAirH2lOpKnownFixP(a, valtbl, blocks)) != nil)
         }()) != nil)
 }
 
 /// Choose the vector length fast path from known allocation, kind, or a published header.
 private func xaAirH2lLowerVecLenOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ hasA0: Any?, _ ak0: Any?) -> Any? {
-    let kvn = (xaAirH2lKnownVecNewP(nth(0, args), valtbl) != nil || xaAirH2lVsPlainP(dst, st0) != nil)
+    let kvn = ((xaAirH2lKnownVecNewP(nth(0, args), valtbl)) != nil || (xaAirH2lVsPlainP(dst, st0)) != nil)
     let kv = (kvn != nil ||
         ak0 == "vec" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "vec") != nil) ||
-        (hasA0 != nil && xaAirH2lOpIsKindP(nth(0, args), kmap, "vec") != nil) ||
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "vec")) != nil) ||
+        (hasA0 != nil && (xaAirH2lOpIsKindP(nth(0, args), kmap, "vec")) != nil) ||
         (hasA0 != nil && (xaAirH2lVsHdrGet(nth(0, args), st0)) != nil))
     return xaAirH2lEmitVecLen(nth(0, args), dst, kvn, kv, st0)
 }
@@ -3202,22 +3203,22 @@ private func xaAirH2lLowerVecLenOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any
 private func xaAirH2lLowerVecRefOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any?, _ blocks: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ hasA0: Any?, _ ak0: Any?, _ ak1: Any?) -> Any? {
     let isI64 = xaAirVOpType(nth(1, args), valtbl) == "i64"
     let bConst = (isI64 != nil ? nil : xaAirH2lConstFixnum(nth(1, args), valtbl, blocks))
-    let kfix1 = (bConst != nil || xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil)
+    let kfix1 = (bConst != nil || (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil)
     let cvi = xaAirH2lConstVecInfo(nth(0, args), valtbl, blocks, st0)
     let kvn = (cvi != nil ||
-        xaAirH2lKnownVecNewP(nth(0, args), valtbl) != nil ||
-        xaAirH2lVsPlainP(dst, st0) != nil)
+        (xaAirH2lKnownVecNewP(nth(0, args), valtbl)) != nil ||
+        (xaAirH2lVsPlainP(dst, st0)) != nil)
     let kv = (kvn != nil ||
         ak0 == "vec" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "vec") != nil) ||
-        (hasA0 != nil && xaAirH2lOpIsKindP(nth(0, args), kmap, "vec") != nil) ||
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "vec")) != nil) ||
+        (hasA0 != nil && (xaAirH2lOpIsKindP(nth(0, args), kmap, "vec")) != nil) ||
         (hasA0 != nil && (xaAirH2lVsHdrGet(nth(0, args), st0)) != nil))
     let ck0 = xaAirH2lConstNonnegIdx(nth(1, args), isI64, bConst, 268435454)
     let ck = (ck0 == nil ? xaAirH2lVsNegk(dst, st0) : ck0)
     let nn = xaAirH2lIdxNonnegP(nth(1, args), ck, valtbl)
     let cviInb = (cvi != nil &&
         ((ck != nil && ck < cvi.0) ||
-            (xaAirH2lStrByteIdxP(nth(1, args), valtbl) != nil && cvi.0 >= 256)))
+            ((xaAirH2lStrByteIdxP(nth(1, args), valtbl)) != nil && cvi.0 >= 256)))
     let cviFix = (cvi != nil && cvi.1 != nil)
     return xaAirH2lEmitVecRef(
         nth(0, args),
@@ -3238,19 +3239,19 @@ private func xaAirH2lLowerVecRefOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any
 /// Use a known string kind to omit the redundant length guard.
 private func xaAirH2lLowerStrLenOp(_ origArgs: Any?, _ args: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ hasA0: Any?, _ ak0: Any?) -> Any? {
     let ks = (ak0 == "string" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "string") != nil) ||
-        (hasA0 != nil && xaAirH2lOpIsKindP(nth(0, args), kmap, "string") != nil))
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "string")) != nil) ||
+        (hasA0 != nil && (xaAirH2lOpIsKindP(nth(0, args), kmap, "string")) != nil))
     return xaAirH2lEmitStrLen(nth(0, args), dst, ks, st0)
 }
 
 /// Resolve string and byte-index facts before emitting the guarded byte load.
 private func xaAirH2lLowerStrByteOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any?, _ blocks: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ hasA0: Any?, _ ak0: Any?, _ ak1: Any?) -> Any? {
     let ks = (ak0 == "string" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "string") != nil) ||
-        (hasA0 != nil && xaAirH2lOpIsKindP(nth(0, args), kmap, "string") != nil))
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "string")) != nil) ||
+        (hasA0 != nil && (xaAirH2lOpIsKindP(nth(0, args), kmap, "string")) != nil))
     let isI64 = xaAirVOpType(nth(1, args), valtbl) == "i64"
     let bConst = (isI64 != nil ? nil : xaAirH2lConstFixnum(nth(1, args), valtbl, blocks))
-    let kfix1 = (bConst != nil || xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil)
+    let kfix1 = (bConst != nil || (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil)
     let ck = xaAirH2lConstNonnegIdx(nth(1, args), isI64, bConst, 2147483600)
     return xaAirH2lEmitStrByte(nth(0, args), nth(1, args), isI64, ks, kfix1, ck, dst, st0)
 }
@@ -3264,15 +3265,16 @@ private func xaAirH2lLowerMapGetOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any
     let ksym = (ak1 == "symbol" ||
         ak1 == "sym" ||
         (oa1 != nil &&
-            (xaAirH2lOpIsKindP(oa1, kmap, "symbol") != nil || xaAirH2lOpIsKindP(oa1, kmap, "sym") != nil)) ||
+            ((xaAirH2lOpIsKindP(oa1, kmap, "symbol")) != nil ||
+                (xaAirH2lOpIsKindP(oa1, kmap, "sym")) != nil)) ||
         (hasA1 != nil &&
-            (xaAirH2lOpIsKindP(a1, kmap, "symbol") != nil || xaAirH2lOpIsKindP(a1, kmap, "sym") != nil)))
+            ((xaAirH2lOpIsKindP(a1, kmap, "symbol")) != nil || (xaAirH2lOpIsKindP(a1, kmap, "sym")) != nil)))
     let kfix = (o2P != nil &&
         !(ksym != nil) &&
         hasA1 != nil &&
         (ak1 == "fix" ||
             (xaAirH2lConstFixnum(a1, valtbl, blocks)) != nil ||
-            xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil))
+            (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil))
     let kstr = (o2P != nil &&
         !(ksym != nil) &&
         !(kfix != nil) &&
@@ -3280,13 +3282,14 @@ private func xaAirH2lLowerMapGetOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any
         (ak1 == "string" ||
             ak1 == "str" ||
             (oa1 != nil &&
-                (xaAirH2lOpIsKindP(oa1, kmap, "string") != nil || xaAirH2lOpIsKindP(oa1, kmap, "str") != nil)) ||
-            xaAirH2lOpIsKindP(a1, kmap, "string") != nil ||
-            xaAirH2lOpIsKindP(a1, kmap, "str") != nil))
+                ((xaAirH2lOpIsKindP(oa1, kmap, "string")) != nil ||
+                    (xaAirH2lOpIsKindP(oa1, kmap, "str")) != nil)) ||
+            (xaAirH2lOpIsKindP(a1, kmap, "string")) != nil ||
+            (xaAirH2lOpIsKindP(a1, kmap, "str")) != nil))
     let mayId = (o2P != nil &&
         (!(hasA1 != nil) ||
-            xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "symbol") != nil ||
-            xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "fix") != nil))
+            (xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "symbol")) != nil ||
+            (xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "fix")) != nil))
     if ksym != nil {
         return xaAirH2lEmitMapGet(nth(0, args), a1, true, dst, st0)
     } else if kfix != nil {
@@ -3304,14 +3307,14 @@ private func xaAirH2lLowerMapGetOp(_ origArgs: Any?, _ args: Any?, _ valtbl: Any
 private func xaAirH2lLowerMapHasOp(_ origArgs: Any?, _ args: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ ak1: Any?, _ ak2: Any?) -> Any? {
     let oa = ((pairp(origArgs) && xaListLen(origArgs) == 3) ? origArgs : args)
     let km = (ak1 == "map" ||
-        xaAirH2lOpIsKindP(nth(1, oa), kmap, "map") != nil ||
-        xaAirH2lOpIsKindP(nth(1, args), kmap, "map") != nil)
+        (xaAirH2lOpIsKindP(nth(1, oa), kmap, "map")) != nil ||
+        (xaAirH2lOpIsKindP(nth(1, args), kmap, "map")) != nil)
     let ks = (ak2 == "symbol" ||
         ak2 == "sym" ||
-        xaAirH2lOpIsKindP(nth(2, oa), kmap, "symbol") != nil ||
-        xaAirH2lOpIsKindP(nth(2, oa), kmap, "sym") != nil ||
-        xaAirH2lOpIsKindP(nth(2, args), kmap, "symbol") != nil ||
-        xaAirH2lOpIsKindP(nth(2, args), kmap, "sym") != nil)
+        (xaAirH2lOpIsKindP(nth(2, oa), kmap, "symbol")) != nil ||
+        (xaAirH2lOpIsKindP(nth(2, oa), kmap, "sym")) != nil ||
+        (xaAirH2lOpIsKindP(nth(2, args), kmap, "symbol")) != nil ||
+        (xaAirH2lOpIsKindP(nth(2, args), kmap, "sym")) != nil)
     return xaAirH2lEmitMapHas(nth(1, args), nth(2, args), km, ks, dst, st0)
 }
 
@@ -3328,8 +3331,8 @@ private func xaAirH2lLowerF64BoxOp(_ dsts: Any?, _ args: Any?, _ facts: Any?, _ 
 /// Pass the proven f64 kind to the unbox emitter when a redundant check can be skipped.
 private func xaAirH2lLowerF64UnboxOp(_ origArgs: Any?, _ args: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ hasA0: Any?, _ ak0: Any?) -> Any? {
     let kf = (ak0 == "f64" ||
-        (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "f64") != nil) ||
-        (hasA0 != nil && xaAirH2lOpIsKindP(nth(0, args), kmap, "f64") != nil))
+        (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "f64")) != nil) ||
+        (hasA0 != nil && (xaAirH2lOpIsKindP(nth(0, args), kmap, "f64")) != nil))
     return xaAirH2lEmitF64Unbox(nth(0, args), kf, dst, st0)
 }
 
@@ -3352,8 +3355,8 @@ private func xaAirH2lLowerRtTvecRef(_ origArgs: Any?, _ args: Any?, _ facts: Any
     let c2 = xaAirH2lConstFixnum(a1, valtbl, blocks)
     let kf2 = (ak2 == "fix" ||
         c2 != nil ||
-        xaAirH2lOpIsKindP(a1, kmap, "fix") != nil ||
-        xaAirH2lOpKnownFixP(a1, valtbl, blocks) != nil)
+        (xaAirH2lOpIsKindP(a1, kmap, "fix")) != nil ||
+        (xaAirH2lOpKnownFixP(a1, valtbl, blocks)) != nil)
     let ck1 = xaAirH2lConstNonnegIdx(a1, nil, c2, 268435454)
     let ck = (ck1 == nil ? xaAirH2lVsNegk(dst, st0) : ck1)
     let known = (cname == "rt_b_at" ? tvk0 != nil : xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, xaAirH2lTvecKindStr(tvk)))
@@ -3375,15 +3378,15 @@ private func xaAirH2lLowerRtLen(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ a
     let a0 = nth(1, args)
     let oa0 = ((pairp(origArgs) && pairp(origArgs.1)) ? nth(1, origArgs) : a0)
     let ks = (ak1 == "string" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "string") != nil ||
-        xaAirH2lOpIsKindP(oa0, kmap, "str") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "string") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "str") != nil)
-    let kvn = (xaAirH2lKnownVecNewP(a0, valtbl) != nil || xaAirH2lVsPlainP(dst, st0) != nil)
+        (xaAirH2lOpIsKindP(oa0, kmap, "string")) != nil ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "str")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "string")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "str")) != nil)
+    let kvn = ((xaAirH2lKnownVecNewP(a0, valtbl)) != nil || (xaAirH2lVsPlainP(dst, st0)) != nil)
     let kv = (kvn != nil ||
         ak1 == "vec" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "vec") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "vec") != nil ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "vec")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "vec")) != nil ||
         (xaAirH2lVsHdrGet(a0, st0)) != nil)
     let tl = xaAirH2lArgTlenKind(1, ak1, origArgs, args, kmap)
     if ks != nil {
@@ -3403,21 +3406,21 @@ private func xaAirH2lLowerRtAt(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ ar
     let a1 = nth(2, args)
     let oa0 = ((pairp(origArgs) && pairp(origArgs.1)) ? nth(1, origArgs) : a0)
     let ks = (ak1 == "string" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "string") != nil ||
-        xaAirH2lOpIsKindP(oa0, kmap, "str") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "string") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "str") != nil)
-    let kvn = (xaAirH2lKnownVecNewP(a0, valtbl) != nil || xaAirH2lVsPlainP(dst, st0) != nil)
+        (xaAirH2lOpIsKindP(oa0, kmap, "string")) != nil ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "str")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "string")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "str")) != nil)
+    let kvn = ((xaAirH2lKnownVecNewP(a0, valtbl)) != nil || (xaAirH2lVsPlainP(dst, st0)) != nil)
     let kv = (kvn != nil ||
         ak1 == "vec" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "vec") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "vec") != nil ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "vec")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "vec")) != nil ||
         (xaAirH2lVsHdrGet(a0, st0)) != nil)
     let c2 = xaAirH2lConstFixnum(a1, valtbl, blocks)
     let kf2 = (ak2 == "fix" ||
         c2 != nil ||
-        xaAirH2lOpIsKindP(a1, kmap, "fix") != nil ||
-        xaAirH2lOpKnownFixP(a1, valtbl, blocks) != nil)
+        (xaAirH2lOpIsKindP(a1, kmap, "fix")) != nil ||
+        (xaAirH2lOpKnownFixP(a1, valtbl, blocks)) != nil)
     let ck = xaAirH2lConstNonnegIdx(a1, nil, c2, 268435454)
     if ks != nil {
         return xaAirH2lEmitStrByte(a0, a1, nil, true, kf2, ck, dst, st0)
@@ -3425,7 +3428,7 @@ private func xaAirH2lLowerRtAt(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ ar
         let cvi = xaAirH2lConstVecInfo(a0, valtbl, blocks, st0)
         let kvn1 = (kvn != nil || cvi != nil)
         let cviInb = (cvi != nil &&
-            ((ck != nil && ck < cvi.0) || (xaAirH2lStrByteIdxP(a1, valtbl) != nil && cvi.0 >= 256)))
+            ((ck != nil && ck < cvi.0) || ((xaAirH2lStrByteIdxP(a1, valtbl)) != nil && cvi.0 >= 256)))
         let cviFix = (cvi != nil && cvi.1 != nil)
         return xaAirH2lEmitVecRef(
             a0,
@@ -3444,7 +3447,7 @@ private func xaAirH2lLowerRtAt(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ ar
     } else if (xaAirVOpTag(a0) == "var" &&
         xaAirVOpTag(a1) == "var" &&
         dst != nil &&
-        xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec") != nil) {
+        (xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec")) != nil) {
         return xaAirH2lEmitAtFast(a0, a1, ck, kf2, dst, st0)
     } else {
         return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
@@ -3456,8 +3459,8 @@ private func xaAirH2lLowerRtAt(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ ar
 private func xaAirH2lLowerRtPushByte(_ origArgs: Any?, _ args: Any?, _ valtbl: Any?, _ blocks: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ ak1: Any?, _ ak2: Any?) -> Any? {
     let bOp = nth(2, args)
     let kf = (ak2 == "fix" ||
-        xaAirH2lOpIsKindP(bOp, kmap, "fix") != nil ||
-        xaAirH2lOpKnownFixP(bOp, valtbl, blocks) != nil)
+        (xaAirH2lOpIsKindP(bOp, kmap, "fix")) != nil ||
+        (xaAirH2lOpKnownFixP(bOp, valtbl, blocks)) != nil)
     return xaAirH2lEmitStrbufPushByte(
         args,
         kf,
@@ -3474,21 +3477,21 @@ private func xaAirH2lLowerRtSkipWs(_ origArgs: Any?, _ args: Any?, _ valtbl: Any
     let oa0 = ((pairp(origArgs) && pairp(origArgs.1)) ? nth(1, origArgs) : a0)
     let oa1 = ((pairp(origArgs) && pairp(origArgs.1) && pairp(origArgs.1.1)) ? nth(2, origArgs) : a1)
     let ks = (ak1 == "string" ||
-        xaAirH2lOpIsKindP(oa0, kmap, "string") != nil ||
-        xaAirH2lOpIsKindP(oa0, kmap, "str") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "string") != nil ||
-        xaAirH2lOpIsKindP(a0, kmap, "str") != nil)
+        (xaAirH2lOpIsKindP(oa0, kmap, "string")) != nil ||
+        (xaAirH2lOpIsKindP(oa0, kmap, "str")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "string")) != nil ||
+        (xaAirH2lOpIsKindP(a0, kmap, "str")) != nil)
     let kf = (ak2 == "fix" ||
-        xaAirH2lOpIsKindP(oa1, kmap, "fix") != nil ||
-        xaAirH2lOpIsKindP(a1, kmap, "fix") != nil ||
-        xaAirH2lOpKnownFixP(a1, valtbl, blocks) != nil)
+        (xaAirH2lOpIsKindP(oa1, kmap, "fix")) != nil ||
+        (xaAirH2lOpIsKindP(a1, kmap, "fix")) != nil ||
+        (xaAirH2lOpKnownFixP(a1, valtbl, blocks)) != nil)
     return xaAirH2lEmitSkipWs(a0, a1, ks, kf, dst, st0)
 }
 
 /// Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
 private func xaAirH2lFpxArg(_ op: Any?, _ single: Any?, _ orig: Any?, _ kmap: Any?, _ st: Any?) -> Any? {
-    let known = (xaAirH2lOpIsKindP(op, kmap, "f64") != nil ||
-        xaAirH2lOpIsKindP(orig, kmap, "f64") != nil ||
+    let known = ((xaAirH2lOpIsKindP(op, kmap, "f64")) != nil ||
+        (xaAirH2lOpIsKindP(orig, kmap, "f64")) != nil ||
         (xaAirH2lLookupUnboxedF64(op, st)) != nil)
     let raw = (known != nil ? xaAirH2lUnboxF64Chk(op, true, nil, xaAirH2lStSrc(st), st) : xaAirH2lEmitFresh("f64", "call.rt", [["imm-sym", "rt_f64_unbox"], op], st))
     if single != nil {
@@ -3546,10 +3549,10 @@ private func xaAirH2lLowerRtNumber(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         )
     } else if (dst != nil && cname == "rt_b_f32_to_f16_bits" && xaListLen(args) == 2) {
         return xaAirH2lFpxNarrow(nth(1, args), nth(1, origArgs), kmap, dst, st0)
-    } else if (xaAirH2lF2iP(cname, args, valtbl, dst) != nil &&
+    } else if ((xaAirH2lF2iP(cname, args, valtbl, dst)) != nil &&
         (cname == "rt_b_f64_to_int" ||
             (xaAirH2lLookupUnboxedF64(nth(1, args), st0)) != nil ||
-            xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64") != nil)) {
+            (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")) != nil)) {
         return xaAirH2lEmitF64ToInt(
             cname,
             nth(1, args),
@@ -3561,22 +3564,22 @@ private func xaAirH2lLowerRtNumber(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaListLen(args) == 2 &&
         xaAirVOpType(nth(1, args), valtbl) == "val") {
         let bConst = xaAirH2lConstFixnum(nth(1, args), valtbl, blocks)
-        let kfix1 = (bConst != nil || xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil)
+        let kfix1 = (bConst != nil || (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil)
         let uvf = xaAirH2lLookupUnboxedF64(nth(1, args), st0)
-        let kf64 = (uvf != nil || xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64") != nil)
-        let nonStr = (!(xaAirH2lOpMayBeKindP(nth(1, origArgs), kmap, valtbl, blocks, "string") != nil) ||
-            !(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string") != nil))
+        let kf64 = (uvf != nil || (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")) != nil)
+        let nonStr = (!((xaAirH2lOpMayBeKindP(nth(1, origArgs), kmap, valtbl, blocks, "string")) != nil) ||
+            !((xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string")) != nil))
         let numP = (cname == "rt_b_f64_i64" ||
             nonStr != nil ||
-            xaAirH2lOpIsNumP(nth(1, origArgs), valtbl, blocks, kmap, 3) != nil ||
-            xaAirH2lOpIsNumP(nth(1, args), valtbl, blocks, kmap, 3) != nil)
+            (xaAirH2lOpIsNumP(nth(1, origArgs), valtbl, blocks, kmap, 3)) != nil ||
+            (xaAirH2lOpIsNumP(nth(1, args), valtbl, blocks, kmap, 3)) != nil)
         if kfix1 != nil {
             return xaAirH2lEmitF64FromFix(nth(1, args), bConst, dst, facts, attrs, st0)
         } else if kf64 != nil {
             let a1 = nth(1, args)
-            let elideD = (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != nil)
+            let elideD = (dst != nil && (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != nil)
             let isVar = xaAirVOpTag(a1) == "var"
-            let elideS = (isVar != nil && xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0)) != nil)
+            let elideS = (isVar != nil && (xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0))) != nil)
             if dst == nil {
                 return st0
             } else if (isVar != nil && !(elideD != nil) && !(elideS != nil)) {
@@ -3593,7 +3596,7 @@ private func xaAirH2lLowerRtNumber(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
                 let fr = xaAirH2lUnboxF64Chk(a1, true, nil, src, st0)
                 return (xaAirH2lBoxF64To(fr.0, dst, facts, attrs, fr.1)).1
             }
-        } else if (dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != nil) {
+        } else if (dst != nil && (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != nil) {
             return xaAirH2lEmitF64DynUnboxedEx(nth(1, args), dst, numP, st0)
         } else if numP != nil {
             return xaAirH2lEmitF64Num(nth(1, args), dst, facts, attrs, st0)
@@ -3604,36 +3607,36 @@ private func xaAirH2lLowerRtNumber(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaListLen(args) == 2 &&
         xaAirVOpType(nth(1, args), valtbl) == "val") {
         let bConst = xaAirH2lConstFixnum(nth(1, args), valtbl, blocks)
-        let kfix1 = (bConst != nil || xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil)
+        let kfix1 = (bConst != nil || (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil)
         return xaAirH2lEmitF64ToStr(ins, args, origArgs, dsts, facts, attrs, kmap, kfix1, bConst, src, st0)
     } else if (blop != nil &&
         xaListLen(args) == 3 &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64") != nil &&
-        xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "f64") != nil) {
-        let ka = (xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64") != nil ||
-            xaAirH2lOpIsKindP(nth(1, args), kmap, "f64") != nil)
-        let kb = (xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64") != nil ||
-            xaAirH2lOpIsKindP(nth(2, args), kmap, "f64") != nil)
+        (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64")) != nil &&
+        (xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "f64")) != nil) {
+        let ka = ((xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64")) != nil ||
+            (xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")) != nil)
+        let kb = ((xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64")) != nil ||
+            (xaAirH2lOpIsKindP(nth(2, args), kmap, "f64")) != nil)
         return xaAirH2lEmitF64Bin(blop, cname, nth(1, args), nth(2, args), ka, kb, dst, facts, attrs, st0)
     } else if (cname == "rt_b_f64_sqrt" &&
         xaListLen(args) == 2 &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64") != nil) {
-        let ka = (xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64") != nil ||
-            xaAirH2lOpIsKindP(nth(1, args), kmap, "f64") != nil)
+        (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64")) != nil) {
+        let ka = ((xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64")) != nil ||
+            (xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")) != nil)
         return xaAirH2lEmitF64Sqrt(nth(1, args), ka, dst, facts, attrs, st0)
     } else if (cpred != nil &&
         xaListLen(args) == 3 &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64") != nil &&
-        xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "f64") != nil) {
-        let ka = (xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64") != nil ||
-            xaAirH2lOpIsKindP(nth(1, args), kmap, "f64") != nil)
-        let kb = (xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64") != nil ||
-            xaAirH2lOpIsKindP(nth(2, args), kmap, "f64") != nil)
+        (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "f64")) != nil &&
+        (xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "f64")) != nil) {
+        let ka = ((xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64")) != nil ||
+            (xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")) != nil)
+        let kb = ((xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64")) != nil ||
+            (xaAirH2lOpIsKindP(nth(2, args), kmap, "f64")) != nil)
         return xaAirH2lEmitF64Cmp(cpred, cname, nth(1, args), nth(2, args), ka, kb, dst, st0)
     } else {
         return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
@@ -3653,7 +3656,7 @@ func xaAirH2lF64vRedP(_ cname: Any?, _ args: Any?, _ dst: Any?, _ valtbl: Any?) 
                 xaAirVOpType(nth(2, args), valtbl) == "val") ||
             ((cname == "rt_ext_bytes_f32_dot_at" || cname == "rt_ext_bytes_f32_l2_at") &&
                 xaListLen(args) == 5 &&
-                xaAirH2lAllValOpsP(args.1, valtbl) != nil)))
+                (xaAirH2lAllValOpsP(args.1, valtbl)) != nil)))
 }
 
 /// Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
@@ -3669,7 +3672,7 @@ func xaAirH2lEmitF64vRed(_ cname: Any?, _ args: Any?, _ dst: Any?, _ facts: Any?
 /// operand as an unboxed f64 consumer and the vector operands as boxed uses.
 func xaAirH2lF64vScSite(_ cname: Any?, _ args: Any?, _ dst: Any?, _ valtbl: Any?) -> Any? {
     let n = xaListLen(args)
-    if (dst == nil || n < 3 || n > 4 || !(xaAirH2lAllValOpsP(args.1, valtbl) != nil)) {
+    if (dst == nil || n < 3 || n > 4 || !((xaAirH2lAllValOpsP(args.1, valtbl)) != nil)) {
         return nil
     } else if (n == 4 && cname == "rt_b_f64_vec_axpy") {
         return ("f64-sc1", "rt_b_f64_vec_axpy_u")
@@ -3718,7 +3721,7 @@ func xaAirH2lEmitF64vSc(_ site: Any?, _ ins: Any?, _ dsts: Any?, _ origArgs: Any
     let si = xaAirH2lF64vScIdx(site.0)
     let scOp = nth(si, args)
     let uv = xaAirH2lLookupUnboxedF64(scOp, st)
-    if (uv == nil && !(xaAirH2lArgKindP(si, nil, origArgs, args, kmap, "f64") != nil)) {
+    if (uv == nil && !((xaAirH2lArgKindP(si, nil, origArgs, args, kmap, "f64")) != nil)) {
         return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st)
     } else {
         let fr = (uv == nil ? xaAirH2lEmitFresh("f64", "l.load", [["imm-type", "f64"], scOp, ["imm-i", 3]], st) : (uv, st))
@@ -3730,7 +3733,7 @@ func xaAirH2lEmitF64vSc(_ site: Any?, _ ins: Any?, _ dsts: Any?, _ origArgs: Any
 
 /// Specialize runtime container and byte operations before trying the numeric paths.
 private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ args: Any?, _ facts: Any?, _ src: Any?, _ attrs: Any?, _ valtbl: Any?, _ blocks: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ ak1: Any?, _ ak2: Any?, _ cname: Any?, _ tvk: Any?, _ tvk0: Any?, _ blop: Any?, _ cpred: Any?) -> Any? {
-    if xaAirH2lF64vRedP(cname, args, dst, valtbl) != nil {
+    if (xaAirH2lF64vRedP(cname, args, dst, valtbl)) != nil {
         return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0)
     } else if (xaAirH2lF64vScSite(cname, args, dst, valtbl)) != nil {
         return xaAirH2lEmitF64vSc(
@@ -3752,11 +3755,11 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaAirVOpTag(nth(2, args)) == "var" &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "map") != nil &&
-        xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "symbol") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "map")) != nil &&
+        (xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "symbol")) != nil) {
         return xaAirH2lLowerMapHasOp(origArgs, args, st0, kmap, dst, ak1, ak2)
     } else if (cname == "rt_b_numberp" && xaListLen(args) == 2 && xaAirVOpType(nth(1, args), valtbl) == "val") {
-        if xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil {
+        if (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil {
             return xaAirH2lEmitDst(dst, "val", "h.const", [["imm-t"]], nil, st0)
         } else {
             return xaAirH2lEmitNumberp(nth(1, args), dst, st0)
@@ -3771,11 +3774,11 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaAirVOpTag(nth(1, args)) == "var" &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         dst != nil &&
-        xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, xaAirH2lTvecLenKind(cname)) != nil) {
+        (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, xaAirH2lTvecLenKind(cname))) != nil) {
         return xaAirH2lLowerRtTvecLen(origArgs, args, st0, kmap, dst, ak1, cname)
     } else if (tvk != nil &&
-        ((dst != nil && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != nil) ||
-            xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, xaAirH2lTvecKindStr(tvk)) != nil)) {
+        ((dst != nil && (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != nil) ||
+            (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, xaAirH2lTvecKindStr(tvk))) != nil)) {
         return xaAirH2lLowerRtTvecRef(
             origArgs,
             args,
@@ -3812,7 +3815,7 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaListLen(args) == 3 &&
         xaAirVOpTag(nth(2, args)) == "var" &&
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "pair") != nil &&
+        (xaAirH2lOpMayBeKindP(nth(2, args), kmap, valtbl, blocks, "pair")) != nil &&
         ({
             let c = xaAirH2lConstFixnum(nth(1, args), valtbl, blocks)
             return (pairp(c) && c.1 >= 0 && c.1 <= 3)
@@ -3865,7 +3868,7 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
             xaAirH2lConstFixnum(nth(2, args), valtbl, blocks),
             268435450
         )
-        let ki = (ck != nil || xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks) != nil)
+        let ki = (ck != nil || (xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)) != nil)
         let kx = xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks)
         return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
     } else if (cname == "rt_fbip_strbuf_push_byte" &&
@@ -3875,14 +3878,14 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         xaAirVOpType(nth(2, args), valtbl) == "val") {
         return xaAirH2lLowerRtPushByte(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
-    } else if xaAirH2lWordF2bP(cname, args, valtbl, dst) != nil {
+    } else if (xaAirH2lWordF2bP(cname, args, valtbl, dst)) != nil {
         return xaAirH2lWordEmitF2b(
             nth(1, args),
             xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64"),
             dst,
             st0
         )
-    } else if xaAirH2lWordBitopP(cname, args, valtbl, dst) != nil {
+    } else if (xaAirH2lWordBitopP(cname, args, valtbl, dst)) != nil {
         return xaAirH2lWordEmitBitop(
             cname,
             nth(1, args),
@@ -3890,7 +3893,7 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
             dst,
             st0
         )
-    } else if xaAirH2lWordB2fP(cname, args, valtbl) != nil {
+    } else if (xaAirH2lWordB2fP(cname, args, valtbl)) != nil {
         return xaAirH2lWordEmitB2f(
             nth(1, args),
             xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
@@ -3899,7 +3902,7 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
             attrs,
             st0
         )
-    } else if xaAirH2lWordF64P(cname, args, valtbl) != nil {
+    } else if (xaAirH2lWordF64P(cname, args, valtbl)) != nil {
         return xaAirH2lWordEmitF64(
             cname,
             args,
@@ -3914,9 +3917,9 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
             attrs,
             st0
         )
-    } else if xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst) != nil {
+    } else if (xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst)) != nil {
         return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0)
-    } else if xaWordU64CallP(cname, args, dst, valtbl) != nil {
+    } else if (xaWordU64CallP(cname, args, dst, valtbl)) != nil {
         return xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st0)
     } else if (cname == "rt_b_bytes_skip_ws" &&
         xaListLen(args) == 3 &&
@@ -3924,7 +3927,7 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
         xaAirVOpTag(nth(2, args)) == "var" &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string")) != nil) {
         return xaAirH2lLowerRtSkipWs(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2)
     } else {
         return xaAirH2lLowerRtNumber(
@@ -3960,7 +3963,7 @@ private func xaAirH2lLowerRtCall(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ 
             dst != nil &&
             xaListLen(args) == 3 &&
             (cname == "rt_b_at" || cname == "rt_b_f64_vec_ref") &&
-            xaSbHasP(dst, xaAirH2lStElidebox(st0)) != nil) {
+            (xaSbHasP(dst, xaAirH2lStElidebox(st0))) != nil) {
             return "f64"
         } else {
             return tvk0
@@ -4008,8 +4011,8 @@ private func xaAirH2lLowerArithOrRt(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ ori
         op == "h.mod") {
         let aConst = (hasA0 != nil ? xaAirH2lConstFixnum(nth(0, args), valtbl, blocks) : nil)
         let bConst = (hasA1 != nil ? xaAirH2lConstFixnum(nth(1, args), valtbl, blocks) : nil)
-        let kfix0 = (aConst != nil || xaAirH2lArgFixP(0, ak0, origArgs, args, kmap, valtbl, blocks) != nil)
-        let kfix1 = (bConst != nil || xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks) != nil)
+        let kfix0 = (aConst != nil || (xaAirH2lArgFixP(0, ak0, origArgs, args, kmap, valtbl, blocks)) != nil)
+        let kfix1 = (bConst != nil || (xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) != nil)
         let dvp = ((op == "h.fx.eq" && dst != nil) ? xaAirH2lFxEq0Mod(origArgs, args, aConst, bConst, valtbl, blocks, xaAirH2lStSubst(st0)) : nil)
         if dvp != nil {
             return xaAirH2lEmitFxDivisible(dvp.0, dvp.1, dst, st0)
@@ -4063,24 +4066,24 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
         return xaAirH2lEmitConstLen(xaAirH2lVsLenKnown(dst, st0), dst, st0)
     } else if (op == "h.vec.len" &&
         hasA0 != nil &&
-        xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec")) != nil) {
         return xaAirH2lLowerVecLenOp(origArgs, args, valtbl, st0, kmap, dst, hasA0, ak0)
     } else if (op == "h.vec.ref" &&
         hasA0 != nil &&
-        xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "vec")) != nil) {
         return xaAirH2lLowerVecRefOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA0, ak0, ak1)
     } else if (op == "h.str.len" &&
         hasA0 != nil &&
-        xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "string") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "string")) != nil) {
         return xaAirH2lLowerStrLenOp(origArgs, args, st0, kmap, dst, hasA0, ak0)
     } else if (op == "h.str.byte" &&
         hasA0 != nil &&
-        xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "string") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "string")) != nil) {
         return xaAirH2lLowerStrByteOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA0, ak0, ak1)
     } else if (op == "h.map.get" &&
         (ak0 == "map" ||
-            (pairp(origArgs) && xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "map") != nil) ||
-            (hasA0 != nil && xaAirH2lOpIsKindP(nth(0, args), kmap, "map") != nil))) {
+            (pairp(origArgs) && (xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "map")) != nil) ||
+            (hasA0 != nil && (xaAirH2lOpIsKindP(nth(0, args), kmap, "map")) != nil))) {
         return xaAirH2lLowerMapGetOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA1, ak1)
     } else if (op == "h.f64.box" &&
         xaListLen(args) == 1 &&
@@ -4091,7 +4094,7 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
         xaListLen(args) == 1 &&
         xaAirVOpType(nth(0, args), valtbl) == "val" &&
         d0ty == "f64" &&
-        xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "f64") != nil) {
+        (xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "f64")) != nil) {
         return xaAirH2lLowerF64UnboxOp(origArgs, args, st0, kmap, dst, hasA0, ak0)
     } else if (op == "call.rt" &&
         pairp(dsts) &&
@@ -4103,12 +4106,12 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
             let cn = String(xaAirVOpArg1(nth(0, args)))
             let ca = xaAirVGetAttr(attrs, "cap")
             return ((ca == nil || String(ca.1) == "ffi") &&
-                (xaAirH2lFfiF64ReadP(cn, args, valtbl) != nil ||
-                    xaAirH2lFfiF64WriteP(cn, args, valtbl) != nil ||
-                    xaAirH2lFfiF64DotP(cn, args, dst, valtbl) != nil))
+                ((xaAirH2lFfiF64ReadP(cn, args, valtbl)) != nil ||
+                    (xaAirH2lFfiF64WriteP(cn, args, valtbl)) != nil ||
+                    (xaAirH2lFfiF64DotP(cn, args, dst, valtbl)) != nil))
         }()) != nil) {
         let cn = String(xaAirVOpArg1(nth(0, args)))
-        if xaAirH2lFfiF64ReadP(cn, args, valtbl) != nil {
+        if (xaAirH2lFfiF64ReadP(cn, args, valtbl)) != nil {
             return xaAirH2lEmitFfiF64Read(
                 cn == "rt_ffi_read_f32",
                 args,
@@ -4121,7 +4124,7 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
                 attrs,
                 st0
             )
-        } else if xaAirH2lFfiF64WriteP(cn, args, valtbl) != nil {
+        } else if (xaAirH2lFfiF64WriteP(cn, args, valtbl)) != nil {
             return xaAirH2lEmitFfiF64Write(
                 cn == "rt_ffi_write_f32",
                 args,
@@ -4179,7 +4182,7 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
             let cn = String(xaAirVOpArg1(nth(0, args)))
             return (cn == "rt_b_print" || cn == "rt_b_print_err")
         }()) &&
-        xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "string") != nil) {
+        (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "string")) != nil) {
         let cn = (String(xaAirVOpArg1(nth(0, args))) == "rt_b_print" ? "rt_b_print_str" : "rt_b_print_err_str")
         return xaAirH2lEmitInst(
             xaAirMkInst(dsts, "call.rt", [["imm-sym", cn], nth(1, args)], facts, src, attrs),
@@ -4235,7 +4238,7 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
 private func xaAirH2lVsAction(_ dsts: Any?, _ vs: Any?) -> Any? {
     if (vs != nil && pairp(dsts) && dsts.1 == nil) {
         let dst = dsts.0.0
-        if xaSbHasP(dst, vs[0]) != nil {
+        if (xaSbHasP(dst, vs[0])) != nil {
             return "skip"
         } else {
             return xaSbGetVal(dst, vs[5])
@@ -4265,7 +4268,7 @@ private func xaAirH2lFxNextP(_ insts: Any?, _ j: Any?, _ lim: Any?, _ dst: Any?)
         let nop = String(xaAirInstOp(ni))
         if (nop == "h.const" || nop == "h.copy" || nop == "l.copy") {
             return xaAirH2lFxNextP(insts, j + 1, lim, dst)
-        } else if (stringEqAt(nop, 0, "h.fx.") != nil &&
+        } else if ((stringEqAt(nop, 0, "h.fx.")) != nil &&
             (xaAirH2lFxBinLOp(nop) != nil ||
                 xaAirH2lFxCmpLOp(nop) != nil ||
                 nop == "h.fx.mul" ||
@@ -4273,7 +4276,7 @@ private func xaAirH2lFxNextP(_ insts: Any?, _ j: Any?, _ lim: Any?, _ dst: Any?)
                 nop == "h.fx.shr" ||
                 nop == "h.fx.div" ||
                 nop == "h.fx.mod") &&
-            xaAirH2lArgsHasVarP(xaAirInstArgs(ni), dst) != nil) {
+            (xaAirH2lArgsHasVarP(xaAirInstArgs(ni), dst)) != nil) {
             return true
         } else {
             return nil
@@ -4297,14 +4300,14 @@ func xaAirH2lMaybeFxuseInst(_ ins: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ 
         xaAirVOpTag(nth(1, args)) == "var" &&
         xaAirVOpType(nth(1, args), valtbl) == "val" &&
         xaAirVOpType(nth(2, args), valtbl) == "val" &&
-        xaAirH2lOpMayBeKindP(
+        (xaAirH2lOpMayBeKindP(
             xaAirH2lSubstOp(nth(1, args), xaAirH2lStSubst(st)),
             xaAirH2lStKmap(st),
             valtbl,
             blocks,
             "i64-vec"
-        ) != nil &&
-        xaAirH2lFxNextP(insts, i + 1, ((i + 6) < n ? i + 6 : n), nth(0, dsts.0)) != nil) {
+        )) != nil &&
+        (xaAirH2lFxNextP(insts, i + 1, ((i + 6) < n ? i + 6 : n), nth(0, dsts.0))) != nil) {
         return xaAirMkInst(
             dsts,
             xaAirInstOp(ins),

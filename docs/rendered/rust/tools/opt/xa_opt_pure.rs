@@ -333,7 +333,7 @@ fn xao_decl_kind_resolve(ty: Val, subst: Val, aliases: Val, visiting: Val, depth
         sym("exact-int")
     } else if al_truthy(&(xao_num_type_p(base))) {
         sym("num")
-    } else if (!(xao_t15_decl_kind(base, subst, aliases)).is_none()) {
+    } else if (!((xao_t15_decl_kind(base, subst, aliases)).is_none())) {
         sym("num")
     } else if (depth >= 24) {
         None
@@ -346,7 +346,11 @@ fn xao_decl_kind_resolve(ty: Val, subst: Val, aliases: Val, visiting: Val, depth
         } else {
             let entry = aliases.get(s);
             if (al_eq(al_at(entry, 0), sym("alias")) && (al_at(entry, 1)).is_none()) {
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { aliases });
+                let eal = if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) {
+                    al_at(entry, 3)
+                } else {
+                    aliases
+                };
                 xao_decl_kind_resolve(al_at(entry, 2), None, eal, map_put(visiting, s, true), al_wrap((depth + 1)))
             } else {
                 None
@@ -363,9 +367,13 @@ fn xao_decl_kind_resolve(ty: Val, subst: Val, aliases: Val, visiting: Val, depth
         } else {
             let entry = aliases.get(s);
             if (al_eq(al_at(entry, 0), sym("alias")) &&
-                (!(al_at(entry, 1)).is_none()) &&
+                (!((al_at(entry, 1)).is_none())) &&
                 (xao_proper_list_len(args) == xao_proper_list_len(al_at(entry, 1)))) {
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { aliases });
+                let eal = if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) {
+                    al_at(entry, 3)
+                } else {
+                    aliases
+                };
                 xao_decl_kind_resolve(al_at(entry, 2), xao_tyuse_bind(al_at(entry, 1), args, subst, HashMap::new()), eal, map_put(visiting, s, true), al_wrap((depth + 1)))
             } else {
                 None
@@ -1257,7 +1265,7 @@ fn xao_refine_type_pos_p(intarg: Val) -> bool {
 /// refinement over a 0-arity base.
 // local
 fn xao_decl_generic_head_p(s: String, cur_al: Val) -> bool {
-    ((!cur_al.is_none()) && (cur_al.contains_key(s) && (!(al_at(cur_al.get(s), 1)).is_none())))
+    ((!cur_al.is_none()) && (cur_al.contains_key(s) && (!((al_at(cur_al.get(s), 1)).is_none()))))
 }
 
 /// A refinement base is 0-arity: a builtin type name, an in-scope type parameter, or a declared 0-arity alias or
@@ -1422,7 +1430,7 @@ pub fn xao_tctx_ctors(tctx: Val) -> Val {
     if (vecp(tctx) &&
         (tctx.len() >= 5) &&
         al_eq(al_at(tctx, 0), sym("tctx")) &&
-        (!(al_at(tctx, 4)).is_none())) {
+        (!((al_at(tctx, 4)).is_none()))) {
         al_at(tctx, 4)
     } else {
         let al = xao_tctx_aliases(tctx);
@@ -1646,7 +1654,11 @@ fn xao_or_has_non_nil_ctx_loop(stk: Val) -> bool {
                     if ((depth >= 32) || visiting.contains_key(s)) {
                         None
                     } else {
-                        let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { aliases });
+                        let eal = if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) {
+                            al_at(entry, 3)
+                        } else {
+                            aliases
+                        };
                         xao_or_has_non_nil_ctx_loop(cons(vec![al_at(entry, 2), None, map_put(visiting, s, true), al_wrap((depth + 1)), eal], rem))
                     }
                 } else {
@@ -1663,13 +1675,17 @@ fn xao_or_has_non_nil_ctx_loop(stk: Val) -> bool {
             } else if ((!aliases.is_none()) && aliases.contains_key(s)) {
                 let entry = aliases.get(s);
                 if (al_eq(al_at(entry, 0), sym("alias")) &&
-                    (!(al_at(entry, 1)).is_none()) &&
+                    (!((al_at(entry, 1)).is_none())) &&
                     (xao_proper_list_len(args) == xao_proper_list_len(al_at(entry, 1)))) {
                     if ((depth >= 32) || visiting.contains_key(s)) {
                         None
                     } else {
                         let bs = xao_bind_or_subst(al_at(entry, 1), args, subst, visiting, aliases, HashMap::new());
-                        let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { aliases });
+                        let eal = if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) {
+                            al_at(entry, 3)
+                        } else {
+                            aliases
+                        };
                         xao_or_has_non_nil_ctx_loop(cons(vec![al_at(entry, 2), bs, map_put(visiting, s, true), al_wrap((depth + 1)), eal], rem))
                     }
                 } else {
@@ -1753,7 +1769,11 @@ pub fn xao_expand_alias_for_list_loop(ty: Val, aliases: Val, visiting: Val, dept
         } else {
             let entry = aliases.get(s);
             if (al_eq(al_at(entry, 0), sym("alias")) && (al_at(entry, 1)).is_none()) {
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { aliases });
+                let eal = if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) {
+                    al_at(entry, 3)
+                } else {
+                    aliases
+                };
                 xao_expand_alias_for_list_loop(al_at(entry, 2), eal, map_put(visiting, s, true), al_wrap((depth + 1)))
             } else {
                 None
@@ -1767,7 +1787,11 @@ pub fn xao_expand_alias_for_list_loop(ty: Val, aliases: Val, visiting: Val, dept
         } else {
             let entry = aliases.get(s);
             if (al_eq(al_at(entry, 0), sym("alias")) && (argc == xao_proper_list_len(al_at(entry, 1)))) {
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { aliases });
+                let eal = if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) {
+                    al_at(entry, 3)
+                } else {
+                    aliases
+                };
                 xao_expand_alias_for_list_loop(al_at(entry, 2), eal, map_put(visiting, s, true), al_wrap((depth + 1)))
             } else {
                 None
@@ -1833,7 +1857,7 @@ pub fn xao_type_expr_loop_eff_ctx(stk: Val, tpset: Val, epset: Val, allow_user: 
         let subst = al_at(item, 2);
         let visiting = al_at(item, 3);
         let depth = al_at(item, 4);
-        let cur_al = (if ((item.len() > 5) && (!(al_at(item, 5)).is_none())) { al_at(item, 5) } else { aliases });
+        let cur_al = (if ((item.len() > 5) && (!((al_at(item, 5)).is_none()))) { al_at(item, 5) } else { aliases });
         let rem = tail(stk);
         if al_truthy(&(xao_fl_form_p(expr))) {
             None
@@ -1909,13 +1933,13 @@ pub fn xao_type_expr_sym_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
     } else if ((!cur_al.is_none()) && cur_al.contains_key(s)) {
         let entry = cur_al.get(s);
-        if (!(al_at(entry, 1)).is_none()) {
+        if (!((al_at(entry, 1)).is_none())) {
             None
         } else if al_eq(al_at(entry, 0), sym("alias")) {
             if ((depth >= 32) || visiting.contains_key(s)) {
                 None
             } else {
-                let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { cur_al });
+                let eal = (if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) { al_at(entry, 3) } else { cur_al });
                 xao_type_expr_loop_eff_ctx(cons(
                     vec![al_at(entry, 2), intarg, None, map_put(visiting, s, true), al_wrap((depth + 1)), eal],
                     rem
@@ -2118,7 +2142,7 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
                 if (al_at(bs, 0)).is_none() {
                     None
                 } else {
-                    let eal = (if ((entry.len() > 3) && (!(al_at(entry, 3)).is_none())) { al_at(entry, 3) } else { cur_al });
+                    let eal = (if ((entry.len() > 3) && (!((al_at(entry, 3)).is_none()))) { al_at(entry, 3) } else { cur_al });
                     xao_type_expr_loop_eff_ctx(cons(
                         vec![al_at(entry, 2), intarg, al_at(bs, 1), map_put(visiting, s, true), al_wrap((depth + 1)), eal],
                         al_at(bs, 2)
@@ -4011,7 +4035,7 @@ fn xao_ctors_add_entry(k: String, ent: Val, aliases: Val, ctors: Val) -> Val {
         let tparams = al_at(ent, 1);
         let raw = al_at(ent, 2);
         let kind = al_at(ent, 3);
-        let def_al = (if ((ent.len() > 4) && (!(al_at(ent, 4)).is_none())) { al_at(ent, 4) } else { aliases });
+        let def_al = (if ((ent.len() > 4) && (!((al_at(ent, 4)).is_none()))) { al_at(ent, 4) } else { aliases });
         if al_eq(kind, sym("newtype")) {
             ctors
         } else if al_eq(kind, sym("struct")) {

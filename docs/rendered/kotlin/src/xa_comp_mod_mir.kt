@@ -66,7 +66,7 @@ fun xaAirLeanSeedExt(names: Any?, defs: Any?, va: Any?, tbl: Any?): Any? {
         names == null -> {
             return tbl
         }
-        xaSbHasP(names.first, defs) != null -> {
+        (xaSbHasP(names.first, defs)) != null -> {
             return xaAirLeanSeedExt(names.second, defs, va, tbl)
         }
         else -> {
@@ -1505,11 +1505,11 @@ private fun xaCompRtScanVisited(ks: Any?, gmask: Any?, rtds: Any?): Any? {
             k == "rt_ffi_trap_msg" -> {
                 return xaCompRtScanVisited(ks.second, gmask or 32L, rtds)
             }
-            stringEqAt(k, 0L, "rt_d_") != null -> {
+            (stringEqAt(k, 0L, "rt_d_")) != null -> {
                 val m1 = run {
                     when {
-                        (stringEqAt(k, 5L, "w1n_") != null ||
-                            stringEqAt(k, 5L, "ryu_") != null ||
+                        ((stringEqAt(k, 5L, "w1n_")) != null ||
+                            (stringEqAt(k, 5L, "ryu_")) != null ||
                             k == "rt_d_digits100" ||
                             k == "rt_d_f64_pow10" ||
                             k == "rt_d_zero_str" ||
@@ -1522,16 +1522,16 @@ private fun xaCompRtScanVisited(ks: Any?, gmask: Any?, rtds: Any?): Any? {
                             k == "rt_d_msg_bits_f64") -> {
                             gmask or 1L
                         }
-                        stringEqAt(k, 5L, "w1s_") != null -> {
+                        (stringEqAt(k, 5L, "w1s_")) != null -> {
                             gmask or 2L
                         }
-                        stringEqAt(k, 5L, "w1f_") != null -> {
+                        (stringEqAt(k, 5L, "w1f_")) != null -> {
                             gmask or 4L
                         }
-                        stringEqAt(k, 5L, "w1u_") != null -> {
+                        (stringEqAt(k, 5L, "w1u_")) != null -> {
                             gmask or 8L
                         }
-                        stringEqAt(k, 5L, "w2p_") != null -> {
+                        (stringEqAt(k, 5L, "w2p_")) != null -> {
                             gmask or 16L
                         }
                         else -> {
@@ -2039,7 +2039,7 @@ private fun xaCompRtRtdsCompleteP(rtds: Any?, em: Any?, hasFfiP: Any?): Any? {
         val lbl = rtds.first
         if (em.containsKey(lbl) ||
             lbl == "rt_d_sym_t" ||
-            stringEqAt(lbl, 0L, "rt_d_lib_") != null ||
+            (stringEqAt(lbl, 0L, "rt_d_lib_")) != null ||
             (!(hasFfiP != null) && xaAirRtPalFfiStrP(lbl) != null)) {
             return xaCompRtRtdsCompleteP(rtds.second, em, hasFfiP)
         } else {
@@ -2072,7 +2072,7 @@ fun xaCompRtLiveDataSelect(visited: Any?): Any? {
             s7
         }
     }
-    if (xaCompRtRtdsCompleteP(rtds, s8.second, hasFfiP) != null) {
+    if ((xaCompRtRtdsCompleteP(rtds, s8.second, hasFfiP)) != null) {
         return reverse(s8.first)
     } else {
         val pal = xaAirRtPalData()
@@ -2322,7 +2322,7 @@ fun xaAirSplitTopFn(funcs: Any?, topFn: Any?, funs: Any?, nonAcc: Any?, topAcc: 
         return Pair(reverse(nonAcc), reverse(topAcc))
     } else {
         val afn = funcs.first
-        if (xaAirTopFnP(xaAirFnName(afn), topFn, funs) != null || xaAirFnBtOwner(afn, funs) == topFn) {
+        if ((xaAirTopFnP(xaAirFnName(afn), topFn, funs)) != null || xaAirFnBtOwner(afn, funs) == topFn) {
             return xaAirSplitTopFn(funcs.second, topFn, funs, nonAcc, Pair(afn, topAcc))
         } else {
             return xaAirSplitTopFn(funcs.second, topFn, funs, Pair(afn, nonAcc), topAcc)
@@ -2801,7 +2801,7 @@ fun xaAirM4bCollectUdataLbls(udata: Any?, m: Any?): Any? {
 // True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
 // `rt_clo_*`, or `rt_jit_symtab`).
 private fun xaAirM4bRtDataKeepLblP(nm: Any?, liveLbls: Any?): Any? {
-    return (xaSbHasP(nm, liveLbls) != null ||
+    return ((xaSbHasP(nm, liveLbls)) != null ||
         xaRtBssBufferP(nm) != null ||
         nm == "rt_jit_symtab" ||
         (nm.size >= 7L && sub(nm, 0L, 7L) == "rt_clo_"))
@@ -2857,7 +2857,7 @@ private fun xaAirM4bShakeRtDataLoop(xs: Any?, liveLbls: Any?, pin: Any?, keep: A
                     nm == "rt_cli_argc" -> {
                         return xaAirM4bShakeRtDataLoop(xs.second, liveLbls, "semi", true, null, Pair(it, accA))
                     }
-                    xaAirM4bRtDataKeepLblP(nm, liveLbls) != null -> {
+                    (xaAirM4bRtDataKeepLblP(nm, liveLbls)) != null -> {
                         return xaAirM4bShakeRtDataLoop(xs.second, liveLbls, null, true, null, Pair(it, accA))
                     }
                     else -> {
@@ -3393,7 +3393,7 @@ private fun xaM4bAddRelEdge(lbl: Any?, nextVa: Any?, elf: Any?, vbase: Any?, ite
         } else {
             val cur = em[snm]
             val ek = Pair(kd, tnm)
-            if (member(ek, cur) != null) {
+            if ((member(ek, cur)) != null) {
                 return em
             } else {
                 return (em + (snm to Pair(ek, cur)))
@@ -3604,7 +3604,7 @@ private fun xaM4bAddIrEdge(snm: Any?, kd: Any?, lbl: Any?, itemsV: Any?, nitems:
         } else {
             val cur = em[snm]
             val ek = Pair(k1, tnm)
-            if (member(ek, cur) != null) {
+            if ((member(ek, cur)) != null) {
                 return em
             } else {
                 return (em + (snm to Pair(ek, cur)))
@@ -3704,10 +3704,10 @@ private fun xaM4bCollectRtSelfCalls(items: Any?, elf: Any?, vbase: Any?, em: Any
             elf,
             vbase,
             run {
-                if (kd == "rt" && xaM4bRtHasSelfCallP(elf, fo, fo, fe) != null) {
+                if (kd == "rt" && (xaM4bRtHasSelfCallP(elf, fo, fo, fe)) != null) {
                     val cur = em[nm]
                     val ek = Pair("call", nm)
-                    if (member(ek, cur) != null) {
+                    if ((member(ek, cur)) != null) {
                         em
                     } else {
                         (em + (nm to Pair(ek, cur)))
@@ -4239,7 +4239,7 @@ private fun xaM4bCollectStubVas(ir: Any?, tbl1: Any?, seen: Any?, acc: Any?): An
         val ins = ir.first
         if (pairp(ins) && ins.first == 0L && stringp(nth(1L, ins))) {
             val nm = nth(1L, ins)
-            if (seen.containsKey(nm) || stringEqAt(nm, 0L, ".") != null) {
+            if (seen.containsKey(nm) || (stringEqAt(nm, 0L, ".")) != null) {
                 return xaM4bCollectStubVas(ir.second, tbl1, seen, acc)
             } else {
                 val va = xaLblGetVal(nm, tbl1)
@@ -4396,7 +4396,7 @@ private fun xaM4bPinInit(initArgs: Any?, ufns: Any?, o2P: Any?, tbl: Any?, vbase
             !(numberp(xcmid) && xcmid >= 0L && stringp(topFn) && (hasTop == null || hasTop == true)) -> {
                 error("invalid init-args header fields")
             }
-            (hasTop != null && !(xaM4bUfnHasP(ufns, "xfn_" + topFn) != null)) -> {
+            (hasTop != null && !((xaM4bUfnHasP(ufns, "xfn_" + topFn)) != null)) -> {
                 error("init-args top-fn is not a verified user function: " + topFn)
             }
             !(xaM4bInitPairsOkP(symord) != null &&

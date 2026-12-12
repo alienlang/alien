@@ -2218,7 +2218,7 @@ function xalT15LegacyOnlyP(cs, vars, gt) {
     (xalProperListLen(head(cs)) === 2n) &&
     symbolp(head(head(cs))) &&
     (!(al_eq(head(head(cs)), sym("=")))) &&
-    (!(al_at(gt, 0n)).has(stringDowncase(al_str(head(head(cs)))))) &&
+    (!((al_at(gt, 0n)).has(stringDowncase(al_str(head(head(cs))))))) &&
     symbolp(head(tail(head(cs)))) &&
     al_truthy(member(al_str(head(tail(head(cs)))), vars)))) {
     return xalT15LegacyOnlyP(tail(cs), vars, gt);
@@ -2702,7 +2702,7 @@ function xalT15ProjArgsOk(ptys, atys, bm, gt) {
     return true;
   } else if ((al_truthy(xalT15WildP(head(atys))) ||
     (xalT15Projs([head(ptys)], al_at(gt, 6n), null) === null) ||
-    (symbolp(head(ptys)) && (!(al_at(gt, 6n)).has(al_str(head(ptys))))))) {
+    (symbolp(head(ptys)) && (!((al_at(gt, 6n)).has(al_str(head(ptys)))))))) {
     return xalT15ProjArgsOk(tail(ptys), tail(atys), bm, gt);
   } else {
     const n = xalT15NormOrNil(xalT15Tsubst(head(ptys), bm), gt);
@@ -3881,7 +3881,7 @@ function xalT15UnusedDefault(ms, is) {
 function xalT15InheritsP(m, is) {
   if ((is === null)) {
     return null;
-  } else if ((!(al_at(head(is), 2n)).has(m))) {
+  } else if ((!((al_at(head(is), 2n)).has(m)))) {
     return true;
   } else {
     return xalT15InheritsP(m, tail(is));

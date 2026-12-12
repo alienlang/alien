@@ -818,7 +818,7 @@ pub fn xa_be_a64_collect_lbls_into(forms: Val, tbl: Val) -> Val {
         tbl
     } else {
         let f = head(forms);
-        if (pairp(f) && al_eq(head(f), sym("lbl")) && (!(nth(1, f)).is_none())) {
+        if (pairp(f) && al_eq(head(f), sym("lbl")) && (!((nth(1, f)).is_none()))) {
             xa_be_a64_collect_lbls_into(tail(forms), map_put(tbl, nth(1, f), true))
         } else {
             xa_be_a64_collect_lbls_into(tail(forms), tbl)
@@ -1295,7 +1295,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
             || if al_truthy(&(raw_p)) {
                 xa_sb_has_p("rt_gc_run", rt_names_m)
             } else {
-                (!(xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run")).is_none())
+                (!((xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run")).is_none()))
             }
         )
     };
@@ -1335,7 +1335,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
             if al_truthy(&(raw_p)) {
                 xa_sb_has_p("rt_b_cli_args", rt_names_m)
             } else {
-                (!(xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_b_cli_args")).is_none())
+                (!((xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_b_cli_args")).is_none()))
             },
             || xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs_f)
         )
@@ -1488,7 +1488,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod: Val, prof: Val) -> Val {
 /// the raw `f64` argument register budget of xa-air-l-rcc-fp-cap) see the ISA being compiled.
 pub fn xa_be_a64_cmod_with_tgt(cmod: Val) -> Val {
     let mo = xa_cmod_mt_opts(cmod);
-    if (pairp(mo) && (!(nth(0, mo)).is_none())) {
+    if (pairp(mo) && (!((nth(0, mo)).is_none()))) {
         cmod
     } else {
         xa_cmod_set_cflags(

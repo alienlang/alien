@@ -874,7 +874,7 @@ fn xa_fs_audit_lisa(ins: Val, fn_nm: Val, isa: Val, allow_priv_p: Val) -> Val {
         let want_arch = (if (isa == "x86-64") { "x64" } else { "a64" });
         if (info.is_none() || (!(nth(0, info) == want_arch))) {
             panic!("{}", concat("freestanding AIR-L audit: wrong-target or unknown l.isa ", concat(kind, concat(" in ", fn_nm))));
-        } else if (!(nth(3, info)).is_none()) {
+        } else if (!((nth(3, info)).is_none())) {
             let sa = xa_air_v_get_attr(attrs, "sysreg");
             let sn = (if (pairp(sa) && stringp(tail(sa))) { tail(sa) } else { "" });
             let si = xa_air_a64_sysreg_info(sn);
@@ -2401,7 +2401,7 @@ fn xa_fs_x64_label_fallthrough_rets(xs: Val, next_lbl: Val, acc: Val) -> Val {
         if (((op == 5) || (op == 6)) &&
             pairp(r1) &&
             (!(head(head(r1)) == 0)) &&
-            (!(xa_fs_x64_ret_stub(r1, 0, None)).is_none())) {
+            (!((xa_fs_x64_ret_stub(r1, 0, None)).is_none()))) {
             xa_fs_x64_label_fallthrough_rets(r1, al_wrap((next_lbl + 1)), cons(vec![0, next_lbl], cons(ins, acc)))
         } else {
             xa_fs_x64_label_fallthrough_rets(r1, next_lbl, cons(ins, acc))

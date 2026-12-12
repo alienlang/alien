@@ -428,7 +428,7 @@ func xaMacMfldHint(_ rawt: Any?, _ tname: Any?, _ tps: Any?, _ vs: Any?, _ stbl:
     let srt = xaSbGetVal(" ?mvty:" + String(vs), stbl)
     let targs = ((pairp(srt) && symbolp(srt.0) && srt.0 != nil && stringDowncase(String(srt.0)) == tname) ? srt.1 : nil)
     let h = xaMacTySubstEval(rawt, tps, targs, nil)
-    if xaMacTyOpaqueP([h], stbl) != nil {
+    if (xaMacTyOpaqueP([h], stbl)) != nil {
         return nil
     } else {
         return h
@@ -444,7 +444,7 @@ func xaMacTyOpaqueP(_ stk: Any?, _ stbl: Any?) -> Any? {
         return true
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        (String(stk.0)[0] == 33 || xaMacFnTparamP(stringDowncase(String(stk.0)), stbl) != nil)) {
+        (String(stk.0)[0] == 33 || (xaMacFnTparamP(stringDowncase(String(stk.0)), stbl)) != nil)) {
         return true
     } else if (pairp(stk.0) && stk.0.0 == "quote") {
         return xaMacTyOpaqueP(stk.1, stbl)
@@ -684,7 +684,7 @@ func xaMacPatFlatVarsLoop(_ stk: Any?, _ allowAdt: Any?, _ stbl: Any?, _ vset: A
     } else {
         let p = stk.0
         let rem = stk.1
-        if xaMacPatVarSymP(p, allowAdt, stbl) != nil {
+        if (xaMacPatVarSymP(p, allowAdt, stbl)) != nil {
             return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, xaAvlPut(stringDowncase(String(p)), String(p), vset))
         } else if pairp(p) == nil {
             return xaMacPatFlatVarsLoop(rem, allowAdt, stbl, vset)
@@ -761,7 +761,7 @@ func xaMacCheckOrAltsLoop(_ alts: Any?, _ ref: Any?, _ allowAdt: Any?, _ stbl: A
         return true
     } else {
         let vi = xaMacPatFlatVarsLoop([alts.0], allowAdt, stbl, nil)
-        if xaMacAvlSetEqP(ref, vi) != nil {
+        if (xaMacAvlSetEqP(ref, vi)) != nil {
             return xaMacCheckOrAltsLoop(alts.1, ref, allowAdt, stbl)
         } else {
             fatalError("Match error: or-pattern alternatives must bind identical variables")
@@ -1003,7 +1003,7 @@ func xaMacOrBindOnce(_ disjs: Any?, _ vsym: Any?, _ allowAdt: Any?, _ vnames: An
 func xaMacPatBind(_ pat: Any?, _ vsym: Any?, _ allowAdt: Any?, _ body: Any?, _ stbl: Any?, _ gid: Any?) -> Any? {
     if xaMacPatHasVarsP(pat) == nil {
         return (body, gid)
-    } else if xaMacPatHasOrVarsP(pat, allowAdt, stbl) != nil {
+    } else if (xaMacPatHasOrVarsP(pat, allowAdt, stbl)) != nil {
         let disjs = xaMacPatDistOrs([pat], nil, 0)
         let vnames = reverse(xaMacAvlValsStk([xaMacPatFlatVarsLoop([pat], allowAdt, stbl, nil)], nil))
         return xaMacOrBindOnce(disjs, vsym, allowAdt, vnames, nil, true, body, nil, stbl, gid, nil)
@@ -1171,7 +1171,7 @@ func xaMacHasAnyAdtP(_ clauses: Any?, _ stbl: Any?) -> Any? {
         return nil
     } else {
         let cl = clauses.0
-        if (pairp(cl) && xaMacHasAnyAdtPat([cl.0], stbl) != nil) {
+        if (pairp(cl) && (xaMacHasAnyAdtPat([cl.0], stbl)) != nil) {
             return true
         } else {
             return xaMacHasAnyAdtP(clauses.1, stbl)
@@ -1185,7 +1185,7 @@ func xaMacHasAnyAdtRecv(_ pcls: Any?, _ stbl: Any?) -> Any? {
         return nil
     } else {
         let cl = pcls.0
-        if (pairp(cl) && pairp(cl.0) && xaMacHasAnyAdtPat([cl.0.0], stbl) != nil) {
+        if (pairp(cl) && pairp(cl.0) && (xaMacHasAnyAdtPat([cl.0.0], stbl)) != nil) {
             return true
         } else {
             return xaMacHasAnyAdtRecv(pcls.1, stbl)
@@ -1270,7 +1270,7 @@ func xaMacMatIsWildP(_ p: Any?, _ stbl: Any?) -> Any? {
 func xaMacMatRowWildP(_ row: Any?, _ stbl: Any?) -> Any? {
     if row == nil {
         return true
-    } else if xaMacMatIsWildP(row.0, stbl) != nil {
+    } else if (xaMacMatIsWildP(row.0, stbl)) != nil {
         return xaMacMatRowWildP(row.1, stbl)
     } else {
         return nil
@@ -1281,7 +1281,7 @@ func xaMacMatRowWildP(_ row: Any?, _ stbl: Any?) -> Any? {
 func xaMacMatAnyWildRowP(_ rows: Any?, _ stbl: Any?) -> Any? {
     if rows == nil {
         return nil
-    } else if xaMacMatRowWildP(rows.0, stbl) != nil {
+    } else if (xaMacMatRowWildP(rows.0, stbl)) != nil {
         return true
     } else {
         return xaMacMatAnyWildRowP(rows.1, stbl)
@@ -1352,7 +1352,7 @@ func xaMacMatExpandColRows(_ rows: Any?, _ c: Any?, _ acc: Any?) -> Any? {
 func xaMacMatColHasNonwildP(_ rows: Any?, _ c: Any?, _ stbl: Any?) -> Any? {
     if rows == nil {
         return nil
-    } else if xaMacMatIsWildP(nth(c, rows.0), stbl) != nil {
+    } else if (xaMacMatIsWildP(nth(c, rows.0), stbl)) != nil {
         return xaMacMatColHasNonwildP(rows.1, c, stbl)
     } else {
         return true
@@ -1363,7 +1363,7 @@ func xaMacMatColHasNonwildP(_ rows: Any?, _ c: Any?, _ stbl: Any?) -> Any? {
 func xaMacMatFindCol(_ rows: Any?, _ c: Any?, _ ncols: Any?, _ stbl: Any?) -> Any? {
     if c >= ncols {
         return -1
-    } else if xaMacMatColHasNonwildP(rows, c, stbl) != nil {
+    } else if (xaMacMatColHasNonwildP(rows, c, stbl)) != nil {
         return c
     } else {
         return xaMacMatFindCol(rows, c + 1, ncols, stbl)
@@ -1388,7 +1388,7 @@ func xaMacMatResolve(_ rt: Any?, _ stbl: Any?) -> Any? {
         return nil
     } else if symbolp(rt) {
         let s = stringDowncase(String(rt))
-        if (xaAllTparamsTypeP(s, stbl, nil) != nil || xaMacFnTparamP(s, stbl) != nil) {
+        if ((xaAllTparamsTypeP(s, stbl, nil)) != nil || (xaMacFnTparamP(s, stbl)) != nil) {
             return nil
         } else {
             let d = xaSbGetVal("__data_type:" + s, stbl)
@@ -1484,7 +1484,7 @@ func xaMacMatSpecRows(_ rows: Any?, _ c: Any?, _ vname: Any?, _ varity: Any?, _ 
     } else {
         let row = rows.0
         let pc = nth(c, row)
-        if xaMacMatIsWildP(pc, stbl) != nil {
+        if (xaMacMatIsWildP(pc, stbl)) != nil {
             let nr = xaMacMatReplaceCol(row, c, xaMacMatMkWilds(varity, nil), nil)
             return xaMacMatSpecRows(rows.1, c, vname, varity, stbl, (nr, acc))
         } else if (vname != nil &&
@@ -1527,7 +1527,7 @@ func xaMacMatExhaustLoop(_ work: Any?, _ stbl: Any?) -> Any? {
         let rem = work.1
         if rows == nil {
             return nil
-        } else if xaMacMatAnyWildRowP(rows, stbl) != nil {
+        } else if (xaMacMatAnyWildRowP(rows, stbl)) != nil {
             return xaMacMatExhaustLoop(rem, stbl)
         } else {
             let c = xaMacMatFindCol(rows, 0, xaListLen(types), stbl)
@@ -1553,7 +1553,7 @@ func xaMacAdtUngVrows(_ scls: Any?, _ vn: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let scl = scls.0
-        if nth(1, scl) != nil {
+        if (nth(1, scl)) != nil {
             return xaMacAdtUngVrows(scls.1, vn, acc)
         } else {
             let subs = xaMacAdtCollectSubs([scl], vn, nil)
@@ -1612,7 +1612,7 @@ func xaMacAdtCheckExhaust(_ vmeta: Any?, _ seen: Any?, _ tname: Any?, _ scls: An
             let drec = xaSbGetVal("__data_type:" + tname, stbl)
             let raw = (assoc(vn, nth(5, drec))).1
             let types = xaMacMatFieldDomains(nth(3, vmeta.0), raw, nth(4, drec), targs, nil)
-            if (rows != nil && xaMacMatExhaustLoop([(rows, types)], stbl) != nil) {
+            if (rows != nil && (xaMacMatExhaustLoop([(rows, types)], stbl)) != nil) {
                 return xaMacAdtCheckExhaust(vmeta.1, seen, tname, scls, targs, stbl)
             } else {
                 fatalError("Non-exhaustive match on " + tname + ": missing variant " + vn)
@@ -1667,10 +1667,10 @@ func xaMacAdtOrCheck2(_ stk: Any?, _ tname: Any?, _ stbl: Any?, _ hasg: Any?, _ 
                             fatalError("Match error: variant " + hn + " expects " + String(exp) + " fields, got " + String(got))
                         } else if (xaSbHasP(hn, preseen)) != nil {
                             fatalError("Match error: duplicate pattern for variant " + hn)
-                        } else if (hasg == nil && xaMacAdtPatInListP(p, seenpats) != nil) {
+                        } else if (hasg == nil && (xaMacAdtPatInListP(p, seenpats)) != nil) {
                             fatalError("Match error: duplicate pattern for variant " + hn)
                         } else {
-                            let nseen = ((hasg == nil && xaMacAdtSimpleFieldsP(fargs, stbl) != nil) ? xaAvlPut(hn, true, seen) : seen)
+                            let nseen = ((hasg == nil && (xaMacAdtSimpleFieldsP(fargs, stbl)) != nil) ? xaAvlPut(hn, true, seen) : seen)
                             let nspats = (hasg != nil ? seenpats : (p, seenpats))
                             return xaMacAdtOrCheck2(rem, tname, stbl, hasg, preseen, nseen, nspats, owild, true)
                         }
@@ -1696,7 +1696,7 @@ func xaMacAdtOrCheck2(_ stk: Any?, _ tname: Any?, _ stbl: Any?, _ hasg: Any?, _ 
                             fatalError("Match error: variant " + sn + " expects " + String(exp) + " fields, got 0")
                         } else if (xaSbHasP(sn, preseen)) != nil {
                             fatalError("Match error: duplicate pattern for variant " + sn)
-                        } else if (hasg == nil && xaMacAdtPatInListP(p, seenpats) != nil) {
+                        } else if (hasg == nil && (xaMacAdtPatInListP(p, seenpats)) != nil) {
                             fatalError("Match error: duplicate pattern for variant " + sn)
                         } else {
                             let nseen = (hasg != nil ? seen : xaAvlPut(sn, true, seen))
@@ -1760,11 +1760,11 @@ func xaMacAdtValidateScls(_ scls: Any?, _ tname: Any?, _ stbl: Any?, _ seen: Any
                             fatalError("Match error: variant " + hn + " expects " + String(exp) + " fields, got " + String(got))
                         } else if (xaSbHasP(hn, seen)) != nil {
                             fatalError("Match error: duplicate pattern for variant " + hn)
-                        } else if (hasg == nil && xaMacAdtPatInListP(pat, seenpats) != nil) {
+                        } else if (hasg == nil && (xaMacAdtPatInListP(pat, seenpats)) != nil) {
                             fatalError("Match error: duplicate pattern for variant " + hn)
                         } else {
                             let nj = (sawgwild != nil ? nil : canjtbl)
-                            let nseen = ((hasg == nil && xaMacAdtSimpleFieldsP(fargs, stbl) != nil) ? xaAvlPut(hn, true, seen) : seen)
+                            let nseen = ((hasg == nil && (xaMacAdtSimpleFieldsP(fargs, stbl)) != nil) ? xaAvlPut(hn, true, seen) : seen)
                             let nspats = (hasg != nil ? seenpats : (pat, seenpats))
                             return xaMacAdtValidateScls(scls.1, tname, stbl, nseen, nspats, haswild, sawgwild, nj)
                         }
@@ -1798,7 +1798,7 @@ func xaMacAdtValidateScls(_ scls: Any?, _ tname: Any?, _ stbl: Any?, _ seen: Any
                             fatalError("Match error: variant " + sn + " expects " + String(exp) + " fields, got 0")
                         } else if (xaSbHasP(sn, seen)) != nil {
                             fatalError("Match error: duplicate pattern for variant " + sn)
-                        } else if (hasg == nil && xaMacAdtPatInListP(pat, seenpats) != nil) {
+                        } else if (hasg == nil && (xaMacAdtPatInListP(pat, seenpats)) != nil) {
                             fatalError("Match error: duplicate pattern for variant " + sn)
                         } else {
                             let nj = (sawgwild != nil ? nil : canjtbl)
@@ -1843,7 +1843,7 @@ func xaMacAdtSplitWilds(_ scls: Any?, _ stbl: Any?, _ vacc: Any?) -> Any? {
         return (reverse(vacc), nil)
     } else {
         let scl = scls.0
-        if xaMacAdtPatHasWildLoop([nth(0, scl)], stbl) != nil {
+        if (xaMacAdtPatHasWildLoop([nth(0, scl)], stbl)) != nil {
             return (reverse(vacc), scls)
         } else {
             return xaMacAdtSplitWilds(scls.1, stbl, (scl, vacc))
@@ -1933,7 +1933,7 @@ func xaMacAdtFieldsBnds(_ fargs: Any?, _ vsym: Any?, _ stbl: Any?, _ gid: Any?) 
 func xaMacAdtFieldsHasOrVarsP(_ fargs: Any?, _ stbl: Any?) -> Any? {
     if fargs == nil {
         return nil
-    } else if xaMacPatHasOrVarsP(fargs.0, true, stbl) != nil {
+    } else if (xaMacPatHasOrVarsP(fargs.0, true, stbl)) != nil {
         return true
     } else {
         return xaMacAdtFieldsHasOrVarsP(fargs.1, stbl)
@@ -2070,7 +2070,7 @@ func xaMacAdtBuildArms(_ vmeta: Any?, _ vcls: Any?, _ vsym: Any?, _ stbl: Any?, 
             return xaMacAdtBuildArms(vmeta.1, vcls, vsym, stbl, elsebody, gid, arms)
         } else {
             let s0 = subs.0
-            if (subs.1 == nil && (nth(1, s0)) == nil && xaMacAdtSimpleFieldsP(nth(0, s0), stbl) != nil) {
+            if (subs.1 == nil && (nth(1, s0)) == nil && (xaMacAdtSimpleFieldsP(nth(0, s0), stbl)) != nil) {
                 let bnds = xaMacAdtBuildBnds(nth(0, s0), vsym, 1, vname, stbl, nil)
                 let bexpr = xaMacMkProgn(nth(3, s0))
                 let armbody0 = (bnds == nil ? bexpr : ["let", bnds, bexpr])
@@ -2217,7 +2217,7 @@ func xaMacAdtNeedsSequentialOrP(_ vcls: Any?, _ stbl: Any?) -> Any? {
     } else {
         let pat = nth(0, vcls.0)
         if (pairp(pat) && symbolp(pat.0) && stringDowncase(String(pat.0)) == "or") {
-            if (nth(1, vcls.0) != nil || xaMacAdtOrMultiP(pat.1, nil) != nil) {
+            if ((nth(1, vcls.0)) != nil || (xaMacAdtOrMultiP(pat.1, nil)) != nil) {
                 return true
             } else {
                 return xaMacAdtNeedsSequentialOrP(vcls.1, stbl)
@@ -2298,7 +2298,7 @@ func xaMacExpandMatch(_ scrut: Any?, _ clauses: Any?, _ stbl: Any?, _ gid: Any?)
 func xaMacExpandMatchBase(_ scrut: Any?, _ clauses: Any?, _ stbl0: Any?, _ gid0: Any?) -> Any? {
     let scls0 = xaMacSplitAllClauses(clauses, nil)
     let adt = xaMacAdtDetect(clauses, stbl0)
-    let allowAdt = (adt != nil || xaMacHasAnyAdtP(clauses, stbl0) != nil)
+    let allowAdt = (adt != nil || (xaMacHasAnyAdtP(clauses, stbl0)) != nil)
     let _dup = xaMacCheckClauseDups(scls0, allowAdt, stbl0)
     let gp = xaMacGensym(gid0)
     let vsym = gp.0
@@ -2320,7 +2320,7 @@ func xaMacExpandMatchBase(_ scrut: Any?, _ clauses: Any?, _ stbl0: Any?, _ gid0:
             let targs = xaMacScrutTargs(scrut, tname, stbl)
             let _ok = (haswild == nil ? xaMacAdtCheckExhaust(vmeta, seen, tname, scls, targs, stbl) : true)
             let sp = (canjtbl != nil ? xaMacAdtSplitWilds(scls, stbl, nil) : nil)
-            if (canjtbl == nil || xaMacAdtNeedsSequentialOrP(sp.0, stbl) != nil) {
+            if (canjtbl == nil || (xaMacAdtNeedsSequentialOrP(sp.0, stbl)) != nil) {
                 let cr = xaMacMatchSclsLoop(
                     reverse(scls),
                     vsym,
@@ -2439,7 +2439,7 @@ func xaMacRwBndTypeIn(_ b: Any?, _ stbl: Any?) -> Any? {
                 String(rawt.0) == "?" &&
                 pairp(rawt.1) &&
                 rawt.1.1 == nil &&
-                xaTypeIsUniqueP(nth(1, rawt)) != nil)
+                (xaTypeIsUniqueP(nth(1, rawt))) != nil)
             let chkT = (optU != nil ? ["?", xaStripUniqType(nth(1, rawt))] : rawt)
             let _chk = xaNormTypeValIn(chkT, stbl, nil, fntp, true)
             let _bchk = xaBorChkNotHere(rawt)
@@ -2555,7 +2555,7 @@ func xaMacRecvToClausesLoop(_ pcls: Any?, _ acc: Any?) -> Any? {
 /// Appends any `:after` timeout arm under `__xa_after_tag` onto the encoded `recv-match` clause list.
 func xaMacRecvToClauses(_ parsed: Any?) -> Any? {
     let base = xaMacRecvToClausesLoop(parsed.0, nil)
-    if nth(1, parsed) != nil {
+    if (nth(1, parsed)) != nil {
         return xaAppendFast(base, [(["__xa_after_tag"], nth(2, parsed))])
     } else {
         return base
@@ -2704,7 +2704,7 @@ func xaMacRecvGuardWrap(_ rguard: Any?, _ rsyms: Any?, _ gid: Any?) -> Any? {
 func xaMacRecvHasGuardP(_ pcls: Any?) -> Any? {
     if pcls == nil {
         return nil
-    } else if nth(1, pcls.0.0) != nil {
+    } else if (nth(1, pcls.0.0)) != nil {
         return true
     } else {
         return xaMacRecvHasGuardP(pcls.1)
@@ -2916,7 +2916,7 @@ func xaMacExpandRecvMatch(_ rws: Any?, _ stbl: Any?, _ gid: Any?) -> Any? {
     let hasafter = nth(1, sp)
     let aspec = nth(2, sp)
     let anyG = xaMacRecvHasGuardP(pcls)
-    let allowAdt = ((xaMacAdtDetectRecv(pcls, stbl)) != nil || xaMacHasAnyAdtRecv(pcls, stbl) != nil)
+    let allowAdt = ((xaMacAdtDetectRecv(pcls, stbl)) != nil || (xaMacHasAnyAdtRecv(pcls, stbl)) != nil)
     let g0 = xaMacGensym(gid)
     let dlsym = g0.0
     let g1 = xaMacGensym(g0.1)

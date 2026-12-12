@@ -1523,7 +1523,7 @@ pub fn xa_air_fact_valid_p(f: Val) -> Val {
         let hd = head(f);
         let n = xa_list_len(f);
         if ((hd == "kind") && (n == 2)) {
-            (stringp(nth(1, f)) && ((nth(1, f) == "list") || (!(xa_air_kind_info(nth(1, f))).is_none())))
+            (stringp(nth(1, f)) && ((nth(1, f) == "list") || (!((xa_air_kind_info(nth(1, f))).is_none()))))
         } else if ((hd == "tag") && (n == 2)) {
             let tg = nth(1, f);
             (numberp(tg) && ((tg >= 0) && (tg <= 7)))
@@ -3068,7 +3068,7 @@ pub fn xa_air_v_eff_dep(opstr: Val, args: Val, fn_map: Val) -> Val {
     };
     if (stringp(cn) &&
         (!(al_truthy(&(clo)) && al_truthy(&(xa_air_v_dyn_thunk_p(cn))))) &&
-        (!(if al_truthy(&(clo)) { xa_air_v_clo_local(cn, fn_map) } else { xa_sb_get_val(cn, fn_map) }).is_none())) {
+        (!((if al_truthy(&(clo)) { xa_air_v_clo_local(cn, fn_map) } else { xa_sb_get_val(cn, fn_map) }).is_none()))) {
         cn
     } else {
         None
@@ -3139,7 +3139,7 @@ pub fn xa_air_v_clo_decl_mask(opstr: Val, args: Val, fn_map: Val) -> Val {
 pub fn xa_air_v_attr_allowed(opstr: Val, args: Val, fn_caps: Val, fn_map: Val) -> Val {
     if ((opstr == "h.clo.new") &&
         al_truthy(&(xa_air_v_cap_mask_p(fn_caps))) &&
-        (!(xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map)).is_none())) {
+        (!((xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map)).is_none()))) {
         (fn_caps | xa_air_v_clo_decl_mask(opstr, args, fn_map))
     } else {
         fn_caps
@@ -4898,14 +4898,18 @@ fn xa_air_v_p1_bs_step(insts: Val, i: i64, n: i64, rstk: Val, defd: Val, poisone
         let need_hs = if al_truthy(&(is_ce)) {
             is_ce
         } else {
-            (if (!cf.is_none()) { (if (!(nth(1, cf)).is_none()) { is_call } else { None }) } else { None })
+            if (!cf.is_none()) {
+                (if (!((nth(1, cf)).is_none())) { is_call } else { None })
+            } else {
+                None
+            }
         };
         let p3c = if (al_truthy(&(need_hs)) && (!(al_truthy(&(xa_air_v_bs_empty_p(d1, nw)))))) {
             xa_air_v_bs_or(p3, d1, nw)
         } else {
             p3
         };
-        let hs1 = if ((!cf.is_none()) && (!(nth(1, cf)).is_none()) && al_truthy(&(is_call))) {
+        let hs1 = if ((!cf.is_none()) && (!((nth(1, cf)).is_none())) && al_truthy(&(is_call))) {
             cons(vec![vec![vec![nth(1, cf), None, true]], d1, p3c], hs)
         } else {
             hs
@@ -5003,7 +5007,7 @@ fn xa_air_v_p1_bs_df(wl: Val, ctx: Val, din: Vec<Val>, pin: Vec<Val>, seen: Vec<
         let cf = xa_air_v_stack_catch_frame(orstk);
         let hs = if ((!term.is_none()) &&
                 (!cf.is_none()) &&
-                (!(nth(1, cf)).is_none()) &&
+                (!((nth(1, cf)).is_none())) &&
                 ({
                     let to = xa_air_term_op(term);
                     if stringp(to) {

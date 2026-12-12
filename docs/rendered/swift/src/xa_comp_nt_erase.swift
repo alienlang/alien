@@ -35,7 +35,7 @@ func xaNteOpt(_ c: Any?) -> Any? {
 func xaNteCode(_ c: Any?, _ st: Any?) -> Any? {
     if xaNtCodeP(c) != nil {
         return xaNteNameCode(xaNtCodeName(c), st)
-    } else if (stringp(c) && Int64(c.count) > 7 && stringEqAt(c, 0, "opt:nt:") != nil) {
+    } else if (stringp(c) && Int64(c.count) > 7 && (stringEqAt(c, 0, "opt:nt:")) != nil) {
         return xaNteOpt((xaNteCodes([sub(c, 4, Int64(c.count))], st, nil)).0)
     } else if (pairp(c) && (c.0 == "or" || c.0 == "or-inf")) {
         return xaNteUnion(c.0, xaNteCodes(c.1, st, nil))
@@ -77,7 +77,7 @@ func xaNteUnion(_ hd: Any?, _ ms: Any?) -> Any? {
 func xaNteDedupe(_ ms: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return reverse(acc)
-    } else if member(ms.0, acc) != nil {
+    } else if (member(ms.0, acc)) != nil {
         return xaNteDedupe(ms.1, acc)
     } else {
         return xaNteDedupe(ms.1, (ms.0, acc))
@@ -120,7 +120,7 @@ func xaNteSt0Loop(_ ks: Any?, _ st: Any?, _ st0: Any?) -> Any? {
         let k = ks.0
         return xaNteSt0Loop(
             ks.1,
-            ((stringp(k) && (stringEqAt(k, 0, "struct:") != nil || stringEqAt(k, 0, "data:") != nil)) ? st.merging([k: xaNteCode(st[k], st0)]) { _, new in new } : st),
+            ((stringp(k) && ((stringEqAt(k, 0, "struct:")) != nil || (stringEqAt(k, 0, "data:")) != nil)) ? st.merging([k: xaNteCode(st[k], st0)]) { _, new in new } : st),
             st0
         )
     }
@@ -147,7 +147,7 @@ func xaNteAddHelpers(_ n: Any?, _ st: Any?, _ hm: Any?) -> Any? {
     let h1 = hm.merging([mp.0 + "make-" + mp.1: ["mk", n, code, raw]]) { _, new in new }
     let h2 = h1.merging([n + "-" + fld: ["acc", n, code, raw]]) { _, new in new }
     let h3 = h2.merging([n + "-with-" + fld: ["with", n, code, raw]]) { _, new in new }
-    if nth(2, rep) != nil {
+    if (nth(2, rep)) != nil {
         return h3
     } else {
         return h3.merging([n + "-p": ["pred", n, code, raw]]) { _, new in new }
@@ -221,7 +221,7 @@ func xaNteCallKind(_ hn: Any?, _ e: Any?, _ cx: Any?) -> Any? {
     let fe = xaSbGetVal(hn, nth(1, cx))
     if hn == "__xa_ntguard" {
         return nth(1, e)
-    } else if xaSbHasP(hn, nth(6, cx)) != nil {
+    } else if (xaSbHasP(hn, nth(6, cx))) != nil {
         return nil
     } else if pairp(fe) {
         if fe.1 == 0 {
@@ -244,7 +244,7 @@ func xaNteCallKind(_ hn: Any?, _ e: Any?, _ cx: Any?) -> Any? {
 /// Guard identity for an erased helper operand: the operand itself when its kind is known, else a let-bound
 /// representation test raising the AIR entry-guard error.
 func xaNteGuardExpr(_ e: Any?, _ code: Any?, _ raw: Any?, _ cx: Any?) -> Any? {
-    if xaNteKnownP(e, code, cx) != nil {
+    if (xaNteKnownP(e, code, cx)) != nil {
         return e
     } else {
         let g = sym("__xa_ntg")
@@ -309,14 +309,14 @@ func xaNteExpr(_ e: Any?, _ cx: Any?) -> Any? {
             return (e.0, ((xaNteList([nth(1, e)], cx, nil)).0, xaNteCaseCls(e.1.1, cx, nil)))
         } else if hn == "cond" {
             return (e.0, xaNteCondCls(e.1, cx, nil))
-        } else if (hn == "let" && pairp(e.1) && xaProperListP(nth(1, e)) != nil) {
+        } else if (hn == "let" && pairp(e.1) && (xaProperListP(nth(1, e))) != nil) {
             return xaNteLet(e, cx)
-        } else if (hn == "let*" && pairp(e.1) && xaProperListP(nth(1, e)) != nil) {
+        } else if (hn == "let*" && pairp(e.1) && (xaProperListP(nth(1, e))) != nil) {
             let r = xaNteLetstarBinds(nth(1, e), cx, nil)
             return (e.0, (r.0, xaNteList(e.1.1, r.1, nil)))
-        } else if (xaStrIn(hn, "lambda", "fn-lambda") != nil && pairp(e.1)) {
+        } else if ((xaStrIn(hn, "lambda", "fn-lambda")) != nil && pairp(e.1)) {
             return (e.0, (nth(1, e), xaNteList(e.1.1, xaNteCxForget(cx, nth(1, e)), nil)))
-        } else if (xaStrIn(hn, "mv-let", "bind", "multiple-value-bind") != nil && pairp(e.1) && pairp(e.1.1)) {
+        } else if ((xaStrIn(hn, "mv-let", "bind", "multiple-value-bind")) != nil && pairp(e.1) && pairp(e.1.1)) {
             return (e.0, (nth(1, e), ((xaNteList([nth(2, e)], cx, nil)).0, xaNteList(e.1.1.1, xaNteCxForget(cx, nth(1, e)), nil))))
         } else {
             let h = xaSbGetVal(hn, nth(0, cx))
@@ -568,7 +568,7 @@ func xaNteRefSyms(_ names: Any?, _ funs: Any?, _ hm: Any?, _ acc: Any?) -> Any? 
             names.1,
             funs,
             hm,
-            ((xaSbHasP(names.0, hm) != nil || pairp(frec) == nil) ? acc : xaNteSyms([nth(3, frec)], nil, acc))
+            (((xaSbHasP(names.0, hm)) != nil || pairp(frec) == nil) ? acc : xaNteSyms([nth(3, frec)], nil, acc))
         )
     }
 }
@@ -584,7 +584,7 @@ func xaNteLiveOrd(_ names: Any?, _ funs: Any?, _ hm: Any?, _ tops: Any?, _ exps:
 func xaNteLiveOrdLoop(_ names: Any?, _ hm: Any?, _ refs: Any?, _ exps: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return reverse(acc)
-    } else if (xaSbHasP(names.0, hm) != nil &&
+    } else if ((xaSbHasP(names.0, hm)) != nil &&
         (xaSbHasP(names.0, refs)) == nil &&
         (member(names.0, exps)) == nil) {
         return xaNteLiveOrdLoop(names.1, hm, refs, exps, acc)
@@ -617,7 +617,7 @@ func xaNteDropRefinedLoop(_ ks: Any?, _ hm: Any?, _ st: Any?) -> Any? {
 func xaNteCmod(_ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let st = (tt == nil ? nil : tt.1.0)
-    if (xaNteNeededP(st) == nil || xaSbHasP(" ?nt_erased", st) != nil) {
+    if (xaNteNeededP(st) == nil || (xaSbHasP(" ?nt_erased", st)) != nil) {
         return mod
     } else {
         return xaNteFinish(xaNteCmodWith(mod, tt.0, st))
@@ -696,7 +696,7 @@ func xaNteFnCastLeft(_ names: Any?, _ funs: Any?) -> Any? {
         return nil
     } else if ({
         let frec = xaSbGetVal(names.0, funs)
-        return (pairp(frec) && xaNteCastLeftP([nth(3, frec)], nil) != nil)
+        return (pairp(frec) && (xaNteCastLeftP([nth(3, frec)], nil)) != nil)
     }()) != nil {
         return names.0
     } else {
@@ -757,19 +757,19 @@ func xaNteValidMetaP(_ m: Any?) -> Any? {
     return (pairp(m) &&
         xaProperListP(m) != nil &&
         xaListLen(m) == 7 &&
-        xaNteLcNameP(nth(1, m)) != nil &&
+        (xaNteLcNameP(nth(1, m))) != nil &&
         numberp(nth(2, m)) &&
         nth(2, m) >= 0 &&
-        xaProperListP(nth(3, m)) != nil &&
+        (xaProperListP(nth(3, m))) != nil &&
         xaListLen(nth(3, m)) == nth(2, m) &&
-        xaNteLcNamesP(nth(3, m)) != nil &&
+        (xaNteLcNamesP(nth(3, m))) != nil &&
         (symbolp(nth(4, m)) ||
-            (pairp(nth(4, m)) && xaProperListP(nth(4, m)) != nil && symbolp((nth(4, m)).0))) &&
+            (pairp(nth(4, m)) && (xaProperListP(nth(4, m))) != nil && symbolp((nth(4, m)).0))) &&
         (nth(4, m)) != nil &&
-        xaNteCleanP([nth(4, m)]) != nil &&
-        xaNteLcNameP(nth(5, m)) != nil &&
-        xaProperListP(nth(6, m)) != nil &&
-        xaNteCleanP([nth(6, m)]) != nil)
+        (xaNteCleanP([nth(4, m)])) != nil &&
+        (xaNteLcNameP(nth(5, m))) != nil &&
+        (xaProperListP(nth(6, m))) != nil &&
+        (xaNteCleanP([nth(6, m)])) != nil)
 }
 
 /// True for a non-empty lowercase name string.
@@ -794,7 +794,9 @@ func xaNteCleanP(_ stk: Any?) -> Any? {
         return true
     } else if pairp(stk.0) {
         return xaNteCleanP((stk.0.0, (stk.0.1, stk.1)))
-    } else if (symbolp(stk.0) && stk.0 != nil && stringEqAt(stringDowncase(String(stk.0)), 0, "__xa_") != nil) {
+    } else if (symbolp(stk.0) &&
+        stk.0 != nil &&
+        (stringEqAt(stringDowncase(String(stk.0)), 0, "__xa_")) != nil) {
         return nil
     } else if (stk.0 == nil || symbolp(stk.0) || numberp(stk.0) || stringp(stk.0)) {
         return xaNteCleanP(stk.1)
@@ -831,7 +833,7 @@ func xaNteMentionsP(_ stk: Any?, _ ns: Any?) -> Any? {
         return nil
     } else if (symbolp(stk.0) &&
         stk.0 != nil &&
-        member(xaNteStripSigil(stringDowncase(String(stk.0))), ns) != nil) {
+        (member(xaNteStripSigil(stringDowncase(String(stk.0))), ns)) != nil) {
         return true
     } else if pairp(stk.0) {
         return xaNteMentionsP((stk.0.0, (stk.0.1, stk.1)), ns)
@@ -844,16 +846,16 @@ func xaNteMentionsP(_ stk: Any?, _ ns: Any?) -> Any? {
 /// that mentions a newtype (local or imported).
 func xaNteIfaceT21P(_ pubMetas: Any?, _ defs: Any?, _ ns: Any?) -> Any? {
     return ((xaNteMetaNames(pubMetas, nil)) != nil ||
-        (ns != nil && xaNteMentionsP([defs, pubMetas], ns) != nil))
+        (ns != nil && (xaNteMentionsP([defs, pubMetas], ns)) != nil))
 }
 
 /// True when one interface item is a Wave-T21 record: a newtype record, or a signature mentioning a newtype of `ns`.
 func xaNteItemT21P(_ it: Any?, _ ns: Any?) -> Any? {
-    if xaXifItemKindP(it, "xif-meta") != nil {
-        return (xaNtMetaFormP(nth(1, it)) != nil ||
-            (ns != nil && pairp(nth(1, it)) && xaNteMentionsP([(nth(1, it)).1], ns) != nil))
-    } else if xaXifItemKindP(it, "xif-sig") != nil {
-        return (ns != nil && xaNteMentionsP([nth(3, it)], ns) != nil)
+    if (xaXifItemKindP(it, "xif-meta")) != nil {
+        return ((xaNtMetaFormP(nth(1, it))) != nil ||
+            (ns != nil && pairp(nth(1, it)) && (xaNteMentionsP([(nth(1, it)).1], ns)) != nil))
+    } else if (xaXifItemKindP(it, "xif-sig")) != nil {
+        return (ns != nil && (xaNteMentionsP([nth(3, it)], ns)) != nil)
     } else {
         return nil
     }
@@ -863,7 +865,7 @@ func xaNteItemT21P(_ it: Any?, _ ns: Any?) -> Any? {
 func xaNteItemNames(_ items: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return acc
-    } else if (xaXifItemKindP(items.0, "xif-meta") != nil && xaNtMetaFormP(nth(1, items.0)) != nil) {
+    } else if ((xaXifItemKindP(items.0, "xif-meta")) != nil && (xaNtMetaFormP(nth(1, items.0))) != nil) {
         return xaNteItemNames(items.1, (nth(1, nth(1, items.0)), acc))
     } else {
         return xaNteItemNames(items.1, acc)
@@ -875,7 +877,7 @@ func xaNteItemNames(_ items: Any?, _ acc: Any?) -> Any? {
 func xaNteChkGroups(_ items: Any?, _ ns: Any?, _ cur: Any?, _ ok: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return reverse(acc)
-    } else if xaXifItemKindP(items.0, "xif-unit") != nil {
+    } else if (xaXifItemKindP(items.0, "xif-unit")) != nil {
         let b = items.0
         return xaNteChkGroups(
             items.1,
@@ -884,8 +886,8 @@ func xaNteChkGroups(_ items: Any?, _ ns: Any?, _ cur: Any?, _ ok: Any?, _ acc: A
             (pairp(b.1) && pairp(b.1.1) && (nth(2, b)) != nil),
             acc
         )
-    } else if (ok == nil && xaNteItemT21P(items.0, ns) != nil) {
-        fatalError("cross-unit interface of " + (numberp(cur) ? String(cur) : String(cur)) + " uses Wave-T21 records without the t21 marker")
+    } else if (ok == nil && (xaNteItemT21P(items.0, ns)) != nil) {
+        fatalError("cross-unit interface of " + ((numberp(cur) ? String(cur) : String(cur))) + " uses Wave-T21 records without the t21 marker")
     } else {
         return xaNteChkGroups(items.1, ns, cur, ok, (items.0, acc))
     }
@@ -895,7 +897,7 @@ func xaNteChkGroups(_ items: Any?, _ ns: Any?, _ cur: Any?, _ ok: Any?, _ acc: A
 func xaNteHasUnitsP(_ items: Any?) -> Any? {
     if pairp(items) == nil {
         return nil
-    } else if xaXifItemKindP(items.0, "xif-unit") != nil {
+    } else if (xaXifItemKindP(items.0, "xif-unit")) != nil {
         return true
     } else {
         return xaNteHasUnitsP(items.1)
@@ -921,7 +923,7 @@ func xaNteItems(_ items: Any?) -> Any? {
 func xaNteHasT21MarkerP(_ items: Any?) -> Any? {
     if pairp(items) == nil {
         return nil
-    } else if (xaXifItemKindP(items.0, "xif-meta") != nil &&
+    } else if ((xaXifItemKindP(items.0, "xif-meta")) != nil &&
         pairp(nth(1, items.0)) &&
         symbolp((nth(1, items.0)).0) &&
         String((nth(1, items.0)).0) == "__xa_xif_feat" &&
@@ -976,7 +978,7 @@ func xaNteRwItems(_ items: Any?, _ ifm: Any?) -> Any? {
 func xaNteRwItemsLoop(_ items: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return reverse(acc)
-    } else if (xaXifItemKindP(items.0, "xif-sig") != nil && pairp(items.0.1.1.1)) {
+    } else if ((xaXifItemKindP(items.0, "xif-sig")) != nil && pairp(items.0.1.1.1)) {
         let it = items.0
         return xaNteRwItemsLoop(
             items.1,

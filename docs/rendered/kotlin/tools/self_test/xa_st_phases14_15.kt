@@ -17,7 +17,7 @@ fun xatSecSandboxRun(cfg: Any?, td: Any?): Any? {
     )
     val outBad = xatPathJoin(td, "sec_bad_elf")
     val exp = "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"
-    return (xatChecks(
+    return ((xatChecks(
             xatCmdCallOk(comp, "--jit-aln", lp, "sec-run", exp, "SecSandbox caps/nesting/stack"),
             _exact(
                 comp("--gc-size", "65536", "--jit-aln", lp, "--call", "sec-run"),
@@ -39,16 +39,16 @@ fun xatSecSandboxRun(cfg: Any?, td: Any?): Any? {
                 "Capability"("jit"),
                 "SecSandbox try does not grant xa-jit-call"
             )
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val ddir = xatPathJoin(td, "secd")
             val _mk = sysMkdir(ddir)
-            (xatExpectOkTokens(
+            ((xatExpectOkTokens(
                     listOf(cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
                     listOf("\"ok\":true"),
                     "SecSandbox daemon-start"
-                ) != null ||
-                run {
+                )) != null ||
+                (run {
                     val ed = xatChecks(
                         _failOut(
                             cliBin(
@@ -99,8 +99,8 @@ fun xatSecSandboxRun(cfg: Any?, td: Any?): Any? {
                             )
                         }
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Run Phase 13A (AVX2+FMA3), 13B (flat-vector FBIP), and 13C (LICM + call-free GPR) and print the Phase 13 summary.
@@ -130,7 +130,7 @@ fun xatRunPhase13Core(cfg: Any?, td: Any?): Any? {
 // Phase 13: run the JIT sandbox security suite followed by AVX2+FMA3, flat-vector FBIP, and LICM/regalloc checks.
 // !caps: (!io !fs !exec)
 fun xatRunPhase13(cfg: Any?, td: Any?): Any? {
-    return (xatSecSandboxRun(cfg, td) != null || xatRunPhase13Core(cfg, td) != null)
+    return ((xatSecSandboxRun(cfg, td)) != null || (xatRunPhase13Core(cfg, td)) != null)
 }
 
 // Write an executable canary script at a path to test that tools never execute planted CWD or sibling binaries.
@@ -212,10 +212,10 @@ fun xatSecToolchainA2(cliBin: Any?, comp: Any?, td: Any?): Any? {
         (m1 != null || m2 != null || m3 != null) -> {
             return "SecA2 CLI executed a planted tool from the CWD (sh=" + (if (m1 != null) "yes" else "no") + ", alien-compiler=" + (if (m2 != null) "yes" else "no") + ", mktemp=" + (if (m3 != null) "yes" else "no") + ")"
         }
-        !(res.first == 0L && xatContains(cadr(res), "42") != null) -> {
+        !(res.first == 0L && (xatContains(cadr(res), "42")) != null) -> {
             return "SecA2 PATH-invoked CLI failed to run the real sibling compiler: rc=" + res.first.toString() + " out=" + xatTrunc(cadr(res), 100L) + " err=" + xatTrunc(nth(2L, res), 120L)
         }
-        (res2.first == 0L && xatContains(cadr(res2), "42") != null) -> {
+        (res2.first == 0L && (xatContains(cadr(res2), "42")) != null) -> {
             return null
         }
         else -> {
@@ -238,9 +238,9 @@ fun xatSecToolchainA3(cliBin: Any?, td: Any?): Any? {
     val res = sysExec(listOf("/bin/sh", "-c", script, "_", cliBin, d), "")
     val out = cadr(res)
     if (res.first == 0L &&
-        xatContains(out, "\"textconv\":\"'/") != null &&
-        xatContains(out, "/a3/rel/alien-render'") != null &&
-        !(xatContains(out, "\"textconv\":\"'rel/") != null)) {
+        (xatContains(out, "\"textconv\":\"'/")) != null &&
+        (xatContains(out, "/a3/rel/alien-render'")) != null &&
+        !((xatContains(out, "\"textconv\":\"'rel/")) != null)) {
         return null
     } else {
         return "SecA3 textconv path is not absolute/canonical: rc=" + res.first.toString() + " out=" + xatTrunc(out, 240L)
@@ -280,16 +280,16 @@ fun xatSecToolchainA4(comp: Any?, td: Any?): Any? {
         "\n"
     )
     val _w2 = writeFile(lp, src)
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile") != null ||
-        run {
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile")) != null ||
+        (run {
             val r = sysExec(listOf(bp, "--call", "sx-mm"), "")
             val out = xatTrim(cadr(r))
-            if ((r.first == 0L && xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)") != null)) {
+            if (r.first == 0L && (xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)")) != null) {
                 null
             } else {
                 "SecA4 mmap-file not a snapshot (rc=" + r.first.toString() + " out=" + xatTrunc(out, 160L) + " err=" + xatTrunc(nth(2L, r), 80L) + ")"
             }
-        } != null)
+        }) != null)
 }
 
 // A5: build/script hygiene + --eval-fast limit validation.
@@ -299,13 +299,13 @@ fun xatSecToolchainA5(cliBin: Any?): Any? {
     val rb = readFile("bench/run_bench.aln")
     val rv = readFile("bench/verify/run_verify.aln")
     when {
-        xatContains(mk, "/tmp/english32_x86_cache") != null -> {
+        (xatContains(mk, "/tmp/english32_x86_cache")) != null -> {
             return "SecA5 Makefile still falls back to a fixed /tmp bootstrap binary"
         }
-        (xatContains(rb, "_\$\$") != null ||
-            !(xatContains(rb, "mktemp-dir") != null) ||
-            xatContains(rv, "_\$\$") != null ||
-            !(xatContains(rv, "mktemp-dir") != null)) -> {
+        ((xatContains(rb, "_\$\$")) != null ||
+            !((xatContains(rb, "mktemp-dir")) != null) ||
+            (xatContains(rv, "_\$\$")) != null ||
+            !((xatContains(rv, "mktemp-dir")) != null)) -> {
             return "SecA5 bench scripts still use predictable /tmp dirs"
         }
         else -> {
@@ -350,16 +350,16 @@ fun xatSecToolchainA6(cliBin: Any?, comp: Any?, td: Any?): Any? {
     )
     val script = "cli=\$(readlink -f \"\$1\") && cd \"\$2\" && \"\$cli\" --file w.aln --out-elf barebin --run demo"
     val r1 = sysExec(listOf("/bin/sh", "-c", script, "_", cliBin, d), "")
-    if (!(r1.first == 0L && xatContains(cadr(r1), "7") != null)) {
+    if (!(r1.first == 0L && (xatContains(cadr(r1), "7")) != null)) {
         return "SecA6 bare --out-elf name did not run: rc=" + r1.first.toString() + " out=" + xatTrunc(cadr(r1), 100L) + " err=" + xatTrunc(nth(2L, r1), 100L)
     } else {
         val r2 = sysExec(listOf("/bin/sh", "-c", "cd \"\$1\" && ./barebin --call nf", "_", d), "")
-        if (!(xatContains(cadr(r2), "cannot execute 'no-such-cmd-xyz'") != null &&
-            xatContains(cadr(r2), "bare names resolve only") != null)) {
+        if (!((xatContains(cadr(r2), "cannot execute 'no-such-cmd-xyz'")) != null &&
+            (xatContains(cadr(r2), "bare names resolve only")) != null)) {
             return "SecA6 failed sys-exec left no diagnostic: " + xatTrunc(cadr(r2), 160L)
         } else {
             val r2b = sysExec(listOf("/bin/sh", "-c", "cd \"\$1\" && ./barebin --call nf2", "_", d), "")
-            val _chk = if (xatContains(cadr(r2b), "bare names") != null) 1L else 0L
+            val _chk = if ((xatContains(cadr(r2b), "bare names")) != null) 1L else 0L
             val g = xatPathJoin(d, "g")
             val _g1 = sysMkdir(g)
             val _v = writeFile(xatPathJoin(d, "victim.txt"), "orig\n")
@@ -393,7 +393,7 @@ fun xatSecToolchainA7(cliBin: Any?, td: Any?): Any? {
         m1 != null -> {
             return "SecA7 CLI invoked via symlink ran the compiler planted next to the symlink"
         }
-        !(r1.first == 0L && xatContains(cadr(r1), "7") != null) -> {
+        !(r1.first == 0L && (xatContains(cadr(r1), "7")) != null) -> {
             return "SecA7 symlink-invoked CLI failed: rc=" + r1.first.toString() + " out=" + xatTrunc(cadr(r1), 100L) + " err=" + xatTrunc(nth(2L, r1), 100L)
         }
         else -> {
@@ -405,7 +405,7 @@ fun xatSecToolchainA7(cliBin: Any?, td: Any?): Any? {
             val ga = readFile(xatPathJoin(g, ".gitattributes"))
             if (r2.first == 0L &&
                 readFile(xatPathJoin(d, "victim.txt")) == "orig\n" &&
-                xatContains(ga, "diff=alien") != null) {
+                (xatContains(ga, "diff=alien")) != null) {
                 return null
             } else {
                 return "SecA7 .gitattributes was written through a hardlink/symlink or not updated: rc=" + r2.first.toString() + " err=" + xatTrunc(nth(2L, r2), 100L)
@@ -431,20 +431,20 @@ fun xatSecToolchainA8(cliBin: Any?, td: Any?): Any? {
     val r3 = sysExec(listOf("/bin/sh", "-c", script3, "_", cliBin, nd), "")
     val uid = xatTrim(cadr(sysExec(listOf("/usr/bin/id", "-u"), "")))
     when {
-        !(xatContains(cadr(r1), "rc=0") != null &&
-            xatContains(cadr(r1), "664") != null &&
-            xatContains(cadr(r1), "Ensured .gitattributes") != null) -> {
+        !((xatContains(cadr(r1), "rc=0")) != null &&
+            (xatContains(cadr(r1), "664")) != null &&
+            (xatContains(cadr(r1), "Ensured .gitattributes")) != null) -> {
             return "SecA8 mode not preserved (want 664): " + xatTrunc(cadr(r1), 200L)
         }
-        (xatContains(cadr(r2), "Ensured") != null || xatContains(cadr(r2), "rc=0") != null) -> {
+        ((xatContains(cadr(r2), "Ensured")) != null || (xatContains(cadr(r2), "rc=0")) != null) -> {
             return "SecA8 read-only .gitattributes was replaced/reported ok: " + xatTrunc(cadr(r2), 200L)
         }
         uid == "0" -> {
             return null
         }
-        (xatContains(cadr(r3), "Ensured") != null ||
-            xatContains(cadr(r3), "rc=0") != null ||
-            !(xatContains(cadr(r3), "NOCONFIG") != null)) -> {
+        ((xatContains(cadr(r3), "Ensured")) != null ||
+            (xatContains(cadr(r3), "rc=0")) != null ||
+            !((xatContains(cadr(r3), "NOCONFIG")) != null)) -> {
             return "SecA8 unwritable repo dir still reported success/configured git: " + xatTrunc(cadr(r3), 200L)
         }
         else -> {
@@ -463,9 +463,9 @@ fun xatSecToolchainA9(cliBin: Any?, td: Any?): Any? {
     val script = "cli=\$(readlink -f \"\$1\"); lean=\${cli%/*}/alien-lean; cd \"\$2\" && " + "printf 'EARLIER\\n' > log && \"\$cli\" --file bad.aln --run f >> log 2>&1; " + "printf 'KEEP2\\n' > log2 && \"\$lean\" --file nonexistent-a9.aln >> log2 2>&1; " + "printf '== log\\n'; cat log; printf '== log2\\n'; cat log2"
     val r = sysExec(listOf("/bin/sh", "-c", script, "_", cliBin, d), "")
     val out = cadr(r)
-    if (xatContains(out, "== log\nEARLIER\n") != null &&
-        xatContains(out, "undefined-thing-a9") != null &&
-        xatContains(out, "== log2\nKEEP2\n") != null) {
+    if ((xatContains(out, "== log\nEARLIER\n")) != null &&
+        (xatContains(out, "undefined-thing-a9")) != null &&
+        (xatContains(out, "== log2\nKEEP2\n")) != null) {
         return null
     } else {
         return "SecA9 redirected stderr was truncated/clobbered: " + xatTrunc(out, 300L)
@@ -483,14 +483,14 @@ fun xatSecToolchainA10(cliBin: Any?, td: Any?): Any? {
     val script = "cli=\$(readlink -f \"\$1\") && cd \"\$2\" && out=\$(\"\$cli\" --file j.aln --run f --json); " + "printf '%s' \"\$out\" | /usr/bin/iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1; echo \"ic=\$?\"; " + "printf '%s\\n' \"\$out\""
     val r = sysExec(listOf("/bin/sh", "-c", script, "_", cliBin, d), "")
     val out = cadr(r)
-    if (xatContains(out, "ic=0\n") != null &&
-        xatContains(out, "A\\u00ff") != null &&
-        xatContains(out, "\\u00e0\\u0080\\u0080") != null &&
-        xatContains(out, "\\u00ed\\u00a0\\u0080") != null &&
-        xatContains(out, "\\u00e2\\u0082Z\\u0080") != null &&
-        xatContains(out, "\\u00f4\\u0090\\u0080\\u0080") != null &&
-        xatContains(out, "é") != null &&
-        xatContains(out, "😀") != null) {
+    if ((xatContains(out, "ic=0\n")) != null &&
+        (xatContains(out, "A\\u00ff")) != null &&
+        (xatContains(out, "\\u00e0\\u0080\\u0080")) != null &&
+        (xatContains(out, "\\u00ed\\u00a0\\u0080")) != null &&
+        (xatContains(out, "\\u00e2\\u0082Z\\u0080")) != null &&
+        (xatContains(out, "\\u00f4\\u0090\\u0080\\u0080")) != null &&
+        (xatContains(out, "é")) != null &&
+        (xatContains(out, "😀")) != null) {
         return null
     } else {
         return "SecA10 --json output not valid UTF-8 / wrong escapes: " + xatTrunc(out, 400L)
@@ -522,12 +522,12 @@ fun xatSecToolchainA12(cliBin: Any?, td: Any?): Any? {
     val script = "cli=\$(readlink -f \"\$1\") && cd \"\$2\" && \"\$cli\" --daemon-start --daemon-dir \"\$2/dm\" > /dev/null 2>&1; " + "\"\$cli\" --eval-fast '(def f (' --run f --json --daemon-dir \"\$2/dm\"; " + "\"\$cli\" --eval-fast '(def f () \"abc' --run f --json --daemon-dir \"\$2/dm\"; " + "\"\$cli\" --eval-fast '(def f () 7)' --run f --json --daemon-dir \"\$2/dm\"; " + "\"\$cli\" --daemon-stop --daemon-dir \"\$2/dm\" > /dev/null 2>&1"
     val r = sysExec(listOf("/bin/sh", "-c", script, "_", cliBin, d), "")
     val out = cadr(r)
-    if (xatContains(out, "\"kind\":\"parse_error\"") != null &&
-        xatContains(out, "unclosed") != null &&
-        xatContains(out, "unterminated string") != null &&
-        xatContains(out, "\"result\":\"7\"") != null &&
-        !(xatContains(out, "Unknown exported") != null) &&
-        !(xatContains(out, "resource limit") != null)) {
+    if ((xatContains(out, "\"kind\":\"parse_error\"")) != null &&
+        (xatContains(out, "unclosed")) != null &&
+        (xatContains(out, "unterminated string")) != null &&
+        (xatContains(out, "\"result\":\"7\"")) != null &&
+        !((xatContains(out, "Unknown exported")) != null) &&
+        !((xatContains(out, "resource limit")) != null)) {
         return null
     } else {
         return "SecA12 eval-fast parse errors misreported: " + xatTrunc(out, 400L)
@@ -543,9 +543,9 @@ fun xatSecToolchainA13(cliBin: Any?, td: Any?): Any? {
     val script = "cli=\$(readlink -f \"\$1\") && cd \"\$2\" && " + "printf '%s\\n' '(def marker () 7)' " + "'(def h (forms) (if (and (pairp forms) (equal (car forms) (quote (def marker () 7)))) 42 0))' " + "| \"\$cli\" --jit-aln /dev/stdin --aln-file-arg /dev/stdin --call h 2>&1 | tail -n 1; " + "PATH=\"\$HOME/.local/lean4/bin:\$HOME/.local/bin:\$HOME/.elan/bin:\$PATH\"; " + "if command -v lean >/dev/null 2>&1; then " + "printf '(def h () 1)\\n' | \"\$cli\" --verify --json --file /dev/stdin 2>&1 | grep -o '\"file\":\"[^\"]*\"'; " + "else echo '\"file\":\"/dev/stdin\"'; fi"
     val r = sysExec(listOf("/bin/sh", "-c", script, "_", cliBin, d), "")
     val out = cadr(r)
-    if (xatContains(out, "42") != null &&
-        !(xatContains(out, "Unknown exported") != null) &&
-        xatContains(out, "\"file\":\"/dev/stdin\"") != null) {
+    if ((xatContains(out, "42")) != null &&
+        !((xatContains(out, "Unknown exported")) != null) &&
+        (xatContains(out, "\"file\":\"/dev/stdin\"")) != null) {
         return null
     } else {
         return "SecA13 stream snapshot/verify label: " + xatTrunc(out, 400L)
@@ -598,7 +598,7 @@ fun xatSecToolchainA14(linker: Any?, comp: Any?, td: Any?): Any? {
         r1.first == 0L -> {
             return "SecA14 conflicting struct definitions linked"
         }
-        !(xatContains(cadr(r1) + nth(2L, r1), "duplicate struct") != null) -> {
+        !((xatContains(cadr(r1) + nth(2L, r1), "duplicate struct")) != null) -> {
             return "SecA14 wrong error: " + xatTrunc(cadr(r1) + nth(2L, r1), 300L)
         }
         !(r2.first == 0L) -> {
@@ -791,7 +791,7 @@ fun xatRunSecToolchain(cfg: Any?, td: Any?): Any? {
     val t0 = sysTimeNs()
     val comp = cfg["compiler"]
     val cli = cfg["cli"]
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatSecToolchainA1(comp, td),
                 xatSecToolchainA2(cli, comp, td),
@@ -811,11 +811,11 @@ fun xatRunSecToolchain(cfg: Any?, td: Any?): Any? {
                 xatSecPgFixtures(cfg["linker"], cli, td),
                 xatSecToolchainA16(cli, comp, cfg["eval"], td, cfg["linker"])
             )
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             println("  [PASS] Security/toolchain (" + xatMsSince(t0).toString() + " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK")
             null
-        } != null)
+        }) != null)
 }
 
 // Build `lp` at -O1/-O2 into `bp1`/`bp2`, require static sane ELF64s, and check `--call entry-fn` output against
@@ -1468,12 +1468,12 @@ fun xatP14dMiniAuditRun(bin: Any?, okLp: Any?, errLp: Any?, label: Any?): Any? {
             val s1 = xatTrim(out1)
             val s2 = xatTrim(out2)
             when {
-                (!(xatContains(s1, "AUDIT defuns=4 forms=5 ") != null) ||
-                    !(xatContains(s1, " issues=0") != null)) -> {
+                (!((xatContains(s1, "AUDIT defuns=4 forms=5 ")) != null) ||
+                    !((xatContains(s1, " issues=0")) != null)) -> {
                     return Pair(label + " ok mismatch: " + s1, "")
                 }
-                (!(xatContains(s2, "AUDIT defuns=2 forms=2 ") != null) ||
-                    !(xatContains(s2, " issues=1") != null)) -> {
+                (!((xatContains(s2, "AUDIT defuns=2 forms=2 ")) != null) ||
+                    !((xatContains(s2, " issues=1")) != null)) -> {
                     return Pair(label + " err mismatch: " + s2, "")
                 }
                 else -> {
@@ -1804,7 +1804,7 @@ fun xatCheckP14dR2(comp: Any?, td: Any?): Any? {
                                 val m1 = xatTrim(out1)
                                 val m2 = xatTrim(out2)
                                 when {
-                                    (!(xatContains(m1, "out of bounds") != null) || xatContains(m1, "Not a map") != null) -> {
+                                    (!((xatContains(m1, "out of bounds")) != null) || (xatContains(m1, "Not a map")) != null) -> {
                                         return Pair("Phase14D-r2 oob -O1 unexpected msg: " + m1, 0L)
                                     }
                                     !(m1 == m2) -> {
@@ -2567,7 +2567,7 @@ fun xatCheckP15SeccompKernel(comp: Any?, td: Any?): Any? {
         !(rc == 0L) -> {
             return "Phase15D B-M3 live kernel seccomp probe exited rc=" + rc.toString() + " err=" + xatTrunc(err, 200L)
         }
-        (xatContains(out, tokSc) != null && xatContains(out, tokNnp) != null) -> {
+        ((xatContains(out, tokSc)) != null && (xatContains(out, tokNnp)) != null) -> {
             return null
         }
         else -> {
@@ -2599,7 +2599,7 @@ fun xatRunP15dCli(cliBin: Any?, comp: Any?, td: Any?): Any? {
             val fFargProg = xatPutFile(td, "p15_cli_farg_prog.aln", "(def main (s) (cat \"GOT:\" s))\n")
             val fFargDat = xatPutFile(td, "p15_cli_farg_dat.txt", "hello-safe-jit")
             writeFile(fBig, "(def main () " + d400k + ")\n")
-            return (xatChecks(
+            return ((xatChecks(
                     _exact(
                         cliBin("--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--call", "main"),
                         "42",
@@ -2708,8 +2708,8 @@ fun xatRunP15dCli(cliBin: Any?, comp: Any?, td: Any?): Any? {
                         null,
                         "Phase15D cli --sandbox bad-file"
                     )
-                ) != null ||
-                run {
+                )) != null ||
+                (run {
                     val t0 = sysTimeNs()
                     val res = sysExec(
                         listOf(
@@ -2727,7 +2727,7 @@ fun xatRunP15dCli(cliBin: Any?, comp: Any?, td: Any?): Any? {
                         ms >= 2500L -> {
                             "Phase15D cli --safe-jit timeout took too long: " + ms.toString() + " ms"
                         }
-                        !(xatContains(comb, "timeout") != null) -> {
+                        !((xatContains(comb, "timeout")) != null) -> {
                             "Phase15D cli --safe-jit timeout missing 'timeout' token in: " + xatTrunc(comb, 200L)
                         }
                         else -> {
@@ -2753,7 +2753,7 @@ fun xatRunP15dCli(cliBin: Any?, comp: Any?, td: Any?): Any? {
                             }
                         }
                     }
-                } != null)
+                }) != null)
         }
     }
 }
@@ -2878,7 +2878,7 @@ fun xatP15uNamesLoop(comp: Any?, lp: Any?, gc: Any?, names: Any?): Any? {
     } else {
         val n = names.first
         val base = if (gc != null) listOf(comp, "--gc-size", "65536", "--jit-aln", lp) else listOf(comp, "--jit-aln", lp)
-        return (xatFirstErr(
+        return ((xatFirstErr(
                 listOf(
                     xatExpectOkExact(
                         append(base, listOf("--call", "p15u-" + n + "-sb")),
@@ -2896,8 +2896,8 @@ fun xatP15uNamesLoop(comp: Any?, lp: Any?, gc: Any?, names: Any?): Any? {
                         "Phase15E unique entry param " + n + " jit-call"
                     )
                 )
-            ) != null ||
-            xatP15uNamesLoop(comp, lp, gc, names.second) != null)
+            )) != null ||
+            (xatP15uNamesLoop(comp, lp, gc, names.second)) != null)
     }
 }
 
@@ -3092,7 +3092,7 @@ fun xatRunPhase15(cfg: Any?, td: Any?): Any? {
     val lp1 = xatPutFile(td, "p15_tier1.aln", xatP15Tier1Src())
     val lp2 = xatPutFile(td, "p15_tier2.aln", xatP15Tier2Src())
     val lp3 = xatPutFile(td, "p15_iso_64m.aln", xatP15Iso64mSrc())
-    return (xatChecks(
+    return ((xatChecks(
             xatCmdCallOk(comp, "--jit-aln", lp1, "p15-tier1-run", "\"OK\"", "Phase15A Tier1 untrusted JIT"),
             _exact(
                 comp("--gc-size", "65536", "--jit-aln", lp1, "--call", "p15-tier1-run"),
@@ -3125,12 +3125,12 @@ fun xatRunPhase15(cfg: Any?, td: Any?): Any? {
             xatCheckP15PeepF3(comp),
             xatCheckP15F1(comp, td),
             xatRunP15dCli(cliBin, comp, td)
-        ) != null ||
-        xatPass(
+        )) != null ||
+        (xatPass(
             t0,
             "Phase 15",
             "Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + " + "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + " + "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"
-        ) != null)
+        )) != null)
 }
 
 // Write and compile a list of negative `.aln` cases via the CLI, asserting each fails with its required diagnostic tokens.
@@ -3148,8 +3148,8 @@ fun xatCheckCliRejectsLoop(cliBin: Any?, comp: Any?, td: Any?, cases: Any?): Any
         val lp = xatPutFile(td, stem + ".aln", src)
         val bp = xatPathJoin(td, stem + "_bad_elf")
         val argv = append(listOf(cliBin, "--compiler", comp, "--file", lp), append(flags, listOf("--bin", bp)))
-        return (xatExpectFailTokens(argv, toks, lbl) != null ||
-            xatCheckCliRejectsLoop(cliBin, comp, td, cases.second) != null)
+        return ((xatExpectFailTokens(argv, toks, lbl)) != null ||
+            (xatCheckCliRejectsLoop(cliBin, comp, td, cases.second)) != null)
     }
 }
 

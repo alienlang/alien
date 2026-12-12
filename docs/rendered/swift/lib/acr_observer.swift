@@ -1203,7 +1203,7 @@ enum AcrObserver {
                 ObsReply.obskillreply(ref, 403, "{\"ok\":false,\"error\":\"kill_disabled\"}")
             )
             return st
-        } else if !(allowedOriginP(origin, st.httpPort) != nil) {
+        } else if !((allowedOriginP(origin, st.httpPort)) != nil) {
             trySendReply(
                 replyTo,
                 ObsReply.obskillreply(ref, 403, "{\"ok\":false,\"error\":\"forbidden_origin\"}")
@@ -1892,7 +1892,7 @@ enum AcrObserver {
             return httpJsonResp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}")
         } else if !(originLoopbackSyntaxP(origin) != nil) {
             return httpJsonResp(403, "{\"ok\":false,\"error\":\"forbidden_origin\"}")
-        } else if !(constTimeEqP(reqTok, killToken) != nil) {
+        } else if !((constTimeEqP(reqTok, killToken)) != nil) {
             return httpJsonResp(403, "{\"ok\":false,\"error\":\"invalid_token\"}")
         } else {
             let __match = parseUniqueQueryParam(query, "pid")
@@ -1904,7 +1904,7 @@ enum AcrObserver {
     /// A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
     // !caps: (!io !actors !try)
     private static func obsHttpDispatch(_ engine: Any /* pid<ObsCmd> */, _ opts: ObsOpts, _ killToken: String, _ htmlBody: String, _ req: Http.Httpreq) -> Http.Httpresp {
-        if !(hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host")) != nil) {
+        if !((hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host"))) != nil) {
             return httpJsonResp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
         } else {
             let __xar_t18_tmp738 = req
@@ -1969,7 +1969,7 @@ enum AcrObserver {
         let __msg = alRecv() // recv-match
         switch __msg {
         case .wspushjson(let payload):
-            if Ws.acrWsSendText(conn, payload) != nil {
+            if (Ws.acrWsSendText(conn, payload)) != nil {
                 trySendEngine(engine, ObsCmd.obswsack(`self`()))
                 return wsPusherLoop(conn, engine)
             } else {
@@ -2090,8 +2090,8 @@ enum AcrObserver {
             Ws.acrWsClose(conn, 1011, "engine unavailable")
             return "unavailable"
         } else if (!(path == "/ws") ||
-            !(hostHeaderOkP((hdrs.index(forKey: "host") != nil), hdrs["host", default: ""]) != nil) ||
-            !(allowedOriginP(origin, httpPort) != nil)) {
+            !((hostHeaderOkP((hdrs.index(forKey: "host") != nil), hdrs["host", default: ""])) != nil) ||
+            !((allowedOriginP(origin, httpPort)) != nil)) {
             Ws.acrWsClose(conn, 1008, "forbidden host, origin or path")
             return "forbidden"
         } else {
@@ -2105,7 +2105,7 @@ enum AcrObserver {
                 if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp738)) {
                 } else {
                     let snap = __alienT18Unwrap(__xar_t18_tmp738)
-                    if Ws.acrWsSendText(conn, snap) != nil {
+                    if (Ws.acrWsSendText(conn, snap)) != nil {
                         wsRecvLoop(conn, engine, pusher)
                     }
                 }

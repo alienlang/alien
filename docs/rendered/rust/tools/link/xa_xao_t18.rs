@@ -1126,13 +1126,13 @@ pub fn xal_t18_dyn_assoc_p(x: Val) -> bool {
         if al_truthy(&(xal_xif_proper_list_p(x))) {
             if (xal_list_len(x) == 3) {
                 if symbolp(nth(0, x)) {
-                    if (!(nth(0, x)).is_none()) {
+                    if (!((nth(0, x)).is_none())) {
                         if ((nth(0, x)).to_string() == "=") {
                             if pairp(nth(1, x)) {
                                 if al_truthy(&(xal_xif_proper_list_p(nth(1, x)))) {
                                     if (xal_list_len(nth(1, x)) == 1) {
                                         if al_truthy(&(xal_t18_trait_sym_p(head(nth(1, x))))) {
-                                            (!(nth(2, x)).is_none())
+                                            (!((nth(2, x)).is_none()))
                                         } else {
                                             None
                                         }

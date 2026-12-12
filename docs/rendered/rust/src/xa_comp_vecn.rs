@@ -180,8 +180,8 @@ pub fn xa_vecn_len_arg_p(x: Val) -> Val {
 /// (where the caller admits them) by any generic declaration in scope.
 pub fn xa_vecn_len_declared_p(nm: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
     (
-        ((!tpset.is_none()) && (!(xa_sb_has_p(nm, tpset)).is_none())) ||
-        ((!allow_alltp.is_none()) && (!(xa_all_tparams_has_p(nm, stbl, isstypes)).is_none()))
+        ((!tpset.is_none()) && (!((xa_sb_has_p(nm, tpset)).is_none()))) ||
+        ((!allow_alltp.is_none()) && (!((xa_all_tparams_has_p(nm, stbl, isstypes)).is_none())))
     )
 }
 
@@ -190,7 +190,7 @@ pub fn xa_vecn_len_declared_p(nm: Val, stbl: Val, isstypes: Val, tpset: Val, all
 pub fn xa_vecn_len_arg_ok_p(raw: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
     let nm = xa_vecn_len_sym_name(raw);
     if pairp(raw) {
-        (!(xa_vlin_norm_len(raw, vec![sym("vec"), raw], stbl, isstypes, tpset, allow_alltp)).is_none())
+        (!((xa_vlin_norm_len(raw, vec![sym("vec"), raw], stbl, isstypes, tpset, allow_alltp)).is_none()))
     } else if nm.is_none() {
         xa_vecn_len_ok_p(raw)
     } else {
@@ -317,14 +317,14 @@ pub fn xa_vecn_roles_loop(stk: Val, tpset: Val, lens: Val, vals: Val) -> Val {
             }, vals)
         } else if (al_truthy(&(islen)) && symbolp(typ)) {
             let nm = xa_vecn_len_sym_name(typ);
-            if ((!nm.is_none()) && (!(xa_sb_has_p(nm, tpset)).is_none())) {
+            if ((!nm.is_none()) && (!((xa_sb_has_p(nm, tpset)).is_none()))) {
                 xa_vecn_roles_loop(rem, tpset, xa_avl_put(nm, true, lens), vals)
             } else {
                 xa_vecn_roles_loop(rem, tpset, lens, vals)
             }
         } else if symbolp(typ) {
             let s = string_downcase(typ.to_string());
-            if (!(xa_sb_has_p(s, tpset)).is_none()) {
+            if (!((xa_sb_has_p(s, tpset)).is_none())) {
                 xa_vecn_roles_loop(rem, tpset, lens, xa_avl_put(s, true, vals))
             } else {
                 xa_vecn_roles_loop(rem, tpset, lens, vals)
@@ -341,7 +341,7 @@ pub fn xa_vecn_roles_loop(stk: Val, tpset: Val, lens: Val, vals: Val) -> Val {
 pub fn xa_vecn_roles_clash(names: Val, vals: Val) -> Val {
     if names.is_none() {
         None
-    } else if (!(xa_sb_has_p(head(names), vals)).is_none()) {
+    } else if (!((xa_sb_has_p(head(names), vals)).is_none())) {
         head(names)
     } else {
         xa_vecn_roles_clash(tail(names), vals)
@@ -413,7 +413,7 @@ pub fn xa_gtyp_mk_vn_k(kind: Val, elem: Val, n: Val, inf: Val) -> Val {
 
 /// Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared.
 pub fn xa_gtyp_vn_inferred_p(tp: Val) -> Val {
-    (!(xa_nth_safe(4, tp)).is_none())
+    (!((xa_nth_safe(4, tp)).is_none()))
 }
 
 /// Recognizes the FLEXIBLE length term a call site instantiates a generic length parameter to; it is an
@@ -465,9 +465,9 @@ pub fn xa_vecn_unify_len(l1: Val, l2: Val, subst: Val) -> Val {
         al_truthy(&(xa_vlin_p(d1))) ||
         al_truthy(&(xa_vlin_p(d2))) ||
         (al_truthy(&(subst)) &&
-            (!(subst.get(" ?vlrec")).is_none()) &&
+            (!((subst.get(" ?vlrec")).is_none())) &&
             (al_truthy(&(xa_vecn_len_var_p(d1))) || al_truthy(&(xa_vecn_len_var_p(d2)))))) {
-        if (al_truthy(&(subst)) && (!(subst.get(" ?vltx")).is_none())) {
+        if (al_truthy(&(subst)) && (!((subst.get(" ?vltx")).is_none()))) {
             cons(true, xa_vlu_tx_add(d1, d2, subst))
         } else {
             cons(None, subst)
@@ -691,10 +691,10 @@ pub fn xa_gtyp_packed_keeplen_kind(hn: Val, argc: Val) -> Val {
 /// `xa-gtyp-eval-packed-vecn` refines (`*-ref` / `*-set` / `*-make`, `*-from-list`, length-preserving ops).
 pub fn xa_gtyp_packed_bi_p(hn: Val, argc: Val) -> Val {
     (
-        (!(xa_gtyp_packed_bi_kind(hn, argc)).is_none()) ||
+        (!((xa_gtyp_packed_bi_kind(hn, argc)).is_none())) ||
         (
-            (!(xa_gtyp_packed_fromlist_kind(hn, argc)).is_none()) ||
-            (!(xa_gtyp_packed_keeplen_kind(hn, argc)).is_none())
+            (!((xa_gtyp_packed_fromlist_kind(hn, argc)).is_none())) ||
+            (!((xa_gtyp_packed_keeplen_kind(hn, argc)).is_none()))
         )
     )
 }

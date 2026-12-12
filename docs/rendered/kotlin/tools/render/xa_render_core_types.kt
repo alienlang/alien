@@ -23,7 +23,7 @@ private fun xarNumUsesLoop(todo: Any?, ui: Any?, un: Any?): Any? {
                     val k = xarNumKindOfType(x)
                     return xarNumUsesLoop(todo.second, (ui != null || k == "int"), (un != null || k == "num"))
                 }
-                (pairp(x) && symbolp(x.first) && xarStrEq2(x.first.toString(), "quote", "quasiquote") != null) -> {
+                (pairp(x) && symbolp(x.first) && (xarStrEq2(x.first.toString(), "quote", "quasiquote")) != null) -> {
                     return xarNumUsesLoop(todo.second, ui, un)
                 }
                 (pairp(x) && symbolp(x.first)) -> {
@@ -69,8 +69,8 @@ private fun xarNpDefName(f: Any?): String {
 private fun xarNpDefP(f: Any?): Boolean {
     return (pairp(f) &&
         symbolp(f.first) &&
-        (xarStrEq2(f.first.toString(), "def", "def-") != null ||
-            xarStrEq2(f.first.toString(), "defun", "defun-local") != null) &&
+        ((xarStrEq2(f.first.toString(), "def", "def-")) != null ||
+            (xarStrEq2(f.first.toString(), "defun", "defun-local")) != null) &&
         pairp(f.second) &&
         pairp(cddr(f)))
 }
@@ -82,7 +82,7 @@ private fun xarNpSig(f: Any?): Any? {
     val rk = run {
         if (pairp(rest) &&
             symbolp(rest.first) &&
-            xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+            (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
             pairp(rest.second)) {
             xarNumKindOfType(cadr(rest))
         } else {
@@ -279,7 +279,7 @@ fun xarNpExpr(e: Any?, env: Any?, ftbl: Any?, lang: String): Any? {
         else -> {
             val hn = stringDowncase(e.first.toString())
             when {
-                xarStrEq2(hn, "quote", "quasiquote") != null -> {
+                (xarStrEq2(hn, "quote", "quasiquote")) != null -> {
                     return Pair(e, null)
                 }
                 ((hn == "+" || hn == "-" || hn == "*") && pairp(e.second) && xarProperListP(e) != null) -> {
@@ -329,7 +329,7 @@ fun xarNpExpr(e: Any?, env: Any?, ftbl: Any?, lang: String): Any? {
                     }
                 }
                 (lang == "go" &&
-                    (xarStrEq2(hn, "<", ">") != null || xarStrEq2(hn, "<=", ">=") != null) &&
+                    ((xarStrEq2(hn, "<", ">")) != null || (xarStrEq2(hn, "<=", ">=")) != null) &&
                     pairp(e.second) &&
                     pairp(cddr(e)) &&
                     cddr(e).second == null) -> {
@@ -373,7 +373,7 @@ fun xarNpExpr(e: Any?, env: Any?, ftbl: Any?, lang: String): Any? {
                 }
                 (hn == "if" && pairp(e.second)) -> {
                     val (es, ks) = xarNpList(e.second, env, ftbl, lang, null, null)
-                    return Pair(Pair(e.first, es), if (pairp(ks.second)) (cadr(ks) != null || if (pairp(cddr(ks))) cddr(ks).first else null != null) else null)
+                    return Pair(Pair(e.first, es), if (pairp(ks.second)) (cadr(ks) != null || (if (pairp(cddr(ks))) cddr(ks).first else null) != null) else null)
                 }
                 hn == "progn" -> {
                     val (es, ks) = xarNpList(e.second, env, ftbl, lang, null, null)
@@ -403,7 +403,7 @@ fun xarNpDef(f: Any?, env: Any?, ftbl: Any?, lang: String): Any? {
     val rest = cddr(f).second
     val hasRet = (pairp(rest) &&
         symbolp(rest.first) &&
-        xarStrEq2(rest.first.toString(), "->", "|->|") != null &&
+        (xarStrEq2(rest.first.toString(), "->", "|->|")) != null &&
         pairp(rest.second))
     val rk = if (hasRet != null) xarNumKindOfType(cadr(rest)) else null
     val pre = if (hasRet != null) listOf(rest.first, cadr(rest)) else null
@@ -435,7 +435,7 @@ private fun xarNpForms(forms: Any?, ftbl: Any?, lang: String): Any? {
                 }
                 (pairp(f) &&
                     symbolp(f.first) &&
-                    xarStrEq2(f.first.toString(), "impl", "trait") != null &&
+                    (xarStrEq2(f.first.toString(), "impl", "trait")) != null &&
                     pairp(f.second)) -> {
                     Pair(f.first, Pair(cadr(f), xarMapList(
                         cddr(f),
@@ -462,7 +462,7 @@ private fun xarNpForms(forms: Any?, ftbl: Any?, lang: String): Any? {
 // Wave-T11 numeric pass: route arithmetic on `int` / `num` values through checked helpers so no
 // target silently wraps or mixes an exact integer with an f64 (only when the program uses them).
 fun xarT11NumPass(forms: Any?, lang: String): Any? {
-    if (xarStrEq2(lang, "js", "ts") != null) {
+    if ((xarStrEq2(lang, "js", "ts")) != null) {
         return forms
     } else {
         val (ui, un) = xarNumTypeUses(forms)
@@ -478,7 +478,7 @@ fun xarT11NumPass(forms: Any?, lang: String): Any? {
 // after all others, so the any-number impl never shadows an `int`, `i64` or `f64` impl.
 fun xarNumImplsLast(xs: Any?, labelOf: Any?): Any? {
     return xarAppendFast(
-        xarFilter(xs, { x -> !(xarStrEq2(labelOf(x), "num", "number") != null) }),
+        xarFilter(xs, { x -> !((xarStrEq2(labelOf(x), "num", "number")) != null) }),
         xarFilter(xs, { x -> xarStrEq2(labelOf(x), "num", "number") })
     )
 }
@@ -511,7 +511,7 @@ private fun xarT11HelperUses(todo: Any?, acc: Any?): Any? {
             val x = todo.first
             val hd = x.first
             val acc2 = if (symbolp(hd) && xarT11HelperOp(hd.toString()) != null) (acc + (xarT11HelperStem(hd.toString()) to true)) else acc
-            if (symbolp(hd) && xarStrEq2(hd.toString(), "quote", "quasiquote") != null) {
+            if (symbolp(hd) && (xarStrEq2(hd.toString(), "quote", "quasiquote")) != null) {
                 return xarT11HelperUses(todo.second, acc2)
             } else {
                 return xarT11HelperUses(xarAppendFast(xarStripNonlist0(x), todo.second), acc2)
@@ -721,7 +721,7 @@ fun xarEffTypeArgP(a: Any?, tp: Any?, evset: Any?): Boolean {
         a == null -> {
             return (tpEff != null || tp == "")
         }
-        (pairp(a) && xarProperListP(a) != null && xarAllP(a, xarEffSymValidP) != null) -> {
+        (pairp(a) && xarProperListP(a) != null && (xarAllP(a, xarEffSymValidP)) != null) -> {
             return true
         }
         else -> {
@@ -758,7 +758,7 @@ fun xarAnyEffShapedArgP(args: Any?): Boolean {
             xarBangSymP(args.first) ||
             (pairp(args.first) &&
                 xarProperListP(args.first) != null &&
-                xarAllP(args.first, xarEffSymValidP) != null)) -> {
+                (xarAllP(args.first, xarEffSymValidP)) != null)) -> {
             return true
         }
         else -> {
@@ -1039,7 +1039,7 @@ fun xarIsTypeExprListCtxP(xs: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any?
         xs == null -> {
             return true
         }
-        (pairp(xs) && xarIsTypeExprCtxP(xs.first, stbl, tpset, modCtx) != null) -> {
+        (pairp(xs) && (xarIsTypeExprCtxP(xs.first, stbl, tpset, modCtx)) != null) -> {
             return xarIsTypeExprListCtxP(xs.second, stbl, tpset, modCtx)
         }
         else -> {
@@ -1053,14 +1053,14 @@ fun xarIsTypeExprListCtxP(xs: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any?
 fun xarIsTypeExprCtxP(ty: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any? {
     when {
         (xarT15RecordP(ty) != null ||
-            xarT15ProjectionTrait(ty, stbl) != null ||
+            (xarT15ProjectionTrait(ty, stbl)) != null ||
             xarT18bDynTypeP(ty) != null) -> {
             return true
         }
         xarT12SymLitP(ty) != null -> {
             return true
         }
-        xarT12RefineP(ty, stbl, modCtx) != null -> {
+        (xarT12RefineP(ty, stbl, modCtx)) != null -> {
             return true
         }
         symbolp(ty) -> {
@@ -1068,12 +1068,12 @@ fun xarIsTypeExprCtxP(ty: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any? {
             if (isb != null) {
                 return (xarKnownPrimTypeP(nm) != null ||
                     (tpset != null && tpset.containsKey(nm)) ||
-                    xarAllTparamsHasP(nm, stbl) != null)
+                    (xarAllTparamsHasP(nm, stbl)) != null)
             } else {
                 return (xarKnownPrimTypeP(nm) != null ||
                     (tpset != null && tpset.containsKey(nm)) ||
-                    xarAllTparamsHasP(nm, stbl) != null ||
-                    xarHasZeroTypeInCtxP(nm, stbl, modCtx) != null)
+                    (xarAllTparamsHasP(nm, stbl)) != null ||
+                    (xarHasZeroTypeInCtxP(nm, stbl, modCtx)) != null)
             }
         }
         (pairp(ty) &&
@@ -1089,18 +1089,18 @@ fun xarIsTypeExprCtxP(ty: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any? {
                     return ((n == 1L ||
                             (n == 2L &&
                                 (xarVecTailLen(args) >= 0L ||
-                                    xarT12LenVarP(cadr(args), stbl, tpset) != null ||
-                                    xarT21CompoundLenP(cadr(args), stbl, tpset) != null))) &&
-                        xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx) != null)
+                                    (xarT12LenVarP(cadr(args), stbl, tpset)) != null ||
+                                    (xarT21CompoundLenP(cadr(args), stbl, tpset)) != null))) &&
+                        (xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx)) != null)
                 }
                 (isb != null && hn == "map") -> {
-                    return (n == 2L && xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) != null)
+                    return (n == 2L && (xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)) != null)
                 }
                 xarPrimVecHeadP(hn) -> {
                     return (n == 1L &&
                         (xarPrimVecLen(args) >= 0L ||
-                            xarT12LenVarP(args.first, stbl, tpset) != null ||
-                            xarT21CompoundLenP(args.first, stbl, tpset) != null))
+                            (xarT12LenVarP(args.first, stbl, tpset)) != null ||
+                            (xarT21CompoundLenP(args.first, stbl, tpset)) != null))
                 }
                 isb != null -> {
                     return null
@@ -1109,33 +1109,33 @@ fun xarIsTypeExprCtxP(ty: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any? {
                     return ((n == 1L ||
                             (n == 2L &&
                                 (xarVecTailLen(args) >= 0L ||
-                                    xarT12LenVarP(cadr(args), stbl, tpset) != null ||
-                                    xarT21CompoundLenP(cadr(args), stbl, tpset) != null))) &&
-                        xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx) != null)
+                                    (xarT12LenVarP(cadr(args), stbl, tpset)) != null ||
+                                    (xarT21CompoundLenP(cadr(args), stbl, tpset)) != null))) &&
+                        (xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx)) != null)
                 }
                 (hn == "list" || hn == "?" || hn == "future") -> {
-                    return (n == 1L && xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx) != null)
+                    return (n == 1L && (xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx)) != null)
                 }
-                xarStrEq2(hn, "map", "pair") != null -> {
-                    return (n == 2L && xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) != null)
+                (xarStrEq2(hn, "map", "pair")) != null -> {
+                    return (n == 2L && (xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)) != null)
                 }
-                xarStrEq2(hn, "values", "tuple") != null -> {
+                (xarStrEq2(hn, "values", "tuple")) != null -> {
                     return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)
                 }
                 hn == "struct" -> {
-                    return (n == 1L && xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx) != null)
+                    return (n == 1L && (xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx)) != null)
                 }
                 hn == "or" -> {
-                    return (n >= 2L && xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) != null)
+                    return (n >= 2L && (xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)) != null)
                 }
                 hn == "pid" -> {
-                    return (n == 1L && xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx) != null)
+                    return (n == 1L && (xarIsTypeExprCtxP(args.first, stbl, tpset, modCtx)) != null)
                 }
-                xarStrEq2(hn, "fn", "function") != null -> {
+                (xarStrEq2(hn, "fn", "function")) != null -> {
                     return ((n == 2L || (n == 3L && xarEffSpecValidP(cddr(args).first) != null)) &&
                         xarProperListP(args.first) != null &&
-                        xarIsTypeExprListCtxP(args.first, stbl, tpset, modCtx) != null &&
-                        xarIsTypeExprCtxP(cadr(args), stbl, tpset, modCtx) != null)
+                        (xarIsTypeExprListCtxP(args.first, stbl, tpset, modCtx)) != null &&
+                        (xarIsTypeExprCtxP(cadr(args), stbl, tpset, modCtx)) != null)
                 }
                 else -> {
                     val lowhd = stringDowncase(ty.first.toString())
@@ -1143,7 +1143,7 @@ fun xarIsTypeExprCtxP(ty: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any? {
                     val vargs = xarStripEffTypeArgs(args, lowhd, stbl, modCtx)
                     return (tps != null &&
                         xarProperListLen(vargs) == xarProperListLen(xarValueTparams(tps)) &&
-                        xarIsTypeExprListCtxP(vargs, stbl, tpset, modCtx) != null)
+                        (xarIsTypeExprListCtxP(vargs, stbl, tpset, modCtx)) != null)
                 }
             }
         }
@@ -1491,29 +1491,29 @@ private fun xarRenderTypeSymbol(ty: Any?, lang: String, kw: Any?, env: Any?, stb
                 return xarPascalIdent(nm, kw)
             }
         }
-        xarStrEq2(nm, "i64", "fixnum") != null -> {
+        (xarStrEq2(nm, "i64", "fixnum")) != null -> {
             return xarLangCase(lang, "int", "bigint", "i64")
         }
         nm == "int" -> {
             return xarLangCase(lang, "int", "bigint", xarT11IntName(stbl, "rust"))
         }
-        xarStrEq2(nm, "num", "number") != null -> {
+        (xarStrEq2(nm, "num", "number")) != null -> {
             return xarLangCase(lang, "int | float", "(bigint | number)", xarT11NumName(stbl))
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return xarLangCase(lang, "float", "number", "f64")
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             if (isJs != null) {
                 return "boolean"
             } else {
                 return "bool"
             }
         }
-        xarStrEq2(nm, "str", "string") != null -> {
+        (xarStrEq2(nm, "str", "string")) != null -> {
             return xarLangCase(lang, "str", "string", "String")
         }
-        xarStrEq2(nm, "sym", "symbol") != null -> {
+        (xarStrEq2(nm, "sym", "symbol")) != null -> {
             return xarLangCase(lang, "str", "string", "Symbol")
         }
         nm == "slice" -> {
@@ -1580,7 +1580,7 @@ private fun xarRenderTypeApplication(ty: Any?, lang: String, kw: Any?, env: Any?
                     return "(" + inner + " | null)"
                 }
                 lang == "ts" -> {
-                    if (xarStrContainsP(inner, "=>") != null && !(xarParenWrappedP(inner) != null)) {
+                    if ((xarStrContainsP(inner, "=>")) != null && !(xarParenWrappedP(inner) != null)) {
                         return "(" + inner + ") | null"
                     } else {
                         return inner + " | null"
@@ -1624,9 +1624,9 @@ private fun xarRenderTypeApplication(ty: Any?, lang: String, kw: Any?, env: Any?
                 kw
             )
             val tsArr = run {
-                if ((xarStrContainsP(elem, "=>") != null ||
-                        xarStrContainsP(elem, " | ") != null ||
-                        xarStrContainsP(elem, "/*") != null ||
+                if (((xarStrContainsP(elem, "=>")) != null ||
+                        (xarStrContainsP(elem, " | ")) != null ||
+                        (xarStrContainsP(elem, "/*")) != null ||
                         (elem.size >= 9L && sub(elem, 0L, 9L) == "readonly ")) &&
                     !(xarParenWrappedP(elem) != null)) {
                     "readonly (" + elem + ")[]"
@@ -1733,7 +1733,7 @@ private fun xarRenderTypeApplication(ty: Any?, lang: String, kw: Any?, env: Any?
                 }
             )
         }
-        xarStrEq2(hn, "fn", "function") != null -> {
+        (xarStrEq2(hn, "fn", "function")) != null -> {
             val ps = if (pairp(args) && xarProperListP(args.first) != null) xarRenderTypeListIn(args.first, lang, kw, env, stblSub, null) else null
             val rt = if (pairp(args) && pairp(args.second)) xarRenderTypeIn(cadr(args), lang, kw, env, stblSub) else xarRenderTypeIn("any", lang, kw, env, stblSub)
             val rsDyn = (lang == "rust" && stbl != null && stbl.containsKey("__rust_dyn_fn"))
@@ -1794,13 +1794,13 @@ fun xarRenderTypeIn(ty0: Any?, lang: Any?, kw: Any?, env: Any?, stbl: Any?): Any
         xarT18bDynTypeP(ty) != null -> {
             return xarT18bRenderDynType(ty, lang, kw, env, stbl, null)
         }
-        xarT15ProjectionTrait(ty, stbl) != null -> {
+        (xarT15ProjectionTrait(ty, stbl)) != null -> {
             return xarT15RenderProjection(ty, lang, kw, env, stbl)
         }
         xarT12SymLitP(ty) != null -> {
             return xarT12SymUnionStr(listOf(xarT12SymLitName(ty)), lang)
         }
-        xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != null -> {
+        (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != null -> {
             return xarT12RefineDecorate(
                 xarRenderTypeIn(xarT12RefineBase(ty), lang, kw, env, stbl),
                 xarT12RefineNote(ty),
@@ -1843,10 +1843,10 @@ fun xarExtTypeAppP(ty: Any?, evset: Any?): Boolean {
         !(ty.first == true) &&
         xarProperListP(ty) != null &&
         pairp(ty.second) &&
-        run {
+        (run {
             val hs = ty.first.toString()
             (stringFind(hs, "/", 0L) >= 0L || xarAnyEffArgForEvsetP(ty.second, evset))
-        } != null)
+        }) != null)
 }
 
 // True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
@@ -1855,13 +1855,13 @@ fun xarAnyEffArgForEvsetP(args: Any?, evset: Any?): Boolean {
         !pairp(args) -> {
             return null
         }
-        run {
+        (run {
             val a = args.first
             (a == null ||
                 xarCapTypeArgP(a) ||
                 xarEvsetEffArgP(a, "", evset) ||
-                (pairp(a) && xarProperListP(a) != null && xarAllP(a, xarEffSymValidP) != null))
-        } != null -> {
+                (pairp(a) && xarProperListP(a) != null && (xarAllP(a, xarEffSymValidP)) != null))
+        }) != null -> {
             return true
         }
         else -> {
@@ -1895,7 +1895,7 @@ fun xarStructFieldsCtx(form: Any?, stbl: Any?, tpset: Any?, modCtx: Any?): Any? 
                     if (symbolp(f0.first) &&
                         pairp(f0.second) &&
                         cddr(f0) == null &&
-                        (xarIsTypeExprCtxP(cadr(f0), stbl, tpset, modCtx) != null ||
+                        ((xarIsTypeExprCtxP(cadr(f0), stbl, tpset, modCtx)) != null ||
                             xarExtTypeAppP(cadr(f0), xarCurEvset(stbl)))) {
                         return r2
                     } else {
@@ -1999,10 +1999,12 @@ fun xarCapNameValidP(low: Any?): Any? {
 // Validate a single static `!cap` capability annotation symbol.
 fun xarCapSymValidP(x: Any?): Any? {
     return (symbolp(x) &&
-        run {
+        (run {
             val s = x.toString()
-            (s.length > 1L && s[0] == 33L && xarCapNameValidP(stringDowncase(sub(s, 1L, s.length))) != null)
-        } != null)
+            (s.length > 1L &&
+                s[0] == 33L &&
+                (xarCapNameValidP(stringDowncase(sub(s, 1L, s.length)))) != null)
+        }) != null)
 }
 
 // Validate a single `!`-prefixed capability or declared effect-variable symbol in a `def` header.
@@ -2013,12 +2015,12 @@ fun xarCapSymValidEvP(x: Any?, evset: Any?): Any? {
 
 // Validate that every element of a capability list `(!io !fs ...)` is a valid static capability symbol.
 fun xarCapListValidP(xs: Any?): Boolean {
-    return (xarProperListP(xs) != null && xarAllP(xs, xarCapSymValidP) != null)
+    return (xarProperListP(xs) != null && (xarAllP(xs, xarCapSymValidP)) != null)
 }
 
 // Validate that every element of a capability/effect list is a static capability or declared effect variable.
 fun xarCapListValidEvP(xs: Any?, evset: Any?): Boolean {
-    return (xarProperListP(xs) != null && xarAllP(xs, { x -> xarCapSymValidEvP(x, evset) }) != null)
+    return (xarProperListP(xs) != null && (xarAllP(xs, { x -> xarCapSymValidEvP(x, evset) })) != null)
 }
 
 // Check whether a form is a valid static capability spec (`!cap` or non-empty proper list `(!cap ...)`).
@@ -2029,7 +2031,7 @@ fun xarCapSpecValidP(c0: Any?): Any? {
 
 // Check whether a form is a valid `def` capability/effect spec under the function's declared effect-variable set.
 fun xarCapSpecValidEvP(c0: Any?, evset: Any?): Any? {
-    return (xarCapSymValidEvP(c0, evset) != null ||
+    return ((xarCapSymValidEvP(c0, evset)) != null ||
         (pairp(c0) && xarProperListP(c0) != null && xarCapListValidEvP(c0, evset)))
 }
 
@@ -2046,7 +2048,7 @@ fun xarEffSymValidP(x: Any?): Any? {
 fun xarEffSpecValidP(c0: Any?): Any? {
     return (c0 == null ||
         xarEffSymValidP(c0) != null ||
-        (pairp(c0) && xarProperListP(c0) != null && xarAllP(c0, xarEffSymValidP) != null))
+        (pairp(c0) && xarProperListP(c0) != null && (xarAllP(c0, xarEffSymValidP)) != null))
 }
 
 // Return true if a capability spec denotes pure-only (`!pure` or `(!pure ...)`).
@@ -2068,7 +2070,7 @@ fun xarCapSpecPureP(c0: Any?): Any? {
 fun xarSplitDefunCapEv(rest: Any?, evset: Any?): Any? {
     if (pairp(rest) && pairp(rest.second)) {
         val c0 = rest.first
-        if (xarCapSpecValidEvP(c0, evset) != null) {
+        if ((xarCapSpecValidEvP(c0, evset)) != null) {
             return Triple(true, c0, rest.second)
         } else {
             return Triple(null, null, rest)
@@ -2120,7 +2122,7 @@ fun xarSplitRetRefinementTp(rawret: Any?, stbl: Any?, tpset: Any?, modCtx: Any?)
             p0 == "result" -> {
                 return Triple(t0, true, p0)
             }
-            (!pairp(p0) || xarIsTypeExprCtxP(rawret, stbl, tpset, modCtx) != null) -> {
+            (!pairp(p0) || (xarIsTypeExprCtxP(rawret, stbl, tpset, modCtx)) != null) -> {
                 return Triple(rawret, null, null)
             }
             else -> {
@@ -2224,7 +2226,7 @@ fun xarPrescanExprLoop(stk: Any?, sx: Any?, jt: Any?, sp: Any?, pm: Any?, io: An
                 return xarPrescanExprLoop(xarPushListRev(e, rem), sx, jt, sp, pm, io)
             } else {
                 val hn = hd.toString()
-                if (xarStrEq2(hn, "quote", "__xa_vec_lit") != null) {
+                if ((xarStrEq2(hn, "quote", "__xa_vec_lit")) != null) {
                     return xarPrescanExprLoop(rem, sx, jt, sp, pm, io)
                 } else {
                     val nsx = if (hn == "sys-exec") sx + 1L else sx
@@ -2270,7 +2272,7 @@ fun xarDataVariantsHaveFieldP(variants: Any?, target: Any?, kw: Any?): Any? {
         return null
     } else {
         val v = variants.first
-        if (pairp(v) && xarDataFieldsHaveNameP(v.second, target, kw) != null) {
+        if (pairp(v) && (xarDataFieldsHaveNameP(v.second, target, kw)) != null) {
             return true
         } else {
             return xarDataVariantsHaveFieldP(variants.second, target, kw)
@@ -2281,7 +2283,7 @@ fun xarDataVariantsHaveFieldP(variants: Any?, target: Any?, kw: Any?): Any? {
 // Prepend `_` to the JS/TS ADT discriminant tag (`tag`, `_tag`, ...) until it avoids every variant
 // field name.
 fun xarDataPickDtagLoop(variants: Any?, cand: Any?, kw: Any?): Any? {
-    if (xarDataVariantsHaveFieldP(variants, cand, kw) != null) {
+    if ((xarDataVariantsHaveFieldP(variants, cand, kw)) != null) {
         return xarDataPickDtagLoop(variants, "_" + cand, kw)
     } else {
         return cand
@@ -2562,7 +2564,7 @@ fun xarDocAddCommentLine(src: Any?, i: Any?, end: Any?, pending: Any?): Any? {
     val s0 = xarDocStripSemi(src, i, e)
     val s1 = if (s0 < e && src[s0.toInt()] == 32L) s0 + 1L else s0
     val line = sub(src, s1, e)
-    if (xarDocDividerLoop(line, 0L, line.length, 0L) != null) {
+    if ((xarDocDividerLoop(line, 0L, line.length, 0L)) != null) {
         return null
     } else {
         return Pair(line, pending)
@@ -2938,7 +2940,7 @@ fun xarPrescanModExps(args: Any?, stbl: Any?, mlow: Any?): Any? {
         val a = args.first
         if (symbolp(a)) {
             val low = stringDowncase(a.toString())
-            if (xarStrEq2(low, "*", ":all") != null) {
+            if ((xarStrEq2(low, "*", ":all")) != null) {
                 return xarPrescanModExps(args.second, (stbl + ("__mod_exp_all_" + mlow to true)), mlow)
             } else {
                 val cur = stbl["__mod_exps_" + mlow]
@@ -3131,7 +3133,7 @@ fun xarResolveTraitKeyRaw(traw: String, curmod: Any?, aliases: Any?, unqual: Any
             (stbl != null && stbl.containsKey("__trait_" + low)) -> {
                 return low
             }
-            (uqM != null && stbl != null && xarInlineModP(uqM, stbl) != null) -> {
+            (uqM != null && stbl != null && (xarInlineModP(uqM, stbl)) != null) -> {
                 return uqM + "/" + low
             }
             else -> {
@@ -3176,7 +3178,7 @@ fun xarResolveTraitKeyCtx(traw: String, modCtx: Any?, stbl: Any?): String {
                 (stbl != null && stbl.containsKey("__trait_" + low)) -> {
                     return low
                 }
-                (uqM != null && stbl != null && xarInlineModP(uqM, stbl) != null) -> {
+                (uqM != null && stbl != null && (xarInlineModP(uqM, stbl)) != null) -> {
                     return uqM + "/" + low
                 }
                 else -> {
@@ -3425,7 +3427,7 @@ fun xarTraitPascalIn(traw: String, env: Any?, stbl: Any?, kw: Any?, lang: String
         tmod == null -> {
             return pbase
         }
-        xarStrEq2(lang, "py", "js") != null -> {
+        (xarStrEq2(lang, "py", "js")) != null -> {
             return xarFixIdentHead(xarModPascalPfx(tmod, kw) + "__" + pbase, kw)
         }
         lang == "ts" -> {
@@ -3513,7 +3515,7 @@ fun xarPrescanTypeHdrsLoop(forms: Any?, stbl: Any?, cases: Any?, modPfx: Any?): 
                 xarT21aNewtypeFormP(f) != null -> {
                     return xarPrescanTypeHdrsLoop(rem, xarT21aPrescanNewtype(f, stbl, cases, modPfx), cases, modPfx)
                 }
-                (xarStrEq2(hn, "defstruct", "struct") != null && pairp(f.second) && xarCoreMTypeHdrP(cadr(f))) -> {
+                ((xarStrEq2(hn, "defstruct", "struct")) != null && pairp(f.second) && xarCoreMTypeHdrP(cadr(f))) -> {
                     val (_ssym, sname, tps) = xarSplitTypeHdr(cadr(f))
                     val slow = stringDowncase(sname)
                     val pbase = xarPascalBaseFor(sname, cases)
@@ -3650,7 +3652,7 @@ fun xarPrescanTypeFieldsLoop(forms: Any?, stbl: Any?, modCtx: Any?, modPfx: Any?
                 xarImplFormP(f) != null -> {
                     return xarPrescanTypeFieldsLoop(rem, xarPrescanImplCtx(f, stbl, modCtx, modPfx), modCtx, modPfx)
                 }
-                (xarStrEq2(hn, "defstruct", "struct") != null && pairp(f.second) && xarCoreMTypeHdrP(cadr(f))) -> {
+                ((xarStrEq2(hn, "defstruct", "struct")) != null && pairp(f.second) && xarCoreMTypeHdrP(cadr(f))) -> {
                     val (_ssym, sname, tps) = xarSplitTypeHdr(cadr(f))
                     val slow = stringDowncase(sname)
                     val tpset = xarTparamStrsToSet(xarValueTparams(tps), emptyMap())
@@ -4028,7 +4030,7 @@ fun xarPrescanLamvarsLoop(stk: Any?, stbl: Any?): Any? {
                             xarPrescanLamvarsParams(cddr(f).first, stbl)
                         )
                     }
-                    xarStrEq2(hn, "quote", "quasiquote") != null -> {
+                    (xarStrEq2(hn, "quote", "quasiquote")) != null -> {
                         return xarPrescanLamvarsLoop(rem, stbl)
                     }
                     else -> {
@@ -4121,7 +4123,7 @@ fun xarSizedVecFormP(f: Any?, stbl: Any?, tpset: Any?): Any? {
         f.first != null &&
         !(f.first == true) &&
         xarProperListP(f) != null &&
-        run {
+        (run {
             val (_isb, hn) = xarStripBang(stringDowncase(f.first.toString()))
             val args = f.second
             when {
@@ -4130,13 +4132,13 @@ fun xarSizedVecFormP(f: Any?, stbl: Any?, tpset: Any?): Any? {
                 }
                 (hn == "vec" || hn == "pvec") -> {
                     ((xarVecTailLen(args) >= 0L || (xarT12VecTailLenSym(args, stbl, tpset)).size > 0L) &&
-                        xarIsTypeExprCtxP(args.first, stbl, if (tpset == null) emptyMap() else tpset, null) != null)
+                        (xarIsTypeExprCtxP(args.first, stbl, if (tpset == null) emptyMap() else tpset, null)) != null)
                 }
                 else -> {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
@@ -4153,7 +4155,7 @@ fun xarPrescanSizedVecLoop(stk: Any?, stbl: Any?): Any? {
             !pairp(f) -> {
                 return xarPrescanSizedVecLoop(rem, stbl)
             }
-            xarSizedVecFormP(f, stbl, tpset) != null -> {
+            (xarSizedVecFormP(f, stbl, tpset)) != null -> {
                 return (stbl + ("__has_sized_vec" to true))
             }
             else -> {

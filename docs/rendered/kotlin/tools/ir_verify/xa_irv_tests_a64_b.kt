@@ -3259,6 +3259,69 @@ private fun xavA64IsrX9PosCases(): List<Any?> {
                     )
                 )
             )
+        ),
+        listOf(
+            "a64-pos-isr-arg-save-loop",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-alien-s",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "isr_loop_p",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "isr_loop_p"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stp-off", 19L, 20L, 29L, -2L),
+                            listOf("mov-rr", 19L, 0L),
+                            listOf("movz", 20L, 0L, 0L),
+                            listOf("lbl", 1L),
+                            listOf("cmp-r", 20L, 19L),
+                            listOf("bcond", "ge", 2L),
+                            listOf("mov-rr", 0L, 20L),
+                            listOf("movz", 1L, 1L, 0L),
+                            listOf("bl", "isr_hlp_p"),
+                            listOf("add-i", 20L, 20L, 1L),
+                            listOf("b", 1L),
+                            listOf("lbl", 2L),
+                            listOf("mov-rr", 0L, 20L),
+                            listOf("ldp-off", 19L, 20L, 29L, -2L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "isr_hlp_p",
+                        0L,
+                        48L,
+                        true,
+                        listOf(
+                            listOf("lbl", "isr_hlp_p"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 48L),
+                            listOf("stp-off", 3L, 2L, 29L, -2L),
+                            listOf("stp-off", 5L, 4L, 29L, -4L),
+                            listOf("stp-off", 7L, 6L, 29L, -6L),
+                            listOf("add-r", 0L, 0L, 1L),
+                            listOf("ldp-off", 3L, 2L, 29L, -2L),
+                            listOf("ldp-off", 5L, 4L, 29L, -4L),
+                            listOf("ldp-off", 7L, 6L, 29L, -6L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    )
+                )
+            )
         )
     )
 }
@@ -3313,6 +3376,128 @@ private fun xavA64IsrX9NegCases(): List<Any?> {
                 )
             ),
             "reads x9 as its closure environment"
+        ),
+        listOf(
+            "a64-neg-isr-arg-mid-reload",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-alien-s",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "isr_loop_n1",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "isr_loop_n1"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stp-off", 19L, 20L, 29L, -2L),
+                            listOf("mov-rr", 19L, 0L),
+                            listOf("movz", 20L, 0L, 0L),
+                            listOf("lbl", 1L),
+                            listOf("cmp-r", 20L, 19L),
+                            listOf("bcond", "ge", 2L),
+                            listOf("mov-rr", 0L, 20L),
+                            listOf("movz", 1L, 1L, 0L),
+                            listOf("bl", "isr_hlp_n1"),
+                            listOf("add-i", 20L, 20L, 1L),
+                            listOf("b", 1L),
+                            listOf("lbl", 2L),
+                            listOf("mov-rr", 0L, 20L),
+                            listOf("ldp-off", 19L, 20L, 29L, -2L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "isr_hlp_n1",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "isr_hlp_n1"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stp-off", 3L, 2L, 29L, -2L),
+                            listOf("ldur-x", 0L, 29L, -16L),
+                            listOf("ldp-off", 3L, 2L, 29L, -2L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    )
+                )
+            ),
+            "call-clobbered dead register passed in x3 to isr_hlp_n1"
+        ),
+        listOf(
+            "a64-neg-isr-arg-mv-store",
+            true,
+            listOf(
+                "xa-air-a64-mir-dump",
+                "a64-alien-s",
+                null,
+                null,
+                listOf(
+                    listOf(
+                        "isr_loop_n2",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "isr_loop_n2"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stp-off", 19L, 20L, 29L, -2L),
+                            listOf("mov-rr", 19L, 0L),
+                            listOf("movz", 20L, 0L, 0L),
+                            listOf("lbl", 1L),
+                            listOf("cmp-r", 20L, 19L),
+                            listOf("bcond", "ge", 2L),
+                            listOf("mov-rr", 0L, 20L),
+                            listOf("movz", 1L, 1L, 0L),
+                            listOf("bl", "isr_hlp_n2"),
+                            listOf("add-i", 20L, 20L, 1L),
+                            listOf("b", 1L),
+                            listOf("lbl", 2L),
+                            listOf("mov-rr", 0L, 20L),
+                            listOf("ldp-off", 19L, 20L, 29L, -2L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    ),
+                    listOf(
+                        "isr_hlp_n2",
+                        0L,
+                        32L,
+                        true,
+                        listOf(
+                            listOf("lbl", "isr_hlp_n2"),
+                            listOf("stp-pre", 29L, 30L, 31L, -2L),
+                            listOf("mov-rr", 29L, 31L),
+                            listOf("sub-i", 31L, 31L, 32L),
+                            listOf("stp-off", 3L, 2L, 29L, -2L),
+                            listOf("movz", 16L, 4L, 0L),
+                            listOf("stur-x", 16L, 28L, 216L),
+                            listOf("add-r", 0L, 0L, 1L),
+                            listOf("ldp-off", 3L, 2L, 29L, -2L),
+                            listOf("mov-rr", 31L, 29L),
+                            listOf("ldp-post", 29L, 30L, 31L, 2L),
+                            listOf("ret")
+                        )
+                    )
+                )
+            ),
+            "call-clobbered dead register passed in x2 to isr_hlp_n2"
         ),
         listOf(
             "a64-neg-isr-x9-sp-ldpoff",
@@ -4761,7 +4946,7 @@ private fun xavA64RunNegLoop(cases: List<Any?>, rtA: List<Any?>, rtB: List<Any?>
             ok != null -> {
                 return Triple(null, cnt, "A64 negative unexpectedly passed: " + nm)
             }
-            !(xavStrContainsP(msg, want) != null) -> {
+            !((xavStrContainsP(msg, want)) != null) -> {
                 return Triple(null, cnt, "A64 negative wrong reason: " + nm + " (want \"" + want + "\", got \"" + msg + "\")")
             }
             else -> {
@@ -5121,7 +5306,7 @@ private fun xavA64RunCtSimdLoop(cases: List<Any?>, rtA: List<Any?>, cnt: Long): 
             ok != null -> {
                 return Triple(null, cnt, "A64 CT SIMD negative unexpectedly passed: " + nm)
             }
-            !(xavStrContainsP(joined, want) != null) -> {
+            !((xavStrContainsP(joined, want)) != null) -> {
                 return Triple(null, cnt, "A64 CT SIMD wrong reason: " + nm + " (want \"" + want + "\", got \"" + joined + "\" / " + msg + ")")
             }
             else -> {
@@ -5950,7 +6135,7 @@ private fun xavFsRunRows(rows: List<Any?>, rtTbls: List<Any?>, reqArch: Any?, fs
             (!(wantOk != null) && ok != null) -> {
                 return "fs-irv negative unexpectedly passed [" + lbl + "]"
             }
-            (!(wantOk != null) && stringp(subS) && !(xavStrContainsP(msg, subS) != null)) -> {
+            (!(wantOk != null) && stringp(subS) && !((xavStrContainsP(msg, subS)) != null)) -> {
                 return "fs-irv negative wrong msg [" + lbl + "]: got '" + msg + "' expected '" + subS + "'"
             }
             else -> {
@@ -6698,7 +6883,7 @@ private fun xavFsTestTargetAndRootBinding(rtA: List<Any?>, rtB: List<Any?>): Str
             return "fs-irv invalid --target riscv64-none unexpectedly parsed"
         }
         else -> {
-            return (xavFsRunRows(
+            return ((xavFsRunRows(
                     listOf(
                         listOf("bind-fs-x64-v1", x64V1, true, null),
                         listOf("bind-fs-x64-v2", x64V2, true, null),
@@ -6709,8 +6894,8 @@ private fun xavFsTestTargetAndRootBinding(rtA: List<Any?>, rtB: List<Any?>): Str
                     rtB,
                     "x86-64",
                     true
-                ) != null ||
-                xavFsRunRows(
+                )) != null ||
+                (xavFsRunRows(
                     listOf(
                         listOf("bind-fs-a64-v2", a64V2, true, null),
                         listOf("bind-fs-a64-v1-noleg", a64V1, null, "requires --legacy-dump"),
@@ -6721,9 +6906,9 @@ private fun xavFsTestTargetAndRootBinding(rtA: List<Any?>, rtB: List<Any?>): Str
                     rtB,
                     "aarch64",
                     true
-                ) != null ||
-                xavFsRunRows(listOf(listOf("bind-fs-a64-v1-leg", a64V1, true, null)), rtLeg, "aarch64", true) != null ||
-                xavFsRunRows(
+                )) != null ||
+                (xavFsRunRows(listOf(listOf("bind-fs-a64-v1-leg", a64V1, true, null)), rtLeg, "aarch64", true)) != null ||
+                (xavFsRunRows(
                     listOf(
                         listOf("bind-hosted-x64-v2", x64V2, true, null),
                         listOf("bind-hosted-x64-air", airOk, true, null),
@@ -6732,8 +6917,8 @@ private fun xavFsTestTargetAndRootBinding(rtA: List<Any?>, rtB: List<Any?>): Str
                     rtA,
                     "x86-64",
                     null
-                ) != null ||
-                xavFsRunRows(
+                )) != null ||
+                (xavFsRunRows(
                     listOf(
                         listOf("bind-hosted-a64-v2", a64V2, true, null),
                         listOf("bind-hosted-a64-rej-x64", x64V2, null, "does not match")
@@ -6741,8 +6926,8 @@ private fun xavFsTestTargetAndRootBinding(rtA: List<Any?>, rtB: List<Any?>): Str
                     rtA,
                     "aarch64",
                     null
-                ) != null ||
-                xavFsRunRows(
+                )) != null ||
+                (xavFsRunRows(
                     listOf(
                         listOf("bind-auto-x64-v1", x64V1, true, null),
                         listOf("bind-auto-x64-v2", x64V2, true, null),
@@ -6752,7 +6937,7 @@ private fun xavFsTestTargetAndRootBinding(rtA: List<Any?>, rtB: List<Any?>): Str
                     rtA,
                     null,
                     null
-                ) != null)
+                )) != null)
         }
     }
 }
@@ -6858,9 +7043,9 @@ private fun xavFsTestCliGuards(): String? {
 // Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
 fun xavRunFsIrvTests(rtA: List<Any?>, rtB: List<Any?>): String? {
     val rtBp = xavRtWithAllowPrivIsa(rtB)
-    return (xavFsTestX64PrivIsa(rtB, rtBp) != null ||
-        xavFsTestA64PrivIsa(rtB, rtBp) != null ||
-        xavFsTestTargetAndRootBinding(rtA, rtB) != null ||
+    return ((xavFsTestX64PrivIsa(rtB, rtBp)) != null ||
+        (xavFsTestA64PrivIsa(rtB, rtBp)) != null ||
+        (xavFsTestTargetAndRootBinding(rtA, rtB)) != null ||
         xavFsTestCliGuards() != null)
 }
 

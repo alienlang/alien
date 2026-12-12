@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=2
+// effects: sys-exec=3
 package alien
 
 // Alien semantics helpers used below
@@ -658,13 +658,64 @@ func xalAsStCliCheck(asDir string, src string) bool {
 	exBad := func() any { if alTruthy(genOk) { return xalAsExecSelf(append(base, []any{"--check"})) }; return []any{0, "", ""} }()
 	exM := xalAsExecSelf([]any{"--alien-s", "--file", srcPath, "--module", "Foo.end"})
 	exP := xalAsExecSelf([]any{"--alien-s", "--file", srcPath, "--import-prelude", "--prelude-module", "Foo.Bar"})
+	pureP := alCat(asDir, "/pure_mod.aln")
+	_wp := writeFile(pureP, "(def f ((x i64)) -> i64 (+ x 1))\n")
+	exPm := xalAsExecSelf([]any{"--file", pureP, "--module", "Bad\naxiom evil : False"})
+	badletP := alCat(asDir, "/bad_let.aln")
+	_wb := writeFile(badletP, "(def f () (let (x) x))\n")
+	exBl := xalAsExecSelf([]any{"--file", badletP})
+	blOk := ((!(nth(0, exBl) == 0)) && (!(alTruthy(xalStrContainsP(nth(2, exBl), "Backtrace")))))
+	symTgt := alCat(asDir, "/sym_tgt.txt")
+	symOut := alCat(asDir, "/sym.out")
+	_wtgt := writeFile(symTgt, "KEEP")
+	_wln := sysExec([]any{"/bin/ln", "-s", symTgt, symOut}, "")
+	exSym := xalAsExecSelf([]any{"--file", pureP, "--out", symOut})
+	symOk := ((!(nth(0, exSym) == 0)) && alEqual(readFile(symTgt), "KEEP"))
+	exAli := xalAsExecSelf([]any{"--file", pureP, "--out", pureP})
+	aliOk := alAnd((!(nth(0, exAli) == 0)), func() any { return xalStrContainsP(readFile(pureP), "(def f") })
+	exDir := xalAsExecSelf([]any{"--file", pureP, "--out", asDir})
+	dirOk := ((!(nth(0, exDir) == 0)) && (!(alTruthy(xalStrContainsP(nth(2, exDir), "Backtrace")))))
+	exDd := xalAsExecSelf([]any{"--file", pureP, "--", "--bogus"})
+	ddOk := (!(nth(0, exDd) == 0))
 	ok := alAnd(
 		genOk,
 		func() any {
-			return ((nth(0, exOk) == 0) &&
-				(!(nth(0, exBad) == 0)) &&
-				(!(nth(0, exM) == 0)) &&
-				(!(nth(0, exP) == 0)))
+			return alAnd(
+				(nth(0, exOk) == 0),
+				func() any {
+					return alAnd(
+						(!(nth(0, exBad) == 0)),
+						func() any {
+							return alAnd(
+								(!(nth(0, exM) == 0)),
+								func() any {
+									return alAnd(
+										(!(nth(0, exP) == 0)),
+										func() any {
+											return alAnd(
+												(!(nth(0, exPm) == 0)),
+												func() any {
+													return alAnd(
+														blOk,
+														func() any {
+															return alAnd(
+																symOk,
+																func() any {
+																	return alAnd(aliOk, func() any { return alAnd(dirOk, func() any { return ddOk }) })
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		},
 	)
 	return xalStReport(

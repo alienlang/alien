@@ -584,7 +584,7 @@ xar_t21_pat_binders_list(Ps, Acc) ->
         false -> xar_t21_pat_binders_list(al_cdr(Ps), xar_t21_pat_binders(al_car(Ps), Acc))
     end.
 
-%% Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+%% Collect binder variable symbols from `(record ...)` pattern fields (supporting `:k`, `(:k)`, `(:k pat)`, and `:opt`).
 % local
 xar_t21_pat_rec_binders(Fs, Acc) ->
     case (not (is_list(Fs) andalso Fs =/= [])) of
@@ -593,11 +593,30 @@ xar_t21_pat_rec_binders(Fs, Acc) ->
             F = al_car(Fs),
             xar_t21_pat_rec_binders(
                 al_cdr(Fs),
-                case (is_atom(F) andalso (al_len(al_str(F)) > 1) andalso (al_at(al_str(F), 0) =:= 58)) of
-                    true -> al_cons(al_sym(al_sub(al_str(F), 1, al_len(al_str(F)))), Acc);
-                    false -> case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
-                        true -> xar_t21_pat_binders(al_car(al_cdr(F)), Acc);
-                        false -> Acc
+                case (F =:= '&open') of
+                    true -> Acc;
+                    false -> case (is_atom(F) andalso (al_len(al_str(F)) > 1) andalso (al_at(al_str(F), 0) =:= 58)) of
+                        true -> al_cons(al_sym(al_sub(al_str(F), 1, al_len(al_str(F)))), Acc);
+                        false -> case (is_list(F) andalso F =/= []) of
+                            true -> N = xar_proper_list_len(F),
+                            K = al_car(F),
+                            Ks = case is_atom(K) of
+                                true -> al_str(K);
+                                false -> ""
+                            end,
+                            Opt = (al_pairp(al_cdr(F)) andalso (al_car(al_cdr(F)) =:= ':opt')),
+                            case ((N =:= 1) andalso (al_len(Ks) > 1) andalso (al_at(Ks, 0) =:= 58)) of
+                                true -> al_cons(al_sym(al_sub(Ks, 1, al_len(Ks))), Acc);
+                                false -> case (al_truthy(Opt) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                    true -> xar_t21_pat_binders(al_nth(2, F), Acc);
+                                    false -> case ((not al_truthy(Opt)) andalso al_pairp(al_cdr(F))) of
+                                        true -> xar_t21_pat_binders(al_car(al_cdr(F)), Acc);
+                                        false -> Acc
+                                    end
+                                end
+                            end;
+                            false -> Acc
+                        end
                     end
                 end
             )
@@ -736,6 +755,13 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
 al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

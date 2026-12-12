@@ -323,8 +323,8 @@ fun xaBeX64EmitFcmpFlags(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr:
     val rem = if (hasPred != null) args.second else args
     val opA = nth(0L, rem)
     val opB = nth(1L, rem)
-    val f32P = (xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32") != null ||
-        xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32") != null)
+    val f32P = ((xaAirVTypeIsP(xaAirVOpType(opA, valtbl), "f32")) != null ||
+        (xaAirVTypeIsP(xaAirVOpType(opB, valtbl), "f32")) != null)
     val swapP = (pred == "olt" ||
         pred == "lt" ||
         pred == "ole" ||
@@ -574,7 +574,7 @@ fun xaBeX64EmitTcLoad(dstXloc: Any?, args: Any?, d0Ty: Any?, locMap: Any?, vmap:
     val opIdx = if (hasIdx != null) nth(1L, rem) else null
     val idxImm = (hasIdx != null &&
         xaAirVOpTag(opIdx) == "imm-i" &&
-        xaBeX64I32Fits(off + (8L * xaAirVOpArg1(opIdx))) != null)
+        (xaBeX64I32Fits(off + (8L * xaAirVOpArg1(opIdx)))) != null)
     val effOff = if (idxImm != null) off + (8L * xaAirVOpArg1(opIdx)) else off
     if (!(hasIdx != null) || idxImm != null) {
         if (xaAirVFloatTypeP(d0Ty) != null) {
@@ -659,7 +659,7 @@ fun xaBeX64EmitTcStore(args: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: 
     } else {
         val opIdx = nth(1L, rem)
         val opV = nth(2L, rem)
-        val idxImm = (xaAirVOpTag(opIdx) == "imm-i" && xaBeX64I32Fits(off + (8L * xaAirVOpArg1(opIdx))) != null)
+        val idxImm = (xaAirVOpTag(opIdx) == "imm-i" && (xaBeX64I32Fits(off + (8L * xaAirVOpArg1(opIdx)))) != null)
         val vg = if (xaAirVOpTag(opV) == "var") xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opV), locMap, vmap, fr)) else -1L
         val mty = if (hasTy != null) xaAirVOpArg1(args.first).toString() else "i64"
         if (idxImm != null) {
@@ -1495,7 +1495,7 @@ private fun xaBeX64FpxSave(xs: Any?, off: Any?, save: Any?, fr: Any?, st: Any?):
 private fun xaBeX64F16Widen(vecP: Any?, dst: Any?, a: Any?, hi: Any?, lm: Any?, vm: Any?, fr: Any?, dm: Any?, st: Any?): Any? {
     val dx = xaBeX64OpXmmId(dst)
     val r = if (dx >= 0L) dx else xaBeX64PickXmmTemp(null)
-    val saved = if (dx < 0L && !(xaBeX64XmmFreeP(fr, r) != null)) listOf(r) else null
+    val saved = if (dx < 0L && !((xaBeX64XmmFreeP(fr, r)) != null)) listOf(r) else null
     val nb = if (xaBeX64FrHasSimd(fr) != null) 32L else 16L
     val s = run {
         if (saved != null) {
@@ -1533,7 +1533,7 @@ private fun xaBeX64F16Widen(vecP: Any?, dst: Any?, a: Any?, hi: Any?, lm: Any?, 
 // Narrow one lane and canonicalize every half NaN in the integer domain, ignoring the converted NaN's sign/payload.
 private fun xaBeX64F16NarrowS(dst: Any?, x: Any?, lm: Any?, vm: Any?, fr: Any?, dm: Any?, st: Any?): Any? {
     val r = xaBeX64PickXmmTemp(null)
-    val saved = if (xaBeX64XmmFreeP(fr, r) != null) null else listOf(r)
+    val saved = if ((xaBeX64XmmFreeP(fr, r)) != null) null else listOf(r)
     val nb = if (xaBeX64FrHasSimd(fr) != null) 32L else 16L
     val nan = xaBeX64NewLbl(".Lf16nan_", st)
     val done = xaBeX64NewLbl(".Lf16ok_", nan.second)
@@ -1652,10 +1652,10 @@ fun xaBeX64EmitHwFmaEx(packedP: Any?, subP: Any?, ety: Any?, dst: Any?, opA: Any
         }
     }
     val saved = xaAppendFast(
-        if (dx < 0L && !(xaBeX64XmmFreeP(fr, rd) != null)) listOf(rd) else null,
+        if (dx < 0L && !((xaBeX64XmmFreeP(fr, rd)) != null)) listOf(rd) else null,
         xaAppendFast(
-            if (saveA != null && !(xaBeX64XmmFreeP(fr, ra) != null)) listOf(ra) else null,
-            if (saveB != null && !(xaBeX64XmmFreeP(fr, rb) != null)) listOf(rb) else null
+            if (saveA != null && !((xaBeX64XmmFreeP(fr, ra)) != null)) listOf(ra) else null,
+            if (saveB != null && !((xaBeX64XmmFreeP(fr, rb)) != null)) listOf(rb) else null
         )
     )
     val nb = xaListLen(saved) * (if (xaBeX64FrHasSimd(fr) != null) 32L else 16L)
@@ -2213,8 +2213,8 @@ fun xaBeX64EmitSelBranch(d0Xloc: Any?, opC: Any?, opT: Any?, opF: Any?, locMap: 
 fun xaBeX64EmitSelect(d0Xloc: Any?, opC: Any?, opT: Any?, opF: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     val dg = xaBeX64OpGprId(d0Xloc)
     if (!(dg >= 0L &&
-        xaBeX64SelArmOkP(opT, locMap, vmap, fr) != null &&
-        xaBeX64SelArmOkP(opF, locMap, vmap, fr) != null)) {
+        (xaBeX64SelArmOkP(opT, locMap, vmap, fr)) != null &&
+        (xaBeX64SelArmOkP(opF, locMap, vmap, fr)) != null)) {
         return xaBeX64EmitSelBranch(d0Xloc, opC, opT, opF, locMap, vmap, fr, dataMap, st)
     } else {
         val tg = xaBeX64SelOpGpr(opT, locMap, vmap, fr)
@@ -3020,7 +3020,7 @@ fun xaBeX64VFastExtract(srcOp: Any?, k: Any?, d0Xloc: Any?, d0Ty: Any?, valtbl: 
 // Whether a SIMD instruction touches a 32-byte vector (its result, stored value or movemask source), whose only
 // lowering is the register-resident fast path: the 16-byte memory-staged paths would silently truncate it.
 fun xaBeX64VWideInstP(opstr: Any?, args: Any?, d0Ty: Any?, valtbl: Any?): Any? {
-    return (xaBeX64WideTyP(d0Ty) != null || xaBeX64WideOpsP(args, valtbl) != null)
+    return (xaBeX64WideTyP(d0Ty) != null || (xaBeX64WideOpsP(args, valtbl)) != null)
 }
 
 // Memory-staged `v.extract` from a source of at most 16 bytes in any location (spilled vector, integer lane, 16-byte

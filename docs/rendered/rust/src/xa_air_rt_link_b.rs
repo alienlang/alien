@@ -1129,7 +1129,7 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
         xa_air_rt_drop_pal_data(
             kept_forms0,
             xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), HashMap::new()),
-            (!(xa_sb_get("rt_ffi_trap_msg", visited)).is_none()),
+            (!((xa_sb_get("rt_ffi_trap_msg", visited)).is_none())),
             None
         )
     } else {

@@ -710,8 +710,8 @@ func xaoEmatchRuleDir(_ dr: [Any], _ emptyEnv: XaoSymIntMap, _ eg: [Any], _ shad
         if (nids == nil ||
             !(xaoAllMatchLiteralsP(dr[10], hc)) ||
             !(xaoMatchHeadsPresentP(dr[11], xaoEgOpnids(eg))) ||
-            xaoPatUsesShadowP(pat, shadow) != nil ||
-            xaoPatUsesShadowP(repl, shadow) != nil) {
+            (xaoPatUsesShadowP(pat, shadow)) != nil ||
+            (xaoPatUsesShadowP(repl, shadow)) != nil) {
             return nil
         } else {
             return xaoEmatchRootNids(
@@ -732,7 +732,9 @@ func xaoEmatchRuleDir(_ dr: [Any], _ emptyEnv: XaoSymIntMap, _ eg: [Any], _ shad
         }
     } else if tag == "plit" {
         let hit = hc[("leaf", pat.1)]
-        if (hit == nil || xaoPatUsesShadowP(pat, shadow) != nil || xaoPatUsesShadowP(repl, shadow) != nil) {
+        if (hit == nil ||
+            (xaoPatUsesShadowP(pat, shadow)) != nil ||
+            (xaoPatUsesShadowP(repl, shadow)) != nil) {
             return nil
         } else {
             let cid = xaoFind(hit, xaoEgUf(eg))
@@ -1083,7 +1085,7 @@ func xaoCheckCenvPureCtx(_ pvars: XaoSymList, _ cenv: XaoSymIntMap, _ rawtbl: Xa
                 return xaoCheckCenvPureCtx(pvars.1, cenv, rawtbl, shadow, impureFns, tctx)
             } else if (p == nil && tctx == nil) {
                 return nil
-            } else if xaoPureExprShCtxP(xaoNdExpr(nd), shadow, impureFns, tctx) != nil {
+            } else if (xaoPureExprShCtxP(xaoNdExpr(nd), shadow, impureFns, tctx)) != nil {
                 return xaoCheckCenvPureCtx(pvars.1, cenv, rawtbl, shadow, impureFns, tctx)
             } else {
                 return nil
@@ -1112,7 +1114,7 @@ func xaoCheckCenvReqsCtx(_ reqs: XaoReqList, _ cenv: XaoSymIntMap, _ rawtbl: Xao
             let nd = rawtbl[nid]
             if nd == nil {
                 return nil
-            } else if xaoExprSatisfiesReqCtxP(xaoNdExpr(nd), kind, shadow, intVars, tctx) != nil {
+            } else if (xaoExprSatisfiesReqCtxP(xaoNdExpr(nd), kind, shadow, intVars, tctx)) != nil {
                 return xaoCheckCenvReqsCtx(reqs.1, cenv, rawtbl, shadow, intVars, tctx)
             } else {
                 return nil
@@ -1147,7 +1149,7 @@ func xaoCenvHasNonIntCtxP(_ ks: Any?, _ cenv: XaoSymIntMap, _ rawtbl: XaoRawTabl
         return nil
     } else {
         let nd = rawtbl[cenv[ks.0]]
-        if (nd != nil && xaoExprMayBeNonIntCtxP(xaoNdExpr(nd), shadow, intVars, tctx) != nil) {
+        if (nd != nil && (xaoExprMayBeNonIntCtxP(xaoNdExpr(nd), shadow, intVars, tctx)) != nil) {
             return true
         } else {
             return xaoCenvHasNonIntCtxP(ks.1, cenv, rawtbl, shadow, intVars, tctx)
@@ -1166,7 +1168,7 @@ func xaoCenvHasNonfixTypedCtxP(_ ks: Any?, _ cenv: XaoSymIntMap, _ rawtbl: XaoRa
         return nil
     } else {
         let nd = rawtbl[cenv[ks.0]]
-        if (nd != nil && xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx) != nil) {
+        if (nd != nil && (xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx)) != nil) {
             return true
         } else {
             return xaoCenvHasNonfixTypedCtxP(ks.1, cenv, rawtbl, shadow, intVars, tctx)
@@ -1193,7 +1195,7 @@ func xaoMatchTypeOkCtxP(_ rname: Any?, _ repl: Any?, _ cenv: XaoSymIntMap, _ raw
     } else if (xaoTypeNarrowingLawP(rname) != nil || rname == "if-true" || rname == "if-false") {
         let xenv = xaoCenvExprs(mapKeys(cenv), cenv, rawtbl, [:])
         let res = xaoSubstSexp(repl, xenv)
-        return (res.0 != nil && xaoLawTypeOkKCtxP(rname, xenv, res.1, shadow, intVars, k, tctx) != nil)
+        return (res.0 != nil && (xaoLawTypeOkKCtxP(rname, xenv, res.1, shadow, intVars, k, tctx)) != nil)
     } else {
         return true
     }
@@ -1356,7 +1358,7 @@ func xaoTryFoldNidG(_ op: String, _ nid: Int64, _ nodeCap: Int64, _ eg: [Any], _
     } else {
         let enode = xaoNdEnode(xaoEgRaw(eg)[nid])
         let args = nth(2, enode)
-        if !(xaoListLenEq(args, 2) != nil) {
+        if !((xaoListLenEq(args, 2)) != nil) {
             return (nil, eg)
         } else {
             let uf = xaoEgUf(eg)

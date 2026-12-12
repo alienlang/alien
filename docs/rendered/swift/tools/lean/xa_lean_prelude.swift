@@ -46,7 +46,7 @@ func xalTaExpandTypeBudget(_ ty: Any?, _ taenv: Any?, _ subst: Any?, _ active: A
         xalProperListP(ty) != nil &&
         symbolp(ty.0) &&
         ty.0 != nil &&
-        !(xalnTagP(ty, true) != nil)) {
+        !((xalnTagP(ty, true)) != nil)) {
         let hd = ty.0
         let args = ty.1
         let n = xalProperListLen(args)
@@ -538,7 +538,7 @@ func xalTaValidateAll(_ aorder: Any?, _ amap: Any?, _ baseTmap: Any?, _ allTmap:
                 if (et != nil &&
                     !(et == true) &&
                     !(et == "_") &&
-                    xalTypeExprPWithEff(et, xalTmapWithTparams(baseTmap, vtps), epset, true, nil) != nil) {
+                    (xalTypeExprPWithEff(et, xalTmapWithTparams(baseTmap, vtps), epset, true, nil)) != nil) {
                     return xalTaValidateAll(aorder.1, amap, baseTmap, allTmap)
                 } else {
                     return (nil, "Type error: invalid target type in type alias " + String(aname))
@@ -590,7 +590,7 @@ func xalTaRwFormsLoop(_ forms: Any?, _ amap: Any?, _ allTmap: Any?, _ wave1Tmap:
                     )
                 }
             } else if (hn == "def" || hn == "def-" || hn == "defun" || hn == "defun-local") {
-                if (xalProperListLen(f) < 4 || !(xalProperListP(nth(2, f)) != nil)) {
+                if (xalProperListLen(f) < 4 || !((xalProperListP(nth(2, f))) != nil)) {
                     return xalTaRwFormsLoop(forms.1, amap, allTmap, wave1Tmap, (f, acc))
                 } else {
                     return xalLetOk(
@@ -755,12 +755,12 @@ func xalVerifyPurityWithParsed(_ parsed: Any?, _ tmap: Any?, _ fnTmap: Any?, _ a
             let localFnTmap = (ftps == nil ? fnTmap : xalTmapWithTparams(tmap, ftps))
             if drec[10] != nil {
                 return (nil, drec[10])
-            } else if !(xalCheckOptTypesValidEffP(drec[3], localFnTmap, epset, true, nil) != nil &&
-                (drec[4] == nil || xalTypeExprPWithEff(drec[4], localFnTmap, epset, true, nil) != nil)) {
+            } else if !((xalCheckOptTypesValidEffP(drec[3], localFnTmap, epset, true, nil)) != nil &&
+                (drec[4] == nil || (xalTypeExprPWithEff(drec[4], localFnTmap, epset, true, nil)) != nil)) {
                 return (nil, "invalid type annotation in defun " + String(drec[0]))
-            } else if (hasRest != nil && xalParamDupCiP(drec[1], stringDowncase(String(restName))) != nil) {
+            } else if (hasRest != nil && (xalParamDupCiP(drec[1], stringDowncase(String(restName)))) != nil) {
                 return (nil, "Type error: duplicate &rest parameter " + String(restName) + " in defun " + String(drec[0]))
-            } else if (hasRest != nil && restTy != nil && !(xalRestListTypeP(restTy, localFnTmap, epset) != nil)) {
+            } else if (hasRest != nil && restTy != nil && !((xalRestListTypeP(restTy, localFnTmap, epset)) != nil)) {
                 return (nil, "Type error: invalid &rest parameter type in defun " + String(drec[0]))
             } else if drec[9] == "effect" {
                 if (drec[6] != nil || drec[7] != nil || drec[8] != nil) {
@@ -790,7 +790,7 @@ func xalVerifyPurityWithParsed(_ parsed: Any?, _ tmap: Any?, _ fnTmap: Any?, _ a
             let tm2 = xalTmapWithTparams(tmap, srec[4])
             let seps = (Int64(srec.count) >= 6 ? srec[5] : nil)
             let sepset = (seps == nil ? nil : xalModStrListToMap(seps, [:]))
-            if !(xalCheckOptTypesValidEffP(srec[2], tm2, sepset, nil, nil) != nil) {
+            if !((xalCheckOptTypesValidEffP(srec[2], tm2, sepset, nil, nil)) != nil) {
                 return (nil, "invalid type annotation in struct " + String(srec[0]))
             } else if !(xalOptTypesPureOkP(srec[2]) != nil) {
                 return (nil, "purity violation in struct " + String(srec[0]) + ": impure concurrency or effectful function type is unsupported in pure Lean extraction")
@@ -802,7 +802,7 @@ func xalVerifyPurityWithParsed(_ parsed: Any?, _ tmap: Any?, _ fnTmap: Any?, _ a
             let tm2 = xalTmapWithTparams(tmap, darec[2])
             let deps = (Int64(darec.count) >= 4 ? darec[3] : nil)
             let depset = (deps == nil ? nil : xalModStrListToMap(deps, [:]))
-            if !(xalCheckVariantsTypesValidEffP(darec[1], tm2, depset) != nil) {
+            if !((xalCheckVariantsTypesValidEffP(darec[1], tm2, depset)) != nil) {
                 return (nil, "invalid type annotation in data " + String(darec[0]))
             } else if !(xalVariantsTypesPureOkP(darec[1]) != nil) {
                 return (nil, "purity violation in data " + String(darec[0]) + ": impure concurrency or effectful function type is unsupported in pure Lean extraction")
@@ -1022,9 +1022,9 @@ func xalCollectParsedLoop(_ parsed: [Any], _ defuns: [Any], _ tdecls: [Any], _ l
                 sopMap
             )
         } else if (pairp(f) &&
-            (xalnTagP(f, "law") != nil ||
-                xalnTagP(f, "bidi-law") != nil ||
-                xalnTagP(f, "verify-theorem") != nil) &&
+            ((xalnTagP(f, "law")) != nil ||
+                (xalnTagP(f, "bidi-law")) != nil ||
+                (xalnTagP(f, "verify-theorem")) != nil) &&
             xalProperListLen(f) >= 5 &&
             symbolp(cadr(f))) {
             return xalCollectParsedLoop(
@@ -1040,9 +1040,9 @@ func xalCollectParsedLoop(_ parsed: [Any], _ defuns: [Any], _ tdecls: [Any], _ l
                 sopMap
             )
         } else if (pairp(f) &&
-            (xalnTagP(f, "export") != nil ||
-                xalnTagP(f, "extern-c") != nil ||
-                xalnTagP(f, "export-c") != nil)) {
+            ((xalnTagP(f, "export")) != nil ||
+                (xalnTagP(f, "extern-c")) != nil ||
+                (xalnTagP(f, "export-c")) != nil)) {
             return xalCollectParsedLoop(
                 parsed.1,
                 defuns,
@@ -1074,7 +1074,7 @@ func xalCollectParsedLoop(_ parsed: [Any], _ defuns: [Any], _ tdecls: [Any], _ l
 
 /// Prepends an element to a small list only if it is not already present.
 func xalAddUniq<A>(_ x: A, _ xs: [A]) -> [A] {
-    if member(x, xs) != nil {
+    if (member(x, xs)) != nil {
         return xs
     } else {
         return (x, xs)
@@ -1203,7 +1203,7 @@ func xalSccScan(_ stack: Any?, _ cg: Any?, _ seen: Any?, _ active: Any?, _ candi
                 active.1,
                 candidates.1,
                 preorder,
-                (member(item, cg[item]) != nil ? cyclic.merging([item: "self"]) { _, new in new } : cyclic)
+                ((member(item, cg[item])) != nil ? cyclic.merging([item: "self"]) { _, new in new } : cyclic)
             )
         } else {
             let closed = xalSccClose(active, item, seen, cyclic)
@@ -1240,7 +1240,7 @@ func xalSccScan(_ stack: Any?, _ cg: Any?, _ seen: Any?, _ active: Any?, _ candi
 /// A root whose callees are all leaves cannot be in a component with a cycle.
 func xalSccNonterminalEdgeP(_ edges: Any?, _ cg: Any?) -> Any? {
     return (edges != nil &&
-        ((cg.index(forKey: edges.0) != nil) || xalSccNonterminalEdgeP(edges.1, cg) != nil))
+        ((cg.index(forKey: edges.0) != nil) || (xalSccNonterminalEdgeP(edges.1, cg)) != nil))
 }
 
 /// Launches Gabow SCC scans from each unvisited function that has at least one non-leaf callee.
@@ -1250,7 +1250,7 @@ func xalFindCyclesLoop(_ defuns: Any?, _ cg: Any?, _ seen: Any?, _ cyclic: Any?)
     } else {
         let fn = defuns.0[0]
         let outgoing = cg[fn]
-        if (!(seen.index(forKey: fn) != nil) && xalSccNonterminalEdgeP(outgoing, cg) != nil) {
+        if (!(seen.index(forKey: fn) != nil) && (xalSccNonterminalEdgeP(outgoing, cg)) != nil) {
             let entry = (fn, 1)
             let scan = xalSccScan(
                 [outgoing, fn],
@@ -1597,7 +1597,7 @@ func xalZeroLitP(_ expr: Any?, _ isFx: Any?) -> Any? {
 
 /// Confirms a divisor is a compile-time nonzero integer literal so unboxed Int lowering cannot divide by zero.
 func xalNonzeroLitP(_ expr: Any?, _ isFx: Any?) -> Any? {
-    return (numberp(expr) && !(xalZeroLitP(expr, isFx) != nil))
+    return (numberp(expr) && !((xalZeroLitP(expr, isFx)) != nil))
 }
 
 /// Recognizes integer arithmetic/bitwise operators that strictly accept two arguments.
@@ -1702,15 +1702,15 @@ func xalPureIntCondP(_ expr: Any?, _ vars: Any?) -> Any? {
         symbolp(expr.0) &&
         xalIntCmpOpP(expr.0) != nil &&
         xalProperListLen(expr) == 3 &&
-        xalPureIntExprP(nth(1, expr), vars) != nil &&
-        xalPureIntExprP(nth(2, expr), vars) != nil)
+        (xalPureIntExprP(nth(1, expr), vars)) != nil &&
+        (xalPureIntExprP(nth(2, expr), vars)) != nil)
 }
 
 /// Verifies that every argument expression in an integer operator call is pure-Int.
 func xalPureIntArgsP(_ args: Any?, _ vars: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xalPureIntExprP(args.0, vars) != nil {
+    } else if (xalPureIntExprP(args.0, vars)) != nil {
         return xalPureIntArgsP(args.1, vars)
     } else {
         return nil
@@ -1726,7 +1726,7 @@ func xalPureIntBindsP(_ binds: Any?, _ vars: Any?, _ seqP: Any?) -> Any? {
         let lp = ((pairp(b) && xalProperListLen(b) == 2) ? xalLetLhsParts(b.0) : nil)
         if (lp != nil &&
             (lp[1] == nil || xalScalarKind(lp[2]) == "int") &&
-            xalPureIntExprP(cadr(b), vars) != nil) {
+            (xalPureIntExprP(cadr(b), vars)) != nil) {
             return xalPureIntBindsP(binds.1, (seqP != nil ? (lp[0], vars) : vars), seqP)
         } else {
             return (nil, nil)
@@ -1762,25 +1762,25 @@ func xalPureIntExprP(_ expr: Any?, _ vars: Any?) -> Any? {
         let len = xalProperListLen(expr)
         if xalDivOpP(hd) != nil {
             return (len == 3 &&
-                xalNonzeroLitP(nth(2, expr), xalFxDivOpP(hd)) != nil &&
-                xalPureIntExprP(nth(1, expr), vars) != nil)
+                (xalNonzeroLitP(nth(2, expr), xalFxDivOpP(hd))) != nil &&
+                (xalPureIntExprP(nth(1, expr), vars)) != nil)
         } else if xalIntBinOnlyOpP(hd) != nil {
-            return (len == 3 && xalPureIntArgsP(expr.1, vars) != nil)
+            return (len == 3 && (xalPureIntArgsP(expr.1, vars)) != nil)
         } else if xalIntArithOpP(hd) != nil {
-            return (len >= 2 && xalPureIntArgsP(expr.1, vars) != nil)
+            return (len >= 2 && (xalPureIntArgsP(expr.1, vars)) != nil)
         } else if (hd == "if" && len == 4) {
-            return (xalPureIntCondP(nth(1, expr), vars) != nil &&
-                xalPureIntExprP(nth(2, expr), vars) != nil &&
-                xalPureIntExprP(nth(3, expr), vars) != nil)
+            return ((xalPureIntCondP(nth(1, expr), vars)) != nil &&
+                (xalPureIntExprP(nth(2, expr), vars)) != nil &&
+                (xalPureIntExprP(nth(3, expr), vars)) != nil)
         } else if ((hd == "let" || hd == "par-let") && len == 3 && xalProperListP(cadr(expr)) != nil) {
-            return (xalLetBindsNoDupP(cadr(expr), [:]) != nil &&
+            return ((xalLetBindsNoDupP(cadr(expr), [:])) != nil &&
                 ({
                     let rb = xalPureIntBindsP(cadr(expr), vars, nil)
-                    return (rb.0 != nil && xalPureIntExprP(nth(2, expr), xalBindNames(cadr(expr), vars)) != nil)
+                    return (rb.0 != nil && (xalPureIntExprP(nth(2, expr), xalBindNames(cadr(expr), vars))) != nil)
                 }()) != nil)
         } else if (hd == "let*" && len == 3 && xalProperListP(cadr(expr)) != nil) {
             let rb = xalPureIntBindsP(cadr(expr), vars, true)
-            return (rb.0 != nil && xalPureIntExprP(nth(2, expr), rb.1) != nil)
+            return (rb.0 != nil && (xalPureIntExprP(nth(2, expr), rb.1)) != nil)
         } else {
             return nil
         }
@@ -1791,7 +1791,7 @@ func xalPureIntExprP(_ expr: Any?, _ vars: Any?) -> Any? {
 func xalDefunPureIntP(_ d: Any?) -> Any? {
     let params = d[1]
     let body = d[2]
-    return (xalProperListLen(body) == 1 && xalPureIntExprP(body.0, params) != nil)
+    return (xalProperListLen(body) == 1 && (xalPureIntExprP(body.0, params)) != nil)
 }
 
 /// Identifies Lean 4 reserved words, tactics, and kernel axioms that must be suffixed when sanitizing names.
@@ -1917,9 +1917,9 @@ func xalLeanIdent(_ sym: Any?) -> Any? {
     let san2 = ((c0 >= 48 && c0 <= 57) ? "v_" + san1 : san1)
     let san3 = ({
         if san2[0] == 95 {
-            if (xalStrStartsWithP(san2, "__xal_") != nil ||
-                xalStrStartsWithP(san2, "_xa_result") != nil ||
-                xalStrStartsWithP(san2, "_h_req") != nil ||
+            if ((xalStrStartsWithP(san2, "__xal_")) != nil ||
+                (xalStrStartsWithP(san2, "_xa_result")) != nil ||
+                (xalStrStartsWithP(san2, "_h_req")) != nil ||
                 san2 == "_h" ||
                 san2 == "_") {
                 return "u" + san2
@@ -3518,7 +3518,7 @@ func xalEmitOr(_ args: Any?, _ nf: Any?, _ intVars: Any?, _ tenv: Any?, _ bvars:
 
 /// Recognizes an unshadowed `t` cond clause as an unconditional fallback branch.
 func xalEmitCondDefaultP(_ test: Any?, _ intVars: Any?, _ tenv: Any?, _ bvars: Any?) -> Any? {
-    return (test == true && !(member(test, bvars) != nil) && !(member(test, intVars) != nil))
+    return (test == true && !((member(test, bvars)) != nil) && !((member(test, intVars)) != nil))
 }
 
 /// Translates `cond` clauses into nested Lean `if aTruth ... then ... else ...` expressions.

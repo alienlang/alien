@@ -15,16 +15,16 @@ fun xatPhase0T7Selfcheck(): Any? {
         okErr != null -> {
             return okErr
         }
-        xatMissingAny(btr, listOf("xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2")) != null -> {
+        (xatMissingAny(btr, listOf("xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"))) != null -> {
             return "t7 missed non-tail self-rec in typed lambda or bind"
         }
-        xatMissingAny(
+        (xatMissingAny(
             bst,
             listOf("xa-t7-ub-lam:unbound:z", "xa-t7-ub-bind:unbound:w", "xa-t7-bad-cl:unbound:missing-v")
-        ) != null -> {
+        )) != null -> {
             return "t7 missed unbound var in typed lambda, bind, or malformed cap list"
         }
-        xatMissingAny(
+        (xatMissingAny(
             bst,
             listOf(
                 "xa-t7-bad-lu:bad_lambda",
@@ -37,13 +37,13 @@ fun xatPhase0T7Selfcheck(): Any? {
                 "xa-t7-bad-bus:bad_mv_let",
                 "xa-t7-bad-bd:bad_mv_let"
             )
-        ) != null -> {
+        )) != null -> {
             return "t7 missed invalid typed lambda or bind form"
         }
         ((member("def:bad_hdr", bcap)) == null ||
             (member("def:bad_hdr", buniq)) == null ||
             (member("def:bad_hdr", bemp)) == null ||
-            xatMissingAny(bst, listOf("type:bad_decl", "struct:bad_hdr", "data:bad_hdr")) != null) -> {
+            (xatMissingAny(bst, listOf("type:bad_decl", "struct:bad_hdr", "data:bad_hdr"))) != null) -> {
             return "t7 missed invalid effect/type parameter header"
         }
         else -> {
@@ -306,7 +306,7 @@ fun xatPhase0RegressLintLoop(rdir: Any?, files: Any?): Any? {
             mres.second == null -> {
                 return f + ": no modes would execute"
             }
-            !(xatStatExists(xatPathJoin(rdir, name + ".expected")) != null) -> {
+            !((xatStatExists(xatPathJoin(rdir, name + ".expected"))) != null) -> {
                 return f + ": missing " + name + ".expected"
             }
             else -> {
@@ -319,7 +319,7 @@ fun xatPhase0RegressLintLoop(rdir: Any?, files: Any?): Any? {
 // Map the Phase 0 `--dir` source directory to its checkout root (`.` for a bare relative `src`).
 fun xatSlRoot(dir: Any?): Any? {
     val d = sub(dir, 0L, xatStripTrailingSlash(dir, dir.size))
-    if (xatContains(d, "/") != null) {
+    if ((xatContains(d, "/")) != null) {
         return xatDirname(d)
     } else {
         return "."
@@ -395,7 +395,7 @@ private fun xatSlDelimEnd(s: Any?, i: Any?, lo: Any?, term: Any?): Any? {
 private fun xatSlBarStartP(s: Any?, m: Any?, le: Any?): Any? {
     return (m == 0L ||
         m == le ||
-        xatSlDelimP(s[(m - 1L).toInt()]) != null ||
+        (xatSlDelimP(s[(m - 1L).toInt()])) != null ||
         (m >= 2L && s[(m - 1L).toInt()] == 64L && s[(m - 2L).toInt()] == 44L))
 }
 
@@ -441,7 +441,7 @@ private fun xatSlSkipRare(s: Any?, m: Any?, n: Any?, depth: Any?, po: Any?, pc: 
                     nl + 1L
                 }
             }
-            (c == 124L && !(xatSlBarStartP(s, m, le) != null)) -> {
+            (c == 124L && !((xatSlBarStartP(s, m, le)) != null)) -> {
                 m1
             }
             else -> {
@@ -582,7 +582,7 @@ private fun xatSlImplHdr(s: Any?, i: Any?, n: Any?): Any? {
     } else {
         val xe = xatSlSkipDatum(s, j, n)
         val k = if (xe < 0L) n else xatSlWs(s, xe, n)
-        if (xatSlPimplYP(s, k, n) != null) {
+        if ((xatSlPimplYP(s, k, n)) != null) {
             return xatSlHdrList(s, k, n)
         } else {
             return xatSlHdrList(s, j, n)
@@ -778,7 +778,7 @@ fun xatSlLoc(s: Any?): Any? {
 // Scan one source text into `(values defs err)` with defs in source order, skipping a line-0 `#!` like the reader.
 fun xatSlScanDefs(s: Any?): Any? {
     val n = s.size
-    val e0 = if (n >= 2L && stringEqAt(s, 0L, "#!") != null) bytesFindByte(s, 0L, 10L) else 0L
+    val e0 = if (n >= 2L && (stringEqAt(s, 0L, "#!")) != null) bytesFindByte(s, 0L, 10L) else 0L
     val i0 = if (e0 < 0L) n else e0
     val (e, acc, err) = xatSlBody(s, i0, n, 0L, "top", "", null)
     return Pair(reverse(acc), if (err == null) null else err + " near line " + (xatSlCountNl(s, 0L, xatSlMin(e, n), 0L) + 1L).toString())
@@ -858,10 +858,10 @@ private fun xatSlDocWaiver(s: Any?, ls: Any?, found: Any?): Any? {
         val ps = xatSlLineStart(s, ls - 1L)
         val ln = xatTrim(sub(s, ps, ls - 1L))
         when {
-            !(xatStartswith(ln, ";;") != null) -> {
+            !((xatStartswith(ln, ";;")) != null) -> {
                 return found
             }
-            xatStartswith(ln, ";; lint:allow-long-fn") != null -> {
+            (xatStartswith(ln, ";; lint:allow-long-fn")) != null -> {
                 val rest = sub(ln, 21L, ln.size)
                 if (xatTrim(rest) == "" || !(xatIsWsCc(rest[0]) != null)) {
                     return "`;; lint:allow-long-fn` waiver needs a non-empty reason"
@@ -879,7 +879,7 @@ private fun xatSlDocWaiver(s: Any?, ls: Any?, found: Any?): Any? {
 // Waiver state of the definition starting at p: its `(` must lead its line so the adjacent docblock attaches.
 private fun xatSlWaiver(s: Any?, p: Any?): Any? {
     val ls = xatSlLineStart(s, p)
-    if (xatSlBlankP(s, ls, p) != null) {
+    if ((xatSlBlankP(s, ls, p)) != null) {
         return xatSlDocWaiver(s, ls, 0L)
     } else {
         return 0L
@@ -888,7 +888,7 @@ private fun xatSlWaiver(s: Any?, p: Any?): Any? {
 
 // File LOC cap for a repo-relative path: 2,000 under lib/, 3,000 under src/ and tools/.
 private fun xatSlFileCap(p: Any?): Any? {
-    if (xatStartswith(p, "lib/") != null) {
+    if ((xatStartswith(p, "lib/")) != null) {
         return 2000L
     } else {
         return 3000L
@@ -899,13 +899,13 @@ private fun xatSlFileCap(p: Any?): Any? {
 private fun xatSlCanonPathP(p: Any?): Any? {
     return (stringp(p) &&
         p.size > 4L &&
-        xatEndswith(p, ".aln") != null &&
-        (xatStartswith(p, "src/") != null ||
-            xatStartswith(p, "tools/") != null ||
-            xatStartswith(p, "lib/") != null) &&
-        !(xatContains(p, "//") != null) &&
-        !(xatContains(p, "/./") != null) &&
-        !(xatContains(p, "..") != null))
+        (xatEndswith(p, ".aln")) != null &&
+        ((xatStartswith(p, "src/")) != null ||
+            (xatStartswith(p, "tools/")) != null ||
+            (xatStartswith(p, "lib/")) != null) &&
+        !((xatContains(p, "//")) != null) &&
+        !((xatContains(p, "/./")) != null) &&
+        !((xatContains(p, "..")) != null))
 }
 
 // Report whether every element of a proper list is a string.
@@ -970,7 +970,7 @@ private fun xatSlParseFiles(es: Any?, fmap: Any?, order: Any?): Any? {
         val ok = (pairp(e) &&
             xatListLen(e) == 2L &&
             xatSlCanonPathP(e.first) != null &&
-            xatSlLimitP(nth(1L, e), 0L) != null)
+            (xatSlLimitP(nth(1L, e), 0L)) != null)
         when {
             !(ok != null) -> {
                 return Triple("bad (files ...) entry " + txt + " (want (\"<canonical path>\" <positive ceiling>))", fmap, order)
@@ -1003,7 +1003,7 @@ private fun xatSlParseFuncs(es: Any?, fnmap: Any?, order: Any?): Any? {
             stringp(nth(2L, e)) &&
             (nth(2L, e)).size > 0L &&
             nth(2L, e) == stringDowncase(nth(2L, e)) &&
-            xatSlLimitP(nth(3L, e), 0L) != null)
+            (xatSlLimitP(nth(3L, e), 0L)) != null)
         val key = if (ok != null) xatSlKey(e.first, xatSlScopeText(nth(1L, e)), nth(2L, e)) else ""
         when {
             !(ok != null) -> {
@@ -1041,12 +1041,12 @@ fun xatSlParseRatchet(txt: Any?): Any? {
     } else {
         val forms = r[1]
         val f = if (pairp(forms) && forms.second == null) forms.first else null
-        val ok = (xatSlHeadP(f, "size-ratchet") != null &&
+        val ok = ((xatSlHeadP(f, "size-ratchet")) != null &&
             xatListLen(f) == 5L &&
-            xatSlHeadP(nth(1L, f), "caps") != null &&
-            xatSlHeadP(nth(2L, f), "max-waivers") != null &&
-            xatSlHeadP(nth(3L, f), "files") != null &&
-            xatSlHeadP(nth(4L, f), "funcs") != null)
+            (xatSlHeadP(nth(1L, f), "caps")) != null &&
+            (xatSlHeadP(nth(2L, f), "max-waivers")) != null &&
+            (xatSlHeadP(nth(3L, f), "files")) != null &&
+            (xatSlHeadP(nth(4L, f), "funcs")) != null)
         val mw = if (ok != null) nth(2L, f) else null
         when {
             !(ok != null) -> {
@@ -1055,7 +1055,7 @@ fun xatSlParseRatchet(txt: Any?): Any? {
             !(formatSexp(nth(1L, f)) == "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))") -> {
                 return "tools/size_ratchet.sexp: (caps ...) must stay exactly (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"
             }
-            !(xatListLen(mw) == 2L && xatSlLimitP(nth(1L, mw), -1L) != null) -> {
+            !(xatListLen(mw) == 2L && (xatSlLimitP(nth(1L, mw), -1L)) != null) -> {
                 return "tools/size_ratchet.sexp: want (max-waivers <non-negative integer>)"
             }
             else -> {
@@ -1451,7 +1451,7 @@ private fun xatSlTake(xs: Any?, k: Any?, acc: Any?): Any? {
 
 // Report whether a path names a generated compiler source exempt from the size policy.
 private fun xatSlGeneratedP(p: Any?): Any? {
-    return (p == "src/xa_compiler_all.aln" || xatStartswith(p, "src/xa_air_rt_x64_tmpl_") != null)
+    return (p == "src/xa_compiler_all.aln" || (xatStartswith(p, "src/xa_air_rt_x64_tmpl_")) != null)
 }
 
 // Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
@@ -1461,21 +1461,21 @@ private fun xatSlLs(dir: Any?, prefix: Any?, ents: Any?, files: Any?, dirs: Any?
         return Pair(files, dirs)
     } else {
         val e = ents.first
-        val st = if (xatStartswith(e, ".") != null) null else sysStat(xatPathJoin(dir, e))
+        val st = if ((xatStartswith(e, ".")) != null) null else sysStat(xatPathJoin(dir, e))
         when {
             st == null -> {
                 return xatSlLs(dir, prefix, ents.second, files, dirs)
             }
-            nth(3L, st) != null -> {
+            (nth(3L, st)) != null -> {
                 return xatSlLs(
                     dir,
                     prefix,
                     ents.second,
                     files,
-                    if (nth(3L, sysLstat(xatPathJoin(dir, e))) != null) Pair(e, dirs) else dirs
+                    if ((nth(3L, sysLstat(xatPathJoin(dir, e)))) != null) Pair(e, dirs) else dirs
                 )
             }
-            (xatEndswith(e, ".aln") != null && !(xatSlGeneratedP(prefix + e) != null)) -> {
+            ((xatEndswith(e, ".aln")) != null && !((xatSlGeneratedP(prefix + e)) != null)) -> {
                 return xatSlLs(dir, prefix, ents.second, Pair(prefix + e, files), dirs)
             }
             else -> {
@@ -1551,7 +1551,7 @@ private fun xatSlReadAll(root: Any?, rels: Any?, acc: Any?): Any? {
 fun xatPhase0SizeLint(root: Any?): Any? {
     val rp = xatPathJoin(root, "tools/size_ratchet.sexp")
     if (!(xatStatExists(rp) != null)) {
-        if (xatStatExists(xatPathJoin(root, "Makefile")) != null) {
+        if ((xatStatExists(xatPathJoin(root, "Makefile"))) != null) {
             return rp + " is missing from a checkout (fail closed)"
         } else {
             return null
@@ -1568,8 +1568,8 @@ fun xatPhase0SizeLint(root: Any?): Any? {
 
 // Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
 private fun xatMsStem(p: Any?): Any? {
-    val a = if (xatStartswith(p, "src/") != null) sub(p, 4L, p.size) else p
-    if (xatEndswith(a, ".aln") != null) {
+    val a = if ((xatStartswith(p, "src/")) != null) sub(p, 4L, p.size) else p
+    if ((xatEndswith(a, ".aln")) != null) {
         return sub(a, 0L, a.size - 4L)
     } else {
         return a
@@ -1763,13 +1763,13 @@ private fun xatR2Kind64CheckFile(root: Any?, rel: Any?, chkTc: Any?): Any? {
         txt.length == 0L -> {
             return null
         }
-        xatContains(txt, "38305832") != null -> {
+        (xatContains(txt, "38305832")) != null -> {
             return rel + ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)"
         }
-        xatContains(txt, "577282104") != null -> {
+        (xatContains(txt, "577282104")) != null -> {
             return rel + ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)"
         }
-        xatContains(txt, "577282106") != null -> {
+        (xatContains(txt, "577282106")) != null -> {
             return rel + ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)"
         }
         chkTc != null -> {
@@ -1801,7 +1801,7 @@ private fun xatR2CheckRoutines(root: Any?, specs: Any?): Any? {
                 body.size == 0L -> {
                     return rel + ": missing expected R2 scanner routine " + rname
                 }
-                !(xatContains(body, tok) != null) -> {
+                !((xatContains(body, tok)) != null) -> {
                     return rel + ": routine " + rname + " missing kind-64 marker " + tok
                 }
                 else -> {
@@ -1836,14 +1836,14 @@ private fun xatR2TcOverlapCheck(root: Any?): Any? {
         airS.length == 0L -> {
             return null
         }
-        !(xatContains(airS, "\"ext-bytes-owner-id\"") != null &&
-            xatContains(airS, "(73728 nil)") != null &&
-            xatContains(airS, "\"ext-bytes-tab-ptr\"") != null &&
-            xatContains(airS, "(73736 nil)") != null &&
-            xatContains(airS, "\"ext-bytes-tab-cap\"") != null &&
-            xatContains(airS, "(73744 nil)") != null &&
-            xatContains(airS, "\"ext-bytes-live-cnt\"") != null &&
-            xatContains(airS, "(73752 nil)") != null) -> {
+        !((xatContains(airS, "\"ext-bytes-owner-id\"")) != null &&
+            (xatContains(airS, "(73728 nil)")) != null &&
+            (xatContains(airS, "\"ext-bytes-tab-ptr\"")) != null &&
+            (xatContains(airS, "(73736 nil)")) != null &&
+            (xatContains(airS, "\"ext-bytes-tab-cap\"")) != null &&
+            (xatContains(airS, "(73744 nil)")) != null &&
+            (xatContains(airS, "\"ext-bytes-live-cnt\"")) != null &&
+            (xatContains(airS, "(73752 nil)")) != null) -> {
             return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
         }
         else -> {
@@ -1935,7 +1935,7 @@ fun xatPhase0ModlistSync(root: Any?): Any? {
 // forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
 // !caps: !fs-ro
 fun xatPhase0T18Selfcheck(root: Any?): Any? {
-    if (!(xatStatExists(xatPathJoin(root, "Makefile")) != null)) {
+    if (!((xatStatExists(xatPathJoin(root, "Makefile"))) != null)) {
         return null
     } else {
         return xatT18ModsLoop(root, xatCompilerModules())
@@ -2100,7 +2100,7 @@ private fun xatSlAnyHas(xs: Any?, needle: Any?): Any? {
         xs == null -> {
             return null
         }
-        xatContains(xs.first, needle) != null -> {
+        (xatContains(xs.first, needle)) != null -> {
             return true
         }
         else -> {
@@ -2120,7 +2120,7 @@ private fun xatSlExpect(label: Any?, rtxt: Any?, srcs: Any?, needle: Any?): Any?
                 return label + ": unexpected violation: " + errs.first
             }
         }
-        xatSlAnyHas(errs, needle) != null -> {
+        (xatSlAnyHas(errs, needle)) != null -> {
             return null
         }
         else -> {
@@ -2610,7 +2610,7 @@ private fun xatIrvpMissingFile(root: Any?, rels: Any?): Any? {
         rels == null -> {
             return null
         }
-        !(xatStatExists(xatPathJoin(root, rels.first)) != null) -> {
+        !((xatStatExists(xatPathJoin(root, rels.first))) != null) -> {
             return rels.first
         }
         else -> {
@@ -2722,7 +2722,7 @@ private fun xatIrvpSelfcheck(): Any? {
 // x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing verifier files or empty defs.
 // !caps: !fs-ro
 fun xatPhase0IrvParity(root: Any?): Any? {
-    if (!(xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln")) != null)) {
+    if (!((xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln"))) != null)) {
         return null
     } else {
         val missF = xatIrvpMissingFile(
@@ -2881,7 +2881,7 @@ fun xatPhase0InitPrefixHostP(sm: Any?): Any? {
 // !caps: (!fs-ro !exec)
 fun xatPhase0InitPrefix(comp: Any?): Any? {
     if (!(xatStatExists(comp) != null) ||
-        !(xatPhase0InitPrefixHostP(cadr(sysExec(listOf("uname", "-sm"), ""))) != null)) {
+        !((xatPhase0InitPrefixHostP(cadr(sysExec(listOf("uname", "-sm"), "")))) != null)) {
         return -1L
     } else {
         val res = sysExec(listOf(comp, "--gc-stats", "--call", "xa-qs-min-cells"), "")
@@ -2986,7 +2986,7 @@ fun xatRunPhase0(cfg: Any?): Any? {
                         return "Phase 0 namespace violation: " + badNs.first
                     }
                     else -> {
-                        val toolsDir = if (xatContains(dir, "/") != null) xatPathJoin(parentDir, "tools") else "tools"
+                        val toolsDir = if ((xatContains(dir, "/")) != null) xatPathJoin(parentDir, "tools") else "tools"
                         val entries = sysReaddir(toolsDir)
                         val (sibMap0, fcnt0) = xatScanSiblingsLoop(toolsDir, entries, emptyMap(), 0L)
                         val (sibMap, fcnt) = xatScanToolSubdirsLoop(toolsDir, entries, sibMap0, fcnt0)
@@ -3220,7 +3220,7 @@ fun xatRunPhase0(cfg: Any?): Any? {
                                 return "Phase 0 tools scan found only " + fcnt.toString() + " tools/*.aln files (expected >= 8) in " + toolsDir
                             }
                             else -> {
-                                println("  [PASS] Phase 0 (" + ms.toString() + " ms): " + ndefs.toString() + " defuns (" + assembled.size.toString() + " B), " + xatListLen(xatCompilerModules()).toString() + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + sibMap.size.toString() + " tool defuns (" + fcnt.toString() + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (if (ip < 0L) "init prefix skipped (unsupported host), " else "init prefix " + ip.toString() + " B <= " + xatPhase0InitPrefixBudget().toString() + " B, ") + (if (xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp")) != null) "module lists in sync + size ratchet OK (" else "module lists + size ratchet skipped (scratch --dir without a Makefile) (") + slMs.toString() + " ms)")
+                                println("  [PASS] Phase 0 (" + ms.toString() + " ms): " + ndefs.toString() + " defuns (" + assembled.size.toString() + " B), " + xatListLen(xatCompilerModules()).toString() + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + sibMap.size.toString() + " tool defuns (" + fcnt.toString() + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (if (ip < 0L) "init prefix skipped (unsupported host), " else "init prefix " + ip.toString() + " B <= " + xatPhase0InitPrefixBudget().toString() + " B, ") + (if ((xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp"))) != null) "module lists in sync + size ratchet OK (" else "module lists + size ratchet skipped (scratch --dir without a Makefile) (") + slMs.toString() + " ms)")
                                 return null
                             }
                         }
@@ -3438,7 +3438,7 @@ fun xatPhase0T18cGuardSelfcheck(): Any? {
         (xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-f ((v (&vec i64))) 0)"))) == null -> {
             return "auditor self-check: a (&vec i64) parameter was not caught"
         }
-        xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")) != null -> {
+        (xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))) != null -> {
             return "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
         }
         else -> {

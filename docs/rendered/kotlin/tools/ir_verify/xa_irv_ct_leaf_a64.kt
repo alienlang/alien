@@ -605,8 +605,8 @@ fun xclA64Simd(w: Long): Any? {
             return xclA4(
                 listOf(rd),
                 run {
-                    if (member(o, listOf(5L, 8L, 9L, 10L, 11L)) != null ||
-                        (member(o, listOf(4L, 6L)) != null && xclAb(w, 30L, 1L) == 1L)) {
+                    if ((member(o, listOf(5L, 8L, 9L, 10L, 11L))) != null ||
+                        ((member(o, listOf(4L, 6L))) != null && xclAb(w, 30L, 1L) == 1L)) {
                         listOf(rd, rn, rm)
                     } else {
                         listOf(rn, rm)
@@ -625,7 +625,7 @@ fun xclA64Simd(w: Long): Any? {
             val o = xclAb(w, 12L, 5L)
             return xclA4(
                 listOf(rd),
-                if (o == 3L || o == 6L || (member(o, listOf(18L, 20L, 22L)) != null && xclAb(w, 30L, 1L) == 1L)) listOf(rd, rn) else listOf(rn),
+                if (o == 3L || o == 6L || ((member(o, listOf(18L, 20L, 22L))) != null && xclAb(w, 30L, 1L) == 1L)) listOf(rd, rn) else listOf(rn),
                 "simd 2-misc"
             )
         }
@@ -664,7 +664,7 @@ fun xclA64Simd(w: Long): Any? {
             return xclA4(
                 listOf(rd),
                 run {
-                    if (member(o, listOf(2L, 6L, 8L)) != null ||
+                    if ((member(o, listOf(2L, 6L, 8L))) != null ||
                         (o == 10L && u == 1L) ||
                         (o >= 16L && o <= 19L && q == 1L)) {
                         listOf(rd, rn)
@@ -1109,7 +1109,7 @@ fun xclSelftestLoop(cases: Any?, n: Long): Any? {
         val code = xclUnhex(nth(1L, c), 0L, null)
         val pol = if (xavListLen(c) > 4L) xclPolicy(nth(0L, c), nth(4L, c)) else listOf(2L, 0L)
         val r = xclAudit(code, 0L, code.size, 4194304L, nth(0L, c), "unit", pol)
-        val ok = if (nth(2L, c) != null) r[0] else (!(r[0] != null) && xclErrsHas(r[1], nth(3L, c)))
+        val ok = if ((nth(2L, c)) != null) r[0] else (!(r[0] != null) && xclErrsHas(r[1], nth(3L, c)))
         if (ok != null) {
             return xclSelftestLoop(cases.second, n + 1L)
         } else {

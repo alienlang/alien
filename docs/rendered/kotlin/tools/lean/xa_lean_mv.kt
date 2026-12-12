@@ -13,7 +13,7 @@ private fun xalMvNm(x: Any?): String {
 // True when a symbol spells the reserved boxing prefix in any letter case.
 private fun xalMvReservedP(x: Any?): Boolean {
     val s = xalMvNm(x)
-    return (xalStrStartsWithP(s, "xal-mv") != null || xalStrStartsWithP(s, "xalmv") != null)
+    return ((xalStrStartsWithP(s, "xal-mv")) != null || (xalStrStartsWithP(s, "xalmv")) != null)
 }
 
 // Worklist scan of every atom (quoted data included) for a reserved boxing name.
@@ -172,13 +172,13 @@ private fun xalMvTailOk(e: Any?, s: Any?, tys: Any?): Any? {
             h == "values" -> {
                 return xalProperListLen(e.second) == xalProperListLen(tys)
             }
-            xalMvMem(s, e.first) != null -> {
+            (xalMvMem(s, e.first)) != null -> {
                 return s[xalMvNm(e.first)] == tys
             }
             h == "if" -> {
                 return (xalProperListLen(e) == 4L &&
-                    xalMvTailOk(nth(2L, e), s, tys) != null &&
-                    xalMvTailOk(nth(3L, e), s, tys) != null)
+                    (xalMvTailOk(nth(2L, e), s, tys)) != null &&
+                    (xalMvTailOk(nth(3L, e), s, tys)) != null)
             }
             h == "cond" -> {
                 return xalMvCondOk(e.second, s, tys)
@@ -201,7 +201,7 @@ private fun xalMvTailOk(e: Any?, s: Any?, tys: Any?): Any? {
 
 // The last form of a non-empty body is tail-ok.
 private fun xalMvLastOk(body: Any?, s: Any?, tys: Any?): Any? {
-    return (pairp(body) && xalMvTailOk(xalMvLast(body), s, tys) != null)
+    return (pairp(body) && (xalMvTailOk(xalMvLast(body), s, tys)) != null)
 }
 
 // Every cond clause has a body whose last form is tail-ok and the final clause is an `else` / `t` default.
@@ -213,7 +213,7 @@ private fun xalMvCondOk(cls: Any?, s: Any?, tys: Any?): Any? {
         !(pairp(cls.first) && xalProperListP(cls.first) != null && pairp(cls.first.second)) -> {
             return null
         }
-        !(xalMvLastOk(cls.first.second, s, tys) != null) -> {
+        !((xalMvLastOk(cls.first.second, s, tys)) != null) -> {
             return null
         }
         cls.second == null -> {
@@ -287,14 +287,14 @@ private fun xalMvWalkCond(cls: Any?, s: Any?, own: Any?, tail: Any?, acc: Any?):
 // Only typed scalar binders are within the fixnum boxing bridge.
 private fun xalMvI64BindersP(bs: Any?): Boolean {
     return (bs == null ||
-        run {
+        (run {
             val b = bs.first
             (pairp(b) &&
                 symbolp(b.first) &&
                 b.first != null &&
                 b.second == listOf("i64") &&
                 xalMvI64BindersP(bs.second))
-        } != null)
+        }) != null)
 }
 
 // A direct bind with an i64 binder for each boxed result, preserving its original annotation.
@@ -302,11 +302,11 @@ private fun xalMvBoxedBindP(e: Any?, s: Any?): Any? {
     return (xalProperListP(e) != null &&
         xalProperListLen(e) >= 4L &&
         (e.first == "bind" || e.first == "mv-let") &&
-        xalProperListP(nth(1L, e)) != null &&
+        (xalProperListP(nth(1L, e))) != null &&
         xalMvI64BindersP(nth(1L, e)) &&
         pairp(nth(2L, e)) &&
-        xalProperListP(nth(2L, e)) != null &&
-        xalMvMem(s, (nth(2L, e)).first) != null &&
+        (xalProperListP(nth(2L, e))) != null &&
+        (xalMvMem(s, (nth(2L, e)).first)) != null &&
         xalProperListLen(nth(1L, e)) == xalProperListLen(s[xalMvNm((nth(2L, e)).first)]))
 }
 
@@ -323,7 +323,7 @@ private fun xalMvWalk(e: Any?, s: Any?, own: Any?, tail: Any?, acc: Any?): Any? 
             !(xalProperListP(e) != null) -> {
                 return xalMvWalkAll(listOf(e.first, e.second), s, own, acc)
             }
-            xalMvBoxedBindP(e, s) != null -> {
+            (xalMvBoxedBindP(e, s)) != null -> {
                 return xalMvWalkBody(
                     xalMvDrop(3L, e),
                     s,
@@ -353,7 +353,7 @@ private fun xalMvWalk(e: Any?, s: Any?, own: Any?, tail: Any?, acc: Any?): Any? 
             h == "progn" -> {
                 return xalMvWalkBody(e.second, s, own, tail, acc)
             }
-            (tail != null && own != null && xalMvMem(s, h) != null && s[xalMvNm(h)] == own) -> {
+            (tail != null && own != null && (xalMvMem(s, h)) != null && s[xalMvNm(h)] == own) -> {
                 return xalMvWalkAll(e.second, s, own, xalMvHit(acc, h))
             }
             symbolp(h) -> {
@@ -373,7 +373,7 @@ private fun xalMvWalkForms(forms: Any?, s: Any?, acc: Any?): Any? {
     } else {
         val f = forms.first
         val c = xalMvCandidate(f)
-        val own = if (c != null && xalMvMem(s, c.first) != null) c.second else null
+        val own = if (c != null && (xalMvMem(s, c.first)) != null) c.second else null
         val acc2 = if (pairp(f) && xalProperListP(f) != null && xalRootsDefName(f) != null) if (own == null) xalMvWalkAll(cddr(f), s, null, acc) else xalMvWalk(nth(5L, f), s, own, true, acc) else xalMvWalkAll(listOf(f), s, null, acc)
         return xalMvWalkForms(forms.second, s, acc2)
     }
@@ -388,7 +388,7 @@ private fun xalMvKeep(forms: Any?, s: Any?, counts: Any?, hits: Any?, acc: Any?)
         val k = if (c == null) "" else xalMvNm(c.first)
         val ok = (c != null &&
             s.containsKey(k) &&
-            xalMvTailOk(nth(5L, forms.first), s, c.second) != null &&
+            (xalMvTailOk(nth(5L, forms.first), s, c.second)) != null &&
             counts.getOrDefault(k, 0L) == (1L + hits.getOrDefault(k, 0L)))
         return xalMvKeep(forms.second, s, counts, hits, if (ok != null) (acc + (k to c.second)) else acc)
     }
@@ -410,7 +410,7 @@ private fun xalMvStructs(forms: Any?, s: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val c = xalMvCandidate(forms.first)
-        val tys = if (c != null && xalMvMem(s, c.first) != null) c.second else null
+        val tys = if (c != null && (xalMvMem(s, c.first)) != null) c.second else null
         return xalMvStructs(
             forms.second,
             s,
@@ -552,7 +552,7 @@ private fun xalMvRw(e: Any?, ctx: Any?, tail: Any?, d: Any?): Any? {
             h == "quote" -> {
                 return e
             }
-            xalMvBoxedBindP(e, ctx[0]) != null -> {
+            (xalMvBoxedBindP(e, ctx[0])) != null -> {
                 return xalMvRwBind(e, ctx, tail, d)
             }
             ((h == "bind" || h == "mv-let") && xalProperListLen(e) >= 4L) -> {
@@ -591,7 +591,7 @@ private fun xalMvRw(e: Any?, ctx: Any?, tail: Any?, d: Any?): Any? {
 // Rewrites one top-level form: boxed definitions get the struct return type and boxed tails.
 private fun xalMvRwForm(f: Any?, s: Any?, tab: Any?): Any? {
     val c = xalMvCandidate(f)
-    val k = if (c != null && xalMvMem(s, c.first) != null) xalMvAssoc(c.second, tab) else null
+    val k = if (c != null && (xalMvMem(s, c.first)) != null) xalMvAssoc(c.second, tab) else null
     when {
         k != null -> {
             return listOf(
@@ -674,7 +674,7 @@ fun xalStMvBoxing(): Boolean {
     val (yes, code, _n, _lines) = xalTranslateProgramRoots(ok, "BoxedLimbPair", null, null)
     val (bad, _msg, _n2, _lines2) = xalTranslateProgramRoots(scalar, "UnboxedLimbPair", null, null)
     val pass = (yes != null &&
-        xalStrContainsP(code, "structure Xalmv1 where") != null &&
+        (xalStrContainsP(code, "structure Xalmv1 where")) != null &&
         !(bad != null) &&
         xalMvBoxForms(shadow) == shadow)
     println((if (pass != null) "[PASS]" else "[FAIL]") + " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing")

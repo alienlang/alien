@@ -419,6 +419,16 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
     return AlVal{};
   } else { (void)m; (void)k; return AlVal{}; }
 }
+template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
+    return AlVal(d);
+  } else { (void)m; (void)k; return AlVal(d); }
+}
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -1235,8 +1245,10 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   const auto tmap = al_put(AlMap{}, "buf", al_list(int64_t{0}));
   const auto [hk1, may1] = xal_iface_header_key("(newtype UserId i64)\n", "0123456789abcdef");
   const auto [hk2, may2] = xal_iface_header_key("(newtype UserId f64)\n", "fedcba9876543210");
-  if (!(al_equal(xal_sig_scanner_ver(), "xsg8-scan-v9"))) {
-    return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9";
+  if (!(al_equal(xal_sig_scanner_ver(), "xsg8-scan-v10"))) {
+    return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10";
+  } else if (!(al_map_get_or(al_at_c<8>(xal_scan_sigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)")), "f-rec", int64_t{0}) == int64_t{1})) {
+    return "Self-test failed: xal-scan-sigs missed !record uniqueness bit";
   } else if (!(al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t21\")")) &&
     al_is_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t21\")")))) {
     return "Self-test failed: t21a feature marker validation or dup key";

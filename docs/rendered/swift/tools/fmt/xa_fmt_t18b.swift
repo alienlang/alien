@@ -9,7 +9,7 @@ private func xafT18bEffectTokenP(_ nd: [Any]) -> Bool {
         byte(name, 0) == 33 &&
         ({
             let base = sub(name, 1, Int64(name.count))
-            return (!(member(
+            return (!((member(
                     base,
                     [
                         "vec",
@@ -23,7 +23,7 @@ private func xafT18bEffectTokenP(_ nd: [Any]) -> Bool {
                         "u8-vec",
                         "unique"
                     ]
-                ) != nil) &&
+                )) != nil) &&
                 bytesFindByte(name, 0, 47) < 0)
         }()))
 }
@@ -33,7 +33,7 @@ private func xafT18bEffectArgP(_ nd: [Any]) -> Bool {
     return (xafT18bEffectTokenP(nd) ||
         (nd[0] == "list" &&
             pairp(nd[1]) &&
-            xafAllP(nd[1], { (it) in xafT18bEffectTokenP(xafItemNode(it)) }) != nil))
+            (xafAllP(nd[1], { (it) in xafT18bEffectTokenP(xafItemNode(it)) })) != nil))
 }
 
 /// Recognize the effect-parameter spelling, distinct from a concrete impl's !cap argument.
@@ -48,9 +48,9 @@ func xafT18bImplPrefixP(_ nd: [Any]) -> Bool {
         ({
             let (pre, whereIt, constraints) = xafT15SplitWhere(nd[1], nil)
             return (pairp(pre) &&
-                xafAllP(pre, xafImplConsElemP) != nil &&
+                (xafAllP(pre, xafImplConsElemP)) != nil &&
                 ((whereIt != nil && pairp(constraints)) ||
-                    xafAnyP(pre, { (it) in xafT18bEffectParamP(xafItemNode(it)) }) != nil))
+                    (xafAnyP(pre, { (it) in xafT18bEffectParamP(xafItemNode(it)) })) != nil))
         }()) != nil)
 }
 
@@ -103,7 +103,7 @@ private func xafT18bHeaderNode(_ src: String, _ nd: [Any], _ col: Int64) -> Any?
 /// Find a direct effect argument or one within a supertrait / :where application.
 private func xafT18bHeaderEffectP(_ nd: [Any]) -> Bool {
     return (xafT18bEffectArgP(nd) ||
-        (nd[0] == "list" && xafAnyP(nd[1], { (it) in xafT18bHeaderEffectP(xafItemNode(it)) }) != nil))
+        (nd[0] == "list" && (xafAnyP(nd[1], { (it) in xafT18bHeaderEffectP(xafItemNode(it)) })) != nil))
 }
 
 /// Flatten an effectful generic header only when width and trivia permit its normal inline layout.
@@ -130,7 +130,7 @@ func xafT18bEmitTraitHdrItem(_ src: String, _ it: [Any], _ col: Int64) -> String
 func xafT18bTraitHdrChangeP(_ hdr: [[Any]], _ bound: Any?) -> Bool {
     let src = bound["__xaf_src__", default: ""]
     return (Int64(src.count) > 0 &&
-        xafAnyP(
+        (xafAnyP(
             hdr,
             { (it) in
                 let nd = xafItemNode(it)
@@ -139,7 +139,7 @@ func xafT18bTraitHdrChangeP(_ hdr: [[Any]], _ bound: Any?) -> Bool {
                 let flat = ((start >= 0 && xafT18bHeaderEffectP(nd)) ? xafT18bHeaderItem(src, it, xafNodeCol(nd)) : nil)
                 return (flat != nil && !(flat == sub(src, start, stop)))
             }
-        ) != nil)
+        )) != nil)
 }
 
 /// Rebuild only the receiver expression of a pack, leaving the effect-bearing trait spec as type syntax.

@@ -63,12 +63,12 @@ private func xanT21cMergeTerms(_ `as`: Any?, _ bs: Any?, _ acc: Any?) -> Any? {
         let vb = b.0
         if va == vb {
             let c = a.1 + b.1
-            if !(xanT21cInBoundP(c, xanT21cMaxWork()) != nil) {
+            if !((xanT21cInBoundP(c, xanT21cMaxWork())) != nil) {
                 return (nil, "budget")
             } else {
                 return xanT21cMergeTerms(`as`.1, bs.1, (c == 0 ? acc : ((va, c), acc)))
             }
-        } else if xanT21cSymLtP(va, vb) != nil {
+        } else if (xanT21cSymLtP(va, vb)) != nil {
             return xanT21cMergeTerms(`as`.1, bs, (a, acc))
         } else {
             return xanT21cMergeTerms(`as`, bs.1, (b, acc))
@@ -84,7 +84,7 @@ private func xanT21cScaleTerms(_ ts: Any?, _ k: Any?, _ acc: Any?) -> Any? {
         return (true, nil)
     } else {
         let c = ts.0.1 * k
-        if !(xanT21cInBoundP(c, xanT21cMaxWork()) != nil) {
+        if !((xanT21cInBoundP(c, xanT21cMaxWork())) != nil) {
             return (nil, "budget")
         } else {
             return xanT21cScaleTerms(ts.1, k, ((ts.0.0, c), acc))
@@ -98,7 +98,7 @@ private func xanT21cNegTerms(_ ts: Any?, _ acc: Any?) -> Any? {
         return (true, reverse(acc))
     } else {
         let c = 0 - ts.0.1
-        if !(xanT21cInBoundP(c, xanT21cMaxWork()) != nil) {
+        if !((xanT21cInBoundP(c, xanT21cMaxWork())) != nil) {
             return (nil, "budget")
         } else {
             return xanT21cNegTerms(ts.1, ((ts.0.0, c), acc))
@@ -109,7 +109,7 @@ private func xanT21cNegTerms(_ ts: Any?, _ acc: Any?) -> Any? {
 /// Add two canonical linear forms (c0 . terms), enforcing the intermediate work and variable caps.
 private func xanT21cLinAdd(_ l1: Any?, _ l2: Any?) -> Any? {
     let c0 = l1.0 + l2.0
-    if !(xanT21cInBoundP(c0, xanT21cMaxWork()) != nil) {
+    if !((xanT21cInBoundP(c0, xanT21cMaxWork())) != nil) {
         return (nil, "budget")
     } else {
         return xanLetOk(
@@ -122,7 +122,7 @@ private func xanT21cLinAdd(_ l1: Any?, _ l2: Any?) -> Any? {
 /// Subtract canonical linear form l2 from l1 within intermediate work and variable caps.
 private func xanT21cLinSub(_ l1: Any?, _ l2: Any?) -> Any? {
     let c0 = 0 - l2.0
-    if !(xanT21cInBoundP(c0, xanT21cMaxWork()) != nil) {
+    if !((xanT21cInBoundP(c0, xanT21cMaxWork())) != nil) {
         return (nil, "budget")
     } else {
         return xanLetOk((nts(xanT21cNegTerms(l2.1, nil)))(), xanT21cLinAdd(l1, (c0, nts)))
@@ -132,7 +132,7 @@ private func xanT21cLinSub(_ l1: Any?, _ l2: Any?) -> Any? {
 /// Scale a canonical linear form by non-negative integer k within intermediate work bounds.
 private func xanT21cLinScale(_ l: Any?, _ k: Any?) -> Any? {
     let c0 = l.0 * k
-    if !(xanT21cInBoundP(c0, xanT21cMaxWork()) != nil) {
+    if !((xanT21cInBoundP(c0, xanT21cMaxWork())) != nil) {
         return (nil, "budget")
     } else {
         return xanLetOk((ts(xanT21cScaleTerms(l.1, k, nil)))(), (true, (c0, ts)))
@@ -143,7 +143,7 @@ private func xanT21cLinScale(_ l: Any?, _ k: Any?) -> Any? {
 private func xanT21cCanonBoundsOkP(_ ts: Any?) -> Any? {
     if ts == nil {
         return true
-    } else if !(xanT21cInBoundP(ts.0.1, xanT21cMaxLit()) != nil) {
+    } else if !((xanT21cInBoundP(ts.0.1, xanT21cMaxLit())) != nil) {
         return nil
     } else {
         return xanT21cCanonBoundsOkP(ts.1)
@@ -278,7 +278,7 @@ func xanT21cParseLin(_ expr: Any?, _ tpSet: Any?) -> Any? {
             let lin = r.0
             let c0 = lin.0
             let ts = lin.1
-            if (!(xanT21cInBoundP(c0, xanT21cMaxLit()) != nil) ||
+            if (!((xanT21cInBoundP(c0, xanT21cMaxLit())) != nil) ||
                 !(xanT21cCanonBoundsOkP(ts) != nil) ||
                 xanProperListLen(ts) > xanT21cMaxVars()) {
                 return (nil, "Type error: length " + String(expr) + " exceeds the length budget")
@@ -319,7 +319,7 @@ func xanT21cTypeLenVars(_ ty: Any?, _ tpSet: Any?, _ acc: Any?) -> Any? {
     if ix == nil {
         return acc
     } else if (xanNameSymP(ix) != nil && tpSet != nil && (tpSet.index(forKey: ix) != nil)) {
-        if member(ix, acc) != nil {
+        if (member(ix, acc)) != nil {
             return acc
         } else {
             return (ix, acc)
@@ -342,7 +342,7 @@ private func xanT21cCollectTermVars(_ ts: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let v = ts.0.0
-        return xanT21cCollectTermVars(ts.1, (member(v, acc) != nil ? acc : (v, acc)))
+        return xanT21cCollectTermVars(ts.1, ((member(v, acc)) != nil ? acc : (v, acc)))
     }
 }
 
@@ -616,8 +616,8 @@ private func xanT21cEmitParamFacts(_ pents: Any?, _ amap: Any?, _ ctx: Any?, _ a
                 (_f(xanT21cCheckNoFloatAnchor(lin.1, amap, ctx)))(),
                 ({
                     let expr = xanT21cSubstLin(lin, amap)
-                    let acc1 = (xanT21cIsAnchorParamP(e, amap) != nil ? acc : (["=", [op, pname], expr], acc))
-                    let acc2 = ((xanT21cNonnegSynP(lin) != nil || xanT21cIsAnchorParamP(e, amap) != nil) ? acc1 : ([">=", expr, 0], acc1))
+                    let acc1 = ((xanT21cIsAnchorParamP(e, amap)) != nil ? acc : (["=", [op, pname], expr], acc))
+                    let acc2 = ((xanT21cNonnegSynP(lin) != nil || (xanT21cIsAnchorParamP(e, amap)) != nil) ? acc1 : ([">=", expr, 0], acc1))
                     return xanT21cEmitParamFacts(pents.1, amap, ctx, acc2)
                 }())
             )
@@ -783,7 +783,7 @@ private func xanT21cPushElemVc(_ st: Any?, _ fam: Any?, _ ek: Any?, _ refK: Any?
         }
     } else if refK != nil {
         return xanT18ProveElemRef(refK, xId, xk, st, genv, "vec-push element")
-    } else if !(xanKindGuardCompatP(xk, ek, true) != nil) {
+    } else if !((xanKindGuardCompatP(xk, ek, true)) != nil) {
         return (nil, "vec-push element type mismatch: expected " + String(ek) + ", got " + String(xk))
     } else if (xanT21cIntKP(xk) != nil && (ek == "int" || xanKindOptOrUnionHasIntP(ek) != nil)) {
         return xanVcProveRange(st, xId, xanFxMin(), xanFxMax(), "vec-push i64 fix61")

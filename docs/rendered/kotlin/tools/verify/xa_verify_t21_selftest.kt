@@ -74,7 +74,7 @@ private fun xanStT21AllRefuted(cases: Any?, n: Long): Any? {
             r.first != null -> {
                 return Pair(null, "accepted false contract: " + cases.first[0])
             }
-            !(xanStrContainsP(r.second, "could not prove") != null) -> {
+            !((xanStrContainsP(r.second, "could not prove")) != null) -> {
                 return Pair(null, cases.first[0] + " not refuted: " + r.second)
             }
             else -> {
@@ -96,7 +96,7 @@ private fun xanStT21AllBad(cases: Any?, n: Long): Any? {
             r.first != null -> {
                 return Pair(null, "accepted: " + c[0])
             }
-            !(xanStrContainsP(r.second, c[2]) != null) -> {
+            !((xanStrContainsP(r.second, c[2])) != null) -> {
                 return Pair(null, c[0] + ": wrong reason (" + r.second + ") expected (" + c[2] + ")")
             }
             else -> {

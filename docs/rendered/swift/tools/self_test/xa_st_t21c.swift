@@ -46,7 +46,7 @@ func xatT21cGuardCase(_ cfg: Any?, _ dual: Any?) -> Any? {
 /// Both paths must retain the return-only entry precondition after closed-world rewriting.
 // !caps: !exec
 func xatT21cRetGuards(_ cfg: Any?) -> Any? {
-    return (xatT21cGuardCase(cfg, nil) != nil || xatT21cGuardCase(cfg, true) != nil)
+    return ((xatT21cGuardCase(cfg, nil)) != nil || (xatT21cGuardCase(cfg, true)) != nil)
 }
 
 /// Identifies the vector length slots whose compound syntax Stage-0 may only skip in declarations.
@@ -130,7 +130,7 @@ func xatPhase0T21Selfcheck(_ forms: Any?) -> Any? {
         return "call guard did not reject"
     } else if (xatT21cSourceGuard([["def", "x", [["v", ["vec", "i64", ["+", 1, "n"]]]], "v"]])) == nil {
         return "annotation guard did not reject"
-    } else if xatT21cSourceGuard([["def", "x", nil, ["quote", ["vec-tail", "v"]]]]) != nil {
+    } else if (xatT21cSourceGuard([["def", "x", nil, ["quote", ["vec-tail", "v"]]]])) != nil {
         return "guard rejected quoted data"
     } else {
         return xatT21cSourceGuard(forms)

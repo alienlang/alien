@@ -85,10 +85,10 @@ fun xalT15MethodsP(ms: Any?, eparams: XalStrlist): Boolean {
                 xalXifProperListP(m) != null &&
                 xalListLen(m) == 5L &&
                 xalT15StrP(nth(0L, m)) &&
-                xalXifTraitParamsP(nth(1L, m)) != null &&
+                (xalXifTraitParamsP(nth(1L, m))) != null &&
                 (nth(2L, m)) != null &&
-                xalT18MethodEffsP(nth(3L, m), eparams) != null &&
-                ((nth(4L, m)) == null || xalXifTraitCtrsP(nth(4L, m)) != null) &&
+                (xalT18MethodEffsP(nth(3L, m), eparams)) != null &&
+                ((nth(4L, m)) == null || (xalXifTraitCtrsP(nth(4L, m))) != null) &&
                 xalT15MethodsP(ms.second, eparams))
         }
     }
@@ -140,8 +140,8 @@ fun xalT15AssocsP(`as`: Any?): Boolean {
 fun xalT15Trait2P(f: Any?): Boolean {
     val n = xalListLen(f)
     return ((n == 8L || n == 9L) &&
-        (n == 8L || xalT18TraitEffP(nth(8L, f)) != null) &&
-        run {
+        (n == 8L || (xalT18TraitEffP(nth(8L, f))) != null) &&
+        (run {
             val eps = if (n == 9L) nth(1L, nth(8L, f)) else null
             (xalT15NameP(nth(1L, f)) &&
                 xalT15StrP(nth(2L, f)) &&
@@ -154,7 +154,7 @@ fun xalT15Trait2P(f: Any?): Boolean {
                 !(xalT15SelfSuperP(nth(5L, f), nth(1L, f))) &&
                 xalT15AssocsP(nth(6L, f)) &&
                 xalT15StrsP(nth(7L, f)))
-        } != null)
+        }) != null)
 }
 
 // A published trait name: a non-empty string that is neither space-led (reserved) nor a keyword.
@@ -351,29 +351,29 @@ fun xalT15Impl2P(f: Any?): Boolean {
     return ((n == 6L || n == 7L) &&
         xalT15NameP(nth(1L, f)) &&
         pairp(nth(2L, f)) &&
-        xalXifProperListP(nth(2L, f)) != null &&
-        xalXifProperListP(nth(4L, f)) != null &&
+        (xalXifProperListP(nth(2L, f))) != null &&
+        (xalXifProperListP(nth(4L, f))) != null &&
         xalT15IvarsP(nth(4L, f)) &&
-        run {
+        (run {
             val ivs = xalT15IvarNames(nth(4L, f), null)
             (xalT15PatsP(nth(2L, f), ivs, emptyMap(), null) &&
                 xalT15IvarsUsedP(ivs, nth(2L, f)) &&
-                xalXifProperListP(nth(3L, f)) != null &&
-                xalXifImplMethodsP(nth(3L, f)) != null &&
-                xalXifProperListP(nth(5L, f)) != null &&
+                (xalXifProperListP(nth(3L, f))) != null &&
+                (xalXifImplMethodsP(nth(3L, f))) != null &&
+                (xalXifProperListP(nth(5L, f))) != null &&
                 xalT15BindsP(nth(5L, f)) &&
-                (n == 6L || xalT18ImplEffP(nth(6L, f), ivs) != null))
-        } != null)
+                (n == 6L || (xalT18ImplEffP(nth(6L, f), ivs)) != null))
+        }) != null)
 }
 
 // `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker.
 fun xalXifValidMeta2P(h: String, m: String, f: Any?): Boolean {
     when {
         h == "__xa_trait_meta2" -> {
-            return (stringEqAt(m, 0L, "(__xa_trait_meta2 ") != null && xalT15Trait2P(f))
+            return ((stringEqAt(m, 0L, "(__xa_trait_meta2 ")) != null && xalT15Trait2P(f))
         }
         h == "__xa_impl_meta2" -> {
-            return (stringEqAt(m, 0L, "(__xa_impl_meta2 ") != null && xalT15Impl2P(f))
+            return ((stringEqAt(m, 0L, "(__xa_impl_meta2 ")) != null && xalT15Impl2P(f))
         }
         h == "__xa_newtype_meta" -> {
             return xalT21aMetaP(m, f)
@@ -578,7 +578,7 @@ fun xalRunSelfTestT15(): String? {
             xalXifValidMetaP(pm2) != null &&
             xalXifValidMetaP(bl2) != null &&
             xalXifValidMetaP(sb2) != null &&
-            xalXifValidMetaP("(__xa_xif_feat \"t15\")") != null) -> {
+            (xalXifValidMetaP("(__xa_xif_feat \"t15\")")) != null) -> {
             return "Self-test failed: XIF1 rejected a well-formed Wave-T15 meta2 record or the feature marker"
         }
         xalStAnyValidMetaP(bad) != null -> {
@@ -592,16 +592,16 @@ fun xalRunSelfTestT15(): String? {
         !(xalXifTraitMethodsOf(listOf(seq2), null) == listOf(Pair("elem", "seq"), Pair("seq-len", "seq"))) -> {
             return "Self-test failed: associated types are not counted as trait members"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalT15OverlapCheck(0L, 3L, imap, paths, null),
             "overlapping impls of trait convert: (i64 str) in b.xao"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: a concrete impl overlapping a parameterized impl of another unit was accepted"
         }
-        !(xalStHasP(
+        !((xalStHasP(
             xalT15OverlapCheck(0L, 3L, (imap + (1L to listOf(null, null))), paths, null),
             "in c.xao"
-        ) != null) -> {
+        )) != null) -> {
             return "Self-test failed: two parameterized impls overlapping across units were accepted"
         }
         (xalT15OverlapCheck(0L, 1L, imap, paths, null)) != null -> {

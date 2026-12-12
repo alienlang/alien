@@ -458,7 +458,7 @@ func xaObjWasmEncGlobals(_ gs: Any?, _ acc: Any?) -> Any? {
         let g = gs.0
         return xaObjWasmEncGlobals(
             gs.1,
-            (11, xaObjWasmBs(nth(2, g), ((nth(1, g) != nil ? 1 : 0), (nth(0, g), acc))))
+            (11, xaObjWasmBs(nth(2, g), (((nth(1, g)) != nil ? 1 : 0), (nth(0, g), acc))))
         )
     }
 }
@@ -1357,7 +1357,7 @@ func xaObjWasmPpBodyRw(_ body: Any?, _ np: Any?, _ locals: Any?, _ rv: Any?, _ t
     let w = ({
         if ntbr == 0 {
             return 0
-        } else if xaObjWasmPpNoreturnP(nth(3, sc)) != nil {
+        } else if (xaObjWasmPpNoreturnP(nth(3, sc))) != nil {
             return 1
         } else {
             return 2
@@ -1667,7 +1667,7 @@ func xaObjWasmPpHotMerge(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
         return xaObjWasmPpRevcat(b, acc)
     } else if b == nil {
         return xaObjWasmPpRevcat(a, acc)
-    } else if xaObjWasmPpHotLt(a.0, b.0) != nil {
+    } else if (xaObjWasmPpHotLt(a.0, b.0)) != nil {
         return xaObjWasmPpHotMerge(a.1, b, (a.0, acc))
     } else {
         return xaObjWasmPpHotMerge(a, b.1, (b.0, acc))

@@ -320,13 +320,13 @@ pub fn xa_cflags_keep11(ncf: Val, cf: Val) -> Val {
 
 /// Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 pub fn xa_cmod_no_typecheck_p(mod_: Val) -> Val {
-    (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none())
+    (!((xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none()))
 }
 
 /// Report whether strict static type checking is enabled on `mod` (`cflags` slot 8 = `strict-tc`, unless `no-tc` is set).
 pub fn xa_cmod_strict_types_p(mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
-    ((xa_nth_safe(6, cf)).is_none() && (!(xa_nth_safe(8, cf)).is_none()))
+    ((xa_nth_safe(6, cf)).is_none() && (!((xa_nth_safe(8, cf)).is_none())))
 }
 
 /// Construct a frozen multi-target/object-mode options record stored in `cflags` slot 9.
@@ -342,7 +342,7 @@ pub fn xa_cmod_mt_opts(mod_: Val) -> Val {
 /// Return the active target descriptor for `mod` (defaulting to x86-64-linux when unset).
 pub fn xa_cmod_target_desc(mod_: Val) -> Val {
     let mo = xa_cmod_mt_opts(mod_);
-    if (pairp(mo) && (!(nth(0, mo)).is_none())) {
+    if (pairp(mo) && (!((nth(0, mo)).is_none()))) {
         nth(0, mo)
     } else {
         xa_tgt_lookup("x86-64-linux")
@@ -352,13 +352,13 @@ pub fn xa_cmod_target_desc(mod_: Val) -> Val {
 /// Return non-nil when `mod` is compiling to a relocatable object file (--out-obj).
 pub fn xa_cmod_out_obj_p(mod_: Val) -> Val {
     let mo = xa_cmod_mt_opts(mod_);
-    (pairp(mo) && (!(nth(1, mo)).is_none()))
+    (pairp(mo) && (!((nth(1, mo)).is_none())))
 }
 
 /// Return non-nil when `mod` is compiling in C-callable library mode (--lib).
 pub fn xa_cmod_lib_mode_p(mod_: Val) -> Val {
     let mo = xa_cmod_mt_opts(mod_);
-    (pairp(mo) && (!(nth(2, mo)).is_none()))
+    (pairp(mo) && (!((nth(2, mo)).is_none())))
 }
 
 /// Return the --lib-prefix identifier string for `mod` (default "").
@@ -424,7 +424,7 @@ pub fn xa_mt_opts_mk_cli(tgt_desc: Val, out_obj_p: Val, lib_mode_p: Val, lib_pre
 /// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
 pub fn xa_cmod_strict_c_abi_p(mod_: Val) -> Val {
     let mo = xa_cmod_mt_opts(mod_);
-    (pairp(mo) && (!(xa_nth_safe(7, mo)).is_none()))
+    (pairp(mo) && (!((xa_nth_safe(7, mo)).is_none())))
 }
 
 /// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
@@ -466,7 +466,7 @@ pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
 
 /// Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 pub fn xa_cmod_acr_preempt_p(mod_: Val) -> Val {
-    (!(xa_nth_safe(10, xa_cmod_cflags(mod_))).is_none())
+    (!((xa_nth_safe(10, xa_cmod_cflags(mod_))).is_none()))
 }
 
 /// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
@@ -1485,7 +1485,7 @@ pub fn xa_filter_export_names(names: Val, eset: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let nm = head(names);
-        if (xa_sb_get(nm, eset)).is_none().is_none() {
+        if ((xa_sb_get(nm, eset)).is_none()).is_none() {
             xa_filter_export_names(tail(names), eset, cons(nm, acc))
         } else {
             xa_filter_export_names(tail(names), eset, acc)

@@ -386,7 +386,7 @@ func xaeCapsPushForms(_ fs: Any?, _ locals: Any?, _ rem: Any?) -> Any? {
 
 /// True when `h` names a local of the scan or a binding of the closure's captured environment.
 func xaeCapsLocalP(_ h: Any?, _ locals: Any?, _ clenv: Any?) -> Bool {
-    return (xaeMemq(h, locals) != nil || (xaeLenvFind(h, clenv)) != nil)
+    return ((xaeMemq(h, locals)) != nil || (xaeLenvFind(h, clenv)) != nil)
 }
 
 /// Special forms the lambda scan reads through (their operands are expressions).
@@ -605,7 +605,7 @@ func xaeBiCapName2(_ nm: String) -> Any? {
         return "io+fs-rw"
     } else if (nm == "sys-fd-read-ptr" || nm == "sys-fd-read-exact-ptr" || nm == "sys-fd-write-ptr") {
         return "io+ffi"
-    } else if (xaeStrPfxP(nm, "ffi-") != nil &&
+    } else if ((xaeStrPfxP(nm, "ffi-")) != nil &&
         !(nm == "ffi-null-ptr") &&
         !(nm == "ffi-ptr-null?") &&
         !(nm == "ffi-callback")) {
@@ -613,16 +613,16 @@ func xaeBiCapName2(_ nm: String) -> Any? {
     } else if (nm == "fd-pread" ||
         nm == "fd-pread-u8" ||
         nm == "fd-size" ||
-        xaeStrPfxP(nm, "fd-mmap") != nil ||
+        (xaeStrPfxP(nm, "fd-mmap")) != nil ||
         nm == "fd-munmap") {
         return "fs-ro"
-    } else if xaeStrPfxP(nm, "fd-") != nil {
+    } else if (xaeStrPfxP(nm, "fd-")) != nil {
         return "fs-rw"
-    } else if (xaeStrPfxP(nm, "unix-") != nil || xaeStrPfxP(nm, "shm-ring-") != nil) {
+    } else if ((xaeStrPfxP(nm, "unix-")) != nil || (xaeStrPfxP(nm, "shm-ring-")) != nil) {
         return "net"
     } else if (nm == "uring-batch-pwrite-sync" || nm == "uring-ring-pwrite-sync") {
         return "fs-rw"
-    } else if xaeStrPfxP(nm, "uring-") != nil {
+    } else if (xaeStrPfxP(nm, "uring-")) != nil {
         return "fs-ro"
     } else {
         return nil

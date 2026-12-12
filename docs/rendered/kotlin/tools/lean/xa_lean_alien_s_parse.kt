@@ -203,7 +203,7 @@ fun xalAsValidName(x: Any?): XalRespair {
             s.size == 0L -> {
                 return Pair(null, "Alien-S: empty identifier")
             }
-            !(xalUtf8ValidP(s, 0L, s.size) != null) -> {
+            !((xalUtf8ValidP(s, 0L, s.size)) != null) -> {
                 return Pair(null, "Alien-S: non-UTF-8 identifier " + s)
             }
             xalAsPfxP(s, "xa-s-") -> {
@@ -440,7 +440,7 @@ private fun xalAsExpandOneQdef(qname: String, dmap: Map<String, Any?>, dups: Map
                         xalProperListP(body) != null &&
                         xalProperListLen(body) == 2L &&
                         body.first == "quote" &&
-                        xalProperListP(nth(1L, body)) != null) -> {
+                        (xalProperListP(nth(1L, body))) != null) -> {
                         val xs = nth(1L, body)
                         val cnt = xalProperListLen(xs)
                         if (cnt > rem) {
@@ -461,11 +461,11 @@ private fun xalAsExpandOneQdef(qname: String, dmap: Map<String, Any?>, dups: Map
                         xalProperListLen(body) == 2L &&
                         body.first == "xa-air-rt-s-expand" &&
                         pairp(nth(1L, body)) &&
-                        xalProperListP(nth(1L, body)) != null &&
+                        (xalProperListP(nth(1L, body))) != null &&
                         xalProperListLen(nth(1L, body)) == 2L &&
                         (nth(1L, body)).first == "quote" &&
                         pairp(nth(1L, nth(1L, body))) &&
-                        xalProperListP(nth(1L, nth(1L, body))) != null &&
+                        (xalProperListP(nth(1L, nth(1L, body)))) != null &&
                         (nth(1L, nth(1L, body))).first == "def") -> {
                         if (rem < 1L) {
                             return Pair(null, "quoted-def: total expanded forms exceed 4096 limit")
@@ -757,7 +757,7 @@ private fun xalAsScanForms(forms: List<Any?>, standaloneP: Boolean, slist: List<
             }
             (f.first == "def" &&
                 xalProperListLen(f) >= 6L &&
-                xalProperListP(nth(2L, f)) != null &&
+                (xalProperListP(nth(2L, f))) != null &&
                 nth(3L, f) == "->" &&
                 nth(4L, f) == "i64") -> {
                 return xalLetOk(
@@ -1029,7 +1029,7 @@ private fun xalAsCheckIsaOp(op: String, wantKind: String, isaOracle: String?): X
         isaOracle == null -> {
             return Pair(null, "Alien-S: privileged ISA intrinsic " + symbolToString(op) + " requires --isa-oracle <x86-64|aarch64>")
         }
-        nth(4L, info) != null -> {
+        (nth(4L, info)) != null -> {
             return Pair(null, "Alien-S: ISA intrinsic " + symbolToString(op) + " is excluded in v1 --isa-oracle")
         }
         !(nth(0L, info) == isaOracle) -> {
@@ -1117,7 +1117,7 @@ private fun xalAsCheckCallArgs(args: List<Any?>, cparams: List<List<Any?>>, cski
                             Pair(null, "Alien-S: call-leaf passes same slice twice with mutable access: " + snm)
                         } else {
                             val ckind = cskinds.getOrDefault(pnm, 0L)
-                            val seen1 = (seen + (snm to (isMut != null || seen.getOrDefault(snm, null) != null)))
+                            val seen1 = (seen + (snm to (isMut != null || (seen.getOrDefault(snm, null)) != null)))
                             xalLetOk(
                                 (st1(xalAsMarkSlice(st, snm, ckind)))(),
                                 xalAsCheckCallArgs(args.second, cparams.second, cskinds, env, ctx, seen1, st1)
@@ -1655,19 +1655,19 @@ private fun xalAsCheckStmt(x: Any?, env: Map<String, String>, ctx: List<Any?>, i
                     return Pair(null, "Alien-S: break outside while")
                 }
             }
-            (op == "let" && n >= 3L && xalProperListP(nth(1L, x)) != null) -> {
+            (op == "let" && n >= 3L && (xalProperListP(nth(1L, x))) != null) -> {
                 return xalLetOk(
                     (br(xalAsCheckLetBinds(nth(1L, x), env, env, emptyMap(), ctx, st)))(),
                     xalAsCheckStmts(x.second.second, br.first, ctx, inLoop, null, br.second)
                 )
             }
-            (op == "let*" && n >= 3L && xalProperListP(nth(1L, x)) != null) -> {
+            (op == "let*" && n >= 3L && (xalProperListP(nth(1L, x))) != null) -> {
                 return xalLetOk(
                     (br(xalAsCheckLetstarBinds(nth(1L, x), env, ctx, st)))(),
                     xalAsCheckStmts(x.second.second, br.first, ctx, inLoop, null, br.second)
                 )
             }
-            (op == "let-mv" && n >= 4L && xalProperListP(nth(1L, x)) != null) -> {
+            (op == "let-mv" && n >= 4L && (xalProperListP(nth(1L, x))) != null) -> {
                 val mve = nth(2L, x)
                 if (!(pairp(mve) && xalProperListP(mve) != null && symbolp(mve.first))) {
                     return Pair(null, "Alien-S: let-mv expects a multi-value ISA intrinsic")
@@ -1676,7 +1676,7 @@ private fun xalAsCheckStmt(x: Any?, env: Map<String, String>, ctx: List<Any?>, i
                         (info(xalAsCheckIsaOp(mve.first, "mv", ctx[3])))(),
                         run {
                             when {
-                                !(xalProperListLen(mve) - 1L) == nth(2L, info) -> {
+                                !((xalProperListLen(mve) - 1L) == nth(2L, info)) -> {
                                     Pair(null, "Alien-S: wrong operand count for " + symbolToString(mve.first))
                                 }
                                 !(xalProperListLen(nth(1L, x)) == nth(3L, info)) -> {

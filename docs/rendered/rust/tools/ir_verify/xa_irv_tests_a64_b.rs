@@ -3095,6 +3095,69 @@ fn xav_a64_isr_x9_pos_cases() -> Vec<Val> {
                     ]
                 ]
             ]
+        ],
+        vec![
+            "a64-pos-isr-arg-save-loop",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-alien-s",
+                None,
+                None,
+                vec![
+                    vec![
+                        "isr_loop_p",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "isr_loop_p"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stp-off"), 19, 20, 29, -2],
+                            vec![sym("mov-rr"), 19, 0],
+                            vec![sym("movz"), 20, 0, 0],
+                            vec![sym("lbl"), 1],
+                            vec![sym("cmp-r"), 20, 19],
+                            vec![sym("bcond"), "ge", 2],
+                            vec![sym("mov-rr"), 0, 20],
+                            vec![sym("movz"), 1, 1, 0],
+                            vec![sym("bl"), "isr_hlp_p"],
+                            vec![sym("add-i"), 20, 20, 1],
+                            vec![sym("b"), 1],
+                            vec![sym("lbl"), 2],
+                            vec![sym("mov-rr"), 0, 20],
+                            vec![sym("ldp-off"), 19, 20, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "isr_hlp_p",
+                        0,
+                        48,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "isr_hlp_p"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 48],
+                            vec![sym("stp-off"), 3, 2, 29, -2],
+                            vec![sym("stp-off"), 5, 4, 29, -4],
+                            vec![sym("stp-off"), 7, 6, 29, -6],
+                            vec![sym("add-r"), 0, 0, 1],
+                            vec![sym("ldp-off"), 3, 2, 29, -2],
+                            vec![sym("ldp-off"), 5, 4, 29, -4],
+                            vec![sym("ldp-off"), 7, 6, 29, -6],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ]
 }
@@ -3150,6 +3213,128 @@ fn xav_a64_isr_x9_neg_cases() -> Vec<Val> {
                 ]
             ],
             "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-arg-mid-reload",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-alien-s",
+                None,
+                None,
+                vec![
+                    vec![
+                        "isr_loop_n1",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "isr_loop_n1"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stp-off"), 19, 20, 29, -2],
+                            vec![sym("mov-rr"), 19, 0],
+                            vec![sym("movz"), 20, 0, 0],
+                            vec![sym("lbl"), 1],
+                            vec![sym("cmp-r"), 20, 19],
+                            vec![sym("bcond"), "ge", 2],
+                            vec![sym("mov-rr"), 0, 20],
+                            vec![sym("movz"), 1, 1, 0],
+                            vec![sym("bl"), "isr_hlp_n1"],
+                            vec![sym("add-i"), 20, 20, 1],
+                            vec![sym("b"), 1],
+                            vec![sym("lbl"), 2],
+                            vec![sym("mov-rr"), 0, 20],
+                            vec![sym("ldp-off"), 19, 20, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "isr_hlp_n1",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "isr_hlp_n1"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stp-off"), 3, 2, 29, -2],
+                            vec![sym("ldur-x"), 0, 29, -16],
+                            vec![sym("ldp-off"), 3, 2, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x3 to isr_hlp_n1"
+        ],
+        vec![
+            "a64-neg-isr-arg-mv-store",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-alien-s",
+                None,
+                None,
+                vec![
+                    vec![
+                        "isr_loop_n2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "isr_loop_n2"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stp-off"), 19, 20, 29, -2],
+                            vec![sym("mov-rr"), 19, 0],
+                            vec![sym("movz"), 20, 0, 0],
+                            vec![sym("lbl"), 1],
+                            vec![sym("cmp-r"), 20, 19],
+                            vec![sym("bcond"), "ge", 2],
+                            vec![sym("mov-rr"), 0, 20],
+                            vec![sym("movz"), 1, 1, 0],
+                            vec![sym("bl"), "isr_hlp_n2"],
+                            vec![sym("add-i"), 20, 20, 1],
+                            vec![sym("b"), 1],
+                            vec![sym("lbl"), 2],
+                            vec![sym("mov-rr"), 0, 20],
+                            vec![sym("ldp-off"), 19, 20, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "isr_hlp_n2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "isr_hlp_n2"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stp-off"), 3, 2, 29, -2],
+                            vec![sym("movz"), 16, 4, 0],
+                            vec![sym("stur-x"), 16, 28, 216],
+                            vec![sym("add-r"), 0, 0, 1],
+                            vec![sym("ldp-off"), 3, 2, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x2 to isr_hlp_n2"
         ],
         vec![
             "a64-neg-isr-x9-sp-ldpoff",

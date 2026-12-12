@@ -868,7 +868,7 @@ pub fn xa_tr_dmethod_p(m: Val) -> Val {
             if symbolp(head(m)) {
                 if (!head(m).is_none()) {
                     if al_truthy(&(xa_str_in(xa_tr_base_name(string_downcase(head(m).to_string())), "def", "defun"))) {
-                        (pairp(tail(m)) && (symbolp(nth(1, m)) && ((!(nth(1, m)).is_none()) && pairp(tail(tail(m))))))
+                        (pairp(tail(m)) && (symbolp(nth(1, m)) && ((!((nth(1, m)).is_none())) && pairp(tail(tail(m))))))
                     } else {
                         None
                     }
@@ -1003,7 +1003,7 @@ pub fn xa_tr_chk_method_mods(recs: Val, tmod: Val, tdisp: Val) -> Val {
         true
     } else if (xa_tr_name_mod(nth(0, head(recs))) == tmod) {
         xa_tr_chk_method_mods(tail(recs), tmod, tdisp)
-    } else if ((!(xa_nth_safe(7, head(recs))).is_none()) && (xa_tr_name_mod(nth(0, head(recs)))).is_none()) {
+    } else if ((!((xa_nth_safe(7, head(recs))).is_none())) && (xa_tr_name_mod(nth(0, head(recs)))).is_none()) {
         xa_tr_chk_method_mods(tail(recs), tmod, tdisp)
     } else {
         panic!("{}", concat("Trait error: method ", concat(nth(1, head(recs)), concat(" of trait ", concat(tdisp, " is not owned by the module declaring the trait")))));
@@ -1054,7 +1054,7 @@ pub fn xa_tr_super_name(e: Val, disp: Val, tp: Val, low: Val, ctx: Val) -> Val {
             pairp(tail(e)) &&
             tail(tail(e)).is_none() &&
             symbolp(nth(1, e)) &&
-            (!(nth(1, e)).is_none())) {
+            (!((nth(1, e)).is_none()))) {
         true
     } else {
         panic!("{}", concat("Trait error: trait ", concat(disp, " has a malformed :super clause")))
@@ -1579,7 +1579,7 @@ pub fn xa_tr_ref_tn(ctx: Val) -> Val {
 pub fn xa_tr_capture_key(ks: Val, tset: Val, iset: Val) -> Val {
     if ks.is_none() {
         None
-    } else if ((!(xa_sb_has_p(head(ks), iset)).is_none()) && (xa_sb_has_p(head(ks), tset)).is_none()) {
+    } else if ((!((xa_sb_has_p(head(ks), iset)).is_none())) && (xa_sb_has_p(head(ks), tset)).is_none()) {
         head(ks)
     } else {
         xa_tr_capture_key(tail(ks), tset, iset)
@@ -2152,7 +2152,7 @@ pub fn xa_tr_binder_names(f: Val) -> Val {
                 vec![nm]
             }
         } else if al_truthy(&(xa_str_in(hn, "defmacro", "extern-c", "defvar"))) {
-            if (symbolp(nth(1, f)) && (!(nth(1, f)).is_none())) {
+            if (symbolp(nth(1, f)) && (!((nth(1, f)).is_none()))) {
                 vec![string_downcase((nth(1, f)).to_string())]
             } else {
                 None
@@ -2294,7 +2294,7 @@ pub fn xa_tr_impl_owner_loop(xs: Val) -> Val {
         al_truthy(&(xa_str_in(string_downcase(head(head(xs)).to_string()), "def", "defun", "def-", "defun-local"))) &&
         pairp(tail(head(xs))) &&
         symbolp(nth(1, head(xs))) &&
-        (!(nth(1, head(xs))).is_none())) {
+        (!((nth(1, head(xs))).is_none()))) {
         xa_tr_name_mod(string_downcase((nth(1, head(xs))).to_string()))
     } else {
         xa_tr_impl_owner_loop(tail(xs))
@@ -2792,7 +2792,7 @@ pub fn xa_tr_valid_methods_p(ms: Val) -> Val {
                 al_truthy(&(xa_tr_valid_ctrs_p(nth(4, head(ms))))))) &&
         al_truthy(&(xa_tr_meta_str_p(nth(0, head(ms))))) &&
         al_truthy(&(xa_tr_valid_params_p(nth(1, head(ms))))) &&
-        (!(nth(2, head(ms))).is_none()) &&
+        (!((nth(2, head(ms))).is_none())) &&
         al_truthy(&(xa_tr_valid_effs_p(nth(3, head(ms)))))) {
         xa_tr_valid_methods_p(tail(ms))
     } else {
@@ -3271,7 +3271,7 @@ pub fn xa_tgx_lower_set(xs: Val, acc: Val) -> Val {
 pub fn xa_tgx_frees_keep(ks: Val, dtab: Val, acc: Val) -> Val {
     if ks.is_none() {
         reverse(acc)
-    } else if ((!(xa_avl_get(head(ks), dtab)).is_none()) ||
+    } else if ((!((xa_avl_get(head(ks), dtab)).is_none())) ||
         al_truthy(&(xa_tr_reserved_name_p(head(ks)))) ||
         (head(ks) == "")) {
         xa_tgx_frees_keep(tail(ks), dtab, acc)
@@ -3788,7 +3788,7 @@ pub fn xa_tgx_valid_def_p(f: Val, nm: Val) -> Val {
                             if pairp(nth(1, f)) {
                                 if al_truthy(&(xa_proper_list_p(nth(1, f)))) {
                                     if symbolp(head(nth(1, f))) {
-                                        if (!(head(nth(1, f))).is_none()) {
+                                        if (!((head(nth(1, f))).is_none())) {
                                             if (string_downcase((head(nth(1, f))).to_string()) == nm) {
                                                 if al_truthy(&(xa_tgx_valid_tps_p(tail(nth(1, f))))) {
                                                     if al_truthy(&(xa_tr_cparam_hdr_p(nth(1, f)))) {

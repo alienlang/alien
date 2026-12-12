@@ -48,8 +48,8 @@ fun xaDwsInlCtx(callSrc: Any?, calleeName: Any?, siteId: Any?): Any? {
             return null
         }
         (!stringp(calleeName) ||
-            xaDwPrefixP(calleeName, "__air_lam_") != null ||
-            xaDwPrefixP(calleeName, "__") != null) -> {
+            (xaDwPrefixP(calleeName, "__air_lam_")) != null ||
+            (xaDwPrefixP(calleeName, "__")) != null) -> {
             return callSrc
         }
         else -> {
@@ -343,7 +343,7 @@ fun xaDwsVisit(form: Any?, ctx: Any?, s: Any?, n: Any?, fi: Any?, p: Any?, stk: 
                 val acc2 = if (stringp(cctx) && !stringp(ctx)) Pair(listOf(cctx, null, src), acc1) else acc1
                 return xaDwsStep(s, n, fi, q + 1L, Pair(listOf(0L, form, cctx), stk), q, ln2, acc2)
             }
-            xaDwsQuoteP(form, c) != null -> {
+            (xaDwsQuoteP(form, c)) != null -> {
                 val ln2 = xaDwsLineAt(s, lp, q, ln)
                 val acc1 = if (stringp(ctx)) Pair(listOf(ctx, form, xaDwsSrc(fi, ln2)), acc) else acc
                 val w = if (c == 44L && (q + 1L) < n && charCodeAt(s, q + 1L) == 64L) 2L else 1L
@@ -374,7 +374,7 @@ fun xaDwsStep(s: Any?, n: Any?, fi: Any?, p: Any?, stk: Any?, lp: Any?, ln: Any?
                 q >= n -> {
                     return null
                 }
-                xaDwsBareDotP(s, q, n) != null -> {
+                (xaDwsBareDotP(s, q, n)) != null -> {
                     return xaDwsVisit(
                         rest,
                         fr[2],
@@ -450,7 +450,7 @@ fun xaDwsWalkTop(forms: Any?, s: Any?, n: Any?, fi: Any?, p: Any?, lp: Any?, ln:
 // Position records of source text `s` (file index `fi`): reversed `(owner form src)`, nil when unreadable.
 fun xaDwsSourceRecs(s: Any?, fi: Any?): Any? {
     val n = s.length
-    val start = if (n >= 2L && stringEqAt(s, 0L, "#!") != null) xaStdTokComment(s, 2L, n) else 0L
+    val start = if (n >= 2L && (stringEqAt(s, 0L, "#!")) != null) xaStdTokComment(s, 2L, n) else 0L
     val pr = xaStdParseLispTry(s)
     if (!(pr[0] == "ok")) {
         return null
@@ -626,9 +626,9 @@ fun xaDwsLUserLocalP(nm: Any?): Any? {
     return (stringp(nm) &&
         nm.length > 0L &&
         !(nm == "_") &&
-        !(xaDwPrefixP(nm, "__") != null) &&
-        !(xaDwPrefixP(nm, "_xa_") != null) &&
-        !(xaDwPrefixP(nm, "tcd_") != null) &&
+        !((xaDwPrefixP(nm, "__")) != null) &&
+        !((xaDwPrefixP(nm, "_xa_")) != null) &&
+        !((xaDwPrefixP(nm, "tcd_")) != null) &&
         stringFind(nm, "#", 0L) < 0L &&
         stringFind(nm, "@", 0L) < 0L)
 }
@@ -778,7 +778,7 @@ fun xaDwsPick(cs: Any?, form: Any?, cur: Any?, after: Any?, before: Any?): Any? 
         }
     } else {
         val c = cs.first
-        if (!(xaDwsSameP(c.first, form) != null)) {
+        if (!((xaDwsSameP(c.first, form)) != null)) {
             return xaDwsPick(cs.second, form, cur, after, before)
         } else {
             val s = c.second
@@ -1142,7 +1142,7 @@ fun xaDwsResolveOneXloc(vname: Any?, vty: Any?, locMap: Any?, vmap: Any?, fr: An
     val xloc = if (ok0 != null) if (a64 != null) xaBeA64ResolveLoc(loc, fr) else xaBeX64ResolveLoc(loc, fr) else null
     if (pairp(xloc) &&
         !(xloc.first == "mem" && frameless != null) &&
-        !(xloc.first == "gpr" && skipCsP != null && xaDwsCsGprP(xloc.second, a64) != null) &&
+        !(xloc.first == "gpr" && skipCsP != null && (xaDwsCsGprP(xloc.second, a64)) != null) &&
         !(xloc.first == "ymm") &&
         (xloc.first == "gpr" ||
             xloc.first == "mem" ||
@@ -1241,13 +1241,13 @@ fun xaDwsMatchIr(xs: Any?, dm: Any?, vm: Any?, a64: Any?, seq: Any?, acc: Any?, 
         return Pair(reverse(acc), lastDef)
     } else {
         val ins = xs.first
-        if (if (a64 != null) xaDwsA64NonInsP(ins) else (!pairp(ins) || ins.first == 0L) != null) {
+        if ((if (a64 != null) xaDwsA64NonInsP(ins) else (!pairp(ins) || ins.first == 0L)) != null) {
             return xaDwsMatchIr(xs.second, dm, vm, a64, seq + 1L, Pair(Pair(ins, null), acc), lastDef)
         } else {
             val hit = xaDwsTakeEq(dm[ins], ins, null)
             val info = if (hit == null) null else hit.first
             val dm1 = if (hit == null) dm else (dm + (ins to hit.second))
-            val ld1 = if (pairp(info) && pairp(info.second) && vm != null && !(xaDwsNofallIrP(ins, a64) != null)) xaDwsMarkDefs(info.second, vm, seq, lastDef) else lastDef
+            val ld1 = if (pairp(info) && pairp(info.second) && vm != null && !((xaDwsNofallIrP(ins, a64)) != null)) xaDwsMarkDefs(info.second, vm, seq, lastDef) else lastDef
             return xaDwsMatchIr(xs.second, dm1, vm, a64, seq + 1L, Pair(Pair(ins, info), acc), ld1)
         }
     }
@@ -1325,7 +1325,7 @@ fun xaDwsEmitLabels(pairs: Any?, fl: Any?, cur: Any?, k: Any?, seq: Any?, svM: A
         val inl1 = if (emitS != null) sr.second else inlCtx
         val cur1 = if (emitS != null) src else cur
         val k1 = if (emitS != null) k + 1L else k
-        val nfP = (!(isNon != null) && xaDwsNofallIrP(ins, a64) != null)
+        val nfP = (!(isNon != null) && (xaDwsNofallIrP(ins, a64)) != null)
         val vidxs = if (svM == null || nfP != null) null else svM[seq]
         val next150 = (!(a64 != null) &&
             pairp(pairs.second) &&
@@ -1440,7 +1440,7 @@ fun xaDwsDbgLabelP(ins: Any?): Any? {
         ins.first == 0L &&
         pairp(ins.second) &&
         stringp(cadr(ins)) &&
-        xaDwPrefixP(cadr(ins), "xdbg_") != null)
+        (xaDwPrefixP(cadr(ins), "xdbg_")) != null)
 }
 
 // True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
@@ -1591,7 +1591,7 @@ fun xaDwsA64NonInsP(ins: Any?): Any? {
 
 // Parse `xdbg_<fn>_<k>_<src>` or `xdbg_<fn>_<k>_<src>_i<id>`: `#(k src inl-id)`, or nil for any other label.
 fun xaDwsParseLabel(l: Any?): Any? {
-    if (!(stringp(l) && xaDwPrefixP(l, "xdbg_") != null) || xaDwPrefixP(l, "xdbg_vs_") != null) {
+    if (!(stringp(l) && (xaDwPrefixP(l, "xdbg_")) != null) || (xaDwPrefixP(l, "xdbg_vs_")) != null) {
         return null
     } else {
         val u2 = xaDwsLastUs(l, l.length - 1L)
@@ -1616,7 +1616,7 @@ fun xaDwsParseLabel(l: Any?): Any? {
 
 // Parse `xdbg_vs_<fn>_<idx>`: `(fn . idx)`, or nil for any other label.
 fun xaDwsParseVsLabel(l: Any?): Any? {
-    if (!(stringp(l) && xaDwPrefixP(l, "xdbg_vs_") != null)) {
+    if (!(stringp(l) && (xaDwPrefixP(l, "xdbg_vs_")) != null)) {
         return null
     } else {
         val u = xaDwsLastUs(l, l.length - 1L)

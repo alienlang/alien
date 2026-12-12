@@ -395,7 +395,7 @@ func xaeRecvMatchAdtP(_ pcls: Any?, _ smap: Any?) -> Any? {
         return nil
     } else {
         let pat = pcls.0[0]
-        if xaeIsAdtMatchP([[pat]], smap) != nil {
+        if (xaeIsAdtMatchP([[pat]], smap)) != nil {
             return true
         } else {
             return xaeRecvMatchAdtP(pcls.1, smap)
@@ -458,7 +458,7 @@ func xaeRecvMatchFirstArmD(_ pcls: Any?, _ msg: Any?, _ menv: Any?, _ lenv: Any?
             return xaeRecvMatchFirstArmD(pcls.1, msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d)
         } else {
             let (alenv, ng0) = xaeT18FinishArmD(res.1, lenv, genv, d)
-            let mg = ((xaeGenvHotRedef(ng0) == 0 && xaeLenvHasHotBiP(alenv, lenv) != nil) ? ng0.merging([16: 1]) { _, new in new } : ng0)
+            let mg = ((xaeGenvHotRedef(ng0) == 0 && (xaeLenvHasHotBiP(alenv, lenv)) != nil) ? ng0.merging([16: 1]) { _, new in new } : ng0)
             if !(hasg != nil) {
                 return ((alenv, body), mg, skRev, q, nil, q0ok)
             } else {
@@ -1049,7 +1049,7 @@ private func xaeEvalHotApplyD(_ hd: Any?, _ args: Any?, _ lenv: Any?, _ genv: An
 
 /// Reject execution of opaque static C callbacks in the interpreter.
 private func xaeEvalFfiCallback(_ args: Any?) -> Any? {
-    return xaeRaise("FFI error: cannot execute ffi-callback '" + ((pairp(args) && symbolp(args.0)) ? String(args.0) : "?") + "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)")
+    return xaeRaise("FFI error: cannot execute ffi-callback '" + (((pairp(args) && symbolp(args.0)) ? String(args.0) : "?")) + "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)")
 }
 
 /// Fast-path one or two simple parallel bindings, keeping the body in tail position.
@@ -1278,7 +1278,7 @@ private func xaeEvalMatchD(_ args: Any?, _ lenv: Any?, _ genv: Any?, _ d: Int64)
         let (scrut, ng1) = xaeEvalNtD(args.0, lenv, genv, d)
         let cls = args.1
         let smap = xaeGenvStructs(ng1)
-        let mode = (xaeT18TypedMatchP(cls, smap) != nil ? "typed" : xaeIsAdtMatchP(cls, smap))
+        let mode = ((xaeT18TypedMatchP(cls, smap)) != nil ? "typed" : xaeIsAdtMatchP(cls, smap))
         xaeValidateMatchClauses(cls, ng1, mode, xaeT18LenvTpset(lenv))
         return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, mode, d)
     }
@@ -1436,7 +1436,7 @@ private func xaeEvalSpecialCodeD(_ code: Int64, _ hd: Any?, _ args: Any?, _ lenv
     case 55:
         return xaeT21aEvalNtOkP(args, lenv, genv, d)
     case 56:
-        if (xaeLenvFind(hd, lenv) != nil || (genv[0].index(forKey: hd) != nil)) {
+        if ((xaeLenvFind(hd, lenv)) != nil || (genv[0].index(forKey: hd) != nil)) {
             return xaeEvalCallSlow(hd, args, lenv, genv, d)
         } else if (pairp(args) && pairp(args.1)) {
             return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
@@ -1557,7 +1557,7 @@ func xaeEvalCondClausesD(_ cls: Any?, _ lenv: Any?, _ genv: Any?, _ d: Int64) ->
         } else {
             let tst = cl.0
             let body = cl.1
-            if (symbolp(tst) && xaeCondDefaultP(tst, lenv, genv) != nil) {
+            if (symbolp(tst) && (xaeCondDefaultP(tst, lenv, genv)) != nil) {
                 if body == nil {
                     return (true, genv)
                 } else {
@@ -1927,7 +1927,7 @@ private func xaeEvalTopDecl(_ hd: Any?, _ args: Any?, _ genv: Any?) -> Any? {
 /// function of that name is called and an unbound head raises the compiler's own diagnostic.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 private func xaeEvalNontopDeclD(_ hd: Any?, _ args: Any?, _ lenv: Any?, _ genv: Any?, _ d: Int64) -> Any? {
-    if (xaeLenvFind(hd, lenv) != nil || (xaeGenvBindings(genv).index(forKey: hd) != nil)) {
+    if ((xaeLenvFind(hd, lenv)) != nil || (xaeGenvBindings(genv).index(forKey: hd) != nil)) {
         return xaeEvalCallSlow(hd, args, lenv, genv, d)
     } else {
         return xaeRaise("Unbound variable: " + String(hd))

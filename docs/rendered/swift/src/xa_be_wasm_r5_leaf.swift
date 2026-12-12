@@ -2720,7 +2720,7 @@ func xaBeWasmFnHasF64LoadxP(_ blks: Any?, _ bi: Any?, _ nb: Any?) -> Any? {
         return nil
     } else {
         let insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi))
-        if xaBeWasmBlkHasF64LoadxP(insts, 0, xaAirVNinsts(insts)) != nil {
+        if (xaBeWasmBlkHasF64LoadxP(insts, 0, xaAirVNinsts(insts))) != nil {
             return true
         } else {
             return xaBeWasmFnHasF64LoadxP(blks, bi + 1, nb)
@@ -2850,9 +2850,9 @@ private func xaBeWasmF64x2InvVarP(_ op: Any?, _ ivNm: Any?, _ i0: Any?, _ n0: An
     } else {
         let nm = String(xaAirVOpArg1(op))
         return (!(nm == ivNm) &&
-            xaBeWasmF64x2NotDefInP(nm, i0, 0, n0) != nil &&
-            xaBeWasmF64x2NotDefInP(nm, i1, 0, n1) != nil &&
-            xaBeWasmF64x2NotDefInP(nm, i2, 0, n2) != nil)
+            (xaBeWasmF64x2NotDefInP(nm, i0, 0, n0)) != nil &&
+            (xaBeWasmF64x2NotDefInP(nm, i1, 0, n1)) != nil &&
+            (xaBeWasmF64x2NotDefInP(nm, i2, 0, n2)) != nil)
     }
 }
 
@@ -2988,24 +2988,27 @@ func xaBeWasmF64x2MatchDist(_ blks: Any?, _ bi: Any?, _ le: Any?, _ ivSym: Any?,
                 }
             }())
             let b2Jargs = xaAirVOpArg2(nth(0, xaAirTermArgs(t2)))
-            let b2Ok = (stepDst != nil && xaBeWasmF64x2B2ArgsOkP(xaAirBlkParams(b0), b2Jargs, ivNm, stepDst) != nil)
+            let b2Ok = (stepDst != nil && (xaBeWasmF64x2B2ArgsOkP(xaAirBlkParams(b0), b2Jargs, ivNm, stepDst)) != nil)
             if (fcmpOk != nil &&
                 b2Ok != nil &&
                 b0Thn == String(xaAirBlkName(b1)) &&
                 b1Els == String(xaAirBlkName(b2)) &&
                 b2Tgt == String(xaAirBlkName(b0)) &&
                 nth(2, ld0) == nth(2, ld1) &&
-                xaBeWasmF64x2InvVarP(sub0.1, ivNm, i0, n0, i1, n1, i2, n2) != nil &&
-                xaBeWasmF64x2InvVarP(sub1.1, ivNm, i0, n0, i1, n1, i2, n2) != nil &&
-                xaBeWasmF64x2InvVarP(nth(2, xaAirInstArgs(in17)), ivNm, i0, n0, i1, n1, i2, n2) != nil &&
+                (xaBeWasmF64x2InvVarP(sub0.1, ivNm, i0, n0, i1, n1, i2, n2)) != nil &&
+                (xaBeWasmF64x2InvVarP(sub1.1, ivNm, i0, n0, i1, n1, i2, n2)) != nil &&
+                (xaBeWasmF64x2InvVarP(nth(2, xaAirInstArgs(in17)), ivNm, i0, n0, i1, n1, i2, n2)) != nil &&
                 (xaAirVOpTag(endOp) == "imm-i" ||
-                    xaBeWasmF64x2InvVarP(endOp, ivNm, i0, n0, i1, n1, i2, n2) != nil) &&
+                    (xaBeWasmF64x2InvVarP(endOp, ivNm, i0, n0, i1, n1, i2, n2)) != nil) &&
                 fx_2["tv3"] != nil) {
                 let hitNm = String(xaAirVOpArg1(nth(1, xaAirTermArgs(t1))))
                 let dirRet = (!(fx_2["framed"] != nil) &&
+                    !(fx_2["cold-wrap"] != nil) &&
+                    !(fx_2["has-hnd"] != nil) &&
+                    ((fx_2["nat"] != nil || 0 != nil)) == 0 &&
                     fx_2["res"] == [126] &&
                     (xaAirVOpArg2(nth(1, xaAirTermArgs(t1)))) == nil &&
-                    xaBeWasmF64x2RetIvBlkP(blks, 0, fx_2["nb"], hitNm, ivNm) != nil)
+                    (xaBeWasmF64x2RetIvBlkP(blks, 0, fx_2["nb"], hitNm, ivNm)) != nil)
                 return [
                     ivLoc,
                     endOp,

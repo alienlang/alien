@@ -710,7 +710,7 @@ func xaeT21DescSuffix(_ lin: Any?) -> String {
 
 /// Parses a `#L:...` descriptor suffix back into its canonical compound length slot, or nil.
 func xaeT21DescParse(_ suf: String) -> Any? {
-    if (Int64(suf.count) >= 3 && stringEqAt(suf, 0, "#L:") != nil) {
+    if (Int64(suf.count) >= 3 && (stringEqAt(suf, 0, "#L:")) != nil) {
         return (xaeT21ParseData((parseLisp(sub(suf, 3, Int64(suf.count)))).0, true)).0
     } else {
         return nil
@@ -733,7 +733,7 @@ func xaeT21NormVecLen(_ kind: String, _ expr: Any?) -> String {
 private func xaeT21ChkNames(_ ns: Any?, _ tpset: Any?, _ texpr: Any?) -> Any? {
     if ns == nil {
         return true
-    } else if xaeLrTpP(tpset, ns.0) != nil {
+    } else if (xaeLrTpP(tpset, ns.0)) != nil {
         return xaeT21ChkNames(ns.1, tpset, texpr)
     } else {
         return xaeRaise("Type error: undeclared length variable " + ns.0 + " in " + xaeFormatSexp(texpr))
@@ -751,17 +751,17 @@ func xaeT21ChkLenScope(_ x: Any?, _ tpset: Any?, _ texpr: Any?) -> Any? {
 
 /// Extracts the base vector family head from a length-indexed descriptor prefix, or nil.
 private func xaeT21PfxKind(_ pt: String) -> String? {
-    if xaeStrPfxP(pt, "vecn:") != nil {
+    if (xaeStrPfxP(pt, "vecn:")) != nil {
         return "vec"
-    } else if xaeStrPfxP(pt, "f64vn:") != nil {
+    } else if (xaeStrPfxP(pt, "f64vn:")) != nil {
         return "f64-vec"
-    } else if xaeStrPfxP(pt, "i64vn:") != nil {
+    } else if (xaeStrPfxP(pt, "i64vn:")) != nil {
         return "i64-vec"
-    } else if xaeStrPfxP(pt, "f32vn:") != nil {
+    } else if (xaeStrPfxP(pt, "f32vn:")) != nil {
         return "f32-vec"
-    } else if xaeStrPfxP(pt, "i32vn:") != nil {
+    } else if (xaeStrPfxP(pt, "i32vn:")) != nil {
         return "i32-vec"
-    } else if xaeStrPfxP(pt, "u8vn:") != nil {
+    } else if (xaeStrPfxP(pt, "u8vn:")) != nil {
         return "u8-vec"
     } else {
         return nil
@@ -784,7 +784,7 @@ func xaeT21VlinPtP(_ pt: Any?) -> Bool {
         xaeT21PfxKind(pt) != nil &&
         ({
             let suf = xaeT21PtSuffix(pt)
-            return (Int64(suf.count) >= 3 && stringEqAt(suf, 0, "#L:") != nil)
+            return (Int64(suf.count) >= 3 && (stringEqAt(suf, 0, "#L:")) != nil)
         }()) != nil)
 }
 
@@ -793,7 +793,7 @@ func xaeT21VlinPtKind(_ pt: Any?) -> String? {
     if !stringp(pt) {
         return nil
     } else {
-        let inner = (xaeStrPfxP(pt, "opt:") != nil ? sub(pt, 4, Int64(pt.count)) : pt)
+        let inner = ((xaeStrPfxP(pt, "opt:")) != nil ? sub(pt, 4, Int64(pt.count)) : pt)
         if xaeT21VlinPtP(inner) {
             return xaeT21PfxKind(inner)
         } else {
@@ -807,7 +807,7 @@ func xaeT21VlinPtLin(_ pt: Any?) -> Any? {
     if !stringp(pt) {
         return nil
     } else {
-        let inner = (xaeStrPfxP(pt, "opt:") != nil ? sub(pt, 4, Int64(pt.count)) : pt)
+        let inner = ((xaeStrPfxP(pt, "opt:")) != nil ? sub(pt, 4, Int64(pt.count)) : pt)
         if xaeT21VlinPtP(inner) {
             return xaeT21DescParse(xaeT21PtSuffix(inner))
         } else {
@@ -1005,7 +1005,7 @@ private func xaeT21PtOccs(_ idx: Int64, _ pt: Any?) -> Any? {
             return [[idx, nil, lin, optp]]
         } else if xaeT12LenvarPtP(inn) != nil {
             return [[idx, nil, xaeT12LenvarVar(inn), optp]]
-        } else if (!(optp != nil) && xaeStrPfxP(pt, "rec:") != nil) {
+        } else if (!(optp != nil) && (xaeStrPfxP(pt, "rec:")) != nil) {
             let parsed = parseLisp(sub(pt, 4, Int64(pt.count)))
             if (pairp(parsed) && xaeT15RecordFormP(parsed.0) != nil) {
                 return xaeT21RecFieldOccs(idx, xaeT15ParseRecord(parsed.0)[1], nil)
@@ -1321,7 +1321,7 @@ func xaeT21RtLenvar(_ rt: Any?, _ pts: Any?, _ vals: Any?) -> Any? {
             return ["xae-vlin-ret", xaeT21VlinPtKind(rt), xaeT21EvalLin(rlin, vmap), xaeStrPfxP(rt, "opt:")]
         } else if (stringp(rt) &&
             ({
-                let inn = (xaeStrPfxP(rt, "opt:") != nil ? sub(rt, 4, Int64(rt.count)) : rt)
+                let inn = ((xaeStrPfxP(rt, "opt:")) != nil ? sub(rt, 4, Int64(rt.count)) : rt)
                 return xaeT12LenvarPtP(inn)
             }()) != nil) {
             let optp = xaeStrPfxP(rt, "opt:")

@@ -2221,6 +2221,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
           (al_equal(tok, "!unique") ||
             al_equal(tok, "!vec") ||
             al_equal(tok, "!map") ||
+            al_equal(tok, "!record") ||
             al_equal(tok, "!i64-vec") ||
             al_equal(tok, "!f64-vec") ||
             al_equal(tok, "!f32-vec") ||
@@ -2839,7 +2840,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 /// 11:bor-bin (Wave-T18 exported `&` borrow masks)
 /// Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 [[nodiscard]] std::string xal_sig_scanner_ver() {
-  return "xsg8-scan-v9";
+  return "xsg8-scan-v10";
 }
 
 /// Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.

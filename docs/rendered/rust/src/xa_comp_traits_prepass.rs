@@ -290,7 +290,7 @@ pub fn xa_scan_pre_ho_loop(stk: Val, best: Val) -> Val {
                     (hn == "pmap-vec") ||
                     (hn == "map-fold")) {
                     xa_scan_pre_ho_loop(xa_scan_pre_push_lex(args, lex, rem), (if (best < 2) { 2 } else { best }))
-                } else if (!(xa_sb_has_p(hd.to_string(), lex)).is_none()) {
+                } else if (!((xa_sb_has_p(hd.to_string(), lex)).is_none())) {
                     xa_scan_pre_ho_loop(xa_scan_pre_push_lex(args, lex, rem), (if (best < 2) { 2 } else { best }))
                 } else if (hn == "lambda") {
                     if pairp(args) {
@@ -942,7 +942,7 @@ pub fn xa_scan_record_fntype(fname: Val, ptypes: Val, rtype: Val, hastyp: Val, m
     let st = (if tt.is_none() { None } else { head(tail(tt)) });
     if (al_truthy(&(hastyp)) || (!(rtype == 0))) {
         xa_cmod_set_typtbl(mod_, vec![xa_sb_put(fname, cons(ptypes, rtype), ft), st])
-    } else if ((!ft.is_none()) && (!(xa_sb_get(fname, ft)).is_none())) {
+    } else if ((!ft.is_none()) && (!((xa_sb_get(fname, ft)).is_none()))) {
         xa_cmod_set_typtbl(mod_, vec![xa_sb_put(fname, cons(ptypes, 0), ft), st])
     } else {
         mod_
@@ -1428,7 +1428,7 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
                 (((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-") ||
                     ((low.len() >= 8) &&
                         ((&low[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-"))) &&
-                (!(xa_sb_get(fname, xa_cmod_xcmfuns(mod_))).is_none())) {
+                (!((xa_sb_get(fname, xa_cmod_xcmfuns(mod_))).is_none()))) {
                 panic!("{}", "Sandbox forbids redefining stdlib/internal functions");
             } else {
                 true
@@ -1685,11 +1685,11 @@ pub fn xa_free_vars_loop(stk: Val, outer: Val, fset: Val, forder: Val) -> Val {
 
 /// Records a symbol as free if unbound locally (ignoring unshadowed `t`/`nil` constants) and not yet collected.
 pub fn xa_free_var_sym(nm: Val, bnd: Val, rem: Val, outer: Val, fset: Val, forder: Val) -> Val {
-    if (xa_sb_has_p(nm, bnd)).is_none().is_none() {
+    if ((xa_sb_has_p(nm, bnd)).is_none()).is_none() {
         xa_free_vars_loop(rem, outer, fset, forder)
     } else if (((nm == "t") || (nm == "nil")) && (xa_sb_has_p(nm, outer)).is_none()) {
         xa_free_vars_loop(rem, outer, fset, forder)
-    } else if (xa_sb_has_p(nm, fset)).is_none().is_none() {
+    } else if ((xa_sb_has_p(nm, fset)).is_none()).is_none() {
         xa_free_vars_loop(rem, outer, fset, forder)
     } else {
         let nfset = xa_avl_put(nm, true, fset);
@@ -1965,7 +1965,7 @@ pub fn xa_intersect_sets(names: Val, s2: Val, acc: Val) -> Val {
         acc
     } else {
         let nm = head(names);
-        if (xa_sb_has_p(nm, s2)).is_none().is_none() {
+        if ((xa_sb_has_p(nm, s2)).is_none()).is_none() {
             xa_intersect_sets(tail(names), s2, xa_avl_put(nm, true, acc))
         } else {
             xa_intersect_sets(tail(names), s2, acc)
@@ -2942,7 +2942,7 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
             None
         } else {
             let hn = hd.to_string();
-            if ((!(xa_sb_has_p(hn, pfix)).is_none()) || al_truthy(&(xa_sb_has_p(hn, funs)))) {
+            if ((!((xa_sb_has_p(hn, pfix)).is_none())) || al_truthy(&(xa_sb_has_p(hn, funs)))) {
                 None
             } else {
                 al_or(
@@ -3025,7 +3025,7 @@ pub fn xa_fp_build_exp_set(exps: Val, set_2: Val) -> Val {
 /// Decides whether a function has closed call sites (local or unexported in whole-program build) eligible
 /// for fixparam inference.
 pub fn xa_fp_can_seed_p(fn_: Val, mod_: Val, hasexps: Val, expset: Val) -> Val {
-    if (al_truthy(&(hasexps)) && (xa_sb_has_p(fn_, expset)).is_none().is_none()) {
+    if (al_truthy(&(hasexps)) && ((xa_sb_has_p(fn_, expset)).is_none()).is_none()) {
         None
     } else {
         let lhit = xa_sb_get(fn_, xa_cmod_xcmlocals(mod_));

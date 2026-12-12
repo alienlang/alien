@@ -1117,13 +1117,13 @@ private fun xavRunRslotsUbndUnitTests(rtA: List<Any?>): Any? {
             xavRsGet(xavRslotsMerge(n0, 0L), -16L) == "nfx-nil" &&
             xavRsGet(xavRslotsMerge(n19, f19), -168L) == "nfx-nil" &&
             xavRsGet(xavRslotsMerge(n39, f39), -328L) == "nfx-nil" &&
-            xavAmirRslotsHasGcP(d0, true, true, 1L) != null &&
-            xavAmirRslotsHasGcP(cl0, true, true, 1L) != null &&
-            !(xavAmirRslotsHasGcP(n0, true, true, 1L) != null)) -> {
+            (xavAmirRslotsHasGcP(d0, true, true, 1L)) != null &&
+            (xavAmirRslotsHasGcP(cl0, true, true, 1L)) != null &&
+            !((xavAmirRslotsHasGcP(n0, true, true, 1L)) != null)) -> {
             return Pair(null, "rslots unit failed: packed 'clob/'adr/'nfx-nil lattice or GC-slot check mismatch")
         }
         !(xavRsGet(c0, -16L) == "custom" &&
-            xavAmirRslotsHasGcP(c0, true, true, 1L) != null &&
+            (xavAmirRslotsHasGcP(c0, true, true, 1L)) != null &&
             (xavRsGet(xavRslotsMerge(f39, c39), -328L)) == null &&
             (xavRsGet(xavRslotsDropFx(f19), -168L)) == null) -> {
             return Pair(null, "rslots unit failed: unknown tag overflow or drop-fx mismatch")
@@ -1182,7 +1182,7 @@ private fun xavRunPolNegLoop(cases: List<Any?>, rtA: List<Any?>, rtB: List<Any?>
             ok != null -> {
                 return Triple(null, cnt, "V1 policy negative unexpectedly passed: " + nm)
             }
-            !(xavStrContainsP(msg, want) != null) -> {
+            !((xavStrContainsP(msg, want)) != null) -> {
                 return Triple(null, cnt, "V1 policy negative wrong reason: " + nm + " (want \"" + want + "\", got \"" + msg + "\")")
             }
             else -> {

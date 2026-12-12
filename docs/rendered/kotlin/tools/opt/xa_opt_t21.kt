@@ -405,7 +405,7 @@ fun xaoT21LenHeadP(p0: Any?, tpset: Any?, epset: Any?): Boolean {
     return (pairp(p0) &&
         xaoProperListP(p0) != null &&
         xaoT21LenOpSymP(p0.first) &&
-        !(xaoRetMentionsResultWithP(p0, tpset, epset) != null))
+        !((xaoRetMentionsResultWithP(p0, tpset, epset)) != null))
 }
 
 // Recognize a length-slot token (literal, symbol, or `+`/`-`/`*` compound length) for union-vs-predicate disambiguation.

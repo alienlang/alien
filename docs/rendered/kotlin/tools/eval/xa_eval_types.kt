@@ -133,7 +133,7 @@ fun xaeAliasRefsLoop(texpr: Any?, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeStr
         xaeT15RecordFormP(texpr) != null -> {
             return xaeT15AliasRefsRecord(texpr, tpset, smap, acc)
         }
-        xaeT12RefineP(texpr, smap, tpset) != null -> {
+        (xaeT12RefineP(texpr, smap, tpset)) != null -> {
             return xaeAliasRefsLoop(texpr.first, tpset, smap, acc)
         }
         (pairp(texpr) &&
@@ -397,7 +397,7 @@ fun xaeValidateTypeExpr(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, inta
                     xaeT15RecordHeadP(s) != null -> {
                         return xaeT15ValidateRecord(texpr, smap, tpset, effset, intarg, isb, 0L)
                     }
-                    xaeT12RefineP(texpr, smap, tpset) != null -> {
+                    (xaeT12RefineP(texpr, smap, tpset)) != null -> {
                         return xaeT12ValidateRefine(texpr, smap, tpset, effset)
                     }
                     (isb != null && intarg != null) -> {
@@ -408,7 +408,7 @@ fun xaeValidateTypeExpr(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, inta
                             n == 1L -> {
                                 return xaeValidateTypeExpr(args.first, smap, tpset, effset, true, null)
                             }
-                            xaeVecLenFormP(args, n, "!vec") != null -> {
+                            (xaeVecLenFormP(args, n, "!vec")) != null -> {
                                 xaeT21ChkLenScope(cadr(args), tpset, texpr)
                                 return xaeValidateTypeExpr(args.first, smap, tpset, effset, true, null)
                             }
@@ -425,7 +425,7 @@ fun xaeValidateTypeExpr(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, inta
                         }
                     }
                     (isb != null && xaeTypedVecHeadP(s) != null) -> {
-                        if (xaeTypedVecLenFormP(args, n, "!" + s) != null) {
+                        if ((xaeTypedVecLenFormP(args, n, "!" + s)) != null) {
                             return xaeT21ChkLenScope(args.first, tpset, texpr)
                         } else {
                             return xaeRaise("Type error: uniqueness annotation !" + s + " cannot be parameterized")
@@ -439,7 +439,7 @@ fun xaeValidateTypeExpr(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, inta
                             n == 1L -> {
                                 return xaeValidateTypeExpr(args.first, smap, tpset, effset, true, null)
                             }
-                            xaeVecLenFormP(args, n, "vec") != null -> {
+                            (xaeVecLenFormP(args, n, "vec")) != null -> {
                                 xaeT21ChkLenScope(cadr(args), tpset, texpr)
                                 return xaeValidateTypeExpr(args.first, smap, tpset, effset, true, null)
                             }
@@ -449,7 +449,7 @@ fun xaeValidateTypeExpr(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, inta
                         }
                     }
                     xaeTypedVecHeadP(s) != null -> {
-                        if (xaeTypedVecLenFormP(args, n, s) != null) {
+                        if ((xaeTypedVecLenFormP(args, n, s)) != null) {
                             return xaeT21ChkLenScope(args.first, tpset, texpr)
                         } else {
                             return xaeRaise("Type error: type " + s + " expects 0 type arguments, got " + n.toString())
@@ -550,7 +550,7 @@ fun xaeValidateTypeExpr(texpr: Any?, smap: Any?, tpset: Any?, effset: Any?, inta
                                     )
                                 }
                             }
-                            xaeT15AssocProjValidP(s, args, smap, tpset, effset) != null -> {
+                            (xaeT15AssocProjValidP(s, args, smap, tpset, effset)) != null -> {
                                 return true
                             }
                             xaeKnownTypeSymP(hd) != null -> {
@@ -657,21 +657,21 @@ fun xaeSubstEff(eff: Any?, submap: Any?): Any? {
 fun xaeAliasEffItemOkP(x: Any?, pureOk: Boolean): Boolean {
     return (symbolp(x) &&
         x != null &&
-        run {
+        (run {
             val raw = x.toString()
             val n = raw.length
             (n > 1L &&
                 raw[0] == 33L &&
                 stringFind(raw, "/", 0L) < 0L &&
-                run {
+                (run {
                     val low = stringDowncase(sub(raw, 1L, n))
                     if (low == "pure") {
                         pureOk
                     } else {
                         (xaeCapNameValidP(low) != null || !(xaeTypeFbipBaseP(low) != null))
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // True when every element of an effect list is a non-`!pure` effect item (shape of `(!io !e)`).
@@ -814,7 +814,7 @@ fun xaeExpandTypeIn(texpr: Any?, smap: Any?, tpset: Any?, submap: Any?, visiting
                     xaeT15RecordFormP(texpr) != null -> {
                         return xaeT15ExpandRecordIn(texpr, smap, tpset, submap, visiting, b0)
                     }
-                    xaeT12RefineP(texpr, smap, tpset) != null -> {
+                    (xaeT12RefineP(texpr, smap, tpset)) != null -> {
                         val (eb, bsz, b1) = xaeExpandTypeIn(texpr.first, smap, tpset, submap, visiting, b0)
                         return Triple(xaeT12RefineMerge(eb, cadr(texpr), cddr(texpr), smap, tpset), bsz + 1L, b1)
                     }
@@ -861,7 +861,7 @@ fun xaeExpandTypeIn(texpr: Any?, smap: Any?, tpset: Any?, submap: Any?, visiting
                     hs == "dyn" -> {
                         return xaeT18bExpandDynIn(texpr, smap, tpset, submap, visiting, b0)
                     }
-                    (xaeEffArgShapeP(hd) != null && !(xaeT21aQualNtHeadP(hd, smap) != null)) -> {
+                    (xaeEffArgShapeP(hd) != null && !((xaeT21aQualNtHeadP(hd, smap)) != null)) -> {
                         val se = xaeSubstEffElems(texpr, submap, null)
                         val sz = if (pairp(se)) 1L + xaeProperListLenLoop(se, 0L) else 1L
                         if (budget < sz) {
@@ -1285,7 +1285,7 @@ fun xaeTypeExprListP(xs: Any?, smap: Any?, tpset: Any?): Any? {
         xs == null -> {
             return true
         }
-        (pairp(xs) && xaeTypeExprP(xs.first, smap, tpset) != null) -> {
+        (pairp(xs) && (xaeTypeExprP(xs.first, smap, tpset)) != null) -> {
             return xaeTypeExprListP(xs.second, smap, tpset)
         }
         else -> {
@@ -1325,20 +1325,20 @@ fun xaeTypeExprP(expr: Any?, smap: Any?, tpset: Any?): Any? {
                 xaeT15RecordHeadP(s) != null -> {
                     return xaeT15RecordTypeExprP(expr, smap, tpset)
                 }
-                xaeT12RefineP(expr, smap, tpset) != null -> {
+                (xaeT12RefineP(expr, smap, tpset)) != null -> {
                     return xaeTypeExprP(expr.first, smap, tpset)
                 }
                 (isBang != null && s == "vec") -> {
                     return ((n == 1L || (n == 2L && xaeVecLenOkP(cadr(args)) != null)) &&
-                        xaeTypeExprP(args.first, smap, tpset) != null)
+                        (xaeTypeExprP(args.first, smap, tpset)) != null)
                 }
                 (isBang != null && s == "map") -> {
-                    return (n == 2L && xaeTypeExprListP(args, smap, tpset) != null)
+                    return (n == 2L && (xaeTypeExprListP(args, smap, tpset)) != null)
                 }
                 (isBang != null && xaeTypedVecHeadP(s) != null) -> {
                     return (n == 1L && xaeVecLenOkP(args.first) != null)
                 }
-                ((isBang != null || xaeT21aSymAmpP(hd) != null) && xaeT21aQualNtHeadP(hd, smap) != null) -> {
+                ((isBang != null || xaeT21aSymAmpP(hd) != null) && (xaeT21aQualNtHeadP(hd, smap)) != null) -> {
                     val nt = sub(rawS, 1L, rawS.length)
                     val ar = xaeLookupTdeclArity(nt, smap)
                     return (ar != null && ar > 0L && n == ar && xaeTargListP(args, smap, tpset))
@@ -1348,44 +1348,44 @@ fun xaeTypeExprP(expr: Any?, smap: Any?, tpset: Any?): Any? {
                 }
                 s == "vec" -> {
                     return ((n == 1L || (n == 2L && xaeVecLenOkP(cadr(args)) != null)) &&
-                        xaeTypeExprP(args.first, smap, tpset) != null)
+                        (xaeTypeExprP(args.first, smap, tpset)) != null)
                 }
                 xaeTypedVecHeadP(s) != null -> {
                     return (n == 1L && xaeVecLenOkP(args.first) != null)
                 }
                 (s == "list" || s == "pvec" || s == "?" || s == "future") -> {
-                    return (n == 1L && xaeTypeExprP(args.first, smap, tpset) != null)
+                    return (n == 1L && (xaeTypeExprP(args.first, smap, tpset)) != null)
                 }
                 (s == "map" || s == "pair") -> {
-                    return (n == 2L && xaeTypeExprListP(args, smap, tpset) != null)
+                    return (n == 2L && (xaeTypeExprListP(args, smap, tpset)) != null)
                 }
                 s == "pid" -> {
-                    return (n == 1L && xaeTypeExprP(args.first, smap, tpset) != null)
+                    return (n == 1L && (xaeTypeExprP(args.first, smap, tpset)) != null)
                 }
                 s == "or" -> {
                     return (n >= 2L &&
                         xaeUnionHasNonnilP(args) &&
-                        xaeTypeExprListP(xaeUnionNonnilMembers(args, null), smap, tpset) != null)
+                        (xaeTypeExprListP(xaeUnionNonnilMembers(args, null), smap, tpset)) != null)
                 }
                 (s == "values" || s == "tuple") -> {
-                    return (n >= 1L && xaeTypeExprListP(args, smap, tpset) != null)
+                    return (n >= 1L && (xaeTypeExprListP(args, smap, tpset)) != null)
                 }
                 s == "struct" -> {
-                    return (n == 1L && xaeTypeExprP(args.first, smap, tpset) != null)
+                    return (n == 1L && (xaeTypeExprP(args.first, smap, tpset)) != null)
                 }
                 s == "dyn" -> {
                     return xaeT18bDynTypeExprP(args, smap, tpset)
                 }
                 (s == "fn" || s == "function") -> {
-                    return ((n == 2L || (n == 3L && xaeFnEffShapeP(nth(2L, args)) != null)) &&
+                    return ((n == 2L || (n == 3L && (xaeFnEffShapeP(nth(2L, args))) != null)) &&
                         xaeProperListLenLoop(args.first, 0L) >= 0L &&
-                        xaeTypeExprListP(args.first, smap, tpset) != null &&
-                        xaeTypeExprP(cadr(args), smap, tpset) != null)
+                        (xaeTypeExprListP(args.first, smap, tpset)) != null &&
+                        (xaeTypeExprP(cadr(args), smap, tpset)) != null)
                 }
                 else -> {
                     val ar = xaeLookupTdeclArity(rawS, smap)
                     return ((ar != null && ar > 0L && n == ar && xaeTargListP(args, smap, tpset)) ||
-                        xaeT15AssocProjShapeP(rawS, args, smap, tpset) != null)
+                        (xaeT15AssocProjShapeP(rawS, args, smap, tpset)) != null)
                 }
             }
         }
@@ -1406,7 +1406,7 @@ fun xaeTargListP(xs: Any?, smap: Any?, tpset: Any?): Boolean {
             (xs.first == null ||
                 xaeEffArgShapeP(xs.first) != null ||
                 xaeEffListShapeP(xs.first) != null ||
-                xaeTypeExprP(xs.first, smap, tpset) != null)) -> {
+                (xaeTypeExprP(xs.first, smap, tpset)) != null)) -> {
             return xaeTargListP(xs.second, smap, tpset)
         }
         else -> {
@@ -1517,7 +1517,7 @@ fun xaeOrMembersTypeP(xs: Any?, smap: Any?, tpset: Any?): Boolean {
         xaeOrHeadP(xs.first) -> {
             return (xaeOrTypeExprP(xs.first, smap, tpset) && xaeOrMembersTypeP(xs.second, smap, tpset))
         }
-        xaeTypeExprP(xs.first, smap, tpset) != null -> {
+        (xaeTypeExprP(xs.first, smap, tpset)) != null -> {
             return xaeOrMembersTypeP(xs.second, smap, tpset)
         }
         else -> {
@@ -1598,7 +1598,7 @@ fun xaeSplitRetRefinementTp(rawret: Any?, smap: Any?, tpset: Any?): Any? {
                         ts == "pair" ||
                         ts == "future") -> {
                         if ((hasRes != null || (xaeRetPredHeadP(p0) != null && !(xaeOrTypeExprP(p0, smap, tpset)))) &&
-                            !(xaeT12CtrSpecP(rawret, smap, tpset) != null)) {
+                            !((xaeT12CtrSpecP(rawret, smap, tpset)) != null)) {
                             return Pair(t0, p0)
                         } else {
                             return Pair(rawret, null)
@@ -1609,7 +1609,7 @@ fun xaeSplitRetRefinementTp(rawret: Any?, smap: Any?, tpset: Any?): Any? {
                         when {
                             (ar != null && ar > 0L) -> {
                                 when {
-                                    (ar == 1L && !(hasRes != null) && xaeTypeExprP(p0, smap, tpset) != null) -> {
+                                    (ar == 1L && !(hasRes != null) && (xaeTypeExprP(p0, smap, tpset)) != null) -> {
                                         return Pair(rawret, null)
                                     }
                                     hasRes != null -> {
@@ -1620,7 +1620,7 @@ fun xaeSplitRetRefinementTp(rawret: Any?, smap: Any?, tpset: Any?): Any? {
                                     }
                                 }
                             }
-                            xaeTypeExprP(rawret, smap, tpset) != null -> {
+                            (xaeTypeExprP(rawret, smap, tpset)) != null -> {
                                 return Pair(rawret, null)
                             }
                             else -> {
@@ -2094,7 +2094,7 @@ fun xaeNormSymTypeIn(s: String, smap: Any?): Any? {
 
 // Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 fun xaeStrPfxP(s: Any?, pfx: String): Boolean {
-    return (stringp(s) && stringEqAt(s, 0L, pfx) != null)
+    return (stringp(s) && (stringEqAt(s, 0L, pfx)) != null)
 }
 
 // Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
@@ -2270,7 +2270,7 @@ fun xaeNormType(typ0: Any?, tpset: Any?, smap: Any?): Any? {
                 hs == "record" -> {
                     return xaeT15NormRecord(typ, tpset, smap)
                 }
-                xaeT12RefineP(typ, smap, tpset) != null -> {
+                (xaeT12RefineP(typ, smap, tpset)) != null -> {
                     return xaeNormType(typ.first, tpset, smap)
                 }
                 hs == "vec" -> {
@@ -2420,7 +2420,7 @@ fun xaeLamRetMarker(typ0: Any?, tpset: Any?, smap: Any?): Any? {
             }
             else -> {
                 val pts = xaeNormTypesList(slots, tpset, smap, null)
-                if (xaeListAllP(xaePtTrivialP, pts) != null) {
+                if ((xaeListAllP(xaePtTrivialP, pts)) != null) {
                     return null
                 } else {
                     return Pair("mv", pts)
@@ -2485,7 +2485,7 @@ fun xaeRawStructFieldsOkP(v: List<Any?>, i: Long, nf: Long, rkind: String): Bool
 
 // Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard.
 fun xaeUnionOkP(ms: Any?, v: Any?, smap: Any?): Boolean {
-    return (pairp(ms) && (xaeTypeOkP(ms.first, v, smap) != null || xaeUnionOkP(ms.second, v, smap)))
+    return (pairp(ms) && ((xaeTypeOkP(ms.first, v, smap)) != null || xaeUnionOkP(ms.second, v, smap)))
 }
 
 // Joins union member names with " | " so a failed union guard can name every accepted alternative.
@@ -2598,7 +2598,7 @@ fun xaeTypeOkP(pt: Any?, v: Any?, smap: Any?): Any? {
             return xaeUnionOkP(pt.second, v, smap)
         }
         xaeOptPtP(pt) -> {
-            return (v == null || xaeTypeOkP(pt.second, v, smap) != null)
+            return (v == null || (xaeTypeOkP(pt.second, v, smap)) != null)
         }
         pairp(pt) -> {
             val st = smap[pt.first]
@@ -2609,12 +2609,12 @@ fun xaeTypeOkP(pt: Any?, v: Any?, smap: Any?): Any? {
                 } else {
                     return (xaeRawStructP(v) != null &&
                         xaeRawStructRkind(v) == rk &&
-                        run {
+                        (run {
                             val iv = xaeRawStructInner(v)
                             (iv.size == (st.second + 1L) &&
                                 iv[0] == st.first &&
                                 xaeRawStructFieldsOkP(iv, 1L, st.second, rk))
-                        } != null)
+                        }) != null)
                 }
             } else {
                 val dt = smap[pt.second]
@@ -2623,10 +2623,10 @@ fun xaeTypeOkP(pt: Any?, v: Any?, smap: Any?): Any? {
                 } else {
                     return (xaePlainVecP(v) != null &&
                         v.size >= 1L &&
-                        run {
+                        (run {
                             val tg = v[0]
                             (numberp(tg) && xaeFix61p(tg) != null && tg >= dt.first && tg < (dt.first + dt.second))
-                        } != null)
+                        }) != null)
                 }
             }
         }
@@ -2777,7 +2777,7 @@ fun xaeCheckPtypes(pts: Any?, vals: Any?, smap: Any?, cname: Any?): Any? {
         val pt = pts.first
         val v = vals.first
         when {
-            (pt == 0L || (pt == 1L && fixnump(v) != null) || xaeTypeOkP(pt, v, smap) != null) -> {
+            (pt == 0L || (pt == 1L && fixnump(v) != null) || (xaeTypeOkP(pt, v, smap)) != null) -> {
                 return xaeCheckPtypes(pts.second, vals.second, smap, cname)
             }
             pt == 1L -> {
@@ -2811,7 +2811,7 @@ fun xaeCheckLamPtypes(names: Any?, pts: Any?, vals: Any?, smap: Any?): Any? {
         (pts == null || vals == null || !pairp(names)) -> {
             return true
         }
-        xaeTypeOkP(pts.first, vals.first, smap) != null -> {
+        (xaeTypeOkP(pts.first, vals.first, smap)) != null -> {
             return xaeCheckLamPtypes(names.second, pts.second, vals.second, smap)
         }
         else -> {
@@ -2848,7 +2848,7 @@ fun xaeCheckMvSlots(pts: Any?, mvals: Any?, idx: Long, smap: Any?, acc: Any?): A
     } else {
         val v = if (pairp(mvals)) mvals.first else null
         val rest = if (pairp(mvals)) mvals.second else null
-        if (xaeTypeOkP(pts.first, v, smap) != null) {
+        if ((xaeTypeOkP(pts.first, v, smap)) != null) {
             return xaeCheckMvSlots(pts.second, rest, idx + 1L, smap, Pair(v, acc))
         } else {
             return xaeRaiseNonl("Type error: lambda return slot " + idx.toString() + " failed runtime type check")
@@ -2871,7 +2871,7 @@ fun xaeCheckRets(pend: Any?, v: Any?, smap: Any?, cname: Any?): Any? {
             }
             xaeLamPtP(pt) -> {
                 val sv = xaeSingle(v)
-                if (xaeTypeOkP(pt.second, sv, smap) != null) {
+                if ((xaeTypeOkP(pt.second, sv, smap)) != null) {
                     return xaeCheckRets(pend.second, sv, smap, cname)
                 } else {
                     return xaeRaiseNonl("Type error: lambda return failed runtime type check")
@@ -2880,7 +2880,7 @@ fun xaeCheckRets(pend: Any?, v: Any?, smap: Any?, cname: Any?): Any? {
             else -> {
                 val sv = xaeSingle(v)
                 when {
-                    xaeTypeOkP(pt, sv, smap) != null -> {
+                    (xaeTypeOkP(pt, sv, smap)) != null -> {
                         return xaeCheckRets(pend.second, sv, smap, cname)
                     }
                     (pt == 1L || pt == "opt:i64") -> {
@@ -2944,7 +2944,7 @@ fun xaeEvalSeqRtD(body: Any?, lenv: Any?, cgenv: Any?, rt: Any?, cname: Any?, d:
                 return xaeEvalSeqD(body, lenv, g1, d)
             }
         }
-        xaeDepthLimitM(d, cgenv) != null -> {
+        (xaeDepthLimitM(d, cgenv)) != null -> {
             return xaeRaise("Maximum recursion depth exceeded")
         }
         else -> {
@@ -3121,7 +3121,7 @@ fun xaeDefstructRawFields(r2: Any?, tpset: Any?, smap: Any?): Any? {
                     (symbolp(f0.first) &&
                         pairp(f0.second) &&
                         cddr(f0) == null &&
-                        xaeFieldTexprP(cadr(f0), tpset, smap) != null) -> {
+                        (xaeFieldTexprP(cadr(f0), tpset, smap)) != null) -> {
                         listOf(f0)
                     }
                     else -> {
@@ -3556,7 +3556,7 @@ fun xaeGslotDesc(texpr: Any?, tparams: Any?): Any? {
                 }
                 h == "tuple" -> {
                     val ds = xaeGslotDescsOf(`as`, tparams, null)
-                    if (xaeListAllP({ d -> d == -1L }, ds) != null) {
+                    if ((xaeListAllP({ d -> d == -1L }, ds)) != null) {
                         return -1L
                     } else {
                         return Pair("tup", ds)
@@ -4671,7 +4671,7 @@ private fun xaeT15InferCallRawTy(h: String, args: Any?, env: Any?, ctx: Any?): A
                         val tpset = xaeTparamSet(tps, emptyMap())
                         val atys = xaeT15InferArgTys(args, env, ctx, null)
                         val (ok, b1) = xaeT15MatchTyList(sig[2], atys, tpset, smap, emptyMap())
-                        if (ok != null && sig[3] != null && xaeT15AllTpsBoundP(tps, b1) != null) {
+                        if (ok != null && sig[3] != null && (xaeT15AllTpsBoundP(tps, b1)) != null) {
                             return xaeT15SubstAndProj(sig[3], b1, ctx, 0L)
                         } else {
                             return null
@@ -4684,7 +4684,7 @@ private fun xaeT15InferCallRawTy(h: String, args: Any?, env: Any?, ctx: Any?): A
                     val tpset = xaeTparamSet(tps, emptyMap())
                     val atys = xaeT15InferArgTys(args, env, ctx, null)
                     val (ok, b1) = xaeT15MatchTyList(msig[2], atys, tpset, smap, emptyMap())
-                    if (ok != null && msig[3] != null && xaeT15AllTpsBoundP(tps, b1) != null) {
+                    if (ok != null && msig[3] != null && (xaeT15AllTpsBoundP(tps, b1)) != null) {
                         return xaeT15SubstAndProj(msig[3], b1, ctx, 0L)
                     } else {
                         return null
@@ -4711,7 +4711,7 @@ private fun xaeT15InferCallRawTy(h: String, args: Any?, env: Any?, ctx: Any?): A
                 } -> {
                     return sym(xaeXatDvarOwner(sym(h), smap))
                 }
-                xaeT15rRawHookP(h, smap) != null -> {
+                (xaeT15rRawHookP(h, smap)) != null -> {
                     return xaeT15rRawHook(h, args, env, ctx)
                 }
                 h == "list" -> {
@@ -4883,7 +4883,7 @@ private fun xaeT15MatchNorm(ty: Any?, tpset: Any?, smap: Any?): Any? {
             xaeExpandType(ty, smap, tpset, emptyMap(), emptyMap())
         }
     }
-    if (xaeT12RefineP(et, smap, tpset) != null) {
+    if ((xaeT12RefineP(et, smap, tpset)) != null) {
         return et.first
     } else {
         return et
@@ -4968,7 +4968,7 @@ fun xaeT15StripBangTy(texpr: Any?): Any? {
     when {
         (symbolp(texpr) && texpr != null && xaeSymBangP(texpr) != null) -> {
             val s = stringDowncase(texpr.toString())
-            if (xaeCapNameValidP(sub(s, 1L, s.length)) != null || s == "!pure") {
+            if ((xaeCapNameValidP(sub(s, 1L, s.length))) != null || s == "!pure") {
                 return texpr
             } else {
                 return sym(sub(s, 1L, s.length))

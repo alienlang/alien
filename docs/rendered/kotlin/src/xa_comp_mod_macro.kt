@@ -183,7 +183,7 @@ fun xaUmacXamPreDigitsP(low: Any?, i: Any?, n: Any?): Any? {
 fun xaUmacXamPreP(s: Any?): Any? {
     val low = stringDowncase(s)
     val n = low.length
-    return (n >= 10L && sub(low, 0L, 7L) == "__xam_p" && xaUmacXamPreDigitsP(low, 7L, n) != null)
+    return (n >= 10L && sub(low, 0L, 7L) == "__xam_p" && (xaUmacXamPreDigitsP(low, 7L, n)) != null)
 }
 
 // Check whether a symbol violates the reserved `__xam_` namespace (optionally allowing `__xam_p*` placeholders).
@@ -200,7 +200,7 @@ fun xaUmacChkNoXamIn(stk: Any?, allowPre: Any?): Any? {
         val rem = stk.second
         when {
             symbolp(e) -> {
-                if (xaUmacXamBadP(e.toString(), allowPre) != null) {
+                if ((xaUmacXamBadP(e.toString(), allowPre)) != null) {
                     error("Forbidden internal macro symbol in user code: " + e.toString())
                 } else {
                     return xaUmacChkNoXamIn(rem, allowPre)
@@ -335,7 +335,7 @@ fun xaUmacParseParamsLoop(ps: Any?, seen: Any?, fixed: Any?, mname: Any?): Any? 
                     pn == "t" ||
                     pn == "&rest" ||
                     xaUmacXamPfxP(pn) != null ||
-                    xaChkBadBindP(pn, null) != null) -> {
+                    (xaChkBadBindP(pn, null)) != null) -> {
                     error("Invalid defmacro rest parameter in " + mname)
                 }
                 (xaAvlGet(pn, seen)) != null -> {
@@ -364,7 +364,7 @@ fun xaUmacParseParamsLoop(ps: Any?, seen: Any?, fixed: Any?, mname: Any?): Any? 
                         } else {
                             val rn = stringDowncase(tl.first.toString())
                             when {
-                                (rn == "&rest" || xaUmacXamPfxP(rn) != null || xaChkBadBindP(rn, null) != null) -> {
+                                (rn == "&rest" || xaUmacXamPfxP(rn) != null || (xaChkBadBindP(rn, null)) != null) -> {
                                     error("Invalid &rest parameter name in defmacro " + mname)
                                 }
                                 (xaAvlGet(rn, seen)) != null -> {
@@ -376,7 +376,7 @@ fun xaUmacParseParamsLoop(ps: Any?, seen: Any?, fixed: Any?, mname: Any?): Any? 
                             }
                         }
                     }
-                    (xaUmacXamPfxP(pn) != null || xaChkBadBindP(pn, null) != null) -> {
+                    (xaUmacXamPfxP(pn) != null || (xaChkBadBindP(pn, null)) != null) -> {
                         error("Invalid defmacro parameter " + pn + " in " + mname)
                     }
                     (xaAvlGet(pn, seen)) != null -> {
@@ -541,7 +541,7 @@ private fun xaUmacMaxMgSym(x: Any?, best: Any?): Any? {
     val n = raw.length
     if (n > 6L && raw[0] == 95L && raw[1] == 95L) {
         val s = stringDowncase(raw)
-        if (stringEqAt(s, 0L, "__mg_") != null) {
+        if ((stringEqAt(s, 0L, "__mg_")) != null) {
             val v = xaUmacParseMgIdLoop(s, 5L, n, 0L)
             if (v > best) {
                 return v
@@ -840,7 +840,7 @@ fun xaUmacIndexHelpersIn(forms: Any?, vmap: Any?, tmap: Any?, allowPre: Any?): A
                     (xaDefHdrName(nth(1L, f))) != null) -> {
                     val sig = xaSplitDefunSig(f.second.second.second)
                     val nm = stringDowncase((xaDefHdrName(nth(1L, f))).toString())
-                    if (nth(2L, sig) != null || xaUmacXamBadP(nm, allowPre) != null) {
+                    if ((nth(2L, sig)) != null || (xaUmacXamBadP(nm, allowPre)) != null) {
                         return xaUmacIndexHelpersIn(forms.second, vmap, tmap, allowPre)
                     } else {
                         return xaUmacIndexHelpersIn(forms.second, xaAvlPut(nm, f, vmap), tmap, allowPre)
@@ -851,7 +851,7 @@ fun xaUmacIndexHelpersIn(forms: Any?, vmap: Any?, tmap: Any?, allowPre: Any?): A
                     (symbolp(nth(1L, f)) || (pairp(nth(1L, f)) && symbolp((nth(1L, f)).first)))) -> {
                     val hinfo = xaParseTypeHdr(nth(1L, f), "Type error")
                     val tn = nth(0L, hinfo)
-                    if (xaUmacXamBadP(tn, allowPre) != null) {
+                    if ((xaUmacXamBadP(tn, allowPre)) != null) {
                         return xaUmacIndexHelpersIn(forms.second, vmap, tmap, allowPre)
                     } else {
                         return xaUmacIndexHelpersIn(forms.second, vmap, xaAvlPut(tn, f, tmap), allowPre)
@@ -861,7 +861,7 @@ fun xaUmacIndexHelpersIn(forms: Any?, vmap: Any?, tmap: Any?, allowPre: Any?): A
                     (symbolp(nth(1L, f)) || (pairp(nth(1L, f)) && symbolp((nth(1L, f)).first)))) -> {
                     val hinfo = xaParseTypeHdr(nth(1L, f), "Struct error")
                     val sn = nth(0L, hinfo)
-                    if (xaUmacXamBadP(sn, allowPre) != null) {
+                    if ((xaUmacXamBadP(sn, allowPre)) != null) {
                         return xaUmacIndexHelpersIn(forms.second, vmap, tmap, allowPre)
                     } else {
                         val tpset = xaStrListToAvl(nth(2L, hinfo), null)
@@ -879,7 +879,7 @@ fun xaUmacIndexHelpersIn(forms: Any?, vmap: Any?, tmap: Any?, allowPre: Any?): A
                     (symbolp(nth(1L, f)) || (pairp(nth(1L, f)) && symbolp((nth(1L, f)).first)))) -> {
                     val hinfo = xaParseTypeHdr(nth(1L, f), "Data error")
                     val tn = nth(0L, hinfo)
-                    if (xaUmacXamBadP(tn, allowPre) != null) {
+                    if ((xaUmacXamBadP(tn, allowPre)) != null) {
                         return xaUmacIndexHelpersIn(forms.second, vmap, tmap, allowPre)
                     } else {
                         val v1 = xaAvlPut(tn + "-p", f, vmap)
@@ -1945,7 +1945,7 @@ fun xaMresOwners(ready: Any?, preMset: Any?, acc: Any?): Any? {
         return xaMresOwners(
             ready.second,
             preMset,
-            if (own == null || own.size == 0L || xaSbHasP(own, acc) != null) acc else xaAvlPut(own, true, acc)
+            if (own == null || own.size == 0L || (xaSbHasP(own, acc)) != null) acc else xaAvlPut(own, true, acc)
         )
     }
 }
@@ -2104,7 +2104,7 @@ fun xaUmacDigitsP(s: Any?, i: Any?, n: Any?): Any? {
 
 // True for `__xam_m<digits>`, the name of a compiled user macro (xa-umac-compile-one).
 fun xaUmacMacFnNameP(nm: Any?): Any? {
-    return (nm.size > 7L && sub(nm, 0L, 7L) == "__xam_m" && xaUmacDigitsP(nm, 7L, nm.size) != null)
+    return (nm.size > 7L && sub(nm, 0L, 7L) == "__xam_m" && (xaUmacDigitsP(nm, 7L, nm.size)) != null)
 }
 
 // True when `x` is a proper list headed by the symbol named `name` (lowercase).
@@ -2262,7 +2262,7 @@ fun xaUmacShdEx(x: Any?, bnd: Any?, snames: Any?, wk: Any?): Any? {
         val n = xaListLen(x)
         when {
             (hn == "let" || hn == "let*" || hn == "par-let") -> {
-                if (n >= 2L && xaUmacShdBndsOkP(nth(1L, x)) != null) {
+                if (n >= 2L && (xaUmacShdBndsOkP(nth(1L, x))) != null) {
                     return Pair(listOf(1L, x.first), xaUmacShdBwk(
                         nth(1L, x),
                         hn == "let*",
@@ -2276,7 +2276,7 @@ fun xaUmacShdEx(x: Any?, bnd: Any?, snames: Any?, wk: Any?): Any? {
             }
             hn == "lambda" -> {
                 if (n >= 2L &&
-                    xaUmacShdSymsP(nth(1L, x)) != null &&
+                    (xaUmacShdSymsP(nth(1L, x))) != null &&
                     !(n >= 3L && symbolp(nth(2L, x)) && (nth(2L, x)).toString() == "->")) {
                     return Pair(listOf(1L, x.first), Pair(listOf(1L, nth(1L, x)), xaUmacShdSeq(x.second.second, xaUmacShdBind(nth(1L, x), bnd), Pair(listOf(2L, n), wk))))
                 } else {
@@ -2308,7 +2308,7 @@ fun xaUmacShdEx(x: Any?, bnd: Any?, snames: Any?, wk: Any?): Any? {
                 xaBuiltinInfo(hn) != null) -> {
                 return Pair(listOf(
                     1L,
-                    if (xaStrInListP(hn, snames) != null && (xaAvlGet(hn, bnd)) == null) stringToSymbol("__xa_b_" + hn) else x.first
+                    if ((xaStrInListP(hn, snames)) != null && (xaAvlGet(hn, bnd)) == null) stringToSymbol("__xa_b_" + hn) else x.first
                 ), xaUmacShdSeq(x.second, bnd, Pair(listOf(2L, n), wk)))
             }
             else -> {
@@ -2357,14 +2357,14 @@ fun xaUmacShdArgbsP(bs: Any?): Any? {
             pairp(bs.first) &&
             xaProperListP(bs.first) != null &&
             xaListLen(bs.first) == 2L &&
-            run {
+            (run {
                 val e = nth(1L, bs.first)
-                ((xaUmacShdHeadP(e, "nth") != null || xaUmacShdHeadP(e, "__xam_drop") != null) &&
+                (((xaUmacShdHeadP(e, "nth")) != null || (xaUmacShdHeadP(e, "__xam_drop")) != null) &&
                     xaListLen(e) == 3L &&
                     numberp(nth(1L, e)) &&
                     symbolp(nth(2L, e)) &&
                     stringDowncase((nth(2L, e)).toString()) == "__xam_args")
-            } != null) -> {
+            }) != null) -> {
             return xaUmacShdArgbsP(bs.second)
         }
         else -> {
@@ -2397,10 +2397,10 @@ fun xaUmacShdMacfn(f: Any?, bnd: Any?, snames: Any?): Any? {
     } else {
         val `in` = nth(3L, e)
         val in2 = run {
-            if (xaUmacShdHeadP(`in`, "let") != null &&
+            if ((xaUmacShdHeadP(`in`, "let")) != null &&
                 xaListLen(`in`) == 3L &&
                 pairp(nth(1L, `in`)) &&
-                xaUmacShdArgbsP(nth(1L, `in`)) != null) {
+                (xaUmacShdArgbsP(nth(1L, `in`))) != null) {
                 listOf(`in`.first, xaUmacShdArgbs(nth(1L, `in`), bnd, snames, null), nth(2L, `in`))
             } else {
                 `in`
@@ -2540,8 +2540,8 @@ private fun xaUmacSymInRmetaP(s: Any?, rmeta: Any?): Any? {
                 }
                 if (cand2 != null) {
                     val rset = rmeta[0]
-                    return (xaSbHasP(raw, rset) != null ||
-                        (xaStrHasUpperP(raw, 0L, n) != null && xaSbHasP(stringDowncase(raw), rset) != null))
+                    return ((xaSbHasP(raw, rset)) != null ||
+                        ((xaStrHasUpperP(raw, 0L, n)) != null && (xaSbHasP(stringDowncase(raw), rset)) != null))
                 } else {
                     return null
                 }
@@ -2560,7 +2560,7 @@ private fun xaUmacMentionsFastSpine(x: Any?, rem: Any?, rmeta: Any?): Any? {
                 pairp(hd) -> {
                     return xaUmacMentionsFastSpine(hd, if (tl == null) rem else Pair(tl, rem), rmeta)
                 }
-                (symbolp(hd) && xaUmacSymInRmetaP(hd, rmeta) != null) -> {
+                (symbolp(hd) && (xaUmacSymInRmetaP(hd, rmeta)) != null) -> {
                     return true
                 }
                 else -> {
@@ -2568,7 +2568,7 @@ private fun xaUmacMentionsFastSpine(x: Any?, rem: Any?, rmeta: Any?): Any? {
                 }
             }
         }
-        (symbolp(x) && xaUmacSymInRmetaP(x, rmeta) != null) -> {
+        (symbolp(x) && (xaUmacSymInRmetaP(x, rmeta)) != null) -> {
             return true
         }
         rem == null -> {
@@ -2589,7 +2589,7 @@ fun xaUmacMentionsSpine(x: Any?, rem: Any?, rset: Any?): Any? {
                 pairp(hd) -> {
                     return xaUmacMentionsSpine(hd, Pair(x.second, rem), rset)
                 }
-                (symbolp(hd) && xaSbHasP(stringDowncase(hd.toString()), rset) != null) -> {
+                (symbolp(hd) && (xaSbHasP(stringDowncase(hd.toString()), rset)) != null) -> {
                     return true
                 }
                 else -> {
@@ -2597,7 +2597,7 @@ fun xaUmacMentionsSpine(x: Any?, rem: Any?, rset: Any?): Any? {
                 }
             }
         }
-        (symbolp(x) && xaSbHasP(stringDowncase(x.toString()), rset) != null) -> {
+        (symbolp(x) && (xaSbHasP(stringDowncase(x.toString()), rset)) != null) -> {
             return true
         }
         else -> {
@@ -2627,10 +2627,10 @@ private fun xaUmacPartitionFast(forms: Any?, rmeta: Any?, idx: Any?, skel: Any?,
                 (f.first == "defmacro" || stringDowncase(f.first.toString()) == "defmacro") &&
                 pairp(f.second) &&
                 symbolp(nth(1L, f)) &&
-                xaUmacSymInRmetaP(nth(1L, f), rmeta) != null) -> {
+                (xaUmacSymInRmetaP(nth(1L, f), rmeta)) != null) -> {
                 return xaUmacPartitionFast(forms.second, rmeta, idx, skel, work)
             }
-            xaUmacMentionsFastSpine(f, null, rmeta) != null -> {
+            (xaUmacMentionsFastSpine(f, null, rmeta)) != null -> {
                 return xaUmacPartitionFast(
                     forms.second,
                     rmeta,
@@ -2661,7 +2661,7 @@ fun xaUmacPartition(forms: Any?, rset: Any?, idx: Any?, skel: Any?, work: Any?):
                 (xaAvlGet(stringDowncase((nth(1L, f)).toString()), rset)) != null) -> {
                 return xaUmacPartition(forms.second, rset, idx, skel, work)
             }
-            xaUmacMentionsAny(listOf(f), rset) != null -> {
+            (xaUmacMentionsAny(listOf(f), rset)) != null -> {
                 return xaUmacPartition(
                     forms.second,
                     rset,
@@ -3185,8 +3185,8 @@ fun xaUmacDefHasSpecP(f: Any?): Any? {
     } else {
         val sig = xaSplitDefunSig(f.second.second.second)
         val cs = xaSplitDefunContracts(nth(4L, sig), null, null, null)
-        return (xaUmacParamsHaveRefP(nth(2L, f)) != null ||
-            (sig.first != null && xaUmacRetRefP(nth(1L, sig)) != null) ||
+        return ((xaUmacParamsHaveRefP(nth(2L, f))) != null ||
+            (sig.first != null && (xaUmacRetRefP(nth(1L, sig))) != null) ||
             (nth(0L, cs)) != null ||
             (nth(1L, cs)) != null ||
             (nth(2L, cs)) != null)
@@ -3232,7 +3232,7 @@ fun xaUmacAllSymsInLoop(stk: Any?, cmap: Any?, out: Any?): Any? {
         when {
             symbolp(e) -> {
                 val s = stringDowncase(e.toString())
-                if (xaSbHasP(s, cmap) != null) {
+                if ((xaSbHasP(s, cmap)) != null) {
                     return xaUmacAllSymsInLoop(rem, cmap, Pair(s, out))
                 } else {
                     return xaUmacAllSymsInLoop(rem, cmap, out)
@@ -3288,7 +3288,8 @@ fun xaUmacFilterLivePrivs(forms: Any?, cmap: Any?, dups: Any?, live: Any?, acc: 
         return reverse(acc)
     } else {
         val f = forms.first
-        if (xaUmacIsPrunableCandP(f, cmap, dups) != null && (xaAvlGet(xaUmacPrivDefName(f), live)) == null) {
+        if ((xaUmacIsPrunableCandP(f, cmap, dups)) != null &&
+            (xaAvlGet(xaUmacPrivDefName(f), live)) == null) {
             return xaUmacFilterLivePrivs(forms.second, cmap, dups, live, acc)
         } else {
             return xaUmacFilterLivePrivs(forms.second, cmap, dups, live, Pair(f, acc))
@@ -3378,7 +3379,7 @@ private fun xaUmacFwInvoke(hn: Any?, args: Any?, lex: Any?, ctx: Any?, st: Any?)
     val wmem = st[4]
     if (tot >= 200000L ||
         wmem <= 0L ||
-        !(xaUmacFwArgOkP(listOf(Pair(args, 0L)), 16384L, 256L) != null)) {
+        !((xaUmacFwArgOkP(listOf(Pair(args, 0L)), 16384L, 256L)) != null)) {
         return null
     } else {
         val cmem = if (wmem < 16777216L) wmem else 16777216L
@@ -3595,7 +3596,7 @@ private fun xaUmacFwEv(expr: Any?, lex: Any?, step: Any?, ctx: Any?, st: Any?, k
         }
         xaUmacFwLen(expr, 0L) < 0L -> {
             if (symbolp(expr.first) &&
-                xaSbHasP(stringDowncase(expr.first.toString()), ctx[1]) != null &&
+                (xaSbHasP(stringDowncase(expr.first.toString()), ctx[1])) != null &&
                 !lex.containsKey(stringDowncase(expr.first.toString()))) {
                 return null
             } else {
@@ -3616,7 +3617,7 @@ private fun xaUmacFwEv(expr: Any?, lex: Any?, step: Any?, ctx: Any?, st: Any?, k
                     (hn == "quasiquote" && pairp(args) && args.second == null) -> {
                         return xaUmacFwQqEv(args.first, 0L, lex, ctx, st, Pair(listOf(15L, hd), kstk))
                     }
-                    (xaSbHasP(hn, ctx[1]) != null && !lex.containsKey(hn)) -> {
+                    ((xaSbHasP(hn, ctx[1])) != null && !lex.containsKey(hn)) -> {
                         if (step >= 256L) {
                             return null
                         } else {
@@ -3727,7 +3728,7 @@ private fun xaUmacFwEv(expr: Any?, lex: Any?, step: Any?, ctx: Any?, st: Any?, k
                             return xaUmacFwCo(expr, ctx, st, kstk)
                         }
                     }
-                    (pairp(args) && xaStrIn(hn, "if-some", "when-some", "if-match", "when-match") != null) -> {
+                    (pairp(args) && (xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) != null) -> {
                         return null
                     }
                     else -> {
@@ -3913,7 +3914,7 @@ private fun xaUmacFwCo(`val`: Any?, ctx: Any?, st: Any?, kstk: Any?): Any? {
                 }
             }
             k == 12L -> {
-                val st0 = if (nth(4L, fr) != null) Pair(nth(3L, fr), `val`) else `val`
+                val st0 = if ((nth(4L, fr)) != null) Pair(nth(3L, fr), `val`) else `val`
                 val nd = Pair(st0, nth(1L, fr))
                 val td = nth(2L, fr)
                 if (td == null) {
@@ -4049,14 +4050,14 @@ private fun xaUmacFwRetRefP(rt: Any?): Any? {
         if (symbolp(t0) && t0 != null) {
             val ts = stringDowncase(t0.toString())
             when {
-                xaStrIn(ts, "values", "fn", "function", "struct", "?", "tuple") != null -> {
+                (xaStrIn(ts, "values", "fn", "function", "struct", "?", "tuple")) != null -> {
                     return null
                 }
-                xaStrIn(ts, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "future") != null -> {
+                (xaStrIn(ts, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "future")) != null -> {
                     return (xaUmacFwHasResL(listOf(p0)) != null ||
                         (pairp(p0) &&
                             symbolp(p0.first) &&
-                            xaStrIn(
+                            (xaStrIn(
                                 stringDowncase(p0.first.toString()),
                                 "=",
                                 "<",
@@ -4087,7 +4088,7 @@ private fun xaUmacFwRetRefP(rt: Any?): Any? {
                                 "stringp",
                                 "symbolp",
                                 "futurep"
-                            ) != null))
+                            )) != null))
                 }
                 else -> {
                     return true
@@ -4161,7 +4162,7 @@ private fun xaUmacFwExpRest(rest: Any?, lex: Any?, ctx: Any?, st: Any?): Any? {
 
 // Expand a top-level macro call chain (mirror of `__xam_exp_top_mac`); returns `(cons ef st2)` or `nil`.
 private fun xaUmacFwTopMac(f: Any?, step: Any?, lex: Any?, ctx: Any?, st: Any?): Any? {
-    if (pairp(f) && symbolp(f.first) && xaSbHasP(stringDowncase(f.first.toString()), ctx[1]) != null) {
+    if (pairp(f) && symbolp(f.first) && (xaSbHasP(stringDowncase(f.first.toString()), ctx[1])) != null) {
         if (xaUmacFwLen(f, 0L) < 0L || step >= 256L) {
             return null
         } else {
@@ -4231,7 +4232,7 @@ private fun xaUmacFwTl(todo: Any?, acc: Any?, own: Any?, ctx: Any?, st: Any?, tk
                         hn == "verify-theorem") -> {
                         return null
                     }
-                    xaSbHasP(hn, ctx[1]) != null -> {
+                    (xaSbHasP(hn, ctx[1])) != null -> {
                         val r = xaUmacFwTopMac(f, 0L, xaUmacFwCtx(own), ctx, st)
                         if (r == null) {
                             return null
@@ -4251,10 +4252,10 @@ private fun xaUmacFwTl(todo: Any?, acc: Any?, own: Any?, ctx: Any?, st: Any?, tk
                     (hn == "progn" && xaUmacFwLen(f, 0L) >= 1L) -> {
                         return xaUmacFwTl(xaAppendFast(f.second, rem), acc, own, ctx, st, tk)
                     }
-                    xaStrIn(
+                    (xaStrIn(
                         hn, "struct", "defstruct", "data", "type", "trait", "export", "extern-c",
                         "export-c", "__xa_struct_meta", "__xa_data_meta", "__xa_mod_priv_meta"
-                    ) != null -> {
+                    )) != null -> {
                         return xaUmacFwTl(rem, Pair(f, acc), own, ctx, st, tk)
                     }
                     (xaUmacMentionsFastSpine(f, null, ctx[6])) == null -> {
@@ -4976,7 +4977,7 @@ fun xaFmtSrcF64(x: Any?): Any? {
             s == "-inf" -> {
                 return "-1e999"
             }
-            xaFmtF64HasDotExpP(s, 0L, s.length) != null -> {
+            (xaFmtF64HasDotExpP(s, 0L, s.length)) != null -> {
                 return s
             }
             else -> {

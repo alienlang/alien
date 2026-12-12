@@ -1232,7 +1232,7 @@ fn xaf_stream_check_loop(src: String, pos: i64, n: i64, ls: i64, b0: HashMap<Val
     let step = {
         let (st, it, next_pos, next_ls) = xaf_parse_one_loop(src, pos, n, ls, None, None, None);
         if al_eq(st, sym("eof")) {
-            if (al_truthy(&(chk_ind)) && (!(xaf_ind_gap_edits(src, pos, n, 0, 0, None)).is_none())) {
+            if (al_truthy(&(chk_ind)) && (!((xaf_ind_gap_edits(src, pos, n, 0, 0, None)).is_none()))) {
                 vec![sym("changed"), next_pos, next_ls]
             } else {
                 vec![sym("eof"), next_pos, next_ls]
@@ -1242,8 +1242,8 @@ fn xaf_stream_check_loop(src: String, pos: i64, n: i64, ls: i64, b0: HashMap<Val
         } else {
             let nd = xaf_item_node(it);
             if (al_truthy(&(chk_ind)) &&
-                ((!(xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None)).is_none()) ||
-                    (!(xaf_ind_top_edits(src, nd)).is_none()))) {
+                ((!((xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None)).is_none())) ||
+                    (!((xaf_ind_top_edits(src, nd)).is_none())))) {
                 vec![sym("changed"), next_pos, next_ls]
             } else if (xaf_list_head_low(nd) == "type") {
                 let (chg, _nd2) = xaf_xform_type_decl_node(nd, b0, flags);
@@ -1638,8 +1638,8 @@ fn xaf_ind_items_clean_p(src: String, pos: i64, n: i64, items: Vec<Vec<Val>>) ->
         (xaf_ind_gap_edits(src, pos, n, 0, 0, None)).is_none()
     } else {
         let nd = xaf_item_node(head(items));
-        if ((!(xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None)).is_none()) ||
-            (!(xaf_ind_top_edits(src, nd)).is_none())) {
+        if ((!((xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None)).is_none())) ||
+            (!((xaf_ind_top_edits(src, nd)).is_none()))) {
             None
         } else {
             xaf_ind_items_clean_p(src, xaf_node_end(nd), n, tail(items))

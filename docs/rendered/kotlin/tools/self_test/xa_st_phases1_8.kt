@@ -39,8 +39,8 @@ fun xatRunIrOpcodes(comp: Any?, td: Any?): Any? {
     val oP = xatPathJoin(td, "ir_op.o")
     val gasBin = xatPathJoin(td, "ir_op_gas")
     val elfBin = xatPathJoin(td, "ir_op_elf")
-    return (if (xatGasAvailable() != null) xatRunIrGas(comp, argsS, sP, oP, gasBin) else xatSkip(if (xatWhich("as") == "") "as" else "ld", "Phase1 IR GAS backend (as/ld)", td) != null ||
-        xatBindOk(
+    return ((if (xatGasAvailable() != null) xatRunIrGas(comp, argsS, sP, oP, gasBin) else xatSkip(if (xatWhich("as") == "") "as" else "ld", "Phase1 IR GAS backend (as/ld)", td)) != null ||
+        (xatBindOk(
             ok4(out4, err4),
             xatExecCheck(
                 listOf(comp, "--call", "xa-emit-elf-packed", "--args", argsS, "--out-elf", elfBin),
@@ -55,7 +55,7 @@ fun xatRunIrOpcodes(comp: Any?, td: Any?): Any? {
                     xatFirstErr(listOf(xatCheckLddStatic(elfBin, "IR ELF64"), xatCheckObjdumpElf(elfBin, "IR ELF64")))
                 }
             }
-        ) != null)
+        )) != null)
 }
 
 // Return the Phase 1 Lisp workload covering mutual/8-arg/higher-order TCO, closures, BigInt divmod, inlining, builtins, and Cheney GC.
@@ -141,7 +141,7 @@ fun xatVerifyParityBin(bin: Any?, label: Any?, isGas: Any?): Any? {
                     tokErr != null -> {
                         return Pair(null, label + " parity check: " + tokErr)
                     }
-                    !(xatContains(err1, "GC_COLLECTIONS=") != null) -> {
+                    !((xatContains(err1, "GC_COLLECTIONS=")) != null) -> {
                         return Pair(null, label + " missing GC_COLLECTIONS")
                     }
                     else -> {
@@ -286,8 +286,8 @@ fun xatRunPhase2(cfg: Any?, td: Any?): Any? {
                         "Phase 2 HEX MISMATCH: Stage-3 RAW (" + bRaw.length.toString() + " B) != Stage-3 HEX (" + bHex.length.toString() + " B)"
                     }
                     else -> {
-                        (xatFirstErr(listOf(xatCheckLddStatic(s3Raw, "Stage3 RAW"), xatCheckObjdumpElf(s3Raw, "Stage3 RAW"))) != null ||
-                            run {
+                        ((xatFirstErr(listOf(xatCheckLddStatic(s3Raw, "Stage3 RAW"), xatCheckObjdumpElf(s3Raw, "Stage3 RAW")))) != null ||
+                            (run {
                                 val bijLp = xatPathJoin(parentDir, "en_lisp_bijection.aln")
                                 val bijBin = xatPathJoin(td, "el_bij_elf")
                                 if (!(xatStatExists(bijLp) != null)) {
@@ -297,8 +297,8 @@ fun xatRunPhase2(cfg: Any?, td: Any?): Any? {
                                         "Stage-2 == Stage-3 RAW == Stage-3 HEX (" + bRaw.length.toString() + " B, exact byte-for-byte!), ldd=static, " + xatObjdumpNote()
                                     )
                                 } else {
-                                    (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", bijLp, bijBin, "Phase2 bijection compile") != null ||
-                                        xatBindOk(
+                                    ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", bijLp, bijBin, "Phase2 bijection compile")) != null ||
+                                        (xatBindOk(
                                             okb(outb, errb),
                                             xatExecCheck(
                                                 listOf(bijBin, "--call", "el-roundtrip-file", "--arg", allPath, "--raw"),
@@ -307,9 +307,9 @@ fun xatRunPhase2(cfg: Any?, td: Any?): Any? {
                                             ),
                                             run {
                                                 val bt = xatTrim(outb)
-                                                if (!(xatStartswith(bt, "OK ") != null &&
-                                                    xatContains(bt, "parens=0") != null &&
-                                                    xatContains(bt, "exact=true") != null)) {
+                                                if (!((xatStartswith(bt, "OK ")) != null &&
+                                                    (xatContains(bt, "parens=0")) != null &&
+                                                    (xatContains(bt, "exact=true")) != null)) {
                                                     "Phase 2 bijection failed: " + bt
                                                 } else {
                                                     xatPass(
@@ -319,9 +319,9 @@ fun xatRunPhase2(cfg: Any?, td: Any?): Any? {
                                                     )
                                                 }
                                             }
-                                        ) != null)
+                                        )) != null)
                                 }
-                            } != null)
+                            }) != null)
                     }
                 }
             }
@@ -422,7 +422,7 @@ fun xatRunPhase3(cfg: Any?, td: Any?, parityExp: Any?): Any? {
                     !(xatRstripNl(outPj) == parityExp) -> {
                         "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!"
                     }
-                    !(xatContains(errPj, "GC_COLLECTIONS=") != null) -> {
+                    !((xatContains(errPj, "GC_COLLECTIONS=")) != null) -> {
                         "Phase 3 W^X JIT parity missing GC_COLLECTIONS"
                     }
                     else -> {
@@ -433,8 +433,8 @@ fun xatRunPhase3(cfg: Any?, td: Any?, parityExp: Any?): Any? {
         )
     } else {
         val v2Bin = xatPathJoin(td, "v2_elf")
-        return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", v2Lp, v2Bin, "Phase3 v2 compile") != null ||
-            xatBindOk(
+        return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", v2Lp, v2Bin, "Phase3 v2 compile")) != null ||
+            (xatBindOk(
                 okVa(outVa, errVa),
                 xatExecCheck(
                     listOf(v2Bin, "--call", "parse-english", "--file-arg", compEn, "--format-program"),
@@ -469,8 +469,8 @@ fun xatRunPhase3(cfg: Any?, td: Any?, parityExp: Any?): Any? {
                                     "Phase 3 failed to extract H2_stroop_rpn_cipher prose from hard_cases.json"
                                 } else {
                                     writeFile(h2File, h2Prose)
-                                    (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", clLp, clBin, "Phase3 cipher_lang compile") != null ||
-                                        xatBindOk(
+                                    ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", clLp, clBin, "Phase3 cipher_lang compile")) != null ||
+                                        (xatBindOk(
                                             okCa(outCa, errCa),
                                             xatExecCheck(
                                                 listOf(clBin, "--call", "cl-solve-story", "--file-arg", h2File),
@@ -489,7 +489,7 @@ fun xatRunPhase3(cfg: Any?, td: Any?, parityExp: Any?): Any? {
                                                         !(outCa == outCj) -> {
                                                             "Phase 3 cipher_lang AOT != W^X JIT!"
                                                         }
-                                                        (!(xatContains(outCa, "760") != null) || !(xatContains(outCa, "1350") != null)) -> {
+                                                        (!((xatContains(outCa, "760")) != null) || !((xatContains(outCa, "1350")) != null)) -> {
                                                             "Phase 3 cipher_lang H2 missing 760/1350: " + xatTrunc(outCa, 200L)
                                                         }
                                                         else -> {
@@ -506,7 +506,7 @@ fun xatRunPhase3(cfg: Any?, td: Any?, parityExp: Any?): Any? {
                                                                         !(xatRstripNl(outPj) == parityExp) -> {
                                                                             "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!"
                                                                         }
-                                                                        !(xatContains(errPj, "GC_COLLECTIONS=") != null) -> {
+                                                                        !((xatContains(errPj, "GC_COLLECTIONS=")) != null) -> {
                                                                             "Phase 3 W^X JIT parity missing GC_COLLECTIONS"
                                                                         }
                                                                         else -> {
@@ -523,13 +523,13 @@ fun xatRunPhase3(cfg: Any?, td: Any?, parityExp: Any?): Any? {
                                                     }
                                                 }
                                             )
-                                        ) != null)
+                                        )) != null)
                                 }
                             }
                         }
                     }
                 )
-            ) != null)
+            )) != null)
     }
 }
 
@@ -628,8 +628,8 @@ fun xatRunPhase4Part1(comp: Any?, evalBin: Any?, td: Any?): Any? {
     val cgLp = xatPutFile(td, "p3_codegen.aln", xatP3CodegenSrc())
     val cgBin = xatPathJoin(td, "p3_codegen_elf")
     val expCg = "(1152921504606846976 -1152921504606846977 2305843009213693950 1329227995784915870597964051066650625 7 1 16 1 (t nil nil 1152921504606846977 2305843009213693952 384307168202282325 1) (t t 1152921504606846976 1152921504606846976) (t nil nil 1152921504606846976 42) t nil 383)"
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgBin, "Phase4 p3_codegen") != null ||
-        xatBindOk(
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgBin, "Phase4 p3_codegen")) != null ||
+        (xatBindOk(
             ok(out, err),
             xatExecCheck(listOf(cgBin, "--call", "test-p3-codegen"), "", "Phase4 test-p3-codegen"),
             run {
@@ -640,7 +640,7 @@ fun xatRunPhase4Part1(comp: Any?, evalBin: Any?, td: Any?): Any? {
                     xatOracleCheck(evalBin, cgLp, "test-p3-codegen", "()", got, "Phase4 p3_codegen")
                 }
             }
-        ) != null)
+        )) != null)
 }
 
 // Phase 4 part 2: verify 2-gen write barriers, 6MB tenured strings, and >=25k swept weak symbols under 64KB GC.
@@ -648,8 +648,8 @@ fun xatRunPhase4Part1(comp: Any?, evalBin: Any?, td: Any?): Any? {
 fun xatRunPhase4Part2(comp: Any?, td: Any?): Any? {
     val gcLp = xatPutFile(td, "p3_gc.aln", xatP3GcSrc())
     val gcBin = xatPathJoin(td, "p3_gc_elf")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", gcLp, gcBin, "Phase4 p3_gc") != null ||
-        run {
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", gcLp, gcBin, "Phase4 p3_gc")) != null ||
+        (run {
             val (ok1, out1, err1) = xatExecCheck(
                 listOf(gcBin, "--call", "test-wb", "--gc-size", "65536", "--gc-stats"),
                 "",
@@ -683,7 +683,7 @@ fun xatRunPhase4Part2(comp: Any?, td: Any?): Any? {
                     }
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Phase 4 part 3: verify full symbolic stack backtraces on both AOT, W^X JIT, and `rt_fatal` bad-car errors.
@@ -699,8 +699,8 @@ fun xatRunPhase4Part3(comp: Any?, td: Any?): Any? {
         "  at bt-middle",
         "  at bt-outer"
     )
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", btLp, btBin, "Phase4 p3_bt") != null ||
-        run {
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", btLp, btBin, "Phase4 p3_bt")) != null ||
+        (run {
             val rAot = sysExec(listOf(btBin, "--call", "bt-outer", "--int-arg", "41"), "")
             val rJit = sysExec(listOf(comp, "--jit-aln", btLp, "--call", "bt-outer", "--int-arg", "41"), "")
             val rBad = sysExec(listOf(btBin, "--call", "bt-badcar", "--int-arg", "42"), "")
@@ -722,8 +722,8 @@ fun xatRunPhase4Part3(comp: Any?, td: Any?): Any? {
                                 "Phase4 JIT bt: " + ej
                             }
                             !(rBad.first == 1L &&
-                                xatContains(nth(2L, rBad), "Expected pair") != null &&
-                                xatContains(nth(2L, rBad), "  at bt-badcar") != null) -> {
+                                (xatContains(nth(2L, rBad), "Expected pair")) != null &&
+                                (xatContains(nth(2L, rBad), "  at bt-badcar")) != null) -> {
                                 "Phase4 rt_fatal badcar mismatch: " + nth(2L, rBad)
                             }
                             else -> {
@@ -733,7 +733,7 @@ fun xatRunPhase4Part3(comp: Any?, td: Any?): Any? {
                     }
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Phase 4 part 4: verify multi-file `--aln-manifest` compilation, wire-compatible `--repl-*` turns, and `--script-file` mode.
@@ -1208,11 +1208,11 @@ fun xatP4gTrace(cliBin: Any?, comp: Any?, lp: Any?, td: Any?): Any? {
             miss != null -> {
                 return "Phase4 --trace JSON " + miss + " in: " + xatTrunc(err, 300L)
             }
-            (xatContains(err, bytesU32(1128415743L)) != null ||
-                xatContains(err, bytesU32(1111589602L)) != null ||
-                xatContains(err, bytesU32(1111589056L)) != null ||
-                xatContains(err, bytesU32(1098948845L)) != null ||
-                xatContains(err, bytesU32(1128415733L)) != null) -> {
+            ((xatContains(err, bytesU32(1128415743L))) != null ||
+                (xatContains(err, bytesU32(1111589602L))) != null ||
+                (xatContains(err, bytesU32(1111589056L))) != null ||
+                (xatContains(err, bytesU32(1098948845L))) != null ||
+                (xatContains(err, bytesU32(1128415733L))) != null) -> {
                 return "Phase4 --trace JSON leaked raw invalid UTF-8 bytes"
             }
             else -> {
@@ -1266,8 +1266,8 @@ fun xatP4gTrace(cliBin: Any?, comp: Any?, lp: Any?, td: Any?): Any? {
                                 !(rfn.first == 0L) -> {
                                     "Phase4 --trace invalid-UTF8 fn name failed rc=" + rfn.first.toString() + " " + xatTrunc(nth(2L, rfn), 200L)
                                 }
-                                (!(xatContains(nth(2L, rfn), "TRACE {\"fn\":\"f\\u00ff\"") != null) ||
-                                    xatContains(nth(2L, rfn), badFn) != null) -> {
+                                (!((xatContains(nth(2L, rfn), "TRACE {\"fn\":\"f\\u00ff\"")) != null) ||
+                                    (xatContains(nth(2L, rfn), badFn)) != null) -> {
                                     "Phase4 --trace invalid-UTF8 fn name leaked raw bytes: " + xatTrunc(nth(2L, rfn), 200L)
                                 }
                                 else -> {
@@ -1288,16 +1288,16 @@ fun xatRunPhase4Part5(cliBin: Any?, comp: Any?, td: Any?): Any? {
     val lp = xatPutFile(td, "p4g_guards.aln", xatP4gSrc())
     val b1 = xatPathJoin(td, "p4g_o1")
     val b2 = xatPathJoin(td, "p4g_o2")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "Phase4 guards -O1") != null ||
-        xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "Phase4 guards -O2") != null ||
-        xatFirstErr(
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "Phase4 guards -O1")) != null ||
+        (xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "Phase4 guards -O2")) != null ||
+        (xatFirstErr(
             listOf(
                 xatP4gStack(comp, b1, b2, lp),
                 xatP4gFlags(b1),
                 xatP4gFiles(b1, td),
                 xatP4gTrace(cliBin, comp, lp, td)
             )
-        ) != null)
+        )) != null)
 }
 
 // Phase 4: run all 5 Pass-3 runtime, GC, backtrace, manifest/REPL, and runtime-guard verification parts.
@@ -1306,7 +1306,7 @@ fun xatRunPhase4(cfg: Any?, td: Any?): Any? {
     val t0 = sysTimeNs()
     val comp = cfg["compiler"]
     val evalBin = cfg["eval"]
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatRunPhase4Part1(comp, evalBin, td),
                 xatRunPhase4Part2(comp, td),
@@ -1314,12 +1314,12 @@ fun xatRunPhase4(cfg: Any?, td: Any?): Any? {
                 xatRunPhase4Part4(comp, td),
                 xatRunPhase4Part5(cfg["cli"], comp, td)
             )
-        ) != null ||
-        xatPass(
+        )) != null ||
+        (xatPass(
             t0,
             "Phase 4",
             "Pass-3 130-arg+61b overflow+qword eq, 2-Gen WB+>6MB tenured+30k weak-sym, " + "real backtraces AOT+JIT+fatal, --aln-manifest & --repl-*, stack-overflow LispError, runtime flag validation, non-regular read-file/mmap-file, UTF-8-safe --trace OK"
-        ) != null)
+        )) != null)
 }
 
 // Return the Phase 5 pure-by-default dialect fixture exercising vectors, `values`/`mv-let`, `fx*`, `case`, HAMT maps, and byte ops.
@@ -1414,8 +1414,8 @@ fun xatCheckP5Calls(comp: Any?, evalBin: Any?, lp: Any?, bp: Any?, calls: Any?):
                 if (ok3 == null || !(xatTrim(out3) == exp)) {
                     return "Phase5 JIT " + fn + astr + " mismatch:\n  GOT=" + xatTrim(out3) + "\n  EXP=" + exp
                 } else {
-                    return (xatOracleCheck(evalBin, lp, fn, astr, exp, "Phase5 " + fn) != null ||
-                        xatCheckP5Calls(comp, evalBin, lp, bp, calls.second) != null)
+                    return ((xatOracleCheck(evalBin, lp, fn, astr, exp, "Phase5 " + fn)) != null ||
+                        (xatCheckP5Calls(comp, evalBin, lp, bp, calls.second)) != null)
                 }
             }
         }
@@ -1428,8 +1428,8 @@ fun xatRunPhase5Dialect(comp: Any?, evalBin: Any?, td: Any?): Any? {
     val bytesOut = xatPathJoin(td, "p5_bytes_out.bin")
     val lp = xatPutFile(td, "p5_dialect.aln", xatP5DialectSrc(bytesOut))
     val bp = xatPathJoin(td, "p5_dialect_elf")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase5 dialect") != null ||
-        xatCheckP5Calls(
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase5 dialect")) != null ||
+        (xatCheckP5Calls(
             comp,
             evalBin,
             lp,
@@ -1455,15 +1455,15 @@ fun xatRunPhase5Dialect(comp: Any?, evalBin: Any?, td: Any?): Any? {
                 ),
                 listOf("p5-bytes-str", "()", "(15 15 0 65 \"AbcABCD\" 65 0 t 6 -1 \"x-yy-z\" t)")
             )
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val st = sysStat(bytesOut)
             if (st == null || !((nth(2L, st) and 511L) == 493L)) {
                 "Phase5 bytes-write-file mode != 0o755 (493)"
             } else {
                 null
             }
-        } != null)
+        }) != null)
 }
 
 // Verify pure-by-default compilation rejects legacy imperative constructs (`defvar`, `setq`, `while`, `!pure`) with expected errors.
@@ -1484,7 +1484,7 @@ fun xatCheckPureRejects(comp: Any?, td: Any?, cases: Any?): Any? {
         )
         val rc = res.first
         val err = nth(2L, res)
-        if (rc == 0L || !(xatContains(err, tok) != null)) {
+        if (rc == 0L || !((xatContains(err, tok)) != null)) {
             return "Phase5 pure-by-default did not reject " + lbl + " (want " + tok + "): rc=" + rc.toString() + " err=" + err
         } else {
             return xatCheckPureRejects(comp, td, cases.second)
@@ -1505,8 +1505,8 @@ fun xatRunPhase5Tools(comp: Any?, td: Any?): Any? {
     val jcLp = xatPathJoin(td, "p5_jitcall.aln")
     val dmLp = xatPathJoin(td, "p5_dm.aln")
     val dmBp = xatPathJoin(td, "p5_dm_elf")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", shLp, shBp, "Phase5 --shake") != null ||
-        run {
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", shLp, shBp, "Phase5 --shake")) != null ||
+        (run {
             val (ok1, out1, err1) = xatExecCheck(listOf(shBp, "--call", "entry", "--args", "(100)"), "", "Phase5 shaken entry")
             if (ok1 == null || !(xatTrim(out1) == "5050")) {
                 "Phase5 shaken entry mismatch: " + out1
@@ -1516,7 +1516,7 @@ fun xatRunPhase5Tools(comp: Any?, td: Any?): Any? {
                     rDead.first == 0L -> {
                         "Phase5 shaken dead-fn should fail!"
                     }
-                    xatContains(readFile(shBp), "DEAD_SHAKEN_MARKER") != null -> {
+                    (xatContains(readFile(shBp), "DEAD_SHAKEN_MARKER")) != null -> {
                         "Phase5 DEAD_SHAKEN_MARKER still in shaken binary!"
                     }
                     else -> {
@@ -1545,8 +1545,8 @@ fun xatRunPhase5Tools(comp: Any?, td: Any?): Any? {
                                 )
                                 if (ok2 == null ||
                                     !(xatTrim(out2) == "20100") ||
-                                    !(xatContains(err2, "PROFILE_TOP:") != null) ||
-                                    !(xatContains(err2, "loop-sum calls=1 ") != null)) {
+                                    !((xatContains(err2, "PROFILE_TOP:")) != null) ||
+                                    !((xatContains(err2, "loop-sum calls=1 ")) != null)) {
                                     "Phase5 --profile mismatch out=" + out2 + " err=" + err2
                                 } else {
                                     writeFile(
@@ -1567,7 +1567,7 @@ fun xatRunPhase5Tools(comp: Any?, td: Any?): Any? {
                                             "file\t" + dmLp + "\t" + dmBp + "\nquit\n",
                                             "Phase5 --compile-daemon"
                                         )
-                                        if (ok4 == null || !(xatContains(out4, "OK " + dmBp) != null)) {
+                                        if (ok4 == null || !((xatContains(out4, "OK " + dmBp)) != null)) {
                                             "Phase5 --compile-daemon failed: " + out4
                                         } else {
                                             val (ok5, out5, err5) = xatExecCheck(listOf(dmBp, "--call", "sq", "--args", "(11)"), "", "Phase5 daemon binary")
@@ -1584,7 +1584,7 @@ fun xatRunPhase5Tools(comp: Any?, td: Any?): Any? {
                     }
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Return the Phase 5 actor fixture covering spawn/send/recv/monitor, 2500-hop ring, nested closure capture safety, and 1MiB zero-copy.
@@ -1742,16 +1742,16 @@ fun xatCheckP5ActorCaptures(bin: Any?): Any? {
 fun xatRunPhase5ActorsTcp(comp: Any?, evalBin: Any?, td: Any?): Any? {
     val actLp = xatPutFile(td, "p5_actors.aln", xatP5ActorsSrc())
     val actBp = xatPathJoin(td, "p5_actors_elf")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", actLp, actBp, "Phase5 actors") != null ||
-        xatCheckP5Calls(
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", actLp, actBp, "Phase5 actors")) != null ||
+        (xatCheckP5Calls(
             comp,
             evalBin,
             actLp,
             actBp,
             listOf(listOf("p5-actors", "()", "(t t nil 630 nil (down noproc) t t (ok . queued))"))
-        ) != null ||
+        )) != null ||
         xatCheckP5ActorCaptures(actBp) != null ||
-        run {
+        (run {
             val (okR, outR, errR) = xatExecCheck(listOf(actBp, "--gc-size", "65536", "--call", "p5-ring"), "", "Phase5 p5-ring")
             if (okR == null || !(xatTrim(outR) == "2500")) {
                 "Phase5 p5-ring mismatch: " + outR
@@ -1778,17 +1778,17 @@ fun xatRunPhase5ActorsTcp(comp: Any?, evalBin: Any?, td: Any?): Any? {
                         "(defun run-n2 () (!net !actors) (progn (node-listen 2 " + p2S + ") " + "(node-connect 1 \"127.0.0.1\" " + p1S + ") " + "(node-connect 1 \"127.0.0.1\" " + p1S + ") " + "(let* ((rm (make-pid 1 1)) " + "(code '((defun rev (m) (list (map-get m 'k) (* (map-get m 'n) 2) (f64-vecp (map-get m 'fv)) (len (map-get m 'fv)) (f64->int (f64-vec-sum (map-get m 'fv))) (f64-vecp (map-get m 'fv0)) (len (map-get m 'fv0)) (len (map-get m 'big)))))) " + "(m (map-put (map-put (map-put (map-put (map-put (make-map) 'k 'tcp) 'n 1000000000000000000000000000000) 'fv (f64-vec-from-list (list (f64/ (f64 3) (f64 2)) (f64/ (f64 5) (f64 2))))) 'fv0 (f64-vec-from-list nil)) 'big (u8-vec-make 4194304 65)))) " + "(send rm (list (self) " + p2S + " code \"rev\" m)) " + "(let ((ans (recv))) (send rm 'bye) ans))))\n"
                     )
                     val n2Bp = xatPathJoin(td, "p5_n2_elf")
-                    (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase5 n2") != null ||
-                        xatTcpPairRun(
+                    ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase5 n2")) != null ||
+                        (xatTcpPairRun(
                             comp,
                             n1Lp,
                             n2Bp,
                             "(dist-ok #<pid:1.1> (tcp 2000000000000000000000000000000 t 2 4 t 0 4194304))",
                             "Phase5"
-                        ) != null)
+                        )) != null)
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Convert a 0..15 nibble to an uppercase hex digit for `/proc/net/tcp` port matching.
@@ -1912,7 +1912,7 @@ fun xatSecNetAllIn(txt: Any?, keys: Any?): Any? {
         keys == null -> {
             return true
         }
-        xatContains(txt, keys.first) != null -> {
+        (xatContains(txt, keys.first)) != null -> {
             return xatSecNetAllIn(txt, keys.second)
         }
         else -> {
@@ -1928,7 +1928,7 @@ fun xatSecNetWaitListen(keys: Any?, n: Any?): Any? {
         return null
     } else {
         val txt = cadr(sysExec(listOf("/bin/cat", "/proc/net/tcp"), ""))
-        if (xatSecNetAllIn(txt, keys) != null) {
+        if ((xatSecNetAllIn(txt, keys)) != null) {
             return txt
         } else {
             sysExec(listOf("sleep", "0.1"), "")
@@ -1955,7 +1955,7 @@ fun xatSecNetHaveAll(needs: Any?, acc: Any?): Any? {
 // Receive tagged worker results until every expected tag arrives or the 30s timeout expires.
 // !caps: !actors
 fun xatSecNetCollect(needs: Any?, acc: Any?): Any? {
-    if (xatSecNetHaveAll(needs, acc) != null) {
+    if ((xatSecNetHaveAll(needs, acc)) != null) {
         return acc
     } else {
         val m = recvTimeout(30000L)
@@ -2126,7 +2126,7 @@ fun xatSecNetPos(bin: Any?, evalBin: Any?, lp: Any?): Any? {
         tcp == null -> {
             return "SecNet listeners (127.0.0.1:" + p1.toString() + ", ALIEN_NODE_BIND 0.0.0.0:" + p2.toString() + ", 127.0.0.1:" + p3.toString() + ") not found in /proc/net/tcp"
         }
-        xatContains(tcp, k1Any) != null -> {
+        (xatContains(tcp, k1Any)) != null -> {
             return "SecNet node-listen bound 0.0.0.0:" + p1.toString() + " by default (must be loopback only)"
         }
         else -> {
@@ -2190,15 +2190,15 @@ fun xatSecNetRun(comp: Any?, evalBin: Any?, td: Any?): Any? {
         return "SecNet needs /bin/bash (/dev/tcp raw client)"
     } else {
         writeFile(lp, xatSecNetSrc())
-        return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecNet compile") != null ||
-            xatFirstErr(
+        return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecNet compile")) != null ||
+            (xatFirstErr(
                 listOf(
                     xatSecNetNeg(bp, evalBin, lp),
                     xatSecNetPos(bp, evalBin, lp),
                     xatSecNetHs(comp, bp, td),
                     xatSecKatRun(comp, evalBin, td)
                 )
-            ) != null)
+            )) != null)
     }
 }
 
@@ -2639,7 +2639,7 @@ fun xatSecNetHsChecks(acc: Any?, ck: Any?, chal1: Any?, chal2: Any?, cap: Any?, 
                     r0.first == 0L -> {
                         "SecNet handshake: node-connect to a fake listener (forged server MAC) was accepted"
                     }
-                    xatContains(nth(2L, r0), "authentication") != null -> {
+                    (xatContains(nth(2L, r0), "authentication")) != null -> {
                         null
                     }
                     else -> {
@@ -2648,13 +2648,13 @@ fun xatSecNetHsChecks(acc: Any?, ck: Any?, chal1: Any?, chal2: Any?, cap: Any?, 
                 }
             },
             if (cap.length == 64L) null else "SecNet fake listener should receive exactly Nc|MAC (64 bytes), got " + cap.length.toString(),
-            if (xatContains(cap, ck) != null) "SecNet COOKIE LEAKED to a fake listener" else null,
-            if (rpl.length == 83L && xatEndswith(rpl, "\n0\n") != null) null else "SecNet replayed handshake got a reply / was accepted: " + xatTrunc(rpl, 120L),
+            if ((xatContains(cap, ck)) != null) "SecNet COOKIE LEAKED to a fake listener" else null,
+            if (rpl.length == 83L && (xatEndswith(rpl, "\n0\n")) != null) null else "SecNet replayed handshake got a reply / was accepted: " + xatTrunc(rpl, 120L),
             if (chal1 == chal2) "SecNet listener reused its challenge nonce" else null,
-            if (dial.length == 83L && xatEndswith(dial, "\n0\n") != null) null else "SecNet garbage-MAC dialer got more than the challenge: " + xatTrunc(dial, 120L),
+            if (dial.length == 83L && (xatEndswith(dial, "\n0\n")) != null) null else "SecNet garbage-MAC dialer got more than the challenge: " + xatTrunc(dial, 120L),
             if (rwrong.first == 0L) "SecNet node-connect with the wrong cookie succeeded" else null,
             if (rwrong2.first == 0L) "SecNet node-connect to a listener holding another cookie succeeded" else null,
-            if (xatContains(nth(2L, rwrong2), "authentication") != null) null else "SecNet wrong-listener-cookie error text: " + xatTrunc(nth(2L, rwrong2), 160L),
+            if ((xatContains(nth(2L, rwrong2), "authentication")) != null) null else "SecNet wrong-listener-cookie error text: " + xatTrunc(nth(2L, rwrong2), 160L),
             w5Ok,
             run {
                 if (w6 == null) {
@@ -2853,7 +2853,7 @@ fun xatRunPhase5(cfg: Any?, td: Any?): Any? {
     val t0 = sysTimeNs()
     val comp = cfg["compiler"]
     val evalBin = cfg["eval"]
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatRunPhase5Dialect(comp, evalBin, td),
                 xatCheckPureRejects(
@@ -2876,12 +2876,12 @@ fun xatRunPhase5(cfg: Any?, td: Any?): Any? {
                 xatCheckP5JitCallback(cfg["dir"]),
                 xatSecNetRun(comp, evalBin, td)
             )
-        ) != null ||
-        xatPass(
+        )) != null ||
+        (xatPass(
             t0,
             "Phase 5",
             "Pass-5 pure-by-default dialect (vec/values/fx/case/HAMT/bytes), 5 legacy rejects, " + "--shake/--profile/xa-jit-call/--compile-daemon, " + "actors+5k ring+1MiB zero-copy eq=(t t t), 2-proc TCP remote JIT OK, " + "TCP transport loopback + mutual HMAC-SHA256 handshake (no cookie on the wire, replay/fake-peer rejected) + SHA-256/HMAC KATs OK"
-        ) != null)
+        )) != null)
 }
 
 // Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
@@ -2980,7 +2980,7 @@ fun xatForwardChildSkips(lines: Any?, td: Any?): Any? {
     } else {
         val ln = xatTrim(lines.first)
         val sk = xatTdOf(td)
-        if (xatStartswith(ln, "[SKIP] ") != null && !(sk == "")) {
+        if ((xatStartswith(ln, "[SKIP] ")) != null && !(sk == "")) {
             println("  " + ln)
             appendFile(sk + "/skips.log", "=|" + sub(ln, 7L, ln.size) + "\n")
         }
@@ -3114,7 +3114,7 @@ fun xatXmLink(linker: Any?, comp: Any?, man: Any?, elf: Any?, cache: Any?, wantU
         run {
             when {
                 (wantUmiss != null &&
-                    !(xatContains(out, "\"user_misses\": " + wantUmiss.toString() + ",") != null)) -> {
+                    !((xatContains(out, "\"user_misses\": " + wantUmiss.toString() + ",")) != null)) -> {
                     label + " expected user_misses=" + wantUmiss.toString() + " got: " + xatTrunc(out, 400L)
                 }
                 else -> {
@@ -3195,22 +3195,22 @@ fun xatVerifyLinkerXmod(linkerBin: Any?, comp: Any?, td: Any?): Any? {
         val xmn = xatPutFile(td, "xm_n.manifest", xa + "\n" + xn + "\n")
         writeFile(xa, a0)
         writeFile(xm, xa + "\n" + xb + "\n" + xd + "\n")
-        return (xatXmLink(linkerBin, comp, xm, xe, xc, null, "Phase6 xmod cold") != null ||
-            xatXmRun(xe, "tb", "110", "Phase6 xmod struct/ADT/match") != null ||
-            xatXmRun(xe, "tp", "1", "Phase6 xmod predicates") != null ||
-            xatXmRun(xe, "t2", "99", "Phase6 xmod unique call") != null ||
-            xatXmRun(xe, "tg", "15", "Phase6 xmod generic struct/data") != null ||
-            xatXmRun(xe, "tqq", "9", "Phase6 xmod typed struct param") != null ||
-            run {
+        return ((xatXmLink(linkerBin, comp, xm, xe, xc, null, "Phase6 xmod cold")) != null ||
+            (xatXmRun(xe, "tb", "110", "Phase6 xmod struct/ADT/match")) != null ||
+            (xatXmRun(xe, "tp", "1", "Phase6 xmod predicates")) != null ||
+            (xatXmRun(xe, "t2", "99", "Phase6 xmod unique call")) != null ||
+            (xatXmRun(xe, "tg", "15", "Phase6 xmod generic struct/data")) != null ||
+            (xatXmRun(xe, "tqq", "9", "Phase6 xmod typed struct param")) != null ||
+            (run {
                 writeFile(xa, a0 + ";; body-only edit\n(def fz () 3)\n")
-                (xatXmLink(linkerBin, comp, xm, xe, xc, 1L, "Phase6 xmod 1-edit (body)") != null ||
-                    xatXmRun(xe, "tb", "110", "Phase6 xmod after body edit") != null ||
-                    run {
+                ((xatXmLink(linkerBin, comp, xm, xe, xc, 1L, "Phase6 xmod 1-edit (body)")) != null ||
+                    (xatXmRun(xe, "tb", "110", "Phase6 xmod after body edit")) != null ||
+                    (run {
                         writeFile(
                             xa,
                             xatReplaceFirst(a0, "(struct P (x any) (y any))", "(struct P (x any) (y any) (z any))")
                         )
-                        (xatXmReject(
+                        ((xatXmReject(
                                 linkerBin,
                                 comp,
                                 xm,
@@ -3218,14 +3218,14 @@ fun xatVerifyLinkerXmod(linkerBin: Any?, comp: Any?, td: Any?): Any? {
                                 xc,
                                 listOf("make-p"),
                                 "Phase6 xmod interface edit reaches B"
-                            ) != null ||
-                            run {
+                            )) != null ||
+                            (run {
                                 writeFile(xa, a0)
-                                (xatXmLink(linkerBin, comp, xm, xe, xc, 0L, "Phase6 xmod revert reuses objects") != null ||
-                                    xatXmRun(xe, "tb", "110", "Phase6 xmod after revert") != null ||
-                                    run {
+                                ((xatXmLink(linkerBin, comp, xm, xe, xc, 0L, "Phase6 xmod revert reuses objects")) != null ||
+                                    (xatXmRun(xe, "tb", "110", "Phase6 xmod after revert")) != null ||
+                                    (run {
                                         writeFile(xn, "(def t1 () (let ((s (vec 1 2 3))) (list (mut s) s)))\n")
-                                        (xatXmReject(
+                                        ((xatXmReject(
                                                 linkerBin,
                                                 comp,
                                                 xmn,
@@ -3233,10 +3233,10 @@ fun xatVerifyLinkerXmod(linkerBin: Any?, comp: Any?, td: Any?): Any? {
                                                 xc,
                                                 listOf("Uniqueness error"),
                                                 "Phase6 xmod uniqueness (shared vec)"
-                                            ) != null ||
-                                            run {
+                                            )) != null ||
+                                            (run {
                                                 writeFile(xn, "(def t5 () (let ((f mut)) 1))\n")
-                                                (xatXmReject(
+                                                ((xatXmReject(
                                                         linkerBin,
                                                         comp,
                                                         xmn,
@@ -3244,21 +3244,21 @@ fun xatVerifyLinkerXmod(linkerBin: Any?, comp: Any?, td: Any?): Any? {
                                                         xc,
                                                         listOf("first-class"),
                                                         "Phase6 xmod uniqueness (first-class)"
-                                                    ) != null ||
-                                                    run {
+                                                    )) != null ||
+                                                    (run {
                                                         writeFile(xn, "(def t6 () (fa \"str\"))\n")
-                                                        (xatXmReject(linkerBin, comp, xmn, xe, xc, listOf("Type error"), "Phase6 xmod static type error") != null ||
-                                                            run {
+                                                        ((xatXmReject(linkerBin, comp, xmn, xe, xc, listOf("Type error"), "Phase6 xmod static type error")) != null ||
+                                                            (run {
                                                                 writeFile(xa, xatReplaceFirst(a0, "(def mut ((v !vec)) -> !vec", "(def mut ((v vec)) -> vec"))
                                                                 writeFile(xn, "(def t1 () (let ((s (vec 1 2 3))) (list (mut s) s)))\n")
                                                                 xatXmLink(linkerBin, comp, xmn, xe, xc, null, "Phase6 xmod unique->plain signature change")
-                                                            } != null)
-                                                    } != null)
-                                            } != null)
-                                    } != null)
-                            } != null)
-                    } != null)
-            } != null)
+                                                            }) != null)
+                                                    }) != null)
+                                            }) != null)
+                                    }) != null)
+                            }) != null)
+                    }) != null)
+            }) != null)
     }
 }
 
@@ -3302,7 +3302,7 @@ fun xatRunPhase6(cfg: Any?, td: Any?): Any? {
     val t0 = sysTimeNs()
     val comp = cfg["compiler"]
     return (xatVerifyOsBuiltins(td) != null ||
-        xatBindErr(
+        (xatBindErr(
             eEv(sEv),
             xatVerifyEvalBin(cfg["eval"], td),
             xatBindErr(
@@ -3311,15 +3311,15 @@ fun xatRunPhase6(cfg: Any?, td: Any?): Any? {
                 xatBindErr(
                     eCl(sCl),
                     xatVerifyCliBin(cfg["cli"], comp, td),
-                    (xatVerifyLinkerXmod(cfg["linker"], comp, td) != null ||
-                        xatPass(
+                    ((xatVerifyLinkerXmod(cfg["linker"], comp, td)) != null ||
+                        (xatPass(
                             t0,
                             "Phase 6",
                             "10/10 Pass-6 OS/binary builtins OK, " + sEv + ", " + sLk + "+xmod, " + sCl
-                        ) != null)
+                        )) != null)
                 )
             )
-        ) != null)
+        )) != null)
 }
 
 // First half of the Phase 7 fixture string list: structs, repeat helpers, SSE2 scanners, slice+GC and HAMT.
@@ -3516,9 +3516,9 @@ fun xatRunPhase7(cfg: Any?, td: Any?): Any? {
     val comp = cfg["compiler"]
     val lp = xatPutFile(td, "p7_v2.aln", xatP7V2Src())
     val bp = xatPathJoin(td, "p7_v2_elf")
-    return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase7 v2") != null ||
-        xatFirstErr(listOf(xatCheckLddStatic(bp, "Phase7 ELF64"), xatCheckObjdumpElf(bp, "Phase7 ELF64"))) != null ||
-        run {
+    return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase7 v2")) != null ||
+        (xatFirstErr(listOf(xatCheckLddStatic(bp, "Phase7 ELF64"), xatCheckObjdumpElf(bp, "Phase7 ELF64")))) != null ||
+        (run {
             val expSse = "(4 4 6 70 70 70 11 5 0 5 72 72 72 4 -1 -1 65 65 -1 -1 123456789012345 -42 -1 -9223372036854775808)"
             val expSl = "(t nil nil 0 14 9 3 70 122 122 70 \"\" \"F\" \"Bar\" t t t t t nil nil t)"
             val expHm = "(500 41541750 250 nil nil 249001 500 10000 t t nil 2 77 20 0 3 1 99 3 t)"
@@ -3527,7 +3527,7 @@ fun xatRunPhase7(cfg: Any?, td: Any?): Any? {
             val expPv = "(t nil nil 0 1500 1500 0 31 32 500 1023 1024 1055 1056 1499 1499 0 999999 1499 999999 888888)"
             val expPm = "((1 4 9 16 25 36 49 64 81 100 121 144 169 196 225 256) ((11 12 13 14) (15 16 17 18) (19 20 21 22) (23 24 25 26)) nil (42))"
             val expEx = "(t 8)"
-            (xatCheckP7Calls(
+            ((xatCheckP7Calls(
                     bp,
                     listOf(
                         listOf("p7-sse", expSse),
@@ -3539,8 +3539,8 @@ fun xatRunPhase7(cfg: Any?, td: Any?): Any? {
                         listOf("p7-pmap", expPm),
                         listOf("p7-exec-actors", expEx)
                     )
-                ) != null ||
-                run {
+                )) != null ||
+                (run {
                     val (okG, outG, errG) = xatExecCheck(
                         listOf(bp, "--gc-size", "65536", "--gc-stats", "--call", "p7-slice"),
                         "",
@@ -3560,8 +3560,8 @@ fun xatRunPhase7(cfg: Any?, td: Any?): Any? {
                             )
                         }
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Return the Phase 8 -O2 differential fixture exercising leaf TCO, escape slices, FBIP spine reuse, `mv-let`, 6-arg TCO, cons batching, and peel inlining.
@@ -3709,9 +3709,9 @@ fun xatRunPhase8(cfg: Any?, td: Any?): Any? {
     val bpCli = xatPathJoin(td, "p8_cli_o2_elf")
     val ce1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase8 -O1")
     val ce2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase8 -O2")
-    return (xatFirstErr(listOf(ce1, ce2)) != null ||
-        xatFirstErr(listOf(xatCheckLddStatic(bp2, "Phase8 -O2 ELF64"), xatCheckObjdumpElf(bp2, "Phase8 -O2 ELF64"))) != null ||
-        xatBindOk(
+    return ((xatFirstErr(listOf(ce1, ce2))) != null ||
+        (xatFirstErr(listOf(xatCheckLddStatic(bp2, "Phase8 -O2 ELF64"), xatCheckObjdumpElf(bp2, "Phase8 -O2 ELF64")))) != null ||
+        (xatBindOk(
             ok1(out1, err1),
             xatExecCheck(listOf(bp1, "--call", "o2-run-all"), "", "Phase8 -O1 run"),
             xatBindOk(
@@ -3750,7 +3750,7 @@ fun xatRunPhase8(cfg: Any?, td: Any?): Any? {
                     }
                 }
             )
-        ) != null)
+        )) != null)
 }
 
 // Return the Phase 9 gradual-typing fixture exercising typed structs, unboxed f64 ops, polymorphic `len`/`at`/`put`/`str`/`sym`/`int`, and dynamic ops.

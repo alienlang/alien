@@ -2918,16 +2918,16 @@ export function xaeModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
             const mrec = (modmap.get(pfx) ?? null);
             if ((mrec === null)) {
               return xaeRaise(("Module error: undefined alias " + pfx + " in " + nm));
-            } else if ((!(al_at(mrec, 0n)).has(mem))) {
+            } else if ((!((al_at(mrec, 0n)).has(mem)))) {
               return xaeRaise(("Module error: symbol " + mem + " is not exported by module " + pfx));
             } else {
               return xaeRaise(("Module error: module " + pfx + " is not imported for " + nm));
             }
           } else {
             const tm = al_at(ahit, 0n);
-            if ((!(al_at(ahit, 2n)).has(mem))) {
+            if ((!((al_at(ahit, 2n)).has(mem)))) {
               return xaeRaise(("Module error: symbol " + mem + " is not exported by module " + tm));
-            } else if ((!(al_at(ahit, 1n)).has(mem))) {
+            } else if ((!((al_at(ahit, 1n)).has(mem)))) {
               return xaeRaise(("Module error: symbol " + mem + " is not imported from module " + tm));
             } else {
               return stringToSymbol((tm + "/" + mem));

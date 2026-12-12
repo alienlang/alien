@@ -947,7 +947,7 @@ pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, funs: Val
         } else if ((!ahit.is_none()) &&
             (!((head(ahit) == csym) && al_truthy(&(xa_ffi_sigs_equal_p(ps, rty, nth(1, ahit), nth(2, ahit))))))) {
             panic!("{}", concat("FFI error: duplicate extern-c binding ", concat(anm, " with a different C symbol or signature")));
-        } else if ((!funs.is_none()) && (!(xa_sb_get_val(string_downcase(anm), funs)).is_none())) {
+        } else if ((!funs.is_none()) && (!((xa_sb_get_val(string_downcase(anm), funs)).is_none()))) {
             panic!("{}", concat("FFI error: extern-c binding ", concat(anm, " collides with a defined function")));
         } else if hit.is_none() {
             xa_ffi_validate_externs_loop(tail(exts), isa, sym_pfx, funs, xa_sb_put(akey, vec![csym, ps, rty], xa_sb_put(nsym, vec![sym("extern-c"), ps, rty, anm], tbl)))
@@ -1133,8 +1133,8 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": undefined target function ", afn))));
             } else if (!(al_truthy(&(xa_ffi_fixed_target_p(afn, frec, stypes))))) {
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": target must have fixed arity (no &rest or &optional): ", afn))));
-            } else if ((!(xa_sb_get_val(concat(" ?gfntp:", afn), stypes)).is_none()) ||
-                (!(xa_sb_get_val(concat(" ?gfneff:", afn), stypes)).is_none())) {
+            } else if ((!((xa_sb_get_val(concat(" ?gfntp:", afn), stypes)).is_none())) ||
+                (!((xa_sb_get_val(concat(" ?gfneff:", afn), stypes)).is_none()))) {
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": target function ", concat(afn, " cannot be generic")))));
             } else if al_truthy(&({
                 let rc = xa_cmod_declared_retcnt(afn, mod_);
@@ -1143,7 +1143,7 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": target function ", concat(afn, " cannot return multiple values")))));
             } else if (!(nth(1, frec) == xa_ffi_list_len(ps))) {
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": arity mismatch for ", concat(afn, concat(" (expected ", concat((nth(1, frec)).to_string(), concat(", got ", concat(xa_ffi_list_len(ps).to_string(), ")")))))))));
-            } else if (!(xa_sb_get_val(afn, utbl)).is_none()) {
+            } else if (!((xa_sb_get_val(afn, utbl)).is_none())) {
                 panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": target function ", concat(afn, " cannot use affine !T types")))));
             } else {
                 let ft = (if ftypes.is_none() { None } else { xa_sb_get_val(afn, ftypes) });
@@ -1527,7 +1527,7 @@ pub fn xa_ffi_cmod_cb_used_p(cmod: Val) -> Val {
     let tt = xa_cmod_typtbl(cmod);
     (
         pairp(tt) &&
-        (pairp(tail(tt)) && (!(xa_sb_get_val(" ?ffi_cb_used", head(tail(tt)))).is_none()))
+        (pairp(tail(tt)) && (!((xa_sb_get_val(" ?ffi_cb_used", head(tail(tt)))).is_none())))
     )
 }
 
@@ -1608,8 +1608,8 @@ pub fn xa_ffi_validate_callbacks_loop(cbs: Val, mod_: Val, isa: Val, funs: Val, 
             panic!("{}", concat("FFI error in ffi-callback: target must be a defined top-level def function: ", afn));
         } else if (!(al_truthy(&(xa_ffi_fixed_target_p(afn, frec, stypes))))) {
             panic!("{}", concat("FFI error in ffi-callback: target must have fixed arity (no &rest or &optional): ", afn));
-        } else if ((!(xa_sb_get_val(concat(" ?gfntp:", afn), stypes)).is_none()) ||
-            (!(xa_sb_get_val(concat(" ?gfneff:", afn), stypes)).is_none())) {
+        } else if ((!((xa_sb_get_val(concat(" ?gfntp:", afn), stypes)).is_none())) ||
+            (!((xa_sb_get_val(concat(" ?gfneff:", afn), stypes)).is_none()))) {
             panic!("{}", concat("FFI error in ffi-callback: target function ", concat(afn, " cannot be generic")));
         } else if al_truthy(&({
             let rc = xa_cmod_declared_retcnt(afn, mod_);
@@ -1618,7 +1618,7 @@ pub fn xa_ffi_validate_callbacks_loop(cbs: Val, mod_: Val, isa: Val, funs: Val, 
             panic!("{}", concat("FFI error in ffi-callback: target function ", concat(afn, " cannot return multiple values")));
         } else if (!(nth(1, frec) == xa_ffi_list_len(ps))) {
             panic!("{}", concat("FFI error in ffi-callback: arity mismatch for ", concat(afn, concat(" (expected ", concat((nth(1, frec)).to_string(), concat(", got ", concat(xa_ffi_list_len(ps).to_string(), ")")))))));
-        } else if (!(xa_sb_get_val(afn, utbl)).is_none()) {
+        } else if (!((xa_sb_get_val(afn, utbl)).is_none())) {
             panic!("{}", concat("FFI error in ffi-callback: target function ", concat(afn, " cannot use affine !T types")));
         } else {
             let ft = (if ftypes.is_none() { None } else { xa_sb_get_val(afn, ftypes) });
@@ -3720,7 +3720,7 @@ fn xa_ffi_cstr_op_fix_p(o: Val, fm: Val, fn_fm: Val) -> Val {
     if al_truthy(&(xa_be_x64_leaf_fix_opnd_p(o, fm))) {
         true
     } else if (pairp(o) && al_eq(head(o), sym("fn-ret"))) {
-        (!(fn_fm.get(nth(1, o))).is_none())
+        (!((fn_fm.get(nth(1, o))).is_none()))
     } else {
         None
     }

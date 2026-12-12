@@ -25,16 +25,16 @@ func xaireTcInit() -> XaaeMemMap {
 
 /// Encodes a runtime value into its 64-bit tagged Alien machine word representation (nil=7, t=19, fixnum<<3, href|tag).
 func xaireValToWord64(_ v: Any?) -> Any? {
-    if xaireTagHeadP(v, "xaire-href") != nil {
+    if (xaireTagHeadP(v, "xaire-href")) != nil {
         return xaireUwrap(nth(1, v) + nth(2, v), 64)
-    } else if xaireTagHeadP(v, "xaire-ptr") != nil {
+    } else if (xaireTagHeadP(v, "xaire-ptr")) != nil {
         return nth(1, v)
-    } else if xaireTagHeadP(v, "xaire-i64") != nil {
+    } else if (xaireTagHeadP(v, "xaire-i64")) != nil {
         return xaireUwrap(nth(1, v), 64)
-    } else if xaireTagHeadP(v, "xaire-f64") != nil {
+    } else if (xaireTagHeadP(v, "xaire-f64")) != nil {
         return xaireF64ToBits(nth(1, v))
-    } else if xaireTagHeadP(v, "xaire-b1") != nil {
-        if nth(1, v) != nil {
+    } else if (xaireTagHeadP(v, "xaire-b1")) != nil {
+        if (nth(1, v)) != nil {
             return 1
         } else {
             return 0
@@ -81,9 +81,9 @@ func xaireFixWordToVal(_ w: Any?) -> Any? {
 func xaireWordAsU64(_ w: Any?) -> Any? {
     if w == nil {
         return 0
-    } else if xaireTagHeadP(w, "wraw") != nil {
+    } else if (xaireTagHeadP(w, "wraw")) != nil {
         return nth(1, w)
-    } else if xaireTagHeadP(w, "wval") != nil {
+    } else if (xaireTagHeadP(w, "wval")) != nil {
         return xaireValToWord64(nth(1, w))
     } else if numberp(w) {
         return xaireUwrap(w, 64)
@@ -96,9 +96,9 @@ func xaireWordAsU64(_ w: Any?) -> Any? {
 func xaireWordAsVal(_ w: Any?) -> Any? {
     if w == nil {
         return nil
-    } else if xaireTagHeadP(w, "wval") != nil {
+    } else if (xaireTagHeadP(w, "wval")) != nil {
         return nth(1, w)
-    } else if xaireTagHeadP(w, "wraw") != nil {
+    } else if (xaireTagHeadP(w, "wraw")) != nil {
         return xaireWord64ToVal(nth(1, w))
     } else if numberp(w) {
         return xaireWord64ToVal(xaireUwrap(w, 64))
@@ -257,9 +257,9 @@ func xaireBaseAddr(_ base: Any, _ deadGens: XaaeGenSet, _ allocGens: XaaeIntMap)
         return (nil, dv)
     } else {
         let addr = ({
-            if xaireTagHeadP(dv, "xaire-ptr") != nil {
+            if (xaireTagHeadP(dv, "xaire-ptr")) != nil {
                 return nth(1, dv)
-            } else if xaireTagHeadP(dv, "xaire-href") != nil {
+            } else if (xaireTagHeadP(dv, "xaire-href")) != nil {
                 return nth(1, dv) + nth(2, dv)
             } else if numberp(dv) {
                 return dv
@@ -1778,7 +1778,7 @@ func xaireParseFunc(_ form: Any) -> XaaeParseRes {
                 return pr
             } else {
                 let hasArrow = (pairp(afterP) && xaireIdentStr(afterP.0) == "->")
-                let rr = (hasArrow != nil ? ((pairp(afterP.1) && xaireProperListP(nth(1, afterP)) != nil) ? xaireParseRetsLoop(nth(1, afterP), nil) : xaireErr("-> must be followed by return types")) : xaireOk(nil))
+                let rr = (hasArrow != nil ? ((pairp(afterP.1) && (xaireProperListP(nth(1, afterP))) != nil) ? xaireParseRetsLoop(nth(1, afterP), nil) : xaireErr("-> must be followed by return types")) : xaireOk(nil))
                 let body0 = (hasArrow != nil ? afterP.1.1 : afterP)
                 if xaireErrP(rr) {
                     return rr
@@ -2004,7 +2004,7 @@ func xaireParseModItems(_ items: XaaeAnyList, _ dataMap: XaaeStrMap, _ fnMap: Xa
                     )
                 }
             } else {
-                return xaireErr("unknown module item " + (stringp(hd) ? hd : ""))
+                return xaireErr("unknown module item " + ((stringp(hd) ? hd : "")))
             }
         }
     }
@@ -2730,7 +2730,7 @@ func xaireCheckStrRange(_ sOp: Any, _ iOp: Any, _ jOp: Any, _ dgen: XaaeGenSet, 
 /// Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word.
 func xaireHrefTotb(_ addr: Any, _ mem: XaaeMemMap) -> Any? {
     let w = mem[addr]
-    if xaireTagHeadP(w, "wraw") != nil {
+    if (xaireTagHeadP(w, "wraw")) != nil {
         return nth(1, w) / 256
     } else if numberp(w) {
         return w / 256
@@ -2757,14 +2757,14 @@ func xaireRtUnboxF64(_ v: Any, _ dgen: XaaeGenSet, _ mem: XaaeMemMap) -> Any? {
         return (true, dv)
     } else if numberp(dv) {
         return (true, Double(dv))
-    } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5) {
+    } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5) {
         let hk = xaireHrefHdrKind(nth(1, dv), mem)
         if (numberp(hk) && hk == 216) {
             return (true, xaireUnwrapF64(xaireMemLoad(mem, nth(1, dv) + 8, "f64")))
         } else {
             return (nil, ["trap", "type", "expected f64 or number"])
         }
-    } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 6) {
+    } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 6) {
         let iv = xaireHrefBigintVal(nth(1, dv), mem)
         if numberp(iv) {
             let sign = xaireUnwrapInt(xaireMemLoad(mem, nth(1, dv) + 8, "i64"))
@@ -2782,7 +2782,7 @@ func xaireReqFixnum(_ v: Any, _ dgen: XaaeGenSet, _ opname: String) -> Any? {
     let (ok, dv) = xaireDeref(v, dgen)
     if ok == nil {
         return (nil, dv)
-    } else if xaireTagHeadP(dv, "xaire-i64") != nil {
+    } else if (xaireTagHeadP(dv, "xaire-i64")) != nil {
         return (true, nth(1, dv))
     } else if xaireFixnumP(dv) != nil {
         return (true, dv)
@@ -3096,17 +3096,17 @@ func xairePackedArgs(_ xs: XaaeAnyList, _ dgen: XaaeGenSet, _ agen: XaaeIntMap, 
 
 /// Recover the native error type name for a virtual value passed to the host as a wrapper.
 private func xaireVirtualTypeName(_ v: Any, _ mem: XaaeMemMap) -> String? {
-    if xaireTagHeadP(v, "xaire-clo") != nil {
+    if (xaireTagHeadP(v, "xaire-clo")) != nil {
         return "function"
-    } else if xaireTagHeadP(v, "xaire-struct") != nil {
+    } else if (xaireTagHeadP(v, "xaire-struct")) != nil {
         if nth(1, v) == "vec" {
             return "vec"
         } else {
             return "struct"
         }
-    } else if (xaireTagHeadP(v, "xaire-fut") != nil || xaireTagHeadP(v, "xaire-hamt-fallback") != nil) {
+    } else if ((xaireTagHeadP(v, "xaire-fut")) != nil || (xaireTagHeadP(v, "xaire-hamt-fallback")) != nil) {
         return "object"
-    } else if xaireTagHeadP(v, "xaire-href") != nil {
+    } else if (xaireTagHeadP(v, "xaire-href")) != nil {
         switch nth(2, v) {
         case 1:
             return "pair"
@@ -3178,14 +3178,14 @@ func xairePackedApply(_ rname: String, _ f: Any?, _ args: XaaeAnyList, _ astk: X
         }())
         let bitsOp = (rname == "rt_b_f64_to_bits" || rname == "rt_b_bits_to_f64")
         let strbufOp = (bitsOp != nil ||
-            stringEqAt(rname, 0, "rt_b_strbuf_") != nil ||
-            stringEqAt(rname, 0, "rt_fbip_strbuf_") != nil)
+            (stringEqAt(rname, 0, "rt_b_strbuf_")) != nil ||
+            (stringEqAt(rname, 0, "rt_fbip_strbuf_")) != nil)
         let prefix = ({
             if !(strbufOp != nil && stringp(msg)) {
                 return nil
-            } else if stringEqAt(msg, 0, "strbuf: expected builder, got ") != nil {
+            } else if (stringEqAt(msg, 0, "strbuf: expected builder, got ")) != nil {
                 return "strbuf: expected builder, got "
-            } else if (stringEqAt(msg, 0, "expected an f64 value, got ") != nil && (bitsOp != nil || pairp(args.1))) {
+            } else if ((stringEqAt(msg, 0, "expected an f64 value, got ")) != nil && (bitsOp != nil || pairp(args.1))) {
                 return "expected an f64 value, got "
             } else if `else` != nil {
                 return nil
@@ -3196,7 +3196,7 @@ func xairePackedApply(_ rname: String, _ f: Any?, _ args: XaaeAnyList, _ astk: X
         let virtualType = ({
             if prefix == nil {
                 return nil
-            } else if (bitsOp != nil || stringEqAt(prefix, 0, "strbuf") != nil) {
+            } else if (bitsOp != nil || (stringEqAt(prefix, 0, "strbuf")) != nil) {
                 return xaireVirtualTypeName(args.0, mem)
             } else if `else` != nil {
                 return xaireVirtualTypeName(cadr(args), mem)
@@ -3530,7 +3530,7 @@ func xaireCallByteOp(_ spec: XaaeAnyList, _ args: XaaeAnyList, _ st: XaaeState) 
 /// Reads a runtime operand without following references past the lifetime of their arena.
 func xaireDerefLiveHref(_ v: Any, _ dgen: XaaeGenSet, _ agen: XaaeIntMap) -> Any? {
     let (ok, dv) = xaireDeref(v, dgen)
-    if (ok != nil && xaireTagHeadP(dv, "xaire-href") != nil) {
+    if (ok != nil && (xaireTagHeadP(dv, "xaire-href")) != nil) {
         let (okl, res) = xaireCheckAddrLive(nth(1, dv), dgen, agen)
         if okl != nil {
             return (true, dv)
@@ -3568,7 +3568,7 @@ func xaireRtStringEqAt(_ vals: XaaeAnyList, _ dgen: XaaeGenSet, _ mem: XaaeMemMa
                 } else if !numberp(i) {
                     return (nil, ["trap", "type", "Expected integer\n"])
                 } else {
-                    return (true, [(xaireFixnumP(i) != nil && i >= 0 && stringEqAt(s, i, pat) != nil)])
+                    return (true, [(xaireFixnumP(i) != nil && i >= 0 && (stringEqAt(s, i, pat)) != nil)])
                 }
             }
         }
@@ -3639,7 +3639,7 @@ func xaireRtSequence(_ rname: String, _ vals: XaaeAnyList, _ dgen: XaaeGenSet, _
             let addr = (href != nil ? nth(1, v) : 0)
             let hk = ((href != nil && nth(2, v) == 5 && mem != nil) ? xaireHrefHdrKind(addr, mem) : nil)
             let hkm = (numberp(hk) ? hk : -1)
-            let vecLike = (vecp(v) || xaireTagHeadP(v, "xaire-struct") != nil || hkm == 104 || hkm == 120 || hkm == 152)
+            let vecLike = (vecp(v) || (xaireTagHeadP(v, "xaire-struct")) != nil || hkm == 104 || hkm == 120 || hkm == 152)
             let listLike = (v == nil || xaireRtPairP(v) || (href != nil && nth(2, v) == 1))
             if lenP != nil {
                 if stringp(v) {
@@ -3716,9 +3716,9 @@ func xaireRtTypeName(_ v: Any, _ mem: XaaeMemMap) -> String {
         return "map"
     } else if strbufp(v) != nil {
         return "strbuf"
-    } else if xaireTagHeadP(v, "xaire-clo") != nil {
+    } else if (xaireTagHeadP(v, "xaire-clo")) != nil {
         return "function"
-    } else if xaireTagHeadP(v, "xaire-href") != nil {
+    } else if (xaireTagHeadP(v, "xaire-href")) != nil {
         let tg = nth(2, v)
         if tg == 6 {
             return "integer"
@@ -3967,7 +3967,7 @@ func xaireReifyCollectSpine(_ cur: Any, _ mem: XaaeMemMap, _ dgen: XaaeGenSet, _
         return (nil, dv, nil)
     } else if dv == nil {
         return (true, reverse(revAcc), nil)
-    } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 1 && mem != nil) {
+    } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 1 && mem != nil) {
         let addr = nth(1, dv)
         return xaireReifyCollectSpine(
             xaireMemLoad(mem, addr + 16, "val"),
@@ -3990,21 +3990,21 @@ func xaireReifySexpLoop(_ mode: String, _ v: Any, _ stk: XaaeAnyList, _ hasRaw: 
         let (ok, dv) = xaireDerefLiveHref(v, dgen, agen)
         if ok == nil {
             return (nil, dv, nil)
-        } else if xaireTagHeadP(dv, "xaire-clo") != nil {
+        } else if (xaireTagHeadP(dv, "xaire-clo")) != nil {
             let (okc, err) = xaireCheckNoDeadWl(nth(2, dv), dgen, agen)
             if okc == nil {
                 return (nil, err, nil)
             } else {
                 return xaireReifySexpLoop("ret", xaireFmtFnSentinel, stk, hasRaw, mem, dgen, agen)
             }
-        } else if xaireTagHeadP(dv, "xaire-fut") != nil {
+        } else if (xaireTagHeadP(dv, "xaire-fut")) != nil {
             let (okc, err) = xaireCheckNoDeadWl([nth(1, dv)], dgen, agen)
             if okc == nil {
                 return (nil, err, nil)
             } else {
                 return xaireReifySexpLoop("ret", (xaireFmtRawTag, "#<future>"), stk, true, mem, dgen, agen)
             }
-        } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+        } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
             let sk = nth(1, dv)
             if (sk == "vec" || sk == "raw-f64-struct" || sk == "raw-i64-struct") {
                 let items = nth(2, dv)
@@ -4024,7 +4024,7 @@ func xaireReifySexpLoop(_ mode: String, _ v: Any, _ stk: XaaeAnyList, _ hasRaw: 
             } else {
                 return xaireReifySexpLoop("ret", (xaireFmtRawTag, "#<obj>"), stk, true, mem, dgen, agen)
             }
-        } else if xaireTagHeadP(dv, "xaire-href") != nil {
+        } else if (xaireTagHeadP(dv, "xaire-href")) != nil {
             let addr = nth(1, dv)
             let htag = nth(2, dv)
             if (htag == 1 && mem != nil) {
@@ -4542,9 +4542,9 @@ func xaireRtFxName(_ rname: String) -> Any? {
 private func xaireVecLenVal(_ dv: Any, _ mem: XaaeMemMap) -> Any? {
     if vecp(dv) {
         return Int64(dv.count)
-    } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+    } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
         return xaireListLen(nth(2, dv))
-    } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5) {
+    } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5) {
         let addr = nth(1, dv)
         let hk = xaireHrefHdrKind(addr, mem)
         if hk == 104 {
@@ -4563,10 +4563,10 @@ private func xaireVecLenVal(_ dv: Any, _ mem: XaaeMemMap) -> Any? {
 private func xaireVecRefVal(_ dv: Any, _ idxV: Any, _ op: String, _ mem: XaaeMemMap, _ astk: XaaeArenaStack) -> Any? {
     if vecp(dv) {
         return xaireOkStar((idx(xaireResolveIdx(idxV, Int64(dv.count), op)))(), (true, dv[idx]))
-    } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+    } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
         let fs = nth(2, dv)
         return xaireOkStar((idx(xaireResolveIdx(idxV, xaireListLen(fs), op)))(), (true, nth(idx, fs)))
-    } else if (xaireTagHeadP(dv, "xaire-href") != nil && nth(2, dv) == 5) {
+    } else if ((xaireTagHeadP(dv, "xaire-href")) != nil && nth(2, dv) == 5) {
         let addr = nth(1, dv)
         let hk = xaireHrefHdrKind(addr, mem)
         if hk == 104 {

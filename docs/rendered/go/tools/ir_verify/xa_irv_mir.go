@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -905,10 +905,35 @@ func xavAmirCheckD4aIsa(ins any, fnName string, idx int64, strictP bool, allowPr
 	}
 }
 
+// Validate 128-bit lane-selector AVX2 opcodes `257` (`vinserti128 y, y, x, 0|1`) and `258` (`vextracti128 x, y, 0|1`).
+// local
+func xavAmirCheckAvx2Lane(ins any, fnName string, idx int64, op int64, alen int64) *string {
+	if (op == 257) {
+		if ((alen == 5) &&
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			alTruthy(xavRegOkP(xavI2(ins))) &&
+			alTruthy(xavRegOkP(xavI3(ins))) &&
+			alTruthy(fixnump(xavI4(ins))) &&
+			((xavI4(ins) == 0) || (xavI4(ins) == 1))) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid vinserti128 operand in op 257")
+		}
+	} else if ((alen == 4) &&
+		alTruthy(xavRegOkP(xavI1(ins))) &&
+		alTruthy(xavRegOkP(xavI2(ins))) &&
+		alTruthy(fixnump(xavI3(ins))) &&
+		((xavI3(ins) == 0) || (xavI3(ins) == 1))) {
+		return nil
+	} else {
+		return alCat(fnName, "@", alStr(idx), ": invalid vextracti128 operand in op 258")
+	}
+}
+
 // Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 // Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 // minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
+// SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 // probe 182); label ops route to `xav-amir-check-inst-labels`.
 func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, bopts any) any {
 	if (!pairp(ins)) {
@@ -918,12 +943,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 248) ||
+			(op > 260) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..248: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..260: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -937,7 +962,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": forbidden wrgsbase: the GS base is the thread-context pointer")
 				}
-			case 164, 165, 166, 167, 168, 169, 170, 173, 214:
+			case 164, 165, 166, 167, 168, 169, 170, 173, 214, 256, 259, 260:
 				if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavRegOkP(xavI2(ins)))) {
 					return nil
 				} else {
@@ -961,7 +986,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				)
 			case 217, 218, 219, 220, 221, 222, 223, 224:
 				return xavCheckFpxInst(ins, fnName, idx, op, alen)
-			case 172, 174, 175, 176, 212, 213:
+			case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1112,7 +1137,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid SSE/SHA-NI reg-reg operand in op ", alStr(op))
 				}
-			case 155, 157, 239:
+			case 155, 157, 239, 253, 254, 255:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1123,6 +1148,8 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid SSE/SSSE3 xxi imm8 operand in op ", alStr(op))
 				}
+			case 257, 258:
+				return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen)
 			case 161, 162:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
@@ -2103,7 +2130,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 248) ||
+			(op > 260) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
@@ -3619,7 +3646,7 @@ func xavAmirEscapeSrc(ins []any) int64 {
 	switch __xar_case_k {
 	case 3, 39, 41, 43, 45, 188, 190, 248, 72, 73, 74, 136, 144:
 		return xavI3(ins)
-	case 17, 71, 79, 92:
+	case 17, 71, 79, 92, 259:
 		return xavI2(ins)
 	case 18:
 		return xavI1(ins)
@@ -3661,7 +3688,7 @@ func xavAmirEscapeErr(ins []any, rsp int64, framed bool, fpm XaiFpMap) string {
 		return ""
 	} else if (alHead(ins) == 18) {
 		return "frame-derived address escapes through push"
-	} else if ((alHead(ins) == 79) || (alHead(ins) == 92)) {
+	} else if ((alHead(ins) == 79) || (alHead(ins) == 92) || (alHead(ins) == 259)) {
 		return "frame-derived address escapes into an XMM register"
 	} else {
 		return "frame-derived address escapes through a memory store"
@@ -3691,7 +3718,7 @@ func xavAmirTcEscapeErr(ins []any, fpm XaiFpMap) string {
 			return ""
 		} else if (op == 18) {
 			return "thread-context address escapes through push"
-		} else if ((op == 79) || (op == 92)) {
+		} else if ((op == 79) || (op == 92) || (op == 259)) {
 			return "thread-context address escapes into an XMM register"
 		} else {
 			return "thread-context address escapes through a memory store"
@@ -4437,6 +4464,7 @@ func xavAmirLlblStep(ins []any, prevIns any, fpm XaiFpMap, fpm1 XaiFpMap, l2b Xa
 		} else if ((op == 4) ||
 			(op == 80) ||
 			(op == 93) ||
+			(op == 260) ||
 			alTruthy(xavAmirSetccZextP(ins, prevIns)) ||
 			(((op == 24) || (op == 27) || (op == 163)) && alEqual(nth(1, ins), nth(2, ins)))) {
 			return (m0 & ((wmask ^ 65535) & 65535))
@@ -4639,7 +4667,7 @@ func xavAmirElblEscapeErr(ins []any, be any, tcbp any, fpm XaiFpMap) string {
 		op := alHead(ins)
 		if ((src < 0) || ((alMapGetOr(fpm, 37, 0) & xavBitm(src)) == 0)) {
 			return ""
-		} else if ((op == 79) || (op == 92)) {
+		} else if ((op == 79) || (op == 92) || (op == 259)) {
 			return "rip-relative label address escapes into an XMM register"
 		} else if ((op == 18) || (!(be == nil))) {
 			return "rip-relative label address escapes into a frame slot"

@@ -1121,7 +1121,7 @@ pub mod acr_raft_store {
                     if false {
                         err(e)
                     } else if false {
-                        let base_vs = (if (sblob.is_none() && (!(al_at(mp, 3)).is_none())) { al_at(mp, 3) } else { al_at(sp0, 2) });
+                        let base_vs = (if (sblob.is_none() && (!((al_at(mp, 3)).is_none()))) { al_at(mp, 3) } else { al_at(sp0, 2) });
                         let sp = vec![al_at(sp0, 0), al_at(sp0, 1), base_vs, al_at(sp0, 3)];
                         recover_wal_stage(dir, sp, vec![al_at(mp, 0), al_at(mp, 1), al_at(mp, 2)])
                     } else {

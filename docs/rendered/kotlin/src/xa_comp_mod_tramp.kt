@@ -3635,7 +3635,7 @@ fun xaFfiCstrLeafTrampTry(d: Any?, flbl: Any?, fnLblMap: Any?, idx: Any?, td: An
     val hit = idx[flbl]
     if (!(xaFfiCstrLeafTargetP(td) != null &&
         pairp(hit) &&
-        xaFfiCstrSigOkP(params, retTy, 0L, null) != null &&
+        (xaFfiCstrSigOkP(params, retTy, 0L, null)) != null &&
         stringDowncase(xaAirFnName(hit.first).toString()) == stringDowncase(xaFfiExpAlienFn(d).toString()))) {
         return null
     } else {
@@ -3644,7 +3644,7 @@ fun xaFfiCstrLeafTrampTry(d: Any?, flbl: Any?, fnLblMap: Any?, idx: Any?, td: An
             return null
         } else {
             val order = nth(0L, ar)
-            val onlyBor = !(nth(1L, ar) != null)
+            val onlyBor = !((nth(1L, ar)) != null)
             val rcalled = nth(2L, ar)
             val clMap = xaFfiCstrClMap(order, cSym, 0L, emptyMap())
             val cregs = if (rcalled != null) null else xaFfiCstrCstrRegs(params, 0L, null)

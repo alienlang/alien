@@ -694,7 +694,7 @@ object AcrH3 {
             fieldsAllowed(fs, listOf(":method", ":scheme", ":authority", ":path"), null) &&
             tokenOk(m, 0L) &&
             hostAuthorityOk(fs) &&
-            run {
+            (run {
                 if (m == "CONNECT") {
                     (countField(fs, ":scheme", 0L) == 0L &&
                         countField(fs, ":path", 0L) == 0L &&
@@ -703,7 +703,7 @@ object AcrH3 {
                 } else {
                     (schemeOk(sc) && pathOk(m, sc, p))
                 }
-            } != null)
+            }) != null)
     }
 
     // True for a well-formed response header section: valid names and exactly one :status pseudo-header.
@@ -908,7 +908,7 @@ object AcrH3 {
                 val typeOk = Qw.vlqOk(wire, off, size)
                 val ft = if (typeOk != null) Qw.vlqAt(wire, off) else -1L
                 val lo = if (typeOk != null) off + Qw.vlqSizeAt(wire, off) else off
-                val lenOk = (typeOk != null && Qw.vlqOk(wire, lo, size) != null)
+                val lenOk = (typeOk != null && (Qw.vlqOk(wire, lo, size)) != null)
                 val p = if (lenOk != null) lo + Qw.vlqSizeAt(wire, lo) else off
                 val n = if (lenOk != null) Qw.vlqAt(wire, lo) else 0L
                 val rem = if (ignorableFrame(ft, n)) left - 1L else left
@@ -1215,7 +1215,7 @@ object AcrH3 {
                 val typeOk = Qw.vlqOk(b, start, b.length)
                 val ty = if (typeOk != null) Qw.vlqAt(b, start) else -1L
                 val lo = if (typeOk != null) start + Qw.vlqSizeAt(b, start) else start
-                val lenOk = (typeOk != null && Qw.vlqOk(b, lo, b.length) != null)
+                val lenOk = (typeOk != null && (Qw.vlqOk(b, lo, b.length)) != null)
                 when {
                     (reqForbidden(ty) || (!(lenOk != null) && (b.length - lo) >= 8L)) -> {
                         return H3Scan(-2L, 0L, n, "", left, hdrs, phase)
@@ -1949,7 +1949,7 @@ object AcrH3 {
         val st1 = h3QpackEncStep(st0, chunk)
         if (st1.err > 0L) {
             Q.quicClose(c, st1.err, "QPACK encoder stream error")
-            return (qctx.copy(encChunks = null)).copy(encBytes = 0L).copy(encNeed = 0L)
+            return ((qctx.copy(encChunks = null)).copy(encBytes = 0L)).copy(encNeed = 0L)
         } else {
             val dt2 = st1.tbl
             val ds = qctx.decSid
@@ -1966,7 +1966,7 @@ object AcrH3 {
                     dack1
                 }
             }
-            return (qctx.copy(decTbl = dt2)).copy(encChunks = st1.chunks).copy(encBytes = st1.bytes).copy(encNeed = st1.need).copy(blocked = rem).copy(decAcked = dack2)
+            return (((((qctx.copy(decTbl = dt2)).copy(encChunks = st1.chunks)).copy(encBytes = st1.bytes)).copy(encNeed = st1.need)).copy(blocked = rem)).copy(decAcked = dack2)
         }
     }
 
@@ -3539,7 +3539,7 @@ object AcrH3 {
             return null
         } else {
             val ctl = Q.quicOpenStream(c, null)
-            if (ctl < 0L || !(Q.quicStreamSend(c, ctl, controlPreface(qc, qb), null) != null)) {
+            if (ctl < 0L || !((Q.quicStreamSend(c, ctl, controlPreface(qc, qb), null)) != null)) {
                 Q.quicClose(c, 258L, "control stream")
                 return null
             } else {

@@ -356,7 +356,7 @@ pub fn xa_sym_members_mono(tp: Val) -> Val {
 /// Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
 /// and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
 pub fn xa_sym_or_inf_p(tp: Val) -> Val {
-    (pairp(tp) && ((head(tp) == "or") && (!(xa_nth_safe(2, tp)).is_none())))
+    (pairp(tp) && ((head(tp) == "or") && (!((xa_nth_safe(2, tp)).is_none()))))
 }
 
 /// Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
@@ -485,7 +485,7 @@ pub fn xa_sym_union_lit_names(ms: Val, acc: Val) -> Val {
 pub fn xa_sym_first_dup(names: Val, seen: Val) -> Val {
     if names.is_none() {
         None
-    } else if (!(xa_sb_has_p(head(names), seen)).is_none()) {
+    } else if (!((xa_sb_has_p(head(names), seen)).is_none())) {
         head(names)
     } else {
         xa_sym_first_dup(tail(names), xa_avl_put(head(names), true, seen))
@@ -603,7 +603,7 @@ pub fn xa_sym_eq_test_pair(args: Val, mset: Val) -> Val {
     if (nm.is_none() ||
         v.is_none() ||
         symbolp(v).is_none() ||
-        (!(xa_sb_has_p(v.to_string(), mset)).is_none())) {
+        (!((xa_sb_has_p(v.to_string(), mset)).is_none()))) {
         None
     } else {
         cons(v.to_string(), nm)

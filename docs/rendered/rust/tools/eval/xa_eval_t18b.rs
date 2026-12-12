@@ -519,11 +519,11 @@ fn xae_t18b_parse_trait_hdr(hdr: Val, smap: Val) -> Val {
             al_truthy(&(xae_t15_kw_sym_p(xae_base_name(low)))) ||
             (!al_truthy(&(xae_qual_name_ok_p(low))))) {
             xae_raise(concat("Trait error: invalid trait name ", low))
-        } else if (!(xae_lookup_trait(low, smap)).is_none()) {
+        } else if (!((xae_lookup_trait(low, smap)).is_none())) {
             xae_raise(concat("Trait error: duplicate trait ", low))
-        } else if ((!(smap.get(string_to_symbol(concat("__stype:", low)))).is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none()) ||
-            (!(xae_lookup_alias(low, smap)).is_none())) {
+        } else if ((!((smap.get(string_to_symbol(concat("__stype:", low)))).is_none())) ||
+            (!((smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) ||
+            (!((xae_lookup_alias(low, smap)).is_none()))) {
             xae_raise(concat("Trait error: trait ", low, " conflicts with an existing type"))
         } else {
             let (tps, eps) = xae_t18b_parse_trait_params(tail(hdr), low, HashMap::new(), None, None);
@@ -678,7 +678,7 @@ fn xae_t18b_parse_trait_method(item: Val, tname: String, tps: Val, tpset: Val, e
             xae_raise(concat("Trait error: invalid method name ", mlow, " in trait ", tname))
         } else if (seen.contains_key(mlow) ||
             (!owner.is_none()) ||
-            (!(smap.get(string_to_symbol(concat("__trait_at:", mlow)))).is_none())) {
+            (!((smap.get(string_to_symbol(concat("__trait_at:", mlow)))).is_none()))) {
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " collides with an existing trait member"))
         } else if ((n < 4) || (!symbolp(arrow)) || (!(string_downcase(arrow.to_string()) == "->"))) {
             xae_raise(concat("Trait error: method ", mlow, " of trait ", tname, " must declare a return type"))
@@ -1120,7 +1120,7 @@ pub fn xae_t18b_impl_needs_p(args: Val, smap: Val) -> bool {
         } else {
             ""
         };
-        if ((!(tname == "")) && (!(xae_t18b_trait_eff_rec(tname, smap)).is_none())) {
+        if ((!(tname == "")) && (!((xae_t18b_trait_eff_rec(tname, smap)).is_none()))) {
             true
         } else {
             al_or(
@@ -1868,7 +1868,7 @@ fn xae_t18b_mentions_self_p(texpr: Val, tp: String, smap: Val) -> bool {
         None
     } else if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
         let hs = string_downcase(head(texpr).to_string());
-        if ((!(xae_t15_lookup_assoc(hs, smap)).is_none()) &&
+        if ((!((xae_t15_lookup_assoc(hs, smap)).is_none())) &&
             pairp(tail(texpr)) &&
             tail(tail(texpr)).is_none() &&
             symbolp(head(tail(texpr))) &&
@@ -2013,7 +2013,7 @@ fn xae_t18b_supers_obj_safe_reason(sups: Val, smap: Val, seen: Val) -> Val {
         if seen.contains_key(s) {
             xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
         } else if (pairp(xae_t18b_trait_eps(s, smap)) ||
-            (al_truthy(&(trec)) && (!(xae_t18b_own_safe_reason(trec, smap)).is_none()))) {
+            (al_truthy(&(trec)) && (!((xae_t18b_own_safe_reason(trec, smap)).is_none())))) {
             concat("supertrait ", s, " is not object safe")
         } else {
             xae_t18b_supers_obj_safe_reason(append(tail(sups), (if trec.is_none() { None } else { al_at(trec, 3) })), smap, map_put(seen, s, true))
@@ -3094,8 +3094,8 @@ fn xae_t18b_join_dyn(t1: Val, t2: Val, smap: Val, tpset: Val) -> Val {
         (!t2.is_none()) &&
         (string_downcase(xae_format_sexp(t1)) == string_downcase(xae_format_sexp(t2)))) {
         t1
-    } else if ((!(xae_t18b_dyn_trait_in(t1, smap, tpset, 0)).is_none()) ||
-        (!(xae_t18b_dyn_trait_in(t2, smap, tpset, 0)).is_none())) {
+    } else if ((!((xae_t18b_dyn_trait_in(t1, smap, tpset, 0)).is_none())) ||
+        (!((xae_t18b_dyn_trait_in(t2, smap, tpset, 0)).is_none()))) {
         vec![
             sym("or"),
             (if t1.is_none() { sym("any") } else { t1 }),
@@ -3129,7 +3129,7 @@ fn xae_t18b_infer_cond(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> 
                         (((s == "t") || (s == "else")) && (!env.contains_key(s)))
                     }))) {
                     acc
-                } else if (!(xae_t18b_dyn_trait_in(acc, al_at(ctx, 0), tpset, 0)).is_none()) {
+                } else if (!((xae_t18b_dyn_trait_in(acc, al_at(ctx, 0), tpset, 0)).is_none())) {
                     vec![sym("?"), acc]
                 } else {
                     None
@@ -3236,7 +3236,7 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
         }
     } else if ((h == "if") && (xae_proper_list_len_loop(args, 0) == 2)) {
         let t1 = xae_t18b_infer_ty(head(tail(args)), env, tpset, ctx);
-        if (!(xae_t18b_dyn_trait_in(t1, smap, tpset, 0)).is_none()) {
+        if (!((xae_t18b_dyn_trait_in(t1, smap, tpset, 0)).is_none())) {
             vec![sym("?"), t1]
         } else {
             None

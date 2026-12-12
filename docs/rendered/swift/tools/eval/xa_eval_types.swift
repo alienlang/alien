@@ -115,7 +115,7 @@ func xaeAliasRefsLoop(_ texpr: Any?, _ tpset: XaeStrSet, _ smap: XaeSymMap, _ ac
         return xaeT18bAliasRefsDyn(texpr, tpset, smap, acc)
     } else if xaeT15RecordFormP(texpr) != nil {
         return xaeT15AliasRefsRecord(texpr, tpset, smap, acc)
-    } else if xaeT12RefineP(texpr, smap, tpset) != nil {
+    } else if (xaeT12RefineP(texpr, smap, tpset)) != nil {
         return xaeAliasRefsLoop(texpr.0, tpset, smap, acc)
     } else if (pairp(texpr) && xaeProperListLenLoop(texpr, 0) >= 0 && symbolp(texpr.0) && texpr.0 != nil) {
         let hd = texpr.0
@@ -286,7 +286,7 @@ func xaeValidateTypeExpr(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: A
             } else if ar == 0 {
                 return true
             } else {
-                return xaeRaise("Type error: type " + s + " expects " + String(ar) + (ar == 1 ? " type argument, got 0" : " type arguments, got 0"))
+                return xaeRaise("Type error: type " + s + " expects " + String(ar) + ((ar == 1 ? " type argument, got 0" : " type arguments, got 0")))
             }
         }
     } else if pairp(texpr) {
@@ -318,14 +318,14 @@ func xaeValidateTypeExpr(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: A
                 return true
             } else if xaeT15RecordHeadP(s) != nil {
                 return xaeT15ValidateRecord(texpr, smap, tpset, effset, intarg, isb, 0)
-            } else if xaeT12RefineP(texpr, smap, tpset) != nil {
+            } else if (xaeT12RefineP(texpr, smap, tpset)) != nil {
                 return xaeT12ValidateRefine(texpr, smap, tpset, effset)
             } else if (isb != nil && intarg != nil) {
                 return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level")
             } else if (isb != nil && s == "vec") {
                 if n == 1 {
                     return xaeValidateTypeExpr(args.0, smap, tpset, effset, true, nil)
-                } else if xaeVecLenFormP(args, n, "!vec") != nil {
+                } else if (xaeVecLenFormP(args, n, "!vec")) != nil {
                     xaeT21ChkLenScope(cadr(args), tpset, texpr)
                     return xaeValidateTypeExpr(args.0, smap, tpset, effset, true, nil)
                 } else {
@@ -338,7 +338,7 @@ func xaeValidateTypeExpr(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: A
                     return xaeValidateTypeList(args, smap, tpset, effset, true)
                 }
             } else if (isb != nil && xaeTypedVecHeadP(s) != nil) {
-                if xaeTypedVecLenFormP(args, n, "!" + s) != nil {
+                if (xaeTypedVecLenFormP(args, n, "!" + s)) != nil {
                     return xaeT21ChkLenScope(args.0, tpset, texpr)
                 } else {
                     return xaeRaise("Type error: uniqueness annotation !" + s + " cannot be parameterized")
@@ -348,14 +348,14 @@ func xaeValidateTypeExpr(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: A
             } else if s == "vec" {
                 if n == 1 {
                     return xaeValidateTypeExpr(args.0, smap, tpset, effset, true, nil)
-                } else if xaeVecLenFormP(args, n, "vec") != nil {
+                } else if (xaeVecLenFormP(args, n, "vec")) != nil {
                     xaeT21ChkLenScope(cadr(args), tpset, texpr)
                     return xaeValidateTypeExpr(args.0, smap, tpset, effset, true, nil)
                 } else {
                     return xaeRaise("Type error: vec expects 1 type argument")
                 }
             } else if xaeTypedVecHeadP(s) != nil {
-                if xaeTypedVecLenFormP(args, n, s) != nil {
+                if (xaeTypedVecLenFormP(args, n, s)) != nil {
                     return xaeT21ChkLenScope(args.0, tpset, texpr)
                 } else {
                     return xaeRaise("Type error: type " + s + " expects 0 type arguments, got " + String(n))
@@ -424,7 +424,7 @@ func xaeValidateTypeExpr(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: A
                 let ar = xaeLookupTdeclArity(s, smap)
                 if ar != nil {
                     if !(n == ar) {
-                        return xaeRaise("Type error: type " + s + " expects " + String(ar) + (ar == 1 ? " type argument, got " : " type arguments, got ") + String(n))
+                        return xaeRaise("Type error: type " + s + " expects " + String(ar) + ((ar == 1 ? " type argument, got " : " type arguments, got ")) + String(n))
                     } else {
                         return xaeValidateTargListPos(
                             args,
@@ -436,7 +436,7 @@ func xaeValidateTypeExpr(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ effset: A
                             effset
                         )
                     }
-                } else if xaeT15AssocProjValidP(s, args, smap, tpset, effset) != nil {
+                } else if (xaeT15AssocProjValidP(s, args, smap, tpset, effset)) != nil {
                     return true
                 } else if xaeKnownTypeSymP(hd) != nil {
                     return xaeRaise("Type error: type " + s + " expects 0 type arguments, got " + String(n))
@@ -637,7 +637,7 @@ func xaeExpandTypeIn(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ submap: Any?,
                         let rhs = arec[1]
                         if tps != nil {
                             let want = xaeProperListLenLoop(tps, 0)
-                            return xaeRaise("Type error: type " + s + " expects " + String(want) + (want == 1 ? " type argument, got 0" : " type arguments, got 0"))
+                            return xaeRaise("Type error: type " + s + " expects " + String(want) + ((want == 1 ? " type argument, got 0" : " type arguments, got 0")))
                         } else if (visiting.index(forKey: s) != nil) {
                             return xaeRaise("Type error: cyclic type alias " + s)
                         } else {
@@ -656,7 +656,7 @@ func xaeExpandTypeIn(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ submap: Any?,
                 return (texpr, 1, b0)
             } else if xaeT15RecordFormP(texpr) != nil {
                 return xaeT15ExpandRecordIn(texpr, smap, tpset, submap, visiting, b0)
-            } else if xaeT12RefineP(texpr, smap, tpset) != nil {
+            } else if (xaeT12RefineP(texpr, smap, tpset)) != nil {
                 let (eb, bsz, b1) = xaeExpandTypeIn(texpr.0, smap, tpset, submap, visiting, b0)
                 return (xaeT12RefineMerge(eb, cadr(texpr), cddr(texpr), smap, tpset), bsz + 1, b1)
             } else if (hs == "fn" || hs == "function") {
@@ -693,7 +693,7 @@ func xaeExpandTypeIn(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ submap: Any?,
                 }
             } else if hs == "dyn" {
                 return xaeT18bExpandDynIn(texpr, smap, tpset, submap, visiting, b0)
-            } else if (xaeEffArgShapeP(hd) != nil && !(xaeT21aQualNtHeadP(hd, smap) != nil)) {
+            } else if (xaeEffArgShapeP(hd) != nil && !((xaeT21aQualNtHeadP(hd, smap)) != nil)) {
                 let se = xaeSubstEffElems(texpr, submap, nil)
                 let sz = (pairp(se) ? 1 + xaeProperListLenLoop(se, 0) : 1)
                 if budget < sz {
@@ -712,7 +712,7 @@ func xaeExpandTypeIn(_ texpr: Any?, _ smap: Any?, _ tpset: Any?, _ submap: Any?,
                     let want = xaeProperListLenLoop(tps, 0)
                     let got = xaeProperListLenLoop(args, 0)
                     if !(want == got) {
-                        return xaeRaise("Type error: type " + hs + " expects " + String(want) + (want == 1 ? " type argument, got " : " type arguments, got ") + String(got))
+                        return xaeRaise("Type error: type " + hs + " expects " + String(want) + ((want == 1 ? " type argument, got " : " type arguments, got ")) + String(got))
                     } else {
                         let (eargs, eszs, _asz, b1) = xaeExpandTypeListIn(args, smap, tpset, submap, visiting, b0, nil, nil, 0)
                         if (visiting.index(forKey: hs) != nil) {
@@ -1073,7 +1073,7 @@ func xaeUnbangTypeStr(_ sym: Any?) -> Any? {
 func xaeTypeExprListP(_ xs: Any?, _ smap: Any?, _ tpset: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if (pairp(xs) && xaeTypeExprP(xs.0, smap, tpset) != nil) {
+    } else if (pairp(xs) && (xaeTypeExprP(xs.0, smap, tpset)) != nil) {
         return xaeTypeExprListP(xs.1, smap, tpset)
     } else {
         return nil
@@ -1106,16 +1106,16 @@ func xaeTypeExprP(_ expr: Any?, _ smap: Any?, _ tpset: Any?) -> Any? {
             return xaeT12SingletonName(expr) != nil
         } else if xaeT15RecordHeadP(s) != nil {
             return xaeT15RecordTypeExprP(expr, smap, tpset)
-        } else if xaeT12RefineP(expr, smap, tpset) != nil {
+        } else if (xaeT12RefineP(expr, smap, tpset)) != nil {
             return xaeTypeExprP(expr.0, smap, tpset)
         } else if (isBang != nil && s == "vec") {
             return ((n == 1 || (n == 2 && xaeVecLenOkP(cadr(args)) != nil)) &&
-                xaeTypeExprP(args.0, smap, tpset) != nil)
+                (xaeTypeExprP(args.0, smap, tpset)) != nil)
         } else if (isBang != nil && s == "map") {
-            return (n == 2 && xaeTypeExprListP(args, smap, tpset) != nil)
+            return (n == 2 && (xaeTypeExprListP(args, smap, tpset)) != nil)
         } else if (isBang != nil && xaeTypedVecHeadP(s) != nil) {
             return (n == 1 && xaeVecLenOkP(args.0) != nil)
-        } else if ((isBang != nil || xaeT21aSymAmpP(hd) != nil) && xaeT21aQualNtHeadP(hd, smap) != nil) {
+        } else if ((isBang != nil || xaeT21aSymAmpP(hd) != nil) && (xaeT21aQualNtHeadP(hd, smap)) != nil) {
             let nt = sub(rawS, 1, Int64(rawS.count))
             let ar = xaeLookupTdeclArity(nt, smap)
             return (ar != nil && ar > 0 && n == ar && xaeTargListP(args, smap, tpset))
@@ -1123,34 +1123,34 @@ func xaeTypeExprP(_ expr: Any?, _ smap: Any?, _ tpset: Any?) -> Any? {
             return nil
         } else if s == "vec" {
             return ((n == 1 || (n == 2 && xaeVecLenOkP(cadr(args)) != nil)) &&
-                xaeTypeExprP(args.0, smap, tpset) != nil)
+                (xaeTypeExprP(args.0, smap, tpset)) != nil)
         } else if xaeTypedVecHeadP(s) != nil {
             return (n == 1 && xaeVecLenOkP(args.0) != nil)
         } else if (s == "list" || s == "pvec" || s == "?" || s == "future") {
-            return (n == 1 && xaeTypeExprP(args.0, smap, tpset) != nil)
+            return (n == 1 && (xaeTypeExprP(args.0, smap, tpset)) != nil)
         } else if (s == "map" || s == "pair") {
-            return (n == 2 && xaeTypeExprListP(args, smap, tpset) != nil)
+            return (n == 2 && (xaeTypeExprListP(args, smap, tpset)) != nil)
         } else if s == "pid" {
-            return (n == 1 && xaeTypeExprP(args.0, smap, tpset) != nil)
+            return (n == 1 && (xaeTypeExprP(args.0, smap, tpset)) != nil)
         } else if s == "or" {
             return (n >= 2 &&
                 xaeUnionHasNonnilP(args) &&
-                xaeTypeExprListP(xaeUnionNonnilMembers(args, nil), smap, tpset) != nil)
+                (xaeTypeExprListP(xaeUnionNonnilMembers(args, nil), smap, tpset)) != nil)
         } else if (s == "values" || s == "tuple") {
-            return (n >= 1 && xaeTypeExprListP(args, smap, tpset) != nil)
+            return (n >= 1 && (xaeTypeExprListP(args, smap, tpset)) != nil)
         } else if s == "struct" {
-            return (n == 1 && xaeTypeExprP(args.0, smap, tpset) != nil)
+            return (n == 1 && (xaeTypeExprP(args.0, smap, tpset)) != nil)
         } else if s == "dyn" {
             return xaeT18bDynTypeExprP(args, smap, tpset)
         } else if (s == "fn" || s == "function") {
-            return ((n == 2 || (n == 3 && xaeFnEffShapeP(nth(2, args)) != nil)) &&
+            return ((n == 2 || (n == 3 && (xaeFnEffShapeP(nth(2, args))) != nil)) &&
                 xaeProperListLenLoop(args.0, 0) >= 0 &&
-                xaeTypeExprListP(args.0, smap, tpset) != nil &&
-                xaeTypeExprP(cadr(args), smap, tpset) != nil)
+                (xaeTypeExprListP(args.0, smap, tpset)) != nil &&
+                (xaeTypeExprP(cadr(args), smap, tpset)) != nil)
         } else {
             let ar = xaeLookupTdeclArity(rawS, smap)
             return ((ar != nil && ar > 0 && n == ar && xaeTargListP(args, smap, tpset)) ||
-                xaeT15AssocProjShapeP(rawS, args, smap, tpset) != nil)
+                (xaeT15AssocProjShapeP(rawS, args, smap, tpset)) != nil)
         }
     } else {
         return nil
@@ -1166,7 +1166,7 @@ func xaeTargListP(_ xs: Any?, _ smap: Any?, _ tpset: Any?) -> Bool {
         (xs.0 == nil ||
             xaeEffArgShapeP(xs.0) != nil ||
             xaeEffListShapeP(xs.0) != nil ||
-            xaeTypeExprP(xs.0, smap, tpset) != nil)) {
+            (xaeTypeExprP(xs.0, smap, tpset)) != nil)) {
         return xaeTargListP(xs.1, smap, tpset)
     } else {
         return nil
@@ -1263,7 +1263,7 @@ func xaeOrMembersTypeP(_ xs: Any?, _ smap: Any?, _ tpset: Any?) -> Bool {
         return xaeOrMembersTypeP(xs.1, smap, tpset)
     } else if xaeOrHeadP(xs.0) {
         return (xaeOrTypeExprP(xs.0, smap, tpset) && xaeOrMembersTypeP(xs.1, smap, tpset))
-    } else if xaeTypeExprP(xs.0, smap, tpset) != nil {
+    } else if (xaeTypeExprP(xs.0, smap, tpset)) != nil {
         return xaeOrMembersTypeP(xs.1, smap, tpset)
     } else {
         return nil
@@ -1335,7 +1335,7 @@ func xaeSplitRetRefinementTp(_ rawret: Any?, _ smap: Any?, _ tpset: Any?) -> Any
                 ts == "pair" ||
                 ts == "future") {
                 if ((hasRes != nil || (xaeRetPredHeadP(p0) != nil && !(xaeOrTypeExprP(p0, smap, tpset)))) &&
-                    !(xaeT12CtrSpecP(rawret, smap, tpset) != nil)) {
+                    !((xaeT12CtrSpecP(rawret, smap, tpset)) != nil)) {
                     return (t0, p0)
                 } else {
                     return (rawret, nil)
@@ -1343,14 +1343,14 @@ func xaeSplitRetRefinementTp(_ rawret: Any?, _ smap: Any?, _ tpset: Any?) -> Any
             } else {
                 let ar = xaeLookupTdeclArity(ts, smap)
                 if (ar != nil && ar > 0) {
-                    if (ar == 1 && !(hasRes != nil) && xaeTypeExprP(p0, smap, tpset) != nil) {
+                    if (ar == 1 && !(hasRes != nil) && (xaeTypeExprP(p0, smap, tpset)) != nil) {
                         return (rawret, nil)
                     } else if hasRes != nil {
                         return (t0, p0)
                     } else {
                         return (rawret, nil)
                     }
-                } else if xaeTypeExprP(rawret, smap, tpset) != nil {
+                } else if (xaeTypeExprP(rawret, smap, tpset)) != nil {
                     return (rawret, nil)
                 } else {
                     return (t0, p0)
@@ -1524,7 +1524,7 @@ func xaeParseRestBinder(_ xs: Any?, _ who: String, _ smap: Any?, _ tpset: Any?, 
             xaeValidateRestType(cadr(p), p.0, who, smap, tpset, effset)
             return (p.0, nth(2, p))
         } else {
-            return xaeRaise("Invalid &rest parameter in " + who + ": expects symbol or (name (list T))" + (allowPred != nil ? " or (name (list T) pred)" : ""))
+            return xaeRaise("Invalid &rest parameter in " + who + ": expects symbol or (name (list T))" + ((allowPred != nil ? " or (name (list T) pred)" : "")))
         }
     }
 }
@@ -1618,7 +1618,7 @@ func xaeParseLambdaBindParamsLoop(_ xs: Any?, _ who: Any?, _ smap: Any?, _ tpset
         } else if (symbolp(p) && p != nil) {
             let key = stringDowncase(String(p))
             if (seen.index(forKey: key) != nil) {
-                return xaeRaise("Duplicate " + (who == "lambda" ? "parameter " : "variable ") + String(p) + " in " + who)
+                return xaeRaise("Duplicate " + ((who == "lambda" ? "parameter " : "variable ")) + String(p) + " in " + who)
             } else {
                 return xaeParseLambdaBindParamsLoop(
                     xs.1,
@@ -1639,7 +1639,7 @@ func xaeParseLambdaBindParamsLoop(_ xs: Any?, _ who: Any?, _ smap: Any?, _ tpset
             let nm = p.0
             let key = stringDowncase(String(nm))
             if (seen.index(forKey: key) != nil) {
-                return xaeRaise("Duplicate " + (who == "lambda" ? "parameter " : "variable ") + String(nm) + " in " + who)
+                return xaeRaise("Duplicate " + ((who == "lambda" ? "parameter " : "variable ")) + String(nm) + " in " + who)
             } else {
                 xaeChkNotValuesType(xaeValidateTypeNobang(cadr(p), smap, tpset, effset))
                 return xaeParseLambdaBindParamsLoop(
@@ -1740,7 +1740,7 @@ func xaeNormSymTypeIn(_ s: String, _ smap: Any?) -> Any? {
 
 /// Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 func xaeStrPfxP(_ s: Any?, _ pfx: String) -> Bool {
-    return (stringp(s) && stringEqAt(s, 0, pfx) != nil)
+    return (stringp(s) && (stringEqAt(s, 0, pfx)) != nil)
 }
 
 /// Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
@@ -1883,7 +1883,7 @@ func xaeNormType(_ typ0: Any?, _ tpset: Any?, _ smap: Any?) -> Any? {
             return xaeT12SingletonPt(typ)
         } else if hs == "record" {
             return xaeT15NormRecord(typ, tpset, smap)
-        } else if xaeT12RefineP(typ, smap, tpset) != nil {
+        } else if (xaeT12RefineP(typ, smap, tpset)) != nil {
             return xaeNormType(typ.0, tpset, smap)
         } else if hs == "vec" {
             let `as` = typ.1
@@ -2001,7 +2001,7 @@ func xaeLamRetMarker(_ typ0: Any?, _ tpset: Any?, _ smap: Any?) -> Any? {
             }
         } else {
             let pts = xaeNormTypesList(slots, tpset, smap, nil)
-            if xaeListAllP(xaePtTrivialP, pts) != nil {
+            if (xaeListAllP(xaePtTrivialP, pts)) != nil {
                 return nil
             } else {
                 return ("mv", pts)
@@ -2060,7 +2060,7 @@ func xaeRawStructFieldsOkP(_ v: [Any], _ i: Int64, _ nf: Int64, _ rkind: String)
 
 /// Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard.
 func xaeUnionOkP(_ ms: Any?, _ v: Any?, _ smap: Any?) -> Bool {
-    return (pairp(ms) && (xaeTypeOkP(ms.0, v, smap) != nil || xaeUnionOkP(ms.1, v, smap)))
+    return (pairp(ms) && ((xaeTypeOkP(ms.0, v, smap)) != nil || xaeUnionOkP(ms.1, v, smap)))
 }
 
 /// Joins union member names with " | " so a failed union guard can name every accepted alternative.
@@ -2142,7 +2142,7 @@ func xaeTypeOkP(_ pt: Any?, _ v: Any?, _ smap: Any?) -> Any? {
     } else if xaeOrPtP(pt) {
         return xaeUnionOkP(pt.1, v, smap)
     } else if xaeOptPtP(pt) {
-        return (v == nil || xaeTypeOkP(pt.1, v, smap) != nil)
+        return (v == nil || (xaeTypeOkP(pt.1, v, smap)) != nil)
     } else if pairp(pt) {
         let st = smap[pt.0]
         if (st != nil && symbolp(st.0)) {
@@ -2278,7 +2278,7 @@ func xaeCheckPtypes(_ pts: Any?, _ vals: Any?, _ smap: Any?, _ cname: Any?) -> A
     } else {
         let pt = pts.0
         let v = vals.0
-        if (pt == 0 || (pt == 1 && fixnump(v) != nil) || xaeTypeOkP(pt, v, smap) != nil) {
+        if (pt == 0 || (pt == 1 && fixnump(v) != nil) || (xaeTypeOkP(pt, v, smap)) != nil) {
             return xaeCheckPtypes(pts.1, vals.1, smap, cname)
         } else if pt == 1 {
             if (numberp(v) && !f64p(v)) {
@@ -2305,7 +2305,7 @@ func xaeCheckPtypes(_ pts: Any?, _ vals: Any?, _ smap: Any?, _ cname: Any?) -> A
 func xaeCheckLamPtypes(_ names: Any?, _ pts: Any?, _ vals: Any?, _ smap: Any?) -> Any? {
     if (pts == nil || vals == nil || !pairp(names)) {
         return true
-    } else if xaeTypeOkP(pts.0, vals.0, smap) != nil {
+    } else if (xaeTypeOkP(pts.0, vals.0, smap)) != nil {
         return xaeCheckLamPtypes(names.1, pts.1, vals.1, smap)
     } else {
         return xaeRaiseNonl("Type error: lambda parameter " + String(names.0) + " failed runtime type check")
@@ -2340,7 +2340,7 @@ func xaeCheckMvSlots(_ pts: Any?, _ mvals: Any?, _ idx: Int64, _ smap: Any?, _ a
     } else {
         let v = (pairp(mvals) ? mvals.0 : nil)
         let rest = (pairp(mvals) ? mvals.1 : nil)
-        if xaeTypeOkP(pts.0, v, smap) != nil {
+        if (xaeTypeOkP(pts.0, v, smap)) != nil {
             return xaeCheckMvSlots(pts.1, rest, idx + 1, smap, (v, acc))
         } else {
             return xaeRaiseNonl("Type error: lambda return slot " + String(idx) + " failed runtime type check")
@@ -2361,14 +2361,14 @@ func xaeCheckRets(_ pend: Any?, _ v: Any?, _ smap: Any?, _ cname: Any?) -> Any? 
             return xaeCheckRets(pend.1, nv, smap, cname)
         } else if xaeLamPtP(pt) {
             let sv = xaeSingle(v)
-            if xaeTypeOkP(pt.1, sv, smap) != nil {
+            if (xaeTypeOkP(pt.1, sv, smap)) != nil {
                 return xaeCheckRets(pend.1, sv, smap, cname)
             } else {
                 return xaeRaiseNonl("Type error: lambda return failed runtime type check")
             }
         } else {
             let sv = xaeSingle(v)
-            if xaeTypeOkP(pt, sv, smap) != nil {
+            if (xaeTypeOkP(pt, sv, smap)) != nil {
                 return xaeCheckRets(pend.1, sv, smap, cname)
             } else if (pt == 1 || pt == "opt:i64") {
                 if (numberp(sv) && !f64p(sv)) {
@@ -2420,7 +2420,7 @@ func xaeEvalSeqRtD(_ body: Any?, _ lenv: Any?, _ cgenv: Any?, _ rt: Any?, _ cnam
         } else {
             return xaeEvalSeqD(body, lenv, g1, d)
         }
-    } else if xaeDepthLimitM(d, cgenv) != nil {
+    } else if (xaeDepthLimitM(d, cgenv)) != nil {
         return xaeRaise("Maximum recursion depth exceeded")
     } else {
         let nd = d + 1
@@ -2562,7 +2562,7 @@ func xaeDefstructRawFields(_ r2: Any?, _ tpset: Any?, _ smap: Any?) -> Any? {
             } else if (symbolp(f0.0) &&
                 pairp(f0.1) &&
                 cddr(f0) == nil &&
-                xaeFieldTexprP(cadr(f0), tpset, smap) != nil) {
+                (xaeFieldTexprP(cadr(f0), tpset, smap)) != nil) {
                 return [f0]
             } else {
                 return f0
@@ -2953,7 +2953,7 @@ func xaeGslotDesc(_ texpr: Any?, _ tparams: Any?) -> Any? {
             }
         } else if h == "tuple" {
             let ds = xaeGslotDescsOf(`as`, tparams, nil)
-            if xaeListAllP({ (d) in d == -1 }, ds) != nil {
+            if (xaeListAllP({ (d) in d == -1 }, ds)) != nil {
                 return -1
             } else {
                 return ("tup", ds)
@@ -3911,7 +3911,7 @@ private func xaeT15InferCallRawTy(_ h: String, _ args: Any?, _ env: Any?, _ ctx:
                 let tpset = xaeTparamSet(tps, [:])
                 let atys = xaeT15InferArgTys(args, env, ctx, nil)
                 let (ok, b1) = xaeT15MatchTyList(sig[2], atys, tpset, smap, [:])
-                if (ok != nil && sig[3] != nil && xaeT15AllTpsBoundP(tps, b1) != nil) {
+                if (ok != nil && sig[3] != nil && (xaeT15AllTpsBoundP(tps, b1)) != nil) {
                     return xaeT15SubstAndProj(sig[3], b1, ctx, 0)
                 } else {
                     return nil
@@ -3923,7 +3923,7 @@ private func xaeT15InferCallRawTy(_ h: String, _ args: Any?, _ env: Any?, _ ctx:
             let tpset = xaeTparamSet(tps, [:])
             let atys = xaeT15InferArgTys(args, env, ctx, nil)
             let (ok, b1) = xaeT15MatchTyList(msig[2], atys, tpset, smap, [:])
-            if (ok != nil && msig[3] != nil && xaeT15AllTpsBoundP(tps, b1) != nil) {
+            if (ok != nil && msig[3] != nil && (xaeT15AllTpsBoundP(tps, b1)) != nil) {
                 return xaeT15SubstAndProj(msig[3], b1, ctx, 0)
             } else {
                 return nil
@@ -3944,7 +3944,7 @@ private func xaeT15InferCallRawTy(_ h: String, _ args: Any?, _ env: Any?, _ ctx:
             return (!(own == "") && smap[sym("__typ_decl:" + own)] == 0)
         }()) {
             return sym(xaeXatDvarOwner(sym(h), smap))
-        } else if xaeT15rRawHookP(h, smap) != nil {
+        } else if (xaeT15rRawHookP(h, smap)) != nil {
             return xaeT15rRawHook(h, args, env, ctx)
         } else if h == "list" {
             let u = xaeT15UniformRawTy(args, env, ctx, nil)
@@ -4085,7 +4085,7 @@ private func xaeT15MatchNorm(_ ty: Any?, _ tpset: Any?, _ smap: Any?) -> Any? {
             return xaeExpandType(ty, smap, tpset, [:], [:])
         }
     }())
-    if xaeT12RefineP(et, smap, tpset) != nil {
+    if (xaeT12RefineP(et, smap, tpset)) != nil {
         return et.0
     } else {
         return et
@@ -4159,7 +4159,7 @@ func xaeT15MatchTyList(_ ps: Any?, _ `as`: Any?, _ tpset: Any?, _ smap: Any?, _ 
 func xaeT15StripBangTy(_ texpr: Any?) -> Any? {
     if (symbolp(texpr) && texpr != nil && xaeSymBangP(texpr) != nil) {
         let s = stringDowncase(String(texpr))
-        if (xaeCapNameValidP(sub(s, 1, Int64(s.count))) != nil || s == "!pure") {
+        if ((xaeCapNameValidP(sub(s, 1, Int64(s.count)))) != nil || s == "!pure") {
             return texpr
         } else {
             return sym(sub(s, 1, Int64(s.count)))

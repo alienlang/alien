@@ -39,7 +39,7 @@ private fun xalT18aFindRes(stk: Any?): Any? {
                 return xalT18aFindRes(Pair(stk.first.first, Pair(stk.first.second, stk.second)))
             }
         }
-        xalStrContainsP(xalT18aNm(stk.first), "__xt18a_") != null -> {
+        (xalStrContainsP(xalT18aNm(stk.first), "__xt18a_")) != null -> {
             return stk.first
         }
         else -> {
@@ -61,10 +61,10 @@ private fun xalT18aPresentP(stk: Any?): Boolean {
                 return xalT18aPresentP(Pair(stk.first.first, Pair(stk.first.second, stk.second)))
             }
         }
-        run {
+        (run {
             val s = xalT18aNm(stk.first)
             (s == "record" || s == ":" || xalT18aBformP(stk.first))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -224,7 +224,7 @@ private fun xalT18aParseBinds(b: Any?, who: String): Any? {
                 return Pair(null, msg)
             }
         }
-        xalListAllP({ x -> xalT18aBindOkP(x) }, b) != null -> {
+        (xalListAllP({ x -> xalT18aBindOkP(x) }, b)) != null -> {
             return Pair(true, b)
         }
         else -> {
@@ -639,7 +639,7 @@ private fun xalT18aMentions(stk: Any?, names: Any?): Any? {
         (symbolp(stk.first) &&
             stk.first != null &&
             !(stk.first == "_") &&
-            member(stk.first, names) != null) -> {
+            (member(stk.first, names)) != null) -> {
             return stk.first
         }
         else -> {
@@ -908,7 +908,7 @@ private fun xalT18aTyCtx(forms: Any?, aliases: Any?, noms: Any?): Any? {
                         noms
                     )
                 }
-                member(hd, listOf("struct", "defstruct", "data")) != null -> {
+                (member(hd, listOf("struct", "defstruct", "data"))) != null -> {
                     return xalT18aTyCtx(forms.second, aliases, (noms + (xalT18aNm(nm) to np)))
                 }
                 else -> {
@@ -947,10 +947,10 @@ private fun xalT18aTyExp(ty: Any?, ctx: Any?, tps: Any?, depth: Long): Any? {
                 xalT18aBuiltinTyP(s) -> {
                     return Pair(true, ty)
                 }
-                member(s, listOf("fn", "function", "slice", "pid", "future", "strbuf", "pvec")) != null -> {
+                (member(s, listOf("fn", "function", "slice", "pid", "future", "strbuf", "pvec"))) != null -> {
                     return Pair(null, "Unmodelled type pattern " + formatSexp(ty))
                 }
-                member(ty, tps) != null -> {
+                (member(ty, tps)) != null -> {
                     return Pair(null, "Match error: type pattern cannot test " + formatSexp(ty))
                 }
                 ctx[1].containsKey(s) -> {
@@ -980,7 +980,7 @@ private fun xalT18aTyExp(ty: Any?, ctx: Any?, tps: Any?, depth: Long): Any? {
         (s == "or" && xalProperListLen(ty) >= 3L) -> {
             return xalLetOk((xs(xalT18aTyExpList(ty.second, ctx, tps, depth, null)))(), Pair(true, Pair("or", xs)))
         }
-        member(s, listOf("list", "vec", "tuple", "map")) != null -> {
+        (member(s, listOf("list", "vec", "tuple", "map"))) != null -> {
             return Pair(true, if (s == "tuple") "vec" else sym(s))
         }
         else -> {
@@ -1015,10 +1015,10 @@ private fun xalT18aAliasExp(ty: Any?, body: Any?, ctx: Any?, tps: Any?, depth: L
         (pairp(body) &&
             xalProperListLen(body) >= 3L &&
             symbolp(cadr(body)) &&
-            !(member(
+            !((member(
                 bh,
                 listOf("or", "?", "list", "vec", "tuple", "map", "quote", "fn", "pid", "future", "pvec", "pair")
-            ) != null)) -> {
+            )) != null)) -> {
             return Pair(null, "Unmodelled type pattern " + formatSexp(ty))
         }
         else -> {
@@ -1027,7 +1027,7 @@ private fun xalT18aAliasExp(ty: Any?, body: Any?, ctx: Any?, tps: Any?, depth: L
                 r.first != null -> {
                     return r
                 }
-                xalStrContainsP(r.second, "Unmodelled") != null -> {
+                (xalStrContainsP(r.second, "Unmodelled")) != null -> {
                     return Pair(null, "Unmodelled type pattern " + formatSexp(ty))
                 }
                 else -> {
@@ -1176,7 +1176,7 @@ fun xalT18aTyTest(ty: Any?, sv: String, vmap: Any?, smap: Any?): Any? {
         s == "map" -> {
             return "(some (aTruth (aMapP " + sv + ")))"
         }
-        member(s, listOf("i64-vec", "i32-vec", "u8-vec", "f32-vec", "f64-vec")) != null -> {
+        (member(s, listOf("i64-vec", "i32-vec", "u8-vec", "f32-vec", "f64-vec"))) != null -> {
             return "(some (aTruth (" + (assoc(
                 s,
                 listOf(

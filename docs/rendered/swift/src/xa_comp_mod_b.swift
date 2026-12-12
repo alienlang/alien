@@ -615,7 +615,8 @@ func xaJitAlnDataOkP(_ items: Any?) -> Any? {
             if (kind == "pair" || kind == "vec" || kind == "map") {
                 return xaJitAlnQvOkP([xaBeX64NormQval(payload)])
             } else if (kind == "u8-vec" || kind == "i32-vec" || kind == "i64-vec") {
-                return (payload == nil || (vecp(payload) && xaJitAlnTvecLoop(payload, 0, Int64(payload.count)) != nil))
+                return (payload == nil ||
+                    (vecp(payload) && (xaJitAlnTvecLoop(payload, 0, Int64(payload.count))) != nil))
             } else {
                 return true
             }
@@ -750,9 +751,9 @@ func xaSbxHeadIs(_ form: Any?, _ nm: Any?) -> Any? {
 
 /// Check whether a form is an n-ary `+`, `-`, or `*` expression subject to the quadratic argument budget.
 func xaSbxArithHeadP(_ form: Any?) -> Any? {
-    if xaSbxHeadIs(form, "+") != nil {
+    if (xaSbxHeadIs(form, "+")) != nil {
         return true
-    } else if xaSbxHeadIs(form, "-") != nil {
+    } else if (xaSbxHeadIs(form, "-")) != nil {
         return true
     } else {
         return xaSbxHeadIs(form, "*")
@@ -796,8 +797,8 @@ func xaSbxDepthLoop(_ stk: Any?, _ maxd: Any?, _ tot: Any?, _ wtot: Any?, _ lw: 
         let top = stk.0
         let form = top.0
         let d = nth(1, top)
-        let ld = nth(2, top) + ((xaSbxHeadIs(form, "lambda") != nil ? 1 : 0))
-        let inq = (nth(3, top) != nil || xaSbxHeadIs(form, "quote") != nil)
+        let ld = nth(2, top) + (((xaSbxHeadIs(form, "lambda")) != nil ? 1 : 0))
+        let inq = ((nth(3, top)) != nil || (xaSbxHeadIs(form, "quote")) != nil)
         if d > maxd {
             return xaSbxMsgShape()
         } else if ld > 24 {
@@ -1044,7 +1045,7 @@ func xaJitAlnCanon(_ full: Any?, _ uforms: Any?, _ symalist: Any?, _ jitvbase: A
 func xaJitAlnDiag(_ full: Any?, _ symalist: Any?) -> Any? {
     let lr = xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0), ["jit", true, nil])
     let hmod = (xaAirErrP(lr) != nil ? fatalError(lr.1) : lr.1)
-    if xaJitAlnWholeP(hmod, symalist) != nil {
+    if (xaJitAlnWholeP(hmod, symalist)) != nil {
         return "whole"
     } else {
         return "kept"
@@ -1122,7 +1123,7 @@ func xaJitAlnDiagPar(_ full: Any?, _ symalist: Any?) -> Any? {
             let r3 = xaJitAlnDiagChunk(nth(3, ch), fnSigs, cbt, pureClo, topFn)
             return [r0, r1, r2, r3]
         }())
-        if xaJitAlnDiagWholeP(rs, symalist, [:]) != nil {
+        if (xaJitAlnDiagWholeP(rs, symalist, [:])) != nil {
             return "whole"
         } else {
             return "kept"
@@ -1206,7 +1207,7 @@ func xaJitAlnOverlap(_ uforms: Any?, _ embed: Any?, _ symalist: Any?, _ jitvbase
     let gchk = tr.1
     let kept = xaJitAlnDemandShake(full, uforms, entry)
     let nk = xaListLen(xaCmodXcmfunord(kept))
-    if !(xaJitAlnOverlapWorthP(full, gchk) != nil) {
+    if !((xaJitAlnOverlapWorthP(full, gchk)) != nil) {
         let _r = xaJitAlnChkPrep(rchk)
         let _u = xaJitAlnChkUnique(mod1c)
         let _g = xaAirRunDeferredChk(gchk)
@@ -1509,7 +1510,7 @@ private func xaUmacFmrIfm(_ x: Any?, _ isif: Any?, _ sc: Any?, _ wk: Any?) -> An
 
 /// Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 private func xaUmacFmrForm(_ x: Any?, _ hn: Any?, _ sc: Any?, _ wk: Any?) -> Any? {
-    if (xaStrIn(
+    if ((xaStrIn(
             hn,
             "quote",
             "__xa_vec_lit",
@@ -1530,7 +1531,7 @@ private func xaUmacFmrForm(_ x: Any?, _ hn: Any?, _ sc: Any?, _ wk: Any?) -> Any
             "law",
             "bidi-law",
             "verify-theorem"
-        ) != nil ||
+        )) != nil ||
         (stringFind(hn, "__xa_", 0) == 0 && stringFind(hn, "meta", 0) >= 0)) {
         return ([1, x], wk)
     } else if hn == "quasiquote" {
@@ -1594,7 +1595,7 @@ private func xaUmacFmrForm(_ x: Any?, _ hn: Any?, _ sc: Any?, _ wk: Any?) -> Any
         } else {
             return ([1, x.0], w1)
         }
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "if",
         "and",
@@ -1608,7 +1609,7 @@ private func xaUmacFmrForm(_ x: Any?, _ hn: Any?, _ sc: Any?, _ wk: Any?) -> Any
         "->>",
         "__xa_while",
         "__xa_setq"
-    ) != nil {
+    )) != nil {
         return ([6, x, sc], wk)
     } else {
         return ([5, x, sc], wk)
@@ -1707,7 +1708,7 @@ func xaUmacFmrOut(_ ex: Any?, _ hn: Any?, _ lex: Any?, _ ctx: Any?) -> Any? {
     let m = lex[0]
     if (m != nil && m == ctx[3][hn]) {
         let mm = ctx[5][m]
-        if (mm != nil && xaUmacFmrq(ex, nil, mm) != nil) {
+        if (mm != nil && (xaUmacFmrq(ex, nil, mm)) != nil) {
             return xaUmacFmrRun([[0, ex, lex]], nil, mm)
         } else {
             return (true, ex)
@@ -1868,7 +1869,7 @@ func xaFevSafeMember(_ x: Any?, _ xs: Any?, _ fuel: Any?) -> Any? {
         let eqr = xaFevSafeEqual([(x, xs.0)], fuel)
         if eqr == nil {
             return nil
-        } else if nth(1, eqr) != nil {
+        } else if (nth(1, eqr)) != nil {
             return [true, xs, nth(2, eqr)]
         } else {
             return xaFevSafeMember(x, xs.1, nth(2, eqr))
@@ -1888,7 +1889,7 @@ private func xaFevSafeAssoc(_ k: Any?, _ xs: Any?, _ fuel: Any?, _ mem: Any?) ->
         let eqr = xaFevSafeEqual([(k, xs.0.0)], fuel)
         if eqr == nil {
             return nil
-        } else if nth(1, eqr) != nil {
+        } else if (nth(1, eqr)) != nil {
             return [true, xs.0, nth(2, eqr), mem]
         } else {
             return xaFevSafeAssoc(k, xs.1, nth(2, eqr), mem)
@@ -2163,7 +2164,10 @@ private func xaFevBiStr(_ hn: Any?, _ args: Any?, _ n: Any?, _ fuel: Any?, _ mem
             return nil
         }
     } else if (hn == "sub" || hn == "substring") {
-        if (n == 3 && stringp(args.0) && xaFevFixp(nth(1, args)) != nil && xaFevFixp(nth(2, args)) != nil) {
+        if (n == 3 &&
+            stringp(args.0) &&
+            (xaFevFixp(nth(1, args))) != nil &&
+            (xaFevFixp(nth(2, args))) != nil) {
             let s = args.0
             let i = nth(1, args)
             let j = nth(2, args)
@@ -2181,7 +2185,7 @@ private func xaFevBiStr(_ hn: Any?, _ args: Any?, _ n: Any?, _ fuel: Any?, _ mem
             return nil
         }
     } else if hn == "string-find" {
-        if (n == 3 && stringp(args.0) && stringp(nth(1, args)) && xaFevFixp(nth(2, args)) != nil) {
+        if (n == 3 && stringp(args.0) && stringp(nth(1, args)) && (xaFevFixp(nth(2, args))) != nil) {
             let s = args.0
             let i = nth(2, args)
             if (i >= 0 && i <= Int64(s.count)) {
@@ -2195,7 +2199,7 @@ private func xaFevBiStr(_ hn: Any?, _ args: Any?, _ n: Any?, _ fuel: Any?, _ mem
     } else if hn == "string-eq-at" {
         if (n == 3 &&
             stringp(args.0) &&
-            xaFevFixp(nth(1, args)) != nil &&
+            (xaFevFixp(nth(1, args))) != nil &&
             stringp(nth(2, args)) &&
             nth(1, args) >= 0) {
             return [true, stringEqAt(args.0, nth(1, args), nth(2, args)), fuel, mem]
@@ -2203,7 +2207,7 @@ private func xaFevBiStr(_ hn: Any?, _ args: Any?, _ n: Any?, _ fuel: Any?, _ mem
             return nil
         }
     } else if (hn == "char-code-at" || hn == "byte" || hn == "at") {
-        if (n == 2 && xaFevFixp(nth(1, args)) != nil) {
+        if (n == 2 && (xaFevFixp(nth(1, args))) != nil) {
             let a = args.0
             let i = nth(1, args)
             if (stringp(a) && i >= 0 && i < Int64(a.count)) {
@@ -2515,7 +2519,7 @@ func xaFevApplyBi(_ hn: Any?, _ args: Any?, _ fuel: Any?, _ mem: Any?) -> Any? {
                 return nil
             }
         } else if hn == "equal" {
-            if (n == 2 && !(xaFevCloP(args.0) != nil) && !(xaFevCloP(nth(1, args)) != nil)) {
+            if (n == 2 && !(xaFevCloP(args.0) != nil) && !((xaFevCloP(nth(1, args))) != nil)) {
                 let r = xaFevSafeEqual([(args.0, nth(1, args))], f1)
                 if r == nil {
                     return nil
@@ -2583,7 +2587,7 @@ func xaFevApplyBi(_ hn: Any?, _ args: Any?, _ fuel: Any?, _ mem: Any?) -> Any? {
                 return nil
             }
         } else if hn == "__xam_len" {
-            if (n == 2 && xaFevFixp(nth(1, args)) != nil) {
+            if (n == 2 && (xaFevFixp(nth(1, args))) != nil) {
                 let pl = xaFevPlenLim(args.0, 0, f1)
                 if pl >= 0 {
                     return [true, nth(1, args) + pl, f1 - (pl + 1), mem]
@@ -2623,7 +2627,7 @@ private func xaUmacFwMgAdd(_ x: Any?, _ am: Any?) -> Any? {
     if symbolp(x) {
         let s = stringDowncase(String(x))
         if (Int64(s.count) >= 7 &&
-            stringEqAt(s, 0, "__mg_") != nil &&
+            (stringEqAt(s, 0, "__mg_")) != nil &&
             xaUmacParseMgIdLoop(s, 5, Int64(s.count), 0) >= 0) {
             return am.merging([s: true]) { _, new in new }
         } else {
@@ -2684,7 +2688,7 @@ private func xaUmacFwDerivedBud(_ s: Any?, _ am: Any?, _ i: Any?, _ n: Any?, _ b
 /// True when `sh` is one of the allowed `__xa_b_<builtin>` alias heads in macro output.
 private func xaUmacFwOkBiP(_ sh: Any?) -> Any? {
     return (Int64(sh.count) > 7 &&
-        stringEqAt(sh, 0, "__xa_b_") != nil &&
+        (stringEqAt(sh, 0, "__xa_b_")) != nil &&
         ({
             let bn = sub(sh, 7, Int64(sh.count))
             return (stringFind(bn, "|", 0) < 0 &&
@@ -2768,14 +2772,14 @@ func xaUmacFchkOutL(_ stk: Any?, _ args: Any?, _ mid: Any?, _ am: Any?, _ hn: An
             if sn > 4096 {
                 return nil
             } else if (sn >= 5 &&
-                (stringEqAt(s, 0, "__xa_") != nil || (sn >= 6 && stringEqAt(s, 0, "__xam_") != nil))) {
+                ((stringEqAt(s, 0, "__xa_")) != nil || (sn >= 6 && (stringEqAt(s, 0, "__xam_")) != nil))) {
                 return nil
             } else if ({
                 let pm = ctx[2][s]
                 return (pm != nil && !(pm == ctx[3][hn]) && (xaUmacFwSymInP([args], s)) == nil)
             }()) {
                 return nil
-            } else if (sn >= 7 && stringEqAt(s, 0, "__mg_") != nil) {
+            } else if (sn >= 7 && (stringEqAt(s, 0, "__mg_")) != nil) {
                 let id = xaUmacParseMgIdLoop(s, 5, sn, 0)
                 if id < 0 {
                     return xaUmacFchkOutL(rem, args, mid, am, hn, ctx, gm, b1)
@@ -2843,7 +2847,7 @@ private func xaUmacDeclCandP(_ s: Any?, _ n: Int64) -> Bool {
         let c2 = s[n - 6]
         return ((c1 == 110 || c1 == 78) &&
             (c2 == 101 || c2 == 69) &&
-            stringEqAt(stringDowncase(s), n - 8, "/newtype") != nil)
+            (stringEqAt(stringDowncase(s), n - 8, "/newtype")) != nil)
     } else {
         return nil
     }
@@ -3135,7 +3139,7 @@ func xaUmacSymsInNext(_ forms: Any?, _ cmap: Any?, _ dups: Any?, _ csym: [AnyHas
         return out
     } else {
         let f = forms.0
-        if xaUmacIsPrunableCandP(f, cmap, dups) != nil {
+        if (xaUmacIsPrunableCandP(f, cmap, dups)) != nil {
             return xaUmacSymsInNext(forms.1, cmap, dups, csym, out)
         } else {
             return xaUmacSymsInWalk(forms.1, cmap, dups, f, nil, csym, out)

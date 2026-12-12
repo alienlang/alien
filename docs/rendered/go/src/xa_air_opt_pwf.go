@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 270 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 271 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -255,10 +255,8 @@ func xaAirPwfImmP(op any, k any) any {
 	return (alEq(xaAirVOpTag(op), alSym("imm-i")) && alEqual(xaAirVOpArg1(op), k))
 }
 
-// Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
-// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
-// thread context or an arena, or returns abnormally except by a noreturn trap.
-func xaAirPwfSafeOpP(op any) any {
+// Strictly read-only pure/load op allowlist for `ro-fns` (zero stores, atomics, calls, allocs, or TC writes).
+func xaAirPwfRoOpP(op any) any {
 	return (alEqual(op, "h.const") ||
 		alEqual(op, "h.refine") ||
 		alEqual(op, "l.add") ||
@@ -299,8 +297,6 @@ func xaAirPwfSafeOpP(op any) any {
 		alEqual(op, "l.loadx") ||
 		alEqual(op, "l.load.imm") ||
 		alEqual(op, "l.tc.load") ||
-		alEqual(op, "l.store") ||
-		alEqual(op, "l.storex") ||
 		alEqual(op, "l.fix.word") ||
 		alEqual(op, "l.val.bits") ||
 		alEqual(op, "l.tag") ||
@@ -334,6 +330,18 @@ func xaAirPwfSafeOpP(op any) any {
 		alEqual(op, "l.bswap") ||
 		alEqual(op, "l.rotr32") ||
 		alEqual(op, "l.nop"))
+}
+
+// Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
+// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
+// thread context or an arena, or returns abnormally except by a noreturn trap.
+func xaAirPwfSafeOpP(op any) any {
+	return alOr(
+		xaAirPwfRoOpP(op),
+		func() any {
+			return (alEqual(op, "l.store") || alEqual(op, "l.storex"))
+		},
+	)
 }
 
 // True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
@@ -990,7 +998,7 @@ func xaAirPwfRoInstsP(insts any, i any, n any) any {
 		return true
 	} else {
 		op := xaAirPwfOp(xaAirVInstAt(insts, i))
-		if (alTruthy(xaAirPwfSafeOpP(op)) && (!(alEqual(op, "l.store"))) && (!(alEqual(op, "l.storex")))) {
+		if alTruthy(xaAirPwfRoOpP(op)) {
 			return xaAirPwfRoInstsP(insts, alWrap((i + 1)), n)
 		} else {
 			return nil

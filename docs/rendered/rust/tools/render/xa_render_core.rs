@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2687,5 +2687,56 @@ pub fn xar_t18c_bor_head_p(s: Val) -> bool {
         stringp(s) &&
         ((s.len() > 1) && ((al_at(s, 0) == 38) && ((!(s == "&rest")) && (!(s == "&open")))))
     )
+}
+
+/// Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`.
+pub fn xar_balanced_wrap_loop(s: Val, i: i64, last: i64, depth: i64, open: i64, close: i64, in_str: Val, esc: Val) -> bool {
+    if (i >= last) {
+        (depth == 1)
+    } else {
+        let c = al_at(s, i);
+        if al_truthy(&(in_str)) {
+            if al_truthy(&(esc)) {
+                xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, true, None)
+            } else if (c == 92) {
+                xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, true, true)
+            } else if (c == 34) {
+                xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, None, None)
+            } else {
+                xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, true, None)
+            }
+        } else if (c == 34) {
+            xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, true, None)
+        } else if (c == open) {
+            xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, al_wrap((depth + 1)), open, close, None, None)
+        } else if (c == close) {
+            let nd = al_wrap((depth - 1));
+            if (nd <= 0) {
+                None
+            } else {
+                xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, nd, open, close, None, None)
+            }
+        } else {
+            xar_balanced_wrap_loop(s, al_wrap((i + 1)), last, depth, open, close, None, None)
+        }
+    }
+}
+
+/// True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`.
+pub fn xar_balanced_wrap_p(s: Val, open: i64, close: i64) -> bool {
+    let n = s.len();
+    if (n >= 2) {
+        if (al_at(s, 0) == open) {
+            if (al_at(s, al_wrap((n - 1))) == close) {
+                xar_balanced_wrap_loop(s, 1, al_wrap((n - 1)), 1, open, close, None, None)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 

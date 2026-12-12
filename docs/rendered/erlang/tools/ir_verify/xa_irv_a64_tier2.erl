@@ -3341,7 +3341,7 @@ end ++ al_str(al_nth(2, Ins))),
     true -> (Tag ++ Ta_2 ++ ")");
     false -> ("inst:" ++ al_str(Idx))
 end);
-                                                                                                false -> case ((Op =:= 79) andalso
+                                                                                                false -> case (((Op =:= 79) orelse (Op =:= 259)) andalso
                                                                                                     (xav_list_len(Ins) >= 3) andalso
                                                                                                     al_truthy(fixnump(al_nth(1, Ins))) andalso
                                                                                                     al_truthy(fixnump(al_nth(2, Ins)))) of
@@ -3351,7 +3351,7 @@ end);
     true -> maps:get(Sk_5, Tmap, nil);
     false -> ("inst:" ++ al_str(Idx))
 end);
-                                                                                                    false -> case ((Op =:= 80) andalso
+                                                                                                    false -> case (((Op =:= 80) orelse (Op =:= 260)) andalso
                                                                                                         (xav_list_len(Ins) >= 3) andalso
                                                                                                         al_truthy(fixnump(al_nth(1, Ins))) andalso
                                                                                                         al_truthy(fixnump(al_nth(2, Ins)))) of

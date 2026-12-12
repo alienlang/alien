@@ -1050,7 +1050,7 @@ func xavA64CspAirTgtErr(prep []any, pi []any, m []any, path string, j int64) *st
 				(!(alTruthy(xavStrStartsWithP(xavI1(m), "rt_")))))
 		} else if alEqual(op, "call.rt") {
 			return (alEq(alHead(m), alSym("bl")) && alEqual(xavI1(m), c))
-		} else if alEqual(op, "call.clo") {
+		} else if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call")) {
 			if alEqual(path, "slow") {
 				return (alEq(alHead(m), alSym("bl")) && alEqual(xavI1(m), "rt_call_clo"))
 			} else {

@@ -207,7 +207,7 @@ func xaAirOptLoopRtArgs(_ args: Any?, _ bmap: Any?, _ extName: Any?, _ extra: An
         let na = ({
             if xaAirOptLoopRefP(a) != nil {
                 return xaAirOptLoopRtRef(a, bmap, extName, extra)
-            } else if (pairp(a) && a.0 == "sw-arm" && xaAirOptLoopRefP(nth(2, a)) != nil) {
+            } else if (pairp(a) && a.0 == "sw-arm" && (xaAirOptLoopRefP(nth(2, a))) != nil) {
                 return ["sw-arm", nth(1, a), xaAirOptLoopRtRef(nth(2, a), bmap, extName, extra)]
             } else {
                 return a
@@ -263,7 +263,7 @@ func xaAirOptLoopClosedP(_ bids: Any?, _ h: Any?, _ body: Any?, _ blocks: Any?, 
         return true
     } else if bids.0 == h {
         return xaAirOptLoopClosedP(bids.1, h, body, blocks, blkidx)
-    } else if xaAirOptLoopRefsInP(xaAirOptLoopBlkRefs(blocks[bids.0]), body, blkidx) != nil {
+    } else if (xaAirOptLoopRefsInP(xaAirOptLoopBlkRefs(blocks[bids.0]), body, blkidx)) != nil {
         return xaAirOptLoopClosedP(bids.1, h, body, blocks, blkidx)
     } else {
         return nil
@@ -351,7 +351,7 @@ func xaAirOptLoopRecN(_ h: Any?, _ fx: Any?, _ lim: Int64) -> Any? {
         la == "no" ||
         pa == "no" ||
         xaListLen(bids) > lim ||
-        xaAirOptLoopNestedP(bids, h, fx[6]) != nil) {
+        (xaAirOptLoopNestedP(bids, h, fx[6])) != nil) {
         return nil
     } else {
         return [h, body, bids, latches.0, pre, hname, la, pa]
@@ -416,7 +416,7 @@ func xaAirOptLoopInvParamP(_ vn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let k = xaAirOptLoopParamIdx(xaAirBlkParams(fx[0][lp[0]]), vn, 0)
     let la = (k < 0 ? nil : nth(k, lp[6]))
     let want = ["var", vn]
-    return (k >= 0 && (la == want || xaAirOptLoopInvWl([la], want, lp, fx, [:], 0) != nil))
+    return (k >= 0 && (la == want || (xaAirOptLoopInvWl([la], want, lp, fx, [:], 0)) != nil))
 }
 
 /// Fresh materialization state over the `taken` name map.
@@ -459,12 +459,12 @@ func xaAirOptLoopLenLoadP(_ op: Any?, _ args: Any?, _ fx: Any?) -> Any? {
         pairp(nth(0, args)) &&
         (nth(0, args)).0 == "imm-type" &&
         String(nth(1, nth(0, args))) == "i64" &&
-        xaAirOptLicmVarP(nth(1, args)) != nil &&
+        (xaAirOptLicmVarP(nth(1, args))) != nil &&
         ({
             let f = xaAirOptLicmFactsOf(nth(1, nth(1, args)), fx[2])
             let off = xaAirOptLoopImm(nth(2, args))
             return ((off == 3 && xaAirOptLicmPvecKindP(f) != nil) ||
-                (off == 6 && xaAirOptLoopKindP(f, "string") != nil))
+                (off == 6 && (xaAirOptLoopKindP(f, "string")) != nil))
         }()) != nil)
 }
 
@@ -475,8 +475,8 @@ func xaAirOptLoopLenFactP(_ facts: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     } else if (pairp(facts.0) && String(facts.0.0) == "len-of" && pairp(facts.0.1)) {
         let vn = nth(1, facts.0)
         let vf = xaAirOptLicmFactsOf(vn, fx[2])
-        if ((xaAirOptLicmPvecKindP(vf) != nil || xaAirOptLoopKindP(vf, "string") != nil) &&
-            xaAirOptLoopInvP(["var", vn], lp, fx) != nil) {
+        if ((xaAirOptLicmPvecKindP(vf) != nil || (xaAirOptLoopKindP(vf, "string")) != nil) &&
+            (xaAirOptLoopInvP(["var", vn], lp, fx)) != nil) {
             return true
         } else {
             return xaAirOptLoopLenFactP(facts.1, lp, fx)
@@ -493,25 +493,25 @@ func xaAirOptLoopLenOpndP(_ n: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any?
     let ni = xaAirOptLoopDef(nth(1, n), fx)
     let nop = (ni == nil ? "" : xaAirOptLicmOpstr(xaAirInstOp(ni)))
     let nargs = (ni == nil ? nil : xaAirInstArgs(ni))
-    if xaAirOptLoopLenFactP(xaAirOptLicmFactsOf(nth(1, n), fx[2]), lp, fx) != nil {
+    if (xaAirOptLoopLenFactP(xaAirOptLicmFactsOf(nth(1, n), fx[2]), lp, fx)) != nil {
         return true
     } else if ni == nil {
         return nil
-    } else if (xaAirOptLoopLenLoadP(nop, nargs, fx) != nil ||
-        xaAirOptLoopHoistedLenP(nth(1, n), nop, nargs, lp, fx) != nil ||
+    } else if ((xaAirOptLoopLenLoadP(nop, nargs, fx)) != nil ||
+        (xaAirOptLoopHoistedLenP(nth(1, n), nop, nargs, lp, fx)) != nil ||
         (xaAirOptLoopStableLenHp(nop, nargs, lp, fx, xaAirOptLoopIdentityAm(lp, fx))) != nil) {
         return true
     } else {
         return (d == 0 &&
             xaListLen(nargs) == 2 &&
-            xaAirOptLicmVarP(nth(0, nargs)) != nil &&
+            (xaAirOptLicmVarP(nth(0, nargs))) != nil &&
             ((nop == "l.shl" && xaAirOptLoopImm(nth(1, nargs)) == 3) ||
                 (nop == "l.sub" &&
                     ({
                         let k = xaAirOptLoopImm(nth(1, nargs))
                         return (numberp(k) && k >= 1 && k <= 15)
                     }()))) &&
-            xaAirOptLoopLenOpndP(nth(0, nargs), lp, fx, 1) != nil)
+            (xaAirOptLoopLenOpndP(nth(0, nargs), lp, fx, 1)) != nil)
     }
 }
 
@@ -540,7 +540,7 @@ func xaAirOptLoopMatVar(_ vn: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: An
         return xaAirOptLoopMatIns(nth(1, site), lp, fx, am, ms, d)
     } else if (nth(0, site) == lp[0] &&
         (am.index(forKey: vn) != nil) &&
-        xaAirOptLoopInvParamP(vn, lp, fx) != nil) {
+        (xaAirOptLoopInvParamP(vn, lp, fx)) != nil) {
         return (am[vn], ms)
     } else {
         return nil
@@ -554,8 +554,8 @@ func xaAirOptLoopBitsOkP(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?) -> An
     return (!(op == "l.val.bits") ||
         (pairp(args) &&
             xaAirOptLicmVarP(args.0) != nil &&
-            (xaAirOptLicmNonptrFactsP(xaAirOptLicmFactsOf(nth(1, args.0), fx[2])) != nil ||
-                xaAirOptLoopImmDomP(nth(1, args.0), lp, fx, lp[0], 0) != nil)) ||
+            ((xaAirOptLicmNonptrFactsP(xaAirOptLicmFactsOf(nth(1, args.0), fx[2]))) != nil ||
+                (xaAirOptLoopImmDomP(nth(1, args.0), lp, fx, lp[0], 0)) != nil)) ||
         ({
             let blocks = fx[0]
             let sum = xaAirOptLicmSummary(
@@ -564,7 +564,7 @@ func xaAirOptLoopBitsOkP(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?) -> An
                 blocks,
                 [nil, nil, nil]
             )
-            return !(nth(0, sum) != nil || nth(2, sum) != nil)
+            return !((nth(0, sum)) != nil || (nth(2, sum)) != nil)
         }()))
 }
 
@@ -580,14 +580,14 @@ func xaAirOptLoopImmDomP(_ an: Any?, _ lp: Any?, _ fx: Any?, _ b: Int64, _ n: In
     let br = (term != nil &&
         xaAirOptLicmOpstr(xaAirTermOp(term)) == "br" &&
         xaListLen(args) == 3 &&
-        xaAirOptLoopRefP(nth(1, args)) != nil &&
-        xaAirOptLoopRefP(nth(2, args)) != nil)
+        (xaAirOptLoopRefP(nth(1, args))) != nil &&
+        (xaAirOptLoopRefP(nth(2, args))) != nil)
     let x = (br != nil ? fx[1][nth(1, nth(1, args))] : nil)
     let h = lp[0]
     if (numberp(x) &&
         !(x == fx[1][nth(1, nth(2, args))]) &&
-        xaAirOptLoopTagTestP(nth(0, args), an, fx) != nil &&
-        (x == h ? lp[4] == d : (!(x == 0) && fx[3][x] == [d] && xaAirVDomP(x, h, fx[5]) != nil)) != nil) {
+        (xaAirOptLoopTagTestP(nth(0, args), an, fx)) != nil &&
+        (x == h ? lp[4] == d : (!(x == 0) && fx[3][x] == [d] && (xaAirVDomP(x, h, fx[5])) != nil)) != nil) {
         return true
     } else if (!numberp(d) || d == b || n >= 32) {
         return nil
@@ -617,9 +617,9 @@ func xaAirOptLoopMatIns(_ ins: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: A
     if !(stringp(dty) &&
         !(dty == "b1") &&
         !(dty == "ptr") &&
-        xaAirOptLoopBitsOkP(op, args, lp, fx) != nil &&
+        (xaAirOptLoopBitsOkP(op, args, lp, fx)) != nil &&
         (xaAirOptLicmOpClass(op) == "pure" ||
-            xaAirOptLoopLenLoadP(op, args, fx) != nil ||
+            (xaAirOptLoopLenLoadP(op, args, fx)) != nil ||
             (xaAirOptLoopStableLenHp(op, args, lp, fx, am)) != nil)) {
         return nil
     } else {
@@ -745,9 +745,9 @@ func xaAirOptLoopGform(_ rel: Any?, _ ca: Any?, _ lp: Any?, _ fx: Any?, _ gm: In
     let l = ((pq != nil || (ne != nil && qi != nil)) ? nth(1, ca) : nth(0, ca))
     let incl = (rel == "le" || rel == "ge")
     let ao = ((ne != nil || gm == 0) ? nil : xaAirOptLoopGoff(a, fx))
-    if ((gm == 0 && (incl != nil || ne != nil)) || xaAirOptLoopInvP(a, lp, fx) != nil) {
+    if ((gm == 0 && (incl != nil || ne != nil)) || (xaAirOptLoopInvP(a, lp, fx)) != nil) {
         return nil
-    } else if !(xaAirOptLoopInvP(l, lp, fx) != nil) {
+    } else if !((xaAirOptLoopInvP(l, lp, fx)) != nil) {
         return nil
     } else if ao == nil {
         return [a, l, incl, 0, ne]
@@ -767,9 +767,9 @@ func xaAirOptLoopGuardAt(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any?
     if !(term != nil &&
         xaAirOptLicmOpstr(xaAirTermOp(term)) == "br" &&
         xaListLen(args) == 3 &&
-        xaAirOptLicmVarP(nth(0, args)) != nil &&
-        xaAirOptLoopRefP(nth(1, args)) != nil &&
-        xaAirOptLoopRefP(nth(2, args)) != nil &&
+        (xaAirOptLicmVarP(nth(0, args))) != nil &&
+        (xaAirOptLoopRefP(nth(1, args))) != nil &&
+        (xaAirOptLoopRefP(nth(2, args))) != nil &&
         xaAirOptLoopDblk(nth(1, nth(0, args)), fx) == b) {
         return nil
     } else {
@@ -838,7 +838,7 @@ func xaAirOptLoopSpineNext(_ b: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 func xaAirOptLoopGuardSp(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64, _ n: Int64, _ best: Any?) -> Any? {
     let g = xaAirOptLoopGuardAt(b, lp, fx, (gm > 1 ? 1 : gm))
     let nx = ((gm < 2 || n >= 4) ? nil : xaAirOptLoopSpineNext(b, lp, fx))
-    if (pairp(g) && !(nth(9, g) != nil)) {
+    if (pairp(g) && !((nth(9, g)) != nil)) {
         return g
     } else if nx == nil {
         if best == nil {
@@ -866,9 +866,9 @@ func xaAirOptLoopAddStep(_ op: Any?, _ args: Any?, _ p: Any?, _ pval: Any?, _ fx
     let c0 = (xaListLen(args) == 2 ? xaAirOptLoopImm(nth(1, args)) : nil)
     let c1 = (xaListLen(args) == 2 ? xaAirOptLoopImm(nth(0, args)) : nil)
     let c = ({
-        if (numberp(c0) && xaAirOptLoopXP(nth(0, args), p, pval, fx) != nil) {
+        if (numberp(c0) && (xaAirOptLoopXP(nth(0, args), p, pval, fx)) != nil) {
             return c0
-        } else if (numberp(c1) && xaAirOptLoopXP(nth(1, args), p, pval, fx) != nil) {
+        } else if (numberp(c1) && (xaAirOptLoopXP(nth(1, args), p, pval, fx)) != nil) {
             return c1
         } else {
             return nil
@@ -981,9 +981,9 @@ func xaAirOptLoopSlowEdge(_ q: Any?, _ r: Any?, _ blocks: Any?) -> Any? {
     if (term != nil &&
         xaAirOptLicmOpstr(xaAirTermOp(term)) == "br" &&
         xaListLen(args) == 3 &&
-        xaAirOptLicmVarP(nth(0, args)) != nil &&
-        xaAirOptLoopRefP(nth(1, args)) != nil &&
-        xaAirOptLoopRefP(nth(2, args)) != nil &&
+        (xaAirOptLicmVarP(nth(0, args))) != nil &&
+        (xaAirOptLoopRefP(nth(1, args))) != nil &&
+        (xaAirOptLoopRefP(nth(2, args))) != nil &&
         nth(1, nth(1, args)) == qn &&
         !(nth(1, nth(2, args)) == qn)) {
         return ["slow", r, nth(1, nth(0, args))]
@@ -1066,7 +1066,7 @@ func xaAirOptLoopIvX(_ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
     let pval = pty == "val"
     if (k < 0 ||
         !(pval != nil || pty == "i64") ||
-        (pval != nil && !(xop == "l.val.bits" && xaAirOptLicmTagP(nth(2, nth(k, hps)), "fix") != nil))) {
+        (pval != nil && !(xop == "l.val.bits" && (xaAirOptLicmTagP(nth(2, nth(k, hps)), "fix")) != nil))) {
         return nil
     } else {
         let u = nth(k, lp[6])
@@ -1095,7 +1095,7 @@ func xaAirOptLoopIvX(_ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
                 return nil
             }
         }())
-        let ovp = (pairp(ov0) || (pairp(jv) && nth(1, jv) != nil))
+        let ovp = (pairp(ov0) || (pairp(jv) && (nth(1, jv)) != nil))
         let rs = ({
             if pairp(ov0) {
                 return nth(1, ov0)
@@ -1105,7 +1105,7 @@ func xaAirOptLoopIvX(_ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
                 return nil
             }
         }())
-        if (nth(9, g) != nil && numberp(c) && !((c & (c - 1)) == 0)) {
+        if ((nth(9, g)) != nil && numberp(c) && !((c & (c - 1)) == 0)) {
             return nil
         } else if numberp(c) {
             return [
@@ -1505,7 +1505,7 @@ func xaAirOptLoopMergeFacts(_ srcFacts: Any?, _ dstFacts: Any?, _ pty: Any?, _ h
     } else {
         let f = srcFacts.0
         let ok = ({
-            if xaAirOptLoopFactMemP(f, dstFacts) != nil {
+            if (xaAirOptLoopFactMemP(f, dstFacts)) != nil {
                 return nil
             } else if (pty == "val" && String(f) == "fix") {
                 return true
@@ -1513,7 +1513,7 @@ func xaAirOptLoopMergeFacts(_ srcFacts: Any?, _ dstFacts: Any?, _ pty: Any?, _ h
                 return true
             } else if (pty == "i64" && pairp(f) && String(f.0) == "len-of" && pairp(f.1)) {
                 let vb = xaAirOptLoopDblk(nth(1, f), fx)
-                return (numberp(vb) && xaAirVDomP(vb, h, fx[5]) != nil)
+                return (numberp(vb) && (xaAirVDomP(vb, h, fx[5])) != nil)
             } else {
                 return nil
             }
@@ -1540,7 +1540,7 @@ func xaAirOptLoopPropParams(_ ps: Any?, _ k: Int64, _ h: Any?, _ hname: Any?, _ 
         let pfs = (pairp(p.1.1) ? nth(2, p) : nil)
         let src = ({
             if ((pty == "val" || pty == "i64") &&
-                xaAirOptLoopAllLatchesInvP(latches, hname, pn, k, fx[0]) != nil) {
+                (xaAirOptLoopAllLatchesInvP(latches, hname, pn, k, fx[0])) != nil) {
                 return xaAirOptLoopOutsSameVar(outs, hname, k, fx[0], nil)
             } else {
                 return nil
@@ -1605,7 +1605,7 @@ func xaAirOptLoopPropHdrs(_ rpo: Any?, _ fx: Any?, _ rm: Any?, _ fm: Any?, _ cha
                     )
                 }
             }())
-            if (res != nil && nth(2, res) != nil) {
+            if (res != nil && (nth(2, res)) != nil) {
                 let h2 = xaAirMkBlk(
                     h,
                     xaAirBlkName(hblk),
@@ -1646,7 +1646,7 @@ func xaAirOptLoopUP(_ a: Any?, _ pn: Any?, _ pval: Any?, _ fx: Any?) -> Any? {
     if pval != nil {
         return (xaAirOptLoopDefOp(a, fx) == "l.sar" &&
             nth(1, xaAirOptLoopDefArgs(a, fx)) == ["imm-i", 3] &&
-            xaAirOptLoopXP(nth(0, xaAirOptLoopDefArgs(a, fx)), pn, true, fx) != nil)
+            (xaAirOptLoopXP(nth(0, xaAirOptLoopDefArgs(a, fx)), pn, true, fx)) != nil)
     } else {
         return a == ["var", pn]
     }
@@ -1657,7 +1657,7 @@ func xaAirOptLoopInvI64P(_ k: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     return (numberp(xaAirOptLoopImm(k)) ||
         (xaAirOptLicmVarP(k) != nil &&
             xaAirOptLicmTypeOf(nth(1, k), fx[2]) == "i64" &&
-            xaAirOptLoopInvP(k, lp, fx) != nil))
+            (xaAirOptLoopInvP(k, lp, fx)) != nil))
 }
 
 /// Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
@@ -1733,7 +1733,7 @@ func xaAirOptLoopLinStr(_ l: Any?, _ y: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
         (nth(1, l)) == nil &&
         (nth(2, l)) == nil &&
         nth(3, l) == 0 &&
-        xaAirOptLoopInvI64P(y, lp, fx) != nil) {
+        (xaAirOptLoopInvI64P(y, lp, fx)) != nil) {
         return [nth(0, l), y, nil, 0]
     } else {
         return nil
@@ -1755,7 +1755,7 @@ func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _
         return xaAirOptLoopLinMk(0, nil, nil, ka)
     } else if (b == "u" ? xaAirOptLoopUP(a, iv[1], iv[2], fx) : xaAirOptLoopXP(a, iv[1], true, fx)) != nil {
         return [1, nil, nil, 0]
-    } else if xaAirOptLoopInvI64P(a, lp, fx) != nil {
+    } else if (xaAirOptLoopInvI64P(a, lp, fx)) != nil {
         return [0, nil, [(1, a)], 0]
     } else if (d > 8 || !(xaListLen(args) == 2)) {
         return nil
@@ -1765,9 +1765,9 @@ func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _
             xaAirOptLoopLin1(y, b, lp, iv, fx, d),
             (op == "l.add" ? 1 : -1)
         )
-    } else if (op == "l.or" && numberp(ky) && xaAirOptOrDisjointP(x, ky, fx) != nil) {
+    } else if (op == "l.or" && numberp(ky) && (xaAirOptOrDisjointP(x, ky, fx)) != nil) {
         return xaAirOptLoopLinAdd(xaAirOptLoopLin1(x, b, lp, iv, fx, d), xaAirOptLoopLinMk(0, nil, nil, ky), 1)
-    } else if (op == "l.or" && numberp(kx) && xaAirOptOrDisjointP(y, kx, fx) != nil) {
+    } else if (op == "l.or" && numberp(kx) && (xaAirOptOrDisjointP(y, kx, fx)) != nil) {
         return xaAirOptLoopLinAdd(xaAirOptLoopLin1(y, b, lp, iv, fx, d), xaAirOptLoopLinMk(0, nil, nil, kx), 1)
     } else if (op == "l.shl" && numberp(ky) && ky >= 0 && ky <= 20) {
         return xaAirOptLoopLinAdd([0, nil, nil, 0], xaAirOptLoopLin1(x, b, lp, iv, fx, d), 1 << ky)
@@ -1832,7 +1832,7 @@ func xaAirOptLoopCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
         if (term != nil &&
             xaAirOptLicmOpstr(xaAirTermOp(term)) == "br" &&
             xaListLen(args) == 3 &&
-            xaAirOptLicmVarP(nth(0, args)) != nil) {
+            (xaAirOptLicmVarP(nth(0, args))) != nil) {
             return nth(0, args)
         } else {
             return nil
@@ -1854,8 +1854,8 @@ func xaAirOptLoopCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
         }
     }())
     let nOk = ((xaAirOptLicmVarP(n) != nil &&
-            xaAirOptLoopLenOpndP(n, lp, fx, (cop == "l.ule" ? 1 : 0)) != nil &&
-            xaAirOptLoopInvP(n, lp, fx) != nil) ||
+            (xaAirOptLoopLenOpndP(n, lp, fx, (cop == "l.ule" ? 1 : 0))) != nil &&
+            (xaAirOptLoopInvP(n, lp, fx)) != nil) ||
         (cop == "l.ult" &&
             ({
                 let kn = xaAirOptLoopImm(n)
@@ -1875,8 +1875,8 @@ func xaAirOptLoopChecks(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ acc:
     if (bids == nil || xaListLen(acc) >= 64) {
         return reverse(acc)
     } else if (bids.0 == lp[0] ||
-        xaAirOptLicmTagP(xaAirBlkAttrs(fx[0][bids.0]), "cold") != nil ||
-        !(xaAirVDomP(fx[1][nth(1, iv[6])], bids.0, fx[5]) != nil)) {
+        (xaAirOptLicmTagP(xaAirBlkAttrs(fx[0][bids.0]), "cold")) != nil ||
+        !((xaAirVDomP(fx[1][nth(1, iv[6])], bids.0, fx[5])) != nil)) {
         return xaAirOptLoopChecks(bids.1, lp, iv, fx, acc)
     } else {
         let ck = xaAirOptLoopCheck(bids.0, lp, iv, fx)
@@ -2165,14 +2165,14 @@ func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ 
     let mt = ({
         if xaListLen(cks) >= 4 {
             return 3
-        } else if xaAirOptLoopLowMtP(cks, wf, lp, iv, fx) != nil {
+        } else if (xaAirOptLoopLowMtP(cks, wf, lp, iv, fx)) != nil {
             return 2
         } else {
             return 8
         }
     }())
     let le = (ml == nil ? nil : xaAirOptLoopLeff(iv, ml.0, [nil, nil, ml.1], fx, nil))
-    if (le == nil || xaAirOptLoopShortTripP(le.0, iv, fx, c, mt) != nil) {
+    if (le == nil || (xaAirOptLoopShortTripP(le.0, iv, fx, c, mt)) != nil) {
         return nil
     } else {
         let lim = le.0
@@ -2434,8 +2434,8 @@ func xaAirOptLoopLcssa(_ lp: Any?, _ iv: Any?, _ fx: Any?, _ rg: Any?, _ taken: 
     } else if (pairp(eps) &&
         eps.1 == nil &&
         eps.0 == h &&
-        xaAirOptLoopShutP(rg.1, h, rg.0, blocks, fx[1], defs) != nil &&
-        xaAirOptLoopAllInP(us, h, lp, fx) != nil) {
+        (xaAirOptLoopShutP(rg.1, h, rg.0, blocks, fx[1], defs)) != nil &&
+        (xaAirOptLoopAllInP(us, h, lp, fx)) != nil) {
         let ep = xaAirOptLoopExitParams(us, fx, taken, nil, [:])
         let eblk = blocks[ei]
         let rm0 = xaAirOptLoopSubstOut(blocks, 0, Int64(blocks.count), rg.0, nth(1, ep), [:])
@@ -2471,7 +2471,7 @@ private func xaAirOptLoopExitsRefs(_ refs: Any?, _ b: Int64, _ rgSet: Any?, _ bl
         if (!numberp(s) ||
             (rgSet.index(forKey: s) != nil) ||
             (seen.index(forKey: s) != nil) ||
-            xaAirOptLoopZtrapP(s, rgSet, blocks, defs) != nil) {
+            (xaAirOptLoopZtrapP(s, rgSet, blocks, defs)) != nil) {
             return xaAirOptLoopExitsRefs(refs.1, b, rgSet, blocks, blkidx, defs, seen, acc)
         } else {
             return xaAirOptLoopExitsRefs(
@@ -2508,7 +2508,7 @@ private func xaAirOptLoopExitReach(_ wl: Any?, _ rgSet: Any?, _ blocks: Any?, _ 
         if (!numberp(b) ||
             (rgSet.index(forKey: b) != nil) ||
             (acc.index(forKey: b) != nil) ||
-            xaAirOptLoopZtrapP(b, rgSet, blocks, defs) != nil) {
+            (xaAirOptLoopZtrapP(b, rgSet, blocks, defs)) != nil) {
             return xaAirOptLoopExitReach(wl.1, rgSet, blocks, blkidx, defs, used, acc)
         } else if (used.index(forKey: b) != nil) {
             return "fail"
@@ -2571,7 +2571,7 @@ private func xaAirOptLoopUncoveredCleanP(_ blocks: Any?, _ b: Int64, _ nb: Int64
 /// Repair all dedicated exits in `exits` (`((ei . pi) ...)`), accumulating `(rm . taken)` or returning `'no`.
 private func xaAirOptLoopLcssaMultiStep(_ exits: Any?, _ lp: Any?, _ fx: Any?, _ rgSet: Any?, _ defs: Any?, _ covered: Any?, _ rm: Any?, _ taken: Any?) -> Any? {
     if exits == nil {
-        if xaAirOptLoopUncoveredCleanP(fx[0], 0, Int64(fx[0].count), rgSet, covered, defs) != nil {
+        if (xaAirOptLoopUncoveredCleanP(fx[0], 0, Int64(fx[0].count), rgSet, covered, defs)) != nil {
             return (rm, taken)
         } else {
             return "no"
@@ -2593,7 +2593,7 @@ private func xaAirOptLoopLcssaMultiStep(_ exits: Any?, _ lp: Any?, _ fx: Any?, _
                 let us = mapKeys(xaAirOptLoopUsesInBids(rbids, blocks, rgSet, defs, [:]))
                 if us == nil {
                     return xaAirOptLoopLcssaMultiStep(exits.1, lp, fx, rgSet, defs, cov2, rm, taken)
-                } else if !(xaAirOptLoopAllInP(us, pi, lp, fx) != nil) {
+                } else if !((xaAirOptLoopAllInP(us, pi, lp, fx)) != nil) {
                     return "no"
                 } else {
                     let ep = xaAirOptLoopExitParams(us, fx, taken, nil, [:])
@@ -2641,7 +2641,7 @@ func xaAirOptLoopShutP(_ bids: Any?, _ g: Int64, _ set: Any?, _ blocks: Any?, _ 
     if bids == nil {
         return true
     } else if (bids.0 == g ||
-        xaAirOptLoopShutRefsP(xaAirOptLoopBlkRefs(blocks[bids.0]), set, blocks, blkidx, defs) != nil) {
+        (xaAirOptLoopShutRefsP(xaAirOptLoopBlkRefs(blocks[bids.0]), set, blocks, blkidx, defs)) != nil) {
         return xaAirOptLoopShutP(bids.1, g, set, blocks, blkidx, defs)
     } else {
         return nil
@@ -2677,7 +2677,7 @@ func xaAirOptLoopAllInP(_ ns: Any?, _ g: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let d = (ns == nil ? nil : xaAirOptLoopDblk(ns.0, fx))
     if ns == nil {
         return true
-    } else if (numberp(d) && (lp[1].index(forKey: d) != nil) && xaAirVDomP(d, g, fx[5]) != nil) {
+    } else if (numberp(d) && (lp[1].index(forKey: d) != nil) && (xaAirVDomP(d, g, fx[5])) != nil) {
         return xaAirOptLoopAllInP(ns.1, g, lp, fx)
     } else {
         return nil
@@ -2773,7 +2773,7 @@ func xaAirOptLoopDomtree(_ rpo: Any?, _ h: Any?, _ fx: Any?, _ set: Any?, _ rev:
         return nil
     } else if rpo == nil {
         return (set, reverse(rev))
-    } else if xaAirVDomP(h, rpo.0, fx[5]) != nil {
+    } else if (xaAirVDomP(h, rpo.0, fx[5])) != nil {
         return xaAirOptLoopDomtree(
             rpo.1,
             h,
@@ -2808,7 +2808,7 @@ func xaAirOptLoopSinksRefs(_ refs: Any?, _ lp: Any?, _ fx: Any?, _ set: Any?, _ 
             !(set.index(forKey: s) != nil) &&
             xaListLen(rev) < 160 &&
             xaAirOptLoopBlkRefs(fx[0][s]) == nil &&
-            xaAirOptLoopAllInSetP(fx[3][s], lp[1]) != nil) {
+            (xaAirOptLoopAllInSetP(fx[3][s], lp[1])) != nil) {
             return xaAirOptLoopSinksRefs(refs.1, lp, fx, set.merging([s: true]) { _, new in new }, (s, rev))
         } else {
             return xaAirOptLoopSinksRefs(refs.1, lp, fx, set, rev)
@@ -3006,7 +3006,7 @@ private func xaAirOptLoopIvSarOkBlks(_ rids: Any?, _ ti: Any?, _ blocks: Any?, _
         return acc
     } else {
         let b = rids.0
-        let cn = (xaAirVDomP(ti, b, idom) != nil ? bmap[xaAirBlkName(blocks[b])] : nil)
+        let cn = ((xaAirVDomP(ti, b, idom)) != nil ? bmap[xaAirBlkName(blocks[b])] : nil)
         return xaAirOptLoopIvSarOkBlks(
             rids.1,
             ti,
@@ -3278,8 +3278,8 @@ func xaAirOptLoopLeneqP(_ ws: Any?, _ pn: Any?, _ lp: Any?, _ fx: Any?, _ seen: 
 func xaAirOptLoopLenstableP(_ pn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let k = xaAirOptLoopParamIdx(xaAirBlkParams(fx[0][lp[0]]), pn, 0)
     return (k >= 0 &&
-        xaAirOptLicmPvecKindP(xaAirOptLicmFactsOf(pn, fx[2])) != nil &&
-        xaAirOptLoopLeneqP([nth(k, lp[6])], pn, lp, fx, [:], 0) != nil)
+        (xaAirOptLicmPvecKindP(xaAirOptLicmFactsOf(pn, fx[2]))) != nil &&
+        (xaAirOptLoopLeneqP([nth(k, lp[6])], pn, lp, fx, [:], 0)) != nil)
 }
 
 /// Length-stable header parameter P of loop `lp` (xa-air-opt-loop-lenstable-p), covered by the parameter map `am`,
@@ -3293,7 +3293,7 @@ func xaAirOptLoopStableLenHp(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?, _
         pairp(nth(0, args)) &&
         (nth(0, args)).0 == "imm-type" &&
         String(nth(1, nth(0, args))) == "i64" &&
-        xaAirOptLicmVarP(nth(1, args)) != nil &&
+        (xaAirOptLicmVarP(nth(1, args))) != nil &&
         xaAirOptLoopImm(nth(2, args)) == 3) {
         return xaAirOptLoopLenHp(xaAirBlkParams(fx[0][lp[0]]), nth(1, args), lp, fx, am)
     } else {
@@ -3308,8 +3308,8 @@ func xaAirOptLoopLenHp(_ ps: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?
     } else if ({
         let pn = nth(0, ps.0)
         return ((am.index(forKey: pn) != nil) &&
-            xaAirOptLoopLenstableP(pn, lp, fx) != nil &&
-            xaAirOptLoopLeneqP([v], pn, lp, fx, [:], 0) != nil)
+            (xaAirOptLoopLenstableP(pn, lp, fx)) != nil &&
+            (xaAirOptLoopLeneqP([v], pn, lp, fx, [:], 0)) != nil)
     }()) != nil {
         return nth(0, ps.0)
     } else {
@@ -3424,7 +3424,7 @@ func xaAirOptLoopIdent(_ v: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?, _ n: Int64
     if (b == nil || (nth(1, site)) != nil || n > 8) {
         return nil
     } else if b == lp[0] {
-        if xaAirOptLoopLenstableP(v, lp, fx) != nil {
+        if (xaAirOptLoopLenstableP(v, lp, fx)) != nil {
             return v
         } else {
             return nil
@@ -3486,7 +3486,7 @@ func xaAirOptLoopWfHps(_ sites: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?, _ acc:
             !(xaAirOptLicmVarP(la) != nil) ||
             !(((nth(1, la) == hp ? hp : xaAirOptLoopIdent(nth(1, la), lp, fx, rs, 0))) == hp)) {
             return "no"
-        } else if xaAirOptLoopStrMemP(hp, acc) != nil {
+        } else if (xaAirOptLoopStrMemP(hp, acc)) != nil {
             return xaAirOptLoopWfHps(sites.1, lp, fx, rs, acc)
         } else {
             return xaAirOptLoopWfHps(sites.1, lp, fx, rs, (hp, acc))
@@ -3568,7 +3568,7 @@ func xaAirOptLoopWfPlan(_ fx: Any?, _ lp: Any?, _ iv: Any?, _ cks: Any?, _ fcks:
             )
         )
         let rs = xaAirOptLoopReach([lp[0]], fm, blocks, blkidx, lp[1], [:])
-        let hps = (xaAirOptLoopSafeBlksP(mapKeys(rs), blocks) != nil ? xaAirOptLoopWfHps(sites, lp, fx, rs, nil) : "no")
+        let hps = ((xaAirOptLoopSafeBlksP(mapKeys(rs), blocks)) != nil ? xaAirOptLoopWfHps(sites, lp, fx, rs, nil) : "no")
         if (hps == "no" || hps == nil) {
             return nil
         } else {
@@ -3667,7 +3667,7 @@ func xaAirOptLoopMarkFh(_ cblks: Any?, _ fh: Any?) -> Any? {
 func xaAirOptLoopAttrAnyP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ key: Any?) -> Any? {
     if b >= nb {
         return nil
-    } else if xaAirOptLicmTagP(xaAirBlkAttrs(blocks[b]), key) != nil {
+    } else if (xaAirOptLicmTagP(xaAirBlkAttrs(blocks[b]), key)) != nil {
         return true
     } else {
         return xaAirOptLoopAttrAnyP(blocks, b + 1, nb, key)
@@ -3688,7 +3688,7 @@ func xaAirOptLoopUnforceBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ acc: Any
             b + 1,
             nb,
             (({
-                if (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-wdisp") != nil &&
+                if ((xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-wdisp")) != nil &&
                     term != nil &&
                     xaAirOptLicmOpstr(xaAirTermOp(term)) == "br" &&
                     xaListLen(targs) == 3) {
@@ -3712,7 +3712,7 @@ func xaAirOptLoopUnforceBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ acc: Any
 func xaAirOptLoopWdispNames(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ m: Any?) -> Any? {
     if b >= nb {
         return m
-    } else if xaAirOptLicmTagP(xaAirBlkAttrs(blocks[b]), "lv-wdisp") != nil {
+    } else if (xaAirOptLicmTagP(xaAirBlkAttrs(blocks[b]), "lv-wdisp")) != nil {
         return xaAirOptLoopWdispNames(
             blocks,
             b + 1,
@@ -3811,7 +3811,7 @@ func xaAirOptLoopDceBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ rw: Any?, _ 
 func xaAirOptLoopUnforceFn(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = (vecp(blocks) ? Int64(blocks.count) : 0)
-    if !(xaAirOptLoopAttrAnyP(blocks, 0, nb, "lv-wfh") != nil) {
+    if !((xaAirOptLoopAttrAnyP(blocks, 0, nb, "lv-wfh")) != nil) {
         return fn
     } else {
         let rw = xaAirOptLoopWdispNames(blocks, 0, nb, [:])
@@ -3822,7 +3822,7 @@ func xaAirOptLoopUnforceFn(_ fn: Any?) -> Any? {
             f1,
             xaAirListToVec(xaAirOptLoopDceBlks(b1, 0, n1, rw, xaAirPwfUses(b1, 0, n1, [:]), nil))
         )
-        if xaAirOptLoopAttrAnyP(b1, 0, n1, "lv-wfh") != nil {
+        if (xaAirOptLoopAttrAnyP(b1, 0, n1, "lv-wfh")) != nil {
             fatalError("loop-opt: writable-versioned loop not revocable for ACR in " + String(xaAirFnName(fn)))
         } else {
             return f2
@@ -3864,12 +3864,12 @@ func xaAirOptLoopSrMul(_ x: Any?, _ k: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?)
     let kc = xaAirOptLoopImm(k)
     let kok = (numberp(kc) && kc < 2147483648 && kc > -2147483648 && !(kc == 0) && !(kc == 1))
     let xa = xaAirOptLoopDefArgs(x, fx)
-    if xaAirOptLoopXP(x, pn, pval, fx) != nil {
+    if (xaAirOptLoopXP(x, pn, pval, fx)) != nil {
         if kok != nil {
             return ["b", kc]
         } else if (xaAirOptLicmVarP(k) != nil &&
             xaAirOptLicmTypeOf(nth(1, k), fx[2]) == "i64" &&
-            xaAirOptLoopInvP(k, lp, fx) != nil) {
+            (xaAirOptLoopInvP(k, lp, fx)) != nil) {
             return ["b", k]
         } else {
             return nil
@@ -3879,8 +3879,8 @@ func xaAirOptLoopSrMul(_ x: Any?, _ k: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?)
         (kc & 7) == 0 &&
         xaAirOptLoopDefOp(x, fx) == "l.sar" &&
         nth(1, xa) == ["imm-i", 3] &&
-        xaAirOptLoopXP(nth(0, xa), pn, true, fx) != nil &&
-        xaAirOptLoopFixParamP(pn, lp, fx) != nil) {
+        (xaAirOptLoopXP(nth(0, xa), pn, true, fx)) != nil &&
+        (xaAirOptLoopFixParamP(pn, lp, fx)) != nil) {
         return ["s", kc]
     } else {
         return nil
@@ -3891,7 +3891,7 @@ func xaAirOptLoopSrMul(_ x: Any?, _ k: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?)
 func xaAirOptLoopFixParamP(_ pn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let hps = xaAirBlkParams(fx[0][lp[0]])
     let k = xaAirOptLoopParamIdx(hps, pn, 0)
-    return (k >= 0 && xaAirOptLicmTagP(nth(2, nth(k, hps)), "fix") != nil)
+    return (k >= 0 && (xaAirOptLicmTagP(nth(2, nth(k, hps)), "fix")) != nil)
 }
 
 /// Strength-reduction candidates (dst-name spec) of the loop blocks, at most `room`.
@@ -4082,7 +4082,7 @@ func xaAirOptLoopDropBlks(_ bids: Any?, _ blocks: Any?, _ dead: Any?, _ rm: Any?
 func xaAirOptLoopNoColdP(_ bids: Any?, _ blocks: Any?) -> Any? {
     if bids == nil {
         return true
-    } else if xaAirOptLicmTagP(xaAirBlkAttrs(blocks[bids.0]), "cold") != nil {
+    } else if (xaAirOptLicmTagP(xaAirBlkAttrs(blocks[bids.0]), "cold")) != nil {
         return nil
     } else {
         return xaAirOptLoopNoColdP(bids.1, blocks)
@@ -4164,7 +4164,7 @@ func xaAirOptLoopNoLh(_ attrs: Any?, _ acc: Any?) -> Any? {
 func xaAirOptLoopMoveTick(_ blks: Any?, _ hn: Any?, _ tn: Any?) -> Any? {
     let hb = xaAirOptLoopFindNamed(blks, hn)
     let tb = xaAirOptLoopFindNamed(blks, tn)
-    if !(xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header") != nil) {
+    if !((xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header")) != nil) {
         return blks
     } else {
         let h2 = xaAirMkBlk(
@@ -4277,13 +4277,13 @@ func xaAirOptLoopDomOpsP(_ ops: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any?
     } else {
         let a = ops.0
         if xaAirOptLoopRefP(a) != nil {
-            return (xaAirOptLoopArityP(a, fx) != nil &&
-                xaAirOptLoopDomOpsP(append(nth(2, a), ops.1), b, i, fx) != nil)
+            return ((xaAirOptLoopArityP(a, fx)) != nil &&
+                (xaAirOptLoopDomOpsP(append(nth(2, a), ops.1), b, i, fx)) != nil)
         } else if (pairp(a) && a.0 == "sw-arm") {
             return xaAirOptLoopDomOpsP((nth(2, a), ops.1), b, i, fx)
         } else if !(xaAirOptLicmVarP(a) != nil) {
             return xaAirOptLoopDomOpsP(ops.1, b, i, fx)
-        } else if xaAirOptLoopDomUseP(fx[2][nth(1, a)], b, i, fx) != nil {
+        } else if (xaAirOptLoopDomUseP(fx[2][nth(1, a)], b, i, fx)) != nil {
             return xaAirOptLoopDomOpsP(ops.1, b, i, fx)
         } else {
             return nil
@@ -4296,7 +4296,7 @@ func xaAirOptLoopArityP(_ r: Any?, _ fx: Any?) -> Any? {
     let t0 = fx[1][nth(1, r)]
     return (numberp(t0) &&
         xaListLen(nth(2, r)) == xaListLen(xaAirBlkParams(fx[0][t0])) &&
-        xaAirOptLoopArgTypesP(nth(2, r), xaAirBlkParams(fx[0][t0]), fx) != nil)
+        (xaAirOptLoopArgTypesP(nth(2, r), xaAirBlkParams(fx[0][t0]), fx)) != nil)
 }
 
 /// True when every variable edge argument has its target parameter's type (immediates are not checked).
@@ -4324,8 +4324,8 @@ func xaAirOptLoopDomInstsP(_ insts: Any?, _ i: Int64, _ n: Int64, _ b: Any?, _ f
     if i >= n {
         return true
     } else {
-        return (xaAirOptLoopDomOpsP(xaAirInstArgs(insts[i]), b, i, fx) != nil &&
-            xaAirOptLoopDomInstsP(insts, i + 1, n, b, fx) != nil)
+        return ((xaAirOptLoopDomOpsP(xaAirInstArgs(insts[i]), b, i, fx)) != nil &&
+            (xaAirOptLoopDomInstsP(insts, i + 1, n, b, fx)) != nil)
     }
 }
 
@@ -4338,9 +4338,9 @@ func xaAirOptLoopSsaOkP(_ rpo: Any?, _ fx: Any?) -> Any? {
         let insts = xaAirBlkInsts(blk)
         let n = Int64(insts.count)
         let term = xaAirBlkTerm(blk)
-        return (xaAirOptLoopDomInstsP(insts, 0, n, rpo.0, fx) != nil &&
-            xaAirOptLoopDomOpsP((term == nil ? nil : xaAirTermArgs(term)), rpo.0, n, fx) != nil &&
-            xaAirOptLoopSsaOkP(rpo.1, fx) != nil)
+        return ((xaAirOptLoopDomInstsP(insts, 0, n, rpo.0, fx)) != nil &&
+            (xaAirOptLoopDomOpsP((term == nil ? nil : xaAirTermArgs(term)), rpo.0, n, fx)) != nil &&
+            (xaAirOptLoopSsaOkP(rpo.1, fx)) != nil)
     }
 }
 
@@ -4469,7 +4469,7 @@ func xaAirOptLoopSepBce(_ cs: Any?, _ fn: Any?, _ fx: Any?, _ h: Int64, _ mn: In
         let iv = ((lp != nil && numberp(lp[4])) ? xaAirOptLoopIvX(lp, fx1, 2) : nil)
         let ok = (iv != nil &&
             (cand.1 == nil ||
-                xaAirOptLoopReachesP([fx1[1][nth(1, iv[7])]], cand.1, h, lp[4], fx1, [:]) != nil))
+                (xaAirOptLoopReachesP([fx1[1][nth(1, iv[7])]], cand.1, h, lp[4], fx1, [:])) != nil))
         let r = (!(ok != nil) ? nil : xaAirOptLoopBceN(f1, fx1, lp, iv, mn))
         if r == nil {
             return xaAirOptLoopSepBce(cs.1, fn, fx, h, 4)
@@ -4618,7 +4618,7 @@ func xaAirOptLoopPhaseC(_ kind: Any?, _ fn: Any?, _ done: Any?, _ cnt: Int64, _ 
                 kind,
                 nth(0, r),
                 nth(1, r),
-                (nth(2, r) != nil ? cnt + 1 : cnt),
+                ((nth(2, r)) != nil ? cnt + 1 : cnt),
                 left - 1,
                 nil
             )
@@ -4637,8 +4637,8 @@ func xaAirOptLoopPhases(_ fn: Any?) -> Any? {
     let f1a = (nth(2, p1) > 0 ? xaAirOptLFnCore(nth(0, p1)) : nth(0, p1))
     let f1b = (nth(2, p1) > 0 ? xaWordLBceSarFn(f1a) : f1a)
     let f1 = (f1b == f1a ? f1a : xaAirOptLFnCore(f1b))
-    let noVec = (xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec") != nil ||
-        xaAirOptLicmTagP(xaAirFnAttrs(f1), "opt-size") != nil)
+    let noVec = ((xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")) != nil ||
+        (xaAirOptLicmTagP(xaAirFnAttrs(f1), "opt-size")) != nil)
     let pv = (noVec != nil ? [f1, nth(1, p1), nth(2, p1)] : xaAirOptLoopVecPhaseAll(f1, nth(1, p1), nth(2, p1), 4))
     let vd = nth(2, pv) > nth(2, p1)
     let f2 = (vd != nil ? xaAirOptLFnCore(nth(0, pv)) : nth(0, pv))
@@ -4659,11 +4659,11 @@ func xaAirOptLoopFn(_ fn: Any?) -> Any? {
         return fn
     } else if !(xaAirOptLoopEnabledP(fn) != nil) {
         return fn
-    } else if !(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx) != nil) {
+    } else if !((xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)) != nil) {
         return fn
-    } else if xaAirOptHasHandlerP(blocks, 0, nb) != nil {
+    } else if (xaAirOptHasHandlerP(blocks, 0, nb)) != nil {
         return fn
-    } else if xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks) != nil {
+    } else if (xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks)) != nil {
         return fn
     } else {
         let r = xaAirOptLoopPhases(fn)
@@ -4707,7 +4707,7 @@ func xaAirOptLvMmtUnwrapInv(_ op: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> A
         let k = (blk == nil ? -1 : xaAirOptLoopParamIdx(xaAirBlkParams(blk), vn, 0))
         let preds = (k < 0 ? nil : fx[3][bid])
         let pid = ({
-            if (bid == lp[0] && xaAirOptLoopInvParamP(vn, lp, fx) != nil && numberp(lp[4])) {
+            if (bid == lp[0] && (xaAirOptLoopInvParamP(vn, lp, fx)) != nil && numberp(lp[4])) {
                 return lp[4]
             } else if (bid > 0 && pairp(preds) && preds.1 == nil) {
                 return preds.0
@@ -4745,8 +4745,8 @@ func xaAirOptLvMmtSelSameP(_ arg: Any?, _ c: Any?, _ lp: Any?, _ fx: Any?) -> An
         return (xaListLen(sa) == 3 &&
             xaListLen(ca) == 3 &&
             nth(0, sa) == nth(0, ca) &&
-            xaAirOptLvMmtValPairP(nth(1, sa), nth(1, ca), lp, fx) != nil &&
-            xaAirOptLvMmtValPairP(nth(2, sa), nth(2, ca), lp, fx) != nil)
+            (xaAirOptLvMmtValPairP(nth(1, sa), nth(1, ca), lp, fx)) != nil &&
+            (xaAirOptLvMmtValPairP(nth(2, sa), nth(2, ca), lp, fx)) != nil)
     } else {
         return nil
     }
@@ -4755,7 +4755,7 @@ func xaAirOptLvMmtSelSameP(_ arg: Any?, _ c: Any?, _ lp: Any?, _ fx: Any?) -> An
 /// Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`.
 func xaAirOptLvMmtValPairP(_ u: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     if (xaAirOptLoopDefOp(v, fx) == "l.fix.word" &&
-        xaAirOptLvMmtSelSameP(u, (xaAirOptLoopDefArgs(v, fx)).0, lp, fx) != nil) {
+        (xaAirOptLvMmtSelSameP(u, (xaAirOptLoopDefArgs(v, fx)).0, lp, fx)) != nil) {
         return true
     } else if (xaAirOptLoopDefOp(u, fx) == "l.sar" &&
         nth(1, xaAirOptLoopDefArgs(u, fx)) == ["imm-i", 3] &&

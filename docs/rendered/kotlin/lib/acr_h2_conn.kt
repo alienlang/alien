@@ -1117,7 +1117,7 @@ object AcrH2Conn {
 
     // Clear any pending CONTINUATION accumulation.
     fun srvClearCont(ss: H2SrvState): H2SrvState {
-        return (ss.copy(contSid = 0L)).copy(contChunks = null).copy(contEs = null)
+        return ((ss.copy(contSid = 0L)).copy(contChunks = null)).copy(contEs = null)
     }
 
     // Record a newly opened client stream for CVE-2023-44487 rapid-reset rate accounting.
@@ -1161,7 +1161,7 @@ object AcrH2Conn {
                     H2WriterCmd.H2wpeersettings(h2settingsvalsMaxFrame(sv), h2settingsvalsInitWin(sv), h2settingsvalsHdrTbl(sv))
                 )
                 srvCtlEmit(acked, acrH2FrameSettingsAck())
-                return (acked.copy(peerMaxFrame = h2settingsvalsMaxFrame(sv))).copy(peerInitWin = h2settingsvalsInitWin(sv)).copy(peerHdrTbl = h2settingsvalsHdrTbl(sv)).copy(gotSettings = true)
+                return (((acked.copy(peerMaxFrame = h2settingsvalsMaxFrame(sv))).copy(peerInitWin = h2settingsvalsInitWin(sv))).copy(peerHdrTbl = h2settingsvalsHdrTbl(sv))).copy(gotSettings = true)
             }
         }
     }
@@ -1257,7 +1257,7 @@ object AcrH2Conn {
     // Record worker w (the pooled head or a freshly spawned one) as running stream sid.
     fun srvWorkerAssign(ss: H2SrvState, w: Any? /* pid<H2WorkerMsg> */, sid: Long): H2SrvState {
         val idle = ss.idle
-        return (ss.copy(idle = if (idle != null && idle.first == w) idle.second else idle)).copy(workers = (ss.workers + (w to sid))).copy(wsid = (ss.wsid + (sid to w)))
+        return ((ss.copy(idle = if (idle != null && idle.first == w) idle.second else idle)).copy(workers = (ss.workers + (w to sid)))).copy(wsid = (ss.wsid + (sid to w)))
     }
 
     // After a client reset of stream sid, mark its running worker cancelled. As before pooling, the handler

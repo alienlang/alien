@@ -12,7 +12,7 @@ func xaoCompilePatArgs(_ args: Any?, _ vars: Any?, _ acc: Any?) -> Any? {
 
 /// Compile an S-expression rewrite pattern into tagged pvar, plit, and papp nodes.
 func xaoCompilePat(_ sexp: Any?, _ vars: Any?) -> Any? {
-    if (symbolp(sexp) && member(sexp, vars) != nil) {
+    if (symbolp(sexp) && (member(sexp, vars)) != nil) {
         return ("pvar", sexp)
     } else if !pairp(sexp) {
         return ("plit", sexp)
@@ -81,7 +81,7 @@ func xaoUniqSymsLoop(_ xs: XaoSymList, _ acc: XaoSymList) -> XaoSymList {
 func xaoAllInListP<A>(_ need: [A], _ have: [A]) -> Bool {
     if need == nil {
         return true
-    } else if member(need.0, have) != nil {
+    } else if (member(need.0, have)) != nil {
         return xaoAllInListP(need.1, have)
     } else {
         return nil
@@ -216,7 +216,7 @@ func xaoBuildLawMap(_ laws: [[Any]]) -> XaoLawMap {
 
 /// Parse and structurally validate one custom (law ...) or (bidi-law ...) S-expression.
 func xaoParseLawForm(_ form: Any?) -> Any? {
-    if !(pairp(form) && xaoListLenEq(form, 5) != nil) {
+    if !(pairp(form) && (xaoListLenEq(form, 5)) != nil) {
         return (nil, "invalid law form (expected 5 elements): " + formatSexp(form))
     } else {
         let hd = nth(0, form)
@@ -946,7 +946,7 @@ func xaoIntRet1OpP(_ op: Any?) -> Any? {
 func xaoIntExprListP(_ args: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaoIntResultP(args.0, shadow, intVars) != nil {
+    } else if (xaoIntResultP(args.0, shadow, intVars)) != nil {
         return xaoIntExprListP(args.1, shadow, intVars)
     } else {
         return nil
@@ -969,7 +969,7 @@ func xaoIntResultP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
         } else if xaoIntRet1OpP(op) != nil {
             return alen == 1
         } else if (op == "+" || op == "-" || op == "*") {
-            return ((alen == 2 || (op == "-" && alen == 1)) && xaoIntExprListP(expr.1, shadow, intVars) != nil)
+            return ((alen == 2 || (op == "-" && alen == 1)) && (xaoIntExprListP(expr.1, shadow, intVars)) != nil)
         } else {
             return nil
         }
@@ -999,7 +999,7 @@ func xaoFixResultP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
 func xaoTotalFixListP(_ args: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaoTotalFixP(args.0, shadow, intVars) != nil {
+    } else if (xaoTotalFixP(args.0, shadow, intVars)) != nil {
         return xaoTotalFixListP(args.1, shadow, intVars)
     } else {
         return nil
@@ -1019,7 +1019,7 @@ func xaoTotalFixP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
             return nil
         } else {
             let alen = xaoProperListLen(args)
-            return ((alen == 2 || (op == "fx-" && alen == 1)) && xaoTotalFixListP(args, shadow, intVars) != nil)
+            return ((alen == 2 || (op == "fx-" && alen == 1)) && (xaoTotalFixListP(args, shadow, intVars)) != nil)
         }
     } else {
         return nil
@@ -1030,7 +1030,7 @@ func xaoTotalFixP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
 func xaoTotalIntListP(_ args: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaoTotalIntP(args.0, shadow, intVars) != nil {
+    } else if (xaoTotalIntP(args.0, shadow, intVars)) != nil {
         return xaoTotalIntListP(args.1, shadow, intVars)
     } else {
         return nil
@@ -1050,10 +1050,10 @@ func xaoTotalIntP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
             return nil
         } else if (op == "+" || op == "-" || op == "*") {
             let alen = xaoProperListLen(args)
-            return ((alen == 2 || (op == "-" && alen == 1)) && xaoTotalIntListP(args, shadow, intVars) != nil)
+            return ((alen == 2 || (op == "-" && alen == 1)) && (xaoTotalIntListP(args, shadow, intVars)) != nil)
         } else if xaoFixOpP(op) != nil {
             let alen = xaoProperListLen(args)
-            return ((alen == 2 || (op == "fx-" && alen == 1)) && xaoTotalFixListP(args, shadow, intVars) != nil)
+            return ((alen == 2 || (op == "fx-" && alen == 1)) && (xaoTotalFixListP(args, shadow, intVars)) != nil)
         } else {
             return nil
         }
@@ -1071,7 +1071,7 @@ func xaoListResultP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
     } else if (pairp(expr) && symbolp(expr.0) && xaoProperListP(expr) != nil) {
         let op = expr.0
         if op == "quote" {
-            return (xaoListLenEq(expr, 2) != nil && xaoProperListP(cadr(expr)) != nil)
+            return ((xaoListLenEq(expr, 2)) != nil && xaoProperListP(cadr(expr)) != nil)
         } else if (shadow.index(forKey: op) != nil) {
             return nil
         } else if op == "list" {
@@ -1079,7 +1079,7 @@ func xaoListResultP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?) -> Any? {
         } else if op == "reverse" {
             return xaoListLenEq(expr.1, 1)
         } else if op == "cons" {
-            return (xaoListLenEq(expr.1, 2) != nil && xaoListResultP(nth(2, expr), shadow, intVars) != nil)
+            return ((xaoListLenEq(expr.1, 2)) != nil && (xaoListResultP(nth(2, expr), shadow, intVars)) != nil)
         } else if op == "append" {
             let args = expr.1
             if args == nil {
@@ -1171,7 +1171,7 @@ func xaoTotalCmpFixOpP(_ op: Any?) -> Any? {
 func xaoTotalExprListCtxP(_ args: Any?, _ shadow: Any?, _ intVars: Any?, _ tctx: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaoTotalExprCtxP(args.0, shadow, intVars, tctx) != nil {
+    } else if (xaoTotalExprCtxP(args.0, shadow, intVars, tctx)) != nil {
         return xaoTotalExprListCtxP(args.1, shadow, intVars, tctx)
     } else {
         return nil
@@ -1196,7 +1196,7 @@ func xaoTotalExprCtxP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?, _ tctx: Any
             return xaoListLenEq(args, 1)
         } else if op == "if" {
             let alen = xaoProperListLen(args)
-            return ((alen == 2 || alen == 3) && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != nil)
+            return ((alen == 2 || alen == 3) && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != nil)
         } else if (op == "and" || op == "or" || op == "progn") {
             return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
         } else if (shadow.index(forKey: op) != nil) {
@@ -1204,21 +1204,21 @@ func xaoTotalExprCtxP(_ expr: Any?, _ shadow: Any?, _ intVars: Any?, _ tctx: Any
         } else {
             let alen = xaoProperListLen(args)
             if xaoTotalPred1OpP(op) != nil {
-                return (alen == 1 && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != nil)
+                return (alen == 1 && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != nil)
             } else if (op == "eq" || op == "equal" || op == "cons" || op == "append") {
-                return (alen == 2 && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != nil)
+                return (alen == 2 && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != nil)
             } else if op == "reverse" {
-                return (alen == 1 && xaoTotalExprListCtxP(args, shadow, intVars, tctx) != nil)
+                return (alen == 1 && (xaoTotalExprListCtxP(args, shadow, intVars, tctx)) != nil)
             } else if (op == "list" || op == "vec") {
                 return xaoTotalExprListCtxP(args, shadow, intVars, tctx)
             } else if (op == "+" || op == "-" || op == "*") {
-                return ((alen == 2 || (op == "-" && alen == 1)) && xaoTotalIntListP(args, shadow, intVars) != nil)
+                return ((alen == 2 || (op == "-" && alen == 1)) && (xaoTotalIntListP(args, shadow, intVars)) != nil)
             } else if xaoTotalCmpIntOpP(op) != nil {
-                return (alen == 2 && xaoTotalIntListP(args, shadow, intVars) != nil)
+                return (alen == 2 && (xaoTotalIntListP(args, shadow, intVars)) != nil)
             } else if xaoFixOpP(op) != nil {
-                return ((alen == 2 || (op == "fx-" && alen == 1)) && xaoTotalFixListP(args, shadow, intVars) != nil)
+                return ((alen == 2 || (op == "fx-" && alen == 1)) && (xaoTotalFixListP(args, shadow, intVars)) != nil)
             } else if xaoTotalCmpFixOpP(op) != nil {
-                return (alen == 2 && xaoTotalFixListP(args, shadow, intVars) != nil)
+                return (alen == 2 && (xaoTotalFixListP(args, shadow, intVars)) != nil)
             } else {
                 return nil
             }
@@ -1259,7 +1259,7 @@ func xaoExprSatisfiesReqP(_ e: Any?, _ kind: Any?, _ shadow: Any?, _ intVars: An
 func xaoPatUsesShadowListP(_ pats: Any?, _ shadow: Any?) -> Any? {
     if pats == nil {
         return nil
-    } else if xaoPatUsesShadowP(pats.0, shadow) != nil {
+    } else if (xaoPatUsesShadowP(pats.0, shadow)) != nil {
         return true
     } else {
         return xaoPatUsesShadowListP(pats.1, shadow)
@@ -1274,7 +1274,7 @@ func xaoPatUsesShadowP(_ pat: Any?, _ shadow: Any?) -> Any? {
         let tag = pat.0
         if tag == "papp" {
             return ((shadow.index(forKey: nth(1, pat)) != nil) ||
-                xaoPatUsesShadowListP(nth(2, pat), shadow) != nil)
+                (xaoPatUsesShadowListP(nth(2, pat), shadow)) != nil)
         } else if tag == "plit" {
             let v = pat.1
             if v == nil {
@@ -1298,7 +1298,7 @@ func xaoCheckEnvPureCtx(_ pvars: Any?, _ env: Any?, _ impureFns: Any?, _ shadow:
         let v = pvars.0
         if !(env.index(forKey: v) != nil) {
             return nil
-        } else if xaoPureExprShCtxP(env[v], shadow, impureFns, tctx) != nil {
+        } else if (xaoPureExprShCtxP(env[v], shadow, impureFns, tctx)) != nil {
             return xaoCheckEnvPureCtx(pvars.1, env, impureFns, shadow, tctx)
         } else {
             return nil
@@ -1321,7 +1321,7 @@ func xaoCheckEnvReqsCtx(_ reqs: Any?, _ env: Any?, _ shadow: Any?, _ intVars: An
         let kind = rq.1
         if !(env.index(forKey: v) != nil) {
             return nil
-        } else if xaoExprSatisfiesReqCtxP(env[v], kind, shadow, intVars, tctx) != nil {
+        } else if (xaoExprSatisfiesReqCtxP(env[v], kind, shadow, intVars, tctx)) != nil {
             return xaoCheckEnvReqsCtx(reqs.1, env, shadow, intVars, tctx)
         } else {
             return nil
@@ -1381,7 +1381,7 @@ func xaoBranchClass(_ e: Any?, _ shadow: Any?, _ intVars: XaoSymAnyMap) -> Any? 
     } else if !(pairp(e) && symbolp(e.0) && xaoProperListP(e) != nil) {
         return nil
     } else if e.0 == "quote" {
-        if (xaoListLenEq(e, 2) != nil && symbolp(cadr(e)) && cadr(e) != nil) {
+        if ((xaoListLenEq(e, 2)) != nil && symbolp(cadr(e)) && cadr(e) != nil) {
             return "sym"
         } else {
             return nil
@@ -1389,13 +1389,13 @@ func xaoBranchClass(_ e: Any?, _ shadow: Any?, _ intVars: XaoSymAnyMap) -> Any? 
     } else if (shadow.index(forKey: e.0) != nil) {
         return nil
     } else if xaoFixOpP(e.0) != nil {
-        if (xaoListLenEq(e, 3) != nil || (e.0 == "fx-" && xaoListLenEq(e, 2) != nil)) {
+        if ((xaoListLenEq(e, 3)) != nil || (e.0 == "fx-" && (xaoListLenEq(e, 2)) != nil)) {
             return "i64"
         } else {
             return nil
         }
     } else if xaoIntRet1OpP(e.0) != nil {
-        if xaoListLenEq(e, 2) != nil {
+        if (xaoListLenEq(e, 2)) != nil {
             return "i64"
         } else {
             return nil
@@ -1764,7 +1764,7 @@ private func xaoTypeTaintKind(_ ty: Any?, _ al: Any?, _ visiting: Any?, _ depth:
         if hs == "quote" {
             return nil
         } else if hs == "?" {
-            if (xaoListLenEq(args, 1) != nil && (xaoTypeTaintKind(args.0, al1, visiting, depth + 1)) == nil) {
+            if ((xaoListLenEq(args, 1)) != nil && (xaoTypeTaintKind(args.0, al1, visiting, depth + 1)) == nil) {
                 return nil
             } else {
                 return "num"
@@ -1824,7 +1824,7 @@ private func xaoExprStaticType(_ e: Any?, _ shadow: Any?, _ iv: XaoSymAnyMap, _ 
                 return (nil, aliases)
             }
         }
-    } else if (xaoFixResultP(e, shadow, iv) != nil && !(xaoExprHasNonfixTypedP(e, iv))) {
+    } else if ((xaoFixResultP(e, shadow, iv)) != nil && !(xaoExprHasNonfixTypedP(e, iv))) {
         return ("i64", aliases)
     } else {
         return (nil, aliases)
@@ -2034,7 +2034,7 @@ private func xaoPatWalk(_ pat: Any?, _ expTy: Any?, _ expAl: Any?, _ isTop: Bool
         } else if hn == "or" {
             return xaoPatWalkOr(args, expTy, expAl, isTop, scrutK, ctors, aliases, acc)
         } else if hn == "cons" {
-            if !(xaoListLenEq(args, 2) != nil) {
+            if !((xaoListLenEq(args, 2)) != nil) {
                 return xaoPatTaintAllList(args, acc)
             } else {
                 return xaoPatWalkHomog(args, nil, nil, ctors, aliases, acc)
@@ -2177,7 +2177,7 @@ private func xaoExprHasKindCtxLoop(_ stk: [Any], _ shadow: Any?, _ tctx: Any?, _
             } else if ((hd == "let" || hd == "par-let") &&
                 xaoProperListLen(e) >= 3 &&
                 xaoProperListP(cadr(e)) != nil &&
-                xaoValidLetBindsWithP(cadr(e), nil, tctx) != nil) {
+                (xaoValidLetBindsWithP(cadr(e), nil, tctx)) != nil) {
                 let bnds = cadr(e)
                 let body = cddr(e)
                 let muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
@@ -2190,7 +2190,7 @@ private func xaoExprHasKindCtxLoop(_ stk: [Any], _ shadow: Any?, _ tctx: Any?, _
             } else if (hd == "let*" &&
                 xaoProperListLen(e) >= 3 &&
                 xaoProperListP(cadr(e)) != nil &&
-                xaoValidLetBindsWithP(cadr(e), nil, tctx) != nil) {
+                (xaoValidLetBindsWithP(cadr(e), nil, tctx)) != nil) {
                 let bnds = cadr(e)
                 let body = cddr(e)
                 let muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
@@ -2241,7 +2241,7 @@ func xaoExprTaintKindCtx(_ e: Any?, _ shadow: Any?, _ intVars: XaoSymAnyMap, _ t
     if !(xaoExprHasNonfixTypedCtxP(e, shadow, intVars, tctx)) {
         return nil
     } else if (!(xaoExprHasNumTypedCtxP(e, shadow, intVars, tctx)) &&
-        xaoIntResultP(e, shadow, intVars) != nil) {
+        (xaoIntResultP(e, shadow, intVars)) != nil) {
         return "exact-int"
     } else {
         return "num"
@@ -2416,7 +2416,7 @@ func xaoBindMvValuesLoop(_ vars: Any?, _ vals: Any?, _ shadow: Any?, _ evalIv: A
                     return targetIv.merging([ps: xaoMkNonIntIv(pt, al)]) { _, new in new }
                 } else if !(hasVal != nil) {
                     return targetIv.merging([ps: "non-int"]) { _, new in new }
-                } else if (symbolp(vals.0) && xaoIvkNonIntP(evalIv[vals.0, default: nil]) != nil) {
+                } else if (symbolp(vals.0) && (xaoIvkNonIntP(evalIv[vals.0, default: nil])) != nil) {
                     return targetIv.merging([ps: evalIv[vals.0]]) { _, new in new }
                 } else if xaoExprMayBeNonIntCtxP(vals.0, shadow, evalIv, tctx) {
                     return targetIv.merging([ps: "non-int"]) { _, new in new }
@@ -2504,12 +2504,12 @@ func xaoExprMayBeNonIntLoopCtx(_ stk: Any?, _ tctx: Any?) -> Bool {
         } else {
             let hd = e.0
             let args = e.1
-            if xaoIntResultP(e, sh, iv) != nil {
+            if (xaoIntResultP(e, sh, iv)) != nil {
                 return xaoExprMayBeNonIntLoopCtx(rem, tctx)
             } else if (sh.index(forKey: hd) != nil) {
                 return true
             } else if hd == "if" {
-                if xaoListLenEq(args, 3) != nil {
+                if (xaoListLenEq(args, 3)) != nil {
                     return xaoExprMayBeNonIntLoopCtx(([cadr(args), sh, iv], ([nth(2, args), sh, iv], rem)), tctx)
                 } else {
                     return true
@@ -2529,7 +2529,7 @@ func xaoExprMayBeNonIntLoopCtx(_ stk: Any?, _ tctx: Any?) -> Bool {
             } else if ((hd == "let" || hd == "par-let") &&
                 xaoProperListLen(e) >= 3 &&
                 xaoProperListP(cadr(e)) != nil &&
-                xaoValidLetBindsWithP(cadr(e), nil, tctx) != nil) {
+                (xaoValidLetBindsWithP(cadr(e), nil, tctx)) != nil) {
                 let bnds = cadr(e)
                 let body = cddr(e)
                 let muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
@@ -2540,7 +2540,7 @@ func xaoExprMayBeNonIntLoopCtx(_ stk: Any?, _ tctx: Any?) -> Bool {
             } else if (hd == "let*" &&
                 xaoProperListLen(e) >= 3 &&
                 xaoProperListP(cadr(e)) != nil &&
-                xaoValidLetBindsWithP(cadr(e), nil, tctx) != nil) {
+                (xaoValidLetBindsWithP(cadr(e), nil, tctx)) != nil) {
                 let bnds = cadr(e)
                 let body = cddr(e)
                 let muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
@@ -2550,7 +2550,7 @@ func xaoExprMayBeNonIntLoopCtx(_ stk: Any?, _ tctx: Any?) -> Bool {
             } else if ((hd == "bind" || hd == "mv-let") &&
                 xaoProperListLen(e) >= 4 &&
                 xaoProperListP(cadr(e)) != nil &&
-                xaoValidTypedBindersWithP(cadr(e), tctx) != nil) {
+                (xaoValidTypedBindersWithP(cadr(e), tctx)) != nil) {
                 let vars = cadr(e)
                 let rhs = nth(2, e)
                 let body = cddr(e).1
@@ -2680,7 +2680,7 @@ func xaoVerifyRootStepKCtx(_ subFrom: Any?, _ subTo: Any?, _ ruleName: Any?, _ d
     if ruleName == "const-fold" {
         if (dir == "fwd" &&
             pairp(subFrom) &&
-            xaoListLenEq(subFrom, 3) != nil &&
+            (xaoListLenEq(subFrom, 3)) != nil &&
             symbolp(subFrom.0) &&
             !(shadow.index(forKey: subFrom.0) != nil)) {
             let ev0 = xaoEvalConstFold(nth(0, subFrom), nth(1, subFrom), nth(2, subFrom))
@@ -2693,8 +2693,8 @@ func xaoVerifyRootStepKCtx(_ subFrom: Any?, _ subTo: Any?, _ ruleName: Any?, _ d
         return nil
     } else {
         let law = lawMap[ruleName]
-        if (xaoPatUsesShadowP(xaoLawLhs(law), shadow) != nil ||
-            xaoPatUsesShadowP(xaoLawRhs(law), shadow) != nil) {
+        if ((xaoPatUsesShadowP(xaoLawLhs(law), shadow)) != nil ||
+            (xaoPatUsesShadowP(xaoLawRhs(law), shadow)) != nil) {
             return nil
         } else if dir == "fwd" {
             let m = xaoMatchSexp(xaoLawLhs(law), subFrom, [:])
@@ -2702,8 +2702,8 @@ func xaoVerifyRootStepKCtx(_ subFrom: Any?, _ subTo: Any?, _ ruleName: Any?, _ d
                 return nil
             } else {
                 let env = m.1
-                if !(xaoCheckEnvPureCtx(xaoLawFwdPure(law), env, impureFns, shadow, tctx) != nil &&
-                    xaoCheckEnvReqsCtx(xaoLawFwdReqs(law), env, shadow, intVars, tctx) != nil &&
+                if !((xaoCheckEnvPureCtx(xaoLawFwdPure(law), env, impureFns, shadow, tctx)) != nil &&
+                    (xaoCheckEnvReqsCtx(xaoLawFwdReqs(law), env, shadow, intVars, tctx)) != nil &&
                     xaoLawTypeOkKCtxP(ruleName, env, subTo, shadow, intVars, k, tctx)) {
                     return nil
                 } else {
@@ -2717,8 +2717,8 @@ func xaoVerifyRootStepKCtx(_ subFrom: Any?, _ subTo: Any?, _ ruleName: Any?, _ d
                 return nil
             } else {
                 let env = m.1
-                if !(xaoCheckEnvPureCtx(xaoLawBwdPure(law), env, impureFns, shadow, tctx) != nil &&
-                    xaoCheckEnvReqsCtx(xaoLawBwdReqs(law), env, shadow, intVars, tctx) != nil &&
+                if !((xaoCheckEnvPureCtx(xaoLawBwdPure(law), env, impureFns, shadow, tctx)) != nil &&
+                    (xaoCheckEnvReqsCtx(xaoLawBwdReqs(law), env, shadow, intVars, tctx)) != nil &&
                     xaoLawTypeOkKCtxP(ruleName, env, subTo, shadow, intVars, k, tctx)) {
                     return nil
                 } else {
@@ -2772,8 +2772,8 @@ func xaoFindSingleBindDiff(_ b1: Any?, _ b2: Any?, _ found: Any?) -> Any? {
         let p2 = b2.0
         if !(pairp(p1) &&
             pairp(p2) &&
-            xaoListLenEq(p1, 2) != nil &&
-            xaoListLenEq(p2, 2) != nil &&
+            (xaoListLenEq(p1, 2)) != nil &&
+            (xaoListLenEq(p2, 2)) != nil &&
             p1.0 == p2.0) {
             return nil
         } else if cadr(p1) == cadr(p2) {
@@ -2794,7 +2794,7 @@ func xaoBindUpdateIntvarsIntoCtx(_ b: Any?, _ shadow: Any?, _ evalIv: Any?, _ ta
     if vs == nil {
         return targetIv
     } else {
-        let hasRhs = (pairp(b) && xaoListLenEq(b, 2) != nil)
+        let hasRhs = (pairp(b) && (xaoListLenEq(b, 2)) != nil)
         let bt = xaoBindVarType(b)
         let al = xaoTctxCallerAliases(tctx)
         let dk = xaoDeclaredTypeKindAl(bt, al)
@@ -2802,24 +2802,24 @@ func xaoBindUpdateIntvarsIntoCtx(_ b: Any?, _ shadow: Any?, _ evalIv: Any?, _ ta
         if dk != nil {
             return targetIv.merging([vs: dk]) { _, new in new }
         } else if xaoNonIntTypeP(bt) != nil {
-            if (hasRhs != nil && xaoListTypeP(bt) != nil && xaoListResultP(cadr(b), shadow, evalIv) != nil) {
+            if (hasRhs != nil && xaoListTypeP(bt) != nil && (xaoListResultP(cadr(b), shadow, evalIv)) != nil) {
                 return targetIv.merging([vs: xaoMkListIv(bt, al)]) { _, new in new }
             } else {
                 return targetIv.merging([vs: xaoMkNonIntIv(bt, al)]) { _, new in new }
             }
         } else if tk != nil {
             return targetIv.merging([vs: tk]) { _, new in new }
-        } else if (hasRhs != nil && xaoFixResultP(cadr(b), shadow, evalIv) != nil) {
+        } else if (hasRhs != nil && (xaoFixResultP(cadr(b), shadow, evalIv)) != nil) {
             return targetIv.merging([vs: "fix"]) { _, new in new }
-        } else if (hasRhs != nil && xaoIntResultP(cadr(b), shadow, evalIv) != nil) {
+        } else if (hasRhs != nil && (xaoIntResultP(cadr(b), shadow, evalIv)) != nil) {
             return targetIv.merging([vs: "int"]) { _, new in new }
-        } else if (hasRhs != nil && xaoListResultP(cadr(b), shadow, evalIv) != nil) {
-            if (symbolp(cadr(b)) && xaoIvkListP(evalIv[cadr(b), default: nil]) != nil) {
+        } else if (hasRhs != nil && (xaoListResultP(cadr(b), shadow, evalIv)) != nil) {
+            if (symbolp(cadr(b)) && (xaoIvkListP(evalIv[cadr(b), default: nil])) != nil) {
                 return targetIv.merging([vs: evalIv[cadr(b)]]) { _, new in new }
             } else {
                 return targetIv.merging([vs: "list"]) { _, new in new }
             }
-        } else if (hasRhs != nil && symbolp(cadr(b)) && xaoIvkNonIntP(evalIv[cadr(b), default: nil]) != nil) {
+        } else if (hasRhs != nil && symbolp(cadr(b)) && (xaoIvkNonIntP(evalIv[cadr(b), default: nil])) != nil) {
             return targetIv.merging([vs: evalIv[cadr(b)]]) { _, new in new }
         } else if (hasRhs != nil && xaoExprMayBeNonIntCtxP(cadr(b), shadow, evalIv, tctx)) {
             return targetIv.merging([vs: "non-int"]) { _, new in new }
@@ -2923,8 +2923,8 @@ func xaoFindSingleBindDiffIv(_ b1: Any?, _ b2: Any?, _ iv: Any?, _ found: Any?) 
         let p2 = b2.0
         if !(pairp(p1) &&
             pairp(p2) &&
-            xaoListLenEq(p1, 2) != nil &&
-            xaoListLenEq(p2, 2) != nil &&
+            (xaoListLenEq(p1, 2)) != nil &&
+            (xaoListLenEq(p2, 2)) != nil &&
             p1.0 == p2.0) {
             return nil
         } else if cadr(p1) == cadr(p2) {
@@ -2953,8 +2953,8 @@ func xaoFindLetstarBindDiffCtx(_ b1: Any?, _ b2: Any?, _ shadow: Any?, _ iv: Any
         let p2 = b2.0
         if !(pairp(p1) &&
             pairp(p2) &&
-            xaoListLenEq(p1, 2) != nil &&
-            xaoListLenEq(p2, 2) != nil &&
+            (xaoListLenEq(p1, 2)) != nil &&
+            (xaoListLenEq(p2, 2)) != nil &&
             p1.0 == p2.0) {
             return nil
         } else if cadr(p1) == cadr(p2) {
@@ -3018,7 +3018,7 @@ func xaoVstepLet(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ la
     let body1 = cddr(from)
     let body2 = cddr(to_2)
     if b1 == b2 {
-        if !(xaoProperListP(b1) != nil && xaoValidLetBindsWithP(b1, nil, tctx) != nil) {
+        if !(xaoProperListP(b1) != nil && (xaoValidLetBindsWithP(b1, nil, tctx)) != nil) {
             return nil
         } else {
             let muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
@@ -3033,7 +3033,7 @@ func xaoVstepLet(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ la
                 }()) != nil)
         }
     } else if body1 == body2 {
-        if !(xaoProperListP(b1) != nil && xaoValidLetBindsWithP(b1, nil, tctx) != nil) {
+        if !(xaoProperListP(b1) != nil && (xaoValidLetBindsWithP(b1, nil, tctx)) != nil) {
             return nil
         } else {
             let muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
@@ -3058,7 +3058,7 @@ func xaoVstepLetstar(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, 
     let body1 = cddr(from)
     let body2 = cddr(to_2)
     if b1 == b2 {
-        if !(xaoProperListP(b1) != nil && xaoValidLetBindsWithP(b1, nil, tctx) != nil) {
+        if !(xaoProperListP(b1) != nil && (xaoValidLetBindsWithP(b1, nil, tctx)) != nil) {
             return nil
         } else {
             let muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
@@ -3072,7 +3072,7 @@ func xaoVstepLetstar(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, 
                 }()) != nil)
         }
     } else if body1 == body2 {
-        if !(xaoProperListP(b1) != nil && xaoValidLetBindsWithP(b1, nil, tctx) != nil) {
+        if !(xaoProperListP(b1) != nil && (xaoValidLetBindsWithP(b1, nil, tctx)) != nil) {
             return nil
         } else {
             let muts = xaoCollectSetqVarsList(body1, xaoBindsRhsSetqSyms(b1, nil))
@@ -3092,7 +3092,7 @@ func xaoVstepLetstar(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, 
 /// Congruence step under lambda: params and return prefix must match, and one body form differs under the
 /// param-shadowed envs.
 func xaoVstepLambda(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ lawMap: Any?, _ impureFns: Any?, _ shadow: Any?, _ intVars: Any?, _ tctx: Any?) -> Any? {
-    if !(xaoProperListLen(from) >= 3 && xaoListLenEq(from, xaoProperListLen(to_2)) != nil) {
+    if !(xaoProperListLen(from) >= 3 && (xaoListLenEq(from, xaoProperListLen(to_2))) != nil) {
         return nil
     } else {
         let (ok1, ps1, rpre1, body1) = xaoSplitLambdaPartsWith(from, tctx)
@@ -3120,10 +3120,10 @@ func xaoVstepLambda(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _
 /// differs under the binder-shadowed envs.
 func xaoVstepMvBind(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ lawMap: Any?, _ impureFns: Any?, _ shadow: Any?, _ intVars: Any?, _ tctx: Any?) -> Any? {
     if !(xaoProperListLen(from) >= 4 &&
-        xaoListLenEq(from, xaoProperListLen(to_2)) != nil &&
+        (xaoListLenEq(from, xaoProperListLen(to_2))) != nil &&
         cadr(from) == cadr(to_2) &&
         xaoProperListP(cadr(from)) != nil &&
-        xaoValidTypedBindersWithP(cadr(from), tctx) != nil) {
+        (xaoValidTypedBindersWithP(cadr(from), tctx)) != nil) {
         return nil
     } else {
         let rhs1 = nth(2, from)
@@ -3284,7 +3284,7 @@ func xaoVstepCond(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ l
             pairp(c2) &&
             xaoProperListP(c1) != nil &&
             xaoProperListP(c2) != nil &&
-            xaoListLenEq(c1, xaoProperListLen(c2)) != nil) {
+            (xaoListLenEq(c1, xaoProperListLen(c2))) != nil) {
             return nil
         } else {
             let dc = xaoFindSingleDiffPrefix(c1, c2, iv0, nil)
@@ -3316,7 +3316,7 @@ func xaoVstepCond(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ l
 func xaoVerifyOneStepCtxEff(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir: Any?, _ lawMap: Any?, _ impureFns: Any?, _ shadow: Any?, _ intVars: Any?, _ tctx: Any?) -> Any? {
     if from == to_2 {
         return nil
-    } else if xaoVerifyRootStepKCtx(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, nil, tctx) != nil {
+    } else if (xaoVerifyRootStepKCtx(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, nil, tctx)) != nil {
         return true
     } else if !(pairp(from) &&
         pairp(to_2) &&
@@ -3333,7 +3333,7 @@ func xaoVerifyOneStepCtxEff(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir:
             return nil
         } else if hd == "->>" {
             return nil
-        } else if (hd == "future" && xaoListLenEq(from, 2) != nil && xaoListLenEq(to_2, 2) != nil) {
+        } else if (hd == "future" && (xaoListLenEq(from, 2)) != nil && (xaoListLenEq(to_2, 2)) != nil) {
             return xaoVerifyOneStepCtxEff(
                 cadr(from),
                 cadr(to_2),
@@ -3347,11 +3347,11 @@ func xaoVerifyOneStepCtxEff(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir:
             )
         } else if ((hd == "let" || hd == "par-let") &&
             xaoProperListLen(from) >= 3 &&
-            xaoListLenEq(from, xaoProperListLen(to_2)) != nil) {
+            (xaoListLenEq(from, xaoProperListLen(to_2))) != nil) {
             return xaoVstepLet(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if (hd == "let*" &&
             xaoProperListLen(from) >= 3 &&
-            xaoListLenEq(from, xaoProperListLen(to_2)) != nil) {
+            (xaoListLenEq(from, xaoProperListLen(to_2))) != nil) {
             return xaoVstepLetstar(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if hd == "lambda" {
             return xaoVstepLambda(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
@@ -3359,26 +3359,26 @@ func xaoVerifyOneStepCtxEff(_ from: Any?, _ to_2: Any?, _ ruleName: Any?, _ dir:
             return xaoVstepMvBind(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if (hd == "case" &&
             xaoProperListLen(from) >= 2 &&
-            xaoListLenEq(from, xaoProperListLen(to_2)) != nil) {
+            (xaoListLenEq(from, xaoProperListLen(to_2))) != nil) {
             return xaoVstepCase(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if ((hd == "match" || hd == "recv-match") &&
             xaoProperListLen(from) >= ((hd == "match" ? 2 : 1)) &&
-            xaoListLenEq(from, xaoProperListLen(to_2)) != nil) {
+            (xaoListLenEq(from, xaoProperListLen(to_2))) != nil) {
             return xaoVstepMatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if (hd == "if-some" || hd == "when-some") {
             return xaoT18VstepSome(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if (hd == "if-match" || hd == "when-match") {
             return xaoT18VstepIfmatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
-        } else if (hd == "cond" && xaoListLenEq(from, xaoProperListLen(to_2)) != nil) {
+        } else if (hd == "cond" && (xaoListLenEq(from, xaoProperListLen(to_2))) != nil) {
             return xaoVstepCond(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
         } else if hd == "while" {
             let ivW = xaoIntvarsDelMutSyms(xaoCollectSetqVarsList(from.1, nil), intVars)
             let d = xaoFindSingleDiffLoop(from.1, to_2.1, nil)
             return (d != nil &&
-                xaoVerifyOneStepCtxEff(cadr(d), cddr(d), ruleName, dir, lawMap, impureFns, shadow, ivW, tctx) != nil)
+                (xaoVerifyOneStepCtxEff(cadr(d), cddr(d), ruleName, dir, lawMap, impureFns, shadow, ivW, tctx)) != nil)
         } else if (hd == "setq" &&
-            xaoListLenEq(from, 3) != nil &&
-            xaoListLenEq(to_2, 3) != nil &&
+            (xaoListLenEq(from, 3)) != nil &&
+            (xaoListLenEq(to_2, 3)) != nil &&
             cadr(from) == cadr(to_2)) {
             return xaoVerifyOneStepCtxEff(
                 nth(2, from),
@@ -3429,9 +3429,9 @@ func xaoVerifyChainLoopKCtx(_ cur: Any?, _ target: Any?, _ steps: Any?, _ lawMap
         let sdir = nth(3, st)
         if !(cur == sfrom) {
             return nil
-        } else if !(xaoVerifyOneStepCtxEff(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, tctx) != nil ||
+        } else if !((xaoVerifyOneStepCtxEff(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, tctx)) != nil ||
             (k != nil &&
-                xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, k, tctx) != nil)) {
+                (xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, impureFns, shadow, intVars, k, tctx)) != nil)) {
             return nil
         } else {
             return xaoVerifyChainLoopKCtx(sto, target, steps.1, lawMap, impureFns, shadow, intVars, k, tctx)

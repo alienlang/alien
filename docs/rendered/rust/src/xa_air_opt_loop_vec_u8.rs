@@ -2238,7 +2238,7 @@ fn xa_air_opt_l_ubnd_match_b2(blk: Val) -> Val {
 fn xa_air_opt_l_ubnd_has_cand_p(blocks: Vec<Val>, b: i64, nb: i64) -> Val {
     if (b >= nb) {
         None
-    } else if (!(xa_air_opt_l_ubnd_match_b2(al_vec_ref(blocks, b))).is_none()) {
+    } else if (!((xa_air_opt_l_ubnd_match_b2(al_vec_ref(blocks, b))).is_none())) {
         true
     } else {
         xa_air_opt_l_ubnd_has_cand_p(blocks, al_wrap((b + 1)), nb)
@@ -2341,7 +2341,7 @@ fn xa_air_opt_l_ubnd_scan(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, valtbl
                             (
                                 (nth(6, m2) == nth(2, ta)) &&
                                 (
-                                    (!(xa_air_opt_l_kb_nonneg_hi(av_m.get(nth(0, m2)), 4611686018427387903)).is_none()) &&
+                                    (!((xa_air_opt_l_kb_nonneg_hi(av_m.get(nth(0, m2)), 4611686018427387903)).is_none())) &&
                                     (!(al_truthy(&(xa_air_opt_l_ubnd_used_outside_p(blocks, 0, nb, b2id, nth(3, m2), nth(4, m2))))))
                                 )
                             )
@@ -3340,7 +3340,7 @@ fn xa_word_l_unroll_guard_reaches_p(cur: Val, tgt: Val, tbid: Val, blocks: Val, 
                     numberp(tbid) &&
                     (
                         (!(tbid == tgt)) &&
-                        (!(xa_word_loop_pair_chain(tbid, blocks, blkidx, in_cnt, xa_air_blk_name(al_vec_ref(blocks, tgt)), None, HashMap::new(), 8)).is_none())
+                        (!((xa_word_loop_pair_chain(tbid, blocks, blkidx, in_cnt, xa_air_blk_name(al_vec_ref(blocks, tgt)), None, HashMap::new(), 8)).is_none()))
                     )
                 )
             )

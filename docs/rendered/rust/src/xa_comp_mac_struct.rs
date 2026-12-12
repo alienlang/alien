@@ -571,7 +571,7 @@ pub fn xa_split_ret_refinement_tp(rawret: Val, stbl: Val, isstypes: Val, tpset: 
         tail(tail(rawret)).is_none()) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
-        let res_is_tp = ((!tpset.is_none()) && (!(xa_sb_has_p("result", tpset)).is_none()));
+        let res_is_tp = ((!tpset.is_none()) && (!((xa_sb_has_p("result", tpset)).is_none())));
         let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
         if (pairp(p0).is_none() || al_truthy(&(xa_sym_type_quote_p(p0)))) {
             cons(rawret, None)
@@ -1029,7 +1029,7 @@ pub fn xa_cc_mut_finish_call(hn: Val, pvals: Val, env: Val, mut_: Val, kstk: Val
     let is_bi = xa_bi_alias_p(hn);
     let bhn = (if al_truthy(&(is_bi)) { xa_bi_name(hn) } else { hn });
     let funs = nth(0, state);
-    if (is_bi.is_none() && (!(xa_sb_has_p(hn, env)).is_none())) {
+    if (is_bi.is_none() && (!((xa_sb_has_p(hn, env)).is_none()))) {
         xa_cc_mut_cont(None, mut_, kstk, state)
     } else {
         let frec = if al_truthy(&(is_bi)) {
@@ -1273,7 +1273,7 @@ pub fn xa_cc_copy_binds_loop(params: Val, pu: Val, dead: Val, val: Val, free: Va
         let ps = p.to_string();
         let consumed = xa_uq_dead_has_p(uid, dead);
         let returned = (pairp(val) && (al_eq(head(val), sym("uvar")) && (uid == nth(2, val))));
-        let copy_p = (!(xa_sb_has_p(ps, mut_)).is_none());
+        let copy_p = (!((xa_sb_has_p(ps, mut_)).is_none()));
         let next = if (al_truthy(&(base)) &&
                 (al_truthy(&(consumed)) || al_truthy(&(returned))) &&
                 al_truthy(&(xa_sb_has_p(ps, free)))) {
@@ -1503,10 +1503,10 @@ pub fn xa_mac_field_texpr_p_in(texpr: Val, stbl: Val, tpset: Val) -> Val {
             true
         } else if (!stbl.is_none()) {
             (
-                (!(xa_sb_has_p(nm, stbl)).is_none()) ||
+                (!((xa_sb_has_p(nm, stbl)).is_none())) ||
                 (
-                    (!(xa_sb_has_p(concat("__data_type:", nm), stbl)).is_none()) ||
-                    (!(xa_sb_has_p(concat("__typ_decl:", nm), stbl)).is_none())
+                    (!((xa_sb_has_p(concat("__data_type:", nm), stbl)).is_none())) ||
+                    (!((xa_sb_has_p(concat("__typ_decl:", nm), stbl)).is_none()))
                 )
             )
         } else {
@@ -1624,7 +1624,7 @@ pub fn xa_mac_validate_fields(fields: Val, pfx: Val, ctx: Val, seen: Val) -> Val
         } else {
             let fnm = string_downcase((if pairp(sp) { head(sp) } else { sp }).to_string());
             let _b = (if pairp(sp) { xa_bor_chk_not_here(nth(1, sp)) } else { true });
-            if (!(xa_sb_has_p(fnm, seen)).is_none()) {
+            if (!((xa_sb_has_p(fnm, seen)).is_none())) {
                 panic!("{}", concat(pfx, concat(": duplicate field name ", concat(fnm, concat(" in ", ctx)))));
             } else {
                 xa_mac_validate_fields(tail(fields), pfx, ctx, xa_sb_put(fnm, true, seen))
@@ -1682,7 +1682,7 @@ pub fn xa_mac_rewrite_fields_type_promote(fields: Val, stbl: Val, tpset: Val, ac
             let fnm = string_downcase(sp.to_string());
             let td = xa_avl_get(concat("__typ_decl:", fnm), stbl);
             let nt = (if td.is_none() { xa_avl_get(concat(" ?ntmeta:", fnm), stbl) } else { None });
-            let prom = (if (!td.is_none()) { (nth(1, tail(td)) == 0) } else { (if (!nt.is_none()) { (nth(1, tail(nt)) == 0) } else { (if ((!(xa_sb_has_p(fnm, tpset)).is_none()) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xa_mac_promotable_builtin_p(fnm) }) }) });
+            let prom = (if (!td.is_none()) { (nth(1, tail(td)) == 0) } else { (if (!nt.is_none()) { (nth(1, tail(nt)) == 0) } else { (if ((!((xa_sb_has_p(fnm, tpset)).is_none())) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xa_mac_promotable_builtin_p(fnm) }) }) });
             xa_mac_rewrite_fields_type_promote(tail(fields), stbl, tpset, cons((if al_truthy(&(prom)) { vec![string_to_symbol(fnm), sp] } else { sp }), acc))
         }
     }
@@ -1726,7 +1726,7 @@ pub fn xa_mac_data_put_vars(vmeta: Val, tname: Val, base: Val, allv: Val, stbl: 
         let ent = head(vmeta);
         let vname = head(ent);
         let vkey = concat("__data_var:", vname);
-        if (!(xa_sb_has_p(vkey, stbl)).is_none()) {
+        if (!((xa_sb_has_p(vkey, stbl)).is_none())) {
             panic!("{}", concat("Data error: duplicate variant name ", vname));
         } else {
             let tagk = nth(1, ent);
@@ -1817,7 +1817,7 @@ pub fn xa_mac_mark_data_shad(vars: Val, stbl: Val) -> Val {
 
 /// Returns the builtin symbol `nm`, or its unshadowable `__xa_b_<nm>` alias whenever user code shadows `nm`.
 pub fn xa_mac_bi_sym(nm: Val, stbl: Val) -> Val {
-    if (!(xa_sb_has_p(concat("__shad_bi:", nm), stbl)).is_none()) {
+    if (!((xa_sb_has_p(concat("__shad_bi:", nm), stbl)).is_none())) {
         string_to_symbol(concat("__xa_b_", nm))
     } else {
         string_to_symbol(nm)
@@ -1840,7 +1840,7 @@ pub fn xa_mac_collect_hdrs(forms: Val, stbl: Val, alltp: Val) -> Val {
                     let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                     let nstr = nth(0, hinfo);
                     let _bchk = xa_chk_user_type_name(nstr, "Struct error");
-                    let _dupchk = (if (!(xa_sb_has_p(concat("__data_type:", nstr), stbl)).is_none()) { panic!("{}", concat("Struct error: type ", concat(nstr, " conflicts with existing data type"))) } else { (if (!(xa_sb_has_p(concat("__typ_decl:", nstr), stbl)).is_none()) { panic!("{}", concat("Struct error: duplicate struct type ", nstr)) } else { true }) });
+                    let _dupchk = (if (!((xa_sb_has_p(concat("__data_type:", nstr), stbl)).is_none())) { panic!("{}", concat("Struct error: type ", concat(nstr, " conflicts with existing data type"))) } else { (if (!((xa_sb_has_p(concat("__typ_decl:", nstr), stbl)).is_none())) { panic!("{}", concat("Struct error: duplicate struct type ", nstr)) } else { true }) });
                     let ntparams = nth(1, hinfo);
                     let tparams = nth(2, hinfo);
                     let st1 = xa_avl_put(concat("__typ_decl:", nstr), vec![None, ntparams, tparams], stbl);
@@ -1855,9 +1855,9 @@ pub fn xa_mac_collect_hdrs(forms: Val, stbl: Val, alltp: Val) -> Val {
                     let _bchk = xa_chk_user_type_name(tname, "Data error");
                     let ntparams = nth(1, hinfo);
                     let tparams = nth(2, hinfo);
-                    if (!(xa_sb_has_p(concat("__data_type:", tname), stbl)).is_none()) {
+                    if (!((xa_sb_has_p(concat("__data_type:", tname), stbl)).is_none())) {
                         panic!("{}", concat("Data error: duplicate data type ", tname));
-                    } else if (!(xa_sb_has_p(concat("__typ_decl:", tname), stbl)).is_none()) {
+                    } else if (!((xa_sb_has_p(concat("__typ_decl:", tname), stbl)).is_none())) {
                         panic!("{}", concat("Data error: type ", concat(tname, " conflicts with existing struct type")));
                     } else {
                         let base = xa_data_alloc_base_tag(tname, stbl);
@@ -2156,7 +2156,7 @@ pub fn xa_mac_data_field_fns(vname: Val, tsym: Val, tpsyms: Val, tagk: Val, nf: 
         let rawt = (if (pairp(sp) && pairp(tail(sp))) { nth(1, sp) } else { None });
         let istv = (
             (!tpset.is_none()) &&
-            (symbolp(rawt) && (!(xa_sb_has_p(string_downcase(rawt.to_string()), tpset)).is_none()))
+            (symbolp(rawt) && (!((xa_sb_has_p(string_downcase(rawt.to_string()), tpset)).is_none())))
         );
         let hastyp = if pairp(sp) {
             if pairp(tail(sp)) {

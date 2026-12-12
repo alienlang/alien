@@ -2073,7 +2073,7 @@ pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe
             let off = head(tail(ins));
             let imm = nth(2, ins);
             if ((off == 224) && (imm == 0)) {
-                if (!(xa_be_x64_peep_al_get(-1, const_m)).is_none()) {
+                if (!((xa_be_x64_peep_al_get(-1, const_m)).is_none())) {
                     xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
                 } else {
                     xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, cons(cons(-1, true), const_m), last_flags, back_m, edge_cm, cons(ins, acc))
@@ -2089,7 +2089,7 @@ pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe
             let off = head(tail(ins));
             let r = nth(2, ins);
             if ((off == 224) && (!const_m.is_none()) && (xa_be_x64_peep_al_get(r, const_m) == 0)) {
-                let km1 = if (!(xa_be_x64_peep_al_get(-1, const_m)).is_none()) {
+                let km1 = if (!((xa_be_x64_peep_al_get(-1, const_m)).is_none())) {
                     const_m
                 } else {
                     cons(cons(-1, true), const_m)

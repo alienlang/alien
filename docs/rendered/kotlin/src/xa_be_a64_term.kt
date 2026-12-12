@@ -844,7 +844,7 @@ fun xaBeA64EmitSwitchJtbl(srcBid: Any?, info: Any?, nextBid: Any?, airFn: Any?, 
     val st4 = run {
         if (mn == 0L && !(scrutValP != null) && sg >= 0L && sg < 31L && !(sg == 16L) && !(sg == 17L)) {
             val sChk = run {
-                if (xaBeA64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span) != null) {
+                if ((xaBeA64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span)) != null) {
                     st3
                 } else {
                     val __th_1 = st3
@@ -1193,7 +1193,7 @@ fun xaBeA64BrefSubstSafeLoop(cname: Any?, bparams: Any?, ops: Any?): Any? {
         }
         (xaAirVOpTag(ops.first) == "var" &&
             xaAirVOpArg1(ops.first) == cname &&
-            xaAirVTypeIsP(xaAirVParamType(bparams.first), "val") != null) -> {
+            (xaAirVTypeIsP(xaAirVParamType(bparams.first), "val")) != null) -> {
             return null
         }
         else -> {
@@ -1248,7 +1248,7 @@ private fun xaBeA64BrefHasVarP(cname: Any?, ops: Any?): Any? {
 // Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 fun xaBeA64BrefSubst(cname: Any?, immVal: Any?, bref: Any?): Any? {
     val bargs = xaAirVOpArg2(bref)
-    if (bargs == null || !(xaBeA64BrefHasVarP(cname, bargs) != null)) {
+    if (bargs == null || !((xaBeA64BrefHasVarP(cname, bargs)) != null)) {
         return bref
     } else {
         return listOf("blk-ref", xaAirVOpArg1(bref), xaBeA64BrefSubstArgs(cname, immVal, bargs, null))
@@ -1267,8 +1267,8 @@ fun xaBeA64BrCondOnlyInTermP(cname: Any?, targs: Any?, useCntM: Any?, airFn: Any
         uc == (1L + ne) &&
         (ne == 0L ||
             (airFn != null &&
-                xaBeA64BrefSubstSafeP(cname, tbref, airFn, bmap) != null &&
-                xaBeA64BrefSubstSafeP(cname, fbref, airFn, bmap) != null)))
+                (xaBeA64BrefSubstSafeP(cname, tbref, airFn, bmap)) != null &&
+                (xaBeA64BrefSubstSafeP(cname, fbref, airFn, bmap)) != null)))
 }
 
 // Pattern-match `l.and x, (1 << bit)` + `l.eq`/`l.ne 0|mask` + `br` for fusion into AArch64 `tbz`/`tbnz`, or nil.
@@ -1288,7 +1288,7 @@ fun xaBeA64MatchTbzBrEx(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, airFn:
                 !pairp(ldsts) ||
                 ldsts.second != null ||
                 !(xaAirVDstName(ldsts.first) == cname) ||
-                !(xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) != null)) {
+                !((xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP)) != null)) {
                 return null
             } else {
                 val prevIns = xaAirVInstAt(insts, ni - 2L)
@@ -1417,7 +1417,7 @@ fun xaBeA64MatchTstBrEx(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, ctx: A
                 !pairp(ldsts) ||
                 ldsts.second != null ||
                 !(xaAirVDstName(ldsts.first) == cname) ||
-                !(xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != null)) {
+                !((xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != null)) {
                 return null
             } else {
                 val prevIns = xaAirVInstAt(insts, ni - 2L)
@@ -1603,7 +1603,7 @@ fun xaBeA64FusibleBrPEx(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, airFn:
                     return (pairp(ldsts) &&
                         ldsts.second == null &&
                         xaAirVDstName(ldsts.first) == cname &&
-                        xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) != null)
+                        (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP)) != null)
                 }
                 (lop == "l.add.ovf" ||
                     lop == "l.sub.ovf" ||
@@ -1613,7 +1613,7 @@ fun xaBeA64FusibleBrPEx(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, airFn:
                     return (pairp(ldsts) &&
                         pairp(ldsts.second) &&
                         xaAirVDstName(nth(1L, ldsts)) == cname &&
-                        xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) != null)
+                        (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP)) != null)
                 }
                 else -> {
                     return null
@@ -1660,7 +1660,7 @@ fun xaBeA64MatchShiftCmpBrEx(insts: Any?, ni: Any?, term: Any?, useCntM: Any?, c
                 !pairp(ldsts) ||
                 ldsts.second != null ||
                 !(xaAirVDstName(ldsts.first) == cname) ||
-                !(xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != null)) {
+                !((xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != null)) {
                 return null
             } else {
                 val prevIns = xaAirVInstAt(insts, ni - 2L)
@@ -2313,7 +2313,7 @@ fun xaBeA64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
     } else {
         val battrs = xaAirBlkAttrs(blk)
         if (pairp(battrs) &&
-            (xaAirVHasAttrP(battrs, "handler") != null || xaAirVHasAttrP(battrs, "loop-header") != null)) {
+            ((xaAirVHasAttrP(battrs, "handler")) != null || (xaAirVHasAttrP(battrs, "loop-header")) != null)) {
             return null
         } else {
             val params = xaAirBlkParams(blk)
@@ -2334,7 +2334,7 @@ fun xaBeA64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
                 val fbref = nth(2L, targs)
                 val insts = xaAirBlkInsts(blk)
                 val ni = xaAirVNinsts(insts)
-                if (xaAirVTypeIsP(pty, "val") != null ||
+                if ((xaAirVTypeIsP(pty, "val")) != null ||
                     !(xaAirVOpTag(tc) == "var") ||
                     !(xaBeA64UseCntGet(useCntM, pname) == 1L) ||
                     xaAirVOpArg1(tbref) == bname ||
@@ -2377,7 +2377,7 @@ fun xaBeA64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
                                         return listOf(tbref, fbref)
                                     }
                                 }
-                                (xaAirVTypeIsP(pty, "b1") != null &&
+                                ((xaAirVTypeIsP(pty, "b1")) != null &&
                                     op0 == "l.and" &&
                                     run {
                                         val x0 = nth(0L, a0s)
@@ -2393,7 +2393,7 @@ fun xaBeA64BoolJoinInfo(blk: Any?, bid: Any?, useCntM: Any?): Any? {
                                     }) -> {
                                     return listOf(tbref, fbref)
                                 }
-                                (xaAirVTypeIsP(pty, "b1") != null && op0 == "l.zext") -> {
+                                ((xaAirVTypeIsP(pty, "b1")) != null && op0 == "l.zext") -> {
                                     val hasTy = (pairp(a0s) && xaAirVOpTag(a0s.first) == "imm-type")
                                     val s0 = if (hasTy != null) nth(1L, a0s) else a0s.first
                                     if (xaAirVOpTag(s0) == "var" && xaAirVOpArg1(s0) == pname) {
@@ -3026,7 +3026,7 @@ fun xaBeA64MatchShiftAlu(ins0: Any?, ins1: Any?, useCntM: Any?, locMap: Any?, vm
                     val srcOp = nth(0L, a0s)
                     val og = xaBeA64OpGprReg(otherOp, locMap, vmap, fr)
                     val sg = xaBeA64OpGprReg(srcOp, locMap, vmap, fr)
-                    if ((og < 0L && sg < 0L) || xaBeA64AluImm1insnP(op1, otherOp) != null) {
+                    if ((og < 0L && sg < 0L) || (xaBeA64AluImm1insnP(op1, otherOp)) != null) {
                         return null
                     } else {
                         return listOf(
@@ -3437,7 +3437,7 @@ private fun xaBeA64MatchBrFusion(insts: Any?, ni: Any?, term: Any?, useCntM: Any
                     !(pairp(ldsts) &&
                         ldsts.second == null &&
                         xaAirVDstName(ldsts.first) == cname &&
-                        xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != null) -> {
+                        (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != null) -> {
                         return null
                     }
                     (ni < 2L || lop == "l.fcmp") -> {
@@ -3483,7 +3483,7 @@ private fun xaBeA64MatchBrFusion(insts: Any?, ni: Any?, term: Any?, useCntM: Any
                 if (pairp(ldsts) &&
                     pairp(ldsts.second) &&
                     xaAirVDstName(nth(1L, ldsts)) == cname &&
-                    xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP) != null) {
+                    (xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, ctx[7], fromBjoinP)) != null) {
                     return "fuse"
                 } else {
                     return null
@@ -3513,12 +3513,12 @@ fun xaBeA64LowerBlksLoop(ord: Any?, airFn: Any?, ctx: Any?, st: Any?): Any? {
         val jlbl = if (jmap == null) null else jmap[bid]
         val st0a = if (jlbl == null) st0 else xaBeA64Emit(listOf("lbl", jlbl), st0)
         val battrs = xaAirBlkAttrs(blk)
-        val lhTickP = (xaCmodSandboxP(nth(2L, st0a)) != null &&
+        val lhTickP = ((xaCmodSandboxP(nth(2L, st0a))) != null &&
             pairp(battrs) &&
-            xaAirVHasAttrP(battrs, "loop-header") != null &&
-            !(xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard") != null))
+            (xaAirVHasAttrP(battrs, "loop-header")) != null &&
+            !((xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard")) != null))
         val st0b = if (lhTickP != null) xaBeA64EmitSbFuel(st0a) else st0a
-        val handlerP = (pairp(battrs) && xaAirVHasAttrP(battrs, "handler") != null)
+        val handlerP = (pairp(battrs) && (xaAirVHasAttrP(battrs, "handler")) != null)
         val st1 = if (handlerP != null) xaBeA64EmitHandlerEntry(blk, ctx, st0b) else st0b
         val insts = xaAirBlkInsts(blk)
         val ni = xaAirVNinsts(insts)
@@ -3600,7 +3600,7 @@ fun xaBeA64PartitionColdOrderEx(ord: Any?, blks: Any?, bjoinM: Any?, hotAcc: Any
         val blk = xaAirVBlkAt(blks, bid)
         val top = xaAirInstOp(xaAirBlkTerm(blk))
         val coldP = (!(bid == 0L) &&
-            ((pairp(xaAirBlkAttrs(blk)) && xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != null) ||
+            ((pairp(xaAirBlkAttrs(blk)) && (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != null) ||
                 top == "trap" ||
                 top == "trap" ||
                 top == "unreachable" ||
@@ -3714,11 +3714,11 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "movz", "movk", "movn" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(2L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                     nth(2L, ins) >= 0L &&
                     nth(2L, ins) <= 65535L &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 3L) {
                     return errs
@@ -3727,16 +3727,16 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "fsqrt-d", "fmov-dd", "fmov-dx", "fmov-xd", "scvtf-dx", "fcvtzs-xd", "fsqrt-s", "fmov-ss", "fmov-sx", "fmov-xs", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "cnt-8b", "addv-8b", "ldar-x", "stlr-x", "ldar-w", "stlr-w", "ldar-h", "stlr-h", "ldar-b", "stlr-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "fcmp-d", "fcmp-s", "cmp-r", "cmp-sp", "cmp-r-asr63", "tst-r" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null && xaBeA64ChkReg31P(nth(2L, ins)) != null) {
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null && (xaBeA64ChkReg31P(nth(2L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid 2-reg operand at #" + idx.toString(), errs)
                 }
             }
             "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
                     !(nth(1L, ins) == nth(2L, ins)) &&
                     !(nth(1L, ins) == nth(3L, ins))) {
                     return errs
@@ -3745,19 +3745,19 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha256h", "v-sha256h2", "v-sha256su1", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(3L, ins)) != null) {
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(3L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid 3-reg operand at #" + idx.toString(), errs)
                 }
             }
             "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(4L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                     nth(4L, ins) >= 0L &&
                     nth(4L, ins) <= 63L) {
                     return errs
@@ -3766,9 +3766,9 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 63L) {
                     return errs
@@ -3777,19 +3777,19 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "msub", "madd", "fmadd-d", "fmadd-s", "fmsub-d", "fmsub-s" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(4L, ins)) != null) {
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(4L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid 4-reg operand at #" + idx.toString(), errs)
                 }
             }
             "add-i", "add-i12", "sub-i", "sub-i12", "adds-i", "adds-i12", "subs-i", "subs-i12" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 4095L) {
                     return errs
@@ -3798,8 +3798,8 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "cmp-i", "cmp-i12", "cmn-i", "cmn-i12" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(2L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                     nth(2L, ins) >= 0L &&
                     nth(2L, ins) <= 4095L) {
                     return errs
@@ -3808,23 +3808,23 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "ccmp-i" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(2L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                     nth(2L, ins) >= 0L &&
                     nth(2L, ins) <= 31L &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 15L &&
-                    xaBeA64ChkCcP(nth(4L, ins)) != null) {
+                    (xaBeA64ChkCcP(nth(4L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid ccmp-i operand at #" + idx.toString(), errs)
                 }
             }
             "ror-i32" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 31L) {
                     return errs
@@ -3833,9 +3833,9 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "ror-i64" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 63L) {
                     return errs
@@ -3844,12 +3844,12 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "ubfm", "sbfm" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 63L &&
-                    xaBeA64ChkFxP(nth(4L, ins)) != null &&
+                    (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                     nth(4L, ins) >= 0L &&
                     nth(4L, ins) <= 63L) {
                     return errs
@@ -3858,11 +3858,11 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "tst-bm", "tst-bm0" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(2L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                     nth(2L, ins) >= 0L &&
                     nth(2L, ins) <= 63L &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= 63L) {
                     return errs
@@ -3871,26 +3871,26 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "csel", "csinc", "csinv", "csneg", "fcsel-d" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                    xaBeA64ChkCcP(nth(4L, ins)) != null) {
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                    (xaBeA64ChkCcP(nth(4L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid csel operand at #" + idx.toString(), errs)
                 }
             }
             "cset" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null && xaBeA64ChkCcP(nth(2L, ins)) != null) {
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null && (xaBeA64ChkCcP(nth(2L, ins))) != null) {
                     return errs
                 } else {
                     return Pair("invalid cset operand at #" + idx.toString(), errs)
                 }
             }
             "ldur-x", "stur-x", "ldur-w", "stur-w", "ldursw-x", "ldur-h", "stur-h", "ldursh-x", "ldur-b", "stur-b", "ldursb-x", "ldur-d", "stur-d", "ldur-s", "stur-s", "ldur-q", "stur-q" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= -256L &&
                     nth(3L, ins) <= 255L) {
                     return errs
@@ -3918,9 +3918,9 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                         }
                     }
                 }
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                     nth(3L, ins) >= 0L &&
                     nth(3L, ins) <= (4095L * sc) &&
                     (nth(3L, ins) % sc) == 0L) {
@@ -3930,10 +3930,10 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                 }
             }
             "ldr-rx", "str-rx", "ldr-rw", "str-rw", "ldrsw-rx", "ldr-rh", "str-rh", "ldrsh-rx", "ldr-rb", "str-rb", "ldrsb-rx", "ldr-rd", "str-rd", "ldr-rs", "str-rs", "ldr-rq", "str-rq" -> {
-                if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                    xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                    xaBeA64ChkFxP(nth(4L, ins)) != null &&
+                if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                    (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                    (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                     (nth(4L, ins) == 0L || nth(4L, ins) == 1L)) {
                     return errs
                 } else {
@@ -3952,10 +3952,10 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
 private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any? {
     when (op) {
         "stp-pre", "stp-off", "stp-d-off", "stp-q-off" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                xaBeA64ChkFxP(nth(4L, ins)) != null &&
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                 nth(4L, ins) >= -64L &&
                 nth(4L, ins) <= 63L) {
                 return errs
@@ -3964,11 +3964,11 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             }
         }
         "ldp-post", "ldp-off", "ldp-d-off", "ldp-q-off" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
                 !(nth(1L, ins) == nth(2L, ins)) &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                xaBeA64ChkFxP(nth(4L, ins)) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                 nth(4L, ins) >= -64L &&
                 nth(4L, ins) <= 63L) {
                 return errs
@@ -3984,22 +3984,22 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             }
         }
         "bcond" -> {
-            if (xaBeA64ChkCcP(nth(1L, ins)) != null && (nth(2L, ins)) != null) {
+            if ((xaBeA64ChkCcP(nth(1L, ins))) != null && (nth(2L, ins)) != null) {
                 return errs
             } else {
                 return Pair("invalid bcond operand at #" + idx.toString(), errs)
             }
         }
         "cbz", "cbnz" -> {
-            if (xaBeA64ChkGpr30P(nth(1L, ins)) != null && (nth(2L, ins)) != null) {
+            if ((xaBeA64ChkGpr30P(nth(1L, ins))) != null && (nth(2L, ins)) != null) {
                 return errs
             } else {
                 return Pair("invalid cbz/cbnz operand at #" + idx.toString(), errs)
             }
         }
         "tbz", "tbnz" -> {
-            if (xaBeA64ChkGpr30P(nth(1L, ins)) != null &&
-                xaBeA64ChkFxP(nth(2L, ins)) != null &&
+            if ((xaBeA64ChkGpr30P(nth(1L, ins))) != null &&
+                (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                 nth(2L, ins) >= 0L &&
                 nth(2L, ins) <= 63L &&
                 (nth(3L, ins)) != null) {
@@ -4009,16 +4009,16 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             }
         }
         "adr-lbl" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null && (nth(2L, ins)) != null) {
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null && (nth(2L, ins)) != null) {
                 return errs
             } else {
                 return Pair("invalid adr-lbl operand at #" + idx.toString(), errs)
             }
         }
         "adr-lbl-add" -> {
-            if (xaBeA64ChkGpr30P(nth(1L, ins)) != null &&
+            if ((xaBeA64ChkGpr30P(nth(1L, ins))) != null &&
                 (nth(2L, ins)) != null &&
-                xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                 nth(3L, ins) >= 0L &&
                 nth(3L, ins) <= 7L) {
                 return errs
@@ -4027,15 +4027,15 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             }
         }
         "adr-ldr-x" -> {
-            if (xaBeA64ChkGpr30P(nth(1L, ins)) != null && (nth(2L, ins)) != null) {
+            if ((xaBeA64ChkGpr30P(nth(1L, ins))) != null && (nth(2L, ins)) != null) {
                 return errs
             } else {
                 return Pair("invalid adr-ldr-x operand at #" + idx.toString(), errs)
             }
         }
         "adr-str-x" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkGpr30P(nth(2L, ins)) != null &&
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkGpr30P(nth(2L, ins))) != null &&
                 !(nth(1L, ins) == nth(2L, ins)) &&
                 (nth(3L, ins)) != null) {
                 return errs
@@ -4044,15 +4044,15 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             }
         }
         "br", "blr", "msr-tpidr", "mrs-tpidr", "mrs-cntvct", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "mrs-ctr-el0" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null) {
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid single-reg operand at #" + idx.toString(), errs)
             }
         }
         "mrs-sysreg", "msr-sysreg" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkFxP(nth(2L, ins)) != null &&
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                 nth(2L, ins) >= 0L &&
                 nth(2L, ins) <= 32767L) {
                 return errs
@@ -4064,52 +4064,52 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             return errs
         }
         "svc", "hvc", "smc", "brk" -> {
-            if (xaBeA64ChkFxP(nth(1L, ins)) != null && nth(1L, ins) >= 0L && nth(1L, ins) <= 65535L) {
+            if ((xaBeA64ChkFxP(nth(1L, ins))) != null && nth(1L, ins) >= 0L && nth(1L, ins) <= 65535L) {
                 return errs
             } else {
                 return Pair("invalid svc/brk imm at #" + idx.toString(), errs)
             }
         }
         "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl" -> {
-            if (xaBeA64ChkVArrP(op, nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(4L, ins)) != null) {
+            if ((xaBeA64ChkVArrP(op, nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(4L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid NEON 3-reg operand at #" + idx.toString(), errs)
             }
         }
         "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-sdot-s4" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null) {
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid signed-dot 3-reg operand at #" + idx.toString(), errs)
             }
         }
         "v-mov", "v-fcvtl", "v-fcvtl2", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-sxtl", "v-addp-d", "v-faddp-d", "v-rev32", "v-sha1h", "v-sha1su1", "v-sha256su0", "v-saddlp-s4" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null && xaBeA64ChkReg31P(nth(2L, ins)) != null) {
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null && (xaBeA64ChkReg31P(nth(2L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid NEON 2-reg operand at #" + idx.toString(), errs)
             }
         }
         "v-addv", "v-sminv", "v-smaxv", "v-dup-gpr", "v-fsqrt" -> {
-            if (xaBeA64ChkVArrP(op, nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null) {
+            if ((xaBeA64ChkVArrP(op, nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid NEON arrangement/register operand at #" + idx.toString(), errs)
             }
         }
         "v-ushr", "v-usra" -> {
-            if (xaBeA64ChkVArrP(op, nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                xaBeA64ChkFxP(nth(4L, ins)) != null &&
+            if ((xaBeA64ChkVArrP(op, nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                 nth(4L, ins) >= 1L &&
                 nth(4L, ins) <= xaBeA64VArrEbits(nth(1L, ins))) {
                 return errs
@@ -4118,19 +4118,19 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
             }
         }
         "v-dup-elt" -> {
-            if (xaBeA64ChkVArrP(op, nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(3L, ins)) != null &&
-                xaBeA64ChkVLaneP(xaBeA64VArrEbits(nth(1L, ins)), nth(4L, ins)) != null) {
+            if ((xaBeA64ChkVArrP(op, nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(3L, ins))) != null &&
+                (xaBeA64ChkVLaneP(xaBeA64VArrEbits(nth(1L, ins)), nth(4L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid NEON dup-element operand at #" + idx.toString(), errs)
             }
         }
         "v-dup-s", "v-dup-d", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkReg31P(nth(2L, ins)) != null &&
-                xaBeA64ChkVLaneP(
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkReg31P(nth(2L, ins))) != null &&
+                (xaBeA64ChkVLaneP(
                     run {
                         when (op) {
                             "v-umov-b", "v-smov-b" -> {
@@ -4148,22 +4148,22 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
                         }
                     },
                     nth(3L, ins)
-                ) != null) {
+                )) != null) {
                 return errs
             } else {
                 return Pair("invalid NEON lane-move operand at #" + idx.toString(), errs)
             }
         }
         "v-movi0" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null) {
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null) {
                 return errs
             } else {
                 return Pair("invalid NEON movi operand at #" + idx.toString(), errs)
             }
         }
         "fmov-di" -> {
-            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
-                xaBeA64ChkFxP(nth(2L, ins)) != null &&
+            if ((xaBeA64ChkReg31P(nth(1L, ins))) != null &&
+                (xaBeA64ChkFxP(nth(2L, ins))) != null &&
                 nth(2L, ins) >= 0L &&
                 nth(2L, ins) <= 255L) {
                 return errs
@@ -4258,7 +4258,7 @@ fun xaBeA64ChkNegFpP(ins: Any?): Any? {
                     op == "ldur-q" ||
                     op == "stur-q") &&
                 nth(2L, ins) == 29L &&
-                xaBeA64ChkFxP(nth(3L, ins)) != null &&
+                (xaBeA64ChkFxP(nth(3L, ins))) != null &&
                 nth(3L, ins) < 0L) ||
             ((op == "stp-off" ||
                     op == "ldp-off" ||
@@ -4267,7 +4267,7 @@ fun xaBeA64ChkNegFpP(ins: Any?): Any? {
                     op == "stp-q-off" ||
                     op == "ldp-q-off") &&
                 nth(3L, ins) == 29L &&
-                xaBeA64ChkFxP(nth(4L, ins)) != null &&
+                (xaBeA64ChkFxP(nth(4L, ins))) != null &&
                 nth(4L, ins) < 0L) ||
             ((op == "sub-i" || op == "sub-i12") && nth(2L, ins) == 29L))
     }
@@ -4583,7 +4583,7 @@ fun xaBeA64ChkGuardAtP(xs: Any?, minFrame: Any?): Any? {
             (pairp(nth(1L, xs)) &&
                 (nth(1L, xs)).first == "cbz" &&
                 nth(1L, nth(1L, xs)) == 16L &&
-                xaBeA64ChkGuardTailP(xs.second.second, 5L, nth(2L, nth(1L, xs)), minFrame, null) != null)))
+                (xaBeA64ChkGuardTailP(xs.second.second, 5L, nth(2L, nth(1L, xs)), minFrame, null)) != null)))
 }
 
 // Single-pass IR scanner verifying instruction legality, `[x28+504]` stack guard, `stp`/`mov x29, sp` order,
@@ -4595,7 +4595,7 @@ fun xaBeA64ChkScanLoop(xs: Any?, idx: Any?, hasGuard: Any?, hasStp: Any?, hasMov
         val ins = xs.first
         val op = if (pairp(ins)) ins.first else null
         val e1 = xaBeA64ChkOneInst(ins, idx, errs)
-        val hg1 = (hasGuard != null || xaBeA64ChkGuardAtP(xs, minFrame) != null)
+        val hg1 = (hasGuard != null || (xaBeA64ChkGuardAtP(xs, minFrame)) != null)
         val hstp = (hasStp != null || ins == listOf("stp-pre", 29L, 30L, 31L, -2L))
         val hmfp = (hasMovfp != null || (hasStp != null && ins == listOf("mov-rr", 29L, 31L)))
         val unfp = (usesNegFp != null || xaBeA64ChkNegFpP(ins) != null)

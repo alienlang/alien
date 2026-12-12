@@ -182,7 +182,7 @@ fun xarCppEndsWithBsP(s: Any?, i: Any?): Any? {
 fun xarCppSanitizeCommentLoop(s: Any?, i: Any?, n: Any?, seg: Any?, isBlock: Any?, acc: Any?): Any? {
     if (i >= n) {
         val out = if (acc == null && seg == 0L) s else bytesConcat(reverse(xarCgeFlush(s, seg, i, acc)))
-        if (!(isBlock != null) && xarCppEndsWithBsP(out, out.size - 1L) != null) {
+        if (!(isBlock != null) && (xarCppEndsWithBsP(out, out.size - 1L)) != null) {
             return out + " //"
         } else {
             return out
@@ -397,7 +397,7 @@ fun xarCppNoDunderLoop(s: Any?, i: Any?, n: Any?, seg: Any?, acc: Any?): Any? {
 
 // Ensure a C++ identifier is non-empty, avoids reserved `__` / `_[A-Z]` / leading digits, and avoids C++ keywords and C macros.
 fun xarCppFixHead(s: Any?, kw: Any?): Any? {
-    val s0 = if (s.size == 0L || xarCppAllUnderP(s, 0L, s.size) != null) "v_" else s
+    val s0 = if (s.size == 0L || (xarCppAllUnderP(s, 0L, s.size)) != null) "v_" else s
     val s1 = if (stringFind(s0, "__", 0L) >= 0L) xarCppNoDunderLoop(s0, 0L, s0.size, 0L, null) else s0
     val c0 = s1[0]
     val s2 = run {
@@ -432,7 +432,7 @@ fun xarCppSanitizeIdentBase(raw: Any?, kw: Any?): Any? {
     } else {
         val n = raw.size
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/" || raw == "/=" || bytesFindByte(raw, 0L, 47L) < 0L) -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-        if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+        if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
             val pfx = sub(raw, 0L, sl)
             val mem = sub(raw, sl + 1L, n)
             return xarCppFmtModPath(pfx, kw) + "::" + xarCppSanitizeIdent(mem, kw)
@@ -555,7 +555,7 @@ fun xarCppLookupPascal(raw: Any?, env: Any?, stbl: Any?, kw: Any?): Any? {
     } else {
         val n = raw.size
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/" || raw == "/=" || bytesFindByte(raw, 0L, 47L) < 0L) -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-        if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+        if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
             val pfx = sub(raw, 0L, sl)
             val mem_2 = sub(raw, sl + 1L, n)
             val low = stringDowncase(raw)
@@ -767,7 +767,7 @@ fun xarCppRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?):
         xarT12SymLitP(ty) != null -> {
             return xarT12SymUnionAlsym(listOf(xarT12SymLitName(ty)))
         }
-        xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != null -> {
+        (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != null -> {
             return xarT12RefineDecorate(
                 xarCppRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
                 xarT12RefineNote(ty),
@@ -795,13 +795,13 @@ fun xarCppRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?):
                         return xarCppPascalIdent(nm, kw)
                     }
                 }
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "int64_t"
                 }
                 nm == "int" -> {
                     return xarT11IntName(stbl, "cpp")
                 }
-                xarStrEq2(nm, "num", "number") != null -> {
+                (xarStrEq2(nm, "num", "number")) != null -> {
                     return "AlVal"
                 }
                 nm == "i32" -> {
@@ -816,19 +816,19 @@ fun xarCppRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?):
                 nm == "u8" -> {
                     return "uint8_t"
                 }
-                xarStrEq2(nm, "f64", "float") != null -> {
+                (xarStrEq2(nm, "f64", "float")) != null -> {
                     return "double"
                 }
                 nm == "f32" -> {
                     return "float"
                 }
-                xarStrEq2(nm, "bool", "boolean") != null -> {
+                (xarStrEq2(nm, "bool", "boolean")) != null -> {
                     return "bool"
                 }
                 (nm == "str" || nm == "string" || nm == "slice") -> {
                     return "std::string"
                 }
-                xarStrEq2(nm, "sym", "symbol") != null -> {
+                (xarStrEq2(nm, "sym", "symbol")) != null -> {
                     return "AlSym"
                 }
                 nm == "f64-vec" -> {
@@ -952,7 +952,7 @@ fun xarCppRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?):
                         }
                     }
                 }
-                xarStrEq2(hn, "fn", "function") != null -> {
+                (xarStrEq2(hn, "fn", "function")) != null -> {
                     val ps = if (pairp(args) && xarProperListP(args.first) != null) xarCppRenderTypeList(args.first, kw, env, stblNobox, tpset, null) else null
                     val rt = if (pairp(args) && pairp(args.second)) xarCppRenderRetTypeTp(cadr(args), kw, env, stblNobox, tpset) else "AlVal"
                     return "std::function<" + rt + "(" + stringJoin(ps, ", ") + ")>"
@@ -1092,7 +1092,7 @@ fun xarCppConceptParams(ms: Any?, env: Any?, stbl: Any?, kw: Any?, tpset: Any?, 
 // a trait-qualified name when an ordinary function in that module already owns that name.
 fun xarCppMethodRaw(tkey: String, mraw: String, stbl: Any?): String {
     val mlow = stringDowncase(mraw)
-    if (xarTraitOwnsMethodP(tkey, mlow, stbl) != null) {
+    if ((xarTraitOwnsMethodP(tkey, mlow, stbl)) != null) {
         return mraw
     } else {
         return xarSlashToDash(tkey) + "-" + mlow
@@ -1297,7 +1297,7 @@ fun xarCppImplMemberFor(f: Any?, d: Any?, tkey: String, env: Any?, stbl: Any?): 
             val (_traw, ty) = xarImplHdr(f)
             return xarImplMemberRename(xarImplBaseRawIn(tkey, cm, ty), d, cs)
         }
-        xarTraitOwnsMethodP(tkey, stringDowncase(mraw), stbl) != null -> {
+        (xarTraitOwnsMethodP(tkey, stringDowncase(mraw), stbl)) != null -> {
             return xarImplMemberGeneric(d, cs)
         }
         else -> {
@@ -1472,7 +1472,7 @@ fun xarCppConsNote(cs: Any?, stbl: Any?, kw: Any?): String {
 // Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 // top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 fun xarCppRenderImplEnv(f: Any?, env: Any?, stbl: Any?): Any? {
-    if (xarT15ImplP(f, env, stbl) != null) {
+    if ((xarT15ImplP(f, env, stbl)) != null) {
         return xarT15CppRenderImpl(f, env, stbl)
     } else {
         val (traw, ty) = xarImplHdr(f)
@@ -1745,7 +1745,7 @@ fun xarCppSplitTargs(targsStr: Any?): Any? {
 
 // Extract element type strings from a `std::tuple<T1, T2, ...>` string, or `nil` if not a tuple.
 fun xarCppTupleElemTys(tyRes: Any?): Any? {
-    if (stringp(tyRes) && tyRes.size > 12L && stringEqAt(tyRes, 0L, "std::tuple<") != null) {
+    if (stringp(tyRes) && tyRes.size > 12L && (stringEqAt(tyRes, 0L, "std::tuple<")) != null) {
         return xarCppSplitTargs(sub(tyRes, 10L, tyRes.size))
     } else {
         return null
@@ -1846,11 +1846,12 @@ fun xarCppWrapRecv(s: Any?): Any? {
         return "nullptr"
     } else {
         val c0 = s[0]
-        val c1 = s[-1]
         if (c0 == 45L ||
             c0 == 33L ||
             c0 == 126L ||
-            (xarStrContainsP(s, " ") != null && !(c0 == 40L && c1 == 41L) && !(c0 == 91L && c1 == 93L))) {
+            ((xarStrContainsP(s, " ")) != null &&
+                !((xarBalancedWrapP(s, 40L, 41L)) != null) &&
+                !((xarBalancedWrapP(s, 91L, 93L)) != null))) {
             return "(" + s + ")"
         } else {
             return s
@@ -1861,7 +1862,7 @@ fun xarCppWrapRecv(s: Any?): Any? {
 // Check whether an expression statically yields C++20 `bool` (including `string-eq-at`, `mapp`, `futurep`, and prescanned `-> bool` calls).
 fun xarCppStaticBoolP(expr: Any?, env: Any?, stbl: Any?): Any? {
     when {
-        xarStaticBoolP(expr, env) != null -> {
+        (xarStaticBoolP(expr, env)) != null -> {
             return !(pairp(expr) && symbolp(expr.first) && expr.first.toString() == "or" && expr.second == null)
         }
         !(pairp(expr) && symbolp(expr.first)) -> {
@@ -1907,7 +1908,7 @@ fun xarCppAllStaticBoolP(xs: Any?, env: Any?, stbl: Any?): Any? {
         !pairp(xs) -> {
             return null
         }
-        xarCppStaticBoolP(xs.first, env, stbl) != null -> {
+        (xarCppStaticBoolP(xs.first, env, stbl)) != null -> {
             return xarCppAllStaticBoolP(xs.second, env, stbl)
         }
         else -> {
@@ -1983,9 +1984,9 @@ fun xarCppExprIsListP(expr: Any?, env: Any?, stbl: Any?): Any? {
                 (!(local != null) && hn == "if" && n >= 2L) -> {
                     val th = cadr(args)
                     val el = if (n >= 3L) cddr(args).first else null
-                    return ((xarCppExprIsListP(th, env, stbl) != null &&
-                            (el == null || xarCppExprIsListP(el, env, stbl) != null)) ||
-                        (th == null && xarCppExprIsListP(el, env, stbl) != null))
+                    return (((xarCppExprIsListP(th, env, stbl)) != null &&
+                            (el == null || (xarCppExprIsListP(el, env, stbl)) != null)) ||
+                        (th == null && (xarCppExprIsListP(el, env, stbl)) != null))
                 }
                 else -> {
                     val lfns = stbl["__cpp_fn_list"]
@@ -2027,10 +2028,10 @@ fun xarCppRenderCond(expr: Any?, env: Any?, stbl: Any?): Any? {
         (!(local != null) && hn == "or" && n == 0L) -> {
             return "false"
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n == 1L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n == 1L) -> {
             return xarCppRenderCond(args.first, env, stbl)
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             return xarFmtBinChain(
                 xarCppRenderCondList(args, env, stbl, null),
                 if (hn == "and") "&&" else "||",
@@ -2041,11 +2042,11 @@ fun xarCppRenderCond(expr: Any?, env: Any?, stbl: Any?): Any? {
         else -> {
             val s = xarCppRenderExpr(expr, env, stbl)
             when {
-                (xarCppStaticBoolP(expr, env, stbl) != null ||
+                ((xarCppStaticBoolP(expr, env, stbl)) != null ||
                     (symbolp(expr) && stbl != null && stbl["__cpp_ltype_" + s] == "bool")) -> {
                     return s
                 }
-                xarCppExprIsListP(expr, env, stbl) != null -> {
+                (xarCppExprIsListP(expr, env, stbl)) != null -> {
                     return "(!al_list_empty(" + s + "))"
                 }
                 else -> {
@@ -2070,7 +2071,7 @@ fun xarCppRenderAndor(hn: Any?, args: Any?, env: Any?, stbl: Any?): Any? {
         n == 1L -> {
             return xarCppRenderExpr(args.first, env, stbl)
         }
-        xarCppAllStaticBoolP(args, env, stbl) != null -> {
+        (xarCppAllStaticBoolP(args, env, stbl)) != null -> {
             val vals = xarCppRenderExprList(args, env, stbl, null)
             return xarFmtBinChain(vals, if (hn == "and") "&&" else "||", "  ", 92L)
         }
@@ -2344,9 +2345,9 @@ fun xarCppTypeMatchesP(lt: Any?, tname: Any?): Any? {
     } else {
         val short = xarCppShortTypeName(tname)
         return (lt == tname ||
-            (lt.size > tname.size && stringEqAt(lt, 0L, tname + "<") != null) ||
+            (lt.size > tname.size && (stringEqAt(lt, 0L, tname + "<")) != null) ||
             lt == short ||
-            (lt.size > short.size && stringEqAt(lt, 0L, short + "<") != null))
+            (lt.size > short.size && (stringEqAt(lt, 0L, short + "<")) != null))
     }
 }
 
@@ -2481,8 +2482,8 @@ fun xarCppTyMentionsTpsetP(ty: Any?, tpset: Any?): Any? {
             return tpset.containsKey(nm)
         }
         pairp(ty) -> {
-            return (xarCppTyMentionsTpsetP(ty.first, tpset) != null ||
-                xarCppTyMentionsTpsetP(ty.second, tpset) != null)
+            return ((xarCppTyMentionsTpsetP(ty.first, tpset)) != null ||
+                (xarCppTyMentionsTpsetP(ty.second, tpset)) != null)
         }
         else -> {
             return null
@@ -2504,8 +2505,8 @@ fun xarCppRenderCallArgs(xs: Any?, ptys: Any?, calleeTpset: Any?, env: Any?, tyE
             val etIsTup = etHead == "tuple"
             val nilGeneric = (a == null &&
                 et0 != null &&
-                xarCppTyMentionsTpsetP(et0, calleeTpset) != null &&
-                run {
+                (xarCppTyMentionsTpsetP(et0, calleeTpset)) != null &&
+                (run {
                     when {
                         (etHead == "list" || etHead == "vec" || etHead == "pvec" || etHead == "map") -> {
                             "{}"
@@ -2517,9 +2518,9 @@ fun xarCppRenderCallArgs(xs: Any?, ptys: Any?, calleeTpset: Any?, env: Any?, tyE
                             null
                         }
                     }
-                } != null)
-            val strToTparam = (stringp(a) && et0 != null && xarCppTyMentionsTpsetP(et0, calleeTpset) != null)
-            val et = if (et0 != null && !(etIsTup != null) && xarCppTyMentionsTpsetP(et0, calleeTpset) != null) null else et0
+                }) != null)
+            val strToTparam = (stringp(a) && et0 != null && (xarCppTyMentionsTpsetP(et0, calleeTpset)) != null)
+            val et = if (et0 != null && !(etIsTup != null) && (xarCppTyMentionsTpsetP(et0, calleeTpset)) != null) null else et0
             val etStr = if (et == null) null else xarCppRenderType(et, xarEnvKw(env), tyEnv, stbl)
             val s = run {
                 when {
@@ -2555,7 +2556,7 @@ fun xarCppExprIsBoxedP(arg: Any?, env: Any?, stbl: Any?): Any? {
             val s = xarCppEnvLookup(arg.toString(), env, stbl)
             val lt = stbl["__cpp_ltype_" + s]
             return (stringp(lt) &&
-                (stringEqAt(lt, 0L, "AlBox<") != null || stringEqAt(lt, 0L, "std::shared_ptr<") != null))
+                ((stringEqAt(lt, 0L, "AlBox<")) != null || (stringEqAt(lt, 0L, "std::shared_ptr<")) != null))
         }
         (pairp(arg) && symbolp(arg.first) && xarProperListLen(arg.second) == 1L) -> {
             val bx = stbl["__cpp_acc_boxed"]
@@ -2611,7 +2612,7 @@ fun xarCppTryStructAcc(hn: Any?, arg: Any?, env: Any?, stbl: Any?): Any? {
             }
             val fld = accs[low]
             if (stringp(fld)) {
-                val op = if (xarCppExprIsBoxedP(arg, env, stbl) != null) "->" else "."
+                val op = if ((xarCppExprIsBoxedP(arg, env, stbl)) != null) "->" else "."
                 return xarCppWrapRecv(xarCppRenderExpr(arg, env, stbl)) + op + fld
             } else {
                 return null
@@ -2688,8 +2689,8 @@ fun xarCppMutatesOuterP(forms: Any?, outerRmap: Any?, localSet: Any?): Any? {
             }
         }
         else -> {
-            return (xarCppMutatesOuterP(forms.first, outerRmap, localSet) != null ||
-                xarCppMutatesOuterP(forms.second, outerRmap, localSet) != null)
+            return ((xarCppMutatesOuterP(forms.first, outerRmap, localSet)) != null ||
+                (xarCppMutatesOuterP(forms.second, outerRmap, localSet)) != null)
         }
     }
 }
@@ -2742,7 +2743,7 @@ fun xarCppRenderLambdaExpr(params: Any?, rest: Any?, env: Any?, stbl: Any?): Any
     val needRef = (xarCppInFnP(stbl) != null &&
         lamMuts != null &&
         mapKeys(lamMuts).size > 0L &&
-        xarCppMutatesOuterP(b1, xarEnvRmap(env), if (pmSet == null) emptyMap() else pmSet) != null)
+        (xarCppMutatesOuterP(b1, xarEnvRmap(env), if (pmSet == null) emptyMap() else pmSet)) != null)
     val cap = run {
         when {
             !(xarCppInFnP(stbl) != null) -> {
@@ -2800,10 +2801,10 @@ fun xarCppStaticIntExprP(e: Any?, env: Any?): Any? {
 // Infer a statically known non-`AlVal` C++20 type for `e` when guaranteed identical across branches (preventing `AlVal` ternary ambiguity).
 fun xarCppStaticTy(e: Any?, env: Any?, stbl: Any?): Any? {
     when {
-        xarCppStaticIntExprP(e, env) != null -> {
+        (xarCppStaticIntExprP(e, env)) != null -> {
             return "int64_t"
         }
-        xarCppStaticBoolP(e, env, stbl) != null -> {
+        (xarCppStaticBoolP(e, env, stbl)) != null -> {
             return "bool"
         }
         f64p(e) -> {
@@ -2814,7 +2815,10 @@ fun xarCppStaticTy(e: Any?, env: Any?, stbl: Any?): Any? {
         }
         (symbolp(e) && e != null && !(e == true) && stbl != null) -> {
             val lt = xarCppResolveAlias(stbl["__cpp_ltype_" + xarCppEnvLookup(e.toString(), env, stbl)], env, stbl)
-            if (stringp(lt) && !(lt == "AlVal") && !(lt == "auto") && !(stringEqAt(lt, 0L, "AlBox<") != null)) {
+            if (stringp(lt) &&
+                !(lt == "AlVal") &&
+                !(lt == "auto") &&
+                !((stringEqAt(lt, 0L, "AlBox<")) != null)) {
                 return lt
             } else {
                 return null
@@ -2857,11 +2861,11 @@ fun xarCppRenderTupleArgs(xs: Any?, etys: Any?, env: Any?, stbl: Any?, acc: Any?
 // Render a C++20 expression in typed value/return position, adapting `nil`, `bool`, strings, lists, tuples, pairs, optional narrowing, and generic ADT constructors.
 fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
     val rtyRes = xarCppResolveAlias(rty, env, stbl)
-    val isOpt = (stringp(rtyRes) && stringEqAt(rtyRes, 0L, "std::optional<") != null)
-    val isVec = (stringp(rtyRes) && stringEqAt(rtyRes, 0L, "std::vector<") != null)
+    val isOpt = (stringp(rtyRes) && (stringEqAt(rtyRes, 0L, "std::optional<")) != null)
+    val isVec = (stringp(rtyRes) && (stringEqAt(rtyRes, 0L, "std::vector<")) != null)
     val isMap = (stringp(rtyRes) &&
-        (rtyRes == "AlMap" || stringEqAt(rtyRes, 0L, "std::unordered_map<") != null))
-    val isPair = (stringp(rtyRes) && stringEqAt(rtyRes, 0L, "std::pair<") != null)
+        (rtyRes == "AlMap" || (stringEqAt(rtyRes, 0L, "std::unordered_map<")) != null))
+    val isPair = (stringp(rtyRes) && (stringEqAt(rtyRes, 0L, "std::pair<")) != null)
     val tupEts = xarCppTupleElemTys(rtyRes)
     when {
         (expr == null && isOpt != null) -> {
@@ -2886,7 +2890,7 @@ fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
         (tupEts != null &&
             pairp(expr) &&
             symbolp(expr.first) &&
-            xarStrEq2(expr.first.toString(), "vec", "__xa_vec_lit") != null) -> {
+            (xarStrEq2(expr.first.toString(), "vec", "__xa_vec_lit")) != null) -> {
             val vals = xarCppRenderTupleArgs(expr.second, tupEts, env, stbl, null)
             return xarFmtDelim("std::make_tuple(", ")", vals, "  ", null, 88L)
         }
@@ -2921,9 +2925,9 @@ fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
             val c = xarCppRenderCond(args.first, env, stbl)
             val th = xarCppRenderExpr(aTh, env, stbl)
             val el = if (pairp(cddr(args))) xarCppRenderExpr(aEl, env, stbl) else "\"\""
-            if (xarStrContainsP(c, "\n") != null ||
-                xarStrContainsP(th, "\n") != null ||
-                xarStrContainsP(el, "\n") != null ||
+            if ((xarStrContainsP(c, "\n")) != null ||
+                (xarStrContainsP(th, "\n")) != null ||
+                (xarStrContainsP(el, "\n")) != null ||
                 xarCppCompoundFormP(aTh) != null ||
                 xarCppCompoundFormP(aEl) != null) {
                 return xarCppRenderExpr(expr, env, stbl)
@@ -2935,14 +2939,14 @@ fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
             rtyRes.size > 0L &&
             pairp(expr) &&
             symbolp(expr.first) &&
-            xarAdtCtorHeadP(expr.first.toString(), env, stbl) != null) -> {
+            (xarAdtCtorHeadP(expr.first.toString(), env, stbl)) != null) -> {
             return xarCppRenderAdtLitTy(expr.first.toString(), expr.second, env, stbl, rtyRes)
         }
         (stringp(rtyRes) &&
             rtyRes.size > 0L &&
             symbolp(expr) &&
             xarEnvRmap(env)[expr.toString()] == null &&
-            xarAdtZeroFieldInP(expr, env, stbl) != null) -> {
+            (xarAdtZeroFieldInP(expr, env, stbl)) != null) -> {
             return xarCppRenderAdtLitTy(expr.toString(), null, env, stbl, rtyRes)
         }
         (stringp(rtyRes) &&
@@ -2960,14 +2964,14 @@ fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
             rtyRes.size > 0L &&
             pairp(expr) &&
             symbolp(expr.first) &&
-            run {
+            (run {
                 val hn = expr.first.toString()
                 val rc = xarStripBlkCmts(rtyRes)
-                ((xarStrEq2(hn, "get", "map-get") != null || xarStrEq2(hn, "get-or", "map-get-or") != null) &&
+                (((xarStrEq2(hn, "get", "map-get")) != null || (xarStrEq2(hn, "get-or", "map-get-or")) != null) &&
                     !(rc == "AlVal") &&
                     !(rc == "auto") &&
                     !(rc == "void"))
-            } != null) -> {
+            }) != null) -> {
             return "al_narrow<" + xarStripBlkCmts(rtyRes) + ">(" + xarCppRenderExpr(expr, env, stbl) + ")"
         }
         (symbolp(expr) && stringp(rtyRes) && rtyRes.size > 0L && stbl != null) -> {
@@ -2980,19 +2984,24 @@ fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
                 (!(isOpt != null) &&
                     !(rtyC == "AlVal") &&
                     stringp(ltC) &&
-                    stringEqAt(ltC, 0L, "std::optional<") != null) -> {
+                    (stringEqAt(ltC, 0L, "std::optional<")) != null) -> {
                     if (ltC == "std::optional<>" || ltC == "std::optional<" + rtyC + ">") {
                         return "(*" + v + ")"
                     } else {
                         return "al_narrow<" + rty + ">(" + v + ")"
                     }
                 }
-                (isVec != null && stringp(ltC) && stringEqAt(ltC, 0L, "std::vector<") != null && !(ltC == rtyC)) -> {
+                (isVec != null &&
+                    stringp(ltC) &&
+                    (stringEqAt(ltC, 0L, "std::vector<")) != null &&
+                    !(ltC == rtyC)) -> {
                     return "al_narrow<" + rty + ">(" + v + ")"
                 }
                 (isOpt != null &&
                     stringp(ltC) &&
-                    ((stringEqAt(ltC, 0L, "std::optional<") != null && !(ltC == "std::optional<>") && !(ltC == rtyC)) ||
+                    (((stringEqAt(ltC, 0L, "std::optional<")) != null &&
+                            !(ltC == "std::optional<>") &&
+                            !(ltC == rtyC)) ||
                         ltC == "AlVal" ||
                         ltC == "auto")) -> {
                     return "al_narrow<" + rty + ">(" + v + ")"
@@ -3015,7 +3024,7 @@ fun xarCppRenderTypedExpr(expr: Any?, rty: Any?, env: Any?, stbl: Any?): Any? {
 fun xarCppRenderRetExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
     val rty = if (stbl == null) null else stbl["__cpp_cur_ret_ty"]
     val s = xarCppRenderTypedExpr(expr, rty, env, stbl)
-    if (xarCppRetNeedsNarrowP(expr, rty, s, env, stbl) != null) {
+    if ((xarCppRetNeedsNarrowP(expr, rty, s, env, stbl)) != null) {
         return "al_narrow<" + rty + ">(" + s + ")"
     } else {
         return s
@@ -3042,15 +3051,15 @@ fun xarCppBindingTy(nm: Any?, stbl: Any?): Any? {
 fun xarCppDynAliasP(lt: Any?, stbl: Any?): Any? {
     return (stringp(lt) &&
         stbl != null &&
-        run {
+        (run {
             val tgt = stbl["__type_target_" + stringDowncase(lt)]
             (tgt != null &&
-                run {
+                (run {
                     val c = xarCanonOrNilTy(tgt)
                     (xarTyOptP(c) != null ||
                         (pairp(c) && symbolp(c.first) && c.first != null && stringDowncase(c.first.toString()) == "or"))
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // True when a tail `return <name>;` needs an explicit `al_narrow<R>` conversion: C++20 declares the
@@ -3061,19 +3070,19 @@ fun xarCppRetNeedsNarrowP(expr: Any?, rty: Any?, s: Any?, env: Any?, stbl: Any?)
         rty.size > 0L &&
         !(rty == "auto") &&
         !(rty == "void") &&
-        !(stringEqAt(rty, 0L, "AlVal") != null) &&
+        !((stringEqAt(rty, 0L, "AlVal")) != null) &&
         expr != null &&
         symbolp(expr) &&
         s == xarCppEnvLookup(expr.toString(), env, stbl) &&
-        run {
+        (run {
             val lt = xarCppBindingTy(s, stbl)
             (stringp(lt) &&
                 !(lt == rty) &&
                 (lt == "auto" ||
-                    stringEqAt(lt, 0L, "AlVal") != null ||
-                    stringEqAt(lt, 0L, "std::optional<") != null ||
-                    xarCppDynAliasP(lt, stbl) != null))
-        } != null)
+                    (stringEqAt(lt, 0L, "AlVal")) != null ||
+                    (stringEqAt(lt, 0L, "std::optional<")) != null ||
+                    (xarCppDynAliasP(lt, stbl)) != null))
+        }) != null)
 }
 
 // Split rendered C++20 call arguments into `k` fixed leading arguments plus one braced
@@ -3430,7 +3439,7 @@ private fun xarCppRenderCompoundCall(expr: Any?, hn: String, args: Any?, n: Long
                     (hn == "setq" && !(xarProperListLen(args) == 2L && symbolp(args.first))) -> {
                         "nullptr"
                     }
-                    (xarStrEq2(hn, "mv-let", "bind") != null && !(pairp(args) && pairp(args.second))) -> {
+                    ((xarStrEq2(hn, "mv-let", "bind")) != null && !(pairp(args) && pairp(args.second))) -> {
                         "nullptr"
                     }
                     ((hn == "let" ||
@@ -3503,13 +3512,13 @@ fun xarCppRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
         (xarStrEq2(hn, "and", "or"))(xarCppRenderAndor(hn, args, env, stbl)),
         "al_eq"(2L, "eq"),
         "al_equal"(2L, "equal"),
-        (xarStrEq2(hn, "fxnot", "bit-not") != null && n == 1L)("(~" + xarCppWrapRecv(xarCppRenderExpr(args.first, env, stbl)) + ")"),
+        ((xarStrEq2(hn, "fxnot", "bit-not")) != null && n == 1L)("(~" + xarCppWrapRecv(xarCppRenderExpr(args.first, env, stbl)) + ")"),
         xarCppInfixOp(hn)(xarCppRenderInfix(hn, args, env, stbl)),
         (hn == "not" && n == 1L)(xarCppRenderCond(expr, env, stbl)),
         (hn == "null" && n == 1L)(
             run {
                 val arg = args.first
-                (if (xarCppExprIsListP(arg, env, stbl) != null) "al_list_empty(" else "al_is_null(") + xarCppRenderExpr(arg, env, stbl) + ")"
+                (if ((xarCppExprIsListP(arg, env, stbl)) != null) "al_list_empty(" else "al_is_null(") + xarCppRenderExpr(arg, env, stbl) + ")"
             }
         ),
         (hn == "if" && n >= 2L)(
@@ -3520,14 +3529,14 @@ fun xarCppRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
                 val th = xarCppRenderExpr(aTh, env, stbl)
                 val el = if (n >= 3L) xarCppRenderExpr(aEl, env, stbl) else "nullptr"
                 when {
-                    (xarStrContainsP(c, "\n") != null ||
-                        xarStrContainsP(th, "\n") != null ||
-                        xarStrContainsP(el, "\n") != null ||
+                    ((xarStrContainsP(c, "\n")) != null ||
+                        (xarStrContainsP(th, "\n")) != null ||
+                        (xarStrContainsP(el, "\n")) != null ||
                         xarCppCompoundFormP(aTh) != null ||
                         xarCppCompoundFormP(aEl) != null) -> {
                         xarCppRenderIife(expr, env, stbl)
                     }
-                    (n >= 3L && xarCppTernarySameKindP(aTh, aEl, env, stbl) != null) -> {
+                    (n >= 3L && (xarCppTernarySameKindP(aTh, aEl, env, stbl)) != null) -> {
                         "(" + c + " ? " + th + " : " + el + ")"
                     }
                     else -> {
@@ -3568,7 +3577,7 @@ fun xarCppRenderExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
                 (xarCppKeywordSymP(raw) != null && xarEnvRmap(env)[raw] == null) -> {
                     return "al_sym(" + xarCppEscapeStr(raw) + ")"
                 }
-                (xarEnvRmap(env)[raw] == null && xarAdtZeroFieldInP(expr, env, stbl) != null) -> {
+                (xarEnvRmap(env)[raw] == null && (xarAdtZeroFieldInP(expr, env, stbl)) != null) -> {
                     return xarCppRenderAdtLit(raw, null, env, stbl)
                 }
                 else -> {

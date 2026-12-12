@@ -123,7 +123,7 @@ private fun xarSwMvletAnyMutP(vars: Any?, body: Any?, stbl: Any?): Boolean {
         return null
     } else {
         val (sym, _ht, _ty) = xarSplitLetLhs(vars.first)
-        if (xarSkSymMutP(sym, body, "__sw_muts", stbl) != null) {
+        if ((xarSkSymMutP(sym, body, "__sw_muts", stbl)) != null) {
             return true
         } else {
             return xarSwMvletAnyMutP(vars.second, body, stbl)
@@ -344,7 +344,7 @@ private fun xarSwCollectPatAdt(pat: Any?, env: Any?, stbl: Any?, ownerKey: Any?,
                     }
                     (pairp(pat) &&
                         symbolp(pat.first) &&
-                        xarAllP(
+                        (xarAllP(
                             pat.second,
                             { a ->
                                 (symbolp(a) &&
@@ -352,7 +352,7 @@ private fun xarSwCollectPatAdt(pat: Any?, env: Any?, stbl: Any?, ownerKey: Any?,
                                     !(a.toString() == "t") &&
                                     (xarSwPrescanLookup("__sw_adts", a.toString(), env, stbl)) == null)
                             }
-                        ) != null) -> {
+                        )) != null) -> {
                         pat.first.toString()
                     }
                     else -> {
@@ -415,7 +415,7 @@ private fun xarSwAdtExhaustiveP(clauses: Any?, env: Any?, stbl: Any?): Boolean {
     } else {
         val vraws = stbl["__adt_vraws_" + okey]
         return (pairp(vraws) &&
-            xarAllP(vraws, { vr -> seen.containsKey(stringDowncase(vr.toString())) }) != null)
+            (xarAllP(vraws, { vr -> seen.containsKey(stringDowncase(vr.toString())) })) != null)
     }
 }
 
@@ -522,7 +522,7 @@ private fun xarSwRenderSwitchPat(pat: Any?, env: Any?, stbl: Any?): Any? {
 
 // Check whether a Swift switch pattern is an unconditional catch-all (`_` or bare variable `let x`).
 private fun xarSwCatchallPatP(pstr: String, hasG: Boolean): Boolean {
-    return (!hasG && (pstr == "_" || (pstr.length > 4L && stringEqAt(pstr, 0L, "let ") != null)))
+    return (!hasG && (pstr == "_" || (pstr.length > 4L && (stringEqAt(pstr, 0L, "let ")) != null)))
 }
 
 // Format a Swift `case ...:` header, attaching `where <guard>` to each alternative of a guarded `(or ...)` pattern.
@@ -704,7 +704,7 @@ private fun xarSwPatCond(pat: Any?, scrut: String, env: Any?, stbl: Any?): Strin
                         return "({ if case " + qcase + "(" + bstr + ") = " + scrut + " { return " + cstr + " }; return false }())"
                     }
                 }
-                xarStblHasInP(pat.first.toString(), env, stbl) != null -> {
+                (xarStblHasInP(pat.first.toString(), env, stbl)) != null -> {
                     return xarSwJoinConds(
                         Pair(scrut + " is " + xarSwLookupPascal(pat.first.toString(), env, stbl, kw), xarSwPatFieldConds(
                             xarStblGetFieldsIn(pat.first.toString(), env, stbl),
@@ -804,7 +804,7 @@ private fun xarSwPatBinds(pat: Any?, access: String, env: Any?, stbl: Any?, acc:
                     val qcase = xarSwQualType(vinfo[0], vinfo[1], env, xarEnvKw(env)) + "." + vinfo[2]
                     return xarSwPatAdtBinds(qcase, xarProperListLen(pat.second), pat.second, 0L, access, env, stbl, acc)
                 }
-                xarStblHasInP(pat.first.toString(), env, stbl) != null -> {
+                (xarStblHasInP(pat.first.toString(), env, stbl)) != null -> {
                     return xarSwPatFieldBinds(
                         xarStblGetFieldsIn(pat.first.toString(), env, stbl),
                         pat.second,
@@ -1147,7 +1147,7 @@ private fun xarSwRenderOneStmt(cur: Any?, mode: String, lvl: Long, env: Any?, st
                 val pad = xarSwIndent(lvl)
                 return bytesConcat(reverse(Pair(pad + "// with-arena\n" + xarSwRenderStmts(if (args == null) listOf(null) else args, mode, lvl, env, stbl, null), acc)))
             }
-            xarStrEq2(hn, "let", "par-let") != null -> {
+            (xarStrEq2(hn, "let", "par-let")) != null -> {
                 if (!pairp(args)) {
                     return bytesConcat(reverse(Pair(xarSwEmitPass(mode, lvl), acc)))
                 } else {
@@ -1177,7 +1177,7 @@ private fun xarSwRenderOneStmt(cur: Any?, mode: String, lvl: Long, env: Any?, st
                     }
                 }
             }
-            xarStrEq2(hn, "mv-let", "bind") != null -> {
+            (xarStrEq2(hn, "mv-let", "bind")) != null -> {
                 if (!(pairp(args) && pairp(args.second))) {
                     return bytesConcat(reverse(Pair(xarSwEmitPass(mode, lvl), acc)))
                 } else {
@@ -1618,7 +1618,7 @@ private fun xarSwRenderTraitEnv(f: Any?, lvl: Long, env: Any?, stbl: Any?): Stri
 
 // Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 private fun xarSwRenderImplEnv(f: Any?, lvl: Long, inMod: Boolean, env: Any?, stbl: Any?): String {
-    if (xarT15ImplP(f, env, stbl) != null) {
+    if ((xarT15ImplP(f, env, stbl)) != null) {
         return xarT15SwRenderImpl(f, lvl, env, stbl)
     } else {
         val (traw, ty) = xarImplHdr(f)
@@ -1652,7 +1652,7 @@ private fun xarSwRenderImport(args: Any?, lvl: Long, stbl: Any?): String {
     } else {
         val mraw = args.first.toString()
         val mlow = stringDowncase(mraw)
-        if (xarInlineModP(mlow, stbl) != null) {
+        if ((xarInlineModP(mlow, stbl)) != null) {
             return ""
         } else {
             val (hasAl, alias, hasOn, onlys) = xarParseImportOpts(args.second, null, null, null, null)
@@ -1695,7 +1695,7 @@ private fun xarSwRenderTopForm(f: Any?, lvl: Long, inMod: Boolean, env: Any?, st
                     (hn == "defmacro" && symbolp(cadr(f))))) -> {
                 val ktag = run {
                     when {
-                        xarStrEq2(hn, "defun-local", "def-") != null -> {
+                        (xarStrEq2(hn, "defun-local", "def-")) != null -> {
                             "local"
                         }
                         hn == "defmacro" -> {
@@ -1708,7 +1708,7 @@ private fun xarSwRenderTopForm(f: Any?, lvl: Long, inMod: Boolean, env: Any?, st
                 }
                 return xarSwRenderDefunEnv(f, ktag, lvl, inMod, env, stbl)
             }
-            (xarStrEq2(hn, "defstruct", "struct") != null &&
+            ((xarStrEq2(hn, "defstruct", "struct")) != null &&
                 flen >= 2L &&
                 (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                 return xarSwRenderStructEnv(f, lvl, env, stbl)
@@ -1891,13 +1891,13 @@ private fun xarSwPrescanExtras(forms: Any?, modPfx: Any?, kw: Any?, stbl: Any?):
                     val (hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _bd) = xarSplitDefunPartsEv(cddr(f).second, null)
                     val isB = (hasRet != null &&
                         symbolp(rawRet) &&
-                        xarStrEq2(stringDowncase(rawRet.toString()), "bool", "boolean") != null)
+                        (xarStrEq2(stringDowncase(rawRet.toString()), "bool", "boolean")) != null)
                     val fkey = if (modPfx == null) stringDowncase(fraw) else modPfx + "/" + stringDowncase(fraw)
                     val s1 = if (isB != null) xarSwPutIn(stbl, "__sw_bfns", fkey, true) else stbl
                     val s2 = if (hasRet != null) (s1 + ("__t15_ret_" + fkey to rawRet)) else s1
                     return xarSwPrescanExtras(rem, modPfx, kw, s2)
                 }
-                (xarStrEq2(hn, "struct", "defstruct") != null &&
+                ((xarStrEq2(hn, "struct", "defstruct")) != null &&
                     flen >= 2L &&
                     (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).first)))) -> {
                     val (_ssym, sraw, _tps) = xarSplitTypeHdr(cadr(f))

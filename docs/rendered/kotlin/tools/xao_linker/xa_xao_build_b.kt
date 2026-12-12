@@ -46,7 +46,7 @@ private fun xalReadProcEuid(): Any? {
                 val p1 = t1 + 1L
                 val t2 = bytesFindByte(txt, p1, 9L)
                 val euid = if (t2 > p1) sub(txt, p1, t2) else ""
-                if (euid.length > 0L && xalAllDigitsSlice(euid, 0L, euid.length) != null) {
+                if (euid.length > 0L && (xalAllDigitsSlice(euid, 0L, euid.length)) != null) {
                     return euid
                 } else {
                     return null
@@ -321,10 +321,10 @@ private fun xalPreflightBuildEx(cacheDir: Any?, outElf: Any?, compR: Any?): Any?
                 val (rawKf, _expKf) = xalDefaultKeyFromEnv(envBuf)
                 val rawKd = if (rawKf != null && rawKf.size > 1L && rawKf[0] == 47L) xalStripTrailSlashes(xalPathDirname(rawKf)) else null
                 val rawOd = xalPathDirname(outElf)
-                val cdirR = if (cdirLst != null && nth(3L, cdirLst) != null) xalRealpathMissing(cdirClean) else null
+                val cdirR = if (cdirLst != null && (nth(3L, cdirLst)) != null) xalRealpathMissing(cdirClean) else null
                 val kdLst = if (rawKd != null) xalLstatQuiet(rawKd) else null
                 val kdSym = (kdLst != null && (nth(2L, kdLst) and 61440L) == 40960L)
-                val kdirR = if (kdLst != null && nth(3L, kdLst) != null && !(kdSym != null)) xalRealpathMissing(rawKd) else null
+                val kdirR = if (kdLst != null && (nth(3L, kdLst)) != null && !(kdSym != null)) xalRealpathMissing(rawKd) else null
                 val kfR = if (kdirR != null) xalPathJoin(kdirR, xalPathBasename(rawKf)) else null
                 val kfLst = if (kfR != null) xalLstatQuiet(kfR) else null
                 val odR = xalRealpathMissing(rawOd)
@@ -340,7 +340,7 @@ private fun xalPreflightBuildEx(cacheDir: Any?, outElf: Any?, compR: Any?): Any?
                         !((nth(2L, kfLst) and 61440L) == 32768L) ||
                         odR == null ||
                         odSt == null ||
-                        !(nth(3L, odSt) != null)) -> {
+                        !((nth(3L, odSt)) != null)) -> {
                         return listOf("fallback", null, null, null, null, null)
                     }
                     else -> {
@@ -417,7 +417,7 @@ fun xalCacheDirAccessErr(cacheDir: String): Any? {
         st == "err" -> {
             return "Cannot access XAO cache directory (permission denied or not a directory): " + cacheDir
         }
-        (st != null && nth(3L, st) != null && xalLstatOrErr(xalPathJoin(c, ".")) == "err") -> {
+        (st != null && (nth(3L, st)) != null && xalLstatOrErr(xalPathJoin(c, ".")) == "err") -> {
             return "Cannot access XAO cache directory (permission denied): " + cacheDir
         }
         else -> {
@@ -660,7 +660,7 @@ fun xalBuildManifestTargetTc(manifestPath: Any?, outElf: Any?, compilerBin: Any?
         }
         else -> {
             val compSt = xalStatQuiet(compilerBin)
-            val compReg = (compSt != null && !(nth(3L, compSt) != null) && (nth(2L, compSt) and 61440L) == 32768L)
+            val compReg = (compSt != null && !((nth(3L, compSt)) != null) && (nth(2L, compSt) and 61440L) == 32768L)
             val compR = if (compReg != null) xalRealpathMissing(compilerBin) else null
             if (!(compReg != null)) {
                 return Pair(null, "Cannot read native compiler: " + compilerBin)
@@ -865,9 +865,9 @@ fun xalIncrPipeline(userPaths: Any?, fstats: Any?, srcMap: Any?, rtX2: Any?, rtH
             },
             bindOk(imap0(lerr), xalXifLoadAll(xifXps, secret, 0L, emptyMap())),
             failIf(
-                (xalXifDupCheck(0L, xifXps.size, imap0, userPaths, emptyMap()) != null ||
-                    run {
-                        if (xalXifAnyTraitP(0L, xifXps.size, imap0) != null) {
+                ((xalXifDupCheck(0L, xifXps.size, imap0, userPaths, emptyMap())) != null ||
+                    (run {
+                        if ((xalXifAnyTraitP(0L, xifXps.size, imap0)) != null) {
                             val nU = xifXps.size
                             val modExps = xalPreludeModExports(preTxt, xalImapModExports(0L, nU, imap0, emptyMap()))
                             val mowners = xalMergeOwnerMap(
@@ -880,7 +880,7 @@ fun xalIncrPipeline(userPaths: Any?, fstats: Any?, srcMap: Any?, rtX2: Any?, rtH
                         } else {
                             null
                         }
-                    } != null)
+                    }) != null)
             ),
             bindOk(
                 imap(rerr),
@@ -1116,10 +1116,10 @@ fun xalEnsureCachedCompilerSnap(cacheDir: Any?, compKey: Any?, compBytes: Any?):
         (nth(2L, st) and 61440L) == 32768L &&
         st.first == compBytes.size &&
         !((nth(2L, st) and 64L) == 0L) &&
-        run {
+        (run {
             val existing = xalReadInput(snap)
             (existing != null && existing == compBytes)
-        } != null) {
+        }) != null) {
         return snap
     } else {
         val wr = xaTry({ xalAtomicWrite(compBytes, snap, 448L, "comp") })
@@ -1434,7 +1434,7 @@ fun xalTgenDefP(f: Any?, nm: String): Boolean {
             val h = stringDowncase(f.first.toString())
             (h == "def" || h == "def-" || h == "defun" || h == "defun-local")
         } &&
-        run {
+        (run {
             val hdr = nth(1L, f)
             (pairp(hdr) &&
                 xalXifProperListP(hdr) != null &&
@@ -1442,8 +1442,8 @@ fun xalTgenDefP(f: Any?, nm: String): Boolean {
                 hdr.first != null &&
                 stringDowncase(hdr.first.toString()) == nm &&
                 xalTgenTpsP(hdr.second, null))
-        } != null &&
-        xalXifProperListP(nth(2L, f)) != null &&
+        }) != null &&
+        (xalXifProperListP(nth(2L, f))) != null &&
         xalTgenHasBodyP(cddr(f).second))
 }
 
@@ -1526,7 +1526,7 @@ fun xalTgenStubP(st: Any?, nm: String, ar: Long): Boolean {
         st.first == "defun" &&
         xalListLen(st) >= 4L &&
         xalTgenStubTailP(st.second.second.second) &&
-        run {
+        (run {
             val hdr = nth(1L, st)
             ((symbolp(hdr) && hdr != null && stringDowncase(hdr.toString()) == nm) ||
                 (pairp(hdr) &&
@@ -1535,8 +1535,8 @@ fun xalTgenStubP(st: Any?, nm: String, ar: Long): Boolean {
                     hdr.first != null &&
                     stringDowncase(hdr.first.toString()) == nm &&
                     xalXifSymListP(hdr.second) != null))
-        } != null &&
-        xalXifProperListP(nth(2L, st)) != null &&
+        }) != null &&
+        (xalXifProperListP(nth(2L, st))) != null &&
         !(xalTgenHasRestP(nth(2L, st))) &&
         xalXifParamCount(nth(2L, st), 0L) == ar)
 }
@@ -1592,7 +1592,7 @@ fun xalTgenForms(metas: XalStrlist, acc: List<Any?>): List<Any?> {
         return xalTgenForms(
             metas.second,
             run {
-                if (stringEqAt(metas.first, 0L, "(__xa_tgen_meta") != null) {
+                if ((stringEqAt(metas.first, 0L, "(__xa_tgen_meta")) != null) {
                     val r = tryParseLisp(metas.first)
                     if (r[0] == "ok" && pairp(r[1])) {
                         Pair(r[1].first, acc)
@@ -1753,19 +1753,19 @@ fun xalTgenAddExternsLoop(ks: XalStrlist, lm: Map<String, Any?>, have: XalStrset
 // or impl helper). No source definition can spell such a name (compiler and linker reject it), and every unit derives
 // it identically from one published template and the manifest's single impl per `(trait, type)`.
 fun xalComdatSymP(sym: String): Boolean {
-    return ((stringEqAt(sym, 0L, "xfn:") != null || stringEqAt(sym, 0L, "xclo:") != null) &&
+    return (((stringEqAt(sym, 0L, "xfn:")) != null || (stringEqAt(sym, 0L, "xclo:")) != null) &&
         stringFind(sym, "__xat_", 0L) >= 0L)
 }
 
 // Lowercase function name a `xfn:` / `xclo:` symbol carries (the CAP_EXPORT / UNIQ_EXPORT key).
 fun xalDupSymFn(sym: String): String {
-    return stringDowncase(sub(sym, if (stringEqAt(sym, 0L, "xfn:") != null) 4L else 5L, sym.length))
+    return stringDowncase(sub(sym, if ((stringEqAt(sym, 0L, "xfn:")) != null) 4L else 5L, sym.length))
 }
 
 // Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 fun xalComdatAgreeP(sym: String, a: List<Any?>, b: List<Any?>): Boolean {
     val fn = xalDupSymFn(sym)
-    return (xalT18cComdatBorAgreeP(fn, a, b) != null &&
+    return ((xalT18cComdatBorAgreeP(fn, a, b)) != null &&
         xalUnpackU64Map(a[18])[fn] == xalUnpackU64Map(b[18])[fn] &&
         xalUnpackU64Map(a[16])[fn] == xalUnpackU64Map(b[16])[fn])
 }
@@ -1789,7 +1789,7 @@ fun xalDupSymsBin(bin: String, pos: Long, n: Long, idx: Long, obj: List<Any?>, o
         val slen = xalReadU32At(bin, pos + 4L)
         val s0 = pos + 8L
         val sym = xalReadSliceAt(bin, s0, slen, "def sym")
-        val prev = if (stringEqAt(sym, 0L, "xfn:") != null || stringEqAt(sym, 0L, "xclo:") != null) owners[sym] else null
+        val prev = if ((stringEqAt(sym, 0L, "xfn:")) != null || (stringEqAt(sym, 0L, "xclo:")) != null) owners[sym] else null
         when {
             (prev == null || prev == idx) -> {
                 return xalDupSymsBin(
@@ -1798,7 +1798,7 @@ fun xalDupSymsBin(bin: String, pos: Long, n: Long, idx: Long, obj: List<Any?>, o
                     n,
                     idx,
                     obj,
-                    if (stringEqAt(sym, 0L, "xfn:") != null || stringEqAt(sym, 0L, "xclo:") != null) (owners + (sym to idx)) else owners,
+                    if ((stringEqAt(sym, 0L, "xfn:")) != null || (stringEqAt(sym, 0L, "xclo:")) != null) (owners + (sym to idx)) else owners,
                     objs
                 )
             }
@@ -1894,7 +1894,7 @@ fun xalXifSeedImplCaps(names: XalStrlist, smap: XalVecmap, cmap: XalIntmap): Xal
             names.second,
             smap,
             run {
-                if (stringEqAt(nm, 0L, "__xat_impl_") != null && !cmap.containsKey(nm)) {
+                if ((stringEqAt(nm, 0L, "__xat_impl_")) != null && !cmap.containsKey(nm)) {
                     val r = tryParseLisp(smap[nm][2])
                     val st = if (r[0] == "ok" && pairp(r[1])) r[1].first else null
                     val cm = if (st == null) 0L else xalStubCapMask(st)
@@ -2150,7 +2150,7 @@ private fun xalExtEnsureObj(target: String, topoIdxs: List<Long>, fvec: List<Any
     val cObj = xalReadInput(objPath)
     val cSha = xalReadInput(shaPath)
     val validC = (stringp(cObj) &&
-        if (isWin != null) xalCoffX64ValidP(cObj) else xalMachoArm64ValidP(cObj) != null)
+        (if (isWin != null) xalCoffX64ValidP(cObj) else xalMachoArm64ValidP(cObj)) != null)
     val hitP = (validC != null && stringp(cSha) && xalSha256Hex(dom + okey + "\n" + cObj) == cSha)
     if (hitP != null) {
         return listOf(objPath, cObj, true, null)
@@ -2214,7 +2214,7 @@ private fun xalExtEnsureObj(target: String, topoIdxs: List<Long>, fvec: List<Any
                         return listOf(null, null, null, target + " object compile failed: " + nth(2L, ex) + cadr(ex))
                     } else {
                         val bs = xalReadInput(tmpObj)
-                        if (!(stringp(bs) && if (isWin != null) xalCoffX64ValidP(bs) else xalMachoArm64ValidP(bs) != null)) {
+                        if (!(stringp(bs) && (if (isWin != null) xalCoffX64ValidP(bs) else xalMachoArm64ValidP(bs)) != null)) {
                             sysUnlink(tmpObj)
                             return listOf(null, null, null, "Invalid object emitted for " + target)
                         } else {
@@ -2222,9 +2222,9 @@ private fun xalExtEnsureObj(target: String, topoIdxs: List<Long>, fvec: List<Any
                             val tmpSha = shaPath + ".tmp." + tmpTag
                             val chOk = (sysExec(listOf("/bin/chmod", "0600", tmpObj), "")).first == 0L
                             val pubOk = (chOk != null &&
-                                bytesWriteFile(dig, tmpSha, 384L) != null &&
-                                sysRename(tmpObj, objPath) != null &&
-                                sysRename(tmpSha, shaPath) != null)
+                                (bytesWriteFile(dig, tmpSha, 384L)) != null &&
+                                (sysRename(tmpObj, objPath)) != null &&
+                                (sysRename(tmpSha, shaPath)) != null)
                             if (pubOk != null) {
                                 return listOf(objPath, bs, null, null)
                             } else {
@@ -2728,13 +2728,13 @@ private fun xalDbgEnsureElf(target: String, absPaths: XalStrlist, ordHashes: Xal
                                 xaTry({ sysUnlink(tmpElf) })
                                 return Triple(null, null, "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64")
                             } else {
-                                val wroteP = (bssSize == 180224L || bytesWriteFile(bs, tmpElf, 384L) != null)
+                                val wroteP = (bssSize == 180224L || (bytesWriteFile(bs, tmpElf, 384L)) != null)
                                 val dig = xalSha256Hex("ELF-DBG-V2\n" + dkey + "\n" + bs)
                                 val chOk = (wroteP != null && (sysExec(listOf("/bin/chmod", "0600", tmpElf), "")).first == 0L)
                                 val pubOk = (chOk != null &&
-                                    bytesWriteFile(dig, tmpSha, 384L) != null &&
-                                    sysRename(tmpElf, elfPath) != null &&
-                                    sysRename(tmpSha, shaPath) != null)
+                                    (bytesWriteFile(dig, tmpSha, 384L)) != null &&
+                                    (sysRename(tmpElf, elfPath)) != null &&
+                                    (sysRename(tmpSha, shaPath)) != null)
                                 if (pubOk != null) {
                                     return Triple(bs, null, null)
                                 } else {
@@ -2805,7 +2805,7 @@ fun xalBuildLinuxDbgManifest(target: String, manifestPath: String, outElf: Strin
                     } else {
                         val compNs = sysTimeNs() - tComp0
                         val tLnk0 = sysTimeNs()
-                        if (!(xalPublishElfWithStage(elfBytes, outElf, stageInfo) != null)) {
+                        if (!((xalPublishElfWithStage(elfBytes, outElf, stageInfo)) != null)) {
                             xalFailStaged(stageInfo, "Failed to publish -g ELF64 atomically to " + outElf)
                         } else {
                             val lnkNs = sysTimeNs() - tLnk0

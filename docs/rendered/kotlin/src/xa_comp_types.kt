@@ -188,7 +188,7 @@ fun xaTypF64TestVars(stk: Any?, env: Any?, funs: Any?, mset: Any?, acc: Any?): A
                         !(isnot != null || tgt != null) -> {
                             return xaTypF64TestVars(rem, env, funs, mset, acc)
                         }
-                        (!(isAl != null) && (xaSbHasP(hn, env) != null || xaSbHasP(hn, funs) != null)) -> {
+                        (!(isAl != null) && ((xaSbHasP(hn, env)) != null || (xaSbHasP(hn, funs)) != null)) -> {
                             return xaTypF64TestVars(rem, env, funs, mset, acc)
                         }
                         isnot != null -> {
@@ -201,7 +201,7 @@ fun xaTypF64TestVars(stk: Any?, env: Any?, funs: Any?, mset: Any?, acc: Any?): A
                                 env,
                                 funs,
                                 mset,
-                                if (xaSbHasP(vn, env) != null && (xaSbHasP(vn, mset)) == null) Pair(Pair(vn, tgt), acc) else acc
+                                if ((xaSbHasP(vn, env)) != null && (xaSbHasP(vn, mset)) == null) Pair(Pair(vn, tgt), acc) else acc
                             )
                         }
                     }
@@ -236,7 +236,7 @@ fun xaTypPredRefineOne(tp: Any?, tgt: Any?): Any? {
         tgt == "f64" -> {
             if (tp == 1L ||
                 (stringp(tp) &&
-                    !(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num") != null))) {
+                    !((xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num")) != null))) {
                 return "dead"
             } else {
                 return "f64"
@@ -253,7 +253,7 @@ fun xaTypPredRefineOne(tp: Any?, tgt: Any?): Any? {
                 stringp(tp) == null -> {
                     return "int"
                 }
-                xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__") != null -> {
+                (xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) != null -> {
                     return "int"
                 }
                 else -> {
@@ -272,7 +272,7 @@ fun xaTypPredRefineOne(tp: Any?, tgt: Any?): Any? {
                 stringp(tp) == null -> {
                     return 1L
                 }
-                xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__") != null -> {
+                (xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) != null -> {
                     return 1L
                 }
                 else -> {
@@ -401,14 +401,14 @@ fun xaTypStructMatchAlwaysTrueP(test: Any?, env: Any?, state: Any?): Any? {
     } else {
         val vnm = pr.first
         val sn = pr.second
-        val hit = if (xaSbHasP(vnm, nth(3L, state)) != null) null else xaAvlGet(vnm, env)
+        val hit = if ((xaSbHasP(vnm, nth(3L, state))) != null) null else xaAvlGet(vnm, env)
         return (hit != null && hit.second == "struct:" + sn)
     }
 }
 
 // Applies float facts to the selected branch of a test, pruning unreachable `else` branches of `match` struct checks.
 fun xaTypF64TestEnv(test: Any?, truth: Any?, env: Any?, state: Any?): Any? {
-    if (truth == null && xaTypStructMatchAlwaysTrueP(test, env, state) != null) {
+    if (truth == null && (xaTypStructMatchAlwaysTrueP(test, env, state)) != null) {
         return null
     } else {
         return xaTypF64Refine(
@@ -477,7 +477,7 @@ fun xaGtypStructMatchAlwaysTrueP(test: Any?, env: Any?, state: Any?, subst: Any?
     } else {
         val vnm = pr.first
         val sn = pr.second
-        val hit = if (xaSbHasP(vnm, state[4]) != null) null else xaAvlGet(vnm, env.first)
+        val hit = if ((xaSbHasP(vnm, state[4])) != null) null else xaAvlGet(vnm, env.first)
         val cur = if (hit == null) null else xaGtypDeref(hit.second, subst)
         return (cur == "struct:" + sn || (pairp(cur) && cur.first == "g" && nth(1L, cur) == sn))
     }
@@ -486,7 +486,7 @@ fun xaGtypStructMatchAlwaysTrueP(test: Any?, env: Any?, state: Any?, subst: Any?
 // Applies float facts after resolving any substitutions already established by the test, and prunes
 // unreachable `else` branches of `match`-generated struct checks when the scrutinee already has that struct type.
 fun xaGtypF64TestEnv(test: Any?, truth: Any?, env: Any?, state: Any?, subst: Any?): Any? {
-    if (truth == null && xaGtypStructMatchAlwaysTrueP(test, env, state, subst) != null) {
+    if (truth == null && (xaGtypStructMatchAlwaysTrueP(test, env, state, subst)) != null) {
         return null
     } else {
         return xaGtypF64Refine(
@@ -634,7 +634,7 @@ fun xaTypCondLocalNeverNilP(test: Any?, env: Any?, state: Any?, defer: Any?): An
                 (defer != null &&
                     xaTypIsOptP(hit.second) != null &&
                     stypes != null &&
-                    xaSbHasP(" ?has_gen", stypes) != null)))
+                    (xaSbHasP(" ?has_gen", stypes)) != null)))
     }
 }
 
@@ -656,7 +656,7 @@ fun xaTypCondExprs(cls: Any?, env: Any?, state: Any?, acc: Any?, exh: Any?): Any
             val branch = xaTypF64TestEnv(test, true, env, state)
             val next = xaTypF64TestEnv(test, null, env, state)
             val nacc = if (branch != null) Pair(Pair(xaTypLastExpr(cl.second), branch.second), acc) else acc
-            if (next == null || xaTypCondCatchAllP(test, env, nth(5L, state)) != null) {
+            if (next == null || (xaTypCondCatchAllP(test, env, nth(5L, state))) != null) {
                 return reverse(nacc)
             } else {
                 return xaTypCondExprs(
@@ -664,7 +664,7 @@ fun xaTypCondExprs(cls: Any?, env: Any?, state: Any?, acc: Any?, exh: Any?): Any
                     next.second,
                     state,
                     nacc,
-                    (exh != null || xaTypCondLocalNeverNilP(test, env, state, null) != null)
+                    (exh != null || (xaTypCondLocalNeverNilP(test, env, state, null)) != null)
                 )
             }
         }
@@ -957,7 +957,7 @@ fun xaTypStypesHasRi64RefP(fname: Any?, body: Any?, stypes: Any?): Any? {
         xaTypBodyIsRawI64RefP(body) == null -> {
             return null
         }
-        (stypes != null && xaSbHasP(" ?ri64_tracked", stypes) != null) -> {
+        (stypes != null && (xaSbHasP(" ?ri64_tracked", stypes)) != null) -> {
             return (xaSbGetVal(" ?ri64ref:" + fname, stypes)) != null
         }
         else -> {
@@ -972,7 +972,7 @@ fun xaTypStypesHasRi64CtorP(fname: Any?, body: Any?, stypes: Any?): Any? {
         xaTypBodyIsRawI64CtorP(body) == null -> {
             return null
         }
-        (stypes != null && xaSbHasP(" ?ri64_tracked", stypes) != null) -> {
+        (stypes != null && (xaSbHasP(" ?ri64_tracked", stypes)) != null) -> {
             return (xaSbGetVal(" ?ri64ctor:" + fname, stypes)) != null
         }
         else -> {
@@ -1021,7 +1021,7 @@ fun xaTypEvalFnRet(hn: Any?, kstk: Any?, state: Any?): Any? {
         !(rt == 0L) -> {
             if ((nth(4L, state)) != null &&
                 rt == 1L &&
-                xaTypFnIsRawI64P(hn, nth(5L, state), nth(2L, state)) != null) {
+                (xaTypFnIsRawI64P(hn, nth(5L, state), nth(2L, state))) != null) {
                 return xaTypCont(0L, kstk, state)
             } else {
                 return xaTypCont(rt, kstk, state)
@@ -1055,7 +1055,7 @@ fun xaTypEvalCall(hn0: Any?, args: Any?, env: Any?, kstk: Any?, state: Any?): An
         (xaSbHasP(hn0, env)) != null -> {
             return xaTypCont(0L, kstk, state)
         }
-        xaSbHasP(hn0, nth(5L, state)) != null -> {
+        (xaSbHasP(hn0, nth(5L, state))) != null -> {
             val fhit = xaSbGetVal(hn0, nth(1L, state))
             val rt = if (fhit == null) 0L else fhit.second
             if (rt == 0L &&
@@ -1120,7 +1120,7 @@ fun xaTypEvalCall(hn0: Any?, args: Any?, env: Any?, kstk: Any?, state: Any?): An
                 (hn == "put" && argc == 3L) -> {
                     return xaTypEval(args.first, env, Pair(listOf(7L, args, env), kstk), state)
                 }
-                (xaStrIn(hn, "get", "map-get") != null && argc == 2L && xaRecKwLitP(nth(1L, args)) != null) -> {
+                ((xaStrIn(hn, "get", "map-get")) != null && argc == 2L && (xaRecKwLitP(nth(1L, args))) != null) -> {
                     return xaTypEval(args.first, env, Pair(listOf(15L, (nth(1L, nth(1L, args))).toString()), kstk), state)
                 }
                 (hn == "int" && argc == 1L) -> {
@@ -1129,7 +1129,7 @@ fun xaTypEvalCall(hn0: Any?, args: Any?, env: Any?, kstk: Any?, state: Any?): An
                 (argc == 2L && (hn == "+" || hn == "-" || hn == "*" || hn == "/")) -> {
                     return xaTypEval(args.first, env, Pair(listOf(9L, nth(1L, args), env), kstk), state)
                 }
-                xaVluBiP(hn, argc) != null -> {
+                (xaVluBiP(hn, argc)) != null -> {
                     return xaTypEval(
                         args.first,
                         env,
@@ -1194,7 +1194,7 @@ fun xaTypAnnWiden(d: Any?, `val`: Any?): Any? {
             }
         }
         d == "num" -> {
-            if (`val` == 1L || (stringp(`val`) && xaStrIn(`val`, "int", "num", "f64", "float") != null)) {
+            if (`val` == 1L || (stringp(`val`) && (xaStrIn(`val`, "int", "num", "f64", "float")) != null)) {
                 return "num"
             } else {
                 return `val`
@@ -1311,7 +1311,7 @@ fun xaTypEval(expr: Any?, env: Any?, kstk: Any?, state: Any?): Any? {
                     }
                     hn == "__xa_vec_lit" -> {
                         return xaTypCont(
-                            (xaTypNullaryAdtLiteral(args, nth(0L, state), nth(2L, state)) != null || "vec" != null),
+                            ((xaTypNullaryAdtLiteral(args, nth(0L, state), nth(2L, state))) != null || "vec" != null),
                             kstk,
                             state
                         )
@@ -1331,13 +1331,13 @@ fun xaTypEval(expr: Any?, env: Any?, kstk: Any?, state: Any?): Any? {
                             xaTrdynMspec(args) != null -> {
                                 return xaTypCont(0L, kstk, state)
                             }
-                            xaTypMfldHint(args, env, state) != null -> {
+                            (xaTypMfldHint(args, env, state)) != null -> {
                                 return xaTypCont(xaTypMfldHint(args, env, state), kstk, state)
                             }
-                            xaTypMfldCall(args, env) != null -> {
+                            (xaTypMfldCall(args, env)) != null -> {
                                 return xaTypEval(xaTypMfldCall(args, env), env, kstk, state)
                             }
-                            (pairp(args.second) && pairp(args.second.second) && xaCcCopyTagP(nth(2L, args)) != null) -> {
+                            (pairp(args.second) && pairp(args.second.second) && (xaCcCopyTagP(nth(2L, args))) != null) -> {
                                 return xaTypEval(nth(1L, nth(2L, args)), env, kstk, state)
                             }
                             pairp(args.second) -> {
@@ -1791,8 +1791,8 @@ fun xaTypInferRound(names: Any?, funs: Any?, ftypes: Any?, stypes: Any?, msets: 
 // argument position.
 fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
     when {
-        ((argc == 1L && xaStrIn(hn, "f32-vec-len", "f32-vec-sum") != null) ||
-            (argc == 2L && xaStrIn(hn, "f32-vec-dot", "f32-vec-add") != null)) -> {
+        ((argc == 1L && (xaStrIn(hn, "f32-vec-len", "f32-vec-sum")) != null) ||
+            (argc == 2L && (xaStrIn(hn, "f32-vec-dot", "f32-vec-add")) != null)) -> {
             return "f32-vec"
         }
         (argc == 2L && hn == "f32-vec-scale") -> {
@@ -1822,8 +1822,8 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
                 return 0L
             }
         }
-        ((argc == 1L && xaStrIn(hn, "i32-vec-len", "i32-vec-sum") != null) ||
-            (argc == 2L && xaStrIn(hn, "i32-vec-add", "i32-vec-dot") != null)) -> {
+        ((argc == 1L && (xaStrIn(hn, "i32-vec-len", "i32-vec-sum")) != null) ||
+            (argc == 2L && (xaStrIn(hn, "i32-vec-add", "i32-vec-dot")) != null)) -> {
             return "i32-vec"
         }
         ((argc == 2L && hn == "i32-vec-ref") || (argc == 3L && hn == "i32-vec-set")) -> {
@@ -1836,13 +1836,13 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
         (argc == 2L && hn == "i32-vec-make") -> {
             return 1L
         }
-        (argc == 1L && xaStrIn(hn, "u8-vec-len", "u8-vec-sum") != null) -> {
+        (argc == 1L && (xaStrIn(hn, "u8-vec-len", "u8-vec-sum")) != null) -> {
             return "u8-vec"
         }
         ((argc == 2L &&
-                xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at") != null) ||
+                (xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at")) != null) ||
             (argc == 3L &&
-                xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find") != null) ||
+                (xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find")) != null) ||
             (argc == 4L && hn == "u8-vec-fill")) -> {
             if (idx == 0L) {
                 return "u8-vec"
@@ -1879,7 +1879,7 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
                 }
             }
         }
-        (argc == 5L && xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range") != null) -> {
+        (argc == 5L && (xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range")) != null) -> {
             if (idx == 0L || idx == 2L) {
                 return "u8-vec"
             } else {
@@ -2008,11 +2008,11 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
 // Recognize the arity of each strbuf append for typing and ownership transfer.
 fun xaStrbufUpdateP(hn: Any?, argc: Any?): Any? {
     return ((argc == 2L &&
-            (xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!") != null ||
+            ((xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")) != null ||
                 xaWordPushP(hn) != null ||
                 xaWordPushfP(hn) != null)) ||
         (argc == (if (hn == "strbuf-push-backref!") 3L else 4L) &&
-            xaStrIn(hn, "strbuf-push-slice!", "strbuf-push-backref!") != null))
+            (xaStrIn(hn, "strbuf-push-slice!", "strbuf-push-backref!")) != null))
 }
 
 // Filters builtin signatures by initial byte before checking arity and argument position.
@@ -2030,10 +2030,10 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                         return "ext-bytes"
                     }
                     (argc == 2L &&
-                        xaStrIn(
+                        (xaStrIn(
                             hn, "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at",
                             "ext-bytes-i64-at", "ext-bytes-u64-at"
-                        ) != null) -> {
+                        )) != null) -> {
                         if (idx == 0L) {
                             return "ext-bytes"
                         } else {
@@ -2043,7 +2043,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     (argc == 2L && hn == "ext-bytes-eq") -> {
                         return "ext-bytes"
                     }
-                    (argc == 3L && xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str") != null) -> {
+                    (argc == 3L && (xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str")) != null) -> {
                         if (idx == 0L) {
                             return "ext-bytes"
                         } else {
@@ -2083,7 +2083,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                             }
                         }
                     }
-                    (argc == 4L && xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at") != null) -> {
+                    (argc == 4L && (xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")) != null) -> {
                         when {
                             idx == 0L -> {
                                 return "ext-bytes"
@@ -2150,18 +2150,18 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     }
                     ((hn == "fx-" && (argc == 1L || argc == 2L)) ||
                         (argc == 2L &&
-                            xaStrIn(
+                            (xaStrIn(
                                 hn, "fx+", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=",
                                 "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi"
-                            ) != null)) -> {
+                            )) != null)) -> {
                         return 1L
                     }
-                    ((argc == 1L && xaStrIn(hn, "f64sqrt", "f64->int", "f64->str", "f64->bits") != null) ||
-                        (argc == 2L && xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=") != null)) -> {
+                    ((argc == 1L && (xaStrIn(hn, "f64sqrt", "f64->int", "f64->str", "f64->bits")) != null) ||
+                        (argc == 2L && (xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")) != null)) -> {
                         return "f64"
                     }
-                    ((argc == 1L && xaStrIn(hn, "f64-vec-len", "f64-vec-sum") != null) ||
-                        (argc == 2L && xaStrIn(hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul") != null)) -> {
+                    ((argc == 1L && (xaStrIn(hn, "f64-vec-len", "f64-vec-sum")) != null) ||
+                        (argc == 2L && (xaStrIn(hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul")) != null)) -> {
                         return "f64-vec"
                     }
                     (argc == 2L && hn == "f64-vec-scale") -> {
@@ -2213,13 +2213,13 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
             }
             105L -> {
                 when {
-                    (argc == 1L && xaStrIn(hn, "i64-popcnt", "i64-ctz", "i64-clz") != null) -> {
+                    (argc == 1L && (xaStrIn(hn, "i64-popcnt", "i64-ctz", "i64-clz")) != null) -> {
                         return "int"
                     }
                     (argc == 2L && hn == "i64-vec-make") -> {
                         return 1L
                     }
-                    (argc == 1L && xaStrIn(hn, "i64-vec-len", "i64-vec-sum") != null) -> {
+                    (argc == 1L && (xaStrIn(hn, "i64-vec-len", "i64-vec-sum")) != null) -> {
                         return "i64-vec"
                     }
                     (argc == 2L && hn == "i64-vec-ref") -> {
@@ -2265,10 +2265,10 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     (argc == 1L && hn == "strbuf-new") -> {
                         return 1L
                     }
-                    (argc == 1L && xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!") != null) -> {
+                    (argc == 1L && (xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!")) != null) -> {
                         return "strbuf"
                     }
-                    xaStrbufUpdateP(hn, argc) != null -> {
+                    (xaStrbufUpdateP(hn, argc)) != null -> {
                         when {
                             idx == 0L -> {
                                 return "strbuf"
@@ -2276,7 +2276,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                             hn == "strbuf-push-i64!" -> {
                                 return 0L
                             }
-                            (idx == 1L && xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!") != null) -> {
+                            (idx == 1L && (xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")) != null) -> {
                                 return "str"
                             }
                             xaWordPushfP(hn) != null -> {
@@ -2292,7 +2292,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                         }
                     }
                     ((argc == 4L && hn == "bytes-find-byte-in") ||
-                        (argc == 3L && xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws") != null) ||
+                        (argc == 3L && (xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")) != null) ||
                         (argc == 2L && hn == "bytes-find-html-special")) -> {
                         if (idx == 0L) {
                             return "str"
@@ -2307,14 +2307,14 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                             return "str"
                         }
                     }
-                    (xaStrIn(hn, "string-append", "cat") != null ||
+                    ((xaStrIn(hn, "string-append", "cat")) != null ||
                         (argc == 2L && hn == "hmac-sha256") ||
                         (argc == 1L &&
-                            xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp") != null)) -> {
+                            (xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")) != null)) -> {
                         return "str"
                     }
-                    ((argc == 2L && xaStrIn(hn, "string-ref", "char-code-at", "byte") != null) ||
-                        (argc == 3L && xaStrIn(hn, "substring", "sub") != null)) -> {
+                    ((argc == 2L && (xaStrIn(hn, "string-ref", "char-code-at", "byte")) != null) ||
+                        (argc == 3L && (xaStrIn(hn, "substring", "sub")) != null)) -> {
                         if (idx == 0L) {
                             return "str"
                         } else {
@@ -2346,11 +2346,11 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     (argc == 2L && hn == "mod") -> {
                         return "int"
                     }
-                    ((argc == 1L && xaStrIn(hn, "map-len", "map-keys") != null) ||
+                    ((argc == 1L && (xaStrIn(hn, "map-len", "map-keys")) != null) ||
                         (argc == 2L &&
                             (hn == "map-merge" ||
-                                (idx == 0L && xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del") != null))) ||
-                        (argc == 3L && idx == 0L && xaStrIn(hn, "map-put", "map-get-or", "get-or") != null) ||
+                                (idx == 0L && (xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del")) != null))) ||
+                        (argc == 3L && idx == 0L && (xaStrIn(hn, "map-put", "map-get-or", "get-or")) != null) ||
                         (argc == 3L && idx == 2L && hn == "map-fold")) -> {
                         return "map"
                     }
@@ -2362,12 +2362,12 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
             112L -> {
                 when {
                     ((argc == 1L && hn == "pvec-len") ||
-                        (argc == 2L && idx == 0L && xaStrIn(hn, "pvec-ref", "pvec-push") != null) ||
-                        (argc == 3L && idx == 0L && xaStrIn(hn, "pvec-set", "pvec-get-or") != null)) -> {
+                        (argc == 2L && idx == 0L && (xaStrIn(hn, "pvec-ref", "pvec-push")) != null) ||
+                        (argc == 3L && idx == 0L && (xaStrIn(hn, "pvec-set", "pvec-get-or")) != null)) -> {
                         return "pvec"
                     }
                     ((argc == 2L && idx == 1L && hn == "pvec-ref") ||
-                        (argc == 3L && idx == 1L && xaStrIn(hn, "pvec-set", "pvec-get-or") != null)) -> {
+                        (argc == 3L && idx == 1L && (xaStrIn(hn, "pvec-set", "pvec-get-or")) != null)) -> {
                         return 1L
                     }
                     (argc == 2L && idx == 1L && hn == "pmap-vec") -> {
@@ -2474,13 +2474,13 @@ fun xaTypChkTestOnly(test: Any?, env: Any?, exp: Any?, state: Any?): Any? {
     if (exp == 0L) {
         return true
     } else {
-        val tr = if (xaTypCondCatchAllP(test, env, nth(5L, state)) != null) "bool" else xaTypEval(test, env, null, state)
+        val tr = if ((xaTypCondCatchAllP(test, env, nth(5L, state))) != null) "bool" else xaTypEval(test, env, null, state)
         val vt = if (xaTypIsOptP(tr) != null) xaTypOptInner(tr) else tr
         when {
             (tr == "nil" || tr == "__err__") -> {
                 return true
             }
-            xaTypCompatP(vt, exp) != null -> {
+            (xaTypCompatP(vt, exp)) != null -> {
                 return true
             }
             else -> {
@@ -2520,7 +2520,7 @@ fun xaTypChkCondCls(cls: Any?, env: Any?, exp: Any?, stk: Any?, state: Any?, exh
                     testStk
                 }
             }
-            if (next == null || xaTypCondCatchAllP(test, env, nth(5L, state)) != null) {
+            if (next == null || (xaTypCondCatchAllP(test, env, nth(5L, state))) != null) {
                 return bodyStk
             } else {
                 return xaTypChkCondCls(
@@ -2529,7 +2529,7 @@ fun xaTypChkCondCls(cls: Any?, env: Any?, exp: Any?, stk: Any?, state: Any?, exh
                     exp,
                     bodyStk,
                     state,
-                    (exh != null || xaTypCondLocalNeverNilP(test, env, state, true) != null)
+                    (exh != null || (xaTypCondLocalNeverNilP(test, env, state, true)) != null)
                 )
             }
         }
@@ -2572,7 +2572,7 @@ fun xaTypOptDeferP(ta: Any?, exp: Any?, stypes: Any?): Any? {
     return (xaTypOptLikeP(ta) != null &&
         (xaTypOptLikeP(exp) != null || exp == "nil" || exp == "bool" || exp == "list") &&
         stypes != null &&
-        xaSbHasP(" ?has_gen", stypes) != null)
+        (xaSbHasP(" ?has_gen", stypes)) != null)
 }
 
 // Recognizes both nullable runtime descriptor forms: the `"opt:<inner>"` string and the `(opt . inner)` pair.
@@ -2590,7 +2590,7 @@ fun xaTypChkFnArgs(hn: Any?, args: Any?, ptypes: Any?, env: Any?, state: Any?): 
             return xaTypChkFnArgs(hn, args.second, ptypes.second, env, state)
         } else {
             val ta = xaTypInferVal(args.first, env, state)
-            if (xaTypCompatP(ta, tk) != null || xaTypOptDeferP(ta, tk, nth(2L, state)) != null) {
+            if ((xaTypCompatP(ta, tk)) != null || (xaTypOptDeferP(ta, tk, nth(2L, state))) != null) {
                 return xaTypChkFnArgs(hn, args.second, ptypes.second, env, state)
             } else {
                 error("Type error in " + state.first + ": argument to " + hn + " expected " + xaTypName(tk) + ", got " + xaTypName(ta))
@@ -2705,7 +2705,7 @@ fun xaTypNullElseEnv(test: Any?, env: Any?, state: Any?): Any? {
         if (bn == "null" && unshad != null) {
             val vn = (nth(1L, test)).toString()
             val mset = nth(4L, state)
-            val cur = if (xaSbHasP(vn, mset) != null) 0L else xaTypEnvGet(vn, env)
+            val cur = if ((xaSbHasP(vn, mset)) != null) 0L else xaTypEnvGet(vn, env)
             if (stringp(cur) && cur.size >= 5L && sub(cur, 0L, 4L) == "opt:") {
                 return xaAvlPut(vn, xaTypUnwrapOptStr(cur), env)
             } else {
@@ -2744,7 +2744,7 @@ fun xaTypPairpEnvLoop(stk: Any?, env: Any?, state: Any?): Any? {
                 val cur = xaTypEnvGet(vn, env)
                 return xaTypPairpEnvLoop(
                     rem,
-                    if (unshad == null || xaSbHasP(vn, mset) != null || cur == "pair" || cur == "list") env else xaAvlPut(vn, "pair", env),
+                    if (unshad == null || (xaSbHasP(vn, mset)) != null || cur == "pair" || cur == "list") env else xaAvlPut(vn, "pair", env),
                     state
                 )
             }
@@ -2759,7 +2759,7 @@ fun xaTypPairpEnvLoop(stk: Any?, env: Any?, state: Any?): Any? {
 // `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 fun xaTypChkBiArgs(hn: Any?, argc: Any?, args: Any?, idx: Any?, env: Any?, state: Any?): Any? {
     when {
-        (idx == 0L && xaVluBiP(hn, argc) != null) -> {
+        (idx == 0L && (xaVluBiP(hn, argc)) != null) -> {
             return xaVluMonoChkBi(hn, argc, args, env, state)
         }
         args == null -> {
@@ -2770,14 +2770,14 @@ fun xaTypChkBiArgs(hn: Any?, argc: Any?, args: Any?, idx: Any?, env: Any?, state
             when {
                 !(tk == 0L) -> {
                     val ta = xaTypInferVal(args.first, env, state)
-                    val ok = if (hn == "symbol-to-string" && argc == 1L) (xaTypCompatP(ta, "sym") != null || xaTypCompatP(ta, "bool") != null) else xaTypCompatP(ta, tk)
+                    val ok = if (hn == "symbol-to-string" && argc == 1L) ((xaTypCompatP(ta, "sym")) != null || (xaTypCompatP(ta, "bool")) != null) else xaTypCompatP(ta, tk)
                     if (ok != null) {
                         return xaTypChkBiArgs(hn, argc, args.second, idx + 1L, env, state)
                     } else {
                         error("Type error in " + state.first + ": argument to " + hn + " expected " + xaTypName(tk) + ", got " + xaTypName(ta))
                     }
                 }
-                xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=") != null -> {
+                (xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=")) != null -> {
                     val ta = xaTypInferVal(args.first, env, state)
                     if (xaTypNonNumP(ta) != null) {
                         error("Type error in " + state.first + ": argument to " + hn + " expected numeric, got " + xaTypName(ta))
@@ -2812,10 +2812,10 @@ fun xaTypChkRet(expr: Any?, env: Any?, exp: Any?, state: Any?): Any? {
             tr == "__err__" -> {
                 return true
             }
-            xaTypCompatP(tr, exp) != null -> {
+            (xaTypCompatP(tr, exp)) != null -> {
                 return true
             }
-            xaTypOptDeferP(tr, exp, nth(2L, state)) != null -> {
+            (xaTypOptDeferP(tr, exp, nth(2L, state))) != null -> {
                 return true
             }
             else -> {
@@ -2837,7 +2837,7 @@ fun xaTypChkCall(hn: Any?, args: Any?, expr: Any?, env: Any?, exp: Any?, rem: An
                 fhit != null -> {
                     val ptypes = fhit.first
                     if (xaListLen(args) == xaListLen(ptypes) &&
-                        (xaRestAnyP(nth(2L, state)) != null && xaSbGet(" ?rest:" + hn, nth(2L, state)) != null) == null) {
+                        ((xaRestAnyP(nth(2L, state))) != null && (xaSbGet(" ?rest:" + hn, nth(2L, state))) != null) == null) {
                         xaTypChkFnArgs(hn, args, ptypes, env, state)
                     } else {
                         true
@@ -2868,10 +2868,10 @@ fun xaTypChkSetq(args: Any?, env: Any?, exp: Any?, rem: Any?, state: Any?): Any?
     val trhs = xaTypInferVal(rhs, env, state)
     val tv = if (pairp(args) && symbolp(args.first)) xaTypEnvGet(args.first.toString(), env) else 0L
     when {
-        (!(tv == 0L) && !(xaTypCompatP(trhs, tv) != null)) -> {
+        (!(tv == 0L) && !((xaTypCompatP(trhs, tv)) != null)) -> {
             error("Type error in " + state.first + ": setq expected " + xaTypName(tv) + ", got " + xaTypName(trhs))
         }
-        (!(exp == 0L) && !(xaTypCompatP(trhs, exp) != null)) -> {
+        (!(exp == 0L) && !((xaTypCompatP(trhs, exp)) != null)) -> {
             error("Type error in " + state.first + ": return expected " + xaTypName(exp) + ", got " + xaTypName(trhs))
         }
         else -> {
@@ -2908,8 +2908,8 @@ fun xaTypChkLoop(stk: Any?, state: Any?): Any? {
         val env = nth(1L, item)
         val exp = nth(2L, item)
         if (pairp(expr) == null) {
-            if (xaNtChkSymVal(expr, env, nth(2L, state)) != null &&
-                (exp == 0L || xaTypChkRet(expr, env, exp, state) != null)) {
+            if ((xaNtChkSymVal(expr, env, nth(2L, state))) != null &&
+                (exp == 0L || (xaTypChkRet(expr, env, exp, state)) != null)) {
                 return xaTypChkLoop(rem, state)
             } else {
                 return null
@@ -2922,7 +2922,7 @@ fun xaTypChkLoop(stk: Any?, state: Any?): Any? {
             } else {
                 when (hd) {
                     "quote" -> {
-                        if (exp == 0L || xaTypChkRet(expr, env, exp, state) != null) {
+                        if (exp == 0L || (xaTypChkRet(expr, env, exp, state)) != null) {
                             return xaTypChkLoop(rem, state)
                         } else {
                             return null
@@ -2945,7 +2945,7 @@ fun xaTypChkLoop(stk: Any?, state: Any?): Any? {
                         return xaTypChkLoop(xaTypChkPushSeq(args.second.second, nenv, exp, s1), state)
                     }
                     "lambda" -> {
-                        if (xaTypChkRet(expr, env, exp, state) != null) {
+                        if ((xaTypChkRet(expr, env, exp, state)) != null) {
                             val lh = xaParseLambdaHdr(args)
                             val nenv = xaTypEnvShadow(nth(1L, lh), env)
                             return xaTypChkLoop(xaTypChkPushAll0(nth(4L, lh), nenv, rem), state)
@@ -2988,7 +2988,7 @@ fun xaTypChkLoop(stk: Any?, state: Any?): Any? {
                         return xaTypChkLoop(s3, state)
                     }
                     "and", "or" -> {
-                        if (xaTypChkRet(expr, env, exp, state) != null) {
+                        if ((xaTypChkRet(expr, env, exp, state)) != null) {
                             return xaTypChkLoop(xaTypChkShortCircuit(args, hd == "and", env, rem, state), state)
                         } else {
                             return null
@@ -3038,7 +3038,7 @@ fun xaTypChkLoop(stk: Any?, state: Any?): Any? {
                         if (hn.length > 0L && hn[0] == 95L) {
                             when {
                                 hn == "__xa_vec_lit" -> {
-                                    if (xaTypChkRet(expr, env, exp, state) != null) {
+                                    if ((xaTypChkRet(expr, env, exp, state)) != null) {
                                         return xaTypChkLoop(rem, state)
                                     } else {
                                         return null
@@ -3060,13 +3060,13 @@ fun xaTypChkLoop(stk: Any?, state: Any?): Any? {
                                             return xaTypChkLoop(rem, state)
                                         }
                                         xaGtypMfldSpec(args) != null -> {
-                                            if (xaTypChkRet(expr, env, exp, state) != null) {
+                                            if ((xaTypChkRet(expr, env, exp, state)) != null) {
                                                 return xaTypChkLoop(rem, state)
                                             } else {
                                                 return null
                                             }
                                         }
-                                        (pairp(args.second) && pairp(args.second.second) && xaCcCopyTagP(nth(2L, args)) != null) -> {
+                                        (pairp(args.second) && pairp(args.second.second) && (xaCcCopyTagP(nth(2L, args))) != null) -> {
                                             return xaTypChkLoop(Pair(listOf(nth(1L, nth(2L, args)), env, exp), rem), state)
                                         }
                                         pairp(args.second) -> {
@@ -3304,7 +3304,7 @@ fun xaGtypOrAdd(m: Any?, acc: Any?): Any? {
         (pairp(m) && m.first == "or") -> {
             return xaGtypOrAddList(nth(1L, m), acc)
         }
-        xaGtypOrMemberP(m, acc.first) != null -> {
+        (xaGtypOrMemberP(m, acc.first)) != null -> {
             return acc
         }
         else -> {
@@ -3466,7 +3466,7 @@ fun xaGtypNoLenP(t0: Any?): Any? {
         (pairp(t0) && t0.first == "fn") ||
         (pairp(t0) &&
             (t0.first == "g" || t0.first == "m") &&
-            xaStrIn(nth(1L, t0), "pid", "future") != null))
+            (xaStrIn(nth(1L, t0), "pid", "future")) != null))
 }
 
 // Tests whether any member of a closed union carries no length or index, so an un-narrowed union never
@@ -3501,7 +3501,7 @@ fun xaGtypOrNonIdxP(ms: Any?): Any? {
         }
         (pairp(ms.first) &&
             ms.first.first == "tp" &&
-            !(xaStrIn(
+            !((xaStrIn(
                 xaGtypTpRefKind(ms.first),
                 "vec",
                 "str",
@@ -3513,7 +3513,7 @@ fun xaGtypOrNonIdxP(ms: Any?): Any? {
                 "f32-vec",
                 "i32-vec",
                 "u8-vec"
-            ) != null) &&
+            )) != null) &&
             !(stringp(xaGtypTpRefKind(ms.first)) && xaTypIsStructP(xaGtypTpRefKind(ms.first)) != null)) -> {
             return true
         }
@@ -3649,7 +3649,7 @@ fun xaGtypEffAddUniq(xs: Any?, acc: Any?): Any? {
         xs == null -> {
             return acc
         }
-        xaGtypEffVarMemP(xs.first, acc) != null -> {
+        (xaGtypEffVarMemP(xs.first, acc)) != null -> {
             return xaGtypEffAddUniq(xs.second, acc)
         }
         else -> {
@@ -3688,7 +3688,7 @@ fun xaGtypSubstEffLoop(evs: Any?, tmap: Any?, mask: Any?, acc: Any?): Any? {
                 evs.second,
                 tmap,
                 mask,
-                if (xaGtypEffVarMemP(ev, acc) != null) acc else Pair(ev, acc)
+                if ((xaGtypEffVarMemP(ev, acc)) != null) acc else Pair(ev, acc)
             )
         }
     }
@@ -3754,7 +3754,7 @@ fun xaGtypSymType(low: Any?, st0: Any?): Any? {
         (xaNtCodeOfRaw(sym(low), st0)) != null -> {
             return xaNtNormCode(sym(low), st0)
         }
-        (xaNumPrimNameP(low) != null && xaTdeclAnyP(low, st0) != null) -> {
+        (xaNumPrimNameP(low) != null && (xaTdeclAnyP(low, st0)) != null) -> {
             return "struct:" + low
         }
         else -> {
@@ -3832,7 +3832,7 @@ fun xaGtypRawEval(rawt: Any?, tmap: Any?, st0: Any?, kstk: Any?): Any? {
                         (xaTparamShadowedP(low, st0, true)) == null -> {
                             return xaGtypRawCont(listOf("tp", low), tmap, st0, kstk)
                         }
-                        xaGtypLrSlotP(kstk, st0) != null -> {
+                        (xaGtypLrSlotP(kstk, st0)) != null -> {
                             return xaGtypRawCont(xaGtypLrTerm(low, tmap), tmap, st0, kstk)
                         }
                         else -> {
@@ -4103,7 +4103,7 @@ fun xaGtypLrKey(nm: Any?): Any? {
 
 // Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
 fun xaGtypLrPlain(k: Any?): Any? {
-    if (stringp(k) && k.size > 5L && stringEqAt(k, 0L, " ?lr:") != null) {
+    if (stringp(k) && k.size > 5L && (stringEqAt(k, 0L, " ?lr:")) != null) {
         return sub(k, 5L, k.size)
     } else {
         return k
@@ -4229,7 +4229,7 @@ fun xaGtypTparamRole(hs: Any?, idx: Any?, st0: Any?): Any? {
 // Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT.
 fun xaGtypTmRoleItems(tm: Any?): Any? {
     return xaVecnRolesPushArgs(
-        if (nth(3L, tm) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm),
+        if ((nth(3L, tm)) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm),
         null
     )
 }
@@ -4391,7 +4391,7 @@ fun xaGtypVariantBottom(params: Any?, used: Any?, tmap: Any?): Any? {
         return xaGtypVariantBottom(
             params.second,
             used,
-            if (xaSbHasP(params.first, used) != null) tmap else xaAvlPut(params.first, "__err__", tmap)
+            if ((xaSbHasP(params.first, used)) != null) tmap else xaAvlPut(params.first, "__err__", tmap)
         )
     }
 }
@@ -5182,12 +5182,12 @@ fun xaGtypHetOblCollect(ts: Any?, subst: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val d = xaGtypDeref(ts.first, subst)
-        if (xaGtypEffClaimNegP(d, subst) != null) {
+        if ((xaGtypEffClaimNegP(d, subst)) != null) {
             val r = xaGtypResolveEval(d, subst, null)
             return xaGtypHetOblCollect(
                 ts.second,
                 subst,
-                if (xaGtypOrMemberP(r, acc) != null) acc else Pair(r, acc)
+                if ((xaGtypOrMemberP(r, acc)) != null) acc else Pair(r, acc)
             )
         } else {
             return xaGtypHetOblCollect(ts.second, subst, acc)
@@ -5201,7 +5201,7 @@ fun xaGtypHetOblUnion(a: Any?, b: Any?): Any? {
         b == null -> {
             return a
         }
-        xaGtypOrMemberP(b.first, a) != null -> {
+        (xaGtypOrMemberP(b.first, a)) != null -> {
             return xaGtypHetOblUnion(a, b.second)
         }
         else -> {
@@ -5218,7 +5218,7 @@ fun xaGtypHetDistinct(ts: Any?, subst: Any?, acc: Any?, n: Any?): Any? {
     } else {
         val d = xaGtypDeref(ts.first, subst)
         when {
-            xaGtypOrMemberP(d, acc) != null -> {
+            (xaGtypOrMemberP(d, acc)) != null -> {
                 return xaGtypHetDistinct(ts.second, subst, acc, n)
             }
             n >= xaGtypOrLim() -> {
@@ -5298,7 +5298,7 @@ fun xaGtypHetListElemsP(h: Any?): Any? {
 // Tests whether a dereferenced element type is a closed union or a nullable closed union.
 fun xaGtypOrElemTypeP(d: Any?, subst: Any?): Any? {
     return (xaGtypOrP(d) != null ||
-        (pairp(d) && d.first == "?" && xaGtypOrP(xaGtypDeref(nth(1L, d), subst)) != null))
+        (pairp(d) && d.first == "?" && (xaGtypOrP(xaGtypDeref(nth(1L, d), subst))) != null))
 }
 
 // True when a heterogeneous list literal type meets `(list E)` with a closed-union element `E`: the unifier
@@ -5307,7 +5307,7 @@ fun xaGtypHetOrElemP(h: Any?, g: Any?, subst: Any?): Any? {
     return (xaGtypHetListElemsP(h) != null &&
         nth(1L, g) == "list" &&
         xaListLen(nth(2L, g)) == 1L &&
-        xaGtypOrElemTypeP(xaGtypDeref((nth(2L, g)).first, subst), subst) != null)
+        (xaGtypOrElemTypeP(xaGtypDeref((nth(2L, g)).first, subst), subst)) != null)
 }
 
 // Branch join of two heterogeneous list types: the result records the element types of both sides, or none
@@ -5350,7 +5350,7 @@ fun xaGtypEvarsSubsetP(evs1: Any?, evs2: Any?): Any? {
         pairp(evs1.first) -> {
             return xaGtypEvarsSubsetP(evs1.second, evs2)
         }
-        xaStrInListP(evs1.first, evs2) != null -> {
+        (xaStrInListP(evs1.first, evs2)) != null -> {
             return xaGtypEvarsSubsetP(evs1.second, evs2)
         }
         else -> {

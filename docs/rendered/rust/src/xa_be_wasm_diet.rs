@@ -9087,8 +9087,7 @@ fn xa_be_wasm_exps_fix_p(exps: Val, fns: Val) -> Val {
 }
 
 /// Find AIR-L function named `nm` in list `fns`, or nil.
-// local
-fn xa_be_wasm_find_fn(nm: Val, fns: Val) -> Val {
+pub fn xa_be_wasm_find_fn(nm: Val, fns: Val) -> Val {
     if fns.is_none() {
         None
     } else if (xa_air_fn_name(head(fns)).to_string() == nm) {

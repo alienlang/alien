@@ -52,7 +52,7 @@ fun xalTaExpandTypeBudget(ty: Any?, taenv: Any?, subst: Any?, active: Any?, dept
             xalProperListP(ty) != null &&
             symbolp(ty.first) &&
             ty.first != null &&
-            !(xalnTagP(ty, true) != null)) -> {
+            !((xalnTagP(ty, true)) != null)) -> {
             val hd = ty.first
             val args = ty.second
             val n = xalProperListLen(args)
@@ -609,7 +609,7 @@ fun xalTaValidateAll(aorder: Any?, amap: Any?, baseTmap: Any?, allTmap: Any?): A
                 if (et != null &&
                     !(et == true) &&
                     !(et == "_") &&
-                    xalTypeExprPWithEff(et, xalTmapWithTparams(baseTmap, vtps), epset, true, null) != null) {
+                    (xalTypeExprPWithEff(et, xalTmapWithTparams(baseTmap, vtps), epset, true, null)) != null) {
                     xalTaValidateAll(aorder.second, amap, baseTmap, allTmap)
                 } else {
                     Pair(null, "Type error: invalid target type in type alias " + aname.toString())
@@ -672,7 +672,7 @@ fun xalTaRwFormsLoop(forms: Any?, amap: Any?, allTmap: Any?, wave1Tmap: Any?, ac
                     }
                 }
                 (hn == "def" || hn == "def-" || hn == "defun" || hn == "defun-local") -> {
-                    if (xalProperListLen(f) < 4L || !(xalProperListP(nth(2L, f)) != null)) {
+                    if (xalProperListLen(f) < 4L || !((xalProperListP(nth(2L, f))) != null)) {
                         return xalTaRwFormsLoop(forms.second, amap, allTmap, wave1Tmap, Pair(f, acc))
                     } else {
                         return xalLetOk(
@@ -862,14 +862,14 @@ fun xalVerifyPurityWithParsed(parsed: Any?, tmap: Any?, fnTmap: Any?, allowed: A
                     drec[10] != null -> {
                         return Pair(null, drec[10])
                     }
-                    !(xalCheckOptTypesValidEffP(drec[3], localFnTmap, epset, true, null) != null &&
-                        (drec[4] == null || xalTypeExprPWithEff(drec[4], localFnTmap, epset, true, null) != null)) -> {
+                    !((xalCheckOptTypesValidEffP(drec[3], localFnTmap, epset, true, null)) != null &&
+                        (drec[4] == null || (xalTypeExprPWithEff(drec[4], localFnTmap, epset, true, null)) != null)) -> {
                         return Pair(null, "invalid type annotation in defun " + drec[0].toString())
                     }
-                    (hasRest != null && xalParamDupCiP(drec[1], stringDowncase(restName.toString())) != null) -> {
+                    (hasRest != null && (xalParamDupCiP(drec[1], stringDowncase(restName.toString()))) != null) -> {
                         return Pair(null, "Type error: duplicate &rest parameter " + restName.toString() + " in defun " + drec[0].toString())
                     }
-                    (hasRest != null && restTy != null && !(xalRestListTypeP(restTy, localFnTmap, epset) != null)) -> {
+                    (hasRest != null && restTy != null && !((xalRestListTypeP(restTy, localFnTmap, epset)) != null)) -> {
                         return Pair(null, "Type error: invalid &rest parameter type in defun " + drec[0].toString())
                     }
                     drec[9] == "effect" -> {
@@ -906,7 +906,7 @@ fun xalVerifyPurityWithParsed(parsed: Any?, tmap: Any?, fnTmap: Any?, allowed: A
                 val seps = if (srec.size >= 6L) srec[5] else null
                 val sepset = if (seps == null) null else xalModStrListToMap(seps, emptyMap())
                 when {
-                    !(xalCheckOptTypesValidEffP(srec[2], tm2, sepset, null, null) != null) -> {
+                    !((xalCheckOptTypesValidEffP(srec[2], tm2, sepset, null, null)) != null) -> {
                         return Pair(null, "invalid type annotation in struct " + srec[0].toString())
                     }
                     !(xalOptTypesPureOkP(srec[2]) != null) -> {
@@ -923,7 +923,7 @@ fun xalVerifyPurityWithParsed(parsed: Any?, tmap: Any?, fnTmap: Any?, allowed: A
                 val deps = if (darec.size >= 4L) darec[3] else null
                 val depset = if (deps == null) null else xalModStrListToMap(deps, emptyMap())
                 when {
-                    !(xalCheckVariantsTypesValidEffP(darec[1], tm2, depset) != null) -> {
+                    !((xalCheckVariantsTypesValidEffP(darec[1], tm2, depset)) != null) -> {
                         return Pair(null, "invalid type annotation in data " + darec[0].toString())
                     }
                     !(xalVariantsTypesPureOkP(darec[1]) != null) -> {
@@ -1183,9 +1183,9 @@ fun xalCollectParsedLoop(parsed: List<Any?>, defuns: List<Any?>, tdecls: List<An
                 )
             }
             (pairp(f) &&
-                (xalnTagP(f, "law") != null ||
-                    xalnTagP(f, "bidi-law") != null ||
-                    xalnTagP(f, "verify-theorem") != null) &&
+                ((xalnTagP(f, "law")) != null ||
+                    (xalnTagP(f, "bidi-law")) != null ||
+                    (xalnTagP(f, "verify-theorem")) != null) &&
                 xalProperListLen(f) >= 5L &&
                 symbolp(cadr(f))) -> {
                 return xalCollectParsedLoop(
@@ -1202,9 +1202,9 @@ fun xalCollectParsedLoop(parsed: List<Any?>, defuns: List<Any?>, tdecls: List<An
                 )
             }
             (pairp(f) &&
-                (xalnTagP(f, "export") != null ||
-                    xalnTagP(f, "extern-c") != null ||
-                    xalnTagP(f, "export-c") != null)) -> {
+                ((xalnTagP(f, "export")) != null ||
+                    (xalnTagP(f, "extern-c")) != null ||
+                    (xalnTagP(f, "export-c")) != null)) -> {
                 return xalCollectParsedLoop(
                     parsed.second, defuns, tdecls, laws, topOther, defMap, structMap, dataMap,
                     variantMap, sopMap
@@ -1230,7 +1230,7 @@ fun xalCollectParsedLoop(parsed: List<Any?>, defuns: List<Any?>, tdecls: List<An
 
 // Prepends an element to a small list only if it is not already present.
 fun <A> xalAddUniq(x: A, xs: List<A>): List<A> {
-    if (member(x, xs) != null) {
+    if ((member(x, xs)) != null) {
         return xs
     } else {
         return Pair(x, xs)
@@ -1374,7 +1374,7 @@ fun xalSccScan(stack: Any?, cg: Any?, seen: Any?, active: Any?, candidates: Any?
                         active.second,
                         candidates.second,
                         preorder,
-                        if (member(item, cg[item]) != null) (cyclic + (item to "self")) else cyclic
+                        if ((member(item, cg[item])) != null) (cyclic + (item to "self")) else cyclic
                     )
                 }
                 else -> {
@@ -1419,7 +1419,7 @@ fun xalSccScan(stack: Any?, cg: Any?, seen: Any?, active: Any?, candidates: Any?
 // A root whose callees are all leaves cannot be in a component with a cycle.
 fun xalSccNonterminalEdgeP(edges: Any?, cg: Any?): Any? {
     return (edges != null &&
-        (cg.containsKey(edges.first) || xalSccNonterminalEdgeP(edges.second, cg) != null))
+        (cg.containsKey(edges.first) || (xalSccNonterminalEdgeP(edges.second, cg)) != null))
 }
 
 // Launches Gabow SCC scans from each unvisited function that has at least one non-leaf callee.
@@ -1429,7 +1429,7 @@ fun xalFindCyclesLoop(defuns: Any?, cg: Any?, seen: Any?, cyclic: Any?): Any? {
     } else {
         val fn = defuns.first[0]
         val outgoing = cg[fn]
-        if (!seen.containsKey(fn) && xalSccNonterminalEdgeP(outgoing, cg) != null) {
+        if (!seen.containsKey(fn) && (xalSccNonterminalEdgeP(outgoing, cg)) != null) {
             val entry = Pair(fn, 1L)
             val scan = xalSccScan(
                 listOf(outgoing, fn),
@@ -1787,7 +1787,7 @@ fun xalZeroLitP(expr: Any?, isFx: Any?): Any? {
 
 // Confirms a divisor is a compile-time nonzero integer literal so unboxed Int lowering cannot divide by zero.
 fun xalNonzeroLitP(expr: Any?, isFx: Any?): Any? {
-    return (numberp(expr) && !(xalZeroLitP(expr, isFx) != null))
+    return (numberp(expr) && !((xalZeroLitP(expr, isFx)) != null))
 }
 
 // Recognizes integer arithmetic/bitwise operators that strictly accept two arguments.
@@ -1931,8 +1931,8 @@ fun xalPureIntCondP(expr: Any?, vars: Any?): Any? {
         symbolp(expr.first) &&
         xalIntCmpOpP(expr.first) != null &&
         xalProperListLen(expr) == 3L &&
-        xalPureIntExprP(nth(1L, expr), vars) != null &&
-        xalPureIntExprP(nth(2L, expr), vars) != null)
+        (xalPureIntExprP(nth(1L, expr), vars)) != null &&
+        (xalPureIntExprP(nth(2L, expr), vars)) != null)
 }
 
 // Verifies that every argument expression in an integer operator call is pure-Int.
@@ -1941,7 +1941,7 @@ fun xalPureIntArgsP(args: Any?, vars: Any?): Any? {
         args == null -> {
             return true
         }
-        xalPureIntExprP(args.first, vars) != null -> {
+        (xalPureIntExprP(args.first, vars)) != null -> {
             return xalPureIntArgsP(args.second, vars)
         }
         else -> {
@@ -1959,7 +1959,7 @@ fun xalPureIntBindsP(binds: Any?, vars: Any?, seqP: Any?): Any? {
         val lp = if (pairp(b) && xalProperListLen(b) == 2L) xalLetLhsParts(b.first) else null
         if (lp != null &&
             (lp[1] == null || xalScalarKind(lp[2]) == "int") &&
-            xalPureIntExprP(cadr(b), vars) != null) {
+            (xalPureIntExprP(cadr(b), vars)) != null) {
             return xalPureIntBindsP(binds.second, if (seqP != null) Pair(lp[0], vars) else vars, seqP)
         } else {
             return Pair(null, null)
@@ -2002,30 +2002,30 @@ fun xalPureIntExprP(expr: Any?, vars: Any?): Any? {
             when {
                 xalDivOpP(hd) != null -> {
                     return (len == 3L &&
-                        xalNonzeroLitP(nth(2L, expr), xalFxDivOpP(hd)) != null &&
-                        xalPureIntExprP(nth(1L, expr), vars) != null)
+                        (xalNonzeroLitP(nth(2L, expr), xalFxDivOpP(hd))) != null &&
+                        (xalPureIntExprP(nth(1L, expr), vars)) != null)
                 }
                 xalIntBinOnlyOpP(hd) != null -> {
-                    return (len == 3L && xalPureIntArgsP(expr.second, vars) != null)
+                    return (len == 3L && (xalPureIntArgsP(expr.second, vars)) != null)
                 }
                 xalIntArithOpP(hd) != null -> {
-                    return (len >= 2L && xalPureIntArgsP(expr.second, vars) != null)
+                    return (len >= 2L && (xalPureIntArgsP(expr.second, vars)) != null)
                 }
                 (hd == "if" && len == 4L) -> {
-                    return (xalPureIntCondP(nth(1L, expr), vars) != null &&
-                        xalPureIntExprP(nth(2L, expr), vars) != null &&
-                        xalPureIntExprP(nth(3L, expr), vars) != null)
+                    return ((xalPureIntCondP(nth(1L, expr), vars)) != null &&
+                        (xalPureIntExprP(nth(2L, expr), vars)) != null &&
+                        (xalPureIntExprP(nth(3L, expr), vars)) != null)
                 }
                 ((hd == "let" || hd == "par-let") && len == 3L && xalProperListP(cadr(expr)) != null) -> {
-                    return (xalLetBindsNoDupP(cadr(expr), emptyMap()) != null &&
-                        run {
+                    return ((xalLetBindsNoDupP(cadr(expr), emptyMap())) != null &&
+                        (run {
                             val rb = xalPureIntBindsP(cadr(expr), vars, null)
-                            (rb.first != null && xalPureIntExprP(nth(2L, expr), xalBindNames(cadr(expr), vars)) != null)
-                        } != null)
+                            (rb.first != null && (xalPureIntExprP(nth(2L, expr), xalBindNames(cadr(expr), vars))) != null)
+                        }) != null)
                 }
                 (hd == "let*" && len == 3L && xalProperListP(cadr(expr)) != null) -> {
                     val rb = xalPureIntBindsP(cadr(expr), vars, true)
-                    return (rb.first != null && xalPureIntExprP(nth(2L, expr), rb.second) != null)
+                    return (rb.first != null && (xalPureIntExprP(nth(2L, expr), rb.second)) != null)
                 }
                 else -> {
                     return null
@@ -2039,7 +2039,7 @@ fun xalPureIntExprP(expr: Any?, vars: Any?): Any? {
 fun xalDefunPureIntP(d: Any?): Any? {
     val params = d[1]
     val body = d[2]
-    return (xalProperListLen(body) == 1L && xalPureIntExprP(body.first, params) != null)
+    return (xalProperListLen(body) == 1L && (xalPureIntExprP(body.first, params)) != null)
 }
 
 // Identifies Lean 4 reserved words, tactics, and kernel axioms that must be suffixed when sanitizing names.
@@ -2197,9 +2197,9 @@ fun xalLeanIdent(sym: Any?): Any? {
     val san2 = if (c0 >= 48L && c0 <= 57L) "v_" + san1 else san1
     val san3 = run {
         if (san2[0] == 95L) {
-            if (xalStrStartsWithP(san2, "__xal_") != null ||
-                xalStrStartsWithP(san2, "_xa_result") != null ||
-                xalStrStartsWithP(san2, "_h_req") != null ||
+            if ((xalStrStartsWithP(san2, "__xal_")) != null ||
+                (xalStrStartsWithP(san2, "_xa_result")) != null ||
+                (xalStrStartsWithP(san2, "_h_req")) != null ||
                 san2 == "_h" ||
                 san2 == "_") {
                 "u" + san2
@@ -3833,7 +3833,7 @@ fun xalEmitOr(args: Any?, nf: Any?, intVars: Any?, tenv: Any?, bvars: Any?): Any
 
 // Recognizes an unshadowed `t` cond clause as an unconditional fallback branch.
 fun xalEmitCondDefaultP(test: Any?, intVars: Any?, tenv: Any?, bvars: Any?): Any? {
-    return (test == true && !(member(test, bvars) != null) && !(member(test, intVars) != null))
+    return (test == true && !((member(test, bvars)) != null) && !((member(test, intVars)) != null))
 }
 
 // Translates `cond` clauses into nested Lean `if aTruth ... then ... else ...` expressions.

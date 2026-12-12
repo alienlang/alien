@@ -13,7 +13,7 @@ private func xalMvNm(_ x: Any?) -> String {
 /// True when a symbol spells the reserved boxing prefix in any letter case.
 private func xalMvReservedP(_ x: Any?) -> Bool {
     let s = xalMvNm(x)
-    return (xalStrStartsWithP(s, "xal-mv") != nil || xalStrStartsWithP(s, "xalmv") != nil)
+    return ((xalStrStartsWithP(s, "xal-mv")) != nil || (xalStrStartsWithP(s, "xalmv")) != nil)
 }
 
 /// Worklist scan of every atom (quoted data included) for a reserved boxing name.
@@ -156,12 +156,12 @@ private func xalMvTailOk(_ e: Any?, _ s: Any?, _ tys: Any?) -> Any? {
         let h = xalMvNm(e.0)
         if h == "values" {
             return xalProperListLen(e.1) == xalProperListLen(tys)
-        } else if xalMvMem(s, e.0) != nil {
+        } else if (xalMvMem(s, e.0)) != nil {
             return s[xalMvNm(e.0)] == tys
         } else if h == "if" {
             return (xalProperListLen(e) == 4 &&
-                xalMvTailOk(nth(2, e), s, tys) != nil &&
-                xalMvTailOk(nth(3, e), s, tys) != nil)
+                (xalMvTailOk(nth(2, e), s, tys)) != nil &&
+                (xalMvTailOk(nth(3, e), s, tys)) != nil)
         } else if h == "cond" {
             return xalMvCondOk(e.1, s, tys)
         } else if (h == "let" || h == "let*") {
@@ -178,7 +178,7 @@ private func xalMvTailOk(_ e: Any?, _ s: Any?, _ tys: Any?) -> Any? {
 
 /// The last form of a non-empty body is tail-ok.
 private func xalMvLastOk(_ body: Any?, _ s: Any?, _ tys: Any?) -> Any? {
-    return (pairp(body) && xalMvTailOk(xalMvLast(body), s, tys) != nil)
+    return (pairp(body) && (xalMvTailOk(xalMvLast(body), s, tys)) != nil)
 }
 
 /// Every cond clause has a body whose last form is tail-ok and the final clause is an `else` / `t` default.
@@ -187,7 +187,7 @@ private func xalMvCondOk(_ cls: Any?, _ s: Any?, _ tys: Any?) -> Any? {
         return nil
     } else if !(pairp(cls.0) && xalProperListP(cls.0) != nil && pairp(cls.0.1)) {
         return nil
-    } else if !(xalMvLastOk(cls.0.1, s, tys) != nil) {
+    } else if !((xalMvLastOk(cls.0.1, s, tys)) != nil) {
         return nil
     } else if cls.1 == nil {
         return (cls.0.0 == true || xalMvNm(cls.0.0) == "else")
@@ -265,11 +265,11 @@ private func xalMvBoxedBindP(_ e: Any?, _ s: Any?) -> Any? {
     return (xalProperListP(e) != nil &&
         xalProperListLen(e) >= 4 &&
         (e.0 == "bind" || e.0 == "mv-let") &&
-        xalProperListP(nth(1, e)) != nil &&
+        (xalProperListP(nth(1, e))) != nil &&
         xalMvI64BindersP(nth(1, e)) &&
         pairp(nth(2, e)) &&
-        xalProperListP(nth(2, e)) != nil &&
-        xalMvMem(s, (nth(2, e)).0) != nil &&
+        (xalProperListP(nth(2, e))) != nil &&
+        (xalMvMem(s, (nth(2, e)).0)) != nil &&
         xalProperListLen(nth(1, e)) == xalProperListLen(s[xalMvNm((nth(2, e)).0)]))
 }
 
@@ -283,7 +283,7 @@ private func xalMvWalk(_ e: Any?, _ s: Any?, _ own: Any?, _ tail: Any?, _ acc: A
             return acc
         } else if !(xalProperListP(e) != nil) {
             return xalMvWalkAll([e.0, e.1], s, own, acc)
-        } else if xalMvBoxedBindP(e, s) != nil {
+        } else if (xalMvBoxedBindP(e, s)) != nil {
             return xalMvWalkBody(
                 xalMvDrop(3, e),
                 s,
@@ -307,7 +307,7 @@ private func xalMvWalk(_ e: Any?, _ s: Any?, _ own: Any?, _ tail: Any?, _ acc: A
             return xalMvWalkCond(e.1, s, own, tail, acc)
         } else if h == "progn" {
             return xalMvWalkBody(e.1, s, own, tail, acc)
-        } else if (tail != nil && own != nil && xalMvMem(s, h) != nil && s[xalMvNm(h)] == own) {
+        } else if (tail != nil && own != nil && (xalMvMem(s, h)) != nil && s[xalMvNm(h)] == own) {
             return xalMvWalkAll(e.1, s, own, xalMvHit(acc, h))
         } else if symbolp(h) {
             return xalMvWalkAll(e.1, s, own, acc)
@@ -324,7 +324,7 @@ private func xalMvWalkForms(_ forms: Any?, _ s: Any?, _ acc: Any?) -> Any? {
     } else {
         let f = forms.0
         let c = xalMvCandidate(f)
-        let own = ((c != nil && xalMvMem(s, c.0) != nil) ? c.1 : nil)
+        let own = ((c != nil && (xalMvMem(s, c.0)) != nil) ? c.1 : nil)
         let acc2 = ((pairp(f) && xalProperListP(f) != nil && xalRootsDefName(f) != nil) ? (own == nil ? xalMvWalkAll(cddr(f), s, nil, acc) : xalMvWalk(nth(5, f), s, own, true, acc)) : xalMvWalkAll([f], s, nil, acc))
         return xalMvWalkForms(forms.1, s, acc2)
     }
@@ -339,7 +339,7 @@ private func xalMvKeep(_ forms: Any?, _ s: Any?, _ counts: Any?, _ hits: Any?, _
         let k = (c == nil ? "" : xalMvNm(c.0))
         let ok = (c != nil &&
             (s.index(forKey: k) != nil) &&
-            xalMvTailOk(nth(5, forms.0), s, c.1) != nil &&
+            (xalMvTailOk(nth(5, forms.0), s, c.1)) != nil &&
             counts[k, default: 0] == (1 + hits[k, default: 0]))
         return xalMvKeep(forms.1, s, counts, hits, (ok != nil ? acc.merging([k: c.1]) { _, new in new } : acc))
     }
@@ -361,7 +361,7 @@ private func xalMvStructs(_ forms: Any?, _ s: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let c = xalMvCandidate(forms.0)
-        let tys = ((c != nil && xalMvMem(s, c.0) != nil) ? c.1 : nil)
+        let tys = ((c != nil && (xalMvMem(s, c.0)) != nil) ? c.1 : nil)
         return xalMvStructs(
             forms.1,
             s,
@@ -484,7 +484,7 @@ private func xalMvRw(_ e: Any?, _ ctx: Any?, _ tail: Any?, _ d: Any?) -> Any? {
         let h = e.0
         if h == "quote" {
             return e
-        } else if xalMvBoxedBindP(e, ctx[0]) != nil {
+        } else if (xalMvBoxedBindP(e, ctx[0])) != nil {
             return xalMvRwBind(e, ctx, tail, d)
         } else if ((h == "bind" || h == "mv-let") && xalProperListLen(e) >= 4) {
             return (h, (nth(1, e), (xalMvRw(nth(2, e), ctx, nil, d), xalMvRwBody(xalMvDrop(3, e), ctx, tail, d))))
@@ -514,7 +514,7 @@ private func xalMvRw(_ e: Any?, _ ctx: Any?, _ tail: Any?, _ d: Any?) -> Any? {
 /// Rewrites one top-level form: boxed definitions get the struct return type and boxed tails.
 private func xalMvRwForm(_ f: Any?, _ s: Any?, _ tab: Any?) -> Any? {
     let c = xalMvCandidate(f)
-    let k = ((c != nil && xalMvMem(s, c.0) != nil) ? xalMvAssoc(c.1, tab) : nil)
+    let k = ((c != nil && (xalMvMem(s, c.0)) != nil) ? xalMvAssoc(c.1, tab) : nil)
     if k != nil {
         return [
             nth(0, f),
@@ -573,10 +573,10 @@ func xalStMvBoxing() -> Bool {
     let (yes, code, _n, _lines) = xalTranslateProgramRoots(ok, "BoxedLimbPair", nil, nil)
     let (bad, _msg, _n2, _lines2) = xalTranslateProgramRoots(scalar, "UnboxedLimbPair", nil, nil)
     let pass = (yes != nil &&
-        xalStrContainsP(code, "structure Xalmv1 where") != nil &&
+        (xalStrContainsP(code, "structure Xalmv1 where")) != nil &&
         !(bad != nil) &&
         xalMvBoxForms(shadow) == shadow)
-    print((pass != nil ? "[PASS]" : "[FAIL]") + " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing")
+    print(((pass != nil ? "[PASS]" : "[FAIL]")) + " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing")
     return pass
 }
 

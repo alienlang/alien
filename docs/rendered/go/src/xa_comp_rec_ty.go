@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1872,11 +1872,45 @@ func xaAirPtwPickParams(params any, idx any, limit any, acc any) any {
 	}
 }
 
+// Extract kind symbol and object-provenance root from a PTW state entry `(kind . root)` (or nil).
+func xaAirPtwVk(v any) any {
+	if pairp(v) {
+		return alHead(v)
+	} else {
+		return v
+	}
+}
+
+func xaAirPtwVroot(v any) any {
+	if pairp(v) {
+		return alTail(v)
+	} else {
+		return nil
+	}
+}
+
+// Lattice meet of two PTW entries `(kind . root)`: keeps kind when equal, and keeps root only when equal & non-nil.
+func xaAirPtwMeetVal(v1 any, v2 any) any {
+	k1 := xaAirPtwVk(v1)
+	k2 := xaAirPtwVk(v2)
+	if ((k1 == nil) || (!(alEq(k1, k2)))) {
+		return nil
+	} else {
+		r1 := xaAirPtwVroot(v1)
+		r2 := xaAirPtwVroot(v2)
+		return alCons(k1, func() any { if ((!(r1 == nil)) && alEqual(r1, r2)) { return r1 }; return nil }())
+	}
+}
+
 func xaAirPtwSeedEst(plist any, sk any, acc any) any {
 	if (plist == nil) {
 		return acc
 	} else {
-		return xaAirPtwSeedEst(alTail(plist), sk, alPut(acc, alTail(alHead(plist)), sk))
+		return xaAirPtwSeedEst(
+			alTail(plist),
+			sk,
+			alPut(acc, alTail(alHead(plist)), alCons(sk, alTail(alHead(plist)))),
+		)
 	}
 }
 
@@ -1905,7 +1939,8 @@ func xaAirPtwLocalXfer(insts any, i any, n any, st any) any {
 		} else if (alEqual(op, "call.rt") && alTruthy(xaAirPtwFbipRtP(xaAirVCalleeName(args)))) {
 			fk := xaAirPwfRtKind(xaAirVCalleeName(args))
 			v := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirPwfVar(nth(1, args)) }; return nil }()
-			st1 := func() any { if ((!(v == nil)) && alEq(alGet(st, v), fk) && (!(dst == nil))) { return alPut(st, dst, fk) }; return xaAirPtwKillDsts(xaAirInstDsts(ins), st) }()
+			ve := func() any { if (v == nil) { return nil }; return alGet(st, v) }()
+			st1 := func() any { if ((!(v == nil)) && alEq(xaAirPtwVk(ve), fk) && (!(dst == nil))) { return alPut(st, dst, ve) }; return xaAirPtwKillDsts(xaAirInstDsts(ins), st) }()
 			return xaAirPtwLocalXfer(insts, alWrap((i + 1)), n, st1)
 		} else {
 			return xaAirPtwLocalXfer(insts, alWrap((i + 1)), n, xaAirPtwKillDsts(xaAirInstDsts(ins), st))
@@ -1973,40 +2008,78 @@ func xaAirPtwWrapChecks(plist any, k any, bid any, wvs any, sub any, fbref any, 
 		vVb := alCat("ptw_vb", ks)
 		vT := alCat("ptw_t", ks)
 		vTc := alCat("ptw_tc", ks)
+		vDx := alCat("ptw_dx", ks)
+		vDs := alCat("ptw_ds", ks)
+		vTd := alCat("ptw_td", ks)
 		vH := alCat("ptw_h", ks)
 		vSt := alCat("ptw_st", ks)
 		vHc := alCat("ptw_hc", ks)
 		vOb := alCat("ptw_ob", ks)
 		vOw := alCat("ptw_ow", ks)
 		vOc := alCat("ptw_oc", ks)
+		tgBase := []any{
+			xaAirMkInst([]any{[]any{vVb, "i64"}}, "l.val.bits", []any{vp}, nil, nil, nil),
+			xaAirMkInst(
+				[]any{[]any{vT, "i64"}},
+				"l.and",
+				[]any{[]any{alSym("var"), vVb}, []any{alSym("imm-i"), 7}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
+				[]any{[]any{vTc, "b1"}},
+				"l.eq",
+				[]any{[]any{alSym("var"), vT}, []any{alSym("imm-i"), 5}},
+				nil,
+				nil,
+				nil,
+			),
+		}
+		tgIns := func() any {
+			if (k == 0) {
+				return tgBase
+			} else {
+				return append(
+					tgBase,
+					[]any{
+						xaAirMkInst(
+							[]any{[]any{vDx, "i64"}},
+							"l.xor",
+							[]any{[]any{alSym("var"), vVb}, []any{alSym("var"), "ptw_vb"}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vDs, "i64"}},
+							"l.select",
+							[]any{[]any{alSym("var"), vTc}, []any{alSym("var"), vDx}, []any{alSym("imm-i"), 0}},
+							nil,
+							nil,
+							nil,
+						),
+						xaAirMkInst(
+							[]any{[]any{vTd, "b1"}},
+							"l.ne",
+							[]any{[]any{alSym("var"), vDs}, []any{alSym("imm-i"), 0}},
+							nil,
+							nil,
+							nil,
+						),
+					},
+				)
+			}
+		}()
+		tgC := func() any { if (k == 0) { return vTc }; return vTd }()
 		bTg := xaAirMkBlk(
 			bid,
 			alCat("ptw_tg", ks),
 			nil,
-			xaAirListToVec(
-				[]any{
-					xaAirMkInst([]any{[]any{vVb, "i64"}}, "l.val.bits", []any{vp}, nil, nil, nil),
-					xaAirMkInst(
-						[]any{[]any{vT, "i64"}},
-						"l.and",
-						[]any{[]any{alSym("var"), vVb}, []any{alSym("imm-i"), 7}},
-						nil,
-						nil,
-						nil,
-					),
-					xaAirMkInst(
-						[]any{[]any{vTc, "b1"}},
-						"l.eq",
-						[]any{[]any{alSym("var"), vT}, []any{alSym("imm-i"), 5}},
-						nil,
-						nil,
-						nil,
-					),
-				},
-			),
+			xaAirListToVec(tgIns),
 			xaAirMkTerm(
 				"br",
-				[]any{[]any{alSym("var"), vTc}, []any{alSym("blk-ref"), alCat("ptw_hd", ks), nil}, fbref},
+				[]any{[]any{alSym("var"), tgC}, []any{alSym("blk-ref"), alCat("ptw_hd", ks), nil}, fbref},
 				nil,
 				nil,
 			),
@@ -2650,7 +2723,12 @@ func xaAirBrsRewriteBlks(blocks any, i int64, nb int64, bmap any, usesM any, k i
 		} else {
 			extra := xaAppendFast(nth(1, r1), xaAppendFast(nth(1, r2), nth(0, m)))
 			ninsts := xaAirBrsAppendInsts(xaAirBlkInsts(blk), extra)
-			nterm := xaAirOptLoopJump([]any{alSym("blk-ref"), nth(0, r1), nth(1, m)})
+			nterm := xaAirMkTerm(
+				"jump",
+				[]any{[]any{alSym("blk-ref"), nth(0, r1), nth(1, m)}},
+				xaAirTermSrc(term),
+				nil,
+			)
 			nblk := xaAirMkBlk(xaAirBlkId(blk), bnm, xaAirBlkParams(blk), ninsts, nterm, xaAirBlkAttrs(blk))
 			return xaAirBrsRewriteBlks(
 				blocks,

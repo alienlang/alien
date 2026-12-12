@@ -4980,10 +4980,10 @@ func xaAirIpaLrInsts(insts any, i int64, n int64, valtbl any, cands any, lpres a
 				alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i")) &&
 				(xaAirVOpArg1(nth(2, args)) == 3)) {
 				lv := xaAirIpaLrValLen(nth(1, args), lm1)
-				if alEq(lv, alSym("top")) {
-					return alPut(rm, d0, alSym("bot"))
-				} else if (pairp(lv) && alEq(alHead(lv), alSym("len"))) {
+				if (pairp(lv) && alEq(alHead(lv), alSym("len"))) {
 					return alPut(rm, d0, alCons(alTail(lv), alTail(lv)))
+				} else if alHas(rm, d0) {
+					return alDel(rm, d0)
 				} else {
 					return rm
 				}

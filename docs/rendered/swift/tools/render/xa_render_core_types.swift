@@ -18,7 +18,7 @@ private func xarNumUsesLoop(_ todo: Any?, _ ui: Any?, _ un: Any?) -> Any? {
         if symbolp(x) {
             let k = xarNumKindOfType(x)
             return xarNumUsesLoop(todo.1, (ui != nil || k == "int"), (un != nil || k == "num"))
-        } else if (pairp(x) && symbolp(x.0) && xarStrEq2(String(x.0), "quote", "quasiquote") != nil) {
+        } else if (pairp(x) && symbolp(x.0) && (xarStrEq2(String(x.0), "quote", "quasiquote")) != nil) {
             return xarNumUsesLoop(todo.1, ui, un)
         } else if (pairp(x) && symbolp(x.0)) {
             return xarNumUsesLoop(xarAppendFast(xarStripNonlist0(x.1), todo.1), ui, un)
@@ -55,8 +55,8 @@ private func xarNpDefName(_ f: Any?) -> String {
 private func xarNpDefP(_ f: Any?) -> Bool {
     return (pairp(f) &&
         symbolp(f.0) &&
-        (xarStrEq2(String(f.0), "def", "def-") != nil ||
-            xarStrEq2(String(f.0), "defun", "defun-local") != nil) &&
+        ((xarStrEq2(String(f.0), "def", "def-")) != nil ||
+            (xarStrEq2(String(f.0), "defun", "defun-local")) != nil) &&
         pairp(f.1) &&
         pairp(cddr(f)))
 }
@@ -68,7 +68,7 @@ private func xarNpSig(_ f: Any?) -> Any? {
     let rk = ({
         if (pairp(rest) &&
             symbolp(rest.0) &&
-            xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+            (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
             pairp(rest.1)) {
             return xarNumKindOfType(cadr(rest))
         } else {
@@ -233,7 +233,7 @@ func xarNpExpr(_ e: Any?, _ env: Any?, _ ftbl: Any?, _ lang: String) -> Any? {
         return (es, nil)
     } else {
         let hn = stringDowncase(String(e.0))
-        if xarStrEq2(hn, "quote", "quasiquote") != nil {
+        if (xarStrEq2(hn, "quote", "quasiquote")) != nil {
             return (e, nil)
         } else if ((hn == "+" || hn == "-" || hn == "*") && pairp(e.1) && xarProperListP(e) != nil) {
             let (es, ks) = xarNpList(e.1, env, ftbl, lang, nil, nil)
@@ -276,7 +276,7 @@ func xarNpExpr(_ e: Any?, _ env: Any?, _ ftbl: Any?, _ lang: String) -> Any? {
                 return ((e.0, es), nil)
             }
         } else if (lang == "go" &&
-            (xarStrEq2(hn, "<", ">") != nil || xarStrEq2(hn, "<=", ">=") != nil) &&
+            ((xarStrEq2(hn, "<", ">")) != nil || (xarStrEq2(hn, "<=", ">=")) != nil) &&
             pairp(e.1) &&
             pairp(cddr(e)) &&
             cddr(e).1 == nil) {
@@ -335,7 +335,7 @@ func xarNpDef(_ f: Any?, _ env: Any?, _ ftbl: Any?, _ lang: String) -> Any? {
     let rest = cddr(f).1
     let hasRet = (pairp(rest) &&
         symbolp(rest.0) &&
-        xarStrEq2(String(rest.0), "->", "|->|") != nil &&
+        (xarStrEq2(String(rest.0), "->", "|->|")) != nil &&
         pairp(rest.1))
     let rk = (hasRet != nil ? xarNumKindOfType(cadr(rest)) : nil)
     let pre = (hasRet != nil ? [rest.0, cadr(rest)] : nil)
@@ -363,7 +363,7 @@ private func xarNpForms(_ forms: Any?, _ ftbl: Any?, _ lang: String) -> Any? {
         { (f) in
             if xarNpDefP(f) {
                 return xarNpDef(f, [:], ftbl, lang)
-            } else if (pairp(f) && symbolp(f.0) && xarStrEq2(String(f.0), "impl", "trait") != nil && pairp(f.1)) {
+            } else if (pairp(f) && symbolp(f.0) && (xarStrEq2(String(f.0), "impl", "trait")) != nil && pairp(f.1)) {
                 return (f.0, (cadr(f), xarMapList(
                     cddr(f),
                     { (d) in
@@ -386,7 +386,7 @@ private func xarNpForms(_ forms: Any?, _ ftbl: Any?, _ lang: String) -> Any? {
 /// Wave-T11 numeric pass: route arithmetic on `int` / `num` values through checked helpers so no
 /// target silently wraps or mixes an exact integer with an f64 (only when the program uses them).
 func xarT11NumPass(_ forms: Any?, _ lang: String) -> Any? {
-    if xarStrEq2(lang, "js", "ts") != nil {
+    if (xarStrEq2(lang, "js", "ts")) != nil {
         return forms
     } else {
         let (ui, un) = xarNumTypeUses(forms)
@@ -402,7 +402,7 @@ func xarT11NumPass(_ forms: Any?, _ lang: String) -> Any? {
 /// after all others, so the any-number impl never shadows an `int`, `i64` or `f64` impl.
 func xarNumImplsLast(_ xs: Any?, _ labelOf: Any?) -> Any? {
     return xarAppendFast(
-        xarFilter(xs, { (x) in !(xarStrEq2(labelOf(x), "num", "number") != nil) }),
+        xarFilter(xs, { (x) in !((xarStrEq2(labelOf(x), "num", "number")) != nil) }),
         xarFilter(xs, { (x) in xarStrEq2(labelOf(x), "num", "number") })
     )
 }
@@ -432,7 +432,7 @@ private func xarT11HelperUses(_ todo: Any?, _ acc: Any?) -> Any? {
         let x = todo.0
         let hd = x.0
         let acc2 = ((symbolp(hd) && xarT11HelperOp(String(hd)) != nil) ? acc.merging([xarT11HelperStem(String(hd)): true]) { _, new in new } : acc)
-        if (symbolp(hd) && xarStrEq2(String(hd), "quote", "quasiquote") != nil) {
+        if (symbolp(hd) && (xarStrEq2(String(hd), "quote", "quasiquote")) != nil) {
             return xarT11HelperUses(todo.1, acc2)
         } else {
             return xarT11HelperUses(xarAppendFast(xarStripNonlist0(x), todo.1), acc2)
@@ -508,7 +508,7 @@ func xarT11NumPrelude(_ lang: String, _ stbl: Any?) -> String {
 private func xarT11RustPrelude(_ stbl: Any?, _ ui: Any?, _ un: Any?, _ anyInt: Any?, _ anyNum: Any?) -> String {
     let iname = xarT11IntName(stbl, "rust")
     let nname = xarT11NumName(stbl)
-    return ((ui != nil || un != nil) ? "// Alien `int` is an exact integer; this Rust view spells it i128 (" + iname + "): int arithmetic is checked and\n" + "// panics past the i128 range, and an integer literal outside it is a compile error.\n" + "pub type " + iname + " = i128;\n" : "") + ((anyInt != nil || anyNum != nil || un != nil) ? xarT11RustIntFn("add", "checked_add", iname) + xarT11RustIntFn("sub", "checked_sub", iname) + xarT11RustIntFn("mul", "checked_mul", iname) : "") + (un != nil ? "// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,\n" + "// as Alien raises a type error.\n" + "#[derive(Debug, Clone, Copy, PartialEq)]\n" + "pub enum " + nname + " {\n    Int(" + iname + "),\n    F64(f64),\n}\n" + xarT11RustFrom(nname, "i32", "Int(x as " + iname + ")") + xarT11RustFrom(nname, "i64", "Int(x as " + iname + ")") + xarT11RustFrom(nname, "i128", "Int(x)") + xarT11RustFrom(nname, "f64", "F64(x)") + "impl PartialOrd for " + nname + " {\n" + "    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {\n" + "        match (self, o) {\n" + "            (" + nname + "::Int(a), " + nname + "::Int(b)) => a.partial_cmp(b),\n" + "            (" + nname + "::F64(a), " + nname + "::F64(b)) => a.partial_cmp(b),\n" + "            _ => panic!(\"Alien num comparison: cannot mix int and f64\"),\n" + "        }\n    }\n}\n" + "impl std::fmt::Display for " + nname + " {\n" + "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n" + "        match self {\n            " + nname + "::Int(v) => write!(f, \"{}\", v),\n            " + nname + "::F64(v) => write!(f, \"{:?}\", v),\n        }\n    }\n}\n" + "pub fn al_num_from<T: Into<" + nname + ">>(x: T) -> " + nname + " {\n    x.into()\n}\n" + "pub fn al_num_arith(a: " + nname + ", b: " + nname + ", op: char) -> " + nname + " {\n" + "    match (a, b) {\n" + "        (" + nname + "::Int(x), " + nname + "::Int(y)) => " + nname + "::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),\n" + "        (" + nname + "::F64(x), " + nname + "::F64(y)) => " + nname + "::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),\n" + "        _ => panic!(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\"),\n" + "    }\n}\n" + xarT11RustNumFn("add", "+", "Add", nname) + xarT11RustNumFn("sub", "-", "Sub", nname) + xarT11RustNumFn("mul", "*", "Mul", nname) : "") + ((ui != nil || un != nil) ? "\n" : "")
+    return (((ui != nil || un != nil) ? "// Alien `int` is an exact integer; this Rust view spells it i128 (" + iname + "): int arithmetic is checked and\n" + "// panics past the i128 range, and an integer literal outside it is a compile error.\n" + "pub type " + iname + " = i128;\n" : "")) + (((anyInt != nil || anyNum != nil || un != nil) ? xarT11RustIntFn("add", "checked_add", iname) + xarT11RustIntFn("sub", "checked_sub", iname) + xarT11RustIntFn("mul", "checked_mul", iname) : "")) + ((un != nil ? "// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,\n" + "// as Alien raises a type error.\n" + "#[derive(Debug, Clone, Copy, PartialEq)]\n" + "pub enum " + nname + " {\n    Int(" + iname + "),\n    F64(f64),\n}\n" + xarT11RustFrom(nname, "i32", "Int(x as " + iname + ")") + xarT11RustFrom(nname, "i64", "Int(x as " + iname + ")") + xarT11RustFrom(nname, "i128", "Int(x)") + xarT11RustFrom(nname, "f64", "F64(x)") + "impl PartialOrd for " + nname + " {\n" + "    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {\n" + "        match (self, o) {\n" + "            (" + nname + "::Int(a), " + nname + "::Int(b)) => a.partial_cmp(b),\n" + "            (" + nname + "::F64(a), " + nname + "::F64(b)) => a.partial_cmp(b),\n" + "            _ => panic!(\"Alien num comparison: cannot mix int and f64\"),\n" + "        }\n    }\n}\n" + "impl std::fmt::Display for " + nname + " {\n" + "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n" + "        match self {\n            " + nname + "::Int(v) => write!(f, \"{}\", v),\n            " + nname + "::F64(v) => write!(f, \"{:?}\", v),\n        }\n    }\n}\n" + "pub fn al_num_from<T: Into<" + nname + ">>(x: T) -> " + nname + " {\n    x.into()\n}\n" + "pub fn al_num_arith(a: " + nname + ", b: " + nname + ", op: char) -> " + nname + " {\n" + "    match (a, b) {\n" + "        (" + nname + "::Int(x), " + nname + "::Int(y)) => " + nname + "::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),\n" + "        (" + nname + "::F64(x), " + nname + "::F64(y)) => " + nname + "::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),\n" + "        _ => panic!(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\"),\n" + "    }\n}\n" + xarT11RustNumFn("add", "+", "Add", nname) + xarT11RustNumFn("sub", "-", "Sub", nname) + xarT11RustNumFn("mul", "*", "Mul", nname) : "")) + (((ui != nil || un != nil) ? "\n" : ""))
 }
 
 /// One checked Rust `int` helper.
@@ -529,7 +529,7 @@ private func xarT11RustNumFn(_ op: String, _ symOp: String, _ tr: String, _ nnam
 /// C++20 `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `AlVal`.
 private func xarT11CppPrelude(_ stbl: Any?, _ ui: Any?, _ anyInt: Any?, _ anyNum: Any?) -> String {
     let iname = xarT11IntName(stbl, "cpp")
-    return (ui != nil ? "// Alien `int` is an exact integer; this C++20 view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// throws std::overflow_error past the int64_t range, as does evaluating an integer literal beyond it.\n" + "using " + iname + " = int64_t;\n" : "") + ((anyInt != nil || anyNum != nil) ? xarT11CppIntFn("add", iname) + xarT11CppIntFn("sub", iname) + xarT11CppIntFn("mul", iname) : "") + (anyNum != nil ? "// Alien `num` (any number) is an AlVal holding an int64_t or a double; mixing the two in arithmetic\n" + "// throws std::domain_error, as Alien raises a type error.\n" + "[[nodiscard]] inline AlVal al_num_arith(const AlVal& a, const AlVal& b, char op) {\n" + "  if (a.is_int() && b.is_int()) return AlVal(op == '+' ? al_int_add(a.iv, b.iv) : op == '-' ? al_int_sub(a.iv, b.iv) : al_int_mul(a.iv, b.iv));\n" + "  if (a.is_f64() && b.is_f64()) return AlVal(op == '+' ? a.fv + b.fv : op == '-' ? a.fv - b.fv : a.fv * b.fv);\n" + "  throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n" + "}\n" + "[[nodiscard]] inline AlVal al_num_add(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '+'); }\n" + "[[nodiscard]] inline AlVal al_num_sub(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '-'); }\n" + "[[nodiscard]] inline AlVal al_num_mul(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '*'); }\n" : "") + (ui != nil ? "\n" : "")
+    return ((ui != nil ? "// Alien `int` is an exact integer; this C++20 view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// throws std::overflow_error past the int64_t range, as does evaluating an integer literal beyond it.\n" + "using " + iname + " = int64_t;\n" : "")) + (((anyInt != nil || anyNum != nil) ? xarT11CppIntFn("add", iname) + xarT11CppIntFn("sub", iname) + xarT11CppIntFn("mul", iname) : "")) + ((anyNum != nil ? "// Alien `num` (any number) is an AlVal holding an int64_t or a double; mixing the two in arithmetic\n" + "// throws std::domain_error, as Alien raises a type error.\n" + "[[nodiscard]] inline AlVal al_num_arith(const AlVal& a, const AlVal& b, char op) {\n" + "  if (a.is_int() && b.is_int()) return AlVal(op == '+' ? al_int_add(a.iv, b.iv) : op == '-' ? al_int_sub(a.iv, b.iv) : al_int_mul(a.iv, b.iv));\n" + "  if (a.is_f64() && b.is_f64()) return AlVal(op == '+' ? a.fv + b.fv : op == '-' ? a.fv - b.fv : a.fv * b.fv);\n" + "  throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n" + "}\n" + "[[nodiscard]] inline AlVal al_num_add(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '+'); }\n" + "[[nodiscard]] inline AlVal al_num_sub(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '-'); }\n" + "[[nodiscard]] inline AlVal al_num_mul(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '*'); }\n" : "")) + ((ui != nil ? "\n" : ""))
 }
 
 /// One checked C++20 `int` helper.
@@ -540,7 +540,7 @@ private func xarT11CppIntFn(_ op: String, _ iname: String) -> String {
 /// Go `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `any`.
 private func xarT11GoPrelude(_ stbl: Any?, _ ui: Any?, _ anyInt: Any?, _ anyNum: Any?, _ used: Any?) -> String {
     let iname = xarT11IntName(stbl, "go")
-    return (ui != nil ? "// Alien `int` is an exact integer; this Go view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// panics past the int64 range, and an integer literal beyond it is a compile error.\n" + "type " + iname + " = int64\n\n" : "") + ((anyInt != nil || anyNum != nil) ? "func alIntAdd(a, b " + iname + ") " + iname + " {\n\tr := a + b\n\tif (b > 0 && r < a) || (b < 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntSub(a, b " + iname + ") " + iname + " {\n\tr := a - b\n\tif (b < 0 && r < a) || (b > 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntMul(a, b " + iname + ") " + iname + " {\n\tif a == 0 || b == 0 {\n\t\treturn 0\n\t}\n\tr := a * b\n" + "\tif r/b != a || (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" : "") + (anyNum != nil ? "// Alien `num` (any number) is an any holding an int64 or a float64; mixing the two panics, as Alien raises a type error.\n" + "func alNumInt(x any) (" + iname + ", bool) {\n\tswitch v := x.(type) {\n\tcase int64:\n\t\treturn v, true\n\tcase int:\n\t\treturn " + iname + "(v), true\n\t}\n\treturn 0, false\n}\n\n" + "func alNumArith(a, b any, op byte) any {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn alIntAdd(ai, bi)\n\t\tcase '-':\n\t\t\treturn alIntSub(ai, bi)\n\t\t}\n\t\treturn alIntMul(ai, bi)\n\t}\n" + "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn af + bf\n\t\tcase '-':\n\t\t\treturn af - bf\n\t\t}\n\t\treturn af * bf\n\t}\n" + "\tpanic(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\")\n}\n\n" + "func alNumAdd(a, b any) any { return alNumArith(a, b, '+') }\n\n" + "func alNumSub(a, b any) any { return alNumArith(a, b, '-') }\n\n" + "func alNumMul(a, b any) any { return alNumArith(a, b, '*') }\n\n" : "") + ({
+    return ((ui != nil ? "// Alien `int` is an exact integer; this Go view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// panics past the int64 range, and an integer literal beyond it is a compile error.\n" + "type " + iname + " = int64\n\n" : "")) + (((anyInt != nil || anyNum != nil) ? "func alIntAdd(a, b " + iname + ") " + iname + " {\n\tr := a + b\n\tif (b > 0 && r < a) || (b < 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntSub(a, b " + iname + ") " + iname + " {\n\tr := a - b\n\tif (b < 0 && r < a) || (b > 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntMul(a, b " + iname + ") " + iname + " {\n\tif a == 0 || b == 0 {\n\t\treturn 0\n\t}\n\tr := a * b\n" + "\tif r/b != a || (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" : "")) + ((anyNum != nil ? "// Alien `num` (any number) is an any holding an int64 or a float64; mixing the two panics, as Alien raises a type error.\n" + "func alNumInt(x any) (" + iname + ", bool) {\n\tswitch v := x.(type) {\n\tcase int64:\n\t\treturn v, true\n\tcase int:\n\t\treturn " + iname + "(v), true\n\t}\n\treturn 0, false\n}\n\n" + "func alNumArith(a, b any, op byte) any {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn alIntAdd(ai, bi)\n\t\tcase '-':\n\t\t\treturn alIntSub(ai, bi)\n\t\t}\n\t\treturn alIntMul(ai, bi)\n\t}\n" + "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn af + bf\n\t\tcase '-':\n\t\t\treturn af - bf\n\t\t}\n\t\treturn af * bf\n\t}\n" + "\tpanic(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\")\n}\n\n" + "func alNumAdd(a, b any) any { return alNumArith(a, b, '+') }\n\n" + "func alNumSub(a, b any) any { return alNumArith(a, b, '-') }\n\n" + "func alNumMul(a, b any) any { return alNumArith(a, b, '*') }\n\n" : "")) + (({
         if ((used.index(forKey: "num_lt") != nil) ||
             (used.index(forKey: "num_gt") != nil) ||
             (used.index(forKey: "num_le") != nil) ||
@@ -549,7 +549,7 @@ private func xarT11GoPrelude(_ stbl: Any?, _ ui: Any?, _ anyInt: Any?, _ anyNum:
         } else {
             return ""
         }
-    }())
+    }()))
 }
 
 /// Python checked `num` helpers: mixing an int with a float raises TypeError, as Alien does.
@@ -639,7 +639,7 @@ func xarEffTypeArgP(_ a: Any?, _ tp: Any?, _ evset: Any?) -> Bool {
         return (xarCapTypeArgP(a) || tpEff != nil || xarEvsetEffArgP(a, tp, evset))
     } else if a == nil {
         return (tpEff != nil || tp == "")
-    } else if (pairp(a) && xarProperListP(a) != nil && xarAllP(a, xarEffSymValidP) != nil) {
+    } else if (pairp(a) && xarProperListP(a) != nil && (xarAllP(a, xarEffSymValidP)) != nil) {
         return true
     } else {
         return nil
@@ -670,7 +670,7 @@ func xarAnyEffShapedArgP(_ args: Any?) -> Bool {
         return nil
     } else if (args.0 == nil ||
         xarBangSymP(args.0) ||
-        (pairp(args.0) && xarProperListP(args.0) != nil && xarAllP(args.0, xarEffSymValidP) != nil)) {
+        (pairp(args.0) && xarProperListP(args.0) != nil && (xarAllP(args.0, xarEffSymValidP)) != nil)) {
         return true
     } else {
         return xarAnyEffShapedArgP(args.1)
@@ -929,7 +929,7 @@ func xarHasZeroTypeInCtxP(_ nm: Any?, _ stbl: Any?, _ modCtx: Any?) -> Any? {
 func xarIsTypeExprListCtxP(_ xs: Any?, _ stbl: Any?, _ tpset: Any?, _ modCtx: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if (pairp(xs) && xarIsTypeExprCtxP(xs.0, stbl, tpset, modCtx) != nil) {
+    } else if (pairp(xs) && (xarIsTypeExprCtxP(xs.0, stbl, tpset, modCtx)) != nil) {
         return xarIsTypeExprListCtxP(xs.1, stbl, tpset, modCtx)
     } else {
         return nil
@@ -940,24 +940,24 @@ func xarIsTypeExprListCtxP(_ xs: Any?, _ stbl: Any?, _ tpset: Any?, _ modCtx: An
 /// compound, or user type).
 func xarIsTypeExprCtxP(_ ty: Any?, _ stbl: Any?, _ tpset: Any?, _ modCtx: Any?) -> Any? {
     if (xarT15RecordP(ty) != nil ||
-        xarT15ProjectionTrait(ty, stbl) != nil ||
+        (xarT15ProjectionTrait(ty, stbl)) != nil ||
         xarT18bDynTypeP(ty) != nil) {
         return true
     } else if xarT12SymLitP(ty) != nil {
         return true
-    } else if xarT12RefineP(ty, stbl, modCtx) != nil {
+    } else if (xarT12RefineP(ty, stbl, modCtx)) != nil {
         return true
     } else if symbolp(ty) {
         let (isb, nm) = xarStripBang(stringDowncase(String(ty)))
         if isb != nil {
             return (xarKnownPrimTypeP(nm) != nil ||
                 (tpset != nil && (tpset.index(forKey: nm) != nil)) ||
-                xarAllTparamsHasP(nm, stbl) != nil)
+                (xarAllTparamsHasP(nm, stbl)) != nil)
         } else {
             return (xarKnownPrimTypeP(nm) != nil ||
                 (tpset != nil && (tpset.index(forKey: nm) != nil)) ||
-                xarAllTparamsHasP(nm, stbl) != nil ||
-                xarHasZeroTypeInCtxP(nm, stbl, modCtx) != nil)
+                (xarAllTparamsHasP(nm, stbl)) != nil ||
+                (xarHasZeroTypeInCtxP(nm, stbl, modCtx)) != nil)
         }
     } else if (pairp(ty) && xarProperListP(ty) != nil && symbolp(ty.0) && ty.0 != nil && !(ty.0 == true)) {
         let (isb, hn) = xarStripBang(stringDowncase(String(ty.0)))
@@ -967,49 +967,49 @@ func xarIsTypeExprCtxP(_ ty: Any?, _ stbl: Any?, _ tpset: Any?, _ modCtx: Any?) 
             return ((n == 1 ||
                     (n == 2 &&
                         (xarVecTailLen(args) >= 0 ||
-                            xarT12LenVarP(cadr(args), stbl, tpset) != nil ||
-                            xarT21CompoundLenP(cadr(args), stbl, tpset) != nil))) &&
-                xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx) != nil)
+                            (xarT12LenVarP(cadr(args), stbl, tpset)) != nil ||
+                            (xarT21CompoundLenP(cadr(args), stbl, tpset)) != nil))) &&
+                (xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx)) != nil)
         } else if (isb != nil && hn == "map") {
-            return (n == 2 && xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) != nil)
+            return (n == 2 && (xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)) != nil)
         } else if xarPrimVecHeadP(hn) {
             return (n == 1 &&
                 (xarPrimVecLen(args) >= 0 ||
-                    xarT12LenVarP(args.0, stbl, tpset) != nil ||
-                    xarT21CompoundLenP(args.0, stbl, tpset) != nil))
+                    (xarT12LenVarP(args.0, stbl, tpset)) != nil ||
+                    (xarT21CompoundLenP(args.0, stbl, tpset)) != nil))
         } else if isb != nil {
             return nil
         } else if (hn == "vec" || hn == "pvec") {
             return ((n == 1 ||
                     (n == 2 &&
                         (xarVecTailLen(args) >= 0 ||
-                            xarT12LenVarP(cadr(args), stbl, tpset) != nil ||
-                            xarT21CompoundLenP(cadr(args), stbl, tpset) != nil))) &&
-                xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx) != nil)
+                            (xarT12LenVarP(cadr(args), stbl, tpset)) != nil ||
+                            (xarT21CompoundLenP(cadr(args), stbl, tpset)) != nil))) &&
+                (xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx)) != nil)
         } else if (hn == "list" || hn == "?" || hn == "future") {
-            return (n == 1 && xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx) != nil)
-        } else if xarStrEq2(hn, "map", "pair") != nil {
-            return (n == 2 && xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) != nil)
-        } else if xarStrEq2(hn, "values", "tuple") != nil {
+            return (n == 1 && (xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx)) != nil)
+        } else if (xarStrEq2(hn, "map", "pair")) != nil {
+            return (n == 2 && (xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)) != nil)
+        } else if (xarStrEq2(hn, "values", "tuple")) != nil {
             return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)
         } else if hn == "struct" {
-            return (n == 1 && xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx) != nil)
+            return (n == 1 && (xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx)) != nil)
         } else if hn == "or" {
-            return (n >= 2 && xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) != nil)
+            return (n >= 2 && (xarIsTypeExprListCtxP(args, stbl, tpset, modCtx)) != nil)
         } else if hn == "pid" {
-            return (n == 1 && xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx) != nil)
-        } else if xarStrEq2(hn, "fn", "function") != nil {
+            return (n == 1 && (xarIsTypeExprCtxP(args.0, stbl, tpset, modCtx)) != nil)
+        } else if (xarStrEq2(hn, "fn", "function")) != nil {
             return ((n == 2 || (n == 3 && xarEffSpecValidP(cddr(args).0) != nil)) &&
                 xarProperListP(args.0) != nil &&
-                xarIsTypeExprListCtxP(args.0, stbl, tpset, modCtx) != nil &&
-                xarIsTypeExprCtxP(cadr(args), stbl, tpset, modCtx) != nil)
+                (xarIsTypeExprListCtxP(args.0, stbl, tpset, modCtx)) != nil &&
+                (xarIsTypeExprCtxP(cadr(args), stbl, tpset, modCtx)) != nil)
         } else {
             let lowhd = stringDowncase(String(ty.0))
             let tps = xarResolveTypeTparams(lowhd, stbl, modCtx)
             let vargs = xarStripEffTypeArgs(args, lowhd, stbl, modCtx)
             return (tps != nil &&
                 xarProperListLen(vargs) == xarProperListLen(xarValueTparams(tps)) &&
-                xarIsTypeExprListCtxP(vargs, stbl, tpset, modCtx) != nil)
+                (xarIsTypeExprListCtxP(vargs, stbl, tpset, modCtx)) != nil)
         }
     } else {
         return nil
@@ -1311,23 +1311,23 @@ private func xarRenderTypeSymbol(_ ty: Any?, _ lang: String, _ kw: Any?, _ env: 
         } else {
             return xarPascalIdent(nm, kw)
         }
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return xarLangCase(lang, "int", "bigint", "i64")
     } else if nm == "int" {
         return xarLangCase(lang, "int", "bigint", xarT11IntName(stbl, "rust"))
-    } else if xarStrEq2(nm, "num", "number") != nil {
+    } else if (xarStrEq2(nm, "num", "number")) != nil {
         return xarLangCase(lang, "int | float", "(bigint | number)", xarT11NumName(stbl))
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return xarLangCase(lang, "float", "number", "f64")
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         if isJs != nil {
             return "boolean"
         } else {
             return "bool"
         }
-    } else if xarStrEq2(nm, "str", "string") != nil {
+    } else if (xarStrEq2(nm, "str", "string")) != nil {
         return xarLangCase(lang, "str", "string", "String")
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return xarLangCase(lang, "str", "string", "Symbol")
     } else if nm == "slice" {
         return xarLangCase(lang, "str", "string", "&str")
@@ -1374,7 +1374,7 @@ private func xarRenderTypeApplication(_ ty: Any?, _ lang: String, _ kw: Any?, _ 
         } else if lang == "js" {
             return "(" + inner + " | null)"
         } else if lang == "ts" {
-            if (xarStrContainsP(inner, "=>") != nil && !(xarParenWrappedP(inner) != nil)) {
+            if ((xarStrContainsP(inner, "=>")) != nil && !(xarParenWrappedP(inner) != nil)) {
                 return "(" + inner + ") | null"
             } else {
                 return inner + " | null"
@@ -1409,9 +1409,9 @@ private func xarRenderTypeApplication(_ ty: Any?, _ lang: String, _ kw: Any?, _ 
             kw
         )
         let tsArr = ({
-            if ((xarStrContainsP(elem, "=>") != nil ||
-                    xarStrContainsP(elem, " | ") != nil ||
-                    xarStrContainsP(elem, "/*") != nil ||
+            if (((xarStrContainsP(elem, "=>")) != nil ||
+                    (xarStrContainsP(elem, " | ")) != nil ||
+                    (xarStrContainsP(elem, "/*")) != nil ||
                     (Int64(elem.count) >= 9 && sub(elem, 0, 9) == "readonly ")) &&
                 !(xarParenWrappedP(elem) != nil)) {
                 return "readonly (" + elem + ")[]"
@@ -1491,7 +1491,7 @@ private func xarRenderTypeApplication(_ ty: Any?, _ lang: String, _ kw: Any?, _ 
                 }
             }())
         )
-    } else if xarStrEq2(hn, "fn", "function") != nil {
+    } else if (xarStrEq2(hn, "fn", "function")) != nil {
         let ps = ((pairp(args) && xarProperListP(args.0) != nil) ? xarRenderTypeListIn(args.0, lang, kw, env, stblSub, nil) : nil)
         let rt = ((pairp(args) && pairp(args.1)) ? xarRenderTypeIn(cadr(args), lang, kw, env, stblSub) : xarRenderTypeIn("any", lang, kw, env, stblSub))
         let rsDyn = (lang == "rust" && stbl != nil && (stbl.index(forKey: "__rust_dyn_fn") != nil))
@@ -1540,11 +1540,11 @@ func xarRenderTypeIn(_ ty0: Any?, _ lang: Any?, _ kw: Any?, _ env: Any?, _ stbl:
         return xarT15RenderRecord(ty, lang, kw, env, stbl, nil)
     } else if xarT18bDynTypeP(ty) != nil {
         return xarT18bRenderDynType(ty, lang, kw, env, stbl, nil)
-    } else if xarT15ProjectionTrait(ty, stbl) != nil {
+    } else if (xarT15ProjectionTrait(ty, stbl)) != nil {
         return xarT15RenderProjection(ty, lang, kw, env, stbl)
     } else if xarT12SymLitP(ty) != nil {
         return xarT12SymUnionStr([xarT12SymLitName(ty)], lang)
-    } else if xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != nil {
+    } else if (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != nil {
         return xarT12RefineDecorate(
             xarRenderTypeIn(xarT12RefineBase(ty), lang, kw, env, stbl),
             xarT12RefineNote(ty),
@@ -1598,7 +1598,7 @@ func xarAnyEffArgForEvsetP(_ args: Any?, _ evset: Any?) -> Bool {
         return (a == nil ||
             xarCapTypeArgP(a) ||
             xarEvsetEffArgP(a, "", evset) ||
-            (pairp(a) && xarProperListP(a) != nil && xarAllP(a, xarEffSymValidP) != nil))
+            (pairp(a) && xarProperListP(a) != nil && (xarAllP(a, xarEffSymValidP)) != nil))
     }()) != nil {
         return true
     } else {
@@ -1625,7 +1625,7 @@ func xarStructFieldsCtx(_ form: Any?, _ stbl: Any?, _ tpset: Any?, _ modCtx: Any
             if (symbolp(f0.0) &&
                 pairp(f0.1) &&
                 cddr(f0) == nil &&
-                (xarIsTypeExprCtxP(cadr(f0), stbl, tpset, modCtx) != nil ||
+                ((xarIsTypeExprCtxP(cadr(f0), stbl, tpset, modCtx)) != nil ||
                     xarExtTypeAppP(cadr(f0), xarCurEvset(stbl)))) {
                 return r2
             } else {
@@ -1720,7 +1720,7 @@ func xarCapSymValidP(_ x: Any?) -> Any? {
             let s = String(x)
             return (Int64(s.count) > 1 &&
                 s[0] == 33 &&
-                xarCapNameValidP(stringDowncase(sub(s, 1, Int64(s.count)))) != nil)
+                (xarCapNameValidP(stringDowncase(sub(s, 1, Int64(s.count))))) != nil)
         }()) != nil)
 }
 
@@ -1732,12 +1732,12 @@ func xarCapSymValidEvP(_ x: Any?, _ evset: Any?) -> Any? {
 
 /// Validate that every element of a capability list `(!io !fs ...)` is a valid static capability symbol.
 func xarCapListValidP(_ xs: Any?) -> Bool {
-    return (xarProperListP(xs) != nil && xarAllP(xs, xarCapSymValidP) != nil)
+    return (xarProperListP(xs) != nil && (xarAllP(xs, xarCapSymValidP)) != nil)
 }
 
 /// Validate that every element of a capability/effect list is a static capability or declared effect variable.
 func xarCapListValidEvP(_ xs: Any?, _ evset: Any?) -> Bool {
-    return (xarProperListP(xs) != nil && xarAllP(xs, { (x) in xarCapSymValidEvP(x, evset) }) != nil)
+    return (xarProperListP(xs) != nil && (xarAllP(xs, { (x) in xarCapSymValidEvP(x, evset) })) != nil)
 }
 
 /// Check whether a form is a valid static capability spec (`!cap` or non-empty proper list `(!cap ...)`).
@@ -1747,7 +1747,7 @@ func xarCapSpecValidP(_ c0: Any?) -> Any? {
 
 /// Check whether a form is a valid `def` capability/effect spec under the function's declared effect-variable set.
 func xarCapSpecValidEvP(_ c0: Any?, _ evset: Any?) -> Any? {
-    return (xarCapSymValidEvP(c0, evset) != nil ||
+    return ((xarCapSymValidEvP(c0, evset)) != nil ||
         (pairp(c0) && xarProperListP(c0) != nil && xarCapListValidEvP(c0, evset)))
 }
 
@@ -1764,7 +1764,7 @@ func xarEffSymValidP(_ x: Any?) -> Any? {
 func xarEffSpecValidP(_ c0: Any?) -> Any? {
     return (c0 == nil ||
         xarEffSymValidP(c0) != nil ||
-        (pairp(c0) && xarProperListP(c0) != nil && xarAllP(c0, xarEffSymValidP) != nil))
+        (pairp(c0) && xarProperListP(c0) != nil && (xarAllP(c0, xarEffSymValidP)) != nil))
 }
 
 /// Return true if a capability spec denotes pure-only (`!pure` or `(!pure ...)`).
@@ -1782,7 +1782,7 @@ func xarCapSpecPureP(_ c0: Any?) -> Any? {
 func xarSplitDefunCapEv(_ rest: Any?, _ evset: Any?) -> Any? {
     if (pairp(rest) && pairp(rest.1)) {
         let c0 = rest.0
-        if xarCapSpecValidEvP(c0, evset) != nil {
+        if (xarCapSpecValidEvP(c0, evset)) != nil {
             return (true, c0, rest.1)
         } else {
             return (nil, nil, rest)
@@ -1825,7 +1825,7 @@ func xarSplitRetRefinementTp(_ rawret: Any?, _ stbl: Any?, _ tpset: Any?, _ modC
         let p0 = cadr(rawret)
         if p0 == "result" {
             return (t0, true, p0)
-        } else if (!pairp(p0) || xarIsTypeExprCtxP(rawret, stbl, tpset, modCtx) != nil) {
+        } else if (!pairp(p0) || (xarIsTypeExprCtxP(rawret, stbl, tpset, modCtx)) != nil) {
             return (rawret, nil, nil)
         } else {
             return (t0, true, p0)
@@ -1919,7 +1919,7 @@ func xarPrescanExprLoop(_ stk: Any?, _ sx: Any?, _ jt: Any?, _ sp: Any?, _ pm: A
                 return xarPrescanExprLoop(xarPushListRev(e, rem), sx, jt, sp, pm, io)
             } else {
                 let hn = String(hd)
-                if xarStrEq2(hn, "quote", "__xa_vec_lit") != nil {
+                if (xarStrEq2(hn, "quote", "__xa_vec_lit")) != nil {
                     return xarPrescanExprLoop(rem, sx, jt, sp, pm, io)
                 } else {
                     let nsx = (hn == "sys-exec" ? sx + 1 : sx)
@@ -1965,7 +1965,7 @@ func xarDataVariantsHaveFieldP(_ variants: Any?, _ target: Any?, _ kw: Any?) -> 
         return nil
     } else {
         let v = variants.0
-        if (pairp(v) && xarDataFieldsHaveNameP(v.1, target, kw) != nil) {
+        if (pairp(v) && (xarDataFieldsHaveNameP(v.1, target, kw)) != nil) {
             return true
         } else {
             return xarDataVariantsHaveFieldP(variants.1, target, kw)
@@ -1976,7 +1976,7 @@ func xarDataVariantsHaveFieldP(_ variants: Any?, _ target: Any?, _ kw: Any?) -> 
 /// Prepend `_` to the JS/TS ADT discriminant tag (`tag`, `_tag`, ...) until it avoids every variant
 /// field name.
 func xarDataPickDtagLoop(_ variants: Any?, _ cand: Any?, _ kw: Any?) -> Any? {
-    if xarDataVariantsHaveFieldP(variants, cand, kw) != nil {
+    if (xarDataVariantsHaveFieldP(variants, cand, kw)) != nil {
         return xarDataPickDtagLoop(variants, "_" + cand, kw)
     } else {
         return cand
@@ -2204,7 +2204,7 @@ func xarDocAddCommentLine(_ src: Any?, _ i: Any?, _ end: Any?, _ pending: Any?) 
     let s0 = xarDocStripSemi(src, i, e)
     let s1 = ((s0 < e && src[s0] == 32) ? s0 + 1 : s0)
     let line = sub(src, s1, e)
-    if xarDocDividerLoop(line, 0, Int64(line.count), 0) != nil {
+    if (xarDocDividerLoop(line, 0, Int64(line.count), 0)) != nil {
         return nil
     } else {
         return (line, pending)
@@ -2524,7 +2524,7 @@ func xarPrescanModExps(_ args: Any?, _ stbl: Any?, _ mlow: Any?) -> Any? {
         let a = args.0
         if symbolp(a) {
             let low = stringDowncase(String(a))
-            if xarStrEq2(low, "*", ":all") != nil {
+            if (xarStrEq2(low, "*", ":all")) != nil {
                 return xarPrescanModExps(args.1, stbl.merging(["__mod_exp_all_" + mlow: true]) { _, new in new }, mlow)
             } else {
                 let cur = stbl["__mod_exps_" + mlow]
@@ -2583,7 +2583,7 @@ func xarPrescanDataVariants(_ tlow: Any?, _ variants: Any?, _ stbl: Any?, _ case
             let pbase = xarPascalBaseFor(vraw, cases)
             let key = (modPfx == nil ? vlow : modPfx + "/" + vlow)
             let st00 = (((stbl.merging([key: Optional<Any>.none as Any]) { _, new in new }).merging(["__adt_" + key: tlow]) { _, new in new }).merging(["__adt_self_" + key: Optional<Any>.none as Any]) { _, new in new }).merging(["__pascal_" + key: pbase]) { _, new in new }
-            let st0 = st00.merging([(modPfx == nil ? "__top_type_" : "__mod_type_") + key: true]) { _, new in new }
+            let st0 = st00.merging([((modPfx == nil ? "__top_type_" : "__mod_type_")) + key: true]) { _, new in new }
             return xarPrescanDataVariants(tlow, variants.1, st0, cases, modPfx)
         } else if (pairp(v) && symbolp(v.0)) {
             let vraw = String(v.0)
@@ -2597,7 +2597,7 @@ func xarPrescanDataVariants(_ tlow: Any?, _ variants: Any?, _ stbl: Any?, _ case
             let sflags = xarDataSelfFlags(v.1, tlow, nil)
             let key = (modPfx == nil ? vlow : modPfx + "/" + vlow)
             let st00 = ((((stbl.merging([key: fnames]) { _, new in new }).merging(["__ftys_" + key: ftys]) { _, new in new }).merging(["__adt_" + key: tlow]) { _, new in new }).merging(["__adt_self_" + key: sflags]) { _, new in new }).merging(["__pascal_" + key: pbase]) { _, new in new }
-            let st0 = st00.merging([(modPfx == nil ? "__top_type_" : "__mod_type_") + key: true]) { _, new in new }
+            let st0 = st00.merging([((modPfx == nil ? "__top_type_" : "__mod_type_")) + key: true]) { _, new in new }
             return xarPrescanDataVariants(tlow, variants.1, st0, cases, modPfx)
         } else {
             return xarPrescanDataVariants(tlow, variants.1, stbl, cases, modPfx)
@@ -2698,7 +2698,7 @@ func xarResolveTraitKeyRaw(_ traw: String, _ curmod: Any?, _ aliases: Any?, _ un
             return uqM + "/" + low
         } else if (stbl != nil && (stbl.index(forKey: "__trait_" + low) != nil)) {
             return low
-        } else if (uqM != nil && stbl != nil && xarInlineModP(uqM, stbl) != nil) {
+        } else if (uqM != nil && stbl != nil && (xarInlineModP(uqM, stbl)) != nil) {
             return uqM + "/" + low
         } else {
             return low
@@ -2737,7 +2737,7 @@ func xarResolveTraitKeyCtx(_ traw: String, _ modCtx: Any?, _ stbl: Any?) -> Stri
                 return uqM + "/" + low
             } else if (stbl != nil && (stbl.index(forKey: "__trait_" + low) != nil)) {
                 return low
-            } else if (uqM != nil && stbl != nil && xarInlineModP(uqM, stbl) != nil) {
+            } else if (uqM != nil && stbl != nil && (xarInlineModP(uqM, stbl)) != nil) {
                 return uqM + "/" + low
             } else {
                 return low
@@ -2972,7 +2972,7 @@ func xarTraitPascalIn(_ traw: String, _ env: Any?, _ stbl: Any?, _ kw: Any?, _ l
         return "crate::" + pbase
     } else if tmod == nil {
         return pbase
-    } else if xarStrEq2(lang, "py", "js") != nil {
+    } else if (xarStrEq2(lang, "py", "js")) != nil {
         return xarFixIdentHead(xarModPascalPfx(tmod, kw) + "__" + pbase, kw)
     } else if lang == "ts" {
         if cm == tmod {
@@ -3046,20 +3046,20 @@ func xarPrescanTypeHdrsLoop(_ forms: Any?, _ stbl: Any?, _ cases: Any?, _ modPfx
                 let tpbase = xarPascalBaseFor(traw, cases)
                 let key = (modPfx == nil ? tlow : modPfx + "/" + tlow)
                 let st00 = ((stbl.merging(["__type_" + key: true]) { _, new in new }).merging(["__pascal_" + key: tpbase]) { _, new in new }).merging(["__has_type_alias": true]) { _, new in new }
-                let st0a = st00.merging([(modPfx == nil ? "__top_type_" : "__mod_type_") + key: true]) { _, new in new }
+                let st0a = st00.merging([((modPfx == nil ? "__top_type_" : "__mod_type_")) + key: true]) { _, new in new }
                 let st0 = (tps == nil ? st0a.merging(["__type_target_" + key: cddr(f).0]) { _, new in new } : st0a)
                 let st1 = (tps == nil ? st0 : st0.merging(["__type_tparams_" + key: tps]) { _, new in new })
                 let st2 = xarModPutDef(st1, modPfx, tlow)
                 return xarPrescanTypeHdrsLoop(rem, st2, cases, modPfx)
             } else if xarT21aNewtypeFormP(f) != nil {
                 return xarPrescanTypeHdrsLoop(rem, xarT21aPrescanNewtype(f, stbl, cases, modPfx), cases, modPfx)
-            } else if (xarStrEq2(hn, "defstruct", "struct") != nil && pairp(f.1) && xarCoreMTypeHdrP(cadr(f))) {
+            } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil && pairp(f.1) && xarCoreMTypeHdrP(cadr(f))) {
                 let (_ssym, sname, tps) = xarSplitTypeHdr(cadr(f))
                 let slow = stringDowncase(sname)
                 let pbase = xarPascalBaseFor(sname, cases)
                 let key = (modPfx == nil ? slow : modPfx + "/" + slow)
                 let st00 = ((stbl.merging(["__type_" + key: true]) { _, new in new }).merging(["__is_struct_" + key: true]) { _, new in new }).merging(["__pascal_" + key: pbase]) { _, new in new }
-                let st0 = st00.merging([(modPfx == nil ? "__top_type_" : "__mod_type_") + key: true]) { _, new in new }
+                let st0 = st00.merging([((modPfx == nil ? "__top_type_" : "__mod_type_")) + key: true]) { _, new in new }
                 let st1 = (tps == nil ? st0 : xarAddTparamsMap(tps, st0.merging(["__type_tparams_" + key: tps]) { _, new in new }))
                 let st2 = xarModPutDef(
                     xarModPutDef(xarModPutDef(st1, modPfx, slow), modPfx, "make-" + slow),
@@ -3075,7 +3075,7 @@ func xarPrescanTypeHdrsLoop(_ forms: Any?, _ stbl: Any?, _ cases: Any?, _ modPfx
                 let vraws = xarDataVarRaws(cddr(f), nil)
                 let key = (modPfx == nil ? tlow : modPfx + "/" + tlow)
                 let st00 = (((stbl.merging(["__type_" + key: true]) { _, new in new }).merging(["__adt_dtag_" + key: dtag]) { _, new in new }).merging(["__adt_vraws_" + key: vraws]) { _, new in new }).merging(["__pascal_" + key: tpbase]) { _, new in new }
-                let st0 = st00.merging([(modPfx == nil ? "__top_type_" : "__mod_type_") + key: true]) { _, new in new }
+                let st0 = st00.merging([((modPfx == nil ? "__top_type_" : "__mod_type_")) + key: true]) { _, new in new }
                 let st1 = (tps == nil ? st0 : xarAddTparamsMap(tps, st0.merging(["__type_tparams_" + key: tps]) { _, new in new }))
                 let st2 = xarModPutDef(xarModPutDef(st1, modPfx, tlow), modPfx, tlow + "-p")
                 let md0 = (modPfx == nil ? [:] : st2["__mod_defs_" + modPfx, default: [:]])
@@ -3179,7 +3179,7 @@ func xarPrescanTypeFieldsLoop(_ forms: Any?, _ stbl: Any?, _ modCtx: Any?, _ mod
                 return xarPrescanTypeFieldsLoop(rem, stbl, xarModCtxApplyImport(modCtx, f, stbl), modPfx)
             } else if xarImplFormP(f) != nil {
                 return xarPrescanTypeFieldsLoop(rem, xarPrescanImplCtx(f, stbl, modCtx, modPfx), modCtx, modPfx)
-            } else if (xarStrEq2(hn, "defstruct", "struct") != nil && pairp(f.1) && xarCoreMTypeHdrP(cadr(f))) {
+            } else if ((xarStrEq2(hn, "defstruct", "struct")) != nil && pairp(f.1) && xarCoreMTypeHdrP(cadr(f))) {
                 let (_ssym, sname, tps) = xarSplitTypeHdr(cadr(f))
                 let slow = stringDowncase(sname)
                 let tpset = xarTparamStrsToSet(xarValueTparams(tps), [:])
@@ -3522,7 +3522,7 @@ func xarPrescanLamvarsLoop(_ stk: Any?, _ stbl: Any?) -> Any? {
                     xarPrescanLamvarsPush(cddr(f).1, rem),
                     xarPrescanLamvarsParams(cddr(f).0, stbl)
                 )
-            } else if xarStrEq2(hn, "quote", "quasiquote") != nil {
+            } else if (xarStrEq2(hn, "quote", "quasiquote")) != nil {
                 return xarPrescanLamvarsLoop(rem, stbl)
             } else {
                 return xarPrescanLamvarsLoop(xarPrescanLamvarsPush(f.1, rem), stbl)
@@ -3611,7 +3611,7 @@ func xarSizedVecFormP(_ f: Any?, _ stbl: Any?, _ tpset: Any?) -> Any? {
                 return (xarPrimVecLen(args) >= 0 || Int64((xarT12PrimVecLenSym(args, stbl, tpset)).count) > 0)
             } else if (hn == "vec" || hn == "pvec") {
                 return ((xarVecTailLen(args) >= 0 || Int64((xarT12VecTailLenSym(args, stbl, tpset)).count) > 0) &&
-                    xarIsTypeExprCtxP(args.0, stbl, (tpset == nil ? [:] : tpset), nil) != nil)
+                    (xarIsTypeExprCtxP(args.0, stbl, (tpset == nil ? [:] : tpset), nil)) != nil)
             } else {
                 return nil
             }
@@ -3630,7 +3630,7 @@ func xarPrescanSizedVecLoop(_ stk: Any?, _ stbl: Any?) -> Any? {
         let rem = stk.1
         if !pairp(f) {
             return xarPrescanSizedVecLoop(rem, stbl)
-        } else if xarSizedVecFormP(f, stbl, tpset) != nil {
+        } else if (xarSizedVecFormP(f, stbl, tpset)) != nil {
             return stbl.merging(["__has_sized_vec": true]) { _, new in new }
         } else {
             return xarPrescanSizedVecLoop(xarSizedVecPush(f, xarSizedVecChildTpset(f, tpset), rem), stbl)
@@ -3710,7 +3710,7 @@ func xarRenderBanner(_ stats: Any?, _ lang: Any?) -> Any? {
         if (lang == "py" && hasGen != nil) {
             let atv = stbl["__all_tvar_names"]
             let vs = (atv == nil ? nil : mapKeys(atv))
-            return (st > 0 ? "" : "from __future__ import annotations\n") + "from typing import Generic, TypeVar\n" + xarRenderPyTvarNames(vs, nil)
+            return ((st > 0 ? "" : "from __future__ import annotations\n")) + "from typing import Generic, TypeVar\n" + xarRenderPyTvarNames(vs, nil)
         } else {
             return ""
         }
@@ -3719,16 +3719,16 @@ func xarRenderBanner(_ stats: Any?, _ lang: Any?) -> Any? {
         if (lang == "py" &&
             stbl != nil &&
             ((stbl.index(forKey: "__has_sized_vec") != nil) || (stbl.index(forKey: "__has_refine") != nil))) {
-            return ((st > 0 || hasGen != nil) ? "" : "from __future__ import annotations\n") + "from typing import Annotated\n"
+            return (((st > 0 || hasGen != nil) ? "" : "from __future__ import annotations\n")) + "from typing import Annotated\n"
         } else {
             return ""
         }
     }())
-    let pyLit = ((lang == "py" && stbl != nil && (stbl.index(forKey: "__has_sym_lit") != nil)) ? ((st > 0 || hasGen != nil || Int64(pyAnn.count) > 0) ? "" : "from __future__ import annotations\n") + "from typing import Literal\n" : "")
-    let pyTr = ((lang == "py" && stbl != nil && (stbl.index(forKey: "__has_trait_decl") != nil)) ? ((st > 0 || hasGen != nil || Int64(pyAnn.count) > 0 || Int64(pyLit.count) > 0) ? "" : "from __future__ import annotations\n") + "from typing import Protocol\n" : "")
+    let pyLit = ((lang == "py" && stbl != nil && (stbl.index(forKey: "__has_sym_lit") != nil)) ? (((st > 0 || hasGen != nil || Int64(pyAnn.count) > 0) ? "" : "from __future__ import annotations\n")) + "from typing import Literal\n" : "")
+    let pyTr = ((lang == "py" && stbl != nil && (stbl.index(forKey: "__has_trait_decl") != nil)) ? (((st > 0 || hasGen != nil || Int64(pyAnn.count) > 0 || Int64(pyLit.count) > 0) ? "" : "from __future__ import annotations\n")) + "from typing import Protocol\n" : "")
     let pyNt = ({
         if (lang == "py" && stbl != nil && (stbl.index(forKey: "__has_newtype") != nil)) {
-            return ({
+            return (({
                 if (st > 0 ||
                     hasGen != nil ||
                     Int64(pyAnn.count) > 0 ||
@@ -3738,7 +3738,7 @@ func xarRenderBanner(_ stats: Any?, _ lang: Any?) -> Any? {
                 } else {
                     return "from __future__ import annotations\n"
                 }
-            }()) + "from typing import Any, NewType\n"
+            }())) + "from typing import Any, NewType\n"
         } else {
             return ""
         }

@@ -3309,12 +3309,12 @@ pub fn xar_impl_is_last_in_mod_p(f: Val, impl_mod: Val, want_mod: Val, recs: Val
 
 /// True when `recs` contains at least one impl record written inside `want-mod`.
 pub fn xar_trait_has_impl_in_mod_p(want_mod: Val, recs: Val) -> bool {
-    (!(xar_filter(
+    (!((xar_filter(
         recs,
         (|r| {
             (xar_impl_rec_mod(r) == want_mod)
         })
-    )).is_none())
+    )).is_none()))
 }
 
 /// Lowercased canonical trait key declaring a method key (`"cmp"` or `"m/cmp"`), or `nil`.

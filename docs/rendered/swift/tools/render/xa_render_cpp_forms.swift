@@ -30,13 +30,13 @@ func xarCppScrutIsVariantP(_ scrut: Any?, _ hn: Any?, _ env: Any?, _ stbl: Any?)
         return (stringp(adtTname) &&
             stringp(lt) &&
             !(stbl.index(forKey: "__cpp_single_" + ak) != nil) &&
-            xarCppTypeMatchesP(lt, adtTname) != nil)
+            (xarCppTypeMatchesP(lt, adtTname)) != nil)
     }
 }
 
 /// Format a C++20 field access over a pointer `v->field` or value `v.field`.
 func xarCppFieldAccess(_ base: Any?, _ isPtr: Any?, _ rawField: Any?, _ kw: Any?) -> Any? {
-    return base + (isPtr != nil ? "->" : ".") + xarCppSanitizeIdent(rawField, kw)
+    return base + ((isPtr != nil ? "->" : ".")) + xarCppSanitizeIdent(rawField, kw)
 }
 
 /// Test whether field `raw-field` on struct/variant `hn` was boxed in `AlBox<T>` during prescan.
@@ -82,7 +82,7 @@ func xarCppPatStruct(_ hn: Any?, _ fields: Any?, _ args: Any?, _ scrut: Any?, _ 
     let kw = xarCppStblKw(stbl)
     let sname = xarCppPatStructName(hn, scrut, env, stbl, kw)
     let isSingle = xarCppSingleAdtP(hn, env, stbl)
-    let direct = (isSingle != nil && xarCppScrutIsStructP(scrut, sname, stbl) != nil)
+    let direct = (isSingle != nil && (xarCppScrutIsStructP(scrut, sname, stbl)) != nil)
     let useStd = xarCppScrutIsVariantP(scrut, hn, env, stbl)
     let getExpr = (useStd != nil ? "std::get_if<" + sname + ">(&" + scrut + ")" : "al_get_if<" + sname + ">(" + scrut + ")")
     let hdr = (direct != nil ? "true" : "(" + getExpr + " != nullptr)")
@@ -116,7 +116,7 @@ func xarCppPatQuoteEq(_ q: Any?, _ scrut: Any?) -> Any? {
 
 /// Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`, using `al_eq` for literal arms.
 func xarCppPatCond(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
-    let nullFn = ((stbl != nil && stbl["__cpp_is_list_" + scrut] != nil) ? "al_list_empty(" : "al_is_null(")
+    let nullFn = ((stbl != nil && (stbl["__cpp_is_list_" + scrut]) != nil) ? "al_list_empty(" : "al_is_null(")
     if pat == nil {
         return nullFn + scrut + ")"
     } else if pat == true {
@@ -139,7 +139,7 @@ func xarCppPatCond(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any
             return "al_eq(" + scrut + ", true)"
         } else if xarCppKeywordSymP(nm) != nil {
             return "al_eq(" + scrut + ", al_sym(" + xarCppEscapeStr(nm) + "))"
-        } else if xarAdtZeroFieldInP(pat, env, stbl) != nil {
+        } else if (xarAdtZeroFieldInP(pat, env, stbl)) != nil {
             return xarCppPatStruct(nm, nil, nil, scrut, env, stbl)
         } else {
             return "true"
@@ -169,7 +169,7 @@ func xarCppPatCond(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any
             return xarCppPatList(args, scrut, env, stbl)
         } else if hn == "vec" {
             return xarCppPatVec(args, 0, xarProperListLen(args), scrut, env, stbl, nil)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             return xarCppPatStruct(hn, xarStblGetFieldsIn(hn, env, stbl), args, scrut, env, stbl)
         } else {
             return "false"
@@ -209,7 +209,7 @@ func xarCppPatCollectStructBindsDirect(_ hn: Any?, _ fields: Any?, _ args: Any?,
                 !(String(p) == "nil") &&
                 !(String(p) == "t") &&
                 !(xarCppKeywordSymP(String(p)) != nil) &&
-                !(xarAdtZeroFieldInP(p, env, stbl) != nil)) {
+                !((xarAdtZeroFieldInP(p, env, stbl)) != nil)) {
                 return ([p, facc, xarCppPatFieldBoxedP(hn, fraw, env, stbl)], acc)
             } else {
                 return xarCppPatCollectBinds(p, facc, env, stbl, acc)
@@ -229,7 +229,7 @@ func xarCppPatCollectBinds(_ pat: Any?, _ access: Any?, _ env: Any?, _ stbl: Any
             nm == "nil" ||
             nm == "t" ||
             xarCppKeywordSymP(nm) != nil ||
-            xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+            (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
             return acc
         } else {
             return ([pat, access, nil], acc)
@@ -253,10 +253,10 @@ func xarCppPatCollectBinds(_ pat: Any?, _ access: Any?, _ env: Any?, _ stbl: Any
             return xarCppPatCollectListBinds(args, access, env, stbl, acc)
         } else if hn == "vec" {
             return xarCppPatCollectVecBinds(args, 0, access, env, stbl, acc)
-        } else if xarStblHasInP(hn, env, stbl) != nil {
+        } else if (xarStblHasInP(hn, env, stbl)) != nil {
             let sname = xarCppPatStructName(hn, access, env, stbl, xarCppStblKw(stbl))
             let isSingle = xarCppSingleAdtP(hn, env, stbl)
-            let direct = (isSingle != nil && xarCppScrutIsStructP(access, sname, stbl) != nil)
+            let direct = (isSingle != nil && (xarCppScrutIsStructP(access, sname, stbl)) != nil)
             let useStd = xarCppScrutIsVariantP(access, hn, env, stbl)
             let base = ({
                 if direct != nil {
@@ -326,19 +326,19 @@ func xarCppEmitPatBinds(_ bnds: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?, _ 
 /// Inspect whether a top-level `match` pattern is a direct struct or ADT variant pattern for `std::get_if`/`al_get_if`.
 func xarCppMatchStructPatInfo(_ pat: Any?, _ scrut: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     let kw = xarCppStblKw(stbl)
-    if (symbolp(pat) && xarAdtZeroFieldInP(pat, env, stbl) != nil) {
+    if (symbolp(pat) && (xarAdtZeroFieldInP(pat, env, stbl)) != nil) {
         let hn = String(pat)
         let sname = xarCppPatStructName(hn, scrut, env, stbl, kw)
         let isSingle = xarCppSingleAdtP(hn, env, stbl)
-        let direct = (isSingle != nil && xarCppScrutIsStructP(scrut, sname, stbl) != nil)
+        let direct = (isSingle != nil && (xarCppScrutIsStructP(scrut, sname, stbl)) != nil)
         let useStd = xarCppScrutIsVariantP(scrut, hn, env, stbl)
         return (true, hn, sname, nil, nil, direct, useStd)
-    } else if (pairp(pat) && symbolp(pat.0) && xarStblHasInP(String(pat.0), env, stbl) != nil) {
+    } else if (pairp(pat) && symbolp(pat.0) && (xarStblHasInP(String(pat.0), env, stbl)) != nil) {
         let hn = String(pat.0)
         let sname = xarCppPatStructName(hn, scrut, env, stbl, kw)
         let fields = xarStblGetFieldsIn(hn, env, stbl)
         let isSingle = xarCppSingleAdtP(hn, env, stbl)
-        let direct = (isSingle != nil && xarCppScrutIsStructP(scrut, sname, stbl) != nil)
+        let direct = (isSingle != nil && (xarCppScrutIsStructP(scrut, sname, stbl)) != nil)
         let useStd = xarCppScrutIsVariantP(scrut, hn, env, stbl)
         return (true, hn, sname, fields, pat.1, direct, useStd)
     } else {
@@ -404,7 +404,7 @@ func xarCppEmitNilFallback(_ mode: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?,
     let rty = xarCppResolveAlias(rty0, env, stbl)
     if mode == "void" {
         return ""
-    } else if (stringp(rty) && stringEqAt(rty, 0, "std::optional<") != nil) {
+    } else if (stringp(rty) && (stringEqAt(rty, 0, "std::optional<")) != nil) {
         return pad + "return std::nullopt;\n"
     } else if (stringp(rty) && rty == "bool") {
         return pad + "return false;\n"
@@ -436,7 +436,7 @@ func xarCppRenderMatchOrGuarded(_ scrut: Any?, _ alts: Any?, _ `guard`: Any?, _ 
         let condS = xarIndentCont(c3, pad)
         let mark = (doneVar == nil ? "" : xarCppIndent(lvl + 1) + doneVar + " = true;\n")
         let bstr = xarCppRenderStmts(body, mode, lvl + 1, env2, stbl2, multiRet, nil)
-        let hdr = pad + (first != nil ? "if (" : "} else if (") + condS + ") {\n"
+        let hdr = pad + ((first != nil ? "if (" : "} else if (")) + condS + ") {\n"
         return xarCppRenderMatchOrGuarded(
             scrut,
             alts.1,
@@ -485,7 +485,7 @@ func xarCppRenderMatchClausesLoop(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, 
         } else {
             let (pat, hasG, `guard`, rawBody) = xarSplitMatchClause(cl)
             let body = (rawBody == nil ? [nil] : rawBody)
-            if xarPatHasOrBindsInP(pat, env, stbl) != nil {
+            if (xarPatHasOrBindsInP(pat, env, stbl)) != nil {
                 let alts = xarPatExpandOrsIn(pat, env, stbl)
                 if hasG != nil {
                     return xarCppRenderMatchOrGuarded(
@@ -592,7 +592,7 @@ func xarCppRenderMatchClausesLoop(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, 
                             } else if subConds == nil {
                                 return "; !" + doneVar + " && " + sv + " != nullptr"
                             } else {
-                                return "; " + donePfx + sv + " != nullptr && " + (subConds.1 == nil ? subConds.0 : "(" + stringJoin(subConds, " && ") + ")")
+                                return "; " + donePfx + sv + " != nullptr && " + ((subConds.1 == nil ? subConds.0 : "(" + stringJoin(subConds, " && ") + ")"))
                             }
                         }())
                         let hdr = pad + "if (const auto* " + sv + " = " + getCall + condTail + ") {\n"
@@ -788,8 +788,8 @@ func xarCppLetPrepLoop(_ bnds: Any?, _ _body: Any?, _ outerEnv: Any?, _ env: Any
         let isMut = xarCppSymMutInP(sym, stbl)
         let isU = (hasTy != nil && xarTyIsUniqueP(ty) != nil)
         let isUnused = xarCppUnderPrefixedP(sym)
-        let isBx = (tyS == nil && xarCppExprIsBoxedP(rhs, outerEnv, stbl) != nil)
-        let isOpt = (tyS == nil && !(isBx != nil) && xarCppExprIsOptCallP(rhs, outerEnv, stbl) != nil)
+        let isBx = (tyS == nil && (xarCppExprIsBoxedP(rhs, outerEnv, stbl)) != nil)
+        let isOpt = (tyS == nil && !(isBx != nil) && (xarCppExprIsOptCallP(rhs, outerEnv, stbl)) != nil)
         let isLst = (hasTy != nil ? xarCppAlienTyIsListP(ty, outerEnv, stbl) : xarCppExprIsListP(rhs, outerEnv, stbl))
         let (nm, env2) = xarCppEnvAllocWild(sym, env)
         let stbl1 = ({
@@ -840,8 +840,8 @@ func xarCppLetstarEmitLoop(_ bnds: Any?, _ _body: Any?, _ lvl: Any?, _ env: Any?
         let isMut = xarCppSymMutInP(sym, stbl)
         let isU = (hasTy != nil && xarTyIsUniqueP(ty) != nil)
         let isUnused = xarCppUnderPrefixedP(sym)
-        let isBx = (tyS == nil && xarCppExprIsBoxedP(rhs, env, stbl) != nil)
-        let isOpt = (tyS == nil && !(isBx != nil) && xarCppExprIsOptCallP(rhs, env, stbl) != nil)
+        let isBx = (tyS == nil && (xarCppExprIsBoxedP(rhs, env, stbl)) != nil)
+        let isOpt = (tyS == nil && !(isBx != nil) && (xarCppExprIsOptCallP(rhs, env, stbl)) != nil)
         let isLst = (hasTy != nil ? xarCppAlienTyIsListP(ty, env, stbl) : xarCppExprIsListP(rhs, env, stbl))
         let (nm, env2) = xarCppEnvAllocWild(sym, env)
         let stbl1 = ({
@@ -869,7 +869,7 @@ func xarCppMvletBindLoop(_ vars: Any?, _ env: Any?, _ stbl: Any?, _ accN: Any?, 
         let (sym, _ht, _ty) = xarSplitLetLhs(vars.0)
         let isWild = (symbolp(sym) && String(sym) == "_")
         let allocSym = (isWild != nil ? "xar_unused" : sym)
-        let isMut = (!(isWild != nil) && xarCppSymMutInP(sym, stbl) != nil)
+        let isMut = (!(isWild != nil) && (xarCppSymMutInP(sym, stbl)) != nil)
         let isUn = (isWild != nil || xarCppUnderPrefixedP(sym) != nil)
         let (nm, env2) = xarCppEnvAlloc(allocSym, env)
         return xarCppMvletBindLoop(
@@ -1059,7 +1059,7 @@ func xarCppStripOuterParens(_ s: Any?) -> Any? {
     if (n >= 2 &&
         s[0] == 40 &&
         s[n - 1] == 41 &&
-        xarCppWrappedParensLoop(s, 1, n - 1, 1, nil, nil) != nil) {
+        (xarCppWrappedParensLoop(s, 1, n - 1, 1, nil, nil)) != nil) {
         return xarCppStripOuterParens(sub(s, 1, n - 1))
     } else {
         return s
@@ -1070,7 +1070,7 @@ func xarCppStripOuterParens(_ s: Any?) -> Any? {
 func xarCppRenderIfChain(_ tst: Any?, _ thn: Any?, _ els: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ stbl: Any?, _ isFirst: Any?, _ multiRet: Any?, _ acc: Any?) -> Any? {
     let pad = xarCppIndent(lvl)
     let cstr = xarIndentCont(xarCppStripOuterParens(xarCppRenderCond(tst, env, stbl)), pad)
-    let hdr = pad + (isFirst != nil ? "if (" : "} else if (") + cstr + ") {\n"
+    let hdr = pad + ((isFirst != nil ? "if (" : "} else if (")) + cstr + ") {\n"
     let thnS = xarCppRenderStmts([thn], mode, lvl + 1, env, stbl, multiRet, nil)
     let acc1 = (thnS, (hdr, acc))
     if (pairp(els) && symbolp(els.0) && els.0 == "if" && xarProperListLen(els.1) >= 2) {
@@ -1126,13 +1126,13 @@ func xarCppRenderCondChain(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env: An
             } else if noBody != nil {
                 let (cv, env2) = xarCppEnvAlloc("xar_cond", env)
                 let tstr = xarIndentCont(xarCppRenderExpr(tst, env, stbl), pad)
-                let tchk = (xarCppExprIsListP(tst, env, stbl) != nil ? "!al_list_empty(" + cv + ")" : "al_truthy(" + cv + ")")
-                let hdr = pad + (isFirst != nil ? "if (" : "} else if (") + "const auto " + cv + " = " + tstr + "; " + tchk + ") {\n"
+                let tchk = ((xarCppExprIsListP(tst, env, stbl)) != nil ? "!al_list_empty(" + cv + ")" : "al_truthy(" + cv + ")")
+                let hdr = pad + ((isFirst != nil ? "if (" : "} else if (")) + "const auto " + cv + " = " + tstr + "; " + tchk + ") {\n"
                 let bstr = xarCppEmitRetStr(cv, mode, lvl + 1, multiRet)
                 return xarCppRenderCondChain(rem, mode, lvl, env2, stbl, nil, multiRet, (bstr, (hdr, acc)))
             } else {
                 let cstr = xarIndentCont(xarCppStripOuterParens(xarCppRenderCond(tst, env, stbl)), pad)
-                let hdr = pad + (isFirst != nil ? "if (" : "} else if (") + cstr + ") {\n"
+                let hdr = pad + ((isFirst != nil ? "if (" : "} else if (")) + cstr + ") {\n"
                 let bstr = xarCppRenderStmts(body, mode, lvl + 1, env, stbl, multiRet, nil)
                 return xarCppRenderCondChain(rem, mode, lvl, env, stbl, nil, multiRet, (bstr, (hdr, acc)))
             }
@@ -1335,7 +1335,7 @@ func xarCppRenderCaseIfClauses(_ kv: Any?, _ clauses: Any?, _ mode: Any?, _ lvl:
                 }
             } else {
                 let cstr = xarCppCaseIfCond(kv, keys, nil)
-                let hdr = pad + (isFirst != nil ? "if (" : "} else if (") + cstr + ") {\n"
+                let hdr = pad + ((isFirst != nil ? "if (" : "} else if (")) + cstr + ") {\n"
                 let bstr = xarCppRenderStmts(body, mode, lvl + 1, env, stbl, multiRet, nil)
                 return xarCppRenderCaseIfClauses(kv, rem, mode, lvl, env, stbl, nil, multiRet, (bstr, (hdr, acc)))
             }
@@ -1361,8 +1361,8 @@ func xarCppRenderCaseStmt(_ key: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any
     let pad1 = xarCppIndent(lvl + 1)
     let kstr = xarIndentCont(xarCppRenderExpr(key, env, stbl), pad)
     let (kv, env2) = xarCppEnvAlloc("xar_case_k", env)
-    if xarCppCaseAllIntP(clauses, [:], nil) != nil {
-        if xarCppStaticIntKeyP(key, kstr, env, stbl) != nil {
+    if (xarCppCaseAllIntP(clauses, [:], nil)) != nil {
+        if (xarCppStaticIntKeyP(key, kstr, env, stbl)) != nil {
             return pad + "const auto " + kv + " = " + kstr + ";\n" + pad + "switch (al_int(" + kv + ")) {\n" + xarCppRenderSwitchClausesOpt(clauses, mode, lvl + 1, env2, stbl, nil, multiRet, nil, nil, nil) + pad + "}\n"
         } else {
             let (intCls, hasDef, defBody) = xarCppSplitCaseDefault(clauses, nil)
@@ -1374,7 +1374,7 @@ func xarCppRenderCaseStmt(_ key: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: Any
                     return pad + "const auto " + kv + " = " + kstr + ";\n" + pad + "if (al_is_int(" + kv + ")) {\n" + pad1 + "switch (al_int(" + kv + ")) {\n" + xarCppRenderSwitchClausesOpt(intCls, mode, lvl + 2, env2, stbl, true, multiRet, nil, true, nil) + pad1 + "}\n" + pad + "}\n"
                 }
             } else {
-                return pad + "const auto " + kv + " = " + kstr + ";\n" + pad + "if (al_is_int(" + kv + ")) {\n" + pad1 + "switch (al_int(" + kv + ")) {\n" + xarCppRenderSwitchClausesOpt(intCls, mode, lvl + 2, env2, stbl, true, multiRet, nil, true, nil) + pad1 + "}\n" + pad + "}\n" + (hasDef != nil ? xarCppRenderStmts(defBody, mode, lvl, env2, stbl, multiRet, nil) : xarCppEmitNilFallback(mode, lvl, env2, stbl, multiRet))
+                return pad + "const auto " + kv + " = " + kstr + ";\n" + pad + "if (al_is_int(" + kv + ")) {\n" + pad1 + "switch (al_int(" + kv + ")) {\n" + xarCppRenderSwitchClausesOpt(intCls, mode, lvl + 2, env2, stbl, true, multiRet, nil, true, nil) + pad1 + "}\n" + pad + "}\n" + ((hasDef != nil ? xarCppRenderStmts(defBody, mode, lvl, env2, stbl, multiRet, nil) : xarCppEmitNilFallback(mode, lvl, env2, stbl, multiRet)))
             }
         }
     } else {
@@ -1390,9 +1390,9 @@ func xarCppRenderMatchStmt(_ scrut: Any?, _ clauses: Any?, _ mode: Any?, _ lvl: 
     let (mv, env2) = xarCppEnvAlloc("xar_m", env)
     let slt = ((symbolp(scrut) && stbl != nil) ? stbl["__cpp_ltype_" + sstr] : nil)
     let stbl1 = (stringp(slt) ? stbl.merging(["__cpp_ltype_" + mv: slt]) { _, new in new } : stbl)
-    let stbl2 = ((stbl1 != nil && xarCppExprIsListP(scrut, env, stbl) != nil) ? stbl1.merging(["__cpp_is_list_" + mv: true]) { _, new in new } : stbl1)
+    let stbl2 = ((stbl1 != nil && (xarCppExprIsListP(scrut, env, stbl)) != nil) ? stbl1.merging(["__cpp_is_list_" + mv: true]) { _, new in new } : stbl1)
     let mstr = xarCppRenderMatchClauses(mv, clauses, mode, lvl, env2, stbl2, isAdt, multiRet)
-    let bindS = (!(xarStrContainsP(mstr, mv) != nil) ? pad + "(void)(" + sstr + ");\n" : pad + "const auto " + mv + " = " + sstr + ";\n")
+    let bindS = (!((xarStrContainsP(mstr, mv)) != nil) ? pad + "(void)(" + sstr + ");\n" : pad + "const auto " + mv + " = " + sstr + ";\n")
     return bindS + mstr
 }
 
@@ -1403,7 +1403,7 @@ func xarCppRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env
     let isAdt = xarMatchAdtInP(pcls, env, stbl)
     if !(hasAfter != nil) {
         let (mv, env2) = xarCppEnvAlloc("xar_msg", env)
-        return pad + "const auto " + mv + " = al_recv(); // recv-match\n" + (pcls == nil ? xarCppEmitNilFallback(mode, lvl, env, stbl, multiRet) : xarCppRenderMatchClauses(mv, pcls, mode, lvl, env2, stbl, isAdt, multiRet))
+        return pad + "const auto " + mv + " = al_recv(); // recv-match\n" + ((pcls == nil ? xarCppEmitNilFallback(mode, lvl, env, stbl, multiRet) : xarCppRenderMatchClauses(mv, pcls, mode, lvl, env2, stbl, isAdt, multiRet)))
     } else {
         let (msgv, env1) = xarCppEnvAlloc("xar_msg", env)
         let (mv, env2) = xarCppEnvAlloc("xar_m", env1)
@@ -1411,7 +1411,7 @@ func xarCppRenderRecvMatchStmt(_ clauses: Any?, _ mode: Any?, _ lvl: Any?, _ env
         let pad1 = xarCppIndent(lvl + 1)
         let astr = xarCppRenderStmts(abody, mode, lvl + 1, env1, stbl, multiRet, nil)
         let mstr = (pcls == nil ? xarCppEmitNilFallback(mode, lvl + 1, env, stbl, multiRet) : xarCppRenderMatchClauses(mv, pcls, mode, lvl + 1, env2, stbl, isAdt, multiRet))
-        return pad + "const auto " + msgv + " = al_recv_timeout(" + tstr + "); // recv-match\n" + pad + "if (al_is_null(" + msgv + ")) {\n" + astr + pad + "} else {\n" + (pcls == nil ? "" : pad1 + "const auto " + mv + " = al_at_c<1>(" + msgv + ");\n") + mstr + pad + "}\n"
+        return pad + "const auto " + msgv + " = al_recv_timeout(" + tstr + "); // recv-match\n" + pad + "if (al_is_null(" + msgv + ")) {\n" + astr + pad + "} else {\n" + ((pcls == nil ? "" : pad1 + "const auto " + mv + " = al_at_c<1>(" + msgv + ");\n")) + mstr + pad + "}\n"
     }
 }
 
@@ -1424,7 +1424,7 @@ func xarCppRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ 
         let rem = stmts.1
         if pairp(rem) {
             let s1 = ({
-                if xarStmtNeedsBlockP(cur, true) != nil {
+                if (xarStmtNeedsBlockP(cur, true)) != nil {
                     let pad = xarCppIndent(lvl)
                     return pad + "{\n" + xarCppRenderStmts([cur], "void", lvl + 1, env, stbl, nil, nil) + pad + "}\n"
                 } else {
@@ -1445,7 +1445,7 @@ func xarCppRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ 
                 let pad = xarCppIndent(lvl)
                 let cbody = (args == nil ? [nil] : args)
                 return bytesConcat(reverse((pad + "// with-arena\n" + xarCppRenderStmts(cbody, mode, lvl, env, stbl, multiRet, nil), acc)))
-            } else if (xarStrEq2(hn, "let", "par-let") != nil && pairp(args)) {
+            } else if ((xarStrEq2(hn, "let", "par-let")) != nil && pairp(args)) {
                 let bnds = args.0
                 let body = (args.1 == nil ? [nil] : args.1)
                 let isPar = hn == "par-let"
@@ -1467,7 +1467,7 @@ func xarCppRenderStmts(_ stmts: Any?, _ mode: Any?, _ lvl: Any?, _ env: Any?, _ 
                     let (env2, stbl2, bstr) = xarCppLetstarEmitLoop(bnds, body, lvl, env, stbl, nil)
                     return xarCppRenderStmts(body, mode, lvl, env2, stbl2, multiRet, (bstr, acc))
                 }
-            } else if (xarStrEq2(hn, "mv-let", "bind") != nil && pairp(args) && pairp(args.1)) {
+            } else if ((xarStrEq2(hn, "mv-let", "bind")) != nil && pairp(args) && pairp(args.1)) {
                 let vars = args.0
                 let prod = cadr(args)
                 let body = (cddr(args) == nil ? [nil] : cddr(args))
@@ -1596,7 +1596,7 @@ func xarTyMentionsTpsetP(_ ty: Any?, _ tpset: Any?) -> Bool {
         return (tpset.index(forKey: nm) != nil)
     } else if (pairp(ty) && symbolp(ty.0)) {
         let (_isb, hn) = xarStripBang(stringDowncase(String(ty.0)))
-        if xarStrEq2(hn, "fn", "function") != nil {
+        if (xarStrEq2(hn, "fn", "function")) != nil {
             let args = ty.1
             return ((pairp(args) && xarTyListMentionsTpsetP(args.0, tpset)) ||
                 (pairp(args) && pairp(args.1) && xarTyMentionsTpsetP(cadr(args), tpset)))
@@ -1655,7 +1655,7 @@ func xarCppRecordParamLists(_ pnames: Any?, _ rawParams: Any?, _ isMacro: Any?, 
     } else if pairp(rawParams) {
         let (_sym, hasTy, ty, _hp, _pr) = xarSplitTypedParam(rawParams.0)
         let nm = pnames.0
-        let st2 = ((!(nm == "_") && hasTy != nil && xarCppAlienTyIsListP(ty, env, stbl) != nil) ? stbl.merging(["__cpp_is_list_" + nm: true]) { _, new in new } : stbl)
+        let st2 = ((!(nm == "_") && hasTy != nil && (xarCppAlienTyIsListP(ty, env, stbl)) != nil) ? stbl.merging(["__cpp_is_list_" + nm: true]) { _, new in new } : stbl)
         return xarCppRecordParamLists(pnames.1, rawParams.1, isMacro, env, st2)
     } else if (symbolp(rawParams) && isMacro != nil) {
         let nm = pnames.0
@@ -1682,7 +1682,7 @@ func xarCppFmtParams(_ pnames: Any?, _ ptypes: Any?, _ hasRest: Any?, _ acc: Any
         let restTy = ((ty == nil || ty == "auto") ? "AlVal" : ty)
         let entry = ({
             if (hasRest != nil && isLast != nil) {
-                return "const std::vector<" + restTy + ">&" + (nm == "_" ? "" : " " + nm)
+                return "const std::vector<" + restTy + ">&" + ((nm == "_" ? "" : " " + nm))
             } else if nm == "_" {
                 return ty
             } else {
@@ -1708,7 +1708,7 @@ func xarCppFmtParamsDefLoop(_ pnames: Any?, _ ptypes: Any?, _ raws: Any?, _ hasR
         let mu = (isUnused != nil ? "[[maybe_unused]] " : "")
         let entry = ({
             if (hasRest != nil && isLast != nil) {
-                return (nm == "_" ? "" : mu) + "const std::vector<" + restTy + ">&" + (nm == "_" ? "" : " " + nm)
+                return ((nm == "_" ? "" : mu)) + "const std::vector<" + restTy + ">&" + ((nm == "_" ? "" : " " + nm))
             } else if nm == "_" {
                 return ty
             } else {
@@ -2245,7 +2245,7 @@ func xarCppTyRefsSetP(_ ty: Any?, _ tset: Any?) -> Any? {
 func xarCppTyListRefsSetP(_ tys: Any?, _ tset: Any?) -> Any? {
     if !pairp(tys) {
         return nil
-    } else if xarCppTyRefsSetP(tys.0, tset) != nil {
+    } else if (xarCppTyRefsSetP(tys.0, tset)) != nil {
         return true
     } else {
         return xarCppTyListRefsSetP(tys.1, tset)
@@ -2315,7 +2315,7 @@ func xarCppFieldsRefSelfP(_ fields: Any?, _ tlow: Any?) -> Any? {
         return nil
     } else {
         let (_fs, hasTy, ty) = xarSplitTypedItem(fields.0)
-        if (hasTy != nil && xarCppTyRefsSetP(ty, [:].merging([tlow: true]) { _, new in new }) != nil) {
+        if (hasTy != nil && (xarCppTyRefsSetP(ty, [:].merging([tlow: true]) { _, new in new })) != nil) {
             return true
         } else {
             return xarCppFieldsRefSelfP(fields.1, tlow)
@@ -2329,7 +2329,7 @@ func xarCppDataIsSelfRecP(_ variants: Any?, _ tlow: Any?) -> Any? {
         return nil
     } else {
         let v = variants.0
-        if (pairp(v) && xarCppFieldsRefSelfP(v.1, tlow) != nil) {
+        if (pairp(v) && (xarCppFieldsRefSelfP(v.1, tlow)) != nil) {
             return true
         } else {
             return xarCppDataIsSelfRecP(variants.1, tlow)
@@ -2423,7 +2423,7 @@ func xarCppRenderDataEnv(_ form: Any?, _ env: Any?, _ stbl: Any?, _ fwdTypes: An
     let (tvars, tpset) = xarCppDisambigTparams(tparams, kw, env, stbl, declNames)
     let stblTp = xarStblWithHdrParams(stbl, tpset, tparams)
     let tdeclDef = xarCppFmtTparamsDeclOpts(tvars, true, nil)
-    let isRec = (!(singleSame != nil) && vs != nil && xarCppDataIsSelfRecP(vs, tlow) != nil)
+    let isRec = (!(singleSame != nil) && vs != nil && (xarCppDataIsSelfRecP(vs, tlow)) != nil)
     let vtypes = xarCppDataVariantTypes(vs, tname, tvars, cm, stbl, kw, singleSame, nil)
     let bset = (boxSet == nil ? [:] : boxSet).merging([tlow: true]) { _, new in new }
     let aliasDef = ({
@@ -2514,8 +2514,8 @@ func xarCppScopeLastDefs(_ forms: Any?, _ idx: Any?, _ env: Any?, _ stbl: Any?, 
                     allTys,
                     rawVals.merging([raw: true]) { _, new in new }
                 )
-            } else if ((xarStrEq2(hn, "struct", "defstruct") != nil ||
-                    xarStrEq2(hn, "data", "deftype") != nil ||
+            } else if (((xarStrEq2(hn, "struct", "defstruct")) != nil ||
+                    (xarStrEq2(hn, "data", "deftype")) != nil ||
                     hn == "type" ||
                     hn == "newtype") &&
                 flen >= 2 &&
@@ -2568,8 +2568,8 @@ func xarCppExprRefsOuterP(_ expr: Any?, _ outerVals: Any?, _ localVals: Any?) ->
     } else if (symbolp(expr.0) && (expr.0 == "quote" || expr.0 == "quasiquote")) {
         return nil
     } else {
-        return (xarCppExprRefsOuterP(expr.0, outerVals, localVals) != nil ||
-            xarCppExprRefsOuterP(expr.1, outerVals, localVals) != nil)
+        return ((xarCppExprRefsOuterP(expr.0, outerVals, localVals)) != nil ||
+            (xarCppExprRefsOuterP(expr.1, outerVals, localVals)) != nil)
     }
 }
 
@@ -2590,7 +2590,7 @@ func xarCppTypeDeclFormP(_ f: Any?) -> Any? {
         ({
             let hn = String(f.0)
             let flen = xarProperListLen(f)
-            return (((xarStrEq2(hn, "struct", "defstruct") != nil || xarStrEq2(hn, "data", "deftype") != nil) &&
+            return ((((xarStrEq2(hn, "struct", "defstruct")) != nil || (xarStrEq2(hn, "data", "deftype")) != nil) &&
                     flen >= 2 &&
                     (symbolp(cadr(f)) || (pairp(cadr(f)) && symbolp(cadr(f).0)))) ||
                 ((hn == "type" || hn == "newtype") &&
@@ -2655,10 +2655,10 @@ func xarCppFindFwdTypes(_ forms: Any?, _ idx: Any?, _ lastTy: Any?, _ allTys: An
                 return xarCppFindFwdTypes(rem, idx + 1, lastTy, allTys, defined, env, stbl, needFwd)
             } else {
                 let refs = ({
-                    if xarStrEq2(hn, "struct", "defstruct") != nil {
+                    if (xarStrEq2(hn, "struct", "defstruct")) != nil {
                         let fields = xarStructFieldsCtx(f, stbl, [:], xarEnvToModCtx(env))
                         return xarCppCollectFieldsTyRefs(fields, allTys, [:])
-                    } else if xarStrEq2(hn, "data", "deftype") != nil {
+                    } else if (xarStrEq2(hn, "data", "deftype")) != nil {
                         return xarCppCollectVariantsTyRefs(cddr(f), allTys, [:])
                     } else if (hn == "type" || hn == "newtype") {
                         return xarCppCollectTyRefs(cddr(f).0, allTys, [:])
@@ -2719,7 +2719,7 @@ func xarCppEmitFwdTypesLoop(_ forms: Any?, _ idx: Any?, _ lastTy: Any?, _ needFw
             let tlow = stringDowncase(traw)
             if (!(lastTy[cn] == idx) || !(needFwd.index(forKey: tlow) != nil)) {
                 return xarCppEmitFwdTypesLoop(rem, idx + 1, lastTy, needFwd, env, stbl, acc)
-            } else if xarStrEq2(hn, "struct", "defstruct") != nil {
+            } else if (xarStrEq2(hn, "struct", "defstruct")) != nil {
                 let (tvars, _tpset) = xarCppDisambigTparams(tparams, kw, env, stbl, [cn])
                 let tdecl = xarCppFmtTparamsDeclOpts(tvars, true, nil)
                 return xarCppEmitFwdTypesLoop(
@@ -2731,7 +2731,7 @@ func xarCppEmitFwdTypesLoop(_ forms: Any?, _ idx: Any?, _ lastTy: Any?, _ needFw
                     stbl,
                     (tdecl + "struct " + cn + ";\n", acc)
                 )
-            } else if xarStrEq2(hn, "data", "deftype") != nil {
+            } else if (xarStrEq2(hn, "data", "deftype")) != nil {
                 let vs = cddr(f)
                 let singleSame = (pairp(vs) &&
                     vs.1 == nil &&
@@ -2774,7 +2774,7 @@ func xarCppPartitionScope(_ forms: Any?, _ idx: Any?, _ rawVals: Any?, _ p1: Any
         let flen = (isPair != nil ? xarProperListLen(f) : 0)
         let isMod = (isPair != nil && hn == "module" && flen >= 2 && symbolp(cadr(f)))
         if isMod != nil {
-            if xarCppModRefsOuterP(cddr(f), rawVals) != nil {
+            if (xarCppModRefsOuterP(cddr(f), rawVals)) != nil {
                 return xarCppPartitionScope(
                     rem,
                     idx + 1,
@@ -3015,9 +3015,9 @@ func xarCppRenderPass1(_ items: Any?, _ lastTy: Any?, _ allTys: Any?, _ fwdTypes
             } else {
                 let undefSet = xarCppDiffSets(mapKeys(allTys), defined, [:])
                 let code = ({
-                    if xarStrEq2(hn, "struct", "defstruct") != nil {
+                    if (xarStrEq2(hn, "struct", "defstruct")) != nil {
                         return xarCppRenderDefstructEnv(f, env, stbl, fwdTypes, undefSet)
-                    } else if xarStrEq2(hn, "data", "deftype") != nil {
+                    } else if (xarStrEq2(hn, "data", "deftype")) != nil {
                         return xarCppRenderDataEnv(f, env, stbl, fwdTypes, undefSet)
                     } else if hn == "newtype" {
                         return xarT21aRenderCppDecl(f, env, stbl)

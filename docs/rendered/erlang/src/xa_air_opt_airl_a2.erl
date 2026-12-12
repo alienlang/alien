@@ -5233,12 +5233,13 @@ end));
                         (xa_air_v_op_tag(al_nth(2, Args)) =:= 'imm-i') andalso
                         (xa_air_v_op_arg1(al_nth(2, Args)) == 3)) of
                         true -> Lv_3 = xa_air_ipa_lr_val_len(al_nth(1, Args), Lm1),
-                        case (Lv_3 =:= top) of
-                            true -> al_put(Rm, D0, bot);
-                            false -> case ((is_list(Lv_3) andalso Lv_3 =/= []) andalso (al_car(Lv_3) =:= len)) of
-                                true -> al_put(Rm, D0, al_cons(al_cdr(Lv_3), al_cdr(Lv_3)));
-                                false -> Rm
-                            end
+                        case ((is_list(Lv_3) andalso Lv_3 =/= []) andalso (al_car(Lv_3) =:= len)) of
+                            true -> al_put(Rm, D0, al_cons(al_cdr(Lv_3), al_cdr(Lv_3)));
+                            false ->
+                                case maps:is_key(D0, Rm) of
+                                    true -> maps:remove(D0, Rm);
+                                    false -> Rm
+                                end
                         end;
                         false -> case ((Op =:= "l.shl") andalso
                             (is_list(Args) andalso Args =/= []) andalso

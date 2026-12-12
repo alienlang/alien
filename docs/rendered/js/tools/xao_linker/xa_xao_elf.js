@@ -670,6 +670,7 @@ function xalScanAtomHead(s, e, n, depth, hst, hkind, hname, pc, defuns, ldefuns,
         (al_equal(tok, "!unique") ||
           al_equal(tok, "!vec") ||
           al_equal(tok, "!map") ||
+          al_equal(tok, "!record") ||
           al_equal(tok, "!i64-vec") ||
           al_equal(tok, "!f64-vec") ||
           al_equal(tok, "!f32-vec") ||
@@ -960,7 +961,7 @@ function xalPackImportsLoop(keys, selfMods, acc) {
  */
 /** @returns {string} */
 function xalSigScannerVer() {
-  return "xsg8-scan-v9";
+  return "xsg8-scan-v10";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */

@@ -48,24 +48,24 @@ private fun xafT21LenOpP(hn: String): Boolean {
 // Check whether a CST node is a syntactically well-shaped compound length expression (`+`, `-`, `*` tree).
 fun xafT21LenExprNodeP(nd: List<Any?>): Boolean {
     return (nd[0] == "list" &&
-        run {
+        (run {
             val items = nd[1]
             (pairp(items) &&
                 pairp(items.second) &&
                 pairp(cddr(items)) &&
-                run {
+                (run {
                     val hn = xafSymLow(xafItemNode(items.first))
                     (hn != null &&
                         xafT21LenOpP(hn) &&
-                        xafAllP(
+                        (xafAllP(
                             items.second,
                             { it ->
                                 val cnd = xafItemNode(it)
                                 (cnd[0] == "atom" || xafT21LenExprNodeP(cnd))
                             }
-                        ) != null)
-                } != null)
-        } != null)
+                        )) != null)
+                }) != null)
+        }) != null)
 }
 
 // Check whether a compound length CST node is completely free of leading, inline, or trailing comments.
@@ -76,7 +76,7 @@ private fun xafT21LenCmtFreeP(nd: List<Any?>): Boolean {
         }
         nd[0] == "list" -> {
             return ((xafStripBlankTriv(nd[2], null)) == null &&
-                xafAllP(nd[1], { it -> (!(xafItemHasCmtsP(it) != null) && xafT21LenCmtFreeP(xafItemNode(it))) }) != null)
+                (xafAllP(nd[1], { it -> (!(xafItemHasCmtsP(it) != null) && xafT21LenCmtFreeP(xafItemNode(it))) })) != null)
         }
         else -> {
             return null
@@ -174,7 +174,7 @@ private fun xafT21RetVecnIf(chg: Boolean, items: List<List<Any?>>, trail: Any?, 
             return Pair(null, orig)
         }
         ((xafStripBlankTriv(trail, null)) == null &&
-            xafAllP(items, { it -> !(xafItemHasCmtsP(it) != null) }) != null) -> {
+            (xafAllP(items, { it -> !(xafItemHasCmtsP(it) != null) })) != null) -> {
             return Pair(true, listOf("list", items, null, -1L, -1L, -1L, "t21-len"))
         }
         else -> {

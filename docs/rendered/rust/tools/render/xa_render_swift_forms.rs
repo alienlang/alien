@@ -323,7 +323,7 @@ fn xar_sw_switch_pat_p(pat: Val, env: Val, stbl: Val, allow_or: bool) -> bool {
             })
         )
     } else if (symbolp(head(pat)) &&
-        (!(xar_sw_prescan_lookup("__sw_adts", head(pat).to_string(), env, stbl)).is_none())) {
+        (!((xar_sw_prescan_lookup("__sw_adts", head(pat).to_string(), env, stbl)).is_none()))) {
         xar_all_p(
             tail(pat),
             (|p| {
@@ -781,7 +781,7 @@ fn xar_sw_pat_binds(pat: Val, access: String, env: Val, stbl: Val, acc: Val) -> 
         if ((nm == "_") ||
             (nm == "nil") ||
             (nm == "t") ||
-            (!(xar_sw_prescan_lookup("__sw_adts", nm, env, stbl)).is_none())) {
+            (!((xar_sw_prescan_lookup("__sw_adts", nm, env, stbl)).is_none()))) {
             acc
         } else {
             cons(cons(pat, access), acc)

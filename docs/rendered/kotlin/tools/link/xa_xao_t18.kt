@@ -3,7 +3,7 @@
 
 // True when a binary object payload is a Wave-T18 `XAO8` object (magic plus the 100-byte header).
 fun xalT18cXao8P(raw: String): Boolean {
-    return (raw.length >= 100L && stringEqAt(raw, 0L, "XAO8") != null)
+    return (raw.length >= 100L && (stringEqAt(raw, 0L, "XAO8")) != null)
 }
 
 // XAO8 wire section names in header order: the 20 XAO7 sections, then the borrow-mask sections.
@@ -324,10 +324,10 @@ fun xalStT18cObjChecks(): Any? {
         stringp(rd2) -> {
             return rd2
         }
-        !(stringEqAt(rc[1], 0L, "XAO8") != null) -> {
+        !((stringEqAt(rc[1], 0L, "XAO8")) != null) -> {
             return "Self-test failed: t18c borrowing object not encoded as XAO8"
         }
-        !(stringEqAt(rn[1], 0L, "XAO7") != null) -> {
+        !((stringEqAt(rn[1], 0L, "XAO7")) != null) -> {
             return "Self-test failed: t18c borrow-free object not encoded as XAO7"
         }
         !(xalT18cObjBexp(rn[0]) == "" && xalT18cObjBchk(rn[0]) == "") -> {
@@ -339,7 +339,7 @@ fun xalStT18cObjChecks(): Any? {
         stringFind(xalSerializeXao1(rk[0]), "UNIQ_BORROW_CHECKED rd 1\n", 0L) < 0L -> {
             return "Self-test failed: t18c UNIQ_BORROW_CHECKED missing from XAO1 serialization"
         }
-        xalVerifyBorrowLinks(xalIdxList(listOf(rc[0], rk[0]), 0L, null)) != null -> {
+        (xalVerifyBorrowLinks(xalIdxList(listOf(rc[0], rk[0]), 0L, null))) != null -> {
             return "Self-test failed: t18c valid borrow link rejected"
         }
         !(xalVerifyBorrowLinks(xalIdxList(listOf(rn[0], rk[0]), 0L, null)) == "Link error: cross-unit &borrow contract mismatch for rd") -> {
@@ -348,7 +348,7 @@ fun xalStT18cObjChecks(): Any? {
         (xalCheckDupSyms(xalIdxList(listOf(rd1[0], rd2[0]), 0L, null))) == null -> {
             return "Self-test failed: t18c COMDAT duplicates with different borrow masks were folded"
         }
-        xalCheckDupSyms(xalIdxList(listOf(rd1[0], rd1[0]), 0L, null)) != null -> {
+        (xalCheckDupSyms(xalIdxList(listOf(rd1[0], rd1[0]), 0L, null))) != null -> {
             return "Self-test failed: t18c identical COMDAT borrow masks rejected"
         }
         else -> {
@@ -424,7 +424,7 @@ fun xalStT18cBorrowChecks(): Any? {
 // the caller instantiates itself, links; a borrow escape and a sibling update of a lent variable are rejected.
 // !caps: (!io !fs !exec !actors !try)
 fun xalStT18cXif(comp: String): Any? {
-    return (xalStXifBuild(
+    return ((xalStXifBuild(
             comp,
             "cross-unit &borrow lend",
             listOf(
@@ -433,8 +433,8 @@ fun xalStT18cXif(comp: String): Any? {
             ),
             "49",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit &borrow sibling update",
             listOf(
@@ -443,8 +443,8 @@ fun xalStT18cXif(comp: String): Any? {
             ),
             "cannot consume borrowed unique variable v in sibling argument",
             true
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit &borrow constrained generic",
             listOf(
@@ -453,8 +453,8 @@ fun xalStT18cXif(comp: String): Any? {
             ),
             "47",
             null
-        ) != null ||
-        xalStXifBuild(
+        )) != null ||
+        (xalStXifBuild(
             comp,
             "cross-unit &borrow escape",
             listOf(
@@ -463,7 +463,7 @@ fun xalStT18cXif(comp: String): Any? {
             ),
             "Borrow error: borrowed parameter v of keep cannot be returned",
             true
-        ) != null)
+        )) != null)
 }
 
 // True for the exact XIF1 feature markers accepted by the Wave-T21 linker: t15, t18, and t21.
@@ -606,14 +606,14 @@ fun xalT18TraitEffP(slot: Any?): Boolean {
         xalT18EffKwP(nth(0L, slot)) &&
         pairp(nth(1L, slot)) &&
         xalT18EffVarsP(nth(1L, slot)) &&
-        xalT15DistinctP(nth(1L, slot), emptyMap()) != null &&
+        (xalT15DistinctP(nth(1L, slot), emptyMap())) != null &&
         xalT18VariancesP(nth(2L, slot)) &&
         xalListLen(nth(1L, slot)) == xalListLen(nth(2L, slot)))
 }
 
 // True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
 fun xalT18MethodEffOkP(e: Any?, eparams: XalStrlist): Boolean {
-    return (stringp(e) && (e == "!pure" || xalT18CapStrP(e) || xalT15MemberP(e, eparams) != null))
+    return (stringp(e) && (e == "!pure" || xalT18CapStrP(e) || (xalT15MemberP(e, eparams)) != null))
 }
 
 // Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
@@ -664,7 +664,7 @@ fun xalT18EffNormListP(xs: Any?, eparams: XalStrlist, prev: String?): Boolean {
         else -> {
             val s = xs.first
             return (stringp(s) &&
-                (xalT18CapStrP(s) || xalT15MemberP(s, eparams) != null) &&
+                (xalT18CapStrP(s) || (xalT15MemberP(s, eparams)) != null) &&
                 (prev == null || xalT18StrLtP(prev, s)) &&
                 xalT18EffNormListP(xs.second, eparams, s))
         }
@@ -714,14 +714,14 @@ fun xalT18CollectDet(e: Any?, eparams: XalStrlist, det: XalStrset): XalStrset {
             return det
         }
         stringp(e) -> {
-            if (xalT15MemberP(e, eparams) != null) {
+            if ((xalT15MemberP(e, eparams)) != null) {
                 return (det + (e to true))
             } else {
                 return det
             }
         }
         pairp(e) -> {
-            val d1 = if (stringp(e.first) && xalT15MemberP(e.first, eparams) != null) (det + (e.first to true)) else det
+            val d1 = if (stringp(e.first) && (xalT15MemberP(e.first, eparams)) != null) (det + (e.first to true)) else det
             return xalT18CollectDet(e.second, eparams, d1)
         }
         else -> {
@@ -763,7 +763,7 @@ fun xalT18ConsArgsP(args: Any?, ivars: XalStrlist, eparams: XalStrlist, ntys: Lo
         }
         (stringp(args.first) && args.first.size > 0L && !(args.first[0] == 33L)) -> {
             if (args.first == stringDowncase(args.first) &&
-                (xalT15MemberP(args.first, ivars) != null || args.first[0] == 40L)) {
+                ((xalT15MemberP(args.first, ivars)) != null || args.first[0] == 40L)) {
                 return xalT18ConsArgsP(args.second, ivars, eparams, ntys + 1L, det)
             } else {
                 return null
@@ -825,13 +825,13 @@ fun xalT18ImplEffP(slot: Any?, ivars: XalStrlist): Boolean {
         xalListLen(slot) == 4L &&
         xalT18EffKwP(nth(0L, slot)) &&
         xalT18EffVarsP(nth(1L, slot)) &&
-        xalT15DistinctP(nth(1L, slot), emptyMap()) != null &&
+        (xalT15DistinctP(nth(1L, slot), emptyMap())) != null &&
         (pairp(nth(1L, slot)) || pairp(nth(2L, slot))) &&
         xalT18EffArgsP(nth(2L, slot), nth(1L, slot)) &&
-        run {
+        (run {
             val r = xalT18ConsListP(nth(3L, slot), ivars, nth(1L, slot), emptyMap())
             (r != null && xalT18AllDetP(nth(1L, slot), r.second))
-        } != null)
+        }) != null)
 }
 
 // True when a parsed XIF1 metadata text is a 9-element `__xa_trait_meta2` or 7-element `__xa_impl_meta2`.
@@ -867,7 +867,7 @@ fun xalT18MetasNeedMarkerP(ms: XalStrlist): Boolean {
 
 // Interface-level gate: 9-element `trait2` and 7-element `impl2` records are accepted only with `(__xa_xif_feat "t18")`.
 fun xalT18IfaceMetaOkP(metas: XalStrlist): Boolean {
-    if (xalT15MemberP("(__xa_xif_feat \"t18\")", metas) != null) {
+    if ((xalT15MemberP("(__xa_xif_feat \"t18\")", metas)) != null) {
         return true
     } else {
         return !xalT18MetasNeedMarkerP(metas)
@@ -878,7 +878,7 @@ fun xalT18IfaceMetaOkP(metas: XalStrlist): Boolean {
 fun xalT18EffListSymP(x: Any?): Boolean {
     return (symbolp(x) &&
         x != null &&
-        run {
+        (run {
             val raw = x.toString()
             (raw.length >= 2L &&
                 raw[0] == 33L &&
@@ -887,7 +887,7 @@ fun xalT18EffListSymP(x: Any?): Boolean {
                     val low = stringDowncase(sub(raw, 1L, raw.length))
                     (!(low == "pure") && !(low == "unique") && !xalT18FbipBaseP(low))
                 })
-        } != null)
+        }) != null)
 }
 
 // True for a non-empty proper list of effect symbols such as `(!io !fs)` in a stub constraint header.
@@ -947,12 +947,12 @@ fun xalT18TraitSymP(x: Any?): Boolean {
 fun xalT18DynEffSymP(x: Any?, allowPure: Boolean): Boolean {
     return (symbolp(x) &&
         x != null &&
-        run {
+        (run {
             val raw = x.toString()
             (raw.length >= 2L &&
                 raw[0] == 33L &&
                 stringFind(raw, "/", 0L) < 0L &&
-                run {
+                (run {
                     val low = stringDowncase(sub(raw, 1L, raw.length))
                     when {
                         low == "pure" -> {
@@ -965,8 +965,8 @@ fun xalT18DynEffSymP(x: Any?, allowPure: Boolean): Boolean {
                             true
                         }
                     }
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // True for a non-empty proper list of distinct valid `dyn` effect symbols (e.g. `(!fs)` or `(!fs !io)`).
@@ -1007,7 +1007,7 @@ fun xalT18DynAssocP(x: Any?): Boolean {
         (nth(0L, x)) != null &&
         (nth(0L, x)).toString() == "=" &&
         pairp(nth(1L, x)) &&
-        xalXifProperListP(nth(1L, x)) != null &&
+        (xalXifProperListP(nth(1L, x))) != null &&
         xalListLen(nth(1L, x)) == 1L &&
         xalT18TraitSymP((nth(1L, x)).first) &&
         (nth(2L, x)) != null)
@@ -1045,14 +1045,14 @@ fun xalT18DynTypeP(x: Any?): Boolean {
         xalXifProperListP(x) != null &&
         xalListLen(x) == 2L &&
         xalT18DynHeadP(x.first) &&
-        run {
+        (run {
             val spec = nth(1L, x)
             (xalT18TraitSymP(spec) ||
                 (pairp(spec) &&
                     xalXifProperListP(spec) != null &&
                     xalT18TraitSymP(spec.first) &&
                     xalT18DynItemsP(spec.second, null, emptyMap())))
-        } != null)
+        }) != null)
 }
 
 // Pushes every associated-type RHS inside a validated `(dyn ...)` form onto `rem` for nested type checking.
@@ -1112,8 +1112,8 @@ fun xalT18StMeta(): String? {
         "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil nil nil))"
     )
     when {
-        !(xalXifValidMetaP("(__xa_xif_feat \"t15\")") != null &&
-            xalXifValidMetaP("(__xa_xif_feat \"t18\")") != null &&
+        !((xalXifValidMetaP("(__xa_xif_feat \"t15\")")) != null &&
+            (xalXifValidMetaP("(__xa_xif_feat \"t18\")")) != null &&
             (xalXifMetaDupKey("(__xa_xif_feat \"t18\")")) == null) -> {
             return "Self-test failed: Wave-T18 feature marker validation or dup key"
         }
@@ -1164,42 +1164,42 @@ fun xalT18StIface(): String? {
         !(xalErrOf(xalXifParse(xifNoT18Tr)) != null && xalErrOf(xalXifParse(xifNoT18Im)) != null) -> {
             return "Self-test failed: XIF1 accepted a 9-element trait2 or 7-element impl2 without the t18 marker"
         }
-        !(xalStHasP(xalT15OverlapCheck(0L, 2L, imap, paths, null), "overlapping impls of trait store") != null) -> {
+        !((xalStHasP(xalT15OverlapCheck(0L, 2L, imap, paths, null), "overlapping impls of trait store")) != null) -> {
             return "Self-test failed: overlap pass failed to detect overlap between 6-element and 7-element impl2"
         }
-        !(xalXifValidStubP(
+        !((xalXifValidStubP(
                 "lookup",
                 "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e nil)"
-            ) != null &&
-            xalXifValidStubP(
+            )) != null &&
+            (xalXifValidStubP(
                 "lookup",
                 "(def (lookup a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs) nil)"
-            ) != null &&
-            xalXifHdrTparamP(((tryParseLisp("(Store a (!io !fs))"))[1]).first) != null) -> {
+            )) != null &&
+            (xalXifHdrTparamP(((tryParseLisp("(Store a (!io !fs))"))[1]).first)) != null) -> {
             return "Self-test failed: XIF1 rejected :where effect args in generic stub header"
         }
-        !(xalXifValidStubP(
+        !((xalXifValidStubP(
                 "total",
                 "(def total ((xs (list (dyn (source (!fs))))) (k str)) -> i64 !fs nil)"
-            ) != null &&
-            xalXifValidStubP("mk", "(def mk () -> (dyn (source !pure)) nil)") != null &&
-            xalXifValidStubP(
+            )) != null &&
+            (xalXifValidStubP("mk", "(def mk () -> (dyn (source !pure)) nil)")) != null &&
+            (xalXifValidStubP(
                 "it",
                 "(def (it !e) ((x (dyn (m/iter !e (= (item) (record (:k i64))))))) -> i64 !e nil)"
-            ) != null &&
-            xalXifValidStubP("bare", "(def bare ((x (dyn show))) -> str nil)") != null &&
-            xalXifValidStubP("param-dyn", "(def param-dyn ((dyn i64)) -> i64 nil)") != null) -> {
+            )) != null &&
+            (xalXifValidStubP("bare", "(def bare ((x (dyn show))) -> str nil)")) != null &&
+            (xalXifValidStubP("param-dyn", "(def param-dyn ((dyn i64)) -> i64 nil)")) != null) -> {
             return "Self-test failed: XIF1 rejected a valid (dyn ...) type in a signature stub"
         }
-        (xalXifValidStubP("bad1", "(def bad1 ((x (dyn))) -> i64 nil)") != null ||
-            xalXifValidStubP("bad2", "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)") != null ||
-            xalXifValidStubP("bad3", "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)") != null ||
-            xalXifValidStubP("bad4", "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)") != null ||
-            xalXifValidStubP(
+        ((xalXifValidStubP("bad1", "(def bad1 ((x (dyn))) -> i64 nil)")) != null ||
+            (xalXifValidStubP("bad2", "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)")) != null ||
+            (xalXifValidStubP("bad3", "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)")) != null ||
+            (xalXifValidStubP("bad4", "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)")) != null ||
+            (xalXifValidStubP(
                 "bad5",
                 "(def bad5 ((x (dyn (source (= (item) i64) (= (item) str))))) -> i64 nil)"
-            ) != null ||
-            xalXifValidStubP("bad6", "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)") != null) -> {
+            )) != null ||
+            (xalXifValidStubP("bad6", "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)")) != null) -> {
             return "Self-test failed: XIF1 accepted a malformed (dyn ...) type in a signature stub"
         }
         else -> {

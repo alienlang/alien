@@ -124,7 +124,7 @@ func xanT9cVecElemTy(_ ty: Any?) -> Any? {
 /// A type the receiver environment may carry: a modelled type, or a container of modelled types whose
 /// elements `car`, `cdr`, `at` and `vec-ref` can be read back at a known type.
 func xanT9cEnvTypeP(_ ty: Any?, _ mts: Any?) -> Any? {
-    if xanT9cModeledTypeP(ty, mts) != nil {
+    if (xanT9cModeledTypeP(ty, mts)) != nil {
         return true
     } else if !pairp(ty) {
         return nil
@@ -136,7 +136,7 @@ func xanT9cEnvTypeP(_ ty: Any?, _ mts: Any?) -> Any? {
         } else if (n == 3 && h == "vec" && numberp(nth(2, ty))) {
             return xanT9cEnvTypeP(nth(1, ty), mts)
         } else if (n == 3 && h == "pair") {
-            return (xanT9cEnvTypeP(nth(1, ty), mts) != nil && xanT9cEnvTypeP(nth(2, ty), mts) != nil)
+            return ((xanT9cEnvTypeP(nth(1, ty), mts)) != nil && (xanT9cEnvTypeP(nth(2, ty), mts)) != nil)
         } else {
             return nil
         }
@@ -253,7 +253,7 @@ func xanT9cMtsRound(_ keys: Any?, _ cands: Any?, _ cur: Any?, _ acc: Any?) -> An
             keys.1,
             cands,
             cur,
-            (xanT9cMtsFieldsOkP(cands[keys.0, default: nil], cur) != nil ? acc.merging([keys.0: true]) { _, new in new } : acc)
+            ((xanT9cMtsFieldsOkP(cands[keys.0, default: nil], cur)) != nil ? acc.merging([keys.0: true]) { _, new in new } : acc)
         )
     }
 }
@@ -450,7 +450,7 @@ func xanT9cLastUu(_ s: Any?, _ i: Any?, _ last: Any?) -> Any? {
 /// injective and identical to the compiler's, which also names the method by its base name.
 func xanT9cMethBase(_ trlc: Any?, _ mlc: Any?) -> Any? {
     let cut = xanT9cLastUu(trlc, 0, 0)
-    if (cut > 0 && Int64(mlc.count) > cut && stringEqAt(mlc, 0, sub(trlc, 0, cut)) != nil) {
+    if (cut > 0 && Int64(mlc.count) > cut && (stringEqAt(mlc, 0, sub(trlc, 0, cut))) != nil) {
         return sub(mlc, cut, Int64(mlc.count))
     } else {
         return mlc
@@ -604,7 +604,7 @@ func xanT9cScanReserved(_ stk: Any?) -> Any? {
             return xanT9cScanReserved((e.0, (e.1, stk.1)))
         } else if vecp(e) {
             return xanT9cScanReserved(xanT9cPushVec(e, Int64(e.count) - 1, stk.1))
-        } else if (symbolp(e) && e != nil && xanStrContainsP(xanT9cLc(e), "__xat_") != nil) {
+        } else if (symbolp(e) && e != nil && (xanStrContainsP(xanT9cLc(e), "__xat_")) != nil) {
             return String(e)
         } else {
             return xanT9cScanReserved(stk.1)
@@ -690,8 +690,8 @@ func xanT9cReservedNameP(_ nm: Any?) -> Any? {
                 s == "nil" ||
                 xanBuiltinTypeNameP(s) != nil ||
                 xanT9cSyntaxNameP(s) != nil ||
-                stringEqAt(s, 0, "__") != nil ||
-                !(xanT9cHasLetterP(s, 0) != nil))
+                (stringEqAt(s, 0, "__")) != nil ||
+                !((xanT9cHasLetterP(s, 0)) != nil))
         }()) != nil)
 }
 
@@ -719,7 +719,7 @@ func xanT9cTyBase(_ ty: Any?) -> Any? {
 /// A trait method parameter or return type is either the trait's own type variable or a modelled type.
 func xanT9cMtypeOkP(_ ty: Any?, _ tvlc: Any?, _ mts: Any?) -> Any? {
     let b = xanT9cTyBase(ty)
-    return ((xanNameSymP(b) != nil && xanT9cLc(b) == tvlc) || xanT9cModeledTypeP(b, mts) != nil)
+    return ((xanNameSymP(b) != nil && xanT9cLc(b) == tvlc) || (xanT9cModeledTypeP(b, mts)) != nil)
 }
 
 /// Validate a trait method's typed parameter list: unique names, no sigils, and only modelled or self types.
@@ -743,7 +743,7 @@ func xanT9cParseMparams(_ ps: Any?, _ tvlc: Any?, _ seen: Any?, _ acc: Any?, _ c
                 "A trait method may not name a parameter result (result names the return value in contracts) in ",
                 ctx
             )
-        } else if !(xanT9cMtypeOkP(nth(1, p), tvlc, mts) != nil) {
+        } else if !((xanT9cMtypeOkP(nth(1, p), tvlc, mts)) != nil) {
             return xanErrCat("Unmodelled trait method parameter type in ", ctx)
         } else {
             return xanT9cParseMparams(
@@ -806,13 +806,13 @@ func xanT9cParseMethod(_ spec: Any?, _ tvlc: Any?, _ tname: Any?, _ mts: Any?) -
         return xanErrCat("Invalid method name in ", ctx)
     } else if xanT9cReservedNameP(spec.0) != nil {
         return xanErrCat("A trait method may not redefine a builtin or special name: ", String(spec.0))
-    } else if !(xanProperListP(nth(1, spec)) != nil) {
+    } else if !((xanProperListP(nth(1, spec))) != nil) {
         return xanErrCat("Malformed parameter list in ", ctx + ": " + String(spec.0))
     } else if (nth(1, spec)) == nil {
         return xanErrCat("A trait method needs a receiver parameter in ", ctx + ": " + String(spec.0))
-    } else if !(xanArrowSymP(nth(2, spec)) != nil) {
+    } else if !((xanArrowSymP(nth(2, spec))) != nil) {
         return xanErrCat("Missing -> return type in ", ctx + ": " + String(spec.0))
-    } else if !(xanT9cMtypeOkP(nth(3, spec), tvlc, mts) != nil) {
+    } else if !((xanT9cMtypeOkP(nth(3, spec), tvlc, mts)) != nil) {
         return xanErrCat("Unmodelled trait method return type in ", ctx + ": " + String(spec.0))
     } else {
         let mctx = ctx + ": " + String(spec.0)
@@ -851,13 +851,13 @@ func xanT9cParseMethodSig(_ spec: Any?, _ tvlc: Any?, _ tname: Any?, _ mts: Any?
         return xanErrCat("Invalid method name in ", ctx)
     } else if xanT9cReservedNameP(spec.0) != nil {
         return xanErrCat("A trait method may not redefine a builtin or special name: ", String(spec.0))
-    } else if !(xanProperListP(nth(1, spec)) != nil) {
+    } else if !((xanProperListP(nth(1, spec))) != nil) {
         return xanErrCat("Malformed parameter list in ", ctx + ": " + String(spec.0))
     } else if (nth(1, spec)) == nil {
         return xanErrCat("A trait method needs a receiver parameter in ", ctx + ": " + String(spec.0))
-    } else if !(xanArrowSymP(nth(2, spec)) != nil) {
+    } else if !((xanArrowSymP(nth(2, spec))) != nil) {
         return xanErrCat("Missing -> return type in ", ctx + ": " + String(spec.0))
-    } else if !(xanT9cMtypeOkP(nth(3, spec), tvlc, mts) != nil) {
+    } else if !((xanT9cMtypeOkP(nth(3, spec), tvlc, mts)) != nil) {
         return xanErrCat("Unmodelled trait method return type in ", ctx + ": " + String(spec.0))
     } else {
         let mctx = ctx + ": " + String(spec.0)
@@ -977,7 +977,7 @@ func xanT9cParseSupers(_ sv: Any?, _ traits: Any?, _ tvlc: Any?, _ tname: Any?) 
 func xanT9cSuperAdd(_ trlc: Any?, _ traits: Any?, _ acc: Any?, _ fuel: Any?) -> Any? {
     if fuel <= 0 {
         return acc
-    } else if xanT9cStrMemP(trlc, acc) != nil {
+    } else if (xanT9cStrMemP(trlc, acc)) != nil {
         return acc
     } else if !(traits.index(forKey: trlc) != nil) {
         return (trlc, acc)
@@ -1006,7 +1006,7 @@ func xanT9cSuperClosure(_ trlcs: Any?, _ traits: Any?) -> Any? {
 func xanT9cCheckSuperTypes(_ tys: Any?, _ sups: Any?, _ trlc: Any?, _ implset: Any?) -> Any? {
     if tys == nil {
         return (true, nil)
-    } else if !(xanT9cHasAllImpls(sups, xanT9cTyKey(tys.0), implset) != nil) {
+    } else if !((xanT9cHasAllImpls(sups, xanT9cTyKey(tys.0), implset)) != nil) {
         return xanErrCat("Missing supertrait impl for ", trlc + " at type " + xanT9cTyKey(tys.0))
     } else {
         return xanT9cCheckSuperTypes(tys.1, sups, trlc, implset)
@@ -1051,9 +1051,9 @@ func xanT9cAddTrait(_ f: Any?, _ traits: Any?, _ mmap: Any?, _ mts: Any?) -> Any
         return xanErrCat("Invalid trait name: ", String(hdr.0))
     } else if ((nth(1, hdr)) == nil ||
         nth(1, hdr) == true ||
-        xanSymBangP(nth(1, hdr)) != nil ||
-        xanHasSlashP(String(nth(1, hdr))) != nil ||
-        xanBuiltinTypeNameP(xanT9cLc(nth(1, hdr))) != nil) {
+        (xanSymBangP(nth(1, hdr))) != nil ||
+        (xanHasSlashP(String(nth(1, hdr)))) != nil ||
+        (xanBuiltinTypeNameP(xanT9cLc(nth(1, hdr)))) != nil) {
         return xanErrCat("Invalid trait type parameter in trait ", String(hdr.0))
     } else if (traits.index(forKey: xanT9cLc(hdr.0)) != nil) {
         return xanErrCat("Duplicate trait declaration: ", String(hdr.0))
@@ -1090,9 +1090,9 @@ func xanT9cParamsMatchP(_ ips: Any?, _ tps: Any?, _ tvlc: Any?, _ tylc: Any?) ->
     } else if !(pairp(ips.0) &&
         xanProperListP(ips.0) != nil &&
         (xanProperListLen(ips.0) == 2 ||
-            (xanProperListLen(ips.0) == 3 && xanCcRetPredHeadP(nth(2, ips.0)) != nil)) &&
+            (xanProperListLen(ips.0) == 3 && (xanCcRetPredHeadP(nth(2, ips.0))) != nil)) &&
         symbolp(ips.0.0) &&
-        xanT9cTypeExprP(nth(1, ips.0)) != nil) {
+        (xanT9cTypeExprP(nth(1, ips.0))) != nil) {
         return nil
     } else if !(xanT9cLc(ips.0.0) == xanT9cLc(tps.0.0)) {
         return nil
@@ -1157,9 +1157,9 @@ func xanT9cParseImplDef(_ d: Any?, _ trec: Any?, _ trlc: Any?, _ tylc: Any?, _ t
                 "An impl method may not name a parameter result (result names the return value in contracts) in ",
                 mctx
             )
-        } else if !(xanT9cParamsMatchP(ps, mrec[1], tvlc, tylc) != nil) {
+        } else if !((xanT9cParamsMatchP(ps, mrec[1], tvlc, tylc)) != nil) {
             return xanErrCat("Impl method signature does not match its trait method in ", mctx)
-        } else if !(xanArrowSymP(nth(3, d)) != nil) {
+        } else if !((xanArrowSymP(nth(3, d))) != nil) {
             return xanErrCat("Missing -> return type in ", mctx)
         } else if !(xanT9cTyKey(xanT9cTyBase(nth(4, d))) == ({
             let b = xanT9cTyBase(mrec[2])
@@ -1273,7 +1273,7 @@ func xanT9cAddImpl(_ f: Any?, _ traits: Any?, _ implset: Any?, _ implmeth: Any?,
         return (nil, "Invalid impl header: expected (impl (Trait Type) def ...)")
     } else if !(traits.index(forKey: xanT9cLc(hdr.0)) != nil) {
         return xanErrCat("Impl for undeclared trait: ", String(hdr.0))
-    } else if !(xanT9cEnvTypeP(nth(1, hdr), mts) != nil) {
+    } else if !((xanT9cEnvTypeP(nth(1, hdr), mts)) != nil) {
         return xanErrCat("Unmodelled trait type in impl of ", String(hdr.0))
     } else if (implset.index(forKey: xanT9cImplKey(xanT9cLc(hdr.0), xanT9cTyKey(nth(1, hdr)))) != nil) {
         return xanErrCat("Duplicate impl: ", xanT9cImplKey(xanT9cLc(hdr.0), xanT9cTyKey(nth(1, hdr))))
@@ -1338,7 +1338,7 @@ func xanT9cPimplFormP(_ f: Any?) -> Any? {
 func xanT9cTvsAllUsedP(_ tvs: Any?, _ tmpl: Any?) -> Any? {
     if tvs == nil {
         return true
-    } else if !(xanT9cStrMemP(xanT9cLc(tvs.0), xanT9cTyTvs(tmpl, tvs, nil)) != nil) {
+    } else if !((xanT9cStrMemP(xanT9cLc(tvs.0), xanT9cTyTvs(tmpl, tvs, nil))) != nil) {
         return nil
     } else {
         return xanT9cTvsAllUsedP(tvs.1, tmpl)
@@ -1372,7 +1372,7 @@ func xanT9cParsePimpl(_ f: Any?, _ traits: Any?) -> Any? {
                     return (nil, "A parameterized impl must bind at least one constrained type parameter")
                 } else if !(pairp(tmpl) && xanT9cTypeExprP(tmpl) != nil) {
                     return xanErrCat("A parameterized impl needs a container type in impl of ", String(hdr.0))
-                } else if !(xanT9cTvsAllUsedP(tvs, tmpl) != nil) {
+                } else if !((xanT9cTvsAllUsedP(tvs, tmpl)) != nil) {
                     return xanErrCat("Every type parameter must occur in the implemented type in impl of ", String(hdr.0))
                 } else {
                     return xanLetOk(
@@ -1428,7 +1428,7 @@ func xanT9cBmCompleteP(_ tvs: Any?, _ bm: Any?) -> Any? {
 func xanT9cBoundsOkP(_ tvs: Any?, _ trs: Any?, _ bm: Any?, _ implset: Any?) -> Any? {
     if (tvs == nil || trs == nil) {
         return true
-    } else if !(xanT9cHasAllImpls(trs.0, xanT9cTyKey(bm[xanT9cLc(tvs.0)]), implset) != nil) {
+    } else if !((xanT9cHasAllImpls(trs.0, xanT9cTyKey(bm[xanT9cLc(tvs.0)]), implset)) != nil) {
         return nil
     } else {
         return xanT9cBoundsOkP(tvs.1, trs.1, bm, implset)
@@ -1441,7 +1441,7 @@ func xanT9cSubstDef(_ d: Any?, _ tymap: Any?, _ tvs: Any?, _ mts: Any?) -> Any? 
     if !(pairp(d) &&
         xanProperListP(d) != nil &&
         xanProperListLen(d) >= 4 &&
-        xanProperListP(nth(2, d)) != nil) {
+        (xanProperListP(nth(2, d))) != nil) {
         return d
     } else {
         return (d.0, (cadr(d), (xanT9cSubstParams(nth(2, d), tymap, nil, mts), xanT9cSubstTail(cddr(d).1, tymap, tvs, mts))))
@@ -1466,9 +1466,9 @@ func xanT9cPimplTry(_ pi: Any?, _ ty: Any?, _ traits: Any?, _ implset: Any?, _ i
     } else {
         let u = xanT9cUnifyTy(pi[3], ty, pi[1], [:])
         if (u.0 == nil ||
-            !(xanT9cBmCompleteP(pi[1], u.1) != nil) ||
+            !((xanT9cBmCompleteP(pi[1], u.1)) != nil) ||
             !(xanT9cTyKey(xanT9cSubstTy(pi[3], u.1)) == xanT9cTyKey(ty)) ||
-            !(xanT9cBoundsOkP(pi[1], pi[2], u.1, implset) != nil)) {
+            !((xanT9cBoundsOkP(pi[1], pi[2], u.1, implset)) != nil)) {
             return (true, nil)
         } else if (implset.index(forKey: xanT9cImplKey(pi[0], xanT9cTyKey(ty))) != nil) {
             return xanErrCat(
@@ -1551,7 +1551,7 @@ func xanT9cPimplFix(_ pis: Any?, _ tys: Any?, _ traits: Any?, _ st: Any?, _ mts:
 /// Record one candidate receiver type and, so a nested instance can be built from the inside out, every
 /// container type nested inside it.
 func xanT9cDemandAdd(_ ty: Any?, _ acc: Any?) -> Any? {
-    if (!pairp(ty) || !(xanT9cTypeExprP(ty) != nil) || xanT9cTyMemP(ty, acc) != nil) {
+    if (!pairp(ty) || !(xanT9cTypeExprP(ty) != nil) || (xanT9cTyMemP(ty, acc)) != nil) {
         return acc
     } else {
         return xanT9cDemandAddList(ty.1, (ty, acc))
@@ -1726,12 +1726,12 @@ func xanT9cRetRefP(_ rt: Any?, _ tvs: Any?, _ mts: Any?) -> Any? {
         xanProperListLen(rt) == 2 &&
         symbolp(rt.0) &&
         pairp(cadr(rt)) &&
-        (xanT9cModeledTypeP(rt.0, mts) != nil || (tvs != nil && xanT9cMemberLcP(rt.0, tvs) != nil)))
+        ((xanT9cModeledTypeP(rt.0, mts)) != nil || (tvs != nil && (xanT9cMemberLcP(rt.0, tvs)) != nil)))
 }
 
 /// Unwrap an inline refined scalar return type `(T pred)` to its base symbol `T`, leaving other shapes untouched.
 func xanT9cRetBase(_ rt: Any?, _ tvs: Any?, _ mts: Any?) -> Any? {
-    if xanT9cRetRefP(rt, tvs, mts) != nil {
+    if (xanT9cRetRefP(rt, tvs, mts)) != nil {
         return rt.0
     } else {
         return rt
@@ -2054,7 +2054,7 @@ func xanT9cTupleJoin(_ tys: Any?, _ rest: Any?, _ acc: Any?) -> Any? {
 func xanT9cFilterTypes(_ tys: Any?, _ other: Any?, _ acc: Any?) -> Any? {
     if tys == nil {
         return reverse(acc)
-    } else if xanT9cTyMemP(tys.0, other) != nil {
+    } else if (xanT9cTyMemP(tys.0, other)) != nil {
         return xanT9cFilterTypes(tys.1, other, (tys.0, acc))
     } else {
         return xanT9cFilterTypes(tys.1, other, acc)
@@ -2218,7 +2218,7 @@ func xanT9cSubstBodyList(_ es: Any?, _ tymap: Any?, _ acc: Any?, _ mts: Any?) ->
 func xanT9cSubstTail(_ tail: Any?, _ tymap: Any?, _ tvs: Any?, _ mts: Any?) -> Any? {
     if (pairp(tail) && xanArrowSymP(tail.0) != nil && pairp(tail.1)) {
         let rt = cadr(tail)
-        return (tail.0, ((xanT9cRetRefP(rt, tvs, mts) != nil ? [xanT9cSubstTy(rt.0, tymap), xanT9cSubstBody(cadr(rt), tymap, mts)] : xanT9cSubstTy(rt, tymap)), xanT9cSubstBodyList(cddr(tail), tymap, nil, mts)))
+        return (tail.0, (((xanT9cRetRefP(rt, tvs, mts)) != nil ? [xanT9cSubstTy(rt.0, tymap), xanT9cSubstBody(cadr(rt), tymap, mts)] : xanT9cSubstTy(rt, tymap)), xanT9cSubstBodyList(cddr(tail), tymap, nil, mts)))
     } else {
         return xanT9cSubstBodyList(tail, tymap, nil, mts)
     }
@@ -2298,7 +2298,7 @@ func xanT9cAllI64P(_ args: Any?, _ env: Any?, _ gt: Any?) -> Any? {
         return nil
     } else {
         let ty = xanT9cTypeof(args.0, env, gt)
-        return (ty != nil && xanT9cLc(ty) == "i64" && xanT9cAllI64P(args.1, env, gt) != nil)
+        return (ty != nil && xanT9cLc(ty) == "i64" && (xanT9cAllI64P(args.1, env, gt)) != nil)
     }
 }
 
@@ -2306,7 +2306,7 @@ func xanT9cAllI64P(_ args: Any?, _ env: Any?, _ gt: Any?) -> Any? {
 /// unknown type leaves the receiver unresolved, which fails the trait call closed.
 func xanT9cTypeof(_ e: Any?, _ env: Any?, _ gt: Any?) -> Any? {
     let ty = xanT9cFtypeof(e, env, gt)
-    if xanT9cEnvTypeP(ty, xanT9cGtMts(gt)) != nil {
+    if (xanT9cEnvTypeP(ty, xanT9cGtMts(gt))) != nil {
         return ty
     } else {
         return nil
@@ -2402,7 +2402,7 @@ func xanT9cFtypeofCall(_ e: Any?, _ env: Any?, _ gt: Any?) -> Any? {
         return "i64"
     } else if xanT9cStrOpP(hlc) != nil {
         return "str"
-    } else if (xanT9cRingOpP(hlc) != nil && pairp(e.1) && xanT9cAllI64P(e.1, env, gt) != nil) {
+    } else if (xanT9cRingOpP(hlc) != nil && pairp(e.1) && (xanT9cAllI64P(e.1, env, gt)) != nil) {
         return "i64"
     } else if (xanProperListLen(e) == 2 && (hlc == "car" || hlc == "cdr")) {
         let rty = xanT9cFtypeof(cadr(e), env, gt)
@@ -2450,7 +2450,7 @@ func xanT9cSigRet(_ sig: Any?, _ args: Any?, _ env: Any?, _ gt: Any?) -> Any? {
 /// container element is checked and an unsolved parameter is detected.
 func xanT9cTyTvs(_ ty: Any?, _ tvs: Any?, _ acc: Any?) -> Any? {
     if xanNameSymP(ty) != nil {
-        if (xanT9cMemberLcP(ty, tvs) != nil && !(xanT9cStrMemP(xanT9cLc(ty), acc) != nil)) {
+        if ((xanT9cMemberLcP(ty, tvs)) != nil && !((xanT9cStrMemP(xanT9cLc(ty), acc)) != nil)) {
             return (xanT9cLc(ty), acc)
         } else {
             return acc
@@ -2477,7 +2477,7 @@ func xanT9cTyTvsList(_ xs: Any?, _ tvs: Any?, _ acc: Any?) -> Any? {
 func xanT9cUnifyTy(_ pty: Any?, _ aty: Any?, _ tvs: Any?, _ bm: Any?) -> Any? {
     if aty == nil {
         return (true, bm)
-    } else if (symbolp(pty) && pty != nil && xanT9cMemberLcP(pty, tvs) != nil) {
+    } else if (symbolp(pty) && pty != nil && (xanT9cMemberLcP(pty, tvs)) != nil) {
         let lc = xanT9cLc(pty)
         if ((bm.index(forKey: lc) != nil) && !(xanT9cTyKey(bm[lc]) == xanT9cTyKey(aty))) {
             return (nil, "Inconsistent type arguments at a parameter position")
@@ -2547,7 +2547,7 @@ func xanT9cSolveLoop(_ ps: Any?, _ args: Any?, _ env: Any?, _ gt: Any?, _ tvs: A
         return (true, bm)
     } else {
         let pty = xanT9cParamType(ps.0)
-        if (symbolp(pty) && pty != nil && xanT9cMemberLcP(pty, tvs) != nil) {
+        if (symbolp(pty) && pty != nil && (xanT9cMemberLcP(pty, tvs)) != nil) {
             let tvlc = xanT9cLc(pty)
             let aty = xanT9cTypeof(args.0, env, gt)
             if aty == nil {
@@ -2587,7 +2587,7 @@ func xanT9cOrderSol(_ tvs: Any?, _ trs: Any?, _ bm: Any?, _ gt: Any?, _ gname: A
         return (true, reverse(acc))
     } else if !(bm.index(forKey: xanT9cLc(tvs.0)) != nil) {
         return xanErrCat("Unresolved type parameter in call to constrained generic ", gname)
-    } else if !(xanT9cHasAllImpls(trs.0, xanT9cTyKey(bm[xanT9cLc(tvs.0)]), xanT9cGtImplset(gt)) != nil) {
+    } else if !((xanT9cHasAllImpls(trs.0, xanT9cTyKey(bm[xanT9cLc(tvs.0)]), xanT9cGtImplset(gt))) != nil) {
         return xanErrCat("Missing impl for the type argument of constrained generic ", gname)
     } else {
         return xanT9cOrderSol(tvs.1, trs.1, bm, gt, gname, (bm[xanT9cLc(tvs.0)], acc))
@@ -2608,11 +2608,11 @@ func xanT9cSolve(_ g: Any?, _ args: Any?, _ env: Any?, _ gt: Any?) -> Any? {
 
 /// A map's annotation can solve a type argument without making a map a supported trait receiver.
 func xanT9cParamEvidenceP(_ ty: Any?, _ mts: Any?) -> Any? {
-    return (xanT9cEnvTypeP(ty, mts) != nil ||
+    return ((xanT9cEnvTypeP(ty, mts)) != nil ||
         (xanT9cTyHead(ty) == "map" &&
             xanProperListLen(ty) == 3 &&
-            xanT9cEnvTypeP(nth(1, ty), mts) != nil &&
-            xanT9cEnvTypeP(nth(2, ty), mts) != nil))
+            (xanT9cEnvTypeP(nth(1, ty), mts)) != nil &&
+            (xanT9cEnvTypeP(nth(2, ty), mts)) != nil))
 }
 
 /// Type environment of a typed or refined parameter list, holding the modelled types and the containers of
@@ -2626,7 +2626,7 @@ func xanT9cParamEnv(_ ps: Any?, _ env: Any?, _ mts: Any?) -> Any? {
         return xanT9cParamEnv(
             ps.1,
             ({
-                if (pty != nil && xanT9cParamEvidenceP(pty, mts) != nil) {
+                if (pty != nil && (xanT9cParamEvidenceP(pty, mts)) != nil) {
                     return env.merging([xanT9cLc(p.0): pty]) { _, new in new }
                 } else if (pairp(p) && symbolp(p.0)) {
                     return env.filter { $0.key != xanT9cLc(p.0) }
@@ -2806,7 +2806,7 @@ func xanT9cStrMemP(_ s: Any?, _ xs: Any?) -> Any? {
 func xanT9cTvsUnion(_ a: Any?, _ b: Any?) -> Any? {
     if a == nil {
         return b
-    } else if xanT9cStrMemP(a.0, b) != nil {
+    } else if (xanT9cStrMemP(a.0, b)) != nil {
         return xanT9cTvsUnion(a.1, b)
     } else {
         return xanT9cTvsUnion(a.1, (a.0, b))
@@ -3123,7 +3123,7 @@ func xanT9cPolyScalarBuiltinP(_ hlc: Any?) -> Any? {
 func xanT9cTvsHaveTraitP(_ tvs: Any?, _ trlc: Any?, _ cmap: Any?) -> Any? {
     if tvs == nil {
         return true
-    } else if !(xanT9cStrMemP(trlc, cmap[tvs.0, default: nil]) != nil) {
+    } else if !((xanT9cStrMemP(trlc, cmap[tvs.0, default: nil])) != nil) {
         return nil
     } else {
         return xanT9cTvsHaveTraitP(tvs.1, trlc, cmap)
@@ -3134,7 +3134,7 @@ func xanT9cTvsHaveTraitP(_ tvs: Any?, _ trlc: Any?, _ cmap: Any?) -> Any? {
 func xanT9cTvsHaveAllP(_ tvs: Any?, _ reqTrs: Any?, _ cmap: Any?) -> Any? {
     if reqTrs == nil {
         return true
-    } else if !(xanT9cTvsHaveTraitP(tvs, reqTrs.0, cmap) != nil) {
+    } else if !((xanT9cTvsHaveTraitP(tvs, reqTrs.0, cmap)) != nil) {
         return nil
     } else {
         return xanT9cTvsHaveAllP(tvs, reqTrs.1, cmap)
@@ -3165,7 +3165,7 @@ func xanT9cCheckGenArgs(_ ps: Any?, _ args: Any?, _ g: Any?, _ tvenv: Any?, _ cm
             if (pty != nil &&
                 !(xanT9cDynamicAnnP(epty) != nil) &&
                 (xanT9cTvsOf(args.0, tvenv, gt)) != nil &&
-                !(xanT9cArgMixedOkP(epty, args.0, tvenv, gt) != nil)) {
+                !((xanT9cArgMixedOkP(epty, args.0, tvenv, gt)) != nil)) {
                 return xanErrCat(
                     "Unconstrained call to constrained generic ",
                     String(g[1]) + " (caller type variable at concrete parameter) in " + ctx
@@ -3177,7 +3177,7 @@ func xanT9cCheckGenArgs(_ ps: Any?, _ args: Any?, _ g: Any?, _ tvenv: Any?, _ cm
             let argTvs = xanT9cTvsOf(args.0, tvenv, gt)
             let gCmap = xanT9cCmap(g[2], g[3], [:])
             let reqTrs = xanT9cTvsBounds(ptvs, gCmap, nil)
-            if !(xanT9cTvsHaveAllP(argTvs, reqTrs, cmap) != nil) {
+            if !((xanT9cTvsHaveAllP(argTvs, reqTrs, cmap)) != nil) {
                 return xanErrCat("Unconstrained call to constrained generic ", String(g[1]) + " in " + ctx)
             } else {
                 return xanT9cCheckGenArgs(ps.1, args.1, g, tvenv, cmap, gt, ctx)
@@ -3204,7 +3204,7 @@ func xanT9cRwBinds(_ bs: Any?, _ cmap: Any?, _ gt: Any?, _ ctx: Any?, _ seq: Any
                     let nm = ((pairp(b.0) && xanProperListP(b.0) != nil && symbolp(b.0.0)) ? b.0.0 : b.0)
                     let dty = ((pairp(b.0) && xanProperListP(b.0) != nil && xanProperListLen(b.0) == 2) ? nth(1, b.0) : nil)
                     let ty = ({
-                        if xanT9cEnvTypeP(dty, xanT9cGtMts(gt)) != nil {
+                        if (xanT9cEnvTypeP(dty, xanT9cGtMts(gt))) != nil {
                             return dty
                         } else if dty != nil {
                             return nil
@@ -3227,7 +3227,7 @@ func xanT9cRwBinds(_ bs: Any?, _ cmap: Any?, _ gt: Any?, _ ctx: Any?, _ seq: Any
                             seq,
                             ienv,
                             itv,
-                            (xanT9cEnvTypeP(ty, xanT9cGtMts(gt)) != nil ? cenv.merging([xanT9cLc(nm): ty]) { _, new in new } : cenv.filter { $0.key != xanT9cLc(nm) }),
+                            ((xanT9cEnvTypeP(ty, xanT9cGtMts(gt))) != nil ? cenv.merging([xanT9cLc(nm): ty]) { _, new in new } : cenv.filter { $0.key != xanT9cLc(nm) }),
                             (tvs != nil ? ctv.merging([xanT9cLc(nm): tvs]) { _, new in new } : ctv.filter { $0.key != xanT9cLc(nm) }),
                             ([b.0, iv], acc)
                         )
@@ -3361,7 +3361,7 @@ func xanT9cRwTraitCall(_ e: Any?, _ env: Any?, _ tvenv: Any?, _ cmap: Any?, _ gt
     let args = e.1
     if !(xanProperListLen(args) == xanProperListLen(mrec[1])) {
         return xanErrCat("Trait method call arity mismatch for ", String(m) + " in " + ctx)
-    } else if !(xanT9cTvsHaveTraitP(xanT9cTvsOf(args.0, tvenv, gt), trlc, cmap) != nil) {
+    } else if !((xanT9cTvsHaveTraitP(xanT9cTvsOf(args.0, tvenv, gt), trlc, cmap)) != nil) {
         return xanErrCat("Unconstrained trait method call: ", String(m) + " in " + ctx)
     } else {
         let rty = xanT9cTypeof(args.0, env, gt)
@@ -3403,7 +3403,7 @@ func xanT9cCheckRecvArgs(_ ps: Any?, _ args: Any?, _ tvlc: Any?, _ rty: Any?, _ 
         let pty = xanT9cParamType(ps.0)
         let argTvs = xanT9cTvsOf(args.0, tvenv, gt)
         if (pty != nil && (xanT9cTyTvs(pty, [sym(tvlc)], nil)) != nil) {
-            if !(xanT9cTvsHaveTraitP(argTvs, trlc, cmap) != nil) {
+            if !((xanT9cTvsHaveTraitP(argTvs, trlc, cmap)) != nil) {
                 return xanErrCat("Unconstrained trait method call: ", what)
             } else {
                 return xanT9cCheckRecvArgs(ps.1, args.1, tvlc, rty, trlc, env, tvenv, cmap, gt, what)
@@ -3413,7 +3413,7 @@ func xanT9cCheckRecvArgs(_ ps: Any?, _ args: Any?, _ tvlc: Any?, _ rty: Any?, _ 
                 let epty = xat9ExpandAnn(pty, gt[11], [:])
                 return (!(xanT9cDynamicAnnP(epty) != nil) &&
                     argTvs != nil &&
-                    !(xanT9cArgMixedOkP(epty, args.0, tvenv, gt) != nil))
+                    !((xanT9cArgMixedOkP(epty, args.0, tvenv, gt)) != nil))
             }())) {
             return xanErrCat(
                 "Unconstrained trait method call (caller type variable at concrete parameter): ",
@@ -3422,7 +3422,7 @@ func xanT9cCheckRecvArgs(_ ps: Any?, _ args: Any?, _ tvlc: Any?, _ rty: Any?, _ 
         } else {
             return xanT9cCheckRecvArgs(ps.1, args.1, tvlc, rty, trlc, env, tvenv, cmap, gt, what)
         }
-    } else if !(xanT9cTvsHaveTraitP(xanT9cTvsOf(args.0, tvenv, gt), trlc, cmap) != nil) {
+    } else if !((xanT9cTvsHaveTraitP(xanT9cTvsOf(args.0, tvenv, gt), trlc, cmap)) != nil) {
         return xanErrCat("Unconstrained trait method call: ", what)
     } else if !({
         let aty = xanT9cTypeof(args.0, env, gt)
@@ -3505,7 +3505,7 @@ func xanT9cRwDefBody(_ es: Any?, _ env: Any?, _ tvenv: Any?, _ cmap: Any?, _ gt:
     } else {
         let e = es.0
         let isEns = (pairp(e) && xanProperListP(e) != nil && symbolp(e.0) && xanT9cLc(e.0) == "ensures")
-        let eEnv = ((isEns != nil && xanT9cEnvTypeP(retTy, xanT9cGtMts(gt)) != nil) ? env.merging(["result": retTy]) { _, new in new } : env)
+        let eEnv = ((isEns != nil && (xanT9cEnvTypeP(retTy, xanT9cGtMts(gt))) != nil) ? env.merging(["result": retTy]) { _, new in new } : env)
         let eTv = ((isEns != nil && retTvs != nil) ? tvenv.merging(["result": retTvs]) { _, new in new } : tvenv)
         return xanLetOk(
             (r(xanT9cRw(e, eEnv, eTv, cmap, gt, ctx)))(),
@@ -3520,10 +3520,10 @@ func xanT9cRwTail(_ tl: Any?, _ env: Any?, _ tvenv: Any?, _ cmap: Any?, _ gt: An
     let hasRet = (pairp(tl) && xanArrowSymP(tl.0) != nil && pairp(tl.1))
     let rt = (hasRet != nil ? cadr(tl) : nil)
     let mts = xanT9cGtMts(gt)
-    let isRef = (hasRet != nil && xanT9cRetRefP(rt, nil, mts) != nil)
+    let isRef = (hasRet != nil && (xanT9cRetRefP(rt, nil, mts)) != nil)
     let rbase = (hasRet != nil ? xanT9cRetBase(rt, nil, mts) : nil)
     let rest1 = (hasRet != nil ? cddr(tl) : tl)
-    let rEnv = (xanT9cEnvTypeP(rbase, mts) != nil ? env.merging(["result": rbase]) { _, new in new } : env)
+    let rEnv = ((xanT9cEnvTypeP(rbase, mts)) != nil ? env.merging(["result": rbase]) { _, new in new } : env)
     let rTv = (retTvs != nil ? tvenv.merging(["result": retTvs]) { _, new in new } : tvenv)
     return xanLetOk(
         (rt2((isRef != nil ? xanLetOk((pr(xanT9cRw(cadr(rt), rEnv, rTv, cmap, gt, ctx)))(), (true, [rt.0, pr])) : (true, rt))))(bd(xanT9cRwDefBody(rest1, env, tvenv, cmap, gt, ctx, rbase, retTvs, nil))),
@@ -3673,7 +3673,7 @@ func xanT9cEmitLoop(_ forms: Any?, _ gt: Any?, _ acc: Any?) -> Any? {
                 (_raw(xanT9cCheckGenericRaw(g, gt)))(`is`(xanT9cEmitInsts(g, xanT9cGtImap(gt)[xanT9cLc(g[1])], gt, nil))),
                 xanT9cEmitLoop(forms.1, gt, xanRevAppend(`is`, acc))
             )
-        } else if (xanDefHeadP(f.0) != nil && xanProperListLen(f) >= 4 && xanProperListP(nth(2, f)) != nil) {
+        } else if (xanDefHeadP(f.0) != nil && xanProperListLen(f) >= 4 && (xanProperListP(nth(2, f))) != nil) {
             return xanLetOk((nf(xanT9cEmitDef(f, gt)))(), xanT9cEmitLoop(forms.1, gt, (nf, acc)))
         } else {
             return xanT9cEmitLoop(forms.1, gt, (f, acc))
@@ -3936,7 +3936,7 @@ func xanPrepareForms1(_ rawForms0: Any?) -> Any? {
     return xanLetOk(
         t21af(xanT21aDesugar(structForms))(
             t18f(xanT18aDesugar(t21af)),
-            nforms((xanMnormNeededP(t18f, nil) != nil ? xanMnormEval(t18f, nil) : (true, t18f))),
+            nforms(((xanMnormNeededP(t18f, nil)) != nil ? xanMnormEval(t18f, nil) : (true, t18f))),
             flat(xanFlattenModules(nforms)),
             threaded(xanExpandThreadForms(flat)),
             t21f((xat21HasDynP([threaded]) != nil ? xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded), nts) : (true, threaded))),

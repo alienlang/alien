@@ -882,7 +882,7 @@ fun xanStRejectedWhy(cases: Any?): Any? {
             r.first != null -> {
                 return "unexpectedly PASSED: " + cases.first.first
             }
-            !(xanStrContainsP(r.second.toString(), cases.first.second) != null) -> {
+            !((xanStrContainsP(r.second.toString(), cases.first.second)) != null) -> {
                 return "rejected for another reason (" + r.second.toString() + "), expected '" + cases.first.second + "': " + cases.first.first
             }
             else -> {
@@ -904,7 +904,7 @@ fun xanStEqvRejectedWhy(decls: Any?, cases: Any?): Any? {
             r.first != null -> {
                 return "trap-asymmetric pair unexpectedly ACCEPTED: " + nth(0L, c)
             }
-            !(xanStrContainsP(r.second.toString(), nth(2L, c)) != null) -> {
+            !((xanStrContainsP(r.second.toString(), nth(2L, c))) != null) -> {
                 return "pair rejected for another reason (" + r.second.toString() + "), expected '" + nth(2L, c) + "': " + nth(0L, c)
             }
             else -> {
@@ -1048,7 +1048,7 @@ fun xanStValuesSlotEvents(): Any? {
         rc.first != null -> {
             return "check mode accepted an unjustified guarded (values ...) str slot re-check"
         }
-        !(xanStrContainsP(rc.second.toString(), "runtime check") != null) -> {
+        !((xanStrContainsP(rc.second.toString(), "runtime check")) != null) -> {
             return "check mode rejected the slot for another reason: " + rc.second.toString()
         }
         ru.first != null -> {
@@ -1191,19 +1191,19 @@ fun xanStIntOkReadbacks(): Any? {
     val ne = xanStEvent(st, "int", listOf(eid))
     val n0 = xanProperListLen(xanStEvs(st))
     when {
-        !(xanEvIntKnownP(st, xid) != null) -> {
+        !((xanEvIntKnownP(st, xid)) != null) -> {
             return "the validated constructor argument itself is not integer-known"
         }
-        !(xanEvIntKnownP(st, gv.first) != null) -> {
+        !((xanEvIntKnownP(st, gv.first)) != null) -> {
             return "an accessor read-back of a fresh smake argument is not integer-known"
         }
-        !(xanEvIntKnownP(st, ur.first) != null) -> {
+        !((xanEvIntKnownP(st, ur.first)) != null) -> {
             return "a derivation over read-backs is not integer-known"
         }
-        xanEvIntKnownP(st, eid) != null -> {
+        (xanEvIntKnownP(st, eid)) != null -> {
             return "a term equal to the argument only through a requires equality is integer-known"
         }
-        xanEvIntKnownP(st, pv.first) != null -> {
+        (xanEvIntKnownP(st, pv.first)) != null -> {
             return "an accessor on a receiver that is not an smake is integer-known"
         }
         !(nv.first != null && xanProperListLen(xanStEvs(nv.second)) == n0) -> {
@@ -1262,7 +1262,7 @@ fun xanStValuesForwardEvents(): Any? {
         rc.first != null -> {
             return "check mode accepted an unjustified forwarded slot re-check"
         }
-        !(xanStrContainsP(rc.second.toString(), "runtime check") != null) -> {
+        !((xanStrContainsP(rc.second.toString(), "runtime check")) != null) -> {
             return "check mode rejected the forwarded slot for another reason: " + rc.second.toString()
         }
         !(rj.first != null) -> {

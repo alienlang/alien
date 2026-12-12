@@ -243,7 +243,7 @@ func xaBorBindAliasList(_ pnames: Any?, _ vars: Any?, _ ld: Any?, _ ad: Any?, _ 
 /// Builtins that store an argument inside the container they build or update.
 func xaBorStoreCtorP(_ fname: Any?) -> Any? {
     return (stringp(fname) &&
-        xaStrIn(
+        (xaStrIn(
             fname,
             "cons",
             "list",
@@ -270,7 +270,7 @@ func xaBorStoreCtorP(_ fname: Any?) -> Any? {
             "reset!",
             "box",
             "set-box!"
-        ) != nil)
+        )) != nil)
 }
 
 /// Decides a `ubor` value reaching a call argument of `fname` at 1-based index `i` with uniqueness slot `pt`:
@@ -279,14 +279,14 @@ func xaBorStoreCtorP(_ fname: Any?) -> Any? {
 func xaBorCallArg(_ v: Any?, _ pt: Any?, _ i: Any?, _ fname: Any?) -> Any? {
     if xaBorSlotP(pt) != nil {
         return true
-    } else if xaStrIn((stringp(fname) ? fname : ""), "return-val", "values", "catch-return") != nil {
+    } else if (xaStrIn((stringp(fname) ? fname : ""), "return-val", "values", "catch-return")) != nil {
         return xaBorErr(v, "be returned")
     } else if (pt == nil && xaBorStoreCtorP(fname) != nil) {
         return xaBorErr(v, "be stored in " + fname)
     } else {
         return xaBorErr(
             v,
-            "be passed to non-borrowing parameter " + String(i) + " of " + (stringp(fname) ? fname : "funcall")
+            "be passed to non-borrowing parameter " + String(i) + " of " + ((stringp(fname) ? fname : "funcall"))
         )
     }
 }
@@ -335,7 +335,7 @@ func xaBorBuildExt(_ ks: Any?, _ globs: Any?, _ funs: Any?, _ utbl0: Any?, _ utb
         return utbl
     } else {
         let k = ks.0
-        if (stringp(k) && Int64(k.count) >= 6 && stringEqAt(k, 0, " ?xb ") != nil) {
+        if (stringp(k) && Int64(k.count) >= 6 && (stringEqAt(k, 0, " ?xb ")) != nil) {
             let nm = sub(k, 5, Int64(k.count))
             let vhit = xaSbGet(k, globs)
             let bmask = (vhit == nil ? 0 : vhit.1)
@@ -407,7 +407,7 @@ func xaBorTreeHasLoop(_ stk: Any?) -> Any? {
 
 /// Rejects a borrow type anywhere in a trait method's parameter or return types.
 func xaBorChkTraitSig(_ ps: Any?, _ ret: Any?, _ mdisp: Any?, _ tdisp: Any?) -> Any? {
-    if xaBorTreeHasLoop([ps, ret]) != nil {
+    if (xaBorTreeHasLoop([ps, ret])) != nil {
         fatalError("Trait error: borrow annotation & is not supported in the signature of method " + mdisp + " of trait " + tdisp)
     } else {
         return true
@@ -468,7 +468,7 @@ func xaBorCollectBchk(_ ks: Any?, _ globs: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let k = ks.0
-        if (stringp(k) && Int64(k.count) >= 6 && stringEqAt(k, 0, " ?xb ") != nil) {
+        if (stringp(k) && Int64(k.count) >= 6 && (stringEqAt(k, 0, " ?xb ")) != nil) {
             let vhit = xaSbGet(k, globs)
             let bm = (vhit == nil ? 0 : vhit.1)
             return xaBorCollectBchk(

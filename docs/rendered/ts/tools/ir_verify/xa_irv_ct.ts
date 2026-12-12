@@ -1556,7 +1556,7 @@ export function xcbStepSimd(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
   const fl = xcbSimdFloatP(op);
   const three = xcbSimdThreeP(op);
   const d = al_wrap((16n + nth(1n, ins)));
-  const avs = ((op === 79n) ? [xcbReg(st, nth(2n, ins))] : (((op === 80n) || (op === 84n) || (op === 132n) || (op === 93n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : ((op === 92n) ? [xcbReg(st, d), xcbReg(st, nth(2n, ins))] : ((op === 94n) ? [xcbReg(st, al_wrap((16n + nth(2n, ins)))), xcbReg(st, d)] : (((op === 152n) ||
+  const avs = (((op === 79n) || (op === 259n)) ? [xcbReg(st, nth(2n, ins))] : (((op === 80n) || (op === 84n) || (op === 132n) || (op === 93n) || (op === 260n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : ((op === 92n) ? [xcbReg(st, d), xcbReg(st, nth(2n, ins))] : ((op === 94n) ? [xcbReg(st, al_wrap((16n + nth(2n, ins)))), xcbReg(st, d)] : (((op === 152n) ||
     (op === 164n) ||
     (op === 165n) ||
     (op === 166n) ||
@@ -1566,7 +1566,12 @@ export function xcbStepSimd(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
     (op === 133n) ||
     (op === 214n) ||
     (op === 225n) ||
-    (op === 226n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : ((op === 220n) ? [xcbReg(st, d)] : (al_truthy(xcbFmaP(op)) ? [
+    (op === 226n) ||
+    (op === 253n) ||
+    (op === 254n) ||
+    (op === 255n) ||
+    (op === 256n) ||
+    (op === 258n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : ((op === 220n) ? [xcbReg(st, d)] : (al_truthy(xcbFmaP(op)) ? [
     xcbReg(st, d),
     xcbReg(st, al_wrap((16n + nth(2n, ins)))),
     xcbReg(st, al_wrap((16n + nth(3n, ins))))
@@ -1588,12 +1593,21 @@ export function xcbStepSimd(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
       ? xctViol(c, (xcbWhere(c, idx) + ": secret operand to floating-point MIR opcode " + al_str(op)))
       : c
   );
-  const dst = (((op === 80n) || (op === 84n) || (op === 132n) || (op === 93n)) ? nth(1n, ins) : d);
+  const dst = (
+    ((op === 80n) || (op === 84n) || (op === 132n) || (op === 93n) || (op === 260n))
+      ? nth(1n, ins)
+      : d
+  );
   if ((op === 91n)) {
     return [c1, xcbSetFlags(st, xctS(r), null), 0n, null];
   } else if ((op === 94n)) {
     return [c1, xcbSet(st, dst, xctJoin(head(avs2), nth(1n, avs2))), 0n, null];
-  } else if (((op === 79n) || (op === 80n) || (op === 152n) || (op === 164n))) {
+  } else if (((op === 79n) ||
+    (op === 80n) ||
+    (op === 152n) ||
+    (op === 164n) ||
+    (op === 259n) ||
+    (op === 260n))) {
     return [c1, xcbSet(st, dst, head(avs2)), 0n, null];
   } else {
     return [c1, xcbSet(st, dst, r), 0n, null];
@@ -1690,7 +1704,12 @@ export function xcbSimdThreeP(op: bigint): boolean {
       175n,
       176n,
       212n,
-      213n
+      213n,
+      249n,
+      250n,
+      251n,
+      252n,
+      257n
     ]
   );
 }
@@ -1751,7 +1770,14 @@ export function xcbSimdOpP(op: bigint): boolean {
           239n,
           240n,
           241n,
-          242n
+          242n,
+          253n,
+          254n,
+          255n,
+          256n,
+          258n,
+          259n,
+          260n
         ]
       )
     )
@@ -2323,7 +2349,7 @@ export function xcbJtblIdxs(c: XaiCfgMap): unknown {
   return xavListFold(
     ((acc: any, tg: any): unknown => {
       const k = (numberp(tg) ? tg : ((stringp(tg) && (c.get("lmap") ?? null).has(tg)) ? tg : ((stringp(tg) && (al_len(tg) > 0n) && al_truthy(xavAllDigitsP(tg, 0n, al_len(tg)))) ? xcbDigits(tg, 0n, 0n) : null)));
-      if ((al_eq(acc, sym("bad")) || (k === null) || (!(c.get("lmap") ?? null).has(k)))) {
+      if ((al_eq(acc, sym("bad")) || (k === null) || (!((c.get("lmap") ?? null).has(k))))) {
         return sym("bad");
       } else {
         return cons(((c.get("lmap") ?? null).get(k) ?? null), acc);

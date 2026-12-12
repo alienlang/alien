@@ -9933,6 +9933,75 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_list(int64_t{19}, int64_t{5}),
       al_list(int64_t{21})
     ),
+    xav_amir_neg(
+      "air-mir-neg-avx2-vinserti128-imm2",
+      "xfn_avx2_1",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_avx2_1"),
+      al_list(int64_t{257}, int64_t{0}, int64_t{1}, int64_t{2}, int64_t{2}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-avx2-vextracti128-imm2",
+      "xfn_avx2_2",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_avx2_2"),
+      al_list(int64_t{258}, int64_t{0}, int64_t{1}, int64_t{2}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-avx2-vpsrlq-imm256",
+      "xfn_avx2_3",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_avx2_3"),
+      al_list(int64_t{253}, int64_t{0}, int64_t{1}, int64_t{256}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-avx2-vmovq-frame-escape",
+      "xfn_avx2_4",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_avx2_4"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{0}),
+      al_list(int64_t{259}, int64_t{0}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-avx2-vmovq-raw-root",
+      "xfn_avx2_5",
+      int64_t{1},
+      true,
+      al_list(int64_t{0}, "xfn_avx2_5"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{1}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{8}),
+      al_list(int64_t{142}, int64_t{5}, int64_t{-16}, int64_t{7}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{8}),
+      al_list(int64_t{260}, int64_t{0}, int64_t{1}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+      al_list(int64_t{9}, "rt_b_cons"),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-avx2-op261-oob",
+      "xfn_avx2_6",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_avx2_6"),
+      al_list(int64_t{261}, int64_t{0}, int64_t{1}),
+      al_list(int64_t{21})
+    ),
   };
 }
 

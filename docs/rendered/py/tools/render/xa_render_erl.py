@@ -2387,7 +2387,7 @@ def xar_erl_render_control_call(hn: str, args, n: int, env, stbl, lvl: int, kw, 
         xar_erl_m_call(args, env, stbl),
         "self"(0, "self"),
         (al_equal(hn, "spawn"))(xar_erl_render_spawn(args, env, stbl)),
-        ("erlang:monitor(process, ")(")")(1, "monitor"),
+        (("erlang:monitor(process, ")(")"))(1, "monitor"),
         "erlang:demonitor"(1, "demonitor"),
         (al_equal(hn, "send") and al_bool(al_num_eq(n, 2)))(
             (

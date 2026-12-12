@@ -2270,9 +2270,9 @@ pub fn xaf_try_fold_let_t1(nd: Val, bound: Val, flags: Val) -> Val {
             (!(xaf_list_head_low(body_nd) == "if")) ||
             al_truthy(&(xaf_item_has_cmts_p(hd_it))) ||
             al_truthy(&(xaf_item_has_cmts_p(bnds_it))) ||
-            (!(xaf_strip_blank_triv(al_at(bnds_nd, 2), None)).is_none()) ||
+            (!((xaf_strip_blank_triv(al_at(bnds_nd, 2), None)).is_none())) ||
             (xaf_item_eol(body_it).len() > 0) ||
-            (!(xaf_strip_blank_triv(al_at(body_nd, 2), None)).is_none()) ||
+            (!((xaf_strip_blank_triv(al_at(body_nd, 2), None)).is_none())) ||
             (!(al_truthy(&(xaf_core_unshadowed_p("let", bound, fctx))))) ||
             (!(al_truthy(&(xaf_core_unshadowed_p("if", bound, fctx))))) ||
             (!(al_truthy(&(xaf_core_unshadowed_p("nil", bound, fctx)))))) {

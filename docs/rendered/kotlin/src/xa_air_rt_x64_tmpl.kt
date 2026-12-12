@@ -98,7 +98,7 @@ fun xaAirM4bTmplDigitsP(s: Any?, i: Any?, j: Any?): Any? {
 // Parse the signed decimal 64-bit data word in [i, j) (at most 19 digits); its value may exceed the fixnum range.
 fun xaAirM4bTmplInt(s: Any?, i: Any?, j: Any?): Any? {
     val d = if (i < j && charCodeAt(s, i) == 45L) i + 1L else i
-    if (d < j && (j - d) <= 19L && xaAirM4bTmplDigitsP(s, d, j) != null) {
+    if (d < j && (j - d) <= 19L && (xaAirM4bTmplDigitsP(s, d, j)) != null) {
         return (sub(s, i, j)).toLong()
     } else {
         return xaAirM4bTmplCorrupt()
@@ -234,17 +234,17 @@ fun xaAirM4bTmplLinkAt(s: Any?, i: Any?, n: Any?): Any? {
 // Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
 // emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
 fun xaAirM4bTmplReadFpre(text: Any?, i: Any?, n: Any?, p: Any?): Any? {
-    if ((i >= n || !(stringEqAt(text, i, "(fpre ") != null))) {
+    if (i >= n || !((stringEqAt(text, i, "(fpre ")) != null)) {
         return Pair(i, p)
     } else {
         val start = i + 6L
         val e = stringFind(text, " ", start)
         val eol = stringFind(text, "\n", start)
         val name = if (e > start) sub(text, start, e) else ""
-        if ((name == "" ||
+        if (name == "" ||
             !(eol == (e + 10L)) ||
-            !(stringEqAt(text, e, " avx2-fma)") != null) ||
-            xaSbGetVal(name, p) != null)) {
+            !((stringEqAt(text, e, " avx2-fma)")) != null) ||
+            (xaSbGetVal(name, p)) != null) {
             return xaAirM4bTmplCorrupt()
         } else {
             return xaAirM4bTmplReadFpre(text, eol + 1L, n, xaSbPut(name, true, p))
@@ -682,7 +682,7 @@ fun xaAirM4bTmplLinkInfo(index: Any?, k: Any?, names: Any?, als: Any?): Any? {
 // Fail back to live runtime lowering until all alternatives are represented in the template shards.
 private fun xaAirM4bTmplHaveJitAltsP(alts: Any?, recs: Any?): Any? {
     return (alts == null ||
-        (xaSbHasP(cdar(alts), recs) != null && xaAirM4bTmplHaveJitAltsP(alts.second, recs) != null))
+        ((xaSbHasP(cdar(alts), recs)) != null && (xaAirM4bTmplHaveJitAltsP(alts.second, recs)) != null))
 }
 
 // Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
@@ -696,7 +696,7 @@ fun xaAirM4bTmplStandaloneLinkInfoAlts(index: Any?, alts: Any?): Any? {
         alts == null -> {
             return listOf(li.first, li.second, recs)
         }
-        xaAirM4bTmplHaveJitAltsP(alts, recs) != null -> {
+        (xaAirM4bTmplHaveJitAltsP(alts, recs)) != null -> {
             val link = xaAirRtStandaloneJitAliases(alts, recs, li.second)
             return listOf(li.first, link.second, link.first)
         }
@@ -720,7 +720,7 @@ fun xaAirM4bStandaloneJitStubs(alts: Any?, rtNames: Any?, acc: Any?): Any? {
         return acc
     } else {
         val edge = alts.first
-        val a = if (xaSbHasP(edge.second, rtNames) != null) xaAsm(acc, label(edge.first), jmp(edge.second)) else acc
+        val a = if ((xaSbHasP(edge.second, rtNames)) != null) xaAsm(acc, label(edge.first), jmp(edge.second)) else acc
         return xaAirM4bStandaloneJitStubs(alts.second, rtNames, a)
     }
 }
@@ -732,7 +732,7 @@ fun xaAirM4bTmplErrRoots(names: Any?, acc: Any?): Any? {
     } else {
         return xaAirM4bTmplErrRoots(
             names.second,
-            if (stringEqAt(names.first, 0L, "rt_err_") != null) Pair(names.first, acc) else acc
+            if ((stringEqAt(names.first, 0L, "rt_err_")) != null) Pair(names.first, acc) else acc
         )
     }
 }
@@ -747,7 +747,7 @@ fun xaAirM4bTmplReach(wl: Any?, visited: Any?, recs: Any?, als: Any?, bcloTbl: A
     } else {
         val sym = wl.first
         val rest = wl.second
-        if (!stringp(sym) || xaSbHasP(sym, visited) != null) {
+        if (!stringp(sym) || (xaSbHasP(sym, visited)) != null) {
             return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
         } else {
             val start0 = xaSbGetVal(sym, recs)
@@ -755,11 +755,11 @@ fun xaAirM4bTmplReach(wl: Any?, visited: Any?, recs: Any?, als: Any?, bcloTbl: A
             val key = if (canon == null) sym else canon
             val start = if (canon == null) start0 else xaSbGetVal(canon, recs)
             when {
-                (canon != null && xaSbHasP(key, visited) != null) -> {
+                (canon != null && (xaSbHasP(key, visited)) != null) -> {
                     return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
                 }
                 start == null -> {
-                    val clo = if (stringEqAt(key, 0L, "rt_clo_") != null) xaSbGetVal(key, bcloTbl) else null
+                    val clo = if ((stringEqAt(key, 0L, "rt_clo_")) != null) xaSbGetVal(key, bcloTbl) else null
                     val rest1 = if (clo == null) xaAirRtTrampDeps(key, rest) else Pair(clo.first, rest)
                     return xaAirM4bTmplReach(rest1, xaSbPut(key, true, visited), recs, als, bcloTbl, index)
                 }
@@ -783,10 +783,10 @@ fun xaAirM4bTmplKept(rnames: Any?, visited: Any?, recs: Any?, acc: Any?): Any? {
         rnames == null -> {
             return acc
         }
-        !(xaSbHasP(rnames.first, visited) != null) -> {
+        !((xaSbHasP(rnames.first, visited)) != null) -> {
             return xaAirM4bTmplKept(rnames.second, visited, recs, acc)
         }
-        xaSbHasP(rnames.first, recs) != null -> {
+        (xaSbHasP(rnames.first, recs)) != null -> {
             return xaAirM4bTmplKept(rnames.second, visited, recs, Pair(rnames.first, acc))
         }
         else -> {
@@ -953,15 +953,15 @@ fun xaAirM4bAnyFullRuntimeRefP(refs: Any?): Any? {
 // Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks.
 fun xaAirM4bModUsesJitP(lmod: Any?, bclos: Any?): Any? {
     return (xaAirRtAnyJitFnP(xaAirModFuncs(lmod)) != null ||
-        xaAirM4bAnyFullRuntimeRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)) != null ||
+        (xaAirM4bAnyFullRuntimeRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null))) != null ||
         xaAirM4bAnyFullRuntimeRefP(bclos) != null)
 }
 
 // Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
 // A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
 fun xaAirM4bUnbackedJitRoots(refs: Any?, bclos: Any?, roots: Any?, compactP: Any?): Any? {
-    if (xaAirRtM4bStrInP("rt_b_xa_jit_call", refs) != null ||
-        xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos) != null) {
+    if ((xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) != null ||
+        (xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos)) != null) {
         return Pair("rt_w2s_jit_cli_exec", if (compactP != null) roots else Pair("rt_w2s_jit_cli_cleanup", roots))
     } else {
         return roots

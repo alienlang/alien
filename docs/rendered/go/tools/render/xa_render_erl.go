@@ -3033,7 +3033,7 @@ func xarErlRenderControlCall(hn string, args any, n int64, env any, stbl any, lv
 		xarErlMCall(args, env, stbl),
 		"self"(0, "self"),
 		(alEqual(hn, "spawn"))(xarErlRenderSpawn(args, env, stbl)),
-		("erlang:monitor(process, ")(")")(1, "monitor"),
+		(("erlang:monitor(process, ")(")"))(1, "monitor"),
 		"erlang:demonitor"(1, "demonitor"),
 		(alEqual(hn, "send") && (n == 2))(
 			func() any {

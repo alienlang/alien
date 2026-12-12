@@ -776,7 +776,7 @@ func xalPutOwner(_ names: XalStrlist, _ i: Int64, _ acc: [String: Int64]) -> [St
 /// those carry the compiler's module privacy record, and only their compile and interface entry points read one.
 func xalXmeSourceP(_ path: String) -> Bool {
     let n = Int64(path.count)
-    return (n > 4 && stringEqAt(path, n - 4, ".xme") != nil)
+    return (n > 4 && (stringEqAt(path, n - 4, ".xme")) != nil)
 }
 
 /// The `-xme` entry name for an authenticated macro expansion, or `fn` unchanged for a user source file.

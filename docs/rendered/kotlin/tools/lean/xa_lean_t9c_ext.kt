@@ -106,8 +106,8 @@ private fun xalT9cCheckTraitNonrecv(tps: Any?, atys: List<Any?>, tvlow: String, 
                 val aty = atys.first
                 if (pty != null &&
                     !(xalT9cAnyAnnP(pty) != null) &&
-                    xalT9cTyMentionsCallerTvP(aty, ctx[5]) != null &&
-                    !(dty != null && xalT9cTyCompatP(dty, aty) != null)) {
+                    (xalT9cTyMentionsCallerTvP(aty, ctx[5])) != null &&
+                    !(dty != null && (xalT9cTyCompatP(dty, aty)) != null)) {
                     return Pair(null, "Trait error: an argument to trait method " + hn + " of a caller type variable does not have its declared type inside a constrained generic")
                 } else {
                     return xalT9cCheckTraitNonrecv(tps.second, atys.second, tvlow, rsub, ctx, hn)
@@ -140,13 +140,13 @@ private fun xalT9cCheckGenNonvar(ps: Any?, atys: List<Any?>, tvset: Map<String, 
             }
             if (pty == null ||
                 xalT9cDynamicAnnP(xat9ExpandAnn(pty, ctx[9], emptyMap())) ||
-                xalT9cTyMentionsTvP(pty, tvset) != null) {
+                (xalT9cTyMentionsTvP(pty, tvset)) != null) {
                 return xalT9cCheckGenNonvar(ps.second, atys.second, tvset, ctx, hn)
             } else {
                 val dty = xalT9cTyOf(pty, emptyMap(), ctx[7])
                 val aty = atys.first
-                if (xalT9cTyMentionsCallerTvP(aty, ctx[5]) != null &&
-                    !(dty != null && xalT9cTyCompatP(dty, aty) != null)) {
+                if ((xalT9cTyMentionsCallerTvP(aty, ctx[5])) != null &&
+                    !(dty != null && (xalT9cTyCompatP(dty, aty)) != null)) {
                     return Pair(null, "Trait error: an argument to generic " + hn + " of a caller type variable does not have its declared type inside a constrained generic")
                 } else {
                     return xalT9cCheckGenNonvar(ps.second, atys.second, tvset, ctx, hn)
@@ -162,7 +162,7 @@ private fun xalT9cTvsUnion(a: List<String>, b: List<String>): List<String> {
         a == null -> {
             return b
         }
-        xalT9cStrMemP(a.first, b) != null -> {
+        (xalT9cStrMemP(a.first, b)) != null -> {
             return xalT9cTvsUnion(a.second, b)
         }
         else -> {
@@ -177,7 +177,7 @@ private fun xalT9cStrSubsetP(xs: List<String>, allowed: List<String>): Boolean {
         xs == null -> {
             return true
         }
-        !(xalT9cStrMemP(xs.first, allowed) != null) -> {
+        !((xalT9cStrMemP(xs.first, allowed)) != null) -> {
             return null
         }
         else -> {
@@ -191,7 +191,7 @@ private fun xalT9cAnnTvs(ann: Any?, tvmap: Map<String, Any?>, acc: List<String>)
     when {
         (symbolp(ann) && ann != null) -> {
             val low = stringDowncase(ann.toString())
-            if (tvmap.containsKey(low) && !(xalT9cStrMemP(low, acc) != null)) {
+            if (tvmap.containsKey(low) && !((xalT9cStrMemP(low, acc)) != null)) {
                 return Pair(low, acc)
             } else {
                 return acc
@@ -654,7 +654,7 @@ private fun xalT9cTvsGenCall(g: List<Any?>, args: Any?, tvenv: Map<String, Any?>
         rawRt == null -> {
             return xalT9cTvsItems(args, tvenv, locs, amaps, ctx, null)
         }
-        !(xalT9cTyMentionsTvP(rawRt, tvset) != null) -> {
+        !((xalT9cTyMentionsTvP(rawRt, tvset)) != null) -> {
             return null
         }
         else -> {
@@ -764,7 +764,7 @@ private fun xalT9cTvsOf(e: Any?, tvenv: Map<String, Any?>, locs: Map<String, Boo
                     val trec = ctx[1][ctx[0][hn]]
                     val tm = xalT9cFindMethod(trec[2], hn)
                     val tvs = (emptyMap() + (stringDowncase(trec[1].toString()) to true))
-                    if (tm != null && !(xalT9cTyMentionsTvP(tm[2], tvs) != null)) {
+                    if (tm != null && !((xalT9cTyMentionsTvP(tm[2], tvs)) != null)) {
                         return null
                     } else {
                         return xalT9cTvsItems(e.second, tvenv, locs, amaps, ctx, null)
@@ -773,7 +773,7 @@ private fun xalT9cTvsOf(e: Any?, tvenv: Map<String, Any?>, locs: Map<String, Boo
                 (ctx[3].containsKey(hn) && !locs.containsKey(hn)) -> {
                     return xalT9cTvsGenCall(ctx[3][hn], e.second, tvenv, locs, amaps, ctx)
                 }
-                (!locs.containsKey(hn) && xat9FixedRetP(ctx[9].getOrDefault(e.first, null)) != null) -> {
+                (!locs.containsKey(hn) && (xat9FixedRetP(ctx[9].getOrDefault(e.first, null))) != null) -> {
                     return null
                 }
                 (ctx[8].containsKey(hn) && !locs.containsKey(hn)) -> {
@@ -990,7 +990,7 @@ private fun xalT9cRawCheckPargs(hn: String, ps: List<Any?>, args: Any?, tvenv: M
                 (ann != null &&
                     !xalT9cDynamicAnnP(ann) &&
                     (xalT9cTvsOf(args.first, tvenv, locs, amaps, ctx)) != null &&
-                    !(xat9SlotOkP(ann, args.first, xenv, xctx[0]) != null &&
+                    !((xat9SlotOkP(ann, args.first, xenv, xctx[0])) != null &&
                         !(xalT9cFnSlotP(ann) && xat9TailLambdaP(args.first) != null)) &&
                     !(xalT9cArgMixedOkP(ann, args.first, tvenv, locs, amaps, ctx))) -> {
                     return Pair(null, "Trait error: an argument to " + hn + " of a caller type variable does not have its declared type inside a constrained generic")
@@ -1031,7 +1031,7 @@ private fun xalT9cRawCheckBindPs(ps: Any?, vs: Any?, prod: Any?, ptvs: List<Stri
             (ann != null &&
                 !xalT9cDynamicAnnP(ann) &&
                 !(xalT9cStrSubsetP(itvs, xalT9cAnnTvs(ann, tvmap, null))) &&
-                !(xat9SlotOkP(ann, vexpr, xenv, xctx[0]) != null &&
+                !((xat9SlotOkP(ann, vexpr, xenv, xctx[0])) != null &&
                     !(xalT9cFnSlotP(ann) && xat9TailLambdaP(vexpr) != null))) -> {
                 return Pair(null, "Trait error: typed bind declares another type than its value of a caller type variable inside a constrained generic")
             }
@@ -1092,8 +1092,8 @@ private fun xalT9cRawCheckBinds(bs: Any?, seq: Boolean, itv: Map<String, Any?>, 
                     (ann != null &&
                         !xalT9cDynamicAnnP(ann) &&
                         !(xalT9cStrSubsetP(itvs, xalT9cAnnTvs(ann, tvmap, null))) &&
-                        !(xat9SlotOkP(ann, nth(1L, b), ux, xctx[0]) != null &&
-                            !(xalT9cFnSlotP(ann) && xat9TailLambdaP(nth(1L, b)) != null))) -> {
+                        !((xat9SlotOkP(ann, nth(1L, b), ux, xctx[0])) != null &&
+                            !(xalT9cFnSlotP(ann) && (xat9TailLambdaP(nth(1L, b))) != null))) -> {
                         return Pair(null, "Trait error: typed binding declares another type than its value of a caller type variable inside a constrained generic")
                     }
                     else -> {
@@ -1263,7 +1263,7 @@ private fun xalT9cGenConcPsig(ps: Any?, tvset: Map<String, Any?>, acc: List<Any?
         return reverse(acc)
     } else {
         val ann = xalT9cRawParamAnn(ps.first)
-        val keep = if (ann != null && !(xalT9cTyMentionsTvP(ann, tvset) != null)) ann else null
+        val keep = if (ann != null && !((xalT9cTyMentionsTvP(ann, tvset)) != null)) ann else null
         return xalT9cGenConcPsig(ps.second, tvset, Pair(Pair(null, keep), acc))
     }
 }
@@ -1635,14 +1635,14 @@ private fun xalT9cExprConcreteP(e: Any?, tvenv: Map<String, Any?>, cenv: Map<Str
                     val trec = ctx[1][ctx[0][hn]]
                     val tm = xalT9cFindMethod(trec[2], hn)
                     val tvs = (emptyMap() + (stringDowncase(trec[1].toString()) to true))
-                    return (tm != null && !xalT9cDynamicAnnP(tm[2]) && !(xalT9cTyMentionsTvP(tm[2], tvs) != null))
+                    return (tm != null && !xalT9cDynamicAnnP(tm[2]) && !((xalT9cTyMentionsTvP(tm[2], tvs)) != null))
                 }
                 ctx[3].containsKey(hn) -> {
                     val g = ctx[3][hn]
                     val sig = g[5]
                     val rt = if (pairp(sig) && sig.first == "->" && pairp(sig.second)) cadr(sig) else null
                     val tvset = xalT9cTvset(g[2], emptyMap())
-                    return (rt != null && !xalT9cDynamicAnnP(rt) && !(xalT9cTyMentionsTvP(rt, tvset) != null))
+                    return (rt != null && !xalT9cDynamicAnnP(rt) && !((xalT9cTyMentionsTvP(rt, tvset)) != null))
                 }
                 ctx[4].containsKey(hn) -> {
                     return ctx[4][hn] != null
@@ -1997,7 +1997,7 @@ private fun xalT9cCheckGenericRaw(g: List<Any?>, tvmap: Map<String, Any?>, cctx:
                 !xalT9cDynamicAnnP(expRet) &&
                 blast != null &&
                 !(xalT9cStrSubsetP(btvs, retTvs)) &&
-                !(xat9SlotOkP(expRet, blast, xenv, xctx[0]) != null &&
+                !((xat9SlotOkP(expRet, blast, xenv, xctx[0])) != null &&
                     !(xalT9cFnSlotP(expRet) && xat9TailLambdaP(blast) != null))) -> {
                 return Pair(null, "Trait error: return value of generic " + gname + " of a caller type variable does not match its declared return type")
             }

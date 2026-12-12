@@ -128,7 +128,7 @@ pub fn xav_air_clauses_has_attr_p(cls: Val, key: String) -> bool {
         let h = (if pairp(c) { xav_air_id(head(c)) } else { None });
         if ((h == "attr") && pairp(tail(c)) && (xav_air_id(nth(1, c)) == key)) {
             if pairp(tail(tail(c))) {
-                (!(nth(2, c)).is_none())
+                (!((nth(2, c)).is_none()))
             } else {
                 true
             }
@@ -152,7 +152,7 @@ pub fn xav_air_list_has_id_p(xs: Val, key: String) -> bool {
         true
     } else if (pairp(head(xs)) && (xav_air_id(head(head(xs))) == key)) {
         if pairp(tail(head(xs))) {
-            (!(nth(1, head(xs))).is_none())
+            (!((nth(1, head(xs))).is_none()))
         } else {
             true
         }
@@ -532,7 +532,7 @@ pub fn xav_air_parse_blk_body(forms: Val, insts_acc: Vec<Val>, fn_name: String, 
             (None, None, None, concat(fn_name, "/", bname, ": ", err_i))
         } else {
             let op = nth(1, pi);
-            let has_dsts = (!(nth(0, pi)).is_none());
+            let has_dsts = (!((nth(0, pi)).is_none()));
             if rem.is_none() {
                 if (al_truthy(&(has_dsts)) || (!al_truthy(&(xav_air_term_op_p(op))))) {
                     (None, None, None, concat(fn_name, "/", bname, ": block does not end in a valid terminator (got ", op, ")"))
@@ -1289,7 +1289,7 @@ pub fn xav_air_p1_wl_loop(wl: XaiIntList, blk_m: XaiInstMap, b2i: XaiStrIntMap, 
             let (_ok, ttgts, tvs, _et) = xav_air_term_info(term);
             let e_tv = xav_air_p1_check_poisoned(tvs, nth(1, out_st), fn_name, bname);
             let t_sp = xav_air_term_is_safepoint_p(term, fn_eff_map);
-            let e_tc = (if (!e_tv.is_none()) { e_tv } else { (if (!al_truthy(&(t_sp))) { None } else { (if (!(xav_air_p1_check_call_args(tvs, nth(0, out_st), nth(1, term), fn_name, bname)).is_none()) { xav_air_p1_check_call_args(tvs, nth(0, out_st), nth(1, term), fn_name, bname) } else { (if ((nth(2, out_st)).len() > 0) { concat(fn_name, "/", bname, ": Alloc-Init-Tag violation: untagged l.alloc ptr '", head(map_keys(nth(2, out_st))), "' live at safepointing ", nth(1, term)) } else { None }) }) }) });
+            let e_tc = (if (!e_tv.is_none()) { e_tv } else { (if (!al_truthy(&(t_sp))) { None } else { (if (!((xav_air_p1_check_call_args(tvs, nth(0, out_st), nth(1, term), fn_name, bname)).is_none())) { xav_air_p1_check_call_args(tvs, nth(0, out_st), nth(1, term), fn_name, bname) } else { (if ((nth(2, out_st)).len() > 0) { concat(fn_name, "/", bname, ": Alloc-Init-Tag violation: untagged l.alloc ptr '", head(map_keys(nth(2, out_st))), "' live at safepointing ", nth(1, term)) } else { None }) }) }) });
             if (!e_tc.is_none()) {
                 e_tc
             } else {

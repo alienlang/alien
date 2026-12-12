@@ -583,7 +583,7 @@ fun xaWrapTraceBody(fname: Any?, params: Any?, tparams: Any?, body: Any?, retcnt
 
 // Wrap a function's parameters and body with `--trace` logging if its name matches the active trace filter.
 fun xaMaybeTraceFn(fname: Any?, params: Any?, body: Any?, mod: Any?): Any? {
-    if (xaTraceMatchesP(xaCmodTraceFn(mod), fname) != null) {
+    if ((xaTraceMatchesP(xaCmodTraceFn(mod), fname)) != null) {
         val tparams = xaTraceFreshParams(params, 0L, null)
         val retcnt = xaTraceRetcnt(fname, params, body, mod)
         return Pair(tparams, xaWrapTraceBody(fname, params, tparams, body, retcnt))
@@ -619,7 +619,7 @@ fun xaFnLblOf(fid: Any?, fname: Any?, mod: Any?): Any? {
         op.size == 0L -> {
             return "xfn_" + fid.toString()
         }
-        xaIsLocalFnP(fname, mod) != null -> {
+        (xaIsLocalFnP(fname, mod)) != null -> {
             return xaCat3(op, "xfn:", fname)
         }
         else -> {
@@ -635,7 +635,7 @@ fun xaCloLblOf(fid: Any?, fname: Any?, mod: Any?): Any? {
         op.size == 0L -> {
             return "xclo_" + fid.toString()
         }
-        xaIsLocalFnP(fname, mod) != null -> {
+        (xaIsLocalFnP(fname, mod)) != null -> {
             return xaCat3(op, "xclo:", fname)
         }
         else -> {
@@ -796,7 +796,7 @@ fun xaInitPreinternQvec(elems: Any?, slot: Any?, maxs: Any?, w: Any?, mod: Any?)
         if (n == 0L) {
             return listOf(maxs, w + 3L, mod)
         } else {
-            val slot1 = if (xaInitQvecStagedP(slot, n) != null) slot + n else slot + 1L
+            val slot1 = if ((xaInitQvecStagedP(slot, n)) != null) slot + n else slot + 1L
             val max1 = if (slot1 > maxs) slot1 else maxs
             return xaInitPreinternQelems(elems, slot1, max1, w + 3L, mod)
         }
@@ -907,7 +907,7 @@ fun xaInitEmitQvecBuf(elems: Any?, slot: Any?, qenv: Any?, acc: Any?): Any? {
         n == 0L -> {
             return Pair(listOf(9L, "rt_b_vec"), Pair(listOf(4L, 6L, 0L), Pair(listOf(4L, 7L, 0L), acc)))
         }
-        xaInitQvecStagedP(slot, n) != null -> {
+        (xaInitQvecStagedP(slot, n)) != null -> {
             val slot1 = slot + n
             val topsl = slot1 - 1L
             val a1 = xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc)
@@ -1243,7 +1243,7 @@ fun xaInitBuildQvec(elems: Any?, ctx: Any?, mod: Any?): Any? {
             n == 0L -> {
                 return xaInitBuildQvec0In(ctx, mod)
             }
-            !(xaInitQvecStagedP(xaFnctxXfcslot(ctx), n) != null) -> {
+            !((xaInitQvecStagedP(xaFnctxXfcslot(ctx), n)) != null) -> {
                 return xaInitBuildQvecHeap(elems, n, ctx, mod)
             }
             else -> {
@@ -1559,7 +1559,7 @@ fun xaHostExportFilter(names: Any?, utbl: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val nm = names.first
-        if (xaModLastSlash(nm, 0L, -1L) >= 0L && xaExportUniqP(nm, utbl) != null) {
+        if (xaModLastSlash(nm, 0L, -1L) >= 0L && (xaExportUniqP(nm, utbl)) != null) {
             return xaHostExportFilter(names.second, utbl, acc)
         } else {
             return xaHostExportFilter(names.second, utbl, Pair(nm, acc))
@@ -1667,7 +1667,7 @@ fun xaSkipDigits(s: Any?, i: Any?, n: Any?): Any? {
 
 // Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it.
 fun xaSkipChunkPfx(lbl: Any?, pos: Any?, n: Any?): Any? {
-    if ((n - pos) >= 4L && stringEqAt(lbl, pos, "_c") != null) {
+    if ((n - pos) >= 4L && (stringEqAt(lbl, pos, "_c")) != null) {
         val p = xaSkipDigits(lbl, pos + 2L, n)
         if (p > (pos + 2L) && p < n && charCodeAt(lbl, p) == 95L) {
             return p + 1L
@@ -1683,9 +1683,9 @@ fun xaSkipChunkPfx(lbl: Any?, pos: Any?, n: Any?): Any? {
 fun xaParseLamBtblFid(lbl: Any?, objpfx: Any?): Any? {
     val pl = objpfx.size
     val n = lbl.size
-    if (n >= (pl + 12L) && (pl == 0L || stringEqAt(lbl, 0L, objpfx) != null)) {
+    if (n >= (pl + 12L) && (pl == 0L || (stringEqAt(lbl, 0L, objpfx)) != null)) {
         val p = xaSkipChunkPfx(lbl, pl, n)
-        if ((n - p) >= 12L && stringEqAt(lbl, p, "xclo_lam_f") != null) {
+        if ((n - p) >= 12L && (stringEqAt(lbl, p, "xclo_lam_f")) != null) {
             return xaParseUintUntil(lbl, p + 10L, n, 95L, 0L, null)
         } else {
             return null
@@ -1812,7 +1812,7 @@ fun xaAirPoolRawDataLoop(xs: Any?, table: Any?, aliases: Any?, acc: Any?): Any? 
         val body = cddr(xs)
         if (f.first == 50L &&
             stringp(nm) &&
-            (stringEqAt(nm, 0L, "xbx_dr_") != null || stringEqAt(nm, 0L, "xba_dr_") != null) &&
+            ((stringEqAt(nm, 0L, "xbx_dr_")) != null || (stringEqAt(nm, 0L, "xba_dr_")) != null) &&
             caar(body) == 46L) {
             val run = xaAirPoolQwords(body, null)
             val words = run.first
@@ -1926,8 +1926,8 @@ private fun xaEmitDataFnclosLive(names: Any?, mod: Any?, liveM: Any?, acc: Any?)
         val flbl = xaFnLblOf(fid, fname, mod)
         val clbl = xaCloLblOf(fid, fname, mod)
         val elbl = xaObjSym("xen_", fid, mod)
-        val a1 = if (xaSbHasP(elbl, liveM) != null) xaRtDataCstr(elbl, fname, acc) else acc
-        val a2 = if (xaSbHasP(clbl, liveM) != null) xaRtDataBclo(clbl, flbl, arity, a1) else a1
+        val a1 = if ((xaSbHasP(elbl, liveM)) != null) xaRtDataCstr(elbl, fname, acc) else acc
+        val a2 = if ((xaSbHasP(clbl, liveM)) != null) xaRtDataBclo(clbl, flbl, arity, a1) else a1
         return xaEmitDataFnclosLive(names.second, mod, liveM, a2)
     }
 }
@@ -1980,7 +1980,7 @@ private fun xaEmitDataLamBtblLive(items: Any?, mod: Any?, xenSet: Any?, acc: Any
                     return xaEmitDataLamBtblLive(items.second, mod, xenSet, acc)
                 } else {
                     val elbl = xaObjSym("xen_", fid, mod)
-                    if (!(xaSbHasP(elbl, xenSet) != null)) {
+                    if (!((xaSbHasP(elbl, xenSet)) != null)) {
                         return xaEmitDataLamBtblLive(items.second, mod, xenSet, acc)
                     } else {
                         return xaAsm(
@@ -2023,7 +2023,7 @@ private fun xaFilterXcmdataBcloFwd(xs: Any?, keptFlbls: Any?, acc: Any?): Any? {
             pairp(r3.first) &&
             r3.first.first == 47L &&
             stringp(nth(1L, r3.first)) &&
-            !(xaSbHasP(nth(1L, r3.first), keptFlbls) != null))
+            !((xaSbHasP(nth(1L, r3.first), keptFlbls)) != null))
         if (dropP != null) {
             return xaFilterXcmdataBcloFwd(r6.second, keptFlbls, acc)
         } else {
@@ -2047,7 +2047,7 @@ fun xaBuildUserDataShakenFns(mod: Any?, liveM: Any?, keptFns: Any?, keptFlbls: A
     val xdat = xaFilterXcmdataLive(xaCmodXcmdata(mod), keptFlbls)
     val mod2 = if (keptFlbls == null) mod else xaCmodUpd(mod, _data, xdat)
     when {
-        (liveM == null || !(xaSbHasP("xa_exports_table", liveM) != null)) -> {
+        (liveM == null || !((xaSbHasP("xa_exports_table", liveM)) != null)) -> {
             return xaBuildUserDataShaken(mod2, liveM)
         }
         keptFns == null -> {
@@ -2083,7 +2083,7 @@ fun xaBuildUserDataShakenFns(mod: Any?, liveM: Any?, keptFns: Any?, keptFlbls: A
                 val __th_4 = xaEmitDataLamBtblLive(xdat, mod2, xenSet, __th_3)
                 xaEmitExportsTermOnto(__th_4)
             }
-            val d13 = if (xaSbHasP("xa_prof_table", liveM) != null) xaEmitDataProfTable(mod2, d12) else d12
+            val d13 = if ((xaSbHasP("xa_prof_table", liveM)) != null) xaEmitDataProfTable(mod2, d12) else d12
             return reverse(d13)
         }
     }
@@ -2091,7 +2091,7 @@ fun xaBuildUserDataShakenFns(mod: Any?, liveM: Any?, keptFns: Any?, keptFlbls: A
 
 // Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 fun xaBuildUserDataShaken(mod: Any?, liveM: Any?): Any? {
-    if (liveM == null || xaSbHasP("xa_exports_table", liveM) != null) {
+    if (liveM == null || (xaSbHasP("xa_exports_table", liveM)) != null) {
         return xaBuildUserDataOpts(mod, true, true)
     } else {
         val rbigs = reverse(xaCmodXcmbigord(mod))
@@ -2111,7 +2111,7 @@ fun xaBuildUserDataShaken(mod: Any?, liveM: Any?): Any? {
         val d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7)
         val d8b = xaRevPrepend(xaAirPoolRawData(xaCmodXcmdata(mod)), d8)
         val d9 = xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b)
-        val d10 = if (xaSbHasP("xa_prof_table", liveM) != null) xaEmitDataProfTable(mod, d9) else d9
+        val d10 = if ((xaSbHasP("xa_prof_table", liveM)) != null) xaEmitDataProfTable(mod, d9) else d9
         return reverse(d10)
     }
 }
@@ -2182,7 +2182,7 @@ fun xaParStreamFn(insts0: Any?, sst: Any?, sdefs: Any?): Any? {
             val usemap = nlbls > 8L
             val ltbl = if (usemap != null) emptyMap() else null
             val lay = run {
-                if (nth(4L, p1) != null) {
+                if ((nth(4L, p1)) != null) {
                     val tbla = if (usemap != null) xaBuildTblaMap(evts, emptyMap()) else xaBuildTblaAlist(evts, null)
                     val rel = xaRelaxFnEvents(evts, pos, 0L, tbla, usemap, gtbl, ltbl, null)
                     Pair(rel.first + nth(1L, p1), rel.second)

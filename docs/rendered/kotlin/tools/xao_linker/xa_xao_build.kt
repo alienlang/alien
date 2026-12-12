@@ -200,7 +200,7 @@ fun xalAnyHasDefmacroLoopWith(fstats: Any?, srcMap: Any?): Any? {
         val p = fs[1]
         val h16 = fs[4]
         val cached = if (srcMap != null) srcMap[idx] else null
-        val src = (cached != null || xalReadMatchingSource(p, h16) != null)
+        val src = (cached != null || (xalReadMatchingSource(p, h16)) != null)
         when {
             src == null -> {
                 return Pair(null, "Source changed during XAO build: " + p)
@@ -232,7 +232,7 @@ fun xalPackageUnitSrcsLoopWith(fstats: XalVeclist, srcMap: Any?, shasRev: XalStr
         val p = fs[1]
         val h16 = fs[4]
         val cached = if (srcMap != null) srcMap[idx] else null
-        val src = (cached != null || xalReadMatchingSource(p, h16) != null)
+        val src = (cached != null || (xalReadMatchingSource(p, h16)) != null)
         if (src == null) {
             return Triple(null, null, "Source changed during XAO build: " + p)
         } else {
@@ -339,7 +339,7 @@ fun xalUnitNeedsMexpLoop(s: Any?, i: Any?, n: Any?, pmset: Any?): Any? {
                         (tok == "defmacro" || tok == "module" || tok == "import") -> {
                             return true
                         }
-                        (tl >= 6L && stringEqAt(tok, 0L, "__xam_") != null) -> {
+                        (tl >= 6L && (stringEqAt(tok, 0L, "__xam_")) != null) -> {
                             return true
                         }
                         pmset.containsKey(tok) -> {
@@ -533,7 +533,7 @@ fun xalXmeCollectLoop(fstats: XalVeclist, srcShas: XalStrlist, srcs: XalStrlist,
         val h16 = fs[4]
         val srcSha = srcShas.first
         val src = srcs.first
-        if (!(xalUnitNeedsMexpP(src, pmset) != null)) {
+        if (!((xalUnitNeedsMexpP(src, pmset)) != null)) {
             return xalXmeCollectLoop(
                 fstats.second,
                 srcShas.second,
@@ -553,7 +553,7 @@ fun xalXmeCollectLoop(fstats: XalVeclist, srcShas: XalStrlist, srcs: XalStrlist,
         } else {
             val (uTypesSha, uModsSha) = xalUnitNarrowPreShas(src, preParts)
             val xp = xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, preParts[3], uModsSha)
-            val need = (!queued.containsKey(xp) && !(xalAuthenticP(secret, xp) != null))
+            val need = (!queued.containsKey(xp) && !((xalAuthenticP(secret, xp)) != null))
             val queued2 = if (need != null) (queued + (xp to true)) else queued
             val jobs2 = run {
                 if (need != null) {
@@ -712,7 +712,7 @@ fun xalExecUpreJobNt(job: List<Any?>, ts: String): Any? {
         sysUnlink(srcTmp)
         if (!(rc == 0L)) {
             sysUnlink(outTmp)
-            if (xalXao6MissingErrP(cadr(res), nth(2L, res)) != null) {
+            if ((xalXao6MissingErrP(cadr(res), nth(2L, res))) != null) {
                 return "__xal_upre_unsupported__"
             } else {
                 return bytesConcat(
@@ -740,7 +740,7 @@ fun xalExecUpreJobNt(job: List<Any?>, ts: String): Any? {
                     xalParseUpre(txt) == null -> {
                         return "Compiler produced malformed prelude slice for " + srcPath
                     }
-                    xalAtomicWriteAuthTs(secret, txt, out, 420L, "upre" + idx.toString(), ts) != null -> {
+                    (xalAtomicWriteAuthTs(secret, txt, out, 420L, "upre" + idx.toString(), ts)) != null -> {
                         return null
                     }
                     else -> {
@@ -1579,8 +1579,8 @@ private fun xalPreStripHdrs(s: String, i: Long, n: Long): Any? {
         p >= n -> {
             return ""
         }
-        (((p + 15L) <= n && stringEqAt(s, p, "(xao-pre-types ") != null) ||
-            ((p + 14L) <= n && stringEqAt(s, p, "(xao-pre-mods ") != null)) -> {
+        (((p + 15L) <= n && (stringEqAt(s, p, "(xao-pre-types ")) != null) ||
+            ((p + 14L) <= n && (stringEqAt(s, p, "(xao-pre-mods ")) != null)) -> {
             val end = xalPreSkipBalanced(s, p + 1L, n, 1L)
             if (end < 0L) {
                 return null
@@ -2245,35 +2245,35 @@ fun xalHexRunP(s: Any?, i: Any?, rem: Any?): Any? {
 
 // Return true if `s` has `_<16 lowercase hex>` immediately before `end` (matching legacy 16-hex cache keys, not 64-hex SHA-256 keys).
 fun xalLegacyHex16BeforeP(s: Any?, end: Any?): Any? {
-    return (end >= 18L && s[(end - 17L).toInt()] == 95L && xalHexRunP(s, end - 16L, 16L) != null)
+    return (end >= 18L && s[(end - 17L).toInt()] == 95L && (xalHexRunP(s, end - 16L, 16L)) != null)
 }
 
 // Test whether a filename matches a pre-SHA-256 legacy cache file (_sigs_v1..5, _plan_v1, or _<16 hex>.{xao2,xif,xme}[.mac]).
 fun xalMayBeLegacyEntryP(name: Any?): Any? {
     val n = name.size
     when {
-        (n >= 12L && stringEqAt(name, 0L, "_sigs_v") != null && name[7] >= 49L && name[7] <= 53L) -> {
+        (n >= 12L && (stringEqAt(name, 0L, "_sigs_v")) != null && name[7] >= 49L && name[7] <= 53L) -> {
             return true
         }
-        (n >= 12L && stringEqAt(name, 0L, "_plan_v1.bin") != null) -> {
+        (n >= 12L && (stringEqAt(name, 0L, "_plan_v1.bin")) != null) -> {
             return true
         }
-        (n >= 23L && stringEqAt(name, n - 5L, ".xao2") != null) -> {
+        (n >= 23L && (stringEqAt(name, n - 5L, ".xao2")) != null) -> {
             return xalLegacyHex16BeforeP(name, n - 5L)
         }
-        (n >= 27L && stringEqAt(name, n - 9L, ".xao2.mac") != null) -> {
+        (n >= 27L && (stringEqAt(name, n - 9L, ".xao2.mac")) != null) -> {
             return xalLegacyHex16BeforeP(name, n - 9L)
         }
-        (n >= 22L && stringEqAt(name, n - 4L, ".xif") != null) -> {
+        (n >= 22L && (stringEqAt(name, n - 4L, ".xif")) != null) -> {
             return xalLegacyHex16BeforeP(name, n - 4L)
         }
-        (n >= 26L && stringEqAt(name, n - 8L, ".xif.mac") != null) -> {
+        (n >= 26L && (stringEqAt(name, n - 8L, ".xif.mac")) != null) -> {
             return xalLegacyHex16BeforeP(name, n - 8L)
         }
-        (n >= 22L && stringEqAt(name, n - 4L, ".xme") != null) -> {
+        (n >= 22L && (stringEqAt(name, n - 4L, ".xme")) != null) -> {
             return xalLegacyHex16BeforeP(name, n - 4L)
         }
-        (n >= 26L && stringEqAt(name, n - 8L, ".xme.mac") != null) -> {
+        (n >= 26L && (stringEqAt(name, n - 8L, ".xme.mac")) != null) -> {
             return xalLegacyHex16BeforeP(name, n - 8L)
         }
         else -> {
@@ -2288,7 +2288,7 @@ fun xalScanReapNeedsLoop(ents: Any?, needTmp: Any?, needOld: Any?): Any? {
         return Pair(needTmp, needOld)
     } else {
         val nm = ents.first
-        val nt = (needTmp != null || (nm.size >= 5L && stringEqAt(nm, 0L, ".tmp_") != null))
+        val nt = (needTmp != null || (nm.size >= 5L && (stringEqAt(nm, 0L, ".tmp_")) != null))
         val no = (needOld != null || xalMayBeLegacyEntryP(nm) != null)
         return xalScanReapNeedsLoop(ents.second, nt, no)
     }
@@ -2395,7 +2395,7 @@ fun xalProcEnvFindLoop(buf: Any?, pos: Any?, n: Any?, name: Any?, nlen: Any?): A
         val elen = end - pos
         if (elen > nlen &&
             buf[(pos + nlen).toInt()] == 61L &&
-            xalMatchAtLoop(buf, pos, name, 0L, nlen) != null) {
+            (xalMatchAtLoop(buf, pos, name, 0L, nlen)) != null) {
             return Pair(true, sub(buf, pos + (nlen + 1L), end))
         } else {
             return xalProcEnvFindLoop(buf, end + 1L, n, name, nlen)
@@ -2643,7 +2643,7 @@ fun xalPrepareCacheDir(path: Any?): Any? {
         if (lst == "err" || (lst != null && (nth(2L, lst) and 61440L) == 40960L)) {
             return null
         } else {
-            val (needTmp, needOld) = if (lst != null && nth(3L, lst) != null) xalCacheReapNeeds(cpath) else Pair(null, null)
+            val (needTmp, needOld) = if (lst != null && (nth(3L, lst)) != null) xalCacheReapNeeds(cpath) else Pair(null, null)
             val check = "set -eu; umask 077; LC_ALL=C; export LC_ALL; " + xalBsdHostScript() + xalBsdStatScript() + xalBsdRealpathScript() + xalChkPfxScript() + "chk_pfx \"\$1\"; [ ! -L \"\$1\" ]; directory=\$(_rp_m \"\$1\"); chk_pfx \"\$directory\"; " + xalShMeScript() + xalCheckAncestorsScript() + "[ -d \"\$directory\" ] || _mkdir \"\$directory\"; chk_pfx \"\$directory\"; [ ! -L \"\$directory\" ]; " + "_ds=\$(st '%u %a' \"\$directory\"); set -- \$_ds; [ \"\$1\" = \"\$me\" ]; { [ \"\$2\" = 700 ] || [ \"\$2\" = 2700 ]; }; " + xalCheckCacheEntriesScript() + (if (needTmp != null) xalReapStaleTmpsScript() else "") + (if (needOld != null) xalReapOldFormatScript() else "") + "printf %s \"\$directory\""
             val res = sysExec(listOf("/bin/sh", "-c", check, "_", cpath), "")
             if (res.first == 0L) {
@@ -2740,7 +2740,7 @@ fun xalRealpathMLoop(cur: Any?, segs: Any?, hops: Any?): Any? {
                         }
                         (st != null && (nth(2L, st) and 61440L) == 40960L) -> {
                             val target = xalReadlinkQuiet(nextP)
-                            if (target == null || target.size == 0L || xalHasNulP(target, 0L, target.size) != null) {
+                            if (target == null || target.size == 0L || (xalHasNulP(target, 0L, target.size)) != null) {
                                 return null
                             } else {
                                 val base = if (target[0] == 47L) "/" else cur
@@ -2761,7 +2761,7 @@ fun xalRealpathMLoop(cur: Any?, segs: Any?, hops: Any?): Any? {
 // an unreadable working directory, or a component that cannot be probed.
 // !caps: (!fs-ro !try)
 fun xalRealpathMissing(path: Any?): Any? {
-    if (path == null || path.size == 0L || xalHasNulP(path, 0L, path.size) != null) {
+    if (path == null || path.size == 0L || (xalHasNulP(path, 0L, path.size)) != null) {
         return null
     } else {
         val absP = run {
@@ -2869,7 +2869,7 @@ fun xalInDirP(a: Any?, b: Any?): Any? {
         b == "/" -> {
             return true
         }
-        (la > lb && stringEqAt(a, 0L, b) != null && a[lb.toInt()] == 47L) -> {
+        (la > lb && (stringEqAt(a, 0L, b)) != null && a[lb.toInt()] == 47L) -> {
             return true
         }
         else -> {
@@ -2907,7 +2907,7 @@ fun xalEnvGetLoop(buf: Any?, pos: Any?, n: Any?, pfx: Any?, plen: Any?): Any? {
         val nul = bytesFindByte(buf, pos, 0L)
         val end = if (nul < 0L) n else nul
         val nxt = if (nul < 0L) n else nul + 1L
-        if ((end - pos) >= plen && stringEqAt(buf, pos, pfx) != null) {
+        if ((end - pos) >= plen && (stringEqAt(buf, pos, pfx)) != null) {
             return sub(buf, pos + plen, end)
         } else {
             return xalEnvGetLoop(buf, nxt, n, pfx, plen)
@@ -3022,7 +3022,7 @@ fun xalNativeSameP(outR: Any?, outD: Any?, outSt: Any?, target: Any?): Any? {
         (outR == tr || outD == tr) -> {
             return "yes"
         }
-        (outSt != null && xalStatMayBeEfP(outSt, xalStatQuiet(target)) != null) -> {
+        (outSt != null && (xalStatMayBeEfP(outSt, xalStatQuiet(target))) != null) -> {
             return "fallback"
         }
         else -> {
@@ -3039,10 +3039,12 @@ fun xalNativeInDirP(outR: Any?, outP: Any?, outD: Any?, outSt: Any?, dir: Any?):
         dr == null -> {
             return Pair("fallback", null)
         }
-        (xalInDirP(outR, dr) != null || xalInDirP(outD, dr) != null || xalInDirP(outP, dr) != null) -> {
+        ((xalInDirP(outR, dr)) != null ||
+            (xalInDirP(outD, dr)) != null ||
+            (xalInDirP(outP, dr)) != null) -> {
             return Pair("yes", dr)
         }
-        (outSt != null && xalStatMayBeEfP(outSt, xalStatQuiet(dir)) != null) -> {
+        (outSt != null && (xalStatMayBeEfP(outSt, xalStatQuiet(dir))) != null) -> {
             return Pair("fallback", dr)
         }
         else -> {
@@ -3168,7 +3170,7 @@ fun xalOutputInputAliasNativeLoop(inputs: Any?, outR: Any?, outD: Any?, outSt: A
             (outR == inR || outD == inR) -> {
                 return Triple(inp, null, null)
             }
-            (outSt != null && xalStatMayBeEfP(outSt, xalStatQuiet(inp)) != null) -> {
+            (outSt != null && (xalStatMayBeEfP(outSt, xalStatQuiet(inp))) != null) -> {
                 return xalOutputInputAliasNativeLoop(inputs.second, outR, outD, outSt, Pair(inp, needEf))
             }
             else -> {

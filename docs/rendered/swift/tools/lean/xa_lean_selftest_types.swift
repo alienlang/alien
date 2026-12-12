@@ -45,7 +45,7 @@ func xalStTaNegsRefutedP(_ leanBin: Any?, _ tmpDir: Any?, _ resMap: Any?, _ keys
         let kp = keys.0
         let rx = xalStGetLeanRes(leanBin, tmpDir, resMap, kp[0], kp[1], usePre)
         return (xalStNegBatchOkP(rx, kp[2]) &&
-            xalStTaNegsRefutedP(leanBin, tmpDir, resMap, keys.1, usePre) != nil)
+            (xalStTaNegsRefutedP(leanBin, tmpDir, resMap, keys.1, usePre)) != nil)
     }
 }
 
@@ -66,36 +66,36 @@ func xalStPrepTypesAudit(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any
                 return ["done", nil, "positive suite failed to extract: " + leanCode]
             } else {
                 let ppath = tmpDir + "/types_audit.lean"
-                let hasSpecs = (xalStrContainsP(leanCode, "theorem opt_clamp_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem nr_dec_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem down_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem res_or_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem pt2_x0_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem or_guard_twin_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem u8_ref_set_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem i32_ref_set_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem or_guard_multi_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_or_guard_g_59") != nil &&
-                    xalStrContainsP(leanCode, "theorem opt_diff_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_pick_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_ung_first_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_scrut_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_or_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_irref_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_struct_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_shadow_nested_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_fall") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_hit") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_fall") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_hit") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_let_rhs_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_outer_scrut_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_take_pos_spec") != nil &&
-                    xalStrContainsP(leanCode, "def guard_take_pos_rec_typed") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_count_a_spec") != nil &&
-                    xalStrContainsP(leanCode, "def guard_count_a_rec_typed") != nil &&
-                    xalStrContainsP(leanCode, "theorem guard_cd_spec") != nil)
-                let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+                let hasSpecs = ((xalStrContainsP(leanCode, "theorem opt_clamp_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem nr_dec_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem down_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem res_or_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem pt2_x0_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem or_guard_twin_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem u8_ref_set_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem i32_ref_set_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem or_guard_multi_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_or_guard_g_59")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem opt_diff_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_pick_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_ung_first_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_scrut_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_or_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_irref_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_struct_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_shadow_nested_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_fall")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_hit")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_fall")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_hit")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_let_rhs_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_outer_scrut_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_take_pos_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "def guard_take_pos_rec_typed")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_count_a_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "def guard_count_a_rec_typed")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem guard_cd_spec")) != nil)
+                let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
                 let nr = ({
                     writeFile(ppath, leanCode)
                     return xalStPrepNegBatches(xalStTaKernelNegs(), tmpDir, "TaNeg", 0, nil, nil)
@@ -138,7 +138,7 @@ func xalStFinishTypesAudit(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resM
         return xalStReport(
             "types-audit-v01-v10-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStTaExtractNegs())) + " kernel_refuted=" + String(xalProperListLen(xalStTaKernelNegs())) : "rc=" + String(rc) + " has_specs=" + (hasSpecs != nil ? "t" : "nil") + " extract_rejected=" + (exRej != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStTaExtractNegs())) + " kernel_refuted=" + String(xalProperListLen(xalStTaKernelNegs())) : "rc=" + String(rc) + " has_specs=" + ((hasSpecs != nil ? "t" : "nil")) + " extract_rejected=" + ((exRej != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -307,9 +307,9 @@ func xalStPrepT7Types(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
         } else {
             let p = tmpDir + "/t7_parity.lean"
             let full = leanCode + xalStLeanModelScope("T7ParityTest") + "\ntheorem st_t7_eval :\n" + "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n" + "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n" + "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n" + "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n" + "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n" + "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n" + "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n" + "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n" + "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n" + "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n" + "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n" + "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n" + "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n" + "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n" + "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n" + "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n" + "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n" + "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n" + "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n" + "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n" + "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n" + "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n" + "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n" + "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n" + "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by model_decide\n" + "theorem st_t7_raw_eq :\n" + "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n" + "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> model_decide\n" + "#print axioms st_t7_eval\n" + "#print axioms st_t7_raw_eq\n"
-            let noSorrySrc = !(xalStrContainsP(full, "sorry") != nil)
-            let noEffIo = !(xalStrContainsP(leanCode, "def eff_io_e") != nil)
-            let noSpawn = !(xalStrContainsP(leanCode, "def spawn_job") != nil)
+            let noSorrySrc = !((xalStrContainsP(full, "sorry")) != nil)
+            let noEffIo = !((xalStrContainsP(leanCode, "def eff_io_e")) != nil)
+            let noSpawn = !((xalStrContainsP(leanCode, "def spawn_job")) != nil)
             let nr = ({
                 writeFile(p, full)
                 return xalStPrepNegBatches(xalStT7KernelNegs(), tmpDir, "T7Neg", 0, nil, nil)
@@ -341,7 +341,7 @@ func xalStFinishT7Types(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap:
         let out = nth(1, ex)
         let err = nth(2, ex)
         let noSorryAx = xalStNoSorryAxP(out, err)
-        let noWarn = (!(xalStrContainsP(out, "warning") != nil) && !(xalStrContainsP(err, "warning") != nil))
+        let noWarn = (!((xalStrContainsP(out, "warning")) != nil) && !((xalStrContainsP(err, "warning")) != nil))
         let kernOk = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, nkeys, usePre)
         let pass = (rc == 0 &&
             noSorrySrc != nil &&
@@ -353,7 +353,7 @@ func xalStFinishT7Types(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap:
         return xalStReport(
             "t7-types-parity-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT7KernelNegs())) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " no_eff_io=" + (noEffIo != nil ? "t" : "nil") + " no_spawn=" + (noSpawn != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT7KernelNegs())) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " no_eff_io=" + ((noEffIo != nil ? "t" : "nil")) + " no_spawn=" + ((noSpawn != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -391,13 +391,13 @@ func xalStPrepR6(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 return ["done", nil, "R6 positive suite failed to extract: " + leanCode]
             } else {
                 let ppath = tmpDir + "/r6_audit.lean"
-                let hasSpecs = (xalStrContainsP(leanCode, "theorem tree_leaf_r6_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem case_int_r6_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem case_str_r6_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem cond_bool_r6_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem letstar_multi_r6_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem wrap_or_r6_spec") != nil)
-                let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+                let hasSpecs = ((xalStrContainsP(leanCode, "theorem tree_leaf_r6_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem case_int_r6_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem case_str_r6_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem cond_bool_r6_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem letstar_multi_r6_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem wrap_or_r6_spec")) != nil)
+                let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
                 writeFile(ppath, leanCode)
                 return ["run", [["r6_audit", ppath]], [ppath, dcnt, noSorrySrc, hasSpecs, exRej]]
             }
@@ -429,7 +429,7 @@ func xalStFinishR6(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: Any?
         return xalStReport(
             "r6-soundness-and-regressions-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStR6ExtractNegs())) : "rc=" + String(rc) + " has_specs=" + (hasSpecs != nil ? "t" : "nil") + " extract_rejected=" + (exRej != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStR6ExtractNegs())) : "rc=" + String(rc) + " has_specs=" + ((hasSpecs != nil ? "t" : "nil")) + " extract_rejected=" + ((exRej != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -521,19 +521,19 @@ func xalStPrepW8(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
                 return ["done", nil, "W8 positive suite failed to extract: " + leanCode]
             } else {
                 let ppath = tmpDir + "/w8_audit.lean"
-                let hasSpecs = (xalStrContainsP(leanCode, "theorem w8_exhaustive_wild_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem w8_col_wild_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem w8_dup_ctor_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem w8_guarded_fall_spec") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_raw_quote") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_veclit") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_case_hit") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_param_fall") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_w8_guard_param_fall") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_r18_member_data") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_r18_assoc_data") != nil &&
-                    xalStrContainsP(leanCode, "theorem law_true_r18_case_later") != nil)
-                let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+                let hasSpecs = ((xalStrContainsP(leanCode, "theorem w8_exhaustive_wild_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem w8_col_wild_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem w8_dup_ctor_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem w8_guarded_fall_spec")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_raw_quote")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_veclit")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_case_hit")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_param_fall")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_w8_guard_param_fall")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_r18_member_data")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_r18_assoc_data")) != nil &&
+                    (xalStrContainsP(leanCode, "theorem law_true_r18_case_later")) != nil)
+                let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
                 let nr = ({
                     writeFile(ppath, leanCode)
                     return xalStPrepNegBatches(xalStW8KernelNegs(), tmpDir, "W8Neg", 0, nil, nil)
@@ -577,7 +577,7 @@ func xalStFinishW8(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: Any?
         return xalStReport(
             "w8-soundness-and-codegen-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStW8ExtractNegs())) + " kernel_refuted=" + String(xalProperListLen(xalStW8KernelNegs())) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_specs=" + (hasSpecs != nil ? "t" : "nil") + " extract_rejected=" + (exRej != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStW8ExtractNegs())) + " kernel_refuted=" + String(xalProperListLen(xalStW8KernelNegs())) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_specs=" + ((hasSpecs != nil ? "t" : "nil")) + " extract_rejected=" + ((exRej != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -756,24 +756,24 @@ func xalStPrepT9aTypes(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? 
             return ["done", nil, "T9A positive suite failed to extract: " + leanCode]
         } else {
             let p = tmpDir + "/t9a_parity.lean"
-            let hasModel = (xalStrContainsP(leanCode, "aIsUnion") != nil &&
-                xalStrContainsP(leanCode, "aGuardUnion") != nil &&
-                xalStrContainsP(leanCode, "aIsPid") != nil &&
-                xalStrContainsP(leanCode, "if aIsPid ") != nil &&
-                xalStrContainsP(leanCode, "theorem list_or_ref1_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem list_or_ref2_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem list_or_ref3_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem u_dedup_same_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem u_dedup_syn_spec") != nil)
-            let noEffRest = (!(xalStrContainsP(leanCode, "def eff_rest_typed") != nil) &&
-                !(xalStrContainsP(leanCode, "def eff_rest_union") != nil) &&
-                !(xalStrContainsP(leanCode, "def eff_rest_bare_list") != nil) &&
-                !(xalStrContainsP(leanCode, "def eff_rest_alias") != nil) &&
-                !(xalStrContainsP(leanCode, "def eff_rest_untyped") != nil) &&
-                !(xalStrContainsP(leanCode, "def t9amod_m_log_rest") != nil))
-            let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+            let hasModel = ((xalStrContainsP(leanCode, "aIsUnion")) != nil &&
+                (xalStrContainsP(leanCode, "aGuardUnion")) != nil &&
+                (xalStrContainsP(leanCode, "aIsPid")) != nil &&
+                (xalStrContainsP(leanCode, "if aIsPid ")) != nil &&
+                (xalStrContainsP(leanCode, "theorem list_or_ref1_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem list_or_ref2_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem list_or_ref3_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem u_dedup_same_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem u_dedup_syn_spec")) != nil)
+            let noEffRest = (!((xalStrContainsP(leanCode, "def eff_rest_typed")) != nil) &&
+                !((xalStrContainsP(leanCode, "def eff_rest_union")) != nil) &&
+                !((xalStrContainsP(leanCode, "def eff_rest_bare_list")) != nil) &&
+                !((xalStrContainsP(leanCode, "def eff_rest_alias")) != nil) &&
+                !((xalStrContainsP(leanCode, "def eff_rest_untyped")) != nil) &&
+                !((xalStrContainsP(leanCode, "def t9amod_m_log_rest")) != nil))
+            let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
             let prelude = xalEmitPreludeBody()
-            let noEscapes = !(xalStAnyContainsP(prelude, ["\nopaque ", "\naxiom ", "sorry"]) != nil)
+            let noEscapes = !((xalStAnyContainsP(prelude, ["\nopaque ", "\naxiom ", "sorry"])) != nil)
             let nr = ({
                 writeFile(p, leanCode + xalStT9aModelObligations())
                 return xalStPrepNegBatches(xalStT9aKernelNegs(), tmpDir, "T9ANeg", 0, nil, nil)
@@ -821,7 +821,7 @@ func xalStFinishT9aTypes(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap
         return xalStReport(
             "t9a-types-parity-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT9aKernelNegs())) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (hasModel != nil ? "t" : "nil") + " no_eff_rest=" + (noEffRest != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT9aKernelNegs())) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((hasModel != nil ? "t" : "nil")) + " no_eff_rest=" + ((noEffRest != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -997,29 +997,29 @@ private func xalStPrepT9bTypes(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) 
             return ["done", nil, "T9B positive suite failed to extract: " + leanCode]
         } else {
             let p = tmpDir + "/t9b_parity.lean"
-            let hasModel = (xalStrContainsP(leanCode, "aIsVecLen 3") != nil &&
-                xalStrContainsP(leanCode, "aIsI64VecLen 4") != nil &&
-                xalStrContainsP(leanCode, "aIsI32VecLen 4") != nil &&
-                xalStrContainsP(leanCode, "aIsU8VecLen 4") != nil &&
-                xalStrContainsP(leanCode, "aIsF32VecLen 4") != nil &&
-                xalStrContainsP(leanCode, "aIsF64VecLen 4") != nil &&
-                xalStrContainsP(leanCode, ".length = 4") != nil &&
-                xalStrContainsP(leanCode, "def get3_bare_typed") != nil &&
-                xalStrContainsP(leanCode, "theorem get3_spec_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem len4_i64_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem set_get3_i64_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem compose_get3_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem compose_mk4_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem i32_add4_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem u8_last4_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem f32_add4_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem f64_len4_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem use_mod_v4_spec") != nil)
-            let noEffIo = (!(xalStrContainsP(leanCode, "def run_io_router") != nil) &&
-                !(xalStrContainsP(leanCode, "def run_io_pipe") != nil) &&
-                !(xalStrContainsP(leanCode, "def run_io_alias") != nil) &&
-                !(xalStrContainsP(leanCode, "def t9bmod_m_run_io") != nil))
-            let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+            let hasModel = ((xalStrContainsP(leanCode, "aIsVecLen 3")) != nil &&
+                (xalStrContainsP(leanCode, "aIsI64VecLen 4")) != nil &&
+                (xalStrContainsP(leanCode, "aIsI32VecLen 4")) != nil &&
+                (xalStrContainsP(leanCode, "aIsU8VecLen 4")) != nil &&
+                (xalStrContainsP(leanCode, "aIsF32VecLen 4")) != nil &&
+                (xalStrContainsP(leanCode, "aIsF64VecLen 4")) != nil &&
+                (xalStrContainsP(leanCode, ".length = 4")) != nil &&
+                (xalStrContainsP(leanCode, "def get3_bare_typed")) != nil &&
+                (xalStrContainsP(leanCode, "theorem get3_spec_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem len4_i64_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem set_get3_i64_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem compose_get3_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem compose_mk4_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem i32_add4_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem u8_last4_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem f32_add4_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem f64_len4_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_mod_v4_spec")) != nil)
+            let noEffIo = (!((xalStrContainsP(leanCode, "def run_io_router")) != nil) &&
+                !((xalStrContainsP(leanCode, "def run_io_pipe")) != nil) &&
+                !((xalStrContainsP(leanCode, "def run_io_alias")) != nil) &&
+                !((xalStrContainsP(leanCode, "def t9bmod_m_run_io")) != nil))
+            let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
             let nr = ({
                 writeFile(p, leanCode)
                 return xalStPrepNegBatches(xalStT9bKernelNegs(), tmpDir, "T9BNeg", 0, nil, nil)
@@ -1063,7 +1063,7 @@ private func xalStFinishT9bTypes(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, 
         return xalStReport(
             "t9b-types-parity-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT9bKernelNegs())) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (hasModel != nil ? "t" : "nil") + " no_eff_io=" + (noEffIo != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT9bKernelNegs())) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((hasModel != nil ? "t" : "nil")) + " no_eff_io=" + ((noEffIo != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -1347,41 +1347,41 @@ private func xalStPrepT9cTraits(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?)
         } else {
             let p = tmpDir + "/t9c_parity.lean"
             let thms = xalStCountOcc(leanCode, "\ntheorem ", 0, 0)
-            let hasModel = (xalStrContainsP(leanCode, "def __xat_impl_ord9_i64_cmp9") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord9_bool_cmp9") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord9_str_cmp9") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_width9_str_width9") != nil &&
-                xalStrContainsP(leanCode, "theorem __xat_impl_ord9_i64_cmp9_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem __xat_impl_width9_i64_width9_spec") != nil &&
-                xalStrContainsP(leanCode, "def pick9__xat_i64_i64") != nil &&
-                xalStrContainsP(leanCode, "def pick9__xat_str_str") != nil &&
-                xalStrContainsP(leanCode, "theorem pick9__xat_bool_str_spec") != nil &&
-                xalStrContainsP(leanCode, "def width_of9__xat_bool") != nil &&
-                xalStrContainsP(leanCode, "def eff_pick9__xat_i64") != nil &&
-                xalStrContainsP(leanCode, "theorem use_cmp9_i64_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem use_pick9_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem use_let9_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem use_cond9_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem use_thread9_spec") != nil &&
-                xalStrContainsP(leanCode, "def mx9__xat_i64") != nil &&
-                xalStrContainsP(leanCode, "theorem mx9__xat_i64_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem __xat_impl_eqv9_i64_same9_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem plain_mx9_spec") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord9_score9_cmp9") != nil &&
-                xalStrContainsP(leanCode, "theorem __xat_impl_ord9_score9_cmp9_spec") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord9_lvl9_cmp9") != nil &&
-                xalStrContainsP(leanCode, "theorem use_field_recv9_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem use_ctor_recv9_spec") != nil &&
-                xalStrContainsP(leanCode, "def bigger9__xat_score9") != nil &&
-                xalStrContainsP(leanCode, "def head_cmp9__xat_score9") != nil &&
-                xalStrContainsP(leanCode, "AVal.sym \"cmp9\"") != nil)
-            let noPoly = (!(xalStrContainsP(leanCode, "def cmp9 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def width9 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def pick9 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def same9 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def mx9 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def width_of9 ") != nil))
-            let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+            let hasModel = ((xalStrContainsP(leanCode, "def __xat_impl_ord9_i64_cmp9")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord9_bool_cmp9")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord9_str_cmp9")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_width9_str_width9")) != nil &&
+                (xalStrContainsP(leanCode, "theorem __xat_impl_ord9_i64_cmp9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem __xat_impl_width9_i64_width9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def pick9__xat_i64_i64")) != nil &&
+                (xalStrContainsP(leanCode, "def pick9__xat_str_str")) != nil &&
+                (xalStrContainsP(leanCode, "theorem pick9__xat_bool_str_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def width_of9__xat_bool")) != nil &&
+                (xalStrContainsP(leanCode, "def eff_pick9__xat_i64")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_cmp9_i64_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_pick9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_let9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_cond9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_thread9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def mx9__xat_i64")) != nil &&
+                (xalStrContainsP(leanCode, "theorem mx9__xat_i64_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem __xat_impl_eqv9_i64_same9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem plain_mx9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord9_score9_cmp9")) != nil &&
+                (xalStrContainsP(leanCode, "theorem __xat_impl_ord9_score9_cmp9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord9_lvl9_cmp9")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_field_recv9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_ctor_recv9_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def bigger9__xat_score9")) != nil &&
+                (xalStrContainsP(leanCode, "def head_cmp9__xat_score9")) != nil &&
+                (xalStrContainsP(leanCode, "AVal.sym \"cmp9\"")) != nil)
+            let noPoly = (!((xalStrContainsP(leanCode, "def cmp9 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def width9 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def pick9 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def same9 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def mx9 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def width_of9 ")) != nil))
+            let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
             let nr = ({
                 writeFile(p, leanCode)
                 return xalStPrepNegBatches(xalStT9cKernelNegs(), tmpDir, "T9CNeg", 0, nil, nil)
@@ -1427,7 +1427,7 @@ private func xalStFinishT9cTraits(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?,
         return xalStReport(
             "t9c-traits-parity-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(thms) + " defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT9cKernelNegs())) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (hasModel != nil ? "t" : "nil") + " no_poly=" + (noPoly != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(thms) + " defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT9cKernelNegs())) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((hasModel != nil ? "t" : "nil")) + " no_poly=" + ((noPoly != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -1543,7 +1543,7 @@ private func xalStFinishScannerLiveBypasses(_ leanBin: Any?, _ tmpDir: Any?, _ p
         return xalStReport(
             "prelude-scanner-live-bypasses",
             pass,
-            (pass != nil ? String(cnt) + "/" + String(cnt) + " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner" : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? String(cnt) + "/" + String(cnt) + " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner" : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -1726,38 +1726,38 @@ private func xalStPrepT11Intnum(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?)
         } else {
             let p = tmpDir + "/t11_intnum.lean"
             let thms = xalStCountOcc(leanCode, "\ntheorem ", 0, 0)
-            let hasModel = (xalStrContainsP(leanCode, "(aGuardTy (aIsInt ") != nil &&
-                xalStrContainsP(leanCode, "(aGuardTy (aIsNum ") != nil &&
-                xalStrContainsP(leanCode, "theorem i_add_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem i_big_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem widen_i64_spec") != nil &&
-                xalStrContainsP(leanCode, "_h_fix61_0 : -1152921504606846976") != nil &&
-                xalStrContainsP(leanCode, "theorem widen_call_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem widen_let_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem law_law_t11_big") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_m11z2feq11_i64_eq11") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_cmp11") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_ne11") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_str_ne11") != nil &&
-                xalStrContainsP(leanCode, "theorem __xat_impl_m11z2ford11_i64_ne11_spec") != nil &&
-                xalStrContainsP(leanCode, "def n11_use_super11__xat_i64") != nil &&
-                xalStrContainsP(leanCode, "theorem m11_priv11_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem law_law_t11_modsuper") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20i64z29_cmp4") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20strz29_cmp4") != nil &&
-                xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20z28listz20strz29z29_cmp4") != nil &&
-                xalStrContainsP(leanCode, "theorem use_nested_spec") != nil)
-            let noFix61Int = (!(xalStrContainsP(
+            let hasModel = ((xalStrContainsP(leanCode, "(aGuardTy (aIsInt ")) != nil &&
+                (xalStrContainsP(leanCode, "(aGuardTy (aIsNum ")) != nil &&
+                (xalStrContainsP(leanCode, "theorem i_add_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem i_big_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem widen_i64_spec")) != nil &&
+                (xalStrContainsP(leanCode, "_h_fix61_0 : -1152921504606846976")) != nil &&
+                (xalStrContainsP(leanCode, "theorem widen_call_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem widen_let_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem law_law_t11_big")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_m11z2feq11_i64_eq11")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_cmp11")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_i64_ne11")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_m11z2ford11_str_ne11")) != nil &&
+                (xalStrContainsP(leanCode, "theorem __xat_impl_m11z2ford11_i64_ne11_spec")) != nil &&
+                (xalStrContainsP(leanCode, "def n11_use_super11__xat_i64")) != nil &&
+                (xalStrContainsP(leanCode, "theorem m11_priv11_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem law_law_t11_modsuper")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20i64z29_cmp4")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20strz29_cmp4")) != nil &&
+                (xalStrContainsP(leanCode, "def __xat_impl_ord4_z28listz20z28listz20strz29z29_cmp4")) != nil &&
+                (xalStrContainsP(leanCode, "theorem use_nested_spec")) != nil)
+            let noFix61Int = (!((xalStrContainsP(
                     leanCode,
                     "def i_add (__xal_var_x : AVal) (__xal_var_y : AVal) : AVal :=\n  (aGuard (aIn61"
-                ) != nil) &&
-                !(xalStrContainsP(leanCode, "def ibox_get (__xal_var_b : AVal) : AVal :=\n  (aGuard (aIn61") != nil))
-            let noPoly = (!(xalStrContainsP(leanCode, "def cmp11 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def eq11 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def ne11 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def use_super11 ") != nil) &&
-                !(xalStrContainsP(leanCode, "def cmp4 ") != nil))
-            let noSorrySrc = !(xalStrContainsP(leanCode, "sorry") != nil)
+                )) != nil) &&
+                !((xalStrContainsP(leanCode, "def ibox_get (__xal_var_b : AVal) : AVal :=\n  (aGuard (aIn61")) != nil))
+            let noPoly = (!((xalStrContainsP(leanCode, "def cmp11 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def eq11 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def ne11 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def use_super11 ")) != nil) &&
+                !((xalStrContainsP(leanCode, "def cmp4 ")) != nil))
+            let noSorrySrc = !((xalStrContainsP(leanCode, "sorry")) != nil)
             let nr = ({
                 writeFile(p, leanCode)
                 return xalStPrepNegBatches(xalStT11KernelNegs(), tmpDir, "T11Neg", 0, nil, nil)
@@ -1810,7 +1810,7 @@ private func xalStFinishT11Intnum(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?,
         return xalStReport(
             "t11-int-num-modtraits-lean4",
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(thms) + " defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT11KernelNegs())) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (hasModel != nil ? "t" : "nil") + " no_poly=" + (noPoly != nil ? "t" : "nil") + " no_fix61_int=" + (noFix61Int != nil ? "t" : "nil") + " kernel_refuted=" + (kernOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(thms) + " defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(xalStT11KernelNegs())) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((hasModel != nil ? "t" : "nil")) + " no_poly=" + ((noPoly != nil ? "t" : "nil")) + " no_fix61_int=" + ((noFix61Int != nil ? "t" : "nil")) + " kernel_refuted=" + ((kernOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }
@@ -2029,7 +2029,7 @@ private func xalStPrepareAll(_ specs: Any?, _ leanBin: Any?, _ tmpDir: Any?, _ n
 /// Build the prelude, extract and check suites independently, then report in stable suite order.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunSelfTestSuites(_ leanBin: Any?, _ tmpDir: Any?, _ njobs: Int64, _ threads: Int64) -> Any? {
-    let preOk = (leanBin == nil || xalStBuildPrelude(leanBin, tmpDir, njobs, threads) != nil)
+    let preOk = (leanBin == nil || (xalStBuildPrelude(leanBin, tmpDir, njobs, threads)) != nil)
     if !(preOk != nil) {
         return (nil, 0)
     } else {
