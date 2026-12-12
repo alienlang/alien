@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 77 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -205,6 +205,25 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
     return c ? AlVal(a()) : AlVal(b());
   }
 }
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -272,6 +291,20 @@ template <typename T> inline bool al_is_str(const T& x) {
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
   else if constexpr (requires { x.is_str(); }) return x.is_str();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -2499,6 +2532,240 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   } else {
     return nullptr;
+  }
+}
+
+/// Joins a fold's initial accumulator type `tinit` and step-result type `tret`: preserves typed `(pid M)` protocols
+/// (including nested containers) under `--strict-types` instead of letting bare `pid` overwrite them via gradual
+/// unification.
+[[nodiscard]] AlVal xa_gtyp_strict_fold_acc_join(auto tinit, auto tret, auto dyn, auto strict_p) {
+  if (al_equal(tinit, "__err__")) {
+    return al_cons(tret, dyn);
+  } else if (al_equal(tret, "__err__")) {
+    return al_cons(tinit, dyn);
+  } else if (al_is_null(tinit) || al_truthy(xa_gtyp_ea_p(tinit)) || al_truthy(xa_gtyp_ja_p(tinit))) {
+    return al_cons(xa_gtyp_fold_unk_join(tinit, tret, al_head(dyn)), dyn);
+  } else if (al_is_null(tret) || al_truthy(xa_gtyp_ea_p(tret)) || al_truthy(xa_gtyp_ja_p(tret))) {
+    return al_cons(xa_gtyp_fold_unk_join(tret, tinit, al_head(dyn)), dyn);
+  } else if (al_truthy(xa_gtyp_ja_wash_p(tinit, tret, al_head(dyn)))) {
+    return xa_gtyp_join2_strict(tinit, tret, dyn, strict_p);
+  } else if (al_truthy(strict_p) && al_truthy(xa_gtyp_pid_gradual_pair_p(tinit, tret))) {
+    return al_cons(xa_gtyp_pid_strict_join(tinit, tret), dyn);
+  } else {
+    const auto ur = xa_gtyp_unify_one(tinit, tret, dyn);
+    if (al_truthy(al_head(ur))) {
+      const auto dyn5 = al_tail(ur);
+      return xa_gtyp_strict_pid_merge2(
+        tinit,
+        tret,
+        xa_gtyp_bot_keep(tinit, tret, al_head(dyn5)),
+        dyn5,
+        strict_p
+      );
+    } else {
+      const auto ur2 = xa_gtyp_unify_one(tret, tinit, dyn);
+      if (al_truthy(al_head(ur2))) {
+        const auto dyn5 = al_tail(ur2);
+        return xa_gtyp_strict_pid_merge2(
+          tret,
+          tinit,
+          xa_gtyp_bot_keep(tret, tinit, al_head(dyn5)),
+          dyn5,
+          strict_p
+        );
+      } else {
+        return al_cons(al_list("u", tinit, tret), dyn);
+      }
+    }
+  }
+}
+
+/// Summarizes the value type of a dereferenced record `tm` for map-level operations (`map-fold`, `map-merge`):
+/// returns `('open . dyn)` for open records, `('empty . dyn)` for empty closed records, `('het . dyn)` for plain
+/// non-effect heterogeneous records in gradual mode, or `(val-type . dyn)` (closed union when strict or carrying
+/// effects, negative obligations, or typed pids).
+[[nodiscard]] AlVal xa_gtyp_rec_val_type(auto tm, auto dyn, auto strict_p) {
+  const auto fv = xa_gtrec_flat(tm, al_head(dyn));
+  const auto fs = xa_gtrec_f_fields(fv);
+  if (al_truthy(xa_gtrec_f_open(fv))) {
+    return al_cons(al_sym("open"), dyn);
+  } else {
+    const auto ftys = xa_gtrec_field_types(fs, nullptr);
+    if (al_is_null(ftys)) {
+      return al_cons(al_sym("empty"), dyn);
+    } else {
+      const auto jr = xa_gtyp_join_list(ftys, dyn, strict_p);
+      const auto jv = al_head(jr);
+      const auto dyn1 = al_tail(jr);
+      const auto sub = al_head(dyn1);
+      if (al_is_null(jv) || al_equal(jv, "__het__") || al_truthy(xa_gtyp_ja_p(jv))) {
+        if (al_truthy(strict_p) ||
+          al_truthy(xa_gtyp_type_has_eff_p(ftys)) ||
+          al_truthy(xa_gtyp_any_neg_p(ftys, sub)) ||
+          al_truthy(xa_gtyp_any_typed_pid_p(ftys, sub))) {
+          return al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(ftys, sub, nullptr)), dyn1);
+        } else {
+          return al_cons(al_sym("het"), dyn1);
+        }
+      } else {
+        return al_cons(jv, dyn1);
+      }
+    }
+  }
+}
+
+/// Joins two map key/value slot types `a` and `b` for record/map merging: closes heterogeneous joins to `(or a b)`
+/// when `strict-p` or when either slot carries effects, negative obligations, or typed pids; returns `('wide . dyn)`
+/// only in plain gradual mode.
+[[nodiscard]] AlVal xa_gtyp_merge_slot_closed(auto a, auto b, auto dyn, auto strict_p) {
+  const auto jr = xa_gtyp_join2_strict(a, b, dyn, true);
+  const auto jv = al_head(jr);
+  const auto dyn1 = al_tail(jr);
+  const auto sub = al_head(dyn1);
+  if (!(al_is_null(jv) || al_equal(jv, "__het__") || al_truthy(xa_gtyp_ja_p(jv)))) {
+    return al_cons(jv, dyn1);
+  } else {
+    const auto pair_ls = al_list(a, b);
+    if (al_truthy(strict_p) ||
+      al_truthy(xa_gtyp_type_has_eff_p(pair_ls)) ||
+      al_truthy(xa_gtyp_any_neg_p(pair_ls, sub)) ||
+      al_truthy(xa_gtyp_any_typed_pid_p(pair_ls, sub))) {
+      return al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(pair_ls, sub, nullptr)), dyn1);
+    } else {
+      return al_cons(al_sym("wide"), dyn1);
+    }
+  }
+}
+
+/// Merges a closed record `rec-t` with a typed or inferred map `map-t` (`("g"|"m" "map" (K V))`): returns
+/// `(result-type . dyn)`, or `nil` when widening to bare `map` is required.
+[[nodiscard]] AlVal xa_gtyp_rec_merge_map(auto rec_t, auto map_t, auto dyn, auto strict_p) {
+  const auto rr = xa_gtyp_rec_val_type(rec_t, dyn, strict_p);
+  if (al_eq(al_head(rr), al_sym("empty"))) {
+    return al_cons(map_t, al_tail(rr));
+  } else if (al_eq(al_head(rr), al_sym("open")) || al_eq(al_head(rr), al_sym("het"))) {
+    return nullptr;
+  } else {
+    const auto rv = al_head(rr);
+    const auto dyn1 = al_tail(rr);
+    const auto mk = al_nth(int64_t{0}, al_nth(int64_t{2}, map_t));
+    const auto mv = al_nth(int64_t{1}, al_nth(int64_t{2}, map_t));
+    const auto rk = xa_gtyp_merge_slot_closed("sym", mk, dyn1, strict_p);
+    if (al_eq(al_head(rk), al_sym("wide"))) {
+      return nullptr;
+    } else {
+      const auto rv2 = xa_gtyp_merge_slot_closed(rv, mv, al_tail(rk), strict_p);
+      if (al_eq(al_head(rv2), al_sym("wide"))) {
+        return nullptr;
+      } else {
+        return al_cons(al_list("g", "map", al_list(al_head(rk), al_head(rv2))), al_tail(rv2));
+      }
+    }
+  }
+}
+
+/// Widens a variable-index update `(vec-set|put tup idx val)` when `val` does not fit every slot of `tup`: under
+/// `--strict-types` (or whenever any slot/value carries positive effects or typed pids), produces
+/// `(vec <joined-or-union>)` instead of `(vec any)` so slot types, effects, and `(pid M)` protocols stay sound,
+/// while gradual negative-obligation cases keep `xa-gtyp-vecset-widen`.
+[[nodiscard]] AlVal xa_gtyp_vecset_tuple_dyn(auto t0, auto ts, auto tval, auto state, auto dyn1) {
+  const auto strict_p = al_at_c<10>(state);
+  const auto all = al_cons(tval, ts);
+  const auto sub = al_head(dyn1);
+  const auto must_close = al_or(
+    strict_p,
+    [&]() -> AlVal {
+      return al_or(
+        xa_gtyp_any_typed_pid_p(all, sub),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_truthy(xa_gtyp_any_neg_p(all, sub)))),
+            [&]() -> AlVal {
+              return xa_gtyp_type_has_eff_p(all);
+            }
+          );
+        }
+      );
+    }
+  );
+  if (!al_truthy(must_close)) {
+    return al_cons(xa_gtyp_vecset_widen(t0, tval, al_list("g", "vec", al_list(nullptr)), sub), dyn1);
+  } else {
+    const auto jr = xa_gtyp_join_list(all, dyn1, strict_p);
+    const auto jt = al_head(jr);
+    const auto dyn2 = al_tail(jr);
+    const auto el = al_if((al_is_null(jt) || al_equal(jt, "__het__") || al_truthy(xa_gtyp_ja_p(jt))), [&]() { return xa_gtyp_mk_or(xa_gtyp_resolve_list(all, al_head(dyn2), nullptr)); }, [&]() { return jt; });
+    return al_cons(al_list("g", "vec", al_list(el)), dyn2);
+  }
+}
+
+/// Types a dynamic-index read of heterogeneous vector literal slots `lits`: closes to a union when any slot carries
+/// positive effects (without negative obligations) or typed pids so effects and `(pid M)` protocols never erase to
+/// `any`, while preserving gradual `ja` (and the documented `lib/result` dynamic-index coercion) for plain values.
+[[nodiscard]] AlVal xa_gtyp_vecref_het_dyn(auto lits, auto state, auto dyn1) {
+  const auto sub = al_head(dyn1);
+  if (!al_is_pair(lits)) {
+    return al_cons(nullptr, dyn1);
+  } else if (al_truthy(xa_gtyp_any_typed_pid_p(lits, sub)) ||
+    ((!(al_truthy(xa_gtyp_any_neg_p(lits, sub)))) && al_truthy(xa_gtyp_type_has_eff_p(lits)))) {
+    const auto jr = xa_gtyp_join_list(lits, dyn1, al_at_c<10>(state));
+    const auto jt = al_head(jr);
+    const auto dyn2 = al_tail(jr);
+    const auto el = al_if((al_is_null(jt) || al_equal(jt, "__het__") || al_truthy(xa_gtyp_ja_p(jt))), [&]() { return xa_gtyp_mk_or(xa_gtyp_resolve_list(lits, al_head(dyn2), nullptr)); }, [&]() { return jt; });
+    return al_cons(el, dyn2);
+  } else {
+    return al_cons(xa_gtyp_mk_ja(xa_gtyp_resolve_list(lits, sub, nullptr)), dyn1);
+  }
+}
+
+/// Types a dynamic-index or slot-0 `(vec-ref|at nom idx)` on a nominal struct/ADT `t0`: slot 0 yields its header
+/// type (`sym` for structs, `i64` for ADTs); a dynamic index under `--strict-types` (or when fields carry positive
+/// effects without negative obligations, or typed pids) closes to the union of the header and all field types.
+[[nodiscard]] AlVal xa_gtyp_vecref_nom_dyn(auto hn, auto t0, auto idx, auto state, auto dyn1) {
+  const auto st0 = al_at_c<3>(state);
+  const auto nm = [&]() -> AlVal {
+    if (al_is_str(t0) && al_truthy(xa_typ_is_struct_p(t0))) {
+      return al_sub(t0, int64_t{7}, al_len(t0));
+    } else if (al_is_pair(t0) &&
+      al_equal(al_head(t0), "g") &&
+      (!(al_truthy(xa_str_in(
+        al_nth(int64_t{1}, t0),
+        "vec",
+        "list",
+        "pvec",
+        "map",
+        "pair",
+        "tuple",
+        "pid",
+        "future"
+      )))) &&
+      al_is_null(xa_gtrec_name_p(al_nth(int64_t{1}, t0)))) {
+      return al_nth(int64_t{1}, t0);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto tm = al_if(al_is_null(nm), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(al_cat(" ?typmeta:", nm), st0); });
+  if (al_is_null(tm)) {
+    return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1));
+  } else {
+    const auto hdr_ty = (al_truthy(al_nth(int64_t{3}, tm)) ? "i64" : "sym");
+    if (al_is_int(idx) && (!al_is_f64(idx)) && al_equal(idx, int64_t{0})) {
+      return al_cons(hdr_ty, dyn1);
+    } else {
+      const auto tmap = al_if(al_is_pair(t0), [&]() { return xa_gtyp_bind_tmap(al_nth(int64_t{1}, tm), al_nth(int64_t{2}, t0), nullptr); }, [&]() { return xa_gtyp_tm_own_tmap(tm); });
+      const auto rawts = al_if(al_truthy(al_nth(int64_t{3}, tm)), [&]() { return xa_data_vars_raw_types(al_nth(int64_t{2}, tm), nullptr); }, [&]() { return al_nth(int64_t{2}, tm); });
+      const auto ftys = xa_gtyp_raw_list(rawts, tmap, st0, nullptr);
+      const auto all = al_cons(hdr_ty, ftys);
+      const auto sub = al_head(dyn1);
+      if (al_truthy(al_at_c<10>(state)) ||
+        al_truthy(xa_gtyp_any_typed_pid_p(all, sub)) ||
+        ((!(al_truthy(xa_gtyp_any_neg_p(all, sub)))) && al_truthy(xa_gtyp_type_has_eff_p(all)))) {
+        return al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(all, sub, nullptr)), dyn1);
+      } else {
+        return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1));
+      }
+    }
   }
 }
 

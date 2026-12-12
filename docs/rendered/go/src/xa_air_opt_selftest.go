@@ -3618,12 +3618,22 @@ func xaAirOptR496Selftest() any {
 			)
 		},
 	)
+	sRg := alCat("(air-module c3_sl_retguard\n", "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n", "    (block e ((x val) (n i64)) (jump (h x n)))\n", "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n", "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n", "    (block d () (ret px)))\n", "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n", "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n")
+	pRg := xaAirParseStr(sRg)
+	fnsRg := func() any { if alTruthy(xaAirErrP(pRg)) { return nil }; return xaAirOptLInlineStraightMod(xaAirModFuncs(alTail(pRg))) }()
+	fcRg := func() any { if (fnsRg == nil) { return nil }; return xaAirOptStFindFnLoop(fnsRg, "caller") }()
+	vrRg := func() any { if (fnsRg == nil) { return nil }; return xaAirVerifyMod(xaAirMkMod("c3_sl_retguard", nil, fnsRg, nil)) }()
+	rgOk := ((!(fcRg == nil)) &&
+		(!(vrRg == nil)) &&
+		(!(alHead(vrRg) == nil)) &&
+		(xaAirOptStCountCallee(fcRg, "lp_any") == 1))
 	return append(
 		xaAirOptLicmStFails(
 			[]any{
 				xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
 				xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
 				xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard"),
+				xaAirOptLicmStCheck(rgOk, "c3-sl-loop-retguard-fix-kept"),
 			},
 			nil,
 		),
