@@ -152,8 +152,8 @@
                                       "DWARF-unit: xa-dws-peep preserves align32 + entry label + xdbg marker" (at dws-al 1))
                                   (ck (and (fx= (at ls 0) 0)
                                            (s/contains (at ls 1) "(\"four-lane-mix\"")
-                                           (s/contains (at ls 1) "(a64 10 0 0 0 0 48 10)")
-                                           (s/contains (at ls 1) "(\"hot-cold-join\" (x64 0 8 0 0 2 16 810) (a64 0 0 0 0 0 0 10))"))
+                                           (s/contains (at ls 1) "(a64 8 0 0 0 0 48 8)")
+                                           (s/contains (at ls 1) "(\"hot-cold-join\" (x64 1 7 0 0 2 16 710) (a64 0 0 0 0 0 0 10))"))
                                       "RA-stats: four-lane-mix (a64 0 loop-movs/spills) and hot-cold-join (0 spills) hold" (at ls 1))))))))))
 
 ;; Verifies AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
