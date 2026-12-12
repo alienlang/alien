@@ -441,6 +441,25 @@
                   "ble-v4-pool-buf-* enforces dup-handle, odd-epoch, wrap, gate, ATT 0x12, batch4 & tiny buf" ok)))
     ok))
 
+;; Enqueue n equal-priority HCI control commands into p to stress O(1)-stack sorted insertion.
+(def- enq-many-cmds ((p bv4/BleV4Pool) (i i64) (n i64)) -> bv4/BleV4Pool
+  (if (fx>= i n) p
+    (enq-many-cmds (bv4/ble-v4-cmd-enqueue p (bv4/make-blev4cmd 1 1 0)) (fx+ i 1) n)))
+
+;; Verify ble-v4-cmd-enqueue keeps O(1) stack on 2,500 commands and preserves strict priority ordering.
+(def- test-cmd-queue-o1-stack () -> bool !io
+  (let* ((p0 (res/ok-val (bv4/ble-v4-pool-new 1 1 t t t nil 8)))
+         (p1 (enq-many-cmds p0 0 2500))
+         (p2 (bv4/ble-v4-cmd-enqueue p1 (bv4/make-blev4cmd (bv4/HCI-OP-RESET-V4) 3 0)))
+         (popped (bv4/ble-v4-cmd-pop-next p2))
+         (top (cdr popped))
+         (ok (chk (and (fx= (len (bv4/blev4pool-cmd-queue p2)) 2501)
+                       (not (null top))
+                       (fx= (bv4/blev4cmd-opcode top) (bv4/HCI-OP-RESET-V4))
+                       (fx= (len (bv4/blev4pool-cmd-queue (car popped))) 2500))
+                  "ble-v4-cmd-enqueue handles 2500 commands in O(1) stack with strict priority ordering" t)))
+    ok))
+
 ;; CLI entrypoint for Wave awl-v4-1 BLE 5.x & Vault Bond gate.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
@@ -449,7 +468,8 @@
          (ok (and (test-usb-drain-cmd-status-and-prio) ok))
          (ok (and (test-bonded-lesc-and-smp3) ok))
          (ok (and (test-vault-bond-lifecycle) ok))
-         (ok (and (test-4slot-pool-buf-parity) ok)))
+         (ok (and (test-4slot-pool-buf-parity) ok))
+         (ok (and (test-cmd-queue-o1-stack) ok)))
     (if ok
       (progn (print "[PASS] run_os_net_ble_v4_test: 4-slot BLE, retirement, UsbDrainToken, Phase 3 & Vault bond OK") 0)
       (progn (print-err "[FAIL] run_os_net_ble_v4_test") 1))))
