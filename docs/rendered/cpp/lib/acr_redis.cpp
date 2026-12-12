@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 97 fns, 12 structs | 43 effectful]
+// [Alien pure view (cpp) | 98 fns, 12 structs | 44 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -353,6 +353,14 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -519,6 +527,7 @@ using RedisPoolReply = std::variant<RPoolConnReply, RPoolCancelAck, RPoolStatsRe
 // export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
 
 // namespace net = acr_net  (import acr_net)
+// namespace ref = acr_ref  (import acr_ref)
 // using namespace result  (import result)
 
 /// Unified RESP3 and RESP2 value AST supporting all wire types.
@@ -804,12 +813,29 @@ struct PoolSt;
   return int64_t{30000};
 }
 
-/// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
-/// before each request, so a late reply to a timed-out request can never match a later one.
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
 // local
-// effects: !io
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
+/// Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
+// local
+// effects: (!io !actors)
 [[nodiscard]] int64_t fresh_ref() {
-  return al_sys_time_ns();
+  const auto r = ref::acr_make_ref();
+  if (al_is_null(r)) {
+    return al_sys_time_ns();
+  } else {
+    return r;
+  }
 }
 
 /// Pre-allocated decimal strings for 0..63 to avoid per-token integer formatting allocations.
@@ -2076,31 +2102,31 @@ struct PoolSt;
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<RConnCmd>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto args = xar_v->args;
     const auto verr = validate_cmd_args(args);
     if (closed) {
-      (void)(al_send(reply, RConnValReply{ref, err("io: connection closed")}));
+      (void)(al_send(reply, RConnValReply{ref_2, err("io: connection closed")}));
       return redis_conn_loop(fd, buf, timeout_ms, true);
     } else if (!al_is_null(verr)) {
-      (void)(al_send(reply, RConnValReply{ref, err(verr)}));
+      (void)(al_send(reply, RConnValReply{ref_2, err(verr)}));
       return redis_conn_loop(fd, buf, timeout_ms, false);
     } else {
       const auto wire = resp_encode_cmd(args);
       const auto deadline = deadline_after(timeout_ms);
       if (!(tcp_write_all(fd, wire, deadline))) {
         (void)(net::acr_tcp_close(fd));
-        (void)(al_send(reply, RConnValReply{ref, err("io: TCP write failed")}));
+        (void)(al_send(reply, RConnValReply{ref_2, err("io: TCP write failed")}));
         return redis_conn_loop(fd, "", timeout_ms, true);
       } else {
         (void)(read_reply(fd, std::pair<std::string, int64_t>{buf, int64_t{0}}, deadline, int64_t{0}));
         if (false) {
-          (void)(al_send(reply, RConnValReply{ref, ok(al_head(p))}));
+          (void)(al_send(reply, RConnValReply{ref_2, ok(al_head(p))}));
           return redis_conn_loop(fd, cur_rest(al_tail(p)), timeout_ms, false);
         }
         if (false) {
           (void)(net::acr_tcp_close(fd));
-          (void)(al_send(reply, RConnValReply{ref, err(e)}));
+          (void)(al_send(reply, RConnValReply{ref_2, err(e)}));
           return redis_conn_loop(fd, "", timeout_ms, true);
         }
         return {};
@@ -2109,24 +2135,24 @@ struct PoolSt;
   }
   if (const auto* xar_v = al_get_if<RConnPipeline>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto cmds = xar_v->cmds;
     const auto verr = al_if(al_is_null(cmds), [&]() { return nullptr; }, [&]() { return validate_pipeline_cmds(cmds); });
     if (closed) {
-      (void)(al_send(reply, RConnPipeReply{ref, err("io: connection closed")}));
+      (void)(al_send(reply, RConnPipeReply{ref_2, err("io: connection closed")}));
       return redis_conn_loop(fd, buf, timeout_ms, true);
     } else if (al_is_null(cmds)) {
-      (void)(al_send(reply, RConnPipeReply{ref, ok(nullptr)}));
+      (void)(al_send(reply, RConnPipeReply{ref_2, ok(nullptr)}));
       return redis_conn_loop(fd, buf, timeout_ms, false);
     } else if (!al_is_null(verr)) {
-      (void)(al_send(reply, RConnPipeReply{ref, err(verr)}));
+      (void)(al_send(reply, RConnPipeReply{ref_2, err(verr)}));
       return redis_conn_loop(fd, buf, timeout_ms, false);
     } else {
       const auto wire = encode_pipeline(cmds, {});
       const auto deadline = deadline_after(timeout_ms);
       if (!(tcp_write_all(fd, wire, deadline))) {
         (void)(net::acr_tcp_close(fd));
-        (void)(al_send(reply, RConnPipeReply{ref, err("io: TCP pipeline write failed")}));
+        (void)(al_send(reply, RConnPipeReply{ref_2, err("io: TCP pipeline write failed")}));
         return redis_conn_loop(fd, "", timeout_ms, true);
       } else {
         (void)(read_n_resps(
@@ -2137,12 +2163,12 @@ struct PoolSt;
           {}
         ));
         if (false) {
-          (void)(al_send(reply, RConnPipeReply{ref, ok(al_head(p))}));
+          (void)(al_send(reply, RConnPipeReply{ref_2, ok(al_head(p))}));
           return redis_conn_loop(fd, cur_rest(al_tail(p)), timeout_ms, false);
         }
         if (false) {
           (void)(net::acr_tcp_close(fd));
-          (void)(al_send(reply, RConnPipeReply{ref, err(e)}));
+          (void)(al_send(reply, RConnPipeReply{ref_2, err(e)}));
           return redis_conn_loop(fd, "", timeout_ms, true);
         }
         return {};
@@ -2151,11 +2177,11 @@ struct PoolSt;
   }
   if (const auto* xar_v = al_get_if<RConnClose>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     if (!closed) {
       (void)(net::acr_tcp_close(fd));
     }
-    (void)(al_send(reply, RConnCloseReply{ref, true}));
+    (void)(al_send(reply, RConnCloseReply{ref_2, true}));
     return al_sym("closed");
   }
   if (const auto* xar_v = al_get_if<RConnShutdown>(xar_msg)) {
@@ -2225,33 +2251,41 @@ struct PoolSt;
   }
 }
 
-/// Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref.
+/// Emit a synchronous Redis connection-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref.
 // macro
-[[nodiscard]] AlVal conn_rpc(auto conn, auto req_ctor, auto req_args, auto reply_ctor, auto timeout_val) {
+[[nodiscard]] AlVal conn_rpc(auto conn, auto req_ctor, auto req_args, auto reply_ctor, auto dead_val, auto timeout_val) {
   return al_list(
-    al_sym("progn"),
-    al_list(al_sym("drain-conn-replies")),
+    al_sym("let"),
+    al_list(al_list(al_sym("actor"), al_list(al_sym("redisconn-actor"), conn))),
     al_list(
-      al_sym("let"),
+      al_sym("if"),
+      sexp(al_sym("not"), sexp(al_sym("__acr_rt_pid_alive"), al_sym("actor"))),
+      dead_val,
       al_list(
-        al_list(al_sym("actor"), al_list(al_sym("redisconn-actor"), conn)),
-        al_list(al_sym("ref"), al_list(al_sym("fresh-ref"))),
-        al_list(al_sym("wait"), al_list(al_sym("reply-wait-ms"), conn))
-      ),
-      al_list(
-        al_sym("send"),
-        al_sym("actor"),
-        al_cons(req_ctor, al_cons(sexp(al_sym("self")), al_cons(al_sym("ref"), req_args)))
-      ),
-      al_list(
-        al_sym("recv-match"),
+        al_sym("progn"),
+        al_list(al_sym("drain-conn-replies")),
         al_list(
-          al_list(reply_ctor, al_sym("r"), al_sym("val")),
-          al_sym(":when"),
-          sexp(al_sym("fx="), al_sym("r"), al_sym("ref")),
-          al_sym("val")
-        ),
-        al_list(sexp(al_sym(":after"), al_sym("wait")), timeout_val)
+          al_sym("let"),
+          al_list(
+            al_list(al_sym("ref"), al_list(al_sym("fresh-ref"))),
+            al_list(al_sym("wait"), al_list(al_sym("reply-wait-ms"), conn))
+          ),
+          al_list(
+            al_sym("send"),
+            al_sym("actor"),
+            al_cons(req_ctor, al_cons(sexp(al_sym("self")), al_cons(al_sym("ref"), req_args)))
+          ),
+          al_list(
+            al_sym("recv-match"),
+            al_list(
+              al_list(reply_ctor, al_sym("r"), al_sym("val")),
+              al_sym(":when"),
+              sexp(al_sym("fx="), al_sym("r"), al_sym("ref")),
+              al_sym("val")
+            ),
+            al_list(sexp(al_sym(":after"), al_sym("wait")), timeout_val)
+          )
+        )
       )
     )
   );
@@ -2288,6 +2322,7 @@ struct PoolSt;
     rconncmd,
     args(),
     rconnvalreply,
+    err("io: connection closed"),
     err("io: redis-cmd actor reply timeout")
   );
 }
@@ -2337,14 +2372,67 @@ struct PoolSt;
     rconnpipeline,
     cmds(),
     rconnpipereply,
+    err("io: connection closed"),
     err("io: redis-pipeline actor reply timeout")
   );
 }
 
-/// Close the underlying Redis TCP connection and stop its connection actor.
+/// Close the underlying Redis TCP connection, stop its connection actor, and consume its DOWN so
+/// subsequent operations observe the closed actor immediately with zero stale mail.
 // effects: (!io !actors)
 [[nodiscard]] bool redis_close(RedisConn conn) {
-  return al_truthy(conn_rpc(conn, rconnclose, nullptr, rconnclosereply, nullptr));
+  const auto actor = conn.actor;
+  if (!_x_acr_rt_pid_alive(actor)) {
+    return false;
+  } else {
+    (void)(drain_conn_replies());
+    const auto ref_2 = fresh_ref();
+    const auto wait = reply_wait_ms(conn);
+    (void)(al_monitor(actor));
+    (void)(al_send(actor, RConnClose{al_self(), ref_2}));
+    const auto xar_msg = al_recv_timeout(wait); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<RConnCloseReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto ok = xar_v->ok;
+        if (r == ref_2) {
+          {
+            const auto xar_msg_2 = al_recv_timeout(int64_t{2000}); // recv-match
+            if (al_is_null(xar_msg_2)) {
+              (void)(nullptr);
+            } else {
+              const auto xar_m_2 = al_at_c<1>(xar_msg_2);
+              bool xar_mdone = false;
+              if (!xar_mdone && ((al_is_pair(xar_m_2) &&
+                al_eq(al_head(xar_m_2), al_sym("down")) &&
+                (al_is_pair(al_tail(xar_m_2)) &&
+                  (al_is_pair(al_tail(al_tail(xar_m_2))) && al_is_null(al_tail(al_tail(al_tail(xar_m_2))))))))) {
+                const auto p = al_head(al_tail(xar_m_2));
+                if (al_equal(p, actor)) {
+                  xar_mdone = true;
+                  (void)(true);
+                }
+              }
+            }
+          }
+          return al_truthy(ok);
+        }
+      }
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        if (al_equal(p, actor)) {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
 }
 
 /// Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
@@ -2672,8 +2760,8 @@ struct PoolSt;
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<RPoolCheckout>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
-    return pool_on_checkout(cfg, st, pself, reply, ref);
+    const auto ref_2 = xar_v->ref;
+    return pool_on_checkout(cfg, st, pself, reply, ref_2);
   }
   if (const auto* xar_v = al_get_if<RPoolCheckin>(xar_msg)) {
     const auto conn = xar_v->conn;
@@ -2701,8 +2789,8 @@ struct PoolSt;
   }
   if (const auto* xar_v = al_get_if<RPoolCancel>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
-    return pool_on_cancel(st, reply, ref);
+    const auto ref_2 = xar_v->ref;
+    return pool_on_cancel(st, reply, ref_2);
   }
   if (const auto* xar_v = al_get_if<RPoolConnected>(xar_msg)) {
     const auto res = xar_v->res;
@@ -2710,16 +2798,16 @@ struct PoolSt;
   }
   if (const auto* xar_v = al_get_if<RPoolStats>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
-    (void)(al_send(reply, RPoolStatsReply{ref, pool_stats_of(st)}));
+    const auto ref_2 = xar_v->ref;
+    (void)(al_send(reply, RPoolStatsReply{ref_2, pool_stats_of(st)}));
     return st;
   }
   if (const auto* xar_v = al_get_if<RPoolStop>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     (void)(shutdown_conn_list(st.idle));
     (void)(fail_waiters(al_reverse(st.waiters), "pool: stopped"));
-    (void)(al_send(reply, RPoolStopReply{ref, true}));
+    (void)(al_send(reply, RPoolStopReply{ref_2, true}));
     return make_poolst(
       nullptr,
       nullptr,
@@ -2813,22 +2901,24 @@ struct PoolSt;
   }
 }
 
-/// Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
-/// pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
+/// Check out a pooled connection within timeout-ms. Fails immediately if the pool has exited; on
+/// timeout the request is cancelled with the pool (which dequeues it or reclaims a just-granted lease).
 // effects: (!io !actors)
 [[nodiscard]] Result<RedisConn, std::string> redis_pool_checkout(RedisPool pool, int64_t timeout_ms) {
+  const auto pactor = pool.actor;
   if (timeout_ms < int64_t{0}) {
     return err("pool: checkout timeout-ms must be >= 0");
+  } else if (!_x_acr_rt_pid_alive(pactor)) {
+    return err("pool: stopped");
   } else {
     (void)(drain_pool_replies());
-    const auto pactor = pool.actor;
-    const auto ref = fresh_ref();
+    const auto ref_2 = fresh_ref();
     const auto me = al_self();
-    (void)(al_send(pactor, RPoolCheckout{me, ref}));
+    (void)(al_send(pactor, RPoolCheckout{me, ref_2}));
     const auto xar_msg = al_recv_timeout(timeout_ms); // recv-match
     if (al_is_null(xar_msg)) {
-      (void)(al_send(pactor, RPoolCancel{me, ref}));
-      {
+      if (_x_acr_rt_pid_alive(pactor)) {
+        (void)(al_send(pactor, RPoolCancel{me, ref_2}));
         const auto xar_msg_2 = al_recv_timeout(int64_t{5000}); // recv-match
         if (al_is_null(xar_msg_2)) {
           (void)(nullptr);
@@ -2837,7 +2927,7 @@ struct PoolSt;
           bool xar_mdone = false;
           if (const auto* xar_v = al_get_if<RPoolCancelAck>(xar_m); !xar_mdone && xar_v != nullptr) {
             const auto r = xar_v->ref;
-            if (r == ref) {
+            if (r == ref_2) {
               xar_mdone = true;
               (void)(true);
             }
@@ -2845,13 +2935,17 @@ struct PoolSt;
         }
       }
       (void)(drain_pool_replies());
-      return err("pool: checkout timeout");
+      if (_x_acr_rt_pid_alive(pactor)) {
+        return err("pool: checkout timeout");
+      } else {
+        return err("pool: stopped");
+      }
     } else {
       const auto xar_m = al_at_c<1>(xar_msg);
       if (const auto* xar_v = al_get_if<RPoolConnReply>(xar_m)) {
         const auto r = xar_v->ref;
         const auto res = xar_v->res;
-        if (r == ref) {
+        if (r == ref_2) {
           return res;
         }
       }
@@ -2904,29 +2998,38 @@ struct PoolSt;
   return redis_pool_cmd_opts(pool, args, int64_t{30000});
 }
 
-/// Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref.
+/// Emit a synchronous Redis pool-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref.
 // macro
 [[nodiscard]] AlVal pool_rpc(auto pool, auto req_ctor, auto reply_ctor, auto timeout_ms) {
   return al_list(
-    al_sym("progn"),
-    al_list(al_sym("drain-pool-replies")),
+    al_sym("let"),
+    al_list(al_list(al_sym("pactor"), al_list(al_sym("redispool-actor"), pool))),
     al_list(
-      al_sym("let"),
-      al_list(al_list(al_sym("ref"), al_list(al_sym("fresh-ref")))),
+      al_sym("if"),
+      sexp(al_sym("not"), sexp(al_sym("__acr_rt_pid_alive"), al_sym("pactor"))),
+      nullptr,
       al_list(
-        al_sym("send"),
-        al_list(al_sym("redispool-actor"), pool),
-        al_list(req_ctor, sexp(al_sym("self")), al_sym("ref"))
-      ),
-      al_list(
-        al_sym("recv-match"),
+        al_sym("progn"),
+        al_list(al_sym("drain-pool-replies")),
         al_list(
-          al_list(reply_ctor, al_sym("r"), al_sym("val")),
-          al_sym(":when"),
-          sexp(al_sym("fx="), al_sym("r"), al_sym("ref")),
-          al_sym("val")
-        ),
-        al_list(al_list(al_sym(":after"), timeout_ms), nullptr)
+          al_sym("let"),
+          al_list(al_list(al_sym("ref"), al_list(al_sym("fresh-ref")))),
+          al_list(
+            al_sym("send"),
+            al_sym("pactor"),
+            al_list(req_ctor, sexp(al_sym("self")), al_sym("ref"))
+          ),
+          al_list(
+            al_sym("recv-match"),
+            al_list(
+              al_list(reply_ctor, al_sym("r"), al_sym("val")),
+              al_sym(":when"),
+              sexp(al_sym("fx="), al_sym("r"), al_sym("ref")),
+              al_sym("val")
+            ),
+            al_list(al_list(al_sym(":after"), timeout_ms), nullptr)
+          )
+        )
       )
     )
   );

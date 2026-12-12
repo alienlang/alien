@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_step_post/4, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/5, xav_a64_sa_ind_store_err/6, xav_a64_sa_find_movz/4, xav_a64_sa_bl_wr_reg/4, xav_a64_build_sa_ret/6, xav_a64_call_sa_pack/3, xav_a64_gc_r14_verify_mod/4]).
 
@@ -4306,150 +4306,7 @@ xav_a64_gc_fn_fix_vars_insts(Insts, Acc) ->
             xav_a64_gc_fn_fix_vars_insts(al_cdr(Insts), Acc1)
     end.
 
-%% Collect all `(blk-name . arg-list)` incoming edge tuples from block-ref operands in terminator args `targs`.
-% local
-xav_a64_gc_term_edges(Targs, Acc) ->
-    case (not (is_list(Targs) andalso Targs =/= [])) of
-        true -> Acc;
-        false ->
-            A = al_car(Targs),
-            xav_a64_gc_term_edges(
-                al_cdr(Targs),
-                case ((is_list(A) andalso A =/= []) andalso
-                    is_atom(al_car(A)) andalso
-                    (not (xav_air_id(al_car(A)) =:= "i")) andalso
-                    (not (xav_air_id(al_car(A)) =:= "sym"))) of
-                    true -> al_cons(al_cons(xav_air_id(al_car(A)), al_cdr(A)), Acc);
-                    false -> Acc
-                end
-            )
-    end.
-
-%% Collect all incoming edges `(blk-name . arg-list)` across all blocks `blks` into `acc` (`blk-name -> (arg-list ...)`).
-% local
-% -spec xav_a64_gc_collect_edges(any(), map()) -> map().
-xav_a64_gc_collect_edges(Blks, Acc) ->
-    case (not (is_list(Blks) andalso Blks =/= [])) of
-        true -> Acc;
-        false ->
-            B = al_car(Blks),
-            case ((is_list(B) andalso B =/= []) andalso
-                (xav_air_id(al_car(B)) =:= "block") andalso
-                (xav_list_len(B) >= 4)) of
-                true ->
-                    Tm = xav_a64_gc_last_elem(al_cdr(al_cdr(al_cdr(B)))),
-                    Es = case (is_list(Tm) andalso Tm =/= []) of
-                        true -> xav_a64_gc_term_edges(al_cdr(Tm), nil);
-                        false -> nil
-                    end,
-                    xav_a64_gc_collect_edges(al_cdr(Blks), xav_a64_gc_add_edge_map(Es, Acc));
-                false -> xav_a64_gc_collect_edges(al_cdr(Blks), Acc)
-            end
-    end.
-
-%% Insert edge pairs `((bn . args) ...)` into map `m` (`bn -> (args ...)`).
-% local
-% -spec xav_a64_gc_add_edge_map(any(), map()) -> map().
-xav_a64_gc_add_edge_map(Es, M) ->
-    case (Es =:= nil orelse Es =:= []) of
-        true -> M;
-        false ->
-            E = al_car(Es),
-            Bn = al_car(E),
-            xav_a64_gc_add_edge_map(al_cdr(Es), al_put(M, Bn, al_cons(al_cdr(E), al_map_get_or(M, Bn, nil))))
-    end.
-
-%% True when every incoming edge arg list in `in-es` supplies a proven fixnum (`fvars` or `(i K)`) at index `k`.
-% local
-% -spec xav_a64_gc_param_all_fix_p(any(), integer(), xai_str_set()) -> boolean().
-xav_a64_gc_param_all_fix_p(InEs, K, Fvars) ->
-    case (InEs =:= nil orelse InEs =:= []) of
-        true -> true;
-        false ->
-            As = al_car(InEs),
-            case ((is_list(As) andalso As =/= []) andalso (K < xav_list_len(As))) of
-                true ->
-                    Arg = al_nth(K, As),
-                    case (((is_list(Arg) andalso Arg =/= []) andalso (xav_air_id(al_car(Arg)) =:= "i")) orelse
-                        al_truthy(begin
-                            Vn = xav_air_id(Arg),
-                            (is_list(Vn) andalso maps:is_key(Vn, Fvars))
-                        end)) of
-                        true -> xav_a64_gc_param_all_fix_p(al_cdr(InEs), K, Fvars);
-                        false -> nil
-                    end;
-                false -> nil
-            end
-    end.
-
-%% Propagate proven fixnums into non-entry block params `ps` (from index `k`) given incoming edges `in-es`.
-% local
-% -spec xav_a64_gc_prop_bparams(any(), integer(), any(), xai_str_set()) -> xai_str_set().
-xav_a64_gc_prop_bparams(Ps, K, InEs, Fvars) ->
-    case (not (is_list(Ps) andalso Ps =/= [])) of
-        true -> Fvars;
-        false ->
-            P = al_car(Ps),
-            Nm = case (is_list(P) andalso P =/= []) of
-                true -> xav_air_id(al_car(P));
-                false -> nil
-            end,
-            Ty = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
-                true -> xav_air_id(al_nth(1, P));
-                false -> ""
-            end,
-            Ok = case is_list(Nm) of
-                true ->
-                    case (Ty =:= "val") of
-                        true ->
-                            case (not maps:is_key(Nm, Fvars)) of
-                                true ->
-                                    xav_a64_gc_param_all_fix_p(InEs, K, Fvars);
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end,
-            xav_a64_gc_prop_bparams(
-                al_cdr(Ps),
-                al_wrap((K + 1)),
-                InEs,
-                case al_truthy(Ok) of
-                    true -> al_put(Fvars, Nm, true);
-                    false -> Fvars
-                end
-            )
-    end.
-
-%% One pass propagating proven fixnums into non-entry block params across `blks`.
-% local
-% -spec xav_a64_gc_prop_bparams_blks(any(), map(), xai_str_set()) -> xai_str_set().
-xav_a64_gc_prop_bparams_blks(Blks, Edges, Fvars) ->
-    case (not (is_list(Blks) andalso Blks =/= [])) of
-        true -> Fvars;
-        false ->
-            B = al_car(Blks),
-            case ((is_list(B) andalso B =/= []) andalso
-                (xav_air_id(al_car(B)) =:= "block") andalso
-                (xav_list_len(B) >= 4)) of
-                true ->
-                    Bn = xav_air_id(al_nth(1, B)),
-                    Ps = al_nth(2, B),
-                    InEs = case is_list(Bn) of
-                        true -> al_map_get_or(Edges, Bn, nil);
-                        false -> nil
-                    end,
-                    Fv1 = case ((is_list(Ps) andalso Ps =/= []) andalso (is_list(InEs) andalso InEs =/= [])) of
-                        true -> xav_a64_gc_prop_bparams(Ps, 0, InEs, Fvars);
-                        false -> Fvars
-                    end,
-                    xav_a64_gc_prop_bparams_blks(al_cdr(Blks), Edges, Fv1);
-                false -> xav_a64_gc_prop_bparams_blks(al_cdr(Blks), Edges, Fvars)
-            end
-    end.
-
-%% Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params, instructions, and join params).
+%% Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params and instructions, one pass).
 % local
 % -spec xav_a64_gc_fn_fix_vars_blks_raw(any(), xai_str_set()) -> xai_str_set().
 xav_a64_gc_fn_fix_vars_blks_raw(Blks, Acc) ->
@@ -4470,31 +4327,36 @@ xav_a64_gc_fn_fix_vars_blks_raw(Blks, Acc) ->
             end
     end.
 
-%% Iterate block-param + instruction fixnum closure to fixed point (bounded by 4 rounds).
+%% Iterate instruction + non-entry non-handler block-parameter fixnum closure to fixpoint (bounded by `rem` rounds).
 % local
-% -spec xav_a64_gc_fn_fix_vars_fp(any(), map(), xai_str_set(), integer()) -> xai_str_set().
-xav_a64_gc_fn_fix_vars_fp(Blks, Edges, Acc, Rem) ->
+% -spec xav_a64_gc_fn_fix_vars_fp(any(), map(), xai_str_set(), xai_str_set(), integer()) -> xai_str_set().
+xav_a64_gc_fn_fix_vars_fp(Blks, Jmap, Bad, Acc, Rem) ->
     case (Rem =< 0) of
         true -> Acc;
         false ->
             A1 = xav_a64_gc_fn_fix_vars_blks_raw(Blks, Acc),
-            A2 = case (is_list(Blks) andalso Blks =/= []) of
-                true -> xav_a64_gc_prop_bparams_blks(al_cdr(Blks), Edges, A1);
-                false -> A1
-            end,
+            {values, A2, _Chg} = xav_a64_gc_bparam_fix_sweep(Blks, Jmap, Bad, A1, nil),
             case (al_len(A2) =:= al_len(Acc)) of
                 true -> A2;
-                false -> xav_a64_gc_fn_fix_vars_fp(Blks, Edges, A2, al_wrap((Rem - 1)))
+                false -> xav_a64_gc_fn_fix_vars_fp(Blks, Jmap, Bad, A2, al_wrap((Rem - 1)))
             end
     end.
 
+%% Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies and non-entry non-handler phis.
 % local
 % -spec xav_a64_gc_fn_fix_vars_blks(any(), xai_str_set()) -> xai_str_set().
 xav_a64_gc_fn_fix_vars_blks(Blks, Acc) ->
     A1 = xav_a64_gc_fn_fix_vars_blks_raw(Blks, Acc),
-    case (not ((is_list(Blks) andalso Blks =/= []) andalso al_pairp(al_cdr(Blks)))) of
-        true -> A1;
-        false -> xav_a64_gc_fn_fix_vars_fp(Blks, xav_a64_gc_collect_edges(Blks, #{}), A1, 4)
+    case (not al_truthy(xav_a64_gc_any_nonentry_bparams_p(Blks, nil))) of
+        true ->
+            A2 = xav_a64_gc_fn_fix_vars_blks_raw(Blks, A1),
+            case (al_len(A2) =:= al_len(A1)) of
+                true -> A2;
+                false -> xav_a64_gc_fn_fix_vars_fp(Blks, #{}, #{}, A2, 6)
+            end;
+        false ->
+            {values, Jmap, Bad} = xav_a64_gc_collect_bparam_cfg(Blks, nil, #{}, #{}),
+            xav_a64_gc_fn_fix_vars_fp(Blks, Jmap, Bad, A1, 8)
     end.
 
 %% Return the last element of non-empty list `xs`, or nil.
@@ -4590,7 +4452,21 @@ xav_a64_gc_fn_rets_fix_mask(Blks, Fvars, Cand, Acc) ->
             end
     end.
 
-%% Collect all AIR-L functions with `val` or all-`val` MV return signature mapped to initial optimistic mask `255` for GFP.
+%% True when block list `blks` contains at least one `(block ...)` form (excluding body-less `extern` declarations).
+% local
+% -spec xav_a64_gc_has_blk_p(any()) -> boolean().
+xav_a64_gc_has_blk_p(Blks) ->
+    case (not (is_list(Blks) andalso Blks =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Blks)) andalso
+            (xav_air_id(al_car(al_car(Blks))) =:= "block") andalso
+            (xav_list_len(al_car(Blks)) >= 4)) of
+            true -> true;
+            false -> xav_a64_gc_has_blk_p(al_cdr(Blks))
+        end
+    end.
+
+%% Collect all defined AIR-L functions (with >= 1 block) having `val` or all-`val` MV return signature mapped to `255` for GFP.
 % local
 % -spec xav_a64_gc_air_fn_masks(any(), xai_str_int_map()) -> xai_str_int_map().
 xav_a64_gc_air_fn_masks(Afns, Acc) ->
@@ -4606,14 +4482,11 @@ xav_a64_gc_air_fn_masks(Afns, Acc) ->
                 true -> al_nth(4, F);
                 false -> nil
             end,
-            Ok = case (xav_air_id(Rtys) =:= "val") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case (is_list(Rtys) andalso Rtys =/= []) of
-                        true ->
-                            xav_a64_gc_all_val_rtys_p(Rtys);
-                        false -> nil
-                    end
+            Ok = case ((xav_air_id(Rtys) =:= "val") orelse
+                ((is_list(Rtys) andalso Rtys =/= []) andalso al_truthy(xav_a64_gc_all_val_rtys_p(Rtys)))) of
+                true ->
+                    xav_a64_gc_has_blk_p(al_cdr(al_cdr(al_cdr(al_cdr(F)))));
+                false -> nil
             end,
             xav_a64_gc_air_fn_masks(
                 al_cdr(Afns),
@@ -4624,75 +4497,131 @@ xav_a64_gc_air_fn_masks(Afns, Acc) ->
             )
     end.
 
-%% Record one incoming block-param edge `(tgt args)` into `jmap` (`nil` for bare-label edges so mixed edges fail closed).
+%% Insert target block names from `(bname . args)` pairs `refs` into `hset`.
 % local
-% -spec xav_a64_gc_add_bparam_edge(any(), map()) -> map().
-xav_a64_gc_add_bparam_edge(Arm, Jmap) ->
-    case (is_list(Arm) andalso Arm =/= []) of
-        true -> Tn = xav_air_id(al_car(Arm)),
-        case is_list(Tn) of
-            true -> al_put(Jmap, Tn, al_cons(al_cdr(Arm), al_map_get_or(Jmap, Tn, nil)));
-            false -> Jmap
-        end;
-        false -> Tn_1 = xav_air_id(Arm),
-        case is_list(Tn_1) of
-            true -> al_put(Jmap, Tn_1, al_cons(nil, al_map_get_or(Jmap, Tn_1, nil)));
-            false -> Jmap
-        end
+% -spec xav_a64_gc_add_ref_names(list(), xai_str_set()) -> xai_str_set().
+xav_a64_gc_add_ref_names(Refs, Hset) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> Hset;
+        false -> xav_a64_gc_add_ref_names(al_cdr(Refs), al_put(Hset, al_car(al_car(Refs)), true))
     end.
 
-%% Record all switch `(case k arm)` edges into `jmap`.
+%% Record `(blk bname ...)` instruction operands in `insts` into `hset` so unwind/handler targets stay excluded.
 % local
-% -spec xav_a64_gc_add_sw_edges(any(), map()) -> map().
-xav_a64_gc_add_sw_edges(Arms, Jmap) ->
-    case (not (is_list(Arms) andalso Arms =/= [])) of
+% -spec xav_a64_gc_blk_opnds_set(any(), xai_str_set()) -> xai_str_set().
+xav_a64_gc_blk_opnds_set(Insts, Hset) ->
+    case (not (is_list(Insts) andalso Insts =/= [])) of
+        true -> Hset;
+        false ->
+            It = al_car(Insts),
+            Rhs = case ((is_list(It) andalso It =/= []) andalso
+                (xav_air_id(al_car(It)) =:= "=") andalso
+                (xav_list_len(It) >= 3)) of
+                true -> al_nth(2, It);
+                false -> It
+            end,
+            Refs = case (is_list(Rhs) andalso Rhs =/= []) of
+                true -> xav_air_collect_blk_opnds_loop(al_cdr(Rhs), nil);
+                false -> nil
+            end,
+            xav_a64_gc_blk_opnds_set(al_cdr(Insts), xav_a64_gc_add_ref_names(Refs, Hset))
+    end.
+
+%% Append `(bname . args)` terminator edges `refs` into `jmap` (`bname -> list of arg-lists`).
+% local
+% -spec xav_a64_gc_add_edges(list(), map()) -> map().
+xav_a64_gc_add_edges(Refs, Jmap) ->
+    case (Refs =:= nil orelse Refs =:= []) of
         true -> Jmap;
         false ->
-            A = al_car(Arms),
-            J1 = case ((is_list(A) andalso A =/= []) andalso (xav_list_len(A) >= 3)) of
-                true -> xav_a64_gc_add_bparam_edge(al_nth(2, A), Jmap);
-                false -> Jmap
-            end,
-            xav_a64_gc_add_sw_edges(al_cdr(Arms), J1)
+            R = al_car(Refs),
+            Bn = al_car(R),
+            xav_a64_gc_add_edges(
+                al_cdr(Refs),
+                al_put(Jmap, Bn, al_cons(al_cdr(R), al_map_get_or(Jmap, Bn, nil)))
+            )
     end.
 
-%% Collect incoming block-param edge argument lists across all `jump`/`br`/`switch` terminators in `blks`.
+%% Extract outgoing `(bname . args)` edges from raw AIR-L terminator `tm` (`jump`, `br`, `switch`).
 % local
-% -spec xav_a64_gc_collect_bparam_edges(any(), map()) -> map().
-xav_a64_gc_collect_bparam_edges(Blks, Jmap) ->
+% -spec xav_a64_gc_bparam_term_edges(any()) -> list().
+xav_a64_gc_bparam_term_edges(Tm) ->
+    case (not (is_list(Tm) andalso Tm =/= [])) of
+        true -> nil;
+        false ->
+            Op = xav_air_id(al_car(Tm)),
+            Args = al_cdr(Tm),
+            case ((Op =:= "jump") andalso (is_list(Args) andalso Args =/= [])) of
+                true -> case al_pairp(al_car(Args)) of
+                    true ->
+                        {values, Ok, R, _E} = xav_air_parse_blk_ref(al_car(Args)),
+                        case al_truthy(Ok) of
+                            true -> [R];
+                            false -> nil
+                        end;
+                    false ->
+                        Bn = xav_air_id(al_car(Args)),
+                        case is_list(Bn) of
+                            true -> [al_cons(Bn, al_cdr(Args))];
+                            false -> nil
+                        end
+                end;
+                false -> case ((Op =:= "br") andalso (xav_list_len(Args) =:= 3)) of
+                    true -> {values, Ok1, R1, _E1} = xav_air_parse_blk_ref(al_nth(1, Args)),
+                    {values, Ok2, R2, _E2} = xav_air_parse_blk_ref(al_nth(2, Args)),
+                    (case al_truthy(Ok1) of
+    true -> [R1];
+    false -> nil
+end ++ case al_truthy(Ok2) of
+    true -> [R2];
+    false -> nil
+end);
+                    false -> case ((Op =:= "switch") andalso
+                        (xav_list_len(Args) >= 3) andalso
+                        al_pairp(al_nth(2, Args)) andalso
+                        (xav_air_id(al_car(al_nth(2, Args))) =:= "default") andalso
+                        al_pairp(al_cdr(al_nth(2, Args)))) of
+                        true -> {values, OkA, Arefs, _Ea} = case al_null(al_nth(1, Args)) of
+                            true -> {values, true, nil, nil};
+                            false -> xav_air_parse_sw_arms(al_nth(1, Args), nil)
+                        end,
+                        {values, OkD, Dref, _Ed} = xav_air_parse_blk_ref(al_nth(1, al_nth(2, Args))),
+                        (case al_truthy(OkD) of
+    true -> [Dref];
+    false -> nil
+end ++ case al_truthy(OkA) of
+    true -> Arefs;
+    false -> nil
+end);
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Collect `(values jmap bad-blks)` across `blks`: incoming `jump`/`br`/`switch` edge-arg lists plus entry/handler set.
+% local
+% -spec xav_a64_gc_collect_bparam_cfg(any(), boolean(), map(), xai_str_set()) -> {map(), xai_str_set()}.
+xav_a64_gc_collect_bparam_cfg(Blks, SeenEntry, Jmap, Bad) ->
     case (not (is_list(Blks) andalso Blks =/= [])) of
-        true -> Jmap;
+        true -> {values, Jmap, Bad};
         false ->
             B = al_car(Blks),
             case (not ((is_list(B) andalso B =/= []) andalso
                 (xav_air_id(al_car(B)) =:= "block") andalso
                 (xav_list_len(B) >= 4))) of
-                true -> xav_a64_gc_collect_bparam_edges(al_cdr(Blks), Jmap);
+                true -> xav_a64_gc_collect_bparam_cfg(al_cdr(Blks), SeenEntry, Jmap, Bad);
                 false ->
-                    Tm = xav_a64_gc_last_elem(al_cdr(al_cdr(al_cdr(B)))),
-                    Top = case (is_list(Tm) andalso Tm =/= []) of
-                        true -> xav_air_id(al_car(Tm));
-                        false -> ""
+                    Bn = xav_air_id(al_nth(1, B)),
+                    Body = al_cdr(al_cdr(al_cdr(B))),
+                    Tm = xav_a64_gc_last_elem(Body),
+                    J1 = xav_a64_gc_add_edges(xav_a64_gc_bparam_term_edges(Tm), Jmap),
+                    _Th1 = case (is_list(Bn) andalso ((not al_truthy(SeenEntry)) orelse al_truthy(xav_a64_gc_blk_handler_p(B)))) of
+                        true -> al_put(Bad, Bn, true);
+                        false -> Bad
                     end,
-                    J1 = case ((Top =:= "jump") andalso (xav_list_len(Tm) >= 2)) of
-                        true -> case al_pairp(al_nth(1, Tm)) of
-                            true -> xav_a64_gc_add_bparam_edge(al_nth(1, Tm), Jmap);
-                            false ->
-                                Tn = xav_air_id(al_nth(1, Tm)),
-                                case is_list(Tn) of
-                                    true -> al_put(Jmap, Tn, al_cons(al_cdr(al_cdr(Tm)), al_map_get_or(Jmap, Tn, nil)));
-                                    false -> Jmap
-                                end
-                        end;
-                        false -> case ((Top =:= "br") andalso (xav_list_len(Tm) >= 4)) of
-                            true -> xav_a64_gc_add_bparam_edge(al_nth(3, Tm), xav_a64_gc_add_bparam_edge(al_nth(2, Tm), Jmap));
-                            false -> case ((Top =:= "switch") andalso (xav_list_len(Tm) >= 3)) of
-                                true -> xav_a64_gc_add_sw_edges(al_cdr(al_cdr(al_cdr(Tm))), xav_a64_gc_add_bparam_edge(al_nth(2, Tm), Jmap));
-                                false -> Jmap
-                            end
-                        end
-                    end,
-                    xav_a64_gc_collect_bparam_edges(al_cdr(Blks), J1)
+                    _Th2 = xav_a64_gc_blk_opnds_set(Body, _Th1),
+                    xav_a64_gc_collect_bparam_cfg(al_cdr(Blks), true, J1, _Th2)
             end
     end.
 
@@ -4723,7 +4652,7 @@ xav_a64_gc_edges_all_fix_p(Edges, Idx, Fvars) ->
             end
     end.
 
-%% Add block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
+%% Add `val` block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
 % local
 % -spec xav_a64_gc_bparam_fix_ps(any(), integer(), any(), xai_str_set(), boolean()) -> {xai_str_set(), boolean()}.
 xav_a64_gc_bparam_fix_ps(Ps, Idx, Edges, Fvars, Chg) ->
@@ -4735,11 +4664,19 @@ xav_a64_gc_bparam_fix_ps(Ps, Idx, Edges, Fvars, Chg) ->
                 true -> xav_air_id(al_car(P));
                 false -> nil
             end,
+            Ty = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                true -> xav_air_id(al_nth(1, P));
+                false -> nil
+            end,
             Add = case is_list(Nm) of
                 true ->
-                    case (not maps:is_key(Nm, Fvars)) of
+                    case (Ty =:= "val") of
                         true ->
-                            xav_a64_gc_edges_all_fix_p(Edges, Idx, Fvars);
+                            case (not maps:is_key(Nm, Fvars)) of
+                                true ->
+                                    xav_a64_gc_edges_all_fix_p(Edges, Idx, Fvars);
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -4756,7 +4693,7 @@ xav_a64_gc_bparam_fix_ps(Ps, Idx, Edges, Fvars, Chg) ->
             )
     end.
 
-%% True when AIR-L block `b` carries a `(attrs ... handler ...)` clause.
+%% True when AIR-L block `b` carries a `(attrs ... handler ...)` or `(attrs ... (handler ...) ...)` clause.
 % local
 % -spec xav_a64_gc_blk_handler_p(any()) -> boolean().
 xav_a64_gc_blk_handler_p(B) ->
@@ -4778,21 +4715,23 @@ xav_a64_gc_blk_handler_p(B) ->
         false -> nil
     end.
 
+%% True when attribute list `xs` contains `want` as an atom or headed clause `(want ...)`.
 % local
 % -spec xav_a64_gc_attrs_has_p(any(), string()) -> boolean().
 xav_a64_gc_attrs_has_p(Xs, Want) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
-        false -> case (xav_air_id(al_car(Xs)) =:= Want) of
+        false -> case ((xav_air_id(al_car(Xs)) =:= Want) orelse
+            (al_pairp(al_car(Xs)) andalso (xav_air_id(al_car(al_car(Xs))) =:= Want))) of
             true -> true;
             false -> xav_a64_gc_attrs_has_p(al_cdr(Xs), Want)
         end
     end.
 
-%% One monotone sweep promoting parameterized non-entry block params in `blks` whose incoming edges are all fixnum.
+%% One monotone sweep promoting parameterized non-entry non-handler block params in `blks` whose edges are all fixnum.
 % local
-% -spec xav_a64_gc_bparam_fix_sweep(any(), map(), xai_str_set(), boolean()) -> {xai_str_set(), boolean()}.
-xav_a64_gc_bparam_fix_sweep(Blks, Jmap, Fvars, Chg) ->
+% -spec xav_a64_gc_bparam_fix_sweep(any(), map(), xai_str_set(), xai_str_set(), boolean()) -> {xai_str_set(), boolean()}.
+xav_a64_gc_bparam_fix_sweep(Blks, Jmap, Bad, Fvars, Chg) ->
     case (not (is_list(Blks) andalso Blks =/= [])) of
         true -> {values, Fvars, Chg};
         false ->
@@ -4800,63 +4739,38 @@ xav_a64_gc_bparam_fix_sweep(Blks, Jmap, Fvars, Chg) ->
             case ((is_list(B) andalso B =/= []) andalso
                 (xav_air_id(al_car(B)) =:= "block") andalso
                 (xav_list_len(B) >= 4) andalso
-                al_pairp(al_nth(2, B)) andalso
-                (not al_truthy(xav_a64_gc_blk_handler_p(B)))) of
+                al_pairp(al_nth(2, B))) of
                 true ->
                     Bn = xav_air_id(al_nth(1, B)),
-                    Edges = case is_list(Bn) of
+                    Edges = case (is_list(Bn) andalso (not maps:is_key(Bn, Bad))) of
                         true -> al_map_get_or(Jmap, Bn, nil);
                         false -> nil
                     end,
                     case (is_list(Edges) andalso Edges =/= []) of
                         true ->
                             {values, Fv1, C1} = xav_a64_gc_bparam_fix_ps(al_nth(2, B), 0, Edges, Fvars, Chg),
-                            xav_a64_gc_bparam_fix_sweep(al_cdr(Blks), Jmap, Fv1, C1);
-                        false -> xav_a64_gc_bparam_fix_sweep(al_cdr(Blks), Jmap, Fvars, Chg)
+                            xav_a64_gc_bparam_fix_sweep(al_cdr(Blks), Jmap, Bad, Fv1, C1);
+                        false -> xav_a64_gc_bparam_fix_sweep(al_cdr(Blks), Jmap, Bad, Fvars, Chg)
                     end;
-                false -> xav_a64_gc_bparam_fix_sweep(al_cdr(Blks), Jmap, Fvars, Chg)
+                false -> xav_a64_gc_bparam_fix_sweep(al_cdr(Blks), Jmap, Bad, Fvars, Chg)
             end
     end.
 
-%% True when any block in `blks` declares at least one block parameter.
+%% True when any non-entry block in `blks` declares at least one block parameter.
 % local
-% -spec xav_a64_gc_any_bparams_p(any()) -> boolean().
-xav_a64_gc_any_bparams_p(Blks) ->
+% -spec xav_a64_gc_any_nonentry_bparams_p(any(), boolean()) -> boolean().
+xav_a64_gc_any_nonentry_bparams_p(Blks, SeenEntry) ->
     case (not (is_list(Blks) andalso Blks =/= [])) of
         true -> nil;
         false -> case (al_pairp(al_car(Blks)) andalso
             (xav_air_id(al_car(al_car(Blks))) =:= "block") andalso
-            (xav_list_len(al_car(Blks)) >= 4) andalso
-            al_pairp(al_nth(2, al_car(Blks)))) of
-            true -> true;
-            false -> xav_a64_gc_any_bparams_p(al_cdr(Blks))
+            (xav_list_len(al_car(Blks)) >= 4)) of
+            true -> case (al_truthy(SeenEntry) andalso al_pairp(al_nth(2, al_car(Blks)))) of
+                true -> true;
+                false -> xav_a64_gc_any_nonentry_bparams_p(al_cdr(Blks), true)
+            end;
+            false -> xav_a64_gc_any_nonentry_bparams_p(al_cdr(Blks), SeenEntry)
         end
-    end.
-
-%% Inductive least-fixpoint closure of `fvars` across non-entry block parameters (bounded to 8 rounds).
-% local
-% -spec xav_a64_gc_bparam_fix_loop(any(), map(), xai_str_set(), integer()) -> xai_str_set().
-xav_a64_gc_bparam_fix_loop(Blks, Jmap, Fvars, Rem) ->
-    case (Rem =< 0) of
-        true -> Fvars;
-        false ->
-            {values, Fv1, Chg} = xav_a64_gc_bparam_fix_sweep(Blks, Jmap, Fvars, nil),
-            case (not al_truthy(Chg)) of
-                true -> Fv1;
-                false -> xav_a64_gc_bparam_fix_loop(Blks, Jmap, Fv1, al_wrap((Rem - 1)))
-            end
-    end.
-
-% local
-% -spec xav_a64_gc_bparam_fix_close(any(), xai_str_set()) -> xai_str_set().
-xav_a64_gc_bparam_fix_close(Blks, Fvars) ->
-    Rest = case (is_list(Blks) andalso Blks =/= []) of
-        true -> al_cdr(Blks);
-        false -> nil
-    end,
-    case (not al_truthy(xav_a64_gc_any_bparams_p(Rest))) of
-        true -> Fvars;
-        false -> xav_a64_gc_bparam_fix_loop(Rest, xav_a64_gc_collect_bparam_edges(Blks, #{}), Fvars, 8)
     end.
 
 %% One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
@@ -4877,8 +4791,7 @@ xav_a64_gc_gfp_fixret_pass(Afns, Cand, Acc, Chg) ->
                     case (Old > 0) of
                         true ->
                             Blks = al_cdr(al_cdr(al_cdr(al_cdr(F)))),
-                            Fvars0 = xav_a64_gc_fn_fix_vars_blks(Blks, xav_a64_gc_fn_fix_vars_params(al_nth(2, F), #{})),
-                            Fvars = xav_a64_gc_bparam_fix_close(Blks, Fvars0),
+                            Fvars = xav_a64_gc_fn_fix_vars_blks(Blks, xav_a64_gc_fn_fix_vars_params(al_nth(2, F), #{})),
                             Nm = (Old band xav_a64_gc_fn_rets_fix_mask(Blks, Fvars, Cand, Old)),
                             xav_a64_gc_gfp_fixret_pass(
                                 al_cdr(Afns),

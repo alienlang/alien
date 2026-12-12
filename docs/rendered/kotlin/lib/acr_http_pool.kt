@@ -2184,7 +2184,7 @@ object AcrHttpPool {
     // !caps: (!io !fs-ro !actors !try)
     private fun poolDispatch(pool: HttpPool, scheme: String, origin: String, host: String, auth: String, port: Long, method: String, path: String, headers: Map<String, String>, body: String, timeoutMs: Long, topts: Map<String, String>, cap: Long): HttpPoolResp? {
         val reqPath = if (path.length > 0L) path else "/"
-        val tmo = if (timeoutMs > 0L) timeoutMs else pool.opts.requestTimeoutMs
+        val tmo = clampPos(timeoutMs, pool.opts.requestTimeoutMs, 1L, 86400000L)
         val deadlineNs = Net.acrMonotonicNs() + (tmo * 1000000L)
         when {
             !(Hp.httpTokenRangeP(method, 0L, method.length) != null &&
@@ -2467,10 +2467,11 @@ object AcrHttpPool {
         data object Poolerrclosed : HttpPoolErr
     }
 
-    // Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+    // Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+    // 16 MiB body cap, reuse allowed.
     // !caps: !io
     fun httpPoolReqOptsDefault(timeoutMs: Long): HttpPoolReqOpts {
-        return HttpPoolReqOpts(Net.acrMonotonicNs() + ((if (timeoutMs > 0L) timeoutMs else 10000L) * 1000000L), 65536L, 16777216L, null)
+        return HttpPoolReqOpts(Net.acrMonotonicNs() + (clampPos(timeoutMs, 10000L, 1L, 86400000L) * 1000000L), 65536L, 16777216L, null)
     }
 
     // HttpPoolErr of a failed -ex read outcome.

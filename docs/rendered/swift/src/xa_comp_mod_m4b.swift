@@ -1121,9 +1121,9 @@ private func xaAirM4bParFusedBeLoop(_ lfuncs: Any?, _ fnLblMap: Any?, _ dataMap:
     }
 }
 
-/// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-/// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
-private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ bcloTbl: Any?, _ mod: Any?, _ sst: Any?, _ sdefs: Any?, _ target: Any?, _ nhrCtx: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?, _ kdCtx: Any?) -> Any? {
+/// Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+/// codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
+private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ bcloTbl: Any?, _ mod: Any?, _ sst: Any?, _ sdefs: Any?, _ target: Any?, _ ptwNogc: Any?, _ nhrCtx: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?, _ kdCtx: Any?) -> Any? {
     if hfuncs == nil {
         return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc]
     } else {
@@ -1141,7 +1141,18 @@ private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnL
             xaAirM4bAnyFullRuntimeRefP(fnRefs) != nil ||
             xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc) != nil)
         let rr = (jit1 != nil ? (rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc))
-        let res = xaBeX64CompileFnWithFactsNhr(afn4, fnLblMap, dataMap, mod, nil, nil, target, nil, nil, nhrCtx)
+        let res = xaBeX64CompileFnWithFactsNhr(
+            afn4,
+            fnLblMap,
+            dataMap,
+            mod,
+            nil,
+            nil,
+            target,
+            nil,
+            ptwNogc,
+            nhrCtx
+        )
         if xaAirErrP(res) != nil {
             fatalError(res.1)
         } else {
@@ -1164,6 +1175,7 @@ private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnL
                 nsst,
                 nsdefs,
                 target,
+                ptwNogc,
                 nhrCtx,
                 jit1,
                 nbSeen,
@@ -1222,6 +1234,7 @@ func xaAirM4bParFusedChunkLoopEx(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: 
             sst,
             sdefs,
             target,
+            ptwNogc,
             (ptwNhr == nil ? ("local", xaAirRaTargetX64ForNhr(target)) : (ptwNhr, xaAirRaTargetX64ForNhr(target))),
             jitP,
             bcloSeen,

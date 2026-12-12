@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 92 fns, 7 structs | 14 effectful]
+// [Alien pure view (cpp) | 93 fns, 7 structs | 15 effectful]
 // effects: spawn=1
 
 #include <any>
@@ -300,6 +300,25 @@ template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) * AlVal(b); }
 }
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -349,6 +368,21 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -455,8 +489,10 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 inline int64_t al_sys_time_ns() { return 0; }
+inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
+inline AlVal al_monitor(const AlVal&) { return nullptr; }
 template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};
 template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};
 template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };
@@ -498,6 +534,7 @@ using PgConnReply = std::variant<PgQueryReply, PgCloseReply>;
 // export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
 // namespace net = acr_net  (import acr_net)
+// namespace ref = acr_ref  (import acr_ref)
 // using namespace result  (import result)
 
 /// Metadata describing one column from a PostgreSQL RowDescription message.
@@ -1487,33 +1524,41 @@ struct PgStartupState;
   );
 }
 
-/// Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+/// Emit a synchronous connection-actor RPC: fast-fail if dead, drain stale replies, send req, await matching ref.
 // macro
-[[nodiscard]] AlVal pg_conn_rpc(auto conn, auto req_ctor, auto req_args, auto reply_ctor, auto timeout_val) {
+[[nodiscard]] AlVal pg_conn_rpc(auto conn, auto req_ctor, auto req_args, auto reply_ctor, auto dead_val, auto timeout_val) {
   return al_list(
-    al_sym("progn"),
-    al_list(al_sym("drain-pg-replies")),
+    al_sym("let"),
+    al_list(al_list(al_sym("actor"), al_list(al_sym("pgconn-actor"), conn))),
     al_list(
-      al_sym("let"),
+      al_sym("if"),
+      sexp(al_sym("not"), sexp(al_sym("__acr_rt_pid_alive"), al_sym("actor"))),
+      dead_val,
       al_list(
-        al_list(al_sym("actor"), al_list(al_sym("pgconn-actor"), conn)),
-        al_list(al_sym("ref"), al_list(al_sym("fresh-ref"))),
-        al_list(al_sym("wait"), al_list(al_sym("reply-wait-ms"), conn))
-      ),
-      al_list(
-        al_sym("send"),
-        al_sym("actor"),
-        al_cons(req_ctor, al_cons(sexp(al_sym("self")), al_cons(al_sym("ref"), req_args)))
-      ),
-      al_list(
-        al_sym("recv-match"),
+        al_sym("progn"),
+        al_list(al_sym("drain-pg-replies")),
         al_list(
-          al_list(reply_ctor, al_sym("r"), al_sym("val")),
-          al_sym(":when"),
-          sexp(al_sym("fx="), al_sym("r"), al_sym("ref")),
-          al_sym("val")
-        ),
-        al_list(sexp(al_sym(":after"), al_sym("wait")), timeout_val)
+          al_sym("let"),
+          al_list(
+            al_list(al_sym("ref"), al_list(al_sym("fresh-ref"))),
+            al_list(al_sym("wait"), al_list(al_sym("reply-wait-ms"), conn))
+          ),
+          al_list(
+            al_sym("send"),
+            al_sym("actor"),
+            al_cons(req_ctor, al_cons(sexp(al_sym("self")), al_cons(al_sym("ref"), req_args)))
+          ),
+          al_list(
+            al_sym("recv-match"),
+            al_list(
+              al_list(reply_ctor, al_sym("r"), al_sym("val")),
+              al_sym(":when"),
+              sexp(al_sym("fx="), al_sym("r"), al_sym("ref")),
+              al_sym("val")
+            ),
+            al_list(sexp(al_sym(":after"), al_sym("wait")), timeout_val)
+          )
+        )
       )
     )
   );
@@ -1798,12 +1843,29 @@ struct PgStartupState;
   return al_cat(al_if(al_is_null(sev), [&]() { return "ERROR"; }, [&]() { return sev; }), al_if(al_is_null(sqlstate), [&]() { return ""; }, [&]() { return al_cat(" [", sqlstate, "]"); }), ": ", al_if(al_is_null(msg), [&]() { return "unknown Postgres error"; }, [&]() { return msg; }));
 }
 
-/// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
-/// before each request, so a late reply to a timed-out request can never match a later one.
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
 // local
-// effects: !io
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
+/// Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
+// local
+// effects: (!io !actors)
 [[nodiscard]] int64_t fresh_ref() {
-  return al_sys_time_ns();
+  const auto r = ref::acr_make_ref();
+  if (al_is_null(r)) {
+    return al_sys_time_ns();
+  } else {
+    return r;
+  }
 }
 
 /// Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
@@ -2303,22 +2365,22 @@ struct PgStartupState;
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<PgReqQuery>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto sql = xar_v->sql;
     if (closed) {
-      (void)(al_send(reply, PgQueryReply{ref, err("io: Postgres connection closed")}));
+      (void)(al_send(reply, PgQueryReply{ref_2, err("io: Postgres connection closed")}));
       return pg_conn_loop(fd, buf, timeout_ms, true);
     } else {
       (void)(pg_encode_query(sql));
       if (false) {
-        (void)(al_send(reply, PgQueryReply{ref, err(e)}));
+        (void)(al_send(reply, PgQueryReply{ref_2, err(e)}));
         return pg_conn_loop(fd, buf, timeout_ms, false);
       }
       if (false) {
         const auto deadline = deadline_after(timeout_ms);
         if (!(tcp_write_all(fd, wbytes, deadline))) {
           (void)(net::acr_tcp_close(fd));
-          (void)(al_send(reply, PgQueryReply{ref, err("io: failed writing Query message")}));
+          (void)(al_send(reply, PgQueryReply{ref_2, err("io: failed writing Query message")}));
           return pg_conn_loop(fd, "", timeout_ms, true);
         } else {
           (void)(pg_query_loop(
@@ -2337,12 +2399,12 @@ struct PgStartupState;
             false
           ));
           if (false) {
-            (void)(al_send(reply, PgQueryReply{ref, al_head(p)}));
+            (void)(al_send(reply, PgQueryReply{ref_2, al_head(p)}));
             return pg_conn_loop(fd, cur_rest(al_tail(p)), timeout_ms, false);
           }
           if (false) {
             (void)(net::acr_tcp_close(fd));
-            (void)(al_send(reply, PgQueryReply{ref, err(e)}));
+            (void)(al_send(reply, PgQueryReply{ref_2, err(e)}));
             return pg_conn_loop(fd, "", timeout_ms, true);
           }
           return {};
@@ -2353,12 +2415,12 @@ struct PgStartupState;
   }
   if (const auto* xar_v = al_get_if<PgReqClose>(xar_msg)) {
     const auto reply = xar_v->reply;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     if (!closed) {
       (void)(tcp_write_all(fd, pg_encode_terminate(), deadline_after(timeout_ms)));
       (void)(net::acr_tcp_close(fd));
     }
-    (void)(al_send(reply, PgCloseReply{ref, true}));
+    (void)(al_send(reply, PgCloseReply{ref_2, true}));
     return al_sym("closed");
   }
   return {};
@@ -2478,15 +2540,68 @@ struct PgStartupState;
       pgreqquery,
       sql(),
       pgqueryreply,
+      err("io: Postgres connection closed"),
       err("io: pg-query actor reply timeout")
     );
   }
 }
 
-/// Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
+/// Send PostgreSQL Terminate ('X'), close the TCP socket, stop the connection actor, and consume
+/// its DOWN so subsequent operations observe the closed actor immediately with zero stale mail.
 // effects: (!io !actors)
 [[nodiscard]] bool pg_close(PgConn conn) {
-  return al_truthy(pg_conn_rpc(conn, pgreqclose, nullptr, pgclosereply, nullptr));
+  const auto actor = conn.actor;
+  if (!_x_acr_rt_pid_alive(actor)) {
+    return false;
+  } else {
+    (void)(drain_pg_replies());
+    const auto ref_2 = fresh_ref();
+    const auto wait = reply_wait_ms(conn);
+    (void)(al_monitor(actor));
+    (void)(al_send(actor, PgReqClose{al_self(), ref_2}));
+    const auto xar_msg = al_recv_timeout(wait); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<PgCloseReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto ok = xar_v->ok;
+        if (r == ref_2) {
+          {
+            const auto xar_msg_2 = al_recv_timeout(int64_t{2000}); // recv-match
+            if (al_is_null(xar_msg_2)) {
+              (void)(nullptr);
+            } else {
+              const auto xar_m_2 = al_at_c<1>(xar_msg_2);
+              bool xar_mdone = false;
+              if (!xar_mdone && ((al_is_pair(xar_m_2) &&
+                al_eq(al_head(xar_m_2), al_sym("down")) &&
+                (al_is_pair(al_tail(xar_m_2)) &&
+                  (al_is_pair(al_tail(al_tail(xar_m_2))) && al_is_null(al_tail(al_tail(al_tail(xar_m_2))))))))) {
+                const auto p = al_head(al_tail(xar_m_2));
+                if (al_equal(p, actor)) {
+                  xar_mdone = true;
+                  (void)(true);
+                }
+              }
+            }
+          }
+          return al_truthy(ok);
+        }
+      }
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        if (al_equal(p, actor)) {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
 }
 
 }  // namespace acr_pg

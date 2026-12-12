@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 144 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -348,12 +348,6 @@ template <typename T> inline bool al_is_vec(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
   else { (void)x; return false; }
 }
-template <typename T> inline bool al_is_sym(const T& x) {
-  if constexpr (requires { x.is_sym(); }) return x.is_sym();
-  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
-  else { (void)x; return false; }
-}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -529,9 +523,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] std::tuple<int64_t, int64_t> xav_a64_sa_loadw(int64_t b, int64_t off, int64_t w, int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t p4, int64_t p5, int64_t spm, int64_t tcm, auto tc, auto sp_sa, int64_t sp_unk, int64_t sp_rel, auto sp_off, int64_t tc_probe);
 [[nodiscard]] int64_t xav_a64_spm_pack(int64_t spm31, int64_t z0, int64_t wr, int64_t z11, int64_t okw);
 [[nodiscard]] bool xav_a64_gc_inst_has_fix_fact_p(auto clauses);
-[[nodiscard]] AlMap xav_a64_gc_add_edge_map(auto es, AlMap m);
-[[nodiscard]] AlVal xav_a64_gc_last_elem(auto xs);
+[[nodiscard]] std::tuple<AlMap, XaiStrSet> xav_a64_gc_collect_bparam_cfg(auto blks, bool seen_entry, AlMap jmap, XaiStrSet bad);
+[[nodiscard]] bool xav_a64_gc_blk_handler_p(auto b);
 [[nodiscard]] bool xav_a64_gc_attrs_has_p(auto xs, std::string want);
+[[nodiscard]] std::tuple<XaiStrSet, bool> xav_a64_gc_bparam_fix_sweep(auto blks, AlMap jmap, XaiStrSet bad, XaiStrSet fvars, bool chg);
+[[nodiscard]] bool xav_a64_gc_any_nonentry_bparams_p(auto blks, bool seen_entry);
 [[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_stk(std::vector<AlVal> ks, XaiIntIntMap om, int64_t lo, int64_t hi);
 [[nodiscard]] XaiIntIntMap xav_a64_gc_del_mask(std::vector<AlVal> ks, XaiIntIntMap cs, int64_t wm);
 [[nodiscard]] std::tuple<std::vector<AlVal>, AlMap> xav_a64_gc_push_lbls(std::vector<AlVal> lbls, std::vector<AlVal> st, XaiStrIntMap l2b, std::vector<AlVal> wl, AlMap in_m);
@@ -5086,131 +5082,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Collect all `(blk-name . arg-list)` incoming edge tuples from block-ref operands in terminator args `targs`.
-// local
-[[nodiscard]] AlVal xav_a64_gc_term_edges(auto targs, auto acc) {
-  if (!al_is_pair(targs)) {
-    return acc;
-  } else {
-    const auto a = al_head(targs);
-    return xav_a64_gc_term_edges(
-      al_tail(targs),
-      [&]() -> AlVal {
-        if (al_is_pair(a) &&
-          al_is_sym(al_head(a)) &&
-          (!(al_equal(xav_air_id(al_head(a)), "i"))) &&
-          (!(al_equal(xav_air_id(al_head(a)), "sym")))) {
-          return al_cons(al_cons(xav_air_id(al_head(a)), al_tail(a)), acc);
-        } else {
-          return acc;
-        }
-      }()
-    );
-  }
-}
-
-/// Collect all incoming edges `(blk-name . arg-list)` across all blocks `blks` into `acc` (`blk-name -> (arg-list ...)`).
-// local
-[[nodiscard]] AlMap xav_a64_gc_collect_edges(auto blks, AlMap acc) {
-  if (!al_is_pair(blks)) {
-    return acc;
-  } else {
-    const auto b = al_head(blks);
-    if (al_is_pair(b) &&
-      al_equal(xav_air_id(al_head(b)), "block") &&
-      (xav_list_len(b) >= int64_t{4})) {
-      const auto tm = xav_a64_gc_last_elem(al_tail(al_tail(al_tail(b))));
-      const auto es = al_if(al_is_pair(tm), [&]() { return xav_a64_gc_term_edges(al_tail(tm), nullptr); }, [&]() { return nullptr; });
-      return xav_a64_gc_collect_edges(al_tail(blks), xav_a64_gc_add_edge_map(es, acc));
-    } else {
-      return xav_a64_gc_collect_edges(al_tail(blks), acc);
-    }
-  }
-}
-
-/// Insert edge pairs `((bn . args) ...)` into map `m` (`bn -> (args ...)`).
-// local
-[[nodiscard]] AlMap xav_a64_gc_add_edge_map(auto es, AlMap m) {
-  if (al_is_null(es)) {
-    return m;
-  } else {
-    const auto e = al_head(es);
-    const auto bn = al_head(e);
-    return xav_a64_gc_add_edge_map(
-      al_tail(es),
-      al_put(m, bn, al_cons(al_tail(e), al_map_get_or(m, bn, nullptr)))
-    );
-  }
-}
-
-/// True when every incoming edge arg list in `in-es` supplies a proven fixnum (`fvars` or `(i K)`) at index `k`.
-// local
-[[nodiscard]] bool xav_a64_gc_param_all_fix_p(auto in_es, int64_t k, XaiStrSet fvars) {
-  if (al_is_null(in_es)) {
-    return true;
-  } else {
-    const auto as = al_head(in_es);
-    if (al_is_pair(as) && (k < xav_list_len(as))) {
-      const auto arg = al_nth(k, as);
-      if ((al_is_pair(arg) && al_equal(xav_air_id(al_head(arg)), "i")) ||
-        al_truthy([&]() -> AlVal {
-          const auto vn = xav_air_id(arg);
-          return (al_is_str(vn) && al_has(fvars, vn));
-        }())) {
-        return xav_a64_gc_param_all_fix_p(al_tail(in_es), k, fvars);
-      } else {
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
-}
-
-/// Propagate proven fixnums into non-entry block params `ps` (from index `k`) given incoming edges `in-es`.
-// local
-[[nodiscard]] XaiStrSet xav_a64_gc_prop_bparams(auto ps, int64_t k, auto in_es, XaiStrSet fvars) {
-  if (!al_is_pair(ps)) {
-    return fvars;
-  } else {
-    const auto p = al_head(ps);
-    const auto nm = al_if(al_is_pair(p), [&]() { return xav_air_id(al_head(p)); }, [&]() { return nullptr; });
-    const auto ty = al_if((al_is_pair(p) && al_is_pair(al_tail(p))), [&]() { return xav_air_id(al_nth(int64_t{1}, p)); }, [&]() { return ""; });
-    const auto ok = (al_is_str(nm) &&
-      al_equal(ty, "val") &&
-      (!(al_has(fvars, nm))) &&
-      xav_a64_gc_param_all_fix_p(in_es, k, fvars));
-    return xav_a64_gc_prop_bparams(
-      al_tail(ps),
-      al_fx_add(k, int64_t{1}),
-      in_es,
-      al_if(al_truthy(ok), [&]() { return al_put(fvars, nm, true); }, [&]() { return fvars; })
-    );
-  }
-}
-
-/// One pass propagating proven fixnums into non-entry block params across `blks`.
-// local
-[[nodiscard]] XaiStrSet xav_a64_gc_prop_bparams_blks(auto blks, AlMap edges, XaiStrSet fvars) {
-  if (!al_is_pair(blks)) {
-    return fvars;
-  } else {
-    const auto b = al_head(blks);
-    if (al_is_pair(b) &&
-      al_equal(xav_air_id(al_head(b)), "block") &&
-      (xav_list_len(b) >= int64_t{4})) {
-      const auto bn = xav_air_id(al_nth(int64_t{1}, b));
-      const auto ps = al_nth(int64_t{2}, b);
-      const auto in_es = al_if(al_is_str(bn), [&]() { return al_map_get_or(edges, bn, nullptr); }, [&]() { return nullptr; });
-      const auto fv1 = al_if((al_is_pair(ps) && al_is_pair(in_es)), [&]() { return xav_a64_gc_prop_bparams(ps, int64_t{0}, in_es, fvars); }, [&]() { return fvars; });
-      return xav_a64_gc_prop_bparams_blks(al_tail(blks), edges, fv1);
-    } else {
-      return xav_a64_gc_prop_bparams_blks(al_tail(blks), edges, fvars);
-    }
-  }
-}
-
-/// Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params, instructions, and join params).
+/// Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params and instructions, one pass).
 // local
 [[nodiscard]] XaiStrSet xav_a64_gc_fn_fix_vars_blks_raw(auto blks, XaiStrSet acc) {
   if (!al_is_pair(blks)) {
@@ -5231,29 +5103,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Iterate block-param + instruction fixnum closure to fixed point (bounded by 4 rounds).
+/// Iterate instruction + non-entry non-handler block-parameter fixnum closure to fixpoint (bounded by `rem` rounds).
 // local
-[[nodiscard]] XaiStrSet xav_a64_gc_fn_fix_vars_fp(auto blks, AlMap edges, XaiStrSet acc, int64_t rem) {
+[[nodiscard]] XaiStrSet xav_a64_gc_fn_fix_vars_fp(auto blks, AlMap jmap, XaiStrSet bad, XaiStrSet acc, int64_t rem) {
   if (rem <= int64_t{0}) {
     return acc;
   } else {
     const auto a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, acc);
-    const auto a2 = al_if(al_is_pair(blks), [&]() { return xav_a64_gc_prop_bparams_blks(al_tail(blks), edges, a1); }, [&]() { return a1; });
+    const auto [a2, _chg] = xav_a64_gc_bparam_fix_sweep(blks, jmap, bad, a1, false);
     if (al_len(a2) == al_len(acc)) {
       return a2;
     } else {
-      return xav_a64_gc_fn_fix_vars_fp(blks, edges, a2, al_fx_sub(rem, int64_t{1}));
+      return xav_a64_gc_fn_fix_vars_fp(blks, jmap, bad, a2, al_fx_sub(rem, int64_t{1}));
     }
   }
 }
 
+/// Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies and non-entry non-handler phis.
 // local
 [[nodiscard]] XaiStrSet xav_a64_gc_fn_fix_vars_blks(auto blks, XaiStrSet acc) {
   const auto a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, acc);
-  if (!(al_is_pair(blks) && al_is_pair(al_tail(blks)))) {
-    return a1;
+  if (!(xav_a64_gc_any_nonentry_bparams_p(blks, false))) {
+    const auto a2 = xav_a64_gc_fn_fix_vars_blks_raw(blks, a1);
+    if (al_len(a2) == al_len(a1)) {
+      return a2;
+    } else {
+      return xav_a64_gc_fn_fix_vars_fp(blks, {}, AlMap{}, a2, int64_t{6});
+    }
   } else {
-    return xav_a64_gc_fn_fix_vars_fp(blks, xav_a64_gc_collect_edges(blks, {}), a1, int64_t{4});
+    const auto [jmap, bad] = xav_a64_gc_collect_bparam_cfg(blks, false, {}, AlMap{});
+    return xav_a64_gc_fn_fix_vars_fp(blks, jmap, bad, a1, int64_t{8});
   }
 }
 
@@ -5352,7 +5231,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Collect all AIR-L functions with `val` or all-`val` MV return signature mapped to initial optimistic mask `255` for GFP.
+/// True when block list `blks` contains at least one `(block ...)` form (excluding body-less `extern` declarations).
+// local
+[[nodiscard]] bool xav_a64_gc_has_blk_p(auto blks) {
+  if (!al_is_pair(blks)) {
+    return false;
+  } else if (al_is_pair(al_head(blks)) &&
+    al_equal(xav_air_id(al_head(al_head(blks))), "block") &&
+    (xav_list_len(al_head(blks)) >= int64_t{4})) {
+    return true;
+  } else {
+    return xav_a64_gc_has_blk_p(al_tail(blks));
+  }
+}
+
+/// Collect all defined AIR-L functions (with >= 1 block) having `val` or all-`val` MV return signature mapped to `255` for GFP.
 // local
 [[nodiscard]] XaiStrIntMap xav_a64_gc_air_fn_masks(auto afns, XaiStrIntMap acc) {
   if (!al_is_pair(afns)) {
@@ -5361,10 +5254,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto f = al_head(afns);
     const auto fnm = al_if((al_is_pair(f) && (xav_list_len(f) >= int64_t{6})), [&]() { return xav_air_id(al_nth(int64_t{1}, f)); }, [&]() { return nullptr; });
     const auto rtys = al_if((al_is_pair(f) && (xav_list_len(f) >= int64_t{6})), [&]() { return al_nth(int64_t{4}, f); }, [&]() { return nullptr; });
-    const auto ok = al_or(
-      al_equal(xav_air_id(rtys), "val"),
+    const auto ok = al_and(
+      al_or(
+        al_equal(xav_air_id(rtys), "val"),
+        [&]() -> AlVal {
+          return (al_is_pair(rtys) && xav_a64_gc_all_val_rtys_p(rtys));
+        }
+      ),
       [&]() -> AlVal {
-        return (al_is_pair(rtys) && xav_a64_gc_all_val_rtys_p(rtys));
+        return xav_a64_gc_has_blk_p(al_tail(al_tail(al_tail(al_tail(f)))));
       }
     );
     return xav_a64_gc_air_fn_masks(
@@ -5374,79 +5272,119 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Record one incoming block-param edge `(tgt args)` into `jmap` (`nil` for bare-label edges so mixed edges fail closed).
+/// Insert target block names from `(bname . args)` pairs `refs` into `hset`.
 // local
-[[nodiscard]] AlMap xav_a64_gc_add_bparam_edge(auto arm, AlMap jmap) {
-  if (al_is_pair(arm)) {
-    const auto tn = xav_air_id(al_head(arm));
-    if (al_is_str(tn)) {
-      return al_put(jmap, tn, al_cons(al_tail(arm), al_map_get_or(jmap, tn, nullptr)));
-    } else {
-      return jmap;
-    }
+[[nodiscard]] XaiStrSet xav_a64_gc_add_ref_names(std::vector<AlVal> refs, XaiStrSet hset) {
+  if (al_list_empty(refs)) {
+    return hset;
   } else {
-    const auto tn = xav_air_id(arm);
-    if (al_is_str(tn)) {
-      return al_put(jmap, tn, al_cons(nullptr, al_map_get_or(jmap, tn, nullptr)));
-    } else {
-      return jmap;
-    }
+    return xav_a64_gc_add_ref_names(al_tail(refs), al_put(hset, al_head(al_head(refs)), true));
   }
 }
 
-/// Record all switch `(case k arm)` edges into `jmap`.
+/// Record `(blk bname ...)` instruction operands in `insts` into `hset` so unwind/handler targets stay excluded.
 // local
-[[nodiscard]] AlMap xav_a64_gc_add_sw_edges(auto arms, AlMap jmap) {
-  if (!al_is_pair(arms)) {
+[[nodiscard]] XaiStrSet xav_a64_gc_blk_opnds_set(auto insts, XaiStrSet hset) {
+  if (!al_is_pair(insts)) {
+    return hset;
+  } else {
+    const auto it = al_head(insts);
+    const auto rhs = [&]() -> AlVal {
+      if (al_is_pair(it) &&
+        al_equal(xav_air_id(al_head(it)), "=") &&
+        (xav_list_len(it) >= int64_t{3})) {
+        return al_nth(int64_t{2}, it);
+      } else {
+        return it;
+      }
+    }();
+    const auto refs = al_if(al_is_pair(rhs), [&]() { return xav_air_collect_blk_opnds_loop(al_tail(rhs), nullptr); }, [&]() { return nullptr; });
+    return xav_a64_gc_blk_opnds_set(al_tail(insts), xav_a64_gc_add_ref_names(refs, hset));
+  }
+}
+
+/// Append `(bname . args)` terminator edges `refs` into `jmap` (`bname -> list of arg-lists`).
+// local
+[[nodiscard]] AlMap xav_a64_gc_add_edges(std::vector<AlVal> refs, AlMap jmap) {
+  if (al_list_empty(refs)) {
     return jmap;
   } else {
-    const auto a = al_head(arms);
-    const auto j1 = al_if((al_is_pair(a) && (xav_list_len(a) >= int64_t{3})), [&]() { return xav_a64_gc_add_bparam_edge(al_nth(int64_t{2}, a), jmap); }, [&]() { return jmap; });
-    return xav_a64_gc_add_sw_edges(al_tail(arms), j1);
+    const auto r = al_head(refs);
+    const auto bn = al_head(r);
+    return xav_a64_gc_add_edges(
+      al_tail(refs),
+      al_put(jmap, bn, al_cons(al_tail(r), al_map_get_or(jmap, bn, nullptr)))
+    );
   }
 }
 
-/// Collect incoming block-param edge argument lists across all `jump`/`br`/`switch` terminators in `blks`.
+/// Extract outgoing `(bname . args)` edges from raw AIR-L terminator `tm` (`jump`, `br`, `switch`).
 // local
-[[nodiscard]] AlMap xav_a64_gc_collect_bparam_edges(auto blks, AlMap jmap) {
+[[nodiscard]] std::vector<AlVal> xav_a64_gc_bparam_term_edges(auto tm) {
+  if (!al_is_pair(tm)) {
+    return {};
+  } else {
+    const auto op = xav_air_id(al_head(tm));
+    const auto args = al_tail(tm);
+    if (al_equal(op, "jump") && al_is_pair(args)) {
+      if (al_is_pair(al_head(args))) {
+        const auto [ok, r, _e] = xav_air_parse_blk_ref(al_head(args));
+        if (al_truthy(ok)) {
+          return std::vector<AlVal>{r};
+        } else {
+          return {};
+        }
+      } else {
+        const auto bn = xav_air_id(al_head(args));
+        if (al_is_str(bn)) {
+          return std::vector<AlVal>{al_cons(bn, al_tail(args))};
+        } else {
+          return {};
+        }
+      }
+    } else if (al_equal(op, "br") && (xav_list_len(args) == int64_t{3})) {
+      const auto [ok1, r1, _e1] = xav_air_parse_blk_ref(al_nth(int64_t{1}, args));
+      const auto [ok2, r2, _e2] = xav_air_parse_blk_ref(al_nth(int64_t{2}, args));
+      return al_append(al_if(al_truthy(ok1), [&]() { return al_list(r1); }, [&]() { return nullptr; }), al_if(al_truthy(ok2), [&]() { return al_list(r2); }, [&]() { return nullptr; }));
+    } else if (al_equal(op, "switch") &&
+      (xav_list_len(args) >= int64_t{3}) &&
+      al_is_pair(al_nth(int64_t{2}, args)) &&
+      al_equal(xav_air_id(al_head(al_nth(int64_t{2}, args))), "default") &&
+      al_is_pair(al_tail(al_nth(int64_t{2}, args)))) {
+      const auto [ok_a, arefs, _ea] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
+        if (al_is_null(al_nth(int64_t{1}, args))) {
+          return std::make_tuple(true, nullptr, nullptr);
+        } else {
+          return xav_air_parse_sw_arms(al_nth(int64_t{1}, args), nullptr);
+        }
+      }();
+      const auto [ok_d, dref, _ed] = xav_air_parse_blk_ref(al_nth(int64_t{1}, al_nth(int64_t{2}, args)));
+      return al_append(al_if(al_truthy(ok_d), [&]() { return al_list(dref); }, [&]() { return nullptr; }), al_if(al_truthy(ok_a), [&]() { return arefs; }, [&]() { return nullptr; }));
+    } else {
+      return {};
+    }
+  }
+}
+
+/// Collect `(values jmap bad-blks)` across `blks`: incoming `jump`/`br`/`switch` edge-arg lists plus entry/handler set.
+// local
+[[nodiscard]] std::tuple<AlMap, XaiStrSet> xav_a64_gc_collect_bparam_cfg(auto blks, bool seen_entry, AlMap jmap, XaiStrSet bad) {
   if (!al_is_pair(blks)) {
-    return jmap;
+    return std::make_tuple(jmap, bad);
   } else {
     const auto b = al_head(blks);
     if (!(al_is_pair(b) &&
       al_equal(xav_air_id(al_head(b)), "block") &&
       (xav_list_len(b) >= int64_t{4}))) {
-      return xav_a64_gc_collect_bparam_edges(al_tail(blks), jmap);
+      return xav_a64_gc_collect_bparam_cfg(al_tail(blks), seen_entry, jmap, bad);
     } else {
-      const auto tm = xav_a64_gc_last_elem(al_tail(al_tail(al_tail(b))));
-      const auto top = al_if(al_is_pair(tm), [&]() { return xav_air_id(al_head(tm)); }, [&]() { return ""; });
-      const auto j1 = [&]() -> AlVal {
-        if (al_equal(top, "jump") && (xav_list_len(tm) >= int64_t{2})) {
-          if (al_is_pair(al_nth(int64_t{1}, tm))) {
-            return xav_a64_gc_add_bparam_edge(al_nth(int64_t{1}, tm), jmap);
-          } else {
-            const auto tn = xav_air_id(al_nth(int64_t{1}, tm));
-            if (al_is_str(tn)) {
-              return al_put(jmap, tn, al_cons(al_tail(al_tail(tm)), al_map_get_or(jmap, tn, nullptr)));
-            } else {
-              return jmap;
-            }
-          }
-        } else if (al_equal(top, "br") && (xav_list_len(tm) >= int64_t{4})) {
-          return xav_a64_gc_add_bparam_edge(
-            al_nth(int64_t{3}, tm),
-            xav_a64_gc_add_bparam_edge(al_nth(int64_t{2}, tm), jmap)
-          );
-        } else if (al_equal(top, "switch") && (xav_list_len(tm) >= int64_t{3})) {
-          return xav_a64_gc_add_sw_edges(
-            al_tail(al_tail(al_tail(tm))),
-            xav_a64_gc_add_bparam_edge(al_nth(int64_t{2}, tm), jmap)
-          );
-        } else {
-          return jmap;
-        }
-      }();
-      return xav_a64_gc_collect_bparam_edges(al_tail(blks), j1);
+      const auto bn = xav_air_id(al_nth(int64_t{1}, b));
+      const auto body = al_tail(al_tail(al_tail(b)));
+      const auto tm = xav_a64_gc_last_elem(body);
+      const auto j1 = xav_a64_gc_add_edges(xav_a64_gc_bparam_term_edges(tm), jmap);
+      [[maybe_unused]] const auto _x_th_1 = al_if((al_is_str(bn) && ((!seen_entry) || xav_a64_gc_blk_handler_p(b))), [&]() { return al_put(bad, bn, true); }, [&]() { return bad; });
+      [[maybe_unused]] const auto _x_th_2 = xav_a64_gc_blk_opnds_set(body, _x_th_1);
+      return xav_a64_gc_collect_bparam_cfg(al_tail(blks), true, j1, _x_th_2);
     }
   }
 }
@@ -5480,7 +5418,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Add block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
+/// Add `val` block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
 // local
 [[nodiscard]] std::tuple<XaiStrSet, bool> xav_a64_gc_bparam_fix_ps(auto ps, int64_t idx, auto edges, XaiStrSet fvars, bool chg) {
   if (!al_is_pair(ps)) {
@@ -5488,7 +5426,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto p = al_head(ps);
     const auto nm = al_if(al_is_pair(p), [&]() { return xav_air_id(al_head(p)); }, [&]() { return nullptr; });
-    const auto add = (al_is_str(nm) && (!(al_has(fvars, nm))) && xav_a64_gc_edges_all_fix_p(edges, idx, fvars));
+    const auto ty = al_if((al_is_pair(p) && al_is_pair(al_tail(p))), [&]() { return xav_air_id(al_nth(int64_t{1}, p)); }, [&]() { return nullptr; });
+    const auto add = (al_is_str(nm) &&
+      al_equal(ty, "val") &&
+      (!(al_has(fvars, nm))) &&
+      xav_a64_gc_edges_all_fix_p(edges, idx, fvars));
     return xav_a64_gc_bparam_fix_ps(
       al_tail(ps),
       al_fx_add(idx, int64_t{1}),
@@ -5499,7 +5441,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when AIR-L block `b` carries a `(attrs ... handler ...)` clause.
+/// True when AIR-L block `b` carries a `(attrs ... handler ...)` or `(attrs ... (handler ...) ...)` clause.
 // local
 [[nodiscard]] bool xav_a64_gc_blk_handler_p(auto b) {
   const auto body = al_if((al_is_pair(b) && (xav_list_len(b) >= int64_t{4})), [&]() { return al_tail(al_tail(al_tail(b))); }, [&]() { return nullptr; });
@@ -5509,20 +5451,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xav_a64_gc_attrs_has_p(al_tail(al_head(body)), "handler"));
 }
 
+/// True when attribute list `xs` contains `want` as an atom or headed clause `(want ...)`.
 // local
 [[nodiscard]] bool xav_a64_gc_attrs_has_p(auto xs, std::string want) {
   if (!al_is_pair(xs)) {
     return false;
-  } else if (al_equal(xav_air_id(al_head(xs)), want)) {
+  } else if (al_equal(xav_air_id(al_head(xs)), want) ||
+    (al_is_pair(al_head(xs)) && al_equal(xav_air_id(al_head(al_head(xs))), want))) {
     return true;
   } else {
     return xav_a64_gc_attrs_has_p(al_tail(xs), want);
   }
 }
 
-/// One monotone sweep promoting parameterized non-entry block params in `blks` whose incoming edges are all fixnum.
+/// One monotone sweep promoting parameterized non-entry non-handler block params in `blks` whose edges are all fixnum.
 // local
-[[nodiscard]] std::tuple<XaiStrSet, bool> xav_a64_gc_bparam_fix_sweep(auto blks, AlMap jmap, XaiStrSet fvars, bool chg) {
+[[nodiscard]] std::tuple<XaiStrSet, bool> xav_a64_gc_bparam_fix_sweep(auto blks, AlMap jmap, XaiStrSet bad, XaiStrSet fvars, bool chg) {
   if (!al_is_pair(blks)) {
     return std::make_tuple(fvars, chg);
   } else {
@@ -5530,64 +5474,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_is_pair(b) &&
       al_equal(xav_air_id(al_head(b)), "block") &&
       (xav_list_len(b) >= int64_t{4}) &&
-      al_is_pair(al_nth(int64_t{2}, b)) &&
-      (!xav_a64_gc_blk_handler_p(b))) {
+      al_is_pair(al_nth(int64_t{2}, b))) {
       const auto bn = xav_air_id(al_nth(int64_t{1}, b));
-      const auto edges = al_if(al_is_str(bn), [&]() { return al_map_get_or(jmap, bn, nullptr); }, [&]() { return nullptr; });
+      const auto edges = al_if((al_is_str(bn) && (!(al_has(bad, bn)))), [&]() { return al_map_get_or(jmap, bn, nullptr); }, [&]() { return nullptr; });
       if (al_is_pair(edges)) {
         const auto [fv1, c1] = xav_a64_gc_bparam_fix_ps(al_nth(int64_t{2}, b), int64_t{0}, edges, fvars, chg);
-        return xav_a64_gc_bparam_fix_sweep(al_tail(blks), jmap, fv1, al_truthy(c1));
+        return xav_a64_gc_bparam_fix_sweep(al_tail(blks), jmap, bad, fv1, al_truthy(c1));
       } else {
-        return xav_a64_gc_bparam_fix_sweep(al_tail(blks), jmap, fvars, chg);
+        return xav_a64_gc_bparam_fix_sweep(al_tail(blks), jmap, bad, fvars, chg);
       }
     } else {
-      return xav_a64_gc_bparam_fix_sweep(al_tail(blks), jmap, fvars, chg);
+      return xav_a64_gc_bparam_fix_sweep(al_tail(blks), jmap, bad, fvars, chg);
     }
   }
 }
 
-/// True when any block in `blks` declares at least one block parameter.
+/// True when any non-entry block in `blks` declares at least one block parameter.
 // local
-[[nodiscard]] bool xav_a64_gc_any_bparams_p(auto blks) {
+[[nodiscard]] bool xav_a64_gc_any_nonentry_bparams_p(auto blks, bool seen_entry) {
   if (!al_is_pair(blks)) {
     return false;
   } else if (al_is_pair(al_head(blks)) &&
     al_equal(xav_air_id(al_head(al_head(blks))), "block") &&
-    (xav_list_len(al_head(blks)) >= int64_t{4}) &&
-    al_is_pair(al_nth(int64_t{2}, al_head(blks)))) {
-    return true;
-  } else {
-    return xav_a64_gc_any_bparams_p(al_tail(blks));
-  }
-}
-
-/// Inductive least-fixpoint closure of `fvars` across non-entry block parameters (bounded to 8 rounds).
-// local
-[[nodiscard]] XaiStrSet xav_a64_gc_bparam_fix_loop(auto blks, AlMap jmap, XaiStrSet fvars, int64_t rem) {
-  if (rem <= int64_t{0}) {
-    return fvars;
-  } else {
-    const auto [fv1, chg] = xav_a64_gc_bparam_fix_sweep(blks, jmap, fvars, false);
-    if (!al_truthy(chg)) {
-      return fv1;
+    (xav_list_len(al_head(blks)) >= int64_t{4})) {
+    if (seen_entry && al_is_pair(al_nth(int64_t{2}, al_head(blks)))) {
+      return true;
     } else {
-      return xav_a64_gc_bparam_fix_loop(blks, jmap, fv1, al_fx_sub(rem, int64_t{1}));
+      return xav_a64_gc_any_nonentry_bparams_p(al_tail(blks), true);
     }
-  }
-}
-
-// local
-[[nodiscard]] XaiStrSet xav_a64_gc_bparam_fix_close(auto blks, XaiStrSet fvars) {
-  const auto rest = al_if(al_is_pair(blks), [&]() { return al_tail(blks); }, [&]() { return nullptr; });
-  if (!xav_a64_gc_any_bparams_p(rest)) {
-    return fvars;
   } else {
-    return xav_a64_gc_bparam_fix_loop(
-      rest,
-      xav_a64_gc_collect_bparam_edges(blks, {}),
-      fvars,
-      int64_t{8}
-    );
+    return xav_a64_gc_any_nonentry_bparams_p(al_tail(blks), seen_entry);
   }
 }
 
@@ -5603,11 +5519,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto old = al_if(al_is_str(fnm), [&]() { return al_map_get_or(cand, fnm, int64_t{0}); }, [&]() { return int64_t{0}; });
       if (old > int64_t{0}) {
         const auto blks = al_tail(al_tail(al_tail(al_tail(f))));
-        const auto fvars0 = xav_a64_gc_fn_fix_vars_blks(
+        const auto fvars = xav_a64_gc_fn_fix_vars_blks(
           blks,
           xav_a64_gc_fn_fix_vars_params(al_nth(int64_t{2}, f), AlMap{})
         );
-        const auto fvars = xav_a64_gc_bparam_fix_close(blks, fvars0);
         const auto nm = (old & xav_a64_gc_fn_rets_fix_mask(blks, fvars, cand, old));
         return xav_a64_gc_gfp_fixret_pass(
           al_tail(afns),
