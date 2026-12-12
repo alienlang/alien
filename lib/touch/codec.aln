@@ -528,9 +528,9 @@
   (def encode-ambp-admitted ((profile i64) (pkt AmbpPacket)) -> (res/Result str i64)
     (encode-ambp-in profile t pkt -1))
 
-  ;; Fast-path encode with pre-counted op length n (avoids walking ops twice).
+  ;; Fast-path encode with pre-counted op length n (caller must pass n == (len ops); negative or mismatched n fails closed).
   (def encode-ambp-admitted-n ((profile i64) (pkt AmbpPacket) (n i64)) -> (res/Result str i64)
-    (encode-ambp-in profile t pkt n))
+    (if (< n 0) (res/Err (p/AM-ERR-INVALID)) (encode-ambp-in profile t pkt n)))
 
   ;; Encode an AmbpPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMBP v1 buffer.
   (def encode-ambp ((pkt AmbpPacket)) -> (res/Result str i64)
