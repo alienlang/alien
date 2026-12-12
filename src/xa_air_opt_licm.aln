@@ -524,8 +524,11 @@
          (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (not (vec-ref cx 5)) (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)))
-         (vl-p (and (not (vec-ref cx 11)) (equal op "l.load") (equal dty "i64")
-                    (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))))
+         (vl-p (and (equal op "l.load") (equal dty "i64")
+                    (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
+                    (or (not (vec-ref cx 11))
+                        (and (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
+                             (equal (xa-air-v-op-arg1 (nth 2 args)) 6)))))
          (clx-p (and (equal op "l.loadx") (equal dty "i8")
                      (not (xa-air-opt-licm-tag-p (xa-air-inst-attrs ins) "volatile"))
                      (xa-air-opt-licm-cstr-loadx-ok-p args cx))))
@@ -1239,35 +1242,22 @@
     ((null bids) t)
     (t (xa-air-opt-licm-small-p (cdr bids) bm (fx+ nb 1) (fx+ ni (vec-len (get bm (car bids))))))))
 
-;; The moved list without its optional instructions and every later instruction reading a dropped value.
+;; The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents.
 (def xa-air-opt-licm-drop-opt (us opt dropped acc)
   (if (null us)
     (reverse acc)
     (let* ((ins (car us))
            (dn (nth 0 (car (xa-air-inst-dsts ins))))
-           (drop (or (has opt dn) (xa-air-opt-licm-uses-dropped-p ins dropped))))
+           (slen-p (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.load")
+                        (let ((as (xa-air-inst-args ins)))
+                          (and (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
+                               (equal (xa-air-v-op-arg1 (nth 2 as)) 6)))))
+           (drop (or (and (has opt dn) (not slen-p)) (xa-air-opt-licm-uses-dropped-p ins dropped))))
       (xa-air-opt-licm-drop-opt (cdr us) opt (if drop (put dropped dn t) dropped) (if drop acc (cons ins acc))))))
-
-;; True when `us` contains at most 2 optional `dconst` LUTs (prevents spilling all 5 callee-saved root regs in GC loops
-;; like 4-table decoders while keeping 1-2 LUT loops like Base64 encode & pair-find hoisted).
-(def- xa-air-opt-licm-cnt-opt-dconst (us opt (acc i64)) -> i64
-  (if (null us) acc
-    (let* ((ins (car us)) (ds (xa-air-inst-dsts ins)) (dn (if (pairp ds) (nth 0 (car ds)) nil)))
-      (xa-air-opt-licm-cnt-opt-dconst (cdr us) opt
-        (if (and (not (null dn)) (has opt dn) (xa-air-opt-licm-dconst-p ins)) (fx+ acc 1) acc)))))
-
-;; Drop optional `dconst` instructions from `us` when a safepoint-bearing loop has > 2 optional LUTs.
-(def- xa-air-opt-licm-drop-opt-dconst (us opt dropped acc)
-  (if (null us) (reverse acc)
-    (let* ((ins (car us)) (dn (nth 0 (car (xa-air-inst-dsts ins))))
-           (drop (or (and (has opt dn) (xa-air-opt-licm-dconst-p ins))
-                     (xa-air-opt-licm-uses-dropped-p ins dropped))))
-      (xa-air-opt-licm-drop-opt-dconst (cdr us) opt (if drop (put dropped dn t) dropped)
-        (if drop acc (cons ins acc))))))
 
 ;; Measuring half of xa-air-opt-licm-budget for a small loop.
 (def xa-air-opt-licm-budget-measure (us groups subst opt bids bm cx)
-  (let* ((us0 (if (and (vec-ref cx 5) (fx> (xa-air-opt-licm-cnt-opt-dconst us opt 0) 2))
+  (let* ((us0 (if (and (vec-ref cx 5) (fx> (xa-air-opt-licm-cnt-opt-dconst us opt (map)) 2))
                 (xa-air-opt-licm-drop-opt-dconst us opt (map) nil)
                 us))
          (valtbl (vec-ref cx 3))
