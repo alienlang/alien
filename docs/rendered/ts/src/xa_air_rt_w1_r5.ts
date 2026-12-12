@@ -769,8 +769,7 @@ function xaAirRtW1r5Pal8RowsRoutine(): unknown {
                           sym("dp"),
                           [sym("+"), sym("rp"), 1n],
                           sym("pp"),
-                          sym("rb"),
-                          sym("hd")
+                          sym("rb")
                         ],
                         0n
                       ],

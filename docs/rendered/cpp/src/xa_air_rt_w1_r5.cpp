@@ -1264,8 +1264,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                           al_sym("dp"),
                           sexp(al_sym("+"), al_sym("rp"), int64_t{1}),
                           al_sym("pp"),
-                          al_sym("rb"),
-                          al_sym("hd")
+                          al_sym("rb")
                         ),
                         int64_t{0}
                       ),

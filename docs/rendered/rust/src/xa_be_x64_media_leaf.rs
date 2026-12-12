@@ -3632,21 +3632,6 @@ fn xa_r5v_idct_one_onto(acc: Val) -> Val {
         mov_rm32(0, 6, 0),
         movq_xr(0, 0)
     );
-    let a2 = xa_asm(
-        xa_r4x_raw(a1, vec![102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
-        movq_rx(0, 0),
-        mov_mr32(6, 0, 0),
-        add_rr(6, 15),
-        sub_ri(9, 1),
-        jcc("ne", "Lr5vi_dclp"),
-        add_ri(4, 64),
-        ret(),
-        label("Lr5vi_full"),
-        movdqu_xm(0, 10, 0),
-        movdqu_xm(2, 10, 16),
-        movdqa_xx(4, 0),
-        movdqa_xx(5, 0)
-    );
     let a2s = xa_asm(
         xa_r4x_raw(a1, vec![102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
         movq_rx(0, 0),
@@ -3664,7 +3649,7 @@ fn xa_r5v_idct_one_onto(acc: Val) -> Val {
         mov_ri(0, 134154239),
         movq_xr(6, 0),
         pshufd_xxi(6, 6, 0),
-        mov_ri(0, -134154239),
+        mov_ri(0, -134088703),
         movq_xr(7, 0),
         pshufd_xxi(7, 7, 0)
     );
@@ -3981,7 +3966,7 @@ fn xa_r5v_idct_one_onto(acc: Val) -> Val {
         mov_rm32(0, 3, 0),
         movq_xr(6, 0)
     );
-    let a2_2 = xa_asm(
+    let a2 = xa_asm(
         xa_r4x_raw(a2z4, vec![102, 15, 96, 242, 102, 15, 237, 245, 102, 15, 103, 246]),
         movq_rx(0, 6),
         mov_mr32(3, 0, 0),
@@ -3996,7 +3981,7 @@ fn xa_r5v_idct_one_onto(acc: Val) -> Val {
         shl_ri(11, 1),
         add_rr(11, 10)
     );
-    let a3 = xa_asm(xa_r4x_raw(a2_2, vec![73, 15, 191, 3]), add_ri(11, 8));
+    let a3 = xa_asm(xa_r4x_raw(a2, vec![73, 15, 191, 3]), add_ri(11, 8));
     let a4 = xa_asm(xa_r4x_raw(a3, vec![73, 15, 191, 11]), add_ri(11, 8));
     let a5 = xa_asm(xa_r4x_raw(a4, vec![73, 15, 191, 19]), add_ri(11, 8));
     let a6 = xa_asm(
@@ -4086,31 +4071,25 @@ fn xa_r5v_idct_one_onto(acc: Val) -> Val {
         mov_rr(1, 12),
         add_rr(1, 0),
         sar_ri(1, 3),
-        and_ri(1, 65535),
-        mov_rr(2, 13),
-        add_rr(2, 14),
-        sar_ri(2, 3),
-        and_ri(2, 65535),
-        shl_ri(2, 16),
-        or_rr(1, 2),
-        mov_rr(2, 13),
-        sub_rr(2, 14),
-        sar_ri(2, 3),
-        and_ri(2, 65535),
-        shl_ri(2, 32),
-        or_rr(1, 2),
-        mov_rr(2, 12),
-        sub_rr(2, 0),
-        sar_ri(2, 3),
-        and_ri(2, 65535),
-        shl_ri(2, 48),
-        or_rr(1, 2),
-        movq_xr(1, 1),
+        mov_mr32(4, 0, 1),
+        mov_rr(1, 13),
+        add_rr(1, 14),
+        sar_ri(1, 3),
+        mov_mr32(4, 4, 1),
+        mov_rr(1, 13),
+        sub_rr(1, 14),
+        sar_ri(1, 3),
+        mov_mr32(4, 8, 1),
+        mov_rr(1, 12),
+        sub_rr(1, 0),
+        sar_ri(1, 3),
+        mov_mr32(4, 12, 1),
+        movdqu_xm(1, 4, 0),
         mov_rm32(0, 3, 0),
         movq_xr(0, 0)
     );
     let a7 = xa_asm(
-        xa_r4x_raw(a6, vec![102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
+        xa_r4x_raw(a6, vec![102, 15, 107, 201, 102, 15, 96, 194, 102, 15, 237, 193, 102, 15, 103, 192]),
         movq_rx(0, 0),
         mov_mr32(3, 0, 0),
         add_rr(3, 15),
@@ -4830,22 +4809,24 @@ pub fn xa_r5x_jpeg_prog_dc_onto(acc: Val) -> Val {
         and_rr(0, 11),
         mov_rr(11, 8),
         sub_ri(11, 1),
-        shl_ri(11, 5),
+        shl_ri(11, 2),
         add_rr(11, 9),
         add_rr(11, 15),
-        mov_rm(6, 11, 0),
+        mov_rm32(6, 11, 0),
+        movsx_rr(32, 6, 6),
         cmp_rr(0, 6),
-        jcc("g", "Lr5jpd_slnx"),
-        mov_rm(2, 11, 8),
-        sub_rr(0, 2),
-        mov_rm(2, 11, 16),
+        jcc("ge", "Lr5jpd_slnx"),
+        mov_rm32(2, 11, 64),
+        movsx_rr(32, 2, 2),
         add_rr(0, 2),
+        cmp_ri(0, 0),
+        jcc("l", "Lr5jpd_rb"),
         cmp_ri(0, 255),
         jcc("a", "Lr5jpd_rb"),
         sub_rr(13, 8),
         add_rr(0, 15),
         add_rr(0, 9),
-        movzx_rm8(0, 0, 256),
+        movzx_rm8(0, 0, 128),
         jmp("Lr5jpd_sym"),
         label("Lr5jpd_slnx"),
         add_ri(8, 1),
