@@ -417,34 +417,33 @@
   (def- init-dp-row ((v !i32-vec) (j i64) (m i64)) -> !i32-vec
     (if (fx> j m) v (init-dp-row (i32-vec-set v j j) (fx+ j 1) m)))
 
-  ;; Inner column loop for Levenshtein DP row i over slice b[bo..bo+m), tracking row minimum.
-  (def- lev-col-loop ((a str) (b str) (bo i64) (i i64) (ca i64) (j i64) (jhi i64) (max-d i64)
-                      (prev !i32-vec) (curr !i32-vec) (rmin i64) (n i64) (m i64)) -> i64
-    (if (fx> j jhi)
-      (if (fx> rmin max-d)
-        (fx+ max-d 1)
-        (lev-row-loop a b bo (fx+ i 1) n m max-d curr prev))
-      (let* ((cost (if (fx= ca (byte b (fx+ bo (fx- j 1)))) 0 1))
-             (del (fx+ (i32-vec-ref prev j) 1))
-             (ins (fx+ (i32-vec-ref curr (fx- j 1)) 1))
-             (subv (fx+ (i32-vec-ref prev (fx- j 1)) cost))
-             (v (lim/min-i64 del (lim/min-i64 ins subv)))
-             (nrmin (if (fx< v rmin) v rmin))
-             ((curr1 !i32-vec) (i32-vec-set curr j v)))
-        (lev-col-loop a b bo i ca (fx+ j 1) jhi max-d prev curr1 nrmin n m))))
-
-  ;; Outer row loop for banded Levenshtein DP between a[0..n) and b[bo..bo+m).
-  (def- lev-row-loop ((a str) (b str) (bo i64) (i i64) (n i64) (m i64) (max-d i64)
-                      (prev !i32-vec) (curr !i32-vec)) -> i64
-    (if (fx> i n)
-      (i32-vec-ref prev m)
-      (let* ((inf (fx+ max-d 1))
-             (jlo (lim/max-i64 1 (fx- i max-d)))
-             (jhi (lim/min-i64 m (fx+ i max-d)))
-             ((c0 !i32-vec) (i32-vec-set curr 0 i))
-             ((c1 !i32-vec) (if (fx> jlo 1) (i32-vec-set c0 (fx- jlo 1) inf) c0))
-             ((p1 !i32-vec) (if (fx< jhi m) (i32-vec-set prev (fx+ jhi 1) inf) prev)))
-        (lev-col-loop a b bo i (byte a (fx- i 1)) jlo jhi max-d p1 c1 inf n m))))
+  ;; Single self-tail-recursive banded Levenshtein DP loop (j == 0 initializes row i; O(1) Wasm32 stack).
+  (def- lev-loop ((a str) (b str) (bo i64) (i i64) (ca i64) (j i64) (jhi i64) (max-d i64)
+                  (prev !i32-vec) (curr !i32-vec) (rmin i64) (n i64) (m i64)) -> i64
+    (cond
+      ((fx= j 0)
+       (if (fx> i n)
+         (i32-vec-ref prev m)
+         (let* ((inf (fx+ max-d 1))
+                (jlo (lim/max-i64 1 (fx- i max-d)))
+                (njhi (lim/min-i64 m (fx+ i max-d)))
+                ((c0 !i32-vec) (i32-vec-set curr 0 i))
+                ((c1 !i32-vec) (if (fx> jlo 1) (i32-vec-set c0 (fx- jlo 1) inf) c0))
+                ((p1 !i32-vec) (if (fx< njhi m) (i32-vec-set prev (fx+ njhi 1) inf) prev)))
+           (lev-loop a b bo i (byte a (fx- i 1)) jlo njhi max-d p1 c1 inf n m))))
+      ((fx> j jhi)
+       (if (fx> rmin max-d)
+         (fx+ max-d 1)
+         (lev-loop a b bo (fx+ i 1) 0 0 0 max-d curr prev 0 n m)))
+      (t
+       (let* ((cost (if (fx= ca (byte b (fx+ bo (fx- j 1)))) 0 1))
+              (del (fx+ (i32-vec-ref prev j) 1))
+              (ins (fx+ (i32-vec-ref curr (fx- j 1)) 1))
+              (subv (fx+ (i32-vec-ref prev (fx- j 1)) cost))
+              (v (lim/min-i64 del (lim/min-i64 ins subv)))
+              (nrmin (if (fx< v rmin) v rmin))
+              ((curr1 !i32-vec) (i32-vec-set curr j v)))
+         (lev-loop a b bo i ca (fx+ j 1) jhi max-d prev curr1 nrmin n m)))))
 
   ;; Bounded Levenshtein edit distance between a and slice b[bo..bo+m), returning exact distance if <= max-d else max-d + 1.
   (def- edit-dist-slice ((a str) (b str) (bo i64) (m i64) (max-d i64)) -> i64
@@ -459,7 +458,7 @@
         (t
          (let (((r0 !i32-vec) (init-dp-row (i32-vec-make (fx+ m 1) (fx+ max-d 1)) 0 m))
                ((r1 !i32-vec) (i32-vec-make (fx+ m 1) (fx+ max-d 1))))
-           (lev-row-loop a b bo 1 n m max-d r0 r1))))))
+           (lev-loop a b bo 1 0 0 0 max-d r0 r1 0 n m))))))
 
   ;; Exact bounded Levenshtein edit distance between strings a and b (returns max-d + 1 if distance > max-d).
   (def edit-distance-bounded ((a str) (b str) (max-d i64)) -> i64
