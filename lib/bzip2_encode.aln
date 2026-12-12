@@ -15,9 +15,11 @@
            (fxor (fxshl (fxand (fxshr ,x 8) 255) 16) (fxshl (fxand ,x 255) 24))))
 
   ;; Cold per-block state carried across header/table/data writer stages so hot loops stay register-lean.
-  (struct BlockPlan (src str) (next-p i64) (span i64) (crc i64) (tab i32-vec)
-                    (used i32-vec) (syms i32-vec) (nsyms i64) (sel str)
+  (struct BlockPlan (used i32-vec) (syms i32-vec) (nsyms i64) (sel str)
                     (lens i32-vec) (codes i32-vec) (groups i64) (alpha i64))
+
+  ;; Completed block or header byte chunk plus carry-over MSB bit reservoir for O(1)-stack multi-block streaming.
+  (struct BlockOut (bytes str) (bb i64) (bc i64))
 
   ;; Cold helper emitting a big-endian 32-bit word into dst so with-bits macro sites stay tiny in Wasm32.
   (def- push-be32 ((dst !strbuf) (w i64)) -> !strbuf
@@ -89,16 +91,14 @@
             (mtf-symbols s (fx+ p 1) slen (fx+ j 1) 0 b eob m1 (i32-vec-set s1 j (fx+ rank 1))))))))
 
   ;; Direct self-tail-recursive Huffman data writer across all 50-symbol windows (O(1) stack on Wasm32).
-  (def- write-data ((bp BlockPlan) (syms i32-vec) (i i64) (wend i64) (end i64) (base i64)
+  (def- write-data ((syms i32-vec) (i i64) (wend i64) (end i64) (base i64)
                     (lens i32-vec) (codes i32-vec) (sel str) (alpha i64) (sp i64)
-                    (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+                    (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result BlockOut str)
     (cond
-      ((fx= i end)
-       (encode-blocks (blockplan-src bp) (blockplan-next-p bp) (blockplan-span bp) (blockplan-crc bp)
-                      (blockplan-tab bp) bb bc olen cap dst))
+      ((fx= i end) (res/Ok (make-blockout (strbuf-to-str dst) bb bc)))
       ((fx= i wend)
        (let ((q (b/min-size (fx+ i 50) end)) (nbase (fx* alpha (byte sel sp))))
-         (write-data bp syms i q end nbase lens codes sel alpha (fx+ sp 1) bb bc olen cap dst)))
+         (write-data syms i q end nbase lens codes sel alpha (fx+ sp 1) bb bc olen cap dst)))
       (t
        (let* ((j (fx+ base (i32-vec-ref syms i)))
               (w (i32-vec-ref lens j))
@@ -106,20 +106,20 @@
               (bc1 (fx+ bc w)))
          (cond
            ((fx< bc1 32)
-            (write-data bp syms (fx+ i 1) wend end base lens codes sel alpha sp bb1 bc1 olen cap dst))
+            (write-data syms (fx+ i 1) wend end base lens codes sel alpha sp bb1 bc1 olen cap dst))
            ((fx> (fx+ olen 4) cap) (res/Err "bzip2: output exceeds limit"))
            (t
             (let* ((sh (fx- bc1 32)) (word (fxand (fxshr bb1 sh) 4294967295))
                    (nb (if (fx= sh 0) 0 (fxand bb1 (fx- (fxshl 1 sh) 1)))))
-              (write-data bp syms (fx+ i 1) wend end base lens codes sel alpha sp nb sh (fx+ olen 4) cap
+              (write-data syms (fx+ i 1) wend end base lens codes sel alpha sp nb sh (fx+ olen 4) cap
                           (strbuf-push-u32! dst (bswap32 word))))))))))
 
   ;; Direct self-tail-recursive Huffman length-table delta writer across all groups (O(1) stack on Wasm32).
   (def- write-tables ((bp BlockPlan) (lens i32-vec) (i i64) (tend i64) (total i64) (alpha i64) (now i64)
-                      (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+                      (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result BlockOut str)
     (cond
       ((fx= i total)
-       (write-data bp (blockplan-syms bp) 1 1 (fx+ (blockplan-nsyms bp) 1) 0
+       (write-data (blockplan-syms bp) 1 1 (fx+ (blockplan-nsyms bp) 1) 0
                    lens (blockplan-codes bp) (blockplan-sel bp) alpha 0 bb bc olen cap dst))
       ((fx= i tend)
        (let ((start (i32-vec-ref lens i)))
@@ -140,7 +140,7 @@
 
   ;; Serializes unary selector MTF ranks, then writes the Huffman length tables.
   (def- write-selectors ((bp BlockPlan) (sel str) (p i64) (mtf !u8-vec)
-                         (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+                         (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result BlockOut str)
     (if (fx= p (len sel))
       (let ((alpha (blockplan-alpha bp)))
         (write-tables bp (blockplan-lens bp) 0 0 (fx* (blockplan-groups bp) alpha) alpha 0 bb bc olen cap dst))
@@ -151,7 +151,7 @@
 
   ;; Writes the nonempty 16-bit alphabet bitmap groups, then emits group/selector counts and selectors.
   (def- write-map ((bp BlockPlan) (used i32-vec) (i i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf))
-    -> (res/Result str str)
+    -> (res/Result BlockOut str)
     (if (fx= i 17)
       (let ((sel (blockplan-sel bp)))
         (with-bits bb bc olen cap dst (blockplan-groups bp) 3 b1 c1 o1 d1
@@ -165,16 +165,16 @@
 
   ;; Emits a short fixed sequence of packed (code << 6 | width) header fields using one shared with-bits loop.
   (def- write-hdr-seq ((bp BlockPlan) (hdr i64-vec) (i i64) (n i64) (eos bool)
-                       (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+                       (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result BlockOut str)
     (if (fx= i n)
-      (if eos (finish-stream bb bc olen cap dst) (write-map bp (blockplan-used bp) 1 bb bc olen cap dst))
+      (if eos (res/Ok (make-blockout (strbuf-to-str dst) bb bc)) (write-map bp (blockplan-used bp) 1 bb bc olen cap dst))
       (let* ((item (i64-vec-ref hdr i)) (code (fxshr item 6)) (w (fxand item 63)))
         (with-bits bb bc olen cap dst code w b1 c1 o1 d1
           (write-hdr-seq bp hdr (fx+ i 1) n eos b1 c1 o1 cap d1)))))
 
-  ;; Prepares one Bzip2 block (RLE1 -> cyclic BWT -> SIMD MTF -> SWAR Huffman) and streams its header and payload.
-  (def- encode-block ((s str) (p i64) (end i64) (span i64) (crc i64) (check i64) (tab i32-vec)
-                      (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+  ;; Prepares one Bzip2 block (RLE1 -> cyclic BWT -> SIMD MTF -> SWAR Huffman) and returns its encoded chunk and bit carry.
+  (def- encode-block ((s str) (p i64) (end i64) (check i64)
+                      (bb i64) (bc i64) (olen i64) (cap i64)) -> (res/Result BlockOut str)
     (let* ((bw-data (bwt/forward (rle/encode s p end))) (data (bwt/bwt-data bw-data)) (dlen (len data))
            (used (map-used data 0 dlen (i32-vec-make 17 0)))
            (letters (count-used used 1 0))
@@ -182,7 +182,7 @@
            (alpha (fx+ letters 2))
            (syms (mtf-symbols data 0 dlen 1 0 (u8-vec-ref mtf 0) (fx+ letters 1) mtf (i32-vec-make (fx+ dlen 2) 0)))
            (n (i32-vec-ref syms 0)) (model (h/fit syms n alpha))
-           (bp (make-blockplan s end span (bits/combine crc check) tab used syms n
+           (bp (make-blockplan used syms n
                                (h/model-selectors model) (h/model-lengths model) (h/model-codes model)
                                (h/model-groups model) alpha))
            (magic (bits/block-magic))
@@ -193,8 +193,9 @@
            ((hdr !i64-vec) (i64-vec-set hdr 3 (fxor (fxshl (fxand check 65535) 6) 16)))
            ((hdr !i64-vec) (i64-vec-set hdr 4 1))
            ((hdr !i64-vec) (i64-vec-set hdr 5 (fxor (fxshl (bwt/bwt-orig bw-data) 6) 24)))
-           ((hdr !i64-vec) (i64-vec-set hdr 6 (fxor (fxshl (i32-vec-ref used 0) 6) 16))))
-      (write-hdr-seq bp hdr 0 7 nil bb bc olen cap dst)))
+           ((hdr !i64-vec) (i64-vec-set hdr 6 (fxor (fxshl (i32-vec-ref used 0) 6) 16)))
+           (init (b/min-size (fx- cap olen) (fx+ 64 (fxshr (fx- end p) 1)))))
+      (write-hdr-seq bp hdr 0 7 nil bb bc olen cap (strbuf-new init))))
 
   ;; Flushes final whole bytes and zero-padded tail byte directly to a zero-copy frozen result string.
   (def- finish-stream ((bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
@@ -209,22 +210,34 @@
       ((fx> (fx+ olen 1) cap) (res/Err "bzip2: output exceeds limit"))
       (t (res/Ok (strbuf-to-str (strbuf-push-byte! dst (fxshl bb (fx- 8 bc))))))))
 
-  ;; Streams all blocks and the EOS marker+CRC directly into dst, enforcing cap throughout.
+  ;; Streams all blocks and the EOS marker+CRC via strict self-tail-recursion (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- encode-blocks ((s str) (p i64) (span i64) (crc i64) (tab i32-vec)
                        (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
     (if (fx= p (len s))
       (let* ((magic (bits/eos-magic)) (empty (i32-vec-make 0 0))
-             (bp (make-blockplan s p span crc tab empty empty 0 "" empty empty 0 0))
+             (bp (make-blockplan empty empty 0 "" empty empty 0 0))
              ((hdr !i64-vec) (i64-vec-make 4 0))
              ((hdr !i64-vec) (i64-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
              ((hdr !i64-vec) (i64-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
              ((hdr !i64-vec) (i64-vec-set hdr 2 (fxor (fxshl (fxshr crc 16) 6) 16)))
              ((hdr !i64-vec) (i64-vec-set hdr 3 (fxor (fxshl (fxand crc 65535) 6) 16))))
-        (write-hdr-seq bp hdr 0 4 t bb bc olen cap dst))
+        (match (write-hdr-seq bp hdr 0 4 t bb bc olen cap (strbuf-new 16))
+          ((res/Err e) (res/Err e))
+          ((res/Ok bo)
+           (let ((chunk (blockout-bytes bo)))
+             (finish-stream (blockout-bb bo) (blockout-bc bo) (fx+ olen (len chunk)) cap
+                            (strbuf-push-str! dst chunk))))))
       (let ((end (b/min-size (len s) (fx+ p span))))
         (if (fx> (fx+ olen 10) cap)
           (res/Err "bzip2: output exceeds limit")
-          (encode-block s p end span crc (bits/crc32 s p end tab) tab bb bc olen cap dst)))))
+          (let ((check (bits/crc32 s p end tab)))
+            (match (encode-block s p end check bb bc olen cap)
+              ((res/Err e) (res/Err e))
+              ((res/Ok bo)
+               (let ((chunk (blockout-bytes bo)))
+                 (encode-blocks s end span (bits/combine crc check) tab
+                                (blockout-bb bo) (blockout-bc bo) (fx+ olen (len chunk)) cap
+                                (strbuf-push-str! dst chunk))))))))))
 
   ;; Emits one Bzip2 stream; level controls the format-advertised BWT block size.
   (def encode ((s str) (level i64) (options lim/CodecLimits)) -> (res/Result str str)
