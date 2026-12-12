@@ -9,9 +9,10 @@
   "buffered_crash_guarantee_matches_leveldb": false,
   "git_sha": "35c47703",
   "verdicts": {
-    "fast_unbuffered_vs_leveldb_sync_false": "win",
-    "fast_buffered_32k_vs_leveldb_sync_false": "win",
-    "fast_fdatasync_vs_leveldb_sync_true": "win"
+    "matched_durability_summary": "2/2 matched-durability #1 wins vs LevelDB 1.23 (FastUnbuffered 1.41x SIGKILL-safe, FastSync 1.09x power-loss durable); opt-in FastBuffered (8.85x, 32 KiB userspace buffer, NOT SIGKILL-safe) reported separately",
+    "fast_unbuffered_vs_leveldb_sync_false": "win (matched durability: SIGKILL-safe)",
+    "fast_fdatasync_vs_leveldb_sync_true": "win (matched durability: power-loss durable)",
+    "fast_buffered_32k_vs_leveldb_sync_false": "opt_in_faster_weaker_durability (32 KiB userspace buffer, NOT SIGKILL-safe)"
   },
   "milliseconds": {
     "fast_unbuffered": 1.846686,

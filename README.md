@@ -81,7 +81,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#6-database-aliendb">6. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="docs/ALIEN-DB-MOBILE-GUIDE.md">Mobile</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a> · <a href="docs/assets/alien-db-mobile-showcase.gif">Mobile GIF</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
-      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>32.6 KiB</strong> lite Wasm (10.09x smaller than sql.js), <strong>1.62x</strong> LMDB 10M mmap load, <strong>434</strong> public Lean proofs.
+      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>32.6 KiB</strong> lite Wasm (10.08x smaller than sql.js), <strong>1.62x</strong> LMDB 10M mmap load, <strong>434</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -737,7 +737,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 6. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 63 modules: 27 core/lite + 36 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.09x` smaller than `sql.js`; `82.4 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules: 27 core/lite + 36 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -750,8 +750,8 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **5.8x** faster 1M columnar aggregation than DuckDB (**1.38** vs `7.96 ms`, `6.9x` faster than LMDB)
   - **55x** faster BM25 full-text search than FTS5
   - **1.39x** faster vector search than `hnswlib`
-  - **3/3 sweep** over SQLite 3.54.1 on `JSONB` GIN queries (`537` vs `604 ns` nested, `1,009` vs `3,850 ns` array, `473` vs `604 ns` composite, `61 ns` prepared key)
-  - **8.85x** faster buffered KV WAL (`db.wal_fast`) than LevelDB 1.23 (`0.295` vs `2.612 ms`; `1.41x` faster unbuffered `1.847 ms`, `1.09x` faster single-txn `FastSync` `fdatasync` `5,242.6` vs `5,729.8 ms`)
+  - **3/3 sweep** over SQLite 3.54.1 on `JSONB` GIN queries (`595` vs `616 ns` nested, `1,172` vs `4,150 ns` array, `465` vs `616 ns` composite, `48 ns` prepared key)
+  - **2/2 matched-durability `#1` KV WAL (`db.wal_fast`)** vs LevelDB 1.23 (`1.41x` faster `SIGKILL`-safe unbuffered `1.847` vs `2.612 ms`, `1.09x` faster power-loss durable `FastSync` `5,242.6` vs `5,729.8 ms`; opt-in `FastBuffered` `0.295 ms` = `8.85x`, 32 KiB userspace buffer, not `SIGKILL`-safe)
   - **3.38x-3.56x** faster 100-row Wasm WAL commit persist than a `sql.js` export (`4.24` / `1.84 ms`), with **4x** faster single-buffer `ADBW` v3 checkpoint codec (`4.89 ms`)
 - **Machine-checked safety & crash resilience:**
   - **434 public machine-checked proofs** (zero unproven gaps):
@@ -769,8 +769,8 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and exactly-once change streams (**51.7k events/s**)
 - **Built for anything from mobile apps to web-scale services:**
   - **Mobile & browser core (27-module lite profile, crash-safe Wasm WAL):**
-    - **32.6 KiB** gzipped `wasm32` (`33,341 B`, `10.09x` smaller than `sql.js`, `1.0 MiB` startup, zero JS glue; **82.4 KiB** full multimodal)
-    - **177.4 KiB** gzipped arm64 Darwin / **181.5 KiB** AArch64 Linux C-ABI
+    - **32.6 KiB** gzipped `wasm32` (`33,387 B`, `10.08x` smaller than `sql.js`, `1.0 MiB` startup, zero JS glue; **82.3 KiB** full multimodal)
+    - **177.5 KiB** gzipped arm64 Darwin / **181.5 KiB** AArch64 Linux C-ABI
   - **Opt-in extensions:** **36** modular extensions (Wasm WAL, online vacuum, HTAP deltas, encrypted backups, distributed joins, change streams, and AI memory)
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**2.8k-3.4k q/s** on 8 shards; **52.5k TPS** keep-alive mTLS async pool)
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service and an offline-first Wasm ledger for Node and Bun, both run in CI.
@@ -804,14 +804,14 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 - **Vector, Full-Text & JSONB**
   - **HNSW (10k x 128-d top-10):** AlienDB **23,528 QPS** vs `hnswlib` `16,866 QPS`
   - **BM25 (1-term top-10, 20k docs):** AlienDB **312,379 QPS** vs SQLite3 FTS5 `5,682 QPS`
-  - **JSONB GIN `@>` (10k docs, nested):** AlienDB **537 ns** vs SQLite3 3.54.1 `604 ns` (covering expr index) / `2,004 ns` (`json_tree`)
-  - **JSONB GIN `@>` (10k docs, array):** AlienDB **1,009 ns** vs SQLite3 3.54.1 `3,850 ns` (`json_tree`)
-  - **JSONB GIN `@>` (10k docs, composite):** AlienDB **473 ns** (`61 ns` prepared key) vs SQLite3 3.54.1 `604 ns`
+  - **JSONB GIN `@>` (10k docs, nested):** AlienDB **595 ns** vs SQLite3 3.54.1 `616 ns` (covering expr index) / `2,106 ns` (`json_tree`)
+  - **JSONB GIN `@>` (10k docs, array):** AlienDB **1,172 ns** vs SQLite3 3.54.1 `4,150 ns` (`json_tree`)
+  - **JSONB GIN `@>` (10k docs, composite):** AlienDB **465 ns** (`48 ns` prepared key) vs SQLite3 3.54.1 `616 ns`
 - **Distributed RPC & Edge `wasm32`**
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
-  - **`wasm32` 10k packed load (16 MiB nursery):** AlienDB lite **9.40 ms** (Node) / **8.54 ms** (Bun), `32.6 KiB` gzipped (`10.09x` smaller than `sql.js`)
+  - **`wasm32` 10k packed load (16 MiB nursery):** AlienDB lite **9.40 ms** (Node) / **8.54 ms** (Bun), `32.6 KiB` gzipped (`10.08x` smaller than `sql.js`)
 
-*Identical datasets, 3- to 9-run medians. Verified architectural ceilings: unbuffered single-row 1M load pays WAL-before-page `fdatasync` on dirty eviction (`1,712.4` vs RocksDB `1,334.8 ms`; `pager-open-wb` wins at `1,062.4 ms`), single-txn relational `t2_sync` on shared btrfs is dominated by 2,000 individual `fdatasync` calls (`5,847.2` vs RocksDB `4,830.1` / LevelDB `5,126.2 ms`; 50-txn group commit `gc50` takes `101.7 ms`, while dedicated `db.wal_fast` `FastSync` beats LevelDB `5,242.6` vs `5,729.8 ms`), 10M pool VmHWM reflects Alien's 2-space copying GC (`158` vs RocksDB `47 MiB` for `27.9 MB` live state), Wasm `single_row` commits 10k immutable MVCC snapshots vs 1 SQLite transaction, and Wasm WAL reload validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide).*
+*Identical datasets, 3- to 9-run medians. Documented losses & verified ceilings: unbuffered single-row 1M load is a documented loss (`1,712.4` vs RocksDB `1,334.8 ms`; `wb_single`, `mmap`, `batch`, and `wb_batch` all win `#1` at `1,052-1,307 ms`), single-txn relational `t2_sync` on shared btrfs is dominated by 2,000 individual `fdatasync` calls (`5,847.2` vs RocksDB `4,830.1` / LevelDB `5,126.2 ms`; 50-txn group commit `gc50` takes `101.7 ms`, while dedicated `db.wal_fast` `FastSync` beats LevelDB `5,242.6` vs `5,729.8 ms`), 10M pool VmHWM reflects Alien's 2-space copying GC (`158` vs RocksDB `47 MiB` for `27.9 MB` live state), Wasm `single_row` runs 10k separate persistent immutable MVCC transactions vs 1 mutable SQLite transaction, and Wasm WAL reload validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide).*
 
 </details>
 
