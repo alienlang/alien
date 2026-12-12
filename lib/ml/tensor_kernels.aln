@@ -202,19 +202,55 @@
             ((and (not na) (not (f64= fa fb))) (if desc-p (f64> fa fb) (f64< fa fb)))
             (t (fx< ia ib)))))))
 
-  ;; Stable insertion sort over small/medium list of (val . idx) pairs.
-  (def- eval-insert-sorted ((item any) (xs (list any)) (dt sym) (desc-p bool)) -> (list any)
-    (cond
-      ((null xs) (list item))
-      ((eval-sort-less-p item (car xs) dt desc-p) (cons item xs))
-      (t (cons (car xs) (eval-insert-sorted item (cdr xs) dt desc-p)))))
+  ;; Prepends reversed prefix rev onto tail in O(1) stack.
+  (def- eval-rev-append ((rev (list any)) (tail (list any))) -> (list any)
+    (if (null rev) tail (eval-rev-append (cdr rev) (cons (car rev) tail))))
 
-  ;; Collects axis slice items (val . idx) into sorted order.
+  ;; Tail-recursive stable merge of two sorted (val . idx) runs under eval-sort-less-p.
+  (def- eval-merge-sorted ((a (list any)) (b (list any)) (dt sym) (desc-p bool) (acc (list any))) -> (list any)
+    (cond
+      ((null a) (eval-rev-append acc b))
+      ((null b) (eval-rev-append acc a))
+      ((eval-sort-less-p (car a) (car b) dt desc-p)
+       (eval-merge-sorted (cdr a) b dt desc-p (cons (car a) acc)))
+      (t (eval-merge-sorted a (cdr b) dt desc-p (cons (car b) acc)))))
+
+  ;; Seeds bottom-up merge sort with 2-element ordered runs in O(1) stack.
+  (def- eval-make-sort-runs ((xs (list any)) (dt sym) (desc-p bool) (acc (list (list any)))) -> (list (list any))
+    (cond
+      ((null xs) acc)
+      ((null (cdr xs)) (cons xs acc))
+      (t
+       (let ((a (car xs)) (b (car (cdr xs))))
+         (eval-make-sort-runs (cdr (cdr xs)) dt desc-p
+                              (cons (if (eval-sort-less-p a b dt desc-p) (list a b) (list b a)) acc))))))
+
+  ;; Pairwise merges adjacent sorted runs in one bottom-up pass (O(1) stack).
+  (def- eval-merge-runs-pass ((runs (list (list any))) (dt sym) (desc-p bool) (acc (list (list any))))
+    -> (list (list any))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t
+       (eval-merge-runs-pass (cdr (cdr runs)) dt desc-p
+                             (cons (eval-merge-sorted (car runs) (car (cdr runs)) dt desc-p nil) acc)))))
+
+  ;; Bottom-up merge sort over (val . idx) runs (strictly O(1) call stack under --wasm-no-tail-call).
+  (def- eval-merge-runs-all ((runs (list (list any))) (dt sym) (desc-p bool)) -> (list any)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (eval-merge-runs-all (eval-merge-runs-pass runs dt desc-p nil) dt desc-p))))
+
+  ;; Collects axis slice items (val . idx) and sorts them stably in O(N log N) time and O(1) stack.
   (def- eval-argsort-slice ((pv any) (base i64) (a i64) (alen i64) (inner i64) (dt sym) (desc-p bool) (acc (list any))) -> (list any)
     (if (fx>= a alen)
-      acc
+      (let ((items (reverse acc)))
+        (if (or (null items) (null (cdr items)))
+          items
+          (eval-merge-runs-all (eval-make-sort-runs items dt desc-p nil) dt desc-p)))
       (let ((item (cons (pvec-ref pv (fx+ base (fx* a inner))) a)))
-        (eval-argsort-slice pv base (fx+ a 1) alen inner dt desc-p (eval-insert-sorted item acc dt desc-p)))))
+        (eval-argsort-slice pv base (fx+ a 1) alen inner dt desc-p (cons item acc)))))
 
   ;; Writes sorted axis indices back into dst.
   (def- eval-argsort-write ((sorted (list any)) (base i64) (a i64) (inner i64) (dst any)) -> any

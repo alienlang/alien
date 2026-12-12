@@ -980,6 +980,12 @@
                       (print "M7b-8: regression (Hunter 2) non-aligned N=7,13 FlashAttention fwd/bwd...")
                       (test-flash-nonaligned-one 7 700)
                       (test-flash-nonaligned-one 13 1300)
+                      (assert-eq "flash-attn-fwd-grid ceil-div near 2^60-1"
+                                 '(18014398509481984 1 1)
+                                 (fa/flash-attn-fwd-grid 1 1152921504606846975 64))
+                      (assert-eq "flash-attn-bwd-grid ceil-div near 2^60-1"
+                                 '(18014398509481984 1 1)
+                                 (fa/flash-attn-bwd-grid 1 1152921504606846975 64))
                       0))))))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))

@@ -75,7 +75,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Runs pure CPU tests for regex DFA, JSON Schema DFA, tool schema, token indexing, and multi-schema packing.
-(def test-compiler! () !io
+(def test-compiler! () (!io !fs !fs-ro !exec)
   (let* ((d-re (must "re1" (sd/sd-compile-regex "^[A-Z]{3}-[0-9]{4}(-[a-z]+)?$")))
          (d-ip (must "re-ip" (sd/sd-compile-regex "((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")))
          (sc-prof (cat "{\"type\":\"object\",\"required\":[\"name\",\"age\",\"active\",\"role\",\"addr\",\"tags\"],"
@@ -131,7 +131,35 @@
       (check! "A4 token indexer, Jump-Forward literal injection & multi-schema packer"
               (and (not (null jp0)) (equal (car jp0) (list 0))
                    (not (null jp1)) (equal (car jp1) (list 4))
-                   (fx= (sd/sd-idx-get pk 'num-states) (fx+ (sd/sd-idx-get i1 'num-states) (sd/sd-idx-get i2 'num-states))))))))
+                   (fx= (sd/sd-idx-get pk 'num-states) (fx+ (sd/sd-idx-get i1 'num-states) (sd/sd-idx-get i2 'num-states)))))
+      ;; Hardening regressions: 61-bit quantifier/vocab-id wrap and regex/schema nesting depth caps
+      (test-compiler-hardening!))))
+
+;; Builds a string repeating s n times in O(1) stack.
+(def rep-str-loop (s n acc)
+  (if (fx<= n 0) (bytes-concat acc) (rep-str-loop s (fx- n 1) (cons s acc))))
+
+;; Builds a depth-nested oneOf JSON Schema map in O(1) stack.
+(def nest-oneof-loop (d cur)
+  (if (fx<= d 0) cur (nest-oneof-loop (fx- d 1) (map "oneOf" (vec cur)))))
+
+;; Verifies 61-bit fixnum wrap guards in parse-dec / jint and nesting depth caps in regex / schema compilers.
+(def test-compiler-hardening! () (!io !fs !fs-ro !exec)
+  (let* ((r-wrap (sd/sd-compile-regex "a{2305843009213693953}"))
+         (pat-deep (cat (rep-str-loop "(" 200 nil) "a" (rep-str-loop ")" 200 nil)))
+         (r-deep (sd/sd-compile-regex pat-deep))
+         (sc-deep (nest-oneof-loop 80 (map "type" "integer")))
+         (r-sre (sd/sd-schema->regex sc-deep))
+         (r-sdfa (sd/sd-compile-schema sc-deep))
+         (tmp (sh/mktemp-dir "sd-hardening"))
+         (tp (cat tmp "/tok.json"))
+         (_w (write-file tp "{\"model\":{\"vocab\":{\"a\":1,\"evil\":2305843009213693953}},\"added_tokens\":[]}"))
+         (r-jint (sd/sd-load-vocab-hf tp))
+         (_rm (sh/rm-rf tmp)))
+    (check! "A5 parse-dec 61-bit wrap rejected" (eq (car r-wrap) 'err))
+    (check! "A6 regex nesting depth cap (> 128)" (eq (car r-deep) 'err))
+    (check! "A7 schema nesting depth cap (> 64)" (and (eq (car r-sre) 'err) (eq (car r-sdfa) 'err)))
+    (check! "A8 tokenizer.json jint 61-bit wrap rejected" (eq (car r-jint) 'err))))
 
 ;; ---------------------------------------------------------------------------
 ;; B. GPU Bitmask Parity (F32 & BF16, V=128256 + V=37) & CUDA-Graph Advance

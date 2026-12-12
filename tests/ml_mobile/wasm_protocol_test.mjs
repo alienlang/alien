@@ -93,6 +93,12 @@ async function testFeatureAndDefaults() {
   assert(AmpkWasm.defaultCeilingBytes({ deviceMemory: 4 }) === 2 * GIB, 'deviceMemory=4 -> 2 GiB');
   assert(AmpkWasm.defaultCeilingBytes({ deviceMemory: 16 }) === 4 * GIB, 'deviceMemory=16 -> 4 GiB cap');
   assert(AmpkWasm.defaultCeilingBytes({}) === GIB, 'missing deviceMemory -> 1 GiB fallback');
+  // Fractional (0, 1) memoryCeiling must fail closed with AMPK_ERR_ARG (1), never floor to 0.
+  await expectCode(
+    () => AmpkWasm.instantiate({ relaxed: relaxedBytes, simd128: simdBytes }, { memoryCeiling: 0.5 }),
+    1,
+    'memoryCeiling=0.5 -> ARG'
+  );
   assert(AmpkWasm.defaultCeilingBytes(null) === GIB, 'null navigator -> 1 GiB fallback');
   const initExt = AmpkWasm.parseInitialMemoryBytes(simdBytes);
   assert(initExt >= 8 * 1024 * 1024, 'initial extent must include 8 MiB staging buffer: ' + initExt);

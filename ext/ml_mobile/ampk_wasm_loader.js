@@ -9,9 +9,10 @@ const RP=new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,123,123,123,1,123,3,2,1
 const enc=new TextEncoder(),dec=new TextDecoder();
 const mk=(c,m)=>{const e=new Error('AMPK error '+c+(m?': '+m:''));e.code=c;return e;};
 const vCeil=(v)=>{
-  if(typeof v!=='number'||!Number.isFinite(v)||v<=0||!Number.isSafeInteger(Math.floor(v)))
+  const n=typeof v==='number'&&Number.isFinite(v)?Math.floor(v):0;
+  if(n<=0||!Number.isSafeInteger(n))
     throw mk(EA,'memoryCeiling must be a positive finite integer');
-  return Math.floor(v);
+  return n;
 };
 function detectWasmTier(){
   if(typeof WebAssembly!=='object'||typeof WebAssembly.validate!=='function')return'none';
