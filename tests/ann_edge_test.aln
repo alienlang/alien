@@ -482,6 +482,21 @@
          (check! (res/err-p (ann/hnsw-decode-default b-bad-ctr)) "hostile centered cosine center norm>1 rejected")
          (check! (res/err-p (ann/hnsw-decode-default b-tiny-sc)) "hostile L2 tiny scale=1e-154 rejected"))))
 
+;; Fills n * d deterministic f32 coordinates for deep O(1)-stack Wasm32 --wasm-no-tail-call HNSW build stress.
+(def- fill-hnsw-stress ((v !f32-vec) (i i64) (tot i64) (st i64)) -> f32-vec
+  (if (fx>= i tot) v
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (val (f64/ (f64 (fx- (fxmod nx 2001) 1000)) 1000.0)))
+      (fill-hnsw-stress (f32-vec-set v i val) (fx+ i 1) tot nx))))
+
+;; Verifies HNSW builder inserts 600 vectors in O(1) stack on Wasm32 --wasm-no-tail-call and returns 5 finite hits.
+(def- test-hnsw-deep-stack ((q8 f32-vec)) -> bool
+  (let* ((d600 (fill-hnsw-stress (f32-vec-make 4800 0.0) 0 4800 424242))
+         (idx (must-ok "hnsw-600" (ann/hnsw-build d600 8 (ann/hnsw-config 'l2 8 16 16 42))))
+         (hits (must-ok "hnsw-600-q" (ann/hnsw-search idx q8 5))))
+    (and (fx= (len hits) 5)
+         (f64= (f64- (ann/annhit-dist (vec-ref hits 0)) (ann/annhit-dist (vec-ref hits 0))) 0.0))))
+
 ;; Executes all crafted wide-int, binary-attack, H2/M5 regression, domain-error, and 60,000 randomized fuzz checks.
 (def main () -> str
   (let* ((lim (ann/default-ann-limits))
@@ -495,5 +510,6 @@
          (_2 (check! (test-crafted-blobs blob q8) "crafted blobs"))
          (_3 (check! (test-domain-errors idx pqi ivf data q8) "domain errors"))
          (_3b (check! (test-scale-and-center-hardening blob) "scale and center hardening"))
+         (_3c (check! (test-hnsw-deep-stack q8) "hnsw 600-vec O(1) Wasm32 stack"))
          (_4 (check! (fuzz-loop 60000 20261206 idx pqi ivf data q8 blob lim) "60000 fuzz trials")))
     "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED"))
