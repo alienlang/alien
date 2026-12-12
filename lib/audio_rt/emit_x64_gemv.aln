@@ -248,6 +248,9 @@
                   (bb (enc/x-movsxd ba rdx rdi)))
              (enc/x-lea-rsib bb dst-r rbx rdx 4 base-off))))))
 
+  ;; Matched single-accumulator TF32x4 dot-product step operands `(r1, ix1, r2, ix2, fused)`.
+  (struct Dot4Match (r1 str) (ix1 ir/IExpr) (r2 str) (ix2 ir/IExpr) (fused bool))
+
   ;; Try emitting single-accumulator `TF32x4` dot-product loop `SFor vn n` with hoisted base pointers (0-ULP exact).
   (def- try-emit-dot4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                            (vn str) (n i64) (body (list ir/Stmt))
@@ -261,19 +264,19 @@
               (let ((acc-r (ra/LocSlot-idx sl))
                     (pr (match rhs
                           ((ir/XFma (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2) (ir/XVar a2))
-                           (if (equal a2 anm) (list r1 ix1 r2 ix2 t) nil))
+                           (if (equal a2 anm) (make-Dot4Match r1 ix1 r2 ix2 t) nil))
                           ((ir/XFBin (ir/FAdd) (ir/TF32x4)
                                      (ir/XFBin (ir/FMul) (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2))
                                      (ir/XVar a2))
-                           (if (equal a2 anm) (list r1 ix1 r2 ix2 nil) nil))
+                           (if (equal a2 anm) (make-Dot4Match r1 ix1 r2 ix2 nil) nil))
                           (_ nil))))
                 (if (null pr)
                   nil
-                  (let* ((r1 (nth 0 pr))
-                         (ix1 (nth 1 pr))
-                         (r2 (nth 2 pr))
-                         (ix2 (nth 3 pr))
-                         (fused (nth 4 pr))
+                  (let* ((r1 (Dot4Match-r1 pr))
+                         (ix1 (Dot4Match-ix1 pr))
+                         (r2 (Dot4Match-r2 pr))
+                         (ix2 (Dot4Match-ix2 pr))
+                         (fused (Dot4Match-fused pr))
                          (o1 (slab-f32-off p r1))
                          (o2 (slab-f32-off p r2))
                          (k1-p (and (fx< o1 0) (const-f32-p p r1)))

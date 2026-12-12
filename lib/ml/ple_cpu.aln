@@ -84,9 +84,10 @@
 
   ;; Converts adjacent quantile edges for col into reversed (cols, los, inv-widths) accumulators.
   (def- append-bins-loop ((col i64) (es (list f64))
-                          (cols (list i64)) (los (list f64)) (iws (list f64))) -> vec
+                          (cols (list i64)) (los (list f64)) (iws (list f64)))
+    -> (values (list i64) (list f64) (list f64))
     (if (or (null es) (null (cdr es)))
-      (vec cols los iws)
+      (values cols los iws)
       (let* ((lo (car es))
              (hi (car (cdr es)))
              (w (f64- hi lo))
@@ -97,9 +98,10 @@
   ;; Iterates over feature columns [col, d-in) fitting quantile bin edges and skipping binary columns.
   (def- fit-ple-cols-loop ((x f64-vec) (n-rows i64) (d-in i64) (n-bins i64)
                            (eps f64) (col i64)
-                           (cols (list i64)) (los (list f64)) (iws (list f64))) -> vec
+                           (cols (list i64)) (los (list f64)) (iws (list f64)))
+    -> (values (list i64) (list f64) (list f64))
     (if (fx>= col d-in)
-      (vec (reverse cols) (reverse los) (reverse iws))
+      (values (reverse cols) (reverse los) (reverse iws))
       (let* (((c0 !f64-vec) (f64-vec-make n-rows 0.0))
              (cv (extract-col-loop x c0 col d-in 0 n-rows))
              (sv (sort-f64-loop cv n-rows 1))
@@ -107,9 +109,9 @@
         ;; Skip constant or binary columns (< 3 distinct quantile edges).
         (if (fx< (length edges) 3)
           (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) cols los iws)
-          (let ((st (append-bins-loop col edges cols los iws)))
-            (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1)
-              (at st 0) (at st 1) (at st 2)))))))
+          (bind ((cols2 (list i64)) (los2 (list f64)) (iws2 (list f64)))
+                (append-bins-loop col edges cols los iws)
+            (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) cols2 los2 iws2))))))
 
   ;; Fits deduplicated empirical quantile bins from a row-major [n-rows, d-in]
   ;; training matrix x (f64-vec). Constant and binary columns (< 3 unique edges)
@@ -127,12 +129,10 @@
         ((or (not (fx= (fxmod xlen d-in) 0)) (not (fx= (fx/ xlen d-in) n-rows)))
          (error "ple-fit-quantiles: x length must equal n-rows * d-in"))
         (t
-         (let* ((eps-use (if (f64> eps 0.0) eps 1e-6))
-                (st (fit-ple-cols-loop x n-rows d-in n-bins eps-use 0 nil nil nil))
-                (cols (at st 0))
-                (los (at st 1))
-                (iws (at st 2))
-                (m (length cols)))
-           (if (fx<= m 0)
-             (error "ple-fit-quantiles: no non-binary continuous columns found")
-             (make-plecpuspec d-in m cols los iws))))))))
+         (let ((eps-use (if (f64> eps 0.0) eps 1e-6)))
+           (bind ((cols (list i64)) (los (list f64)) (iws (list f64)))
+                 (fit-ple-cols-loop x n-rows d-in n-bins eps-use 0 nil nil nil)
+             (let ((m (length cols)))
+               (if (fx<= m 0)
+                 (error "ple-fit-quantiles: no non-binary continuous columns found")
+                 (make-plecpuspec d-in m cols los iws))))))))))
