@@ -14,6 +14,7 @@
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.emit_a64_expr :as eaex)
+(import audio_rt.emit_a64_vec :as vec)
 (import audio_rt.manifest :as man)
 
 ;; Unwrap lowered graph.
@@ -277,10 +278,62 @@
                         ((res/Err _) t) (_ nil)))))
     (and enc-ok pos-ok neg-ok ovr-ok bnd-ok)))
 
+;; 6. Review regressions (M1 cursor+const-only fallback, M2 clamp-mode host-writable cursor rejection,
+;;    L1 inverted IClamp bounds, L2 mutated SFor loop-var bounds).
+(def- t-r1-review-regressions () -> bool
+  (let* (;; M1: cursor mode with ONLY `RCConst` channels (zero `RCRing` channels) must NOT match bulk readout
+         ;; (would leave `w4` uninitialized and corrupt `idx`), and must fall back cleanly to audited scalar emission.
+         (r-idx (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0"))
+         (r-kv (ir/make-region "kv" (ir/EF32) 1 16 (ir/KState) "n0"))
+         (m1-body (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "idx" (ir/IConst 0)))
+                        (ir/SOut 0 (ir/XLoad (ir/TF32) "kv" (ir/IConst 0)))
+                        (ir/SStore (ir/TI32) "idx" (ir/IConst 0)
+                                   (ir/XIBin (ir/IAnd) (ir/TI32)
+                                             (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1))
+                                             (ir/XInt (ir/TI32) 7)))))
+         (k-m1 (ir/make-kernel "adsp_m1_cc" 16 0 1 (list 48000) 4 8 4 t 16384
+                               (list r-idx r-kv) (list (ir/make-step "n0" (ir/SKFrame) 0 1 m1-body))))
+         (p-m1 (sc/program-build k-m1 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         (m1-ok (and (null (vec/try-bulk-readout p-m1)) (check-prog-emit p-m1)))
+         ;; M2: clamp-mode cursor in host-writable `KParam` or `KTable` must be rejected by `try-bulk-readout`.
+         (mk-m2
+           (lambda ((nm str) (kd ir/RKind)) -> sc/Program
+             (let* ((ri (ir/make-region "cidx" (ir/EI32) 1 16 kd "n0"))
+                    (rr (ir/make-region "ring" (ir/EF32) 8 16 (ir/KState) "n0"))
+                    (bd (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "cidx" (ir/IConst 0)))
+                              (ir/SOut 0 (ir/XLoad (ir/TF32) "ring" (ir/IClamp 0 7 (ir/IVar "ri"))))
+                              (ir/SLet "nri" (ir/TI32)
+                                       (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1)))
+                              (ir/SStore (ir/TI32) "cidx" (ir/IConst 0)
+                                         (ir/XSelect (ir/TI32)
+                                                     (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "nri") (ir/XInt (ir/TI32) 8))
+                                                     (ir/XVar "nri") (ir/XInt (ir/TI32) 0)))))
+                    (kn (ir/make-kernel nm 16 0 1 (list 48000) 4 8 4 t 16384
+                                        (list ri rr) (list (ir/make-step "n0" (ir/SKFrame) 0 1 bd)))))
+               (sc/program-build kn 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))))
+         (p-m2p (funcall mk-m2 "adsp_m2_param" (ir/KParam)))
+         (p-m2t (funcall mk-m2 "adsp_m2_table" (ir/KTable)))
+         (p-m2s (funcall mk-m2 "adsp_m2_state" (ir/KState)))
+         (m2-ok (and (null (vec/try-bulk-readout p-m2p))
+                     (null (vec/try-bulk-readout p-m2t))
+                     (not (null (vec/try-bulk-readout p-m2s)))
+                     (check-prog-emit p-m2s)))
+         ;; L1: `iexpr-bounds` returns `nil` for inverted `IClamp lo hi` (`lo > hi`).
+         (l1-ok (and (null (vec/iexpr-bounds (map) (ir/IClamp 5 2 (ir/IConst 3))))
+                     (equal (vec/iexpr-bounds (map) (ir/IClamp 2 5 (ir/IConst 3))) (cons 3 3))))
+         ;; L2: `cse-for-enter` omits `vn -> [0, n-1]` when `vn` is mutated in the loop body.
+         (cs0 (vec/cse-new p-m1))
+         (cs-mut (vec/cse-for-enter cs0 "i" 8 (list "i") (map) (map) (map)))
+         (cs-imm (vec/cse-for-enter cs0 "i" 8 nil (map) (map) (map)))
+         (l2-ok (and (null (map-get (vec/csestate-ib cs-mut) "i"))
+                     (equal (map-get (vec/csestate-ib cs-imm) "i") (cons 0 7)))))
+    (and m1-ok m2-ok l1-ok l2-ok)))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions) (t-a64-soundness) (t-minos-config)) 1))
+  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)
+                    (t-a64-soundness) (t-minos-config) (t-r1-review-regressions)) 1))
