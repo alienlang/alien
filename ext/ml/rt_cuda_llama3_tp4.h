@@ -1194,20 +1194,40 @@ static bool rt_llama3_capture_control(RtLlama3Call c, RtLlama3Model *m) {
 /* C5: KEY's value in an NCCL config file, parsed like NCCL's setEnvFile: "KEY=VALUE" lines, '#' comment lines, the
  * value runs to the end of the line. Returns true if the file sets KEY. */
 static bool rt_llama3_conf_value(const char *path, const char *key, char *val, size_t vsz) {
-    FILE *f = path && path[0] ? fopen(path, "r") : NULL;
-    if (!f) return false;
+    if (!path || !path[0] || !key || !val || vsz == 0) return false;
     char line[1024];
     size_t kl = strlen(key);
+    if (kl == 0 || kl >= sizeof(line) - 1) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return false;
+    }
     bool found = false;
     while (!found && fgets(line, sizeof(line), f)) {
-        if (line[0] == '#' || strncmp(line, key, kl) != 0 || line[kl] != '=') continue;
-        const char *v = line + kl + 1;
-        size_t n = strlen(v);
-        if (n >= vsz) n = vsz - 1;
-        memcpy(val, v, n);
-        val[n] = '\0';
-        while (n > 0 && (val[n - 1] == '\n' || val[n - 1] == '\r')) val[--n] = '\0';
-        found = true;
+        size_t ll = strlen(line);
+        bool full = (ll > 0 && line[ll - 1] == '\n') || feof(f);
+        if (line[0] != '#' && ll > kl && strncmp(line, key, kl) == 0 && line[kl] == '=') {
+            const char *v = line + kl + 1;
+            size_t n = ll - (kl + 1);
+            if (n >= vsz) n = vsz - 1;
+            if (n > 0) memcpy(val, v, n);
+            val[n] = '\0';
+            while (n > 0 && (val[n - 1] == '\n' || val[n - 1] == '\r')) val[--n] = '\0';
+            found = true;
+            break;
+        }
+        while (!full) {
+            int ch = fgetc(f);
+            if (ch == '\n' || ch == EOF) full = true;
+        }
     }
     fclose(f);
     return found;
@@ -1228,7 +1248,8 @@ static bool rt_llama3_nccl_shm_off(char *src, size_t srcsz) {
         from = "NCCL_CONF_FILE";
     } else {
         const struct passwd *pw = getpwuid(getuid());
-        if (pw && pw->pw_dir && snprintf(home, sizeof(home), "%s/.nccl.conf", pw->pw_dir) < (int)sizeof(home) &&
+        int hn = (pw && pw->pw_dir) ? snprintf(home, sizeof(home), "%s/.nccl.conf", pw->pw_dir) : -1;
+        if (hn > 0 && (size_t)hn < sizeof(home) &&
             rt_llama3_conf_value(home, "NCCL_SHM_DISABLE", val, sizeof(val))) {
             from = "~/.nccl.conf";
         } else if (rt_llama3_conf_value("/etc/nccl.conf", "NCCL_SHM_DISABLE", val, sizeof(val))) {

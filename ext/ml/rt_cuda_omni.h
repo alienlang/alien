@@ -7631,6 +7631,7 @@ static int rt_omni_wav_load(RtState *st, char **a, char *payload, size_t psz, ch
     unsigned char *buf = (unsigned char *)malloc(len);
     while (buf && got < len) {
         ssize_t r = read(fd, buf + got, len - got);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         got += (size_t)r;
     }

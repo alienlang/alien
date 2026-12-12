@@ -1409,6 +1409,49 @@ static void test_stable_evidence_and_unreadable_adme_log(const char *tmpdir) {
     adm_store_destroy(&st);
 }
 
+/* --------------------------------------------------------------------------
+ * Test 11: Non-blocking FIFO rejection in cache_get_fd / activate_log_fd / flush_log
+ * -------------------------------------------------------------------------- */
+static void test_fifo_nonblocking_rejection(const char *tmpdir) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s/fifo_nonblock", tmpdir);
+    mkdir(root, 0700);
+    AdmStore st;
+    CHECK(adm_store_init(&st, root, root) == ADM_OK, "fifo_nb: init");
+
+    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+    AdmCreateFiles cf;
+    make_create_files(slot0, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+    char ed_id[32];
+    CHECK(adm_store_create_edition(&st, "fifodb", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u,
+                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK, "fifo_nb: create edition");
+    free(slot0);
+
+    AdmStoreOpenOpts oo;
+    memset(&oo, 0, sizeof(oo));
+    oo.require_writable = true;
+    AdmStoreHandle h;
+    CHECK(adm_store_open_edition(&st, "fifodb", &oo, &h) == ADM_OK, "fifo_nb: open edition");
+
+    CHECK(mkfifoat(h.ed_fd, "seg-77-0.adms", 0600) == 0, "fifo_nb: create segment FIFO");
+    CHECK(mkfifoat(h.ed_fd, "log-77.adml", 0600) == 0, "fifo_nb: create log FIFO");
+
+    uint8_t buf[16] = {0};
+    size_t got = 0;
+    CHECK(adm_store_handle_read_file(&h, "seg-77-0.adms", 0, buf, sizeof(buf), &got) == ADM_ERR_CORRUPT,
+          "fifo_nb: read_file rejects FIFO non-blocking with ADM_ERR_CORRUPT");
+    CHECK(adm_store_handle_write_file(&h, "seg-77-0.adms", 0, buf, sizeof(buf), false) == ADM_ERR_CORRUPT,
+          "fifo_nb: write_file rejects FIFO non-blocking with ADM_ERR_CORRUPT");
+    CHECK(adm_store_handle_flush_log(&h, 77u, NULL) == ADM_ERR_CORRUPT,
+          "fifo_nb: flush_log rejects inactive log FIFO non-blocking with ADM_ERR_CORRUPT");
+    CHECK(adm_store_handle_append_log(&h, 77u, 1u, buf, sizeof(buf)) == ADM_ERR_CORRUPT,
+          "fifo_nb: append_log rejects log FIFO non-blocking with ADM_ERR_CORRUPT");
+
+    adm_store_handle_close(&h);
+    adm_store_destroy(&st);
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
@@ -1425,6 +1468,7 @@ int main(void) {
     test_448_segments_lru(tmpdir);
     test_storage_hardening_regressions(tmpdir);
     test_admission_trap_and_bridge(tmpdir);
+    test_fifo_nonblocking_rejection(tmpdir);
     rm_rf_dir(tmpdir);
 
     if (g_fails != 0) {
