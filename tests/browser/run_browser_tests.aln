@@ -33,7 +33,7 @@
 ;; Assertion total test_browser_security.aln prints on success. Gate 4 fails when the suite's total moves
 ;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
 ;; are updated with it instead of drifting.
-(def- TSEC-ASSERTIONS () -> i64 1335)
+(def- TSEC-ASSERTIONS () -> i64 1338)
 (def- TSEC-V18-ASSERTIONS () -> i64 334)
 
 ;; Print any [SKIP] lines from child output so skipped sub-checks are never silently hidden; returns true iff any skip line was found.
@@ -501,12 +501,13 @@
        "const ngz=zlib.gzipSync(wb,{level:9}).length;a(ngz<496640,\"node-gz9>=485KiB: \"+ngz);"
        "const nonCust=(buf)=>{let p=8,out=[];const u=()=>{let r=0,s=0;while(true){const b=buf[p++];r|=(b&127)<<s;if(!(b&128))return r;s+=7;}};while(p<buf.length){const s0=p,id=buf[p++],l=u();if(id!==0)out.push(buf.subarray(s0,p+l));p+=l;}return Buffer.concat(out);};"
        "a(nonCust(wb).equals(nonCust(sb)),\"ab_web.wasm vs ab_web.sym.wasm non-custom section byte parity failed\");"
-       "const parseMods=(buf)=>{let p=8,mods=new Set(),fns=new Set(),nCnt=0;const u=()=>{let r=0,s=0;while(true){const b=buf[p++];r|=(b&127)<<s;if(!(b&128))return r;s+=7;}};while(p<buf.length){const id=buf[p++],l=u(),end=p+l;if(id===0){const nl=u(),sn=buf.subarray(p,p+nl).toString(\"utf8\");p+=nl;if(sn===\"name\"){while(p<end){const sid=buf[p++],sl=u(),send=p+sl;if(sid===1){const c=u();for(let i=0;i<c;i++){u();const fl=u(),fn=buf.subarray(p,p+fl).toString(\"utf8\");p+=fl;nCnt++;fns.add(fn);const si=fn.indexOf(\"/\");if(si>0)mods.add(fn.slice(0,si));}}p=send;}}}p=end;}return{mods,fns,nCnt};};"
+       "const parseMods=(buf)=>{let p=8,mods=new Set(),fns=new Set(),vsFns=[],bodyLens=[],nCnt=0;const u=()=>{let r=0,s=0;while(true){const b=buf[p++];r|=(b&127)<<s;if(!(b&128))return r;s+=7;}};while(p<buf.length){const id=buf[p++],l=u(),end=p+l;if(id===10){const c=u();for(let i=0;i<c;i++){const bl=u();bodyLens.push(bl);p+=bl;}}else if(id===0){const nl=u(),sn=buf.subarray(p,p+nl).toString(\"utf8\");p+=nl;if(sn===\"name\"){while(p<end){const sid=buf[p++],sl=u(),send=p+sl;if(sid===1){const c=u();for(let i=0;i<c;i++){const fidx=u(),fl=u(),fn=buf.subarray(p,p+fl).toString(\"utf8\");p+=fl;nCnt++;fns.add(fn);const si=fn.indexOf(\"/\");if(si>0){const md=fn.slice(0,si);mods.add(md);if(md===\"browser.verify_sec\")vsFns.push([fidx,fn.slice(si+1)]);}}}p=send;}}}p=end;}return{mods,fns,vsFns,bodyLens,nCnt};};"
        "const pm=parseMods(sb);a(pm.nCnt>1000,\"sym.wasm name section missing functions: \"+pm.nCnt);"
-       "const banned42=[\"png\",\"png_enc\",\"png_filter\",\"png_unfilter\",\"png_zlib\",\"deflate\",\"image\",\"image_codec\",\"image_ops\",\"raster\",\"raster_stroke\",\"unicode\",\"unicode_norm\",\"unicode_data_norm\",\"unicode_case\",\"unicode_data_case\",\"unicode_seg\",\"unicode_data_seg\",\"browser.paint\",\"browser.paint_fx\",\"browser.layout\",\"browser.aml_vm\",\"browser.aml_ast\",\"browser.js_vm\",\"browser.aml_style\",\"browser.legacy_html\",\"browser.css_parse\",\"css_selector\",\"css_selector_parse\",\"browser.web_media_scan\",\"browser.web_media_core\",\"json\",\"browser.js_dom_v16\",\"browser.js_dom_v18\",\"browser.js_es6_desugar\",\"browser.js_sched_v18\",\"browser.web_canvas2d\",\"browser.web_native_v17\",\"browser.webauthn_v18\",\"browser.os_browser_v18\",\"browser.net_ws_sse\",\"browser.verify_sec_v18\"];"
-       "for(const m of banned42){a(!pm.mods.has(m),\"BANNED cold module linked in name section: \"+m);}"
-       "const vsFns=[...pm.fns].filter(f=>f.startsWith(\"browser.verify_sec/\"));"
-       "a(vsFns.length<=21&&!vsFns.includes(\"browser.verify_sec/sec-css-calc-v17-ok\"),\"unexpected non-cold verify_sec fns: \"+vsFns.join(\",\"));"
+       "const banned52=[\"png\",\"png_enc\",\"png_filter\",\"png_unfilter\",\"png_zlib\",\"deflate\",\"image\",\"image_codec\",\"image_ops\",\"raster\",\"raster_stroke\",\"unicode\",\"unicode_norm\",\"unicode_data_norm\",\"unicode_case\",\"unicode_data_case\",\"unicode_seg\",\"unicode_data_seg\",\"browser.paint\",\"browser.paint_fx\",\"browser.layout\",\"browser.aml_vm\",\"browser.aml_ast\",\"browser.js_vm\",\"browser.aml_style\",\"browser.legacy_html\",\"browser.css_parse\",\"css_selector\",\"css_selector_parse\",\"browser.web_media_scan\",\"browser.web_media_core\",\"json\",\"browser.js_dom_v16\",\"browser.js_dom_v18\",\"browser.js_es6_desugar\",\"browser.js_sched_v18\",\"browser.web_canvas2d\",\"browser.web_native_v17\",\"browser.webauthn_v18\",\"browser.os_browser_v18\",\"browser.net_ws_sse\",\"browser.verify_sec_v18\",\"os_vault_browser\",\"os_vault_browser_v17\",\"os_vault_hw_uv\",\"os_vault_store\",\"os_vault_lease\",\"os_vault_broker\",\"crypto\",\"gif_decode\",\"webp\",\"webp_vp8_decode\"];"
+       "for(const m of banned52){a(!pm.mods.has(m),\"BANNED cold module linked in name section: \"+m);}"
+       "const vsAllow=new Set([\"scheme-aml\",\"scheme-data-img\",\"scheme-http\",\"scheme-https\",\"scheme-unknown\",\"sec-css-gradient-ok\",\"sec-css-sel-pseudo-ok\",\"sec-css-shadow-ok\",\"sec-find-budget-ok\",\"sec-form-input-iso-v17-ok\",\"sec-form-url-ok\",\"sec-hidpi-strip-r0\",\"sec-img-dim-clamp\",\"sec-live-v16-fx-budget-v17-ok\",\"sec-media-scroll-ok\",\"sec-strip-scroll-bounds-ok\",\"sec-subresource-css-ok\",\"sec-subresource-img-ok\",\"sec-transform-sticky-ok\",\"sec-wasm-viewport-dim-clamp\",\"sec-zindex-stack-ok\"]);"
+       "let vsBytes=0;for(const [fi,nm] of pm.vsFns){a(vsAllow.has(nm),\"BANNED non-cold verify_sec kernel linked in cold Wasm32: browser.verify_sec/\"+nm);vsBytes+=pm.bodyLens[fi]||0;}"
+       "a(pm.vsFns.length<=21&&vsBytes<=4096,\"cold verify_sec count/code bytes exceeded budget: \"+pm.vsFns.length+\" / \"+vsBytes);"
        "const bannedPoly=[\"rt_divmod_big\",\"rt_ryu\",\"rt_ryu_format\",\"rt_w1d_fmt_inner\",\"rt_w1d_fmt_sym\",\"rt_w1d_fmt_list\",\"rt_b_str\",\"rt_b_int\",\"rt_b_string_to_number\",\"rt_b_number_to_string\",\"rt_add2\",\"rt_sub2\",\"rt_mul2\",\"rt_div2\",\"rt_mod2\",\"rt_b_lt\",\"rt_b_gt\",\"rt_b_le\",\"rt_b_ge\",\"rt_b_num_eq\"];"
        "for(const fn of bannedPoly){a(!pm.fns.has(fn),\"BANNED polymorphic runtime fn linked in cold web.wasm: \"+fn);}"
        "const wm=new WebAssembly.Module(wb);a.strictEqual(WebAssembly.Module.imports(wm).length,0);"
@@ -552,6 +553,11 @@
        "const leakSrc=alloc(je,\"typeof __v17_img_5_1_p + \\\"|\\\" + typeof __v17_c_1_p\");"
        "const ln=Number(je.browser_js_realm_exec_v15(...leakSrc,jout,8192n));"
        "const lj=JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,jout,ln)));a.strictEqual(lj.value,\"undefined|undefined\",\"guest JS must never see host-only image/canvas buffers\");"
+       "const cssUrlBig=alloc(we,\"<!doctype html><html><head><style>a{background:\"+\"a \".repeat(5000)+\"url(https://v17.example/x.png);}</style></head><body>ok</body></html>\");"
+       "a.strictEqual(Number(we.browser_render_web_rgba(...u,...cssUrlBig,320n,180n,16n,0n,0n,fb,BigInt(320*180*4))),320*180*4,\"cold ab_web.wasm css_core extract-all-urls must stay O(1)-stack under --wasm-no-tail-call\");"
+       "const jsCmtBig=alloc(je,\"//c\\n\".repeat(6000)+\"var _r493=42; _r493;\");"
+       "const jcn=Number(je.browser_js_realm_exec_v15(...jsCmtBig,jout,8192n));"
+       "const jcj=JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,jout,jcn)));a.strictEqual(jcj.ok,true,\"ab_js.wasm js_compile_emit skip-ws must stay O(1)-stack under --wasm-no-tail-call\");"
        "})();'"))
 
 ;; Build shell command for Gate 23 (AlienBrowser V18):
@@ -619,7 +625,7 @@
                "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 760"
                require-lean))
          (r3 (run-cmd (cat "4. Adversarial security V1..V18 suite (" (str (fx+ (TSEC-ASSERTIONS) (TSEC-V18-ASSERTIONS)))
-                           " assertions = 1,335 V1..V17 + 334 V18/R1, -O2 + -O1 --check-contracts) + regression guards")
+                           " assertions = 1,338 V1..V17 + 334 V18/R1, -O2 + -O1 --check-contracts) + regression guards")
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     (run-bin-zero (cat tmp "/tsec") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
                     (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
@@ -706,7 +712,7 @@
                   (gate21-v16-live-e2e-cmd tmp))
                 (progn (print "[SKIP] 21. V16 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
          (r21 (if (has-bin? "node")
-                (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/42 banned cold modules + <=21 leaf verify_sec + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
+                (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/52 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
                   (gate22-v17-live-e2e-cmd tmp))
                 (progn (print "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
          (r22 (if (has-bin? "node")
