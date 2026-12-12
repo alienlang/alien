@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 75 fns, 8 structs | 0 effectful]
+# [Alien pure view (python) | 73 fns, 8 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -773,7 +773,7 @@ def acr_h2_hpack__huff_finish(word: int, n: int, out: list[str]) -> str:
     else:
         return acr_h2_hpack__huff_finish((word >> 8), al_wrap((n - 1)), cons(bytes_byte(word), out))
 
-# Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
+# Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60).
 # local
 def acr_h2_hpack__huff_encode_loop(s: str, i: int, n: int, codes: list[int], lens: list[int], acc: int, nbits: int, out: list[str]) -> str:
     if (i >= n):
@@ -789,12 +789,16 @@ def acr_h2_hpack__huff_encode_loop(s: str, i: int, n: int, codes: list[int], len
         bl = al_at(lens, b)
         acc1 = (al_wrap((acc << (bl & 63))) | al_vec_ref(codes, b))
         nb1 = al_wrap((nbits + bl))
-        if (nb1 < 32):
-            return acr_h2_hpack__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, out)
-        else:
+        if (nb1 >= 32):
             rem = al_wrap((nb1 - 32))
             word = ((acc1 >> (rem & 63)) & 4294967295)
-            return acr_h2_hpack__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))), rem, cons(acr_h2_hpack__u32_be(word), out))
+            return acr_h2_hpack__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (0 if al_num_eq(rem, 0) else (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1)))), rem, cons(acr_h2_hpack__u32_be(word), out))
+        elif (nb1 >= 24):
+            rem = al_wrap((nb1 - 16))
+            w16 = ((acc1 >> (rem & 63)) & 65535)
+            return acr_h2_hpack__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))), rem, cons((bytes_byte((w16 >> 8)) + bytes_byte((w16 & 255))), out))
+        else:
+            return acr_h2_hpack__huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, out)
 
 # Encode s using a prebuilt RFC 7541 Appendix B Huffman table.
 # local
@@ -1114,43 +1118,35 @@ def acr_h2_hpack__hpack_decode_str(ht: AcrH2Hpack__H2HuffTable, block: str, pos:
 def acr_h2_hpack__hpack_field_budget(used: int) -> int:
     return al_wrap((al_wrap((acr_h2_hpack__acr_h2_max_header_list() - used)) - 32))
 
-# Decode literal header field name+value (incremental, without-indexing, or never-indexed).
+# Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+# Returns (values err-or-nil name val next-pos).
 # local
-def acr_h2_hpack__hpack_decode_literal(ctx: AcrH2Hpack__HpackCtx, block: str, pos: int, prefix_bits: int, do_index: bool, acc: list[tuple[str, str]], used: int) -> AcrH2Hpack__HpDecRes:
+def acr_h2_hpack__hpack_decode_literal_step(ctx: AcrH2Hpack__HpackCtx, block: str, pos: int, prefix_bits: int, used: int) -> tuple[str | None, str, str, int]:
     ht = acr_h2_hpack__hpackctx_huff(ctx)
     match acr_h2_hpack__hpack_int_decode(block, pos, prefix_bits):
         case AcrH2Hpack__HpIntErr(detail):
-            return AcrH2Hpack__HpDecErr(detail)
+            return (detail, "", "", pos)
         case AcrH2Hpack__HpIntOk(name_idx, p1):
             if (name_idx > 0):
                 entry = acr_h2_hpack__hpack_table_get(ctx, name_idx)
                 if (entry is None):
-                    return AcrH2Hpack__HpDecErr("HPACK literal name index out of bounds")
+                    return ("HPACK literal name index out of bounds", "", "", p1)
                 else:
                     match acr_h2_hpack__hpack_decode_str(ht, block, p1, al_wrap((acr_h2_hpack__hpack_field_budget(used) - al_len(head(entry))))):
                         case AcrH2Hpack__HpackStrErr(detail):
-                            return AcrH2Hpack__HpDecErr(detail)
+                            return (detail, "", "", p1)
                         case AcrH2Hpack__HpackStrOk(val, p2):
-                            return acr_h2_hpack__hpack_decode_insert_emit(ctx, block, p2, head(entry), val, do_index, acc, used)
+                            return (None, head(entry), val, p2)
             else:
                 match acr_h2_hpack__hpack_decode_str(ht, block, p1, acr_h2_hpack__hpack_field_budget(used)):
                     case AcrH2Hpack__HpackStrErr(detail):
-                        return AcrH2Hpack__HpDecErr(detail)
+                        return (detail, "", "", p1)
                     case AcrH2Hpack__HpackStrOk(name, p2):
                         match acr_h2_hpack__hpack_decode_str(ht, block, p2, al_wrap((acr_h2_hpack__hpack_field_budget(used) - al_len(name)))):
                             case AcrH2Hpack__HpackStrErr(detail):
-                                return AcrH2Hpack__HpDecErr(detail)
+                                return (detail, "", "", p2)
                             case AcrH2Hpack__HpackStrOk(val, p3):
-                                return acr_h2_hpack__hpack_decode_insert_emit(ctx, block, p3, name, val, do_index, acc, used)
-
-# Check one decoded literal against the header list bound before any dynamic table insertion,
-# then index it (when do-index) and append it.
-# local
-def acr_h2_hpack__hpack_decode_insert_emit(ctx: AcrH2Hpack__HpackCtx, block: str, pos: int, name: str, val: str, do_index: bool, acc: list[tuple[str, str]], used: int) -> AcrH2Hpack__HpDecRes:
-    if (al_wrap((used + acr_h2_hpack__hpack_entry_size(name, val))) > acr_h2_hpack__acr_h2_max_header_list()):
-        return AcrH2Hpack__HpDecErr(acr_h2_hpack__hpack_list_err())
-    else:
-        return acr_h2_hpack__hpack_decode_emit((acr_h2_hpack__hpack_insert(ctx, name, val) if al_truthy(do_index) else ctx), block, pos, al_len(block), name, val, acc, used)
+                                return (None, name, val, p3)
 
 # Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
 # references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
@@ -1158,18 +1154,9 @@ def acr_h2_hpack__hpack_decode_insert_emit(ctx: AcrH2Hpack__HpackCtx, block: str
 def acr_h2_hpack__acr_h2_max_header_list() -> int:
     return 65536
 
-# Append one decoded field, failing closed once the decoded header list exceeds its bound.
-# local
-def acr_h2_hpack__hpack_decode_emit(ctx: AcrH2Hpack__HpackCtx, block: str, pos: int, blen: int, name: str, val: str, acc: list[tuple[str, str]], used: int) -> AcrH2Hpack__HpDecRes:
-    used1 = al_wrap((used + acr_h2_hpack__hpack_entry_size(name, val)))
-    if (used1 > acr_h2_hpack__acr_h2_max_header_list()):
-        return AcrH2Hpack__HpDecErr(acr_h2_hpack__hpack_list_err())
-    else:
-        return acr_h2_hpack__hpack_decode_loop(ctx, block, pos, blen, -1, cons(cons(name, val), acc), used1)
-
-# Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-# on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-# acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+# Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+# RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+# after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 # local
 def acr_h2_hpack__hpack_decode_loop(ctx: AcrH2Hpack__HpackCtx, block: str, pos: int, blen: int, upds_left: int, acc: list[tuple[str, str]], used: int) -> AcrH2Hpack__HpDecRes:
     if (pos >= blen):
@@ -1185,10 +1172,12 @@ def acr_h2_hpack__hpack_decode_loop(ctx: AcrH2Hpack__HpackCtx, block: str, pos: 
                     if (entry is None):
                         return AcrH2Hpack__HpDecErr("HPACK indexed field out of bounds")
                     else:
-                        return acr_h2_hpack__hpack_decode_emit(ctx, block, p1, blen, head(entry), tail(entry), acc, used)
-        elif (not al_num_eq((b & 64), 0)):
-            return acr_h2_hpack__hpack_decode_literal(ctx, block, pos, 6, True, acc, used)
-        elif (not al_num_eq((b & 32), 0)):
+                        used1 = al_wrap((used + acr_h2_hpack__hpack_entry_size(head(entry), tail(entry))))
+                        if (used1 > acr_h2_hpack__acr_h2_max_header_list()):
+                            return AcrH2Hpack__HpDecErr(acr_h2_hpack__hpack_list_err())
+                        else:
+                            return acr_h2_hpack__hpack_decode_loop(ctx, block, p1, blen, -1, cons(entry, acc), used1)
+        elif (al_num_eq((b & 64), 0) and (not al_num_eq((b & 32), 0))):
             if (upds_left < 0):
                 return AcrH2Hpack__HpDecErr("HPACK dynamic table size update after header field")
             elif al_num_eq(upds_left, 0):
@@ -1203,7 +1192,17 @@ def acr_h2_hpack__hpack_decode_loop(ctx: AcrH2Hpack__HpackCtx, block: str, pos: 
                         else:
                             return acr_h2_hpack__hpack_decode_loop(acr_h2_hpack__acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, al_wrap((upds_left - 1)), acc, used)
         else:
-            return acr_h2_hpack__hpack_decode_literal(ctx, block, pos, 4, None, acc, used)
+            do_index = al_bool((not al_num_eq((b & 64), 0)))
+            pbits = (6 if (not al_num_eq((b & 64), 0)) else 4)
+            err, name, val, p2 = acr_h2_hpack__hpack_decode_literal_step(ctx, block, pos, pbits, used)
+            if (not (err is None)):
+                return AcrH2Hpack__HpDecErr(err)
+            else:
+                used1 = al_wrap((used + acr_h2_hpack__hpack_entry_size(name, val)))
+                if (used1 > acr_h2_hpack__acr_h2_max_header_list()):
+                    return AcrH2Hpack__HpDecErr(acr_h2_hpack__hpack_list_err())
+                else:
+                    return acr_h2_hpack__hpack_decode_loop((acr_h2_hpack__hpack_insert(ctx, name, val) if al_truthy(do_index) else ctx), block, p2, blen, -1, cons(cons(name, val), acc), used1)
 
 # Decode an HPACK header block with the internal result type used by the decoder loop.
 def acr_h2_hpack__hpack_decode_block(ctx: AcrH2Hpack__HpackCtx, block: str) -> AcrH2Hpack__HpDecRes:

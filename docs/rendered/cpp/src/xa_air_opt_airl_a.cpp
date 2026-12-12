@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5838,7 +5838,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons(d0, sars)
       );
     } else if (al_truthy(one) &&
-      al_equal(op, "l.add") &&
+      (al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
       al_is_null(step_op) &&
       al_is_pair(args) &&
       al_is_pair(al_tail(args)) &&
@@ -6024,7 +6024,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Prove zero 61-bit wraparound for both `iv - 1` and `iv + step` using header param range and `step-src` range.
+/// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
 // local
 [[nodiscard]] AlVal xa_air_uiv_nowrap_p(auto iv_fs, auto step_src, auto valtbl) {
   const auto ir = xa_air_opt_kb_param_rng(iv_fs);
@@ -6033,7 +6033,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_pair(sr) &&
     ((al_head(ir) - int64_t{1}) >= int64_t{-576460752303423488LL}) &&
     ((al_head(ir) + al_head(sr)) >= int64_t{-576460752303423488LL}) &&
-    ((al_tail(ir) + al_tail(sr)) <= int64_t{576460752303423487LL}));
+    ((al_tail(ir) + al_tail(sr)) <= int64_t{576460752303423487LL}) &&
+    ((al_head(ir) - al_tail(sr)) >= int64_t{-576460752303423488LL}) &&
+    ((al_tail(ir) - al_head(sr)) <= int64_t{576460752303423487LL}));
 }
 
 /// True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
@@ -6170,7 +6172,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_truthy(one) && al_equal(d0, add_var)) {
       const auto nins = xa_air_mk_inst(
         dsts,
-        "l.add",
+        xa_air_inst_op(ins),
         al_list(al_list(al_sym("var"), iv_u), step_u),
         nullptr,
         xa_air_inst_src(ins),
@@ -6191,14 +6193,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons(nins, acc)
       );
     } else if (al_truthy(one) && (!(al_is_null(al_get(sar_m, d0))))) {
-      const auto nins = xa_air_mk_inst(
-        dsts,
-        "l.sub",
-        al_list(al_list(al_sym("var"), iv_u), al_list(al_sym("imm-i"), int64_t{1})),
-        nullptr,
-        xa_air_inst_src(ins),
-        nullptr
-      );
+      const auto nins = [&]() -> AlVal {
+        if (al_eq(al_get(sar_m, d0), al_sym("id"))) {
+          return xa_air_mk_inst(
+            dsts,
+            "l.or",
+            al_list(al_list(al_sym("var"), iv_u), al_list(al_sym("imm-i"), int64_t{0})),
+            nullptr,
+            xa_air_inst_src(ins),
+            nullptr
+          );
+        } else {
+          return xa_air_mk_inst(
+            dsts,
+            "l.sub",
+            al_list(al_list(al_sym("var"), iv_u), al_list(al_sym("imm-i"), int64_t{1})),
+            nullptr,
+            xa_air_inst_src(ins),
+            nullptr
+          );
+        }
+      }();
       return xa_air_uiv_rw_insts(
         insts,
         al_fx_add(i, int64_t{1}),
@@ -6378,6 +6393,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`.
+// local
+[[nodiscard]] AlVal xa_air_uiv_add_id_sars(auto sars, auto m) {
+  if (al_is_null(sars)) {
+    return m;
+  } else {
+    return xa_air_uiv_add_id_sars(al_tail(sars), al_put(m, al_head(sars), al_sym("id")));
+  }
+}
+
 /// Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
 // local
 [[nodiscard]] AlVal xa_air_uiv_try_param(auto fn, auto blks, auto hbid, auto pre_bid, int64_t pos, auto valtbl) {
@@ -6421,7 +6446,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto sub8_m = al_nth(int64_t{1}, ur);
         const auto cmps = al_nth(int64_t{2}, ur);
         const auto sars = al_nth(int64_t{3}, ur);
-        const auto sar_m = xa_air_uiv_check_sub8s(blks, int64_t{0}, al_len(blks), sub8_m, AlMap{});
+        const auto sar_m0 = xa_air_uiv_check_sub8s(blks, int64_t{0}, al_len(blks), sub8_m, AlMap{});
+        const auto sar_m = al_if(al_is_null(sar_m0), [&]() { return nullptr; }, [&]() { return xa_air_uiv_add_id_sars(sars, sar_m0); });
         const auto step_src = xa_air_uiv_inv_src(step_op, pre_bid, hbid, blks, valtbl);
         const auto lim_r = xa_air_uiv_build_cmps(cmps, pre_bid, hbid, blks, valtbl, nullptr);
         const auto frefs = xa_air_uiv_fact_refs(
@@ -6432,7 +6458,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), AlMap{})
         );
         if (al_is_null(sar_m) ||
-          (!al_is_null(sars)) ||
           al_is_null(step_src) ||
           al_is_null(lim_r) ||
           (!(al_truthy(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl)))) ||

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1987,6 +1987,307 @@ def xa_be_x64_sw_rewrite_pfx(xs, pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_
         else:
             return xa_be_x64_sw_rewrite_pfx(tail(xs), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, stub_lbl_m, inj_m, cmod, cons(ins, pfx_acc), stubs_acc)
 
+# Pure-read entry loop shrink-wrapping (`xa-be-x64-sw-readloop-ret`): clones a small caller-saved read-only entry loop
+# (like `List` `tail-tak`'s `is-shorter-than`) before `pre-pro` + `pro` so early-return calls execute 100% framelessly
+# while preserving the original framed loop for self-tail-recursion.
+# local
+def xa_be_x64_sw_rl_peel_cs(xs, cs_m, sunk, forbid_wm):
+    if (xs is None):
+        return [cs_m, reverse(sunk), forbid_wm, xs]
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 1) and
+            al_truthy(xa_be_x64_sw_cs_reg_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_sw_caller_src_p(nth(2, ins))) and
+            (not (nth(1, ins) in cs_m)) and
+            al_num_eq((forbid_wm & al_wrap((1 << (nth(2, ins) & 63)))), 0)):
+            return xa_be_x64_sw_rl_peel_cs(tail(xs), map_put(cs_m, nth(1, ins), nth(2, ins)), cons(ins, sunk), (forbid_wm | al_wrap((1 << (nth(2, ins) & 63)))))
+        else:
+            return [cs_m, reverse(sunk), forbid_wm, xs]
+
+# Scan up to `left` pure read-only instructions after `cs-m` copies until `(7 L_ret)` immediately followed by `(0 L_slow)`.
+# Returns `(list body-fwd in-lbls-map ret-lbl slow-lbl tail-from-slow)` or nil.
+# local
+def xa_be_x64_sw_rl_scan(xs, cs_m, forbid_wm, left, in_lbls, acc):
+    if ((xs is None) or (left <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 7) and
+            pairp(tail(xs)) and
+            al_num_eq(head(head(tail(xs))), 0) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(tail(xs)))))):
+            return [reverse(cons(ins, acc)), in_lbls, nth(1, ins), nth(1, head(tail(xs))), tail(xs)]
+        elif al_num_eq(op, 0):
+            if (not al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+                return None
+            else:
+                return xa_be_x64_sw_rl_scan(tail(xs), cs_m, forbid_wm, al_wrap((left - 1)), map_put(in_lbls, nth(1, ins), True), cons(ins, acc))
+        elif (al_num_eq(op, 51) or al_num_eq(op, 5) or al_num_eq(op, 7)):
+            if ((not al_num_eq(op, 51)) and
+                (not al_truthy(xa_be_x64_peep_local_lbl_p((nth(2, ins) if al_num_eq(op, 5) else nth(1, ins)))))):
+                return None
+            else:
+                return xa_be_x64_sw_rl_scan(tail(xs), cs_m, forbid_wm, al_wrap((left - 1)), in_lbls, cons(ins, acc))
+        else:
+            pi = xa_be_x64_sw_pure_info(ins, None)
+            if ((not (pi is None)) and
+                al_num_eq((head(pi) & 48), 0) and
+                al_num_eq((tail(pi) & forbid_wm), 0) and
+                al_truthy(xa_be_x64_sw_cs_reads_ok_p(head(pi), cs_m))):
+                rw = xa_be_x64_rcs_subst_ins(ins, cs_m)
+                return xa_be_x64_sw_rl_scan(tail(xs), cs_m, forbid_wm, al_wrap((left - 1)), in_lbls, (acc if al_eq(rw, sym("drop")) else cons(rw, acc)))
+            else:
+                return None
+
+# Validate branch/jump targets in `body` (every target in `in-lbls`, `ret-lbl`, or `slow-lbl`; at least 1 back-edge).
+# local
+def xa_be_x64_sw_rl_tgts_ok(xs, in_lbls, ret_lbl, slow_lbl, seen_lbls, has_back):
+    if (xs is None):
+        return has_back
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            return xa_be_x64_sw_rl_tgts_ok(tail(xs), in_lbls, ret_lbl, slow_lbl, map_put(seen_lbls, nth(1, ins), True), has_back)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 7)):
+            tgt = (nth(2, ins) if al_num_eq(op, 5) else nth(1, ins))
+            if (tgt in in_lbls):
+                return xa_be_x64_sw_rl_tgts_ok(tail(xs), in_lbls, ret_lbl, slow_lbl, seen_lbls, (has_back if al_truthy(has_back) else al_bool((tgt in seen_lbls))))
+            elif (al_equal(tgt, ret_lbl) or al_equal(tgt, slow_lbl)):
+                return xa_be_x64_sw_rl_tgts_ok(tail(xs), in_lbls, ret_lbl, slow_lbl, seen_lbls, has_back)
+            else:
+                return None
+        else:
+            return xa_be_x64_sw_rl_tgts_ok(tail(xs), in_lbls, ret_lbl, slow_lbl, seen_lbls, has_back)
+
+# Allocate fresh `.Lswl_` clone labels for all labels in `ks`.
+# local
+def xa_be_x64_sw_rl_fresh_lbls(ks, m, cmod):
+    if (ks is None):
+        return cons(m, cmod)
+    else:
+        lp = xa_cmod_label(".Lswl_", cmod)
+        return xa_be_x64_sw_rl_fresh_lbls(tail(ks), map_put(m, head(ks), head(lp)), tail(lp))
+
+# Rename labels in cloned loop body (`in-lbls -> lmap`, `ret-lbl -> rlbl`, `slow-lbl -> slbl`).
+# local
+def xa_be_x64_sw_rl_ren(xs, lmap, ret_lbl, rlbl, slow_lbl, slbl, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        ni = ([0, lmap.get(nth(1, ins))] if al_num_eq(op, 0) else ((
+            lambda t0:
+                [5, nth(1, ins), (lmap.get(t0) if (t0 in lmap) else (rlbl if al_equal(t0, ret_lbl) else slbl))]
+        )(nth(2, ins)) if al_num_eq(op, 5) else ((
+            lambda t0:
+                [7, (lmap.get(t0) if (t0 in lmap) else (rlbl if al_equal(t0, ret_lbl) else slbl))]
+        )(nth(1, ins)) if al_num_eq(op, 7) else ins)))
+        return xa_be_x64_sw_rl_ren(tail(xs), lmap, ret_lbl, rlbl, slow_lbl, slbl, cons(ni, acc))
+
+# True when `xs` (a cold trap block tail) consists solely of 1..2 0-arg `rt_err_*`/`rt_prim_*` calls ending in `pause` (75).
+# local
+def xa_be_x64_sw_cold_err_trap_p(xs, calls):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 75) and (calls >= 1)):
+            return True
+        elif (al_num_eq(op, 9) and
+            (calls < 2) and
+            stringp(nth(1, ins)) and
+            (al_truthy(string_eq_at(nth(1, ins), 0, "rt_err_")) or
+                al_truthy(string_eq_at(nth(1, ins), 0, "rt_prim_")))):
+            return xa_be_x64_sw_cold_err_trap_p(tail(xs), al_wrap((calls + 1)))
+        else:
+            return None
+
+# Pure-read entry loop shrink-wrapping: keeps `pre-pro` (entry labels + `%gs:0x1f8` stack guard) strictly BEFORE
+# the cloned frameless loop so stack checks always execute before any load, while hoisting `pro` (frame setup +
+# callee-saved spills) off early-returning leaf calls.
+# local
+def xa_be_x64_sw_readloop_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod):
+    if ((cmod is None) or al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))):
+        return cons(ir, cmod)
+    else:
+        forbid0 = (61496 | spill_m)
+        pr = xa_be_x64_sw_rl_peel_cs(rest, {}, None, forbid0)
+        cs_m = nth(0, pr)
+        sunk = nth(1, pr)
+        forbid1 = nth(2, pr)
+        after_cs = nth(3, pr)
+        if al_num_eq(al_len(cs_m), 0):
+            return cons(ir, cmod)
+        else:
+            sc = xa_be_x64_sw_rl_scan(after_cs, cs_m, forbid1, 24, {}, None)
+            if (sc is None):
+                return cons(ir, cmod)
+            else:
+                body = nth(0, sc)
+                in_lbls = nth(1, sc)
+                ret_lbl = nth(2, sc)
+                slow_lbl = nth(3, sc)
+                tail_slow = nth(4, sc)
+                if ((ret_lbl in in_lbls) or
+                    (slow_lbl in in_lbls) or
+                    al_equal(ret_lbl, slow_lbl) or
+                    (not al_truthy(xa_be_x64_sw_rl_tgts_ok(body, in_lbls, ret_lbl, slow_lbl, {}, None))) or
+                    (not al_truthy(xa_be_x64_peep_flags_dead_next_p(tail(tail_slow), None, 16)))):
+                    return cons(ir, cmod)
+                else:
+                    cand_m = map_put({}, ret_lbl, True)
+                    ex = xa_be_x64_sw_collect_exits(rest, rest, cand_m, None, None, None, {})
+                    spec = ex.get(ret_lbl)
+                    built = (
+                        xa_be_x64_sw_build_stub(spec, cs_m, forbid1, sunk, None)
+                        if ((not (spec is None)) and al_eq(head(spec), sym("direct")))
+                        else None
+                    )
+                    if ((built is None) or (not al_num_eq(head(nth(2, built)), 21))):
+                        return cons(ir, cmod)
+                    else:
+                        fl = xa_be_x64_sw_rl_fresh_lbls(map_keys(in_lbls), {}, cmod)
+                        lpr = xa_cmod_label(".Lswr_", tail(fl))
+                        rlbl = head(lpr)
+                        lps = xa_cmod_label(".Lsws_", tail(lpr))
+                        slbl = head(lps)
+                        cmod2 = tail(lps)
+                        cloned = xa_be_x64_sw_rl_ren(body, head(fl), ret_lbl, rlbl, slow_lbl, slbl, None)
+                        rstub = cons([0, rlbl], xa_append_fast(nth(1, built), [nth(2, built)]))
+                        slow_ent = cons([0, slbl], xa_append_fast(pro, xa_append_fast(sunk, [[7, slow_lbl]])))
+                        ir1 = xa_append_fast(
+                            pre_pro,
+                            xa_append_fast(cloned, xa_append_fast(rstub, xa_append_fast(slow_ent, after_cs)))
+                        )
+                        return cons(ir1, cmod2)
+
+# Collect branch target labels from `xs` (up to `left` insts) into `m`.
+# local
+def xa_be_x64_sw_sr_cands(xs, left, m):
+    if ((xs is None) or (left <= 0)):
+        return m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        return xa_be_x64_sw_sr_cands(tail(xs), al_wrap((left - 1)), (
+            map_put(m, nth(2, ins), True)
+            if (al_num_eq(op, 5) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins))))
+            else m
+        ))
+
+# Scan `xs` trying each `(5 cc L_ret)` whose `L_ret` is in `ex` as `'direct`. Cold error-trap branches `(5 cc L_trap)`
+# are allowed ONLY strictly BEFORE any `mov-mr32` store (`not seen-st`), so no observable store precedes any trap.
+# local
+def xa_be_x64_sw_sr_find(xs, forbid_wm, ex, ref_m, tails, seen_st, left, acc):
+    if ((xs is None) or (left <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and
+            (not (nth(1, ins) in ref_m))):
+            return xa_be_x64_sw_sr_find(r1, forbid_wm, ex, ref_m, tails, seen_st, al_wrap((left - 1)), acc)
+        elif al_num_eq(op, 5):
+            tgt = nth(2, ins)
+            sp = ex.get(tgt)
+            if (pairp(sp) and
+                al_eq(head(sp), sym("direct")) and
+                al_truthy(xa_be_x64_peep_flags_dead_next_p(r1, None, 16))):
+                return [reverse(acc), nth(1, ins), tgt, sp, r1]
+            elif ((not al_truthy(seen_st)) and
+                al_truthy(xa_be_x64_peep_local_lbl_p(tgt)) and
+                (tgt in tails) and
+                al_truthy(xa_be_x64_sw_cold_err_trap_p(tails.get(tgt), 0))):
+                return xa_be_x64_sw_sr_find(r1, forbid_wm, ex, ref_m, tails, seen_st, al_wrap((left - 1)), cons([sym("sw-tr"), nth(1, ins), tgt], acc))
+            else:
+                return None
+        elif (al_num_eq(op, 136) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5)) and
+            al_num_eq((al_wrap((1 << (nth(1, ins) & 63))) & 61496), 0) and
+            al_num_eq((al_wrap((1 << (nth(3, ins) & 63))) & 61496), 0)):
+            return xa_be_x64_sw_sr_find(r1, forbid_wm, ex, ref_m, tails, True, al_wrap((left - 1)), cons(ins, acc))
+        else:
+            pi = xa_be_x64_sw_pure_info(ins, None)
+            if ((not (pi is None)) and
+                al_num_eq((head(pi) & 61496), 0) and
+                al_num_eq((tail(pi) & forbid_wm), 0)):
+                return xa_be_x64_sw_sr_find(r1, forbid_wm, ex, ref_m, tails, seen_st, al_wrap((left - 1)), cons(ins, acc))
+            else:
+                return None
+
+# Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro + (7 L_trap)`.
+# local
+def xa_be_x64_sw_sr_rw_traps(xs, pro, cmod, pfx_acc, st_acc):
+    if (xs is None):
+        return [reverse(pfx_acc), st_acc, cmod]
+    else:
+        ins = head(xs)
+        if al_eq(head(ins), sym("sw-tr")):
+            lp = xa_cmod_label(".Lswt_", cmod)
+            tlbl = head(lp)
+            cmod1 = tail(lp)
+            stub = cons([0, tlbl], xa_append_fast(pro, [[7, nth(2, ins)]]))
+            return xa_be_x64_sw_sr_rw_traps(tail(xs), pro, cmod1, cons([5, nth(1, ins), tlbl], pfx_acc), xa_append_fast(st_acc, stub))
+        else:
+            return xa_be_x64_sw_sr_rw_traps(tail(xs), pro, cmod, cons(ins, pfx_acc), st_acc)
+
+# Store-prefix early-return shrink-wrapping: keeps `pre-pro` (entry labels + `%gs:0x1f8` stack guard) strictly BEFORE
+# `pfx` so no memory access or store ever executes ahead of stack checking, and allows no trap after a store.
+# local
+def xa_be_x64_sw_store_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod):
+    if ((cmod is None) or al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))):
+        return cons(ir, cmod)
+    else:
+        forbid = (61496 | spill_m)
+        cands = xa_be_x64_sw_sr_cands(rest, 16, {})
+        if al_num_eq(al_len(cands), 0):
+            return cons(ir, cmod)
+        else:
+            ref_m = xa_be_x64_collect_ref_lbls(rest, {})
+            tails = xa_be_x64_sw_local_tails(rest, {})
+            ex = xa_be_x64_sw_collect_exits(rest, rest, cands, None, None, None, {})
+            hit = xa_be_x64_sw_sr_find(rest, forbid, ex, ref_m, tails, None, 16, None)
+            if (hit is None):
+                return cons(ir, cmod)
+            else:
+                built = xa_be_x64_sw_build_stub(nth(3, hit), {}, forbid, None, None)
+                if ((built is None) or (not al_num_eq(head(nth(2, built)), 21))):
+                    return cons(ir, cmod)
+                else:
+                    rw = xa_be_x64_sw_sr_rw_traps(nth(0, hit), pro, cmod, None, None)
+                    lps = xa_cmod_label(".Lsws_", nth(2, rw))
+                    slbl = head(lps)
+                    cmod2 = tail(lps)
+                    inv_cc = xa_be_x64_invert_cc(nth(1, hit))
+                    rfall = xa_append_fast(nth(1, built), [nth(2, built)])
+                    pfx = xa_append_fast(nth(0, rw), cons([5, inv_cc, slbl], rfall))
+                    tail_2 = cons([0, slbl], xa_append_fast(pro, xa_append_fast(nth(4, hit), nth(1, rw))))
+                    ir1 = xa_append_fast(pre_pro, xa_append_fast(pfx, tail_2))
+                    return cons(ir1, cmod2)
+
+# Fallback shrink-wrap: try fallthrough early-return, then store-prefix early-return, then pure-read entry loop shrink-wrapping.
+# local
+def xa_be_x64_sw_fallback(ir, pre_pro, pro, rest, fr, spill_m, cmod):
+    r1 = xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+    if (not al_eq(head(r1), ir)):
+        return r1
+    else:
+        r2 = xa_be_x64_sw_store_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+        if (not al_eq(head(r2), ir)):
+            return r2
+        else:
+            return xa_be_x64_sw_readloop_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+
 # Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
 # straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 # single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
@@ -2017,7 +2318,7 @@ def xa_be_x64_shrink_wrap_ex(ir, air_l_fn, fr, fn_lbl, noguard_p, sv_m, use_cnt_
                                                                 (
                                                                     lambda cand_m:
                                                                         (
-                                                                            xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                                                                            xa_be_x64_sw_fallback(ir, pre_pro, pro, rest, fr, spill_m, cmod)
                                                                             if ((cand_m is None) or
                                                                                 ((not (cmod is None)) and al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))))
                                                                             else (
@@ -2027,12 +2328,12 @@ def xa_be_x64_shrink_wrap_ex(ir, air_l_fn, fr, fn_lbl, noguard_p, sv_m, use_cnt_
                                                                                             (
                                                                                                 lambda clean_exits:
                                                                                                     (
-                                                                                                        xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                                                                                                        xa_be_x64_sw_fallback(ir, pre_pro, pro, rest, fr, spill_m, cmod)
                                                                                                         if al_num_eq(al_len(clean_exits), 0)
                                                                                                         else (
                                                                                                             lambda cut:
                                                                                                                 (
-                                                                                                                    xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                                                                                                                    xa_be_x64_sw_fallback(ir, pre_pro, pro, rest, fr, spill_m, cmod)
                                                                                                                     if (cut is None)
                                                                                                                     else (
                                                                                                                         lambda rem:

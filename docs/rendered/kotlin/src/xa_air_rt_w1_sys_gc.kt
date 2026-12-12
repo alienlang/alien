@@ -2,7 +2,7 @@
 // [Alien pure view (kotlin) | 28 fns, 0 structs | 0 effectful]
 
 // Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
-// into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB objects return `(to_p, scan)` for LOS promotion.
+// into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB LOS-eligible leaves pause inside the `>= 40` arm.
 fun xaAirRtW1sGcCopySlot(op: Any?, chdr: Any?, tg: Any?, dstBase: Any?, dstOff: Any?, majP: Any?): Any? {
     return listOf(
         "if",
@@ -17,50 +17,78 @@ fun xaAirRtW1sGcCopySlot(op: Any?, chdr: Any?, tg: Any?, dstBase: Any?, dstOff: 
                 dstOff,
                 listOf("or", listOf("-", chdr, 1L), tg)
             ),
-            Pair("let", Pair(listOf(listOf("ctot", "i64", listOf("shr", chdr, 8L))), append(
-                if (majP != null) listOf(listOf("if", listOf("u>=", "ctot", 262144L), listOf("ret", listOf("ptr->i64", "to_p"), "scan"))) else null,
+            listOf(
+                "let",
+                listOf(listOf("ctot", "i64", listOf("shr", chdr, 8L))),
                 listOf(
-                    listOf("store", "i64", "to_p", 0L, chdr),
-                    listOf(
-                        "if",
-                        listOf("u>=", "ctot", 56L),
+                    "if",
+                    listOf("u>=", "ctot", 40L),
+                    Pair("progn", append(
+                        run {
+                            if (majP != null) {
+                                listOf(
+                                    listOf(
+                                        "if",
+                                        listOf("u>=", "ctot", 262144L),
+                                        listOf(
+                                            "if",
+                                            listOf(
+                                                "!=",
+                                                listOf("and", listOf("shr", 2156005508L, listOf("shr", listOf("and", chdr, 248L), 3L)), 1L),
+                                                0L
+                                            ),
+                                            listOf("ret", listOf("ptr->i64", "to_p"), "scan")
+                                        )
+                                    )
+                                )
+                            } else {
+                                null
+                            }
+                        },
                         listOf(
-                            "let",
-                            listOf(listOf("off", "i64", listOf("-", "ctot", 32L))),
+                            listOf("store", "i64", "to_p", 0L, chdr),
                             listOf(
-                                "while",
-                                listOf(">", "off", 8L),
+                                "let",
+                                listOf(listOf("off", "i64", listOf("-", "ctot", 32L))),
                                 listOf(
-                                    "vstore",
-                                    listOf("vec", "i8", 16L),
-                                    "to_p",
-                                    "off",
-                                    listOf("vload", listOf("vec", "i8", 16L), op, "off")
+                                    "while",
+                                    listOf(">", "off", 8L),
+                                    listOf(
+                                        "vstore",
+                                        listOf("vec", "i8", 16L),
+                                        "to_p",
+                                        "off",
+                                        listOf("vload", listOf("vec", "i8", 16L), op, "off")
+                                    ),
+                                    listOf(
+                                        "vstore",
+                                        listOf("vec", "i8", 16L),
+                                        "to_p",
+                                        listOf("+", "off", 16L),
+                                        listOf("vload", listOf("vec", "i8", 16L), op, listOf("+", "off", 16L))
+                                    ),
+                                    listOf("set!", "off", listOf("-", "off", 32L))
                                 ),
                                 listOf(
                                     "vstore",
                                     listOf("vec", "i8", 16L),
                                     "to_p",
-                                    listOf("+", "off", 16L),
-                                    listOf("vload", listOf("vec", "i8", 16L), op, listOf("+", "off", 16L))
+                                    8L,
+                                    listOf("vload", listOf("vec", "i8", 16L), op, 8L)
                                 ),
-                                listOf("set!", "off", listOf("-", "off", 32L))
-                            ),
-                            listOf(
-                                "vstore",
-                                listOf("vec", "i8", 16L),
-                                "to_p",
-                                8L,
-                                listOf("vload", listOf("vec", "i8", 16L), op, 8L)
-                            ),
-                            listOf(
-                                "vstore",
-                                listOf("vec", "i8", 16L),
-                                "to_p",
-                                24L,
-                                listOf("vload", listOf("vec", "i8", 16L), op, 24L)
+                                listOf(
+                                    "vstore",
+                                    listOf("vec", "i8", 16L),
+                                    "to_p",
+                                    24L,
+                                    listOf("vload", listOf("vec", "i8", 16L), op, 24L)
+                                )
                             )
-                        ),
+                        )
+                    )),
+                    listOf(
+                        "progn",
+                        listOf("store", "i64", "to_p", 0L, chdr),
                         listOf(
                             "if",
                             listOf("==", "ctot", 24L),
@@ -87,66 +115,23 @@ fun xaAirRtW1sGcCopySlot(op: Any?, chdr: Any?, tg: Any?, dstBase: Any?, dstOff: 
                                 ),
                                 listOf(
                                     "if",
-                                    listOf("==", "ctot", 40L),
-                                    listOf(
-                                        "progn",
-                                        listOf(
-                                            "vstore",
-                                            listOf("vec", "i8", 16L),
-                                            "to_p",
-                                            8L,
-                                            listOf("vload", listOf("vec", "i8", 16L), op, 8L)
-                                        ),
-                                        listOf(
-                                            "vstore",
-                                            listOf("vec", "i8", 16L),
-                                            "to_p",
-                                            24L,
-                                            listOf("vload", listOf("vec", "i8", 16L), op, 24L)
-                                        )
-                                    ),
-                                    listOf(
-                                        "if",
-                                        listOf("==", "ctot", 48L),
-                                        listOf(
-                                            "progn",
-                                            listOf(
-                                                "vstore",
-                                                listOf("vec", "i8", 16L),
-                                                "to_p",
-                                                8L,
-                                                listOf("vload", listOf("vec", "i8", 16L), op, 8L)
-                                            ),
-                                            listOf(
-                                                "vstore",
-                                                listOf("vec", "i8", 16L),
-                                                "to_p",
-                                                24L,
-                                                listOf("vload", listOf("vec", "i8", 16L), op, 24L)
-                                            ),
-                                            listOf("store", "i64", "to_p", 40L, listOf("load", "i64", op, 40L))
-                                        ),
-                                        listOf(
-                                            "if",
-                                            listOf("==", "ctot", 16L),
-                                            listOf("store", "i64", "to_p", 8L, listOf("load", "i64", op, 8L))
-                                        )
-                                    )
+                                    listOf("==", "ctot", 16L),
+                                    listOf("store", "i64", "to_p", 8L, listOf("load", "i64", op, 8L))
                                 )
                             )
                         )
-                    ),
-                    listOf("store", "i64", op, 0L, listOf("or", listOf("ptr->i64", "to_p"), 1L)),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", dstBase),
-                        dstOff,
-                        listOf("or", listOf("ptr->i64", "to_p"), tg)
-                    ),
-                    listOf("set!", "to_p", listOf("ptr+", "to_p", "ctot"))
-                )
-            )))
+                    )
+                ),
+                listOf("store", "i64", op, 0L, listOf("or", listOf("ptr->i64", "to_p"), 1L)),
+                listOf(
+                    "store",
+                    "i64",
+                    listOf("i64->ptr", dstBase),
+                    dstOff,
+                    listOf("or", listOf("ptr->i64", "to_p"), tg)
+                ),
+                listOf("set!", "to_p", listOf("ptr+", "to_p", "ctot"))
+            )
         ),
         listOf(
             "let",
@@ -198,18 +183,83 @@ private fun xaAirRtW1sGcMajorFastSlot(ovExpr: Any?, dstBase: Any?, dstOff: Any?)
     )
 }
 
-// Pair (hdr == 6152) branch of the call-free major Cheney scanner (no sbin): zero stack spills.
+// Pair (hdr == 6152) branch of `rt_w1s_gc_scan_major_fast`: zero-spill 2x-MLP across car/cdr (3 copy-slot bodies),
+// reloading cdr from L1 after copying car, checking car/cdr aliasing, and keeping `scan` unchanged for LOS pause.
 private fun xaAirRtW1sGcMajorFastPair(): Any? {
     return listOf(
         "progn",
-        xaAirRtW1sGcMajorFastSlot(listOf("load", "i64", listOf("i64->ptr", "scan"), 8L), "scan", 8L),
-        xaAirRtW1sGcMajorFastSlot(listOf("load", "i64", listOf("i64->ptr", "scan"), 16L), "scan", 16L),
+        listOf(
+            "let",
+            listOf(listOf("ov0", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 8L))),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf(
+                        "or",
+                        listOf("u<", listOf("-", "ov0", "os"), "tosz"),
+                        listOf("u<", listOf("-", "ov0", "ns"), "tnsz")
+                    ),
+                    listOf("u<", listOf("-", listOf("and", "ov0", 7L), 1L), 6L)
+                ),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("tg0", "i64", listOf("and", "ov0", 7L)),
+                        listOf("op0", "ptr", listOf("i64->ptr", listOf("and", "ov0", -8L))),
+                        listOf("chdr0", "i64", listOf("load", "i64", "op0", 0L)),
+                        listOf("chdr1", "i64", 0L)
+                    ),
+                    listOf(
+                        "let",
+                        listOf(listOf("ov1p", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 16L))),
+                        listOf(
+                            "if",
+                            listOf(
+                                "or",
+                                listOf("u<", listOf("-", "ov1p", "os"), "tosz"),
+                                listOf("u<", listOf("-", "ov1p", "ns"), "tnsz")
+                            ),
+                            listOf(
+                                "if",
+                                listOf("u<", listOf("-", listOf("and", "ov1p", 7L), 1L), 6L),
+                                listOf(
+                                    "set!",
+                                    "chdr1",
+                                    listOf("load", "i64", listOf("i64->ptr", listOf("and", "ov1p", -8L)), 0L)
+                                )
+                            )
+                        )
+                    ),
+                    xaAirRtW1sGcCopySlot("op0", "chdr0", "tg0", "scan", 8L, true),
+                    listOf(
+                        "if",
+                        listOf("!=", "chdr1", 0L),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("ov1", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 16L)),
+                                listOf("tg1", "i64", listOf("and", "ov1", 7L)),
+                                listOf("op1", "ptr", listOf("i64->ptr", listOf("and", "ov1", -8L)))
+                            ),
+                            listOf(
+                                "if",
+                                listOf("==", listOf("ptr->i64", "op1"), listOf("ptr->i64", "op0")),
+                                listOf("set!", "chdr1", listOf("load", "i64", "op1", 0L))
+                            ),
+                            xaAirRtW1sGcCopySlot("op1", "chdr1", "tg1", "scan", 16L, true)
+                        )
+                    )
+                ),
+                xaAirRtW1sGcMajorFastSlot(listOf("load", "i64", listOf("i64->ptr", "scan"), 16L), "scan", 16L)
+            )
+        ),
         listOf("set!", "scan", listOf("+", "scan", 24L))
     )
 }
 
-// Generic (hdr != 6152) branch of the call-free major Cheney scanner (no sbin): fast-checks strings (16) and HAMT (232)
-// and reloads totb after the inner loop so zero registers spill across the scan.
+// Generic (hdr != 6152) branch of `rt_w1s_gc_scan_major_fast`: zero-spill 1-slot loop with fast paths for strings (16),
+// HAMT nodes (232), maps (168, root at +16), vectors (104), and closures (32).
 private fun xaAirRtW1sGcMajorFastGeneric(): Any? {
     return listOf(
         "let",
@@ -236,32 +286,32 @@ private fun xaAirRtW1sGcMajorFastGeneric(): Any? {
                 listOf("set!", "se", listOf("+", "scan", listOf("shr", "hdr", 8L)))
             ),
             listOf(
-                "progn",
+                "if",
+                listOf("==", "sub", 168L),
                 listOf(
-                    "if",
-                    listOf("==", listOf("and", listOf("shr", 577282360L, listOf("shr", "sub", 3L)), 1L), 0L),
-                    listOf(
-                        "progn",
-                        listOf("set!", "scan", listOf("+", "scan", listOf("shr", "hdr", 8L))),
-                        listOf("continue")
-                    )
+                    "progn",
+                    listOf("set!", "sb", listOf("+", "scan", 16L)),
+                    listOf("set!", "se", listOf("+", "scan", 24L))
                 ),
                 listOf(
-                    "if",
-                    listOf("==", "sub", 104L),
+                    "progn",
                     listOf(
-                        "let",
-                        listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 8L))),
-                        listOf("set!", "sb", listOf("+", "scan", 16L)),
-                        listOf("set!", "se", listOf("+", listOf("+", "scan", 16L), listOf("shl", "n", 3L)))
+                        "if",
+                        listOf("==", listOf("and", listOf("shr", 577282360L, listOf("shr", "sub", 3L)), 1L), 0L),
+                        listOf(
+                            "progn",
+                            listOf("set!", "scan", listOf("+", "scan", listOf("shr", "hdr", 8L))),
+                            listOf("continue")
+                        )
                     ),
                     listOf(
                         "if",
-                        listOf("==", "sub", 168L),
+                        listOf("==", "sub", 104L),
                         listOf(
-                            "progn",
+                            "let",
+                            listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 8L))),
                             listOf("set!", "sb", listOf("+", "scan", 16L)),
-                            listOf("set!", "se", listOf("+", "scan", 24L))
+                            listOf("set!", "se", listOf("+", listOf("+", "scan", 16L), listOf("shl", "n", 3L)))
                         ),
                         listOf(
                             "if",
@@ -484,7 +534,7 @@ fun xaAirRtW1sGcWrapMajorFast(name: Any?, genBr: Any?, pairBr: Any?): Any? {
     )
 }
 
-// Builds `rt_w1s_gc_scan_major_fast` and its `rt_w1s_gc_scan_major_loop` driver (no sbin checks).
+// Builds `rt_w1s_gc_scan_major_fast` (zero-spill 2x-MLP pair + generic scanner) and its `rt_w1s_gc_scan_major_loop` driver.
 private fun xaAirRtW1sRtW1sGcScanMajorLoopForms(): Any? {
     return listOf(
         xaAirRtW1sGcWrapMajorFast(
@@ -644,22 +694,21 @@ private fun xaAirRtW1sGcArenaRoutinesPart01(): Any? {
                     "let*",
                     listOf(
                         listOf("ns", "i64", listOf("tc-load", "nursery-start")),
-                        listOf("ne", "i64", listOf("tc-load", "nursery-end")),
-                        listOf("nsz", "i64", listOf("-", "ne", "ns")),
+                        listOf("nsz", "i64", listOf("-", listOf("tc-load", "nursery-end"), "ns")),
                         listOf("adepth", "i64", listOf("tc-load", "arena-depth"))
                     ),
                     listOf(
                         "if",
-                        listOf("and", listOf("==", "adepth", 0L), listOf("u<", listOf("-", "slot_addr", "ns"), "nsz")),
-                        listOf("ret")
-                    ),
-                    listOf(
-                        "let",
-                        listOf(listOf("obj", "i64", listOf("-", "vw", "tg"))),
-                        listOf("if", listOf("u>=", listOf("-", "obj", "ns"), "nsz"), listOf("ret")),
+                        listOf("==", "adepth", 0L),
                         listOf(
-                            "if",
-                            listOf(">", "adepth", 0L),
+                            "progn",
+                            listOf("if", listOf("u<", listOf("-", "slot_addr", "ns"), "nsz"), listOf("ret")),
+                            listOf("if", listOf("u>=", listOf("-", listOf("-", "vw", "tg"), "ns"), "nsz"), listOf("ret"))
+                        ),
+                        listOf(
+                            "let",
+                            listOf(listOf("obj", "i64", listOf("-", "vw", "tg"))),
+                            listOf("if", listOf("u>=", listOf("-", "obj", "ns"), "nsz"), listOf("ret")),
                             listOf(
                                 "let*",
                                 listOf(
@@ -691,38 +740,38 @@ private fun xaAirRtW1sGcArenaRoutinesPart01(): Any? {
                                         )
                                     )
                                 )
-                            )
-                        ),
-                        listOf("if", listOf("u<", listOf("-", "slot_addr", "ns"), "nsz"), listOf("ret")),
-                        listOf(
-                            "let",
-                            listOf(
-                                listOf("cnt", "i64", listOf("tc-load", "remset-count")),
-                                listOf("cap", "i64", listOf("tc-load", "remset-cap")),
-                                listOf("buf", "i64", listOf("tc-load", "remset-buf"))
                             ),
-                            listOf(
-                                "if",
-                                listOf(
-                                    "and",
-                                    listOf("!=", "buf", 0L),
-                                    listOf(">", "cnt", 0L),
-                                    listOf(
-                                        "==",
-                                        listOf("loadx", "i64", listOf("i64->ptr", "buf"), listOf("-", "cnt", 1L), 8L, 0L),
-                                        "slot_addr"
-                                    )
-                                ),
-                                listOf("ret")
-                            ),
-                            listOf(
-                                "if",
-                                listOf("or", listOf("==", "buf", 0L), listOf(">=", "cnt", "cap")),
-                                listOf("tailcall", "rt_w1s_rem_grow_and_push", "slot_addr")
-                            ),
-                            listOf("storex", "i64", listOf("i64->ptr", "buf"), "cnt", 8L, 0L, "slot_addr"),
-                            listOf("tc-store", "remset-count", listOf("+", "cnt", 1L))
+                            listOf("if", listOf("u<", listOf("-", "slot_addr", "ns"), "nsz"), listOf("ret"))
                         )
+                    ),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf("cnt", "i64", listOf("tc-load", "remset-count")),
+                            listOf("cap", "i64", listOf("tc-load", "remset-cap")),
+                            listOf("buf", "i64", listOf("tc-load", "remset-buf"))
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("!=", "buf", 0L),
+                                listOf(">", "cnt", 0L),
+                                listOf(
+                                    "==",
+                                    listOf("loadx", "i64", listOf("i64->ptr", "buf"), listOf("-", "cnt", 1L), 8L, 0L),
+                                    "slot_addr"
+                                )
+                            ),
+                            listOf("ret")
+                        ),
+                        listOf(
+                            "if",
+                            listOf("or", listOf("==", "buf", 0L), listOf(">=", "cnt", "cap")),
+                            listOf("tailcall", "rt_w1s_rem_grow_and_push", "slot_addr")
+                        ),
+                        listOf("storex", "i64", listOf("i64->ptr", "buf"), "cnt", 8L, 0L, "slot_addr"),
+                        listOf("tc-store", "remset-count", listOf("+", "cnt", 1L))
                     )
                 )
             )

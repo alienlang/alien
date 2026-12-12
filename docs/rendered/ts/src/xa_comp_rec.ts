@@ -4825,7 +4825,7 @@ export function xaAirOptBwUleDomP(vr: unknown, k: bigint, b: bigint, cx: unknown
 }
 
 export function xaAirOptLFnPostRo(fn: unknown, roFns: unknown): unknown {
-  return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))));
+  return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))))))))))))));
 }
 
 export function xaAirOptLFnPost(fn: unknown): unknown {

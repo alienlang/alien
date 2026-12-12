@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 18 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 17 fns, 2 structs | 0 effectful]
 package acr_huff
 
 // Alien semantics helpers used below
@@ -508,26 +508,17 @@ func huffFlushTail(word int64, n int64, sb Strbuf) string {
 	}
 }
 
-// Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-// Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
-// local
-// !unique: sb: !strbuf
-func huffDrainAndCont(s string, i int64, n int64, codes []int64, lens []int64, acc int64, nbits int64, sb Strbuf) string {
-	if (nbits < 8) {
-		return huffEncodeLoop(s, i, n, codes, lens, acc, nbits, sb)
-	} else {
-		rem := alWrap((nbits - 8))
-		oct := (alShr(acc, rem) & 255)
-		acc1 := func() any { if (rem == 0) { return 0 }; return (acc & alWrap((alWrap(alShl(1, rem)) - 1))) }()
-		return huffDrainAndCont(s, i, n, codes, lens, acc1, rem, strbufPushByteBang(sb, oct))
-	}
-}
-
-// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte).
+// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+// Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
 // local
 // !unique: sb: !strbuf
 func huffEncodeLoop(s string, i int64, n int64, codes []int64, lens []int64, acc int64, nbits int64, sb Strbuf) string {
-	if (i >= n) {
+	if (nbits >= 8) {
+		rem := alWrap((nbits - 8))
+		oct := (alShr(acc, rem) & 255)
+		acc1 := func() any { if (rem == 0) { return 0 }; return (acc & alWrap((alWrap(alShl(1, rem)) - 1))) }()
+		return huffEncodeLoop(s, i, n, codes, lens, acc1, rem, strbufPushByteBang(sb, oct))
+	} else if (i >= n) {
 		if (nbits == 0) {
 			return strbufToStr(sb)
 		} else {
@@ -540,7 +531,7 @@ func huffEncodeLoop(s string, i int64, n int64, codes []int64, lens []int64, acc
 		bl := alAt(lens, b)
 		acc1 := (alWrap(alShl(acc, bl)) | alVecRef(codes, b))
 		nb1 := alWrap((nbits + bl))
-		return huffDrainAndCont(s, alWrap((i + 1)), n, codes, lens, acc1, nb1, sb)
+		return huffEncodeLoop(s, alWrap((i + 1)), n, codes, lens, acc1, nb1, sb)
 	}
 }
 

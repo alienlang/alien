@@ -1,0 +1,296 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/rt_gc_hamt_pvec_speed_test.aln
+;;; Multi-target GC64K, HAMT key-edge / affine !map FBIP / map-keys, and packed-vector regression suite.
+;;; Verifies exact parity across x86-64 (-O1, -O2 --verify-ir, -O2 --gc-size 65536),
+;;; AArch64 (qemu-aarch64 default and GC64K), Wasm32 (node and bun), and sandbox mode 2.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Prints a PASS or FAIL line and returns 0 on pass or 1 on failure.
+(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) 0)
+    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
+
+;; Runs an external command and returns (ok . trimmed-output).
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
+
+;; Portable test Part 1: HAMT key-edge parity (0.0/-0.0/NaN/BigInt/string/symbol/struct/compound),
+;; affine !map FBIP updates/splits/deletes, and small/large map-keys ordering.
+(def- src-part1 () -> str
+  (cat "(struct tag-k (a i64) (b str))\n"
+       "(def- mk-str ((pfx str) (i i64) (sfx str)) -> str (cat pfx (str i) sfx))\n"
+       "(def- test-hamt-edges () -> i64\n"
+       "  (let* ((pz 0.0)\n"
+       "         (nz -0.0)\n"
+       "         (nan (/ 0.0 0.0))\n"
+       "         (nan2 (/ (f64 (fx- (len \"ab\") 2)) 0.0))\n"
+       "         (big1 1000000000000000000000000000001)\n"
+       "         (big2 (+ 1000000000000000000000000000000 1))\n"
+       "         (s1 (mk-str \"k\" 1 \"\"))\n"
+       "         (s1b (mk-str \"k\" 1 \"\"))\n"
+       "         (s18 (mk-str \"medium_key_123456_\" 7 \"\"))\n"
+       "         (s18b (mk-str \"medium_key_123456_\" 7 \"\"))\n"
+       "         (s40 (mk-str \"very_long_string_key_exceeding_32_bytes_\" 9 \"\"))\n"
+       "         (s40b (mk-str \"very_long_string_key_exceeding_32_bytes_\" 9 \"\"))\n"
+       "         (k-struct (make-tag-k 7 \"xy\"))\n"
+       "         (k-struct2 (make-tag-k 7 (cat \"x\" \"y\")))\n"
+       "         (k-list (list 1 \"ab\" 'sym))\n"
+       "         (k-list2 (list 1 (cat \"a\" \"b\") 'sym))\n"
+       "         (m0 (put (put (put (put (put (put (put (put (put (put (map)\n"
+       "               pz 10) nz 20) nan 30) big1 40) s1 50) s18 60) s40 70)\n"
+       "               k-struct 80) k-list 90) 'alpha 100))\n"
+       "         (m1 (put (put m0 nil 110) t 120))\n"
+       "         (ok1 (and (fx= (get m1 pz) 20) (fx= (get m1 nz) 20)\n"
+       "                   (equal (has m1 pz) t) (equal (has m1 nz) t)\n"
+       "                   (equal (has m1 nan2) nil) (fx= (len m1) 11)\n"
+       "                   (equal (equal nan nan2) nil)\n"
+       "                   (fx= (get m1 big2) 40) (equal (has m1 big2) t)\n"
+       "                   (fx= (get m1 s1b) 50) (equal (has m1 s1b) t)\n"
+       "                   (fx= (get m1 s18b) 60) (equal (has m1 s18b) t)\n"
+       "                   (fx= (get m1 s40b) 70) (equal (has m1 s40b) t)\n"
+       "                   (fx= (get m1 k-struct2) 80) (fx= (get m1 k-list2) 90)\n"
+       "                   (fx= (get m1 'alpha) 100) (fx= (get m1 nil) 110) (fx= (get m1 t) 120)\n"
+       "                   (equal (has m1 \"missing_key_12345678\") nil))))\n"
+       "    (if ok1 1 0)))\n"
+       "(def- fill-fbip-str ((m !map) (i i64) (n i64)) -> !map\n"
+       "  (if (fx>= i n) m\n"
+       "    (let ((k (cond ((fx= (fxmod i 4) 0) (mk-str \"a\" i \"\"))\n"
+       "                   ((fx= (fxmod i 4) 1) (mk-str \"short_\" i \"\"))\n"
+       "                   ((fx= (fxmod i 4) 2) (mk-str \"medium_key_12345_\" i \"\"))\n"
+       "                   (t (mk-str \"long_key_prefix_exceeding_32_bytes_\" i \"\")))))\n"
+       "      (fill-fbip-str (put m k (fx+ i 1)) (fx+ i 1) n))))\n"
+       "(def- upd-fbip-str ((m !map) (i i64) (n i64)) -> map\n"
+       "  (if (fx>= i n) m\n"
+       "    (let ((k (cond ((fx= (fxmod i 4) 0) (mk-str \"a\" i \"\"))\n"
+       "                   ((fx= (fxmod i 4) 1) (mk-str \"short_\" i \"\"))\n"
+       "                   ((fx= (fxmod i 4) 2) (mk-str \"medium_key_12345_\" i \"\"))\n"
+       "                   (t (mk-str \"long_key_prefix_exceeding_32_bytes_\" i \"\")))))\n"
+       "      (upd-fbip-str (put m k (fx* i 3)) (fx+ i 1) n))))\n"
+       "(def- check-str-map ((m map) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((k (cond ((fx= (fxmod i 4) 0) (mk-str \"a\" i \"\"))\n"
+       "                    ((fx= (fxmod i 4) 1) (mk-str \"short_\" i \"\"))\n"
+       "                    ((fx= (fxmod i 4) 2) (mk-str \"medium_key_12345_\" i \"\"))\n"
+       "                    (t (mk-str \"long_key_prefix_exceeding_32_bytes_\" i \"\"))))\n"
+       "           (v (get m k))\n"
+       "           (h (has m k)))\n"
+       "      (check-str-map m (fx+ i 1) n (if (and h (fx= v (fx* i 3))) (fx+ acc 1) acc)))))\n"
+       "(def- del-even ((m map) (i i64) (n i64)) -> map\n"
+       "  (if (fx>= i n) m\n"
+       "    (del-even (del m (mk-str \"a\" i \"\")) (fx+ i 4) n)))\n"
+       "(def- fill-small-keys ((m map) (i i64) (n i64)) -> map\n"
+       "  (if (fx>= i n) m (fill-small-keys (put m (mk-str \"k\" (fx- n i) \"\") i) (fx+ i 1) n)))\n"
+       "(def- test-map-keys () -> i64\n"
+       "  (let* ((m0 (map))\n"
+       "         (m1 (put (map) \"solo\" 1))\n"
+       "         (m2 (put (put (map) \"z\" 1) \"a\" 2))\n"
+       "         (m6 (put (put (put (put (put (put (map) \"notes\" 1) \"id\" 2) \"tags\" 3) \"active\" 4) \"attrs\" 5) \"name\" 6))\n"
+       "         (m16 (fill-small-keys (map) 0 16))\n"
+       "         (m80 (fill-small-keys (map) 0 80))\n"
+       "         (k6 (map-keys m6))\n"
+       "         (k16 (map-keys m16))\n"
+       "         (k80 (map-keys m80))\n"
+       "         (ok (and (null (map-keys m0))\n"
+       "                  (equal (map-keys m1) '(\"solo\"))\n"
+       "                  (equal (map-keys m2) '(\"a\" \"z\"))\n"
+       "                  (equal k6 '(\"active\" \"attrs\" \"id\" \"name\" \"notes\" \"tags\"))\n"
+       "                  (fx= (len k16) 16) (equal (car k16) \"k1\")\n"
+       "                  (fx= (len k80) 80) (equal (car k80) \"k1\"))))\n"
+       "    (if ok 1 0)))\n"))
+
+;; Portable test Part 2: GC64K aliasing, consecutive maps, remset MLP, large non-LOS vec, and pvec columnar edge cases.
+(def- src-part2 () -> str
+  (cat "(def- mk-map-vec ((v !vec) (i i64) (n i64)) -> vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let ((m (put (put (put (map) \"id\" i) \"name\" (mk-str \"u\" i \"\")) \"val\" (fx* i 7))))\n"
+       "      (mk-map-vec (vec-set v i m) (fx+ i 1) n))))\n"
+       "(def- churn-remset ((old !vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) (fx+ acc (len (car (at old 0))))\n"
+       "    (let* ((s (mk-str \"nursery_\" i \"_payload\"))\n"
+       "           (p (cons s s))\n"
+       "           (idx (fxmod i 64))\n"
+       "           (m (put (put (put (map) \"k\" i) \"s\" s) (sym s) i))\n"
+       "           (a-res (with-arena (let ((t1 (cons i (cons s nil)))) (fx+ (car t1) (len (car (cdr t1)))))))\n"
+       "           (next-acc (fx+ acc (fx+ a-res (fx+ (len (car p)) (get m \"k\"))))))\n"
+       "      (churn-remset (vec-set (vec-set old idx p) idx p) (fx+ i 1) n next-acc))))\n"
+       "(def- sum-map-vec ((v vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (sum-map-vec v (fx+ i 1) n (fx+ acc (get (at v i) \"val\")))))\n"
+       "(def- fill-pvec-edge ((kv i64-vec) (fv f64-vec) (iv i32-vec) (i i64) (n i64)) -> (list any)\n"
+       "  (if (fx>= i n) (list kv fv iv)\n"
+       "    (let* ((k (cond ((fx= (fxmod i 17) 0) 0)\n"
+       "                    ((fx= (fxmod i 19) 0) -1)\n"
+       "                    (t (fx- (fxmod (fx* i 97) 2500) 500))))\n"
+       "           (x (if (fx= k 0) (if (fx= i 0) -0.0 0.0) (f64+ 1.5 (f64 (fxmod i 7)))))\n"
+       "           (sel-i (if (fx= (fxmod i 23) 0) 0 (fxmod (fx* i 13) n))))\n"
+       "      (fill-pvec-edge (i64-vec-set kv i k) (f64-vec-set fv i x) (i32-vec-set iv i sel-i) (fx+ i 1) n))))\n"
+       "(def- sum-f64v ((fv f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+       "  (if (fx>= i n) acc (sum-f64v fv (fx+ i 1) n (f64+ acc (f64-vec-ref fv i)))))\n"
+       "(def- sum-i64v ((iv i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (sum-i64v iv (fx+ i 1) n (fx+ acc (i64-vec-ref iv i)))))\n"
+       "(def- mk-rep-loop ((sb !strbuf) (ch i64) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (mk-rep-loop (strbuf-push-byte! sb ch) ch (fx- n 1))))\n"
+       "(def- mk-rep ((ch i64) (n i64)) -> str (mk-rep-loop (strbuf-new n) ch n))\n"
+       "(def- test-pvec-edges () -> i64\n"
+       "  (let* ((n 3005)\n"
+       "         (vs (fill-pvec-edge (i64-vec-make n 0) (f64-vec-make n 0.0) (i32-vec-make n 0) 0 n))\n"
+       "         (kv (at vs 0)) (fv (at vs 1)) (iv (at vs 2))\n"
+       "         (hs (i64-vec-hash-sum kv fv 0 n))\n"
+       "         (ok-v (car hs)) (os-v (cdr hs))\n"
+       "         (hs-empty (i64-vec-hash-sum kv fv 5 5))\n"
+       "         (z-only-k (i64-vec-make 1 0))\n"
+       "         (z-only-v (f64-vec-make 1 -0.0))\n"
+       "         (hs-z (i64-vec-hash-sum z-only-k z-only-v 0 1))\n"
+       "         (cd (i64-vec-count-distinct-sel kv iv))\n"
+       "         (cd-empty (i64-vec-count-distinct-sel kv (i32-vec-make 0 0)))\n"
+       "         (rp (i64-vec-radix-part8 kv fv 0 n))\n"
+       "         (rp-odd (i64-vec-radix-part8 kv fv 0 1))\n"
+       "         (h1 (i32-vec-hist iv 0 n 64))\n"
+       "         (h-tot (sum-i64v h1 0 64 0))\n"
+       "         (s-in (sum-f64v fv 0 n 0.0))\n"
+       "         (s-hs (sum-f64v os-v 0 (len os-v) 0.0))\n"
+       "         (s-rp (sum-f64v (cdr (cdr rp)) 0 n 0.0))\n"
+       "         (k-in (sum-i64v kv 0 n 0))\n"
+       "         (k-rp (sum-i64v (car (cdr rp)) 0 n 0))\n"
+       "         (z-bits (f64->bits (f64-vec-ref (cdr hs-z) 0)))\n"
+       "         (ok (and (f64= s-in s-hs) (f64= s-in s-rp) (fx= k-in k-rp)\n"
+       "                  (fx= (len (car hs-empty)) 0) (fx= (len (cdr hs-empty)) 0)\n"
+       "                  (fx= (len (car hs-z)) 1) (fx= (i64-vec-ref (car hs-z) 0) 0)\n"
+       "                  (= z-bits 9223372036854775808)\n"
+       "                  (fx= (len ok-v) 2280) (fx= cd 2200) (fx= cd-empty 0)\n"
+       "                  (fx= (len (car (cdr rp-odd))) 1)\n"
+       "                  (fx= (i64-vec-ref (car rp) 8) n)\n"
+       "                  (fx= h-tot 194))))\n"
+       "    (if ok (fx+ (len ok-v) (fx+ cd h-tot)) -1)))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((r1 (test-hamt-edges))\n"
+       "         (m-fb (upd-fbip-str (fill-fbip-str (map) 0 180) 0 180))\n"
+       "         (r2 (check-str-map m-fb 0 180 0))\n"
+       "         (m-del (del-even m-fb 0 180))\n"
+       "         (r3 (len m-del))\n"
+       "         (r4 (test-map-keys))\n"
+       "         (los-s (mk-rep 65 270000))\n"
+       "         (los-pair (cons los-s los-s))\n"
+       "         (big-ptr-v (vec-set (vec-make 33000 nil) 32999 los-pair))\n"
+       "         (big-v (mk-map-vec (vec-make 600 nil) 0 600))\n"
+       "         (r5 (churn-remset (vec-make 64 nil) 0 400 0))\n"
+       "         (r6 (sum-map-vec big-v 0 600 0))\n"
+       "         (r7 (test-pvec-edges))\n"
+       "         (lp (at big-ptr-v 32999))\n"
+       "         (r8 (if (and (eq (car lp) (cdr lp)) (fx= (len (car lp)) 270000) (fx= (byte (car lp) 269999) 65)) 1 0))\n"
+       "         (out (cat (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4)\n"
+       "                   \":\" (str r5) \":\" (str r6) \":\" (str r7) \":\" (str r8))))\n"
+       "    (print out)\n"
+       "    (if (and (fx= r1 1) (fx= r2 180) (fx= r3 135) (fx= r4 1) (fx> r5 0) (fx= r6 1257900) (fx= r7 4674) (fx= r8 1))\n"
+       "      0 1)))\n"
+       "(def xa-cli-main () -> i64 !io (main))\n"))
+
+;; Minimal WASI runner JS compatible with both node and bun for running a standalone wasm32-wasi module.
+(def- wasi-runner-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "const mod = new WebAssembly.Module(bytes);\n"
+       "let inst;\n"
+       "const view = () => new Uint8Array(inst.exports.memory.buffer);\n"
+       "const dv = () => new DataView(inst.exports.memory.buffer);\n"
+       "let code = 0;\n"
+       "const imports = { wasi_snapshot_preview1: {\n"
+       "  fd_write(fd, p, cnt, wr) {\n"
+       "    let n = 0;\n"
+       "    for (let i = 0; i < cnt; i++, p += 8) {\n"
+       "      const s = dv().getUint32(p, true), l = dv().getUint32(p + 4, true);\n"
+       "      fs.writeSync(fd, view().subarray(s, s + l)); n += l;\n"
+       "    }\n"
+       "    dv().setUint32(wr, n, true); return 0;\n"
+       "  },\n"
+       "  fd_read(fd, p, cnt, rd) { dv().setUint32(rd, 0, true); return 0; },\n"
+       "  clock_time_get(id, prec, out) { dv().setBigUint64(out, 1000000000n, true); return 0; },\n"
+       "  random_get(buf, len) { for (let i = 0; i < len; i++) view()[buf + i] = (i * 37 + 13) & 255; return 0; },\n"
+       "  proc_exit(c) { code = c; throw { wasiExit: true }; }\n"
+       "} };\n"
+       "inst = new WebAssembly.Instance(mod, imports);\n"
+       "try { inst.exports._start(); } catch (e) { if (!e || !e.wasiExit) throw e; }\n"
+       "process.exit(code);\n"))
+
+;; Sandbox mode 2 parity fixture covering map-keys, HAMT lookups/puts, and packed-vector hash-sum/count-distinct.
+(def- src-sandbox () -> str
+  (cat "(def main () !jit\n"
+       "  (let* ((sb-src '((def main ()\n"
+       "                     (let* ((m (put (put (put (put (map) \"d\" 4) \"b\" 2) \"a\" 1) \"c\" 3))\n"
+       "                            (ks (map-keys m))\n"
+       "                            (kv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 0) 1 7) 2 7))\n"
+       "                            (fv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 2.0) 1 3.0) 2 5.0))\n"
+       "                            (hs (i64-vec-hash-sum kv fv 0 3))\n"
+       "                            (iv (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 0) 1 1) 2 2))\n"
+       "                            (cd (i64-vec-count-distinct-sel kv iv)))\n"
+       "                       (list ks (get m \"c\") (len (car hs)) cd)))))\n"
+       "         (sbr (xa-jit-sandbox sb-src \"main\" nil \"none\" 16777216 5000000))\n"
+       "         (want '((\"a\" \"b\" \"c\" \"d\") 3 2 2)))\n"
+       "    (if (and (equal (at sbr 0) 'ok) (equal (at sbr 1) want)) 1 sbr)))\n"))
+
+;; Locates a binary by name across PATH and $HOME/bin.
+(def- find-tool ((name str)) -> any (!exec !fs-ro)
+  (let* ((w (sh/exec-cmd (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
+         (p (s/trim (at w 1))))
+    (if (fx> (len p) 0) p
+      (let ((h (sh/getenv "HOME")))
+        (if (and (stringp h) (sh/exec-p (cat h "/bin/" name))) (cat h "/bin/" name) nil)))))
+
+;; Compiles and executes the multi-target GC/HAMT/PVec parity matrix across x86-64, AArch64, Wasm32, and sandbox.
+(def xa-cli-main () (!io !fs !exec !try)
+  (print "=== rt_gc_hamt_pvec_speed_test ===")
+  (sh/with-temp-dir "rt_gc_hamt_pvec_speed"
+    (lambda ((td str)) -> i64
+      (let* ((alien "./build/alien")
+             (src-p (cat td "/core.aln"))
+             (sb-p (cat td "/sb.aln"))
+             (js-p (cat td "/run_wasi.mjs"))
+             (b-o1 (cat td "/core_o1"))
+             (b-o2 (cat td "/core_o2"))
+             (b-a64 (cat td "/core_a64"))
+             (b-wasm (cat td "/core.wasm"))
+             (_w1 (write-file src-p (cat (src-part1) (src-part2))))
+             (_w2 (write-file sb-p (src-sandbox)))
+             (_w3 (write-file js-p (wasi-runner-js)))
+             (c-o1 (run-bin (list alien "-O1" "--file" src-p "--bin" b-o1)))
+             (c-o2 (run-bin (list alien "-O2" "--verify-ir" "--file" src-p "--bin" b-o2)))
+             (c-a64 (run-bin (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-p "--bin" b-a64)))
+             (c-wasm (run-bin (list alien "-O2" "--target" "wasm32-wasi" "--file" src-p "--out-obj" b-wasm)))
+             (fails 0)
+             (fails (fx+ fails (ck (car c-o1) "build x86-64 -O1" (cdr c-o1))))
+             (fails (fx+ fails (ck (car c-o2) "build x86-64 -O2 --verify-ir" (cdr c-o2))))
+             (fails (fx+ fails (ck (car c-a64) "build aarch64 -O2 --verify-ir" (cdr c-a64))))
+             (fails (fx+ fails (ck (car c-wasm) "build wasm32-wasi -O2" (cdr c-wasm))))
+             (r-o1 (if (car c-o1) (run-bin (list b-o1)) (cons nil "skip")))
+             (r-o2 (if (car c-o2) (run-bin (list b-o2)) (cons nil "skip")))
+             (r-64k (if (car c-o2) (run-bin (list b-o2 "--gc-size" "65536")) (cons nil "skip")))
+             (r-sb (run-bin (list "./build/alien-compiler" "--jit-aln" sb-p "--call" "main")))
+             (fails (fx+ fails (ck (and (car r-o1) (equal (cdr r-o1) "1:180:135:1:174599:1257900:4674:1")) "run x86-64 -O1" (cdr r-o1))))
+             (fails (fx+ fails (ck (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
+             (fails (fx+ fails (ck (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
+             (fails (fx+ fails (ck (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
+             (q-bin (or (sh/find-qemu-aarch64) (find-tool "qemu-aarch64")))
+             (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
+                      (let* ((ra (run-bin (list q-bin b-a64)))
+                             (ra64 (run-bin (list q-bin b-a64 "--gc-size" "65536")))
+                             (f1 (ck (and (car ra) (equal (cdr ra) (cdr r-o1))) "parity aarch64 == x86-64" (cdr ra)))
+                             (f2 (ck (and (car ra64) (equal (cdr ra64) (cdr r-o1))) "parity aarch64 GC64K == x86-64" (cdr ra64))))
+                        (fx+ fails (fx+ f1 f2)))
+                      (progn (print "  [SKIP] qemu-aarch64 run: qemu-aarch64 not found") fails)))
+             (node-bin (find-tool "node"))
+             (fails (if (and (car c-wasm) (stringp node-bin) (fx> (len node-bin) 0))
+                      (let ((rn (run-bin (list node-bin js-p b-wasm))))
+                        (fx+ fails (ck (and (car rn) (equal (cdr rn) (cdr r-o1))) "parity wasm32 (node) == x86-64" (cdr rn))))
+                      (progn (print "  [SKIP] wasm32 node run: node not found") fails)))
+             (bun-bin (find-tool "bun"))
+             (fails (if (and (car c-wasm) (stringp bun-bin) (fx> (len bun-bin) 0))
+                      (let ((rb (run-bin (list bun-bin js-p b-wasm))))
+                        (fx+ fails (ck (and (car rb) (equal (cdr rb) (cdr r-o1))) "parity wasm32 (bun) == x86-64" (cdr rb))))
+                      (progn (print "  [SKIP] wasm32 bun run: bun not found") fails))))
+        (if (fx= fails 0)
+          (progn (print "ALL rt_gc_hamt_pvec_speed_test CHECKS PASSED") 0)
+          (progn (print (cat "FAILED: " (str fails) " check(s)")) 1))))))
