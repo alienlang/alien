@@ -2092,8 +2092,8 @@
 
 ;; Self-test group 23: v.reduce NaN propagation for min/max and single-rounding f64 accumulation for f32 add.
 (def- xaire-tests-23-vred ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  (let ((m68a
-          "(air-module st68a (attrs privileged)
+  (let* ((m68a
+           "(air-module st68a (attrs privileged)
              (func xa_main () -> (i64) (attrs (effects read write) noguard)
                (block entry ()
                  (= (buf ptr) (l.alloca (i 16)))
@@ -2111,8 +2111,8 @@
                  (= (i2 i64) (l.zext (type i64) c2))
                  (= (s i64) (l.add i1 i2))
                  (ret s))))")
-        (m68b
-          "(air-module st68b (attrs privileged)
+         (m68b
+           "(air-module st68b (attrs privileged)
              (func xa_main () -> (i64) (attrs (effects read write) noguard)
                (block entry ()
                  (= (buf ptr) (l.alloca (i 16)))
@@ -2126,7 +2126,14 @@
                  (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))
                  (= (d f64) (l.cvt.f64.f32 r))
                  (= (w i64) (l.cvt.i64.f64 d))
-                 (ret w))))"))
+                 (ret w))))")
+         (f-big (xaire-parse-cli '("--fuel" "99999999999999999999999") (xaire-default-cfg)))
+         (f-ovf (xaire-parse-cli '("--fuel" "1152921504606846976") (xaire-default-cfg)))
+         (f-neg (xaire-parse-cli '("--fuel" "-5") (xaire-default-cfg)))
+         (f-ok (xaire-parse-cli '("--fuel" "1000") (xaire-default-cfg)))
+         (cli-ok (and (null (car f-big)) (null (car f-ovf)) (null (car f-neg))
+                      (car f-ok) (fx= (get (cdr f-ok) "fuel") 1000)))
+         (acc (cons (vec "68c.cli_fuel_bigint_reject" cli-ok (if cli-ok "ok" "bad") "ok") acc)))
     (->> acc
       (xaire-st-check "68a.vreduce_nan_minmax" m68a "xa_main" nil 10000 nil 'done "2")
       (xaire-st-check "68b.vreduce_f32_single_round" m68b "xa_main" nil 10000 nil 'done "16777218"))))

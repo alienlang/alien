@@ -512,6 +512,38 @@
     (assert-ok "free reversed layout" (rt/rt-free sess reversed))
     (assert-ok "free reversed-view base" (rt/rt-free sess h))))
 
+;; Verifies shape-overflow guards on t-bmm/t-embedding/t-tril-mask and BigInt-safe i64 tensor ops in ml-eval-pure.
+(def test-overflow-and-i64-bigint! () -> any (!io !try)
+  (let* ((a-ovf (ten/tensor-symbolic "a_ovf" 'f32 '(1000000 1000000 1)))
+         (b-ovf (ten/tensor-symbolic "b_ovf" 'f32 '(1000000 1 1000000)))
+         (tbl-ovf (ten/tensor-symbolic "tbl_ovf" 'f32 '(1 1000000000)))
+         (ids-ovf (ten/tensor-symbolic "ids_ovf" 'i64 '(1000000000)))
+         (big-f (ten/tensor-from-f64-list '(2) '(1e20 -1e20)))
+         (big-i (ops/t-cast big-f 'i64))
+         (one-i (ten/tensor-from-i64-list '(2) '(1 1)))
+         (zero-i (ten/tensor-from-i64-list '(2) '(0 0)))
+         (wrap-add (ops/t-add big-i one-i))
+         (neg-big (ops/t-neg big-i))
+         (eq-big (ops/t-eq big-i big-i))
+         (sum-big (ops/t-sum big-i nil nil))
+         (max-big (ops/t-reduce-max big-i nil nil))
+         (emb-tbl (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0))))
+    (assert-err "t-bmm rejects overflowing output shape" (xa-try (lambda () (ops/t-bmm a-ovf b-ovf))))
+    (assert-err "t-embedding rejects overflowing output shape" (xa-try (lambda () (ops/t-embedding tbl-ovf ids-ovf))))
+    (assert-err "t-tril-mask rejects overflowing output shape" (xa-try (lambda () (ops/t-tril-mask 1000000000 'f32))))
+    (assert-eq "i64 saturated add wraps INT64_MAX+1 to INT64_MIN"
+               '(-9223372036854775808 -9223372036854775807) (ten/tensor-to-list wrap-add))
+    (assert-eq "i64 neg wraps INT64_MIN to INT64_MIN"
+               '(-9223372036854775807 -9223372036854775808) (ten/tensor-to-list neg-big))
+    (assert-eq "i64 eq handles BigInt elements" '(t t) (ten/tensor-to-list eq-big))
+    (assert-eq "i64 sum handles INT64_MAX + INT64_MIN" '(-1) (ten/tensor-to-list sum-big))
+    (assert-eq "i64 reduce-max handles BigInt elements" '(9223372036854775807) (ten/tensor-to-list max-big))
+    (assert-err "i64 integer division by zero raises cleanly"
+                (xa-try (lambda () (ten/tensor-to-list (ops/t-div one-i zero-i)))))
+    (assert-err "embedding rejects BigInt out-of-bounds index cleanly"
+                (xa-try (lambda () (ten/tensor-to-list (ops/t-embedding emb-tbl big-i)))))
+    (print "  [PASS] shape-overflow guards (t-bmm/t-embedding/t-tril-mask) & BigInt-safe i64 tensor ops")))
+
 ;; Runs all M2b tensor op tests on cpu-pure and cpu-rt, checks zero leaked handles, and verifies shape.aln.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (print "=== M2b Tensor Ops Test Suite ===")
@@ -537,6 +569,7 @@
     (assert-ok "rt-stop" (rt/rt-stop sess))
     (test-shape-edge-cases!)
     (test-graph-view-boundaries!)
+    (test-overflow-and-i64-bigint!)
     (test-shape-verification!)
     (print "M2B_ALL_TESTS_PASSED")
     0))

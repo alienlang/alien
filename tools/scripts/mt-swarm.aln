@@ -828,13 +828,14 @@
         (print (cat "=== mt-swarm selftest: " (if (fx= f 0) "PASS" (cat "FAIL (" (str f) ")")) " ==="))
         (if (fx= f 0) 0 1)))))
 
-;; Parse --interval <sec> from CLI arguments.
+;; Parse --interval <sec> from CLI arguments (bounded fixnum; BigInt/invalid values fall back to def-val).
 (def parse-interval ((args (list str)) (def-val i64)) -> i64
   (cond
     ((null args) def-val)
     ((and (equal (car args) "--interval") (pairp (cdr args)))
-     (let ((v (int (car (cdr args)))))
-       (if (and (numberp v) (fx> v 0)) v def-val)))
+     (let* ((raw (car (cdr args)))
+            (v (if (fx> (len raw) 9) nil (int raw))))
+       (if (and (fixnump v) (fx> v 0)) v def-val)))
     (t (parse-interval (cdr args) def-val))))
 
 ;; True iff flag appears in args.
@@ -876,6 +877,6 @@
          (print (cat "run-once complete: perf=" (car res) " debug=" (cdr res)))
          (if (and (not (s/starts-with (car res) "error")) (equal (cdr res) "ok")) 0 1)))
       (t
-       (let* ((iv0 (if (pairp rest) (int (car rest)) 60))
-              (iv (if (and (numberp iv0) (fx> iv0 0)) iv0 60)))
+       (let* ((iv0 (if (and (pairp rest) (fx<= (len (car rest)) 9)) (int (car rest)) 60))
+              (iv (if (and (fixnump iv0) (fx> iv0 0)) iv0 60)))
          (daemon-main root repo iv analyst))))))
