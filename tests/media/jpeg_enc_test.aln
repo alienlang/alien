@@ -1320,6 +1320,27 @@
     (chk-sha4 d422-64 18 198 73 125 "m1a 422 dec64")
     (chk-sha4 d422-63 196 232 233 63 "m1a 422 dec63")))
 
+;; Tests high-megapixel (>33.5 MiB worst-tok-bytes) R5 direct encoding parity for fast, opt, and tight max-out caps.
+(def- test-large-direct-r5-parity () -> i64
+  (let* ((w 3008) (h 2000) (n (fx* (fx* w h) 3))
+         (pix (m1a-fill-img (u8-vec-make n 0) 0 n))
+         (im (match (img/image-make w h 3 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+         (bf (match (je/jpeg-encode-fast im 82) ((res/Ok s) s) ((res/Err e) (error e))))
+         (bo (match (je/jpeg-encode im 82) ((res/Ok s) s) ((res/Err e) (error e))))
+         (cap-fast (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 nil 0 4096)))
+         (cap-opt (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 t 0 4096))))
+    (chk (and (fx> (len bf) 10000) (fx< (len bo) (len bf))) "m4c large opt smaller than fast")
+    (chk (match cap-fast ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+         "m4c large fast max-out 4096")
+    (chk (match cap-opt ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+         "m4c large opt max-out 4096")
+    (chk (match (jd/jpeg-decode-image bf) ((res/Ok d) (and (fx= (img/image-width d) w) (fx= (img/image-height d) h)))
+           ((res/Err _) nil))
+         "m4c large fast decode")
+    (chk (match (jd/jpeg-decode-image bo) ((res/Ok d) (and (fx= (img/image-width d) w) (fx= (img/image-height d) h)))
+           ((res/Err _) nil))
+         "m4c large opt decode")))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -1338,6 +1359,7 @@
   (test-raw-str-parity)
   (test-w40-jdec-regressions)
   (test-m1a-subsampling-parity)
+  (test-large-direct-r5-parity)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
