@@ -470,7 +470,9 @@
               (if (or (not (fx= (len parts) 4))
                       (not (equal (car parts) "READY")))
                 (let ((_reap (cleanup-failed-proc ph)))
-                  (cons 'err (if (s/starts-with line "ERR_NO_VULKAN UNAVAILABLE:")
+                  (cons 'err (if (or (s/starts-with line "ERR_NO_VULKAN UNAVAILABLE:")
+                                     (s/starts-with line "ERR_NO_CUDA UNAVAILABLE:")
+                                     (s/starts-with line "ERR_CUDA_INIT_FAIL:"))
                                line
                                (cat "rt-start: malformed READY handshake: " line))))
                 (let* ((sock-path (nth 1 parts))

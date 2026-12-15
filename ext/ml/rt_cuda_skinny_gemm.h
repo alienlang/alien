@@ -10899,6 +10899,9 @@ enum {
 
 
 /* BEGIN CUDA C SOURCE: RT_CUDA_BF16_GEMM_SWIGLU_PTX
+// Reproducing compiler: nvcc V12.8.93 (Build cuda_12.8.r12.8/compiler.35583870_0)
+// Build command: nvcc -ptx -arch=sm_80 -O3 bf16_gemm_swiglu.cu -o bf16_gemm_swiglu.ptx
+// Postprocess: pin .version 7.4, strip // comment lines and blank lines.
 typedef unsigned int u32;
 typedef unsigned short u16;
 
@@ -11199,6 +11202,118 @@ alien_sk_rope_qkv_bshd(const void * __restrict__ qkv, void * __restrict__ q_out,
             float c = cp[i], sn = sp[i];
             dst[i] = x0 * c - x1 * sn;
             dst[i + half] = x0 * sn + x1 * c;
+        }
+    }
+}
+
+// Fused BF16 Tensor-Core GEMM+SwiGLU tuned for 16 <= M <= 32 (e.g. decode B=32):
+// Y[M, F] = silu(X[M, K] @ W[0..F, K]^T) * (X[M, K] @ W[F..2F, K]^T)
+// 8 warps (256 threads), BN_OUT = 64 output cols (128 W rows/CTA, 8 gate + 8 up per warp).
+// 3-stage 12 KiB static sX (1 barrier/iter) + streaming L2::256B W loads.
+// Each mma.sync.m16n8k16 computes gate (d[0],d[1]) and up (d[2],d[3]) in the same thread:
+// zero shuffles, zero epilogue SMEM, 0 stack, 0 spills, 80 regs.
+extern "C" __global__ void __launch_bounds__(256, 3)
+alien_sk_bf16_gemm_swiglu_m32(const u16 * __restrict__ X,
+                              const u16 * __restrict__ W,
+                              u16 * __restrict__ Y,
+                              int M, int F, int K) {
+    __shared__ __align__(16) uint4 sX[3][32][8];
+    const u32 sX_base = sk_smem_u32(sX);
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int j = lane & 3;
+    const int n_warp = (int)blockIdx.x * 64 + warp * 8;
+    const int rg = n_warp + g;
+    const bool ok = rg < F;
+    const size_t k_sz = (size_t)K;
+    const size_t f_sz = (size_t)F;
+    const int n_chunks = K >> 6;
+
+    const uint4 *wg = (const uint4 *)(W + (ok ? (size_t)rg : (size_t)0) * k_sz) + j;
+    const uint4 *wu = (const uint4 *)(W + (ok ? ((size_t)rg + f_sz) : (size_t)0) * k_sz) + j;
+
+    const int lr = tid >> 3;
+    const int lc = tid & 7;
+    const u32 l_off = (u32)((lr * 8 + (lc ^ (lr & 7))) * 16);
+    const int l_nb = (lr < M) ? 16 : 0;
+    const u16 *lx_base = X + (size_t)(lr < M ? lr : 0) * k_sz + lc * 8;
+
+    auto load_x = [&](int stg, int ch) {
+        u32 dst = sX_base + (u32)(stg * 4096) + l_off;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(dst), "l"(lx_base + ((size_t)ch << 6)), "r"(l_nb));
+        sk_cp_commit();
+    };
+    auto ldw = [](const uint4 *p) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        return v;
+    };
+
+    if (n_chunks > 0) load_x(0, 0);
+    if (n_chunks > 1) load_x(1, 1);
+
+    uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 a0 = (n_chunks > 0 && ok) ? ldw(wg)     : z4;
+    uint4 b0 = (n_chunks > 0 && ok) ? ldw(wu)     : z4;
+    uint4 a1 = (n_chunks > 0 && ok) ? ldw(wg + 4) : z4;
+    uint4 b1 = (n_chunks > 0 && ok) ? ldw(wu + 4) : z4;
+
+    float acc[4][4];
+#pragma unroll
+    for (int mg = 0; mg < 4; ++mg) acc[mg][0] = acc[mg][1] = acc[mg][2] = acc[mg][3] = 0.0f;
+
+    int rd = 0;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        if (ch + 1 < n_chunks) sk_cp_wait<1>();
+        else sk_cp_wait<0>();
+        __syncthreads();
+
+        uint4 na0 = z4, nb0 = z4, na1 = z4, nb1 = z4;
+        if (ch + 1 < n_chunks && ok) {
+            size_t kq = (size_t)(ch + 1) * 8u;
+            na0 = ldw(wg + kq);
+            nb0 = ldw(wu + kq);
+            na1 = ldw(wg + kq + 4u);
+            nb1 = ldw(wu + kq + 4u);
+        }
+
+        const uint4 (*curX)[8] = sX[rd];
+#pragma unroll
+        for (int mg = 0; mg < 4; ++mg) {
+            int mr = mg * 8 + g;
+            uint4 xv = curX[mr][j ^ (mr & 7)];
+            sk_mma16816(acc[mg], a0.x, b0.x, a0.y, b0.y, xv.x, xv.y);
+            sk_mma16816(acc[mg], a0.z, b0.z, a0.w, b0.w, xv.z, xv.w);
+        }
+#pragma unroll
+        for (int mg = 0; mg < 4; ++mg) {
+            int mr = mg * 8 + g;
+            uint4 xv = curX[mr][(j + 4) ^ (mr & 7)];
+            sk_mma16816(acc[mg], a1.x, b1.x, a1.y, b1.y, xv.x, xv.y);
+            sk_mma16816(acc[mg], a1.z, b1.z, a1.w, b1.w, xv.z, xv.w);
+        }
+
+        if (ch + 2 < n_chunks) {
+            int wr = rd + 2;
+            if (wr >= 3) wr -= 3;
+            load_x(wr, ch + 2);
+        }
+        a0 = na0; b0 = nb0; a1 = na1; b1 = nb1;
+        rd = (rd + 1 == 3) ? 0 : rd + 1;
+    }
+
+    if (ok) {
+#pragma unroll
+        for (int mg = 0; mg < 4; ++mg) {
+            int m0 = mg * 8 + 2 * j;
+            int m1 = m0 + 1;
+            if (m0 < M) Y[(size_t)m0 * f_sz + (size_t)rg] = sk_f2bf16(sk_silu_f32(acc[mg][0]) * acc[mg][2]);
+            if (m1 < M) Y[(size_t)m1 * f_sz + (size_t)rg] = sk_f2bf16(sk_silu_f32(acc[mg][1]) * acc[mg][3]);
         }
     }
 }
@@ -13320,6 +13435,398 @@ static const char RT_CUDA_BF16_GEMM_SWIGLU_PTX[] =
     "	setp.lt.s32 	%p39, %r2, %r66;\n"
     "	@%p39 bra 	$L__BB1_45;\n"
     "	bra.uni 	$L__BB1_53;\n"
+    "}\n"
+    ".visible .entry alien_sk_bf16_gemm_swiglu_m32(\n"
+    "	.param .u64 alien_sk_bf16_gemm_swiglu_m32_param_0,\n"
+    "	.param .u64 alien_sk_bf16_gemm_swiglu_m32_param_1,\n"
+    "	.param .u64 alien_sk_bf16_gemm_swiglu_m32_param_2,\n"
+    "	.param .u32 alien_sk_bf16_gemm_swiglu_m32_param_3,\n"
+    "	.param .u32 alien_sk_bf16_gemm_swiglu_m32_param_4,\n"
+    "	.param .u32 alien_sk_bf16_gemm_swiglu_m32_param_5\n"
+    ")\n"
+    ".maxntid 256, 1, 1\n"
+    ".minnctapersm 3\n"
+    "{\n"
+    "	.reg .pred 	%p<29>;\n"
+    "	.reg .b16 	%rs<9>;\n"
+    "	.reg .f32 	%f<297>;\n"
+    "	.reg .b32 	%r<541>;\n"
+    "	.reg .b64 	%rd<123>;\n"
+    "	.shared .align 16 .b8 _ZZ29alien_sk_bf16_gemm_swiglu_m32PKtS0_PtiiiE2sX[12288];\n"
+    "	ld.param.u64 	%rd5, [alien_sk_bf16_gemm_swiglu_m32_param_0];\n"
+    "	ld.param.u64 	%rd6, [alien_sk_bf16_gemm_swiglu_m32_param_1];\n"
+    "	ld.param.u64 	%rd7, [alien_sk_bf16_gemm_swiglu_m32_param_2];\n"
+    "	ld.param.u32 	%r112, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	ld.param.u32 	%r113, [alien_sk_bf16_gemm_swiglu_m32_param_4];\n"
+    "	ld.param.u32 	%r114, [alien_sk_bf16_gemm_swiglu_m32_param_5];\n"
+    "	mov.u32 	%r115, %tid.x;\n"
+    "	shr.s32 	%r116, %r115, 5;\n"
+    "	and.b32  	%r117, %r115, 31;\n"
+    "	shr.u32 	%r118, %r117, 2;\n"
+    "	mov.u32 	%r119, %ctaid.x;\n"
+    "	shl.b32 	%r120, %r119, 6;\n"
+    "	shl.b32 	%r121, %r116, 3;\n"
+    "	add.s32 	%r122, %r121, %r120;\n"
+    "	or.b32  	%r123, %r122, %r118;\n"
+    "	setp.lt.s32 	%p1, %r123, %r113;\n"
+    "	selp.b32 	%r124, %r123, 0, %p1;\n"
+    "	cvt.s64.s32 	%rd8, %r114;\n"
+    "	mul.wide.s32 	%rd9, %r124, %r114;\n"
+    "	shl.b64 	%rd10, %rd9, 1;\n"
+    "	add.s64 	%rd11, %rd6, %rd10;\n"
+    "	shl.b32 	%r125, %r115, 4;\n"
+    "	cvt.u64.u32 	%rd12, %r125;\n"
+    "	and.b64  	%rd13, %rd12, 48;\n"
+    "	add.s64 	%rd1, %rd11, %rd13;\n"
+    "	cvt.s64.s32 	%rd2, %r123;\n"
+    "	cvt.s64.s32 	%rd14, %r113;\n"
+    "	add.s64 	%rd15, %rd14, %rd2;\n"
+    "	selp.b64 	%rd16, %rd15, 0, %p1;\n"
+    "	mul.lo.s64 	%rd17, %rd16, %rd8;\n"
+    "	shl.b64 	%rd18, %rd17, 1;\n"
+    "	add.s64 	%rd19, %rd6, %rd18;\n"
+    "	add.s64 	%rd3, %rd19, %rd13;\n"
+    "	shr.s32 	%r126, %r115, 3;\n"
+    "	and.b32  	%r127, %r115, 268435448;\n"
+    "	xor.b32  	%r128, %r126, %r115;\n"
+    "	and.b32  	%r129, %r128, 7;\n"
+    "	or.b32  	%r130, %r129, %r127;\n"
+    "	shl.b32 	%r1, %r130, 4;\n"
+    "	setp.lt.s32 	%p2, %r126, %r112;\n"
+    "	selp.b32 	%r2, 16, 0, %p2;\n"
+    "	selp.b32 	%r131, %r126, 0, %p2;\n"
+    "	mul.wide.s32 	%rd20, %r131, %r114;\n"
+    "	shl.b32 	%r132, %r115, 3;\n"
+    "	and.b32  	%r133, %r132, 56;\n"
+    "	cvt.u64.u32 	%rd21, %r133;\n"
+    "	add.s64 	%rd22, %rd20, %rd21;\n"
+    "	shl.b64 	%rd23, %rd22, 1;\n"
+    "	add.s64 	%rd4, %rd5, %rd23;\n"
+    "	setp.lt.s32 	%p3, %r114, 64;\n"
+    "	@%p3 bra 	$L__BB2_2;\n"
+    "	mov.u32 	%r136, _ZZ29alien_sk_bf16_gemm_swiglu_m32PKtS0_PtiiiE2sX;\n"
+    "	add.s32 	%r134, %r1, %r136;\n"
+    "	cp.async.ca.shared.global [%r134], [%rd4], 16, %r2;\n"
+    "	cp.async.commit_group;\n"
+    "$L__BB2_2:\n"
+    "	setp.lt.s32 	%p4, %r114, 128;\n"
+    "	@%p4 bra 	$L__BB2_4;\n"
+    "	mov.u32 	%r139, _ZZ29alien_sk_bf16_gemm_swiglu_m32PKtS0_PtiiiE2sX;\n"
+    "	add.s32 	%r140, %r1, %r139;\n"
+    "	add.s32 	%r137, %r140, 4096;\n"
+    "	add.s64 	%rd25, %rd4, 128;\n"
+    "	cp.async.ca.shared.global [%r137], [%rd25], 16, %r2;\n"
+    "	cp.async.commit_group;\n"
+    "$L__BB2_4:\n"
+    "	cvt.u32.u64 	%r157, %rd2;\n"
+    "	setp.ge.s32 	%p5, %r157, %r113;\n"
+    "	mov.u32 	%r521, 0;\n"
+    "	or.pred  	%p7, %p5, %p3;\n"
+    "	mov.u32 	%r522, %r521;\n"
+    "	mov.u32 	%r523, %r521;\n"
+    "	mov.u32 	%r524, %r521;\n"
+    "	mov.u32 	%r509, %r521;\n"
+    "	mov.u32 	%r510, %r521;\n"
+    "	mov.u32 	%r511, %r521;\n"
+    "	mov.u32 	%r512, %r521;\n"
+    "	mov.u32 	%r516, %r521;\n"
+    "	mov.u32 	%r515, %r521;\n"
+    "	mov.u32 	%r514, %r521;\n"
+    "	mov.u32 	%r513, %r521;\n"
+    "	mov.u32 	%r520, %r521;\n"
+    "	mov.u32 	%r519, %r521;\n"
+    "	mov.u32 	%r518, %r521;\n"
+    "	mov.u32 	%r517, %r521;\n"
+    "	@%p7 bra 	$L__BB2_6;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r512,%r511,%r510,%r509}, [%rd1];\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r516,%r515,%r514,%r513}, [%rd3];\n"
+    "	add.s64 	%rd28, %rd1, 64;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r521,%r522,%r523,%r524}, [%rd28];\n"
+    "	add.s64 	%rd29, %rd3, 64;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r517,%r518,%r519,%r520}, [%rd29];\n"
+    "$L__BB2_6:\n"
+    "	mov.f32 	%f265, 0f00000000;\n"
+    "	mov.f32 	%f266, %f265;\n"
+    "	mov.f32 	%f267, %f265;\n"
+    "	mov.f32 	%f268, %f265;\n"
+    "	mov.f32 	%f269, %f265;\n"
+    "	mov.f32 	%f270, %f265;\n"
+    "	mov.f32 	%f271, %f265;\n"
+    "	mov.f32 	%f272, %f265;\n"
+    "	mov.f32 	%f273, %f265;\n"
+    "	mov.f32 	%f274, %f265;\n"
+    "	mov.f32 	%f275, %f265;\n"
+    "	mov.f32 	%f276, %f265;\n"
+    "	mov.f32 	%f277, %f265;\n"
+    "	mov.f32 	%f278, %f265;\n"
+    "	mov.f32 	%f279, %f265;\n"
+    "	mov.f32 	%f280, %f265;\n"
+    "	@%p3 bra 	$L__BB2_16;\n"
+    "	mov.u32 	%r507, 0;\n"
+    "	mov.f32 	%f265, 0f00000000;\n"
+    "	mov.u32 	%r508, %r507;\n"
+    "$L__BB2_8:\n"
+    "	shr.s32 	%r176, %r114, 6;\n"
+    "	add.s32 	%r177, %r507, 1;\n"
+    "	setp.lt.s32 	%p9, %r177, %r176;\n"
+    "	@%p9 bra 	$L__BB2_10;\n"
+    "	bra.uni 	$L__BB2_9;\n"
+    "$L__BB2_10:\n"
+    "	cp.async.wait_group 1;\n"
+    "	bra.uni 	$L__BB2_11;\n"
+    "$L__BB2_9:\n"
+    "	cp.async.wait_group 0;\n"
+    "$L__BB2_11:\n"
+    "	add.s32 	%r490, %r507, 1;\n"
+    "	setp.ge.s32 	%p10, %r490, %r176;\n"
+    "	setp.ge.s32 	%p11, %r123, %r113;\n"
+    "	bar.sync 	0;\n"
+    "	mov.u32 	%r525, 0;\n"
+    "	or.pred  	%p12, %p11, %p10;\n"
+    "	mov.u32 	%r526, %r525;\n"
+    "	mov.u32 	%r527, %r525;\n"
+    "	mov.u32 	%r528, %r525;\n"
+    "	mov.u32 	%r529, %r525;\n"
+    "	mov.u32 	%r530, %r525;\n"
+    "	mov.u32 	%r531, %r525;\n"
+    "	mov.u32 	%r532, %r525;\n"
+    "	mov.u32 	%r533, %r525;\n"
+    "	mov.u32 	%r534, %r525;\n"
+    "	mov.u32 	%r535, %r525;\n"
+    "	mov.u32 	%r536, %r525;\n"
+    "	mov.u32 	%r537, %r525;\n"
+    "	mov.u32 	%r538, %r525;\n"
+    "	mov.u32 	%r539, %r525;\n"
+    "	mov.u32 	%r540, %r525;\n"
+    "	@%p12 bra 	$L__BB2_13;\n"
+    "	add.s32 	%r221, %r507, 1;\n"
+    "	mul.wide.u32 	%rd34, %r221, 8;\n"
+    "	shl.b64 	%rd42, %rd34, 4;\n"
+    "	add.s64 	%rd30, %rd1, %rd42;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r525,%r526,%r527,%r528}, [%rd30];\n"
+    "	add.s64 	%rd31, %rd3, %rd42;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r529,%r530,%r531,%r532}, [%rd31];\n"
+    "	add.s64 	%rd32, %rd30, 64;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r533,%r534,%r535,%r536}, [%rd32];\n"
+    "	add.s64 	%rd33, %rd31, 64;\n"
+    "	ld.global.nc.L2::256B.v4.u32 {%r537,%r538,%r539,%r540}, [%rd33];\n"
+    "$L__BB2_13:\n"
+    "	and.b32  	%r330, %r115, 3;\n"
+    "	xor.b32  	%r333, %r118, %r330;\n"
+    "	shl.b32 	%r334, %r508, 12;\n"
+    "	mov.u32 	%r335, _ZZ29alien_sk_bf16_gemm_swiglu_m32PKtS0_PtiiiE2sX;\n"
+    "	add.s32 	%r336, %r335, %r334;\n"
+    "	shl.b32 	%r337, %r118, 7;\n"
+    "	add.s32 	%r338, %r336, %r337;\n"
+    "	shl.b32 	%r339, %r333, 4;\n"
+    "	add.s32 	%r340, %r338, %r339;\n"
+    "	ld.shared.v4.u32 	{%r341, %r342, %r343, %r344}, [%r340];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f280,%f279,%f278,%f277}, {%r512,%r516,%r511,%r515}, {%r341,%r342}, {%f280,%f279,%f278,%f277};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f280,%f279,%f278,%f277}, {%r510,%r514,%r509,%r513}, {%r343,%r344}, {%f280,%f279,%f278,%f277};\n"
+    "	ld.shared.v4.u32 	{%r345, %r346, %r347, %r348}, [%r340+1024];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f276,%f275,%f274,%f273}, {%r512,%r516,%r511,%r515}, {%r345,%r346}, {%f276,%f275,%f274,%f273};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f276,%f275,%f274,%f273}, {%r510,%r514,%r509,%r513}, {%r347,%r348}, {%f276,%f275,%f274,%f273};\n"
+    "	ld.shared.v4.u32 	{%r349, %r350, %r351, %r352}, [%r340+2048];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f272,%f271,%f270,%f269}, {%r512,%r516,%r511,%r515}, {%r349,%r350}, {%f272,%f271,%f270,%f269};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f272,%f271,%f270,%f269}, {%r510,%r514,%r509,%r513}, {%r351,%r352}, {%f272,%f271,%f270,%f269};\n"
+    "	ld.shared.v4.u32 	{%r353, %r354, %r355, %r356}, [%r340+3072];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f268,%f267,%f266,%f265}, {%r512,%r516,%r511,%r515}, {%r353,%r354}, {%f268,%f267,%f266,%f265};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f268,%f267,%f266,%f265}, {%r510,%r514,%r509,%r513}, {%r355,%r356}, {%f268,%f267,%f266,%f265};\n"
+    "	or.b32  	%r357, %r330, 4;\n"
+    "	xor.b32  	%r358, %r118, %r357;\n"
+    "	shl.b32 	%r359, %r358, 4;\n"
+    "	add.s32 	%r360, %r338, %r359;\n"
+    "	ld.shared.v4.u32 	{%r361, %r362, %r363, %r364}, [%r360];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f280,%f279,%f278,%f277}, {%r521,%r517,%r522,%r518}, {%r361,%r362}, {%f280,%f279,%f278,%f277};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f280,%f279,%f278,%f277}, {%r523,%r519,%r524,%r520}, {%r363,%r364}, {%f280,%f279,%f278,%f277};\n"
+    "	ld.shared.v4.u32 	{%r365, %r366, %r367, %r368}, [%r360+1024];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f276,%f275,%f274,%f273}, {%r521,%r517,%r522,%r518}, {%r365,%r366}, {%f276,%f275,%f274,%f273};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f276,%f275,%f274,%f273}, {%r523,%r519,%r524,%r520}, {%r367,%r368}, {%f276,%f275,%f274,%f273};\n"
+    "	ld.shared.v4.u32 	{%r369, %r370, %r371, %r372}, [%r360+2048];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f272,%f271,%f270,%f269}, {%r521,%r517,%r522,%r518}, {%r369,%r370}, {%f272,%f271,%f270,%f269};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f272,%f271,%f270,%f269}, {%r523,%r519,%r524,%r520}, {%r371,%r372}, {%f272,%f271,%f270,%f269};\n"
+    "	ld.shared.v4.u32 	{%r373, %r374, %r375, %r376}, [%r360+3072];\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f268,%f267,%f266,%f265}, {%r521,%r517,%r522,%r518}, {%r373,%r374}, {%f268,%f267,%f266,%f265};\n"
+    "	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f268,%f267,%f266,%f265}, {%r523,%r519,%r524,%r520}, {%r375,%r376}, {%f268,%f267,%f266,%f265};\n"
+    "	add.s32 	%r86, %r507, 2;\n"
+    "	setp.ge.s32 	%p14, %r86, %r176;\n"
+    "	@%p14 bra 	$L__BB2_15;\n"
+    "	setp.gt.s32 	%p15, %r508, 0;\n"
+    "	selp.b32 	%r379, -1, 2, %p15;\n"
+    "	add.s32 	%r380, %r379, %r508;\n"
+    "	shl.b32 	%r381, %r380, 12;\n"
+    "	add.s32 	%r390, %r1, %r335;\n"
+    "	add.s32 	%r377, %r390, %r381;\n"
+    "	mul.wide.u32 	%rd52, %r86, 64;\n"
+    "	shl.b64 	%rd58, %rd52, 1;\n"
+    "	add.s64 	%rd51, %rd4, %rd58;\n"
+    "	cp.async.ca.shared.global [%r377], [%rd51], 16, %r2;\n"
+    "	cp.async.commit_group;\n"
+    "$L__BB2_15:\n"
+    "	add.s32 	%r507, %r507, 1;\n"
+    "	shr.s32 	%r480, %r114, 6;\n"
+    "	setp.lt.s32 	%p28, %r507, %r480;\n"
+    "	add.s32 	%r394, %r508, 1;\n"
+    "	setp.eq.s32 	%p18, %r394, 3;\n"
+    "	selp.b32 	%r508, 0, %r394, %p18;\n"
+    "	mov.u32 	%r509, %r528;\n"
+    "	mov.u32 	%r510, %r527;\n"
+    "	mov.u32 	%r511, %r526;\n"
+    "	mov.u32 	%r512, %r525;\n"
+    "	mov.u32 	%r513, %r532;\n"
+    "	mov.u32 	%r514, %r531;\n"
+    "	mov.u32 	%r515, %r530;\n"
+    "	mov.u32 	%r516, %r529;\n"
+    "	mov.u32 	%r517, %r537;\n"
+    "	mov.u32 	%r518, %r538;\n"
+    "	mov.u32 	%r519, %r539;\n"
+    "	mov.u32 	%r520, %r540;\n"
+    "	mov.u32 	%r521, %r533;\n"
+    "	mov.u32 	%r522, %r534;\n"
+    "	mov.u32 	%r523, %r535;\n"
+    "	mov.u32 	%r524, %r536;\n"
+    "	@%p28 bra 	$L__BB2_8;\n"
+    "$L__BB2_16:\n"
+    "	setp.ge.s32 	%p19, %r123, %r113;\n"
+    "	@%p19 bra 	$L__BB2_33;\n"
+    "	ld.param.u32 	%r482, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	shl.b32 	%r405, %r115, 1;\n"
+    "	and.b32  	%r105, %r405, 6;\n"
+    "	setp.ge.s32 	%p20, %r105, %r482;\n"
+    "	@%p20 bra 	$L__BB2_19;\n"
+    "	mul.f32 %f225, %f280, 0fBFB8AA3B; ex2.approx.f32 %f225, %f225;\n"
+    "	add.f32 	%f228, %f225, 0f3F800000;\n"
+    "	div.rn.f32 	%f229, %f280, %f228;\n"
+    "	mul.f32 	%f227, %f278, %f229;\n"
+    "	cvt.rn.bf16.f32 %rs1, %f227;\n"
+    "	cvt.u64.u32 	%rd60, %r105;\n"
+    "	mul.lo.s64 	%rd61, %rd60, %rd14;\n"
+    "	add.s64 	%rd63, %rd61, %rd2;\n"
+    "	cvta.to.global.u64 	%rd64, %rd7;\n"
+    "	shl.b64 	%rd65, %rd63, 1;\n"
+    "	add.s64 	%rd66, %rd64, %rd65;\n"
+    "	st.global.u16 	[%rd66], %rs1;\n"
+    "$L__BB2_19:\n"
+    "	ld.param.u32 	%r483, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	add.s32 	%r415, %r105, 1;\n"
+    "	setp.ge.s32 	%p21, %r415, %r483;\n"
+    "	@%p21 bra 	$L__BB2_21;\n"
+    "	mul.f32 %f230, %f279, 0fBFB8AA3B; ex2.approx.f32 %f230, %f230;\n"
+    "	add.f32 	%f233, %f230, 0f3F800000;\n"
+    "	div.rn.f32 	%f234, %f279, %f233;\n"
+    "	mul.f32 	%f232, %f277, %f234;\n"
+    "	cvt.rn.bf16.f32 %rs2, %f232;\n"
+    "	cvt.u64.u32 	%rd67, %r415;\n"
+    "	mul.lo.s64 	%rd69, %rd67, %rd14;\n"
+    "	add.s64 	%rd71, %rd69, %rd2;\n"
+    "	cvta.to.global.u64 	%rd72, %rd7;\n"
+    "	shl.b64 	%rd73, %rd71, 1;\n"
+    "	add.s64 	%rd74, %rd72, %rd73;\n"
+    "	st.global.u16 	[%rd74], %rs2;\n"
+    "$L__BB2_21:\n"
+    "	ld.param.u32 	%r484, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	or.b32  	%r106, %r105, 8;\n"
+    "	add.s32 	%r107, %r105, 9;\n"
+    "	setp.ge.s32 	%p22, %r106, %r484;\n"
+    "	@%p22 bra 	$L__BB2_23;\n"
+    "	mul.f32 %f235, %f276, 0fBFB8AA3B; ex2.approx.f32 %f235, %f235;\n"
+    "	add.f32 	%f238, %f235, 0f3F800000;\n"
+    "	div.rn.f32 	%f239, %f276, %f238;\n"
+    "	mul.f32 	%f237, %f274, %f239;\n"
+    "	cvt.rn.bf16.f32 %rs3, %f237;\n"
+    "	cvt.u64.u32 	%rd76, %r106;\n"
+    "	mul.lo.s64 	%rd77, %rd76, %rd14;\n"
+    "	add.s64 	%rd79, %rd77, %rd2;\n"
+    "	cvta.to.global.u64 	%rd80, %rd7;\n"
+    "	shl.b64 	%rd81, %rd79, 1;\n"
+    "	add.s64 	%rd82, %rd80, %rd81;\n"
+    "	st.global.u16 	[%rd82], %rs3;\n"
+    "$L__BB2_23:\n"
+    "	ld.param.u32 	%r485, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	setp.ge.s32 	%p23, %r107, %r485;\n"
+    "	@%p23 bra 	$L__BB2_25;\n"
+    "	mul.f32 %f240, %f275, 0fBFB8AA3B; ex2.approx.f32 %f240, %f240;\n"
+    "	add.f32 	%f243, %f240, 0f3F800000;\n"
+    "	div.rn.f32 	%f244, %f275, %f243;\n"
+    "	mul.f32 	%f242, %f273, %f244;\n"
+    "	cvt.rn.bf16.f32 %rs4, %f242;\n"
+    "	cvt.u64.u32 	%rd84, %r107;\n"
+    "	mul.lo.s64 	%rd85, %rd84, %rd14;\n"
+    "	add.s64 	%rd87, %rd85, %rd2;\n"
+    "	cvta.to.global.u64 	%rd88, %rd7;\n"
+    "	shl.b64 	%rd89, %rd87, 1;\n"
+    "	add.s64 	%rd90, %rd88, %rd89;\n"
+    "	st.global.u16 	[%rd90], %rs4;\n"
+    "$L__BB2_25:\n"
+    "	ld.param.u32 	%r486, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	or.b32  	%r108, %r105, 16;\n"
+    "	add.s32 	%r109, %r105, 17;\n"
+    "	setp.ge.s32 	%p24, %r108, %r486;\n"
+    "	@%p24 bra 	$L__BB2_27;\n"
+    "	mul.f32 %f245, %f272, 0fBFB8AA3B; ex2.approx.f32 %f245, %f245;\n"
+    "	add.f32 	%f248, %f245, 0f3F800000;\n"
+    "	div.rn.f32 	%f249, %f272, %f248;\n"
+    "	mul.f32 	%f247, %f270, %f249;\n"
+    "	cvt.rn.bf16.f32 %rs5, %f247;\n"
+    "	cvt.u64.u32 	%rd92, %r108;\n"
+    "	mul.lo.s64 	%rd93, %rd92, %rd14;\n"
+    "	add.s64 	%rd95, %rd93, %rd2;\n"
+    "	cvta.to.global.u64 	%rd96, %rd7;\n"
+    "	shl.b64 	%rd97, %rd95, 1;\n"
+    "	add.s64 	%rd98, %rd96, %rd97;\n"
+    "	st.global.u16 	[%rd98], %rs5;\n"
+    "$L__BB2_27:\n"
+    "	ld.param.u32 	%r487, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	setp.ge.s32 	%p25, %r109, %r487;\n"
+    "	@%p25 bra 	$L__BB2_29;\n"
+    "	mul.f32 %f250, %f271, 0fBFB8AA3B; ex2.approx.f32 %f250, %f250;\n"
+    "	add.f32 	%f253, %f250, 0f3F800000;\n"
+    "	div.rn.f32 	%f254, %f271, %f253;\n"
+    "	mul.f32 	%f252, %f269, %f254;\n"
+    "	cvt.rn.bf16.f32 %rs6, %f252;\n"
+    "	cvt.u64.u32 	%rd100, %r109;\n"
+    "	mul.lo.s64 	%rd101, %rd100, %rd14;\n"
+    "	add.s64 	%rd103, %rd101, %rd2;\n"
+    "	cvta.to.global.u64 	%rd104, %rd7;\n"
+    "	shl.b64 	%rd105, %rd103, 1;\n"
+    "	add.s64 	%rd106, %rd104, %rd105;\n"
+    "	st.global.u16 	[%rd106], %rs6;\n"
+    "$L__BB2_29:\n"
+    "	ld.param.u32 	%r488, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	or.b32  	%r110, %r105, 24;\n"
+    "	add.s32 	%r111, %r105, 25;\n"
+    "	setp.ge.s32 	%p26, %r110, %r488;\n"
+    "	@%p26 bra 	$L__BB2_31;\n"
+    "	mul.f32 %f255, %f268, 0fBFB8AA3B; ex2.approx.f32 %f255, %f255;\n"
+    "	add.f32 	%f258, %f255, 0f3F800000;\n"
+    "	div.rn.f32 	%f259, %f268, %f258;\n"
+    "	mul.f32 	%f257, %f266, %f259;\n"
+    "	cvt.rn.bf16.f32 %rs7, %f257;\n"
+    "	cvt.u64.u32 	%rd108, %r110;\n"
+    "	mul.lo.s64 	%rd109, %rd108, %rd14;\n"
+    "	add.s64 	%rd111, %rd109, %rd2;\n"
+    "	cvta.to.global.u64 	%rd112, %rd7;\n"
+    "	shl.b64 	%rd113, %rd111, 1;\n"
+    "	add.s64 	%rd114, %rd112, %rd113;\n"
+    "	st.global.u16 	[%rd114], %rs7;\n"
+    "$L__BB2_31:\n"
+    "	ld.param.u32 	%r489, [alien_sk_bf16_gemm_swiglu_m32_param_3];\n"
+    "	setp.ge.s32 	%p27, %r111, %r489;\n"
+    "	@%p27 bra 	$L__BB2_33;\n"
+    "	mul.f32 %f260, %f267, 0fBFB8AA3B; ex2.approx.f32 %f260, %f260;\n"
+    "	add.f32 	%f263, %f260, 0f3F800000;\n"
+    "	div.rn.f32 	%f264, %f267, %f263;\n"
+    "	mul.f32 	%f262, %f265, %f264;\n"
+    "	cvt.rn.bf16.f32 %rs8, %f262;\n"
+    "	cvt.u64.u32 	%rd116, %r111;\n"
+    "	mul.lo.s64 	%rd117, %rd116, %rd14;\n"
+    "	add.s64 	%rd119, %rd117, %rd2;\n"
+    "	cvta.to.global.u64 	%rd120, %rd7;\n"
+    "	shl.b64 	%rd121, %rd119, 1;\n"
+    "	add.s64 	%rd122, %rd120, %rd121;\n"
+    "	st.global.u16 	[%rd122], %rs8;\n"
+    "$L__BB2_33:\n"
+    "	ret;\n"
     "}\n";
 
 /* One scratch buffer: [0, SK_CNT_BYTES) split-K arrival counters (zero between kernels, every
@@ -13370,7 +13877,7 @@ typedef struct {
 
 /* calls counts eager calls until the shape is hot; tries counts tunings cut short by queued work. */
 typedef struct {
-    int m, n, k, kind, calls, tries;
+    int m, n, k, kind, calls, tries, f32_inplace_splitk;
     bool tuned, tb;
     RtDtype dt;
     RtLtAlgo algo;
@@ -13394,10 +13901,14 @@ typedef struct {
     int f32_load_error;
     CUmodule mod_swiglu;
     CUfunction fn_swiglu;
+    CUfunction fn_swiglu_m32;
     CUfunction fn_rope_qkv;
     int swiglu_load_error;
     bool static_weights;
     uint64_t static_epoch;
+    uint64_t f32_inplace_hits;
+    int f32_inplace_last_splitk;
+    uint64_t swiglu_m32_hits;
     bool clock_warmed;
     RtSkKmajor km[SK_KMAJOR_SLOTS];
     int n_km;
@@ -13753,6 +14264,15 @@ static void rt_sk_f32_preinit(RtState *st) {
 
 #define SK_SWIGLU_SMEM_BYTES (3u * (128u + 160u) * 128u) /* 110592 B */
 
+/* Shared arch predicate for fused BF16 GEMM+SwiGLU (sm_80..sm_99; Blackwell sm_100+ uses cuBLASLt). */
+static bool rt_sk_swiglu_arch_ok(const RtState *st) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
+    if (st->sm_arch[0] != 's' || st->sm_arch[1] != 'm' || st->sm_arch[2] != '_') return false;
+    char *end = NULL;
+    unsigned long sm = strtoul(st->sm_arch + 3, &end, 10);
+    return end && end > st->sm_arch + 3 && (*end == '\0' || *end == 'a') && sm >= 80u && sm < 100u;
+}
+
 static RtSkinnyCtx *rt_sk_swiglu_ctx(RtState *st) {
     RtSkinnyCtx *cx = rt_sk_ctx(st);
     if (!cx) return NULL;
@@ -13779,32 +14299,60 @@ static RtSkinnyCtx *rt_sk_swiglu_ctx(RtState *st) {
         cx->swiglu_load_error = -3;
         return NULL;
     }
-    CUfunction fn_sw = NULL;
-    if (st->cu.cuDeviceGetAttribute(&optin, 97, st->cu.dev) == CUDA_SUCCESS &&
-        optin >= (int)SK_SWIGLU_SMEM_BYTES &&
-        st->cu.cuModuleGetFunction(&fn_sw, mod, "alien_sk_bf16_gemm_swiglu_128x80") == CUDA_SUCCESS && fn_sw &&
-        st->cu.cuFuncSetAttribute(fn_sw, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                  (int)SK_SWIGLU_SMEM_BYTES) == CUDA_SUCCESS) {
-        (void)st->cu.cuFuncSetAttribute(fn_sw, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
-        cx->fn_swiglu = fn_sw;
+    if (rt_sk_swiglu_arch_ok(st)) {
+        CUfunction fn_m32 = NULL;
+        if (st->cu.cuModuleGetFunction(&fn_m32, mod, "alien_sk_bf16_gemm_swiglu_m32") == CUDA_SUCCESS && fn_m32)
+            cx->fn_swiglu_m32 = fn_m32;
+        CUfunction fn_sw = NULL;
+        if (st->cu.cuDeviceGetAttribute(&optin, 97, st->cu.dev) == CUDA_SUCCESS &&
+            optin >= (int)SK_SWIGLU_SMEM_BYTES &&
+            st->cu.cuModuleGetFunction(&fn_sw, mod, "alien_sk_bf16_gemm_swiglu_128x80") == CUDA_SUCCESS && fn_sw &&
+            st->cu.cuFuncSetAttribute(fn_sw, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                      (int)SK_SWIGLU_SMEM_BYTES) == CUDA_SUCCESS) {
+            (void)st->cu.cuFuncSetAttribute(fn_sw, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+            cx->fn_swiglu = fn_sw;
+        }
     }
     cx->mod_swiglu = mod;
     cx->fn_rope_qkv = fn_rope;
     return cx;
 }
 
-/* Reports whether the fused BF16 GEMM+SwiGLU kernel is eligible on this device
- * (sm_80..sm_99 with >= SK_SWIGLU_SMEM_BYTES opt-in shared memory, matching
- * rt_xf_gemm_swiglu and rt_sk_swiglu_ctx). */
+/* Reports whether the fused M<=32 BF16 GEMM+SwiGLU kernel (12 KiB static SMEM) is loaded and ready. */
+static int rt_sk_swiglu_m32_avail(RtState *st) {
+    if (!rt_sk_swiglu_arch_ok(st)) return 0;
+    RtSkinnyCtx *cx = rt_sk_swiglu_ctx(st);
+    return (cx && cx->fn_swiglu_m32) ? 1 : 0;
+}
+
+/* Reports whether the fused 128x80 BF16 GEMM+SwiGLU kernel (110592 B opt-in SMEM) is loaded and ready. */
+static int rt_sk_swiglu_128x80_avail(RtState *st) {
+    if (!rt_sk_swiglu_arch_ok(st)) return 0;
+    RtSkinnyCtx *cx = rt_sk_swiglu_ctx(st);
+    return (cx && cx->fn_swiglu) ? 1 : 0;
+}
+
+/* Reports whether any fused BF16 GEMM+SwiGLU kernel (m32 or 128x80) is available on this device. */
 static int rt_sk_swiglu_avail(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return 0;
-    if (strncmp(st->sm_arch, "sm_", 3) != 0) return 0;
-    unsigned long sm = strtoul(st->sm_arch + 3, NULL, 10);
-    if (sm < 80ul || sm >= 100ul) return 0;
-    int optin = 0;
-    if (!st->cu.cuDeviceGetAttribute ||
-        st->cu.cuDeviceGetAttribute(&optin, 97, st->cu.dev) != CUDA_SUCCESS) return 0;
-    return optin >= (int)SK_SWIGLU_SMEM_BYTES ? 1 : 0;
+    return (rt_sk_swiglu_m32_avail(st) || rt_sk_swiglu_128x80_avail(st)) ? 1 : 0;
+}
+
+/* Reports how many DT_F32 prefill launches used a cuBLASLt INPLACE split-K (>1) plan. */
+static uint64_t rt_sk_f32_inplace_hits(const RtState *st) {
+    const RtSkinnyCtx *cx = st ? (const RtSkinnyCtx *)st->cu.skinny : NULL;
+    return cx ? cx->f32_inplace_hits : 0;
+}
+
+/* Reports the RT_LT_ALGO_SPLITK_NUM (>1) of the most recent DT_F32 INPLACE split-K launch. */
+static int rt_sk_f32_inplace_last_splitk(const RtState *st) {
+    const RtSkinnyCtx *cx = st ? (const RtSkinnyCtx *)st->cu.skinny : NULL;
+    return cx ? cx->f32_inplace_last_splitk : 0;
+}
+
+/* Reports how many fused BF16 GEMM+SwiGLU launches executed the M<=32 kernel. */
+static uint64_t rt_sk_swiglu_m32_hits(const RtState *st) {
+    const RtSkinnyCtx *cx = st ? (const RtSkinnyCtx *)st->cu.skinny : NULL;
+    return cx ? cx->swiglu_m32_hits : 0;
 }
 
 /* Fused single-launch GQA prefill NeoX RoPE + V-split in native BSHD layout.
@@ -13843,17 +14391,32 @@ static int rt_sk_rope_qkv_bshd(RtState *st, CUdeviceptr qkv, CUdeviceptr q_out, 
  * Returns 1 (launched), -1 (error), or 0 (caller runs GEMM + SwiGLU fallback). */
 static int rt_sk_bf16_gemm_swiglu(RtState *st, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
                                   int M, int F, int K, char *errcode, char *errbuf, size_t errsz) {
-    if (M < 16 || M > 128 || F < 1 || K < 64 || (K & 63) != 0 || ((x | w) & 15u) != 0) return 0;
-    if ((F & 1) == 0 && (y & 3u) != 0) return 0;
+    if (!rt_sk_swiglu_arch_ok(st) || M < 16 || M > 128 || F < 1 || K < 64 || (K & 63) != 0 || ((x | w) & 15u) != 0)
+        return 0;
     RtSkinnyCtx *cx = rt_sk_swiglu_ctx(st);
-    if (!cx || !cx->fn_swiglu) return 0;
-    int64_t mt = ((int64_t)M + 127) / 128;
-    int64_t nt = ((int64_t)F + 79) / 80;
-    int64_t grid = mt * nt;
+    if (!cx) return 0;
+    CUfunction fn = NULL;
+    int64_t grid = 0;
+    unsigned int smem = 0u;
+    bool used_m32 = false;
+    if (M <= 32 && cx->fn_swiglu_m32) {
+        if ((y & 1u) != 0) return 0;
+        fn = cx->fn_swiglu_m32;
+        grid = ((int64_t)F + 63) / 64;
+        smem = 0u;
+        used_m32 = true;
+    } else if (cx->fn_swiglu) {
+        if ((F & 1) == 0 && (y & 3u) != 0) return 0;
+        fn = cx->fn_swiglu;
+        grid = (((int64_t)M + 127) / 128) * (((int64_t)F + 79) / 80);
+        smem = SK_SWIGLU_SMEM_BYTES;
+    } else {
+        return 0;
+    }
     if (grid < 1 || grid > INT_MAX) return 0;
     void *p[6] = {&x, &w, &y, &M, &F, &K};
-    CUresult r = st->cu.cuLaunchKernel(cx->fn_swiglu, (unsigned)grid, 1u, 1u, 256u, 1u, 1u,
-                                       SK_SWIGLU_SMEM_BYTES, st->cu.stream, p, NULL);
+    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned)grid, 1u, 1u, 256u, 1u, 1u,
+                                       smem, st->cu.stream, p, NULL);
     if (r != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
         if (errcode) snprintf(errcode, 64, "%s", "ERR_CUDA");
@@ -13861,6 +14424,7 @@ static int rt_sk_bf16_gemm_swiglu(RtState *st, CUdeviceptr x, CUdeviceptr w, CUd
         return -1;
     }
     st->cuda_launches++;
+    if (used_m32) cx->swiglu_m32_hits++;
     return 1;
 }
 
@@ -13927,6 +14491,7 @@ static bool rt_sk_set_static_weights(RtState *st, bool enable, char *errcode, ch
             if (k == SK_PLAN_KMAJOR || k == SK_PLAN_KM_COL || k == SK_PLAN_KM_ROW) {
                 cx->plans[i].kind = SK_PLAN_DEFER;
                 cx->plans[i].tuned = false;
+                cx->plans[i].f32_inplace_splitk = 0;
                 cx->plans[i].calls = 0;
                 cx->plans[i].ws = 0;
             }
@@ -14245,6 +14810,29 @@ static RtSkKmajor *rt_sk_km_build(RtState *st, RtSkinnyCtx *cx, int slot, CUdevi
     return e;
 }
 
+/* Returns split-K count (> 1) iff algo is an active RT_LT_RED_INPLACE split-K algorithm, else 0. */
+static int rt_sk_algo_f32_inplace_splitk(const struct RtCublasLt *lt, const RtLtAlgo *algo) {
+    if (!lt || !lt->algo_cfg_get || !algo) return 0;
+    uint32_t red = 0;
+    int32_t splitk = 1;
+    size_t got = 0;
+    if (lt->algo_cfg_get(algo, RT_LT_ALGO_REDUCTION_SCHEME, &red, sizeof(red), &got) != CUBLAS_STATUS_SUCCESS ||
+        red != (uint32_t)RT_LT_RED_INPLACE)
+        return 0;
+    if (lt->algo_cfg_get(algo, RT_LT_ALGO_SPLITK_NUM, &splitk, sizeof(splitk), &got) != CUBLAS_STATUS_SUCCESS ||
+        splitk <= 1)
+        return 0;
+    return (int)splitk;
+}
+
+/* Opt-in sanitizer/test knob: when ALIEN_ML_SK_PREFER_F32_INPLACE=1, DT_F32 M>=256 tuning
+ * restricts to RT_LT_RED_INPLACE split-K (>1) candidates even under synccheck/racecheck barrier
+ * instrumentation (where split-K measures artificially slower than non-split-K). Off in prod. */
+static bool rt_sk_prefer_f32_inplace(void) {
+    const char *env = getenv("ALIEN_ML_SK_PREFER_F32_INPLACE");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
 /* Times every heuristic candidate of one formulation, keeping the best in *plan / *best. */
 static void rt_sk_tune_kind(RtState *st, RtSkinnyCtx *cx, int kind, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y,
                             RtSkPlan *plan, float *best, uint64_t deadline) {
@@ -14253,7 +14841,16 @@ static void rt_sk_tune_kind(RtState *st, RtSkinnyCtx *cx, int kind, CUdeviceptr 
     if (!rt_sk_lt_desc(st, cx, plan, kind, x, w, &d)) return;
     RtLtHeuristic cand[SK_LT_CANDIDATES];
     int count = 0;
-    RtLtPreference pref = (plan->dt == DT_BF16 && lt->pref16 && !rt_gemm_fp32_reduction()) ? lt->pref16 : lt->pref;
+    /* DT_F32 reduces in FP32 under every scheme (INPLACE / COMPUTE_TYPE / OUTPUT_TYPE), so
+     * exposing RT_LT_RED_ALL for M >= 256 unlocks cuBLASLt's semaphore-ordered INPLACE split-K
+     * FP32 kernels (bit-exact across replays) without adding semaphore-memset overhead on small-M
+     * graphs; BF16 still obeys rt_gemm_fp32_reduction(). */
+    bool force_inplace = (plan->dt == DT_F32 && plan->m >= 256 && rt_sk_prefer_f32_inplace());
+    RtLtPreference pref =
+        (lt->pref16 && ((plan->dt == DT_F32 && plan->m >= 256) ||
+                        (plan->dt == DT_BF16 && !rt_gemm_fp32_reduction())))
+            ? lt->pref16
+            : lt->pref;
     if (lt->heuristic(lt->handle, d.op, d.a, d.b, d.c, d.c, pref, SK_LT_CANDIDATES, cand, &count) !=
         CUBLAS_STATUS_SUCCESS)
         count = 0;
@@ -14263,6 +14860,23 @@ static void rt_sk_tune_kind(RtState *st, RtSkinnyCtx *cx, int kind, CUdeviceptr 
         count = 0;
     for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || cand[i].workspace_size > RT_LT_WORKSPACE_BYTES) continue;
+        if (force_inplace) {
+            if (rt_sk_algo_f32_inplace_splitk(lt, &cand[i].algo) <= 1)
+                continue;
+            cublasStatus_t s = rt_sk_launch_cand(st, &d, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, 0);
+            if (s != CUBLAS_STATUS_SUCCESS) {
+                if (s != (cublasStatus_t)15) st->poisoned = true;
+                continue;
+            }
+            if (st->cu.cuEventRecord(cx->ev1, st->cu.stream) != CUDA_SUCCESS ||
+                !rt_lt_wait_event(st, cx->ev1, deadline))
+                break;
+            *best = 0.0f;
+            plan->kind = kind;
+            plan->algo = cand[i].algo;
+            plan->ws = cand[i].workspace_size;
+            break;
+        }
         float ms = rt_sk_time(st, cx, &d, x, w, y, &cand[i].algo, cand[i].workspace_size, plan, deadline, 0,
                               *best * 1.25f);
 #ifdef SK_DEBUG
@@ -14296,6 +14910,19 @@ static void rt_sk_seed_shared(RtState *st, const RtSkPlan *p, CUdeviceptr x, CUd
         st->poisoned = true; /* a failed launch may be an asynchronous fault */
 }
 
+/* Returns the prefill plan-tuning wall-time budget in ns (default SK_TUNE_BUDGET_NS = 2000 ms;
+ * opt-in ALIEN_ML_SK_TUNE_BUDGET_MS clamped to [100, 60000] ms for instrumented sanitizer runs). */
+static uint64_t rt_sk_tune_budget_ns(void) {
+    const char *env = getenv("ALIEN_ML_SK_TUNE_BUDGET_MS");
+    if (!env || !env[0]) return SK_TUNE_BUDGET_NS;
+    char *end = NULL;
+    unsigned long long ms = strtoull(env, &end, 10);
+    if (!end || *end != '\0') return SK_TUNE_BUDGET_NS;
+    if (ms < 100ull) ms = 100ull;
+    if (ms > 60000ull) ms = 60000ull;
+    return (uint64_t)ms * UINT64_C(1000000);
+}
+
 static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr w, CUdeviceptr y, RtSkPlan *plan,
                        int wslot) {
     struct RtCublasLt *lt = st->cublaslt;
@@ -14316,15 +14943,17 @@ static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr 
         if (st->cu.cuMemAlloc_v2(&cx->flush, SK_FLUSH_BYTES) == CUDA_SUCCESS) st->cuda_allocs++;
         else cx->flush = 0;
     }
+    uint64_t budget_ns = rt_sk_tune_budget_ns();
+    uint64_t drain_ns = (budget_ns > SK_TUNE_BUDGET_NS) ? (budget_ns / 2u) : SK_TUNE_DRAIN_NS;
     uint64_t now = rt_lt_monotonic_ns();
     if (!now || st->cu.cuEventRecord(cx->ev0, st->cu.stream) != CUDA_SUCCESS) return;
-    if (!rt_lt_wait_event(st, cx->ev0, now + SK_TUNE_DRAIN_NS)) {
+    if (!rt_lt_wait_event(st, cx->ev0, now + drain_ns)) {
         plan->tuned = st->poisoned || ++plan->tries >= SK_TUNE_TRIES;
         return;
     }
-    uint64_t deadline = rt_lt_monotonic_ns() + SK_TUNE_BUDGET_NS;
     rt_sk_seed_shared(st, plan, x, w, y);
     if (st->poisoned) return;
+    uint64_t deadline = rt_lt_monotonic_ns() + budget_ns;
     /* Bring an idle GPU (e.g. 210 MHz P8) all the way up to P0 boost clock (~80 ms) once per
      * session before timing classic vs cuBLASLt, so cold-clock ramp never skews plan selection. */
     if (!cx->clock_warmed) {
@@ -14335,31 +14964,41 @@ static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr 
         }
         cx->clock_warmed = true;
         if (st->poisoned) return;
-        deadline = rt_lt_monotonic_ns() + SK_TUNE_BUDGET_NS;
+        deadline = rt_lt_monotonic_ns() + budget_ns;
     }
-    float classic = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, deadline, 0, INFINITY);
-    if (isfinite(classic)) classic = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, deadline, 0, INFINITY);
+    bool force_inplace = (plan->dt == DT_F32 && plan->m >= 256 && rt_sk_prefer_f32_inplace());
+    float classic = INFINITY;
+    if (!force_inplace) {
+        classic = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, deadline, 0, INFINITY);
+        if (isfinite(classic)) classic = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, deadline, 0, INFINITY);
 #ifdef SK_DEBUG
-    fprintf(stderr, "[sk] classic %.1f us (batch_events=%d)\n", classic * 1e3f, (int)st->cu.has_batch_events);
+        fprintf(stderr, "[sk] classic %.1f us (batch_events=%d)\n", classic * 1e3f, (int)st->cu.has_batch_events);
 #endif
-    if (!isfinite(classic) || st->poisoned) return;
-    float best = classic * 0.995f;
+        if (!isfinite(classic) || st->poisoned) return;
+    }
+    float best = force_inplace ? INFINITY : (classic * 0.995f);
     plan->kind = SK_PLAN_CLASSIC;
     rt_sk_tune_kind(st, cx, SK_PLAN_LT_COL, x, w, y, plan, &best, deadline);
-    rt_sk_tune_kind(st, cx, SK_PLAN_LT_ROW, x, w, y, plan, &best, deadline);
+    if (!force_inplace || plan->kind == SK_PLAN_CLASSIC)
+        rt_sk_tune_kind(st, cx, SK_PLAN_LT_ROW, x, w, y, plan, &best, deadline);
     RtSkKmajor *km = NULL;
     bool built = false;
-    if (plan->tb && wslot > 0 && cx->static_weights && plan->dt == DT_F32 && !st->poisoned) {
+    if (plan->tb && wslot > 0 && cx->static_weights && plan->dt == DT_F32 && !st->poisoned &&
+        (!force_inplace || plan->kind == SK_PLAN_CLASSIC)) {
         km = rt_sk_km_find(st, cx, wslot, w, plan->n, plan->k);
         if (!km) built = (km = rt_sk_km_build(st, cx, wslot, w, plan->n, plan->k)) != NULL;
-        float ms = km ? rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, deadline, km->wt, INFINITY) : INFINITY;
-        if (ms < best) {
-            best = ms;
-            plan->kind = SK_PLAN_KMAJOR;
-            plan->ws = 0;
+        if (!force_inplace && km) {
+            float ms = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, deadline, km->wt, INFINITY);
+            if (ms < best) {
+                best = ms;
+                plan->kind = SK_PLAN_KMAJOR;
+                plan->ws = 0;
+            }
         }
-        if (km) rt_sk_tune_kind(st, cx, SK_PLAN_KM_COL, x, km->wt, y, plan, &best, deadline);
-        if (km) rt_sk_tune_kind(st, cx, SK_PLAN_KM_ROW, x, km->wt, y, plan, &best, deadline);
+        if (km && (!force_inplace || plan->kind == SK_PLAN_CLASSIC))
+            rt_sk_tune_kind(st, cx, SK_PLAN_KM_COL, x, km->wt, y, plan, &best, deadline);
+        if (km && (!force_inplace || plan->kind == SK_PLAN_CLASSIC))
+            rt_sk_tune_kind(st, cx, SK_PLAN_KM_ROW, x, km->wt, y, plan, &best, deadline);
     }
     if (plan->kind == SK_PLAN_CLASSIC || st->poisoned) {
         if (built && !st->poisoned) { /* the probe copy was never captured: drop it */
@@ -14368,19 +15007,28 @@ static void rt_sk_tune(RtState *st, RtSkinnyCtx *cx, CUdeviceptr x, CUdeviceptr 
         }
         return;
     }
-    RtSkLtDesc d;
-    float again = INFINITY;
-    uint64_t confirm = rt_lt_monotonic_ns() + SK_TUNE_BUDGET_NS / 4;
-    bool on_km = plan->kind == SK_PLAN_KM_COL || plan->kind == SK_PLAN_KM_ROW;
-    if (plan->kind == SK_PLAN_KMAJOR) {
-        again = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, confirm, km->wt, INFINITY);
-    } else if (rt_sk_lt_desc(st, cx, plan, plan->kind, x, on_km ? km->wt : w, &d)) {
-        again = rt_sk_time(st, cx, &d, x, w, y, &plan->algo, plan->ws, plan, confirm, 0, INFINITY);
-        rt_sk_lt_desc_free(lt, &d);
+    if (!force_inplace) {
+        RtSkLtDesc d;
+        float again = INFINITY;
+        uint64_t confirm_ns = (budget_ns > SK_TUNE_BUDGET_NS) ? budget_ns : (budget_ns / 4u);
+        uint64_t confirm = rt_lt_monotonic_ns() + confirm_ns;
+        bool on_km = plan->kind == SK_PLAN_KM_COL || plan->kind == SK_PLAN_KM_ROW;
+        if (plan->kind == SK_PLAN_KMAJOR) {
+            again = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, confirm, km->wt, INFINITY);
+        } else if (rt_sk_lt_desc(st, cx, plan, plan->kind, x, on_km ? km->wt : w, &d)) {
+            again = rt_sk_time(st, cx, &d, x, w, y, &plan->algo, plan->ws, plan, confirm, 0, INFINITY);
+            rt_sk_lt_desc_free(lt, &d);
+        }
+        float base = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, confirm, 0, INFINITY);
+        if (!(again < 0.995f * fminf(classic, base))) plan->kind = SK_PLAN_CLASSIC;
     }
-    float base = rt_sk_time(st, cx, NULL, x, w, y, NULL, 0, plan, confirm, 0, INFINITY);
-    if (!(again < 0.995f * fminf(classic, base))) plan->kind = SK_PLAN_CLASSIC;
-    on_km = plan->kind == SK_PLAN_KMAJOR || plan->kind == SK_PLAN_KM_COL || plan->kind == SK_PLAN_KM_ROW;
+    plan->f32_inplace_splitk = 0;
+    if (plan->dt == DT_F32 &&
+        (plan->kind == SK_PLAN_LT_COL || plan->kind == SK_PLAN_LT_ROW ||
+         plan->kind == SK_PLAN_KM_COL || plan->kind == SK_PLAN_KM_ROW)) {
+        plan->f32_inplace_splitk = rt_sk_algo_f32_inplace_splitk(lt, &plan->algo);
+    }
+    bool on_km = plan->kind == SK_PLAN_KMAJOR || plan->kind == SK_PLAN_KM_COL || plan->kind == SK_PLAN_KM_ROW;
     if (built && !on_km) { /* the probe copy was never captured: drop it */
         rt_sk_free_buf(st, km->wt);
         *km = cx->km[--cx->n_km];
@@ -14497,6 +15145,10 @@ static int rt_sk_prefill(RtState *st, RtDtype dt, CUdeviceptr x, CUdeviceptr w, 
         return -1;
     }
     if (km_used) rt_sk_cgraph_record_static(st, km_used->epoch);
+    if (plan->f32_inplace_splitk > 1) {
+        cx->f32_inplace_hits++;
+        cx->f32_inplace_last_splitk = plan->f32_inplace_splitk;
+    }
     st->cublas_calls++;
     return 1;
 }
