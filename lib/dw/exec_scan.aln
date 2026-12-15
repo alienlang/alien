@@ -1335,10 +1335,18 @@
     (match op (p/CmpEq (fx= a b)) (p/CmpNe (not (fx= a b))) (p/CmpLt (fx< a b))
               (p/CmpLe (fx<= a b)) (p/CmpGt (fx> a b)) (p/CmpGe (fx>= a b))))
 
+  ;; Canonical DuckDB/PG total-order f64 comparison (NaN == NaN, NaN > +Inf > finite > -Inf) matching eval-cmp-nonnull.
   (def- cmp-f64-op-p ((op p/DwCmpOp) (a f64) (b f64)) -> bool
-    (if (or (not (f64= a a)) (not (f64= b b))) nil
+    (if (and (f64= a a) (f64= b b))
       (match op (p/CmpEq (f64= a b)) (p/CmpNe (not (f64= a b))) (p/CmpLt (f64< a b))
-                (p/CmpLe (or (f64< a b) (f64= a b))) (p/CmpGt (f64> a b)) (p/CmpGe (or (f64> a b) (f64= a b))))))
+                (p/CmpLe (or (f64< a b) (f64= a b))) (p/CmpGt (f64> a b)) (p/CmpGe (or (f64> a b) (f64= a b))))
+      (let ((cm
+              (cond
+                ((f64= a a) -1)
+                ((f64= b b) 1)
+                (t 0))))
+        (match op (p/CmpEq (fx= cm 0)) (p/CmpNe (not (fx= cm 0))) (p/CmpLt (fx< cm 0))
+                  (p/CmpLe (fx<= cm 0)) (p/CmpGt (fx> cm 0)) (p/CmpGe (fx>= cm 0))))))
 
   (def- filter-i32-colcmp-nn ((da i32-vec) (db i32-vec) (op p/DwCmpOp) (in-idx i32-vec) (n i64) (i i64)
                               (out !i32-vec) (o i64)) -> c/DwSelVec
@@ -1825,6 +1833,39 @@
   (def- gather-strs-loop ((col c/DwColChunk) (idx i32-vec) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
     (if (fx>= i n) acc (gather-strs-loop col idx (fx+ i 1) n (pvec-push acc (c/dw-col-str-at col (i32-vec-ref idx i))))))
 
+  ;; Copy dim f32 lanes of one FixedF32 vector from src[so..so+dim) into out[doff..doff+dim).
+  (def- copy-f32-span ((src f32-vec) (so i64) (doff i64) (j i64) (dim i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= j dim) out (copy-f32-span src so doff (fx+ j 1) dim (f32-vec-set out (fx+ doff j) (f32-vec-ref src (fx+ so j))))))
+
+  ;; Gather FixedF32 rows indexed by SelVec into a contiguous packed f32-vec.
+  (def- gather-fixed-f32-loop ((dim i64) (d f32-vec) (idx i32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n) out
+      (gather-fixed-f32-loop dim d idx (fx+ i 1) n
+                             (copy-f32-span d (fx* (i32-vec-ref idx i) dim) (fx* i dim) 0 dim out))))
+
+  ;; Count total flattened i64 list elements across rows selected by idx[0..n).
+  (def- count-list-i64-sel ((offs i64-vec) (idx i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((r (i32-vec-ref idx i)))
+        (count-list-i64-sel offs idx (fx+ i 1) n (fx+ acc (fx- (i64-vec-ref offs (fx+ r 1)) (i64-vec-ref offs r)))))))
+
+  ;; Copy i64 slice src[s..end) into out starting at d.
+  (def- copy-i64-span ((src i64-vec) (s i64) (end i64) (d i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= s end) out (copy-i64-span src (fx+ s 1) end (fx+ d 1) (i64-vec-set out d (i64-vec-ref src s)))))
+
+  ;; Gather ListI64 rows indexed by SelVec into compacted offsets and flattened i64 values.
+  (def- gather-list-i64-loop ((soffs i64-vec) (svals i64-vec) (idx i32-vec) (i i64) (n i64) (pos i64)
+                              (doffs !i64-vec) (dvals !i64-vec) (nbm (? i64-vec))) -> c/DwColChunk
+    (if (fx>= i n)
+      (c/ChunkListI64 (i64-vec-set doffs n pos) dvals nbm)
+      (let* ((r (i32-vec-ref idx i))
+             (s0 (i64-vec-ref soffs r))
+             (s1 (i64-vec-ref soffs (fx+ r 1)))
+             (cnt (fx- s1 s0)))
+        (gather-list-i64-loop soffs svals idx (fx+ i 1) n (fx+ pos cnt)
+                              (i64-vec-set doffs i pos)
+                              (copy-i64-span svals s0 s1 pos dvals) nbm))))
+
   ;; Compact one column chunk according to selection vector sel.
   (def- materialize-col ((col c/DwColChunk) (sel c/DwSelVec)) -> c/DwColChunk
     (let* ((n (c/dwselvec-len sel))
@@ -1842,7 +1883,11 @@
         ((c/ChunkBytes _ _ _)
          (let ((sv (c/dw-col-make-str-view (gather-strs-loop col idx 0 n (pvec-empty)) nbm)))
            (match sv ((c/ChunkStrView o b _ _) (c/ChunkBytes o b nbm)) (_ sv))))
-        (_ col))))
+        ((c/ChunkFixedF32 dim d _)
+         (c/ChunkFixedF32 dim (gather-fixed-f32-loop dim d idx 0 n (f32-vec-make (fx* n dim) 0.0)) nbm))
+        ((c/ChunkListI64 offs vals _)
+         (let ((nv (count-list-i64-sel offs idx 0 n 0)))
+           (gather-list-i64-loop offs vals idx 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make nv 0) nbm))))))
 
   ;; Materialize only projected column indices proj-cols for rows selected by sel.
   (def- mat-cols-loop ((ch c/DwChunk) (proj (pvec i64)) (sel c/DwSelVec)
