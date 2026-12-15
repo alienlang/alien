@@ -1352,9 +1352,40 @@ private fun xaAirRtW1dSlicePart03(): Any? {
 }
 
 // Part 4a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-// `rt_b_string_eq_at`, with straight-line 16..32B and prefix-first 32B SSE2/NEON matching.
+// `rt_b_string_eq_at`, inline < 16B and 16..32B SIMD checks, tailcalling `rt_w1d_eq_bytes_val` for > 32B.
 private fun xaAirRtW1dSlicePart04a(): Any? {
     val a64 = xaAirRtW1dEqA64Parts()
+    val eq16 = listOf(
+        "ret",
+        listOf(
+            "select",
+            listOf(
+                "==",
+                listOf(
+                    "and",
+                    listOf(
+                        "vmask",
+                        listOf(
+                            "veq",
+                            listOf("vload", listOf("vec", "i8", 16L), "a", 0L),
+                            listOf("vload", listOf("vec", "i8", 16L), "b", 0L)
+                        )
+                    ),
+                    listOf(
+                        "vmask",
+                        listOf(
+                            "veq",
+                            listOf("vload", listOf("vec", "i8", 16L), "a", listOf("-", "n", 16L)),
+                            listOf("vload", listOf("vec", "i8", 16L), "b", listOf("-", "n", 16L))
+                        )
+                    )
+                ),
+                65535L
+            ),
+            listOf("true"),
+            listOf(null)
+        )
+    )
     return xaAirRtPalFfiSub(
         listOf(
             listOf(
@@ -1407,7 +1438,11 @@ private fun xaAirRtW1dSlicePart04a(): Any? {
                                 listOf("b", "ptr", listOf("i64->ptr", listOf("+", "wsub", 14L)))
                             ),
                             listOf("if", listOf("<", "n", 16L), "__short_eq__"),
-                            listOf("impl", "__x64__", "__a64__"),
+                            listOf(
+                                "if",
+                                listOf("<=", "n", 32L),
+                                listOf("impl", listOf("x86-64", "__eq16__"), listOf("aarch64", "__a64_16__"))
+                            ),
                             listOf(
                                 "tailcall",
                                 "rt_w1d_eq_bytes_val",
@@ -1423,8 +1458,8 @@ private fun xaAirRtW1dSlicePart04a(): Any? {
         ),
         listOf(
             Pair("__short_eq__", Pair("progn", xaAirRtW1dShortEq("n"))),
-            Pair("__x64__", Pair("x86-64", xaAirRtW1dEqX6416())),
-            Pair("__a64__", listOf("aarch64", listOf("if", listOf("<=", "n", 32L), a64.first), a64.second))
+            Pair("__eq16__", eq16),
+            Pair("__a64_16__", a64.first)
         )
     )
 }
