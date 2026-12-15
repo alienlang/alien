@@ -945,44 +945,94 @@
             (cons (+ p 1) val)
             (decode-uleb128 dex (+ p 1) lim (* shift 128) (+ steps 1) val)))))))
 
-;; Verify NUL-terminated canonical MUTF-8 bytes in [p, lim) have exactly want UTF-16 code units.
-(def- validate-mutf8-len ((dex str) (p i64) (lim i64) (units i64) (want i64)) -> bool
+;; Verify NUL-terminated canonical MUTF-8 bytes in [p, lim) have want UTF-16 code units; return byte after NUL or -1.
+(def- validate-mutf8-end ((dex str) (p i64) (lim i64) (units i64) (want i64)) -> i64
   (if (>= p lim)
-    nil
+    -1
     (let ((b (byte dex p)))
       (cond
-        ((= b 0) (= units want))
-        ((< b 128) (validate-mutf8-len dex (+ p 1) lim (+ units 1) want))
+        ((= b 0) (if (= units want) (+ p 1) -1))
+        ((< b 128) (validate-mutf8-end dex (+ p 1) lim (+ units 1) want))
         ((and (>= b 192) (< b 224))
          (if (< (+ p 1) lim)
            (let ((b1 (byte dex (+ p 1))))
              (if (and (= (/ b1 64) 2)
                       (or (and (= b 192) (= b1 128)) (>= b 194)))
-               (validate-mutf8-len dex (+ p 2) lim (+ units 1) want)
-               nil))
-           nil))
+               (validate-mutf8-end dex (+ p 2) lim (+ units 1) want)
+               -1))
+           -1))
         ((and (>= b 224) (< b 240))
          (if (< (+ p 2) lim)
            (let ((b1 (byte dex (+ p 1))) (b2 (byte dex (+ p 2))))
              (if (and (= (/ b1 64) 2) (= (/ b2 64) 2)
                       (or (> b 224) (>= b1 160)))
-               (validate-mutf8-len dex (+ p 3) lim (+ units 1) want)
-               nil))
-           nil))
-        (t nil)))))
+               (validate-mutf8-end dex (+ p 3) lim (+ units 1) want)
+               -1))
+           -1))
+        (t -1)))))
 
-;; Validate every DEX string_ids entry lies strictly within STRING_DATA_ITEM [sdat-start, sdat-end) in order.
+;; Return true if every byte in dex[p..lim) is zero (section alignment padding).
+(def- all-zeros? ((dex str) (p i64) (lim i64)) -> bool
+  (cond
+    ((>= p lim) t)
+    ((= (byte dex p) 0) (all-zeros? dex (+ p 1) lim))
+    (t nil)))
+
+;; Parse all rem physical string_data_items in [p, sdat-end), returning (ok . start-to-payload-map).
+(def- parse-dex-string-starts ((dex str) (p i64) (sdat-end i64) (rem i64)
+                               (starts (map i64 i64))) -> (pair bool (map i64 i64))
+  (cond
+    ((<= rem 0)
+     (cons (and (<= p sdat-end) (all-zeros? dex p sdat-end)) starts))
+    ((>= p sdat-end) (cons nil starts))
+    (t
+     (let* ((u (decode-uleb128 dex p sdat-end 1 0 0))
+            (p1 (car u))
+            (decl-len (cdr u)))
+       (if (< p1 0)
+         (cons nil starts)
+         (let ((next-p (validate-mutf8-end dex p1 sdat-end 0 decl-len)))
+           (if (> next-p p1)
+             (parse-dex-string-starts dex next-p sdat-end (- rem 1) (put starts p p1))
+             (cons nil starts))))))))
+
+;; Decode one validated canonical MUTF-8 UTF-16 code unit at p, returning (next-pos . unit) or (-1 . 0) at NUL.
+(def- decode-mutf8-unit ((dex str) (p i64)) -> (pair i64 i64)
+  (let ((b (byte dex p)))
+    (cond
+      ((= b 0) (cons -1 0))
+      ((< b 128) (cons (+ p 1) b))
+      ((< b 224)
+       (cons (+ p 2) (+ (* (mod b 32) 64) (mod (byte dex (+ p 1)) 64))))
+      (t
+       (cons (+ p 3)
+             (+ (* (mod b 16) 4096)
+                (+ (* (mod (byte dex (+ p 1)) 64) 64)
+                   (mod (byte dex (+ p 2)) 64))))))))
+
+;; Return true if validated canonical MUTF-8 string at pa is strictly less than string at pb in UTF-16 order.
+(def- mutf8-lt? ((dex str) (pa i64) (pb i64)) -> bool
+  (let ((ua (decode-mutf8-unit dex pa))
+        (ub (decode-mutf8-unit dex pb)))
+    (cond
+      ((< (car ua) 0) (>= (car ub) 0))
+      ((< (car ub) 0) nil)
+      ((< (cdr ua) (cdr ub)) t)
+      ((> (cdr ua) (cdr ub)) nil)
+      (t (mutf8-lt? dex (car ua) (car ub))))))
+
+;; Validate every DEX string_ids entry references a distinct physical string_data_item in strict UTF-16 order.
 (def- validate-dex-strings-loop ((dex str) (str-off i64) (i i64) (cnt i64)
-                                 (sdat-start i64) (sdat-end i64) (prev-off i64)) -> bool
+                                 (starts (map i64 i64)) (seen (map i64 bool))
+                                 (prev-p1 i64)) -> bool
   (if (>= i cnt)
     t
     (let ((sdoff (load-u32le dex (+ str-off (* i 4)))))
-      (if (or (< sdoff sdat-start) (>= sdoff sdat-end)
-              (if (= i 0) (not (= sdoff sdat-start)) (<= sdoff prev-off)))
+      (if (or (not (has starts sdoff)) (has seen sdoff))
         nil
-        (let ((u (decode-uleb128 dex sdoff sdat-end 1 0 0)))
-          (if (and (>= (car u) 0) (validate-mutf8-len dex (car u) sdat-end 0 (cdr u)))
-            (validate-dex-strings-loop dex str-off (+ i 1) cnt sdat-start sdat-end sdoff)
+        (let ((cur-p1 (get starts sdoff)))
+          (if (or (< prev-p1 0) (mutf8-lt? dex prev-p1 cur-p1))
+            (validate-dex-strings-loop dex str-off (+ i 1) cnt starts (put seen sdoff t) cur-p1)
             nil))))))
 
 ;; Verify a required non-empty 4-byte-aligned DEX table lies within [112, n].
@@ -1032,34 +1082,35 @@
                            (= (mod data-sz 4) 0) (<= data-end n)))
              (sdat-span (if data-ok (dex-map-sdat-span dex n map-off data-off data-end) (cons -1 -1)))
              (sdat-start (car sdat-span))
-             (sdat-end (cdr sdat-span)))
-        (if (and (>= sdat-start data-off) (> sdat-end sdat-start) (<= sdat-end data-end)
-                 str-ok typ-ok pro-ok fld-ok mth-ok cls-ok data-ok
-                 (validate-dex-strings-loop dex str-off 0 str-cnt sdat-start sdat-end -1))
+             (sdat-end (cdr sdat-span))
+             (sdat-ok (and (>= sdat-start data-off) (> sdat-end sdat-start) (<= sdat-end data-end)
+                           str-ok typ-ok pro-ok fld-ok mth-ok cls-ok data-ok))
+             (parsed (if sdat-ok
+                       (parse-dex-string-starts dex sdat-start sdat-end str-cnt (map))
+                       (cons nil (map)))))
+        (if (and (car parsed)
+                 (validate-dex-strings-loop dex str-off 0 str-cnt (cdr parsed) (map) -1))
           0
           (error (cat label ": invalid DEX section, map, or string table layout"))))
       (error (cat label ": invalid DEX magic, version, header, or Adler-32 checksum")))))
 
-;; Scan all DEX string_ids entries (checking bounds, order, and declared length on every entry) for needle.
-(def- dex-string-ids-loop ((dex str) (off i64) (cnt i64) (i i64) (sdat-start i64) (sdat-end i64)
-                           (prev-off i64) (needle str) (nl i64) (b0 i64) (found bool)) -> bool
+;; Scan all DEX string_ids entries (verifying real physical boundaries and UTF-16 order) for needle.
+(def- dex-string-ids-loop ((dex str) (off i64) (cnt i64) (i i64) (sdat-end i64)
+                           (starts (map i64 i64)) (seen (map i64 bool)) (prev-p1 i64)
+                           (needle str) (nl i64) (b0 i64) (found bool)) -> bool
   (if (>= i cnt)
     found
     (let ((sdoff (load-u32le dex (+ off (* i 4)))))
-      (if (or (< sdoff sdat-start) (>= sdoff sdat-end)
-              (if (= i 0) (not (= sdoff sdat-start)) (<= sdoff prev-off)))
-        (error "bench_clean_aot_edit: out-of-bounds or unordered DEX string_data_off")
-        (let* ((u (decode-uleb128 dex sdoff sdat-end 1 0 0))
-               (p (car u))
-               (decl-len (cdr u)))
-          (if (or (< p 0) (not (validate-mutf8-len dex p sdat-end 0 decl-len)))
-            (error "bench_clean_aot_edit: invalid DEX string_data ULEB128 or MUTF-8 length")
-            (let ((hit (and (= decl-len nl)
-                            (< (+ p nl) sdat-end)
+      (if (or (not (has starts sdoff)) (has seen sdoff))
+        (error "bench_clean_aot_edit: DEX string_data_off does not reference a distinct physical item boundary")
+        (let ((p (get starts sdoff)))
+          (if (and (>= prev-p1 0) (not (mutf8-lt? dex prev-p1 p)))
+            (error "bench_clean_aot_edit: out-of-order DEX string_ids table")
+            (let ((hit (and (< (+ p nl) sdat-end)
                             (= (byte dex (+ p nl)) 0)
                             (or (= nl 0) (= (byte dex p) b0))
                             (equal (sub dex p (+ p nl)) needle))))
-              (dex-string-ids-loop dex off cnt (+ i 1) sdat-start sdat-end sdoff
+              (dex-string-ids-loop dex off cnt (+ i 1) sdat-end starts (put seen sdoff t) p
                                    needle nl b0 (or found hit)))))))))
 
 ;; Return true if a DEX payload contains needle in its string_ids table after validating map and all entries.
@@ -1075,10 +1126,14 @@
          (sdat-start (car span))
          (sdat-end (cdr span))
          (nl (len needle)))
-    (if (or (< sdat-start data-off) (<= sdat-end sdat-start) (> sdat-end data-end))
+    (if (or (< sdat-start data-off) (<= sdat-end sdat-start) (> sdat-end data-end)
+            (not (dex-table-ok? cnt off 4 n)))
       (error "bench_clean_aot_edit: invalid DEX map_list in dex-has-string?")
-      (dex-string-ids-loop dex off cnt 0 sdat-start sdat-end -1 needle nl
-                           (if (> nl 0) (byte needle 0) 0) nil))))
+      (let ((parsed (parse-dex-string-starts dex sdat-start sdat-end cnt (map))))
+        (if (not (car parsed))
+          (error "bench_clean_aot_edit: invalid physical DEX string_data_item section")
+          (dex-string-ids-loop dex off cnt 0 sdat-end (cdr parsed) (map) -1 needle nl
+                               (if (> nl 0) (byte needle 0) 0) nil))))))
 
 ;; Return true if a list of APK entry names includes primary classes.dex.
 (def- list-has-str? ((xs (list str)) (target str)) -> bool
@@ -1315,31 +1370,13 @@
 (def- push-ascii-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
   (if (>= i n) sb (push-ascii-loop (strbuf-push-byte! sb (byte s i)) s (+ i 1) n)))
 
-;; Build a structurally faithful 272-byte DEX fixture with custom map entries and string payload.
-(def- make-edit-dex-fixture-custom ((ver str) (pro-cnt i64) (pro-off i64) (str-cnt i64) (str1-off i64)
-                                    (map-items (list i64)) (payload str) (decl-len i64)) -> str
-  (let* ((pl (len payload))
-         (pad (- 40 (+ 2 pl)))
-         (fields (list 272 112 305419896 0 0 196
-                       str-cnt 112 1 120 pro-cnt pro-off 0 0 0 0 1 124 116 156
-                       156 str1-off 0 0 0 0 0 0 0 0 0))
-         (map-bytes (+ 4 (* (car map-items) 12)))
-         (pad-end (- 76 map-bytes))
-         (tail (strbuf-to-str
-                 (push-zeros
-                   (push-u32le-list
-                     (push-zeros
-                       (strbuf-push-byte!
-                         (push-ascii-loop
-                           (strbuf-push-byte!
-                             (push-u32le-list (push-zeros (strbuf-new 272) 20) fields)
-                             decl-len)
-                           payload 0 pl)
-                         0)
-                       pad)
-                     map-items)
-                   pad-end)))
-         (ck (adler32-loop tail 0 (len tail) 1 0))
+;; Push raw byte values from a list into a strbuf.
+(def- push-byte-list ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-byte-list (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Wrap a DEX payload tail (bytes 12..end) with magic, version, and Adler-32 checksum.
+(def- wrap-edit-dex-hdr ((ver str) (tail str)) -> str
+  (let* ((ck (adler32-loop tail 0 (len tail) 1 0))
          (hdr (strbuf-to-str
                 (push-u32le
                   (strbuf-push-byte!
@@ -1353,6 +1390,47 @@
                             (byte ver 0)) (byte ver 1)) (byte ver 2)) 0)
                   ck))))
     (cat hdr tail)))
+
+;; Build a structurally faithful DEX fixture with custom map entries and string payload.
+(def- make-edit-dex-fixture-custom ((ver str) (pro-cnt i64) (pro-off i64) (str-cnt i64) (str1-off i64)
+                                    (map-items (list i64)) (payload str) (decl-len i64)) -> str
+  (let* ((pl (len payload))
+         (pad (- 40 (+ 2 pl)))
+         (map-bytes (+ 4 (* (car map-items) 12)))
+         (file-sz (+ 196 map-bytes))
+         (data-sz (- file-sz 156))
+         (fields (list file-sz 112 305419896 0 0 196
+                       str-cnt 112 1 120 pro-cnt pro-off 0 0 0 0 1 124 data-sz 156
+                       156 str1-off 0 0 0 0 0 0 0 0 0))
+         (tail (strbuf-to-str
+                 (push-u32le-list
+                   (push-zeros
+                     (strbuf-push-byte!
+                       (push-ascii-loop
+                         (strbuf-push-byte!
+                           (push-u32le-list (push-zeros (strbuf-new file-sz) 20) fields)
+                           decl-len)
+                         payload 0 pl)
+                       0)
+                     pad)
+                   map-items))))
+    (wrap-edit-dex-hdr ver tail)))
+
+;; Build a 272-byte 2-string DEX fixture with explicit string_ids offsets and raw string_data bytes.
+(def- make-edit-dex-fixture-2str ((str0-off i64) (str1-off i64) (sdat-bytes (list i64))) -> str
+  (let* ((fields (list 272 112 305419896 0 0 196
+                       2 112 1 120 0 0 0 0 0 0 1 124 116 156
+                       str0-off str1-off 0 0 0 0 0 0 0 0 0))
+         (map-items (list 6 0 1 0 1 2 112 2 1 120 6 1 124 8194 2 156 4096 1 196))
+         (tail (strbuf-to-str
+                 (push-u32le-list
+                   (push-zeros
+                     (push-byte-list
+                       (push-u32le-list (push-zeros (strbuf-new 272) 20) fields)
+                       sdat-bytes)
+                     (- 40 (len sdat-bytes)))
+                   map-items))))
+    (wrap-edit-dex-hdr "038" tail)))
 
 ;; Build a standard 272-byte DEX fixture with configurable version, map[0] type, string count, and payload.
 (def- make-edit-dex-fixture ((ver str) (map-tp0 i64) (sdat-cnt i64) (str-cnt i64) (str1-off i64)
@@ -1383,6 +1461,9 @@
          (tok "50756c736545646974")
          (dex (make-edit-dex-fixture "035" 0 1 1 0 tok (len tok)))
          (dex-nul (make-edit-dex-fixture "035" 0 1 1 0 (pair-bytes 192 128) 1))
+         (dex-swapped (make-edit-dex-fixture-2str 159 156 (list 1 66 0 1 65 0)))
+         (bad-mid-sdat (make-edit-dex-fixture-2str 156 158 (list 3 65 1 66 0 1 66 0)))
+         (bad-lex-ord (make-edit-dex-fixture-2str 159 156 (list 1 65 0 1 66 0)))
          (bad-ver999 (make-edit-dex-fixture "999" 0 1 1 0 tok (len tok)))
          (bad-ver041 (make-edit-dex-fixture "041" 0 1 1 0 tok (len tok)))
          (bad-maptp (make-edit-dex-fixture "035" 39321 1 1 0 tok (len tok)))
@@ -1393,7 +1474,7 @@
          (bad-no-type-map (make-edit-dex-fixture-custom "035" 0 0 1 0
                             (list 5 0 1 0 1 1 112 6 1 124 8194 1 156 4096 1 196) tok (len tok)))
          (bad-overlap-map (make-edit-dex-fixture-custom "035" 1 120 1 0
-                            (list 6 0 1 0 1 1 112 2 1 120 3 1 120 8194 1 156 4096 1 196) tok (len tok)))
+                            (list 7 0 1 0 1 1 112 2 1 120 3 1 120 6 1 124 8194 1 156 4096 1 196) tok (len tok)))
          (bad-sdat-off (make-edit-dex-fixture-custom "035" 0 0 1 0
                          (list 6 0 1 0 1 1 112 2 1 120 6 1 124 8194 1 164 4096 1 196) tok (len tok)))
          (bad-ck (cat (sub dex 0 271) "X"))
@@ -1407,26 +1488,36 @@
          (r-bad-cnt (xa-try (lambda () (validate-dex-bytes bad-mapcnt "fx"))))
          (r-bad-ovl (xa-try (lambda () (validate-dex-bytes bad-overlong "fx"))))
          (r-bad-len (xa-try (lambda () (validate-dex-bytes bad-len1 "fx"))))
+         (r-bad-mid (xa-try (lambda () (validate-dex-bytes bad-mid-sdat "fx"))))
+         (r-bad-lex (xa-try (lambda () (validate-dex-bytes bad-lex-ord "fx"))))
          (r-bad-ntm (xa-try (lambda () (validate-dex-bytes bad-no-type-map "fx"))))
          (r-bad-ovp (xa-try (lambda () (validate-dex-bytes bad-overlap-map "fx"))))
          (r-bad-sdo (xa-try (lambda () (validate-dex-bytes bad-sdat-off "fx"))))
          (r-bad-str-len (xa-try (lambda () (dex-has-string? bad-len1 tok))))
          (r-bad-str-oob (xa-try (lambda () (dex-has-string? bad-oob2 tok))))
+         (r-bad-str-mid (xa-try (lambda () (dex-has-string? bad-mid-sdat "B"))))
+         (r-bad-str-lex (xa-try (lambda () (dex-has-string? bad-lex-ord "A"))))
          (r-bad-ck (xa-try (lambda () (validate-dex-bytes bad-ck "fx")))))
     (if (and (= (verify-kotlin-report-text good-rep kt "fx" "fx.txt") 0)
              (= (verify-assemble-log-text good-log "fx") 0)
              (= (validate-dex-bytes dex "fx") 0)
              (= (validate-dex-bytes dex-nul "fx") 0)
+             (= (validate-dex-bytes dex-swapped "fx") 0)
              (dex-has-string? dex tok)
              (not (dex-has-string? dex "50756c736520"))
+             (dex-has-string? dex-swapped "A")
+             (dex-has-string? dex-swapped "B")
+             (not (dex-has-string? dex-swapped "C"))
              (eq (at r-bad-rep 0) 'err) (eq (at r-bad-false 0) 'err)
              (eq (at r-bad-log 0) 'err) (eq (at r-bad-135 0) 'err)
              (eq (at r-bad-ver 0) 'err) (eq (at r-bad-041 0) 'err)
              (eq (at r-bad-map 0) 'err) (eq (at r-bad-cnt 0) 'err)
              (eq (at r-bad-ovl 0) 'err) (eq (at r-bad-len 0) 'err)
+             (eq (at r-bad-mid 0) 'err) (eq (at r-bad-lex 0) 'err)
              (eq (at r-bad-ntm 0) 'err) (eq (at r-bad-ovp 0) 'err)
              (eq (at r-bad-sdo 0) 'err) (eq (at r-bad-str-len 0) 'err)
-             (eq (at r-bad-str-oob 0) 'err) (eq (at r-bad-ck 0) 'err))
+             (eq (at r-bad-str-oob 0) 'err) (eq (at r-bad-str-mid 0) 'err)
+             (eq (at r-bad-str-lex 0) 'err) (eq (at r-bad-ck 0) 'err))
       (progn (print "[PASS] bench_clean_aot_edit self-check fixtures") 0)
       (error "bench_clean_aot_edit: self-check fixture accepted invalid input"))))
 
