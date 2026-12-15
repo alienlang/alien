@@ -4652,14 +4652,11 @@ func xaAirRtCoreListPart1() any {
 			[]any{[]any{alSym("col"), alSym("val")}, []any{alSym("idx"), alSym("val")}},
 			alSym("->"),
 			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("if"),
 				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("idx")}, 7}, 0},
-				[]any{
-					alSym("progn"),
-					[]any{alSym("call-void"), "rt_err_not_num"},
-					[]any{alSym("ret"), []any{nil}},
-				},
+				[]any{alSym("tailcall"), "rt_err_not_num_val"},
 			},
 			[]any{
 				alSym("let*"),

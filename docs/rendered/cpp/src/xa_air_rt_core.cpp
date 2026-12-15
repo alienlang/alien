@@ -5521,6 +5521,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(sexp(al_sym("col"), al_sym("val")), sexp(al_sym("idx"), al_sym("val"))),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("if"),
         sexp(
@@ -5528,11 +5529,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("idx")), int64_t{7}),
           int64_t{0}
         ),
-        sexp(
-          al_sym("progn"),
-          sexp(al_sym("call-void"), "rt_err_not_num"),
-          sexp(al_sym("ret"), sexp(nullptr))
-        )
+        sexp(al_sym("tailcall"), "rt_err_not_num_val")
       ),
       sexp(
         al_sym("let*"),
