@@ -237,11 +237,33 @@
               (f64- (f64* (f64- lo 0.5) (f64- (m/log r) l))
                     (f64+ (f64* hi l) (f64* 0.5 (m/log hi))))))))))
 
+  ;; Evaluates one non-positive beta log-front deviance term m * log((m + other) * x / m) - delta without cancellation.
+  (def- beta-dev-term ((m f64) (other f64) (lx f64) (delta f64)) -> f64
+    (let ((d (f64/ delta m)))
+      (if (f64< (n/abs d) 0.5)
+        (f64* m (log1pmx d))
+        (f64- (f64* m (f64+ lx (log1p (f64/ other m)))) delta))))
+
+  ;; Evaluates a*lx + b*ly - log B(a,b) via non-positive Stirling deviance terms when a, b >= 8 and a + b < 1e299.
+  (def- beta-log-front ((a f64) (b f64) (x f64) (y f64) (lx f64) (ly f64)) -> f64
+    (let ((s (f64+ a b)))
+      (if (not (and (ieee/f64-ge a 8.0) (ieee/f64-ge b 8.0) (f64< s 1.0e299)))
+        (f64- (f64+ (f64* a lx) (f64* b ly)) (log-beta a b))
+        (let* ((lo (n/min-f a b)) (hi (n/max-f a b))
+               (es (f64- lo (f64- s hi)))
+               (delta (if (ieee/f64-le x y)
+                        (f64+ (exact-prod-diff s x a) (f64* es x))
+                        (f64- 0.0 (f64+ (exact-prod-diff s y b) (f64* es y)))))
+               (dev (f64+ (beta-dev-term a b lx delta) (beta-dev-term b a ly (f64- 0.0 delta))))
+               (st (f64- (f64- (stirling-rem s) (stirling-rem a)) (stirling-rem b)))
+               (lead (f64- (f64* 0.5 (m/log (f64* lo (f64/ hi s)))) 0.91893853320467274178)))
+          (f64+ dev (f64+ st lead))))))
+
   ;; Computes the directly convergent lower beta tail with an accurately supplied complement.
   (def- beta-lower-with ((a f64) (b f64) (x f64) (y f64) (lx f64) (ly f64)) -> f64
     (let* ((v (f64+ y (f64* x (f64/ (f64- 1.0 b) (f64+ a 1.0)))))
            (d (f64/ 1.0 (nonzero v))) (h (beta-cf a b x 1 1.0 1.0 d d))
-           (lp (f64- (f64+ (f64* a lx) (f64* b ly)) (log-beta a b))))
+           (lp (beta-log-front a b x y lx ly)))
       (m/exp (f64+ lp (f64- (m/log h) (m/log a))))))
 
   ;; Evaluates I_x(a,b) on the side where its continued fraction converges directly.
@@ -625,5 +647,7 @@
            (n/finite-result
              (probability
                (if (f64> p (f64/ (f64+ b 1.0) (f64+ (f64 trials) 3.0)))
-                 (beta-lower-with a b (f64- 1.0 p) p (log1m p) (m/log p))
-                 (f64- 1.0 (beta-lower b a p))))))))))
+                 (let ((v (beta-lower-with a b (f64- 1.0 p) p (log1m p) (m/log p))))
+                   (if (n/finite? v) v (beta-asymptotic a b (f64- 1.0 p) nil)))
+                 (let ((v (beta-lower b a p)))
+                   (if (n/finite? v) (f64- 1.0 v) (beta-asymptotic b a p t)))))))))))
