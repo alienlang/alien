@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 40 fns, 0 structs | 18 effectful]
+// [Alien pure view (cpp) | 44 fns, 0 structs | 18 effectful]
 // effects: sys-exec=1
 
 #include <any>
@@ -491,6 +491,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] XaiStrList xav_ct_segs(std::string s, int64_t i, int64_t start, int64_t depth, XaiStrList acc);
 [[nodiscard]] XaiStrList xav_ct_merge_segs(XaiStrList segs, XaiStrList acc);
 [[nodiscard]] int64_t xav_ct_tok_end(std::string s, int64_t i);
+[[nodiscard]] bool xav_ct_tok_sep_p(int64_t c);
+[[nodiscard]] std::pair<int64_t, AlVal> xav_ct_pipe_tok(std::string s, int64_t i, int64_t n, std::string acc);
 
 /// The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
 /// the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
@@ -1142,10 +1144,20 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+/// Advance `i` past ASCII whitespace in `s`.
+// local
+[[nodiscard]] int64_t xav_ct_skip_ws(std::string s, int64_t i) {
+  if ((i < al_len(s)) && al_truthy(xav_is_ws(al_at(s, i)))) {
+    return xav_ct_skip_ws(s, al_fx_add(i, int64_t{1}));
+  } else {
+    return i;
+  }
+}
+
+/// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil.
 // local
 [[nodiscard]] AlVal xav_ct_def_name(std::string ln) {
-  const auto k = [&]() -> AlVal {
+  const auto k0 = [&]() -> AlVal {
     if (al_truthy(xav_str_starts_with_p(ln, "(def "))) {
       return int64_t{5};
     } else if (al_truthy(xav_str_starts_with_p(ln, "(def- "))) {
@@ -1154,65 +1166,343 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return int64_t{-1};
     }
   }();
-  if ((k < int64_t{0}) || (k >= al_len(ln)) || (al_at(ln, k) == int64_t{40})) {
+  if (k0 < int64_t{0}) {
     return nullptr;
   } else {
-    const auto e = xav_ct_tok_end(ln, k);
-    if (e > k) {
-      return al_sub(ln, k, e);
-    } else {
+    const auto k = xav_ct_skip_ws(ln, k0);
+    if ((k >= al_len(ln)) || (al_at(ln, k) == int64_t{40})) {
       return nullptr;
+    } else if (al_at(ln, k) == int64_t{124}) {
+      const auto pt = xav_ct_pipe_tok(ln, al_fx_add(k, int64_t{1}), al_len(ln), "");
+      if (al_is_str(al_tail(pt)) && (al_len(al_tail(pt)) > int64_t{0})) {
+        return al_string_downcase(al_tail(pt));
+      } else {
+        return nullptr;
+      }
+    } else {
+      const auto e = xav_ct_tok_end(ln, k);
+      if (e > k) {
+        return al_string_downcase(al_sub(ln, k, e));
+      } else {
+        return nullptr;
+      }
     }
   }
 }
 
-/// End of the symbol token of s starting at i (stops at whitespace or a paren).
+/// End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment).
 // local
 [[nodiscard]] int64_t xav_ct_tok_end(std::string s, int64_t i) {
-  if ((i >= al_len(s)) ||
-    al_truthy(xav_is_ws(al_at(s, i))) ||
-    (al_at(s, i) == int64_t{40}) ||
-    (al_at(s, i) == int64_t{41})) {
+  if ((i >= al_len(s)) || xav_ct_tok_sep_p(al_at(s, i)) || (al_at(s, i) == int64_t{59})) {
     return i;
   } else {
     return xav_ct_tok_end(s, al_fx_add(i, int64_t{1}));
   }
 }
 
-/// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
-/// follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-/// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
-/// empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+/// True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader).
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_ct_annots(XaiStrList lines, int64_t no, int64_t at, std::string pend, bool dc, XaiStrList specs, XaiStrList decl, int64_t orph) {
+[[nodiscard]] bool xav_ct_tok_sep_p(int64_t c) {
+  return (al_truthy(xav_is_ws(c)) ||
+    (c == int64_t{40}) ||
+    (c == int64_t{41}) ||
+    (c == int64_t{39}) ||
+    (c == int64_t{96}) ||
+    (c == int64_t{44}) ||
+    (c == int64_t{34}));
+}
+
+/// End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+/// `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
+// local
+[[nodiscard]] std::pair<int64_t, AlVal> xav_ct_pipe_tok(std::string s, int64_t i, int64_t n, std::string acc) {
+  if (i >= n) {
+    return std::pair<int64_t, AlVal>{n, nullptr};
+  } else if ((al_at(s, i) == int64_t{92}) && (al_fx_add(i, int64_t{1}) < n)) {
+    const auto nc = al_at(s, al_fx_add(i, int64_t{1}));
+    if ((nc == int64_t{92}) || (nc == int64_t{124})) {
+      return xav_ct_pipe_tok(
+        s,
+        al_fx_add(i, int64_t{2}),
+        n,
+        al_cat(acc, al_sub(s, al_fx_add(i, int64_t{1}), al_fx_add(i, int64_t{2})))
+      );
+    } else {
+      return std::pair<int64_t, AlVal>{n, nullptr};
+    }
+  } else if (al_at(s, i) == int64_t{124}) {
+    return std::pair<int64_t, AlVal>{al_fx_add(i, int64_t{1}), acc};
+  } else {
+    return xav_ct_pipe_tok(
+      s,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_cat(acc, al_sub(s, i, al_fx_add(i, int64_t{1})))
+    );
+  }
+}
+
+/// Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+/// module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+// local
+[[nodiscard]] std::vector<AlVal> xav_ct_scan_line(std::string s, int64_t i, int64_t n, std::string mod, int64_t md, int64_t delim, int64_t wm, bool tstart) {
+  if (i >= n) {
+    return std::vector<AlVal>{mod, md, delim, wm};
+  } else {
+    const auto c = al_at(s, i);
+    if (!(delim == int64_t{0})) {
+      if (c == int64_t{92}) {
+        return xav_ct_scan_line(s, al_fx_add(i, int64_t{2}), n, mod, md, delim, wm, false);
+      } else if (c == delim) {
+        return xav_ct_scan_line(s, al_fx_add(i, int64_t{1}), n, mod, md, int64_t{0}, wm, true);
+      } else {
+        return xav_ct_scan_line(s, al_fx_add(i, int64_t{1}), n, mod, md, delim, wm, false);
+      }
+    } else if (c == int64_t{59}) {
+      return std::vector<AlVal>{mod, md, int64_t{0}, wm};
+    } else if (c == int64_t{34}) {
+      return xav_ct_scan_line(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        mod,
+        md,
+        int64_t{34},
+        ((wm == int64_t{1}) ? int64_t{0} : wm),
+        false
+      );
+    } else if ((c == int64_t{44}) &&
+      (al_fx_add(i, int64_t{1}) < n) &&
+      (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{64})) {
+      return xav_ct_scan_line(
+        s,
+        al_fx_add(i, int64_t{2}),
+        n,
+        mod,
+        md,
+        int64_t{0},
+        ((wm == int64_t{1}) ? int64_t{0} : wm),
+        true
+      );
+    } else if ((c == int64_t{124}) && tstart && (wm == int64_t{1}) && (md == int64_t{1})) {
+      const auto pt = xav_ct_pipe_tok(s, al_fx_add(i, int64_t{1}), n, "");
+      if (al_is_str(al_tail(pt))) {
+        return xav_ct_scan_line(
+          s,
+          al_head(pt),
+          n,
+          "",
+          int64_t{1},
+          int64_t{0},
+          (al_equal(al_string_downcase(al_tail(pt)), "module") ? int64_t{2} : int64_t{0}),
+          true
+        );
+      } else {
+        return xav_ct_scan_line(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          "__xa_ct_unsupported_mod",
+          int64_t{1},
+          int64_t{124},
+          int64_t{0},
+          false
+        );
+      }
+    } else if ((c == int64_t{124}) && tstart && (wm == int64_t{2}) && (md == int64_t{1})) {
+      const auto pt = xav_ct_pipe_tok(s, al_fx_add(i, int64_t{1}), n, "");
+      if (al_is_str(al_tail(pt))) {
+        return xav_ct_scan_line(
+          s,
+          al_head(pt),
+          n,
+          al_string_downcase(al_tail(pt)),
+          int64_t{1},
+          int64_t{0},
+          int64_t{0},
+          true
+        );
+      } else {
+        return xav_ct_scan_line(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          "__xa_ct_unsupported_mod",
+          int64_t{1},
+          int64_t{124},
+          int64_t{0},
+          false
+        );
+      }
+    } else if ((c == int64_t{124}) && tstart) {
+      return xav_ct_scan_line(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        mod,
+        md,
+        int64_t{124},
+        ((wm == int64_t{1}) ? int64_t{0} : wm),
+        false
+      );
+    } else if (c == int64_t{40}) {
+      if (md > int64_t{0}) {
+        return xav_ct_scan_line(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          mod,
+          al_fx_add(md, int64_t{1}),
+          int64_t{0},
+          int64_t{0},
+          true
+        );
+      } else {
+        return xav_ct_scan_line(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          "",
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          true
+        );
+      }
+    } else if (c == int64_t{41}) {
+      if (md > int64_t{1}) {
+        return xav_ct_scan_line(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          mod,
+          al_fx_sub(md, int64_t{1}),
+          int64_t{0},
+          int64_t{0},
+          true
+        );
+      } else {
+        return xav_ct_scan_line(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          "",
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          true
+        );
+      }
+    } else if (al_truthy(xav_is_ws(c))) {
+      return xav_ct_scan_line(s, al_fx_add(i, int64_t{1}), n, mod, md, int64_t{0}, wm, true);
+    } else if ((wm == int64_t{1}) && (md == int64_t{1})) {
+      const auto e = xav_ct_tok_end(s, i);
+      const auto tok = al_string_downcase(al_sub(s, i, e));
+      return xav_ct_scan_line(
+        s,
+        e,
+        n,
+        "",
+        int64_t{1},
+        int64_t{0},
+        (al_equal(tok, "module") ? int64_t{2} : int64_t{0}),
+        ((e < n) && xav_ct_tok_sep_p(al_at(s, e)))
+      );
+    } else if ((wm == int64_t{2}) && (md == int64_t{1})) {
+      const auto e = xav_ct_tok_end(s, i);
+      const auto tok = al_string_downcase(al_sub(s, i, e));
+      return xav_ct_scan_line(
+        s,
+        e,
+        n,
+        tok,
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        ((e < n) && xav_ct_tok_sep_p(al_at(s, e)))
+      );
+    } else {
+      return xav_ct_scan_line(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        mod,
+        md,
+        int64_t{0},
+        wm,
+        xav_ct_tok_sep_p(c)
+      );
+    }
+  }
+}
+
+/// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+/// follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_ct_annots(XaiStrList lines, int64_t no, int64_t at, std::string pend, bool dc, std::vector<AlVal> specs, std::vector<AlVal> decl, int64_t orph, std::string mod, int64_t md, int64_t delim, int64_t wm) {
   const auto open_p = al_or(dc, [&]() -> AlVal { return (al_len(pend) > int64_t{0}); });
   if (al_is_null(lines)) {
     return std::make_tuple(al_reverse(specs), decl, (((orph == int64_t{0}) && al_truthy(open_p)) ? at : orph));
   } else {
-    const auto ln = xav_trim(al_head(lines));
+    const auto raw = al_head(lines);
+    const auto ln = xav_trim(raw);
     const auto n1 = al_fx_add(no, int64_t{1});
-    if (al_truthy(xav_str_starts_with_p(ln, ";; ct-check:"))) {
+    if ((no == int64_t{0}) && al_truthy(xav_str_starts_with_p(raw, "#!"))) {
+      return xav_ct_annots(al_tail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, delim, wm);
+    } else if ((delim == int64_t{0}) && al_truthy(xav_str_starts_with_p(ln, ";; ct-check:"))) {
       const auto p = xav_trim(al_sub(ln, int64_t{12}, al_len(ln)));
       if ((al_len(p) == int64_t{0}) || (al_len(pend) > int64_t{0})) {
         return std::make_tuple(nullptr, nullptr, al_fx_sub(int64_t{0}, n1));
       } else {
-        return xav_ct_annots(al_tail(lines), n1, n1, p, dc, specs, decl, orph);
+        return xav_ct_annots(al_tail(lines), n1, n1, p, dc, specs, decl, orph, mod, md, int64_t{0}, wm);
       }
-    } else if (al_equal(ln, ";; ct-declassify")) {
-      return xav_ct_annots(al_tail(lines), n1, n1, pend, true, specs, decl, orph);
-    } else if (al_truthy(xav_str_starts_with_p(ln, ";"))) {
-      return xav_ct_annots(al_tail(lines), n1, at, pend, dc, specs, decl, orph);
+    } else if ((delim == int64_t{0}) && al_equal(ln, ";; ct-declassify")) {
+      return xav_ct_annots(
+        al_tail(lines),
+        n1,
+        n1,
+        pend,
+        true,
+        specs,
+        decl,
+        orph,
+        mod,
+        md,
+        int64_t{0},
+        wm
+      );
+    } else if ((delim == int64_t{0}) && al_truthy(xav_str_starts_with_p(ln, ";"))) {
+      return xav_ct_annots(
+        al_tail(lines),
+        n1,
+        at,
+        pend,
+        dc,
+        specs,
+        decl,
+        orph,
+        mod,
+        md,
+        int64_t{0},
+        wm
+      );
     } else {
-      const auto nm = xav_ct_def_name(ln);
+      const auto nm0 = al_if((delim == int64_t{0}), [&]() { return xav_ct_def_name(ln); }, [&]() { return nullptr; });
+      const auto qnm = al_if((al_is_str(nm0) && (md > int64_t{0}) && (al_len(mod) > int64_t{0})), [&]() { return al_cat(mod, "/", nm0); }, [&]() { return nm0; });
+      const auto st = xav_ct_scan_line(raw, int64_t{0}, al_len(raw), mod, md, delim, wm, true);
       return xav_ct_annots(
         al_tail(lines),
         n1,
         int64_t{0},
         "",
         false,
-        al_if((al_is_str(nm) && (al_len(pend) > int64_t{0})), [&]() { return al_cons(al_cat(nm, ":", pend), specs); }, [&]() { return specs; }),
-        al_if((al_is_str(nm) && dc), [&]() { return al_cons(nm, decl); }, [&]() { return decl; }),
-        (((orph == int64_t{0}) && al_is_null(nm) && al_truthy(open_p)) ? at : orph)
+        al_if((al_is_str(qnm) && (al_len(pend) > int64_t{0})), [&]() { return al_cons(al_cons(al_sym("exact"), al_cat(qnm, ":", pend)), specs); }, [&]() { return specs; }),
+        al_if((al_is_str(qnm) && dc), [&]() { return al_cons(al_cons(al_sym("exact"), qnm), decl); }, [&]() { return decl; }),
+        (((orph == int64_t{0}) && al_is_null(qnm) && al_truthy(open_p)) ? at : orph),
+        al_nth(int64_t{0}, st),
+        al_nth(int64_t{1}, st),
+        al_nth(int64_t{2}, st),
+        al_nth(int64_t{3}, st)
       );
     }
   }
@@ -1240,8 +1530,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         int64_t{0},
         "",
         false,
-        nullptr,
-        nullptr,
+        {},
+        {},
+        int64_t{0},
+        "",
+        int64_t{0},
+        int64_t{0},
         int64_t{0}
       );
       if (orph < int64_t{0}) {

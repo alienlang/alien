@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 44 fns, 0 structs | 18 effectful]
 # effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -11,6 +11,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -567,55 +568,169 @@ def xav_ct_merge_segs(segs: XaiStrList, acc: XaiStrList) -> XaiStrList:
     else:
         return xav_ct_merge_segs(tail(segs), cons((head(acc) + "," + head(segs)), tail(acc)))
 
-# Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+# Advance `i` past ASCII whitespace in `s`.
+# local
+def xav_ct_skip_ws(s: str, i: int) -> int:
+    if ((i < al_len(s)) and al_truthy(xav_is_ws(al_at(s, i)))):
+        return xav_ct_skip_ws(s, al_wrap((i + 1)))
+    else:
+        return i
+
+# Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil.
 # local
 def xav_ct_def_name(ln: str):
-    k = (5 if al_truthy(xav_str_starts_with_p(ln, "(def ")) else (6 if al_truthy(xav_str_starts_with_p(ln, "(def- ")) else -1))
-    if ((k < 0) or (k >= al_len(ln)) or al_num_eq(al_at(ln, k), 40)):
+    k0 = (5 if al_truthy(xav_str_starts_with_p(ln, "(def ")) else (6 if al_truthy(xav_str_starts_with_p(ln, "(def- ")) else -1))
+    if (k0 < 0):
         return None
     else:
-        e = xav_ct_tok_end(ln, k)
-        if (e > k):
-            return al_sub(ln, k, e)
-        else:
+        k = xav_ct_skip_ws(ln, k0)
+        if ((k >= al_len(ln)) or al_num_eq(al_at(ln, k), 40)):
             return None
+        elif al_num_eq(al_at(ln, k), 124):
+            pt = xav_ct_pipe_tok(ln, al_wrap((k + 1)), al_len(ln), "")
+            if (stringp(tail(pt)) and (al_len(tail(pt)) > 0)):
+                return string_downcase(tail(pt))
+            else:
+                return None
+        else:
+            e = xav_ct_tok_end(ln, k)
+            if (e > k):
+                return string_downcase(al_sub(ln, k, e))
+            else:
+                return None
 
-# End of the symbol token of s starting at i (stops at whitespace or a paren).
+# End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment).
 # local
 def xav_ct_tok_end(s: str, i: int) -> int:
-    if ((i >= al_len(s)) or
-        al_truthy(xav_is_ws(al_at(s, i))) or
-        al_num_eq(al_at(s, i), 40) or
-        al_num_eq(al_at(s, i), 41)):
+    if ((i >= al_len(s)) or al_truthy(xav_ct_tok_sep_p(al_at(s, i))) or al_num_eq(al_at(s, i), 59)):
         return i
     else:
         return xav_ct_tok_end(s, al_wrap((i + 1)))
 
-# Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
-# follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-# "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
-# empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+# True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader).
 # local
-def xav_ct_annots(lines: XaiStrList, no: int, at: int, pend: str, dc: bool, specs: XaiStrList, decl: XaiStrList, orph: int):
+def xav_ct_tok_sep_p(c: int) -> bool:
+    return al_or(
+        xav_is_ws(c),
+        lambda: (
+            al_bool(al_num_eq(c, 40)) or
+            (
+                al_bool(al_num_eq(c, 41)) or
+                (
+                    al_bool(al_num_eq(c, 39)) or
+                    (al_bool(al_num_eq(c, 96)) or (al_bool(al_num_eq(c, 44)) or al_bool(al_num_eq(c, 34))))
+                )
+            )
+        )
+    )
+
+# End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+# `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
+# local
+def xav_ct_pipe_tok(s: str, i: int, n: int, acc: str) -> tuple[int, Any]:
+    if (i >= n):
+        return cons(n, None)
+    elif (al_num_eq(al_at(s, i), 92) and (al_wrap((i + 1)) < n)):
+        nc = al_at(s, al_wrap((i + 1)))
+        if (al_num_eq(nc, 92) or al_num_eq(nc, 124)):
+            return xav_ct_pipe_tok(s, al_wrap((i + 2)), n, (acc + al_sub(s, al_wrap((i + 1)), al_wrap((i + 2)))))
+        else:
+            return cons(n, None)
+    elif al_num_eq(al_at(s, i), 124):
+        return cons(al_wrap((i + 1)), acc)
+    else:
+        return xav_ct_pipe_tok(s, al_wrap((i + 1)), n, (acc + al_sub(s, i, al_wrap((i + 1)))))
+
+# Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+# module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+# local
+def xav_ct_scan_line(s: str, i: int, n: int, mod: str, md: int, delim: int, wm: int, tstart: bool) -> list[Any]:
+    if (i >= n):
+        return [mod, md, delim, wm]
+    else:
+        c = al_at(s, i)
+        if (not al_num_eq(delim, 0)):
+            if al_num_eq(c, 92):
+                return xav_ct_scan_line(s, al_wrap((i + 2)), n, mod, md, delim, wm, None)
+            elif al_num_eq(c, delim):
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, md, 0, wm, True)
+            else:
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, md, delim, wm, None)
+        elif al_num_eq(c, 59):
+            return [mod, md, 0, wm]
+        elif al_num_eq(c, 34):
+            return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, md, 34, (0 if al_num_eq(wm, 1) else wm), None)
+        elif (al_num_eq(c, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)):
+            return xav_ct_scan_line(s, al_wrap((i + 2)), n, mod, md, 0, (0 if al_num_eq(wm, 1) else wm), True)
+        elif (al_num_eq(c, 124) and al_truthy(tstart) and al_num_eq(wm, 1) and al_num_eq(md, 1)):
+            pt = xav_ct_pipe_tok(s, al_wrap((i + 1)), n, "")
+            if stringp(tail(pt)):
+                return xav_ct_scan_line(s, head(pt), n, "", 1, 0, (2 if al_equal(string_downcase(tail(pt)), "module") else 0), True)
+            else:
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, "__xa_ct_unsupported_mod", 1, 124, 0, None)
+        elif (al_num_eq(c, 124) and al_truthy(tstart) and al_num_eq(wm, 2) and al_num_eq(md, 1)):
+            pt = xav_ct_pipe_tok(s, al_wrap((i + 1)), n, "")
+            if stringp(tail(pt)):
+                return xav_ct_scan_line(s, head(pt), n, string_downcase(tail(pt)), 1, 0, 0, True)
+            else:
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, "__xa_ct_unsupported_mod", 1, 124, 0, None)
+        elif (al_num_eq(c, 124) and al_truthy(tstart)):
+            return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, md, 124, (0 if al_num_eq(wm, 1) else wm), None)
+        elif al_num_eq(c, 40):
+            if (md > 0):
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, al_wrap((md + 1)), 0, 0, True)
+            else:
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, "", 1, 0, 1, True)
+        elif al_num_eq(c, 41):
+            if (md > 1):
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, al_wrap((md - 1)), 0, 0, True)
+            else:
+                return xav_ct_scan_line(s, al_wrap((i + 1)), n, "", 0, 0, 0, True)
+        elif al_truthy(xav_is_ws(c)):
+            return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, md, 0, wm, True)
+        elif (al_num_eq(wm, 1) and al_num_eq(md, 1)):
+            e = xav_ct_tok_end(s, i)
+            tok = string_downcase(al_sub(s, i, e))
+            return xav_ct_scan_line(s, e, n, "", 1, 0, (2 if al_equal(tok, "module") else 0), (xav_ct_tok_sep_p(al_at(s, e)) if (e < n) else None))
+        elif (al_num_eq(wm, 2) and al_num_eq(md, 1)):
+            e = xav_ct_tok_end(s, i)
+            tok = string_downcase(al_sub(s, i, e))
+            return xav_ct_scan_line(s, e, n, tok, 1, 0, 0, (xav_ct_tok_sep_p(al_at(s, e)) if (e < n) else None))
+        else:
+            return xav_ct_scan_line(s, al_wrap((i + 1)), n, mod, md, 0, wm, xav_ct_tok_sep_p(c))
+
+# Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+# follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+# local
+def xav_ct_annots(lines: XaiStrList, no: int, at: int, pend: str, dc: bool, specs: list[Any], decl: list[Any], orph: int, mod: str, md: int, delim: int, wm: int):
     open_p = (dc if al_truthy(dc) else al_bool((al_len(pend) > 0)))
     if (lines is None):
         return (reverse(specs), decl, (at if (al_num_eq(orph, 0) and al_truthy(open_p)) else orph))
     else:
-        ln = xav_trim(head(lines))
+        raw = head(lines)
+        ln = xav_trim(raw)
         n1 = al_wrap((no + 1))
-        if al_truthy(xav_str_starts_with_p(ln, ";; ct-check:")):
+        if (al_num_eq(no, 0) and al_truthy(xav_str_starts_with_p(raw, "#!"))):
+            return xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, delim, wm)
+        elif (al_num_eq(delim, 0) and al_truthy(xav_str_starts_with_p(ln, ";; ct-check:"))):
             p = xav_trim(al_sub(ln, 12, al_len(ln)))
             if (al_num_eq(al_len(p), 0) or (al_len(pend) > 0)):
                 return (None, None, al_wrap((0 - n1)))
             else:
-                return xav_ct_annots(tail(lines), n1, n1, p, dc, specs, decl, orph)
-        elif al_equal(ln, ";; ct-declassify"):
-            return xav_ct_annots(tail(lines), n1, n1, pend, True, specs, decl, orph)
-        elif al_truthy(xav_str_starts_with_p(ln, ";")):
-            return xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph)
+                return xav_ct_annots(tail(lines), n1, n1, p, dc, specs, decl, orph, mod, md, 0, wm)
+        elif (al_num_eq(delim, 0) and al_equal(ln, ";; ct-declassify")):
+            return xav_ct_annots(tail(lines), n1, n1, pend, True, specs, decl, orph, mod, md, 0, wm)
+        elif (al_num_eq(delim, 0) and al_truthy(xav_str_starts_with_p(ln, ";"))):
+            return xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, 0, wm)
         else:
-            nm = xav_ct_def_name(ln)
-            return xav_ct_annots(tail(lines), n1, 0, "", None, (cons((nm + ":" + pend), specs) if (stringp(nm) and (al_len(pend) > 0)) else specs), (cons(nm, decl) if (stringp(nm) and al_truthy(dc)) else decl), (at if (al_num_eq(orph, 0) and (nm is None) and al_truthy(open_p)) else orph))
+            nm0 = (xav_ct_def_name(ln) if al_num_eq(delim, 0) else None)
+            qnm = ((mod + "/" + nm0) if (stringp(nm0) and (md > 0) and (al_len(mod) > 0)) else nm0)
+            st = xav_ct_scan_line(raw, 0, al_len(raw), mod, md, delim, wm, True)
+            return xav_ct_annots(tail(lines), n1, 0, "", None, (
+                cons(cons(sym("exact"), (qnm + ":" + pend)), specs)
+                if (stringp(qnm) and (al_len(pend) > 0))
+                else specs
+            ), (cons(cons(sym("exact"), qnm), decl) if (stringp(qnm) and al_truthy(dc)) else decl), (at if (al_num_eq(orph, 0) and (qnm is None) and al_truthy(open_p)) else orph), nth(0, st), nth(1, st), nth(2, st), nth(3, st))
 
 # Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
 # local
@@ -631,7 +746,7 @@ def xav_ct_add_annots(cfg: XaiCfgMap) -> tuple[bool, Any]:
         if (not (vecp(rf) and al_eq(al_at(rf, 0), sym("ok")))):
             return cons(None, ("--ct-check-all: cannot read " + f + ": " + str((al_at(rf, 1) if vecp(rf) else rf))))
         else:
-            specs, decl, orph = xav_ct_annots(xav_split_lines(al_at(rf, 1)), 0, 0, "", None, None, None, 0)
+            specs, decl, orph = xav_ct_annots(xav_split_lines(al_at(rf, 1)), 0, 0, "", None, None, None, 0, "", 0, 0, 0)
             if (orph < 0):
                 return cons(
                     None,

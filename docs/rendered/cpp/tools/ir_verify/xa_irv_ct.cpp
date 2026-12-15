@@ -604,7 +604,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] std::optional<int64_t> xcb_digits(std::string s, int64_t i, int64_t acc);
 [[nodiscard]] XaiStrList xcb_raw_kinds(std::vector<AlVal> idxs);
 [[nodiscard]] XaiStrList xcb_raw_kinds_loop(int64_t n, XaiStrList acc);
-[[nodiscard]] std::tuple<AlVal, AlVal> xcb_check_form_pre(auto form, std::string spec, std::string tag, std::string level, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls, bool air_verified_p, auto air_err);
+[[nodiscard]] std::tuple<AlVal, AlVal> xcb_check_form_pre(auto form, auto spec0, std::string tag, std::string level, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls, bool air_verified_p, auto air_err);
 [[nodiscard]] std::string xcb_opt_of(std::string tag);
 [[nodiscard]] std::string xcb_secret_desc(std::vector<AlVal> idxs, XctAmap ovr);
 [[nodiscard]] XaiStrList xcb_kind_note(std::vector<AlVal> idxs, XctAmap ovr);
@@ -6406,7 +6406,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 /// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
 /// "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xcb_check_mir(auto lmod, std::vector<AlVal> mir, std::string want, std::vector<AlVal> idxs, XctAmap ovr, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls, std::string arch) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xcb_check_mir(auto lmod, std::vector<AlVal> mir, auto want0, std::vector<AlVal> idxs, XctAmap ovr, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls, std::string arch) {
+  const auto exact_p = al_is_pair(want0);
+  const auto want = al_if(al_is_pair(want0), [&]() { return al_tail(want0); }, [&]() { return want0; });
   const auto [okl, lerr, mlbls] = xcb_admit_mir_labels(mir, arch);
   if (al_is_null(okl)) {
     return std::make_tuple(nullptr, lerr, nullptr);
@@ -6424,14 +6426,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
       {}
     );
     const auto [by_air, rerr] = [&]() -> std::tuple<AlVal, AlVal> {
-      if (al_truthy(okf) && (!al_is_null(lnames)) && (!(al_has(mfns, want)))) {
-        return xct_resolve_name(lnames, want);
+      if (al_truthy(okf) && (!al_is_null(lnames)) && (al_truthy(exact_p) || (!(al_has(mfns, want))))) {
+        return xct_resolve_name_ex(lnames, want, exact_p);
       } else {
         return std::make_tuple(nullptr, nullptr);
       }
     }();
     const auto lbl = [&]() -> AlVal {
-      if (al_has(mfns, want)) {
+      if ((!al_truthy(exact_p)) && al_has(mfns, want)) {
         return want;
       } else if (al_is_null(by_air)) {
         return nullptr;
@@ -6641,13 +6643,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
 /// type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
-[[nodiscard]] AlVal xcb_check_form(auto form, std::string spec, std::string tag, std::string level, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] AlVal xcb_check_form(auto form, auto spec, std::string tag, std::string level, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls) {
   return xcb_check_form_pre(form, spec, tag, level, declass, rt_tbls, false, nullptr);
 }
 
 /// Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-opts run across specs of one dump.
-[[nodiscard]] std::tuple<AlVal, AlVal> xcb_check_form_pre(auto form, std::string spec, std::string tag, std::string level, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls, bool air_verified_p, auto air_err) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xcb_check_form_pre(auto form, auto spec0, std::string tag, std::string level, std::vector<AlVal> declass, std::vector<AlVal> rt_tbls, bool air_verified_p, auto air_err) {
+  const auto exact_p = al_is_pair(spec0);
+  const auto spec = al_if(al_is_pair(spec0), [&]() { return al_tail(spec0); }, [&]() { return spec0; });
   const auto [oks, fname, idxs, ovr, serr] = xct_parse_spec(spec);
+  const auto want = al_if(al_truthy(exact_p), [&]() { return al_cons(al_sym("exact"), fname); }, [&]() { return fname; });
   const auto [okd, lmod, mir, derr, arch] = xcb_split_dump(form);
   const auto [okv, verr, _nfv] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
     if (air_verified_p) {
@@ -6669,14 +6674,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
   } else {
     const auto [oka, msga, va, namea] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal> {
       if ((!(al_equal(level, "b"))) && (!al_is_null(lmod))) {
-        return xct_check_air(lmod, fname, idxs, ovr, declass);
+        return xct_check_air(lmod, want, idxs, ovr, declass);
       } else {
         return std::make_tuple(true, "skipped", nullptr, fname);
       }
     }();
     const auto [okb, msgb, vb] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
       if ((!(al_equal(level, "a"))) && (!al_is_null(mir))) {
-        return xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls, arch);
+        return xcb_check_mir(lmod, mir, want, idxs, ovr, declass, rt_tbls, arch);
       } else {
         return std::make_tuple(true, "skipped", nullptr);
       }
@@ -6878,16 +6883,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto aerr = al_if(al_truthy(okv), [&]() { return nullptr; }, [&]() { return verr; });
     return xav_list_fold(
       [=](auto acc, auto spec) -> AlVal {
-        const auto [okc, lines] = xcb_check_form_pre(
-          form,
-          al_narrow<std::string>(spec),
-          tag,
-          level,
-          declass,
-          rt_tbls,
-          true,
-          aerr
-        );
+        const auto [okc, lines] = xcb_check_form_pre(form, spec, tag, level, declass, rt_tbls, true, aerr);
         (void)(xav_list_fold(
           [=](auto a, auto l) -> AlVal {
             (void)(al_print(l));

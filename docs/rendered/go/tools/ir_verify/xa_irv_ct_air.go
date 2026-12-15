@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -169,6 +169,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -3342,6 +3349,25 @@ func xctEntryArgsLoop(c XaiCfgMap, kinds XaiStrList, i int64, idxs []any, ovr Xc
 	}
 }
 
+// Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
+// local
+func xctBuildDeclassMap(xs []any, m map[any]any) map[any]any {
+	if (xs == nil) {
+		return m
+	} else {
+		d := alHead(xs)
+		if pairp(d) {
+			nm := alTail(d)
+			return xctBuildDeclassMap(
+				alTail(xs),
+				func() any { if alEq(alGet(m, nm), true) { return m }; return alPut(m, nm, alSym("exact")) }(),
+			)
+		} else {
+			return xctBuildDeclassMap(alTail(xs), alPut(m, d, true))
+		}
+	}
+}
+
 // Fresh analysis context map shared by both levels.
 func xctNewCtx(declass []any) XaiCfgMap {
 	c := map[any]any{}
@@ -3357,17 +3383,15 @@ func xctNewCtx(declass []any) XaiCfgMap {
 	c_11 := alPut(c_10, "mchg", nil)
 	c_12 := alPut(c_11, "dhdr", map[any]any{})
 	c_13 := alPut(c_12, "fld", map[any]any{})
-	return alNarrow[XaiCfgMap](alPut(c_13, "declass", xavBuildSetLoop(declass, map[any]any{})))
+	return alNarrow[XaiCfgMap](alPut(c_13, "declass", xctBuildDeclassMap(declass, map[any]any{})))
 }
 
-// True when fname is named by a --ct-declassify entry (exact or module-suffix match).
+// True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match).
 func xctDeclassP(c XaiCfgMap, fname string) bool {
-	return xavListAnyP(
-		func(d string) bool {
-			return xctNameMatchP(fname, d)
-		},
-		mapKeys(alGet(c, "declass")),
-	)
+	return alMapFold(func(acc bool, k string, v any) bool {
+		return (alTruthy(acc) ||
+			alTruthy(func() any { if alEq(v, alSym("exact")) { return alEqual(fname, k) }; return xctNameMatchP(fname, k) }()))
+	}, nil, alGet(c, "declass"))
 }
 
 // Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator.
@@ -3503,33 +3527,51 @@ func xctIndexFuncs(forms any, m XaiCfgMap, names []any) any {
 	}
 }
 
-// Resolve a requested function name against the ordered names: (values name-or-nil err).
-func xctResolveName(names []any, want string) any {
-	hits := xavListFold(
-		func(acc []any, n any) []any {
-			if alTruthy(xctNameMatchP(n, want)) {
-				return alCons(n, acc)
-			} else {
-				return acc
-			}
-		},
-		nil,
-		names,
-	)
-	if (hits == nil) {
-		return alValues(nil, alCat("function not found: ", want))
-	} else if alTruthy(xavListAnyP(
-		func(n any) bool {
-			return alEqual(n, want)
-		},
-		hits,
-	)) {
-		return alValues(want, nil)
-	} else if (alTail(hits) == nil) {
-		return alValues(alHead(hits), nil)
+// Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err).
+func xctResolveNameEx(names []any, want string, exactP bool) (any, any) {
+	if alTruthy(exactP) {
+		if alTruthy(xavListAnyP(
+			func(n any) bool {
+				return alEqual(n, want)
+			},
+			names,
+		)) {
+			return want, nil
+		} else {
+			return nil, alCat("function not found: ", want)
+		}
 	} else {
-		return alValues(nil, alCat("ambiguous function name ", want, ": ", alStr(hits)))
+		hits := xavListFold(
+			func(acc []any, n any) []any {
+				if alTruthy(xctNameMatchP(n, want)) {
+					return alCons(n, acc)
+				} else {
+					return acc
+				}
+			},
+			nil,
+			names,
+		)
+		if (hits == nil) {
+			return nil, alCat("function not found: ", want)
+		} else if alTruthy(xavListAnyP(
+			func(n any) bool {
+				return alEqual(n, want)
+			},
+			hits,
+		)) {
+			return want, nil
+		} else if (alTail(hits) == nil) {
+			return alHead(hits), nil
+		} else {
+			return nil, alCat("ambiguous function name ", want, ": ", alStr(hits))
+		}
 	}
+}
+
+// Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
+func xctResolveName(names []any, want string) any {
+	return xctResolveNameEx(names, want, nil)
 }
 
 // Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
@@ -5243,9 +5285,11 @@ func xctNoretCheck(c XaiCfgMap, who string, r any) XaiCfgMap {
 	}
 }
 
-// Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+// Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 // Returns (values ok-p message violations resolved-name).
-func xctCheckAir(lmod any, want string, idxs []any, ovr XctAmap, declass []any) (any, any, any, any) {
+func xctCheckAir(lmod any, want0 any, idxs []any, ovr XctAmap, declass []any) (any, any, any, any) {
+	exactP := pairp(want0)
+	want := func() any { if pairp(want0) { return alTail(want0) }; return want0 }()
 	ok, fns, names, err := xctIndexFuncs(
 	func() any { if pairp(lmod) { return alTail(lmod) }; return nil }(),
 	map[any]any{},
@@ -5254,7 +5298,7 @@ func xctCheckAir(lmod any, want string, idxs []any, ovr XctAmap, declass []any) 
 	if (ok == nil) {
 		return nil, err, nil, nil
 	} else {
-		name, rerr := xctResolveName(names, want)
+		name, rerr := xctResolveNameEx(names, want, exactP)
 		if (name == nil) {
 			return nil, rerr, nil, nil
 		} else {

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 254 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 256 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_uub_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_uub_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -3712,6 +3712,28 @@ xct_entry_args_loop(C, Kinds, I, Idxs, Ovr, Acc) ->
             xct_entry_args_loop(C2, al_cdr(Kinds), al_wrap((I + 1)), Idxs, Ovr, al_cons(Av, Acc))
     end.
 
+%% Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`.
+% local
+% -spec xct_build_declass_map(list(), map()) -> map().
+xct_build_declass_map(Xs, M) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> M;
+        false ->
+            D = al_car(Xs),
+            case (is_list(D) andalso D =/= []) of
+                true ->
+                    Nm = al_cdr(D),
+                    xct_build_declass_map(
+                        al_cdr(Xs),
+                        case (maps:get(Nm, M, nil) =:= true) of
+                            true -> M;
+                            false -> al_put(M, Nm, exact)
+                        end
+                    );
+                false -> xct_build_declass_map(al_cdr(Xs), al_put(M, D, true))
+            end
+    end.
+
 %% Fresh analysis context map shared by both levels.
 % -spec xct_new_ctx(list()) -> xai_cfg_map().
 xct_new_ctx(Declass) ->
@@ -3728,12 +3750,19 @@ xct_new_ctx(Declass) ->
     C_10 = al_put(C_9, "mchg", nil),
     C_11 = al_put(C_10, "dhdr", #{}),
     C_12 = al_put(C_11, "fld", #{}),
-    al_put(C_12, "declass", xav_build_set_loop(Declass, #{})).
+    al_put(C_12, "declass", xct_build_declass_map(Declass, #{})).
 
-%% True when fname is named by a --ct-declassify entry (exact or module-suffix match).
+%% True when fname is named by a declassify entry (`'exact` requires exact match, `t` allows module-suffix match).
 % -spec xct_declass_p(xai_cfg_map(), string()) -> boolean().
 xct_declass_p(C, Fname) ->
-    xav_list_any_p(fun(D) -> xct_name_match_p(Fname, D) end, maps:keys(maps:get("declass", C, nil))).
+    al_map_fold(fun(Acc, K, V) -> case Acc of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (V =:= exact) of
+                true -> (Fname =:= K);
+                false -> xct_name_match_p(Fname, K)
+            end
+    end end, nil, maps:get("declass", C, nil)).
 
 %% Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator.
 % -spec xct_parse_body(any(), list()) -> any().
@@ -3861,27 +3890,40 @@ xct_index_funcs(Forms, M, Names) ->
         end
     end.
 
-%% Resolve a requested function name against the ordered names: (values name-or-nil err).
+%% Resolve a requested function name against `names` (`exact-p` disables module-suffix fallback): (values name-or-nil err).
+% -spec xct_resolve_name_ex(list(), string(), boolean()) -> any().
+xct_resolve_name_ex(Names, Want, ExactP) ->
+    case al_truthy(ExactP) of
+        true ->
+            case al_truthy(xav_list_any_p(fun(N) -> (N =:= Want) end, Names)) of
+                true -> {values, Want, nil};
+                false -> {values, nil, ("function not found: " ++ Want)}
+            end;
+        false ->
+            Hits = xav_list_fold(
+                fun(Acc, N_1) -> case al_truthy(xct_name_match_p(N_1, Want)) of
+                        true -> al_cons(N_1, Acc);
+                        false -> Acc
+                    end end,
+                nil,
+                Names
+            ),
+            case (Hits =:= nil orelse Hits =:= []) of
+                true -> {values, nil, ("function not found: " ++ Want)};
+                false -> case al_truthy(xav_list_any_p(fun(N_2) -> (N_2 =:= Want) end, Hits)) of
+                    true -> {values, Want, nil};
+                    false -> case al_null(al_cdr(Hits)) of
+                        true -> {values, al_car(Hits), nil};
+                        false -> {values, nil, ("ambiguous function name " ++ Want ++ ": " ++ al_str(Hits))}
+                    end
+                end
+            end
+    end.
+
+%% Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
 % -spec xct_resolve_name(list(), string()) -> any().
 xct_resolve_name(Names, Want) ->
-    Hits = xav_list_fold(
-        fun(Acc, N) -> case al_truthy(xct_name_match_p(N, Want)) of
-                true -> al_cons(N, Acc);
-                false -> Acc
-            end end,
-        nil,
-        Names
-    ),
-    case (Hits =:= nil orelse Hits =:= []) of
-        true -> {values, nil, ("function not found: " ++ Want)};
-        false -> case al_truthy(xav_list_any_p(fun(N_1) -> (N_1 =:= Want) end, Hits)) of
-            true -> {values, Want, nil};
-            false -> case al_null(al_cdr(Hits)) of
-                true -> {values, al_car(Hits), nil};
-                false -> {values, nil, ("ambiguous function name " ++ Want ++ ": " ++ al_str(Hits))}
-            end
-        end
-    end.
+    xct_resolve_name_ex(Names, Want, nil).
 
 %% Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
 % -spec xct_opnd(xai_cfg_map(), any()) -> any().
@@ -5764,10 +5806,15 @@ xct_noret_check(C, Who, R) ->
         false -> C
     end.
 
-%% Level A entry point: check function want of AIR-L module lmod with secret parameter indices idxs.
+%% Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 %% Returns (values ok-p message violations resolved-name).
-% -spec xct_check_air(any(), string(), list(), xct_amap(), list()) -> any().
-xct_check_air(Lmod, Want, Idxs, Ovr, Declass) ->
+% -spec xct_check_air(any(), any(), list(), xct_amap(), list()) -> any().
+xct_check_air(Lmod, Want0, Idxs, Ovr, Declass) ->
+    ExactP = (is_list(Want0) andalso Want0 =/= []),
+    Want = case (is_list(Want0) andalso Want0 =/= []) of
+        true -> al_cdr(Want0);
+        false -> Want0
+    end,
     {values, Ok, Fns, Names, Err} = xct_index_funcs(
         case (is_list(Lmod) andalso Lmod =/= []) of
             true -> al_cdr(Lmod);
@@ -5779,7 +5826,7 @@ xct_check_air(Lmod, Want, Idxs, Ovr, Declass) ->
     case (Ok =:= nil orelse Ok =:= []) of
         true -> {values, nil, Err, nil, nil};
         false ->
-            {values, Name, Rerr} = xct_resolve_name(Names, Want),
+            {values, Name, Rerr} = xct_resolve_name_ex(Names, Want, ExactP),
             case (Name =:= nil orelse Name =:= []) of
                 true -> {values, nil, Rerr, nil, nil};
                 false ->
@@ -5833,6 +5880,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

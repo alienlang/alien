@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 44 fns, 0 structs | 18 effectful]
 // effects: sys-exec=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -16,6 +16,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
@@ -649,61 +650,182 @@ fn xav_ct_merge_segs(segs: XaiStrList, acc: XaiStrList) -> XaiStrList {
     }
 }
 
-/// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+/// Advance `i` past ASCII whitespace in `s`.
+// local
+fn xav_ct_skip_ws(s: String, i: i64) -> i64 {
+    if ((i < s.len()) && al_truthy(&(xav_is_ws(al_at(s, i))))) {
+        xav_ct_skip_ws(s, al_wrap((i + 1)))
+    } else {
+        i
+    }
+}
+
+/// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil.
 // local
 fn xav_ct_def_name(ln: String) -> Val {
-    let k = (if al_truthy(&(xav_str_starts_with_p(ln, "(def "))) { 5 } else { (if al_truthy(&(xav_str_starts_with_p(ln, "(def- "))) { 6 } else { -1 }) });
-    if ((k < 0) || (k >= ln.len()) || (al_at(ln, k) == 40)) {
+    let k0 = (if al_truthy(&(xav_str_starts_with_p(ln, "(def "))) { 5 } else { (if al_truthy(&(xav_str_starts_with_p(ln, "(def- "))) { 6 } else { -1 }) });
+    if (k0 < 0) {
         None
     } else {
-        let e = xav_ct_tok_end(ln, k);
-        if (e > k) {
-            (&ln[k..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
+        let k = xav_ct_skip_ws(ln, k0);
+        if ((k >= ln.len()) || (al_at(ln, k) == 40)) {
             None
+        } else if (al_at(ln, k) == 124) {
+            let pt = xav_ct_pipe_tok(ln, al_wrap((k + 1)), ln.len(), "");
+            if (stringp(tail(pt)) && (tail(pt).len() > 0)) {
+                string_downcase(tail(pt))
+            } else {
+                None
+            }
+        } else {
+            let e = xav_ct_tok_end(ln, k);
+            if (e > k) {
+                string_downcase((&ln[k..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            } else {
+                None
+            }
         }
     }
 }
 
-/// End of the symbol token of s starting at i (stops at whitespace or a paren).
+/// End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment).
 // local
 fn xav_ct_tok_end(s: String, i: i64) -> i64 {
-    if ((i >= s.len()) ||
-        al_truthy(&(xav_is_ws(al_at(s, i)))) ||
-        (al_at(s, i) == 40) ||
-        (al_at(s, i) == 41)) {
+    if ((i >= s.len()) || al_truthy(&(xav_ct_tok_sep_p(al_at(s, i)))) || (al_at(s, i) == 59)) {
         i
     } else {
         xav_ct_tok_end(s, al_wrap((i + 1)))
     }
 }
 
-/// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
-/// follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-/// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
-/// empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+/// True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader).
 // local
-fn xav_ct_annots(lines: XaiStrList, no: i64, at: i64, pend: String, dc: bool, specs: XaiStrList, decl: XaiStrList, orph: i64) -> Val {
+fn xav_ct_tok_sep_p(c: i64) -> bool {
+    al_or(
+        xav_is_ws(c),
+        || ((c == 40) || ((c == 41) || ((c == 39) || ((c == 96) || ((c == 44) || (c == 34))))))
+    )
+}
+
+/// End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+/// `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
+// local
+fn xav_ct_pipe_tok(s: String, i: i64, n: i64, acc: String) -> (i64, Val) {
+    if (i >= n) {
+        cons(n, None)
+    } else if ((al_at(s, i) == 92) && (al_wrap((i + 1)) < n)) {
+        let nc = al_at(s, al_wrap((i + 1)));
+        if ((nc == 92) || (nc == 124)) {
+            xav_ct_pipe_tok(s, al_wrap((i + 2)), n, concat(acc, (&s[al_wrap((i + 1))..al_wrap((i + 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+        } else {
+            cons(n, None)
+        }
+    } else if (al_at(s, i) == 124) {
+        cons(al_wrap((i + 1)), acc)
+    } else {
+        xav_ct_pipe_tok(s, al_wrap((i + 1)), n, concat(acc, (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+    }
+}
+
+/// Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+/// module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+// local
+fn xav_ct_scan_line(s: String, i: i64, n: i64, mod_: String, md: i64, delim: i64, wm: i64, tstart: bool) -> Vec<Val> {
+    if (i >= n) {
+        vec![mod_, md, delim, wm]
+    } else {
+        let c = al_at(s, i);
+        if (!(delim == 0)) {
+            if (c == 92) {
+                xav_ct_scan_line(s, al_wrap((i + 2)), n, mod_, md, delim, wm, None)
+            } else if (c == delim) {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, md, 0, wm, true)
+            } else {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, md, delim, wm, None)
+            }
+        } else if (c == 59) {
+            vec![mod_, md, 0, wm]
+        } else if (c == 34) {
+            xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, md, 34, (if (wm == 1) { 0 } else { wm }), None)
+        } else if ((c == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) {
+            xav_ct_scan_line(s, al_wrap((i + 2)), n, mod_, md, 0, (if (wm == 1) { 0 } else { wm }), true)
+        } else if ((c == 124) && al_truthy(&(tstart)) && (wm == 1) && (md == 1)) {
+            let pt = xav_ct_pipe_tok(s, al_wrap((i + 1)), n, "");
+            if stringp(tail(pt)) {
+                xav_ct_scan_line(s, head(pt), n, "", 1, 0, (if (string_downcase(tail(pt)) == "module") { 2 } else { 0 }), true)
+            } else {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, "__xa_ct_unsupported_mod", 1, 124, 0, None)
+            }
+        } else if ((c == 124) && al_truthy(&(tstart)) && (wm == 2) && (md == 1)) {
+            let pt = xav_ct_pipe_tok(s, al_wrap((i + 1)), n, "");
+            if stringp(tail(pt)) {
+                xav_ct_scan_line(s, head(pt), n, string_downcase(tail(pt)), 1, 0, 0, true)
+            } else {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, "__xa_ct_unsupported_mod", 1, 124, 0, None)
+            }
+        } else if ((c == 124) && al_truthy(&(tstart))) {
+            xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, md, 124, (if (wm == 1) { 0 } else { wm }), None)
+        } else if (c == 40) {
+            if (md > 0) {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, al_wrap((md + 1)), 0, 0, true)
+            } else {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, "", 1, 0, 1, true)
+            }
+        } else if (c == 41) {
+            if (md > 1) {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, al_wrap((md - 1)), 0, 0, true)
+            } else {
+                xav_ct_scan_line(s, al_wrap((i + 1)), n, "", 0, 0, 0, true)
+            }
+        } else if al_truthy(&(xav_is_ws(c))) {
+            xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, md, 0, wm, true)
+        } else if ((wm == 1) && (md == 1)) {
+            let e = xav_ct_tok_end(s, i);
+            let tok = string_downcase((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            xav_ct_scan_line(s, e, n, "", 1, 0, (if (tok == "module") { 2 } else { 0 }), (if (e < n) { xav_ct_tok_sep_p(al_at(s, e)) } else { None }))
+        } else if ((wm == 2) && (md == 1)) {
+            let e = xav_ct_tok_end(s, i);
+            let tok = string_downcase((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            xav_ct_scan_line(s, e, n, tok, 1, 0, 0, (if (e < n) { xav_ct_tok_sep_p(al_at(s, e)) } else { None }))
+        } else {
+            xav_ct_scan_line(s, al_wrap((i + 1)), n, mod_, md, 0, wm, xav_ct_tok_sep_p(c))
+        }
+    }
+}
+
+/// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+/// follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+// local
+fn xav_ct_annots(lines: XaiStrList, no: i64, at: i64, pend: String, dc: bool, specs: Vec<Val>, decl: Vec<Val>, orph: i64, mod_: String, md: i64, delim: i64, wm: i64) -> Val {
     let open_p = (if al_truthy(&(dc)) { dc } else { (pend.len() > 0) });
     if lines.is_none() {
         (reverse(specs), decl, (if ((orph == 0) && al_truthy(&(open_p))) { at } else { orph }))
     } else {
-        let ln = xav_trim(head(lines));
+        let raw = head(lines);
+        let ln = xav_trim(raw);
         let n1 = al_wrap((no + 1));
-        if al_truthy(&(xav_str_starts_with_p(ln, ";; ct-check:"))) {
+        if ((no == 0) && al_truthy(&(xav_str_starts_with_p(raw, "#!")))) {
+            xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph, mod_, md, delim, wm)
+        } else if ((delim == 0) && al_truthy(&(xav_str_starts_with_p(ln, ";; ct-check:")))) {
             let p = xav_trim((&ln[12..ln.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             if ((p.len() == 0) || (pend.len() > 0)) {
                 (None, None, al_wrap((0 - n1)))
             } else {
-                xav_ct_annots(tail(lines), n1, n1, p, dc, specs, decl, orph)
+                xav_ct_annots(tail(lines), n1, n1, p, dc, specs, decl, orph, mod_, md, 0, wm)
             }
-        } else if (ln == ";; ct-declassify") {
-            xav_ct_annots(tail(lines), n1, n1, pend, true, specs, decl, orph)
-        } else if al_truthy(&(xav_str_starts_with_p(ln, ";"))) {
-            xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph)
+        } else if ((delim == 0) && (ln == ";; ct-declassify")) {
+            xav_ct_annots(tail(lines), n1, n1, pend, true, specs, decl, orph, mod_, md, 0, wm)
+        } else if ((delim == 0) && al_truthy(&(xav_str_starts_with_p(ln, ";")))) {
+            xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph, mod_, md, 0, wm)
         } else {
-            let nm = xav_ct_def_name(ln);
-            xav_ct_annots(tail(lines), n1, 0, "", None, (if (stringp(nm) && (pend.len() > 0)) { cons(concat(nm, ":", pend), specs) } else { specs }), (if (stringp(nm) && al_truthy(&(dc))) { cons(nm, decl) } else { decl }), (if ((orph == 0) && nm.is_none() && al_truthy(&(open_p))) { at } else { orph }))
+            let nm0 = (if (delim == 0) { xav_ct_def_name(ln) } else { None });
+            let qnm = (if (stringp(nm0) && (md > 0) && (mod_.len() > 0)) { concat(mod_, "/", nm0) } else { nm0 });
+            let st = xav_ct_scan_line(raw, 0, raw.len(), mod_, md, delim, wm, true);
+            xav_ct_annots(tail(lines), n1, 0, "", None, if (stringp(qnm) && (pend.len() > 0)) {
+                cons(cons(sym("exact"), concat(qnm, ":", pend)), specs)
+            } else {
+                specs
+            }, (if (stringp(qnm) && al_truthy(&(dc))) { cons(cons(sym("exact"), qnm), decl) } else { decl }), (if ((orph == 0) && qnm.is_none() && al_truthy(&(open_p))) { at } else { orph }), nth(0, st), nth(1, st), nth(2, st), nth(3, st))
         }
     }
 }
@@ -729,7 +851,7 @@ fn xav_ct_add_annots(cfg: XaiCfgMap) -> (bool, Val) {
                 concat("--ct-check-all: cannot read ", f, ": ", (if vecp(rf) { al_at(rf, 1) } else { rf }).to_string())
             )
         } else {
-            let (specs, decl, orph) = xav_ct_annots(xav_split_lines(al_at(rf, 1)), 0, 0, "", None, None, None, 0);
+            let (specs, decl, orph) = xav_ct_annots(xav_split_lines(al_at(rf, 1)), 0, 0, "", None, None, None, 0, "", 0, 0, 0);
             if (orph < 0) {
                 cons(
                     None,

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 44 fns, 0 structs | 18 effectful]
 // effects: sys-exec=1
 package alien
 
@@ -833,10 +833,20 @@ func xavCtMergeSegs(segs XaiStrList, acc XaiStrList) XaiStrList {
 	}
 }
 
-// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
+// Advance `i` past ASCII whitespace in `s`.
+// local
+func xavCtSkipWs(s string, i int64) int64 {
+	if ((i < alLen(s)) && alTruthy(xavIsWs(alAt(s, i)))) {
+		return xavCtSkipWs(s, alWrap((i + 1)))
+	} else {
+		return i
+	}
+}
+
+// Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil.
 // local
 func xavCtDefName(ln string) any {
-	k := func() any {
+	k0 := func() any {
 		if alTruthy(xavStrStartsWithP(ln, "(def ")) {
 			return 5
 		} else if alTruthy(xavStrStartsWithP(ln, "(def- ")) {
@@ -845,62 +855,233 @@ func xavCtDefName(ln string) any {
 			return -1
 		}
 	}()
-	if ((k < 0) || (k >= alLen(ln)) || (alAt(ln, k) == 40)) {
+	if (k0 < 0) {
 		return nil
 	} else {
-		e := xavCtTokEnd(ln, k)
-		if (e > k) {
-			return alSub(ln, k, e)
-		} else {
+		k := xavCtSkipWs(ln, k0)
+		if ((k >= alLen(ln)) || (alAt(ln, k) == 40)) {
 			return nil
+		} else if (alAt(ln, k) == 124) {
+			pt := xavCtPipeTok(ln, alWrap((k + 1)), alLen(ln), "")
+			if (stringp(alTail(pt)) && (alLen(alTail(pt)) > 0)) {
+				return stringDowncase(alTail(pt))
+			} else {
+				return nil
+			}
+		} else {
+			e := xavCtTokEnd(ln, k)
+			if (e > k) {
+				return stringDowncase(alSub(ln, k, e))
+			} else {
+				return nil
+			}
 		}
 	}
 }
 
-// End of the symbol token of s starting at i (stops at whitespace or a paren).
+// End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment).
 // local
 func xavCtTokEnd(s string, i int64) int64 {
-	if ((i >= alLen(s)) || alTruthy(xavIsWs(alAt(s, i))) || (alAt(s, i) == 40) || (alAt(s, i) == 41)) {
+	if ((i >= alLen(s)) || alTruthy(xavCtTokSepP(alAt(s, i))) || (alAt(s, i) == 59)) {
 		return i
 	} else {
 		return xavCtTokEnd(s, alWrap((i + 1)))
 	}
 }
 
-// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
-// follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-// "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
-// empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
+// True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader).
 // local
-func xavCtAnnots(lines XaiStrList, no int64, at int64, pend string, dc bool, specs XaiStrList, decl XaiStrList, orph int64) (any, any, any) {
+func xavCtTokSepP(c int64) bool {
+	return (alTruthy(xavIsWs(c)) ||
+		(c == 40) ||
+		(c == 41) ||
+		(c == 39) ||
+		(c == 96) ||
+		(c == 44) ||
+		(c == 34))
+}
+
+// End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+// `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
+// local
+func xavCtPipeTok(s string, i int64, n int64, acc string) struct{ Head int64; Tail any } {
+	if (i >= n) {
+		return struct{ Head int64; Tail any }{Head: n, Tail: nil}
+	} else if ((alAt(s, i) == 92) && (alWrap((i + 1)) < n)) {
+		nc := alAt(s, alWrap((i + 1)))
+		if ((nc == 92) || (nc == 124)) {
+			return xavCtPipeTok(s, alWrap((i + 2)), n, alCat(acc, alSub(s, alWrap((i + 1)), alWrap((i + 2)))))
+		} else {
+			return struct{ Head int64; Tail any }{Head: n, Tail: nil}
+		}
+	} else if (alAt(s, i) == 124) {
+		return struct{ Head int64; Tail any }{Head: alWrap((i + 1)), Tail: acc}
+	} else {
+		return xavCtPipeTok(s, alWrap((i + 1)), n, alCat(acc, alSub(s, i, alWrap((i + 1)))))
+	}
+}
+
+// Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+// module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+// local
+func xavCtScanLine(s string, i int64, n int64, mod string, md int64, delim int64, wm int64, tstart bool) []any {
+	if (i >= n) {
+		return []any{mod, md, delim, wm}
+	} else {
+		c := alAt(s, i)
+		if (!(delim == 0)) {
+			if (c == 92) {
+				return xavCtScanLine(s, alWrap((i + 2)), n, mod, md, delim, wm, nil)
+			} else if (c == delim) {
+				return xavCtScanLine(s, alWrap((i + 1)), n, mod, md, 0, wm, true)
+			} else {
+				return xavCtScanLine(s, alWrap((i + 1)), n, mod, md, delim, wm, nil)
+			}
+		} else if (c == 59) {
+			return []any{mod, md, 0, wm}
+		} else if (c == 34) {
+			return xavCtScanLine(
+				s,
+				alWrap((i + 1)),
+				n,
+				mod,
+				md,
+				34,
+				func() any { if (wm == 1) { return 0 }; return wm }(),
+				nil,
+			)
+		} else if ((c == 44) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) {
+			return xavCtScanLine(
+				s,
+				alWrap((i + 2)),
+				n,
+				mod,
+				md,
+				0,
+				func() any { if (wm == 1) { return 0 }; return wm }(),
+				true,
+			)
+		} else if ((c == 124) && alTruthy(tstart) && (wm == 1) && (md == 1)) {
+			pt := xavCtPipeTok(s, alWrap((i + 1)), n, "")
+			if stringp(alTail(pt)) {
+				return xavCtScanLine(
+					s,
+					alHead(pt),
+					n,
+					"",
+					1,
+					0,
+					func() any { if alEqual(stringDowncase(alTail(pt)), "module") { return 2 }; return 0 }(),
+					true,
+				)
+			} else {
+				return xavCtScanLine(s, alWrap((i + 1)), n, "__xa_ct_unsupported_mod", 1, 124, 0, nil)
+			}
+		} else if ((c == 124) && alTruthy(tstart) && (wm == 2) && (md == 1)) {
+			pt := xavCtPipeTok(s, alWrap((i + 1)), n, "")
+			if stringp(alTail(pt)) {
+				return xavCtScanLine(s, alHead(pt), n, stringDowncase(alTail(pt)), 1, 0, 0, true)
+			} else {
+				return xavCtScanLine(s, alWrap((i + 1)), n, "__xa_ct_unsupported_mod", 1, 124, 0, nil)
+			}
+		} else if ((c == 124) && alTruthy(tstart)) {
+			return xavCtScanLine(
+				s,
+				alWrap((i + 1)),
+				n,
+				mod,
+				md,
+				124,
+				func() any { if (wm == 1) { return 0 }; return wm }(),
+				nil,
+			)
+		} else if (c == 40) {
+			if (md > 0) {
+				return xavCtScanLine(s, alWrap((i + 1)), n, mod, alWrap((md + 1)), 0, 0, true)
+			} else {
+				return xavCtScanLine(s, alWrap((i + 1)), n, "", 1, 0, 1, true)
+			}
+		} else if (c == 41) {
+			if (md > 1) {
+				return xavCtScanLine(s, alWrap((i + 1)), n, mod, alWrap((md - 1)), 0, 0, true)
+			} else {
+				return xavCtScanLine(s, alWrap((i + 1)), n, "", 0, 0, 0, true)
+			}
+		} else if alTruthy(xavIsWs(c)) {
+			return xavCtScanLine(s, alWrap((i + 1)), n, mod, md, 0, wm, true)
+		} else if ((wm == 1) && (md == 1)) {
+			e := xavCtTokEnd(s, i)
+			tok := stringDowncase(alSub(s, i, e))
+			return xavCtScanLine(
+				s,
+				e,
+				n,
+				"",
+				1,
+				0,
+				func() any { if alEqual(tok, "module") { return 2 }; return 0 }(),
+				alAnd((e < n), func() any { return xavCtTokSepP(alAt(s, e)) }),
+			)
+		} else if ((wm == 2) && (md == 1)) {
+			e := xavCtTokEnd(s, i)
+			tok := stringDowncase(alSub(s, i, e))
+			return xavCtScanLine(
+				s,
+				e,
+				n,
+				tok,
+				1,
+				0,
+				0,
+				alAnd((e < n), func() any { return xavCtTokSepP(alAt(s, e)) }),
+			)
+		} else {
+			return xavCtScanLine(s, alWrap((i + 1)), n, mod, md, 0, wm, xavCtTokSepP(c))
+		}
+	}
+}
+
+// Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
+// follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+// local
+func xavCtAnnots(lines XaiStrList, no int64, at int64, pend string, dc bool, specs []any, decl []any, orph int64, mod string, md int64, delim int64, wm int64) (any, any, any) {
 	openP := alOr(dc, func() any { return (alLen(pend) > 0) })
 	if (lines == nil) {
 		return reverse(specs), decl, func() any { if ((orph == 0) && alTruthy(openP)) { return at }; return orph }()
 	} else {
-		ln := xavTrim(alHead(lines))
+		raw := alHead(lines)
+		ln := xavTrim(raw)
 		n1 := alWrap((no + 1))
-		if alTruthy(xavStrStartsWithP(ln, ";; ct-check:")) {
+		if ((no == 0) && alTruthy(xavStrStartsWithP(raw, "#!"))) {
+			return xavCtAnnots(alTail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, delim, wm)
+		} else if ((delim == 0) && alTruthy(xavStrStartsWithP(ln, ";; ct-check:"))) {
 			p := xavTrim(alSub(ln, 12, alLen(ln)))
 			if ((alLen(p) == 0) || (alLen(pend) > 0)) {
 				return nil, nil, alWrap((0 - n1))
 			} else {
-				return xavCtAnnots(alTail(lines), n1, n1, p, dc, specs, decl, orph)
+				return xavCtAnnots(alTail(lines), n1, n1, p, dc, specs, decl, orph, mod, md, 0, wm)
 			}
-		} else if alEqual(ln, ";; ct-declassify") {
-			return xavCtAnnots(alTail(lines), n1, n1, pend, true, specs, decl, orph)
-		} else if alTruthy(xavStrStartsWithP(ln, ";")) {
-			return xavCtAnnots(alTail(lines), n1, at, pend, dc, specs, decl, orph)
+		} else if ((delim == 0) && alEqual(ln, ";; ct-declassify")) {
+			return xavCtAnnots(alTail(lines), n1, n1, pend, true, specs, decl, orph, mod, md, 0, wm)
+		} else if ((delim == 0) && alTruthy(xavStrStartsWithP(ln, ";"))) {
+			return xavCtAnnots(alTail(lines), n1, at, pend, dc, specs, decl, orph, mod, md, 0, wm)
 		} else {
-			nm := xavCtDefName(ln)
+			nm0 := func() any { if (delim == 0) { return xavCtDefName(ln) }; return nil }()
+			qnm := func() any { if (stringp(nm0) && (md > 0) && (alLen(mod) > 0)) { return alCat(mod, "/", nm0) }; return nm0 }()
+			st := xavCtScanLine(raw, 0, alLen(raw), mod, md, delim, wm, true)
 			return xavCtAnnots(
 				alTail(lines),
 				n1,
 				0,
 				"",
 				nil,
-				func() any { if (stringp(nm) && (alLen(pend) > 0)) { return alCons(alCat(nm, ":", pend), specs) }; return specs }(),
-				func() any { if (stringp(nm) && alTruthy(dc)) { return alCons(nm, decl) }; return decl }(),
-				func() any { if ((orph == 0) && (nm == nil) && alTruthy(openP)) { return at }; return orph }(),
+				func() any { if (stringp(qnm) && (alLen(pend) > 0)) { return alCons(alCons(alSym("exact"), alCat(qnm, ":", pend)), specs) }; return specs }(),
+				func() any { if (stringp(qnm) && alTruthy(dc)) { return alCons(alCons(alSym("exact"), qnm), decl) }; return decl }(),
+				func() any { if ((orph == 0) && (qnm == nil) && alTruthy(openP)) { return at }; return orph }(),
+				nth(0, st),
+				nth(1, st),
+				nth(2, st),
+				nth(3, st),
 			)
 		}
 	}
@@ -924,7 +1105,7 @@ func xavCtAddAnnots(cfg XaiCfgMap) struct{ Head bool; Tail any } {
 		if (!(vecp(rf) && alEq(alAt(rf, 0), alSym("ok")))) {
 			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: cannot read ", f, ": ", alStr(func() any { if vecp(rf) { return alAt(rf, 1) }; return rf }()))}
 		} else {
-			specs, decl, orph := xavCtAnnots(xavSplitLines(alAt(rf, 1)), 0, 0, "", nil, nil, nil, 0)
+			specs, decl, orph := xavCtAnnots(xavSplitLines(alAt(rf, 1)), 0, 0, "", nil, nil, nil, 0, "", 0, 0, 0)
 			if (orph < 0) {
 				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(alWrap((0 - orph))), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")}
 			} else if (orph > 0) {

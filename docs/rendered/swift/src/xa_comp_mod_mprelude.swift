@@ -2911,7 +2911,13 @@ func xaAirPrepCmodHead(_ forms: Any?, _ capsStr: Any?, _ shk: Any?, _ prof: Any?
     let mod1r = xaScanTopLoopPre(pforms, mod0)
     let mod1 = xaRstlLowerCmod(mod1r)
     let mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, shk == nil))
-    let mod1s = xaAirShakeModU(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd, modInfo)
+    let mod1s = xaAirShakeModU(
+        mod1u,
+        shk,
+        xaAirMtStdRoots(mtOpts, mod1, stdRoots),
+        hasUserStd,
+        (shk == "keep-mod" ? [nil, nil, xaAirShakeInfoExp(modInfo)] : modInfo)
+    )
     let _dead = xaAirCheckDroppedUserFnsU(mod1u, mod1s, xaAirShakeInfoExp(modInfo))
     let mod1c = xaCheckCapsMod(((shk == nil || xaCmodCaps(mod1s) == nil) ? mod1s : xaCheckFnCapsMod(mod1s, true)))
     let mres0 = (o2 != nil ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) : nil)
@@ -3725,7 +3731,7 @@ func xaDumpAirA64FnsEvLoop(_ funcs: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ c
 /// chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
 // !caps: (!jit !io !try)
 func xaDumpAirA64MirSexpCore(_ forms: Any?, _ o2: Any?) -> Any? {
-    let cmod0 = xaAirPrepCmodOpts(forms, "all", true, nil, true, o2, nil, nil, true)
+    let cmod0 = xaAirPrepCmodOpts(forms, "all", "keep-mod", nil, true, o2, nil, nil, true)
     let topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
     let fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn)
     let lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, nil])

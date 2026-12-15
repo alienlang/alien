@@ -418,42 +418,120 @@
     ((or (null acc) (fx>= (string-find (car segs) ":" 0) 0)) (xav-ct-merge-segs (cdr segs) (cons (car segs) acc)))
     (t (xav-ct-merge-segs (cdr segs) (cons (cat (car acc) "," (car segs)) (cdr acc))))))
 
-;; Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), else nil.
-(def- xav-ct-def-name ((ln str))
-  (let ((k (cond ((xav-str-starts-with-p ln "(def ") 5) ((xav-str-starts-with-p ln "(def- ") 6) (t -1))))
-    (if (or (fx< k 0) (fx>= k (len ln)) (fx= (at ln k) 40))
-      nil
-      (let ((e (xav-ct-tok-end ln k)))
-        (if (fx> e k) (sub ln k e) nil)))))
+;; Advance `i` past ASCII whitespace in `s`.
+(def- xav-ct-skip-ws ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (xav-is-ws (at s i))) (xav-ct-skip-ws s (fx+ i 1)) i))
 
-;; End of the symbol token of s starting at i (stops at whitespace or a paren).
+;; Name defined by a trimmed source line "(def name ..." / "(def- name ..." (non-generic headers), downcased, else nil.
+(def- xav-ct-def-name ((ln str))
+  (let ((k0 (cond ((xav-str-starts-with-p ln "(def ") 5) ((xav-str-starts-with-p ln "(def- ") 6) (t -1))))
+    (if (fx< k0 0)
+      nil
+      (let ((k (xav-ct-skip-ws ln k0)))
+        (cond
+          ((or (fx>= k (len ln)) (fx= (at ln k) 40)) nil)
+          ((fx= (at ln k) 124)
+           (let ((pt (xav-ct-pipe-tok ln (fx+ k 1) (len ln) "")))
+             (if (and (stringp (cdr pt)) (fx> (len (cdr pt)) 0)) (string-downcase (cdr pt)) nil)))
+          (t (let ((e (xav-ct-tok-end ln k))) (if (fx> e k) (string-downcase (sub ln k e)) nil))))))))
+
+;; End of the symbol token of s starting at i (stops at any Alien reader delimiter or `;` comment).
 (def- xav-ct-tok-end ((s str) (i i64)) -> i64
-  (if (or (fx>= i (len s)) (xav-is-ws (at s i)) (fx= (at s i) 40) (fx= (at s i) 41)) i (xav-ct-tok-end s (fx+ i 1))))
+  (if (or (fx>= i (len s)) (xav-ct-tok-sep-p (at s i)) (fx= (at s i) 59)) i (xav-ct-tok-end s (fx+ i 1))))
+
+;; True when byte `c` ends a token (so a following `|` opens a pipe-quoted symbol per Alien's reader).
+(def- xav-ct-tok-sep-p ((c i64)) -> bool
+  (or (xav-is-ws c) (fx= c 40) (fx= c 41) (fx= c 39) (fx= c 96) (fx= c 44) (fx= c 34)))
+
+;; End index (past closing `|`) and decoded text of a single-line pipe-quoted symbol starting after `|` at `i`:
+;; `(cons end text-or-nil)`; fails closed (`nil`) on unterminated lines or escapes other than `\\` and `\|`.
+(def- xav-ct-pipe-tok ((s str) (i i64) (n i64) (acc str)) -> (pair i64 any)
+  (cond
+    ((fx>= i n) (cons n nil))
+    ((and (fx= (at s i) 92) (fx< (fx+ i 1) n))
+     (let ((nc (at s (fx+ i 1))))
+       (if (or (fx= nc 92) (fx= nc 124))
+         (xav-ct-pipe-tok s (fx+ i 2) n (cat acc (sub s (fx+ i 1) (fx+ i 2))))
+         (cons n nil))))
+    ((fx= (at s i) 124) (cons (fx+ i 1) acc))
+    (t (xav-ct-pipe-tok s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))))
+
+;; Scan `s[i..n)` tracking enclosing `(module <name> ...)`, paren depth `md`, delimiter `delim` (`0`/`34`/`124`),
+;; module-header state `wm` (`0` none, `1` saw `(` at top level, `2` saw `(module`), and `tstart` (token boundary).
+(def- xav-ct-scan-line ((s str) (i i64) (n i64) (mod str) (md i64) (delim i64) (wm i64) (tstart bool)) -> (list any)
+  (if (fx>= i n)
+    (list mod md delim wm)
+    (let ((c (at s i)))
+      (cond
+        ((not (fx= delim 0))
+         (cond
+           ((fx= c 92) (xav-ct-scan-line s (fx+ i 2) n mod md delim wm nil))
+           ((fx= c delim) (xav-ct-scan-line s (fx+ i 1) n mod md 0 wm t))
+           (t (xav-ct-scan-line s (fx+ i 1) n mod md delim wm nil))))
+        ((fx= c 59) (list mod md 0 wm))
+        ((fx= c 34) (xav-ct-scan-line s (fx+ i 1) n mod md 34 (if (fx= wm 1) 0 wm) nil))
+        ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
+         (xav-ct-scan-line s (fx+ i 2) n mod md 0 (if (fx= wm 1) 0 wm) t))
+        ((and (fx= c 124) tstart (fx= wm 1) (fx= md 1))
+         (let ((pt (xav-ct-pipe-tok s (fx+ i 1) n "")))
+           (if (stringp (cdr pt))
+             (xav-ct-scan-line s (car pt) n "" 1 0 (if (equal (string-downcase (cdr pt)) "module") 2 0) t)
+             (xav-ct-scan-line s (fx+ i 1) n "__xa_ct_unsupported_mod" 1 124 0 nil))))
+        ((and (fx= c 124) tstart (fx= wm 2) (fx= md 1))
+         (let ((pt (xav-ct-pipe-tok s (fx+ i 1) n "")))
+           (if (stringp (cdr pt))
+             (xav-ct-scan-line s (car pt) n (string-downcase (cdr pt)) 1 0 0 t)
+             (xav-ct-scan-line s (fx+ i 1) n "__xa_ct_unsupported_mod" 1 124 0 nil))))
+        ((and (fx= c 124) tstart) (xav-ct-scan-line s (fx+ i 1) n mod md 124 (if (fx= wm 1) 0 wm) nil))
+        ((fx= c 40)
+         (if (fx> md 0)
+           (xav-ct-scan-line s (fx+ i 1) n mod (fx+ md 1) 0 0 t)
+           (xav-ct-scan-line s (fx+ i 1) n "" 1 0 1 t)))
+        ((fx= c 41)
+         (if (fx> md 1)
+           (xav-ct-scan-line s (fx+ i 1) n mod (fx- md 1) 0 0 t)
+           (xav-ct-scan-line s (fx+ i 1) n "" 0 0 0 t)))
+        ((xav-is-ws c) (xav-ct-scan-line s (fx+ i 1) n mod md 0 wm t))
+        ((and (fx= wm 1) (fx= md 1))
+         (let* ((e (xav-ct-tok-end s i))
+                (tok (string-downcase (sub s i e))))
+           (xav-ct-scan-line s e n "" 1 0 (if (equal tok "module") 2 0) (and (fx< e n) (xav-ct-tok-sep-p (at s e))))))
+        ((and (fx= wm 2) (fx= md 1))
+         (let* ((e (xav-ct-tok-end s i))
+                (tok (string-downcase (sub s i e))))
+           (xav-ct-scan-line s e n tok 1 0 0 (and (fx< e n) (xav-ct-tok-sep-p (at s e))))))
+        (t (xav-ct-scan-line s (fx+ i 1) n mod md 0 wm (xav-ct-tok-sep-p c)))))))
 
 ;; Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
-;; follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-;; "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
-;; empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
-(def- xav-ct-annots ((lines xai-str-list) (no i64) (at i64) (pend str) (dc bool) (specs xai-str-list) (decl xai-str-list) (orph i64))
+;; follows, qualifying defs inside `(module <m> ...)` as `<m>/<name>` and tagging source entries `(exact . s)`.
+(def- xav-ct-annots ((lines xai-str-list) (no i64) (at i64) (pend str) (dc bool) (specs list) (decl list) (orph i64) (mod str) (md i64) (delim i64) (wm i64))
   (let ((open-p (or dc (fx> (len pend) 0))))
     (if (null lines)
       (values (reverse specs) decl (if (and (fx= orph 0) open-p) at orph))
-      (let ((ln (xav-trim (car lines)))
-            (n1 (fx+ no 1)))
+      (let* ((raw (car lines))
+             (ln (xav-trim raw))
+             (n1 (fx+ no 1)))
         (cond
-          ((xav-str-starts-with-p ln ";; ct-check:")
+          ((and (fx= no 0) (xav-str-starts-with-p raw "#!"))
+           (xav-ct-annots (cdr lines) n1 at pend dc specs decl orph mod md delim wm))
+          ((and (fx= delim 0) (xav-str-starts-with-p ln ";; ct-check:"))
            (let ((p (xav-trim (sub ln 12 (len ln)))))
              (if (or (fx= (len p) 0) (fx> (len pend) 0))
                (values nil nil (fx- 0 n1))
-               (xav-ct-annots (cdr lines) n1 n1 p dc specs decl orph))))
-          ((equal ln ";; ct-declassify") (xav-ct-annots (cdr lines) n1 n1 pend t specs decl orph))
-          ((xav-str-starts-with-p ln ";") (xav-ct-annots (cdr lines) n1 at pend dc specs decl orph))
+               (xav-ct-annots (cdr lines) n1 n1 p dc specs decl orph mod md 0 wm))))
+          ((and (fx= delim 0) (equal ln ";; ct-declassify"))
+           (xav-ct-annots (cdr lines) n1 n1 pend t specs decl orph mod md 0 wm))
+          ((and (fx= delim 0) (xav-str-starts-with-p ln ";"))
+           (xav-ct-annots (cdr lines) n1 at pend dc specs decl orph mod md 0 wm))
           (t
-           (let ((nm (xav-ct-def-name ln)))
+           (let* ((nm0 (if (fx= delim 0) (xav-ct-def-name ln) nil))
+                  (qnm (if (and (stringp nm0) (fx> md 0) (fx> (len mod) 0)) (cat mod "/" nm0) nm0))
+                  (st (xav-ct-scan-line raw 0 (len raw) mod md delim wm t)))
              (xav-ct-annots (cdr lines) n1 0 "" nil
-                            (if (and (stringp nm) (fx> (len pend) 0)) (cons (cat nm ":" pend) specs) specs)
-                            (if (and (stringp nm) dc) (cons nm decl) decl)
-                            (if (and (fx= orph 0) (null nm) open-p) at orph)))))))))
+                            (if (and (stringp qnm) (fx> (len pend) 0)) (cons (cons 'exact (cat qnm ":" pend)) specs) specs)
+                            (if (and (stringp qnm) dc) (cons (cons 'exact qnm) decl) decl)
+                            (if (and (fx= orph 0) (null qnm) open-p) at orph)
+                            (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)))))))))
 
 ;; Add the --ct-check-all source annotations of --file to the spec and declassify lists: (pair ok-p cfg-or-error).
 (def- xav-ct-add-annots ((cfg xai-cfg-map)) -> (pair bool any) (!fs-ro !try)
@@ -465,7 +543,7 @@
        (let ((rf (xa-try (lambda () -> str (read-file f)))))
          (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
            (cons nil (cat "--ct-check-all: cannot read " f ": " (str (if (vecp rf) (at rf 1) rf))))
-           (bind (specs decl orph) (xav-ct-annots (xav-split-lines (at rf 1)) 0 0 "" nil nil nil 0)
+           (bind (specs decl orph) (xav-ct-annots (xav-split-lines (at rf 1)) 0 0 "" nil nil nil 0 "" 0 0 0)
              (cond
                ((fx< orph 0)
                 (cons nil (cat "--ct-check-all: " f ":" (str (fx- 0 orph)) ": empty ';; ct-check:' annotation or a second "
