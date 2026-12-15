@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 222 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -510,6 +510,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_a64_ev_same_op(auto ins, auto ev, auto evo, auto lo, auto hi);
 [[nodiscard]] AlVal xa_be_a64_ev_hot_key(auto o, auto pos);
 [[nodiscard]] AlVal xa_be_a64_ev_br_p(auto ins);
+[[nodiscard]] AlVal xa_be_a64_ev_stub_pro_tail_p(auto ir, auto os);
 [[nodiscard]] AlVal xa_be_a64_ev_prev_blk_call(auto ov, auto j, auto o, auto afn, auto m, auto fn_lbl_map);
 [[nodiscard]] AlVal xa_be_a64_ev_prev_blk_call_k(auto ov, auto rs, auto afn, auto m, auto fn_lbl_map, auto k);
 [[nodiscard]] AlVal xa_be_a64_ev_reown_range(auto ov, auto lo, auto hi, auto nw);
@@ -3497,10 +3498,95 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when an unmatched stub body starting at `ir`/`os` pushes the frame (`stp-pre 29 30 31 -2`) and ends in a
+/// call-free unconditional branch `b`/`b-far` (an out-of-line shrink-wrap prologue bridge).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_stub_pro_p(auto ir, auto os) {
+  return al_and(
+    al_is_pair(ir),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_pair(os),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_null(al_head(os)),
+            [&]() -> AlVal {
+              return al_and(
+                al_equal(al_head(ir), sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2})),
+                [&]() -> AlVal {
+                  return xa_be_a64_ev_stub_pro_tail_p(al_tail(ir), al_tail(os));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Tail of xa-be-a64-ev-stub-pro-p: all unmatched, no labels or calls, ending in `b`/`b-far`.
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_stub_pro_tail_p(auto ir, auto os) {
+  if (al_is_null(ir) || al_is_null(os) || (!al_is_null(al_head(os)))) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("lbl"))) {
+    return nullptr;
+  } else if (al_truthy(al_member(al_head(al_head(ir)), sexp(al_sym("bl"), al_sym("blr"))))) {
+    return nullptr;
+  } else if (al_truthy(al_member(al_head(al_head(ir)), sexp(al_sym("b"), al_sym("b-far"))))) {
+    return true;
+  } else if (al_truthy(al_member(al_head(al_head(ir)), sexp(al_sym("brk"), al_sym("ret"), al_sym("br"))))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_ev_stub_pro_tail_p(al_tail(ir), al_tail(os));
+  }
+}
+
+/// True when some remaining `(lbl _)` in `ir`/`os` already has a non-nil AIR owner (more hot blocks follow).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_has_hot_lbl_p(auto ir, auto os) {
+  if (al_is_null(ir) || al_is_null(os)) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("lbl")) && (!al_is_null(al_head(os)))) {
+    return true;
+  } else {
+    return xa_be_a64_ev_has_hot_lbl_p(al_tail(ir), al_tail(os));
+  }
+}
+
+/// True when an unmatched stub body starting at `ir` holds only noreturn trap calls followed by `brk` and ends in
+/// `brk` (an appended shrink-wrap cold trap stub).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_stub_trap_p(auto ir) {
+  if (al_is_null(ir)) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("lbl"))) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("brk"))) {
+    return true;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("blr"))) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("bl"))) {
+    return al_and(
+      xa_be_a64_csp_ev_noreturn_p(al_nth(int64_t{1}, al_head(ir))),
+      [&]() -> AlVal {
+        return (al_is_pair(al_tail(ir)) && al_eq(al_head(al_head(al_tail(ir))), al_sym("brk")));
+      }
+    );
+  } else if (al_truthy(al_member(al_head(al_head(ir)), sexp(al_sym("ret"), al_sym("b"), al_sym("b-far"), al_sym("br"))))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_ev_stub_trap_p(al_tail(ir));
+  }
+}
+
 /// Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 /// cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 /// label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
-/// shrink-wrap exit stubs); `cold-p`: the cold tail began, `stub`: the current stub owner, on `acc`.
+/// shrink-wrap exit stubs), and any unmatched out-of-line shrink-wrap prologue bridge, call-free exit stub, or tail trap
+/// stub gets its prologue/cold owner even before any cold range; `cold-p`: the cold tail began, `stub`: the current stub
+/// owner, on `acc`.
 [[nodiscard]] AlVal xa_be_a64_ev_stubs(auto ir, auto os, auto cold_p, auto stub, auto acc, auto bo) {
   if (al_is_null(ir) || al_is_null(os)) {
     return al_reverse(acc);
@@ -3517,6 +3603,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto s1 = [&]() -> AlVal {
       if (!al_is_null(o)) {
         return nullptr;
+      } else if (al_truthy(lbl_p) && al_truthy(xa_be_a64_ev_stub_pro_p(al_tail(ir), al_tail(os)))) {
+        return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, nullptr, int64_t{0}};
       } else if (al_truthy(c1) && al_truthy(lbl_p)) {
         if (al_is_vec(bw) &&
           (!al_truthy(al_at_c<2>(bw))) &&
@@ -3526,6 +3614,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         } else {
           return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true};
         }
+      } else if (al_truthy(lbl_p) &&
+        al_truthy(xa_be_a64_ev_stub_trap_p(al_tail(ir))) &&
+        (!(al_truthy(xa_be_a64_ev_has_hot_lbl_p(al_tail(ir), al_tail(os)))))) {
+        return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true};
+      } else if (al_truthy(lbl_p) && al_truthy(xa_be_a64_ev_stub_ret_p(al_tail(ir), al_tail(os)))) {
+        if (al_truthy(xa_be_a64_ev_has_hot_lbl_p(al_tail(ir), al_tail(os)))) {
+          return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, nullptr, int64_t{0}};
+        } else {
+          return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true};
+        }
+      } else if (al_truthy(lbl_p)) {
+        return nullptr;
       } else {
         return stub;
       }

@@ -3668,6 +3668,36 @@ export function xavA64PosR1074Cases(): readonly unknown[] {
       )
     ],
     [
+      "a64-pos-gc-ldur-keep-ci",
+      null,
+      xavA64CspTDump(
+        "xfn_ldci_p",
+        2n,
+        [
+          [sym("lbl"), "xfn_ldci_p"],
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 32n],
+          [sym("movz"), 16n, 2n, 0n],
+          [sym("stp-off"), 19n, 16n, 29n, -2n],
+          [sym("movz"), 16n, 7n, 0n],
+          [sym("stur-x"), 16n, 29n, -24n],
+          [sym("and-bm"), 6n, 0n, 0n, 2n],
+          [sym("cmp-i"), 6n, 0n],
+          [sym("ldur-x"), 2n, 29n, -24n],
+          [sym("bcond"), "ne", ".Lno"],
+          [sym("ubfm"), 2n, 0n, 62n, 61n],
+          [sym("stur-x"), 2n, 29n, -24n],
+          [sym("bl"), "rt_b_cons"],
+          [sym("lbl"), ".Lno"],
+          [sym("ldur-x"), 19n, 29n, -16n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]
+      )
+    ],
+    [
       "a64-pos-r1074-sa-find-k48-x19-bl",
       true,
       [
@@ -3855,6 +3885,37 @@ export function xavA64NegR1074Cases(): readonly unknown[] {
           [sym("cmp-i"), 1n, 0n],
           [sym("bcond"), "ne", ".Lno"],
           [sym("ldur-x"), 0n, 29n, -24n],
+          [sym("ubfm"), 2n, 0n, 62n, 61n],
+          [sym("stur-x"), 2n, 29n, -24n],
+          [sym("bl"), "rt_b_cons"],
+          [sym("lbl"), ".Lno"],
+          [sym("ldur-x"), 19n, 29n, -16n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]
+      ),
+      "R1 violation"
+    ],
+    [
+      "a64-neg-gc-ldur-clob-ci",
+      null,
+      xavA64CspTDump(
+        "xfn_ldci_n",
+        2n,
+        [
+          [sym("lbl"), "xfn_ldci_n"],
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 32n],
+          [sym("movz"), 16n, 2n, 0n],
+          [sym("stp-off"), 19n, 16n, 29n, -2n],
+          [sym("movz"), 16n, 7n, 0n],
+          [sym("stur-x"), 16n, 29n, -24n],
+          [sym("and-bm"), 6n, 0n, 0n, 2n],
+          [sym("cmp-i"), 6n, 0n],
+          [sym("ldur-x"), 0n, 29n, -24n],
+          [sym("bcond"), "ne", ".Lno"],
           [sym("ubfm"), 2n, 0n, 62n, 61n],
           [sym("stur-x"), 2n, 29n, -24n],
           [sym("bl"), "rt_b_cons"],

@@ -2255,18 +2255,21 @@ private func xavA64CspRename(_ st: [Any], _ pairs: [Any], _ gcs: [AnyHashable: A
             return m.merging([k: rn(t1)]) { _, new in new }
         }; let mf_init = [:]; let mf_map = st[64]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())]) { _, new in new }
         return ({ let mf_fn = { (s2: [Any], k: Int64, nm) -> [Any] in
+            let cur = (k >= 0 ? s2[Int(k)] : s2[64][k, default: "unk"])
+            let t1 = xavA64CspTokAdd(cur, nm)
+            let t2 = ((pairp(t1) && (xavA64CspTag0P(cur, gcs)) != nil && !((xavA64CspTag0P(t1, gcs)) != nil)) ? ("f0", t1.1) : t1)
             if k >= 0 {
-                return s2.merging([k: xavA64CspTokAdd(s2[Int(k)], nm)]) { _, new in new }
+                return s2.merging([k: t2]) { _, new in new }
             } else {
-                return s2.merging([64: s2[64].merging([k: xavA64CspTokAdd(s2[64][k, default: "unk"], nm)]) { _, new in new }]) { _, new in new }
+                return s2.merging([64: s2[64].merging([k: t2]) { _, new in new }]) { _, new in new }
             }
         }; let mf_init = s1; let mf_map = hits; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
 /// Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-/// and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-/// dropped); any other token unchanged.
+/// and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+/// of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 private func xavA64CspRenTok(_ x: Any?, _ gm: [AnyHashable: Any], _ tm: [AnyHashable: Any], _ tos: [AnyHashable: Any], _ gcs: [AnyHashable: Any]) -> Any {
     let ns = xavA64CspTnames(x)
     if (pairp(x) && (tm.index(forKey: x) != nil)) {
@@ -2274,7 +2277,7 @@ private func xavA64CspRenTok(_ x: Any?, _ gm: [AnyHashable: Any], _ tm: [AnyHash
     } else if ns == nil {
         return x
     } else {
-        let r = xavA64CspTmk(
+        let r0 = xavA64CspTmk(
             x.0,
             xavListFold(
                 { (acc: [Any], nm) -> [Any] in
@@ -2284,6 +2287,7 @@ private func xavA64CspRenTok(_ x: Any?, _ gm: [AnyHashable: Any], _ tm: [AnyHash
                 ns
             )
         )
+        let r = ((pairp(r0) && (xavA64CspTag0P(x, gcs)) != nil && !((xavA64CspTag0P(r0, gcs)) != nil)) ? ("f0", r0.1) : r0)
         if (!(r == "unk") && (!((xavA64CspDpJoinP(x, gcs)) != nil) || (xavA64CspDpJoinP(r, gcs)) != nil)) {
             return r
         } else if (xavA64CspTag0P(x, gcs)) != nil {

@@ -3194,18 +3194,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_put(m, k, rn(t1));
     }, AlMap{}, al_at_c<64>(st)));
     return al_map_fold([=](std::vector<AlVal> s2, int64_t k, auto nm) -> std::vector<AlVal> {
+      const auto cur = al_if((k >= int64_t{0}), [&]() { return al_at(s2, k); }, [&]() { return al_map_get_or(al_at_c<64>(s2), k, al_sym("unk")); });
+      const auto t1 = xav_a64_csp_tok_add(cur, nm);
+      const auto t2 = [&]() -> AlVal {
+        if (al_is_pair(t1) &&
+          al_truthy(xav_a64_csp_tag0_p(cur, gcs)) &&
+          (!(al_truthy(xav_a64_csp_tag0_p(t1, gcs))))) {
+          return al_cons(al_sym("f0"), al_tail(t1));
+        } else {
+          return t1;
+        }
+      }();
       if (k >= int64_t{0}) {
-        return al_put(s2, k, xav_a64_csp_tok_add(al_at(s2, k), nm));
+        return al_put(s2, k, t2);
       } else {
-        return al_put(s2, int64_t{64}, al_put(al_at_c<64>(s2), k, xav_a64_csp_tok_add(al_map_get_or(al_at_c<64>(s2), k, al_sym("unk")), nm)));
+        return al_put(s2, int64_t{64}, al_put(al_at_c<64>(s2), k, t2));
       }
     }, s1, hits);
   }
 }
 
 /// Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-/// and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-/// dropped); any other token unchanged.
+/// and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+/// of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 // local
 [[nodiscard]] AlVal xav_a64_csp_ren_tok(auto x, AlMap gm, AlMap tm, AlMap tos, AlMap gcs) {
   const auto ns = xav_a64_csp_tnames(x);
@@ -3214,7 +3225,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_list_empty(ns)) {
     return x;
   } else {
-    const auto r = xav_a64_csp_tmk(
+    const auto r0 = xav_a64_csp_tmk(
       al_head(x),
       xav_list_fold(
         [=](std::vector<AlVal> acc, auto nm) -> std::vector<AlVal> {
@@ -3224,6 +3235,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ns
       )
     );
+    const auto r = [&]() -> AlVal {
+      if (al_is_pair(r0) &&
+        al_truthy(xav_a64_csp_tag0_p(x, gcs)) &&
+        (!(al_truthy(xav_a64_csp_tag0_p(r0, gcs))))) {
+        return al_cons(al_sym("f0"), al_tail(r0));
+      } else {
+        return r0;
+      }
+    }();
     if ((!(al_eq(r, al_sym("unk")))) &&
       ((!(al_truthy(xav_a64_csp_dp_join_p(x, gcs)))) || al_truthy(xav_a64_csp_dp_join_p(r, gcs)))) {
       return r;

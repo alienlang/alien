@@ -5646,7 +5646,18 @@ func xavA64GcStepLdx(ins []any, st0 []any) []any {
 				)
 			},
 		)
-		s1 := xavA64GcUpdGpr(st0, rd, tagP, nil, pfP, nil, nil, 0, -2)
+		keepCi := ((rd >= 0) && (rd < 31) && (!(rd == alAt(st0, 13))) && ((alAt(st0, 12) & xavBit(rd)) == 0))
+		s1 := xavA64GcUpdGpr(
+			st0,
+			rd,
+			tagP,
+			nil,
+			pfP,
+			nil,
+			nil,
+			func() any { if alTruthy(keepCi) { return alAt(st0, 12) }; return 0 }(),
+			func() any { if alTruthy(keepCi) { return alAt(st0, 13) }; return -2 }(),
+		)
 		s2 := func() any {
 			if (alTruthy(isFp) && (w < 16) && (sk == 4) && (rd >= 0) && (rd < 31)) {
 				return alPut(s1, 15, alPut(alAt(s1, 15), alWrap((600 + rd)), 1))
