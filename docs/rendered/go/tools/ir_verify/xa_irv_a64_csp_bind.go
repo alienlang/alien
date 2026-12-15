@@ -1383,7 +1383,7 @@ func xavA64CspStepTag0(st []any, ins []any, d any, vt any, gcs map[any]any) any 
 // Propagate edge-renamed SSA names from `dst` back to `src` when predecessor block `p` ends with `(mov-rr dst src)`
 // (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
 // local
-func xavA64CspEdgeMovSync(st []any, v []any, cfg []any, p int64) []any {
+func xavA64CspEdgeMovSync(st []any, v []any, cfg []any, p int64, gcs map[any]any) []any {
 	ps := alAt(alAt(cfg, 0), p)
 	pe := alAt(alAt(cfg, 1), p)
 	k := func() any { if ((pe > ps) && alTruthy(xavA64CspBrP(alAt(v, alWrap((pe - 1)))))) { return alWrap((pe - 2)) }; return alWrap((pe - 1)) }()
@@ -1399,13 +1399,15 @@ func xavA64CspEdgeMovSync(st []any, v []any, cfg []any, p int64) []any {
 			srct := alAt(st, src)
 			if (pairp(xavA64CspTnames(dt)) &&
 				(!(alTruthy(xavA64CspFrameTokP(srct)) || alEq(srct, alSym("clob")) || alEq(srct, alSym("stale"))))) {
-				return alNarrow[[]any](alPut(st, src, xavListFold(
-					func(t1 any, nm any) any {
-						return xavA64CspTokAdd(t1, nm)
+				t1 := xavListFold(
+					func(t0 any, nm any) any {
+						return xavA64CspTokAdd(t0, nm)
 					},
 					srct,
 					xavA64CspTnames(dt),
-				)))
+				)
+				t2 := func() any { if (pairp(t1) && alTruthy(xavA64CspTag0P(srct, gcs)) && (!(alTruthy(xavA64CspTag0P(t1, gcs))))) { return alCons(alSym("f0"), alTail(t1)) }; return t1 }()
+				return alNarrow[[]any](alPut(st, src, t2))
 			} else {
 				return st
 			}
@@ -3235,13 +3237,14 @@ func xavA64CspTag0PropLoop(af []any, eqv map[any]any, pm map[any]any, m map[any]
 			m,
 			alAt(af, 1),
 		)
-		m2 := xavA64CspTag0Phis(af, eqv, pm, m1, 0, alAt(af, 6))
+		m2 := xavA64CspTag0Phis(af, eqv, pm, m1, 1, alAt(af, 6))
 		return xavA64CspTag0PropLoop(af, eqv, pm, m2, alWrap((rounds - 1)))
 	}
 }
 
-// Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
-// proven tag-000 under `eqv` and `m` as `b1`.
+// Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
+// caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
+// `m` as `tag0`.
 // local
 func xavA64CspTag0Phis(af []any, eqv map[any]any, pm map[any]any, m map[any]any, bi int64, nb int64) map[any]any {
 	if (bi >= nb) {
@@ -3260,8 +3263,8 @@ func xavA64CspTag0Phis(af []any, eqv map[any]any, pm map[any]any, m map[any]any,
 	}
 }
 
-// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
-// when all non-self incoming args are tag-000.
+// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
+// when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
 // local
 func xavA64CspTag0BlkPhis(eqv map[any]any, ies []any, m map[any]any, ps []any, pi int64) map[any]any {
 	if (ps == nil) {
@@ -3272,20 +3275,26 @@ func xavA64CspTag0BlkPhis(eqv map[any]any, ies []any, m map[any]any, ps []any, p
 			if alEq(alMapGetOr(m, pnm, nil), alSym("tag0")) {
 				return m
 			} else {
-				ok := xavListFold(
-					func(acc bool, as any) bool {
-						if (!alTruthy(acc)) {
-							return nil
+				st := xavListFold(
+					func(acc any, as any) any {
+						if (!alTruthy(alHead(acc))) {
+							return acc
 						} else {
 							a := func() any { if (pairp(as) && (pi < xavListLen(as))) { return nth(pi, as) }; return nil }()
 							ar := func() any { if symbolp(a) { return xavA64CspRoot(eqv, alStr(a), 16) }; return "" }()
-							return ((symbolp(a) && alEqual(ar, pnm)) || alTruthy(xavA64CspArgTag0P(a, eqv, m)))
+							if (symbolp(a) && alEqual(ar, pnm)) {
+								return acc
+							} else if alTruthy(xavA64CspArgTag0P(a, eqv, m)) {
+								return alCons(true, true)
+							} else {
+								return alCons(nil, nil)
+							}
 						}
 					},
-					true,
+					alCons(true, nil),
 					ies,
 				)
-				if alTruthy(ok) {
+				if (alTruthy(alHead(st)) && alTruthy(alTail(st))) {
 					return alPut(m, pnm, alSym("tag0"))
 				} else {
 					return m
@@ -3315,14 +3324,19 @@ func xavA64CspAirTag0OpP(pi []any, eqv map[any]any, m map[any]any) bool {
 	args := nth(2, pi)
 	if alTruthy(xavA64CspAirTag0P(pi)) {
 		return true
+	} else if (alEqual(op, "l.select") && pairp(args) && (xavListLen(args) == 3)) {
+		return (alTruthy(xavA64CspArgTag0P(nth(1, args), eqv, m)) &&
+			alTruthy(xavA64CspArgTag0P(nth(2, args), eqv, m)))
 	} else if (!(pairp(args) && (xavListLen(args) == 2))) {
 		return nil
 	} else if alTruthy(member(op, []any{"l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"})) {
 		return (alTruthy(xavA64CspArgTag0P(nth(0, args), eqv, m)) &&
 			alTruthy(xavA64CspArgTag0P(nth(1, args), eqv, m)))
-	} else if alEqual(op, "l.mul") {
+	} else if alTruthy(member(op, []any{"l.mul", "l.and"})) {
 		return (alTruthy(xavA64CspArgTag0P(nth(0, args), eqv, m)) ||
 			alTruthy(xavA64CspArgTag0P(nth(1, args), eqv, m)))
+	} else if alEqual(op, "l.shl") {
+		return xavA64CspArgTag0P(nth(0, args), eqv, m)
 	} else {
 		return nil
 	}

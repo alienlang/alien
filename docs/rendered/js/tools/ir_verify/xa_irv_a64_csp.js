@@ -2971,10 +2971,17 @@ function xavA64CspRename(st, pairs, gcs) {
       return mapPut(m, k, rn(t1));
     }), new Map(), al_at(st, 64n)));
     return al_map_fold(((s2, k, nm) => {
+      const cur = ((k >= 0n) ? al_at(s2, k) : al_map_get_or(al_at(s2, 64n), k, sym("unk")));
+      const t1 = xavA64CspTokAdd(cur, nm);
+      const t2 = (
+        (pairp(t1) && al_truthy(xavA64CspTag0P(cur, gcs)) && (!(al_truthy(xavA64CspTag0P(t1, gcs)))))
+          ? cons(sym("f0"), tail(t1))
+          : t1
+      );
       if ((k >= 0n)) {
-        return mapPut(s2, k, xavA64CspTokAdd(al_at(s2, k), nm));
+        return mapPut(s2, k, t2);
       } else {
-        return mapPut(s2, 64n, mapPut(al_at(s2, 64n), k, xavA64CspTokAdd(al_map_get_or(al_at(s2, 64n), k, sym("unk")), nm)));
+        return mapPut(s2, 64n, mapPut(al_at(s2, 64n), k, t2));
       }
     }), s1, hits);
   }
@@ -2982,8 +2989,8 @@ function xavA64CspRename(st, pairs, gcs) {
 
 /**
  * Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
- * and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
- * dropped); any other token unchanged.
+ * and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+ * of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
  */
 // local
 /** @param {ReadonlyMap<unknown, unknown>} gm @param {ReadonlyMap<unknown, unknown>} tm @param {ReadonlyMap<unknown, unknown>} tos @param {ReadonlyMap<unknown, unknown>} gcs @returns {unknown} */
@@ -2994,13 +3001,18 @@ function xavA64CspRenTok(x, gm, tm, tos, gcs) {
   } else if ((ns === null)) {
     return x;
   } else {
-    const r = xavA64CspTmk(head(x), xavListFold(
+    const r0 = xavA64CspTmk(head(x), xavListFold(
       ((acc, nm) => {
         return append(al_map_get_or(gm, nm, null), (tos.has(nm) ? acc : cons(nm, acc)));
       }),
       null,
       ns
     ));
+    const r = (
+      (pairp(r0) && al_truthy(xavA64CspTag0P(x, gcs)) && (!(al_truthy(xavA64CspTag0P(r0, gcs)))))
+        ? cons(sym("f0"), tail(r0))
+        : r0
+    );
     if (((!(al_eq(r, sym("unk")))) &&
       ((!(al_truthy(xavA64CspDpJoinP(x, gcs)))) || al_truthy(xavA64CspDpJoinP(r, gcs))))) {
       return r;

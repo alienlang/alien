@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2033,10 +2033,83 @@ def xa_be_a64_ev_stub_ret_p(ir, os):
     else:
         return xa_be_a64_ev_stub_ret_p(tail(ir), tail(os))
 
+# True when an unmatched stub body starting at `ir`/`os` pushes the frame (`stp-pre 29 30 31 -2`) and ends in a
+# call-free unconditional branch `b`/`b-far` (an out-of-line shrink-wrap prologue bridge).
+# local
+def xa_be_a64_ev_stub_pro_p(ir, os):
+    return (
+        (
+            (
+                (
+                    xa_be_a64_ev_stub_pro_tail_p(tail(ir), tail(os))
+                    if al_equal(head(ir), [sym("stp-pre"), 29, 30, 31, -2])
+                    else None
+                )
+                if (head(os) is None)
+                else None
+            )
+            if pairp(os)
+            else None
+        )
+        if pairp(ir)
+        else None
+    )
+
+# Tail of xa-be-a64-ev-stub-pro-p: all unmatched, no labels or calls, ending in `b`/`b-far`.
+# local
+def xa_be_a64_ev_stub_pro_tail_p(ir, os):
+    if ((ir is None) or (os is None) or (not (head(os) is None))):
+        return None
+    elif al_eq(head(head(ir)), sym("lbl")):
+        return None
+    elif al_truthy(member(head(head(ir)), [sym("bl"), sym("blr")])):
+        return None
+    elif al_truthy(member(head(head(ir)), [sym("b"), sym("b-far")])):
+        return True
+    elif al_truthy(member(head(head(ir)), [sym("brk"), sym("ret"), sym("br")])):
+        return None
+    else:
+        return xa_be_a64_ev_stub_pro_tail_p(tail(ir), tail(os))
+
+# True when some remaining `(lbl _)` in `ir`/`os` already has a non-nil AIR owner (more hot blocks follow).
+# local
+def xa_be_a64_ev_has_hot_lbl_p(ir, os):
+    if ((ir is None) or (os is None)):
+        return None
+    elif (al_eq(head(head(ir)), sym("lbl")) and (not (head(os) is None))):
+        return True
+    else:
+        return xa_be_a64_ev_has_hot_lbl_p(tail(ir), tail(os))
+
+# True when an unmatched stub body starting at `ir` holds only noreturn trap calls followed by `brk` and ends in
+# `brk` (an appended shrink-wrap cold trap stub).
+# local
+def xa_be_a64_ev_stub_trap_p(ir):
+    if (ir is None):
+        return None
+    elif al_eq(head(head(ir)), sym("lbl")):
+        return None
+    elif al_eq(head(head(ir)), sym("brk")):
+        return True
+    elif al_eq(head(head(ir)), sym("blr")):
+        return None
+    elif al_eq(head(head(ir)), sym("bl")):
+        return (
+            (pairp(tail(ir)) and al_eq(head(head(tail(ir))), sym("brk")))
+            if al_truthy(xa_be_a64_csp_ev_noreturn_p(nth(1, head(ir))))
+            else None
+        )
+    elif al_truthy(member(head(head(ir)), [sym("ret"), sym("b"), sym("b-far"), sym("br")])):
+        return None
+    else:
+        return xa_be_a64_ev_stub_trap_p(tail(ir))
+
 # Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 # cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 # label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
-# shrink-wrap exit stubs); `cold-p`: the cold tail began, `stub`: the current stub owner, on `acc`.
+# shrink-wrap exit stubs), and any unmatched out-of-line shrink-wrap prologue bridge, call-free exit stub, or tail trap
+# stub gets its prologue/cold owner even before any cold range; `cold-p`: the cold tail began, `stub`: the current stub
+# owner, on `acc`.
 def xa_be_a64_ev_stubs(ir, os, cold_p, stub, acc, bo):
     if ((ir is None) or (os is None)):
         return reverse(acc)
@@ -2045,14 +2118,20 @@ def xa_be_a64_ev_stubs(ir, os, cold_p, stub, acc, bo):
         lbl_p = al_eq(head(head(ir)), sym("lbl"))
         c1 = (cold_p if al_truthy(cold_p) else (al_at(o, 2) if vecp(o) else None))
         bw = (bo.get(nth(1, head(ir))) if al_truthy(lbl_p) else None)
-        s1 = (None if (not (o is None)) else ((
+        s1 = (None if (not (o is None)) else ([-1, -1, None, 0] if (al_truthy(lbl_p) and al_truthy(xa_be_a64_ev_stub_pro_p(tail(ir), tail(os)))) else ((
             [al_at(bw, 0), al_at(bw, 1), True]
             if (vecp(bw) and
                 (not al_truthy(al_at(bw, 2))) and
                 (al_at(bw, 0) >= 0) and
                 (not al_truthy(xa_be_a64_ev_stub_ret_p(tail(ir), tail(os)))))
             else [-1, -1, True]
-        ) if (al_truthy(c1) and al_truthy(lbl_p)) else stub))
+        ) if (al_truthy(c1) and al_truthy(lbl_p)) else ([-1, -1, True] if (al_truthy(lbl_p) and
+            al_truthy(xa_be_a64_ev_stub_trap_p(tail(ir))) and
+            (not al_truthy(xa_be_a64_ev_has_hot_lbl_p(tail(ir), tail(os))))) else ((
+            [-1, -1, None, 0]
+            if al_truthy(xa_be_a64_ev_has_hot_lbl_p(tail(ir), tail(os)))
+            else [-1, -1, True]
+        ) if (al_truthy(lbl_p) and al_truthy(xa_be_a64_ev_stub_ret_p(tail(ir), tail(os)))) else (None if al_truthy(lbl_p) else stub))))))
         return xa_be_a64_ev_stubs(tail(ir), tail(os), c1, s1, cons((s1 if (vecp(s1) and (o is None)) else o), acc), bo)
 
 # Map `label -> owner` of the first branch with an AIR owner targeting each label of the final instructions `ir`.

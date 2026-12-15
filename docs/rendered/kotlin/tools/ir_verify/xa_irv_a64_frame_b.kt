@@ -5124,7 +5124,18 @@ private fun xavA64GcStepLdx(ins: List<Any?>, st0: List<Any?>): List<Any?> {
                     val em = om.getOrDefault(128L, 0L)
                     (ek < 52L && !((em and xavBit(ek)) == 0L))
                 }))
-        val s1 = xavA64GcUpdGpr(st0, rd, tagP, null, pfP, null, null, 0L, -2L)
+        val keepCi = (rd >= 0L && rd < 31L && !(rd == st0[13]) && (st0[12] and xavBit(rd)) == 0L)
+        val s1 = xavA64GcUpdGpr(
+            st0,
+            rd,
+            tagP,
+            null,
+            pfP,
+            null,
+            null,
+            if (keepCi != null) st0[12] else 0L,
+            if (keepCi != null) st0[13] else -2L
+        )
         val s2 = run {
             when {
                 (isFp != null && w < 16L && sk == 4L && rd >= 0L && rd < 31L) -> {

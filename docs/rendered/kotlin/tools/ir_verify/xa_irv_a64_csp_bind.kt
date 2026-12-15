@@ -1204,7 +1204,7 @@ private fun xavA64CspStepTag0(st: List<Any?>, ins: List<Any?>, d: Any?, vt: Any?
 
 // Propagate edge-renamed SSA names from `dst` back to `src` when predecessor block `p` ends with `(mov-rr dst src)`
 // (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
-private fun xavA64CspEdgeMovSync(st: List<Any?>, v: List<Any?>, cfg: List<Any?>, p: Long): List<Any?> {
+private fun xavA64CspEdgeMovSync(st: List<Any?>, v: List<Any?>, cfg: List<Any?>, p: Long, gcs: Map<Any?, Any?>): List<Any?> {
     val ps = cfg[0][p.toInt()]
     val pe = cfg[1][p.toInt()]
     val k = if (pe > ps && (xavA64CspBrP(v[(pe - 1L).toInt()])) != null) pe - 2L else pe - 1L
@@ -1220,7 +1220,9 @@ private fun xavA64CspEdgeMovSync(st: List<Any?>, v: List<Any?>, cfg: List<Any?>,
             val srct = st[src.toInt()]
             if (pairp(xavA64CspTnames(dt)) &&
                 !(xavA64CspFrameTokP(srct) != null || srct == "clob" || srct == "stale")) {
-                return (st + (src to xavListFold({ t1, nm -> xavA64CspTokAdd(t1, nm) }, srct, xavA64CspTnames(dt))))
+                val t1 = xavListFold({ t0, nm -> xavA64CspTokAdd(t0, nm) }, srct, xavA64CspTnames(dt))
+                val t2 = if (pairp(t1) && xavA64CspTag0P(srct, gcs) && !(xavA64CspTag0P(t1, gcs))) Pair("f0", t1.second) else t1
+                return (st + (src to t2))
             } else {
                 return st
             }
@@ -3075,13 +3077,14 @@ private fun xavA64CspTag0PropLoop(af: List<Any?>, eqv: Map<Any?, Any?>, pm: Map<
             m,
             af[1]
         )
-        val m2 = xavA64CspTag0Phis(af, eqv, pm, m1, 0L, af[6])
+        val m2 = xavA64CspTag0Phis(af, eqv, pm, m1, 1L, af[6])
         return xavA64CspTag0PropLoop(af, eqv, pm, m2, rounds - 1L)
     }
 }
 
-// Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
-// proven tag-000 under `eqv` and `m` as `b1`.
+// Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
+// caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
+// `m` as `tag0`.
 private fun xavA64CspTag0Phis(af: List<Any?>, eqv: Map<Any?, Any?>, pm: Map<Any?, Any?>, m: Map<Any?, Any?>, bi: Long, nb: Long): Map<Any?, Any?> {
     if (bi >= nb) {
         return m
@@ -3099,8 +3102,8 @@ private fun xavA64CspTag0Phis(af: List<Any?>, eqv: Map<Any?, Any?>, pm: Map<Any?
     }
 }
 
-// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
-// when all non-self incoming args are tag-000.
+// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
+// when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
 private fun xavA64CspTag0BlkPhis(eqv: Map<Any?, Any?>, ies: List<Any?>, m: Map<Any?, Any?>, ps: List<Any?>, pi: Long): Map<Any?, Any?> {
     if (ps == null) {
         return m
@@ -3110,20 +3113,30 @@ private fun xavA64CspTag0BlkPhis(eqv: Map<Any?, Any?>, ies: List<Any?>, m: Map<A
             if (m.getOrDefault(pnm, null) == "tag0") {
                 m
             } else {
-                val ok = xavListFold(
-                    { acc: Boolean, `as` ->
-                        if (!acc) {
-                            null
+                val st = xavListFold(
+                    { acc, `as` ->
+                        if (!(acc.first != null)) {
+                            acc
                         } else {
                             val a = if (pairp(`as`) && pi < xavListLen(`as`)) nth(pi, `as`) else null
                             val ar = if (symbolp(a)) xavA64CspRoot(eqv, a.toString(), 16L) else ""
-                            ((symbolp(a) && ar == pnm) || xavA64CspArgTag0P(a, eqv, m))
+                            when {
+                                (symbolp(a) && ar == pnm) -> {
+                                    acc
+                                }
+                                xavA64CspArgTag0P(a, eqv, m) -> {
+                                    Pair(true, true)
+                                }
+                                else -> {
+                                    Pair(null, null)
+                                }
+                            }
                         }
                     },
-                    true,
+                    Pair(true, null),
                     ies
                 )
-                if (ok != null) {
+                if (st.first != null && st.second != null) {
                     (m + (pnm to "tag0"))
                 } else {
                     m
@@ -3157,14 +3170,20 @@ private fun xavA64CspAirTag0OpP(pi: List<Any?>, eqv: Map<Any?, Any?>, m: Map<Any
         xavA64CspAirTag0P(pi) -> {
             return true
         }
+        (op == "l.select" && pairp(args) && xavListLen(args) == 3L) -> {
+            return (xavA64CspArgTag0P(nth(1L, args), eqv, m) && xavA64CspArgTag0P(nth(2L, args), eqv, m))
+        }
         !(pairp(args) && xavListLen(args) == 2L) -> {
             return null
         }
         (member(op, listOf("l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"))) != null -> {
             return (xavA64CspArgTag0P(nth(0L, args), eqv, m) && xavA64CspArgTag0P(nth(1L, args), eqv, m))
         }
-        op == "l.mul" -> {
+        (member(op, listOf("l.mul", "l.and"))) != null -> {
             return (xavA64CspArgTag0P(nth(0L, args), eqv, m) || xavA64CspArgTag0P(nth(1L, args), eqv, m))
+        }
+        op == "l.shl" -> {
+            return xavA64CspArgTag0P(nth(0L, args), eqv, m)
         }
         else -> {
             return null

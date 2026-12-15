@@ -4575,6 +4575,36 @@ fun xavA64PosR1074Cases(): List<Any?> {
             )
         ),
         listOf(
+            "a64-pos-gc-ldur-keep-ci",
+            null,
+            xavA64CspTDump(
+                "xfn_ldci_p",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_ldci_p"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("and-bm", 6L, 0L, 0L, 2L),
+                    listOf("cmp-i", 6L, 0L),
+                    listOf("ldur-x", 2L, 29L, -24L),
+                    listOf("bcond", "ne", ".Lno"),
+                    listOf("ubfm", 2L, 0L, 62L, 61L),
+                    listOf("stur-x", 2L, 29L, -24L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lno"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
+        ),
+        listOf(
             "a64-pos-r1074-sa-find-k48-x19-bl",
             true,
             listOf(
@@ -4768,6 +4798,37 @@ fun xavA64NegR1074Cases(): List<Any?> {
                     listOf("cmp-i", 1L, 0L),
                     listOf("bcond", "ne", ".Lno"),
                     listOf("ldur-x", 0L, 29L, -24L),
+                    listOf("ubfm", 2L, 0L, 62L, 61L),
+                    listOf("stur-x", 2L, 29L, -24L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", ".Lno"),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation"
+        ),
+        listOf(
+            "a64-neg-gc-ldur-clob-ci",
+            null,
+            xavA64CspTDump(
+                "xfn_ldci_n",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_ldci_n"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("and-bm", 6L, 0L, 0L, 2L),
+                    listOf("cmp-i", 6L, 0L),
+                    listOf("ldur-x", 0L, 29L, -24L),
+                    listOf("bcond", "ne", ".Lno"),
                     listOf("ubfm", 2L, 0L, 62L, 61L),
                     listOf("stur-x", 2L, 29L, -24L),
                     listOf("bl", "rt_b_cons"),

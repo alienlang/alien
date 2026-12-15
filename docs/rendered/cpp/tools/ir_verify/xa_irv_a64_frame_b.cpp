@@ -6965,6 +6965,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
       }
     );
+    const auto keep_ci = ((rd >= int64_t{0}) &&
+      (rd < int64_t{31}) &&
+      (!(rd == al_at_c<13>(st0))) &&
+      ((al_at_c<12>(st0) & xav_bit(rd)) == int64_t{0}));
     const auto s1 = xav_a64_gc_upd_gpr(
       st0,
       rd,
@@ -6973,8 +6977,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_truthy(pf_p),
       false,
       nullptr,
-      int64_t{0},
-      int64_t{-2}
+      al_if(al_truthy(keep_ci), [&]() { return al_at_c<12>(st0); }, [&]() { return int64_t{0}; }),
+      al_if(al_truthy(keep_ci), [&]() { return al_at_c<13>(st0); }, [&]() { return int64_t{-2}; })
     );
     const auto s2 = [&]() -> AlVal {
       if (al_truthy(is_fp) &&

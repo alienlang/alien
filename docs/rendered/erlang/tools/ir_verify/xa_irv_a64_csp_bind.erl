@@ -1262,8 +1262,8 @@ xav_a64_csp_step_tag0(St, Ins, D, Vt, Gcs) ->
 %% Propagate edge-renamed SSA names from `dst` back to `src` when predecessor block `p` ends with `(mov-rr dst src)`
 %% (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
 % local
-% -spec xav_a64_csp_edge_mov_sync(list(), list(), list(), integer()) -> list().
-xav_a64_csp_edge_mov_sync(St, V, Cfg, P) ->
+% -spec xav_a64_csp_edge_mov_sync(list(), list(), list(), integer(), map()) -> list().
+xav_a64_csp_edge_mov_sync(St, V, Cfg, P, Gcs) ->
     Ps = al_at(al_at(Cfg, 0), P),
     Pe = al_at(al_at(Cfg, 1), P),
     K = case ((Pe > Ps) andalso al_truthy(xav_a64_csp_br_p(al_at(V, al_wrap((Pe - 1)))))) of
@@ -1291,7 +1291,15 @@ xav_a64_csp_edge_mov_sync(St, V, Cfg, P) ->
                     Srct = al_at(St, Src),
                     case (al_pairp(xav_a64_csp_tnames(Dt)) andalso
                         (not (al_truthy(xav_a64_csp_frame_tok_p(Srct)) orelse (Srct =:= clob) orelse (Srct =:= stale)))) of
-                        true -> al_put(St, Src, xav_list_fold(fun(T1, Nm) -> xav_a64_csp_tok_add(T1, Nm) end, Srct, xav_a64_csp_tnames(Dt)));
+                        true ->
+                            T1 = xav_list_fold(fun(T0, Nm) -> xav_a64_csp_tok_add(T0, Nm) end, Srct, xav_a64_csp_tnames(Dt)),
+                            T2 = case ((is_list(T1) andalso T1 =/= []) andalso
+                                al_truthy(xav_a64_csp_tag0_p(Srct, Gcs)) andalso
+                                (not al_truthy(xav_a64_csp_tag0_p(T1, Gcs)))) of
+                                true -> al_cons(f0, al_cdr(T1));
+                                false -> T1
+                            end,
+                            al_put(St, Src, T2);
                         false -> St
                     end;
                 false -> St
@@ -3196,12 +3204,13 @@ xav_a64_csp_tag0_prop_loop(Af, Eqv, Pm, M, Rounds) ->
                 M,
                 al_at(Af, 1)
             ),
-            M2_1 = xav_a64_csp_tag0_phis(Af, Eqv, Pm, M1, 0, al_at(Af, 6)),
+            M2_1 = xav_a64_csp_tag0_phis(Af, Eqv, Pm, M1, 1, al_at(Af, 6)),
             xav_a64_csp_tag0_prop_loop(Af, Eqv, Pm, M2_1, al_wrap((Rounds - 1)))
     end.
 
-%% Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
-%% proven tag-000 under `eqv` and `m` as `b1`.
+%% Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
+%% caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
+%% `m` as `tag0`.
 % local
 % -spec xav_a64_csp_tag0_phis(list(), map(), map(), map(), integer(), integer()) -> map().
 xav_a64_csp_tag0_phis(Af, Eqv, Pm, M, Bi, Nb) ->
@@ -3223,8 +3232,8 @@ xav_a64_csp_tag0_phis(Af, Eqv, Pm, M, Bi, Nb) ->
             )
     end.
 
-%% Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
-%% when all non-self incoming args are tag-000.
+%% Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
+%% when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
 % local
 % -spec xav_a64_csp_tag0_blk_phis(map(), list(), map(), list(), integer()) -> map().
 xav_a64_csp_tag0_blk_phis(Eqv, Ies, M, Ps, Pi) ->
@@ -3235,9 +3244,9 @@ xav_a64_csp_tag0_blk_phis(Eqv, Ies, M, Ps, Pi) ->
             M1 = case (al_map_get_or(M, Pnm, nil) =:= tag0) of
                 true -> M;
                 false ->
-                    Ok = xav_list_fold(
-                        fun(Acc, As) -> case (not al_truthy(Acc)) of
-                                true -> nil;
+                    St = xav_list_fold(
+                        fun(Acc, As) -> case (not al_truthy(al_car(Acc))) of
+                                true -> Acc;
                                 false ->
                                     A = case ((is_list(As) andalso As =/= []) andalso (Pi < xav_list_len(As))) of
                                         true -> al_nth(Pi, As);
@@ -3248,15 +3257,17 @@ xav_a64_csp_tag0_blk_phis(Eqv, Ies, M, Ps, Pi) ->
                                         false -> ""
                                     end,
                                     case (is_atom(A) andalso (Ar =:= Pnm)) of
-                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                        _ ->
-                                            xav_a64_csp_arg_tag0_p(A, Eqv, M)
+                                        true -> Acc;
+                                        false -> case al_truthy(xav_a64_csp_arg_tag0_p(A, Eqv, M)) of
+                                            true -> al_cons(true, true);
+                                            false -> [nil]
+                                        end
                                     end
                             end end,
-                        true,
+                        [true],
                         Ies
                     ),
-                    case al_truthy(Ok) of
+                    case (al_truthy(al_car(St)) andalso al_truthy(al_cdr(St))) of
                         true -> al_put(M, Pnm, tag0);
                         false -> M
                     end
@@ -3286,21 +3297,33 @@ xav_a64_csp_air_tag0_op_p(Pi, Eqv, M) ->
     Args = al_nth(2, Pi),
     case al_truthy(xav_a64_csp_air_tag0_p(Pi)) of
         true -> true;
-        false -> case (not ((is_list(Args) andalso Args =/= []) andalso (xav_list_len(Args) =:= 2))) of
-            true -> nil;
-            false -> case al_truthy(member(Op, ["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"])) of
-                true -> case al_truthy(xav_a64_csp_arg_tag0_p(al_nth(0, Args), Eqv, M)) of
-                    true ->
-                        xav_a64_csp_arg_tag0_p(al_nth(1, Args), Eqv, M);
-                    false -> nil
-                end;
-                false -> case (Op =:= "l.mul") of
-                    true -> case xav_a64_csp_arg_tag0_p(al_nth(0, Args), Eqv, M) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xav_a64_csp_arg_tag0_p(al_nth(1, Args), Eqv, M)
+        false -> case ((Op =:= "l.select") andalso
+            (is_list(Args) andalso Args =/= []) andalso
+            (xav_list_len(Args) =:= 3)) of
+            true -> case al_truthy(xav_a64_csp_arg_tag0_p(al_nth(1, Args), Eqv, M)) of
+                true ->
+                    xav_a64_csp_arg_tag0_p(al_nth(2, Args), Eqv, M);
+                false -> nil
+            end;
+            false -> case (not ((is_list(Args) andalso Args =/= []) andalso (xav_list_len(Args) =:= 2))) of
+                true -> nil;
+                false -> case al_truthy(member(Op, ["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"])) of
+                    true -> case al_truthy(xav_a64_csp_arg_tag0_p(al_nth(0, Args), Eqv, M)) of
+                        true ->
+                            xav_a64_csp_arg_tag0_p(al_nth(1, Args), Eqv, M);
+                        false -> nil
                     end;
-                    false -> nil
+                    false -> case al_truthy(member(Op, ["l.mul", "l.and"])) of
+                        true -> case xav_a64_csp_arg_tag0_p(al_nth(0, Args), Eqv, M) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                xav_a64_csp_arg_tag0_p(al_nth(1, Args), Eqv, M)
+                        end;
+                        false -> case (Op =:= "l.shl") of
+                            true -> xav_a64_csp_arg_tag0_p(al_nth(0, Args), Eqv, M);
+                            false -> nil
+                        end
+                    end
                 end
             end
         end

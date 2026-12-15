@@ -513,7 +513,7 @@ def xav_a64_csp_in_state(b: int, cfg: list[Any], outs: dict[Any, Any], ax: list[
                                                                     (
                                                                         lambda r:
                                                                             (r if (acc is None) else xav_a64_csp_st_join(acc, r, al_at(ax, 8)))
-                                                                    )((xav_a64_csp_edge_mov_sync(r0, v, cfg, p) if (bid >= 0) else r0))
+                                                                    )((xav_a64_csp_edge_mov_sync(r0, v, cfg, p, al_at(ax, 8)) if (bid >= 0) else r0))
                                                             )((
                                                                     xav_a64_csp_bad_sel_clob(
                                                                         o1,

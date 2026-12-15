@@ -1242,7 +1242,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return o1;
           }
         }();
-        const auto r = al_if((bid >= int64_t{0}), [&]() { return xav_a64_csp_edge_mov_sync(r0, v, cfg, p); }, [&]() { return r0; });
+        const auto r = al_if((bid >= int64_t{0}), [&]() { return xav_a64_csp_edge_mov_sync(r0, v, cfg, p, al_at_c<8>(ax)); }, [&]() { return r0; });
         if (al_is_null(acc)) {
           return r;
         } else {
