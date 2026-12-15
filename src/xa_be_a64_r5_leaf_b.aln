@@ -1,7 +1,7 @@
 ;;; src/xa_be_a64_r5_leaf_b.aln -- AArch64 ARMv8.0 NEON R5 JPEG & Extended Color Leaves (shard B)
 ;;; Pure vanilla Stage-0 English32 ALIEN (xa-r5a-* / xa-a64-r5-* prefix, zero non-tail self-recursion).
 ;;; Placed immediately after src/xa_be_a64_r5_leaf.aln in COMPILER_MODULES so it shares all xa-r5a-* helpers.
-;;; Covers: flt 9/10/11 single-row & RGB420 strip NEON color, flt 16 modes 0..6 baseline/scaled JPEG decode,
+;;; Covers: flt 9/10/11 single-row & RGB420 strip NEON color, flt 16 modes 0..9 baseline/scaled JPEG decode,
 ;;; flt 15 modes 0/1/11/12/13 fused JPEG encode, and top-level xa-a64-r5-media-leaf-ir dispatch.
 
 ;; Shared NEON BT.601 RGB->YCbCr 4-pixel helper (R=v3, G=v4, B=v5 8h -> Y=v28, Cb=v29, Cr=v30 8h).
@@ -156,7 +156,7 @@
     (cons '(sub-i 12 12 16)) (cons '(cbnz 12 ".Lr5a_c11lp"))
     (cons '(add-i 31 31 64)) (cons '(mov-rr 0 17)) (cons '(b ".Lr5a_col_r"))))
 
-;; Helper: emit AArch64 block address & table setup for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray).
+;; Helper: emit AArch64 block address & table setup for flt=16 modes 0..3 (4:2:0), 4 (4:4:4), 5 (4:2:2), 6 (Gray), 7..9 (4:4:4 1/2..1/8).
 (def- xa-r5a-jdec-blk-addr (acc)
   (->> acc
     (cons '(lbl ".Lr5a_jdb_lp"))
@@ -172,16 +172,20 @@
     (cons '(add-i12 2 21 4)) (cons '(str-x 2 31 648))
     (cons '(str-x 21 31 656))
     (cons '(add-i12 2 21 4)) (cons '(add-i 2 2 512)) (cons '(str-x 2 31 664)) (cons '(b ".Lr5a_jdb_go"))
-    ;; Extended modes: 4=4:4:4 (3 blks), 5=4:2:2 (4 blks), 6=Gray (1 blk).
+    ;; Extended modes: 4=4:4:4 (1/1), 5=4:2:2, 6=Gray, 7..9=4:4:4 (1/2,1/4,1/8).
     (cons '(lbl ".Lr5a_jdb_ext"))
-    (cons '(movz 2 8 0)) (cons '(str-x 2 31 752))
     (cons '(cmp-i 9 5)) (cons '(bcond "eq" ".Lr5a_jdb_m5"))
-    (cons '(add-r-lsl 6 19 26 3))
+    (cons '(movz 10 3 0)) (cons '(cmp-i 9 7)) (cons '(bcond "lo" ".Lr5a_jdb_m4"))
+    (cons '(movz 10 9 0)) (cons '(sub-r 10 10 9))
+    (cons '(lbl ".Lr5a_jdb_m4"))
+    (cons '(movz 2 1 0)) (cons '(lslv 2 2 10)) (cons '(str-x 2 31 752))
+    (cons '(lslv 0 26 10)) (cons '(add-r 6 19 0))
     (cons '(cbz 7 ".Lr5a_jdb_y0"))
-    (cons '(add-r-lsl 6 6 1 3))
+    (cons '(lslv 2 1 10)) (cons '(add-r 6 6 2))
     (cons '(cmp-i 7 1)) (cons '(bcond "eq" ".Lr5a_jdb_m41")) (cons '(add-r 6 6 1))
     (cons '(lbl ".Lr5a_jdb_m41")) (cons '(add-r 1 1 1)) (cons '(add-i 7 7 3)) (cons '(b ".Lr5a_jdb_c2"))
     (cons '(lbl ".Lr5a_jdb_m5"))
+    (cons '(movz 2 8 0)) (cons '(str-x 2 31 752))
     (cons '(cmp-i 7 2)) (cons '(bcond "hs" ".Lr5a_jdb_m5c"))
     (cons '(add-r-lsl 6 19 26 4)) (cons '(add-r-lsl 6 6 7 3)) (cons '(b ".Lr5a_jdb_y0"))
     (cons '(lbl ".Lr5a_jdb_m5c"))
@@ -289,7 +293,7 @@
         256 384)
       272 400)))
 
-;; Emit AArch64 NEON `flt 16` Baseline JPEG MCU-row decoder (modes 0..3=4:2:0 1/1..1/8, 4=4:4:4, 5=4:2:2, 6=Gray).
+;; Emit AArch64 NEON `flt 16` Baseline JPEG MCU-row decoder (modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled).
 (def- xa-r5a-jdec-row-onto (acc)
   (let* ((a0 (xa-r5a-jdec-blk-addr (->> acc
                (cons '(lbl ".Lr5a_jdec_row"))
@@ -718,7 +722,7 @@
       (cons '(ldr-x 25 31 560)) (cons '(ldr-x 26 31 568)) (cons '(ldr-x 27 31 576))
       (cons '(add-i 31 31 640)) (cons '(movz 0 1 0)) (cons '(b ".Lr5a_jd_r")))))
 
-;; Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6 & flt 19 bpp=8 8x8 prog IDCT).
+;; Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..9 & flt 19 bpp=8 8x8 prog IDCT).
 (def- xa-r5a-jdec-ir (lbl)
   (reverse (->> (list (list 'lbl lbl)) (cons '(ubfm 15 0 12 63)) (cons '(ubfm 5 0 4 7)) (cons '(ubfm 0 0 0 3))
              (cons '(cmp-i 5 8)) (cons '(bcond "eq" ".Lr5a_jprog_idct")) (cons '(cmp-i 5 2)) (cons '(bcond "ne" ".Lr5a_jd_z"))

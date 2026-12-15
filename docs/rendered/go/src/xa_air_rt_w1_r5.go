@@ -7011,8 +7011,8 @@ func xaAirRtW1r5JpegEncRowExtRoutine() any {
 }
 
 // Checked fused Baseline JPEG Huffman + AVX2/NEON IDCT MCU-row decoder (flt 16).
-// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4, 5 = 4:2:2, 6 = Gray. Writes mode-dependent Y/Cb/Cr planes into
-// dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
+// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4 (1/1), 5 = 4:2:2, 6 = Gray, 7..9 = 4:4:4 (1/2..1/8). Writes mode-dependent
+// Y/Cb/Cr planes into dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
 // (+0 pos, +8 bb, +16 bc, +24..+40 dc0..dc2, +48 completed MCU count, +56 status; send passed in +56 temporarily).
 // On markers, EOF, invalid codes, or dequantized AC (or full-IDCT DC) outside [-1024, 1023] (1x1 skips AC; DC-only clamps),
 // HW rolls back entropy/DC state to the failing MCU boundary and reports progress in +48 (partial pixel stores for
@@ -7095,7 +7095,7 @@ func xaAirRtW1r5JpegDecExtRoutine() any {
 		},
 		[]any{
 			alSym("if"),
-			[]any{alSym("u>"), alSym("mode"), 6},
+			[]any{alSym("u>"), alSym("mode"), 9},
 			[]any{alSym("tailcall"), "rt_prim_oob_val"},
 		},
 		[]any{
@@ -7108,7 +7108,12 @@ func xaAirRtW1r5JpegDecExtRoutine() any {
 						alSym("if"),
 						[]any{alSym("u<="), alSym("mode"), 3},
 						[]any{alSym("-"), 4, alSym("mode")},
-						[]any{alSym("if"), []any{alSym("=="), alSym("mode"), 5}, 4, 3},
+						[]any{
+							alSym("if"),
+							[]any{alSym(">="), alSym("mode"), 7},
+							[]any{alSym("-"), 9, alSym("mode")},
+							[]any{alSym("if"), []any{alSym("=="), alSym("mode"), 5}, 4, 3},
+						},
 					},
 				},
 				[]any{alSym("ms"), alSym("i64"), []any{alSym("shl"), 1, alSym("sh")}},
@@ -7121,18 +7126,13 @@ func xaAirRtW1r5JpegDecExtRoutine() any {
 						[]any{alSym("*"), alSym("pw"), 24},
 						[]any{
 							alSym("if"),
-							[]any{alSym("u<="), alSym("mode"), 3},
-							[]any{alSym("*"), alSym("pw"), []any{alSym("*"), 3, alSym("ms")}},
+							[]any{alSym("=="), alSym("mode"), 5},
+							[]any{alSym("*"), alSym("pw"), 16},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), alSym("mode"), 4},
-								[]any{alSym("*"), alSym("pw"), 24},
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("mode"), 5},
-									[]any{alSym("*"), alSym("pw"), 16},
-									[]any{alSym("*"), alSym("pw"), 8},
-								},
+								[]any{alSym("=="), alSym("mode"), 6},
+								[]any{alSym("*"), alSym("pw"), 8},
+								[]any{alSym("*"), alSym("pw"), []any{alSym("*"), 3, alSym("ms")}},
 							},
 						},
 					},

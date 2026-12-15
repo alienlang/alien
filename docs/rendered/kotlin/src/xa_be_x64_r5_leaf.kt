@@ -8956,7 +8956,7 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
     return a9
 }
 
-// Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray).
+// Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray), 7..9 (4:4:4 1/2..1/8).
 private fun xaR5xJdecBlkAddr(acc: Any?): Any? {
     return xaAsm(
         acc,
@@ -9001,16 +9001,23 @@ private fun xaR5xJdecBlkAddr(acc: Any?): Any? {
         movMr(4L, 560L, 2L),
         jmp("Lr5j_db_go"),
         label("Lr5j_db_ext"),
-        movRi(2L, 8L),
-        movMr(4L, 368L, 2L),
+        movRi(1L, 3L),
         cmpRi(9L, 5L),
         jcc("e", "Lr5j_db_m5"),
-        shlRi(0L, 3L),
+        cmpRi(9L, 7L),
+        jcc("b", "Lr5j_db_m4"),
+        movRi(1L, 9L),
+        subRr(1L, 9L),
+        label("Lr5j_db_m4"),
+        movRi(2L, 1L),
+        shlRcl(2L),
+        movMr(4L, 368L, 2L),
+        shlRcl(0L),
         addRr(6L, 0L),
         cmpRi(7L, 0L),
         jcc("e", "Lr5j_db_y0"),
         movRr(2L, 11L),
-        shlRi(2L, 3L),
+        shlRcl(2L),
         addRr(6L, 2L),
         cmpRi(7L, 1L),
         jcc("e", "Lr5j_db_m41"),
@@ -9020,6 +9027,8 @@ private fun xaR5xJdecBlkAddr(acc: Any?): Any? {
         addRi(7L, 3L),
         jmp("Lr5j_db_c2"),
         label("Lr5j_db_m5"),
+        movRi(2L, 8L),
+        movMr(4L, 368L, 2L),
         cmpRi(7L, 2L),
         jcc("ae", "Lr5j_db_m5c"),
         shlRi(0L, 4L),
@@ -9095,7 +9104,7 @@ private fun xaR5xJdecBlkAddr(acc: Any?): Any? {
     )
 }
 
-// Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray).
+// Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled).
 private fun xaR5xJpegDecRowOnto(acc: Any?): Any? {
     val a0 = xaR5xSt32s(
         xaR5xSt32s(
