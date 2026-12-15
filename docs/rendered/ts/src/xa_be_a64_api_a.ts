@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5146,23 +5146,65 @@ function xaBeA64W256VarIdx(op: unknown, vars: unknown, k: bigint): unknown {
 }
 
 /**
- * True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
- * or the same outside invariant operands to their shared remainder block.
+ * Collect pure header-parameter projections `var-name -> (list 'proj op param-idx dst-ty)` from header instructions
+ * `insts[i..n)` for `l.val.bits` and `l.copy` of a header parameter in `hvs` (e.g. unboxed tagged-IV exit args).
  */
 // local
-function xaBeA64W256ExitsMatchP(as4: unknown, as2: unknown, h4vs: unknown, h2vs: unknown): unknown {
+function xaBeA64W256HdrProj(insts: unknown, i: bigint, n: bigint, hvs: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+    const ds = xaAirInstDsts(ins);
+    const args = xaAirInstArgs(ins);
+    const m1 = (
+      ((al_equal(op, "l.val.bits") || al_equal(op, "l.copy")) &&
+        pairp(ds) &&
+        (tail(ds) === null) &&
+        pairp(args) &&
+        (tail(args) === null))
+        ? (() => {
+          const idx = xaBeA64W256VarIdx(head(args), hvs, 0n);
+          if ((idx >= 0n)) {
+            return mapPut(m, xaAirVDstName(head(ds)), [sym("proj"), op, idx, xaAirVParamType(head(ds))]);
+          } else {
+            return m;
+          }
+        })()
+        : m
+    );
+    return xaBeA64W256HdrProj(insts, al_wrap((i + 1n)), n, hvs, m1);
+  }
+}
+
+/** Canonical exit-operand key relative to header parameters `hvs` and pure header projections `hm`. */
+// local
+function xaBeA64W256ExitKey(op: unknown, hvs: unknown, hm: unknown): unknown {
+  const p = xaBeA64W256VarIdx(op, hvs, 0n);
+  if ((p >= 0n)) {
+    return [sym("param"), p];
+  } else if ((pairp(op) && al_eq(xaAirVOpTag(op), sym("var")) && hm.has(xaAirVOpArg1(op)))) {
+    return (hm.get(xaAirVOpArg1(op)) ?? null);
+  } else {
+    return [sym("inv"), op];
+  }
+}
+
+/**
+ * True when exit argument lists `as4` and `as2` pass the same header-parameter slots (directly or via matching
+ * pure header projections such as `l.val.bits` after IV unboxing) or the same outside invariant operands.
+ */
+// local
+function xaBeA64W256ExitsMatchP(as4: unknown, as2: unknown, h4vs: unknown, h2vs: unknown, h4m: unknown, h2m: unknown): unknown {
   if (((as4 === null) && (as2 === null))) {
     return true;
   } else if (((as4 === null) || (as2 === null))) {
     return null;
+  } else if (al_equal(xaBeA64W256ExitKey(head(as4), h4vs, h4m), xaBeA64W256ExitKey(head(as2), h2vs, h2m))) {
+    return xaBeA64W256ExitsMatchP(tail(as4), tail(as2), h4vs, h2vs, h4m, h2m);
   } else {
-    const p4 = xaBeA64W256VarIdx(head(as4), h4vs, 0n);
-    const p2 = xaBeA64W256VarIdx(head(as2), h2vs, 0n);
-    if (al_truthy((((p4 >= 0n) || (p2 >= 0n)) ? al_bool((p4 === p2)) : al_equal(head(as4), head(as2))))) {
-      return xaBeA64W256ExitsMatchP(tail(as4), tail(as2), h4vs, h2vs);
-    } else {
-      return null;
-    }
+    return null;
   }
 }
 
@@ -5307,11 +5349,15 @@ function xaBeA64W256OneSel(b: bigint, blocks: unknown, blkidx: unknown, predsM: 
       const h2ps = xaAirBlkParams(h2);
       const h4vs = xaAirSroaParamVars(h4ps, null);
       const h2vs = xaAirSroaParamVars(h2ps, null);
+      const h4is = xaAirBlkInsts(h4);
+      const h2is = xaAirBlkInsts(h2);
+      const h4m = xaBeA64W256HdrProj(h4is, 0n, al_len(h4is), h4vs, new Map());
+      const h2m = xaBeA64W256HdrProj(h2is, 0n, al_len(h2is), h2vs, new Map());
       const exOk = (
         (!(ex2 === null))
           ? (
             al_equal(head(jvz), nth(1n, ex2))
-              ? xaBeA64W256ExitsMatchP(tail(jvz), nth(2n, ex2), h4vs, h2vs)
+              ? xaBeA64W256ExitsMatchP(tail(jvz), nth(2n, ex2), h4vs, h2vs, h4m, h2m)
               : null
           )
           : null

@@ -468,12 +468,17 @@
   (let* ((r (q-w4g-rec recs "w4g_chase")) (rows (if r (q-w4g-rows dis (q-r-foff r) (fx+ (q-r-foff r) (q-r-flen r)) nil) nil)))
     (q-chk st (cat target ": W4G w4g_chase fast body carries its accumulator raw (no tagged 0x7fffffff8 mask)")
       (and (pairp rows) (fx= (q-w4g-count rows q-w4g-tagmask-p 0) 0)))))
-;; Size pin (a static instruction count, not the loop-weighted machine cost the selector compares): the `w4g_mix` fast
-;; body, whose loop-raw clone the machine-level choice drops on x86-64, holds no more instructions than the base
+;; Non-NOP instruction predicate (excludes loop-header alignment padding such as nop/nopw/nopl and x86 `cs nopw`).
+(def- q-w4g-non-nop-p (r)
+  (let ((mn (vec-ref r 2)) (ops (s/trim (vec-ref r 3))))
+    (not (or (s/starts-with mn "nop")
+             (and (or (equal mn "cs") (equal mn "data16")) (s/starts-with ops "nop"))))))
+;; Size pin (a static non-NOP instruction count, not the loop-weighted machine cost the selector compares): the `w4g_mix`
+;; fast body, whose loop-raw clone the machine-level choice drops on x86-64, holds no more instructions than the base
 ;; untagging variant's did when the pin was set (111 SysV, 112 Android, 129 Win64, 84 AArch64).
 (def- q-w4g-pin-mixcap (target dis recs st) !io
   (let* ((r (q-w4g-rec recs "w4g_mix")) (rows (if r (q-w4g-rows dis (q-r-foff r) (fx+ (q-r-foff r) (q-r-flen r)) nil) nil))
-         (k (len rows))
+         (k (q-w4g-count rows q-w4g-non-nop-p 0))
          (cap (cond ((equal target "x86-64-pc-windows-msvc") 129) ((equal target "x86-64-linux-android") 112) ((s/starts-with target "x86-64") 111) (t 84))))
     (q-chk st (cat target ": W4G w4g_mix fast body size pin: " (str k) " instructions <= " (str cap) " (base untagging variant)")
       (and (pairp rows) (fx<= k cap)))))
