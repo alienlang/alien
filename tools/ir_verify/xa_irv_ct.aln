@@ -1382,8 +1382,14 @@
                     ((fx= op 257)
                      (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3)
                           (fixnump (nth 4 ins)) (or (fx= (nth 4 ins) 0) (fx= (nth 4 ins) 1))))
+                    ((fx= op 270)
+                     (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3)
+                          (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx<= (nth 4 ins) 31)))
+                    ((fx= op 276)
+                     (and (fx= al 5) (xav-reg-ok-p r2) (xav-reg-ok-p r3)
+                          (fixnump (nth 4 ins)) (fx>= (nth 4 ins) 0) (fx<= (nth 4 ins) 255)))
                     ((or (fx= op 112) (fx= op 155) (fx= op 157) (fx= op 221) (fx= op 223) (fx= op 239)
-                         (fx= op 253) (fx= op 254) (fx= op 255) (fx= op 262) (fx= op 265))
+                         (fx= op 253) (fx= op 254) (fx= op 255) (fx= op 262) (fx= op 265) (fx= op 274) (fx= op 275))
                      (and (fx= al 4) (xav-reg-ok-p r2) (fixnump r3) (fx>= r3 0) (fx<= r3 255)))
                     ((or (fx= op 110) (fx= op 125))
                      (and (or (fx= al 4) (and (fx= al 5) (equal (nth 4 ins) 0))) (xav-reg-ok-p r2) (xav-reg-ok-p r3)))
@@ -1402,7 +1408,7 @@
   (and (not (xcb-simd-vex128-p op ins))
        (or (xcb-simd-three-p op)
            (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                           (list 133 164 165 166 167 173 214 253 254 255 256 265)))))
+                           (list 133 164 165 166 167 173 214 253 254 255 256 265 274 275)))))
 
 ;; Read source abstract values of one validated x86-64 SIMD register op (reading full ymm for 256-bit VEX sources).
 (def xcb-simd-read (st (op i64) (ins list)) -> list
@@ -1412,7 +1418,7 @@
         (v256 (xcb-simd-vex256-p op ins)))
     (cond
       ((or (fx= op 79) (fx= op 259)) (list (xcb-reg st x2)))
-      ((fx= op 132) (list (xcb-ymm st x2)))
+      ((or (fx= op 132) (fx= op 271) (fx= op 272)) (list (xcb-ymm st x2)))
       ((or (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 260)) (list (xcb-reg st (fx+ 16 x2))))
       ((or (fx= op 112) (fx= op 258))
        (list (if (fx= (fxand (nth 3 ins) 1) 0) (xcb-reg st (fx+ 16 x2)) (xcb-yh st x2))))
@@ -1420,7 +1426,7 @@
       ((fx= op 94) (list (xcb-reg st (fx+ 16 x2)) (xcb-reg st d)))
       ((or (fx= op 152) (fx= op 133) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 173) (fx= op 225) (fx= op 226) (fx= op 256))
        (list (xcb-reg st (fx+ 16 x2))))
-      ((or (fx= op 164) (fx= op 214) (fx= op 253) (fx= op 254) (fx= op 255) (fx= op 265)) (list (xcb-ymm st x2)))
+      ((or (fx= op 164) (fx= op 214) (fx= op 253) (fx= op 254) (fx= op 255) (fx= op 265) (fx= op 274) (fx= op 275)) (list (xcb-ymm st x2)))
       ((fx= op 220) (list (xcb-reg st d)))
       ((fx= op 257) (list (xcb-ymm st x2) (xcb-reg st (fx+ 16 (nth 3 ins)))))
       ((xcb-fma-p op)
@@ -1442,7 +1448,7 @@
     (cond
       ((fx= op 91) (xcb-set-flags st (xct-s r) nil))
       ((or (fx= op 80) (fx= op 260)) (xcb-set st x1 (car avs)))
-      ((or (fx= op 84) (fx= op 93) (fx= op 132)) (xcb-set st x1 r))
+      ((or (fx= op 84) (fx= op 93) (fx= op 132) (fx= op 271) (fx= op 272)) (xcb-set st x1 r))
       ((fx= op 94) (xcb-set st d (xct-join (car avs) (nth 1 avs))))
       ((or (fx= op 79) (fx= op 152)) (xcb-set st d (car avs)))
       ((fx= op 259) (xcb-set-ymm st x1 (car avs) (xct-const 0)))
@@ -1473,21 +1479,21 @@
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                   (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
                         194 198 200 201 202 203 208 209 212 213 214 215 216 223 225 226
-                        184 185 262)))
+                        184 185 262 270)))
 
 ;; Fused multiply-add forms, which also read their destination.
 (def xcb-fma-p ((op i64)) -> bool
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 110 125 161 162 175 176 215 216)))
 
-;; Three-operand AVX forms (dst, src1, src2).
+;; Three-register AVX/AVX2 forms (dst, src1, src2[, imm]).
 (def xcb-simd-three-p ((op i64)) -> bool
-  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 249 250 251 252 257 264)))
+  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 249 250 251 252 257 264 268 269 270 273 276)))
 
 ;; Modeled SIMD register opcodes.
 (def xcb-simd-op-p ((op i64)) -> bool
   (or (xcb-simd-float-p op) (xcb-simd-three-p op)
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242 253 254 255 256 258 259 260 265))))
+                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224 239 240 241 242 253 254 255 256 258 259 260 265 271 272 274 275))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher
@@ -2277,7 +2283,79 @@
       (has (xct-rs rb-flr) "unk")
       (equal (xct-so rb-ok) -32)
       (xcb-coord-step-selftest-ok-p c0 st-min st-max7 fmin)
-      (xcb-unop-selftest-ok-p))))
+      (xcb-unop-selftest-ok-p)
+      (xcb-avx2-268-276-selftest-ok-p c0 st-min))))
+
+;; True when every instruction in xs steps cleanly under xcb-step and propagates secret taint into both lanes of ymm[3].
+(def- xcb-avx2-all-sec-ymm-p ((c0 xai-cfg-map) st (xs list) (idx i64)) -> bool
+  (if (null xs)
+    t
+    (bind (c1 s1 k1 t1) (xcb-step c0 st (car xs) idx)
+      (and (null (get c1 "viol")) (fx= k1 0) (null t1)
+           (xct-s (xcb-reg s1 19)) (xct-s (xcb-yh s1 3))
+           (xcb-avx2-all-sec-ymm-p c0 st (cdr xs) (fx+ idx 1))))))
+
+;; True when every instruction in xs steps cleanly under xcb-step and clears both 128-bit lanes of ymm[8] to public.
+(def- xcb-avx2-all-clear-p ((c0 xai-cfg-map) st (xs list) (idx i64)) -> bool
+  (if (null xs)
+    t
+    (bind (c1 s1 k1 t1) (xcb-step c0 st (car xs) idx)
+      (and (null (get c1 "viol")) (fx= k1 0) (null t1)
+           (not (xct-s (xcb-reg s1 24))) (not (xct-s (xcb-yh s1 8)))
+           (xcb-avx2-all-clear-p c0 st (cdr xs) (fx+ idx 1))))))
+
+;; True when every instruction in xs fails closed with violation needle, control code want-k, nil target, and either
+;; unchanged state (want-k=3 operand error) or both lanes of ymm[8] tainted (want-k=0 secret FP sink).
+(def- xcb-avx2-all-fail-p ((c0 xai-cfg-map) st (xs list) (idx i64) (want-k i64) (needle str)) -> bool
+  (if (null xs)
+    t
+    (bind (c1 s1 k1 t1) (xcb-step c0 st (car xs) idx)
+      (let ((vs (get c1 "viol"))
+            (st-ok (if (fx= want-k 3) (eq s1 st) (and (xct-s (xcb-reg s1 24)) (xct-s (xcb-yh s1 8))))))
+        (and (pairp vs) (fx= k1 want-k) (null t1) st-ok (fx>= (string-find (car vs) needle 0) 0)
+             (xcb-avx2-all-fail-p c0 st (cdr xs) (fx+ idx 1) want-k needle))))))
+
+;; Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
+;; 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+(def- xcb-avx2-268-276-selftest-ok-p ((c0 xai-cfg-map) st0) -> bool
+  (let* ((p0 (xct-const 0))
+         (lo0 (xct-const 42))
+         (hi0 (xct-const 99))
+         (lo1 (xct-const 77))
+         (hi1 (xct-sec))
+         (st-sec (xcb-set-ymm (xcb-set-ymm (xcb-set-ymm (xcb-set-ymm st0 0 lo0 hi0) 1 p0 hi1) 2 p0 p0) 3 p0 p0))
+         (st-lo (xcb-set-ymm (xcb-set-ymm st0 3 hi1 p0) 2 p0 p0))
+         (st-pub (xcb-set (xcb-set-ymm (xcb-set-ymm (xcb-set-ymm (xcb-set-ymm st0 0 lo1 hi1) 1 p0 p0) 2 p0 p0) 8 hi1 hi1) 0 hi1))
+         (sec-ops (list (list 268 3 1 2) (list 268 3 2 1) (list 269 3 1 2) (list 269 3 2 1)
+                        (list 273 3 1 2) (list 273 3 2 1) (list 274 3 1 7) (list 275 3 1 5)
+                        (list 276 3 1 2 170) (list 276 3 2 1 170)))
+         (pub-clear (list (list 268 8 1 2) (list 269 8 1 2) (list 270 8 1 2 0) (list 270 8 1 2 31)
+                          (list 273 8 1 2) (list 274 8 1 0) (list 274 8 1 255) (list 275 8 1 0) (list 275 8 1 255)
+                          (list 276 8 1 2 0) (list 276 8 1 2 255)))
+         (bad-ops (list (list 268 -1 1 2) (list 268 16 1 2) (list 268 1.0 1 2) (list 268 8 -1 2) (list 268 8 1) (list 268 8 1 2 0)
+                        (list 269 8 nil 2) (list 269 8 1 16) (list 269 8 1)
+                        (list 270 8 16 2 1) (list 270 8 1.0 2 1) (list 270 8 1 16 1) (list 270 8 1 2 -1) (list 270 8 1 2 32)
+                        (list 270 8 1 2 1.0) (list 270 8 1 2 nil) (list 270 8 1 2) (list 270 8 1 2 1 0)
+                        (list 271 -1 1) (list 271 16 1) (list 271 nil 1) (list 271 0 1 2)
+                        (list 272 0 -1) (list 272 0 16) (list 272 0 1.0) (list 272 0)
+                        (list 273 8 16 2) (list 273 8 1) (list 273 8 1 2 0)
+                        (list 274 8 16 7) (list 274 8 1 -1) (list 274 8 1 256) (list 274 8 1 1.0) (list 274 8 1 nil) (list 274 8 1) (list 274 8 1 7 0)
+                        (list 275 8 -1 5) (list 275 8 1.0 5) (list 275 8 1 -1) (list 275 8 1 256) (list 275 8 1 1.0) (list 275 8 1) (list 275 8 1 7 0)
+                        (list 276 8 16 2 170) (list 276 8 nil 2 170) (list 276 8 1 16 170) (list 276 8 1 2 -1) (list 276 8 1 2 256)
+                        (list 276 8 1 2 1.0) (list 276 8 1 2 nil) (list 276 8 1 2) (list 276 8 1 2 170 0))))
+    (bind (c1 s1 k1 t1) (xcb-step c0 st-sec (list 271 0 1) 0)
+      (bind (c2 s2 k2 t2) (xcb-step c0 st-sec (list 272 0 1) 1)
+        (bind (c3 s3 k3 t3) (xcb-step c0 st-pub (list 271 0 1) 2)
+          (bind (c4 s4 k4 t4) (xcb-step c0 st-pub (list 272 0 1) 3)
+            (and (null (get c1 "viol")) (fx= k1 0) (null t1) (xct-s (xcb-reg s1 0)) (equal (xcb-reg s1 16) lo0) (equal (xcb-yh s1 0) hi0)
+                 (null (get c2 "viol")) (fx= k2 0) (null t2) (xct-s (xcb-reg s2 0)) (equal (xcb-reg s2 16) lo0) (equal (xcb-yh s2 0) hi0)
+                 (null (get c3 "viol")) (fx= k3 0) (null t3) (not (xct-s (xcb-reg s3 0))) (equal (xcb-reg s3 16) lo1) (equal (xcb-yh s3 0) hi1)
+                 (null (get c4 "viol")) (fx= k4 0) (null t4) (not (xct-s (xcb-reg s4 0))) (equal (xcb-reg s4 16) lo1) (equal (xcb-yh s4 0) hi1)
+                 (xcb-avx2-all-sec-ymm-p c0 st-sec sec-ops 10)
+                 (xcb-avx2-all-clear-p c0 st-pub pub-clear 30)
+                 (xcb-avx2-all-fail-p c0 st-sec (list (list 270 8 1 2 1) (list 270 8 2 1 0)) 50 0 "floating-point MIR opcode 270")
+                 (xcb-avx2-all-fail-p c0 st-lo (list (list 270 8 3 2 31)) 52 0 "floating-point MIR opcode 270")
+                 (xcb-avx2-all-fail-p c0 st-pub bad-ops 60 3 "invalid x86-64 SIMD operand"))))))))
 
 ;; Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.
 (def- xcb-unop-selftest-ok-p () -> bool
