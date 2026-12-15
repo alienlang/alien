@@ -34311,8 +34311,29 @@ static bool rt_vit_bf16_bad_splitk(const struct RtCublasLt *lt, const RtLtAlgo *
         return true;
     return red != (uint32_t)RT_LT_RED_COMPUTE_TYPE;
 }
+static bool rt_vit_force_splitk_test(const VtGemmEntry *e) {
+    const char *env = getenv("ALIEN_ML_VIT_FORCE_SPLITK_TEST");
+    return env && env[0] == '1' && e->out_dt == DT_BF16 && e->k >= 2048;
+}
+static int32_t rt_vit_algo_splitk(const struct RtCublasLt *lt, const RtLtAlgo *algo, uint32_t *red_out) {
+    if (!lt || !lt->algo_cfg_get) return -1;
+    int32_t sk = 0;
+    size_t sz = 0;
+    if (lt->algo_cfg_get(algo, RT_LT_ALGO_SPLITK_NUM, &sk, sizeof(sk), &sz) != CUBLAS_STATUS_SUCCESS ||
+        sz != sizeof(sk))
+        return -1;
+    if (red_out) {
+        uint32_t red = 0;
+        sz = 0;
+        if (lt->algo_cfg_get(algo, RT_LT_ALGO_REDUCTION_SCHEME, &red, sizeof(red), &sz) != CUBLAS_STATUS_SUCCESS ||
+            sz != sizeof(red))
+            return -1;
+        *red_out = red;
+    }
+    return sk;
+}
 static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d,
-                              CUdeviceptr ws, CUevent ev0, CUevent ev1, float *best) {
+                              CUdeviceptr ws, CUevent ev0, CUevent ev1, float *best, bool force_sk) {
     struct RtCublasLt *lt = st->cublaslt;
     const char *env = getenv("ALIEN_ML_VIT_GEMM_SWEEP");
     if ((e->dt != DT_F32 && e->dt != DT_BF16) || (env && env[0] == '0') || !lt->lib || !lt->algo_check ||
@@ -34364,6 +34385,7 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
                     for (int sw = 0; sw <= (swz ? 1 : 0) && !stop; ++sw)
                         for (uint32_t red = 1; red <= 2 && !stop; ++red) {
                             int sk = splits[si];
+                            if (force_sk && sk <= 1) continue;
                             if (sk > 1 && (!splitk || !(red_mask & red))) continue;
                             if (sk > 1 && e->out_dt == DT_BF16 && red != (uint32_t)RT_LT_RED_COMPUTE_TYPE) continue;
                             if (sk == 1 && red != 1) continue;
@@ -34429,10 +34451,12 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: no cuBLASLt heuristic for %dx%dx%d (status %d)", e->m, e->n, e->k, (int)s);
         return false;
     }
+    const bool force_sk = rt_vit_force_splitk_test(e);
     /* Ramp GPU clocks to steady boost before timing candidate 0 (avoids cold-clock bias after weight I/O). */
     for (int i = 0; i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
-            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt))
+            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt) ||
+            (force_sk && rt_vit_algo_splitk(lt, &cand[i].algo, NULL) < 2))
             continue;
         for (int r = 0; r < 12; ++r)
             (void)rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws);
@@ -34442,7 +34466,8 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
     float best = INFINITY;
     for (int i = 0; i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
-            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt))
+            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt) ||
+            (force_sk && rt_vit_algo_splitk(lt, &cand[i].algo, NULL) < 2))
             continue;
         float ms = rt_vit_gemm_time(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws, ev0, ev1, 7, 0.f);
         if (ms < best) {
@@ -34451,12 +34476,22 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
             e->algo_ws = cand[i].workspace_size;
         }
     }
-    if (isfinite(best)) rt_vit_gemm_sweep(st, e, a, b, d, ws, ev0, ev1, &best);
+    if (isfinite(best) || force_sk) rt_vit_gemm_sweep(st, e, a, b, d, ws, ev0, ev1, &best, force_sk);
     st->cu.cuEventDestroy_v2(ev0);
     st->cu.cuEventDestroy_v2(ev1);
     if (!isfinite(best)) {
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: no runnable cuBLASLt candidate for %dx%dx%d", e->m, e->n, e->k);
         return false;
+    }
+    if (force_sk) {
+        uint32_t red = 0;
+        int32_t sk = rt_vit_algo_splitk(lt, &e->algo, &red);
+        if (sk < 2 || red != (uint32_t)RT_LT_RED_COMPUTE_TYPE) {
+            VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: forced split-K proof failed (sk=%d red=%u)", sk, red);
+            return false;
+        }
+        fprintf(stderr, "[VIT_SPLITK_PROOF] M=%d N=%d K=%d splitK=%d red=%u\n", e->m, e->n, e->k, sk, red);
+        fflush(stderr);
     }
     e->ms = best;
     return true;
