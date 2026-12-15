@@ -351,6 +351,17 @@
       (must (xf/xf-bias-act! sess d1 bias nil d1 197 256 0) "bias")
       (vit! sess "VIT_GEMM" (list (str a) (str b) (str d2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "bias"))
       (near "VIT_GEMM (bias epilogue) vs XFORM_GEMM + bias" (down! sess d2) (down! sess d1) (fx* 197 256) 0.00001)
+      (let* ((ab (must (cg/cg-alloc! sess "bf16" (fx* 197 128)) "ab"))
+             (bb (must (cg/cg-alloc! sess "bf16" (fx* 256 128)) "bb"))
+             (r1 (must (cg/cg-alloc! sess "f32" (fx* 197 256)) "r1"))
+             (r2 (must (cg/cg-alloc! sess "f32" (fx* 197 256)) "r2")))
+        (must (xf/xf-cast! sess a ab (fx* 197 128)) "cab")
+        (must (xf/xf-cast! sess b bb (fx* 256 128)) "cbb")
+        (must (xf/xf-gemm! sess ab bb r1 1 197 256 128 nil t -1 -1 -1 -1 -1 -1 1.0 0.0) "xf-mixed")
+        (vit! sess "VIT_GEMM" (list (str ab) (str bb) (str r2) "0" "0" (str ws) "197" "256" "128" "0" "1" "none"))
+        (near "VIT_GEMM (bf16xbf16->f32) vs XFORM_GEMM" (down! sess r2) (down! sess r1) (fx* 197 256) 0.001)
+        (check "VIT_GEMM rejects mixed bf16->f32 with bias epilogue"
+               (rejects sess "VIT_GEMM" (list (str ab) (str bb) (str r2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "bias"))))
       (check "VIT_GEMM rejects an unaligned operand"
              (rejects sess "VIT_GEMM" (list (xf/xf-at a 1) (str b) (str d2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "bias")))
       (check "VIT_GEMM rejects an unaligned workspace"
