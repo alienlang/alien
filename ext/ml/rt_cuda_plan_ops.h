@@ -5121,7 +5121,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
         if (st->cu.is_capturing || !rt_cublaslt_init(st, eb, sizeof(eb))) return 0;
     }
     struct RtCublasLt *lt = st->cublaslt;
-    rt_cublaslt_reap_retired(st);
+    if (lt && lt->reap_pending) rt_cublaslt_reap_retired(st);
     /* CR11-W1: zero-stall route (ALIEN_ML_SYM_GEMM / ALIEN_ML_LT_NO_STALL_CACHE) before any cold preparation. */
     key = rt_lt_packed_defaults(key);
     int sym = rt_lt_sym_route(st, key, false, (RtSlot *)a, (RtSlot *)b, out, (RtSlot *)bias, NULL,

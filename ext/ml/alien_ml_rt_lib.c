@@ -200,6 +200,19 @@ enum { FFI_FORK_NONE = 0, FFI_FORK_ABANDONED = 1, FFI_FORK_UNUSABLE = 2, FFI_FOR
 static int g_ffi_fork_state = FFI_FORK_NONE;
 static pthread_once_t g_ffi_atfork_once = PTHREAD_ONCE_INIT;
 
+/* Inherited parent context allocations stashed by ffi_atfork_child (async-signal-safe)
+ * and reclaimed on normal post-fork entry or library unload without calling GPU APIs. */
+typedef struct {
+    RtState *st;
+    char *line;
+    char *req;
+    char *resp;
+} FfiAbandonedCtx;
+static FfiAbandonedCtx g_ffi_abandoned[RT_FFI_MAX_CONTEXTS];
+static int g_ffi_abandoned_n = 0;
+static FfiPinnedEntry *g_ffi_abandoned_pinned = NULL;
+static size_t g_ffi_abandoned_pinned_len = 0;
+
 /* Takes the entry-point mutex and marks this thread as inside a call. */
 static void ffi_lock(void) {
     pthread_mutex_lock(&g_ffi_mu);
@@ -257,6 +270,34 @@ static void ffi_atfork_child(void) {
         memcpy(&g_rt_sigbus_mu, &fresh, sizeof(fresh));
         g_ffi_fork_state = FFI_FORK_UNUSABLE;
     }
+    /* No other threads survive fork() in the child: reset in-flight handler counts so
+     * exit-time rt_sigbus_fini() never spins on a dead parent thread's handler frame. */
+    atomic_store_explicit(&g_rt_sigbus_in_flight, 0, memory_order_relaxed);
+    g_rt_sigbus_tls_depth = 0;
+    if (pthread_mutex_trylock(&g_rt_pg_sess_mu) == 0) {
+        pthread_mutex_unlock(&g_rt_pg_sess_mu);
+    } else {
+        memcpy(&g_rt_pg_sess_mu, &fresh, sizeof(fresh));
+        g_ffi_fork_state = FFI_FORK_UNUSABLE;
+    }
+    if (g_ackpt.mu_init) {
+        if (pthread_mutex_trylock(&g_ackpt.mu) == 0) {
+            bool busy = g_ackpt.writer_busy;
+            pthread_mutex_unlock(&g_ackpt.mu);
+            if (busy) g_ffi_fork_state = FFI_FORK_UNUSABLE;
+        } else {
+            memcpy(&g_ackpt.mu, &fresh, sizeof(fresh));
+            g_ffi_fork_state = FFI_FORK_UNUSABLE;
+        }
+    }
+#ifndef RT_STATE_HAS_SAFETENSORS
+    if (pthread_mutex_trylock(&g_rt_st_mu) == 0) {
+        pthread_mutex_unlock(&g_rt_st_mu);
+    } else {
+        memcpy(&g_rt_st_mu, &fresh, sizeof(fresh));
+        g_ffi_fork_state = FFI_FORK_UNUSABLE;
+    }
+#endif
     g_ffi_ctx_swapped = false; /* the forking call's CUDA binding state does not carry into the child */
     g_ffi_prev_known = false;
     g_ffi_prev_ctx = NULL;
@@ -274,12 +315,23 @@ static void ffi_atfork_child(void) {
                 g_ffi_fork_state = FFI_FORK_VULKAN;
             }
 #endif
+            if (g_ffi_abandoned_n < RT_FFI_MAX_CONTEXTS) {
+                FfiAbandonedCtx *a = &g_ffi_abandoned[g_ffi_abandoned_n++];
+                a->st = g_ffi_ctxs[i].st;
+                a->line = g_ffi_ctxs[i].line;
+                a->req = g_ffi_ctxs[i].req;
+                a->resp = g_ffi_ctxs[i].resp;
+            }
             memset(&g_ffi_ctxs[i], 0, sizeof(g_ffi_ctxs[i]));
         }
         if (g_ffi_fork_state == FFI_FORK_NONE) g_ffi_fork_state = FFI_FORK_ABANDONED;
         g_ffi_live_count = 0;
         g_ffi_singleton_live = false;
         g_ffi_live = NULL;
+    }
+    if (g_ffi_pinned != NULL && g_ffi_abandoned_pinned == NULL) {
+        g_ffi_abandoned_pinned = g_ffi_pinned;
+        g_ffi_abandoned_pinned_len = g_ffi_pinned_len;
     }
     g_ffi_pinned = NULL;
     g_ffi_pinned_len = 0;
@@ -315,9 +367,10 @@ static RtFfiState *ffi_handle_for(uint64_t sid) {
 /* Makes this library permanent (RTLD_NODELETE): called once a DLPack deleter pointer has escaped to a
  * consumer, or when another SIGBUS handler may chain into ours, since either may run after every other
  * reference to the library was dlclose'd. A no-op when the runtime is linked into an executable. */
+static _Atomic bool g_ffi_dso_pinned = false;
+
 static void ffi_pin_library(void) {
-    static _Atomic bool pinned = false;
-    if (atomic_exchange(&pinned, true)) return;
+    if (atomic_exchange_explicit(&g_ffi_dso_pinned, true, memory_order_acq_rel)) return;
     void (*fn)(void) = ffi_pin_library;
     void *addr = NULL;
     memcpy(&addr, &fn, sizeof(addr));
@@ -628,16 +681,68 @@ RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *handle) {
     return id;
 }
 
-/* Releases the process-wide registry entries a fork() child inherited from its abandoned runtime (columnar
- * readers, ANN indexes, dynamic embedding tables, CPU_WPACK weight packs, batch scratch, process groups), so
- * a runtime created in the child starts empty. They are this process's private copies; NCCL communicators
- * are dropped without calling NCCL (a forked child cannot use the parent's CUDA context). */
+/* Reclaims pure-CPU heap allocations of inherited parent FFI contexts in a fork() child without
+ * calling CUDA/Vulkan/Metal driver APIs, joining dead parent threads, or unlinking parent files. */
+static void ffi_fork_drop_abandoned_ctxs(void) {
+    for (int k = 0; k < g_ffi_abandoned_n; ++k) {
+        FfiAbandonedCtx *a = &g_ffi_abandoned[k];
+        free(a->line);
+        free(a->req);
+        free(a->resp);
+        RtState *st = a->st;
+        if (st != NULL) {
+            for (int i = 1; i < RT_MAX_SLOTS; ++i) {
+                RtSlot *s = &st->slots[i];
+                if (!s->in_use) continue;
+                if (s->dl_pin && !s->is_cuda) rt_dl_detach(st, s);
+                if (s->is_mmap) {
+                    if (s->host_ptr && s->alloc_bytes > 0) munmap(s->host_ptr, s->alloc_bytes);
+                } else if (!s->is_external && !s->arena_owned && !s->is_metal && s->host_ptr) {
+                    free(s->host_ptr);
+                }
+                s->host_ptr = NULL;
+                s->in_use = false;
+            }
+            rt_plans_fork_drop_all(st);
+            rt_hybrid_tbe_fork_drop(st);
+            rt_tbe_scratch_free(st);
+            rt_qgemm_scratch_free(st);
+            rt_qd_scratch_free(st);
+            rt_hstu_scratch_free(st);
+            rt_host_pool_drain(st);
+            free(st->ext_defers);
+            free(st->pool.core);
+            if (st->dir_fd >= 0) close(st->dir_fd);
+            if (st->lock_fd >= 0) close(st->lock_fd);
+            free(st);
+        }
+        memset(a, 0, sizeof(*a));
+    }
+    g_ffi_abandoned_n = 0;
+    if (g_ffi_abandoned_pinned != NULL) {
+        for (size_t i = 0; i < g_ffi_abandoned_pinned_len; ++i) {
+            if (!g_ffi_abandoned_pinned[i].is_cu_host) free(g_ffi_abandoned_pinned[i].ptr);
+        }
+        free(g_ffi_abandoned_pinned);
+        g_ffi_abandoned_pinned = NULL;
+        g_ffi_abandoned_pinned_len = 0;
+    }
+}
+
+/* Releases the process-wide registry entries and CPU-only inherited context allocations a fork() child
+ * inherited from its abandoned runtime (columnar readers, ANN indexes, dynamic embedding tables,
+ * CPU_WPACK weight packs, batch scratch, safetensors side-tables, PathGuard session entries, async
+ * checkpoint state, and process groups), without invoking GPU APIs or unlinking parent files. */
 static void ffi_fork_drop_inherited(void) {
     pq_cleanup();
     rt_ann_release_all();
     rt_wpack_release_state(NULL);
     rt_dyn_emb_release_all();
     rt_batch_scratch_free();
+    rt_safetensors_fork_drop_all();
+    rt_pg_fork_drop_all();
+    rt_async_ckpt_fork_drop_all();
+    ffi_fork_drop_abandoned_ctxs();
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         RtDistGroup *pg = &g_dist_groups[i];
         if (!pg->active) continue;
@@ -970,7 +1075,9 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     }
     /* Uninstall SIGBUS guard once the last live session closes and all pool threads are joined. */
     if (g_ffi_live_count == 0) {
-        if (!rt_sigbus_uninstall()) ffi_pin_library();
+        if (!rt_sigbus_uninstall_and_drain(atomic_load_explicit(&g_ffi_dso_pinned, memory_order_acquire))) {
+            ffi_pin_library();
+        }
     }
     ffi_unlock();
     ffi_run_ext_defers(defers, n_defers);
@@ -1201,7 +1308,7 @@ __attribute__((noinline)) static void ffi_host_copy(FfiHostCopy kind, void *dst,
  * SIGBUS kill the host process. */
 static bool ffi_host_copy_guarded(FfiHostCopy kind, void *dst, const void *src, size_t nbytes) {
     if (nbytes == 0) return true;
-    rt_sigbus_init();
+    if (!rt_sigbus_init()) return false;
     volatile bool ok = false;
     RT_SIGBUS_TRY_BEGIN()
         ffi_host_copy(kind, dst, src, nbytes);
@@ -2730,7 +2837,11 @@ sync_err:
 __attribute__((destructor)) static void ffi_library_fini(void) {
     if (g_ffi_fork_state == FFI_FORK_UNUSABLE || g_ffi_fork_state == FFI_FORK_VULKAN) return;
     if (pthread_mutex_trylock(&g_ffi_mu) != 0) return;
-    (void)rt_sigbus_uninstall();
+    if (g_ffi_fork_state == FFI_FORK_ABANDONED) {
+        ffi_fork_drop_inherited();
+        g_ffi_fork_state = FFI_FORK_NONE;
+    }
+    (void)rt_sigbus_fini();
     pthread_mutex_unlock(&g_ffi_mu);
 }
 
@@ -3668,6 +3779,1281 @@ static bool st_runtime_fault(RtFfiState *st) {
     return ok;
 }
 
+static volatile sig_atomic_t g_st_mask_hits = 0;
+static volatile sig_atomic_t g_st_mask_usr1_blocked = 0;
+
+/* Returning host SIGBUS handler that checks whether host sa_mask blocked SIGUSR1 on entry. */
+static void st_host_bus_mask_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)si;
+    (void)uc;
+    sigset_t m;
+    sigemptyset(&m);
+    if (sigprocmask(SIG_SETMASK, NULL, &m) == 0 && sigismember(&m, SIGUSR1) == 1)
+        g_st_mask_usr1_blocked = 1;
+    g_st_mask_hits++;
+}
+
+static volatile sig_atomic_t g_st_repl_bus_hits = 0;
+
+static void st_replacement_host_bus(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)si;
+    (void)uc;
+    g_st_repl_bus_hits = g_st_repl_bus_hits + 1;
+}
+
+/* Verifies in-process FFI SAFETENSORS_OPEN/LOAD/CLOSE, per-owner RtState & PathGuard cleanup,
+ * rt_st_guarded_copy[_rows] SIGBUS recovery, host sa_mask chaining, rt_lt_tune_scratch_cap(),
+ * and fork() child drop of inherited safetensors FDs / side-table capacity (all 64 contexts). */
+static void st_safetensors_sigbus(void) {
+    struct sigaction host, saved, cur;
+    memset(&host, 0, sizeof(host));
+    host.sa_sigaction = st_host_bus_handler;
+    host.sa_flags = SA_SIGINFO;
+    sigemptyset(&host.sa_mask);
+    sigaction(SIGBUS, &host, &saved);
+
+    char path[PATH_MAX];
+    st_tmp_path(path, sizeof(path), "stffi");
+    int fd = mkstemp(path);
+    st_check(fd >= 0, "ST-FFI create temp safetensors file");
+    if (fd >= 0) {
+        const char *hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}";
+        uint64_t hlen = (uint64_t)strlen(hdr);
+        const float vals[6] = {1.25f, -2.5f, 3.75f, 4.0f, 5.5f, -6.25f};
+        bool w_ok = write(fd, &hlen, 8) == 8 && write(fd, hdr, hlen) == (ssize_t)hlen &&
+                    write(fd, vals, sizeof(vals)) == (ssize_t)sizeof(vals);
+        close(fd);
+        st_check(w_ok, "ST-FFI write minimal safetensors");
+
+        RtFfiState *s1 = alien_ml_ffi_gpu_create("cpu", 0, 2);
+        RtFfiState *s2 = alien_ml_ffi_gpu_create("cpu", 0, 2);
+        st_check(s1 != NULL && s2 != NULL, "ST-FFI create two contexts");
+        if (s1 && s2) {
+            char line[PATH_MAX + 64], out[512];
+            uint64_t n = 0;
+            /* Create a real relative file in CWD and verify PathGuard rejects it when no session dir is bound,
+             * and rejects traversal paths (../) even when an existing target file exists on disk. */
+            char rel_name[64];
+            snprintf(rel_name, sizeof(rel_name), "st_ffi_rel_%ld.safetensors", (long)getpid());
+            int rfd = open(rel_name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            bool rel_made = rfd >= 0 && write(rfd, &hlen, 8) == 8 &&
+                            write(rfd, hdr, (size_t)hlen) == (ssize_t)hlen &&
+                            write(rfd, vals, sizeof(vals)) == (ssize_t)sizeof(vals);
+            if (rfd >= 0) close(rfd);
+            st_check(rel_made, "ST-FFI create real relative file in CWD");
+            snprintf(line, sizeof(line), "V1 1 SAFETENSORS_OPEN %s", rel_name);
+            st_check(st_rpc(s1, line, out, sizeof(out), &n) == RT_FFI_OK &&
+                     strstr(out, "ERR_") != NULL,
+                     "ST-FFI existing relative file rejected without session dir");
+            snprintf(line, sizeof(line), "V1 1 SAFETENSORS_OPEN ../%s", rel_name);
+            st_check(st_rpc(s1, line, out, sizeof(out), &n) == RT_FFI_OK &&
+                     strstr(out, "ERR_") != NULL,
+                     "ST-FFI traversal path rejected by PathGuard");
+            unlink(rel_name);
+            snprintf(line, sizeof(line), "V1 2 SAFETENSORS_OPEN %s", path);
+            uint64_t fid1 = st_op(s1, line);
+            uint64_t fid2 = st_op(s2, line);
+            st_check(fid1 != 0 && fid2 != 0, "ST-FFI open in two contexts");
+            snprintf(line, sizeof(line), "V1 3 SAFETENSORS_LOAD %" PRIu64 " w f32", fid1);
+            uint64_t h1 = st_op(s1, line);
+            st_check(h1 != 0, "ST-FFI load in s1");
+            sigaction(SIGBUS, NULL, &cur);
+            st_check((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == rt_sigbus_handler,
+                     "ST-FFI SAFETENSORS_LOAD uses chaining rt_sigbus_handler");
+            st_check(st_host_fault(), "ST-FFI unarmed host SIGBUS chains after SAFETENSORS_LOAD");
+
+            /* Direct SIGBUS fault probe on rt_st_guarded_copy & rt_st_guarded_copy_rows (fail-closed). */
+            char bpath[PATH_MAX];
+            st_tmp_path(bpath, sizeof(bpath), "stbus");
+            int bfd = mkstemp(bpath);
+            st_check(bfd >= 0, "ST-FFI create temp SIGBUS fault file");
+            bool bok = bfd >= 0 && ftruncate(bfd, 8192) == 0;
+            uint8_t *mp = bok ? (uint8_t *)mmap(NULL, 8192, PROT_READ, MAP_SHARED, bfd, 0) : MAP_FAILED;
+            st_check(mp != MAP_FAILED, "ST-FFI mmap temp SIGBUS fault file");
+            if (mp != MAP_FAILED) {
+                bok = ftruncate(bfd, 0) == 0;
+                uint8_t tmp[64];
+                st_check(bok && !rt_st_guarded_copy(tmp, mp + 4096, sizeof(tmp)),
+                         "ST-FFI rt_st_guarded_copy catches SIGBUS cleanly");
+                st_check(bok && !rt_st_guarded_copy_rows(tmp, 16, mp + 4096, 16, 16, 4),
+                         "ST-FFI rt_st_guarded_copy_rows catches SIGBUS cleanly");
+                munmap(mp, 8192);
+            }
+            if (bfd >= 0) {
+                close(bfd);
+                unlink(bpath);
+            }
+            st_check(st_host_fault(), "ST-FFI host SIGBUS still chains after guarded_copy faults");
+
+            /* Per-owner PathGuard session-file isolation (same relative leaf across two owners: 2 -> 1 -> 0). */
+            char d1[PATH_MAX], d2[PATH_MAX], f1[PATH_MAX + 32], f2[PATH_MAX + 32];
+            st_tmp_path(d1, sizeof(d1), "pgd1");
+            st_tmp_path(d2, sizeof(d2), "pgd2");
+            bool dok = mkdtemp(d1) != NULL && mkdtemp(d2) != NULL;
+            st_check(dok, "ST-FFI create two temp session dirs for PathGuard isolation");
+            if (dok) {
+                int dfd1 = open(d1, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                int dfd2 = open(d2, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                st_check(dfd1 >= 0 && dfd2 >= 0, "ST-FFI open session dir fds");
+                if (dfd1 >= 0 && dfd2 >= 0) {
+                    ffi_lock();
+                    FfiCtxSlot *sl1 = ffi_find_slot(s1);
+                    FfiCtxSlot *sl2 = ffi_find_slot(s2);
+                    if (sl1 && sl2) {
+                        if (sl1->st->dir_fd >= 0) close(sl1->st->dir_fd);
+                        if (sl1->st->session_dir[0] != '\0') (void)rmdir(sl1->st->session_dir);
+                        sl1->st->dir_fd = dfd1;
+                        snprintf(sl1->st->session_dir, sizeof(sl1->st->session_dir), "%s", d1);
+                        if (sl2->st->dir_fd >= 0) close(sl2->st->dir_fd);
+                        if (sl2->st->session_dir[0] != '\0') (void)rmdir(sl2->st->session_dir);
+                        sl2->st->dir_fd = dfd2;
+                        snprintf(sl2->st->session_dir, sizeof(sl2->st->session_dir), "%s", d2);
+                    }
+                    ffi_unlock();
+                    uint64_t ha1 = 0, ha2 = 0;
+                    st_check(alien_ml_ffi_upload(s1, 0, vals, 6, &ha1) == RT_FFI_OK &&
+                             alien_ml_ffi_upload(s2, 0, vals, 6, &ha2) == RT_FFI_OK,
+                             "ST-FFI upload save tensors");
+                    uint64_t w1 = st_op(s1, "V1 10 SAFETENSORS_SAVE_BEGIN same.safetensors");
+                    uint64_t w2 = st_op(s2, "V1 10 SAFETENSORS_SAVE_BEGIN same.safetensors");
+                    st_check(w1 != 0 && w2 != 0, "ST-FFI SAVE_BEGIN same relative leaf in both owners");
+                    snprintf(line, sizeof(line), "V1 11 SAFETENSORS_SAVE_ADD %" PRIu64 " w:2x3 %" PRIu64, w1, ha1);
+                    st_check(st_rpc(s1, line, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK ", 3) == 0,
+                             "ST-FFI SAVE_ADD s1");
+                    snprintf(line, sizeof(line), "V1 11 SAFETENSORS_SAVE_ADD %" PRIu64 " w:2x3 %" PRIu64, w2, ha2);
+                    st_check(st_rpc(s2, line, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK ", 3) == 0,
+                             "ST-FFI SAVE_ADD s2");
+                    snprintf(line, sizeof(line), "V1 12 SAFETENSORS_SAVE_COMMIT %" PRIu64, w1);
+                    st_check(st_rpc(s1, line, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK ", 3) == 0,
+                             "ST-FFI SAVE_COMMIT s1");
+                    snprintf(line, sizeof(line), "V1 12 SAFETENSORS_SAVE_COMMIT %" PRIu64, w2);
+                    st_check(st_rpc(s2, line, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK ", 3) == 0,
+                             "ST-FFI SAVE_COMMIT s2");
+                    snprintf(f1, sizeof(f1), "%s/same.safetensors", d1);
+                    snprintf(f2, sizeof(f2), "%s/same.safetensors", d2);
+                    struct stat sb;
+                    st_check(g_rt_pg_nsess == 2 && stat(f1, &sb) == 0 && stat(f2, &sb) == 0,
+                             "ST-FFI PathGuard tracks 2 owners for same relative leaf");
+
+                    /* Destroy s1: 2 -> 1, d1/same.safetensors unlinked, d2/same.safetensors intact. */
+                    st_check(alien_ml_ffi_destroy(s1) == RT_FFI_OK, "ST-FFI destroy s1");
+                    s1 = NULL;
+                    st_check(g_rt_pg_nsess == 1 && stat(f1, &sb) != 0 && stat(f2, &sb) == 0,
+                             "ST-FFI s1 destroy sweeps only s1 leaf (2 -> 1)");
+                    uint64_t r2 = st_op(s2, "V1 13 SAFETENSORS_OPEN same.safetensors");
+                    st_check(r2 != 0, "ST-FFI s2 still opens its own relative same.safetensors");
+                    snprintf(line, sizeof(line), "V1 14 SAFETENSORS_LOAD %" PRIu64 " w f32", r2);
+                    uint64_t rh2 = st_op(s2, line);
+                    float rgot[6] = {0};
+                    uint64_t rnb = 0;
+                    st_check(rh2 != 0 && alien_ml_ffi_download(s2, rh2, rgot, sizeof(rgot), &rnb) == RT_FFI_OK &&
+                             rnb == sizeof(rgot) && memcmp(rgot, vals, sizeof(vals)) == 0,
+                             "ST-FFI s2 loads exact values from its relative same.safetensors");
+                    snprintf(line, sizeof(line), "V1 15 SAFETENSORS_CLOSE %" PRIu64, r2);
+                    (void)st_rpc(s2, line, out, sizeof(out), &n);
+
+                    /* Check s2's original fid2 still works after s1 destroy too. */
+                    snprintf(line, sizeof(line), "V1 16 SAFETENSORS_LOAD %" PRIu64 " w f32", fid2);
+                    uint64_t h2 = st_op(s2, line);
+                    float got[6] = {0};
+                    uint64_t nb = 0;
+                    st_check(h2 != 0 && alien_ml_ffi_download(s2, h2, got, sizeof(got), &nb) == RT_FFI_OK &&
+                             nb == sizeof(got) && memcmp(got, vals, sizeof(vals)) == 0,
+                             "ST-FFI s2 keeps loading exact values after s1 destroy");
+                    snprintf(line, sizeof(line), "V1 17 SAFETENSORS_CLOSE %" PRIu64, fid2);
+                    st_check(st_rpc(s2, line, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK ", 3) == 0,
+                             "ST-FFI close fid2");
+
+                    /* Destroy s2: 1 -> 0, d2/same.safetensors unlinked. */
+                    st_check(alien_ml_ffi_destroy(s2) == RT_FFI_OK, "ST-FFI destroy s2");
+                    s2 = NULL;
+                    st_check(g_rt_pg_nsess == 0 && stat(f2, &sb) != 0,
+                             "ST-FFI s2 destroy sweeps s2 leaf (1 -> 0)");
+                } else {
+                    if (dfd1 >= 0) close(dfd1);
+                    if (dfd2 >= 0) close(dfd2);
+                }
+                rmdir(d1);
+                rmdir(d2);
+            }
+        }
+        if (s1) alien_ml_ffi_destroy(s1);
+        if (s2) alien_ml_ffi_destroy(s2);
+        sigaction(SIGBUS, NULL, &cur);
+        st_check((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == st_host_bus_handler,
+                 "ST-FFI destroy last context restores host SIGBUS handler");
+
+        /* Host sa_mask preservation probe: host handler specifies SIGUSR1 in sa_mask. */
+        {
+            sigset_t orig_mask, after_mask, unblk;
+            sigemptyset(&unblk);
+            sigaddset(&unblk, SIGUSR1);
+            sigprocmask(SIG_UNBLOCK, &unblk, &orig_mask);
+            struct sigaction mhost, msaved;
+            memset(&mhost, 0, sizeof(mhost));
+            mhost.sa_sigaction = st_host_bus_mask_handler;
+            mhost.sa_flags = SA_SIGINFO;
+            sigemptyset(&mhost.sa_mask);
+            sigaddset(&mhost.sa_mask, SIGUSR1);
+            sigaction(SIGBUS, &mhost, &msaved);
+
+            RtFfiState *sm = alien_ml_ffi_gpu_create("cpu", 0, 2);
+            st_check(sm != NULL, "ST-FFI sa_mask create context");
+            if (sm) {
+                char line[PATH_MAX + 64];
+                snprintf(line, sizeof(line), "V1 1 SAFETENSORS_OPEN %s", path);
+                uint64_t fm = st_op(sm, line);
+                snprintf(line, sizeof(line), "V1 2 SAFETENSORS_LOAD %" PRIu64 " w f32", fm);
+                uint64_t hm = st_op(sm, line);
+                st_check(fm != 0 && hm != 0, "ST-FFI sa_mask load installs rt_sigbus_handler");
+                g_st_mask_hits = 0;
+                g_st_mask_usr1_blocked = 0;
+                raise(SIGBUS);
+                sigemptyset(&after_mask);
+                sigprocmask(SIG_SETMASK, NULL, &after_mask);
+                st_check(g_st_mask_hits == 1 && g_st_mask_usr1_blocked == 1,
+                         "ST-FFI chained host handler sees SIGUSR1 blocked per host sa_mask");
+                st_check(sigismember(&after_mask, SIGUSR1) == 0,
+                         "ST-FFI thread signal mask restored after chained host handler returns");
+                st_check(alien_ml_ffi_destroy(sm) == RT_FFI_OK, "ST-FFI sa_mask destroy context");
+            }
+            sigaction(SIGBUS, &msaved, NULL);
+            sigprocmask(SIG_SETMASK, &orig_mask, NULL);
+        }
+
+        /* Fork child drops inherited safetensors FDs & side-table slots (opens all 64 contexts cleanly). */
+        {
+            RtFfiState *p1 = alien_ml_ffi_gpu_create("cpu", 0, 2);
+            RtFfiState *p2 = alien_ml_ffi_gpu_create("cpu", 0, 2);
+            st_check(p1 != NULL && p2 != NULL, "ST-FFI fork parent create two contexts");
+            char line[PATH_MAX + 64];
+            snprintf(line, sizeof(line), "V1 1 SAFETENSORS_OPEN %s", path);
+            uint64_t pf1 = p1 ? st_op(p1, line) : 0;
+            uint64_t pf2 = p2 ? st_op(p2, line) : 0;
+            st_check(pf1 != 0 && pf2 != 0, "ST-FFI fork parent open safetensors in both contexts");
+            pid_t pid = fork();
+            st_check(pid >= 0, "ST-FFI fork() succeeds");
+            if (pid == 0) {
+                RtFfiState *cs[RT_FFI_MAX_CONTEXTS];
+                memset(cs, 0, sizeof(cs));
+                bool ok = true;
+                for (int i = 0; i < RT_FFI_MAX_CONTEXTS; ++i) {
+                    cs[i] = alien_ml_ffi_gpu_create("cpu", 0, 2);
+                    if (!cs[i]) { ok = false; break; }
+                    uint64_t cf = st_op(cs[i], line);
+                    if (cf == 0) { ok = false; break; }
+                }
+                for (int i = 0; i < RT_FFI_MAX_CONTEXTS; ++i) {
+                    if (cs[i] && alien_ml_ffi_destroy(cs[i]) != RT_FFI_OK) ok = false;
+                }
+                _exit(ok ? 0 : 1);
+            } else if (pid > 0) {
+                int wstatus = 0;
+                st_check(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+                         "ST-FFI fork child drops inherited safetensors & opens all 64 contexts");
+            }
+            /* Parent's inherited handles must remain completely untouched and readable. */
+            if (p1 && pf1) {
+                snprintf(line, sizeof(line), "V1 2 SAFETENSORS_LOAD %" PRIu64 " w f32", pf1);
+                uint64_t ph = st_op(p1, line);
+                float pgot[6] = {0};
+                uint64_t pnb = 0;
+                st_check(ph != 0 && alien_ml_ffi_download(p1, ph, pgot, sizeof(pgot), &pnb) == RT_FFI_OK &&
+                         pnb == sizeof(pgot) && memcmp(pgot, vals, sizeof(vals)) == 0,
+                         "ST-FFI fork parent handle still loads exact values");
+            }
+            if (p1) alien_ml_ffi_destroy(p1);
+            if (p2) alien_ml_ffi_destroy(p2);
+        }
+
+        /* Unit check for rt_lt_tune_scratch_cap() strict ASCII digit parsing & saturation clamp. */
+        {
+            const char *prev_env = getenv("ALIEN_ML_LT_TUNE_SCRATCH_MB");
+            char saved_env[64] = {0};
+            bool had_env = prev_env != NULL;
+            if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+            unsetenv("ALIEN_ML_LT_TUNE_SCRATCH_MB");
+            st_check(rt_lt_tune_scratch_cap() == (size_t)128u * 1048576u, "LT-CAP unset -> 128 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "0", 1);
+            st_check(rt_lt_tune_scratch_cap() == 0u, "LT-CAP 0 -> 0");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "256", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)256u * 1048576u, "LT-CAP 256 -> 256 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "2048", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)2048u * 1048576u, "LT-CAP 2048 -> 2048 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "4096", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)2048u * 1048576u, "LT-CAP 4096 saturates to 2048 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "999999999999999999999999", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)2048u * 1048576u, "LT-CAP huge saturates to 2048 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", " 256", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)128u * 1048576u, "LT-CAP leading space rejected -> 128 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "+256", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)128u * 1048576u, "LT-CAP leading plus rejected -> 128 MiB");
+            setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", "-1", 1);
+            st_check(rt_lt_tune_scratch_cap() == (size_t)128u * 1048576u, "LT-CAP negative rejected -> 128 MiB");
+            if (had_env) setenv("ALIEN_ML_LT_TUNE_SCRATCH_MB", saved_env, 1);
+            else unsetenv("ALIEN_ML_LT_TUNE_SCRATCH_MB");
+        }
+
+        /* Fail-closed guard install check: if rt_sigbus_init() fails, guarded copies fail without touching src. */
+        {
+            uint8_t tmp[64] = {0};
+            atomic_store_explicit(&g_rt_sigbus_fail_init, true, memory_order_release);
+            st_check(!rt_sigbus_init(), "ST-FFI rt_sigbus_init returns false on install failure");
+            st_check(!rt_st_guarded_copy(tmp, NULL, 16),
+                     "ST-FFI rt_st_guarded_copy fails closed without dereferencing src when guard install fails");
+            st_check(!rt_st_guarded_copy_rows(tmp, 16, NULL, 16, 16, 2),
+                     "ST-FFI rt_st_guarded_copy_rows fails closed without dereferencing src when guard install fails");
+            st_check(!ffi_host_copy_guarded(FFI_COPY_BYTES, tmp, NULL, 16),
+                     "ST-FFI ffi_host_copy_guarded fails closed without dereferencing src when guard install fails");
+            atomic_store_explicit(&g_rt_sigbus_fail_init, false, memory_order_release);
+        }
+
+        /* Chain deduplication across 50 install/uninstall cycles with stirred stack bytes. */
+        {
+            struct sigaction dhost, dsaved;
+            memset(&dhost, 0, sizeof(dhost));
+            dhost.sa_sigaction = st_host_bus_mask_handler;
+            dhost.sa_flags = SA_SIGINFO | SA_NODEFER;
+            sigemptyset(&dhost.sa_mask);
+            sigaddset(&dhost.sa_mask, SIGUSR1);
+            sigaction(SIGBUS, &dhost, &dsaved);
+
+            size_t before = 0, after = 0;
+            pthread_mutex_lock(&g_rt_sigbus_mu);
+            for (RtSigbusChain *c = g_rt_sigbus_chains; c != NULL; c = c->next) before++;
+            pthread_mutex_unlock(&g_rt_sigbus_mu);
+
+            bool all_ok = true;
+            for (int iter = 0; iter < 50; ++iter) {
+                volatile uint8_t stir[512];
+                for (size_t k = 0; k < sizeof(stir); ++k) stir[k] = (uint8_t)((iter * 37 + (int)k) & 0xff);
+                (void)stir[0];
+                if (!rt_sigbus_init()) all_ok = false;
+                if (!rt_sigbus_uninstall()) all_ok = false;
+            }
+
+            pthread_mutex_lock(&g_rt_sigbus_mu);
+            for (RtSigbusChain *c = g_rt_sigbus_chains; c != NULL; c = c->next) after++;
+            pthread_mutex_unlock(&g_rt_sigbus_mu);
+
+            sigaction(SIGBUS, &dsaved, NULL);
+            st_check(all_ok && (after == before + 1),
+                     "ST-FFI 50 rt_sigbus_init/uninstall cycles deduplicate normalized sa_mask into 1 chain node");
+        }
+
+        /* Displaced SIGBUS handler detection: host replaces SIGBUS without chaining -> fail closed,
+         * never clobber host handler, resume cleanly once our guard is restored. */
+        {
+            st_check(rt_sigbus_init(), "ST-FFI displaced probe: initial rt_sigbus_init succeeds");
+            struct sigaction repl, prev_guard, live;
+            memset(&repl, 0, sizeof(repl));
+            repl.sa_sigaction = st_replacement_host_bus;
+            repl.sa_flags = SA_SIGINFO;
+            sigemptyset(&repl.sa_mask);
+            g_st_repl_bus_hits = 0;
+            st_check(sigaction(SIGBUS, &repl, &prev_guard) == 0,
+                     "ST-FFI displaced probe: host replaces SIGBUS without chaining");
+            st_check(!rt_sigbus_init(),
+                     "ST-FFI displaced probe: rt_sigbus_init returns false when displaced");
+            memset(&live, 0, sizeof(live));
+            sigaction(SIGBUS, NULL, &live);
+            st_check((live.sa_flags & SA_SIGINFO) && live.sa_sigaction == st_replacement_host_bus,
+                     "ST-FFI displaced probe: rt_sigbus_init does not clobber replacement host handler");
+            uint8_t tmp[64] = {0};
+            st_check(!rt_st_guarded_copy(tmp, NULL, 16),
+                     "ST-FFI displaced probe: rt_st_guarded_copy fails closed without touching src");
+            st_check(!rt_st_guarded_copy_rows(tmp, 16, NULL, 16, 16, 2),
+                     "ST-FFI displaced probe: rt_st_guarded_copy_rows fails closed without touching src");
+            st_check(!ffi_host_copy_guarded(FFI_COPY_BYTES, tmp, NULL, 16),
+                     "ST-FFI displaced probe: ffi_host_copy_guarded fails closed without touching src");
+            st_check(g_st_repl_bus_hits == 0,
+                     "ST-FFI displaced probe: replacement host handler was never invoked");
+            st_check(!rt_sigbus_uninstall(),
+                     "ST-FFI displaced probe: rt_sigbus_uninstall refuses to clobber replacement handler");
+            memset(&live, 0, sizeof(live));
+            sigaction(SIGBUS, NULL, &live);
+            st_check((live.sa_flags & SA_SIGINFO) && live.sa_sigaction == st_replacement_host_bus,
+                     "ST-FFI displaced probe: replacement host handler still intact after uninstall");
+            st_check(sigaction(SIGBUS, &prev_guard, NULL) == 0,
+                     "ST-FFI displaced probe: restore guard handler");
+            st_check(rt_sigbus_init(),
+                     "ST-FFI displaced probe: rt_sigbus_init resumes returning true after restore");
+            st_check(rt_sigbus_uninstall(),
+                     "ST-FFI displaced probe: clean uninstall succeeds after restore");
+        }
+
+        /* Multi-owner PathGuard session-file quota isolation: context A hitting 64 files must not starve context B. */
+        {
+            char qa_dir[PATH_MAX], qb_dir[PATH_MAX];
+            st_tmp_path(qa_dir, sizeof(qa_dir), "pgqa");
+            st_tmp_path(qb_dir, sizeof(qb_dir), "pgqb");
+            bool qok = mkdtemp(qa_dir) != NULL && mkdtemp(qb_dir) != NULL;
+            st_check(qok, "ST-FFI quota probe: create two temp session dirs");
+            if (qok) {
+                int da = open(qa_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                int db = open(qb_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                st_check(da >= 0 && db >= 0, "ST-FFI quota probe: open two session dir fds");
+                if (da >= 0 && db >= 0) {
+                    RtState *oa = (RtState *)calloc(1, sizeof(RtState));
+                    RtState *ob = (RtState *)calloc(1, sizeof(RtState));
+                    st_check(oa != NULL && ob != NULL, "ST-FFI quota probe: alloc owner states");
+                    if (oa && ob) {
+                        oa->dir_fd = da;
+                        ob->dir_fd = db;
+                        snprintf(oa->session_dir, sizeof(oa->session_dir), "%s", qa_dir);
+                        snprintf(ob->session_dir, sizeof(ob->session_dir), "%s", qb_dir);
+                        bool a64_ok = true;
+                        for (int i = 0; i < RT_PG_MAX_SESSION_FILES; ++i) {
+                            char leaf[32], tmpn[NAME_MAX + 1];
+                            snprintf(leaf, sizeof(leaf), "f%d.safetensors", i);
+                            RtPathRef ref;
+                            const char *code = NULL, *msg = NULL;
+                            if (!rt_pg_resolve(oa, leaf, true, &ref, &code, &msg)) { a64_ok = false; break; }
+                            int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 1), tmpn, sizeof(tmpn));
+                            if (tfd < 0) { rt_pg_release(&ref); a64_ok = false; break; }
+                            close(tfd);
+                            if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); a64_ok = false; break; }
+                            rt_pg_release(&ref);
+                        }
+                        st_check(a64_ok, "ST-FFI quota probe: owner A commits 64 session files");
+                        /* 65th file on owner A must fail with quota error. */
+                        RtPathRef ref65;
+                        const char *c65 = NULL, *m65 = NULL;
+                        char tmp65[NAME_MAX + 1];
+                        bool a65_rejected = false;
+                        if (rt_pg_resolve(oa, "f64.safetensors", true, &ref65, &c65, &m65)) {
+                            int tfd = rt_pg_create_tmp(&ref65, 65ull, tmp65, sizeof(tmp65));
+                            if (tfd >= 0) {
+                                close(tfd);
+                                a65_rejected = !rt_pg_commit_tmp(&ref65, tmp65, &m65) &&
+                                               m65 != NULL && strstr(m65, "too many files") != NULL;
+                            }
+                            rt_pg_release(&ref65);
+                        }
+                        st_check(a65_rejected, "ST-FFI quota probe: owner A 65th session file rejected by quota");
+                        /* Owner B must still be able to commit its own session files cleanly. */
+                        RtPathRef refb;
+                        const char *cb = NULL, *mb = NULL;
+                        char tmpb[NAME_MAX + 1];
+                        bool b_ok = false;
+                        if (rt_pg_resolve(ob, "b0.safetensors", true, &refb, &cb, &mb)) {
+                            int tfd = rt_pg_create_tmp(&refb, 100ull, tmpb, sizeof(tmpb));
+                            if (tfd >= 0) {
+                                close(tfd);
+                                b_ok = rt_pg_commit_tmp(&refb, tmpb, &mb);
+                            }
+                            rt_pg_release(&refb);
+                        }
+                        st_check(b_ok && g_rt_pg_nsess == (size_t)(RT_PG_MAX_SESSION_FILES + 1),
+                                 "ST-FFI quota probe: owner B not starved when owner A is at 64");
+                        rt_pg_cleanup_session(oa);
+                        st_check(g_rt_pg_nsess == 1,
+                                 "ST-FFI quota probe: cleanup A removes A's 64 entries and keeps B's 1");
+                        rt_pg_cleanup_session(ob);
+                        st_check(g_rt_pg_nsess == 0 && rt_pg_buckets_empty_locked(),
+                                 "ST-FFI quota probe: cleanup B frees backing array with 0 leaks");
+
+                        /* Fresh-context CKPT_ASYNC_* into session dir when g_rt_pg_sess_files == NULL
+                         * (both sync_mode=1 and sync_mode=0) + multi-owner isolation with owner A at 64 files. */
+                        uint64_t hb = 0;
+                        int slot_b = rt_alloc_slot_ex(ob, DT_F32, 4, true, &hb, NULL, 0);
+                        st_check(slot_b >= 0 && hb != 0, "ST-FFI CKPT_ASYNC probe: alloc tensor slot on owner B");
+                        if (slot_b >= 0 && hb != 0) {
+                            char payload[512], ecode[64], ebuf[256], hstr[32], fchk[PATH_MAX + 64];
+                            snprintf(hstr, sizeof(hstr), "%" PRIu64, hb);
+                            for (int sm = 1; sm >= 0; --sm) {
+                                st_check(rt_pg_buckets_empty_locked() && g_rt_pg_nsess == 0,
+                                         "ST-FFI CKPT_ASYNC fresh probe starts with g_rt_pg_sess_files == NULL");
+                                char leaf[32], sflag[4], v1[4] = "V1", r1s[4] = "1", r2s[4] = "2", r3s[4] = "3", r4s[4] = "4";
+                                char vb[24] = "CKPT_ASYNC_BEGIN", va[24] = "CKPT_ASYNC_ADD", vc[24] = "CKPT_ASYNC_COMMIT", vw[24] = "CKPT_ASYNC_WAIT";
+                                char one[4] = "1", zero[4] = "0", wname[4] = "w";
+                                snprintf(leaf, sizeof(leaf), "%s", sm ? "ckpt_sync.bin" : "ckpt_async.bin");
+                                snprintf(sflag, sizeof(sflag), "%d", sm);
+                                char *tb[9] = {v1, r1s, vb, leaf, one, zero, one, sflag, zero};
+                                int r1 = rt_cuda_async_ckpt_try_dispatch(ob, vb, tb, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
+                                uint64_t jid = (r1 == 1) ? strtoull(payload, NULL, 10) : 0;
+                                char jstr[32] = {0};
+                                snprintf(jstr, sizeof(jstr), "%" PRIu64, jid);
+                                char *ta[6] = {v1, r2s, va, jstr, wname, hstr};
+                                char *tc[4] = {v1, r3s, vc, jstr};
+                                int r2 = (r1 == 1 && jid > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va, ta, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                                int r3 = (r2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc, tc, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                                if (r3 == 1 && sm == 0 && jid > 0) {
+                                    char *tw[4] = {v1, r4s, vw, jstr};
+                                    r3 = rt_cuda_async_ckpt_try_dispatch(ob, vw, tw, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
+                                }
+                                snprintf(fchk, sizeof(fchk), "%s/%s", qb_dir, leaf);
+                                struct stat csb;
+                                st_check(r1 == 1 && r2 == 1 && r3 == 1 && g_rt_pg_nsess == 1 && stat(fchk, &csb) == 0,
+                                         sm ? "ST-FFI CKPT_ASYNC sync_mode=1 on NULL backing array commits & registers"
+                                            : "ST-FFI CKPT_ASYNC sync_mode=0 on NULL backing array commits & registers");
+                                rt_pg_cleanup_session(ob);
+                                st_check(g_rt_pg_nsess == 0 && rt_pg_buckets_empty_locked() && stat(fchk, &csb) != 0,
+                                         "ST-FFI CKPT_ASYNC teardown removes session file & frees backing array");
+                            }
+                            /* Multi-owner CKPT_ASYNC: Owner A fills 64 files -> Owner B CKPT_ASYNC succeeds & cleans up. */
+                            bool a_refill = true;
+                            for (int i = 0; i < RT_PG_MAX_SESSION_FILES; ++i) {
+                                char leaf[32], tmpn[NAME_MAX + 1];
+                                snprintf(leaf, sizeof(leaf), "a%d.st", i);
+                                RtPathRef ref;
+                                const char *code = NULL, *msg = NULL;
+                                if (!rt_pg_resolve(oa, leaf, true, &ref, &code, &msg)) { a_refill = false; break; }
+                                int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 200), tmpn, sizeof(tmpn));
+                                if (tfd < 0) { rt_pg_release(&ref); a_refill = false; break; }
+                                close(tfd);
+                                if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); a_refill = false; break; }
+                                rt_pg_release(&ref);
+                            }
+                            char v1b[4] = "V1", r10[4] = "10", r11[4] = "11", r12[4] = "12", b_leaf[24] = "ckpt_owner_b.bin";
+                            char vb2[24] = "CKPT_ASYNC_BEGIN", va2[24] = "CKPT_ASYNC_ADD", vc2[24] = "CKPT_ASYNC_COMMIT";
+                            char two[4] = "2", one2[4] = "1", zero2[4] = "0", wname2[4] = "w";
+                            char *tb2[9] = {v1b, r10, vb2, b_leaf, two, zero2, one2, one2, zero2};
+                            int rb1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tb2, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
+                            uint64_t jid2 = (rb1 == 1) ? strtoull(payload, NULL, 10) : 0;
+                            char jstr2[32] = {0};
+                            snprintf(jstr2, sizeof(jstr2), "%" PRIu64, jid2);
+                            char *ta2[6] = {v1b, r11, va2, jstr2, wname2, hstr};
+                            char *tc2[4] = {v1b, r12, vc2, jstr2};
+                            int rb2 = (rb1 == 1 && jid2 > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va2, ta2, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            int rb3 = (rb2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc2, tc2, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            snprintf(fchk, sizeof(fchk), "%s/ckpt_owner_b.bin", qb_dir);
+                            struct stat csb;
+                            st_check(a_refill && rb1 == 1 && rb2 == 1 && rb3 == 1 &&
+                                     g_rt_pg_nsess == (size_t)(RT_PG_MAX_SESSION_FILES + 1) && stat(fchk, &csb) == 0,
+                                     "ST-FFI CKPT_ASYNC owner B succeeds & tracks while owner A holds 64 files");
+                            rt_pg_cleanup_session(ob);
+                            st_check(g_rt_pg_nsess == (size_t)RT_PG_MAX_SESSION_FILES && stat(fchk, &csb) != 0,
+                                     "ST-FFI CKPT_ASYNC cleanup owner B removes B's checkpoint without touching A's 64");
+                            rt_pg_cleanup_session(oa);
+                            st_check(rt_pg_session_count() == 0 && rt_pg_buckets_empty_locked(),
+                                     "ST-FFI CKPT_ASYNC cleanup owner A leaves 0 entries & NULL backing array");
+
+                            /* Atomic quota reservation tests:
+                             * Case 1: pending CKPT_ASYNC reserves slot #1 -> 63 safetensors commit, 64th fails,
+                             *         then pending CKPT_ASYNC commits into its reserved slot (total 64, 0 leaked). */
+                            char p_leaf[24] = "pending.ackpt", vab[24] = "CKPT_ASYNC_ABORT";
+                            char *tbp[9] = {v1b, r10, vb2, p_leaf, two, zero2, one2, one2, zero2};
+                            int rp1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tbp, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
+                            uint64_t jidp = (rp1 == 1) ? strtoull(payload, NULL, 10) : 0;
+                            bool b63_ok = true;
+                            for (int i = 0; i < RT_PG_MAX_SESSION_FILES - 1; ++i) {
+                                char leaf[32], tmpn[NAME_MAX + 1];
+                                snprintf(leaf, sizeof(leaf), "p%d.st", i);
+                                RtPathRef ref;
+                                const char *code = NULL, *msg = NULL;
+                                if (!rt_pg_resolve(ob, leaf, true, &ref, &code, &msg)) { b63_ok = false; break; }
+                                int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 400), tmpn, sizeof(tmpn));
+                                if (tfd < 0) { rt_pg_release(&ref); b63_ok = false; break; }
+                                close(tfd);
+                                if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); b63_ok = false; break; }
+                                rt_pg_release(&ref);
+                            }
+                            bool b64_rejected = false;
+                            {
+                                RtPathRef ref;
+                                const char *code = NULL, *msg = NULL;
+                                char tmpn[NAME_MAX + 1];
+                                if (rt_pg_resolve(ob, "p63.st", true, &ref, &code, &msg)) {
+                                    int tfd = rt_pg_create_tmp(&ref, 499ull, tmpn, sizeof(tmpn));
+                                    if (tfd >= 0) {
+                                        close(tfd);
+                                        b64_rejected = !rt_pg_commit_tmp(&ref, tmpn, &msg) &&
+                                                       msg != NULL && strstr(msg, "too many files") != NULL;
+                                    }
+                                    rt_pg_release(&ref);
+                                }
+                            }
+                            char jstrp[32] = {0};
+                            snprintf(jstrp, sizeof(jstrp), "%" PRIu64, jidp);
+                            char *tap[6] = {v1b, r11, va2, jstrp, wname2, hstr};
+                            char *tcp[4] = {v1b, r12, vc2, jstrp};
+                            int rp2 = (rp1 == 1 && jidp > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va2, tap, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            int rp3 = (rp2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc2, tcp, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            snprintf(fchk, sizeof(fchk), "%s/pending.ackpt", qb_dir);
+                            st_check(rp1 == 1 && b63_ok && b64_rejected && rp2 == 1 && rp3 == 1 &&
+                                     rt_pg_session_count() == (size_t)RT_PG_MAX_SESSION_FILES && stat(fchk, &csb) == 0,
+                                     "ST-FFI quota reservation: pending CKPT_ASYNC reserves slot against 64th safetensors & commits cleanly");
+                            rt_pg_cleanup_session(ob);
+                            st_check(rt_pg_session_count() == 0 && stat(fchk, &csb) != 0,
+                                     "ST-FFI quota reservation: cleanup removes all 64 files including pending.ackpt");
+
+                            /* Case 2: 63 committed -> async X (sync_mode=0) begins & commits -> sync Y rejected ->
+                             *         0 untracked files survive cleanup; plus ABORT releases reservation slot. */
+                            bool c63_ok = true;
+                            for (int i = 0; i < RT_PG_MAX_SESSION_FILES - 1; ++i) {
+                                char leaf[32], tmpn[NAME_MAX + 1];
+                                snprintf(leaf, sizeof(leaf), "c%d.st", i);
+                                RtPathRef ref;
+                                const char *code = NULL, *msg = NULL;
+                                if (!rt_pg_resolve(ob, leaf, true, &ref, &code, &msg)) { c63_ok = false; break; }
+                                int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 600), tmpn, sizeof(tmpn));
+                                if (tfd < 0) { rt_pg_release(&ref); c63_ok = false; break; }
+                                close(tfd);
+                                if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); c63_ok = false; break; }
+                                rt_pg_release(&ref);
+                            }
+                            /* Abort test: reserve slot #64 then ABORT -> slot #64 freed for async X. */
+                            char ab_leaf[24] = "aborted.ackpt";
+                            char *tba[9] = {v1b, r10, vb2, ab_leaf, two, zero2, one2, zero2, zero2};
+                            int rab1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tba, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
+                            uint64_t jidab = (rab1 == 1) ? strtoull(payload, NULL, 10) : 0;
+                            char jstrab[32] = {0};
+                            snprintf(jstrab, sizeof(jstrab), "%" PRIu64, jidab);
+                            char *tabort[4] = {v1b, r11, vab, jstrab};
+                            int rab2 = (rab1 == 1 && jidab > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, vab, tabort, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            st_check(c63_ok && rab1 == 1 && rab2 == 1 && rt_pg_session_count() == (size_t)(RT_PG_MAX_SESSION_FILES - 1),
+                                     "ST-FFI quota reservation: CKPT_ASYNC_ABORT releases reserved slot");
+                            char x_leaf[24] = "async_x.ackpt", vw2[24] = "CKPT_ASYNC_WAIT";
+                            char *tbx[9] = {v1b, r10, vb2, x_leaf, two, zero2, one2, zero2, zero2};
+                            int rx1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tbx, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
+                            uint64_t jidx = (rx1 == 1) ? strtoull(payload, NULL, 10) : 0;
+                            char jstrx[32] = {0};
+                            snprintf(jstrx, sizeof(jstrx), "%" PRIu64, jidx);
+                            char *tax[6] = {v1b, r11, va2, jstrx, wname2, hstr};
+                            char *tcx[4] = {v1b, r12, vc2, jstrx};
+                            char *twx[4] = {v1b, r12, vw2, jstrx};
+                            int rx2 = (rx1 == 1 && jidx > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va2, tax, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            int rx3 = (rx2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc2, tcx, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            /* While async X is writing (or just finished), sync Y must be rejected! */
+                            bool y_rejected = false;
+                            {
+                                RtPathRef ref;
+                                const char *code = NULL, *msg = NULL;
+                                char tmpn[NAME_MAX + 1];
+                                if (rt_pg_resolve(ob, "sync_y.st", true, &ref, &code, &msg)) {
+                                    int tfd = rt_pg_create_tmp(&ref, 700ull, tmpn, sizeof(tmpn));
+                                    if (tfd >= 0) {
+                                        close(tfd);
+                                        y_rejected = !rt_pg_commit_tmp(&ref, tmpn, &msg) &&
+                                                     msg != NULL && strstr(msg, "too many files") != NULL;
+                                    }
+                                    rt_pg_release(&ref);
+                                }
+                            }
+                            int rx4 = (rx3 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vw2, twx, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
+                            snprintf(fchk, sizeof(fchk), "%s/async_x.ackpt", qb_dir);
+                            st_check(rx1 == 1 && rx2 == 1 && rx3 == 1 && y_rejected && rx4 == 1 &&
+                                     rt_pg_session_count() == (size_t)RT_PG_MAX_SESSION_FILES && stat(fchk, &csb) == 0,
+                                     "ST-FFI quota reservation: 63 + in-flight async X rejects sync Y & tracks async X");
+                            rt_pg_cleanup_session(ob);
+                            st_check(rt_pg_session_count() == 0 && rt_pg_buckets_empty_locked() && stat(fchk, &csb) != 0,
+                                     "ST-FFI quota reservation: teardown removes async X + all 63 files with 0 survivors");
+
+                            rt_free_slot_idx(ob, slot_b);
+                            rt_async_ckpt_shutdown(ob);
+                        }
+                    }
+                    rt_host_pool_drain(oa);
+                    rt_host_pool_drain(ob);
+                    free(oa);
+                    free(ob);
+                }
+                if (da >= 0) close(da);
+                if (db >= 0) close(db);
+                rmdir(qa_dir);
+                rmdir(qb_dir);
+            }
+        }
+
+        unlink(path);
+    }
+    sigaction(SIGBUS, &saved, NULL);
+}
+
+static uint64_t g_st_ws_next_ptr = 0x10000000u;
+static int g_st_ws_allocs = 0;
+static int g_st_ws_frees = 0;
+static int g_st_ws_live = 0;
+
+static bool g_st_ws_fail_alloc = false;
+
+static CUresult st_fake_cu_alloc(CUdeviceptr *dptr, size_t bytes) {
+    if (g_st_ws_fail_alloc) return (CUresult)2; /* CUDA_ERROR_OUT_OF_MEMORY */
+    if (!dptr || bytes == 0) return (CUresult)1;
+    uint64_t step = (uint64_t)(bytes < 4096u ? 4096u : bytes);
+    g_st_ws_next_ptr += step;
+    *dptr = (CUdeviceptr)g_st_ws_next_ptr;
+    g_st_ws_allocs++;
+    g_st_ws_live++;
+    return CUDA_SUCCESS;
+}
+
+static cublasStatus_t st_fake_lt_op_set(RtLtOp op, RtLtOpAttr attr, const void *buf, size_t sz) {
+    (void)op; (void)attr; (void)buf; (void)sz;
+    return CUBLAS_STATUS_SUCCESS;
+}
+static cublasStatus_t st_fake_lt_transform(RtLtHandle h, RtLtTransform tr, const void *a, const void *A, RtLtLayout Ad,
+                                           const void *b, const void *B, RtLtLayout Bd, void *C, RtLtLayout Cd, CUstream s) {
+    (void)h; (void)tr; (void)a; (void)A; (void)Ad; (void)b; (void)B; (void)Bd; (void)C; (void)Cd; (void)s;
+    return CUBLAS_STATUS_SUCCESS;
+}
+static cublasStatus_t st_fake_lt_matmul(RtLtHandle h, RtLtOp op, const void *a, const void *A, RtLtLayout Ad,
+                                        const void *B, RtLtLayout Bd, const void *b, const void *C, RtLtLayout Cd,
+                                        void *D, RtLtLayout Dd, const RtLtAlgo *al, void *ws, size_t wsz, CUstream s) {
+    (void)h; (void)op; (void)a; (void)A; (void)Ad; (void)B; (void)Bd; (void)b; (void)C; (void)Cd;
+    (void)D; (void)Dd; (void)al; (void)ws; (void)wsz; (void)s;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static CUresult st_fake_cg_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_begin(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_end(CUstream s, CUgraph *g) { (void)s; *g = (CUgraph)(uintptr_t)0x6001u; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_inst(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)g; (void)f; *e = (CUgraphExec)(uintptr_t)0x7001u; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_destroy(CUgraph g) { (void)g; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_exec_destroy(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_launch(CUgraphExec e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }
+static CUresult st_fake_cg_xchg_mode(CUstreamCaptureMode *m) { (void)m; return CUDA_SUCCESS; }
+
+static CUresult st_fake_cu_free(CUdeviceptr dptr) {
+    if (dptr == 0) return (CUresult)1;
+    g_st_ws_frees++;
+    g_st_ws_live--;
+    return CUDA_SUCCESS;
+}
+
+static cublasStatus_t st_fake_set_ws(cublasHandle_t h, void *ws, size_t bytes) {
+    (void)h;
+    (void)ws;
+    (void)bytes;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+/* Direct C unit test: proves eager warmup keeps 4 reserves (128 MiB), lazy
+ * rt_lt_ensure_cgraph_workspace leases 24 pairwise-distinct private workspaces (>16),
+ * and rt_cublaslt_reap_retired frees all 20 excess workspaces back down to 4 reserves. */
+static void st_lt_graph_workspace_lease_reclaim(void) {
+    enum { N_GRAPHS = 24 };
+    g_st_ws_next_ptr = 0x10000000u;
+    g_st_ws_allocs = 0;
+    g_st_ws_frees = 0;
+    g_st_ws_live = 0;
+
+    RtState *st = (RtState *)calloc(1, sizeof(RtState));
+    struct RtCublasLt *lt = (struct RtCublasLt *)calloc(1, sizeof(struct RtCublasLt));
+    st_check(st != NULL && lt != NULL, "WS-LEASE allocate mock RtState + RtCublasLt");
+    if (!st || !lt) {
+        free(lt);
+        free(st);
+        return;
+    }
+    st->is_cuda = true;
+    st->cu.cuMemAlloc_v2 = st_fake_cu_alloc;
+    st->cu.cuMemFree_v2 = st_fake_cu_free;
+    st->cublas.cublasSetWorkspace_v2 = st_fake_set_ws;
+    st->cublaslt = lt;
+
+    /* 1. Eager warmup banks exactly RT_LT_GRAPH_RESERVES (4) workspaces (zero eager VRAM regression). */
+    rt_lt_warm_graph_workspace(st);
+    st_check(g_st_ws_allocs == RT_LT_GRAPH_RESERVES && g_st_ws_live == RT_LT_GRAPH_RESERVES &&
+             lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES,
+             "WS-LEASE eager warmup banks exactly 4 reserves");
+
+    /* 2. Capture 24 simultaneously live graphs; every graph must lease a unique private workspace.
+     * Also verify that without rt_lt_ensure_cgraph_workspace, graph #5 gets 0 once the 4 reserves empty. */
+    CUdeviceptr leased[N_GRAPHS];
+    memset(leased, 0, sizeof(leased));
+    bool all_unique = true;
+    for (int g = 1; g <= N_GRAPHS; ++g) {
+        if (g == RT_LT_GRAPH_RESERVES + 1) {
+            st->cu.is_capturing = true;
+            st->cu.capturing_gid = g;
+            st->cgraphs[g].in_use = true;
+            st_check(rt_lt_claim_graph_workspace(st) == 0,
+                     "WS-LEASE negative control: graph #5 fails to claim without rt_lt_ensure_cgraph_workspace");
+            st->cgraphs[g].in_use = false;
+            st->cu.is_capturing = false;
+            st->cu.capturing_gid = 0;
+        }
+        rt_lt_ensure_cgraph_workspace(st);
+        st->cu.is_capturing = true;
+        st->cu.capturing_gid = g;
+        st->cgraphs[g].in_use = true;
+        leased[g - 1] = rt_lt_claim_graph_workspace(st);
+        st->cu.is_capturing = false;
+        st->cu.capturing_gid = 0;
+        if (leased[g - 1] == 0) all_unique = false;
+        for (int j = 0; j < g - 1; ++j) {
+            if (leased[j] == leased[g - 1]) all_unique = false;
+        }
+    }
+    st_check(all_unique, "WS-LEASE all 24 live graphs received non-zero pairwise-distinct workspaces");
+    st_check(g_st_ws_allocs == N_GRAPHS && g_st_ws_live == N_GRAPHS && lt->n_spare_graph_ws == 0,
+             "WS-LEASE 24 live graphs leased exactly 24 workspaces (4 eager + 20 lazy)");
+
+    /* 3. Free all 24 graphs and reap: 20 excess workspaces freed via cuMemFree_v2, 4 reserves kept. */
+    for (int g = 1; g <= N_GRAPHS; ++g) st->cgraphs[g].in_use = false;
+    rt_cublaslt_reap_retired(st);
+    st_check(g_st_ws_frees == N_GRAPHS - RT_LT_GRAPH_RESERVES && g_st_ws_live == RT_LT_GRAPH_RESERVES &&
+             lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES,
+             "WS-LEASE reap frees all 20 excess workspaces back down to 4 reserves");
+
+    /* 3b. No-pool single-stream + aux_stream count, REAL rt_cublaslt_exec_ex eager BGRADB
+     * (0 spare_transpose[] pre-allocs + O(1) !reap_pending fast-path), full spare pool reuse
+     * under OOM, mid-capture CGRAPH_FREE + CGRAPH_END + 20 slot-reuse cycles, cross-graph
+     * pairwise disjointness (3 graphs x 2 streams), and adversarial lifecycle stress tests. */
+    {
+        /* No stream pool yet: non-NULL default st->cu.stream must count as 1, NOT 2! */
+        st->streams_state = NULL;
+        st->has_user_streams = false;
+        st->cu.stream = (CUstream)(uintptr_t)0xD000u;
+        st->cu.aux_stream = NULL;
+        st_check(rt_streams_capture_count(st) == 1,
+                 "WS-LEASE no-pool session with non-NULL default cu.stream reports capture_count == 1");
+        /* Distinct aux_stream must be accounted for in rt_streams_capture_count(). */
+        st->cu.aux_stream = (CUstream)(uintptr_t)0xA099u;
+        st_check(rt_streams_capture_count(st) == 2,
+                 "WS-LEASE distinct aux_stream counted in rt_streams_capture_count()");
+        st->cu.aux_stream = NULL;
+
+        /* Execute a REAL eager BGRADB through rt_cublaslt_exec_ex(): must allocate bufs->scratch,
+         * record max_transpose_bytes, keep !reap_pending (O(1) fast-path), and pre-allocate 0 spare_transpose[]. */
+        lt->handle = (RtLtHandle)(uintptr_t)0x1u;
+        lt->transpose = (RtLtTransform)(uintptr_t)0x1u;
+        lt->op_set = st_fake_lt_op_set;
+        lt->transform = st_fake_lt_transform;
+        lt->matmul = st_fake_lt_matmul;
+        RtLtKey bkey;
+        memset(&bkey, 0, sizeof(bkey));
+        bkey.ep = RT_LT_BGRADB;
+        bkey.dtype = DT_F32;
+        bkey.m = 32; bkey.n = 32; bkey.k = 32;
+        bkey.lda = 32; bkey.ldb = 32; bkey.ldc = 32;
+        bkey.ta = 0; bkey.tb = 1; bkey.acc = 0;
+        lt->entries[0].used = 1;
+        lt->entries[0].key = bkey;
+        lt->entries[0].tune_done = true;
+        lt->entries[0].workspace_size = 0;
+        lt->entries[0].has_no_workspace_algo = true;
+        RtSlot sa = {0}, sb = {0}, sd = {0}, sbias = {0};
+        sa.in_use = sb.in_use = sd.in_use = sbias.in_use = true;
+        sa.is_cuda = sb.is_cuda = sd.is_cuda = sbias.is_cuda = true;
+        sa.dtype = sb.dtype = sd.dtype = sbias.dtype = DT_F32;
+        sa.numel = sb.numel = sd.numel = 1024;
+        sbias.numel = 32;
+        sa.dev_ptr = 0x20000000u; sb.dev_ptr = 0x20010000u; sd.dev_ptr = 0x20020000u; sbias.dev_ptr = 0x20030000u;
+        bool launched = false;
+        char ecode[64] = {0}, ebuf[256] = {0};
+        st_check(!lt->reap_pending, "WS-LEASE steady-state eager !reap_pending O(1) fast-path active");
+        st->cu.loaded = true;
+        int scans_before_eager = g_st_ws_graph_scans;
+        int brc = rt_cublaslt_exec_ex(st, bkey, false, &sa, &sb, NULL, &sd, &sbias, NULL, true, false,
+                                      &launched, ecode, ebuf, sizeof(ebuf));
+        bool eager_zero_spares = true;
+        for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+            if (lt->spare_transpose[s].scratch != NULL) eager_zero_spares = false;
+        }
+        st_check(brc == 1 && launched && lt->max_transpose_bytes == 4096u && eager_zero_spares &&
+                 !lt->reap_pending && g_st_ws_graph_scans == scans_before_eager,
+                 "WS-LEASE real eager rt_cublaslt_exec_ex(BGRADB) records max_transpose_bytes with 0 spare_transpose[], !reap_pending & 0 graph scans");
+        for (int bi = 0; bi < lt->n_bufs; ++bi) rt_lt_free_bufs(st, &lt->bufs[bi]);
+        lt->n_bufs = 0;
+        lt->entries[0].used = 0;
+        lt->handle = NULL;
+        lt->op_set = NULL;
+        lt->transform = NULL;
+        lt->matmul = NULL;
+        st->cu.loaded = false;
+        st->cu.stream = NULL;
+
+        /* Sol M3: {4 KiB, 8 KiB} spare pool satisfies 1-stream 8 KiB prepare with 0 new allocs (even under OOM). */
+        {
+            char teb_oom[128] = {0};
+            RtLtScratch *s4 = (RtLtScratch *)calloc(1, sizeof(RtLtScratch));
+            RtLtScratch *s8 = (RtLtScratch *)calloc(1, sizeof(RtLtScratch));
+            st_check(s4 != NULL && s8 != NULL, "WS-LEASE alloc {4KiB, 8KiB} spare nodes");
+            if (s4 && s8) {
+                (void)st_fake_cu_alloc(&s4->ptr, 4096u);
+                s4->bytes = 4096u;
+                (void)st_fake_cu_alloc(&s8->ptr, 8192u);
+                s8->bytes = 8192u;
+                lt->spare_transpose[0].scratch = s4;
+                lt->spare_transpose[1].scratch = s8;
+                int allocs_before = g_st_ws_allocs;
+                g_st_ws_fail_alloc = true;
+                bool ok_oom = rt_lt_prepare_graph_transposes(st, 8192u, teb_oom, sizeof(teb_oom));
+                g_st_ws_fail_alloc = false;
+                st_check(ok_oom && g_st_ws_allocs == allocs_before,
+                         "WS-LEASE {4KiB, 8KiB} spare pool satisfies 1-stream 8KiB prepare under mock OOM with 0 allocs");
+                rt_lt_free_scratch(st, lt->spare_transpose[0].scratch);
+                rt_lt_free_scratch(st, lt->spare_transpose[1].scratch);
+                lt->spare_transpose[0].scratch = NULL;
+                lt->spare_transpose[1].scratch = NULL;
+                lt->max_transpose_bytes = 4096u;
+            } else {
+                free(s4);
+                free(s8);
+            }
+        }
+
+        /* Opus L1 + Neon M1: call REAL rt_cgraph_end() after mid-capture CGRAPH_FREE(G7),
+         * plus mutation-killing checks for excess-spare trim, ensure_cgraph reap_pending drain,
+         * and O(1) rt_lt_warm_graph_workspace() short-circuit! */
+        {
+            st->cu.loaded = true;
+            st->cu.stream = (CUstream)(uintptr_t)0xD000u;
+            st->cu.cuStreamSynchronize = st_fake_cg_sync;
+            st->cu.cuStreamBeginCapture_v2 = st_fake_cg_begin;
+            st->cu.cuStreamEndCapture = st_fake_cg_end;
+            st->cu.cuGraphInstantiateWithFlags = st_fake_cg_inst;
+            st->cu.cuGraphDestroy = st_fake_cg_destroy;
+            st->cu.cuGraphExecDestroy = st_fake_cg_exec_destroy;
+            st->cu.cuGraphLaunch = st_fake_cg_launch;
+            st->cu.cuThreadExchangeStreamCaptureMode = st_fake_cg_xchg_mode;
+            bool mid_ok = true;
+            char gec[64] = {0}, geb[256] = {0};
+            for (int cyc = 0; cyc < 20 && mid_ok; ++cyc) {
+                int g_old = 7, g_cap = 8;
+                rt_lt_ensure_cgraph_workspace(st);
+                st->cu.is_capturing = true;
+                st->cu.capturing_gid = g_old;
+                st->cgraphs[g_old].in_use = true;
+                st->cgraphs[g_old].id = g_old;
+                /* First spare capture lease & normal rt_cgraph_end (!reap_pending) must perform 0 graph scans! */
+                int scans_cap0 = g_st_ws_graph_scans;
+                CUdeviceptr w_old = rt_lt_claim_graph_workspace(st);
+                RtLtScratch *t_old = rt_lt_claim_graph_transpose(st, 4096u);
+                int end_old = rt_cgraph_end(st, gec, geb, sizeof(geb));
+                if (!w_old || !t_old || end_old != g_old || g_st_ws_graph_scans != scans_cap0) { mid_ok = false; break; }
+                /* Begin capture on g_cap, then discard g_old mid-capture! */
+                rt_lt_ensure_cgraph_workspace(st);
+                st->cu.is_capturing = true;
+                st->cu.capturing_gid = g_cap;
+                st->cgraphs[g_cap].in_use = true;
+                st->cgraphs[g_cap].id = g_cap;
+                CUdeviceptr w_cap = rt_lt_claim_graph_workspace(st);
+                if (!w_cap || !rt_cgraph_discard(st, g_old) || !lt->reap_pending || lt->n_graph_ws[g_old] == 0) {
+                    mid_ok = false;
+                    break;
+                }
+                /* REAL rt_cgraph_end() must reap g_old immediately and clear reap_pending! */
+                if (rt_cgraph_end(st, gec, geb, sizeof(geb)) != g_cap ||
+                    lt->n_graph_ws[g_old] != 0 || lt->reap_pending) {
+                    mid_ok = false;
+                    break;
+                }
+                /* O(1) warm fast-path check while g_cap is live (1 live + 3 spares == 4 reserves):
+                 * must perform ZERO graph scans AND zero allocations! */
+                int allocs_before_warm = g_st_ws_allocs;
+                int scans_before_warm = g_st_ws_graph_scans;
+                rt_lt_warm_graph_workspace(st);
+                if (g_st_ws_allocs != allocs_before_warm || g_st_ws_graph_scans != scans_before_warm ||
+                    lt->live_graph_ws_total != 1) {
+                    mid_ok = false;
+                    break;
+                }
+                if (!rt_cgraph_discard(st, g_cap) || lt->n_graph_ws[g_cap] != 0) { mid_ok = false; break; }
+            }
+            st_check(mid_ok && lt->total_graph_slots == 0 && lt->live_graph_ws_total == 0 && !lt->reap_pending &&
+                     lt->n_spare_graph_ws <= RT_LT_GRAPH_RESERVES,
+                     "WS-LEASE mid-capture CGRAPH_FREE(G7) + REAL rt_cgraph_end() reaps cleanly across 20 cycles & 0-scan O(1) warm/lease/end");
+
+            /* Opus L2a: eager free of superseded spare_transpose[s].scratch->previous even WITH a live graph! */
+            {
+                char teb_live[128] = {0};
+                st->cgraphs[9].in_use = true;
+                st->cgraphs[9].id = 9;
+                int live_before = g_st_ws_live;
+                bool p1 = rt_lt_prepare_graph_transposes(st, 8192u, teb_live, sizeof(teb_live));
+                bool p2 = rt_lt_prepare_graph_transposes(st, 32768u, teb_live, sizeof(teb_live));
+                bool no_prev = true;
+                for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+                    if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->previous != NULL) no_prev = false;
+                }
+                st_check(p1 && p2 && no_prev && g_st_ws_live <= live_before + 1,
+                         "WS-LEASE prepare_graph_transposes frees superseded spare_transpose->previous immediately even with live graph");
+                st->cgraphs[9].in_use = false;
+                st->cgraphs[9].id = 0;
+                for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+                    rt_lt_free_scratch(st, lt->spare_transpose[s].scratch);
+                    lt->spare_transpose[s].scratch = NULL;
+                }
+                lt->max_transpose_bytes = 4096u;
+            }
+
+            /* Opus L2b: direct coverage of live_graph_ws_total across recycle + existing-slot workspace claim! */
+            {
+                int saved_spares = lt->n_spare_graph_ws;
+                CUdeviceptr parked[RT_LT_GRAPH_RESERVES];
+                for (int i = 0; i < saved_spares; ++i) parked[i] = lt->spare_graph_ws[i];
+                lt->n_spare_graph_ws = 0;
+                /* Seed dead graph 5 with 1 workspace, live graph 6 with existing transpose-only slot (ws=0). */
+                lt->graph_ws[5][0].stream = st->cu.stream;
+                lt->graph_ws[5][0].ws = parked[0];
+                lt->n_graph_ws[5] = 1;
+                lt->total_graph_slots++;
+                lt->live_graph_ws_total++;
+                st->cgraphs[5].in_use = false;
+                st->cgraphs[6].in_use = true;
+                st->cu.is_capturing = true;
+                st->cu.capturing_gid = 6;
+                lt->graph_ws[6][0].stream = st->cu.stream;
+                lt->graph_ws[6][0].ws = 0;
+                lt->n_graph_ws[6] = 1;
+                lt->total_graph_slots++;
+                CUdeviceptr claimed_re = rt_lt_claim_graph_workspace(st);
+                st->cu.is_capturing = false;
+                st->cu.capturing_gid = 0;
+                st_check(claimed_re == parked[0] && lt->n_graph_ws[5] == 0 && lt->live_graph_ws_total == 1,
+                         "WS-LEASE existing-slot claim recycles dead graph ws keeping live_graph_ws_total exact (1 -> 0 -> 1)");
+                st->cgraphs[6].in_use = false;
+                CUdeviceptr rec_back = rt_lt_recycle_workspace(st);
+                st_check(rec_back == parked[0] && lt->n_graph_ws[6] == 0 && lt->live_graph_ws_total == 0 &&
+                         lt->total_graph_slots == 0,
+                         "WS-LEASE direct recycle clears slot & decrements live_graph_ws_total to 0");
+                for (int i = 0; i < saved_spares; ++i) lt->spare_graph_ws[i] = parked[i];
+                lt->n_spare_graph_ws = saved_spares;
+            }
+
+            /* Mutation-killer (b): excess spare_graph_ws[] above RT_LT_GRAPH_RESERVES (6 -> 4) trimmed on reap! */
+            CUdeviceptr ex1 = 0, ex2 = 0;
+            (void)st_fake_cu_alloc(&ex1, RT_LT_WORKSPACE_BYTES);
+            (void)st_fake_cu_alloc(&ex2, RT_LT_WORKSPACE_BYTES);
+            lt->spare_graph_ws[lt->n_spare_graph_ws++] = ex1;
+            lt->spare_graph_ws[lt->n_spare_graph_ws++] = ex2;
+            lt->reap_pending = true;
+            rt_cublaslt_reap_retired(st);
+            st_check(lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES && !lt->reap_pending,
+                     "WS-LEASE excess spare_graph_ws[] (6 -> 4) trimmed back to RT_LT_GRAPH_RESERVES when 0 graphs live");
+
+            /* Mutation-killer (c): rt_lt_ensure_cgraph_workspace() drains reap_pending even when spares >= want! */
+            rt_lt_ensure_cgraph_workspace(st);
+            st->cu.is_capturing = true;
+            st->cu.capturing_gid = 1;
+            st->cgraphs[1].in_use = true;
+            CUdeviceptr w1_drain = rt_lt_claim_graph_workspace(st);
+            st->cu.is_capturing = false;
+            st->cu.capturing_gid = 0;
+            st->cgraphs[1].in_use = false;
+            /* Refill spare_graph_ws back to 4 so the while(n_spare < want) loop would NOT execute without reap_pending! */
+            CUdeviceptr pad_ws = 0;
+            (void)st_fake_cu_alloc(&pad_ws, RT_LT_WORKSPACE_BYTES);
+            lt->spare_graph_ws[lt->n_spare_graph_ws++] = pad_ws;
+            lt->reap_pending = true;
+            rt_lt_ensure_cgraph_workspace(st);
+            st_check(w1_drain != 0 && lt->n_graph_ws[1] == 0 && lt->live_graph_ws_total == 0 &&
+                     !lt->reap_pending && lt->n_spare_graph_ws == RT_LT_GRAPH_RESERVES,
+                     "WS-LEASE rt_lt_ensure_cgraph_workspace() drains reap_pending even when spares >= want");
+
+            st->cu.loaded = false;
+            st->cu.stream = NULL;
+            st->cu.cuStreamSynchronize = NULL;
+            st->cu.cuStreamBeginCapture_v2 = NULL;
+            st->cu.cuStreamEndCapture = NULL;
+            st->cu.cuGraphInstantiateWithFlags = NULL;
+            st->cu.cuGraphDestroy = NULL;
+            st->cu.cuGraphExecDestroy = NULL;
+            st->cu.cuGraphLaunch = NULL;
+            st->cu.cuThreadExchangeStreamCaptureMode = NULL;
+        }
+
+        RtCudaStreamsState *ss = (RtCudaStreamsState *)calloc(1, sizeof(RtCudaStreamsState));
+        st_check(ss != NULL, "WS-LEASE allocate mock streams state");
+        if (ss) {
+            CUstream s_def = (CUstream)(uintptr_t)0xD000u;
+            CUstream s_comm = (CUstream)(uintptr_t)0xC001u;
+            CUstream s_u1 = (CUstream)(uintptr_t)0xA001u;
+            CUstream s_u2 = (CUstream)(uintptr_t)0xB002u;
+            /* Phase 1: comm_stream present with has_user_streams == false across 3 live graphs! */
+            ss->default_stream = s_def;
+            ss->has_comm_stream = true;
+            ss->comm_stream = s_comm;
+            st->has_user_streams = false;
+            st->streams_state = ss;
+            st->cu.stream = s_def;
+            st_check(rt_streams_capture_count(st) == 2,
+                     "WS-LEASE comm_stream counted even when has_user_streams == false");
+            lt->transpose = (RtLtTransform)(uintptr_t)0x1u;
+            CUdeviceptr ws6[6] = {0};
+            RtLtScratch *sc6[6] = {0};
+            bool all_ok = true;
+            for (int g = 1; g <= 3; ++g) {
+                rt_lt_ensure_cgraph_workspace(st);
+                st->cu.is_capturing = true;
+                st->cu.capturing_gid = g;
+                st->cgraphs[g].in_use = true;
+                st->cu.stream = s_def;
+                CUdeviceptr ws0a = rt_lt_claim_graph_workspace(st);
+                CUdeviceptr ws0b = rt_lt_claim_graph_workspace(st);
+                RtLtScratch *sc0a = rt_lt_claim_graph_transpose(st, 4096);
+                RtLtScratch *sc0b = rt_lt_claim_graph_transpose(st, 4096);
+                st->cu.stream = s_comm;
+                CUdeviceptr ws1 = rt_lt_claim_graph_workspace(st);
+                RtLtScratch *sc1 = rt_lt_claim_graph_transpose(st, 4096);
+                st->cu.is_capturing = false;
+                st->cu.capturing_gid = 0;
+                st->cu.stream = s_def;
+                ws6[(g - 1) * 2] = ws0a;
+                ws6[(g - 1) * 2 + 1] = ws1;
+                sc6[(g - 1) * 2] = sc0a;
+                sc6[(g - 1) * 2 + 1] = sc1;
+                if (ws0a == 0 || ws1 == 0 || ws0a != ws0b || !sc0a || !sc1 || sc0a != sc0b) {
+                    all_ok = false;
+                }
+            }
+            for (int a = 0; a < 6 && all_ok; ++a) {
+                for (int b = a + 1; b < 6; ++b) {
+                    if (ws6[a] == ws6[b] || sc6[a] == sc6[b] || sc6[a]->ptr == sc6[b]->ptr) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            st_check(all_ok,
+                     "WS-LEASE all 6 (3 live graphs x 2 streams) workspaces AND transpose scratch are pairwise disjoint");
+            for (int g = 1; g <= 3; ++g) st->cgraphs[g].in_use = false;
+            rt_cublaslt_reap_retired(st);
+            st_check(lt->n_graph_ws[1] == 0 && lt->n_graph_ws[2] == 0 && lt->n_graph_ws[3] == 0,
+                     "WS-LEASE reap drains all dead-graph .scratch slots and resets n_graph_ws to 0");
+
+            /* Phase 2: 2 user streams + default + comm (concurrent branches in 1 graph). */
+            ss->stream_used[1] = true;
+            ss->streams[1] = s_u1;
+            ss->stream_used[2] = true;
+            ss->streams[2] = s_u2;
+            st->has_user_streams = true;
+            rt_lt_ensure_cgraph_workspace(st);
+            st->cu.is_capturing = true;
+            st->cu.capturing_gid = 1;
+            st->cgraphs[1].in_use = true;
+            st->cu.stream = s_u1;
+            CUdeviceptr wu1 = rt_lt_claim_graph_workspace(st);
+            RtLtScratch *su1 = rt_lt_claim_graph_transpose(st, 4096);
+            st->cu.stream = s_u2;
+            CUdeviceptr wu2 = rt_lt_claim_graph_workspace(st);
+            RtLtScratch *su2 = rt_lt_claim_graph_transpose(st, 4096);
+            st->cu.is_capturing = false;
+            st->cu.capturing_gid = 0;
+            st->cu.stream = s_def;
+            st_check(wu1 != 0 && wu2 != 0 && wu1 != wu2 && su1 && su2 && su1 != su2 && su1->ptr != su2->ptr,
+                     "WS-LEASE same-graph user streams receive disjoint ws and disjoint transpose scratch");
+            st->cgraphs[1].in_use = false;
+            rt_cublaslt_reap_retired(st);
+
+            /* Phase 3a: 20 create/capture/free cycles on gid=1 with stream churn (S_1..S_20)
+             * AND growing transpose sizes (512 B .. 64 MiB), plus capture #21. */
+            ss->stream_used[1] = false;
+            ss->stream_used[2] = false;
+            ss->has_comm_stream = false;
+            st->has_user_streams = false;
+            bool churn_ok = true;
+            char teb[128] = {0};
+            for (int cyc = 0; cyc < 20; ++cyc) {
+                CUstream sc_cur = (CUstream)(uintptr_t)(0xE100u + (uintptr_t)cyc * 16u);
+                size_t sz = (size_t)512u << (cyc < 17 ? cyc : 17); /* 512 B .. 64 MiB */
+                ss->default_stream = sc_cur;
+                st->cu.stream = sc_cur;
+                if (!rt_lt_prepare_graph_transposes(st, sz, teb, sizeof(teb))) { churn_ok = false; break; }
+                rt_lt_ensure_cgraph_workspace(st);
+                st->cu.is_capturing = true;
+                st->cu.capturing_gid = 1;
+                st->cgraphs[1].in_use = true;
+                RtLtScratch *got = rt_lt_claim_graph_transpose(st, sz);
+                st->cu.is_capturing = false;
+                st->cu.capturing_gid = 0;
+                if (!got || got->bytes < sz) { churn_ok = false; break; }
+                st->cgraphs[1].in_use = false;
+                rt_cublaslt_reap_retired(st);
+                if (lt->n_graph_ws[1] != 0) { churn_ok = false; break; }
+            }
+            /* Capture #21 after 20 churn cycles must still succeed cleanly! */
+            ss->default_stream = s_def;
+            st->cu.stream = s_def;
+            rt_lt_ensure_cgraph_workspace(st);
+            st->cu.is_capturing = true;
+            st->cu.capturing_gid = 1;
+            st->cgraphs[1].in_use = true;
+            RtLtScratch *got21 = rt_lt_claim_graph_transpose(st, 64u * 1024u * 1024u);
+            st->cu.is_capturing = false;
+            st->cu.capturing_gid = 0;
+            st->cgraphs[1].in_use = false;
+            rt_cublaslt_reap_retired(st);
+            st_check(churn_ok && got21 != NULL && lt->n_graph_ws[1] == 0 &&
+                     g_st_ws_live <= RT_LT_GRAPH_RESERVES + RT_LT_MAX_GRAPH_STREAMS,
+                     "WS-LEASE 20 stream-churn + growing-size (512B..64MiB) cycles + capture #21 bounded & 0 zombie slots");
+
+            /* Phase 3b: 20 fixed-size dead-graph transpose-steal cycles WITHOUT reaping in between,
+             * plus failed oversized claim leaving no empty slot. Reset to exactly 1 spare so every
+             * g_dst MUST steal directly from dead g_src (exercising dead-graph compaction). */
+            for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) {
+                rt_lt_free_scratch(st, lt->spare_transpose[k].scratch);
+                lt->spare_transpose[k].scratch = NULL;
+            }
+            bool steal_ok = rt_lt_prepare_graph_transposes(st, 4096, teb, sizeof(teb));
+            /* Seed gid=1 with the lone spare scratch, then mark gid=1 dead without reaping. */
+            ss->default_stream = s_def;
+            st->cu.stream = s_def;
+            st->cu.is_capturing = true;
+            st->cu.capturing_gid = 1;
+            st->cgraphs[1].in_use = true;
+            if (!rt_lt_claim_graph_transpose(st, 4096)) steal_ok = false;
+            st->cu.is_capturing = false;
+            st->cu.capturing_gid = 0;
+            st->cgraphs[1].in_use = false;
+            for (int cyc = 0; cyc < 20 && steal_ok; ++cyc) {
+                int g_src = (cyc & 1) ? 2 : 1;
+                int g_dst = (cyc & 1) ? 1 : 2;
+                CUstream s_cur = (CUstream)(uintptr_t)(0xF100u + (uintptr_t)cyc * 16u);
+                ss->default_stream = s_cur;
+                st->cu.stream = s_cur;
+                st->cu.is_capturing = true;
+                st->cu.capturing_gid = g_dst;
+                st->cgraphs[g_dst].in_use = true;
+                RtLtScratch *sc_stolen = rt_lt_claim_graph_transpose(st, 4096);
+                /* Oversized failed claim on a fresh stream must NOT leave an empty {stream, 0, NULL} slot. */
+                st->cu.stream = (CUstream)(uintptr_t)0xDEAD0001u;
+                int before_n = lt->n_graph_ws[g_dst];
+                RtLtScratch *fail_sc = rt_lt_claim_graph_transpose(st, (size_t)512u * 1024u * 1024u);
+                st->cu.is_capturing = false;
+                st->cu.capturing_gid = 0;
+                st->cgraphs[g_dst].in_use = false; /* dead, no reap! */
+                if (!sc_stolen || fail_sc != NULL || lt->n_graph_ws[g_dst] != before_n ||
+                    lt->n_graph_ws[g_src] != 0) {
+                    steal_ok = false;
+                    break;
+                }
+            }
+            rt_cublaslt_reap_retired(st);
+            st_check(steal_ok && lt->n_graph_ws[1] == 0 && lt->n_graph_ws[2] == 0,
+                     "WS-LEASE 20 dead-graph steal cycles compact zombie slots & failed claims leave 0 empty slots");
+
+            /* Phase 3c: 15 same-stream growing-size prepare cycles with no live graphs -> 0 ->previous leak. */
+            bool grow_ok = true;
+            ss->default_stream = s_def;
+            st->cu.stream = s_def;
+            for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) {
+                rt_lt_free_scratch(st, lt->spare_transpose[k].scratch);
+                lt->spare_transpose[k].scratch = NULL;
+            }
+            lt->max_transpose_bytes = 0;
+            for (int cyc = 0; cyc < 15; ++cyc) {
+                size_t sz = (size_t)512u << cyc; /* 512 B .. 8 MiB */
+                if (!rt_lt_prepare_graph_transposes(st, sz, teb, sizeof(teb))) { grow_ok = false; break; }
+                if (!lt->spare_transpose[0].scratch || lt->spare_transpose[0].scratch->previous != NULL) {
+                    grow_ok = false;
+                    break;
+                }
+            }
+            st_check(grow_ok && g_st_ws_live == RT_LT_GRAPH_RESERVES + 1 + (lt->n_bufs > 0 ? 1 : 0),
+                     "WS-LEASE 15 same-stream growing-size cycles keep 0 superseded ->previous generations");
+
+            st->streams_state = NULL;
+            st->has_user_streams = false;
+            st->cu.stream = NULL;
+            lt->transpose = NULL;
+            free(ss);
+        }
+    }
+
+    /* 4. Shutdown releases remaining 4 reserves (zero leaks). */
+    rt_cublaslt_shutdown(st);
+    st_check(g_st_ws_live == 0 && st->cublaslt == NULL,
+             "WS-LEASE shutdown frees remaining 4 reserves (0 leaked)");
+    free(st);
+}
+
 static void st_sigbus(void) {
     struct sigaction host, saved;
     memset(&host, 0, sizeof(host));
@@ -3725,8 +5111,7 @@ typedef struct {
 static void *st_race_toggler(void *arg) {
     StRaceCtl *c = (StRaceCtl *)arg;
     while (!atomic_load(&c->stop)) {
-        rt_sigbus_init();
-        (void)rt_sigbus_uninstall();
+        if (rt_sigbus_init()) (void)rt_sigbus_uninstall();
         atomic_fetch_add(&c->cycles, 1);
     }
     return NULL;
@@ -3785,7 +5170,7 @@ static int st_oneshot_child_setup(void) {
     host.sa_flags = SA_SIGINFO | SA_RESETHAND;
     sigemptyset(&host.sa_mask);
     if (sigaction(SIGBUS, &host, NULL) != 0) return 2;
-    rt_sigbus_init();
+    if (!rt_sigbus_init()) return 4;
     raise(SIGBUS);
     return g_st_oneshot_hits == 1 ? 0 : 3;
 }
@@ -3868,7 +5253,7 @@ static int st_async_child(void (*dfl)(int)) {
     alarm(20);
     (void)rt_sigbus_uninstall();
     signal(SIGBUS, dfl);
-    rt_sigbus_init();
+    if (!rt_sigbus_init()) return 5;
     if (st_queue_sigbus(BUS_MCEERR_AO) != 0) return 2;
     if (dfl == SIG_DFL) return 3;
     return st_guard_catches() ? 0 : 4;
@@ -3956,6 +5341,216 @@ static void st_fork_exit(bool in_call) {
     st_check(WIFEXITED(status) && WEXITSTATUS(status) == 0, what);
 }
 
+/* Fork with live CPU context holding safetensors + CKPT_ASYNC state: child reclaims CPU-only
+ * inherited allocations, resets g_ackpt without hanging, and runs fresh safetensors + CKPT_ASYNC. */
+static void st_fork_child_safetensors_ckpt(void) {
+    RtFfiState *parent = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    st_check(parent != NULL, "fork-st: parent create");
+    if (!parent) return;
+    float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    uint64_t hp = 0;
+    st_check(alien_ml_ffi_upload_f32(parent, vals, 4, &hp) == RT_FFI_OK, "fork-st: parent upload");
+    char out[512], cmd[256];
+    uint64_t n = 0;
+    unsigned long long sid = 0, fid = 0, jid = 0;
+    bool pok = st_rpc(parent, "V1 1 SAFETENSORS_SAVE_BEGIN p.safetensors", out, sizeof(out), &n) == RT_FFI_OK &&
+               sscanf(out, "OK 1 %llu", &sid) == 1;
+    if (pok) {
+        snprintf(cmd, sizeof(cmd), "V1 2 SAFETENSORS_SAVE_ADD %llu w %llu", sid, (unsigned long long)hp);
+        pok = st_rpc(parent, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 2", 4) == 0;
+    }
+    if (pok) {
+        snprintf(cmd, sizeof(cmd), "V1 3 SAFETENSORS_SAVE_COMMIT %llu", sid);
+        pok = st_rpc(parent, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 3", 4) == 0;
+    }
+    if (pok) {
+        pok = st_rpc(parent, "V1 4 SAFETENSORS_OPEN p.safetensors", out, sizeof(out), &n) == RT_FFI_OK &&
+              sscanf(out, "OK 4 %llu", &fid) == 1;
+    }
+    if (pok) {
+        pok = st_rpc(parent, "V1 5 CKPT_ASYNC_BEGIN p.ackpt 1 0 1 0 0", out, sizeof(out), &n) == RT_FFI_OK &&
+              sscanf(out, "OK 5 %llu", &jid) == 1;
+    }
+    if (pok) {
+        snprintf(cmd, sizeof(cmd), "V1 6 CKPT_ASYNC_ADD %llu w %llu", jid, (unsigned long long)hp);
+        pok = st_rpc(parent, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 6", 4) == 0;
+    }
+    if (pok) {
+        snprintf(cmd, sizeof(cmd), "V1 7 CKPT_ASYNC_COMMIT %llu", jid);
+        pok = st_rpc(parent, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 7", 4) == 0;
+    }
+    if (pok) {
+        snprintf(cmd, sizeof(cmd), "V1 8 CKPT_ASYNC_WAIT %llu", jid);
+        pok = st_rpc(parent, cmd, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 8", 4) == 0;
+    }
+    st_check(pok, "fork-st: parent safetensors + CKPT_ASYNC setup");
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(15);
+        RtFfiState *ch = alien_ml_ffi_gpu_create("cpu", 0, 1);
+        if (!ch) _exit(10);
+        uint64_t hc = 0;
+        if (alien_ml_ffi_upload_f32(ch, vals, 4, &hc) != RT_FFI_OK) _exit(11);
+        unsigned long long csid = 0, cfid = 0, cjid = 0;
+        if (st_rpc(ch, "V1 1 SAFETENSORS_SAVE_BEGIN c.safetensors", out, sizeof(out), &n) != RT_FFI_OK ||
+            sscanf(out, "OK 1 %llu", &csid) != 1) _exit(12);
+        snprintf(cmd, sizeof(cmd), "V1 2 SAFETENSORS_SAVE_ADD %llu w %llu", csid, (unsigned long long)hc);
+        if (st_rpc(ch, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 2", 4) != 0) _exit(13);
+        snprintf(cmd, sizeof(cmd), "V1 3 SAFETENSORS_SAVE_COMMIT %llu", csid);
+        if (st_rpc(ch, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 3", 4) != 0) _exit(14);
+        if (st_rpc(ch, "V1 4 SAFETENSORS_OPEN c.safetensors", out, sizeof(out), &n) != RT_FFI_OK ||
+            sscanf(out, "OK 4 %llu", &cfid) != 1) _exit(15);
+        snprintf(cmd, sizeof(cmd), "V1 5 SAFETENSORS_CLOSE %llu", cfid);
+        if (st_rpc(ch, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 5", 4) != 0) _exit(16);
+        if (st_rpc(ch, "V1 6 CKPT_ASYNC_BEGIN c.ackpt 2 0 1 0 0", out, sizeof(out), &n) != RT_FFI_OK ||
+            sscanf(out, "OK 6 %llu", &cjid) != 1) _exit(17);
+        snprintf(cmd, sizeof(cmd), "V1 7 CKPT_ASYNC_ADD %llu w %llu", cjid, (unsigned long long)hc);
+        if (st_rpc(ch, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 7", 4) != 0) _exit(18);
+        snprintf(cmd, sizeof(cmd), "V1 8 CKPT_ASYNC_COMMIT %llu", cjid);
+        if (st_rpc(ch, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 8", 4) != 0) _exit(19);
+        snprintf(cmd, sizeof(cmd), "V1 9 CKPT_ASYNC_WAIT %llu", cjid);
+        if (st_rpc(ch, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 9", 4) != 0) _exit(20);
+        if (alien_ml_ffi_destroy(ch) != RT_FFI_OK) _exit(21);
+        exit(0);
+    }
+    int status = st_wait_child(pid);
+    st_check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+             "fork-st: child creates fresh context with safetensors + CKPT_ASYNC and exits cleanly");
+    if (fid) {
+        snprintf(cmd, sizeof(cmd), "V1 9 SAFETENSORS_CLOSE %llu", fid);
+        (void)st_rpc(parent, cmd, out, sizeof(out), &n);
+    }
+    st_check(alien_ml_ffi_destroy(parent) == RT_FFI_OK, "fork-st: parent destroy intact after child fork");
+}
+
+/* Stress test: concurrent CKPT_ASYNC_COMMIT (sync_mode=0, 16 MiB tensor) + rapid fork() + exit(0).
+ * Verifies atomic ownership transfer in rt_ackpt_writer_main and FFI_FORK_UNUSABLE handling prevent
+ * any double-free or crash across 200+ concurrent forks. */
+static void st_fork_concurrent_ackpt_commit(void) {
+    RtFfiState *parent = alien_ml_ffi_gpu_create("cpu", 0, 1);
+    st_check(parent != NULL, "fork-ackpt: parent create");
+    if (!parent) return;
+    char out[512], cmd[256];
+    uint64_t n = 0;
+    unsigned long long h = 0;
+    /* 16 MiB tensor = 4,194,304 f32 elements */
+    bool ok = st_rpc(parent, "V1 1 FILL f32 4194304 1.25", out, sizeof(out), &n) == RT_FFI_OK &&
+              sscanf(out, "OK 1 %llu", &h) == 1;
+    st_check(ok, "fork-ackpt: allocate 16 MiB f32 tensor");
+    if (!ok) {
+        (void)alien_ml_ffi_destroy(parent);
+        return;
+    }
+    int bad_children = 0;
+    int total_forks = 0;
+    for (int round = 0; round < 10 && bad_children == 0; ++round) {
+        unsigned long long jid = 0;
+        snprintf(cmd, sizeof(cmd), "V1 2 CKPT_ASYNC_BEGIN stress_%d.ackpt %d 0 1 0 0", round, round + 1);
+        if (st_rpc(parent, cmd, out, sizeof(out), &n) != RT_FFI_OK || sscanf(out, "OK 2 %llu", &jid) != 1) {
+            bad_children++;
+            break;
+        }
+        snprintf(cmd, sizeof(cmd), "V1 3 CKPT_ASYNC_ADD %llu w %llu", jid, h);
+        if (st_rpc(parent, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 3", 4) != 0) {
+            bad_children++;
+            break;
+        }
+        snprintf(cmd, sizeof(cmd), "V1 4 CKPT_ASYNC_COMMIT %llu", jid);
+        if (st_rpc(parent, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 4", 4) != 0) {
+            bad_children++;
+            break;
+        }
+        /* Rapidly fork + exit(0) 20 times per 16 MiB background write (200 total forks). */
+        for (int f = 0; f < 20; ++f) {
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                alarm(10);
+                exit(0);
+            }
+            if (pid < 0) {
+                bad_children++;
+                break;
+            }
+            int st = st_wait_child(pid);
+            total_forks++;
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                bad_children++;
+                break;
+            }
+        }
+        snprintf(cmd, sizeof(cmd), "V1 5 CKPT_ASYNC_WAIT %llu", jid);
+        if (st_rpc(parent, cmd, out, sizeof(out), &n) != RT_FFI_OK || strncmp(out, "OK 5", 4) != 0) {
+            bad_children++;
+            break;
+        }
+    }
+    st_check(bad_children == 0 && total_forks == 200,
+             "fork-ackpt: 200 concurrent fork()+exit(0) children during 16 MiB CKPT_ASYNC_COMMIT exit 0 cleanly");
+    st_check(alien_ml_ffi_destroy(parent) == RT_FFI_OK, "fork-ackpt: parent destroy clean");
+}
+
+static _Atomic bool g_st_sb_stop = false;
+static _Atomic int g_st_sb_hits = 0;
+static void st_sb_ret_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig;
+    (void)info;
+    (void)uctx;
+    atomic_fetch_add_explicit(&g_st_sb_hits, 1, memory_order_relaxed);
+}
+static void *st_sb_raiser_thread(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&g_st_sb_stop, memory_order_relaxed)) {
+        (void)raise(SIGBUS);
+    }
+    return NULL;
+}
+
+/* Stress test: 2 threads continuously firing raise(SIGBUS) through rt_sigbus_handler while parent
+ * forks 400 children that exit(0) (invoking rt_sigbus_fini): verifies g_rt_sigbus_in_flight reset
+ * in ffi_atfork_child prevents any child hang (0/400 hangs). */
+static void st_fork_sigbus_quiescence(void) {
+    struct sigaction prev, ret;
+    memset(&ret, 0, sizeof(ret));
+    ret.sa_sigaction = st_sb_ret_handler;
+    ret.sa_flags = SA_SIGINFO;
+    sigemptyset(&ret.sa_mask);
+    sigaction(SIGBUS, &ret, &prev);
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    st_check(st != NULL && rt_sigbus_init(), "fork-sigbus: install rt_sigbus_handler over returning host handler");
+    atomic_store(&g_st_sb_stop, false);
+    atomic_store(&g_st_sb_hits, 0);
+    pthread_t th[2];
+    pthread_create(&th[0], NULL, st_sb_raiser_thread, NULL);
+    pthread_create(&th[1], NULL, st_sb_raiser_thread, NULL);
+    int bad = 0;
+    for (int i = 0; i < 400 && bad == 0; ++i) {
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(5);
+            exit(0);
+        }
+        if (pid < 0) {
+            bad++;
+            break;
+        }
+        int status = st_wait_child(pid);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) bad++;
+    }
+    atomic_store(&g_st_sb_stop, true);
+    pthread_join(th[0], NULL);
+    pthread_join(th[1], NULL);
+    if (st) (void)alien_ml_ffi_destroy(st);
+    sigaction(SIGBUS, &prev, NULL);
+    st_check(bad == 0 && atomic_load(&g_st_sb_hits) > 0,
+             "fork-sigbus: 400 fork()+exit(0) children during active SIGBUS handler traffic exit cleanly (0 hangs)");
+}
+
 /* Session ids stop at 2^59 - 1, so an id never wraps to 0 and both it and its handle stay below 2^60. */
 static void st_session_id_limit(void) {
     uint64_t saved = g_ffi_next_session_id;
@@ -4035,6 +5630,16 @@ static int st_dlopen_host(const char *lib_path) {
     host.sa_flags = SA_SIGINFO;
     sigemptyset(&host.sa_mask);
     sigaction(SIGBUS, &host, NULL);
+    int fails = 0;
+    /* Run st_dlclose_live in an isolated fresh subprocess BEFORE this process pins the DSO on
+     * chained-host-handler destroy, so dlclose-without-destroy exercises an unpinned fresh copy. */
+    {
+        fflush(stdout);
+        pid_t lpid = fork();
+        if (lpid == 0) _exit(st_dlclose_live(lib_path) ? 1 : 0);
+        int lstatus = st_wait_child(lpid);
+        if (!(WIFEXITED(lstatus) && WEXITSTATUS(lstatus) == 0)) fails++;
+    }
     void *lib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
         printf("[FAIL] dlopen %s: %s\n", lib_path, dlerror());
@@ -4044,7 +5649,6 @@ static int st_dlopen_host(const char *lib_path) {
     StDestroyFn destroy = (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy");
     StRpcFn rpc = (StRpcFn)dlsym(lib, "alien_ml_ffi_rpc");
     StDownloadFn download = (StDownloadFn)dlsym(lib, "alien_ml_ffi_download");
-    int fails = 0;
     void *st = (create && destroy && rpc && download) ? create("cpu", 1) : NULL;
     if (!st) {
         printf("[FAIL] dlopen host: create\n");
@@ -4068,7 +5672,53 @@ static int st_dlopen_host(const char *lib_path) {
     bool after = st_host_fault();
     printf("%s dlopen host: host fault after dlclose reaches the host handler\n", after ? "[PASS]" : "[FAIL]");
     fails += !after;
-    fails += st_dlclose_live(lib_path);
+    /* 5 cycles of dlopen -> create -> SAFETENSORS_SAVE/OPEN -> destroy -> dlclose:
+     * verifies rt_sigbus_fini() frees chain records with 0 bytes lost across repeated unloads. */
+    {
+        bool cyc_ok = true;
+        for (int cyc = 0; cyc < 5 && cyc_ok; ++cyc) {
+            void *lh = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+            if (!lh) { cyc_ok = false; break; }
+            StCreateFn cr = (StCreateFn)dlsym(lh, "alien_ml_ffi_create");
+            StDestroyFn ds = (StDestroyFn)dlsym(lh, "alien_ml_ffi_destroy");
+            StRpcFn rp = (StRpcFn)dlsym(lh, "alien_ml_ffi_rpc");
+            void *cs = (cr && ds && rp) ? cr("cpu", 1) : NULL;
+            if (!cs) { dlclose(lh); cyc_ok = false; break; }
+            char out[512], cmd[256];
+            uint64_t n = 0;
+            unsigned long long h = 0, sid = 0, fid = 0;
+            const char *c1 = "V1 1 FILL f32 4 1.0";
+            cyc_ok = rp(cs, c1, strlen(c1), out, sizeof(out) - 1, &n) == 0 &&
+                     (out[n] = '\0', sscanf(out, "OK 1 %llu", &h) == 1);
+            if (cyc_ok) {
+                const char *c2 = "V1 2 SAFETENSORS_SAVE_BEGIN cyc.safetensors";
+                cyc_ok = rp(cs, c2, strlen(c2), out, sizeof(out) - 1, &n) == 0 &&
+                         (out[n] = '\0', sscanf(out, "OK 2 %llu", &sid) == 1);
+            }
+            if (cyc_ok) {
+                snprintf(cmd, sizeof(cmd), "V1 3 SAFETENSORS_SAVE_ADD %llu w %llu", sid, h);
+                cyc_ok = rp(cs, cmd, strlen(cmd), out, sizeof(out) - 1, &n) == 0 && strncmp(out, "OK 3", 4) == 0;
+            }
+            if (cyc_ok) {
+                snprintf(cmd, sizeof(cmd), "V1 4 SAFETENSORS_SAVE_COMMIT %llu", sid);
+                cyc_ok = rp(cs, cmd, strlen(cmd), out, sizeof(out) - 1, &n) == 0 && strncmp(out, "OK 4", 4) == 0;
+            }
+            if (cyc_ok) {
+                const char *c5 = "V1 5 SAFETENSORS_OPEN cyc.safetensors";
+                cyc_ok = rp(cs, c5, strlen(c5), out, sizeof(out) - 1, &n) == 0 &&
+                         (out[n] = '\0', sscanf(out, "OK 5 %llu", &fid) == 1);
+            }
+            if (cyc_ok) {
+                snprintf(cmd, sizeof(cmd), "V1 6 SAFETENSORS_CLOSE %llu", fid);
+                cyc_ok = rp(cs, cmd, strlen(cmd), out, sizeof(out) - 1, &n) == 0 && strncmp(out, "OK 6", 4) == 0;
+            }
+            ds(cs);
+            dlclose(lh);
+        }
+        printf("%s dlopen host: 5x dlopen -> SAFETENSORS_OPEN -> destroy -> dlclose cycles clean\n",
+               cyc_ok ? "[PASS]" : "[FAIL]");
+        fails += !cyc_ok;
+    }
     if (fails) {
         printf("[FAIL] rt_ffi dlopen host: %d failed checks\n", fails);
         return 1;
@@ -5185,11 +6835,16 @@ int main(int argc, char **argv) {
     st_aba();
     st_session_id_limit();
     st_sigbus();
+    st_safetensors_sigbus();
+    st_lt_graph_workspace_lease_reclaim();
     st_sigbus_race();
     st_sigbus_resethand();
     st_sigbus_async();
     st_fork_exit(false);
     st_fork_exit(true);
+    st_fork_child_safetensors_ckpt();
+    st_fork_concurrent_ackpt_commit();
+    st_fork_sigbus_quiescence();
     const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
     if (cuda && strcmp(cuda, "1") == 0) {
         st_cuda_mock();
