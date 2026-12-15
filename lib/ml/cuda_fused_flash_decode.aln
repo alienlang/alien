@@ -570,6 +570,8 @@
       "  bar.sync 0;"))
 
   ;; Emit D==128 4-warp Split-S 128-bit coalesced v4.f32 reduction fast path.
+  ;; Checks once if any weight in sm_w[0..S-1] is 0.0: if none, runs a branchless 4x-unrolled
+  ;; ld.global.nc.v4.f32 loop (16 splits/step); otherwise falls back to exact NaN-safe zero-weight skip.
   (def- ffd-reduce-d128-lines ((dt sym) (sh i64)) -> (list str)
     (append
       (list
@@ -580,6 +582,30 @@
         "  mov.u32 %r10, %r16; add.u32 %r11, %r9, %r16; mul.wide.u32 %rd14, %r11, 512;"
         "  mul.wide.u32 %rd15, %r17, 16; add.u64 %rd14, %rd14, %rd15; add.u64 %rd14, %rd0, %rd14;"
         "  mov.u32 %r12, sm_w; shl.b32 %r13, %r16, 2; add.u32 %r12, %r12, %r13;"
+        ;; Fast check: are all S weights strictly > 0? (1 warp vote across lanes 0..31 for S<=64)
+        "  mov.u32 %r18, 0; setp.lt.u32 %p1, %r17, %r4; @!%p1 bra L_RD_Z1;"
+        "  mov.u32 %r19, sm_w; shl.b32 %r20, %r17, 2; add.u32 %r19, %r19, %r20; ld.shared.f32 %f6, [%r19];"
+        "  setp.eq.f32 %p1, %f6, 0f00000000; @%p1 mov.u32 %r18, 1;"
+        "L_RD_Z1:"
+        "  add.u32 %r21, %r17, 32; setp.lt.u32 %p1, %r21, %r4; @!%p1 bra L_RD_Z2;"
+        "  mov.u32 %r19, sm_w; shl.b32 %r20, %r21, 2; add.u32 %r19, %r19, %r20; ld.shared.f32 %f6, [%r19];"
+        "  setp.eq.f32 %p1, %f6, 0f00000000; @%p1 mov.u32 %r18, 1;"
+        "L_RD_Z2:"
+        "  setp.ne.u32 %p1, %r18, 0; vote.sync.any.pred %p0, %p1, 0xffffffff; @%p0 bra L_RD_F8;"
+        ;; Branchless 4x-unrolled hot loop (4 splits per warp = 16 splits per step!)
+        "L_RD_B16:"
+        "  add.u32 %r18, %r10, 12; setp.ge.u32 %p0, %r18, %r4; @%p0 bra L_RD_F8;"
+        "  ld.shared.f32 %f6, [%r12]; ld.shared.f32 %f7, [%r12+16];"
+        "  ld.shared.f32 %f20, [%r12+32]; ld.shared.f32 %f21, [%r12+48];"
+        "  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14];"
+        "  ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14+2048];"
+        "  fma.rn.f32 %f8, %f6, %f12, %f8; fma.rn.f32 %f9, %f6, %f13, %f9; fma.rn.f32 %f10, %f6, %f14, %f10; fma.rn.f32 %f11, %f6, %f15, %f11;"
+        "  fma.rn.f32 %f8, %f7, %f16, %f8; fma.rn.f32 %f9, %f7, %f17, %f9; fma.rn.f32 %f10, %f7, %f18, %f10; fma.rn.f32 %f11, %f7, %f19, %f11;"
+        "  ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14+4096];"
+        "  ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14+6144];"
+        "  fma.rn.f32 %f8, %f20, %f12, %f8; fma.rn.f32 %f9, %f20, %f13, %f9; fma.rn.f32 %f10, %f20, %f14, %f10; fma.rn.f32 %f11, %f20, %f15, %f11;"
+        "  fma.rn.f32 %f8, %f21, %f16, %f8; fma.rn.f32 %f9, %f21, %f17, %f9; fma.rn.f32 %f10, %f21, %f18, %f10; fma.rn.f32 %f11, %f21, %f19, %f11;"
+        "  add.u32 %r12, %r12, 64; add.u64 %rd14, %rd14, 8192; add.u32 %r10, %r10, 16; bra L_RD_B16;"
         "L_RD_F8:"
         "  add.u32 %r18, %r10, 4; setp.ge.u32 %p0, %r18, %r4; @%p0 bra L_RD_F4;"
         "  ld.shared.f32 %f6, [%r12]; ld.shared.f32 %f7, [%r12+16];"
@@ -608,7 +634,23 @@
         "L_RD_FM:"
         "  mov.u32 %r12, sm_o; shl.b32 %r13, %r16, 9; add.u32 %r12, %r12, %r13; shl.b32 %r13, %r17, 4; add.u32 %r12, %r12, %r13;"
         "  st.shared.v4.f32 [%r12], {%f8, %f9, %f10, %f11};"
-        "  bar.sync 0;"
+        "  bar.sync 0;")
+      (if (or (eq dt 'bf16) (eq dt 'f16))
+        (let ((tag (if (eq dt 'bf16) "bf16" "f16")))
+          (list
+            ;; Coalesced 32-bit packed bf16x2/f16x2 store by threads 0..63 (when 4B aligned)
+            "  and.b64 %rd16, %rd13, 3; setp.ne.u64 %p0, %rd16, 0; @%p0 bra L_RD_FMS;"
+            "  setp.ge.u32 %p0, %r7, 64; @%p0 bra L_RD_RET;"
+            "  mov.u32 %r12, sm_o; shl.b32 %r13, %r7, 3; add.u32 %r12, %r12, %r13;"
+            "  ld.shared.v2.f32 {%f5, %f12}, [%r12];      ld.shared.v2.f32 {%f6, %f13}, [%r12+512];"
+            "  ld.shared.v2.f32 {%f7, %f14}, [%r12+1024]; ld.shared.v2.f32 {%f8, %f15}, [%r12+1536];"
+            "  add.f32 %f5, %f5, %f6; add.f32 %f7, %f7, %f8; add.f32 %f5, %f5, %f7;"
+            "  add.f32 %f12, %f12, %f13; add.f32 %f14, %f14, %f15; add.f32 %f12, %f12, %f14;"
+            (cat "  cvt.rn." tag "x2.f32 %rb0, %f12, %f5;")
+            "  mul.wide.u32 %rd16, %r7, 4; add.u64 %rd16, %rd13, %rd16; st.global.b32 [%rd16], %rb0; bra L_RD_RET;"
+            "L_RD_FMS:"))
+        nil)
+      (list
         "  mov.u32 %r12, sm_o; shl.b32 %r13, %r7, 2; add.u32 %r12, %r12, %r13;"
         "  ld.shared.f32 %f5, [%r12]; ld.shared.f32 %f6, [%r12+512]; ld.shared.f32 %f7, [%r12+1024]; ld.shared.f32 %f8, [%r12+1536];"
         "  add.f32 %f5, %f5, %f6; add.f32 %f7, %f7, %f8; add.f32 %f5, %f5, %f7;"
@@ -631,9 +673,10 @@
             (if (equal arch "sm_80") ") .maxnreg 32 {" ") {")
             "  .reg .pred %p<4>;"
             "  .reg .b16 %h<2>;"
+            "  .reg .b32 %rb<2>;"
             "  .reg .u32 %r<24>;"
             "  .reg .u64 %rd<32>;"
-            "  .reg .f32 %f<20>;"
+            "  .reg .f32 %f<22>;"
             "  .shared .align 16 .f32 sm_w[64];"
             "  .shared .align 4 .f32 sm_tmp[4];"
             "  .shared .align 16 .f32 sm_o[512];")
