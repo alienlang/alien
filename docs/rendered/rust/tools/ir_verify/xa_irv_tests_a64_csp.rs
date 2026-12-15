@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -298,6 +298,33 @@ fn xav_a64_csp_pos_cases() -> Vec<Val> {
                 vec![sym("movz"), 16, 7, 0],
                 vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
                 vec![sym("stp-q-off"), 31, 31, 29, -3],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-csp-pos-rt-b-str-eq",
+            true,
+            xav_a64_csp_t_dump("xfn_streq_a64", 3, vec![
+                vec![sym("lbl"), "xfn_streq_a64"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -4],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("bl"), "rt_b_str"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_str_eq"],
+                vec![sym("stur-x"), 0, 29, -24],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("movz"), 1, 7, 0],
                 vec![sym("bl"), "rt_b_cons"],
                 vec![sym("ldur-x"), 19, 29, -16],
                 vec![sym("mov-rr"), 31, 29],
@@ -5144,6 +5171,81 @@ fn xav_a64_csp_pos_movw_cases() -> Vec<Val> {
     ]
 }
 
+/// Negative A-CSP/GC fixtures for Wave S1 `rt_b_str_eq`: enforces arity 2 (rejects dead `x1` and frame-pointer `x0`)
+/// and treats `rt_b_str_eq` fail-closed as a GC safepoint (rejects an uninitialized GC-root slot).
+// local
+fn xav_a64_csp_neg_str_eq_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-csp-neg-rt-b-str-eq-clob-x1",
+            true,
+            xav_a64_csp_t_dump("xfn_streq_a64n1", 3, vec![
+                vec![sym("lbl"), "xfn_streq_a64n1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -4],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("bl"), "rt_b_str"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("bl"), "rt_b_str_eq"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "call-clobbered dead register passed in x1 to rt_b_str_eq"
+        ],
+        vec![
+            "a64-csp-neg-rt-b-str-eq-fp-x0",
+            true,
+            xav_a64_csp_t_dump("xfn_streq_a64n2", 3, vec![
+                vec![sym("lbl"), "xfn_streq_a64n2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stp-off"), 16, 16, 29, -4],
+                vec![sym("mov-rr"), 0, 29],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_str_eq"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "frame/stack/TC pointer passed in x0 to rt_b_str_eq"
+        ],
+        vec![
+            "a64-csp-neg-rt-b-str-eq-uninit-gc-root",
+            true,
+            xav_a64_csp_t_dump("xfn_streq_a64n3", 3, vec![
+                vec![sym("lbl"), "xfn_streq_a64n3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 48],
+                vec![sym("movz"), 16, 3, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -32],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_str_eq"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-24]"
+        ]
+    ]
+}
+
 /// Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
 // local
 fn xav_a64_csp_neg_movw_cases() -> Vec<Val> {
@@ -5650,7 +5752,13 @@ fn xav_a64_neg_csp_cases() -> Vec<Val> {
                                                 xav_a64_csp_neg_r1074_cases(),
                                                 append(
                                                     xav_a64_csp_neg_tag0_cases(),
-                                                    append(xav_a64_csp_neg_movw_cases(), append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases()))
+                                                    append(
+                                                        xav_a64_csp_neg_movw_cases(),
+                                                        append(
+                                                            xav_a64_csp_neg_str_eq_cases(),
+                                                            append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

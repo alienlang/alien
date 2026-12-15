@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 52 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6525,6 +6525,50 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
   };
 }
 
+/// Positive MIR fixture for Wave S1 `rt_b_str_eq`: 2-arg helper accepts call-clobbered `rdx` and returns a tagged `(val)`.
+[[nodiscard]] std::vector<AlVal> xav_air_mir_pos_str_eq() {
+  return std::vector<AlVal>{
+    al_cons("air-mir-pos-rt-b-str-eq-arity2-clob-rdx", al_list(
+      al_sym("xa-air-mir-dump"),
+      "pos",
+      nullptr,
+      nullptr,
+      al_list(
+        al_list(
+          "xfn_streq_pos_1",
+          int64_t{2},
+          int64_t{64},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_streq_pos_1"),
+            al_list(int64_t{18}, int64_t{5}),
+            al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+            al_list(int64_t{20}, int64_t{2}),
+            al_list(int64_t{18}, int64_t{3}),
+            al_list(int64_t{20}, int64_t{7}),
+            al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{9}, "rt_b_str"),
+            al_list(int64_t{15}, int64_t{7}, "xstr_1"),
+            al_list(int64_t{11}, int64_t{7}, int64_t{2}),
+            al_list(int64_t{15}, int64_t{6}, "xstr_2"),
+            al_list(int64_t{11}, int64_t{6}, int64_t{2}),
+            al_list(int64_t{9}, "rt_b_str_eq"),
+            al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{0}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+            al_list(int64_t{9}, "rt_b_cons"),
+            al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+            al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+            al_list(int64_t{19}, int64_t{5}),
+            al_list(int64_t{21})
+          )
+        )
+      )
+    )),
+  };
+}
+
 /// Negative MIR fixtures pinning MUST (`fxand`) join soundness for `nilm`/`nilsm` and rejecting constant-7 header loads.
 [[nodiscard]] std::vector<AlVal> xav_air_neg_nilm_cases() {
   return std::vector<AlVal>{
@@ -6612,6 +6656,84 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
     al_cons("air-mir-neg-nilm-merge-param-and-7", "xfn_nilm_neg_1@14: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
     al_cons("air-mir-neg-nilm-slot-merge-param-and-7", "xfn_nilm_neg_2@16: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
     al_cons("air-mir-neg-nilm-const7-hdr-launder", "xfn_nilm_neg_3@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+  );
+}
+
+/// Negative MIR fixtures for Wave S1 `rt_b_str_eq`: rejects forged raw `rdi`/`rsi` (`xav-amir-rt-val-arg-n` == 2)
+/// and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
+[[nodiscard]] std::vector<AlVal> xav_air_neg_str_eq_cases() {
+  return std::vector<AlVal>{
+    xav_amir_neg(
+      "air-mir-neg-rt-b-str-eq-raw-arg2",
+      "xfn_streq_neg_1",
+      int64_t{2},
+      true,
+      al_list(int64_t{0}, "xfn_streq_neg_1"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{2}),
+      al_list(int64_t{18}, int64_t{3}),
+      al_list(int64_t{20}, int64_t{7}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+      al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+      al_list(int64_t{4}, int64_t{6}, int64_t{2}),
+      al_list(int64_t{9}, "rt_b_str_eq"),
+      al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-rt-b-str-eq-raw-arg1",
+      "xfn_streq_neg_2",
+      int64_t{2},
+      true,
+      al_list(int64_t{0}, "xfn_streq_neg_2"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{2}),
+      al_list(int64_t{18}, int64_t{3}),
+      al_list(int64_t{20}, int64_t{7}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+      al_list(int64_t{4}, int64_t{7}, int64_t{2}),
+      al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+      al_list(int64_t{9}, "rt_b_str_eq"),
+      al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-rt-b-str-eq-raw-gc-root",
+      "xfn_streq_neg_3",
+      int64_t{2},
+      true,
+      al_list(int64_t{0}, "xfn_streq_neg_3"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{2}),
+      al_list(int64_t{18}, int64_t{3}),
+      al_list(int64_t{20}, int64_t{7}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{2}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{0}),
+      al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+      al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+      al_list(int64_t{9}, "rt_b_str_eq"),
+      al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+  };
+}
+
+/// Expected rejection reasons for `xav-air-neg-str-eq-cases`.
+[[nodiscard]] XaiStrPairList xav_air_neg_str_eq_expected() {
+  return al_list(
+    al_cons("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"),
+    al_cons("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"),
+    al_cons("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq")
   );
 }
 

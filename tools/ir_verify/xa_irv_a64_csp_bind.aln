@@ -747,7 +747,7 @@
                       "rt_fbip_secret_slot_quic_1rtt_open_into" "rt_fbip_secret_slot_quic_1rtt_seal_into"
                       "rt_b_self" "rt_b_send" "rt_b_sha256" "rt_b_shm_ring_attach"
                       "rt_b_shm_ring_call" "rt_b_shm_ring_close" "rt_b_slice" "rt_b_slice_eq" "rt_b_slice_len" "rt_b_slice_ref"
-                      "rt_b_slice_to_string" "rt_b_slice_to_symbol" "rt_b_slicep" "rt_b_spawn" "rt_b_str" "rt_b_strbuf_clear"
+                      "rt_b_slice_to_string" "rt_b_slice_to_symbol" "rt_b_slicep" "rt_b_spawn" "rt_b_str" "rt_b_str_eq" "rt_b_strbuf_clear"
                       "rt_b_strbuf_len" "rt_b_strbuf_new" "rt_b_strbuf_push_backref" "rt_b_strbuf_push_byte"
                       "rt_b_strbuf_push_f32" "rt_b_strbuf_push_f64" "rt_b_strbuf_push_i64" "rt_b_strbuf_push_slice"
                       "rt_b_strbuf_push_str" "rt_b_strbuf_push_u16" "rt_b_strbuf_push_u32" "rt_b_strbuf_push_u56"
