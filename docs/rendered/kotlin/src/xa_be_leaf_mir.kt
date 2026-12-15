@@ -10,10 +10,10 @@ fun xaBeX64LeafFlagsMayWriteP(ins: Any?): Any? {
         (xaBeX64LeafInP(
             op,
             listOf(
-                1L, 2L, 3L, 4L, 14L, 16L, 38L, 39L, 40L, 41L, 42L, 43L, 44L, 45L, 51L, 52L,
-                56L, 62L, 76L, 79L, 80L, 94L, 95L, 96L, 114L, 115L, 120L, 135L, 136L, 138L,
-                140L, 141L, 142L, 143L, 144L, 145L, 148L, 187L, 188L, 196L, 197L, 207L,
-                245L, 246L, 247L, 248L
+                1L, 2L, 3L, 4L, 14L, 15L, 16L, 38L, 39L, 40L, 41L, 42L, 43L, 44L, 45L, 51L,
+                52L, 56L, 62L, 76L, 79L, 80L, 94L, 95L, 96L, 114L, 115L, 120L, 135L, 136L,
+                138L, 140L, 141L, 142L, 143L, 144L, 145L, 148L, 187L, 188L, 196L, 197L,
+                207L, 245L, 246L, 247L, 248L
             )
         )) != null)
 }
@@ -34,14 +34,14 @@ fun xaBeA64LeafNzcvMayWriteP(ins: Any?): Any? {
                 "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr",
                 "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr",
                 "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "lslv", "lsrv", "asrv",
-                "rorv", "rorv32", "csel", "csinc", "csinv", "csneg", "cset", "ldr-x",
-                "str-x", "ldr-w", "str-w", "ldrsw-x", "ldr-h", "str-h", "ldrsh-x", "ldr-b",
-                "str-b", "ldrsb-x", "ldr-d", "str-d", "ldr-s", "str-s", "ldur-x", "stur-x",
-                "ldur-w", "stur-w", "ldursw-x", "ldur-h", "stur-h", "ldursh-x", "ldur-b",
-                "stur-b", "ldursb-x", "ldur-d", "stur-d", "ldur-s", "stur-s", "ldr-rx",
-                "str-rx", "ldr-rw", "str-rw", "ldr-rh", "str-rh", "ldr-rb", "str-rb",
-                "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldr-rd", "str-rd", "ldr-rs", "str-rs",
-                "ldp-off", "stp-off", "fcvt-ds", "fcvt-sd"
+                "rorv", "rorv32", "csel", "csinc", "csinv", "csneg", "cset", "adr-lbl-add",
+                "ldr-x", "str-x", "ldr-w", "str-w", "ldrsw-x", "ldr-h", "str-h", "ldrsh-x",
+                "ldr-b", "str-b", "ldrsb-x", "ldr-d", "str-d", "ldr-s", "str-s", "ldur-x",
+                "stur-x", "ldur-w", "stur-w", "ldursw-x", "ldur-h", "stur-h", "ldursh-x",
+                "ldur-b", "stur-b", "ldursb-x", "ldur-d", "stur-d", "ldur-s", "stur-s",
+                "ldr-rx", "str-rx", "ldr-rw", "str-rw", "ldr-rh", "str-rh", "ldr-rb",
+                "str-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldr-rd", "str-rd", "ldr-rs",
+                "str-rs", "ldp-off", "stp-off", "fcvt-ds", "fcvt-sd"
             )
         )) != null)
 }
@@ -155,10 +155,10 @@ fun xaBeX64LeafPreInsExP(ins: Any?, frameLo: Any?, frameHi: Any?): Any? {
         ((xaBeX64LeafInP(
                 ins.first,
                 listOf(
-                    0L, 1L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 21L, 22L, 23L, 24L,
-                    25L, 26L, 27L, 28L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 51L, 52L,
-                    56L, 57L, 58L, 61L, 62L, 63L, 64L, 67L, 76L, 77L, 78L, 137L, 138L, 139L,
-                    140L, 141L, 145L, 148L, 163L, 183L, 191L, 207L, 263L, 266L, 267L
+                    0L, 1L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 21L, 22L, 23L,
+                    24L, 25L, 26L, 27L, 28L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 51L,
+                    52L, 56L, 57L, 58L, 61L, 62L, 63L, 64L, 67L, 76L, 77L, 78L, 137L, 138L,
+                    139L, 140L, 141L, 145L, 148L, 163L, 183L, 191L, 207L, 263L, 266L, 267L
                 )
             )) != null ||
             (ins.first == 2L &&
@@ -214,7 +214,8 @@ fun xaBeA64LeafPreInsExP(ins: Any?, frameLo: Any?, frameHi: Any?): Any? {
                     "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12", "cmp-i", "cmn-i",
                     "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "cmp-r", "cmp-r-asr63", "tst-r",
                     "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr",
-                    "tst-r-asr", "ccmp-i", "csel", "csinc", "csinv", "csneg", "cset"
+                    "tst-r-asr", "ccmp-i", "csel", "csinc", "csinv", "csneg", "cset",
+                    "adr-lbl-add"
                 )
             )) != null ||
             ((xaBeX64LeafInP(ins.first, listOf("ldur-x", "stur-x"))) != null &&
@@ -415,60 +416,39 @@ fun xaBeLeafX64FpSpP(r: Any?): Any? {
 // `72`/`73`/`74`, SIMD stores `151`, VSIB `210`/`211`).
 fun xaBeLeafX64TouchesFpSpP(ins: Any?): Any? {
     val op = if (pairp(ins)) ins.first else null
-    when {
-        !numberp(op) -> {
-            return true
-        }
-        (xaBeX64LeafInP(op, listOf(9L, 18L, 19L, 20L, 59L, 182L))) != null -> {
-            return true
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                0L, 5L, 6L, 7L, 8L, 21L, 51L, 52L, 83L, 86L, 87L, 88L, 89L, 90L, 91L, 94L,
-                116L, 117L, 152L, 168L, 184L, 185L, 191L, 267L, 195L
-            )
-        )) != null -> {
-            return null
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                4L, 10L, 11L, 12L, 13L, 16L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L,
-                62L, 63L, 64L, 65L, 66L, 67L, 80L, 96L, 115L, 137L, 138L, 141L, 142L, 183L,
-                207L, 266L
-            )
-        )) != null -> {
-            return xaBeLeafX64FpSpP(nth(1L, ins))
-        }
-        (xaBeX64LeafInP(op, listOf(79L, 92L, 95L, 114L, 140L))) != null -> {
-            return xaBeLeafX64FpSpP(nth(2L, ins))
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                1L, 2L, 14L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 38L, 56L,
-                69L, 77L, 78L, 135L, 139L, 143L, 163L, 189L, 245L, 261L, 263L
-            )
-        )) != null -> {
-            return ((xaBeLeafX64FpSpP(nth(1L, ins))) != null || (xaBeLeafX64FpSpP(nth(2L, ins))) != null)
-        }
-        (xaBeX64LeafInP(op, listOf(3L, 39L, 136L, 144L))) != null -> {
-            return ((xaBeLeafX64FpSpP(nth(1L, ins))) != null || (xaBeLeafX64FpSpP(nth(3L, ins))) != null)
-        }
-        (xaBeX64LeafInP(op, listOf(76L, 145L, 196L, 197L))) != null -> {
-            return ((xaBeLeafX64FpSpP(nth(2L, ins))) != null || (xaBeLeafX64FpSpP(nth(3L, ins))) != null)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(40L, 41L, 42L, 43L, 44L, 45L, 120L, 148L, 187L, 188L, 246L, 247L, 248L)
-        )) != null -> {
-            return ((xaBeLeafX64FpSpP(nth(1L, ins))) != null ||
-                (xaBeLeafX64FpSpP(nth(2L, ins))) != null ||
-                (xaBeLeafX64FpSpP(nth(3L, ins))) != null)
-        }
-        else -> {
-            return ((xaBeX64LeafInP(4L, ins.second)) != null || (xaBeX64LeafInP(5L, ins.second)) != null)
+    if (!numberp(op)) {
+        return true
+    } else {
+        when (op) {
+            9L, 18L, 19L, 20L, 59L, 182L -> {
+                return true
+            }
+            0L, 5L, 6L, 7L, 8L, 21L, 51L, 52L, 83L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 116L, 117L, 152L, 168L, 184L, 185L, 191L, 267L, 195L -> {
+                return null
+            }
+            4L, 10L, 11L, 12L, 13L, 15L, 16L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 80L, 96L, 115L, 137L, 138L, 141L, 142L, 183L, 207L, 266L -> {
+                return xaBeLeafX64FpSpP(nth(1L, ins))
+            }
+            79L, 92L, 95L, 114L, 140L -> {
+                return xaBeLeafX64FpSpP(nth(2L, ins))
+            }
+            1L, 2L, 14L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 38L, 56L, 69L, 77L, 78L, 135L, 139L, 143L, 163L, 189L, 245L, 261L, 263L -> {
+                return ((xaBeLeafX64FpSpP(nth(1L, ins))) != null || (xaBeLeafX64FpSpP(nth(2L, ins))) != null)
+            }
+            3L, 39L, 136L, 144L -> {
+                return ((xaBeLeafX64FpSpP(nth(1L, ins))) != null || (xaBeLeafX64FpSpP(nth(3L, ins))) != null)
+            }
+            76L, 145L, 196L, 197L -> {
+                return ((xaBeLeafX64FpSpP(nth(2L, ins))) != null || (xaBeLeafX64FpSpP(nth(3L, ins))) != null)
+            }
+            40L, 41L, 42L, 43L, 44L, 45L, 120L, 148L, 187L, 188L, 246L, 247L, 248L -> {
+                return ((xaBeLeafX64FpSpP(nth(1L, ins))) != null ||
+                    (xaBeLeafX64FpSpP(nth(2L, ins))) != null ||
+                    (xaBeLeafX64FpSpP(nth(3L, ins))) != null)
+            }
+            else -> {
+                return ((xaBeX64LeafInP(4L, ins.second)) != null || (xaBeX64LeafInP(5L, ins.second)) != null)
+            }
         }
     }
 }
@@ -487,132 +467,74 @@ fun xaBeLeafA64FpSpP(r: Any?): Any? {
 // leaf MIR catalogue (including writeback `stp-pre`/`str-pre`/`ldp-post`/`str-post` and atomics).
 fun xaBeLeafA64TouchesFpSpP(ins: Any?): Any? {
     val op = if (pairp(ins)) ins.first else null
-    when {
-        !symbolp(op) -> {
-            return true
-        }
-        (xaBeX64LeafInP(op, listOf("bl", "blr"))) != null -> {
-            return true
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "lbl", "nop", "ret", "b", "bcond", "fadd-d", "fsub-d", "fmul-d", "fdiv-d",
-                "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds",
-                "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "v-movi0", "fmov-di"
-            )
-        )) != null -> {
-            return null
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12",
-                "tst-bm", "tst-bm0", "movz", "movn", "movk", "cset", "adr-ldr-x", "fmov-xd"
-            )
-        )) != null -> {
-            return xaBeLeafA64FpSpP(nth(1L, ins))
-        }
-        op == "ccmp-i" -> {
-            return xaBeLeafA64FpP(nth(1L, ins))
-        }
-        (xaBeX64LeafInP(op, listOf("fmov-dx", "scvtf-dx"))) != null -> {
-            return xaBeLeafA64FpP(nth(2L, ins))
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i",
-                "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "adds-i",
-                "subs-i", "adds-i12", "subs-i12"
-            )
-        )) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null || (xaBeLeafA64FpSpP(nth(2L, ins))) != null)
-        }
-        (xaBeX64LeafInP(op, listOf("and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0"))) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null || (xaBeLeafA64FpP(nth(2L, ins))) != null)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr",
-                "tst-r-lsl", "tst-r-lsr", "tst-r-asr"
-            )
-        )) != null -> {
-            return ((xaBeLeafA64FpP(nth(1L, ins))) != null || (xaBeLeafA64FpP(nth(2L, ins))) != null)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul",
-                "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv",
-                "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr",
-                "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl",
-                "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r",
-                "subs-r", "csel", "csinc", "csinv", "csneg"
-            )
-        )) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
-                (xaBeLeafA64FpP(nth(2L, ins))) != null ||
-                (xaBeLeafA64FpP(nth(3L, ins))) != null)
-        }
-        (xaBeX64LeafInP(op, listOf("madd", "msub"))) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
-                (xaBeLeafA64FpP(nth(2L, ins))) != null ||
-                (xaBeLeafA64FpP(nth(3L, ins))) != null ||
-                (xaBeLeafA64FpP(nth(4L, ins))) != null)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x",
-                "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x"
-            )
-        )) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null || (xaBeLeafA64FpSpP(nth(2L, ins))) != null)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf("str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b")
-        )) != null -> {
-            return ((xaBeLeafA64FpP(nth(1L, ins))) != null || (xaBeLeafA64FpSpP(nth(2L, ins))) != null)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf("ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s")
-        )) != null -> {
-            return xaBeLeafA64FpSpP(nth(2L, ins))
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf("ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx")
-        )) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(2L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
-        }
-        (xaBeX64LeafInP(op, listOf("str-rx", "str-rw", "str-rh", "str-rb"))) != null -> {
-            return ((xaBeLeafA64FpP(nth(1L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(2L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
-        }
-        (xaBeX64LeafInP(op, listOf("ldr-rd", "ldr-rs", "str-rd", "str-rs"))) != null -> {
-            return ((xaBeLeafA64FpSpP(nth(2L, ins))) != null || (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
-        }
-        op == "ldp-off" -> {
-            return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(2L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
-        }
-        op == "stp-off" -> {
-            return ((xaBeLeafA64FpP(nth(1L, ins))) != null ||
-                (xaBeLeafA64FpP(nth(2L, ins))) != null ||
-                (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
-        }
-        else -> {
-            return ((xaBeX64LeafInP(29L, ins.second)) != null ||
-                (xaBeX64LeafInP(30L, ins.second)) != null ||
-                (xaBeX64LeafInP(31L, ins.second)) != null)
+    if (!symbolp(op)) {
+        return true
+    } else {
+        when (op) {
+            "bl", "blr" -> {
+                return true
+            }
+            "lbl", "nop", "ret", "b", "bcond", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "v-movi0", "fmov-di" -> {
+                return null
+            }
+            "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "movz", "movn", "movk", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd" -> {
+                return xaBeLeafA64FpSpP(nth(1L, ins))
+            }
+            "ccmp-i" -> {
+                return xaBeLeafA64FpP(nth(1L, ins))
+            }
+            "fmov-dx", "scvtf-dx" -> {
+                return xaBeLeafA64FpP(nth(2L, ins))
+            }
+            "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "adds-i", "subs-i", "adds-i12", "subs-i12", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x" -> {
+                return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null || (xaBeLeafA64FpSpP(nth(2L, ins))) != null)
+            }
+            "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0" -> {
+                return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null || (xaBeLeafA64FpP(nth(2L, ins))) != null)
+            }
+            "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr" -> {
+                return ((xaBeLeafA64FpP(nth(1L, ins))) != null || (xaBeLeafA64FpP(nth(2L, ins))) != null)
+            }
+            "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "csel", "csinc", "csinv", "csneg" -> {
+                return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
+                    (xaBeLeafA64FpP(nth(2L, ins))) != null ||
+                    (xaBeLeafA64FpP(nth(3L, ins))) != null)
+            }
+            "madd", "msub" -> {
+                return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
+                    (xaBeLeafA64FpP(nth(2L, ins))) != null ||
+                    (xaBeLeafA64FpP(nth(3L, ins))) != null ||
+                    (xaBeLeafA64FpP(nth(4L, ins))) != null)
+            }
+            "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b" -> {
+                return ((xaBeLeafA64FpP(nth(1L, ins))) != null || (xaBeLeafA64FpSpP(nth(2L, ins))) != null)
+            }
+            "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s" -> {
+                return xaBeLeafA64FpSpP(nth(2L, ins))
+            }
+            "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldp-off" -> {
+                return ((xaBeLeafA64FpSpP(nth(1L, ins))) != null ||
+                    (xaBeLeafA64FpSpP(nth(2L, ins))) != null ||
+                    (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
+            }
+            "str-rx", "str-rw", "str-rh", "str-rb" -> {
+                return ((xaBeLeafA64FpP(nth(1L, ins))) != null ||
+                    (xaBeLeafA64FpSpP(nth(2L, ins))) != null ||
+                    (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
+            }
+            "ldr-rd", "ldr-rs", "str-rd", "str-rs" -> {
+                return ((xaBeLeafA64FpSpP(nth(2L, ins))) != null || (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
+            }
+            "stp-off" -> {
+                return ((xaBeLeafA64FpP(nth(1L, ins))) != null ||
+                    (xaBeLeafA64FpP(nth(2L, ins))) != null ||
+                    (xaBeLeafA64FpSpP(nth(3L, ins))) != null)
+            }
+            else -> {
+                return ((xaBeX64LeafInP(29L, ins.second)) != null ||
+                    (xaBeX64LeafInP(30L, ins.second)) != null ||
+                    (xaBeX64LeafInP(31L, ins.second)) != null)
+            }
         }
     }
 }
@@ -714,86 +636,43 @@ fun xaBeLeafVecSliceAcc(v: Any?, i: Any?, acc: Any?): Any? {
 // x19..x30; `cbz`/`cbnz`/`tbz`/`tbnz` read pos 1; unknown opcodes answer t).
 fun xaBeA64LeafReadsGprP(ins: Any?, r: Any?): Any? {
     val op = if (pairp(ins)) ins.first else null
-    when {
-        !symbolp(op) -> {
-            return true
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "lbl", "nop", "b", "bcond", "fadd-d", "fsub-d", "fmul-d", "fdiv-d",
-                "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds",
-                "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "v-movi0", "fmov-di",
-                "movz", "movn", "cset", "adr-ldr-x", "fmov-xd"
-            )
-        )) != null -> {
-            return null
-        }
-        op == "ret" -> {
-            return ((r >= 0L && r <= 7L) || (r >= 19L && r <= 30L))
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "movk", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12",
-                "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i"
-            )
-        )) != null -> {
-            return nth(1L, ins) == r
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i",
-                "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm",
-                "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "adds-i", "subs-i",
-                "adds-i12", "subs-i12", "fmov-dx", "scvtf-dx", "ldr-x", "ldr-w", "ldrsw-x",
-                "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x",
-                "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-d", "ldr-s", "ldur-d",
-                "ldur-s", "str-d", "str-s", "stur-d", "stur-s"
-            )
-        )) != null -> {
-            return nth(2L, ins) == r
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr",
-                "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b",
-                "stur-x", "stur-w", "stur-h", "stur-b"
-            )
-        )) != null -> {
-            return (nth(1L, ins) == r || nth(2L, ins) == r)
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul",
-                "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv",
-                "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr",
-                "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl",
-                "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r",
-                "subs-r", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldr-rh",
-                "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldr-rd", "ldr-rs", "str-rd",
-                "str-rs"
-            )
-        )) != null -> {
-            return (nth(2L, ins) == r || nth(3L, ins) == r)
-        }
-        (xaBeX64LeafInP(op, listOf("str-rx", "str-rw", "str-rh", "str-rb"))) != null -> {
-            return (nth(1L, ins) == r || nth(2L, ins) == r || nth(3L, ins) == r)
-        }
-        (xaBeX64LeafInP(op, listOf("madd", "msub"))) != null -> {
-            return (nth(2L, ins) == r || nth(3L, ins) == r || nth(4L, ins) == r)
-        }
-        op == "ldp-off" -> {
-            return nth(3L, ins) == r
-        }
-        op == "stp-off" -> {
-            return (nth(1L, ins) == r || nth(2L, ins) == r || nth(3L, ins) == r)
-        }
-        else -> {
-            return true
+    if (!symbolp(op)) {
+        return true
+    } else {
+        when (op) {
+            "lbl", "nop", "b", "bcond", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "v-movi0", "fmov-di", "movz", "movn", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd" -> {
+                return null
+            }
+            "ret" -> {
+                return ((r >= 0L && r <= 7L) || (r >= 19L && r <= 30L))
+            }
+            "movk", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "ccmp-i" -> {
+                return nth(1L, ins) == r
+            }
+            "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "adds-i", "subs-i", "adds-i12", "subs-i12", "fmov-dx", "scvtf-dx", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "str-d", "str-s", "stur-d", "stur-s" -> {
+                return nth(2L, ins) == r
+            }
+            "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b" -> {
+                return (nth(1L, ins) == r || nth(2L, ins) == r)
+            }
+            "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx", "ldr-rd", "ldr-rs", "str-rd", "str-rs" -> {
+                return (nth(2L, ins) == r || nth(3L, ins) == r)
+            }
+            "str-rx", "str-rw", "str-rh", "str-rb" -> {
+                return (nth(1L, ins) == r || nth(2L, ins) == r || nth(3L, ins) == r)
+            }
+            "madd", "msub" -> {
+                return (nth(2L, ins) == r || nth(3L, ins) == r || nth(4L, ins) == r)
+            }
+            "ldp-off" -> {
+                return nth(3L, ins) == r
+            }
+            "stp-off" -> {
+                return (nth(1L, ins) == r || nth(2L, ins) == r || nth(3L, ins) == r)
+            }
+            else -> {
+                return true
+            }
         }
     }
 }
@@ -803,27 +682,17 @@ fun xaBeA64LeafPureDefGprP(ins: Any?, r: Any?): Any? {
     return (pairp(ins) &&
         !((xaBeA64LeafReadsGprP(ins, r)) != null) &&
         (run {
-            val op = ins.first
-            ((op == "ldp-off" && (nth(1L, ins) == r || nth(2L, ins) == r)) ||
-                ((xaBeX64LeafInP(
-                        op,
-                        listOf(
-                            "movz", "movn", "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32",
-                            "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm",
-                            "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0",
-                            "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul",
-                            "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv",
-                            "madd", "msub", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl",
-                            "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr",
-                            "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr",
-                            "eor-r-asr", "adds-r", "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12",
-                            "csel", "csinc", "csinv", "csneg", "cset", "adr-ldr-x", "fmov-xd", "ldr-x",
-                            "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x",
-                            "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-rx",
-                            "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx"
-                        )
-                    )) != null &&
-                    nth(1L, ins) == r))
+            when (ins.first) {
+                "ldp-off" -> {
+                    (nth(1L, ins) == r || nth(2L, ins) == r)
+                }
+                "movz", "movn", "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "madd", "msub", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12", "csel", "csinc", "csinv", "csneg", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx" -> {
+                    nth(1L, ins) == r
+                }
+                else -> {
+                    null
+                }
+            }
         }) != null)
 }
 
@@ -1034,6 +903,13 @@ fun xaBeLeafX64StkAt(code: Any?, i: Any?, stkDesc: Any?, flo: Any?, fhi: Any?, w
                 return 0L
             }
         }
+        (rm.first == "bad" &&
+            ins.first == 14L &&
+            nth(2L, ins) == 5L &&
+            !((xaBeLeafX64FpSpP(nth(1L, ins))) != null) &&
+            (xaBeLeafPrivSlotP(nth(3L, ins), flo, fhi)) != null) -> {
+            return 0L
+        }
         rm.first == "bad" -> {
             return "bad"
         }
@@ -1165,10 +1041,21 @@ fun xaBeLeafA64StkAt(code: Any?, i: Any?, stkDesc: Any?, flo: Any?, fhi: Any?, l
             }
         }
         rm == null -> {
-            if (xaBeLeafA64TouchesFpSpP(ins) != null) {
-                return "bad"
-            } else {
-                return 0L
+            when {
+                (ins.first == "sub-i" &&
+                    nth(2L, ins) == 29L &&
+                    numberp(nth(3L, ins)) &&
+                    nth(3L, ins) > 0L &&
+                    !((xaBeLeafA64FpSpP(nth(1L, ins))) != null) &&
+                    (xaBeLeafPrivSlotP(0L - nth(3L, ins), flo, fhi)) != null) -> {
+                    return 0L
+                }
+                xaBeLeafA64TouchesFpSpP(ins) != null -> {
+                    return "bad"
+                }
+                else -> {
+                    return 0L
+                }
             }
         }
         rm.first == "bad" -> {
@@ -1475,50 +1362,28 @@ fun xaBeLeafPrefixBlkEx(ctx: Any?, i: Any?, tin: Any?, ieP: Any?, loaded: Any?, 
 // True when x86-64 MIR ins may write GPR r (unknown opcodes write every register).
 fun xaBeX64LeafWritesP(ins: Any?, r: Any?): Any? {
     val op = if (pairp(ins)) ins.first else null
-    when {
-        !numberp(op) -> {
-            return true
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                0L, 5L, 6L, 7L, 8L, 21L, 51L, 191L, 267L, 10L, 13L, 22L, 28L, 91L, 3L, 39L,
-                136L, 144L, 142L, 41L, 43L, 45L, 188L, 248L, 96L, 115L
-            )
-        )) != null -> {
-            return null
-        }
-        (xaBeX64LeafInP(op, listOf(63L, 64L, 65L, 66L))) != null -> {
-            return (r == 0L || r == 2L)
-        }
-        op == 52L -> {
-            return r == 2L
-        }
-        (xaBeX64LeafInP(op, listOf(76L, 140L, 145L))) != null -> {
-            return nth(2L, ins) == r
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                83L, 86L, 87L, 88L, 89L, 90L, 94L, 95L, 114L, 116L, 117L, 152L, 168L, 184L,
-                185L, 195L, 196L, 197L, 79L, 92L
-            )
-        )) != null -> {
-            return null
-        }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                1L, 2L, 4L, 11L, 12L, 14L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L,
-                33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L,
-                69L, 77L, 78L, 80L, 120L, 135L, 137L, 138L, 139L, 141L, 143L, 148L, 163L,
-                183L, 187L, 189L, 207L, 245L, 246L, 247L, 266L
-            )
-        )) != null -> {
-            return nth(1L, ins) == r
-        }
-        else -> {
-            return true
+    if (!numberp(op)) {
+        return true
+    } else {
+        when (op) {
+            0L, 5L, 6L, 7L, 8L, 21L, 51L, 191L, 267L, 10L, 13L, 22L, 28L, 91L, 3L, 39L, 136L, 144L, 142L, 41L, 43L, 45L, 188L, 248L, 96L, 115L, 83L, 86L, 87L, 88L, 89L, 90L, 94L, 95L, 114L, 116L, 117L, 152L, 168L, 184L, 185L, 195L, 196L, 197L, 79L, 92L -> {
+                return null
+            }
+            63L, 64L, 65L, 66L -> {
+                return (r == 0L || r == 2L)
+            }
+            52L -> {
+                return r == 2L
+            }
+            76L, 140L, 145L -> {
+                return nth(2L, ins) == r
+            }
+            1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 77L, 78L, 80L, 120L, 135L, 137L, 138L, 139L, 141L, 143L, 148L, 163L, 183L, 187L, 189L, 207L, 245L, 246L, 247L, 266L -> {
+                return nth(1L, ins) == r
+            }
+            else -> {
+                return true
+            }
         }
     }
 }

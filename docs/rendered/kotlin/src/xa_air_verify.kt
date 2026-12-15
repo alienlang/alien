@@ -4202,8 +4202,17 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
                         (sn.length >= 11L && (stringEqAt(sn, 0L, "__alien_cb_")) != null)
                     }) != null)))
     }
+    val fullPrivP = privP == true
+    val leafAllocaP = (privP == "leaf" &&
+        opstr == "l.alloca" &&
+        pairp(args) &&
+        xaAirVOpTag(args.first) == "imm-i" &&
+        run {
+            val n = xaAirVOpArg1(args.first)
+            (numberp(n) && !f64p(n) && n >= 1L && n <= 256L)
+        })
     val e0 = run {
-        if (privP == null && ffiI2pP == null && !((opFlags and 1024L) == 0L)) {
+        if (fullPrivP == null && ffiI2pP == null && leafAllocaP == null && !((opFlags and 1024L) == 0L)) {
             xaAirVPushErr(
                 errs,
                 fnName,
@@ -4216,7 +4225,7 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
         }
     }
     val e1 = run {
-        if (privP != null) {
+        if (fullPrivP != null) {
             e0
         } else {
             val ea = xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0)
@@ -4300,7 +4309,7 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
                 }
                 val u2 = (((usedEff or ceff) or attrEff) or callTrap) or recDiv
                 val e2 = run {
-                    if (privP != null) {
+                    if (fullPrivP != null) {
                         e1
                     } else {
                         xaAirVCheckCapAllowed(
@@ -4319,7 +4328,7 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
         }
         (opstr == "call.rt" || opstr == "tailcall.rt") -> {
             val callTrap = (if (opstr == "call.rt") 32L else 0L) or rgTrap
-            val u1 = if (privP != null && hasAttrEff != null) (usedEff or attrEff) or callTrap else ((usedEff or opEff) or attrEff) or callTrap
+            val u1 = if (fullPrivP != null && hasAttrEff != null) (usedEff or attrEff) or callTrap else ((usedEff or opEff) or attrEff) or callTrap
             return Pair(u1, e1)
         }
         (opstr == "call.clo" || opstr == "h.mv.call") -> {
@@ -4444,7 +4453,19 @@ fun xaAirVCheckCapsAndEffects(fn: Any?, modAttrs: Any?, allowPrivP: Any?, fnMap:
     val fnName = xaAirFnName(fn)
     val blocks = xaAirFnBlocks(fn)
     val nb = xaAirVNblks(blocks)
-    val privP = (allowPrivP != null && (xaAirVHasAttrP(modAttrs, "privileged")) != null)
+    val privP = run {
+        when {
+            allowPrivP == "leaf" -> {
+                "leaf"
+            }
+            (allowPrivP != null && (xaAirVHasAttrP(modAttrs, "privileged")) != null) -> {
+                true
+            }
+            else -> {
+                null
+            }
+        }
+    }
     val fnCaps = xaAirFnCaps(fn)
     val declEff = run {
         val de = xaAirFnEffects(fn)
@@ -4617,7 +4638,16 @@ fun xaAirVVerifyFnOpts2(fn: Any?, modAttrs: Any?, fnMap: Any?, dataMap: Any?, al
             fn, rpoNum, rstackM, dataMap, fnMap, privP, orderedVars, doP1, doYoungWb, e9
         )
         val e11 = if (!((featMask and 8L) == 0L)) xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10) else e10
-        val e12 = xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11)
+        val e12 = xaAirVCheckCapsAndEffects(
+            fn,
+            modAttrs,
+            if (allowPrivP == null && allowLeafBailP != null) "leaf" else allowPrivP,
+            fnMap,
+            rpo,
+            succsM,
+            rpoNum,
+            e11
+        )
         val errs = reverse(e12)
         return listOf(errs == null, errs)
     }

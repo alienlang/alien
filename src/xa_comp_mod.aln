@@ -1830,21 +1830,7 @@
 (def- xa-air-m4b-safe-tail-bi-p ((nm str) rt-m) -> bool
   (let ((bi (xa-air-l-rt-builtin nm)))
     (or (and (pairp bi) (let ((rtn (nth 2 bi))) (or (xa-be-x64-peep-rt-sv-p rtn) (has rt-m rtn))))
-        (equal nm "cons") (equal nm "car") (equal nm "cdr") (equal nm "list") (equal nm "vec")
-        (equal nm "null") (equal nm "not") (equal nm "eq") (equal nm "equal") (equal nm "error")
-        (equal nm "+") (equal nm "-") (equal nm "*") (equal nm "/") (equal nm "mod")
-        (equal nm "=") (equal nm "<") (equal nm ">") (equal nm "<=") (equal nm ">=")
-        (equal nm "fx+") (equal nm "fx-") (equal nm "fx*") (equal nm "fx/") (equal nm "fxmod")
-        (equal nm "fx=") (equal nm "fx<") (equal nm "fx>") (equal nm "fx<=") (equal nm "fx>=")
-        (equal nm "f64") (equal nm "f64+") (equal nm "f64-") (equal nm "f64*") (equal nm "f64/")
-        (equal nm "f64=") (equal nm "f64<") (equal nm "f64>") (equal nm "f64<=") (equal nm "f64>=")
-        (equal nm "f64p") (equal nm "pairp") (equal nm "symbolp") (equal nm "stringp") (equal nm "numberp")
-        (equal nm "vecp") (equal nm "int") (equal nm "str") (equal nm "sym") (equal nm "sub")
-        (equal nm "cat") (equal nm "len") (equal nm "at") (equal nm "put") (equal nm "get") (equal nm "has")
-        (equal nm "nth") (equal nm "reverse") (equal nm "string-join") (equal nm "string-append")
-        (equal nm "string-ref") (equal nm "char-code-at") (equal nm "vec-ref") (equal nm "vec-len")
-        (equal nm "vec-set") (equal nm "i64-vec-ref") (equal nm "i32-vec-ref") (equal nm "u8-vec-ref")
-        (equal nm "f64-vec-ref") (equal nm "f32-vec-ref"))))
+        (fx> (xa-kv-code nm " cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 ") 0))))
 
 ;; Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 (def- xa-air-m4b-bvar-name (b)

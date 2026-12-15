@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 196 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 225 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_leaf_rw_av/3, xa_be_leaf_rw_r3_cold_call/2, xa_be_leaf_rw_r3_match/2, xa_be_leaf_rw_r3_match_load/7, xa_be_leaf_rw_ffok_x/3, xa_be_leaf_rw_fits_i64_w/3, xa_be_leaf_rw_load_addr/2, xa_be_leaf_rw_zkey/4, xa_be_leaf_rw_zkey_f/5, xa_be_leaf_rw_addr_safe_p/6, xa_be_leaf_rw_r3_safe_p/3, xa_be_leaf_rw_sum_guard_p/6, xa_be_leaf_rw_sum_guard_ns/7, xa_be_leaf_rw_sum_guard_is/7, xa_be_leaf_rw_int_guards_all/2, xa_be_leaf_rw_iga_ns/4, xa_be_leaf_rw_r3eq_const/2, xa_be_leaf_rw_r3eq_cold/4, xa_be_leaf_rw_r3eq_cold_scan/6, xa_be_leaf_rw_r3eq_fast_cmp/5, xa_be_leaf_rw_r3eq_fc_scan/5, xa_be_leaf_rw_r3eq_ret_sel/2, xa_be_leaf_rw_r3eq_false_eq_p/5, xa_be_leaf_rw_r3eq_at/5, xa_be_leaf_rw_r3eq_all/4, xa_be_leaf_rw_r3eq_all_ns/6, xa_be_leaf_rw_r3eq_cold_p/4, xa_be_leaf_rw_r3eq_at_anyw_p/5, xa_be_leaf_rw_r3eq_apply_all/3, xa_be_leaf_rw_r3_closure_t/9, xa_be_leaf_rw_r3eq_tags/2, xa_be_leaf_rw_r3/2, xa_be_leaf_rw_r3_keep_p/2, xa_be_leaf_rw_collapse_q_keep/4, xa_be_leaf_rw_rp_all/3, xa_be_leaf_rw_fold_guards/2, xa_be_leaf_rw_r3_apply/5, xa_be_leaf_rw_r3_chain/3, xa_be_leaf_rw_r3w_cold_call/2, xa_be_leaf_rw_r3w_jmp_p/2, xa_be_leaf_rw_store_addr/2, xa_be_leaf_rw_r3w_only_store/2, xa_be_leaf_rw_r3w_raw/5, xa_be_leaf_rw_r3w_split/4, xa_be_leaf_rw_r3w_match/3, xa_be_leaf_rw_r3w_i64/5, xa_be_leaf_rw_r3w_u64be/6, xa_be_leaf_rw_r3w_tag_br/3, xa_be_leaf_rw_r3w_pre_p/2, xa_be_leaf_rw_r3w/2, xa_be_leaf_rw_r5/2, xa_be_leaf_rw_u64_box_sym_p/1, xa_be_leaf_rw_r5u/2, xa_be_leaf_rw_u64_const/2, xa_be_leaf_rw_r5u64_boxes/3, xa_be_leaf_rw_r5u64_boxes_is/3, xa_be_leaf_rw_r5u64_op/4, xa_be_leaf_rw_r5u64_seed/2, xa_be_leaf_rw_r5u64_grow/3, xa_be_leaf_rw_r5u64_grow_ns/4, xa_be_leaf_rw_r5u64_grow_is/4, xa_be_leaf_rw_r5u64_grow_ps/6, xa_be_leaf_rw_r5u64_args_ok_p/5, xa_be_leaf_rw_u64_lt0_match/3, xa_be_leaf_rw_u64_lt0_cold_p/4, xa_be_leaf_rw_u64_mod_match/4, xa_be_leaf_rw_u64_mod_find_wd/2, xa_be_leaf_rw_u64_mod_arms/8, xa_be_leaf_rw_u64_mod_hop/10, xa_be_leaf_rw_u64_mod_fchain/11, xa_be_leaf_rw_u64_mod_cold/3, xa_be_leaf_rw_u64_mod_fast_ok_p/2, xa_be_leaf_rw_u64_mod_unbox_p/3, xa_be_leaf_rw_u64_mod_div_op_p/4, xa_be_leaf_rw_u64_mod_imm/1, xa_be_leaf_rw_u64_mod_adj_p/5, xa_be_leaf_rw_u64_mod_mask_p/6, xa_be_leaf_rw_u64_mod_unfloor/4, xa_be_leaf_rw_u64_mod_sr_pow2_p/4, xa_be_leaf_rw_u64_mod_sr_gm_p/4, xa_be_leaf_rw_u64_mod_immk_p/3, xa_be_leaf_rw_u64_mod_shlk_q/3, xa_be_leaf_rw_u64_mod_gm_strip_sgn/4, xa_be_leaf_rw_u64_mod_fast_eq/5, xa_be_leaf_rw_r5u64_prune/4, xa_be_leaf_rw_r5u64_ret_ok_p/3, xa_be_leaf_rw_r5u64_keep/6, xa_be_leaf_rw_r5u64_prod_ok_p/4, xa_be_leaf_rw_r5u64_uses_ok_p/6, xa_be_leaf_rw_r5u64_w_ok_p/5, xa_be_leaf_rw_r5u64_sar_ok_p/4, xa_be_leaf_rw_r5u64_mod_blk_p/6, xa_be_leaf_rw_r5u64_lt_ok_p/3, xa_be_leaf_rw_r5u64_tag_ok_p/5, xa_be_leaf_rw_r5u64_tag_ss_p/6, xa_be_leaf_rw_r5u64_eq0_brs_p/5, xa_be_leaf_rw_r5u64_eq6_brs_p/3, xa_be_leaf_rw_r5u64_or_mod_p/4, xa_be_leaf_rw_r5u64_consumers/3, xa_be_leaf_rw_r5u64_cons_v/3, xa_be_leaf_rw_r5u64_words/2, xa_be_leaf_rw_r5u64_guards/3, xa_be_leaf_rw_r5u64_lt0s/3, xa_be_leaf_rw_r5u64_mods/4, xa_be_leaf_rw_r5u64_mods_sw/1, xa_be_leaf_rw_r5u64_bare_unbox/3, xa_be_leaf_rw_r5u64_wtags/3, xa_be_leaf_rw_r5u64_wt_sites/2, xa_be_leaf_rw_r5u64_edges/4, xa_be_leaf_rw_r5u64_eops/5, xa_be_leaf_rw_r5u64_eargs/6, xa_be_leaf_rw_r5u64_retype/4, xa_be_leaf_rw_r5u64_del_boxes/4, xa_be_leaf_rw_r5u64_rp/4, xa_be_leaf_rw_r5u64/1, xa_be_leaf_rw_bool_const/2, xa_be_leaf_rw_vb_op/2, xa_be_leaf_rw_r7/2, xa_be_leaf_rw_r7b_op/3, xa_be_leaf_rw_r7b_grow/2, xa_be_leaf_rw_r7b_grow_ns/3, xa_be_leaf_rw_r7b_grow_is/3, xa_be_leaf_rw_r7b_grow_ps/5, xa_be_leaf_rw_r7b_args_ok_p/4, xa_be_leaf_rw_r7b_prune/2, xa_be_leaf_rw_r7b_keep/4, xa_be_leaf_rw_r7b_prod_ok_p/3, xa_be_leaf_rw_r7b_uses_ok_p/4, xa_be_leaf_rw_r7b_words/3, xa_be_leaf_rw_r7b_words_v/3, xa_be_leaf_rw_r7b_edges/3, xa_be_leaf_rw_r7b_eops/4, xa_be_leaf_rw_r7b_eargs/5, xa_be_leaf_rw_r7b_retype/3, xa_be_leaf_rw_r7b/1, xa_be_leaf_rw_uniform_ret/1, xa_be_leaf_rw_ty/2, xa_be_leaf_rw_ret_class/4, xa_be_leaf_rw_r6_plan/2, xa_be_leaf_rw_r6_fx/3, xa_be_leaf_rw_s_in_p/3, xa_be_leaf_rw_r6_raw/3, xa_be_leaf_rw_freshes/3, xa_be_leaf_rw_mk/4, xa_be_leaf_rw_chk_insts/5, xa_be_leaf_rw_r6/2, xa_be_leaf_rw_r6_seed/1, xa_be_leaf_rw_r6_apply/5, xa_be_leaf_rw_r6_chk/5, xa_be_leaf_rw_conv_add/2, xa_be_leaf_rw_ret_blks/2, xa_be_leaf_rw_ret_blks_acc/3, xa_be_leaf_rw_ret_ty_ok_p/3, xa_be_leaf_rw_r6_final/1, xa_be_leaf_rw_all_conv_p/4, xa_be_leaf_rw_attrs_rm/2, xa_be_leaf_rw_attrs_rm_acc/3, xa_be_leaf_rw_swap_cmp/1, xa_be_leaf_rw_w2_slot/2, xa_be_leaf_rw_w2_cmp/1, xa_be_leaf_rw_w2/4, xa_be_leaf_rw_w2_ns/5, xa_be_leaf_rw_w2_at/5, xa_be_leaf_rw_w2_index/2, xa_be_leaf_rw_w2i_ns/5, xa_be_leaf_rw_w2_wm/5, xa_be_leaf_rw_w2i_hit/5, xa_be_leaf_rw_w2_sole_wm/5, xa_be_leaf_rw_w2i_collect/6, xa_be_leaf_rw_div_wit_wm/5, xa_be_leaf_rw_div_wit/4, xa_be_leaf_rw_alias_src/3, xa_be_leaf_rw_single_src/3, xa_be_leaf_rw_r9/2, xa_be_leaf_rw_r9g_split/3, xa_be_leaf_rw_r9g_pre_ok_p/4, xa_be_leaf_rw_r9g_sar_loop_p/4, xa_be_leaf_rw_r9g_w2_doms_sar_p/5, xa_be_leaf_rw_r9g_w2ds_ns/6, xa_be_leaf_rw_r9g/2, xa_be_leaf_rw_r15/2, xa_be_leaf_rw_r15_b1/2, xa_be_leaf_rw_r15_01/2, xa_be_leaf_rw_r15_zext_b1/2, xa_be_leaf_rw_r15_eqz/2, xa_be_leaf_rw_r15_imm_eq/2, xa_be_leaf_rw_r15_swap/5, xa_be_leaf_rw_r15_set/6, xa_be_leaf_rw_r15_range/5, xa_be_leaf_rw_r15_norm/2, xa_be_leaf_rw_r15_wargs/2, xa_be_leaf_rw_r15_bound/2, xa_be_leaf_rw_r16/2, xa_be_leaf_rw_r16_x/2, xa_be_leaf_rw_r16_ret_p/4, xa_be_leaf_rw_r16_src/3]).
+-export([xa_be_leaf_rw_av/3, xa_be_leaf_rw_r3_cold_call/2, xa_be_leaf_rw_r3_match/2, xa_be_leaf_rw_r3_match_load/7, xa_be_leaf_rw_ffok_x/3, xa_be_leaf_rw_fits_i64_w/3, xa_be_leaf_rw_load_addr/2, xa_be_leaf_rw_zkey/4, xa_be_leaf_rw_zkey_f/5, xa_be_leaf_rw_addr_safe_p/6, xa_be_leaf_rw_r3_safe_p/3, xa_be_leaf_rw_sum_guard_p/6, xa_be_leaf_rw_sum_guard_ns/7, xa_be_leaf_rw_sum_guard_is/7, xa_be_leaf_rw_int_guards_all/2, xa_be_leaf_rw_iga_ns/4, xa_be_leaf_rw_r3eq_const/2, xa_be_leaf_rw_r3eq_cold/4, xa_be_leaf_rw_r3eq_cold_scan/6, xa_be_leaf_rw_r3eq_fast_cmp/5, xa_be_leaf_rw_r3eq_fc_scan/5, xa_be_leaf_rw_r3eq_ret_sel/2, xa_be_leaf_rw_r3eq_false_eq_p/5, xa_be_leaf_rw_r3eq_at/5, xa_be_leaf_rw_r3eq_all/4, xa_be_leaf_rw_r3eq_all_ns/6, xa_be_leaf_rw_r3eq_cold_p/4, xa_be_leaf_rw_r3eq_at_anyw_p/5, xa_be_leaf_rw_r3eq_apply_all/3, xa_be_leaf_rw_r3_closure_t/9, xa_be_leaf_rw_r3eq_tags/2, xa_be_leaf_rw_r3/2, xa_be_leaf_rw_r3_keep_p/2, xa_be_leaf_rw_collapse_q_keep/4, xa_be_leaf_rw_rp_all/3, xa_be_leaf_rw_fold_guards/2, xa_be_leaf_rw_r3_apply/5, xa_be_leaf_rw_r3_chain/3, xa_be_leaf_rw_r3w_cold_call/2, xa_be_leaf_rw_r3w_jmp_p/2, xa_be_leaf_rw_store_addr/2, xa_be_leaf_rw_r3w_only_store/2, xa_be_leaf_rw_r3w_raw/5, xa_be_leaf_rw_r3w_split/4, xa_be_leaf_rw_r3w_match/3, xa_be_leaf_rw_r3w_i64/5, xa_be_leaf_rw_r3w_u64be/6, xa_be_leaf_rw_r3w_tag_br/3, xa_be_leaf_rw_r3w_pre_p/2, xa_be_leaf_rw_r3w/2, xa_be_leaf_rw_r5/2, xa_be_leaf_rw_u64_box_sym_p/1, xa_be_leaf_rw_r5u/2, xa_be_leaf_rw_u64_const/2, xa_be_leaf_rw_r5u64_boxes/3, xa_be_leaf_rw_r5u64_boxes_is/3, xa_be_leaf_rw_r5u64_op/4, xa_be_leaf_rw_r5u64_seed/2, xa_be_leaf_rw_r5u64_grow/3, xa_be_leaf_rw_r5u64_grow_ns/4, xa_be_leaf_rw_r5u64_grow_is/4, xa_be_leaf_rw_r5u64_grow_ps/6, xa_be_leaf_rw_r5u64_args_ok_p/5, xa_be_leaf_rw_u64_lt0_match/3, xa_be_leaf_rw_u64_lt0_cold_p/4, xa_be_leaf_rw_u64_mod_match/4, xa_be_leaf_rw_u64_mod_find_wd/2, xa_be_leaf_rw_u64_mod_find_wd_dom/4, xa_be_leaf_rw_u64_mod_fwd_loop/6, xa_be_leaf_rw_u64_mod_arms/8, xa_be_leaf_rw_u64_mod_hop/10, xa_be_leaf_rw_u64_mod_fchain/11, xa_be_leaf_rw_u64_mod_cold/3, xa_be_leaf_rw_u64_mod_fast_ok_p/2, xa_be_leaf_rw_u64_mod_unbox_p/3, xa_be_leaf_rw_u64_mod_div_op_p/4, xa_be_leaf_rw_u64_mod_imm/1, xa_be_leaf_rw_u64_mod_adj_p/5, xa_be_leaf_rw_u64_mod_mask_p/6, xa_be_leaf_rw_u64_mod_unfloor/4, xa_be_leaf_rw_u64_mod_sr_pow2_p/4, xa_be_leaf_rw_u64_mod_sr_gm_p/4, xa_be_leaf_rw_u64_mod_immk_p/3, xa_be_leaf_rw_u64_mod_shlk_q/3, xa_be_leaf_rw_u64_mod_gm_strip_sgn/4, xa_be_leaf_rw_u64_mod_fast_eq/5, xa_be_leaf_rw_r5u64_prune/4, xa_be_leaf_rw_r5u64_ret_ok_p/3, xa_be_leaf_rw_r5u64_keep/6, xa_be_leaf_rw_r5u64_prod_ok_p/4, xa_be_leaf_rw_r5u64_uses_ok_p/6, xa_be_leaf_rw_r5u64_w_ok_p/5, xa_be_leaf_rw_r5u64_sar_ok_p/4, xa_be_leaf_rw_r5u64_mod_blk_p/6, xa_be_leaf_rw_r5u64_lt_ok_p/3, xa_be_leaf_rw_r5u64_tag_ok_p/5, xa_be_leaf_rw_r5u64_tag_ss_p/6, xa_be_leaf_rw_r5u64_eq0_brs_p/5, xa_be_leaf_rw_r5u64_eq6_brs_p/3, xa_be_leaf_rw_r5u64_or_mod_p/4, xa_be_leaf_rw_r5u64_consumers/3, xa_be_leaf_rw_r5u64_cons_v/3, xa_be_leaf_rw_r5u64_words/2, xa_be_leaf_rw_r5u64_guards/3, xa_be_leaf_rw_r5u64_lt0s/3, xa_be_leaf_rw_r5u64_hdiv/7, xa_be_leaf_rw_r5u64_mods/4, xa_be_leaf_rw_r5u64_mods_sw/1, xa_be_leaf_rw_r5u64_bare_unbox/3, xa_be_leaf_rw_r5u64_wtags/3, xa_be_leaf_rw_r5u64_wt_sites/2, xa_be_leaf_rw_r5u64_edges/4, xa_be_leaf_rw_r5u64_eops/5, xa_be_leaf_rw_r5u64_eargs/6, xa_be_leaf_rw_r5u64_retype/4, xa_be_leaf_rw_r5u64_del_boxes/4, xa_be_leaf_rw_r5u64_rp/4, xa_be_leaf_rw_r5u64/1, xa_be_leaf_rw_bool_const/2, xa_be_leaf_rw_vb_op/2, xa_be_leaf_rw_r7/2, xa_be_leaf_rw_r7b_op/3, xa_be_leaf_rw_r7b_grow/2, xa_be_leaf_rw_r7b_grow_ns/3, xa_be_leaf_rw_r7b_grow_is/3, xa_be_leaf_rw_r7b_grow_ps/5, xa_be_leaf_rw_r7b_args_ok_p/4, xa_be_leaf_rw_r7b_prune/2, xa_be_leaf_rw_r7b_keep/4, xa_be_leaf_rw_r7b_prod_ok_p/3, xa_be_leaf_rw_r7b_uses_ok_p/4, xa_be_leaf_rw_r7b_words/3, xa_be_leaf_rw_r7b_words_v/3, xa_be_leaf_rw_r7b_edges/3, xa_be_leaf_rw_r7b_eops/4, xa_be_leaf_rw_r7b_eargs/5, xa_be_leaf_rw_r7b_retype/3, xa_be_leaf_rw_r7b/1, xa_be_leaf_rw_uniform_ret/1, xa_be_leaf_rw_ty/2, xa_be_leaf_rw_ret_class/4, xa_be_leaf_rw_r6_plan/2, xa_be_leaf_rw_r6_fx/3, xa_be_leaf_rw_s_in_p/3, xa_be_leaf_rw_r6_raw/3, xa_be_leaf_rw_freshes/3, xa_be_leaf_rw_mk/4, xa_be_leaf_rw_chk_insts/5, xa_be_leaf_rw_r6/2, xa_be_leaf_rw_r6_seed/1, xa_be_leaf_rw_r6_apply/5, xa_be_leaf_rw_r6_chk/5, xa_be_leaf_rw_conv_add/2, xa_be_leaf_rw_ret_blks/2, xa_be_leaf_rw_ret_blks_acc/3, xa_be_leaf_rw_ret_ty_ok_p/3, xa_be_leaf_rw_r6_final/1, xa_be_leaf_rw_all_conv_p/4, xa_be_leaf_rw_attrs_rm/2, xa_be_leaf_rw_attrs_rm_acc/3, xa_be_leaf_rw_swap_cmp/1, xa_be_leaf_rw_w2_slot/2, xa_be_leaf_rw_w2_cmp/1, xa_be_leaf_rw_w2/4, xa_be_leaf_rw_w2_ns/5, xa_be_leaf_rw_w2_at/5, xa_be_leaf_rw_w2_index/2, xa_be_leaf_rw_w2i_ns/5, xa_be_leaf_rw_w2_wm/5, xa_be_leaf_rw_w2i_hit/5, xa_be_leaf_rw_w2_sole_wm/5, xa_be_leaf_rw_w2i_collect/6, xa_be_leaf_rw_div_wit_wm/5, xa_be_leaf_rw_div_wit/4, xa_be_leaf_rw_alias_src/3, xa_be_leaf_rw_single_src/3, xa_be_leaf_rw_r9/2, xa_be_leaf_rw_r9g_split/3, xa_be_leaf_rw_r9g_pre_ok_p/4, xa_be_leaf_rw_r9g_sar_loop_p/4, xa_be_leaf_rw_r9g_w2_doms_sar_p/5, xa_be_leaf_rw_r9g_w2ds_ns/6, xa_be_leaf_rw_r9g_emit/8, xa_be_leaf_rw_r9g_no_eff_p/1, xa_be_leaf_rw_r9g/2, xa_be_leaf_rw_r15/2, xa_be_leaf_rw_r15_b1/2, xa_be_leaf_rw_r15_01/2, xa_be_leaf_rw_r15_zext_b1/2, xa_be_leaf_rw_r15_eqz/2, xa_be_leaf_rw_r15_imm_eq/2, xa_be_leaf_rw_r15_swap/5, xa_be_leaf_rw_r15_set/6, xa_be_leaf_rw_r15_range/5, xa_be_leaf_rw_r15_norm/2, xa_be_leaf_rw_r15_wargs/2, xa_be_leaf_rw_r15_bound/2, xa_be_leaf_rw_r16/2, xa_be_leaf_rw_r16_x/2, xa_be_leaf_rw_r16_ret_p/4, xa_be_leaf_rw_r16_src/3, xa_be_leaf_rw_r5a_ta/4, xa_be_leaf_rw_r5a_const/2, xa_be_leaf_rw_r5a_make_info/2, xa_be_leaf_rw_r5a_edge_p/4, xa_be_leaf_rw_r5a_grow/10, xa_be_leaf_rw_r5a_pidx/3, xa_be_leaf_rw_r5a_prune/5, xa_be_leaf_rw_r5a_classify/5, xa_be_leaf_rw_r5a_writ_chain/8, xa_be_leaf_rw_r5a_init_stores/5, xa_be_leaf_rw_r5a_fold_const/4, xa_be_leaf_rw_r5a_fold_brs/4, xa_be_leaf_rw_r5a_bail_colds/3, xa_be_leaf_rw_r5a_rw_mems/3, xa_be_leaf_rw_r5a_dr_is/4, xa_be_leaf_rw_r5a_drop/2, xa_be_leaf_rw_r5a_filter_by/3, xa_be_leaf_rw_r5a_km/3, xa_be_leaf_rw_r5a_build_masks/4, xa_be_leaf_rw_r5a_rw_bref/2, xa_be_leaf_rw_r5a_rw_brefs/3, xa_be_leaf_rw_r5a_rw_ops/3, xa_be_leaf_rw_r5a_dp_blks/3, xa_be_leaf_rw_r5a/2]).
 
 %% Analysis AV of operand o at the block defining-or-using name bn (via the current ref analysis an).
 xa_be_leaf_rw_av(An, Bn, O) ->
@@ -2215,7 +2215,11 @@ xa_be_leaf_rw_u64_mod_match(Ref, An, Hn, V) ->
             Wd = case (not al_truthy(Wv)) of
                 true -> nil;
                 false -> case al_truthy(DirectP) of
-                    true -> xa_be_leaf_rw_u64_mod_find_wd(xa_be_leaf_rb_insts(H), Dn);
+                    true -> case xa_be_leaf_rw_u64_mod_find_wd(xa_be_leaf_rb_insts(H), Dn) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_be_leaf_rw_u64_mod_find_wd_dom(Ref, An, Hn, Dn)
+                    end;
                     false -> case (Wv =:= O0) of
                         true -> O1;
                         false -> O0
@@ -2238,15 +2242,8 @@ xa_be_leaf_rw_u64_mod_match(Ref, An, Hn, V) ->
                 true ->
                     case al_truthy(xa_be_leaf_iv_z(Avd)) of
                         true ->
-                            case (xa_be_leaf_iv_lo(Avd) >= 8) of
-                                true ->
-                                    case (not (Dk =:= nil orelse Dk =:= [])) of
-                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                        _ ->
-                                            case al_truthy(Wd) of true -> (not al_null(xa_be_leaf_rw_w2(Ref, An, Hn, Wd))); false -> nil end
-                                    end;
-                                false -> nil
-                            end;
+                            ((xa_be_leaf_iv_lo(Avd) >= 8) andalso
+                                ((not (Dk =:= nil orelse Dk =:= [])) orelse (not (Wd =:= nil orelse Wd =:= []))));
                         false -> nil
                     end;
                 false -> nil
@@ -2285,6 +2282,45 @@ xa_be_leaf_rw_u64_mod_find_wd(Is, Dn) ->
             true -> xa_be_leaf_rw_d0(al_car(Is));
             false -> xa_be_leaf_rw_u64_mod_find_wd(al_cdr(Is), Dn)
         end
+    end.
+
+%% Find an LICM-hoisted dominating `(l.val.bits dn)` with a W2 nonzero witness at `hn`, or nil.
+xa_be_leaf_rw_u64_mod_find_wd_dom(Ref, An, Hn, Dn) ->
+    Hbi = case ((An =:= fail) orelse (Dn =:= nil orelse Dn =:= [])) of
+        true -> nil;
+        false -> xa_be_leaf_iv_bidx(An, Hn)
+    end,
+    case (Hbi =:= nil orelse Hbi =:= []) of
+        true -> nil;
+        false ->
+            xa_be_leaf_rw_u64_mod_fwd_loop(
+                Ref,
+                An,
+                Hn,
+                Hbi,
+                maps:get("idom", An, nil),
+                xa_be_leaf_rw_sites(Ref, Dn)
+            )
+    end.
+
+xa_be_leaf_rw_u64_mod_fwd_loop(Ref, An, Hn, Hbi, Idom, Ss) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> nil;
+        false ->
+            S = al_car(Ss),
+            I = al_nth(2, S),
+            Dbi = xa_be_leaf_iv_bidx(An, al_nth(0, S)),
+            W = case ((al_nth(1, S) =:= inst) andalso
+                (xa_be_leaf_rw_op(I) =:= "l.val.bits") andalso
+                al_truthy(Dbi) andalso
+                al_truthy(xa_be_leaf_iv_dom_p(Idom, Dbi, Hbi))) of
+                true -> xa_be_leaf_rw_d0(I);
+                false -> nil
+            end,
+            case al_truthy(W) of
+                true -> W;
+                false -> xa_be_leaf_rw_u64_mod_fwd_loop(Ref, An, Hn, Hbi, Idom, al_cdr(Ss))
+            end
     end.
 
 %% Follow up to `fuel` single-entry pure 0-arg `jump` hops from `(cur . acc)` before matching the fast `l.srem` arm.
@@ -2563,7 +2599,7 @@ xa_be_leaf_rw_u64_mod_mask_p(Ref, Mn, Rem, Bu, Dn, Dk) ->
             end,
             Fi = xa_be_leaf_rw_dop(Ref, Flp, "l.xor"),
             Si = xa_be_leaf_rw_dop(Ref, Sgn, "l.sar"),
-            case ((not (Dk =:= nil orelse Dk =:= [])) andalso (Src =:= Rem)) of
+            case (Src =:= Rem) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
                     case al_truthy(Fi) of
@@ -3422,6 +3458,41 @@ xa_be_leaf_rw_r5u64_lt0s(Ref, V, Ns) ->
             end
     end.
 
+%% Dominating hoisted unboxed divisor `(l.sar (l.val.bits dn) 3)` live at `hn`, or nil.
+xa_be_leaf_rw_r5u64_hdiv(Ref, An, Hbi, Idom, Ws, Sars, Dblks) ->
+    case (is_list(Sars) andalso Sars =/= []) of
+        true -> S = al_car(Sars),
+        Bn = al_nth(0, S),
+        I = al_nth(2, S),
+        Bi = xa_be_leaf_iv_bidx(An, Bn),
+        case ((al_nth(1, S) =:= inst) andalso
+            (xa_be_leaf_rw_op(I) =:= "l.sar") andalso
+            al_truthy(xa_be_leaf_rw_imm_p(xa_be_leaf_rw_arg(I, 1), 3)) andalso
+            (not al_truthy(member(Bn, Dblks))) andalso
+            al_truthy(Bi) andalso
+            al_truthy(xa_be_leaf_iv_dom_p(Idom, Bi, Hbi))) of
+            true -> xa_be_leaf_rw_d0(I);
+            false -> xa_be_leaf_rw_r5u64_hdiv(Ref, An, Hbi, Idom, Ws, al_cdr(Sars), Dblks)
+        end;
+        false -> case (Ws =:= nil orelse Ws =:= []) of
+            true -> nil;
+            false -> S_1 = al_car(Ws),
+            I_1 = al_nth(2, S_1),
+            xa_be_leaf_rw_r5u64_hdiv(
+                Ref,
+                An,
+                Hbi,
+                Idom,
+                al_cdr(Ws),
+                case ((al_nth(1, S_1) =:= inst) andalso (xa_be_leaf_rw_op(I_1) =:= "l.val.bits")) of
+                    true -> xa_be_leaf_rw_sites(Ref, xa_be_leaf_rw_d0(I_1));
+                    false -> nil
+                end,
+                Dblks
+            )
+        end
+    end.
+
 xa_be_leaf_rw_r5u64_mods(Ref, An, V, Ns) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> Ref;
@@ -3436,6 +3507,23 @@ xa_be_leaf_rw_r5u64_mods(Ref, An, V, Ns) ->
                     Jn = al_nth(1, M),
                     Dn = al_nth(2, M),
                     Dk = al_nth(3, M),
+                    Hbi = case (Dk =:= nil orelse Dk =:= []) of
+                        true -> xa_be_leaf_iv_bidx(An, Hn);
+                        false -> nil
+                    end,
+                    Hdiv = case al_truthy(Hbi) of
+                        true ->
+                            xa_be_leaf_rw_r5u64_hdiv(
+                                Ref,
+                                An,
+                                Hbi,
+                                maps:get("idom", An, nil),
+                                xa_be_leaf_rw_sites(Ref, Dn),
+                                nil,
+                                Dblks
+                            );
+                        false -> nil
+                    end,
                     Fr = xa_be_leaf_rw_freshes(
                         Ref,
                         [(Hn ++ "_umw"), (Hn ++ "_umd"), (Hn ++ "_umr"), (Hn ++ "_ums"), (Hn ++ "_umf")],
@@ -3447,20 +3535,25 @@ xa_be_leaf_rw_r5u64_mods(Ref, An, V, Ns) ->
                     Sh = al_nth(3, al_car(Fr)),
                     Fx = al_nth(4, al_car(Fr)),
                     AddIs = case (not (Dk =:= nil orelse Dk =:= [])) of
-                        true ->
-                            [
-                                xa_be_leaf_rw_mk(Rm, "i64", "l.urem", [[var, V], ['imm-i', Dk]]),
+                        true -> [
+                            xa_be_leaf_rw_mk(Rm, "i64", "l.urem", [[var, V], ['imm-i', Dk]]),
+                            xa_be_leaf_rw_mk(Sh, "i64", "l.shl", [[var, Rm], ['imm-i', 3]]),
+                            xa_be_leaf_rw_mk(Fx, "val", "l.fix.word", [[var, Sh]])
+                        ];
+                        false -> case al_truthy(Hdiv) of
+                            true -> [
+                                xa_be_leaf_rw_mk(Rm, "i64", "l.urem", [[var, V], [var, Hdiv]]),
                                 xa_be_leaf_rw_mk(Sh, "i64", "l.shl", [[var, Rm], ['imm-i', 3]]),
                                 xa_be_leaf_rw_mk(Fx, "val", "l.fix.word", [[var, Sh]])
                             ];
-                        false ->
-                            [
+                            false -> [
                                 xa_be_leaf_rw_mk(Dw, "i64", "l.val.bits", [[var, Dn]]),
                                 xa_be_leaf_rw_mk(Di, "i64", "l.sar", [[var, Dw], ['imm-i', 3]]),
                                 xa_be_leaf_rw_mk(Rm, "i64", "l.urem", [[var, V], [var, Di]]),
                                 xa_be_leaf_rw_mk(Sh, "i64", "l.shl", [[var, Rm], ['imm-i', 3]]),
                                 xa_be_leaf_rw_mk(Fx, "val", "l.fix.word", [[var, Sh]])
                             ]
+                        end
                     end,
                     R1 = xa_be_leaf_rw_put_blk(
                         al_cdr(Fr),
@@ -5172,6 +5265,7 @@ xa_be_leaf_rw_r9g_pre_ok_p(Ref, An, Dbn, Pre) ->
         true -> true;
         false -> case (al_truthy(xa_be_leaf_rw_pre_inst_p(al_car(Pre))) orelse
             al_truthy(xa_be_leaf_rw_pre_big_p(Ref, al_car(Pre))) orelse
+            al_truthy(xa_be_leaf_rw_pre_ro_p(Ref, al_car(Pre))) orelse
             ((not (An =:= fail)) andalso (not al_null(xa_be_leaf_rw_div_wit(Ref, An, Dbn, al_car(Pre)))))) of
             true -> xa_be_leaf_rw_r9g_pre_ok_p(Ref, An, Dbn, al_cdr(Pre));
             false -> nil
@@ -5246,11 +5340,42 @@ xa_be_leaf_rw_r9g_w2ds_ns(Ref, An, Sbi, Dbn, Dv0, Ns) ->
             end
     end.
 
+%% Split block `sbn` at `(pre . post)` into `(br (l.ne dv 0) ok bail)` and log `'R9g` with effect marker `ek`.
+xa_be_leaf_rw_r9g_emit(Ref, Sbn, B, Pre, Post, Dv, Dn, Ek) ->
+    Fr = xa_be_leaf_rw_freshes(Ref, [(Dn ++ "_r9gc"), (Dn ++ "_r9go"), (Dn ++ "_r9gb")], nil),
+    Cn = al_nth(0, al_car(Fr)),
+    Okn = al_nth(1, al_car(Fr)),
+    Bln = al_nth(2, al_car(Fr)),
+    Ci = xa_be_leaf_rw_mk(Cn, "b1", "l.ne", [[var, Dv], ['imm-i', 0]]),
+    R1 = xa_be_leaf_rw_put_blk(
+        al_cdr(Fr),
+        xa_be_leaf_rb_mk(
+            Sbn,
+            xa_be_leaf_rb_params(B),
+            xa_append_fast(Pre, [Ci]),
+            xa_air_mk_term("br", [[var, Cn], ['blk-ref', Okn, nil], ['blk-ref', Bln, nil]], nil, nil),
+            xa_be_leaf_rb_attrs(B)
+        )
+    ),
+    R2 = xa_be_leaf_rw_put_blk(R1, xa_be_leaf_rb_mk(Okn, nil, Post, xa_be_leaf_rb_term(B), nil)),
+    R3 = xa_be_leaf_rw_put_blk(R2, xa_be_leaf_rb_mk(Bln, nil, nil, xa_be_leaf_rw_bail_term(), ["cold"])),
+    R4 = al_put(R3, "order", xa_be_leaf_rw_splice(maps:get("order", R3, nil), Sbn, [Sbn, Okn, Bln])),
+    xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(R4, [r9g, Sbn, Okn, Bln, Ek])).
+
+%% True when every instruction in `is` is pure (zero effect entries in `em`).
+xa_be_leaf_rw_r9g_no_eff_p(Is) ->
+    case (Is =:= nil orelse Is =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_be_leaf_rw_effect_op_p(xa_be_leaf_rw_op(al_car(Is)))) of
+            true -> nil;
+            false -> xa_be_leaf_rw_r9g_no_eff_p(al_cdr(Is))
+        end
+    end.
+
 %% (R9g) Guarded division W2 injection at `touched-effect == false` for 64-bit `l.sdiv`/`l.srem`/`l.udiv`/`l.urem` `dn`
 %% whose variable divisor `dv` has no W1/W2 witness (or a loop-header / hoisted-sar `('w2 . t)` witness whose MIR
-%% `wwalk`/`zwalk` fails closed): splits block `dbn` right before `dn` into `(br (l.ne dv 0) ok bail)` where `bail` is
-%% cold `(trap "leaf_bail")` and `ok` holds `dn` and the block's tail, giving both AIR `R9` and the independent
-%% x86-64/AArch64 MIR verifiers a textbook dominating `('w2 . nil)` nonzero witness with zero `#DE` risk.
+%% `wwalk`/`zwalk` fails closed): splits `dbn` right before `dn` when `dbn` is untouched, OR splits `dv`'s strictly
+%% dominating untouched definition block right after `dv` (hoisting the 1-cycle zero-test out of loops into PRE).
 xa_be_leaf_rw_r9g(Ref, Dn) ->
     Ra = xa_be_leaf_rw_an(Ref),
     Ref1 = al_car(Ra),
@@ -5303,30 +5428,52 @@ xa_be_leaf_rw_r9g(Ref, Dn) ->
         true -> xa_be_leaf_rw_r9g_split(xa_be_leaf_rb_insts(B), Ins, nil);
         false -> nil
     end,
-    case ((Sp =:= nil orelse Sp =:= []) orelse
-        maps:is_key(Dbn, xa_be_leaf_rw_touched(Ref1)) orelse
-        (not al_truthy(xa_be_leaf_rw_r9g_pre_ok_p(Ref1, An, Dbn, al_car(Sp))))) of
+    Tch = case al_truthy(Sp) of
+        true -> xa_be_leaf_rw_touched(Ref1);
+        false -> nil
+    end,
+    case (Sp =:= nil orelse Sp =:= []) of
         true -> fail;
-        false ->
-            Fr = xa_be_leaf_rw_freshes(Ref1, [(Dn ++ "_r9gc"), (Dn ++ "_r9go"), (Dn ++ "_r9gb")], nil),
-            Cn = al_nth(0, al_car(Fr)),
-            Okn = al_nth(1, al_car(Fr)),
-            Bln = al_nth(2, al_car(Fr)),
-            Ci = xa_be_leaf_rw_mk(Cn, "b1", "l.ne", [[var, Dv], ['imm-i', 0]]),
-            R1 = xa_be_leaf_rw_put_blk(
-                al_cdr(Fr),
-                xa_be_leaf_rb_mk(
-                    Dbn,
-                    xa_be_leaf_rb_params(B),
-                    xa_append_fast(al_car(Sp), [Ci]),
-                    xa_air_mk_term("br", [[var, Cn], ['blk-ref', Okn, nil], ['blk-ref', Bln, nil]], nil, nil),
-                    xa_be_leaf_rb_attrs(B)
-                )
-            ),
-            R2 = xa_be_leaf_rw_put_blk(R1, xa_be_leaf_rb_mk(Okn, nil, al_cdr(Sp), xa_be_leaf_rb_term(B), nil)),
-            R3 = xa_be_leaf_rw_put_blk(R2, xa_be_leaf_rb_mk(Bln, nil, nil, xa_be_leaf_rw_bail_term(), ["cold"])),
-            R4 = al_put(R3, "order", xa_be_leaf_rw_splice(maps:get("order", R3, nil), Dbn, [Dbn, Okn, Bln])),
-            xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(R4, [r9g, Dbn, Okn, Bln, Dn]))
+        false -> case ((not maps:is_key(Dbn, Tch)) andalso
+            al_truthy(xa_be_leaf_rw_r9g_pre_ok_p(Ref1, An, Dbn, al_car(Sp)))) of
+            true -> xa_be_leaf_rw_r9g_emit(Ref1, Dbn, B, al_car(Sp), al_cdr(Sp), Dv, Dn, Dn);
+            false -> Vd = xa_be_leaf_rw_def(Ref1, Dv),
+            Vbn = case (is_list(Vd) andalso Vd =/= []) of
+                true -> al_car(Vd);
+                false -> nil
+            end,
+            Dbi = xa_be_leaf_iv_bidx(An, Dbn),
+            Vbi = case al_truthy(Vbn) of
+                true -> xa_be_leaf_iv_bidx(An, Vbn);
+                false -> nil
+            end,
+            Vb = case (al_truthy(Vbn) andalso
+                (not (Vbn =:= Dbn)) andalso
+                (not maps:is_key(Vbn, Tch)) andalso
+                al_truthy(Dbi) andalso
+                al_truthy(Vbi) andalso
+                al_truthy(xa_be_leaf_iv_dom_p(maps:get("idom", An, nil), Vbi, Dbi))) of
+                true -> xa_be_leaf_rw_blk(Ref1, Vbn);
+                false -> nil
+            end,
+            Vsp = case (Vb =:= nil orelse Vb =:= []) of
+                true -> nil;
+                false -> case (al_cdr(Vd) =:= param) of
+                    true -> al_cons(nil, xa_be_leaf_rb_insts(Vb));
+                    false -> S0 = xa_be_leaf_rw_r9g_split(xa_be_leaf_rb_insts(Vb), al_cdr(Vd), nil),
+                    case al_truthy(S0) of
+                        true -> al_cons(xa_append_fast(al_car(S0), [al_car(al_cdr(S0))]), al_cdr(al_cdr(S0)));
+                        false -> nil
+                    end
+                end
+            end,
+            case (al_truthy(Vsp) andalso
+                al_truthy(xa_be_leaf_rw_r9g_pre_ok_p(Ref1, An, Vbn, al_car(Vsp))) andalso
+                al_truthy(xa_be_leaf_rw_r9g_no_eff_p(al_car(Vsp)))) of
+                true -> xa_be_leaf_rw_r9g_emit(Ref1, Vbn, Vb, al_car(Vsp), al_cdr(Vsp), Dv, Dn, 'after-pure');
+                false -> fail
+            end
+        end
     end.
 
 %% (R15) Fuse the raw 0/1 selects R7b leaves for a let-bound compound bool phi. Every form is exact on `i64` / `b1`
@@ -5788,14 +5935,822 @@ xa_be_leaf_rw_r16_src(Ref, Y, Wbn) ->
         false -> nil
     end.
 
+%% Match `(call.rt (sym rt_b_{u8,i32,i64}_vec_make) k-op init-op)` for destination `dn`, `1 <= k*eb <= 256` cumulative.
+xa_be_leaf_rw_r5a_ta(Ref, Ns, Is, Acc) ->
+    case (is_list(Is) andalso Is =/= []) of
+        true -> I = al_car(Is),
+        xa_be_leaf_rw_r5a_ta(
+            Ref,
+            Ns,
+            al_cdr(Is),
+            case ((xa_be_leaf_rw_op(I) =:= "l.alloca") andalso
+                al_pairp(xa_air_inst_args(I)) andalso
+                (al_car(xa_be_leaf_rw_arg(I, 0)) =:= 'imm-i')) of
+                true -> al_wrap((Acc + xa_be_leaf_align16(al_nth(1, xa_be_leaf_rw_arg(I, 0)))));
+                false -> Acc
+            end
+        );
+        false -> case (Ns =:= nil orelse Ns =:= []) of
+            true -> Acc;
+            false -> xa_be_leaf_rw_r5a_ta(Ref, al_cdr(Ns), xa_be_leaf_rb_insts(xa_be_leaf_rw_blk(Ref, al_car(Ns))), Acc)
+        end
+    end.
+
+xa_be_leaf_rw_r5a_const(Ref, O) ->
+    Hi = xa_be_leaf_rw_dop(Ref, xa_be_leaf_rw_vname(O), "h.const"),
+    A0 = case (al_truthy(Hi) andalso (xa_be_leaf_rw_dty(Hi) =:= "val")) of
+        true -> xa_be_leaf_rw_arg(Hi, 0);
+        false -> nil
+    end,
+    case ((is_list(A0) andalso A0 =/= []) andalso
+        (al_car(A0) =:= 'imm-i') andalso
+        is_number(al_nth(1, A0)) andalso
+        (not is_float(al_nth(1, A0))) andalso
+        al_truthy(xa_be_leaf_iv_fix_p(al_nth(1, A0)))) of
+        true -> al_nth(1, A0);
+        false -> nil
+    end.
+
+xa_be_leaf_rw_r5a_make_info(Ref, Dn) ->
+    D = xa_be_leaf_rw_def(Ref, Dn),
+    Abn = case (al_truthy(D) andalso (not (al_cdr(D) =:= param))) of
+        true -> al_car(D);
+        false -> nil
+    end,
+    Ci = case al_truthy(Abn) of
+        true -> al_cdr(D);
+        false -> nil
+    end,
+    Rs = case al_truthy(Ci) of
+        true -> xa_be_leaf_rw_rt_sym(Ci);
+        false -> ""
+    end,
+    Spec = case (Rs =:= "rt_b_u8_vec_make") of
+        true -> ["i8", 1, "rt_fbip_u8_vec_set", "rt_b_u8_vec_set", "rt_b_u8_vec_ref", "rt_b_u8_vec_len", 248];
+        false -> case (Rs =:= "rt_b_i32_vec_make") of
+            true -> ["i32", 4, "rt_fbip_i32_vec_set", "rt_b_i32_vec_set", "rt_b_i32_vec_ref", "rt_b_i32_vec_len", 184];
+            false -> case (Rs =:= "rt_b_i64_vec_make") of
+                true -> ["i64", 8, "rt_fbip_i64_vec_set", "rt_b_i64_vec_set", "rt_b_i64_vec_ref", "rt_b_i64_vec_len", 136];
+                false -> nil
+            end
+        end
+    end,
+    K = case (al_truthy(Spec) andalso (xa_list_len(xa_air_inst_args(Ci)) =:= 3)) of
+        true -> xa_be_leaf_rw_r5a_const(Ref, xa_be_leaf_rw_arg(Ci, 1));
+        false -> nil
+    end,
+    Init = case al_truthy(K) of
+        true -> xa_be_leaf_rw_r5a_const(Ref, xa_be_leaf_rw_arg(Ci, 2));
+        false -> nil
+    end,
+    Eb = case al_truthy(Spec) of
+        true -> al_nth(1, Spec);
+        false -> 0
+    end,
+    KOk = case al_truthy(Spec) of
+        true ->
+            (is_number(K) andalso
+                (not is_float(K)) andalso
+                (K >= 1) andalso
+                (K =< al_wrap(al_div(256, Eb))));
+        false -> nil
+    end,
+    RawB = case al_truthy(KOk) of
+        true -> al_wrap((K * Eb));
+        false -> 0
+    end,
+    AlB = case (RawB > 0) of
+        true -> xa_be_leaf_align16(RawB);
+        false -> 0
+    end,
+    InitOk = case (not (Init =:= nil orelse Init =:= [])) of
+        true ->
+            case (Eb =:= 1) of
+                true -> ((Init >= 0) andalso (Init =< 255));
+                false -> case (Eb =:= 4) of
+                    true -> ((Init >= -2147483648) andalso (Init =< 2147483647));
+                    false -> true
+                end
+            end;
+        false -> nil
+    end,
+    case (al_truthy(KOk) andalso
+        al_truthy(InitOk) andalso
+        (RawB =< 256) andalso
+        (al_wrap((xa_be_leaf_rw_r5a_ta(Ref, maps:get("order", Ref, nil), nil, 0) + AlB)) =< 256)) of
+        true -> [Abn, Ci, al_nth(0, Spec), Eb, K, Init, AlB, Spec];
+        false -> nil
+    end.
+
+%% Greatest-fixpoint closed SSA value network `vset` from `dn`.
+xa_be_leaf_rw_r5a_edge_p(Rs, J, Vset, AllP) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> AllP;
+        false ->
+            Vn = xa_be_leaf_rw_vname(al_nth(J, al_nth(2, al_car(Rs)))),
+            In = case al_truthy(Vn) of true -> maps:is_key(Vn, Vset); false -> nil end,
+            case (al_truthy(AllP) andalso (not al_truthy(In))) of
+                true -> nil;
+                false -> case ((not al_truthy(AllP)) andalso al_truthy(In)) of
+                    true -> true;
+                    false -> xa_be_leaf_rw_r5a_edge_p(al_cdr(Rs), J, Vset, AllP)
+                end
+            end
+    end.
+
+xa_be_leaf_rw_r5a_grow(Ref, Spec, Ns, Ps, J, Rs, B, Is, Vset, Chg) ->
+    case (is_list(Ps) andalso Ps =/= []) of
+        true -> Pn = al_car(al_car(Ps)),
+        Hit = case (not maps:is_key(Pn, Vset)) of
+            true ->
+                case (is_list(Rs) andalso Rs =/= []) of
+                    true ->
+                        case (al_str(xa_air_v_param_type(al_car(Ps))) =:= "val") of
+                            true ->
+                                xa_be_leaf_rw_r5a_edge_p(Rs, J, Vset, nil);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        xa_be_leaf_rw_r5a_grow(
+            Ref,
+            Spec,
+            Ns,
+            al_cdr(Ps),
+            al_wrap((J + 1)),
+            Rs,
+            B,
+            Is,
+            case al_truthy(Hit) of
+                true -> al_put(Vset, Pn, true);
+                false -> Vset
+            end,
+            case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Hit end
+        );
+        false -> case (is_list(Is) andalso Is =/= []) of
+            true -> I = al_car(Is),
+            D0 = xa_be_leaf_rw_d0(I),
+            Op = xa_be_leaf_rw_op(I),
+            Sym = xa_be_leaf_rw_rt_sym(I),
+            Hit_1 = case al_truthy(D0) of
+                true ->
+                    case (not maps:is_key(D0, Vset)) of
+                        true ->
+                            case ((Op =:= "h.refine") andalso maps:is_key(xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 0)), Vset)) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case al_truthy(xa_be_leaf_rw_cold_p(B)) of
+                                        true ->
+                                            (((Sym =:= al_nth(2, Spec)) orelse (Sym =:= al_nth(3, Spec))) andalso
+                                                (xa_list_len(xa_air_inst_args(I)) =:= 4) andalso
+                                                maps:is_key(xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 1)), Vset));
+                                        false -> nil
+                                    end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_be_leaf_rw_r5a_grow(
+                Ref,
+                Spec,
+                Ns,
+                nil,
+                0,
+                nil,
+                B,
+                al_cdr(Is),
+                case al_truthy(Hit_1) of
+                    true -> al_put(Vset, D0, true);
+                    false -> Vset
+                end,
+                case Chg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Hit_1 end
+            );
+            false -> case (is_list(Ns) andalso Ns =/= []) of
+                true -> Bn = al_car(Ns),
+                Nb = xa_be_leaf_rw_blk(Ref, Bn),
+                Ent = (Bn =:= al_car(maps:get("order", Ref, nil))),
+                xa_be_leaf_rw_r5a_grow(
+                    Ref,
+                    Spec,
+                    al_cdr(Ns),
+                    case al_truthy(Ent) of
+                        true -> nil;
+                        false -> xa_be_leaf_rb_params(Nb)
+                    end,
+                    0,
+                    case al_truthy(Ent) of
+                        true -> nil;
+                        false -> xa_be_leaf_rw_refs_to(Ref, Bn)
+                    end,
+                    Nb,
+                    xa_be_leaf_rb_insts(Nb),
+                    Vset,
+                    Chg
+                );
+                false -> case al_truthy(Chg) of
+                    true -> xa_be_leaf_rw_r5a_grow(Ref, Spec, maps:get("order", Ref, nil), nil, 0, nil, nil, nil, Vset, nil);
+                    false -> xa_be_leaf_rw_r5a_prune(Ref, Spec, maps:keys(Vset), Vset, #{})
+                end
+            end
+        end
+    end.
+
+xa_be_leaf_rw_r5a_pidx(Ps, V, I) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> -1;
+        false -> case (al_car(al_car(Ps)) =:= V) of
+            true -> I;
+            false -> xa_be_leaf_rw_r5a_pidx(al_cdr(Ps), V, al_wrap((I + 1)))
+        end
+    end.
+
+xa_be_leaf_rw_r5a_prune(Ref, Spec, Ks, Vset, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true ->
+            case (al_len(Acc) =:= al_len(Vset)) of
+                true -> Vset;
+                false -> xa_be_leaf_rw_r5a_prune(Ref, Spec, maps:keys(Acc), Acc, #{})
+            end;
+        false ->
+            V = al_car(Ks),
+            D = xa_be_leaf_rw_def(Ref, V),
+            Ok = case (D =:= nil orelse D =:= []) of
+                true -> nil;
+                false -> case (al_cdr(D) =:= param) of
+                    true -> Bn = al_car(D),
+                    J = xa_be_leaf_rw_r5a_pidx(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(Ref, Bn)), V, 0),
+                    Rs = xa_be_leaf_rw_refs_to(Ref, Bn),
+                    case (not (Bn =:= al_car(maps:get("order", Ref, nil)))) of
+                        true ->
+                            case (J >= 0) of
+                                true ->
+                                    case (is_list(Rs) andalso Rs =/= []) of
+                                        true ->
+                                            xa_be_leaf_rw_r5a_edge_p(Rs, J, Vset, true);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> I = al_cdr(D),
+                    Op = xa_be_leaf_rw_op(al_cdr(D)),
+                    Rs_1 = xa_be_leaf_rw_rt_sym(al_cdr(D)),
+                    case xa_be_x64_leaf_in_p(Rs_1, ["rt_b_u8_vec_make", "rt_b_i32_vec_make", "rt_b_i64_vec_make"]) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            (((Op =:= "h.refine") andalso maps:is_key(xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 0)), Vset)) orelse
+                                (((Rs_1 =:= al_nth(2, Spec)) orelse (Rs_1 =:= al_nth(3, Spec))) andalso
+                                    maps:is_key(xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 1)), Vset)))
+                    end
+                end
+            end,
+            xa_be_leaf_rw_r5a_prune(
+                Ref,
+                Spec,
+                al_cdr(Ks),
+                Vset,
+                case al_truthy(Ok) of
+                    true -> al_put(Acc, V, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Classify every use of every value in `vset` (`ctx = #(ref spec ety eb k vset vks)`, `acc` map keys 0..6, or `'fail`).
+xa_be_leaf_rw_r5a_classify(Ctx, Ks, Ss, V, Acc) ->
+    case (is_list(Ss) andalso Ss =/= []) of
+        true -> Ref = al_at(Ctx, 0),
+        Spec = al_at(Ctx, 1),
+        Ety = al_at(Ctx, 2),
+        Eb = al_at(Ctx, 3),
+        K = al_at(Ctx, 4),
+        Vset = al_at(Ctx, 5),
+        Vks = al_at(Ctx, 6),
+        S = al_car(Ss),
+        Bn = al_nth(0, S),
+        I = al_nth(2, S),
+        InstP = (al_nth(1, S) =:= inst),
+        Op = case al_truthy(InstP) of
+            true -> xa_be_leaf_rw_op(I);
+            false -> ""
+        end,
+        Rs = case al_truthy(InstP) of
+            true -> xa_be_leaf_rw_rt_sym(I);
+            false -> ""
+        end,
+        As = case al_truthy(InstP) of
+            true -> xa_air_inst_args(I);
+            false -> nil
+        end,
+        Na = xa_list_len(As),
+        Nx = case (al_truthy(xa_be_leaf_rw_edge_site_p(Ref, S, V, Vks)) orelse
+            ((Op =:= "h.refine") andalso maps:is_key(xa_be_leaf_rw_d0(I), Vset))) of
+            true -> Acc;
+            false -> case ((Op =:= "l.load") andalso
+                (Na =:= 3) andalso
+                al_truthy(xa_be_leaf_op_ty_p(al_nth(0, As), "i64")) andalso
+                al_truthy(xa_be_leaf_rw_var_p(al_nth(1, As), V)) andalso
+                (al_truthy(xa_be_leaf_rw_imm_p(al_nth(2, As), 3)) orelse
+                    al_truthy(xa_be_leaf_rw_imm_p(al_nth(2, As), -5)))) of
+                true -> Sl = case al_truthy(xa_be_leaf_rw_imm_p(al_nth(2, As), 3)) of
+                    true -> 0;
+                    false -> 5
+                end,
+                al_put(Acc, Sl, al_cons(al_cons(Bn, I), maps:get(Sl, Acc, nil)));
+                false -> case ((((Op =:= "l.load") andalso (Na =:= 3)) orelse
+                        ((Op =:= "l.store") andalso
+                            (Na =:= 4) andalso
+                            (not al_truthy(xa_be_leaf_rw_var_p(al_nth(3, As), V))))) andalso
+                    al_truthy(xa_be_leaf_op_ty_p(al_nth(0, As), Ety)) andalso
+                    al_truthy(xa_be_leaf_rw_var_p(al_nth(1, As), V)) andalso
+                    al_pairp(al_nth(2, As)) andalso
+                    (al_car(al_nth(2, As)) =:= 'imm-i') andalso
+                    al_truthy(begin
+                        Off = al_wrap((al_nth(1, al_nth(2, As)) - 11)),
+                        ((Off >= 0) andalso
+                            ((Off band al_wrap((Eb - 1))) =:= 0) andalso
+                            (al_wrap((Off + Eb)) =< al_wrap((K * Eb))))
+                    end)) of
+                    true -> al_put(Acc, 2, al_cons(al_cons(Bn, I), maps:get(2, Acc, nil)));
+                    false -> case ((((Op =:= "l.loadx") andalso (Na =:= 5)) orelse
+                            ((Op =:= "l.storex") andalso
+                                (Na =:= 6) andalso
+                                (not al_truthy(xa_be_leaf_rw_var_p(al_nth(5, As), V))))) andalso
+                        al_truthy(xa_be_leaf_op_ty_p(al_nth(0, As), Ety)) andalso
+                        al_truthy(xa_be_leaf_rw_var_p(al_nth(1, As), V)) andalso
+                        al_pairp(al_nth(3, As)) andalso
+                        (al_car(al_nth(3, As)) =:= 'imm-i') andalso
+                        ((al_nth(1, al_nth(3, As)) =:= Eb) orelse ((Eb =:= 8) andalso (al_nth(1, al_nth(3, As)) =:= 1))) andalso
+                        al_pairp(al_nth(4, As)) andalso
+                        (al_car(al_nth(4, As)) =:= 'imm-i') andalso
+                        (al_nth(1, al_nth(4, As)) >= 11)) of
+                        true -> al_put(Acc, 2, al_cons(al_cons(Bn, I), maps:get(2, Acc, nil)));
+                        false -> case ((Op =:= "l.val.bits") andalso al_truthy(xa_be_leaf_rw_var_p(al_nth(0, As), V))) of
+                            true -> Wc = xa_be_leaf_rw_r5a_writ_chain(
+                                Ref,
+                                xa_be_leaf_rw_d0(I),
+                                xa_be_leaf_rw_sites(Ref, xa_be_leaf_rw_d0(I)),
+                                nil,
+                                nil,
+                                nil,
+                                nil,
+                                nil
+                            ),
+                            case (Wc =:= fail) of
+                                true -> fail;
+                                false -> al_put(al_put(al_put(Acc, 1, xa_append_fast(al_nth(0, Wc), maps:get(1, Acc, nil))), 4, al_cons(xa_be_leaf_rw_d0(I), xa_append_fast(al_nth(1, Wc), maps:get(4, Acc, nil)))), 6, xa_append_fast(al_nth(2, Wc), maps:get(6, Acc, nil)))
+                            end;
+                            false -> case (al_truthy(xa_be_leaf_rw_cold_p(xa_be_leaf_rw_blk(Ref, Bn))) andalso
+                                al_truthy(xa_be_x64_leaf_in_p(Rs, [al_nth(2, Spec), al_nth(3, Spec), al_nth(4, Spec), al_nth(5, Spec)])) andalso
+                                al_truthy(xa_be_leaf_rw_var_p(al_nth(1, As), V))) of
+                                true -> case al_truthy(member(Bn, maps:get(3, Acc, nil))) of
+                                    true -> Acc;
+                                    false -> al_put(Acc, 3, al_cons(Bn, maps:get(3, Acc, nil)))
+                                end;
+                                false -> fail
+                            end
+                        end
+                    end
+                end
+            end
+        end,
+        case (Nx =:= fail) of
+            true -> fail;
+            false -> xa_be_leaf_rw_r5a_classify(Ctx, Ks, al_cdr(Ss), V, Nx)
+        end;
+        false -> case (Ks =:= nil orelse Ks =:= []) of
+            true -> Acc;
+            false -> xa_be_leaf_rw_r5a_classify(
+                Ctx,
+                al_cdr(Ks),
+                xa_be_leaf_rw_sites(al_at(Ctx, 0), al_car(Ks)),
+                al_car(Ks),
+                Acc
+            )
+        end
+    end.
+
+xa_be_leaf_rw_r5a_writ_chain(Ref, W, Ss, SubSs, Sn, Writs, Subs, Tags) ->
+    case (is_list(SubSs) andalso SubSs =/= []) of
+        true -> S = al_car(SubSs),
+        I = al_nth(2, S),
+        case ((al_nth(1, S) =:= inst) andalso
+            (xa_be_leaf_rw_rt_sym(I) =:= "rt_w1d_vec_writable") andalso
+            (xa_list_len(xa_air_inst_args(I)) =:= 2) andalso
+            al_truthy(xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(I, 1), Sn))) of
+            true ->
+                xa_be_leaf_rw_r5a_writ_chain(
+                    Ref,
+                    W,
+                    Ss,
+                    al_cdr(SubSs),
+                    Sn,
+                    al_cons(al_cons(al_nth(0, S), I), Writs),
+                    Subs,
+                    Tags
+                );
+            false -> fail
+        end;
+        false -> case (Ss =:= nil orelse Ss =:= []) of
+            true -> [Writs, Subs, Tags];
+            false -> S_1 = al_car(Ss),
+            I_1 = al_nth(2, S_1),
+            case ((al_nth(1, S_1) =:= inst) andalso
+                (xa_be_leaf_rw_op(I_1) =:= "l.sub") andalso
+                al_truthy(xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(I_1, 0), W)) andalso
+                al_truthy(xa_be_leaf_rw_imm_p(xa_be_leaf_rw_arg(I_1, 1), 5))) of
+                true -> Nsn = xa_be_leaf_rw_d0(I_1),
+                xa_be_leaf_rw_r5a_writ_chain(
+                    Ref,
+                    W,
+                    al_cdr(Ss),
+                    xa_be_leaf_rw_sites(Ref, Nsn),
+                    Nsn,
+                    Writs,
+                    al_cons(Nsn, Subs),
+                    Tags
+                );
+                false -> case ((al_nth(1, S_1) =:= inst) andalso
+                    (xa_be_leaf_rw_op(I_1) =:= "l.and") andalso
+                    al_truthy(xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(I_1, 0), W)) andalso
+                    al_truthy(xa_be_leaf_rw_imm_p(xa_be_leaf_rw_arg(I_1, 1), 7))) of
+                    true -> xa_be_leaf_rw_r5a_writ_chain(
+                        Ref,
+                        W,
+                        al_cdr(Ss),
+                        nil,
+                        nil,
+                        Writs,
+                        Subs,
+                        al_cons(al_cons(al_nth(0, S_1), I_1), Tags)
+                    );
+                    false -> fail
+                end
+            end
+        end
+    end.
+
+%% Build `M` 8-byte `(l.store i64 sptr off w)` init stores.
+xa_be_leaf_rw_r5a_init_stores(Sptr, Off, Lim, W, Acc) ->
+    case (Off >= Lim) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_be_leaf_rw_r5a_init_stores(
+                Sptr,
+                al_wrap((Off + 8)),
+                Lim,
+                W,
+                al_cons(xa_air_mk_inst(
+                    nil,
+                    "l.store",
+                    [['imm-type', "i64"], [var, Sptr], ['imm-i', Off], ['imm-i', W]],
+                    nil,
+                    nil,
+                    nil
+                ), Acc)
+            )
+    end.
+
+%% Replace length/header/writable/tag-check instructions with `(l.add (i val-k) (i 0))` (log when `op-str` non-nil).
+xa_be_leaf_rw_r5a_fold_const(Ref, Pairs, ValK, OpStr) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Ref;
+        false ->
+            Bn = al_car(al_car(Pairs)),
+            Ins = al_cdr(al_car(Pairs)),
+            D0 = xa_be_leaf_rw_d0(Ins),
+            Ni = xa_be_leaf_rw_mk(D0, "i64", "l.add", [['imm-i', ValK], ['imm-i', 0]]),
+            R1 = case al_truthy(xa_be_leaf_rw_blk(Ref, Bn)) of
+                true ->
+                    R0 = xa_be_leaf_rw_repl_inst(Ref, Bn, Ins, Ni),
+                    case al_truthy(OpStr) of
+                        true -> xa_be_leaf_rw_log(R0, [r5a, Bn, D0, OpStr]);
+                        false -> R0
+                    end;
+                false -> Ref
+            end,
+            xa_be_leaf_rw_r5a_fold_const(R1, al_cdr(Pairs), ValK, OpStr)
+    end.
+
+%% Fold newly-constant branches to a fixpoint via `R1` so dead cold fallback blocks prune away.
+xa_be_leaf_rw_r5a_fold_brs(Ref, Ns, Chg, Fuel) ->
+    case (is_list(Ns) andalso Ns =/= []) of
+        true -> R = case al_truthy(xa_be_leaf_rw_blk(Ref, al_car(Ns))) of
+            true -> xa_be_leaf_rw_r1(Ref, al_car(Ns));
+            false -> fail
+        end,
+        xa_be_leaf_rw_r5a_fold_brs(
+            case (R =:= fail) of
+                true -> Ref;
+                false -> R
+            end,
+            al_cdr(Ns),
+            case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not (R =:= fail)) end,
+            Fuel
+        );
+        false -> case ((not al_truthy(Chg)) orelse (Fuel =< 0)) of
+            true -> Ref;
+            false -> Ra = xa_be_leaf_rw_an(xa_be_leaf_rw_dirty(Ref)),
+            case (al_cdr(Ra) =:= fail) of
+                true -> al_car(Ra);
+                false -> xa_be_leaf_rw_r5a_fold_brs(al_car(Ra), maps:get("order", al_car(Ra), nil), nil, al_wrap((Fuel - 1)))
+            end
+        end
+    end.
+
+%% Rewrite surviving cold fallback blocks on `vset` to `(trap "leaf_bail")` strictly when `touched == false`, else `'fail`.
+xa_be_leaf_rw_r5a_bail_colds(Ref, Colds, Tch) ->
+    case (Colds =:= nil orelse Colds =:= []) of
+        true -> Ref;
+        false -> case al_null(xa_be_leaf_rw_blk(Ref, al_car(Colds))) of
+            true -> xa_be_leaf_rw_r5a_bail_colds(Ref, al_cdr(Colds), Tch);
+            false -> case maps:is_key(al_car(Colds), Tch) of
+                true -> fail;
+                false -> Cbn = al_car(Colds),
+                Cb = xa_be_leaf_rw_blk(Ref, Cbn),
+                R1 = xa_be_leaf_rw_put_blk(
+                    Ref,
+                    xa_be_leaf_rb_mk(
+                        Cbn,
+                        xa_be_leaf_rb_params(Cb),
+                        nil,
+                        xa_be_leaf_rw_bail_term(),
+                        xa_be_leaf_rb_attrs(Cb)
+                    )
+                ),
+                xa_be_leaf_rw_r5a_bail_colds(xa_be_leaf_rw_log(R1, [r8, Cbn]), al_cdr(Colds), Tch)
+            end
+        end
+    end.
+
+%% Rewrite every element `l.load`/`l.store`/`l.loadx`/`l.storex` on `vset` to base `sptr` with offset shifted by `-11`.
+xa_be_leaf_rw_r5a_rw_mems(Ref, Mems, Sptr) ->
+    case (Mems =:= nil orelse Mems =:= []) of
+        true -> Ref;
+        false ->
+            Bn = al_car(al_car(Mems)),
+            Ins = al_cdr(al_car(Mems)),
+            case al_null(xa_be_leaf_rw_blk(Ref, Bn)) of
+                true -> xa_be_leaf_rw_r5a_rw_mems(Ref, al_cdr(Mems), Sptr);
+                false ->
+                    Op = xa_be_leaf_rw_op(Ins),
+                    As = xa_air_inst_args(Ins),
+                    IdxP = ((Op =:= "l.loadx") orelse (Op =:= "l.storex")),
+                    Nas = case al_truthy(IdxP) of
+                        true ->
+                            [al_nth(0, As) | [[var, Sptr] | [al_nth(2, As) | [al_nth(3, As) | al_cons(['imm-i', al_wrap((al_nth(1, al_nth(4, As)) - 11))], case (Op =:= "l.storex") of
+    true -> [al_nth(5, As)];
+    false -> nil
+end)]]]];
+                        false ->
+                            [al_nth(0, As) | [[var, Sptr] | al_cons(['imm-i', al_wrap((al_nth(1, al_nth(2, As)) - 11))], case (Op =:= "l.store") of
+    true -> [al_nth(3, As)];
+    false -> nil
+end)]]
+                    end,
+                    Ni = xa_air_mk_inst(
+                        xa_air_inst_dsts(Ins),
+                        xa_air_inst_op(Ins),
+                        Nas,
+                        nil,
+                        xa_air_inst_src(Ins),
+                        xa_air_inst_attrs(Ins)
+                    ),
+                    xa_be_leaf_rw_r5a_rw_mems(xa_be_leaf_rw_repl_inst(Ref, Bn, Ins, Ni), al_cdr(Mems), Sptr)
+            end
+    end.
+
+%% Drop `h.refine` in `vset` and simultaneously drop every non-entry block param in `vset` + its incoming `blk-ref` args.
+xa_be_leaf_rw_r5a_dr_is(Ref, Vset, Ns, Is) ->
+    case (is_list(Is) andalso Is =/= []) of
+        true -> I = al_car(Is),
+        xa_be_leaf_rw_r5a_dr_is(
+            case ((xa_be_leaf_rw_op(I) =:= "h.refine") andalso maps:is_key(xa_be_leaf_rw_d0(I), Vset)) of
+                true -> xa_be_leaf_rw_del_def(Ref, xa_be_leaf_rw_d0(I), r5a);
+                false -> Ref
+            end,
+            Vset,
+            Ns,
+            al_cdr(Is)
+        );
+        false -> case (Ns =:= nil orelse Ns =:= []) of
+            true -> Ref;
+            false -> xa_be_leaf_rw_r5a_dr_is(
+                Ref,
+                Vset,
+                al_cdr(Ns),
+                xa_be_leaf_rb_insts(xa_be_leaf_rw_blk(Ref, al_car(Ns)))
+            )
+        end
+    end.
+
+xa_be_leaf_rw_r5a_drop(Ref, Vset) ->
+    R1 = xa_be_leaf_rw_r5a_dr_is(Ref, Vset, maps:get("order", Ref, nil), nil),
+    Ord = maps:get("order", R1, nil),
+    Mm = xa_be_leaf_rw_r5a_build_masks(R1, Vset, al_cdr(Ord), #{}),
+    case (al_len(Mm) =:= 0) of
+        true -> R1;
+        false -> xa_be_leaf_rw_r5a_dp_blks(R1, Mm, Ord)
+    end.
+
+xa_be_leaf_rw_r5a_filter_by(Xs, Mask, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Mask =:= nil orelse Mask =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_be_leaf_rw_r5a_filter_by(
+                al_cdr(Xs),
+                al_cdr(Mask),
+                case al_truthy(al_car(Mask)) of
+                    true -> al_cons(al_car(Xs), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+xa_be_leaf_rw_r5a_km(Ps, Vset, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_be_leaf_rw_r5a_km(al_cdr(Ps), Vset, al_cons((not maps:is_key(al_car(al_car(Ps)), Vset)), Acc))
+    end.
+
+xa_be_leaf_rw_r5a_build_masks(Ref, Vset, Ns, M) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> M;
+        false ->
+            Bn = al_car(Ns),
+            Mk = xa_be_leaf_rw_r5a_km(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(Ref, Bn)), Vset, nil),
+            xa_be_leaf_rw_r5a_build_masks(
+                Ref,
+                Vset,
+                al_cdr(Ns),
+                case al_truthy(member(nil, Mk)) of
+                    true -> al_put(M, Bn, Mk);
+                    false -> M
+                end
+            )
+    end.
+
+xa_be_leaf_rw_r5a_rw_bref(Op, Mm) ->
+    case ((is_list(Op) andalso Op =/= []) andalso
+        (al_car(Op) =:= 'blk-ref') andalso
+        maps:is_key(al_nth(1, Op), Mm)) of
+        true ->
+            [
+                'blk-ref',
+                al_nth(1, Op),
+                xa_be_leaf_rw_r5a_filter_by(al_nth(2, Op), maps:get(al_nth(1, Op), Mm, nil), nil)
+            ];
+        false -> Op
+    end.
+
+xa_be_leaf_rw_r5a_rw_brefs(Xs, Mm, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_be_leaf_rw_r5a_rw_brefs(al_cdr(Xs), Mm, al_cons(xa_be_leaf_rw_r5a_rw_bref(al_car(Xs), Mm), Acc))
+    end.
+
+xa_be_leaf_rw_r5a_rw_ops(Os, Mm, Acc) ->
+    case (Os =:= nil orelse Os =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Os)) andalso (al_car(al_car(Os)) =:= 'sw-arm')) of
+            true -> xa_be_leaf_rw_r5a_rw_ops(
+                al_cdr(Os),
+                Mm,
+                al_cons(['sw-arm' | al_cons(al_nth(1, al_car(Os)), xa_be_leaf_rw_r5a_rw_brefs(al_cdr(al_cdr(al_car(Os))), Mm, nil))], Acc)
+            );
+            false -> xa_be_leaf_rw_r5a_rw_ops(al_cdr(Os), Mm, al_cons(xa_be_leaf_rw_r5a_rw_bref(al_car(Os), Mm), Acc))
+        end
+    end.
+
+xa_be_leaf_rw_r5a_dp_blks(Ref, Mm, Ns) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> Ref;
+        false ->
+            Bn = al_car(Ns),
+            B = xa_be_leaf_rw_blk(Ref, Bn),
+            Tm = xa_be_leaf_rb_term(B),
+            Nps = case maps:is_key(Bn, Mm) of
+                true -> xa_be_leaf_rw_r5a_filter_by(xa_be_leaf_rb_params(B), maps:get(Bn, Mm, nil), nil);
+                false -> xa_be_leaf_rb_params(B)
+            end,
+            Ntm = xa_air_mk_term(
+                xa_air_term_op(Tm),
+                xa_be_leaf_rw_r5a_rw_ops(xa_air_term_args(Tm), Mm, nil),
+                xa_air_term_src(Tm),
+                xa_air_term_attrs(Tm)
+            ),
+            xa_be_leaf_rw_r5a_dp_blks(
+                xa_be_leaf_rw_put_blk(
+                    Ref,
+                    xa_be_leaf_rb_mk(Bn, Nps, xa_be_leaf_rb_insts(B), Ntm, xa_be_leaf_rb_attrs(B))
+                ),
+                Mm,
+                al_cdr(Ns)
+            )
+    end.
+
+xa_be_leaf_rw_r5a(Ref, Dn) ->
+    Info = xa_be_leaf_rw_r5a_make_info(Ref, Dn),
+    case (Info =:= nil orelse Info =:= []) of
+        true -> fail;
+        false ->
+            Abn = al_nth(0, Info),
+            Ci = al_nth(1, Info),
+            Ety = al_nth(2, Info),
+            Eb = al_nth(3, Info),
+            K = al_nth(4, Info),
+            Init = al_nth(5, Info),
+            AlB = al_nth(6, Info),
+            Spec = al_nth(7, Info),
+            Hdr = (al_nth(6, Spec) + (xa_be_x64_align_up((16 + (K * Eb)), 8) * 256)),
+            Vset = xa_be_leaf_rw_r5a_grow(
+                Ref,
+                Spec,
+                maps:get("order", Ref, nil),
+                nil,
+                0,
+                nil,
+                nil,
+                nil,
+                al_put(#{}, Dn, true),
+                nil
+            ),
+            Vks = maps:keys(Vset),
+            Cl = xa_be_leaf_rw_r5a_classify(al_vec([Ref, Spec, Ety, Eb, K, Vset, Vks]), Vks, nil, nil, #{}),
+            case (Cl =:= fail) of
+                true -> fail;
+                false ->
+                    R0a = xa_be_leaf_rw_r5a_fold_const(Ref, maps:get(0, Cl, nil), K, "l.load"),
+                    R0b = xa_be_leaf_rw_r5a_fold_const(R0a, maps:get(5, Cl, nil), Hdr, "l.load"),
+                    R1 = xa_be_leaf_rw_r5a_fold_const(R0b, maps:get(6, Cl, nil), 5, nil),
+                    R2 = xa_be_leaf_rw_r5a_fold_const(R1, maps:get(1, Cl, nil), 1, "call.rt"),
+                    R3 = xa_be_leaf_rw_r5a_fold_brs(R2, nil, true, 8),
+                    R4 = xa_be_leaf_rw_r5a_bail_colds(R3, maps:get(3, Cl, nil), xa_be_leaf_rw_touched(R3)),
+                    case ((R4 =:= fail) orelse al_null(xa_be_leaf_rw_blk(R4, Abn))) of
+                        true -> fail;
+                        false ->
+                            Fr = xa_be_leaf_rw_fresh(R4, (Dn ++ "_stk")),
+                            Sptr = al_car(Fr),
+                            Iw = case (Init =:= 0) of
+                                true -> 0;
+                                false -> case (Eb =:= 1) of
+                                    true -> al_car(xa_be_leaf_iv_word((Init * 72340172838076673)));
+                                    false -> case (Eb =:= 4) of
+                                        true -> U = case (Init < 0) of
+                                            true -> (Init + 4294967296);
+                                            false -> Init
+                                        end,
+                                        al_car(xa_be_leaf_iv_word((U + (U * 4294967296))));
+                                        false -> Init
+                                    end
+                                end
+                            end,
+                            StIs = xa_be_leaf_rw_r5a_init_stores(Sptr, 0, AlB, Iw, nil),
+                            AlI = xa_be_leaf_rw_mk(Sptr, "ptr", "l.alloca", [['imm-i', AlB]]),
+                            R5 = xa_be_leaf_rw_r5a_rw_mems(al_cdr(Fr), maps:get(2, Cl, nil), Sptr),
+                            R6 = xa_be_leaf_rw_repl_inst_many(R5, Abn, Ci, al_cons(AlI, StIs)),
+                            R8 = xa_be_leaf_rw_r5a_drop(xa_be_leaf_rw_sweep(R6, maps:get(4, Cl, nil)), Vset),
+                            case (not al_truthy(xa_be_leaf_rw_closure_empty_p(R8, maps:keys(Vset)))) of
+                                true -> fail;
+                                false -> xa_be_leaf_rw_dirty(al_put(xa_be_leaf_rw_log(R8, [r5aswap, Abn, Dn, Sptr, xa_list_len(StIs)]), "has-alloca", true))
+                            end
+                    end
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

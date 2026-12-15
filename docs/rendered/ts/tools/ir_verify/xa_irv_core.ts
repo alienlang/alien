@@ -1861,6 +1861,7 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_ffi_memeq",
     "rt_ffi_copy_at",
     "rt_ffi_memcpy",
+    "rt_ffi_memset",
     "rt_ffi_read_u8",
     "rt_ffi_write_u8",
     "rt_ffi_read_i64_fx",
