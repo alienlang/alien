@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 141 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4535,17 +4535,28 @@ func xaAirDbpInstTgtsBlks(blks any, b int64, nb int64, m any) any {
 	}
 }
 
-// Scan instructions `i..n-1` for instruction-level `blk-ref` targets.
+// Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 // local
 func xaAirDbpInstTgtsIs(insts any, i int64, n int64, m any) any {
 	if (i >= n) {
 		return m
 	} else {
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 		return xaAirDbpInstTgtsIs(
 			insts,
 			alWrap((i + 1)),
 			n,
-			xaAirDbpInstTgtsOps(xaAirInstArgs(alVecRef(insts, i)), m),
+			func() any {
+				if ((alLen(op) > 1) &&
+					(alAt(op, 0) == 104) &&
+					(alEqual(op, "h.case") || alEqual(op, "h.catch.enter"))) {
+					return xaAirDbpInstTgtsOps(xaAirInstArgs(ins), m)
+				} else {
+					return m
+				}
+			}(),
 		)
 	}
 }
@@ -4742,11 +4753,23 @@ func xaAirDbpRwOps(ops any, dropM any, acc any, chg any) any {
 	}
 }
 
+// True when any non-entry block in `blks[b..nb)` has at least one block parameter.
+// local
+func xaAirDbpHasBpP(blks any, b int64, nb int64) bool {
+	if (b >= nb) {
+		return nil
+	} else if pairp(xaAirBlkParams(alVecRef(blks, b))) {
+		return true
+	} else {
+		return xaAirDbpHasBpP(blks, alWrap((b + 1)), nb)
+	}
+}
+
 // Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers.
 func xaAirOptDropDeadBpFn(fn any) any {
 	blks := xaAirFnBlocks(fn)
 	nb := alLen(blks)
-	if (nb <= 1) {
+	if ((nb <= 1) || (!(alTruthy(xaAirDbpHasBpP(blks, 1, nb))))) {
 		return fn
 	} else {
 		blkidx := xaAirFnBlkidx(fn)

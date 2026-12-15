@@ -4076,18 +4076,20 @@ private fun xaAirOptIdomPvLoop(predsM: Any?, b: Long, nb: Long, pv: List<Any?>):
     }
 }
 
-// 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
+// 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
 // !unique: idv: !i64-vec, -> !i64-vec
-private fun xaAirOptIdomDInter(f1: Long, f2: Long, idv: LongArray, rnv: LongArray, nb: Long): LongArray {
+private fun xaAirOptIdomDInter2(f1: Long, f2: Long, r1: Long, r2: Long, idv: LongArray, rnv: LongArray): LongArray {
     when {
         f1 == f2 -> {
-            return i64VecSet(idv, nb + 1L, f1)
+            return i64VecSet(idv, idv.size - 1L, f1)
         }
-        rnv[f1.toInt()] > rnv[f2.toInt()] -> {
-            return xaAirOptIdomDInter(idv[f1.toInt()], f2, idv, rnv, nb)
+        r1 > r2 -> {
+            val nf1 = idv[f1.toInt()]
+            return xaAirOptIdomDInter2(nf1, f2, rnv[nf1.toInt()], r2, idv, rnv)
         }
         else -> {
-            return xaAirOptIdomDInter(f1, idv[f2.toInt()], idv, rnv, nb)
+            val nf2 = idv[f2.toInt()]
+            return xaAirOptIdomDInter2(f1, nf2, r1, rnv[nf2.toInt()], idv, rnv)
         }
     }
 }
@@ -4102,7 +4104,7 @@ private fun xaAirOptIdomDMerge(ps: Any?, cur: Long, idv: LongArray, rnv: LongArr
         if (idv[p.toInt()] < 0L) {
             return xaAirOptIdomDMerge(ps.second, cur, idv, rnv, nb)
         } else {
-            val v1: LongArray = xaAirOptIdomDInter(p, cur, idv, rnv, nb) // !unique
+            val v1: LongArray = xaAirOptIdomDInter2(p, cur, rnv[p.toInt()], rnv[cur.toInt()], idv, rnv) // !unique
             return xaAirOptIdomDMerge(ps.second, v1[(nb + 1L).toInt()], v1, rnv, nb)
         }
     }

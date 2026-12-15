@@ -4188,73 +4188,112 @@ function xaAirR1OpM8P(opnd, m8M) {
 
 /**
  * Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
- * `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
+ * Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
  */
 // local
-/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} b */
-function xaAirR1ScanBlk(insts, i, n, b, defM, dposM, s3eM, s3aM) {
-  if ((i >= n)) {
-    return [defM, dposM, s3eM, s3aM];
-  } else {
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} i @param {bigint} ni @param {ReadonlyMap<unknown, unknown>} defM @param {ReadonlyMap<unknown, unknown>} dposM @param {ReadonlyMap<unknown, unknown>} s3eM @param {ReadonlyMap<unknown, unknown>} s3aM @unique defM: !map, dposM: !map, s3eM: !map, s3aM: !map */
+function xaAirR1ScanU(blocks, b, nb, insts, i, ni, defM, dposM, s3eM, s3aM) {
+  if ((i < ni)) {
     const ins = al_vec_ref(insts, i);
     const ds = xaAirInstDsts(ins);
-    const as = xaAirInstArgs(ins);
     if ((!(pairp(ds) && (tail(ds) === null)))) {
-      return xaAirR1ScanBlk(insts, al_wrap((i + 1n)), n, b, defM, dposM, s3eM, s3aM);
+      return xaAirR1ScanU(blocks, b, nb, insts, al_wrap((i + 1n)), ni, defM, dposM, s3eM, s3aM);
     } else {
-      const dn = xaAirVDstName(head(ds));
-      const op = al_str(xaAirInstOp(ins));
+      const d0 = head(ds);
+      const dn = xaAirVDstName(d0);
+      const op0 = xaAirInstOp(ins);
+      const op = (stringp(op0) ? op0 : al_str(op0));
+      const as = xaAirInstArgs(ins);
       const isS3 = (
-        al_equal(op, "l.sar") &&
-        (
-          al_bool((xaListLen(as) === 2n)) &&
-          (
-            al_equal(al_str(xaAirVParamType(head(ds))), "i64") &&
-            (
-              al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
-              (al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) && al_equal(xaAirVOpArg1(nth(1n, as)), 3n))
-            )
+        (al_len(op) === 5n)
+          ? (
+            al_equal(op, "l.sar")
+              ? (
+                pairp(as)
+                  ? (
+                    pairp(tail(as))
+                      ? (
+                        (tail(tail(as)) === null)
+                          ? (
+                            al_truthy((() => {
+                              const ty0 = xaAirVParamType(d0);
+                              return al_equal((stringp(ty0) ? ty0 : al_str(ty0)), "i64");
+                            })())
+                              ? (
+                                al_eq(xaAirVOpTag(nth(0n, as)), sym("var")) &&
+                                (al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) && al_equal(xaAirVOpArg1(nth(1n, as)), 3n))
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
           )
-        )
+          : null
       );
       const v0 = (al_truthy(isS3) ? xaAirVOpArg1(nth(0n, as)) : null);
-      const s3e1 = (al_truthy(isS3) ? mapPut(s3eM, v0, cons([dn, b, i], (s3eM.get(v0) ?? null))) : s3eM);
       const ai = (al_truthy(isS3) ? (defM.get(v0) ?? null) : null);
       const aas = (
         ((!(ai === null)) &&
-          al_equal(al_str(xaAirInstOp(ai)), "l.add") &&
-          al_equal(al_str(xaAirVParamType(head(xaAirInstDsts(ai)))), "i64"))
+          al_truthy((() => {
+            const ao = xaAirInstOp(ai);
+            return al_equal((stringp(ao) ? ao : al_str(ao)), "l.add");
+          })()) &&
+          al_truthy((() => {
+            const at0 = xaAirVParamType(head(xaAirInstDsts(ai)));
+            return al_equal((stringp(at0) ? at0 : al_str(at0)), "i64");
+          })()))
           ? xaAirInstArgs(ai)
           : null
       );
-      const s3a1 = (
-        ((xaListLen(aas) === 2n) &&
-          al_eq(xaAirVOpTag(nth(0n, aas)), sym("var")) &&
-          al_eq(xaAirVOpTag(nth(1n, aas)), sym("imm-i")) &&
-          al_truthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1n, aas)))) &&
-          ((xaAirVOpArg1(nth(1n, aas)) & 7n) === 0n) &&
-          (xaAirVOpArg1(nth(1n, aas)) >= -1024n) &&
-          (xaAirVOpArg1(nth(1n, aas)) <= 1024n))
-          ? (() => {
-            const bv = xaAirVOpArg1(nth(0n, aas));
-            return mapPut(s3aM, bv, cons([dn, (xaAirVOpArg1(nth(1n, aas)) >> 3n), b, i], (s3aM.get(bv) ?? null)));
-          })()
-          : s3aM
+      const aok = (
+        pairp(aas)
+          ? (
+            pairp(tail(aas))
+              ? (
+                (tail(tail(aas)) === null)
+                  ? (
+                    al_eq(xaAirVOpTag(nth(0n, aas)), sym("var"))
+                      ? (
+                        al_eq(xaAirVOpTag(nth(1n, aas)), sym("imm-i"))
+                          ? (() => {
+                            const k = xaAirVOpArg1(nth(1n, aas));
+                            return (
+                              al_truthy(xaAirS3FixnumP(k))
+                                ? (al_bool(((k & 7n) === 0n)) && (al_bool((k >= -1024n)) && al_bool((k <= 1024n))))
+                                : null
+                            );
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
       );
-      return xaAirR1ScanBlk(insts, al_wrap((i + 1n)), n, b, mapPut(defM, dn, ins), mapPut(dposM, dn, cons(b, i)), s3e1, s3a1);
+      const bv = (al_truthy(aok) ? xaAirVOpArg1(nth(0n, aas)) : null);
+      const bk = (al_truthy(aok) ? (xaAirVOpArg1(nth(1n, aas)) >> 3n) : 0n);
+      const cb = al_wrap((b - 1n));
+      return xaAirR1ScanU(blocks, b, nb, insts, al_wrap((i + 1n)), ni, mapPut(defM, dn, ins), mapPut(dposM, dn, cons(cb, i)), (al_truthy(isS3) ? mapPut(s3eM, v0, cons([dn, cb, i], (s3eM.get(v0) ?? null))) : s3eM), (al_truthy(aok) ? mapPut(s3aM, bv, cons([dn, bk, cb, i], (s3aM.get(bv) ?? null))) : s3aM));
     }
+  } else if ((b >= nb)) {
+    return [defM, dposM, s3eM, s3aM];
+  } else {
+    const nis = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirR1ScanU(blocks, al_wrap((b + 1n)), nb, nis, 0n, al_len(nis), defM, dposM, s3eM, s3aM);
   }
 }
 
-/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {ReadonlyMap<unknown, unknown>} defM @param {ReadonlyMap<unknown, unknown>} dposM @param {ReadonlyMap<unknown, unknown>} s3eM @param {ReadonlyMap<unknown, unknown>} s3aM @unique defM: !map, dposM: !map, s3eM: !map, s3aM: !map */
 function xaAirR1ScanBlks(blocks, b, nb, defM, dposM, s3eM, s3aM) {
-  if ((b >= nb)) {
-    return [defM, dposM, s3eM, s3aM];
-  } else {
-    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
-    const r = xaAirR1ScanBlk(insts, 0n, al_len(insts), b, defM, dposM, s3eM, s3aM);
-    return xaAirR1ScanBlks(blocks, al_wrap((b + 1n)), nb, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
-  }
+  return xaAirR1ScanU(blocks, b, nb, null, 0n, 0n, defM, dposM, s3eM, s3aM);
 }
 
 /** Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction. */

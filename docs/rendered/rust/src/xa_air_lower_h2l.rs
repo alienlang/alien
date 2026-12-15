@@ -3728,16 +3728,18 @@ fn xa_air_opt_idom_pv_loop(preds_m: Val, b: i64, nb: i64, pv: Vec<Val>) -> Vec<V
     }
 }
 
-/// 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
+/// 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
-fn xa_air_opt_idom_d_inter(f1: i64, f2: i64, idv: Vec<i64>, rnv: Vec<i64>, nb: i64) -> Vec<i64> {
+fn xa_air_opt_idom_d_inter2(f1: i64, f2: i64, r1: i64, r2: i64, idv: Vec<i64>, rnv: Vec<i64>) -> Vec<i64> {
     if (f1 == f2) {
-        i64_vec_set(idv, al_wrap((nb + 1)), f1)
-    } else if (al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2)) {
-        xa_air_opt_idom_d_inter(al_vec_ref(idv, f1), f2, idv, rnv, nb)
+        i64_vec_set(idv, al_wrap((idv.len() - 1)), f1)
+    } else if (r1 > r2) {
+        let nf1 = al_vec_ref(idv, f1);
+        xa_air_opt_idom_d_inter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv)
     } else {
-        xa_air_opt_idom_d_inter(f1, al_vec_ref(idv, f2), idv, rnv, nb)
+        let nf2 = al_vec_ref(idv, f2);
+        xa_air_opt_idom_d_inter2(f1, nf2, r1, al_vec_ref(rnv, nf2), idv, rnv)
     }
 }
 
@@ -3752,7 +3754,7 @@ fn xa_air_opt_idom_d_merge(ps: Val, cur: i64, idv: Vec<i64>, rnv: Vec<i64>, nb: 
         if (al_vec_ref(idv, p) < 0) {
             xa_air_opt_idom_d_merge(tail(ps), cur, idv, rnv, nb)
         } else {
-            let v1: Vec<i64> = xa_air_opt_idom_d_inter(p, cur, idv, rnv, nb); // !unique
+            let v1: Vec<i64> = xa_air_opt_idom_d_inter2(p, cur, al_vec_ref(rnv, p), al_vec_ref(rnv, cur), idv, rnv); // !unique
             xa_air_opt_idom_d_merge(tail(ps), al_vec_ref(v1, al_wrap((nb + 1))), v1, rnv, nb)
         }
     }

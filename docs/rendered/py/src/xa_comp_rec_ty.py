@@ -3634,69 +3634,105 @@ def xa_air_r1_op_m8_p(opnd, m8_m):
         return None
 
 # Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
-# `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
+# Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
 # local
-def xa_air_r1_scan_blk(insts: list[Any], i: int, n: int, b: int, def_m, dpos_m, s3e_m, s3a_m):
-    if (i >= n):
-        return [def_m, dpos_m, s3e_m, s3a_m]
-    else:
+# !unique: def_m: !map, dpos_m: !map, s3e_m: !map, s3a_m: !map
+def xa_air_r1_scan_u(blocks: list[Any], b: int, nb: int, insts, i: int, ni: int, def_m: dict[Any, Any], dpos_m: dict[Any, Any], s3e_m: dict[Any, Any], s3a_m: dict[Any, Any]):
+    if (i < ni):
         ins = al_vec_ref(insts, i)
         ds = xa_air_inst_dsts(ins)
-        as_ = xa_air_inst_args(ins)
         if (not (pairp(ds) and (tail(ds) is None))):
-            return xa_air_r1_scan_blk(insts, al_wrap((i + 1)), n, b, def_m, dpos_m, s3e_m, s3a_m)
+            return xa_air_r1_scan_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, def_m, dpos_m, s3e_m, s3a_m)
         else:
-            dn = xa_air_v_dst_name(head(ds))
-            op = str(xa_air_inst_op(ins))
+            d0 = head(ds)
+            dn = xa_air_v_dst_name(d0)
+            op0 = xa_air_inst_op(ins)
+            op = (op0 if stringp(op0) else str(op0))
+            as_ = xa_air_inst_args(ins)
             is_s3 = (
-                al_equal(op, "l.sar") and
                 (
-                    al_bool(al_num_eq(xa_list_len(as_), 2)) and
                     (
-                        al_equal(str(xa_air_v_param_type(head(ds))), "i64") and
                         (
-                            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
                             (
-                                al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
-                                al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)
+                                (
+                                    (
+                                        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+                                        (
+                                            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+                                            al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)
+                                        )
+                                    )
+                                    if al_truthy((lambda ty0: al_equal((ty0 if stringp(ty0) else str(ty0)), "i64"))(xa_air_v_param_type(d0)))
+                                    else None
+                                )
+                                if (tail(tail(as_)) is None)
+                                else None
                             )
+                            if pairp(tail(as_))
+                            else None
                         )
+                        if pairp(as_)
+                        else None
                     )
+                    if al_equal(op, "l.sar")
+                    else None
                 )
+                if al_num_eq(al_len(op), 5)
+                else None
             )
             v0 = (xa_air_v_op_arg1(nth(0, as_)) if al_truthy(is_s3) else None)
-            s3e1 = (map_put(s3e_m, v0, cons([dn, b, i], s3e_m.get(v0))) if al_truthy(is_s3) else s3e_m)
             ai = (def_m.get(v0) if al_truthy(is_s3) else None)
             aas = (
                 xa_air_inst_args(ai)
                 if ((not (ai is None)) and
-                    al_equal(str(xa_air_inst_op(ai)), "l.add") and
-                    al_equal(str(xa_air_v_param_type(head(xa_air_inst_dsts(ai)))), "i64"))
+                    al_truthy((lambda ao: al_equal((ao if stringp(ao) else str(ao)), "l.add"))(xa_air_inst_op(ai))) and
+                    al_truthy((
+                        lambda at0:
+                            al_equal((at0 if stringp(at0) else str(at0)), "i64")
+                    )(xa_air_v_param_type(head(xa_air_inst_dsts(ai))))))
                 else None
             )
-            s3a1 = (
+            aok = (
                 (
-                    lambda bv:
-                        map_put(s3a_m, bv, cons([dn, (xa_air_v_op_arg1(nth(1, aas)) >> 3), b, i], s3a_m.get(bv)))
-                )(xa_air_v_op_arg1(nth(0, aas)))
-                if (al_num_eq(xa_list_len(aas), 2) and
-                    al_eq(xa_air_v_op_tag(nth(0, aas)), sym("var")) and
-                    al_eq(xa_air_v_op_tag(nth(1, aas)), sym("imm-i")) and
-                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, aas)))) and
-                    al_num_eq((xa_air_v_op_arg1(nth(1, aas)) & 7), 0) and
-                    (xa_air_v_op_arg1(nth(1, aas)) >= -1024) and
-                    (xa_air_v_op_arg1(nth(1, aas)) <= 1024))
-                else s3a_m
+                    (
+                        (
+                            (
+                                (
+                                    lambda k:
+                                        (
+                                            (al_bool(al_num_eq((k & 7), 0)) and (al_bool((k >= -1024)) and al_bool((k <= 1024))))
+                                            if al_truthy(xa_air_s3_fixnum_p(k))
+                                            else None
+                                        )
+                                )(xa_air_v_op_arg1(nth(1, aas)))
+                                if al_eq(xa_air_v_op_tag(nth(1, aas)), sym("imm-i"))
+                                else None
+                            )
+                            if al_eq(xa_air_v_op_tag(nth(0, aas)), sym("var"))
+                            else None
+                        )
+                        if (tail(tail(aas)) is None)
+                        else None
+                    )
+                    if pairp(tail(aas))
+                    else None
+                )
+                if pairp(aas)
+                else None
             )
-            return xa_air_r1_scan_blk(insts, al_wrap((i + 1)), n, b, map_put(def_m, dn, ins), map_put(dpos_m, dn, cons(b, i)), s3e1, s3a1)
-
-def xa_air_r1_scan_blks(blocks: list[Any], b: int, nb: int, def_m, dpos_m, s3e_m, s3a_m):
-    if (b >= nb):
+            bv = (xa_air_v_op_arg1(nth(0, aas)) if al_truthy(aok) else None)
+            bk = ((xa_air_v_op_arg1(nth(1, aas)) >> 3) if al_truthy(aok) else 0)
+            cb = al_wrap((b - 1))
+            return xa_air_r1_scan_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, map_put(def_m, dn, ins), map_put(dpos_m, dn, cons(cb, i)), (map_put(s3e_m, v0, cons([dn, cb, i], s3e_m.get(v0))) if al_truthy(is_s3) else s3e_m), (map_put(s3a_m, bv, cons([dn, bk, cb, i], s3a_m.get(bv))) if al_truthy(aok) else s3a_m))
+    elif (b >= nb):
         return [def_m, dpos_m, s3e_m, s3a_m]
     else:
-        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
-        r = xa_air_r1_scan_blk(insts, 0, al_len(insts), b, def_m, dpos_m, s3e_m, s3a_m)
-        return xa_air_r1_scan_blks(blocks, al_wrap((b + 1)), nb, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+        nis = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_r1_scan_u(blocks, al_wrap((b + 1)), nb, nis, 0, al_len(nis), def_m, dpos_m, s3e_m, s3a_m)
+
+# !unique: def_m: !map, dpos_m: !map, s3e_m: !map, s3a_m: !map
+def xa_air_r1_scan_blks(blocks: list[Any], b: int, nb: int, def_m: dict[Any, Any], dpos_m: dict[Any, Any], s3e_m: dict[Any, Any], s3a_m: dict[Any, Any]):
+    return xa_air_r1_scan_u(blocks, b, nb, None, 0, 0, def_m, dpos_m, s3e_m, s3a_m)
 
 # Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction.
 # local

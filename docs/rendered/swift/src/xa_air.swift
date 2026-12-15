@@ -2188,14 +2188,11 @@ func xaAirVHasTagP(_ items: [Any], _ key: String) -> Bool {
         return nil
     } else {
         let it = items.0
-        if ({
-            if pairp(it) {
-                return (String(it.0) == key ||
-                    (((stringEqAt(key, 0, "(")) != nil || (stringEqAt(key, 0, "'")) != nil) && String(it) == key))
-            } else {
-                return String(it) == key
-            }
-        }()) != nil {
+        let h = (pairp(it) ? it.0 : it)
+        if (((stringp(h) ? h : String(h))) == key ||
+            (pairp(it) &&
+                ((stringEqAt(key, 0, "(")) != nil || (stringEqAt(key, 0, "'")) != nil) &&
+                String(it) == key)) {
             return true
         } else {
             return xaAirVHasTagP(items.1, key)
@@ -2210,7 +2207,8 @@ func xaAirVGetTagVal(_ items: [Any], _ key: String) -> Any? {
     } else {
         let it = items.0
         let tail = (pairp(it) ? it.1 : nil)
-        if (pairp(tail) && String(it.0) == key) {
+        let h = (pairp(tail) ? it.0 : nil)
+        if (pairp(tail) && ((stringp(h) ? h : String(h))) == key) {
             return (true, tail.0)
         } else {
             return xaAirVGetTagVal(items.1, key)

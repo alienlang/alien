@@ -4204,74 +4204,119 @@ fn xa_air_r1_op_m8_p(opnd: Val, m8_m: Val) -> Val {
 }
 
 /// Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
-/// `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
+/// Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
 // local
-fn xa_air_r1_scan_blk(insts: Vec<Val>, i: i64, n: i64, b: i64, def_m: Val, dpos_m: Val, s3e_m: Val, s3a_m: Val) -> Val {
-    if (i >= n) {
-        vec![def_m, dpos_m, s3e_m, s3a_m]
-    } else {
+// !unique: def_m: !map, dpos_m: !map, s3e_m: !map, s3a_m: !map
+fn xa_air_r1_scan_u(blocks: Vec<Val>, b: i64, nb: i64, insts: Val, i: i64, ni: i64, def_m: HashMap<Val, Val>, dpos_m: HashMap<Val, Val>, s3e_m: HashMap<Val, Val>, s3a_m: HashMap<Val, Val>) -> Val {
+    if (i < ni) {
         let ins = al_vec_ref(insts, i);
         let ds = xa_air_inst_dsts(ins);
-        let as_ = xa_air_inst_args(ins);
         if (!(pairp(ds) && tail(ds).is_none())) {
-            xa_air_r1_scan_blk(insts, al_wrap((i + 1)), n, b, def_m, dpos_m, s3e_m, s3a_m)
+            xa_air_r1_scan_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, def_m, dpos_m, s3e_m, s3a_m)
         } else {
-            let dn = xa_air_v_dst_name(head(ds));
-            let op = xa_air_inst_op(ins).to_string();
-            let is_s3 = (
-                (op == "l.sar") &&
-                (
-                    (xa_list_len(as_) == 2) &&
-                    (
-                        (xa_air_v_param_type(head(ds)).to_string() == "i64") &&
-                        (
-                            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
-                            (al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) && (xa_air_v_op_arg1(nth(1, as_)) == 3))
-                        )
-                    )
-                )
-            );
-            let v0 = (if al_truthy(&(is_s3)) { xa_air_v_op_arg1(nth(0, as_)) } else { None });
-            let s3e1 = if al_truthy(&(is_s3)) {
-                map_put(s3e_m, v0, cons(vec![dn, b, i], s3e_m.get(v0)))
+            let d0 = head(ds);
+            let dn = xa_air_v_dst_name(d0);
+            let op0 = xa_air_inst_op(ins);
+            let op = (if stringp(op0) { op0 } else { op0.to_string() });
+            let as_ = xa_air_inst_args(ins);
+            let is_s3 = if (op.len() == 5) {
+                if (op == "l.sar") {
+                    if pairp(as_) {
+                        if pairp(tail(as_)) {
+                            if tail(tail(as_)).is_none() {
+                                if al_truthy(&({
+                                        let ty0 = xa_air_v_param_type(d0);
+                                        ((if stringp(ty0) { ty0 } else { ty0.to_string() }) == "i64")
+                                    })) {
+                                    (
+                                        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
+                                        (al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) && (xa_air_v_op_arg1(nth(1, as_)) == 3))
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                s3e_m
+                None
             };
+            let v0 = (if al_truthy(&(is_s3)) { xa_air_v_op_arg1(nth(0, as_)) } else { None });
             let ai = (if al_truthy(&(is_s3)) { def_m.get(v0) } else { None });
             let aas = if ((!ai.is_none()) &&
-                    (xa_air_inst_op(ai).to_string() == "l.add") &&
-                    (xa_air_v_param_type(head(xa_air_inst_dsts(ai))).to_string() == "i64")) {
+                    al_truthy(&({
+                        let ao = xa_air_inst_op(ai);
+                        ((if stringp(ao) { ao } else { ao.to_string() }) == "l.add")
+                    })) &&
+                    al_truthy(&({
+                        let at0 = xa_air_v_param_type(head(xa_air_inst_dsts(ai)));
+                        ((if stringp(at0) { at0 } else { at0.to_string() }) == "i64")
+                    }))) {
                 xa_air_inst_args(ai)
             } else {
                 None
             };
-            let s3a1 = if ((xa_list_len(aas) == 2) &&
-                    al_eq(xa_air_v_op_tag(nth(0, aas)), sym("var")) &&
-                    al_eq(xa_air_v_op_tag(nth(1, aas)), sym("imm-i")) &&
-                    al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, aas))))) &&
-                    ((xa_air_v_op_arg1(nth(1, aas)) & 7) == 0) &&
-                    (xa_air_v_op_arg1(nth(1, aas)) >= -1024) &&
-                    (xa_air_v_op_arg1(nth(1, aas)) <= 1024)) {
-                {
-                    let bv = xa_air_v_op_arg1(nth(0, aas));
-                    map_put(s3a_m, bv, cons(vec![dn, (xa_air_v_op_arg1(nth(1, aas)) >> 3), b, i], s3a_m.get(bv)))
+            let aok = if pairp(aas) {
+                if pairp(tail(aas)) {
+                    if tail(tail(aas)).is_none() {
+                        if al_eq(xa_air_v_op_tag(nth(0, aas)), sym("var")) {
+                            if al_eq(xa_air_v_op_tag(nth(1, aas)), sym("imm-i")) {
+                                {
+                                    let k = xa_air_v_op_arg1(nth(1, aas));
+                                    if al_truthy(&(xa_air_s3_fixnum_p(k))) {
+                                        (((k & 7) == 0) && ((k >= -1024) && (k <= 1024)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
             } else {
-                s3a_m
+                None
             };
-            xa_air_r1_scan_blk(insts, al_wrap((i + 1)), n, b, map_put(def_m, dn, ins), map_put(dpos_m, dn, cons(b, i)), s3e1, s3a1)
+            let bv = (if al_truthy(&(aok)) { xa_air_v_op_arg1(nth(0, aas)) } else { None });
+            let bk = (if al_truthy(&(aok)) { (xa_air_v_op_arg1(nth(1, aas)) >> 3) } else { 0 });
+            let cb = al_wrap((b - 1));
+            xa_air_r1_scan_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, map_put(def_m, dn, ins), map_put(dpos_m, dn, cons(cb, i)), if al_truthy(&(is_s3)) {
+                map_put(s3e_m, v0, cons(vec![dn, cb, i], s3e_m.get(v0)))
+            } else {
+                s3e_m
+            }, if al_truthy(&(aok)) {
+                map_put(s3a_m, bv, cons(vec![dn, bk, cb, i], s3a_m.get(bv)))
+            } else {
+                s3a_m
+            })
         }
+    } else if (b >= nb) {
+        vec![def_m, dpos_m, s3e_m, s3a_m]
+    } else {
+        let nis = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_r1_scan_u(blocks, al_wrap((b + 1)), nb, nis, 0, nis.len(), def_m, dpos_m, s3e_m, s3a_m)
     }
 }
 
-pub fn xa_air_r1_scan_blks(blocks: Vec<Val>, b: i64, nb: i64, def_m: Val, dpos_m: Val, s3e_m: Val, s3a_m: Val) -> Val {
-    if (b >= nb) {
-        vec![def_m, dpos_m, s3e_m, s3a_m]
-    } else {
-        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
-        let r = xa_air_r1_scan_blk(insts, 0, insts.len(), b, def_m, dpos_m, s3e_m, s3a_m);
-        xa_air_r1_scan_blks(blocks, al_wrap((b + 1)), nb, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
-    }
+// !unique: def_m: !map, dpos_m: !map, s3e_m: !map, s3a_m: !map
+pub fn xa_air_r1_scan_blks(blocks: Vec<Val>, b: i64, nb: i64, def_m: HashMap<Val, Val>, dpos_m: HashMap<Val, Val>, s3e_m: HashMap<Val, Val>, s3a_m: HashMap<Val, Val>) -> Val {
+    xa_air_r1_scan_u(blocks, b, nb, None, 0, 0, def_m, dpos_m, s3e_m, s3a_m)
 }
 
 /// Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction.
