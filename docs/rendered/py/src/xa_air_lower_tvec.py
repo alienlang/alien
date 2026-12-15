@@ -4460,11 +4460,10 @@ def xa_air_l_r1w_fx_def_p(insts, j, fx):
                             al_or(xa_air_l_r1w_fx_arg_p(a0, fx), lambda: xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))
                             if (not al_truthy(xa_air_l_r1w_mulh_next_p(insts, j)))
                             else None
-                        ) if al_equal(op, "l.mul") else ((xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None) if (al_equal(op, "l.add") or al_equal(op, "l.or") or al_equal(op, "l.xor")) else ((
-                            (xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None)
-                            if (not (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and al_num_eq(xa_air_v_op_arg1(a0), 0)))
-                            else None
-                        ) if al_equal(op, "l.sub") else ((
+                        ) if al_equal(op, "l.mul") else ((xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None) if (al_equal(op, "l.add") or
+                            al_equal(op, "l.sub") or
+                            al_equal(op, "l.or") or
+                            al_equal(op, "l.xor")) else ((
                             (
                                 xa_air_l_r1w_fx_arg_p(nth(2, as_), fx)
                                 if al_truthy(xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))
@@ -4472,7 +4471,7 @@ def xa_air_l_r1w_fx_def_p(insts, j, fx):
                             )
                             if pairp(tail(tail(as_)))
                             else None
-                        ) if al_equal(op, "l.select") else None))))))))))
+                        ) if al_equal(op, "l.select") else None)))))))))
                 )(str(xa_air_v_param_type(head(ds))), head(as_))
                 if pairp(as_)
                 else None
@@ -4484,12 +4483,12 @@ def xa_air_l_r1w_fx_def_p(insts, j, fx):
         else None
     )
 
-# Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+# Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 def xa_air_l_r1w_fx_step(insts, j, fx):
     ins = al_vec_ref(insts, j)
     if al_truthy(xa_air_l_r1w_fx_call_p(ins)):
         return {}
-    elif ((al_len(fx) < 64) and al_truthy(xa_air_l_r1w_fx_def_p(insts, j, fx))):
+    elif ((al_len(fx) < 512) and al_truthy(xa_air_l_r1w_fx_def_p(insts, j, fx))):
         return map_put(fx, xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), True)
     else:
         return fx

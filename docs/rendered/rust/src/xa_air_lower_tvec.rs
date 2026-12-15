@@ -5185,19 +5185,9 @@ fn xa_air_l_r1w_fx_def_p(insts: Val, j: Val, fx: Val) -> Val {
                         } else {
                             None
                         }
-                    } else if ((op == "l.add") || (op == "l.or") || (op == "l.xor")) {
+                    } else if ((op == "l.add") || (op == "l.sub") || (op == "l.or") || (op == "l.xor")) {
                         if al_truthy(&(xa_air_l_r1w_fx_arg_p(a0, fx))) {
                             xa_air_l_r1w_fx_arg_p(nth(1, as_), fx)
-                        } else {
-                            None
-                        }
-                    } else if (op == "l.sub") {
-                        if (!(al_eq(xa_air_v_op_tag(a0), sym("imm-i")) && (xa_air_v_op_arg1(a0) == 0))) {
-                            if al_truthy(&(xa_air_l_r1w_fx_arg_p(a0, fx))) {
-                                xa_air_l_r1w_fx_arg_p(nth(1, as_), fx)
-                            } else {
-                                None
-                            }
                         } else {
                             None
                         }
@@ -5226,12 +5216,12 @@ fn xa_air_l_r1w_fx_def_p(insts: Val, j: Val, fx: Val) -> Val {
     }
 }
 
-/// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+/// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 pub fn xa_air_l_r1w_fx_step(insts: Val, j: Val, fx: Val) -> Val {
     let ins = al_vec_ref(insts, j);
     if al_truthy(&(xa_air_l_r1w_fx_call_p(ins))) {
         HashMap::new()
-    } else if ((fx.len() < 64) && al_truthy(&(xa_air_l_r1w_fx_def_p(insts, j, fx)))) {
+    } else if ((fx.len() < 512) && al_truthy(&(xa_air_l_r1w_fx_def_p(insts, j, fx)))) {
         map_put(fx, xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), true)
     } else {
         fx

@@ -6811,23 +6811,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       );
                     }
                   );
-                } else if (al_equal(op, "l.add") || al_equal(op, "l.or") || al_equal(op, "l.xor")) {
+                } else if (al_equal(op, "l.add") ||
+                  al_equal(op, "l.sub") ||
+                  al_equal(op, "l.or") ||
+                  al_equal(op, "l.xor")) {
                   return al_and(
                     xa_air_l_r1w_fx_arg_p(a0, fx),
                     [&]() -> AlVal {
                       return xa_air_l_r1w_fx_arg_p(al_nth(int64_t{1}, as), fx);
-                    }
-                  );
-                } else if (al_equal(op, "l.sub")) {
-                  return al_and(
-                    (!(al_eq(xa_air_v_op_tag(a0), al_sym("imm-i")) && (xa_air_v_op_arg1(a0) == int64_t{0}))),
-                    [&]() -> AlVal {
-                      return al_and(
-                        xa_air_l_r1w_fx_arg_p(a0, fx),
-                        [&]() -> AlVal {
-                          return xa_air_l_r1w_fx_arg_p(al_nth(int64_t{1}, as), fx);
-                        }
-                      );
                     }
                   );
                 } else if (al_equal(op, "l.select")) {
@@ -6854,12 +6845,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+/// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 [[nodiscard]] AlVal xa_air_l_r1w_fx_step(auto insts, auto j, auto fx) {
   const auto ins = al_vec_ref(insts, j);
   if (al_truthy(xa_air_l_r1w_fx_call_p(ins))) {
     return AlMap{};
-  } else if ((al_len(fx) < int64_t{64}) && al_truthy(xa_air_l_r1w_fx_def_p(insts, j, fx))) {
+  } else if ((al_len(fx) < int64_t{512}) && al_truthy(xa_air_l_r1w_fx_def_p(insts, j, fx))) {
     return al_put(fx, xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins))), true);
   } else {
     return fx;

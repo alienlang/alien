@@ -5526,13 +5526,8 @@ private fun xaAirLR1wFxDefP(insts: Any?, j: Any?, fx_2: Any?): Any? {
                     (!((xaAirLR1wMulhNextP(insts, j)) != null) &&
                         ((xaAirLR1wFxArgP(a0, fx_2)) != null || (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null))
                 }
-                (op == "l.add" || op == "l.or" || op == "l.xor") -> {
+                (op == "l.add" || op == "l.sub" || op == "l.or" || op == "l.xor") -> {
                     ((xaAirLR1wFxArgP(a0, fx_2)) != null && (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null)
-                }
-                op == "l.sub" -> {
-                    (!(xaAirVOpTag(a0) == "imm-i" && xaAirVOpArg1(a0) == 0L) &&
-                        (xaAirLR1wFxArgP(a0, fx_2)) != null &&
-                        (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null)
                 }
                 op == "l.select" -> {
                     (pairp(cddr(`as`)) &&
@@ -5546,14 +5541,14 @@ private fun xaAirLR1wFxDefP(insts: Any?, j: Any?, fx_2: Any?): Any? {
         }) != null)
 }
 
-// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+// Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 fun xaAirLR1wFxStep(insts: Any?, j: Any?, fx_2: Any?): Any? {
     val ins = insts[j.toInt()]
     when {
         xaAirLR1wFxCallP(ins) != null -> {
             return emptyMap()
         }
-        (fx_2.size < 64L && (xaAirLR1wFxDefP(insts, j, fx_2)) != null) -> {
+        (fx_2.size < 512L && (xaAirLR1wFxDefP(insts, j, fx_2)) != null) -> {
             return (fx_2 + (xaAirVDstName(xaAirInstDsts(ins).first) to true))
         }
         else -> {
