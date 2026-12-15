@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 84 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6097,6 +6097,50 @@ fn xav_a64_csp_neg_vdup_q_cases() -> Vec<Val> {
     ]
 }
 
+/// Build an AArch64 framed fixture that calls `rt-nm`, adds 8 to `x0`, and stores `x0` in GC slot `[x29-24]` across `rt_b_cons`.
+// local
+fn xav_a64_csp_fx_cmp_dump(fname: String, rt_nm: String) -> Vec<Val> {
+    xav_a64_csp_t_dump(fname, 2, vec![
+        vec![sym("lbl"), fname],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 32],
+        vec![sym("movz"), 16, 2, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("movz"), 16, 7, 0],
+        vec![sym("stur-x"), 16, 29, -24],
+        vec![sym("bl"), rt_nm],
+        vec![sym("add-i"), 0, 0, 8],
+        vec![sym("stur-x"), 0, 29, -24],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("movz"), 1, 7, 0],
+        vec![sym("bl"), "rt_b_cons"],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ])
+}
+
+/// Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t) and `rt_b_bytes_byte` (cached 1-byte string) never return fixnums, so `add-i 0 0 8` is raw.
+// local
+fn xav_a64_csp_neg_fx_cmp_cases() -> Vec<Val> {
+    let msg = "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons";
+    vec![
+        vec!["a64-r14-neg-fx-eq-not-fixnum", None, xav_a64_csp_fx_cmp_dump("xfn_fxc_n1", "rt_b_fx_eq"), msg],
+        vec!["a64-r14-neg-fx-lt-not-fixnum", None, xav_a64_csp_fx_cmp_dump("xfn_fxc_n2", "rt_b_fx_lt"), msg],
+        vec!["a64-r14-neg-fx-gt-not-fixnum", None, xav_a64_csp_fx_cmp_dump("xfn_fxc_n3", "rt_b_fx_gt"), msg],
+        vec!["a64-r14-neg-fx-le-not-fixnum", None, xav_a64_csp_fx_cmp_dump("xfn_fxc_n4", "rt_b_fx_le"), msg],
+        vec!["a64-r14-neg-fx-ge-not-fixnum", None, xav_a64_csp_fx_cmp_dump("xfn_fxc_n5", "rt_b_fx_ge"), msg],
+        vec![
+            "a64-r14-neg-bytes-byte-not-fixnum",
+            None,
+            xav_a64_csp_fx_cmp_dump("xfn_fxc_n6", "rt_b_bytes_byte"),
+            msg
+        ]
+    ]
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
@@ -6130,7 +6174,10 @@ fn xav_a64_neg_csp_cases() -> Vec<Val> {
                                                             xav_a64_csp_neg_str_eq_cases(),
                                                             append(
                                                                 xav_a64_csp_neg_vdup_q_cases(),
-                                                                append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                                append(
+                                                                    xav_a64_csp_neg_fx_cmp_cases(),
+                                                                    append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                                )
                                                             )
                                                         )
                                                     )

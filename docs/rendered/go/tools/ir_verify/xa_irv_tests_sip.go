@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 52 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -1199,6 +1199,96 @@ func xavPolNegVscrExtCases() []any {
 	}
 }
 
+// Assert exact `(gset, xset)` clobber masks for a list of `(rt-name gset xset)` specs.
+// local
+func xavRtClobSpecsErr(specs []any, rtTbls []any) *string {
+	if (specs == nil) {
+		return nil
+	} else {
+		sp := alHead(specs)
+		nm := nth(0, sp)
+		wg := nth(1, sp)
+		wx := nth(2, sp)
+		gset, _, xset, _ := xavCallClobberMasks(nm, rtTbls, map[any]any{})
+		if ((gset == wg) && (xset == wx)) {
+			return xavRtClobSpecsErr(alTail(specs), rtTbls)
+		} else {
+			return alCat("rt clobber mask mismatch for ", nm, ": got (", alStr(gset), ",", alStr(xset), ") expected (", alStr(wg), ",", alStr(wx), ")")
+		}
+	}
+}
+
+// Direct unit checks pinning x86-64 XMM/GPR runtime clobber masks, trap exclusion of `rt_err_i64_msg`, and AArch64 `rt_b_fx_*` fixnum-return exclusion.
+// local
+func xavRunRtClobUnitTests() (bool, *string) {
+	rt := xavMakeRtTables()
+	err := xavRtClobSpecsErr(
+		[]any{
+			[]any{"rt_b_string_eq_at", 4038, 65535},
+			[]any{"rt_str_range_eq", 4038, 65535},
+			[]any{"rt_b_slice_eq", 4038, 65535},
+			[]any{"rt_b_string_find", 4038, 65535},
+			[]any{"rt_b_bytes_scan_atom", 4038, 65535},
+			[]any{"rt_b_substring", 4038, 65535},
+			[]any{"rt_b_i64_vec_make", 4038, 65535},
+			[]any{"rt_b_i64_vec_sum", 4038, 65535},
+			[]any{"rt_b_i32_vec_sum", 4038, 65535},
+			[]any{"rt_b_map_get_sym_raw", 4038, 65535},
+			[]any{"rt_map_get_str_range", 4038, 65535},
+			[]any{"rt_alloc", 4038, 65535},
+			[]any{"rt_b_cons", 4038, 65535},
+			[]any{"rt_b_sys_time_ns", 4038, 65535},
+			[]any{"rt_b_equal", 4038, 65535},
+			[]any{"rt_equal_bool", 4038, 65535},
+			[]any{"rt_b_bytes_find_byte", 4038, 65535},
+			[]any{"rt_b_u8_vec_find", 4038, 65535},
+			[]any{"rt_b_put", 4038, 65535},
+			[]any{"rt_b_f64_vec_sum_u", 4038, 65535},
+			[]any{"rt_b_f64_vec_dot_u", 4038, 65535},
+			[]any{"rt_b_f64_vec_axpy", 4038, 65535},
+			[]any{"rt_b_f64_add", 4038, 32783},
+			[]any{"rt_b_f64_floor", 4038, 32783},
+			[]any{"rt_b_f64_eq", 4038, 32783},
+			[]any{"rt_b_f64_vec_set", 4038, 32783},
+			[]any{"rt_fbip_f64_vec_set", 4038, 32783},
+			[]any{"rt_b_int", 4038, 32783},
+			[]any{"rt_b_sha256", 4038, 32767},
+			[]any{"rt_b_hmac_sha256", 4038, 32767},
+			[]any{"rt_b_node_connect", 4038, 32767},
+			[]any{"rt_cmp", 4038, 3},
+			[]any{"rt_cmp_i", 4038, 3},
+			[]any{"rt_b_lt", 4038, 3},
+			[]any{"rt_b_num_eq", 4038, 3},
+			[]any{"rt_b_vec_len", 4038, 0},
+			[]any{"rt_b_i64_vec_len", 4038, 0},
+			[]any{"rt_b_f64_vec_len", 4038, 0},
+			[]any{"rt_b_slice_len", 4038, 0},
+			[]any{"rt_sandbox_tick", 4038, 0},
+			[]any{"rt_b_string_ref", 4038, 0},
+			[]any{"rt_b_car", 0, 0},
+			[]any{"rt_b_char_code_at", 70, 0},
+			[]any{"rt_b_f64_sqrt", 4038, 15},
+		},
+		rt,
+	)
+	if (!(err == nil)) {
+		return nil, err
+	} else if (alTruthy(xavTrapLabelP("rt_err_i64_msg")) || (!alTruthy(xavTrapLabelP("rt_err_not_num")))) {
+		return nil, "rt_err_i64_msg must not be classified as a noreturn trap"
+	} else if (alTruthy(xavA64GcRtFixRetP("rt_b_fx_eq")) ||
+		alTruthy(xavA64GcRtFixRetP("rt_b_fx_lt")) ||
+		alTruthy(xavA64GcRtFixRetP("rt_b_fx_gt")) ||
+		alTruthy(xavA64GcRtFixRetP("rt_b_fx_le")) ||
+		alTruthy(xavA64GcRtFixRetP("rt_b_fx_ge")) ||
+		alTruthy(xavA64GcRtFixRetP("rt_b_bytes_byte")) ||
+		(!alTruthy(xavA64GcRtFixRetP("rt_b_fx_add"))) ||
+		(!alTruthy(xavA64GcRtFixRetP("rt_b_fx_sub")))) {
+		return nil, "AArch64 fix-ret table misclassified rt_b_fx_* boolean, rt_b_bytes_byte, or arithmetic routine"
+	} else {
+		return true, nil
+	}
+}
+
 // Direct unit checks for vector-scratch CFI memory taint (`cfm`), helper arity/use-mask, and unframed end overlap.
 func xavRunVscrUnitTests() any {
 	stCfi := xavAmirStCfi(
@@ -1263,7 +1353,7 @@ func xavRunVscrUnitTests() any {
 	} else if (!(alTruthy(xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame")))) {
 		return alValues(nil, alCat("vscr unit failed: unframed end overlap check missed: ", unfErr))
 	} else {
-		return alValues(true, nil)
+		return xavRunRtClobUnitTests()
 	}
 }
 

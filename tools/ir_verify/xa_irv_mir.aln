@@ -1186,15 +1186,28 @@
        (or (and (not (fx= (xav-amir-nhr-exp-off fpm 12) 0)) (not (xav-amir-nhr-saved-p fpm 12)))
            (and (not (fx= (xav-amir-nhr-exp-off fpm 13) 0)) (not (xav-amir-nhr-saved-p fpm 13))))))
 
-;; True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+;; True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes
+;; (excludes `rt_w1d_has_nan_mmap`-reaching equality/map helpers which read `r12` via `l.hp.get`).
 (def xav-amir-rt-nhr-safe-p ((tgt str) (strict-noalloc xai-str-set)) -> bool
   (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_")
        (has strict-noalloc tgt)
        (not (equal tgt "rt_rem_slot"))
        (not (equal tgt "rt_w1d_in_nursery"))
        (not (equal tgt "rt_w1d_vec_writable"))
+       (not (equal tgt "rt_w1d_strbuf_writable"))
        (not (equal tgt "rt_x64_wr_slow"))
        (not (equal tgt "rt_w1d_hash_seed"))
+       (not (equal tgt "rt_b_fx_sub_v"))
+       (not (equal tgt "rt_b_equal"))
+       (not (equal tgt "rt_equal_bool"))
+       (not (equal tgt "rt_b_assoc"))
+       (not (equal tgt "rt_b_member"))
+       (not (equal tgt "rt_b_map_get"))
+       (not (equal tgt "rt_b_map_has"))
+       (not (equal tgt "rt_b_map_get_raw"))
+       (not (equal tgt "rt_b_map_has_raw"))
+       (not (equal tgt "rt_b_map_get_sym_raw"))
+       (not (equal tgt "rt_b_map_has_sym_raw"))
        (not (string-eq-at tgt 0 "rt_arena_"))))
 
 ;; Collect local label definitions `(0 lbl)` of one MIR function into a lookup map.
