@@ -47,49 +47,51 @@
       ((fx> x hi) hi)
       (t x)))
 
-  ;; Saturates a non-negative byte count to [0, media-byte-sentinel].
-  (def sat-bytes ((x i64)) -> i64
+  ;; Saturates a non-negative value to [0, cap].
+  (def- sat-cap ((x i64) (cap i64)) -> i64
     (cond
       ((fx<= x 0) 0)
-      ((fx>= x 8589934593) 8589934593)
+      ((fx>= x cap) cap)
       (t x)))
+
+  ;; Overflow-safe saturating addition up to cap.
+  (def- sat-add-cap ((a i64) (b i64) (cap i64)) -> i64
+    (let ((ca (sat-cap a cap))
+          (cb (sat-cap b cap)))
+      (if (fx>= ca (fx- cap cb)) cap (fx+ ca cb))))
+
+  ;; Overflow-safe saturating multiplication up to cap.
+  (def- sat-mul-cap ((a i64) (b i64) (cap i64)) -> i64
+    (let ((ca (sat-cap a cap))
+          (cb (sat-cap b cap)))
+      (cond
+        ((or (fx= ca 0) (fx= cb 0)) 0)
+        ((fx> ca (fx/ cap cb)) cap)
+        (t (sat-cap (fx* ca cb) cap)))))
+
+  ;; Saturates a non-negative byte count to [0, media-byte-sentinel].
+  (def sat-bytes ((x i64)) -> i64
+    (sat-cap x 8589934593))
 
   ;; Overflow-safe saturating addition for byte bounds (cap = 8 GiB + 1).
   (def sat-bytes-add ((a i64) (b i64)) -> i64
-    (let ((ca (sat-bytes a))
-          (cb (sat-bytes b)))
-      (if (fx>= ca (fx- 8589934593 cb)) 8589934593 (fx+ ca cb))))
+    (sat-add-cap a b 8589934593))
 
   ;; Overflow-safe saturating multiplication for byte bounds (cap = 8 GiB + 1).
   (def sat-bytes-mul ((a i64) (b i64)) -> i64
-    (let ((ca (sat-bytes a))
-          (cb (sat-bytes b)))
-      (cond
-        ((or (fx= ca 0) (fx= cb 0)) 0)
-        ((fx> ca (fx/ 8589934593 cb)) 8589934593)
-        (t (sat-bytes (fx* ca cb))))))
+    (sat-mul-cap a b 8589934593))
 
   ;; Saturates a non-negative work count to [0, media-work-sentinel].
   (def sat-work ((x i64)) -> i64
-    (cond
-      ((fx<= x 0) 0)
-      ((fx>= x 1099511627777) 1099511627777)
-      (t x)))
+    (sat-cap x 1099511627777))
 
   ;; Overflow-safe saturating addition for work bounds (cap = 2^40 + 1).
   (def sat-work-add ((a i64) (b i64)) -> i64
-    (let ((ca (sat-work a))
-          (cb (sat-work b)))
-      (if (fx>= ca (fx- 1099511627777 cb)) 1099511627777 (fx+ ca cb))))
+    (sat-add-cap a b 1099511627777))
 
   ;; Overflow-safe saturating multiplication for work bounds (cap = 2^40 + 1).
   (def sat-work-mul ((a i64) (b i64)) -> i64
-    (let ((ca (sat-work a))
-          (cb (sat-work b)))
-      (cond
-        ((or (fx= ca 0) (fx= cb 0)) 0)
-        ((fx> ca (fx/ 1099511627777 cb)) 1099511627777)
-        (t (sat-work (fx* ca cb))))))
+    (sat-mul-cap a b 1099511627777))
 
   ;; Conservative heap backing capacity for a payload of n bytes: ((n + 63) & ~63) + 64.
   (def cap-align ((n i64)) -> i64
@@ -198,6 +200,10 @@
   ;; Plane geometry, overlap, slot usage, and union-interval byte accounting
   ;; ---------------------------------------------------------------------------
 
+  ;; Unwraps a (Result i64 str) into (val, err-str) without emitting inline match error stubs at callers.
+  (def- unwrap-i64 ((r (res/Result i64 str))) -> (values i64 str)
+    (if (res/ok-p r) (values (res/ok-val r) "") (values 0 (res/err-err r))))
+
   ;; Validates one plane descriptor against expected geometry and its backing buffer.
   (def- check-plane ((pl Plane) (exp-w i64) (exp-rows i64) (exp-sb i64) (exp-ps i64)
                      (min-stride i64) (bufs (vec u8-vec)) (max-bytes i64)) -> (res/Result i64 str)
@@ -221,6 +227,14 @@
              (res/Ok (mg/plane-total-span exp-rows (plane-row-stride pl) rspan))
              (res/Err "media: plane span out of buffer bounds")))))))
 
+  ;; Computes union length of two half-open intervals [s0, e0) and [s1, e1).
+  (def- span-union-2 ((s0 i64) (e0 i64) (s1 i64) (e1 i64)) -> i64
+    (let ((a0 (if (fx<= s0 s1) s0 s1))
+          (b0 (if (fx<= s0 s1) e0 e1))
+          (a1 (if (fx<= s0 s1) s1 s0))
+          (b1 (if (fx<= s0 s1) e1 e0)))
+      (if (fx<= a1 b0) (fx- (if (fx> b1 b0) b1 b0) a0) (fx+ (fx- b0 a0) (fx- b1 a1)))))
+
   ;; Computes union length of up to 3 intervals [s, e) that belong to slot tgt-slot.
   (def- slot-union-3 ((tgt i64) (sl0 i64) (s0 i64) (e0 i64)
                       (sl1 i64) (s1 i64) (e1 i64)
@@ -242,54 +256,42 @@
                 (y1 (if (fx<= a1 m1) b1 n1))
                 (x2 (if (fx<= a1 m1) m1 a1))
                 (y2 (if (fx<= a1 m1) n1 b1))
-                (cur-s x0)
-                (cur-e y0)
-                (acc0 (if (fx<= x1 cur-e) 0 (fx- cur-e cur-s)))
-                (cs1 (if (fx<= x1 cur-e) cur-s x1))
-                (ce1 (if (fx<= x1 cur-e) (if (fx> y1 cur-e) y1 cur-e) y1))
+                (acc0 (if (fx<= x1 y0) 0 (fx- y0 x0)))
+                (cs1 (if (fx<= x1 y0) x0 x1))
+                (ce1 (if (fx<= x1 y0) (if (fx> y1 y0) y1 y0) y1))
                 (acc1 (if (fx<= x2 ce1) acc0 (fx+ acc0 (fx- ce1 cs1))))
                 (cs2 (if (fx<= x2 ce1) cs1 x2))
                 (ce2 (if (fx<= x2 ce1) (if (fx> y2 ce1) y2 ce1) y2)))
            (fx+ acc1 (fx- ce2 cs2))))
-        ((and u0 u1)
-         (let ((a0 (if (fx<= s0 s1) s0 s1))
-               (b0 (if (fx<= s0 s1) e0 e1))
-               (a1 (if (fx<= s0 s1) s1 s0))
-               (b1 (if (fx<= s0 s1) e1 e0)))
-           (if (fx<= a1 b0) (fx- (if (fx> b1 b0) b1 b0) a0) (fx+ (fx- b0 a0) (fx- b1 a1)))))
-        ((and u0 u2)
-         (let ((a0 (if (fx<= s0 s2) s0 s2))
-               (b0 (if (fx<= s0 s2) e0 e2))
-               (a1 (if (fx<= s0 s2) s2 s0))
-               (b1 (if (fx<= s0 s2) e2 e0)))
-           (if (fx<= a1 b0) (fx- (if (fx> b1 b0) b1 b0) a0) (fx+ (fx- b0 a0) (fx- b1 a1)))))
-        ((and u1 u2)
-         (let ((a0 (if (fx<= s1 s2) s1 s2))
-               (b0 (if (fx<= s1 s2) e1 e2))
-               (a1 (if (fx<= s1 s2) s2 s1))
-               (b1 (if (fx<= s1 s2) e2 e1)))
-           (if (fx<= a1 b0) (fx- (if (fx> b1 b0) b1 b0) a0) (fx+ (fx- b0 a0) (fx- b1 a1)))))
+        ((and u0 u1) (span-union-2 s0 e0 s1 e1))
+        ((and u0 u2) (span-union-2 s0 e0 s2 e2))
+        ((and u1 u2) (span-union-2 s1 e1 s2 e2))
         (u0 (fx- e0 s0))
         (u1 (fx- e1 s1))
         (u2 (fx- e2 s2))
         (t 0))))
 
-  ;; Verifies every buffer slot 0..nbuf-1 is used and sums per-slot union bytes.
+  ;; Verifies every buffer slot 0..nbuf-1 is used and sums per-slot union bytes, returning "" on ok or error string.
   (def- check-slots-and-sum ((i i64) (nbuf i64) (acc i64) (max-bytes i64)
                              (sl0 i64) (s0 i64) (e0 i64)
                              (sl1 i64) (s1 i64) (e1 i64)
-                             (sl2 i64) (s2 i64) (e2 i64)) -> (res/Result i64 str)
+                             (sl2 i64) (s2 i64) (e2 i64)) -> str
     (cond
       ((fx>= i nbuf)
-       (if (fx> acc max-bytes)
-         (res/Err "media: frame byte budget exceeded")
-         (res/Ok acc)))
+       (if (fx> acc max-bytes) "media: frame byte budget exceeded" ""))
       ((not (or (fx= sl0 i) (fx= sl1 i) (fx= sl2 i)))
-       (res/Err "media: unused buffer slot in frame"))
+       "media: unused buffer slot in frame")
       (t
        (let ((u (slot-union-3 i sl0 s0 e0 sl1 s1 e1 sl2 s2 e2)))
          (check-slots-and-sum (fx+ i 1) nbuf (sat-bytes-add acc u) max-bytes
                               sl0 s0 e0 sl1 s1 e1 sl2 s2 e2)))))
+
+  ;; Wraps validated Frame construction or returns Err(err) when err is non-empty.
+  (def- finish-frame-make ((err str) (w i64) (h i64) (fmt sym)
+                           (buffers (vec u8-vec)) (planes (vec Plane))) -> (res/Result Frame str)
+    (if (fx> (len err) 0)
+      (res/Err err)
+      (res/Ok (make-Frame w h fmt buffers planes))))
 
   ;; Maps check-frame-dims negative code to an error string.
   (def- frame-dims-err ((rc i64)) -> str
@@ -314,113 +316,111 @@
   (def- make-packed-validated ((w i64) (h i64) (fmt sym) (ch i64)
                                (buffers (vec u8-vec)) (planes (vec Plane))
                                (flim FrameLimits)) -> (res/Result Frame str)
-    (let ((rc (mg/check-dims-code w h ch 8
-                (framelimits-max-width flim) (framelimits-max-height flim)
-                (framelimits-max-pixels flim) (framelimits-max-bytes flim))))
-      (cond
-        ((fx< rc 0) (res/Err (packed-dims-err rc)))
-        ((not (fx= (len planes) 1)) (res/Err "media: packed format requires 1 plane"))
-        (t
-         (let* ((p0 (at planes 0))
-                (r0 (check-plane p0 w h ch ch (fx* w ch) buffers (framelimits-max-bytes flim))))
-           (match r0
-             ((res/Err e) (res/Err e))
-             ((res/Ok span0)
-              (let ((s0 (plane-offset p0)))
-                (match (check-slots-and-sum 0 (len buffers) 0 (framelimits-max-bytes flim)
+    (let* ((rc (mg/check-dims-code w h ch 8
+                 (framelimits-max-width flim) (framelimits-max-height flim)
+                 (framelimits-max-pixels flim) (framelimits-max-bytes flim)))
+           (err
+            (cond
+              ((fx< rc 0) (packed-dims-err rc))
+              ((not (fx= (len planes) 1)) "media: packed format requires 1 plane")
+              (t
+               (let ((p0 (at planes 0))
+                     (mb (framelimits-max-bytes flim)))
+                 (bind ((span0 i64) (e0 str)) (unwrap-i64 (check-plane p0 w h ch ch (fx* w ch) buffers mb))
+                   (if (fx> (len e0) 0)
+                     e0
+                     (let ((s0 (plane-offset p0)))
+                       (check-slots-and-sum 0 (len buffers) 0 mb
                                             (plane-slot p0) s0 (fx+ s0 span0)
-                                            -1 0 0 -1 0 0)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _) (res/Ok (make-Frame w h fmt buffers planes))))))))))))
+                                            -1 0 0 -1 0 0)))))))))
+      (finish-frame-make err w h fmt buffers planes)))
 
   ;; Validates and constructs an nv12 or nv21 2-plane frame.
   (def- make-nv-validated ((w i64) (h i64) (fmt sym)
                            (buffers (vec u8-vec)) (planes (vec Plane))
                            (flim FrameLimits)) -> (res/Result Frame str)
-    (let ((rc (mg/check-frame-dims w h
-                (framelimits-max-width flim) (framelimits-max-height flim)
-                (framelimits-max-pixels flim))))
-      (cond
-        ((fx< rc 0) (res/Err (frame-dims-err rc)))
-        ((not (fx= (len planes) 2)) (res/Err "media: nv12/nv21 requires 2 planes"))
-        (t
-         (let* ((cw (fxshr (fx+ w 1) 1))
-                (ch (fxshr (fx+ h 1) 1))
-                (mb (framelimits-max-bytes flim))
-                (p0 (at planes 0))
-                (p1 (at planes 1))
-                (r0 (check-plane p0 w h 1 1 w buffers mb)))
-           (match r0
-             ((res/Err e) (res/Err e))
-             ((res/Ok span0)
-              (match (check-plane p1 cw ch 2 2 (fxshl cw 1) buffers mb)
-                ((res/Err e) (res/Err e))
-                ((res/Ok span1)
-                 (let ((sl0 (plane-slot p0)) (s0 (plane-offset p0)) (e0 (fx+ (plane-offset p0) span0))
-                       (sl1 (plane-slot p1)) (s1 (plane-offset p1)) (e1 (fx+ (plane-offset p1) span1)))
-                   (if (and (fx= sl0 sl1) (not (mg/spans-disjoint? s0 e0 s1 e1)))
-                     (res/Err "media: chroma plane overlaps luma plane")
-                     (match (check-slots-and-sum 0 (len buffers) 0 mb
-                                                 sl0 s0 e0 sl1 s1 e1 -1 0 0)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok _) (res/Ok (make-Frame w h fmt buffers planes)))))))))))))))
+    (let* ((rc (mg/check-frame-dims w h
+                 (framelimits-max-width flim) (framelimits-max-height flim)
+                 (framelimits-max-pixels flim)))
+           (err
+            (cond
+              ((fx< rc 0) (frame-dims-err rc))
+              ((not (fx= (len planes) 2)) "media: nv12/nv21 requires 2 planes")
+              (t
+               (let ((cw (fxshr (fx+ w 1) 1))
+                     (ch (fxshr (fx+ h 1) 1))
+                     (mb (framelimits-max-bytes flim))
+                     (p0 (at planes 0))
+                     (p1 (at planes 1)))
+                 (bind ((span0 i64) (err0 str)) (unwrap-i64 (check-plane p0 w h 1 1 w buffers mb))
+                   (if (fx> (len err0) 0)
+                     err0
+                     (bind ((span1 i64) (err1 str)) (unwrap-i64 (check-plane p1 cw ch 2 2 (fxshl cw 1) buffers mb))
+                       (if (fx> (len err1) 0)
+                         err1
+                         (let ((sl0 (plane-slot p0)) (s0 (plane-offset p0)) (e0 (fx+ (plane-offset p0) span0))
+                               (sl1 (plane-slot p1)) (s1 (plane-offset p1)) (e1 (fx+ (plane-offset p1) span1)))
+                           (if (and (fx= sl0 sl1) (not (mg/spans-disjoint? s0 e0 s1 e1)))
+                             "media: chroma plane overlaps luma plane"
+                             (check-slots-and-sum 0 (len buffers) 0 mb
+                                                  sl0 s0 e0 sl1 s1 e1 -1 0 0))))))))))))
+      (finish-frame-make err w h fmt buffers planes)))
 
   ;; Validates and constructs an i420 or yuv420-888 3-plane frame.
   (def- make-tri-yuv-validated ((w i64) (h i64) (fmt sym)
                                 (buffers (vec u8-vec)) (planes (vec Plane))
                                 (flim FrameLimits)) -> (res/Result Frame str)
-    (let ((rc (mg/check-frame-dims w h
-                (framelimits-max-width flim) (framelimits-max-height flim)
-                (framelimits-max-pixels flim))))
-      (cond
-        ((fx< rc 0) (res/Err (frame-dims-err rc)))
-        ((not (fx= (len planes) 3)) (res/Err "media: i420/yuv420-888 requires 3 planes"))
-        (t
-         (let* ((cw (fxshr (fx+ w 1) 1))
-                (ch (fxshr (fx+ h 1) 1))
-                (mb (framelimits-max-bytes flim))
-                (p0 (at planes 0))
-                (p1 (at planes 1))
-                (p2 (at planes 2))
-                (cps (plane-pixel-stride p1)))
-           (cond
-             ((and (eq fmt 'i420) (or (not (fx= cps 1)) (not (fx= (plane-pixel-stride p2) 1))))
-              (res/Err "media: i420 requires chroma pixel-stride 1"))
-             ((and (eq fmt 'yuv420-888) (not (fx= cps (plane-pixel-stride p2))))
-              (res/Err "media: yuv420-888 chroma pixel strides must match"))
-             ((and (not (fx= cps 1)) (not (fx= cps 2)))
-              (res/Err "media: unsupported yuv420-888 chroma pixel-stride"))
-             (t
-              (let ((cmin (if (fx= cps 2) (fxshl cw 1) cw)))
-                (match (check-plane p0 w h 1 1 w buffers mb)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok span0)
-                   (match (check-plane p1 cw ch 1 cps cmin buffers mb)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok span1)
-                      (match (check-plane p2 cw ch 1 cps cmin buffers mb)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok span2)
-                         (let ((sl0 (plane-slot p0)) (s0 (plane-offset p0)) (e0 (fx+ (plane-offset p0) span0))
-                               (sl1 (plane-slot p1)) (s1 (plane-offset p1)) (e1 (fx+ (plane-offset p1) span1))
-                               (sl2 (plane-slot p2)) (s2 (plane-offset p2)) (e2 (fx+ (plane-offset p2) span2)))
-                           (cond
-                             ((and (fx= cps 2)
-                                   (or (not (fx= sl1 sl2))
-                                       (not (fx= (plane-row-stride p1) (plane-row-stride p2)))
-                                       (not (or (fx= (fx- s2 s1) 1) (fx= (fx- s1 s2) 1)))))
-                              (res/Err "media: yuv420-888 pixel-stride 2 requires adjacent views on one slot"))
-                             ((and (fx= cps 1) (fx= sl1 sl2) (not (mg/spans-disjoint? s1 e1 s2 e2)))
-                              (res/Err "media: U and V chroma planes overlap"))
-                             ((and (fx= sl0 sl1) (not (mg/spans-disjoint? s0 e0 s1 e1)))
-                              (res/Err "media: chroma plane overlaps luma plane"))
-                             ((and (fx= sl0 sl2) (not (mg/spans-disjoint? s0 e0 s2 e2)))
-                              (res/Err "media: chroma plane overlaps luma plane"))
-                             (t
-                              (match (check-slots-and-sum 0 (len buffers) 0 mb
-                                                          sl0 s0 e0 sl1 s1 e1 sl2 s2 e2)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok _) (res/Ok (make-Frame w h fmt buffers planes)))))))))))))))))))))
+    (let* ((rc (mg/check-frame-dims w h
+                 (framelimits-max-width flim) (framelimits-max-height flim)
+                 (framelimits-max-pixels flim)))
+           (err
+            (cond
+              ((fx< rc 0) (frame-dims-err rc))
+              ((not (fx= (len planes) 3)) "media: i420/yuv420-888 requires 3 planes")
+              (t
+               (let* ((cw (fxshr (fx+ w 1) 1))
+                      (ch (fxshr (fx+ h 1) 1))
+                      (mb (framelimits-max-bytes flim))
+                      (p0 (at planes 0))
+                      (p1 (at planes 1))
+                      (p2 (at planes 2))
+                      (cps (plane-pixel-stride p1)))
+                 (cond
+                   ((and (eq fmt 'i420) (or (not (fx= cps 1)) (not (fx= (plane-pixel-stride p2) 1))))
+                    "media: i420 requires chroma pixel-stride 1")
+                   ((and (eq fmt 'yuv420-888) (not (fx= cps (plane-pixel-stride p2))))
+                    "media: yuv420-888 chroma pixel strides must match")
+                   ((and (not (fx= cps 1)) (not (fx= cps 2)))
+                    "media: unsupported yuv420-888 chroma pixel-stride")
+                   (t
+                    (let ((cmin (if (fx= cps 2) (fxshl cw 1) cw)))
+                      (bind ((span0 i64) (err0 str)) (unwrap-i64 (check-plane p0 w h 1 1 w buffers mb))
+                        (if (fx> (len err0) 0)
+                          err0
+                          (bind ((span1 i64) (err1 str)) (unwrap-i64 (check-plane p1 cw ch 1 cps cmin buffers mb))
+                            (if (fx> (len err1) 0)
+                              err1
+                              (bind ((span2 i64) (err2 str)) (unwrap-i64 (check-plane p2 cw ch 1 cps cmin buffers mb))
+                                (if (fx> (len err2) 0)
+                                  err2
+                                  (let ((sl0 (plane-slot p0)) (s0 (plane-offset p0)) (e0 (fx+ (plane-offset p0) span0))
+                                        (sl1 (plane-slot p1)) (s1 (plane-offset p1)) (e1 (fx+ (plane-offset p1) span1))
+                                        (sl2 (plane-slot p2)) (s2 (plane-offset p2)) (e2 (fx+ (plane-offset p2) span2)))
+                                    (cond
+                                      ((and (fx= cps 2)
+                                            (or (not (fx= sl1 sl2))
+                                                (not (fx= (plane-row-stride p1) (plane-row-stride p2)))
+                                                (not (or (fx= (fx- s2 s1) 1) (fx= (fx- s1 s2) 1)))))
+                                       "media: yuv420-888 pixel-stride 2 requires adjacent views on one slot")
+                                      ((and (fx= cps 1) (fx= sl1 sl2) (not (mg/spans-disjoint? s1 e1 s2 e2)))
+                                       "media: U and V chroma planes overlap")
+                                      ((and (fx= sl0 sl1) (not (mg/spans-disjoint? s0 e0 s1 e1)))
+                                       "media: chroma plane overlaps luma plane")
+                                      ((and (fx= sl0 sl2) (not (mg/spans-disjoint? s0 e0 s2 e2)))
+                                       "media: chroma plane overlaps luma plane")
+                                      (t (check-slots-and-sum 0 (len buffers) 0 mb
+                                                              sl0 s0 e0 sl1 s1 e1 sl2 s2 e2))))))))))))))))))
+      (finish-frame-make err w h fmt buffers planes)))
 
   ;; Exported validated Frame constructor; rejects rgba8-premul (produced only by premultiply).
   (def frame-make ((w i64) (h i64) (fmt sym) (buffers (vec u8-vec)) (planes (vec Plane))
@@ -536,6 +536,17 @@
              ((d1 !u8-vec) (premul-row! src soff dst doff 0 w)))
         (premul-rows! src off stride d1 (fx+ y 1) w h))))
 
+  ;; Checks packed output byte/working/work limits for premultiply or frame-orient, returning "" or error string.
+  (def- check-packed-op-limits ((nbytes i64) (wk i64) (pl PipelineLimits) (op str)) -> str
+    (cond
+      ((fx< nbytes 0) (cat "media: " (cat op " output exceeds frame limits")))
+      ((fx> nbytes 268435456) (cat "media: " (cat op " output exceeds 256 MiB single-vector limit")))
+      ((fx> (sat-bytes-add (cap-align nbytes) 1024) (pipelinelimits-max-working-bytes pl))
+       (cat "media: " (cat op " working bytes exceed limit")))
+      ((fx> wk (pipelinelimits-max-work pl))
+       (cat "media: " (cat op " work exceeds limit")))
+      (t "")))
+
   ;; Converts straight-alpha rgba8 to rgba8-premul using exact (c * a + 127) / 255 rounding.
   (def premultiply ((src Frame) (flim FrameLimits) (plim PipelineLimits)) -> (res/Result Frame str)
     (if (not (eq (frame-format src) 'rgba8))
@@ -544,25 +555,17 @@
              (h (frame-height src))
              (nbytes (mg/check-dims-bytes w h 4 8
                        (framelimits-max-width flim) (framelimits-max-height flim)
-                       (framelimits-max-pixels flim) (framelimits-max-bytes flim))))
-        (cond
-          ((fx< nbytes 0) (res/Err "media: premultiply output exceeds frame limits"))
-          ((fx> nbytes 268435456) (res/Err "media: premultiply output exceeds 256 MiB single-vector limit"))
-          (t
-           (let ((wb (sat-bytes-add (cap-align nbytes) 1024))
-                 (wk (sat-work-add 16 (sat-work-mul 4 (sat-work-mul w h)))))
-             (cond
-               ((fx> wb (pipelinelimits-max-working-bytes plim))
-                (res/Err "media: premultiply working bytes exceed limit"))
-               ((fx> wk (pipelinelimits-max-work plim))
-                (res/Err "media: premultiply work exceeds limit"))
-               (t
-                (let* ((p0 (at (frame-planes src) 0))
-                       (sbuf (at (frame-buffers src) (plane-slot p0)))
-                       ((out !u8-vec) (premul-rows! sbuf (plane-offset p0) (plane-row-stride p0)
-                                                    (u8-vec-make nbytes 0) 0 w h))
-                       (opl (make-Plane 0 0 (fxshl w 2) 4 w h 4)))
-                  (res/Ok (make-Frame w h 'rgba8-premul (vec out) (vec opl))))))))))))
+                       (framelimits-max-pixels flim) (framelimits-max-bytes flim)))
+             (wk (sat-work-add 16 (sat-work-mul 4 (sat-work-mul w h))))
+             (err (check-packed-op-limits nbytes wk plim "premultiply")))
+        (if (fx> (len err) 0)
+          (res/Err err)
+          (let* ((p0 (at (frame-planes src) 0))
+                 (sbuf (at (frame-buffers src) (plane-slot p0)))
+                 ((out !u8-vec) (premul-rows! sbuf (plane-offset p0) (plane-row-stride p0)
+                                              (u8-vec-make nbytes 0) 0 w h))
+                 (opl (make-Plane 0 0 (fxshl w 2) 4 w h 4)))
+            (res/Ok (make-Frame w h 'rgba8-premul (vec out) (vec opl))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lossless packed-frame D4 EXIF orientation (delegated to media_d4_buf)
@@ -582,24 +585,16 @@
                 (dh (eg/d4-dst-h sw sh orientation))
                 (nbytes (mg/check-dims-bytes dw dh ch 8
                           (framelimits-max-width fl) (framelimits-max-height fl)
-                          (framelimits-max-pixels fl) (framelimits-max-bytes fl))))
-           (cond
-             ((fx< nbytes 0) (res/Err "media: frame-orient output exceeds frame limits"))
-             ((fx> nbytes 268435456) (res/Err "media: frame-orient output exceeds 256 MiB single-vector limit"))
-             (t
-              (let ((wb (sat-bytes-add (cap-align nbytes) (media-frame-meta-bytes)))
-                    (wk (sat-work-mul (sat-work-mul dw dh) ch)))
-                (cond
-                  ((fx> wb (pipelinelimits-max-working-bytes pl))
-                   (res/Err "media: frame-orient working bytes exceed limit"))
-                  ((fx> wk (pipelinelimits-max-work pl))
-                   (res/Err "media: frame-orient work exceeds limit"))
-                  (t
-                   (let* ((p0 (at (frame-planes f) 0))
-                          (sbuf (at (frame-buffers f) (plane-slot p0)))
-                          (dstride (fx* dw ch))
-                          ((out !u8-vec) (d4/orient-buf! sbuf (plane-offset p0) (plane-row-stride p0)
-                                                         sw sh orientation ch (u8-vec-make nbytes 0)
-                                                         dw dh dstride nbytes))
-                          (opl (make-Plane 0 0 dstride ch dw dh ch)))
-                     (res/Ok (make-Frame dw dh fmt (vec out) (vec opl)))))))))))))))
+                          (framelimits-max-pixels fl) (framelimits-max-bytes fl)))
+                (wk (sat-work-mul (sat-work-mul dw dh) ch))
+                (err (check-packed-op-limits nbytes wk pl "frame-orient")))
+           (if (fx> (len err) 0)
+             (res/Err err)
+             (let* ((p0 (at (frame-planes f) 0))
+                    (sbuf (at (frame-buffers f) (plane-slot p0)))
+                    (dstride (fx* dw ch))
+                    ((out !u8-vec) (d4/orient-buf! sbuf (plane-offset p0) (plane-row-stride p0)
+                                                   sw sh orientation ch (u8-vec-make nbytes 0)
+                                                   dw dh dstride nbytes))
+                    (opl (make-Plane 0 0 dstride ch dw dh ch)))
+               (res/Ok (make-Frame dw dh fmt (vec out) (vec opl)))))))))))
