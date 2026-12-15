@@ -342,7 +342,9 @@
              ((res/Err err) (res/Err err))
              ((res/Ok st) (res/Ok (vec rest (renderst-next-idx st) (renderst-params st) (cons (renderst-sql st) frags))))))
           ((p/PredIn e vals neg)
-           (res/Ok (vec (cons (RwExpr e d1) (cons (RwInTail vals neg) rest)) idx ps (cons "(" frags))))
+           (if (fx= (pvec-len vals) 0)
+             (res/Ok (vec rest idx ps (cons (if neg "TRUE" "FALSE") frags)))
+             (res/Ok (vec (cons (RwExpr e d1) (cons (RwInTail vals neg) rest)) idx ps (cons "(" frags)))))
           ((p/PredAnd l r)
            (res/Ok (vec (cons (RwPred l d1) (cons (RwEmit " AND ") (cons (RwPred r d1) (cons (RwEmit ")") rest))))
                         idx ps (cons "(" frags))))
@@ -664,14 +666,15 @@
                       (render-win-specs d ics specs (fx+ i 1) n (renderst-next-idx def-st) (renderst-params def-st)
                                         (cons (cat ", " fn-s " OVER (" over-body ") AS " qal) acc))))))))))))))
 
-  ;; Render dialect-specific LIMIT / OFFSET clause, handling unlimited-with-offset cleanly.
+  ;; Render dialect-specific LIMIT / OFFSET clause, clamping negative limits to 0 and handling unlimited-with-offset.
   (def- render-limit-clause ((d SqlDialect) (lim i64) (off i64)) -> str
-    (let ((off-s (if (fx> off 0) (cat " OFFSET " (str off)) "")))
-      (if (fx>= lim (DW-LIMIT-ALL))
+    (let ((off-s (if (fx> off 0) (cat " OFFSET " (str off)) ""))
+          (cl (if (fx< lim 0) 0 lim)))
+      (if (fx>= cl (DW-LIMIT-ALL))
         (match d
           ((DialectSqlite) (cat " LIMIT -1" off-s))
           (_ (cat " LIMIT ALL" off-s)))
-        (cat " LIMIT " (str lim) off-s))))
+        (cat " LIMIT " (str cl) off-s))))
 
   ;; Finalize SQL for a PlanHashJoin once both child RenderSt values (sl, sr) have been rendered.
   (def- finish-hash-join ((d SqlDialect) (tabs (map str c/DwTable)) (jk p/DwJoinKind)
@@ -769,16 +772,18 @@
                                         (renderst-next-idx s1) (renderst-params s1))
                          nx np rest)))))))
         ((PfProject tabs inp es nms)
-         (match (plan-out-cols tabs inp)
-           ((res/Err e) (res/Err e))
-           ((res/Ok ics)
-            (match (render-proj-list d (unqual-cols ics) es nms 0 (pvec-len es) nx np nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok s1)
-               (res/Ok (make-planstep tabs nil
-                         (make-renderst (cat "SELECT " (renderst-sql s1) " FROM (" (renderst-sql s0) ") AS _p")
-                                        (renderst-next-idx s1) (renderst-params s1))
-                         nx np rest)))))))
+         (if (not (fx= (pvec-len es) (pvec-len nms)))
+           (res/Err (s/DwErrCorrupt "sql_render: project expr/alias count mismatch"))
+           (match (plan-out-cols tabs inp)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ics)
+              (match (render-proj-list d (unqual-cols ics) es nms 0 (pvec-len es) nx np nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok s1)
+                 (res/Ok (make-planstep tabs nil
+                           (make-renderst (cat "SELECT " (renderst-sql s1) " FROM (" (renderst-sql s0) ") AS _p")
+                                          (renderst-next-idx s1) (renderst-params s1))
+                           nx np rest))))))))
         ((PfHashAgg tabs inp gcs aggs)
          (match (plan-out-cols tabs inp)
            ((res/Err e) (res/Err e))
