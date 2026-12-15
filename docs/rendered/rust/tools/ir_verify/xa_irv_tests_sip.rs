@@ -495,6 +495,41 @@ pub fn xav_pol_pos_vscr_ext_cases() -> Vec<Val> {
                     vec![21]
                 ]
             )
+        ],
+        vec![
+            "str-eq-pos-arity2-rdx-clob",
+            true,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_streq_p1",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_streq_p1"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![9, "xfn_streq_p1h"],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![9, "rt_b_str_eq"],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_streq_p1h",
+                        0,
+                        80,
+                        true,
+                        vec![vec![0, "xfn_streq_p1h"], vec![70, 2, 0], vec![4, 0, 7], vec![21]]
+                    ]
+                ]
+            )
         ]
     ]
 }
@@ -952,6 +987,63 @@ pub fn xav_pol_neg_vscr_ext_cases() -> Vec<Val> {
                 ]
             ),
             "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "str-eq-neg-rsi-clob",
+            true,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_streq_n1",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_streq_n1"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![9, "xfn_streq_n1h"],
+                            vec![4, 7, 7],
+                            vec![9, "rt_b_str_eq"],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_streq_n1h",
+                        0,
+                        80,
+                        true,
+                        vec![vec![0, "xfn_streq_n1h"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                    ]
+                ]
+            ),
+            "call-clobbered register passed in rsi to rt_b_str_eq"
+        ],
+        vec![
+            "str-eq-neg-rdi-raw",
+            true,
+            xav_pol_dump(
+                "xfn_streq_n2",
+                0,
+                vec![
+                    vec![0, "xfn_streq_n2"],
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![4, 7, 2],
+                    vec![4, 6, 7],
+                    vec![9, "rt_b_str_eq"],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]
+            ),
+            "raw/unboxed value passed in rdi to rt_b_str_eq"
         ]
     ]
 }
@@ -1012,8 +1104,10 @@ pub fn xav_run_vscr_unit_tests() -> Val {
         (xav_amir_rt_arity("rt_fma_soft_v4f32") == 1) &&
         (xav_amir_rt_arity("rt_f16_narrow_v") == 1) &&
         (xav_amir_rt_arity("rt_f16_widen_v") == 2) &&
+        (xav_amir_rt_arity("rt_b_str_eq") == 2) &&
         (xav_amir_rt_use_mask("rt_fma_soft_v2f64") == 128) &&
-        (xav_amir_rt_use_mask("rt_f16_widen_v") == 192))) {
+        (xav_amir_rt_use_mask("rt_f16_widen_v") == 192) &&
+        (xav_amir_rt_use_mask("rt_b_str_eq") == 192))) {
         (None, "vscr unit failed: vector scratch helper arity/use-mask mismatch")
     } else if (!(al_truthy(&(xav_str_contains_p(unf_err, "unframed vector scratch buffer overlaps saved rbp/caller frame"))))) {
         (None, concat("vscr unit failed: unframed end overlap check missed: ", unf_err))
