@@ -1,0 +1,291 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/rt_p6_simd_fastpath_test.aln -- Cross-target SIMD regressions for Swarm C P6-2:
+;;;   1. Frameless nursery rt_w1d_copy_to_str (slice-to-string, str-range-to-str, 1-byte singleton eq) + str-range-eq SIMD.
+;;;   2. AArch64 NEON + x86-64 SSE2 + op==2 (>) for i32-vec-mask-range, f64-vec-mul-add1, f64-vec-mask-filter (NaN-safe).
+;;;   3. Deduplicated rt_w1d_find_byte_short (bytes-find-byte, 1-byte string-find, masked 16B tail) + slice-eq / string-eq-at.
+;;;   4. Hoisted-bounds dual-accumulator f64-vec-mask-dot + frameless unboxed vec-sub across all 6 vector families.
+;;;   5. 4x-unrolled 32B/iter u8-vec-hamming-rows across widths 0..135 & 300.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check result into (pass . fail).
+(def- p6-chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Run one external command and print diagnostics on failure.
+(def- p6-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let ((r (sys-exec cmd "")))
+    (if (fx= (nth 0 r) 0) nil
+      (print-err (cat "  [rc=" (str (nth 0 r)) "] " label "\n  out: " (nth 1 r) "\n  err: " (nth 2 r))))
+    r))
+
+;; Part 1: builders + Candidate 1 (slice-to-string, str-range-to-str, str-range-eq) + Candidate 3 (find-byte, string-find, eq-at).
+(def- p6-suite-part1 () -> str
+  (cat
+    "(def mk-seq ((n i64) (seed i64)) -> str\n"
+    "  (let ((sb (strbuf-new (if (fx< n 32) 32 n))))\n"
+    "    (mk-seq-lp sb 0 n seed)))\n"
+    "(def mk-seq-lp ((sb strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-seq-lp (strbuf-push-byte! sb (fx+ 33 (fxmod (fx+ (fx* i 13) seed) 90))) (fx+ i 1) n seed)))\n"
+    "(def mk-patch ((n i64) (fill i64) (idx i64) (v i64)) -> str\n"
+    "  (let ((sb (strbuf-new (if (fx< n 32) 32 n))))\n"
+    "    (mk-patch-lp sb 0 n fill idx v)))\n"
+    "(def mk-patch-lp ((sb strbuf) (i i64) (n i64) (fill i64) (idx i64) (v i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-patch-lp (strbuf-push-byte! sb (if (fx= i idx) v fill)) (fx+ i 1) n fill idx v)))\n"
+    "(def chk-c1-len ((n i64)) -> bool\n"
+    "  (let* ((base (mk-seq (fx+ n 10) 7))\n"
+    "         (off 3)\n"
+    "         (end (fx+ off n))\n"
+    "         (sl (slice base off end))\n"
+    "         (s1 (slice-to-string sl))\n"
+    "         (s2 (slice-to-string (slice base off end)))\n"
+    "         (s3 (slice-to-string (slice (slice base 1 (fx+ n 7)) 2 (fx+ 2 n))))\n"
+    "         (eq-ok (and (slice-eq (slice base off end) s1)\n"
+    "                     (slice-eq (slice sl 0 n) s2)\n"
+    "                     (slice-eq sl s1) (slice-eq s1 sl)\n"
+    "                     (string-eq-at base off s1)))\n"
+    "         (id-ok (if (fx= n 0) (and (eq s1 \"\") (eq s2 \"\") (eq s3 \"\"))\n"
+    "                  (if (fx= n 1)\n"
+    "                    (let ((ch (substring base off end)))\n"
+    "                      (and (eq s1 ch) (eq s2 ch) (eq s3 ch)))\n"
+    "                    t)))\n"
+    "         (mis-ok (if (fx= n 0) t\n"
+    "                   (let* ((bad (mk-patch n 65 (fx- n 1) 66))\n"
+    "                          (good (mk-patch n 65 (fx- n 1) 65)))\n"
+    "                     (and (not (slice-eq (slice good 0 n) bad))\n"
+    "                          (not (string-eq-at good 0 bad)))))))\n"
+    "    (and (equal s1 s2) (equal s1 s3) (fx= (len s1) n) eq-ok id-ok mis-ok)))\n"
+    "(def chk-c1-lp ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-c1-len n) (chk-c1-lp (fx+ n 1) lim) nil)))\n"
+    "(def chk-c3-len ((n i64)) -> bool\n"
+    "  (let* ((s0 (mk-patch n 65 -1 66))\n"
+    "         (ok0 (and (fx= (bytes-find-byte s0 0 66) -1) (fx= (string-find s0 \"B\" 0) -1))))\n"
+    "    (if (or (not ok0) (fx= n 0)) ok0\n"
+    "      (let* ((last (fx- n 1)) (mid (fx/ n 2))\n"
+    "             (p0 (mk-patch n 65 0 66)) (pm (mk-patch n 65 mid 66)) (pl (mk-patch n 65 last 66))\n"
+    "             (st (if (fx> n 5) (fx- n 5) 0)))\n"
+    "        (and (fx= (bytes-find-byte p0 0 66) 0) (fx= (string-find p0 \"B\" 0) 0)\n"
+    "             (fx= (bytes-find-byte pm 0 66) mid) (fx= (string-find pm \"B\" 0) mid)\n"
+    "             (fx= (bytes-find-byte pl 0 66) last) (fx= (string-find pl \"B\" 0) last)\n"
+    "             (fx= (bytes-find-byte pl st 66) last) (fx= (string-find pl \"B\" st) last)\n"
+    "             (fx= (bytes-find-byte s0 st 66) -1) (fx= (string-find s0 \"B\" st) -1))))))\n"
+    "(def chk-c3-lp ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-c3-len n) (chk-c3-lp (fx+ n 1) lim) nil)))\n"))
+
+;; Part 2: Candidate 2 (i32-vec-mask-range, f64-vec-mul-add1, f64-vec-mask-filter op 0/1/2 + NaN) + Candidate 4 (mask-dot).
+(def- p6-suite-part2 () -> str
+  (cat
+    "(def bit-at ((m u8-vec) (i i64)) -> i64\n"
+    "  (fxand (fxshr (u8-vec-ref m (fxshr i 3)) (fxand i 7)) 1))\n"
+    "(def mk-i32-seq ((n i64)) -> i32-vec\n"
+    "  (let ((v (i32-vec-make n 0))) (mk-i32-lp v 0 n)))\n"
+    "(def mk-i32-lp ((v i32-vec) (i i64) (n i64)) -> i32-vec\n"
+    "  (if (fx>= i n) v (mk-i32-lp (i32-vec-set v i (fx- (fxmod (fx* i 7) 40) 20)) (fx+ i 1) n)))\n"
+    "(def chk-i32m-lp ((v i32-vec) (m u8-vec) (lo i64) (i i64) (cnt i64) (mn i64) (mx i64)) -> bool\n"
+    "  (if (fx>= i cnt) t\n"
+    "    (let* ((x (i32-vec-ref v (fx+ lo i)))\n"
+    "           (exp (if (and (fx>= x mn) (fx<= x mx)) 1 0)))\n"
+    "      (if (fx= (bit-at m i) exp) (chk-i32m-lp v m lo (fx+ i 1) cnt mn mx) nil))))\n"
+    "(def chk-i32m-len ((n i64)) -> bool\n"
+    "  (let* ((v (mk-i32-seq (fx+ n 5)))\n"
+    "         (lo (if (fx> n 2) 3 0))\n"
+    "         (m (i32-vec-mask-range v lo (fx+ lo n) -5 10)))\n"
+    "    (and (fx= (u8-vec-len m) (fxshr (fx+ n 7) 3))\n"
+    "         (chk-i32m-lp v m lo 0 n -5 10))))\n"
+    "(def chk-i32m-all ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-i32m-len n) (chk-i32m-all (fx+ n 1) lim) nil)))\n"
+    "(def mk-f64-seq ((n i64) (k i64)) -> f64-vec\n"
+    "  (let ((v (f64-vec-make n 0.0))) (mk-f64-lp v 0 n k)))\n"
+    "(def mk-f64-lp ((v f64-vec) (i i64) (n i64) (k i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v (mk-f64-lp (f64-vec-set v i (f64* 0.25 (f64 (fx- (fxmod (fx* i k) 33) 16)))) (fx+ i 1) n k)))\n"
+    "(def chk-ma1-lp ((a f64-vec) (b f64-vec) (r f64-vec) (alpha f64) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let ((exp (f64* (f64-vec-ref a i) (f64+ 1.0 (f64* alpha (f64-vec-ref b i))))))\n"
+    "      (if (f64= (f64-vec-ref r i) exp) (chk-ma1-lp a b r alpha (fx+ i 1) n) nil))))\n"
+    "(def chk-ma1-len ((n i64)) -> bool\n"
+    "  (let* ((a (mk-f64-seq n 5)) (b (mk-f64-seq n 11)) (r (f64-vec-mul-add1 a b -0.5)))\n"
+    "    (and (fx= (f64-vec-len r) n) (chk-ma1-lp a b r -0.5 0 n))))\n"
+    "(def chk-ma1-all ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-ma1-len n) (chk-ma1-all (fx+ n 1) lim) nil)))\n"
+    "(def chk-f64m-nan () -> bool\n"
+    "  (let* ((nanv (f64/ 0.0 0.0)) (infv (f64/ 1.0 0.0)) (ninf (f64- 0.0 infv))\n"
+    "         (fv (f64-vec-from-list (list -1.0 0.0 -0.0 1.0 2.0 3.0 nanv infv ninf 1.5 nanv 2.5 -0.5 4.0 0.5 1.0 5.0 6.0)))\n"
+    "         (ones (u8-vec-set (u8-vec-make 3 255) 2 3))\n"
+    "         (m-rng (f64-vec-mask-filter fv ones 0 0 0.0 2.0))\n"
+    "         (m-lt  (f64-vec-mask-filter fv ones 0 1 0.0 2.0))\n"
+    "         (m-gt  (f64-vec-mask-filter fv ones 0 2 1.0 0.0))\n"
+    "         ;; m-rng (0<=x<=2): idx 1,2,3,4,9,14,15 (NaN 6,10 false; Inf 7,8 false)\n"
+    "         ;; m-lt (x<2): idx 0,1,2,3,8,9,12,14,15 (NaN 6,10 false; 2.0 at 4 false)\n"
+    "         ;; m-gt (x>1): idx 4,5,7,9,11,13,16,17 (NaN 6,10 false; 1.0 at 3,15 false)\n"
+    "         (ok-r (and (fx= (bit-at m-rng 0) 0) (fx= (bit-at m-rng 1) 1) (fx= (bit-at m-rng 2) 1)\n"
+    "                    (fx= (bit-at m-rng 3) 1) (fx= (bit-at m-rng 4) 1) (fx= (bit-at m-rng 5) 0)\n"
+    "                    (fx= (bit-at m-rng 6) 0) (fx= (bit-at m-rng 7) 0) (fx= (bit-at m-rng 8) 0)\n"
+    "                    (fx= (bit-at m-rng 9) 1) (fx= (bit-at m-rng 10) 0) (fx= (bit-at m-rng 14) 1)))\n"
+    "         (ok-l (and (fx= (bit-at m-lt 0) 1) (fx= (bit-at m-lt 4) 0) (fx= (bit-at m-lt 6) 0)\n"
+    "                    (fx= (bit-at m-lt 7) 0) (fx= (bit-at m-lt 8) 1) (fx= (bit-at m-lt 10) 0)\n"
+    "                    (fx= (bit-at m-lt 12) 1) (fx= (bit-at m-lt 15) 1)))\n"
+    "         (ok-g (and (fx= (bit-at m-gt 3) 0) (fx= (bit-at m-gt 4) 1) (fx= (bit-at m-gt 5) 1)\n"
+    "                    (fx= (bit-at m-gt 6) 0) (fx= (bit-at m-gt 7) 1) (fx= (bit-at m-gt 8) 0)\n"
+    "                    (fx= (bit-at m-gt 9) 1) (fx= (bit-at m-gt 10) 0) (fx= (bit-at m-gt 11) 1)\n"
+    "                    (fx= (bit-at m-gt 13) 1) (fx= (bit-at m-gt 15) 0) (fx= (bit-at m-gt 16) 1)\n"
+    "                    (fx= (bit-at m-gt 17) 1))))\n"
+    "    (and ok-r ok-l ok-g)))\n"
+    "(def dot-ref ((a f64-vec) (b f64-vec) (m u8-vec) (lo i64) (i i64) (cnt i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i cnt) acc\n"
+    "    (let ((add (if (fx= (bit-at m i) 1) (f64* (f64-vec-ref a (fx+ lo i)) (f64-vec-ref b (fx+ lo i))) 0.0)))\n"
+    "      (dot-ref a b m lo (fx+ i 1) cnt (f64+ acc add)))))\n"
+    "(def chk-mdot-len ((n i64)) -> bool\n"
+    "  (let* ((a (mk-f64-seq (fx+ n 10) 3)) (b (mk-f64-seq (fx+ n 10) 7))\n"
+    "         (iv (mk-i32-seq (fx+ n 10)))\n"
+    "         (lo (if (fx> n 4) 4 0))\n"
+    "         (m0 (i32-vec-mask-range iv lo (fx+ lo n) -4 8))\n"
+    "         (m1 (f64-vec-mask-filter a m0 lo 2 -1.0 0.0))\n"
+    "         (got (f64-vec-mask-dot a b m1 lo))\n"
+    "         (exp (dot-ref a b m1 lo 0 n 0.0)))\n"
+    "    (let ((d (f64- got exp))) (and (f64< d 1e-9) (f64> d -1e-9)))))\n"))
+
+;; Part 3: Candidate 4 (frameless vec-sub across 6 families) + Candidate 5 (4x-unrolled hamming-rows) + entrypoints.
+(def- p6-suite-part3 () -> str
+  (cat
+    "(def chk-u8-sub ((n i64)) -> bool\n"
+    "  (let* ((v (u8-vec-make (fx+ n 10) 0)) (v (u8-fill-lp v 0 (fx+ n 10)))\n"
+    "         (s (vec-sub v 3 (fx+ 3 n))))\n"
+    "    (and (fx= (u8-vec-len s) n) (chk-u8-eq v s 3 0 n))))\n"
+    "(def u8-fill-lp ((v u8-vec) (i i64) (n i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v (u8-fill-lp (u8-vec-set v i (fxand (fx* i 37) 255)) (fx+ i 1) n)))\n"
+    "(def chk-u8-eq ((v u8-vec) (s u8-vec) (off i64) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t (if (fx= (u8-vec-ref v (fx+ off i)) (u8-vec-ref s i)) (chk-u8-eq v s off (fx+ i 1) n) nil)))\n"
+    "(def chk-vecx-all () -> bool\n"
+    "  (let* ((i64v (i64-vec-from-list (list 10 20 30 40 50 60 70 80 90 100)))\n"
+    "         (f64v (f64-vec-from-list (list 1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5)))\n"
+    "         (i32v (i32-vec-from-list (list -10 -5 0 5 10 15 20 25 30)))\n"
+    "         (f32v (f32-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))\n"
+    "         (boxv (vec 1 \"two\" 3 \"four\" 5 6))\n"
+    "         (si64 (vec-sub i64v 2 8)) (sf64 (vec-sub f64v 1 7))\n"
+    "         (si32 (vec-sub i32v 3 8)) (sf32 (vec-sub f32v 2 7))\n"
+    "         (sbox (vec-sub boxv 1 5))\n"
+    "         (s0 (vec-sub i64v 4 4)))\n"
+    "    (and (fx= (i64-vec-len si64) 6) (fx= (i64-vec-ref si64 0) 30) (fx= (i64-vec-ref si64 5) 80)\n"
+    "         (fx= (i64-vec-len s0) 0)\n"
+    "         (fx= (f64-vec-len sf64) 6) (f64= (f64-vec-ref sf64 0) 2.5) (f64= (f64-vec-ref sf64 5) 7.5)\n"
+    "         (fx= (i32-vec-len si32) 5) (fx= (i32-vec-ref si32 0) 5) (fx= (i32-vec-ref si32 4) 25)\n"
+    "         (fx= (f32-vec-len sf32) 5) (f64= (f32-vec-ref sf32 0) 3.0) (f64= (f32-vec-ref sf32 4) 7.0)\n"
+    "         (fx= (vec-len sbox) 4) (equal (vec-ref sbox 0) \"two\") (equal (vec-ref sbox 2) \"four\")\n"
+    "         (chk-u8-sub 0) (chk-u8-sub 1) (chk-u8-sub 15) (chk-u8-sub 16) (chk-u8-sub 64)\n"
+    "         (chk-u8-sub 65) (chk-u8-sub 300) (chk-u8-sub 2048) (chk-u8-sub 2049))))\n"
+    "(def pop8 ((x i64)) -> i64 (pop8-lp x 0))\n"
+    "(def pop8-lp ((x i64) (acc i64)) -> i64\n"
+    "  (if (fx= x 0) acc (pop8-lp (fxand x (fx- x 1)) (fx+ acc 1))))\n"
+    "(def ham-ref ((q u8-vec) (c u8-vec) (off i64) (i i64) (nb i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i nb) acc\n"
+    "    (ham-ref q c off (fx+ i 1) nb (fx+ acc (pop8 (fxxor (u8-vec-ref q i) (u8-vec-ref c (fx+ off i))))))))\n"
+    "(def chk-ham-nb ((nb i64)) -> bool\n"
+    "  (let* ((q (u8-fill-lp (u8-vec-make nb 0) 0 nb))\n"
+    "         (c (u8-fill-lp (u8-vec-make (fx* nb 4) 0) 0 (fx* nb 4)))\n"
+    "         (out (f64-vec-make 3 0.0))\n"
+    "         (out (u8-vec-hamming-rows q c nb 1 3 out)))\n"
+    "    (and (f64= (f64-vec-ref out 0) (f64 (ham-ref q c nb 0 nb 0)))\n"
+    "         (f64= (f64-vec-ref out 1) (f64 (ham-ref q c (fx* nb 2) 0 nb 0)))\n"
+    "         (f64= (f64-vec-ref out 2) (f64 (ham-ref q c (fx* nb 3) 0 nb 0))))))\n"
+    "(def chk-ham-lp ((nb i64) (lim i64)) -> bool\n"
+    "  (if (fx> nb lim) t (if (chk-ham-nb nb) (chk-ham-lp (fx+ nb 1) lim) nil)))\n"
+    "(def run-p6-pure () -> i64\n"
+    "  (if (and (chk-c1-lp 0 130) (chk-c1-len 256) (chk-c1-len 2048) (chk-c1-len 2049) (chk-c1-len 4096)\n"
+    "           (chk-c3-lp 0 160) (chk-c3-len 300) (chk-c3-len 4096)\n"
+    "           (chk-i32m-all 0 35) (chk-i32m-len 300)\n"
+    "           (chk-ma1-all 0 35) (chk-ma1-len 300)\n"
+    "           (chk-f64m-nan)\n"
+    "           (chk-mdot-len 0) (chk-mdot-len 7) (chk-mdot-len 64) (chk-mdot-len 130) (chk-mdot-len 300)\n"
+    "           (chk-vecx-all)\n"
+    "           (chk-ham-lp 1 135) (chk-ham-nb 300))\n"
+    "    1 0))\n"
+    "(def run-p6-sb () -> i64\n"
+    "  (if (and (chk-c1-lp 0 65) (chk-c1-len 300) (chk-c3-lp 0 65)\n"
+    "           (chk-i32m-len 65) (chk-ma1-len 65) (chk-f64m-nan)\n"
+    "           (chk-mdot-len 65) (chk-vecx-all) (chk-ham-nb 99))\n"
+    "    1 0))\n"))
+
+;; Minimal ESM harness for Node V8 to load and run the exported Wasm32 test entrypoint.
+(def- p6-wasm-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "if (!WebAssembly.validate(bytes)) throw new Error('validate failed');\n"
+    "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+    "const e = instance.exports;\n"
+    "if (e.alien_lib_init() !== 0) throw new Error('init failed');\n"
+    "const r = e.p6_run_all();\n"
+    "e.alien_lib_shutdown();\n"
+    "console.log('WASM_RES=' + r);\n"
+    "if (r !== 1n) process.exit(1);\n"))
+
+;; Run all P6-2 SIMD fastpath tests across x86-64, GC64K, sandbox mode 2, qemu-aarch64, Wasm32 Node V8, and Win64 COFF.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-rt-p6-simd"
+    (lambda ((dir str))
+      (let* ((core (cat (p6-suite-part1) (p6-suite-part2) (p6-suite-part3)))
+             (cli-aln (cat dir "/p6_cli.aln"))
+             (pure-aln (cat dir "/p6_pure.aln"))
+             (lib-aln (cat dir "/p6_lib.aln"))
+             (wasm-js (cat dir "/run_wasm.mjs"))
+             (bin-x64 (cat dir "/p6.x64"))
+             (bin-a64 (cat dir "/p6.a64"))
+             (obj-win (cat dir "/p6_win.obj"))
+             (obj-wasm (cat dir "/p6.wasm"))
+             (obj-wasm-ns (cat dir "/p6_nosimd.wasm"))
+             (_ (write-file cli-aln (cat core "(def main () -> i64 !io (let ((r (run-p6-pure))) (print (if (fx= r 1) \"OK_P6_SIMD\" \"FAIL_P6_SIMD\")) (if (fx= r 1) 0 1)))\n")))
+             (_ (write-file pure-aln core))
+             (_ (write-file lib-aln (cat core "(export-c \"p6_run_all\" run-p6-pure () -> i64)\n")))
+             (_ (write-file wasm-js (p6-wasm-js)))
+             (st (cons 0 0))
+             ;; 1. x86-64 -O2 standalone + GC64K
+             (bx64 (p6-run "build x64" (list "./build/alien" "-O2" "--file" cli-aln "--out-elf" bin-x64)))
+             (st (p6-chk st "x86-64 -O2 build" (fx= (nth 0 bx64) 0)))
+             (rx64 (if (fx= (nth 0 bx64) 0) (p6-run "run x64" (list bin-x64 "--call" "main")) (list 1 "" "")))
+             (st (p6-chk st "x86-64 live parity (all 5 P6-2 candidates)"
+                   (and (fx= (nth 0 rx64) 0) (equal (s/trim (nth 1 rx64)) "OK_P6_SIMD\n0"))))
+             (rgc (if (fx= (nth 0 bx64) 0) (p6-run "run gc64k" (list bin-x64 "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
+             (st (p6-chk st "x86-64 GC64K nursery-overflow slow path"
+                   (and (fx= (nth 0 rgc) 0) (equal (s/trim (nth 1 rgc)) "OK_P6_SIMD\n0"))))
+             ;; 2. Sandbox mode 2
+             (rsb (p6-run "sandbox mode 2"
+                    (list "./build/alien" "--compiler" "./build/alien-compiler" "--sandbox"
+                          "--max-steps" "50000000" "--max-bytes" "67108864"
+                          "--jit-aln" pure-aln "--run" "run-p6-sb")))
+             (st (p6-chk st "sandbox mode 2 parity"
+                   (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "1"))))
+             ;; 3. AArch64 ELF + live qemu-aarch64
+             (ba64 (p6-run "build a64" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" cli-aln "--out-elf" bin-a64)))
+             (st (p6-chk st "aarch64-linux -O2 ELF build" (fx= (nth 0 ba64) 0)))
+             (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
+             (st (if (and (fx= (nth 0 ba64) 0) (stringp qemu) (sh/exec-p qemu))
+                   (let ((rq (p6-run "qemu a64" (list qemu bin-a64 "--call" "main"))))
+                     (p6-chk st "aarch64-linux live parity under qemu-aarch64"
+                       (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_P6_SIMD\n0"))))
+                   (progn (print "  [SKIP] qemu-aarch64 not found") st)))
+             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with --no-experimental-wasm-simd)
+             (bwasm (p6-run "build wasm32" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--file" lib-aln "--out-obj" obj-wasm)))
+             (st (p6-chk st "wasm32-unknown-unknown --lib build" (fx= (nth 0 bwasm) 0)))
+             (node (sh/which "node"))
+             (st (if (and (fx= (nth 0 bwasm) 0) (not (null node)))
+                   (let ((rn (p6-run "node wasm32" (list node wasm-js obj-wasm))))
+                     (p6-chk st "wasm32 live parity under Node V8"
+                       (and (fx= (nth 0 rn) 0) (equal (s/trim (nth 1 rn)) "WASM_RES=1"))))
+                   (progn (print "  [SKIP] node not found") st)))
+             (bwasm-ns (p6-run "build wasm32 no-simd" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-no-simd" "--file" lib-aln "--out-obj" obj-wasm-ns)))
+             (st (p6-chk st "wasm32-unknown-unknown --wasm-no-simd --lib build" (fx= (nth 0 bwasm-ns) 0)))
+             (st (if (and (fx= (nth 0 bwasm-ns) 0) (not (null node)))
+                   (let ((rn2 (p6-run "node wasm32 no-simd" (list node "--no-experimental-wasm-simd" wasm-js obj-wasm-ns))))
+                     (p6-chk st "wasm32 --wasm-no-simd live parity under node --no-experimental-wasm-simd"
+                       (and (fx= (nth 0 rn2) 0) (equal (s/trim (nth 1 rn2)) "WASM_RES=1"))))
+                   (progn (print "  [SKIP] node not found") st)))
+             ;; 5. Win64 COFF --lib build
+             (bwin (p6-run "build win64" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" obj-win)))
+             (st (p6-chk st "x86-64-pc-windows-msvc --lib COFF build" (fx= (nth 0 bwin) 0))))
+        (print (cat "=== rt_p6_simd_fastpath_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+        (if (fx= (cdr st) 0) 0 1)))))
