@@ -1929,25 +1929,10 @@ export function xaBeWasmSysConst(nm: unknown): unknown {
 
 /** Format a user-facing diagnostic for an unsupported syscall on wasm32. */
 export function xaBeWasmUnsupSysMsg(nm: unknown, wasi: unknown): unknown {
-  if ((al_equal(nm, "openat") ||
-    al_equal(nm, "open") ||
-    al_equal(nm, "statx") ||
-    al_equal(nm, "newfstatat") ||
-    al_equal(nm, "fstat") ||
-    al_equal(nm, "stat") ||
-    al_equal(nm, "lstat") ||
-    al_equal(nm, "unlinkat") ||
-    al_equal(nm, "unlink") ||
-    al_equal(nm, "mkdirat") ||
-    al_equal(nm, "mkdir") ||
-    al_equal(nm, "renameat") ||
-    al_equal(nm, "rename") ||
-    al_equal(nm, "getdents64") ||
-    al_equal(nm, "readlinkat") ||
-    al_equal(nm, "getcwd") ||
-    al_equal(nm, "ftruncate") ||
-    al_equal(nm, "fallocate") ||
-    al_equal(nm, "lseek"))) {
+  if (al_truthy(xaSetHas(
+    nm,
+    " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek "
+  ))) {
     return ("unsupported on " + (al_truthy(wasi) ? "wasm32-wasi" : "wasm32") + ": filesystem access (" + (al_equal(nm, "openat") ? "open" : (al_equal(nm, "statx") ? "stat" : nm)) + ")");
   } else {
     return ("unsupported on wasm32: syscall " + nm);

@@ -182,14 +182,7 @@ func xaDwlParamName(p any) any {
 // already resolved there; a refinement keeps the base type at its head).
 func xaDwlF64TypeP(ty any) any {
 	if stringp(ty) {
-		return (alEqual(ty, "f64") ||
-			alEqual(ty, "f32") ||
-			alEqual(ty, "f64x2") ||
-			alEqual(ty, "f32x4") ||
-			alEqual(ty, "i64x2") ||
-			alEqual(ty, "i32x4") ||
-			alEqual(ty, "i16x8") ||
-			alEqual(ty, "i8x16"))
+		return xaSetHas(ty, " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 ")
 	} else if symbolp(ty) {
 		return xaDwlF64TypeP(alStr(ty))
 	} else if pairp(ty) {

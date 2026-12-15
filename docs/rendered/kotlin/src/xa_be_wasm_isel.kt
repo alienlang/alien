@@ -2101,25 +2101,10 @@ fun xaBeWasmSysConst(nm: Any?): Any? {
 
 // Format a user-facing diagnostic for an unsupported syscall on wasm32.
 fun xaBeWasmUnsupSysMsg(nm: Any?, wasi: Any?): Any? {
-    if (nm == "openat" ||
-        nm == "open" ||
-        nm == "statx" ||
-        nm == "newfstatat" ||
-        nm == "fstat" ||
-        nm == "stat" ||
-        nm == "lstat" ||
-        nm == "unlinkat" ||
-        nm == "unlink" ||
-        nm == "mkdirat" ||
-        nm == "mkdir" ||
-        nm == "renameat" ||
-        nm == "rename" ||
-        nm == "getdents64" ||
-        nm == "readlinkat" ||
-        nm == "getcwd" ||
-        nm == "ftruncate" ||
-        nm == "fallocate" ||
-        nm == "lseek") {
+    if ((xaSetHas(
+        nm,
+        " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek "
+    )) != null) {
         return "unsupported on " + (if (wasi != null) "wasm32-wasi" else "wasm32") + ": filesystem access (" + run {
             when {
                 nm == "openat" -> {
