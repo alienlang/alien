@@ -1115,6 +1115,9 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
       const ext1 = (al_eq(fstore1, fstoreM) ? ext : [fit61M, allocM, fstore1]);
       const accKeep = xaAirOptLSrAcc(insts, i, ins_2, acc, chg, subChg_2);
       const nchgKeep = (al_truthy(chg) ? chg : subChg_2);
+      const dty0 = ((c0 === 108n) ? xaAirVParamType(head(dsts)) : "");
+      const dty = (stringp(dty0) ? dty0 : al_str(dty0));
+      const isI64 = al_equal(dty, "i64");
       if ((c0 === 104n)) {
         return xaAirOptLSrHigh(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, op, opstr, c2, args, facts, isrc, attrs, ins_2, subChg_2, fit61M, allocM, fstore1);
       } else if ((!(c0 === 108n))) {
@@ -1130,17 +1133,16 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
         pairp(args) &&
         pairp(tail(args)) &&
         al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")))) {
-        const ndef = mapPut(defM, d0, [sym("tag"), nth(0n, args), xaAirVOpArg1(nth(1n, args))]);
-        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, ndef, subst, ext1, tmpId, accKeep, nchgKeep);
+        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, mapPut(defM, d0, [sym("tag"), nth(0n, args), xaAirVOpArg1(nth(1n, args))]), subst, ext1, tmpId, accKeep, nchgKeep);
       } else if (((c2 === 108n) &&
         al_equal(opstr, "l.load") &&
         (!(fstore1 === null)) &&
-        al_equal(al_str(xaAirVParamType(head(dsts))), "f64") &&
+        al_equal(dty, "f64") &&
         pairp(args))) {
         return xaAirOptLSrF64Load(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, args, ins_2, fit61M, fstore1);
       } else if (((c2 === 108n) &&
+        al_truthy(isI64) &&
         al_equal(opstr, "l.load") &&
-        al_truthy(xaAirVTypeIsP(xaAirVParamType(head(dsts)), "i64")) &&
         pairp(tail(tail(args))) &&
         al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, [mapPut(fit61M, d0, true), allocM, fstore1], tmpId, accKeep, nchgKeep);
@@ -1149,25 +1151,24 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
         const lxf = ((lxf0 === null) ? xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) : lxf0);
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, ((lxf === null) ? accKeep : xaAirOptLSrAcc(insts, i, lxf, acc, chg, true)), (al_truthy(nchgKeep) ? nchgKeep : al_bool((!(lxf === null)))));
       } else if (((c2 === 117n) &&
-        al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
+        al_truthy(isI64) &&
         (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem") || al_equal(opstr, "l.umulh")) &&
         pairp(args) &&
         pairp(tail(args)) &&
-        al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64"))) {
+        al_truthy(xaAirVTypeIsP(xaAirVOpType(nth(0n, args), valtbl), "i64")))) {
         return xaAirOptLSrUnsignedDivrem(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc, attrs, fit61M, allocM, fstore1);
       } else if (((c2 === 115n) &&
-        al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
+        al_truthy(isI64) &&
         (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem")) &&
         pairp(args) &&
         pairp(tail(args)) &&
-        al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64"))) {
+        al_truthy(xaAirVTypeIsP(xaAirVOpType(nth(0n, args), valtbl), "i64")))) {
         return xaAirOptLSrSignedDivrem(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc, attrs, fit61M, allocM, fstore1);
-      } else if ((al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
-        pairp(args) &&
-        pairp(tail(args)) &&
-        al_truthy(xaAirOptLBinOpP(opstr)))) {
+      } else if ((al_truthy(isI64) && pairp(args) && pairp(tail(args)) && al_truthy(xaAirOptLBinOpP(opstr)))) {
         return xaAirOptLSrBinop(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc, attrs, ins_2, fit61M, allocM, fstore1);
-      } else if (((al_equal(opstr, "l.add.ovf") || al_equal(opstr, "l.sub.ovf") || al_equal(opstr, "l.mul.ovf")) &&
+      } else if (((olen === 9n) &&
+        ((c2 === 97n) || (c2 === 115n) || (c2 === 109n)) &&
+        (al_equal(opstr, "l.add.ovf") || al_equal(opstr, "l.sub.ovf") || al_equal(opstr, "l.mul.ovf")) &&
         pairp(args) &&
         pairp(tail(args)))) {
         return xaAirOptLSrOverflow(
@@ -1205,20 +1206,15 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
         pairp(tail(args)) &&
         pairp(tail(tail(args))))) {
         return xaAirOptLSrSelect(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, ins_2, fit61M, allocM, fstore1);
-      } else if (((c2 === 122n) &&
-        al_equal(opstr, "l.zext") &&
-        al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
-        pairp(args))) {
+      } else if (((c2 === 122n) && al_truthy(isI64) && al_equal(opstr, "l.zext") && pairp(args))) {
         return xaAirOptLSrZext(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, facts, isrc, attrs, fit61M, allocM, fstore1);
-      } else if (((c2 === 115n) &&
-        al_equal(opstr, "l.sext") &&
-        al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
-        pairp(args))) {
+      } else if (((c2 === 115n) && al_truthy(isI64) && al_equal(opstr, "l.sext") && pairp(args))) {
         return xaAirOptLSrSext(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep, d0, args, fit61M, allocM, fstore1);
-      } else if ((al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
+      } else if (((olen === 5n) &&
+        al_truthy(isI64) &&
         pairp(args) &&
         (al_equal(opstr, "l.ctz") || al_equal(opstr, "l.not")))) {
-        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, mapPut(defM, d0, [(al_equal(opstr, "l.ctz") ? sym("ctz") : sym("not")), nth(0n, args)]), subst, ext1, tmpId, accKeep, nchgKeep);
+        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, mapPut(defM, d0, [((c2 === 99n) ? sym("ctz") : sym("not")), nth(0n, args)]), subst, ext1, tmpId, accKeep, nchgKeep);
       } else {
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep);
       }

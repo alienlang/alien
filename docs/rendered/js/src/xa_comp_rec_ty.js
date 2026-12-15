@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 244 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4560,74 +4560,47 @@ function xaAirR1PropBparams(blocks, b, nb, inM, swM) {
   }
 }
 
-/** Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`). */
+/** Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`). */
 // local
-function xaAirR1UcntBargs(as, ucnt, bm) {
-  if ((as === null)) {
-    return cons(ucnt, bm);
-  } else {
-    const a = head(as);
-    if (al_eq(xaAirVOpTag(a), sym("var"))) {
-      const v = xaAirVOpArg1(a);
-      const c = (ucnt.get(v) ?? null);
-      return xaAirR1UcntBargs(tail(as), mapPut(ucnt, v, ((c === null) ? 1n : 2n)), mapPut(bm, v, true));
-    } else {
-      return xaAirR1UcntBargs(tail(as), ucnt, bm);
-    }
-  }
-}
-
-// local
-function xaAirR1UcntOps(as, ucnt, bm) {
-  if ((as === null)) {
-    return cons(ucnt, bm);
-  } else {
-    const a = head(as);
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} curB @param {bigint} i @param {bigint} ni @param {ReadonlyMap<unknown, unknown>} ucnt @param {ReadonlyMap<unknown, unknown>} bm @param {ReadonlyMap<unknown, unknown>} buseM @unique ucnt: !map, bm: !map, buseM: !map */
+function xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, tm, wl, ucnt, bm, buseM) {
+  if (pairp(wl)) {
+    const a = head(wl);
+    const rem = tail(wl);
     const tg = xaAirVOpTag(a);
     if (al_eq(tg, sym("var"))) {
       const v = xaAirVOpArg1(a);
       const c = (ucnt.get(v) ?? null);
-      return xaAirR1UcntOps(tail(as), mapPut(ucnt, v, ((c === null) ? 1n : 2n)), mapPut(bm, v, true));
+      return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, tm, rem, mapPut(ucnt, v, ((c === null) ? 1n : 2n)), mapPut(bm, v, true), buseM);
     } else if (al_eq(tg, sym("blk-ref"))) {
-      const r = xaAirR1UcntBargs(xaAirVOpArg2(a), ucnt, bm);
-      return xaAirR1UcntOps(tail(as), head(r), tail(r));
+      const ba = xaAirVOpArg2(a);
+      return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, tm, ((rem === null) ? ba : xaRevPrepend(ba, rem)), ucnt, bm, buseM);
     } else if (al_eq(tg, sym("sw-arm"))) {
       const br = xaAirVOpArg2(a);
-      const r = (
-        al_eq(xaAirVOpTag(br), sym("blk-ref"))
-          ? xaAirR1UcntBargs(xaAirVOpArg2(br), ucnt, bm)
-          : cons(ucnt, bm)
-      );
-      return xaAirR1UcntOps(tail(as), head(r), tail(r));
+      const ba = (al_eq(xaAirVOpTag(br), sym("blk-ref")) ? xaAirVOpArg2(br) : null);
+      return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, tm, ((ba === null) ? rem : ((rem === null) ? ba : xaRevPrepend(ba, rem))), ucnt, bm, buseM);
     } else {
-      return xaAirR1UcntOps(tail(as), ucnt, bm);
+      return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, tm, rem, ucnt, bm, buseM);
+    }
+  } else if ((i < ni)) {
+    return xaAirR1UcntU(blocks, b, nb, curB, insts, al_wrap((i + 1n)), ni, tm, xaAirInstArgs(al_vec_ref(insts, i)), ucnt, bm, buseM);
+  } else if ((!(tm === null))) {
+    return xaAirR1UcntU(blocks, b, nb, curB, insts, i, ni, null, xaAirTermArgs(tm), ucnt, bm, buseM);
+  } else {
+    const bmOut = ((curB >= 0n) ? mapPut(buseM, curB, bm) : buseM); // !unique
+    if ((b >= nb)) {
+      return cons(ucnt, bmOut);
+    } else {
+      const blk = al_vec_ref(blocks, b);
+      const nis = xaAirBlkInsts(blk);
+      return xaAirR1UcntU(blocks, al_wrap((b + 1n)), nb, b, nis, 0n, al_len(nis), xaAirBlkTerm(blk), null, ucnt, new Map(), bmOut);
     }
   }
 }
 
-// local
-/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
-function xaAirR1UcntInsts(insts, i, n, ucnt, bm) {
-  if ((i >= n)) {
-    return cons(ucnt, bm);
-  } else {
-    const r = xaAirR1UcntOps(xaAirInstArgs(al_vec_ref(insts, i)), ucnt, bm);
-    return xaAirR1UcntInsts(insts, al_wrap((i + 1n)), n, head(r), tail(r));
-  }
-}
-
-/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {ReadonlyMap<unknown, unknown>} ucnt @param {ReadonlyMap<unknown, unknown>} buseM @unique ucnt: !map, buseM: !map */
 function xaAirR1UcntBlks(blocks, b, nb, ucnt, buseM) {
-  if ((b >= nb)) {
-    return cons(ucnt, buseM);
-  } else {
-    const blk = al_vec_ref(blocks, b);
-    const insts = xaAirBlkInsts(blk);
-    const tm = xaAirBlkTerm(blk);
-    const r0 = xaAirR1UcntInsts(insts, 0n, al_len(insts), ucnt, new Map());
-    const r1 = ((tm === null) ? r0 : xaAirR1UcntOps(xaAirTermArgs(tm), head(r0), tail(r0)));
-    return xaAirR1UcntBlks(blocks, al_wrap((b + 1n)), nb, head(r1), mapPut(buseM, b, tail(r1)));
-  }
+  return xaAirR1UcntU(blocks, b, nb, -1n, null, 0n, 0n, null, null, ucnt, new Map(), buseM);
 }
 
 /**

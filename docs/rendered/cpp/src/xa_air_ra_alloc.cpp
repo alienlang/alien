@@ -2392,40 +2392,92 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
 /// whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
 /// none.
-[[nodiscard]] AlVal xa_air_ra_lx_reloc_pick(auto cands, auto q, auto v, auto vrs, auto vcm, auto active, auto pm, auto used, auto used_only) {
+/// Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+/// When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
+[[nodiscard]] int64_t xa_air_ra_lx_reloc_pick(auto cands, int64_t q, int64_t vs, auto vrs, int64_t vcm, auto active, auto pm, int64_t used, auto used_only, int64_t best_u) {
   if (al_is_null(cands)) {
-    return int64_t{-1};
+    return best_u;
   } else {
     const auto r = al_head(cands);
-    if ((!(r == q)) &&
-      ((vcm & al_shl(int64_t{1}, r)) == int64_t{0}) &&
-      ((!al_truthy(used_only)) || (!((used & al_shl(int64_t{1}, r)) == int64_t{0}))) &&
-      (al_vec_ref(pm, r) < al_at_c<2>(v)) &&
-      al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs))) {
-      return r;
+    const auto bit = al_shl(int64_t{1}, r);
+    if ((r == q) || (!((vcm & bit) == int64_t{0}))) {
+      return xa_air_ra_lx_reloc_pick(
+        al_tail(cands),
+        q,
+        vs,
+        vrs,
+        vcm,
+        active,
+        pm,
+        used,
+        used_only,
+        best_u
+      );
     } else {
-      return xa_air_ra_lx_reloc_pick(al_tail(cands), q, v, vrs, vcm, active, pm, used, used_only);
+      const auto is_u = (!((used & bit) == int64_t{0}));
+      if (al_truthy(is_u)) {
+        if ((al_vec_ref(pm, r) < vs) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs))) {
+          return r;
+        } else {
+          return xa_air_ra_lx_reloc_pick(
+            al_tail(cands),
+            q,
+            vs,
+            vrs,
+            vcm,
+            active,
+            pm,
+            used,
+            used_only,
+            best_u
+          );
+        }
+      } else if (al_truthy(used_only) || (best_u >= int64_t{0})) {
+        return xa_air_ra_lx_reloc_pick(
+          al_tail(cands),
+          q,
+          vs,
+          vrs,
+          vcm,
+          active,
+          pm,
+          used,
+          used_only,
+          best_u
+        );
+      } else if ((al_vec_ref(pm, r) < vs) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs))) {
+        return xa_air_ra_lx_reloc_pick(al_tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, r);
+      } else {
+        return xa_air_ra_lx_reloc_pick(
+          al_tail(cands),
+          q,
+          vs,
+          vrs,
+          vcm,
+          active,
+          pm,
+          used,
+          used_only,
+          best_u
+        );
+      }
     }
   }
 }
 
 /// Read-only relocation target search taking `active` and `pm` directly.
 // local
-[[nodiscard]] int64_t xa_air_ra_lx_reloc_target_u(auto ent, auto q, auto cx, auto active, auto pm, int64_t used) {
+[[nodiscard]] int64_t xa_air_ra_lx_reloc_target_u(auto ent, int64_t q, auto cx, auto active, auto pm, int64_t used) {
   const auto v = al_tail(al_tail(ent));
+  const auto vs = al_at_c<2>(v);
   const auto code = xa_air_ra_lx_cand_code(v, al_at_c<3>(cx));
-  if (al_is_null(code) || (al_at_c<2>(v) < int64_t{0})) {
+  if (al_is_null(code) || (vs < int64_t{0})) {
     return int64_t{-1};
   } else {
     const auto vc = al_vec_ref(al_at_c<6>(cx), code);
     const auto vrs = al_head(al_tail(ent));
     const auto vcm = al_if(((code == int64_t{1}) && al_has(al_at_c<13>(cx), xa_air_ra_iv_class(v))), [&]() { return (xa_air_ra_lx_clob_mask(v, cx) | al_at_c<0>(al_at_c<7>(cx))); }, [&]() { return xa_air_ra_lx_clob_mask(v, cx); });
-    const auto r = xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, true);
-    if (r >= int64_t{0}) {
-      return r;
-    } else {
-      return xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, nullptr);
-    }
+    return xa_air_ra_lx_reloc_pick(vc, q, vs, vrs, vcm, active, pm, used, nullptr, int64_t{-1});
   }
 }
 

@@ -2528,14 +2528,15 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
                 }
             }
         }
-        val ptrM0 = xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl)
+        val ptrM0 = if (refSrc == null) ptrM0a else xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl)
         val addM0 = if (!(hasAdd != null) || keepAdd != null) addM else xaAirOptDpKeepVl(addM)
-        val srng1 = if (one != null && dty == "i64") xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) else srng
-        val dpEx = if (one != null && dty == "i64") xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) else null
+        val isI64 = (one != null && dty == "i64")
+        val srng1 = if (isI64 != null) xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) else srng
+        val dpEx = if (isI64 != null) xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) else null
         val ptrM1a = if (dpEx == null) ptrM0 else dpEx.first
-        val ptrM1 = if (one != null) xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a) else ptrM1a
+        val ptrM1 = if (isI64 != null || (one != null && dty == "val" && op == "l.fix.word")) xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a) else ptrM1a
         val srng2 = if (dpEx == null) srng1 else dpEx.second
-        val fsub = xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0)
+        val fsub = if (isI64 != null && facts == null && attrs == null) xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0) else null
         val keepAcc = run {
             when {
                 chg != null -> {

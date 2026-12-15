@@ -1637,31 +1637,45 @@ function xaAirRaLxFitsAllP(occ, rs) {
  * First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
  * whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
  * none.
+ * Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+ * When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
  */
-function xaAirRaLxRelocPick(cands, q, v, vrs, vcm, active, pm, used, usedOnly) {
+/** @param {bigint} q @param {bigint} vs @param {bigint} vcm @param {bigint} used @param {bigint} bestU @returns {bigint} */
+function xaAirRaLxRelocPick(cands, q, vs, vrs, vcm, active, pm, used, usedOnly, bestU) {
   if ((cands === null)) {
-    return -1n;
+    return bestU;
   } else {
     const r = head(cands);
-    if (((!(r === q)) &&
-      ((vcm & al_wrap((1n << (r & 63n)))) === 0n) &&
-      ((!al_truthy(usedOnly)) || (!((used & al_wrap((1n << (r & 63n)))) === 0n))) &&
-      (al_vec_ref(pm, r) < al_vec_ref(v, 2n)) &&
-      al_truthy(xaAirRaLxFitsAllP(al_vec_ref(active, r), vrs)))) {
-      return r;
+    const bit = al_wrap((1n << (r & 63n)));
+    if (((r === q) || (!((vcm & bit) === 0n)))) {
+      return xaAirRaLxRelocPick(tail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU);
     } else {
-      return xaAirRaLxRelocPick(tail(cands), q, v, vrs, vcm, active, pm, used, usedOnly);
+      const isU = al_bool((!((used & bit) === 0n)));
+      if (al_truthy(isU)) {
+        if (((al_vec_ref(pm, r) < vs) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(active, r), vrs)))) {
+          return r;
+        } else {
+          return xaAirRaLxRelocPick(tail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU);
+        }
+      } else if ((al_truthy(usedOnly) || (bestU >= 0n))) {
+        return xaAirRaLxRelocPick(tail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU);
+      } else if (((al_vec_ref(pm, r) < vs) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(active, r), vrs)))) {
+        return xaAirRaLxRelocPick(tail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, r);
+      } else {
+        return xaAirRaLxRelocPick(tail(cands), q, vs, vrs, vcm, active, pm, used, usedOnly, bestU);
+      }
     }
   }
 }
 
 /** Read-only relocation target search taking `active` and `pm` directly. */
 // local
-/** @param {bigint} used @returns {bigint} */
+/** @param {bigint} q @param {bigint} used @returns {bigint} */
 function xaAirRaLxRelocTargetU(ent, q, cx, active, pm, used) {
   const v = tail(tail(ent));
+  const vs = al_vec_ref(v, 2n);
   const code = xaAirRaLxCandCode(v, al_vec_ref(cx, 3n));
-  if (((code === null) || (al_vec_ref(v, 2n) < 0n))) {
+  if (((code === null) || (vs < 0n))) {
     return -1n;
   } else {
     const vc = al_vec_ref(al_vec_ref(cx, 6n), code);
@@ -1671,12 +1685,7 @@ function xaAirRaLxRelocTargetU(ent, q, cx, active, pm, used) {
         ? (xaAirRaLxClobMask(v, cx) | al_vec_ref(al_vec_ref(cx, 7n), 0n))
         : xaAirRaLxClobMask(v, cx)
     );
-    const r = xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, true);
-    if ((r >= 0n)) {
-      return r;
-    } else {
-      return xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, null);
-    }
+    return xaAirRaLxRelocPick(vc, q, vs, vrs, vcm, active, pm, used, null, -1n);
   }
 }
 

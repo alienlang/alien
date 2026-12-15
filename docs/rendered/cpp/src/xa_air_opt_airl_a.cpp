@@ -1772,6 +1772,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto ext1 = al_if(al_eq(fstore1, fstore_m), [&]() { return ext; }, [&]() { return al_list(fit61_m, alloc_m, fstore1); });
       const auto acc_keep = xa_air_opt_l_sr_acc(insts, i, ins_2, acc, chg, sub_chg_2);
       const auto nchg_keep = al_or(chg, [&]() -> AlVal { return sub_chg_2; });
+      const auto dty0 = al_if((c0 == int64_t{108}), [&]() { return xa_air_v_param_type(al_head(dsts)); }, [&]() { return ""; });
+      const auto dty = al_if(al_is_str(dty0), [&]() { return dty0; }, [&]() { return al_str(dty0); });
+      const auto is_i64 = al_equal(dty, "i64");
       if (c0 == int64_t{104}) {
         return xa_air_opt_l_sr_high(
           insts,
@@ -1911,11 +1914,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
         al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i"))) {
-        const auto ndef = al_put(def_m, d0, al_list(
-          al_sym("tag"),
-          al_nth(int64_t{0}, args),
-          xa_air_v_op_arg1(al_nth(int64_t{1}, args))
-        ));
         return xa_air_opt_l_sr_insts(
           insts,
           al_fx_add(i, int64_t{1}),
@@ -1926,7 +1924,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           ci64_m,
           cb1_m,
           not_b1_m,
-          ndef,
+          al_put(def_m, d0, al_list(
+            al_sym("tag"),
+            al_nth(int64_t{0}, args),
+            xa_air_v_op_arg1(al_nth(int64_t{1}, args))
+          )),
           subst,
           ext1,
           tmp_id,
@@ -1936,7 +1938,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else if ((c2 == int64_t{108}) &&
         al_equal(opstr, "l.load") &&
         (!al_is_null(fstore1)) &&
-        al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "f64") &&
+        al_equal(dty, "f64") &&
         al_is_pair(args)) {
         return xa_air_opt_l_sr_f64_load(
           insts,
@@ -1963,8 +1965,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           fstore1
         );
       } else if ((c2 == int64_t{108}) &&
+        al_truthy(is_i64) &&
         al_equal(opstr, "l.load") &&
-        al_truthy(xa_air_v_type_is_p(xa_air_v_param_type(al_head(dsts)), "i64")) &&
         al_is_pair(al_tail(al_tail(args))) &&
         al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))) {
         return xa_air_opt_l_sr_insts(
@@ -2005,11 +2007,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_or(nchg_keep, [&]() -> AlVal { return (!al_is_null(lxf)); })
         );
       } else if ((c2 == int64_t{117}) &&
-        al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
+        al_truthy(is_i64) &&
         (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem") || al_equal(opstr, "l.umulh")) &&
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
-        al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64")) {
+        al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "i64"))) {
         return xa_air_opt_l_sr_unsigned_divrem(
           insts,
           i,
@@ -2040,11 +2042,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           fstore1
         );
       } else if ((c2 == int64_t{115}) &&
-        al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
+        al_truthy(is_i64) &&
         (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem")) &&
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
-        al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64")) {
+        al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl), "i64"))) {
         return xa_air_opt_l_sr_signed_divrem(
           insts,
           i,
@@ -2074,7 +2076,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           alloc_m,
           fstore1
         );
-      } else if (al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
+      } else if (al_truthy(is_i64) &&
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
         al_truthy(xa_air_opt_l_bin_op_p(opstr))) {
@@ -2108,7 +2110,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           alloc_m,
           fstore1
         );
-      } else if ((al_equal(opstr, "l.add.ovf") ||
+      } else if ((olen == int64_t{9}) &&
+        ((c2 == int64_t{97}) || (c2 == int64_t{115}) || (c2 == int64_t{109})) &&
+        (al_equal(opstr, "l.add.ovf") ||
           al_equal(opstr, "l.sub.ovf") ||
           al_equal(opstr, "l.mul.ovf")) &&
         al_is_pair(args) &&
@@ -2199,10 +2203,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           alloc_m,
           fstore1
         );
-      } else if ((c2 == int64_t{122}) &&
-        al_equal(opstr, "l.zext") &&
-        al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
-        al_is_pair(args)) {
+      } else if ((c2 == int64_t{122}) && al_truthy(is_i64) && al_equal(opstr, "l.zext") && al_is_pair(args)) {
         return xa_air_opt_l_sr_zext(
           insts,
           i,
@@ -2231,10 +2232,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           alloc_m,
           fstore1
         );
-      } else if ((c2 == int64_t{115}) &&
-        al_equal(opstr, "l.sext") &&
-        al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
-        al_is_pair(args)) {
+      } else if ((c2 == int64_t{115}) && al_truthy(is_i64) && al_equal(opstr, "l.sext") && al_is_pair(args)) {
         return xa_air_opt_l_sr_sext(
           insts,
           i,
@@ -2257,7 +2255,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           alloc_m,
           fstore1
         );
-      } else if (al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
+      } else if ((olen == int64_t{5}) &&
+        al_truthy(is_i64) &&
         al_is_pair(args) &&
         (al_equal(opstr, "l.ctz") || al_equal(opstr, "l.not"))) {
         return xa_air_opt_l_sr_insts(
@@ -2270,10 +2269,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           ci64_m,
           cb1_m,
           not_b1_m,
-          al_put(def_m, d0, al_list(
-            (al_equal(opstr, "l.ctz") ? al_sym("ctz") : al_sym("not")),
-            al_nth(int64_t{0}, args)
-          )),
+          al_put(def_m, d0, al_list(((c2 == int64_t{99}) ? al_sym("ctz") : al_sym("not")), al_nth(int64_t{0}, args))),
           subst,
           ext1,
           tmp_id,

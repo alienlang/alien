@@ -1555,29 +1555,42 @@ pub fn xa_air_ra_lx_fits_all_p(occ: Val, rs: Val) -> Val {
 /// First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
 /// whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
 /// none.
-pub fn xa_air_ra_lx_reloc_pick(cands: Val, q: Val, v: Val, vrs: Val, vcm: Val, active: Val, pm: Val, used: Val, used_only: Val) -> Val {
+/// Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+/// When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
+pub fn xa_air_ra_lx_reloc_pick(cands: Val, q: i64, vs: i64, vrs: Val, vcm: i64, active: Val, pm: Val, used: i64, used_only: Val, best_u: i64) -> i64 {
     if cands.is_none() {
-        -1
+        best_u
     } else {
         let r = head(cands);
-        if ((!(r == q)) &&
-            ((vcm & al_wrap((1 << (r & 63)))) == 0) &&
-            ((!al_truthy(&(used_only))) || (!((used & al_wrap((1 << (r & 63)))) == 0))) &&
-            (al_vec_ref(pm, r) < v[2]) &&
-            al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs)))) {
-            r
+        let bit = al_wrap((1 << (r & 63)));
+        if ((r == q) || (!((vcm & bit) == 0))) {
+            xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
         } else {
-            xa_air_ra_lx_reloc_pick(tail(cands), q, v, vrs, vcm, active, pm, used, used_only)
+            let is_u = (!((used & bit) == 0));
+            if al_truthy(&(is_u)) {
+                if ((al_vec_ref(pm, r) < vs) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs)))) {
+                    r
+                } else {
+                    xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
+                }
+            } else if (al_truthy(&(used_only)) || (best_u >= 0)) {
+                xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
+            } else if ((al_vec_ref(pm, r) < vs) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs)))) {
+                xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, r)
+            } else {
+                xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
+            }
         }
     }
 }
 
 /// Read-only relocation target search taking `active` and `pm` directly.
 // local
-fn xa_air_ra_lx_reloc_target_u(ent: Val, q: Val, cx: Val, active: Val, pm: Val, used: i64) -> i64 {
+fn xa_air_ra_lx_reloc_target_u(ent: Val, q: i64, cx: Val, active: Val, pm: Val, used: i64) -> i64 {
     let v = tail(tail(ent));
+    let vs = v[2];
     let code = xa_air_ra_lx_cand_code(v, cx[3]);
-    if (code.is_none() || (v[2] < 0)) {
+    if (code.is_none() || (vs < 0)) {
         -1
     } else {
         let vc = al_vec_ref(cx[6], code);
@@ -1587,12 +1600,7 @@ fn xa_air_ra_lx_reloc_target_u(ent: Val, q: Val, cx: Val, active: Val, pm: Val, 
         } else {
             xa_air_ra_lx_clob_mask(v, cx)
         };
-        let r = xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, true);
-        if (r >= 0) {
-            r
-        } else {
-            xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, None)
-        }
+        xa_air_ra_lx_reloc_pick(vc, q, vs, vrs, vcm, active, pm, used, None, -1)
     }
 }
 

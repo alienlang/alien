@@ -46,7 +46,7 @@
 ;; Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 ;; reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 ;; dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
-(def xa-be-x64-lv-step (ins live lbl-to-bid live-in-m call-arity-m ret-mask)
+(def xa-be-x64-lv-step (ins (live i64) lbl-to-bid live-in-m call-arity-m (ret-mask i64)) -> i64
   (let ((op (car ins)))
     (case op
       ((0 51 191 267 75 186) live)
@@ -152,7 +152,7 @@
       (else 131071))))
 ;; Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 ;; Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-(def xa-be-x64-lv-body-ud (rev-body u k call-arity-m)
+(def xa-be-x64-lv-body-ud (rev-body (u i64) (k i64) call-arity-m)
   (if (null rev-body)
     (fxor u (fxshl k 17))
     (let* ((ins (car rev-body))
@@ -269,7 +269,7 @@
 ;; Split a flat x86-64 IR list into basic blocks at labels and unconditional terminators (keeping mid-block jccs
 ;; inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 ;; tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
-(def xa-be-x64-lv-split (xs ref-m cold-first bid cur-lbls cur-rev cur-jcc mv-p blks-acc (lbl-map !map))
+(def xa-be-x64-lv-split (xs ref-m cold-first (bid i64) cur-lbls cur-rev cur-jcc mv-p blks-acc (lbl-map !map))
   (if (null xs)
     (let ((b-final (if (and (null cur-lbls) (null cur-rev))
                      blks-acc
@@ -277,8 +277,8 @@
       (list (reverse b-final) lbl-map mv-p))
     (let* ((ins (car xs))
            (op (car ins)))
-      (cond
-        ((fx= op 0)
+      (case op
+        (0
          (let ((lbl (nth 1 ins)))
            (cond
              ((and (not (null ref-m))
@@ -293,18 +293,21 @@
                 (xa-be-x64-lv-split (cdr xs) ref-m cold-first nbid (list ins) nil nil mv-p
                   (cons (vec bid (reverse cur-lbls) cur-rev t cur-jcc) blks-acc)
                   (put lbl-map lbl nbid)))))))
-        ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
+        ((7 8 21 60)
          (let ((nbid (fx+ bid 1)))
            (xa-be-x64-lv-split (cdr xs) ref-m cold-first nbid nil nil nil mv-p
              (cons (vec bid (reverse cur-lbls) (cons ins cur-rev) nil cur-jcc) blks-acc)
              lbl-map)))
-        ((or (fx= op 5) (fx= op 6))
+        ((5 6)
          (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) t mv-p blks-acc lbl-map))
-        (t
-         (let ((mv1 (or mv-p
-                        (and (fx= op 71) (or (fx= (nth 1 ins) 216) (fx= (nth 1 ins) 224)))
-                        (and (fx= op 70) (fx= (nth 2 ins) 224)))))
-           (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv1 blks-acc lbl-map)))))))
+        (71
+         (let ((mv1 (or mv-p (fx= (nth 1 ins) 216) (fx= (nth 1 ins) 224))))
+           (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv1 blks-acc lbl-map)))
+        (70
+         (let ((mv1 (or mv-p (fx= (nth 2 ins) 224))))
+           (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv1 blks-acc lbl-map)))
+        (else
+         (xa-be-x64-lv-split (cdr xs) ref-m cold-first bid cur-lbls (cons ins cur-rev) cur-jcc mv-p blks-acc lbl-map))))))
 
 ;; Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 ;; The segments are consumed backwards, in the same order as the original instruction transfers.
