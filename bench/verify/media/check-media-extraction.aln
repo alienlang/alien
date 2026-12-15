@@ -738,7 +738,7 @@
          (mz (strip-aln mz-raw 0 (len mz-raw) nil nil (strbuf-new (len mz-raw))))
          ;; W2 forms
          (f-eb (parse-def-form pf "(def png-expected-bytes "))
-         (f-scat (parse-def-form pf "(def- scatter-a7-str-row "))
+         (f-a7spr (parse-def-form pf "(def- decode-a7-str-pass-rows "))
          (f-a7s (parse-def-form pf "(def- decode-a7-str-passes "))
          (f-a7pr (parse-def-form pf "(def- decode-a7-pass-rows "))
          (f-a7p (parse-def-form pf "(def- decode-a7-passes "))
@@ -779,8 +779,8 @@
            (list
              ;; W2 checks
              (list "png_filter:png-expected-bytes" (live-call-in-expr? f-eb "pg/png-expected-bytes"))
-             (list "png_filter:scatter-a7-str-row:start" (live-call-in-expr? f-scat "pg/a7-pass-row-start"))
-             (list "png_filter:scatter-a7-str-row:step" (live-call-in-expr? f-scat "pg/a7-pixel-step"))
+             (list "png_filter:decode-a7-str-pass-rows:start" (live-call-in-expr? f-a7spr "pg/a7-pass-row-start"))
+             (list "png_filter:decode-a7-str-passes:step" (live-call-in-expr? f-a7s "pg/a7-pixel-step"))
              (list "png_filter:decode-a7-str-passes:w" (live-call-in-expr? f-a7s "pg/a7-pass-w"))
              (list "png_filter:decode-a7-str-passes:h" (live-call-in-expr? f-a7s "pg/a7-pass-h"))
              (list "png_filter:decode-a7-pass-rows:start" (live-call-in-expr? f-a7pr "pg/a7-pass-row-start"))
@@ -1888,7 +1888,7 @@
              (_ (write-file p1 weak))
              (r3 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
              ;; 4) Commented-out caller link
-             (pf-bad (replace-once pf "(step (pg/a7-pixel-step obpp p))" "(step obpp) ;; (pg/a7-pixel-step obpp p)"))
+             (pf-bad (replace-once pf "(pg/a7-pixel-step obpp p)))))))" "obpp)))))) ;; (pg/a7-pixel-step obpp p)"))
              (miss4 (check-all-caller-links pf-bad pu pn im mf mr my ml mz))
              ;; 5) Rule 2 violation: discarded (_ (mg/premul-u8 ...)) call
              (mf-disc (replace-once mf "(pr (mg/premul-u8 r a))" "(_ (mg/premul-u8 r a)) (pr r)"))
