@@ -1830,7 +1830,8 @@
       (cond
         ((fx> dlen (qa/QUIC-INITIAL-MIN-DGRAM)) (res/Err "ERR_SIZE"))
         ((or (not (tx-gate-ok-p c auth (qa/QUIC-SPACE-1RTT) dlen pn))
-             (fx> (fx+ (quicccstate-bytes-in-flight cc0) dlen) (quicccstate-cwnd cc0)))
+             (fx< (quicccstate-bytes-in-flight cc0) 0) (fx< (quicccstate-cwnd cc0) dlen)
+             (fx> (quicccstate-bytes-in-flight cc0) (fx- (quicccstate-cwnd cc0) dlen)))
          (res/Err "ERR_QUOTA"))
         (t
          (match ((quiccryptoport-seal-1rtt port) (quicconn-crypto c) pn hdr pt)
