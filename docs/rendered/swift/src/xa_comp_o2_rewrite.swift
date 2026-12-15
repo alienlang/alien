@@ -3429,8 +3429,8 @@ private func xaAirR1LhEdgesScore(_ edges: Any?, _ pi: Int64, _ pnm: Any?, _ defM
     }
 }
 
-/// Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
-private func xaAirR1LhBuseInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ bmap: Any?, _ isCold: Any?, _ sc: Int64, _ bc: Int64) -> Any? {
+/// Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
+private func xaAirR1LhBuseInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ bmap: Any?, _ isCold: Any?, _ isLv: Any?, _ sc: Int64, _ bc: Int64) -> Any? {
     if i >= n {
         return (sc, bc)
     } else {
@@ -3439,31 +3439,43 @@ private func xaAirR1LhBuseInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ bmap: 
         let `as` = xaAirInstArgs(ins)
         let hit = xaAirSbbOpsUsesAnyP(`as`, bmap)
         if !(hit != nil) {
-            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, sc, bc)
+            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, isLv, sc, bc)
         } else if (op == "l.sar" &&
             xaListLen(`as`) == 2 &&
             xaAirVOpTag(nth(1, `as`)) == "imm-i" &&
             xaAirVOpArg1(nth(1, `as`)) == 3) {
-            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, sc + 1, bc)
+            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, isLv, sc + 1, bc)
         } else if (xaAirS3CmpOpP(op) != nil || op == "l.and" || isCold != nil) {
-            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, sc, bc)
+            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, isLv, sc, bc)
+        } else if (isLv != nil &&
+            (op == "l.add" || op == "l.sub") &&
+            xaListLen(`as`) == 2 &&
+            ((xaAirVOpTag(nth(1, `as`)) == "imm-i" &&
+                    (xaAirS3FixnumP(xaAirVOpArg1(nth(1, `as`)))) != nil &&
+                    (xaAirVOpArg1(nth(1, `as`)) & 7) == 0) ||
+                (op == "l.add" &&
+                    xaAirVOpTag(nth(0, `as`)) == "imm-i" &&
+                    (xaAirS3FixnumP(xaAirVOpArg1(nth(0, `as`)))) != nil &&
+                    (xaAirVOpArg1(nth(0, `as`)) & 7) == 0))) {
+            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, isLv, sc, bc)
         } else {
-            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, sc, bc + 1)
+            return xaAirR1LhBuseInsts(insts, i + 1, n, bmap, isCold, isLv, sc, bc + 1)
         }
     }
 }
 
-private func xaAirR1LhBuseBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ bmap: Any?, _ sc: Int64, _ bc: Int64) -> Any? {
+/// Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
+private func xaAirR1LhBuseBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ bmap: Any?, _ isLv: Any?, _ sc: Int64, _ bc: Int64) -> Any? {
     if b >= nb {
         return (sc, bc)
     } else {
         let blk = blocks[Int(b)]
         let insts = xaAirBlkInsts(blk)
         let isC = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")
-        let r = xaAirR1LhBuseInsts(insts, 0, Int64(insts.count), bmap, isC, sc, bc)
+        let r = xaAirR1LhBuseInsts(insts, 0, Int64(insts.count), bmap, isC, isLv, sc, bc)
         let tm = xaAirBlkTerm(blk)
         let bc1 = ((tm != nil && (xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), bmap)) != nil) ? r.1 + 2 : r.1)
-        return xaAirR1LhBuseBlks(blocks, b + 1, nb, bmap, r.0, bc1)
+        return xaAirR1LhBuseBlks(blocks, b + 1, nb, bmap, isLv, r.0, bc1)
     }
 }
 
@@ -3770,14 +3782,14 @@ private func xaAirR1LhClose(_ blocks: [Any], _ nb: Int64, _ hnm: Any?, _ candM: 
 }
 
 /// Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
-private func xaAirR1LhGroupProf(_ blocks: [Any], _ nb: Int64, _ hnm: Any?, _ ks: Any?, _ candM: Any?, _ edges: Any?, _ defM: Any?, _ totGain: Int64, _ okAll: Bool) -> Any? {
+private func xaAirR1LhGroupProf(_ blocks: [Any], _ nb: Int64, _ hnm: Any?, _ ks: Any?, _ candM: Any?, _ edges: Any?, _ defM: Any?, _ isLv: Any?, _ totGain: Int64, _ okAll: Bool) -> Any? {
     if (ks == nil || !okAll) {
         return (okAll && totGain >= 1)
     } else {
         let pi = ks.0
         let pnm = candM[pi]
         let chk = xaAirR1LhCheckP(blocks, 0, nb, pnm, hnm, candM, [:])
-        let bu = xaAirR1LhBuseBlks(blocks, 0, nb, chk.1, 0, 0)
+        let bu = xaAirR1LhBuseBlks(blocks, 0, nb, chk.1, isLv, 0, 0)
         let sc = bu.0
         let bc = bu.1
         let es = xaAirR1LhEdgesScore(edges, pi, pnm, defM, 0, 0)
@@ -3791,12 +3803,14 @@ private func xaAirR1LhGroupProf(_ blocks: [Any], _ nb: Int64, _ hnm: Any?, _ ks:
             candM,
             edges,
             defM,
+            isLv,
             totGain + gain,
             (okAll && pOk != nil)
         )
     }
 }
 
+/// Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 private func xaAirR1LhBuildRmaps(_ ks: Any?, _ candM: Any?, _ vt: Any?, _ taken: Any?, _ rmap: Any?, _ pmap: Any?) -> Any? {
     if ks == nil {
         return (rmap, pmap)
@@ -3815,6 +3829,7 @@ private func xaAirR1LhBuildRmaps(_ ks: Any?, _ candM: Any?, _ vt: Any?, _ taken:
     }
 }
 
+/// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 private func xaAirR1LhScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ inM: Any?, _ defM: Any?, _ vt: Any?) -> Any? {
     if b >= nb {
         return nil
@@ -3822,18 +3837,19 @@ private func xaAirR1LhScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ inM: Any?
         let blk = blocks[Int(b)]
         let ps = xaAirBlkParams(blk)
         let es = inM[b]
+        let isLv = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")
         if (b == 0 ||
             ps == nil ||
             es == nil ||
             es == "sw" ||
-            !((xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")) != nil)) {
+            !(isLv != nil || (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")) != nil)) {
             return xaAirR1LhScan(blocks, b + 1, nb, inM, defM, vt)
         } else {
             let hnm = xaAirBlkName(blk)
             let c0 = xaAirR1LhFixSlots(ps, 0, vt, [:])
             let cm = xaAirR1LhClose(blocks, nb, hnm, c0, Int64(c0.count) + 1)
             if (Int64(cm.count) > 0 &&
-                (xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, 0, true)) != nil) {
+                (xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, isLv, 0, true)) != nil) {
                 let rm = xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, [:], [:], [:])
                 return [b, hnm, rm.0, rm.1]
             } else {
@@ -4001,11 +4017,13 @@ private func xaAirR1LcaBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ lm: Any?
     }
 }
 
+/// Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 private func xaAirR1LhSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ m: Any?) -> Any? {
     if b >= nb {
         return m
     } else {
-        let isLh = xaAirOptLicmTagP(xaAirBlkAttrs(blocks[Int(b)]), "loop-header")
+        let at = xaAirBlkAttrs(blocks[Int(b)])
+        let isLh = ((xaAirOptLicmTagP(at, "loop-header")) != nil || (xaAirOptLicmTagP(at, "lv-bce-fh")) != nil)
         return xaAirR1LhSet(blocks, b + 1, nb, (isLh != nil ? m.merging([b: true]) { _, new in new } : m))
     }
 }

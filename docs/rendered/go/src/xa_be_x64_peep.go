@@ -5185,7 +5185,8 @@ func xaBeX64PpTryR2526(ins any, op int64, r1 any, ltM any, lposM any, curI int64
 		pairp(r1) &&
 		alEqual(alHead(r1), []any{51}) &&
 		pairp(alTail(r1)) &&
-		(alHead(alHead(alTail(r1))) == 0)) {
+		(alHead(alHead(alTail(r1))) == 0) &&
+		(!((!(lposM == nil)) && alHas(alTail(lposM), nth(1, alHead(alTail(r1))))))) {
 		return alCons([]any{ins}, alTail(r1))
 	} else if ((op == 22) &&
 		(nth(1, ins) == nth(2, ins)) &&

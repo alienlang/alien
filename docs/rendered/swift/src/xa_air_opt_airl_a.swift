@@ -2715,19 +2715,20 @@ private func xaAirOptLSrBinop(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: 
             xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
             true
         )
-    } else if (((opstr == "l.add" || opstr == "l.sub" || opstr == "l.or" || opstr == "l.xor") &&
-            cb != nil &&
-            cb.1 == 0) ||
-        ((opstr == "l.shl" || opstr == "l.sar" || opstr == "l.shr") &&
-            cb != nil &&
-            xaAirLFixnumFits(cb.1) != nil &&
-            (cb.1 & 63) == 0) ||
-        (opstr == "l.mul" && cb != nil && cb.1 == 1) ||
-        (opstr == "l.and" && cb != nil && cb.1 == -1) ||
-        ((opstr == "l.and" || opstr == "l.or") &&
-            xaAirVOpTag(a0) == "var" &&
-            xaAirVOpTag(a1) == "var" &&
-            xaAirVOpArg1(a0) == xaAirVOpArg1(a1))) {
+    } else if (!(xaAirOptR2HoistedVarP(d0) != nil) &&
+        (((opstr == "l.add" || opstr == "l.sub" || opstr == "l.or" || opstr == "l.xor") &&
+                cb != nil &&
+                cb.1 == 0) ||
+            ((opstr == "l.shl" || opstr == "l.sar" || opstr == "l.shr") &&
+                cb != nil &&
+                xaAirLFixnumFits(cb.1) != nil &&
+                (cb.1 & 63) == 0) ||
+            (opstr == "l.mul" && cb != nil && cb.1 == 1) ||
+            (opstr == "l.and" && cb != nil && cb.1 == -1) ||
+            ((opstr == "l.and" || opstr == "l.or") &&
+                xaAirVOpTag(a0) == "var" &&
+                xaAirVOpTag(a1) == "var" &&
+                xaAirVOpArg1(a0) == xaAirVOpArg1(a1)))) {
         let cr = xaAirOptLCopyToOp(d0, a0, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst)
         return xaAirOptLSrInsts(
             insts,

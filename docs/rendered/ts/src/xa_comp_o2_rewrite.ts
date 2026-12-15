@@ -3457,9 +3457,9 @@ function xaAirR1LhEdgesScore(edges: unknown, pi: bigint, pnm: unknown, defM: unk
   }
 }
 
-/** Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`. */
+/** Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`. */
 // local
-function xaAirR1LhBuseInsts(insts: readonly unknown[], i: bigint, n: bigint, bmap: unknown, isCold: unknown, sc: bigint, bc: bigint): unknown {
+function xaAirR1LhBuseInsts(insts: readonly unknown[], i: bigint, n: bigint, bmap: unknown, isCold: unknown, isLv: unknown, sc: bigint, bc: bigint): unknown {
   if ((i >= n)) {
     return cons(sc, bc);
   } else {
@@ -3468,36 +3468,48 @@ function xaAirR1LhBuseInsts(insts: readonly unknown[], i: bigint, n: bigint, bma
     const as = xaAirInstArgs(ins);
     const hit = xaAirSbbOpsUsesAnyP(as, bmap);
     if ((!al_truthy(hit))) {
-      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, sc, bc);
+      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, isLv, sc, bc);
     } else if ((al_equal(op, "l.sar") &&
       (xaListLen(as) === 2n) &&
       al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) &&
       al_equal(xaAirVOpArg1(nth(1n, as)), 3n))) {
-      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, al_wrap((sc + 1n)), bc);
+      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, isLv, al_wrap((sc + 1n)), bc);
     } else if ((al_truthy(xaAirS3CmpOpP(op)) || al_equal(op, "l.and") || al_truthy(isCold))) {
-      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, sc, bc);
+      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, isLv, sc, bc);
+    } else if ((al_truthy(isLv) &&
+      (al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
+      (xaListLen(as) === 2n) &&
+      ((al_eq(xaAirVOpTag(nth(1n, as)), sym("imm-i")) &&
+          al_truthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1n, as)))) &&
+          ((xaAirVOpArg1(nth(1n, as)) & 7n) === 0n)) ||
+        (al_equal(op, "l.add") &&
+          al_eq(xaAirVOpTag(nth(0n, as)), sym("imm-i")) &&
+          al_truthy(xaAirS3FixnumP(xaAirVOpArg1(nth(0n, as)))) &&
+          ((xaAirVOpArg1(nth(0n, as)) & 7n) === 0n))))) {
+      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, isLv, sc, bc);
     } else {
-      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, sc, al_wrap((bc + 1n)));
+      return xaAirR1LhBuseInsts(insts, al_wrap((i + 1n)), n, bmap, isCold, isLv, sc, al_wrap((bc + 1n)));
     }
   }
 }
 
+/** Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators. */
 // local
-function xaAirR1LhBuseBlks(blocks: readonly unknown[], b: bigint, nb: bigint, bmap: unknown, sc: bigint, bc: bigint): unknown {
+function xaAirR1LhBuseBlks(blocks: readonly unknown[], b: bigint, nb: bigint, bmap: unknown, isLv: unknown, sc: bigint, bc: bigint): unknown {
   if ((b >= nb)) {
     return cons(sc, bc);
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
     const isC = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold");
-    const r = xaAirR1LhBuseInsts(insts, 0n, al_len(insts), bmap, isC, sc, bc);
+    const r = xaAirR1LhBuseInsts(insts, 0n, al_len(insts), bmap, isC, isLv, sc, bc);
     const tm = xaAirBlkTerm(blk);
     const bc1 = (
       ((!(tm === null)) && al_truthy(xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), bmap)))
         ? al_wrap((tail(r) + 2n))
         : tail(r)
     );
-    return xaAirR1LhBuseBlks(blocks, al_wrap((b + 1n)), nb, bmap, head(r), bc1);
+    return xaAirR1LhBuseBlks(blocks, al_wrap((b + 1n)), nb, bmap, isLv, head(r), bc1);
   }
 }
 
@@ -3707,14 +3719,14 @@ function xaAirR1LhClose(blocks: readonly unknown[], nb: bigint, hnm: unknown, ca
 
 /** Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate). */
 // local
-function xaAirR1LhGroupProf(blocks: readonly unknown[], nb: bigint, hnm: unknown, ks: unknown, candM: unknown, edges: unknown, defM: unknown, totGain: bigint, okAll: boolean): unknown {
+function xaAirR1LhGroupProf(blocks: readonly unknown[], nb: bigint, hnm: unknown, ks: unknown, candM: unknown, edges: unknown, defM: unknown, isLv: unknown, totGain: bigint, okAll: boolean): unknown {
   if (((ks === null) || (!al_truthy(okAll)))) {
     return (al_truthy(okAll) ? al_bool((totGain >= 1n)) : null);
   } else {
     const pi = head(ks);
     const pnm = (candM.get(pi) ?? null);
     const chk = xaAirR1LhCheckP(blocks, 0n, nb, pnm, hnm, candM, new Map());
-    const bu = xaAirR1LhBuseBlks(blocks, 0n, nb, tail(chk), 0n, 0n);
+    const bu = xaAirR1LhBuseBlks(blocks, 0n, nb, tail(chk), isLv, 0n, 0n);
     const sc = head(bu);
     const bc = tail(bu);
     const es = xaAirR1LhEdgesScore(edges, pi, pnm, defM, 0n, 0n);
@@ -3727,10 +3739,11 @@ function xaAirR1LhGroupProf(blocks: readonly unknown[], nb: bigint, hnm: unknown
         )
         : null
     );
-    return xaAirR1LhGroupProf(blocks, nb, hnm, tail(ks), candM, edges, defM, al_wrap((totGain + gain)), (al_truthy(okAll) ? pOk : null));
+    return xaAirR1LhGroupProf(blocks, nb, hnm, tail(ks), candM, edges, defM, isLv, al_wrap((totGain + gain)), (al_truthy(okAll) ? pOk : null));
   }
 }
 
+/** Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`. */
 // local
 function xaAirR1LhBuildRmaps(ks: unknown, candM: unknown, vt: unknown, taken: unknown, rmap: unknown, pmap: unknown): unknown {
   if ((ks === null)) {
@@ -3743,6 +3756,7 @@ function xaAirR1LhBuildRmaps(ks: unknown, candM: unknown, vt: unknown, taken: un
   }
 }
 
+/** Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters. */
 // local
 function xaAirR1LhScan(blocks: readonly unknown[], b: bigint, nb: bigint, inM: unknown, defM: unknown, vt: unknown): unknown {
   if ((b >= nb)) {
@@ -3751,18 +3765,19 @@ function xaAirR1LhScan(blocks: readonly unknown[], b: bigint, nb: bigint, inM: u
     const blk = al_vec_ref(blocks, b);
     const ps = xaAirBlkParams(blk);
     const es = (inM.get(b) ?? null);
+    const isLv = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh");
     if (((b === 0n) ||
       (ps === null) ||
       (es === null) ||
       al_eq(es, sym("sw")) ||
-      (!(al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")))))) {
+      (!(al_truthy(isLv) || al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")))))) {
       return xaAirR1LhScan(blocks, al_wrap((b + 1n)), nb, inM, defM, vt);
     } else {
       const hnm = xaAirBlkName(blk);
       const c0 = xaAirR1LhFixSlots(ps, 0n, vt, new Map());
       const cm = xaAirR1LhClose(blocks, nb, hnm, c0, al_wrap((al_len(c0) + 1n)));
       if (((al_len(cm) > 0n) &&
-        al_truthy(xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, 0n, true)))) {
+        al_truthy(xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, isLv, 0n, true)))) {
         const rm = xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, new Map(), new Map(), new Map());
         return [b, hnm, head(rm), tail(rm)];
       } else {
@@ -3906,12 +3921,14 @@ function xaAirR1LcaBlks(blocks: readonly unknown[], b: bigint, nb: bigint, lm: u
   }
 }
 
+/** Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop. */
 // local
 function xaAirR1LhSet(blocks: readonly unknown[], b: bigint, nb: bigint, m: unknown): unknown {
   if ((b >= nb)) {
     return m;
   } else {
-    const isLh = xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, b)), "loop-header");
+    const at = xaAirBlkAttrs(al_vec_ref(blocks, b));
+    const isLh = al_or(xaAirOptLicmTagP(at, "loop-header"), () => xaAirOptLicmTagP(at, "lv-bce-fh"));
     return xaAirR1LhSet(blocks, al_wrap((b + 1n)), nb, (al_truthy(isLh) ? mapPut(m, b, true) : m));
   }
 }

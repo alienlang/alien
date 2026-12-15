@@ -4930,7 +4930,17 @@ pub fn xa_air_m4b_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
             let q15 = xa_air_opt_r1_sink_br_fn(q14);
             let q16 = (if (al_eq(q15, q6) && ((qm & 16) == 0)) { q15 } else { xa_air_opt_r1_load2_win_fn(q15) });
             let q17 = (if (al_eq(q15, q14) && al_eq(q16, q15)) { q16 } else { xa_air_opt_r1_sink_br_fn(q16) });
-            let q18 = xa_air_opt_r1_sink_cold_fn(q17);
+            let q17b = {
+                let fa = xa_air_fn_attrs(q17);
+                if ((!al_truthy(&(cyc))) ||
+                    al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-wasm"))) ||
+                    al_truthy(&(xa_air_v_has_attr_p(fa, "opt-size")))) {
+                    q17
+                } else {
+                    xa_air_opt_l_hoist_imm64_fn(q17)
+                }
+            };
+            let q18 = xa_air_opt_r1_sink_cold_fn(q17b);
             if xa_air_wproof_calls_of(q18).is_none() {
                 q18
             } else {

@@ -2033,19 +2033,20 @@ fn xa_air_opt_l_sr_binop(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: V
         let ntag0 = map_put(tag0_m, d0, true);
         let nfit = map_put(fit61_m, d0, true);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, nci64, cb1_m, not_b1_m, def_m, nsubst, vec![nfit, alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
-    } else if ((((opstr == "l.add") || (opstr == "l.sub") || (opstr == "l.or") || (opstr == "l.xor")) &&
-            (!cb.is_none()) &&
-            (tail(cb) == 0)) ||
-        (((opstr == "l.shl") || (opstr == "l.sar") || (opstr == "l.shr")) &&
-            (!cb.is_none()) &&
-            al_truthy(&(xa_air_l_fixnum_fits(tail(cb)))) &&
-            ((tail(cb) & 63) == 0)) ||
-        ((opstr == "l.mul") && (!cb.is_none()) && (tail(cb) == 1)) ||
-        ((opstr == "l.and") && (!cb.is_none()) && (tail(cb) == -1)) ||
-        (((opstr == "l.and") || (opstr == "l.or")) &&
-            al_eq(xa_air_v_op_tag(a0), sym("var")) &&
-            al_eq(xa_air_v_op_tag(a1), sym("var")) &&
-            (xa_air_v_op_arg1(a0) == xa_air_v_op_arg1(a1)))) {
+    } else if ((!al_truthy(&(xa_air_opt_r2_hoisted_var_p(d0)))) &&
+        ((((opstr == "l.add") || (opstr == "l.sub") || (opstr == "l.or") || (opstr == "l.xor")) &&
+                (!cb.is_none()) &&
+                (tail(cb) == 0)) ||
+            (((opstr == "l.shl") || (opstr == "l.sar") || (opstr == "l.shr")) &&
+                (!cb.is_none()) &&
+                al_truthy(&(xa_air_l_fixnum_fits(tail(cb)))) &&
+                ((tail(cb) & 63) == 0)) ||
+            ((opstr == "l.mul") && (!cb.is_none()) && (tail(cb) == 1)) ||
+            ((opstr == "l.and") && (!cb.is_none()) && (tail(cb) == -1)) ||
+            (((opstr == "l.and") || (opstr == "l.or")) &&
+                al_eq(xa_air_v_op_tag(a0), sym("var")) &&
+                al_eq(xa_air_v_op_tag(a1), sym("var")) &&
+                (xa_air_v_op_arg1(a0) == xa_air_v_op_arg1(a1))))) {
         let cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), vec![nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, true), true)
     } else if ((((opstr == "l.add") || (opstr == "l.or") || (opstr == "l.xor")) &&

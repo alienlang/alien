@@ -6796,7 +6796,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto q15 = xa_air_opt_r1_sink_br_fn(q14);
       const auto q16 = al_if((al_eq(q15, q6) && ((qm & int64_t{16}) == int64_t{0})), [&]() { return q15; }, [&]() { return xa_air_opt_r1_load2_win_fn(q15); });
       const auto q17 = al_if((al_eq(q15, q14) && al_eq(q16, q15)), [&]() { return q16; }, [&]() { return xa_air_opt_r1_sink_br_fn(q16); });
-      const auto q18 = xa_air_opt_r1_sink_cold_fn(q17);
+      const auto q17b = [&]() -> AlVal {
+        const auto fa = xa_air_fn_attrs(q17);
+        if ((!al_truthy(cyc)) ||
+          al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) ||
+          al_truthy(xa_air_v_has_attr_p(fa, "opt-size"))) {
+          return q17;
+        } else {
+          return xa_air_opt_l_hoist_imm64_fn(q17);
+        }
+      }();
+      const auto q18 = xa_air_opt_r1_sink_cold_fn(q17b);
       if (al_is_null(xa_air_wproof_calls_of(q18))) {
         return q18;
       } else {

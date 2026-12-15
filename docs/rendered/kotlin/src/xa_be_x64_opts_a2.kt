@@ -2064,7 +2064,7 @@ fun xaBeX64DupBackEdges(xs: Any?, hdrs: Any?, seen: Any?, coldFirst: Any?, inCol
                     (k == "b1" || k == "b1-32" || k == "b1-64")
                 } &&
                 !(pairp(acc) && (acc.first.first == 51L || acc.first.first == 191L || acc.first.first == 267L)) &&
-                (xaBeX64TightB1P(xs.second, (seen[nth(1L, ins)]).second, 64L)) != null) -> {
+                (xaBeX64TightB1P(xs.second, (seen[nth(1L, ins)]).second, 128L)) != null) -> {
                 val k = (seen[nth(1L, ins)]).first
                 return xaBeX64DupBackEdges(
                     xs.second,

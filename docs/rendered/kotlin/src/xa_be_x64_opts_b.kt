@@ -5748,11 +5748,11 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 pairp(acc) &&
                 run {
                     val pop = acc.first.first
-                    (pop == 7L || pop == 8L || pop == 21L || pop == 75L)
+                    (pop == 5L || pop == 7L || pop == 8L || pop == 21L || pop == 75L)
                 } &&
                 pairp(r1) &&
                 r1.first.first == 0L &&
-                (xaBeX64PpTightLoopP(nth(1L, r1.first), r1.second, 42L)) != null) -> {
+                (xaBeX64PpTightLoopP(nth(1L, r1.first), r1.second, 48L)) != null) -> {
                 return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, Pair(listOf(191L), acc))
             }
             (op == 3L &&

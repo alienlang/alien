@@ -1267,16 +1267,17 @@
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 nci64 cb1-m not-b1-m def-m nsubst (list nfit alloc-m fstore1) tmp-id
            (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
 
-      ;; Algebraic identities -> copy a0
-      ((or (and (or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.or") (equal opstr "l.xor"))
-                (not (null cb)) (= (cdr cb) 0))
-           (and (or (equal opstr "l.shl") (equal opstr "l.sar") (equal opstr "l.shr"))
-                (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)) (fx= (fxand (cdr cb) 63) 0))
-           (and (equal opstr "l.mul") (not (null cb)) (= (cdr cb) 1))
-           (and (equal opstr "l.and") (not (null cb)) (= (cdr cb) -1))
-           (and (or (equal opstr "l.and") (equal opstr "l.or"))
-                (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var)
-                (equal (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1))))
+      ;; Algebraic identities -> copy a0 (never fold hoisted `_lhk_*`/`_c64_*` materializations back inline)
+      ((and (not (xa-air-opt-r2-hoisted-var-p d0))
+            (or (and (or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.or") (equal opstr "l.xor"))
+                     (not (null cb)) (= (cdr cb) 0))
+                (and (or (equal opstr "l.shl") (equal opstr "l.sar") (equal opstr "l.shr"))
+                     (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)) (fx= (fxand (cdr cb) 63) 0))
+                (and (equal opstr "l.mul") (not (null cb)) (= (cdr cb) 1))
+                (and (equal opstr "l.and") (not (null cb)) (= (cdr cb) -1))
+                (and (or (equal opstr "l.and") (equal opstr "l.or"))
+                     (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var)
+                     (equal (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1)))))
        (let ((cr (xa-air-opt-l-copy-to-op d0 a0 "i64" valtbl tag0-m ci64-m def-m fit61-m subst)))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
            (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id

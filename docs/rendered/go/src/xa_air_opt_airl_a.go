@@ -3327,22 +3327,23 @@ func xaAirOptLSrBinop(insts []any, i int64, n int64, valtbl any, blocks any, tag
 			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
 			true,
 		)
-	} else if (((alEqual(opstr, "l.add") ||
-				alEqual(opstr, "l.sub") ||
-				alEqual(opstr, "l.or") ||
-				alEqual(opstr, "l.xor")) &&
-			(!(cb == nil)) &&
-			(alTail(cb) == 0)) ||
-		((alEqual(opstr, "l.shl") || alEqual(opstr, "l.sar") || alEqual(opstr, "l.shr")) &&
-			(!(cb == nil)) &&
-			alTruthy(xaAirLFixnumFits(alTail(cb))) &&
-			((alTail(cb) & 63) == 0)) ||
-		(alEqual(opstr, "l.mul") && (!(cb == nil)) && (alTail(cb) == 1)) ||
-		(alEqual(opstr, "l.and") && (!(cb == nil)) && (alTail(cb) == -1)) ||
-		((alEqual(opstr, "l.and") || alEqual(opstr, "l.or")) &&
-			alEq(xaAirVOpTag(a0), alSym("var")) &&
-			alEq(xaAirVOpTag(a1), alSym("var")) &&
-			alEqual(xaAirVOpArg1(a0), xaAirVOpArg1(a1)))) {
+	} else if ((!alTruthy(xaAirOptR2HoistedVarP(d0))) &&
+		(((alEqual(opstr, "l.add") ||
+					alEqual(opstr, "l.sub") ||
+					alEqual(opstr, "l.or") ||
+					alEqual(opstr, "l.xor")) &&
+				(!(cb == nil)) &&
+				(alTail(cb) == 0)) ||
+			((alEqual(opstr, "l.shl") || alEqual(opstr, "l.sar") || alEqual(opstr, "l.shr")) &&
+				(!(cb == nil)) &&
+				alTruthy(xaAirLFixnumFits(alTail(cb))) &&
+				((alTail(cb) & 63) == 0)) ||
+			(alEqual(opstr, "l.mul") && (!(cb == nil)) && (alTail(cb) == 1)) ||
+			(alEqual(opstr, "l.and") && (!(cb == nil)) && (alTail(cb) == -1)) ||
+			((alEqual(opstr, "l.and") || alEqual(opstr, "l.or")) &&
+				alEq(xaAirVOpTag(a0), alSym("var")) &&
+				alEq(xaAirVOpTag(a1), alSym("var")) &&
+				alEqual(xaAirVOpArg1(a0), xaAirVOpArg1(a1))))) {
 		cr := xaAirOptLCopyToOp(d0, a0, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst)
 		return xaAirOptLSrInsts(
 			insts,

@@ -6332,7 +6332,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_is_pair(r1) &&
     al_equal(al_head(r1), sexp(int64_t{51})) &&
     al_is_pair(al_tail(r1)) &&
-    (al_head(al_head(al_tail(r1))) == int64_t{0})) {
+    (al_head(al_head(al_tail(r1))) == int64_t{0}) &&
+    (!((!al_is_null(lpos_m)) && al_has(al_tail(lpos_m), al_nth(int64_t{1}, al_head(al_tail(r1))))))) {
     return al_cons(al_list(ins), al_tail(r1));
   } else if ((op == int64_t{22}) &&
     (al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, ins)) &&
