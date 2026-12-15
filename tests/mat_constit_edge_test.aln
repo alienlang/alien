@@ -278,6 +278,21 @@
     (and (equal (hist-bytes (pl/mat-j2-history mat st0 eps lim)) (hist-bytes (pl/mat-j2-history mat st0 eps l826)))
          (r/ok-p (pl/mat-j2-history msub st0 (fvec 2.4e28 0.0 0.0 0.0 0.0 0.0) lim)))))
 
+;; Fills an 11-step uniaxial plastic ramp (7 increments of 0.0025) followed by 4 exact holds on the yield surface.
+(def- fill-ramp-hold-eps ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-ramp-hold-eps (f64-vec-set v (fx* i 6) (f64* 0.0025 (f64 (if (fx< i 7) (fx+ i 1) 7)))) (fx+ i 1) n)))
+
+;; Bit pins a ramp-then-hold J2 history: small-ddg (< 0.025) steps and neutral holds expose any expm1 or reassociation drift.
+(def- j2-ramp-hold-pin-ok? ((lim hy/MatLimits)) -> bool
+  (match (pl/mat-j2-history (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 180.0 15.0 12000.0 60.0))
+           (pl/mat-j2-state-zero) (fill-ramp-hold-eps (f64-vec-make 66 0.0) 0 11) lim)
+    ((r/Err _) nil)
+    ((r/Ok hb) (let* ((tv (pl/j2history-tangents hb)) (tb (bytes-from-tvec tv 0 (len tv)))
+                      (sv (pl/j2history-stresses hb)) (sb (bytes-from-tvec sv 0 (len sv))))
+                 (and (= (bytes-xxh64 tb 0 (len tb) 0) 6160705467945259393)
+                      (= (bytes-xxh64 sb 0 (len sb) 0) 8635184959163650472))))))
+
 ;; Entrypoint executing the 56,000-trial edge and wide-int corpus with zero exception masking.
 (def main () -> str
   (let* ((lim (hy/mat-default-limits))
@@ -291,6 +306,7 @@
          (fid (fvec 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))
          (s6 (fvec 100.0 20.0 -10.0 15.0 5.0 -8.0))
          (e6 (fvec 0.004 -0.001 -0.001 0.002 0.0 0.0)))
-    (if (and (ogden-cold-o1-stack-ok? og lim) (j2-tile-signed-zero-regress-ok? lim) (j2-swing216-parity-ok? lim))
+    (if (and (ogden-cold-o1-stack-ok? og lim) (j2-tile-signed-zero-regress-ok? lim) (j2-swing216-parity-ok? lim)
+             (j2-ramp-hold-pin-ok? lim))
       (loop-trials 0 28471923 (make-fix lim tiny nh og j2 j2st pm vst fid s6 e6))
       (error "ogden cold-tile or j2 signed-zero regression check failed"))))
