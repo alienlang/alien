@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4840,9 +4840,10 @@ func xaBeLeafIvEfDrop(ef any, ks any) any {
 
 // Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
 // of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
-// `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
-// state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
-// parameter it feeds, leaving the stored state short of a fixpoint.
+// `l.val.bits`/`h.refine` aliases), and the blocks into which some edge forwards such a key defined outside the edge's
+// source (`ktgts`): that source (a latch forwarding rotated header parameters, `(jump h b a)`, a preheader forwarding an
+// outer parameter) has no state of its own that changes, so it would otherwise never re-queue the target, leaving the
+// stored state short of a fixpoint.
 func xaBeLeafIvDependentsCk(st any, b any, ck any) any {
 	cfg := alGet(st, "cfg")
 	s1 := xaBeLeafIvRefTgts(xaBeLeafIvSuccs(cfg, b), nil)
@@ -4851,56 +4852,92 @@ func xaBeLeafIvDependentsCk(st any, b any, ck any) any {
 	return xaAppendFast(func() any { if alHas(kids, b) { return alGet(kids, b) }; return nil }(), s2)
 }
 
-// acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+// acc plus every block indexed (`ktgts`) under a key of ck (changed keys are canonical: parameters by name, facts by
+// their destination, and alias instructions record no facts).
 func xaBeLeafIvArgTgts(st any, ck any, acc any) any {
+	kt := alGet(st, "ktgts")
+	if (alLen(kt) == 0) {
+		return acc
+	} else {
+		return xaBeLeafIvArgTgtsK(kt, ck, acc)
+	}
+}
+
+func xaBeLeafIvArgTgtsK(kt any, ck any, acc any) any {
 	if (ck == nil) {
 		return acc
 	} else {
-		k := xaBeLeafIvCkey(alGet(st, "cfg"), alHead(ck))
-		kt := alGet(st, "ktgts")
-		return xaBeLeafIvArgTgts(
-			st,
+		return xaBeLeafIvArgTgtsK(
+			kt,
 			alTail(ck),
-			func() any { if alHas(kt, k) { return xaAppendFast(alGet(kt, k), acc) }; return acc }(),
+			func() any { if alHas(kt, alHead(ck)) { return xaAppendFast(alGet(kt, alHead(ck)), acc) }; return acc }(),
 		)
 	}
 }
 
-// Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
-func xaBeLeafIvKtgts(cfg any, b any, nb any, acc any) any {
-	if (b >= nb) {
+// Nonlocal edge-forwarding index: for every reachable block t with parameters (in RPO rpo, positions pos) and every
+// reachable incoming edge (src slot args), each `var` argument whose congruence key k (`xa-be-leaf-iv-ckey`, so
+// `h.refine` / `l.val.bits` aliases share their source's key) is defined outside src maps k to t. A value defined in
+// src changes only with src's own facts, whose change re-queues src's successors; a nonlocal value (a dominator's,
+// an outer loop header's parameter, a body value forwarded by a separate latch, a rotated header parameter) can grow
+// while src's own state stays unchanged, so t must be re-queued directly. A back edge passing a parameter straight
+// back into its own slot adds nothing and is skipped.
+func xaBeLeafIvKtgts(cfg any, pos any, rpo any, acc any) any {
+	if (rpo == nil) {
 		return acc
 	} else {
-		return xaBeLeafIvKtgts(cfg, alWrap((b + 1)), nb, xaBeLeafIvKtgtsRs(cfg, xaBeLeafIvSuccs(cfg, b), acc))
+		tb := alHead(rpo)
+		ps := xaAirBlkParams(xaAirVBlkAt(alGet(cfg, "blks"), tb))
+		return xaBeLeafIvKtgts(
+			cfg,
+			pos,
+			alTail(rpo),
+			func() any { if (ps == nil) { return acc }; return xaBeLeafIvKtgtsRs(cfg, pos, tb, ps, xaBeLeafIvPreds(cfg, tb), acc) }(),
+		)
 	}
 }
 
-func xaBeLeafIvKtgtsRs(cfg any, rs any, acc any) any {
+func xaBeLeafIvKtgtsRs(cfg any, pos any, tb any, ps any, rs any, acc any) any {
 	if (rs == nil) {
 		return acc
-	} else {
+	} else if alHas(pos, nth(0, alHead(rs))) {
 		return xaBeLeafIvKtgtsRs(
 			cfg,
+			pos,
+			tb,
+			ps,
 			alTail(rs),
-			xaBeLeafIvKtgtsAs(cfg, nth(2, alHead(rs)), nth(1, alHead(rs)), acc),
+			xaBeLeafIvKtgtsAs(cfg, nth(0, alHead(rs)), tb, nth(2, alHead(rs)), ps, acc),
 		)
+	} else {
+		return xaBeLeafIvKtgtsRs(cfg, pos, tb, ps, alTail(rs), acc)
 	}
 }
 
-func xaBeLeafIvKtgtsAs(cfg any, as any, tgt any, acc any) any {
-	if (as == nil) {
+func xaBeLeafIvKtgtsAs(cfg any, src any, tb any, as any, ps any, acc any) any {
+	if ((as == nil) || (ps == nil)) {
 		return acc
-	} else if (pairp(alHead(as)) && alEq(alHead(alHead(as)), alSym("var")) && stringp(nth(1, alHead(as)))) {
-		k := xaBeLeafIvCkey(cfg, nth(1, alHead(as)))
-		cur := func() any { if alHas(acc, k) { return alGet(acc, k) }; return nil }()
+	} else {
+		o := alHead(as)
+		k := func() any { if (pairp(o) && alEq(alHead(o), alSym("var")) && stringp(nth(1, o))) { return xaBeLeafIvCkey(cfg, nth(1, o)) }; return nil }()
+		d := func() any { if alTruthy(k) { return xaBeLeafIvDefBlk(cfg, k) }; return src }()
+		cur := func() any { if (alTruthy(k) && alHas(acc, k)) { return alGet(acc, k) }; return nil }()
+		add := alAnd(
+			k,
+			func() any {
+				return ((!(d == src)) &&
+					(!((d == tb) && alEqual(k, xaAirVParamName(alHead(ps))))) &&
+					(!(pairp(cur) && (alHead(cur) == tb))))
+			},
+		)
 		return xaBeLeafIvKtgtsAs(
 			cfg,
+			src,
+			tb,
 			alTail(as),
-			tgt,
-			func() any { if alTruthy(member(tgt, cur)) { return acc }; return alPut(acc, k, alCons(tgt, cur)) }(),
+			alTail(ps),
+			func() any { if alTruthy(add) { return alPut(acc, k, alCons(tb, cur)) }; return acc }(),
 		)
-	} else {
-		return xaBeLeafIvKtgtsAs(cfg, alTail(as), tgt, acc)
 	}
 }
 
@@ -5271,6 +5308,7 @@ func xaBeLeafIvAnalyze(fn any, seeds any) any {
 			cap_2 := alWrap((nb * alWrap((alWrap((7 * xaBeLeafIvNparams(alGet(cfg, "blks"), 0, nb, 0))) + 1))))
 			ips := xaBeLeafIvImpSeedPs(cfg, seeds)
 			ins := xaBeLeafIvImpSeedNs(cfg, ips)
+			lps := xaBeLeafIvLoops(cfg, rpo, idom, map[any]any{})
 			st0 := xaBeLeafIvPuts(
 				map[any]any{},
 				[]any{
@@ -5285,13 +5323,13 @@ func xaBeLeafIvAnalyze(fn any, seeds any) any {
 					"seeds",
 					seeds,
 					"loops",
-					xaBeLeafIvLoops(cfg, rpo, idom, map[any]any{}),
+					lps,
 					"um",
 					map[any]any{},
 					"kuses",
 					xaBeLeafIvKuses(cfg, mapKeys(alGet(cfg, "uses")), alGet(cfg, "uses"), map[any]any{}),
 					"ktgts",
-					xaBeLeafIvKtgts(cfg, 0, nb, map[any]any{}),
+					xaBeLeafIvKtgts(cfg, pos, rpo, map[any]any{}),
 					"kids",
 					xaBeLeafIvKids(rpo, idom, map[any]any{}),
 					"imp-ps",
