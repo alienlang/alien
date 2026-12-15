@@ -1,0 +1,13 @@
+;;; Isolated GIF-only C-ABI library workload for single-codec tree-shaking guard.
+
+(import result :as res)
+(import image :as img)
+(import gif :as gif)
+
+(export-c "pg_gif_dec" pg-gif-dec ((b c-bytes)) -> i32 :on-error -1)
+
+;; Decodes a GIF byte stream and returns its pixel width, or -1 on decode error.
+(def pg-gif-dec ((b str)) -> i64
+  (match (gif/gif-decode b)
+    ((res/Ok im) (img/image-width im))
+    ((res/Err _) -1)))

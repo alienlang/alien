@@ -1,164 +1,109 @@
-# Perf & Compile-Time Guard (`make check-perf-guard`)
+# Perf & Compile-Time Guard v3.0 (`make check-perf-guard`)
 
-Performance is a correctness property. The perf guard measures the compiler's own speed and memory, the size of what it builds on every target, the speed and memory of what it builds, and a set of zero-tolerance binary and source invariants, and fails the build when any of them regresses past a fixed budget. Budgets only move down, one ratchet at a time.
+Performance is a correctness property. Alien Perf-Guard v3.0 measures compiler speed and peak RSS, multi-target binary sizes and section breakdowns across ELF64, Mach-O64, COFF/PE64, Wasm32, and AMBC, real Linux `/proc/self` runtime RSS, deterministic Valgrind Cachegrind copy volume (`Ir` and `D1` misses), full-PMU runtime execution (`instructions:u`, `cycles:u`, `branches:u`, `branch-misses:u`), developer-loop latency, and zero-tolerance binary, tree-shaking, and source invariants. Budgets only tighten via compare-and-swap ratcheting and fail closed on regressions or silent weakening.
 
 ## Commands
 
-- **Pre-push check:** `make check-perf-guard-quick`: one repetition of the core x86-64 and Wasm32 set in parallel on pinned cores. It takes about 10 s on a 166-CPU host.
-- **Full check (CI):** `make check-perf-guard` runs `--full --heavy`.
-  - `--full` adds the real-world application set, the AArch64 and `-Os` size matrix, the media decode bundle, the lean browser Wasm32 build, the AlienPic AArch64 AOT object, the domain kernels, the actor workloads, compiler peak RSS and 3 repetitions with medians. It takes about 2 to 3 minutes on a loaded 166-CPU host.
-  - `--heavy` adds the Stage-2 self-compile and the Stage-2 == Stage-3 fixed-point invariant. It needs `--full`.
-- **Commit watchdog:** runs `--full` on every `main` commit, plus `--heavy` when `src/` changed.
-- **Lock in an improvement:** `make check-perf-guard RATCHET=1`, then commit `bench/perf_guard/budgets.json` together with the change that earned it.
-- **Extra flags:** for example `make check-perf-guard PERF_GUARD_ARGS="--only richards --json-out /tmp/pg.json"`.
-  - `--cpus <list>`: keeps one CPU per physical core; an explicit list is treated as quiet.
-  - `--jobs <n>`, `--no-perf`, `--keep-work`.
-  - `--require-profile`: exit 2 when any of these hold (the commit watchdog uses it):
-    - the host has no budget profile
-    - a measured metric other than the once-measured walls has no budget
-    - a measurement was skipped
-    - perf is unavailable without an explicit `--no-perf`
-  - `--self-test`: checks the guard's parsing, verdict, validation, ELF and ratchet logic without compiling anything.
-- **Exit status** of the script (`make` reports any failure with its own status):
-  - `0`: pass (warnings allowed).
-  - `1`: a regression or an invariant violation.
-  - `2`: a harness or configuration error, namely one of:
-    - a compile, build or program failed or wrote no output
-    - a selected metric produced no measurement, or an invalid count (not counted, scaled from a partial window, zero, or spreading more than 10% across repetitions)
-    - `--only` matched nothing
-    - the budgets file is malformed (every budget must be a non-negative integer under a known metric id)
-    - a report or ratchet write failed
-    - the self-test failed
+- **Pre-push check (`--quick`):** `make check-perf-guard-quick` runs one repetition of the core x86-64, Wasm32, `-O0` dev-loop, WebP single-codec tree-shaking, AMDP v1 patch latency, `alien-ir-verify`, copy-volume Cachegrind (`copy_concat`), and live RSS (`rss_arena_stream`, `rss_lib_trim`) checks across up to 32 pinned physical cores (`<= 30 s` target).
+- **Full + heavy check (`--full --heavy`):** `make check-perf-guard` runs all 66 measured compiles (including cross-targets, all 5 isolated single-codec libs, Wasm32 media, and every major Alien pillar), all 11/11 AWFY benchmarks, stdlib/domain/SciComp/AMDP/ACR workloads (single- and 4-worker), all 4 live `/proc/self` RSS scenarios, all 3 Cachegrind copy/hot kernels (`copy_concat`, `copy_slice`, `hot_json`), solo parallel and warm incremental dev-loop compiles, 3-repetition medians, and the Stage-2 self-compile + fixed-point invariant (`<= 3.5 min` target).
+- **Unprofiled / hosted-runner mode (`--allow-unbudgeted`):** On machines or CI runners without a matching CPU profile in `budgets.json`, pass `PERF_GUARD_ARGS="--allow-unbudgeted"` to override `--strict-profile` while still enforcing every host-independent size, single-codec tree-shaking, and zero-tolerance invariant budget.
+- **Lock in an improvement:** `make check-perf-guard RATCHET=1` tightens beaten budgets in `bench/perf_guard/budgets.json` atomically under `flock` CAS. Ratcheting is skipped whenever the run exits non-zero (both `FAIL` rc=1 and `ERROR` rc=2); to lock in wins on an unrelated workload while another fails, pass `PERF_GUARD_ARGS="--only <substr>"`. Commit the tightened `budgets.json` together with the change that earned it.
+- **Budget tamper check (CI / pre-merge):** `make check-perf-guard-diff` (`--check-budget-diff origin/main`) compares working-tree `budgets.json` against `<base-ref>` and fails if `schema` downgraded, any `tolerance_bp` or `ratchet_floor_bp` widened, any metric or profile was deleted/emptied, any workload hash changed, or any budget rose without an exact `Perf-Budget-Raise: <metric> <old>-><new> <reason>` (or `Perf-Budget-Delete:` / `Perf-Workload-Update:` / `Perf-Profile-Rename:`) commit trailer in `<base-ref>..HEAD`.
+- **Two-gate verdict against a prior report:** pass `--baseline <base-report.json>` to enforce tight per-commit delta bounds (Gate 1) alongside cumulative `budgets.json` caps (Gate 2).
+- **Report diffing:** `--compare <base.json> <head.json>` renders a concise metric delta summary between two `alien-perf-guard-report/v2` JSON reports.
+- **Bisecting a regression:** `./tools/scripts/bisect_perf_guard.aln` rebuilds `build/alien-compiler` cleanly (`make -B`) at each `git bisect` step so stale timestamps never hide a compiler change.
+- **Additional flags:**
+  - `--cpus <list>`, `--jobs <n>`, `--only <substr>`, `--no-perf`, `--no-valgrind`, `--keep-work`, `--json-out <path>`.
+  - `--strict-profile` (implies `--strict-new`): fails closed when the host has no profile, any non-`[INFO]` metric lacks a budget, any measurement is skipped, or `perf` / `valgrind` is unavailable without explicit opt-out (`--no-perf` / `--no-valgrind`, which log `[INFO]` rather than `[SKIP]`).
+  - `--skip-workload-check`: read-only bisect helper used by `bisect_perf_guard.aln` across v2-to-v3 commit boundaries (rejected when combined with `--ratchet`, `--strict-profile`, or `--strict-new`).
+  - `--self-test`: executes unit and contract tests for binary format parsers, PMU/Cachegrind parsers, schema v3 validation, verdict logic, and `--check-budget-diff`.
+- **Exit status:**
+  - `0`: pass (informational notes and `[WARN]` rows allowed).
+  - `1`: performance, size, memory, copy-volume, or invariant regression (or unauthorized budget weakening).
+  - `2`: harness or configuration error (compile/run failure, malformed output, unstable counters spreading > 10%, empty `--only` match, or invalid `budgets.json`). When `--json-out <path>` is passed, exit `2` always overwrites `<path>` with `"status": "ERROR"` so stale `"PASS"` reports never linger.
 
 ## What It Measures
 
-Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_MOD_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1` and `ALIEN_SCRIPT_NO_CACHE=1`.
+Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_MOD_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, and `ALIEN_SCRIPT_NO_CACHE=1`. A dynamic up-to-32-core per-CPU pinned actor queue launches `stage2_self` at `t = 0` on core 1 while cores 2..32 backfill all other compiles with zero wave barriers; runtime, RSS, and Cachegrind phases run separately so L3/DRAM traffic never pollutes timings.
 
-- **Compile time** (`compile.<id>.insns` and `compile.<id>.wall_us`):
-  - Both modes: `hello_o1_x64`, `mini_o1_x64`, `mini_o2_x64`, `richards_o2_x64`, `deltablue_o2_x64`, `pc_lib_o2`, `hello_o1_wasm32` and `queens_o1_wasm32`.
-  - `--full`, every repetition: `mini_o1_a64`, `mini_o2_a64`, `deltablue_o2_a64`, `deltablue_o2_wasm32`, `pc_lib_o1` and `pc_lib_os`.
-  - `--full`, first repetition only (exact counts, no need to repeat): `pc_lib_o1_a64`, `pc_lib_o2_a64`, `pc_lib_os_a64`, `mini_os_a64`, `deltablue_o1_a64`, `deltablue_os_a64`, `media_os_a64` (the `lib/media_ffi_decode_native.aln` JPEG/PNG/WebP/YUV decode bundle) and `browser_web_wasm32` (`examples/alien_browser/browser_wasm_web.aln` with its release flags).
-  - `--heavy`: `stage2_self` (the built compiler compiling `src/xa_compiler_all.aln`).
-- **Real-world applications and libraries** (`app_*`; the report lists them first, before the microbenchmarks). Each one gets compile instructions and wall time (`compile.<id>.*`), output size (`size.<id>.bytes`), plus `.text/.data/.bss` for the x86-64 and AArch64 ELFs and the media and AlienDB Mobile native library objects, and `gz9` for the compiled Wasm32 outputs. Every sized output must be well formed (ELF program headers or section table in bounds with code; a Wasm module whose sections tile the file and include code); a truncated or corrupt output is a harness error, never a size win:
-  - Self-hosted compiler: `stage2_self` and the compiler binary (`size.compiler.*`).
-  - AlienBrowser: `browser_web_wasm32`, the lean live-web Wasm32 bundle with its 1 MiB ceiling.
-  - AlienPic (AlienTouch):
-    - `app_alienpic_aot`: the AArch64 AOT object (`size.alienpic_a64_aot.bytes`).
-    - `app_alienpic_ambc`: the AMBC bytecode that the web and mobile VMs run.
-    - `app_alienpic_wasm`: the direct Wasm32 AOT module (`examples/touch/emit_wasm.aln`, no external compiler). Like the other emit outputs it gets raw bytes only, no `gz9`.
-    - These three are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`, `emit_wasm.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF, `AMBC` or Wasm), a valid structure (an AArch64 relocatable ELF with an in-bounds section table, an AMBC file with version 1, matching length and SHA-256 trailer, or a well-formed Wasm module) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
-    - `app_alienpic_touch_x64` and `app_alienpic_touch_a64`: the universal AlienPic touch app (`examples/alienpic/mvc/touch_app.aln`, `--strict-types`, `-O2` and `-Os`).
-    - `app_alienpic_db_wasm32`: the web app's lazy AlienDB Mobile engine (`examples/alienpic/mvc/alienpic_db_wasm.aln`, `wasm32-web -O1` with the `build_web.aln` flags).
-    - `app_alienpic_backend_wasm32`: the playground's AlienWeb + AlienDB browser backend (`examples/alienpic/playground/backend_wasm.aln`, `wasm32-web -O1` with the `build_playground.aln` flags).
-    - The selector `--only app_alienpic` picks all of them (the AOT size id keeps its older name, `size.alienpic_a64_aot.bytes`).
-  - AlienDB:
-    - `app_aliendb_x64` and `app_aliendb_a64` (`bench/db/bench_aliendb.aln`, `-O2` and `-Os`).
-    - `app_dbm_native_x64` (`-O2`) and `app_dbm_native_a64` (`-Os`): the AlienDB Mobile native C-ABI core library, `lib/db_mobile/profile_core_native.aln` (`--lib --strict-types --strict-c-abi`), measured by allocated section. These are Linux benchmark builds of the shipping library code: the repository's tests build it at `-O1` (x86-64, and the Android and iOS AArch64 targets) and its benchmarks at `-O2`.
-    - `app_dbm_wasm32`: the AlienDB Mobile core profile, `lib/db_mobile/profile_core.aln`, Wasm32 `--lib`.
-    - `app_db_offline_wasm32`: `examples/db/offline_wasm_app.aln`.
-  - AlienWeb: `app_web_starter_x64` and `app_web_starter_a64` (`examples/web/starter_api.aln`, `--acr`).
-  - AlienNet: `app_os_net_x64` (`-O2`) and `app_os_net_a64` (`-Os`), the OS networking benchmark binary (`bench/os_net/baselines/alien_os_net_bench_bin.aln`: TCP, HPACK, QPACK and TLS 1.3 with every check active). These are among the largest app compiles (about 160 billion instructions; only the AlienDB Mobile native x86-64 core is bigger, at about 171 billion).
-  - Cryptography: `app_crypto_x64` and `app_crypto_a64` (`examples/crypto_ct_verified.aln`).
-  - ML: `app_ml_retrieval_x64`, `_a64` and `_wasm32` (`examples/ml/typed_retrieval_demo.aln`).
-  - Media codecs: `app_media_full_x64` and `app_media_full_a64` (`lib/media_ffi_full_native.aln`, decode plus encode, `-Os`). Each takes about 40 s, so they run in parallel with the rest of the first repetition.
-  - The `app_*` compiles of the compiler itself run once per run (their instruction counts are exact), so their wall times only warn.
-- **Size** (`size.*`, host independent, `+2%`):
-  - `size.compiler.bytes`, plus the compiler's PT_LOAD segments:
-    - `size.compiler.text`: executable file bytes.
-    - `size.compiler.data`: writable file bytes.
-    - `size.compiler.bss`: zero-filled memory.
-  - Alien ELFs carry no section headers or symbols, so the segments are the code/data breakdown, and the file size is already the stripped size.
-  - `size.src.loc`: hand-written `src/*.aln` lines, excluding the generated `src/xa_compiler_all.aln` and `src/xa_air_rt_x64_tmpl_*.aln`.
-  - `size.<id>.bytes` for every output of the size matrix:
-    - x86-64 `hello`, `mini`, `richards`, `deltablue`, and `pc_lib` at `-O1/-O2/-Os`.
-    - AArch64 `mini`, `deltablue` and `pc_lib` at `-O1/-O2/-Os` each, and the media bundle at `-Os`.
-    - Wasm32 `hello`, `queens`, `deltablue` and the browser bundle.
-  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, AlienNet, AlienPic touch, crypto, ML), and the media and AlienDB Mobile native library objects. Executables are measured by PT_LOAD segment; relocatable objects by allocated section (executable, other file-backed, SHT_NOBITS).
-  - `size.<id>.bytes` also covers every real-world app output (see above).
-  - `size.<id>.gz9` (`gzip -9 -n`) for the Wasm32 outputs. These live in the host profile (keyed by CPU, not by gzip build), because the compressed size follows the gzip build.
-  - `size.alienpic_a64_aot.bytes`: the AlienPic AArch64 object from the mobile AOT path (`examples/touch/emit_arm64.aln`; see the real-world section).
-- **Memory** (`mem.*`, per host, `+5%`):
-  - `mem.<id>.max_rss_kb`: the compiler's peak resident set, from `ru_maxrss` via [`maxrss.c`](maxrss.c), for `deltablue_o2_x64`, `pc_lib_os`, `media_os_a64` and `stage2_self`.
-    - The helper runs inside `perf stat`, so those four compile instruction counts include its roughly 250k instructions.
-    - A helper that fails to build is a harness error; a host without a C compiler skips these metrics with a note.
-    - Peak RSS of the same compiler is bimodal by up to about 6% between runs (GC heap-growth timing), so these metrics get a 10% tolerance and a 10% ratchet floor; the other memory metrics use 5% and 3%.
-  - `mem.<id>.alloc_bytes`, `.gc_count` and `.peak_live_bytes` for `awfy_deltablue`, `hot_json`, `dom_png` and `dom_jpeg`.
-    - `.peak_live_bytes` is the largest survivor set the runtime saw at a collection. It is sampled only at collections, so a change that retains more data and collects less often can lower it.
-    - Read it together with `.alloc_bytes` and `.gc_count`; it is a regression signal, not a working-set measure.
-    - All three come from `ALIEN_GC_STATS=1`, which must print exactly one well-formed statistics line.
-    - A collection count may always grow by one collection and a peak live heap by 4 KiB, so small values do not fail on a sub-percent allocation change.
-  - Runtime programs report GC statistics rather than RSS, because `ru_maxrss` measured 0 KiB for a static Alien program that clearly allocates.
-- **Startup** (`startup.<id>.insns` and `.wall_us`): the `hello -O1` binary end to end, and `alien-eval --eval "(+ 1 2)"` cold. The make targets rebuild `build/alien-eval` first; a direct script run times whatever is there.
-  - Startup wall times only warn: the programs finish in about a millisecond, so without perf the timing shim's own cost would decide the verdict.
-  - Every runtime and startup program runs under `env -i` with a fixed environment, outside `perf`. It runs inside the work directory under a short relative name (tools through a symlink), because the runtime also processes `argv[0]` (about 4 instructions per byte).
-  - This is needed because the Alien runtime scans every environment variable at startup (about 180 instructions each), so small programs would otherwise count the caller's environment.
-- **Runtime** (`runtime.<id>.insns` and `runtime.<id>.median_us`, programs built `-O2` for x86-64):
-  - AWFY `Permute`, `Queens`, `Richards`, `DeltaBlue`, `NBody` and `Sieve` (`bench/awfy/aln/`, 5 measured rounds).
-  - Stdlib hot paths in [`hot.aln`](hot.aln):
-    - `json`: parse, stringify, re-parse.
-    - `hpack`: encode and decode through one dynamic table.
-    - `sha256`: 64 KiB chained digests with a FIPS 180-4 known answer.
-  - Domain kernels in [`domain.aln`](domain.aln) (`--full`):
-    - `dom_fft`: a 4096-point f64 FFT, the vectorizable numeric path that scalar AWFY misses.
-    - `dom_html5`: HTML5 parse plus serialize.
-    - `dom_png` and `dom_jpeg`: encode plus decode round trips through the mobile media codecs. PNG must decode bit-exactly; JPEG must keep its geometry, and its check includes a fingerprint of the decoded pixels.
-    - Every workload checks a known value.
-  - Actor workloads in [`actors.aln`](actors.aln) (`--full`): `acr_pingpong` (message send and receive) and `acr_spawn` (spawn, reply, exit).
-    - They are built with `--acr` and run with `ALIEN_ACR_WORKERS=1`, which makes the green-thread scheduler nearly deterministic: about ±0.3% run to run.
-  - Leaf C-ABI calls: [`leaf_call.aln`](leaf_call.aln) linked with [`leaf_call.c`](leaf_call.c) (`$CC`, else `cc`).
-    - `runtime.leaf_cabi.insns`: the instructions of 2 x 10,000,000 calls into the two Alien exports, minus the same loop calling C functions with identical signatures. The C loop, the indirect call and library init cancel.
-    - On x86-64 and AArch64 the C callees are fixed machine code, so the result does not depend on the C compiler or its flags.
-    - `runtime.leaf_cabi.ps_per_call`: the mean time per Alien call.
-- **Invariants** (`invariant.*`, violation counts with budget 0; any violation fails):
-  - `elf_wx_segments`: writable and executable PT_LOAD segments, counted in the compiler, every selected x86-64/AArch64 output ELF, the runtime builds and the `build/` tools the startup set runs.
-  - `elf_exec_stack`: executable PT_GNU_STACK segments.
-  - `elf_dynamic`: PT_INTERP or PT_DYNAMIC segments, since outputs must be fully static with no `DT_NEEDED` dependency.
-  - `elf_unreadable`: files that are not readable ELF64. This covers 64-bit fields that do not fit, program headers or segments that run past the end of the file, and PT_LOADs with more file than memory bytes, an offset not congruent to the address modulo 4 KiB, or an invalid alignment.
-  - `disasm_bad`: `(bad)` lines when objdump disassembles the executable segment of the x86-64 `hello` and `mini` outputs, from the entry point, as raw x86-64.
-    - `objdump -d` sees nothing in section-less Alien ELFs, which is why the raw form is used.
-    - Fewer than 100 decoded instructions is a harness error.
-  - A missing PT_GNU_STACK is not an invariant violation. Linux 5.8+ on x86-64 and AArch64 kernels give such a binary a non-executable stack, but older x86-64 kernels make it executable, so the count is tracked as `info.elf_missing_gnu_stack`. Today's Alien ELFs carry none.
-  - Embedded data inside the executable segment is disassembled too. A data change that happens to decode as `(bad)` needs inspection. If it is data, fix it with a reviewed change to the guard's disassembly range, because invariant budgets must be 0.
-  - `src_files_over_cap`: hand-written `src/*.aln` files over 3,000 lines. The three largest files within 50 lines of the cap are printed as `[INFO]`.
-  - `browser_web_over_1mib`: the browser Wasm32 bundle at or above 1,048,576 B.
-  - `stage2_fixed_point` (`--heavy`): the Stage-2 self-compile output differs from `build/alien-compiler`.
-- **Info** (`info.*`, tracked in the report, never budgeted): `info.src.max_file_loc`, `info.elf_missing_gnu_stack`, and in `--full` `info.lib.loc` (all `lib/**/*.aln` lines).
+- **Single-pass 4-counter PMU telemetry (`perf stat`):**
+  - Collects `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in one unmultiplexed pass per compile and runtime task, plus wall-time backstops (`+25%` with perf on quiet-core 3-rep medians, `+10%` without perf).
+- **Compile catalog (66 targets + `stage2_self` + dev-loop probes):**
+  - Core x86-64, AArch64, and Wasm32 matrix (`hello`, `mini`, `queens`, `richards`, `deltablue`, `pc_lib` at `-O1`/`-O2`/`-Os`, `media_os_a64`, `browser_web_wasm32`).
+  - Cross-targets (`full1`): `hello_darwin_a64` (`aarch64-apple-darwin -O2`), `pc_lib_ios_a64` (`aarch64-apple-ios -Os --lib`), `pc_lib_android_a64` (`aarch64-linux-android -Os --lib`), `pc_lib_win64` (`x86-64-pc-windows-msvc -O2 --lib`), and `hello_wasi` (`wasm32-wasi -O1`).
+  - Isolated single-codec `--lib -Os` tree-shaking targets (`aarch64-linux-android`): `codec_webp_only_a64` (`quick`), plus `codec_jpeg_only_a64`, `codec_png_only_a64`, `codec_gif_only_a64`, and `codec_yuv_only_a64` (`full1`). Each carries a strict `+4096 B` absolute byte-growth cap (`abs_limit_bytes`) and an ELF symbol-table audit (`invariant.codec_shake_leaks = 0`) that catches any cross-codec `rt_w1r5_*` / `rt_r5_*` symbol leak.
+  - Wasm32 media modules (`full1`): `media_decode_wasm32` (`lib/media_ffi_decode_wasm.aln`) and `media_full_wasm32` (`lib/media_ffi_full_wasm.aln`).
+  - Real-world applications and pillars (`full1`, listed first in reports):
+    - Compiler self-host: `stage2_self` and `size.compiler.*`.
+    - AlienBrowser: `browser_web_wasm32` (with 1 MiB hard ceiling), `app_browser_full_wasm32`, and `app_browser_slim_wasm32`.
+    - AlienTouch / AlienPic: `app_alienpic_touch_x64`, `app_alienpic_touch_a64`, `app_alienpic_db_wasm32`, `app_alienpic_backend_wasm32`, plus the Alien-written compiler emit runs `app_alienpic_aot` (AArch64 ELF), `app_alienpic_ambc` (AMBC v1 with SHA-256 trailer), `app_alienpic_wasm` (Wasm32), `app_alienpic_swift` (Swift 6 + SwiftUI), and `app_alienpic_kotlin` (Kotlin + Jetpack Compose).
+    - AlienDB and AlienDB Mobile: `app_aliendb_x64`, `app_aliendb_a64`, `app_dbm_native_x64`, `app_dbm_native_a64`, `app_dbm_wasm32`, `app_db_offline_wasm32`.
+    - AlienDW: `app_dw_x64` (`bench/dw/bench_dw.aln`).
+    - AlienWeb, Crypto, ML, and ML Mobile: `app_web_starter_{x64,a64}`, `app_crypto_{x64,a64}`, `app_ml_retrieval_{x64,a64,wasm32}`, `app_ml_mobile_x64` (`lib/ml_mobile/kernels_q8.aln`).
+    - AlienOS, AlienFS, and AlienNet: `app_os_net_{x64,a64}`, `app_os_fs_x64` (`bench/alien_os/alienfs_bench.aln`), `app_os_fs_wasm32` (`examples/alien_os/fs_wasm.aln`).
+    - AlienAudio DSP, AlienGames, and SciComp: `app_audio_opus_wasm32` (`examples/audio_rt/studio/opus_audition_wasm.aln`), `app_games_hyperion_wasm32` (`examples/games/hyperion_3d/hyperion_3d_wasm.aln`), `app_scicomp_x64` (`bench/scicomp/bench_scicomp.aln`).
+    - Media full native codecs: `app_media_full_{x64,a64}` (`lib/media_ffi_full_native.aln`).
+  - Developer-loop compiles and tools: `hello_o0_x64` (`quick`), `deltablue_o0_x64` (`quick`), `deltablue_o2_x64_par` (solo unpinned parallel compile + peak RSS, `full1`), `deltablue_o2_x64_warm` (warm incremental compile, `full1`), `tools.ir_verify_richards` (`alien-ir-verify`, `quick`), and `runtime.amdp_patch` (live AMDP v1 incremental edit and delta emit latency via [`amdp_guard.aln`](amdp_guard.aln), `quick`).
+- **Multi-format binary validation and section breakdowns (`size.*`, `+2%`):**
+  - ELF64 (`size.<id>.bytes`, `.text`, `.rodata`, `.data`, `.bss`, `.rela`, `.dirty_pages`) for the compiler binary and 32 x86-64/AArch64 executables and relocatable objects.
+  - Mach-O64 (`size.<id>.bytes`, `.text`, `.const`, `.data`, `.data_const`) for `hello_darwin_a64` and `pc_lib_ios_a64`.
+  - COFF/PE64 (`size.<id>.bytes`, `.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`) for `pc_lib_win64`.
+  - Wasm32 (`size.<id>.bytes`, `.code`, `.data`, `.custom`, and host-profile `.gz9`) across all 17 Wasm32 compile outputs.
+  - Source volume: `size.src.loc` (hand-written `src/*.aln` lines, excluding generated `xa_compiler_all.aln` and template shards).
+- **Memory and live `/proc/self` RSS (`mem.*`):**
+  - Compiler peak RSS (`mem.<id>.max_rss_kb` via [`maxrss.c`](maxrss.c), 10% tolerance) across 9 compiles: `deltablue_o2_x64`, `deltablue_o2_x64_par`, `pc_lib_os`, `media_os_a64`, `app_dbm_native_x64`, `app_os_net_x64`, `app_media_full_a64`, `browser_web_wasm32`, and `stage2_self`.
+  - Live Linux process residency directly reading `/proc/self/status` (`VmHWM`, `VmRSS`) and `/proc/self/smaps_rollup` (`Rss`, `Private_Dirty`):
+    - `rss_arena_stream` (`quick`, [`mem_rss.aln`](mem_rss.aln)): 64 x 1 MiB streaming `with-arena` chunks (`peak_hwm_kb`, `steady_rss_kb`, `private_dirty_kb`).
+    - `rss_lib_trim` (`quick`, [`lib_rss_host.c`](lib_rss_host.c) built with `-DTRIM_ONLY` + [`lib_trim_mod.aln`](lib_trim_mod.aln)): `--lib` C-FFI 48 MiB (`4 x 8 MiB` `rt_slab_pool`-eligible + `1 x 16 MiB`) transient across 2 sequential worker threads + main thread with `rt_slab_pool` exit trim (`peak_hwm_kb`, `post_exit_rss_kb`, `private_dirty_kb`).
+    - `rss_jpeg_12mp` (`full`, [`lib_rss_host.c`](lib_rss_host.c) + [`lib_rss_mod.aln`](lib_rss_mod.aln)): persistent `--lib` 12MP (`4000x3000`) JPEG decode + resize (`peak_hwm_kb`, `mid_rss_kb`, `idle_rss_kb`, `private_dirty_kb`).
+    - `rss_acr_churn` (`full`, [`mem_rss.aln`](mem_rss.aln), `ALIEN_ACR_WORKERS=4`): multi-worker ACR actor-churn residency (`peak_hwm_kb`, `steady_rss_kb`, `private_dirty_kb`).
+  - Runtime GC statistics (`ALIEN_GC_STATS=1`) for `awfy_deltablue`, `hot_json`, `dom_png`, and `dom_jpeg`: `.alloc_bytes`, `.gc_count`, and `.peak_live_bytes` stay actively budgeted at `+5%` (noting `.peak_live_bytes` reflects last-GC survivor bytes until Wave 2's true `PEAK_LIVE` high-water mark replaces it in place).
+- **Copy-volume Cachegrind guard (`runtime.<id>.cg_ir`, `.cg_d1m`, `+3%`):**
+  - Runs deterministic `valgrind --tool=cachegrind --cache-sim=yes` with pinned portable cache geometry (`--I1=32768,8,64 --D1=32768,8,64 --LL=8388608,16,64`) and private per-task `--cachegrind-out-file` on `copy_concat` (`quick`, [`copy_kern.aln`](copy_kern.aln)), `copy_slice` (`full`, [`copy_kern.aln`](copy_kern.aln)), and `hot_json` (`full`, [`hot.aln`](hot.aln)), catching `rep movsb` / copy-volume explosions that bare instruction counts miss.
+- **Runtime workloads (`-O2` x86-64 under `env -i`):**
+  - All 11/11 AWFY benchmarks: core 6 in `quick` (`Permute`, `Queens`, `Richards`, `DeltaBlue`, `NBody`, `Sieve`) plus 5 in `full` (`Bounce`, `List`, `Mandelbrot`, `Storage`, `Towers`).
+  - Stdlib hot paths (`quick`, [`hot.aln`](hot.aln)): `hot_json`, `hot_hpack`, `hot_sha256`.
+  - Copy kernel (`quick`, [`copy_kern.aln`](copy_kern.aln)): `copy_concat`.
+  - Live AMDP v1 patch-to-delta latency (`quick`, [`amdp_guard.aln`](amdp_guard.aln)): `amdp_patch`.
+  - Domain and SciComp kernels (`full`): `dom_fft`, `dom_html5`, `dom_png`, `dom_jpeg` ([`domain.aln`](domain.aln)), plus `dom_scicomp` (80x80 2D Poisson Jacobi PCG + CSR SpMV in [`scicomp.aln`](scicomp.aln)).
+  - Actor workloads (`full`, `--acr`, [`actors.aln`](actors.aln)): `acr_pingpong` and `acr_spawn` (`ALIEN_ACR_WORKERS=1`) plus `acr_ring_mw` (4 concurrent 16-actor rings x 200 laps under `ALIEN_ACR_WORKERS=4`).
+  - Enforced startup latency (`quick`): `startup.hello` and `startup.eval`.
+  - Leaf C-ABI overhead ([`leaf_call.aln`](leaf_call.aln) + [`leaf_call.c`](leaf_call.c)): `runtime.leaf_cabi.insns`, `.alien_insns`, `.cycles`, `.branches`, `.branch_misses`, `.ps_per_call`, `.add1_ps`, `.mix_ps`.
+- **Zero-tolerance invariants (`invariant.*`, budget strictly `0`):**
+  - `elf_wx_segments`, `elf_exec_stack`, `elf_dynamic`, `elf_unreadable`: ELF64 security and structural checks across all x86-64 and AArch64 executables and objects.
+  - `disasm_bad`: zero `(bad)` instructions in raw x86-64 disassembly of `hello_o1_x64` and `mini_o1_x64`.
+  - `src_files_over_cap` (`<= 3000` LOC), `lib_files_over_cap` (`<= 2000` LOC), `tools_files_over_cap` (`<= 3000` LOC).
+  - `browser_web_over_1mib`: `browser_web_wasm32` strictly below 1,048,576 B.
+  - `codec_shake_leaks`: zero forbidden cross-codec symbols across all 5 isolated single-codec objects.
+  - `stage2_fixed_point` (`--heavy`): Stage-2 compiler matches `build/alien-compiler` byte for byte.
 
-## Rules
+## Schema v3 Rules (`bench/perf_guard/budgets.json`)
 
-- **Instruction counts** come from `perf stat -e instructions:u`. It counts user-space instructions of the process tree and does not move with host load.
-  - A compile fails above `+5%`.
-  - A runtime, domain, actor or startup program fails above `+3%`.
-- **Sizes** fail above `+2%`. **Memory** fails above `+5%`. **Invariants** fail on any violation.
-- **Wall time** is recorded for every metric.
-  - It fails above `+10%` only when perf instruction counts are unavailable and the pinned cores were quiet, and then only on a median of 3 or more samples. A quick run re-measures just the regressed jobs twice before deciding. Startup walls and the AlienPic emit walls never fail (see Startup and the real-world section), and a time under 50 µs is never recorded.
-  - Otherwise a wall regression prints `[WARN]`.
-  - Every task runs with `LC_ALL=C`, so perf output parses the same under any host locale.
-- **Host profiles:** instruction, wall and memory budgets are stored per host profile.
-  - A profile is keyed by architecture, CPU model and the ISA features that change instruction counts (`avx2`, `avx512f`, `avx512vl`, `bmi2`, `sha_ni`, `vaes`).
-  - A host without a profile reports those metrics as `[NEW]` and still enforces every size budget and invariant.
-  - Profiles never contain host names.
-- **Pinning:**
-  - Jobs run longest first in waves, one job per physical core, pinned with `taskset`.
-  - The guard samples `/proc/stat` for 1 s and takes the least busy cores allowed by the process CPU set (CPU 0's core excluded, at most one CPU per core).
-  - The run counts as quiet only when every picked core is at least 90% idle.
-- **Ratchet:**
-  - `--ratchet` lowers a budget only when the measurement beats it by more than the ratchet floor: `1%` for instructions, `3%` for memory, `10%` for wall time, any drop for sizes.
-  - It only sets or moves wall budgets on a 3-run median and adds budgets that are missing.
-  - It records invariant budgets only as 0, never ratchets info metrics, and never raises a budget.
-  - An invariant is always judged against 0, with or without a budget; a nonzero invariant budget is rejected as malformed.
-  - It writes as a compare-and-swap under a `flock` on the budgets file's directory, so concurrent ratchets cannot overwrite each other with looser values, and a crashed run never strands a lock.
-  - `--ratchet` needs `flock(1)`, `sha256sum` and `cut`, and read access to the budgets file's directory.
-- **Raising a budget** is a hand edit of `budgets.json` in a reviewed commit whose message states the reason and the measured cost. Never widen `tolerance_bp`, delete a metric, or edit a guard workload (`hot.aln`, `domain.aln`, `actors.aln`, `leaf_call.*`) without re-baselining it in the same commit.
+- **Hard-capped category tolerances (`tolerance_bp`):**
+  - `compile_insns`: `<= 500` bp (`+5%`)
+  - `runtime_insns`: `<= 300` bp (`+3%`)
+  - `cycles`: `<= 800` bp (`+8%`)
+  - `branches`: `<= 500` bp (`+5%`)
+  - `branch_misses`: `<= 1500` bp (`+15%`, with a 50,000-miss absolute floor)
+  - `cachegrind`: `<= 300` bp (`+3%`)
+  - `size`: `<= 200` bp (`+2%`, overridden by `abs_limit_bytes` such as `+4096 B` on isolated single-codec libraries)
+  - `mem`: `<= 1000` bp (`+5%` default for runtime RSS/GC, `+10%` for compiler peak RSS)
+  - `wall`: `<= 2500` bp (`+10%` without perf, `+25%` backstop with perf on quiet-core 3-rep medians)
+  - `invariant`: strictly `0`
+- **Host profiles:** instruction, cycle, branch, Cachegrind, wall, memory, and gzip metrics live in per-host profiles keyed by architecture, CPU model, and ISA feature subset (never hostnames). Sizes and invariants are host independent.
+- **Frozen workloads:** SHA-256 digests of all 19 frozen guard workload and catalog files (`pgc/frozen-workloads`, including `tools/scripts/perf_guard/catalog.aln`, `maxrss.c`, `lib_trim_mod.aln`, and all workload/codec sources) live in `budgets.json` `workloads` and are verified before Phase 1 execution so unintentional workload or argument edits fail loudly.
+- **Raising a budget:** edit `budgets.json` by hand, record the rationale in `raises` (or temporary tracking in `debts`), and include an exact `Perf-Budget-Raise: <metric> <old>-><new> <reason>` trailer in the reviewed commit message.
 
 ## Files
 
-- [`budgets.json`](budgets.json): schema `alien-perf-guard/v2` (v1 files still load), with these sections:
-  - `tolerance_bp` and `ratchet_floor_bp` per category.
-  - informational `goals`: the pre-regression reference points.
-  - host-independent `sizes` (sizes and invariants).
-  - per-host `profiles`.
-- [`../../tools/scripts/check_perf_guard.aln`](../../tools/scripts/check_perf_guard.aln): the guard (catalog, measurement, comparison, ratchet, `--json-out` report).
-- [`../../tools/ci/perf-guard.yml`](../../tools/ci/perf-guard.yml): a ready-to-copy GitHub Actions workflow running `make check-perf-guard`.
-  - Copy it to `.github/workflows/` with a token that has the `workflow` scope.
-  - Hosted runners without hardware counters or a budget profile enforce the size budgets and invariants, and fail on any harness error.
+- [`budgets.json`](budgets.json): schema `alien-perf-guard/v3` budgets, tolerances, `abs_limit_bytes`, `workloads` SHA-256 map, `debts`, `raises`, `goals`, `sizes`, and per-host `profiles`.
+- [`../../tools/scripts/check_perf_guard.aln`](../../tools/scripts/check_perf_guard.aln): CLI entrypoint and orchestrator.
+- [`../../tools/scripts/perf_guard/catalog.aln`](../../tools/scripts/perf_guard/catalog.aln): declarative compile, cross-target, codec, pillar, runtime, RSS, Cachegrind, and dev-loop catalogs.
+- [`../../tools/scripts/perf_guard/formats.aln`](../../tools/scripts/perf_guard/formats.aln): pure-Alien ELF64, Mach-O64, COFF/PE64, Wasm32, AMBC, symbol-table leak, disassembly, and file-cap checks.
+- [`../../tools/scripts/perf_guard/measure.aln`](../../tools/scripts/perf_guard/measure.aln): 32-core dynamic per-CPU actor queue, 4-counter PMU and Cachegrind runners, and `env -i` isolation.
+- [`../../tools/scripts/perf_guard/verdict.aln`](../../tools/scripts/perf_guard/verdict.aln): schema v3 validation, two-gate verdict, `--check-budget-diff`, orphan checks, and flock-CAS ratcheting.
+- [`../../tools/scripts/perf_guard/report.aln`](../../tools/scripts/perf_guard/report.aln): report rendering, `alien-perf-guard-report/v2` provenance JSON, error-report hygiene, and `--compare`.
+- [`../../tools/scripts/perf_guard/selftest.aln`](../../tools/scripts/perf_guard/selftest.aln): unit and contract test suite (`--self-test`).
+- [`../../tools/scripts/bisect_perf_guard.aln`](../../tools/scripts/bisect_perf_guard.aln): `git bisect` helper rebuilding `build/alien-compiler` cleanly per commit.
+- [`../../tools/ci/perf-guard.yml`](../../tools/ci/perf-guard.yml): ready-to-copy GitHub Actions workflow (`perf-guard-quick`, `perf-guard-budget-diff`, and `perf-guard-full`).
+- Guard workloads: [`hot.aln`](hot.aln), [`domain.aln`](domain.aln), [`scicomp.aln`](scicomp.aln), [`amdp_guard.aln`](amdp_guard.aln), [`actors.aln`](actors.aln), [`copy_kern.aln`](copy_kern.aln), [`mem_rss.aln`](mem_rss.aln), [`lib_trim_mod.aln`](lib_trim_mod.aln), [`lib_rss_mod.aln`](lib_rss_mod.aln), [`lib_rss_host.c`](lib_rss_host.c), [`leaf_call.aln`](leaf_call.aln), [`leaf_call.c`](leaf_call.c), [`maxrss.c`](maxrss.c), and the 5 isolated single-codec modules under `codecs/`.

@@ -1,0 +1,403 @@
+;;; tools/scripts/perf_guard/report.aln -- Human reports, JSON v2 provenance, error reports and report diffing.
+
+(module perf_guard.report
+  (export fmt-ratio-2 fmt-bp row-line print-rows print-msgs
+          count-verdict count-ratchetable unit-of jstr emit-str-vec
+          collect-provenance report-json-v2 write-error-report compare-reports)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as js)
+
+  ;; ===========================================================================
+  ;; Formatting and unit helpers
+  ;; ===========================================================================
+
+  ;; Computes overflow-safe half-up rounded (a * b) / c for a >= 0 and 0 <= b <= 20000.
+  (def- mul-div-round ((a i64) (b i64) (c i64)) -> i64
+    (let* ((q (fx/ a c))
+           (r (fxmod a c))
+           (rb (fx* r b))
+           (rem (fxmod rb c))
+           (base (fx+ (fx* q b) (fx/ rb c))))
+      (if (fx>= (fx* rem 2) c) (fx+ base 1) base)))
+
+  ;; Formats a value against a positive goal with 2-decimal fractional ratio or "at/under goal".
+  (def fmt-ratio-2 ((v i64) (g i64)) -> str
+    (cond
+      ((fx<= g 0) "")
+      ((fx<= v g) "at/under goal")
+      (t (let* ((h (mul-div-round v 100 g))
+                (w (fx/ h 100))
+                (fr (fxmod h 100)))
+           (cat (str w) "." (if (fx< fr 10) "0" "") (str fr) "x over")))))
+
+  ;; Formats signed basis points as a two-decimal percentage string such as "+4.25%".
+  (def fmt-bp ((bp i64)) -> str
+    (let* ((neg (fx< bp 0))
+           (a (if neg (fx- 0 bp) bp))
+           (fr (fxmod a 100)))
+      (cat (if neg "-" "+") (str (fx/ a 100)) "." (if (fx< fr 10) "0" "") (str fr) "%")))
+
+  ;; Overflow-safe signed delta in basis points of value against base, clamped to +-10^9.
+  (def- delta-bp ((value i64) (base i64)) -> i64
+    (let* ((d (fx- value base))
+           (ad (if (fx< d 0) (fx- 0 d) d))
+           (m (cond
+                ((fx<= base 0) 0)
+                ((fx> (fx/ ad base) 100000) 1000000000)
+                ((fx< ad 100000000000000) (fx/ (fx* ad 10000) base))
+                ((fx>= base 10000) (fx/ ad (fx/ base 10000)))
+                (t (fx* (fx/ ad base) 10000)))))
+      (if (fx< d 0) (fx- 0 m) m)))
+
+  ;; Returns the human-readable unit suffix for a metric id.
+  (def unit-of ((id str)) -> str
+    (cond
+      ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) " insns")
+      ((s/ends-with id ".cycles") " cycles")
+      ((s/ends-with id ".branches") " branches")
+      ((s/ends-with id ".branch_misses") " misses")
+      ((s/ends-with id ".cg_ir") " Ir")
+      ((s/ends-with id ".cg_d1m") " D1m")
+      ((s/ends-with id "_us") " us")
+      ((or (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")) " ps/call")
+      ((or (s/ends-with id ".loc") (s/ends-with id "_loc")) " lines")
+      ((s/ends-with id "_kb") " KiB")
+      ((s/ends-with id ".dirty_pages") " pages")
+      ((or (s/ends-with id ".gc_count") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "")
+      (t " B")))
+
+  ;; Quotes and escapes a string as a JSON string literal.
+  (def jstr ((x str)) -> str
+    (cat "\"" (js/json-escape x) "\""))
+
+  ;; Emits a JSON string array on one line.
+  (def emit-str-vec ((xs (list any)) (acc str)) -> str
+    (if (null xs)
+      (cat "[" acc "]")
+      (emit-str-vec (cdr xs) (cat acc (if (equal acc "") "" ", ") (jstr (str (car xs)))))))
+
+  ;; Default classifier identifying real-world application and library rows when no callback is passed.
+  (def- default-app-row-p ((id str)) -> bool
+    (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic")
+        (s/contains id "media_os_a64") (s/contains id "codec_") (s/contains id "stage2")
+        (s/starts-with id "size.compiler.")))
+
+  ;; Invokes app-row-fn on id, falling back to default-app-row-p when app-row-fn is nil.
+  (def- is-app-row ((id str) (app-row-fn any)) -> bool
+    (if (null app-row-fn) (default-app-row-p id) (not (null (funcall app-row-fn id)))))
+
+  ;; Explains how a NEW row receives a budget.
+  (def- new-note ((cat-name str) (n i64)) -> str
+    (if (and (equal cat-name "wall") (fx< n 3))
+      " (no budget yet; a 3-sample --full --ratchet records it)"
+      " (no budget yet; --ratchet records it)"))
+
+  ;; Formats one report row #(id cat value budget limit verdict delta-bp samples) for human output.
+  (def row-line ((r (vec any)) (goals any)) -> str
+    (let* ((id (at r 0))
+           (g (if (and (mapp goals) (has goals id) (fixnump (get goals id))) (get goals id) -1))
+           (gtxt (if (fx> g 0) (cat " (goal " (s/fmt-commas g) ", " (fmt-ratio-2 (at r 2) g) ")") "")))
+      (cond
+        ((equal (at r 5) "INFO")
+         (cat "[INFO]     " id " = " (s/fmt-commas (at r 2)) (unit-of id) " (tracked, not budgeted)" gtxt))
+        ((equal (at r 5) "NEW")
+         (cat "[NEW]      " id " = " (s/fmt-commas (at r 2)) (unit-of id) (new-note (at r 1) (at r 7)) gtxt))
+        (t
+         (cat (s/pad-right (cat "[" (at r 5) "]") 11 " ") id " = " (s/fmt-commas (at r 2)) (unit-of id)
+              " vs budget " (s/fmt-commas (at r 3)) " (" (fmt-bp (at r 6)) ", limit "
+              (s/fmt-commas (at r 4)) ")" gtxt)))))
+
+  ;; Filters rows whose app-row classification matches want, preserving order.
+  (def- filter-rows ((rows (list any)) (want bool) (app-row-fn any) (acc (list any))) -> (list any)
+    (cond
+      ((null rows) (reverse acc))
+      ((eq (is-app-row (at (car rows) 0) app-row-fn) want)
+       (filter-rows (cdr rows) want app-row-fn (cons (car rows) acc)))
+      (t (filter-rows (cdr rows) want app-row-fn acc))))
+
+  ;; Prints a list of rows in order.
+  (def- print-row-list ((rows (list any)) (goals any)) -> i64 !io
+    (if (null rows) 0 (progn (print (row-line (car rows) goals)) (print-row-list (cdr rows) goals))))
+
+  ;; Prints all rows with real-world applications and libraries first, then microbenchmarks and invariants.
+  (def print-rows ((rows (list any)) (goals any) (app-row-fn any)) -> i64 !io
+    (progn
+      (print "== Real-world apps and libraries (compiler self-host, browser, AlienPic, AlienDB, AlienWeb, AlienNet, crypto, ML, media, codecs) ==")
+      (print-row-list (filter-rows rows t app-row-fn nil) goals)
+      (print "== Microbenchmarks, AWFY, kernels, memory and invariants ==")
+      (print-row-list (filter-rows rows nil app-row-fn nil) goals)))
+
+  ;; Prints each message string prefixed by pfx.
+  (def print-msgs ((pfx str) (ms (list str))) -> i64 !io
+    (if (null ms) 0 (progn (print (cat pfx (car ms))) (print-msgs pfx (cdr ms)))))
+
+  ;; Counts rows whose verdict slot equals v.
+  (def count-verdict ((rows (list any)) (v str) (acc i64)) -> i64
+    (if (null rows) acc (count-verdict (cdr rows) v (if (equal (at (car rows) 5) v) (fx+ acc 1) acc))))
+
+  ;; Counts IMPROVED rows that --ratchet will lock in (wall/cycles/branch_misses rows need >= 3 samples).
+  (def count-ratchetable ((rows (list any)) (acc i64)) -> i64
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (c (at r 1))
+             (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses"))))
+        (count-ratchetable (cdr rows)
+                           (if (and (equal (at r 5) "IMPROVED") (or (not noisy) (fx>= (at r 7) 3)))
+                             (fx+ acc 1)
+                             acc)))))
+
+  ;; ===========================================================================
+  ;; Provenance collection and JSON v2 report emission
+  ;; ===========================================================================
+
+  ;; Returns the first non-empty trimmed line of s, or fallback when empty.
+  (def- first-line-or ((t0 str) (fallback str)) -> str
+    (first-line-loop (s/split-lines t0) fallback))
+
+  ;; Line loop of first-line-or.
+  (def- first-line-loop ((ls (list str)) (fallback str)) -> str
+    (cond
+      ((null ls) fallback)
+      ((fx> (len (s/trim (car ls))) 0) (s/trim (car ls)))
+      (t (first-line-loop (cdr ls) fallback))))
+
+  ;; Probes "<bin> --version" and returns its first line, or "unavailable" when absent.
+  (def- probe-tool-ver ((bin any)) -> str (!fs-ro !exec !try)
+    (if (not (stringp bin))
+      "unavailable"
+      (let ((r (sh/exec-cmd (list bin "--version") "")))
+        (if (fx= (at r 0) 0)
+          (first-line-or (cat (at r 1) "\n" (at r 2)) "unknown")
+          "unavailable"))))
+
+  ;; Resolves the C compiler executable path from CC env var or PATH.
+  (def- resolve-cc () -> any (!fs-ro !exec !try)
+    (let ((e (sh/getenv "CC")))
+      (if (and (stringp e) (fx> (len (s/trim e)) 0))
+        (let ((ws (s/split-ws (s/trim e))))
+          (if (pairp ws) (or (sh/which (car ws)) (if (sh/exec-p (car ws)) (car ws) nil)) nil))
+        (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))))
+
+  ;; Computes lowercase hex SHA-256 of path using sha256sum when available, else built-in sha256.
+  (def- file-sha256 ((path str)) -> str (!fs-ro !exec !try)
+    (cond
+      ((not (sh/file-p path)) "missing")
+      ((stringp (sh/which "sha256sum"))
+       (let* ((r (sh/exec-cmd (list "sha256sum" "--" path) ""))
+              (ws (if (fx= (at r 0) 0) (s/split-ws (s/trim (at r 1))) nil)))
+         (if (and (pairp ws) (fx= (len (car ws)) 64))
+           (car ws)
+           (s/bytes-to-hex (sha256 (read-file path))))))
+      (t (s/bytes-to-hex (sha256 (read-file path))))))
+
+  ;; Collects run provenance: run_id, git_sha, git_dirty, compiler_sha256, tool_versions, host, flags, counts.
+  (def collect-provenance ((root str) (compiler-path str) (host str) (flags (list str))
+                           (expected-n i64) (measured-n i64)) -> any (!io !fs-ro !exec !try)
+    (let* ((run-id (cat (str (fx/ (sys-time-ns) 1000000000)) "-" (sh/rand-hex 8)))
+           (r-sha (sh/exec-cmd (list "git" "-C" root "rev-parse" "HEAD") ""))
+           (gsha (if (fx= (at r-sha 0) 0) (s/trim (at r-sha 1)) "unknown"))
+           (r-st (sh/exec-cmd (list "git" "-C" root "status" "--porcelain") ""))
+           (dirty (and (fx= (at r-st 0) 0) (fx> (len (s/trim (at r-st 1))) 0)))
+           (csha (file-sha256 compiler-path))
+           (tvers (map "perf" (probe-tool-ver (sh/which "perf"))
+                       "valgrind" (probe-tool-ver (sh/which "valgrind"))
+                       "cc" (probe-tool-ver (resolve-cc))
+                       "gzip" (probe-tool-ver (sh/which "gzip")))))
+      (map "run_id" run-id "git_sha" gsha "git_dirty" dirty "compiler_sha256" csha
+           "tool_versions" tvers "host" host "flags" flags
+           "expected_count" expected-n "measured_count" measured-n)))
+
+  ;; Emits tool_versions object in fixed key order.
+  (def- emit-tool-versions ((tv any)) -> str
+    (let ((m (if (mapp tv) tv (make-map))))
+      (cat "{\"cc\":" (jstr (js/jget-str m "cc" "unavailable"))
+           ",\"gzip\":" (jstr (js/jget-str m "gzip" "unavailable"))
+           ",\"perf\":" (jstr (js/jget-str m "perf" "unavailable"))
+           ",\"valgrind\":" (jstr (js/jget-str m "valgrind" "unavailable")) "}")))
+
+  ;; Emits JSON array body of report rows.
+  (def- rows-json ((rows (list any)) (acc str)) -> str
+    (if (null rows)
+      acc
+      (let ((r (car rows)))
+        (rows-json (cdr rows)
+                   (cat acc (if (equal acc "") "" ",")
+                        "{\"id\":" (jstr (at r 0))
+                        ",\"cat\":" (jstr (at r 1))
+                        ",\"value\":" (str (at r 2))
+                        ",\"budget\":" (str (at r 3))
+                        ",\"limit\":" (str (at r 4))
+                        ",\"verdict\":" (jstr (at r 5))
+                        ",\"delta_bp\":" (str (at r 6))
+                        ",\"samples\":" (str (at r 7)) "}")))))
+
+  ;; Emits an alien-perf-guard-report/v2 JSON string with full provenance, status, errors and ordered rows.
+  (def report-json-v2 ((prov any) (mode str) (perf-ok bool) (status str)
+                       (errs (list str)) (rows (list any)) (app-row-fn any)) -> str
+    (let* ((p (if (mapp prov) prov (make-map)))
+           (fl (if (has p "flags") (get p "flags") nil))
+           (ordered (append (filter-rows rows t app-row-fn nil) (filter-rows rows nil app-row-fn nil))))
+      (cat "{\"schema\":\"alien-perf-guard-report/v2\""
+           ",\"run_id\":" (jstr (js/jget-str p "run_id" ""))
+           ",\"git_sha\":" (jstr (js/jget-str p "git_sha" "unknown"))
+           ",\"git_dirty\":" (if (and (has p "git_dirty") (not (null (get p "git_dirty")))) "true" "false")
+           ",\"compiler_sha256\":" (jstr (js/jget-str p "compiler_sha256" "missing"))
+           ",\"tool_versions\":" (emit-tool-versions (get p "tool_versions"))
+           ",\"mode\":" (jstr mode)
+           ",\"host\":" (jstr (js/jget-str p "host" ""))
+           ",\"perf\":" (if perf-ok "true" "false")
+           ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
+           ",\"expected_count\":" (str (js/jget-int p "expected_count" 0))
+           ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
+           ",\"status\":" (jstr status)
+           ",\"errors\":" (emit-str-vec errs "")
+           ",\"rows\":[" (rows-json ordered "") "]}\n")))
+
+  ;; Atomically writes an ERROR v2 JSON report to json-out so exit 2 never leaves a stale PASS report.
+  (def write-error-report ((json-out str) (prov any) (mode str) (perf-ok bool)
+                           (errs (list str)) (rows (list any)) (app-row-fn any)) -> bool (!fs-ro !fs !try)
+    (if (equal json-out "")
+      t
+      (sh/write-atomic json-out (report-json-v2 prov mode perf-ok "ERROR" errs rows app-row-fn) nil)))
+
+  ;; ===========================================================================
+  ;; Report comparison (--compare <base.json> <head.json>)
+  ;; ===========================================================================
+
+  ;; Converts a vector to a list preserving element order.
+  (def- vec-to-list ((v any)) -> (list any)
+    (vec-to-list-at v (fx- (len v) 1) nil))
+
+  ;; Backward index loop of vec-to-list.
+  (def- vec-to-list-at ((v any) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0) acc (vec-to-list-at v (fx- i 1) (cons (at v i) acc))))
+
+  ;; Loads a v1 or v2 report JSON into a map id -> value, or a map with "error".
+  ;; Rejects ERROR status and empty row arrays so --compare never passes on harness errors.
+  (def- load-report-vals ((path str)) -> any (!fs-ro !try)
+    (if (not (sh/file-p path))
+      (map "error" (cat "report not found: " path))
+      (let ((tr (xa-try (lambda () -> str (read-file path)))))
+        (if (not (eq (at tr 0) 'ok))
+          (map "error" (cat "could not read " path ": " (str (at tr 1))))
+          (let ((d (js/decode (at tr 1))))
+            (cond
+              ((not (eq (car d) 'ok)) (map "error" (cat "malformed " path ": " (str (cdr d)))))
+              ((not (mapp (cdr d))) (map "error" (cat path ": root must be an object")))
+              ((not (or (equal (js/jget-str (cdr d) "schema" "") "alien-perf-guard-report/v1")
+                        (equal (js/jget-str (cdr d) "schema" "") "alien-perf-guard-report/v2")))
+               (map "error" (cat path ": unsupported report schema")))
+              ((equal (js/jget-str (cdr d) "status" "") "ERROR")
+               (map "error" (cat path ": cannot compare report with status ERROR")))
+              ((not (vecp (get (cdr d) "rows"))) (map "error" (cat path ": missing rows array")))
+              ((fx= (len (get (cdr d) "rows")) 0) (map "error" (cat path ": report has zero rows")))
+              (t (fold-report-rows path (vec-to-list (get (cdr d) "rows")) (make-map) (make-map)))))))))
+
+  ;; Folds non-INFO report rows into a map id -> integer value, rejecting malformed, negative, or duplicate IDs
+  ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
+  (def- fold-report-rows ((path str) (rs (list any)) (seen any) (acc any)) -> any
+    (if (null rs)
+      acc
+      (let ((r (car rs)))
+        (cond
+          ((or (not (mapp r)) (not (stringp (get r "id"))) (not (fixnump (get r "value"))) (fx< (get r "value") 0))
+           (map "error" (cat path ": malformed or negative row in report")))
+          ((has seen (get r "id"))
+           (map "error" (cat path ": duplicate row id " (get r "id"))))
+          (t (let* ((id (get r "id"))
+                    (seen1 (put seen id t)))
+               (if (equal (js/jget-str r "verdict" "") "INFO")
+                 (fold-report-rows path (cdr rs) seen1 acc)
+                 (fold-report-rows path (cdr rs) seen1 (put acc id (get r "value"))))))))))
+
+  ;; Noise threshold (basis points) for classifying regressions/improvements in compare-reports.
+  (def- compare-thresh-bp ((id str)) -> i64
+    (cond
+      ((or (s/starts-with id "invariant.") (s/starts-with id "size.")) 0)
+      ((and (s/ends-with id ".insns") (s/starts-with id "compile.")) 50)
+      ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) 30)
+      ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m") (s/ends-with id ".branches")) 100)
+      ((s/ends-with id ".cycles") 300)
+      ((or (s/ends-with id ".branch_misses") (s/starts-with id "mem.")) 500)
+      (t 1000)))
+
+  ;; True when id is an informational metric excluded from regression failures.
+  (def- info-id-p ((id str)) -> bool
+    (s/starts-with id "info."))
+
+  ;; Merges and deduplicates keys from maps a and b into a sorted string list.
+  (def- union-keys ((a any) (b any)) -> (list str)
+    (s/uniq-sorted (s/sort-strings (append (str-keys (map-keys a) nil) (str-keys (map-keys b) nil)))))
+
+  ;; Filters string keys from a raw map-keys list.
+  (def- str-keys ((ks (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((stringp (car ks)) (str-keys (cdr ks) (cons (car ks) acc)))
+      (t (str-keys (cdr ks) acc))))
+
+  ;; Exact overflow-safe basis-points threshold delta: floor(bv * bp / 10000), keeping remainder term.
+  (def- bp-allow ((bv i64) (bp i64)) -> i64
+    (if (or (fx<= bv 0) (fx<= bp 0))
+      0
+      (let* ((q (fx/ bv 10000))
+             (r (fx- bv (fx* q 10000))))
+        (fx+ (fx* q bp) (fx/ (fx* r bp) 10000)))))
+
+  ;; Partitions metric ids into #(regressions improvements new-ids missing-ids).
+  (def- classify-diff ((ks (list str)) (bm any) (hm any)
+                       (regs (list str)) (imps (list str)) (news (list str)) (miss (list str))) -> (vec any)
+    (if (null ks)
+      (vec (reverse regs) (reverse imps) (reverse news) (reverse miss))
+      (let* ((k (car ks))
+             (hb (has bm k))
+             (hh (has hm k)))
+        (cond
+          ((and hb (not hh))
+           (classify-diff (cdr ks) bm hm regs imps news
+                          (cons (cat k " (was " (s/fmt-commas (get bm k)) (unit-of k) ")") miss)))
+          ((and (not hb) hh)
+           (classify-diff (cdr ks) bm hm regs imps
+                          (cons (cat k " = " (s/fmt-commas (get hm k)) (unit-of k)) news) miss))
+          ((info-id-p k) (classify-diff (cdr ks) bm hm regs imps news miss))
+          (t (let* ((bv (get bm k))
+                    (hv (get hm k))
+                    (bp (delta-bp hv bv))
+                    (th (compare-thresh-bp k))
+                    (allow (bp-allow bv th))
+                    (line (cat k ": " (s/fmt-commas bv) " -> " (s/fmt-commas hv) (unit-of k)
+                               " (" (fmt-bp bp) ")"))
+                    (is-reg (if (fx= th 0) (fx> hv bv) (and (fx> hv bv) (fx> (fx- hv bv) allow))))
+                    (is-imp (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow)))))
+               (classify-diff (cdr ks) bm hm
+                              (if is-reg (cons line regs) regs)
+                              (if is-imp (cons line imps) imps)
+                              news miss)))))))
+
+  ;; Compares two v1/v2 report JSON files, prints diffs and returns 0 (clean), 1 (regressions) or 2 (error).
+  (def compare-reports ((base-path str) (head-path str)) -> i64 (!io !fs-ro !try)
+    (let* ((bm (load-report-vals base-path))
+           (hm (load-report-vals head-path)))
+      (cond
+        ((has bm "error") (progn (print (cat "[ERROR] " (get bm "error"))) 2))
+        ((has hm "error") (progn (print (cat "[ERROR] " (get hm "error"))) 2))
+        (t (let* ((d (classify-diff (union-keys bm hm) bm hm nil nil nil nil))
+                  (regs (at d 0))
+                  (imps (at d 1))
+                  (news (at d 2))
+                  (miss (at d 3)))
+             (progn
+               (print (cat "== Regressions (" (str (len regs)) ") =="))
+               (print-msgs "  [FAIL]     " regs)
+               (print (cat "== Improvements (" (str (len imps)) ") =="))
+               (print-msgs "  [IMPROVED] " imps)
+               (print (cat "== New metrics (" (str (len news)) ") =="))
+               (print-msgs "  [NEW]      " news)
+               (print (cat "== Missing metrics (" (str (len miss)) ") =="))
+               (print-msgs "  [WARN]     " miss)
+               (print (cat "COMPARE: " (str (len regs)) " regressions, " (str (len imps))
+                           " improvements, " (str (len news)) " new, " (str (len miss)) " missing"))
+               (if (pairp regs) 1 0))))))))

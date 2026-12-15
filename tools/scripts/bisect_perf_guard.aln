@@ -1,0 +1,259 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/bisect_perf_guard.aln -- Clean git bisect driver and step runner for Alien Perf-Guard v3.0.
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib tools/scripts/bisect_perf_guard.aln \
+;;;       --good <rev> --bad <rev> --metric <id> --threshold <val> [--mode quick|full] [--only <substr>]
+;;;   ./build/alien-run --lib-dir lib tools/scripts/bisect_perf_guard.aln \
+;;;       --step --metric <id> --threshold <val> [--mode quick|full] [--only <substr>]
+;;;
+;;; Exit codes in --step mode (git bisect run convention):
+;;;   0   = good (metric <= threshold)
+;;;   1   = bad  (metric > threshold)
+;;;   125 = skip (build failed or metric unavailable on this commit)
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as js)
+
+;; Prints CLI usage help text.
+(def- print-usage () -> i64 !io
+  (progn
+    (print "Usage:")
+    (print "  bisect_perf_guard.aln --good <rev> --bad <rev> --metric <id> --threshold <val> [--mode quick|full] [--only <substr>]")
+    (print "  bisect_perf_guard.aln --step --metric <id> --threshold <val> [--mode quick|full] [--only <substr>]")
+    (print "")
+    (print "Options:")
+    (print "  --good <rev>        Known good git revision (driver mode)")
+    (print "  --bad <rev>         Known bad git revision (driver mode)")
+    (print "  --step              Run one bisect evaluation step on HEAD (for git bisect run)")
+    (print "  --metric <id>       Perf-Guard metric id (e.g. compile.hello_o1_x64.insns)")
+    (print "  --threshold <val>   Non-negative integer ceiling: <= threshold is good (0), > is bad (1)")
+    (print "  --mode quick|full   Guard tier to run (default: quick)")
+    (print "  --only <substr>     Optional --only filter forwarded to check_perf_guard.aln")
+    (print "  -h, --help          Show this help message and exit 0")
+    0))
+
+;; Default options map.
+(def- default-opts () -> any
+  (map "help" nil "step" nil "good" "" "bad" "" "metric" "" "threshold" -1 "has-threshold" nil
+       "mode" "quick" "heavy" nil "only" "" "guard-script" "tools/scripts/check_perf_guard.aln" "error" ""))
+
+;; Parses CLI arguments into an options map.
+(def- parse-args ((as (list str)) (o any)) -> any
+  (cond
+    ((null as) o)
+    ((or (equal (car as) "--help") (equal (car as) "-h")) (put o "help" t))
+    ((equal (car as) "--step") (parse-args (cdr as) (put o "step" t)))
+    ((equal (car as) "--heavy") (parse-args (cdr as) (put o "heavy" t)))
+    ((and (equal (car as) "--good") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "good" (car (cdr as)))))
+    ((and (equal (car as) "--bad") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "bad" (car (cdr as)))))
+    ((and (equal (car as) "--metric") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "metric" (car (cdr as)))))
+    ((and (equal (car as) "--guard-script") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "guard-script" (car (cdr as)))))
+    ((and (equal (car as) "--mode") (pairp (cdr as)))
+     (let ((m (car (cdr as))))
+       (if (or (equal m "quick") (equal m "full"))
+         (parse-args (cdr (cdr as)) (put o "mode" m))
+         (put o "error" (cat "--mode must be quick or full, got " m)))))
+    ((and (equal (car as) "--only") (pairp (cdr as)))
+     (parse-args (cdr (cdr as)) (put o "only" (car (cdr as)))))
+    ((and (equal (car as) "--threshold") (pairp (cdr as)))
+     (let ((v (s/parse-uint (car (cdr as)))))
+       (if (and (fixnump v) (fx>= v 0))
+         (parse-args (cdr (cdr as)) (put (put o "threshold" v) "has-threshold" t))
+         (put o "error" (cat "--threshold needs a non-negative integer, got " (car (cdr as)))))))
+    (t (put o "error" (cat "unknown or incomplete argument: " (car as))))))
+
+;; Validates parsed CLI options, returning an error string or "".
+(def- validate-opts ((o any)) -> str
+  (cond
+    ((not (equal (get o "error") "")) (get o "error"))
+    ((equal (get o "metric") "") "--metric <id> is required")
+    ((not (get o "has-threshold")) "--threshold <val> is required")
+    ((and (not (get o "step")) (or (equal (get o "good") "") (equal (get o "bad") "")))
+     "driver mode requires both --good <rev> and --bad <rev> (or pass --step)")
+    ((and (get o "step") (or (not (equal (get o "good") "")) (not (equal (get o "bad") ""))))
+     "--step cannot be combined with --good or --bad")
+    (t "")))
+
+;; Maps metric stems whose catalog workload ID differs from their size metric stem.
+(def- alias-only ((w str)) -> str
+  (if (equal w "alienpic_a64_aot") "app_alienpic_aot" w))
+
+;; Derives a default --only substring from metric id when omitted, so bisect skips unrelated v3 workloads on old commits.
+(def- infer-only ((metric str) (only str)) -> str
+  (cond
+    ((not (equal only "")) only)
+    ((equal metric "invariant.stage2_fixed_point") "stage2_self")
+    ((equal metric "invariant.codec_shake_leaks") "codec_")
+    ((equal metric "invariant.browser_web_over_1mib") "browser_web_wasm32")
+    (t (let ((p1 (s/index-of metric ".")))
+         (if (fx< p1 0)
+           ""
+           (let* ((pfx (sub metric 0 p1))
+                  (rest (sub metric (fx+ p1 1) (len metric)))
+                  (p2 (s/index-of rest ".")))
+             (if (and (fx> p2 0)
+                      (or (equal pfx "compile") (equal pfx "runtime") (equal pfx "startup")
+                          (equal pfx "size") (equal pfx "mem") (equal pfx "tools")))
+               (let ((w (sub rest 0 p2)))
+                 (if (or (equal w "alien") (equal w "compiler") (equal w "src")) "" (alias-only w)))
+               "")))))))
+
+;; True when a single output line is an explicit Stage-2 vs Stage-3 cmp divergence diagnostic.
+(def- fixed-point-cmp-line-p ((ln str)) -> bool
+  (or (and (s/contains ln "/stage2") (s/contains ln "/stage3") (s/contains ln " differ:"))
+      (and (s/starts-with ln "cmp: EOF on ") (or (s/contains ln "/stage2") (s/contains ln "/stage3")))))
+
+;; Checks line-by-line whether make -B build/alien-compiler failed on the Stage-2 vs Stage-3 cmp check.
+(def- fixed-point-lines-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((fixed-point-cmp-line-p (s/trim (car ls))) t)
+    (t (fixed-point-lines-p (cdr ls)))))
+
+;; True when make -B build/alien-compiler failed specifically on the Stage-2 vs Stage-3 cmp check.
+(def- fixed-point-build-fail-p ((out str)) -> bool
+  (fixed-point-lines-p (s/split-lines out)))
+
+;; Runs guard once; if --quick matches no workload OR omits the requested full-only metric, retries with --full.
+(def- exec-guard-metric ((gscript str) (mode str) (heavy bool) (only str) (jout str) (metric str)) -> (vec any) (!fs-ro !exec !try)
+  (let* ((r1 (sh/exec-cmd (guard-argv gscript mode heavy only jout) ""))
+         (v1 (if (fx= (at r1 0) 2) -1 (read-metric-from-report jout metric)))
+         (retry-full (and (equal mode "quick")
+                          (or (and (fx= (at r1 0) 2)
+                                   (s/contains (cat (at r1 1) (at r1 2)) "matches no workload"))
+                              (and (not (fx= (at r1 0) 2)) (fx< v1 0))))))
+    (if (not retry-full)
+      (vec (at r1 0) v1)
+      (let* ((r2 (sh/exec-cmd (guard-argv gscript "full" heavy only jout) ""))
+             (v2 (if (fx= (at r2 0) 2) -1 (read-metric-from-report jout metric))))
+        (vec (at r2 0) v2)))))
+
+;; Extracts the integer value of metric from a non-ERROR v1/v2 JSON report file, or -1 when invalid/missing.
+(def- read-metric-from-report ((path str) (metric str)) -> i64 (!fs-ro !try)
+  (if (not (sh/file-p path))
+    -1
+    (let ((tr (xa-try (lambda () -> str (read-file path)))))
+      (if (not (eq (at tr 0) 'ok))
+        -1
+        (let ((d (js/decode (at tr 1))))
+          (if (and (eq (car d) 'ok) (mapp (cdr d))
+                   (not (equal (js/jget-str (cdr d) "status" "") "ERROR"))
+                   (vecp (get (cdr d) "rows")))
+            (find-row-val (get (cdr d) "rows") metric 0)
+            -1))))))
+
+;; Vector scan loop of read-metric-from-report.
+(def- find-row-val ((rows any) (metric str) (i i64)) -> i64
+  (if (fx>= i (len rows))
+    -1
+    (let ((r (at rows i)))
+      (if (and (mapp r) (equal (get r "id") metric) (fixnump (get r "value")))
+        (get r "value")
+        (find-row-val rows metric (fx+ i 1))))))
+
+;; Builds argv for check_perf_guard.aln for one bisect evaluation step.
+;; Passes --allow-unbudgeted --skip-workload-check so bisect works cleanly across v2->v3 commit boundaries.
+(def- guard-argv ((gscript str) (mode str) (heavy bool) (only str) (json-out str)) -> (list str)
+  (let* ((base (list "./build/alien-run" "--lib-dir" "lib" gscript (cat "--" mode)
+                     "--allow-unbudgeted" "--skip-workload-check"))
+         (with-h (if heavy (append base (list "--heavy")) base))
+         (with-only (if (equal only "") with-h (append with-h (list "--only" only)))))
+    (append with-only (list "--json-out" json-out))))
+
+;; Executes one bisect step: unconditionally rebuilds all tools with make -B, runs guard, judges metric.
+(def- run-step ((o any)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((metric (get o "metric"))
+         (thresh (get o "threshold"))
+         (heavy (or (get o "heavy") (s/contains metric "stage2_self") (equal metric "invariant.stage2_fixed_point")))
+         (mode (if heavy "full" (get o "mode")))
+         (only (infer-only metric (get o "only")))
+         (gscript (get o "guard-script"))
+         (rb (sh/exec-cmd (list "make" "-B" "build/alien-compiler" "build/alien"
+                                "build/alien-run" "build/alien-eval" "build/alien-ir-verify") "")))
+    (cond
+      ((and (not (fx= (at rb 0) 0))
+            (equal metric "invariant.stage2_fixed_point")
+            (fx<= thresh 0)
+            (or (fixed-point-build-fail-p (at rb 1)) (fixed-point-build-fail-p (at rb 2))))
+       (progn (print "[BISECT] BAD: Stage-2/Stage-3 fixed-point verification failed during make -B") 1))
+      ((not (fx= (at rb 0) 0))
+       (progn (print (cat "[BISECT] build failed (rc=" (str (at rb 0)) "); skipping commit")) 125))
+      ((not (sh/file-p gscript))
+       (progn (print (cat "[BISECT] guard script missing (" gscript "); skipping commit")) 125))
+      (t (let* ((wdir (sh/mktemp-dir "alien-bisect-pg-"))
+                (jout (cat wdir "/report.json"))
+                (gv (exec-guard-metric gscript mode heavy only jout metric))
+                (grc (at gv 0))
+                (val (at gv 1))
+                (_rm (sh/rm-rf wdir)))
+           (cond
+             ((or (fx= grc 2) (fx< val 0))
+              (progn
+                (print (cat "[BISECT] metric " metric " unavailable or harness error (guard rc=" (str grc) "); skipping commit"))
+                125))
+             ((fx<= val thresh)
+              (progn
+                (print (cat "[BISECT] GOOD: " metric " = " (s/fmt-commas val) " <= " (s/fmt-commas thresh)))
+                0))
+             (t
+              (progn
+                (print (cat "[BISECT] BAD: " metric " = " (s/fmt-commas val) " > " (s/fmt-commas thresh)))
+                1))))))))
+
+;; Stages bisect_perf_guard.aln, check_perf_guard.aln, and perf_guard/ outside the moving checkout.
+(def- stage-driver-scripts () -> str (!io !fs-ro !fs !exec !try)
+  (let* ((sdir (sh/mktemp-dir "alien-bisect-stage-"))
+         (r (sh/exec-cmd (list "cp" "-R" "tools/scripts/bisect_perf_guard.aln"
+                               "tools/scripts/check_perf_guard.aln"
+                               "tools/scripts/perf_guard" sdir) "")))
+    (if (fx= (at r 0) 0) sdir "")))
+
+;; Builds argv for git bisect run invoking the staged step runner outside the moving checkout.
+(def- step-runner-argv ((o any) (sdir str)) -> (list str)
+  (let* ((bscript (cat sdir "/bisect_perf_guard.aln"))
+         (gscript (cat sdir "/check_perf_guard.aln"))
+         (base (list "git" "bisect" "run" "./build/alien-run" "--lib-dir" "lib"
+                     bscript "--step"
+                     "--guard-script" gscript
+                     "--metric" (get o "metric")
+                     "--threshold" (str (get o "threshold"))
+                     "--mode" (get o "mode")))
+         (with-h (if (get o "heavy") (append base (list "--heavy")) base))
+         (only (get o "only")))
+    (if (equal only "") with-h (append with-h (list "--only" only)))))
+
+;; Runs a full git bisect session between --good and --bad, always resetting git bisect and cleaning stage dir.
+(def- run-driver ((o any)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((sdir (stage-driver-scripts)))
+    (if (equal sdir "")
+      (progn (print "[BISECT] failed to stage bisect runner scripts outside checkout") 2)
+      (let ((st (sh/exec-cmd (list "git" "bisect" "start" (get o "bad") (get o "good")) "")))
+        (if (not (fx= (at st 0) 0))
+          (progn
+            (sh/rm-rf sdir)
+            (print (cat "[BISECT] git bisect start failed: " (s/trim (cat (at st 1) "\n" (at st 2)))))
+            2)
+          (let* ((rr (sh/exec-cmd (step-runner-argv o sdir) ""))
+                 (_p1 (if (fx> (len (at rr 1)) 0) (print (at rr 1)) 0))
+                 (_p2 (if (fx> (len (at rr 2)) 0) (print (at rr 2)) 0))
+                 (_rs (sh/exec-cmd (list "git" "bisect" "reset") ""))
+                 (_rm (sh/rm-rf sdir)))
+            (if (fx= (at rr 0) 0) 0 2)))))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((o (parse-args (cdr (sys-argv)) (default-opts))))
+    (if (get o "help")
+      (print-usage)
+      (let ((err (validate-opts o)))
+        (cond
+          ((not (equal err ""))
+           (progn (print (cat "bisect_perf_guard: " err)) (print-usage) 2))
+          ((get o "step") (run-step o))
+          (t (run-driver o)))))))
