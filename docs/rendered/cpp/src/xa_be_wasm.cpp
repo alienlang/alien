@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 233 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7186,6 +7186,17 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
+// local
+[[nodiscard]] AlVal xa_be_wasm_prep_user_lmod(auto lmod, auto cmod, auto top_fn, auto fn_lbl_map, auto lib_p, auto exps, auto shake_p) {
+  const auto l0 = al_if((al_truthy(shake_p) && (!al_truthy(lib_p)) && al_is_null(exps)), [&]() { return xa_air_opt_no_sb2_mod(xa_air_ptw_collapse_cw_mod(lmod, AlMap{}, top_fn)); }, [&]() { return lmod; });
+  if (al_truthy(shake_p)) {
+    return xa_be_wasm_shake_user_lmod(l0, cmod, top_fn, fn_lbl_map, lib_p, exps);
+  } else {
+    return l0;
+  }
+}
+
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
 // effects: (!fs-ro !exec !try)
@@ -7207,7 +7218,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto td = tgt_desc;
   const auto wasi = xa_tgt_wasi_p(td);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)));
-  const auto lmod1 = al_if(al_truthy(shake_p), [&]() { return xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps); }, [&]() { return lmod; });
+  const auto lmod1 = xa_be_wasm_prep_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps, shake_p);
   const auto wl_pr = xa_be_wasm_prep_leaf_mod(lmod1, exps, td);
   const auto lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(al_head(wl_pr), data_map), cmod, td);
   const auto bclo_tbl = xa_air_rt_bclo_table();

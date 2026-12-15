@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3126,6 +3126,7 @@ def xa_be_wasm_diet_no_f64_one(nm):
     ]
 
 # Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false.
+# No-float arithmetic and `rt_b_int` overrides when closed-world analysis proves no `f64` values exist.
 # local
 def xa_be_wasm_diet_no_f64_arith(rt_set):
     r0 = (
@@ -3143,10 +3144,40 @@ def xa_be_wasm_diet_no_f64_arith(rt_set):
         if (not (rt_set.get("rt_b_f64_sub") is None))
         else r1
     )
-    if (not (rt_set.get("rt_b_f64_add") is None)):
-        return cons(xa_be_wasm_diet_no_f64_one("rt_b_f64_add"), r2)
+    r3 = (
+        cons(xa_be_wasm_diet_no_f64_one("rt_b_f64_add"), r2)
+        if (not (rt_set.get("rt_b_f64_add") is None))
+        else r2
+    )
+    if (not (rt_set.get("rt_b_int") is None)):
+        return cons(
+            [
+                sym("routine"),
+                "rt_b_int",
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let*"),
+                    [
+                        [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+                        [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("=="), sym("tg"), 0], [sym("=="), sym("tg"), 6]],
+                        [sym("ret"), sym("x")]
+                    ],
+                    [sym("if"), [sym("=="), sym("tg"), 2], [sym("tailcall"), "rt_b_string_to_number", sym("x")]],
+                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_int"], sym("w")],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            r3
+        )
     else:
-        return r2
+        return r3
 
 # Compact HAMT map entrypoints delegating to the generic `rt_w1d_map_put_slow` / `rt_w1d_map_find_slow` routines,
 # dropping ~16 KiB of duplicated 2-level unrolled native-x64 HAMT specializations while keeping exact semantics.
@@ -7283,25 +7314,23 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p, mcu_p):
             r0
         )
     )
-    r0b = (
+    r0b0 = xa_append_fast(
+        xa_be_wasm_diet_compact_gc_loops(),
         xa_append_fast(
-            xa_be_wasm_diet_compact_gc_loops(),
+            xa_be_wasm_diet_compact_gc_run(),
             xa_append_fast(
-                xa_be_wasm_diet_compact_gc_run(),
+                xa_be_wasm_diet_compact_heap_routines(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_sha256_routine(),
-                    xa_append_fast(
-                        xa_be_wasm_diet_compact_heap_routines(),
-                        xa_append_fast(
-                            xa_be_wasm_diet_compact_vec_routines(),
-                            xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0a)
-                        )
-                    )
+                    xa_be_wasm_diet_compact_vec_routines(),
+                    xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0a)
                 )
             )
         )
+    )
+    r0b = (
+        xa_append_fast(xa_be_wasm_diet_compact_sha256_routine(), r0b0)
         if al_truthy(compact_p)
-        else r0a
+        else r0b0
     )
     r0c = (
         r0b
@@ -7405,7 +7434,7 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p, mcu_p):
         r1
     )
     r3 = xa_append_fast(
-        xa_be_wasm_diet_fmt_num_routines(has_big, compact_p),
+        xa_be_wasm_diet_fmt_num_routines(has_big, True),
         xa_append_fast(
             xa_be_wasm_diet_strbuf_i64_routines(),
             xa_append_fast(
@@ -8562,7 +8591,32 @@ def xa_be_wasm_insts_has_ps_p(insts, i, n):
         else:
             return xa_be_wasm_insts_has_ps_p(insts, al_wrap((i + 1)), n)
 
-# Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`.
+# True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6).
+# local
+def xa_be_wasm_int_rt_p(nm):
+    return xa_be_wasm_str_case(
+        nm,
+        ("rt_b_i64_vec_ref"(
+            "rt_b_i32_vec_ref",
+            "rt_b_u8_vec_ref",
+            "rt_i64_to_val",
+            "rt_u64_to_val",
+            "rt_b_int",
+            "rt_b_f64_to_int",
+            "rt_b_len",
+            "rt_b_length",
+            "rt_b_string_length",
+            "rt_b_vec_len",
+            "rt_b_i64_vec_len",
+            "rt_b_i32_vec_len",
+            "rt_b_u8_vec_len",
+            "rt_b_f64_vec_len",
+            "rt_b_f32_vec_len"
+        ))(True),
+        else_(None)
+    )
+
+# Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 # local
 def xa_be_wasm_sf_insts(insts, i, n, dm, sm, fm):
     if (i >= n):
@@ -8577,37 +8631,49 @@ def xa_be_wasm_sf_insts(insts, i, n, dm, sm, fm):
             op = str(xa_air_inst_op(ins))
             args = xa_air_inst_args(ins)
             fk = xa_air_h2l_extract_fact_kind(xa_air_inst_facts(ins))
+            v0 = (
+                xa_air_v_op_arg1(head(args))
+                if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+                else None
+            )
             is_s = (
                 True
                 if al_equal(fk, "string")
                 else al_or(
                     (
-                        (
-                            (
-                                True
-                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-str"))
-                                else (
-                                    (
-                                        lambda e:
-                                            (pairp(e) and al_equal(nth(0, e), "string"))
-                                    )((None if (dm is None) else dm.get(xa_air_v_op_arg1(head(args)))))
-                                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-data"))
-                                    else None
-                                )
-                            )
-                            if pairp(args)
-                            else None
-                        )
-                        if al_equal(op, "h.const")
+                        (al_bool((not (sm.get(v0) is None))) if al_truthy(v0) else None)
+                        if (al_equal(op, "h.refine") or al_equal(op, "l.copy"))
                         else None
                     ),
-                    lambda: (
-                        True
-                        if (al_equal(op, "l.tag") and
-                            pairp(tail(args)) and
-                            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
-                            al_equal(xa_air_v_op_arg1(nth(1, args)), 2))
-                        else (xa_be_wasm_str_rt_p(xa_air_v_callee_name(args)) if al_equal(op, "call.rt") else None)
+                    lambda: al_or(
+                        (
+                            (
+                                (
+                                    True
+                                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-str"))
+                                    else (
+                                        (
+                                            lambda e:
+                                                (pairp(e) and al_equal(nth(0, e), "string"))
+                                        )((None if (dm is None) else dm.get(xa_air_v_op_arg1(head(args)))))
+                                        if al_eq(xa_air_v_op_tag(head(args)), sym("imm-data"))
+                                        else None
+                                    )
+                                )
+                                if pairp(args)
+                                else None
+                            )
+                            if al_equal(op, "h.const")
+                            else None
+                        ),
+                        lambda: (
+                            True
+                            if (al_equal(op, "l.tag") and
+                                pairp(tail(args)) and
+                                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                                al_equal(xa_air_v_op_arg1(nth(1, args)), 2))
+                            else (xa_be_wasm_str_rt_p(xa_air_v_callee_name(args)) if al_equal(op, "call.rt") else None)
+                        )
                     )
                 )
             )
@@ -8616,27 +8682,48 @@ def xa_be_wasm_sf_insts(insts, i, n, dm, sm, fm):
                 if al_equal(fk, "fix")
                 else (
                     True
-                    if al_equal(op, "l.fix.word")
+                    if al_equal(fk, "int")
                     else (
-                        (
+                        True
+                        if al_equal(op, "l.fix.word")
+                        else al_or(
                             (
-                                (
-                                    (
-                                        xa_be_a64_fixnum_fits(xa_air_v_op_arg1(head(args)))
-                                        if (not f64p(xa_air_v_op_arg1(head(args))))
+                                (al_bool((not (fm.get(v0) is None))) if al_truthy(v0) else None)
+                                if (al_equal(op, "h.refine") or al_equal(op, "l.copy"))
+                                else None
+                            ),
+                            lambda: (
+                                True
+                                if (al_equal(op, "l.tag") and
+                                    pairp(tail(args)) and
+                                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                                    al_equal(xa_air_v_op_arg1(nth(1, args)), 0))
+                                else al_or(
+                                    (xa_be_wasm_int_rt_p(xa_air_v_callee_name(args)) if al_equal(op, "call.rt") else None),
+                                    lambda: (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        xa_be_a64_fixnum_fits(xa_air_v_op_arg1(head(args)))
+                                                        if (not f64p(xa_air_v_op_arg1(head(args))))
+                                                        else None
+                                                    )
+                                                    if numberp(xa_air_v_op_arg1(head(args)))
+                                                    else None
+                                                )
+                                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))
+                                                else None
+                                            )
+                                            if pairp(args)
+                                            else None
+                                        )
+                                        if al_equal(op, "h.const")
                                         else None
                                     )
-                                    if numberp(xa_air_v_op_arg1(head(args)))
-                                    else None
                                 )
-                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))
-                                else None
                             )
-                            if pairp(args)
-                            else None
                         )
-                        if al_equal(op, "h.const")
-                        else None
                     )
                 )
             )
@@ -9221,7 +9308,7 @@ def xa_be_wasm_sf_seed_params(ps, sm, fm):
         fs = xa_air_v_param_facts(p)
         kf = xa_air_v_get_fact(fs, "kind")
         is_s = (pairp(kf) and al_equal(str(tail(kf)), "string"))
-        is_f = xa_air_v_has_fact_p(fs, "fix")
+        is_f = al_or(xa_air_v_has_fact_p(fs, "fix"), lambda: (pairp(kf) and al_equal(str(tail(kf)), "int")))
         return xa_be_wasm_sf_seed_params(tail(ps), (map_put(sm, pn, True) if al_truthy(is_s) else sm), (map_put(fm, pn, True) if al_truthy(is_f) else fm))
 
 # Apply flow-sensitive string-print and string/fixnum-`str` specialization across function list `fns`.
@@ -9259,18 +9346,21 @@ def xa_be_wasm_spec_print_fns(fns, dm, acc):
                                                                                             lambda feff:
                                                                                                 (
                                                                                                     lambda sm:
-                                                                                                        xa_air_mk_fn(
-                                                                                                            xa_air_fn_name(fn),
-                                                                                                            xa_air_fn_params(fn),
-                                                                                                            xa_air_fn_rets(fn),
-                                                                                                            xa_air_fn_effects(fn),
-                                                                                                            xa_air_fn_caps(fn),
-                                                                                                            xa_be_wasm_spec_blks(blks, 0, nb, reach, eff, feff, sm, nth(1, st), None),
-                                                                                                            xa_air_fn_valtbl(fn),
-                                                                                                            xa_air_fn_valord(fn),
-                                                                                                            xa_air_fn_blkidx(fn),
-                                                                                                            xa_air_fn_attrs(fn)
-                                                                                                        )
+                                                                                                        (
+                                                                                                            lambda fm:
+                                                                                                                xa_air_mk_fn(
+                                                                                                                    xa_air_fn_name(fn),
+                                                                                                                    xa_air_fn_params(fn),
+                                                                                                                    xa_air_fn_rets(fn),
+                                                                                                                    xa_air_fn_effects(fn),
+                                                                                                                    xa_air_fn_caps(fn),
+                                                                                                                    xa_be_wasm_spec_blks(blks, 0, nb, reach, eff, feff, sm, fm, None),
+                                                                                                                    xa_air_fn_valtbl(fn),
+                                                                                                                    xa_air_fn_valord(fn),
+                                                                                                                    xa_air_fn_blkidx(fn),
+                                                                                                                    xa_air_fn_attrs(fn)
+                                                                                                                )
+                                                                                                        )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), feff, nth(1, st)))
                                                                                                 )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st)))
                                                                                         )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), fg))
                                                                                 )(xa_be_wasm_seed_fix_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {}))

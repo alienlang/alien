@@ -410,7 +410,7 @@ fun xaAirM4bStage1UserMtFpc(forms: Any?, capsStr: Any?, shk: Any?, pure: Any?, o
     val lmod0 = nth(3L, resPr)
     val bcloRefs0 = xaAirRtCollectBcloRefs(lmod0, cmod0b)
     val usesJitP = xaAirM4bModUsesJitP(lmod0, bcloRefs0)
-    val lmod = if (!(usesJitP != null) && xaCmodSandboxP(cmod0b) == null) xaAirOptNoSb2Mod(lmod0) else lmod0
+    val lmod = if (!(usesJitP != null) && xaCmodSandboxP(cmod0b) == null) xaAirOptNoSb2Mod(if (!(xaCmodOutObjP(cmod0b) != null) && !(xaCmodLibModeP(cmod0b) != null)) xaAirPtwCollapseCwMod(lmod0, xaHostExportNamesFor(cmod0b), topFn) else lmod0) else lmod0
     val _verify = if (verifyP != null) xaAirM4bVerifyUser(lmod) else true
     return listOf(topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0)
 }
@@ -2484,7 +2484,7 @@ private fun xaAirM4bFinishHmodChk(cmod0: Any?, topFn: Any?, prof: Any?, inlineP:
     val bcloTbl = if (optRes.second == null) xaAirRtBcloTable() else optRes.second
     val bcloRefs0 = xaAirM4bCollectBcloRefsTbl(lmod0b, cmod0b, bcloTbl)
     val usesJitP = xaAirM4bModUsesJitP(lmod0b, bcloRefs0)
-    val lmod = if (!(usesJitP != null) && xaCmodSandboxP(cmod0b) == null) xaAirOptNoSb2Mod(lmod0b) else lmod0b
+    val lmod = if (!(usesJitP != null) && xaCmodSandboxP(cmod0b) == null) xaAirOptNoSb2Mod(if (prof == null && !(xaCmodOutObjP(cmod0b) != null) && !(xaCmodLibModeP(cmod0b) != null)) xaAirPtwCollapseCwMod(lmod0b, xaHostExportNamesFor(cmod0b), topFn) else lmod0b) else lmod0b
     val _verify = if (verifyIr != null) xaAirM4bVerifyUser(lmod) else true
     val jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b)
     val s2 = xaAirM4bStage2RtOptsTbl(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP, bcloTbl)

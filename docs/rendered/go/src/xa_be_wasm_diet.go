@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4346,15 +4346,43 @@ func xaBeWasmDietNoF64One(nm any) any {
 }
 
 // Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false.
+// No-float arithmetic and `rt_b_int` overrides when closed-world analysis proves no `f64` values exist.
 // local
 func xaBeWasmDietNoF64Arith(rtSet any) any {
 	r0 := func() any { if (!(alGet(rtSet, "rt_b_f64_div") == nil)) { return []any{xaBeWasmDietNoF64One("rt_b_f64_div")} }; return nil }()
 	r1 := func() any { if (!(alGet(rtSet, "rt_b_f64_mul") == nil)) { return alCons(xaBeWasmDietNoF64One("rt_b_f64_mul"), r0) }; return r0 }()
 	r2 := func() any { if (!(alGet(rtSet, "rt_b_f64_sub") == nil)) { return alCons(xaBeWasmDietNoF64One("rt_b_f64_sub"), r1) }; return r1 }()
-	if (!(alGet(rtSet, "rt_b_f64_add") == nil)) {
-		return alCons(xaBeWasmDietNoF64One("rt_b_f64_add"), r2)
+	r3 := func() any { if (!(alGet(rtSet, "rt_b_f64_add") == nil)) { return alCons(xaBeWasmDietNoF64One("rt_b_f64_add"), r2) }; return r2 }()
+	if (!(alGet(rtSet, "rt_b_int") == nil)) {
+		return alCons([]any{
+			alSym("routine"),
+			"rt_b_int",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}},
+					[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("=="), alSym("tg"), 0}, []any{alSym("=="), alSym("tg"), 6}},
+					[]any{alSym("ret"), alSym("x")},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("tg"), 2},
+					[]any{alSym("tailcall"), "rt_b_string_to_number", alSym("x")},
+				},
+				[]any{alSym("call-void"), "rt_err_expects", []any{alSym("data"), "rt_d_ef_int"}, alSym("w")},
+				[]any{alSym("ret"), []any{nil}},
+			},
+		}, r3)
 	} else {
-		return r2
+		return r3
 	}
 }
 
@@ -9781,28 +9809,20 @@ func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any, ffiFixP any, 
 			)
 		}
 	}()
-	r0b := func() any {
-		if alTruthy(compactP) {
-			return xaAppendFast(
-				xaBeWasmDietCompactGcLoops(),
+	r0b0 := xaAppendFast(
+		xaBeWasmDietCompactGcLoops(),
+		xaAppendFast(
+			xaBeWasmDietCompactGcRun(),
+			xaAppendFast(
+				xaBeWasmDietCompactHeapRoutines(),
 				xaAppendFast(
-					xaBeWasmDietCompactGcRun(),
-					xaAppendFast(
-						xaBeWasmDietCompactSha256Routine(),
-						xaAppendFast(
-							xaBeWasmDietCompactHeapRoutines(),
-							xaAppendFast(
-								xaBeWasmDietCompactVecRoutines(),
-								xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0a),
-							),
-						),
-					),
+					xaBeWasmDietCompactVecRoutines(),
+					xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0a),
 				),
-			)
-		} else {
-			return r0a
-		}
-	}()
+			),
+		),
+	)
+	r0b := func() any { if alTruthy(compactP) { return xaAppendFast(xaBeWasmDietCompactSha256Routine(), r0b0) }; return r0b0 }()
 	r0c := func() any {
 		if (!(alGet(caps, "has-map") == nil)) {
 			return r0b
@@ -9912,7 +9932,7 @@ func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any, ffiFixP any, 
 		[]any{alSym("tailcall"), "rt_w1n_f64_parse_general", alSym("s"), alSym("slen")},
 	}, r1)
 	r3 := xaAppendFast(
-		xaBeWasmDietFmtNumRoutines(hasBig, compactP),
+		xaBeWasmDietFmtNumRoutines(hasBig, true),
 		xaAppendFast(
 			xaBeWasmDietStrbufI64Routines(),
 			xaAppendFast(
@@ -11223,7 +11243,33 @@ func xaBeWasmInstsHasPsP(insts any, i any, n any) any {
 	}
 }
 
-// Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`.
+// True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6).
+// local
+func xaBeWasmIntRtP(nm any) any {
+	return xaBeWasmStrCase(
+		nm,
+		"rt_b_i64_vec_ref"(
+			"rt_b_i32_vec_ref",
+			"rt_b_u8_vec_ref",
+			"rt_i64_to_val",
+			"rt_u64_to_val",
+			"rt_b_int",
+			"rt_b_f64_to_int",
+			"rt_b_len",
+			"rt_b_length",
+			"rt_b_string_length",
+			"rt_b_vec_len",
+			"rt_b_i64_vec_len",
+			"rt_b_i32_vec_len",
+			"rt_b_u8_vec_len",
+			"rt_b_f64_vec_len",
+			"rt_b_f32_vec_len",
+		)(true),
+		else_(nil),
+	)
+}
+
+// Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 // local
 func xaBeWasmSfInsts(insts any, i any, n any, dm any, sm any, fm any) any {
 	if (i >= n) {
@@ -11238,42 +11284,53 @@ func xaBeWasmSfInsts(insts any, i any, n any, dm any, sm any, fm any) any {
 			op := alStr(xaAirInstOp(ins))
 			args := xaAirInstArgs(ins)
 			fk := xaAirH2lExtractFactKind(xaAirInstFacts(ins))
+			v0 := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) { return xaAirVOpArg1(alHead(args)) }; return nil }()
 			isS := alOr(
 				alEqual(fk, "string"),
 				func() any {
 					return alOr(
 						alAnd(
-							alEqual(op, "h.const"),
+							(alEqual(op, "h.refine") || alEqual(op, "l.copy")),
 							func() any {
-								return alAnd(
-									pairp(args),
+								return alAnd(v0, func() any { return (!(alGet(sm, v0) == nil)) })
+							},
+						),
+						func() any {
+							return alOr(
+								alAnd(
+									alEqual(op, "h.const"),
 									func() any {
-										return alOr(
-											alEq(xaAirVOpTag(alHead(args)), alSym("imm-str")),
+										return alAnd(
+											pairp(args),
 											func() any {
-												return alAnd(
-													alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")),
+												return alOr(
+													alEq(xaAirVOpTag(alHead(args)), alSym("imm-str")),
 													func() any {
-														return func() any {
-															e := func() any { if (dm == nil) { return nil }; return alGet(dm, xaAirVOpArg1(alHead(args))) }()
-															return (pairp(e) && alEqual(nth(0, e), "string"))
-														}()
+														return alAnd(
+															alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")),
+															func() any {
+																return func() any {
+																	e := func() any { if (dm == nil) { return nil }; return alGet(dm, xaAirVOpArg1(alHead(args))) }()
+																	return (pairp(e) && alEqual(nth(0, e), "string"))
+																}()
+															},
+														)
 													},
 												)
 											},
 										)
 									},
-								)
-							},
-						),
-						func() any {
-							return alOr(
-								(alEqual(op, "l.tag") &&
-									pairp(alTail(args)) &&
-									alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
-									alEqual(xaAirVOpArg1(nth(1, args)), 2)),
+								),
 								func() any {
-									return alAnd(alEqual(op, "call.rt"), func() any { return xaBeWasmStrRtP(xaAirVCalleeName(args)) })
+									return alOr(
+										(alEqual(op, "l.tag") &&
+											pairp(alTail(args)) &&
+											alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
+											alEqual(xaAirVOpArg1(nth(1, args)), 2)),
+										func() any {
+											return alAnd(alEqual(op, "call.rt"), func() any { return xaBeWasmStrRtP(xaAirVCalleeName(args)) })
+										},
+									)
 								},
 							)
 						},
@@ -11284,24 +11341,52 @@ func xaBeWasmSfInsts(insts any, i any, n any, dm any, sm any, fm any) any {
 				alEqual(fk, "fix"),
 				func() any {
 					return alOr(
-						alEqual(op, "l.fix.word"),
+						alEqual(fk, "int"),
 						func() any {
-							return alAnd(
-								alEqual(op, "h.const"),
+							return alOr(
+								alEqual(op, "l.fix.word"),
 								func() any {
-									return alAnd(
-										pairp(args),
+									return alOr(
+										alAnd(
+											(alEqual(op, "h.refine") || alEqual(op, "l.copy")),
+											func() any {
+												return alAnd(v0, func() any { return (!(alGet(fm, v0) == nil)) })
+											},
+										),
 										func() any {
-											return alAnd(
-												alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")),
+											return alOr(
+												(alEqual(op, "l.tag") &&
+													pairp(alTail(args)) &&
+													alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
+													alEqual(xaAirVOpArg1(nth(1, args)), 0)),
 												func() any {
-													return alAnd(
-														numberp(xaAirVOpArg1(alHead(args))),
+													return alOr(
+														alAnd(alEqual(op, "call.rt"), func() any { return xaBeWasmIntRtP(xaAirVCalleeName(args)) }),
 														func() any {
 															return alAnd(
-																(!f64p(xaAirVOpArg1(alHead(args)))),
+																alEqual(op, "h.const"),
 																func() any {
-																	return xaBeA64FixnumFits(xaAirVOpArg1(alHead(args)))
+																	return alAnd(
+																		pairp(args),
+																		func() any {
+																			return alAnd(
+																				alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")),
+																				func() any {
+																					return alAnd(
+																						numberp(xaAirVOpArg1(alHead(args))),
+																						func() any {
+																							return alAnd(
+																								(!f64p(xaAirVOpArg1(alHead(args)))),
+																								func() any {
+																									return xaBeA64FixnumFits(xaAirVOpArg1(alHead(args)))
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
 																},
 															)
 														},
@@ -12086,7 +12171,12 @@ func xaBeWasmSfSeedParams(ps any, sm any, fm any) any {
 		fs := xaAirVParamFacts(p)
 		kf := xaAirVGetFact(fs, "kind")
 		isS := (pairp(kf) && alEqual(alStr(alTail(kf)), "string"))
-		isF := xaAirVHasFactP(fs, "fix")
+		isF := alOr(
+			xaAirVHasFactP(fs, "fix"),
+			func() any {
+				return (pairp(kf) && alEqual(alStr(alTail(kf)), "int"))
+			},
+		)
 		return xaBeWasmSfSeedParams(
 			alTail(ps),
 			func() any { if alTruthy(isS) { return alPut(sm, pn, true) }; return sm }(),
@@ -12131,13 +12221,14 @@ func xaBeWasmSpecPrintFns(fns any, dm any, acc any) any {
 					fg := xaBeWasmSeedFixGuards(blks, 0, nb, entry, reach, nth(0, rcfg), map[any]any{})
 					feff := xaBeWasmComputeEff(blks, nb, entry, reach, nth(1, rcfg), fg)
 					sm := xaBeWasmBparamStrs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st))
+					fm := xaBeWasmBparamStrs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), feff, nth(1, st))
 					return xaAirMkFn(
 						xaAirFnName(fn),
 						xaAirFnParams(fn),
 						xaAirFnRets(fn),
 						xaAirFnEffects(fn),
 						xaAirFnCaps(fn),
-						xaBeWasmSpecBlks(blks, 0, nb, reach, eff, feff, sm, nth(1, st), nil),
+						xaBeWasmSpecBlks(blks, 0, nb, reach, eff, feff, sm, fm, nil),
 						xaAirFnValtbl(fn),
 						xaAirFnValord(fn),
 						xaAirFnBlkidx(fn),

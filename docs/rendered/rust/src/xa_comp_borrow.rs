@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3759,6 +3759,1227 @@ pub fn xa_air_ptw_root_apply(fns: Val, roots: Val, env: Val, acc: Val, extra: Va
             xa_air_ptw_root_apply(tail(fns), roots, env, cons(fn_, acc), extra)
         } else {
             xa_air_ptw_root_apply(tail(fns), roots, env, cons(xa_air_ptw_wrap_orig(nth(0, ri)), acc), cons(tw, extra))
+        }
+    }
+}
+
+/// True when `s` starts with prefix `pfx`.
+// local
+fn xa_air_ptw_cw_pfx_p(s: Val, pfx: Val) -> Val {
+    let pl = pfx.len();
+    (
+        (s.len() >= pl) &&
+        ((&s[0..pl] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
+    )
+}
+
+/// Packed-vector subtag (`56`/`88`/`136`/`184`/`248`) produced unconditionally as a fresh/writable vector by `nm`, else `0`.
+/// Excludes identity-returning no-op ops (`u8_vec_copy`/`u8_vec_fill` on len==0 or self-span), handled via `xa-air-ptw-cw-pass0-sub`.
+// local
+fn xa_air_ptw_cw_rt_sub(nm: Val) -> Val {
+    if ((nm == "rt_b_f64_vec_make") ||
+        (nm == "rt_b_f64_vec_from_list") ||
+        (nm == "rt_b_f64_vec_set") ||
+        (nm == "rt_fbip_f64_vec_set") ||
+        (nm == "rt_w1d_f64v_copy")) {
+        56
+    } else if ((nm == "rt_b_f32_vec_make") ||
+        (nm == "rt_b_f32_vec_from_list") ||
+        (nm == "rt_b_f32_vec_set") ||
+        (nm == "rt_fbip_f32_vec_set") ||
+        (nm == "rt_w1d_f32v_copy")) {
+        88
+    } else if ((nm == "rt_b_i64_vec_make") ||
+        (nm == "rt_b_i64_vec_from_list") ||
+        (nm == "rt_b_i64_vec_set") ||
+        (nm == "rt_fbip_i64_vec_set") ||
+        (nm == "rt_w1d_i64v_copy")) {
+        136
+    } else if ((nm == "rt_b_i32_vec_make") ||
+        (nm == "rt_b_i32_vec_from_list") ||
+        (nm == "rt_b_i32_vec_set") ||
+        (nm == "rt_fbip_i32_vec_set") ||
+        (nm == "rt_w1d_i32v_copy")) {
+        184
+    } else if ((nm == "rt_b_u8_vec_make") ||
+        (nm == "rt_b_u8_vec_from_list") ||
+        (nm == "rt_b_u8_vec_set") ||
+        (nm == "rt_fbip_u8_vec_set") ||
+        (nm == "rt_w1d_u8v_copy")) {
+        248
+    } else {
+        0
+    }
+}
+
+/// Subtag preserved by an identity-on-noop or copy runtime helper `nm` when arg 0 is already proven writable (`-1` = any subtag).
+// local
+fn xa_air_ptw_cw_pass0_sub(nm: Val) -> Val {
+    if (nm == "rt_tvec_copy_wasm") {
+        -1
+    } else if ((nm == "rt_b_u8_vec_copy") ||
+        (nm == "rt_fbip_u8_vec_copy") ||
+        (nm == "rt_b_u8_vec_fill") ||
+        (nm == "rt_fbip_u8_vec_fill")) {
+        248
+    } else {
+        0
+    }
+}
+
+/// True when `nm` can enter an arena, sandbox, multicore/actor/future pool, freeze/LOS-share, or JIT/eval context.
+/// Reuses the canonical `xa-air-rt-refs-use-par-p` / `xa-air-rt-refs-use-arena-p` classifiers so concurrency/arena sets never drift.
+// local
+fn xa_air_ptw_cw_forbid_rt_p(nm: Val) -> Val {
+    al_or(
+        xa_air_rt_refs_use_par_p(vec![nm]),
+        || al_or(
+            xa_air_rt_refs_use_arena_p(vec![nm]),
+            || al_or(
+                xa_air_ptw_cw_pfx_p(nm, "rt_arena_"),
+                || al_or(
+                    xa_air_ptw_cw_pfx_p(nm, "rt_sb_"),
+                    || al_or(
+                        xa_air_ptw_cw_pfx_p(nm, "rt_sandbox_"),
+                        || al_or(
+                            xa_air_ptw_cw_pfx_p(nm, "rt_b_sandbox_"),
+                            || al_or(
+                                xa_air_ptw_cw_pfx_p(nm, "rt_w2s_sb_"),
+                                || al_or(
+                                    xa_air_ptw_cw_pfx_p(nm, "rt_w2p_"),
+                                    || al_or(
+                                        xa_air_ptw_cw_pfx_p(nm, "rt_par_"),
+                                        || al_or(
+                                            xa_air_ptw_cw_pfx_p(nm, "rt_spawn"),
+                                            || al_or(
+                                                xa_air_ptw_cw_pfx_p(nm, "rt_actor_"),
+                                                || al_or(
+                                                    xa_air_ptw_cw_pfx_p(nm, "rt_b_actor"),
+                                                    || al_or(
+                                                        xa_air_ptw_cw_pfx_p(nm, "rt_pmap"),
+                                                        || al_or(
+                                                            xa_air_ptw_cw_pfx_p(nm, "rt_pfold"),
+                                                            || al_or(
+                                                                xa_air_ptw_cw_pfx_p(nm, "rt_b_chan"),
+                                                                || al_or(
+                                                                    xa_air_ptw_cw_pfx_p(nm, "rt_b_thread"),
+                                                                    || al_or(
+                                                                        xa_air_ptw_cw_pfx_p(nm, "rt_freeze_"),
+                                                                        || al_or(
+                                                                            xa_air_ptw_cw_pfx_p(nm, "rt_w1s_freeze_"),
+                                                                            || al_or(
+                                                                                xa_air_ptw_cw_pfx_p(nm, "rt_w1s_los_freeze"),
+                                                                                || al_or(
+                                                                                    xa_air_ptw_cw_pfx_p(nm, "rt_b_jit"),
+                                                                                    || al_or(
+                                                                                        xa_air_ptw_cw_pfx_p(nm, "rt_jit_"),
+                                                                                        || al_or(
+                                                                                            xa_air_ptw_cw_pfx_p(nm, "rt_b_eval"),
+                                                                                            || al_or(
+                                                                                                xa_air_ptw_cw_pfx_p(nm, "rt_eval_"),
+                                                                                                || ((nm == "rt_clone_thread") || (nm == "rt_pal_posix_spawn"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Push vector elements `i..n-1` onto atom scan worklist `stk`.
+// local
+fn xa_air_ptw_cw_push_vec(v: Vec<Val>, i: i64, n: i64, stk: Val) -> Val {
+    if (i >= n) {
+        stk
+    } else {
+        xa_air_ptw_cw_push_vec(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), stk))
+    }
+}
+
+/// True when no escaped atom or first-class builtin closure (`rt_clo_*` -> `(target arity)` in `bclo-tbl`) in `ks` is forbidden.
+// local
+fn xa_air_ptw_cw_esc_safe_p(ks: Val, bclo_tbl: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else {
+        let a = head(ks);
+        let hit = if al_truthy(&(xa_air_ptw_cw_pfx_p(a, "rt_clo_"))) {
+            xa_sb_get_val(a, bclo_tbl)
+        } else {
+            None
+        };
+        let tgt = (if pairp(hit) { head(hit) } else { None });
+        let bad = al_or(
+            xa_air_ptw_cw_forbid_rt_p(a),
+            || al_or(
+                (if stringp(tgt) { xa_air_ptw_cw_forbid_rt_p(tgt) } else { None }),
+                || if al_truthy(&(xa_air_ptw_cw_pfx_p(a, "rt_clo_"))) {
+                    al_or(
+                        xa_air_ptw_cw_pfx_p(a, "rt_clo_par"),
+                        || al_or(
+                            xa_air_ptw_cw_pfx_p(a, "rt_clo_pmap"),
+                            || al_or(
+                                xa_air_ptw_cw_pfx_p(a, "rt_clo_pfold"),
+                                || al_or(
+                                    xa_air_ptw_cw_pfx_p(a, "rt_clo_spawn"),
+                                    || al_or(
+                                        xa_air_ptw_cw_pfx_p(a, "rt_clo_force"),
+                                        || al_or(
+                                            xa_air_ptw_cw_pfx_p(a, "rt_clo_future"),
+                                            || al_or(
+                                                xa_air_ptw_cw_pfx_p(a, "rt_clo_actor"),
+                                                || al_or(
+                                                    xa_air_ptw_cw_pfx_p(a, "rt_clo_send"),
+                                                    || al_or(
+                                                        xa_air_ptw_cw_pfx_p(a, "rt_clo_recv"),
+                                                        || al_or(
+                                                            xa_air_ptw_cw_pfx_p(a, "rt_clo_chan"),
+                                                            || al_or(
+                                                                xa_air_ptw_cw_pfx_p(a, "rt_clo_node_"),
+                                                                || al_or(
+                                                                    xa_air_ptw_cw_pfx_p(a, "rt_clo_sandbox"),
+                                                                    || al_or(
+                                                                        xa_air_ptw_cw_pfx_p(a, "rt_clo_eval"),
+                                                                        || al_or(xa_air_ptw_cw_pfx_p(a, "rt_clo_jit"), || xa_air_ptw_cw_pfx_p(a, "rt_clo_arena"))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                } else {
+                    None
+                }
+            )
+        );
+        if al_truthy(&(bad)) {
+            None
+        } else {
+            xa_air_ptw_cw_esc_safe_p(tail(ks), bclo_tbl)
+        }
+    }
+}
+
+/// True when no canonical builtin closure reference (`h.clo.new` / data / code) in `bclos` targets a forbidden runtime fn.
+// local
+fn xa_air_ptw_cw_bclos_safe_p(bclos: Val, bclo_tbl: Val) -> Val {
+    if bclos.is_none() {
+        true
+    } else {
+        let cn = head(bclos);
+        let hit = xa_sb_get_val(cn, bclo_tbl);
+        let tgt = (if pairp(hit) { head(hit) } else { None });
+        if (al_truthy(&(xa_air_ptw_cw_forbid_rt_p(cn))) ||
+            (stringp(tgt) && al_truthy(&(xa_air_ptw_cw_forbid_rt_p(tgt))))) {
+            None
+        } else {
+            xa_air_ptw_cw_bclos_safe_p(tail(bclos), bclo_tbl)
+        }
+    }
+}
+
+/// Find index of parameter name `want` in block param list `ps`, else `-1`.
+// local
+fn xa_air_ptw_cw_param_idx(ps: Val, want: Val, k: i64) -> Val {
+    if ps.is_none() {
+        -1
+    } else if (xa_air_v_param_name(head(ps)) == want) {
+        k
+    } else {
+        xa_air_ptw_cw_param_idx(tail(ps), want, al_wrap((k + 1)))
+    }
+}
+
+/// Find index of `(var want)` inside `args`, else `-1`.
+// local
+fn xa_air_ptw_cw_arg_var_idx(args: Val, want: Val, k: i64) -> Val {
+    if args.is_none() {
+        -1
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) && (xa_air_v_op_arg1(head(args)) == want)) {
+        k
+    } else {
+        xa_air_ptw_cw_arg_var_idx(tail(args), want, al_wrap((k + 1)))
+    }
+}
+
+/// True when every arg in `args` is `(var p)` for some parameter `p` of `b0` (`ps`).
+// local
+fn xa_air_ptw_cw_args_in_ps_p(args: Val, ps: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+        (xa_air_ptw_cw_param_idx(ps, xa_air_v_op_arg1(head(args)), 0) >= 0)) {
+        xa_air_ptw_cw_args_in_ps_p(tail(args), ps)
+    } else {
+        None
+    }
+}
+
+/// True when `fn` carries any export/ABI/instrumentation attribute incompatible with private wrapper collapse.
+// local
+fn xa_air_ptw_cw_fn_exported_p(fn_: Val, exp_m: Val, top_fn: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let at = xa_air_fn_attrs(fn_);
+    if (nm == "main") {
+        true
+    } else {
+        if (nm == "xa-cli-main") {
+            true
+        } else {
+            if (nm == top_fn) {
+                true
+            } else {
+                if (!exp_m.get(nm).is_none()) {
+                    true
+                } else {
+                    al_or(
+                        xa_air_v_has_attr_p(at, "ffi-export"),
+                        || al_or(
+                            xa_air_v_has_attr_p(at, "abi-entry"),
+                            || al_or(
+                                xa_air_v_has_attr_p(at, "export"),
+                                || al_or(
+                                    xa_air_v_has_attr_p(at, "prof"),
+                                    || al_or(
+                                        xa_air_v_has_attr_p(at, "prof-id"),
+                                        || al_or(xa_air_v_has_attr_p(at, "prof-fid"), || xa_air_v_has_attr_p(at, "trace"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Extract `(list pwf-nm pidx sub-k pwf-pidx)` when `fn` is a private single-writable-param PTW wrapper with matching `__pwf`, else nil.
+// local
+fn xa_air_ptw_cw_match_cand(fn_: Val, fn_m: Val, exp_m: Val, top_fn: Val) -> Val {
+    if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "ptw-wrap"))))) ||
+        al_truthy(&(xa_air_ptw_cw_fn_exported_p(fn_, exp_m, top_fn)))) {
+        None
+    } else {
+        let bn = xa_air_fn_name(fn_);
+        let pwf_nm = concat(bn, "__pwf");
+        let pfn = fn_m.get(pwf_nm);
+        let blks = xa_air_fn_blocks(fn_);
+        if (pfn.is_none() ||
+            al_truthy(&(xa_air_ptw_cw_fn_exported_p(pfn, exp_m, top_fn))) ||
+            (!(xa_list_len(xa_air_fn_rets(fn_)) == xa_list_len(xa_air_fn_rets(pfn)))) ||
+            (!vecp(blks)) ||
+            (blks.len() < 5)) {
+            None
+        } else {
+            let b0 = blks[0];
+            let b1 = blks[1];
+            let b2 = blks[2];
+            let b3 = blks[3];
+            let b4 = blks[4];
+            let i1 = xa_air_blk_insts(b1);
+            let i2 = xa_air_blk_insts(b2);
+            let i4 = xa_air_blk_insts(b4);
+            let t3 = xa_air_blk_term(b3);
+            let t4 = xa_air_blk_term(b4);
+            if ((!(xa_air_blk_name(b0).to_string() == "ptw_sb")) ||
+                (!(xa_air_blk_name(b1).to_string() == "ptw_tg")) ||
+                (!(xa_air_blk_name(b2).to_string() == "ptw_hd")) ||
+                (!(xa_air_blk_name(b3).to_string() == "ptw_ow")) ||
+                (!(xa_air_blk_name(b4).to_string() == "ptw_go")) ||
+                (xa_air_v_ninsts(i1) < 1) ||
+                (xa_air_v_ninsts(i2) < 3) ||
+                (!(xa_air_v_ninsts(i4) == 0)) ||
+                t3.is_none() ||
+                (!(xa_air_term_op(t3).to_string() == "br")) ||
+                t4.is_none() ||
+                (!(xa_air_term_op(t4).to_string() == "tailcall"))) {
+                None
+            } else {
+                let in10 = xa_air_v_inst_at(i1, 0);
+                let in22 = xa_air_v_inst_at(i2, 2);
+                let b0ps = xa_air_blk_params(b0);
+                let pnm = if ((xa_air_pwf_op(in10) == "l.val.bits") &&
+                        pairp(xa_air_inst_args(in10)) &&
+                        al_eq(xa_air_v_op_tag(head(xa_air_inst_args(in10))), sym("var"))) {
+                    xa_air_v_op_arg1(head(xa_air_inst_args(in10)))
+                } else {
+                    None
+                };
+                let pidx = (if al_truthy(&(pnm)) { xa_air_ptw_cw_param_idx(b0ps, pnm, 0) } else { -1 });
+                let sub = if ((xa_air_pwf_op(in22) == "l.eq") &&
+                        (xa_list_len(xa_air_inst_args(in22)) >= 2) &&
+                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in22))), sym("imm-i"))) {
+                    xa_air_v_op_arg1(nth(1, xa_air_inst_args(in22)))
+                } else {
+                    -1
+                };
+                let t3a = xa_air_term_args(t3);
+                let t4a = xa_air_term_args(t4);
+                let pwf_pidx = if (al_truthy(&(pnm)) && pairp(t4a)) {
+                    xa_air_ptw_cw_arg_var_idx(tail(t4a), pnm, 0)
+                } else {
+                    -1
+                };
+                if ((pidx >= 0) &&
+                    (pwf_pidx >= 0) &&
+                    ((sub == 56) || (sub == 88) || (sub == 136) || (sub == 184) || (sub == 248)) &&
+                    (xa_list_len(t3a) >= 2) &&
+                    al_eq(head(nth(1, t3a)), sym("blk-ref")) &&
+                    ((nth(1, nth(1, t3a))).to_string() == "ptw_go") &&
+                    pairp(t4a) &&
+                    al_eq(xa_air_v_op_tag(head(t4a)), sym("imm-sym")) &&
+                    (xa_air_v_op_arg1(head(t4a)).to_string() == pwf_nm) &&
+                    (xa_list_len(tail(t4a)) == xa_list_len(xa_air_fn_params(pfn))) &&
+                    al_truthy(&(xa_air_ptw_cw_args_in_ps_p(tail(t4a), b0ps)))) {
+                    vec![pwf_nm, pidx, sub, pwf_pidx]
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Collect all single-param PTW wrapper candidates across `fns` into `bn -> (list pwf-nm pidx sub)`.
+// local
+fn xa_air_ptw_cw_collect_cands(fns: Val, fn_m: Val, exp_m: Val, top_fn: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let c = xa_air_ptw_cw_match_cand(fn_, fn_m, exp_m, top_fn);
+        xa_air_ptw_cw_collect_cands(tail(fns), fn_m, exp_m, top_fn, (if c.is_none() { acc } else { map_put(acc, xa_air_fn_name(fn_), c) }))
+    }
+}
+
+/// Collect all string/symbol atoms appearing anywhere in an arbitrary S-expr/vector worklist `stk` into `acc` (100% tail-recursive).
+// local
+fn xa_air_ptw_cw_scan_atoms(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if pairp(x) {
+            xa_air_ptw_cw_scan_atoms(cons(head(x), cons(tail(x), rem)), acc)
+        } else if vecp(x) {
+            xa_air_ptw_cw_scan_atoms(xa_air_ptw_cw_push_vec(x, 0, x.len(), rem), acc)
+        } else if stringp(x) {
+            xa_air_ptw_cw_scan_atoms(rem, map_put(acc, x, true))
+        } else if (symbolp(x) && (!x.is_none())) {
+            xa_air_ptw_cw_scan_atoms(rem, map_put(acc, x.to_string(), true))
+        } else {
+            xa_air_ptw_cw_scan_atoms(rem, acc)
+        }
+    }
+}
+
+/// Scan instructions `i..n-1` for module-wide forbidden ops/calls and non-direct-call symbol escapes into `(cons ok-p esc-m)`.
+// local
+fn xa_air_ptw_cw_scan_insts(insts: Val, i: i64, n: i64, esc: Val) -> Val {
+    if (i >= n) {
+        cons(true, esc)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_pwf_op(ins);
+        let args = xa_air_inst_args(ins);
+        if ((op == "l.arena.enter") ||
+            (op == "h.arena.enter") ||
+            (op == "l.arena.exit") ||
+            (op == "h.arena.exit") ||
+            (op == "h.eval") ||
+            (op == "l.eval") ||
+            ((op == "l.tc.store") &&
+                pairp(tail(args)) &&
+                al_truthy(&({
+                    let k = (xa_air_v_op_arg1(nth(1, args))).to_string();
+                    ((k == "sandbox") || ((k == "arena-base") || (k == "arena-depth")))
+                }))) ||
+            ((op == "call.rt") &&
+                pairp(args) &&
+                al_truthy(&(xa_air_ptw_cw_forbid_rt_p(xa_air_v_callee_name(args)))))) {
+            cons(None, esc)
+        } else if (op == "call") {
+            xa_air_ptw_cw_scan_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_cw_scan_atoms(tail(args), esc))
+        } else {
+            xa_air_ptw_cw_scan_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_cw_scan_atoms(args, esc))
+        }
+    }
+}
+
+/// Scan all blocks of one function for module-wide safety and non-direct-call symbol escapes.
+// local
+fn xa_air_ptw_cw_scan_blks(blks: Val, bi: i64, nb: i64, esc: Val) -> Val {
+    if (bi >= nb) {
+        cons(true, esc)
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let insts = xa_air_blk_insts(b);
+        let ir = xa_air_ptw_cw_scan_insts(insts, 0, xa_air_v_ninsts(insts), esc);
+        if (!al_truthy(&(head(ir)))) {
+            ir
+        } else {
+            let tm = xa_air_blk_term(b);
+            let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+            let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+            if ((top == "tailcall.rt") &&
+                pairp(targs) &&
+                al_truthy(&(xa_air_ptw_cw_forbid_rt_p(xa_air_v_callee_name(targs))))) {
+                cons(None, tail(ir))
+            } else {
+                let esc1 = xa_air_ptw_cw_scan_atoms((if (top == "tailcall") { tail(targs) } else { targs }), tail(ir));
+                xa_air_ptw_cw_scan_blks(blks, al_wrap((bi + 1)), nb, esc1)
+            }
+        }
+    }
+}
+
+/// Scan all functions in `fns` and `mod-data`; returns `(cons safe-p esc-m)`.
+// local
+fn xa_air_ptw_cw_scan_mod(fns: Val, esc: Val) -> Val {
+    if fns.is_none() {
+        cons(true, esc)
+    } else {
+        let blks = xa_air_fn_blocks(head(fns));
+        let r = xa_air_ptw_cw_scan_blks(blks, 0, blks.len(), esc);
+        if (!al_truthy(&(head(r)))) {
+            r
+        } else {
+            xa_air_ptw_cw_scan_mod(tail(fns), tail(r))
+        }
+    }
+}
+
+/// Filter `cand-m` dropping any candidate whose `<base>` or `<base>__pwf` appears in `esc-m`.
+// local
+fn xa_air_ptw_cw_filter_esc(ks: Val, cand_m: Val, esc_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let bn = head(ks);
+        let ci = cand_m.get(bn);
+        let pwf_nm = nth(0, ci);
+        xa_air_ptw_cw_filter_esc(tail(ks), cand_m, esc_m, if (esc_m.contains_key(bn) || esc_m.contains_key(pwf_nm)) {
+            acc
+        } else {
+            map_put(acc, bn, ci)
+        })
+    }
+}
+
+/// Resolve callee return provenance from `ret-m` (`('const . sub)` or `('pass pidx sub)`) applied to call `cargs` and `pm`.
+// local
+fn xa_air_ptw_cw_call_sub(cn: Val, cargs: Val, ret_m: Val, pm: Val) -> Val {
+    let ri = ret_m.get(cn);
+    if ri.is_none() {
+        0
+    } else if al_eq(head(ri), sym("const")) {
+        tail(ri)
+    } else if al_eq(head(ri), sym("pass")) {
+        let pidx = nth(1, ri);
+        let want = nth(2, ri);
+        let a = (if (pidx < xa_list_len(cargs)) { nth(pidx, cargs) } else { None });
+        let av = (if a.is_none() { None } else { xa_air_pwf_var(a) });
+        if (al_truthy(&(av)) && (pm.get(av) == want)) {
+            want
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Update provenance map `pm` across instructions `i..n-1` of one block.
+// local
+fn xa_air_ptw_cw_prov_insts(insts: Val, i: i64, n: i64, ret_m: Val, pm: Val) -> Val {
+    if (i >= n) {
+        pm
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let dn = xa_air_pwf_dst(ins);
+        if dn.is_none() {
+            xa_air_ptw_cw_prov_insts(insts, al_wrap((i + 1)), n, ret_m, pm)
+        } else {
+            let op = xa_air_pwf_op(ins);
+            let args = xa_air_inst_args(ins);
+            let sub = (if ((op == "call.rt") && pairp(args)) { {
+                let rtn = xa_air_v_callee_name(args);
+                let s0 = xa_air_ptw_cw_rt_sub(rtn);
+                let ps = (if (s0 > 0) { 0 } else { xa_air_ptw_cw_pass0_sub(rtn) });
+                if (s0 > 0) {
+                    s0
+                } else if ((!(ps == 0)) && pairp(tail(args))) {
+                    let v = xa_air_pwf_var(nth(1, args));
+                    let pv = (if al_truthy(&(v)) { pm.get(v) } else { None });
+                    if (al_truthy(&(pv)) && ((ps < 0) || (pv == ps))) {
+                        pv
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            } } else { (if ((op == "call") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) { xa_air_ptw_cw_call_sub(xa_air_v_op_arg1(head(args)).to_string(), tail(args), ret_m, pm) } else { (if (((op == "h.refine") || (op == "l.copy")) && pairp(args)) { {
+                let v = xa_air_pwf_var(head(args));
+                let pv = (if al_truthy(&(v)) { pm.get(v) } else { None });
+                if al_truthy(&(pv)) {
+                    pv
+                } else {
+                    0
+                }
+            } } else { (if ((op == "l.select") && (xa_list_len(args) >= 3)) { {
+                let v1 = xa_air_pwf_var(nth(1, args));
+                let v2 = xa_air_pwf_var(nth(2, args));
+                let s1 = (if al_truthy(&(v1)) { pm.get(v1) } else { None });
+                let s2 = (if al_truthy(&(v2)) { pm.get(v2) } else { None });
+                if (al_truthy(&(s1)) && al_truthy(&(s2)) && (s1 == s2)) {
+                    s1
+                } else {
+                    0
+                }
+            } } else { 0 }) }) }) });
+            xa_air_ptw_cw_prov_insts(insts, al_wrap((i + 1)), n, ret_m, (if ((sub > 0) && (!(pm.get(dn) == sub))) { map_put(pm, dn, sub) } else { pm }))
+        }
+    }
+}
+
+/// True when every incoming arg-list in `es` passes a var with exact provenance `want` at index `k`.
+// local
+fn xa_air_ptw_cw_inc_all_sub_p(es: Val, k: i64, want: i64, pm: Val) -> Val {
+    if es.is_none() {
+        true
+    } else if al_truthy(&({
+        let al = head(es);
+        let a = (if (k < xa_list_len(al)) { nth(k, al) } else { None });
+        let av = (if al_truthy(&(a)) { xa_air_pwf_var(a) } else { None });
+        (if al_truthy(&(av)) { (pm.get(av) == want) } else { None })
+    })) {
+        xa_air_ptw_cw_inc_all_sub_p(tail(es), k, want, pm)
+    } else {
+        None
+    }
+}
+
+/// Helper seeding `val`-typed block params `ps` with `want` into `bpm`.
+// local
+fn xa_air_ptw_cw_opt_seed_ps(ps: Val, want: i64, bpm: Val) -> Val {
+    if ps.is_none() {
+        bpm
+    } else {
+        let p = head(ps);
+        xa_air_ptw_cw_opt_seed_ps(tail(ps), want, if (xa_air_v_param_type(p).to_string() == "val") {
+            map_put(bpm, xa_air_v_param_name(p), want)
+        } else {
+            bpm
+        })
+    }
+}
+
+/// Seed every non-entry, non-handler `val`-typed block parameter in `blks[bi..nb)` with `want` (optimistic GFP init).
+// local
+fn xa_air_ptw_cw_opt_seed_bps(blks: Val, bi: i64, nb: i64, want: i64, inc_m: Val, bpm: Val) -> Val {
+    if (bi >= nb) {
+        bpm
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b).to_string();
+        let ps = xa_air_blk_params(b);
+        let ok = (
+            (bi > 0) &&
+            (
+                pairp(ps) &&
+                (
+                    (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler"))))) &&
+                    (!inc_m.get(bn).is_none())
+                )
+            )
+        );
+        let bpm1 = (if al_truthy(&(ok)) { xa_air_ptw_cw_opt_seed_ps(ps, want, bpm) } else { bpm });
+        xa_air_ptw_cw_opt_seed_bps(blks, al_wrap((bi + 1)), nb, want, inc_m, bpm1)
+    }
+}
+
+/// Merge keys `ks` from `src` into `dst`.
+// local
+fn xa_air_ptw_cw_merge_bpm(ks: Val, src: Val, dst: Val) -> Val {
+    if ks.is_none() {
+        dst
+    } else {
+        xa_air_ptw_cw_merge_bpm(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
+    }
+}
+
+/// Evaluate instructions across all blocks `blks[bi..nb)` once starting from `pm`.
+// local
+fn xa_air_ptw_cw_eval_blks(blks: Val, bi: i64, nb: i64, ret_m: Val, pm: Val) -> Val {
+    if (bi >= nb) {
+        pm
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+        xa_air_ptw_cw_eval_blks(blks, al_wrap((bi + 1)), nb, ret_m, xa_air_ptw_cw_prov_insts(insts, 0, xa_air_v_ninsts(insts), ret_m, pm))
+    }
+}
+
+/// Iterate `xa-air-ptw-cw-eval-blks` to fixed point (handles arbitrary non-RPO block ordering).
+// local
+fn xa_air_ptw_cw_eval_fp(blks: Val, nb: i64, ret_m: Val, pm: Val, rem: i64) -> Val {
+    if (rem <= 0) {
+        pm
+    } else {
+        let pm1 = xa_air_ptw_cw_eval_blks(blks, 0, nb, ret_m, pm);
+        if (pm1.len() == pm.len()) {
+            pm1
+        } else {
+            xa_air_ptw_cw_eval_fp(blks, nb, ret_m, pm1, al_wrap((rem - 1)))
+        }
+    }
+}
+
+/// Prune optimistic block params `ps` that have any incoming edge in `es` without exact provenance `want`.
+// local
+fn xa_air_ptw_cw_prune_ps(ps: Val, k: i64, want: i64, es: Val, pm: Val, old_bpm: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let pn = xa_air_v_param_name(head(ps));
+        let keep = (if (old_bpm.get(pn) == want) { xa_air_ptw_cw_inc_all_sub_p(es, k, want, pm) } else { None });
+        xa_air_ptw_cw_prune_ps(tail(ps), al_wrap((k + 1)), want, es, pm, old_bpm, (if al_truthy(&(keep)) { map_put(acc, pn, want) } else { acc }))
+    }
+}
+
+/// One optimistic GFP pruning pass over all block params in `blks[bi..nb)` (including entry backedges when present).
+// local
+fn xa_air_ptw_cw_prune_bps(blks: Val, bi: i64, nb: i64, want: i64, inc_m: Val, pm: Val, old_bpm: Val, new_bpm: Val) -> Val {
+    if (bi >= nb) {
+        new_bpm
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b).to_string();
+        let ps = xa_air_blk_params(b);
+        let es = if (ps.is_none() || al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) {
+            None
+        } else {
+            inc_m.get(bn)
+        };
+        let nb1 = (if ((bi == 0) && es.is_none()) { xa_air_ptw_cw_keep_b0_ps(ps, want, old_bpm, new_bpm) } else { (if es.is_none() { new_bpm } else { xa_air_ptw_cw_prune_ps(ps, 0, want, es, pm, old_bpm, new_bpm) }) });
+        xa_air_ptw_cw_prune_bps(blks, al_wrap((bi + 1)), nb, want, inc_m, pm, old_bpm, nb1)
+    }
+}
+
+/// Preserve entry block params already seeded in `old-bpm` when block 0 has no backedges.
+// local
+fn xa_air_ptw_cw_keep_b0_ps(ps: Val, want: i64, old_bpm: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let pn = xa_air_v_param_name(head(ps));
+        xa_air_ptw_cw_keep_b0_ps(tail(ps), want, old_bpm, (if (old_bpm.get(pn) == want) { map_put(acc, pn, want) } else { acc }))
+    }
+}
+
+/// Compute sound optimistic-GFP provenance map `pm` for `fn` on subtag `want` seeded with `pm0` (handles loop phis and b0 backedges).
+// local
+fn xa_air_ptw_cw_fn_prov_sub(fn_: Val, want: i64, ret_m: Val, pm0: Val, rem: i64) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = blks.len();
+    let inc_m = xa_air_r5_collect_inc_args(blks, 0, nb, HashMap::new());
+    let bpm0 = xa_air_ptw_cw_opt_seed_bps(blks, 0, nb, want, inc_m, pm0);
+    xa_air_ptw_cw_fn_prov_sub_loop(blks, nb, want, inc_m, ret_m, bpm0, rem)
+}
+
+/// Iteration helper for optimistic-GFP block-param provenance on `want`; FAILS CLOSED (`(map)`) on budget exhaustion.
+// local
+fn xa_air_ptw_cw_fn_prov_sub_loop(blks: Val, nb: i64, want: i64, inc_m: Val, ret_m: Val, bpm: Val, rem: i64) -> Val {
+    let pm = xa_air_ptw_cw_eval_fp(blks, nb, ret_m, bpm, 8);
+    if (bpm.len() == 0) {
+        pm
+    } else {
+        let bpm1 = xa_air_ptw_cw_prune_bps(blks, 0, nb, want, inc_m, pm, bpm, HashMap::new());
+        if (bpm1.len() == bpm.len()) {
+            pm
+        } else if (rem <= 0) {
+            HashMap::new()
+        } else {
+            xa_air_ptw_cw_fn_prov_sub_loop(blks, nb, want, inc_m, ret_m, bpm1, al_wrap((rem - 1)))
+        }
+    }
+}
+
+/// Compute combined provenance map across all candidate subtags `subs` for `fn` seeded with `pm0`.
+// local
+fn xa_air_ptw_cw_fn_prov_subs(fn_: Val, subs: Val, ret_m: Val, pm0: Val, acc: Val) -> Val {
+    if subs.is_none() {
+        acc
+    } else {
+        let pm = xa_air_ptw_cw_fn_prov_sub(fn_, head(subs), ret_m, pm0, 32);
+        xa_air_ptw_cw_fn_prov_subs(fn_, tail(subs), ret_m, pm0, xa_air_ptw_cw_merge_bpm(map_keys(pm), pm, acc))
+    }
+}
+
+/// Check whether EVERY `ret`/`tailcall` in `blks` returns exact provenance `want` (under `pm` and `ret-m`).
+// local
+fn xa_air_ptw_cw_blks_ret_sub_p(blks: Val, bi: i64, nb: i64, want: i64, ret_m: Val, pm: Val) -> Val {
+    if (bi >= nb) {
+        true
+    } else {
+        let tm = xa_air_blk_term(xa_air_v_blk_at(blks, bi));
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        if (top == "ret") {
+            let v = (if (pairp(targs) && tail(targs).is_none()) { xa_air_pwf_var(head(targs)) } else { None });
+            if (al_truthy(&(v)) && (pm.get(v) == want)) {
+                xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+            } else {
+                None
+            }
+        } else if (top == "tailcall") {
+            let cn = if (pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+                xa_air_v_op_arg1(head(targs)).to_string()
+            } else {
+                None
+            };
+            if (al_truthy(&(cn)) && (xa_air_ptw_cw_call_sub(cn, tail(targs), ret_m, pm) == want)) {
+                xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+            } else {
+                None
+            }
+        } else if (top == "tailcall.rt") {
+            let rtn = (if pairp(targs) { xa_air_v_callee_name(targs) } else { None });
+            let s0 = (if al_truthy(&(rtn)) { xa_air_ptw_cw_rt_sub(rtn) } else { 0 });
+            let ps = (if al_truthy(&(rtn)) { xa_air_ptw_cw_pass0_sub(rtn) } else { 0 });
+            let ok = if (s0 == want) {
+                true
+            } else {
+                if (!(ps == 0)) {
+                    if ((ps < 0) || (ps == want)) {
+                        if pairp(tail(targs)) {
+                            {
+                                let v = xa_air_pwf_var(nth(1, targs));
+                                (if al_truthy(&(v)) { (pm.get(v) == want) } else { None })
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if al_truthy(&(ok)) {
+                xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+            } else {
+                None
+            }
+        } else if ((top == "jump") ||
+            (top == "br") ||
+            (top == "switch") ||
+            (top == "trap") ||
+            (top == "unreachable")) {
+            xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+        } else {
+            None
+        }
+    }
+}
+
+/// Infer initial candidate return provenance (`'const` or `'pass 0 sub`) for single-return functions in `fns` (GFP seed).
+// local
+fn xa_air_ptw_cw_init_retm(fns: Val, subs: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        let blks = xa_air_fn_blocks(fn_);
+        let acc1 = if ((xa_list_len(xa_air_fn_rets(fn_)) == 1) && (blks.len() > 0)) {
+            xa_air_ptw_cw_init_retm_one(fn_, nm, subs, acc)
+        } else {
+            acc
+        };
+        xa_air_ptw_cw_init_retm(tail(fns), subs, acc1)
+    }
+}
+
+/// Seed `ret-m` for one function `fn`: `'const` if it returns a fresh `sub` without param assumptions, else `'pass` on param 0.
+// local
+fn xa_air_ptw_cw_init_retm_one(fn_: Val, nm: Val, subs: Val, acc: Val) -> Val {
+    if subs.is_none() {
+        acc
+    } else {
+        let sub = head(subs);
+        let ps = xa_air_blk_params(xa_air_v_blk_at(xa_air_fn_blocks(fn_), 0));
+        let p0 = (if pairp(ps) { xa_air_v_param_name(head(ps)) } else { None });
+        let pm_c = xa_air_ptw_cw_fn_prov_sub(fn_, sub, map_put(HashMap::new(), nm, cons(sym("const"), sub)), HashMap::new(), 32);
+        if al_truthy(&(xa_air_ptw_cw_blks_ret_sub_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len(), sub, map_put(HashMap::new(), nm, cons(sym("const"), sub)), pm_c))) {
+            map_put(acc, nm, cons(sym("const"), sub))
+        } else if p0.is_none() {
+            xa_air_ptw_cw_init_retm_one(fn_, nm, tail(subs), acc)
+        } else {
+            let seed_m = map_put(HashMap::new(), nm, vec![sym("pass"), 0, sub]);
+            let pm_p = xa_air_ptw_cw_fn_prov_sub(fn_, sub, seed_m, map_put(HashMap::new(), p0, sub), 32);
+            if al_truthy(&(xa_air_ptw_cw_blks_ret_sub_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len(), sub, seed_m, pm_p))) {
+                map_put(acc, nm, vec![sym("pass"), 0, sub])
+            } else {
+                xa_air_ptw_cw_init_retm_one(fn_, nm, tail(subs), acc)
+            }
+        }
+    }
+}
+
+/// Seed `ret-m` with tentative `'pass pidx sub` entries for all candidates in `cand-m` (and their `__pwf` twins) + single-ret helpers.
+// local
+fn xa_air_ptw_cw_seed_retm(fns: Val, cand_m: Val, subs: Val) -> Val {
+    let r0 = xa_air_ptw_cw_init_retm(fns, subs, HashMap::new());
+    xa_air_ptw_cw_seed_cand_retm(map_keys(cand_m), cand_m, r0)
+}
+
+/// Add tentative `(list 'pass pidx sub)` to `ret-m` for every candidate `<base>` and `<base>__pwf` not already `'const`.
+// local
+fn xa_air_ptw_cw_seed_cand_retm(ks: Val, cand_m: Val, r: Val) -> Val {
+    if ks.is_none() {
+        r
+    } else {
+        let bn = head(ks);
+        let ci = cand_m.get(bn);
+        let pwf_nm = nth(0, ci);
+        let pidx = nth(1, ci);
+        let sub = nth(2, ci);
+        let pwf_pidx = nth(3, ci);
+        let r1 = (if r.contains_key(bn) { r } else { map_put(r, bn, vec![sym("pass"), pidx, sub]) });
+        let r2 = if r1.contains_key(pwf_nm) {
+            r1
+        } else {
+            map_put(r1, pwf_nm, vec![sym("pass"), pwf_pidx, sub])
+        };
+        xa_air_ptw_cw_seed_cand_retm(tail(ks), cand_m, r2)
+    }
+}
+
+/// One greatest-fixpoint pruning pass over `ret-m`, dropping entries whose function fails `xa-air-ptw-cw-blks-ret-sub-p`.
+// local
+fn xa_air_ptw_cw_prune_retm(ks: Val, fn_m: Val, ret_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let nm = head(ks);
+        let ri = ret_m.get(nm);
+        let fn_ = fn_m.get(nm);
+        let blks = (if fn_.is_none() { None } else { xa_air_fn_blocks(fn_) });
+        let ok = if (!fn_.is_none()) {
+            if (xa_list_len(xa_air_fn_rets(fn_)) == 1) {
+                if (blks.len() > 0) {
+                    {
+                        let want = (if al_eq(head(ri), sym("const")) { tail(ri) } else { nth(2, ri) });
+                        let ps = xa_air_blk_params(xa_air_v_blk_at(blks, 0));
+                        let pm0 = if al_eq(head(ri), sym("const")) {
+                            HashMap::new()
+                        } else {
+                            {
+                                let pidx = nth(1, ri);
+                                if (pidx < xa_list_len(ps)) {
+                                    map_put(HashMap::new(), xa_air_v_param_name(nth(pidx, ps)), want)
+                                } else {
+                                    HashMap::new()
+                                }
+                            }
+                        };
+                        let pm = xa_air_ptw_cw_fn_prov_sub(fn_, want, ret_m, pm0, 32);
+                        xa_air_ptw_cw_blks_ret_sub_p(blks, 0, blks.len(), want, ret_m, pm)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_ptw_cw_prune_retm(tail(ks), fn_m, ret_m, (if al_truthy(&(ok)) { map_put(acc, nm, ri) } else { acc }))
+    }
+}
+
+/// Iterate greatest-fixpoint pruning on `ret-m` until stable; FAILS CLOSED (`(map)`) on budget exhaustion.
+// local
+fn xa_air_ptw_cw_gfp_retm(fn_m: Val, ret_m: Val, rem: i64) -> Val {
+    if (ret_m.len() == 0) {
+        ret_m
+    } else {
+        let r1 = xa_air_ptw_cw_prune_retm(map_keys(ret_m), fn_m, ret_m, HashMap::new());
+        if (r1.len() == ret_m.len()) {
+            r1
+        } else if (rem <= 0) {
+            HashMap::new()
+        } else {
+            xa_air_ptw_cw_gfp_retm(fn_m, r1, al_wrap((rem - 1)))
+        }
+    }
+}
+
+/// Check all direct `call`/`tailcall` sites in `fn` against `direct-m`, returning updated `bad-m` of disproved candidates.
+// local
+fn xa_air_ptw_cw_check_calls_insts(insts: Val, i: i64, n: i64, direct_m: Val, pm: Val, bad_m: Val) -> Val {
+    if (i >= n) {
+        bad_m
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_pwf_op(ins);
+        let args = xa_air_inst_args(ins);
+        let bad1 = if ((op == "call") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_ptw_cw_check_one_call(xa_air_v_op_arg1(head(args)).to_string(), tail(args), direct_m, pm, bad_m)
+        } else {
+            bad_m
+        };
+        xa_air_ptw_cw_check_calls_insts(insts, al_wrap((i + 1)), n, direct_m, pm, bad1)
+    }
+}
+
+/// Verify one direct call `(cn cargs...)` against `direct-m`; mark `cn` in `bad-m` if arg `pidx` lacks exact `sub`.
+// local
+fn xa_air_ptw_cw_check_one_call(cn: Val, cargs: Val, direct_m: Val, pm: Val, bad_m: Val) -> Val {
+    let ci = direct_m.get(cn);
+    if ci.is_none() {
+        bad_m
+    } else {
+        let pidx = nth(1, ci);
+        let want = nth(2, ci);
+        let a = (if (pidx < xa_list_len(cargs)) { nth(pidx, cargs) } else { None });
+        let av = (if al_truthy(&(a)) { xa_air_pwf_var(a) } else { None });
+        if (al_truthy(&(av)) && (pm.get(av) == want)) {
+            bad_m
+        } else {
+            map_put(bad_m, cn, true)
+        }
+    }
+}
+
+/// Check all blocks of one caller `fn` against `direct-m` (skipping old wrapper `<base>` bodies whose calls die on collapse).
+// local
+fn xa_air_ptw_cw_check_caller_blks(blks: Val, bi: i64, nb: i64, direct_m: Val, pm: Val, bad_m: Val) -> Val {
+    if (bi >= nb) {
+        bad_m
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let insts = xa_air_blk_insts(b);
+        let bad1 = xa_air_ptw_cw_check_calls_insts(insts, 0, xa_air_v_ninsts(insts), direct_m, pm, bad_m);
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let bad2 = if ((top == "tailcall") && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+            xa_air_ptw_cw_check_one_call(xa_air_v_op_arg1(head(targs)).to_string(), tail(targs), direct_m, pm, bad1)
+        } else {
+            bad1
+        };
+        xa_air_ptw_cw_check_caller_blks(blks, al_wrap((bi + 1)), nb, direct_m, pm, bad2)
+    }
+}
+
+/// Build `pwf-nm -> base-nm` lookup map for `direct-m`.
+// local
+fn xa_air_ptw_cw_pwf_to_base(ks: Val, direct_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let bn = head(ks);
+        xa_air_ptw_cw_pwf_to_base(tail(ks), direct_m, map_put(acc, nth(0, direct_m.get(bn)), bn))
+    }
+}
+
+/// One greatest-fixpoint check pass over all callers in `fns`, returning `bad-m` of candidates with any unproven call site.
+// local
+fn xa_air_ptw_cw_check_all_callers(fns: Val, direct_m: Val, pwf2b: Val, ret_m: Val, subs: Val, bad_m: Val) -> Val {
+    if fns.is_none() {
+        bad_m
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        if direct_m.contains_key(nm) {
+            xa_air_ptw_cw_check_all_callers(tail(fns), direct_m, pwf2b, ret_m, subs, bad_m)
+        } else {
+            let bn = pwf2b.get(nm);
+            let ci = (if al_truthy(&(bn)) { direct_m.get(bn) } else { None });
+            let blks = xa_air_fn_blocks(fn_);
+            let ps = (if (blks.len() > 0) { xa_air_blk_params(xa_air_v_blk_at(blks, 0)) } else { None });
+            let pm0 = if (al_truthy(&(ci)) && (nth(3, ci) < xa_list_len(ps))) {
+                map_put(HashMap::new(), xa_air_v_param_name(nth(nth(3, ci), ps)), nth(2, ci))
+            } else {
+                HashMap::new()
+            };
+            let pm = xa_air_ptw_cw_fn_prov_subs(fn_, subs, ret_m, pm0, HashMap::new());
+            let bad1 = xa_air_ptw_cw_check_caller_blks(blks, 0, blks.len(), direct_m, pm, bad_m);
+            xa_air_ptw_cw_check_all_callers(tail(fns), direct_m, pwf2b, ret_m, subs, bad1)
+        }
+    }
+}
+
+/// Drop keys in `bad-m` from `direct-m`.
+// local
+fn xa_air_ptw_cw_drop_bad(ks: Val, direct_m: Val, bad_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xa_air_ptw_cw_drop_bad(tail(ks), direct_m, bad_m, (if bad_m.contains_key(k) { acc } else { map_put(acc, k, direct_m.get(k)) }))
+    }
+}
+
+/// Iterate greatest-fixpoint verification on `direct-m` until every surviving candidate is proven; FAILS CLOSED (`(map)`) on exhaustion.
+// local
+fn xa_air_ptw_cw_gfp_direct(fns: Val, direct_m: Val, ret_m: Val, subs: Val, rem: i64) -> Val {
+    if (direct_m.len() == 0) {
+        direct_m
+    } else {
+        let pwf2b = xa_air_ptw_cw_pwf_to_base(map_keys(direct_m), direct_m, HashMap::new());
+        let bad = xa_air_ptw_cw_check_all_callers(fns, direct_m, pwf2b, ret_m, subs, HashMap::new());
+        if (bad.len() == 0) {
+            direct_m
+        } else if (rem <= 0) {
+            HashMap::new()
+        } else {
+            xa_air_ptw_cw_gfp_direct(fns, xa_air_ptw_cw_drop_bad(map_keys(direct_m), direct_m, bad, HashMap::new()), ret_m, subs, al_wrap((rem - 1)))
+        }
+    }
+}
+
+/// Collapse every verified `<base>` wrapper in `direct-m` to a single 1-block tailcall trampoline to `<base>__pwf`
+/// (dropping `ptw_sb`/`ptw_tg`/`ptw_hd`/`ptw_ow` and the entire dead fallback body while keeping all names/labels intact).
+// local
+fn xa_air_ptw_cw_collapse_one(fn_: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let b0 = blks[0];
+    let b4 = blks[4];
+    let nb0 = xa_air_mk_blk(0, "ptw_go", xa_air_blk_params(b0), xa_air_blk_insts(b4), xa_air_blk_term(b4), None);
+    let nblks = xa_air_list_to_vec(vec![nb0]);
+    let nfn = xa_air_mk_fn(
+        xa_air_fn_name(fn_),
+        xa_air_fn_params(fn_),
+        xa_air_fn_rets(fn_),
+        xa_air_fn_effects(fn_),
+        xa_air_fn_caps(fn_),
+        nblks,
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        xa_air_fn_attrs(fn_)
+    );
+    xa_air_opt_rebuild_fn(nfn, nblks)
+}
+
+/// Apply 1-block `ptw_go` collapse to every verified wrapper in `direct-m` across `fns`.
+// local
+fn xa_air_ptw_cw_apply(fns: Val, direct_m: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        xa_air_ptw_cw_apply(tail(fns), direct_m, cons(
+            (if direct_m.contains_key(xa_air_fn_name(fn_)) { xa_air_ptw_cw_collapse_one(fn_) } else { fn_ }),
+            acc
+        ))
+    }
+}
+
+/// Collect unique candidate subtags from `cand-m`.
+// local
+fn xa_air_ptw_cw_cand_subs(ks: Val, cand_m: Val, seen: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let s = nth(2, cand_m.get(head(ks)));
+        if seen.contains_key(s) {
+            xa_air_ptw_cw_cand_subs(tail(ks), cand_m, seen, acc)
+        } else {
+            xa_air_ptw_cw_cand_subs(tail(ks), cand_m, map_put(seen, s, true), cons(s, acc))
+        }
+    }
+}
+
+/// Convert an optional list or map of exported names `exps` into a fast O(1) lookup map.
+// local
+fn xa_air_ptw_cw_to_map(exps: Val, acc: Val) -> Val {
+    if mapp(exps) {
+        exps
+    } else if exps.is_none() {
+        acc
+    } else {
+        xa_air_ptw_cw_to_map(tail(exps), map_put(acc, head(exps).to_string(), true))
+    }
+}
+
+/// Closed-world post-R4 pass: collapse provably writable single-param PTW wrapper/twin pairs in standalone `lmod`.
+pub fn xa_air_ptw_collapse_cw_mod(lmod: Val, exp_m: Val, top_fn: Val) -> Val {
+    let fns = xa_air_mod_funcs(lmod);
+    let em = xa_air_ptw_cw_to_map(exp_m, HashMap::new());
+    let fn_m = xa_air_wproof_fn_map_add(fns, HashMap::new());
+    let c0 = xa_air_ptw_cw_collect_cands(fns, fn_m, em, top_fn, HashMap::new());
+    if (c0.len() == 0) {
+        lmod
+    } else {
+        let mod_data = xa_air_mod_data(lmod);
+        let sr = xa_air_ptw_cw_scan_mod(fns, xa_air_ptw_cw_scan_atoms(mod_data, HashMap::new()));
+        let bclo_tbl = xa_air_rt_bclo_table();
+        let br0 = if al_truthy(&(head(sr))) {
+            xa_air_rt_collect_fns_bclos(fns, bclo_tbl, HashMap::new(), None)
+        } else {
+            None
+        };
+        let br1 = if al_truthy(&(head(sr))) {
+            xa_air_rt_scan_sexp_bclos(mod_data, bclo_tbl, head(br0), tail(br0))
+        } else {
+            None
+        };
+        if ((!al_truthy(&(head(sr)))) ||
+            (!(al_truthy(&(xa_air_ptw_cw_esc_safe_p(map_keys(tail(sr)), bclo_tbl))))) ||
+            (!(al_truthy(&(xa_air_ptw_cw_bclos_safe_p(tail(br1), bclo_tbl)))))) {
+            lmod
+        } else {
+            let c1 = xa_air_ptw_cw_filter_esc(map_keys(c0), c0, tail(sr), HashMap::new());
+            if (c1.len() == 0) {
+                lmod
+            } else {
+                let subs = xa_air_ptw_cw_cand_subs(map_keys(c1), c1, HashMap::new(), None);
+                let ret0 = xa_air_ptw_cw_seed_retm(fns, c1, subs);
+                let ret_m = xa_air_ptw_cw_gfp_retm(fn_m, ret0, 32);
+                let direct_m = xa_air_ptw_cw_gfp_direct(fns, c1, ret_m, subs, 32);
+                if (direct_m.len() == 0) {
+                    lmod
+                } else {
+                    xa_air_mk_mod(
+                        xa_air_mod_name(lmod),
+                        mod_data,
+                        xa_air_ptw_cw_apply(fns, direct_m, None),
+                        xa_air_mod_attrs(lmod)
+                    )
+                }
+            }
         }
     }
 }

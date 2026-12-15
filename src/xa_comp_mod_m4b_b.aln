@@ -254,7 +254,12 @@
          (lmod0 (nth 3 res-pr))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod0 cmod0b))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod0 bclo-refs0))
-         (lmod (if (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0b))) (xa-air-opt-no-sb2-mod lmod0) lmod0))
+         (lmod (if (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0b)))
+                 (xa-air-opt-no-sb2-mod
+                   (if (and (not (xa-cmod-out-obj-p cmod0b)) (not (xa-cmod-lib-mode-p cmod0b)))
+                     (xa-air-ptw-collapse-cw-mod lmod0 (xa-host-export-names-for cmod0b) top-fn)
+                     lmod0))
+                 lmod0))
          (_verify (if verify-p (xa-air-m4b-verify-user lmod) t)))
     (list top-fn fn-lbl-map cmod0b data-map lmod uses-jit-p bclo-refs0)))
 
@@ -1457,7 +1462,12 @@
          (bclo-tbl (if (null (cdr opt-res)) (xa-air-rt-bclo-table) (cdr opt-res)))
          (bclo-refs0 (xa-air-m4b-collect-bclo-refs-tbl lmod0b cmod0b bclo-tbl))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod0b bclo-refs0))
-         (lmod (if (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0b))) (xa-air-opt-no-sb2-mod lmod0b) lmod0b))
+         (lmod (if (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0b)))
+                 (xa-air-opt-no-sb2-mod
+                   (if (and (null prof) (not (xa-cmod-out-obj-p cmod0b)) (not (xa-cmod-lib-mode-p cmod0b)))
+                     (xa-air-ptw-collapse-cw-mod lmod0b (xa-host-export-names-for cmod0b) top-fn)
+                     lmod0b))
+                 lmod0b))
          (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
          (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
          (s2 (xa-air-m4b-stage2-rt-opts-tbl lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl))

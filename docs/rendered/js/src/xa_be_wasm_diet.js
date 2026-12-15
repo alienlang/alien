@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3258,7 +3258,10 @@ function xaBeWasmDietNoF64One(nm) {
   ];
 }
 
-/** Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false. */
+/**
+ * Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false.
+ * No-float arithmetic and `rt_b_int` overrides when closed-world analysis proves no `f64` values exist.
+ */
 // local
 function xaBeWasmDietNoF64Arith(rtSet) {
   const r0 = (
@@ -3276,10 +3279,40 @@ function xaBeWasmDietNoF64Arith(rtSet) {
       ? cons(xaBeWasmDietNoF64One("rt_b_f64_sub"), r1)
       : r1
   );
-  if ((!((rtSet.get("rt_b_f64_add") ?? null) === null))) {
-    return cons(xaBeWasmDietNoF64One("rt_b_f64_add"), r2);
+  const r3 = (
+    (!((rtSet.get("rt_b_f64_add") ?? null) === null))
+      ? cons(xaBeWasmDietNoF64One("rt_b_f64_add"), r2)
+      : r2
+  );
+  if ((!((rtSet.get("rt_b_int") ?? null) === null))) {
+    return cons(
+      [
+        sym("routine"),
+        "rt_b_int",
+        [[sym("x"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
+        [
+          sym("let*"),
+          [
+            [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+            [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]
+          ],
+          [
+            sym("if"),
+            [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("tg"), 6n]],
+            [sym("ret"), sym("x")]
+          ],
+          [sym("if"), [sym("=="), sym("tg"), 2n], [sym("tailcall"), "rt_b_string_to_number", sym("x")]],
+          [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_int"], sym("w")],
+          [sym("ret"), [null]]
+        ]
+      ],
+      r3
+    );
   } else {
-    return r2;
+    return r3;
   }
 }
 
@@ -7513,26 +7546,20 @@ function xaBeWasmRtDietOverridesFor(caps, rtSet, compactP, ffiFixP, mcuP) {
         r0
       )
   );
-  const r0b = (
-    al_truthy(compactP)
-      ? xaAppendFast(
-        xaBeWasmDietCompactGcLoops(),
+  const r0b0 = xaAppendFast(
+    xaBeWasmDietCompactGcLoops(),
+    xaAppendFast(
+      xaBeWasmDietCompactGcRun(),
+      xaAppendFast(
+        xaBeWasmDietCompactHeapRoutines(),
         xaAppendFast(
-          xaBeWasmDietCompactGcRun(),
-          xaAppendFast(
-            xaBeWasmDietCompactSha256Routine(),
-            xaAppendFast(
-              xaBeWasmDietCompactHeapRoutines(),
-              xaAppendFast(
-                xaBeWasmDietCompactVecRoutines(),
-                xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0a)
-              )
-            )
-          )
+          xaBeWasmDietCompactVecRoutines(),
+          xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0a)
         )
       )
-      : r0a
+    )
   );
+  const r0b = (al_truthy(compactP) ? xaAppendFast(xaBeWasmDietCompactSha256Routine(), r0b0) : r0b0);
   const r0c = (
     (!((caps.get("has-map") ?? null) === null))
       ? r0b
@@ -7635,7 +7662,7 @@ function xaBeWasmRtDietOverridesFor(caps, rtSet, compactP, ffiFixP, mcuP) {
     r1
   );
   const r3 = xaAppendFast(
-    xaBeWasmDietFmtNumRoutines(hasBig, compactP),
+    xaBeWasmDietFmtNumRoutines(hasBig, true),
     xaAppendFast(
       xaBeWasmDietStrbufI64Routines(),
       xaAppendFast(
@@ -8894,7 +8921,33 @@ function xaBeWasmInstsHasPsP(insts, i, n) {
   }
 }
 
-/** Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`. */
+/** True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6). */
+// local
+function xaBeWasmIntRtP(nm) {
+  return xaBeWasmStrCase(
+    nm,
+    ("rt_b_i64_vec_ref"(
+      "rt_b_i32_vec_ref",
+      "rt_b_u8_vec_ref",
+      "rt_i64_to_val",
+      "rt_u64_to_val",
+      "rt_b_int",
+      "rt_b_f64_to_int",
+      "rt_b_len",
+      "rt_b_length",
+      "rt_b_string_length",
+      "rt_b_vec_len",
+      "rt_b_i64_vec_len",
+      "rt_b_i32_vec_len",
+      "rt_b_u8_vec_len",
+      "rt_b_f64_vec_len",
+      "rt_b_f32_vec_len"
+    ))(true),
+    else_(null)
+  );
+}
+
+/** Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`. */
 // local
 function xaBeWasmSfInsts(insts, i, n, dm, sm, fm) {
   if ((i >= n)) {
@@ -8909,37 +8962,45 @@ function xaBeWasmSfInsts(insts, i, n, dm, sm, fm) {
       const op = al_str(xaAirInstOp(ins));
       const args = xaAirInstArgs(ins);
       const fk = xaAirH2lExtractFactKind(xaAirInstFacts(ins));
+      const v0 = ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? xaAirVOpArg1(head(args)) : null);
       const isS = (
         al_equal(fk, "string")
           ? true
           : al_or(
             (
-              al_equal(op, "h.const")
-                ? (
-                  pairp(args)
-                    ? (
-                      al_eq(xaAirVOpTag(head(args)), sym("imm-str"))
-                        ? true
-                        : (
-                          al_eq(xaAirVOpTag(head(args)), sym("imm-data"))
-                            ? (() => {
-                              const e = ((dm === null) ? null : (dm.get(xaAirVOpArg1(head(args))) ?? null));
-                              return (pairp(e) && al_equal(nth(0n, e), "string"));
-                            })()
-                            : null
-                        )
-                    )
-                    : null
-                )
+              (al_equal(op, "h.refine") || al_equal(op, "l.copy"))
+                ? (al_truthy(v0) ? al_bool((!((sm.get(v0) ?? null) === null))) : null)
                 : null
             ),
-            () => (
-              (al_equal(op, "l.tag") &&
-                pairp(tail(args)) &&
-                al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
-                al_equal(xaAirVOpArg1(nth(1n, args)), 2n))
-                ? true
-                : (al_equal(op, "call.rt") ? xaBeWasmStrRtP(xaAirVCalleeName(args)) : null)
+            () => al_or(
+              (
+                al_equal(op, "h.const")
+                  ? (
+                    pairp(args)
+                      ? (
+                        al_eq(xaAirVOpTag(head(args)), sym("imm-str"))
+                          ? true
+                          : (
+                            al_eq(xaAirVOpTag(head(args)), sym("imm-data"))
+                              ? (() => {
+                                const e = ((dm === null) ? null : (dm.get(xaAirVOpArg1(head(args))) ?? null));
+                                return (pairp(e) && al_equal(nth(0n, e), "string"));
+                              })()
+                              : null
+                          )
+                      )
+                      : null
+                  )
+                  : null
+              ),
+              () => (
+                (al_equal(op, "l.tag") &&
+                  pairp(tail(args)) &&
+                  al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+                  al_equal(xaAirVOpArg1(nth(1n, args)), 2n))
+                  ? true
+                  : (al_equal(op, "call.rt") ? xaBeWasmStrRtP(xaAirVCalleeName(args)) : null)
+              )
             )
           )
       );
@@ -8947,24 +9008,45 @@ function xaBeWasmSfInsts(insts, i, n, dm, sm, fm) {
         al_equal(fk, "fix")
           ? true
           : (
-            al_equal(op, "l.fix.word")
+            al_equal(fk, "int")
               ? true
               : (
-                al_equal(op, "h.const")
-                  ? (
-                    pairp(args)
-                      ? (
-                        al_eq(xaAirVOpTag(head(args)), sym("imm-i"))
-                          ? (
-                            numberp(xaAirVOpArg1(head(args)))
-                              ? ((!f64p(xaAirVOpArg1(head(args)))) ? xaBeA64FixnumFits(xaAirVOpArg1(head(args))) : null)
+                al_equal(op, "l.fix.word")
+                  ? true
+                  : al_or(
+                    (
+                      (al_equal(op, "h.refine") || al_equal(op, "l.copy"))
+                        ? (al_truthy(v0) ? al_bool((!((fm.get(v0) ?? null) === null))) : null)
+                        : null
+                    ),
+                    () => (
+                      (al_equal(op, "l.tag") &&
+                        pairp(tail(args)) &&
+                        al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+                        al_equal(xaAirVOpArg1(nth(1n, args)), 0n))
+                        ? true
+                        : al_or(
+                          (al_equal(op, "call.rt") ? xaBeWasmIntRtP(xaAirVCalleeName(args)) : null),
+                          () => (
+                            al_equal(op, "h.const")
+                              ? (
+                                pairp(args)
+                                  ? (
+                                    al_eq(xaAirVOpTag(head(args)), sym("imm-i"))
+                                      ? (
+                                        numberp(xaAirVOpArg1(head(args)))
+                                          ? ((!f64p(xaAirVOpArg1(head(args)))) ? xaBeA64FixnumFits(xaAirVOpArg1(head(args))) : null)
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
                               : null
                           )
-                          : null
-                      )
-                      : null
+                        )
+                    )
                   )
-                  : null
               )
           )
       );
@@ -9609,7 +9691,7 @@ function xaBeWasmSfSeedParams(ps, sm, fm) {
     const fs = xaAirVParamFacts(p);
     const kf = xaAirVGetFact(fs, "kind");
     const isS = (pairp(kf) && al_equal(al_str(tail(kf)), "string"));
-    const isF = xaAirVHasFactP(fs, "fix");
+    const isF = al_or(xaAirVHasFactP(fs, "fix"), () => (pairp(kf) && al_equal(al_str(tail(kf)), "int")));
     return xaBeWasmSfSeedParams(tail(ps), (al_truthy(isS) ? mapPut(sm, pn, true) : sm), (al_truthy(isF) ? mapPut(fm, pn, true) : fm));
   }
 }
@@ -9639,13 +9721,14 @@ function xaBeWasmSpecPrintFns(fns, dm, acc) {
             const fg = xaBeWasmSeedFixGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
             const feff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), fg);
             const sm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), eff, nth(0n, st));
+            const fm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), feff, nth(1n, st));
             return xaAirMkFn(
               xaAirFnName(fn),
               xaAirFnParams(fn),
               xaAirFnRets(fn),
               xaAirFnEffects(fn),
               xaAirFnCaps(fn),
-              xaBeWasmSpecBlks(blks, 0n, nb, reach, eff, feff, sm, nth(1n, st), null),
+              xaBeWasmSpecBlks(blks, 0n, nb, reach, eff, feff, sm, fm, null),
               xaAirFnValtbl(fn),
               xaAirFnValord(fn),
               xaAirFnBlkidx(fn),

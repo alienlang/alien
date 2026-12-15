@@ -2559,6 +2559,13 @@
           (list "wasi_snapshot_preview1" "proc_exit" (list 127) nil))
     nil))
 
+;; Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
+(def- xa-be-wasm-prep-user-lmod (lmod cmod top-fn fn-lbl-map lib-p exps shake-p)
+  (let ((l0 (if (and shake-p (not lib-p) (null exps))
+              (xa-air-opt-no-sb2-mod (xa-air-ptw-collapse-cw-mod lmod (map) top-fn))
+              lmod)))
+    (if shake-p (xa-be-wasm-shake-user-lmod l0 cmod top-fn fn-lbl-map lib-p exps) l0)))
+
 ;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 ;; Lowering marks modules with validated extern-c imports privileged for FFI.
 (def xa-be-wasm-compile-mod-opts-v (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p check-p) (!fs-ro !exec !try)
@@ -2568,7 +2575,7 @@
          (td tgt-desc)
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
-         (lmod1 (if shake-p (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps) lmod))
+         (lmod1 (xa-be-wasm-prep-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps shake-p))
          (wl-pr (xa-be-wasm-prep-leaf-mod lmod1 exps td))
          (lmod2 (xa-be-wasm-spec-f64-mod (xa-be-wasm-spec-print-mod (car wl-pr) data-map) cmod td))
          (bclo-tbl (xa-air-rt-bclo-table))
