@@ -1115,7 +1115,15 @@ func xaBeX64EmitExportCTrampsLoopOpt2(_ exps: Any?, _ libPfx: Any?, _ td: Any?, 
 func xaBeX64EmitExportCTrampsTdData(_ exps: Any?, _ libPfx: Any?, _ td: Any?, _ fnLblMap: Any?, _ libP: Any?, _ funcs: Any?, _ irs: Any?, _ modData: Any?) -> Any? {
     let outP = (pairp(exps) && !(td != nil && xaTgtWin64AbiP(td) != nil))
     let idx0 = ((libP != nil && xaBeX64LeafTargetP(td) != nil) ? xaBeX64LeafIndex(funcs, irs, [:]) : nil)
-    let md = ((idx0 != nil && pairp(modData)) ? xaBeLeafModDataPack(modData) : nil)
+    let md = ({
+        if (idx0 == nil || modData == nil) {
+            return nil
+        } else if (vecp(modData) && Int64(modData.count) >= 4 && modData[0] == "leaf-mod-data") {
+            return modData
+        } else {
+            return xaBeLeafModDataPack(modData)
+        }
+    }())
     let idx = ((idx0 != nil && md != nil) ? idx0.merging(["xa-leaf-mod-data": md]) { _, new in new } : idx0)
     return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, nil)
 }

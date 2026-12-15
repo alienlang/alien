@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -60,6 +60,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1323,7 +1324,7 @@ func xaBeLeafIvUsesOps(os any, b any, um any) any {
 }
 
 // Add indirect SSA reads in block b (compare operands of `br`/`l.select`, 3-hop `select-eval` operands, and `mid`
-// subtraction base) so the worklist always revisits b when an indirect input widens without changing intermediate facts.
+// subtraction base) so the worklist always revisits dependent blocks.
 func xaBeLeafIvCfgXuses(cfg any, b any, nb any, um any) any {
 	if (b >= nb) {
 		return um
@@ -1410,15 +1411,41 @@ func xaBeLeafIvPidx(ps any, vn any, i any) any {
 	}
 }
 
+// Return `(cons base-var c)` when SSA name `vn` is defined by `(l.sub (var x) (imm-i c))` with `0 <= c <= smax`,
+// else nil (used to back-propagate `-O2`-fused unsigned range tests `(x - c) <=u k` onto `x`).
+func xaBeLeafIvSubSrc(cfg any, vn any) any {
+	k := xaBeLeafIvCkey(cfg, vn)
+	ins := xaBeLeafIvDef(cfg, k)
+	as := func() any { if (alTruthy(ins) && alEqual(alStr(xaAirInstOp(ins)), "l.sub")) { return xaBeLeafIvVargs(ins) }; return nil }()
+	a0 := func() any { if pairp(as) { return alHead(as) }; return nil }()
+	w1 := func() any { if (pairp(as) && pairp(alTail(as))) { return xaBeLeafIvImmw(nth(1, as)) }; return nil }()
+	c := func() any { if alTruthy(w1) { return alHead(w1) }; return nil }()
+	if (pairp(a0) &&
+		alEq(alHead(a0), alSym("var")) &&
+		(!(c == nil)) &&
+		(c >= 0) &&
+		(c <= xaBeLeafIvSmax())) {
+		return alCons(a0, c)
+	} else {
+		return nil
+	}
+}
+
 // Add compare operands of condition operand oc (when defined by a compare instruction) to block b's reader map,
-// including the base word of `(l.sar|l.shr w 3)` so back-propagated refinements revisit b if `w` widens.
+// including the base word of `(l.sar|l.shr w 3)` and `(l.sub x c)` so back-propagated refinements revisit b if they widen.
 func xaBeLeafIvXusesCmpOp(cfg any, o any, b any, um any) any {
 	u1 := xaBeLeafIvXusesOp(o, b, um)
-	sr := func() any { if (pairp(o) && alEq(alHead(o), alSym("var"))) { return xaBeLeafIvSar3Src(cfg, nth(1, o), 4) }; return nil }()
+	vp := (pairp(o) && alEq(alHead(o), alSym("var")))
+	sr := func() any { if alTruthy(vp) { return xaBeLeafIvSar3Src(cfg, nth(1, o), 4) }; return nil }()
 	if alTruthy(sr) {
 		return xaBeLeafIvXusesOp(alTail(sr), b, u1)
 	} else {
-		return u1
+		sb := func() any { if alTruthy(vp) { return xaBeLeafIvSubSrc(cfg, nth(1, o)) }; return nil }()
+		if alTruthy(sb) {
+			return xaBeLeafIvXusesOp(alHead(sb), b, u1)
+		} else {
+			return u1
+		}
 	}
 }
 
@@ -1891,6 +1918,54 @@ func xaBeLeafIvVargs(ins any) any {
 	}
 }
 
+// Exact interval/sort transfer of a verified in-bounds, aligned read-only `l.load`/`l.loadx` on a LUT entry `re`, or nil.
+func xaBeLeafIvRoLoad(st any, env any, cfg any, op any, dty any, as any) any {
+	ro := alGet(st, "ro")
+	o := func() any { if pairp(as) { return alHead(as) }; return nil }()
+	ins := func() any { if (mapp(ro) && (alLen(ro) > 0) && pairp(o) && alEq(alHead(o), alSym("var"))) { return xaBeLeafIvDef(cfg, xaBeLeafIvCkey(cfg, nth(1, o))) }; return nil }()
+	a0 := func() any { if (alTruthy(ins) && alEqual(alStr(xaAirInstOp(ins)), "h.const") && pairp(xaAirInstArgs(ins))) { return alHead(xaAirInstArgs(ins)) }; return nil }()
+	re := func() any { if (pairp(a0) && alEq(alHead(a0), alSym("imm-data")) && alHas(ro, alStr(nth(1, a0)))) { return alGet(ro, alStr(nth(1, a0))) }; return nil }()
+	k := func() any { if alTruthy(re) { return alHead(re) }; return nil }()
+	if (re == nil) {
+		return nil
+	} else if alEqual(op, "l.load") {
+		ow := func() any { if pairp(alTail(as)) { return xaBeLeafIvImmw(nth(1, as)) }; return nil }()
+		off := func() any { if alTruthy(ow) { return alHead(ow) }; return nil }()
+		if (off == nil) {
+			return nil
+		} else if (alEqual(dty, "i64") &&
+			(off == func() any { if alEq(k, alSym("str")) { return 6 }; return 3 }())) {
+			return xaBeLeafIvConst(nth(1, re))
+		} else if (alEq(k, alSym("vec")) &&
+			alEqual(dty, "val") &&
+			(off >= 11) &&
+			((alWrap((off - 11)) & 7) == 0) &&
+			(alShr(alWrap((off - 11)), 3) < nth(1, re))) {
+			return xaBeLeafIvConst((8 * nth(alShr(alWrap((off - 11)), 3), nth(4, re))))
+		} else {
+			return nil
+		}
+	} else if (alEqual(op, "l.loadx") && alEq(k, alSym("vec")) && alEqual(dty, "val") && (xaListLen(as) >= 4)) {
+		sw := xaBeLeafIvImmw(nth(2, as))
+		dw := xaBeLeafIvImmw(nth(3, as))
+		iv := xaBeLeafIvOpvEnv(st, env, nth(1, as))
+		n := nth(1, re)
+		if (alTruthy(sw) &&
+			alTruthy(dw) &&
+			vecp(iv) &&
+			(alHead(dw) == 11) &&
+			(xaBeLeafIvLo(iv) >= 0) &&
+			(((alHead(sw) == 8) && (xaBeLeafIvHi(iv) < n)) ||
+				((alHead(sw) == 1) && alTruthy(xaBeLeafIvZ(iv)) && (xaBeLeafIvHi(iv) < (8 * n))))) {
+			return xaBeLeafIvNorm((8 * nth(2, re)), (8 * nth(3, re)), 0, xaBeLeafIvUmax(), true)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts.
 func xaBeLeafIvInstEval(st any, env any, ins any) any {
 	cfg := alGet(st, "cfg")
@@ -1905,6 +1980,11 @@ func xaBeLeafIvInstEval(st any, env any, ins any) any {
 		return nil
 	} else if (alEqual(op, "l.val.bits") || alEqual(op, "h.refine")) {
 		return nil
+	} else if ((alEqual(op, "l.load") || alEqual(op, "l.loadx")) &&
+		mapp(alGet(st, "ro")) &&
+		(alLen(alGet(st, "ro")) > 0)) {
+		rv := xaBeLeafIvRoLoad(st, env, cfg, op, dty, as)
+		return []any{[]any{alSym("av"), d0, func() any { if alTruthy(rv) { return rv }; return xaBeLeafIvTop() }()}}
 	} else if alEqual(op, "l.fix.word") {
 		a := xaBeLeafIvOpvEnv(st, env, oa)
 		m := xaBeLeafIvMask8(a)
@@ -1949,6 +2029,30 @@ func xaBeLeafIvInstEval(st any, env any, ins any) any {
 		}
 	} else if alEqual(op, "h.const") {
 		return []any{[]any{alSym("av"), d0, xaBeLeafIvHconst(oa, dty)}}
+	} else if (alEqual(op, "call.rt") &&
+		alEqual(dty, "val") &&
+		pairp(oa) &&
+		alEq(alHead(oa), alSym("imm-sym"))) {
+		sym := alStr(nth(1, oa))
+		return []any{
+			[]any{
+				alSym("av"),
+				d0,
+				func() any {
+					if alEqual(sym, "rt_ffi_find_byte") {
+						return xaBeLeafIvSv(true, -8, 2147483648, true)
+					} else if alEqual(sym, "rt_ffi_crc32c") {
+						return xaBeLeafIvSv(true, 0, 34359738360, true)
+					} else if (alEqual(sym, "rt_ffi_memset") ||
+						alEqual(sym, "rt_ffi_memcpy") ||
+						alEqual(sym, "rt_ffi_copy_at")) {
+						return xaBeLeafIvSv(true, 0, 2147483648, true)
+					} else {
+						return xaBeLeafIvTop()
+					}
+				}(),
+			},
+		}
 	} else if (alEqual(op, "l.select") && (!(alEqual(dty, "i64") || alEqual(dty, "val")))) {
 		return []any{[]any{alSym("av"), d0, xaBeLeafIvTop()}}
 	} else if alEqual(op, "l.select") {
@@ -2759,29 +2863,46 @@ func xaBeLeafIvRfAdd(st any, env any, cfg any, m any, o any, av any) any {
 			op := func() any { if alTruthy(sr) { return alHead(sr) }; return "" }()
 			wop := func() any { if alTruthy(sr) { return alTail(sr) }; return nil }()
 			wv := func() any { if alTruthy(wop) { return xaBeLeafIvOpvEnv(st, env, wop) }; return nil }()
-			if (vecp(wv) && alTruthy(xaBeLeafIvZ(wv))) {
-				wav := func() any {
-					if alEqual(op, "l.sar") {
-						return xaBeLeafIvNorm((8 * xaBeLeafIvLo(av)), (8 * xaBeLeafIvHi(av)), 0, xaBeLeafIvUmax(), true)
+			m2 := func() any {
+				if (vecp(wv) && alTruthy(xaBeLeafIvZ(wv))) {
+					wav := func() any {
+						if alEqual(op, "l.sar") {
+							return xaBeLeafIvNorm((8 * xaBeLeafIvLo(av)), (8 * xaBeLeafIvHi(av)), 0, xaBeLeafIvUmax(), true)
+						} else {
+							return xaBeLeafIvNorm(
+								xaBeLeafIvSmin(),
+								xaBeLeafIvSmax(),
+								(8 * xaBeLeafIvUlo(av)),
+								(8 * xaBeLeafIvUhi(av)),
+								true,
+							)
+						}
+					}()
+					wk := xaBeLeafIvCkey(cfg, nth(1, wop))
+					ma := func() any { if alEq(wav, alSym("bot")) { return alSym("bot") }; return xaBeLeafIvEnvAdd(m1, wk, wav) }()
+					if (alEq(ma, alSym("bot")) || alEq(alGet(ma, wk), alSym("bot"))) {
+						return alSym("bot")
 					} else {
-						return xaBeLeafIvNorm(
-							xaBeLeafIvSmin(),
-							xaBeLeafIvSmax(),
-							(8 * xaBeLeafIvUlo(av)),
-							(8 * xaBeLeafIvUhi(av)),
-							true,
-						)
+						return ma
 					}
-				}()
-				wk := xaBeLeafIvCkey(cfg, nth(1, wop))
-				m2 := func() any { if alEq(wav, alSym("bot")) { return alSym("bot") }; return xaBeLeafIvEnvAdd(m1, wk, wav) }()
-				if (alEq(m2, alSym("bot")) || alEq(alGet(m2, wk), alSym("bot"))) {
+				} else {
+					return m1
+				}
+			}()
+			sb := func() any { if ((!(alEq(m2, alSym("bot")))) && (xaBeLeafIvUlo(av) == 0) && (xaBeLeafIvUhi(av) <= 1048576)) { return xaBeLeafIvSubSrc(cfg, vn) }; return nil }()
+			if (alTruthy(sb) && ((alTail(sb) + xaBeLeafIvUhi(av)) <= xaBeLeafIvSmax())) {
+				lo2 := (alTail(sb) + xaBeLeafIvUlo(av))
+				hi2 := (alTail(sb) + xaBeLeafIvUhi(av))
+				xav := xaBeLeafIvNorm(lo2, hi2, lo2, hi2, nil)
+				xk := xaBeLeafIvCkey(cfg, nth(1, alHead(sb)))
+				m3 := func() any { if alEq(xav, alSym("bot")) { return alSym("bot") }; return xaBeLeafIvEnvAdd(m2, xk, xav) }()
+				if (alEq(m3, alSym("bot")) || alEq(alGet(m3, xk), alSym("bot"))) {
 					return alSym("bot")
 				} else {
-					return m2
+					return m3
 				}
 			} else {
-				return m1
+				return m2
 			}
 		}
 	}
@@ -4332,8 +4453,8 @@ func xaBeLeafIvClosedG(qh any, cav any, valp any, s any, fr any) any {
 	}
 }
 
-// Entry refinement map of block b from its feasible refs frs: the edge env of a single feasible ref (that edge
-// dominates b), otherwise the env of b's immediate dominator; the entry block has none.
+// Entry refinement map of block b: single feasible ref's edge env, acyclic diamond join merged over idom, else idom.
+// O(1) fast-path: if any feasible incoming edge has `eenv == base` (unrefined relative to idom), the join is `base`.
 func xaBeLeafIvBlkEnv(st any, b any, frs any) any {
 	if (b == 0) {
 		return map[any]any{}
@@ -4341,11 +4462,68 @@ func xaBeLeafIvBlkEnv(st any, b any, frs any) any {
 		return nth(3, alHead(frs))
 	} else {
 		idom := alGet(st, "idom")
-		if alHas(idom, b) {
-			return xaBeLeafIvEnv(st, alGet(idom, b))
+		base := func() any { if alHas(idom, b) { return xaBeLeafIvEnv(st, alGet(idom, b)) }; return map[any]any{} }()
+		if (pairp(frs) &&
+			(!(alEq(nth(3, alHead(frs)), base))) &&
+			(!(alTruthy(xaBeLeafIvHasBackOrBaseP(idom, b, frs, base))))) {
+			return xaBeLeafIvEnvJmerge(nth(3, alHead(frs)), alTail(frs), base)
 		} else {
-			return map[any]any{}
+			return base
 		}
+	}
+}
+
+func xaBeLeafIvHasBackOrBaseP(idom any, b any, frs any, base any) any {
+	if (frs == nil) {
+		return nil
+	} else if ((nth(1, alHead(frs)) == 0) ||
+		alEq(nth(3, alHead(frs)), base) ||
+		alTruthy(xaBeLeafIvDomP(idom, b, nth(0, alHead(frs))))) {
+		return true
+	} else {
+		return xaBeLeafIvHasBackOrBaseP(idom, b, alTail(frs), base)
+	}
+}
+
+func xaBeLeafIvEnvJmerge(e0 any, rest any, base any) any {
+	if ((!mapp(e0)) || (alLen(e0) == 0)) {
+		return base
+	} else if (rest == nil) {
+		return xaBeLeafIvEnvJks(e0, base, mapKeys(e0), base, true)
+	} else {
+		return xaBeLeafIvEnvJmerge(
+			func() any { if mapp(nth(3, alHead(rest))) { return xaBeLeafIvEnvJks(e0, nth(3, alHead(rest)), mapKeys(e0), map[any]any{}, nil) }; return map[any]any{} }(),
+			alTail(rest),
+			base,
+		)
+	}
+}
+
+func xaBeLeafIvEnvJks(a any, b any, ks any, acc any, meetP any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return xaBeLeafIvEnvJks(
+			a,
+			b,
+			alTail(ks),
+			func() any {
+				if alTruthy(meetP) {
+					m := func() any { if alHas(acc, k) { return xaBeLeafIvMeet(alGet(acc, k), alGet(a, k)) }; return alGet(a, k) }()
+					if alEq(m, alSym("bot")) {
+						return acc
+					} else {
+						return alPut(acc, k, m)
+					}
+				} else if alHas(b, k) {
+					return alPut(acc, k, xaBeLeafIvJoin(alGet(a, k), alGet(b, k)))
+				} else {
+					return acc
+				}
+			}(),
+			meetP,
+		)
 	}
 }
 
@@ -4584,6 +4762,65 @@ func xaBeLeafIvPlist(st any, b any, frs any, ents any, aps any, ps any, j any, l
 	}
 }
 
+// Widening-with-thresholds helper: scan all integer comparisons against `ckey(pn)` for tightest constant threshold.
+func xaBeLeafIvThresh(cfg any, pn any, tgt any, upP any) any {
+	b := xaBeLeafIvThr(cfg, alGet(cfg, "blks"), 0, 0, xaBeLeafIvCkey(cfg, pn), tgt, upP, nil)
+	if (b == nil) {
+		if alTruthy(upP) {
+			return xaBeLeafIvSmax()
+		} else {
+			return xaBeLeafIvSmin()
+		}
+	} else {
+		return b
+	}
+}
+
+func xaBeLeafIvThr(cfg any, bs any, i any, k any, ck any, tgt any, upP any, best any) any {
+	if (i >= xaAirVNblks(bs)) {
+		return best
+	} else {
+		is := xaAirBlkInsts(xaAirVBlkAt(bs, i))
+		if (k >= xaAirVNinsts(is)) {
+			return xaBeLeafIvThr(cfg, bs, alWrap((i + 1)), 0, ck, tgt, upP, best)
+		} else {
+			ins := xaAirVInstAt(is, k)
+			as := func() any { if alTruthy(xaBeLeafIvCmpOpP(alStr(xaAirInstOp(ins)))) { return xaAirInstArgs(ins) }; return nil }()
+			a0 := func() any { if (pairp(as) && pairp(alTail(as))) { return alHead(as) }; return nil }()
+			a1 := func() any { if alTruthy(a0) { return nth(1, as) }; return nil }()
+			c := func() any {
+				if (pairp(a0) &&
+					alEq(alHead(a0), alSym("var")) &&
+					alEqual(xaBeLeafIvCkey(cfg, nth(1, a0)), ck) &&
+					pairp(a1) &&
+					alEq(alHead(a1), alSym("imm-i"))) {
+					return nth(1, a1)
+				} else if (pairp(a1) &&
+					alEq(alHead(a1), alSym("var")) &&
+					alEqual(xaBeLeafIvCkey(cfg, nth(1, a1)), ck) &&
+					pairp(a0) &&
+					alEq(alHead(a0), alSym("imm-i"))) {
+					return nth(1, a0)
+				} else {
+					return nil
+				}
+			}()
+			nb := func() any {
+				if (c == nil) {
+					return best
+				} else if (alTruthy(upP) && (c >= tgt) && ((best == nil) || (c < best))) {
+					return c
+				} else if ((!alTruthy(upP)) && (c <= tgt) && ((best == nil) || (c > best))) {
+					return c
+				} else {
+					return best
+				}
+			}()
+			return xaBeLeafIvThr(cfg, bs, i, alWrap((k + 1)), ck, tgt, upP, nb)
+		}
+	}
+}
+
 // Store one block parameter result under the per-SSA widening budget (Neon R4-3): at most 4 `(S, U)` growths per
 // round (a 5th is absorbing top), unmatched loop-header parameters widen still-growing bounds after 2 visits.
 // Returns `(st . changed-p)`.
@@ -4638,8 +4875,25 @@ func xaBeLeafIvPutParam(st any, pe any) any {
 				return xaBeLeafIvTop()
 			} else if (alEq(kind, alSym("widen")) && alTruthy(sug) && (gn > 1)) {
 				if alTruthy(xaBeLeafIvZ(v0)) {
-					wlo := func() any { if (xaBeLeafIvLo(v0) < xaBeLeafIvLo(old)) { return xaBeLeafIvSmin() }; return xaBeLeafIvLo(old) }()
-					whi := func() any { if (xaBeLeafIvHi(v0) > xaBeLeafIvHi(old)) { return xaBeLeafIvSmax() }; return xaBeLeafIvHi(old) }()
+					cfg := alGet(st, "cfg")
+					wlo := func() any {
+						if (!(xaBeLeafIvLo(v0) < xaBeLeafIvLo(old))) {
+							return xaBeLeafIvLo(old)
+						} else if (gn == 2) {
+							return xaBeLeafIvThresh(cfg, pn, xaBeLeafIvLo(v0), nil)
+						} else {
+							return xaBeLeafIvSmin()
+						}
+					}()
+					whi := func() any {
+						if (!(xaBeLeafIvHi(v0) > xaBeLeafIvHi(old))) {
+							return xaBeLeafIvHi(old)
+						} else if (gn == 2) {
+							return xaBeLeafIvThresh(cfg, pn, xaBeLeafIvHi(v0), true)
+						} else {
+							return xaBeLeafIvSmax()
+						}
+					}()
 					return xaBeLeafIvSv(true, wlo, whi, true)
 				} else {
 					return xaBeLeafIvNorm(xaBeLeafIvSmin(), xaBeLeafIvSmax(), 0, xaBeLeafIvUmax(), nil)
@@ -5290,10 +5544,11 @@ func xaBeLeafIvNparams(blks any, b any, nb any, n any) any {
 	}
 }
 
-// One round of the Section 3.3 abstract interpretation on fn with parameter seeds `seeds` (name -> AV): the
-// reducibility gate, the deduplicated RPO worklist under the 7-transition per-SSA budget and the
-// `#blocks * (7 * #block-params + 1)` visit cap, then the checked post-fixpoint. Returns the analysis state or 'fail.
+// One round of the Section 3.3 abstract interpretation on fn with parameter seeds `seeds` (optional symbol key
+// `'xa-leaf-ro` carries immutable `.rodata` LUT map `ro`): reducibility, deduplicated RPO worklist, checked fixpoint.
 func xaBeLeafIvAnalyze(fn any, seeds any) any {
+	ro := func() any { if (mapp(seeds) && alHas(seeds, alSym("xa-leaf-ro"))) { return alGet(seeds, alSym("xa-leaf-ro")) }; return map[any]any{} }()
+	seeds1 := func() any { if (mapp(seeds) && alHas(seeds, alSym("xa-leaf-ro"))) { return alDel(seeds, alSym("xa-leaf-ro")) }; return seeds }()
 	cfg := xaBeLeafIvCfg(fn)
 	if alEq(cfg, alSym("fail")) {
 		return alSym("fail")
@@ -5306,7 +5561,7 @@ func xaBeLeafIvAnalyze(fn any, seeds any) any {
 		} else {
 			nb := alGet(cfg, "nb")
 			cap_2 := alWrap((nb * alWrap((alWrap((7 * xaBeLeafIvNparams(alGet(cfg, "blks"), 0, nb, 0))) + 1))))
-			ips := xaBeLeafIvImpSeedPs(cfg, seeds)
+			ips := xaBeLeafIvImpSeedPs(cfg, seeds1)
 			ins := xaBeLeafIvImpSeedNs(cfg, ips)
 			lps := xaBeLeafIvLoops(cfg, rpo, idom, map[any]any{})
 			st0 := xaBeLeafIvPuts(
@@ -5321,7 +5576,9 @@ func xaBeLeafIvAnalyze(fn any, seeds any) any {
 					"idom",
 					idom,
 					"seeds",
-					seeds,
+					seeds1,
+					"ro",
+					func() any { if mapp(ro) { return ro }; return map[any]any{} }(),
 					"loops",
 					lps,
 					"um",

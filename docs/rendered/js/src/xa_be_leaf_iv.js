@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1011,7 +1011,7 @@ function xaBeLeafIvUsesOps(os, b, um) {
 
 /**
  * Add indirect SSA reads in block b (compare operands of `br`/`l.select`, 3-hop `select-eval` operands, and `mid`
- * subtraction base) so the worklist always revisits b when an indirect input widens without changing intermediate facts.
+ * subtraction base) so the worklist always revisits dependent blocks.
  */
 function xaBeLeafIvCfgXuses(cfg, b, nb, um) {
   if ((b >= nb)) {
@@ -1101,16 +1101,44 @@ function xaBeLeafIvPidx(ps, vn, i) {
 }
 
 /**
+ * Return `(cons base-var c)` when SSA name `vn` is defined by `(l.sub (var x) (imm-i c))` with `0 <= c <= smax`,
+ * else nil (used to back-propagate `-O2`-fused unsigned range tests `(x - c) <=u k` onto `x`).
+ */
+function xaBeLeafIvSubSrc(cfg, vn) {
+  const k = xaBeLeafIvCkey(cfg, vn);
+  const ins = xaBeLeafIvDef(cfg, k);
+  const as = ((al_truthy(ins) && al_equal(al_str(xaAirInstOp(ins)), "l.sub")) ? xaBeLeafIvVargs(ins) : null);
+  const a0 = (pairp(as) ? head(as) : null);
+  const w1 = ((pairp(as) && pairp(tail(as))) ? xaBeLeafIvImmw(nth(1n, as)) : null);
+  const c = (al_truthy(w1) ? head(w1) : null);
+  if ((pairp(a0) &&
+    al_eq(head(a0), sym("var")) &&
+    (!(c === null)) &&
+    (c >= 0n) &&
+    (c <= xaBeLeafIvSmax()))) {
+    return cons(a0, c);
+  } else {
+    return null;
+  }
+}
+
+/**
  * Add compare operands of condition operand oc (when defined by a compare instruction) to block b's reader map,
- * including the base word of `(l.sar|l.shr w 3)` so back-propagated refinements revisit b if `w` widens.
+ * including the base word of `(l.sar|l.shr w 3)` and `(l.sub x c)` so back-propagated refinements revisit b if they widen.
  */
 function xaBeLeafIvXusesCmpOp(cfg, o, b, um) {
   const u1 = xaBeLeafIvXusesOp(o, b, um);
-  const sr = ((pairp(o) && al_eq(head(o), sym("var"))) ? xaBeLeafIvSar3Src(cfg, nth(1n, o), 4n) : null);
+  const vp = (pairp(o) && al_eq(head(o), sym("var")));
+  const sr = (al_truthy(vp) ? xaBeLeafIvSar3Src(cfg, nth(1n, o), 4n) : null);
   if (al_truthy(sr)) {
     return xaBeLeafIvXusesOp(tail(sr), b, u1);
   } else {
-    return u1;
+    const sb = (al_truthy(vp) ? xaBeLeafIvSubSrc(cfg, nth(1n, o)) : null);
+    if (al_truthy(sb)) {
+      return xaBeLeafIvXusesOp(head(sb), b, u1);
+    } else {
+      return u1;
+    }
   }
 }
 
@@ -1544,6 +1572,68 @@ function xaBeLeafIvVargs(ins) {
   }
 }
 
+/** Exact interval/sort transfer of a verified in-bounds, aligned read-only `l.load`/`l.loadx` on a LUT entry `re`, or nil. */
+function xaBeLeafIvRoLoad(st, env, cfg, op, dty, as) {
+  const ro = (st.get("ro") ?? null);
+  const o = (pairp(as) ? head(as) : null);
+  const ins = (
+    (mapp(ro) && (al_len(ro) > 0n) && pairp(o) && al_eq(head(o), sym("var")))
+      ? xaBeLeafIvDef(cfg, xaBeLeafIvCkey(cfg, nth(1n, o)))
+      : null
+  );
+  const a0 = (
+    (al_truthy(ins) && al_equal(al_str(xaAirInstOp(ins)), "h.const") && pairp(xaAirInstArgs(ins)))
+      ? head(xaAirInstArgs(ins))
+      : null
+  );
+  const re = (
+    (pairp(a0) && al_eq(head(a0), sym("imm-data")) && ro.has(al_str(nth(1n, a0))))
+      ? (ro.get(al_str(nth(1n, a0))) ?? null)
+      : null
+  );
+  const k = (al_truthy(re) ? head(re) : null);
+  if ((re === null)) {
+    return null;
+  } else if (al_equal(op, "l.load")) {
+    const ow = (pairp(tail(as)) ? xaBeLeafIvImmw(nth(1n, as)) : null);
+    const off = (al_truthy(ow) ? head(ow) : null);
+    if ((off === null)) {
+      return null;
+    } else if ((al_equal(dty, "i64") && (off === (al_eq(k, sym("str")) ? 6n : 3n)))) {
+      return xaBeLeafIvConst(nth(1n, re));
+    } else if ((al_eq(k, sym("vec")) &&
+      al_equal(dty, "val") &&
+      (off >= 11n) &&
+      ((al_wrap((off - 11n)) & 7n) === 0n) &&
+      ((al_wrap((off - 11n)) >> 3n) < nth(1n, re)))) {
+      return xaBeLeafIvConst((8n * nth((al_wrap((off - 11n)) >> 3n), nth(4n, re))));
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.loadx") &&
+    al_eq(k, sym("vec")) &&
+    al_equal(dty, "val") &&
+    (xaListLen(as) >= 4n))) {
+    const sw = xaBeLeafIvImmw(nth(2n, as));
+    const dw = xaBeLeafIvImmw(nth(3n, as));
+    const iv = xaBeLeafIvOpvEnv(st, env, nth(1n, as));
+    const n = nth(1n, re);
+    if ((al_truthy(sw) &&
+      al_truthy(dw) &&
+      vecp(iv) &&
+      (head(dw) === 11n) &&
+      (xaBeLeafIvLo(iv) >= 0n) &&
+      (((head(sw) === 8n) && (xaBeLeafIvHi(iv) < n)) ||
+        ((head(sw) === 1n) && al_truthy(xaBeLeafIvZ(iv)) && (xaBeLeafIvHi(iv) < (8n * n)))))) {
+      return xaBeLeafIvNorm((8n * nth(2n, re)), (8n * nth(3n, re)), 0n, xaBeLeafIvUmax(), true);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts. */
 function xaBeLeafIvInstEval(st, env, ins) {
   const cfg = (st.get("cfg") ?? null);
@@ -1558,6 +1648,11 @@ function xaBeLeafIvInstEval(st, env, ins) {
     return null;
   } else if ((al_equal(op, "l.val.bits") || al_equal(op, "h.refine"))) {
     return null;
+  } else if (((al_equal(op, "l.load") || al_equal(op, "l.loadx")) &&
+    mapp((st.get("ro") ?? null)) &&
+    (al_len((st.get("ro") ?? null)) > 0n))) {
+    const rv = xaBeLeafIvRoLoad(st, env, cfg, op, dty, as);
+    return [[sym("av"), d0, (al_truthy(rv) ? rv : xaBeLeafIvTop())]];
   } else if (al_equal(op, "l.fix.word")) {
     const a = xaBeLeafIvOpvEnv(st, env, oa);
     const m = xaBeLeafIvMask8(a);
@@ -1590,6 +1685,20 @@ function xaBeLeafIvInstEval(st, env, ins) {
     }
   } else if (al_equal(op, "h.const")) {
     return [[sym("av"), d0, xaBeLeafIvHconst(oa, dty)]];
+  } else if ((al_equal(op, "call.rt") &&
+    al_equal(dty, "val") &&
+    pairp(oa) &&
+    al_eq(head(oa), sym("imm-sym")))) {
+    const sym_2 = al_str(nth(1n, oa));
+    return [
+      [
+        sym("av"),
+        d0,
+        (al_equal(sym_2, "rt_ffi_find_byte") ? xaBeLeafIvSv(true, -8n, 2147483648n, true) : (al_equal(sym_2, "rt_ffi_crc32c") ? xaBeLeafIvSv(true, 0n, 34359738360n, true) : ((al_equal(sym_2, "rt_ffi_memset") ||
+          al_equal(sym_2, "rt_ffi_memcpy") ||
+          al_equal(sym_2, "rt_ffi_copy_at")) ? xaBeLeafIvSv(true, 0n, 2147483648n, true) : xaBeLeafIvTop())))
+      ]
+    ];
   } else if ((al_equal(op, "l.select") && (!(al_equal(dty, "i64") || al_equal(dty, "val"))))) {
     return [[sym("av"), d0, xaBeLeafIvTop()]];
   } else if (al_equal(op, "l.select")) {
@@ -2349,21 +2458,42 @@ function xaBeLeafIvRfAdd(st, env, cfg, m, o, av) {
       const op = (al_truthy(sr) ? head(sr) : "");
       const wop = (al_truthy(sr) ? tail(sr) : null);
       const wv = (al_truthy(wop) ? xaBeLeafIvOpvEnv(st, env, wop) : null);
-      if ((vecp(wv) && al_truthy(xaBeLeafIvZ(wv)))) {
-        const wav = (
-          al_equal(op, "l.sar")
-            ? xaBeLeafIvNorm((8n * xaBeLeafIvLo(av)), (8n * xaBeLeafIvHi(av)), 0n, xaBeLeafIvUmax(), true)
-            : xaBeLeafIvNorm(xaBeLeafIvSmin(), xaBeLeafIvSmax(), (8n * xaBeLeafIvUlo(av)), (8n * xaBeLeafIvUhi(av)), true)
-        );
-        const wk = xaBeLeafIvCkey(cfg, nth(1n, wop));
-        const m2 = (al_eq(wav, sym("bot")) ? sym("bot") : xaBeLeafIvEnvAdd(m1, wk, wav));
-        if ((al_eq(m2, sym("bot")) || al_eq((m2.get(wk) ?? null), sym("bot")))) {
+      const m2 = (
+        (vecp(wv) && al_truthy(xaBeLeafIvZ(wv)))
+          ? (() => {
+            const wav = (
+              al_equal(op, "l.sar")
+                ? xaBeLeafIvNorm((8n * xaBeLeafIvLo(av)), (8n * xaBeLeafIvHi(av)), 0n, xaBeLeafIvUmax(), true)
+                : xaBeLeafIvNorm(xaBeLeafIvSmin(), xaBeLeafIvSmax(), (8n * xaBeLeafIvUlo(av)), (8n * xaBeLeafIvUhi(av)), true)
+            );
+            const wk = xaBeLeafIvCkey(cfg, nth(1n, wop));
+            const ma = (al_eq(wav, sym("bot")) ? sym("bot") : xaBeLeafIvEnvAdd(m1, wk, wav));
+            if ((al_eq(ma, sym("bot")) || al_eq((ma.get(wk) ?? null), sym("bot")))) {
+              return sym("bot");
+            } else {
+              return ma;
+            }
+          })()
+          : m1
+      );
+      const sb = (
+        ((!(al_eq(m2, sym("bot")))) && (xaBeLeafIvUlo(av) === 0n) && (xaBeLeafIvUhi(av) <= 1048576n))
+          ? xaBeLeafIvSubSrc(cfg, vn)
+          : null
+      );
+      if ((al_truthy(sb) && ((tail(sb) + xaBeLeafIvUhi(av)) <= xaBeLeafIvSmax()))) {
+        const lo2 = (tail(sb) + xaBeLeafIvUlo(av));
+        const hi2 = (tail(sb) + xaBeLeafIvUhi(av));
+        const xav = xaBeLeafIvNorm(lo2, hi2, lo2, hi2, null);
+        const xk = xaBeLeafIvCkey(cfg, nth(1n, head(sb)));
+        const m3 = (al_eq(xav, sym("bot")) ? sym("bot") : xaBeLeafIvEnvAdd(m2, xk, xav));
+        if ((al_eq(m3, sym("bot")) || al_eq((m3.get(xk) ?? null), sym("bot")))) {
           return sym("bot");
         } else {
-          return m2;
+          return m3;
         }
       } else {
-        return m1;
+        return m2;
       }
     }
   }
@@ -3685,8 +3815,8 @@ function xaBeLeafIvClosedG(qh, cav, valp, s, fr) {
 }
 
 /**
- * Entry refinement map of block b from its feasible refs frs: the edge env of a single feasible ref (that edge
- * dominates b), otherwise the env of b's immediate dominator; the entry block has none.
+ * Entry refinement map of block b: single feasible ref's edge env, acyclic diamond join merged over idom, else idom.
+ * O(1) fast-path: if any feasible incoming edge has `eenv == base` (unrefined relative to idom), the join is `base`.
  */
 function xaBeLeafIvBlkEnv(st, b, frs) {
   if ((b === 0n)) {
@@ -3695,11 +3825,56 @@ function xaBeLeafIvBlkEnv(st, b, frs) {
     return nth(3n, head(frs));
   } else {
     const idom = (st.get("idom") ?? null);
-    if (idom.has(b)) {
-      return xaBeLeafIvEnv(st, (idom.get(b) ?? null));
+    const base = (idom.has(b) ? xaBeLeafIvEnv(st, (idom.get(b) ?? null)) : new Map());
+    if ((pairp(frs) &&
+      (!(al_eq(nth(3n, head(frs)), base))) &&
+      (!(al_truthy(xaBeLeafIvHasBackOrBaseP(idom, b, frs, base)))))) {
+      return xaBeLeafIvEnvJmerge(nth(3n, head(frs)), tail(frs), base);
     } else {
-      return new Map();
+      return base;
     }
+  }
+}
+
+function xaBeLeafIvHasBackOrBaseP(idom, b, frs, base) {
+  if ((frs === null)) {
+    return null;
+  } else if (((nth(1n, head(frs)) === 0n) ||
+    al_eq(nth(3n, head(frs)), base) ||
+    al_truthy(xaBeLeafIvDomP(idom, b, nth(0n, head(frs)))))) {
+    return true;
+  } else {
+    return xaBeLeafIvHasBackOrBaseP(idom, b, tail(frs), base);
+  }
+}
+
+function xaBeLeafIvEnvJmerge(e0, rest, base) {
+  if (((!mapp(e0)) || (al_len(e0) === 0n))) {
+    return base;
+  } else if ((rest === null)) {
+    return xaBeLeafIvEnvJks(e0, base, mapKeys(e0), base, true);
+  } else {
+    return xaBeLeafIvEnvJmerge((
+      mapp(nth(3n, head(rest)))
+        ? xaBeLeafIvEnvJks(e0, nth(3n, head(rest)), mapKeys(e0), new Map(), null)
+        : new Map()
+    ), tail(rest), base);
+  }
+}
+
+function xaBeLeafIvEnvJks(a, b, ks, acc, meetP) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaBeLeafIvEnvJks(a, b, tail(ks), (al_truthy(meetP) ? (() => {
+      const m = (acc.has(k) ? xaBeLeafIvMeet((acc.get(k) ?? null), (a.get(k) ?? null)) : (a.get(k) ?? null));
+      if (al_eq(m, sym("bot"))) {
+        return acc;
+      } else {
+        return mapPut(acc, k, m);
+      }
+    })() : (b.has(k) ? mapPut(acc, k, xaBeLeafIvJoin((a.get(k) ?? null), (b.get(k) ?? null))) : acc)), meetP);
   }
 }
 
@@ -3891,6 +4066,47 @@ function xaBeLeafIvPlist(st, b, frs, ents, aps, ps, j, lp, fr, gs, acc) {
   }
 }
 
+/** Widening-with-thresholds helper: scan all integer comparisons against `ckey(pn)` for tightest constant threshold. */
+function xaBeLeafIvThresh(cfg, pn, tgt, upP) {
+  const b = xaBeLeafIvThr(cfg, (cfg.get("blks") ?? null), 0n, 0n, xaBeLeafIvCkey(cfg, pn), tgt, upP, null);
+  if ((b === null)) {
+    if (al_truthy(upP)) {
+      return xaBeLeafIvSmax();
+    } else {
+      return xaBeLeafIvSmin();
+    }
+  } else {
+    return b;
+  }
+}
+
+function xaBeLeafIvThr(cfg, bs, i, k, ck, tgt, upP, best) {
+  if ((i >= xaAirVNblks(bs))) {
+    return best;
+  } else {
+    const is = xaAirBlkInsts(xaAirVBlkAt(bs, i));
+    if ((k >= xaAirVNinsts(is))) {
+      return xaBeLeafIvThr(cfg, bs, al_wrap((i + 1n)), 0n, ck, tgt, upP, best);
+    } else {
+      const ins = xaAirVInstAt(is, k);
+      const as = (al_truthy(xaBeLeafIvCmpOpP(al_str(xaAirInstOp(ins)))) ? xaAirInstArgs(ins) : null);
+      const a0 = ((pairp(as) && pairp(tail(as))) ? head(as) : null);
+      const a1 = (al_truthy(a0) ? nth(1n, as) : null);
+      const c = ((pairp(a0) &&
+        al_eq(head(a0), sym("var")) &&
+        al_equal(xaBeLeafIvCkey(cfg, nth(1n, a0)), ck) &&
+        pairp(a1) &&
+        al_eq(head(a1), sym("imm-i"))) ? nth(1n, a1) : ((pairp(a1) &&
+        al_eq(head(a1), sym("var")) &&
+        al_equal(xaBeLeafIvCkey(cfg, nth(1n, a1)), ck) &&
+        pairp(a0) &&
+        al_eq(head(a0), sym("imm-i"))) ? nth(1n, a0) : null));
+      const nb = ((c === null) ? best : ((al_truthy(upP) && (c >= tgt) && ((best === null) || (c < best))) ? c : (((!al_truthy(upP)) && (c <= tgt) && ((best === null) || (c > best))) ? c : best)));
+      return xaBeLeafIvThr(cfg, bs, i, al_wrap((k + 1n)), ck, tgt, upP, nb);
+    }
+  }
+}
+
 /**
  * Store one block parameter result under the per-SSA widening budget (Neon R4-3): at most 4 `(S, U)` growths per
  * round (a 5th is absorbing top), unmatched loop-header parameters widen still-growing bounds after 2 visits.
@@ -3922,8 +4138,9 @@ function xaBeLeafIvPutParam(st, pe) {
     const v = ((gn > 4n) ? xaBeLeafIvTop() : ((al_eq(kind, sym("widen")) && al_truthy(sug) && (gn > 1n)) ? (
       al_truthy(xaBeLeafIvZ(v0))
         ? (() => {
-          const wlo = ((xaBeLeafIvLo(v0) < xaBeLeafIvLo(old)) ? xaBeLeafIvSmin() : xaBeLeafIvLo(old));
-          const whi = ((xaBeLeafIvHi(v0) > xaBeLeafIvHi(old)) ? xaBeLeafIvSmax() : xaBeLeafIvHi(old));
+          const cfg = (st.get("cfg") ?? null);
+          const wlo = ((!(xaBeLeafIvLo(v0) < xaBeLeafIvLo(old))) ? xaBeLeafIvLo(old) : ((gn === 2n) ? xaBeLeafIvThresh(cfg, pn, xaBeLeafIvLo(v0), null) : xaBeLeafIvSmin()));
+          const whi = ((!(xaBeLeafIvHi(v0) > xaBeLeafIvHi(old))) ? xaBeLeafIvHi(old) : ((gn === 2n) ? xaBeLeafIvThresh(cfg, pn, xaBeLeafIvHi(v0), true) : xaBeLeafIvSmax()));
           return xaBeLeafIvSv(true, wlo, whi, true);
         })()
         : xaBeLeafIvNorm(xaBeLeafIvSmin(), xaBeLeafIvSmax(), 0n, xaBeLeafIvUmax(), null)
@@ -4526,11 +4743,16 @@ function xaBeLeafIvNparams(blks, b, nb, n) {
 }
 
 /**
- * One round of the Section 3.3 abstract interpretation on fn with parameter seeds `seeds` (name -> AV): the
- * reducibility gate, the deduplicated RPO worklist under the 7-transition per-SSA budget and the
- * `#blocks * (7 * #block-params + 1)` visit cap, then the checked post-fixpoint. Returns the analysis state or 'fail.
+ * One round of the Section 3.3 abstract interpretation on fn with parameter seeds `seeds` (optional symbol key
+ * `'xa-leaf-ro` carries immutable `.rodata` LUT map `ro`): reducibility, deduplicated RPO worklist, checked fixpoint.
  */
 function xaBeLeafIvAnalyze(fn, seeds) {
+  const ro = (
+    (mapp(seeds) && seeds.has(sym("xa-leaf-ro")))
+      ? (seeds.get(sym("xa-leaf-ro")) ?? null)
+      : new Map()
+  );
+  const seeds1 = ((mapp(seeds) && seeds.has(sym("xa-leaf-ro"))) ? mapDel(seeds, sym("xa-leaf-ro")) : seeds);
   const cfg = xaBeLeafIvCfg(fn);
   if (al_eq(cfg, sym("fail"))) {
     return sym("fail");
@@ -4543,7 +4765,7 @@ function xaBeLeafIvAnalyze(fn, seeds) {
     } else {
       const nb = (cfg.get("nb") ?? null);
       const cap = al_wrap((nb * al_wrap((al_wrap((7n * xaBeLeafIvNparams((cfg.get("blks") ?? null), 0n, nb, 0n))) + 1n))));
-      const ips = xaBeLeafIvImpSeedPs(cfg, seeds);
+      const ips = xaBeLeafIvImpSeedPs(cfg, seeds1);
       const ins = xaBeLeafIvImpSeedNs(cfg, ips);
       const lps = xaBeLeafIvLoops(cfg, rpo, idom, new Map());
       const st0 = xaBeLeafIvPuts(new Map(), [
@@ -4556,7 +4778,9 @@ function xaBeLeafIvAnalyze(fn, seeds) {
         "idom",
         idom,
         "seeds",
-        seeds,
+        seeds1,
+        "ro",
+        (mapp(ro) ? ro : new Map()),
         "loops",
         lps,
         "um",

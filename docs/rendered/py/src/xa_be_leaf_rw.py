@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -68,11 +68,31 @@ def xa_be_leaf_rw_blks_of(blks, b, nb, order, m):
         is_ = xa_air_blk_insts(blk)
         return xa_be_leaf_rw_blks_of(blks, al_wrap((b + 1)), nb, cons(nm, order), map_put(m, nm, xa_be_leaf_rb_mk(nm, xa_air_blk_params(blk), xa_be_leaf_rw_insts_list(is_, 0, xa_air_v_ninsts(is_), None), xa_air_blk_term(blk), xa_air_blk_attrs(blk))))
 
+# Filter module read-only LUT map `ro` to only labels referenced by `h.const (imm-data ...)` in `blks`.
+def xa_be_leaf_rw_fn_ro_filter(blks, i, k, ro, acc):
+    if (i >= xa_air_v_nblks(blks)):
+        return acc
+    else:
+        is_ = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
+        if (k >= xa_air_v_ninsts(is_)):
+            return xa_be_leaf_rw_fn_ro_filter(blks, al_wrap((i + 1)), 0, ro, acc)
+        else:
+            ins = xa_air_v_inst_at(is_, k)
+            a0 = (xa_be_leaf_rw_arg(ins, 0) if al_equal(xa_be_leaf_rw_op(ins), "h.const") else None)
+            nm = (str(nth(1, a0)) if (pairp(a0) and al_eq(head(a0), sym("imm-data"))) else None)
+            return xa_be_leaf_rw_fn_ro_filter(blks, i, al_wrap((k + 1)), ro, (map_put(acc, nm, ro.get(nm)) if (al_truthy(nm) and (nm in ro)) else acc))
+
 # Initial replay state `ref := fn-pre` for C parameters cps (FFI descriptors), C return type cret, and optional
 # immutable module BigInt map `bigs` (`sym -> exact-int` outside 61-bit fixnum range). Maintains exact incremental
 # indexes (`defm`, `uc`, `useb`, `pc`, `preds`) across all block mutations so def/use/pred lookups stay O(1).
-def xa_be_leaf_rw_of_fn_ex(fn, cps, cret, bigs):
+def xa_be_leaf_rw_of_fn_ex(fn, cps, cret, bigs0):
+    brp = (pairp(bigs0) and al_eq(head(bigs0), sym("bigs-ro")))
+    bigs = (nth(1, bigs0) if al_truthy(brp) else bigs0)
+    ro0 = (nth(2, bigs0) if al_truthy(brp) else None)
+    crc_ok = (nth(3, bigs0) if (al_truthy(brp) and pairp(tail(tail(tail(bigs0))))) else None)
     blks = xa_air_fn_blocks(fn)
+    ro = (xa_be_leaf_rw_fn_ro_filter(blks, 0, 0, ro0, {}) if (mapp(ro0) and (al_len(ro0) > 0)) else None)
+    ro1 = (ro if (mapp(ro) and (al_len(ro) > 0)) else None)
     ob = xa_be_leaf_rw_blks_of(blks, 0, xa_air_v_nblks(blks), None, {})
     r0 = xa_be_leaf_iv_puts(
         {},
@@ -101,6 +121,12 @@ def xa_be_leaf_rw_of_fn_ex(fn, cps, cret, bigs):
             {},
             "bigs",
             (bigs if mapp(bigs) else {}),
+            "ro",
+            ro1,
+            "crc-ok",
+            crc_ok,
+            "has-alloca",
+            None,
             "defm",
             {},
             "uc",
@@ -357,7 +383,10 @@ def xa_be_leaf_rw_an(ref):
     if ((not al_truthy(ref.get("dirty"))) and (not (ref.get("an") is None))):
         return cons(ref, ref.get("an"))
     else:
-        an = xa_be_leaf_iv_analyze(xa_be_leaf_rw_to_fn(ref), xa_be_leaf_rw_seeds(ref, ref.get("params"), {}))
+        s0 = xa_be_leaf_rw_seeds(ref, ref.get("params"), {})
+        ro = ref.get("ro")
+        s1 = (map_put(s0, sym("xa-leaf-ro"), ro) if (mapp(ro) and (al_len(ro) > 0)) else s0)
+        an = xa_be_leaf_iv_analyze(xa_be_leaf_rw_to_fn(ref), s1)
         return cons(map_put(map_put(ref, "an", an), "dirty", None), an)
 
 # Analysis seeds of the function parameters from their current representation tags.
@@ -884,8 +913,30 @@ def xa_be_leaf_rw_pre_big_p(ref, ins):
         )
     )
 
+# True when ins is a pure immutable `.rodata` LUT constant `(h.const (data sym))` with `sym` in `ro`.
+def xa_be_leaf_rw_pre_ro_p(ref, ins):
+    ro = ref.get("ro")
+    return (
+        (
+            (
+                lambda a:
+                    (
+                        pairp(a) and
+                        (
+                            pairp(head(a)) and
+                            (al_eq(head(head(a)), sym("imm-data")) and al_bool((str(nth(1, head(a))) in ro)))
+                        )
+                    )
+            )(xa_air_inst_args(ins))
+            if al_equal(xa_be_leaf_rw_op(ins), "h.const")
+            else None
+        )
+        if (not (ro is None))
+        else None
+    )
+
 # True when block b contains a NON_PRE instruction under `ref` (divisions are NON_PRE here; read-only module
-# BigInt constants in `bigs` are side-effect-free in PRE, while `lfn-unpriv` still enforces empty `data-map`).
+# BigInt and `.rodata` LUT constants are side-effect-free in PRE).
 def xa_be_leaf_rw_nonpre_blk_ref_p(ref, b):
     return xa_be_leaf_rw_any_nonpre_ref_p(ref, xa_be_leaf_rb_insts(b))
 
@@ -893,7 +944,8 @@ def xa_be_leaf_rw_any_nonpre_ref_p(ref, is_):
     if (is_ is None):
         return None
     elif (al_truthy(xa_be_leaf_rw_pre_inst_p(head(is_))) or
-        al_truthy(xa_be_leaf_rw_pre_big_p(ref, head(is_)))):
+        al_truthy(xa_be_leaf_rw_pre_big_p(ref, head(is_))) or
+        al_truthy(xa_be_leaf_rw_pre_ro_p(ref, head(is_)))):
         return xa_be_leaf_rw_any_nonpre_ref_p(ref, tail(is_))
     else:
         return True
@@ -908,7 +960,8 @@ def xa_be_leaf_rw_any_nonpre_at_p(ref, an, bn, is_):
     if (is_ is None):
         return None
     elif (al_truthy(xa_be_leaf_rw_pre_inst_p(head(is_))) or
-        al_truthy(xa_be_leaf_rw_pre_big_p(ref, head(is_)))):
+        al_truthy(xa_be_leaf_rw_pre_big_p(ref, head(is_))) or
+        al_truthy(xa_be_leaf_rw_pre_ro_p(ref, head(is_)))):
         return xa_be_leaf_rw_any_nonpre_at_p(ref, an, bn, tail(is_))
     elif ((not al_eq(an, sym("fail"))) and (not (xa_be_leaf_rw_div_wit(ref, an, bn, head(is_)) is None))):
         return xa_be_leaf_rw_any_nonpre_at_p(ref, an, bn, tail(is_))
@@ -923,7 +976,8 @@ def xa_be_leaf_rw_any_nonpre_wm_p(ref, an, wm, bn, is_):
     if (is_ is None):
         return None
     elif (al_truthy(xa_be_leaf_rw_pre_inst_p(head(is_))) or
-        al_truthy(xa_be_leaf_rw_pre_big_p(ref, head(is_)))):
+        al_truthy(xa_be_leaf_rw_pre_big_p(ref, head(is_))) or
+        al_truthy(xa_be_leaf_rw_pre_ro_p(ref, head(is_)))):
         return xa_be_leaf_rw_any_nonpre_wm_p(ref, an, wm, bn, tail(is_))
     elif ((not al_eq(an, sym("fail"))) and
         (not (xa_be_leaf_rw_div_wit_wm(ref, an, wm, bn, head(is_)) is None))):
@@ -1927,16 +1981,23 @@ def xa_be_leaf_rw_has_ret_ns(ref, ns):
     else:
         return xa_be_leaf_rw_has_ret_ns(ref, tail(ns))
 
-# True when block b contains at least one instruction not admitted by `xa-be-leaf-ub-inst-ok-p` or ends in a non-bail trap.
+# True when block b contains at least one instruction not admitted by `xa-be-leaf-ub-inst-ok-an-p` or ends in a non-bail trap.
 def xa_be_leaf_rw_has_irred_p(ref, b):
     return (
         True
         if (al_equal(xa_be_leaf_rw_top(b), "trap") and
             (not al_truthy(xa_be_leaf_rw_bail_term_p(xa_be_leaf_rb_term(b)))))
-        else xa_be_leaf_rw_any_irred_is(ref, xa_be_leaf_rb_insts(b))
+        else (
+            (
+                lambda ra:
+                    xa_be_leaf_rw_any_irred_is(head(ra), tail(ra), xa_be_leaf_rb_name(b), xa_be_leaf_rb_insts(b))
+            )(xa_be_leaf_rw_an(ref))
+            if (al_truthy(ref.get("has-alloca")) or (not (ref.get("ro") is None)))
+            else xa_be_leaf_rw_any_irred_is(ref, sym("fail"), xa_be_leaf_rb_name(b), xa_be_leaf_rb_insts(b))
+        )
     )
 
-def xa_be_leaf_rw_any_irred_is(ref, is_):
+def xa_be_leaf_rw_any_irred_is(ref, an, bn, is_):
     if (is_ is None):
         return None
     elif al_truthy((
@@ -1944,14 +2005,14 @@ def xa_be_leaf_rw_any_irred_is(ref, is_):
             (
                 lambda a0:
                     (
-                        al_bool((not al_truthy(xa_be_leaf_ub_inst_ok_p(ref, i)))) and
+                        al_bool((not al_truthy(xa_be_leaf_ub_inst_ok_an_p(ref, an, bn, i)))) and
                         al_bool((not (pairp(a0) and (al_eq(head(a0), sym("imm-nil")) or al_eq(head(a0), sym("imm-t"))))))
                     )
             )((xa_be_leaf_rw_arg(i, 0) if al_equal(xa_be_leaf_rw_op(i), "h.const") else None))
     )(head(is_))):
         return True
     else:
-        return xa_be_leaf_rw_any_irred_is(ref, tail(is_))
+        return xa_be_leaf_rw_any_irred_is(ref, an, bn, tail(is_))
 
 # (R8nc) Late Theorem-2 bailout of a non-entry (possibly non-cold) block bn strictly inside PRE (`touched-effect[bn] == false`):
 # replaces the whole block from its entry by `(trap "leaf_bail")` (zero instructions of bn execute before bailout), prunes
@@ -1981,4 +2042,670 @@ def xa_be_leaf_rw_r8nc(ref, bn):
                 return map_put(r2, "tch-stale", True)
             else:
                 return r2
+
+# Exact Castagnoli (0x82F63B78 = 2197175160) 256-entry CRC32C table as an immutable `.rodata` `'i32v` entry.
+def xa_be_leaf_crc32c_loop(i, c, k, acc):
+    if (k > 0):
+        return xa_be_leaf_crc32c_loop(i, ((c >> 1) ^ (2197175160 if al_num_eq((c & 1), 1) else 0)), al_wrap((k - 1)), acc)
+    elif (i >= 256):
+        return [sym("i32v"), 256, reverse(acc)]
+    else:
+        return xa_be_leaf_crc32c_loop(al_wrap((i + 1)), al_wrap((i + 1)), 8, cons(c, acc))
+
+# Instruction-list effect trace for R17 replay logging.
+def xa_be_leaf_rw_r17_is_effs(is_, acc):
+    if (is_ is None):
+        return reverse(acc)
+    elif al_truthy(xa_be_leaf_rw_effect_op_p(xa_be_leaf_rw_op(head(is_)))):
+        return xa_be_leaf_rw_r17_is_effs(tail(is_), cons(cons(xa_be_leaf_rw_op(head(is_)), xa_be_leaf_rw_d0(head(is_))), acc))
+    else:
+        return xa_be_leaf_rw_r17_is_effs(tail(is_), acc)
+
+# AV of `o` at `bn`, meeting with the refined AV of `w` when `o = (l.fix.word w)` with `Z(w)` (same 64-bit word).
+def xa_be_leaf_rw_r17_av(ref, an, bn, o):
+    a0 = xa_be_leaf_rw_av(an, bn, o)
+    fi = xa_be_leaf_rw_dop(ref, xa_be_leaf_rw_vname(o), "l.fix.word")
+    wo = (xa_be_leaf_rw_arg(fi, 0) if al_truthy(fi) else None)
+    a1 = (xa_be_leaf_rw_av(an, bn, wo) if al_truthy(wo) else None)
+    if (vecp(a0) and vecp(a1) and al_truthy(xa_be_leaf_iv_z(a1))):
+        return xa_be_leaf_iv_meet(a0, a1)
+    else:
+        return a0
+
+# Shared bounds & AIR-builder helpers for R17 expansions (each expansion uses one fresh prefix `p` from `fresh`).
+def xa_be_leaf_rw_r17_avs(ref, an, bn, xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_be_leaf_rw_r17_avs(ref, an, bn, tail(xs), cons(xa_be_leaf_rw_r17_av(ref, an, bn, head(xs)), acc))
+
+def xa_be_leaf_rw_r17_fix_in_p(av, lo, hi):
+    return (
+        (
+            (al_bool((xa_be_leaf_iv_lo(av) >= lo)) and al_bool((xa_be_leaf_iv_hi(av) <= hi)))
+            if al_truthy(xa_be_leaf_iv_z(av))
+            else None
+        )
+        if vecp(av)
+        else None
+    )
+
+def xa_be_leaf_rw_r17_span_ok_p(ap, ao, anv):
+    return (
+        (
+            (
+                al_bool((((xa_be_leaf_iv_hi(ap) + xa_be_leaf_iv_hi(ao)) + xa_be_leaf_iv_hi(anv)) <= (xa_be_leaf_iv_smax() - 8)))
+                if al_truthy(xa_be_leaf_rw_r17_fix_in_p(anv, 0, 2147483648))
+                else None
+            )
+            if al_truthy(xa_be_leaf_rw_r17_fix_in_p(ao, 0, 2147483648))
+            else None
+        )
+        if al_truthy(xa_be_leaf_rw_r17_fix_in_p(ap, 8, (xa_be_leaf_iv_smax() - 2147483656)))
+        else None
+    )
+
+# Tiny template interpreter for R17 AIR instructions (`(dst-or-nil ty op . args)`): keeps R17 compact in `.text`.
+def xa_be_leaf_rw_r17_eas(p, env, as_, acc):
+    if (as_ is None):
+        return reverse(acc)
+    else:
+        a = head(as_)
+        return xa_be_leaf_rw_r17_eas(p, env, tail(as_), cons(
+            ([sym("imm-i"), a] if numberp(a) else ([sym("var"), (p + a)] if stringp(a) else ([sym("imm-t")] if al_eq(a, True) else ([sym("imm-nil")] if al_eq(a, None) else (env.get(a) if symbolp(a) else ([sym("imm-type"), nth(1, a)] if al_eq(head(a), sym("ty")) else [sym("imm-data"), nth(1, a)])))))),
+            acc
+        ))
+
+def xa_be_leaf_rw_r17_eis(p, env, ss, acc):
+    if (ss is None):
+        return reverse(acc)
+    else:
+        s = head(ss)
+        d = nth(0, s)
+        op = nth(2, s)
+        as_ = xa_be_leaf_rw_r17_eas(p, env, tail(tail(tail(s))), None)
+        return xa_be_leaf_rw_r17_eis(p, env, tail(ss), cons(
+            (xa_air_mk_inst(None, op, as_, None, None, None) if (d is None) else (xa_air_mk_inst([[(p + d), "ptr"]], op, as_, None, None, [["cap", "ffi"]]) if al_equal(op, "l.i64.to.ptr") else xa_be_leaf_rw_mk((p + d), nth(1, s), op, as_))),
+            acc
+        ))
+
+def xa_be_leaf_rw_r17_etm(p, env, tm):
+    if al_eq(head(tm), sym("j")):
+        return xa_air_mk_term(
+            "jump",
+            [[sym("blk-ref"), (p + nth(1, tm)), xa_be_leaf_rw_r17_eas(p, env, nth(2, tm), None)]],
+            None,
+            None
+        )
+    else:
+        return xa_air_mk_term(
+            "br",
+            [
+                [sym("var"), (p + nth(1, tm))],
+                [sym("blk-ref"), (p + nth(2, tm)), xa_be_leaf_rw_r17_eas(p, env, nth(3, tm), None)],
+                [sym("blk-ref"), (p + nth(4, tm)), xa_be_leaf_rw_r17_eas(p, env, nth(5, tm), None)]
+            ],
+            None,
+            None
+        )
+
+def xa_be_leaf_rw_r17_ebs(p, env, bs, acc):
+    if (bs is None):
+        return reverse(acc)
+    else:
+        b = head(bs)
+        ps = nth(1, b)
+        return xa_be_leaf_rw_r17_ebs(p, env, tail(bs), cons(
+            xa_be_leaf_rb_mk((p + nth(0, b)), (
+                None
+                if (ps is None)
+                else (
+                    lambda p0:
+                        cons(
+                            [(p + head(p0)), nth(1, p0), None],
+                            ([[(p + head(nth(1, ps))), nth(1, nth(1, ps)), None]] if pairp(tail(ps)) else None)
+                        )
+                )(head(ps))
+            ), xa_be_leaf_rw_r17_eis(p, env, nth(2, b), None), xa_be_leaf_rw_r17_etm(p, env, nth(3, b)), None),
+            acc
+        ))
+
+# Splice expanded blocks `(pre-extra pre-term new-blks jn jty bail-or-nil)` into block `bn` at `(pre . post)` for `dn`.
+def xa_be_leaf_rw_r17_commit(ref, bn, b, pre, post, dn, pre_is, pre_tm, new_blks, jn, jty, bail):
+    r1 = xa_be_leaf_rw_put_blk(ref, xa_be_leaf_rb_mk(bn, xa_be_leaf_rb_params(b), xa_append_fast(pre, pre_is), pre_tm, xa_be_leaf_rb_attrs(b)))
+    pb = xa_be_leaf_rw_r17_put_bs(r1, new_blks, None, None)
+    r3 = xa_be_leaf_rw_put_blk(nth(0, pb), xa_be_leaf_rb_mk(jn, [[dn, jty, None]], post, xa_be_leaf_rb_term(b), None))
+    r4 = map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), bn, xa_append_fast(cons(bn, nth(1, pb)), [jn])))
+    return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r4, [sym("r17"), bn, jn, dn, xa_be_leaf_rw_r17_is_effs(pre_is, None), nth(2, pb), bail]))
+
+def xa_be_leaf_rw_r17_put_bs(ref, bs, nms, effs):
+    if (bs is None):
+        return [ref, reverse(nms), reverse(effs)]
+    else:
+        b = head(bs)
+        return xa_be_leaf_rw_r17_put_bs(xa_be_leaf_rw_put_blk(ref, b), tail(bs), cons(xa_be_leaf_rb_name(b), nms), cons(cons(xa_be_leaf_rb_name(b), xa_be_leaf_rw_r17_is_effs(xa_be_leaf_rb_insts(b), None)), effs))
+
+# Single-engine R17 template expansion: `(ok pre-tpl tm-tpl blks-tpl env bail-p)` -> 1 shared `fresh`/`eis`/`ebs`/`commit`.
+def xa_be_leaf_rw_r17_spec(ref, an, bn, rs, args, avs, pre):
+    z0 = xa_be_leaf_iv_const(0)
+    na = xa_list_len(args)
+    if (al_equal(rs, "rt_ffi_crc32c") and
+        al_num_eq(na, 3) and
+        al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(0, avs), z0, nth(1, avs)))):
+        bp = (
+            (
+                xa_be_leaf_rw_r9g_pre_ok_p(ref, an, bn, pre)
+                if (not (bn in xa_be_leaf_rw_touched(ref)))
+                else None
+            )
+            if (xa_be_leaf_iv_hi(nth(1, avs)) > 2048)
+            else None
+        )
+        return [
+            (
+                [
+                    ["_pw", "i64", "l.val.bits", sym("a1")],
+                    ["_pb", "i64", "l.shr", "_pw", 3],
+                    ["_pp", "ptr", "l.i64.to.ptr", "_pb"],
+                    ["_nw", "i64", "l.val.bits", sym("a2")],
+                    ["_nv", "i64", "l.sar", "_nw", 3],
+                    ["_tb", "val", "h.const", [sym("dt"), "__leaf_crc32c_t0"]],
+                    ["_g", "b1", "l.ule", "_nv", 32]
+                ]
+                if al_truthy(bp)
+                else [
+                    ["_pw", "i64", "l.val.bits", sym("a1")],
+                    ["_pb", "i64", "l.shr", "_pw", 3],
+                    ["_pp", "ptr", "l.i64.to.ptr", "_pb"],
+                    ["_nw", "i64", "l.val.bits", sym("a2")],
+                    ["_nv", "i64", "l.sar", "_nw", 3],
+                    ["_tb", "val", "h.const", [sym("dt"), "__leaf_crc32c_t0"]]
+                ]
+            ),
+            (
+                [sym("b"), "_g", "_h", [0, 4294967295], "_bl", None]
+                if al_truthy(bp)
+                else [sym("j"), "_h", [0, 4294967295]]
+            ),
+            [
+                [
+                    "_h",
+                    [["_i", "i64"], ["_c", "i64"]],
+                    [["_lc", "b1", "l.lt", "_i", "_nv"]],
+                    [sym("b"), "_lc", "_b", None, "_d", None]
+                ],
+                [
+                    "_b",
+                    None,
+                    [
+                        ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_pp", "_i", 1, 0],
+                        ["_bz", "i64", "l.zext", [sym("ty"), "i64"], "_b8"],
+                        ["_xr", "i64", "l.xor", "_c", "_bz"],
+                        ["_ix", "i64", "l.and", "_xr", 255],
+                        ["_t3", "i32", "l.loadx", [sym("ty"), "i32"], "_tb", "_ix", 4, 11],
+                        ["_tz", "i64", "l.zext", [sym("ty"), "i64"], "_t3"],
+                        ["_cs", "i64", "l.shr", "_c", 8],
+                        ["_c1", "i64", "l.xor", "_cs", "_tz"],
+                        ["_i1", "i64", "l.add", "_i", 1]
+                    ],
+                    [sym("j"), "_h", ["_i1", "_c1"]]
+                ],
+                [
+                    "_d",
+                    None,
+                    [
+                        ["_fx", "i64", "l.xor", "_c", 4294967295],
+                        ["_fa", "i64", "l.and", "_fx", 4294967295],
+                        ["_fs", "i64", "l.shl", "_fa", 3],
+                        ["_fw", "val", "l.fix.word", "_fs"]
+                    ],
+                    [sym("j"), "_j", ["_fw"]]
+                ]
+            ],
+            bp
+        ]
+    elif (al_equal(rs, "rt_ffi_find_byte") and
+        al_num_eq(na, 5) and
+        al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(0, avs), z0, nth(2, avs))) and
+        al_truthy(xa_be_leaf_rw_r17_fix_in_p(nth(1, avs), 0, 2147483648)) and
+        al_truthy(xa_be_leaf_rw_r17_fix_in_p(nth(3, avs), 0, 2040)) and
+        al_truthy(xa_be_leaf_rw_r17_le_dom_p(ref, an, bn, nth(2, args), nth(3, args)))):
+        return [
+            [
+                ["_pw", "i64", "l.val.bits", sym("a1")],
+                ["_pb", "i64", "l.shr", "_pw", 3],
+                ["_pp", "ptr", "l.i64.to.ptr", "_pb"],
+                ["_sw", "i64", "l.val.bits", sym("a2")],
+                ["_sv", "i64", "l.sar", "_sw", 3],
+                ["_ew", "i64", "l.val.bits", sym("a3")],
+                ["_ev", "i64", "l.sar", "_ew", 3],
+                ["_bw", "i64", "l.val.bits", sym("a4")],
+                ["_bv", "i64", "l.sar", "_bw", 3],
+                ["_rp", "i64", "l.mul", "_bv", 72340172838076673],
+                ["_l8", "i64", "l.sub", "_ev", 8]
+            ],
+            [sym("j"), "_sh", ["_sv"]],
+            [
+                [
+                    "_sh",
+                    [["_i", "i64"]],
+                    [["_c1", "b1", "l.le", "_i", "_l8"]],
+                    [sym("b"), "_c1", "_sb", None, "_th", ["_i"]]
+                ],
+                [
+                    "_sb",
+                    None,
+                    [
+                        ["_w", "i64", "l.loadx", [sym("ty"), "i64"], "_pp", "_i", 1, 0],
+                        ["_x", "i64", "l.xor", "_w", "_rp"],
+                        ["_x1", "i64", "l.sub", "_x", 72340172838076673],
+                        ["_nx", "i64", "l.not", "_x"],
+                        ["_m0", "i64", "l.and", "_x1", "_nx"],
+                        ["_m", "i64", "l.and", "_m0", -9187201950435737472],
+                        ["_cm", "b1", "l.ne", "_m", 0]
+                    ],
+                    [sym("b"), "_cm", "_ht", None, "_sn", None]
+                ],
+                [
+                    "_ht",
+                    None,
+                    [
+                        ["_tz", "i64", "l.ctz", "_m"],
+                        ["_by", "i64", "l.shr", "_tz", 3],
+                        ["_fi", "i64", "l.add", "_i", "_by"],
+                        ["_fs", "i64", "l.shl", "_fi", 3],
+                        ["_fw", "val", "l.fix.word", "_fs"]
+                    ],
+                    [sym("j"), "_j", ["_fw"]]
+                ],
+                ["_sn", None, [["_i8", "i64", "l.add", "_i", 8]], [sym("j"), "_sh", ["_i8"]]],
+                [
+                    "_th",
+                    [["_ti", "i64"]],
+                    [["_c2", "b1", "l.lt", "_ti", "_ev"]],
+                    [sym("b"), "_c2", "_tb", None, "_ms", None]
+                ],
+                [
+                    "_tb",
+                    None,
+                    [
+                        ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_pp", "_ti", 1, 0],
+                        ["_bz", "i64", "l.zext", [sym("ty"), "i64"], "_b8"],
+                        ["_ce", "b1", "l.eq", "_bz", "_bv"]
+                    ],
+                    [sym("b"), "_ce", "_h2", None, "_tn", None]
+                ],
+                [
+                    "_h2",
+                    None,
+                    [["_ts", "i64", "l.shl", "_ti", 3], ["_tw", "val", "l.fix.word", "_ts"]],
+                    [sym("j"), "_j", ["_tw"]]
+                ],
+                ["_tn", None, [["_t1", "i64", "l.add", "_ti", 1]], [sym("j"), "_th", ["_t1"]]],
+                ["_ms", None, [["_m1", "val", "h.const", -1]], [sym("j"), "_j", ["_m1"]]]
+            ],
+            None
+        ]
+    elif (al_equal(rs, "rt_ffi_memeq") and
+        al_num_eq(na, 6) and
+        al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(0, avs), nth(1, avs), nth(4, avs))) and
+        al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(2, avs), nth(3, avs), nth(4, avs)))):
+        return [
+            [
+                ["_1w", "i64", "l.val.bits", sym("a1")],
+                ["_1b", "i64", "l.shr", "_1w", 3],
+                ["_1o", "i64", "l.val.bits", sym("a2")],
+                ["_1v", "i64", "l.sar", "_1o", 3],
+                ["_1a", "i64", "l.add", "_1b", "_1v"],
+                ["_1p", "ptr", "l.i64.to.ptr", "_1a"],
+                ["_2w", "i64", "l.val.bits", sym("a3")],
+                ["_2b", "i64", "l.shr", "_2w", 3],
+                ["_2o", "i64", "l.val.bits", sym("a4")],
+                ["_2v", "i64", "l.sar", "_2o", 3],
+                ["_2a", "i64", "l.add", "_2b", "_2v"],
+                ["_2p", "ptr", "l.i64.to.ptr", "_2a"],
+                ["_nw", "i64", "l.val.bits", sym("a5")],
+                ["_nv", "i64", "l.sar", "_nw", 3],
+                ["_l8", "i64", "l.sub", "_nv", 8]
+            ],
+            [sym("j"), "_sh", [0]],
+            [
+                [
+                    "_sh",
+                    [["_i", "i64"]],
+                    [["_c1", "b1", "l.le", "_i", "_l8"]],
+                    [sym("b"), "_c1", "_sb", None, "_th", ["_i"]]
+                ],
+                [
+                    "_sb",
+                    None,
+                    [
+                        ["_w1", "i64", "l.loadx", [sym("ty"), "i64"], "_1p", "_i", 1, 0],
+                        ["_w2", "i64", "l.loadx", [sym("ty"), "i64"], "_2p", "_i", 1, 0],
+                        ["_ce", "b1", "l.eq", "_w1", "_w2"]
+                    ],
+                    [sym("b"), "_ce", "_sn", None, "_nq", None]
+                ],
+                ["_sn", None, [["_i8", "i64", "l.add", "_i", 8]], [sym("j"), "_sh", ["_i8"]]],
+                [
+                    "_th",
+                    [["_ti", "i64"]],
+                    [["_c2", "b1", "l.lt", "_ti", "_nv"]],
+                    [sym("b"), "_c2", "_tb", None, "_eq", None]
+                ],
+                [
+                    "_tb",
+                    None,
+                    [
+                        ["_x1", "i8", "l.loadx", [sym("ty"), "i8"], "_1p", "_ti", 1, 0],
+                        ["_z1", "i64", "l.zext", [sym("ty"), "i64"], "_x1"],
+                        ["_x2", "i8", "l.loadx", [sym("ty"), "i8"], "_2p", "_ti", 1, 0],
+                        ["_z2", "i64", "l.zext", [sym("ty"), "i64"], "_x2"],
+                        ["_cb", "b1", "l.eq", "_z1", "_z2"]
+                    ],
+                    [sym("b"), "_cb", "_tn", None, "_nq", None]
+                ],
+                ["_tn", None, [["_t1", "i64", "l.add", "_ti", 1]], [sym("j"), "_th", ["_t1"]]],
+                ["_eq", None, [["_vt", "val", "h.const", True]], [sym("j"), "_j", ["_vt"]]],
+                ["_nq", None, [["_vn", "val", "h.const", None]], [sym("j"), "_j", ["_vn"]]]
+            ],
+            None
+        ]
+    elif (al_equal(rs, "rt_ffi_memset") and
+        al_num_eq(na, 4) and
+        al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(0, avs), z0, nth(2, avs))) and
+        al_truthy(xa_be_leaf_rw_r17_fix_in_p(nth(1, avs), 0, 2040))):
+        return [
+            [
+                ["_dw", "i64", "l.val.bits", sym("a1")],
+                ["_db", "i64", "l.shr", "_dw", 3],
+                ["_dp", "ptr", "l.i64.to.ptr", "_db"],
+                ["_bw", "i64", "l.val.bits", sym("a2")],
+                ["_bv", "i64", "l.sar", "_bw", 3],
+                ["_b8", "i8", "l.trunc", [sym("ty"), "i8"], "_bv"],
+                ["_rp", "i64", "l.mul", "_bv", 72340172838076673],
+                ["_nw", "i64", "l.val.bits", sym("a3")],
+                ["_nv", "i64", "l.sar", "_nw", 3],
+                ["_l8", "i64", "l.sub", "_nv", 8]
+            ],
+            [sym("j"), "_sh", [0]],
+            [
+                [
+                    "_sh",
+                    [["_i", "i64"]],
+                    [["_c1", "b1", "l.le", "_i", "_l8"]],
+                    [sym("b"), "_c1", "_sb", None, "_th", ["_i"]]
+                ],
+                [
+                    "_sb",
+                    None,
+                    [
+                        [None, None, "l.storex", [sym("ty"), "i64"], "_dp", "_i", 1, 0, "_rp"],
+                        ["_i8", "i64", "l.add", "_i", 8]
+                    ],
+                    [sym("j"), "_sh", ["_i8"]]
+                ],
+                [
+                    "_th",
+                    [["_ti", "i64"]],
+                    [["_c2", "b1", "l.lt", "_ti", "_nv"]],
+                    [sym("b"), "_c2", "_tb", None, "_j", [sym("a3")]]
+                ],
+                [
+                    "_tb",
+                    None,
+                    [
+                        [None, None, "l.storex", [sym("ty"), "i8"], "_dp", "_ti", 1, 0, "_b8"],
+                        ["_t1", "i64", "l.add", "_ti", 1]
+                    ],
+                    [sym("j"), "_th", ["_t1"]]
+                ]
+            ],
+            None
+        ]
+    elif ((al_equal(rs, "rt_ffi_memcpy") and
+            al_num_eq(na, 4) and
+            al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(0, avs), z0, nth(2, avs))) and
+            al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(1, avs), z0, nth(2, avs)))) or
+        (al_equal(rs, "rt_ffi_copy_at") and
+            al_num_eq(na, 6) and
+            al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(0, avs), nth(1, avs), nth(4, avs))) and
+            al_truthy(xa_be_leaf_rw_r17_span_ok_p(nth(2, avs), nth(3, avs), nth(4, avs))))):
+        cat_p = al_bool(al_num_eq(na, 6))
+        return [
+            (
+                [
+                    ["_dw", "i64", "l.val.bits", sym("a1")],
+                    ["_db", "i64", "l.shr", "_dw", 3],
+                    ["_do", "i64", "l.val.bits", sym("a2")],
+                    ["_dv", "i64", "l.sar", "_do", 3],
+                    ["_da", "i64", "l.add", "_db", "_dv"],
+                    ["_dp", "ptr", "l.i64.to.ptr", "_da"],
+                    ["_sw", "i64", "l.val.bits", sym("a3")],
+                    ["_sb", "i64", "l.shr", "_sw", 3],
+                    ["_so", "i64", "l.val.bits", sym("a4")],
+                    ["_sv", "i64", "l.sar", "_so", 3],
+                    ["_sa", "i64", "l.add", "_sb", "_sv"],
+                    ["_sp", "ptr", "l.i64.to.ptr", "_sa"],
+                    ["_nw", "i64", "l.val.bits", sym("a5")],
+                    ["_nv", "i64", "l.sar", "_nw", 3],
+                    ["_l8", "i64", "l.sub", "_nv", 8]
+                ]
+                if al_truthy(cat_p)
+                else [
+                    ["_dw", "i64", "l.val.bits", sym("a1")],
+                    ["_db", "i64", "l.shr", "_dw", 3],
+                    ["_dp", "ptr", "l.i64.to.ptr", "_db"],
+                    ["_sw", "i64", "l.val.bits", sym("a2")],
+                    ["_sb", "i64", "l.shr", "_sw", 3],
+                    ["_sp", "ptr", "l.i64.to.ptr", "_sb"],
+                    ["_nw", "i64", "l.val.bits", sym("a3")],
+                    ["_nv", "i64", "l.sar", "_nw", 3],
+                    ["_l8", "i64", "l.sub", "_nv", 8]
+                ]
+            ),
+            [sym("j"), "_sh", [0]],
+            (
+                [
+                    [
+                        "_sh",
+                        [["_i", "i64"]],
+                        [["_c1", "b1", "l.le", "_i", "_l8"]],
+                        [sym("b"), "_c1", "_sb", None, "_th", ["_i"]]
+                    ],
+                    [
+                        "_sb",
+                        None,
+                        [
+                            ["_w", "i64", "l.loadx", [sym("ty"), "i64"], "_sp", "_i", 1, 0],
+                            [None, None, "l.storex", [sym("ty"), "i64"], "_dp", "_i", 1, 0, "_w"],
+                            ["_i8", "i64", "l.add", "_i", 8]
+                        ],
+                        [sym("j"), "_sh", ["_i8"]]
+                    ],
+                    [
+                        "_th",
+                        [["_ti", "i64"]],
+                        [["_c2", "b1", "l.lt", "_ti", "_nv"]],
+                        [sym("b"), "_c2", "_tb", None, "_j", [sym("a5")]]
+                    ],
+                    [
+                        "_tb",
+                        None,
+                        [
+                            ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_sp", "_ti", 1, 0],
+                            [None, None, "l.storex", [sym("ty"), "i8"], "_dp", "_ti", 1, 0, "_b8"],
+                            ["_t1", "i64", "l.add", "_ti", 1]
+                        ],
+                        [sym("j"), "_th", ["_t1"]]
+                    ]
+                ]
+                if al_truthy(cat_p)
+                else [
+                    [
+                        "_sh",
+                        [["_i", "i64"]],
+                        [["_c1", "b1", "l.le", "_i", "_l8"]],
+                        [sym("b"), "_c1", "_sb", None, "_th", ["_i"]]
+                    ],
+                    [
+                        "_sb",
+                        None,
+                        [
+                            ["_w", "i64", "l.loadx", [sym("ty"), "i64"], "_sp", "_i", 1, 0],
+                            [None, None, "l.storex", [sym("ty"), "i64"], "_dp", "_i", 1, 0, "_w"],
+                            ["_i8", "i64", "l.add", "_i", 8]
+                        ],
+                        [sym("j"), "_sh", ["_i8"]]
+                    ],
+                    [
+                        "_th",
+                        [["_ti", "i64"]],
+                        [["_c2", "b1", "l.lt", "_ti", "_nv"]],
+                        [sym("b"), "_c2", "_tb", None, "_j", [sym("a3")]]
+                    ],
+                    [
+                        "_tb",
+                        None,
+                        [
+                            ["_b8", "i8", "l.loadx", [sym("ty"), "i8"], "_sp", "_ti", 1, 0],
+                            [None, None, "l.storex", [sym("ty"), "i8"], "_dp", "_ti", 1, 0, "_b8"],
+                            ["_t1", "i64", "l.add", "_ti", 1]
+                        ],
+                        [sym("j"), "_th", ["_t1"]]
+                    ]
+                ]
+            ),
+            None
+        ]
+    else:
+        return None
+
+# True when `so <= eo` is proven at block `bn` by intervals or a strictly dominating single-entry compare edge.
+def xa_be_leaf_rw_r17_le_dom_p(ref, an, bn, so, eo):
+    return (
+        True
+        if (xa_be_leaf_iv_hi(xa_be_leaf_rw_av(an, bn, so)) <= xa_be_leaf_iv_lo(xa_be_leaf_rw_av(an, bn, eo)))
+        else (
+            lambda bi, cfg, sk, ek:
+                (
+                    (
+                        (
+                            xa_be_leaf_rw_r17_le_walk(ref, cfg, an.get("idom"), bi, sk, ek, ref.get("order"))
+                            if al_truthy(ek)
+                            else None
+                        )
+                        if al_truthy(sk)
+                        else None
+                    )
+                    if al_truthy(bi)
+                    else None
+                )
+        )(xa_be_leaf_iv_bidx(an, bn), an.get("cfg"), (
+                xa_be_leaf_iv_ckey(an.get("cfg"), nth(1, so))
+                if (pairp(so) and al_eq(head(so), sym("var")))
+                else None
+            ), (
+                xa_be_leaf_iv_ckey(an.get("cfg"), nth(1, eo))
+                if (pairp(eo) and al_eq(head(eo), sym("var")))
+                else None
+            ))
+    )
+
+def xa_be_leaf_rw_r17_le_walk(ref, cfg, idom, bi, sk, ek, ns):
+    if (ns is None):
+        return None
+    else:
+        pn = head(ns)
+        b = xa_be_leaf_rw_blk(ref, pn)
+        ta = (
+            xa_air_term_args(xa_be_leaf_rb_term(b))
+            if (al_truthy(b) and al_equal(xa_be_leaf_rw_top(b), "br"))
+            else None
+        )
+        ci = (xa_be_leaf_rw_dinst(ref, xa_be_leaf_rw_vname(head(ta))) if al_truthy(ta) else None)
+        op = (xa_be_leaf_rw_op(ci) if al_truthy(ci) else "")
+        a0 = (xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(ci, 0)) if al_truthy(ci) else None)
+        a1 = (xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(ci, 1)) if al_truthy(ci) else None)
+        k0 = (xa_be_leaf_iv_ckey(cfg, a0) if al_truthy(a0) else None)
+        k1 = (xa_be_leaf_iv_ckey(cfg, a1) if al_truthy(a1) else None)
+        lt_p = (al_equal(op, "l.lt") or al_equal(op, "l.le"))
+        gt_p = (al_equal(op, "l.gt") or al_equal(op, "l.ge"))
+        slot = ((1 if al_truthy(lt_p) else (2 if al_truthy(gt_p) else 0)) if (al_equal(k0, sk) and al_equal(k1, ek)) else ((1 if al_truthy(gt_p) else (2 if al_truthy(lt_p) else 0)) if (al_equal(k0, ek) and al_equal(k1, sk)) else 0))
+        tn = (nth(1, nth(slot, ta)) if (slot > 0) else None)
+        tbi = (cfg.get("bidx").get(tn) if al_truthy(tn) else None)
+        if (al_truthy(tbi) and
+            al_truthy(xa_be_leaf_rw_single_entry_p(ref, tn, pn, slot)) and
+            al_truthy(xa_be_leaf_iv_dom_p(idom, tbi, bi))):
+            return True
+        else:
+            return xa_be_leaf_rw_r17_le_walk(ref, cfg, idom, bi, sk, ek, tail(ns))
+
+# (R17) Checked borrowed-slice FFI call expansion for `dn = (call.rt (sym rt_ffi_*) ...)`.
+def xa_be_leaf_rw_r17(ref, dn):
+    d = xa_be_leaf_rw_def(ref, dn)
+    bn = (head(d) if (al_truthy(d) and (not al_eq(tail(d), sym("param")))) else None)
+    ci = (tail(d) if al_truthy(bn) else None)
+    rs = (xa_be_leaf_rw_rt_sym(ci) if al_truthy(ci) else "")
+    args = (xa_air_inst_args(ci) if al_truthy(ci) else None)
+    cap_ok = xa_air_cap_allowed_p(xa_air_cap_bit("ffi"), (lambda c: (0 if (c is None) else c))(ref.get("caps")))
+    if (not (al_truthy(cap_ok) and
+        al_truthy(xa_be_x64_leaf_in_p(
+            rs,
+            [
+                "rt_ffi_crc32c",
+                "rt_ffi_find_byte",
+                "rt_ffi_memeq",
+                "rt_ffi_memset",
+                "rt_ffi_memcpy",
+                "rt_ffi_copy_at"
+            ]
+        )) and
+        ((not al_equal(rs, "rt_ffi_crc32c")) or al_truthy(ref.get("crc-ok"))))):
+        return sym("fail")
+    else:
+        ra = xa_be_leaf_rw_an(ref)
+        ref1 = head(ra)
+        an = tail(ra)
+        b = xa_be_leaf_rw_blk(ref1, bn)
+        sp = (
+            xa_be_leaf_rw_r9g_split(xa_be_leaf_rb_insts(b), ci, None)
+            if (al_truthy(b) and (not al_eq(an, sym("fail"))))
+            else None
+        )
+        spec = (
+            xa_be_leaf_rw_r17_spec(ref1, an, bn, rs, args, xa_be_leaf_rw_r17_avs(ref1, an, bn, tail(args), None), head(sp))
+            if al_truthy(sp)
+            else None
+        )
+        if (spec is None):
+            return sym("fail")
+        else:
+            fr = xa_be_leaf_rw_fresh(ref1, (dn + "_r"))
+            p = head(fr)
+            r0 = (
+                (
+                    lambda ro0:
+                        map_put(tail(fr), "ro", map_put((ro0 if mapp(ro0) else {}), "__leaf_crc32c_t0", [sym("i32v"), 256, None]))
+                )(tail(fr).get("ro"))
+                if al_equal(rs, "rt_ffi_crc32c")
+                else tail(fr)
+            )
+            env = xa_be_leaf_rw_r17_env([sym("a1"), sym("a2"), sym("a3"), sym("a4"), sym("a5")], tail(args), {})
+            pre_is = xa_be_leaf_rw_r17_eis(p, env, nth(0, spec), None)
+            pre_tm = xa_be_leaf_rw_r17_etm(p, env, nth(1, spec))
+            bs0 = xa_be_leaf_rw_r17_ebs(p, env, nth(2, spec), None)
+            bp = nth(3, spec)
+            blks = (
+                cons(xa_be_leaf_rb_mk((p + "_bl"), None, None, xa_be_leaf_rw_bail_term(), ["cold"]), bs0)
+                if al_truthy(bp)
+                else bs0
+            )
+            return xa_be_leaf_rw_r17_commit(r0, bn, b, head(sp), tail(tail(sp)), dn, pre_is, pre_tm, blks, (p + "_j"), "val", ((p + "_bl") if al_truthy(bp) else None))
+
+def xa_be_leaf_rw_r17_env(ks, xs, m):
+    if ((ks is None) or (xs is None)):
+        return m
+    else:
+        return xa_be_leaf_rw_r17_env(tail(ks), tail(xs), map_put(m, head(ks), head(xs)))
 
