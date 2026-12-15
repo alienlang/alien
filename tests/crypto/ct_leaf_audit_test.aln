@@ -226,7 +226,113 @@
     (list "x64 zmm stack slot disp8*64 left unwiped"
           "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 4881c480000000 c3" "F" "stack cells hold secret")
     (list "x64 zmm stack slot disp8*64 wiped through disp32"
-          "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 62f1fe487f842440000000 4881c480000000 c3" "P" "")))
+          "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 62f1fe487f842440000000 4881c480000000 c3" "P" "")
+    ;; C-ABI crypto entry / fast / slow shim negative fixtures (must fail closed on secret deref, TC touches, OOB stack args, calls).
+    (list "x64 shim-entry secret deref+jz" "488b07 4885c0 7400 c3" "F" "conditional branch on secret data" "alien_sha256")
+    (list "x64 shim-entry forbidden %gs:" "65488b042500000000 c3" "F" "TC-free shim must not access %gs:" "alien_sha256")
+    (list "x64 shim-entry forbidden r15 write" "41bf07000000 c3" "F" "TC-free shim must not read or write r15" "alien_aes128_gcm_seal")
+    (list "x64 shim-entry forbidden call" "e800000000 c3" "F" "unallowlisted call target" "alien_sha256")
+    (list "x64 shim-fast secret deref+jz" "488b07 4885c0 7400 c3" "F" "conditional branch on secret data" "xa_lf_fast_alien_aes128_gcm_seal")
+    (list "x64 shim-fast stack-arg deref+jz" "488b442408 488b00 4885c0 7400 c3" "F" "conditional branch on secret data" "xa_lf_fast_alien_aes128_gcm_seal")
+    (list "x64 shim-fast hash stack-arg OOB" "488b442408 c3" "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_sha256")
+    (list "x64 shim-fast forbidden %gs:" "65488b042500000000 c3" "F" "TC-free shim must not access %gs:" "xa_lf_fast_alien_aes128_gcm_open")
+    (list "x64 shim-fast forbidden r15 write" "4989ff c3" "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_hmac_sha256")
+    (list "x64 shim-slow secret deref+jz" "488b07 4885c0 7400 c3" "F" "conditional branch on secret data" "xa_lf_slow_alien_aes128_gcm_seal")
+    (list "x64 shim-slow unallowlisted call" "e800000000 c3" "F" "unallowlisted call target" "xa_lf_slow_alien_chacha20_poly1305_seal")
+    (list "x64 shim-slow secret wrgsbase" "488b07 f3480faed8 c3" "F" "wrgsbase requires OLD_GS" "xa_lf_slow_alien_chacha20_poly1305_open")))
+
+;; Adversarial x86-64 C-ABI shim hardening fixtures (C1..C7, H2, H3, M2).
+(def- x64-shim-hardening-cases () -> (list (list str))
+  (list
+    (list "x64 C1 flag1 P(1) cannot forge NZ=6"
+          "4883ec10 4885d2 741b 4883fe01 7710 48893424 488b0c24 488b07 4885c9 7405 4883c410 c3 4885c0 74f6 ebf4"
+          "F" "conditional branch on secret data" "xa_lf_slow_alien_sha256")
+    (list "x64 C2 P->C via RIP-rel GLOBAL store rejected"
+          "488d0500000000 488938 488b08 488b5108 4885d2 7400 c3"
+          "F" "plain store to GLOBAL memory forbidden" "xa_lf_slow_alien_aes128_gcm_seal")
+    (list "x64 C2 %gs:208 without TCB active rejected"
+          "6548893c25d0000000 65488b0425d0000000 488b10 4885d2 7400 c3"
+          "F" "%gs.base is not proven to be TCB" "xa_lf_slow_alien_sha256")
+    (list "x64 C2 SP->P via GLOBAL rejected"
+          "4883ec10 48893424 488d0500000000 4889a068010000 488b8868010000 488b17 488911 488b3424 4885f6 7400 4883c410 c3"
+          "F" "plain store to GLOBAL memory forbidden" "xa_lf_slow_alien_sha256")
+    (list "x64 C3 lock xadd on caller pointer rdi rejected"
+          "31c0 f0480fc107 7400 c3"
+          "F" "lock xadd must target a public GLOBAL" "xa_lf_slow_alien_sha256")
+    (list "x64 C4 65 66 c7 desync rejected"
+          "488b07 4885c0 6566c7042500000000 0000 7400 c3"
+          "F" "forbidden extra prefix with %gs:" "xa_lf_slow_alien_sha256")
+    (list "x64 C4 65 66 8b partial write rejected"
+          "488b07 65668b042510000000 4885c0 7400 c3"
+          "F" "forbidden extra prefix with %gs:" "xa_lf_slow_alien_sha256")
+    (list "x64 C4 %gs:[secret] register base rejected"
+          "488b07 65488b08 c3"
+          "F" "%gs: mov must use absolute [disp32]" "xa_lf_slow_alien_sha256")
+    (list "x64 C4 wrgsbase caller ptr rdi rejected"
+          "f3480faedf 65488b042508000000 4885c0 7400 c3"
+          "F" "wrgsbase requires OLD_GS" "xa_lf_slow_alien_sha256")
+    (list "x64 C4 arbitrary syscall rejected"
+          "b801000000 bf01000000 0f05 c3"
+          "F" "exact linear arch_prctl" "xa_lf_slow_alien_sha256")
+    (list "x64 C6 66 6a 16-bit push imm8 rejected"
+          "4883ec10 48893424 488b07 4889442408 666a00 488b5c2408 4885db 7400 48c744241000000000 4883c418 c3"
+          "F" "16-bit push imm8" "xa_lf_slow_alien_sha256")
+    (list "x64 C7 entry fallthrough with secret rsi rejected"
+          "488b37"
+          "F" "secret left in GPR or flags across external shim transfer" "alien_sha256")
+    (list "x64 H2 pop r15 in TC-free entry rejected"
+          "50 415f c3"
+          "F" "TC-free shim must not read or write r15" "alien_sha256")
+    (list "x64 H2 read/deref r15 in TC-free fast rejected"
+          "498907 4c89f8 c3"
+          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_sha256")
+    (list "x64 H3 66 e8 vendor-divergent call rejected"
+          "66e800000000 c3"
+          "F" "operand-size prefixed near branch or return" "xa_lf_slow_alien_sha256")
+    ;; Seal-wave x86-64 shim verifier hardening regressions (REX.W, exit-kind, callee-saved, pop/unbounded stack).
+    (list "x64 S1 32-bit rdgsbase without REX.W rejected"
+          "f30faec8 c3"
+          "F" "non-64-bit rdgsbase/wrgsbase" "xa_lf_slow_alien_sha256")
+    (list "x64 S1 32-bit wrgsbase without REX.W rejected"
+          "f30faed8 c3"
+          "F" "non-64-bit rdgsbase/wrgsbase" "xa_lf_slow_alien_sha256")
+    (list "x64 S2 bare ret on entry shim rejected"
+          "c3"
+          "F" "entry shim must dispatch to slow/fast paths, not ret" "alien_aes128_gcm_open")
+    (list "x64 S2 bare ret on fast hash shim rejected"
+          "c3"
+          "F" "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret" "xa_lf_fast_alien_sha256")
+    (list "x64 S2 bare ret on fast AEAD shim rejected"
+          "c3"
+          "F" "fast AEAD shim returned without calling paired rt_zc_* kernel" "xa_lf_fast_alien_aes128_gcm_open")
+    (list "x64 S2 bare ret on slow shim rejected"
+          "c3"
+          "F" "slow shim returned without calling rt_lib_enter/rt_lib_attach_tc" "xa_lf_slow_alien_sha256")
+    (list "x64 S3 clobbered callee-saved rbx on entry fallthrough rejected"
+          "31db"
+          "F" "callee-saved/link register not preserved at shim exit" "alien_sha256")
+    (list "x64 S4 unbounded stack read [rsp+rdi] in fast shim rejected"
+          "488b043c c3"
+          "F" "stack load at unbounded or unproved offset" "xa_lf_fast_alien_sha256")
+    (list "x64 S4 pop above entry_sp in fast shim rejected"
+          "58 50 c3"
+          "F" "stack pop above the entry stack pointer" "xa_lf_fast_alien_sha256")
+    ;; Seal Round-2 x86-64 hardening regressions (shift count>=2 OF, secret return, reachable exits).
+    (list "x64 R2 shift count>=2 preserves prior secret OF flag"
+          "488b07 4885c0 48c1e903 7000 31c0 c3"
+          "F" "conditional branch on secret data")
+    (list "x64 R2 shift count==1 defines OF cleanly from public reg"
+          "488b07 4885c0 48d1e9 7000 31c0 c3"
+          "P" "")
+    (list "x64 R2 fast shim returning secret word rejected"
+          "488b07 c3"
+          "F" "secret value returned in rax/x0" "xa_lf_fast_alien_aes128_gcm_seal")
+    (list "x64 R2 self-looping entry shim rejected (no reachable exit)"
+          "ebfe"
+          "F" "entry shim has no reachable slow/fast dispatch exit" "alien_sha256")
+    (list "x64 R2 self-looping fast AEAD shim rejected (no reachable exit)"
+          "ebfe"
+          "F" "no reachable valid return exit" "xa_lf_fast_alien_aes128_gcm_open")))
 
 ;; Synthetic AArch64 machine-code cases (label hex expect-pass needle [leaf policy]).
 (def- a64-cases () -> (list (list str))
@@ -269,7 +375,112 @@
     (list "a64 unallocated register-offset option" "e20b61f8 c0035fd6" "F" "only uxtw/lsl index")
     (list "a64 huge lsl stack index widens to an unknown slot"
           "ff8340d1 0000c03d e003803d 00e4006f ff434091 e1ffbfd2 e26b61f8 220000b4 ff4340d1 e003803d ff834091 c0035fd6" "F"
-          "conditional branch on secret data")))
+          "conditional branch on secret data")
+    ;; C-ABI crypto entry / fast / slow shim & TC helper negative fixtures on AArch64.
+    (list "a64 shim-entry secret deref+cbz" "010040f9 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "alien_sha256")
+    (list "a64 shim-entry forbidden x28 write" "1c0080d2 c0035fd6" "F" "TC-free shim must not read or write x28/x18" "alien_aes128_gcm_seal")
+    (list "a64 shim-entry forbidden bl" "01000094 c0035fd6" "F" "unallowlisted call target" "alien_sha256")
+    (list "a64 shim-fast secret deref+cbz" "010040f9 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "xa_lf_fast_alien_aes128_gcm_seal")
+    (list "a64 shim-fast stack-arg deref+cbz" "e10340f9 210040f9 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "xa_lf_fast_alien_aes128_gcm_open")
+    (list "a64 shim-fast hash stack-arg OOB" "e10340f9 c0035fd6" "F" "stack access outside the allocated frame" "xa_lf_fast_alien_hmac_sha256")
+    (list "a64 shim-fast forbidden x28 write" "1c0080d2 c0035fd6" "F" "TC-free shim must not read or write x28/x18" "xa_lf_fast_alien_aes256_gcm_seal")
+    (list "a64 shim-slow secret deref+cbz" "010040f9 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "xa_lf_slow_alien_aes256_gcm_open")
+    (list "a64 shim-slow unallowlisted bl" "01000094 c0035fd6" "F" "unallowlisted call target" "xa_lf_slow_alien_chacha20_poly1305_seal")
+    (list "a64 shim-tc-helper secret branch" "010040f9 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data" "__xa_a64_tramp_tc_save")))
+
+;; Adversarial AArch64 C-ABI shim hardening fixtures (C1..C7, H2).
+(def- a64-shim-hardening-cases () -> (list (list str))
+  (list
+    (list "a64 C1 ubfx #1 cannot forge NZ=6"
+          "ff4300d1 020100b4 210040d3 e10300f9 e10340f9 030040f9 610000b4 ff430091 c0035fd6 230000b4 fdffff17"
+          "F" "conditional branch on secret data" "xa_lf_slow_alien_sha256")
+    (list "a64 C2 P->C via adr GLOBAL store rejected"
+          "09000010 200100f9 290140f9 2a0540f9 2a0000b4 c0035fd6"
+          "F" "plain store to GLOBAL memory forbidden" "xa_lf_slow_alien_aes128_gcm_seal")
+    (list "a64 C3 ldaxr on caller pointer x0 rejected"
+          "01fc5fc8 210000b4 c0035fd6"
+          "F" "ldaxr/stlxr must target a public GLOBAL" "xa_lf_slow_alien_sha256")
+    (list "a64 C5 stp xzr, secret slot-swap rejected"
+          "010040f9 ff07bfa9 e20740f9 ff0300f9 220000b4 ff430091 c0035fd6"
+          "F" "conditional branch on secret data" "xa_lf_fast_alien_sha256")
+    (list "a64 C5 ldp xzr, dst slot-swap rejected"
+          "ff4300d1 010040f9 e00300f9 e10700f9 ff0bc1a8 ff4300d1 ff0700f9 ff430091 220000b4 c0035fd6"
+          "F" "conditional branch on secret data" "xa_lf_fast_alien_sha256")
+    (list "a64 C5 ldp-post above entry_sp rejected"
+          "e007c0a8 c0035fd6"
+          "F" "ldp-post reads outside frame" "xa_lf_fast_alien_sha256")
+    (list "a64 C5 ldp-post writing x28/x18 rejected"
+          "e007bfa9 fc4bc1a8 c0035fd6"
+          "F" "TC-free shim must not read or write x28/x18" "xa_lf_fast_alien_sha256")
+    (list "a64 C7 entry fallthrough with secret x1 rejected"
+          "010040f9"
+          "F" "secret left in GPR or flags across external shim transfer" "alien_sha256")
+    (list "a64 C7 tc-helper writing x1 rejected"
+          "010040f9 c0035fd6"
+          "F" "TC save/restore helper must only write x16/x17/flags" "__xa_a64_tramp_tc_save")
+    (list "a64 C7 tc-helper OOB [x9, #-16] / [x9, #200] rejected"
+          "30015ff8 306500f9 c0035fd6"
+          "F" "TC save buffer" "__xa_a64_tramp_tc_save")
+    (list "a64 H2 ldar writing x28 in TC-free entry rejected"
+          "09000010 3cfddfc8 c0035fd6"
+          "F" "TC-free shim must not read or write x28/x18" "alien_sha256")
+    (list "a64 H2 read/deref x28/x18 in TC-free fast rejected"
+          "800300f9 400200f9 e0031caa c0035fd6"
+          "F" "TC-free shim must not read or write x28/x18" "xa_lf_fast_alien_sha256")
+    ;; Seal-wave AArch64 shim verifier hardening regressions (pk-7 empty ret, exit-kind, x30/x19 identity).
+    (list "a64 S5 empty ret __xa_a64_tramp_tc_save rejected"
+          "c0035fd6"
+          "F" "TC save/restore helper did not save/restore all 15 TC slots" "__xa_a64_tramp_tc_save")
+    (list "a64 S5 empty ret __xa_a64_tramp_tc_rest rejected"
+          "c0035fd6"
+          "F" "TC save/restore helper did not save/restore all 15 TC slots" "__xa_a64_tramp_tc_rest")
+    (list "a64 S2 bare ret on entry shim rejected"
+          "c0035fd6"
+          "F" "entry shim must dispatch to slow/fast paths, not ret" "alien_aes128_gcm_open")
+    (list "a64 S2 bare ret on fast hash shim rejected"
+          "c0035fd6"
+          "F" "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret" "xa_lf_fast_alien_sha256")
+    (list "a64 S2 bare ret on fast AEAD shim rejected"
+          "c0035fd6"
+          "F" "fast AEAD shim returned without calling paired rt_zc_* kernel" "xa_lf_fast_alien_aes128_gcm_open")
+    (list "a64 S3 clobbered link x30 on entry fallthrough rejected"
+          "1e0080d2"
+          "F" "callee-saved/link register not preserved at shim exit" "alien_sha256")
+    (list "a64 S3 clobbered callee-saved x19 on entry fallthrough rejected"
+          "130080d2"
+          "F" "callee-saved/link register not preserved at shim exit" "alien_sha256")
+    ;; Seal Round-2 AArch64 hardening regressions (pk8 write-set/x29, ldp bounds/CATCH_REC, stlxr, exits).
+    (list "a64 R2 pk8 entry writing caller-saved x19 rejected"
+          "130080d2 c0035fd6"
+          "F" "outlined tramp entry helper must only write" "__xa_a64_tramp_entry")
+    (list "a64 R2 pk8 exit overwriting caller FP x29 rejected"
+          "fd030091 c0035fd6"
+          "F" "special pointer register (x28/x29) not preserved" "__xa_a64_tramp_exit")
+    (list "a64 R2 ldp crossing 120B TC_SAVE_BUF boundary rejected"
+          "304547a9 100080d2 110080d2 c0035fd6"
+          "F" "TC save buffer load outside valid range" "__xa_a64_tramp_tc_rest")
+    (list "a64 R2 ldp reading write-only CATCH_REC rejected"
+          "8a0b4091 4a010891 504540a9 100080d2 110080d2 c0035fd6"
+          "F" "load from write-only CATCH_REC" "__xa_a64_tramp_entry")
+    (list "a64 R2 stlxr storing secret operand rejected"
+          "11000010 000040f9 30ff5fc8 20fe09c8 c0035fd6"
+          "F" "stlxr operand must be a public scalar" "xa_lf_slow_alien_sha256")
+    (list "a64 R2 self-looping entry shim rejected (no reachable exit)"
+          "00000014"
+          "F" "entry shim has no reachable slow/fast dispatch exit" "alien_sha256")
+    (list "a64 R2 self-looping fast hash shim rejected (no reachable exit)"
+          "00000014"
+          "F" "fast hash shim has no reachable tail-jump exit" "xa_lf_fast_alien_sha256")
+    ;; Seal Round-3 AArch64 hardening regressions (pk-8 buf store/non-fast load in exit, exact CATCH_REC offset).
+    (list "a64 R3 pk8 exit forging buf[128] store rejected"
+          "300080d2 304100f9 c0035fd6"
+          "F" "TC save buffer store forbidden outside outlined entry helper" "__xa_a64_tramp_exit")
+    (list "a64 R3 pk8 exit unguarded non-fast load [x9,#112] rejected"
+          "203940f9 c0035fd6"
+          "F" "non-fast-slot TC save buffer load without proven buf[128] != 0" "__xa_a64_tramp_exit")
+    (list "a64 R3 TCB_HI(4096)+512 does not forge CATCH_REC"
+          "8a074091 4a010891 f0030091 500900f9 c0035fd6"
+          "F" "non-scalar value stored to shifted TCB slot" "__xa_a64_tramp_entry")))
 
 ;; Run every synthetic case of arch: (pair fails count).
 (def- check-hex ((ivf str) (arch str) (cases (list (list str))) (fails (list str)) (n i64)) -> (pair (list str) i64) !exec
@@ -321,13 +532,390 @@
          (r (run (list compiler "--jit-aln" src "--call" "run"))))
     (cons (chk (and (fx= (cdr r) 0) (str-has (car r) "ecc-fuel-ok")) (cat "ECC sandbox fuel: " (car r)) nil) 1)))
 
+;; All 24 C-ABI crypto shim symbols (plus the 2 AArch64 TC trampoline helpers when `a64-p`).
+(def- cabi-shim-names ((a64-p bool)) -> (list str)
+  (append
+    (list "alien_aes128_gcm_seal" "xa_lf_fast_alien_aes128_gcm_seal" "xa_lf_slow_alien_aes128_gcm_seal"
+          "alien_aes128_gcm_open" "xa_lf_fast_alien_aes128_gcm_open" "xa_lf_slow_alien_aes128_gcm_open"
+          "alien_aes256_gcm_seal" "xa_lf_fast_alien_aes256_gcm_seal" "xa_lf_slow_alien_aes256_gcm_seal"
+          "alien_aes256_gcm_open" "xa_lf_fast_alien_aes256_gcm_open" "xa_lf_slow_alien_aes256_gcm_open"
+          "alien_chacha20_poly1305_seal" "xa_lf_fast_alien_chacha20_poly1305_seal" "xa_lf_slow_alien_chacha20_poly1305_seal"
+          "alien_chacha20_poly1305_open" "xa_lf_fast_alien_chacha20_poly1305_open" "xa_lf_slow_alien_chacha20_poly1305_open"
+          "alien_sha256" "xa_lf_fast_alien_sha256" "xa_lf_slow_alien_sha256"
+          "alien_hmac_sha256" "xa_lf_fast_alien_hmac_sha256" "xa_lf_slow_alien_hmac_sha256")
+    (if a64-p
+      (list "__xa_a64_tramp_entry" "__xa_a64_tramp_exit" "__xa_a64_tramp_catch_f" "__xa_a64_tramp_catch_r"
+            "__xa_a64_tramp_tc_rest")
+      nil)))
+
+;; Build `lib/crypto_cabi.aln` as a `--lib -g` `.o` for one target/TC flavor and audit every HW leaf + C-ABI shim.
+(def- check-cabi-obj ((alien str) (ivf str) (repo str) (dir str) (tag str) (arch str) (extra (list str)) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((obj (cat dir "/cabi_" tag ".o"))
+         (cb (run (append (list alien "-O2" "--lib" "-g" "--strict-types" "--strict-c-abi"
+                            "--lib-dir" (cat repo "/lib") "--out-obj" obj)
+                    (append extra (list "--file" (cat repo "/lib/crypto_cabi.aln"))))))
+         (shims (cabi-shim-names a64-p))
+         (rd (run (list ivf "--ct-leaf" obj)))
+         (rs (run (append (list ivf "--ct-leaf" obj) (leaf-args shims))))
+         (f (->> nil
+              (chk (fx= (cdr cb) 0) (cat "cabi-" tag " compiles: " (car cb)))
+              (chk (and (fx= (cdr rd) 0) (str-has (car rd) "all pass")) (cat "cabi-" tag " default leaf+shim audit: " (car rd)))
+              (chk (fx= (cdr rs) 0) (cat "cabi-" tag " explicit shim audit: " (car rs))))))
+    (cons (leaf-lines (car rs) arch shims f) (fx+ 3 (len shims)))))
+
+;; Find section file offset + size by section name in an ELF64 little-endian image, or `(cons -1 0)`.
+(def- find-elf-sec ((s str) (shoff i64) (shnum i64) (shstr-off i64) (i i64) (want str)) -> (pair i64 i64)
+  (if (fx>= i shnum)
+    (cons -1 0)
+    (let* ((e (fx+ shoff (fx* i 64)))
+           (p (fx+ shstr-off (bytes-u32-at s e))))
+      (if (and (fx< p (len s)) (equal (sub s p (fx+ p (len want))) want) (fx= (at s (fx+ p (len want))) 0))
+        (cons (bytes-u64-at s (fx+ e 24)) (bytes-u64-at s (fx+ e 32)))
+        (find-elf-sec s shoff shnum shstr-off (fx+ i 1) want)))))
+
+;; Find ELF64 symbol `(foff . size)` by name in `.symtab` + `.strtab` + `.text`, or `(-1 . 0)`.
+(def- find-elf-sym ((s str) (shoff i64) (shnum i64) (shstr-off i64) (want str)) -> (pair i64 i64)
+  (let* ((sym (find-elf-sec s shoff shnum shstr-off 0 ".symtab"))
+         (strt (find-elf-sec s shoff shnum shstr-off 0 ".strtab"))
+         (txt (find-elf-sec s shoff shnum shstr-off 0 ".text")))
+    (if (or (fx< (car sym) 0) (fx< (car strt) 0) (fx< (car txt) 0))
+      (cons -1 0)
+      (find-elf-sym-loop s (car sym) (fx/ (cdr sym) 24) (car strt) (car txt) 0 want))))
+
+;; Scan `.symtab` entries 0..sn-1 for exact symbol `want`.
+(def- find-elf-sym-loop ((s str) (soff i64) (sn i64) (stroff i64) (txtoff i64) (i i64) (want str)) -> (pair i64 i64)
+  (if (fx>= i sn)
+    (cons -1 0)
+    (let* ((e (fx+ soff (fx* i 24))) (p (fx+ stroff (bytes-u32-at s e))))
+      (if (and (fx< p (len s)) (equal (sub s p (fx+ p (len want))) want) (fx= (at s (fx+ p (len want))) 0))
+        (cons (fx+ txtoff (bytes-u64-at s (fx+ e 8))) (bytes-u64-at s (fx+ e 16)))
+        (find-elf-sym-loop s soff sn stroff txtoff (fx+ i 1) want)))))
+
+;; Find section header byte offset for section `want`, or -1.
+(def- find-elf-shdr-off ((s str) (shoff i64) (shnum i64) (shstr-off i64) (i i64) (want str)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((e (fx+ shoff (fx* i 64))) (p (fx+ shstr-off (bytes-u32-at s e))))
+      (if (and (fx< p (len s)) (equal (sub s p (fx+ p (len want))) want) (fx= (at s (fx+ p (len want))) 0))
+        e
+        (find-elf-shdr-off s shoff shnum shstr-off (fx+ i 1) want)))))
+
+;; Find ELF64 symbol `(vec sym-entry-off foff addr size)` by name in `.symtab` + `.strtab` + `.text`, or `(vec -1 -1 -1 0)`.
+(def- find-elf-sym-rec ((s str) (shoff i64) (shnum i64) (shstr-off i64) (want str)) -> (vec i64)
+  (let* ((sym (find-elf-sec s shoff shnum shstr-off 0 ".symtab"))
+         (strt (find-elf-sec s shoff shnum shstr-off 0 ".strtab"))
+         (txt (find-elf-sec s shoff shnum shstr-off 0 ".text")))
+    (if (or (fx< (car sym) 0) (fx< (car strt) 0) (fx< (car txt) 0))
+      (vec -1 -1 -1 0)
+      (find-elf-sym-rec-loop s (car sym) (fx/ (cdr sym) 24) (car strt) (car txt) 0 want))))
+
+;; Scan `.symtab` entries 0..sn-1 for exact symbol `want`, returning `(vec entry-off foff addr size)` or `(vec -1 -1 -1 0)`.
+(def- find-elf-sym-rec-loop ((s str) (soff i64) (sn i64) (stroff i64) (txtoff i64) (i i64) (want str)) -> (vec i64)
+  (if (fx>= i sn)
+    (vec -1 -1 -1 0)
+    (let* ((e (fx+ soff (fx* i 24))) (p (fx+ stroff (bytes-u32-at s e))))
+      (if (and (fx< p (len s)) (equal (sub s p (fx+ p (len want))) want) (fx= (at s (fx+ p (len want))) 0))
+        (let ((va (bytes-u64-at s (fx+ e 8))))
+          (vec e (fx+ txtoff va) va (bytes-u64-at s (fx+ e 16))))
+        (find-elf-sym-rec-loop s soff sn stroff txtoff (fx+ i 1) want)))))
+
+;; Decode compact hex string (no spaces) into raw bytes for ELF patching.
+(def- hex-bytes ((h str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len h))
+    (bytes-concat (reverse acc))
+    (let* ((c0 (at h i)) (c1 (at h (fx+ i 1)))
+           (hv (lambda ((c i64)) -> i64
+                 (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                       ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                       (t (fx- c 55))))))
+      (hex-bytes h (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 (funcall hv c0)) (funcall hv c1))) acc)))))
+
+;; Splice replacement bytes `rep` at file offset `off` in `src`.
+(def- patch-at ((src str) (off i64) (rep str)) -> str
+  (cat (sub src 0 off) rep (sub src (fx+ off (len rep)) (len src))))
+
+;; Find the first `.rela.text` entry file offset whose `r_offset` lies in `[lo, hi)`, or -1.
+(def- find-rela-in ((s str) (roff i64) (rn i64) (i i64) (lo i64) (hi i64)) -> i64
+  (if (fx>= i rn)
+    -1
+    (let* ((e (fx+ roff (fx* i 24))) (ro (bytes-u64-at s e)))
+      (if (and (fx>= ro lo) (fx< ro hi)) e (find-rela-in s roff rn (fx+ i 1) lo hi)))))
+
+;; Write patched ELF buffer `buf` to `<dir>/<nm>.o`, run `--ct-leaf --leaf <leaf>`, and assert failure containing `need`.
+(def- run-elf-patch ((ivf str) (dir str) (nm str) (buf str) (leaf str) (need str) (lbl str) (fs (list str))) -> (list str) (!fs !exec)
+  (let* ((p (cat dir "/" nm ".o"))
+         (_w (write-file p buf))
+         (r (run (list ivf "--ct-leaf" p "--leaf" leaf))))
+    (chk (and (fx= (cdr r) 1) (str-has (car r) need)) (cat lbl ": " (car r)) fs)))
+
+;; Patch `cabi_gs.o` and `cabi_a64.o` for all Round-2 ELF-level CT-leaf soundness regressions:
+;; high-byte `test %ah`, 3-state GS merge forgery, UNDEF global laundering, `lock xadd` verdict, fast secret return,
+;; clobbered cleanup arg, below-SP red-zone spill, swapped pk-7 restore, fake 2-insn pk-8 entry, unwritten `x9[0]`
+;; branch, and SHT_RELA `sh_link`/`sh_entsize`/boundary-overlap/misaligned-field checks.
+(def- check-cabi-r2-seal-elf ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((src (read-file (cat dir "/cabi_gs.o")))
+         (shoff (bytes-u64-at src 40)) (shnum (bytes-u16-at src 60)) (shstr-idx (bytes-u16-at src 62))
+         (shstr-off (bytes-u64-at src (fx+ (fx+ shoff (fx* shstr-idx 64)) 24)))
+         (rsh (find-elf-shdr-off src shoff shnum shstr-off 0 ".rela.text"))
+         (rsec (find-elf-sec src shoff shnum shstr-off 0 ".rela.text"))
+         (so (find-elf-sym-rec src shoff shnum shstr-off "xa_lf_slow_alien_aes128_gcm_open"))
+         (sl (find-elf-sym-rec src shoff shnum shstr-off "xa_lf_slow_alien_sha256"))
+         (fo (find-elf-sym-rec src shoff shnum shstr-off "xa_lf_fast_alien_aes128_gcm_open"))
+         (en (find-elf-sym-rec src shoff shnum shstr-off "alien_sha256"))
+         (vpat (hex-bytes "a807750648c1f803" 0 nil))
+         (vpos (if (fx< (at so 0) 0) -1 (string-find (sub src (at so 1) (fx+ (at so 1) (at so 3))) vpat 0)))
+         (spos (if (fx< (at sl 0) 0) -1 (string-find (sub src (at sl 1) (fx+ (at sl 1) (at sl 3))) (bytes-byte 232) 0)))
+         (cpat (hex-bytes "4889e7e8" 0 nil))
+         (cpos (if (fx< (at fo 0) 0) -1 (string-find (sub src (at fo 1) (fx+ (at fo 1) (at fo 3))) cpat 0)))
+         ;; S11a/S11b: high-byte `test $1, %ah` and `test $7, %ah` verdict bypasses rejected
+         (f0 (if (fx< vpos 0) (list "S11 setup failed")
+               (run-elf-patch ivf dir "r2_ah1" (patch-at src (fx+ (at so 1) vpos) (hex-bytes "f6c4017500909090" 0 nil))
+                 "xa_lf_slow_alien_aes128_gcm_open" "conditional branch on secret verdict" "S11a test $1, %ah rejected" nil)))
+         (f1 (if (fx< vpos 0) (cons "S11b setup failed" f0)
+               (run-elf-patch ivf dir "r2_ah7" (patch-at src (fx+ (at so 1) vpos) (hex-bytes "f6c4077500909090" 0 nil))
+                 "xa_lf_slow_alien_aes128_gcm_open" "conditional branch on secret verdict" "S11b test $7, %ah rejected" f0)))
+         ;; S12: 3-state GS merge-then-rdgsbase forgery rejected
+         (m12 (hex-bytes "4885c07405f3480faedaf3480faec9f3480faed931c04881c498000000415f415e415d415c5d5bc3" 0 nil))
+         (f2 (if (fx< spos 0) (cons "S12 setup failed" f1)
+               (let* ((b1 (patch-at src (fx+ (at sl 1) (fx+ spos 5)) m12))
+                      (b2 (patch-at b1 (fx+ (at sl 0) 16) (bytes-u64 (fx+ spos (fx+ 5 (len m12)))))))
+                 (run-elf-patch ivf dir "r2_gs3" b2 "xa_lf_slow_alien_sha256"
+                   "rdgsbase forbidden while Alien TCB is active or mixed" "S12 3-state GS merge rdgsbase rejected" f1))))
+         ;; S13a: UNDEF(15) global laundering via [rip+0] rejected
+         (m13a (hex-bytes "48890d00000000488b0d000000004885c97500f3480faeda31c04881c498000000415f415e415d415c5d5bc3" 0 nil))
+         (f3 (if (fx< spos 0) (cons "S13a setup failed" f2)
+               (let* ((b1 (patch-at src (fx+ (at sl 1) (fx+ spos 5)) m13a))
+                      (b2 (patch-at b1 (fx+ (at sl 0) 16) (bytes-u64 (fx+ spos (fx+ 5 (len m13a)))))))
+                 (run-elf-patch ivf dir "r2_u15" b2 "xa_lf_slow_alien_sha256"
+                   "secret/clobbered/verdict stored to pc-relative global memory" "S13a UNDEF global store rejected" f2))))
+         ;; S13c: `lock xadd` storing secret verdict rejected
+         (f4 (if (fx< vpos 0) (cons "S13c setup failed" f3)
+               (run-elf-patch ivf dir "r2_xadd" (patch-at src (fx+ (at so 1) vpos) (hex-bytes "4c8d1d00000000f0490fc10390" 0 nil))
+                 "xa_lf_slow_alien_aes128_gcm_open" "lock xadd operand must be a public scalar" "S13c lock xadd verdict rejected" f3)))
+         ;; S13d: fast AEAD shim returning secret word after `call rt_zc_*` rejected
+         (f5 (if (fx< cpos 0) (cons "S13d setup failed" f4)
+               (let* ((b1 (patch-at src (fx+ (at fo 1) (fx+ cpos 8)) (hex-bytes "488b034889ec5dc3" 0 nil)))
+                      (b2 (patch-at b1 (fx+ (at fo 0) 16) (bytes-u64 (fx+ cpos 16)))))
+                 (run-elf-patch ivf dir "r2_fsec" b2 "xa_lf_fast_alien_aes128_gcm_open"
+                   "secret value returned in rax/x0" "S13d fast AEAD secret return rejected" f4))))
+         ;; S13e: clobbered rdi passed to `rt_ffi_cleanup_unwind` rejected
+         (clpos (if (fx< (at sl 0) 0) -1 (string-find (sub src (at sl 1) (fx+ (at sl 1) (at sl 3))) (hex-bytes "31ffe8" 0 nil) 0)))
+         (f6 (if (fx< clpos 0) (cons "S13e setup failed" f5)
+               (run-elf-patch ivf dir "r2_cln" (patch-at src (fx+ (at sl 1) clpos) (hex-bytes "9090" 0 nil))
+                 "xa_lf_slow_alien_sha256" "secret verdict or clobbered arg passed to cleanup call" "S13e clobbered cleanup arg rejected" f5)))
+         ;; S16: caller below-SP red-zone rbx spill invalidated across `call rt_lib_enter`
+         (m16-pre (hex-bytes "48895c24f831db909090909090909090909090" 0 nil))
+         (m16-post (hex-bytes "488b5c24f8f3480faeda31c04881c498000000415f415e415d415c5d4883c408c3" 0 nil))
+         (f7 (if (or (fx< spos 19) (fx< (at sl 0) 0)) (cons "S16 setup failed" f6)
+               (let* ((b1 (patch-at src (fx+ (at sl 1) (fx- spos 19)) m16-pre))
+                      (b2 (patch-at b1 (fx+ (at sl 1) (fx+ spos 5)) m16-post))
+                      (b3 (patch-at b2 (fx+ (at sl 0) 16) (bytes-u64 (fx+ spos (fx+ 5 (len m16-post)))))))
+                 (run-elf-patch ivf dir "r2_redz" b3 "xa_lf_slow_alien_sha256"
+                   "callee-saved/link register not preserved" "S16 below-SP red-zone rbx spill rejected" f6))))
+         ;; S19a/b/c/d: SHT_RELA sh_link, sh_entsize, boundary-overlapping span, and misaligned operand field
+         (f8 (if (fx< rsh 0) (cons "S19a setup failed" f7)
+               (run-elf-patch ivf dir "r2_rlnk" (patch-at src (fx+ rsh 40) (bytes-u32 shstr-idx))
+                 "xa_lf_slow_alien_sha256" "corrupt SHT_RELA section" "S19a bad SHT_RELA sh_link rejected" f7)))
+         (f9 (if (fx< rsh 0) (cons "S19b setup failed" f8)
+               (run-elf-patch ivf dir "r2_rent" (patch-at src (fx+ rsh 56) (bytes-u64 16))
+                 "xa_lf_slow_alien_sha256" "corrupt SHT_RELA section" "S19b bad SHT_RELA sh_entsize rejected" f8)))
+         (f10 (if (or (fx< (at en 0) 0) (fx< (car rsec) 0) (fx< (cdr rsec) 24)) (cons "S19c setup failed" f9)
+                (run-elf-patch ivf dir "r2_rovl" (patch-at src (car rsec) (bytes-u64 (fx- (at en 2) 2)))
+                  "alien_sha256" "partially overlaps audited symbol boundary" "S19c boundary-overlapping SHT_RELA rejected" f9)))
+         (sl-rel (if (or (fx< (at sl 0) 0) (fx< (car rsec) 0)) -1
+                   (find-rela-in src (car rsec) (fx/ (cdr rsec) 24) 0 (at sl 2) (fx+ (at sl 2) (at sl 3)))))
+         (f11 (if (fx< sl-rel 0) (cons "S19d setup failed" f10)
+                (run-elf-patch ivf dir "r2_rfld" (patch-at src sl-rel (bytes-u64 (fx- (bytes-u64-at src sl-rel) 3)))
+                  "xa_lf_slow_alien_sha256" "forbidden or unmodeled SHT_RELA relocation" "S19d misaligned SHT_RELA operand field rejected" f10))))
+    (check-cabi-r2-seal-a64-elf ivf dir f11 12)))
+
+;; AArch64 Round-2 ELF-patch regressions (`S14` swapped pk-7 restore, `S15a` 2-insn fake pk-8 entry, `S15b` unwritten x9[0]).
+(def- check-cabi-r2-seal-a64-elf ((ivf str) (dir str) (f0 (list str)) (cnt0 i64)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((asrc (read-file (cat dir "/cabi_a64.o")))
+         (asho (bytes-u64-at asrc 40)) (ashn (bytes-u16-at asrc 60)) (ashi (bytes-u16-at asrc 62))
+         (ashs (bytes-u64-at asrc (fx+ (fx+ asho (fx* ashi 64)) 24)))
+         (tr (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_tc_rest"))
+         (te (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_entry"))
+         (as (find-elf-sym-rec asrc asho ashn ashs "xa_lf_slow_alien_sha256"))
+         ;; S14: swap `ldur x16, [x9, #0]` and `ldur x16, [x9, #8]` in `__xa_a64_tramp_tc_rest`
+         (f1 (if (or (fx< (at tr 0) 0) (fx< (at tr 3) 16)) (cons "S14 setup failed" f0)
+               (let* ((w0 (sub asrc (at tr 1) (fx+ (at tr 1) 4)))
+                      (w2 (sub asrc (fx+ (at tr 1) 8) (fx+ (at tr 1) 12)))
+                      (b1 (patch-at (patch-at asrc (at tr 1) w2) (fx+ (at tr 1) 8) w0)))
+                 (run-elf-patch ivf dir "r2_a64_swap" b1 "__xa_a64_tramp_tc_rest"
+                   "TC save/restore helper did not save/restore all 15 TC slots" "S14 swapped pk-7 restore rejected" f0))))
+         ;; S15a: 2-instruction fake `__xa_a64_tramp_entry` (`str xzr, [x28, #208]; ret`, st_size=8) rejected directly & transitively
+         (b15a (if (or (fx< (at te 0) 0) (fx< (at te 3) 8)) ""
+                 (patch-at (patch-at asrc (at te 1) (hex-bytes "9f6b00f9c0035fd6" 0 nil)) (fx+ (at te 0) 16) (bytes-u64 8))))
+         (f2 (if (fx= (len b15a) 0) (cons "S15a setup failed" f1)
+               (run-elf-patch ivf dir "r2_a64_fent" b15a "__xa_a64_tramp_entry"
+                 "without performing required TC/save/cleanup work" "S15a 2-insn fake pk-8 entry rejected" f1)))
+         (f3 (if (fx= (len b15a) 0) (cons "S15a-tr setup failed" f2)
+               (run-elf-patch ivf dir "r2_a64_fent2" b15a "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_entry failed helper verification" "S15a transitive fake pk-8 entry rejected" f2)))
+         ;; S15b: post-entry read+branch on unwritten `x9[0]` (`ldr x0, [sp, #352]; cbnz x0, +4`) rejected
+         (epos (if (fx< (at as 0) 0) -1 (string-find (sub asrc (at as 1) (fx+ (at as 1) (at as 3))) (hex-bytes "e0034ef8" 0 nil) 0)))
+         (f4 (if (fx< epos 0) (cons "S15b setup failed" f3)
+               (run-elf-patch ivf dir "r2_a64_unw" (patch-at asrc (fx+ (at as 1) epos) (hex-bytes "e0b340f9200000b5" 0 nil))
+                 "xa_lf_slow_alien_sha256" "conditional branch on secret data" "S15b unwritten x9[0] branch rejected" f3))))
+    (check-cabi-r3-seal-a64-elf ivf dir asrc asho ashn ashs f4 (fx+ cnt0 4))))
+
+;; AArch64 Round-3 helper-side ELF-patch regressions: (a) `'catch-f` calling `bl __xa_a64_tramp_tc_rest`,
+;; (b) `'exit` with inverted `cbnz->cbz` or wrong-flag branch guarding `tc-rest`/non-fast loads, and
+;; (c) `'entry` storing `x12` (`catch_r`) to `TCB[360]` on fast path (`buf[128]=0`) or `x11` on reentrant path.
+(def- check-cabi-r3-seal-a64-elf ((ivf str) (dir str) (asrc str) (asho i64) (ashn i64) (ashs i64) (f0 (list str)) (cnt0 i64)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((tr (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_tc_rest"))
+         (cf (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_catch_f"))
+         (ex (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_exit"))
+         (te (find-elf-sym-rec asrc asho ashn ashs "__xa_a64_tramp_entry"))
+         ;; R3a: patch `str xzr, [x17, #1952]` (`3fd203f9`, TCB[63392]=0 after `ldr x9,[sp,#16]`) in `__xa_a64_tramp_catch_f`
+         ;; to `bl __xa_a64_tramp_tc_rest` (keeps all fast-slot restores and cleanup calls intact).
+         (cf-pos (if (fx< (at cf 0) 0) -1
+                   (string-find (sub asrc (at cf 1) (fx+ (at cf 1) (at cf 3))) (hex-bytes "3fd203f9" 0 nil) 0)))
+         (b-r3a (if (or (fx< (at tr 0) 0) (fx< cf-pos 0)) ""
+                  (let* ((rel (fxshr (fx- (at tr 2) (fx+ (at cf 2) cf-pos)) 2))
+                         (blw (fxor 2483027968 (fxand rel 67108863))))
+                    (patch-at asrc (fx+ (at cf 1) cf-pos) (bytes-u32 blw)))))
+         (f1 (if (fx= (len b-r3a) 0) (cons "R3a setup failed" f0)
+               (run-elf-patch ivf dir "r3_a64_cf_rest" b-r3a "__xa_a64_tramp_catch_f"
+                 "unallowlisted call target __xa_a64_tramp_tc_rest" "R3a catch_f bl tc_rest rejected" f0)))
+         (f2 (if (fx= (len b-r3a) 0) (cons "R3a-tr setup failed" f1)
+               (run-elf-patch ivf dir "r3_a64_cf_rest2" b-r3a "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_catch_f failed helper verification" "R3a transitive catch_f bl tc_rest rejected" f1)))
+         ;; R3b1: invert `cbnz x16, .Ltramp_sh_rex` -> `cbz x16, .Ltramp_sh_rex` right after `ldr x16, [x9, #128]` in `__xa_a64_tramp_exit`
+         (ex-pos (if (fx< (at ex 0) 0) -1
+                   (string-find (sub asrc (at ex 1) (fx+ (at ex 1) (at ex 3))) (hex-bytes "304140f9" 0 nil) 0)))
+         (b-r3b1 (if (or (fx< ex-pos 0) (fx> (fx+ ex-pos 8) (at ex 3))) ""
+                   (let* ((br-off (fx+ (at ex 1) (fx+ ex-pos 4)))
+                          (brw (bytes-u32-at asrc br-off)))
+                     (patch-at asrc br-off (bytes-u32 (fxxor brw 16777216))))))
+         (f3 (if (fx= (len b-r3b1) 0) (cons "R3b1 setup failed" f2)
+               (run-elf-patch ivf dir "r3_a64_ex_inv" b-r3b1 "__xa_a64_tramp_exit"
+                 "__xa_a64_tramp_tc_rest called in __xa_a64_tramp_exit without proven buf[128] != 0"
+                 "R3b1 exit inverted cbnz->cbz on buf[128] rejected" f2)))
+         (f4 (if (fx= (len b-r3b1) 0) (cons "R3b1-tr setup failed" f3)
+               (run-elf-patch ivf dir "r3_a64_ex_inv2" b-r3b1 "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_exit failed helper verification"
+                 "R3b1 transitive exit inverted cbnz->cbz rejected" f3)))
+         ;; R3b2: replace `ldr x16, [x9, #128]` with `ldr x16, [x9, #16]` (`300940f9`) so `tc_rest` is unguarded by `buf[128]`
+         (f5 (if (fx< ex-pos 0) (cons "R3b2 setup failed" f4)
+               (run-elf-patch ivf dir "r3_a64_ex_ung" (patch-at asrc (fx+ (at ex 1) ex-pos) (hex-bytes "300940f9" 0 nil))
+                 "__xa_a64_tramp_exit" "__xa_a64_tramp_tc_rest called in __xa_a64_tramp_exit without proven buf[128] != 0"
+                 "R3b2 exit unguarded tc_rest (wrong flag slot) rejected" f4)))
+         ;; R3c1: patch fast-path `str x11, [x28, #360]` (`8bb700f9`) -> `str x12, [x28, #360]` (`8cb700f9`) in `__xa_a64_tramp_entry`
+         (te-sub (if (fx< (at te 0) 0) "" (sub asrc (at te 1) (fx+ (at te 1) (at te 3)))))
+         (p-x11 (if (fx= (len te-sub) 0) -1 (string-find te-sub (hex-bytes "8bb700f9" 0 nil) 0)))
+         (b-r3c1 (if (fx< p-x11 0) "" (patch-at asrc (fx+ (at te 1) p-x11) (hex-bytes "8cb700f9" 0 nil))))
+         (f6 (if (fx= (len b-r3c1) 0) (cons "R3c1 setup failed" f5)
+               (run-elf-patch ivf dir "r3_a64_ent_x12" b-r3c1 "__xa_a64_tramp_entry"
+                 "outlined entry fast path (buf[128]==0) must store incoming x11 (catch_f) to TCB[360]"
+                 "R3c1 entry fast path storing x12 to TCB[360] rejected" f5)))
+         (f7 (if (fx= (len b-r3c1) 0) (cons "R3c1-tr setup failed" f6)
+               (run-elf-patch ivf dir "r3_a64_ent_x12_2" b-r3c1 "xa_lf_slow_alien_sha256"
+                 "called helper __xa_a64_tramp_entry failed helper verification"
+                 "R3c1 transitive entry fast path storing x12 rejected" f6)))
+         ;; R3c2: patch reentrant-path `str x12, [x28, #360]` (`8cb700f9`) -> `str x11, [x28, #360]` (`8bb700f9`) in `__xa_a64_tramp_entry`
+         (p-x12 (if (fx= (len te-sub) 0) -1 (string-find te-sub (hex-bytes "8cb700f9" 0 nil) 0)))
+         (f8 (if (fx< p-x12 0) (cons "R3c2 setup failed" f7)
+               (run-elf-patch ivf dir "r3_a64_ent_x11" (patch-at asrc (fx+ (at te 1) p-x12) (hex-bytes "8bb700f9" 0 nil))
+                 "__xa_a64_tramp_entry"
+                 "outlined entry reentrant path (buf[128]!=0) must store incoming x12 (catch_r) to TCB[360]"
+                 "R3c2 entry reentrant path storing x11 to TCB[360] rejected" f7))))
+    (cons f8 (fx+ cnt0 8))))
+
+;; Patch ELF objects (`cabi_gs.o`, `cabi_a64.o`) to verify `--ct-leaf` rejects spoofed PLT32 reloc, SHT_REL section,
+;; call-clobbered register branch, verdict branch after `rt_ffi_val_to_i64`, `rdgsbase` while TCB active, and fake
+;; empty `ret` `__xa_a64_tramp_tc_save` helper called by a slow shim.
+(def- check-cabi-rela-spoof ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((src (read-file (cat dir "/cabi_gs.o")))
+         (shoff (bytes-u64-at src 40)) (shnum (bytes-u16-at src 60)) (shstr-idx (bytes-u16-at src 62))
+         (shstr-off (bytes-u64-at src (fx+ (fx+ shoff (fx* shstr-idx 64)) 24)))
+         (rsec (find-elf-sec src shoff shnum shstr-off 0 ".rela.text"))
+         (roff (car rsec)) (rsz (cdr rsec))
+         (pos (if (and (fx>= roff 0) (fx>= rsz 264)) (fx+ roff (fx+ (fx* 10 24) 8)) -1))
+         (f0 (if (fx< pos 0) (list "cabi rela spoof setup failed")
+               (let* ((p1 (cat dir "/cabi_gs_spoof.o"))
+                      (_w (write-file p1 (cat (sub src 0 pos) (bytes-u32 4) (sub src (fx+ pos 4) (len src)))))
+                      (r (run (list ivf "--ct-leaf" p1))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "forbidden or unmodeled SHT_RELA relocation"))
+                   (cat "C8 ET_REL spoofed PLT32 reloc rejected: " (car r)) nil))))
+         ;; SHT_REL (type 9) rejected fail-closed
+         (rsh (find-elf-shdr-off src shoff shnum shstr-off 0 ".rela.text"))
+         (f1 (if (fx< rsh 0) (cons "sht_rel setup failed" f0)
+               (let* ((p2 (cat dir "/cabi_gs_rel.o"))
+                      (_w (write-file p2 (cat (sub src 0 (fx+ rsh 4)) (bytes-u32 9) (sub src (fx+ rsh 8) (len src)))))
+                      (r (run (list ivf "--ct-leaf" p2 "--leaf" "xa_lf_slow_alien_sha256"))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "unsupported SHT_REL section"))
+                   (cat "S6 SHT_REL rejected: " (car r)) f0))))
+         ;; Fast open shim: match `48 89 e7 e8` (`mov rdi, rsp; call rel32`) and patch post-call to `test rdx, rdx; jne +0; ret`
+         (fo (find-elf-sym src shoff shnum shstr-off "xa_lf_fast_alien_aes128_gcm_open"))
+         (cpat (cat (bytes-byte 72) (bytes-byte 137) (bytes-byte 231) (bytes-byte 232)))
+         (cpos (if (fx>= (car fo) 0) (string-find (sub src (car fo) (fx+ (car fo) (cdr fo))) cpat 0) -1))
+         (f2 (if (or (fx< cpos 0) (fx< (cdr fo) (fx+ cpos 14))) (cons "fast-clob setup failed" f1)
+               (let* ((p3 (cat dir "/cabi_gs_clob.o"))
+                      (atp (fx+ (car fo) (fx+ cpos 8)))
+                      ;; 48 85 d2 (test rdx,rdx) 75 00 (jne +0) c3 (ret)
+                      (pat (cat (bytes-byte 72) (bytes-byte 133) (bytes-byte 210) (bytes-byte 117) (bytes-byte 0) (bytes-byte 195)))
+                      (_w (write-file p3 (cat (sub src 0 atp) pat (sub src (fx+ atp 6) (len src)))))
+                      (r (run (list ivf "--ct-leaf" p3 "--leaf" "xa_lf_fast_alien_aes128_gcm_open"))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "call-clobbered/undefined"))
+                   (cat "S7 call-clobbered rdx branch rejected: " (car r)) f1))))
+         ;; Slow sha shim: patch right after `call rt_lib_enter` to `rdgsbase rax` (`f3 48 0f ae c8`) while TCB active;
+         ;; pad the remaining 4 bytes of `test rax,rax; je rel32` (`48 85 c0 0f 84 ..`, 9 bytes) with NOPs so the next insn aligns.
+         (sl (find-elf-sym src shoff shnum shstr-off "xa_lf_slow_alien_sha256"))
+         (spos (if (fx>= (car sl) 0) (string-find (sub src (car sl) (fx+ (car sl) (cdr sl))) (bytes-byte 232) 0) -1))
+         (f3 (if (or (fx< spos 0) (fx< (cdr sl) (fx+ spos 14))) (cons "rdgsbase-tcb setup failed" f2)
+               (let* ((p4 (cat dir "/cabi_gs_rdgs.o"))
+                      (atp (fx+ (car sl) (fx+ spos 5)))
+                      (near-je (and (fx= (byte src (fx+ atp 3)) 15) (fx= (byte src (fx+ atp 4)) 132)))
+                      (nops (cat (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)))
+                      (pat (cat (bytes-byte 243) (bytes-byte 72) (bytes-byte 15) (bytes-byte 174) (bytes-byte 200) (if near-je nops "")))
+                      (plen (len pat))
+                      (_w (write-file p4 (cat (sub src 0 atp) pat (sub src (fx+ atp plen) (len src)))))
+                      (r (run (list ivf "--ct-leaf" p4 "--leaf" "xa_lf_slow_alien_sha256"))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "rdgsbase forbidden while Alien TCB is active"))
+                   (cat "S8 rdgsbase while TCB active rejected: " (car r)) f2))))
+         ;; Slow open shim: patch right after `test al, 7; jne +6` (`a8 07 75 06 48 c1 f8 03 eb 08`) to `test rax, rax; je +0`
+         (so (find-elf-sym src shoff shnum shstr-off "xa_lf_slow_alien_aes128_gcm_open"))
+         (vpat (cat (bytes-byte 168) (bytes-byte 7) (bytes-byte 117) (bytes-byte 6)))
+         (vpos (if (fx>= (car so) 0) (string-find (sub src (car so) (fx+ (car so) (cdr so))) vpat 0) -1))
+         (f4 (if (or (fx< vpos 0) (fx< (cdr so) (fx+ vpos 10))) (cons "verdict-br setup failed" f3)
+               (let* ((p5 (cat dir "/cabi_gs_vd.o"))
+                      (atp (fx+ (car so) vpos))
+                      (pat (cat (bytes-byte 72) (bytes-byte 133) (bytes-byte 192) (bytes-byte 116) (bytes-byte 0)))
+                      (_w (write-file p5 (cat (sub src 0 atp) pat (sub src (fx+ atp 5) (len src)))))
+                      (r (run (list ivf "--ct-leaf" p5 "--leaf" "xa_lf_slow_alien_aes128_gcm_open"))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "conditional branch on secret verdict"))
+                   (cat "S9 slow open verdict branch rejected: " (car r)) f3))))
+         ;; AArch64 slow shim calling fake empty `ret` `__xa_a64_tramp_tc_rest` rejected transitively via `__xa_a64_tramp_exit`
+         (asrc (read-file (cat dir "/cabi_a64.o")))
+         (asho (bytes-u64-at asrc 40)) (ashn (bytes-u16-at asrc 60)) (ashi (bytes-u16-at asrc 62))
+         (ashs (bytes-u64-at asrc (fx+ (fx+ asho (fx* ashi 64)) 24)))
+         (th (find-elf-sym asrc asho ashn ashs "__xa_a64_tramp_tc_rest"))
+         (f5 (if (or (fx< (car th) 0) (fx< (cdr th) 4)) (cons "a64 tc-rest setup failed" f4)
+               (let* ((p6 (cat dir "/cabi_a64_fakerest.o"))
+                      (retw (cat (bytes-byte 192) (bytes-byte 3) (bytes-byte 95) (bytes-byte 214)))
+                      (_w (write-file p6 (cat (sub asrc 0 (car th)) retw (sub asrc (fx+ (car th) 4) (len asrc)))))
+                      (r (run (list ivf "--ct-leaf" p6 "--leaf" "xa_lf_slow_alien_sha256"))))
+                 (chk (and (fx= (cdr r) 1) (str-has (car r) "nested helper of __xa_a64_tramp_exit failed verification"))
+                   (cat "S10 fake ret __xa_a64_tramp_tc_rest rejected transitively via slow shim audit: " (car r)) f4)))))
+    (cons f5 6)))
+
 ;; Run every group inside a private temporary directory: (pair fails count).
-(def- run-all ((alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+(def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir
     (lambda ((dir str)) -> (pair (list str) i64)
       (sum-groups
         (list (check-elf alien ivf dir nil) (check-elf alien ivf dir t) (check-elf-neg alien ivf dir)
-              (check-hex ivf "x86-64" (x64-cases) nil 0) (check-hex ivf "aarch64" (a64-cases) nil 0)
+              (check-cabi-obj alien ivf repo dir "gs" "x86-64" (list "--lib-tc=gs") nil)
+              (check-cabi-obj alien ivf repo dir "r15" "x86-64" (list "--lib-tc=r15") nil)
+              (check-cabi-obj alien ivf repo dir "a64" "aarch64" (list "--target" "aarch64-linux") t)
+              (check-cabi-rela-spoof ivf dir)
+              (check-cabi-r2-seal-elf ivf dir)
+              (check-hex ivf "x86-64" (x64-cases) nil 0)
+              (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)
+              (check-hex ivf "aarch64" (a64-cases) nil 0)
+              (check-hex ivf "aarch64" (a64-shim-hardening-cases) nil 0)
               (check-ecc-fuel compiler dir))
         nil 0))))
 
@@ -343,7 +931,7 @@
       ((not (exe-p alien)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien not found") 0))
       ((not (exe-p compiler)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien-compiler not found") 0))
       (t
-       (let ((r (run-all alien ivf compiler)))
+       (let ((r (run-all repo alien ivf compiler)))
          (if (null (car r))
            (progn (print (cat "CT_LEAF_AUDIT_PASSED " (str (cdr r)) " checks")) 0)
            (progn (print (cat "FAIL: " (string-join (reverse (car r)) ", "))) 1)))))))

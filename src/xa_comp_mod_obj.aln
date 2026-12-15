@@ -1032,6 +1032,35 @@
 (def- xa-obj-life-names-opt (lib-pfx eb-p)
   (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
 
+;; Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
+(def- xa-obj-x64-prewarm-init-ir (entry-ir aead-p sha-p r15-p in-init acc)
+  (if (or (null entry-ir) (and (not aead-p) (not sha-p)))
+    (if (null acc) entry-ir (xa-rev-prepend acc entry-ir))
+    (let* ((ins (car entry-ir)) (rest (cdr entry-ir))
+           (l0 (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)) (stringp (cadr ins)) (cadr ins)))
+           (in1 (if (equal ins '(0 "rt_lib_run_init_on_tc")) t in-init))
+           (calls (xa-append-fast (if aead-p '((9 "rt_w1d_aead_hw_flags")) nil) (if sha-p '((9 "rt_w1d_sha256_hw_flag")) nil))))
+      (cond
+        ((and in-init (or (equal ins '(21)) (and l0 (not (and (fx> (len l0) 0) (fx= (char-code-at l0 0) 46))))))
+         (xa-rev-prepend acc entry-ir))
+        ((and in1 (not r15-p) (equal ins '(3 4 8 7))) (xa-rev-prepend (cons ins acc) (xa-append-fast calls (cons '(2 7 4 8) rest))))
+        ((and in1 r15-p (equal ins '(1 5 4))) (xa-rev-prepend (cons ins acc) (cons '(1 3 7) (xa-append-fast calls (cons '(1 7 3) rest)))))
+        (t (xa-obj-x64-prewarm-init-ir rest aead-p sha-p r15-p in1 (cons ins acc)))))))
+
+;; Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn).
+(def- xa-obj-a64-prewarm-init-ir (entry-ir aead-p sha-p in-init acc)
+  (if (or (null entry-ir) (and (not aead-p) (not sha-p)))
+    (if (null acc) entry-ir (xa-rev-prepend acc entry-ir))
+    (let* ((ins (car entry-ir)) (rest (cdr entry-ir))
+           (l0 (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)) (stringp (cadr ins)) (cadr ins)))
+           (in1 (if (equal ins '(lbl "rt_lib_run_init_on_tc")) t in-init))
+           (calls (xa-append-fast (if aead-p '((bl "rt_w1d_aead_hw_flags")) nil) (if sha-p '((bl "rt_w1d_sha256_hw_flag")) nil))))
+      (cond
+        ((and in-init (or (equal ins '(ret)) (and l0 (not (and (fx> (len l0) 0) (fx= (char-code-at l0 0) 46))))))
+         (xa-rev-prepend acc entry-ir))
+        ((and in1 (equal ins '(mov-rr 28 0))) (xa-rev-prepend acc (cons '(mov-rr 19 0) (xa-append-fast calls (cons '(mov-rr 28 19) rest)))))
+        (t (xa-obj-a64-prewarm-init-ir rest aead-p sha-p in1 (cons ins acc)))))))
+
 ;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
                               has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p) (!fs-ro !try)
@@ -1041,6 +1070,7 @@
          (rt-irs (nth 1 hyb))
          (bclo-refs1 (nth 2 hyb))
          (kept-m (nth 3 hyb))
+         (entry-ir (if lib-p (xa-obj-x64-prewarm-init-ir entry-ir (xa-sb-has-p "rt_w1d_aead_hw_flags" kept-m) (xa-sb-has-p "rt_w1d_sha256_hw_flag" kept-m) nil nil nil) entry-ir))
          (rt-pos (nth 4 hyb))
          (rt-sdefs (nth 5 hyb))
          (rt-cacc (nth 6 hyb))
@@ -1186,9 +1216,9 @@
              (ipr (if (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc))
                     (xa-obj-coff-init-program-ir-qs cmod3 top-fn tc-r15-p)
                     (let ((p (xa-obj-x64-init-program-ir-opts cmod3 top-fn tc-r15-p))) (list (car p) (cdr p) nil))))
-             (modf (nth 0 ipr))
-             (init-ir (nth 1 ipr))
-             (qs-data (nth 2 ipr))
+             (modf (nth 0 ipr)) (init-ir (nth 1 ipr)) (qs-data (nth 2 ipr))
+             (rt-fns (xa-air-mod-funcs rt-mod))
+             (entry-ir (if lib-p (xa-obj-x64-prewarm-init-ir entry-ir (xa-obj-a64-has-fn-p rt-fns "rt_w1d_aead_hw_flags") (xa-obj-a64-has-fn-p rt-fns "rt_w1d_sha256_hw_flag") (or tc-r15-p win64-p) nil nil) entry-ir))
              (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
              (code-refs-nt (if (and (null qs-data) (not (null kept-fns)))
                              (->> (xa-obj-x64-collect-ref-lbls (xa-filter-xcmdata-live (xa-cmod-xcmdata modf) kept-flbls) (map))
@@ -1214,7 +1244,6 @@
                          (xa-obj-x64-irs-collect-ref-lbls rt-irs)
                          (xa-obj-x64-irs-collect-ref-lbls u-irs)
                          (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl)))
-             (rt-fns (xa-air-mod-funcs rt-mod))
              (tramp-base (xa-obj-x64-tramps-shaken tc-r15-p android-p win64-p (or lib-p has-ffi) uses-jit-p
                            (xa-obj-a64-has-fn-p rt-fns "rt_gc_run") (xa-rt-ffi-bmi2-needed-p-fns rt-fns)
                            pre-refs (cdr pswap)))
@@ -1447,6 +1476,7 @@
          (rt-sigs (nth 2 raw))
          (rt-lbl-map (nth 3 raw))
          (rt-names-m (xa-air-rt-rform-names-map rt-rforms0 (map)))
+         (entry-ir (if lib-p (xa-obj-a64-prewarm-init-ir entry-ir (xa-sb-has-p "rt_w1d_aead_hw_flags" rt-names-m) (xa-sb-has-p "rt_w1d_sha256_hw_flag" rt-names-m) nil nil) entry-ir))
          (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
          (cmod2p (xa-air-preintern-data-loop rt-mod-data cmod2))
          ;; Apple and Android start runtime threads with pthread_create through the machine-level trampoline.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 21 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 22 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -130,7 +130,7 @@ fn xae_dispatch_pure_tail(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-read-i64-fx") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-i32") || __xar_case_k == sym("ffi-read-u32") || __xar_case_k == sym("ffi-write-i32") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-read-f32") || __xar_case_k == sym("ffi-write-f32") || __xar_case_k == sym("ffi-read-u32-be") || __xar_case_k == sym("ffi-write-u32-be") || __xar_case_k == sym("ffi-read-u64-be") || __xar_case_k == sym("ffi-write-u64-be") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-memeq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-scan-copy-json-str") || __xar_case_k == sym("ffi-parse-i64-to") || __xar_case_k == sym("ffi-parse-f64-to") || __xar_case_k == sym("ffi-read-leb128-to") || __xar_case_k == sym("ffi-read-zigzag-to") || __xar_case_k == sym("ffi-read-zigzag-array") || __xar_case_k == sym("ffi-write-leb128") || __xar_case_k == sym("ffi-write-zigzag") || __xar_case_k == sym("ffi-write-zigzag-from") || __xar_case_k == sym("ffi-write-zigzag-array") || __xar_case_k == sym("ffi-write-i64-dec") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-read-i32-vec") || __xar_case_k == sym("ffi-read-i32-vec-into!") || __xar_case_k == sym("ffi-write-i32-vec") || __xar_case_k == sym("ffi-read-bytes-into!") || __xar_case_k == sym("ffi-crc32c") || __xar_case_k == sym("ffi-xxh64") || __xar_case_k == sym("ffi-find-byte") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") || __xar_case_k == sym("ffi-state-get") || __xar_case_k == sym("ffi-state-set") || __xar_case_k == sym("ffi-secret-alloc") || __xar_case_k == sym("ffi-zeroize!") || __xar_case_k == sym("secret-slot-from-ffi") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-read-i64-fx") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-i32") || __xar_case_k == sym("ffi-read-u32") || __xar_case_k == sym("ffi-write-i32") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-read-f32") || __xar_case_k == sym("ffi-write-f32") || __xar_case_k == sym("ffi-read-u32-be") || __xar_case_k == sym("ffi-write-u32-be") || __xar_case_k == sym("ffi-read-u64-be") || __xar_case_k == sym("ffi-write-u64-be") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-memeq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-scan-copy-json-str") || __xar_case_k == sym("ffi-parse-i64-to") || __xar_case_k == sym("ffi-parse-f64-to") || __xar_case_k == sym("ffi-read-leb128-to") || __xar_case_k == sym("ffi-read-zigzag-to") || __xar_case_k == sym("ffi-read-zigzag-array") || __xar_case_k == sym("ffi-write-leb128") || __xar_case_k == sym("ffi-write-zigzag") || __xar_case_k == sym("ffi-write-zigzag-from") || __xar_case_k == sym("ffi-write-zigzag-array") || __xar_case_k == sym("ffi-write-i64-dec") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-read-i32-vec") || __xar_case_k == sym("ffi-read-i32-vec-into!") || __xar_case_k == sym("ffi-write-i32-vec") || __xar_case_k == sym("ffi-read-bytes-into!") || __xar_case_k == sym("ffi-crc32c") || __xar_case_k == sym("ffi-xxh64") || __xar_case_k == sym("ffi-find-byte") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") || __xar_case_k == sym("ffi-state-get") || __xar_case_k == sym("ffi-state-set") || __xar_case_k == sym("ffi-secret-alloc") || __xar_case_k == sym("ffi-zeroize!") || __xar_case_k == sym("secret-slot-from-ffi") || __xar_case_k == sym("ffi-aes128-gcm-seal") || __xar_case_k == sym("ffi-aes128-gcm-open") || __xar_case_k == sym("ffi-aes256-gcm-seal") || __xar_case_k == sym("ffi-aes256-gcm-open") || __xar_case_k == sym("ffi-chacha20-poly1305-seal") || __xar_case_k == sym("ffi-chacha20-poly1305-open") || __xar_case_k == sym("ffi-sha256") || __xar_case_k == sym("ffi-hmac-sha256") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else if __xar_case_k == sym("sys-fd-read-ptr") || __xar_case_k == sym("sys-fd-read-exact-ptr") || __xar_case_k == sym("sys-fd-write-ptr") || __xar_case_k == sym("sys-fd-read-bytes") || __xar_case_k == sym("sys-fd-write-bytes") {
         xae_raise(concat("IO error: cannot execute raw-fd I/O builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -697,6 +697,18 @@ fn xae_dispatch_builtin_go(bname: Val, arg_vals: Val, genv: Val) -> Val {
     }
 }
 
+/// Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
+// local
+// !unique: m: (!map sym any), -> (!map sym any)
+fn xae_reg_builtins_bang(m: HashMap<Symbol, Val>, specs: XaeSymList) -> HashMap<Symbol, Val> {
+    if specs.is_none() {
+        m
+    } else {
+        let sym_2 = head(specs);
+        xae_reg_builtins_bang(map_put(m, sym_2, xae_make_builtin(sym_2)), tail(specs))
+    }
+}
+
 /// Registers a list of builtin symbol names as descriptor closures in the global binding map.
 pub fn xae_reg_builtins(m: XaeSymMap, specs: XaeSymList) -> XaeSymMap {
     if specs.is_none() {
@@ -707,9 +719,9 @@ pub fn xae_reg_builtins(m: XaeSymMap, specs: XaeSymList) -> XaeSymMap {
     }
 }
 
-/// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
-/// Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+/// Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector.
 // local
+// !unique: m: (!map sym i64), -> (!map sym i64)
 fn xae_put_sym_codes(v: Vec<Val>, i: i64, n: i64, m: HashMap<Symbol, i64>) -> HashMap<Symbol, i64> {
     if (i >= n) {
         m
@@ -762,13 +774,14 @@ fn xae_make_special_map() -> HashMap<Symbol, i64> {
         sym("fxshr"),
         65
     ]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
-    xae_put_sym_codes(v, 0, v.len(), HashMap::new())
+    let m0: HashMap<Symbol, i64> = HashMap::new(); // !unique
+    xae_put_sym_codes(v, 0, v.len(), m0)
 }
 
 /// Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
-    let m0 = HashMap::new();
-    let m1 = xae_reg_builtins(m0, vec![
+    let m0: HashMap<Symbol, Val> = HashMap::new(); // !unique
+    let m1: HashMap<Symbol, Val> = xae_reg_builtins_bang(m0, vec![
         sym("cons"),
         sym("car"),
         sym("cdr"),
@@ -833,8 +846,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("print"),
         sym("print-err"),
         sym("error")
-    ]);
-    let m2 = xae_reg_builtins(m1, vec![
+    ]); // !unique
+    let m2: HashMap<Symbol, Val> = xae_reg_builtins_bang(m1, vec![
         sym("vec"),
         sym("vec-ref"),
         sym("vec-set"),
@@ -1099,12 +1112,20 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-secret-alloc"),
         sym("ffi-zeroize!"),
         sym("secret-slot-from-ffi"),
+        sym("ffi-aes128-gcm-seal"),
+        sym("ffi-aes128-gcm-open"),
+        sym("ffi-aes256-gcm-seal"),
+        sym("ffi-aes256-gcm-open"),
+        sym("ffi-chacha20-poly1305-seal"),
+        sym("ffi-chacha20-poly1305-open"),
+        sym("ffi-sha256"),
+        sym("ffi-hmac-sha256"),
         sym("sys-fd-read-ptr"),
         sym("sys-fd-read-exact-ptr"),
         sym("sys-fd-write-ptr"),
         sym("sys-fd-read-bytes"),
         sym("sys-fd-write-bytes")
-    ]);
+    ]); // !unique
     vec![
         xae_t21_reg_builtins(xae_word_reg_builtins(m2)),
         0,
@@ -1239,6 +1260,14 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-secret-alloc"),
         sym("ffi-zeroize!"),
         sym("secret-slot-from-ffi"),
+        sym("ffi-aes128-gcm-seal"),
+        sym("ffi-aes128-gcm-open"),
+        sym("ffi-aes256-gcm-seal"),
+        sym("ffi-aes256-gcm-open"),
+        sym("ffi-chacha20-poly1305-seal"),
+        sym("ffi-chacha20-poly1305-open"),
+        sym("ffi-sha256"),
+        sym("ffi-hmac-sha256"),
         sym("sys-fd-read-ptr"),
         sym("sys-fd-read-exact-ptr"),
         sym("sys-fd-write-ptr"),
