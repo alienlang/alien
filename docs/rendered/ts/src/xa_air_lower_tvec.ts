@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 281 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4997,7 +4997,10 @@ function xaAirLR1wFxDefP(insts: unknown, j: unknown, fx_2: unknown): unknown {
   return (
     pairp(ds)
       ? (
-        (tail(ds) === null)
+        ((tail(ds) === null) ||
+          al_equal(op, "l.mul.ovf") ||
+          al_equal(op, "l.add.ovf") ||
+          al_equal(op, "l.sub.ovf"))
           ? (
             pairp(as)
               ? (() => {
@@ -5051,14 +5054,16 @@ function xaAirLR1wFxDefP(insts: unknown, j: unknown, fx_2: unknown): unknown {
                       )
                     )
                   );
-                } else if (al_equal(op, "l.mul")) {
+                } else if ((al_equal(op, "l.mul") || al_equal(op, "l.mul.ovf"))) {
                   return (
                     (!(al_truthy(xaAirLR1wMulhNextP(insts, j))))
                       ? al_or(xaAirLR1wFxArgP(a0, fx_2), () => xaAirLR1wFxArgP(nth(1n, as), fx_2))
                       : null
                   );
                 } else if ((al_equal(op, "l.add") ||
+                  al_equal(op, "l.add.ovf") ||
                   al_equal(op, "l.sub") ||
+                  al_equal(op, "l.sub.ovf") ||
                   al_equal(op, "l.or") ||
                   al_equal(op, "l.xor"))) {
                   return (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null);
@@ -5139,9 +5144,95 @@ function xaAirLR1wFxBind(ps: unknown, vs: unknown, srcFx: unknown, dstFx: unknow
   }
 }
 
-/** Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`. */
+/** Tail-recursively add worklist `wl` vars (and `l.or`/`l.val.bits` sources in `dm`) to `fx`, visiting each var at most once. */
 // local
-function xaAirLR1wFxEdges(args: unknown, srcFx: unknown, blocks: unknown, blkidx: unknown, inM: unknown, chg: unknown): unknown {
+function xaAirLR1wBrAdd(wl: unknown, dm: unknown, fx_2: unknown, seen: unknown): unknown {
+  if (((wl === null) || (al_len(fx_2) >= 512n))) {
+    return fx_2;
+  } else {
+    const op = head(wl);
+    const rest = tail(wl);
+    if ((!(al_eq(xaAirVOpTag(op), sym("var"))))) {
+      return xaAirLR1wBrAdd(rest, dm, fx_2, seen);
+    } else {
+      const nm = xaAirVOpArg1(op);
+      if (seen.has(nm)) {
+        return xaAirLR1wBrAdd(rest, dm, fx_2, seen);
+      } else {
+        const seen1 = mapPut(seen, nm, true);
+        const fx1 = mapPut(fx_2, nm, true);
+        const ins = (dm.get(nm) ?? null);
+        if ((ins === null)) {
+          return xaAirLR1wBrAdd(rest, dm, fx1, seen1);
+        } else {
+          const o = al_str(xaAirInstOp(ins));
+          const as = xaAirInstArgs(ins);
+          if ((al_equal(o, "l.val.bits") && pairp(as))) {
+            return xaAirLR1wBrAdd(cons(head(as), rest), dm, fx1, seen1);
+          } else if ((al_equal(o, "l.or") && pairp(as) && pairp(tail(as)))) {
+            return xaAirLR1wBrAdd(cons(nth(0n, as), cons(nth(1n, as), rest)), dm, fx1, seen1);
+          } else {
+            return xaAirLR1wBrAdd(rest, dm, fx1, seen1);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Build single-block `dst -> ins` map `dm` for `insts[j..n)` (used only for `br` tag0 refinement). */
+// local
+function xaAirLR1wBrDm(insts: unknown, j: unknown, n: unknown, dm: unknown): unknown {
+  if ((j >= n)) {
+    return dm;
+  } else {
+    const ins = al_vec_ref(insts, j);
+    const ds = xaAirInstDsts(ins);
+    return xaAirLR1wBrDm(insts, al_wrap((j + 1n)), n, ((pairp(ds) && (tail(ds) === null)) ? mapPut(dm, xaAirVDstName(head(ds)), ins) : dm));
+  }
+}
+
+/** If `tm` is `(br cond t-tgt f-tgt)` testing `(x & 7) == 0` (`l.eq 0` or `l.ne 0`), return `(cons t0-idx refined-fx)`. */
+// local
+function xaAirLR1wBrT0(is: unknown, tm: unknown, efx: unknown): unknown {
+  const ta = xaAirTermArgs(tm);
+  if ((!(al_equal(al_str(xaAirTermOp(tm)), "br") &&
+    (xaListLen(ta) === 3n) &&
+    al_eq(xaAirVOpTag(head(ta)), sym("var"))))) {
+    return null;
+  } else {
+    const dm = xaAirLR1wBrDm(is, 0n, al_len(is), new Map());
+    const ci = (dm.get(xaAirVOpArg1(head(ta))) ?? null);
+    const co = ((ci === null) ? "" : al_str(xaAirInstOp(ci)));
+    const ca = ((ci === null) ? null : xaAirInstArgs(ci));
+    const z0 = (
+      pairp(ca) &&
+      (
+        pairp(tail(ca)) &&
+        (
+          al_eq(xaAirVOpTag(nth(1n, ca)), sym("imm-i")) &&
+          (al_bool((xaAirVOpArg1(nth(1n, ca)) === 0n)) && al_eq(xaAirVOpTag(nth(0n, ca)), sym("var")))
+        )
+      )
+    );
+    const ai = (
+      (al_truthy(z0) && (al_equal(co, "l.eq") || al_equal(co, "l.ne")))
+        ? (dm.get(xaAirVOpArg1(nth(0n, ca))) ?? null)
+        : null
+    );
+    const aa = (((!(ai === null)) && al_equal(al_str(xaAirInstOp(ai)), "l.and")) ? xaAirInstArgs(ai) : null);
+    const x = ((!(pairp(aa) && pairp(tail(aa)))) ? null : ((al_eq(xaAirVOpTag(nth(1n, aa)), sym("imm-i")) && (xaAirVOpArg1(nth(1n, aa)) === 7n)) ? nth(0n, aa) : ((al_eq(xaAirVOpTag(nth(0n, aa)), sym("imm-i")) && (xaAirVOpArg1(nth(0n, aa)) === 7n)) ? nth(1n, aa) : null)));
+    if ((x === null)) {
+      return null;
+    } else {
+      return cons((al_equal(co, "l.eq") ? 1n : 2n), xaAirLR1wBrAdd([x], dm, efx, new Map()));
+    }
+  }
+}
+
+/** Propagate exit `src-fx` (and optional `br` tag0 refinement `bt0 = (idx . rfx)`) across terminator edges `args[idx..]`. */
+// local
+function xaAirLR1wFxEdges(args: unknown, idx: unknown, srcFx: unknown, bt0: unknown, blocks: unknown, blkidx: unknown, inM: unknown, chg: unknown): unknown {
   if ((args === null)) {
     return cons(inM, chg);
   } else {
@@ -5151,18 +5242,19 @@ function xaAirLR1wFxEdges(args: unknown, srcFx: unknown, blocks: unknown, blkidx
     if (((!numberp(bi)) ||
       (bi === 0n) ||
       al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, bi)), "handler")))) {
-      return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, inM, chg);
+      return xaAirLR1wFxEdges(tail(args), al_wrap((idx + 1n)), srcFx, bt0, blocks, blkidx, inM, chg);
     } else {
-      const efx = xaAirLR1wFxBind(xaAirBlkParams(al_vec_ref(blocks, bi)), nth(2n, br), srcFx, srcFx);
+      const sfx = (((!(bt0 === null)) && (idx === head(bt0))) ? tail(bt0) : srcFx);
+      const efx = xaAirLR1wFxBind(xaAirBlkParams(al_vec_ref(blocks, bi)), nth(2n, br), sfx, sfx);
       const old = (inM.get(bi) ?? null);
       if ((old === null)) {
-        return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, mapPut(inM, bi, efx), true);
+        return xaAirLR1wFxEdges(tail(args), al_wrap((idx + 1n)), srcFx, bt0, blocks, blkidx, mapPut(inM, bi, efx), true);
       } else {
         const jn = xaAirLR1wFxInter(mapKeys(old), efx, new Map());
         if ((al_len(jn) === al_len(old))) {
-          return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, inM, chg);
+          return xaAirLR1wFxEdges(tail(args), al_wrap((idx + 1n)), srcFx, bt0, blocks, blkidx, inM, chg);
         } else {
-          return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, mapPut(inM, bi, jn), true);
+          return xaAirLR1wFxEdges(tail(args), al_wrap((idx + 1n)), srcFx, bt0, blocks, blkidx, mapPut(inM, bi, jn), true);
         }
       }
     }
@@ -5171,48 +5263,54 @@ function xaAirLR1wFxEdges(args: unknown, srcFx: unknown, blocks: unknown, blkidx
 
 /** One forward pass of the `tag0` dataflow over `blocks[b..nb)`. */
 // local
-function xaAirLR1wFxPass(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, inM: unknown, chg: unknown): unknown {
+function xaAirLR1wFxPass(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, rt0P: unknown, inM: unknown, chg: unknown): unknown {
   if ((b >= nb)) {
     return cons(inM, chg);
   } else {
     const bfx = (inM.get(b) ?? null);
     if ((bfx === null)) {
-      return xaAirLR1wFxPass(blocks, al_wrap((b + 1n)), nb, blkidx, inM, chg);
+      return xaAirLR1wFxPass(blocks, al_wrap((b + 1n)), nb, blkidx, rt0P, inM, chg);
     } else {
       const blk = al_vec_ref(blocks, b);
       const is = xaAirBlkInsts(blk);
       const tm = xaAirBlkTerm(blk);
       const efx = xaAirLR1wFxInsts(is, 0n, al_len(is), bfx);
+      const bt0 = ((al_truthy(rt0P) && (!(tm === null))) ? xaAirLR1wBrT0(is, tm, efx) : null);
       const r = (
         (tm === null)
           ? cons(inM, chg)
-          : xaAirLR1wFxEdges(xaAirTermArgs(tm), efx, blocks, blkidx, inM, chg)
+          : xaAirLR1wFxEdges(xaAirTermArgs(tm), 0n, efx, bt0, blocks, blkidx, inM, chg)
       );
-      return xaAirLR1wFxPass(blocks, al_wrap((b + 1n)), nb, blkidx, head(r), tail(r));
+      return xaAirLR1wFxPass(blocks, al_wrap((b + 1n)), nb, blkidx, rt0P, head(r), tail(r));
     }
   }
 }
 
-/** Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions). */
-export function xaAirLR1wFxFix(blocks: unknown, nb: unknown, blkidx: unknown, inM: unknown, rem: unknown): unknown {
-  if (((rem <= 0n) || (nb > 128n))) {
+/** Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions). */
+export function xaAirLR1wFxFix(blocks: unknown, nb: unknown, blkidx: unknown, rt0P: unknown, inM: unknown, rem: unknown): unknown {
+  if (((rem <= 0n) || (nb > 384n))) {
     return new Map();
   } else {
-    const r = xaAirLR1wFxPass(blocks, 0n, nb, blkidx, inM, null);
+    const r = xaAirLR1wFxPass(blocks, 0n, nb, blkidx, rt0P, inM, null);
     if ((tail(r) === null)) {
       return head(r);
     } else {
-      return xaAirLR1wFxFix(blocks, nb, blkidx, head(r), al_wrap((rem - 1n)));
+      return xaAirLR1wFxFix(blocks, nb, blkidx, rt0P, head(r), al_wrap((rem - 1n)));
     }
+  }
+}
+
+/** Run `xa-air-l-r1w-fx-fix` with optional runtime `br` tag0 refinement (`rt0-p = nil` is MIR-verifier-proven `fx`). */
+export function xaAirLR1wFxRunEx(blocks: unknown, nb: unknown, blkidx: unknown, rt0P: unknown): unknown {
+  if ((nb > 384n)) {
+    return new Map();
+  } else {
+    return xaAirLR1wFxFix(blocks, nb, blkidx, rt0P, xaAirLR1wFxSeed(blocks, 0n, nb, new Map()), 12n);
   }
 }
 
 /** Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty. */
 export function xaAirLR1wFxRun(blocks: unknown, nb: unknown, blkidx: unknown): unknown {
-  if ((nb > 128n)) {
-    return new Map();
-  } else {
-    return xaAirLR1wFxFix(blocks, nb, blkidx, xaAirLR1wFxSeed(blocks, 0n, nb, new Map()), 12n);
-  }
+  return xaAirLR1wFxRunEx(blocks, nb, blkidx, null);
 }
 

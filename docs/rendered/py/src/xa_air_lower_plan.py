@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 164 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -4292,7 +4292,7 @@ def xa_air_l_r1w_sar3_b(blocks, b, nb, sm, cm):
         r = xa_air_l_r1w_sar3_i(is_, 0, al_len(is_), sm, cm)
         return xa_air_l_r1w_sar3_b(blocks, al_wrap((b + 1)), nb, head(r), tail(r))
 
-# Count occurrences of keys of `watch` across operand list `ops` (strictly tail-recursive over `blk-ref`/`sw-arm`).
+# Count occurrences of `watch` keys (or all vars when `watch` is `nil`) across `ops` (strictly tail-recursive).
 # local
 def xa_air_l_r1w_cnt_ops(ops, watch, cnt):
     if (ops is None):
@@ -4301,7 +4301,7 @@ def xa_air_l_r1w_cnt_ops(ops, watch, cnt):
         a = head(ops)
         rest = tail(ops)
         tg = (head(a) if pairp(a) else None)
-        if (al_eq(tg, sym("var")) and (nth(1, a) in watch)):
+        if (al_eq(tg, sym("var")) and ((watch is None) or (nth(1, a) in watch))):
             nm = nth(1, a)
             return xa_air_l_r1w_cnt_ops(rest, watch, map_put(cnt, nm, al_wrap(((lambda v: (0 if (v is None) else v))(cnt.get(nm)) + 1))))
         elif al_eq(tg, sym("blk-ref")):
@@ -4331,12 +4331,35 @@ def xa_air_l_r1w_cnt_b(blocks, b, nb, watch, cnt):
         c1 = xa_air_l_r1w_cnt_i(is_, 0, al_len(is_), watch, cnt)
         return xa_air_l_r1w_cnt_b(blocks, al_wrap((b + 1)), nb, watch, (c1 if (tm is None) else xa_air_l_r1w_cnt_ops(xa_air_term_args(tm), watch, c1)))
 
-# If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx`) and `ac` is `(imm-i 8*c)` or hoisted `(var k)` in `cm`,
-# return `(list w new-c-op k-or-nil)` (`ok-cm` is `nil` on pass 1, or the map of all-uses-rewritten hoisted keys on pass 2).
+# Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
 # local
-def xa_air_l_r1w_sm_pair(av, ac, fx, sar3m, cm, ok_cm):
+def xa_air_l_r1w_nc_i(is_, j, n, nc):
+    if (j >= n):
+        return nc
+    else:
+        ins = al_vec_ref(is_, j)
+        return xa_air_l_r1w_nc_i(is_, al_wrap((j + 1)), n, (
+            nc
+            if al_truthy(xa_air_l_r1w_clears_p(ins))
+            else xa_air_l_r1w_cnt_ops(xa_air_inst_args(ins), None, nc)
+        ))
+
+# local
+def xa_air_l_r1w_nc_b(blocks, b, nb, nc):
+    if (b >= nb):
+        return nc
+    else:
+        blk = al_vec_ref(blocks, b)
+        is_ = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        nc1 = xa_air_l_r1w_nc_i(is_, 0, al_len(is_), nc)
+        return xa_air_l_r1w_nc_b(blocks, al_wrap((b + 1)), nb, (nc1 if (tm is None) else xa_air_l_r1w_cnt_ops(xa_air_term_args(tm), None, nc1)))
+
+# If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+# local
+def xa_air_l_r1w_sm_pair(av, ac, p, fx, rt0, nc, sar3m, cm, ok_cm):
     w = (sar3m.get(xa_air_v_op_arg1(av)) if al_eq(xa_air_v_op_tag(av), sym("var")) else None)
-    if ((w is None) or (not (w in fx))):
+    if ((w is None) or (not ((w in fx) or ((w in rt0) and (not (p in nc)))))):
         return None
     elif al_eq(xa_air_v_op_tag(ac), sym("imm-i")):
         c = xa_air_v_op_arg1(ac)
@@ -4359,9 +4382,9 @@ def xa_air_l_r1w_sm_pair(av, ac, fx, sar3m, cm, ok_cm):
     else:
         return None
 
-# Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` in `fx`.
+# Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` (`fx` or `rt0`+clear-only).
 # local
-def xa_air_l_r1w_sm_i(insts, j, n, fx, sar3m, cm, ok_cm, acc, rw, krw):
+def xa_air_l_r1w_sm_i(insts, j, n, fx, rt0, nc, sar3m, cm, ok_cm, acc, rw, krw):
     if (j >= n):
         return [xa_air_list_to_vec(reverse(acc)), rw, krw]
     else:
@@ -4388,13 +4411,14 @@ def xa_air_l_r1w_sm_i(insts, j, n, fx, sar3m, cm, ok_cm, acc, rw, krw):
                 )
             )
         )
+        dn = (xa_air_v_dst_name(head(ds)) if al_truthy(okm) else "")
         p0 = (
-            xa_air_l_r1w_sm_pair(nth(0, as_), nth(1, as_), fx, sar3m, cm, ok_cm)
+            xa_air_l_r1w_sm_pair(nth(0, as_), nth(1, as_), dn, fx, rt0, nc, sar3m, cm, ok_cm)
             if al_truthy(okm)
             else None
         )
         p1 = (
-            xa_air_l_r1w_sm_pair(nth(1, as_), nth(0, as_), fx, sar3m, cm, ok_cm)
+            xa_air_l_r1w_sm_pair(nth(1, as_), nth(0, as_), dn, fx, rt0, nc, sar3m, cm, ok_cm)
             if (al_truthy(okm) and (p0 is None))
             else None
         )
@@ -4420,22 +4444,23 @@ def xa_air_l_r1w_sm_i(insts, j, n, fx, sar3m, cm, ok_cm, acc, rw, krw):
             if (kn is None)
             else map_put(krw, kn, al_wrap(((lambda v: (0 if (v is None) else v))(krw.get(kn)) + 1)))
         )
-        return xa_air_l_r1w_sm_i(insts, al_wrap((j + 1)), n, xa_air_l_r1w_fx_step(insts, j, fx), sar3m, cm, ok_cm, cons(ni, acc), rw1, krw1)
+        return xa_air_l_r1w_sm_i(insts, al_wrap((j + 1)), n, xa_air_l_r1w_fx_step(insts, j, fx), xa_air_l_r1w_fx_step(insts, j, rt0), nc, sar3m, cm, ok_cm, cons(ni, acc), rw1, krw1)
 
-# Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+# Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in` and `rt0-in`.
 # local
-def xa_air_l_r1w_sm_b(blocks, b, nb, fx_in, sar3m, cm, ok_cm, acc, rw, krw):
+def xa_air_l_r1w_sm_b(blocks, b, nb, fx_in, rt0_in, nc, sar3m, cm, ok_cm, acc, rw, krw):
     if (b >= nb):
         return [xa_air_list_to_vec(reverse(acc)), rw, krw]
     else:
         blk = al_vec_ref(blocks, b)
         bfx = fx_in.get(b)
+        brt = rt0_in.get(b)
         if (bfx is None):
-            return xa_air_l_r1w_sm_b(blocks, al_wrap((b + 1)), nb, fx_in, sar3m, cm, ok_cm, cons(blk, acc), rw, krw)
+            return xa_air_l_r1w_sm_b(blocks, al_wrap((b + 1)), nb, fx_in, rt0_in, nc, sar3m, cm, ok_cm, cons(blk, acc), rw, krw)
         else:
             is_ = xa_air_blk_insts(blk)
-            r = xa_air_l_r1w_sm_i(is_, 0, al_len(is_), bfx, sar3m, cm, ok_cm, None, rw, krw)
-            return xa_air_l_r1w_sm_b(blocks, al_wrap((b + 1)), nb, fx_in, sar3m, cm, ok_cm, cons(
+            r = xa_air_l_r1w_sm_i(is_, 0, al_len(is_), bfx, (bfx if (brt is None) else brt), nc, sar3m, cm, ok_cm, None, rw, krw)
+            return xa_air_l_r1w_sm_b(blocks, al_wrap((b + 1)), nb, fx_in, rt0_in, nc, sar3m, cm, ok_cm, cons(
                 xa_air_mk_blk(
                     xa_air_blk_id(blk),
                     xa_air_blk_name(blk),
@@ -4457,7 +4482,7 @@ def xa_air_l_r1w_sm_ok_k(ks, krw, tot, acc):
         t0 = tot.get(k)
         return xa_air_l_r1w_sm_ok_k(tail(ks), krw, tot, (map_put(acc, k, True) if ((not (t0 is None)) and al_num_eq(krw.get(k), t0)) else acc))
 
-# Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8 (clearing stale facts/attrs).
+# Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8.
 # local
 def xa_air_l_r1w_sm_fin_i(insts, j, n, dead_c, live, ok_cm, cm, acc):
     if (j >= n):
@@ -4509,18 +4534,48 @@ def xa_air_l_r1w_sm_mrg(ks, a):
     else:
         return xa_air_l_r1w_sm_mrg(tail(ks), map_put(a, head(ks), True))
 
+# Return `t` iff any `l.mul` in `blocks[b..nb)` uses a `sar3m` var (skips `rt0`/`nc` when no `sar3+mul` candidate exists).
+# local
+def xa_air_l_r1w_has_sm_i(is_, j, n, s):
+    if (j >= n):
+        return None
+    else:
+        ins = al_vec_ref(is_, j)
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(str(xa_air_inst_op(ins)), "l.mul") and
+            pairp(as_) and
+            pairp(tail(as_)) and
+            ((al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and (xa_air_v_op_arg1(nth(0, as_)) in s)) or
+                (al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and (xa_air_v_op_arg1(nth(1, as_)) in s)))):
+            return True
+        else:
+            return xa_air_l_r1w_has_sm_i(is_, al_wrap((j + 1)), n, s)
+
+# local
+def xa_air_l_r1w_has_sm_b(blocks, b, nb, s):
+    if (b >= nb):
+        return None
+    else:
+        is_ = xa_air_blk_insts(al_vec_ref(blocks, b))
+        if al_truthy(xa_air_l_r1w_has_sm_i(is_, 0, al_len(is_), s)):
+            return True
+        else:
+            return xa_air_l_r1w_has_sm_b(blocks, al_wrap((b + 1)), nb, s)
+
 # Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-def xa_air_l_r1w_sarmul_run(blocks, nb, fx_in):
+def xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, blkidx):
     if al_num_eq(al_len(fx_in), 0):
         return None
     else:
         sc = xa_air_l_r1w_sar3_b(blocks, 0, nb, {}, {})
         sar3m = head(sc)
         cm = tail(sc)
-        if al_num_eq(al_len(sar3m), 0):
+        if (al_num_eq(al_len(sar3m), 0) or (not al_truthy(xa_air_l_r1w_has_sm_b(blocks, 0, nb, sar3m)))):
             return None
         else:
-            r0 = xa_air_l_r1w_sm_b(blocks, 0, nb, fx_in, sar3m, cm, None, None, {}, {})
+            rt0_in = xa_air_l_r1w_fx_run_ex(blocks, nb, blkidx, True)
+            nc = xa_air_l_r1w_nc_b(blocks, 0, nb, {})
+            r0 = xa_air_l_r1w_sm_b(blocks, 0, nb, fx_in, rt0_in, nc, sar3m, cm, None, None, {}, {})
             krw0 = nth(2, r0)
             ok_cm = (
                 {}
@@ -4530,7 +4585,7 @@ def xa_air_l_r1w_sarmul_run(blocks, nb, fx_in):
             r = (
                 r0
                 if al_num_eq(al_len(ok_cm), al_len(krw0))
-                else xa_air_l_r1w_sm_b(blocks, 0, nb, fx_in, sar3m, cm, ok_cm, None, {}, {})
+                else xa_air_l_r1w_sm_b(blocks, 0, nb, fx_in, rt0_in, nc, sar3m, cm, ok_cm, None, {}, {})
             )
             rw = nth(1, r)
             if al_num_eq(al_len(rw), 0):
