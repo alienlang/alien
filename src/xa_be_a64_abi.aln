@@ -136,7 +136,7 @@
        ((or (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_lt")
             (equal rt-name "rt_b_fx_add") (equal rt-name "rt_b_fx_div") (equal rt-name "rt_b_fx_mod")
             (equal rt-name "rt_b_fx_mul") (equal rt-name "rt_b_fx_sub") (equal rt-name "rt_b_member")
-            (equal rt-name "rt_b_num_eq") (equal rt-name "rt_rem_slot"))
+            (equal rt-name "rt_b_num_eq") (equal rt-name "rt_b_str_eq") (equal rt-name "rt_rem_slot"))
         2)
        ((equal rt-name "rt_call_clo") 3)
        (t -1)))
