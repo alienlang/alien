@@ -824,6 +824,27 @@
 ;; ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 ;; since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 ;; must all accept it: a builtin that is missing from one of them fails this test.
+;; Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
+(def- xat-p19-tbl-entries (tbl pos acc)
+  (let ((sp (string-find tbl " " pos)))
+    (if (or (fx< sp 0) (fx>= (fx+ sp 1) (len tbl)))
+      acc
+      (let ((c (string-find tbl ":" (fx+ sp 1))))
+        (if (fx< c 0)
+          acc
+          (let ((nm (sub tbl (fx+ sp 1) c)))
+            (xat-p19-tbl-entries tbl c
+              (if (and (fx>= (len nm) 2) (equal (sub nm 0 2) "__")) acc (cons nm acc)))))))))
+
+;; Scan `(xa-bi-tbl name "...")` flat tables in `txt[pos..lim)` for non-internal builtin names.
+(def- xat-p19-collect-tbls (txt pos lim acc)
+  (let ((p (string-find txt "(xa-bi-tbl name \"" pos)))
+    (if (or (fx< p 0) (fx>= p lim))
+      (reverse acc)
+      (let* ((s (fx+ p 17))
+             (q (string-find txt "\"" s)))
+        (xat-p19-collect-tbls txt (fx+ q 1) lim (xat-p19-tbl-entries (sub txt s q) 0 acc))))))
+
 ;; Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 (def xat-p19-collect-names (txt pos lim acc)
   (let ((p (string-find txt "(equal name \"" pos)))
@@ -913,7 +934,10 @@
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
-         (names (xat-p19-drop-ffi (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)) nil))
+         (names (xat-p19-drop-ffi
+                  (append (xat-p19-collect-names anal a z nil)
+                    (append (xat-p19-collect-tbls anal a z nil) (xat-p19-collect-std emb 0 nil)))
+                  nil))
          (n (len names))
          ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
          (sbnames (xat-p19-drop-jit names nil))
