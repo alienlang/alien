@@ -621,7 +621,7 @@
         (cdr cgs) res))))
 
 ;; Runs an unpinned solo parallel-compile probe across 1..max-reps (3 in --full when maxrss is available,
-;; else 1), verifying SHA-256 identity across repetitions.
+;; else 1) with an 8-thread worker-pool cap (par-compile-env), verifying SHA-256 identity across repetitions.
 (def- run-par-compile-reps ((cfg any) (st any) (d any) (rep i64) (max-reps i64)) -> any (!io !fs-ro !fs !exec !try)
   (if (fx> rep max-reps)
     st
@@ -631,7 +631,7 @@
            (tid (cat "c:" id ":" (str rep)))
            (argv (compile-argv (get cfg "alien") (at d 3) (at d 4) (at d 5) "elf" (at d 6) out))
            (want-rss (pgc/member-str id (pgc/rss-compiles)))
-           (tk (make-task cfg 4000000 tid argv (pgm/cold-env) (get cfg "root") t nil want-rss))
+           (tk (make-task cfg 4000000 tid argv (pgm/par-compile-env) (get cfg "root") t nil want-rss))
            (r (pgm/run-solo-task cfg tk))
            (st1 (cond
                   ((or (not (fx= (at r 1) 0)) (not (nonempty-p out)))

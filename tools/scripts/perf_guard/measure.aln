@@ -12,7 +12,7 @@
           run-dynamic-pool run-solo-task run-cachegrind-tasks
           result-field verified-p gc-field gc-lines
           scan-uint scan-digits secs-to-us tail-text
-          cold-env warm-env clean-env-argv compile-env-argv
+          cold-env par-compile-env warm-env clean-env-argv compile-env-argv
           build-rss-helper sort-desc add-sample add-err
           perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
 
@@ -842,6 +842,12 @@
           (cons "ALIEN_NO_MOD_CACHE" "1")
           (cons "ALIEN_NO_DERIVED_CACHE" "1")
           (cons "ALIEN_SCRIPT_NO_CACHE" "1")))
+
+  ;; Cold environment for solo par-compile probes: caps worker parallelism at 8 total threads (clamped by
+  ;; allowed CPUs; default static ELF pool allows up to 15 helpers) to reduce high-core RSS wake-up variance.
+  (def par-compile-env () -> (list any)
+    (cons (cons "ALIEN_POOL_MAX_WORKERS" "8")
+          (cons (cons "ALIEN_PAR_WORKERS" "8") (cold-env))))
 
   ;; Environment overrides pointing all compiler caches into an isolated warm cache directory.
   (def warm-env ((cache-dir str)) -> (list any)
