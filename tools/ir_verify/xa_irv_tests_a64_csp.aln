@@ -333,7 +333,9 @@
           (lbl ".Lfx") (add-i 19 0 8) (bl "rt_b_cons")
           (lbl ".Lskip") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
     (list "a64-csp-pos-andbm-gap-raw-spill" nil
-      (xav-a64-csp-andbm-gap-dump "xfn_abgap_p1" nil))))
+      (xav-a64-csp-andbm-gap-dump "xfn_abgap_p1" nil))
+    (list "a64-csp-pos-nhr-char-code-at" nil
+      (xav-a64-csp-nhr-call-dump "xfn_nhr_ok" "rt_b_char_code_at"))))
 
 ;; Build a `csp-v1` dump testing `and-bm r src 0 2` separated from `cbnz r` by unrelated instructions (`clob-src-p` nil)
 ;; vs a clobber of `src` (`clob-src-p` t), followed by a raw-slot spill of `src` across a safepoint and reload into `x17`.
@@ -730,7 +732,7 @@
 
 ;; Pin fixtures for AArch64 x27 bump bounds/alignment/merge, raw-mv TC with call, and non-x28 TC copy stores.
 (def- xav-a64-neg-x27-pin-cases () -> list
-  (list
+  (append (xav-a64-neg-nhr-excl-cases) (list
     ;; C04: signed `gt` must not refine unsigned upper bound.
     (list "a64-neg-x27-cmp-r-signed-gt" nil
       (xav-a64-csp-t-dump "xfn_x27_c04" 0
@@ -858,7 +860,61 @@
                    (air-fn "f_rmv4")
                    (tier2-v1 (sig (params val val) (rets val val) (raw-mv))
                      (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))
-      "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]")))
+      "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"))))
+
+;; Build a 2-fn AIR-bound `-v2` dump where callee invokes `(call.rt (sym RT) a b)` and caller claims `sp=0` (NHR demotion).
+(def- xav-a64-csp-nhr-call-dump ((fname str) (rt-nm str)) -> list
+  (let* ((cnm (cat fname "_cal"))
+         (cins (list (list 'lbl cnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                 '(stur-x 31 29 -8) (list 'bl rt-nm) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+         (mins (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+                 '(stur-x 31 29 -8) (list 'bl cnm) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-nhr" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol cnm) '((a val) (b val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val) (b val))
+            (list '= '(r val) (list 'call.rt (list 'sym (string-to-symbol rt-nm)) 'a 'b))
+            '(ret r)))
+        (list 'func (string-to-symbol fname) '((a val) (b val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val) (b val))
+            (list '= '(r val) (list 'call (list 'sym (string-to-symbol cnm)) 'a 'b))
+            '(ret r))))
+      (list
+        (list cnm 0 48 nil cins nil
+          (list 'ev 1
+            (list 'csp-v1 0 -1 (list 'imap (list 'fn cnm) '(0 0 main 5 6) '(0 1 main 6 9))
+              '(def ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1") ("r" ((main 5 0)) "x0"))
+              '(use) '(calls (5 (air 0 0 main) 0)))
+            (list 'air-fn cnm)
+            '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
+        (list fname 0 48 nil mins nil
+          (list 'ev 1
+            (list 'csp-v1 0 -1 (list 'imap (list 'fn fname) '(0 0 main 5 6) '(0 1 main 6 9))
+              '(def ("a" ((main -2 0)) "x0") ("b" ((main -2 0)) "x1") ("r" ((main 5 0)) "x0"))
+              '(use) '(calls (5 (air 0 0 main) 0)))
+            (list 'air-fn fname)
+            '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Negative AArch64 NHR exclusion fixtures (`rt_w1d_has_nan_mmap`-reaching helpers reading `x27`) and `rt_b_bytes_byte` non-fixnum.
+(def- xav-a64-neg-nhr-excl-cases () -> list
+  (let ((sp-msg "recorded safepoint bit 0 differs from the recomputed 1"))
+    (list
+      (list "a64-csp-neg-nhr-rt-b-equal" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n1" "rt_b_equal") sp-msg)
+      (list "a64-csp-neg-nhr-rt-equal-bool" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n2" "rt_equal_bool") sp-msg)
+      (list "a64-csp-neg-nhr-rt-b-map-get" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n3" "rt_b_map_get") sp-msg)
+      (list "a64-csp-neg-nhr-rt-b-map-has" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n4" "rt_b_map_has") sp-msg)
+      (list "a64-csp-neg-nhr-rt-b-map-get-raw" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n5" "rt_b_map_get_raw") sp-msg)
+      (list "a64-csp-neg-nhr-rt-b-map-has-raw" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n6" "rt_b_map_has_raw") sp-msg)
+      (list "a64-csp-neg-nhr-rt-b-map-get-sym-raw" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n7" "rt_b_map_get_sym_raw") sp-msg)
+      (list "a64-csp-neg-nhr-rt-b-map-has-sym-raw" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_n8" "rt_b_map_has_sym_raw") sp-msg)
+      (list "a64-r14-neg-bytes-byte-not-fixnum" nil
+        (xav-a64-csp-t-dump "xfn_bbyte_n1" 2
+          '((lbl "xfn_bbyte_n1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+            (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+            (movz 0 400 0) (bl "rt_b_bytes_byte") (add-i 0 0 8) (stur-x 0 29 -24)
+            (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons")
+            (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons"))))
 
 ;; Helper building a `-v1` AArch64 MIR dump with explicit `ngc` so `xav-a64-gc-r14-verify-mod` is exercised directly.
 (def- xav-a64-r14-v1 ((fname str) (ngc i64) (insts list)) -> list
