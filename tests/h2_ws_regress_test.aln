@@ -1294,6 +1294,10 @@
             (_ nil)))
       (ck "ws-send (client) rejects 64 MiB + 1 frame (14 B hdr + 67108851 B payload)"
           (res/err-p (ws/ws-send c 2 (cat big32 (sub big32 0 33554419)))))
+      (ck "ws-send (client) fast-path rejects >67108850 text before UTF-8 scan and alloc"
+          (match (ws/ws-send c 1 (cat (bytes-byte 255) (cat big32 (sub big32 0 33554418))))
+            ((res/Err e) (equal e "websocket: frame exceeds 64 MiB limit"))
+            (_ nil)))
       (ck "ws-send (server) accepts exact 64 MiB frame (10 B hdr + 67108854 B payload)"
           (match (ws/ws-send s 2 (cat big32 (sub big32 0 33554422)))
             ((res/Ok pr) (fx= (len (cdr pr)) 67108864))

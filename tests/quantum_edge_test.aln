@@ -3,6 +3,7 @@
 
 (import result :as r)
 (import quantum_sv :as sv)
+(import quantum_sv_kern :as k)
 (import quantum_dm :as dm)
 (import quantum_stab :as st)
 
@@ -337,6 +338,10 @@
   (let ((g1 (vec-push gs (sv/qgate-h j))))
     (if (fx= j 0) g1 (build-bot8-gates (push-bot8-cps g1 j (fx- j 1)) (fx- j 1)))))
 
+;; Helper filling a span of an !f64-vec with a constant value for real-tile subnormal parity tests.
+(def- fill-f64-span! ((v !f64-vec) (i i64) (end i64) (x f64)) -> !f64-vec
+  (if (fx>= i end) v (fill-f64-span! (f64-vec-set v i x) (fx+ i 1) end x)))
+
 ;; Regression: DiagRun slabs, fused H(j)+CP tiles, bot8 QFT tiles, and Ry triples equal unfused gate-at-a-time
 ;; execution bit for bit, including -0.0 from rotations that underflow subnormals and Ry(+0.0) on -0.0 lanes.
 (def- check-qsv-fused-negzero ((lim sv/QuantumLimits)) -> bool
@@ -350,13 +355,52 @@
          (g11 (vec (sv/qgate-ry 0 4.0) (sv/qgate-ry 8 0.0) (sv/qgate-ry 9 0.3) (sv/qgate-ry 10 0.5)))
          (s11s (must (sv/qsv-from-vecs 11 (f64-vec-set (f64-vec-set (f64-vec-make 2048 0.0) 0 1.0) 1 -1.0e-310)
                                        (f64-vec-make 2048 0.0) lim)))
+         ;; Real-only (imz=t) nonzero tile with a single subnormal -1.0e-310 paired with 0.5 neighbors:
+         ;; pins tile-all-ge1? against product-masking a subnormal in both DiagRun (Z+4 CP) and QFT H(10)+10 CP.
+         ((r11a !f64-vec) (f64-vec-make 2048 1.0e-10))
+         ((r11b !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set r11a 0 0.5) 1 0.5) 2 0.5) 3 -1.0e-310))
+         (s11-nz-sub (must (sv/qsv-from-vecs 11 (f64-vec-set r11b 4 0.5) (f64-vec-make 2048 0.0) lim)))
+         (g11-nz-diag (vec (sv/qgate-z 10) (sv/qgate-cp 0 1 1.5707963267948966)
+                           (sv/qgate-cp 0 2 0.5) (sv/qgate-cp 0 3 0.5) (sv/qgate-cp 0 4 0.5)))
+         ((rq0 !f64-vec) (fill-f64-span! (f64-vec-make 2048 1.0e-10) 1536 1792 2.0e-10))
+         ((rq1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set rq0 513 0.5) 514 0.5) 515 0.5))
+         ((rq2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set rq1 516 0.5) 512 0.0) 1536 1.4142135623730951e-310))
+         (s11-qft-sub (must (sv/qsv-from-vecs 11 rq2 (f64-vec-make 2048 0.0) lim)))
+         (qft11 (must (sv/qsv-qft-circuit 11)))
+         (g11-qft0 (vec (vec-ref qft11 0) (vec-ref qft11 1) (vec-ref qft11 2) (vec-ref qft11 3)
+                        (vec-ref qft11 4) (vec-ref qft11 5) (vec-ref qft11 6) (vec-ref qft11 7)
+                        (vec-ref qft11 8) (vec-ref qft11 9) (vec-ref qft11 10)))
          (g11d (vec (sv/qgate-cp 0 10 1.5707963267948966) (sv/qgate-cp 1 10 0.7853981633974483)
                     (sv/qgate-cp 2 10 0.39269908169744814) (sv/qgate-rz 3 0.25)))
          (g11h (vec (sv/qgate-h 10) (sv/qgate-cp 0 10 1.5707963267948966) (sv/qgate-cp 1 10 0.7853981633974483)
                     (sv/qgate-cp 2 10 0.39269908169744814)))
          (g11b (build-bot8-gates (vec) 7)))
     (and (fused-gatewise-eq? s4 g4) (fused-gatewise-eq? s10 g10) (fused-gatewise-eq? s11 g11)
-         (fused-gatewise-eq? s11s g11d) (fused-gatewise-eq? s11s g11h) (fused-gatewise-eq? s11s g11b))))
+         (fused-gatewise-eq? s11s g11d) (fused-gatewise-eq? s11s g11h) (fused-gatewise-eq? s11s g11b)
+         (fused-gatewise-eq? s11-nz-sub g11-nz-diag) (fused-gatewise-eq? s11-qft-sub g11-qft0))))
+
+;; Direct 4-lane contract pin for quantum_sv_kern/tile-safe? (dimz=t): kills all 4 single-lane unsquared mutants of
+;; tile-all-ge1? across positions 0..3 and pins the 1e-270 threshold for positive and negative subnormals.
+(def- check-tile-safe-contract () -> bool
+  (let* ((z4 (f64-vec-make 4 0.0))
+         (clean (f64-vec-from-list (list 0.5 0.5 0.5 0.5)))
+         (above (f64-vec-from-list (list 0.5 1.1e-270 0.5 0.5)))
+         (p0 (f64-vec-from-list (list 1.0e-310 0.5 0.5 0.5)))
+         (p1 (f64-vec-from-list (list 0.5 1.0e-310 0.5 0.5)))
+         (p2 (f64-vec-from-list (list 0.5 0.5 1.0e-310 0.5)))
+         (p3 (f64-vec-from-list (list 0.5 0.5 0.5 1.0e-310)))
+         (n0 (f64-vec-from-list (list -1.0e-310 0.5 0.5 0.5)))
+         (n3 (f64-vec-from-list (list 0.5 0.5 0.5 -1.0e-310)))
+         (lo (f64-vec-from-list (list 0.5 1.0e-271 0.5 0.5))))
+    (and (k/tile-safe? clean z4 t 0 4)
+         (k/tile-safe? above z4 t 0 4)
+         (not (k/tile-safe? p0 z4 t 0 4))
+         (not (k/tile-safe? p1 z4 t 0 4))
+         (not (k/tile-safe? p2 z4 t 0 4))
+         (not (k/tile-safe? p3 z4 t 0 4))
+         (not (k/tile-safe? n0 z4 t 0 4))
+         (not (k/tile-safe? n3 z4 t 0 4))
+         (not (k/tile-safe? lo z4 t 0 4)))))
 
 ;; Entry helper running forged-struct checks plus n-trials randomized hostile/wide-int trials.
 (def- run-edge ((n-trials i64)) -> str
@@ -372,6 +416,7 @@
       ((not (check-qsv-norm-scale lim)) "QUANTUM_EDGE_FAIL qsv-norm-scale")
       ((not (check-qsv-par-negzero lim)) "QUANTUM_EDGE_FAIL qsv-par-negzero")
       ((not (check-qsv-fused-negzero lim)) "QUANTUM_EDGE_FAIL qsv-fused-negzero")
+      ((not (check-tile-safe-contract)) "QUANTUM_EDGE_FAIL tile-safe-contract")
       (t (fuzz-loop s0 d0 t0 lim tight 0 n-trials 20261206)))))
 
 ;; Quick 3,000-trial smoke entrypoint for AArch64 QEMU verification.
