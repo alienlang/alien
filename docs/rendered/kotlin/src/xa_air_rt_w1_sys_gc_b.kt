@@ -660,7 +660,17 @@ private fun xaAirRtW1sAcrReturnArenaForm(): Any? {
 // nursery under budget pressure), drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and
 // lazily initialize the 2-gen old-gen on the first GC.
 private fun xaAirRtW1sRtGcRunPreambleStmts(acrPoolP: Any?): Any? {
-    return append(run {
+    return Pair(listOf(
+        "impl",
+        listOf(
+            "apple",
+            listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_pal_darwin_reuse_all"), 0L),
+                listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
+            )
+        )
+    ), append(run {
         if (acrPoolP != null) {
             listOf(
                 listOf(
@@ -915,7 +925,7 @@ private fun xaAirRtW1sRtGcRunPreambleStmts(acrPoolP: Any?): Any? {
             )
         ),
         listOf("tc-store", "gc-bytes-alloc", listOf("+", listOf("tc-load", "gc-bytes-alloc"), "used_n"))
-    ), listOf(xaAirRtW1sRtGcRunInitOldStmt(acrPoolP)))
+    ), listOf(xaAirRtW1sRtGcRunInitOldStmt(acrPoolP))))
 }
 
 // Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -4961,6 +4971,17 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
             "->",
             null,
             listOf("attrs", "noguard"),
+            listOf(
+                "impl",
+                listOf(
+                    "apple",
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("call", "rt_pal_darwin_reuse_all"), 0L),
+                        listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret"))
+                    )
+                )
+            ),
             listOf(
                 "let*",
                 listOf(

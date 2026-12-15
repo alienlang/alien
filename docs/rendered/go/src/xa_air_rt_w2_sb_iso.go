@@ -1700,6 +1700,16 @@ func xaAirRtW2sGuardPart05() any {
 		[]any{alSym("u>"), alSym("nbytes"), 536870912},
 		[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), 0}},
 	}, []any{
+		alSym("impl"),
+		[]any{
+			alSym("apple"),
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_nur"}, 0},
+				[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), 0}},
+			},
+		},
+	}, []any{
 		alSym("let*"),
 		[]any{
 			[]any{

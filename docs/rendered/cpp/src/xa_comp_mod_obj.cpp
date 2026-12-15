@@ -742,6 +742,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         "rt_lib_init",
         "rt_lib_attach_tc",
         "rt_lib_thread_detach",
+        "rt_lib_thread_trim",
+        "rt_lib_exit_maybe_trim",
         "rt_lib_shutdown",
         "rt_lib_last_error",
         "rt_lib_init_globals_on_tc",
@@ -1307,8 +1309,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_append_fast(base, xa_be_a64_tramp_shared_helpers_os(lib_p, tgt_desc, lse_p));
     } else if (al_truthy(out_p) &&
       (!(al_eq(out_p, al_sym("size")))) &&
-      al_truthy(xa_obj_a64_ir_uses_bl_p(base, "__xa_a64_tramp_tc_save"))) {
-      return xa_append_fast(base, xa_be_a64_tramp_shared_helpers());
+      al_truthy(xa_obj_a64_ir_uses_bl_p(base, "__xa_a64_tramp_entry"))) {
+      return xa_append_fast(base, xa_be_a64_tramp_shared_helpers_o2(lib_p, tgt_desc, lse_p));
     } else {
       return base;
     }
@@ -1339,7 +1341,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+/// Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 [[nodiscard]] AlVal xa_obj_a64_emit_tramps_indexed(auto exps, auto lib_pfx, auto tgt_desc, auto fn_lbl_map, auto lib_p, auto idx, auto lse_p, auto acc) {
+  const auto out_p = (al_is_pair(exps) && (!al_truthy(xa_obj_leaf_short_catch_p(tgt_desc))));
   return xa_obj_a64_emit_tramps_indexed_loop(
     exps,
     lib_pfx,
@@ -1348,7 +1352,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     lib_p,
     idx,
     lse_p,
-    al_is_pair(exps),
+    out_p,
     acc
   );
 }
@@ -1356,7 +1360,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 [[nodiscard]] AlVal xa_obj_a64_emit_tramps_indexed_size(auto exps, auto lib_pfx, auto tgt_desc, auto fn_lbl_map, auto lib_p, auto idx, auto lse_p, auto size_p, auto acc) {
   const auto out_p = [&]() -> AlVal {
-    if (!al_is_pair(exps)) {
+    if ((!al_is_pair(exps)) || al_truthy(xa_obj_leaf_short_catch_p(tgt_desc))) {
       return nullptr;
     } else if (al_truthy(size_p)) {
       return al_sym("size");

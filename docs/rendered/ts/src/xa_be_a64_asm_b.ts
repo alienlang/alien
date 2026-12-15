@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5943,25 +5943,9 @@ export function xaBeA64TrampRestTcX9(specs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`). */
-export function xaBeA64TrampSharedHelpers(): unknown {
-  const specs = xaBeA64TrampTcSpecs();
-  const __th_1 = cons([sym("ret")], xaBeA64TrampSaveTcX9Body(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]]));
-  const __th_2 = cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1);
-  const __th_3 = xaBeA64TrampRestTcX9(specs, __th_2);
-  return reverse(__th_3);
-}
-
-/** Emit inline or outlined AArch64 15-slot TC save onto `acc`. */
+/** Emit inline AArch64 15-slot TC save onto `acc` (non-outlined `out-p=nil` callback/inline paths). */
 export function xaBeA64TrampSaveTcOpt(tcSpecs: unknown, base: unknown, outP: unknown, acc: unknown): unknown {
-  if (al_truthy(outP)) {
-    return cons(
-      [sym("bl"), "__xa_a64_tramp_tc_save"],
-      xaBeA64EmitAddOffOnto(9n, 31n, al_wrap((base + 288n)), 17n, acc)
-    );
-  } else {
-    return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc);
-  }
+  return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc);
 }
 
 /** Emit inline or outlined AArch64 15-slot TC restore onto `acc`. */

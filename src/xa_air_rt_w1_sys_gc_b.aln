@@ -228,8 +228,9 @@
 ;; nursery under budget pressure), drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and
 ;; lazily initialize the 2-gen old-gen on the first GC.
 (def- xa-air-rt-w1s-rt-gc-run-preamble-stmts (acr-pool-p)
-  (append
-    (if acr-pool-p
+  (cons '(impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (call-void "rt_gc_oom") (ret)))))
+    (append
+      (if acr-pool-p
       `((if (!= want_sz 0)
           (progn
             (store i64 (i64->ptr (+ tc 123000)) 0 0)
@@ -300,7 +301,7 @@
                         (>= (and fhd 4294967295) 64))
                   (set! maj_req 1)))))))
       (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)))
-    (list (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p))))
+    (list (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p)))))
 
 ;; Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
 (def- xa-air-rt-w1s-rt-gc-run-path-a-form ()
@@ -1514,6 +1515,7 @@
               (sys-void munmap te (- (+ os rr) te)))))))
     (routine "rt_gc_grow_for" ((nbytes i64)) -> ()
       (attrs noguard)
+      (impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (call-void "rt_gc_oom") (ret)))))
       (let* ((cur_s i64 (tc-load nursery-start))
              (cur_e i64 (tc-load nursery-end))
              (cur_hp i64 (hp-get))

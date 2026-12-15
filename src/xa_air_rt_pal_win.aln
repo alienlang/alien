@@ -1289,3 +1289,137 @@
 ;; external references of a Windows relocatable object.
 (def xa-air-rt-pal-win-import-names ()
   (xa-air-rt-pal-ext-names-loop (xa-air-rt-pal-win-routines) nil))
+
+;; Pure-OSS OS page-advising & Darwin paired `MADV_FREE_REUSABLE (7)` <-> `MADV_FREE_REUSE (8)` helpers.
+(def xa-air-rt-pal-darwin-reuse-routines ()
+  '(
+    ;; Inward-align `[lo, hi)` to 64 KiB and advise unused pages (`MADV_DONTNEED` Linux/Android, `MADV_FREE` Apple).
+    (routine "rt_pal_madvise_dontneed_inward" ((lo i64) (hi i64)) -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
+        (apple
+          (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
+            (if (or (u< a lo) (u<= b a)) (ret 0))
+            (let ((n i64 (- b a)))
+              (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
+        (portable
+          (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
+            (if (or (u< a lo) (u<= b a)) (ret 0))
+            (let ((n i64 (- b a)))
+              (if (== (sys madvise a n 4) 0) (ret n) (ret 0)))))))
+
+    ;; Region-tracked inward trim: Apple `slot_off!=0` tries `MADV_FREE_REUSABLE (7)` + records low addr in `TC+slot_off`
+    ;; for paired `MADV_FREE_REUSE (8)` on reuse, falling back to `MADV_FREE (5)`.
+    (routine "rt_pal_trim_region" ((tc i64) (slot_off i64) (lo i64) (hi i64)) -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
+        (apple
+          (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
+            (if (or (u< a lo) (u<= b a)) (ret 0))
+            (let ((n i64 (- b a)))
+              (if (and (!= slot_off 0) (== (trunc i32 (call-ext-raw "madvise" 0 a n 7)) 0))
+                (let* ((sp ptr (i64->ptr (+ tc slot_off))) (prev i64 (load i64 sp 0)))
+                  (if (or (== prev 0) (u< a prev)) (store i64 sp 0 a))
+                  (ret n)))
+              (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
+        (portable (tailcall "rt_pal_madvise_dontneed_inward" lo hi))))
+
+    ;; Apple XNU fail-closed paired `MADV_FREE_REUSE (8)` for `TC+slot_off`: clears slot ONLY after `madvise` returns 0.
+    (routine "rt_pal_darwin_reuse_slot" ((tc i64) (slot_off i64) (base i64) (end i64)) -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (apple
+          (let* ((sp ptr (i64->ptr (+ tc slot_off))) (rlo i64 (load i64 sp 0)))
+            (if (== rlo 0) (ret 0))
+            (let ((b i64 (and end -65536)))
+              (if (and (!= base 0) (u>= rlo base) (u< rlo b))
+                (if (== (trunc i32 (call-ext-raw "madvise" 0 rlo (- b rlo) 8)) 0)
+                  (progn (store i64 sp 0 0) (ret 0)))))
+            (ret -1)))
+        (portable (ret 0))))
+
+    ;; Restore Darwin nursery `TC+73776` via `MADV_FREE_REUSE (8)` and lift `hl` back to `nursery-end` on success.
+    (routine "rt_pal_darwin_reuse_nur" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let* ((tc i64 (tc-load base)) (rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
+            (if (== rlo 0) (ret 0))
+            (let ((ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)))
+              (if (!= (call "rt_pal_darwin_reuse_slot" tc 73776 ns ne) 0) (ret -1))
+              (if (== (hl-get) rlo) (hl-set ne)))
+            (ret 0)))
+        (portable (ret 0))))
+
+    ;; Restore Darwin old-gen tail `TC+73784` via `MADV_FREE_REUSE (8)` before advancing `old-bump`.
+    (routine "rt_pal_darwin_reuse_old" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let ((tc i64 (tc-load base)))
+            (if (!= (load i64 (i64->ptr (+ tc 73784)) 0) 0)
+              (ret (call "rt_pal_darwin_reuse_slot" tc 73784 (tc-load old-start) (tc-load old-end))))
+            (ret 0)))
+        (portable (ret 0))))
+
+    ;; Restore all tracked Darwin `MADV_FREE_REUSABLE` spans (`nursery`, `old`, `old-alt`); returns 0 iff all succeed.
+    (routine "rt_pal_darwin_reuse_all" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let ((tc i64 (tc-load base)) (err i64 0))
+            (if (!= (load i64 (i64->ptr (+ tc 73776)) 0) 0)
+              (if (!= (call "rt_pal_darwin_reuse_nur") 0) (set! err -1)))
+            (if (!= (load i64 (i64->ptr (+ tc 73784)) 0) 0)
+              (if (!= (call "rt_pal_darwin_reuse_slot" tc 73784 (tc-load old-start) (tc-load old-end)) 0) (set! err -1)))
+            (if (!= (load i64 (i64->ptr (+ tc 73792)) 0) 0)
+              (if (!= (call "rt_pal_darwin_reuse_slot" tc 73792 (and (tc-load old-alt-start) -2) (tc-load old-alt-end)) 0) (set! err -1)))
+            (ret err)))
+        (portable (ret 0))))))
+
+;; Pure-OSS C-FFI attached-thread RSS/VMA page trimming (`rt_lib_trim_tc_unused`, `rt_lib_thread_trim`).
+(def xa-air-rt-pal-lib-trim-routines ()
+  '(
+    ;; Trim unallocated `--lib` TC pages past `keep_floor` in active nursery & old-gen plus all of inactive `old-alt`.
+    (routine "rt_lib_trim_tc_unused" ((tc i64) (hp i64) (keep_floor i64)) -> (i64)
+      (attrs noguard no-tc)
+      (if (== tc 0) (ret 0))
+      (let ((tot i64 0)
+            (as0 i64 (load i64 (i64->ptr (+ tc 64)) 0)) (ae i64 (load i64 (i64->ptr (+ tc 72)) 0))
+            (os i64 (load i64 (i64->ptr (+ tc 40)) 0)) (oe i64 (load i64 (i64->ptr (+ tc 48)) 0))
+            (ob i64 (load i64 (i64->ptr (+ tc 56)) 0)) (ns i64 (load i64 (i64->ptr (+ tc 16)) 0))
+            (ne i64 (load i64 (i64->ptr (+ tc 24)) 0)) (adep i64 (load i64 (i64->ptr (+ tc 65496)) 0)))
+        (let ((as i64 (and as0 -2)))
+          (if (and (!= as 0) (u> ae as))
+            (set! tot (+ tot (call "rt_pal_trim_region" tc 73792 as ae)))))
+        (if (and (!= os 0) (u>= ob os) (u<= ob oe))
+          (let* ((ofl i64 (+ os keep_floor)) (olo i64 (if (and (u>= ofl os) (u> ofl ob)) ofl ob)))
+            (if (u> oe olo) (set! tot (+ tot (call "rt_pal_trim_region" tc 73784 olo oe))))))
+        (if (and (!= ns 0) (u>= hp ns) (u<= hp ne))
+          (let* ((nfl i64 (+ ns keep_floor)) (nlo i64 (if (and (u>= nfl ns) (u> nfl hp)) nfl hp))
+                 (nslot i64 (if (== adep 0) 73776 0)))
+            (if (u> ne nlo) (set! tot (+ tot (call "rt_pal_trim_region" tc nslot nlo ne))))))
+        (ret tot)))
+
+    ;; Public C-ABI `<pfx>alien_lib_thread_trim()`: trims unused pages of calling `--lib` TC past a 1 MiB warm floor.
+    (routine "rt_lib_thread_trim" () -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
+        (portable
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1) (ret -1))
+          (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
+                 (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
+            (if (== tc 0) (ret 0))
+            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)) (ret -1))
+            (let* ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0))
+                   (advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576)))
+              (impl
+                (apple
+                  (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))
+                        (shl i64 (load i64 (i64->ptr (+ tc 70024)) 0)))
+                    (if (and (!= rlo 0) (u>= rlo hp) (u< rlo shl))
+                      (store i64 (i64->ptr (+ tc 70024)) 0 rlo)))))
+              (ret advised))))))))

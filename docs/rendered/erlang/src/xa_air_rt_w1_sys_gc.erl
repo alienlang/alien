@@ -1059,12 +1059,20 @@ xa_air_rt_w1s_gc_arena_routines_part_03() ->
                 ],
                 [
                     'if',
-                    ['and', ['u<', se, ne], ['u<=', ['hp-get'], se], ['==', ['hl-get'], ne]],
+                    ['and', ['u<', se, ne], ['u<=', ['hp-get'], se]],
                     [
                         progn,
-                        ['tc-store', 'nursery-end', se],
-                        ['hl-set', se],
-                        [store, i64, ['i64->ptr', ['+', tc, 73768]], 0, 0]
+                        [impl, [apple, ['if', ['!=', [call, "rt_pal_darwin_reuse_nur"], 0], [ret]]]],
+                        [
+                            'if',
+                            ['==', ['hl-get'], ne],
+                            [
+                                progn,
+                                ['tc-store', 'nursery-end', se],
+                                ['hl-set', se],
+                                [store, i64, ['i64->ptr', ['+', tc, 73768]], 0, 0]
+                            ]
+                        ]
                     ],
                     [
                         'if',
@@ -1217,6 +1225,7 @@ xa_air_rt_w1s_gc_arena_routines_part_04() ->
                     [
                         'let*',
                         [[alt_s, i64, ['tc-load', 'old-alt-start']], [alt_e, i64, ['tc-load', 'old-alt-end']]],
+                        [impl, [apple, [store, i64, ['i64->ptr', ['+', ['tc-load', base], 73792]], 0, 0]]],
                         [
                             'if',
                             ['!=', ['and', alt_s, 1], 0],
@@ -1311,6 +1320,13 @@ xa_air_rt_w1s_gc_arena_routines_part_04() ->
                             ['set!', ob, ['tc-load', 'old-bump']],
                             ['set!', oe, ['tc-load', 'old-end']],
                             ['if', ['u>', ['+', ob, sz], oe], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]]
+                        ]
+                    ],
+                    [
+                        impl,
+                        [
+                            apple,
+                            ['if', ['!=', [call, "rt_pal_darwin_reuse_old"], 0], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]]
                         ]
                     ],
                     ['tc-store', 'old-bump', ['+', ob, sz]],
@@ -1412,6 +1428,16 @@ xa_air_rt_w1s_gc_arena_routines_part_04() ->
 % local
 xa_air_rt_w1s_gc_arena_routines_part_05() ->
     [[routine, "rt_w1s_arena_evac_val", [[v_i, i64], [a_s, i64], [a_e, i64]], '->', [i64], [attrs, noguard], [
+        impl,
+        [
+            apple,
+            [
+                'if',
+                ['!=', [call, "rt_pal_darwin_reuse_old"], 0],
+                [progn, ['call-void', "rt_gc_oom"], [ret, v_i]]
+            ]
+        ]
+    ], [
         'let*',
         [
             [tc, i64, ['tc-load', base]],
@@ -1878,6 +1904,7 @@ xa_air_rt_w1s_gc_arena_routines_part_07() ->
                     [
                         'let*',
                         [[alt_s, i64, ['tc-load', 'old-alt-start']], [alt_e, i64, ['tc-load', 'old-alt-end']]],
+                        [impl, [apple, [store, i64, ['i64->ptr', ['+', tc, 73792]], 0, 0]]],
                         [
                             'if',
                             ['!=', ['and', alt_s, 1], 0],
@@ -3974,19 +4001,20 @@ xa_air_rt_w1s_nursery_routines() ->
                 ],
                 [
                     'if',
-                    [
-                        'and',
-                        ['!=', rb, 0],
-                        ['==', ns, rb],
-                        ['!=', ['tc-load', sandbox], 2],
-                        ['==', ['hl-get'], ne],
-                        ['u<', ne, full]
-                    ],
+                    ['and', ['!=', rb, 0], ['==', ns, rb], ['!=', ['tc-load', sandbox], 2], ['u<', ne, full]],
                     [
                         progn,
-                        [store, i64, ['i64->ptr', ['+', ['tc-load', base], 73768]], 0, 0],
-                        ['tc-store', 'nursery-end', full],
-                        ['hl-set', full]
+                        [impl, [apple, ['if', ['!=', [call, "rt_pal_darwin_reuse_nur"], 0], [ret, ['hl-get']]]]],
+                        [
+                            'if',
+                            ['==', ['hl-get'], ne],
+                            [
+                                progn,
+                                [store, i64, ['i64->ptr', ['+', ['tc-load', base], 73768]], 0, 0],
+                                ['tc-store', 'nursery-end', full],
+                                ['hl-set', full]
+                            ]
+                        ]
                     ]
                 ],
                 [ret, ['hl-get']]
