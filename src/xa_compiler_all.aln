@@ -242620,9 +242620,10 @@ aI U2 ^ !aI0 xA8w
 
 ;; Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
 ;; of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
-;; `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
-;; state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
-;; parameter it feeds, leaving the stored state short of a fixpoint.
+;; `l.val.bits`/`h.refine` aliases), and the blocks into which some edge forwards such a key defined outside the edge's
+;; source (`ktgts`): that source (a latch forwarding rotated header parameters, `(jump h b a)`, a preheader forwarding an
+;; outer parameter) has no state of its own that changes, so it would otherwise never re-queue the target, leaving the
+;; stored state short of a fixpoint.
 (def xa-be-leaf-iv-dependents-ck (st b ck)
   (let* ((cfg (get st "cfg"))
          (s1 (xa-be-leaf-iv-ref-tgts (xa-be-leaf-iv-succs cfg b) nil))
@@ -242630,24 +242631,39 @@ aI U2 ^ !aI0 xA8w
          (kids (get st "kids")))
     (xa-append-fast (if (has kids b) (get kids b) nil) s2)))
 
-;; acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+;; acc plus every block indexed (`ktgts`) under a key of ck (changed keys are canonical: parameters by name, facts by
+;; their destination, and alias instructions record no facts).
 (def xa-be-leaf-iv-arg-tgts (st ck acc)
-  (if (null ck)
-    acc
-    (let ((k (xa-be-leaf-iv-ckey (get st "cfg") (car ck))) (kt (get st "ktgts")))
-      (xa-be-leaf-iv-arg-tgts st (cdr ck) (if (has kt k) (xa-append-fast (get kt k) acc) acc)))))
+  (let ((kt (get st "ktgts")))
+    (if (fx= (map-len kt) 0) acc (xa-be-leaf-iv-arg-tgts-k kt ck acc))))
+(def xa-be-leaf-iv-arg-tgts-k (kt ck acc)
+  (if (null ck) acc (xa-be-leaf-iv-arg-tgts-k kt (cdr ck) (if (has kt (car ck)) (xa-append-fast (get kt (car ck)) acc) acc))))
 
-;; Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
-(def xa-be-leaf-iv-ktgts (cfg b nb acc)
-  (if (fx>= b nb) acc (xa-be-leaf-iv-ktgts cfg (fx+ b 1) nb (xa-be-leaf-iv-ktgts-rs cfg (xa-be-leaf-iv-succs cfg b) acc))))
-(def xa-be-leaf-iv-ktgts-rs (cfg rs acc)
-  (if (null rs) acc (xa-be-leaf-iv-ktgts-rs cfg (cdr rs) (xa-be-leaf-iv-ktgts-as cfg (nth 2 (car rs)) (nth 1 (car rs)) acc))))
-(def xa-be-leaf-iv-ktgts-as (cfg as tgt acc)
-  (cond ((null as) acc)
-        ((and (pairp (car as)) (eq (car (car as)) 'var) (stringp (nth 1 (car as))))
-         (let* ((k (xa-be-leaf-iv-ckey cfg (nth 1 (car as)))) (cur (if (has acc k) (get acc k) nil)))
-           (xa-be-leaf-iv-ktgts-as cfg (cdr as) tgt (if (member tgt cur) acc (put acc k (cons tgt cur))))))
-        (t (xa-be-leaf-iv-ktgts-as cfg (cdr as) tgt acc))))
+;; Nonlocal edge-forwarding index: for every reachable block t with parameters (in RPO rpo, positions pos) and every
+;; reachable incoming edge (src slot args), each `var` argument whose congruence key k (`xa-be-leaf-iv-ckey`, so
+;; `h.refine` / `l.val.bits` aliases share their source's key) is defined outside src maps k to t. A value defined in
+;; src changes only with src's own facts, whose change re-queues src's successors; a nonlocal value (a dominator's,
+;; an outer loop header's parameter, a body value forwarded by a separate latch, a rotated header parameter) can grow
+;; while src's own state stays unchanged, so t must be re-queued directly. A back edge passing a parameter straight
+;; back into its own slot adds nothing and is skipped.
+(def xa-be-leaf-iv-ktgts (cfg pos rpo acc)
+  (if (null rpo)
+    acc
+    (let* ((tb (car rpo)) (ps (xa-air-blk-params (xa-air-v-blk-at (get cfg "blks") tb))))
+      (xa-be-leaf-iv-ktgts cfg pos (cdr rpo) (if (null ps) acc (xa-be-leaf-iv-ktgts-rs cfg pos tb ps (xa-be-leaf-iv-preds cfg tb) acc))))))
+(def xa-be-leaf-iv-ktgts-rs (cfg pos tb ps rs acc)
+  (cond ((null rs) acc)
+        ((has pos (nth 0 (car rs))) (xa-be-leaf-iv-ktgts-rs cfg pos tb ps (cdr rs) (xa-be-leaf-iv-ktgts-as cfg (nth 0 (car rs)) tb (nth 2 (car rs)) ps acc)))
+        (t (xa-be-leaf-iv-ktgts-rs cfg pos tb ps (cdr rs) acc))))
+(def xa-be-leaf-iv-ktgts-as (cfg src tb as ps acc)
+  (if (or (null as) (null ps))
+    acc
+    (let* ((o (car as))
+           (k (if (and (pairp o) (eq (car o) 'var) (stringp (nth 1 o))) (xa-be-leaf-iv-ckey cfg (nth 1 o)) nil))
+           (d (if k (xa-be-leaf-iv-def-blk cfg k) src))
+           (cur (if (and k (has acc k)) (get acc k) nil))
+           (add (and k (not (fx= d src)) (not (and (fx= d tb) (equal k (xa-air-v-param-name (car ps))))) (not (and (pairp cur) (fx= (car cur) tb))))))
+      (xa-be-leaf-iv-ktgts-as cfg src tb (cdr as) (cdr ps) (if add (put acc k (cons tb cur)) acc)))))
 
 ;; Targets of successor refs rs.
 (def xa-be-leaf-iv-ref-tgts (rs acc) (if (null rs) acc (xa-be-leaf-iv-ref-tgts (cdr rs) (cons (nth 1 (car rs)) acc))))
@@ -242824,11 +242840,12 @@ aI U2 ^ !aI0 xA8w
                  (cap (fx* nb (fx+ (fx* 7 (xa-be-leaf-iv-nparams (get cfg "blks") 0 nb 0)) 1)))
                  (ips (xa-be-leaf-iv-imp-seed-ps cfg seeds))
                  (ins (xa-be-leaf-iv-imp-seed-ns cfg ips))
+                 (lps (xa-be-leaf-iv-loops cfg rpo idom (map)))
                  (st0 (xa-be-leaf-iv-puts (map)
                         (list "cfg" cfg "rpo" rpo "pos" pos "idom" idom "seeds" seeds
-                              "loops" (xa-be-leaf-iv-loops cfg rpo idom (map)) "um" (map)
+                              "loops" lps "um" (map)
                               "kuses" (xa-be-leaf-iv-kuses cfg (map-keys (get cfg "uses")) (get cfg "uses") (map))
-                              "ktgts" (xa-be-leaf-iv-ktgts cfg 0 nb (map))
+                              "ktgts" (xa-be-leaf-iv-ktgts cfg pos rpo (map))
                               "kids" (xa-be-leaf-iv-kids rpo idom (map))
                               "imp-ps" ips "imp-ns" ins "imp" (map)
                               "vals" (map) "bc" (map) "env" (map) "eenv" (map) "reach" (map) "grow" (map) "vis" (map) "ef" (map))))

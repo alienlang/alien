@@ -381,6 +381,16 @@ int main(int argc, char **argv) {
   for (int32_t n = 0; n <= 9; n++) CHECK(rst(rb4, &o32, n) == rb4[n >= 1 && n <= 7 ? n - 1 : 7]);
   CHECK(ra4(rb4, 0) == -1 && rst(rb4, NULL, 1) == -1);
 
+  fnpi2_t nsum = (fnpi2_t)coff_find(&img, "w4e_nest_sum");
+  fnp1u_t scan = (fnp1u_t)coff_find(&img, "w4e_scan");
+  CHECK(nsum && scan);
+  static uint8_t nb[64];
+  for (int i = 0; i < 64; i++) nb[i] = (uint8_t)(i * 7 + 3);
+  for (int32_t m = 0; m <= 64; m += 9) { int64_t r = 0; for (int32_t j = 0; j < m; j++) r += nb[j]; CHECK(nsum(nb, m) == r * m); }
+  CHECK(nsum(nb, 65) == -1 && nsum(NULL, 3) == -1);
+  uint8_t z[2] = {0, 5};
+  CHECK(scan(z) == 0 && (int64_t)scan(NULL) == -1);
+
   printf("W4E_WIN64_OK\n");
   return 0;
 }
