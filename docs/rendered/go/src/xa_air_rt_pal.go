@@ -9362,10 +9362,78 @@ func xaAirRtPalMutBytesWrite() any {
 											},
 										},
 										[]any{
-											alSym("memcpy"),
-											[]any{alSym("i64->ptr"), alSym("dp")},
-											[]any{alSym("i64->ptr"), alSym("sp")},
-											alSym("cnt"),
+											alSym("progn"),
+											[]any{
+												alSym("if"),
+												[]any{alSym("u<="), alSym("cnt"), 64},
+												[]any{
+													alSym("impl"),
+													[]any{
+														alSym("x86-64"),
+														[]any{
+															alSym("tailcall"),
+															"rt_w1f_u8_copy_short",
+															alSym("v"),
+															alSym("dp"),
+															alSym("sp"),
+															alSym("cnt"),
+														},
+													},
+													[]any{
+														alSym("aarch64"),
+														[]any{
+															alSym("tailcall"),
+															"rt_w1f_u8_copy_short",
+															alSym("v"),
+															alSym("dp"),
+															alSym("sp"),
+															alSym("cnt"),
+														},
+													},
+													[]any{alSym("portable"), []any{alSym("progn")}},
+												},
+												[]any{
+													alSym("if"),
+													[]any{
+														alSym("or"),
+														[]any{alSym("u>"), alSym("dp"), alSym("sp")},
+														[]any{alSym("u>="), []any{alSym("-"), alSym("sp"), alSym("dp")}, alSym("cnt")},
+														[]any{alSym("u>="), []any{alSym("-"), alSym("sp"), alSym("dp")}, 128},
+													},
+													[]any{
+														alSym("impl"),
+														[]any{
+															alSym("x86-64"),
+															[]any{
+																alSym("tailcall"),
+																"rt_w1f_u8_copy_avx_ret",
+																alSym("v"),
+																alSym("dp"),
+																alSym("sp"),
+																alSym("cnt"),
+															},
+														},
+														[]any{
+															alSym("aarch64"),
+															[]any{
+																alSym("tailcall"),
+																"rt_w1f_u8_copy_avx_ret",
+																alSym("v"),
+																alSym("dp"),
+																alSym("sp"),
+																alSym("cnt"),
+															},
+														},
+														[]any{alSym("portable"), []any{alSym("progn")}},
+													},
+												},
+											},
+											[]any{
+												alSym("memcpy"),
+												[]any{alSym("i64->ptr"), alSym("dp")},
+												[]any{alSym("i64->ptr"), alSym("sp")},
+												alSym("cnt"),
+											},
 										},
 									},
 								},
@@ -10826,13 +10894,47 @@ func xaAirRtPalFfiBufVecs() any {
 													[]any{
 														alSym("impl"),
 														[]any{
+															alSym("x86-64"),
+															[]any{
+																alSym("if"),
+																[]any{alSym("u<="), alSym("nb"), 64},
+																[]any{
+																	alSym("tailcall"),
+																	"rt_w1f_u8_copy_short",
+																	[]any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}},
+																	[]any{alSym("+"), alSym("cur"), 16},
+																	alSym("p"),
+																	alSym("nb"),
+																},
+																[]any{
+																	alSym("if"),
+																	[]any{alSym("u<="), alSym("nb"), 2048},
+																	[]any{alSym("tailcall"), "rt_w1f_u8_copy_avx_ret", []any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}}, []any{alSym("+"), alSym("cur"), 16}, alSym("p"), alSym("nb")},
+																	[]any{alSym("memcpy"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("cur"), 16}}, []any{alSym("i64->ptr"), alSym("p")}, alSym("nb")},
+																},
+															},
+														},
+														[]any{
 															alSym("aarch64"),
 															[]any{
-																alSym("call"),
-																"rt_ffi_memcpy_raw",
-																[]any{alSym("+"), alSym("cur"), 16},
-																alSym("p"),
-																alSym("nb"),
+																alSym("if"),
+																[]any{alSym("u<="), alSym("nb"), 64},
+																[]any{
+																	alSym("tailcall"),
+																	"rt_w1f_u8_copy_short",
+																	[]any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}},
+																	[]any{alSym("+"), alSym("cur"), 16},
+																	alSym("p"),
+																	alSym("nb"),
+																},
+																[]any{
+																	alSym("tailcall"),
+																	"rt_w1f_u8_copy_avx_ret",
+																	[]any{alSym("i64->val"), []any{alSym("or"), alSym("cur"), 5}},
+																	[]any{alSym("+"), alSym("cur"), 16},
+																	alSym("p"),
+																	alSym("nb"),
+																},
 															},
 														},
 														[]any{

@@ -4440,19 +4440,31 @@ xa_air_rt_w1d_pvec_part_19() ->
                         ]
                     ],
                     [
-                        impl,
+                        'let',
+                        [[dp, i64, ['+', ['+', vw, 11], i]], [sp, i64, ['+', ws, 14]]],
                         [
-                            'x86-64',
+                            impl,
                             [
-                                'if',
-                                ['u<=', n, 64],
-                                [tailcall, "rt_w1f_u8_copy_short", ['i64->val', vw], ['+', ['+', vw, 11], i], ['+', ws, 14], n]
-                            ]
-                        ],
-                        [portable, [progn]]
-                    ],
-                    [memcpy, ['i64->ptr', ['+', ['+', vw, 11], i]], ['i64->ptr', ['+', ws, 14]], n],
-                    [ret, ['i64->val', vw]]
+                                'x86-64',
+                                [
+                                    'if',
+                                    ['u<=', n, 64],
+                                    [tailcall, "rt_w1f_u8_copy_short", ['i64->val', vw], dp, sp, n],
+                                    [tailcall, "rt_w1f_u8_copy_avx_ret", ['i64->val', vw], dp, sp, n]
+                                ]
+                            ],
+                            [
+                                aarch64,
+                                [
+                                    'if',
+                                    ['u<=', n, 64],
+                                    [tailcall, "rt_w1f_u8_copy_short", ['i64->val', vw], dp, sp, n],
+                                    [tailcall, "rt_w1f_u8_copy_avx_ret", ['i64->val', vw], dp, sp, n]
+                                ]
+                            ],
+                            [portable, [progn, [memcpy, ['i64->ptr', dp], ['i64->ptr', sp], n], [ret, ['i64->val', vw]]]]
+                        ]
+                    ]
                 ]
             ]
         ],
