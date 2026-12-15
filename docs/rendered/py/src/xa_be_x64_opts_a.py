@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 164 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -114,6 +114,34 @@ def xa_be_x64_lv_call_use_mask(tgt, call_arity_m):
     else:
         return 14327
 
+# True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`).
+def xa_be_x64_lv_has_lcall_p(xs, has59: bool, hasll: bool) -> bool:
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 9) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+            return True
+        elif al_num_eq(op, 59):
+            if al_truthy(hasll):
+                return True
+            else:
+                return xa_be_x64_lv_has_lcall_p(tail(xs), True, hasll)
+        elif ((al_num_eq(op, 15) or al_num_eq(op, 16)) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(2, ins)))):
+            if al_truthy(has59):
+                return True
+            else:
+                return xa_be_x64_lv_has_lcall_p(tail(xs), has59, True)
+        elif (al_num_eq(op, 47) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))):
+            if al_truthy(has59):
+                return True
+            else:
+                return xa_be_x64_lv_has_lcall_p(tail(xs), has59, True)
+        else:
+            return xa_be_x64_lv_has_lcall_p(tail(xs), has59, hasll)
+
 # A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero.
 def xa_be_x64_lv_get(live_in, bid):
     v = al_vec_ref(live_in, bid)
@@ -158,10 +186,15 @@ def xa_be_x64_lv_step(ins, live: int, lbl_to_bid, live_in_m, call_arity_m, ret_m
             return 65535
         elif al_equal(tgt, "rt_x64_wr_slow"):
             return ((live & 62463) | 1040)
+        elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+            return 131071
         else:
             return ((live & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)))
     elif al_equal(__xar_case_k, 59):
-        return ((live & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63)))))
+        if al_num_eq(ret_mask, 131071):
+            return 131071
+        else:
+            return ((live & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63)))))
     elif al_equal(__xar_case_k, 1):
         return ((live & (131071 ^ al_wrap((1 << (head(tail(ins)) & 63))))) | al_wrap((1 << (nth(2, ins) & 63))))
     elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261):
@@ -258,7 +291,7 @@ def xa_be_x64_lv_step(ins, live: int, lbl_to_bid, live_in_m, call_arity_m, ret_m
 
 # Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 # Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-def xa_be_x64_lv_body_ud(rev_body, u: int, k: int, call_arity_m):
+def xa_be_x64_lv_body_ud(rev_body, u: int, k: int, call_arity_m, lcall_p: bool):
     if (rev_body is None):
         return (u | al_wrap((k << 17)))
     else:
@@ -269,110 +302,115 @@ def xa_be_x64_lv_body_ud(rev_body, u: int, k: int, call_arity_m):
         if al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
             return cons((u | al_wrap((k << 17))), rev_body)
         elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 198) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208) or al_equal(__xar_case_k, 209) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226) or al_equal(__xar_case_k, 262) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 265) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 270) or al_equal(__xar_case_k, 273) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275) or al_equal(__xar_case_k, 276):
-            return xa_be_x64_lv_body_ud(rem, u, k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, u, k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 9):
             tgt = head(tail(ins))
             if al_equal(tgt, "rt_tail_guard_chk"):
-                return xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m, lcall_p)
             elif al_equal(tgt, "rt_x64_wr_slow"):
-                return xa_be_x64_lv_body_ud(rem, ((u & 62463) | 1040), (k | 68608), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, ((u & 62463) | 1040), (k | 68608), call_arity_m, lcall_p)
+            elif al_truthy(xa_be_x64_peep_local_lbl_p(tgt)):
+                return xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m, lcall_p)
             else:
-                return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 59):
-            return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 69575), call_arity_m)
+            if al_truthy(lcall_p):
+                return xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m, lcall_p)
+            else:
+                return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 69575), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261):
             db = al_wrap((1 << (head(tail(ins)) & 63)))
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73):
-            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272):
             db = al_wrap((1 << (head(tail(ins)) & 63)))
-            return xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13):
-            return xa_be_x64_lv_body_ud(rem, ((u & 65535) | al_wrap((1 << (head(tail(ins)) & 63)))), (k | 65536), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & 65535) | al_wrap((1 << (head(tail(ins)) & 63)))), (k | 65536), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 266):
             db = al_wrap((1 << (head(tail(ins)) & 63)))
             if al_truthy(xa_peep_nop_p(ins)):
-                return xa_be_x64_lv_body_ud(rem, (u | db), k, call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, (u | db), k, call_arity_m, lcall_p)
             else:
-                return xa_be_x64_lv_body_ud(rem, ((u & 65535) | db), (k | 65536), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, ((u & 65535) | db), (k | 65536), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92):
-            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 18):
-            return xa_be_x64_lv_body_ud(rem, (u | (16 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (16 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 19):
             db = al_wrap((1 << (head(tail(ins)) & 63)))
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | 16), (k | db), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | 16), (k | db), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 20):
-            return xa_be_x64_lv_body_ud(rem, (u | 16), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | 16), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 28):
-            return xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), (k | 65536), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), (k | 65536), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 263):
-            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 163):
             d = head(tail(ins))
             s = nth(2, ins)
             if al_num_eq(d, s):
                 db = (65536 | al_wrap((1 << (d & 63))))
-                return xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, (u & (131071 ^ db)), (k | db), call_arity_m, lcall_p)
             else:
-                return xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63))))), (k | 65536), call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, ((u & 65535) | (al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63))))), (k | 65536), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
-            return xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207):
-            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 141):
             d = head(tail(ins))
             if (pairp(rem) and al_num_eq(head(head(rem)), 140) and al_num_eq(nth(2, head(rem)), d)):
                 db = al_wrap((1 << (d & 63)))
-                return xa_be_x64_lv_body_ud(tail(rem), ((u & (131071 ^ db)) | 65536), (k | db), call_arity_m)
+                return xa_be_x64_lv_body_ud(tail(rem), ((u & (131071 ^ db)) | 65536), (k | db), call_arity_m, lcall_p)
             else:
-                return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (d & 63)))), k, call_arity_m)
+                return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (d & 63)))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 151):
-            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 37):
-            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
             db = al_wrap((1 << (head(tail(ins)) & 63)))
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), (k | db), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), (k | db), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 248):
-            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 52):
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 4)) | 1), (k | 4), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 4)) | 1), (k | 4), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55):
-            return xa_be_x64_lv_body_ud(rem, (u | 194), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | 194), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
-            return xa_be_x64_lv_body_ud(rem, (u | 131), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | 131), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 67):
-            return xa_be_x64_lv_body_ud(rem, (u | (2 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (2 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64):
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 5)) | (1 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 5), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ 5)) | (1 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 5), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 238):
-            return xa_be_x64_lv_body_ud(rem, (u | (5 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (5 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 68):
-            return xa_be_x64_lv_body_ud(rem, (u & (131071 ^ 5)), (k | 5), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u & (131071 ^ 5)), (k | 5), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 69):
             db = (65536 | al_wrap((1 << (head(tail(ins)) & 63))))
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 74):
-            return xa_be_x64_lv_body_ud(rem, ((u & 65535) | (1 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), (k | 65536), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & 65535) | (1 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), (k | 65536), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 76):
-            return xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 140):
-            return xa_be_x64_lv_body_ud(rem, (u | (65536 | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (65536 | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 145):
             db = al_wrap((1 << (nth(2, ins) & 63)))
-            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(3, ins) & 63)))), (k | db), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(3, ins) & 63)))), (k | db), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 91):
-            return xa_be_x64_lv_body_ud(rem, (u & 65535), (k | 65536), call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u & 65535), (k | 65536), call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
-            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210):
-            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m, lcall_p)
         elif al_equal(__xar_case_k, 211):
-            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
         else:
-            return xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m)
+            return xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m, lcall_p)
 
 # Split a flat x86-64 IR list into basic blocks at labels and unconditional terminators (keeping mid-block jccs
 # inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
@@ -423,8 +461,8 @@ def xa_be_x64_lv_split(xs, ref_m, cold_first, bid: int, cur_lbls, cur_rev, cur_j
 # Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 # The segments are consumed backwards, in the same order as the original instruction transfers.
 # local
-def xa_be_x64_lv_jcc_segments(rev_body, lbl_to_bid, call_arity_m, acc):
-    uk = xa_be_x64_lv_body_ud(rev_body, 0, 0, call_arity_m)
+def xa_be_x64_lv_jcc_segments(rev_body, lbl_to_bid, call_arity_m, lcall_p, acc):
+    uk = xa_be_x64_lv_body_ud(rev_body, 0, 0, call_arity_m, lcall_p)
     if (not pairp(uk)):
         return cons(uk, reverse(acc))
     else:
@@ -432,27 +470,28 @@ def xa_be_x64_lv_jcc_segments(rev_body, lbl_to_bid, call_arity_m, acc):
         tgt = nth(2, head(rest))
         bid = lbl_to_bid.get(tgt)
         edge = ((-12337 if al_equal(tgt, "rt_sb_stack_err") else -65536) if (bid is None) else bid)
-        return xa_be_x64_lv_jcc_segments(tail(rest), lbl_to_bid, call_arity_m, cons(cons(head(uk), edge), acc))
+        return xa_be_x64_lv_jcc_segments(tail(rest), lbl_to_bid, call_arity_m, lcall_p, cons(cons(head(uk), edge), acc))
 
 # Prepare the terminal transfer and the ordered straight-line summaries of a block with internal branches.
 # local
 def xa_be_x64_lv_prep_jcc(rev_insts, lbl_to_bid, call_arity_m, ret_mask):
     ins = head(rev_insts)
     op = head(ins)
+    lcall_p = al_bool(al_num_eq(ret_mask, 131071))
     __xar_case_k = op
     if al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
         tgt = head(tail(ins))
         bid = lbl_to_bid.get(tgt)
-        segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, None)
+        segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, lcall_p, None)
         if (bid is None):
             return [head(segs), 3, ((ret_mask & 49160) | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)), tail(segs)]
         else:
             return [head(segs), 2, bid, tail(segs)]
     elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 60):
-        segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, None)
+        segs = xa_be_x64_lv_jcc_segments(tail(rev_insts), lbl_to_bid, call_arity_m, lcall_p, None)
         return [head(segs), 3, (ret_mask if al_num_eq(op, 21) else 65535), tail(segs)]
     else:
-        segs = xa_be_x64_lv_jcc_segments(rev_insts, lbl_to_bid, call_arity_m, None)
+        segs = xa_be_x64_lv_jcc_segments(rev_insts, lbl_to_bid, call_arity_m, lcall_p, None)
         return [head(segs), 0, 0, tail(segs)]
 
 # Precompute body and terminal transfers once so the sweeps visit only blocks and conditional edges.
@@ -464,6 +503,7 @@ def xa_be_x64_lv_prep_blks(blks_list, lbl_to_bid, call_arity_m, ret_mask, acc):
         rev_insts = b[2]
         ft_p = b[3]
         has_jcc = b[4]
+        lcall_p = al_bool(al_num_eq(ret_mask, 131071))
         if al_truthy(has_jcc):
             summary = xa_be_x64_lv_prep_jcc(rev_insts, lbl_to_bid, call_arity_m, ret_mask)
             uk = head(summary)
@@ -474,7 +514,7 @@ def xa_be_x64_lv_prep_blks(blks_list, lbl_to_bid, call_arity_m, ret_mask, acc):
             if (al_num_eq(lop, 7) or al_num_eq(lop, 8)):
                 tgt = nth(1, last_ins)
                 tbid = lbl_to_bid.get(tgt)
-                uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m)
+                uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m, lcall_p)
                 if (not (tbid is None)):
                     return xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons([b[0], b[1], rev_insts, None, (uk & 131071), (uk >> 17), 2, tbid], acc))
                 else:
@@ -492,13 +532,13 @@ def xa_be_x64_lv_prep_blks(blks_list, lbl_to_bid, call_arity_m, ret_mask, acc):
                         acc
                     ))
             elif al_num_eq(lop, 21):
-                uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m)
+                uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m, lcall_p)
                 return xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons([b[0], b[1], rev_insts, None, (uk & 131071), (uk >> 17), 3, ret_mask], acc))
             elif al_num_eq(lop, 60):
-                uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m)
+                uk = xa_be_x64_lv_body_ud(tail(rev_insts), 0, 0, call_arity_m, lcall_p)
                 return xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons([b[0], b[1], rev_insts, None, (uk & 131071), (uk >> 17), 3, 65535], acc))
             else:
-                uk = xa_be_x64_lv_body_ud(rev_insts, 0, 0, call_arity_m)
+                uk = xa_be_x64_lv_body_ud(rev_insts, 0, 0, call_arity_m, lcall_p)
                 return xa_be_x64_lv_prep_blks(tail(blks_list), lbl_to_bid, call_arity_m, ret_mask, cons([b[0], b[1], rev_insts, ft_p, (uk & 131071), (uk >> 17), 0, 0], acc))
 
 # Apply the precomputed straight-line transfer after the terminator or the last internal edge.
@@ -2278,7 +2318,7 @@ def xa_be_x64_liveness_opt_r3(ir_list, ref_m, cold_first, call_arity_m, safe_slo
         sp = xa_be_x64_lv_split(ir0, ref0, cold_first, 0, None, None, None, mv_ret_p, None, {})
         blks_raw = nth(0, sp)
         lbl_to_bid = nth(1, sp)
-        ret_mask = (61759 if al_truthy(nth(2, sp)) else 61497)
+        ret_mask = (131071 if al_truthy(xa_be_x64_lv_has_lcall_p(ir0, None, None)) else (61759 if al_truthy(nth(2, sp)) else 61497))
         if (blks_raw is None):
             return ir0
         elif ((tail(blks_raw) is None) and (not al_truthy(al_at(head(blks_raw), 4)))):
@@ -5178,7 +5218,7 @@ def xa_be_x64_avx2_vec_wrap(pair, air_fn, fr):
         sp = xa_be_x64_lv_split(ir, ref_m, None, 0, None, None, None, mv_ret_p, None, {})
         blks_raw = nth(0, sp)
         lbl_to_bid = nth(1, sp)
-        ret_mask = (61759 if al_truthy(nth(2, sp)) else 61497)
+        ret_mask = (131071 if al_truthy(xa_be_x64_lv_has_lcall_p(ir, None, None)) else (61759 if al_truthy(nth(2, sp)) else 61497))
         if (blks_raw is None):
             return pair
         else:

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 29 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -575,6 +575,16 @@ function xaireTests25Harden(acc: XaaeStList): XaaeStList {
   return xaireStCheck("70p.simd_shr_bigneg_trap", mUb4, "main", null, 500n, null, sym("trap"), "type", __th_16);
 }
 
+/** Regression tests for Wave S1 `rt_b_str_eq` specialized string equality (equal, unequal, and non-string type trap). */
+/** @caps (!io !try) */
+export function xaireTests26StrEq(acc: XaaeStList): XaaeStList {
+  const mEq = "(air-module m (data s1 string \"alpha\") (data s2 string \"alpha\") (data s3 string \"beta\") (func main () -> (val val) (block entry () (= a (h.const (data s1))) (= b (h.const (data s2))) (= c (h.const (data s3))) (= r1 (call.rt (sym rt_b_str_eq) a b)) (= r2 (call.rt (sym rt_b_str_eq) a c)) (ret r1 r2))))";
+  const mBad = "(air-module m (data s1 string \"alpha\") (func main () -> (val) (block entry () (= a (h.const (data s1))) (= n (h.const 42)) (= r (call.rt (sym rt_b_str_eq) a n)) (ret r))))";
+  const __th_1 = acc;
+  const __th_2 = xaireStCheck("71a.rt_b_str_eq_vals", mEq, "main", null, 500n, null, sym("done"), "(values t nil)", __th_1);
+  return xaireStCheck("71b.rt_b_str_eq_type_trap", mBad, "main", null, 500n, null, sym("trap"), "type", __th_2);
+}
+
 /**
  * Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
  * fact-check, and privileged-op regression suite.
@@ -607,7 +617,8 @@ export function xaireRunAllSelfTests(): XaaeStList {
   const __th_24 = xaireTests23Vred(__th_23);
   const __th_25 = xaireTests24WordRt(__th_24);
   const __th_26 = xaireTests25Harden(__th_25);
-  return reverse(__th_26);
+  const __th_27 = xaireTests26StrEq(__th_26);
+  return reverse(__th_27);
 }
 
 /** Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations. */

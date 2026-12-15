@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1382,7 +1382,7 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             al_equal(head(t2), "uv") and
             (al_truthy(xa_gtyp_ja_p(xa_gtyp_deref_raw(head(pr), subst))) or
                 al_truthy(xa_gtyp_ea_p(xa_gtyp_deref_raw(head(pr), subst))))):
-            return xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_gtyp_deref_raw(head(pr), subst), subst), n)
+            return xa_gtyp_unify_loop_n(rem, xa_gtyp_bind_ja_safe(nth(1, t2), xa_gtyp_deref_raw(head(pr), subst), subst), n)
         elif ((t1 is None) and pairp(t2) and (not al_equal(head(t2), "eff"))):
             return xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(tail(pr), subst), n)
         elif (al_equal(t2, "__err__") and pairp(t1) and al_equal(head(t1), "uv")):
@@ -2607,6 +2607,19 @@ def xa_gtyp_pid_split_p(d1, d2, subst):
         else None
     )
 
+# Binds open unification variable `uid` to join/explicit-any provenance `t1`, collapsing self-referential `"ja"` to
+# `("ja" 'over)` so join provenance can never install a cyclic substitution.
+def xa_gtyp_bind_ja_safe(uid, t1, subst):
+    return xa_avl_put(
+        xa_gtyp_uv_key(uid),
+        (
+            ["ja", sym("over")]
+            if (al_truthy(xa_gtyp_ja_p(t1)) and al_truthy(xa_gtyp_occurs_p(uid, [t1], subst)))
+            else t1
+        ),
+        subst
+    )
+
 # Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 # an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 def xa_gtyp_unify_one(t1, t2, dyn):
@@ -2615,7 +2628,7 @@ def xa_gtyp_unify_one(t1, t2, dyn):
     a2 = (True if (t2 is None) else al_or(xa_gtyp_ja_p(t2), lambda: xa_gtyp_ea_p(t2)))
     d2 = (xa_gtyp_deref_raw(t2, head(dyn)) if al_truthy(p1) else None)
     if (al_truthy(p1) and al_truthy(xa_gtyp_open_uv_p(d2))):
-        return cons(True, cons(xa_avl_put(xa_gtyp_uv_key(nth(1, d2)), t1, head(dyn)), tail(dyn)))
+        return cons(True, cons(xa_gtyp_bind_ja_safe(nth(1, d2), t1, head(dyn)), tail(dyn)))
     elif (al_truthy(a1) and
         al_truthy(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn))))):
         return cons(None, dyn)
@@ -3086,8 +3099,30 @@ def xa_gtyp_join_eff(e1, e2):
     else:
         return ["eff", (nth(1, e1) | nth(1, e2)), xa_fncap_union_caps(nth(2, e1), nth(2, e2))]
 
-# Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens 1-element
-# `("g" "pair" (A "nil"))` to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
+# Element type `el` when `t0` is a homogeneous proper pair-spine ending in `"nil"` or `("g" "list" (el))`, else nil.
+# local
+def xa_gtyp_proper_pair_elem_loop(t0, el, n):
+    if (n > 64):
+        return None
+    elif al_equal(t0, "nil"):
+        return el
+    elif (pairp(t0) and
+        al_equal(head(t0), "g") and
+        al_equal(nth(1, t0), "list") and
+        al_num_eq(xa_list_len(nth(2, t0)), 1) and
+        al_equal(head(nth(2, t0)), el)):
+        return el
+    elif (pairp(t0) and
+        al_equal(head(t0), "g") and
+        al_equal(nth(1, t0), "pair") and
+        al_num_eq(xa_list_len(nth(2, t0)), 2) and
+        al_equal(nth(0, nth(2, t0)), el)):
+        return xa_gtyp_proper_pair_elem_loop(nth(1, nth(2, t0)), el, al_wrap((n + 1)))
+    else:
+        return None
+
+# Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens homogeneous proper
+# pair-spines to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
 def xa_gtyp_join_nil_with(t0, strict_p):
     if (al_equal(t0, "nil") or al_equal(t0, "bool") or al_equal(t0, "list")):
         return t0
@@ -3104,6 +3139,24 @@ def xa_gtyp_join_nil_with(t0, strict_p):
         return ["g", "list", [nth(0, nth(2, t0))]]
     elif al_truthy(strict_p):
         return xa_gtyp_mk_opt(t0)
+    elif (pairp(t0) and
+        al_equal(head(t0), "g") and
+        al_equal(nth(1, t0), "pair") and
+        al_num_eq(xa_list_len(nth(2, t0)), 2) and
+        al_truthy((
+            lambda el:
+                (
+                    al_bool((not (el is None))) and
+                    (
+                        al_bool((xa_gtyp_ja_p(el) is None)) and
+                        (
+                            al_bool((xa_gtyp_ea_p(el) is None)) and
+                            al_bool((not (xa_gtyp_proper_pair_elem_loop(nth(1, nth(2, t0)), el, 0) is None)))
+                        )
+                    )
+                )
+        )(nth(0, nth(2, t0))))):
+        return ["g", "list", [nth(0, nth(2, t0))]]
     else:
         return None
 

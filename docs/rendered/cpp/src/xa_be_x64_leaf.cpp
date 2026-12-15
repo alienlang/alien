@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 205 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6175,7 +6175,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       const auto nm = xa_air_v_op_arg1(o);
       const auto s = al_if(al_is_str(nm), [&]() { return nm; }, [&]() { return al_str(nm); });
       if (al_truthy(xa_be_x64_fpx_private_label_p(s)) ||
-        (al_truthy(p) && al_truthy(xa_sb_get_val(s, p)))) {
+        (al_truthy(p) &&
+          (al_truthy(xa_sb_get_val(s, p)) || ((!al_is_str(nm)) && al_truthy(xa_sb_get_val(nm, p)))))) {
         return true;
       } else {
         return xa_be_x64_fpx_args_priv_p(al_tail(args), rem, p);
@@ -6193,13 +6194,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       }
     } else if (al_eq(tag, al_sym("sw-arm"))) {
       const auto br = xa_air_v_op_arg2(o);
-      const auto a2 = al_if((al_is_pair(br) && al_eq(al_head(br), al_sym("blk-ref"))), [&]() { return xa_air_v_op_arg2(br); }, [&]() { return nullptr; });
-      if (al_is_pair(a2)) {
-        return xa_be_x64_fpx_args_priv_p(
-          a2,
-          al_if(al_is_pair(al_tail(args)), [&]() { return al_cons(al_tail(args), rem); }, [&]() { return rem; }),
-          p
-        );
+      if (al_is_pair(br) && al_eq(al_head(br), al_sym("blk-ref"))) {
+        const auto a2 = xa_air_v_op_arg2(br);
+        if (al_is_pair(a2)) {
+          return xa_be_x64_fpx_args_priv_p(
+            a2,
+            al_if(al_is_pair(al_tail(args)), [&]() { return al_cons(al_tail(args), rem); }, [&]() { return rem; }),
+            p
+          );
+        } else {
+          return xa_be_x64_fpx_args_priv_p(al_tail(args), rem, p);
+        }
+      } else if (al_is_pair(br)) {
+        return xa_be_x64_fpx_args_priv_p(al_cons(br, al_tail(args)), rem, p);
       } else {
         return xa_be_x64_fpx_args_priv_p(al_tail(args), rem, p);
       }
@@ -6207,6 +6214,26 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return xa_be_x64_fpx_args_priv_p(al_tail(args), rem, p);
     }
   }
+}
+
+/// True when `call.rt` or `tailcall.rt` carries a non-`imm-sym` callee (`imm-str`, bare string, or symbol) naming a private `rt_*` or `p` key.
+// local
+[[nodiscard]] bool xa_be_x64_fpx_rt_callee_priv_p(auto op, auto args, auto p) {
+  return ((al_equal(op, "call.rt") || al_equal(op, "tailcall.rt")) &&
+    al_truthy([&]() -> AlVal {
+      const auto cn = xa_air_v_callee_name(args);
+      return al_and(
+        al_is_str(cn),
+        [&]() -> AlVal {
+          return al_or(
+            xa_be_x64_fpx_private_label_p(cn),
+            [&]() -> AlVal {
+              return al_and(p, [&]() -> AlVal { return xa_sb_get_val(cn, p); });
+            }
+          );
+        }
+      );
+    }()));
 }
 
 /// True when `op` can trigger FP feature legalization or cached-flag folding.
@@ -6238,14 +6265,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, `p` key, or list fixture exists.
 // local
 [[nodiscard]] bool xa_be_x64_fpx_user_needs_p(auto bs, int64_t b, int64_t nb, auto is, int64_t i, int64_t ni, auto p) {
   if (i < ni) {
     const auto in = al_vec_ref(is, i);
     const auto op = xa_air_inst_op(in);
+    const auto as = xa_air_inst_args(in);
     if (al_truthy(xa_be_x64_fpx_op_interesting_p(op)) ||
-      xa_be_x64_fpx_args_priv_p(xa_air_inst_args(in), nullptr, p)) {
+      (al_is_pair(as) &&
+        al_truthy([&]() -> AlVal {
+          const auto a0 = al_head(as);
+          return ((!al_is_pair(a0)) || al_eq(al_head(a0), al_sym("imm-str")));
+        }()) &&
+        xa_be_x64_fpx_rt_callee_priv_p(op, as, p)) ||
+      xa_be_x64_fpx_args_priv_p(as, nullptr, p)) {
       return true;
     } else {
       return xa_be_x64_fpx_user_needs_p(bs, b, nb, is, al_fx_add(i, int64_t{1}), ni, p);
@@ -6255,19 +6289,45 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else {
     const auto blk = al_vec_ref(bs, b);
     const auto tm = xa_air_blk_term(blk);
-    if ((!al_is_null(tm)) && xa_be_x64_fpx_args_priv_p(xa_air_term_args(tm), nullptr, p)) {
+    if ((!al_is_null(tm)) &&
+      al_truthy([&]() -> AlVal {
+        const auto tas = xa_air_term_args(tm);
+        return al_or(
+          al_and(
+            al_is_pair(tas),
+            [&]() -> AlVal {
+              return al_and(
+                [&]() -> AlVal {
+                  const auto a0 = al_head(tas);
+                  return ((!al_is_pair(a0)) || al_eq(al_head(a0), al_sym("imm-str")));
+                }(),
+                [&]() -> AlVal {
+                  return xa_be_x64_fpx_rt_callee_priv_p(xa_air_term_op(tm), tas, p);
+                }
+              );
+            }
+          ),
+          [&]() -> AlVal {
+            return xa_be_x64_fpx_args_priv_p(tas, nullptr, p);
+          }
+        );
+      }())) {
       return true;
     } else {
       const auto nis = xa_air_blk_insts(blk);
-      return xa_be_x64_fpx_user_needs_p(
-        bs,
-        al_fx_add(b, int64_t{1}),
-        nb,
-        nis,
-        int64_t{0},
-        al_len(nis),
-        p
-      );
+      if (al_is_vec(nis)) {
+        return xa_be_x64_fpx_user_needs_p(
+          bs,
+          al_fx_add(b, int64_t{1}),
+          nb,
+          nis,
+          int64_t{0},
+          al_len(nis),
+          p
+        );
+      } else {
+        return true;
+      }
     }
   }
 }
@@ -6276,10 +6336,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_be_x64_legalize_fpx(auto orig, auto p, auto runtime) {
   const auto bs0 = xa_air_fn_blocks(orig);
   if (al_is_null(runtime) &&
+    al_is_vec(bs0) &&
     (!(xa_be_x64_fpx_user_needs_p(
       bs0,
       int64_t{0},
-      xa_air_v_nblks(bs0),
+      al_len(bs0),
       nullptr,
       int64_t{0},
       int64_t{0},

@@ -4727,10 +4727,101 @@ fun xavFpreDecoderUnitTests(): String {
             "UNGUARDED"
         ),
         listOf(
+            "avx2-vpsubd-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 65L, 61L, 250L, 252L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpsrld-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 193L, 5L, 114L, 208L, 7L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpslld-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 193L, 125L, 114L, 247L, 5L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpblendd-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 67L, 61L, 2L, 252L, 170L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpblendd-guarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(76L, 139L, 29L), null) + xavFpURel32(st + 7L, gFma) + xavFpUBytes(listOf(77L, 133L, 219L, 117L, 1L, 195L, 196L, 67L, 61L, 2L, 252L, 170L, 195L), null),
+            "GUARDED"
+        ),
+        listOf(
             "avx-vmovq-unguarded",
             "xfn_u",
             "user",
             xavFpUBytes(listOf(196L, 225L, 249L, 110L, 192L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpaddd-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 225L, 117L, 254L, 194L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpmulld-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 226L, 117L, 64L, 194L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpmovmskb-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 225L, 125L, 215L, 193L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpbroadcastb-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 226L, 125L, 120L, 193L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vbroadcastss-reg-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 226L, 125L, 24L, 193L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vbroadcastsd-reg-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 226L, 125L, 25L, 193L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx2-vpmovsxdq-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 226L, 125L, 37L, 193L, 195L), null),
+            "UNGUARDED"
+        ),
+        listOf(
+            "avx-vbroadcastss-mem-unguarded",
+            "xfn_u",
+            "user",
+            xavFpUBytes(listOf(196L, 226L, 125L, 24L, 0L, 195L), null),
             "UNGUARDED"
         ),
         listOf(

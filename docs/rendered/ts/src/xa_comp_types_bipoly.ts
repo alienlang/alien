@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1171,39 +1171,54 @@ export function xaGtypInstPolyEval(tp: unknown, min_gid: unknown, uvmap: unknown
 
 /** Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`. */
 export function xaGtypHasUvGeP(stk: unknown, min_gid: unknown, subst: unknown): unknown {
+  return xaGtypHasUvGeLoop(stk, min_gid, subst, null);
+}
+
+/** Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time. */
+// local
+function xaGtypHasUvGeLoop(stk: unknown, min_gid: unknown, subst: unknown, seen: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
-    const t0 = xaGtypDerefRaw(head(stk), subst);
+    const t0 = head(stk);
     const rem = tail(stk);
     if ((pairp(t0) && al_equal(head(t0), "uv"))) {
-      if ((nth(1n, t0) >= min_gid)) {
+      const id = nth(1n, t0);
+      if ((al_truthy(subst) && subst.has(xaGtypUvKey(id)))) {
+        const key = xaGtypUvKey(id);
+        if (al_truthy(xaSbHasP(key, seen))) {
+          return xaGtypHasUvGeLoop(rem, min_gid, subst, seen);
+        } else {
+          const v = (subst.get(key) ?? null);
+          return xaGtypHasUvGeLoop(((v === null) ? rem : cons(v, rem)), min_gid, subst, xaAvlPut(key, true, seen));
+        }
+      } else if ((id >= min_gid)) {
         return true;
       } else {
-        return xaGtypHasUvGeP(rem, min_gid, subst);
+        return xaGtypHasUvGeLoop(rem, min_gid, subst, seen);
       }
     } else if ((pairp(t0) && (al_equal(head(t0), "g") || al_equal(head(t0), "m")))) {
-      return xaGtypHasUvGeP(xaRevPrepend(nth(2n, t0), rem), min_gid, subst);
+      return xaGtypHasUvGeLoop(xaRevPrepend(nth(2n, t0), rem), min_gid, subst, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "values"))) {
-      return xaGtypHasUvGeP(xaRevPrepend(nth(1n, t0), rem), min_gid, subst);
+      return xaGtypHasUvGeLoop(xaRevPrepend(nth(1n, t0), rem), min_gid, subst, seen);
     } else if (al_truthy(xaGtypOrP(t0))) {
-      return xaGtypHasUvGeP(xaRevPrepend(nth(1n, t0), rem), min_gid, subst);
+      return xaGtypHasUvGeLoop(xaRevPrepend(nth(1n, t0), rem), min_gid, subst, seen);
     } else if ((al_truthy(xaGtypJaP(t0)) && pairp(nth(1n, t0)))) {
-      return xaGtypHasUvGeP(xaRevPrepend(nth(1n, t0), rem), min_gid, subst);
+      return xaGtypHasUvGeLoop(xaRevPrepend(nth(1n, t0), rem), min_gid, subst, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "?"))) {
-      return xaGtypHasUvGeP(cons(nth(1n, t0), rem), min_gid, subst);
+      return xaGtypHasUvGeLoop(cons(nth(1n, t0), rem), min_gid, subst, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "fn"))) {
-      return xaGtypHasUvGeP(cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem)), min_gid, subst);
+      return xaGtypHasUvGeLoop(cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem)), min_gid, subst, seen);
     } else if ((pairp(t0) && al_equal(head(t0), "u"))) {
-      return xaGtypHasUvGeP(cons(nth(1n, t0), cons(nth(2n, t0), rem)), min_gid, subst);
+      return xaGtypHasUvGeLoop(cons(nth(1n, t0), cons(nth(2n, t0), rem)), min_gid, subst, seen);
     } else if (al_truthy(xaGtypVnP(t0))) {
       if (al_truthy(xaVluLenHasUvGeP(nth(3n, t0), min_gid, subst))) {
         return true;
       } else {
-        return xaGtypHasUvGeP(cons(nth(2n, t0), rem), min_gid, subst);
+        return xaGtypHasUvGeLoop(cons(nth(2n, t0), rem), min_gid, subst, seen);
       }
     } else {
-      return xaGtypHasUvGeP(rem, min_gid, subst);
+      return xaGtypHasUvGeLoop(rem, min_gid, subst, seen);
     }
   }
 }

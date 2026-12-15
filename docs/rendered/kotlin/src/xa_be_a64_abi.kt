@@ -370,6 +370,7 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                             rtName == "rt_b_fx_sub" ||
                             rtName == "rt_b_member" ||
                             rtName == "rt_b_num_eq" ||
+                            rtName == "rt_b_str_eq" ||
                             rtName == "rt_rem_slot") -> {
                             return 2L
                         }

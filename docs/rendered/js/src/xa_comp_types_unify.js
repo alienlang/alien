@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 167 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1630,7 +1630,7 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
       al_equal(head(t2), "uv") &&
       (al_truthy(xaGtypJaP(xaGtypDerefRaw(head(pr), subst))) ||
         al_truthy(xaGtypEaP(xaGtypDerefRaw(head(pr), subst)))))) {
-      return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1n, t2)), xaGtypDerefRaw(head(pr), subst), subst), n);
+      return xaGtypUnifyLoopN(rem, xaGtypBindJaSafe(nth(1n, t2), xaGtypDerefRaw(head(pr), subst), subst), n);
     } else if (((t1 === null) && pairp(t2) && (!(al_equal(head(t2), "eff"))))) {
       return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(tail(pr), subst), n);
     } else if ((al_equal(t2, "__err__") && pairp(t1) && al_equal(head(t1), "uv"))) {
@@ -3094,6 +3094,22 @@ function xaGtypPidSplitP(d1, d2, subst) {
 }
 
 /**
+ * Binds open unification variable `uid` to join/explicit-any provenance `t1`, collapsing self-referential `"ja"` to
+ * `("ja" 'over)` so join provenance can never install a cyclic substitution.
+ */
+function xaGtypBindJaSafe(uid, t1, subst) {
+  return xaAvlPut(
+    xaGtypUvKey(uid),
+    (
+      (al_truthy(xaGtypJaP(t1)) && al_truthy(xaGtypOccursP(uid, [t1], subst)))
+        ? ["ja", sym("over")]
+        : t1
+    ),
+    subst
+  );
+}
+
+/**
  * Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
  * an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
  */
@@ -3103,7 +3119,7 @@ function xaGtypUnifyOne(t1, t2, dyn) {
   const a2 = ((t2 === null) ? true : al_or(xaGtypJaP(t2), () => xaGtypEaP(t2)));
   const d2 = (al_truthy(p1) ? xaGtypDerefRaw(t2, head(dyn)) : null);
   if ((al_truthy(p1) && al_truthy(xaGtypOpenUvP(d2)))) {
-    return cons(true, cons(xaAvlPut(xaGtypUvKey(nth(1n, d2)), t1, head(dyn)), tail(dyn)));
+    return cons(true, cons(xaGtypBindJaSafe(nth(1n, d2), t1, head(dyn)), tail(dyn)));
   } else if ((al_truthy(a1) && al_truthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, head(dyn)))))) {
     return cons(null, dyn);
   } else if (al_truthy(a1)) {
@@ -3662,9 +3678,33 @@ function xaGtypJoinEff(e1, e2) {
   }
 }
 
+/** Element type `el` when `t0` is a homogeneous proper pair-spine ending in `"nil"` or `("g" "list" (el))`, else nil. */
+// local
+function xaGtypProperPairElemLoop(t0, el, n) {
+  if ((n > 64n)) {
+    return null;
+  } else if (al_equal(t0, "nil")) {
+    return el;
+  } else if ((pairp(t0) &&
+    al_equal(head(t0), "g") &&
+    al_equal(nth(1n, t0), "list") &&
+    (xaListLen(nth(2n, t0)) === 1n) &&
+    al_equal(head(nth(2n, t0)), el))) {
+    return el;
+  } else if ((pairp(t0) &&
+    al_equal(head(t0), "g") &&
+    al_equal(nth(1n, t0), "pair") &&
+    (xaListLen(nth(2n, t0)) === 2n) &&
+    al_equal(nth(0n, nth(2n, t0)), el))) {
+    return xaGtypProperPairElemLoop(nth(1n, nth(2n, t0)), el, al_wrap((n + 1n)));
+  } else {
+    return null;
+  }
+}
+
 /**
- * Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens 1-element
- * `("g" "pair" (A "nil"))` to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
+ * Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens homogeneous proper
+ * pair-spines to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
  */
 function xaGtypJoinNilWith(t0, strictP) {
   if ((al_equal(t0, "nil") || al_equal(t0, "bool") || al_equal(t0, "list"))) {
@@ -3682,6 +3722,24 @@ function xaGtypJoinNilWith(t0, strictP) {
     return ["g", "list", [nth(0n, nth(2n, t0))]];
   } else if (al_truthy(strictP)) {
     return xaGtypMkOpt(t0);
+  } else if ((pairp(t0) &&
+    al_equal(head(t0), "g") &&
+    al_equal(nth(1n, t0), "pair") &&
+    (xaListLen(nth(2n, t0)) === 2n) &&
+    al_truthy((() => {
+      const el = nth(0n, nth(2n, t0));
+      return (
+        al_bool((!(el === null))) &&
+        (
+          al_bool((xaGtypJaP(el) === null)) &&
+          (
+            al_bool((xaGtypEaP(el) === null)) &&
+            al_bool((!(xaGtypProperPairElemLoop(nth(1n, nth(2n, t0)), el, 0n) === null)))
+          )
+        )
+      );
+    })()))) {
+    return ["g", "list", [nth(0n, nth(2n, t0))]];
   } else {
     return null;
   }

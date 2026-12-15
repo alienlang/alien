@@ -1110,15 +1110,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     } else if (al_is_pair(dv) && al_equal(al_head(dv), "uv")) {
       const auto ct = xa_gtrec_common_type(fs, subst, al_sym("none"));
-      return xa_gtyp_unify_loop_n(
-        al_cons(al_cons("sym", dk), rem),
-        xa_avl_put(
-          xa_gtyp_uv_key(al_nth(int64_t{1}, dv)),
-          al_if(al_eq(ct, al_sym("none")), [&]() { return nullptr; }, [&]() { return ct; }),
-          subst
-        ),
-        n
-      );
+      if ((!(al_eq(ct, al_sym("none")))) &&
+        (!al_is_null(ct)) &&
+        al_truthy(xa_gtyp_occurs_p(al_nth(int64_t{1}, dv), al_list(ct), subst))) {
+        return al_cons(nullptr, subst);
+      } else {
+        return xa_gtyp_unify_loop_n(
+          al_cons(al_cons("sym", dk), rem),
+          xa_avl_put(
+            xa_gtyp_uv_key(al_nth(int64_t{1}, dv)),
+            al_if(al_eq(ct, al_sym("none")), [&]() { return nullptr; }, [&]() { return ct; }),
+            subst
+          ),
+          n
+        );
+      }
     } else {
       return xa_gtyp_unify_loop_n(
         al_cons(al_cons("sym", dk), xa_gtrec_push_to_one(fs, dv, rem)),

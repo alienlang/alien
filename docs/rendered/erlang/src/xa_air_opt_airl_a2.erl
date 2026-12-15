@@ -1011,6 +1011,7 @@ xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
                 (Rtn =:= "rt_b_bytes_find_html_special") orelse
                 (Rtn =:= "rt_b_bytes_u32_at") orelse
                 (Rtn =:= "rt_b_string_eq_at") orelse
+                (Rtn =:= "rt_b_str_eq") orelse
                 (Rtn =:= "rt_b_char_code_at") orelse
                 (Rtn =:= "rt_add2") orelse
                 (Rtn =:= "rt_sub2") orelse
@@ -7117,6 +7118,7 @@ xa_air_ipa_svnm_x64_rt_map() ->
             "rt_b_char_code_at",
             "rt_b_string_downcase",
             "rt_b_string_eq_at",
+            "rt_b_str_eq",
             "rt_b_string_find",
             "rt_b_symbol_to_string",
             "rt_b_string_to_symbol",

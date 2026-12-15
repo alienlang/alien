@@ -1003,27 +1003,12 @@ export function xaAirLR1wFn(fn: unknown): unknown {
   } else {
     const fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn));
     const smBs = (((mask & 4n) === 0n) ? null : xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)));
-    const bs1 = ((smBs === null) ? blocks : smBs);
-    const fn1 = (
-      (smBs === null)
-        ? fn
-        : xaAirMkFn(
-          xaAirFnName(fn),
-          xaAirFnParams(fn),
-          xaAirFnRets(fn),
-          xaAirFnEffects(fn),
-          xaAirFnCaps(fn),
-          bs1,
-          xaAirFnValtbl(fn),
-          xaAirFnValord(fn),
-          xaAirFnBlkidx(fn),
-          xaAirFnAttrs(fn)
-        )
-    );
+    const fn1 = ((smBs === null) ? fn : xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn)));
+    const bs1 = xaAirFnBlocks(fn1);
     const fxIn1 = (
       ((smBs === null) || (!((mask & 3n) === 3n)))
         ? fxIn
-        : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn))
+        : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1))
     );
     const tm = (
       (!((mask & 3n) === 3n))
@@ -1035,22 +1020,23 @@ export function xaAirLR1wFn(fn: unknown): unknown {
         })()
     );
     const tb = ((al_len(tm) === 0n) ? null : xaAirLR1wBlks(bs1, 0n, nb, tm, null, null));
-    const nbs = ((tb === null) ? smBs : tb);
-    if ((nbs === null)) {
-      return fn;
-    } else {
+    if ((!(tb === null))) {
       return xaAirMkFn(
-        xaAirFnName(fn),
-        xaAirFnParams(fn),
-        xaAirFnRets(fn),
-        xaAirFnEffects(fn),
-        xaAirFnCaps(fn),
-        nbs,
-        xaAirFnValtbl(fn),
-        xaAirFnValord(fn),
-        xaAirFnBlkidx(fn),
-        xaAirFnAttrs(fn)
+        xaAirFnName(fn1),
+        xaAirFnParams(fn1),
+        xaAirFnRets(fn1),
+        xaAirFnEffects(fn1),
+        xaAirFnCaps(fn1),
+        tb,
+        xaAirFnValtbl(fn1),
+        xaAirFnValord(fn1),
+        xaAirFnBlkidx(fn1),
+        xaAirFnAttrs(fn1)
       );
+    } else if ((!(smBs === null))) {
+      return fn1;
+    } else {
+      return fn;
     }
   }
 }

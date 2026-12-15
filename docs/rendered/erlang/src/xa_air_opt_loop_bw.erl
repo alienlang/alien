@@ -5872,7 +5872,7 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd,
             end
     end.
 
-%% Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+%% Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 % local
 xa_air_opt_lv_bc_key(Ins) ->
     As = xa_air_inst_args(Ins),
@@ -5881,7 +5881,7 @@ xa_air_opt_lv_bc_key(Ins) ->
         al_pairp(al_nth(1, As)) andalso
         (al_car(al_nth(1, As)) =:= 'imm-i') andalso
         al_pairp(xa_air_inst_dsts(Ins))) of
-        true -> al_str(al_nth(1, As));
+        true -> al_str(As);
         false -> nil
     end.
 
@@ -5929,7 +5929,9 @@ xa_air_opt_lv_bc_pick(Ks, Cnt, Fst, Cap, AllP, Hlist, Sub, Bm) ->
             Ins = maps:get(K, Fst, nil),
             Nm = al_nth(0, al_car(xa_air_inst_dsts(Ins))),
             case ((not maps:is_key(K, Sub)) andalso
-                (al_truthy(AllP) orelse (maps:get(K, Cnt, nil) >= 2) orelse (K =:= "(imm-i 0)"))) of
+                (al_truthy(AllP) orelse
+                    (maps:get(K, Cnt, nil) >= 2) orelse
+                    (al_nth(1, xa_air_inst_args(Ins)) =:= ['imm-i', 0]))) of
                 true ->
                     xa_air_opt_lv_bc_pick(
                         al_cdr(Ks),

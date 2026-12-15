@@ -2079,6 +2079,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                                 al_equal(lbl, "rt_b_at") ||
                                 al_equal(lbl, "rt_b_cons") ||
                                 al_equal(lbl, "rt_b_equal") ||
+                                al_equal(lbl, "rt_b_str_eq") ||
                                 al_equal(lbl, "rt_b_bytes_skip_ws") ||
                                 al_equal(lbl, "rt_b_bytes_find_html_special") ||
                                 al_equal(lbl, "rt_b_bytes_scan_atom") ||
@@ -8557,7 +8558,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 [[nodiscard]] AlVal xa_be_x64_pp_r2_pass_ex4(auto ir, auto no_mv_ret_p, auto unref_ok_p, auto hb_lbl_ok_p) {
-  if (al_is_null(ir)) {
+  if (al_is_null(ir) || al_truthy(xa_be_x64_lv_has_lcall_p(ir, nullptr, nullptr))) {
     return ir;
   } else {
     const auto lt1 = xa_be_x64_pp_lbl_tails(ir, AlMap{});

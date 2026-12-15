@@ -1445,7 +1445,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 			},
 			alSym("->"),
 			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -1600,7 +1600,7 @@ func xaAirRtW1fCrc32cRoutines() any {
 			},
 			alSym("->"),
 			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("impl"),
 				[]any{

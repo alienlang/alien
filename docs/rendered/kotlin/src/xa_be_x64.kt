@@ -881,7 +881,8 @@ fun xaBeX64RtFixedArityBHi(rtName: Any?, c5: Any?): Any? {
                     rtName == "rt_b_sys_exec" ||
                     rtName == "rt_b_sys_fd_read_bytes" ||
                     rtName == "rt_b_slice_ref" ||
-                    rtName == "rt_b_slice_eq") -> {
+                    rtName == "rt_b_slice_eq" ||
+                    rtName == "rt_b_str_eq") -> {
                     return 2L
                 }
                 (rtName == "rt_b_substring" ||

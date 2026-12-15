@@ -1995,7 +1995,7 @@ func xaBeX64CollectRefLbls(_ xs: Any?, _ m: Any?) -> Any? {
                 xs.1,
                 (xaBeX64PeepLocalLblP(lbl) != nil ? m.merging([lbl: true]) { _, new in new } : m)
             )
-        case 7, 8, 17, 47:
+        case 7, 8, 9, 17, 47:
             let lbl = cadr(ins)
             return xaBeX64CollectRefLbls(
                 xs.1,
@@ -2882,7 +2882,7 @@ func xaBeX64PpFlagsDeadP(_ xs: Any?, _ fuel: Int64) -> Any? {
     } else {
         let ins = xs.0
         let op = ins.0
-        if (op == 9 ||
+        if ((op == 9 && !((xaBeX64PeepLocalLblP(nth(1, ins))) != nil)) ||
             op == 21 ||
             op == 10 ||
             op == 11 ||

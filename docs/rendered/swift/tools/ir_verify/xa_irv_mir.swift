@@ -1199,7 +1199,7 @@ private func xavFpxSmKill(_ sm: [AnyHashable: Any], _ ks: [Any], _ wdisp: Int64,
 /// True when MIR opcode `op` never modifies EFLAGS on x86-64.
 private func xavFpxKeepFlagsP(_ op: Int64) -> Bool {
     switch op {
-    case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142:
+    case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142, 259, 273, 274, 275, 276:
         return true
     default:
         return nil

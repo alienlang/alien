@@ -916,6 +916,7 @@ fun xaAirOptLSbposRtPureP(rtn: Any?): Any? {
         rtn == "rt_b_bytes_find_html_special" ||
         rtn == "rt_b_bytes_u32_at" ||
         rtn == "rt_b_string_eq_at" ||
+        rtn == "rt_b_str_eq" ||
         rtn == "rt_b_char_code_at" ||
         rtn == "rt_add2" ||
         rtn == "rt_sub2" ||
@@ -6390,6 +6391,7 @@ fun xaAirIpaSvnmX64RtMap(): Any? {
             "rt_b_char_code_at",
             "rt_b_string_downcase",
             "rt_b_string_eq_at",
+            "rt_b_str_eq",
             "rt_b_string_find",
             "rt_b_symbol_to_string",
             "rt_b_string_to_symbol",

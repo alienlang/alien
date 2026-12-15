@@ -2624,6 +2624,7 @@ function xaBeX64CollectRefLbls(xs, m) {
       }
       case 7n:
       case 8n:
+      case 9n:
       case 17n:
       case 47n:
       {
@@ -3977,7 +3978,7 @@ function xaBeX64PpFlagsDeadP(xs, fuel) {
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if (((op === 9n) ||
+    if ((((op === 9n) && (!(al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins)))))) ||
       (op === 21n) ||
       (op === 10n) ||
       (op === 11n) ||

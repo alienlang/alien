@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 121 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -397,6 +397,15 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
     return AlVal{};
   } else { (void)m; (void)k; return AlVal{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -419,6 +428,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_gtyp_eval_bi_poly_map_merge(auto hn, auto arg_vals, auto state, auto dyn);
 [[nodiscard]] AlVal xa_gtyp_fresh_uvs_eval(auto tp, auto tmap, auto uvmap, auto kstk, auto gid);
 [[nodiscard]] AlVal xa_gtyp_inst_poly_eval(auto tp, auto min_gid, auto uvmap, auto kstk, auto gid);
+[[nodiscard]] AlVal xa_gtyp_has_uv_ge_loop(auto stk, auto min_gid, auto subst, auto seen);
 [[nodiscard]] AlVal xa_gtyp_all_zero_p(auto xs);
 [[nodiscard]] AlVal xa_gtyp_primary_list_loop(auto xs, auto subst, auto acc);
 [[nodiscard]] AlVal xa_gtyp_rw_eff_cont(auto val, auto fneff, auto emap, auto mode, auto kstk);
@@ -2062,47 +2072,89 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
 [[nodiscard]] AlVal xa_gtyp_has_uv_ge_p(auto stk, auto min_gid, auto subst) {
+  return xa_gtyp_has_uv_ge_loop(stk, min_gid, subst, nullptr);
+}
+
+/// Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time.
+// local
+[[nodiscard]] AlVal xa_gtyp_has_uv_ge_loop(auto stk, auto min_gid, auto subst, auto seen) {
   if (al_is_null(stk)) {
     return nullptr;
   } else {
-    const auto t0 = xa_gtyp_deref_raw(al_head(stk), subst);
+    const auto t0 = al_head(stk);
     const auto rem = al_tail(stk);
     if (al_is_pair(t0) && al_equal(al_head(t0), "uv")) {
-      if (al_nth(int64_t{1}, t0) >= min_gid) {
+      const auto id = al_nth(int64_t{1}, t0);
+      if (al_truthy(subst) && al_has(subst, xa_gtyp_uv_key(id))) {
+        const auto key = xa_gtyp_uv_key(id);
+        if (al_truthy(xa_sb_has_p(key, seen))) {
+          return xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen);
+        } else {
+          const auto v = al_get(subst, key);
+          return xa_gtyp_has_uv_ge_loop(
+            al_if(al_is_null(v), [&]() { return rem; }, [&]() { return al_cons(v, rem); }),
+            min_gid,
+            subst,
+            xa_avl_put(key, true, seen)
+          );
+        }
+      } else if (id >= min_gid) {
         return true;
       } else {
-        return xa_gtyp_has_uv_ge_p(rem, min_gid, subst);
+        return xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen);
       }
     } else if (al_is_pair(t0) && (al_equal(al_head(t0), "g") || al_equal(al_head(t0), "m"))) {
-      return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{2}, t0), rem), min_gid, subst);
+      return xa_gtyp_has_uv_ge_loop(
+        xa_rev_prepend(al_nth(int64_t{2}, t0), rem),
+        min_gid,
+        subst,
+        seen
+      );
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "values")) {
-      return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{1}, t0), rem), min_gid, subst);
+      return xa_gtyp_has_uv_ge_loop(
+        xa_rev_prepend(al_nth(int64_t{1}, t0), rem),
+        min_gid,
+        subst,
+        seen
+      );
     } else if (al_truthy(xa_gtyp_or_p(t0))) {
-      return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{1}, t0), rem), min_gid, subst);
+      return xa_gtyp_has_uv_ge_loop(
+        xa_rev_prepend(al_nth(int64_t{1}, t0), rem),
+        min_gid,
+        subst,
+        seen
+      );
     } else if (al_truthy(xa_gtyp_ja_p(t0)) && al_is_pair(al_nth(int64_t{1}, t0))) {
-      return xa_gtyp_has_uv_ge_p(xa_rev_prepend(al_nth(int64_t{1}, t0), rem), min_gid, subst);
+      return xa_gtyp_has_uv_ge_loop(
+        xa_rev_prepend(al_nth(int64_t{1}, t0), rem),
+        min_gid,
+        subst,
+        seen
+      );
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "?")) {
-      return xa_gtyp_has_uv_ge_p(al_cons(al_nth(int64_t{1}, t0), rem), min_gid, subst);
+      return xa_gtyp_has_uv_ge_loop(al_cons(al_nth(int64_t{1}, t0), rem), min_gid, subst, seen);
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "fn")) {
-      return xa_gtyp_has_uv_ge_p(
+      return xa_gtyp_has_uv_ge_loop(
         al_cons(al_nth(int64_t{2}, t0), xa_rev_prepend(al_nth(int64_t{1}, t0), rem)),
         min_gid,
-        subst
+        subst,
+        seen
       );
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "u")) {
-      return xa_gtyp_has_uv_ge_p(
+      return xa_gtyp_has_uv_ge_loop(
         al_cons(al_nth(int64_t{1}, t0), al_cons(al_nth(int64_t{2}, t0), rem)),
         min_gid,
-        subst
+        subst,
+        seen
       );
     } else if (al_truthy(xa_gtyp_vn_p(t0))) {
       if (al_truthy(xa_vlu_len_has_uv_ge_p(al_nth(int64_t{3}, t0), min_gid, subst))) {
         return true;
       } else {
-        return xa_gtyp_has_uv_ge_p(al_cons(al_nth(int64_t{2}, t0), rem), min_gid, subst);
+        return xa_gtyp_has_uv_ge_loop(al_cons(al_nth(int64_t{2}, t0), rem), min_gid, subst, seen);
       }
     } else {
-      return xa_gtyp_has_uv_ge_p(rem, min_gid, subst);
+      return xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen);
     }
   }
 }

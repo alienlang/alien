@@ -3391,6 +3391,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_equal(op, "v.f16.widen") ||
     al_equal(op, "v.f16.narrow") ||
     al_equal(op, "v.sdot") ||
+    al_equal(op, "v.umulhs") ||
     al_equal(op, "v.reduce") ||
     al_equal(op, "l.fmin") ||
     al_equal(op, "l.fmax") ||

@@ -494,6 +494,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_b_fx_sub") ||
                     (rt_name == "rt_b_member") ||
                     (rt_name == "rt_b_num_eq") ||
+                    (rt_name == "rt_b_str_eq") ||
                     (rt_name == "rt_rem_slot")) {
                     2
                 } else if (rt_name == "rt_call_clo") {

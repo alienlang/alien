@@ -874,31 +874,44 @@
 
 ;; Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
 (def xa-gtyp-has-uv-ge-p (stk min_gid subst)
+  (xa-gtyp-has-uv-ge-loop stk min_gid subst nil))
+
+;; Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time.
+(def- xa-gtyp-has-uv-ge-loop (stk min_gid subst seen)
   (if (null stk)
     nil
-    (let* ((t0 (xa-gtyp-deref-raw (car stk) subst))
-           (rem (cdr stk)))
+    (let ((t0 (car stk))
+          (rem (cdr stk)))
       (cond
         ((and (pairp t0) (equal (car t0) "uv"))
-         (if (>= (nth 1 t0) min_gid) t (xa-gtyp-has-uv-ge-p rem min_gid subst)))
+         (let ((id (nth 1 t0)))
+           (cond
+             ((and subst (has subst (xa-gtyp-uv-key id)))
+              (let ((key (xa-gtyp-uv-key id)))
+                (if (xa-sb-has-p key seen)
+                  (xa-gtyp-has-uv-ge-loop rem min_gid subst seen)
+                  (let ((v (get subst key)))
+                    (xa-gtyp-has-uv-ge-loop (if (null v) rem (cons v rem)) min_gid subst (xa-avl-put key t seen))))))
+             ((>= id min_gid) t)
+             (t (xa-gtyp-has-uv-ge-loop rem min_gid subst seen)))))
         ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m")))
-         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 2 t0) rem) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (xa-rev-prepend (nth 2 t0) rem) min_gid subst seen))
         ((and (pairp t0) (equal (car t0) "values"))
-         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (xa-rev-prepend (nth 1 t0) rem) min_gid subst seen))
         ((xa-gtyp-or-p t0)
-         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (xa-rev-prepend (nth 1 t0) rem) min_gid subst seen))
         ((and (xa-gtyp-ja-p t0) (pairp (nth 1 t0)))
-         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (xa-rev-prepend (nth 1 t0) rem) min_gid subst seen))
         ((and (pairp t0) (equal (car t0) "?"))
-         (xa-gtyp-has-uv-ge-p (cons (nth 1 t0) rem) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (cons (nth 1 t0) rem) min_gid subst seen))
         ((and (pairp t0) (equal (car t0) "fn"))
-         (xa-gtyp-has-uv-ge-p (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) min_gid subst seen))
         ((and (pairp t0) (equal (car t0) "u"))
-         (xa-gtyp-has-uv-ge-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) min_gid subst))
+         (xa-gtyp-has-uv-ge-loop (cons (nth 1 t0) (cons (nth 2 t0) rem)) min_gid subst seen))
         ((xa-gtyp-vn-p t0)
          (if (xa-vlu-len-has-uv-ge-p (nth 3 t0) min_gid subst) t
-           (xa-gtyp-has-uv-ge-p (cons (nth 2 t0) rem) min_gid subst)))
-        (t (xa-gtyp-has-uv-ge-p rem min_gid subst))))))
+           (xa-gtyp-has-uv-ge-loop (cons (nth 2 t0) rem) min_gid subst seen)))
+        (t (xa-gtyp-has-uv-ge-loop rem min_gid subst seen))))))
 
 ;; Tests whether the current function being checked has no declared parameter or return type annotations
 ;; and `--strict-types` is not active (gradual untyped legacy mode).

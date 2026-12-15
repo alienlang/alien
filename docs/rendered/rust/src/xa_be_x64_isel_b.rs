@@ -179,7 +179,10 @@ fn xa_be_x64_rt_imm_ret_p(rtn: Val) -> Val {
                 (rtn == "rt_b_bytes_find_byte") ||
                 (
                     (rtn == "rt_b_bytes_find_byte_in") ||
-                    ((rtn == "rt_b_bytes_find_html_special") || ((rtn == "rt_b_equal") || (rtn == "rt_b_len")))
+                    (
+                        (rtn == "rt_b_bytes_find_html_special") ||
+                        ((rtn == "rt_b_equal") || ((rtn == "rt_b_str_eq") || (rtn == "rt_b_len")))
+                    )
                 )
             )
         )

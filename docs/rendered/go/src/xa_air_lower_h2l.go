@@ -1197,26 +1197,9 @@ func xaAirLR1wFn(fn any) any {
 	} else {
 		fxIn := xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
 		smBs := func() any { if ((mask & 4) == 0) { return nil }; return xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)) }()
-		bs1 := func() any { if (smBs == nil) { return blocks }; return smBs }()
-		fn1 := func() any {
-			if (smBs == nil) {
-				return fn
-			} else {
-				return xaAirMkFn(
-					xaAirFnName(fn),
-					xaAirFnParams(fn),
-					xaAirFnRets(fn),
-					xaAirFnEffects(fn),
-					xaAirFnCaps(fn),
-					bs1,
-					xaAirFnValtbl(fn),
-					xaAirFnValord(fn),
-					xaAirFnBlkidx(fn),
-					xaAirFnAttrs(fn),
-				)
-			}
-		}()
-		fxIn1 := func() any { if ((smBs == nil) || (!((mask & 3) == 3))) { return fxIn }; return xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn)) }()
+		fn1 := func() any { if (smBs == nil) { return fn }; return xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn)) }()
+		bs1 := xaAirFnBlocks(fn1)
+		fxIn1 := func() any { if ((smBs == nil) || (!((mask & 3) == 3))) { return fxIn }; return xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1)) }()
 		tm := func() any {
 			if (!((mask & 3) == 3)) {
 				return map[any]any{}
@@ -1227,22 +1210,23 @@ func xaAirLR1wFn(fn any) any {
 			}
 		}()
 		tb := func() any { if (alLen(tm) == 0) { return nil }; return xaAirLR1wBlks(bs1, 0, nb, tm, nil, nil) }()
-		nbs := func() any { if (tb == nil) { return smBs }; return tb }()
-		if (nbs == nil) {
-			return fn
-		} else {
+		if (!(tb == nil)) {
 			return xaAirMkFn(
-				xaAirFnName(fn),
-				xaAirFnParams(fn),
-				xaAirFnRets(fn),
-				xaAirFnEffects(fn),
-				xaAirFnCaps(fn),
-				nbs,
-				xaAirFnValtbl(fn),
-				xaAirFnValord(fn),
-				xaAirFnBlkidx(fn),
-				xaAirFnAttrs(fn),
+				xaAirFnName(fn1),
+				xaAirFnParams(fn1),
+				xaAirFnRets(fn1),
+				xaAirFnEffects(fn1),
+				xaAirFnCaps(fn1),
+				tb,
+				xaAirFnValtbl(fn1),
+				xaAirFnValord(fn1),
+				xaAirFnBlkidx(fn1),
+				xaAirFnAttrs(fn1),
 			)
+		} else if (!(smBs == nil)) {
+			return fn1
+		} else {
+			return fn
 		}
 	}
 }

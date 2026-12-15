@@ -4437,10 +4437,101 @@ export function xavFpreDecoderUnitTests(): string {
       "UNGUARDED"
     ],
     [
+      "avx2-vpsubd-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 65n, 61n, 250n, 252n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpsrld-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 193n, 5n, 114n, 208n, 7n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpslld-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 193n, 125n, 114n, 247n, 5n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpblendd-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 67n, 61n, 2n, 252n, 170n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpblendd-guarded",
+      "xfn_u",
+      sym("user"),
+      (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gFma) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n, 196n, 67n, 61n, 2n, 252n, 170n, 195n], null)),
+      "GUARDED"
+    ],
+    [
       "avx-vmovq-unguarded",
       "xfn_u",
       sym("user"),
       xavFpUBytes([196n, 225n, 249n, 110n, 192n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpaddd-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 117n, 254n, 194n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpmulld-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 117n, 64n, 194n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpmovmskb-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 125n, 215n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpbroadcastb-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 125n, 120n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vbroadcastss-reg-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 125n, 24n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vbroadcastsd-reg-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 125n, 25n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpmovsxdq-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 125n, 37n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx-vbroadcastss-mem-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 125n, 24n, 0n, 195n], null),
       "UNGUARDED"
     ],
     [

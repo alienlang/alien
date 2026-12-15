@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -206,6 +206,12 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) + AlVal(b); }
+}
 template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -484,6 +490,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_gtyp_inv_mode_at(auto name, auto mode, auto idx, auto subst);
 [[nodiscard]] AlVal xa_gtyp_push_g_args(auto name, auto mode, auto as, auto bs, auto subst, auto idx, auto rem);
 [[nodiscard]] AlVal xa_gtyp_inv_recheck_push(auto name, auto mode, auto as, auto bs, auto subst, auto rem);
+[[nodiscard]] AlVal xa_gtyp_bind_ja_safe(auto uid, auto t1, auto subst);
 [[nodiscard]] AlVal xa_gtyp_lit_bot_loop(auto stk, auto n);
 [[nodiscard]] AlVal xa_gtyp_has_bot_p(auto t0, auto subst);
 [[nodiscard]] AlVal xa_gtyp_has_bot_loop(auto stk, auto subst, auto n, auto seen);
@@ -2655,8 +2662,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_truthy(xa_gtyp_ea_p(xa_gtyp_deref_raw(al_head(pr), subst))))) {
       return xa_gtyp_unify_loop_n(
         rem,
-        xa_avl_put(
-          xa_gtyp_uv_key(al_nth(int64_t{1}, t2)),
+        xa_gtyp_bind_ja_safe(
+          al_nth(int64_t{1}, t2),
           xa_gtyp_deref_raw(al_head(pr), subst),
           subst
         ),
@@ -4434,6 +4441,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
+/// Binds open unification variable `uid` to join/explicit-any provenance `t1`, collapsing self-referential `"ja"` to
+/// `("ja" 'over)` so join provenance can never install a cyclic substitution.
+[[nodiscard]] AlVal xa_gtyp_bind_ja_safe(auto uid, auto t1, auto subst) {
+  return xa_avl_put(
+    xa_gtyp_uv_key(uid),
+    al_if((al_truthy(xa_gtyp_ja_p(t1)) && al_truthy(xa_gtyp_occurs_p(uid, al_list(t1), subst))), [&]() { return al_list("ja", al_sym("over")); }, [&]() { return t1; }),
+    subst
+  );
+}
+
 /// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 /// an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 [[nodiscard]] AlVal xa_gtyp_unify_one(auto t1, auto t2, auto dyn) {
@@ -4447,7 +4464,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
   const auto d2 = al_if(al_truthy(p1), [&]() { return xa_gtyp_deref_raw(t2, al_head(dyn)); }, [&]() { return nullptr; });
   if (al_truthy(p1) && al_truthy(xa_gtyp_open_uv_p(d2))) {
-    return al_cons(true, al_cons(xa_avl_put(xa_gtyp_uv_key(al_nth(int64_t{1}, d2)), t1, al_head(dyn)), al_tail(dyn)));
+    return al_cons(true, al_cons(xa_gtyp_bind_ja_safe(al_nth(int64_t{1}, d2), t1, al_head(dyn)), al_tail(dyn)));
   } else if (al_truthy(a1) &&
     al_truthy(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, al_head(dyn))))) {
     return al_cons(nullptr, dyn);
@@ -5231,8 +5248,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens 1-element
-/// `("g" "pair" (A "nil"))` to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
+/// Element type `el` when `t0` is a homogeneous proper pair-spine ending in `"nil"` or `("g" "list" (el))`, else nil.
+// local
+[[nodiscard]] AlVal xa_gtyp_proper_pair_elem_loop(auto t0, auto el, auto n) {
+  if (n > int64_t{64}) {
+    return nullptr;
+  } else if (al_equal(t0, "nil")) {
+    return el;
+  } else if (al_is_pair(t0) &&
+    al_equal(al_head(t0), "g") &&
+    al_equal(al_nth(int64_t{1}, t0), "list") &&
+    (xa_list_len(al_nth(int64_t{2}, t0)) == int64_t{1}) &&
+    al_equal(al_head(al_nth(int64_t{2}, t0)), el)) {
+    return el;
+  } else if (al_is_pair(t0) &&
+    al_equal(al_head(t0), "g") &&
+    al_equal(al_nth(int64_t{1}, t0), "pair") &&
+    (xa_list_len(al_nth(int64_t{2}, t0)) == int64_t{2}) &&
+    al_equal(al_nth(int64_t{0}, al_nth(int64_t{2}, t0)), el)) {
+    return xa_gtyp_proper_pair_elem_loop(
+      al_nth(int64_t{1}, al_nth(int64_t{2}, t0)),
+      el,
+      al_fx_add(n, int64_t{1})
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Joins `"nil"` with a dereferenced type `t0`: preserves `nil`/`bool`/`list`/`(? T)`, widens homogeneous proper
+/// pair-spines to `(list A)`, and produces `(? T)` under `--strict-types` or gradual `any` otherwise.
 [[nodiscard]] AlVal xa_gtyp_join_nil_with(auto t0, auto strict_p) {
   if (al_equal(t0, "nil") || al_equal(t0, "bool") || al_equal(t0, "list")) {
     return t0;
@@ -5249,6 +5294,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list("g", "list", al_list(al_nth(int64_t{0}, al_nth(int64_t{2}, t0))));
   } else if (al_truthy(strict_p)) {
     return xa_gtyp_mk_opt(t0);
+  } else if (al_is_pair(t0) &&
+    al_equal(al_head(t0), "g") &&
+    al_equal(al_nth(int64_t{1}, t0), "pair") &&
+    (xa_list_len(al_nth(int64_t{2}, t0)) == int64_t{2}) &&
+    al_truthy([&]() -> AlVal {
+      const auto el = al_nth(int64_t{0}, al_nth(int64_t{2}, t0));
+      return ((!al_is_null(el)) &&
+        al_is_null(xa_gtyp_ja_p(el)) &&
+        al_is_null(xa_gtyp_ea_p(el)) &&
+        (!(al_is_null(xa_gtyp_proper_pair_elem_loop(
+          al_nth(int64_t{1}, al_nth(int64_t{2}, t0)),
+          el,
+          int64_t{0}
+        )))));
+    }())) {
+    return al_list("g", "list", al_list(al_nth(int64_t{0}, al_nth(int64_t{2}, t0))));
   } else {
     return nullptr;
   }

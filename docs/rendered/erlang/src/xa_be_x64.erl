@@ -726,7 +726,8 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
                 (RtName =:= "rt_b_sys_exec") orelse
                 (RtName =:= "rt_b_sys_fd_read_bytes") orelse
                 (RtName =:= "rt_b_slice_ref") orelse
-                (RtName =:= "rt_b_slice_eq")) of
+                (RtName =:= "rt_b_slice_eq") orelse
+                (RtName =:= "rt_b_str_eq")) of
                 true -> 2;
                 false -> case ((RtName =:= "rt_b_substring") orelse
                     (RtName =:= "rt_b_string_eq_at") orelse

@@ -1362,7 +1362,12 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       sexp(
         al_sym("if"),
         sexp(al_sym("!="), sexp(al_sym("call"), "rt_pal_darwin_reuse_all"), int64_t{0}),
-        sexp(al_sym("progn"), sexp(al_sym("call-void"), "rt_gc_oom"), sexp(al_sym("ret")))
+        sexp(
+          al_sym("progn"),
+          sexp(al_sym("tc-store"), al_sym("is-major"), int64_t{0}),
+          sexp(al_sym("call-void"), "rt_gc_oom"),
+          sexp(al_sym("ret"))
+        )
       )
     )
   ), al_append(al_append([&]() -> AlVal {
@@ -8407,6 +8412,22 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
           al_sym("if"),
           sexp(al_sym("=="), sexp(al_sym("and"), al_sym("rs"), int64_t{1}), int64_t{0}),
           sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("impl"),
+          sexp(
+            al_sym("apple"),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(
+                al_sym("i64->ptr"),
+                sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{73792})
+              ),
+              int64_t{0},
+              int64_t{0}
+            )
+          )
         ),
         sexp(al_sym("tc-store"), al_sym("old-alt-start"), int64_t{0}),
         sexp(al_sym("tc-store"), al_sym("old-alt-end"), int64_t{0}),

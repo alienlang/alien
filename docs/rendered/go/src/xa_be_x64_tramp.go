@@ -2687,7 +2687,9 @@ func xaBeX64PpSldLvCtx(ir any, noMvRetP any, lvCtx any) any {
 		blksRaw := nth(0, sp)
 		lblToBid := nth(1, sp)
 		retMask := func() any {
-			if alTruthy(nth(2, sp)) {
+			if alTruthy(xaBeX64LvHasLcallP(ir, nil, nil)) {
+				return 131071
+			} else if alTruthy(nth(2, sp)) {
 				return 61759
 			} else if alEq(noMvRetP, alSym("sr1")) {
 				return 61497
@@ -3132,7 +3134,7 @@ func xaBeX64PpSldLastNftP(xs any, ok bool) bool {
 
 // Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 func xaBeX64PpSinkLd32CmpEx(ir any, noMvRetP any, lvCtx any) any {
-	if (!alTruthy(xaBeX64PpSldHasCandP(ir))) {
+	if ((!alTruthy(xaBeX64PpSldHasCandP(ir))) || alTruthy(xaBeX64PpLocalCtlP(ir, nil, nil))) {
 		return alCons(ir, lvCtx)
 	} else {
 		ltM := xaBeX64PpDm120LblMap(ir, map[any]any{})
@@ -4430,10 +4432,11 @@ func xaBeX64LcfScanPfx1(xs any, rem int64, refM any, inTail bool, rwm any, dm an
 	}
 }
 
-// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+// Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+// before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 // Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
 // local
-func xaBeX64LcfScanPfx2(xs any, rem int64, refM any, a any, lim any, shk int64, disp int64, keepM int64, rwm any, dm any, acc any) any {
+func xaBeX64LcfScanPfx2(xs any, rem int64, refM any, a any, lim any, shk int64, disp int64, keepM int64, fok bool, rwm any, dm any, acc any) any {
 	if ((xs == nil) || (rem <= 0)) {
 		return nil
 	} else {
@@ -4451,12 +4454,12 @@ func xaBeX64LcfScanPfx2(xs any, rem int64, refM any, a any, lim any, shk int64, 
 			op := alHead(ins)
 			if (op == 0) {
 				if (alTruthy(xaBeX64PeepLocalLblP(nth(1, ins))) && (!(alHas(refM, nth(1, ins))))) {
-					return xaBeX64LcfScanPfx2(r1, alWrap((rem - 1)), refM, a, lim, shk, disp, keepM, rwm, dm, acc)
+					return xaBeX64LcfScanPfx2(r1, alWrap((rem - 1)), refM, a, lim, shk, disp, keepM, fok, rwm, dm, acc)
 				} else {
 					return nil
 				}
 			} else if ((op == 5) || (op == 6)) {
-				if alTruthy(xaBeX64PeepLocalLblP(nth(2, ins))) {
+				if (alTruthy(fok) && alTruthy(xaBeX64PeepLocalLblP(nth(2, ins)))) {
 					return xaBeX64LcfScanPfx2(
 						r1,
 						alWrap((rem - 1)),
@@ -4466,6 +4469,7 @@ func xaBeX64LcfScanPfx2(xs any, rem int64, refM any, a any, lim any, shk int64, 
 						shk,
 						disp,
 						keepM,
+						true,
 						rwm,
 						dm,
 						alCons(ins, acc),
@@ -4475,8 +4479,31 @@ func xaBeX64LcfScanPfx2(xs any, rem int64, refM any, a any, lim any, shk int64, 
 				}
 			} else if (!alTruthy(xaBeX64LcNoStoreP(op))) {
 				return nil
+			} else if ((!alTruthy(fok)) && ((op == 76) || (op == 140))) {
+				return nil
 			} else {
 				rwd := xaBeX64LcRwDef(ins)
+				fok1 := alOr(
+					fok,
+					func() any {
+						return ((op == 10) ||
+							(op == 11) ||
+							(op == 12) ||
+							(op == 13) ||
+							(op == 22) ||
+							(op == 23) ||
+							(op == 24) ||
+							(op == 25) ||
+							(op == 26) ||
+							(op == 27) ||
+							(op == 28) ||
+							(op == 31) ||
+							(op == 32) ||
+							(op == 33) ||
+							(op == 61) ||
+							(op == 163))
+					},
+				)
 				if ((rwd == nil) || (!((alHead(rwd) & keepM) == 0))) {
 					return nil
 				} else {
@@ -4489,6 +4516,7 @@ func xaBeX64LcfScanPfx2(xs any, rem int64, refM any, a any, lim any, shk int64, 
 						shk,
 						disp,
 						keepM,
+						fok1,
 						(rwm | alHead(rwd)),
 						(dm | alTail(rwd)),
 						alCons(ins, acc),
@@ -4629,7 +4657,7 @@ func xaBeX64LcfMatchFma(xs any, rv int64, r1 int64, r2 int64, a int64, lim int64
 									(!(rres == rw)) &&
 									(!(rres == rt)) &&
 									((!alTruthy(hmw)) || (!(rw == rdst))) &&
-									((rxm & alWrap(alShl(1, rw))) == 0) &&
+									((rxm & (alWrap(alShl(1, rw)) | alWrap(alShl(1, rt)))) == 0) &&
 									(alHead(st) == 43) &&
 									(nth(1, st) == a) &&
 									(nth(2, st) == rw) &&
@@ -4734,7 +4762,7 @@ func xaBeX64LcfTryP0s(p0s any, hdr any, r1 any, cands any, ltM any, refM any, no
 			r2i := nth(0, ld2)
 			rv2 := nth(1, ld2)
 			keepM := (alWrap(alShl(1, r1i)) | (alWrap(alShl(1, rv1)) | (alWrap(alShl(1, r2i)) | alWrap(alShl(1, rv2)))))
-			p2 := xaBeX64LcfScanPfx2(nth(8, ld2), 8, refM, a, lim, shk, disp, keepM, 0, 0, nil)
+			p2 := xaBeX64LcfScanPfx2(nth(8, ld2), 8, refM, a, lim, shk, disp, keepM, nil, 0, 0, nil)
 			ld3 := func() any { if (p2 == nil) { return nil }; return nth(1, p2) }()
 			fm := func() any {
 				if (ld3 == nil) {
@@ -4802,7 +4830,7 @@ func xaBeX64LcfTryP0s(p0s any, hdr any, r1 any, cands any, ltM any, refM any, no
 													(xaIdxDisp(fi0) <= 2147483600),
 													func() any {
 														return alAnd(
-															(((allDm | rdstBit) & invM) == 0),
+															(((allDm | rdstBit) & (invM | 48)) == 0),
 															func() any {
 																return alAnd(
 																	((keepM & (p1m | alWrap(alShl(1, rv)))) == 0),
@@ -5028,7 +5056,7 @@ func xaBeX64PpLcFma(ir any, noMvRetP any, lvCtx any) any {
 // Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 func xaBeX64PpLcStlf(ir any, noMvRetP any, lvCtx any) any {
 	if ((!(alTruthy(xaBeX64LcHasLdstP(ir, nil, nil)))) ||
-		alTruthy(xaBeX64PpHasIndirectLblP(ir)) ||
+		alTruthy(xaBeX64PpHasIndOr60P(ir)) ||
 		(!(alTruthy(xaBeX64PpSldLastNftP(ir, nil)))) ||
 		alTruthy(xaBeX64PpCsfFrameSplitP(alTail(ir), nil))) {
 		return ir
