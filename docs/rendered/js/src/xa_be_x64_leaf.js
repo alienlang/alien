@@ -4392,43 +4392,44 @@ function xaBeX64FpxUserTable() {
   }
 }
 
-/** Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol. */
+/** Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key. */
 // local
 /** @returns {boolean} */
-function xaBeX64FpxArgsPrivP(args, rem) {
+function xaBeX64FpxArgsPrivP(args, rem, p) {
   if ((!pairp(args))) {
     if ((rem === null)) {
       return null;
     } else {
-      return xaBeX64FpxArgsPrivP(head(rem), tail(rem));
+      return xaBeX64FpxArgsPrivP(head(rem), tail(rem), p);
     }
   } else {
     const o = head(args);
     const tag = (pairp(o) ? head(o) : null);
     if ((al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-data")))) {
       const nm = xaAirVOpArg1(o);
-      if (al_truthy(xaBeX64FpxPrivateLabelP((stringp(nm) ? nm : al_str(nm))))) {
+      const s = (stringp(nm) ? nm : al_str(nm));
+      if ((al_truthy(xaBeX64FpxPrivateLabelP(s)) || (al_truthy(p) && al_truthy(xaSbGetVal(s, p))))) {
         return true;
       } else {
-        return xaBeX64FpxArgsPrivP(tail(args), rem);
+        return xaBeX64FpxArgsPrivP(tail(args), rem, p);
       }
     } else if (al_eq(tag, sym("blk-ref"))) {
       const a2 = xaAirVOpArg2(o);
       if (pairp(a2)) {
-        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem));
+        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem), p);
       } else {
-        return xaBeX64FpxArgsPrivP(tail(args), rem);
+        return xaBeX64FpxArgsPrivP(tail(args), rem, p);
       }
     } else if (al_eq(tag, sym("sw-arm"))) {
       const br = xaAirVOpArg2(o);
       const a2 = ((pairp(br) && al_eq(head(br), sym("blk-ref"))) ? xaAirVOpArg2(br) : null);
       if (pairp(a2)) {
-        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem));
+        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem), p);
       } else {
-        return xaBeX64FpxArgsPrivP(tail(args), rem);
+        return xaBeX64FpxArgsPrivP(tail(args), rem, p);
       }
     } else {
-      return xaBeX64FpxArgsPrivP(tail(args), rem);
+      return xaBeX64FpxArgsPrivP(tail(args), rem, p);
     }
   }
 }
@@ -4481,29 +4482,29 @@ function xaBeX64FpxOpInterestingP(op0) {
   );
 }
 
-/** One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists. */
+/** One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists. */
 // local
 /** @param {bigint} b @param {bigint} nb @param {bigint} i @param {bigint} ni @returns {boolean} */
-function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni) {
+function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni, p) {
   if ((i < ni)) {
     const in_ = al_vec_ref(is, i);
     const op = xaAirInstOp(in_);
     if ((al_truthy(xaBeX64FpxOpInterestingP(op)) ||
-      al_truthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in_), null)))) {
+      al_truthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in_), null, p)))) {
       return true;
     } else {
-      return xaBeX64FpxUserNeedsP(bs, b, nb, is, al_wrap((i + 1n)), ni);
+      return xaBeX64FpxUserNeedsP(bs, b, nb, is, al_wrap((i + 1n)), ni, p);
     }
   } else if ((b >= nb)) {
     return null;
   } else {
     const blk = al_vec_ref(bs, b);
     const tm = xaAirBlkTerm(blk);
-    if (((!(tm === null)) && al_truthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), null)))) {
+    if (((!(tm === null)) && al_truthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), null, p)))) {
       return true;
     } else {
       const nis = xaAirBlkInsts(blk);
-      return xaBeX64FpxUserNeedsP(bs, al_wrap((b + 1n)), nb, nis, 0n, al_len(nis));
+      return xaBeX64FpxUserNeedsP(bs, al_wrap((b + 1n)), nb, nis, 0n, al_len(nis), p);
     }
   }
 }
@@ -4512,8 +4513,7 @@ function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni) {
 function xaBeX64LegalizeFpx(orig, p, runtime) {
   const bs0 = xaAirFnBlocks(orig);
   if (((runtime === null) &&
-    (p === null) &&
-    (!(al_truthy(xaBeX64FpxUserNeedsP(bs0, 0n, xaAirVNblks(bs0), null, 0n, 0n)))))) {
+    (!(al_truthy(xaBeX64FpxUserNeedsP(bs0, 0n, xaAirVNblks(bs0), null, 0n, 0n, p)))))) {
     return orig;
   } else {
     const fn = xaBeX64FpxFold(orig);

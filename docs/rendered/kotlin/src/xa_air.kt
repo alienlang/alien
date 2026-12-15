@@ -447,7 +447,7 @@ fun xaAirBlkInsts(b: Any?): Any? {
     if (vecp(b)) {
         return b[4]
     } else {
-        return nth(3L, if (pairp(b)) b.second else null)
+        return nth(4L, b)
     }
 }
 
@@ -456,9 +456,7 @@ fun xaAirBlkTerm(b: Any?): Any? {
     if (vecp(b)) {
         return b[5]
     } else {
-        val t1 = if (pairp(b)) b.second else null
-        val t2 = if (pairp(t1)) t1.second else null
-        return nth(3L, t2)
+        return nth(5L, b)
     }
 }
 
@@ -467,10 +465,7 @@ fun xaAirBlkAttrs(b: Any?): Any? {
     if (vecp(b)) {
         return b[6]
     } else {
-        val t1 = if (pairp(b)) b.second else null
-        val t2 = if (pairp(t1)) t1.second else null
-        val t3 = if (pairp(t2)) t2.second else null
-        return nth(3L, t3)
+        return nth(6L, b)
     }
 }
 
@@ -511,7 +506,7 @@ fun xaAirInstFacts(ins: Any?): Any? {
     if (vecp(ins)) {
         return ins[4]
     } else {
-        return nth(3L, if (pairp(ins)) ins.second else null)
+        return nth(4L, ins)
     }
 }
 
@@ -520,9 +515,7 @@ fun xaAirInstSrc(ins: Any?): Any? {
     if (vecp(ins)) {
         return ins[5]
     } else {
-        val t1 = if (pairp(ins)) ins.second else null
-        val t2 = if (pairp(t1)) t1.second else null
-        return nth(3L, t2)
+        return nth(5L, ins)
     }
 }
 
@@ -531,10 +524,7 @@ fun xaAirInstAttrs(ins: Any?): Any? {
     if (vecp(ins)) {
         return ins[6]
     } else {
-        val t1 = if (pairp(ins)) ins.second else null
-        val t2 = if (pairp(t1)) t1.second else null
-        val t3 = if (pairp(t2)) t2.second else null
-        return nth(3L, t3)
+        return nth(6L, ins)
     }
 }
 

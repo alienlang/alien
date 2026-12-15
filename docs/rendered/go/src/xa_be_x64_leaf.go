@@ -4909,24 +4909,25 @@ func xaBeX64FpxUserTable() any {
 	}
 }
 
-// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key.
 // local
-func xaBeX64FpxArgsPrivP(args any, rem any) bool {
+func xaBeX64FpxArgsPrivP(args any, rem any, p any) bool {
 	if (!pairp(args)) {
 		if (rem == nil) {
 			return nil
 		} else {
-			return xaBeX64FpxArgsPrivP(alHead(rem), alTail(rem))
+			return xaBeX64FpxArgsPrivP(alHead(rem), alTail(rem), p)
 		}
 	} else {
 		o := alHead(args)
 		tag := func() any { if pairp(o) { return alHead(o) }; return nil }()
 		if (alEq(tag, alSym("imm-sym")) || alEq(tag, alSym("imm-data"))) {
 			nm := xaAirVOpArg1(o)
-			if alTruthy(xaBeX64FpxPrivateLabelP(func() any { if stringp(nm) { return nm }; return alStr(nm) }())) {
+			s := func() any { if stringp(nm) { return nm }; return alStr(nm) }()
+			if (alTruthy(xaBeX64FpxPrivateLabelP(s)) || (alTruthy(p) && alTruthy(xaSbGetVal(s, p)))) {
 				return true
 			} else {
-				return xaBeX64FpxArgsPrivP(alTail(args), rem)
+				return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
 			}
 		} else if alEq(tag, alSym("blk-ref")) {
 			a2 := xaAirVOpArg2(o)
@@ -4934,9 +4935,10 @@ func xaBeX64FpxArgsPrivP(args any, rem any) bool {
 				return xaBeX64FpxArgsPrivP(
 					a2,
 					func() any { if pairp(alTail(args)) { return alCons(alTail(args), rem) }; return rem }(),
+					p,
 				)
 			} else {
-				return xaBeX64FpxArgsPrivP(alTail(args), rem)
+				return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
 			}
 		} else if alEq(tag, alSym("sw-arm")) {
 			br := xaAirVOpArg2(o)
@@ -4945,12 +4947,13 @@ func xaBeX64FpxArgsPrivP(args any, rem any) bool {
 				return xaBeX64FpxArgsPrivP(
 					a2,
 					func() any { if pairp(alTail(args)) { return alCons(alTail(args), rem) }; return rem }(),
+					p,
 				)
 			} else {
-				return xaBeX64FpxArgsPrivP(alTail(args), rem)
+				return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
 			}
 		} else {
-			return xaBeX64FpxArgsPrivP(alTail(args), rem)
+			return xaBeX64FpxArgsPrivP(alTail(args), rem, p)
 		}
 	}
 }
@@ -4984,28 +4987,28 @@ func xaBeX64FpxOpInterestingP(op0 any) any {
 	)
 }
 
-// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
 // local
-func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64) bool {
+func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64, p any) bool {
 	if (i < ni) {
 		in := alVecRef(is, i)
 		op := xaAirInstOp(in)
 		if (alTruthy(xaBeX64FpxOpInterestingP(op)) ||
-			alTruthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in), nil))) {
+			alTruthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in), nil, p))) {
 			return true
 		} else {
-			return xaBeX64FpxUserNeedsP(bs, b, nb, is, alWrap((i + 1)), ni)
+			return xaBeX64FpxUserNeedsP(bs, b, nb, is, alWrap((i + 1)), ni, p)
 		}
 	} else if (b >= nb) {
 		return nil
 	} else {
 		blk := alVecRef(bs, b)
 		tm := xaAirBlkTerm(blk)
-		if ((!(tm == nil)) && alTruthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), nil))) {
+		if ((!(tm == nil)) && alTruthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), nil, p))) {
 			return true
 		} else {
 			nis := xaAirBlkInsts(blk)
-			return xaBeX64FpxUserNeedsP(bs, alWrap((b + 1)), nb, nis, 0, alLen(nis))
+			return xaBeX64FpxUserNeedsP(bs, alWrap((b + 1)), nb, nis, 0, alLen(nis), p)
 		}
 	}
 }
@@ -5014,8 +5017,7 @@ func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64) 
 func xaBeX64LegalizeFpx(orig any, p any, runtime any) any {
 	bs0 := xaAirFnBlocks(orig)
 	if ((runtime == nil) &&
-		(p == nil) &&
-		(!(alTruthy(xaBeX64FpxUserNeedsP(bs0, 0, xaAirVNblks(bs0), nil, 0, 0))))) {
+		(!(alTruthy(xaBeX64FpxUserNeedsP(bs0, 0, xaAirVNblks(bs0), nil, 0, 0, p))))) {
 		return orig
 	} else {
 		fn := xaBeX64FpxFold(orig)
