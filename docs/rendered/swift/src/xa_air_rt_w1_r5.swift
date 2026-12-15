@@ -3721,7 +3721,14 @@ private func xaAirRtW1r5JpegEmitExtRoutine() -> Any? {
                                     "impl",
                                     ["wasm32", ["progn"]],
                                     ["windows", ["progn"]],
-                                    ["aarch64", ["progn"]],
+                                    [
+                                        "aarch64",
+                                        [
+                                            "if",
+                                            ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 4], 0],
+                                            ["call-void", "rt_r5_jenc_hw", 14, "dp", "rp", "pp", "cnt"]
+                                        ]
+                                    ],
                                     [
                                         "portable",
                                         [
@@ -4099,18 +4106,7 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                     "aarch64",
                     [
                         "if",
-                        [
-                            "and",
-                            ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 4], 0],
-                            [
-                                "or",
-                                ["==", "mode", 0],
-                                ["==", "mode", 1],
-                                ["==", "mode", 11],
-                                ["==", "mode", 12],
-                                ["==", "mode", 13]
-                            ]
-                        ],
+                        ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 4], 0],
                         [
                             "let",
                             [

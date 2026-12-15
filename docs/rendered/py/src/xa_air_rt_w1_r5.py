@@ -5212,7 +5212,14 @@ def xa_air_rt_w1r5_jpeg_emit_ext_routine():
                             sym("impl"),
                             [sym("wasm32"), [sym("progn")]],
                             [sym("windows"), [sym("progn")]],
-                            [sym("aarch64"), [sym("progn")]],
+                            [
+                                sym("aarch64"),
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 4], 0],
+                                    [sym("call-void"), "rt_r5_jenc_hw", 14, sym("dp"), sym("rp"), sym("pp"), sym("cnt")]
+                                ]
+                            ],
                             [
                                 sym("portable"),
                                 [
@@ -5717,18 +5724,7 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                     sym("aarch64"),
                     [
                         sym("if"),
-                        [
-                            sym("and"),
-                            [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 4], 0],
-                            [
-                                sym("or"),
-                                [sym("=="), sym("mode"), 0],
-                                [sym("=="), sym("mode"), 1],
-                                [sym("=="), sym("mode"), 11],
-                                [sym("=="), sym("mode"), 12],
-                                [sym("=="), sym("mode"), 13]
-                            ]
-                        ],
+                        [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 4], 0],
                         [
                             sym("let"),
                             [
