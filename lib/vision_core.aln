@@ -720,7 +720,10 @@
 
   ;; Copies cnt bytes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt) via zero-alloc u8-vec-copy.
   (def copy-u8-span ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64)) -> !u8-vec
-    (if (fx<= cnt 0) dst (u8-vec-copy dst doff src soff cnt)))
+    (if (or (fx<= cnt 0) (fx< doff 0) (fx< soff 0)
+            (fx> cnt (fx- (u8-vec-len dst) doff)) (fx> cnt (fx- (u8-vec-len src) soff)))
+      dst
+      (u8-vec-copy dst doff src soff cnt)))
 
   ;; Packs four adjacent in-bounds u8 columns [sx, sx+4) over rows [i, iend) via one 32-bit load per row (shared across
   ;; vision_conv and vision_geom to avoid duplicating the 4-col pack loop in Wasm32).
@@ -766,17 +769,23 @@
                        (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
     (quant-row-u8-4 row dst roff x (fx+ x (fxand (fx- w x) -4)) w c0 c255 c05))
 
-  ;; Concatenates a vector of u8-vec strips into one contiguous u8-vec of length total.
+  ;; Concatenates a vector of u8-vec strips into one contiguous u8-vec of length total (clamped to dst capacity).
   (def- concat-u8-loop ((strips (vec u8-vec)) (i i64) (n i64) (dst !u8-vec) (off i64)) -> u8-vec
     (if (fx>= i n)
       dst
       (let* ((st (vec-ref strips i))
-             (sl (u8-vec-len st)))
-        (concat-u8-loop strips (fx+ i 1) n (copy-u8-span dst off st 0 sl) (fx+ off sl)))))
+             (sl (u8-vec-len st))
+             (rem (fx- (u8-vec-len dst) off))
+             (cnt (if (fx< sl rem) sl rem)))
+        (if (fx<= rem 0)
+          dst
+          (concat-u8-loop strips (fx+ i 1) n (copy-u8-span dst off st 0 cnt) (fx+ off cnt))))))
 
-  ;; Concatenates parallel u8-vec strips into one flat u8-vec.
+  ;; Concatenates parallel u8-vec strips into one flat u8-vec (empty on invalid or oversized total).
   (def concat-u8-strips ((strips (vec u8-vec)) (total i64)) -> u8-vec
-    (concat-u8-loop strips 0 (vec-len strips) (u8-vec-make total 0) 0))
+    (if (or (fx<= total 0) (fx> total 268435456))
+      (u8-vec-make 0 0)
+      (concat-u8-loop strips 0 (vec-len strips) (u8-vec-make total 0) 0)))
 
   ;; Upward-counting scalar copy tail with #505 multi-affine BCE and writable versioning.
   (def- copy-f64-up ((dst !f64-vec) (doff i64) (src f64-vec) (soff i64) (i i64) (cnt i64)) -> !f64-vec
@@ -790,24 +799,32 @@
              ((d2 !f64-vec) (f64-vec-set d1 (fx+ d0 1) (f64-vec-ref src (fx+ s0 1))))
              ((d3 !f64-vec) (f64-vec-set d2 (fx+ d0 2) (f64-vec-ref src (fx+ s0 2)))))
         (copy-f64-up4 (f64-vec-set d3 (fx+ d0 3) (f64-vec-ref src (fx+ s0 3))) doff src soff (fx+ i 4) cnt4 cnt))))
-  ;; Copies cnt f64 lanes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt).
+  ;; Copies cnt f64 lanes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt) (bounds-guarded).
   (def copy-f64-span ((dst !f64-vec) (doff i64) (src f64-vec) (soff i64) (cnt i64)) -> !f64-vec
     (cond
-      ((fx<= cnt 0) dst)
+      ((or (fx<= cnt 0) (fx< doff 0) (fx< soff 0)
+           (fx> cnt (fx- (f64-vec-len dst) doff)) (fx> cnt (fx- (f64-vec-len src) soff)))
+       dst)
       ((fx>= cnt 32) (copy-f64-up4 dst doff src soff 0 (fxand cnt (fx- 0 4)) cnt))
       (t (copy-f64-up dst doff src soff 0 cnt))))
 
-  ;; Concatenates a vector of f64-vec strips into one contiguous f64-vec.
+  ;; Concatenates a vector of f64-vec strips into one contiguous f64-vec (clamped to dst capacity).
   (def- concat-f64-loop ((strips (vec f64-vec)) (i i64) (n i64) (dst !f64-vec) (off i64)) -> f64-vec
     (if (fx>= i n)
       dst
       (let* ((st (vec-ref strips i))
-             (sl (f64-vec-len st)))
-        (concat-f64-loop strips (fx+ i 1) n (copy-f64-span dst off st 0 sl) (fx+ off sl)))))
+             (sl (f64-vec-len st))
+             (rem (fx- (f64-vec-len dst) off))
+             (cnt (if (fx< sl rem) sl rem)))
+        (if (fx<= rem 0)
+          dst
+          (concat-f64-loop strips (fx+ i 1) n (copy-f64-span dst off st 0 cnt) (fx+ off cnt))))))
 
-  ;; Concatenates parallel f64-vec strips into one flat f64-vec.
+  ;; Concatenates parallel f64-vec strips into one flat f64-vec (empty on invalid or oversized total).
   (def concat-f64-strips ((strips (vec f64-vec)) (total i64)) -> f64-vec
-    (concat-f64-loop strips 0 (vec-len strips) (f64-vec-make total 0.0) 0))
+    (if (or (fx<= total 0) (fx> total 33554432))
+      (f64-vec-make 0 0.0)
+      (concat-f64-loop strips 0 (vec-len strips) (f64-vec-make total 0.0) 0)))
 
   ;; Copies lanes ry..ry+3 of cols[x..cw) into rows ra..rd, reading all four lanes before setters to elide tag rechecks.
   (def- trans4-loop ((cols (vec f64-vec)) (ry i64) (x i64) (cw i64)

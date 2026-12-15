@@ -691,6 +691,31 @@
                        (not (mc/token-eq? "abc" -1 2 "abc")))))
     (and bvh-ok brute-ok scan-ok)))
 
+;; M23: mesh-signed-volume stays exact on translated boxes without cancellation or overflow, mesh_gen builders
+;; sanitize negative/non-finite arguments into outward valid meshes, and scene-make rejects camera origin > 1e300.
+(def- m23-volume-gen-and-camera-origin? () -> bool
+  (let* ((v1 (mc/mesh-signed-volume (mesh/mesh-box 1.0e8 1.0e8 1.0e8 1.0 1.0 1.0)))
+         (v2 (mc/mesh-signed-volume (mesh/mesh-box 1000000.3 2000000.7 3000000.9 1.0 1.0 1.0)))
+         (v3f (mc/mesh-signed-volume (mesh/mesh-box 1.0e160 1.0e160 1.0e160 1.0 1.0 1.0)))
+         (neg-box (mesh/mesh-box 0.0 0.0 0.0 -1.0 1.0 1.0))
+         (nan (f64/ 0.0 0.0))
+         (nan-box (mesh/mesh-box nan 0.0 0.0 1.0 1.0 1.0))
+         (nan-quad (mesh/mesh-quad (f64-vec-make 12 nan) 0))
+         (nan-ico (mesh/mesh-icosphere nan 0.0 0.0 -1.0 1))
+         (nan-tor (mesh/mesh-torus nan 0.0 0.0 -2.0 -0.5 6 6))
+         (cam-far (rs/camera-look-at-tan (v3 1.0e308 0.0 0.0) (v3 0.0 0.0 0.0) (v3 0.0 1.0 0.0) 0.5 1.0))
+         (cam-err (match (rs/scene-make (cube) (vec (rs/mat-lambert 0.5 0.5 0.5)) cam-far (rs/render-opts 2 2 1 2 1))
+                    ((res/Err _) t) (_ nil))))
+    (and (f64= v1 8.0) (f64= v2 8.0) (mc/f64-finite? v3f)
+         (f64= (mc/mesh-signed-volume neg-box) 8.0)
+         (res/ok-p (mc/mesh-validate nan-box))
+         (res/ok-p (mc/mesh-validate nan-quad))
+         (res/ok-p (mc/mesh-validate nan-ico))
+         (res/ok-p (mc/mesh-validate nan-tor))
+         (not (f64< (mc/mesh-signed-volume nan-ico) 0.0))
+         (not (f64< (mc/mesh-signed-volume nan-tor) 0.0))
+         cam-err)))
+
 ;; Light regression checks (every compile mode and qemu-aarch64).
 (def main () -> str (!io !fs-ro !try)
   (let ((fails (run-all (list (cons "c1-ply-duplicate-elements" c1-duplicate-elements?)
@@ -712,7 +737,8 @@
                               (cons "m19-octants-and-bvh-opt" m19-octants-and-bvh-opt?)
                               (cons "m20-bvh-mesh-extreme-scale-and-ray-parity" m20-bvh-mesh-extreme-scale-and-ray-parity?)
                               (cons "m21-forged-meshlimits-rejected" m21-forged-meshlimits-rejected?)
-                              (cons "m22-forged-bvh-brute-and-scanner-bounds" m22-forged-bvh-brute-and-scanner-bounds?))
+                              (cons "m22-forged-bvh-brute-and-scanner-bounds" m22-forged-bvh-brute-and-scanner-bounds?)
+                              (cons "m23-volume-gen-and-camera-origin" m23-volume-gen-and-camera-origin?))
                         (run-h3))))
     (if (fx= fails 0) "ALL_TESTS_PASSED" (cat "FAIL: " (str fails) " regression checks"))))
 
