@@ -734,7 +734,7 @@
         "mem.awfy_deltablue.peak_live_bytes": 280,
         "mem.browser_web_wasm32.max_rss_kb": 1065560,
         "mem.deltablue_o2_x64.max_rss_kb": 292760,
-        "mem.deltablue_o2_x64_par.max_rss_kb": 441320,
+        "mem.deltablue_o2_x64_par.max_rss_kb": 423200,
         "mem.dom_jpeg.alloc_bytes": 20382688,
         "mem.dom_jpeg.gc_count": 14,
         "mem.dom_jpeg.peak_live_bytes": 1526656,
