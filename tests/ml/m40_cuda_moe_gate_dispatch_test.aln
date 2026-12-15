@@ -278,6 +278,7 @@
 (def- add-psum-lp ((ps f64-vec) (p f64-vec) (j i64) (e i64)) -> f64-vec
   (if (fx>= j e) ps (add-psum-lp (f64-vec-set ps j (f64+ (f64-vec-ref ps j) (f64-vec-ref p j))) p (fx+ j 1) e)))
 
+;; Accumulate independent CPU reference top-K expert counts for aux_loss validation.
 (def- add-rcnt-lp ((rc i32-vec) (rti i32-vec) (r i64) (k i64)) -> i32-vec
   (if (fx>= r k) rc
     (let ((ex (i32-vec-ref rti r)))
