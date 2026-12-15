@@ -1564,104 +1564,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 [[nodiscard]] AlVal xa_be_a64_ast_sv_builtin_p(auto bn) {
-  return (al_is_str(bn) &&
-    (al_len(bn) >= int64_t{1}) &&
-    (al_equal(bn, "+") ||
-      al_equal(bn, "-") ||
-      al_equal(bn, "*") ||
-      al_equal(bn, "/") ||
-      al_equal(bn, "mod") ||
-      al_equal(bn, "fx+") ||
-      al_equal(bn, "fx-") ||
-      al_equal(bn, "fx*") ||
-      al_equal(bn, "fx/") ||
-      al_equal(bn, "fxmod") ||
-      al_equal(bn, "fxand") ||
-      al_equal(bn, "fxor") ||
-      al_equal(bn, "fxxor") ||
-      al_equal(bn, "fxshl") ||
-      al_equal(bn, "fxshr") ||
-      al_equal(bn, "fx=") ||
-      al_equal(bn, "fx<") ||
-      al_equal(bn, "fx<=") ||
-      al_equal(bn, "fx>") ||
-      al_equal(bn, "fx>=") ||
-      al_equal(bn, "=") ||
-      al_equal(bn, "<") ||
-      al_equal(bn, "<=") ||
-      al_equal(bn, ">") ||
-      al_equal(bn, ">=") ||
-      al_equal(bn, "eq") ||
-      al_equal(bn, "equal") ||
-      al_equal(bn, "null") ||
-      al_equal(bn, "not") ||
-      al_equal(bn, "pairp") ||
-      al_equal(bn, "symbolp") ||
-      al_equal(bn, "stringp") ||
-      al_equal(bn, "numberp") ||
-      al_equal(bn, "f64p") ||
-      al_equal(bn, "vecp") ||
-      al_equal(bn, "mapp") ||
-      al_equal(bn, "car") ||
-      al_equal(bn, "cdr") ||
-      al_equal(bn, "cadr") ||
-      al_equal(bn, "cddr") ||
-      al_equal(bn, "caar") ||
-      al_equal(bn, "cdar") ||
-      al_equal(bn, "cons") ||
-      al_equal(bn, "list") ||
-      al_equal(bn, "vec") ||
-      al_equal(bn, "len") ||
-      al_equal(bn, "length") ||
-      al_equal(bn, "at") ||
-      al_equal(bn, "put") ||
-      al_equal(bn, "get") ||
-      al_equal(bn, "get-or") ||
-      al_equal(bn, "has") ||
-      al_equal(bn, "del") ||
-      al_equal(bn, "cat") ||
-      al_equal(bn, "sub") ||
-      al_equal(bn, "byte") ||
-      al_equal(bn, "char-code") ||
-      al_equal(bn, "char-code-at") ||
-      al_equal(bn, "substring") ||
-      al_equal(bn, "reverse") ||
-      al_equal(bn, "string-append") ||
-      al_equal(bn, "string-downcase") ||
-      al_equal(bn, "bytes-concat") ||
-      al_equal(bn, "bytes-skip-ws") ||
-      al_equal(bn, "bytes-scan-atom") ||
-      al_equal(bn, "bytes-find-byte") ||
-      al_equal(bn, "bytes-find-html-special") ||
-      al_equal(bn, "str-range-to-sym") ||
-      al_equal(bn, "str-range-to-str") ||
-      al_equal(bn, "slice") ||
-      al_equal(bn, "vec-ref") ||
-      al_equal(bn, "vec-len") ||
-      al_equal(bn, "map") ||
-      al_equal(bn, "make-map") ||
-      al_equal(bn, "map-get") ||
-      al_equal(bn, "map-put") ||
-      al_equal(bn, "map-get-or") ||
-      al_equal(bn, "map-has") ||
-      al_equal(bn, "map-del") ||
-      al_equal(bn, "map-keys") ||
-      al_equal(bn, "map-len") ||
-      al_equal(bn, "int") ||
-      al_equal(bn, "str") ||
-      al_equal(bn, "sym") ||
-      al_equal(bn, "format-sexp") ||
-      al_equal(bn, "string-to-symbol") ||
-      al_equal(bn, "symbol-to-string") ||
-      al_equal(bn, "string-to-number") ||
-      al_equal(bn, "number-to-string") ||
-      al_equal(bn, "error") ||
-      al_equal(bn, "string-ref") ||
-      al_equal(bn, "append") ||
-      al_equal(bn, "assoc") ||
-      al_equal(bn, "nth") ||
-      al_equal(bn, "elt") ||
-      al_equal(bn, "member")));
+  return (xa_kv_code(
+    bn,
+    " +:1 -:1 *:1 /:1 mod:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fxand:1 fxor:1 fxxor:1 fxshl:1 fxshr:1 fx=:1 fx<:1 fx<=:1 fx>:1 fx>=:1 =:1 <:1 <=:1 >:1 >=:1 eq:1 equal:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 mapp:1 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 cons:1 list:1 vec:1 len:1 length:1 at:1 put:1 get:1 get-or:1 has:1 del:1 cat:1 sub:1 byte:1 char-code:1 char-code-at:1 substring:1 reverse:1 string-append:1 string-downcase:1 bytes-concat:1 bytes-skip-ws:1 bytes-scan-atom:1 bytes-find-byte:1 bytes-find-html-special:1 str-range-to-sym:1 str-range-to-str:1 slice:1 vec-ref:1 vec-len:1 map:1 make-map:1 map-get:1 map-put:1 map-get-or:1 map-has:1 map-del:1 map-keys:1 map-len:1 int:1 str:1 sym:1 format-sexp:1 string-to-symbol:1 symbol-to-string:1 string-to-number:1 number-to-string:1 error:1 string-ref:1 append:1 assoc:1 nth:1 elt:1 member:1 "
+  ) > int64_t{0});
 }
 
 /// Push tail expression of every `cond` clause onto the AST single-value scan stack.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 199 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -890,6 +890,27 @@ pub fn xa_kv_code(k: Val, tbl: Val) -> i64 {
         0
     } else {
         al_at(tbl, p0)
+    }
+}
+
+/// Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`.
+// local
+fn xa_kv_uint_loop(tbl: Val, i: i64, acc: i64) -> i64 {
+    let c = al_at(tbl, i);
+    if ((c >= 48) && (c <= 57)) {
+        xa_kv_uint_loop(tbl, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+    } else {
+        acc
+    }
+}
+
+/// Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent.
+pub fn xa_kv_uint(k: Val, tbl: Val) -> i64 {
+    let p0 = xa_kv_pos(k, tbl);
+    if (p0 < 0) {
+        -1
+    } else {
+        xa_kv_uint_loop(tbl, p0, 0)
     }
 }
 
