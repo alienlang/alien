@@ -16,6 +16,7 @@
   (let ((arity (if (null call-arity-m) nil (get call-arity-m tgt))))
     (cond
       ((or (equal tgt "rt_tail_guard_chk") (equal tgt "rt_tail_guard")) 65535)
+      ((equal tgt "rt_x64_wr_slow") 1040)
       ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")) 13556)
       ((not (null arity)) (xa-be-x64-lv-arity-use-mask arity))
       ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "rt_"))
@@ -68,9 +69,10 @@
       (60 65535)
       (9
        (let ((tgt (cadr ins)))
-         (if (equal tgt "rt_tail_guard_chk")
-           65535
-           (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m))))))
+         (cond
+           ((equal tgt "rt_tail_guard_chk") 65535)
+           ((equal tgt "rt_x64_wr_slow") (fxor (fxand live 62463) 1040))
+           (t (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))))))
       (59
        (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins)))))
       (1
@@ -166,12 +168,16 @@
          (xa-be-x64-lv-body-ud rem u k call-arity-m))
         (9
          (let ((tgt (cadr ins)))
-           (if (equal tgt "rt_tail_guard_chk")
-             (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m)
-             (xa-be-x64-lv-body-ud rem
-               (fxor (fxand u 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
-               (fxor k 69575)
-               call-arity-m))))
+           (cond
+             ((equal tgt "rt_tail_guard_chk")
+              (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m))
+             ((equal tgt "rt_x64_wr_slow")
+              (xa-be-x64-lv-body-ud rem (fxor (fxand u 62463) 1040) (fxor k 68608) call-arity-m))
+             (t
+              (xa-be-x64-lv-body-ud rem
+                (fxor (fxand u 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
+                (fxor k 69575)
+                call-arity-m)))))
         (59
          (xa-be-x64-lv-body-ud rem
            (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (cadr ins))))
