@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 214 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -505,6 +505,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_ub_count_bails(auto ref, auto ns, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_ub_ic_loop(auto ref, auto ns, auto entry, auto pc, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_ub_finish_loopraw(auto s2, auto f, auto used_nc);
+[[nodiscard]] AlVal xa_be_leaf_ub_r15_pass(auto s2, auto f);
 [[nodiscard]] AlVal xa_be_leaf_ub_untag_idle_p(auto s2, auto s1p);
 [[nodiscard]] AlVal xa_be_leaf_ub_back_edge_p(auto ref);
 [[nodiscard]] AlVal xa_be_leaf_ub_pos_map(auto ns, auto k, auto m);
@@ -687,6 +688,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return xa_be_leaf_rw_r13(ref0, a);
   } else if (al_eq(rule, al_sym("r14"))) {
     return xa_be_leaf_rw_r14(ref0, a);
+  } else if (al_eq(rule, al_sym("r15"))) {
+    return xa_be_leaf_rw_r15(ref0, a);
   } else {
     return al_sym("fail");
   }
@@ -1852,9 +1855,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, the
-/// untagging passes (R11p, R12, R13), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`,
-/// `u32` stripping / witnessed `nz`, and dead-code removal.
+/// Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
+/// select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+/// variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
+/// witnessed `nz`, and dead-code removal.
 [[nodiscard]] AlVal xa_be_leaf_ub_finish(auto s, auto f, auto used_nc) {
   const auto sm = [&]() -> AlVal {
     if ((al_nth(int64_t{3}, s) > int64_t{0}) &&
@@ -1888,7 +1892,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "ret"
     )
   );
-  const auto s2 = xa_be_leaf_ub_try(s1, al_list(f, al_sym("r6final")));
+  const auto s2r = xa_be_leaf_ub_try(s1, al_list(f, al_sym("r6final")));
+  const auto s2 = xa_be_leaf_ub_r15_pass(s2r, f);
   if (al_truthy(al_get(al_nth(int64_t{0}, s2), "no-untag"))) {
     return xa_be_leaf_ub_finish_tail(s2, f);
   } else if (al_truthy(al_get(al_nth(int64_t{0}, s2), "no-loopraw"))) {
@@ -1912,6 +1917,41 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     return xa_be_leaf_ub_finish_variants(s2, s1p, f, used_nc);
   }
+}
+
+/// R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
+/// budget; the result carries s2's remaining budget unchanged.
+[[nodiscard]] AlVal xa_be_leaf_ub_r15_pass(auto s2, auto f) {
+  const auto cs = xa_be_leaf_ub_insts_where(
+    al_nth(int64_t{0}, s2),
+    al_get(al_nth(int64_t{0}, s2), "order"),
+    sexp("l.select"),
+    nullptr,
+    nullptr
+  );
+  const auto r = [&]() -> AlVal {
+    if (al_is_null(cs)) {
+      return s2;
+    } else {
+      return xa_be_leaf_ub_try_each(
+        al_list(
+          al_nth(int64_t{0}, s2),
+          al_nth(int64_t{1}, s2),
+          al_nth(int64_t{2}, s2),
+          xa_list_len(cs)
+        ),
+        f,
+        al_sym("r15"),
+        cs
+      );
+    }
+  }();
+  return al_list(
+    al_nth(int64_t{0}, r),
+    al_nth(int64_t{1}, r),
+    al_nth(int64_t{2}, r),
+    al_nth(int64_t{3}, s2)
+  );
 }
 
 /// True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14

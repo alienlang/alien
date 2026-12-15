@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4513,6 +4513,259 @@ function xaBeLeafRwR9g(ref, dn) {
     const r3 = xaBeLeafRwPutBlk(r2, xaBeLeafRbMk(bln, null, null, xaBeLeafRwBailTerm(), ["cold"]));
     const r4 = mapPut(r3, "order", xaBeLeafRwSplice((r3.get("order") ?? null), dbn, [dbn, okn, bln]));
     return xaBeLeafRwDirty(xaBeLeafRwLog(r4, [sym("r9g"), dbn, okn, bln, dn]));
+  }
+}
+
+/**
+ * (R15) Fuse the raw 0/1 selects R7b leaves for a let-bound compound bool phi. Every form is exact on `i64` / `b1`
+ * values (no analysis needed): `nm = (l.select c (i 1) (i 0))` becomes `(l.zext (type i64) c)`; a range pair
+ * `nm = (l.select c1 y (i 0))` with y the single-use 0/1 of c2 and `{c1, c2} = {x >= lo, x <= hi}` (signed, lo <= hi)
+ * becomes `(l.zext (type i64) (l.ule (l.sub x lo) (hi - lo)))` (the signed interval maps onto [0, hi - lo] under the
+ * wrapping subtraction); and `nm = (l.select (l.eq t (i 0)) a b)` with t the single-use 0/1 of c (and the test read
+ * once) becomes `(l.select c b a)` (ne keeps the arm order). Returns the new ref (analysis dirtied, names from `xa-be-leaf-rw-fresh`) or 'fail.
+ */
+function xaBeLeafRwR15(ref, nm) {
+  const d = xaBeLeafRwDef(ref, nm);
+  const ins = ((pairp(d) && (!(al_eq(tail(d), sym("param"))))) ? tail(d) : null);
+  const sel = (
+    al_truthy(ins)
+      ? (al_equal(xaBeLeafRwOp(ins), "l.select") && al_bool((xaListLen(xaAirInstArgs(ins)) === 3n)))
+      : null
+  );
+  const c = (al_truthy(sel) ? xaBeLeafRwR15B1(ref, xaBeLeafRwArg(ins, 0n)) : null);
+  if ((c === null)) {
+    return sym("fail");
+  } else if (al_truthy(xaBeLeafRwR15Eqz(ref, c))) {
+    return xaBeLeafRwR15Swap(ref, head(d), ins, nm, xaBeLeafRwR15Eqz(ref, c));
+  } else if ((!(al_equal(xaBeLeafRwDty(ins), "i64")))) {
+    return sym("fail");
+  } else if ((al_truthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(ins, 1n), 1n)) &&
+    al_truthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(ins, 2n), 0n)))) {
+    return xaBeLeafRwR15Set(ref, head(d), ins, nm, null, c);
+  } else if (al_truthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(ins, 2n), 0n))) {
+    return xaBeLeafRwR15Range(ref, head(d), ins, nm, c);
+  } else {
+    return sym("fail");
+  }
+}
+
+/** The `b1` variable name of operand o, else nil. */
+function xaBeLeafRwR15B1(ref, o) {
+  const v = xaBeLeafRwVname(o);
+  if ((al_truthy(v) && al_equal(xaBeLeafRwTy(ref, v), "b1"))) {
+    return v;
+  } else {
+    return null;
+  }
+}
+
+/** The `b1` c when `i64` t is `(l.zext (type i64) c)` or `(l.select c (i 1) (i 0))`, else nil. */
+function xaBeLeafRwR1501(ref, t) {
+  const i = (al_truthy(t) ? xaBeLeafRwDinst(ref, t) : null);
+  if (((i === null) || (!(al_equal(xaBeLeafRwDty(i), "i64"))))) {
+    return null;
+  } else if ((al_equal(xaBeLeafRwOp(i), "l.zext") && al_truthy(xaBeLeafRwR15ZextB1(ref, i)))) {
+    return xaBeLeafRwR15ZextB1(ref, i);
+  } else if ((al_equal(xaBeLeafRwOp(i), "l.select") &&
+    (xaListLen(xaAirInstArgs(i)) === 3n) &&
+    al_truthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(i, 1n), 1n)) &&
+    al_truthy(xaBeLeafRwR15ImmEq(xaBeLeafRwArg(i, 2n), 0n)))) {
+    return xaBeLeafRwR15B1(ref, xaBeLeafRwArg(i, 0n));
+  } else if (al_truthy(t)) {
+    return null;
+  } else {
+    return null;
+  }
+}
+
+/** The `b1` source of `(l.zext (type i64) c)` instruction i, else nil. */
+function xaBeLeafRwR15ZextB1(ref, i) {
+  const as = xaAirInstArgs(i);
+  if (((xaListLen(as) === 2n) &&
+    pairp(head(as)) &&
+    al_eq(head(head(as)), sym("imm-type")) &&
+    al_equal(al_str(nth(1n, head(as))), "i64"))) {
+    return xaBeLeafRwR15B1(ref, nth(1n, as));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `(c . eq-p)` when `b1` e is `(l.eq t (i 0))` / `(l.ne t (i 0))` (either order) with t the 0/1 of c, e and t each
+ * read once (so the test and the 0/1 both die once the select reads c), else nil.
+ */
+function xaBeLeafRwR15Eqz(ref, e) {
+  const i = xaBeLeafRwDinst(ref, e);
+  const op = (al_truthy(i) ? xaBeLeafRwOp(i) : "");
+  const ok = (
+    al_truthy(i)
+      ? (
+        (al_equal(op, "l.eq") || al_equal(op, "l.ne")) &&
+        al_bool((xaListLen(xaAirInstArgs(i)) === 2n))
+      )
+      : null
+  );
+  const a0 = (al_truthy(ok) ? xaBeLeafRwArg(i, 0n) : null);
+  const a1 = (al_truthy(ok) ? xaBeLeafRwArg(i, 1n) : null);
+  const t0 = ((!al_truthy(ok)) ? null : (al_truthy(xaBeLeafRwR15ImmEq(a1, 0n)) ? xaBeLeafRwVname(a0) : (al_truthy(xaBeLeafRwR15ImmEq(a0, 0n)) ? xaBeLeafRwVname(a1) : null)));
+  const c = (
+    (al_truthy(t0) && (xaBeLeafRwNuses(ref, e) === 1n) && (xaBeLeafRwNuses(ref, t0) === 1n))
+      ? xaBeLeafRwR1501(ref, t0)
+      : null
+  );
+  if (al_truthy(c)) {
+    return cons(c, al_equal(op, "l.eq"));
+  } else {
+    return null;
+  }
+}
+
+/** True when operand o is an immediate whose signed 64-bit word is k. */
+function xaBeLeafRwR15ImmEq(o, k) {
+  const w = xaBeLeafRwImmS(o);
+  return (al_truthy(w) ? al_bool((w === k)) : null);
+}
+
+/** Replace the select ins (nm, block bn) by `(l.select c b a)` for an eq test, `(l.select c a b)` for ne. */
+function xaBeLeafRwR15Swap(ref, bn, ins, nm, ce) {
+  const a = xaBeLeafRwArg(ins, 1n);
+  const b = xaBeLeafRwArg(ins, 2n);
+  return xaBeLeafRwDirty(
+    xaBeLeafRwLog(
+      xaBeLeafRwReplInst(
+        ref,
+        bn,
+        ins,
+        xaAirMkInst(
+          xaAirInstDsts(ins),
+          "l.select",
+          [[sym("var"), head(ce)], (al_truthy(tail(ce)) ? b : a), (al_truthy(tail(ce)) ? a : b)],
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        )
+      ),
+      [sym("r15"), bn, nm]
+    )
+  );
+}
+
+/** Replace ins (nm, block bn) by `[pre...] nm = (l.zext (type i64) c)`. */
+function xaBeLeafRwR15Set(ref, bn, ins, nm, pre, c) {
+  return xaBeLeafRwDirty(
+    xaBeLeafRwLog(
+      xaBeLeafRwReplInstMany(
+        ref,
+        bn,
+        ins,
+        xaAppendFast(
+          pre,
+          [
+            xaAirMkInst(
+              xaAirInstDsts(ins),
+              "l.zext",
+              [[sym("imm-type"), "i64"], [sym("var"), c]],
+              null,
+              xaAirInstSrc(ins),
+              null
+            )
+          ]
+        )
+      ),
+      [sym("r15"), bn, nm]
+    )
+  );
+}
+
+/**
+ * Range pair: nm = (l.select c1 y (i 0)) with y single-use and the 0/1 of c2, c1 and c2 a lower and an upper signed
+ * bound on the same `i64` x with lo <= hi; unless lo is 0, c1 or c2 must be single-use, so the fold never grows the
+ * clone (the two-instruction `l.sub` / `l.ule` replaces y and a dying compare).
+ */
+function xaBeLeafRwR15Range(ref, bn, ins, nm, c1) {
+  const y = xaBeLeafRwVname(xaBeLeafRwArg(ins, 1n));
+  const c2 = ((al_truthy(y) && (xaBeLeafRwNuses(ref, y) === 1n)) ? xaBeLeafRwR1501(ref, y) : null);
+  const b1 = (al_truthy(c2) ? xaBeLeafRwR15Bound(ref, c1) : null);
+  const b2 = (al_truthy(c2) ? xaBeLeafRwR15Bound(ref, c2) : null);
+  const lo = (((b1 === null) || (b2 === null)) ? null : ((al_eq(nth(1n, b1), sym("lo")) && al_eq(nth(1n, b2), sym("hi"))) ? nth(2n, b1) : ((al_eq(nth(1n, b1), sym("hi")) && al_eq(nth(1n, b2), sym("lo"))) ? nth(2n, b2) : null)));
+  const hi = ((lo === null) ? null : (al_eq(nth(1n, b1), sym("hi")) ? nth(2n, b1) : nth(2n, b2)));
+  if (((lo === null) ||
+    (!(al_equal(head(b1), head(b2)))) ||
+    (lo > hi) ||
+    (!((lo === 0n) || (xaBeLeafRwNuses(ref, c1) === 1n) || (xaBeLeafRwNuses(ref, c2) === 1n))))) {
+    return sym("fail");
+  } else {
+    const r = xaBeLeafRwChkInsts(ref, nm, [sym("var"), head(b1)], lo, hi);
+    const is = xaBeLeafRwR15Norm(nth(1n, r), null);
+    return xaBeLeafRwR15Set(nth(0n, r), bn, ins, nm, is, nth(2n, r));
+  }
+}
+
+/** Word-normalize the immediates of the range-check instructions is (`xa-be-leaf-iv-word`). */
+function xaBeLeafRwR15Norm(is, acc) {
+  if ((is === null)) {
+    return reverse(acc);
+  } else {
+    const i = head(is);
+    return xaBeLeafRwR15Norm(tail(is), cons(
+      xaAirMkInst(
+        xaAirInstDsts(i),
+        xaAirInstOp(i),
+        xaBeLeafRwR15Wargs(xaAirInstArgs(i), null),
+        null,
+        null,
+        null
+      ),
+      acc
+    ));
+  }
+}
+
+function xaBeLeafRwR15Wargs(as, acc) {
+  if ((as === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(as)) && al_eq(head(head(as)), sym("imm-i")))) {
+    return xaBeLeafRwR15Wargs(tail(as), cons([sym("imm-i"), head(xaBeLeafIvWord(nth(1n, head(as))))], acc));
+  } else {
+    return xaBeLeafRwR15Wargs(tail(as), cons(head(as), acc));
+  }
+}
+
+/**
+ * `(x side k)` for a `b1` signed bound c on `i64` variable x: side 'lo for `x >= k` (`x > k - 1`, `k <= x`, ...), 'hi
+ * for `x <= k`, with k the bound's signed word (an exclusive bound at the end of the signed range fails), else nil.
+ */
+function xaBeLeafRwR15Bound(ref, c) {
+  const i = xaBeLeafRwDinst(ref, c);
+  const op = (al_truthy(i) ? xaBeLeafRwOp(i) : "");
+  const ok = (
+    al_truthy(i)
+      ? (al_bool((xaListLen(xaAirInstArgs(i)) === 2n)) && al_equal(xaBeLeafRwDty(i), "b1"))
+      : null
+  );
+  const a0 = (al_truthy(ok) ? xaBeLeafRwArg(i, 0n) : null);
+  const a1 = (al_truthy(ok) ? xaBeLeafRwArg(i, 1n) : null);
+  const xv = ((!al_truthy(ok)) ? null : ((al_truthy(xaBeLeafRwImmS(a1)) && al_truthy(xaBeLeafRwVname(a0))) ? xaBeLeafRwVname(a0) : ((al_truthy(xaBeLeafRwImmS(a0)) && al_truthy(xaBeLeafRwVname(a1))) ? xaBeLeafRwVname(a1) : null)));
+  const left = (
+    al_truthy(xv)
+      ? (al_truthy(xaBeLeafRwVname(a0)) ? al_equal(xaBeLeafRwVname(a0), xv) : null)
+      : null
+  );
+  const k = (al_truthy(xv) ? (al_truthy(left) ? xaBeLeafRwImmS(a1) : xaBeLeafRwImmS(a0)) : null);
+  const sop = ((xv === null) ? "" : (al_truthy(left) ? op : (al_equal(op, "l.ge") ? "l.le" : (al_equal(op, "l.le") ? "l.ge" : (al_equal(op, "l.gt") ? "l.lt" : (al_equal(op, "l.lt") ? "l.gt" : ""))))));
+  if (((xv === null) || (!(al_equal(xaBeLeafRwTy(ref, xv), "i64"))))) {
+    return null;
+  } else if (al_equal(sop, "l.ge")) {
+    return [xv, sym("lo"), k];
+  } else if (al_equal(sop, "l.le")) {
+    return [xv, sym("hi"), k];
+  } else if ((al_equal(sop, "l.gt") && (k < xaBeLeafIvSmax()))) {
+    return [xv, sym("lo"), (k + 1n)];
+  } else if ((al_equal(sop, "l.lt") && (k > (0n - xaBeLeafIvSmax() - 1n)))) {
+    return [xv, sym("hi"), (k - 1n)];
+  } else {
+    return null;
   }
 }
 

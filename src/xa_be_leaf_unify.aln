@@ -55,6 +55,7 @@
       ((eq rule 'R12w) (xa-be-leaf-rw-dirty ref0))
       ((eq rule 'R13) (xa-be-leaf-rw-r13 ref0 a))
       ((eq rule 'R14) (xa-be-leaf-rw-r14 ref0 a))
+      ((eq rule 'R15) (xa-be-leaf-rw-r15 ref0 a))
       (t 'fail))))
 
 ;; Search state `(ref script-rev applied-p budget)`: try step while budget > 0; on success record it.
@@ -445,9 +446,10 @@
       ((or (not (nth 2 s2)) (fx>= r cap) (fx<= (nth 3 s2) 0)) (cons s2 r))
       (t (xa-be-leaf-ub-rounds s2 (fx+ r 1) cap cur-ir)))))
 
-;; Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, the
-;; untagging passes (R11p, R12, R13), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`,
-;; `u32` stripping / witnessed `nz`, and dead-code removal.
+;; Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
+;; select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+;; variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
+;; witnessed `nz`, and dead-code removal.
 (def xa-be-leaf-ub-finish (s f used-nc)
   (let* ((sm (if (and (fx> (nth 3 s) 0) (fx> (xa-list-len (get (nth 0 s) "order")) (xa-be-leaf-ub-max-blks)))
                (xa-be-leaf-ub-merge s f 16)
@@ -455,7 +457,8 @@
          (s0 (xa-be-leaf-ub-warm (list (xa-be-leaf-rw-dirty (put (nth 0 sm) "round" f)) (nth 1 sm) nil (nth 3 sm))))
          (s0r (list (xa-be-leaf-rw-r6-seed (nth 0 s0)) (nth 1 s0) (nth 2 s0) (nth 3 s0)))
          (s1 (xa-be-leaf-ub-try-each-capped s0r f 'R6 (xa-be-leaf-ub-blks-by-top (nth 0 s0r) (get (nth 0 s0r) "order") "ret")))
-         (s2 (xa-be-leaf-ub-try s1 (list f 'R6final))))
+         (s2r (xa-be-leaf-ub-try s1 (list f 'R6final)))
+         (s2 (xa-be-leaf-ub-r15-pass s2r f)))
     (cond ((get (nth 0 s2) "no-untag") (xa-be-leaf-ub-finish-tail s2 f))
           ((get (nth 0 s2) "no-loopraw") (xa-be-leaf-ub-finish-pick s2 (xa-be-leaf-ub-untag s2 f nil) f used-nc))
           (t (xa-be-leaf-ub-finish-loopraw s2 f used-nc)))))
@@ -472,6 +475,12 @@
     (if (xa-be-leaf-ub-untag-idle-p s2 s1p)
       (xa-be-leaf-ub-finish-tail s2 f)
       (xa-be-leaf-ub-finish-variants s2 s1p f used-nc))))
+;; R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
+;; budget; the result carries s2's remaining budget unchanged.
+(def xa-be-leaf-ub-r15-pass (s2 f)
+  (let* ((cs (xa-be-leaf-ub-insts-where (nth 0 s2) (get (nth 0 s2) "order") '("l.select") nil nil))
+         (r (if (null cs) s2 (xa-be-leaf-ub-try-each (list (nth 0 s2) (nth 1 s2) (nth 2 s2) (xa-list-len cs)) f 'R15 cs))))
+    (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 s2))))
 ;; True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14
 ;; candidates), so both variants would complete exactly as the tail on s2 (a search-side shortcut; the replay replays
 ;; the recorded steps).
