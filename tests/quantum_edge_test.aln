@@ -469,9 +469,23 @@
          (c1k (f64-vec-make 1024 0.5))
          (bad1k (f64-vec-set (f64-vec-make 1024 0.5) 770 -1.0e-310))
          (o-ok (k/tile-avx64-1k! c1k c1k (f64-vec-make 256 0.0) 0))
-         (o-bad (k/tile-avx64-1k! bad1k c1k (f64-vec-make 256 0.0) 0)))
+         (o-bad (k/tile-avx64-1k! bad1k c1k (f64-vec-make 256 0.0) 0))
+         ;; Regression pins for boundary-swap-hi3-out! when mid-imz=t, out-imz=nil, and run-loc=nil on blocks with q13=0:
+         ;; (a) followed by boundary H(13) previously crashed with Index out of bounds;
+         ;; (b) followed by perm X(11) + tail Z(0) previously set fimz=t and silently skipped negating im (0.5 error);
+         ;; (c) complex mid-imz=nil + noop local run preserves nonzero imaginary plane on untouched blocks.
+         (g14-hi3-crash (vec (sv/qgate-h 0) (sv/qgate-h 13) (sv/qgate-h 12) (sv/qgate-h 11)
+                             (sv/qgate-cnot 13 10) (sv/qgate-s 13) (sv/qgate-h 13)))
+         (g14-hi3-tail (vec (sv/qgate-h 0) (sv/qgate-h 13) (sv/qgate-h 12) (sv/qgate-h 11)
+                            (sv/qgate-cnot 13 10) (sv/qgate-s 13) (sv/qgate-x 11) (sv/qgate-z 0)))
+         (g14-hi3-cx (vec (sv/qgate-s 0) (sv/qgate-h 13) (sv/qgate-h 12) (sv/qgate-h 11)
+                          (sv/qgate-cnot 13 10) (sv/qgate-cp 13 0 0.5) (sv/qgate-h 13))))
     (and (par-serial-bits-eq? s14 g14)
          (par-serial-bits-eq? s14nz g14)
+         (par-serial-bits-eq? s14 g14-hi3-crash)
+         (par-serial-bits-eq? s14 g14-hi3-tail)
+         (par-serial-bits-eq? s14 g14-hi3-cx)
+         (par-serial-bits-eq? s14nz g14-hi3-crash)
          (fused-gatewise-eq? s11 g11)
          (k/tile-sum256-fin? o-ok)
          (not (k/tile-sum256-fin? o-bad))
