@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 179 fns, 0 structs | 25 effectful]
+% [Alien pure view (erlang) | 181 fns, 0 structs | 25 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_r2_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_irv_parity/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0, xat_phase0_forward_macro_guard/1, xat_phase0_forward_macro_guard_compiler/1, xat_phase0_forward_macro_selfcheck/0]).
@@ -2740,7 +2740,69 @@ xat_irvp_first_missing(Ks, Have) ->
         end
     end.
 
-%% Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+%% Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+% local
+xat_irvp_bi_stem(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> string_join(lists:reverse(Acc), "");
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 45) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 62)) of
+                true -> xat_irvp_bi_stem(S, al_wrap((I + 2)), N, al_cons("_to_", Acc));
+                false -> case (C =:= 45) of
+                    true -> xat_irvp_bi_stem(S, al_wrap((I + 1)), N, al_cons("_", Acc));
+                    false -> case (C =:= 33) of
+                        true -> xat_irvp_bi_stem(S, al_wrap((I + 1)), N, Acc);
+                        false -> case (C =:= 63) of
+                            true -> xat_irvp_bi_stem(S, al_wrap((I + 1)), N, al_cons("_p", Acc));
+                            false -> xat_irvp_bi_stem(S, al_wrap((I + 1)), N, al_cons(al_sub(S, I, al_wrap((I + 1))), Acc))
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+% local
+xat_irvp_bi_tbl_pairs(Tbl, Pos, Acc) ->
+    N = al_len(Tbl),
+    Sp = string_find(Tbl, " ", Pos),
+    case (Pos >= N) of
+        true -> Acc;
+        false -> case (Sp =:= Pos) of
+            true -> xat_irvp_bi_tbl_pairs(Tbl, al_wrap((Pos + 1)), Acc);
+            false -> End = case (Sp < 0) of
+                true -> N;
+                false -> Sp
+            end,
+            C1 = string_find(Tbl, ":", Pos),
+            case ((C1 < 0) orelse (C1 >= End)) of
+                true -> xat_irvp_bi_tbl_pairs(Tbl, al_wrap((End + 1)), Acc);
+                false ->
+                    Nm = al_sub(Tbl, Pos, C1),
+                    C2 = string_find(Tbl, ":", al_wrap((C1 + 1))),
+                    Clo = case ((C2 < 0) orelse (C2 >= End)) of
+                        true -> ("rt_clo_" ++ xat_irvp_bi_stem(Nm, 0, al_len(Nm), nil));
+                        false ->
+                            C3 = string_find(Tbl, ":", al_wrap((C2 + 1))),
+                            case ((C3 < 0) orelse (C3 >= End)) of
+                                true -> ("rt_clo_" ++ al_sub(Tbl, al_wrap((C2 + 1)), End));
+                                false -> al_sub(Tbl, al_wrap((C3 + 1)), End)
+                            end
+                    end,
+                    xat_irvp_bi_tbl_pairs(
+                        Tbl,
+                        al_wrap((End + 1)),
+                        case ((al_len(Clo) > 7) andalso (al_sub(Clo, 0, 7) =:= "rt_clo_")) of
+                            true -> al_cons(al_cons(Nm, Clo), Acc);
+                            false -> Acc
+                        end
+                    )
+            end
+        end
+    end.
+
+%% Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`.
 % local
 xat_irvp_bi_pairs(Todo, Acc) ->
     case (Todo =:= nil orelse Todo =:= []) of
@@ -2750,8 +2812,9 @@ xat_irvp_bi_pairs(Todo, Acc) ->
             R = al_cdr(Todo),
             case (not (is_list(X) andalso X =/= [])) of
                 true -> xat_irvp_bi_pairs(R, Acc);
-                false ->
-                    Hit = case al_pairp(al_car(X)) of
+                false -> case ((al_car(X) =:= 'xa-bi-tbl') andalso (xat_list_len(X) =:= 3) andalso is_list(al_nth(2, X))) of
+                    true -> xat_irvp_bi_pairs(R, xat_irvp_bi_tbl_pairs(al_nth(2, X), 0, Acc));
+                    false -> Hit = case al_pairp(al_car(X)) of
                         true ->
                             case al_pairp(al_cdr(X)) of
                                 true ->
@@ -2788,6 +2851,7 @@ xat_irvp_bi_pairs(Todo, Acc) ->
                             false -> Acc
                         end
                     )
+                end
             end
     end.
 

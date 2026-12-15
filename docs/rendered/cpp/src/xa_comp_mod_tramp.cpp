@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 92 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3170,12 +3170,17 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry (`gs:` only).
+/// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf entry (`gs:` and `--lib-tc=r15`).
 [[nodiscard]] AlVal xa_ffi_cstr_leaf_target_p(auto td) {
   return al_or(
     al_is_null(td),
     [&]() -> AlVal {
-      return al_and(xa_tgt_x64_p(td), [&]() -> AlVal { return (!al_truthy(xa_tgt_tc_r15_p(td))); });
+      return al_and(
+        xa_tgt_x64_p(td),
+        [&]() -> AlVal {
+          return ((!al_truthy(xa_tgt_win64_abi_p(td))) && (!al_truthy(xa_tgt_android_p(td))));
+        }
+      );
     }
   );
 }
@@ -3193,13 +3198,20 @@ inline std::string al_string_downcase(std::string s) {
   return xa_be_x64_leaf_in_p(ret_ty, sexp("i64", "int", "u64", "c-ptr", "i32", "u32"));
 }
 
-/// Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return.
+/// Check `export-c` signature eligibility: 0..6 SysV GPR slots (`c-str`, `c-bytes` [2 GPRs], scalar ints, `bool`) and scalar/void return.
 [[nodiscard]] AlVal xa_ffi_cstr_sig_ok_p(auto params, auto ret_ty, auto n, auto has_cstr) {
   if (al_is_null(params)) {
-    return al_and(has_cstr, [&]() -> AlVal { return xa_ffi_cstr_ret_ok_p(ret_ty); });
+    return xa_ffi_cstr_ret_ok_p(ret_ty);
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
-    if (n >= int64_t{6}) {
+    if (al_equal(fty, "c-bytes")) {
+      return al_and(
+        (al_fx_add(n, int64_t{2}) <= int64_t{6}),
+        [&]() -> AlVal {
+          return xa_ffi_cstr_sig_ok_p(al_tail(params), ret_ty, al_fx_add(n, int64_t{2}), true);
+        }
+      );
+    } else if (n >= int64_t{6}) {
       return nullptr;
     } else if (al_equal(fty, "c-str")) {
       return xa_ffi_cstr_sig_ok_p(al_tail(params), ret_ty, al_fx_add(n, int64_t{1}), true);
@@ -3211,77 +3223,160 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Return SysV GPR numbers holding `c-str` parameters at root entry.
+/// Return Alien parameter GPR numbers holding `c-str`/`c-bytes` parameters at root entry (indexed by Alien param position).
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_cstr_regs(auto params, auto gi, auto acc) {
+[[nodiscard]] AlVal xa_ffi_cstr_cstr_regs(auto params, auto pi, auto acc) {
   if (al_is_null(params)) {
     return acc;
   } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
     return xa_ffi_cstr_cstr_regs(
       al_tail(params),
-      al_fx_add(gi, int64_t{1}),
-      al_if(al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"), [&]() { return al_cons(al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9})), acc); }, [&]() { return acc; })
+      al_fx_add(pi, int64_t{1}),
+      al_if((al_equal(fty, "c-str") || al_equal(fty, "c-bytes")), [&]() { return al_cons(al_nth(pi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9})), acc); }, [&]() { return acc; })
     );
   }
 }
 
-/// Count `c-str` parameters in `params`.
+/// Count `c-str`/`c-bytes` borrowed parameters in `params`.
 // local
 [[nodiscard]] AlVal xa_ffi_cstr_cnt_cstr(auto params, auto n) {
   if (al_is_null(params)) {
     return n;
   } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
     return xa_ffi_cstr_cnt_cstr(
       al_tail(params),
-      al_if(al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"), [&]() { return al_fx_add(n, int64_t{1}); }, [&]() { return n; })
+      al_if((al_equal(fty, "c-str") || al_equal(fty, "c-bytes")), [&]() { return al_fx_add(n, int64_t{1}); }, [&]() { return n; })
     );
   }
 }
 
+/// Count total incoming C SysV GPR registers consumed by `params` (`c-bytes` consumes 2 GPRs).
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_cnt_gprs(auto params, auto n) {
+  if (al_is_null(params)) {
+    return n;
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    return xa_ffi_cstr_cnt_gprs(
+      al_tail(params),
+      al_fx_add(n, (al_equal(fty, "c-bytes") ? int64_t{2} : int64_t{1}))
+    );
+  }
+}
+
+/// Check whether `params` has strictly one `c-str` parameter and no other parameters.
+// local
+[[nodiscard]] AlVal xa_ffi_cstr_one_cstr_p(auto params) {
+  return (al_is_pair(params) &&
+    al_is_null(al_tail(params)) &&
+    al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"));
+}
+
 /// Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg).
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_frame_size(auto ng, auto nc) {
-  if ((ng == int64_t{1}) && (nc == int64_t{1})) {
+[[nodiscard]] AlVal xa_ffi_cstr_frame_size(auto ng, auto nc, auto one_cstr) {
+  if (al_truthy(one_cstr)) {
     return int64_t{24};
   } else {
     const auto raw = al_fx_add(al_fx_mul(ng, int64_t{8}), al_fx_mul(nc, int64_t{24}));
-    const auto rem = (raw & int64_t{15});
+    const auto raw1 = al_if((raw == int64_t{0}), [&]() { return int64_t{8}; }, [&]() { return raw; });
+    const auto rem = (raw1 & int64_t{15});
     if (rem <= int64_t{8}) {
-      return al_fx_add(al_fx_sub(raw, rem), int64_t{8});
+      return al_fx_add(al_fx_sub(raw1, rem), int64_t{8});
     } else {
-      return al_fx_add(al_fx_sub(raw, rem), int64_t{24});
+      return al_fx_add(al_fx_sub(raw1, rem), int64_t{24});
     }
   }
 }
 
-/// Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`.
+/// Emit NULL checks (`test r, r; je l-slow`) for `c-str` and bounds checks for `c-bytes` / fixnum scalars onto reversed `acc`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_null_chks(auto params, auto gi, auto l_slow, auto acc) {
+[[nodiscard]] AlVal xa_ffi_cstr_arg_chks(auto params, auto gi, auto l_slow, auto c_sym, auto acc) {
   if (al_is_null(params)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
     const auto reg = al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
-    return xa_ffi_cstr_null_chks(
-      al_tail(params),
-      al_fx_add(gi, int64_t{1}),
-      l_slow,
-      al_if(al_equal(fty, "c-str"), [&]() { return al_cons(al_list(int64_t{5}, "e", l_slow), al_cons(al_list(int64_t{28}, reg, reg), acc)); }, [&]() { return acc; })
-    );
+    if (al_equal(fty, "c-str")) {
+      return xa_ffi_cstr_arg_chks(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        l_slow,
+        c_sym,
+        al_cons(al_list(int64_t{5}, "e", l_slow), al_cons(al_list(int64_t{28}, reg, reg), acc))
+      );
+    } else if (al_equal(fty, "c-bytes")) {
+      const auto nreg = al_nth(al_fx_add(gi, int64_t{1}), sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
+      const auto l_ok = al_cat(".Lcz_cbok_", al_cat(c_sym, al_cat("_", al_str(gi))));
+      return xa_ffi_cstr_arg_chks(
+        al_tail(params),
+        al_fx_add(gi, int64_t{2}),
+        l_slow,
+        c_sym,
+        [&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = acc;
+          [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{28}, nreg, nreg), _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{5}, "e", l_ok), _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{28}, reg, reg), _x_th_3);
+          [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{5}, "e", l_slow), _x_th_4);
+          [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{14}, int64_t{11}, nreg, int64_t{-1}), _x_th_5);
+          [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{10}, int64_t{11}, int64_t{67108863}), _x_th_6);
+          [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{5}, "a", l_slow), _x_th_7);
+          [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(int64_t{1}, int64_t{11}, reg), _x_th_8);
+          [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(int64_t{23}, int64_t{11}, nreg), _x_th_9);
+          [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(int64_t{22}, int64_t{11}, reg), _x_th_10);
+          [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(int64_t{5}, "b", l_slow), _x_th_11);
+          return al_cons(al_list(int64_t{0}, l_ok), _x_th_12);
+        }()
+      );
+    } else if (al_equal(fty, "u64") || al_equal(fty, "c-ptr")) {
+      return xa_ffi_cstr_arg_chks(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        l_slow,
+        c_sym,
+        [&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = acc;
+          [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{1}, int64_t{11}, reg), _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{35}, int64_t{11}, int64_t{60}), _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_3);
+          return al_cons(al_list(int64_t{5}, "ne", l_slow), _x_th_4);
+        }()
+      );
+    } else if (al_equal(fty, "i64") || al_equal(fty, "int")) {
+      return xa_ffi_cstr_arg_chks(
+        al_tail(params),
+        al_fx_add(gi, int64_t{1}),
+        l_slow,
+        c_sym,
+        [&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = acc;
+          [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{1}, int64_t{11}, reg), _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{34}, int64_t{11}, int64_t{3}), _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{36}, int64_t{11}, int64_t{3}), _x_th_3);
+          [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{22}, reg, int64_t{11}), _x_th_4);
+          return al_cons(al_list(int64_t{5}, "ne", l_slow), _x_th_5);
+        }()
+      );
+    } else {
+      return xa_ffi_cstr_arg_chks(al_tail(params), al_fx_add(gi, int64_t{1}), l_slow, c_sym, acc);
+    }
   }
 }
 
 /// Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_save_args(auto ng, auto nc, auto i, auto acc) {
-  if ((ng == int64_t{1}) && (nc == int64_t{1})) {
+[[nodiscard]] AlVal xa_ffi_cstr_save_args(auto ng, auto one_cstr, auto i, auto acc) {
+  if (al_truthy(one_cstr)) {
     return al_cons(al_list(int64_t{3}, int64_t{4}, int64_t{16}, int64_t{7}), acc);
   } else if (i >= ng) {
     return acc;
   } else {
     return xa_ffi_cstr_save_args(
       ng,
-      nc,
+      nullptr,
       al_fx_add(i, int64_t{1}),
       al_cons(al_list(
         int64_t{3},
@@ -3295,15 +3390,15 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_restore_args(auto ng, auto nc, auto i, auto acc) {
-  if ((ng == int64_t{1}) && (nc == int64_t{1})) {
+[[nodiscard]] AlVal xa_ffi_cstr_restore_args(auto ng, auto one_cstr, auto i, auto acc) {
+  if (al_truthy(one_cstr)) {
     return al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, int64_t{16}), acc);
   } else if (i >= ng) {
     return acc;
   } else {
     return xa_ffi_cstr_restore_args(
       ng,
-      nc,
+      nullptr,
       al_fx_add(i, int64_t{1}),
       al_cons(al_list(
         int64_t{2},
@@ -3315,24 +3410,12 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`.
+/// Emit borrowed 24-byte stack descriptor stores for each `c-str` (via `rt_lib_cstr_len`) and `c-bytes` (direct `(ptr, len)`) onto reversed `acc`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_emit_descs(auto params, auto gi, auto ng, auto nc, auto doff, auto l_bail, auto first_p, auto acc) {
+[[nodiscard]] AlVal xa_ffi_cstr_emit_descs(auto params, auto gi, auto ng, auto one_cstr, auto doff, auto l_bail, auto first_p, auto acc) {
   if (al_is_null(params)) {
     return acc;
-  } else if (!(al_equal(xa_be_x64_param_fty(al_head(params)), "c-str"))) {
-    return xa_ffi_cstr_emit_descs(
-      al_tail(params),
-      al_fx_add(gi, int64_t{1}),
-      ng,
-      nc,
-      doff,
-      l_bail,
-      first_p,
-      acc
-    );
-  } else {
-    const auto one_cstr = ((ng == int64_t{1}) && (nc == int64_t{1}));
+  } else if (al_equal(xa_be_x64_param_fty(al_head(params)), "c-str")) {
     const auto a0 = al_if((al_truthy(first_p) && (gi == int64_t{0})), [&]() { return acc; }, [&]() { return al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc); });
     const auto a1 = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = a0;
@@ -3347,29 +3430,71 @@ inline std::string al_string_downcase(std::string s) {
       al_tail(params),
       al_fx_add(gi, int64_t{1}),
       ng,
-      nc,
+      one_cstr,
       al_fx_add(doff, int64_t{24}),
       l_bail,
       nullptr,
       a2
     );
+  } else if (al_equal(xa_be_x64_param_fty(al_head(params)), "c-bytes")) {
+    const auto a1 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = acc;
+      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{142}, int64_t{4}, doff, int64_t{-1}), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(
+        int64_t{2},
+        int64_t{11},
+        int64_t{4},
+        al_fx_mul(al_fx_add(gi, int64_t{1}), int64_t{8})
+      ), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{4}, al_fx_add(doff, int64_t{8}), int64_t{11}), _x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{2}, int64_t{11}, int64_t{4}, al_fx_mul(gi, int64_t{8})), _x_th_4);
+      return al_cons(al_list(int64_t{3}, int64_t{4}, al_fx_add(doff, int64_t{16}), int64_t{11}), _x_th_5);
+    }();
+    return xa_ffi_cstr_emit_descs(
+      al_tail(params),
+      al_fx_add(gi, int64_t{2}),
+      ng,
+      one_cstr,
+      al_fx_add(doff, int64_t{24}),
+      l_bail,
+      first_p,
+      a1
+    );
+  } else {
+    return xa_ffi_cstr_emit_descs(
+      al_tail(params),
+      al_fx_add(gi, int64_t{1}),
+      ng,
+      one_cstr,
+      doff,
+      l_bail,
+      first_p,
+      acc
+    );
   }
 }
 
-/// Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`.
+/// Load Alien argument registers `rdi..r9` (indexed by Alien param position `pi`, reading C GPR save slot `gi`) onto reversed `acc`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_load_args(auto params, auto gi, auto ng, auto nc, auto doff, auto acc) {
+[[nodiscard]] AlVal xa_ffi_cstr_load_args(auto params, auto pi, auto gi, auto doff, auto acc) {
   if (al_is_null(params)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
-    const auto reg = al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
+    const auto reg = al_nth(pi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}));
     if (al_equal(fty, "c-str")) {
       return xa_ffi_cstr_load_args(
         al_tail(params),
+        al_fx_add(pi, int64_t{1}),
         al_fx_add(gi, int64_t{1}),
-        ng,
-        nc,
+        al_fx_add(doff, int64_t{24}),
+        al_cons(al_list(int64_t{14}, reg, int64_t{4}, al_fx_add(doff, int64_t{2})), acc)
+      );
+    } else if (al_equal(fty, "c-bytes")) {
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(pi, int64_t{1}),
+        al_fx_add(gi, int64_t{2}),
         al_fx_add(doff, int64_t{24}),
         al_cons(al_list(int64_t{14}, reg, int64_t{4}, al_fx_add(doff, int64_t{2})), acc)
       );
@@ -3379,36 +3504,32 @@ inline std::string al_string_downcase(std::string s) {
       al_equal(fty, "c-ptr")) {
       return xa_ffi_cstr_load_args(
         al_tail(params),
+        al_fx_add(pi, int64_t{1}),
         al_fx_add(gi, int64_t{1}),
-        ng,
-        nc,
         doff,
         al_cons(al_list(int64_t{34}, reg, int64_t{3}), al_cons(al_list(int64_t{2}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc))
       );
     } else if (al_equal(fty, "i32")) {
       return xa_ffi_cstr_load_args(
         al_tail(params),
+        al_fx_add(pi, int64_t{1}),
         al_fx_add(gi, int64_t{1}),
-        ng,
-        nc,
         doff,
         al_cons(al_list(int64_t{34}, reg, int64_t{3}), al_cons(al_list(int64_t{145}, int64_t{32}, reg, reg), al_cons(al_list(int64_t{2}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc)))
       );
     } else if (al_equal(fty, "u32")) {
       return xa_ffi_cstr_load_args(
         al_tail(params),
+        al_fx_add(pi, int64_t{1}),
         al_fx_add(gi, int64_t{1}),
-        ng,
-        nc,
         doff,
         al_cons(al_list(int64_t{34}, reg, int64_t{3}), al_cons(al_list(int64_t{56}, reg, reg), al_cons(al_list(int64_t{2}, reg, int64_t{4}, al_fx_mul(gi, int64_t{8})), acc)))
       );
     } else if (al_equal(fty, "bool")) {
       return xa_ffi_cstr_load_args(
         al_tail(params),
+        al_fx_add(pi, int64_t{1}),
         al_fx_add(gi, int64_t{1}),
-        ng,
-        nc,
         doff,
         [&]() -> AlVal {
           [[maybe_unused]] const auto _x_th_1 = acc;
@@ -3422,7 +3543,13 @@ inline std::string al_string_downcase(std::string s) {
         }()
       );
     } else {
-      return xa_ffi_cstr_load_args(al_tail(params), al_fx_add(gi, int64_t{1}), ng, nc, doff, acc);
+      return xa_ffi_cstr_load_args(
+        al_tail(params),
+        al_fx_add(pi, int64_t{1}),
+        al_fx_add(gi, int64_t{1}),
+        doff,
+        acc
+      );
     }
   }
 }
@@ -3559,9 +3686,9 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
+/// Assemble the zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_emit_tramp(auto c_sym, auto flbl, auto params, auto ret_ty, auto on_err, auto l_cl0, auto clones) {
+[[nodiscard]] AlVal xa_ffi_cstr_emit_tramp(auto c_sym, auto flbl, auto params, auto ret_ty, auto tc_r15_p, auto on_err, auto l_cl0, auto clones) {
   const auto l_slow = al_cat(".Ltramp_slow_", c_sym);
   const auto l_bail = al_cat(".Lcz_bail_", c_sym);
   const auto slow0 = xa_be_x64_emit_export_c_tramp_sysv_v2_opt(
@@ -3569,14 +3696,14 @@ inline std::string al_string_downcase(std::string s) {
     flbl,
     params,
     ret_ty,
-    nullptr,
+    tc_r15_p,
     on_err,
     true
   );
-  const auto ng = xa_list_len(params);
+  const auto ng = xa_ffi_cstr_cnt_gprs(params, int64_t{0});
   const auto nc = xa_ffi_cstr_cnt_cstr(params, int64_t{0});
-  const auto one_cstr = ((ng == int64_t{1}) && (nc == int64_t{1}));
-  const auto w = xa_ffi_cstr_frame_size(ng, nc);
+  const auto one_cstr = xa_ffi_cstr_one_cstr_p(params);
+  const auto w = xa_ffi_cstr_frame_size(ng, nc, one_cstr);
   const auto doff0 = al_if(al_truthy(one_cstr), [&]() { return int64_t{0}; }, [&]() { return al_fx_mul(ng, int64_t{8}); });
   const auto l_len0 = al_cat(".Lcz_l0_", c_sym);
   const auto l_len1 = al_cat(".Lcz_l1_", c_sym);
@@ -3595,22 +3722,31 @@ inline std::string al_string_downcase(std::string s) {
     ),
     nullptr
   );
-  const auto g1 = xa_ffi_cstr_null_chks(
+  const auto g1 = xa_ffi_cstr_arg_chks(
     params,
     int64_t{0},
     l_slow,
-    al_cons(al_list(int64_t{5}, "ne", l_slow), xa_be_x64_leaf_chk_args_td(params, nullptr, g0))
+    c_sym,
+    al_cons(al_list(int64_t{5}, "ne", l_slow), g0)
   );
   const auto g1b = xa_ffi_cstr_save_args(
     ng,
-    nc,
+    one_cstr,
     int64_t{0},
     al_cons(al_list(int64_t{12}, int64_t{4}, w), g1)
   );
-  const auto g1c = al_if(al_truthy(one_cstr), [&]() { return xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, g1b); }, [&]() { return xa_ffi_cstr_emit_descs(params, int64_t{0}, ng, nc, doff0, l_bail, true, g1b); });
+  const auto g1c = [&]() -> AlVal {
+    if (al_truthy(one_cstr)) {
+      return xa_ffi_cstr_emit_len_fast(l_len0, l_len1, l_lens, l_dn, g1b);
+    } else if (nc > int64_t{0}) {
+      return xa_ffi_cstr_emit_descs(params, int64_t{0}, ng, nullptr, doff0, l_bail, true, g1b);
+    } else {
+      return g1b;
+    }
+  }();
   const auto g2a = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = g1c;
-    [[maybe_unused]] const auto _x_th_2 = xa_ffi_cstr_load_args(params, int64_t{0}, ng, nc, doff0, _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_ffi_cstr_load_args(params, int64_t{0}, int64_t{0}, doff0, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, l_cl0), _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{10}, int64_t{0}, int64_t{15}), _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{5}, "e", l_bail), _x_th_4);
@@ -3621,7 +3757,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto g2b = al_if(al_truthy(one_cstr), [&]() { return xa_ffi_cstr_emit_len_tails(l_len0, l_len1, l_lens, l_dn, l_bail, g2a); }, [&]() { return g2a; });
   const auto g2 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = al_cons(al_list(int64_t{0}, l_bail), g2b);
-    [[maybe_unused]] const auto _x_th_2 = xa_ffi_cstr_restore_args(ng, nc, int64_t{0}, _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_ffi_cstr_restore_args(ng, one_cstr, int64_t{0}, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{11}, int64_t{4}, w), _x_th_2);
     return al_cons(al_list(int64_t{7}, l_slow), _x_th_3);
   }();
@@ -3635,7 +3771,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf.
+/// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
 [[nodiscard]] AlVal xa_ffi_cstr_leaf_or_scalar(auto d, auto flbl, auto fn_lbl_map, auto idx, auto td) {
   const auto s = xa_be_x64_leaf_tramp_try(d, flbl, idx, td);
   if (!al_is_null(s)) {
@@ -3645,11 +3781,12 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined.
+/// Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
 [[nodiscard]] AlVal xa_ffi_cstr_leaf_tramp_try(auto d, auto flbl, auto fn_lbl_map, auto idx, auto td) {
   const auto params = xa_ffi_exp_params(d);
   const auto ret_ty = al_str(xa_ffi_exp_ret(d));
   const auto c_sym = xa_ffi_exp_c_sym(d);
+  const auto tc_r15_p = al_and((!al_is_null(td)), [&]() -> AlVal { return xa_tgt_tc_r15_p(td); });
   const auto hit = al_get(idx, flbl);
   if (!(al_truthy(xa_ffi_cstr_leaf_target_p(td)) &&
     al_is_pair(hit) &&
@@ -3662,10 +3799,19 @@ inline std::string al_string_downcase(std::string s) {
       return nullptr;
     } else {
       const auto order = al_nth(int64_t{0}, ar);
-      const auto only_bor = (!(al_truthy(al_nth(int64_t{1}, ar))));
+      const auto has_bor = (xa_ffi_cstr_cnt_cstr(params, int64_t{0}) > int64_t{0});
+      const auto only_bor = [&]() -> AlVal {
+        if (!al_truthy(has_bor)) {
+          return al_sym("raw");
+        } else if (!(al_truthy(al_nth(int64_t{1}, ar)))) {
+          return true;
+        } else {
+          return nullptr;
+        }
+      }();
       const auto rcalled = al_nth(int64_t{2}, ar);
       const auto cl_map = xa_ffi_cstr_cl_map(order, c_sym, int64_t{0}, AlMap{});
-      const auto cregs = al_if(al_truthy(rcalled), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_cstr_regs(params, int64_t{0}, nullptr); });
+      const auto cregs = al_if((al_truthy(rcalled) || (!al_truthy(has_bor))), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_cstr_regs(params, int64_t{0}, nullptr); });
       const auto clones = xa_ffi_cstr_clone_all(
         order,
         idx,
@@ -3685,6 +3831,7 @@ inline std::string al_string_downcase(std::string s) {
           flbl,
           params,
           ret_ty,
+          tc_r15_p,
           xa_ffi_exp_on_error(d),
           al_get(cl_map, flbl),
           clones

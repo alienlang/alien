@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 68 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 68 effectful]
 # effects: sys-exec=29, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1542,6 +1542,31 @@ def xat_p19_run_calls(comp, bp1, bp2, lp, calls):
 # ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 # since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 # must all accept it: a builtin that is missing from one of them fails this test.
+# Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
+# local
+def xat_p19_tbl_entries(tbl, pos, acc):
+    sp = string_find(tbl, " ", pos)
+    if ((sp < 0) or (al_wrap((sp + 1)) >= al_len(tbl))):
+        return acc
+    else:
+        c = string_find(tbl, ":", al_wrap((sp + 1)))
+        if (c < 0):
+            return acc
+        else:
+            nm = al_sub(tbl, al_wrap((sp + 1)), c)
+            return xat_p19_tbl_entries(tbl, c, (acc if ((al_len(nm) >= 2) and al_equal(al_sub(nm, 0, 2), "__")) else cons(nm, acc)))
+
+# Scan `(xa-bi-tbl name "...")` flat tables in `txt[pos..lim)` for non-internal builtin names.
+# local
+def xat_p19_collect_tbls(txt, pos, lim, acc):
+    p = string_find(txt, "(xa-bi-tbl name \"", pos)
+    if ((p < 0) or (p >= lim)):
+        return reverse(acc)
+    else:
+        s = al_wrap((p + 17))
+        q = string_find(txt, "\"", s)
+        return xat_p19_collect_tbls(txt, al_wrap((q + 1)), lim, xat_p19_tbl_entries(al_sub(txt, s, q), 0, acc))
+
 # Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 def xat_p19_collect_names(txt, pos, lim, acc):
     p = string_find(txt, "(equal name \"", pos)
@@ -1635,7 +1660,10 @@ def xat_p19_builtin_parity(cfg, cli_bin, comp, td):
     emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"))
     a = string_find(anal, "(def xa-builtin-info-a", 0)
     z = string_find(anal, "(def xa-builtin-arity-range", 0)
-    names = xat_p19_drop_ffi(append(xat_p19_collect_names(anal, a, z, None), xat_p19_collect_std(emb, 0, None)), None)
+    names = xat_p19_drop_ffi(append(
+        xat_p19_collect_names(anal, a, z, None),
+        append(xat_p19_collect_tbls(anal, a, z, None), xat_p19_collect_std(emb, 0, None))
+    ), None)
     n = al_len(names)
     sbnames = xat_p19_drop_jit(names, None)
     nsb = al_len(sbnames)

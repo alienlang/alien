@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2095,15 +2095,53 @@ def xa_ffi_cstr_mir_reach(wl, bm, nxt, lm, cl_map, bail_bm, seen):
         else:
             return xa_ffi_cstr_mir_reach(xa_rev_prepend(head(sr), (cons(nxt.get(head(wl)), tail(wl)) if al_truthy(tail(sr)) else tail(wl))), bm, nxt, lm, cl_map, bail_bm, map_put(seen, head(wl), True))
 
-# Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+# Check whether a non-entry MIR block unconditionally jumps to a label already marked in `bm` (after optional cold stack-chk/frame setup).
 # local
-def xa_ffi_cstr_mark_bail_blks(blks, entry, bm):
+def xa_ffi_cstr_mir_jmp_bail_p(xs, bm):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_be_x64_leaf_stack_chk_p(xs)):
+        return xa_ffi_cstr_mir_jmp_bail_p(tail(tail(tail(xs))), bm)
+    elif (not pairp(head(xs))):
+        return None
+    else:
+        op = head(head(xs))
+        if (al_equal(op, 7) or al_equal(op, 8)):
+            return al_bool((not (bm.get(nth(1, head(xs))) is None)))
+        elif (al_equal(op, 5) or al_equal(op, 6) or al_equal(op, 9) or al_equal(op, 21)):
+            return None
+        else:
+            return xa_ffi_cstr_mir_jmp_bail_p(tail(xs), bm)
+
+# Mark every non-entry MIR block that unconditionally executes or jumps to a cold bailout block (2-pass).
+# local
+def xa_ffi_cstr_mark_bail_blks_pass2(blks, entry, bm):
     if (blks is None):
         return bm
     else:
         b = head(blks)
         lbl = head(b)
-        return xa_ffi_cstr_mark_bail_blks(tail(blks), entry, (
+        return xa_ffi_cstr_mark_bail_blks_pass2(tail(blks), entry, (
+            map_put(bm, lbl, True)
+            if ((not al_equal(lbl, entry)) and
+                (not al_truthy(bm.get(lbl))) and
+                al_truthy(xa_ffi_cstr_mir_jmp_bail_p(tail(b), bm)))
+            else bm
+        ))
+
+# Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+# local
+def xa_ffi_cstr_mark_bail_blks(blks, entry, bm):
+    return xa_ffi_cstr_mark_bail_blks_pass2(blks, entry, xa_ffi_cstr_mark_bail_blks_p1(blks, entry, bm))
+
+# local
+def xa_ffi_cstr_mark_bail_blks_p1(blks, entry, bm):
+    if (blks is None):
+        return bm
+    else:
+        b = head(blks)
+        lbl = head(b)
+        return xa_ffi_cstr_mark_bail_blks_p1(tail(blks), entry, (
             map_put(bm, lbl, True)
             if ((not al_equal(lbl, entry)) and al_truthy(xa_ffi_cstr_mir_bail_blk_p(tail(b))))
             else bm
@@ -2121,7 +2159,7 @@ def xa_ffi_cstr_emit_byte_ld(dst, base, idx, disp, only_bor, hreg, pfx, cnt, res
         r11_ok = (True if al_equal(dst, 11) else xa_ffi_cstr_reg_dead_wl([rest], 11, tails, {}))
         if (not al_truthy(r11_ok)):
             return sym("fail")
-        elif al_truthy(only_bor):
+        elif al_eq(only_bor, True):
             return cons(al_wrap((cnt + 1)), cons(ld, cons([2, 11, base, 14], acc)))
         elif (not al_truthy(xa_ffi_cstr_flags_dead_p(rest, xa_be_x64_leaf_all_flags(), tails, {}))):
             return sym("fail")
@@ -2255,11 +2293,22 @@ def xa_ffi_cstr_emit_insts(xs, fall, cfg, cnt, ub, dead, acc):
                 return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             else:
                 return sym("fail")
+        elif (al_equal(op, 70) and
+            al_equal(nth(2, ins), 320) and
+            al_truthy(xa_ffi_cstr_reg_ok_p(nth(1, ins), allowed))):
+            return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons([4, nth(1, ins), 3], acc))
         elif al_equal(op, 38):
             d = nth(1, ins)
             b = nth(2, ins)
             disp = nth(3, ins)
-            if (al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) and
+            if (al_eq(only_bor, sym("raw")) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) and
+                numberp(disp) and
+                (al_equal(disp, 0) or (disp >= 14))):
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
+            elif ((not al_eq(only_bor, sym("raw"))) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) and
                 al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) and
                 (not al_equal(b, 11)) and
                 numberp(disp) and
@@ -2276,7 +2325,15 @@ def xa_ffi_cstr_emit_insts(xs, fall, cfg, cnt, ub, dead, acc):
             b = nth(2, ins)
             ix = nth(3, ins)
             disp = (nth(4, ins) if pairp(tail(tail(tail(tail(ins))))) else 0)
-            if (al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) and
+            if (al_eq(only_bor, sym("raw")) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(ix, allowed)) and
+                numberp(disp) and
+                (al_equal(disp, 0) or (disp >= 14))):
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
+            elif ((not al_eq(only_bor, sym("raw"))) and
+                al_truthy(xa_ffi_cstr_reg_ok_p(d, allowed)) and
                 al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) and
                 al_truthy(xa_ffi_cstr_reg_ok_p(ix, allowed)) and
                 (not al_equal(b, 11)) and
@@ -2392,7 +2449,7 @@ def xa_ffi_cstr_clone_one(hlbl, u_ir, cl_map, only_bor, cregs, l_cl, pfx):
         pro_ir = (None if al_truthy(drop_fr) else pro_ir0)
         hoist = (
             xa_ffi_cstr_find_hoist([7, 6, 2, 1, 8, 9], tail(head(blks0)), blks0, seen, bail_bm, hlbl, lm)
-            if (al_truthy(only_bor) and (not al_eq(seen, sym("fail"))))
+            if (al_eq(only_bor, True) and (not al_eq(seen, sym("fail"))))
             else None
         )
         hreg = (None if (hoist is None) else nth(0, hoist))

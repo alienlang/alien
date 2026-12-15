@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -376,9 +376,8 @@ func xaBeX64TrampLoadAlienArgs(idx any, n any, acc any) any {
 	}
 }
 
-// Emit return-value unmarshaling directly from `rax` into C-side save slot `[outer_c_rsp + 0]`, inlining
-// register-only fixnum fast paths for `i64`/`int`/`u64`/`c-ptr`/`i32`/`u32`/`bool` (all slow `rt_ffi_val_to_*`
-// unmarshalers are non-allocating, avoiding any store-to-load stall on `[rbp - 16]`).
+// Emit return-value unmarshaling directly from `rax` into `[outer_c_rsp + 0]`, inlining register-only fixnum fast
+// paths for scalar returns (non-allocating `rt_ffi_val_to_*` slow fallbacks).
 func xaBeX64TrampUnmarshalRet(retTy any, outerOff any, cSym any, acc any) any {
 	if alEqual(retTy, "void") {
 		return acc
@@ -1943,7 +1942,9 @@ func xaBeX64TrampShCatchBarrier(tcR15P any, acc any) any {
 }
 
 // Shared outlined SysV entry helper `__xa_x64_tramp_sysv_entry` (`rdi=&rbp[base-off]`, `rsi=l_catch_f`,
-// `rdx=l_catch_r`, `r10=outer_rsp`, `rbp=tramp_rbp`, `rsp=tramp_rsp-8`).
+// `rdx=l_catch_r`, `r10=outer_rsp`, `rbp=tramp_rbp`, `rsp=tramp_rsp-8`). Outermost non-reentrant host entries skip
+// the 4-slot TC save (TC[320]=3, TC[504]=TC[73808], TC[65496]=0, TC[216]=0 on catch) and catch-return barrier
+// (TC[208] is already 0, which rt_unwind_return dispatches directly to rt_bad_ret).
 // local
 func xaBeX64TrampShEntry(tcR15P any, acc any) any {
 	a0 := func() any {
@@ -1955,17 +1956,9 @@ func xaBeX64TrampShEntry(tcR15P any, acc any) any {
 		)
 	}()
 	a1 := xaBeX64TrampClearErrOnto(".Ltramp_sh_clrf", a0)
-	a2 := func() any {
-		__th_1 := a1
-		return xaBeX64TrampEmitConst(
-			"70 11 320;3 7 -16 11;70 11 504;3 7 -24 11;70 11 65496;3 7 -80 11;70 11 216;3 7 -96 11;71 344 5;71 352 8;71 360 6",
-			__th_1,
-		)
-	}()
-	a3 := func() any { if alTruthy(tcR15P) { return alCons([]any{14, 9, 15, 8704}, a2) }; return alCons([]any{11, 9, 8704}, alCons([]any{70, 9, 0}, a2)) }()
 	a4 := func() any {
-		__th_1 := a3
-		__th_2 := xaBeX64TrampEmitConst("142 9 0 0;3 9 8 5;3 9 16 8;15 0 rt_bad_ret;3 9 24 0;71 208 9", __th_1)
+		__th_1 := a1
+		__th_2 := xaBeX64TrampEmitConst("71 344 5;71 352 8;71 360 6", __th_1)
 		__th_3 := alCons([]any{21}, __th_2)
 		__th_4 := xaBeX64TrampEmitConst("0 .Ltramp_sh_rin;142 10 136 1;11 0 1;71 70040 0", __th_3)
 		__th_5 := alCons([]any{9, "__xa_x64_tramp_tc_save"}, __th_4)
@@ -1977,10 +1970,8 @@ func xaBeX64TrampShEntry(tcR15P any, acc any) any {
 }
 
 // Shared outlined SysV normal-exit helper `__xa_x64_tramp_sysv_exit` (`rdi=&rbp[base-off]`, returns `r10=outer_rsp`).
-// On outermost fast exit, clears `[rbp-8]=0` (dead marshaled args) and calls `rt_lib_exit_maybe_trim` so transient
-// >8 MiB C-FFI allocations are reclaimed and `MADV_DONTNEED`-trimmed automatically with zero small-call overhead.
-// In `%gs:` mode (`not tc-r15-p`), fuses host `%gs:` restoration directly at the tail so normal exit avoids an extra
-// `call`/`ret` through `__xa_x64_tramp_gs_rest`.
+// Inlines the fast trim guard before `rt_lib_exit_maybe_trim` and skips 4-slot TC restoration on outermost host exit;
+// `%gs:` mode fuses host `%gs:` restoration at the tail. Single stack layout (`push rdi` / `pop rdi`) for exact CFI.
 // local
 func xaBeX64TrampShExit(tcR15P any, acc any) any {
 	a0 := func() any {
@@ -1992,7 +1983,7 @@ func xaBeX64TrampShExit(tcR15P any, acc any) any {
 		)
 		__th_4 := xaBeX64TrampClearErrOnto(".Ltramp_sh_cexf", __th_3)
 		return xaBeX64TrampEmitConst(
-			"142 5 -8 0;9 rt_lib_exit_maybe_trim;163 0 0;71 208 0;71 200 0;71 224 0;19 7;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;71 70040 0;2 10 7 -120",
+			"70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 144;70 11 152;23 0 11;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;1 0 12;70 11 16;24 0 11;10 0 2097152;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 2097152;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;142 5 -8 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120",
 			__th_4,
 		)
 	}()
@@ -2040,7 +2031,7 @@ func xaBeX64TrampShCatch(tcR15P any, acc any) any {
 	af := func() any {
 		__th_1 := af1
 		__th_2 := xaBeX64TrampEmitConst(
-			"1 7 0;9 rt_ffi_set_last_err_val;2 7 4 0;2 7 7 -80;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;2 7 4 0;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120",
+			"1 7 0;9 rt_ffi_set_last_err_val;163 7 7;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;150 216 0;150 320 3;70 11 73808;71 504 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120",
 			__th_1,
 		)
 		return alCons([]any{21}, __th_2)
@@ -2280,7 +2271,157 @@ func xaBeX64TrampSysvCatchOntoOpt(cSym any, tcOffs any, baseOff any, outerOff an
 	}
 }
 
+// Return t when `params`/`ret-ty` qualify for the inline scalar register-direct Tier-0 fast path (0..6 GPR scalar params,
+// scalar/void return).
+// local
+func xaBeX64TrampFastSigP(params any, retTy any, n any) any {
+	if (params == nil) {
+		return (alEqual(retTy, "i64") ||
+			alEqual(retTy, "int") ||
+			alEqual(retTy, "u64") ||
+			alEqual(retTy, "c-ptr") ||
+			alEqual(retTy, "i32") ||
+			alEqual(retTy, "u32") ||
+			alEqual(retTy, "bool") ||
+			alEqual(retTy, "void"))
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		return alAnd(
+			(n < 6),
+			func() any {
+				return alAnd(
+					(alEqual(fty, "i64") ||
+						alEqual(fty, "int") ||
+						alEqual(fty, "u64") ||
+						alEqual(fty, "c-ptr") ||
+						alEqual(fty, "i32") ||
+						alEqual(fty, "u32") ||
+						alEqual(fty, "bool")),
+					func() any {
+						return xaBeX64TrampFastSigP(alTail(params), retTy, alWrap((n + 1)))
+					},
+				)
+			},
+		)
+	}
+}
+
+// Emit non-destructive in-place fixnum range checks for 0..6 scalar GPR args (branching to `l-sl` on overflow
+// before modifying any incoming C argument register).
+// local
+func xaBeX64TrampFastChkArgs(params any, idx any, lSl any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		reg := nth(idx, []any{7, 6, 2, 1, 8, 9})
+		return xaBeX64TrampFastChkArgs(
+			alTail(params),
+			alWrap((idx + 1)),
+			lSl,
+			func() any {
+				if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+					__th_1 := acc
+					__th_2 := alCons([]any{1, 11, reg}, __th_1)
+					__th_3 := alCons([]any{35, 11, 60}, __th_2)
+					__th_4 := alCons([]any{28, 11, 11}, __th_3)
+					return alCons([]any{5, "ne", lSl}, __th_4)
+				} else if (alEqual(fty, "i64") || alEqual(fty, "int")) {
+					__th_1 := acc
+					__th_2 := alCons([]any{1, 11, reg}, __th_1)
+					__th_3 := alCons([]any{34, 11, 3}, __th_2)
+					__th_4 := alCons([]any{36, 11, 3}, __th_3)
+					__th_5 := alCons([]any{22, reg, 11}, __th_4)
+					return alCons([]any{5, "ne", lSl}, __th_5)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Tag 0..6 validated scalar GPR args in-place in SysV registers `rdi..r9` (zero stack spills/reloads).
+// local
+func xaBeX64TrampFastTagArgs(params any, idx any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		reg := nth(idx, []any{7, 6, 2, 1, 8, 9})
+		return xaBeX64TrampFastTagArgs(
+			alTail(params),
+			alWrap((idx + 1)),
+			func() any {
+				if (alEqual(fty, "i64") || alEqual(fty, "int") || alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+					return alCons([]any{34, reg, 3}, acc)
+				} else if alEqual(fty, "i32") {
+					__th_1 := acc
+					__th_2 := alCons([]any{145, 32, reg, reg}, __th_1)
+					return alCons([]any{34, reg, 3}, __th_2)
+				} else if alEqual(fty, "u32") {
+					__th_1 := acc
+					__th_2 := alCons([]any{56, reg, reg}, __th_1)
+					return alCons([]any{34, reg, 3}, __th_2)
+				} else if alEqual(fty, "bool") {
+					__th_1 := acc
+					__th_2 := alCons([]any{31, reg, 255}, __th_1)
+					__th_3 := alCons([]any{28, reg, reg}, __th_2)
+					__th_4 := alCons([]any{4, 11, 7}, __th_3)
+					__th_5 := alCons([]any{16, 10, "rt_val_t"}, __th_4)
+					__th_6 := alCons([]any{76, "ne", 11, 10}, __th_5)
+					return alCons([]any{1, reg, 11}, __th_6)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Return t when `params` contains any 64-bit integer/pointer type that can overflow 61/60-bit fixnum range.
+// local
+func xaBeX64TrampHasOvfArgP(params any) any {
+	if (params == nil) {
+		return nil
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		return alOr(
+			alEqual(fty, "i64"),
+			func() any {
+				return alOr(
+					alEqual(fty, "int"),
+					func() any {
+						return alOr(
+							alEqual(fty, "u64"),
+							func() any {
+								return alOr(alEqual(fty, "c-ptr"), func() any { return xaBeX64TrampHasOvfArgP(alTail(params)) })
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Load 0..6 saved C GPR args from `[r10 + i*8]` directly into `rdi..r9` onto reversed `acc`.
+// local
+func xaBeX64TrampFastLoadCargs(i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaBeX64TrampFastLoadCargs(
+			alWrap((i + 1)),
+			n,
+			alCons([]any{2, nth(i, []any{7, 6, 2, 1, 8, 9}), 10, alWrap((i * 8))}, acc),
+		)
+	}
+}
+
 // Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`).
+// Single unified frame (`rbp+216`) for exact DWARF CFI across all normal/catch paths; 0..6 scalar GPR exports skip
+// GC-slot nil-fills and stack marshaling on the fixnum fast path, falling back to cold `.Ltramp_msl` on BigInt overflow.
 func xaBeX64EmitExportCTrampSysvV2Opt(cSym any, alienFn any, params any, retTy any, tcR15P any, onErr any, outP any) any {
 	nparams := xaListLen(params)
 	argCnts := xaBeX64CountParamTys(params, 0, 0)
@@ -2298,6 +2439,9 @@ func xaBeX64EmitExportCTrampSysvV2Opt(cSym any, alienFn any, params any, retTy a
 	lPrEr := alCat(".Ltramp_prer_", cSym)
 	lDnEr := alCat(".Ltramp_dner_", cSym)
 	lGsKeep := alCat(".Ltramp_gsk_", cSym)
+	lMsl := alCat(".Ltramp_msl_", cSym)
+	lGo := alCat(".Ltramp_go_", cSym)
+	scFastP := alAnd(outP, func() any { return xaBeX64TrampFastSigP(params, retTy, 0) })
 	a0Pre := func() any {
 		__th_1 := []any{[]any{0, cSym}}
 		__th_2 := alCons([]any{18, 3}, __th_1)
@@ -2332,18 +2476,29 @@ func xaBeX64EmitExportCTrampSysvV2Opt(cSym any, alienFn any, params any, retTy a
 	a1 := func() any {
 		__th_1 := a1b
 		__th_2 := xaBeX64TrampEmitConst("1 10 4;20 0;1 5 4", __th_1)
-		__th_3 := alCons([]any{20, mSlots}, __th_2)
+		__th_3 := alCons([]any{20, func() any { if alTruthy(scFastP) { return 0 }; return mSlots }()}, __th_2)
 		__th_4 := alCons([]any{12, 4, frameSz}, __th_3)
 		return alCons([]any{3, 5, outerOff, 10}, __th_4)
 	}()
-	a2 := xaBeX64TrampNilSlots(0, mSlots, a1)
+	a2 := func() any { if alTruthy(scFastP) { return a1 }; return xaBeX64TrampNilSlots(0, mSlots, a1) }()
 	a4 := xaBeX64TrampSysvEntryOntoOpt(cSym, tcOffs, baseOff, tcR15P, outP, a2)
-	a5 := xaBeX64TrampMarshalArgsSysv(params, 0, 0, 0, 0, outerOff, cSym, a4)
-	a6 := xaBeX64TrampLoadAlienArgs(
-		0,
-		func() any { if ((nparams > 0) && (nparams <= 6)) { return alWrap((nparams - 1)) }; return nparams }(),
-		a5,
-	)
+	a6 := func() any {
+		if alTruthy(scFastP) {
+			__th_1 := a4
+			__th_2 := alCons([]any{2, 10, 5, outerOff}, __th_1)
+			__th_3 := xaBeX64TrampFastLoadCargs(0, nparams, __th_2)
+			__th_4 := xaBeX64TrampFastChkArgs(params, 0, lMsl, __th_3)
+			__th_5 := xaBeX64TrampFastTagArgs(params, 0, __th_4)
+			return alCons([]any{0, lGo}, __th_5)
+		} else {
+			a5 := xaBeX64TrampMarshalArgsSysv(params, 0, 0, 0, 0, outerOff, cSym, a4)
+			return xaBeX64TrampLoadAlienArgs(
+				0,
+				func() any { if ((nparams > 0) && (nparams <= 6)) { return alWrap((nparams - 1)) }; return nparams }(),
+				a5,
+			)
+		}
+	}()
 	a7 := alCons([]any{9, alienFn}, a6)
 	a8 := xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, a7)
 	a11 := xaBeX64TrampSysvExitOntoOpt(cSym, tcOffs, baseOff, outerOff, nparams, tcR15P, outP, a8)
@@ -2367,18 +2522,32 @@ func xaBeX64EmitExportCTrampSysvV2Opt(cSym any, alienFn any, params any, retTy a
 			return alCons([]any{2, 0, 10, 0}, a12)
 		}
 	}()
+	lEp := alCat(".Ltramp_ep_", cSym)
 	a14 := func() any {
 		__th_1 := a13
-		__th_2 := xaBeX64TrampEmitConst("1 4 10;11 4 152", __th_1)
-		__th_3 := alCons([]any{19, 15}, __th_2)
-		__th_4 := alCons([]any{19, 14}, __th_3)
-		__th_5 := alCons([]any{19, 13}, __th_4)
-		__th_6 := alCons([]any{19, 12}, __th_5)
-		__th_7 := alCons([]any{19, 5}, __th_6)
-		__th_8 := alCons([]any{19, 3}, __th_7)
-		return alCons([]any{21}, __th_8)
+		__th_2 := alCons([]any{1, 4, 10}, __th_1)
+		__th_3 := alCons([]any{0, lEp}, __th_2)
+		__th_4 := alCons([]any{11, 4, 152}, __th_3)
+		__th_5 := alCons([]any{19, 15}, __th_4)
+		__th_6 := alCons([]any{19, 14}, __th_5)
+		__th_7 := alCons([]any{19, 13}, __th_6)
+		__th_8 := alCons([]any{19, 12}, __th_7)
+		__th_9 := alCons([]any{19, 5}, __th_8)
+		__th_10 := alCons([]any{19, 3}, __th_9)
+		return alCons([]any{21}, __th_10)
 	}()
-	a17 := xaBeX64TrampSysvCatchOntoOpt(cSym, tcOffs, baseOff, outerOff, tcR15P, outP, a14)
+	a15 := func() any {
+		if (alTruthy(scFastP) && alTruthy(xaBeX64TrampHasOvfArgP(params))) {
+			__th_1 := alCons([]any{142, 5, -8, mSlots}, alCons([]any{0, lMsl}, a14))
+			__th_2 := xaBeX64TrampNilSlots(0, mSlots, __th_1)
+			__th_3 := xaBeX64TrampMarshalArgsSysv(params, 0, 0, 0, 0, outerOff, cSym, __th_2)
+			__th_4 := xaBeX64TrampLoadAlienArgs(0, alWrap((nparams - 1)), __th_3)
+			return alCons([]any{7, lGo}, __th_4)
+		} else {
+			return a14
+		}
+	}()
+	a17 := xaBeX64TrampSysvCatchOntoOpt(cSym, tcOffs, baseOff, outerOff, tcR15P, outP, a15)
 	a18 := func() any {
 		if alTruthy(tcR15P) {
 			return a17
@@ -2389,30 +2558,15 @@ func xaBeX64EmitExportCTrampSysvV2Opt(cSym any, alienFn any, params any, retTy a
 		}
 	}()
 	a19 := xaBeX64TrampErrRetOnto(retTy, onErr, a18)
-	a20 := func() any {
+	__th_1 := func() any {
 		__th_1 := a19
-		__th_2 := xaBeX64TrampEmitConst("1 4 10;11 4 152", __th_1)
-		__th_3 := alCons([]any{19, 15}, __th_2)
-		__th_4 := alCons([]any{19, 14}, __th_3)
-		__th_5 := alCons([]any{19, 13}, __th_4)
-		__th_6 := alCons([]any{19, 12}, __th_5)
-		__th_7 := alCons([]any{19, 5}, __th_6)
-		__th_8 := alCons([]any{19, 3}, __th_7)
-		return alCons([]any{21}, __th_8)
+		__th_2 := alCons([]any{1, 4, 10}, __th_1)
+		return alCons([]any{7, lEp}, __th_2)
 	}()
-	a22 := xaBeX64TrampErrRetOnto(retTy, onErr, alCons([]any{0, lFail}, a20))
-	a23 := func() any {
-		__th_1 := a22
-		__th_2 := alCons([]any{11, 4, 152}, __th_1)
-		__th_3 := alCons([]any{19, 15}, __th_2)
-		__th_4 := alCons([]any{19, 14}, __th_3)
-		__th_5 := alCons([]any{19, 13}, __th_4)
-		__th_6 := alCons([]any{19, 12}, __th_5)
-		__th_7 := alCons([]any{19, 5}, __th_6)
-		__th_8 := alCons([]any{19, 3}, __th_7)
-		return alCons([]any{21}, __th_8)
-	}()
-	return reverse(a23)
+	__th_2 := alCons([]any{0, lFail}, __th_1)
+	__th_3 := xaBeX64TrampErrRetOnto(retTy, onErr, __th_2)
+	__th_4 := alCons([]any{7, lEp}, __th_3)
+	return reverse(__th_4)
 }
 
 // Emit self-contained SysV x86-64 FFI v2 export-c / callback trampoline with explicit `:on-error` sentinel.

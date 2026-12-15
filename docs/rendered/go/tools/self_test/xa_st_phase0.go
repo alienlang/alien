@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 25 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2943,7 +2943,66 @@ func xatIrvpFirstMissing(ks any, have any) any {
 	}
 }
 
-// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+// Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
+// local
+func xatIrvpBiStem(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return stringJoin(reverse(acc), "")
+	} else {
+		c := alAt(s, i)
+		if ((c == 45) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 62)) {
+			return xatIrvpBiStem(s, alWrap((i + 2)), n, alCons("_to_", acc))
+		} else if (c == 45) {
+			return xatIrvpBiStem(s, alWrap((i + 1)), n, alCons("_", acc))
+		} else if (c == 33) {
+			return xatIrvpBiStem(s, alWrap((i + 1)), n, acc)
+		} else if (c == 63) {
+			return xatIrvpBiStem(s, alWrap((i + 1)), n, alCons("_p", acc))
+		} else {
+			return xatIrvpBiStem(s, alWrap((i + 1)), n, alCons(alSub(s, i, alWrap((i + 1))), acc))
+		}
+	}
+}
+
+// Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
+// local
+func xatIrvpBiTblPairs(tbl any, pos any, acc any) any {
+	n := alLen(tbl)
+	sp := stringFind(tbl, " ", pos)
+	if (pos >= n) {
+		return acc
+	} else if (sp == pos) {
+		return xatIrvpBiTblPairs(tbl, alWrap((pos + 1)), acc)
+	} else {
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		c1 := stringFind(tbl, ":", pos)
+		if ((c1 < 0) || (c1 >= end)) {
+			return xatIrvpBiTblPairs(tbl, alWrap((end + 1)), acc)
+		} else {
+			nm := alSub(tbl, pos, c1)
+			c2 := stringFind(tbl, ":", alWrap((c1 + 1)))
+			clo := func() any {
+				if ((c2 < 0) || (c2 >= end)) {
+					return alCat("rt_clo_", xatIrvpBiStem(nm, 0, alLen(nm), nil))
+				} else {
+					c3 := stringFind(tbl, ":", alWrap((c2 + 1)))
+					if ((c3 < 0) || (c3 >= end)) {
+						return alCat("rt_clo_", alSub(tbl, alWrap((c2 + 1)), end))
+					} else {
+						return alSub(tbl, alWrap((c3 + 1)), end)
+					}
+				}
+			}()
+			return xatIrvpBiTblPairs(
+				tbl,
+				alWrap((end + 1)),
+				func() any { if ((alLen(clo) > 7) && alEqual(alSub(clo, 0, 7), "rt_clo_")) { return alCons(alCons(nm, clo), acc) }; return acc }(),
+			)
+		}
+	}
+}
+
+// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses and `xa-bi-tbl` tables in worklist `todo`.
 // local
 func xatIrvpBiPairs(todo any, acc any) any {
 	if (todo == nil) {
@@ -2953,6 +3012,8 @@ func xatIrvpBiPairs(todo any, acc any) any {
 		r := alTail(todo)
 		if (!pairp(x)) {
 			return xatIrvpBiPairs(r, acc)
+		} else if (alEq(alHead(x), alSym("xa-bi-tbl")) && (xatListLen(x) == 3) && stringp(nth(2, x))) {
+			return xatIrvpBiPairs(r, xatIrvpBiTblPairs(nth(2, x), 0, acc))
 		} else {
 			hit := alAnd(
 				pairp(alHead(x)),

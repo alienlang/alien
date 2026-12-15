@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 239 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 240 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_self1/1, xa_air_l_st_set_self1/2, xa_air_l_st_pguards/1, xa_air_l_st_pureclop/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_fbip/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/9, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_dbg/1, xa_air_l_st_set_dbg/2, xa_air_l_dbg_ins/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_set_opts/5, xa_air_l_st_set_fbip/2, xa_air_l_st_set_mut/4, xa_air_l_st_mk_lam/12, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_small_vec_push/4, xa_air_l_small_sexp_p/3, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_emit1_facts/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_vec_lit_head_p/1, xa_air_l_ml_spine_push/2, xa_air_l_ml_vec_rev/3, xa_air_l_has_vec_lit_loop/1, xa_air_l_ml_push_rev/2, xa_air_l_ml_pop/3, xa_air_l_ml_spine/3, xa_air_l_ml_loop/2, xa_air_l_materialize_vec_lits/1, xa_air_l_emit_pair_data_src/3, xa_air_l_emit_vec_data_src/3, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_var_sym_str/1, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_call_retcnt_args/4, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_call_can_mv_p_args/5, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_last_car/1, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/5, xa_air_l_def_tail/2, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_std_getor_apply/2, xa_air_l_std_getor_body_p/1, xa_air_l_std_getor_p/2, xa_air_l_std_getor_key/1, xa_air_l_std_getor_call_p/2, xa_air_l_std_getor_mark/3, xa_air_l_exact_mv_loop/5, xa_air_l_exact_cands/3, xa_air_l_exact_fp_pass/5, xa_air_l_exact_fp_loop/5, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_quote_eval/2, xa_air_l_inline_only_builtin_p/1, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_air_l_w13_fp_builtin/1, xa_bi_stem_u/4, xa_bi_parse_int/5, xa_air_l_rt_builtin_lo/1, xa_air_l_rt_builtin_mid/1, xa_air_l_rt_builtin_hi/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_fold_arith_loop/4, xa_air_l_fold_arith/3, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_sacc_copy/3, xa_air_l_apply_refine/4, xa_air_l_apply_pguards_loop/4, xa_air_l_emit_br_plain/3, xa_air_l_emit_plain_vec_guard_br/4, xa_air_l_guard_ok_blk/3, xa_air_l_finish_guard_blks/4, xa_air_l_emit_tup_retguard/5, xa_air_l_emit_tvec_retguard/6, xa_air_l_emit_adt_retguard/6, xa_air_l_emit_struct_retguard/5, xa_air_l_emit_one_retguard_nonopt/3, xa_air_l_gk_symlit_p/1, xa_air_l_emit_symlit_retguard/5, xa_air_l_gk_rec_p/1, xa_air_l_emit_rec_retguard/5, xa_air_l_gk_or_p/1, xa_air_l_gk_int_p/1, xa_air_l_gk_expand/1, xa_air_l_int_kind_p/1, xa_air_l_gk_head_p/1, xa_air_l_gk_opt_inner/1, xa_air_l_kind_testable_p/1, xa_air_l_emit_guard_jump/3, xa_air_l_emit_kind_test_br/5, xa_air_l_emit_opt_test_br/5, xa_air_l_emit_guard_test_br/5, xa_air_l_emit_or_members_br/5, xa_air_l_emit_int_retguard/2, xa_air_l_emit_or_retguard/3, xa_air_l_emit_one_retguard/3, xa_air_l_emit_pvec_retguard/4, xa_air_l_apply_retguards_loop/4, xa_air_l_tail_retguard_kind/1, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2]).
+-export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_self1/1, xa_air_l_st_set_self1/2, xa_air_l_st_pguards/1, xa_air_l_st_pureclop/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_fbip/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/9, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_dbg/1, xa_air_l_st_set_dbg/2, xa_air_l_dbg_ins/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_set_opts/5, xa_air_l_st_set_fbip/2, xa_air_l_st_set_mut/4, xa_air_l_st_mk_lam/12, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_small_vec_push/4, xa_air_l_small_sexp_p/3, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_emit1_facts/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_vec_lit_head_p/1, xa_air_l_ml_spine_push/2, xa_air_l_ml_vec_rev/3, xa_air_l_has_vec_lit_loop/1, xa_air_l_ml_push_rev/2, xa_air_l_ml_pop/3, xa_air_l_ml_spine/3, xa_air_l_ml_loop/2, xa_air_l_materialize_vec_lits/1, xa_air_l_emit_pair_data_src/3, xa_air_l_emit_vec_data_src/3, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_var_sym_str/1, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_call_retcnt_args/4, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_call_can_mv_p_args/5, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_last_car/1, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/5, xa_air_l_def_tail/2, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_std_getor_apply/2, xa_air_l_std_getor_body_p/1, xa_air_l_std_getor_p/2, xa_air_l_std_getor_key/1, xa_air_l_std_getor_call_p/2, xa_air_l_std_getor_mark/3, xa_air_l_exact_mv_loop/5, xa_air_l_exact_cands/3, xa_air_l_exact_fp_pass/5, xa_air_l_exact_fp_loop/5, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_quote_eval/2, xa_air_l_inline_only_builtin_p/1, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_bi_stem_u/4, xa_bi_parse_int/5, xa_air_l_w13_fp_builtin/1, xa_air_l_rt_builtin_lo/1, xa_air_l_rt_builtin_mid/1, xa_air_l_rt_builtin_hi/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_fold_arith_loop/4, xa_air_l_fold_arith/3, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_sacc_copy/3, xa_air_l_apply_refine/4, xa_air_l_apply_pguards_loop/4, xa_air_l_emit_br_plain/3, xa_air_l_emit_plain_vec_guard_br/4, xa_air_l_guard_ok_blk/3, xa_air_l_finish_guard_blks/4, xa_air_l_emit_tup_retguard/5, xa_air_l_emit_tvec_retguard/6, xa_air_l_emit_adt_retguard/6, xa_air_l_emit_struct_retguard/5, xa_air_l_emit_one_retguard_nonopt/3, xa_air_l_gk_symlit_p/1, xa_air_l_emit_symlit_retguard/5, xa_air_l_gk_rec_p/1, xa_air_l_emit_rec_retguard/5, xa_air_l_gk_or_p/1, xa_air_l_gk_int_p/1, xa_air_l_gk_expand/1, xa_air_l_int_kind_p/1, xa_air_l_gk_head_p/1, xa_air_l_gk_opt_inner/1, xa_air_l_kind_testable_p/1, xa_air_l_emit_guard_jump/3, xa_air_l_emit_kind_test_br/5, xa_air_l_emit_opt_test_br/5, xa_air_l_emit_guard_test_br/5, xa_air_l_emit_or_members_br/5, xa_air_l_emit_int_retguard/2, xa_air_l_emit_or_retguard/3, xa_air_l_emit_one_retguard/3, xa_air_l_emit_pvec_retguard/4, xa_air_l_apply_retguards_loop/4, xa_air_l_tail_retguard_kind/1, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2]).
 -export_type([xa_air_l_str_list/0, xa_air_l_sym_list/0, xa_air_l_str_pair/0, xa_air_l_str_map/0, xa_air_l_str_set/0, xa_air_l_eff_map/0]).
 
 %% List of SSA variable names, diagnostic messages, or reserved identifier strings.
@@ -3493,85 +3493,6 @@ xa_air_l_ternary_h_op(Hn) ->
         end
     end.
 
-%% Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
-xa_air_l_w13_fp_builtin(Hn) ->
-    case (Hn =:= "f64-fma") of
-        true -> [3, 3, "rt_b_f64_fma", nil];
-        false -> case (Hn =:= "f32-fma") of
-            true -> [3, 3, "rt_b_f32_fma", nil];
-            false -> case (Hn =:= "f16-bits->f32") of
-                true -> [1, 1, "rt_b_f16_bits_to_f32", nil];
-                false -> case (Hn =:= "f32->f16-bits") of
-                    true -> [1, 1, "rt_b_f32_to_f16_bits", nil];
-                    false -> nil
-                end
-            end
-        end
-    end.
-
-%% Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
-% local
-xa_air_l_rt_builtin_eb(Hn) ->
-    case (Hn =:= "ffi-ext-bytes-wrap") of
-        true -> [1, 1, "rt_ffi_ext_bytes_wrap", "ffi"];
-        false -> case (Hn =:= "ext-bytes-from-str") of
-            true -> [1, 1, "rt_ext_bytes_from_str", nil];
-            false -> case (Hn =:= "ext-bytes-len") of
-                true -> [1, 1, "rt_ext_bytes_len", nil];
-                false -> case (Hn =:= "ext-bytes-u8-at") of
-                    true -> [2, 2, "rt_ext_bytes_u8_at", nil];
-                    false -> case (Hn =:= "ext-bytes-u16-at") of
-                        true -> [2, 2, "rt_ext_bytes_u16_at", nil];
-                        false -> case (Hn =:= "ext-bytes-u32-at") of
-                            true -> [2, 2, "rt_ext_bytes_u32_at", nil];
-                            false -> case (Hn =:= "ext-bytes-i64-at") of
-                                true -> [2, 2, "rt_ext_bytes_i64_at", nil];
-                                false -> case (Hn =:= "ext-bytes-u64-at") of
-                                    true -> [2, 2, "rt_ext_bytes_u64_at", nil];
-                                    false -> case (Hn =:= "ext-bytes-slice") of
-                                        true -> [3, 3, "rt_ext_bytes_slice", nil];
-                                        false -> case (Hn =:= "ext-bytes-to-str") of
-                                            true -> [3, 3, "rt_ext_bytes_to_str", nil];
-                                            false -> case (Hn =:= "ext-bytes-crc32c") of
-                                                true -> [4, 4, "rt_ext_bytes_crc32c", nil];
-                                                false -> case (Hn =:= "ext-bytes-eq") of
-                                                    true -> [2, 2, "rt_ext_bytes_eq", nil];
-                                                    false -> case (Hn =:= "ext-bytes-eq-str-at") of
-                                                        true -> [3, 3, "rt_ext_bytes_eq_str_at", nil];
-                                                        false -> case (Hn =:= "ext-bytes-cmp-str-range") of
-                                                            true -> [4, 4, "rt_ext_bytes_cmp_str_range", nil];
-                                                            false -> case (Hn =:= "ext-bytes-f32-dot-at") of
-                                                                true -> [4, 4, "rt_ext_bytes_f32_dot_at", nil];
-                                                                false -> case (Hn =:= "ext-bytes-f32-l2-at") of
-                                                                    true -> [4, 4, "rt_ext_bytes_f32_l2_at", nil];
-                                                                    false -> case (Hn =:= "ext-bytes-f32-dot-batch") of
-                                                                        true -> [9, 9, "rt_b_ext_bytes_f32_dot_batch", nil];
-                                                                        false -> case (Hn =:= "ext-bytes-f32-certify-slab") of
-                                                                            true -> [5, 5, "rt_b_ext_bytes_f32_certify_slab", nil];
-                                                                            false -> case (Hn =:= "ext-bytes-f32-beam-search") of
-                                                                                true -> [4, 4, "rt_b_ext_bytes_f32_beam_search", nil];
-                                                                                false -> nil
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 % -spec xa_bi_stem_u(string(), integer(), integer(), any()) -> any().
 xa_bi_stem_u(S, I, N, Acc) ->
     case (I >= N) of
@@ -3612,31 +3533,19 @@ xa_bi_parse_int(S, I, End, Acc, Neg) ->
         end
     end.
 
-%% Table-driven AIR-L runtime builtin lookup (includes "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="
-%% "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr" "ffi-handle-new" "ffi-handle-get" "ffi-handle-set"
-%% "ffi-handle-take" "ffi-handle-put" "ffi-handle-poison" "ffi-handle-free" "ffi-handle-valid-p").
-xa_air_l_rt_builtin_lo(Hn) ->
+%% Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
+% local
+xa_air_l_rt_bi_tbl(Hn, Tbl) ->
     case ((not is_list(Hn)) orelse
         (al_len(Hn) =:= 0) orelse
         (string_find(Hn, " ", 0) >= 0) orelse
         (string_find(Hn, ":", 0) >= 0)) of
-        true ->
-            case xa_air_l_rt_builtin_eb(Hn) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_air_l_w13_fp_builtin(Hn)
-            end;
+        true -> nil;
         false ->
-            Tbl = " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: ",
             Pat = (" " ++ (Hn ++ ":")),
             Pos = string_find(Tbl, Pat, 0),
             case (Pos < 0) of
-                true ->
-                    case xa_air_l_rt_builtin_eb(Hn) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            xa_air_l_w13_fp_builtin(Hn)
-                    end;
+                true -> nil;
                 false ->
                     P0 = al_wrap((Pos + al_len(Pat))),
                     Sp = string_find(Tbl, " ", P0),
@@ -3683,234 +3592,58 @@ xa_air_l_rt_builtin_lo(Hn) ->
             end
     end.
 
+%% Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
+xa_air_l_w13_fp_builtin(Hn) ->
+    xa_air_l_rt_bi_tbl(Hn, " f64-fma:3 f32-fma:3 f16-bits->f32:1 f32->f16-bits:1 ").
+
+%% Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+% local
+xa_air_l_rt_builtin_eb(Hn) ->
+    xa_air_l_rt_bi_tbl(
+        Hn,
+        " ffi-ext-bytes-wrap:1:F ext-bytes-from-str:1:1:rt_ext_bytes_from_str: ext-bytes-len:1:1:rt_ext_bytes_len: ext-bytes-u8-at:2:2:rt_ext_bytes_u8_at: ext-bytes-u16-at:2:2:rt_ext_bytes_u16_at: ext-bytes-u32-at:2:2:rt_ext_bytes_u32_at: ext-bytes-i64-at:2:2:rt_ext_bytes_i64_at: ext-bytes-u64-at:2:2:rt_ext_bytes_u64_at: ext-bytes-slice:3:3:rt_ext_bytes_slice: ext-bytes-to-str:3:3:rt_ext_bytes_to_str: ext-bytes-crc32c:4:4:rt_ext_bytes_crc32c: ext-bytes-eq:2:2:rt_ext_bytes_eq: ext-bytes-eq-str-at:3:3:rt_ext_bytes_eq_str_at: ext-bytes-cmp-str-range:4:4:rt_ext_bytes_cmp_str_range: ext-bytes-f32-dot-at:4:4:rt_ext_bytes_f32_dot_at: ext-bytes-f32-l2-at:4:4:rt_ext_bytes_f32_l2_at: ext-bytes-f32-dot-batch:9 ext-bytes-f32-certify-slab:5 ext-bytes-f32-beam-search:4 "
+    ).
+
+%% Table-driven AIR-L runtime builtin lookup for first byte `< 109` (`_`..`l`), else nil.
+xa_air_l_rt_builtin_lo(Hn) ->
+    case xa_air_l_rt_bi_tbl(
+        Hn,
+        " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: "
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_l_rt_builtin_eb(Hn) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_air_l_w13_fp_builtin(Hn)
+            end
+    end.
+
 %% Returns `(list min-args max-args rt-name cap-or-nil)` for `mut-bytes-*` builtins, else nil.
 % local
 xa_air_l_rt_builtin_mb(Hn) ->
-    case (Hn =:= "mut-bytes-len") of
-        true -> [1, 1, "rt_mut_bytes_len", nil];
-        false -> case (Hn =:= "mut-bytes-u8-at") of
-            true -> [2, 2, "rt_mut_bytes_u8_at", nil];
-            false -> case (Hn =:= "mut-bytes-u16-at") of
-                true -> [2, 2, "rt_mut_bytes_u16_at", nil];
-                false -> case (Hn =:= "mut-bytes-u32-at") of
-                    true -> [2, 2, "rt_mut_bytes_u32_at", nil];
-                    false -> case (Hn =:= "mut-bytes-i64-at") of
-                        true -> [2, 2, "rt_mut_bytes_i64_at", nil];
-                        false -> case (Hn =:= "mut-bytes-set-u8!") of
-                            true -> [3, 3, "rt_mut_bytes_set_u8", nil];
-                            false -> case (Hn =:= "mut-bytes-set-u16!") of
-                                true -> [3, 3, "rt_mut_bytes_set_u16", nil];
-                                false -> case (Hn =:= "mut-bytes-set-u32!") of
-                                    true -> [3, 3, "rt_mut_bytes_set_u32", nil];
-                                    false -> case (Hn =:= "mut-bytes-set-i64!") of
-                                        true -> [3, 3, "rt_mut_bytes_set_i64", nil];
-                                        false -> case (Hn =:= "mut-bytes-fill!") of
-                                            true -> [4, 4, "rt_mut_bytes_fill", nil];
-                                            false -> case (Hn =:= "mut-bytes-copy-from!") of
-                                                true -> [5, 5, "rt_mut_bytes_copy_from", nil];
-                                                false -> case (Hn =:= "mut-bytes-swizzle4!") of
-                                                    true -> [6, 6, "rt_mut_bytes_swizzle4", nil];
-                                                    false -> case (Hn =:= "mut-bytes-color-conv!") of
-                                                        true -> [9, 9, "rt_mut_bytes_color_conv", nil];
-                                                        false -> case (Hn =:= "mut-bytes-png-unfilter-row!") of
-                                                            true -> [9, 9, "rt_mut_bytes_png_unfilter", nil];
-                                                            false -> case (Hn =:= "mut-bytes-yuv420-to-rgba!") of
-                                                                true -> [9, 9, "rt_mut_bytes_yuv420_to_rgba", nil];
-                                                                false -> nil
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_air_l_rt_bi_tbl(
+        Hn,
+        " mut-bytes-len:1:1:rt_mut_bytes_len: mut-bytes-u8-at:2:2:rt_mut_bytes_u8_at: mut-bytes-u16-at:2:2:rt_mut_bytes_u16_at: mut-bytes-u32-at:2:2:rt_mut_bytes_u32_at: mut-bytes-i64-at:2:2:rt_mut_bytes_i64_at: mut-bytes-set-u8!:3:3:rt_mut_bytes_set_u8: mut-bytes-set-u16!:3:3:rt_mut_bytes_set_u16: mut-bytes-set-u32!:3:3:rt_mut_bytes_set_u32: mut-bytes-set-i64!:3:3:rt_mut_bytes_set_i64: mut-bytes-fill!:4:4:rt_mut_bytes_fill: mut-bytes-copy-from!:5:5:rt_mut_bytes_copy_from: mut-bytes-swizzle4!:6:6:rt_mut_bytes_swizzle4: mut-bytes-color-conv!:9:9:rt_mut_bytes_color_conv: mut-bytes-png-unfilter-row!:9:9:rt_mut_bytes_png_unfilter: mut-bytes-yuv420-to-rgba!:9:9:rt_mut_bytes_yuv420_to_rgba: "
+    ).
 
 %% Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 xa_air_l_rt_builtin_mid(Hn) ->
     case al_truthy(string_eq_at(Hn, 0, "mut-bytes-")) of
         true -> xa_air_l_rt_builtin_mb(Hn);
-        false -> case (Hn =:= "nth") of
-            true -> [2, 2, "rt_b_nth", nil];
-            false -> case (Hn =:= "put") of
-                true -> [3, 3, "rt_b_put", nil];
-                false -> case (Hn =:= "reverse") of
-                    true -> [1, 1, "rt_b_reverse", nil];
-                    false -> case (Hn =:= "member") of
-                        true -> [2, 2, "rt_b_member", nil];
-                        false -> case (Hn =:= "make-map") of
-                            true -> [0, 0, "rt_b_make_map", nil];
-                            false -> case (Hn =:= "map-has") of
-                                true -> [2, 2, "rt_b_map_has", nil];
-                                false -> case (Hn =:= "map-del") of
-                                    true -> [2, 2, "rt_b_map_del", nil];
-                                    false -> case (Hn =:= "map-len") of
-                                        true -> [1, 1, "rt_b_map_len", nil];
-                                        false -> case (Hn =:= "map-keys") of
-                                            true -> [1, 1, "rt_b_map_keys", nil];
-                                            false -> case (Hn =:= "map-from-pairs") of
-                                                true -> [1, 1, "rt_b_map_from_pairs", nil];
-                                                false -> case (Hn =:= "map-merge") of
-                                                    true -> [2, 2, "rt_b_map_merge", nil];
-                                                    false -> case (Hn =:= "map-fold") of
-                                                        true -> [3, 3, "rt_b_map_fold", nil];
-                                                        false -> case (Hn =:= "number-to-string") of
-                                                            true -> [1, 1, "rt_b_number_to_string", nil];
-                                                            false -> case (Hn =:= "numberp") of
-                                                                true -> [1, 1, "rt_b_numberp", nil];
-                                                                false -> case (Hn =:= "parse-lisp") of
-                                                                    true -> [1, 1, "rt_b_parse_lisp", nil];
-                                                                    false -> case (Hn =:= "print") of
-                                                                        true -> [0, -1, "rt_b_print", "io"];
-                                                                        false -> case (Hn =:= "print-err") of
-                                                                            true -> [0, -1, "rt_b_print_err", "io"];
-                                                                            false -> case (Hn =:= "read-line") of
-                                                                                true -> [0, 0, "rt_b_read_line", "io"];
-                                                                                false -> case (Hn =:= "proc-spawn") of
-                                                                                    true -> [1, 1, "rt_b_proc_spawn", "exec"];
-                                                                                    false -> case (Hn =:= "proc-write") of
-                                                                                        true -> [2, 2, "rt_b_proc_write", "exec"];
-                                                                                        false -> case (Hn =:= "proc-read-line") of
-                                                                                            true -> [1, 1, "rt_b_proc_read_line", "exec"];
-                                                                                            false -> case (Hn =:= "proc-wait") of
-                                                                                                true -> [1, 1, "rt_b_proc_wait", "exec"];
-                                                                                                false -> case (Hn =:= "read-file") of
-                                                                                                    true -> [1, 1, "rt_b_read_file", "fs-ro"];
-                                                                                                    false -> nil
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+        false ->
+            xa_air_l_rt_bi_tbl(
+                Hn,
+                " nth:2 put:3 reverse:1 member:2 make-map:0 map-has:2 map-del:2 map-len:1 map-keys:1 map-from-pairs:1 map-merge:2 map-fold:3 number-to-string:1 numberp:1 parse-lisp:1 print:0:-1::io print-err:0:-1::io read-line:0:0::io proc-spawn:1:1::exec proc-write:2:2::exec proc-read-line:1:1::exec proc-wait:1:1::exec read-file:1:1::fs-ro "
+            )
     end.
 
 %% Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `>= 115` (`s`..`z`), else nil.
 xa_air_l_rt_builtin_hi(Hn) ->
-    case (Hn =:= "str") of
-        true -> [1, 1, "rt_b_str", nil];
-        false -> case (Hn =:= "sym") of
-            true -> [1, 1, "rt_b_sym", nil];
-            false -> case ((Hn =:= "sub") orelse (Hn =:= "substring")) of
-                true -> [3, 3, "rt_b_substring", nil];
-                false -> case (Hn =:= "symbol-to-string") of
-                    true -> [1, 1, "rt_b_symbol_to_string", nil];
-                    false -> case (Hn =:= "string-downcase") of
-                        true -> [1, 1, "rt_b_string_downcase", nil];
-                        false -> case (Hn =:= "string-to-symbol") of
-                            true -> [1, 1, "rt_b_string_to_symbol", nil];
-                            false -> case (Hn =:= "string-to-number") of
-                                true -> [1, 1, "rt_b_string_to_number", nil];
-                                false -> case (Hn =:= "string-ref") of
-                                    true -> [2, 2, "rt_b_string_ref", nil];
-                                    false -> case (Hn =:= "string-find") of
-                                        true -> [3, 3, "rt_b_string_find", nil];
-                                        false -> case (Hn =:= "string-eq-at") of
-                                            true -> [3, 3, "rt_b_string_eq_at", nil];
-                                            false -> case (Hn =:= "string-join") of
-                                                true -> [2, 2, "rt_b_string_join", nil];
-                                                false -> case (Hn =:= "sha256") of
-                                                    true -> [1, 1, "rt_b_sha256", nil];
-                                                    false -> case (Hn =:= "sys-argv") of
-                                                        true -> [0, 0, "rt_b_sys_argv", "io"];
-                                                        false -> case (Hn =:= "sys-time-ns") of
-                                                            true -> [0, 0, "rt_b_sys_time_ns", "io"];
-                                                            false -> case (Hn =:= "sys-wall-seconds") of
-                                                                true -> [0, 0, "rt_b_sys_wall_seconds", "io"];
-                                                                false -> case (Hn =:= "sys-random-bytes") of
-                                                                    true -> [1, 1, "rt_b_sys_random_bytes", "fs-ro"];
-                                                                    false -> case (Hn =:= "secret-slot-random") of
-                                                                        true -> [1, 1, "rt_b_secret_slot_random", "fs-ro"];
-                                                                        false -> case (Hn =:= "secret-slot-from-ffi") of
-                                                                            true -> [2, 2, "rt_b_secret_slot_from_ffi", "ffi"];
-                                                                            false -> case (Hn =:= "sys-fd-read-ptr") of
-                                                                                true -> [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"];
-                                                                                false -> case (Hn =:= "sys-fd-read-exact-ptr") of
-                                                                                    true -> [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"];
-                                                                                    false -> case (Hn =:= "sys-fd-write-ptr") of
-                                                                                        true -> [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"];
-                                                                                        false -> case (Hn =:= "sys-fd-read-bytes") of
-                                                                                            true -> [2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"];
-                                                                                            false -> case (Hn =:= "sys-fd-write-bytes") of
-                                                                                                true -> [4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"];
-                                                                                                false -> case (Hn =:= "write-file") of
-                                                                                                    true -> [2, 2, "rt_b_write_file", "fs-rw"];
-                                                                                                    false -> case (Hn =:= "write-stdout") of
-                                                                                                        true -> [1, 1, "rt_b_write_stdout", "io"];
-                                                                                                        false -> case (Hn =:= "xa-try") of
-                                                                                                            true -> [1, 1, "rt_b_xa_try", "try"];
-                                                                                                            false -> case (Hn =:= "uring-probe") of
-                                                                                                                true -> [0, 0, "rt_b_uring_probe", "fs-ro"];
-                                                                                                                false -> case (Hn =:= "uring-batch-pwrite-sync") of
-                                                                                                                    true -> [4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"];
-                                                                                                                    false -> case (Hn =:= "uring-batch-pread-u8") of
-                                                                                                                        true -> [3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"];
-                                                                                                                        false -> case (Hn =:= "uring-open") of
-                                                                                                                            true -> [1, 1, "rt_b_uring_open", "fs-ro"];
-                                                                                                                            false -> case (Hn =:= "uring-close") of
-                                                                                                                                true -> [1, 1, "rt_b_uring_close", "fs-ro"];
-                                                                                                                                false -> case (Hn =:= "uring-ring-pwrite-sync") of
-                                                                                                                                    true -> [5, 5, "rt_b_uring_ring_pwrite_sync", "fs-rw"];
-                                                                                                                                    false -> case (Hn =:= "uring-ring-pread-u8") of
-                                                                                                                                        true -> [4, 4, "rt_b_uring_ring_pread_u8", "fs-ro"];
-                                                                                                                                        false -> nil
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_air_l_rt_bi_tbl(
+        Hn,
+        " str:1 sym:1 sub:3:3:rt_b_substring: substring:3 symbol-to-string:1 string-downcase:1 string-to-symbol:1 string-to-number:1 string-ref:2 string-find:3 string-eq-at:3 string-join:2 sha256:1 sys-argv:0:0::io sys-time-ns:0:0::io sys-wall-seconds:0:0::io sys-random-bytes:1:1::fs-ro secret-slot-random:1:1::fs-ro secret-slot-from-ffi:2:2::ffi sys-fd-read-ptr:3:3::io+ffi sys-fd-read-exact-ptr:3:3::io+ffi sys-fd-write-ptr:3:3::io+ffi sys-fd-read-bytes:2:2::io+fs-ro sys-fd-write-bytes:4:4::io+fs-rw write-file:2:2::fs-rw write-stdout:1:1::io xa-try:1:1::try uring-probe:0:0::fs-ro uring-batch-pwrite-sync:4:4::fs-rw uring-batch-pread-u8:3:3::fs-ro uring-open:1:1::fs-ro uring-close:1:1::fs-ro uring-ring-pwrite-sync:5:5::fs-rw uring-ring-pread-u8:4:4::fs-ro "
+    ).
 
 %% Returns `(list min-args max-args rt-name cap-or-nil)` or nil, dispatched by first character before general fallback.
 xa_air_l_rt_builtin(Hn) ->
