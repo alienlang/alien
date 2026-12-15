@@ -143,9 +143,91 @@
           ((or (fx= cp 9) (fx= cp 10) (fx= cp 13)) cp)
           (t (let ((k (table-find (win-table) cp 128))) (if (and (fx>= k 128) (fx< k 160)) k 63)))))
 
+  ;; Byte-by-byte tail check for short (< 7 B) strings when a 4-byte visible-ASCII word hits HT/LF/CR or an invalid byte.
+  (def- wa-id-tail? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 32) (fx< b 127)) (fx= b 9) (fx= b 10) (fx= b 13))
+          (wa-id-tail? s (fx+ i 1) n)
+          nil))))
+
+  ;; Exact borrow-free 7-byte SWAR WinAnsi-identity test: true iff every lane of w lies in [32, 126] or {9, 10, 13}.
+  (def- wa-ok7? ((w i64)) -> bool
+    (let ((hi 36170086419038336))
+      (cond
+        ((fx= (fxand (fxor (fx+ w 282578800148737) (fx- w 9042521604759584)) hi) 0) t)
+        ((not (fx= (fxand w hi) 0)) nil)
+        (t
+         (let* ((l7 35887507618889599)
+                (bv (fxor (fxxor (fx+ w 27127564814278752) -1) (fx+ w 282578800148737)))
+                (n9 (fx+ (fxxor w 2543209201338633) l7))
+                (n10 (fx+ (fxxor w 2825788001487370) l7))
+                (n13 (fx+ (fxxor w 3673524401933581) l7)))
+           (fx= (fxand (fxand (fxand bv n9) (fxand n10 n13)) hi) 0))))))
+
+  ;; 7-byte SWAR scan: true when s[i..n) contains only WinAnsi identity bytes (0x20..0x7E or HT/LF/CR).
+  ;; Precondition: s[0..i) already holds only WinAnsi identity bytes so the overlapping tail load at n - 7 is exact.
+  (def- wa-id-swar? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx<= (fx+ i 7) n)
+       (if (wa-ok7? (bytes-u56-at s i))
+         (wa-id-swar? s (fx+ i 7) n)
+         nil))
+      ((fx>= n 7) (wa-ok7? (bytes-u56-at s (fx- n 7))))
+      ((fx<= (fx+ i 4) n)
+       (let ((w0 (bytes-u32-at s i)))
+         (if (fx= (fxand (fxor (fx+ w0 16843009) (fx- w0 538976288)) 2155905152) 0)
+           (if (fx= (fx+ i 4) n)
+             t
+             (let ((w1 (bytes-u32-at s (fx- n 4))))
+               (if (fx= (fxand (fxor (fx+ w1 16843009) (fx- w1 538976288)) 2155905152) 0)
+                 t
+                 (wa-id-tail? s (fx+ i 4) n))))
+           (wa-id-tail? s i n))))
+      (t (wa-id-tail? s i n))))
+
+  ;; Resumes SIMD scanning from i after a SWAR chunk, checking DEL over [c..j) before each SWAR chunk or [c..n) at end.
+  (def- wa-id-resume? ((s str) (i i64) (n i64) (dense i64) (c i64) (ch i64)) -> bool
+    (let ((j (bytes-find-json-special s i n)))
+      (if (fx>= j n)
+        (fx< (bytes-find-byte-in s c n 127) 0)
+        (let ((b (byte s j)))
+          (if (or (fx= b 34) (fx= b 92) (fx= b 9) (fx= b 10) (fx= b 13))
+            (let ((d (if (fx< (fx- j i) 16) (fx+ dense 1) 0)))
+              (if (fx>= d 4)
+                (let* ((i1 (fx+ j 1)) (m (if (fx< (fx- n i1) ch) n (fx+ i1 ch))))
+                  (and (fx< (bytes-find-byte-in s c j 127) 0)
+                       (wa-id-swar? s i1 m)
+                       (or (fx>= m n) (wa-id-resume? s m n 3 m (if (fx< ch 4096) (fx* ch 2) ch)))))
+                (wa-id-resume? s (fx+ j 1) n d c ch)))
+            nil)))))
+
+  ;; Adaptive SIMD + chunked 7-byte SWAR check: true when s[0..n) contains only WinAnsi identity bytes (0x20..0x7E or HT/LF/CR).
+  ;; Switches to chunked SWAR after 4 allowed specials within 16 B of each restart point and resumes SIMD on long suffixes.
+  (def- winansi-ascii-id? ((s str) (i i64) (n i64) (dense i64)) -> bool
+    (let ((j (bytes-find-json-special s i n)))
+      (if (fx>= j n)
+        (fx< (bytes-find-byte s 0 127) 0)
+        (let ((b (byte s j)))
+          (if (or (fx= b 34) (fx= b 92) (fx= b 9) (fx= b 10) (fx= b 13))
+            (let ((d (if (fx< (fx- j i) 16) (fx+ dense 1) 0)))
+              (if (fx>= d 4)
+                (and (fx< (bytes-find-byte-in s 0 j 127) 0)
+                     (if (fx< (fx- n j) 258)
+                       (wa-id-swar? s (fx+ j 1) n)
+                       (and (wa-id-swar? s (fx+ j 1) (fx+ j 257))
+                            (wa-id-resume? s (fx+ j 257) n 3 (fx+ j 257) 512))))
+                (winansi-ascii-id? s (fx+ j 1) n d)))
+            nil)))))
+
   ;; Converts UTF-8 text to WinAnsi bytes (unmappable characters become '?').
   (def utf8-to-winansi ((s str)) -> str
-    (if (fx= (bytes-find-non-ascii s 0) (len s)) s (strbuf-to-str (wa-loop s 0 (strbuf-new (len s))))))
+    (let ((n (len s)))
+      (if (if (fx< n 32) (wa-id-swar? s 0 n) (winansi-ascii-id? s 0 n 0))
+        s
+        (strbuf-to-str (wa-loop s 0 (strbuf-new n))))))
 
   ;; Builder loop of utf8-to-winansi.
   (def- wa-loop ((s str) (i i64) (sb !strbuf)) -> !strbuf
