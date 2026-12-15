@@ -4102,6 +4102,8 @@ function xavA64StepFrame(ins, st, wmask, fnName, idx, nextBrk) {
         return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": unaligned stack pointer sp (" + al_str(nsp) + ")")];
       } else if ((nsp > ((al_truthy(fr) || al_truthy(fps)) ? fpo : 0n))) {
         return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": stack pointer sp raised above frame base")];
+      } else if ((!al_truthy(xavA64OffOkP(nsp)))) {
+        return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": stack pointer sp out of frame bounds")];
       } else {
         return [true, nsp, fr, fps, fpo, ""];
       }
@@ -4109,8 +4111,14 @@ function xavA64StepFrame(ins, st, wmask, fnName, idx, nextBrk) {
   } else if (((al_eq(op, sym("sub-ext")) || al_eq(op, sym("add-ext"))) && (xavI1(ins) === 31n))) {
     if (((xavI2(ins) === 31n) && consts.has(xavI3(ins)))) {
       const mag = (consts.get(xavI3(ins)) ?? null);
-      const nsp = (al_eq(op, sym("sub-ext")) ? al_wrap((sp - mag)) : al_wrap((sp + mag)));
-      if (((mag > 0n) && ((nsp & 15n) === 0n) && (nsp <= ((al_truthy(fr) || al_truthy(fps)) ? fpo : 0n)))) {
+      const nsp = (
+        ((mag > 0n) && al_truthy(xavA64OffOkP(mag)))
+          ? xavA64OffAdd(sp, (al_eq(op, sym("sub-ext")) ? al_wrap((0n - mag)) : mag))
+          : null
+      );
+      if ((al_truthy(fixnump(nsp)) &&
+        ((nsp & 15n) === 0n) &&
+        (nsp <= ((al_truthy(fr) || al_truthy(fps)) ? fpo : 0n)))) {
         return [true, nsp, fr, fps, fpo, ""];
       } else {
         return [null, sp, fr, fps, fpo, (fnName + "@" + al_str(idx) + ": unaligned or out-of-range sp ext adjustment")];
@@ -4267,10 +4275,20 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff, t2InB) {
       );
       const delta = ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) ? al_wrap((0n - mag)) : mag);
       if (((rn === 28n) || tcIn.has(rn))) {
-        return [mapPut(tc0, rd, al_wrap((((rn === 28n) ? 0n : (tcIn.get(rn) ?? null)) + delta))), stk0, unk0, ctop0, ccand0, crec0];
+        const no = xavA64OffAdd(((rn === 28n) ? 0n : (tcIn.get(rn) ?? null)), delta);
+        if (al_truthy(fixnump(no))) {
+          return [mapPut(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0];
+        } else {
+          return [tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0];
+        }
       } else if (((al_truthy(framed) && (rn === 29n)) || (rn === 31n) || stkIn.has(rn))) {
         const bo = ((rn === 29n) ? fpOff : ((rn === 31n) ? spOff : (stkIn.get(rn) ?? null)));
-        return [tc0, mapPut(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0];
+        const no = xavA64OffAdd(bo, delta);
+        if (al_truthy(fixnump(no))) {
+          return [tc0, mapPut(stk0, rd, no), unk0, ctop0, ccand0, crec0];
+        } else {
+          return [tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0];
+        }
       } else if ((al_eq(op, sym("add-i")) &&
         (delta === 32n) &&
         (rn < 31n) &&
@@ -4291,7 +4309,11 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff, t2InB) {
       const rn = xavI2(ins);
       const rm = xavI3(ins);
       const isSub = (al_eq(op, sym("sub-r")) || al_eq(op, sym("sub-ext")));
-      const hasC = (al_bool(consts.has(rm)) && al_bool(((consts.get(rm) ?? null) >= 0n)));
+      const hasC = (
+        consts.has(rm)
+          ? (((consts.get(rm) ?? null) >= 0n) ? xavA64OffOkP((consts.get(rm) ?? null)) : null)
+          : null
+      );
       const delta = (
         al_truthy(hasC)
           ? (al_truthy(isSub) ? al_wrap((0n - (consts.get(rm) ?? null))) : (consts.get(rm) ?? null))
@@ -4300,8 +4322,9 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff, t2InB) {
       const pm = (xavA64AllPtrMask(st) | ((al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))) ? xavBit(31n) : 0n));
       const rmPtr = (al_bool((rm < 31n)) && al_bool((!((pm & xavBit(rm)) === 0n))));
       if (((!al_truthy(rmPtr)) && ((rn === 28n) || tcIn.has(rn)))) {
-        if (al_truthy(hasC)) {
-          return [mapPut(tc0, rd, al_wrap((((rn === 28n) ? 0n : (tcIn.get(rn) ?? null)) + delta))), stk0, unk0, ctop0, ccand0, crec0];
+        const no = (al_truthy(hasC) ? xavA64OffAdd(((rn === 28n) ? 0n : (tcIn.get(rn) ?? null)), delta) : null);
+        if (al_truthy(fixnump(no))) {
+          return [mapPut(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0];
         } else {
           return [tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0];
         }
@@ -4309,9 +4332,10 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff, t2InB) {
         ((al_truthy(framed) && (rn === 29n)) ||
           ((al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))) && (rn === 31n)) ||
           stkIn.has(rn)))) {
-        if (al_truthy(hasC)) {
-          const bo = ((rn === 29n) ? fpOff : ((rn === 31n) ? spOff : (stkIn.get(rn) ?? null)));
-          return [tc0, mapPut(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0];
+        const bo = ((rn === 29n) ? fpOff : ((rn === 31n) ? spOff : (stkIn.get(rn) ?? null)));
+        const no = (al_truthy(hasC) ? xavA64OffAdd(bo, delta) : null);
+        if (al_truthy(fixnump(no))) {
+          return [tc0, mapPut(stk0, rd, no), unk0, ctop0, ccand0, crec0];
         } else {
           return [tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0];
         }

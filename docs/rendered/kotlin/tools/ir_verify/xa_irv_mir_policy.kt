@@ -5518,10 +5518,11 @@ fun xavAmirArityNeed(m: Long): Long {
 // allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
 // slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
 // (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
-// in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
-// call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
-// address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
-// define (but in Tier A another unit's export) fail closed.
+// in rsi must be a non-negative same-block constant covering them (`-1` is the variadic sentinel in `rt_call_clo`,
+// which skips the fixed-arity check and passes raw `argc`/`argv` in `rdi`/`rsi`): a guarded closure call trusts the
+// arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry address is
+// xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not define (but
+// in Tier A another unit's export) fail closed.
 private fun xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: Long, rtTbls: Any?): String {
     if (!(xavCfiHasP(st[14], 32L, 7L))) {
         return ""
@@ -5543,7 +5544,7 @@ private fun xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: Long, rtTbl
             }
         }
         val need = if (stringp(lbl) && amap.containsKey(lbl)) xavAmirArityNeed(amap[lbl]) else 0L
-        val arity = if (need > 0L) xavAmirConstSrc(imap, idx - 1L, 6L, 64L) else 0L
+        val arity = xavAmirConstSrc(imap, idx - 1L, 6L, 64L)
         val nenv = if (k > 0L) xavAmirConstSrc(imap, idx - 1L, 2L, 64L) else 0L
         when {
             !stringp(lbl) -> {
@@ -5552,7 +5553,8 @@ private fun xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: Long, rtTbl
             (!amap.containsKey(lbl) && (xavRtStrictUnprivP(rtTbls) || xavAmirFnSameUnitP(lbl) != null)) -> {
                 return "rt_alloc_clo of " + lbl + ", a closure body this dump does not define (its captured slots are unknown)"
             }
-            (need > 0L && (!(fixnump(arity) != null) || (arity >= 0L && arity < need))) -> {
+            ((need > 0L && (!(fixnump(arity) != null) || arity < need)) ||
+                (fixnump(arity) != null && arity < 0L)) -> {
                 return "rt_alloc_clo of " + lbl + " declares arity " + (if (fixnump(arity) != null) arity.toString() else "<no same-block constant>") + " in rsi, but its body reads " + need.toString() + " argument registers"
             }
             k == 0L -> {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -752,24 +752,180 @@ func xavFpInDataObjsP(ranges []any, va int64) bool {
 	}
 }
 
+// True when `va` lies strictly inside `[lo, hi)` of some verified static string payload span in `ranges`.
+// local
+func xavFpInXstrPayloadP(ranges []any, va int64) bool {
+	if (ranges == nil) {
+		return nil
+	} else if ((va >= alHead(alHead(ranges))) && (va < alTail(alHead(ranges)))) {
+		return true
+	} else {
+		return xavFpInXstrPayloadP(alTail(ranges), va)
+	}
+}
+
+// Collect declared jump-table label names from `USER-MIR` function entries `(flbl ngc ... insts jts ...)`.
+// local
+func xavFpCollectJtbls(umir any, m map[any]any) map[any]any {
+	if (!pairp(umir)) {
+		return m
+	} else {
+		fe := alHead(umir)
+		jts := func() any { if (pairp(fe) && (xavListLen(fe) >= 6)) { return nth(5, fe) }; return nil }()
+		return xavFpCollectJtbls(alTail(umir), xavFpJtblNames(jts, m))
+	}
+}
+
+// Insert each jump-table label `(car jt)` from `jts` into set map `m`.
+// local
+func xavFpJtblNames(jts any, m map[any]any) map[any]any {
+	if (!pairp(jts)) {
+		return m
+	} else {
+		jt := alHead(jts)
+		return xavFpJtblNames(
+			alTail(jts),
+			func() any { if (pairp(jt) && stringp(alHead(jt))) { return alPut(m, alHead(jt), true) }; return m }(),
+		)
+	}
+}
+
+// True when ELF bytes `[p, end)` are all NUL (`0`).
+// local
+func xavFpZeroBytesP(elf string, p int64, end int64) bool {
+	if (p >= end) {
+		return true
+	} else if (!(alAt(elf, p) == 0)) {
+		return nil
+	} else {
+		return xavFpZeroBytesP(elf, alWrap((p + 1)), end)
+	}
+}
+
+// Collect verified static string payload spans `[base+16, base+sz)` from user file-backed `data-objs` (`xstr_*`,
+// not in `jtbl-set`, exact static HDR_STR `(sz<<8)|16` header, exact `slen` length word, and zero NUL+pad tail).
+// local
+func xavFpXstrPayloadRanges(dobjs []any, elf string, dataOff int64, dv int64, udataLo int64, fbEnd int64, jtblSet map[any]any, acc []any) []any {
+	if (dobjs == nil) {
+		return reverse(acc)
+	} else {
+		o := alHead(dobjs)
+		nm := nth(0, o)
+		base := nth(1, o)
+		sz := nth(2, o)
+		en := alWrap((base + sz))
+		if (alTruthy(xavStrStartsWithP(nm, "xstr_")) &&
+			(!(alHas(jtblSet, nm))) &&
+			(base >= udataLo) &&
+			(en <= fbEnd) &&
+			(sz >= 24) &&
+			((base & 7) == 0) &&
+			((sz & 7) == 0)) {
+			foff := alWrap((dataOff + alWrap((base - dv))))
+			hdr := xavFpU64(elf, foff)
+			slen := xavFpU64(elf, alWrap((foff + 8)))
+			wantHdr := (alWrap(alShl(sz, 8)) | 16)
+			ok := alAnd(
+				fixnump(hdr),
+				func() any {
+					return alAnd(
+						(hdr == wantHdr),
+						func() any {
+							return alAnd(
+								fixnump(slen),
+								func() any {
+									return alAnd(
+										(slen >= 0),
+										func() any {
+											return alAnd(
+												(slen <= alWrap((sz - 17))),
+												func() any {
+													return alAnd(
+														((alWrap((alWrap((17 + slen)) + 7)) & -8) == sz),
+														func() any {
+															return xavFpZeroBytesP(elf, alWrap((foff + alWrap((16 + slen)))), alWrap((foff + sz)))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			return xavFpXstrPayloadRanges(
+				alTail(dobjs),
+				elf,
+				dataOff,
+				dv,
+				udataLo,
+				fbEnd,
+				jtblSet,
+				func() any { if alTruthy(ok) { return alCons(alCons(alWrap((base + 16)), en), acc) }; return acc }(),
+			)
+		} else {
+			return xavFpXstrPayloadRanges(alTail(dobjs), elf, dataOff, dv, udataLo, fbEnd, jtblSet, acc)
+		}
+	}
+}
+
+// Drop `scan-s` entries whose data-word VA lies inside a verified `xstr_*` string literal payload (`xstr-ranges`).
+// local
+func xavFpFilterNonXstrS(scanS []any, xstrRanges []any, acc []any) []any {
+	if (scanS == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(scanS)
+		return xavFpFilterNonXstrS(
+			alTail(scanS),
+			xstrRanges,
+			func() any { if alTruthy(xavFpInXstrPayloadP(xstrRanges, nth(0, d))) { return acc }; return alCons(d, acc) }(),
+		)
+	}
+}
+
 // Scan every 8-aligned word of `[data-off, data-off + (data-filesz & ~7))`, returning `#(err scan-list)`.
 // local
-func xavFpScanSLoop(elf string, doff int64, dv int64, j int64, end int64, iv []any, niv int64, vbase int64, textEnd int64, gFma int64, gF16 int64, gS41 int64, g512 int64, acc []any) []any {
+func xavFpScanSLoop(elf string, doff int64, dv int64, j int64, end int64, iv []any, niv int64, vbase int64, textEnd int64, gFma int64, gF16 int64, gS41 int64, g512 int64, xstrRanges []any, acc []any) []any {
 	if (j >= end) {
 		return []any{"", reverse(acc)}
 	} else {
+		dva := alWrap((dv + j))
 		w := xavFpU64(elf, alWrap((doff + j)))
-		if (alTruthy(xavFpInFlagP(w, gFma)) ||
-			alTruthy(xavFpInFlagP(w, gF16)) ||
-			((gS41 > 0) && alTruthy(xavFpInFlagP(w, gS41))) ||
-			((g512 > 0) && alTruthy(xavFpInFlagP(w, g512)))) {
-			return []any{alCat("data word at ", alStr(alWrap((dv + j))), " names a guard flag address"), nil}
-		} else if ((w >= vbase) && (w < alWrap((vbase + 192)))) {
-			return []any{alCat("data word at ", alStr(alWrap((dv + j))), " points into ELF header prefix"), nil}
+		inXstr := xavFpInXstrPayloadP(xstrRanges, dva)
+		if ((!alTruthy(inXstr)) &&
+			(alTruthy(xavFpInFlagP(w, gFma)) ||
+				alTruthy(xavFpInFlagP(w, gF16)) ||
+				((gS41 > 0) && alTruthy(xavFpInFlagP(w, gS41))) ||
+				((g512 > 0) && alTruthy(xavFpInFlagP(w, g512))))) {
+			return []any{alCat("data word at ", alStr(dva), " names a guard flag address"), nil}
+		} else if ((!alTruthy(inXstr)) && (w >= vbase) && (w < alWrap((vbase + 192)))) {
+			return []any{alCat("data word at ", alStr(dva), " points into ELF header prefix"), nil}
 		} else if ((w >= alWrap((vbase + 192))) && (w < alWrap((vbase + textEnd)))) {
 			it := xavFpFindItem(iv, 0, niv, w)
-			if (it == nil) {
-				return []any{alCat("data word at ", alStr(alWrap((dv + j))), " points into an alignment gap"), nil}
+			if ((it == nil) && (!alTruthy(inXstr))) {
+				return []any{alCat("data word at ", alStr(dva), " points into an alignment gap"), nil}
+			} else if (it == nil) {
+				return xavFpScanSLoop(
+					elf,
+					doff,
+					dv,
+					alWrap((j + 8)),
+					end,
+					iv,
+					niv,
+					vbase,
+					textEnd,
+					gFma,
+					gF16,
+					gS41,
+					g512,
+					xstrRanges,
+					acc,
+				)
 			} else {
 				return xavFpScanSLoop(
 					elf,
@@ -785,7 +941,8 @@ func xavFpScanSLoop(elf string, doff int64, dv int64, j int64, end int64, iv []a
 					gF16,
 					gS41,
 					g512,
-					alCons([]any{alWrap((dv + j)), alAt(it, 0), w}, acc),
+					xstrRanges,
+					alCons([]any{dva, alAt(it, 0), w}, acc),
 				)
 			}
 		} else {
@@ -803,6 +960,7 @@ func xavFpScanSLoop(elf string, doff int64, dv int64, j int64, end int64, iv []a
 				gF16,
 				gS41,
 				g512,
+				xstrRanges,
 				acc,
 			)
 		}
@@ -1212,11 +1370,11 @@ func xavFpCheckUserReenc(iv []any, i int64, n int64, elf string, vbase int64, re
 }
 
 // Decode ModRM + optional SIB + displacement starting at `p` (after opcode byte).
-// Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp)`.
+// Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp sib-base sib-idx)`.
 // local
-func xavFpDecModrm(s string, p int64, end int64, rexR int64, rexB int64) []any {
+func xavFpDecModrm(s string, p int64, end int64, rexR int64, rexX int64, rexB int64) []any {
 	if (p >= end) {
-		return []any{-1, 0, 0, 0, nil, 0, nil, 0}
+		return []any{-1, 0, 0, 0, nil, 0, nil, 0, -1, -1}
 	} else {
 		mrm := alAt(s, p)
 		mod := alShr(mrm, 6)
@@ -1225,18 +1383,29 @@ func xavFpDecModrm(s string, p int64, end int64, rexR int64, rexB int64) []any {
 		rm := (rmLo | alWrap(alShl(rexB, 3)))
 		p1 := alWrap((p + 1))
 		if (mod == 3) {
-			return []any{p1, 3, reg, rm, nil, 0, nil, 0}
+			return []any{p1, 3, reg, rm, nil, 0, nil, 0, -1, -1}
 		} else if ((mod == 0) && (rmLo == 5)) {
 			if (alWrap((p1 + 4)) > end) {
-				return []any{-1, 0, 0, 0, nil, 0, nil, 0}
+				return []any{-1, 0, 0, 0, nil, 0, nil, 0, -1, -1}
 			} else {
-				return []any{alWrap((p1 + 4)), 0, reg, rm, true, xavFpI32(s, p1), nil, 0}
+				return []any{alWrap((p1 + 4)), 0, reg, rm, true, xavFpI32(s, p1), nil, 0, -1, -1}
 			}
 		} else {
 			hasSib := (rmLo == 4)
 			sib := func() any { if (alTruthy(hasSib) && (p1 < end)) { return alAt(s, p1) }; return 0 }()
 			p2 := func() any { if alTruthy(hasSib) { return alWrap((p1 + 1)) }; return p1 }()
 			baseLo := func() any { if alTruthy(hasSib) { return (sib & 7) }; return rmLo }()
+			sibBase := func() any {
+				if (!alTruthy(hasSib)) {
+					return rm
+				} else if ((mod == 0) && (baseLo == 5)) {
+					return -1
+				} else {
+					return (baseLo | alWrap(alShl(rexB, 3)))
+				}
+			}()
+			idxRaw := func() any { if alTruthy(hasSib) { return ((alShr(sib, 3) & 7) | alWrap(alShl(rexX, 3))) }; return 4 }()
+			sibIdx := func() any { if (idxRaw == 4) { return -1 }; return idxRaw }()
 			dispLen := func() any {
 				if (mod == 1) {
 					return 1
@@ -1252,9 +1421,9 @@ func xavFpDecModrm(s string, p int64, end int64, rexR int64, rexB int64) []any {
 			rbpP := ((!alTruthy(hasSib)) && (rm == 5) && ((mod == 1) || (mod == 2)))
 			rbpD := func() any { if (alTruthy(rbpP) && (p3 <= end)) { return func() any { if (mod == 1) { return xavFpI8(s, p2) }; return xavFpI32(s, p2) }() }; return 0 }()
 			if ((alTruthy(hasSib) && (p1 >= end)) || (p3 > end)) {
-				return []any{-1, 0, 0, 0, nil, 0, nil, 0}
+				return []any{-1, 0, 0, 0, nil, 0, nil, 0, -1, -1}
 			} else {
-				return []any{p3, mod, reg, rm, nil, 0, rbpP, rbpD}
+				return []any{p3, mod, reg, rm, nil, 0, rbpP, rbpD, sibBase, sibIdx}
 			}
 		}
 	}
@@ -1272,31 +1441,35 @@ func xavFpVexM1Imm8P(op int64) bool {
 	return (((op >= 112) && (op <= 115)) || (op == 194) || (op == 196) || (op == 197) || (op == 198))
 }
 
-// True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
-// `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
-// vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+// True when VEX.128 (`L=0`) map/opcode is a scalar BMI1/BMI2 GPR instruction (not an AVX/AVX2 vector op).
+// BMI1/BMI2 map 2: 0xF2 andn, 0xF3 blsr/blsmsk/blsi, 0xF5 bzhi/pext/pdep, 0xF6 mulx, 0xF7 bextr/shlx/sarx/shrx; map 3: 0xF0 rorx.
 // local
-func xavFpAvx2IntOpP(mapSel int64, op int64) bool {
-	return (((mapSel == 2) && (op == 89)) ||
-		((mapSel == 3) && ((op == 56) || (op == 57))) ||
-		((mapSel == 1) &&
-			((op == 251) ||
-				(op == 219) ||
-				(op == 244) ||
-				(op == 108) ||
-				(op == 115) ||
-				(op == 112) ||
-				(op == 212) ||
-				(op == 239) ||
-				(op == 235) ||
-				(op == 116) ||
-				(op == 100) ||
-				(op == 102) ||
-				(op == 111) ||
-				(op == 127))))
+func xavFpVexBmiOpP(mapSel int64, op int64) bool {
+	return (((mapSel == 2) && ((op == 242) || (op == 243) || (op == 245) || (op == 246) || (op == 247))) ||
+		((mapSel == 3) && (op == 240)))
+}
+
+// True when VEX/EVEX map/opcode can write its memory operand (`mod != 3`), conservatively covering all vector/lane stores.
+// local
+func xavFpVexWrOpP(mapSel int64, op int64) bool {
+	return (((mapSel == 1) &&
+			((op == 17) ||
+				(op == 19) ||
+				(op == 23) ||
+				(op == 41) ||
+				(op == 43) ||
+				(op == 126) ||
+				(op == 127) ||
+				(op == 174) ||
+				(op == 214) ||
+				(op == 231))) ||
+		((mapSel == 2) && ((op == 46) || (op == 47) || (op == 142))) ||
+		((mapSel == 3) && (((op >= 20) && (op <= 23)) || (op == 25) || (op == 29) || (op == 57))))
 }
 
 // Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
+// Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
+// every other VEX instruction (all 256-bit AVX/AVX2 FP/int, 128-bit VEX AVX/AVX2, vzeroupper/vzeroall) -> `'avx2`.
 // local
 func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
 	v0 := alAt(s, p)
@@ -1308,6 +1481,7 @@ func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
 		b1 := alAt(s, alWrap((p + 1)))
 		mapSel := func() any { if alTruthy(vex3) { return (b1 & 31) }; return 1 }()
 		rexR := func() any { if ((b1 & 128) == 0) { return 1 }; return 0 }()
+		rexX := func() any { if (alTruthy(vex3) && ((b1 & 64) == 0)) { return 1 }; return 0 }()
 		rexB := func() any { if (alTruthy(vex3) && ((b1 & 32) == 0)) { return 1 }; return 0 }()
 		vexL := (!((alAt(s, alWrap((p + func() any { if alTruthy(vex3) { return 2 }; return 1 }()))) & 4) == 0))
 		op := alAt(s, alWrap((p + hdr)))
@@ -1315,9 +1489,19 @@ func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
 		if ((mapSel < 1) || (mapSel > 3)) {
 			return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
 		} else if ((mapSel == 1) && (op == 119)) {
-			return []any{alWrap((pMrm - p0)), alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
+			return []any{
+				alWrap((pMrm - p0)),
+				alSym("other"),
+				0,
+				0,
+				nil,
+				0,
+				nil,
+				alSym("avx2"),
+				[]any{alSym("kill-all")},
+			}
 		} else {
-			mr := xavFpDecModrm(s, pMrm, end, rexR, rexB)
+			mr := xavFpDecModrm(s, pMrm, end, rexR, rexX, rexB)
 			pImm := alAt(mr, 0)
 			hasImm := alOr(
 				(mapSel == 3),
@@ -1329,17 +1513,15 @@ func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
 			fpx := func() any {
 				if ((mapSel == 2) && alTruthy(xavFpFma3OpP(op))) {
 					return alSym("fma")
-				} else if (alTruthy(vexL) && alTruthy(xavFpAvx2IntOpP(mapSel, op))) {
-					return alSym("avx2")
-				} else if (alTruthy(vex3) && (mapSel == 1) && ((op == 110) || (op == 126))) {
-					return alSym("avx2")
 				} else if (((mapSel == 2) && (op == 19)) || ((mapSel == 3) && (op == 29))) {
 					return alSym("f16c")
+				} else if (alTruthy(vexL) || (!(alTruthy(xavFpVexBmiOpP(mapSel, op))))) {
+					return alSym("avx2")
 				} else {
 					return nil
 				}
 			}()
-			wrP := ((mapSel == 1) && ((op == 17) || (op == 127) || (op == 41) || (op == 214)))
+			wrP := xavFpVexWrOpP(mapSel, op)
 			ripP := alAt(mr, 4)
 			ripA := func() any { if alTruthy(ripP) { return alWrap((alWrap((pc + alWrap((pEnd - p0)))) + alAt(mr, 5))) }; return 0 }()
 			rk := func() any { if alTruthy(ripP) { return func() any { if alTruthy(wrP) { return alSym("write") }; return alSym("read") }() }; return nil }()
@@ -1362,13 +1544,14 @@ func xavFpDecEvex(s string, p0 int64, p int64, end int64, pc int64) []any {
 		e1 := alAt(s, alWrap((p + 2)))
 		mapSel := (e0 & 7)
 		rexR := func() any { if ((e0 & 128) == 0) { return 1 }; return 0 }()
+		rexX := func() any { if ((e0 & 64) == 0) { return 1 }; return 0 }()
 		rexB := func() any { if ((e0 & 32) == 0) { return 1 }; return 0 }()
 		op := alAt(s, alWrap((p + 4)))
 		pMrm := alWrap((p + 5))
 		if ((!((e0 & 8) == 0)) || (!((e1 & 4) == 4)) || (mapSel < 1) || (mapSel > 3)) {
 			return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
 		} else {
-			mr := xavFpDecModrm(s, pMrm, end, rexR, rexB)
+			mr := xavFpDecModrm(s, pMrm, end, rexR, rexX, rexB)
 			pImm := alAt(mr, 0)
 			hasImm := alOr(
 				(mapSel == 3),
@@ -1378,7 +1561,7 @@ func xavFpDecEvex(s string, p0 int64, p int64, end int64, pc int64) []any {
 			)
 			pEnd := func() any { if ((pImm >= 0) && alTruthy(hasImm)) { return alWrap((pImm + 1)) }; return pImm }()
 			fpx := alSym("avx512")
-			wrP := ((mapSel == 1) && ((op == 17) || (op == 127) || (op == 41) || (op == 214)))
+			wrP := xavFpVexWrOpP(mapSel, op)
 			ripP := alAt(mr, 4)
 			ripA := func() any { if alTruthy(ripP) { return alWrap((alWrap((pc + alWrap((pEnd - p0)))) + alAt(mr, 5))) }; return 0 }()
 			rk := func() any { if alTruthy(ripP) { return func() any { if alTruthy(wrP) { return alSym("write") }; return alSym("read") }() }; return nil }()
@@ -1432,7 +1615,7 @@ func xavFp0fModrmOkP(op int64) bool {
 
 // Decode a 2-byte `0F <op2>` instruction starting at `p2` (byte after `0F`), fail-closed on unknown opcodes.
 // local
-func xavFpDec0f(s string, p0 int64, p2 int64, end int64, pc int64, rexR int64, rexB int64) []any {
+func xavFpDec0f(s string, p0 int64, p2 int64, end int64, pc int64, rexR int64, rexX int64, rexB int64) []any {
 	if (p2 >= end) {
 		return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
 	} else {
@@ -1496,7 +1679,7 @@ func xavFpDec0f(s string, p0 int64, p2 int64, end int64, pc int64, rexR int64, r
 				return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
 			} else {
 				op3 := alAt(s, p3)
-				mr := xavFpDecModrm(s, alWrap((p3 + 1)), end, rexR, rexB)
+				mr := xavFpDecModrm(s, alWrap((p3 + 1)), end, rexR, rexX, rexB)
 				pe := func() any { if (op == 58) { return alWrap((alAt(mr, 0) + 1)) }; return alAt(mr, 0) }()
 				fpx := func() any { if ((op == 58) && (op3 == 11)) { return alSym("sse41") }; return nil }()
 				if ((alAt(mr, 0) < 0) || (pe > end)) {
@@ -1518,7 +1701,7 @@ func xavFpDec0f(s string, p0 int64, p2 int64, end int64, pc int64, rexR int64, r
 		} else if (!alTruthy(xavFp0fModrmOkP(op))) {
 			return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
 		} else {
-			mr := xavFpDecModrm(s, p3, end, rexR, rexB)
+			mr := xavFpDecModrm(s, p3, end, rexR, rexX, rexB)
 			pImm := alAt(mr, 0)
 			hasI8 := ((op == 112) ||
 				(op == 113) ||
@@ -1533,13 +1716,23 @@ func xavFpDec0f(s string, p0 int64, p2 int64, end int64, pc int64, rexR int64, r
 				(op == 198))
 			pe := func() any { if ((pImm >= 0) && alTruthy(hasI8)) { return alWrap((pImm + 1)) }; return pImm }()
 			wrP := ((op == 17) ||
+				(op == 19) ||
+				(op == 23) ||
 				(op == 41) ||
+				(op == 43) ||
+				(op == 126) ||
 				(op == 127) ||
+				(op == 171) ||
+				(op == 174) ||
 				(op == 176) ||
 				(op == 177) ||
+				(op == 179) ||
+				(op == 186) ||
+				(op == 187) ||
 				(op == 192) ||
 				(op == 193) ||
 				(op == 214) ||
+				(op == 231) ||
 				((op >= 144) && (op <= 159)))
 			ripP := alAt(mr, 4)
 			ripA := func() any { if alTruthy(ripP) { return alWrap((alWrap((pc + alWrap((pe - p0)))) + alAt(mr, 5))) }; return 0 }()
@@ -1648,7 +1841,7 @@ func xavFp8bitOpP(op int64) bool {
 
 // Compute strict-allowlist `reg-op` for a validated 1-byte ModRM instruction (conservative on 8-bit reg writes & FS/GS).
 // local
-func xavFp1bRop(op int64, mod int64, reg int64, rm int64, regLo int64, rexW int64, p66 bool, pseg bool, ripP bool, rk any, ripA int64, rbpP bool, rbpD int64, wrP bool, iv int64) []any {
+func xavFp1bRop(op int64, mod int64, reg int64, rm int64, sibB int64, sibI int64, regLo int64, rexW int64, p66 bool, pseg bool, ripP bool, rk any, ripA int64, rbpP bool, rbpD int64, wrP bool, iv int64) []any {
 	is8 := xavFp8bitOpP(op)
 	wSz := func() any {
 		if alTruthy(is8) {
@@ -1694,7 +1887,7 @@ func xavFp1bRop(op int64, mod int64, reg int64, rm int64, regLo int64, rexW int6
 	} else if (alTruthy(ripP) && (op == 141)) {
 		return []any{alSym("lea-rip"), reg}
 	} else if ((op == 141) && (!(mod == 3))) {
-		return []any{alSym("lea-reg"), reg, rm}
+		return []any{alSym("lea-reg"), reg, sibB, sibI}
 	} else if ((op == 137) && (rexW == 1) && (mod == 3)) {
 		return []any{alSym("mov-rr"), rm, reg}
 	} else if ((op == 139) && (rexW == 1) && (mod == 3)) {
@@ -1736,8 +1929,8 @@ func xavFp1bRop(op int64, mod int64, reg int64, rm int64, regLo int64, rexW int6
 
 // Decode a 1-byte x86-64 opcode with ModRM (strict allowlist; fails closed on unknown opcodes).
 // local
-func xavFpDec1bModrm(s string, p0 int64, op int64, p int64, end int64, pc int64, rexW int64, rexR int64, rexB int64, p66 bool, plock bool, pseg bool) []any {
-	mr := xavFpDecModrm(s, p, end, rexR, rexB)
+func xavFpDec1bModrm(s string, p0 int64, op int64, p int64, end int64, pc int64, rexW int64, rexR int64, rexX int64, rexB int64, p66 bool, plock bool, pseg bool) []any {
+	mr := xavFpDecModrm(s, p, end, rexR, rexX, rexB)
 	pImm := alAt(mr, 0)
 	mod := alAt(mr, 1)
 	reg := alAt(mr, 2)
@@ -1745,6 +1938,8 @@ func xavFpDec1bModrm(s string, p0 int64, op int64, p int64, end int64, pc int64,
 	ripP := alAt(mr, 4)
 	rbpP := alAt(mr, 6)
 	rbpD := alAt(mr, 7)
+	sibB := alAt(mr, 8)
+	sibI := alAt(mr, 9)
 	regLo := (reg & 7)
 	if ((pImm < 0) || (!(alTruthy(xavFp1bModrmOkP(op, regLo))))) {
 		return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
@@ -1868,7 +2063,25 @@ func xavFpDec1bModrm(s string, p0 int64, op int64, p int64, end int64, pc int64,
 					return alSym("other")
 				}
 			}()
-			rop := xavFp1bRop(op, mod, reg, rm, regLo, rexW, p66, pseg, ripP, rk, ripA, rbpP, rbpD, wrP, iv)
+			rop := xavFp1bRop(
+				op,
+				mod,
+				reg,
+				rm,
+				sibB,
+				sibI,
+				regLo,
+				rexW,
+				p66,
+				pseg,
+				ripP,
+				rk,
+				ripA,
+				rbpP,
+				rbpD,
+				wrP,
+				iv,
+			)
 			return []any{ln, kind, 0, 0, rk, ripA, imms, nil, rop}
 		}
 	}
@@ -1899,6 +2112,7 @@ func xavFpDecPfx(s string, p0 int64, p int64, end int64, pc int64, p66 bool, pf2
 			hasRex := ((b >= 64) && (b <= 79))
 			rexW := func() any { if alTruthy(hasRex) { return (alShr(b, 3) & 1) }; return 0 }()
 			rexR := func() any { if alTruthy(hasRex) { return (alShr(b, 2) & 1) }; return 0 }()
+			rexX := func() any { if alTruthy(hasRex) { return (alShr(b, 1) & 1) }; return 0 }()
 			rexB := func() any { if alTruthy(hasRex) { return (b & 1) }; return 0 }()
 			p1 := func() any { if alTruthy(hasRex) { return alWrap((p + 1)) }; return p }()
 			if (p1 >= end) {
@@ -1907,7 +2121,7 @@ func xavFpDecPfx(s string, p0 int64, p int64, end int64, pc int64, p66 bool, pf2
 				op := alAt(s, p1)
 				p2 := alWrap((p1 + 1))
 				if (op == 15) {
-					return xavFpDec0f(s, p0, p2, end, pc, rexR, rexB)
+					return xavFpDec0f(s, p0, p2, end, pc, rexR, rexX, rexB)
 				} else if (op == 232) {
 					if (alWrap((p2 + 4)) > end) {
 						return []any{-1, alSym("other"), 0, 0, nil, 0, nil, nil, []any{alSym("kill-all")}}
@@ -2129,7 +2343,7 @@ func xavFpDecPfx(s string, p0 int64, p int64, end int64, pc int64, p66 bool, pf2
 						}
 					}
 				} else {
-					return xavFpDec1bModrm(s, p0, op, p2, end, pc, rexW, rexR, rexB, p66, plock, pseg)
+					return xavFpDec1bModrm(s, p0, op, p2, end, pc, rexW, rexR, rexX, rexB, p66, plock, pseg)
 				}
 			}
 		}
@@ -2295,7 +2509,7 @@ func xavFpKnownStubP(nm string) bool {
 }
 
 // Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
-// allowed to execute non-FMA3/non-F16C AVX2 integer instructions (`'avx2`), never `'fma` or `'f16c`.
+// allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
 // local
 func xavFpHwAvx2StubP(nm string) bool {
 	return (alEqual(nm, "rt_aead_aes128_gcm_hw") ||
@@ -2305,14 +2519,38 @@ func xavFpHwAvx2StubP(nm string) bool {
 		alEqual(nm, "rt_aead_chacha20_avx512") ||
 		alEqual(nm, "rt_argon2_fill_block_avx2") ||
 		alEqual(nm, "rt_argon2_fill_block_avx512") ||
+		alEqual(nm, "rt_sha512_blocks_hw") ||
 		alEqual(nm, "rt_sha512_blocks_avx512") ||
 		alEqual(nm, "rt_keccak1x_avx512") ||
 		alEqual(nm, "rt_keccak1x_absorb_avx512") ||
 		alEqual(nm, "rt_keccak4x_hw") ||
 		alEqual(nm, "rt_ntt_avx2") ||
 		alEqual(nm, "rt_pqmul_avx2") ||
+		alEqual(nm, "rt_ecc_lookup_hw") ||
+		alEqual(nm, "rt_p384_lookup_hw") ||
+		alEqual(nm, "rt_mont_gather_hw") ||
 		alEqual(nm, "rt_adler32_hw") ||
 		alEqual(nm, "rt_crc32_ieee_hw"))
+}
+
+// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
+// gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
+// local
+func xavFpHwAvx2RtP(nm string) bool {
+	return (alEqual(nm, "rt_adler32_hw") ||
+		alEqual(nm, "rt_crc32_ieee_hw") ||
+		alEqual(nm, "rt_r4_byte_op_hw") ||
+		alEqual(nm, "rt_r4_swizzle4_hw") ||
+		alEqual(nm, "rt_r4_deinterleave_hw") ||
+		alEqual(nm, "rt_r4_interleave_hw") ||
+		alEqual(nm, "rt_r4_macc_u8_hw") ||
+		alEqual(nm, "rt_r4_resample_h_hw") ||
+		alEqual(nm, "rt_r4_resample_v16_hw") ||
+		alEqual(nm, "rt_r5_png_unfilter_hw") ||
+		alEqual(nm, "rt_r5_vp8l_xform_hw") ||
+		alEqual(nm, "rt_r5_idct8x8_hw") ||
+		alEqual(nm, "rt_r5_fdct8x8_hw") ||
+		alEqual(nm, "rt_r5_vp8_lpf_hw"))
 }
 
 // Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
@@ -2579,14 +2817,17 @@ func xavFpCheckItemInsts(insts []any, o2i map[any]any, i int64, n int64, it []an
 						nil,
 						nil,
 					}
-				} else if (alEq(kd, alSym("call")) && (!(tgt == ist)) && (!(alEq(alAt(it, 1), alSym("stub"))))) {
+				} else if (alEq(kd, alSym("call")) &&
+					(!(tgt == ist)) &&
+					(!(alEq(alAt(it, 1), alSym("stub")))) &&
+					(!(alEq(alAt(it, 1), alSym("rt")) && alTruthy(xavFpHwAvx2RtP(nm))))) {
 					return []any{
 						alCat(nm, "@", alStr(pc), ": call targets nonzero interior offset of self"),
 						nil,
 						nil,
 						nil,
 					}
-				} else if alEq(kd, alSym("call")) {
+				} else if (alEq(kd, alSym("call")) && (tgt == ist)) {
 					return xavFpCheckItemInsts(
 						insts,
 						o2i,
@@ -3021,8 +3262,9 @@ func xavFpSeedEntries(nm string, pcs []any, o2i map[any]any, states []any, wl []
 }
 
 // Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
+// `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
 // local
-func xavFpCheckItemFpx(insts []any, states []any, i int64, n int64, nm string, uFma bool, hwStub bool) []any {
+func xavFpCheckItemFpx(insts []any, states []any, i int64, n int64, nm string, uFma bool, hwMode int64) []any {
 	if (i >= n) {
 		return []any{"", uFma}
 	} else {
@@ -3040,15 +3282,17 @@ func xavFpCheckItemFpx(insts []any, states []any, i int64, n int64, nm string, u
 				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
 				nil,
 			}
-		} else if (alEq(fpx, alSym("avx512")) && (!alTruthy(hwStub)) && ((gm & 8) == 0)) {
+		} else if (alEq(fpx, alSym("avx512")) && (!(hwMode == 2)) && ((gm & 8) == 0)) {
 			return []any{
 				alCat(nm, "@", alStr(alAt(ins, 0)), ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
 				nil,
 			}
-		} else if ((alEq(fpx, alSym("fma")) || alEq(fpx, alSym("avx2"))) && ((gm & 1) == 0)) {
-			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, true, hwStub)
+		} else if (alEq(fpx, alSym("fma")) && ((gm & 1) == 0)) {
+			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, true, hwMode)
+		} else if (alEq(fpx, alSym("avx2")) && (hwMode == 0) && ((gm & 1) == 0)) {
+			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, true, hwMode)
 		} else {
-			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, uFma, hwStub)
+			return xavFpCheckItemFpx(insts, states, alWrap((i + 1)), n, nm, uFma, hwMode)
 		}
 	}
 }
@@ -3618,8 +3862,12 @@ func xavFpCptrStep(nm string, kdItem any, ins []any, cm map[any]any, vbase int64
 	} else if alEq(tag, alSym("lea-rip")) {
 		return struct{ Head string; Tail map[any]any }{Head: "", Tail: alDel(cm, nth(1, rop))}
 	} else if alEq(tag, alSym("lea-reg")) {
-		if alHas(cm, nth(2, rop)) {
-			return struct{ Head string; Tail map[any]any }{Head: alCat(nm, "@", alStr(pc), ": code-pointer arithmetic via lea on r", alStr(nth(2, rop))), Tail: cm}
+		b := nth(2, rop)
+		ix := nth(3, rop)
+		if ((b >= 0) && alHas(cm, b)) {
+			return struct{ Head string; Tail map[any]any }{Head: alCat(nm, "@", alStr(pc), ": code-pointer arithmetic via lea on r", alStr(b)), Tail: cm}
+		} else if ((ix >= 0) && alHas(cm, ix)) {
+			return struct{ Head string; Tail map[any]any }{Head: alCat(nm, "@", alStr(pc), ": code-pointer arithmetic via lea index r", alStr(ix)), Tail: cm}
 		} else {
 			return struct{ Head string; Tail map[any]any }{Head: "", Tail: alDel(cm, nth(1, rop))}
 		}
@@ -3874,8 +4122,16 @@ func xavFpRunGuards(iv []any, i int64, n int64, instsV []any, o2iV []any, entM m
 			return []any{alAt(r1, 0), statesV, p0}
 		} else {
 			sts1 := xavFpGuardWl(alAt(r1, 2), insV, ni, o2i, alAt(r1, 1), gFma, gF16, gS41, g512, callOkM)
-			hwAvx2 := alAnd(alEq(alAt(it, 1), alSym("stub")), func() any { return xavFpHwAvx2StubP(nm) })
-			fr := xavFpCheckItemFpx(insV, sts1, 0, ni, nm, nil, hwAvx2)
+			hwMode := func() any {
+				if (alEq(alAt(it, 1), alSym("stub")) && alTruthy(xavFpHwAvx2StubP(nm))) {
+					return 2
+				} else if (alEq(alAt(it, 1), alSym("rt")) && alTruthy(xavFpHwAvx2RtP(nm))) {
+					return 1
+				} else {
+					return 0
+				}
+			}()
+			fr := xavFpCheckItemFpx(insV, sts1, 0, ni, nm, nil, hwMode)
 			if (!(alEqual(alAt(fr, 0), ""))) {
 				return []any{alAt(fr, 0), statesV, p0}
 			} else {
@@ -3892,7 +4148,7 @@ func xavFpRunGuards(iv []any, i int64, n int64, instsV []any, o2iV []any, entM m
 					g512,
 					callOkM,
 					vecSet(statesV, i, sts1),
-					func() any { if (alTruthy(alAt(fr, 1)) && (!alTruthy(hwAvx2))) { return alPut(p0, nm, true) }; return p0 }(),
+					func() any { if alTruthy(alAt(fr, 1)) { return alPut(p0, nm, true) }; return p0 }(),
 				)
 			}
 		}
@@ -4209,6 +4465,17 @@ func xavFpreVerifyImageBody(elf string, form0 any, comp string, td string, iv []
 			} else {
 				s41O := alGet(alAt(do, 1), "rt_has_sse41")
 				a512O := alGet(alAt(do, 1), "rt_has_avx512vl_dq")
+				jtblSet := xavFpCollectJtbls(nth(4, form0), map[any]any{})
+				xstrRanges := xavFpXstrPayloadRanges(
+					dobjsCl,
+					elf,
+					dataOff,
+					dv,
+					alWrap((dv + nth(1, g))),
+					alWrap((dv + dataFilesz)),
+					jtblSet,
+					nil,
+				)
 				return xavFpreVerifyImageTail(
 					elf,
 					form0,
@@ -4227,6 +4494,7 @@ func xavFpreVerifyImageBody(elf string, form0 any, comp string, td string, iv []
 					func() any { if pairp(a512O) { return alHead(a512O) }; return 0 }(),
 					sseSt,
 					alAt(do, 2),
+					xstrRanges,
 					drefsCl,
 					rootsCl,
 					nth(4, g),
@@ -4240,7 +4508,7 @@ func xavFpreVerifyImageBody(elf string, form0 any, comp string, td string, iv []
 
 // Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d).
 // local
-func xavFpreVerifyImageTail(elf string, form0 any, iv []any, niv int64, vbase int64, textEnd int64, dataOff int64, dv int64, dataFilesz int64, rwEnd int64, detIt []any, gFma int64, gF16 int64, gS41 int64, g512 int64, sseSt int64, dranges []any, drefsCl any, rootsCl any, coreR []any, errR []any, fpreM map[any]any) string {
+func xavFpreVerifyImageTail(elf string, form0 any, iv []any, niv int64, vbase int64, textEnd int64, dataOff int64, dv int64, dataFilesz int64, rwEnd int64, detIt []any, gFma int64, gF16 int64, gS41 int64, g512 int64, sseSt int64, dranges []any, xstrRanges []any, drefsCl any, rootsCl any, coreR []any, errR []any, fpreM map[any]any) string {
 	sr := xavFpScanSLoop(
 		elf,
 		dataOff,
@@ -4255,6 +4523,7 @@ func xavFpreVerifyImageTail(elf string, form0 any, iv []any, niv int64, vbase in
 		gF16,
 		gS41,
 		g512,
+		xstrRanges,
 		nil,
 	)
 	if (!(alEqual(alAt(sr, 0), ""))) {
@@ -4264,9 +4533,10 @@ func xavFpreVerifyImageTail(elf string, form0 any, iv []any, niv int64, vbase in
 		if (!(alEqual(drefsCl, scanS))) {
 			return "recorded drefs differ from authoritative image data-word scan S"
 		} else {
+			codeS := xavFpFilterNonXstrS(scanS, xstrRanges, nil)
 			detSt := alAt(detIt, 2)
 			detEn := alAt(detIt, 3)
-			se := xavFpSEntries(scanS, iv, niv, detSt, detEn, map[any]any{})
+			se := xavFpSEntries(codeS, iv, niv, detSt, detEn, map[any]any{})
 			if (!(alEqual(alAt(se, 0), ""))) {
 				return alAt(se, 0)
 			} else {
@@ -4341,7 +4611,7 @@ func xavFpreVerifyImageTail(elf string, form0 any, iv []any, niv int64, vbase in
 								niv,
 								nil,
 							)
-							return xavFpCheckRules(iv, alAt(da, 3), alAt(da, 4), pp, scanS, rootsM, fpreM, 0, niv)
+							return xavFpCheckRules(iv, alAt(da, 3), alAt(da, 4), pp, codeS, rootsM, fpreM, 0, niv)
 						}
 					}
 				}
@@ -4564,8 +4834,16 @@ func xavFpreDecoderUnitTests() string {
 	cS41Bad := alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gF16), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), s41Ret)
 	c512Ok := alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), g512), xavFpUBytes([]any{77, 133, 219, 117, 1, 195, 98, 242, 245, 40, 64, 194}, nil), vprolqRet)
 	c512Bad := alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gFma), xavFpUBytes([]any{77, 133, 219, 117, 1, 195}, nil), vpmullqRet)
+	cLeaSib := alCat(xavFpUBytes([]any{72, 141, 29}, nil), xavFpURel32(alWrap((st + 7)), tgt), xavFpUBytes([]any{72, 141, 68, 28, 40, 255, 224}, nil))
 	cases := []any{
 		[]any{"ptrarith", "xa_init_program", alSym("stub"), cPtra, "code-pointer arithmetic"},
+		[]any{
+			"leasib",
+			"xa_init_program",
+			alSym("stub"),
+			cLeaSib,
+			"code-pointer arithmetic via lea index",
+		},
 		[]any{"detarith", "xa_init_program", alSym("stub"), cDeta, "code-pointer arithmetic"},
 		[]any{"stk", "xa_init_program", alSym("stub"), cStk, "code-pointer"},
 		[]any{"pushret", "xa_init_program", alSym("stub"), cPret, "code-pointer pushed to stack"},
@@ -4685,6 +4963,62 @@ func xavFpreDecoderUnitTests() string {
 			"UNGUARDED",
 		},
 		[]any{
+			"avx2-vpsadbw-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 225, 101, 246, 254, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpmaddubsw-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 226, 101, 4, 220, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpmaddwd-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 225, 101, 245, 221, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpshufb-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 226, 125, 0, 193, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpermq-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 227, 253, 0, 193, 0, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vperm2i128-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 227, 125, 70, 193, 1, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx-vaddpd-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{197, 245, 88, 194, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx-vzeroupper-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{197, 248, 119, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
 			"avx-vmovq-unguarded",
 			"xfn_u",
 			alSym("user"),
@@ -4697,6 +5031,21 @@ func xavFpreDecoderUnitTests() string {
 			alSym("user"),
 			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gFma), xavFpUBytes([]any{77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195}, nil)),
 			"GUARDED",
+		},
+		[]any{
+			"hw-rt-adler32-avx2-ok",
+			"rt_adler32_hw",
+			alSym("rt"),
+			xavFpUBytes([]any{196, 225, 101, 246, 254, 195}, nil),
+			"GUARDED",
+		},
+		[]any{"hw-rt-adler32-fma-still-p0", "rt_adler32_hw", alSym("rt"), fmaRet, "UNGUARDED"},
+		[]any{
+			"hw-rt-adler32-avx512-reject",
+			"rt_adler32_hw",
+			alSym("rt"),
+			vpmullqRet,
+			"unguarded AVX-512 EVEX instruction",
 		},
 		[]any{"highbyte", "rt_unit", alSym("rt"), cHb1, "UNGUARDED"},
 		[]any{"highbyte2", "rt_unit", alSym("rt"), cHb2, "UNGUARDED"},

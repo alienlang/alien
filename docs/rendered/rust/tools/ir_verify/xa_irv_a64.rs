@@ -2545,6 +2545,8 @@ fn xav_a64_step_frame(ins: Vec<Val>, st: Vec<Val>, wmask: i64, fn_name: String, 
                 (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned stack pointer sp (", nsp.to_string(), ")"))
             } else if (nsp > (if (al_truthy(&(fr)) || al_truthy(&(fps))) { fpo } else { 0 })) {
                 (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": stack pointer sp raised above frame base"))
+            } else if (!al_truthy(&(xav_a64_off_ok_p(nsp)))) {
+                (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": stack pointer sp out of frame bounds"))
             } else {
                 (true, nsp, fr, fps, fpo, "")
             }
@@ -2552,8 +2554,12 @@ fn xav_a64_step_frame(ins: Vec<Val>, st: Vec<Val>, wmask: i64, fn_name: String, 
     } else if ((al_eq(op, sym("sub-ext")) || al_eq(op, sym("add-ext"))) && (xav_i1(ins) == 31)) {
         if ((xav_i2(ins) == 31) && consts.contains_key(xav_i3(ins))) {
             let mag = consts.get(xav_i3(ins));
-            let nsp = (if al_eq(op, sym("sub-ext")) { al_wrap((sp - mag)) } else { al_wrap((sp + mag)) });
-            if ((mag > 0) &&
+            let nsp = if ((mag > 0) && al_truthy(&(xav_a64_off_ok_p(mag)))) {
+                xav_a64_off_add(sp, (if al_eq(op, sym("sub-ext")) { al_wrap((0 - mag)) } else { mag }))
+            } else {
+                None
+            };
+            if (al_truthy(&(fixnump(nsp))) &&
                 ((nsp & 15) == 0) &&
                 (nsp <= (if (al_truthy(&(fr)) || al_truthy(&(fps))) { fpo } else { 0 }))) {
                 (true, nsp, fr, fps, fpo, "")
@@ -2716,10 +2722,20 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
             };
             let delta = (if (al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) { al_wrap((0 - mag)) } else { mag });
             if ((rn == 28) || tc_in.contains_key(rn)) {
-                (map_put(tc0, rd, al_wrap(((if (rn == 28) { 0 } else { tc_in.get(rn) }) + delta))), stk0, unk0, ctop0, ccand0, crec0)
+                let no = xav_a64_off_add((if (rn == 28) { 0 } else { tc_in.get(rn) }), delta);
+                if al_truthy(&(fixnump(no))) {
+                    (map_put(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0)
+                } else {
+                    (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+                }
             } else if ((al_truthy(&(framed)) && (rn == 29)) || (rn == 31) || stk_in.contains_key(rn)) {
                 let bo = (if (rn == 29) { fp_off } else { (if (rn == 31) { sp_off } else { stk_in.get(rn) }) });
-                (tc0, map_put(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0)
+                let no = xav_a64_off_add(bo, delta);
+                if al_truthy(&(fixnump(no))) {
+                    (tc0, map_put(stk0, rd, no), unk0, ctop0, ccand0, crec0)
+                } else {
+                    (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+                }
             } else if (al_eq(op, sym("add-i")) &&
                 (delta == 32) &&
                 (rn < 31) &&
@@ -2740,7 +2756,11 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
             let rn = xav_i2(ins);
             let rm = xav_i3(ins);
             let is_sub = (al_eq(op, sym("sub-r")) || al_eq(op, sym("sub-ext")));
-            let has_c = (consts.contains_key(rm) && (consts.get(rm) >= 0));
+            let has_c = if consts.contains_key(rm) {
+                (if (consts.get(rm) >= 0) { xav_a64_off_ok_p(consts.get(rm)) } else { None })
+            } else {
+                None
+            };
             let delta = if al_truthy(&(has_c)) {
                 (if al_truthy(&(is_sub)) { al_wrap((0 - consts.get(rm))) } else { consts.get(rm) })
             } else {
@@ -2749,8 +2769,13 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
             let pm = (xav_a64_all_ptr_mask(st) | (if (al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))) { xav_bit(31) } else { 0 }));
             let rm_ptr = ((rm < 31) && (!((pm & xav_bit(rm)) == 0)));
             if ((!al_truthy(&(rm_ptr))) && ((rn == 28) || tc_in.contains_key(rn))) {
-                if al_truthy(&(has_c)) {
-                    (map_put(tc0, rd, al_wrap(((if (rn == 28) { 0 } else { tc_in.get(rn) }) + delta))), stk0, unk0, ctop0, ccand0, crec0)
+                let no = if al_truthy(&(has_c)) {
+                    xav_a64_off_add((if (rn == 28) { 0 } else { tc_in.get(rn) }), delta)
+                } else {
+                    None
+                };
+                if al_truthy(&(fixnump(no))) {
+                    (map_put(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0)
                 } else {
                     (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
                 }
@@ -2758,9 +2783,10 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
                 ((al_truthy(&(framed)) && (rn == 29)) ||
                     ((al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))) && (rn == 31)) ||
                     stk_in.contains_key(rn))) {
-                if al_truthy(&(has_c)) {
-                    let bo = (if (rn == 29) { fp_off } else { (if (rn == 31) { sp_off } else { stk_in.get(rn) }) });
-                    (tc0, map_put(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0)
+                let bo = (if (rn == 29) { fp_off } else { (if (rn == 31) { sp_off } else { stk_in.get(rn) }) });
+                let no = (if al_truthy(&(has_c)) { xav_a64_off_add(bo, delta) } else { None });
+                if al_truthy(&(fixnump(no))) {
+                    (tc0, map_put(stk0, rd, no), unk0, ctop0, ccand0, crec0)
                 } else {
                     (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
                 }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2392,6 +2392,25 @@ func xavA64HdlEligM(st []any, trapP bool) int64 {
 // which keeps it clear of the far-negative code-address markers.
 func xavA64K48P(c int64) bool {
 	return ((c >= -281474976710656) && (c < 281474976710656))
+}
+
+// True when a tracked stack/TC byte offset lies inside `[-10^9, 10^9]`, preventing 61-bit fixnum wraparound.
+func xavA64OffOkP(x int64) bool {
+	return ((x >= -1000000000) && (x <= 1000000000))
+}
+
+// Add signed byte offsets `bo` and `delta`, returning `bo + delta` when both inputs and sum fit `[-10^9, 10^9]`, else nil.
+func xavA64OffAdd(bo int64, delta int64) *int64 {
+	if (alTruthy(xavA64OffOkP(bo)) && alTruthy(xavA64OffOkP(delta))) {
+		s := alWrap((bo + delta))
+		if alTruthy(xavA64OffOkP(s)) {
+			return s
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		panic("non-exhaustive")
+	}
 }
 
 // `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact

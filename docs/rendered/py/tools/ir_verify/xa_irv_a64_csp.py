@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2274,29 +2274,72 @@ def xav_a64_csp_gset(st: list[Any], r: Any, x: Any) -> list[Any]:
     else:
         return st
 
-# Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
-# multiple of 8 stay `tag0`, others become fresh.
+# Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+# bits stay zero, else `fresh`.
 # local
-def xav_a64_csp_tadd(a, k: int, fresh: Any) -> Any:
+def xav_a64_csp_kadd_tok(a: int, b: int, sub_p: bool, fresh):
+    if (al_truthy(xav_a64_k48_p(a)) and al_truthy(xav_a64_k48_p(b))):
+        nv = (al_wrap((a - b)) if al_truthy(sub_p) else al_wrap((a + b)))
+        if al_truthy(xav_a64_k48_p(nv)):
+            return cons(sym("k"), nv)
+        elif al_num_eq((nv & 7), 0):
+            return sym("tag0")
+        else:
+            return fresh
+    elif (al_num_eq((a & 7), 0) and al_num_eq((b & 7), 0)):
+        return sym("tag0")
+    else:
+        return fresh
+
+# Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+# or result leaves `[-2^48, 2^48 - 1]`.
+# local
+def xav_a64_csp_lsl_k48(a: int, b: int, sh: int, sub_p: bool) -> int | None:
+    if (not (al_truthy(xav_a64_k48_p(a)) and al_truthy(xav_a64_k48_p(b)) and (sh >= 0) and (sh <= 48))):
+        return None
+    else:
+        lim = (281474976710656 if al_num_eq(sh, 0) else (281474976710656 >> (sh & 63)))
+        if ((b >= al_wrap((0 - lim))) and (b < lim)):
+            term = al_wrap((b << (sh & 63)))
+            nv = (al_wrap((a - term)) if al_truthy(sub_p) else al_wrap((a + term)))
+            if al_truthy(xav_a64_k48_p(nv)):
+                return nv
+            else:
+                return None
+        else:
+            return None
+
+# Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+# wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
+# local
+def xav_a64_csp_tadd(a, k: int, fresh):
     if (pairp(a) and al_eq(head(a), sym("f"))):
-        return cons(sym("f"), al_wrap((tail(a) + k)))
+        no = xav_a64_off_add(tail(a), k)
+        if al_truthy(fixnump(no)):
+            return cons(sym("f"), no)
+        else:
+            return sym("fpu")
     elif al_eq(a, sym("fpu")):
         return sym("fpu")
     elif (pairp(a) and al_eq(head(a), sym("tc"))):
-        return cons(sym("tc"), al_wrap((tail(a) + k)))
+        no = xav_a64_off_add(tail(a), k)
+        if al_truthy(fixnump(no)):
+            return cons(sym("tc"), no)
+        else:
+            return sym("tcu")
     elif al_eq(a, sym("tcu")):
         return sym("tcu")
     elif (pairp(a) and al_eq(head(a), sym("k"))):
-        return cons(sym("k"), al_wrap((tail(a) + k)))
+        return xav_a64_csp_kadd_tok(tail(a), k, None, fresh)
     elif (al_eq(a, sym("tag0")) and al_num_eq((k & 7), 0)):
         return sym("tag0")
     else:
         return fresh
 
-# Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
-# frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
+# Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+# with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
 # local
-def xav_a64_csp_tadd_r(a, b, sub_p: bool, fresh: Any, gcs: dict[Any, Any]) -> Any:
+def xav_a64_csp_tadd_r(a, b, sub_p: bool, fresh, gcs: dict[Any, Any]):
     kc = (lambda x: (pairp(x) and al_eq(head(x), sym("k"))))
     if (al_truthy(kc(b)) and (not al_truthy(kc(a)))):
         return xav_a64_csp_tadd(a, (al_wrap((0 - tail(b))) if al_truthy(sub_p) else tail(b)), (sym("fpu") if al_truthy(xav_a64_csp_frame_tok_p(a)) else (sym("tcu") if al_truthy(xav_a64_csp_tc_tok_p(a)) else fresh)))
@@ -2305,7 +2348,7 @@ def xav_a64_csp_tadd_r(a, b, sub_p: bool, fresh: Any, gcs: dict[Any, Any]) -> An
         (al_truthy(xav_a64_csp_frame_tok_p(b)) or al_truthy(xav_a64_csp_tc_tok_p(b)))):
         return xav_a64_csp_tadd(b, tail(a), (sym("fpu") if al_truthy(xav_a64_csp_frame_tok_p(b)) else sym("tcu")))
     elif (al_truthy(kc(a)) and al_truthy(kc(b))):
-        return cons(sym("k"), (al_wrap((tail(a) - tail(b))) if al_truthy(sub_p) else al_wrap((tail(a) + tail(b)))))
+        return xav_a64_csp_kadd_tok(tail(a), tail(b), sub_p, fresh)
     elif (al_truthy(xav_a64_csp_frame_tok_p(a)) or al_truthy(xav_a64_csp_frame_tok_p(b))):
         return sym("fpu")
     elif (al_truthy(xav_a64_csp_tc_tok_p(a)) or al_truthy(xav_a64_csp_tc_tok_p(b))):
@@ -2670,15 +2713,8 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
                 al_eq(head(a), sym("k")) and
                 pairp(b) and
                 al_eq(head(b), sym("k")) and
-                (sh < 60)):
-                return xav_a64_csp_gset(st, d, cons(
-                    sym("k"),
-                    (
-                        al_wrap((tail(a) + al_wrap((tail(b) << (sh & 63)))))
-                        if al_eq(op, sym("add-r-lsl"))
-                        else al_wrap((tail(a) - al_wrap((tail(b) << (sh & 63)))))
-                    )
-                ))
+                al_truthy(fixnump(xav_a64_csp_lsl_k48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl")))))):
+                return xav_a64_csp_gset(st, d, cons(sym("k"), xav_a64_csp_lsl_k48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl")))))
             elif (((sh >= 3) or al_truthy(xav_a64_csp_tag0_p(b, al_at(cx, 6)))) and
                 (al_eq(op, sym("and-r-lsl")) or al_truthy(xav_a64_csp_tag0_p(a, al_at(cx, 6))))):
                 return xav_a64_csp_gset(st, d, sym("tag0"))
@@ -2711,10 +2747,11 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
             return xav_a64_csp_gset(st, d, sym("tag0"))
         elif (pairp(c) and
             al_eq(head(c), sym("k")) and
+            al_truthy(fixnump(tail(c))) and
             al_equal(xav_i3(ins), 0) and
             al_truthy(fixnump(xav_i4(ins))) and
             (xav_i4(ins) >= 0) and
-            (xav_i4(ins) < 60)):
+            (xav_i4(ins) < 59)):
             m = al_wrap((al_wrap((1 << (al_wrap((xav_i4(ins) + 1)) & 63))) - 1))
             return xav_a64_csp_gset(st, d, cons(
                 sym("k"),
