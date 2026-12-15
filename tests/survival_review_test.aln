@@ -582,11 +582,38 @@
       ((r/Ok w) (scale-report (cdr names) (cdr outs) ok (cat acc " " (car names) "=" (format-sexp w))))
       ((r/Err e) (scale-report (cdr names) (cdr outs) nil (cat acc " " (car names) "=FAIL(" e ")"))))))
 
+;; Rejects 61-bit fixnum wraparound, non-divisible (len=7), and wrong-row-count (len=8) designs for n=3, p=2.
+(def- anchor-wrap-case () -> (r/Result (list int) str)
+  (let* ((ts (f64-vec-from-list '(1.0 2.0 3.0 4.0)))
+         (ev (i64-vec-from-list '(1 1 1 1)))
+         (ord (i64-vec-from-list '(0 1 2 3)))
+         (xs (f64-vec-from-list '(10.0 20.0 30.0 40.0)))
+         (p-wrap 576460752303423489)
+         (a1 (c/anchor-design ts ev xs p-wrap))
+         (a2 (c/anchor-design-ordered ts ev xs ord p-wrap))
+         (ts3 (f64-vec-from-list '(1.0 2.0 3.0)))
+         (ev3 (i64-vec-from-list '(1 1 1)))
+         (ord3 (i64-vec-from-list '(0 1 2)))
+         (x7 (f64-vec-from-list '(10.0 20.0 30.0 40.0 50.0 60.0 70.0)))
+         (b1 (c/anchor-design ts3 ev3 x7 2))
+         (b2 (c/anchor-design-ordered ts3 ev3 x7 ord3 2))
+         (x8 (f64-vec-from-list '(10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0)))
+         (c1 (c/anchor-design ts3 ev3 x8 2))
+         (c2 (c/anchor-design-ordered ts3 ev3 x8 ord3 2)))
+    (if (and (fx= (f64-vec-len a1) 4) (f64= (f64-vec-ref a1 0) 10.0)
+             (fx= (f64-vec-len a2) 4) (f64= (f64-vec-ref a2 3) 40.0)
+             (fx= (f64-vec-len b1) 7) (f64= (f64-vec-ref b1 0) 10.0) (f64= (f64-vec-ref b1 6) 70.0)
+             (fx= (f64-vec-len b2) 7) (f64= (f64-vec-ref b2 0) 10.0) (f64= (f64-vec-ref b2 6) 70.0)
+             (fx= (f64-vec-len c1) 8) (f64= (f64-vec-ref c1 0) 10.0) (f64= (f64-vec-ref c1 7) 80.0)
+             (fx= (f64-vec-len c2) 8) (f64= (f64-vec-ref c2 0) 10.0) (f64= (f64-vec-ref c2 7) 80.0))
+      (r/Ok (list 1))
+      (r/Err "anchor-wrap: wrapped p, non-divisible, or wrong-row-count design altered"))))
+
 ;; Runs each scale section independently, so every reproduction stays visible on the pre-fix revision.
 (def scale-regression () -> str
-  (scale-report (list "cox" "tight" "weibull" "shift-ll" "shift-wb" "shift-ln" "damped" "offset" "outlier" "col-cox")
+  (scale-report (list "cox" "tight" "weibull" "shift-ll" "shift-wb" "shift-ln" "damped" "offset" "outlier" "col-cox" "anchor-wrap")
                 (list (cox-mid-n) (tight-all) (weibull-oracle) (shift-case 'loglogistic) (shift-case 'weibull)
-                      (shift-case 'lognormal) (damped-case) (offset-case) (outlier-case) (col-cox-case))
+                      (shift-case 'lognormal) (damped-case) (offset-case) (outlier-case) (col-cox-case) (anchor-wrap-case))
                 t ""))
 
 ;; Keeps the outcome of all three reproductions visible even on the pre-fix revision.
