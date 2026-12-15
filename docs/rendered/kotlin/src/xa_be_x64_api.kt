@@ -654,7 +654,18 @@ fun xaBeX64ShRegKilledP(iv: Any?, i: Any?, r: Any?, f: Any?): Any? {
                     return xaBeX64ShRegKilledP(iv, i - 1L, r, f)
                 }
             }
-            (op == 9L || op == 59L) -> {
+            op == 9L -> {
+                if (nth(1L, ins) == "rt_x64_wr_slow") {
+                    if (r == 10L || r == 11L) {
+                        return true
+                    } else {
+                        return xaBeX64ShRegKilledP(iv, i - 1L, r, f)
+                    }
+                } else {
+                    return true
+                }
+            }
+            op == 59L -> {
                 return true
             }
             (op == 76L && nth(2L, ins) == r) -> {

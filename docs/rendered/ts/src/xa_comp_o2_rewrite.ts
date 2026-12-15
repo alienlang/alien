@@ -3758,20 +3758,20 @@ function xaAirR1LhBuildRmaps(ks: unknown, candM: unknown, vt: unknown, taken: un
 
 /** Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters. */
 // local
-function xaAirR1LhScan(blocks: readonly unknown[], b: bigint, nb: bigint, inM: unknown, defM: unknown, vt: unknown): unknown {
+function xaAirR1LhScan(blocks: readonly unknown[], b: bigint, nb: bigint, inM: unknown, defM: unknown, vt: unknown, allowLv: unknown): unknown {
   if ((b >= nb)) {
     return null;
   } else {
     const blk = al_vec_ref(blocks, b);
     const ps = xaAirBlkParams(blk);
     const es = (inM.get(b) ?? null);
-    const isLv = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh");
+    const isLv = (al_truthy(allowLv) ? xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh") : null);
     if (((b === 0n) ||
       (ps === null) ||
       (es === null) ||
       al_eq(es, sym("sw")) ||
       (!(al_truthy(isLv) || al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")))))) {
-      return xaAirR1LhScan(blocks, al_wrap((b + 1n)), nb, inM, defM, vt);
+      return xaAirR1LhScan(blocks, al_wrap((b + 1n)), nb, inM, defM, vt, allowLv);
     } else {
       const hnm = xaAirBlkName(blk);
       const c0 = xaAirR1LhFixSlots(ps, 0n, vt, new Map());
@@ -3781,7 +3781,7 @@ function xaAirR1LhScan(blocks: readonly unknown[], b: bigint, nb: bigint, inM: u
         const rm = xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, new Map(), new Map(), new Map());
         return [b, hnm, head(rm), tail(rm)];
       } else {
-        return xaAirR1LhScan(blocks, al_wrap((b + 1n)), nb, inM, defM, vt);
+        return xaAirR1LhScan(blocks, al_wrap((b + 1n)), nb, inM, defM, vt, allowLv);
       }
     }
   }
@@ -3798,7 +3798,9 @@ function xaAirR1LhLoop(fn: unknown, rounds: bigint): unknown {
     const vt = xaAirFnValtbl(fn);
     const inM = xaAirR1CollectIn(blocks, 0n, nb, blkidx, new Map());
     const defM = xaAirR1DefmBlks(blocks, 0n, nb, new Map());
-    const hit = xaAirR1LhScan(blocks, 1n, nb, inM, defM, vt);
+    const caps = xaAirFnCaps(fn);
+    const allowLv = (al_bool((!numberp(caps))) || al_bool(((caps & 512n) === 0n)));
+    const hit = xaAirR1LhScan(blocks, 1n, nb, inM, defM, vt, allowLv);
     if ((hit === null)) {
       return fn;
     } else {

@@ -4712,10 +4712,15 @@ def xa_air_r1_rw_insts(insts: list[Any], i: int, n: int, b: int, blocks: list[An
             s3e_m = ctx[3]
             idom = ctx[4]
             nb = ctx[6]
+            ffi_p = ctx[13]
             s0 = xa_air_r1_shl3_var(a0, def_m, sw_m)
             s1 = xa_air_r1_shl3_var(a1, def_m, sw_m)
             d1 = (
-                xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a1)), b, i, def_m, idom, nb)
+                (
+                    xa_air_r1_dom_s3(xa_air_v_op_arg1(a1), b, i, None, ctx)
+                    if al_truthy(ffi_p)
+                    else xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a1)), b, i, def_m, idom, nb)
+                )
                 if ((not (s0 is None)) and
                     (s1 is None) and
                     al_eq(xa_air_v_op_tag(a1), sym("var")) and
@@ -4723,7 +4728,11 @@ def xa_air_r1_rw_insts(insts: list[Any], i: int, n: int, b: int, blocks: list[An
                 else None
             )
             d0 = (
-                xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a0)), b, i, def_m, idom, nb)
+                (
+                    xa_air_r1_dom_s3(xa_air_v_op_arg1(a0), b, i, None, ctx)
+                    if al_truthy(ffi_p)
+                    else xa_air_r1_any_dom_s3(s3e_m.get(xa_air_v_op_arg1(a0)), b, i, def_m, idom, nb)
+                )
                 if ((not (s1 is None)) and
                     (s0 is None) and
                     al_eq(xa_air_v_op_tag(a0), sym("var")) and
@@ -4819,7 +4828,13 @@ def xa_air_opt_r1_sar3_once(fn):
     len_m = xa_air_bp_objlen_def_blk(blocks, 0, nb, vt, {})
     pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, {})
     ult_m = xa_air_r1_collect_ult(blocks, 0, nb, blkidx, pred_cnt, len_m, {})
-    lto = xa_air_r1_collect_lt(blocks, 0, nb, blkidx, pred_cnt, nth(0, sc), vt, tail(p2), sw2b, {}, {})
+    caps = xa_air_fn_caps(fn)
+    ffi_p = (numberp(caps) and al_bool((not al_num_eq((caps & 512), 0))))
+    lto = (
+        cons({}, {})
+        if al_truthy(ffi_p)
+        else xa_air_r1_collect_lt(blocks, 0, nb, blkidx, pred_cnt, nth(0, sc), vt, tail(p2), sw2b, {}, {})
+    )
     ur = xa_air_r1_ucnt_blks(blocks, 0, nb, {}, {})
     ctx = [
         nth(0, sc),
@@ -4834,7 +4849,8 @@ def xa_air_opt_r1_sar3_once(fn):
         pred_cnt,
         nth(3, sc),
         head(lto),
-        tail(lto)
+        tail(lto),
+        ffi_p
     ]
     res = xa_air_r1_rw_blks(blocks, 0, nb, ctx, vt, {}, {}, None, None)
     if (not al_truthy(nth(2, res))):
@@ -4859,15 +4875,19 @@ def xa_air_r2_s3f_in_blk_p(es, db):
 
 # Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
 # local
-def xa_air_r2_s3f_count(blocks: list[Any], b: int, nb: int, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, cnt_m):
+def xa_air_r2_s3f_count(blocks: list[Any], b: int, nb: int, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, allow_lh, cnt_m):
     if (b >= nb):
         return cnt_m
     else:
         blk = al_vec_ref(blocks, b)
         at = xa_air_blk_attrs(blk)
         iv = xa_air_blk_insts(blk)
-        is_lh = al_or(xa_air_opt_licm_tag_p(at, "loop-header"), lambda: xa_air_opt_licm_tag_p(at, "lv-bce-fh"))
-        return xa_air_r2_s3f_count(blocks, al_wrap((b + 1)), nb, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, xa_air_r2_s3f_cinsts(iv, 0, al_len(iv), b, is_lh, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, cnt_m))
+        is_lh = (
+            al_or(xa_air_opt_licm_tag_p(at, "loop-header"), lambda: xa_air_opt_licm_tag_p(at, "lv-bce-fh"))
+            if al_truthy(allow_lh)
+            else None
+        )
+        return xa_air_r2_s3f_count(blocks, al_wrap((b + 1)), nb, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, allow_lh, xa_air_r2_s3f_cinsts(iv, 0, al_len(iv), b, is_lh, def_m, sw_m, m8_m, s3e_m, defb_m, post_p, cnt_m))
 
 # Extract a factorable `l.val.bits` operand compared against `(l.shl x 3)`.
 # local
@@ -5054,7 +5074,9 @@ def xa_air_r2_s3_factor_fn(fn, post_p):
     in_m = xa_air_r1_collect_in(blocks, 0, nb, xa_air_fn_blkidx(fn), {})
     p1 = xa_air_r1_prop_blks(blocks, 0, nb, {}, {}, vt)
     sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1))
-    cnt_m = xa_air_r2_s3f_count(blocks, 0, nb, nth(0, sc), sw1b, tail(p1), nth(2, sc), nth(1, sc), post_p, {})
+    caps = xa_air_fn_caps(fn)
+    allow_lh = (al_bool((not numberp(caps))) or al_bool(al_num_eq((caps & 512), 0)))
+    cnt_m = xa_air_r2_s3f_count(blocks, 0, nb, nth(0, sc), (sw1b if al_truthy(allow_lh) else head(p1)), tail(p1), nth(2, sc), nth(1, sc), post_p, allow_lh, {})
     want_m = xa_air_r2_s3f_want(map_keys(cnt_m), cnt_m, vt, {}, {})
     if al_num_eq(al_len(want_m), 0):
         return fn

@@ -5402,6 +5402,7 @@ function xaAirR1RwInsts(insts, i, n, b, blocks, ctx, vt, taken, subM, acc, chg) 
       const s3eM = al_vec_ref(ctx, 3n);
       const idom = al_vec_ref(ctx, 4n);
       const nb = al_vec_ref(ctx, 6n);
+      const ffiP = al_vec_ref(ctx, 13n);
       const s0 = xaAirR1Shl3Var(a0, defM, swM);
       const s1 = xaAirR1Shl3Var(a1, defM, swM);
       const d1 = (
@@ -5409,7 +5410,11 @@ function xaAirR1RwInsts(insts, i, n, b, blocks, ctx, vt, taken, subM, acc, chg) 
           (s1 === null) &&
           al_eq(xaAirVOpTag(a1), sym("var")) &&
           m8M.has(xaAirVOpArg1(a1)))
-          ? xaAirR1AnyDomS3((s3eM.get(xaAirVOpArg1(a1)) ?? null), b, i, defM, idom, nb)
+          ? (
+            al_truthy(ffiP)
+              ? xaAirR1DomS3(xaAirVOpArg1(a1), b, i, null, ctx)
+              : xaAirR1AnyDomS3((s3eM.get(xaAirVOpArg1(a1)) ?? null), b, i, defM, idom, nb)
+          )
           : null
       );
       const d0 = (
@@ -5417,7 +5422,11 @@ function xaAirR1RwInsts(insts, i, n, b, blocks, ctx, vt, taken, subM, acc, chg) 
           (s0 === null) &&
           al_eq(xaAirVOpTag(a0), sym("var")) &&
           m8M.has(xaAirVOpArg1(a0)))
-          ? xaAirR1AnyDomS3((s3eM.get(xaAirVOpArg1(a0)) ?? null), b, i, defM, idom, nb)
+          ? (
+            al_truthy(ffiP)
+              ? xaAirR1DomS3(xaAirVOpArg1(a0), b, i, null, ctx)
+              : xaAirR1AnyDomS3((s3eM.get(xaAirVOpArg1(a0)) ?? null), b, i, defM, idom, nb)
+          )
           : null
       );
       const nins = (((!(s0 === null)) && (!(s1 === null))) ? xaAirMkInst(
@@ -5516,18 +5525,24 @@ function xaAirOptR1Sar3Once(fn) {
   const lenM = xaAirBpObjlenDefBlk(blocks, 0n, nb, vt, new Map());
   const predCnt = xaAirOptLDpPredCounts(blocks, 0n, nb, blkidx, new Map());
   const ultM = xaAirR1CollectUlt(blocks, 0n, nb, blkidx, predCnt, lenM, new Map());
-  const lto = xaAirR1CollectLt(
-    blocks,
-    0n,
-    nb,
-    blkidx,
-    predCnt,
-    nth(0n, sc),
-    vt,
-    tail(p2),
-    sw2b,
-    new Map(),
-    new Map()
+  const caps = xaAirFnCaps(fn);
+  const ffiP = (numberp(caps) && al_bool((!((caps & 512n) === 0n))));
+  const lto = (
+    al_truthy(ffiP)
+      ? cons(new Map(), new Map())
+      : xaAirR1CollectLt(
+        blocks,
+        0n,
+        nb,
+        blkidx,
+        predCnt,
+        nth(0n, sc),
+        vt,
+        tail(p2),
+        sw2b,
+        new Map(),
+        new Map()
+      )
   );
   const ur = xaAirR1UcntBlks(blocks, 0n, nb, new Map(), new Map());
   const ctx = [
@@ -5543,7 +5558,8 @@ function xaAirOptR1Sar3Once(fn) {
     predCnt,
     nth(3n, sc),
     head(lto),
-    tail(lto)
+    tail(lto),
+    ffiP
   ];
   const res = xaAirR1RwBlks(blocks, 0n, nb, ctx, vt, new Map(), new Map(), null, null);
   if ((!(al_truthy(nth(2n, res))))) {
@@ -5575,15 +5591,19 @@ function xaAirR2S3fInBlkP(es, db) {
 /** Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks. */
 // local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
-function xaAirR2S3fCount(blocks, b, nb, defM, swM, m8M, s3eM, defbM, postP, cntM) {
+function xaAirR2S3fCount(blocks, b, nb, defM, swM, m8M, s3eM, defbM, postP, allowLh, cntM) {
   if ((b >= nb)) {
     return cntM;
   } else {
     const blk = al_vec_ref(blocks, b);
     const at = xaAirBlkAttrs(blk);
     const iv = xaAirBlkInsts(blk);
-    const isLh = al_or(xaAirOptLicmTagP(at, "loop-header"), () => xaAirOptLicmTagP(at, "lv-bce-fh"));
-    return xaAirR2S3fCount(blocks, al_wrap((b + 1n)), nb, defM, swM, m8M, s3eM, defbM, postP, xaAirR2S3fCinsts(iv, 0n, al_len(iv), b, isLh, defM, swM, m8M, s3eM, defbM, postP, cntM));
+    const isLh = (
+      al_truthy(allowLh)
+        ? al_or(xaAirOptLicmTagP(at, "loop-header"), () => xaAirOptLicmTagP(at, "lv-bce-fh"))
+        : null
+    );
+    return xaAirR2S3fCount(blocks, al_wrap((b + 1n)), nb, defM, swM, m8M, s3eM, defbM, postP, allowLh, xaAirR2S3fCinsts(iv, 0n, al_len(iv), b, isLh, defM, swM, m8M, s3eM, defbM, postP, cntM));
   }
 }
 
@@ -5792,7 +5812,9 @@ function xaAirR2S3FactorFn(fn, postP) {
   const inM = xaAirR1CollectIn(blocks, 0n, nb, xaAirFnBlkidx(fn), new Map());
   const p1 = xaAirR1PropBlks(blocks, 0n, nb, new Map(), new Map(), vt);
   const sw1b = xaAirR1PropBparams(blocks, 0n, nb, inM, head(p1));
-  const cntM = xaAirR2S3fCount(blocks, 0n, nb, nth(0n, sc), sw1b, tail(p1), nth(2n, sc), nth(1n, sc), postP, new Map());
+  const caps = xaAirFnCaps(fn);
+  const allowLh = (al_bool((!numberp(caps))) || al_bool(((caps & 512n) === 0n)));
+  const cntM = xaAirR2S3fCount(blocks, 0n, nb, nth(0n, sc), (al_truthy(allowLh) ? sw1b : head(p1)), tail(p1), nth(2n, sc), nth(1n, sc), postP, allowLh, new Map());
   const wantM = xaAirR2S3fWant(mapKeys(cntM), cntM, vt, new Map(), new Map());
   if ((al_len(wantM) === 0n)) {
     return fn;

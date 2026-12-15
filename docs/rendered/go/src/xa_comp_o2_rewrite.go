@@ -4769,20 +4769,20 @@ func xaAirR1LhBuildRmaps(ks any, candM any, vt any, taken any, rmap any, pmap an
 
 // Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 // local
-func xaAirR1LhScan(blocks []any, b int64, nb int64, inM any, defM any, vt any) any {
+func xaAirR1LhScan(blocks []any, b int64, nb int64, inM any, defM any, vt any, allowLv any) any {
 	if (b >= nb) {
 		return nil
 	} else {
 		blk := alVecRef(blocks, b)
 		ps := xaAirBlkParams(blk)
 		es := alGet(inM, b)
-		isLv := xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")
+		isLv := alAnd(allowLv, func() any { return xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh") })
 		if ((b == 0) ||
 			(ps == nil) ||
 			(es == nil) ||
 			alEq(es, alSym("sw")) ||
 			(!(alTruthy(isLv) || alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header"))))) {
-			return xaAirR1LhScan(blocks, alWrap((b + 1)), nb, inM, defM, vt)
+			return xaAirR1LhScan(blocks, alWrap((b + 1)), nb, inM, defM, vt, allowLv)
 		} else {
 			hnm := xaAirBlkName(blk)
 			c0 := xaAirR1LhFixSlots(ps, 0, vt, map[any]any{})
@@ -4792,7 +4792,7 @@ func xaAirR1LhScan(blocks []any, b int64, nb int64, inM any, defM any, vt any) a
 				rm := xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, map[any]any{}, map[any]any{}, map[any]any{})
 				return []any{b, hnm, alHead(rm), alTail(rm)}
 			} else {
-				return xaAirR1LhScan(blocks, alWrap((b + 1)), nb, inM, defM, vt)
+				return xaAirR1LhScan(blocks, alWrap((b + 1)), nb, inM, defM, vt, allowLv)
 			}
 		}
 	}
@@ -4809,7 +4809,9 @@ func xaAirR1LhLoop(fn any, rounds int64) any {
 		vt := xaAirFnValtbl(fn)
 		inM := xaAirR1CollectIn(blocks, 0, nb, blkidx, map[any]any{})
 		defM := xaAirR1DefmBlks(blocks, 0, nb, map[any]any{})
-		hit := xaAirR1LhScan(blocks, 1, nb, inM, defM, vt)
+		caps := xaAirFnCaps(fn)
+		allowLv := ((!numberp(caps)) || ((caps & 512) == 0))
+		hit := xaAirR1LhScan(blocks, 1, nb, inM, defM, vt, allowLv)
 		if (hit == nil) {
 			return fn
 		} else {

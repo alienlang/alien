@@ -100,6 +100,8 @@ function xaBeX64LvCallUseMask(tgt, callArityM) {
   const arity = ((callArityM === null) ? null : (callArityM.get(tgt) ?? null));
   if ((al_equal(tgt, "rt_tail_guard_chk") || al_equal(tgt, "rt_tail_guard"))) {
     return 65535n;
+  } else if (al_equal(tgt, "rt_x64_wr_slow")) {
+    return 1040n;
   } else if ((al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_call_clo_vec"))) {
     return 13556n;
   } else if ((!(arity === null))) {
@@ -211,6 +213,8 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
       const tgt = head(tail(ins));
       if (al_equal(tgt, "rt_tail_guard_chk")) {
         return 65535n;
+      } else if (al_equal(tgt, "rt_x64_wr_slow")) {
+        return ((live & 62463n) | 1040n);
       } else {
         return ((live & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM)));
       }
@@ -712,6 +716,8 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
         const tgt = head(tail(ins));
         if (al_equal(tgt, "rt_tail_guard_chk")) {
           return xaBeX64LvBodyUd(rem, 65535n, (k | 65536n), callArityM);
+        } else if (al_equal(tgt, "rt_x64_wr_slow")) {
+          return xaBeX64LvBodyUd(rem, ((u & 62463n) | 1040n), (k | 68608n), callArityM);
         } else {
           return xaBeX64LvBodyUd(rem, ((u & 61496n) | (49160n | xaBeX64LvCallUseMask(tgt, callArityM))), (k | 69575n), callArityM);
         }
