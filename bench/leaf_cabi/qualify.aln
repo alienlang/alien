@@ -364,7 +364,11 @@
         (list "w4e_neg_err_stub" 0)
         (list "w4e_aligned_tier1" 1)
         (list "w4e_neg_mixed_sort" 0)
-        (list "w4e_r7b_sib_false" 1)))
+        (list "w4e_r7b_sib_false" 1)
+        (list "w4e_u64_rd_phi" 1)
+        (list "w4e_u64_rd" 2)
+        (list "w4e_u64_rd_neg" 0)
+        (list "w4e_u64_rd_s" 0)))
 
 ;; Qualify Wave 4E coverage-unlock leaves across all 8 targets (fails closed if fixture missing).
 (def- q-w4e-matrix (st comp od dd dir src ts) (!io !fs !fs-ro !exec)

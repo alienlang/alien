@@ -931,12 +931,27 @@
       (let* ((pbn (nth 0 (car rs)))
              (as (nth 2 (car rs)))
              (r1 (xa-be-leaf-rw-r10s-subst ref ps as))
-             (r2 (xa-be-leaf-rw-r10s-drop r1 pbn bn (fx- (xa-list-len ps) 1))))
-        (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r2 (list 'R10s bn)))))))
+             (r2 (if (eq r1 'fail) 'fail (xa-be-leaf-rw-r10s-drop r1 pbn bn (fx- (xa-list-len ps) 1)))))
+        (if (eq r2 'fail) 'fail (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r2 (list 'R10s bn))))))))
+;; Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+;; as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+;; a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+;; different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+;; `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 (def xa-be-leaf-rw-r10s-subst (ref ps as)
   (if (or (null ps) (null as))
     ref
-    (xa-be-leaf-rw-r10s-subst (xa-be-leaf-rw-subst ref (xa-air-v-param-name (car ps)) (car as)) (cdr ps) (cdr as))))
+    (let* ((pn (xa-air-v-param-name (car ps))) (an (xa-be-leaf-rw-vname (car as)))
+           (rp (if (mapp (get ref "rp")) (get ref "rp") (map))) (vb (if (null (get ref "vb")) (map) (get ref "vb")))
+           (prp (if (has rp pn) (get rp pn) nil))
+           (arp (if (and an (has rp an)) (get rp an) nil)))
+      (if (or (and prp (null an)) (and prp arp (not (eq prp arp))))
+        'fail
+        (let* ((r1 (xa-be-leaf-rw-subst ref pn (car as)))
+               (m1 (if prp (del (if (null arp) (put rp an prp) rp) pn) rp))
+               (r2 (put r1 "rp" m1))
+               (r3 (if (and an (has vb pn)) (put r2 "vb" (put vb an t)) r2)))
+          (xa-be-leaf-rw-r10s-subst r3 (cdr ps) (cdr as)))))))
 (def xa-be-leaf-rw-r10s-drop (ref pbn bn j)
   (if (fx< j 0)
     ref
@@ -1033,7 +1048,7 @@
       (if (and prp arp (not (eq prp arp)))
         'fail
         (let* ((r1 (xa-be-leaf-rw-subst ref pnm (car jargs)))
-               (r2 (if (and prp (null arp)) (put r1 "rp" (put (get r1 "rp") anm prp)) r1))
+               (r2 (if prp (put r1 "rp" (del (put (get r1 "rp") anm prp) pnm)) r1))
                (r3 (if (has vb pnm) (put r2 "vb" (put vb anm t)) r2)))
           (xa-be-leaf-rw-r10m-subst r3 (cdr tps) (cdr jargs)))))))
 

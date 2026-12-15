@@ -1971,16 +1971,39 @@ func xaBeLeafRwR10s(_ ref: Any?, _ bn: Any?) -> Any? {
         let pbn = nth(0, rs.0)
         let `as` = nth(2, rs.0)
         let r1 = xaBeLeafRwR10sSubst(ref, ps, `as`)
-        let r2 = xaBeLeafRwR10sDrop(r1, pbn, bn, xaListLen(ps) - 1)
-        return xaBeLeafRwDirty(xaBeLeafRwLog(r2, ["r10s", bn]))
+        let r2 = (r1 == "fail" ? "fail" : xaBeLeafRwR10sDrop(r1, pbn, bn, xaListLen(ps) - 1))
+        if r2 == "fail" {
+            return "fail"
+        } else {
+            return xaBeLeafRwDirty(xaBeLeafRwLog(r2, ["r10s", bn]))
+        }
     }
 }
 
+/// Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+/// as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+/// a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+/// different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+/// `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 func xaBeLeafRwR10sSubst(_ ref: Any?, _ ps: Any?, _ `as`: Any?) -> Any? {
     if (ps == nil || `as` == nil) {
         return ref
     } else {
-        return xaBeLeafRwR10sSubst(xaBeLeafRwSubst(ref, xaAirVParamName(ps.0), `as`.0), ps.1, `as`.1)
+        let pn = xaAirVParamName(ps.0)
+        let an = xaBeLeafRwVname(`as`.0)
+        let rp = (mapp(ref["rp"]) ? ref["rp"] : [:])
+        let vb = (ref["vb"] == nil ? [:] : ref["vb"])
+        let prp = ((rp.index(forKey: pn) != nil) ? rp[pn] : nil)
+        let arp = ((an != nil && (rp.index(forKey: an) != nil)) ? rp[an] : nil)
+        if ((prp != nil && an == nil) || (prp != nil && arp != nil && !(prp == arp))) {
+            return "fail"
+        } else {
+            let r1 = xaBeLeafRwSubst(ref, pn, `as`.0)
+            let m1 = (prp != nil ? (arp == nil ? rp.merging([an: prp]) { _, new in new } : rp).filter { $0.key != pn } : rp)
+            let r2 = r1.merging(["rp": m1]) { _, new in new }
+            let r3 = ((an != nil && (vb.index(forKey: pn) != nil)) ? r2.merging(["vb": vb.merging([an: true]) { _, new in new }]) { _, new in new } : r2)
+            return xaBeLeafRwR10sSubst(r3, ps.1, `as`.1)
+        }
     }
 }
 
@@ -2172,7 +2195,7 @@ func xaBeLeafRwR10mSubst(_ ref: Any?, _ tps: Any?, _ jargs: Any?) -> Any? {
             return "fail"
         } else {
             let r1 = xaBeLeafRwSubst(ref, pnm, jargs.0)
-            let r2 = ((prp != nil && arp == nil) ? r1.merging(["rp": r1["rp"].merging([anm: prp]) { _, new in new }]) { _, new in new } : r1)
+            let r2 = (prp != nil ? r1.merging(["rp": (r1["rp"].merging([anm: prp]) { _, new in new }).filter { $0.key != pnm }]) { _, new in new } : r1)
             let r3 = ((vb.index(forKey: pnm) != nil) ? r2.merging(["vb": vb.merging([anm: true]) { _, new in new }]) { _, new in new } : r2)
             return xaBeLeafRwR10mSubst(r3, tps.1, jargs.1)
         }
