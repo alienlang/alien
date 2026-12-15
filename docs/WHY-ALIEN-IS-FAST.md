@@ -48,8 +48,8 @@ Alien compiles itself and user programs through a single modular self-hosted com
 - **Direct multi-target emission ([`MULTI-TARGET.md`](MULTI-TARGET.md)):** One pipeline (`AST -> AIR-H -> AIR-L -> target MIR -> raw machine bytes`) emits static Linux ELF64, relocatable ELF64, Apple Mach-O 64, Win64 COFF64, WebAssembly (`wasm32`), authenticated `XAO7`/`XAO8` objects, and in-process W^X JIT buffers directly.
 - **Preassembled x86-64 runtime template shards ([`xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln)):** Runtime routines link directly as preassembled machine-code shards instead of being re-lowered on every compile.
 - **Cold compile speed ([`bench/results.json`](../bench/results.json), `mini_alien.aln`):**
-  - Alien `-O1`: **74.70 ms** (near Go speed `67.76 ms`, `10.2%` behind Go by median; **2.41x** faster than `gcc -O0` `179.90 ms`, **11.56x** faster than `gcc -O2` `863.25 ms`, **34.75x** faster than `rustc -O` `2,595.71 ms`).
-  - Alien `-O2`: **191.39 ms** (**4.51x** faster than `gcc -O2`, **13.56x** faster than `rustc -O`).
+  - Alien `-O1`: **61.78 ms** (**1.28x** faster than Go `79.03 ms`, **3.13x** faster than `gcc -O0` `193.54 ms`, **13.47x** faster than `gcc -O2` `832.24 ms`, **40.8x** faster than `rustc -O` `2,522.3 ms`).
+  - Alien `-O2`: **166.98 ms** (**4.98x** faster than `gcc -O2`, **15.10x** faster than `rustc -O`).
 
 ### Pay Only for What You Use (Zero Ambient Runtime Tax)
 
@@ -179,8 +179,8 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 ### Verified Core Benchmark Evidence ([`bench/results.json`](../bench/results.json))
 
 - **Compile time (`mini_alien.aln`):**
-  - Alien `-O1`: **74.70 ms** (near Go speed `67.76 ms`, `10.2%` behind Go by median; **2.41x** `gcc -O0` `179.90 ms`, **11.56x** `gcc -O2` `863.25 ms`, **34.75x** `rustc -O` `2,595.71 ms`).
-  - Alien `-O2`: **191.39 ms** (**4.51x** `gcc -O2`, **13.56x** `rustc -O`).
+  - Alien `-O1`: **61.78 ms** (**1.28x** faster than Go `79.03 ms`, **3.13x** `gcc -O0` `193.54 ms`, **13.47x** `gcc -O2` `832.24 ms`, **40.8x** `rustc -O` `2,522.3 ms`).
+  - Alien `-O2`: **166.98 ms** (**4.98x** `gcc -O2`, **15.10x** `rustc -O`).
 - **Steady-state runtime (`mini_alien.*`, bit-identical output, 4/4 outright `#1`, all arms `med/min <= 1.075`):**
   - `parse-audit` (4.40M AST nodes, exact `4,399,287`): **269.90 ms** (**#1**: **1.08x** Go `291.60 ms`, **1.22x** C `-O2` `329.54 ms`, **2.03x** Node `546.80 ms`, **2.52x** Rust `-O` `680.02 ms`, **15.25x** Python `4,115.93 ms`).
   - `eval-symbolic` (50k TCO + closures + HAMT): **10.58 ms** (**#1**: **1.64x** C `-O2` `17.30 ms`, **2.26x** Rust `-O` `23.86 ms`, **2.53x** Go `26.72 ms`, **38.58x** Python `408.15 ms`).
