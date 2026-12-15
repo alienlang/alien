@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1, xa_air_rt_w1d_simd_extra_a/0, xa_air_rt_w1d_simd_extra_b/0]).
 
@@ -592,243 +592,114 @@ xa_air_rt_core_io_err_part_1b() ->
         ]
     ].
 
+%% Expand trap stub rows in exact order: `(routine "<name>" "<msg>")` -> void fatal trap;
+%% `(routine "<name>" val "<target>")` -> val-typed wrapper calling `<target>`.
+% local
+xa_air_rt_core_traps(Rows, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Rows),
+            Nm = al_nth(1, R),
+            Built = case (al_nth(2, R) =:= val) of
+                true ->
+                    [
+                        routine,
+                        Nm,
+                        nil,
+                        '->',
+                        [val],
+                        [attrs, noguard, noreturn],
+                        ['call-void', al_nth(3, R)],
+                        [ret, [nil]]
+                    ];
+                false ->
+                    [
+                        routine,
+                        Nm,
+                        nil,
+                        '->',
+                        nil,
+                        [attrs, noguard, noreturn],
+                        [tailcall, "rt_fatal_str", [data, al_nth(2, R)]]
+                    ]
+            end,
+            xa_air_rt_core_traps(al_cdr(Rows), al_cons(Built, Acc))
+    end.
+
 %% Core I/O and error-trap routines rt_type_name through rt_err_i64raw_ovf (part 2 of 4 of xa-air-rt-core-io-err-routines).
 % local
 xa_air_rt_core_io_err_part_2() ->
+    al_cons([
+    routine,
+    "rt_type_name",
+    [[v, val]],
+    '->',
+    [val],
+    [attrs, noguard],
     [
+        'let*',
+        [[word, i64, ['val->i64', v]], [tag, i64, ['and', word, 7]]],
+        ['if', ['or', ['==', tag, 0], ['==', tag, 6]], [ret, [data, "rt_d_type_int"]]],
+        ['if', ['==', tag, 1], [ret, [data, "rt_d_type_pair"]]],
+        ['if', ['==', tag, 2], [ret, [data, "rt_d_type_str"]]],
+        ['if', ['==', tag, 3], [ret, [data, "rt_d_type_sym"]]],
+        ['if', ['==', tag, 4], [ret, [data, "rt_d_type_fn"]]],
         [
-            routine,
-            "rt_type_name",
-            [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            'if',
+            ['==', tag, 5],
             [
-                'let*',
-                [[word, i64, ['val->i64', v]], [tag, i64, ['and', word, 7]]],
-                ['if', ['or', ['==', tag, 0], ['==', tag, 6]], [ret, [data, "rt_d_type_int"]]],
-                ['if', ['==', tag, 1], [ret, [data, "rt_d_type_pair"]]],
-                ['if', ['==', tag, 2], [ret, [data, "rt_d_type_str"]]],
-                ['if', ['==', tag, 3], [ret, [data, "rt_d_type_sym"]]],
-                ['if', ['==', tag, 4], [ret, [data, "rt_d_type_fn"]]],
+                'if',
+                ['u<', word, 4096],
+                [ret, [data, "rt_d_type_obj"]],
                 [
-                    'if',
-                    ['==', tag, 5],
-                    [
-                        'if',
-                        ['u<', word, 4096],
-                        [ret, [data, "rt_d_type_obj"]],
-                        [
-                            'let',
-                            [[kind, i64, ['and', [load, i64, ['i64->ptr', ['-', word, 5]], 0], 248]]],
-                            ['if', ['==', kind, 104], [ret, [data, "rt_d_type_vec"]]],
-                            ['if', ['==', kind, 88], [ret, [data, "rt_d_type_f32v"]]],
-                            ['if', ['==', kind, 136], [ret, [data, "rt_d_type_i64v"]]],
-                            ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
-                            ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
-                            ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
-                            ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
-                            ['if', ['==', kind, 64], [ret, [data, "rt_d_type_eb"]]],
-                            ['if', ['==', kind, 96], [ret, [data, "rt_d_type_mb"]]],
-                            ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
-                            ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
-                            ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
-                            ['if', ['==', kind, 72], [ret, [data, "rt_d_type_pid"]]],
-                            ['if', ['or', ['==', kind, 120], ['==', kind, 152]], [ret, [data, "rt_d_type_struct"]]],
-                            [ret, [data, "rt_d_type_obj"]]
-                        ]
-                    ]
-                ],
-                [ret, [data, "rt_d_type_nil"]]
+                    'let',
+                    [[kind, i64, ['and', [load, i64, ['i64->ptr', ['-', word, 5]], 0], 248]]],
+                    ['if', ['==', kind, 104], [ret, [data, "rt_d_type_vec"]]],
+                    ['if', ['==', kind, 88], [ret, [data, "rt_d_type_f32v"]]],
+                    ['if', ['==', kind, 136], [ret, [data, "rt_d_type_i64v"]]],
+                    ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
+                    ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
+                    ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
+                    ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
+                    ['if', ['==', kind, 64], [ret, [data, "rt_d_type_eb"]]],
+                    ['if', ['==', kind, 96], [ret, [data, "rt_d_type_mb"]]],
+                    ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
+                    ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
+                    ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
+                    ['if', ['==', kind, 72], [ret, [data, "rt_d_type_pid"]]],
+                    ['if', ['or', ['==', kind, 120], ['==', kind, 152]], [ret, [data, "rt_d_type_struct"]]],
+                    [ret, [data, "rt_d_type_obj"]]
+                ]
             ]
         ],
-        [
-            routine,
-            "rt_err_pair",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_pair"]]
-        ],
-        [
-            routine,
-            "rt_err_pair_val",
-            nil,
-            '->',
-            [val],
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_err_pair"],
-            [ret, [nil]]
-        ],
-        [
-            routine,
-            "rt_err_not_num",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_not_num"]]
-        ],
-        [
-            routine,
-            "rt_err_not_str",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_not_str"]]
-        ],
-        [
-            routine,
-            "rt_err_not_vec",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_not_vec"]]
-        ],
-        [
-            routine,
-            "rt_div_zero",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_div_zero"]]
-        ],
-        [
-            routine,
-            "rt_prim_oob",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_oob"]]
-        ],
-        [
-            routine,
-            "rt_prim_oob_val",
-            nil,
-            '->',
-            [val],
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_prim_oob"],
-            [ret, [nil]]
-        ],
-        [
-            routine,
-            "rt_err_str_big",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_str_big"]]
-        ],
-        [
-            routine,
-            "rt_err_str_big_val",
-            nil,
-            '->',
-            [val],
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_err_str_big"],
-            [ret, [nil]]
-        ],
-        [
-            routine,
-            "rt_err_arity",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_arity"]]
-        ],
-        [
-            routine,
-            "rt_err_notfn",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_notfn"]]
-        ],
-        [
-            routine,
-            "rt_gc_oom",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_gc_oom"]]
-        ],
-        [
-            routine,
-            "rt_sb_stack_err",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_stk_ovf"]]
-        ],
-        [
-            routine,
-            "rt_err_user",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_user"]]
-        ],
-        [
-            routine,
-            "rt_err_type",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_type"]]
-        ],
-        [
-            routine,
-            "rt_err_type_val",
-            nil,
-            '->',
-            [val],
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_err_type"],
-            [ret, [nil]]
-        ],
-        [
-            routine,
-            "rt_err_not_str_val",
-            nil,
-            '->',
-            [val],
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_err_not_str"],
-            [ret, [nil]]
-        ],
-        [
-            routine,
-            "rt_err_not_num_val",
-            nil,
-            '->',
-            [val],
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_err_not_num"],
-            [ret, [nil]]
-        ],
-        [
-            routine,
-            "rt_err_i64raw_ovf",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [tailcall, "rt_fatal_str", [data, "rt_d_msg_i64raw_ovf"]]
-        ]
-    ].
+        [ret, [data, "rt_d_type_nil"]]
+    ]
+], xa_air_rt_core_traps(
+    [
+        [routine, "rt_err_pair", "rt_d_msg_pair"],
+        [routine, "rt_err_pair_val", val, "rt_err_pair"],
+        [routine, "rt_err_not_num", "rt_d_msg_not_num"],
+        [routine, "rt_err_not_str", "rt_d_msg_not_str"],
+        [routine, "rt_err_not_vec", "rt_d_msg_not_vec"],
+        [routine, "rt_div_zero", "rt_d_msg_div_zero"],
+        [routine, "rt_prim_oob", "rt_d_msg_oob"],
+        [routine, "rt_prim_oob_val", val, "rt_prim_oob"],
+        [routine, "rt_err_str_big", "rt_d_msg_str_big"],
+        [routine, "rt_err_str_big_val", val, "rt_err_str_big"],
+        [routine, "rt_err_arity", "rt_d_msg_arity"],
+        [routine, "rt_err_notfn", "rt_d_msg_notfn"],
+        [routine, "rt_gc_oom", "rt_d_msg_gc_oom"],
+        [routine, "rt_sb_stack_err", "rt_d_msg_stk_ovf"],
+        [routine, "rt_err_user", "rt_d_msg_user"],
+        [routine, "rt_err_type", "rt_d_msg_type"],
+        [routine, "rt_err_type_val", val, "rt_err_type"],
+        [routine, "rt_err_not_str_val", val, "rt_err_not_str"],
+        [routine, "rt_err_not_num_val", val, "rt_err_not_num"],
+        [routine, "rt_err_i64raw_ovf", "rt_d_msg_i64raw_ovf"]
+    ],
+    nil
+)).
 
 %% Core I/O and error-trap routines rt_err_i64_msg through rt_clo_name (part 3 of 4 of xa-air-rt-core-io-err-routines).
 % local
@@ -1760,445 +1631,143 @@ xa_air_rt_core_gc_routines() ->
     _Th1 = xa_air_rt_core_gc_part_2(),
     xa_append_fast(xa_air_rt_core_gc_part_1(), _Th1).
 
-%% Core number and predicate routines rt_add2 through rt_b_fx_ge (part 1 of 3 of xa-air-rt-core-num-routines).
+%% Core number and predicate routines rt_add2 through rt_b_fx_eq (part 1 of 3 of xa-air-rt-core-num-routines).
 % local
 xa_air_rt_core_num_part_1() ->
-    [
+    BinT = [
+        routine,
+        '__nm__',
+        [[a, val], [b, val]],
+        '->',
+        [val],
+        [attrs, noguard],
         [
-            routine,
-            "rt_add2",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
+            'let',
+            [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
             [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['i64->val', ['+', wa, wb]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_sub2",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['i64->val', ['-', wa, wb]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_mul2",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['i64->val', ['*', [sar, wa, 3], wb]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_div2",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                ['if', ['==', wb, 0], [progn, ['call-void', "rt_div_zero"], [ret, [nil]]]],
-                [
-                    'let*',
-                    [
-                        [ax, i64, [sar, wa, 3]],
-                        [bx, i64, [sar, wb, 3]],
-                        [q, i64, [sdiv, ax, bx]],
-                        [r, i64, [srem, ax, bx]]
-                    ],
-                    ['if', ['and', ['!=', r, 0], ['<', ['xor', r, bx], 0]], ['set!', q, ['-', q, 1]]],
-                    [ret, ['i64->val', [shl, q, 3]]]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_mod2",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                ['if', ['==', wb, 0], [progn, ['call-void', "rt_div_zero"], [ret, [nil]]]],
-                [
-                    'let*',
-                    [[ax, i64, [sar, wa, 3]], [bx, i64, [sar, wb, 3]], [r, i64, [srem, ax, bx]]],
-                    ['if', ['and', ['!=', r, 0], ['<', ['xor', r, bx], 0]], ['set!', r, ['+', r, bx]]],
-                    [ret, ['i64->val', [shl, r, 3]]]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_lt",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['if', ['<', wa, wb], ['$alien:sym:true'], [nil]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_gt",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['if', ['>', wa, wb], ['$alien:sym:true'], [nil]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_le",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['if', ['<=', wa, wb], ['$alien:sym:true'], [nil]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_ge",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['if', ['>=', wa, wb], ['$alien:sym:true'], [nil]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_num_eq",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', wa, wb], 7], 0],
-                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
-                ],
-                [ret, ['if', ['==', wa, wb], ['$alien:sym:true'], [nil]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_fx_add",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_add2", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_sub",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_sub2", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_mul",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_mul2", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_div",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_div2", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_mod",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_mod2", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_lt",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_b_lt", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_gt",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_b_gt", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_le",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_b_le", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fx_ge",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_b_ge", a, b]
+                'if',
+                ['!=', ['and', ['or', wa, wb], 7], 0],
+                [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+            ],
+            [ret, '__ret__']
         ]
-    ].
+    ],
+    _Th1 = xa_air_rt_sub_rows(
+        [
+            routine,
+            '__nm__',
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, '__tgt__', a, b]
+        ],
+        ['__nm__', '__tgt__'],
+        [
+            [routine, "rt_b_fx_add", "rt_add2"],
+            [routine, "rt_b_fx_sub", "rt_sub2"],
+            [routine, "rt_b_fx_mul", "rt_mul2"],
+            [routine, "rt_b_fx_div", "rt_div2"],
+            [routine, "rt_b_fx_mod", "rt_mod2"],
+            [routine, "rt_b_fx_lt", "rt_b_lt"],
+            [routine, "rt_b_fx_gt", "rt_b_gt"],
+            [routine, "rt_b_fx_le", "rt_b_le"],
+            [routine, "rt_b_fx_ge", "rt_b_ge"],
+            [routine, "rt_b_fx_eq", "rt_b_num_eq"]
+        ],
+        nil
+    ),
+    _Th2 = xa_append_fast(
+        xa_air_rt_sub_rows(
+            BinT,
+            ['__nm__', '__ret__'],
+            [
+                [routine, "rt_b_lt", ['if', ['<', wa, wb], ['$alien:sym:true'], [nil]]],
+                [routine, "rt_b_gt", ['if', ['>', wa, wb], ['$alien:sym:true'], [nil]]],
+                [routine, "rt_b_le", ['if', ['<=', wa, wb], ['$alien:sym:true'], [nil]]],
+                [routine, "rt_b_ge", ['if', ['>=', wa, wb], ['$alien:sym:true'], [nil]]],
+                [routine, "rt_b_num_eq", ['if', ['==', wa, wb], ['$alien:sym:true'], [nil]]]
+            ],
+            nil
+        ),
+        _Th1
+    ),
+    _Th3 = xa_append_fast(
+        [
+            [
+                routine,
+                "rt_div2",
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                    [
+                        'if',
+                        ['!=', ['and', ['or', wa, wb], 7], 0],
+                        [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    ],
+                    ['if', ['==', wb, 0], [progn, ['call-void', "rt_div_zero"], [ret, [nil]]]],
+                    [
+                        'let*',
+                        [
+                            [ax, i64, [sar, wa, 3]],
+                            [bx, i64, [sar, wb, 3]],
+                            [q, i64, [sdiv, ax, bx]],
+                            [r, i64, [srem, ax, bx]]
+                        ],
+                        ['if', ['and', ['!=', r, 0], ['<', ['xor', r, bx], 0]], ['set!', q, ['-', q, 1]]],
+                        [ret, ['i64->val', [shl, q, 3]]]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_mod2",
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                    [
+                        'if',
+                        ['!=', ['and', ['or', wa, wb], 7], 0],
+                        [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                    ],
+                    ['if', ['==', wb, 0], [progn, ['call-void', "rt_div_zero"], [ret, [nil]]]],
+                    [
+                        'let*',
+                        [[ax, i64, [sar, wa, 3]], [bx, i64, [sar, wb, 3]], [r, i64, [srem, ax, bx]]],
+                        ['if', ['and', ['!=', r, 0], ['<', ['xor', r, bx], 0]], ['set!', r, ['+', r, bx]]],
+                        [ret, ['i64->val', [shl, r, 3]]]
+                    ]
+                ]
+            ]
+        ],
+        _Th2
+    ),
+    xa_append_fast(
+        xa_air_rt_sub_rows(
+            BinT,
+            ['__nm__', '__ret__'],
+            [
+                [routine, "rt_add2", ['i64->val', ['+', wa, wb]]],
+                [routine, "rt_sub2", ['i64->val', ['-', wa, wb]]],
+                [routine, "rt_mul2", ['i64->val', ['*', [sar, wa, 3], wb]]]
+            ],
+            nil
+        ),
+        _Th3
+    ).
 
-%% Core number and predicate routines rt_b_fx_eq through rt_b_add (part 2 of 3 of xa-air-rt-core-num-routines).
+%% Core number and predicate routines rt_b_fxand through rt_b_add (part 2 of 3 of xa-air-rt-core-num-routines).
 % local
 xa_air_rt_core_num_part_2() ->
-    [
-        [
-            routine,
-            "rt_b_fx_eq",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_b_num_eq", a, b]
-        ],
-        [
-            routine,
-            "rt_b_fxand",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
-                [ret, ['i64->val', ['and', wa, wb]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_fxor",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
-                [ret, ['i64->val', ['or', wa, wb]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_fxxor",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
-                [ret, ['i64->val', ['xor', wa, wb]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_fxshl",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
-                [ret, ['i64->val', [shl, wa, [sar, wb, 3]]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_fxshr",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
-                [ret, ['i64->val', [shl, [sar, [sar, wa, 3], [sar, wb, 3]], 3]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_fxmulhi",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
-                [ret, ['fix-word', ['and', [shl, [mulh, wa, wb], 1], -8]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_numberp",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[tg, i64, ['and', ['val->i64', x], 7]]],
-                [ret, ['if', ['or', ['==', tg, 0], ['==', tg, 6]], ['$alien:sym:true'], [nil]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_null",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard, [entry, "rt_b_not"]],
-            [ret, ['if', ['==', ['val->i64', x], 7], ['$alien:sym:true'], [nil]]]
-        ],
-        [
-            routine,
-            "rt_b_pairp",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 1], ['$alien:sym:true'], [nil]]]
-        ],
-        [
-            routine,
-            "rt_b_symbolp",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 3], ['$alien:sym:true'], [nil]]]
-        ],
-        [
-            routine,
-            "rt_b_stringp",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 2], ['$alien:sym:true'], [nil]]]
-        ],
-        [
-            routine,
-            "rt_b_functionp",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 4], ['$alien:sym:true'], [nil]]]
-        ],
+    _Th1 = [
         [
             routine,
             "rt_b_vecp",
@@ -2286,312 +1855,292 @@ xa_air_rt_core_num_part_2() ->
                 [ret, ['i64->val', acc]]
             ]
         ]
-    ].
+    ],
+    _Th2 = xa_append_fast(
+        xa_air_rt_sub_rows(
+            [
+                routine,
+                '__nm__',
+                [[x, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [ret, ['if', ['==', ['and', ['val->i64', x], 7], '__tg__'], ['$alien:sym:true'], [nil]]]
+            ],
+            ['__nm__', '__tg__'],
+            [
+                [routine, "rt_b_pairp", 1],
+                [routine, "rt_b_symbolp", 3],
+                [routine, "rt_b_stringp", 2],
+                [routine, "rt_b_functionp", 4]
+            ],
+            nil
+        ),
+        _Th1
+    ),
+    _Th3 = xa_append_fast(
+        [
+            [
+                routine,
+                "rt_b_numberp",
+                [[x, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[tg, i64, ['and', ['val->i64', x], 7]]],
+                    [ret, ['if', ['or', ['==', tg, 0], ['==', tg, 6]], ['$alien:sym:true'], [nil]]]
+                ]
+            ],
+            [
+                routine,
+                "rt_b_null",
+                [[x, val]],
+                '->',
+                [val],
+                [attrs, noguard, [entry, "rt_b_not"]],
+                [ret, ['if', ['==', ['val->i64', x], 7], ['$alien:sym:true'], [nil]]]
+            ]
+        ],
+        _Th2
+    ),
+    xa_append_fast(
+        xa_air_rt_sub_rows(
+            [
+                routine,
+                '__nm__',
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                    ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
+                    [ret, '__ret__']
+                ]
+            ],
+            ['__nm__', '__ret__'],
+            [
+                [routine, "rt_b_fxand", ['i64->val', ['and', wa, wb]]],
+                [routine, "rt_b_fxor", ['i64->val', ['or', wa, wb]]],
+                [routine, "rt_b_fxxor", ['i64->val', ['xor', wa, wb]]],
+                [routine, "rt_b_fxshl", ['i64->val', [shl, wa, [sar, wb, 3]]]],
+                [routine, "rt_b_fxshr", ['i64->val', [shl, [sar, [sar, wa, 3], [sar, wb, 3]], 3]]],
+                [routine, "rt_b_fxmulhi", ['fix-word', ['and', [shl, [mulh, wa, wb], 1], -8]]]
+            ],
+            nil
+        ),
+        _Th3
+    ).
 
 %% Core number and predicate routines rt_variadic_add through rt_mul2_fold (part 3 of 3 of xa-air-rt-core-num-routines).
 % local
 xa_air_rt_core_num_part_3() ->
+    Vops = xa_air_rt_sub_rows(
+        [
+            routine,
+            '__nm__',
+            [[args, val], [argc, i64], [argv, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[av, i64, argv], [acc, val, ['i64->val', '__init__']], [i, i64, 0]],
+                [
+                    'if',
+                    ['>=', argc, 2],
+                    [
+                        'let',
+                        [
+                            [a0, val, [call, "rt_variadic_arg", args, av, 0]],
+                            [a1, val, [call, "rt_variadic_arg", args, av, 1]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['!=', [call, "rt_variadic_f64p", a0], 0], ['!=', [call, "rt_variadic_f64p", a1], 0]],
+                            [
+                                'let',
+                                [[facc, val, [call, '__op__', a0, a1]], [j, i64, 2]],
+                                [
+                                    while,
+                                    ['<', j, argc],
+                                    [
+                                        'let',
+                                        [[fe, val, [call, "rt_variadic_arg", args, av, j]]],
+                                        [
+                                            'if',
+                                            ['==', [call, "rt_variadic_f64p", fe], 0],
+                                            [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', fe]], [ret, [nil]]]
+                                        ],
+                                        ['set!', facc, [call, '__op__', facc, fe]],
+                                        ['set!', j, ['+', j, 1]]
+                                    ]
+                                ],
+                                [ret, facc]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    while,
+                    ['<', i, argc],
+                    [
+                        'let',
+                        [[elem, val, [call, "rt_variadic_arg", args, av, i]]],
+                        ['set!', acc, [call, '__op__', acc, elem]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [ret, acc]
+            ]
+        ],
+        ['__nm__', '__init__', '__op__'],
+        [[routine, "rt_variadic_add", 0, "rt_add2"], [routine, "rt_variadic_mul", 8, "rt_mul2"]],
+        nil
+    ),
+    [al_car(Vops) | [[
+    routine,
+    "rt_b_mul",
+    [[argc, i64], [argv, ptr]],
+    '->',
+    [val],
+    [attrs, noguard],
+    [tailcall, "rt_variadic_mul", [nil], argc, ['ptr->i64', argv]]
+] | [al_car(al_cdr(Vops)) | al_cons([
+    routine,
+    "rt_b_sub",
+    [[argc, i64], [argv, ptr]],
+    '->',
+    [val],
+    [attrs, noguard],
+    ['if', ['<', argc, 1], [progn, ['call-void', "rt_err_arity"], [ret, [nil]]]],
     [
+        'let*',
+        [[av, i64, ['ptr->i64', argv]], [first, val, [loadx, val, ['i64->ptr', av], 0, 8, 0]]],
+        ['if', ['==', argc, 1], [tailcall, "rt_sub2", ['i64->val', 0], first]],
         [
-            routine,
-            "rt_variadic_add",
-            [[args, val], [argc, i64], [argv, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            'let',
+            [[acc, val, first], [f64_fold, i64, 0], [i, i64, 1]],
             [
-                'let',
-                [[av, i64, argv], [acc, val, ['i64->val', 0]], [i, i64, 0]],
-                [
-                    'if',
-                    ['>=', argc, 2],
-                    [
-                        'let',
-                        [
-                            [a0, val, [call, "rt_variadic_arg", args, av, 0]],
-                            [a1, val, [call, "rt_variadic_arg", args, av, 1]]
-                        ],
-                        [
-                            'if',
-                            ['and', ['!=', [call, "rt_variadic_f64p", a0], 0], ['!=', [call, "rt_variadic_f64p", a1], 0]],
-                            [
-                                'let',
-                                [[facc, val, [call, "rt_add2", a0, a1]], [j, i64, 2]],
-                                [
-                                    while,
-                                    ['<', j, argc],
-                                    [
-                                        'let',
-                                        [[fe, val, [call, "rt_variadic_arg", args, av, j]]],
-                                        [
-                                            'if',
-                                            ['==', [call, "rt_variadic_f64p", fe], 0],
-                                            [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', fe]], [ret, [nil]]]
-                                        ],
-                                        ['set!', facc, [call, "rt_add2", facc, fe]],
-                                        ['set!', j, ['+', j, 1]]
-                                    ]
-                                ],
-                                [ret, facc]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    while,
-                    ['<', i, argc],
-                    [
-                        'let',
-                        [[elem, val, [call, "rt_variadic_arg", args, av, i]]],
-                        ['set!', acc, [call, "rt_add2", acc, elem]],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, acc]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_mul",
-            [[argc, i64], [argv, ptr]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_variadic_mul", [nil], argc, ['ptr->i64', argv]]
-        ],
-        [
-            routine,
-            "rt_variadic_mul",
-            [[args, val], [argc, i64], [argv, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+                'if',
+                ['and', ['>=', argc, 3], ['!=', [call, "rt_variadic_f64p", first], 0]],
+                ['set!', f64_fold, [call, "rt_variadic_f64p", [loadx, val, ['i64->ptr', av], 1, 8, 0]]]
+            ],
             [
-                'let',
-                [[av, i64, argv], [acc, val, ['i64->val', 8]], [i, i64, 0]],
-                [
-                    'if',
-                    ['>=', argc, 2],
-                    [
-                        'let',
-                        [
-                            [a0, val, [call, "rt_variadic_arg", args, av, 0]],
-                            [a1, val, [call, "rt_variadic_arg", args, av, 1]]
-                        ],
-                        [
-                            'if',
-                            ['and', ['!=', [call, "rt_variadic_f64p", a0], 0], ['!=', [call, "rt_variadic_f64p", a1], 0]],
-                            [
-                                'let',
-                                [[facc, val, [call, "rt_mul2", a0, a1]], [j, i64, 2]],
-                                [
-                                    while,
-                                    ['<', j, argc],
-                                    [
-                                        'let',
-                                        [[fe, val, [call, "rt_variadic_arg", args, av, j]]],
-                                        [
-                                            'if',
-                                            ['==', [call, "rt_variadic_f64p", fe], 0],
-                                            [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', fe]], [ret, [nil]]]
-                                        ],
-                                        ['set!', facc, [call, "rt_mul2", facc, fe]],
-                                        ['set!', j, ['+', j, 1]]
-                                    ]
-                                ],
-                                [ret, facc]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    while,
-                    ['<', i, argc],
-                    [
-                        'let',
-                        [[elem, val, [call, "rt_variadic_arg", args, av, i]]],
-                        ['set!', acc, [call, "rt_mul2", acc, elem]],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, acc]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_sub",
-            [[argc, i64], [argv, ptr]],
-            '->',
-            [val],
-            [attrs, noguard],
-            ['if', ['<', argc, 1], [progn, ['call-void', "rt_err_arity"], [ret, [nil]]]],
-            [
-                'let*',
-                [[av, i64, ['ptr->i64', argv]], [first, val, [loadx, val, ['i64->ptr', av], 0, 8, 0]]],
-                ['if', ['==', argc, 1], [tailcall, "rt_sub2", ['i64->val', 0], first]],
+                while,
+                ['<', i, argc],
                 [
                     'let',
-                    [[acc, val, first], [f64_fold, i64, 0], [i, i64, 1]],
+                    [[elem, val, [loadx, val, ['i64->ptr', av], i, 8, 0]]],
                     [
                         'if',
-                        ['and', ['>=', argc, 3], ['!=', [call, "rt_variadic_f64p", first], 0]],
-                        ['set!', f64_fold, [call, "rt_variadic_f64p", [loadx, val, ['i64->ptr', av], 1, 8, 0]]]
+                        ['and', ['!=', f64_fold, 0], ['==', [call, "rt_variadic_f64p", elem], 0]],
+                        [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', elem]], [ret, [nil]]]
                     ],
-                    [
-                        while,
-                        ['<', i, argc],
-                        [
-                            'let',
-                            [[elem, val, [loadx, val, ['i64->ptr', av], i, 8, 0]]],
-                            [
-                                'if',
-                                ['and', ['!=', f64_fold, 0], ['==', [call, "rt_variadic_f64p", elem], 0]],
-                                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', elem]], [ret, [nil]]]
-                            ],
-                            ['set!', acc, [call, "rt_sub2", acc, elem]],
-                            ['set!', i, ['+', i, 1]]
-                        ]
-                    ],
-                    [ret, acc]
+                    ['set!', acc, [call, "rt_sub2", acc, elem]],
+                    ['set!', i, ['+', i, 1]]
                 ]
-            ]
-        ],
-        [
-            routine,
-            "rt_add2_fold",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'if',
-                ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
-                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
             ],
-            [tailcall, "rt_add2", a, b]
-        ],
-        [
-            routine,
-            "rt_sub2_fold",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'if',
-                ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
-                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
-            ],
-            [tailcall, "rt_sub2", a, b]
-        ],
-        [
-            routine,
-            "rt_mul2_fold",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'if',
-                ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
-                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
-            ],
-            [tailcall, "rt_mul2", a, b]
+            [ret, acc]
         ]
-    ].
+    ]
+], xa_air_rt_sub_rows(
+    [
+        routine,
+        '__nm__',
+        [[a, val], [b, val]],
+        '->',
+        [val],
+        [attrs, noguard],
+        [
+            'if',
+            ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
+            [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
+        ],
+        [tailcall, '__op__', a, b]
+    ],
+    ['__nm__', '__op__'],
+    [
+        [routine, "rt_add2_fold", "rt_add2"],
+        [routine, "rt_sub2_fold", "rt_sub2"],
+        [routine, "rt_mul2_fold", "rt_mul2"]
+    ],
+    nil
+))]]].
 
 %% Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`).
 % local
 xa_air_rt_core_bitop_routines() ->
+    al_cons([
+    routine,
+    "rt_b_i64_bit_raw",
+    [[x, val]],
+    '->',
+    [i64],
+    [attrs, noguard],
     [
+        'let*',
+        [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+        ['if', ['==', tg, 0], [ret, [sar, w, 3]]],
+        ['if', ['!=', tg, 6], [progn, ['call-void', "rt_err_not_num"], [ret, 0]]],
         [
-            routine,
-            "rt_b_i64_bit_raw",
-            [[x, val]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            'let*',
+            [
+                [obj, i64, ['-', w, 6]],
+                [sign, i64, [load, i64, ['i64->ptr', obj], 8]],
+                [nl, i64, [load, i64, ['i64->ptr', obj], 16]],
+                [lp, ptr, ['i64->ptr', ['+', obj, 24]]]
+            ],
+            [
+                while,
+                ['>', nl, 0],
+                [
+                    'if',
+                    ['!=', [zext, i64, [load, i32, lp, ['*', ['-', nl, 1], 4]]], 0],
+                    [break],
+                    ['set!', nl, ['-', nl, 1]]
+                ]
+            ],
+            ['if', ['>', nl, 2], [progn, ['call-void', "rt_err_i64raw_ovf"], [ret, 0]]],
             [
                 'let*',
-                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
-                ['if', ['==', tg, 0], [ret, [sar, w, 3]]],
-                ['if', ['!=', tg, 6], [progn, ['call-void', "rt_err_not_num"], [ret, 0]]],
                 [
-                    'let*',
-                    [
-                        [obj, i64, ['-', w, 6]],
-                        [sign, i64, [load, i64, ['i64->ptr', obj], 8]],
-                        [nl, i64, [load, i64, ['i64->ptr', obj], 16]],
-                        [lp, ptr, ['i64->ptr', ['+', obj, 24]]]
-                    ],
-                    [
-                        while,
-                        ['>', nl, 0],
-                        [
-                            'if',
-                            ['!=', [zext, i64, [load, i32, lp, ['*', ['-', nl, 1], 4]]], 0],
-                            [break],
-                            ['set!', nl, ['-', nl, 1]]
-                        ]
-                    ],
-                    ['if', ['>', nl, 2], [progn, ['call-void', "rt_err_i64raw_ovf"], [ret, 0]]],
-                    [
-                        'let*',
-                        [
-                            [lo, i64, ['if', ['>=', nl, 1], [zext, i64, [load, i32, lp, 0]], 0]],
-                            [hi, i64, ['if', ['>=', nl, 2], [zext, i64, [load, i32, lp, 4]], 0]],
-                            [u, i64, ['or', lo, [shl, hi, 32]]]
-                        ],
-                        ['if', ['>=', sign, 0], [ret, u]],
-                        ['if', ['u>', u, -9223372036854775808], [progn, ['call-void', "rt_err_i64raw_ovf"], [ret, 0]]],
-                        [ret, ['-', 0, u]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_i64_popcnt",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[w, i64, ['val->i64', x]]],
-                ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, [popcnt, [sar, w, 3]], 3]]]],
-                ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, [popcnt, u], 3]]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_i64_ctz",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[w, i64, ['val->i64', x]]],
-                ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, [ctz, [sar, w, 3]], 3]]]],
-                ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, [ctz, u], 3]]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_i64_clz",
-            [[x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[w, i64, ['val->i64', x]]],
-                ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, [clz, [sar, w, 3]], 3]]]],
-                ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, [clz, u], 3]]]]
+                    [lo, i64, ['if', ['>=', nl, 1], [zext, i64, [load, i32, lp, 0]], 0]],
+                    [hi, i64, ['if', ['>=', nl, 2], [zext, i64, [load, i32, lp, 4]], 0]],
+                    [u, i64, ['or', lo, [shl, hi, 32]]]
+                ],
+                ['if', ['>=', sign, 0], [ret, u]],
+                ['if', ['u>', u, -9223372036854775808], [progn, ['call-void', "rt_err_i64raw_ovf"], [ret, 0]]],
+                [ret, ['-', 0, u]]
             ]
         ]
-    ].
+    ]
+], xa_air_rt_sub_rows(
+    [
+        routine,
+        '__nm__',
+        [[x, val]],
+        '->',
+        [val],
+        [attrs, noguard],
+        [
+            'let',
+            [[w, i64, ['val->i64', x]]],
+            ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, ['__op__', [sar, w, 3]], 3]]]],
+            ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, ['__op__', u], 3]]]]
+        ]
+    ],
+    ['__nm__', '__op__'],
+    [
+        [routine, "rt_b_i64_popcnt", popcnt],
+        [routine, "rt_b_i64_ctz", ctz],
+        [routine, "rt_b_i64_clz", clz]
+    ],
+    nil
+)).
 
 %% Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 xa_air_rt_core_num_routines() ->
@@ -4416,4 +3965,22 @@ xa_air_rt_w1d_simd_extra_b() ->
             ]
         ]
     ].
+
+%% Alien semantics helpers
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
