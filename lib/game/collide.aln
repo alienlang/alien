@@ -10,16 +10,28 @@
 
   (struct CircleAabbHit (hit bool) (nx f64) (ny f64) (pen f64))
 
-  ;; Overflow-free Euclidean distance test `||(x1 - x0, y1 - y0)|| <= r0 + r1` for finite inputs.
+  ;; Exact power-of-two rescaler keeping magnitudes in safe squaring range with zero rounding error.
+  (def- pow2-rescale ((s f64)) -> f64
+    (cond
+      ((f64< s 1.0e-150) 4.149515568880993e180)
+      ((f64> s 1.0e150) 2.409919865102884e-181)
+      (t 1.0)))
+
+  ;; Overflow- and underflow-free Euclidean distance test `||(x1 - x0, y1 - y0)|| <= r0 + r1` for finite inputs.
   (def- scaled-dist-le? ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (r0 f64) (r1 f64)) -> bool
-    (let* ((dx (f64- (f64* x1 0.25) (f64* x0 0.25)))
-           (dy (f64- (f64* y1 0.25) (f64* y0 0.25)))
-           (rs (f64+ (f64* r0 0.25) (f64* r1 0.25)))
-           (s (gcore/ag-f64-max rs (gcore/ag-f64-max (gcore/ag-f64-abs dx) (gcore/ag-f64-abs dy)))))
-      (if (not (f64> s 0.0))
-        t
-        (let ((ux (f64/ dx s)) (uy (f64/ dy s)) (ur (f64/ rs s)))
-          (not (f64> (f64+ (f64* ux ux) (f64* uy uy)) (f64* ur ur)))))))
+    (let* ((dx0 (f64- x1 x0))
+           (dy0 (f64- y1 y0))
+           (rs0 (f64+ r0 r1))
+           (ov (or (not (f64= (f64- dx0 dx0) 0.0)) (not (f64= (f64- dy0 dy0) 0.0)) (not (f64= (f64- rs0 rs0) 0.0))))
+           (dx (if ov (f64- (f64* x1 0.25) (f64* x0 0.25)) dx0))
+           (dy (if ov (f64- (f64* y1 0.25) (f64* y0 0.25)) dy0))
+           (rs (if ov (f64+ (f64* r0 0.25) (f64* r1 0.25)) rs0))
+           (s (gcore/ag-f64-max rs (gcore/ag-f64-max (gcore/ag-f64-abs dx) (gcore/ag-f64-abs dy))))
+           (p (pow2-rescale s))
+           (ux (f64* dx p))
+           (uy (f64* dy p))
+           (ur (f64* rs p)))
+      (not (f64> (f64+ (f64* ux ux) (f64* uy uy)) (f64* ur ur)))))
 
   ;; Clamps finite coordinate c into [lo, lo + span] without overflowing lo + span.
   (def- clamp-span ((c f64) (lo f64) (span f64)) -> f64
@@ -29,39 +41,57 @@
         ((and (f64= (f64- hi hi) 0.0) (f64> c hi)) hi)
         (t c))))
 
-  ;; Resolves circle-AABB hit when d^2 or r^2 overflowed f64 on large finite inputs.
+  ;; Resolves circle-AABB hit when d^2 or r^2 overflowed or underflowed f64 on extreme finite inputs.
   (def- circle-aabb-scaled ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64) (qx f64) (qy f64)) -> CircleAabbHit
-    (let* ((dx4 (f64- (f64* cx 0.25) (f64* qx 0.25)))
-           (dy4 (f64- (f64* cy 0.25) (f64* qy 0.25)))
-           (r4 (f64* r 0.25))
-           (s (gcore/ag-f64-max r4 (gcore/ag-f64-max (gcore/ag-f64-abs dx4) (gcore/ag-f64-abs dy4)))))
-      (if (not (f64> s 0.0))
-        (make-circleaabbhit t 0.0 1.0 0.0)
-        (let* ((ux (f64/ dx4 s)) (uy (f64/ dy4 s)) (ur (f64/ r4 s))
-               (u2 (f64+ (f64* ux ux) (f64* uy uy))))
-          (if (f64> u2 (f64* ur ur))
-            (make-circleaabbhit nil 0.0 0.0 0.0)
-            (let ((ul (gcore/ag-safe-sqrt u2)))
-              (if (f64> ul 0.0)
-                (make-circleaabbhit t
-                  (gcore/ag-clean-f64 (gcore/ag-safe-div ux ul))
-                  (gcore/ag-clean-f64 (gcore/ag-safe-div uy ul))
-                  (gcore/ag-clean-f64 (f64* 4.0 (f64* s (f64- ur ul)))))
-                (let* ((dl (f64- (f64* cx 0.25) (f64* rx 0.25)))
-                       (dr (f64- (f64+ (f64* rx 0.25) (f64* rw 0.25)) (f64* cx 0.25)))
-                       (dt (f64- (f64* cy 0.25) (f64* ry 0.25)))
-                       (db (f64- (f64+ (f64* ry 0.25) (f64* rh 0.25)) (f64* cy 0.25)))
-                       (mx (if (f64< dl dr) dl dr))
-                       (my (if (f64< dt db) dt db)))
-                  (cond
-                    ((f64< mx my)
-                     (if (f64< dl dr)
-                       (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64* 4.0 (f64+ r4 dl))))
-                       (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64* 4.0 (f64+ r4 dr))))))
-                    ((f64< dt db)
-                     (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64* 4.0 (f64+ r4 dt)))))
-                    (t
-                     (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64* 4.0 (f64+ r4 db))))))))))))))
+    (let* ((dx0 (f64- cx qx))
+           (dy0 (f64- cy qy))
+           (ov (or (not (f64= (f64- dx0 dx0) 0.0)) (not (f64= (f64- dy0 dy0) 0.0))))
+           (dx (if ov (f64- (f64* cx 0.25) (f64* qx 0.25)) dx0))
+           (dy (if ov (f64- (f64* cy 0.25) (f64* qy 0.25)) dy0))
+           (rs (f64* r (if ov 0.25 1.0)))
+           (k (if ov 4.0 1.0))
+           (dm (gcore/ag-f64-max (gcore/ag-f64-abs dx) (gcore/ag-f64-abs dy)))
+           (s (gcore/ag-f64-max rs dm))
+           (p (pow2-rescale s))
+           (ux (f64* dx p))
+           (uy (f64* dy p))
+           (ur (f64* rs p))
+           (u2 (f64+ (f64* ux ux) (f64* uy uy))))
+      (cond
+        ((f64> u2 (f64* ur ur)) (make-circleaabbhit nil 0.0 0.0 0.0))
+        ((f64> dm 0.0)
+         (let* ((vx (f64/ dx dm))
+                (vy (f64/ dy dm))
+                (vl (f64sqrt (f64+ (f64* vx vx) (f64* vy vy))))
+                (ul (f64sqrt u2)))
+           (make-circleaabbhit t
+             (gcore/ag-clean-f64 (f64/ vx vl))
+             (gcore/ag-clean-f64 (f64/ vy vl))
+             (gcore/ag-clean-f64 (f64* k (f64/ (f64- ur ul) p))))))
+        (t
+         (let* ((dl0 (f64- cx rx))
+                (dr0 (f64- (f64+ rx rw) cx))
+                (dt0 (f64- cy ry))
+                (db0 (f64- (f64+ ry rh) cy))
+                (eov (or (not (f64= (f64- dl0 dl0) 0.0)) (not (f64= (f64- dr0 dr0) 0.0))
+                         (not (f64= (f64- dt0 dt0) 0.0)) (not (f64= (f64- db0 db0) 0.0))))
+                (dl (if eov (f64- (f64* cx 0.25) (f64* rx 0.25)) dl0))
+                (dr (if eov (f64- (f64+ (f64* rx 0.25) (f64* rw 0.25)) (f64* cx 0.25)) dr0))
+                (dt (if eov (f64- (f64* cy 0.25) (f64* ry 0.25)) dt0))
+                (db (if eov (f64- (f64+ (f64* ry 0.25) (f64* rh 0.25)) (f64* cy 0.25)) db0))
+                (re (f64* r (if eov 0.25 1.0)))
+                (ke (if eov 4.0 1.0))
+                (mx (if (f64< dl dr) dl dr))
+                (my (if (f64< dt db) dt db)))
+           (cond
+             ((f64< mx my)
+              (if (f64< dl dr)
+                (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dl))))
+                (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dr))))))
+             ((f64< dt db)
+              (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64* ke (f64+ re dt)))))
+             (t
+              (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64* ke (f64+ re db)))))))))))
 
   ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
   ;; Returns unit contact normal (nx, ny) pointing out of the box toward the circle center.
@@ -80,9 +110,10 @@
              (d2 (f64+ (f64* dx dx) (f64* dy dy)))
              (r2 (f64* r r)))
         (cond
-          ((or (not (f64= (f64- d2 d2) 0.0)) (not (f64= (f64- r2 r2) 0.0)))
+          ((and (f64> d2 r2) (not (f64< r2 1.0e-300)))
+           (make-circleaabbhit nil 0.0 0.0 0.0))
+          ((or (f64< r2 1.0e-300) (f64> r2 1.7976931348623157e308))
            (circle-aabb-scaled cx cy r rx ry rw rh qx qy))
-          ((f64> d2 r2) (make-circleaabbhit nil 0.0 0.0 0.0))
           (t
            (let ((d (gcore/ag-safe-sqrt d2)))
              (if (f64> d 1.0e-6)
@@ -122,9 +153,9 @@
              (rs (f64+ r0 r1))
              (d2 (f64+ (f64* dx dx) (f64* dy dy)))
              (rs2 (f64* rs rs)))
-        (if (and (f64= (f64- d2 d2) 0.0) (f64= (f64- rs2 rs2) 0.0))
-          (not (f64> d2 rs2))
-          (scaled-dist-le? x0 y0 x1 y1 r0 r1)))))
+        (if (or (f64< rs2 1.0e-300) (f64> rs2 1.7976931348623157e308))
+          (scaled-dist-le? x0 y0 x1 y1 r0 r1)
+          (not (f64> d2 rs2))))))
 
   ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents.
   (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
