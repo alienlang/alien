@@ -86,6 +86,10 @@
      (assert-true (cat "TC setp.gtu epilogue " nm)
                   (and (fx= (count-sub p "setp.gtu.f32 %p3, %f15, 0f00000000;") 1)
                        (fx= (count-sub p "setp.gt.f32 %p3, %f15, 0f00000000;") 0)))
+     (assert-true (cat "TC odd-tile Pair 1 guard " nm)
+                  (and (fx>= (string-find p "setp.ge.u32 %p1, %r19, %r20; @%p1 bra L_TC_SKQ;" 0) 0)
+                       (fx>= (string-find p "setp.ge.u32 %p1, %r19, %r20; @%p1 bra L_TC_SKS;" 0) 0)
+                       (fx>= (string-find p "setp.ge.u32 %p1, %r19, %r20; @%p1 bra L_TC_SKV;" 0) 0)))
      (if (fx>= (string-find nm "_paged_" 0) 0)
        (progn
          (assert-true (cat "TC paged 64-bit addr " nm)
@@ -1151,17 +1155,23 @@
     (print "[PASS] Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures=1, replays=2, B!=A1 & raw-byte A2==A1, 0 leaks)\n")
     t))
 
-;; Regression test for odd 16-token splits (Tkv=16 and Tkv=48 with -Inf keys in tokens 16..31).
+;; Regression test for odd 16-token splits (Tkv=16 and Tkv=48 with partial -Inf keys in tokens 16..23
+;; and finite keys in tokens 24..31, plus distinct V per tile and exact LSE verification).
 (def- set-range-val-lp ((v f32-vec) (i i64) (end i64) (x f64)) -> f32-vec
   (if (fx>= i end) v (set-range-val-lp (f32-vec-set v i x) (fx+ i 1) end x)))
 
 (def- check-odd-tile-ninf! ((sess rt/RtSession) (lbl str) (dt sym) (tkv i64) (paged bool)) -> bool (!io !fs !net !try)
-  (let* ((d 128) (ps 16) (mb (fx/ (fx+ tkv 15) 16))
-         (c (ffd/make-flashdecodecfg dt 1 1 1 d tkv 1 0.0883883476 0.0 paged ps))
+  (let* ((d 128) (ps 16) (mb (fx/ (fx+ tkv 15) 16)) (sc 0.0883883476)
+         (c (ffd/make-flashdecodecfg dt 1 1 1 d tkv 1 sc 0.0 paged ps))
          (qv (f32-vec-make d 1.0))
-         (vv (f32-vec-make (fx* tkv d) 1.0))
+         (vv0 (f32-vec-make (fx* tkv d) 1.0))
+         (vv1 (if (fx>= tkv 32) (set-range-val-lp vv0 (fx* 16 d) (fx* 32 d) 2.0) vv0))
+         (vv  (if (fx>= tkv 48) (set-range-val-lp vv1 (fx* 32 d) (fx* 48 d) 3.0) vv1))
          (kv0 (f32-vec-make (fx* tkv d) 1.0))
-         (kv (if (fx>= tkv 32) (set-range-val-lp kv0 (fx* 16 d) (fx* 32 d) (f64/ -1.0 0.0)) kv0))
+         (kv  (if (fx>= tkv 32) (set-range-val-lp kv0 (fx* 16 d) (fx* 24 d) (f64/ -1.0 0.0)) kv0))
+         (nfin (if (fx>= tkv 48) 40.0 16.0))
+         (exp-o (if (fx>= tkv 48) 2.0 1.0))
+         (exp-lse (f64+ (f64* (f64 d) sc) (mp/log nfin)))
          (hq-h (upload-dt! sess dt qv))
          (hk-h (upload-dt! sess dt (if paged (pack-paged-kv kv 1 1 tkv d ps mb) kv)))
          (hv-h (upload-dt! sess dt (if paged (pack-paged-kv vv 1 1 tkv d ps mb) vv)))
@@ -1175,19 +1185,21 @@
                                       (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
                                       hd (list hq-h hk-h hv-h hbt) nil)))
          (go (dl-dt! sess dt (at os 0)))
-         (gl (dl-dt! sess 'f32 (at os 1))))
-    (assert-true (cat lbl " lse finite") (finite-p (f32-vec-ref gl 0)))
-    (chk-ones-lp lbl go 0 d 2e-2)
+         (gl (dl-dt! sess 'f32 (at os 1)))
+         (got-lse (f32-vec-ref gl 0)))
+    (assert-true (cat lbl " lse " (str got-lse) " vs " (str exp-lse))
+                 (and (finite-p got-lse) (not (f64> (f64-abs (f64- got-lse exp-lse)) 2e-2))))
+    (chk-const-lp lbl go 0 d exp-o 2e-2)
     (free-list! sess os) (free-list! sess (list hq-h hk-h hv-h hbt))
     (unwrap "pf" (ffd/ffd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
     (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
 
-(def- chk-ones-lp ((lbl str) (go f32-vec) (i i64) (d i64) (tol f64)) -> bool
+(def- chk-const-lp ((lbl str) (go f32-vec) (i i64) (d i64) (want f64) (tol f64)) -> bool
   (if (fx>= i d) t
     (let ((v (f32-vec-ref go i)))
-      (assert-true (cat lbl " out[" (str i) "]=" (str v) " want 1.0")
-                   (and (finite-p v) (not (f64> (f64-abs (f64- v 1.0)) tol))))
-      (chk-ones-lp lbl go (fx+ i 1) d tol))))
+      (assert-true (cat lbl " out[" (str i) "]=" (str v) " want " (str want))
+                   (and (finite-p v) (not (f64> (f64-abs (f64- v want)) tol))))
+      (chk-const-lp lbl go (fx+ i 1) d want tol))))
 
 (def- run-live-gpu! () -> bool (!io !fs !exec !net !try)
   (let* ((sess (unwrap "start" (rt/rt-start (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt") "cuda")))
