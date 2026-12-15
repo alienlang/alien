@@ -2051,7 +2051,7 @@ check-test-hygiene: build/alien-compiler build/alien build/alien-run
 # instructions:u + wall time, size matrix (x86-64/AArch64/Wasm32 outputs, ELF segments, gzip), memory (compiler peak
 # RSS, runtime GC), startup, runtime and domain kernels, and zero-tolerance invariants. Exit 1 on a regression (+5%
 # compile insns, +3% runtime insns, +2% size, +5% memory, any invariant violation; wall +10% only without perf).
-# The full target adds --heavy (Stage-2 self-compile and fixed point). RATCHET=1 tightens beaten budgets (never
+# The full target adds --heavy (Stage-2 self-compile and fixed point); --full includes the real-world app set. RATCHET=1 tightens beaten budgets (never
 # loosens); PERF_GUARD_ARGS passes extra flags (--cpus, --only, --json-out, --no-perf).
 PERF_GUARD_ARGS ?=
 PERF_GUARD_RATCHET = $(if $(filter 1,$(RATCHET)),--ratchet)

@@ -6,8 +6,8 @@ Performance is a correctness property. The perf guard measures the compiler's ow
 
 - **Pre-push check:** `make check-perf-guard-quick`: one repetition of the core x86-64 and Wasm32 set in parallel on pinned cores. It takes about 10 s on a 166-CPU host.
 - **Full check (CI):** `make check-perf-guard` runs `--full --heavy`.
-  - `--full` adds the real-world application set, the AArch64 and `-Os` size matrix, the media decode bundle, the lean browser Wasm32 build, the AlienPic AArch64 AOT object, the domain kernels, the actor workloads, compiler peak RSS and 3 repetitions with medians. It takes about 2 minutes on a loaded 166-CPU host.
-  - `--heavy` adds the Stage-2 self-compile, the Stage-2 == Stage-3 fixed-point invariant and the two media codec library compiles. It needs `--full`.
+  - `--full` adds the real-world application set, the AArch64 and `-Os` size matrix, the media decode bundle, the lean browser Wasm32 build, the AlienPic AArch64 AOT object, the domain kernels, the actor workloads, compiler peak RSS and 3 repetitions with medians. It takes about 2 to 3 minutes on a loaded 166-CPU host.
+  - `--heavy` adds the Stage-2 self-compile and the Stage-2 == Stage-3 fixed-point invariant. It needs `--full`.
 - **Commit watchdog:** runs `--full` on every `main` commit, plus `--heavy` when `src/` changed.
 - **Lock in an improvement:** `make check-perf-guard RATCHET=1`, then commit `bench/perf_guard/budgets.json` together with the change that earned it.
 - **Extra flags:** for example `make check-perf-guard PERF_GUARD_ARGS="--only richards --json-out /tmp/pg.json"`.
@@ -45,7 +45,8 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - AlienPic (AlienTouch):
     - `app_alienpic_aot`: the AArch64 AOT object (`size.alienpic_a64_aot.bytes`).
     - `app_alienpic_ambc`: the AMBC bytecode that the web and mobile VMs run.
-    - Both are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`), built once and timed as a measured run.
+    - The selector for both is `--only app_alienpic` (the size id keeps its older name, `size.alienpic_a64_aot.bytes`).
+    - Both are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF or `AMBC`) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
   - AlienDB:
     - `app_aliendb_x64` and `app_aliendb_a64` (`bench/db/bench_aliendb.aln`, `-O2` and `-Os`).
     - `app_dbm_wasm32`: the AlienDB Mobile core profile, `lib/db_mobile/profile_core.aln`, Wasm32 `--lib`.
@@ -53,8 +54,8 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - AlienWeb: `app_web_starter_x64` and `app_web_starter_a64` (`examples/web/starter_api.aln`, `--acr`).
   - Cryptography: `app_crypto_x64` and `app_crypto_a64` (`examples/crypto_ct_verified.aln`).
   - ML: `app_ml_retrieval_x64`, `_a64` and `_wasm32` (`examples/ml/typed_retrieval_demo.aln`).
-  - Media codecs: `app_media_full_x64` and `app_media_full_a64` (`lib/media_ffi_full_native.aln`, decode plus encode, `-Os`). These run with `--heavy` only, because each takes about 40 s.
-  - The app compiles run once per run (their instruction counts are exact), so their wall times only warn.
+  - Media codecs: `app_media_full_x64` and `app_media_full_a64` (`lib/media_ffi_full_native.aln`, decode plus encode, `-Os`). Each takes about 40 s, so they run in parallel with the rest of the first repetition.
+  - The `app_*` compiles of the compiler itself run once per run (their instruction counts are exact), so their wall times only warn.
 - **Size** (`size.*`, host independent, `+2%`):
   - `size.compiler.bytes`, plus the compiler's PT_LOAD segments:
     - `size.compiler.text`: executable file bytes.
@@ -66,9 +67,10 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - x86-64 `hello`, `mini`, `richards`, `deltablue`, and `pc_lib` at `-O1/-O2/-Os`.
     - AArch64 `mini`, `deltablue` and `pc_lib` at `-O1/-O2/-Os` each, and the media bundle at `-Os`.
     - Wasm32 `hello`, `queens`, `deltablue` and the browser bundle.
-  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs.
+  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, and for the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, crypto, ML).
+  - `size.<id>.bytes` also covers every real-world app output (see above).
   - `size.<id>.gz9` (`gzip -9 -n`) for the Wasm32 outputs. These live in the host profile (keyed by CPU, not by gzip build), because the compressed size follows the gzip build.
-  - `size.alienpic_a64_aot.bytes`: the AlienPic AArch64 object from the mobile AOT path (`examples/touch/emit_arm64.aln`).
+  - `size.alienpic_a64_aot.bytes`: the AlienPic AArch64 object from the mobile AOT path (`examples/touch/emit_arm64.aln`; see the real-world section).
 - **Memory** (`mem.*`, per host, `+5%`):
   - `mem.<id>.max_rss_kb`: the compiler's peak resident set, from `ru_maxrss` via [`maxrss.c`](maxrss.c), for `deltablue_o2_x64`, `pc_lib_os`, `media_os_a64` and `stage2_self`.
     - The helper runs inside `perf stat`, so those four compile instruction counts include its roughly 250k instructions.
