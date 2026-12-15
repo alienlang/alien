@@ -3041,6 +3041,7 @@ private fun xaR5pAcFirstOnto(acc: Any?): Any? {
         jcc("ne", "Lr5jp_f0_eb"),
         addRi(8L, 16L),
         movRm(6L, 4L, 56L),
+        addRi(6L, 1L),
         cmpRr(8L, 6L),
         jcc("g", "Lr5jp_rb"),
         jmp("Lr5jp_f0_lp"),

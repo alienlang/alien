@@ -533,6 +533,42 @@
                   ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0)))))
     (and (f64= s-pos 0.0) (f64= s-neg 0.0) (not (f64= s-inf s-inf)) m-bin m-sl m-sub)))
 
+;; Bit-exact equality check on two f64-vec values (including signed zero bits).
+(def- f64-vec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))) nil)
+    (t (f64-vec-bits-eq? a b (fx+ i 1) n))))
+
+;; Fills a deterministic step +/-1.5e308 signal that overflows the Kaiser sinc overshoot on resampling.
+(def- mk-ovf-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst
+    (let ((u (if (fx= (fxand (fxshr i 4) 1) 0) 1.5e308 -1.5e308)))
+      (mk-ovf-sig (f64-vec-set dst i u) (fx+ i 1) n))))
+
+;; Fills a bounded deterministic signal of length n for serial vs multi-subchunk parallel resample parity.
+(def- mk-par-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst
+    (mk-par-sig (f64-vec-set dst i (f64* 0.1 (f64- (f64 (fxand i 63)) 31.5))) (fx+ i 1) n)))
+
+;; Verifies dsp-resample-poly-par matches dsp-resample-poly error text on overflow and bits across multi-subchunk workers.
+(def- reg-resample-par-parity () -> bool
+  (let* ((ovf (mk-ovf-sig (f64-vec-make 20000 0.0) 0 20000))
+         (e1 (match (df/dsp-resample-poly ovf 160 147) ((res/Err e) e) ((res/Ok _) "")))
+         (e3 (match (df/dsp-resample-poly-par ovf 160 147 3) ((res/Err e) e) ((res/Ok _) "")))
+         (e8 (match (df/dsp-resample-poly-par ovf 160 147 8) ((res/Err e) e) ((res/Ok _) "")))
+         (sig (mk-par-sig (f64-vec-make 190000 0.0) 0 190000))
+         (r1 (df/dsp-resample-poly sig 160 147))
+         (r2 (df/dsp-resample-poly-par sig 160 147 2)))
+    (and (fx> (len e1) 0) (equal e1 e3) (equal e1 e8)
+         (match r1
+           ((res/Err _) nil)
+           ((res/Ok v1)
+            (match r2
+              ((res/Err _) nil)
+              ((res/Ok v2) (and (fx= (f64-vec-len v1) (f64-vec-len v2))
+                                (f64-vec-bits-eq? v1 v2 0 (f64-vec-len v1))))))))))
+
 ;; Replays every review reproducer; returns the number of failures.
 (def regress () -> i64 (!io !try)
   (fx+ (fx+ (fx+ (reg-run "C1 dct2/mfcc basis cap" (lambda () -> bool (reg-c1)))
@@ -557,8 +593,10 @@
                                                         (lambda () -> bool (reg-subnormal-kaiserord)))
                                                (fx+ (reg-run "forged Sos a0 != 1.0 rejected"
                                                              (lambda () -> bool (reg-forged-sos-a0)))
-                                                    (reg-run "dsp-sinc extreme finite and collapsed mel filterbank edges"
-                                                             (lambda () -> bool (reg-sinc-and-mel-collapsed))))))))))))))
+                                                    (fx+ (reg-run "dsp-sinc extreme finite and collapsed mel filterbank edges"
+                                                                  (lambda () -> bool (reg-sinc-and-mel-collapsed)))
+                                                         (reg-run "resample-poly-par overflow error & multi-subchunk parity"
+                                                                  (lambda () -> bool (reg-resample-par-parity)))))))))))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)

@@ -4735,6 +4735,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     jcc("ne", "Lr5jp_f0_eb"),
     add_ri(int64_t{8}, int64_t{16}),
     mov_rm(int64_t{6}, int64_t{4}, int64_t{56}),
+    add_ri(int64_t{6}, int64_t{1}),
     cmp_rr(int64_t{8}, int64_t{6}),
     jcc("g", "Lr5jp_rb"),
     jmp("Lr5jp_f0_lp"),
