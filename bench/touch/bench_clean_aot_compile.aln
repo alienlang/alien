@@ -427,9 +427,12 @@
           (error (cat label ": invalid __TEXT,__text bounds"))))
       (error (cat label ": unexpected direct emitter MH_OBJECT layout")))))
 
-;; Reject empty listings and named VM or reload symbols in a successful nm listing.
+;; Reject empty listings and any VM, bytecode, reload, or dev-tape symbols in nm output.
 (def- verify-nm-symbols ((symbols str) (label str)) -> i64 (!exec !io)
-  (let* ((program (cat "NF >= 3 && $1 ~ /^[[:xdigit:]]+$/ && length($2) == 1 { n++; if ($NF ~ /^_?(am_vm_invoke|am_vm_load_slot|am_bc_verify|am_app_load_bytecode|am_app_hot_reload|am_reload_)/) print } "
+  (let* ((program (cat "NF >= 3 && $1 ~ /^[[:xdigit:]]+$/ && length($2) == 1 { "
+                       "n++; sym = $0; sub(/^[[:xdigit:]]+[[:space:]]+[A-Za-z][[:space:]]+/, \"\", sym); "
+                       "if (sym ~ /^_?(am_vm_|am_bc_|am_reload_|am_app_load_bytecode|am_app_hot_reload|am_dev_tape_|am_ios_host_load_bytecode|am_ios_host_hot_reload|am_ios_host_tape_)/ || "
+                       "sym ~ /(loadBytecodeData:|hotReload|GestureTape|gestureTapeCount|DevErrorHud)/) print } "
                        "END { if (n == 0) exit 2 }"))
          (hits (must-exec-input (list "awk" program) symbols (cat "scan nonempty nm output " label))))
     (if (equal hits "")
@@ -1185,8 +1188,8 @@
          "        \"alien_direct_arm64_ios_obj\": " (size-json (emitted-macho-size ios-o id)) ",\n"
          "        \"alien_direct_arm64_android_obj\": " (size-json sz-arm-and) ",\n"
          "        \"kotlinc_jar\": " (file-size-json kt-jar id) ",\n"
-         "        \"d8_debug_dex\": " (file-size-json (cat dex-dbg-dir "/classes.dex") id) ",\n"
-         "        \"d8_release_dex\": " (file-size-json (cat dex-rel-dir "/classes.dex") id) ",\n"
+         "        \"d8_debug_dex\": " (dex-file-size-json (cat dex-dbg-dir "/classes.dex") id) ",\n"
+         "        \"d8_release_dex\": " (dex-file-size-json (cat dex-rel-dir "/classes.dex") id) ",\n"
          "        \"c11_clang_o2_app_link_stripped\": " (size-json sz-c-o2) ",\n"
          "        \"c11_clang_o2_full_stripped\": " (size-json sz-c-full-o2) ",\n"
          "        \"swiftc_osize_stripped\": " (size-json sz-sw-osz) "\n"
@@ -1204,17 +1207,71 @@
                                                        d8 android-jar clang quick)
                                  acc))))
 
-;; Fail closed if unzip cannot read the primary DEX or its header does not match its byte length.
-(def- extract-primary-dex ((apk str) (label str)) -> str (!exec !io)
-  (let* ((dex (must-exec (list "unzip" "-p" apk "classes.dex") (cat label " extract classes.dex")))
-         (n (len dex)))
-    (if (and (>= n 112) (equal (sub dex 0 4) "dex\n") (= (load-u32le dex 32) n))
-      dex
-      (error (cat label ": missing, duplicate, or invalid classes.dex")))))
+;; Compute Adler-32 over dex[i..n) for DEX header checksum validation.
+(def- adler32-loop ((s str) (i i64) (n i64) (a i64) (b i64)) -> i64
+  (if (>= i n)
+    (+ (* b 65536) a)
+    (let* ((a1 (mod (+ a (byte s i)) 65521))
+           (b1 (mod (+ b a1) 65521)))
+      (adler32-loop s (+ i 1) n a1 b1))))
+
+;; Check whether byte b is an ASCII decimal digit ('0'..'9').
+(def- digit-byte? ((b i64)) -> bool
+  (and (>= b 48) (<= b 57)))
+
+;; Verify a required non-empty 4-byte-aligned DEX table lies strictly within [112, n].
+(def- dex-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
+  (and (> cnt 0) (>= off 112) (= (mod off 4) 0) (<= (+ off (* cnt elem-bytes)) n)))
+
+;; Validate Android DEX magic, version digits, header invariants, Adler-32, and tables.
+(def- validate-dex-bytes ((dex str) (label str)) -> i64
+  (let ((n (len dex)))
+    (if (and (>= n 112)
+             (equal (sub dex 0 4) "dex\n")
+             (digit-byte? (byte dex 4))
+             (digit-byte? (byte dex 5))
+             (digit-byte? (byte dex 6))
+             (= (byte dex 7) 0)
+             (= (load-u32le dex 32) n)
+             (= (load-u32le dex 36) 112)
+             (= (load-u32le dex 40) 305419896)
+             (= (load-u32le dex 8) (adler32-loop dex 12 n 1 0)))
+      (let* ((map-off (load-u32le dex 52))
+             (map-ok (and (>= map-off 112) (= (mod map-off 4) 0) (<= (+ map-off 4) n)
+                          (let ((msz (load-u32le dex map-off)))
+                            (and (> msz 0) (<= (+ map-off 4 (* msz 12)) n)))))
+             (str-ok (dex-table-ok? (load-u32le dex 56) (load-u32le dex 60) 4 n))
+             (typ-ok (dex-table-ok? (load-u32le dex 64) (load-u32le dex 68) 4 n))
+             (cls-ok (dex-table-ok? (load-u32le dex 96) (load-u32le dex 100) 32 n))
+             (data-sz (load-u32le dex 104))
+             (data-off (load-u32le dex 108))
+             (data-ok (and (> data-sz 0) (>= data-off 112) (<= (+ data-off data-sz) n))))
+        (if (and map-ok str-ok typ-ok cls-ok data-ok)
+          0
+          (error (cat label ": invalid DEX section/map table layout"))))
+      (error (cat label ": invalid DEX magic, header, or Adler-32 checksum")))))
+
+;; Validate a standalone d8 classes.dex payload before formatting its raw and gzip-9 sizes.
+(def- dex-file-size-json ((path str) (label str)) -> str (!exec !fs-ro !io)
+  (let ((dex (read-file path)))
+    (validate-dex-bytes dex (cat label " " path))
+    (file-size-json path label)))
+
+;; Fail closed if unzip cannot read the primary DEX or DEX structural/dexdump checks fail.
+(def- extract-primary-dex ((apk str) (dexdump str) (tmp-dex str) (label str)) -> str (!exec !fs !io)
+  (let ((dex (must-exec (list "unzip" "-p" apk "classes.dex") (cat label " extract classes.dex"))))
+    (validate-dex-bytes dex (cat label " classes.dex"))
+    (if (not (equal dexdump ""))
+      (progn
+        (write-file tmp-dex dex)
+        (must-exec (list dexdump "-f" tmp-dex) (cat label " dexdump classes.dex"))
+        (must-exec (list "rm" "-f" tmp-dex) (cat label " rm tmp dex")))
+      0)
+    dex))
 
 ;; Measure one Gradle Android Compose project (wall + perf stat instructions:u + APK/DEX sizes).
 (def- bench-gradle-project ((id str) (kind str) (src str) (proj-dir str) (gradle str)
-                            (quick bool)) -> str (!exec !fs-ro !io)
+                            (dexdump str) (quick bool)) -> str (!exec !fs !fs-ro !io)
   (let* ((warm 1)
          (reps (if quick 2 5))
          (perf-r (if quick 1 5))
@@ -1231,7 +1288,7 @@
          (pf-dbg (measure-perf cleans (list dbg-argv) pf-file perf-r (cat id " perf assembleDebug")))
          (pf-rel (measure-perf cleans (list rel-argv) pf-file perf-r (cat id " perf assembleRelease")))
          (apk-size (file-bytes rel-apk id))
-         (dex (extract-primary-dex rel-apk id))
+         (dex (extract-primary-dex rel-apk dexdump (cat proj-dir "/validated_classes.dex") id))
          (dex-raw (len dex))
          (dex-gz9 (payload-gzip9-bytes dex (cat id " classes.dex")))
          (kotlin-lines (file-lines (kt-source-files (cat proj-dir "/app/src/main") id) 0)))
@@ -1301,21 +1358,23 @@
     (stage-hw-compose pf-gen ap-hw "AlienPicHandwritten" "com.comparator.alienpic.compose"
                       "com/comparator/alienpic/compose" "AlienPicComposeActivity"
                       "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt" sdk-dir)
-    (let* ((r1 (if (or (equal flt "") (equal flt "pulse_feed_generated_compose"))
+    (let* ((dd (cat sdk-dir "/build-tools/35.0.0/dexdump"))
+           (dexdump (if (and (sh/file-p dd) (sh/exec-p dd)) dd ""))
+           (r1 (if (or (equal flt "") (equal flt "pulse_feed_generated_compose"))
                  (list (bench-gradle-project "pulse_feed_generated_compose" "generated_compose"
-                                             "examples/touch/pulse_feed.aln" pf-gen gradle quick))
+                                             "examples/touch/pulse_feed.aln" pf-gen gradle dexdump quick))
                  nil))
            (r2 (if (or (equal flt "") (equal flt "pulse_feed_handwritten_compose"))
                  (list (bench-gradle-project "pulse_feed_handwritten_compose" "handwritten_compose"
-                                             "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt" pf-hw gradle quick))
+                                             "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt" pf-hw gradle dexdump quick))
                  nil))
            (r3 (if (or (equal flt "") (equal flt "alienpic_generated_compose"))
                  (list (bench-gradle-project "alienpic_generated_compose" "generated_compose"
-                                             "examples/alienpic/alienpic.aln" ap-gen gradle quick))
+                                             "examples/alienpic/alienpic.aln" ap-gen gradle dexdump quick))
                  nil))
            (r4 (if (or (equal flt "") (equal flt "alienpic_handwritten_compose"))
                  (list (bench-gradle-project "alienpic_handwritten_compose" "handwritten_compose"
-                                             "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt" ap-hw gradle quick))
+                                             "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt" ap-hw gradle dexdump quick))
                  nil))
            (all-r (append r1 (append r2 (append r3 r4)))))
       (if (null all-r)
@@ -1389,6 +1448,11 @@
                    (bench-linux-gradle work-dir bdir gradle sdk-dir "" (cliopts-quick opts))))
          (json (cat "{\n"
                     "  \"platform\": \"linux-x86_64\",\n"
+                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
+                    "  \"c11_aot_only\": true,\n"
+                    "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
+                    (if (cliopts-skip-gradle opts) ""
+                      "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
                     "  \"methodology\": \"Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
                     "  \"toolchains\": {\n"
                     "    \"clang\": " (json-str clang-ver) ",\n"
@@ -1430,6 +1494,9 @@
                                         d8 android-jar clang (cliopts-quick opts) nil))
          (json (cat "{\n"
                     "  \"platform\": \"linux-x86_64\",\n"
+                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
+                    "  \"c11_aot_only\": true,\n"
+                    "  \"c11_core_source_count\": " (str (len (core-oracle-aot-srcs))) ",\n"
                     "  \"methodology\": \"Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9 -n).\",\n"
                     "  \"toolchains\": {\n"
                     "    \"clang\": " (json-str clang-ver) ",\n"
@@ -1585,6 +1652,8 @@
                                           "-miphoneos-version-min=17.0" "-O1" ios-o lib-dbg)
                                     (append (ios-frameworks) (list "-o" bin-o1))))
                       bin-o1 fast-w fast-n (cat id " arm64 link -O1")))
+         ;; Note: _linked_release_o2 and _linked_release_os link the same Direct ARM64 .o against
+         ;; the same -Os UIKit archive (kept as separate v1 schema keys; link-time -O2/-Os is equivalent).
          (st-arm-o2 (measure-macho-release (list ios-o bin-o2)
                       (list (list emit-arm64 src ios-o "app" "ios" "wave3")
                             (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
@@ -1745,6 +1814,9 @@
                         " gz9=" (str (sizeinfo-gzip9-bytes sz-hw-osz)) ")")))
          (json (cat "{\n"
                     "  \"platform\": \"macos-arm64-iphoneos\",\n"
+                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
+                    "  \"c11_aot_only\": true,\n"
+                    "  \"strip_outside_timing\": true,\n"
                     "  \"zero_vm_symbols_audit_scope\": \"final-timed-release-links-before-strip\",\n"
                     "  \"cpu\": " (json-str cpu-brand) ",\n"
                     "  \"methodology\": \"Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip on the final timed release link via xcrun nm -U). Stripping occurs outside timing. Raw, __TEXT/__text (xcrun size -m), and gzip -9 -n sizes are measured on that stripped Mach-O executable (excluding demo assets).\",\n"
@@ -1783,6 +1855,9 @@
          (g-rows (bench-linux-gradle work-dir bdir gradle sdk-dir (cliopts-workload-filter opts) (cliopts-quick opts)))
          (json (cat "{\n"
                     "  \"platform\": \"linux-x86_64-android-gradle\",\n"
+                    "  \"quick\": " (if (cliopts-quick opts) "true" "false") ",\n"
+                    "  \"gradle_kotlin_in_process\": true,\n"
+                    "  \"gradle_kotlin_incremental\": false,\n"
                     "  \"methodology\": \"Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.\",\n"
                     "  \"toolchains\": {\n"
                     "    \"gradle\": " (json-str gradle-ver) ",\n"
@@ -1794,7 +1869,44 @@
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
 
-;; Exercise the measurement parsers without a device or external compiler.
+;; Push a 32-bit little-endian integer into a strbuf for self-check DEX fixtures.
+(def- push-u32le ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! sb (mod v 256))
+        (mod (/ v 256) 256))
+      (mod (/ v 65536) 256))
+    (mod (/ v 16777216) 256)))
+
+;; Append n zero bytes to a strbuf.
+(def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+  (if (<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (- n 1))))
+
+;; Push a sequence of 32-bit little-endian fields into a strbuf.
+(def- push-u32le-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-u32le-list (push-u32le sb (car xs)) (cdr xs))))
+
+;; Build a minimal structurally valid 160-byte DEX payload for self-check regressions.
+(def- make-valid-dex-fixture () -> str
+  (let* ((fields (list 160 112 305419896 0 0 144 1 112 1 112 0 0 0 0 0 0 1 112 48 112
+                       0 0 0 0 0 0 0 0 1 0 0 0))
+         (tail (strbuf-to-str (push-u32le-list (push-zeros (strbuf-new 160) 20) fields)))
+         (ck (adler32-loop tail 0 (len tail) 1 0))
+         (hdr (strbuf-to-str
+                (push-u32le
+                  (strbuf-push-byte!
+                    (strbuf-push-byte!
+                      (strbuf-push-byte!
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10) 48) 51) 53) 0)
+                  ck))))
+    (cat hdr tail)))
+
+;; Exercise the measurement parsers, symbol audit, and DEX validator without external SDKs.
 (def- self-check () -> i64 (!fs-ro !exec !io !try)
   (require-tool "awk")
   (let* ((good "12345,,instructions:u,100,100.00,,")
@@ -1803,32 +1915,51 @@
          (bad (xa-try (lambda () -> i64 (find-perf-insns-line (list scaled) scaled "fixture" 0))))
          (dec (xa-try (lambda () -> i64 (parse-dec "12 34"))))
          (absent (xa-try (lambda () -> i64 (verify-nm-symbols "" "fixture"))))
-         (dirty (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_vm_invoke\n" "fixture")))))
+         (dirty-vm (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_vm_invoke\n" "fixture"))))
+         (dirty-delta (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_bc_apply_delta\n" "fixture"))))
+         (dirty-tape (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_dev_tape_init\n" "fixture"))))
+         (dirty-objc (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 t -[AMUIKitHost hotReloadDiffWithBytecodeData:]\n" "fixture"))))
+         (valid-dex (make-valid-dex-fixture))
+         (bad-ver-dex (cat "dex\nBAD!" (sub valid-dex 8 (len valid-dex))))
+         (bad-ck-dex (cat (sub valid-dex 0 159) "X"))
+         (dex-bad-ver (xa-try (lambda () -> i64 (validate-dex-bytes bad-ver-dex "fixture"))))
+         (dex-bad-ck (xa-try (lambda () -> i64 (validate-dex-bytes bad-ck-dex "fixture")))))
     (if (and (= (find-perf-insns-line (list good) good "fixture" 0) 12345)
              (= (verify-nm-symbols "00000010 T _main\n" "fixture") 0)
+             (= (validate-dex-bytes valid-dex "fixture") 0)
              (eq (at dup 0) 'err) (eq (at bad 0) 'err) (eq (at dec 0) 'err)
-             (eq (at absent 0) 'err) (eq (at dirty 0) 'err))
+             (eq (at absent 0) 'err) (eq (at dirty-vm 0) 'err)
+             (eq (at dirty-delta 0) 'err) (eq (at dirty-tape 0) 'err)
+             (eq (at dirty-objc 0) 'err) (eq (at dex-bad-ver 0) 'err) (eq (at dex-bad-ck 0) 'err))
       (progn (print "[PASS] clean AOT parser fixtures") 0)
       (error "clean AOT parser fixture accepted invalid measurement output"))))
 
-;; Parse and run one timing or instruction-count mode.
+;; Check whether a CLI --mode value names a supported benchmark mode.
+(def- valid-mode? ((m str)) -> bool
+  (or (equal m "linux") (equal m "linux-perf") (equal m "linux-gradle") (equal m "macos-ios")))
+
+;; Parse and run one timing or instruction-count mode without leaking temp dirs on bad flags.
 (def- cli-run ((args (list str))) -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((parsed (parse-args args (make-cliopts "" "" "" "" "" nil nil)))
+         (mode (cliopts-mode parsed))
          (out (cliopts-out-path parsed))
          (bins (cliopts-bin-dir parsed))
-         (work (cliopts-work-dir parsed))
-         (opts (make-cliopts (cliopts-mode parsed) out
-                 (if (equal out "") "" (if (equal work "") (sh/mktemp-dir "clean_aot_bench") (sh/abs-path work)))
-                 (if (equal bins "") "" (sh/abs-path bins)) (cliopts-workload-filter parsed)
-                 (cliopts-quick parsed) (cliopts-skip-gradle parsed))))
+         (work (cliopts-work-dir parsed)))
     (cond
-      ((equal (cliopts-out-path opts) "")
+      ((equal out "")
        (progn (print-err "usage: bench_clean_aot_compile.aln --mode linux|linux-perf|linux-gradle|macos-ios --out FILE [--work DIR] [--bin-dir DIR] [--workload ID] [--quick] [--skip-gradle]") 2))
-      ((equal (cliopts-mode opts) "linux") (run-linux opts))
-      ((equal (cliopts-mode opts) "linux-perf") (run-linux-perf opts))
-      ((equal (cliopts-mode opts) "linux-gradle") (run-linux-gradle opts))
-      ((equal (cliopts-mode opts) "macos-ios") (run-macos-ios opts))
-      (t (progn (print-err (cat "unknown --mode: " (cliopts-mode opts))) 2)))))
+      ((not (valid-mode? mode))
+       (progn (print-err (cat "unknown --mode: " mode)) 2))
+      (t
+       (let ((opts (make-cliopts mode out
+                     (if (equal work "") (sh/mktemp-dir "clean_aot_bench") (sh/abs-path work))
+                     (if (equal bins "") "" (sh/abs-path bins)) (cliopts-workload-filter parsed)
+                     (cliopts-quick parsed) (cliopts-skip-gradle parsed))))
+         (cond
+           ((equal mode "linux") (run-linux opts))
+           ((equal mode "linux-perf") (run-linux-perf opts))
+           ((equal mode "linux-gradle") (run-linux-gradle opts))
+           (t (run-macos-ios opts))))))))
 
 ;; CLI entry point, including a fast parser regression test.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)

@@ -50,8 +50,10 @@
   (javac-bin str)
   (java-bin str)
   (gradle-bin str)
+  (gradle-home str)
   (kt-stdlib str)
   (sdk-dir str)
+  (dexdump-bin str)
   (clang-bin str)
   (perf-bin str)
   (emit-arm64 str)
@@ -269,6 +271,27 @@
   (if (null tools) 0
     (progn (require-host-tool (car tools)) (require-host-tools (cdr tools)))))
 
+;; Prepare an isolated GRADLE_USER_HOME sharing the offline dependency cache via symlink.
+(def- setup-gradle-home ((work-dir str) (home str)) -> str (!exec !fs-ro !io)
+  (let* ((base-gh (sh/getenv-or "GRADLE_USER_HOME" (cat home "/.gradle")))
+         (gh (cat work-dir "/gradle_user_home"))
+         (src-caches (cat base-gh "/caches"))
+         (dst-caches (cat gh "/caches")))
+    (must-exec-to 15 (list "mkdir" "-p" gh) "mkdir gradle_user_home")
+    (if (and (sh/exists-p src-caches) (not (sh/exists-p dst-caches)))
+      (must-exec-to 10 (list "ln" "-s" src-caches dst-caches) "symlink gradle caches")
+      "")
+    gh))
+
+;; Stop Gradle and Kotlin compiler daemons belonging solely to this probe's GRADLE_USER_HOME.
+(def- stop-gradle-daemons ((te ToolEnv)) -> i64 (!exec !io)
+  (run-exec-to 30 (list "env"
+                        (cat "JAVA_HOME=" (toolenv-java-home te))
+                        (cat "GRADLE_USER_HOME=" (toolenv-gradle-home te))
+                        (toolenv-gradle-bin te) "--stop"))
+  (run-exec-to 5 (list "sleep" "2"))
+  0)
+
 ;; Resolve JDK 21 home, Gradle, Kotlin stdlib, Android SDK, clang, perf, and emitters.
 (def- resolve-tools ((work-dir str) (bin-dir str)) -> ToolEnv (!exec !fs-ro !io)
   (let* ((home (sh/getenv-or "HOME" ""))
@@ -281,8 +304,20 @@
          (gradle (sh/getenv-or "GRADLE" (cat home "/.local/opt/gradle-8.11.1/bin/gradle")))
          (kt-stdlib (sh/getenv-or "KT_STDLIB" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
          (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
+         (dd-path (cat sdk-dir "/build-tools/35.0.0/dexdump"))
+         (dexdump (if (and (sh/file-p dd-path) (sh/exec-p dd-path)) dd-path ""))
          (clang (sh/getenv-or "CLANG" "clang"))
          (perf (if (sh/exists-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (_ (require-host-tools (list clang "timeout" "find" "unzip" "awk" "diff" "date" "sleep" "mktemp" "env" "rm" "mkdir" "ln")))
+         (_ (if (not (sh/exec-p gradle)) (error (cat "missing executable gradle: " gradle)) 0))
+         (_ (if (not (sh/exists-p kt-stdlib)) (error (cat "missing kotlin-stdlib.jar: " kt-stdlib)) 0))
+         (_ (if (not (sh/exists-p (cat sdk-dir "/platforms/android-35/android.jar")))
+              (error (cat "missing Android SDK 35: " sdk-dir))
+              0))
+         (_ (if (not (equal bin-dir ""))
+              (require-host-tools (list (cat bin-dir "/emit_arm64") (cat bin-dir "/emit_kotlin")))
+              0))
+         (gh (setup-gradle-home work-dir home))
          (bdir (if (not (equal bin-dir ""))
                  bin-dir
                  (let ((d (cat work-dir "/bins")))
@@ -294,14 +329,8 @@
                                           "--file" "examples/touch/emit_kotlin.aln" "--bin" (cat d "/emit_kotlin"))
                                  "build emit_kotlin")
                    d))))
-    (require-host-tools (list clang "timeout" "find" "unzip" "strings" "awk" "diff" "date" "sleep" "mktemp" "env" "rm" "mkdir"))
-    (if (not (sh/exists-p gradle)) (error (cat "missing gradle: " gradle)) nil)
-    (if (not (sh/exists-p kt-stdlib)) (error (cat "missing kotlin-stdlib.jar: " kt-stdlib)) nil)
-    (if (not (sh/exists-p (cat sdk-dir "/platforms/android-35/android.jar")))
-      (error (cat "missing Android SDK 35: " sdk-dir))
-      nil)
-    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle kt-stdlib sdk-dir
-                  clang perf (cat bdir "/emit_arm64") (cat bdir "/emit_kotlin"))))
+    (make-toolenv jh (cat jh "/bin/javac") (cat jh "/bin/java") gradle gh kt-stdlib sdk-dir
+                  dexdump clang perf (cat bdir "/emit_arm64") (cat bdir "/emit_kotlin"))))
 
 ;; Split newline-separated string into non-empty lines.
 (def- split-lines ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
@@ -319,10 +348,12 @@
     ((= (byte s i) d) (split-byte s d (+ i 1) n (+ i 1) (cons (sub s start i) acc)))
     (t (split-byte s d (+ i 1) n start acc))))
 
-;; Measure retired user-space instructions via /usr/bin/perf stat (returns 0 if perf absent).
+;; Measure retired user-space instructions via /usr/bin/perf stat (logs [SKIP] if perf absent).
 (def- perf-insns-u ((te ToolEnv) (secs i64) (argv (list str)) (pfile str) (label str)) -> i64 (!exec !fs-ro !io)
   (if (equal (toolenv-perf-bin te) "")
-    0
+    (progn
+      (print-err (cat "[SKIP] bench_clean_aot_edit: /usr/bin/perf unavailable, omitting instructions:u for " label))
+      0)
     (progn
       (must-exec-to 10 (list "rm" "-f" pfile) "rm perf csv")
       (must-exec-to secs (append (list "env" "LC_ALL=C" (toolenv-perf-bin te) "stat" "-x" "," "-e" "instructions:u" "-o" pfile "--") argv)
@@ -560,7 +591,8 @@
     (cat "{\n"
          "        \"kind\": \"full_clean_aot_rebuild_no_inc_cache\",\n"
          "        \"wall_us\": " (stat-json st) ",\n"
-         "        \"perf_instructions_u\": " (str ins) ",\n"
+         "        \"perf_stat_available\": " (if (equal (toolenv-perf-bin te) "") "false" "true") ",\n"
+         "        \"perf_instructions_u\": " (if (equal (toolenv-perf-bin te) "") "null" (str ins)) ",\n"
          "        \"android_arm64_obj_bytes\": " (str sz) "\n"
          "      }")))
 
@@ -599,10 +631,12 @@
          "    } finally { sess.close(); }\n"
          "  }\n}\n")))
 
-;; Run one Gradle command with JDK 21 JAVA_HOME, offline mode, and bounded daemon idle timeout.
+;; Run one Gradle command with JDK 21 JAVA_HOME, isolated GRADLE_USER_HOME, and offline mode.
 (def- run-gradle ((te ToolEnv) (proj str) (secs i64) (extra (list str)) (log-p str) (label str)) -> i64 (!exec !fs !io)
   (let* ((t0 (sys-time-ns))
-         (argv (append (list "env" (cat "JAVA_HOME=" (toolenv-java-home te))
+         (argv (append (list "env"
+                             (cat "JAVA_HOME=" (toolenv-java-home te))
+                             (cat "GRADLE_USER_HOME=" (toolenv-gradle-home te))
                              (toolenv-gradle-bin te) "-p" proj "--offline"
                              "-Dorg.gradle.daemon.idletimeout=180000")
                        extra))
@@ -614,6 +648,25 @@
       dt
       (error (cat "bench_clean_aot_edit: gradle " label " failed (rc=" (str rc) ", log=" log-p ")\n"
                   (execresult-stderr r))))))
+
+;; Lowercase ASCII letters in s for case-insensitive incremental fallback checks.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (lb (if (and (>= b 65) (<= b 90)) (+ b 32) b)))
+      (ascii-lower-loop s (+ i 1) n (strbuf-push-byte! sb lb)))))
+
+;; Convert ASCII uppercase letters to lowercase.
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; Return true if hay contains any needle from needles.
+(def- str-has-any ((hay str) (needles (list str))) -> bool
+  (cond
+    ((null needles) nil)
+    ((str-has hay (car needles)) t)
+    (t (str-has-any hay (cdr needles)))))
 
 ;; List files using real argument boundaries and NUL-separated output.
 (def- listed-files ((dir str) (glob str) (label str)) -> (list str) (!exec !io)
@@ -629,21 +682,49 @@
     (if (null (cdr files)) (car files)
       (error (cat label ": more than one report for this trial")))))
 
+;; Purely verify a Kotlin FILE build report proves true 1-file incremental compilation without fallback.
+(def- verify-kotlin-report-text ((txt str) (kt-path str) (label str) (rep-path str)) -> i64
+  (let* ((low (ascii-lower txt))
+         (need-src (cat "Source changes: Known(modified=[" kt-path "], removed=[], forDependencies=false)")))
+    (if (str-has-any low (list "not incremental" "non-incremental" "non incremental"
+                               "incremental compilation is not enabled"
+                               "incremental compilation failed"
+                               "fallback to non-incremental"
+                               "cannot be incremental" "ic is disabled"))
+      (error (cat "bench_clean_aot_edit: " label " report shows non-incremental compilation/fallback: " rep-path))
+      0)
+    (if (not (str-has txt need-src))
+      (error (cat "bench_clean_aot_edit: " label " report missing Known 1-file source change: " rep-path))
+      0)
+    (if (not (str-has txt "Classpath changes info passed from Gradle task: NoChanges"))
+      (error (cat "bench_clean_aot_edit: " label " report missing NoChanges classpath: " rep-path))
+      0)
+    (if (not (str-has (cat txt "\n") "Total compiler iteration: 1\n"))
+      (error (cat "bench_clean_aot_edit: " label " report missing single compiler iteration: " rep-path))
+      0)
+    (if (not (str-has txt "Incremental compilation in daemon:"))
+      (error (cat "bench_clean_aot_edit: " label " report missing Incremental compilation in daemon: " rep-path))
+      0)))
+
 ;; Check the current trial's Kotlin FILE report for one-file incremental compilation proof.
 (def- verify-kotlin-report ((rep-dir str) (kt-path str) (label str)) -> str (!exec !fs-ro !io)
   (let* ((newest (single-report rep-dir label))
-         (txt (read-file newest))
-         (need-src (cat "Source changes: Known(modified=[" kt-path "], removed=[], forDependencies=false)")))
-    (if (not (str-has txt need-src))
-      (error (cat "bench_clean_aot_edit: " label " report missing Known 1-file source change: " newest))
-      nil)
-    (if (not (str-has txt "Classpath changes info passed from Gradle task: NoChanges"))
-      (error (cat "bench_clean_aot_edit: " label " report missing NoChanges classpath: " newest))
-      nil)
-    (if (not (str-has (cat txt "\n") "Total compiler iteration: 1\n"))
-      (error (cat "bench_clean_aot_edit: " label " report missing single compiler iteration: " newest))
-      nil)
+         (txt (read-file newest)))
+    (verify-kotlin-report-text txt kt-path label newest)
     newest))
+
+;; Verify one assembleDebug --info trial log ran incremental dexBuilder with expected task counts.
+(def- verify-assemble-log-text ((log-txt str) (label str)) -> i64
+  (let ((low (ascii-lower log-txt)))
+    (if (str-has-any low (list "dex builder is incremental : false" "not incremental" "non-incremental"))
+      (error (cat "bench_clean_aot_edit: " label " log reports non-incremental build/dex"))
+      0)
+    (if (not (str-has log-txt "Dex builder is incremental : true"))
+      (error (cat "bench_clean_aot_edit: " label " did not run incremental dexBuilder"))
+      0)
+    (if (not (str-has log-txt "35 actionable tasks: 4 executed, 31 up-to-date"))
+      (error (cat "bench_clean_aot_edit: " label " unexpected assembleDebug task count"))
+      0)))
 
 ;; Extract integer after "Number of lines analyzed: " from a Kotlin build report.
 (def- extract-analyzed-lines ((rep-path str)) -> i64 (!exec !io)
@@ -666,24 +747,127 @@
            (bias (if (or (= (len text) 0) (= (byte text (- (len text) 1)) 10)) 1 0)))
       (source-line-count (cdr files) (+ acc (- (len parts) bias))))))
 
-;; Extract strings from every successfully read APK DEX payload.
-(def- dex-strings ((apk str) (entries (list str)) (label str) (acc (list str))) -> str (!exec !io)
-  (if (null entries) (join-sep (reverse acc) "\n")
-    (let ((dex (must-exec-to 20 (list "unzip" "-p" apk (car entries)) label)))
-      (if (and (>= (len dex) 112) (equal (sub dex 0 4) "dex\n"))
-        (dex-strings apk (cdr entries) label
-          (cons (must-exec-input-to 20 (list "strings" "-a") dex label) acc))
-        (error (cat label ": invalid DEX payload: " (car entries)))))))
+;; Read a 32-bit little-endian integer from bytes s at offset off.
+(def- load-u32le ((s str) (off i64)) -> i64
+  (+ (byte s off) (* 256 (byte s (+ off 1)))
+     (* 65536 (byte s (+ off 2))) (* 16777216 (byte s (+ off 3)))))
 
-;; Check the exact edited hex string and reject the original in all DEX payloads.
-(def- verify-apk-dex-hex ((apk str) (expect-hex str) (forbid-hex str) (label str)) -> i64 (!exec !io)
+;; Compute Adler-32 over s[i..n) for DEX header checksum validation.
+(def- adler32-loop ((s str) (i i64) (n i64) (a i64) (b i64)) -> i64
+  (if (>= i n)
+    (+ (* b 65536) a)
+    (let* ((a1 (mod (+ a (byte s i)) 65521))
+           (b1 (mod (+ b a1) 65521)))
+      (adler32-loop s (+ i 1) n a1 b1))))
+
+;; Check whether byte b is an ASCII decimal digit.
+(def- digit-byte? ((b i64)) -> bool
+  (and (>= b 48) (<= b 57)))
+
+;; Verify a required non-empty 4-byte-aligned DEX table lies within [112, n].
+(def- dex-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
+  (and (> cnt 0) (>= off 112) (= (mod off 4) 0) (<= (+ off (* cnt elem-bytes)) n)))
+
+;; Validate DEX magic, version digits, header invariants, Adler-32, and section tables.
+(def- validate-dex-bytes ((dex str) (label str)) -> i64
+  (let ((n (len dex)))
+    (if (and (>= n 112)
+             (equal (sub dex 0 4) "dex\n")
+             (digit-byte? (byte dex 4))
+             (digit-byte? (byte dex 5))
+             (digit-byte? (byte dex 6))
+             (= (byte dex 7) 0)
+             (= (load-u32le dex 32) n)
+             (= (load-u32le dex 36) 112)
+             (= (load-u32le dex 40) 305419896)
+             (= (load-u32le dex 8) (adler32-loop dex 12 n 1 0)))
+      (let* ((map-off (load-u32le dex 52))
+             (map-ok (and (>= map-off 112) (= (mod map-off 4) 0) (<= (+ map-off 4) n)
+                          (let ((msz (load-u32le dex map-off)))
+                            (and (> msz 0) (<= (+ map-off 4 (* msz 12)) n)))))
+             (str-ok (dex-table-ok? (load-u32le dex 56) (load-u32le dex 60) 4 n))
+             (typ-ok (dex-table-ok? (load-u32le dex 64) (load-u32le dex 68) 4 n))
+             (cls-ok (dex-table-ok? (load-u32le dex 96) (load-u32le dex 100) 32 n))
+             (data-sz (load-u32le dex 104))
+             (data-off (load-u32le dex 108))
+             (data-ok (and (> data-sz 0) (>= data-off 112) (<= (+ data-off data-sz) n))))
+        (if (and map-ok str-ok typ-ok cls-ok data-ok)
+          0
+          (error (cat label ": invalid DEX section/map table layout"))))
+      (error (cat label ": invalid DEX magic, header, or Adler-32 checksum")))))
+
+;; Skip a ULEB128 length prefix (up to 5 bytes) in a DEX string_data_item, or return -1.
+(def- skip-uleb128 ((dex str) (p i64) (n i64) (steps i64)) -> i64
+  (cond
+    ((or (>= p n) (>= steps 5)) -1)
+    ((< (byte dex p) 128) (+ p 1))
+    (t (skip-uleb128 dex (+ p 1) n (+ steps 1)))))
+
+;; Scan validated DEX string_ids entries for exact MUTF-8 match against needle.
+(def- dex-string-ids-loop ((dex str) (off i64) (cnt i64) (i i64) (n i64)
+                           (needle str) (nl i64) (b0 i64)) -> bool
+  (if (>= i cnt)
+    nil
+    (let ((sdoff (load-u32le dex (+ off (* i 4)))))
+      (if (or (< sdoff 112) (>= sdoff n))
+        (error "bench_clean_aot_edit: out-of-bounds DEX string_data_off")
+        (let ((p (skip-uleb128 dex sdoff n 0)))
+          (cond
+            ((< p 0)
+             (error "bench_clean_aot_edit: invalid DEX string_data ULEB128"))
+            ((and (< (+ p nl) n)
+                  (= (byte dex (+ p nl)) 0)
+                  (or (= nl 0) (= (byte dex p) b0))
+                  (equal (sub dex p (+ p nl)) needle))
+             t)
+            (t (dex-string-ids-loop dex off cnt (+ i 1) n needle nl b0))))))))
+
+;; Return true if a validated DEX payload contains needle in its string_ids table.
+(def- dex-has-string? ((dex str) (needle str)) -> bool
+  (let ((cnt (load-u32le dex 56))
+        (off (load-u32le dex 60))
+        (nl (len needle)))
+    (dex-string-ids-loop dex off cnt 0 (len dex) needle nl (if (> nl 0) (byte needle 0) 0))))
+
+;; Return true if a list of APK entry names includes primary classes.dex.
+(def- list-has-str? ((xs (list str)) (target str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) target) t)
+    (t (list-has-str? (cdr xs) target))))
+
+;; Validate every DEX entry (header + Adler-32 + optional dexdump) and scan string_ids tables.
+(def- scan-apk-dex-entries ((te ToolEnv) (apk str) (tmp-dir str) (entries (list str))
+                            (expect-hex str) (forbid-hex str) (label str)
+                            (found-exp bool) (found-forb bool)) -> (pair bool bool) (!exec !fs !io)
+  (if (null entries)
+    (cons found-exp found-forb)
+    (let* ((entry (car entries))
+           (dex (must-exec-to 20 (list "unzip" "-p" apk entry) (cat label " extract " entry)))
+           (_ (validate-dex-bytes dex (cat label " " entry)))
+           (_ (if (not (equal (toolenv-dexdump-bin te) ""))
+                (let ((tmp-dex (cat tmp-dir "/check_" entry)))
+                  (write-file tmp-dex dex)
+                  (must-exec-to 20 (list (toolenv-dexdump-bin te) "-f" tmp-dex) (cat label " dexdump " entry))
+                  (must-exec-to 10 (list "rm" "-f" tmp-dex) "rm tmp dex")
+                  0)
+                0))
+           (he (or found-exp (dex-has-string? dex expect-hex)))
+           (hf (or found-forb (dex-has-string? dex forbid-hex))))
+      (scan-apk-dex-entries te apk tmp-dir (cdr entries) expect-hex forbid-hex label he hf))))
+
+;; Require a valid primary classes.dex, validate all classes*.dex structures, and check string_ids.
+(def- verify-apk-dex-hex ((te ToolEnv) (apk str) (tmp-dir str)
+                          (expect-hex str) (forbid-hex str) (label str)) -> i64 (!exec !fs !io)
   (let* ((listing (must-exec-to 20 (list "unzip" "-Z1" apk) label))
          (names (must-exec-input-to 10 (list "awk" "/^classes([2-9]|[1-9][0-9]+)?[.]dex$/") listing label))
          (entries (split-lines names 0 (len names) 0 nil))
-         (_ (if (null entries) (error (cat "bench_clean_aot_edit: " label " has no classes*.dex in APK")) 0))
-         (all-s (cat "\n" (dex-strings apk entries label nil) "\n"))
-         (has-exp (str-has all-s (cat "\n" expect-hex "\n")))
-         (has-forb (str-has all-s (cat "\n" forbid-hex "\n"))))
+         (_ (if (not (list-has-str? entries "classes.dex"))
+              (error (cat "bench_clean_aot_edit: " label " missing primary classes.dex in APK"))
+              0))
+         (res (scan-apk-dex-entries te apk tmp-dir entries expect-hex forbid-hex label nil nil))
+         (has-exp (car res))
+         (has-forb (cdr res)))
     (if (and has-exp (not has-forb))
       0
       (error (cat "bench_clean_aot_edit: " label " APK dex check failed (expect=" expect-hex
@@ -696,9 +880,9 @@
              (list "awk" "/Incremental compilation in daemon:/ { print $5 \" \" $6; exit }" rep-path)
              "parse daemon ic time")))
 
-;; Run k alternating warm incremental Gradle trials for a given task (compileDebugKotlin or assembleDebug).
+;; Run k alternating warm incremental Gradle trials, verifying Kotlin and dex evidence on every trial.
 (def- gradle-inc-loop ((w EditWorkload) (te ToolEnv) (proj str) (kt-file str) (rep-dir str)
-                       (task str) (extra-flags (list str)) (secs i64) (k i64)
+                       (task str) (extra-flags (list str)) (check-dex bool) (secs i64) (k i64)
                        (expect-edit bool) (acc (list i64))) -> (list i64) (!exec !fs !fs-ro !io)
   (if (<= k 0) acc
     (let* ((cur (read-file kt-file))
@@ -713,9 +897,12 @@
                                (cat "-Pkotlin.build.report.file.output_dir=" report-dir)
                                task)
                          extra-flags))
-           (dt (run-gradle te proj secs args log-p (cat (editworkload-id w) " " task))))
-      (verify-kotlin-report report-dir kt-file (cat (editworkload-id w) " " task))
-      (gradle-inc-loop w te proj kt-file rep-dir task extra-flags secs (- k 1) (not expect-edit) (cons dt acc)))))
+           (dt (run-gradle te proj secs args log-p (cat (editworkload-id w) " " task " trial " (str k)))))
+      (verify-kotlin-report report-dir kt-file (cat (editworkload-id w) " " task " trial " (str k)))
+      (if check-dex
+        (verify-assemble-log-text (read-file log-p) (cat (editworkload-id w) " " task " trial " (str k)))
+        0)
+      (gradle-inc-loop w te proj kt-file rep-dir task extra-flags check-dex secs (- k 1) (not expect-edit) (cons dt acc)))))
 
 ;; Probe generated Kotlin 1-line edit under warm Gradle incremental compilation with full verification.
 (def- probe-kotlin-gradle ((w EditWorkload) (te ToolEnv) (opts ProbeOpts) (work-dir str) (edit-aln str)) -> str (!exec !fs !fs-ro !io)
@@ -768,13 +955,13 @@
          (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
                                    oracle-cls (editworkload-txt-orig w) (editworkload-txt-edit w))
                           (cat id " baseline JVM oracle")))
-         (_ (verify-apk-dex-hex apk (editworkload-kt-hex-orig w) (editworkload-kt-hex-edit w) (cat id " base APK")))
+         (_ (verify-apk-dex-hex te apk work-dir (editworkload-kt-hex-orig w) (editworkload-kt-hex-edit w) (cat id " base APK")))
          ;; Capture pre-edit epoch, sleep 2s so filesystem second-granularity mtime check is unambiguous.
          (base-epoch (parse-int (must-exec-to 10 (list "date" "+%s") "epoch")))
          (_ (must-exec-to 10 (list "sleep" "2") "mtime tick"))
          ;; Run timed incremental :app:compileDebugKotlin trials (odd reps ends on edited state).
          (reps (let ((r (probeopts-reps opts))) (if (= (mod r 2) 0) (+ r 1) r)))
-         (ck-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/compile") ":app:compileDebugKotlin" nil
+         (ck-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/compile") ":app:compileDebugKotlin" nil nil
                                     (probeopts-inc-timeout opts) reps t nil))
          (ck-stat (summarize-us ck-times))
          (updated-classes (count-updated-top-classes cls-pkg base-epoch))
@@ -790,20 +977,13 @@
                                               (cat "\"" (editworkload-kt-hex-orig w) "\"") 0)))
          (_ (run-gradle te proj (probeopts-inc-timeout opts) (list ":app:assembleDebug")
                         (cat work-dir "/" id "_gradle_reset.log") (cat id " reset assembleDebug")))
-         (ad-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/assemble") ":app:assembleDebug" (list "--info")
+         (ad-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/assemble") ":app:assembleDebug" (list "--info") t
                                     (probeopts-inc-timeout opts) reps t nil))
          (ad-stat (summarize-us ad-times))
-         (last-log (read-file (cat proj "/trial_1.log")))
-         (_ (if (not (str-has last-log "Dex builder is incremental : true"))
-              (error (cat id ": assembleDebug did not run incremental dexBuilder"))
-              nil))
-         (_ (if (not (str-has last-log "35 actionable tasks: 4 executed, 31 up-to-date"))
-              (error (cat id ": assembleDebug unexpected task count"))
-              nil))
          (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
                                    oracle-cls (editworkload-txt-edit w) (editworkload-txt-orig w))
                           (cat id " edited JVM oracle after assembleDebug")))
-         (_ (verify-apk-dex-hex apk (editworkload-kt-hex-edit w) (editworkload-kt-hex-orig w) (cat id " edit APK")))
+         (_ (verify-apk-dex-hex te apk work-dir (editworkload-kt-hex-edit w) (editworkload-kt-hex-orig w) (cat id " edit APK")))
          (last-rep (single-report (cat rep-dir "/assemble/1") "last assembleDebug report"))
          (analyzed-lines (extract-analyzed-lines last-rep))
          (daemon-ic-str (extract-daemon-ic-str last-rep)))
@@ -827,7 +1007,8 @@
          "        \"apk_dex_hex_verified\": true,\n"
          "        \"last_kotlin_daemon_ic_time\": " (json-str daemon-ic-str) ",\n"
          "        \"emit_kotlin_eject_us\": " (str emit-us) ",\n"
-         "        \"emit_kotlin_eject_perf_instructions_u\": " (str emit-ins) ",\n"
+         "        \"emit_kotlin_eject_perf_stat_available\": " (if (equal (toolenv-perf-bin te) "") "false" "true") ",\n"
+         "        \"emit_kotlin_eject_perf_instructions_u\": " (if (equal (toolenv-perf-bin te) "") "null" (str emit-ins)) ",\n"
          "        \"initial_warm_assemble_debug_us\": " (str init-us) ",\n"
          "        \"inc_compile_debug_kotlin_us\": " (stat-json ck-stat) ",\n"
          "        \"inc_assemble_debug_us\": " (stat-json ad-stat) ",\n"
@@ -861,42 +1042,135 @@
     (probe-all (cdr ws) te opts work-dir c11-bin
                (cons (probe-workload (car ws) te opts work-dir c11-bin) acc))))
 
-;; CLI entry point for bounded 1-line edit rebuild probe.
+;; Push a 32-bit little-endian integer into a strbuf for self-check DEX fixtures.
+(def- push-u32le ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! sb (mod v 256))
+        (mod (/ v 256) 256))
+      (mod (/ v 65536) 256))
+    (mod (/ v 16777216) 256)))
+
+;; Push a sequence of 32-bit little-endian values into a strbuf.
+(def- push-u32le-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-u32le-list (push-u32le sb (car xs)) (cdr xs))))
+
+;; Push n zero bytes into a strbuf.
+(def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+  (if (<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (- n 1))))
+
+;; Push a raw ASCII string into a strbuf byte by byte.
+(def- push-ascii-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (>= i n) sb (push-ascii-loop (strbuf-push-byte! sb (byte s i)) s (+ i 1) n)))
+
+;; Build a minimal valid 192-byte DEX fixture containing one string_ids entry for payload.
+(def- make-edit-dex-fixture ((payload str)) -> str
+  (let* ((pl (len payload))
+         (pad (- 32 (+ 2 pl)))
+         (fields (list 192 112 305419896 0 0 176 1 112 1 112 0 0 0 0 0 0 1 112 80 112
+                       144 0 0 0 0 0 0 0))
+         (tail (strbuf-to-str
+                 (push-u32le-list
+                   (push-zeros
+                     (strbuf-push-byte!
+                       (push-ascii-loop
+                         (strbuf-push-byte!
+                           (push-u32le-list (push-zeros (strbuf-new 192) 20) fields)
+                           pl)
+                         payload 0 pl)
+                       0)
+                     pad)
+                   (list 1 0 0 0))))
+         (ck (adler32-loop tail 0 (len tail) 1 0))
+         (hdr (strbuf-to-str
+                (push-u32le
+                  (strbuf-push-byte!
+                    (strbuf-push-byte!
+                      (strbuf-push-byte!
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10) 48) 51) 53) 0)
+                  ck))))
+    (cat hdr tail)))
+
+;; Exercise Kotlin report, assemble log, and DEX structure/string_ids validators offline.
+(def- edit-self-check () -> i64 (!io !try)
+  (let* ((kt "/tmp/Kernel.kt")
+         (good-rep (cat "Source changes: Known(modified=[" kt "], removed=[], forDependencies=false)\n"
+                        "Classpath changes info passed from Gradle task: NoChanges\n"
+                        "Total compiler iteration: 1\n"
+                        "Incremental compilation in daemon: 0.25 s\n"))
+         (bad-rep (cat "Not incremental compilation\n" good-rep))
+         (good-log "Dex builder is incremental : true\n35 actionable tasks: 4 executed, 31 up-to-date\n")
+         (bad-log "Dex builder is incremental : false\n35 actionable tasks: 4 executed, 31 up-to-date\n")
+         (dex (make-edit-dex-fixture "50756c736545646974"))
+         (bad-dex (cat "dex\nBAD!" (sub dex 8 (len dex))))
+         (bad-ck (cat (sub dex 0 191) "X"))
+         (r-bad-rep (xa-try (lambda () (verify-kotlin-report-text bad-rep kt "fx" "fx.txt"))))
+         (r-bad-log (xa-try (lambda () (verify-assemble-log-text bad-log "fx"))))
+         (r-bad-dex (xa-try (lambda () (validate-dex-bytes bad-dex "fx"))))
+         (r-bad-ck (xa-try (lambda () (validate-dex-bytes bad-ck "fx")))))
+    (if (and (= (verify-kotlin-report-text good-rep kt "fx" "fx.txt") 0)
+             (= (verify-assemble-log-text good-log "fx") 0)
+             (= (validate-dex-bytes dex "fx") 0)
+             (dex-has-string? dex "50756c736545646974")
+             (not (dex-has-string? dex "50756c736520"))
+             (eq (at r-bad-rep 0) 'err) (eq (at r-bad-log 0) 'err)
+             (eq (at r-bad-dex 0) 'err) (eq (at r-bad-ck 0) 'err))
+      (progn (print "[PASS] bench_clean_aot_edit self-check fixtures") 0)
+      (error "bench_clean_aot_edit: self-check fixture accepted invalid input"))))
+
+;; Run the full bounded edit probe and always stop the isolated Gradle/Kotlin daemons on exit.
+(def- run-edit-probe ((opts ProbeOpts)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((_ (if (and (<= 1 (probeopts-reps opts)) (<= (probeopts-reps opts) 49)
+                     (<= 1 (probeopts-init-timeout opts)) (<= (probeopts-init-timeout opts) 900)
+                     (<= 1 (probeopts-inc-timeout opts)) (<= (probeopts-inc-timeout opts) 900)) 0
+              (error "bench_clean_aot_edit: reps must be 1..49, timeouts 1..900 seconds")))
+         (raw-dir (probeopts-work-dir opts))
+         (work-dir
+           (cond
+             ((equal raw-dir "")
+              (trim-ws (must-exec-to 15 (list "mktemp" "-d") "make work directory")))
+             ((= (byte raw-dir 0) 47) raw-dir)
+             (t (let ((cwd (sh/cwd)))
+                  (if (null cwd) (error "bench_clean_aot_edit: cannot resolve current directory")
+                    (sh/path-join cwd raw-dir))))))
+         (_ (must-exec-to 15 (list "mkdir" "-p" work-dir) "mkdir work-dir"))
+         (te (resolve-tools work-dir (probeopts-bin-dir opts)))
+         (ws (filter-workloads (all-edit-workloads) (probeopts-workload opts) nil))
+         (_ (if (null ws) (error (cat "unknown --workload: " (probeopts-workload opts))) nil))
+         (res (xa-try
+                (lambda ()
+                  (let* ((load-start (trim-ws (read-file "/proc/loadavg")))
+                         (_ (print "=== Bounded Linux 1-Line Edit Rebuild Probe (AMDP + Direct ARM64 + Kotlin/Gradle IC) ==="))
+                         (c11-bin (build-c11-reload-verifier te work-dir))
+                         (rows (probe-all ws te opts work-dir c11-bin nil))
+                         (load-end (trim-ws (read-file "/proc/loadavg")))
+                         (json (cat "{\n"
+                                    "  \"schema\": \"alientouch.edit_rebuild_probe.v1\",\n"
+                                    "  \"platform\": \"linux-x86_64\",\n"
+                                    "  \"host_loadavg_start\": " (json-str load-start) ",\n"
+                                    "  \"host_loadavg_end\": " (json-str load-end) ",\n"
+                                    "  \"wall_time_caveat\": \"Treat wall samples under high shared loadavg as smoke measurements; rely on perf stat instructions:u (where single-process) and Kotlin build-report analyzed line counts for load-invariant work comparisons.\",\n"
+                                    "  \"workloads\": [\n" (join-sep rows ",\n") "\n  ]\n"
+                                    "}\n")))
+                    (write-file (probeopts-out-path opts) json)
+                    (print (cat "[PASS] wrote " (probeopts-out-path opts)))
+                    0)))))
+    (stop-gradle-daemons te)
+    (if (eq (at res 0) 'ok)
+      0
+      (error (cat "bench_clean_aot_edit: " (str (at res 1)))))))
+
+;; CLI entry point for bounded 1-line edit rebuild probe and offline self-check.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((opts (parse-cli (cdr (sys-argv))
-                 (make-probeopts "" "" "" "all" 5 180 90))))
-    (if (equal (probeopts-out-path opts) "")
-      (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N]") 2)
-      (let* ((_ (if (and (<= 1 (probeopts-reps opts)) (<= (probeopts-reps opts) 49)
-                         (<= 1 (probeopts-init-timeout opts)) (<= (probeopts-init-timeout opts) 900)
-                         (<= 1 (probeopts-inc-timeout opts)) (<= (probeopts-inc-timeout opts) 900)) 0
-                  (error "bench_clean_aot_edit: reps must be 1..49, timeouts 1..900 seconds")))
-             (raw-dir (probeopts-work-dir opts))
-             (work-dir
-               (cond
-                 ((equal raw-dir "")
-                  (trim-ws (must-exec-to 15 (list "mktemp" "-d") "make work directory")))
-                 ((= (byte raw-dir 0) 47) raw-dir)
-                 (t (let ((cwd (sh/cwd)))
-                      (if (null cwd) (error "bench_clean_aot_edit: cannot resolve current directory")
-                        (sh/path-join cwd raw-dir))))))
-             (_ (must-exec-to 15 (list "mkdir" "-p" work-dir) "mkdir work-dir"))
-             (te (resolve-tools work-dir (probeopts-bin-dir opts)))
-             (ws (filter-workloads (all-edit-workloads) (probeopts-workload opts) nil))
-             (_ (if (null ws) (error (cat "unknown --workload: " (probeopts-workload opts))) nil))
-             (load-start (trim-ws (read-file "/proc/loadavg")))
-             (_ (print "=== Bounded Linux 1-Line Edit Rebuild Probe (AMDP + Direct ARM64 + Kotlin/Gradle IC) ==="))
-             (c11-bin (build-c11-reload-verifier te work-dir))
-             (rows (probe-all ws te opts work-dir c11-bin nil))
-             (load-end (trim-ws (read-file "/proc/loadavg")))
-             (json (cat "{\n"
-                        "  \"schema\": \"alientouch.edit_rebuild_probe.v1\",\n"
-                        "  \"platform\": \"linux-x86_64\",\n"
-                        "  \"host_loadavg_start\": " (json-str load-start) ",\n"
-                        "  \"host_loadavg_end\": " (json-str load-end) ",\n"
-                        "  \"wall_time_caveat\": \"Treat wall samples under high shared loadavg as smoke measurements; rely on perf stat instructions:u (where single-process) and Kotlin build-report analyzed line counts for load-invariant work comparisons.\",\n"
-                        "  \"workloads\": [\n" (join-sep rows ",\n") "\n  ]\n"
-                        "}\n")))
-        (write-file (probeopts-out-path opts) json)
-        (print (cat "[PASS] wrote " (probeopts-out-path opts)))
-        0))))
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--self-check"))
+      (edit-self-check)
+      (let ((opts (parse-cli args (make-probeopts "" "" "" "all" 5 180 90))))
+        (if (equal (probeopts-out-path opts) "")
+          (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N]") 2)
+          (run-edit-probe opts))))))

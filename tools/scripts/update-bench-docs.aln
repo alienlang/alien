@@ -702,10 +702,11 @@
               nil)
             0))))))
 
-;; Sync the two Touch clean AOT size charts when the generator is present.
+;; Sync the two Touch clean AOT size charts, failing closed if the generator is absent.
 (def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln")))
-    (if (not (try-file-p script)) 0
+    (if (not (try-file-p script))
+      (progn (print-err (cat "ERROR: Touch clean AOT chart generator missing: " script)) 1)
       (let* ((local-ar (sh/path-join root "build/alien-run"))
              (ar (if (try-file-p local-ar) local-ar "alien-run"))
              (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
