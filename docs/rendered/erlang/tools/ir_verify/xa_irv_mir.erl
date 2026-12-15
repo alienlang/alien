@@ -2128,34 +2128,37 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, St, Wmask) ->
                                                 al_truthy(xav_amir_fx_has_p(Aux, xav_i2(Ins))) andalso
                                                 al_truthy(xav_amir_fx_has_p(Aux, xav_i3(Ins)))) of
                                                 true -> (Fx0 bor xav_bitm(xav_i2(Ins)));
-                                                false -> case ((Op =:= 14) andalso
-                                                    ((xav_i3(Ins) band 7) =:= 0) andalso
-                                                    al_truthy(xav_amir_fx_has_p(Aux, xav_i2(Ins)))) of
+                                                false -> case ((Op =:= 61) andalso al_truthy(xav_amir_fx_has_p(Aux, xav_i1(Ins)))) of
                                                     true -> (Fx0 bor xav_bitm(xav_i1(Ins)));
-                                                    false -> case ((Op =:= 148) andalso
-                                                        ((xav_i5(Ins) band 7) =:= 0) andalso
-                                                        al_truthy(xav_amir_fx_has_p(Aux, xav_i2(Ins))) andalso
-                                                        (((xav_i4(Ins) =:= 3) andalso
-                                                                (not al_truthy(xav_amir_adr_reg_p(xav_i3(Ins), Amask, Aux, Fpm, Cd)))) orelse
-                                                            al_truthy(xav_amir_fx_has_p(Aux, xav_i3(Ins))))) of
+                                                    false -> case ((Op =:= 14) andalso
+                                                        ((xav_i3(Ins) band 7) =:= 0) andalso
+                                                        al_truthy(xav_amir_fx_has_p(Aux, xav_i2(Ins)))) of
                                                         true -> (Fx0 bor xav_bitm(xav_i1(Ins)));
-                                                        false -> case ((Op =:= 12) andalso
-                                                            (xav_i2(Ins) =:= 8) andalso
-                                                            (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
-                                                            (al_car(PrevIns) =:= 35) andalso
-                                                            (xav_i1(PrevIns) =:= xav_i1(Ins)) andalso
-                                                            (xav_i2(PrevIns) =:= 8) andalso
-                                                            al_truthy(xav_amir_hdr_has_p(PrevAux, xav_i1(Ins)))) of
+                                                        false -> case ((Op =:= 148) andalso
+                                                            ((xav_i5(Ins) band 7) =:= 0) andalso
+                                                            al_truthy(xav_amir_fx_has_p(Aux, xav_i2(Ins))) andalso
+                                                            (((xav_i4(Ins) =:= 3) andalso
+                                                                    (not al_truthy(xav_amir_adr_reg_p(xav_i3(Ins), Amask, Aux, Fpm, Cd)))) orelse
+                                                                al_truthy(xav_amir_fx_has_p(Aux, xav_i3(Ins))))) of
                                                             true -> (Fx0 bor xav_bitm(xav_i1(Ins)));
-                                                            false -> case ((Op =:= 14) andalso
-                                                                (xav_i3(Ins) =:= -8) andalso
+                                                            false -> case ((Op =:= 12) andalso
+                                                                (xav_i2(Ins) =:= 8) andalso
                                                                 (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
                                                                 (al_car(PrevIns) =:= 35) andalso
-                                                                (xav_i1(PrevIns) =:= xav_i2(Ins)) andalso
+                                                                (xav_i1(PrevIns) =:= xav_i1(Ins)) andalso
                                                                 (xav_i2(PrevIns) =:= 8) andalso
-                                                                al_truthy(xav_amir_hdr_has_p(PrevAux, xav_i2(Ins)))) of
+                                                                al_truthy(xav_amir_hdr_has_p(PrevAux, xav_i1(Ins)))) of
                                                                 true -> (Fx0 bor xav_bitm(xav_i1(Ins)));
-                                                                false -> Fx0
+                                                                false -> case ((Op =:= 14) andalso
+                                                                    (xav_i3(Ins) =:= -8) andalso
+                                                                    (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
+                                                                    (al_car(PrevIns) =:= 35) andalso
+                                                                    (xav_i1(PrevIns) =:= xav_i2(Ins)) andalso
+                                                                    (xav_i2(PrevIns) =:= 8) andalso
+                                                                    al_truthy(xav_amir_hdr_has_p(PrevAux, xav_i2(Ins)))) of
+                                                                    true -> (Fx0 bor xav_bitm(xav_i1(Ins)));
+                                                                    false -> Fx0
+                                                                end
                                                             end
                                                         end
                                                     end
