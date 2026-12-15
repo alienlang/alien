@@ -562,7 +562,7 @@ export function xaAirRaLivWlLoop(q: unknown, inWl: unknown, blks: unknown, nblks
 }
 
 /** Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs. */
-export function xaAirRaLivBmScanUses(opnds: unknown, defBm: unknown, useBm: unknown): unknown {
+export function xaAirRaLivBmScanUses(opnds: unknown, defBm: bigint, useBm: bigint): bigint {
   if ((opnds === null)) {
     return useBm;
   } else if ((useBm < 0n)) {
@@ -583,7 +583,7 @@ export function xaAirRaLivBmScanUses(opnds: unknown, defBm: unknown, useBm: unkn
 }
 
 /** Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs. */
-export function xaAirRaLivBmScanDefs(opnds: unknown, defBm: unknown): unknown {
+export function xaAirRaLivBmScanDefs(opnds: unknown, defBm: bigint): bigint {
   if ((opnds === null)) {
     return defBm;
   } else {
@@ -597,7 +597,7 @@ export function xaAirRaLivBmScanDefs(opnds: unknown, defBm: unknown): unknown {
 }
 
 /** Scans one block's instructions into `(use-bm def-bm has-arena)` bitmasks, returning `nil` if any vreg ID >= 60. */
-export function xaAirRaLivBmBlkUdInsts(minsts: unknown, i: unknown, n: unknown, useBm: unknown, defBm: unknown, hasA: unknown): unknown {
+export function xaAirRaLivBmBlkUdInsts(minsts: readonly unknown[], i: bigint, n: bigint, useBm: bigint, defBm: bigint, hasA: unknown): unknown {
   if ((i >= n)) {
     return [useBm, defBm, hasA];
   } else {
@@ -618,7 +618,7 @@ export function xaAirRaLivBmBlkUdInsts(minsts: unknown, i: unknown, n: unknown, 
 }
 
 /** Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path. */
-export function xaAirRaLivBmEcSrcs(pairs: unknown, acc: unknown): unknown {
+export function xaAirRaLivBmEcSrcs(pairs: unknown, acc: bigint): bigint {
   if ((pairs === null)) {
     return acc;
   } else {
@@ -734,7 +734,7 @@ export function xaAirRaLivStWl(bs: unknown, nblks: unknown): unknown {
  */
 // local
 /** @unique st: !i64-vec, -> !i64-vec */
-function xaAirRaLivBmOut(succs: unknown, n: unknown, paramVec: unknown, ecMap: unknown, acc: unknown, st: bigint[]): bigint[] {
+function xaAirRaLivBmOut(succs: unknown, n: bigint, paramVec: readonly unknown[], ecMap: unknown, acc: bigint, st: bigint[]): bigint[] {
   if ((succs === null)) {
     return i64VecSet(st, al_wrap((3n * n)), acc);
   } else {
@@ -841,7 +841,7 @@ export function xaAirRaLivVregsLimOkP(vregs: unknown, i: unknown, n: unknown, li
  * 2-word (120-bit) bitmask liveness helpers for functions with 61..120 vregs.
  * Scans instruction use operands into a 2-word `(lo . hi)` use bitmask, skipping vregs already defined in the block.
  */
-export function xaAirRaLivBm2ScanUses(opnds: unknown, d0: unknown, d1: unknown, u0: unknown, u1: unknown): unknown {
+export function xaAirRaLivBm2ScanUses(opnds: unknown, d0: bigint, d1: bigint, u0: bigint, u1: bigint): unknown {
   if ((opnds === null)) {
     return cons(u0, u1);
   } else {
@@ -859,7 +859,7 @@ export function xaAirRaLivBm2ScanUses(opnds: unknown, d0: unknown, d1: unknown, 
 }
 
 /** Scans instruction def operands into a 2-word `(lo . hi)` def bitmask. */
-export function xaAirRaLivBm2ScanDefs(opnds: unknown, d0: unknown, d1: unknown): unknown {
+export function xaAirRaLivBm2ScanDefs(opnds: unknown, d0: bigint, d1: bigint): unknown {
   if ((opnds === null)) {
     return cons(d0, d1);
   } else {
@@ -875,7 +875,7 @@ export function xaAirRaLivBm2ScanDefs(opnds: unknown, d0: unknown, d1: unknown):
 }
 
 /** Computes 2-word `(use-pair def-pair has-arena)` for one block's instructions. */
-export function xaAirRaLivBm2BlkUd(minsts: unknown, i: unknown, n: unknown, u0: unknown, u1: unknown, d0: unknown, d1: unknown, hasA: unknown): unknown {
+export function xaAirRaLivBm2BlkUd(minsts: readonly unknown[], i: bigint, n: bigint, u0: bigint, u1: bigint, d0: bigint, d1: bigint, hasA: unknown): unknown {
   if ((i >= n)) {
     return [cons(u0, u1), cons(d0, d1), hasA];
   } else {
@@ -896,7 +896,7 @@ export function xaAirRaLivBm2BlkUd(minsts: unknown, i: unknown, n: unknown, u0: 
 }
 
 /** Encodes a list of vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range. */
-export function xaAirRaBm2FromList(xs: unknown, w0: unknown, w1: unknown): unknown {
+export function xaAirRaBm2FromList(xs: unknown, w0: bigint, w1: bigint): unknown {
   if ((xs === null)) {
     return cons(w0, w1);
   } else {
@@ -912,7 +912,7 @@ export function xaAirRaBm2FromList(xs: unknown, w0: unknown, w1: unknown): unkno
 }
 
 /** Encodes edge-copy source vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range. */
-export function xaAirRaLivBm2EcSrcs(pairs: unknown, w0: unknown, w1: unknown): unknown {
+export function xaAirRaLivBm2EcSrcs(pairs: unknown, w0: bigint, w1: bigint): unknown {
   if ((pairs === null)) {
     return cons(w0, w1);
   } else {
@@ -990,7 +990,7 @@ export function xaAirRaLivBm2Precompute(blks: unknown, i: unknown, nblks: unknow
  */
 // local
 /** @unique st: !i64-vec, -> !i64-vec */
-function xaAirRaLivBm2Out(succs: unknown, n: unknown, paramVec: unknown, ecMap: unknown, a0: unknown, a1: unknown, st: bigint[]): bigint[] {
+function xaAirRaLivBm2Out(succs: unknown, n: bigint, paramVec: readonly unknown[], ecMap: unknown, a0: bigint, a1: bigint, st: bigint[]): bigint[] {
   if ((succs === null)) {
     return i64VecSet(i64VecSet(st, al_wrap((5n * n)), a0), al_wrap((al_wrap((5n * n)) + 1n)), a1);
   } else {
@@ -1088,7 +1088,7 @@ export function xaAirRaLivBm2Decode(st: unknown, base: unknown, i: unknown, n: u
  * 4-word (240-bit) bitmask liveness helpers for functions with 121..240 vregs (zero inner loops).
  * Scans use operands into a 4-word `(vec u0 u1 u2 u3)` bitmask, skipping vregs already defined in the block.
  */
-export function xaAirRaLivBm4ScanUses(opnds: unknown, d0: unknown, d1: unknown, d2: unknown, d3: unknown, u0: unknown, u1: unknown, u2: unknown, u3: unknown): unknown {
+export function xaAirRaLivBm4ScanUses(opnds: unknown, d0: bigint, d1: bigint, d2: bigint, d3: bigint, u0: bigint, u1: bigint, u2: bigint, u3: bigint): unknown {
   if ((opnds === null)) {
     return [u0, u1, u2, u3];
   } else {
@@ -1114,7 +1114,7 @@ export function xaAirRaLivBm4ScanUses(opnds: unknown, d0: unknown, d1: unknown, 
 }
 
 /** Scans def operands into a 4-word `(vec d0 d1 d2 d3)` bitmask. */
-export function xaAirRaLivBm4ScanDefs(opnds: unknown, d0: unknown, d1: unknown, d2: unknown, d3: unknown): unknown {
+export function xaAirRaLivBm4ScanDefs(opnds: unknown, d0: bigint, d1: bigint, d2: bigint, d3: bigint): unknown {
   if ((opnds === null)) {
     return [d0, d1, d2, d3];
   } else {
@@ -1136,7 +1136,7 @@ export function xaAirRaLivBm4ScanDefs(opnds: unknown, d0: unknown, d1: unknown, 
 }
 
 /** Computes 4-word `(use-vec def-vec has-arena)` for one block's instructions. */
-export function xaAirRaLivBm4BlkUd(minsts: unknown, i: unknown, n: unknown, u0: unknown, u1: unknown, u2: unknown, u3: unknown, d0: unknown, d1: unknown, d2: unknown, d3: unknown, hasA: unknown): unknown {
+export function xaAirRaLivBm4BlkUd(minsts: readonly unknown[], i: bigint, n: bigint, u0: bigint, u1: bigint, u2: bigint, u3: bigint, d0: bigint, d1: bigint, d2: bigint, d3: bigint, hasA: unknown): unknown {
   if ((i >= n)) {
     return [[u0, u1, u2, u3], [d0, d1, d2, d3], hasA];
   } else {
@@ -1157,7 +1157,7 @@ export function xaAirRaLivBm4BlkUd(minsts: unknown, i: unknown, n: unknown, u0: 
 }
 
 /** Encodes integer IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range. */
-export function xaAirRaBm4FromList(xs: unknown, w0: unknown, w1: unknown, w2: unknown, w3: unknown): unknown {
+export function xaAirRaBm4FromList(xs: unknown, w0: bigint, w1: bigint, w2: bigint, w3: bigint): unknown {
   if ((xs === null)) {
     return [w0, w1, w2, w3];
   } else {
@@ -1179,7 +1179,7 @@ export function xaAirRaBm4FromList(xs: unknown, w0: unknown, w1: unknown, w2: un
 }
 
 /** Encodes edge-copy source vreg IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range. */
-export function xaAirRaLivBm4EcSrcs(pairs: unknown, w0: unknown, w1: unknown, w2: unknown, w3: unknown): unknown {
+export function xaAirRaLivBm4EcSrcs(pairs: unknown, w0: bigint, w1: bigint, w2: bigint, w3: bigint): unknown {
   if ((pairs === null)) {
     return [w0, w1, w2, w3];
   } else {
@@ -1272,7 +1272,7 @@ export function xaAirRaLivBm4Precompute(blks: unknown, i: unknown, nblks: unknow
  */
 // local
 /** @unique st: !i64-vec, -> !i64-vec */
-function xaAirRaLivBm4Out(succs: unknown, n: unknown, paramVec: unknown, ecMap: unknown, a0: unknown, a1: unknown, a2: unknown, a3: unknown, st: bigint[]): bigint[] {
+function xaAirRaLivBm4Out(succs: unknown, n: bigint, paramVec: readonly unknown[], ecMap: unknown, a0: bigint, a1: bigint, a2: bigint, a3: bigint, st: bigint[]): bigint[] {
   if ((succs === null)) {
     const x = al_wrap((9n * n));
     return i64VecSet(
@@ -3759,7 +3759,7 @@ export function xaAirRaCcRoots(cand: unknown, candL: unknown, dlist: unknown, n:
 }
 
 /** Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half). */
-export function xaAirRaStLevel(v: unknown, half: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaAirRaStLevel(v: readonly unknown[], half: bigint, i: bigint, n: bigint, acc: unknown): unknown {
   if ((al_wrap((i + half)) >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -3768,7 +3768,7 @@ export function xaAirRaStLevel(v: unknown, half: unknown, i: unknown, n: unknown
 }
 
 /** Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty. */
-export function xaAirRaStBuildLoop(prev: unknown, half: unknown, acc: unknown): unknown {
+export function xaAirRaStBuildLoop(prev: readonly unknown[], half: bigint, acc: unknown): unknown {
   if ((half >= al_len(prev))) {
     return reverse(acc);
   } else {
@@ -3783,7 +3783,7 @@ export function xaAirRaStBuild(v: unknown): unknown {
 }
 
 /** floor(log2 n) for n >= 1. */
-export function xaAirRaIlog2(n: unknown, acc: unknown): unknown {
+export function xaAirRaIlog2(n: bigint, acc: bigint): bigint {
   if ((n <= 1n)) {
     return acc;
   } else {
@@ -3795,7 +3795,7 @@ export function xaAirRaIlog2(n: unknown, acc: unknown): unknown {
  * OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows,
  * fast-pathing lengths 1 and 2 without computing ilog2.
  */
-export function xaAirRaStQuery(st: unknown, lo: unknown, hi: unknown): unknown {
+export function xaAirRaStQuery(st: readonly unknown[], lo: bigint, hi: bigint): bigint {
   const d = al_wrap((hi - lo));
   if ((d === 1n)) {
     return al_vec_ref(al_vec_ref(st, 0n), lo);
@@ -3839,17 +3839,18 @@ export function xaAirRaXqPosMasks(ipv: unknown, k: unknown, n: unknown, cspV: un
 
 /**
  * Fills the next-position table in place for positions `p..maxp`: `nv[p]` is the index of the first interesting
- * position of `ipv` above `p`.
+ * position of `ipv` above `p`, caching `np = ipv[k]` (or `maxp + 1` when `k >= n`) in an unboxed `i64`.
  */
 // local
 /** @unique nv: !i64-vec, -> !i64-vec */
-function xaAirRaXqNextFill(nv: bigint[], ipv: unknown, n: unknown, k: unknown, p: unknown, maxp: unknown): bigint[] {
+function xaAirRaXqNextFill(nv: bigint[], ipv: readonly unknown[], n: bigint, k: bigint, np: bigint, p: bigint, maxp: bigint): bigint[] {
   if ((p > maxp)) {
     return nv;
-  } else if (((k < n) && (al_vec_ref(ipv, k) <= p))) {
-    return xaAirRaXqNextFill(nv, ipv, n, al_wrap((k + 1n)), p, maxp);
+  } else if ((np <= p)) {
+    const k1 = al_wrap((k + 1n));
+    return xaAirRaXqNextFill(nv, ipv, n, k1, ((k1 < n) ? al_vec_ref(ipv, k1) : al_wrap((maxp + 1n))), p, maxp);
   } else {
-    return xaAirRaXqNextFill(i64VecSet(nv, p, k), ipv, n, k, al_wrap((p + 1n)), maxp);
+    return xaAirRaXqNextFill(i64VecSet(nv, p, k), ipv, n, k, np, al_wrap((p + 1n)), maxp);
   }
 }
 
@@ -3870,7 +3871,8 @@ export function xaAirRaXqContext(xpc: unknown, clobMap: unknown, target: unknown
   );
   const cspV = al_vec_ref(clobMap, 1n);
   const caller = xaAirRaTgtCallerMask(target);
-  const nextV = xaAirRaXqNextFill(new Array(al_idx(((maxp < 0n) ? 0n : al_wrap((maxp + 1n))))).fill(0n), ipv, n, 0n, 0n, maxp);
+  const np0 = ((0n < n) ? al_vec_ref(ipv, 0n) : al_wrap((maxp + 1n)));
+  const nextV = xaAirRaXqNextFill(new Array(al_idx(((maxp < 0n) ? 0n : al_wrap((maxp + 1n))))).fill(0n), ipv, n, 0n, np0, 0n, maxp);
   if ((al_len(xaAirRaTgtRegNames(target)) <= 56n)) {
     return [
       ipv,
@@ -3893,7 +3895,7 @@ export function xaAirRaXqContext(xpc: unknown, clobMap: unknown, target: unknown
 }
 
 /** Queries the packed `(mask << 4) | kind` sparse table over ascending live ranges, accumulating OR in `acc`. */
-export function xaAirRaXqRangesPacked(rs: unknown, nv: unknown, pt: unknown, acc: unknown): unknown {
+export function xaAirRaXqRangesPacked(rs: unknown, nv: bigint[], pt: readonly unknown[], acc: bigint): unknown {
   if ((rs === null)) {
     if ((acc === 0n)) {
       return null;
@@ -3918,7 +3920,7 @@ export function xaAirRaXqRangesPacked(rs: unknown, nv: unknown, pt: unknown, acc
  * Queries the kinds and clobber mask strictly inside the live ranges; returns `(bits . mask)` or nil.
  * When `mt` is nil, `kt` is a single packed `(mask << 4) | kind` sparse table.
  */
-export function xaAirRaXqRanges(rs: unknown, nv: unknown, kt: unknown, mt: unknown, bits: unknown, mask: unknown): unknown {
+export function xaAirRaXqRanges(rs: unknown, nv: bigint[], kt: readonly unknown[], mt: unknown, bits: bigint, mask: bigint): unknown {
   if ((mt === null)) {
     if ((pairp(rs) && (tail(rs) === null))) {
       const r0 = head(rs);
@@ -3976,7 +3978,7 @@ export function xaAirRaXqCsps(rs: unknown, cv: unknown, acc: unknown): unknown {
 }
 
 /** Prepends the positions `cv[k..]` below `hi`. */
-export function xaAirRaXqCspsScan(cv: unknown, k: unknown, hi: unknown, acc: unknown): unknown {
+export function xaAirRaXqCspsScan(cv: readonly unknown[], k: bigint, hi: bigint, acc: unknown): unknown {
   if (((k >= al_len(cv)) || (al_vec_ref(cv, k) >= hi))) {
     return acc;
   } else {

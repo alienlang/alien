@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 194 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 199 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_opt_size_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_kv_code/2, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_parse_tparams_ord_loop/5, xa_hdr_effparams_only/2, xa_decl_name_bad_p/1, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_hdr_kw_class/1, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_mac_assoc_arity/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_tparam_shadowed_p/3, xa_all_tparams_type_p/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_validate_app/9, xa_norm_type_validate_rec/9, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_own_tparam_p/2, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2]).
+-export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_opt_size_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_kv_pos/2, xa_kv_code/2, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_parse_tparams_ord_loop/5, xa_hdr_effparams_only/2, xa_decl_name_bad_p/1, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_hdr_kw_class/1, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_mac_assoc_arity/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_tparam_shadowed_p/3, xa_all_tparams_type_p/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_validate_app/9, xa_norm_type_validate_rec/9, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_own_tparam_p/2, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret_other/2, xa_typ_builtin_ret/2]).
 -export_type([xa_comp_ana_str_list/0, xa_comp_ana_str_pair/0, xa_comp_ana_pair_list/2]).
 
 %% List of strings used in compiler-analysis symbol and binding passes.
@@ -792,20 +792,24 @@ xa_fixnum_fits(N) ->
     ((not is_float(N)) andalso (N >= -1152921504606846976) andalso (N =< 1152921504606846975)).
 
 %% Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
-%% Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
-% -spec xa_kv_code(any(), any()) -> integer().
-xa_kv_code(K, Tbl) ->
+%% Safe zero-allocation flat-table lookup returning the value-start byte offset in `tbl` (or `-1` on miss/invalid key).
+% -spec xa_kv_pos(any(), any()) -> integer().
+xa_kv_pos(K, Tbl) ->
     case ((not is_list(K)) orelse
         (al_len(K) =:= 0) orelse
         (string_find(K, " ", 0) >= 0) orelse
         (string_find(K, ":", 0) >= 0)) of
+        true -> -1;
+        false -> xa_tbl_find(Tbl, K, al_len(K), 1)
+    end.
+
+%% Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
+% -spec xa_kv_code(any(), any()) -> integer().
+xa_kv_code(K, Tbl) ->
+    P0 = xa_kv_pos(K, Tbl),
+    case (P0 < 0) of
         true -> 0;
-        false ->
-            P0 = xa_tbl_find(Tbl, K, al_len(K), 1),
-            case (P0 < 0) of
-                true -> 0;
-                false -> al_at(Tbl, P0)
-            end
+        false -> al_at(Tbl, P0)
     end.
 
 %% Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
@@ -3339,120 +3343,118 @@ xa_typ_struct_all_i64_p(St, Mod) ->
     end.
 
 %% Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
+%% True when 1-byte arity code `c` (`0`..`6`, or `a` for `{1, 2}`) matches `argc` (exact `equal`, safe for any value).
+% local
+% -spec xa_typ_arity_ok_p(integer(), any()) -> any().
+xa_typ_arity_ok_p(C, Argc) ->
+    case C of
+        48 -> (Argc =:= 0);
+        49 -> (Argc =:= 1);
+        50 -> (Argc =:= 2);
+        51 -> (Argc =:= 3);
+        52 -> (Argc =:= 4);
+        53 -> (Argc =:= 5);
+        54 -> (Argc =:= 6);
+        97 -> ((Argc =:= 1) orelse (Argc =:= 2));
+        _ -> nil
+    end.
+
 xa_typ_builtin_ret_fix(Hname, Argc) ->
-    case (Argc =:= 0) of
-        true -> case ((Hname =:= "ffi-null-ptr") orelse (Hname =:= "sys-wall-seconds")) of
+    case ((Argc =:= 2) andalso al_truthy(xa_word_pure2_p(Hname))) of
+        true -> 1;
+        false -> case al_truthy(xa_typ_arity_ok_p(
+            xa_kv_code(
+                Hname,
+                " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 "
+            ),
+            Argc
+        )) of
             true -> 1;
             false -> 0
-        end;
-        false -> case (Argc =:= 1) of
-            true -> case al_truthy(xa_str_in(
-                Hname,
-                ["fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "ext-bytes-len", "mut-bytes-len", "i64-popcnt", "i64-ctz", "i64-clz"]
-            )) of
-                true -> 1;
-                false -> 0
-            end;
-            false -> case (Argc =:= 2) of
-                true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
-                    al_truthy(xa_str_in(
-                        Hname,
-                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-crc32c", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put", "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at", "mut-bytes-u8-at", "mut-bytes-u16-at", "mut-bytes-u32-at"]
-                    ))) of
-                    true -> 1;
-                    false -> 0
-                end;
-                false -> case (Argc =:= 3) of
-                    true -> case al_truthy(xa_str_in(
-                        Hname,
-                        ["string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec", "ffi-write-i32-vec"]
-                    )) of
-                        true -> 1;
-                        false -> 0
-                    end;
-                    false -> case (Argc =:= 4) of
-                        true -> case al_truthy(xa_str_in(
-                            Hname,
-                            ["bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec", "ffi-find-byte", "ext-bytes-crc32c", "ext-bytes-cmp-str-range"]
-                        )) of
-                            true -> 1;
-                            false -> 0
-                        end;
-                        false -> case ((Argc =:= 5) andalso
-                            al_truthy(xa_str_in(
-                                Hname,
-                                ["ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to", "ffi-read-leb128-to", "ffi-read-zigzag-to", "ffi-read-zigzag-array", "ffi-write-zigzag-from", "ffi-write-zigzag-array"]
-                            ))) of
-                            true -> 1;
-                            false -> case ((Argc =:= 6) andalso (Hname =:= "ffi-scan-copy-json-str")) of
-                                true -> 1;
-                                false -> 0
-                            end
-                        end
-                    end
-                end
-            end
         end
     end.
 
 %% Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 xa_typ_builtin_ret_bool(Hname, Argc) ->
-    case ((Argc =:= 3) andalso
-        al_truthy(xa_str_in(Hname, ["bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"]))) of
+    case al_truthy(xa_typ_arity_ok_p(
+        xa_kv_code(
+            Hname,
+            " bytes-span-eq:3 ffi-span-eq:3 ext-bytes-eq-str-at:3 ffi-memeq:5 ext-bytes-f32-certify-slab:5 null:1 not:1 pairp:1 numberp:1 integerp:1 fixnump:1 stringp:1 symbolp:1 vecp:1 pvecp:1 mapp:1 pidp:1 slicep:1 f64p:1 i64-vecp:1 f64-vecp:1 f32-vecp:1 i32-vecp:1 u8-vecp:1 strbufp:1 ext-bytes-p:1 mut-bytes-p:1 functionp:1 futurep:1 unix-close:1 ffi-ptr-null?:1 shm-ring-close:1 secret-slot-live-p:1 eq:2 equal:2 map-has:2 has:2 slice-eq:2 ext-bytes-eq:2 unix-write:2 fx<:2 fx>:2 fx<=:2 fx>=:2 fx=:2 f64<:2 f64>:2 f64=:2 <:2 >:2 <=:2 >=:2 =:2 u8-vec-eq-range:5 "
+        ),
+        Argc
+    )) of
         true -> "bool";
-        false -> case ((Argc =:= 5) andalso al_truthy(xa_str_in(Hname, ["ffi-memeq", "ext-bytes-f32-certify-slab"]))) of
-            true -> "bool";
-            false -> case (Argc =:= 1) of
-                true -> case al_truthy(xa_str_in(
-                    Hname,
-                    ["null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "mut-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close", "secret-slot-live-p"]
-                )) of
-                    true -> "bool";
-                    false -> 0
-                end;
-                false -> case (Argc =:= 2) of
-                    true -> case al_truthy(xa_str_in(
-                        Hname,
-                        ["eq", "equal", "map-has", "has", "slice-eq", "ext-bytes-eq", "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=", "="]
-                    )) of
-                        true -> "bool";
-                        false -> 0
-                    end;
-                    false -> case ((Argc =:= 5) andalso (Hname =:= "u8-vec-eq-range")) of
-                        true -> "bool";
-                        false -> 0
-                    end
-                end
-            end
-        end
+        false -> 0
     end.
 
 %% Builtin gradual-type return table partition for string (`"str"`) primitives by arity.
 xa_typ_builtin_ret_str(Hname, Argc) ->
-    case al_truthy(xa_str_in(Hname, ["string-append", "cat"])) of
+    C = xa_kv_code(
+        Hname,
+        " string-append:* cat:* string-downcase:1 number-to-string:1 sha256:1 symbol-to-string:1 slice-to-string:1 f64->str:1 bytes-concat:1 str:1 mmap-file:1 strbuf-to-str:1 hmac-sha256:2 string-ref:2 ffi-read-str:2 substring:3 sub:3 bytes-from-tvec:3 ext-bytes-to-str:3 "
+    ),
+    case ((C =:= 42) orelse al_truthy(xa_typ_arity_ok_p(C, Argc))) of
         true -> "str";
-        false -> case (Argc =:= 1) of
-            true -> case al_truthy(xa_str_in(
-                Hname,
-                ["string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str"]
-            )) of
-                true -> "str";
-                false -> 0
-            end;
-            false -> case (Argc =:= 2) of
-                true -> case al_truthy(xa_str_in(Hname, ["hmac-sha256", "string-ref", "ffi-read-str"])) of
-                    true -> "str";
-                    false -> 0
-                end;
-                false -> case (Argc =:= 3) of
-                    true -> case al_truthy(xa_str_in(Hname, ["substring", "sub", "bytes-from-tvec", "ext-bytes-to-str"])) of
-                        true -> "str";
-                        false -> 0
-                    end;
-                    false -> 0
-                end
+        false -> 0
+    end.
+
+%% Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
+%% True when 1-byte arity code `ac` (`*` or `0`..`9` or `a`=10) matches `argc` (exact `equal`, safe for any value).
+% local
+% -spec xa_typ_ret_other_arity_ok(integer(), any()) -> any().
+xa_typ_ret_other_arity_ok(Ac, Argc) ->
+    case Ac of
+        42 -> true;
+        48 -> (Argc =:= 0);
+        49 -> (Argc =:= 1);
+        50 -> (Argc =:= 2);
+        51 -> (Argc =:= 3);
+        52 -> (Argc =:= 4);
+        53 -> (Argc =:= 5);
+        54 -> (Argc =:= 6);
+        55 -> (Argc =:= 7);
+        56 -> (Argc =:= 8);
+        57 -> (Argc =:= 9);
+        97 -> (Argc =:= 10);
+        _ -> nil
+    end.
+
+%% Decodes 1-byte return-type tag `tc` for `xa-typ-builtin-ret-other`.
+% local
+% -spec xa_typ_ret_other_decode(integer()) -> any().
+xa_typ_ret_other_decode(Tc) ->
+    case Tc of
+        97 -> "int";
+        98 -> "ext-bytes";
+        99 -> "mut-bytes";
+        100 -> "strbuf";
+        101 -> "f64";
+        102 -> "f64-vec";
+        103 -> "f32-vec";
+        104 -> "i64-vec";
+        105 -> "i32-vec";
+        106 -> "u8-vec";
+        107 -> "opt:str";
+        108 -> "sym";
+        109 -> "slice";
+        110 -> "map";
+        111 -> "pvec";
+        112 -> "vec";
+        113 -> "pid";
+        _ -> 0
+    end.
+
+%% Flat table lookup for non-fix/bool/str gradual builtin return types (`hname:AT` entries).
+xa_typ_builtin_ret_other(Hname, Argc) ->
+    case al_truthy(xa_strbuf_update_p(Hname, Argc)) of
+        true -> "strbuf";
+        false ->
+            Tbl = " ffi-read-u64-be:2a ext-bytes-i64-at:2a ext-bytes-u64-at:2a mut-bytes-i64-at:2a ffi-xxh64:3a ext-bytes-from-str:1b ffi-ext-bytes-wrap:1b ext-bytes-slice:3b mut-bytes-set-u8!:3c mut-bytes-set-u16!:3c mut-bytes-set-u32!:3c mut-bytes-set-i64!:3c mut-bytes-fill!:4c mut-bytes-copy-from!:5c mut-bytes-swizzle4!:6c mut-bytes-color-conv!:9c mut-bytes-png-unfilter-row!:9c mut-bytes-yuv420-to-rgba!:9c strbuf-new:1d strbuf-clear!:1d f64:1e f64sqrt:1e f64-floor:1e f64-ceil:1e f64-trunc:1e f64-vec-sum:1e f32-vec-sum:1e f64+:2e f64-:2e f64*:2e f64/:2e f64-vec-ref:2e f64-vec-dot:2e f32-vec-ref:2e f32-vec-dot:2e ffi-read-f64:2e ffi-read-f32:2e ffi-f64-dot-ptr:3e f64-vec-dot-sel:3e f64-vec-mask-dot:4e ext-bytes-f32-dot-at:4e ext-bytes-f32-l2-at:4e f32-vec-dot-at:5e f64-vec-from-list:1f f64-vec-add:2f f64-vec-mul:2f f64-vec-scale:2f ffi-read-f64-vec:2f f64-vec-axpy:3f f64-vec-set:3f f64-vec-mul-add1:3f ffi-read-f64-vec-into!:3f fd-mmap-read-f64-vec:3f bytes-to-f64-vec:3f f64-vec-scatter-add:5f f32-vec-dot-batch:8f ext-bytes-f32-dot-batch:9f f32-vec-dot-rows:7f f64-beam-merge:7f f32-beam-step:af f32-beam-search:af u8-vec-hamming-rows:6f u8-vec-adc-rows:6f f64-beam-reset:4f ext-bytes-f32-beam-search:4f f64-beam-pop:2f f64-beam-sort:3f f32-vec-from-list:1g f32-vec-make:2g f32-vec-add:2g f32-vec-scale:2g f32-vec-set:3g fd-mmap-read-f32-vec:3g bytes-to-f32-vec:3g i64-vec-make:2h i64-vec-from-list:1h ffi-read-i64-vec:2h i64-vec-set:3h fd-mmap-read-i64-vec:3h bytes-to-i64-vec:3h i32-vec-hist:4h i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h i64-vec-jpeg-fdct8x8:7h i32-vec-from-list:1i i32-vec-make:2i i32-vec-add:2i ffi-read-i32-vec:2i i32-vec-set:3i ffi-read-i32-vec-into!:3i fd-mmap-read-i32-vec:3i bytes-to-i32-vec:3i i32-vec-filter-sel:4i i32-vec-filter-range:5i f64-vec-filter-sel:5i i32-vec-jpeg-idct8x8:5i i32-vec-vp8l-xform:6i i32-vec-pack-cond:7i i32-vec-argon2-fill-block:7i u8-vec-resample-h:8i f32-vec-rng-select:ai u8-vec-from-list:1j u8-vec-make:2j ffi-read-bytes:2j sys-fd-read-bytes:2j u8-vec-set:3j u8-vec-set-u16:3j u8-vec-set-u32:3j u8-vec-set-u56:3j ffi-read-bytes-into!:3j fd-mmap-read-u8:3j u8-vec-fill:4j i32-vec-mask-range:5j u8-vec-copy-str-2d:5j u8-vec-copy:5j f64-vec-mask-filter:6j u8-vec-lut256:6j u8-vec-swizzle4:6j u8-vec-vp8-lpf:6j u8-vec-deinterleave:7j u8-vec-interleave:7j u8-vec-blit-2d:8j u8-vec-byte-op:8j u8-vec-macc-u8:8j u8-vec-resample-v16:8j u8-vec-png-unfilter-row:9j ffi-read-cstr:2k string-to-symbol:1l slice-to-symbol:1l sym:1l slice:3m make-map:0n map-from-pairs:1n map-del:2n del:2n map-merge:2n map-put:3n pvec-empty:0o pvec-push:2o pvec-set:3o vec:*p __xa_par_vec:*p xa-jit-sandbox:*p xa-jit-sandbox-stats:*p xa-jit-sandbox-isolated:*p try-parse-lisp:1p pmap-vec:2p __xa_par_run:1p vec-set:3p self:0q spawn:2q make-pid:2q ",
+            P = xa_kv_pos(Hname, Tbl),
+            case ((P >= 0) andalso al_truthy(xa_typ_ret_other_arity_ok(al_at(Tbl, P), Argc))) of
+                true -> xa_typ_ret_other_decode(al_at(Tbl, al_wrap((P + 1))));
+                false -> xa_word_ret_type(Hname, Argc)
             end
-        end
     end.
 
 %% Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
@@ -3468,161 +3470,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                     Sr = xa_typ_builtin_ret_str(Hname, Argc),
                     case (not (Sr =:= 0)) of
                         true -> Sr;
-                        false -> case (((Argc =:= 2) andalso
-                                al_truthy(xa_str_in(Hname, ["ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at"]))) orelse
-                            ((Argc =:= 3) andalso (Hname =:= "ffi-xxh64"))) of
-                            true -> "int";
-                            false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hname, ["ext-bytes-from-str", "ffi-ext-bytes-wrap"]))) orelse
-                                ((Argc =:= 3) andalso (Hname =:= "ext-bytes-slice"))) of
-                                true -> "ext-bytes";
-                                false -> case (((Argc =:= 3) andalso
-                                        al_truthy(xa_str_in(
-                                            Hname,
-                                            ["mut-bytes-set-u8!", "mut-bytes-set-u16!", "mut-bytes-set-u32!", "mut-bytes-set-i64!"]
-                                        ))) orelse
-                                    ((Argc =:= 4) andalso (Hname =:= "mut-bytes-fill!")) orelse
-                                    ((Argc =:= 5) andalso (Hname =:= "mut-bytes-copy-from!")) orelse
-                                    ((Argc =:= 6) andalso (Hname =:= "mut-bytes-swizzle4!")) orelse
-                                    ((Argc =:= 9) andalso
-                                        al_truthy(xa_str_in(
-                                            Hname,
-                                            ["mut-bytes-color-conv!", "mut-bytes-png-unfilter-row!", "mut-bytes-yuv420-to-rgba!"]
-                                        )))) of
-                                    true -> "mut-bytes";
-                                    false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hname, ["strbuf-new", "strbuf-clear!"]))) orelse
-                                        al_truthy(xa_strbuf_update_p(Hname, Argc))) of
-                                        true -> "strbuf";
-                                        false -> case (((Argc =:= 1) andalso
-                                                al_truthy(xa_str_in(
-                                                    Hname,
-                                                    ["f64", "f64sqrt", "f64-floor", "f64-ceil", "f64-trunc", "f64-vec-sum", "f32-vec-sum"]
-                                                ))) orelse
-                                            ((Argc =:= 2) andalso
-                                                al_truthy(xa_str_in(
-                                                    Hname,
-                                                    ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"]
-                                                ))) orelse
-                                            ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["ffi-f64-dot-ptr", "f64-vec-dot-sel"]))) orelse
-                                            ((Argc =:= 4) andalso
-                                                al_truthy(xa_str_in(Hname, ["f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"]))) orelse
-                                            ((Argc =:= 5) andalso (Hname =:= "f32-vec-dot-at"))) of
-                                            true -> "f64";
-                                            false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
-                                                ((Argc =:= 2) andalso
-                                                    al_truthy(xa_str_in(Hname, ["f64-vec-add", "f64-vec-mul", "f64-vec-scale"]))) orelse
-                                                ((Argc =:= 2) andalso (Hname =:= "ffi-read-f64-vec")) orelse
-                                                ((Argc =:= 3) andalso
-                                                    al_truthy(xa_str_in(
-                                                        Hname,
-                                                        ["f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"]
-                                                    ))) orelse
-                                                ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add")) orelse
-                                                ((Argc =:= 8) andalso (Hname =:= "f32-vec-dot-batch")) orelse
-                                                ((Argc =:= 9) andalso (Hname =:= "ext-bytes-f32-dot-batch")) orelse
-                                                ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
-                                                ((Argc =:= 10) andalso al_truthy(xa_str_in(Hname, ["f32-beam-step", "f32-beam-search"]))) orelse
-                                                ((Argc =:= 6) andalso al_truthy(xa_str_in(Hname, ["u8-vec-hamming-rows", "u8-vec-adc-rows"]))) orelse
-                                                ((Argc =:= 4) andalso
-                                                    al_truthy(xa_str_in(Hname, ["f64-beam-reset", "ext-bytes-f32-beam-search"]))) orelse
-                                                ((Argc =:= 2) andalso (Hname =:= "f64-beam-pop")) orelse
-                                                ((Argc =:= 3) andalso (Hname =:= "f64-beam-sort"))) of
-                                                true -> "f64-vec";
-                                                false -> case (((Argc =:= 1) andalso (Hname =:= "f32-vec-from-list")) orelse
-                                                    ((Argc =:= 2) andalso
-                                                        al_truthy(xa_str_in(Hname, ["f32-vec-make", "f32-vec-add", "f32-vec-scale"]))) orelse
-                                                    ((Argc =:= 3) andalso
-                                                        al_truthy(xa_str_in(Hname, ["f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec"])))) of
-                                                    true -> "f32-vec";
-                                                    false -> case (((Argc =:= 2) andalso (Hname =:= "i64-vec-make")) orelse
-                                                        ((Argc =:= 1) andalso (Hname =:= "i64-vec-from-list")) orelse
-                                                        ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
-                                                        ((Argc =:= 3) andalso
-                                                            al_truthy(xa_str_in(Hname, ["i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"]))) orelse
-                                                        ((Argc =:= 4) andalso
-                                                            al_truthy(xa_str_in(Hname, ["i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"]))) orelse
-                                                        ((Argc =:= 7) andalso (Hname =:= "i64-vec-jpeg-fdct8x8"))) of
-                                                        true -> "i64-vec";
-                                                        false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
-                                                            ((Argc =:= 2) andalso
-                                                                al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add", "ffi-read-i32-vec"]))) orelse
-                                                            ((Argc =:= 3) andalso
-                                                                al_truthy(xa_str_in(
-                                                                    Hname,
-                                                                    ["i32-vec-set", "ffi-read-i32-vec-into!", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"]
-                                                                ))) orelse
-                                                            ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
-                                                            ((Argc =:= 5) andalso
-                                                                al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8"]))) orelse
-                                                            ((Argc =:= 6) andalso (Hname =:= "i32-vec-vp8l-xform")) orelse
-                                                            ((Argc =:= 7) andalso
-                                                                al_truthy(xa_str_in(Hname, ["i32-vec-pack-cond", "i32-vec-argon2-fill-block"]))) orelse
-                                                            ((Argc =:= 8) andalso (Hname =:= "u8-vec-resample-h")) orelse
-                                                            ((Argc =:= 10) andalso (Hname =:= "f32-vec-rng-select"))) of
-                                                            true -> "i32-vec";
-                                                            false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
-                                                                ((Argc =:= 2) andalso
-                                                                    al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
-                                                                ((Argc =:= 3) andalso
-                                                                    al_truthy(xa_str_in(
-                                                                        Hname,
-                                                                        ["u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "ffi-read-bytes-into!", "fd-mmap-read-u8"]
-                                                                    ))) orelse
-                                                                ((Argc =:= 4) andalso (Hname =:= "u8-vec-fill")) orelse
-                                                                ((Argc =:= 5) andalso
-                                                                    al_truthy(xa_str_in(Hname, ["i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"]))) orelse
-                                                                ((Argc =:= 6) andalso
-                                                                    al_truthy(xa_str_in(Hname, ["f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf"]))) orelse
-                                                                ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["u8-vec-deinterleave", "u8-vec-interleave"]))) orelse
-                                                                ((Argc =:= 8) andalso
-                                                                    al_truthy(xa_str_in(Hname, ["u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"]))) orelse
-                                                                ((Argc =:= 9) andalso (Hname =:= "u8-vec-png-unfilter-row"))) of
-                                                                true -> "u8-vec";
-                                                                false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-cstr")) of
-                                                                    true -> "opt:str";
-                                                                    false -> case ((Argc =:= 1) andalso
-                                                                        al_truthy(xa_str_in(Hname, ["string-to-symbol", "slice-to-symbol", "sym"]))) of
-                                                                        true -> "sym";
-                                                                        false -> case ((Argc =:= 3) andalso (Hname =:= "slice")) of
-                                                                            true -> "slice";
-                                                                            false -> case (((Argc =:= 0) andalso (Hname =:= "make-map")) orelse
-                                                                                ((Argc =:= 1) andalso (Hname =:= "map-from-pairs")) orelse
-                                                                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["map-del", "del", "map-merge"]))) orelse
-                                                                                ((Argc =:= 3) andalso (Hname =:= "map-put"))) of
-                                                                                true -> "map";
-                                                                                false -> case (((Argc =:= 0) andalso (Hname =:= "pvec-empty")) orelse
-                                                                                    ((Argc =:= 2) andalso (Hname =:= "pvec-push")) orelse
-                                                                                    ((Argc =:= 3) andalso (Hname =:= "pvec-set"))) of
-                                                                                    true -> "pvec";
-                                                                                    false -> case (al_truthy(xa_str_in(
-                                                                                            Hname,
-                                                                                            ["vec", "__xa_par_vec", "xa-jit-sandbox", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated"]
-                                                                                        )) orelse
-                                                                                        ((Argc =:= 1) andalso (Hname =:= "try-parse-lisp")) orelse
-                                                                                        ((Argc =:= 2) andalso (Hname =:= "pmap-vec")) orelse
-                                                                                        ((Argc =:= 1) andalso (Hname =:= "__xa_par_run")) orelse
-                                                                                        ((Argc =:= 3) andalso (Hname =:= "vec-set"))) of
-                                                                                        true -> "vec";
-                                                                                        false -> case (((Argc =:= 0) andalso (Hname =:= "self")) orelse
-                                                                                            ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["spawn", "make-pid"])))) of
-                                                                                            true -> "pid";
-                                                                                            false -> xa_word_ret_type(Hname, Argc)
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                        false -> xa_typ_builtin_ret_other(Hname, Argc)
                     end
             end
     end.

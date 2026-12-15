@@ -1128,6 +1128,78 @@
          (fx= (len r4) 4) (f64= (f64-vec-ref r4 0) 1.0) (f64= (f64-vec-ref r4 3) 4.0)
          (not (f64= (f64-vec-ref rn 0) (f64-vec-ref rn 0))))))
 
+(ode/define-rk45-3d reg-osc-z2-3d (tt a b c)
+  (b (f64- 0.0 a) 0.0))
+
+;; Verifies define-rk45-3d matches generic ode-rk45 on large finite states whose component sum overflows
+;; (y0 = (1e308, 1e308, 0), zero RHS) and stays exact on tiny atol = 1e-60 with a zero state component.
+(def reg-ode-large-finite-tiny-atol () -> bool
+  (let* ((ybig (f64-vec-from-list (list 1.0e308 1.0e308 0.0)))
+         (te1 (f64-vec-from-list (list 1.0)))
+         (obig (ode/ode-opts-full 1.0e-6 1.0e-9 100 (f64/ 1.0 0.0) 0.0 0.0))
+         (zrhs (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list 0.0 0.0 0.0))))
+         (rb-s (reg-zero-3d 0.0 1.0 ybig te1 obig))
+         (rb-g (ode/ode-rk45 zrhs 0.0 1.0 ybig te1 obig))
+         (ok-big (match rb-s
+                   ((res/Ok rs)
+                    (match rb-g
+                      ((res/Ok rg)
+                       (and (fx= (ode/oderesult-status rs) 0)
+                            (fx= (ode/oderesult-status rs) (ode/oderesult-status rg))
+                            (fx= (ode/oderesult-naccept rs) (ode/oderesult-naccept rg))
+                            (fx= (ode/oderesult-nreject rs) (ode/oderesult-nreject rg))
+                            (fx= (ode/oderesult-nfev rs) (ode/oderesult-nfev rg))))
+                      ((res/Err _) nil)))
+                   ((res/Err _) nil)))
+         (yosc (f64-vec-from-list (list 1.0 0.0 0.0)))
+         (te2 (f64-vec-from-list (list 10.0)))
+         (otiny (ode/ode-opts-full 1.0e-8 1.0e-60 5000 (f64/ 1.0 0.0) 0.0 0.0))
+         (orhs (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                 (f64-vec-from-list (list (f64-vec-ref y 1) (f64- 0.0 (f64-vec-ref y 0)) 0.0))))
+         (ro-s (reg-osc-z2-3d 0.0 10.0 yosc te2 otiny))
+         (ro-g (ode/ode-rk45 orhs 0.0 10.0 yosc te2 otiny))
+         (ok-tiny (match ro-s
+                    ((res/Ok rs)
+                     (match ro-g
+                       ((res/Ok rg)
+                        (and (fx= (ode/oderesult-status rs) 0)
+                             (fx= (ode/oderesult-status rs) (ode/oderesult-status rg))
+                             (fx= (ode/oderesult-naccept rs) (ode/oderesult-naccept rg))
+                             (fx= (ode/oderesult-nreject rs) (ode/oderesult-nreject rg))
+                             (f64< (oc/absf (f64- (f64-vec-ref (ode/oderesult-y rs) 0)
+                                                  (f64-vec-ref (ode/oderesult-y rg) 0))) 1.0e-12)
+                             (f64= (f64-vec-ref (ode/oderesult-y rs) 2) 0.0)))
+                       ((res/Err _) nil)))
+                    ((res/Err _) nil))))
+    (and ok-big ok-tiny)))
+
+;; Linear rotation-decay system whose define-rk45-3d run must track ode-rk45 to rounding level (fac9 accuracy pin).
+(ode/define-rk45-3d reg-rotdecay-3d (tt a b c)
+  ((f64+ (f64* -0.1 a) b) (f64- (f64* -0.1 b) a) (f64- 0.0 c)))
+
+;; Verifies the define-rk45-3d step factor keeps value parity with ode-rk45 (a 1e-9 fac9 drifts 1e-10..1e-9).
+(def reg-ode-3d-fac9-fidelity () -> bool
+  (let* ((y0 (f64-vec-from-list (list 1.0 0.0 1.0)))
+         (rhs (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
+                  (f64-vec-from-list (list (f64+ (f64* -0.1 a) b) (f64- (f64* -0.1 b) a) (f64- 0.0 c))))))
+         (case-ok (lambda ((t1 f64) (rtol f64) (atol f64)) -> bool
+                    (let* ((te (f64-vec-from-list (list t1)))
+                           (o (ode/ode-opts-full rtol atol 100000 (f64/ 1.0 0.0) 0.0 0.0)))
+                      (match (reg-rotdecay-3d 0.0 t1 y0 te o)
+                        ((res/Ok rs)
+                         (match (ode/ode-rk45 rhs 0.0 t1 y0 te o)
+                           ((res/Ok rg)
+                            (and (fx= (ode/oderesult-status rs) 0) (fx= (ode/oderesult-status rg) 0)
+                                 (fx= (ode/oderesult-naccept rs) (ode/oderesult-naccept rg))
+                                 (fx= (ode/oderesult-nreject rs) (ode/oderesult-nreject rg))
+                                 (fx= (ode/oderesult-nfev rs) (ode/oderesult-nfev rg))
+                                 (near (f64-vec-ref (ode/oderesult-y rs) 0) (f64-vec-ref (ode/oderesult-y rg) 0) 1.0e-12)
+                                 (near (f64-vec-ref (ode/oderesult-y rs) 1) (f64-vec-ref (ode/oderesult-y rg) 1) 1.0e-12)))
+                           ((res/Err _) nil)))
+                        ((res/Err _) nil))))))
+    (and (case-ok 10.0 0.05 1.0e-6) (case-ok 100.0 0.1 1.0e-12))))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1183,5 +1255,7 @@
                     (tally "interp-quad-guards" (reg-interp-quad-guards))
                     (tally "ode-sparse-core-guards" (reg-ode-sparse-core-guards))
                     (tally "ode-fast-pow-extreme" (reg-ode-fast-pow-extreme))
-                    (tally "ode-hermite-zero-width" (reg-ode-hermite-zero-width)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=54 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ode-hermite-zero-width" (reg-ode-hermite-zero-width))
+                    (tally "ode-large-finite-tiny-atol" (reg-ode-large-finite-tiny-atol))
+                    (tally "ode-3d-fac9-fidelity" (reg-ode-3d-fac9-fidelity)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=56 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
