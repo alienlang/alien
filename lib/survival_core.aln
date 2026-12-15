@@ -460,15 +460,16 @@
   ;; E[x^2] - E[x]^2. Unlike a mean that one outlier drags, the column anchors remove an offset without moving any
   ;; row of a failure's risk set away from zero; a design that needs no translation is returned without a copy.
   (def anchor-design ((ts f64-vec) (e i64-vec) (x f64-vec) (p int)) -> f64-vec
-    (let ((n (f64-vec-len ts)))
-      (if (not (and (fixnump p) (fx> p 0) (fx> n 0) (fx= (i64-vec-len e) n) (fx= (f64-vec-len x) (fx* n p)))) x
+    (let ((n (f64-vec-len ts)) (nx (f64-vec-len x)))
+      (if (not (and (fixnump p) (fx> p 0) (fx> n 0) (fx= (i64-vec-len e) n)
+                    (fx= (fxmod nx p) 0) (fx= (fx/ nx p) n))) x
         (anchor-from-row ts x p (first-failure ts e 0 n -1)))))
 
   ;; Same anchor translation as anchor-design, locating the earliest failure from an ascending time order o.
   (def anchor-design-ordered ((ts f64-vec) (e i64-vec) (x f64-vec) (o i64-vec) (p int)) -> f64-vec
-    (let ((n (f64-vec-len ts)))
+    (let ((n (f64-vec-len ts)) (nx (f64-vec-len x)))
       (if (not (and (fixnump p) (fx> p 0) (fx> n 0) (fx= (i64-vec-len e) n) (fx= (i64-vec-len o) n)
-                    (fx= (f64-vec-len x) (fx* n p)))) x
+                    (fx= (fxmod nx p) 0) (fx= (fx/ nx p) n))) x
         (anchor-from-row ts x p (first-ordered-failure e o 0 n)))))
 
   ;; Subtracts one center down a strided design column.

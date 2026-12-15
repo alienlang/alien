@@ -739,26 +739,30 @@
         (let ((d (f64- a x))) (finite-result (laguerre-step 1 k a x (f64+ 1.0 d) d))))
       (r/Err "Laguerre polynomial: invalid degree or weight parameter")))
 
-  ;; Supplies the kth diagonal entry in the orthonormal Jacobi multiplication operator.
+  ;; Supplies the kth diagonal entry in the orthonormal Jacobi multiplication operator without a+b+2 cancellation.
   (def- gauss-diag ((kind sym) (k f64) (a f64) (b f64)) -> f64
     (cond
       ((eq kind 'laguerre) (f64+ (f64+ (f64* 2.0 k) a) 1.0))
       ((eq kind 'jacobi)
-       (let* ((s (f64+ a b)) (x (f64+ (f64* 2.0 k) s)))
-         (if (f64= k 0.0) (f64/ (f64- b a) (f64+ s 2.0))
-           (f64* (f64/ (f64- b a) (f64+ x 2.0)) (f64/ s x)))))
+       (let* ((ap (f64+ 1.0 a)) (bp (f64+ 1.0 b)) (s2 (f64+ ap bp)))
+         (if (f64= k 0.0) (f64/ (f64- bp ap) s2)
+           (let ((x (f64+ (f64* 2.0 (f64- k 1.0)) s2)))
+             (f64* (f64/ (f64- bp ap) (f64+ (f64* 2.0 k) s2)) (f64/ (f64- s2 2.0) x))))))
       (t 0.0)))
 
-  ;; Supplies the kth subdiagonal; its first Jacobi entry cancels a removable singularity analytically.
+  ;; Supplies the kth subdiagonal; its first Jacobi entry cancels a removable singularity analytically without a+b+2 cancellation.
   (def- gauss-off ((kind sym) (k f64) (a f64) (b f64)) -> f64
     (cond
       ((eq kind 'hermite) (f64sqrt (f64* 0.5 k)))
       ((eq kind 'laguerre) (f64sqrt (f64* k (f64+ k a))))
       ((eq kind 'chebyshev-t) (if (f64= k 1.0) 0.7071067811865476 0.5))
       ((eq kind 'chebyshev-u) 0.5)
-      (t (let* ((s (f64+ a b)) (x (f64+ (f64* 2.0 k) s))
-                (v (if (f64= k 1.0) 1.0 (f64/ (f64* k (f64+ k s)) (f64- x 1.0))))
-                (q (f64* (f64/ (f64+ k a) (f64+ x 1.0)) (f64* (f64+ k b) v))))
+      (t (let* ((ap (f64+ 1.0 a)) (bp (f64+ 1.0 b)) (s2 (f64+ ap bp))
+                (km1 (f64- k 1.0)) (x (f64+ (f64* 2.0 km1) s2))
+                (v (if (f64= k 1.0) 1.0
+                     (f64/ (f64* k (f64+ (f64- k 2.0) s2)) (f64+ (f64- (f64* 2.0 k) 3.0) s2))))
+                (q (f64* (f64/ (f64+ km1 ap) (f64+ (f64- (f64* 2.0 k) 1.0) s2))
+                         (f64* (f64+ km1 bp) v))))
            (f64* (f64/ 2.0 x) (f64sqrt q))))))
 
   ;; Fills the symmetric multiplication matrix without allocating boxed coefficient lists (#505-BCE exit).
@@ -769,15 +773,16 @@
           (let* ((e (gauss-off kind (f64 k) a b)) (j (fx+ i k)))
             (gauss-matrix kind a b (fx+ k 1) size (f64-vec-set (f64-vec-set v (fx- j 1) e) (fx- j size) e)))))))
 
-  ;; Derives Jacobi's total measure in log space before materializing the scalar mass.
+  ;; Derives Jacobi's total measure in log space using (1+a)+(1+b) before materializing the scalar mass.
   (def- jacobi-mass ((a f64) (b f64)) -> f64
-    (match (sd/lgamma (f64+ a 1.0))
-      ((r/Err _) (f64/ 0.0 0.0))
-      ((r/Ok aa) (match (sd/lgamma (f64+ b 1.0))
+    (let* ((ap (f64+ 1.0 a)) (bp (f64+ 1.0 b)) (s2 (f64+ ap bp)))
+      (match (sd/lgamma ap)
         ((r/Err _) (f64/ 0.0 0.0))
-        ((r/Ok bb) (match (sd/lgamma (f64+ (f64+ a b) 2.0))
+        ((r/Ok aa) (match (sd/lgamma bp)
           ((r/Err _) (f64/ 0.0 0.0))
-          ((r/Ok cc) (m/exp (f64+ (f64- aa cc) (f64+ bb (f64* 0.6931471805599453 (f64+ (f64+ a b) 1.0))))))))))))
+          ((r/Ok bb) (match (sd/lgamma s2)
+            ((r/Err _) (f64/ 0.0 0.0))
+            ((r/Ok cc) (m/exp (f64+ (f64- aa cc) (f64+ bb (f64* 0.6931471805599453 (f64- s2 1.0)))))))))))))
 
   ;; Chooses the zeroth moment used in Golub-Welsch weights.
   (def- gauss-mass ((kind sym) (a f64) (b f64)) -> f64
