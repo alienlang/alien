@@ -621,10 +621,11 @@ fun xcaStepBm(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         val n = if ((xavStrEndsWithP(s, "0")) != null) 0L else 1L
         val mask = xcaBmAv(n, immr, imms)
         val a = xcaRz(st, rn)
+        val ut = (n == 1L && immr == 61L && imms == 60L)
         val r = run {
             when {
                 (xavStrStartsWithP(s, "and")) != null -> {
-                    xctAnd(a, mask)
+                    xctAndRaw(a, mask, ut)
                 }
                 (xavStrStartsWithP(s, "orr")) != null -> {
                     xctOr(a, mask)
@@ -1591,11 +1592,15 @@ fun xcaStepPair(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 }
 
 // Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-// writes it, with distinct value numbers for the two loaded words: (values c st).
+// writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 fun xcaLdPair(c: XaiCfgMap, st: Any?, idx: Long, k1: Long, k2: Long, b: Long, off: Long, w: Long): Any? {
     val (c1, st1, x1, y1) = xcaLd(c, st, idx, k1, b, -1L, 1L, off, w, null, xcbFresh(idx))
     val (c2, st2, x2, y2) = xcaLd(c1, st, idx, k2, b, -1L, 1L, off + w, w, null, xcbFresh(idx) + "p")
-    return Pair(c2, if (k1 == 31L) st2 else xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1)))
+    val so = if (w == 8L) xctSo(xcbReg(st, b)) else null
+    val o1 = if (so == null) null else xcbFxAdd(so, off)
+    val sv1 = if (o1 == null) null else st1[3]["sv" + o1.toString()]
+    val st3 = if (k1 == 31L) st2 else xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1))
+    return Pair(c2, if (sv1 == null) st3 else listOf(st3[0], st3[1], st3[2], (st3[3] + ("sv" + sv1.first.toString() to sv1))))
 }
 
 // PC-relative address materialization and literal-pool style global loads/stores.
@@ -1629,7 +1634,7 @@ fun xcaStepAdr(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         )
     } else {
         val codeP = (xavA64LocalLblP(lbl) != null || !stringp(lbl))
-        val p = if (codeP != null) xctPub() else xctPtrAv("g:" + lbl.toString(), "obj")
+        val p = if (codeP != null) xctPub() else xcbGptrAv(lbl)
         when {
             op == "adr-lbl" -> {
                 val st1 = xcaWz(st, r1, p, xcbFresh(idx))
@@ -2316,10 +2321,10 @@ fun xcaStepCond(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     Pair(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1L, ins))))
                 }
                 (op == "cbz" && rvn != null) -> {
-                    Pair(st, xcbApplyDiz(st, rvn))
+                    Pair(st, xcbApplyDiz(st, sp, rvn))
                 }
                 (op == "cbnz" && rvn != null) -> {
-                    Pair(xcbApplyDiz(st, rvn), st)
+                    Pair(xcbApplyDiz(st, sp, rvn), st)
                 }
                 else -> {
                     Pair(st, st)

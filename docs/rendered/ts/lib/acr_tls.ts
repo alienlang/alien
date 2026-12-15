@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 3 structs | 72 effectful]
+// [Alien pure view (ts) | 167 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -146,117 +146,6 @@ export namespace acr_tls {
     }
   }
 
-  /** Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers. */
-  // macro
-  export function chacha20UnrolledXor64(key: unknown, ctr: unknown, nonce: unknown, data: unknown, off: unknown): unknown {
-    const xsym = ((i) => {
-      return stringToSymbol(("x" + al_str(i)));
-    });
-    const rot32 = ((v, l, r) => {
-      return [sym("fxand"), [sym("fxor"), [sym("fxshl"), v, l], [sym("fxshr"), v, r]], 4294967295n];
-    });
-    const qrStep = ((a, b, d, l, r, acc) => {
-      return cons(
-        [d, rot32(d, l, r)],
-        cons([d, [sym("fxxor"), d, a]], cons([a, [sym("fxand"), [sym("fx+"), a, b], 4294967295n]], acc))
-      );
-    });
-    const qr = ((ia, ib, ic, id, acc) => {
-      const a = xsym(ia);
-      const b = xsym(ib);
-      const c = xsym(ic);
-      const d = xsym(id);
-      return qrStep(c, d, b, 7n, 25n, qrStep(a, b, d, 8n, 24n, qrStep(c, d, b, 12n, 20n, qrStep(a, b, d, 16n, 16n, acc))));
-    });
-    const dr = ((acc) => {
-      return qr(3n, 4n, 9n, 14n, qr(2n, 7n, 8n, 13n, qr(1n, 6n, 11n, 12n, qr(0n, 5n, 10n, 15n, qr(3n, 7n, 11n, 15n, qr(2n, 6n, 10n, 14n, qr(1n, 5n, 9n, 13n, qr(0n, 4n, 8n, 12n, acc))))))));
-    });
-    const rounds = ((self, n, acc) => {
-      if ((n <= 0n)) {
-        return acc;
-      } else {
-        return self(self, (n - 1n), dr(acc));
-      }
-    });
-    const initBnds = [
-      [sym("k0"), [sym("bytes-u32-at"), key, 0n]],
-      [sym("k1"), [sym("bytes-u32-at"), key, 4n]],
-      [sym("k2"), [sym("bytes-u32-at"), key, 8n]],
-      [sym("k3"), [sym("bytes-u32-at"), key, 12n]],
-      [sym("k4"), [sym("bytes-u32-at"), key, 16n]],
-      [sym("k5"), [sym("bytes-u32-at"), key, 20n]],
-      [sym("k6"), [sym("bytes-u32-at"), key, 24n]],
-      [sym("k7"), [sym("bytes-u32-at"), key, 28n]],
-      [sym("n0"), [sym("bytes-u32-at"), nonce, 0n]],
-      [sym("n1"), [sym("bytes-u32-at"), nonce, 4n]],
-      [sym("n2"), [sym("bytes-u32-at"), nonce, 8n]],
-      [sym("x0"), 1634760805n],
-      [sym("x1"), 857760878n],
-      [sym("x2"), 2036477234n],
-      [sym("x3"), 1797285236n],
-      [sym("x4"), sym("k0")],
-      [sym("x5"), sym("k1")],
-      [sym("x6"), sym("k2")],
-      [sym("x7"), sym("k3")],
-      [sym("x8"), sym("k4")],
-      [sym("x9"), sym("k5")],
-      [sym("x10"), sym("k6")],
-      [sym("x11"), sym("k7")],
-      [sym("x12"), ctr],
-      [sym("x13"), sym("n0")],
-      [sym("x14"), sym("n1")],
-      [sym("x15"), sym("n2")]
-    ];
-    const inits = [
-      1634760805n,
-      857760878n,
-      2036477234n,
-      1797285236n,
-      sym("k0"),
-      sym("k1"),
-      sym("k2"),
-      sym("k3"),
-      sym("k4"),
-      sym("k5"),
-      sym("k6"),
-      sym("k7"),
-      ctr,
-      sym("n0"),
-      sym("n1"),
-      sym("n2")
-    ];
-    const outWords = ((self, i, ys, acc) => {
-      if ((ys === null)) {
-        return [sym("let*"), reverse(acc), [sym("strbuf-to-str"), sym("buf")]];
-      } else {
-        const pos = ((i === 0n) ? off : [sym("fx+"), off, (i * 4n)]);
-        const word = [sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]];
-        return self(self, (i + 1n), tail(ys), cons([[sym("buf"), sym("!strbuf")], [sym("strbuf-push-u32!"), sym("buf"), word]], acc));
-      }
-    });
-    const allBnds = reverse(rounds(rounds, 10n, reverse(initBnds)));
-    return [
-      sym("let*"),
-      allBnds,
-      outWords(outWords, 0n, inits, [[[sym("buf"), sym("!strbuf")], [sym("strbuf-new"), 64n]]])
-    ];
-  }
-
-  /**
-   * XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-   * are unrolled at compile time into flat locals so the state stays in registers/frame.
-   */
-  // local
-  function chacha20Xor64(key: string, ctr: bigint, nonce: string, data: string, off: bigint): string {
-    return chacha20UnrolledXor64(key, ctr, nonce, data, off);
-  }
-
-  /** Produce a block after the caller has checked key, nonce and counter bounds. */
-  // local
-  function chacha20BlockCore(key: string, counter: bigint, nonce: string): string {
-    return chacha20Xor64(key, counter, nonce, zeroBytes(64n), 0n);
-  }
-
   /** Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter. */
   // local
   function chacha20InputsOk(key: string, ctr: bigint, nonce: string, n: bigint): boolean {
@@ -272,35 +161,19 @@ export namespace acr_tls {
     );
   }
 
-  /** Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic. */
+  /** Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch. */
   export function chacha20Block(key: string, counter: bigint, nonce: string): string {
     if (al_truthy(chacha20InputsOk(key, counter, nonce, 64n))) {
-      return chacha20BlockCore(key, counter, nonce);
+      return bytesChacha20Block(key, counter, nonce);
     } else {
       throw new Error("Invalid ChaCha20 key, nonce or counter");
     }
   }
 
-  /**
-   * Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-   * Only a final partial block slices its input and keystream.
-   */
-  // local
-  function chacha20Stream(key: string, ctr: bigint, nonce: string, data: string, off: bigint, end: bigint, acc: readonly string[]): string {
-    const rem = al_wrap((end - off));
-    if ((rem <= 0n)) {
-      return bytesConcat(reverse(acc));
-    } else if ((rem >= 64n)) {
-      return chacha20Stream(key, al_wrap((ctr + 1n)), nonce, data, al_wrap((off + 64n)), end, cons(chacha20Xor64(key, ctr, nonce, data, off), acc));
-    } else {
-      return bytesConcat(reverse(cons(bytesXor(al_sub(data, off, end), al_sub((chacha20BlockCore(key, ctr, nonce)), 0n, rem)), acc)));
-    }
-  }
-
-  /** Encrypt/decrypt a stream without ever reusing block counter zero on overflow. */
+  /** Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path). */
   export function chacha20Encrypt(key: string, counter: bigint, nonce: string, plaintext: string): string {
     if (al_truthy(chacha20InputsOk(key, counter, nonce, al_len(plaintext)))) {
-      return chacha20Stream(key, counter, nonce, plaintext, 0n, al_len(plaintext), null);
+      return bytesChacha20Xor(key, counter, nonce, plaintext);
     } else {
       throw new Error("Invalid ChaCha20 key, nonce or counter range");
     }
@@ -2861,15 +2734,7 @@ export namespace acr_tls {
       const rr = tlsBufRecord(tlsconnectionFd(conn), tlsconnmetaRbuf(m), tlsconnmetaRoff(m), deadline);
       const rec = ((rr === null) ? null : al_at(rr, 0n));
       const riv = (al_truthy(client) ? tlsconnectionSIv(conn) : tlsconnectionCIv(conn));
-      const dec = (
-        (rec === null)
-          ? null
-          : (
-            (rslot > 0n)
-              ? tlsDecryptRecordSlot(rec, tlsconnmetaCipher(m), rslot, riv, seq)
-              : tlsDecryptRecord(rec, rkey, riv, seq)
-          )
-      );
+      const dec = ((rec === null) ? null : ((rslot > 0n) ? tlsDecryptRecordSlot(rec, tlsconnmetaCipher(m), rslot, riv, seq) : tlsDecryptRecord(rec, rkey, riv, seq)));
       if ((dec === null)) {
         return null;
       } else {

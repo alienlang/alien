@@ -193,12 +193,12 @@ func xcbFlagsK(_ fl: Any?) -> Any? {
     }
 }
 
-/// Upper bound of b when it is a public scalar known to lie in [0, 2^16), else nil.
+/// Upper bound of b when it is a public scalar known to lie in [0, 2^31], else nil.
 func xcbSmallK(_ b: Any?) -> Any? {
     if (!(xctS(b) != nil) && xctRs(b) == nil && xctSo(b) == nil) {
         if xctKnownP(b) != nil {
             return xctKo(b)
-        } else if (xctNn(b) != nil && numberp(xctMaxOf(b)) && xctMaxOf(b) <= 65535) {
+        } else if (xctNn(b) != nil && numberp(xctMaxOf(b)) && xctMaxOf(b) <= 2147483648) {
             return xctMaxOf(b)
         } else if xctHz(b) != nil {
             return 65535
@@ -216,7 +216,8 @@ func xcbSmallK(_ b: Any?) -> Any? {
 /// public pure scalar register or active slot holding orig lies in [0, 2^16) too.
 func xcbUbRefine(_ st: Any?, _ sp: Any?, _ fl: Any?, _ holds: Bool) -> Any? {
     let x = fl[2]
-    if (!holds || fl[0] != nil || !pairp(x) || xcbFlagsK(fl) == nil) {
+    let k = xcbFlagsK(fl)
+    if (!holds || fl[0] != nil || !pairp(x) || k == nil || k > 65535) {
         return st
     } else {
         let st1 = xcbVnMap(
@@ -1022,7 +1023,7 @@ func xcbSoImm(_ r: Any?, _ a: Any?, _ k: Any?) -> Any? {
 }
 
 /// Register-register / register-immediate ALU op result and flags source: (values av src).
-func xcbAlu(_ op: Int64, _ a: Any?, _ b: Any?) -> Any? {
+func xcbAlu(_ op: Int64, _ a: Any?, _ b: Any?, _ untagP: Bool) -> Any? {
     if op == 266 {
         return (xctAnd(xctAddsub(a, b, nil), xctConst(4294967295)), nil)
     } else if (op == 23 || op == 11) {
@@ -1032,7 +1033,7 @@ func xcbAlu(_ op: Int64, _ a: Any?, _ b: Any?) -> Any? {
         let r = xctAddsub(a, b, true)
         return (r, xcbArithSrc(r))
     } else if (op == 26 || op == 31) {
-        let r = xctAnd(a, b)
+        let r = xctAndRaw(a, b, untagP)
         return (r, xcbLogicSrc(r))
     } else if (op == 25 || op == 32) {
         let r = xctOr(a, b)
@@ -1068,7 +1069,7 @@ func xcbStepAlu(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         if (same != nil && (op == 27 || op == 24)) {
             return (c, xcbSetFlags(xcbSetVn(st, d, xctConst(0), xcbFresh(idx)), nil, ["eq"]), 0, nil)
         } else {
-            let (r0, src) = xcbAlu(op, a, b)
+            let (r0, src) = xcbAlu(op, a, b, (op == 31 && s2 == -8))
             let k = ({
                 if op == 11 {
                     return s2
@@ -1869,7 +1870,7 @@ func xcbStepRmw(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     } else {
         let (c2, av) = xcbLoad(c, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, nil, idx)
         let b = xcbReg(st, nth(3, ins))
-        let (r, src) = xcbAlu(nth(5, ins), av, b)
+        let (r, src) = xcbAlu(nth(5, ins), av, b, nil)
         let (c3, st3) = xcbStore(c2, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, r, idx)
         return (c3, xcbSetFlags(st3, (xctS(av) != nil || xctS(b) != nil), src), 0, nil)
     }
@@ -2327,7 +2328,7 @@ func xcbStepGlobal(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any
         } else if op == 15 {
             let r = nth(1, ins)
             let lbl = nth(2, ins)
-            let st1 = xcbSetVn(st, r, xctPtrAv("g:" + String(lbl), "obj"), xcbFresh(idx))
+            let st1 = xcbSetVn(st, r, xcbGptrAv(lbl), xcbFresh(idx))
             return (c, (xcbFnHasJtblP(c, lbl) ? xcbMarkJtb(st1, r, lbl) : st1), 0, nil)
         } else if op == 16 {
             return (c, xcbSetVn(st, nth(1, ins), xctCellLoadAv(c, nth(2, ins)), xcbFresh(idx)), 0, nil)
@@ -2892,14 +2893,13 @@ func xcbRtWriteAv(_ name: String, _ args: [Any]) -> Any? {
     }
 }
 
-/// A runtime helper that writes through its first argument (xcb-rt-write-av) or through raw boxed pointers
-/// (`zc-ffi-hash`, `zc-ffi-aead`) taints active caller stack slots; proven-disjoint ZC spans restore saved AArch64 LR
-/// and record sticky `unkptr`/`unkstk`, otherwise record `unkwr`/`unkptr`/`unkst` (plus `xcb-unk-store` on TCB args).
+/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
+/// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
 func xcbRtUnkWrite(_ c: XaiCfgMap, _ st: Any?, _ name: String, _ args: [Any], _ `where`: String) -> Any? {
     let kind = xctRtKind(name)
     let v = xcbRtWriteAv(name, args)
     let a0 = xctArg(args, 0)
-    if (kind == "zc-ffi-hash" || kind == "zc-ffi-aead") {
+    if (kind == "zc-ffi-hash" || kind == "zc-ffi-cc7" || kind == "zc-ffi-cc9" || kind == "zc-ffi-aead") {
         let d = xctMk(true, 0, 0, nil, nil, xctUnkRs(), nil)
         let sp = xcbCurSp(c, st)
         let hasTc = xavListAnyP({ (a) -> Bool in xcaTcP(a) }, args)
@@ -3181,9 +3181,7 @@ func xcbUserCall(_ c: XaiCfgMap, _ st: Any?, _ lbl: String, _ entryOff: Int64, _
             let back = (clrSl == nil ? back0 : back0.merging(["lr-slot": clrSl]) { _, new in new })
             let regs = (tailP ? back : back.merging([spk: xcbReg(st, spk)]) { _, new in new }).merging(["sbfree": st[0]["sbfree", default: xcbSbfree0()]]) { _, new in new }
             let fr = xcbSbfreeIds(ex)
-            let rvn = xcbFresh(idx)
-            let edz2 = xcbDiDropPfx(exDiz, cpfx)
-            let loc0 = ((!tailP && mapp(edz2) && Int64(edz2.count) > 0) ? ([:].merging([0: rvn]) { _, new in new }).merging(["diz:" + rvn: edz2]) { _, new in new } : [:])
+            let loc0 = xcbCallLoc0(c2, st, lbl, tailP, idx, exDiz, cpfx)
             return (c2, xcbAfterCall(c2, xcbSbfreeAdd([regs, [true, nil, nil], xcbDangleMap(stLive[2], fr), loc0], fr)))
         }
     }
@@ -3442,18 +3440,24 @@ func xcbUubRefine(_ st: Any?, _ sp: Any?, _ fl: Any?, _ cc: String, _ takenP: Bo
     if (u == nil || u <= 0) {
         return st
     } else {
-        return xcbVnMap(
+        return xcbRecordAuDi(
             st,
-            sp,
-            x.0,
-            { (v) in
-                if (!(xctS(v) != nil) && xctScalarP(v) != nil && (!(needNn != nil) || xctNn(v) != nil)) {
-                    let old = xctUub(v)
-                    return xctWithNn(v).merging([12: ((numberp(old) && old < u) ? old : u)]) { _, new in new }
-                } else {
-                    return v
+            xcbVnMap(
+                st,
+                sp,
+                x.0,
+                { (v) in
+                    if (!(xctS(v) != nil) && xctScalarP(v) != nil && (!(needNn != nil) || xctNn(v) != nil)) {
+                        let old = xctUub(v)
+                        return xctWithNn(v).merging([12: ((numberp(old) && old < u) ? old : u)]) { _, new in new }
+                    } else {
+                        return v
+                    }
                 }
-            }
+            ),
+            x.0,
+            u,
+            needNn
         )
     }
 }
@@ -3498,7 +3502,7 @@ func xcbEdgeStates(_ st: Any?, _ sp: Any?, _ cc: String, _ fl: Any?) -> Any? {
         cc,
         true
     )
-    return (((ztest != nil && cc == "ne") ? xcbApplyDiz(f0, x.0) : f0), ((ztest != nil && cc == "e") ? xcbApplyDiz(t0, x.0) : t0))
+    return (((ztest != nil && cc == "ne") ? xcbApplyDiz(f0, sp, x.0) : f0), ((ztest != nil && cc == "e") ? xcbApplyDiz(t0, sp, x.0) : t0))
 }
 
 /// Compare right-operand bound recorded in the flags: 2 for a public non-negative fixnum scalar, t for a public
@@ -4747,13 +4751,14 @@ func xcbCheckMirOpts(_ lmod: Any?, _ mir: [Any], _ want0: Any?, _ idxs: [Any], _
         return (nil, lerr, nil)
     } else {
         let (okf, fns, lnames, errf) = xctIndexFuncs((pairp(lmod) ? lmod.1 : nil), [:], nil)
-        let posLn = ((okf != nil && (xcbMirPosOrderOkP(mir, lnames)) != nil) ? lnames : nil)
-        let exactOk = xcbMirAllUntaggedInFnsP(mir, (okf != nil ? fns : [:]))
+        let posLn = ((okf != nil && (xcbMirPosOrderOkP(mir, lnames, fns)) != nil) ? lnames : nil)
+        let exactOk = (posLn != nil ? xcbMirAllUntaggedInFnsP(mir, fns) : !(xcbMirHasUntaggedGenP(mir) != nil))
         let (mfns, mnames, labels) = xcbIndexMir(mir, (okf != nil ? fns : [:]), posLn, exactOk, [:], [:], nil)
         let (byAir, rerr) = ((okf != nil && lnames != nil) ? xctResolveNameEx(lnames, want, exactP) : (nil, nil))
-        let (lbl, berr) = xcbPickMirLbl(mfns, mnames, labels, byAir, want, exactP, exactOk)
-        let (f, ferr) = ((okf != nil && lnames != nil && lbl != nil) ? xcbMirAirFn(fns, byAir, mfns[lbl], lbl, exactOk) : (nil, nil))
+        let (lbl, berr) = xcbPickMirLbl((okf != nil ? fns : [:]), mfns, mnames, labels, byAir, want, exactP, exactOk)
+        let (f, ferr) = ((okf != nil && lnames != nil && lbl != nil) ? xcbMirAirFn(fns, mnames, byAir, mfns[lbl], lbl) : (nil, nil))
         let kinds = (f == nil ? xcbRawKinds(idxs) : reverse(xavListFold({ (acc: [Any], p) -> [Any] in (xctParamKind(p), acc) }, nil, nth(2, f))))
+        let serr = xctSpanBindErr(want, kinds, idxs, ovr)
         if berr != nil {
             return (nil, berr, nil)
         } else if ferr != nil {
@@ -4764,13 +4769,16 @@ func xcbCheckMirOpts(_ lmod: Any?, _ mir: [Any], _ want0: Any?, _ idxs: [Any], _
             xcbMirBindPrio(mfns, mnames, lbl, byAir, exactOk) == 1 &&
             !(xavListLen(labels) == xavListLen(lnames))) {
             return (nil, "AIR-L/MIR function count mismatch (" + String(xavListLen(lnames)) + " vs " + String(xavListLen(labels)) + "): cannot map " + want + " to its MIR label", nil)
+        } else if (okf != nil && lnames != nil && f == nil) {
+            return (nil, want + ": cannot bind MIR label " + lbl + " to a validated AIR-L signature", nil)
         } else if (f != nil && xcbMixedOverflowP(nth(2, f), xcbNreg(arch), 0, 0)) {
             return (nil, want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)", nil)
-        } else if ((xavListAnyP({ (i) -> Bool in i >= xcbNreg(arch) }, idxs)) != nil &&
-            (f == nil || !(xcbGprParamsP(nth(2, f))))) {
+        } else if (f == nil && (xavListAnyP({ (i) -> Bool in i >= xcbNreg(arch) }, idxs)) != nil) {
             return (nil, want + ": secret parameter index >= " + String(xcbNreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)", nil)
         } else if (xavListAnyP({ (i) -> Bool in i >= xavListLen(kinds) }, idxs)) != nil {
             return (nil, want + ": secret parameter index out of range", nil)
+        } else if serr != nil {
+            return (nil, serr, nil)
         } else {
             let c0 = xctHpInit(
                 xcbArchCtx(
@@ -4780,9 +4788,11 @@ func xcbCheckMirOpts(_ lmod: Any?, _ mir: [Any], _ want0: Any?, _ idxs: [Any], _
             )
             let ps = (f == nil ? nil : nth(2, f))
             let (c1a, avs) = xctEntryArgsLoop(c0, kinds, 0, idxs, ovr, nil)
-            let c1 = xcbSeedExtraArgs(c1a, avs, 0, xcbNreg(arch))
-            let est = (arch == "a64" ? xcaEntryState(avs, ps) : xcbEntryState(avs, ps))
-            let viols = reverse((xcbRounds(c1, lbl, xcbSeedTcArgs(est, avs, 0, xcbNreg(arch)), 0))["viol"])
+            let gprOvf = (f != nil && xcbGprParamsP(ps))
+            let c1 = (gprOvf != nil ? xcbSeedExtraArgs(c1a, avs, 0, xcbNreg(arch)) : c1a)
+            let est0 = (arch == "a64" ? xcaEntryState(avs, ps) : xcbEntryState(avs, ps))
+            let est = (gprOvf != nil ? xcbSeedTcArgs(est0, avs, 0, xcbNreg(arch)) : est0)
+            let viols = reverse((xcbRounds(c1, lbl, est, 0))["viol"])
             return (viols == nil, (viols == nil ? "OK" : viols.0), viols)
         }
     }
@@ -5024,6 +5034,8 @@ func xcbSecretDesc(_ idxs: [Any], _ ovr: XctAmap) -> String {
                                 return "auto"
                             } else if stringp(k) {
                                 return k
+                            } else if (pairp(k) && k.0 == "span") {
+                                return nth(1, k) + "=" + String(nth(2, k))
                             } else {
                                 return "struct"
                             }

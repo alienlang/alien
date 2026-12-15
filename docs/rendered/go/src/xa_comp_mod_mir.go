@@ -2228,7 +2228,20 @@ func xaCompRtLiveW1dSubs(visited any, acc any, em any) any {
 	s5 := func() any { if (alHas(visited, "rt_d_ecc_hw_flags") || alHas(visited, "rt_d_ecc_bad")) { return xaCompRtLiveFromForms(xaAirRtW1dEccData(), nil, visited, nil, alHead(s4), alTail(s4)) }; return s4 }()
 	s6 := func() any { if (alHas(visited, "rt_d_blake2b_iv") || alHas(visited, "rt_d_blake2b_bad")) { return xaCompRtLiveFromForms(xaAirRtW1dBlake2bData(), nil, visited, nil, alHead(s5), alTail(s5)) }; return s5 }()
 	s7 := func() any { if alHas(visited, "rt_d_sha1_iv") { return xaCompRtLiveFromForms(xaAirRtW1dSha1Data(), nil, visited, nil, alHead(s6), alTail(s6)) }; return s6 }()
-	s8 := func() any { if alHas(visited, "rt_d_hmac_sha256_bad_st") { return xaCompRtLiveFromForms(xaAirRtW1dHmacData(), nil, visited, nil, alHead(s7), alTail(s7)) }; return s7 }()
+	s8 := func() any {
+		if (alHas(visited, "rt_d_hmac_sha256_bad_st") ||
+			alHas(visited, "rt_d_sha256_mid_bad_blk") ||
+			alHas(visited, "rt_d_sha256_mid_bad_arg") ||
+			alHas(visited, "rt_d_sha256_slice_bad_arg") ||
+			alHas(visited, "rt_d_cc_bad_key") ||
+			alHas(visited, "rt_d_cc_bad_nonce") ||
+			alHas(visited, "rt_d_cc_bad_ctr") ||
+			alHas(visited, "rt_d_cc_ctr_ovf")) {
+			return xaCompRtLiveFromForms(xaAirRtW1dHmacData(), nil, visited, nil, alHead(s7), alTail(s7))
+		} else {
+			return s7
+		}
+	}()
 	s9 := func() any { if (alHas(visited, "rt_d_modexp_hw_flags") || alHas(visited, "rt_d_modexp_bad")) { return xaCompRtLiveFromForms(xaAirRtW1dModexpData(), nil, visited, nil, alHead(s8), alTail(s8)) }; return s8 }()
 	if (alHas(visited, "rt_d_sslot_hdr") || alHas(visited, "rt_d_sslot_bad")) {
 		return xaCompRtLiveFromForms(xaAirRtW1dSivData(), nil, visited, nil, alHead(s9), alTail(s9))

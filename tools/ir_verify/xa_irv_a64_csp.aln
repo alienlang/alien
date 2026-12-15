@@ -516,6 +516,7 @@
         "rt_w1d_val_to_low_u64" "rt_b_u64_add_carry" "rt_b_u64_sub_borrow" "rt_b_u64_eq" "rt_b_u64_lt" "rt_b_u64_le"
         "rt_b_u64_gt" "rt_b_u64_ge" "rt_aead_aes128_ecb_hw"
         "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+        "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
         "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw" "rt_argon2_fill_block_avx512"
         "rt_argon2_fill_block_avx2" "rt_media_hw_probe" "rt_crc32_ieee_hw" "rt_adler32_hw" "rt_r4_byte_op_hw" "rt_r4_swizzle4_hw"
@@ -534,7 +535,7 @@
         "rt_ffi_write_i64_dec" "rt_ffi_crc32c" "rt_ffi_find_byte" "rt_ffi_write_i32_vec"
         "rt_ffi_zc_aes128_gcm_seal" "rt_ffi_zc_aes128_gcm_open" "rt_ffi_zc_aes256_gcm_seal"
         "rt_ffi_zc_aes256_gcm_open" "rt_ffi_zc_chacha20_poly1305_seal" "rt_ffi_zc_chacha20_poly1305_open"
-        "rt_ffi_zc_sha256" "rt_ffi_zc_hmac_sha256" "rt_ext_bytes_f32_dot_at_u" "rt_ext_bytes_f32_l2_at_u" "rt_r5_fdct8x8_hw" "rt_r5_idct8x8_hw"
+        "rt_ffi_zc_sha256" "rt_ffi_zc_hmac_sha256" "rt_ffi_zc_chacha20_block" "rt_ffi_zc_chacha20_hp_mask" "rt_ffi_zc_chacha20_xor" "rt_ext_bytes_f32_dot_at_u" "rt_ext_bytes_f32_l2_at_u" "rt_r5_fdct8x8_hw" "rt_r5_idct8x8_hw"
         "rt_r5_png_unfilter_hw" "rt_r5_media_ext_hw" "rt_r5_inflate_hw" "rt_r5_color_hw" "rt_r5_jdec_hw" "rt_r5_jenc_hw"
         "rt_r5_vp8_lpf_hw" "rt_r5_vp8l_xform_hw" "rt_simd_batch_hw" "rt_ffi_memcpy_raw"))
 

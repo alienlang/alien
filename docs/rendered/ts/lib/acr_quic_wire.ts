@@ -52,8 +52,6 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-import * as tls from "./acr_tls";
-
 import * as tc from "./acr_tls_crypto";
 
 export namespace acr_quic_wire {
@@ -579,7 +577,7 @@ export namespace acr_quic_wire {
     if (((!(al_len(hp) === 32n)) || (!(al_len(sample) === 16n)))) {
       return "";
     } else {
-      return al_sub((tls.chacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
+      return al_sub((bytesChacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
     }
   }
 

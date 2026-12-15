@@ -1325,20 +1325,26 @@
                       (t (xa-be-a64-leaf-tag-args params 0 chk)))))
     (xa-rev-prepend entry (xa-append-fast (vec-ref cl 1) (cons (list 'lbl slow) (cdr general))))))
 
+;; Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+(def- xa-be-a64-leaf-zc-fast-body (c-sym rt-zc-sym nparams)
+  (if (fx<= nparams 6) (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'b rt-zc-sym))
+    (let* ((fsz (cond ((fx= nparams 7) 64) ((fx= nparams 9) 80) (t 96)))
+           (d (xa-be-leaf-mk-desc "aarch64" "aapcs64" t nil nil fsz nil))
+           (pack (cond
+                   ((fx= nparams 7) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (str-x 6 31 48)))
+                   ((fx= nparams 9) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6) (ldr-x 9 29 16) (str-x 9 31 64)))
+                   (t '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
+                        (ldp-off 9 10 29 2) (ldp-off 11 12 29 4) (stp-off 9 10 31 8) (stp-off 11 12 31 10))))))
+      (cons (list 'lbl (xa-be-leaf-fast-lbl c-sym))
+        (xa-append-fast (xa-be-a64-leaf-prologue d)
+          (xa-append-fast pack (xa-append-fast (list '(mov-rr 0 31) (list 'bl rt-zc-sym)) (xa-be-a64-leaf-epilogue d '(ret)))))))))
+
 ;; Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
 (def- xa-be-a64-leaf-zc-tramp-try (d flbl idx general)
   (let ((m (xa-be-leaf-zc-crypto-match d flbl idx)))
     (if (null m) general
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (slow (xa-be-leaf-slow-lbl c-sym))
-             (fast (if (fx<= (cdr m) 6) (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'b (car m)))
-                     (let ((fd (xa-be-leaf-mk-desc "aarch64" "aapcs64" t nil nil 96 nil)))
-                       (cons (list 'lbl (xa-be-leaf-fast-lbl c-sym))
-                         (xa-append-fast (xa-be-a64-leaf-prologue fd)
-                           (xa-append-fast
-                             (list '(stp-off 0 1 31 0) '(stp-off 2 3 31 2) '(stp-off 4 5 31 4) '(stp-off 6 7 31 6)
-                                   '(ldp-off 9 10 29 2) '(ldp-off 11 12 29 4) '(stp-off 9 10 31 8) '(stp-off 11 12 31 10)
-                                   '(mov-rr 0 31) (list 'bl (car m)))
-                             (xa-be-a64-leaf-epilogue fd '(ret)))))))))
+             (fast (xa-be-a64-leaf-zc-fast-body c-sym (car m) (cdr m))))
         (xa-rev-prepend (xa-be-a64-leaf-entry-guards c-sym slow)
           (xa-append-fast fast (cons (list 'lbl slow) (cdr general))))))))
 

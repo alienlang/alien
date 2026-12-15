@@ -698,6 +698,16 @@
     (if (not (and (stringp hdr) (stringp data))) (xae-raise "Runtime type error: bytes-sha256-slice expects str") nil)
     (if (not (and (fixnump off) (fixnump slen))) (xae-raise "Runtime type error: bytes-sha256-slice expects i64") nil)
     (bytes-sha256-slice hdr data off slen)))
+
+;; Builtin handler for RFC 8439 bytes-chacha20-block(key, counter, nonce) delegating directly to the compiled builtin.
+(def xae-b-bytes-chacha20-block (args genv)
+  (if (not (fx= (length args) 3)) (xae-raise "bytes-chacha20-block expects 3 arguments") nil)
+  (bytes-chacha20-block (nth 0 args) (nth 1 args) (nth 2 args)))
+
+;; Builtin handler for RFC 8439 bytes-chacha20-xor(key, counter, nonce, data) delegating directly to the compiled builtin.
+(def xae-b-bytes-chacha20-xor (args genv)
+  (if (not (fx= (length args) 4)) (xae-raise "bytes-chacha20-xor expects 4 arguments") nil)
+  (bytes-chacha20-xor (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)))
 (xae-def-b xae-b-string-downcase "string-downcase" string-downcase str)
 (xae-def-b xae-b-char-code "char-code" char-code str)
 (xae-def-b xae-b-string-to-symbol "string-to-symbol" sym str)

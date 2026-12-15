@@ -190,47 +190,55 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 
-// Table of the 8 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export aead12-p).
+// Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 func xclShimOps() any {
 	return []any{
 		[]any{
 			"alien_aes128_gcm_seal",
 			"rt_zc_aes128_gcm_seal_ctx",
 			"crypto_cabi/alien-aes128-gcm-seal",
-			true,
+			12,
 		},
 		[]any{
 			"alien_aes128_gcm_open",
 			"rt_zc_aes128_gcm_open_ctx",
 			"crypto_cabi/alien-aes128-gcm-open",
-			true,
+			12,
 		},
 		[]any{
 			"alien_aes256_gcm_seal",
 			"rt_zc_aes256_gcm_seal_ctx",
 			"crypto_cabi/alien-aes256-gcm-seal",
-			true,
+			12,
 		},
 		[]any{
 			"alien_aes256_gcm_open",
 			"rt_zc_aes256_gcm_open_ctx",
 			"crypto_cabi/alien-aes256-gcm-open",
-			true,
+			12,
 		},
 		[]any{
 			"alien_chacha20_poly1305_seal",
 			"rt_zc_chacha20_poly1305_seal_ctx",
 			"crypto_cabi/alien-chacha20-poly1305-seal",
-			true,
+			12,
 		},
 		[]any{
 			"alien_chacha20_poly1305_open",
 			"rt_zc_chacha20_poly1305_open_ctx",
 			"crypto_cabi/alien-chacha20-poly1305-open",
-			true,
+			12,
 		},
-		[]any{"alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", nil},
-		[]any{"alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", nil},
+		[]any{"alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", 4},
+		[]any{"alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", 6},
+		[]any{"alien_chacha20_block", "rt_zc_chacha20_block_raw", "crypto_cabi/alien-chacha20-block", 7},
+		[]any{
+			"alien_chacha20_hp_mask",
+			"rt_zc_chacha20_hp_mask_raw",
+			"crypto_cabi/alien-chacha20-hp-mask",
+			6,
+		},
+		[]any{"alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9},
 	}
 }
 
@@ -1327,26 +1335,31 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 	}
 }
 
-// True when `pol` describes a 12-argument AEAD fast or slow shim (with caller stack arguments).
-func xclShimAead12P(pol any) bool {
+// Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+func xclShimNargs(pol any) int64 {
 	pk := alAt(pol, 0)
-	return (((pk == 5) || (pk == 6)) &&
-		(alLen(pol) > 2) &&
-		(!(alAt(pol, 2) == nil)) &&
-		alTruthy(nth(3, alAt(pol, 2))))
+	if (((pk == 5) || (pk == 6)) && (alLen(pol) > 2) && (!(alAt(pol, 2) == nil))) {
+		return nth(3, alAt(pol, 2))
+	} else {
+		return 0
+	}
 }
 
-// True when an incoming stack-arg read over `[lo, end)` is inside the exact 12-arg caller window.
+// True when an incoming stack-arg read over `[lo, end)` is inside the exact caller stack-arg window for `pol`.
 func xclShimStackArgOkP(arch string, pol any, lo int64, end int64) bool {
-	if (!alTruthy(xclShimAead12P(pol))) {
-		return nil
-	} else if alEqual(arch, "aarch64") {
-		return ((lo >= 0) &&
-			(end <= 32) &&
+	na := xclShimNargs(pol)
+	if alEqual(arch, "aarch64") {
+		return ((na > 8) &&
+			(lo >= 0) &&
+			(end <= alWrap((8 * alWrap((na - 8))))) &&
 			((lo & 7) == 0) &&
 			((alWrap((end - lo)) == 8) || (alWrap((end - lo)) == 16)))
 	} else {
-		return ((lo >= 8) && (end <= 56) && ((lo & 7) == 0) && (alWrap((end - lo)) == 8))
+		return ((na > 6) &&
+			(lo >= 8) &&
+			(end <= alWrap((8 + alWrap((8 * alWrap((na - 6))))))) &&
+			((lo & 7) == 0) &&
+			(alWrap((end - lo)) == 8))
 	}
 }
 
@@ -1362,11 +1375,7 @@ func xclShimExtBranchKind(pol any, op int64, tnm any) int64 {
 		(!(row == nil)) &&
 		alEqual(tnm, alCat("xa_lf_slow_", nth(0, row)))) {
 		return -2
-	} else if ((pk == 5) &&
-		(op == 5) &&
-		(!(row == nil)) &&
-		(!(alTruthy(nth(3, row)))) &&
-		alEqual(tnm, nth(1, row))) {
+	} else if ((pk == 5) && (op == 5) && (!(row == nil)) && (nth(3, row) <= 6) && alEqual(tnm, nth(1, row))) {
 		return -2
 	} else if (((pk == 6) || (pk == 8)) && alEqual(tnm, "rt_err_catch_depth")) {
 		return -3
@@ -1382,7 +1391,7 @@ func xclShimCallKind(arch string, pol any, tnm any) any {
 	row := func() any { if (alLen(pol) > 2) { return alAt(pol, 2) }; return nil }()
 	if ((tnm == nil) || (!stringp(tnm))) {
 		return nil
-	} else if ((pk == 5) && (!(row == nil)) && alTruthy(nth(3, row)) && alEqual(tnm, nth(1, row))) {
+	} else if ((pk == 5) && (!(row == nil)) && (nth(3, row) > 6) && alEqual(tnm, nth(1, row))) {
 		return alSym("rt-zc")
 	} else if ((pk == 8) && alEqual(arch, "aarch64")) {
 		sub := func() any { if (alLen(pol) > 2) { return alAt(pol, 2) }; return nil }()
@@ -1583,19 +1592,25 @@ func xclShimKillBelowSp(st any, spOk bool, spOff int64) any {
 	return []any{alAt(st, 0), cm1}
 }
 
-// Exact argument register keys read by a C-ABI export (`alien_sha256`=4, `alien_hmac_sha256`=6, AEAD=6/8 reg args).
+// Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
 // local
 func xclShimExportArgRegs(a64 bool, pol any) any {
-	base := func() any { if ((alLen(pol) > 2) && (!(alAt(pol, 2) == nil))) { return nth(0, alAt(pol, 2)) }; return "" }()
-	if alEqual(base, "alien_sha256") {
+	na := xclShimNargs(pol)
+	if (na == 4) {
 		if alTruthy(a64) {
 			return []any{0, 1, 2, 3}
 		} else {
 			return []any{7, 6, 2, 1}
 		}
-	} else if alEqual(base, "alien_hmac_sha256") {
+	} else if (na == 6) {
 		if alTruthy(a64) {
 			return []any{0, 1, 2, 3, 4, 5}
+		} else {
+			return []any{7, 6, 2, 1, 8, 9}
+		}
+	} else if (na == 7) {
+		if alTruthy(a64) {
+			return []any{0, 1, 2, 3, 4, 5, 6}
 		} else {
 			return []any{7, 6, 2, 1, 8, 9}
 		}
@@ -1692,28 +1707,34 @@ func xclShimStepCall(st any, ins any, cx any) any {
 		argk := func() any { if alTruthy(a64) { return 0 }; return 7 }()
 		av := xclRv(st, argk)
 		lo := func() any { if (xclK(av) == 5) { return xclSplo(av) }; return 1 }()
+		csz := alWrap((8 * xclShimNargs(pol)))
 		ctxOk := alAnd(
-			(xclK(av) == 5),
+			(csz > 0),
 			func() any {
 				return alAnd(
-					(xclSplo(av) == xclSphi(av)),
+					(xclK(av) == 5),
 					func() any {
 						return alAnd(
-							spOk,
+							(xclSplo(av) == xclSphi(av)),
 							func() any {
 								return alAnd(
-									(lo >= spOff),
+									spOk,
 									func() any {
 										return alAnd(
-											(alWrap((lo + 96)) <= 0),
+											(lo >= spOff),
 											func() any {
 												return alAnd(
-													((lo & 3) == 0),
+													(alWrap((lo + csz)) <= 0),
 													func() any {
-														return func() any {
-															cj := xclCjoinRange(stK, xclCkey(lo), xclCkey(alWrap((lo + 95))), 1)
-															return ((!(cj == 2)) && (!(cj == 15)) && (!alTruthy(xclVerdictP(cj))))
-														}()
+														return alAnd(
+															((lo & 3) == 0),
+															func() any {
+																return func() any {
+																	cj := xclCjoinRange(stK, xclCkey(lo), xclCkey(alWrap((lo + alWrap((csz - 1))))), 1)
+																	return ((!(cj == 2)) && (!(cj == 15)) && (!alTruthy(xclVerdictP(cj))))
+																}()
+															},
+														)
 													},
 												)
 											},
@@ -1726,7 +1747,7 @@ func xclShimStepCall(st any, ins any, cx any) any {
 				)
 			},
 		)
-		e1 := func() any { if alTruthy(ctxOk) { return e0 }; return alCons("untracked, out-of-frame, or uninitialized/secret 96B ctx passed to rt_zc_*", e0) }()
+		e1 := func() any { if alTruthy(ctxOk) { return e0 }; return alCons(alCat("untracked, out-of-frame, or uninitialized/secret ", alStr(csz), "B ctx passed to rt_zc_*"), e0) }()
 		rv := func() any {
 			if ((alLen(pol) > 2) &&
 				(!(alAt(pol, 2) == nil)) &&

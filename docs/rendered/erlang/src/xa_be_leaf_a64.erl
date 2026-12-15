@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 96 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_leaf_gmask/1, xa_be_a64_leaf_fmask/0, xa_be_a64_leaf_cc4/1, xa_be_a64_leaf_gread_p/3, xa_be_a64_leaf_greads_p/4, xa_be_a64_leaf_freads_ok_p/3, xa_be_a64_leaf_xfer/10, xa_be_a64_leaf_gw_ok_p/2, xa_be_a64_leaf_base_ok_p/3, xa_be_a64_leaf_mo_ro/1, xa_be_a64_leaf_u_mins/4, xa_be_a64_leaf_fp_xfer/4, xa_be_a64_leaf_ldst_size/1, xa_be_a64_leaf_u_mem/4, xa_be_a64_leaf_scaled_ok_p/2, xa_be_a64_leaf_simm9_p/1, xa_be_a64_leaf_imm7_p/1, xa_be_a64_leaf_st_eq_p/2, xa_be_a64_leaf_meet/2, xa_be_a64_leaf_u_walk/8, xa_be_a64_leaf_u_emit/7, xa_be_a64_leaf_gw/1, xa_be_a64_leaf_gw_mask/2, xa_be_a64_leaf_or_regs/2, xa_be_a64_leaf_ra_unframe/1, xa_be_a64_leaf_unframe_exits/2, xa_be_a64_leaf_min_neg_fp_s/3, xa_be_a64_leaf_min_neg_fp/2, xa_be_a64_leaf_sp_op/1, xa_be_a64_leaf_fp_op/1, xa_be_a64_leaf_remap_spills/5, xa_be_a64_leaf_uses_fp_off_p/2, xa_be_a64_leaf_clone_u_ex/11, xa_be_a64_leaf_bail_refs/3, xa_be_a64_leaf_writes_p/2, xa_be_a64_leaf_imm_word/4, xa_be_a64_leaf_hw_ok_p/1, xa_be_a64_leaf_movk_apply/2, xa_be_a64_leaf_bm_word/3, xa_be_a64_leaf_hibit/2, xa_be_a64_leaf_bm_rep/4, xa_be_a64_leaf_gpr_p/1, xa_be_a64_leaf_inv_cc/1, xa_be_a64_leaf_same_val_p/4, xa_be_a64_leaf_no_write_in/4, xa_be_a64_leaf_reach_nzcv_any/2, xa_be_a64_leaf_rna_loop/2, xa_be_a64_leaf_nzcv_sat_p/2, xa_be_a64_leaf_cmp_reg/1, xa_be_a64_leaf_nz_at_p/6, xa_be_a64_leaf_nz_bcond_p/4, xa_be_a64_leaf_slot_written_s_p/3, xa_be_a64_leaf_slot_written_p/2, xa_be_a64_leaf_wwalk/10, xa_be_a64_leaf_wpreds/11, xa_be_a64_leaf_zwalk/7, xa_be_a64_leaf_zpreds/8, xa_be_a64_leaf_zdef/10, xa_be_a64_leaf_bind_p/5, xa_be_a64_leaf_bwalk/8, xa_be_a64_leaf_bpreds/9, xa_be_a64_leaf_div_ok_s_p/4, xa_be_a64_leaf_div_ok_p/3, xa_be_a64_leaf_div_scan/7, xa_be_a64_leaf_arg_regs/4, xa_be_a64_leaf_cs_pairs/4, xa_be_a64_leaf_slot_moves/3, xa_be_a64_leaf_prologue/1, xa_be_a64_leaf_epilogue/2, xa_be_a64_leaf_bail_stub/2, xa_be_a64_leaf_frame_rets/3, xa_be_a64_leaf_fast_body/5, xa_be_a64_leaf_final_ok_p/4, xa_be_a64_leaf_final_scan/6, xa_be_a64_leaf_cabi_split/8, xa_be_a64_leaf_cabi_load_stk/3, xa_be_a64_emit_entry_params_leaf_c_abi/9, xa_be_a64_leaf_param_homes/5, xa_be_a64_leaf_param_homes_loop/8, xa_be_a64_leaf_arg_regs_cls/2, xa_be_a64_leaf_fix_regs_cls/3, xa_be_a64_leaf_check_cls/4, xa_be_a64_leaf_tag_cls/3, xa_be_a64_leaf_ra_tgt_cs/0, xa_be_a64_leaf_u_compile_plan/5, xa_be_a64_leaf_u_clone_checked_ex/11, xa_be_a64_leaf_u_sig_p/2, xa_be_a64_leaf_u_try_td/4, xa_be_a64_leaf_u_try_fin/5, xa_be_a64_leaf_u_try_td_opt/5, xa_be_a64_leaf_u_try_td_opt_u/6, xa_be_a64_leaf_u_assemble/5, xa_be_a64_leaf_emit_tramp3/4, xa_be_a64_leaf_tramp3_try_td/5]).
 
@@ -3230,6 +3230,52 @@ xa_be_a64_leaf_emit_tramp3(CSym, Params0, Cl, General) ->
     end,
     xa_rev_prepend(Entry, xa_append_fast(al_at(Cl, 1), al_cons([lbl, Slow], al_cdr(General)))).
 
+%% Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+% local
+xa_be_a64_leaf_zc_fast_body(CSym, RtZcSym, Nparams) ->
+    case (Nparams =< 6) of
+        true -> [[lbl, xa_be_leaf_fast_lbl(CSym)], [b, RtZcSym]];
+        false ->
+            Fsz = case (Nparams =:= 7) of
+                true -> 64;
+                false -> case (Nparams =:= 9) of
+                    true -> 80;
+                    false -> 96
+                end
+            end,
+            D = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, nil, nil, Fsz, nil),
+            Pack = case (Nparams =:= 7) of
+                true -> [['stp-off', 0, 1, 31, 0], ['stp-off', 2, 3, 31, 2], ['stp-off', 4, 5, 31, 4], ['str-x', 6, 31, 48]];
+                false -> case (Nparams =:= 9) of
+                    true -> [
+                        ['stp-off', 0, 1, 31, 0],
+                        ['stp-off', 2, 3, 31, 2],
+                        ['stp-off', 4, 5, 31, 4],
+                        ['stp-off', 6, 7, 31, 6],
+                        ['ldr-x', 9, 29, 16],
+                        ['str-x', 9, 31, 64]
+                    ];
+                    false -> [
+                        ['stp-off', 0, 1, 31, 0],
+                        ['stp-off', 2, 3, 31, 2],
+                        ['stp-off', 4, 5, 31, 4],
+                        ['stp-off', 6, 7, 31, 6],
+                        ['ldp-off', 9, 10, 29, 2],
+                        ['ldp-off', 11, 12, 29, 4],
+                        ['stp-off', 9, 10, 31, 8],
+                        ['stp-off', 11, 12, 31, 10]
+                    ]
+                end
+            end,
+            al_cons([lbl, xa_be_leaf_fast_lbl(CSym)], xa_append_fast(
+    xa_be_a64_leaf_prologue(D),
+    xa_append_fast(
+        Pack,
+        xa_append_fast([['mov-rr', 0, 31], [bl, RtZcSym]], xa_be_a64_leaf_epilogue(D, [ret]))
+    )
+))
+    end.
+
 %% Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
 % local
 xa_be_a64_leaf_zc_tramp_try(D, Flbl, Idx, General) ->
@@ -3239,29 +3285,7 @@ xa_be_a64_leaf_zc_tramp_try(D, Flbl, Idx, General) ->
         false ->
             CSym = xa_ffi_exp_c_sym(D),
             Slow = xa_be_leaf_slow_lbl(CSym),
-            Fast = case (al_cdr(M) =< 6) of
-                true -> [[lbl, xa_be_leaf_fast_lbl(CSym)], [b, al_car(M)]];
-                false ->
-                    Fd = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, nil, nil, 96, nil),
-                    al_cons([lbl, xa_be_leaf_fast_lbl(CSym)], xa_append_fast(
-    xa_be_a64_leaf_prologue(Fd),
-    xa_append_fast(
-        [
-            ['stp-off', 0, 1, 31, 0],
-            ['stp-off', 2, 3, 31, 2],
-            ['stp-off', 4, 5, 31, 4],
-            ['stp-off', 6, 7, 31, 6],
-            ['ldp-off', 9, 10, 29, 2],
-            ['ldp-off', 11, 12, 29, 4],
-            ['stp-off', 9, 10, 31, 8],
-            ['stp-off', 11, 12, 31, 10],
-            ['mov-rr', 0, 31],
-            [bl, al_car(M)]
-        ],
-        xa_be_a64_leaf_epilogue(Fd, [ret])
-    )
-))
-            end,
+            Fast = xa_be_a64_leaf_zc_fast_body(CSym, al_car(M), al_cdr(M)),
             xa_rev_prepend(
                 xa_be_a64_leaf_entry_guards(CSym, Slow),
                 xa_append_fast(Fast, al_cons([lbl, Slow], al_cdr(General)))

@@ -573,51 +573,69 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
 [[nodiscard]] AlVal xcl_shim_dsts_in(auto ds, auto allowed, std::string msg);
 [[nodiscard]] AlVal xcl_shim_step_a64_pair(auto st, auto ins, auto pol, std::string arch);
 
-/// Table of the 8 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export aead12-p).
+/// Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 [[nodiscard]] AlVal xcl_shim_ops() {
   return sexp(
     sexp(
       "alien_aes128_gcm_seal",
       "rt_zc_aes128_gcm_seal_ctx",
       "crypto_cabi/alien-aes128-gcm-seal",
-      true
+      int64_t{12}
     ),
     sexp(
       "alien_aes128_gcm_open",
       "rt_zc_aes128_gcm_open_ctx",
       "crypto_cabi/alien-aes128-gcm-open",
-      true
+      int64_t{12}
     ),
     sexp(
       "alien_aes256_gcm_seal",
       "rt_zc_aes256_gcm_seal_ctx",
       "crypto_cabi/alien-aes256-gcm-seal",
-      true
+      int64_t{12}
     ),
     sexp(
       "alien_aes256_gcm_open",
       "rt_zc_aes256_gcm_open_ctx",
       "crypto_cabi/alien-aes256-gcm-open",
-      true
+      int64_t{12}
     ),
     sexp(
       "alien_chacha20_poly1305_seal",
       "rt_zc_chacha20_poly1305_seal_ctx",
       "crypto_cabi/alien-chacha20-poly1305-seal",
-      true
+      int64_t{12}
     ),
     sexp(
       "alien_chacha20_poly1305_open",
       "rt_zc_chacha20_poly1305_open_ctx",
       "crypto_cabi/alien-chacha20-poly1305-open",
-      true
+      int64_t{12}
     ),
-    sexp("alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", nullptr),
+    sexp("alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", int64_t{4}),
     sexp(
       "alien_hmac_sha256",
       "rt_zc_hmac_sha256_raw",
       "crypto_cabi/alien-hmac-sha256",
-      nullptr
+      int64_t{6}
+    ),
+    sexp(
+      "alien_chacha20_block",
+      "rt_zc_chacha20_block_raw",
+      "crypto_cabi/alien-chacha20-block",
+      int64_t{7}
+    ),
+    sexp(
+      "alien_chacha20_hp_mask",
+      "rt_zc_chacha20_hp_mask_raw",
+      "crypto_cabi/alien-chacha20-hp-mask",
+      int64_t{6}
+    ),
+    sexp(
+      "alien_chacha20_xor",
+      "rt_zc_chacha20_xor_raw",
+      "crypto_cabi/alien-chacha20-xor",
+      int64_t{9}
     )
   );
 }
@@ -1974,27 +1992,31 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   }
 }
 
-/// True when `pol` describes a 12-argument AEAD fast or slow shim (with caller stack arguments).
-[[nodiscard]] bool xcl_shim_aead12_p(auto pol) {
+/// Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+[[nodiscard]] int64_t xcl_shim_nargs(auto pol) {
   const auto pk = al_at_c<0>(pol);
-  return (((pk == int64_t{5}) || (pk == int64_t{6})) &&
+  if (((pk == int64_t{5}) || (pk == int64_t{6})) &&
     (al_len(pol) > int64_t{2}) &&
-    (!al_is_null(al_at_c<2>(pol))) &&
-    al_truthy(al_nth(int64_t{3}, al_at_c<2>(pol))));
+    (!al_is_null(al_at_c<2>(pol)))) {
+    return al_nth(int64_t{3}, al_at_c<2>(pol));
+  } else {
+    return int64_t{0};
+  }
 }
 
-/// True when an incoming stack-arg read over `[lo, end)` is inside the exact 12-arg caller window.
+/// True when an incoming stack-arg read over `[lo, end)` is inside the exact caller stack-arg window for `pol`.
 [[nodiscard]] bool xcl_shim_stack_arg_ok_p(std::string arch, auto pol, int64_t lo, int64_t end) {
-  if (!xcl_shim_aead12_p(pol)) {
-    return false;
-  } else if (al_equal(arch, "aarch64")) {
-    return ((lo >= int64_t{0}) &&
-      (end <= int64_t{32}) &&
+  const auto na = xcl_shim_nargs(pol);
+  if (al_equal(arch, "aarch64")) {
+    return ((na > int64_t{8}) &&
+      (lo >= int64_t{0}) &&
+      (end <= al_fx_mul(int64_t{8}, al_fx_sub(na, int64_t{8}))) &&
       ((lo & int64_t{7}) == int64_t{0}) &&
       ((al_fx_sub(end, lo) == int64_t{8}) || (al_fx_sub(end, lo) == int64_t{16})));
   } else {
-    return ((lo >= int64_t{8}) &&
-      (end <= int64_t{56}) &&
+    return ((na > int64_t{6}) &&
+      (lo >= int64_t{8}) &&
+      (end <= al_fx_add(int64_t{8}, al_fx_mul(int64_t{8}, al_fx_sub(na, int64_t{6})))) &&
       ((lo & int64_t{7}) == int64_t{0}) &&
       (al_fx_sub(end, lo) == int64_t{8}));
   }
@@ -2015,7 +2037,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   } else if ((pk == int64_t{5}) &&
     (op == int64_t{5}) &&
     (!al_is_null(row)) &&
-    (!(al_truthy(al_nth(int64_t{3}, row)))) &&
+    (al_nth(int64_t{3}, row) <= int64_t{6}) &&
     al_equal(tnm, al_nth(int64_t{1}, row))) {
     return int64_t{-2};
   } else if (((pk == int64_t{6}) || (pk == int64_t{8})) && al_equal(tnm, "rt_err_catch_depth")) {
@@ -2034,7 +2056,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     return nullptr;
   } else if ((pk == int64_t{5}) &&
     (!al_is_null(row)) &&
-    al_truthy(al_nth(int64_t{3}, row)) &&
+    (al_nth(int64_t{3}, row) > int64_t{6}) &&
     al_equal(tnm, al_nth(int64_t{1}, row))) {
     return al_sym("rt-zc");
   } else if ((pk == int64_t{8}) && al_equal(arch, "aarch64")) {
@@ -2281,19 +2303,25 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   return std::vector<AlVal>{al_at_c<0>(st), cm1};
 }
 
-/// Exact argument register keys read by a C-ABI export (`alien_sha256`=4, `alien_hmac_sha256`=6, AEAD=6/8 reg args).
+/// Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
 // local
 [[nodiscard]] AlVal xcl_shim_export_arg_regs(bool a64, auto pol) {
-  const auto base = al_if(((al_len(pol) > int64_t{2}) && (!al_is_null(al_at_c<2>(pol)))), [&]() { return al_nth(int64_t{0}, al_at_c<2>(pol)); }, [&]() { return ""; });
-  if (al_equal(base, "alien_sha256")) {
+  const auto na = xcl_shim_nargs(pol);
+  if (na == int64_t{4}) {
     if (a64) {
       return sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3});
     } else {
       return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1});
     }
-  } else if (al_equal(base, "alien_hmac_sha256")) {
+  } else if (na == int64_t{6}) {
     if (a64) {
       return sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5});
+    } else {
+      return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9});
+    }
+  } else if (na == int64_t{7}) {
+    if (a64) {
+      return sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5}, int64_t{6});
     } else {
       return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9});
     }
@@ -2421,28 +2449,39 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     const auto argk = (al_truthy(a64) ? int64_t{0} : int64_t{7});
     const auto av = xcl_rv(st, argk);
     const auto lo = al_if((xcl_k(av) == int64_t{5}), [&]() { return xcl_splo(av); }, [&]() { return int64_t{1}; });
+    const auto csz = al_fx_mul(int64_t{8}, xcl_shim_nargs(pol));
     const auto ctx_ok = al_and(
-      (xcl_k(av) == int64_t{5}),
+      (csz > int64_t{0}),
       [&]() -> AlVal {
         return al_and(
-          (xcl_splo(av) == xcl_sphi(av)),
+          (xcl_k(av) == int64_t{5}),
           [&]() -> AlVal {
             return al_and(
-              sp_ok,
+              (xcl_splo(av) == xcl_sphi(av)),
               [&]() -> AlVal {
                 return al_and(
-                  (lo >= sp_off),
+                  sp_ok,
                   [&]() -> AlVal {
                     return al_and(
-                      (al_fx_add(lo, int64_t{96}) <= int64_t{0}),
+                      (lo >= sp_off),
                       [&]() -> AlVal {
                         return al_and(
-                          ((lo & int64_t{3}) == int64_t{0}),
+                          (al_fx_add(lo, csz) <= int64_t{0}),
                           [&]() -> AlVal {
-                            return [&]() -> AlVal {
-                              const auto cj = xcl_cjoin_range(st_k, xcl_ckey(lo), xcl_ckey(al_fx_add(lo, int64_t{95})), int64_t{1});
-                              return ((!(cj == int64_t{2})) && (!(cj == int64_t{15})) && (!xcl_verdict_p(cj)));
-                            }();
+                            return al_and(
+                              ((lo & int64_t{3}) == int64_t{0}),
+                              [&]() -> AlVal {
+                                return [&]() -> AlVal {
+                                  const auto cj = xcl_cjoin_range(
+                                    st_k,
+                                    xcl_ckey(lo),
+                                    xcl_ckey(al_fx_add(lo, al_fx_sub(csz, int64_t{1}))),
+                                    int64_t{1}
+                                  );
+                                  return ((!(cj == int64_t{2})) && (!(cj == int64_t{15})) && (!xcl_verdict_p(cj)));
+                                }();
+                              }
+                            );
                           }
                         );
                       }
@@ -2455,7 +2494,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
         );
       }
     );
-    const auto e1 = al_if(al_truthy(ctx_ok), [&]() { return e0; }, [&]() { return al_cons("untracked, out-of-frame, or uninitialized/secret 96B ctx passed to rt_zc_*", e0); });
+    const auto e1 = al_if(al_truthy(ctx_ok), [&]() { return e0; }, [&]() { return al_cons(al_cat("untracked, out-of-frame, or uninitialized/secret ", al_str(csz), "B ctx passed to rt_zc_*"), e0); });
     const auto rv = [&]() -> AlVal {
       if ((al_len(pol) > int64_t{2}) &&
         (!al_is_null(al_at_c<2>(pol))) &&

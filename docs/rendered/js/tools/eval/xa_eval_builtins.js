@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 180 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1247,6 +1247,22 @@ function xaeBBytesSha256Slice(args, genv) {
     xaeRaise("Runtime type error: bytes-sha256-slice expects i64");
   }
   return bytesSha256Slice(hdr, data, off, slen);
+}
+
+/** Builtin handler for RFC 8439 bytes-chacha20-block(key, counter, nonce) delegating directly to the compiled builtin. */
+function xaeBBytesChacha20Block(args, genv) {
+  if ((!(al_len(args) === 3n))) {
+    xaeRaise("bytes-chacha20-block expects 3 arguments");
+  }
+  return bytesChacha20Block(nth(0n, args), nth(1n, args), nth(2n, args));
+}
+
+/** Builtin handler for RFC 8439 bytes-chacha20-xor(key, counter, nonce, data) delegating directly to the compiled builtin. */
+function xaeBBytesChacha20Xor(args, genv) {
+  if ((!(al_len(args) === 4n))) {
+    xaeRaise("bytes-chacha20-xor expects 4 arguments");
+  }
+  return bytesChacha20Xor(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args));
 }
 
 xaeDefB(xaeBStringDowncase, "string-downcase", stringDowncase, str);

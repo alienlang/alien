@@ -193,6 +193,7 @@
          (if (or (fx< u 0) (fx> u 1000000) (fx> (fx- (xcl-sphi bv) (xcl-splo bv)) 1000000)) (vec 1 0 0)
            (vec 0 (fx+ (xcl-splo bv) d) (fx+ (fx+ (xcl-sphi bv) d) (fx* u (at mem 5)))))))
       ((fx= bv 4) (vec 1 0 0))
+      ((and (fx= bv 83) (fx>= x 0) (not (fx= xv 0)) (not (fx= (xcl-k xv) 3)) (not (fx= xv 43))) (vec 2 d 83))
       ((or (fx= bv 0) (fx= xv 0) (fx= bv 43) (and (fx= (xcl-k bv) 3) (fx>= x 0)) (fx= (xcl-k xv) 3)) (vec 6 0 0))
       ((and (fx= (xcl-k bv) 3) (fx< x 0)) (vec 2 d bv))
       (t (vec 3 0 0)))))
@@ -240,6 +241,17 @@
        (let ((d (at ea 1)) (sub (at ea 2)))
          (cond
            ((fx= sub 3) 1)
+           ((fx= sub 67)
+            (cond ((or (fx< d 0) (fx> (fx+ d w) 40)) 2)
+                  ((and (fx< d 24) (fx> (fx+ d w) 16)) 2)
+                  ((and (fx= d 24) (fx= w 8)) 83)
+                  (t 1)))
+           ((fx= sub 75)
+            (cond ((or (fx< d 0) (fx> (fx+ d w) 56)) 2)
+                  ((and (fx< d 24) (fx> (fx+ d w) 16)) 2)
+                  ((and (fx= d 40) (fx= w 8)) 83)
+                  (t 1)))
+           ((fx= sub 83) 2)
            ((fx= sub 11)
             (cond
               ((fx= d 0) 11)
@@ -313,14 +325,26 @@
 (def xcl-store-ex (st ea (w i64) (v i64) (sp i64) (pk i64))
   (xcl-store-pol st ea w v sp (vec pk 0)))
 
+;; ChaCha20 HW leaf policy tag (`'cc-blk` = 40B ctx/outp@24, `'cc-xor` = 56B ctx/outp@40), or nil.
+(def- xcl-cc-leaf-tag (pol)
+  (if (and (not (null pol)) (fx> (len pol) 3)) (at pol 3) nil))
+
+;; Exact byte-range check for ChaCha20 HW leaf ctx loads (`67` = 40 B block ctx, `75` = 56 B xor ctx).
+(def- xcl-cc-ctx-load-err ((sub i64) (d i64) (w i64)) -> (? str)
+  (cond
+    ((and (fx= sub 67) (or (fx< d 0) (fx> (fx+ d w) 40))) "ChaCha20 block ctx load out of 40B bounds")
+    ((and (fx= sub 75) (or (fx< d 0) (fx> (fx+ d w) 56))) "ChaCha20 xor ctx load out of 56B bounds")
+    (t nil)))
+
 ;; Policy-aware variant of `xcl-store`: enforces strict provenance separation on TCB (`11`), TCB_HI (`51+`),
-;; write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), and CALLER_FP (`59`), clears
-;; stale trap FP/SP (`-1`/`-2`) and invalidated save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]`
-;; pairing, and splits `st[84]` ONLY on `EXACT1 (14)`.
+;; write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), CALLER_FP (`59`),
+;; ChaCha20 ctx (`67`/`75`) and declared `outp` role (`83`), clears stale trap FP/SP (`-1`/`-2`) and invalidated
+;; save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]` pairing, and splits `st[84]` on `EXACT1 (14)`.
 (def xcl-store-pol (st ea (w i64) (v i64) (sp i64) pol)
   (let ((k (at ea 0))
         (vk (xcl-k v))
         (pk (if (null pol) 0 (at pol 0)))
+        (cc (xcl-cc-leaf-tag pol))
         (sub-p (if (and (not (null pol)) (fx> (len pol) 2)) (at pol 2) nil)))
     (cond
       ((fx= k 0)
@@ -331,12 +355,25 @@
                   (st1 (xcl-cstore st (xcl-ckey lo) (xcl-ckey (fx- end 1)) lo end v exact))
                   (st2 (xcl-shim-inval-sb-tok st1 lo end)))
              (cons (if is-flag1 (xcl-set st2 84 2) st2) nil)))))
-      ((fx= k 1) (cons (xcl-smear st sp v) (if (fx= v 2) "secret stored to the stack at an unbounded offset" nil)))
+      ((fx= k 1)
+       (cons (xcl-smear st sp v)
+         (cond ((not (null cc)) "unbounded stack store in ChaCha20 HW leaf")
+               ((fx= v 2) "secret stored to the stack at an unbounded offset")
+               (t nil))))
       ((and (fx= k 2) (not (fx= (at ea 2) 3)))
        (let ((d (at ea 1))
              (sub (at ea 2))
              (pub-sc (or (fx= vk 1) (fx= v 6) (fx= v 14) (fx= v 38) (xcl-cs-p v))))
          (cond
+           ((fx= sub 83)
+            (cond
+              ((fx< d 0) (cons st "negative offset store through ChaCha20 outp forbidden"))
+              ((xcl-stk-p v) (cons st "stack pointer stored outside the frame"))
+              ((or (fx= vk 3) (fx= v 0)) (cons st "context/global pointer stored into output buffer"))
+              ((fx= v 15) (cons st "clobbered/undefined value stored into output buffer"))
+              ((xcl-verdict-p v) (cons st "verdict value stored into output buffer"))
+              (t (cons st nil))))
+           ((or (fx= sub 67) (fx= sub 75)) (cons st "store into read-only ChaCha20 ctx forbidden"))
            ((or (fx= v 2) (xcl-verdict-p v)) (cons st "secret or verdict stored into TCB/context memory"))
            ((fx= v 15) (cons st "clobbered/undefined value stored into TCB/context memory"))
            ((fx= sub 11)
@@ -392,6 +429,9 @@
               (t (cons st "invalid value stored to TC save buffer"))))
            ((xcl-global-p sub) (cons st "plain store to GLOBAL memory forbidden"))
            (t (cons st "store through disallowed context subkind")))))
+      ((fx= k 5) (cons st "secret-indexed memory access"))
+      ((fx= k 7) (cons st "clobbered/undefined register used as memory address"))
+      ((not (null cc)) (cons st "ChaCha20 HW leaf store outside declared outp buffer"))
       ((xcl-stk-p v) (cons st "stack pointer stored outside the frame"))
       ((and (or (fx= v 2) (fx= v 15) (xcl-verdict-p v)) (fx= k 2))
        (cons st "secret/clobbered/verdict stored into the public context struct"))
@@ -401,8 +441,6 @@
        (cons st "secret/clobbered/verdict stored through a pointer that may alias context or global memory"))
       ((and (or (fx= vk 3) (fx= v 0)) (or (fx= k 2) (fx= k 4) (fx= k 6)))
        (cons st "context/global pointer stored into public-read memory"))
-      ((fx= k 5) (cons st "secret-indexed memory access"))
-      ((fx= k 7) (cons st "clobbered/undefined register used as memory address"))
       (t (cons st nil)))))
 
 ;;; ---------------------------------------------------------------------------
@@ -462,6 +500,11 @@
           ((and (fx>= pk 4) (fx= (at ea 0) 1)) (cons 2 "stack load at unbounded or unproved offset"))
           ((and (fx= (at ea 0) 2) (fx= (at ea 2) 19) (not (fx= (at mem 4) 0))) (cons 2 "load from write-only CATCH_REC"))
           ((and (fx= (at ea 0) 2) (fx= (at ea 2) 59) (not (fx= (at mem 4) 0))) (cons 2 "load through caller frame pointer forbidden"))
+          ((and (fx= (at ea 0) 2) (not (fx= (at mem 4) 0))
+                (not (null (xcl-cc-ctx-load-err (at ea 2) (at ea 1) (at mem 3)))))
+           (cons 2 (xcl-cc-ctx-load-err (at ea 2) (at ea 1) (at mem 3))))
+          ((and (not (null (xcl-cc-leaf-tag pol))) (fx= (at ea 0) 6) (not (fx= (at mem 4) 0)))
+           (cons 2 "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)"))
           ((and (fx= (at ea 0) 2) (fx= (at ea 2) 35)
                 (not (null (xcl-shim-p8-buf-load-err st pol (at ea 1) (at mem 3)))))
            (cons 2 (xcl-shim-p8-buf-load-err st pol (at ea 1) (at mem 3))))
@@ -509,6 +552,7 @@
     ((and (or (fx= pk 6) (fx= pk 8)) (fx= v 19) (fx= imm 32)) 19)
     ((and (fx>= pk 4) (xcl-global-p v) (fx>= imm 0) (fx< imm 4096))
      (if (and (fx= pk 8) (not (fx= imm 0))) 27 v))
+    ((and (fx= v 83) (fx>= imm 0)) 83)
     ((or (fx= (xcl-k v) 3) (fx= v 0)) 0)
     ((and (fx>= imm 0) (fx>= (xcl-ub v) 0)) (xcl-pv (fx+ (xcl-ub v) imm)))
     (t 1)))
@@ -576,15 +620,16 @@
          (if (or (fx= dv 2) (fx= cv 2) (fx= dv 15) (fx= cv 15) (xcl-verdict-p dv) (xcl-verdict-p cv))
            (cons st (list "secret or clobbered memory access in stos"))
            (let ((r
-                   (xcl-store st
+                   (xcl-store-pol st
                      (cond
                        ((xcl-stk-p dv) (vec 1 0 0))
                        ((fx= dv 0) (vec 6 0 0))
-                       ((fx= dv 3) (vec 2 0 0))
+                       ((fx= (xcl-k dv) 3) (vec 2 0 dv))
                        (t (vec 3 0 0)))
                      1
                      (xcl-rv st 0)
-                     (xcl-rv st spk))))
+                     (xcl-rv st spk)
+                     pol)))
              (cons (xcl-set (xcl-set (xcl-set (car r) 7 (xcl-norm dv)) 1 (xcl-pv 0)) 81 -1) (if (null (cdr r)) nil (list (cdr r)))))))))))
 
 ;; AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame
@@ -631,6 +676,10 @@
               (bad-c (cond
                        ((and (fx= ek 2) (fx= (at ea 2) 19)) "load from write-only CATCH_REC")
                        ((and (fx= ek 2) (fx= (at ea 2) 59)) "load through caller frame pointer forbidden")
+                       ((and (fx= ek 2) (not (null (xcl-cc-ctx-load-err (at ea 2) (at ea 1) 16))))
+                        (xcl-cc-ctx-load-err (at ea 2) (at ea 1) 16))
+                       ((and (not (null (xcl-cc-leaf-tag pol))) (fx= ek 6))
+                        "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)")
                        ((and (fx= ek 2) (fx= (at ea 2) 35)) (xcl-shim-p8-buf-load-err st pol (at ea 1) 16))
                        (t nil)))
               (above (and (not pubm) (fx= ek 0) (fx> (fx+ (at ea 2) 16) 0)))
@@ -688,7 +737,7 @@
                         ((or (fx= sc 15) (xcl-verdict-p sc)) (cons "clobbered/verdict variable shift count" e0))
                         (t e0)))))
              (t (xcl-finish st ins (xcl-add2-v (xcl-rv st (car (at ins 3))) (xcl-rv st (nth 1 (at ins 3)))) av e0))))
-          ((fx= op 2) (xcl-finish st ins (if (and (or (fx= pk 6) (fx= pk 8)) (fx= (at ins 9) 1)) 14 (xcl-pv (at ins 9))) av e0))
+          ((fx= op 2) (xcl-finish st ins (if (and (or (fx= pk 6) (fx= pk 8) (not (null (xcl-cc-leaf-tag pol)))) (fx= (at ins 9) 1)) 14 (xcl-pv (at ins 9))) av e0))
           ((fx= op 1) (xcl-finish st ins (let ((v (if (fx= lv -1) (xcl-rv st (car (at ins 3))) lv))) (if (and (fx= v 6) (not (fx= pk 6))) 1 v)) av e0))
           ((and (fx= pk 6) (equal (at ins 6) "test") (null (at ins 4))
                 (fx= (xav-list-len (at ins 3)) 1) (fx>= (at ins 9) 1) (fx<= (at ins 9) 7)
@@ -831,6 +880,7 @@
 ;; Register name of key k for diagnostics.
 (def xcl-kname (cx (k i64)) -> str
   (cond
+    ((fx= k 80) "flags")
     ((equal (get cx "arch") "aarch64")
      (if (fx>= k 32) (cat "v" (str (fx- k 32))) (cat "x" (str k))))
     ((fx< k 16) (cat "r" (str k)))
@@ -906,21 +956,24 @@
 ;; return value (permitting raw verdict `22` only on AEAD open shims), and all `xcl-ret-base` invariants.
 (def xcl-ret (cx (i i64) st)
   (let* ((pol (get cx "pol")) (pk (at pol 0))
+         (cc (xcl-cc-leaf-tag pol))
          (rv (xcl-rv st 0))
          (open-ok (and (or (fx= pk 5) (fx= pk 6)) (fx> (len pol) 2) (not (null (at pol 2)))
                        (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")))
          (cx0 (xcl-ret-base (xcl-mark-exit cx 1) i st))
          (cx1 (cond
-                ((and (fx>= pk 4) (fx<= pk 6) (fx= rv 15))
+                ((and (or (and (fx>= pk 4) (fx<= pk 6)) (not (null cc))) (fx= rv 15))
                  (xcl-err cx0 i "call-clobbered/undefined value returned in rax/x0"))
-                ((and (fx>= pk 4) (fx= rv 2))
+                ((and (or (fx>= pk 4) (not (null cc))) (fx= rv 2))
                  (xcl-err cx0 i "secret value returned in rax/x0"))
                 ((and (fx>= pk 4) (xcl-verdict-p rv) (not (and open-ok (fx= rv 22))))
                  (xcl-err cx0 i "secret verdict returned in rax/x0 outside open-shim policy"))
+                ((and (not (null cc)) (not (fx= rv 14)))
+                 (xcl-err cx0 i "ChaCha20 HW leaf must return exact public constant 1 in rax/x0"))
                 (t cx0))))
     (cond
       ((fx= pk 4) (xcl-err cx1 i "entry shim must dispatch to slow/fast paths, not ret"))
-      ((and (fx= pk 5) (not (xcl-shim-aead12-p pol)))
+      ((and (fx= pk 5) (fx<= (xcl-shim-nargs pol) 6))
        (xcl-err cx1 i "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret"))
       ((and (fx= pk 5) (not (fx= (xcl-rv st 87) 1)))
        (xcl-err cx1 i "fast AEAD shim returned without calling paired rt_zc_* kernel"))
@@ -1078,11 +1131,15 @@
                  ("rt_aead_aes_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9))
                  ("rt_aead_aes128_cbcmac_hw" 1 0 (1 2 3 4 9))
                  ("rt_aead_aes128_ctr_hw" 1 0 (1 2 3 4 9 13 14))
+                 ("rt_aead_chacha20_block_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-blk)
+                 ("rt_aead_chacha20_xor_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-xor)
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1 strict-cc)
                  ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
                  ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0))
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
                  ("rt_aead_aes_ecb_hw" 1 0) ("rt_aead_aes128_cbcmac_hw" 1 0) ("rt_aead_aes128_ctr_hw" 1 0)
+                 ("rt_aead_chacha20_block_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-blk)
+                 ("rt_aead_chacha20_xor_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-xor)
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1)
                  ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
                  ("rt_argon2_fill_block_avx512" 2 0) ("rt_argon2_fill_block_avx2" 2 0)
@@ -1101,7 +1158,10 @@
     ((null tbl) nil)
     ((equal (caar tbl) name)
      (let ((row (cdar tbl)))
-       (if (null (cddr row)) (vec (car row) (nth 1 row)) (vec (car row) (nth 1 row) (nth 2 row)))))
+       (cond
+         ((null (cddr row)) (vec (car row) (nth 1 row)))
+         ((null (cdr (cddr row))) (vec (car row) (nth 1 row) (nth 2 row)))
+         (t (vec (car row) (nth 1 row) (nth 2 row) (nth 3 row))))))
     (t (xcl-policy-find (cdr tbl) name))))
 
 ;; Every known leaf (and C-ABI crypto shim) name of arch.
@@ -1109,12 +1169,14 @@
   (xav-append-fast
     (if (equal arch "aarch64")
       '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw"
-        "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw" "rt_aead_aes128_gcm_hw"
+        "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+        "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw" "rt_aead_aes128_gcm_hw"
         "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_sha256_blocks_shani"
         "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64")
       (xav-append-fast
         '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw"
-          "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw" "rt_aead_aes128_gcm_hw"
+          "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+          "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw" "rt_aead_aes128_gcm_hw"
           "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
           "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
           "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512" "rt_keccak1x_hw" "rt_keccak1x_avx512"
@@ -1185,7 +1247,11 @@
          (cs-init (xcl-shim-cs-init arch pol))
          (init-regs (xav-append-fast cs-init
                       (cond
-                        ((fx= pk 1) (list (cons ctxk 3)))
+                        ((fx= pk 1)
+                         (list (cons ctxk (cond
+                                            ((equal sym "rt_aead_chacha20_block_hw") 67)
+                                            ((equal sym "rt_aead_chacha20_xor_hw") 75)
+                                            (t 3)))))
                         ((fx= pk 7) (list (cons 28 11) (cons 9 35)))
                         ((and (fx= pk 8) (eq (at pol 2) 'entry))
                          (list (cons 28 11) (cons 9 35) (cons 11 155) (cons 12 219) (cons 29 59)))
@@ -1215,7 +1281,7 @@
               (if (and (not (fx= (fxand exm 4) 0)) (or (null asym) (not (fx= (fxand exm 2) 0))))
                 nil
                 (cat sym ": entry shim has no reachable slow/fast dispatch exit")))
-             ((and (fx= pk 5) (not (xcl-shim-aead12-p pol)))
+             ((and (fx= pk 5) (fx<= (xcl-shim-nargs pol) 6))
               (if (not (fx= (fxand exm 2) 0))
                 nil
                 (cat sym ": fast hash shim has no reachable tail-jump exit to paired rt_zc_* kernel")))

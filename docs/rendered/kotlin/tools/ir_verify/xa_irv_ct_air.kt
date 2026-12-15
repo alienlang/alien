@@ -233,10 +233,16 @@ fun xctConst(c: Any?): Any? {
     if (xctFixP(c)) {
         val lo = c and 65535L
         val v = xctMk(null, lo xor 65535L, lo, (c >= 0L && c < 65536L), true, null, null)
-        if (c >= 0L) {
-            return xctWithNn(v)
-        } else {
-            return v
+        when {
+            (c >= 65536L && c <= 2147483648L) -> {
+                return (xctWithNn(v) + (12L to c + 1L))
+            }
+            c >= 0L -> {
+                return xctWithNn(v)
+            }
+            else -> {
+                return v
+            }
         }
     } else {
         return xctPub()
@@ -374,6 +380,15 @@ private fun xctUubLadder(u: Long): Any? {
         }
         u <= 4096L -> {
             return 4096L
+        }
+        u <= 65536L -> {
+            return 65536L
+        }
+        u <= 16777216L -> {
+            return 16777216L
+        }
+        u <= 2147483649L -> {
+            return 2147483649L
         }
         else -> {
             return null
@@ -528,75 +543,37 @@ fun xctSameP(a: Any?, b: Any?): Boolean {
     return xctSer(a) == xctSer(b)
 }
 
-// Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
-// a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
-// `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
+// Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 fun xctAnd(a: Any?, b: Any?): Any? {
-    val hz = (xctHz(a) != null || xctHz(b) != null)
-    val nfx = ((xctNn(a) != null && xctFx(a) != null) || (xctNn(b) != null && xctFx(b) != null))
-    val r = xctMk(
-        (xctS(a) != null || xctS(b) != null),
-        xctKz(a) or xctKz(b),
-        xctKo(a) and xctKo(b),
-        hz,
-        (hz != null || nfx != null || (xctFx(a) != null && xctFx(b) != null)),
-        xctRsUnion(xctMemRs(a), xctMemRs(b)),
-        null
-    )
-    val r1 = if (xctNn(a) != null || xctNn(b) != null) xctWithNn(r) else r
-    val ua = if (xctNn(a) != null && xctScalarP(a) && xctScalarP(b)) xctUub(a) else null
-    val ub = if (xctNn(b) != null && xctScalarP(a) && xctScalarP(b)) xctUub(b) else null
-    val u = run {
-        when {
-            (numberp(ua) && numberp(ub)) -> {
-                if (ua < ub) {
-                    ua
-                } else {
-                    ub
-                }
-            }
-            numberp(ua) -> {
-                ua
-            }
-            numberp(ub) -> {
-                ub
-            }
-            else -> {
-                null
-            }
-        }
-    }
-    if (numberp(u) && !xctKnownP(r1)) {
-        return (r1 + (12L to u))
-    } else {
-        return r1
-    }
+    return xctAndRaw(a, b, null)
 }
 
-// Bitwise or.
+// Bitwise or: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 fun xctOr(a: Any?, b: Any?): Any? {
+    val rs0 = xctRsUnion(xctMemRs(a), xctMemRs(b))
     return xctMk(
         (xctS(a) != null || xctS(b) != null),
         xctKz(a) and xctKz(b),
         xctKo(a) or xctKo(b),
         (xctHz(a) != null && xctHz(b) != null),
         (xctFx(a) != null && xctFx(b) != null),
-        xctRsUnion(xctMemRs(a), xctMemRs(b)),
+        if (rs0 == null) null else xctRsAddUnk(rs0),
         null
     )
 }
 
-// Bitwise xor.
+// Bitwise xor: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 fun xctXor(a: Any?, b: Any?): Any? {
     val kz = (xctKz(a) and xctKz(b)) or (xctKo(a) and xctKo(b))
     val ko = (xctKz(a) and xctKo(b)) or (xctKo(a) and xctKz(b))
+    val rs0 = xctRsUnion(xctMemRs(a), xctMemRs(b))
     return xctMk(
         (xctS(a) != null || xctS(b) != null),
         kz,
         ko,
         (xctHz(a) != null && xctHz(b) != null),
         (xctFx(a) != null && xctFx(b) != null),
-        xctRsUnion(xctMemRs(a), xctMemRs(b)),
+        if (rs0 == null) null else xctRsAddUnk(rs0),
         null
     )
 }
@@ -700,7 +677,10 @@ fun xctLbSub(a: Any?, b: Any?, subP: Boolean, r: Any?): Any? {
     if (!subP && pure != null && xctNn(a) != null && xctNn(b) != null && !xctKnownP(r1)) {
         val ma = xctMaxOf(a)
         val mb = xctMaxOf(b)
-        if (numberp(ma) && numberp(mb) && ma <= 67108864L && mb <= 67108864L) {
+        if (numberp(ma) &&
+            numberp(mb) &&
+            (xctHz(a) != null || ma <= 4096L) &&
+            (xctHz(b) != null || mb <= 4096L)) {
             val sm = ma + mb
             val r2 = (xctWithNn(r1) + (4L to true))
             val r3 = if (sm < 65536L) (r2 + (3L to true)) else r2
@@ -1886,6 +1866,12 @@ fun xctRtKind(name: String): Any? {
         name == "rt_b_bytes_aes128_ctr32be" -> {
             return "aead-ctr"
         }
+        name == "rt_b_bytes_chacha20_block" -> {
+            return "cc-blk"
+        }
+        name == "rt_b_bytes_chacha20_xor" -> {
+            return "cc-xor"
+        }
         (name == "rt_b_bytes_aes128_gcm_seal" ||
             name == "rt_b_bytes_aes256_gcm_seal" ||
             name == "rt_b_bytes_aes128_gcm_seal_iv" ||
@@ -1979,11 +1965,25 @@ fun xctRtKind(name: String): Any? {
         (name == "rt_aead_chacha20_avx2" || name == "rt_aead_chacha20_avx512") -> {
             return "zc-cc-hw"
         }
+        name == "rt_aead_chacha20_block_hw" -> {
+            return "zc-cc-blk-hw"
+        }
+        name == "rt_aead_chacha20_xor_hw" -> {
+            return "zc-cc-xor-hw"
+        }
         name == "rt_sha256_blocks_shani" -> {
             return "zc-shani"
         }
-        (name == "rt_ffi_zc_sha256" || name == "rt_ffi_zc_hmac_sha256") -> {
+        (name == "rt_ffi_zc_sha256" ||
+            name == "rt_ffi_zc_hmac_sha256" ||
+            name == "rt_ffi_zc_chacha20_hp_mask") -> {
             return "zc-ffi-hash"
+        }
+        name == "rt_ffi_zc_chacha20_block" -> {
+            return "zc-ffi-cc7"
+        }
+        name == "rt_ffi_zc_chacha20_xor" -> {
+            return "zc-ffi-cc9"
         }
         (name == "rt_ffi_zc_aes128_gcm_seal" ||
             name == "rt_ffi_zc_aes128_gcm_open" ||
@@ -2219,6 +2219,9 @@ fun xctRtWrite(c: XaiCfgMap, kind: String, name: String, args: List<Any?>, site:
             kind == "aead-seal" ||
             kind == "aead-open") -> {
             return xctRtAead(c, kind, name, args, site, where)
+        }
+        (kind == "cc-blk" || kind == "cc-xor") -> {
+            return xctRtCcStream(c, kind == "cc-xor", name, args, site, where)
         }
         (kind == "sslot-seal-into" || kind == "sslot-open-into") -> {
             return xctRtSslotAeadInto(c, kind == "sslot-open-into", name, args, site, where)
@@ -3170,6 +3173,17 @@ fun xctRtApply(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where
                 return Triple(c2, r, true)
             }
         }
+        (kind == "zc-cc-blk-hw" || kind == "zc-cc-xor-hw") -> {
+            if (!(c["rt-mode"] != null)) {
+                return Triple(xctViol(
+                    c,
+                    where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
+                ), xctSec(), null)
+            } else {
+                val (c2, r) = xctRtZcCcHw(c, kind == "zc-cc-xor-hw", name, args, where)
+                return Triple(c2, r, true)
+            }
+        }
         kind == "zc-shani" -> {
             if (!(c["rt-mode"] != null)) {
                 return Triple(xctViol(
@@ -3181,7 +3195,7 @@ fun xctRtApply(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where
                 return Triple(c2, r, true)
             }
         }
-        (kind == "zc-ffi-hash" || kind == "zc-ffi-aead") -> {
+        (kind == "zc-ffi-hash" || kind == "zc-ffi-cc7" || kind == "zc-ffi-cc9" || kind == "zc-ffi-aead") -> {
             val (c2, r) = xctRtZcFfi(c, name, args, where)
             return Triple(c2, r, true)
         }
@@ -3203,7 +3217,7 @@ fun xctParseSpec(spec: String): Any? {
         return listOf(null, null, null, null, "invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec)
     } else {
         val r = xctParseIdxList(sub(spec, k + 1L, spec.length), 0L, 0L, null, null, emptyMap())
-        if (r == "bad") {
+        if (r == "bad" || !((xctSpanOvrOkP(r.first, r.second)) != null)) {
             return listOf(
                 null,
                 null,
@@ -3260,11 +3274,15 @@ fun xctSuffixKind(b: Long): Any? {
 }
 
 // Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-// (indices . overrides) or 'bad.
+// (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
 fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?>, ovr: XctAmap): Any? {
+    val inOut = { k: Long -> xavListAnyP({ j: Long -> j == k }, out) }
     when {
         i >= s.length -> {
             when {
+                (have && xctSpanEntryP(ovr[acc]) != null && inOut(acc) != null) -> {
+                    return "bad"
+                }
                 have -> {
                     return Pair(reverse(Pair(acc, out)), ovr)
                 }
@@ -3277,7 +3295,7 @@ fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?
             }
         }
         s[i.toInt()] == 44L -> {
-            if (have) {
+            if (have && !(xctSpanEntryP(ovr[acc]) != null && inOut(acc) != null)) {
                 return xctParseIdxList(s, i + 1L, 0L, null, Pair(acc, out), ovr)
             } else {
                 return "bad"
@@ -3289,11 +3307,28 @@ fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?
         (have &&
             xctSuffixKind(s[i.toInt()]) != null &&
             ((i + 1L) == s.length || s[(i + 1L).toInt()] == 44L)) -> {
-            return xctParseIdxList(s, i + 1L, acc, have, out, (ovr + (acc to xctSuffixKind(s[i.toInt()]))))
+            if (xctSpanEntryP(ovr[acc]) != null) {
+                return "bad"
+            } else {
+                return xctParseIdxList(s, i + 1L, acc, have, out, (ovr + (acc to xctSuffixKind(s[i.toInt()]))))
+            }
+        }
+        (have &&
+            (s[i.toInt()] == 112L || s[i.toInt()] == 80L) &&
+            (i + 1L) < s.length &&
+            s[(i + 1L).toInt()] == 61L) -> {
+            val r = xctParseSpanCap(s, i, acc)
+            if (pairp(r) && !ovr.containsKey(acc) && !(inOut(acc) != null)) {
+                return xctParseIdxList(s, r.second, acc, have, out, (ovr + (acc to r.first)))
+            } else {
+                return "bad"
+            }
         }
         (have && xctStructOpenP(s, i)) -> {
             val r = xctParseStruct(s, i)
-            if (pairp(r) && (r.second == s.length || s[r.second.toInt()] == 44L)) {
+            if (pairp(r) &&
+                !(xctSpanEntryP(ovr[acc]) != null) &&
+                (r.second == s.length || s[r.second.toInt()] == 44L)) {
                 return xctParseIdxList(s, r.second, acc, have, out, (ovr + (acc to r.first)))
             } else {
                 return "bad"
@@ -3487,7 +3522,14 @@ fun xctEntryAv(c: XaiCfgMap, kind: Any?, id: String, secret: Boolean): Any? {
             return Pair(xctRgPut(c, id, null, null, null, "rawbuf"), xctWithPo(xctMk(null, 0L, 0L, null, null, (emptyMap() + (id to true)), null), 0L))
         }
         else -> {
-            return Pair(xctRgPut(c, id, secret, secret, null, "obj"), xctMk(secret, 0L, 0L, null, null, (emptyMap() + (id to true)), null))
+            return Pair(xctRgPut(c, id, secret, secret, null, "obj"), run {
+                val av = xctMk(secret, 0L, 0L, null, null, (emptyMap() + (id to true)), null)
+                if (secret) {
+                    av
+                } else {
+                    (av + (13L to "val0"))
+                }
+            })
         }
     }
 }
@@ -4421,20 +4463,21 @@ fun xctEvalBinop(c: XaiCfgMap, op: String, dst: String, args: List<Any?>): Any? 
         }
         op == "l.and" -> {
             if (narrow != null) {
-                return xctDef(c, dst, xctData(listOf(a, b)))
+                return xctDef(c, dst, xctDataUnattr(listOf(a, b)))
             } else {
+                val ut = (xctImm(nth(0L, args)) == -8L || xctImm(nth(1L, args)) == -8L)
                 return xctDef(
                     if (symbolp(nth(0L, args)) && (nth(0L, args)) != null && xctKnownP(b) && xctKo(b) == 7L) (c + ("cdefs" to (c["cdefs"] + ("t7:" + dst to (nth(0L, args)).toString())))) else c,
                     dst,
-                    xctAnd(a, b)
+                    xctAndRaw(a, b, ut)
                 )
             }
         }
         op == "l.or" -> {
-            return xctDef(c, dst, if (narrow != null) xctData(listOf(a, b)) else xctOr(a, b))
+            return xctDef(c, dst, if (narrow != null) xctDataUnattr(listOf(a, b)) else xctOr(a, b))
         }
         op == "l.xor" -> {
-            return xctDef(c, dst, if (narrow != null) xctData(listOf(a, b)) else xctXor(a, b))
+            return xctDef(c, dst, if (narrow != null) xctDataUnattr(listOf(a, b)) else xctXor(a, b))
         }
         (op == "l.rotr32" && (xctImm(nth(1L, args))) == null && xctS(b) != null) -> {
             return xctDef(
@@ -4554,7 +4597,7 @@ fun xctEvalUnop(c: XaiCfgMap, op: String, dst: String, args: List<Any?>, cls: An
                 return xctDef(c, dst, if (narrow != null && sw >= dw) xctData(listOf(a)) else xctZext(a, sw))
             }
             op == "l.trunc" -> {
-                return xctDef(c, dst, xctData(listOf(a)))
+                return xctDef(c, dst, xctDataUnattr(listOf(a)))
             }
             op == "l.not" -> {
                 return xctDef(c, dst, if (narrow != null) xctData(listOf(a)) else xctNot(a))
@@ -4763,7 +4806,7 @@ fun xctBinopP(op: String): Boolean {
 // h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
 // when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
 // public pointers into constant data.
-fun xctEvalHconst(c: XaiCfgMap, dst: String, args: List<Any?>): Any? {
+fun xctEvalHconst(c: XaiCfgMap, dst: String, args: List<Any?>, cls: Any?): Any? {
     val x = args.first
     return xctDef(
         c,
@@ -4773,11 +4816,11 @@ fun xctEvalHconst(c: XaiCfgMap, dst: String, args: List<Any?>): Any? {
                 (pairp(x) && xavAirId(x.first) == "i") -> {
                     xctHconstInt(nth(1L, x))
                 }
-                (pairp(x) && xavAirId(x.first) == "str") -> {
+                (xctHconstStrP(x, cls)) != null -> {
                     xctPtrAv("cstr", "str")
                 }
                 else -> {
-                    xctPtrAv("const", "obj")
+                    ((xctPtrAv("const", "obj")) + (13L to "val0"))
                 }
             }
         }
@@ -4808,7 +4851,7 @@ fun xctEvalInst(c: XaiCfgMap, ins: Any?): XaiCfgMap {
     val c_2 = if (dsts == null) c else (c + ("tys" to (c["tys"] + (dst to dsts.first.second))))
     when {
         op == "h.const" -> {
-            return xctEvalHconst(c_2, dst, args)
+            return xctEvalHconst(c_2, dst, args, nth(3L, ins))
         }
         xctLoadOpP(op) -> {
             return xctEvalLoad(c_2, op, dsts, args)
@@ -5012,7 +5055,8 @@ fun xctDoCall(c: XaiCfgMap, op: String, args: List<Any?>, dst: String): Any? {
                 op == "tailcall" ||
                 (c["rt-mode"] != null && (op == "call.rt" || op == "tailcall.rt"))) &&
             c["fns"].containsKey(name)) -> {
-            return xctCallFn(c, name, avs, dst)
+            val (c2, r) = xctCallFn(c, name, avs, dst)
+            return Pair(xctResolveDizAu(c2, dst, args.second), r)
         }
         name == "rt_x64_wr_slow" -> {
             return Pair(xctViol(c, where + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)"), xctTop())
@@ -5243,13 +5287,19 @@ fun xctBrFacts(c: XaiCfgMap, condX: Any?): Pair<List<Any?>, List<Any?>> {
         val bmax = if (!(xctS(b) != null) && xctScalarP(b) && xctNn(b) != null) xctMaxOf(b) else null
         val uf = { strict: Boolean ->
             val u = if (numberp(bmax)) if (strict) bmax else bmax + 1L else null
-            if (numberp(u) && u > 0L && u < 65536L) {
+            if (numberp(u) && u > 0L && u <= 2147483649L) {
                 both("u:" + u.toString() + ":")
             } else {
                 null
             }
         }
-        val ubs = { strict: Boolean -> append(uf(strict), append(both("ub:"), xctSh3UbFacts(c, nm, va))) }
+        val ubs = { strict: Boolean ->
+            if (xctKnownP(b) || xctHz(b) != null) {
+                append(uf(strict), append(both("ub:"), xctSh3UbFacts(c, nm, va)))
+            } else {
+                uf(strict)
+            }
+        }
         val ufx = { strict: Boolean ->
             val base = if (!(xctS(b) != null) && xctScalarP(b) && xctFx(b) != null && !(xctS(a) != null) && xctScalarP(a)) append(both(""), both("fx:")) else both("")
             append(uf(strict), base)
@@ -5280,7 +5330,7 @@ fun xctBrFacts(c: XaiCfgMap, condX: Any?): Pair<List<Any?>, List<Any?>> {
             d.first == "ugt" -> {
                 return Pair(null, ufx(null))
             }
-            !((xctKnownP(b) || xctHz(b) != null) &&
+            !((xctKnownP(b) || xctHz(b) != null || (numberp(bmax) && bmax <= 2147483648L)) &&
                 !(xctS(b) != null) &&
                 xctScalarP(b) &&
                 !(xctS(a) != null) &&
@@ -5339,7 +5389,7 @@ fun xctAddRet(c: XaiCfgMap, r: Any?): XaiCfgMap {
         val ndi = xctDiInter(oldDi, di)
         val mayZ = xctKo(r) == 0L
         val oldDz = c["ret-diz"]
-        val ndz = if (mayZ != null) xctDiInter(oldDz, di) else oldDz
+        val ndz = if (mayZ != null) xctDiInter(oldDz, xctRetDizFacts(c, di)) else oldDz
         val chg = (old == null ||
             !(xctSameP(old, nv)) ||
             !(xctDiSer(oldDi) == xctDiSer(ndi)) ||
@@ -5657,24 +5707,31 @@ fun xctCheckAirOpts(lmod: Any?, want0: Any?, idxs: List<Any?>, ovr: XctAmap, dec
             val f = fns[name]
             val kinds = reverse(xavListFold({ acc: List<Any?>, p -> Pair(xctParamKind(p), acc) }, null, nth(2L, f)))
             val bad = xavListAnyP({ i -> i >= xavListLen(kinds) }, idxs)
-            if (bad != null) {
-                return listOf(
-                    null,
-                    name + ": secret parameter index out of range (arity " + xavListLen(kinds).toString() + ")",
-                    null,
-                    name
-                )
-            } else {
-                val (c0, avs) = xctEntryArgsLoop(
-                    ((((xctNewCtx(declass) + ("rt-mode" to rtMode)) + ("fns" to fns)) + ("pfs" to emptyMap())) + ("rec-fns" to xctPrecomputeRecFns(fns, rtMode))),
-                    kinds,
-                    0L,
-                    idxs,
-                    ovr,
-                    null
-                )
-                val viols = reverse((xctRounds(c0, name, avs, 0L))["viol"])
-                return listOf(viols == null, if (viols == null) "OK" else viols.first, viols, name)
+            val serr = xctSpanBindErr(name, kinds, idxs, ovr)
+            when {
+                bad != null -> {
+                    return listOf(
+                        null,
+                        name + ": secret parameter index out of range (arity " + xavListLen(kinds).toString() + ")",
+                        null,
+                        name
+                    )
+                }
+                serr != null -> {
+                    return listOf(null, serr, null, name)
+                }
+                else -> {
+                    val (c0, avs) = xctEntryArgsLoop(
+                        ((((xctNewCtx(declass) + ("rt-mode" to rtMode)) + ("fns" to fns)) + ("pfs" to emptyMap())) + ("rec-fns" to xctPrecomputeRecFns(fns, rtMode))),
+                        kinds,
+                        0L,
+                        idxs,
+                        ovr,
+                        null
+                    )
+                    val viols = reverse((xctRounds(c0, name, avs, 0L))["viol"])
+                    return listOf(viols == null, if (viols == null) "OK" else viols.first, viols, name)
+                }
             }
         }
     }

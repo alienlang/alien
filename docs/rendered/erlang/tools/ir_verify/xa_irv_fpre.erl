@@ -2488,6 +2488,8 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_aead_aes_ecb_hw") orelse
         (Nm =:= "rt_aead_aes128_cbcmac_hw") orelse
         (Nm =:= "rt_aead_aes128_ctr_hw") orelse
+        (Nm =:= "rt_aead_chacha20_block_hw") orelse
+        (Nm =:= "rt_aead_chacha20_xor_hw") orelse
         (Nm =:= "rt_aead_aes128_gcm_hw") orelse
         (Nm =:= "rt_aead_aes256_gcm_hw") orelse
         (Nm =:= "rt_adler32_hw") orelse
@@ -2551,6 +2553,8 @@ xav_fp_hw_avx2_stub_p(Nm) ->
         (Nm =:= "rt_aead_aes256_gcm_siv_hw") orelse
         (Nm =:= "rt_aead_chacha20_avx2") orelse
         (Nm =:= "rt_aead_chacha20_avx512") orelse
+        (Nm =:= "rt_aead_chacha20_block_hw") orelse
+        (Nm =:= "rt_aead_chacha20_xor_hw") orelse
         (Nm =:= "rt_argon2_fill_block_avx2") orelse
         (Nm =:= "rt_argon2_fill_block_avx512") orelse
         (Nm =:= "rt_sha512_blocks_hw") orelse

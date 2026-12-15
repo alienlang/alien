@@ -807,6 +807,9 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-chacha20-poly1305-open") orelse
                 (S =:= "ffi-sha256") orelse
                 (S =:= "ffi-hmac-sha256") orelse
+                (S =:= "ffi-chacha20-block") orelse
+                (S =:= "ffi-chacha20-hp-mask") orelse
+                (S =:= "ffi-chacha20-xor") orelse
                 (S =:= "sys-fd-read-ptr") orelse
                 (S =:= "sys-fd-read-exact-ptr") orelse
                 (S =:= "sys-fd-write-ptr") orelse

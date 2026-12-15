@@ -570,7 +570,7 @@ pn_nonce(Iv, Pn) ->
 hp_mask(Hp, Sample) ->
     case ((not (al_len(Hp) =:= 32)) orelse (not (al_len(Sample) =:= 16))) of
         true -> "";
-        false -> al_sub(acr_tls:chacha20_block(Hp, bytes_u32_at(Sample, 0), al_sub(Sample, 4, 16)), 0, 5)
+        false -> al_sub(bytes_chacha20_block(Hp, bytes_u32_at(Sample, 0), al_sub(Sample, 4, 16)), 0, 5)
     end.
 
 %% Append zero bytes (PADDING frames) until payload has at least n bytes.

@@ -195,7 +195,26 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       "rt_d_sha256_slice_bad_arg",
       "string",
       "bytes-sha256-slice: invalid offset, length, or total size\n"
-    )
+    ),
+    sexp(
+      al_sym("data"),
+      "rt_d_cc_bad_key",
+      "string",
+      "bytes-chacha20: key must be 32 bytes\n"
+    ),
+    sexp(
+      al_sym("data"),
+      "rt_d_cc_bad_nonce",
+      "string",
+      "bytes-chacha20: nonce must be 12 bytes\n"
+    ),
+    sexp(
+      al_sym("data"),
+      "rt_d_cc_bad_ctr",
+      "string",
+      "bytes-chacha20: counter out of u32 range\n"
+    ),
+    sexp(al_sym("data"), "rt_d_cc_ctr_ovf", "string", "bytes-chacha20: counter overflow\n")
   );
 }
 
@@ -3483,11 +3502,12 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         ),
         sexp(
           al_sym("call-void"),
-          "rt_w1d_chacha20_block_sw",
+          "rt_w1d_chacha20_block_hw",
           al_sym("hpp"),
           sexp(al_sym("+"), al_sym("samplep"), int64_t{4}),
           al_sym("ctr"),
-          al_sym("blk")
+          sexp(al_sym("ptr->i64"), al_sym("blk")),
+          al_sym("fl")
         ),
         sexp(
           al_sym("store"),

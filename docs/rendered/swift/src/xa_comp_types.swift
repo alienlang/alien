@@ -1796,7 +1796,9 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             } else if (argc == 3 && (xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")) != nil) {
                 return "int"
             } else if ((argc == 4 && hn == "ffi-sha256") ||
-                (argc == 6 && hn == "ffi-hmac-sha256") ||
+                (argc == 6 && (xaStrIn(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask")) != nil) ||
+                (argc == 7 && hn == "ffi-chacha20-block") ||
+                (argc == 9 && hn == "ffi-chacha20-xor") ||
                 (argc == 12 &&
                     (xaStrIn(
                         hn,

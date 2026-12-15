@@ -30,16 +30,19 @@
 ;;;                          strict entry write-set confinement.
 ;;; ============================================================================
 
-;; Table of the 8 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export aead12-p).
+;; Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 (def xcl-shim-ops ()
-  '(("alien_aes128_gcm_seal" "rt_zc_aes128_gcm_seal_ctx" "crypto_cabi/alien-aes128-gcm-seal" t)
-    ("alien_aes128_gcm_open" "rt_zc_aes128_gcm_open_ctx" "crypto_cabi/alien-aes128-gcm-open" t)
-    ("alien_aes256_gcm_seal" "rt_zc_aes256_gcm_seal_ctx" "crypto_cabi/alien-aes256-gcm-seal" t)
-    ("alien_aes256_gcm_open" "rt_zc_aes256_gcm_open_ctx" "crypto_cabi/alien-aes256-gcm-open" t)
-    ("alien_chacha20_poly1305_seal" "rt_zc_chacha20_poly1305_seal_ctx" "crypto_cabi/alien-chacha20-poly1305-seal" t)
-    ("alien_chacha20_poly1305_open" "rt_zc_chacha20_poly1305_open_ctx" "crypto_cabi/alien-chacha20-poly1305-open" t)
-    ("alien_sha256" "rt_zc_sha256_raw" "crypto_cabi/alien-sha256" nil)
-    ("alien_hmac_sha256" "rt_zc_hmac_sha256_raw" "crypto_cabi/alien-hmac-sha256" nil)))
+  '(("alien_aes128_gcm_seal" "rt_zc_aes128_gcm_seal_ctx" "crypto_cabi/alien-aes128-gcm-seal" 12)
+    ("alien_aes128_gcm_open" "rt_zc_aes128_gcm_open_ctx" "crypto_cabi/alien-aes128-gcm-open" 12)
+    ("alien_aes256_gcm_seal" "rt_zc_aes256_gcm_seal_ctx" "crypto_cabi/alien-aes256-gcm-seal" 12)
+    ("alien_aes256_gcm_open" "rt_zc_aes256_gcm_open_ctx" "crypto_cabi/alien-aes256-gcm-open" 12)
+    ("alien_chacha20_poly1305_seal" "rt_zc_chacha20_poly1305_seal_ctx" "crypto_cabi/alien-chacha20-poly1305-seal" 12)
+    ("alien_chacha20_poly1305_open" "rt_zc_chacha20_poly1305_open_ctx" "crypto_cabi/alien-chacha20-poly1305-open" 12)
+    ("alien_sha256" "rt_zc_sha256_raw" "crypto_cabi/alien-sha256" 4)
+    ("alien_hmac_sha256" "rt_zc_hmac_sha256_raw" "crypto_cabi/alien-hmac-sha256" 6)
+    ("alien_chacha20_block" "rt_zc_chacha20_block_raw" "crypto_cabi/alien-chacha20-block" 7)
+    ("alien_chacha20_hp_mask" "rt_zc_chacha20_hp_mask_raw" "crypto_cabi/alien-chacha20-hp-mask" 6)
+    ("alien_chacha20_xor" "rt_zc_chacha20_xor_raw" "crypto_cabi/alien-chacha20-xor" 9)))
 
 ;; Look up an entry in `xcl-shim-ops` by base C symbol name, or nil.
 (def- xcl-shim-op-find (tbl (base str))
@@ -563,19 +566,23 @@
                      (cons (cat "+0x" (xcl-hex rel-off) ": unallowlisted .text relocation target 0x" (xcl-hex tgt)) errs))))))
              (t (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm leaders errs)))))))))
 
-;; True when `pol` describes a 12-argument AEAD fast or slow shim (with caller stack arguments).
-(def xcl-shim-aead12-p (pol) -> bool
+;; Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+(def xcl-shim-nargs (pol) -> i64
   (let ((pk (at pol 0)))
-    (and (or (fx= pk 5) (fx= pk 6)) (fx> (len pol) 2) (not (null (at pol 2))) (nth 3 (at pol 2)))))
+    (if (and (or (fx= pk 5) (fx= pk 6)) (fx> (len pol) 2) (not (null (at pol 2))))
+      (nth 3 (at pol 2))
+      0)))
 
-;; True when an incoming stack-arg read over `[lo, end)` is inside the exact 12-arg caller window.
+;; True when an incoming stack-arg read over `[lo, end)` is inside the exact caller stack-arg window for `pol`.
 (def xcl-shim-stack-arg-ok-p ((arch str) pol (lo i64) (end i64)) -> bool
-  (cond
-    ((not (xcl-shim-aead12-p pol)) nil)
-    ((equal arch "aarch64")
-     (and (fx>= lo 0) (fx<= end 32) (fx= (fxand lo 7) 0) (or (fx= (fx- end lo) 8) (fx= (fx- end lo) 16))))
-    (t
-     (and (fx>= lo 8) (fx<= end 56) (fx= (fxand lo 7) 0) (fx= (fx- end lo) 8)))))
+  (let ((na (xcl-shim-nargs pol)))
+    (cond
+      ((equal arch "aarch64")
+       (and (fx> na 8) (fx>= lo 0) (fx<= end (fx* 8 (fx- na 8)))
+            (fx= (fxand lo 7) 0) (or (fx= (fx- end lo) 8) (fx= (fx- end lo) 16))))
+      (t
+       (and (fx> na 6) (fx>= lo 8) (fx<= end (fx+ 8 (fx* 8 (fx- na 6))))
+            (fx= (fxand lo 7) 0) (fx= (fx- end lo) 8))))))
 
 ;; Check whether an external branch (`op` in 3..5) to symbol `tnm` is exact-allowlisted for `pol`.
 ;; Returns -2 (allowed external transfer checking balanced sp + zero secrets), -3 (noreturn trap), or -1 (reject).
@@ -586,7 +593,7 @@
       ((and (fx= pk 4) (or (fx= op 3) (fx= op 4)) (not (null row))
             (equal tnm (cat "xa_lf_slow_" (nth 0 row))))
        -2)
-      ((and (fx= pk 5) (fx= op 5) (not (null row)) (not (nth 3 row))
+      ((and (fx= pk 5) (fx= op 5) (not (null row)) (fx<= (nth 3 row) 6)
             (equal tnm (nth 1 row)))
        -2)
       ((and (or (fx= pk 6) (fx= pk 8)) (equal tnm "rt_err_catch_depth"))
@@ -599,7 +606,7 @@
   (let ((pk (at pol 0)) (row (if (fx> (len pol) 2) (at pol 2) nil)))
     (cond
       ((or (null tnm) (not (stringp tnm))) nil)
-      ((and (fx= pk 5) (not (null row)) (nth 3 row) (equal tnm (nth 1 row))) 'rt-zc)
+      ((and (fx= pk 5) (not (null row)) (fx> (nth 3 row) 6) (equal tnm (nth 1 row))) 'rt-zc)
       ((and (fx= pk 8) (equal arch "aarch64"))
        (let ((sub (if (fx> (len pol) 2) (at pol 2) nil)))
          (cond
@@ -706,12 +713,13 @@
                 cm (map-keys cm))))
     (vec (at st 0) cm1)))
 
-;; Exact argument register keys read by a C-ABI export (`alien_sha256`=4, `alien_hmac_sha256`=6, AEAD=6/8 reg args).
+;; Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
 (def- xcl-shim-export-arg-regs ((a64 bool) pol)
-  (let ((base (if (and (fx> (len pol) 2) (not (null (at pol 2)))) (nth 0 (at pol 2)) "")))
+  (let ((na (xcl-shim-nargs pol)))
     (cond
-      ((equal base "alien_sha256") (if a64 '(0 1 2 3) '(7 6 2 1)))
-      ((equal base "alien_hmac_sha256") (if a64 '(0 1 2 3 4 5) '(7 6 2 1 8 9)))
+      ((fx= na 4) (if a64 '(0 1 2 3) '(7 6 2 1)))
+      ((fx= na 6) (if a64 '(0 1 2 3 4 5) '(7 6 2 1 8 9)))
+      ((fx= na 7) (if a64 '(0 1 2 3 4 5 6) '(7 6 2 1 8 9)))
       (t (if a64 '(0 1 2 3 4 5 6 7) '(7 6 2 1 8 9))))))
 
 ;; Mark ONLY the 5 fast-path slots `{16, 24, 80, 96, 128}` of `TC_SAVE_BUF` `[lo, lo+136)` public `1` and record
@@ -774,11 +782,12 @@
        (let* ((argk (if a64 0 7))
               (av (xcl-rv st argk))
               (lo (if (fx= (xcl-k av) 5) (xcl-splo av) 1))
-              (ctx-ok (and (fx= (xcl-k av) 5) (fx= (xcl-splo av) (xcl-sphi av))
-                           sp-ok (fx>= lo sp-off) (fx<= (fx+ lo 96) 0) (fx= (fxand lo 3) 0)
-                           (let ((cj (xcl-cjoin-range st-k (xcl-ckey lo) (xcl-ckey (fx+ lo 95)) 1)))
+              (csz (fx* 8 (xcl-shim-nargs pol)))
+              (ctx-ok (and (fx> csz 0) (fx= (xcl-k av) 5) (fx= (xcl-splo av) (xcl-sphi av))
+                           sp-ok (fx>= lo sp-off) (fx<= (fx+ lo csz) 0) (fx= (fxand lo 3) 0)
+                           (let ((cj (xcl-cjoin-range st-k (xcl-ckey lo) (xcl-ckey (fx+ lo (fx- csz 1))) 1)))
                              (and (not (fx= cj 2)) (not (fx= cj 15)) (not (xcl-verdict-p cj))))))
-              (e1 (if ctx-ok e0 (cons "untracked, out-of-frame, or uninitialized/secret 96B ctx passed to rt_zc_*" e0)))
+              (e1 (if ctx-ok e0 (cons (cat "untracked, out-of-frame, or uninitialized/secret " (str csz) "B ctx passed to rt_zc_*") e0)))
               (rv (if (and (fx> (len pol) 2) (not (null (at pol 2))) (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")) 22 1))
               (st1 (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 rv) 87 1)))
          (cons (xcl-set st1 81 -1) e1)))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 3 structs | 72 effectful]
+# [Alien pure view (python) | 167 fns, 3 structs | 72 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -115,97 +115,6 @@ def acr_tls__x25519_base(k: str) -> str:
     else:
         return x25519_base_raw(k)
 
-# Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
-# macro
-def acr_tls__chacha20_unrolled_xor64(key, ctr, nonce, data, off):
-    xsym = (lambda i: string_to_symbol(("x" + str(i))))
-    rot32 = (lambda v, l, r: [sym("fxand"), [sym("fxor"), [sym("fxshl"), v, l], [sym("fxshr"), v, r]], 4294967295])
-    qr_step = (lambda a, b, d, l, r, acc: cons(
-        [d, rot32(d, l, r)],
-        cons([d, [sym("fxxor"), d, a]], cons([a, [sym("fxand"), [sym("fx+"), a, b], 4294967295]], acc))
-    ))
-    qr = (lambda ia, ib, ic, id, acc: (
-        lambda a, b, c, d:
-            qr_step(c, d, b, 7, 25, qr_step(a, b, d, 8, 24, qr_step(c, d, b, 12, 20, qr_step(a, b, d, 16, 16, acc))))
-    )(xsym(ia), xsym(ib), xsym(ic), xsym(id)))
-    dr = (lambda acc: qr(3, 4, 9, 14, qr(2, 7, 8, 13, qr(1, 6, 11, 12, qr(0, 5, 10, 15, qr(3, 7, 11, 15, qr(2, 6, 10, 14, qr(1, 5, 9, 13, qr(0, 4, 8, 12, acc)))))))))
-    rounds = (lambda self, n, acc: (acc if (n <= 0) else self(self, (n - 1), dr(acc))))
-    init_bnds = [
-        [sym("k0"), [sym("bytes-u32-at"), key, 0]],
-        [sym("k1"), [sym("bytes-u32-at"), key, 4]],
-        [sym("k2"), [sym("bytes-u32-at"), key, 8]],
-        [sym("k3"), [sym("bytes-u32-at"), key, 12]],
-        [sym("k4"), [sym("bytes-u32-at"), key, 16]],
-        [sym("k5"), [sym("bytes-u32-at"), key, 20]],
-        [sym("k6"), [sym("bytes-u32-at"), key, 24]],
-        [sym("k7"), [sym("bytes-u32-at"), key, 28]],
-        [sym("n0"), [sym("bytes-u32-at"), nonce, 0]],
-        [sym("n1"), [sym("bytes-u32-at"), nonce, 4]],
-        [sym("n2"), [sym("bytes-u32-at"), nonce, 8]],
-        [sym("x0"), 1634760805],
-        [sym("x1"), 857760878],
-        [sym("x2"), 2036477234],
-        [sym("x3"), 1797285236],
-        [sym("x4"), sym("k0")],
-        [sym("x5"), sym("k1")],
-        [sym("x6"), sym("k2")],
-        [sym("x7"), sym("k3")],
-        [sym("x8"), sym("k4")],
-        [sym("x9"), sym("k5")],
-        [sym("x10"), sym("k6")],
-        [sym("x11"), sym("k7")],
-        [sym("x12"), ctr],
-        [sym("x13"), sym("n0")],
-        [sym("x14"), sym("n1")],
-        [sym("x15"), sym("n2")]
-    ]
-    inits = [
-        1634760805,
-        857760878,
-        2036477234,
-        1797285236,
-        sym("k0"),
-        sym("k1"),
-        sym("k2"),
-        sym("k3"),
-        sym("k4"),
-        sym("k5"),
-        sym("k6"),
-        sym("k7"),
-        ctr,
-        sym("n0"),
-        sym("n1"),
-        sym("n2")
-    ]
-    out_words = (lambda self, i, ys, acc: (
-        [sym("let*"), reverse(acc), [sym("strbuf-to-str"), sym("buf")]]
-        if (ys is None)
-        else (
-            lambda pos:
-                (
-                    lambda word:
-                        self(self, (i + 1), tail(ys), cons([[sym("buf"), sym("!strbuf")], [sym("strbuf-push-u32!"), sym("buf"), word]], acc))
-                )([sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]])
-        )((off if al_num_eq(i, 0) else [sym("fx+"), off, (i * 4)]))
-    ))
-    all_bnds = reverse(rounds(rounds, 10, reverse(init_bnds)))
-    return [
-        sym("let*"),
-        all_bnds,
-        out_words(out_words, 0, inits, [[[sym("buf"), sym("!strbuf")], [sym("strbuf-new"), 64]]])
-    ]
-
-# XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-# are unrolled at compile time into flat locals so the state stays in registers/frame.
-# local
-def acr_tls__chacha20_xor64(key: str, ctr: int, nonce: str, data: str, off: int) -> str:
-    return acr_tls__chacha20_unrolled_xor64(key, ctr, nonce, data, off)
-
-# Produce a block after the caller has checked key, nonce and counter bounds.
-# local
-def acr_tls__chacha20_block_core(key: str, counter: int, nonce: str) -> str:
-    return acr_tls__chacha20_xor64(key, counter, nonce, zero_bytes(64), 0)
-
 # Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 # local
 def acr_tls__chacha20_inputs_ok(key: str, ctr: int, nonce: str, n: int) -> bool:
@@ -220,36 +129,17 @@ def acr_tls__chacha20_inputs_ok(key: str, ctr: int, nonce: str, n: int) -> bool:
         )
     )
 
-# Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+# Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch.
 def acr_tls__chacha20_block(key: str, counter: int, nonce: str) -> str:
     if al_truthy(acr_tls__chacha20_inputs_ok(key, counter, nonce, 64)):
-        return acr_tls__chacha20_block_core(key, counter, nonce)
+        return bytes_chacha20_block(key, counter, nonce)
     else:
         raise RuntimeError("Invalid ChaCha20 key, nonce or counter")
 
-# Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-# Only a final partial block slices its input and keystream.
-# local
-def acr_tls__chacha20_stream(key: str, ctr: int, nonce: str, data: str, off: int, end: int, acc: list[str]) -> str:
-    rem = al_wrap((end - off))
-    if (rem <= 0):
-        return bytes_concat(reverse(acc))
-    elif (rem >= 64):
-        return acr_tls__chacha20_stream(key, al_wrap((ctr + 1)), nonce, data, al_wrap((off + 64)), end, cons(acr_tls__chacha20_xor64(key, ctr, nonce, data, off), acc))
-    else:
-        return bytes_concat(
-            reverse(
-                cons(
-                    bytes_xor(al_sub(data, off, end), al_sub((acr_tls__chacha20_block_core(key, ctr, nonce)), 0, rem)),
-                    acc
-                )
-            )
-        )
-
-# Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+# Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path).
 def acr_tls__chacha20_encrypt(key: str, counter: int, nonce: str, plaintext: str) -> str:
     if al_truthy(acr_tls__chacha20_inputs_ok(key, counter, nonce, al_len(plaintext))):
-        return acr_tls__chacha20_stream(key, counter, nonce, plaintext, 0, al_len(plaintext), None)
+        return bytes_chacha20_xor(key, counter, nonce, plaintext)
     else:
         raise RuntimeError("Invalid ChaCha20 key, nonce or counter range")
 
@@ -2557,15 +2447,7 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
         rr = acr_tls__tls_buf_record(acr_tls__tlsconnection_fd(conn), acr_tls__tlsconnmeta_rbuf(m), acr_tls__tlsconnmeta_roff(m), deadline)
         rec = (None if (rr is None) else al_at(rr, 0))
         riv = (acr_tls__tlsconnection_s_iv(conn) if al_truthy(client) else acr_tls__tlsconnection_c_iv(conn))
-        dec = (
-            None
-            if (rec is None)
-            else (
-                acr_tls__tls_decrypt_record_slot(rec, acr_tls__tlsconnmeta_cipher(m), rslot, riv, seq)
-                if (rslot > 0)
-                else acr_tls__tls_decrypt_record(rec, rkey, riv, seq)
-            )
-        )
+        dec = (None if (rec is None) else (acr_tls__tls_decrypt_record_slot(rec, acr_tls__tlsconnmeta_cipher(m), rslot, riv, seq) if (rslot > 0) else acr_tls__tls_decrypt_record(rec, rkey, riv, seq)))
         if (dec is None):
             return None
         else:
