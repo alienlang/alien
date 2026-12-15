@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -308,6 +308,33 @@ def xav_a64_csp_pos_cases() -> list[Any]:
                 [sym("movz"), 16, 7, 0],
                 [sym("v-dup-gpr"), sym("d2"), 31, 16],
                 [sym("stp-q-off"), 31, 31, 29, -3],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-csp-pos-rt-b-str-eq",
+            True,
+            xav_a64_csp_t_dump("xfn_streq_a64", 3, [
+                [sym("lbl"), "xfn_streq_a64"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -4],
+                [sym("movz"), 0, 7, 0],
+                [sym("bl"), "rt_b_str"],
+                [sym("movz"), 0, 7, 0],
+                [sym("movz"), 1, 7, 0],
+                [sym("bl"), "rt_b_str_eq"],
+                [sym("stur-x"), 0, 29, -24],
+                [sym("movz"), 0, 7, 0],
+                [sym("movz"), 1, 7, 0],
                 [sym("bl"), "rt_b_cons"],
                 [sym("ldur-x"), 19, 29, -16],
                 [sym("mov-rr"), 31, 29],
@@ -4893,6 +4920,80 @@ def xav_a64_csp_pos_movw_cases() -> list[Any]:
         ]
     ]
 
+# Negative A-CSP/GC fixtures for Wave S1 `rt_b_str_eq`: enforces arity 2 (rejects dead `x1` and frame-pointer `x0`)
+# and treats `rt_b_str_eq` fail-closed as a GC safepoint (rejects an uninitialized GC-root slot).
+# local
+def xav_a64_csp_neg_str_eq_cases() -> list[Any]:
+    return [
+        [
+            "a64-csp-neg-rt-b-str-eq-clob-x1",
+            True,
+            xav_a64_csp_t_dump("xfn_streq_a64n1", 3, [
+                [sym("lbl"), "xfn_streq_a64n1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -4],
+                [sym("movz"), 0, 7, 0],
+                [sym("bl"), "rt_b_str"],
+                [sym("movz"), 0, 7, 0],
+                [sym("bl"), "rt_b_str_eq"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "call-clobbered dead register passed in x1 to rt_b_str_eq"
+        ],
+        [
+            "a64-csp-neg-rt-b-str-eq-fp-x0",
+            True,
+            xav_a64_csp_t_dump("xfn_streq_a64n2", 3, [
+                [sym("lbl"), "xfn_streq_a64n2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -4],
+                [sym("mov-rr"), 0, 29],
+                [sym("movz"), 1, 7, 0],
+                [sym("bl"), "rt_b_str_eq"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "frame/stack/TC pointer passed in x0 to rt_b_str_eq"
+        ],
+        [
+            "a64-csp-neg-rt-b-str-eq-uninit-gc-root",
+            True,
+            xav_a64_csp_t_dump("xfn_streq_a64n3", 3, [
+                [sym("lbl"), "xfn_streq_a64n3"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -32],
+                [sym("movz"), 0, 7, 0],
+                [sym("movz"), 1, 7, 0],
+                [sym("bl"), "rt_b_str_eq"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-24]"
+        ]
+    ]
+
 # Negative A-CSP/GC fixtures proving `hw = 3` `movz`/`movn`/`movk` never wrap at 61 bits to forge GC headers or tag-3/7 roots.
 # local
 def xav_a64_csp_neg_movw_cases() -> list[Any]:
@@ -5397,7 +5498,13 @@ def xav_a64_neg_csp_cases() -> list[Any]:
                                                 xav_a64_csp_neg_r1074_cases(),
                                                 append(
                                                     xav_a64_csp_neg_tag0_cases(),
-                                                    append(xav_a64_csp_neg_movw_cases(), append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases()))
+                                                    append(
+                                                        xav_a64_csp_neg_movw_cases(),
+                                                        append(
+                                                            xav_a64_csp_neg_str_eq_cases(),
+                                                            append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 52 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2078,6 +2078,53 @@ export function xavAirMirPosNilm(): readonly unknown[] {
   ];
 }
 
+/** Positive MIR fixture for Wave S1 `rt_b_str_eq`: 2-arg helper accepts call-clobbered `rdx` and returns a tagged `(val)`. */
+export function xavAirMirPosStrEq(): readonly unknown[] {
+  return [
+    cons(
+      "air-mir-pos-rt-b-str-eq-arity2-clob-rdx",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_streq_pos_1",
+            2n,
+            64n,
+            true,
+            [
+              [0n, "xfn_streq_pos_1"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 2n],
+              [18n, 3n],
+              [20n, 7n],
+              [12n, 4n, 64n],
+              [4n, 7n, 7n],
+              [9n, "rt_b_str"],
+              [15n, 7n, "xstr_1"],
+              [11n, 7n, 2n],
+              [15n, 6n, "xstr_2"],
+              [11n, 6n, 2n],
+              [9n, "rt_b_str_eq"],
+              [3n, 5n, -24n, 0n],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [9n, "rt_b_cons"],
+              [2n, 3n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    )
+  ];
+}
+
 /** Negative MIR fixtures pinning MUST (`fxand`) join soundness for `nilm`/`nilsm` and rejecting constant-7 header loads. */
 export function xavAirNegNilmCases(): readonly unknown[] {
   return [
@@ -2101,6 +2148,36 @@ export function xavAirNegNilmExpected(): XaiStrPairList {
     cons(
       "air-mir-neg-nilm-const7-hdr-launder",
       "xfn_nilm_neg_3@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    )
+  ];
+}
+
+/**
+ * Negative MIR fixtures for Wave S1 `rt_b_str_eq`: rejects forged raw `rdi`/`rsi` (`xav-amir-rt-val-arg-n` == 2)
+ * and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
+ */
+export function xavAirNegStrEqCases(): readonly unknown[] {
+  return [
+    xavAmirNeg("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1", 2n, true, [0n, "xfn_streq_neg_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 7n, 7n], [4n, 6n, 2n], [9n, "rt_b_str_eq"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2", 2n, true, [0n, "xfn_streq_neg_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 7n, 2n], [4n, 6n, 7n], [9n, "rt_b_str_eq"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3", 2n, true, [0n, "xfn_streq_neg_3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 2n], [3n, 5n, -24n, 0n], [4n, 7n, 7n], [4n, 6n, 7n], [9n, "rt_b_str_eq"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+  ];
+}
+
+/** Expected rejection reasons for `xav-air-neg-str-eq-cases`. */
+export function xavAirNegStrEqExpected(): XaiStrPairList {
+  return [
+    cons(
+      "air-mir-neg-rt-b-str-eq-raw-arg2",
+      "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"
+    ),
+    cons(
+      "air-mir-neg-rt-b-str-eq-raw-arg1",
+      "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"
+    ),
+    cons(
+      "air-mir-neg-rt-b-str-eq-raw-gc-root",
+      "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq"
     )
   ];
 }

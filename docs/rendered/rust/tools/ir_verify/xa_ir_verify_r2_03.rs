@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 52 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1792,6 +1792,53 @@ pub fn xav_air_mir_pos_nilm() -> Vec<Val> {
     ]
 }
 
+/// Positive MIR fixture for Wave S1 `rt_b_str_eq`: 2-arg helper accepts call-clobbered `rdx` and returns a tagged `(val)`.
+pub fn xav_air_mir_pos_str_eq() -> Vec<Val> {
+    vec![
+        cons(
+            "air-mir-pos-rt-b-str-eq-arity2-clob-rdx",
+            vec![
+                sym("xa-air-mir-dump"),
+                "pos",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_streq_pos_1",
+                        2,
+                        64,
+                        true,
+                        vec![
+                            vec![0, "xfn_streq_pos_1"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 2],
+                            vec![18, 3],
+                            vec![20, 7],
+                            vec![12, 4, 64],
+                            vec![4, 7, 7],
+                            vec![9, "rt_b_str"],
+                            vec![15, 7, "xstr_1"],
+                            vec![11, 7, 2],
+                            vec![15, 6, "xstr_2"],
+                            vec![11, 6, 2],
+                            vec![9, "rt_b_str_eq"],
+                            vec![3, 5, -24, 0],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![9, "rt_b_cons"],
+                            vec![2, 3, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        )
+    ]
+}
+
 /// Negative MIR fixtures pinning MUST (`fxand`) join soundness for `nilm`/`nilsm` and rejecting constant-7 header loads.
 pub fn xav_air_neg_nilm_cases() -> Vec<Val> {
     vec![
@@ -1815,6 +1862,34 @@ pub fn xav_air_neg_nilm_expected() -> XaiStrPairList {
         cons(
             "air-mir-neg-nilm-const7-hdr-launder",
             "xfn_nilm_neg_3@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        )
+    ]
+}
+
+/// Negative MIR fixtures for Wave S1 `rt_b_str_eq`: rejects forged raw `rdi`/`rsi` (`xav-amir-rt-val-arg-n` == 2)
+/// and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
+pub fn xav_air_neg_str_eq_cases() -> Vec<Val> {
+    vec![
+        xav_amir_neg("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1", 2, true, vec![0, "xfn_streq_neg_1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 7, 7], vec![4, 6, 2], vec![9, "rt_b_str_eq"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2", 2, true, vec![0, "xfn_streq_neg_2"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 7, 2], vec![4, 6, 7], vec![9, "rt_b_str_eq"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3", 2, true, vec![0, "xfn_streq_neg_3"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 2], vec![3, 5, -24, 0], vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_str_eq"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
+    ]
+}
+
+/// Expected rejection reasons for `xav-air-neg-str-eq-cases`.
+pub fn xav_air_neg_str_eq_expected() -> XaiStrPairList {
+    vec![
+        cons(
+            "air-mir-neg-rt-b-str-eq-raw-arg2",
+            "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"
+        ),
+        cons(
+            "air-mir-neg-rt-b-str-eq-raw-arg1",
+            "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"
+        ),
+        cons(
+            "air-mir-neg-rt-b-str-eq-raw-gc-root",
+            "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq"
         )
     ]
 }

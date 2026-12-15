@@ -1503,6 +1503,7 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_fd_read_bytes" ||
             nm == "rt_b_slice_ref" ||
             nm == "rt_b_slice_eq" ||
+            nm == "rt_b_str_eq" ||
             nm == "rt_b_secret_slot_aes128_ecb" ||
             nm == "rt_b_secret_slot_ct_eq" ||
             nm == "rt_b_secret_slot_concat" ||
@@ -2426,7 +2427,8 @@ private func xavAmirRtValArgN(_ tgt: String) -> Int64 {
             } else if (tgt == "rt_b_string_ref" ||
                 tgt == "rt_b_string_join" ||
                 tgt == "rt_b_slice_ref" ||
-                tgt == "rt_b_slice_eq") {
+                tgt == "rt_b_slice_eq" ||
+                tgt == "rt_b_str_eq") {
                 return 2
             } else if (tgt == "rt_b_substring" ||
                 tgt == "rt_b_string_eq_at" ||

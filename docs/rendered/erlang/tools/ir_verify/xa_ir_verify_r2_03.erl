@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_nilsm_p/2, xav_nilm_put/3, xav_nilsm_put/3, xav_nilsm_clr_range/3, xav_nilsm_clr_slots/2, xav_nfx_clr_mask/2, xav_nfx_merge/2, xav_nilm_step_pop/5, xav_amir_step_nilm/4, xav_amir_fixed_adr_mask/1, xav_amir_nfx_ptr_p/3, xav_amir_adr_store_range/3, xav_amir_adr_store_range_all/3, xav_amir_vk_partial_mr/11, xav_amir_rmw_rslots/9, xav_amir_vk_lea_borrowed_r12/7, xav_air_mir_pos_nilm/0, xav_air_neg_nilm_cases/0, xav_air_neg_nilm_expected/0]).
+-export([xav_nilsm_p/2, xav_nilm_put/3, xav_nilsm_put/3, xav_nilsm_clr_range/3, xav_nilsm_clr_slots/2, xav_nfx_clr_mask/2, xav_nfx_merge/2, xav_nilm_step_pop/5, xav_amir_step_nilm/4, xav_amir_fixed_adr_mask/1, xav_amir_nfx_ptr_p/3, xav_amir_adr_store_range/3, xav_amir_adr_store_range_all/3, xav_amir_vk_partial_mr/11, xav_amir_rmw_rslots/9, xav_amir_vk_lea_borrowed_r12/7, xav_air_mir_pos_nilm/0, xav_air_mir_pos_str_eq/0, xav_air_neg_nilm_cases/0, xav_air_neg_nilm_expected/0, xav_air_neg_str_eq_cases/0, xav_air_neg_str_eq_expected/0]).
 
 %% Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
 % @macro
@@ -2719,6 +2719,50 @@ xav_air_mir_pos_nilm() ->
         ]]
     ].
 
+%% Positive MIR fixture for Wave S1 `rt_b_str_eq`: 2-arg helper accepts call-clobbered `rdx` and returns a tagged `(val)`.
+% -spec xav_air_mir_pos_str_eq() -> list().
+xav_air_mir_pos_str_eq() ->
+    [
+        ["air-mir-pos-rt-b-str-eq-arity2-clob-rdx" | [
+            'xa-air-mir-dump',
+            "pos",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_streq_pos_1",
+                    2,
+                    64,
+                    true,
+                    [
+                        [0, "xfn_streq_pos_1"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 2],
+                        [18, 3],
+                        [20, 7],
+                        [12, 4, 64],
+                        [4, 7, 7],
+                        [9, "rt_b_str"],
+                        [15, 7, "xstr_1"],
+                        [11, 7, 2],
+                        [15, 6, "xstr_2"],
+                        [11, 6, 2],
+                        [9, "rt_b_str_eq"],
+                        [3, 5, -24, 0],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "rt_b_cons"],
+                        [2, 3, 5, -16],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]
+        ]]
+    ].
+
 %% Negative MIR fixtures pinning MUST (`fxand`) join soundness for `nilm`/`nilsm` and rejecting constant-7 header loads.
 % -spec xav_air_neg_nilm_cases() -> list().
 xav_air_neg_nilm_cases() ->
@@ -2753,6 +2797,43 @@ xav_air_neg_nilm_expected() ->
         al_cons("air-mir-neg-nilm-merge-param-and-7", "xfn_nilm_neg_1@14: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-nilm-slot-merge-param-and-7", "xfn_nilm_neg_2@16: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-nilm-const7-hdr-launder", "xfn_nilm_neg_3@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    ].
+
+%% Negative MIR fixtures for Wave S1 `rt_b_str_eq`: rejects forged raw `rdi`/`rsi` (`xav-amir-rt-val-arg-n` == 2)
+%% and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
+% -spec xav_air_neg_str_eq_cases() -> list().
+xav_air_neg_str_eq_cases() ->
+    [
+        xav_amir_neg(
+            "air-mir-neg-rt-b-str-eq-raw-arg2",
+            "xfn_streq_neg_1",
+            2,
+            true,
+            [[0, "xfn_streq_neg_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 7, 7], [4, 6, 2], [9, "rt_b_str_eq"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-rt-b-str-eq-raw-arg1",
+            "xfn_streq_neg_2",
+            2,
+            true,
+            [[0, "xfn_streq_neg_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 7, 2], [4, 6, 7], [9, "rt_b_str_eq"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-rt-b-str-eq-raw-gc-root",
+            "xfn_streq_neg_3",
+            2,
+            true,
+            [[0, "xfn_streq_neg_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 2], [3, 5, -24, 0], [4, 7, 7], [4, 6, 7], [9, "rt_b_str_eq"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        )
+    ].
+
+%% Expected rejection reasons for `xav-air-neg-str-eq-cases`.
+% -spec xav_air_neg_str_eq_expected() -> xai_str_pair_list().
+xav_air_neg_str_eq_expected() ->
+    [
+        al_cons("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"),
+        al_cons("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"),
+        al_cons("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq")
     ].
 
 %% Alien semantics helpers
