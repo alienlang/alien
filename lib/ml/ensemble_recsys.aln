@@ -239,19 +239,21 @@
         (blend-reg-penalty p nm l2 (fx+ k 1) (f64+ acc (f64* d d))))))
 
   (def- blend-loss-rows ((models vec) (labels f64-vec) (weights f64-vec)
-                         (p f64-vec) (nm i64) (i i64) (n i64) (acc f64)) -> f64
+                         (p f64-vec) (nm i64) (i i64) (n i64) (inv-w f64) (acc f64)) -> f64
     (if (fx>= i n)
       acc
-      (let* ((w (f64-vec-ref weights i))
+      (let* ((wn (f64* (f64-vec-ref weights i) inv-w))
              (y (f64-vec-ref labels i))
              (b (f64-vec-ref p nm))
              (u (ev/clamp-logit (f64+ (blend-row-sum models p i 0 nm 0.0) b))))
-        (blend-loss-rows models labels weights p nm (fx+ i 1) n
-          (f64+ acc (f64* w (ev/bce-logit-term u y)))))))
+        (blend-loss-rows models labels weights p nm (fx+ i 1) n inv-w
+          (f64+ acc (f64* wn (ev/bce-logit-term u y)))))))
 
   (def- blend-objective ((models vec) (labels f64-vec) (weights f64-vec)
                          (p f64-vec) (nm i64) (n i64) (wsum f64) (l2 f64)) -> f64
-    (f64+ (f64/ (blend-loss-rows models labels weights p nm 0 n 0.0) wsum)
+    (f64+ (if (f64> wsum 1.0e300)
+            (blend-loss-rows models labels weights p nm 0 n (f64/ 1.0 wsum) 0.0)
+            (f64/ (blend-loss-rows models labels weights p nm 0 n 1.0 0.0) wsum))
           (blend-reg-penalty p nm l2 0 0.0)))
 
   (def- row-z-at ((models vec) (row i64) (j i64) (nm i64)) -> f64
@@ -410,7 +412,7 @@
       (let* (((p0 !f64-vec) (f64-vec-make dim 0.0))
              (p2 (step-project p d step nm dim p0 0))
              (f2 (blend-objective models labels weights p2 nm n wsum l2)))
-        (if (f64< f2 base-f)
+        (if (and (num/f64-finite-p f2) (f64< f2 base-f))
           p2
           (blend-linesearch models labels weights p d nm dim n wsum l2
             base-f (f64* step 0.5) (fx- tries 1))))))
@@ -503,32 +505,46 @@
   ;; Empirical-Bayes shrunk per-group Platt calibration
   ;; ---------------------------------------------------------------------------
 
+  ;; Sums weights belonging to group g to pick an overflow-safe objective scale.
+  (def- grp-weight-sum ((weights f64-vec) (groups i64-vec) (g i64) (i i64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx>= i n) acc)
+      ((fx= (i64-vec-ref groups i) g)
+       (grp-weight-sum weights groups g (fx+ i 1) n (f64+ acc (f64-vec-ref weights i))))
+      (t (grp-weight-sum weights groups g (fx+ i 1) n acc))))
+
+  ;; Returns positive multiplier inv-s keeping both group weights and shrink <= 1e100 so 2x2 det never overflows.
+  (def- grp-platt-inv-scale ((gw f64) (shrink f64)) -> f64
+    (let ((mx (if (f64> gw shrink) gw shrink)))
+      (if (f64> mx 1.0e100) (f64/ 1.0 mx) 1.0)))
+
   (def- grp-platt-gh ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                      (g i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64)
+                      (g i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
                       (i i64) (n i64) (loss f64) (ga f64) (gb f64)
                       (haa f64) (hab f64) (hbb f64)) -> vec
     (cond
       ((fx>= i n)
        (let* ((da (f64- a a0))
-              (db (f64- b b0)))
-         (vec (f64+ loss (f64* 0.5 (f64* shrink (f64+ (f64* da da) (f64* db db)))))
-              (f64+ ga (f64* shrink da))
-              (f64+ gb (f64* shrink db))
-              (f64+ haa (f64+ shrink 1e-6))
+              (db (f64- b b0))
+              (sh (f64* shrink inv-s)))
+         (vec (f64+ loss (f64* 0.5 (f64* sh (f64+ (f64* da da) (f64* db db)))))
+              (f64+ ga (f64* sh da))
+              (f64+ gb (f64* sh db))
+              (f64+ haa (f64+ sh 1e-6))
               hab
-              (f64+ hbb (f64+ shrink 1e-6)))))
+              (f64+ hbb (f64+ sh 1e-6)))))
       ((not (fx= (i64-vec-ref groups i) g))
-       (grp-platt-gh logits labels weights groups g a b a0 b0 shrink (fx+ i 1) n
+       (grp-platt-gh logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n
          loss ga gb haa hab hbb))
       (t
-       (let* ((w (f64-vec-ref weights i))
+       (let* ((w (f64* (f64-vec-ref weights i) inv-s))
               (z (clamp-logit-local (f64-vec-ref logits i)))
               (y (f64-vec-ref labels i))
               (u (f64+ (f64* a z) b))
               (p (ev/sigmoid-clamped u))
               (diff (f64- p y))
               (v (f64* w (f64* p (f64- 1.0 p)))))
-         (grp-platt-gh logits labels weights groups g a b a0 b0 shrink (fx+ i 1) n
+         (grp-platt-gh logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n
            (f64+ loss (f64* w (ev/bce-logit-term u y)))
            (f64+ ga (f64* w (f64* diff z)))
            (f64+ gb (f64* w diff))
@@ -537,42 +553,43 @@
            (f64+ hbb v))))))
 
   (def- grp-platt-loss ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                        (g i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64)
+                        (g i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
                         (i i64) (n i64) (acc f64)) -> f64
     (cond
       ((fx>= i n)
        (let ((da (f64- a a0))
-             (db (f64- b b0)))
-         (f64+ acc (f64* 0.5 (f64* shrink (f64+ (f64* da da) (f64* db db)))))))
+             (db (f64- b b0))
+             (sh (f64* shrink inv-s)))
+         (f64+ acc (f64* 0.5 (f64* sh (f64+ (f64* da da) (f64* db db)))))))
       ((not (fx= (i64-vec-ref groups i) g))
-       (grp-platt-loss logits labels weights groups g a b a0 b0 shrink (fx+ i 1) n acc))
+       (grp-platt-loss logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n acc))
       (t
-       (let* ((w (f64-vec-ref weights i))
+       (let* ((w (f64* (f64-vec-ref weights i) inv-s))
               (z (clamp-logit-local (f64-vec-ref logits i)))
               (y (f64-vec-ref labels i))
               (u (f64+ (f64* a z) b)))
-         (grp-platt-loss logits labels weights groups g a b a0 b0 shrink (fx+ i 1) n
+         (grp-platt-loss logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n
            (f64+ acc (f64* w (ev/bce-logit-term u y))))))))
 
   (def- grp-platt-ls ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                      (g i64) (n i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64)
+                      (g i64) (n i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
                       (da f64) (db f64) (base f64) (step f64) (tries i64)) -> (pair f64 f64)
     (if (fx<= tries 0)
       (cons a b)
       (let* ((a2 (clamp-box (f64+ a (f64* step da)) 0.05 20.0))
              (b2 (clamp-box (f64+ b (f64* step db)) -10.0 10.0))
-             (l2 (grp-platt-loss logits labels weights groups g a2 b2 a0 b0 shrink 0 n 0.0)))
-        (if (f64< l2 base)
+             (l2 (grp-platt-loss logits labels weights groups g a2 b2 a0 b0 shrink inv-s 0 n 0.0)))
+        (if (and (num/f64-finite-p l2) (f64< l2 base))
           (cons a2 b2)
-          (grp-platt-ls logits labels weights groups g n a b a0 b0 shrink
+          (grp-platt-ls logits labels weights groups g n a b a0 b0 shrink inv-s
             da db base (f64* step 0.5) (fx- tries 1))))))
 
   (def- grp-platt-newton ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                          (g i64) (n i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64)
+                          (g i64) (n i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
                           (it i64) (max-it i64)) -> (pair f64 f64)
     (if (fx>= it max-it)
       (cons a b)
-      (let* ((st (grp-platt-gh logits labels weights groups g a b a0 b0 shrink 0 n
+      (let* ((st (grp-platt-gh logits labels weights groups g a b a0 b0 shrink inv-s 0 n
                    0.0 0.0 0.0 0.0 0.0 0.0))
              (loss (at st 0))
              (ga (at st 1))
@@ -587,7 +604,7 @@
                         (and (num/f64-ge b 9.999999999999) (f64< gb 0.0))))
              (ga-free (if a-pin 0.0 ga))
              (gb-free (if b-pin 0.0 gb)))
-        (if (or (not (f64> det 1e-18))
+        (if (or (not (num/f64-finite-p det)) (not (f64> det 1e-18))
                 (and a-pin b-pin)
                 (and (f64< (num/f64-abs ga-free) 1e-9) (f64< (num/f64-abs gb-free) 1e-9)))
           (cons a b)
@@ -599,14 +616,16 @@
                        (b-pin 0.0)
                        (a-pin (if (f64> hbb 1e-12) (f64/ (f64* -1.0 gb) hbb) 0.0))
                        (t (f64/ (f64- (f64* hab ga) (f64* haa gb)) det))))
-                 (nxt (grp-platt-ls logits labels weights groups g n a b a0 b0 shrink
-                        da db loss 1.0 16))
+                 (nxt (if (and (num/f64-finite-p da) (num/f64-finite-p db))
+                        (grp-platt-ls logits labels weights groups g n a b a0 b0 shrink inv-s
+                          da db loss 1.0 16)
+                        (cons a b)))
                  (a2 (car nxt))
                  (b2 (cdr nxt)))
             (if (and (f64< (num/f64-abs (f64- a2 a)) 1e-11)
                      (f64< (num/f64-abs (f64- b2 b)) 1e-11))
               (cons a2 b2)
-              (grp-platt-newton logits labels weights groups g n a2 b2 a0 b0 shrink
+              (grp-platt-newton logits labels weights groups g n a2 b2 a0 b0 shrink inv-s
                 (fx+ it 1) max-it)))))))
 
   (def- check-groups-range ((ctx str) (groups i64-vec) (i i64) (n i64) (ng i64)) -> i64
@@ -617,16 +636,20 @@
           (error (cat ctx ": group id out of range [0, n-groups)"))
           (check-groups-range ctx groups (fx+ i 1) n ng)))))
 
+  ;; Fits per-group Platt calibrations for groups g..ng-1, skipping per-group weight scans when scaling is unnecessary.
   (def- fit-all-groups ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
                         (scales !f64-vec) (biases !f64-vec) (g i64) (ng i64) (n i64)
-                        (a0 f64) (b0 f64) (shrink f64) (max-it i64)) -> (pair f64-vec f64-vec)
+                        (a0 f64) (b0 f64) (shrink f64) (need-scale bool) (max-it i64)) -> (pair f64-vec f64-vec)
     (if (fx>= g ng)
       (cons scales biases)
-      (let ((ab (grp-platt-newton logits labels weights groups g n a0 b0 a0 b0 shrink 0 max-it)))
+      (let* ((inv-s (if need-scale
+                      (grp-platt-inv-scale (grp-weight-sum weights groups g 0 n 0.0) shrink)
+                      1.0))
+             (ab (grp-platt-newton logits labels weights groups g n a0 b0 a0 b0 shrink inv-s 0 max-it)))
         (fit-all-groups logits labels weights groups
           (f64-vec-set scales g (car ab))
           (f64-vec-set biases g (cdr ab))
-          (fx+ g 1) ng n a0 b0 shrink max-it))))
+          (fx+ g 1) ng n a0 b0 shrink need-scale max-it))))
 
   (def- apply-grp-platt-loop ((logits f64-vec) (groups i64-vec) (scales f64-vec) (biases f64-vec)
                               (out !f64-vec) (i i64) (n i64) (ng i64)) -> f64-vec
@@ -678,7 +701,8 @@
               (_1b (if (fx<= n 0) (error "fit-group-platt-calibration: empty input") 0))
               (_1c (check-non-nan-vec "fit-group-platt-calibration" "logits" logits 0 n))
               (_1d (check-finite-vec "fit-group-platt-calibration" "labels" labels 0 n))
-              (_1e (check-weight-sum "fit-group-platt-calibration" weights 0 n 0.0))
+              (wsum (check-weight-sum "fit-group-platt-calibration" weights 0 n 0.0))
+              (need-scale (or (f64> wsum 1.0e100) (f64> shrink-l2 1.0e100)))
               (_2 (check-groups-range "fit-group-platt-calibration" groups 0 n n-groups))
               (iters (if (fx< max-iters 1) 25 max-iters))
               (gcal (ev/fit-platt-calibration logits labels weights iters))
@@ -688,7 +712,7 @@
               ((sc0 !f64-vec) (f64-vec-make n-groups a0))
               ((bi0 !f64-vec) (f64-vec-make n-groups b0))
               (sb (fit-all-groups logits labels weights groups sc0 bi0 0 n-groups n
-                    a0 b0 shrink-l2 iters))
+                    a0 b0 shrink-l2 need-scale iters))
               (gp-tmp (make-groupplatt (car sb) (cdr sb) a0 b0 pre-ne pre-ne))
               (post-z (apply-group-platt-calibration logits groups gp-tmp))
               (post-ne (ev/weighted-ne-from-logits post-z labels weights)))
@@ -746,60 +770,79 @@
              (r (f64- (f64-vec-ref labels idx) p)))
         (run-sums ord logits labels (fx+ i 1) hi (f64+ sp p) (f64+ sr r)))))
 
-  (def- run-accum-means ((ord i64-vec) (logits f64-vec) (labels f64-vec) (weights f64-vec)
-                         (i i64) (hi i64) (sp f64) (sr f64) (inv-m1 f64)
-                         (wu f64) (swr f64) (swop f64) (swor f64)) -> vec
-    (if (fx>= i hi)
-      (vec wu swr swop swor)
+  ;; Counts rows and sums weights strictly over multi-row groups (cnt >= 2) in sorted ord[i..n).
+  (def- used-weight-sum ((ord i64-vec) (keys i64-vec) (weights f64-vec)
+                         (i i64) (n i64) (k0 i64) (rcnt i64) (rw f64)
+                         (n-used i64) (acc f64)) -> (pair i64 f64)
+    (if (fx>= i n)
+      (if (fx>= rcnt 2) (cons (fx+ n-used rcnt) (f64+ acc rw)) (cons n-used acc))
       (let* ((idx (i64-vec-ref ord i))
-             (w (f64-vec-ref weights idx))
+             (k (i64-vec-ref keys idx))
+             (w (f64-vec-ref weights idx)))
+        (cond
+          ((fx= k k0)
+           (used-weight-sum ord keys weights (fx+ i 1) n k0 (fx+ rcnt 1) (f64+ rw w) n-used acc))
+          ((fx>= rcnt 2)
+           (used-weight-sum ord keys weights (fx+ i 1) n k 1 w (fx+ n-used rcnt) (f64+ acc rw)))
+          (t
+           (used-weight-sum ord keys weights (fx+ i 1) n k 1 w n-used acc))))))
+
+  ;; Accumulates normalized weights and weighted sums of r, other-p, and other-r over one group run.
+  (def- run-accum-means ((ord i64-vec) (logits f64-vec) (labels f64-vec) (weights f64-vec)
+                         (sw f64) (i i64) (hi i64) (sp f64) (sr f64) (inv-m1 f64)
+                         (wun f64) (swr f64) (swop f64) (swor f64)) -> vec
+    (if (fx>= i hi)
+      (vec wun swr swop swor)
+      (let* ((idx (i64-vec-ref ord i))
+             (wn (f64/ (f64-vec-ref weights idx) sw))
              (p (ev/sigmoid-clamped (clamp-logit-local (f64-vec-ref logits idx))))
              (r (f64- (f64-vec-ref labels idx) p))
              (op (f64* (f64- sp p) inv-m1))
              (orv (f64* (f64- sr r) inv-m1)))
-        (run-accum-means ord logits labels weights (fx+ i 1) hi sp sr inv-m1
-          (f64+ wu w) (f64+ swr (f64* w r))
-          (f64+ swop (f64* w op)) (f64+ swor (f64* w orv))))))
+        (run-accum-means ord logits labels weights sw (fx+ i 1) hi sp sr inv-m1
+          (f64+ wun wn) (f64+ swr (f64* wn r))
+          (f64+ swop (f64* wn op)) (f64+ swor (f64* wn orv))))))
 
+  ;; Pass 1 over sorted multi-row groups accumulating normalized mean numerators.
   (def- pass1-means ((ord i64-vec) (keys i64-vec) (logits f64-vec) (labels f64-vec) (weights f64-vec)
-                     (lo i64) (n i64) (n-used i64)
-                     (wu f64) (swr f64) (swop f64) (swor f64)) -> vec
+                     (sw f64) (lo i64) (n i64)
+                     (wun f64) (swr f64) (swop f64) (swor f64)) -> vec
     (if (fx>= lo n)
-      (vec n-used wu swr swop swor)
+      (vec wun swr swop swor)
       (let* ((k0 (i64-vec-ref keys (i64-vec-ref ord lo)))
              (hi (run-end ord keys k0 (fx+ lo 1) n))
              (cnt (fx- hi lo)))
         (if (fx< cnt 2)
-          (pass1-means ord keys logits labels weights hi n n-used wu swr swop swor)
+          (pass1-means ord keys logits labels weights sw hi n wun swr swop swor)
           (let* ((pr (run-sums ord logits labels lo hi 0.0 0.0))
                  (inv-m1 (f64/ 1.0 (f64 (fx- cnt 1))))
-                 (st (run-accum-means ord logits labels weights lo hi (car pr) (cdr pr) inv-m1
-                       wu swr swop swor)))
-            (pass1-means ord keys logits labels weights hi n (fx+ n-used cnt)
+                 (st (run-accum-means ord logits labels weights sw lo hi (car pr) (cdr pr) inv-m1
+                       wun swr swop swor)))
+            (pass1-means ord keys logits labels weights sw hi n
               (at st 0) (at st 1) (at st 2) (at st 3)))))))
 
   (def- run-accum-cov ((ord i64-vec) (logits f64-vec) (labels f64-vec) (weights f64-vec)
-                       (i i64) (hi i64) (sp f64) (sr f64) (inv-m1 f64)
+                       (sw f64) (i i64) (hi i64) (sp f64) (sr f64) (inv-m1 f64)
                        (mr f64) (mop f64) (mor f64)
                        (vr f64) (vop f64) (vor f64) (crop f64) (cror f64)) -> vec
     (if (fx>= i hi)
       (vec vr vop vor crop cror)
       (let* ((idx (i64-vec-ref ord i))
-             (w (f64-vec-ref weights idx))
+             (wn (f64/ (f64-vec-ref weights idx) sw))
              (p (ev/sigmoid-clamped (clamp-logit-local (f64-vec-ref logits idx))))
              (r (f64- (f64-vec-ref labels idx) p))
              (dr (f64- r mr))
              (dop (f64- (f64* (f64- sp p) inv-m1) mop))
              (dor (f64- (f64* (f64- sr r) inv-m1) mor)))
-        (run-accum-cov ord logits labels weights (fx+ i 1) hi sp sr inv-m1 mr mop mor
-          (f64+ vr (f64* w (f64* dr dr)))
-          (f64+ vop (f64* w (f64* dop dop)))
-          (f64+ vor (f64* w (f64* dor dor)))
-          (f64+ crop (f64* w (f64* dr dop)))
-          (f64+ cror (f64* w (f64* dr dor)))))))
+        (run-accum-cov ord logits labels weights sw (fx+ i 1) hi sp sr inv-m1 mr mop mor
+          (f64+ vr (f64* wn (f64* dr dr)))
+          (f64+ vop (f64* wn (f64* dop dop)))
+          (f64+ vor (f64* wn (f64* dor dor)))
+          (f64+ crop (f64* wn (f64* dr dop)))
+          (f64+ cror (f64* wn (f64* dr dor)))))))
 
   (def- pass2-cov ((ord i64-vec) (keys i64-vec) (logits f64-vec) (labels f64-vec) (weights f64-vec)
-                   (lo i64) (n i64) (mr f64) (mop f64) (mor f64)
+                   (sw f64) (lo i64) (n i64) (mr f64) (mop f64) (mor f64)
                    (vr f64) (vop f64) (vor f64) (crop f64) (cror f64)) -> vec
     (if (fx>= lo n)
       (vec vr vop vor crop cror)
@@ -807,12 +850,12 @@
              (hi (run-end ord keys k0 (fx+ lo 1) n))
              (cnt (fx- hi lo)))
         (if (fx< cnt 2)
-          (pass2-cov ord keys logits labels weights hi n mr mop mor vr vop vor crop cror)
+          (pass2-cov ord keys logits labels weights sw hi n mr mop mor vr vop vor crop cror)
           (let* ((pr (run-sums ord logits labels lo hi 0.0 0.0))
                  (inv-m1 (f64/ 1.0 (f64 (fx- cnt 1))))
-                 (st (run-accum-cov ord logits labels weights lo hi (car pr) (cdr pr) inv-m1
+                 (st (run-accum-cov ord logits labels weights sw lo hi (car pr) (cdr pr) inv-m1
                        mr mop mor vr vop vor crop cror)))
-            (pass2-cov ord keys logits labels weights hi n mr mop mor
+            (pass2-cov ord keys logits labels weights sw hi n mr mop mor
               (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)))))))
 
   ;; Fused validation for group-residual-correlation: non-NaN logits, finite labels,
@@ -850,28 +893,37 @@
         (let* (((a0 !i64-vec) (i64-vec-make n 0))
                (a1 (iota-i64 a0 0 n))
                (ord (sort-idx-by-key a1 req-ids 1 n))
-               (p1 (pass1-means ord req-ids logits labels weights 0 n 0 0.0 0.0 0.0 0.0))
-               (n-used (at p1 0))
-               (wu (at p1 1)))
+               (i0 (i64-vec-ref ord 0))
+               (uw (used-weight-sum ord req-ids weights 1 n (i64-vec-ref req-ids i0) 1 (f64-vec-ref weights i0) 0 0.0))
+               (n-used (car uw))
+               (wu (cdr uw)))
           (if (or (fx< n-used 2) (not (f64= (f64- wu wu) 0.0)) (not (f64> wu 0.0)))
             (make-residualdiag 0.0 0.0 n-used wu)
-            (let* ((mr (f64/ (at p1 2) wu))
-                   (mop (f64/ (at p1 3) wu))
-                   (mor (f64/ (at p1 4) wu))
-                   (p2 (pass2-cov ord req-ids logits labels weights 0 n mr mop mor
-                         0.0 0.0 0.0 0.0 0.0))
-                   (vrn (f64/ (at p2 0) wu))
-                   (vopn (f64/ (at p2 1) wu))
-                   (vorn (f64/ (at p2 2) wu))
-                   (cropn (f64/ (at p2 3) wu))
-                   (crorn (f64/ (at p2 4) wu))
-                   (c-op (if (or (not (f64> vrn 1e-30)) (not (f64> vopn 1e-30)))
-                           0.0
-                           (clamp-box (f64/ (f64/ cropn (f64sqrt vrn)) (f64sqrt vopn)) -1.0 1.0)))
-                   (c-or (if (or (not (f64> vrn 1e-30)) (not (f64> vorn 1e-30)))
-                           0.0
-                           (clamp-box (f64/ (f64/ crorn (f64sqrt vrn)) (f64sqrt vorn)) -1.0 1.0))))
-              (make-residualdiag c-op c-or n-used wu)))))))
+            (let* ((p1 (pass1-means ord req-ids logits labels weights wu 0 n 0.0 0.0 0.0 0.0))
+                   (wun (at p1 0)))
+              (if (not (f64> wun 0.0))
+                (make-residualdiag 0.0 0.0 n-used wu)
+                (let* ((mr (f64/ (at p1 1) wun))
+                       (mop (f64/ (at p1 2) wun))
+                       (mor (f64/ (at p1 3) wun))
+                       (p2 (pass2-cov ord req-ids logits labels weights wu 0 n mr mop mor
+                             0.0 0.0 0.0 0.0 0.0))
+                       (vrn (f64/ (at p2 0) wun))
+                       (vopn (f64/ (at p2 1) wun))
+                       (vorn (f64/ (at p2 2) wun))
+                       (cropn (f64/ (at p2 3) wun))
+                       (crorn (f64/ (at p2 4) wun))
+                       (c-op (if (or (not (num/f64-finite-p vrn)) (not (num/f64-finite-p vopn))
+                                     (not (num/f64-finite-p cropn))
+                                     (not (f64> vrn 1e-30)) (not (f64> vopn 1e-30)))
+                               0.0
+                               (clamp-box (f64/ (f64/ cropn (f64sqrt vrn)) (f64sqrt vopn)) -1.0 1.0)))
+                       (c-or (if (or (not (num/f64-finite-p vrn)) (not (num/f64-finite-p vorn))
+                                     (not (num/f64-finite-p crorn))
+                                     (not (f64> vrn 1e-30)) (not (f64> vorn 1e-30)))
+                               0.0
+                               (clamp-box (f64/ (f64/ crorn (f64sqrt vrn)) (f64sqrt vorn)) -1.0 1.0))))
+                  (make-residualdiag c-op c-or n-used wu)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Strictly group-clustered K-fold OOF cross-validation
@@ -940,27 +992,73 @@
        (write-fold-preds preds folds f (f64-vec-set oof i (f64-vec-ref preds i)) (fx+ i 1) n))
       (t (write-fold-preds preds folds f oof (fx+ i 1) n))))
 
+  ;; Counts distinct fold ids in sorted index order ord[lo..n).
+  (def- count-distinct-folds ((ord i64-vec) (folds i64-vec) (lo i64) (n i64) (acc i64)) -> i64
+    (if (fx>= lo n)
+      acc
+      (let* ((f0 (i64-vec-ref folds (i64-vec-ref ord lo)))
+             (hi (run-end ord folds f0 (fx+ lo 1) n)))
+        (count-distinct-folds ord folds hi n (fx+ acc 1)))))
+
+  ;; Writes distinct populated fold ids in ascending order into out[0..k).
+  (def- fill-distinct-folds ((ord i64-vec) (folds i64-vec) (lo i64) (n i64)
+                             (out !i64-vec) (j i64)) -> i64-vec
+    (if (fx>= lo n)
+      out
+      (let* ((f0 (i64-vec-ref folds (i64-vec-ref ord lo)))
+             (hi (run-end ord folds f0 (fx+ lo 1) n)))
+        (fill-distinct-folds ord folds hi n (i64-vec-set out j f0) (fx+ j 1)))))
+
+  ;; Marks populated fold ids in seen[0..nf) in O(n), stopping early once all nf folds are seen.
+  (def- mark-populated-folds ((folds i64-vec) (seen !i64-vec) (i i64) (n i64) (nf i64) (cnt i64)) -> (pair i64-vec i64)
+    (if (or (fx>= i n) (fx>= cnt nf))
+      (cons seen cnt)
+      (let ((f (i64-vec-ref folds i)))
+        (if (fx= (i64-vec-ref seen f) 0)
+          (mark-populated-folds folds (i64-vec-set seen f 1) (fx+ i 1) n nf (fx+ cnt 1))
+          (mark-populated-folds folds seen (fx+ i 1) n nf cnt)))))
+
+  ;; Writes marked fold ids from seen[f..nf) in ascending order into out[j..).
+  (def- gather-marked-folds ((seen i64-vec) (f i64) (nf i64) (out !i64-vec) (j i64)) -> i64-vec
+    (cond
+      ((fx>= f nf) out)
+      ((fx= (i64-vec-ref seen f) 0) (gather-marked-folds seen (fx+ f 1) nf out j))
+      (t (gather-marked-folds seen (fx+ f 1) nf (i64-vec-set out j f) (fx+ j 1)))))
+
+  ;; Collects the k <= n distinct populated fold ids in O(n + n-folds) when n-folds <= n or
+  ;; O(n log n) when n-folds > n, rejecting < 2 populated folds and preventing huge n-folds DoS.
+  (def- collect-populated-folds ((ctx str) (folds i64-vec) (n i64) (n-folds i64)) -> i64-vec
+    (if (fx<= n-folds n)
+      (let* (((seen0 !i64-vec) (i64-vec-make n-folds 0))
+             (st (mark-populated-folds folds seen0 0 n n-folds 0))
+             (seen (car st))
+             (k (cdr st)))
+        (if (fx< k 2)
+          (error (cat ctx ": at least 2 populated folds required for OOF CV"))
+          (gather-marked-folds seen 0 n-folds (i64-vec-make k 0) 0)))
+      (let* (((a0 !i64-vec) (i64-vec-make n 0))
+             (ord (sort-idx-by-key (iota-i64 a0 0 n) folds 1 n))
+             (k (count-distinct-folds ord folds 0 n 0)))
+        (if (fx< k 2)
+          (error (cat ctx ": at least 2 populated folds required for OOF CV"))
+          (fill-distinct-folds ord folds 0 n (i64-vec-make k 0) 0)))))
+
   (def- cv-blend-fold-loop ((models vec) (labels f64-vec) (weights f64-vec)
-                            (folds i64-vec) (oof !f64-vec) (f i64) (nf i64)
+                            (folds i64-vec) (pop i64-vec) (oof !f64-vec) (idx i64) (np i64)
                             (n i64) (nm i64) (l2 f64)) -> f64-vec
-    (if (fx>= f nf)
+    (if (fx>= idx np)
       oof
-      (let ((ntr (count-not-fold folds f 0 n 0)))
-        (cond
-          ((fx<= ntr 0)
-           (error "cv-oof-nonneg-blend: at least 2 populated folds required for OOF CV"))
-          ((fx>= ntr n)
-           (cv-blend-fold-loop models labels weights folds oof (fx+ f 1) nf n nm l2))
-          (t
-           (let* ((tr-m (gather-models-not-fold models folds f ntr 0 nm (vec-make nm (f64-vec-make 0 0.0))))
-                  ((yb !f64-vec) (f64-vec-make ntr 0.0))
-                  ((wb !f64-vec) (f64-vec-make ntr 0.0))
-                  (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
-                  (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
-                  (fit (fit-nonneg-logit-blend tr-m tr-y tr-w l2 40))
-                  (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
-                  ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
-             (cv-blend-fold-loop models labels weights folds oof2 (fx+ f 1) nf n nm l2)))))))
+      (let* ((f (i64-vec-ref pop idx))
+             (ntr (count-not-fold folds f 0 n 0))
+             (tr-m (gather-models-not-fold models folds f ntr 0 nm (vec-make nm (f64-vec-make 0 0.0))))
+             ((yb !f64-vec) (f64-vec-make ntr 0.0))
+             ((wb !f64-vec) (f64-vec-make ntr 0.0))
+             (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+             (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+             (fit (fit-nonneg-logit-blend tr-m tr-y tr-w l2 40))
+             (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
+             ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+        (cv-blend-fold-loop models labels weights folds pop oof2 (fx+ idx 1) np n nm l2))))
 
   ;; Strictly group-clustered K-fold CV out-of-fold evaluation of fit-nonneg-logit-blend.
   (def cv-oof-nonneg-blend ((models vec) (labels f64-vec) (weights f64-vec)
@@ -981,35 +1079,30 @@
                  (error "cv-oof-nonneg-blend: l2-reg must be finite and non-negative")
                  0))
            (folds (assign-group-folds req-ids n-folds seed))
+           (pop (collect-populated-folds "cv-oof-nonneg-blend" folds n n-folds))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-      (cv-blend-fold-loop models labels weights folds oof0 0 n-folds n nm l2-reg)))
+      (cv-blend-fold-loop models labels weights folds pop oof0 0 (i64-vec-len pop) n nm l2-reg)))
 
   (def- cv-gplatt-fold-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
-                             (groups i64-vec) (n-groups i64) (folds i64-vec)
-                             (oof !f64-vec) (f i64) (nf i64) (n i64) (shrink f64)) -> f64-vec
-    (if (fx>= f nf)
+                             (groups i64-vec) (n-groups i64) (folds i64-vec) (pop i64-vec)
+                             (oof !f64-vec) (idx i64) (np i64) (n i64) (shrink f64)) -> f64-vec
+    (if (fx>= idx np)
       oof
-      (let ((ntr (count-not-fold folds f 0 n 0)))
-        (cond
-          ((fx<= ntr 0)
-           (error "cv-oof-group-platt: at least 2 populated folds required for OOF CV"))
-          ((fx>= ntr n)
-           (cv-gplatt-fold-loop logits labels weights groups n-groups folds oof
-             (fx+ f 1) nf n shrink))
-          (t
-           (let* (((zb !f64-vec) (f64-vec-make ntr 0.0))
-                  ((yb !f64-vec) (f64-vec-make ntr 0.0))
-                  ((wb !f64-vec) (f64-vec-make ntr 0.0))
-                  ((gb !i64-vec) (i64-vec-make ntr 0))
-                  (tr-z (gather-f64-not-fold logits folds f zb 0 n 0))
-                  (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
-                  (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
-                  (tr-g (gather-i64-not-fold groups folds f gb 0 n 0))
-                  (gp (fit-group-platt-calibration tr-z tr-y tr-w tr-g n-groups shrink 25))
-                  (preds (apply-group-platt-calibration logits groups gp))
-                  ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
-             (cv-gplatt-fold-loop logits labels weights groups n-groups folds oof2
-               (fx+ f 1) nf n shrink)))))))
+      (let* ((f (i64-vec-ref pop idx))
+             (ntr (count-not-fold folds f 0 n 0))
+             ((zb !f64-vec) (f64-vec-make ntr 0.0))
+             ((yb !f64-vec) (f64-vec-make ntr 0.0))
+             ((wb !f64-vec) (f64-vec-make ntr 0.0))
+             ((gb !i64-vec) (i64-vec-make ntr 0))
+             (tr-z (gather-f64-not-fold logits folds f zb 0 n 0))
+             (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+             (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+             (tr-g (gather-i64-not-fold groups folds f gb 0 n 0))
+             (gp (fit-group-platt-calibration tr-z tr-y tr-w tr-g n-groups shrink 25))
+             (preds (apply-group-platt-calibration logits groups gp))
+             ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+        (cv-gplatt-fold-loop logits labels weights groups n-groups folds pop oof2
+          (fx+ idx 1) np n shrink))))
 
   ;; Strictly group-clustered K-fold CV out-of-fold evaluation of shrunk group Platt.
   (def cv-oof-group-platt ((logits f64-vec) (labels f64-vec) (weights f64-vec)
@@ -1030,8 +1123,9 @@
                  (error "cv-oof-group-platt: shrink-l2 must be finite and non-negative")
                  0))
            (folds (assign-group-folds req-ids n-folds seed))
+           (pop (collect-populated-folds "cv-oof-group-platt" folds n n-folds))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-      (cv-gplatt-fold-loop logits labels weights groups n-groups folds oof0 0 n-folds n shrink-l2)))
+      (cv-gplatt-fold-loop logits labels weights groups n-groups folds pop oof0 0 (i64-vec-len pop) n shrink-l2)))
   ;; ---------------------------------------------------------------------------
   ;; Forward greedy logit ensemble selection with replacement (Caruana 2004)
   ;; + post-selection Newton Platt calibration
@@ -1070,6 +1164,7 @@
              (cm (clamp-f64-vec-loop (at models k) b 0 n)))
         (clamp-models-loop models (vec-set dst k cm) (fx+ k 1) nm n))))
 
+  ;; Unnormalized greedy candidate BCE loss matching origin/main arithmetic when sum(w) <= 1e300.
   (def- greedy-cand-loss ((cur-sum f64-vec) (cand f64-vec) (labels f64-vec)
                           (weights f64-vec) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
@@ -1080,15 +1175,28 @@
         (greedy-cand-loss cur-sum cand labels weights inv-s (fx+ i 1) n
           (f64+ acc (f64* w (ev/bce-logit-term u y)))))))
 
+  ;; Overflow-safe per-row normalized greedy candidate BCE loss used when sum(w) > 1e300.
+  (def- greedy-cand-loss-n ((cur-sum f64-vec) (cand f64-vec) (labels f64-vec)
+                            (weights f64-vec) (inv-w f64) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((u (clamp-logit-local (f64* (f64+ (f64-vec-ref cur-sum i) (f64-vec-ref cand i)) inv-s)))
+             (y (f64-vec-ref labels i))
+             (wn (f64* (f64-vec-ref weights i) inv-w)))
+        (greedy-cand-loss-n cur-sum cand labels weights inv-w inv-s (fx+ i 1) n
+          (f64+ acc (f64* wn (ev/bce-logit-term u y)))))))
+
   (def- greedy-pick-best ((models vec) (cur-sum f64-vec) (labels f64-vec) (weights f64-vec)
-                          (inv-s f64) (k i64) (nm i64) (n i64)
+                          (inv-w f64) (inv-s f64) (k i64) (nm i64) (n i64)
                           (best-k i64) (best-loss f64)) -> i64
     (if (fx>= k nm)
       (if (fx< best-k 0) (error "fit-greedy-logit-ensemble: no finite candidate loss") best-k)
-      (let ((l (greedy-cand-loss cur-sum (at models k) labels weights inv-s 0 n 0.0)))
+      (let ((l (if (f64< inv-w 1.0e-300)
+                 (greedy-cand-loss-n cur-sum (at models k) labels weights inv-w inv-s 0 n 0.0)
+                 (greedy-cand-loss cur-sum (at models k) labels weights inv-s 0 n 0.0))))
         (if (and (num/f64-finite-p l) (or (fx< best-k 0) (f64< l best-loss)))
-          (greedy-pick-best models cur-sum labels weights inv-s (fx+ k 1) nm n k l)
-          (greedy-pick-best models cur-sum labels weights inv-s (fx+ k 1) nm n best-k best-loss)))))
+          (greedy-pick-best models cur-sum labels weights inv-w inv-s (fx+ k 1) nm n k l)
+          (greedy-pick-best models cur-sum labels weights inv-w inv-s (fx+ k 1) nm n best-k best-loss)))))
 
   (def- add-f64-into ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n)
@@ -1096,17 +1204,17 @@
       (add-f64-into a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i)))
         (fx+ i 1) n)))
 
-  (def- greedy-step-loop ((models vec) (labels f64-vec) (weights f64-vec)
+  (def- greedy-step-loop ((models vec) (labels f64-vec) (weights f64-vec) (inv-w f64)
                           (cur-sum f64-vec) (counts !f64-vec) (step i64)
                           (max-steps i64) (nm i64) (n i64)) -> f64-vec
     (if (fx> step max-steps)
       counts
       (let* ((inv-s (f64/ 1.0 (f64 step)))
-             (bk (greedy-pick-best models cur-sum labels weights inv-s 0 nm n -1 0.0))
+             (bk (greedy-pick-best models cur-sum labels weights inv-w inv-s 0 nm n -1 0.0))
              ((nb !f64-vec) (f64-vec-make n 0.0))
              (cs2 (add-f64-into cur-sum (at models bk) nb 0 n))
              ((ct2 !f64-vec) (f64-vec-set counts bk (f64+ (f64-vec-ref counts bk) 1.0))))
-        (greedy-step-loop models labels weights cs2 ct2 (fx+ step 1) max-steps nm n))))
+        (greedy-step-loop models labels weights inv-w cs2 ct2 (fx+ step 1) max-steps nm n))))
 
   (def- scale-f64-vec ((src f64-vec) (dst !f64-vec) (fac f64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n)
@@ -1128,7 +1236,8 @@
                (_2 (if (fx<= n 0) (error "fit-greedy-logit-ensemble: empty input") 0))
                (_2b (check-finite-vec "fit-greedy-logit-ensemble" "labels" labels 0 n))
                (need-clamp (check-models-non-nan-range "fit-greedy-logit-ensemble" models 0 nm n nil))
-               (_4 (check-weight-sum "fit-greedy-logit-ensemble" weights 0 n 0.0))
+               (wsum (check-weight-sum "fit-greedy-logit-ensemble" weights 0 n 0.0))
+               (inv-w (f64/ 1.0 wsum))
                (g-models (if need-clamp
                            (clamp-models-loop models (vec-make nm (f64-vec-make 0 0.0)) 0 nm n)
                            models))
@@ -1137,7 +1246,7 @@
                (pre-ne (ev/weighted-ne-from-logits (apply-logit-blend models w0 0.0) labels weights))
                (cs0 (f64-vec-make n 0.0))
                ((cnt0 !f64-vec) (f64-vec-make nm 0.0))
-               (counts (greedy-step-loop g-models labels weights cs0 cnt0 1 steps nm n))
+               (counts (greedy-step-loop g-models labels weights inv-w cs0 cnt0 1 steps nm n))
                ((wn0 !f64-vec) (f64-vec-make nm 0.0))
                (wn (scale-f64-vec counts wn0 (f64/ 1.0 (f64 steps)) 0 nm))
                (raw-z (apply-logit-blend models wn 0.0))
@@ -1149,27 +1258,22 @@
           (make-blendfit wf bf steps pre-ne post-ne)))))
 
   (def- cv-greedy-fold-loop ((models vec) (labels f64-vec) (weights f64-vec)
-                             (folds i64-vec) (oof !f64-vec) (f i64) (nf i64)
+                             (folds i64-vec) (pop i64-vec) (oof !f64-vec) (idx i64) (np i64)
                              (n i64) (nm i64) (steps i64)) -> f64-vec
-    (if (fx>= f nf)
+    (if (fx>= idx np)
       oof
-      (let ((ntr (count-not-fold folds f 0 n 0)))
-        (cond
-          ((fx<= ntr 0)
-           (error "cv-oof-greedy-ensemble: at least 2 populated folds required for OOF CV"))
-          ((fx>= ntr n)
-           (cv-greedy-fold-loop models labels weights folds oof (fx+ f 1) nf n nm steps))
-          (t
-           (let* ((tr-m (gather-models-not-fold models folds f ntr 0 nm
-                          (vec-make nm (f64-vec-make 0 0.0))))
-                  ((yb !f64-vec) (f64-vec-make ntr 0.0))
-                  ((wb !f64-vec) (f64-vec-make ntr 0.0))
-                  (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
-                  (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
-                  (fit (fit-greedy-logit-ensemble tr-m tr-y tr-w steps))
-                  (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
-                  ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
-             (cv-greedy-fold-loop models labels weights folds oof2 (fx+ f 1) nf n nm steps)))))))
+      (let* ((f (i64-vec-ref pop idx))
+             (ntr (count-not-fold folds f 0 n 0))
+             (tr-m (gather-models-not-fold models folds f ntr 0 nm
+                     (vec-make nm (f64-vec-make 0 0.0))))
+             ((yb !f64-vec) (f64-vec-make ntr 0.0))
+             ((wb !f64-vec) (f64-vec-make ntr 0.0))
+             (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+             (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+             (fit (fit-greedy-logit-ensemble tr-m tr-y tr-w steps))
+             (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
+             ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+        (cv-greedy-fold-loop models labels weights folds pop oof2 (fx+ idx 1) np n nm steps))))
 
   ;; Strictly group-clustered K-fold CV out-of-fold evaluation of greedy logit ensembling.
   (def cv-oof-greedy-ensemble ((models vec) (labels f64-vec) (weights f64-vec)
@@ -1187,8 +1291,9 @@
            (_5 (check-finite-vec "cv-oof-greedy-ensemble" "labels" labels 0 n))
            (_6 (check-weight-sum "cv-oof-greedy-ensemble" weights 0 n 0.0))
            (folds (assign-group-folds req-ids n-folds seed))
+           (pop (collect-populated-folds "cv-oof-greedy-ensemble" folds n n-folds))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-       (cv-greedy-fold-loop models labels weights folds oof0 0 n-folds n nm n-steps)))
+      (cv-greedy-fold-loop models labels weights folds pop oof0 0 (i64-vec-len pop) n nm n-steps)))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact Euclidean projection onto the probability simplex (Duchi et al. 2008)
@@ -1355,10 +1460,19 @@
             (simplex-copy-small v (f64-vec-set buf 0 v0) 1 n v0 na0)
             (simplex-copy-filter v (f64-vec-set buf 0 v0) 1 n v0 1 na0))))))
 
+  ;; True iff every element of f64-vec v[i..n) is finite.
+  (def- all-finite-f64-p ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((num/f64-finite-p (f64-vec-ref v i)) (all-finite-f64-p v (fx+ i 1) n))
+      (t nil)))
+
   (def- simplex-obj-loss ((models vec) (ws f64-vec) (bias f64) (labels f64-vec)
                           (weights f64-vec) (inv-wsum f64) (l2 f64) (nm i64) (n i64)) -> f64
     (let* ((z (apply-logit-blend models ws bias))
-           (data-loss (f64* inv-wsum (bce-sum-loop z labels weights 0 n 0.0)))
+           (data-loss (if (f64< inv-wsum 1.0e-300)
+                        (bce-sum-loop-n z labels weights inv-wsum 0 n 0.0)
+                        (f64* inv-wsum (bce-sum-loop z labels weights 0 n 0.0))))
            (reg-loss (f64* (f64* 0.5 l2) (sum-sq-loop ws 0 nm 0.0))))
       (f64+ data-loss reg-loss)))
 
@@ -1368,11 +1482,20 @@
       (let ((x (f64-vec-ref v i)))
         (sum-sq-loop v (fx+ i 1) n (f64+ acc (f64* x x))))))
 
+  ;; Unnormalized BCE sum matching origin/main arithmetic when sum(w) <= 1e300.
   (def- bce-sum-loop ((z f64-vec) (y f64-vec) (w f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       acc
       (bce-sum-loop z y w (fx+ i 1) n
         (f64+ acc (f64* (f64-vec-ref w i) (ev/bce-logit-term (clamp-logit-local (f64-vec-ref z i)) (f64-vec-ref y i)))))))
+
+  ;; Overflow-safe per-row normalized BCE sum used when sum(w) > 1e300.
+  (def- bce-sum-loop-n ((z f64-vec) (y f64-vec) (w f64-vec) (inv-wsum f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((wn (f64* (f64-vec-ref w i) inv-wsum)))
+        (bce-sum-loop-n z y w inv-wsum (fx+ i 1) n
+          (f64+ acc (f64* wn (ev/bce-logit-term (clamp-logit-local (f64-vec-ref z i)) (f64-vec-ref y i))))))))
 
   (def- resid-vec-loop ((z f64-vec) (y f64-vec) (w f64-vec) (inv-wsum f64)
                         (out !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -1432,16 +1555,30 @@
                     (f0 f64) (labels f64-vec) (weights f64-vec) (inv-wsum f64) (l2 f64)
                     (fit-bias bool) (alpha f64) (nm i64) (n i64) (bt i64)) -> vec
     (let* (((tmp !f64-vec) (f64-vec-make nm 0.0))
-           (cand-w (project-simplex (step-sub-loop ws gw alpha tmp 0 nm)))
+           (cand-raw (step-sub-loop ws gw alpha tmp 0 nm))
            (cand-b (if fit-bias (f64- bias (f64* alpha gb)) bias))
-           (f1 (simplex-obj-loss models cand-w cand-b labels weights inv-wsum l2 nm n))
-           (dir-dot (f64+ (vec-diff-dot cand-w ws gw 0 nm 0.0)
-                          (if fit-bias (f64* (f64- cand-b bias) gb) 0.0)))
-           (rhs (f64+ f0 (f64* 1e-4 dir-dot))))
-      (if (or (not (f64> f1 rhs)) (fx>= bt 20) (f64< alpha 1e-10))
-        (vec cand-w cand-b f1)
-        (spg-armijo models ws bias gw gb f0 labels weights inv-wsum l2 fit-bias
-          (f64* alpha 0.5) nm n (fx+ bt 1)))))
+           (exhausted (or (fx>= bt 20) (f64< alpha 1e-10))))
+      (cond
+        ((and (all-finite-f64-p cand-raw 0 nm) (num/f64-finite-p cand-b))
+         (let* ((cand-w (project-simplex cand-raw))
+                (f1 (simplex-obj-loss models cand-w cand-b labels weights inv-wsum l2 nm n))
+                (dir-dot (f64+ (vec-diff-dot cand-w ws gw 0 nm 0.0)
+                               (if fit-bias (f64* (f64- cand-b bias) gb) 0.0)))
+                (rhs (f64+ f0 (f64* 1e-4 dir-dot))))
+           (cond
+             ((and (num/f64-finite-p f1) (num/f64-le f1 rhs))
+              (vec cand-w cand-b f1))
+             (exhausted
+              (if (num/f64-finite-p f1)
+                (vec cand-w cand-b f1)
+                (vec ws bias f0)))
+             (t
+              (spg-armijo models ws bias gw gb f0 labels weights inv-wsum l2 fit-bias
+                (f64* alpha 0.5) nm n (fx+ bt 1))))))
+        (exhausted (vec ws bias f0))
+        (t
+         (spg-armijo models ws bias gw gb f0 labels weights inv-wsum l2 fit-bias
+           (f64* alpha 0.5) nm n (fx+ bt 1))))))
 
   (def- clamp-bb ((a f64)) -> f64
     (cond
@@ -1452,7 +1589,8 @@
   (def- spg-loop ((models vec) (ws f64-vec) (bias f64) (gw f64-vec) (gb f64) (fval f64)
                   (labels f64-vec) (weights f64-vec) (inv-wsum f64) (l2 f64)
                   (fit-bias bool) (alpha f64) (it i64) (max-it i64) (nm i64) (n i64)) -> vec
-    (if (fx>= it max-it)
+    (if (or (fx>= it max-it) (not (num/f64-finite-p fval))
+            (not (all-finite-f64-p gw 0 nm)) (not (num/f64-finite-p gb)))
       (vec ws bias it)
       (let* ((step (spg-armijo models ws bias gw gb fval labels weights inv-wsum l2 fit-bias alpha nm n 0))
              (w1 (at step 0))
@@ -1470,7 +1608,7 @@
                  (gb1 (if fit-bias (sum-f64 res1 0 n 0.0) 0.0))
                  (sy (f64+ (vec-diff-gdiff-dot w1 ws gw1 gw 0 nm 0.0)
                            (if fit-bias (f64* (f64- b1 bias) (f64- gb1 gb)) 0.0)))
-                 (next-a (if (f64> sy 1e-18) (clamp-bb (f64/ dsq sy)) 1.0)))
+                 (next-a (if (and (num/f64-finite-p sy) (f64> sy 1e-18)) (clamp-bb (f64/ dsq sy)) 1.0)))
             (spg-loop models w1 b1 gw1 gb1 f1 labels weights inv-wsum l2 fit-bias
               next-a (fx+ it 1) max-it nm n))))))
 
@@ -1515,27 +1653,22 @@
            (make-blendfit wf bf nit pre-ne post-ne))))))
 
   (def- cv-simplex-fold-loop ((models vec) (labels f64-vec) (weights f64-vec)
-                              (folds i64-vec) (oof !f64-vec) (f i64) (nf i64)
+                              (folds i64-vec) (pop i64-vec) (oof !f64-vec) (idx i64) (np i64)
                               (n i64) (nm i64) (l2 f64) (fit-bias bool) (iters i64)) -> f64-vec
-    (if (fx>= f nf)
+    (if (fx>= idx np)
       oof
-      (let ((ntr (count-not-fold folds f 0 n 0)))
-        (cond
-          ((fx<= ntr 0)
-           (error "cv-oof-simplex-blend: at least 2 populated folds required for OOF CV"))
-          ((fx>= ntr n)
-           (cv-simplex-fold-loop models labels weights folds oof (fx+ f 1) nf n nm l2 fit-bias iters))
-          (t
-           (let* ((tr-m (gather-models-not-fold models folds f ntr 0 nm
-                          (vec-make nm (f64-vec-make 0 0.0))))
-                  ((yb !f64-vec) (f64-vec-make ntr 0.0))
-                  ((wb !f64-vec) (f64-vec-make ntr 0.0))
-                  (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
-                  (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
-                  (fit (fit-simplex-logit-blend tr-m tr-y tr-w l2 fit-bias iters))
-                  (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
-                  ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
-             (cv-simplex-fold-loop models labels weights folds oof2 (fx+ f 1) nf n nm l2 fit-bias iters)))))))
+      (let* ((f (i64-vec-ref pop idx))
+             (ntr (count-not-fold folds f 0 n 0))
+             (tr-m (gather-models-not-fold models folds f ntr 0 nm
+                     (vec-make nm (f64-vec-make 0 0.0))))
+             ((yb !f64-vec) (f64-vec-make ntr 0.0))
+             ((wb !f64-vec) (f64-vec-make ntr 0.0))
+             (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+             (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+             (fit (fit-simplex-logit-blend tr-m tr-y tr-w l2 fit-bias iters))
+             (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
+             ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+        (cv-simplex-fold-loop models labels weights folds pop oof2 (fx+ idx 1) np n nm l2 fit-bias iters))))
 
   ;; Strictly group-clustered K-fold CV out-of-fold evaluation of simplex logit blending.
   (def cv-oof-simplex-blend ((models vec) (labels f64-vec) (weights f64-vec)
@@ -1556,8 +1689,9 @@
                  (error "cv-oof-simplex-blend: l2-reg must be finite and non-negative")
                  0))
            (folds (assign-group-folds req-ids n-folds seed))
+           (pop (collect-populated-folds "cv-oof-simplex-blend" folds n n-folds))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-      (cv-simplex-fold-loop models labels weights folds oof0 0 n-folds n nm l2-reg fit-bias max-iters)))
+      (cv-simplex-fold-loop models labels weights folds pop oof0 0 (i64-vec-len pop) n nm l2-reg fit-bias max-iters)))
   ;; ---------------------------------------------------------------------------
   ;; Within-group Leave-One-Out (LOO) sibling probability calibrator
   ;; Captures unobserved session/group-level affinity (corr(y - p, other_mean_p) != 0)
@@ -1606,23 +1740,43 @@
 
   ;; Compute exact O(N log N) LOO within-group mean probability for every row.
   (def- compute-loo-mean-p ((logits f64-vec) (req-ids i64-vec)) -> vec
-    (let* ((n (f64-vec-len logits))
-           ((pb !f64-vec) (f64-vec-make n 0.0))
-           (probs (probs-from-logits-loop logits pb 0 n))
-           (mean-p (f64/ (sum-f64 probs 0 n 0.0) (f64 n)))
-           ((iota0 !i64-vec) (i64-vec-make n 0))
-           (ord (sort-idx-by-key (iota-i64 iota0 0 n) req-ids 1 n))
-           ((out !f64-vec) (f64-vec-make n 0.0))
-           (loo-p (compute-loo-p-groups ord req-ids probs out 0 n mean-p)))
-      (vec loo-p mean-p)))
+    (let ((n (f64-vec-len logits)))
+      (if (fx<= n 0)
+        (vec (f64-vec-make 0 0.0) 0.0)
+        (let* (((pb !f64-vec) (f64-vec-make n 0.0))
+               (probs (probs-from-logits-loop logits pb 0 n))
+               (mean-p (f64/ (sum-f64 probs 0 n 0.0) (f64 n)))
+               ((iota0 !i64-vec) (i64-vec-make n 0))
+               (ord (sort-idx-by-key (iota-i64 iota0 0 n) req-ids 1 n))
+               ((out !f64-vec) (f64-vec-make n 0.0))
+               (loo-p (compute-loo-p-groups ord req-ids probs out 0 n mean-p)))
+          (vec loo-p mean-p)))))
 
-  (def- sib-loss ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
-                  (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
+  ;; Unnormalized sibling BCE loss loop matching origin/main arithmetic when sum(w) <= 1e300.
+  (def- sib-loss-u ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                    (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       (f64+ (f64* inv-w acc) (f64* (f64* 0.5 l2) (f64* c c)))
       (let* ((u (clamp-logit-local (f64+ (f64-vec-ref z i) (f64+ (f64* c (f64- (f64-vec-ref lp i) mu)) b))))
              (term (f64* (f64-vec-ref w i) (ev/bce-logit-term u (f64-vec-ref y i)))))
-        (sib-loss z lp y w inv-w mu c b l2 (fx+ i 1) n (f64+ acc term)))))
+        (sib-loss-u z lp y w inv-w mu c b l2 (fx+ i 1) n (f64+ acc term)))))
+
+  ;; Overflow-safe per-row normalized sibling BCE loss loop used when sum(w) > 1e300.
+  (def- sib-loss-n ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                    (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      (f64+ acc (f64* (f64* 0.5 l2) (f64* c c)))
+      (let* ((u (clamp-logit-local (f64+ (f64-vec-ref z i) (f64+ (f64* c (f64- (f64-vec-ref lp i) mu)) b))))
+             (wn (f64* inv-w (f64-vec-ref w i)))
+             (term (f64* wn (ev/bce-logit-term u (f64-vec-ref y i)))))
+        (sib-loss-n z lp y w inv-w mu c b l2 (fx+ i 1) n (f64+ acc term)))))
+
+  ;; Dispatches sibling BCE loss to per-row normalization only when sum(w) > 1e300.
+  (def- sib-loss ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
+                  (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (f64< inv-w 1.0e-300)
+      (sib-loss-n z lp y w inv-w mu c b l2 i n acc)
+      (sib-loss-u z lp y w inv-w mu c b l2 i n acc)))
 
   (def- sib-grad-hess ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
                        (inv-w f64) (mu f64) (c f64) (b f64) (i i64) (n i64)
@@ -1644,15 +1798,20 @@
                        (f0 f64) (l2 f64) (step f64) (n i64) (bt i64)) -> vec
     (let* ((c1 (f64+ c (f64* step dc)))
            (b1 (f64+ b (f64* step db)))
-           (f1 (sib-loss z lp y w inv-w mu c1 b1 l2 0 n 0.0)))
-      (if (or (not (f64> f1 f0)) (fx>= bt 15))
-        (vec c1 b1 f1)
-        (sib-backtrack z lp y w inv-w mu c b dc db f0 l2 (f64* step 0.5) n (fx+ bt 1)))))
+           (f1 (if (and (num/f64-finite-p c1) (num/f64-finite-p b1))
+                 (sib-loss z lp y w inv-w mu c1 b1 l2 0 n 0.0)
+                 (num/f64-nan))))
+      (cond
+        ((and (num/f64-finite-p f1) (num/f64-le f1 f0))
+         (vec c1 b1 f1))
+        ((fx>= bt 15)
+         (if (num/f64-finite-p f1) (vec c1 b1 f1) (vec c b f0)))
+        (t (sib-backtrack z lp y w inv-w mu c b dc db f0 l2 (f64* step 0.5) n (fx+ bt 1))))))
 
   (def- sib-newton-loop ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
                          (inv-w f64) (mu f64) (c f64) (b f64) (fval f64)
                          (l2 f64) (it i64) (max-it i64) (n i64)) -> vec
-    (if (fx>= it max-it)
+    (if (or (fx>= it max-it) (not (num/f64-finite-p fval)))
       (vec c b)
       (let* ((gh (sib-grad-hess z lp y w inv-w mu c b 0 n 0.0 0.0 0.0 0.0 0.0))
              (g0 (f64+ (at gh 0) (f64* l2 c)))
@@ -1661,15 +1820,21 @@
              (h01 (at gh 3))
              (h11 (f64+ (at gh 4) 1e-9))
              (det (f64- (f64* h00 h11) (f64* h01 h01))))
-        (if (not (f64> det 1e-18))
+        (if (or (not (num/f64-finite-p det)) (not (f64> det 1e-18)))
           (vec c b)
           (let* ((dc (f64/ (f64- (f64* h01 g1) (f64* h11 g0)) det))
                  (db (f64/ (f64- (f64* h01 g0) (f64* h00 g1)) det)))
-            (if (f64< (f64+ (f64* dc dc) (f64* db db)) 1e-18)
+            (if (or (not (num/f64-finite-p dc)) (not (num/f64-finite-p db))
+                    (f64< (f64+ (f64* dc dc) (f64* db db)) 1e-18))
               (vec c b)
-              (let ((nxt (sib-backtrack z lp y w inv-w mu c b dc db fval l2 1.0 n 0)))
-                (sib-newton-loop z lp y w inv-w mu (at nxt 0) (at nxt 1) (at nxt 2)
-                  l2 (fx+ it 1) max-it n))))))))
+              (let* ((nxt (sib-backtrack z lp y w inv-w mu c b dc db fval l2 1.0 n 0))
+                     (c1 (at nxt 0))
+                     (b1 (at nxt 1))
+                     (f1 (at nxt 2)))
+                (if (and (f64= c1 c) (f64= b1 b))
+                  (vec c b)
+                  (sib-newton-loop z lp y w inv-w mu c1 b1 f1
+                    l2 (fx+ it 1) max-it n)))))))))
 
   (def- apply-sib-loop ((z f64-vec) (lp f64-vec) (out !f64-vec)
                         (c f64) (b f64) (mu f64) (i i64) (n i64)) -> f64-vec
@@ -1720,28 +1885,24 @@
       (make-siblingcal cf bf mu pre-ne post-ne)))
 
   (def- cv-sib-fold-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
-                          (req-ids i64-vec) (folds i64-vec) (oof !f64-vec)
-                          (f i64) (nf i64) (n i64) (l2 f64) (iters i64)) -> f64-vec
-    (if (fx>= f nf)
+                          (req-ids i64-vec) (folds i64-vec) (pop i64-vec) (oof !f64-vec)
+                          (idx i64) (np i64) (n i64) (l2 f64) (iters i64)) -> f64-vec
+    (if (fx>= idx np)
       oof
-      (let ((ntr (count-not-fold folds f 0 n 0)))
-        (if (or (if (fx<= ntr 0)
-                  (error "cv-oof-group-sibling-calibrator: at least 2 populated folds required for OOF CV")
-                  nil)
-                (fx>= ntr n))
-          (cv-sib-fold-loop logits labels weights req-ids folds oof (fx+ f 1) nf n l2 iters)
-          (let* (((zb !f64-vec) (f64-vec-make ntr 0.0))
-                 ((yb !f64-vec) (f64-vec-make ntr 0.0))
-                 ((wb !f64-vec) (f64-vec-make ntr 0.0))
-                 ((rb !i64-vec) (i64-vec-make ntr 0))
-                 (tr-z (gather-f64-not-fold logits folds f zb 0 n 0))
-                 (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
-                 (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
-                 (tr-r (gather-i64-not-fold req-ids folds f rb 0 n 0))
-                 (cal (fit-group-sibling-calibrator tr-z tr-y tr-w tr-r l2 iters))
-                 (preds (apply-group-sibling-calibrator logits req-ids cal))
-                 ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
-            (cv-sib-fold-loop logits labels weights req-ids folds oof2 (fx+ f 1) nf n l2 iters))))))
+      (let* ((f (i64-vec-ref pop idx))
+             (ntr (count-not-fold folds f 0 n 0))
+             ((zb !f64-vec) (f64-vec-make ntr 0.0))
+             ((yb !f64-vec) (f64-vec-make ntr 0.0))
+             ((wb !f64-vec) (f64-vec-make ntr 0.0))
+             ((rb !i64-vec) (i64-vec-make ntr 0))
+             (tr-z (gather-f64-not-fold logits folds f zb 0 n 0))
+             (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+             (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+             (tr-r (gather-i64-not-fold req-ids folds f rb 0 n 0))
+             (cal (fit-group-sibling-calibrator tr-z tr-y tr-w tr-r l2 iters))
+             (preds (apply-group-sibling-calibrator logits req-ids cal))
+             ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+        (cv-sib-fold-loop logits labels weights req-ids folds pop oof2 (fx+ idx 1) np n l2 iters))))
 
   ;; Strictly group-clustered K-fold CV evaluation of within-group LOO sibling calibration.
   (def cv-oof-group-sibling-calibrator ((logits f64-vec) (labels f64-vec) (weights f64-vec)
@@ -1757,5 +1918,6 @@
            (_4 (check-finite-vec "cv-oof-group-sibling-calibrator" "labels" labels 0 n))
            (_5 (check-weight-sum "cv-oof-group-sibling-calibrator" weights 0 n 0.0))
            (folds (assign-group-folds req-ids n-folds seed))
+           (pop (collect-populated-folds "cv-oof-group-sibling-calibrator" folds n n-folds))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
-      (cv-sib-fold-loop logits labels weights req-ids folds oof0 0 n-folds n l2-reg max-iters))))
+      (cv-sib-fold-loop logits labels weights req-ids folds pop oof0 0 (i64-vec-len pop) n l2-reg max-iters))))
