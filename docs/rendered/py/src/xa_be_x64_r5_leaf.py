@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -102,7 +102,6 @@ def xa_r5x_st3_eax(acc, base):
     return xa_asm(xa_r5x_st16(acc, base, 0, 0), shr_ri(0, 16), mov_mr8(base, 2, 0))
 
 # Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-# local
 def xa_r5x_vmem(acc, mmmmm, l, pp, opc, reg, base, disp):
     r_inv = (0 if (reg >= 8) else 128)
     b_inv = (0 if (base >= 8) else 32)
@@ -191,6 +190,14 @@ def xa_r5x_up420_uv16(acc):
     a7 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a6, 1, 0, 1, 6, 253, 7, 3, -1), 1, 0, 1, 7, 253, 7, 4, -1), 1, 0, 1, 7, 113, 2, 7, 4)
     a8 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a7, 1, 0, 1, 6, 253, 6, 5, -1), 1, 0, 1, 6, 253, 6, 4, -1), 1, 0, 1, 6, 113, 2, 6, 4)
     return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a8, 1, 0, 1, 7, 97, 3, 6, -1), 1, 0, 1, 7, 105, 4, 6, -1), 3, 0, 1, 3, 70, 1, 4, 32), 3, 0, 1, 3, 70, 2, 4, 49)
+
+# Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi].
+def xa_r5x_rgba16_st(acc):
+    return xa_asm(
+        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1), 1, 0, 1, 3, 96, 6, 4, -1), 1, 0, 1, 3, 104, 7, 4, -1), 1, 0, 1, 6, 97, 1, 7, -1), 1, 0, 1, 6, 105, 2, 7, -1), 3, 0, 1, 1, 70, 3, 2, 32), 3, 0, 1, 1, 70, 4, 2, 49),
+        vmovdqu_my(6, 0, 3),
+        vmovdqu_my(6, 32, 4)
+    )
 
 # Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
 # local
@@ -292,11 +299,9 @@ def xa_r5x_vp8_fancy_onto(acc):
     vf4 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(vf3, 1, 0, 1, 0, 228, 0, 8, -1), 1, 0, 1, 2, 228, 3, 9, -1), 1, 0, 1, 0, 253, 4, 10, -1), 1, 0, 1, 3, 253, 3, 4, -1), 1, 0, 1, 3, 113, 4, 3, 6)
     vf5 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(vf4, 1, 0, 1, 1, 228, 4, 11, -1), 1, 0, 1, 2, 228, 5, 12, -1), 1, 0, 1, 0, 253, 6, 13, -1), 1, 0, 1, 6, 249, 6, 4, -1), 1, 0, 1, 6, 249, 4, 5, -1), 1, 0, 1, 4, 113, 4, 4, 6)
     vf6 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_asm(vf5, vmovdqu_ym(7, 4, 64)), 1, 0, 1, 1, 228, 5, 15, -1), 1, 0, 1, 5, 249, 5, 7, -1), 1, 0, 1, 0, 237, 5, 5, -1), 1, 0, 1, 5, 113, 4, 5, 6)
-    vf7 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(vf6, 1, 0, 1, 3, 103, 3, 5, -1), 1, 0, 1, 4, 103, 4, 14, -1), 1, 0, 1, 3, 96, 6, 4, -1), 1, 0, 1, 3, 104, 7, 4, -1), 1, 0, 1, 6, 97, 1, 7, -1), 1, 0, 1, 6, 105, 2, 7, -1), 3, 0, 1, 1, 70, 3, 2, 32), 3, 0, 1, 1, 70, 4, 2, 49)
+    vf7 = xa_r5x_rgba16_st(vf6)
     return xa_asm(
         vf7,
-        vmovdqu_my(6, 0, 3),
-        vmovdqu_my(6, 32, 4),
         add_ri(2, 16),
         add_ri(1, 8),
         add_ri(10, 8),
@@ -395,7 +400,7 @@ def xa_r5x_color_ycc_onto(acc):
         vzeroupper(),
         jmp(29)
     )
-    vf7 = xa_r5x_vp8_fancy_onto(v10)
+    vf7 = xa_r5x_nv12_onto(xa_r5x_vp8_fancy_onto(v10))
     c0 = xa_asm(
         vf7,
         label("Lr5c_ycc"),
@@ -408,6 +413,8 @@ def xa_r5x_color_ycc_onto(acc):
         cmp_ri(9, 5),
         jcc("e", "Lr5c_vp8_yuv"),
         label("Lr5c_ycc_chk"),
+        cmp_ri(9, 13),
+        jcc("e", "Lr5c_nv12"),
         cmp_ri(9, 5),
         jcc("e", "Lr5c_vp8_fancy"),
         cmp_ri(9, 14),
@@ -741,7 +748,6 @@ def xa_r5x_color_rgb420_onto(acc):
     )
 
 # Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8).
-# local
 def xa_r5x_vex(acc, mmmmm, w, l, vvvv, opc, reg, rm, imm):
     r_inv = (0 if (reg >= 8) else 128)
     b_inv = (0 if (rm >= 8) else 32)
@@ -751,7 +757,6 @@ def xa_r5x_vex(acc, mmmmm, w, l, vvvv, opc, reg, rm, imm):
     return xa_r5x_raw(acc, ([196, b1, b2, opc, m] if (imm < 0) else [196, b1, b2, opc, m, imm]))
 
 # Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm.
-# local
 def xa_r5x_st32s(acc, tmp, off, ws):
     if (ws is None):
         return acc
@@ -4365,7 +4370,6 @@ def xa_r5x_pack_i32_i16(acc, src_off, dst_off, r):
         return xa_r5x_pack_i32_i16(xa_asm(xa_r5x_sse2(a0, 107, 0, 1), movdqu_mx(4, do, 0)), src_off, dst_off, (r + 1))
 
 # Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`.
-# local
 def xa_r5x_vsplat32(acc, ymm, tmp, imm):
     a0 = xa_asm(acc, mov_ri(tmp, imm))
     a1 = xa_r5x_vex(a0, 1, 0, 0, 0, 110, ymm, tmp, -1)

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_routines/0]).
 
@@ -4805,6 +4805,160 @@ xa_air_rt_w1f_mb_part_3() ->
         ]
     ]].
 
+%% Semi-planar NV12/NV21 (modes 3..6) portable scalar fallback and row loop for mut-bytes-yuv420-to-rgba!.
+% local
+xa_air_rt_w1f_nv12_routines() ->
+    [
+        [
+            routine,
+            "rt_w1r5_nv12_sw",
+            [[dp, i64], [yp, i64], [uvp, i64], [x0, i64], [x1, i64], [subm, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[swap, i64, ['and', [shr, subm, 1], 1]], [full, i64, ['and', subm, 1]], [x, i64, x0]],
+                [
+                    while,
+                    ['<', x, x1],
+                    [
+                        'let*',
+                        [
+                            [y, i64, [zext, i64, [load, i8, ['i64->ptr', yp], x]]],
+                            [co, i64, ['and', x, -2]],
+                            [b0, i64, [zext, i64, [load, i8, ['i64->ptr', uvp], co]]],
+                            [b1, i64, [zext, i64, [load, i8, ['i64->ptr', uvp], ['+', co, 1]]]],
+                            [u, i64, ['if', ['==', swap, 0], b0, b1]],
+                            [v, i64, ['if', ['==', swap, 0], b1, b0]],
+                            [r, i64, 0],
+                            [g, i64, 0],
+                            [b, i64, 0]
+                        ],
+                        [
+                            'if',
+                            ['==', full, 0],
+                            [
+                                'let',
+                                [[ym, i64, [shr, ['*', y, 19077], 8]]],
+                                [
+                                    'set!',
+                                    r,
+                                    [call, "rt_w1r5_clamp255", [sar, ['+', ['+', ym, [shr, ['*', v, 26149], 8]], -14234], 6]]
+                                ],
+                                [
+                                    'set!',
+                                    g,
+                                    [
+                                        call,
+                                        "rt_w1r5_clamp255",
+                                        [sar, ['+', ['-', ['-', ym, [shr, ['*', u, 6419], 8]], [shr, ['*', v, 13320], 8]], 8708], 6]
+                                    ]
+                                ],
+                                [
+                                    'set!',
+                                    b,
+                                    [call, "rt_w1r5_clamp255", [sar, ['+', ['+', ym, [shr, ['*', u, 33050], 8]], -17685], 6]]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[cb, i64, ['-', u, 128]], [cr, i64, ['-', v, 128]]],
+                                ['set!', r, [call, "rt_w1r5_clamp255", ['+', y, [sar, ['+', ['*', 91881, cr], 32768], 16]]]],
+                                [
+                                    'set!',
+                                    g,
+                                    [
+                                        call,
+                                        "rt_w1r5_clamp255",
+                                        ['+', y, [sar, ['+', ['+', ['*', -22554, cb], ['*', -46802, cr]], 32768], 16]]
+                                    ]
+                                ],
+                                ['set!', b, [call, "rt_w1r5_clamp255", ['+', y, [sar, ['+', ['*', 116130, cb], 32768], 16]]]]
+                            ]
+                        ],
+                        [
+                            store,
+                            i32,
+                            ['i64->ptr', dp],
+                            [shl, x, 2],
+                            [trunc, i32, ['or', r, ['or', [shl, g, 8], ['or', [shl, b, 16], -16777216]]]]
+                        ],
+                        ['set!', x, ['+', x, 1]]
+                    ]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1r5_nv12_rows",
+            [[dst, val], [dp, i64], [yp, i64], [up, i64], [dst_st, i64], [yst, i64], [uvst, i64], [whm, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [w, i64, ['and', whm, 65535]],
+                    [h, i64, ['and', [shr, whm, 16], 65535]],
+                    [subm, i64, ['-', [shr, whm, 32], 3]],
+                    [fbm, i64, ['or', 10, ['or', [shl, 13, 4], ['or', 512, [shl, subm, 12]]]]],
+                    [use_hw, i64, 0],
+                    [r, i64, 0]
+                ],
+                [
+                    impl,
+                    [wasm32, [progn]],
+                    [windows, [progn]],
+                    [aarch64, ['if', ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0], ['set!', use_hw, 1]]],
+                    [portable, ['if', ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0], ['set!', use_hw, 1]]]
+                ],
+                [
+                    while,
+                    ['<', r, h],
+                    [
+                        'let*',
+                        [
+                            [dp_r, i64, ['+', dp, ['*', r, dst_st]]],
+                            [yp_r, i64, ['+', yp, ['*', r, yst]]],
+                            [uvp, i64, ['+', up, ['*', [shr, r, 1], uvst]]],
+                            [done, i64, 0]
+                        ],
+                        [
+                            'if',
+                            ['and', ['==', use_hw, 1], ['>=', w, 16]],
+                            [
+                                impl,
+                                [wasm32, [progn]],
+                                [windows, [progn]],
+                                [
+                                    aarch64,
+                                    [
+                                        'let',
+                                        [[hd, i64, [call, "rt_r5_color_hw", fbm, dp_r, yp_r, uvp, w]]],
+                                        ['if', ['and', ['>', hd, 0], ['<=', hd, w]], ['set!', done, hd]]
+                                    ]
+                                ],
+                                [
+                                    portable,
+                                    [
+                                        'let',
+                                        [[hd, i64, [call, "rt_r5_png_unfilter_hw", fbm, dp_r, yp_r, uvp, w]]],
+                                        ['if', ['and', ['>', hd, 0], ['<=', hd, w]], ['set!', done, hd]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['if', ['<', done, w], ['call-void', "rt_w1r5_nv12_sw", dp_r, yp_r, uvp, done, w, subm]]
+                    ],
+                    ['set!', r, ['+', r, 1]]
+                ],
+                [ret, dst]
+            ]
+        ]
+    ].
+
 %% mut-bytes YUV420 conversion and progressive JPEG safe/refill helpers.
 % local
 xa_air_rt_w1f_mb_yuv420_jprog_1() ->
@@ -4862,7 +5016,7 @@ xa_air_rt_w1f_mb_yuv420_jprog_1() ->
             ['<', uost, 0],
             ['<', vods, 0],
             ['<', whm, 0],
-            ['u>', mode, 2],
+            ['u>', mode, 6],
             ['<', w, 1],
             ['>', w, 16384],
             ['<', h, 1],
@@ -4870,12 +5024,15 @@ xa_air_rt_w1f_mb_yuv420_jprog_1() ->
         ],
         [tailcall, "rt_prim_oob_val"]
     ], ['let*', [
+        [semi, i64, ['if', ['>=', mode, 3], 1, 0]],
         [dbpp, i64, ['if', ['==', mode, 1], 3, 4]],
         [nf, i64, ['if', ['==', mode, 2], 1, 0]],
         [cw, i64, [shr, ['+', w, 1], 1]],
         [ch, i64, [shr, ['+', h, 1], 1]],
+        [uvrow, i64, ['if', ['!=', semi, 0], [shl, cw, 1], cw]],
+        [uvmax, i64, ['if', ['!=', semi, 0], 65536, 32768]],
         [yst, i64, ['if', ['==', yst0, 0], w, yst0]],
-        [uvst, i64, ['if', ['==', uvst0, 0], cw, uvst0]],
+        [uvst, i64, ['if', ['==', uvst0, 0], uvrow, uvst0]],
         [dst_st, i64, ['if', ['==', dst_st0, 0], ['*', w, dbpp], dst_st0]]
     ], [
         'if',
@@ -4883,8 +5040,8 @@ xa_air_rt_w1f_mb_yuv420_jprog_1() ->
             'or',
             ['<', yst, w],
             ['>', yst, 65536],
-            ['<', uvst, cw],
-            ['>', uvst, 32768],
+            ['<', uvst, uvrow],
+            ['>', uvst, uvmax],
             ['<', dst_st, ['*', w, dbpp]],
             ['>', dst_st, 262144]
         ],
@@ -4902,148 +5059,145 @@ xa_air_rt_w1f_mb_yuv420_jprog_1() ->
                 [[ubase, i64], [ulen, i64]],
                 [call, "rt_mut_bytes_src_resolve", u_v],
                 [
-                    'let-mv',
-                    [[vbase, i64], [vlen, i64]],
-                    [call, "rt_mut_bytes_src_resolve", v_v],
+                    'let*',
                     [
-                        'let*',
+                        [dreq, i64, ['+', ['*', ['-', h, 1], dst_st], ['*', w, dbpp]]],
+                        [yreq, i64, ['+', ['*', ['-', h, 1], yst], w]],
+                        [uvreq, i64, ['+', ['*', ['-', ch, 1], uvst], uvrow]],
+                        [dp, i64, ['+', dbase, doff]],
+                        [yp, i64, ['+', ybase, yoff]],
+                        [up, i64, ['+', ubase, uoff]]
+                    ],
+                    [
+                        'if',
                         [
-                            [dreq, i64, ['+', ['*', ['-', h, 1], dst_st], ['*', w, dbpp]]],
-                            [yreq, i64, ['+', ['*', ['-', h, 1], yst], w]],
-                            [uvreq, i64, ['+', ['*', ['-', ch, 1], uvst], cw]],
-                            [dp, i64, ['+', dbase, doff]],
-                            [yp, i64, ['+', ybase, yoff]],
-                            [up, i64, ['+', ubase, uoff]],
-                            [vp, i64, ['+', vbase, voff]]
+                            'or',
+                            ['u>', doff, dlen],
+                            ['u>', dreq, ['-', dlen, doff]],
+                            ['u>', yoff, ylen],
+                            ['u>', yreq, ['-', ylen, yoff]],
+                            ['u>', uoff, ulen],
+                            ['u>', uvreq, ['-', ulen, uoff]],
+                            ['if', ['u<', dp, yp], ['u<', ['-', yp, dp], dreq], ['u<', ['-', dp, yp], yreq]],
+                            ['if', ['u<', dp, up], ['u<', ['-', up, dp], dreq], ['u<', ['-', dp, up], uvreq]]
                         ],
-                        [
-                            'if',
-                            [
-                                'or',
-                                ['u>', doff, dlen],
-                                ['u>', dreq, ['-', dlen, doff]],
-                                ['u>', yoff, ylen],
-                                ['u>', yreq, ['-', ylen, yoff]],
-                                ['u>', uoff, ulen],
-                                ['u>', uvreq, ['-', ulen, uoff]],
-                                ['u>', voff, vlen],
-                                ['u>', uvreq, ['-', vlen, voff]],
-                                ['if', ['u<', dp, yp], ['u<', ['-', yp, dp], dreq], ['u<', ['-', dp, yp], yreq]],
-                                ['if', ['u<', dp, up], ['u<', ['-', up, dp], dreq], ['u<', ['-', dp, up], uvreq]],
-                                ['if', ['u<', dp, vp], ['u<', ['-', vp, dp], dreq], ['u<', ['-', dp, vp], uvreq]]
-                            ],
-                            [tailcall, "rt_prim_oob_val"]
-                        ],
+                        [tailcall, "rt_prim_oob_val"]
+                    ],
+                    ['if', ['!=', semi, 0], [tailcall, "rt_w1r5_nv12_rows", dst, dp, yp, up, dst_st, yst, uvst, whm]],
+                    [
+                        'let-mv',
+                        [[vbase, i64], [vlen, i64]],
+                        [call, "rt_mut_bytes_src_resolve", v_v],
                         [
                             'let',
+                            [[vp, i64, ['+', vbase, voff]]],
                             [
-                                [ptrs, ptr, [alloca, 32]],
-                                [use_hw, i64, 0],
+                                'if',
                                 [
-                                    fbm,
-                                    i64,
+                                    'or',
+                                    ['u>', voff, vlen],
+                                    ['u>', uvreq, ['-', vlen, voff]],
+                                    ['if', ['u<', dp, vp], ['u<', ['-', vp, dp], dreq], ['u<', ['-', dp, vp], uvreq]]
+                                ],
+                                [tailcall, "rt_prim_oob_val"]
+                            ],
+                            [
+                                'let',
+                                [
+                                    [ptrs, ptr, [alloca, 32]],
+                                    [use_hw, i64, 0],
                                     [
-                                        'if',
-                                        ['==', mode, 1],
-                                        ['or', 10, ['or', [shl, 12, 4], 512]],
+                                        fbm,
+                                        i64,
                                         [
                                             'if',
-                                            ['==', mode, 2],
-                                            ['or', 10, ['or', [shl, 14, 4], ['or', 512, [shl, 3, 12]]]],
-                                            ['or', 10, ['or', [shl, 14, 4], 512]]
-                                        ]
-                                    ]
-                                ],
-                                [r, i64, 0]
-                            ],
-                            [
-                                impl,
-                                [wasm32, [progn]],
-                                [windows, [progn]],
-                                [aarch64, ['if', ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0], ['set!', use_hw, 1]]],
-                                [portable, ['if', ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0], ['set!', use_hw, 1]]]
-                            ],
-                            [
-                                while,
-                                ['<', r, h],
-                                [
-                                    'let*',
-                                    [
-                                        [cy, i64, [shr, r, 1]],
-                                        [
-                                            cy1,
-                                            i64,
+                                            ['==', mode, 1],
+                                            ['or', 10, ['or', [shl, 12, 4], 512]],
                                             [
                                                 'if',
-                                                ['==', ['and', r, 1], 0],
-                                                ['if', ['>', cy, 0], ['-', cy, 1], 0],
-                                                ['if', ['<', ['+', cy, 1], ch], ['+', cy, 1], cy]
-                                            ]
-                                        ],
-                                        [dp_r, i64, ['+', dp, ['*', r, dst_st]]],
-                                        [yp_r, i64, ['+', yp, ['*', r, yst]]],
-                                        [u0p, i64, ['+', up, ['*', cy, uvst]]],
-                                        [u1p, i64, ['+', up, ['*', cy1, uvst]]],
-                                        [v0p, i64, ['+', vp, ['*', cy, uvst]]],
-                                        [v1p, i64, ['+', vp, ['*', cy1, uvst]]],
-                                        [done, i64, 0]
-                                    ],
-                                    [
-                                        'if',
-                                        ['==', use_hw, 1],
-                                        [
-                                            progn,
-                                            [store, i64, ptrs, 0, u0p],
-                                            [store, i64, ptrs, 8, u1p],
-                                            [store, i64, ptrs, 16, v0p],
-                                            [store, i64, ptrs, 24, v1p],
-                                            [
-                                                impl,
-                                                [wasm32, [progn]],
-                                                [windows, [progn]],
-                                                [
-                                                    aarch64,
-                                                    ['let', [[hd, i64, [call, "rt_r5_color_hw", fbm, dp_r, yp_r, ['ptr->i64', ptrs], w]]], ['if', ['>', hd, 0], ['set!', done, hd]]]
-                                                ],
-                                                [
-                                                    portable,
-                                                    ['let', [[hd, i64, [call, "rt_r5_png_unfilter_hw", fbm, dp_r, yp_r, ['ptr->i64', ptrs], w]]], ['if', ['>', hd, 0], ['set!', done, hd]]]
-                                                ]
+                                                ['==', mode, 2],
+                                                ['or', 10, ['or', [shl, 14, 4], ['or', 512, [shl, 3, 12]]]],
+                                                ['or', 10, ['or', [shl, 14, 4], 512]]
                                             ]
                                         ]
                                     ],
+                                    [r, i64, 0]
+                                ],
+                                [
+                                    impl,
+                                    [wasm32, [progn]],
+                                    [windows, [progn]],
+                                    [aarch64, ['if', ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0], ['set!', use_hw, 1]]],
+                                    [portable, ['if', ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0], ['set!', use_hw, 1]]]
+                                ],
+                                [
+                                    while,
+                                    ['<', r, h],
                                     [
-                                        'if',
-                                        ['>', done, 0],
+                                        'let*',
                                         [
-                                            'let',
-                                            [[d2, i64, ['if', ['>', ['+', done, 2], w], ['-', w, 2], done]]],
+                                            [cy, i64, [shr, r, 1]],
+                                            [
+                                                cy1,
+                                                i64,
+                                                [
+                                                    'if',
+                                                    ['==', ['and', r, 1], 0],
+                                                    ['if', ['>', cy, 0], ['-', cy, 1], 0],
+                                                    ['if', ['<', ['+', cy, 1], ch], ['+', cy, 1], cy]
+                                                ]
+                                            ],
+                                            [dp_r, i64, ['+', dp, ['*', r, dst_st]]],
+                                            [yp_r, i64, ['+', yp, ['*', r, yst]]],
+                                            [u0p, i64, ['+', up, ['*', cy, uvst]]],
+                                            [u1p, i64, ['+', up, ['*', cy1, uvst]]],
+                                            [v0p, i64, ['+', vp, ['*', cy, uvst]]],
+                                            [v1p, i64, ['+', vp, ['*', cy1, uvst]]],
+                                            [done, i64, 0]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', use_hw, 1],
+                                            [
+                                                progn,
+                                                [store, i64, ptrs, 0, u0p],
+                                                [store, i64, ptrs, 8, u1p],
+                                                [store, i64, ptrs, 16, v0p],
+                                                [store, i64, ptrs, 24, v1p],
+                                                [
+                                                    impl,
+                                                    [wasm32, [progn]],
+                                                    [windows, [progn]],
+                                                    [aarch64, ['let', [[hd, i64, [call, "rt_r5_color_hw", fbm, dp_r, yp_r, ['ptr->i64', ptrs], w]]], ['if', ['>', hd, 0], ['set!', done, hd]]]],
+                                                    [portable, ['let', [[hd, i64, [call, "rt_r5_png_unfilter_hw", fbm, dp_r, yp_r, ['ptr->i64', ptrs], w]]], ['if', ['>', hd, 0], ['set!', done, hd]]]]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['>', done, 0],
+                                            [
+                                                'let',
+                                                [[d2, i64, ['if', ['>', ['+', done, 2], w], ['-', w, 2], done]]],
+                                                [
+                                                    'if',
+                                                    ['!=', mode, 1],
+                                                    [progn, ['call-void', "rt_w1r5_vp8_fancy_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, 2, nf], ['if', ['<', ['+', d2, 2], w], ['call-void', "rt_w1r5_vp8_fancy_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, ['+', d2, 2], w, nf]]],
+                                                    [progn, ['call-void', "rt_w1r5_color420_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, 2], ['if', ['<', ['+', d2, 2], w], ['call-void', "rt_w1r5_color420_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, ['+', d2, 2], w]]]
+                                                ]
+                                            ],
                                             [
                                                 'if',
                                                 ['!=', mode, 1],
-                                                [
-                                                    progn,
-                                                    ['call-void', "rt_w1r5_vp8_fancy_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, 2, nf],
-                                                    ['if', ['<', ['+', d2, 2], w], ['call-void', "rt_w1r5_vp8_fancy_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, ['+', d2, 2], w, nf]]
-                                                ],
-                                                [
-                                                    progn,
-                                                    ['call-void', "rt_w1r5_color420_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, 2],
-                                                    ['if', ['<', ['+', d2, 2], w], ['call-void', "rt_w1r5_color420_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, ['+', d2, 2], w]]
-                                                ]
+                                                ['call-void', "rt_w1r5_vp8_fancy_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, w, nf],
+                                                ['call-void', "rt_w1r5_color420_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, w]
                                             ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['!=', mode, 1],
-                                            ['call-void', "rt_w1r5_vp8_fancy_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, w, nf],
-                                            ['call-void', "rt_w1r5_color420_dir_sw", dp_r, yp_r, u0p, u1p, v0p, v1p, w, 0, w]
                                         ]
-                                    ]
+                                    ],
+                                    ['set!', r, ['+', r, 1]]
                                 ],
-                                ['set!', r, ['+', r, 1]]
-                            ],
-                            [ret, dst]
+                                [ret, dst]
+                            ]
                         ]
                     ]
                 ]
@@ -7310,23 +7464,24 @@ xa_air_rt_w1f_routines() ->
     _Th9 = xa_append_fast(xa_air_rt_w1f_jprog_ac_routines(), _Th8),
     _Th10 = xa_append_fast(xa_air_rt_w1f_jprog_2(), _Th9),
     _Th11 = xa_append_fast(xa_air_rt_w1f_mb_yuv420_jprog_1(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_w1f_mb_part_3(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_w1f_mb_part_2(), _Th12),
-    _Th14 = xa_append_fast(xa_air_rt_w1f_u8_swizzle_mb_1(), _Th13),
-    _Th15 = xa_append_fast(xa_air_rt_w1f_u8_byte_lut_routines(), _Th14),
-    _Th16 = xa_append_fast(xa_air_rt_w1f_u8_fill_eq_routines(), _Th15),
-    _Th17 = xa_append_fast(xa_air_rt_w1f_u8_copy_routines(), _Th16),
-    _Th18 = xa_append_fast(xa_air_rt_w1f_u8_fill_short_routines(), _Th17),
-    _Th19 = xa_append_fast(xa_air_rt_w1f_blit2d_fill_avx_routines(), _Th18),
-    _Th20 = xa_append_fast(xa_air_rt_w1f_u8_copy_avx_routines(), _Th19),
-    _Th21 = xa_append_fast(xa_air_rt_w1f_u8_word_routines(), _Th20),
-    _Th22 = xa_append_fast(xa_air_rt_w1f_adler32_routines(), _Th21),
-    _Th23 = xa_append_fast(xa_air_rt_w1f_crc32_ieee_routines(), _Th22),
-    _Th24 = xa_append_fast(xa_air_rt_w1f_media_hw_routines(), _Th23),
-    _Th25 = xa_append_fast(xa_air_rt_w1f_crc32c_routines(), _Th24),
-    _Th26 = xa_append_fast(xa_air_rt_w1f_fd_part_3(), _Th25),
-    _Th27 = xa_append_fast(xa_air_rt_w1f_fd_part_2(), _Th26),
-    xa_append_fast(xa_air_rt_w1f_fd_part_1(), _Th27).
+    _Th12 = xa_append_fast(xa_air_rt_w1f_nv12_routines(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_w1f_mb_part_3(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_w1f_mb_part_2(), _Th13),
+    _Th15 = xa_append_fast(xa_air_rt_w1f_u8_swizzle_mb_1(), _Th14),
+    _Th16 = xa_append_fast(xa_air_rt_w1f_u8_byte_lut_routines(), _Th15),
+    _Th17 = xa_append_fast(xa_air_rt_w1f_u8_fill_eq_routines(), _Th16),
+    _Th18 = xa_append_fast(xa_air_rt_w1f_u8_copy_routines(), _Th17),
+    _Th19 = xa_append_fast(xa_air_rt_w1f_u8_fill_short_routines(), _Th18),
+    _Th20 = xa_append_fast(xa_air_rt_w1f_blit2d_fill_avx_routines(), _Th19),
+    _Th21 = xa_append_fast(xa_air_rt_w1f_u8_copy_avx_routines(), _Th20),
+    _Th22 = xa_append_fast(xa_air_rt_w1f_u8_word_routines(), _Th21),
+    _Th23 = xa_append_fast(xa_air_rt_w1f_adler32_routines(), _Th22),
+    _Th24 = xa_append_fast(xa_air_rt_w1f_crc32_ieee_routines(), _Th23),
+    _Th25 = xa_append_fast(xa_air_rt_w1f_media_hw_routines(), _Th24),
+    _Th26 = xa_append_fast(xa_air_rt_w1f_crc32c_routines(), _Th25),
+    _Th27 = xa_append_fast(xa_air_rt_w1f_fd_part_3(), _Th26),
+    _Th28 = xa_append_fast(xa_air_rt_w1f_fd_part_2(), _Th27),
+    xa_append_fast(xa_air_rt_w1f_fd_part_1(), _Th28).
 
 %% Alien semantics helpers
 
