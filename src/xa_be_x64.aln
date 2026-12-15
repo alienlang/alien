@@ -476,20 +476,12 @@
 
 ;; Lookup table for fixed-arity runtime helpers (O(1) char-bucketed dispatch; returns -1 if unknown).
 (def xa-be-x64-rt-fixed-arity-1 (rt-name)
-  (cond
-    ((fx< (len rt-name) 6) -1)
-    ((xa-word-rt-arity2-p rt-name) 2)
-    ((xa-word-rt-arity1-p rt-name) 1)
-    ((xa-word-rt-arity4-p rt-name) 4)
-    ((xa-word-rt-arity3-p rt-name) 3)
-    ((xa-word-rt-arity5-p rt-name) 5)
-    ((xa-word-rt-arity6-p rt-name) 6)
-    ((xa-word-rt-arity7-p rt-name) 7)
-    ((xa-word-rt-arity8-p rt-name) 8)
-    ((xa-word-rt-arity9-p rt-name) 9)
-    ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
-     (xa-be-x64-rt-fixed-arity-b rt-name))
-    (t (xa-be-x64-rt-fixed-arity-2 rt-name))))
+  (if (fx< (len rt-name) 6)
+    -1
+    (let ((a (if (and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
+               (xa-be-x64-rt-fixed-arity-b rt-name)
+               (xa-be-x64-rt-fixed-arity-2 rt-name))))
+      (if (fx>= a 0) a (xa-word-rt-arity rt-name)))))
 
 ;; Lookup table for non-`rt_b_*` fixed-arity runtime helpers, or -1 if unknown.
 (def xa-be-x64-rt-fixed-arity-2 (rt-name)
