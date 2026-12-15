@@ -40,6 +40,11 @@
     (progn (print (cat "  [PASS] " label)) t)
     (error (cat "M13 CHECK FAILED: " label))))
 
+;; Reads a string field from daemon INFO, returning dflt if missing.
+(def- info-str! ((sess rt/RtSession) (k str) (dflt str)) -> str (!io !net !try)
+  (let ((m (must "rt-info" (rt/rt-info sess))))
+    (map-get-or m k dflt)))
+
 ;; Reads an integer field from daemon INFO, returning -1 if missing.
 (def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
   (let* ((m (must "rt-info" (rt/rt-info sess)))
@@ -608,6 +613,597 @@
     ((f64> (car xs) tol) nil)
     (t (diffs-within (cdr xs) tol))))
 
+;; NaN-safe a <= b for f64.
+(def- le-f ((a f64) (b f64)) -> bool
+  (or (f64< a b) (f64= a b)))
+
+;; NaN-safe a >= b for f64.
+(def- ge-f ((a f64) (b f64)) -> bool
+  (or (f64> a b) (f64= a b)))
+
+;; Returns |x| for f64 without NaN collapse.
+(def- abs-f ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Returns max |v[i]| over [i, n).
+(def- max-abs-vec ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((d (abs-f (f32-vec-ref v i))))
+      (max-abs-vec v (fx+ i 1) n (if (f64> d acc) d acc)))))
+
+;; Builds a BF16 tensor on GPU from a host f32-vec (cast on device).
+(def- upload-bf16-vec! ((sess rt/RtSession) (v !f32-vec) (n i64)) -> i64 (!io !fs !net !try)
+  (let* ((hf (must "up edge f32" (rt/rt-upload-f32 sess v)))
+         (hb (must "alloc edge bf16" (cg/cg-alloc! sess "bf16" n))))
+    (must "cast edge bf16" (xf/xf-cast! sess hf hb n))
+    (must "free edge tmp" (rt/rt-free sess hf))
+    hb))
+
+;; Verifies fused XFORM_GEMM_SWIGLU matches XFORM_GEMM + XFORM_SWIGLU_FWD (eager and CUDA Graph).
+(def- test-gemm-swiglu-wiring! ((sess rt/RtSession) (label str) (m i64) (f i64) (k i64) (dt str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (upload-det! sess (fx* m k) 701 1.0 dt))
+         (w (upload-det! sess (fx* (fx* 2 f) k) 703 0.25 dt))
+         (ff-ref (must "alloc ff ref" (cg/cg-alloc! sess dt (fx* m (fx* 2 f)))))
+         (ff-fus (must "alloc ff fus" (cg/cg-alloc! sess dt (fx* m (fx* 2 f)))))
+         (y-ref (must "alloc y ref" (cg/cg-alloc! sess dt (fx* m f))))
+         (y-fus (must "alloc y fus" (cg/cg-alloc! sess dt (fx* m f))))
+         (y-cg (must "alloc y cg" (cg/cg-alloc! sess dt (fx* m f))))
+         (_g (must "ref wgu" (xf/xf-gemm! sess x w ff-ref 1 m (fx* 2 f) k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_s (must "ref swi" (xf/xf-swiglu-fwd! sess (xf/xf-at ff-ref 0) (xf/xf-at ff-ref f)
+                                                y-ref m f (fx* 2 f))))
+         (rpc (cat "XFORM_GEMM_SWIGLU " (str x) " " (str w) " " (str y-fus) " " (str ff-fus) " "
+                   (str m) " " (str f) " " (str k)))
+         (_e (must "fus eager" (rt/rt-rpc sess rpc)))
+         (_sy1 (must "sync swi1" (rt/rt-sync sess)))
+         (_cb (must "cg begin swi" (cg/cg-begin! sess)))
+         (_c (must "fus cg" (rt/rt-rpc sess (cat "XFORM_GEMM_SWIGLU " (str x) " " (str w) " "
+                                                 (str y-cg) " " (str ff-fus) " "
+                                                 (str m) " " (str f) " " (str k)))))
+         (gid (must "cg end swi" (cg/cg-end! sess)))
+         (_r (must "cg run swi" (cg/cg-run! sess gid t 1)))
+         (vr (dl-f32-vec! sess y-ref dt (fx* m f)))
+         (vf (dl-f32-vec! sess y-fus dt (fx* m f)))
+         (vc (dl-f32-vec! sess y-cg dt (fx* m f)))
+         (mref (max-abs-vec vr 0 (fx* m f) 0.0))
+         (de (max-abs-off vr 0 vf 0 0 (fx* m f) 0.0))
+         (dc (max-abs-off vf 0 vc 0 0 (fx* m f) 0.0))
+         (tol (if (equal dt "f32") 0.0001 (f64* 0.02 mref))))
+    (must "cg free swi" (cg/cg-free! sess gid))
+    (free-list! sess (list x w ff-ref ff-fus y-ref y-fus y-cg))
+    (check (cat label " XFORM_GEMM_SWIGLU max_ref=" (f64->str mref) " eager_diff=" (f64->str de)
+                " cg_diff=" (f64->str dc))
+           (and (ge-f mref 1.0) (le-f de tol) (f64= dc 0.0)))
+    (assert-zero-handles! sess (cat label "-gemm-swiglu"))))
+
+;; Returns true iff two f32 vectors are sign-aware bit-equal (distinguishing +0.0 vs -0.0 and rejecting NaN).
+(def- f32-vec-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((va (f32-vec-ref a i))
+          (vb (f32-vec-ref b i)))
+      (if (and (f64= va vb)
+               (or (not (f64= va 0.0))
+                   (f64= (f64/ 1.0 va) (f64/ 1.0 vb))))
+        (f32-vec-bit-eq a b (fx+ i 1) n)
+        nil))))
+
+;; Returns true iff an RPC result is an error carrying the exact expected error code token.
+(def- err-code-p ((r (pair sym any)) (code str)) -> bool
+  (and (eq (car r) 'err) (s/contains (str (cdr r)) (cat " " code " "))))
+
+;; Returns true iff every element in [i, n) of an f32-vec equals val exactly.
+(def- f32-vec-all-eq ((v f32-vec) (val f64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((f64= (f32-vec-ref v i) val) (f32-vec-all-eq v val (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies fused BF16 XFORM_GEMM_SWIGLU (M=16, F=16, K=64 hits fused PTX, proved via untouched sentinel scratch).
+(def- test-gemm-swiglu-edges! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 16)
+         (f 16)
+         (k 64)
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (nanv (f64/ 0.0 0.0))
+         ((vx0 !f32-vec) (f32-vec-make (fx* m k) 0.0))
+         ((vx !f32-vec) (put vx0 0 1.0))
+         ((vw0 !f32-vec) (f32-vec-make (fx* (fx* 2 f) k) 0.0))
+         ((vw1 !f32-vec) (put vw0 0 ninf))
+         ((vw2 !f32-vec) (put vw1 k pinf))
+         ((vw3 !f32-vec) (put vw2 (fx* 2 k) nanv))
+         ((vw4 !f32-vec) (put vw3 (fx* 3 k) -85.0))
+         ((vw5 !f32-vec) (put vw4 (fx* 4 k) -100.0))
+         ((vw6 !f32-vec) (put vw5 (fx* 5 k) 2.0))
+         ((vw7 !f32-vec) (put vw6 (fx* f k) 1.0))
+         ((vw8 !f32-vec) (put vw7 (fx* (fx+ f 1) k) 1.0))
+         ((vw9 !f32-vec) (put vw8 (fx* (fx+ f 2) k) 1.0))
+         ((vw10 !f32-vec) (put vw9 (fx* (fx+ f 3) k) 1e36))
+         ((vw11 !f32-vec) (put vw10 (fx* (fx+ f 4) k) 1.0))
+         ((vw !f32-vec) (put vw11 (fx* (fx+ f 5) k) 1.5))
+         (ffn (fx* m (fx* 2 f)))
+         ((vs !f32-vec) (f32-vec-make ffn 7.25))
+         (x (upload-bf16-vec! sess vx (fx* m k)))
+         (w (upload-bf16-vec! sess vw (fx* (fx* 2 f) k)))
+         (ff-ref (must "alloc edge ff-ref" (cg/cg-alloc! sess "bf16" ffn)))
+         (ff-fus (upload-bf16-vec! sess vs ffn))
+         (yr (must "alloc edge yr" (cg/cg-alloc! sess "bf16" (fx* m f))))
+         (yf (must "alloc edge yf" (cg/cg-alloc! sess "bf16" (fx* m f))))
+         (_g (must "edge ref g" (xf/xf-gemm! sess x w ff-ref 1 m (fx* 2 f) k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_s (must "edge ref s" (xf/xf-swiglu-fwd! sess (xf/xf-at ff-ref 0) (xf/xf-at ff-ref f) yr m f (fx* 2 f))))
+         (_e (must "edge fus" (rt/rt-rpc sess (cat "XFORM_GEMM_SWIGLU " (str x) " " (str w) " "
+                                                   (str yf) " " (str ff-fus) " 16 16 64"))))
+         (_sy (must "sync edge" (rt/rt-sync sess)))
+         (vr (dl-f32-vec! sess yr "bf16" (fx* m f)))
+         (vf (dl-f32-vec! sess yf "bf16" (fx* m f)))
+         (vff (dl-f32-vec! sess ff-fus "bf16" ffn))
+         (sm-arch (info-str! sess "sm_arch" ""))
+         (sw-avail (info-int! sess "sk_swiglu_avail"))
+         (ok-sw-avail (or (fx= sw-avail 0) (fx= sw-avail 1)))
+         (fused-eligible (fx= sw-avail 1))
+         (sentinel-untouched (f32-vec-all-eq vff 7.25 0 ffn))
+         (ok-fused (or (not fused-eligible) sentinel-untouched))
+         (sent-tag
+           (cond
+             ((not ok-sw-avail)
+              (cat "MISSING (" sm-arch ", sk_swiglu_avail=" (str sw-avail) ")"))
+             (fused-eligible
+              (if sentinel-untouched
+                (cat "untouched (" sm-arch ", sk_swiglu_avail=1)")
+                (cat "CLOBBERED (" sm-arch ", sk_swiglu_avail=1)")))
+             (t (cat "fallback (" sm-arch ", sk_swiglu_avail=0)"))))
+         (r0 (f32-vec-ref vr 0))
+         (f0 (f32-vec-ref vf 0))
+         (r1 (f32-vec-ref vr 1))
+         (f1 (f32-vec-ref vf 1))
+         (r2 (f32-vec-ref vr 2))
+         (f2 (f32-vec-ref vf 2))
+         (r3 (f32-vec-ref vr 3))
+         (f3 (f32-vec-ref vf 3))
+         (r4 (f32-vec-ref vr 4))
+         (f4 (f32-vec-ref vf 4))
+         (r5 (f32-vec-ref vr 5))
+         (f5 (f32-vec-ref vf 5))
+         (ok-ninf (and (not (f64= r0 r0)) (not (f64= f0 f0))))
+         (ok-pinf (and (f64= r1 pinf) (f64= f1 pinf)))
+         (ok-nan (and (not (f64= r2 r2)) (not (f64= f2 f2))))
+         (ok-ext (and (f64> (abs-f r3) 1.0)
+                      (le-f (abs-f (f64- r3 f3)) (f64* 0.05 (abs-f r3)))))
+         (ok-m100 (and (f64= r4 0.0) (f64= f4 0.0)))
+         (ok-norm (and (f64> r5 2.0)
+                       (le-f (abs-f (f64- r5 f5)) (f64* 0.02 (abs-f r5))))))
+    (free-list! sess (list x w ff-ref ff-fus yr yf))
+    (check (cat "swiglu_edges(K=64 fused_sentinel=" sent-tag
+                ") -Inf/+Inf/NaN/-85*1e36(" (f64->str r3) " vs " (f64->str f3)
+                ")/-100(" (f64->str f4) ")/norm(" (f64->str r5) " vs " (f64->str f5) ")")
+           (and ok-sw-avail ok-fused ok-ninf ok-pinf ok-nan ok-ext ok-m100 ok-norm))
+    (assert-zero-handles! sess "swiglu-edges")))
+
+;; Verifies fused single-launch XFORM_ROPE_QKV_BSHD matches 2x XFORM_ROPE_FWD (eager and bitwise CUDA Graph).
+(def- test-rope-qkv-bshd-wiring! ((sess rt/RtSession) (label str) (sl i64) (h i64) (hkv i64)
+                                  (dh i64) (pos-off i64) (dt str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qw (fx* (fx+ h (fx* 2 hkv)) dh))
+         (qn (fx* (fx* sl h) dh))
+         (kvn (fx* (fx* sl hkv) dh))
+         (rc (upload-rope! sess (fx+ pos-off (fx+ sl 8)) dh))
+         (qkv (upload-det! sess (fx* sl qw) 801 0.5 dt))
+         (rq (must "alloc rq" (cg/cg-alloc! sess dt qn)))
+         (rk (must "alloc rk" (cg/cg-alloc! sess dt kvn)))
+         (rv (must "alloc rv" (cg/cg-alloc! sess dt kvn)))
+         (fqe (must "alloc fqe" (cg/cg-alloc! sess dt qn)))
+         (fke (must "alloc fke" (cg/cg-alloc! sess dt kvn)))
+         (fve (must "alloc fve" (cg/cg-alloc! sess dt kvn)))
+         (fq (must "alloc fq" (cg/cg-alloc! sess dt qn)))
+         (fk (must "alloc fk" (cg/cg-alloc! sess dt kvn)))
+         (fv (must "alloc fv" (cg/cg-alloc! sess dt kvn)))
+         (_r1 (must "ref rq" (xf/xf-rope-fwd! sess (list (xf/xf-at qkv 0) nil nil) (list rq nil nil)
+                                              (car rc) (cdr rc) 1 sl h dh 1 0 qw 0 (fx* h dh) nil pos-off)))
+         (_r2 (must "ref rkv" (xf/xf-rope-fwd! sess
+                                (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)
+                                (list rk rv nil) (car rc) (cdr rc)
+                                1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil pos-off)))
+         (rpce (cat "XFORM_ROPE_QKV_BSHD " (str qkv) " " (str fqe) " " (str fke) " " (str fve) " "
+                    (str (car rc)) " " (str (cdr rc)) " " (str sl) " " (str h) " " (str hkv) " "
+                    (str dh) " " (str qw) " " (str pos-off)))
+         (_fe (must "fus rqkv eager" (rt/rt-rpc sess rpce)))
+         (_sy1 (must "sync rqkv" (rt/rt-sync sess)))
+         (rpc (cat "XFORM_ROPE_QKV_BSHD " (str qkv) " " (str fq) " " (str fk) " " (str fv) " "
+                   (str (car rc)) " " (str (cdr rc)) " " (str sl) " " (str h) " " (str hkv) " "
+                   (str dh) " " (str qw) " " (str pos-off)))
+         (_cb (must "cg begin rqkv" (cg/cg-begin! sess)))
+         (_fc (must "fus rqkv" (rt/rt-rpc sess rpc)))
+         (gid (must "cg end rqkv" (cg/cg-end! sess)))
+         (_g (must "cg run rqkv" (cg/cg-run! sess gid t 1)))
+         (vqe (dl-f32-vec! sess fqe dt qn)) (vqg (dl-f32-vec! sess fq dt qn))
+         (vke (dl-f32-vec! sess fke dt kvn)) (vkg (dl-f32-vec! sess fk dt kvn))
+         (vve (dl-f32-vec! sess fve dt kvn)) (vvg (dl-f32-vec! sess fv dt kvn))
+         (dq (max-abs-off (dl-f32-vec! sess rq dt qn) 0 vqe 0 0 qn 0.0))
+         (dk (max-abs-off (dl-f32-vec! sess rk dt kvn) 0 vke 0 0 kvn 0.0))
+         (dv (max-abs-off (dl-f32-vec! sess rv dt kvn) 0 vve 0 0 kvn 0.0))
+         (eq-q (f32-vec-bit-eq vqe vqg 0 qn))
+         (eq-k (f32-vec-bit-eq vke vkg 0 kvn))
+         (eq-v (f32-vec-bit-eq vve vvg 0 kvn))
+         (tol (if (equal dt "f32") 0.00001 0.008)))
+    (must "cg free rqkv" (cg/cg-free! sess gid))
+    (free-list! sess (list qkv rq rk rv fqe fke fve fq fk fv (car rc) (cdr rc)))
+    (check (cat label " XFORM_ROPE_QKV_BSHD q/k/v=" (f64->str dq) "/" (f64->str dk) "/" (f64->str dv)
+                " cg_bit_eq=" (if (and eq-q eq-k eq-v) "true" "false"))
+           (and (le-f dq tol) (le-f dk tol) (f64= dv 0.0) eq-q eq-k eq-v))
+    (assert-zero-handles! sess (cat label "-rope-qkv-bshd"))))
+
+;; Runs XFORM_STATIC_WEIGHTS parity + live-graph revoke check on one (m, n, k) shape; returns true if K-major triggered ERR_STALE_HANDLE.
+(def- test-static-weights-shape! ((sess rt/RtSession) (m i64) (n i64) (k i64) (require-stale bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (upload-det! sess (fx* m k) 901 0.25 "f32"))
+         (w (upload-det! sess (fx* n k) 902 0.05 "f32"))
+         (w2 (upload-det! sess (fx* n k) 905 0.05 "f32"))
+         (y0 (must "alloc y0" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (y1 (must "alloc y1" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (ypois (must "alloc ypois" (rt/rt-rpc-i64 sess (cat "FILL f32 " (str (fx* m n)) " -99.0") "fill ypois")))
+         (gv (must "alloc gv" (cg/cg-alloc! sess "f32" n)))
+         (_off (must "sw off" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 0")))
+         (_g0 (must "f32 ref" (xf/xf-gemm! sess x w y0 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_sy0 (must "sync sw0" (rt/rt-sync sess)))
+         (_on (must "sw on" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1")))
+         (_g1 (must "f32 sw" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_g2 (must "f32 sw2" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_m1 (must "f32 m1" (xf/xf-gemm! sess (xf/xf-at x 0) w gv 1 1 n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_sy (must "sync sw" (rt/rt-sync sess)))
+         (v0 (dl-f32-vec! sess y0 "f32" (fx* m n)))
+         (v1 (dl-f32-vec! sess y1 "f32" (fx* m n)))
+         (vg (dl-f32-vec! sess gv "f32" n))
+         (d128 (max-abs-off v0 0 v1 0 0 (fx* m n) 0.0))
+         (dm1 (max-abs-off v0 0 vg 0 0 n 0.0))
+         ;; Capture under static weights, verify valid replay, then verify CGRAPH_RUN refuses replay
+         ;; both after XFORM_STATIC_WEIGHTS 0 and after COPY_INTO + XFORM_STATIC_WEIGHTS 1.
+         (_cb (must "cg begin sw" (cg/cg-begin! sess)))
+         (_cg (must "f32 cg" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (gid (must "cg end sw" (cg/cg-end! sess)))
+         (_r0 (must "cg run live" (cg/cg-run! sess gid t 1)))
+         (_off2 (must "sw off2" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 0")))
+         (r-stale1 (cg/cg-run! sess gid t 1))
+         (_cp (must "copy w2->w" (rt/rt-rpc sess (cat "COPY_INTO " (str w2) " " (str w)))))
+         (_on2 (must "sw on2" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1")))
+         (r-stale2 (cg/cg-run! sess gid t 1))
+         (_gm0 (must "f32 mut ref" (xf/xf-gemm! sess x w2 y0 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_gm1 (must "f32 mut" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_gm2 (must "f32 mut2" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_sy2 (must "sync mut" (rt/rt-sync sess)))
+         (dmut (max-abs-off (dl-f32-vec! sess y0 "f32" (fx* m n)) 0
+                            (dl-f32-vec! sess y1 "f32" (fx* m n)) 0 0 (fx* m n) 0.0))
+         (_fg (must "cg free sw" (cg/cg-free! sess gid)))
+         (_cb2 (must "cg begin sw2" (cg/cg-begin! sess)))
+         (_cg2 (must "f32 cg2" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (gid2 (must "cg end sw2" (cg/cg-end! sess)))
+         (_clry (must "poison y1" (rt/rt-rpc sess (cat "COPY_INTO " (str ypois) " " (str y1)))))
+         (_r2 (must "cg run sw2" (cg/cg-run! sess gid2 t 1)))
+         (drecap (max-abs-off (dl-f32-vec! sess y0 "f32" (fx* m n)) 0
+                              (dl-f32-vec! sess y1 "f32" (fx* m n)) 0 0 (fx* m n) 0.0))
+         (_fg2 (must "cg free sw2" (cg/cg-free! sess gid2)))
+         (_off3 (must "sw off3" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 0")))
+         (_swp (must "f32 sweep" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_sy3 (must "sync swp" (rt/rt-sync sess)))
+         (ok-stale (and (err-code-p r-stale1 "ERR_STALE_HANDLE")
+                        (err-code-p r-stale2 "ERR_STALE_HANDLE")))
+         (ok-num (and (le-f d128 0.0001) (le-f dm1 0.0001) (le-f dmut 0.0001) (le-f drecap 0.0001))))
+    (free-list! sess (list x w w2 y0 y1 ypois gv))
+    (check (cat "XFORM_STATIC_WEIGHTS f32 [" (str m) "x" (str n) "x" (str k) "] M=128/M=1/mut/recap="
+                (f64->str d128) "/" (f64->str dm1) "/" (f64->str dmut) "/" (f64->str drecap)
+                " stale_reject=" (if ok-stale "ERR_STALE_HANDLE" "fallback-shape"))
+           (and ok-num (or (not require-stale) ok-stale)))
+    (assert-zero-handles! sess "static-weights-f32")
+    ok-stale))
+
+;; Verifies XFORM_STATIC_WEIGHTS 1 FP32 prefill parity, live-graph stale CGRAPH_RUN rejection, and M=1 GEMV.
+;; require-stale is true on normal/memcheck/synccheck runs; --allow-classic-autotune is for racecheck instrumentation.
+(def- test-static-weights-f32-wiring! ((sess rt/RtSession) (require-stale bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (test-static-weights-shape! sess 128 4096 2048 require-stale))
+
+;; Returns true iff flag appears anywhere in argv.
+(def- cli-has-flag ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (cli-has-flag (cdr args) flag))))
+
+;; Verifies negative alias, extent, and capture-state contracts fail closed with exact error codes and zero leaks.
+(def- test-xform-negative-contracts! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sl 16) (h 4) (hkv 2) (dh 64)
+         (qw (fx* (fx+ h (fx* 2 hkv)) dh))
+         (qn (fx* (fx* sl h) dh))
+         (kvn (fx* (fx* sl hkv) dh))
+         (rc (upload-rope! sess (fx+ sl 8) dh))
+         (qkv (must "neg qkv" (cg/cg-alloc! sess "f32" (fx* sl qw))))
+         (fq (must "neg fq" (cg/cg-alloc! sess "f32" qn)))
+         (fk-short (must "neg fk short" (cg/cg-alloc! sess "f32" (fx- kvn 1))))
+         (fv (must "neg fv" (cg/cg-alloc! sess "f32" kvn)))
+         (cos-big (must "neg cos big" (cg/cg-alloc! sess "f32" kvn)))
+         (r-short (rt/rt-rpc sess (cat "XFORM_ROPE_QKV_BSHD " (str qkv) " " (str fq) " " (str fk-short)
+                                       " " (str fv) " " (str (car rc)) " " (str (cdr rc)) " "
+                                       (str sl) " " (str h) " " (str hkv) " " (str dh) " " (str qw) " 0")))
+         (r-ovl (rt/rt-rpc sess (cat "XFORM_ROPE_QKV_BSHD " (str qkv) " " (str fq) " " (str cos-big)
+                                     " " (str fv) " " (str cos-big) " " (str (cdr rc)) " "
+                                     (str sl) " " (str h) " " (str hkv) " " (str dh) " " (str qw) " 0")))
+         (sx (must "neg sx" (cg/cg-alloc! sess "bf16" (fx* 16 64))))
+         (sw (must "neg sw" (cg/cg-alloc! sess "bf16" (fx* 32 64))))
+         (sff (must "neg sff" (cg/cg-alloc! sess "bf16" (fx* 16 32))))
+         (r-alias (rt/rt-rpc sess (cat "XFORM_GEMM_SWIGLU " (str sx) " " (str sw) " " (str sx) " "
+                                       (str sff) " 16 16 64")))
+         (_cb (must "neg cg begin" (cg/cg-begin! sess)))
+         (r-cap (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1"))
+         (r-cend (cg/cg-end! sess)))
+    (free-list! sess (list qkv fq fk-short fv cos-big (car rc) (cdr rc) sx sw sff))
+    (check "xform negative contracts (short-KV/K-cos/swiglu-alias=ERR_INVALID_ARG, static-in-capture=ERR_INVALID_STATE)"
+           (and (err-code-p r-short "ERR_INVALID_ARG") (err-code-p r-ovl "ERR_INVALID_ARG")
+                (err-code-p r-alias "ERR_INVALID_ARG") (err-code-p r-cap "ERR_INVALID_STATE")
+                (eq (car r-cend) 'err)))
+    (assert-zero-handles! sess "xform-neg-contracts")))
+
+;; Verifies XFORM_STATIC_WEIGHTS error contracts under mock CUDA (CPU-safe):
+;; XFORM_STATIC_WEIGHTS 0 is a clean no-op when skinny context is uninitialized, and
+;; XFORM_STATIC_WEIGHTS 1 fails closed with ERR_UNSUPPORTED on mock CUDA.
+;; Returns 'pass when executed, or 'skip when cc or mock_libcuda.c is absent.
+(def- test-mock-static-weights-contracts! ((rt-bin str)) -> sym (!io !fs !fs-ro !net !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (or (not (stringp cc)) (not (sh/file-p "ext/ml/mock_libcuda.c")))
+      (progn
+        (print "  [SKIP] mock_static_weights: missing cc or ext/ml/mock_libcuda.c")
+        'skip)
+      (sh/with-temp-dir "m13_mock_sw_"
+        (lambda ((td str))
+          (let* ((cu-so (sh/path-join td "mock_libcuda.so"))
+                 (wrap (sh/path-join td "mock_rt.sh"))
+                 (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                        "-o" cu-so "ext/ml/mock_libcuda.c") ""))
+                 (_ck1 (check (cat "build mock_libcuda.so: " (at c1 2)) (fx= (at c1 0) 0)))
+                 (_w (sh/write-atomic wrap
+                       (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\n"
+                            "export ALIEN_ML_CUDA_LIB=\"" cu-so "\"\n"
+                            "exec \"" rt-bin "\" \"$@\"\n")
+                       493))
+                 (sess (must "mock sw start" (rt/rt-start-device wrap "cuda" 0)))
+                 (sw0 (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 0"))
+                 (sw1 (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1"))
+                 (_zh (assert-zero-handles! sess "mock-static-weights"))
+                 (_st (rt/rt-stop sess)))
+            (check "mock static_weights 0 no-op + 1 ERR_UNSUPPORTED"
+                   (and (eq (car sw0) 'ok) (err-code-p sw1 "ERR_UNSUPPORTED")))
+            'pass))))))
+
+;; Returns C11 source for a minimal 2-rank shared-memory IPC NCCL mock used by test-dist-2rank-preflight!.
+(def- mock-ipc-nccl-src () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#include <fcntl.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "#include <sys/mman.h>\n#include <time.h>\n#include <unistd.h>\n#include \"rt_device_abi.h\"\n"
+       "#define MAX_CHUNK 16384u\n"
+       "typedef struct { uint32_t seq[2]; uint32_t ack[2]; uint8_t buf[2][MAX_CHUNK]; } IpcShm;\n"
+       "typedef struct { int rank, nranks; uint32_t step; IpcShm *shm; } IpcComm;\n"
+       "static int wait_u32(uint32_t *slot, uint32_t want) {\n"
+       "  struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);\n"
+       "  while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) < want) {\n"
+       "    clock_gettime(CLOCK_MONOTONIC, &t1);\n"
+       "    if ((t1.tv_sec - t0.tv_sec) >= 10) return 0;\n"
+       "    struct timespec sl = {0, 200000}; nanosleep(&sl, NULL);\n"
+       "  }\n  return 1;\n}\n"
+       "ncclResult_t ncclGetVersion(int *v) {\n  if (v) *v = 22105;\n  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclGetUniqueId(ncclUniqueId *u) {\n"
+       "  if (u) { memset(u, 0, sizeof(*u)); memcpy(u->internal, \"MOCK_IPC_2R\", 11); }\n"
+       "  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclCommInitRank(ncclComm_t *c, int nranks, ncclUniqueId u, int rank) {\n"
+       "  (void)u; const char *p = getenv(\"ALIEN_ML_MOCK_IPC_FILE\");\n"
+       "  if (!p || nranks != 2 || rank < 0 || rank >= 2) return 4;\n"
+       "  int fd = open(p, O_RDWR); if (fd < 0) return 1;\n"
+       "  IpcShm *s = (IpcShm *)mmap(NULL, sizeof(IpcShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);\n"
+       "  close(fd); if (s == MAP_FAILED) return 1;\n"
+       "  IpcComm *mc = (IpcComm *)calloc(1, sizeof(*mc));\n"
+       "  if (!mc) { munmap(s, sizeof(IpcShm)); return 1; }\n"
+       "  mc->rank = rank; mc->nranks = nranks; mc->shm = s;\n"
+       "  if (c) *c = (ncclComm_t)mc;\n  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclCommDestroy(ncclComm_t c) {\n"
+       "  IpcComm *mc = (IpcComm *)c;\n"
+       "  if (mc) { if (mc->shm) munmap(mc->shm, sizeof(IpcShm)); free(mc); }\n"
+       "  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclCommAbort(ncclComm_t c) { return ncclCommDestroy(c); }\n"
+       "ncclResult_t ncclCommGetAsyncError(ncclComm_t c, ncclResult_t *e) {\n"
+       "  (void)c;\n  if (e) *e = ncclSuccess;\n  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclGroupStart(void) { return ncclSuccess; }\n"
+       "ncclResult_t ncclGroupEnd(void) { return ncclSuccess; }\n"
+       "ncclResult_t ncclAllGather(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t c, CUstream st) {\n"
+       "  (void)st; IpcComm *mc = (IpcComm *)c; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
+       "  size_t nb = n * es; if (!mc || !mc->shm || nb > MAX_CHUNK) return 4;\n"
+       "  int r = mc->rank, peer = 1 - r; uint32_t s = ++mc->step;\n"
+       "  memcpy(mc->shm->buf[r], sb, nb);\n"
+       "  __atomic_store_n(&mc->shm->seq[r], s, __ATOMIC_RELEASE);\n"
+       "  if (!wait_u32(&mc->shm->seq[peer], s)) return 1;\n"
+       "  memcpy((uint8_t *)rb + (size_t)r * nb, mc->shm->buf[r], nb);\n"
+       "  memcpy((uint8_t *)rb + (size_t)peer * nb, mc->shm->buf[peer], nb);\n"
+       "  __atomic_store_n(&mc->shm->ack[r], s, __ATOMIC_RELEASE);\n"
+       "  if (!wait_u32(&mc->shm->ack[peer], s)) return 1;\n"
+       "  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclAllReduce(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t c, CUstream st) {\n"
+       "  (void)op; (void)c; (void)st; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
+       "  if (sb && rb && sb != rb && n > 0) memmove(rb, sb, n * es);\n"
+       "  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclReduceScatter(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t c, CUstream st) {\n"
+       "  (void)op; (void)c; (void)st; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
+       "  if (sb && rb && sb != rb && n > 0) memmove(rb, sb, n * es);\n"
+       "  return ncclSuccess;\n}\n"
+       "ncclResult_t ncclBroadcast(const void *sb, void *rb, size_t n, ncclDataType_t dt, int root, ncclComm_t c, CUstream st) {\n"
+       "  (void)root; (void)c; (void)st; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
+       "  if (sb && rb && sb != rb && n > 0) memmove(rb, sb, n * es);\n"
+       "  return ncclSuccess;\n}\n"))
+
+;; Runs one rank of the real 2-rank asymmetric distributed-graph preflight regression:
+;;   Case A: rank 0 frees a captured handle, rank 1 stays valid -> ERR_STALE_HANDLE / ERR_DIST_PEER_REJECTED.
+;;   Case B: rank 0 passes repeat=0, rank 1 passes repeat=1     -> ERR_INVALID_ARG / ERR_DIST_PEER_REJECTED.
+;;   Case C: rank 0 passes sync=0, rank 1 passes sync=1         -> ERR_INVALID_ARG / ERR_DIST_PEER_REJECTED.
+;; Asserts dist_graph_replays == 0, healthy subsequent DIST_BARRIER on both ranks, and active_handles == 0.
+(def- dist-2rank-worker! ((rt-bin str) (rank i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "2r start" (rt/rt-start-device rt-bin "cuda" 0)))
+         (_di (must "2r init" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port "m13_2r" 5000)))
+         (_de (must "2r enable" (rt/rt-rpc sess "DIST_GRAPH_ENABLE 0 1")))
+         (_do (must "2r oneshot" (rt/rt-rpc sess "DIST_ONESHOT 0 0")))
+         (_db1 (must "2r bar1" (rt/rt-dist-barrier sess 0 1)))
+         (a (must "2r alloc a" (rt/rt-fill sess "f32" 16 1.0)))
+         (b (must "2r alloc b" (rt/rt-fill sess "f32" 16 0.0)))
+         (_cb1 (must "2r cb1" (cg/cg-begin! sess)))
+         (_ar1 (must "2r ar1" (rt/rt-dist-allreduce-into sess 0 1 "sum" a b)))
+         (gid1 (must "2r ce1" (cg/cg-end! sess)))
+         (_fra (if (fx= rank 0) (must "2r free a" (rt/rt-free sess a)) t))
+         (r-a (cg/cg-run! sess gid1 t 1))
+         (rep-a (info-int! sess "dist_graph_replays"))
+         (_db2 (must "2r bar2" (rt/rt-dist-barrier sess 0 2)))
+         (_fg1 (must "2r fg1" (cg/cg-free! sess gid1)))
+         (_f1 (free-list! sess (if (fx= rank 0) (list b) (list a b))))
+         (c (must "2r alloc c" (rt/rt-fill sess "f32" 16 2.0)))
+         (d (must "2r alloc d" (rt/rt-fill sess "f32" 16 0.0)))
+         (_cb2 (must "2r cb2" (cg/cg-begin! sess)))
+         (_ar2 (must "2r ar2" (rt/rt-dist-allreduce-into sess 0 1 "sum" c d)))
+         (gid2 (must "2r ce2" (cg/cg-end! sess)))
+         (r-b (if (fx= rank 0)
+                (rt/rt-rpc sess (cat "CGRAPH_RUN " (str gid2) " 1 0"))
+                (rt/rt-rpc sess (cat "CGRAPH_RUN " (str gid2) " 1 1"))))
+         (rep-b (info-int! sess "dist_graph_replays"))
+         (_db3 (must "2r bar3" (rt/rt-dist-barrier sess 0 3)))
+         (r-c (if (fx= rank 0)
+                (rt/rt-rpc sess (cat "CGRAPH_RUN " (str gid2) " 0 1"))
+                (rt/rt-rpc sess (cat "CGRAPH_RUN " (str gid2) " 1 1"))))
+         (rep-c (info-int! sess "dist_graph_replays"))
+         (_db4 (must "2r bar4" (rt/rt-dist-barrier sess 0 4)))
+         (_fg2 (must "2r fg2" (cg/cg-free! sess gid2)))
+         (_f2 (free-list! sess (list c d)))
+         (_dd (must "2r destroy" (rt/rt-dist-destroy sess 0)))
+         (ah (info-int! sess "active_handles"))
+         (_st (rt/rt-stop sess))
+         (ok-a (if (fx= rank 0) (err-code-p r-a "ERR_STALE_HANDLE") (err-code-p r-a "ERR_DIST_PEER_REJECTED")))
+         (ok-b (if (fx= rank 0) (err-code-p r-b "ERR_INVALID_ARG") (err-code-p r-b "ERR_DIST_PEER_REJECTED")))
+         (ok-c (if (fx= rank 0) (err-code-p r-c "ERR_INVALID_ARG") (err-code-p r-c "ERR_DIST_PEER_REJECTED"))))
+    (check (cat "2rank rank=" (str rank) " stale/rep0/sync0 replays=" (str rep-a) "/" (str rep-b) "/" (str rep-c)
+                " active_handles=" (str ah))
+           (and ok-a ok-b ok-c (fx= rep-a 0) (fx= rep-b 0) (fx= rep-c 0) (fx= ah 0)))
+    0))
+
+;; Builds mock libcuda.so.1 (with cuEventRecordWithFlags) + 2-rank IPC mock_ipc_nccl.so and spawns
+;; two concurrent alien-ml-rt daemons to verify asymmetric distributed-graph preflight rejection.
+(def- test-dist-2rank-preflight! ((self str) (rt-bin str)) -> sym (!io !fs !fs-ro !net !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (or (not (stringp cc)) (not (sh/file-p "ext/ml/mock_libcuda.c")))
+      (progn
+        (print "  [SKIP] dist_2rank_preflight: missing cc or ext/ml/mock_libcuda.c")
+        'skip)
+      (sh/with-temp-dir "m13_2r_"
+        (lambda ((td str))
+          (let* ((cu-dir (sh/path-join td "cu"))
+                 (_mk (sh/exec-cmd (list "mkdir" "-p" cu-dir) ""))
+                 (ev-c (sh/path-join td "mock_cu_ev.c"))
+                 (nc-c (sh/path-join td "mock_ipc_nccl.c"))
+                 (cu-so (sh/path-join cu-dir "libcuda.so.1"))
+                 (nc-so (sh/path-join td "mock_ipc_nccl.so"))
+                 (shm-f (sh/path-join td "ipc.bin"))
+                 (wrap (sh/path-join td "ipc_rt.sh"))
+                 (_we (sh/write-atomic ev-c
+                        (cat "#include \"rt_device_abi.h\"\n"
+                             "CUresult cuEventRecord(CUevent hEvent, CUstream hStream);\n"
+                             "CUresult cuEventRecordWithFlags(CUevent e, CUstream s, unsigned int fl) {\n"
+                             "  (void)fl; return cuEventRecord(e, s);\n}\n")
+                        420))
+                 (_wn (sh/write-atomic nc-c (mock-ipc-nccl-src) 420))
+                 (_zf (sh/exec-cmd (list "dd" "if=/dev/zero" (cat "of=" shm-f) "bs=4096" "count=16") ""))
+                 (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                        "-o" cu-so "ext/ml/mock_libcuda.c" ev-c) ""))
+                 (_ck1 (check (cat "build 2rank libcuda.so.1: " (at c1 2)) (fx= (at c1 0) 0)))
+                 (c2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
+                                        "-Iext/ml" "-o" nc-so nc-c) ""))
+                 (_ck2 (check (cat "build 2rank mock_ipc_nccl.so: " (at c2 2)) (fx= (at c2 0) 0)))
+                 (_wr (sh/write-atomic wrap
+                        (cat "#!/bin/sh\nexport LD_LIBRARY_PATH=\"" cu-dir "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n"
+                             "export ALIEN_ML_ALLOW_MOCK=1\n"
+                             "export ALIEN_ML_NCCL_LIB=\"" nc-so "\"\n"
+                             "export ALIEN_ML_MOCK_IPC_FILE=\"" shm-f "\"\n"
+                             "export ALIEN_ML_DIST_INLINE_BYTES=0\n"
+                             "export ALIEN_ML_DIST_GRAPH=1\n"
+                             "exec \"" rt-bin "\" \"$@\"\n")
+                        493))
+                 (port (fx+ 29400 (fxand (sys-time-ns) 1023)))
+                 (p0 (proc-spawn (list "timeout" "-k" "5" "30" self "--dist-2rank-worker"
+                                       "--rt" wrap "--rank" "0" "--port" (str port))))
+                 (p1 (proc-spawn (list "timeout" "-k" "5" "30" self "--dist-2rank-worker"
+                                       "--rt" wrap "--rank" "1" "--port" (str port))))
+                 (rc0 (proc-wait p0))
+                 (rc1 (proc-wait p1)))
+            (check (cat "dist_2rank_asymmetric_preflight (rc0=" (str rc0) " rc1=" (str rc1)
+                        " stale+repeat0+sync0 -> ERR_DIST_PEER_REJECTED, no hang)")
+                   (and (fx= rc0 0) (fx= rc1 0)))
+            'pass))))))
+
+;; Exercises rt_cgraph_run -> rt_dist_graph_run preflight routing on a live CUDA GPU with a real
+;; single-rank NCCL process group (skips cleanly if libnccl is absent):
+;;   1. Captures FP32 XFORM_STATIC_WEIGHTS 1 K-major GEMM + DIST_ALLREDUCE_INTO in one graph.
+;;   2. Verifies valid replay increments dist_graph_replays.
+;;   3. Revokes XFORM_STATIC_WEIGHTS 0 -> CGRAPH_RUN fails closed with ERR_STALE_HANDLE (no replay).
+;;   4. Also frees a captured handle while static weights are revoked -> ERR_STALE_HANDLE (no replay).
+;;   5. Captures a non-static distributed graph, frees its captured handle -> ERR_STALE_HANDLE.
+;;   6. Verifies DIST_BARRIER stays healthy and active_handles == 0.
+(def- test-dist-cgraph-static-and-stale! ((sess rt/RtSession) (strict-lt bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((port (fx+ 29100 (fxand (sys-time-ns) 1023)))
+         (di (rt/rt-dist-init sess 0 0 1 "nccl" "127.0.0.1" port "m13_dist_sw" 5000)))
+    (if (eq (car di) 'err)
+      (progn
+        (print (cat "  [SKIP] dist_cgraph_static_and_stale: NCCL unavailable (" (str (cdr di)) ")"))
+        t)
+      (let* ((_de (must "dcg enable" (rt/rt-rpc sess "DIST_GRAPH_ENABLE 0 1")))
+             (_do (must "dcg oneshot" (rt/rt-rpc sess "DIST_ONESHOT 0 0")))
+             (_db1 (must "dcg barrier 1" (rt/rt-dist-barrier sess 0 1)))
+             (_sw1 (must "dcg sw 1" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 1")))
+             (m 128) (n 512) (k 512)
+             (x (upload-det! sess (fx* m k) 951 0.25 "f32"))
+             (w (upload-det! sess (fx* n k) 952 0.25 "f32"))
+             (y (must "dcg alloc y" (cg/cg-alloc! sess "f32" (fx* m n))))
+             (z (must "dcg alloc z" (cg/cg-alloc! sess "f32" (fx* m n))))
+             (_w1 (must "dcg warm 1" (xf/xf-gemm! sess x w y 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+             (_w2 (must "dcg warm 2" (xf/xf-gemm! sess x w y 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+             (_sy (must "dcg sync" (rt/rt-sync sess)))
+             (_cb1 (must "dcg begin 1" (cg/cg-begin! sess)))
+             (_gm1 (must "dcg cap gemm" (xf/xf-gemm! sess x w y 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+             (_ar1 (must "dcg cap ar 1" (rt/rt-dist-allreduce-into sess 0 1 "sum" y z)))
+             (gid1 (must "dcg end 1" (cg/cg-end! sess)))
+             (_run1 (must "dcg run 1" (cg/cg-run! sess gid1 t 1)))
+             (rep1 (info-int! sess "dist_graph_replays"))
+             (_sw0 (must "dcg sw 0" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 0")))
+             (r-rev (cg/cg-run! sess gid1 t 1))
+             (rep2 (info-int! sess "dist_graph_replays"))
+             (_frx (must "dcg free x" (rt/rt-free sess x)))
+             (r-both (cg/cg-run! sess gid1 t 1))
+             (rep3 (info-int! sess "dist_graph_replays"))
+             (_cf1 (must "dcg free g1" (cg/cg-free! sess gid1)))
+             (_fr1 (free-list! sess (list w y z)))
+             (a (must "dcg alloc a" (rt/rt-fill sess "f32" 16 1.0)))
+             (b (must "dcg alloc b" (rt/rt-fill sess "f32" 16 0.0)))
+             (_cb2 (must "dcg begin 2" (cg/cg-begin! sess)))
+             (_ar2 (must "dcg cap ar 2" (rt/rt-dist-allreduce-into sess 0 1 "sum" a b)))
+             (gid2 (must "dcg end 2" (cg/cg-end! sess)))
+             (_run2 (must "dcg run 2" (cg/cg-run! sess gid2 t 1)))
+             (rep4 (info-int! sess "dist_graph_replays"))
+             (_fra (must "dcg free a" (rt/rt-free sess a)))
+             (r-hdl (cg/cg-run! sess gid2 t 1))
+             (rep5 (info-int! sess "dist_graph_replays"))
+             (_db2 (must "dcg barrier 2" (rt/rt-dist-barrier sess 0 2)))
+             (_cf2 (must "dcg free g2" (cg/cg-free! sess gid2)))
+             (_fr2 (free-list! sess (list b)))
+             (_dd (must "dcg dist destroy" (rt/rt-dist-destroy sess 0)))
+             (ok-rev (or (not strict-lt) (and (err-code-p r-rev "ERR_STALE_HANDLE") (fx= rep2 rep1))))
+             (ok-both (and (err-code-p r-both "ERR_STALE_HANDLE") (fx= rep3 rep2)))
+             (ok-hdl (and (err-code-p r-hdl "ERR_STALE_HANDLE") (fx= rep5 rep4))))
+        (check (cat "dist_cgraph_static_and_stale (replays " (str rep1) "->" (str rep2) "->" (str rep3)
+                    "," (str rep4) "->" (str rep5) " rev=" (str (car r-rev))
+                    " both=ERR_STALE_HANDLE hdl=ERR_STALE_HANDLE)")
+               (and (fx>= rep1 1) (fx= rep4 (fx+ rep3 1)) ok-rev ok-both ok-hdl))
+        (assert-zero-handles! sess "dist-cgraph-static-stale")))))
+
 ;; Parses --rt flag from argv or falls back to default path.
 (def- cli-opt ((args (list str)) (flag str) (dflt str)) -> str
   (cond
@@ -630,46 +1226,81 @@
 ;; Runs the A100 inference parity and handle-leak smoke suite; without a C11 compiler or a CUDA GPU nothing runs, so it
 ;; declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((args (cdr (sys-argv)))
+  (let* ((self (car (sys-argv)))
+         (args (cdr (sys-argv)))
          (rt-bin (resolve-rt-bin! args)))
-    (if (null rt-bin)
-      (progn
-        (tk/skip-suite! "m13_a100_infer_parity" "alien-ml-rt not available (no C11 compiler)")
-        0)
-      (let ((sess-r (rt/rt-start-device rt-bin "cuda" 0)))
-        (if (eq (car sess-r) 'err)
-          (progn
-            (tk/skip-suite! "m13_a100_infer_parity" (cat "CUDA GPU not available (" (str (cdr sess-r)) ")"))
-            0)
-          (let* ((sess (cdr sess-r))
-                 (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))
-                 (_qw (must "quant warmup" (qnt/quant-warmup! sess))))
-            (print "=== [M13] A100 CUDA Inference Parity & Handle-Leak Smoke Test ===")
-            ;; 1. Llama-3 1B head geometry (Dh=64, GQA 4:1): FP32 + BF16
-            (test-llama-gqa-block! sess "llama3_dh64_f32" 512 8 2 64 1408 512 "f32")
-            (test-llama-gqa-block! sess "llama3_dh64_bf16" 512 8 2 64 1408 512 "bf16")
-            ;; 2. Llama-3 3B/8B head geometry (Dh=128, GQA 4:1): FP32 + BF16
-            (test-llama-gqa-block! sess "llama3_dh128_f32" 1024 8 2 128 2816 512 "f32")
-            (test-llama-gqa-block! sess "llama3_dh128_bf16" 1024 8 2 128 2816 512 "bf16")
-            ;; 3. S=128 multi-tile causal FlashAttention parity (Dh=64 and Dh=128 GQA)
-            (test-flash-s128-parity! sess "llama3_dh64" 8 2 64)
-            (test-flash-s128-parity! sess "llama3_dh128" 8 2 128)
-            ;; 3b. Bench wiring: native-BSHD FlashAttention prefill + fused ROPE_PAGED_KV_WRITE decode
-            (test-bshd-prefill-wiring! sess "llama3_dh64_f32" 8 2 64 "f32")
-            (test-bshd-prefill-wiring! sess "llama3_dh64_bf16" 8 2 64 "bf16")
-            (test-bshd-prefill-wiring! sess "llama3_dh128_bf16" 8 2 128 "bf16")
-            (test-rope-paged-decode-wiring! sess "llama3_dh64_f32" 8 2 64 "f32" "f32")
-            (test-rope-paged-decode-wiring! sess "llama3_dh64_bf16" 8 2 64 "bf16" "bf16")
-            (test-rope-paged-decode-wiring! sess "llama3_dh128_bf16" 8 2 128 "bf16" "bf16")
-            (test-rope-paged-decode-wiring! sess "llama3_dh128_f32qkv_bf16kv" 8 2 128 "f32" "bf16")
-            ;; 4. Quantized linear parity: W8A16 + W4A16 for M=1, M=8 (W4T_GEMV) and M=32 (M>8 GEMM)
-            (test-quant-linear-parity! sess 1 2048 2048)
-            (test-quant-linear-parity! sess 8 2048 2048)
-            (test-quant-linear-parity! sess 32 2048 2048)
-            (assert-zero-handles! sess "final-teardown")
-            (rt/rt-stop sess)
-            (print "M13_A100_INFER_PARITY_PASSED")
-            0))))))
+    (cond
+      ((cli-has-flag args "--dist-2rank-worker")
+       (let* ((rk (s/parse-int-strict (cli-opt args "--rank" "0")))
+              (pt (s/parse-int-strict (cli-opt args "--port" "29400"))))
+         (dist-2rank-worker! (cli-opt args "--rt" (if (null rt-bin) "" rt-bin))
+                             (if (null rk) 0 rk) (if (null pt) 29400 pt))))
+      ((null rt-bin)
+       (progn
+         (tk/skip-suite! "m13_a100_infer_parity" "alien-ml-rt not available (no C11 compiler)")
+         0))
+      ((cli-has-flag args "--dist-preflight-only")
+       (let ((r1 (test-mock-static-weights-contracts! rt-bin))
+             (r2 (test-dist-2rank-preflight! self rt-bin)))
+         (if (and (eq r1 'pass) (eq r2 'pass))
+           (print "M13_DIST_PREFLIGHT_PASSED")
+           (progn
+             (tk/skip-suite! "m13_a100_infer_dist_preflight" "missing cc or ext/ml/mock_libcuda.c")
+             (print "M13_DIST_PREFLIGHT_SKIPPED")))
+         0))
+      (t
+       (let ((sess-r (rt/rt-start-device rt-bin "cuda" 0)))
+         (if (eq (car sess-r) 'err)
+           (progn
+             (tk/skip-suite! "m13_a100_infer_parity" (cat "CUDA GPU not available (" (str (cdr sess-r)) ")"))
+             0)
+           (let* ((sess (cdr sess-r))
+                  (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))
+                  (_qw (must "quant warmup" (qnt/quant-warmup! sess))))
+             (print "=== [M13] A100 CUDA Inference Parity & Handle-Leak Smoke Test ===")
+             (if (not (cli-has-flag args "--skip-dist-mock"))
+               (progn
+                 (test-mock-static-weights-contracts! rt-bin)
+                 (test-dist-2rank-preflight! self rt-bin))
+               t)
+             ;; 1. Llama-3 1B head geometry (Dh=64, GQA 4:1): FP32 + BF16
+             (test-llama-gqa-block! sess "llama3_dh64_f32" 512 8 2 64 1408 512 "f32")
+             (test-llama-gqa-block! sess "llama3_dh64_bf16" 512 8 2 64 1408 512 "bf16")
+             ;; 2. Llama-3 3B/8B head geometry (Dh=128, GQA 4:1): FP32 + BF16
+             (test-llama-gqa-block! sess "llama3_dh128_f32" 1024 8 2 128 2816 512 "f32")
+             (test-llama-gqa-block! sess "llama3_dh128_bf16" 1024 8 2 128 2816 512 "bf16")
+             ;; 3. S=128 multi-tile causal FlashAttention parity (Dh=64 and Dh=128 GQA)
+             (test-flash-s128-parity! sess "llama3_dh64" 8 2 64)
+             (test-flash-s128-parity! sess "llama3_dh128" 8 2 128)
+             ;; 3b. Bench wiring: native-BSHD FlashAttention prefill + fused ROPE_PAGED_KV_WRITE decode
+             (test-bshd-prefill-wiring! sess "llama3_dh64_f32" 8 2 64 "f32")
+             (test-bshd-prefill-wiring! sess "llama3_dh64_bf16" 8 2 64 "bf16")
+             (test-bshd-prefill-wiring! sess "llama3_dh128_bf16" 8 2 128 "bf16")
+             (test-rope-paged-decode-wiring! sess "llama3_dh64_f32" 8 2 64 "f32" "f32")
+             (test-rope-paged-decode-wiring! sess "llama3_dh64_bf16" 8 2 64 "bf16" "bf16")
+             (test-rope-paged-decode-wiring! sess "llama3_dh128_bf16" 8 2 128 "bf16" "bf16")
+             (test-rope-paged-decode-wiring! sess "llama3_dh128_f32qkv_bf16kv" 8 2 128 "f32" "bf16")
+             ;; 3c. Fused prefill BF16 GEMM+SwiGLU, GQA ROPE_QKV_BSHD, and XFORM_STATIC_WEIGHTS FP32
+             (test-gemm-swiglu-wiring! sess "swiglu_odd_bf16" 17 101 64 "bf16")
+             (test-gemm-swiglu-wiring! sess "swiglu_1b_bf16" 128 8192 256 "bf16")
+             (test-gemm-swiglu-wiring! sess "swiglu_f32_fallback" 32 256 128 "f32")
+             (test-gemm-swiglu-edges! sess)
+             (test-rope-qkv-bshd-wiring! sess "rope_qkv_dh64_bf16" 128 32 8 64 0 "bf16")
+             (test-rope-qkv-bshd-wiring! sess "rope_qkv_dh128_bf16" 64 24 8 128 5 "bf16")
+             (test-rope-qkv-bshd-wiring! sess "rope_qkv_dh128_f32" 64 32 8 128 0 "f32")
+             (test-static-weights-f32-wiring! sess (not (cli-has-flag args "--allow-classic-autotune")))
+             (if (not (cli-has-flag args "--skip-dist-mock"))
+               (test-dist-cgraph-static-and-stale! sess (not (cli-has-flag args "--allow-classic-autotune")))
+               t)
+             (test-xform-negative-contracts! sess)
+             ;; 4. Quantized linear parity: W8A16 + W4A16 for M=1, M=8 (W4T_GEMV) and M=32 (M>8 GEMM)
+             (test-quant-linear-parity! sess 1 2048 2048)
+             (test-quant-linear-parity! sess 8 2048 2048)
+             (test-quant-linear-parity! sess 32 2048 2048)
+             (assert-zero-handles! sess "final-teardown")
+             (rt/rt-stop sess)
+             (print "M13_A100_INFER_PARITY_PASSED")
+             0)))))))
 
 ;; Exposes main for alien-run and run_ml_tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
