@@ -357,6 +357,30 @@ int main(int argc, char **argv) {
   CHECK(rotl(rb, 4097) == -1 && rotl(NULL, 3) == -1 && rota(rb, -1) == -1);
   CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) == c3);
 
+  typedef MS int64_t (*fnppi_t)(void *, void *, int32_t);
+  fnppi_t ovl = (fnppi_t)coff_find(&img, "w4e_ovl");
+  CHECK(ovl);
+  static uint8_t ob[200];
+  for (int i = 0; i < 200; i++) ob[i] = (uint8_t)(255 - i);
+  int64_t c4 = __atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED);
+  for (int32_t n = 0; n <= 64; n += 7) CHECK(ovl(ob + 100, ob, n) == ob[0] && ovl(ob + 30, ob, n) == (30 > n ? ob[0] : ob[30]) && ovl(ob, ob + 100, n) == ob[0]);
+  CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) == c4);
+  CHECK(ovl(ob, ob, 65) == -1 && ovl(NULL, ob, 3) == -1 && ovl(ob, ob, -1) == -1);
+
+  typedef MS int64_t (*fnpi2_t)(void *, int32_t);
+  typedef MS int64_t (*fnppi2_t)(void *, void *, int32_t);
+  fnpi2_t ra4 = (fnpi2_t)coff_find(&img, "w4e_r16_a4");
+  fnppi2_t rst = (fnppi2_t)coff_find(&img, "w4e_r16_stretch");
+  CHECK(ra4 && rst);
+  static uint8_t rb4[8] = {9, 70, 3, 200, 5, 6, 7, 8};
+  int32_t o32 = 0;
+  for (int32_t n = 1; n <= 64; n++) {
+    int64_t a = rb4[0], b = rb4[1], c = rb4[2], d = rb4[3];
+    CHECK(ra4(rb4, n) == (a > n ? a : b > n ? b : c > n ? c + a : d > n ? d : a + b + c + d));
+  }
+  for (int32_t n = 0; n <= 9; n++) CHECK(rst(rb4, &o32, n) == rb4[n >= 1 && n <= 7 ? n - 1 : 7]);
+  CHECK(ra4(rb4, 0) == -1 && rst(rb4, NULL, 1) == -1);
+
   printf("W4E_WIN64_OK\n");
   return 0;
 }

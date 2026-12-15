@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4994,6 +4994,112 @@ pub fn xa_be_leaf_rw_r15_bound(ref_: Val, c: Val) -> Val {
         vec![xv, sym("lo"), (k + 1)]
     } else if ((sop == "l.lt") && (k > (0 - xa_be_leaf_iv_smax() - 1))) {
         vec![xv, sym("hi"), (k - 1)]
+    } else {
+        None
+    }
+}
+
+/// (R16) A tagged word `(= (w i64) (l.val.bits y))` of a fix.word `(l.fix.word x)` becomes x itself when x's low 3
+/// bits are structurally zero (`xa-be-leaf-rw-r14-zs-p`): the fix.word's bits are then x on every reading. y may also be
+/// the parameter of a block with exactly one incoming edge that passes such a fix.word (that edge's source dominates
+/// the block, so x dominates w). Exact; removes the word reads R6 leaves on read-result returns so R12 can cancel them.
+pub fn xa_be_leaf_rw_r16(ref_: Val, w: Val) -> Val {
+    let x = xa_be_leaf_rw_r16_x(ref_, w);
+    if al_truthy(&(x)) {
+        xa_be_leaf_rw_dirty(
+            xa_be_leaf_rw_log(
+                xa_be_leaf_rw_del_def(xa_be_leaf_rw_subst(ref_, w, vec![sym("var"), x]), w, sym("r16")),
+                vec![sym("r16"), w]
+            )
+        )
+    } else {
+        sym("fail")
+    }
+}
+
+/// The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (also the R16 candidate filter).
+pub fn xa_be_leaf_rw_r16_x(ref_: Val, w: Val) -> Val {
+    let i = xa_be_leaf_rw_dop(ref_, w, "l.val.bits");
+    let wd = xa_be_leaf_rw_def(ref_, w);
+    let wbn = (if pairp(wd) { head(wd) } else { None });
+    let x = if (al_truthy(&(i)) &&
+            al_truthy(&(wbn)) &&
+            (xa_list_len(xa_air_inst_args(i)) == 1) &&
+            (xa_be_leaf_rw_dty(i) == "i64")) {
+        xa_be_leaf_rw_r16_src(ref_, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 0)), wbn)
+    } else {
+        None
+    };
+    if (al_truthy(&(x)) &&
+        al_truthy(&(xa_be_leaf_rw_r14_zs_p(ref_, x))) &&
+        al_truthy(&(xa_be_leaf_rw_r16_ret_p(ref_, w, wbn, xa_be_leaf_rw_sites(ref_, w))))) {
+        x
+    } else {
+        None
+    }
+}
+
+/// True when w's only read is one `(l.sar|l.shr w (i 3))` in w's block wbn whose only read is wbn's `ret` (an R6
+/// return conversion).
+pub fn xa_be_leaf_rw_r16_ret_p(ref_: Val, w: Val, wbn: Val, ss: Val) -> Val {
+    let s = if (pairp(ss) &&
+            tail(ss).is_none() &&
+            al_eq(nth(1, head(ss)), sym("inst")) &&
+            (nth(0, head(ss)) == wbn)) {
+        head(ss)
+    } else {
+        None
+    };
+    let t1 = (if al_truthy(&(s)) { xa_be_leaf_rw_d0(nth(2, s)) } else { None });
+    let s2 = if (al_truthy(&(t1)) && al_truthy(&(xa_be_leaf_rw_sar_a_uses_p(ss, w, 3, None)))) {
+        xa_be_leaf_rw_sites(ref_, t1)
+    } else {
+        None
+    };
+    (
+        pairp(s2) &&
+        (
+            tail(s2).is_none() &&
+            (
+                al_eq(nth(1, head(s2)), sym("term")) &&
+                ((nth(0, head(s2)) == wbn) && ((xa_air_term_op(nth(2, head(s2)))).to_string() == "ret"))
+            )
+        )
+    )
+}
+
+/// The fix.word operand x of y, else nil. y is w's only use and either the fix.word itself, defined in w's block wbn or
+/// in wbn's single predecessor, or wbn's parameter fed by the single incoming edge with a fix.word defined in that
+/// edge's source; the fix.word has no other use. So the word dies with the rewrite and no raw value is stretched past
+/// wbn and its predecessor.
+pub fn xa_be_leaf_rw_r16_src(ref_: Val, y: Val, wbn: Val) -> Val {
+    let d = (if al_truthy(&(y)) { xa_be_leaf_rw_def(ref_, y) } else { None });
+    let rs = (if (wbn == head(ref_.get("order"))) { None } else { xa_be_leaf_rw_refs_to(ref_, wbn) });
+    let pb = if (pairp(rs) && tail(rs).is_none() && (!(nth(0, head(rs)) == wbn))) {
+        nth(0, head(rs))
+    } else {
+        None
+    };
+    let j = if (al_truthy(&(pb)) && pairp(d) && al_eq(tail(d), sym("param")) && (head(d) == wbn)) {
+        xa_be_leaf_rw_pidx(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(ref_, wbn)), y, 0)
+    } else {
+        None
+    };
+    let z = (if al_truthy(&(j)) { xa_be_leaf_rw_vname(nth(j, nth(2, head(rs)))) } else { (if (pairp(d) && (!(al_eq(tail(d), sym("param"))))) { y } else { None }) });
+    let zd = (if al_truthy(&(z)) { xa_be_leaf_rw_def(ref_, z) } else { None });
+    if (pairp(zd) &&
+        (xa_be_leaf_rw_nuses(ref_, y) == 1) &&
+        (xa_be_leaf_rw_nuses(ref_, z) == 1) &&
+        al_truthy(&(if al_truthy(&(j)) {
+            (head(zd) == pb)
+        } else {
+            if (head(zd) == wbn) {
+                true
+            } else {
+                (if al_truthy(&(pb)) { (head(zd) == pb) } else { None })
+            }
+        }))) {
+        xa_be_leaf_rw_r14_fixw(ref_, z)
     } else {
         None
     }
