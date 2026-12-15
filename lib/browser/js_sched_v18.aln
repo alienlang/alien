@@ -64,15 +64,27 @@
   (def v18-sched-new ((top-site str) (origin str) (priv bool) (sess bool)) -> EventLoopV18
     (v18-sched-new-bound top-site origin priv sess 0 0 0))
 
+  ;; Maximum signed 61-bit fixnum (2^60 - 1) used for saturation and ID bounds.
+  (def- V18-FX-MAX () -> i64 1152921504606846975)
+
+  ;; Add non-negative delta d to non-negative counter/timestamp a, saturating at 2^60 - 1 instead of wrapping.
+  (def- sat-add-nonneg ((a i64) (d i64)) -> i64
+    (let ((a0 (if (fx< a 0) 0 a)))
+      (cond
+        ((fx<= d 0) a0)
+        ((fx> a0 (fx- (V18-FX-MAX) d)) (V18-FX-MAX))
+        (t (fx+ a0 d)))))
+
   ;; Check live scheduler queues, cumulative navigation fuel, termination latch, and HTML5 timer clamp against #84.
   (def- sched-gate-ok? ((ev EventLoopV18) (mt i64) (tm i64) (rf i64) (obs i64) (delay-ms i64) (steps i64)) -> bool
     (let* ((bud (V18-NAV-FUEL-BUDGET))
            (bef (eventloopv18-nav-fuel-used ev))
-           (rem-nav (fx- bud bef))
+           (rem-nav (if (or (fx< bef 0) (fx> bef bud)) 0 (fx- bud bef)))
            (eff (if (fx< rem-nav (V18-TURN-FUEL-COST)) rem-nav (V18-TURN-FUEL-COST)))
            (inh (_cu/clampi (eventloopv18-nesting-depth ev) 0 1000))
            (dms (_cu/clampi delay-ms 0 (V18-MAX-DELAY-MS))))
       (and (not (eventloopv18-terminated ev))
+           (fx>= bef 0) (fx<= bef bud)
            (fx> eff 0)
            (fx<= mt (V18-MAX-MICROTASKS)) (fx<= tm (V18-MAX-TIMERS))
            (fx<= rf (V18-MAX-RAF)) (fx<= obs (d18/V18-MAX-MUT-OBSERVERS))
@@ -98,8 +110,10 @@
     (ev-upd-q ev now nid steps fuel term nest ms ts rs obs (eventloopv18-queued-bytes ev)))
 
   (def- charge-qb-ok? ((ev EventLoopV18) (add i64)) -> bool
-    (and (fx>= add 0) (fx<= add (V18-MAX-TASK-BYTES))
-         (fx<= (fx+ (eventloopv18-queued-bytes ev) add) (V18-MAX-QUEUED-BYTES))))
+    (let ((qb (eventloopv18-queued-bytes ev)))
+      (and (fx>= qb 0) (fx<= qb (V18-MAX-QUEUED-BYTES))
+           (fx>= add 0) (fx<= add (V18-MAX-TASK-BYTES))
+           (fx<= (fx+ qb add) (V18-MAX-QUEUED-BYTES)))))
 
   (def v18-sched-enqueue-micro ((ev EventLoopV18) (src str)) -> (res/Result EventLoopV18 str)
     (let ((ms (eventloopv18-micros ev)) (sl (len src)))
@@ -117,18 +131,19 @@
       -> (res/Result (pair i64 EventLoopV18) str)
     (let* ((ts (eventloopv18-timers ev))
            (sl (len src))
-           (nest (fx+ (eventloopv18-nesting-depth ev) 1))
+           (tid (eventloopv18-next-id ev))
+           (nest (sat-add-nonneg (eventloopv18-nesting-depth ev) 1))
            (raw-d (_cu/clampi delay-ms 0 (V18-MAX-DELAY-MS)))
            (d (if (and (fx> nest 5) (fx< raw-d 4)) 4 raw-d))
            (raw-iv (_cu/clampi interval-ms 0 (V18-MAX-DELAY-MS)))
            (iv (if (and (fx> raw-iv 0) (fx> nest 5) (fx< raw-iv 4)) 4 raw-iv)))
-      (if (or (not (charge-qb-ok? ev sl))
+      (if (or (fx< tid 1) (fx>= tid (V18-FX-MAX))
+              (not (charge-qb-ok? ev sl))
               (not (sched-gate-ok? ev (len (eventloopv18-micros ev)) (fx+ (len ts) 1)
                      (len (eventloopv18-rafs ev)) (len (eventloopv18-observers ev)) d (eventloopv18-steps-used ev))))
-        (res/Err "ERR_QUOTA: timer queue cap (64), byte cap (256 KiB), or fuel budget exceeded")
-        (let* ((tid (eventloopv18-next-id ev))
-               (task (make-timertaskv18 tid (fx+ (eventloopv18-now-ms ev) d) iv src nil nest
-                       (eventloopv18-nav-seq ev) (eventloopv18-realm-inc ev))))
+        (res/Err "ERR_QUOTA: timer queue cap (64), byte cap (256 KiB), ID cap, or fuel budget exceeded")
+        (let ((task (make-timertaskv18 tid (sat-add-nonneg (eventloopv18-now-ms ev) d) iv src nil nest
+                      (eventloopv18-nav-seq ev) (eventloopv18-realm-inc ev))))
           (res/Ok (cons tid
                     (ev-upd-q ev (eventloopv18-now-ms ev) (fx+ tid 1) (eventloopv18-steps-used ev)
                       (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
@@ -164,17 +179,19 @@
 
   (def v18-sched-add-observer ((ev EventLoopV18) (target str) (cb str) (attrs bool) (child-list bool) (subtree bool))
       -> (res/Result EventLoopV18 str)
-    (let ((obs (eventloopv18-observers ev)) (bl (fx+ (len target) (len cb))))
-      (if (or (not (charge-qb-ok? ev bl))
+    (let ((obs (eventloopv18-observers ev))
+          (bl (fx+ (len target) (len cb)))
+          (nid (eventloopv18-next-id ev)))
+      (if (or (fx< nid 1) (fx>= nid (V18-FX-MAX))
+              (not (charge-qb-ok? ev bl))
               (not (sched-gate-ok? ev (len (eventloopv18-micros ev)) (len (eventloopv18-timers ev))
                      (len (eventloopv18-rafs ev)) (fx+ (len obs) 1) 4 (eventloopv18-steps-used ev))))
-        (res/Err "ERR_QUOTA: MutationObserver cap (16), byte cap (256 KiB), or fuel budget exceeded")
-        (let ((nid (eventloopv18-next-id ev)))
-          (res/Ok (ev-upd-q ev (eventloopv18-now-ms ev) (fx+ nid 1) (eventloopv18-steps-used ev)
-                    (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                    (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev)
-                    (append obs (list (d18/v18-mut-obs-new nid target cb attrs child-list subtree)))
-                    (fx+ (eventloopv18-queued-bytes ev) bl)))))))
+        (res/Err "ERR_QUOTA: MutationObserver cap (16), byte cap (256 KiB), ID cap, or fuel budget exceeded")
+        (res/Ok (ev-upd-q ev (eventloopv18-now-ms ev) (fx+ nid 1) (eventloopv18-steps-used ev)
+                  (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
+                  (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev)
+                  (append obs (list (d18/v18-mut-obs-new nid target cb attrs child-list subtree)))
+                  (fx+ (eventloopv18-queued-bytes ev) bl))))))
 
   ;; Subtree ancestry check: matches exact target, explicit ancestor list, or path-prefixed descendant (`obs + "/..."`).
   (def- mut-target-matches? ((obs-t str) (rec-t str) (anc (list str)) (subtree bool)) -> bool
@@ -195,7 +212,7 @@
                        (or (and (equal (d18/mutrecordv18-kind rec) "attributes") (d18/mutobsv18-attrs o))
                            (and (equal (d18/mutrecordv18-kind rec) "childList") (d18/mutobsv18-child-list o)))))
              (has-slot (fx< (len (d18/mutobsv18-queue o)) (d18/V18-MAX-MUT-RECORDS)))
-             (admit (and hit has-slot (fx<= (fx+ qb rec-bytes) (V18-MAX-QUEUED-BYTES)))))
+             (admit (and hit has-slot (fx>= qb 0) (fx<= rec-bytes (fx- (V18-MAX-QUEUED-BYTES) qb)))))
         (notify-obs-go (cdr obs) rec anc rec-bytes (if admit (fx+ qb rec-bytes) qb)
           (cons (if admit (d18/v18-mut-push-record o rec) o) acc)))))
 
@@ -213,17 +230,17 @@
   (def v18-sched-notify-mutation ((ev EventLoopV18) (kind str) (target str) (attr str) (old-val str)) -> EventLoopV18
     (v18-sched-notify-mutation-in ev kind target nil attr old-val))
 
-  ;; Advance monotonic virtual clock by clamped `delta-ms in [0, 86,400,000]`.
+  ;; Advance monotonic virtual clock by clamped `delta-ms in [0, 86,400,000]`, saturating at 2^60 - 1.
   (def v18-sched-advance-ms ((ev EventLoopV18) (delta-ms i64)) -> EventLoopV18
     (let ((d (_cu/clampi delta-ms 0 (V18-MAX-DELAY-MS))))
-      (ev-upd ev (fx+ (eventloopv18-now-ms ev) d) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
+      (ev-upd ev (sat-add-nonneg (eventloopv18-now-ms ev) d) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
         (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
         (eventloopv18-micros ev) (eventloopv18-timers ev) (eventloopv18-rafs ev) (eventloopv18-observers ev))))
 
   ;; Mark an EventLoopV18 permanently halted (`terminated = t`) while charging cumulative navigation fuel
   ;; (and clearing all pending queues + queued-bytes so no further callbacks can ever fire on a fatal/stale realm).
   (def- halt-ev ((ev EventLoopV18) (charge i64)) -> EventLoopV18
-    (let* ((used (fx+ (eventloopv18-nav-fuel-used ev) charge))
+    (let* ((used (sat-add-nonneg (eventloopv18-nav-fuel-used ev) charge))
            (capped (if (fx> used (V18-NAV-FUEL-BUDGET)) (V18-NAV-FUEL-BUDGET) used)))
       (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
         capped t (eventloopv18-nesting-depth ev) nil nil nil nil 0)))
@@ -239,13 +256,13 @@
   (def- exec-one-js ((ev EventLoopV18) (src str) (realm vm/JsRealm) (lims lim/BrowserLimits))
       -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
     (let* ((used (eventloopv18-nav-fuel-used ev))
-           (next-used (fx+ used (V18-TURN-FUEL-COST))))
+           (next-used (sat-add-nonneg used (V18-TURN-FUEL-COST))))
       (cond
         ((eventloopv18-terminated ev)
          (res/Err (cons ev "ERR_TERMINATED: realm permanently halted after StepFatal")))
         ((not (realm-origin-ok? ev realm))
          (res/Err (cons (halt-ev ev 0) "ERR_STALE_REALM: event loop origin does not match JsRealm origin")))
-        ((fx> next-used (V18-NAV-FUEL-BUDGET))
+        ((or (fx< used 0) (fx> next-used (V18-NAV-FUEL-BUDGET)))
          (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: 20M cumulative navigation fuel budget exhausted")))
         (t
          (match (es6/v18-es6-desugar src)
@@ -315,11 +332,11 @@
           ((timertaskv18-canceled t0) (remove-or-rearm (cdr ts) tid now acc))
           ((fx= (timertaskv18-id t0) tid)
            (if (fx> (timertaskv18-interval-ms t0) 0)
-             (let* ((nnest (fx+ (timertaskv18-nesting t0) 1))
+             (let* ((nnest (sat-add-nonneg (timertaskv18-nesting t0) 1))
                     (iv0 (timertaskv18-interval-ms t0))
                     (iv (if (and (fx> nnest 5) (fx< iv0 4)) 4 iv0)))
                (remove-or-rearm (cdr ts) tid now
-                 (cons (make-timertaskv18 tid (fx+ now iv) iv (timertaskv18-src t0) nil nnest
+                 (cons (make-timertaskv18 tid (sat-add-nonneg now iv) iv (timertaskv18-src t0) nil nnest
                          (timertaskv18-nav-seq t0) (timertaskv18-realm-inc t0)) acc)))
              (remove-or-rearm (cdr ts) tid now acc)))
           (t (remove-or-rearm (cdr ts) tid now (cons t0 acc)))))))

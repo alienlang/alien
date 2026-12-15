@@ -490,6 +490,16 @@
         (wdata/lease-stop auth)
         (chk "lease-cap-valid-local-p-no-61bit-wrap-bypass" ok-wrap)))))
 
+;; Regression: live-admission-start clamps max-global=2^58 against 61-bit wraparound and rejects duplicate grant IDs.
+(def- test-admission-cap-wrap-and-dup () -> bool (!io !actors)
+  (let* ((adm (lacr/live-admission-start 10 288230376151711744))
+         (g (live/make-attachgrant "tok1234567890123" "u1" "sid1" "v1" "https://a.test" 200))
+         (ok1 (lacr/live-admission-mint adm g 100))
+         (ok2 (lacr/live-admission-mint adm g 100)))
+    (lacr/live-admission-stop adm)
+    (and (chk "admission-mint-max-global-2^58-no-wrap" ok1)
+         (chk "admission-mint-duplicate-grant-rejected" (not ok2)))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-qpack-huff)
            (test-http1-live)
@@ -498,6 +508,7 @@
            (test-datapool-si-lease-insert)
            (test-tls-alpn-live)
            (test-alnr-live)
-           (test-admission-lease-cdc))
+           (test-admission-lease-cdc)
+           (test-admission-cap-wrap-and-dup))
     (progn (print "ALL ACR WEB INTEGRATION & SECURITY TESTS PASSED!") 42)
     1))
