@@ -27,7 +27,8 @@ Performance is a correctness property. Alien Perf-Guard v3.0 measures compiler s
 Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_MOD_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, and `ALIEN_SCRIPT_NO_CACHE=1`. A dynamic up-to-32-core per-CPU pinned actor queue launches `stage2_self` at `t = 0` on core 1 while cores 2..32 backfill all other compiles with zero wave barriers; runtime, RSS, and Cachegrind phases run separately so L3/DRAM traffic never pollutes timings.
 
 - **Single-pass 4-counter PMU telemetry (`perf stat`):**
-  - Collects `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in one unmultiplexed pass per compile and runtime task, plus wall-time backstops (`+25%` with perf on quiet-core 3-rep medians, `+10%` without perf).
+  - Collects `instructions:u`, `cycles:u`, `branches:u`, and `branch-misses:u` in one unmultiplexed pass per compile and runtime task. Deterministic counts (`instructions:u`, `branches:u`) gate directly; noisy `cycles:u`, `branch-misses:u`, and `wall_us`/`median_us` are advisory (`WARN`-only) whenever `perf` instruction counts are active, with quiet-core 3-rep `wall` `+10%` FAIL reserved for non-`perf` fallback hosts.
+  - Compiler peak RSS (`mem.<id>.max_rss_kb`, category `rss`) runs 3 repetitions in `--full` (overlapping reps 2 and 3 of `full1`/`stage2_self` compiles concurrently in Phase 1 when effective memory headroom is `>= 32 GiB`, or falling back serially one task at a time on memory-constrained runners).
 - **Compile catalog (66 targets + `stage2_self` + dev-loop probes):**
   - Core x86-64, AArch64, and Wasm32 matrix (`hello`, `mini`, `queens`, `richards`, `deltablue`, `pc_lib` at `-O1`/`-O2`/`-Os`, `media_os_a64`, `browser_web_wasm32`).
   - Cross-targets (`full1`): `hello_darwin_a64` (`aarch64-apple-darwin -O2`), `pc_lib_ios_a64` (`aarch64-apple-ios -Os --lib`), `pc_lib_android_a64` (`aarch64-linux-android -Os --lib`), `pc_lib_win64` (`x86-64-pc-windows-msvc -O2 --lib`), and `hello_wasi` (`wasm32-wasi -O1`).
@@ -51,7 +52,7 @@ Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MAC
   - Wasm32 (`size.<id>.bytes`, `.code`, `.data`, `.custom`, and host-profile `.gz9`) across all 17 Wasm32 compile outputs.
   - Source volume: `size.src.loc` (hand-written `src/*.aln` lines, excluding generated `xa_compiler_all.aln` and template shards).
 - **Memory and live `/proc/self` RSS (`mem.*`):**
-  - Compiler peak RSS (`mem.<id>.max_rss_kb` via [`maxrss.c`](maxrss.c), 10% tolerance) across 9 compiles: `deltablue_o2_x64`, `deltablue_o2_x64_par`, `pc_lib_os`, `media_os_a64`, `app_dbm_native_x64`, `app_os_net_x64`, `app_media_full_a64`, `browser_web_wasm32`, and `stage2_self`.
+  - Compiler peak RSS (`mem.<id>.max_rss_kb`, category `rss`, via [`maxrss.c`](maxrss.c), `+10%` tolerance, `10%` ratchet floor, 3-rep median in `--full`; requires `n >= 3` to FAIL, report IMPROVED, or ratchet) across 9 compiles: `deltablue_o2_x64`, `deltablue_o2_x64_par`, `pc_lib_os`, `media_os_a64`, `app_dbm_native_x64`, `app_os_net_x64`, `app_media_full_a64`, `browser_web_wasm32`, and `stage2_self`.
   - Live Linux process residency directly reading `/proc/self/status` (`VmHWM`, `VmRSS`) and `/proc/self/smaps_rollup` (`Rss`, `Private_Dirty`):
     - `rss_arena_stream` (`quick`, [`mem_rss.aln`](mem_rss.aln)): 64 x 1 MiB streaming `with-arena` chunks (`peak_hwm_kb`, `steady_rss_kb`, `private_dirty_kb`).
     - `rss_lib_trim` (`quick`, [`lib_rss_host.c`](lib_rss_host.c) built with `-DTRIM_ONLY` + [`lib_trim_mod.aln`](lib_trim_mod.aln)): `--lib` C-FFI 48 MiB (`4 x 8 MiB` `rt_slab_pool`-eligible + `1 x 16 MiB`) transient across 2 sequential worker threads + main thread with `rt_slab_pool` exit trim (`peak_hwm_kb`, `post_exit_rss_kb`, `private_dirty_kb`).
@@ -82,13 +83,14 @@ Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MAC
 - **Hard-capped category tolerances (`tolerance_bp`):**
   - `compile_insns`: `<= 500` bp (`+5%`)
   - `runtime_insns`: `<= 300` bp (`+3%`)
-  - `cycles`: `<= 800` bp (`+8%`)
+  - `cycles`: `<= 800` bp (`+8%`, WARN-only when `perf` instruction counts are active; ratchets only on quiet 3-rep medians)
   - `branches`: `<= 500` bp (`+5%`)
-  - `branch_misses`: `<= 1500` bp (`+15%`, with a 50,000-miss absolute floor)
+  - `branch_misses`: `<= 1500` bp (`+15%`, 50,000-miss floor; WARN-only when `perf` instruction counts are active; ratchets only on quiet 3-rep medians)
   - `cachegrind`: `<= 300` bp (`+3%`)
   - `size`: `<= 200` bp (`+2%`, overridden by `abs_limit_bytes` such as `+4096 B` on isolated single-codec libraries)
-  - `mem`: `<= 1000` bp (`+5%` default for runtime RSS/GC, `+10%` for compiler peak RSS)
-  - `wall`: `<= 2500` bp (`+10%` without perf, `+25%` backstop with perf on quiet-core 3-rep medians)
+  - `mem`: `<= 1000` bp (`+5%` default for deterministic runtime `/proc/self` RSS and GC metrics)
+  - `rss`: `<= 1000` bp (`+10%` tolerance and `10%` ratchet floor for compiler `ru_maxrss` peak RSS; 3-rep median required to FAIL or ratchet)
+  - `wall`: `<= 2500` bp (`+10%` FAIL on quiet 3-rep fallback when `perf` is unavailable; WARN-only when `perf` instruction counts are active)
   - `invariant`: strictly `0`
 - **Host profiles:** instruction, cycle, branch, Cachegrind, wall, memory, and gzip metrics live in per-host profiles keyed by architecture, CPU model, and ISA feature subset (never hostnames). Sizes and invariants are host independent.
 - **Frozen workloads:** SHA-256 digests of all 19 frozen guard workload and catalog files (`pgc/frozen-workloads`, including `tools/scripts/perf_guard/catalog.aln`, `maxrss.c`, `lib_trim_mod.aln`, and all workload/codec sources) live in `budgets.json` `workloads` and are verified before Phase 1 execution so unintentional workload or argument edits fail loudly.
