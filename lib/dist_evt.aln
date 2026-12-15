@@ -366,18 +366,26 @@
     (cond
       ((not (and (parameters? mu sig xi) (q/finite? x))) (r/Err "evt: invalid observation or parameters"))
       ((and (not gev) (f64< x mu)) (r/Ok (outside nil cdf)))
-      (t (let* ((z (offset x mu sig)) (h (if (f64= xi 0.0) 0.0 (f64* xi z))))
-           (cond ((f64< h -1.0) (r/Ok (outside (f64< xi 0.0) cdf)))
-             ((f64= h -1.0) (r/Ok (endpoint sig xi cdf)))
-             ((and (f64= xi 0.0) (not (q/finite? z))) (r/Ok (outside (f64> z 0.0) cdf)))
-             ((not (q/finite? h)) (r/Err "evt: standardized value overflow"))
-             (t (let* ((v (transform z h)) (e (if gev (m/exp (f64- 0.0 v)) 0.0)))
-                  (if cdf
-                    (finite-value (if gev (m/exp (f64- 0.0 e))
-                                    (if (f64< v 0.001) (f64* v (exp-ratio (f64- 0.0 v))) (f64- 1.0 (m/exp (f64- 0.0 v))))))
-                    (let ((out (f64- (f64- (f64- (f64- 0.0 (m/log sig)) (q/log1p h)) v) e)))
-                      (if (and (f64= out out) (not (f64= out (q/inf)))) (r/Ok out)
-                        (r/Err "evt: log-density is not representable")))))))))))
+      (t
+       (let* ((z (offset x mu sig))
+              (h (if (f64= xi 0.0) 0.0 (f64* xi z))))
+         (cond
+           ((f64< h -1.0) (r/Ok (outside (f64< xi 0.0) cdf)))
+           ((f64= h -1.0) (r/Ok (endpoint sig xi cdf)))
+           ((and (f64= xi 0.0) (not (q/finite? z))) (r/Ok (outside (f64> z 0.0) cdf)))
+           ((not (q/finite? h)) (r/Err "evt: standardized value overflow"))
+           (t
+            (let* ((v (transform z h))
+                   (e (if gev (m/exp (f64- 0.0 v)) 0.0)))
+              (cond
+                (cdf
+                 (finite-value (if gev (m/exp (f64- 0.0 e))
+                                 (if (f64< v 0.001) (f64* v (exp-ratio (f64- 0.0 v))) (f64- 1.0 (m/exp (f64- 0.0 v)))))))
+                ((and gev (f64= e (q/inf))) (r/Ok (f64- 0.0 (q/inf))))
+                (t
+                 (let ((out (f64- (f64- (f64- (f64- 0.0 (m/log sig)) (q/log1p h)) v) e)))
+                   (if (and (f64= out out) (not (f64= out (q/inf)))) (r/Ok out)
+                     (r/Err "evt: log-density is not representable"))))))))))))
 
   ;; GEV log density, using the limiting density at a finite endpoint.
   (def dist-gev-logpdf ((x f64) (mu f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
