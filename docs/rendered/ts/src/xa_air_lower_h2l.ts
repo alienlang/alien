@@ -748,36 +748,39 @@ export function xaAirLR1wClearsP(ins: unknown): unknown {
   );
 }
 
-/**
- * True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
- * (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
- * operand. A tainted value may be a raw word to alien-ir-verify.
- */
-export function xaAirLR1wTaintsP(insts: unknown, j: unknown, b: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+/** True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`. */
+export function xaAirLR1wTaintsP(insts: unknown, j: unknown, b: unknown, fn: unknown, preds: unknown, tm: unknown, fx_2: unknown): unknown {
   const ins = al_vec_ref(insts, j);
   const ds = xaAirInstDsts(ins);
   const op = al_str(xaAirInstOp(ins));
+  const as = xaAirInstArgs(ins);
   return (
     pairp(ds)
       ? (
         al_equal(al_str(xaAirVParamType(head(ds))), "i64")
-          ? (al_truthy(xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) ? al_bool((!(al_truthy(xaAirLR1wMulOkP(insts, j, b, fn, preds))))) : (al_truthy(xaAirLR1wClearsP(ins)) ? null : (al_truthy(stringEqAt(op, 0n, "l.")) ? xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm) : null)))
+          ? (al_truthy(xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) ? (
+            al_bool((!(al_truthy(xaAirLR1wMulOkP(insts, j, b, fn, preds))))) &&
+            al_bool((!(pairp(as) &&
+              pairp(tail(as)) &&
+              (!(al_truthy(xaAirLR1wMulhNextP(insts, j)))) &&
+              (al_truthy(xaAirLR1wFxArgP(nth(0n, as), fx_2)) || al_truthy(xaAirLR1wFxArgP(nth(1n, as), fx_2))))))
+          ) : (al_truthy(xaAirLR1wClearsP(ins)) ? null : (al_truthy(stringEqAt(op, 0n, "l.")) ? xaAirLR1wAnyTaintedP(as, tm) : null)))
           : null
       )
       : null
   );
 }
 
-/** Tainted set `tm` after the instructions `insts[j..n)` of block `b`. */
-export function xaAirLR1wTaintInsts(insts: unknown, j: unknown, n: unknown, b: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+/** Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`. */
+export function xaAirLR1wTaintInsts(insts: unknown, j: unknown, n: unknown, b: unknown, fn: unknown, preds: unknown, tm: unknown, fx_2: unknown): unknown {
   if ((j >= n)) {
     return tm;
   } else {
     return xaAirLR1wTaintInsts(insts, al_wrap((j + 1n)), n, b, fn, preds, (
-      al_truthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm))
+      al_truthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm, fx_2))
         ? mapPut(tm, xaAirVDstName(head(xaAirInstDsts(al_vec_ref(insts, j)))), true)
         : tm
-    ));
+    ), xaAirLR1wFxStep(insts, j, fx_2));
   }
 }
 
@@ -811,26 +814,34 @@ export function xaAirLR1wTaintEdges(args: unknown, fn: unknown, tm: unknown): un
   }
 }
 
-/** One pass of the taint analysis over `blocks[b..nb)`. */
-export function xaAirLR1wTaintBlks(blocks: unknown, b: unknown, nb: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
+/** One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`. */
+export function xaAirLR1wTaintBlks(blocks: unknown, b: unknown, nb: unknown, fn: unknown, preds: unknown, tm: unknown, fxIn: unknown): unknown {
   if ((b >= nb)) {
     return tm;
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const tm1 = xaAirLR1wTaintInsts(insts, 0n, al_len(insts), b, fn, preds, tm);
+    const bfx = (() => {
+      const f0 = (fxIn.get(b) ?? null);
+      if ((f0 === null)) {
+        return new Map();
+      } else {
+        return f0;
+      }
+    })();
+    const tm1 = xaAirLR1wTaintInsts(insts, 0n, al_len(insts), b, fn, preds, tm, bfx);
     const term = xaAirBlkTerm(blk);
-    return xaAirLR1wTaintBlks(blocks, al_wrap((b + 1n)), nb, fn, preds, ((!(term === null)) ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1));
+    return xaAirLR1wTaintBlks(blocks, al_wrap((b + 1n)), nb, fn, preds, ((!(term === null)) ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1), fxIn);
   }
 }
 
 /** Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values). */
-export function xaAirLR1wTaintFix(blocks: unknown, nb: unknown, fn: unknown, preds: unknown, tm: unknown): unknown {
-  const tm1 = xaAirLR1wTaintBlks(blocks, 0n, nb, fn, preds, tm);
+export function xaAirLR1wTaintFix(blocks: unknown, nb: unknown, fn: unknown, preds: unknown, tm: unknown, fxIn: unknown): unknown {
+  const tm1 = xaAirLR1wTaintBlks(blocks, 0n, nb, fn, preds, tm, fxIn);
   if ((al_len(tm1) === al_len(tm))) {
     return tm1;
   } else {
-    return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1);
+    return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1, fxIn);
   }
 }
 
@@ -957,7 +968,8 @@ export function xaAirLR1wFn(fn: unknown): unknown {
   } else {
     const preds0: ReadonlyMap<unknown, unknown> = mapPut(new Map(), xaAirBlkName(al_vec_ref(blocks, 0n)), cons(1n, -1n)); // !unique
     const preds = xaAirLR1wPreds(blocks, 0n, nb, preds0);
-    const tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, new Map());
+    const fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn));
+    const tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, new Map(), fxIn);
     const nbs = ((al_len(tm) === 0n) ? null : xaAirLR1wBlks(blocks, 0n, nb, tm, null, null));
     if ((nbs === null)) {
       return fn;

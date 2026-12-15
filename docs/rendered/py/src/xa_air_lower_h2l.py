@@ -583,16 +583,22 @@ def xa_air_l_r1w_clears_p(ins):
         else None
     )
 
-# True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-# (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-# operand. A tainted value may be a raw word to alien-ir-verify.
-def xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm):
+# True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+def xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm, fx):
     ins = al_vec_ref(insts, j)
     ds = xa_air_inst_dsts(ins)
     op = str(xa_air_inst_op(ins))
+    as_ = xa_air_inst_args(ins)
     return (
         (
-            (al_bool((not al_truthy(xa_air_l_r1w_mul_ok_p(insts, j, b, fn, preds)))) if al_truthy(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf")) else (None if al_truthy(xa_air_l_r1w_clears_p(ins)) else (xa_air_l_r1w_any_tainted_p(xa_air_inst_args(ins), tm) if al_truthy(string_eq_at(op, 0, "l.")) else None)))
+            ((
+                al_bool((not al_truthy(xa_air_l_r1w_mul_ok_p(insts, j, b, fn, preds)))) and
+                al_bool((not (pairp(as_) and
+                    pairp(tail(as_)) and
+                    (not al_truthy(xa_air_l_r1w_mulh_next_p(insts, j))) and
+                    (al_truthy(xa_air_l_r1w_fx_arg_p(nth(0, as_), fx)) or
+                        al_truthy(xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))))))
+            ) if al_truthy(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf")) else (None if al_truthy(xa_air_l_r1w_clears_p(ins)) else (xa_air_l_r1w_any_tainted_p(as_, tm) if al_truthy(string_eq_at(op, 0, "l.")) else None)))
             if al_equal(str(xa_air_v_param_type(head(ds))), "i64")
             else None
         )
@@ -600,16 +606,16 @@ def xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm):
         else None
     )
 
-# Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-def xa_air_l_r1w_taint_insts(insts, j, n, b, fn, preds, tm):
+# Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+def xa_air_l_r1w_taint_insts(insts, j, n, b, fn, preds, tm, fx):
     if (j >= n):
         return tm
     else:
         return xa_air_l_r1w_taint_insts(insts, al_wrap((j + 1)), n, b, fn, preds, (
             map_put(tm, xa_air_v_dst_name(head(xa_air_inst_dsts(al_vec_ref(insts, j)))), True)
-            if al_truthy(xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm))
+            if al_truthy(xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm, fx))
             else tm
-        ))
+        ), xa_air_l_r1w_fx_step(insts, j, fx))
 
 # Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
 def xa_air_l_r1w_taint_params(params, vals, tm):
@@ -637,24 +643,25 @@ def xa_air_l_r1w_taint_edges(args, fn, tm):
             else tm
         ))
 
-# One pass of the taint analysis over `blocks[b..nb)`.
-def xa_air_l_r1w_taint_blks(blocks, b, nb, fn, preds, tm):
+# One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+def xa_air_l_r1w_taint_blks(blocks, b, nb, fn, preds, tm, fx_in):
     if (b >= nb):
         return tm
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        tm1 = xa_air_l_r1w_taint_insts(insts, 0, al_len(insts), b, fn, preds, tm)
+        bfx = (lambda f0: ({} if (f0 is None) else f0))(fx_in.get(b))
+        tm1 = xa_air_l_r1w_taint_insts(insts, 0, al_len(insts), b, fn, preds, tm, bfx)
         term = xa_air_blk_term(blk)
-        return xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn, preds, (xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn, tm1) if (not (term is None)) else tm1))
+        return xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn, preds, (xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn, tm1) if (not (term is None)) else tm1), fx_in)
 
 # Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-def xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm):
-    tm1 = xa_air_l_r1w_taint_blks(blocks, 0, nb, fn, preds, tm)
+def xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm, fx_in):
+    tm1 = xa_air_l_r1w_taint_blks(blocks, 0, nb, fn, preds, tm, fx_in)
     if al_num_eq(al_len(tm1), al_len(tm)):
         return tm1
     else:
-        return xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm1)
+        return xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm1, fx_in)
 
 # `attrs` without its `tag0` entries.
 def xa_air_l_r1w_drop_tag0(attrs, acc):
@@ -767,7 +774,8 @@ def xa_air_l_r1w_fn(fn):
     else:
         preds0: dict[Any, Any] = map_put({}, xa_air_blk_name(blocks[0]), cons(1, -1))  # !unique
         preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0)
-        tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, {})
+        fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn))
+        tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, {}, fx_in)
         nbs = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None))
         if (nbs is None):
             return fn

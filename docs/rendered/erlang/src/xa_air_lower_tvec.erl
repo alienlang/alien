@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 265 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 277 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7, xa_air_wproof_tbl_key/0, xa_air_wproof_tbl/1, xa_air_wproof_twin_name/1, xa_air_wproof_worker_sym_p/1, xa_air_wproof_partner/1, xa_air_wproof_k_ok_p/1, xa_air_wproof_c_ok_p/1, xa_air_wproof_ins_term/4, xa_air_wproof_canon_loop/3, xa_air_wproof_lin_canon/2, xa_air_wproof_coef/2, xa_air_wproof_solve_terms/6, xa_air_wproof_solve_at/4, xa_air_wproof_facts_and/3, xa_air_wproof_facts_sub_p/2, xa_air_wproof_facts_union/2, xa_air_wproof_pos_map/3, xa_air_wproof_solve_rel/5, xa_air_wproof_solve_rels/4, xa_air_wproof_rel_eq_p/2, xa_air_wproof_rel_mem_p/2, xa_air_wproof_rels_and/3, xa_air_wproof_rels_union/2, xa_air_wproof_named_fact/2, xa_air_wproof_named_terms/3, xa_air_wproof_subst_insts/4, xa_air_wproof_lenof_insts/7, xa_air_wproof_h_info/1, xa_air_wproof_h_eval/2, xa_air_wproof_safe_rt_p/1, xa_air_wproof_make_rt_p/1, xa_air_wproof_safe_inst_p/1, xa_air_wproof_safe_insts_p/3, xa_air_wproof_h_cond_rels/3, xa_air_wproof_edge_truth/2, xa_air_wproof_edge_rels/4, xa_air_wproof_preds_rels/7, xa_air_wproof_rels_walk/4, xa_air_wproof_h_ctor_rel/2, xa_air_wproof_ctor_rels/6, xa_air_wproof_arg_roots/3, xa_air_wproof_site_facts/6, xa_air_wproof_fn_sites/3, xa_air_wproof_entry_facts/2, xa_air_wproof_entry_sites/2, xa_air_wproof_back_id_p/6, xa_air_wproof_edges_to/3, xa_air_wproof_args_id_p/3, xa_air_wproof_fact_fits_p/2, xa_air_wproof_term_idxs/2, xa_air_wproof_idxs_fit_p/2, xa_air_wproof_fit_facts/3, xa_air_wproof_mk_twin/2, xa_air_wproof_twin_facts/1, xa_air_wproof_ninsts/1, xa_air_wproof_ninsts_loop/3, xa_air_wproof_entry/5, xa_air_wproof_trial_p/3, xa_air_wproof_loop_kernel_p/1, xa_air_wproof_has_loop_p/2, xa_air_wproof_has_call_p/2, xa_air_wproof_pick_twins/5, xa_air_wproof_w3_facts/5, xa_air_wproof_peer_ren/4, xa_air_wproof_term_idx_free_p/2, xa_air_wproof_site_key/2, xa_air_wproof_retarget/7, xa_air_wproof_wits/3, xa_air_wproof_all_sites/4, xa_air_wproof_subst_of/1, xa_air_wproof_param_alias/5, xa_air_wproof_alias_ps/4, xa_air_wproof_alias_root/5, xa_air_wproof_targets/3, xa_air_wproof_map_targets/3, xa_air_wproof_live/3, xa_air_wproof_assemble/6, xa_air_wproof_w3_cands/5, xa_air_wproof_w3_cand_sites/7, xa_air_wproof_twins_of/4, xa_air_wproof_site_lists/4, xa_air_wproof_mark_final/1, xa_air_wproof_final_chunk/1, xa_air_wproof_final_loop/3, xa_air_wproof_certify_fns/2, xa_air_wproof_certify_fns_opt/2, xa_air_wproof_claim_p/1, xa_air_wproof_params_claim_p/1, xa_air_wproof_facts_claim_p/1, xa_air_wproof_strip_facts/2, xa_air_wproof_reparam/5, xa_air_wproof_cert_facts/4, xa_air_wproof_drop_final/2, xa_air_wproof_reshape/2, xa_air_wproof_strip_ps/1, xa_air_wproof_strip_raw/1, xa_air_wproof_raw_claim_p/1, xa_air_wproof_insts_claim_p/1, xa_air_wproof_strip_insts/2, xa_air_wproof_strip_raw_loop/2, xa_air_wproof_vec_with/3, xa_air_wproof_vec_with_loop/5, xa_air_wproof_refs_cert_p/3, xa_air_wproof_refs_blks/5, xa_air_wproof_refs_insts/5, xa_air_wproof_cert_callee_p/3, xa_air_wproof_gate/2, xa_air_wproof_retarget_fn/2, xa_air_wproof_rt_blks/6, xa_air_wproof_rt_insts/7, xa_air_wproof_rt_args/2, xa_air_wproof_clause/4, xa_air_wproof_op_names/2, xa_air_wproof_seed_terms/2, xa_air_wproof_seed_cert/3, xa_air_wproof_lin_put_off/4, xa_air_wproof_lin_add_off/6, xa_air_wproof_off_ub/4, xa_air_wproof_off_ub_one/4, xa_air_wproof_vec_subtag_p/1, xa_air_wproof_l_pdefs/4, xa_air_wproof_l_pdef_ps/4, xa_air_wproof_l_edges/4, xa_air_wproof_l_edge_ops/3, xa_air_wproof_l_info/1, xa_air_wproof_fi_at/2, xa_air_wproof_fi_ws/2, xa_air_wproof_l_tag0_p/4, xa_air_wproof_l_tag0_edge_p/4, xa_air_wproof_l_bits_of_p/3, xa_air_wproof_l_def/2, xa_air_wproof_rt_name/1, xa_air_wproof_imm_p/2, xa_air_wproof_l_def_blk/2, xa_air_wproof_l_vec_p/4, xa_air_wproof_l_vec_kind_p/2, xa_air_wproof_l_subtag_edge_p/4, xa_air_wproof_l_fix_p/2, xa_air_wproof_l_fix_eds_p/3, xa_air_wproof_l_fix_def_p/1, xa_air_wproof_l_noovf_p/3, xa_air_wproof_l_noovf_at/4, xa_air_wproof_l_false_edge_p/4, xa_air_wproof_nf_add/3, xa_air_wproof_nf_scale/3, xa_air_wproof_nf_scale_ts/4, xa_air_wproof_l_eval/3, xa_air_wproof_l_ev/3, xa_air_wproof_l_iev/3, xa_air_wproof_l_eval_mul/4, xa_air_wproof_l_eval_param/3, xa_air_wproof_l_eval_eds/6, xa_air_wproof_l_ieval/3, xa_air_wproof_l_ieval_add/4, xa_air_wproof_l_ieval_mul/3, xa_air_wproof_small_nf_p/1, xa_air_wproof_small_ts_p/2, xa_air_wproof_l_cond_rels/3, xa_air_wproof_l_join_rels/3, xa_air_wproof_l_join_eds/6, xa_air_wproof_l_cmp_rels/3, xa_air_wproof_l_diff_rel/2, xa_air_wproof_l_ctor_rel/2, xa_air_wproof_clause_of/1, xa_air_wproof_drop_clause/2, xa_air_wproof_wit_facts/2, xa_air_wproof_l_site_ok_p/6, xa_air_wproof_l_site/7, xa_air_wproof_worker_call_p/3, xa_air_wproof_fn_workers/2, xa_air_wproof_calls_of/1, xa_air_wproof_attr_tail/2, xa_air_wproof_names_set/2, xa_air_wproof_l_has_sites_p/2, xa_air_wproof_l_has_blks/4, xa_air_wproof_l_has_insts/4, xa_air_wproof_l_insts/9, xa_air_wproof_l_blks/7, xa_air_wproof_l_run/3, xa_air_wproof_l_check/1, xa_air_wproof_u2_ops/4, xa_air_wproof_u2_blks/6, xa_air_wproof_u2_insts/5, xa_air_wproof_verify_fns/3, xa_air_wproof_twin_map/2, xa_air_wproof_xchk/4, xa_air_wproof_triples/4, xa_air_wproof_triples_insts/3, xa_air_wproof_verify_mod/2, xa_air_wproof_verify_xmod/3, xa_air_wproof_cert_left_p/1, xa_air_wproof_cert_in_p/1, xa_air_wproof_kf_inst_p/4, xa_air_wproof_noesc_p/5, xa_air_wproof_esc_p/3, xa_air_wproof_kf_insts_p/5, xa_air_wproof_kf_p/6, xa_air_wproof_anchors/6, xa_air_wproof_join_args/2, xa_air_wproof_nth_args/3, xa_air_wproof_def_pos/2, xa_air_wproof_dst_idx/3, xa_air_wproof_dsts_have_p/2, xa_air_wproof_ops_kf_p/5, xa_air_wproof_poss_kf_p/5, xa_air_wproof_shape_p/1, xa_air_wproof_any_shape_p/1, xa_air_wproof_cooked/2, xa_air_wproof_w_atom/3, xa_air_wproof_sym_of/2, xa_air_wproof_int_of/2, xa_air_wproof_obj_atoms/2, xa_air_wproof_alloc_atoms/3, xa_air_wproof_store_atoms/6, xa_air_wproof_drop_pfx/3, xa_air_wproof_vec_count/1, xa_air_wproof_atom_tail/2, xa_air_wproof_atoms_sub_p/2, xa_air_wproof_atoms_union/2, xa_air_wproof_cond_atoms/4, xa_air_wproof_eq_atom/4, xa_air_wproof_probe/3]).
+-export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7, xa_air_wproof_tbl_key/0, xa_air_wproof_tbl/1, xa_air_wproof_twin_name/1, xa_air_wproof_worker_sym_p/1, xa_air_wproof_partner/1, xa_air_wproof_k_ok_p/1, xa_air_wproof_c_ok_p/1, xa_air_wproof_ins_term/4, xa_air_wproof_canon_loop/3, xa_air_wproof_lin_canon/2, xa_air_wproof_coef/2, xa_air_wproof_solve_terms/6, xa_air_wproof_solve_at/4, xa_air_wproof_facts_and/3, xa_air_wproof_facts_sub_p/2, xa_air_wproof_facts_union/2, xa_air_wproof_pos_map/3, xa_air_wproof_solve_rel/5, xa_air_wproof_solve_rels/4, xa_air_wproof_rel_eq_p/2, xa_air_wproof_rel_mem_p/2, xa_air_wproof_rels_and/3, xa_air_wproof_rels_union/2, xa_air_wproof_named_fact/2, xa_air_wproof_named_terms/3, xa_air_wproof_subst_insts/4, xa_air_wproof_lenof_insts/7, xa_air_wproof_h_info/1, xa_air_wproof_h_eval/2, xa_air_wproof_safe_rt_p/1, xa_air_wproof_make_rt_p/1, xa_air_wproof_safe_inst_p/1, xa_air_wproof_safe_insts_p/3, xa_air_wproof_h_cond_rels/3, xa_air_wproof_edge_truth/2, xa_air_wproof_edge_rels/4, xa_air_wproof_preds_rels/7, xa_air_wproof_rels_walk/4, xa_air_wproof_h_ctor_rel/2, xa_air_wproof_ctor_rels/6, xa_air_wproof_arg_roots/3, xa_air_wproof_site_facts/6, xa_air_wproof_fn_sites/3, xa_air_wproof_entry_facts/2, xa_air_wproof_entry_sites/2, xa_air_wproof_back_id_p/6, xa_air_wproof_edges_to/3, xa_air_wproof_args_id_p/3, xa_air_wproof_fact_fits_p/2, xa_air_wproof_term_idxs/2, xa_air_wproof_idxs_fit_p/2, xa_air_wproof_fit_facts/3, xa_air_wproof_mk_twin/2, xa_air_wproof_twin_facts/1, xa_air_wproof_ninsts/1, xa_air_wproof_ninsts_loop/3, xa_air_wproof_entry/5, xa_air_wproof_trial_p/3, xa_air_wproof_loop_kernel_p/1, xa_air_wproof_has_loop_p/2, xa_air_wproof_has_call_p/2, xa_air_wproof_pick_twins/5, xa_air_wproof_w3_facts/5, xa_air_wproof_peer_ren/4, xa_air_wproof_term_idx_free_p/2, xa_air_wproof_site_key/2, xa_air_wproof_retarget/7, xa_air_wproof_wits/3, xa_air_wproof_all_sites/4, xa_air_wproof_subst_of/1, xa_air_wproof_param_alias/5, xa_air_wproof_alias_ps/4, xa_air_wproof_alias_root/5, xa_air_wproof_targets/3, xa_air_wproof_map_targets/3, xa_air_wproof_live/3, xa_air_wproof_assemble/6, xa_air_wproof_w3_cands/5, xa_air_wproof_w3_cand_sites/7, xa_air_wproof_twins_of/4, xa_air_wproof_site_lists/4, xa_air_wproof_mark_final/1, xa_air_wproof_final_chunk/1, xa_air_wproof_final_loop/3, xa_air_wproof_certify_fns/2, xa_air_wproof_certify_fns_opt/2, xa_air_wproof_claim_p/1, xa_air_wproof_params_claim_p/1, xa_air_wproof_facts_claim_p/1, xa_air_wproof_strip_facts/2, xa_air_wproof_reparam/5, xa_air_wproof_cert_facts/4, xa_air_wproof_drop_final/2, xa_air_wproof_reshape/2, xa_air_wproof_strip_ps/1, xa_air_wproof_strip_raw/1, xa_air_wproof_raw_claim_p/1, xa_air_wproof_insts_claim_p/1, xa_air_wproof_strip_insts/2, xa_air_wproof_strip_raw_loop/2, xa_air_wproof_vec_with/3, xa_air_wproof_vec_with_loop/5, xa_air_wproof_refs_cert_p/3, xa_air_wproof_refs_blks/5, xa_air_wproof_refs_insts/5, xa_air_wproof_cert_callee_p/3, xa_air_wproof_gate/2, xa_air_wproof_retarget_fn/2, xa_air_wproof_rt_blks/6, xa_air_wproof_rt_insts/7, xa_air_wproof_rt_args/2, xa_air_wproof_clause/4, xa_air_wproof_op_names/2, xa_air_wproof_seed_terms/2, xa_air_wproof_seed_cert/3, xa_air_wproof_lin_put_off/4, xa_air_wproof_lin_add_off/6, xa_air_wproof_off_ub/4, xa_air_wproof_off_ub_one/4, xa_air_wproof_vec_subtag_p/1, xa_air_wproof_l_pdefs/4, xa_air_wproof_l_pdef_ps/4, xa_air_wproof_l_edges/4, xa_air_wproof_l_edge_ops/3, xa_air_wproof_l_info/1, xa_air_wproof_fi_at/2, xa_air_wproof_fi_ws/2, xa_air_wproof_l_tag0_p/4, xa_air_wproof_l_tag0_edge_p/4, xa_air_wproof_l_bits_of_p/3, xa_air_wproof_l_def/2, xa_air_wproof_rt_name/1, xa_air_wproof_imm_p/2, xa_air_wproof_l_def_blk/2, xa_air_wproof_l_vec_p/4, xa_air_wproof_l_vec_kind_p/2, xa_air_wproof_l_subtag_edge_p/4, xa_air_wproof_l_fix_p/2, xa_air_wproof_l_fix_eds_p/3, xa_air_wproof_l_fix_def_p/1, xa_air_wproof_l_noovf_p/3, xa_air_wproof_l_noovf_at/4, xa_air_wproof_l_false_edge_p/4, xa_air_wproof_nf_add/3, xa_air_wproof_nf_scale/3, xa_air_wproof_nf_scale_ts/4, xa_air_wproof_l_eval/3, xa_air_wproof_l_ev/3, xa_air_wproof_l_iev/3, xa_air_wproof_l_eval_mul/4, xa_air_wproof_l_eval_param/3, xa_air_wproof_l_eval_eds/6, xa_air_wproof_l_ieval/3, xa_air_wproof_l_ieval_add/4, xa_air_wproof_l_ieval_mul/3, xa_air_wproof_small_nf_p/1, xa_air_wproof_small_ts_p/2, xa_air_wproof_l_cond_rels/3, xa_air_wproof_l_join_rels/3, xa_air_wproof_l_join_eds/6, xa_air_wproof_l_cmp_rels/3, xa_air_wproof_l_diff_rel/2, xa_air_wproof_l_ctor_rel/2, xa_air_wproof_clause_of/1, xa_air_wproof_drop_clause/2, xa_air_wproof_wit_facts/2, xa_air_wproof_l_site_ok_p/6, xa_air_wproof_l_site/7, xa_air_wproof_worker_call_p/3, xa_air_wproof_fn_workers/2, xa_air_wproof_calls_of/1, xa_air_wproof_attr_tail/2, xa_air_wproof_names_set/2, xa_air_wproof_l_has_sites_p/2, xa_air_wproof_l_has_blks/4, xa_air_wproof_l_has_insts/4, xa_air_wproof_l_insts/9, xa_air_wproof_l_blks/7, xa_air_wproof_l_run/3, xa_air_wproof_l_check/1, xa_air_wproof_u2_ops/4, xa_air_wproof_u2_blks/6, xa_air_wproof_u2_insts/5, xa_air_wproof_verify_fns/3, xa_air_wproof_twin_map/2, xa_air_wproof_xchk/4, xa_air_wproof_triples/4, xa_air_wproof_triples_insts/3, xa_air_wproof_verify_mod/2, xa_air_wproof_verify_xmod/3, xa_air_wproof_cert_left_p/1, xa_air_wproof_cert_in_p/1, xa_air_wproof_kf_inst_p/4, xa_air_wproof_noesc_p/5, xa_air_wproof_esc_p/3, xa_air_wproof_kf_insts_p/5, xa_air_wproof_kf_p/6, xa_air_wproof_anchors/6, xa_air_wproof_join_args/2, xa_air_wproof_nth_args/3, xa_air_wproof_def_pos/2, xa_air_wproof_dst_idx/3, xa_air_wproof_dsts_have_p/2, xa_air_wproof_ops_kf_p/5, xa_air_wproof_poss_kf_p/5, xa_air_wproof_shape_p/1, xa_air_wproof_any_shape_p/1, xa_air_wproof_cooked/2, xa_air_wproof_w_atom/3, xa_air_wproof_sym_of/2, xa_air_wproof_int_of/2, xa_air_wproof_obj_atoms/2, xa_air_wproof_alloc_atoms/3, xa_air_wproof_store_atoms/6, xa_air_wproof_drop_pfx/3, xa_air_wproof_vec_count/1, xa_air_wproof_atom_tail/2, xa_air_wproof_atoms_sub_p/2, xa_air_wproof_atoms_union/2, xa_air_wproof_cond_atoms/4, xa_air_wproof_eq_atom/4, xa_air_wproof_probe/3, xa_air_l_r1w_fx_arg_p/2, xa_air_l_r1w_fx_step/3, xa_air_l_r1w_fx_fix/5, xa_air_l_r1w_fx_run/3]).
 
 %% Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
 xa_air_h2l_tvec_kind_str(Ek) ->
@@ -5588,6 +5588,295 @@ xa_air_wproof_probe(Fi, Op, R) ->
                 end
             end
         end
+    end.
+
+%% True when operand `op` is an `'imm-i` multiple of 8 or a `'var` proven `tag0` in live set `fx`.
+xa_air_l_r1w_fx_arg_p(Op, Fx) ->
+    Tg = xa_air_v_op_tag(Op),
+    case (Tg =:= 'imm-i') of
+        true -> K = xa_air_v_op_arg1(Op),
+        (is_number(K) andalso (not is_float(K)) andalso (al_mod(K, 8) == 0));
+        false -> case (Tg =:= var) of
+            true -> maps:is_key(xa_air_v_op_arg1(Op), Fx);
+            false -> nil
+        end
+    end.
+
+%% True when `ins` may cross a call, allocation, or barrier (clearing machine `aux.fx` proofs).
+% local
+xa_air_l_r1w_fx_call_p(Ins) ->
+    O = al_str(xa_air_inst_op(Ins)),
+    case al_truthy(xa_air_l_r1w_call_ins_p(Ins)) of
+        true ->
+            ((not (O =:= "h.const")) andalso (not (O =:= "h.refine")) andalso (not (O =:= "l.alloca")));
+        false -> nil
+    end.
+
+%% True when `insts[j]` produces a machine-visible `tag0` first destination (`aux.fx`/`tag0` on both x64 and A64).
+% local
+xa_air_l_r1w_fx_def_p(Insts, J, Fx) ->
+    Ins = al_at(Insts, J),
+    Ds = xa_air_inst_dsts(Ins),
+    Op = al_str(xa_air_inst_op(Ins)),
+    As = xa_air_inst_args(Ins),
+    case (is_list(Ds) andalso Ds =/= []) of
+        true ->
+            case al_null(al_cdr(Ds)) of
+                true ->
+                    case (is_list(As) andalso As =/= []) of
+                        true ->
+                            begin
+                                Dt = al_str(xa_air_v_param_type(al_car(Ds))),
+                                A0 = al_car(As),
+                                case (Op =:= "h.const") of
+                                    true -> case (Dt =:= "val") of
+                                        true ->
+                                            case (xa_air_v_op_tag(A0) =:= 'imm-i') of
+                                                true ->
+                                                    begin
+                                                        K = xa_air_v_op_arg1(A0),
+                                                        (is_number(K) andalso
+                                                            (not is_float(K)) andalso
+                                                            (K >= -140737488355328) andalso
+                                                            (K =< 140737488355327))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                    false -> case ((Op =:= "l.val.bits") orelse (Op =:= "l.copy") orelse (Op =:= "h.refine")) of
+                                        true -> ((xa_air_v_op_tag(A0) =:= var) andalso maps:is_key(xa_air_v_op_arg1(A0), Fx));
+                                        false -> case (Op =:= "l.fix.word") of
+                                            true -> case al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(Ins), "tag0")) of
+                                                true ->
+                                                    xa_air_l_r1w_fx_arg_p(A0, Fx);
+                                                false -> nil
+                                            end;
+                                            false -> case ((not (Dt =:= "i64")) orelse (not al_pairp(al_cdr(As)))) of
+                                                true -> nil;
+                                                false -> case (Op =:= "l.shl") of
+                                                    true -> A1 = al_nth(1, As),
+                                                    case (xa_air_v_op_tag(A1) =:= 'imm-i') of
+                                                        true ->
+                                                            case al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(A1))) of
+                                                                true ->
+                                                                    ((xa_air_v_op_arg1(A1) band 63) >= 3);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                    false -> case (Op =:= "l.and") of
+                                                        true -> A1_1 = al_nth(1, As),
+                                                        case case (xa_air_v_op_tag(A1_1) =:= 'imm-i') of
+                                                            true ->
+                                                                xa_air_l_r1w_fx_arg_p(A1_1, Fx);
+                                                            false -> nil
+                                                        end of
+                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                            _ ->
+                                                                case case (xa_air_v_op_tag(A0) =:= 'imm-i') of
+                                                                    true ->
+                                                                        xa_air_l_r1w_fx_arg_p(A0, Fx);
+                                                                    false -> nil
+                                                                end of
+                                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                    _ ->
+                                                                        ((xa_air_v_op_tag(A0) =:= var) andalso
+                                                                            maps:is_key(xa_air_v_op_arg1(A0), Fx) andalso
+                                                                            (xa_air_v_op_tag(A1_1) =:= var) andalso
+                                                                            maps:is_key(xa_air_v_op_arg1(A1_1), Fx))
+                                                                end
+                                                        end;
+                                                        false -> case (Op =:= "l.mul") of
+                                                            true -> case (not al_truthy(xa_air_l_r1w_mulh_next_p(Insts, J))) of
+                                                                true ->
+                                                                    case xa_air_l_r1w_fx_arg_p(A0, Fx) of
+                                                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                                        _ ->
+                                                                            xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx)
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                            false -> case (Op =:= "l.add") of
+                                                                true -> case al_truthy(xa_air_l_r1w_fx_arg_p(A0, Fx)) of
+                                                                    true ->
+                                                                        xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx);
+                                                                    false -> nil
+                                                                end;
+                                                                false -> case (Op =:= "l.sub") of
+                                                                    true -> case (not ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso (xa_air_v_op_arg1(A0) == 0))) of
+                                                                        true ->
+                                                                            case al_truthy(xa_air_l_r1w_fx_arg_p(A0, Fx)) of
+                                                                                true ->
+                                                                                    xa_air_l_r1w_fx_arg_p(al_nth(1, As), Fx);
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                    false -> case ((Op =:= "l.or") orelse (Op =:= "l.xor")) of
+                                                                        true -> ((xa_air_v_op_tag(A0) =:= var) andalso
+                                                                            maps:is_key(xa_air_v_op_arg1(A0), Fx) andalso
+                                                                            (xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
+                                                                            maps:is_key(xa_air_v_op_arg1(al_nth(1, As)), Fx));
+                                                                        false -> nil
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins.
+xa_air_l_r1w_fx_step(Insts, J, Fx) ->
+    Ins = al_at(Insts, J),
+    case al_truthy(xa_air_l_r1w_fx_call_p(Ins)) of
+        true -> #{};
+        false -> case ((al_len(Fx) < 64) andalso al_truthy(xa_air_l_r1w_fx_def_p(Insts, J, Fx))) of
+            true -> al_put(Fx, xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))), true);
+            false -> Fx
+        end
+    end.
+
+%% Live `tag0` set at the end of `insts[j..n)` starting from `fx`.
+% local
+xa_air_l_r1w_fx_insts(Insts, J, N, Fx) ->
+    case (J >= N) of
+        true -> Fx;
+        false -> xa_air_l_r1w_fx_insts(Insts, al_wrap((J + 1)), N, xa_air_l_r1w_fx_step(Insts, J, Fx))
+    end.
+
+%% Map intersection of `tag0` set `b` against key list `ks`.
+% local
+xa_air_l_r1w_fx_inter(Ks, B, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case maps:is_key(al_car(Ks), B) of
+            true -> xa_air_l_r1w_fx_inter(al_cdr(Ks), B, al_put(Acc, al_car(Ks), true));
+            false -> xa_air_l_r1w_fx_inter(al_cdr(Ks), B, Acc)
+        end
+    end.
+
+%% Seed block 0 and every `handler` block in `blocks[b..nb)` with empty `(map)` so handler edges participate in joins.
+% local
+xa_air_l_r1w_fx_seed(Blocks, B, Nb, M) ->
+    case (B >= Nb) of
+        true -> M;
+        false ->
+            xa_air_l_r1w_fx_seed(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                case ((B =:= 0) orelse al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler"))) of
+                    true -> al_put(M, B, #{});
+                    false -> M
+                end
+            )
+    end.
+
+%% Bind destination block params `ps` from edge args `vs` using `src-fx` (dropping non-`tag0` params).
+% local
+xa_air_l_r1w_fx_bind(Ps, Vs, SrcFx, DstFx) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse (Vs =:= nil orelse Vs =:= [])) of
+        true -> DstFx;
+        false ->
+            Nm = xa_air_v_param_name(al_car(Ps)),
+            xa_air_l_r1w_fx_bind(
+                al_cdr(Ps),
+                al_cdr(Vs),
+                SrcFx,
+                case al_truthy(xa_air_l_r1w_fx_arg_p(al_car(Vs), SrcFx)) of
+                    true -> al_put(DstFx, Nm, true);
+                    false -> maps:remove(Nm, DstFx)
+                end
+            )
+    end.
+
+%% Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
+% local
+xa_air_l_r1w_fx_edges(Args, SrcFx, Blocks, Blkidx, InM, Chg) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> al_cons(InM, Chg);
+        false ->
+            A = al_car(Args),
+            Br = case (xa_air_v_op_tag(A) =:= 'blk-ref') of
+                true -> A;
+                false -> case (xa_air_v_op_tag(A) =:= 'sw-arm') of
+                    true -> al_nth(2, A);
+                    false -> nil
+                end
+            end,
+            Bi = case (Br =:= nil orelse Br =:= []) of
+                true -> nil;
+                false -> maps:get(xa_air_v_op_arg1(Br), Blkidx, nil)
+            end,
+            case ((not is_number(Bi)) orelse
+                (Bi =:= 0) orelse
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, Bi)), "handler"))) of
+                true -> xa_air_l_r1w_fx_edges(al_cdr(Args), SrcFx, Blocks, Blkidx, InM, Chg);
+                false ->
+                    Efx = xa_air_l_r1w_fx_bind(xa_air_blk_params(al_at(Blocks, Bi)), al_nth(2, Br), SrcFx, SrcFx),
+                    Old = maps:get(Bi, InM, nil),
+                    case (Old =:= nil orelse Old =:= []) of
+                        true -> xa_air_l_r1w_fx_edges(al_cdr(Args), SrcFx, Blocks, Blkidx, al_put(InM, Bi, Efx), true);
+                        false ->
+                            Jn = xa_air_l_r1w_fx_inter(maps:keys(Old), Efx, #{}),
+                            case (al_len(Jn) =:= al_len(Old)) of
+                                true -> xa_air_l_r1w_fx_edges(al_cdr(Args), SrcFx, Blocks, Blkidx, InM, Chg);
+                                false -> xa_air_l_r1w_fx_edges(al_cdr(Args), SrcFx, Blocks, Blkidx, al_put(InM, Bi, Jn), true)
+                            end
+                    end
+            end
+    end.
+
+%% One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
+% local
+xa_air_l_r1w_fx_pass(Blocks, B, Nb, Blkidx, InM, Chg) ->
+    case (B >= Nb) of
+        true -> al_cons(InM, Chg);
+        false ->
+            Bfx = maps:get(B, InM, nil),
+            case (Bfx =:= nil orelse Bfx =:= []) of
+                true -> xa_air_l_r1w_fx_pass(Blocks, al_wrap((B + 1)), Nb, Blkidx, InM, Chg);
+                false ->
+                    Blk = al_at(Blocks, B),
+                    Is = xa_air_blk_insts(Blk),
+                    Tm = xa_air_blk_term(Blk),
+                    Efx = xa_air_l_r1w_fx_insts(Is, 0, al_len(Is), Bfx),
+                    R = case (Tm =:= nil orelse Tm =:= []) of
+                        true -> al_cons(InM, Chg);
+                        false -> xa_air_l_r1w_fx_edges(xa_air_term_args(Tm), Efx, Blocks, Blkidx, InM, Chg)
+                    end,
+                    xa_air_l_r1w_fx_pass(Blocks, al_wrap((B + 1)), Nb, Blkidx, al_car(R), al_cdr(R))
+            end
+    end.
+
+%% Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
+xa_air_l_r1w_fx_fix(Blocks, Nb, Blkidx, InM, Rem) ->
+    case ((Rem =< 0) orelse (Nb > 128)) of
+        true -> #{};
+        false -> R = xa_air_l_r1w_fx_pass(Blocks, 0, Nb, Blkidx, InM, nil),
+        case al_null(al_cdr(R)) of
+            true -> al_car(R);
+            false -> xa_air_l_r1w_fx_fix(Blocks, Nb, Blkidx, al_car(R), al_wrap((Rem - 1)))
+        end
+    end.
+
+%% Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
+xa_air_l_r1w_fx_run(Blocks, Nb, Blkidx) ->
+    case (Nb > 128) of
+        true -> #{};
+        false -> xa_air_l_r1w_fx_fix(Blocks, Nb, Blkidx, xa_air_l_r1w_fx_seed(Blocks, 0, Nb, #{}), 12)
     end.
 
 %% Alien semantics helpers
