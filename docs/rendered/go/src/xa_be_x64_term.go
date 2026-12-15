@@ -5168,7 +5168,17 @@ func xaBeX64OvfDeadP(r any, xs any, ltM any, callArityM any, retMask any, fuel i
 		} else if (op == 21) {
 			return ((retMask & rb) == 0)
 		} else if (op == 9) {
-			return ((xaBeX64LvCallUseMask(nth(1, ins), callArityM) & rb) == 0)
+			if alEqual(nth(1, ins), "rt_x64_wr_slow") {
+				if (r == 10) {
+					return nil
+				} else if (r == 11) {
+					return true
+				} else {
+					return xaBeX64OvfDeadP(r, alTail(xs), ltM, callArityM, retMask, alWrap((fuel - 1)))
+				}
+			} else {
+				return ((xaBeX64LvCallUseMask(nth(1, ins), callArityM) & rb) == 0)
+			}
 		} else if (((op == 7) || (op == 8)) && alHas(ltM, nth(1, ins))) {
 			return xaBeX64OvfDeadP(r, alGet(ltM, nth(1, ins)), ltM, callArityM, retMask, alWrap((fuel - 1)))
 		} else if ((((op == 4) || (op == 15) || (op == 16) || (op == 70)) && (nth(1, ins) == r)) ||

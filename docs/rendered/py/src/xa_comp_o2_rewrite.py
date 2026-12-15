@@ -3283,20 +3283,20 @@ def xa_air_r1_lh_build_rmaps(ks, cand_m, vt, taken, rmap, pmap):
 
 # Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 # local
-def xa_air_r1_lh_scan(blocks: list[Any], b: int, nb: int, in_m, def_m, vt):
+def xa_air_r1_lh_scan(blocks: list[Any], b: int, nb: int, in_m, def_m, vt, allow_lv):
     if (b >= nb):
         return None
     else:
         blk = al_vec_ref(blocks, b)
         ps = xa_air_blk_params(blk)
         es = in_m.get(b)
-        is_lv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh")
+        is_lv = (xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh") if al_truthy(allow_lv) else None)
         if (al_num_eq(b, 0) or
             (ps is None) or
             (es is None) or
             al_eq(es, sym("sw")) or
             (not (al_truthy(is_lv) or al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header"))))):
-            return xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
+            return xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt, allow_lv)
         else:
             hnm = xa_air_blk_name(blk)
             c0 = xa_air_r1_lh_fix_slots(ps, 0, vt, {})
@@ -3306,7 +3306,7 @@ def xa_air_r1_lh_scan(blocks: list[Any], b: int, nb: int, in_m, def_m, vt):
                 rm = xa_air_r1_lh_build_rmaps(map_keys(cm), cm, vt, {}, {}, {})
                 return [b, hnm, head(rm), tail(rm)]
             else:
-                return xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
+                return xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt, allow_lv)
 
 # local
 def xa_air_r1_lh_loop(fn, rounds: int):
@@ -3319,7 +3319,9 @@ def xa_air_r1_lh_loop(fn, rounds: int):
         vt = xa_air_fn_valtbl(fn)
         in_m = xa_air_r1_collect_in(blocks, 0, nb, blkidx, {})
         def_m = xa_air_r1_defm_blks(blocks, 0, nb, {})
-        hit = xa_air_r1_lh_scan(blocks, 1, nb, in_m, def_m, vt)
+        caps = xa_air_fn_caps(fn)
+        allow_lv = (al_bool((not numberp(caps))) or al_bool(al_num_eq((caps & 512), 0)))
+        hit = xa_air_r1_lh_scan(blocks, 1, nb, in_m, def_m, vt, allow_lv)
         if (hit is None):
             return fn
         else:

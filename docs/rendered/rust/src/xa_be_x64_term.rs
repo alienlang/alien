@@ -4779,7 +4779,17 @@ fn xa_be_x64_ovf_dead_p(r: Val, xs: Val, lt_m: Val, call_arity_m: Val, ret_mask:
         } else if (op == 21) {
             ((ret_mask & rb) == 0)
         } else if (op == 9) {
-            ((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb) == 0)
+            if (nth(1, ins) == "rt_x64_wr_slow") {
+                if (r == 10) {
+                    None
+                } else if (r == 11) {
+                    true
+                } else {
+                    xa_be_x64_ovf_dead_p(r, tail(xs), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
+                }
+            } else {
+                ((xa_be_x64_lv_call_use_mask(nth(1, ins), call_arity_m) & rb) == 0)
+            }
         } else if (((op == 7) || (op == 8)) && lt_m.contains_key(nth(1, ins))) {
             xa_be_x64_ovf_dead_p(r, lt_m.get(nth(1, ins)), lt_m, call_arity_m, ret_mask, al_wrap((fuel - 1)))
         } else if ((((op == 4) || (op == 15) || (op == 16) || (op == 70)) && (nth(1, ins) == r)) ||

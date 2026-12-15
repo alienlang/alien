@@ -559,7 +559,17 @@ func xaBeX64ShRegKilledP(_ iv: Any?, _ i: Any?, _ r: Any?, _ f: Any?) -> Any? {
             } else {
                 return xaBeX64ShRegKilledP(iv, i - 1, r, f)
             }
-        } else if (op == 9 || op == 59) {
+        } else if op == 9 {
+            if nth(1, ins) == "rt_x64_wr_slow" {
+                if (r == 10 || r == 11) {
+                    return true
+                } else {
+                    return xaBeX64ShRegKilledP(iv, i - 1, r, f)
+                }
+            } else {
+                return true
+            }
+        } else if op == 59 {
             return true
         } else if (op == 76 && nth(2, ins) == r) {
             return true

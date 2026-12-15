@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -487,19 +487,51 @@ def xa_air_l_r1w_built_p(op, b, j, fn, preds):
     else:
         return None
 
-# True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-# backend fuses into a one-operand multiply that carries no fixnum proof.
-def xa_air_l_r1w_mulh_next_p(insts, j):
+# True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+# `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+# local
+def xa_air_l_r1w_mulh_pair_p(nb, a):
     return (
         (
-            lambda nx:
+            lambda na:
                 (
-                    al_equal(xa_air_inst_args(nx), xa_air_inst_args(al_vec_ref(insts, j)))
-                    if al_truthy(xa_air_l_r1w_eq2(str(xa_air_inst_op(nx)), "l.mulh", "l.umulh"))
-                    else None
+                    pairp(a) and
+                    (
+                        pairp(tail(a)) and
+                        (
+                            pairp(na) and
+                            (
+                                pairp(tail(na)) and
+                                (
+                                    (al_equal(nth(0, na), nth(0, a)) and al_equal(nth(1, na), nth(1, a))) or
+                                    (al_equal(nth(0, na), nth(1, a)) and al_equal(nth(1, na), nth(0, a)))
+                                )
+                            )
+                        )
+                    )
                 )
-        )(al_vec_ref(insts, al_wrap((j + 1))))
-        if (al_wrap((j + 1)) < al_len(insts))
+        )(xa_air_inst_args(nb))
+        if al_truthy(xa_air_l_r1w_eq2(str(xa_air_inst_op(nb)), "l.mulh", "l.umulh"))
+        else None
+    )
+
+# True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+# operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
+def xa_air_l_r1w_mulh_next_p(insts, j):
+    ins = al_vec_ref(insts, j)
+    return (
+        (
+            lambda a:
+                al_or(
+                    (
+                        xa_air_l_r1w_mulh_pair_p(al_vec_ref(insts, al_wrap((j + 1))), a)
+                        if (al_wrap((j + 1)) < al_len(insts))
+                        else None
+                    ),
+                    lambda: (xa_air_l_r1w_mulh_pair_p(al_vec_ref(insts, al_wrap((j - 1))), a) if (j > 0) else None)
+                )
+        )(xa_air_inst_args(ins))
+        if al_equal(str(xa_air_inst_op(ins)), "l.mul")
         else None
     )
 

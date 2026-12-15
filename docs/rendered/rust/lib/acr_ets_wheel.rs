@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -215,20 +215,34 @@ pub mod acr_ets_wheel {
         al_wrap(((m & 4294967295) - 4))
     }
 
-    /// Return the exact expiration tick stored for node nid.
-    pub fn wheel_node_exp(w: &[i64], nid: i64) -> i64 {
-        al_vec_ref(w, node_base(nid))
+    /// True iff nid is an allocated node index in [0, plen).
+    // local
+    fn valid_nid_p(w: &[i64], nid: i64) -> bool {
+        ((nid >= 0) && (nid < al_vec_ref(w, w_off_plen())))
     }
 
-    /// Return the hash-table slot back-pointer stored for node nid.
+    /// Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
+    pub fn wheel_node_exp(w: &[i64], nid: i64) -> i64 {
+        if al_truthy(&(valid_nid_p(w, nid))) {
+            al_vec_ref(w, node_base(nid))
+        } else {
+            0
+        }
+    }
+
+    /// Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
     pub fn wheel_node_ht(w: &[i64], nid: i64) -> i64 {
-        meta_ht(al_vec_ref(w, al_wrap((node_base(nid) + 3))))
+        if al_truthy(&(valid_nid_p(w, nid))) {
+            meta_ht(al_vec_ref(w, al_wrap((node_base(nid) + 3))))
+        } else {
+            -1
+        }
     }
 
     /// Update only the hash-table slot back-pointer of node nid after a shift or rehash.
     // !unique: w: !i64-vec, -> !i64-vec
     pub fn wheel_set_ht(w: Vec<i64>, nid: i64, new_ht: i64) -> Vec<i64> {
-        if (nid < 0) {
+        if (!(al_truthy(&(valid_nid_p(&w, nid))))) {
             w
         } else {
             let off = al_wrap((node_base(nid) + 3));
@@ -405,7 +419,7 @@ pub mod acr_ets_wheel {
     pub fn wheel_schedule(w: Vec<i64>, old_nid: i64, ht: i64, exp: i64) -> Vec<i64> {
         let cur = al_vec_ref(w, w_off_cur());
         let bkt = bucket_for(cur, exp);
-        let obkt = if (old_nid >= 0) {
+        let obkt = if al_truthy(&(valid_nid_p(&w, old_nid))) {
             meta_bkt(al_vec_ref(w, al_wrap((node_base(old_nid) + 3))))
         } else {
             w_bkt_none()
@@ -428,10 +442,10 @@ pub mod acr_ets_wheel {
         }
     }
 
-    /// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
+    /// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
     // !unique: w: !i64-vec, -> !i64-vec
     pub fn wheel_cancel(w: Vec<i64>, nid: i64) -> Vec<i64> {
-        if (nid < 0) {
+        if (!(al_truthy(&(valid_nid_p(&w, nid))))) {
             w
         } else {
             let bkt = meta_bkt(al_vec_ref(w, al_wrap((node_base(nid) + 3))));

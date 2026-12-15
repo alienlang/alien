@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -771,18 +771,44 @@ func xaAirLR1wBuiltP(op any, b any, j any, fn any, preds any) any {
 	}
 }
 
-// True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-// backend fuses into a one-operand multiply that carries no fixnum proof.
-func xaAirLR1wMulhNextP(insts any, j any) any {
+// True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+// `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+// local
+func xaAirLR1wMulhPairP(nb any, a any) any {
 	return alAnd(
-		(alWrap((j + 1)) < alLen(insts)),
+		xaAirLR1wEq2(alStr(xaAirInstOp(nb)), "l.mulh", "l.umulh"),
 		func() any {
 			return func() any {
-				nx := alVecRef(insts, alWrap((j + 1)))
-				return alAnd(
-					xaAirLR1wEq2(alStr(xaAirInstOp(nx)), "l.mulh", "l.umulh"),
+				na := xaAirInstArgs(nb)
+				return (pairp(a) &&
+					pairp(alTail(a)) &&
+					pairp(na) &&
+					pairp(alTail(na)) &&
+					((alEqual(nth(0, na), nth(0, a)) && alEqual(nth(1, na), nth(1, a))) ||
+						(alEqual(nth(0, na), nth(1, a)) && alEqual(nth(1, na), nth(0, a)))))
+			}()
+		},
+	)
+}
+
+// True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+// operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
+func xaAirLR1wMulhNextP(insts any, j any) any {
+	ins := alVecRef(insts, j)
+	return alAnd(
+		alEqual(alStr(xaAirInstOp(ins)), "l.mul"),
+		func() any {
+			return func() any {
+				a := xaAirInstArgs(ins)
+				return alOr(
+					alAnd(
+						(alWrap((j + 1)) < alLen(insts)),
+						func() any {
+							return xaAirLR1wMulhPairP(alVecRef(insts, alWrap((j + 1))), a)
+						},
+					),
 					func() any {
-						return alEqual(xaAirInstArgs(nx), xaAirInstArgs(alVecRef(insts, j)))
+						return alAnd((j > 0), func() any { return xaAirLR1wMulhPairP(alVecRef(insts, alWrap((j - 1))), a) })
 					},
 				)
 			}()

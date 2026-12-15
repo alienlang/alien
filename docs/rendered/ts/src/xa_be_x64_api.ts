@@ -762,7 +762,17 @@ export function xaBeX64ShRegKilledP(iv: unknown, i: unknown, r: unknown, f: unkn
       } else {
         return xaBeX64ShRegKilledP(iv, al_wrap((i - 1n)), r, f);
       }
-    } else if (((op === 9n) || (op === 59n))) {
+    } else if ((op === 9n)) {
+      if (al_equal(nth(1n, ins), "rt_x64_wr_slow")) {
+        if (((r === 10n) || (r === 11n))) {
+          return true;
+        } else {
+          return xaBeX64ShRegKilledP(iv, al_wrap((i - 1n)), r, f);
+        }
+      } else {
+        return true;
+      }
+    } else if ((op === 59n)) {
       return true;
     } else if (((op === 76n) && (nth(2n, ins) === r))) {
       return true;

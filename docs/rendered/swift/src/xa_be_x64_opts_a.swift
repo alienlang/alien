@@ -29,6 +29,8 @@ func xaBeX64LvCallUseMask(_ tgt: Any?, _ callArityM: Any?) -> Any? {
     let arity = (callArityM == nil ? nil : callArityM[tgt])
     if (tgt == "rt_tail_guard_chk" || tgt == "rt_tail_guard") {
         return 65535
+    } else if tgt == "rt_x64_wr_slow" {
+        return 1040
     } else if (tgt == "rt_call_clo" || tgt == "rt_call_clo_vec") {
         return 13556
     } else if arity != nil {
@@ -132,6 +134,8 @@ func xaBeX64LvStep(_ ins: Any?, _ live: Any?, _ lblToBid: Any?, _ liveInM: Any?,
         let tgt = cadr(ins)
         if tgt == "rt_tail_guard_chk" {
             return 65535
+        } else if tgt == "rt_x64_wr_slow" {
+            return (live & 62463) | 1040
         } else {
             return (live & 61496) | (49160 | xaBeX64LvCallUseMask(tgt, callArityM))
         }
@@ -253,6 +257,8 @@ func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Any?, _ k: Any?, _ callArityM: Any?) 
             let tgt = cadr(ins)
             if tgt == "rt_tail_guard_chk" {
                 return xaBeX64LvBodyUd(rem, 65535, k | 65536, callArityM)
+            } else if tgt == "rt_x64_wr_slow" {
+                return xaBeX64LvBodyUd(rem, (u & 62463) | 1040, k | 68608, callArityM)
             } else {
                 return xaBeX64LvBodyUd(
                     rem,

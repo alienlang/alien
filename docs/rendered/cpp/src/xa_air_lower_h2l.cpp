@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 236 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1185,18 +1185,51 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-/// backend fuses into a one-operand multiply that carries no fixnum proof.
-[[nodiscard]] AlVal xa_air_l_r1w_mulh_next_p(auto insts, auto j) {
+/// True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+/// `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+// local
+[[nodiscard]] AlVal xa_air_l_r1w_mulh_pair_p(auto nb, auto a) {
   return al_and(
-    (al_fx_add(j, int64_t{1}) < al_len(insts)),
+    xa_air_l_r1w_eq2(al_str(xa_air_inst_op(nb)), "l.mulh", "l.umulh"),
     [&]() -> AlVal {
       return [&]() -> AlVal {
-        const auto nx = al_vec_ref(insts, al_fx_add(j, int64_t{1}));
-        return al_and(
-          xa_air_l_r1w_eq2(al_str(xa_air_inst_op(nx)), "l.mulh", "l.umulh"),
+        const auto na = xa_air_inst_args(nb);
+        return (al_is_pair(a) &&
+          al_is_pair(al_tail(a)) &&
+          al_is_pair(na) &&
+          al_is_pair(al_tail(na)) &&
+          ((al_equal(al_nth(int64_t{0}, na), al_nth(int64_t{0}, a)) &&
+              al_equal(al_nth(int64_t{1}, na), al_nth(int64_t{1}, a))) ||
+            (al_equal(al_nth(int64_t{0}, na), al_nth(int64_t{1}, a)) &&
+              al_equal(al_nth(int64_t{1}, na), al_nth(int64_t{0}, a)))));
+      }();
+    }
+  );
+}
+
+/// True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+/// operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
+[[nodiscard]] AlVal xa_air_l_r1w_mulh_next_p(auto insts, auto j) {
+  const auto ins = al_vec_ref(insts, j);
+  return al_and(
+    al_equal(al_str(xa_air_inst_op(ins)), "l.mul"),
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        const auto a = xa_air_inst_args(ins);
+        return al_or(
+          al_and(
+            (al_fx_add(j, int64_t{1}) < al_len(insts)),
+            [&]() -> AlVal {
+              return xa_air_l_r1w_mulh_pair_p(al_vec_ref(insts, al_fx_add(j, int64_t{1})), a);
+            }
+          ),
           [&]() -> AlVal {
-            return al_equal(xa_air_inst_args(nx), xa_air_inst_args(al_vec_ref(insts, j)));
+            return al_and(
+              (j > int64_t{0}),
+              [&]() -> AlVal {
+                return xa_air_l_r1w_mulh_pair_p(al_vec_ref(insts, al_fx_sub(j, int64_t{1})), a);
+              }
+            );
           }
         );
       }();

@@ -3830,20 +3830,20 @@ private func xaAirR1LhBuildRmaps(_ ks: Any?, _ candM: Any?, _ vt: Any?, _ taken:
 }
 
 /// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
-private func xaAirR1LhScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ inM: Any?, _ defM: Any?, _ vt: Any?) -> Any? {
+private func xaAirR1LhScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ inM: Any?, _ defM: Any?, _ vt: Any?, _ allowLv: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
         let blk = blocks[Int(b)]
         let ps = xaAirBlkParams(blk)
         let es = inM[b]
-        let isLv = xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")
+        let isLv = (allowLv != nil && (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")) != nil)
         if (b == 0 ||
             ps == nil ||
             es == nil ||
             es == "sw" ||
             !(isLv != nil || (xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header")) != nil)) {
-            return xaAirR1LhScan(blocks, b + 1, nb, inM, defM, vt)
+            return xaAirR1LhScan(blocks, b + 1, nb, inM, defM, vt, allowLv)
         } else {
             let hnm = xaAirBlkName(blk)
             let c0 = xaAirR1LhFixSlots(ps, 0, vt, [:])
@@ -3853,7 +3853,7 @@ private func xaAirR1LhScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ inM: Any?
                 let rm = xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, [:], [:], [:])
                 return [b, hnm, rm.0, rm.1]
             } else {
-                return xaAirR1LhScan(blocks, b + 1, nb, inM, defM, vt)
+                return xaAirR1LhScan(blocks, b + 1, nb, inM, defM, vt, allowLv)
             }
         }
     }
@@ -3869,7 +3869,9 @@ private func xaAirR1LhLoop(_ fn: Any?, _ rounds: Int64) -> Any? {
         let vt = xaAirFnValtbl(fn)
         let inM = xaAirR1CollectIn(blocks, 0, nb, blkidx, [:])
         let defM = xaAirR1DefmBlks(blocks, 0, nb, [:])
-        let hit = xaAirR1LhScan(blocks, 1, nb, inM, defM, vt)
+        let caps = xaAirFnCaps(fn)
+        let allowLv = (!numberp(caps) || (caps & 512) == 0)
+        let hit = xaAirR1LhScan(blocks, 1, nb, inM, defM, vt, allowLv)
         if hit == nil {
             return fn
         } else {
