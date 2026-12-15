@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -125,6 +125,8 @@ def xa_be_leaf_ub_step(ref, step):
         return xa_be_leaf_rw_r13(ref0, a)
     elif al_eq(rule, sym("r14")):
         return xa_be_leaf_rw_r14(ref0, a)
+    elif al_eq(rule, sym("r15")):
+        return xa_be_leaf_rw_r15(ref0, a)
     else:
         return sym("fail")
 
@@ -827,9 +829,10 @@ def xa_be_leaf_ub_rounds(s, r, cap, prev_ir):
     else:
         return xa_be_leaf_ub_rounds(s2, al_wrap((r + 1)), cap, cur_ir)
 
-# Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, the
-# untagging passes (R11p, R12, R13), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`,
-# `u32` stripping / witnessed `nz`, and dead-code removal.
+# Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
+# select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+# variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
+# witnessed `nz`, and dead-code removal.
 def xa_be_leaf_ub_finish(s, f, used_nc):
     sm = (
         xa_be_leaf_ub_merge(s, f, 16)
@@ -839,7 +842,8 @@ def xa_be_leaf_ub_finish(s, f, used_nc):
     s0 = xa_be_leaf_ub_warm([xa_be_leaf_rw_dirty(map_put(nth(0, sm), "round", f)), nth(1, sm), None, nth(3, sm)])
     s0r = [xa_be_leaf_rw_r6_seed(nth(0, s0)), nth(1, s0), nth(2, s0), nth(3, s0)]
     s1 = xa_be_leaf_ub_try_each_capped(s0r, f, sym("r6"), xa_be_leaf_ub_blks_by_top(nth(0, s0r), (nth(0, s0r)).get("order"), "ret"))
-    s2 = xa_be_leaf_ub_try(s1, [f, sym("r6final")])
+    s2r = xa_be_leaf_ub_try(s1, [f, sym("r6final")])
+    s2 = xa_be_leaf_ub_r15_pass(s2r, f)
     if al_truthy((nth(0, s2)).get("no-untag")):
         return xa_be_leaf_ub_finish_tail(s2, f)
     elif al_truthy((nth(0, s2)).get("no-loopraw")):
@@ -860,6 +864,17 @@ def xa_be_leaf_ub_finish_loopraw(s2, f, used_nc):
         return xa_be_leaf_ub_finish_tail(s2, f)
     else:
         return xa_be_leaf_ub_finish_variants(s2, s1p, f, used_nc)
+
+# R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
+# budget; the result carries s2's remaining budget unchanged.
+def xa_be_leaf_ub_r15_pass(s2, f):
+    cs = xa_be_leaf_ub_insts_where(nth(0, s2), (nth(0, s2)).get("order"), ["l.select"], None, None)
+    r = (
+        s2
+        if (cs is None)
+        else xa_be_leaf_ub_try_each([nth(0, s2), nth(1, s2), nth(2, s2), xa_list_len(cs)], f, sym("r15"), cs)
+    )
+    return [nth(0, r), nth(1, r), nth(2, r), nth(3, s2)]
 
 # True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R12, R13 or R14
 # candidates), so both variants would complete exactly as the tail on s2 (a search-side shortcut; the replay replays

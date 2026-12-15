@@ -1009,6 +1009,9 @@
     (reverse acc)
     (xa-be-leaf-st-relabel-all-acc (cdr sc) from to
       (cons (if (eq (nth 1 (car sc)) from) (cons (nth 0 (car sc)) (cons to (cdr (cdr (car sc))))) (car sc)) acc))))
+;; Script sc without any step of rule.
+(def xa-be-leaf-st-drop-rule (sc rule acc)
+  (cond ((null sc) (reverse acc)) ((eq (nth 1 (car sc)) rule) (xa-be-leaf-st-drop-rule (cdr sc) rule acc)) (t (xa-be-leaf-st-drop-rule (cdr sc) rule (cons (car sc) acc)))))
 ;; Validator results of script sc with each step of rule dropped in turn (positions from k).
 (def xa-be-leaf-st-drop-each (src cps lfn sc rule k acc)
   (cond ((fx>= k (xa-list-len sc)) (reverse acc))
@@ -1018,6 +1021,214 @@
 ;; Rule of the newest R12, R12g or R12w step of the newest-first script rs, or nil.
 (def xa-be-leaf-st-last-r12 (rs)
   (cond ((null rs) nil) ((member (nth 1 (car rs)) '(R12 R12g R12w)) (nth 1 (car rs))) (t (xa-be-leaf-st-last-r12 (cdr rs)))))
+;; R15 unit fixture: raw 0/1 selects over byte-range compares (range pairs in every bound form, decoys) and
+;; eq/ne tests of 0/1 values.
+(def xa-be-leaf-st-r15-src ()
+  (xa-be-leaf-fx-mod
+    (list
+      "  (func lb ((x val)) -> (val)"
+      "    (attrs (effects read))"
+      "    (block entry ((x val))"
+      "      (= (w i64) (l.val.bits x))"
+      "      (= (cl b1) (l.ge w (i 48)))"
+      "      (= (ch b1) (l.le w (i 57)))"
+      "      (= (cl1 b1) (l.ge w (i 48)))"
+      "      (= (ch1 b1) (l.le w (i 57)))"
+      "      (= (s1 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (s1b i64) (l.select ch1 (i 1) (i 0)))"
+      "      (= (r1 i64) (l.select cl1 s1b (i 0)))"
+      "      (= (z1 i64) (l.select cl (i 18446744073709551617) (i 0)))"
+      "      (= (d1 i64) (l.select cl (i 0) (i 1)))"
+      "      (= (cl2 b1) (l.ge w (i 48)))"
+      "      (= (ch2 b1) (l.le w (i 57)))"
+      "      (= (s2 i64) (l.select cl2 (i 1) (i 0)))"
+      "      (= (r2 i64) (l.select ch2 s2 (i 0)))"
+      "      (= (ga b1) (l.gt w (i 47)))"
+      "      (= (gb b1) (l.lt w (i 58)))"
+      "      (= (s3 i64) (l.select gb (i 1) (i 0)))"
+      "      (= (r3 i64) (l.select ga s3 (i 0)))"
+      "      (= (ia b1) (l.le (i 48) w))"
+      "      (= (ib b1) (l.ge (i 57) w))"
+      "      (= (s4 i64) (l.select ib (i 1) (i 0)))"
+      "      (= (r4 i64) (l.select ia s4 (i 0)))"
+      "      (= (ka b1) (l.ge w (i 60)))"
+      "      (= (kb b1) (l.le w (i 50)))"
+      "      (= (s5 i64) (l.select kb (i 1) (i 0)))"
+      "      (= (r5 i64) (l.select ka s5 (i 0)))"
+      "      (= (w2 i64) (l.add w (i 1)))"
+      "      (= (kc b1) (l.le w2 (i 57)))"
+      "      (= (s6 i64) (l.select kc (i 1) (i 0)))"
+      "      (= (r6 i64) (l.select cl s6 (i 0)))"
+      "      (= (s7 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (r7 i64) (l.select cl s7 (i 0)))"
+      "      (= (u7 i64) (l.add s7 (i 1)))"
+      "      (= (ua b1) (l.uge w (i 48)))"
+      "      (= (s8 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (r8 i64) (l.select ua s8 (i 0)))"
+      "      (= (fa b1) (l.ge w (i -9223372036854775808)))"
+      "      (= (fb b1) (l.le w (i 9223372036854775807)))"
+      "      (= (fa9 b1) (l.ge w (i -9223372036854775808)))"
+      "      (= (fb9 b1) (l.le w (i 9223372036854775807)))"
+      "      (= (s9 i64) (l.select fb9 (i 1) (i 0)))"
+      "      (= (r9 i64) (l.select fa9 s9 (i 0)))"
+      "      (= (xa b1) (l.gt w (i 9223372036854775807)))"
+      "      (= (s10 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (r10 i64) (l.select xa s10 (i 0)))"
+      "      (= (s11 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (e1 b1) (l.eq s11 (i 0)))"
+      "      (= (q1 i64) (l.select e1 w (i 5)))"
+      "      (= (s12 i64) (l.select cl (i 1) (i 0)))"
+      "      (= (e2 b1) (l.ne (i 0) s12))"
+      "      (= (q2 i64) (l.select e2 w (i 5)))"
+      "      (= (s13 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (e3 b1) (l.eq s13 (i 0)))"
+      "      (= (q3 i64) (l.select e3 w (i 5)))"
+      "      (= (u13 i64) (l.add s13 (i 1)))"
+      "      (= (s14 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (e4 b1) (l.eq s14 (i 0)))"
+      "      (= (q4 i64) (l.select e4 w (i 5)))"
+      "      (= (q4b i64) (l.select e4 w (i 6)))"
+      "      (= (s15 i64) (l.select ch (i 2) (i 0)))"
+      "      (= (e5 b1) (l.eq s15 (i 0)))"
+      "      (= (q5 i64) (l.select e5 w (i 5)))"
+      "      (= (t32 i32) (l.trunc (type i32) w))"
+      "      (= (c32 b1) (l.ge t32 (i 48)))"
+      "      (= (s16 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (r16 i64) (l.select c32 s16 (i 0)))"
+      "      (= (z0 b1) (l.ge w (i 0)))"
+      "      (= (s17 i64) (l.select ch (i 1) (i 0)))"
+      "      (= (r17 i64) (l.select z0 s17 (i 0)))"
+      "      (= (e48 b1) (l.le w (i 48)))"
+      "      (= (cl18 b1) (l.ge w (i 48)))"
+      "      (= (s18 i64) (l.select e48 (i 1) (i 0)))"
+      "      (= (r18 i64) (l.select cl18 s18 (i 0)))"
+      "      (= (gm b1) (l.gt w (i 9223372036854775806)))"
+      "      (= (fb19 b1) (l.le w (i 9223372036854775807)))"
+      "      (= (s19 i64) (l.select fb19 (i 1) (i 0)))"
+      "      (= (r19 i64) (l.select gm s19 (i 0)))"
+      "      (= (lm b1) (l.lt w (i -9223372036854775808)))"
+      "      (= (s20 i64) (l.select lm (i 1) (i 0)))"
+      "      (= (r20 i64) (l.select fa s20 (i 0)))"
+      "      (= (lm1 b1) (l.lt w (i -9223372036854775807)))"
+      "      (= (s21 i64) (l.select lm1 (i 1) (i 0)))"
+      "      (= (fa21 b1) (l.ge w (i -9223372036854775808)))"
+      "      (= (r21 i64) (l.select fa21 s21 (i 0)))"
+      "      (= (g50 b1) (l.gt w (i 50)))"
+      "      (= (s22 i64) (l.select g50 (i 1) (i 0)))"
+      "      (= (r22 i64) (l.select cl s22 (i 0)))"
+      "      (= (si i32) (l.select ch (i 1) (i 0)))"
+      "      (= (un b1) (l.ge w (i 18446744073709551568)))"
+      "      (= (ch23 b1) (l.le w (i 57)))"
+      "      (= (s23 i64) (l.select ch23 (i 1) (i 0)))"
+      "      (= (r23 i64) (l.select un s23 (i 0)))"
+      "      (= (cl24 b1) (l.ge w (i 48)))"
+      "      (= (ch24 b1) (l.le w (i 57)))"
+      "      (= (s24 i64) (l.zext (type i64) ch24))"
+      "      (= (r24 i64) (l.select cl24 s24 (i 0)))"
+      "      (= (tz i64) (l.zext (type i64) ch))"
+      "      (= (e6 b1) (l.eq (i 0) tz))"
+      "      (= (q6 i64) (l.select e6 w (i 5)))"
+      "      (= (tz2 i64) (l.zext (type i64) cl))"
+      "      (= (e7 b1) (l.eq tz2 (i 18446744073709551616)))"
+      "      (= (q7 i64) (l.select e7 w (i 5)))"
+      "      (= (cm1 b1) (l.ge w (i 30)))"
+      "      (= (cm2 b1) (l.le w (i 40)))"
+      "      (= (s25 i64) (l.select cm2 (i 1) (i 0)))"
+      "      (= (r25 i64) (l.select cm1 s25 (i 0)))"
+      "      (= (u25 i64) (l.select cm1 w (i 0)))"
+      "      (= (v25 i64) (l.select cm2 w (i 0)))"
+      "      (= (cm3 b1) (l.ge w (i 31)))"
+      "      (= (cm4 b1) (l.le w (i 41)))"
+      "      (= (s26 i64) (l.select cm4 (i 1) (i 0)))"
+      "      (= (r26 i64) (l.select cm3 s26 (i 0)))"
+      "      (= (v26 i64) (l.select cm4 w (i 0)))"
+      "      (ret x)))")))
+;; R15 on nm of the R15 fixture: `(def-of-nm def-of-its-b1-operand def-of-that-b1's-first-operand)` (defs via
+;; `xa-be-leaf-stc-w4g-def`, nil past a non-variable), or 'fail.
+(def xa-be-leaf-st-r15 (nm)
+  (let ((r (xa-be-leaf-rw-r15 (xa-be-leaf-stc-w4g-ref (xa-be-leaf-st-r15-src) '(("x" . "i64"))) nm)))
+    (if (eq r 'fail)
+      'fail
+      (let* ((d (xa-be-leaf-stc-w4g-def r nm)) (o (xa-be-leaf-st-r15-v d r)) (od (if o (xa-be-leaf-stc-w4g-def r o) nil))
+             (o2 (xa-be-leaf-st-r15-v od r)))
+        (list d od (if o2 (xa-be-leaf-stc-w4g-def r o2) nil))))))
+;; The name of the last `b1` variable operand of def d (`(op args)`) in r, else nil.
+(def xa-be-leaf-st-r15-v (d r) (if (pairp d) (xa-be-leaf-st-r15-va (reverse (nth 1 d)) r) nil))
+(def xa-be-leaf-st-r15-va (as r)
+  (cond ((null as) nil)
+        ((and (pairp (car as)) (eq (car (car as)) 'var) (equal (xa-be-leaf-rw-ty r (nth 1 (car as))) "b1")) (nth 1 (car as)))
+        ((and (pairp (car as)) (eq (car (car as)) 'var) (fx>= (string-find (nth 1 (car as)) "_rca" 0) 0)) (nth 1 (car as)))
+        (t (xa-be-leaf-st-r15-va (cdr as) r))))
+;; Expected R15 range output for nm: the zext of `ule (sub w lo) span` (fresh names from nm).
+(def xa-be-leaf-st-r15-exp (nm lo span)
+  (list (list "l.zext" (list (list 'imm-type "i64") (list 'var (cat nm "_rck__lf1"))))
+        (list "l.ule" (list (list 'var (cat nm "_rca__lf0")) (list 'imm-i span)))
+        (list "l.sub" (list (list 'var "w") (list 'imm-i lo)))))
+;; R15 unit cases: the 0/1 zext, range pairs in every bound form, the full signed range, eq/ne swaps, and decoys.
+(def xa-be-leaf-st-r15-cases ()
+  (list
+    (list "r15-01-select-zext" (car (xa-be-leaf-st-r15 "s1")) '("l.zext" ((imm-type "i64") (var "ch"))))
+    (list "r15-01-word-normalized-one" (car (xa-be-leaf-st-r15 "z1")) '("l.zext" ((imm-type "i64") (var "cl"))))
+    (list "r15-10-select-declines" (xa-be-leaf-st-r15 "d1") 'fail)
+    (list "r15-range-lo-first" (xa-be-leaf-st-r15 "r1") (xa-be-leaf-st-r15-exp "r1" 48 9))
+    (list "r15-range-hi-first" (xa-be-leaf-st-r15 "r2") (xa-be-leaf-st-r15-exp "r2" 48 9))
+    (list "r15-range-strict-bounds" (xa-be-leaf-st-r15 "r3") (xa-be-leaf-st-r15-exp "r3" 48 9))
+    (list "r15-range-imm-left" (xa-be-leaf-st-r15 "r4") (xa-be-leaf-st-r15-exp "r4" 48 9))
+    (list "r15-range-empty-declines" (xa-be-leaf-st-r15 "r5") 'fail)
+    (list "r15-range-different-x-declines" (xa-be-leaf-st-r15 "r6") 'fail)
+    (list "r15-range-multi-use-01-declines" (xa-be-leaf-st-r15 "r7") 'fail)
+    (list "r15-range-unsigned-bound-declines" (xa-be-leaf-st-r15 "r8") 'fail)
+    (list "r15-range-full-signed" (xa-be-leaf-st-r15 "r9") (xa-be-leaf-st-r15-exp "r9" -9223372036854775808 -1))
+    (list "r15-range-exclusive-past-max-declines" (xa-be-leaf-st-r15 "r10") 'fail)
+    (list "r15-eqz-swaps-arms" (car (xa-be-leaf-st-r15 "q1")) '("l.select" ((var "ch") (imm-i 5) (var "w"))))
+    (list "r15-nez-keeps-arms" (car (xa-be-leaf-st-r15 "q2")) '("l.select" ((var "cl") (var "w") (imm-i 5))))
+    (list "r15-eqz-multi-use-01-declines" (xa-be-leaf-st-r15 "q3") 'fail)
+    (list "r15-eqz-multi-use-test-declines" (xa-be-leaf-st-r15 "q4") 'fail)
+    (list "r15-eqz-non-01-declines" (xa-be-leaf-st-r15 "q5") 'fail)
+    (list "r15-range-i32-bound-declines" (xa-be-leaf-st-r15 "r16") 'fail)
+    (list "r15-not-a-select-declines" (xa-be-leaf-st-r15 "w") 'fail)
+    (list "r15-range-lo-zero-single-compare" (xa-be-leaf-st-r15 "r17")
+      (list '("l.zext" ((imm-type "i64") (var "r17_rck__lf1"))) '("l.ule" ((var "w") (imm-i 57))) nil))
+    (list "r15-range-lo-equals-hi" (xa-be-leaf-st-r15 "r18") (xa-be-leaf-st-r15-exp "r18" 48 0))
+    (list "r15-range-gt-smax-minus-one" (xa-be-leaf-st-r15 "r19") (xa-be-leaf-st-r15-exp "r19" 9223372036854775807 0))
+    (list "r15-range-lt-smin-declines" (xa-be-leaf-st-r15 "r20") 'fail)
+    (list "r15-range-lt-smin-plus-one" (xa-be-leaf-st-r15 "r21") (xa-be-leaf-st-r15-exp "r21" -9223372036854775808 0))
+    (list "r15-range-two-lower-bounds-declines" (xa-be-leaf-st-r15 "r22") 'fail)
+    (list "r15-i32-select-declines" (xa-be-leaf-st-r15 "si") 'fail)
+    (list "r15-range-unnormalized-bound" (xa-be-leaf-st-r15 "r23") (xa-be-leaf-st-r15-exp "r23" -48 105))
+    (list "r15-range-zext-01" (xa-be-leaf-st-r15 "r24") (xa-be-leaf-st-r15-exp "r24" 48 9))
+    (list "r15-eqz-imm-left-zext" (car (xa-be-leaf-st-r15 "q6")) '("l.select" ((var "ch") (imm-i 5) (var "w"))))
+    (list "r15-eqz-unnormalized-zero" (car (xa-be-leaf-st-r15 "q7")) '("l.select" ((var "cl") (imm-i 5) (var "w"))))
+    (list "r15-range-both-bounds-live-declines" (xa-be-leaf-st-r15 "r25") 'fail)
+    (list "r15-range-one-bound-dies" (xa-be-leaf-st-r15 "r26") (xa-be-leaf-st-r15-exp "r26" 31 10))
+    (list "r15-unknown-name-declines" (xa-be-leaf-st-r15 "nope") 'fail)))
+;; R15 on the `w4h-digits` kernel through the full pipeline: applied, range folded, validated, forged scripts rejected,
+;; Tier 1 on x86-64 and AArch64.
+(def xa-be-leaf-st-r15-pipe-cases ()
+  (let* ((dg (xa-be-leaf-fx-w4h-digits)) (dc '(("p" . "c-ptr") ("n" . "i32")))
+         (u (xa-be-leaf-st-unify dg dc "i64")) (sc (if u (nth 2 u) nil)) (k15 (xa-be-leaf-stc-w4g-pos sc 'R15 0)))
+    (list
+      (list "digits-r15-applied" (and u (not (null (member "r15" (xa-be-leaf-st-rules sc))))) t)
+      (list "digits-r15-range-folded" (and u (xa-be-leaf-st-mentions-p (nth 1 u) "(i 57)")) nil)
+      (list "digits-r15-validates" (and u (xa-be-leaf-st-val dg dc "i64" (nth 1 u) sc)) t)
+      (list "digits-r15-all-steps-dropped-rejects" (and u k15 (xa-be-leaf-st-val dg dc "i64" (nth 1 u) (xa-be-leaf-st-drop-rule sc 'R15 nil))) nil)
+      (list "digits-r15-some-dropped-step-is-load-bearing" (and u (not (null (member nil (xa-be-leaf-st-drop-each dg dc (nth 1 u) sc 'R15 0 nil))))) t)
+      (list "digits-r15-mutated-span-rejects" (and u (xa-be-leaf-st-val dg dc "i64" (xa-be-leaf-st-mutate-span (nth 1 u)) sc)) nil)
+      (list "digits-r15-mutation-applied" (and u (not (equal (xa-air-print-fn (nth 1 u)) (xa-air-print-fn (xa-be-leaf-st-mutate-span (nth 1 u)))))) t)
+      (list "digits-r15-forged-on-param-rejects"
+        (and u (xa-be-leaf-st-val dg dc "i64" (nth 1 u) (xa-append-fast sc (list (list (nth 0 (car (reverse sc))) 'R15 "p"))))) nil)
+      (list "digits-r15-x64-driver-tier1" (xa-be-leaf-st-drv-tier dg dc "x86-64") 1)
+      (list "digits-r15-win64-driver-tier1" (xa-be-leaf-st-drv-tier dg dc "win64") 1)
+      (list "digits-r15-a64-driver-tier1" (xa-be-leaf-st-drv-tier dg dc "aarch64") 1))))
+;; The clone f with the span immediate of its first `l.ule` range check changed from 9 to 10 (a mutated clone the
+;; validator must reject against the unmodified script).
+(def xa-be-leaf-st-mutate-span (f)
+  (let* ((t (xa-air-print-fn f)) (i (string-find t "l.ule" 0)) (j (if (fx>= i 0) (string-find t "(i 9)" i) -1)))
+    (if (fx< j 0) f (xa-be-leaf-st-fn (xa-be-leaf-fx-mod (list (cat (sub t 0 j) "(i 10)" (sub t (fx+ j 5) (len t))))) ""))))
+;; Tier of the full leaf driver's clone of src (C params cps, return i64) on isa, 0 when it declines.
+(def xa-be-leaf-st-drv-tier (src cps isa)
+  (let ((c (xa-be-leaf-st-drv src cps "i64" isa nil))) (if (vecp c) (vec-ref c 3) 0)))
+
 ;; Full leaf driver result for fixture src exported as "t" on isa ("x86-64", "win64" or "aarch64"), and with base t the
 ;; driver's base-variant-only result (the comparison clone of `xa-be-leaf-pick-loopraw`).
 (def xa-be-leaf-st-drv (src cps cret isa base)
@@ -1195,6 +1406,6 @@
                            (xa-append-fast (xa-be-leaf-st-div-r2-cases)
                              (xa-append-fast (xa-be-leaf-st-div-r3-cases)
                                (xa-append-fast (xa-be-leaf-st-cap-cases)
-                                 (xa-append-fast (xa-be-leaf-st-misc-cases) (xa-append-fast (xa-be-leaf-st-spill142-cases) (xa-append-fast (xa-be-leaf-st-mc-cases) (xa-be-leaf-st-loopraw-cases))))))))))))))
+                                 (xa-append-fast (xa-be-leaf-st-misc-cases) (xa-append-fast (xa-be-leaf-st-spill142-cases) (xa-append-fast (xa-be-leaf-st-mc-cases) (xa-append-fast (xa-be-leaf-st-r15-cases) (xa-append-fast (xa-be-leaf-st-r15-pipe-cases) (xa-be-leaf-st-loopraw-cases))))))))))))))))
              0)))
     (cat "OK " (str n))))
