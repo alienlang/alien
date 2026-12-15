@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 139 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -555,29 +555,149 @@ function xavFpInDataObjsP(ranges: readonly unknown[], va: bigint): boolean {
   }
 }
 
+/** True when `va` lies strictly inside `[lo, hi)` of some verified static string payload span in `ranges`. */
+// local
+function xavFpInXstrPayloadP(ranges: readonly unknown[], va: bigint): boolean {
+  if ((ranges === null)) {
+    return null;
+  } else if (((va >= head(head(ranges))) && (va < tail(head(ranges))))) {
+    return true;
+  } else {
+    return xavFpInXstrPayloadP(tail(ranges), va);
+  }
+}
+
+/** Collect declared jump-table label names from `USER-MIR` function entries `(flbl ngc ... insts jts ...)`. */
+// local
+function xavFpCollectJtbls(umir: unknown, m: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((!pairp(umir))) {
+    return m;
+  } else {
+    const fe = head(umir);
+    const jts = ((pairp(fe) && (xavListLen(fe) >= 6n)) ? nth(5n, fe) : null);
+    return xavFpCollectJtbls(tail(umir), xavFpJtblNames(jts, m));
+  }
+}
+
+/** Insert each jump-table label `(car jt)` from `jts` into set map `m`. */
+// local
+function xavFpJtblNames(jts: unknown, m: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((!pairp(jts))) {
+    return m;
+  } else {
+    const jt = head(jts);
+    return xavFpJtblNames(tail(jts), ((pairp(jt) && stringp(head(jt))) ? mapPut(m, head(jt), true) : m));
+  }
+}
+
+/** True when ELF bytes `[p, end)` are all NUL (`0`). */
+// local
+function xavFpZeroBytesP(elf: string, p: bigint, end: bigint): boolean {
+  if ((p >= end)) {
+    return true;
+  } else if ((!(al_at(elf, p) === 0n))) {
+    return null;
+  } else {
+    return xavFpZeroBytesP(elf, al_wrap((p + 1n)), end);
+  }
+}
+
+/**
+ * Collect verified static string payload spans `[base+16, base+sz)` from user file-backed `data-objs` (`xstr_*`,
+ * not in `jtbl-set`, exact static HDR_STR `(sz<<8)|16` header, exact `slen` length word, and zero NUL+pad tail).
+ */
+// local
+function xavFpXstrPayloadRanges(dobjs: readonly unknown[], elf: string, dataOff: bigint, dv: bigint, udataLo: bigint, fbEnd: bigint, jtblSet: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
+  if ((dobjs === null)) {
+    return reverse(acc);
+  } else {
+    const o = head(dobjs);
+    const nm = nth(0n, o);
+    const base = nth(1n, o);
+    const sz = nth(2n, o);
+    const en = al_wrap((base + sz));
+    if ((al_truthy(xavStrStartsWithP(nm, "xstr_")) &&
+      (!jtblSet.has(nm)) &&
+      (base >= udataLo) &&
+      (en <= fbEnd) &&
+      (sz >= 24n) &&
+      ((base & 7n) === 0n) &&
+      ((sz & 7n) === 0n))) {
+      const foff = al_wrap((dataOff + al_wrap((base - dv))));
+      const hdr = xavFpU64(elf, foff);
+      const slen = xavFpU64(elf, al_wrap((foff + 8n)));
+      const wantHdr = (al_wrap((sz << 8n)) | 16n);
+      const ok = (
+        al_truthy(fixnump(hdr))
+          ? (
+            (hdr === wantHdr)
+              ? (
+                al_truthy(fixnump(slen))
+                  ? (
+                    (slen >= 0n)
+                      ? (
+                        (slen <= al_wrap((sz - 17n)))
+                          ? (
+                            ((al_wrap((al_wrap((17n + slen)) + 7n)) & -8n) === sz)
+                              ? xavFpZeroBytesP(elf, al_wrap((foff + al_wrap((16n + slen)))), al_wrap((foff + sz)))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return xavFpXstrPayloadRanges(tail(dobjs), elf, dataOff, dv, udataLo, fbEnd, jtblSet, (al_truthy(ok) ? cons(cons(al_wrap((base + 16n)), en), acc) : acc));
+    } else {
+      return xavFpXstrPayloadRanges(tail(dobjs), elf, dataOff, dv, udataLo, fbEnd, jtblSet, acc);
+    }
+  }
+}
+
+/** Drop `scan-s` entries whose data-word VA lies inside a verified `xstr_*` string literal payload (`xstr-ranges`). */
+// local
+function xavFpFilterNonXstrS(scanS: readonly unknown[], xstrRanges: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  if ((scanS === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(scanS);
+    return xavFpFilterNonXstrS(tail(scanS), xstrRanges, (al_truthy(xavFpInXstrPayloadP(xstrRanges, nth(0n, d))) ? acc : cons(d, acc)));
+  }
+}
+
 /** Scan every 8-aligned word of `[data-off, data-off + (data-filesz & ~7))`, returning `#(err scan-list)`. */
 // local
-function xavFpScanSLoop(elf: string, doff: bigint, dv: bigint, j: bigint, end: bigint, iv: readonly unknown[], niv: bigint, vbase: bigint, textEnd: bigint, gFma: bigint, gF16: bigint, gS41: bigint, g512: bigint, acc: readonly unknown[]): readonly unknown[] {
+function xavFpScanSLoop(elf: string, doff: bigint, dv: bigint, j: bigint, end: bigint, iv: readonly unknown[], niv: bigint, vbase: bigint, textEnd: bigint, gFma: bigint, gF16: bigint, gS41: bigint, g512: bigint, xstrRanges: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
   if ((j >= end)) {
     return ["", reverse(acc)];
   } else {
+    const dva = al_wrap((dv + j));
     const w = xavFpU64(elf, al_wrap((doff + j)));
-    if ((al_truthy(xavFpInFlagP(w, gFma)) ||
-      al_truthy(xavFpInFlagP(w, gF16)) ||
-      ((gS41 > 0n) && al_truthy(xavFpInFlagP(w, gS41))) ||
-      ((g512 > 0n) && al_truthy(xavFpInFlagP(w, g512))))) {
-      return [("data word at " + al_str(al_wrap((dv + j))) + " names a guard flag address"), null];
-    } else if (((w >= vbase) && (w < al_wrap((vbase + 192n))))) {
-      return [("data word at " + al_str(al_wrap((dv + j))) + " points into ELF header prefix"), null];
+    const inXstr = xavFpInXstrPayloadP(xstrRanges, dva);
+    if (((!al_truthy(inXstr)) &&
+      (al_truthy(xavFpInFlagP(w, gFma)) ||
+        al_truthy(xavFpInFlagP(w, gF16)) ||
+        ((gS41 > 0n) && al_truthy(xavFpInFlagP(w, gS41))) ||
+        ((g512 > 0n) && al_truthy(xavFpInFlagP(w, g512)))))) {
+      return [("data word at " + al_str(dva) + " names a guard flag address"), null];
+    } else if (((!al_truthy(inXstr)) && (w >= vbase) && (w < al_wrap((vbase + 192n))))) {
+      return [("data word at " + al_str(dva) + " points into ELF header prefix"), null];
     } else if (((w >= al_wrap((vbase + 192n))) && (w < al_wrap((vbase + textEnd))))) {
       const it = xavFpFindItem(iv, 0n, niv, w);
-      if ((it === null)) {
-        return [("data word at " + al_str(al_wrap((dv + j))) + " points into an alignment gap"), null];
+      if (((it === null) && (!al_truthy(inXstr)))) {
+        return [("data word at " + al_str(dva) + " points into an alignment gap"), null];
+      } else if ((it === null)) {
+        return xavFpScanSLoop(elf, doff, dv, al_wrap((j + 8n)), end, iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, xstrRanges, acc);
       } else {
-        return xavFpScanSLoop(elf, doff, dv, al_wrap((j + 8n)), end, iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, cons([al_wrap((dv + j)), al_at(it, 0n), w], acc));
+        return xavFpScanSLoop(elf, doff, dv, al_wrap((j + 8n)), end, iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, xstrRanges, cons([dva, al_at(it, 0n), w], acc));
       }
     } else {
-      return xavFpScanSLoop(elf, doff, dv, al_wrap((j + 8n)), end, iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, acc);
+      return xavFpScanSLoop(elf, doff, dv, al_wrap((j + 8n)), end, iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, xstrRanges, acc);
     }
   }
 }
@@ -929,12 +1049,12 @@ function xavFpCheckUserReenc(iv: readonly unknown[], i: bigint, n: bigint, elf: 
 
 /**
  * Decode ModRM + optional SIB + displacement starting at `p` (after opcode byte).
- * Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp)`.
+ * Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp sib-base sib-idx)`.
  */
 // local
-function xavFpDecModrm(s: string, p: bigint, end: bigint, rexR: bigint, rexB: bigint): readonly unknown[] {
+function xavFpDecModrm(s: string, p: bigint, end: bigint, rexR: bigint, rexX: bigint, rexB: bigint): readonly unknown[] {
   if ((p >= end)) {
-    return [-1n, 0n, 0n, 0n, null, 0n, null, 0n];
+    return [-1n, 0n, 0n, 0n, null, 0n, null, 0n, -1n, -1n];
   } else {
     const mrm = al_at(s, p);
     const mod = (mrm >> 6n);
@@ -943,18 +1063,21 @@ function xavFpDecModrm(s: string, p: bigint, end: bigint, rexR: bigint, rexB: bi
     const rm = (rmLo | al_wrap((rexB << 3n)));
     const p1 = al_wrap((p + 1n));
     if ((mod === 3n)) {
-      return [p1, 3n, reg, rm, null, 0n, null, 0n];
+      return [p1, 3n, reg, rm, null, 0n, null, 0n, -1n, -1n];
     } else if (((mod === 0n) && (rmLo === 5n))) {
       if ((al_wrap((p1 + 4n)) > end)) {
-        return [-1n, 0n, 0n, 0n, null, 0n, null, 0n];
+        return [-1n, 0n, 0n, 0n, null, 0n, null, 0n, -1n, -1n];
       } else {
-        return [al_wrap((p1 + 4n)), 0n, reg, rm, true, xavFpI32(s, p1), null, 0n];
+        return [al_wrap((p1 + 4n)), 0n, reg, rm, true, xavFpI32(s, p1), null, 0n, -1n, -1n];
       }
     } else {
       const hasSib = al_bool((rmLo === 4n));
       const sib = ((al_truthy(hasSib) && (p1 < end)) ? al_at(s, p1) : 0n);
       const p2 = (al_truthy(hasSib) ? al_wrap((p1 + 1n)) : p1);
       const baseLo = (al_truthy(hasSib) ? (sib & 7n) : rmLo);
+      const sibBase = ((!al_truthy(hasSib)) ? rm : (((mod === 0n) && (baseLo === 5n)) ? -1n : (baseLo | al_wrap((rexB << 3n)))));
+      const idxRaw = (al_truthy(hasSib) ? (((sib >> 3n) & 7n) | al_wrap((rexX << 3n))) : 4n);
+      const sibIdx = ((idxRaw === 4n) ? -1n : idxRaw);
       const dispLen = ((mod === 1n) ? 1n : ((mod === 2n) ? 4n : (((mod === 0n) && al_truthy(hasSib) && (baseLo === 5n)) ? 4n : 0n)));
       const p3 = al_wrap((p2 + dispLen));
       const rbpP = (
@@ -963,9 +1086,9 @@ function xavFpDecModrm(s: string, p: bigint, end: bigint, rexR: bigint, rexB: bi
       );
       const rbpD = ((al_truthy(rbpP) && (p3 <= end)) ? ((mod === 1n) ? xavFpI8(s, p2) : xavFpI32(s, p2)) : 0n);
       if (((al_truthy(hasSib) && (p1 >= end)) || (p3 > end))) {
-        return [-1n, 0n, 0n, 0n, null, 0n, null, 0n];
+        return [-1n, 0n, 0n, 0n, null, 0n, null, 0n, -1n, -1n];
       } else {
-        return [p3, mod, reg, rm, null, 0n, rbpP, rbpD];
+        return [p3, mod, reg, rm, null, 0n, rbpP, rbpD, sibBase, sibIdx];
       }
     }
   }
@@ -996,46 +1119,47 @@ function xavFpVexM1Imm8P(op: bigint): boolean {
 }
 
 /**
- * True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
- * `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
- * vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+ * True when VEX.128 (`L=0`) map/opcode is a scalar BMI1/BMI2 GPR instruction (not an AVX/AVX2 vector op).
+ * BMI1/BMI2 map 2: 0xF2 andn, 0xF3 blsr/blsmsk/blsi, 0xF5 bzhi/pext/pdep, 0xF6 mulx, 0xF7 bextr/shlx/sarx/shrx; map 3: 0xF0 rorx.
  */
 // local
-function xavFpAvx2IntOpP(mapSel: bigint, op: bigint): boolean {
+function xavFpVexBmiOpP(mapSel: bigint, op: bigint): boolean {
   return (
-    (al_bool((mapSel === 2n)) && al_bool((op === 89n))) ||
     (
-      (al_bool((mapSel === 3n)) && (al_bool((op === 56n)) || al_bool((op === 57n)))) ||
+      al_bool((mapSel === 2n)) &&
       (
-        al_bool((mapSel === 1n)) &&
+        al_bool((op === 242n)) ||
         (
-          al_bool((op === 251n)) ||
+          al_bool((op === 243n)) ||
+          (al_bool((op === 245n)) || (al_bool((op === 246n)) || al_bool((op === 247n))))
+        )
+      )
+    ) ||
+    (al_bool((mapSel === 3n)) && al_bool((op === 240n)))
+  );
+}
+
+/** True when VEX/EVEX map/opcode can write its memory operand (`mod != 3`), conservatively covering all vector/lane stores. */
+// local
+function xavFpVexWrOpP(mapSel: bigint, op: bigint): boolean {
+  return (
+    (
+      al_bool((mapSel === 1n)) &&
+      (
+        al_bool((op === 17n)) ||
+        (
+          al_bool((op === 19n)) ||
           (
-            al_bool((op === 219n)) ||
+            al_bool((op === 23n)) ||
             (
-              al_bool((op === 244n)) ||
+              al_bool((op === 41n)) ||
               (
-                al_bool((op === 108n)) ||
+                al_bool((op === 43n)) ||
                 (
-                  al_bool((op === 115n)) ||
+                  al_bool((op === 126n)) ||
                   (
-                    al_bool((op === 112n)) ||
-                    (
-                      al_bool((op === 212n)) ||
-                      (
-                        al_bool((op === 239n)) ||
-                        (
-                          al_bool((op === 235n)) ||
-                          (
-                            al_bool((op === 116n)) ||
-                            (
-                              al_bool((op === 100n)) ||
-                              (al_bool((op === 102n)) || (al_bool((op === 111n)) || al_bool((op === 127n))))
-                            )
-                          )
-                        )
-                      )
-                    )
+                    al_bool((op === 127n)) ||
+                    (al_bool((op === 174n)) || (al_bool((op === 214n)) || al_bool((op === 231n))))
                   )
                 )
               )
@@ -1043,11 +1167,28 @@ function xavFpAvx2IntOpP(mapSel: bigint, op: bigint): boolean {
           )
         )
       )
+    ) ||
+    (
+      (
+        al_bool((mapSel === 2n)) &&
+        (al_bool((op === 46n)) || (al_bool((op === 47n)) || al_bool((op === 142n))))
+      ) ||
+      (
+        al_bool((mapSel === 3n)) &&
+        (
+          (al_bool((op >= 20n)) && al_bool((op <= 23n))) ||
+          (al_bool((op === 25n)) || (al_bool((op === 29n)) || al_bool((op === 57n))))
+        )
+      )
     )
   );
 }
 
-/** Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`. */
+/**
+ * Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
+ * Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
+ * every other VEX instruction (all 256-bit AVX/AVX2 FP/int, 128-bit VEX AVX/AVX2, vzeroupper/vzeroall) -> `'avx2`.
+ */
 // local
 function xavFpDecVex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint): readonly unknown[] {
   const v0 = al_at(s, p);
@@ -1059,6 +1200,7 @@ function xavFpDecVex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint):
     const b1 = al_at(s, al_wrap((p + 1n)));
     const mapSel = (al_truthy(vex3) ? (b1 & 31n) : 1n);
     const rexR = (((b1 & 128n) === 0n) ? 1n : 0n);
+    const rexX = ((al_truthy(vex3) && ((b1 & 64n) === 0n)) ? 1n : 0n);
     const rexB = ((al_truthy(vex3) && ((b1 & 32n) === 0n)) ? 1n : 0n);
     const vexL = al_bool((!((al_at(s, al_wrap((p + (al_truthy(vex3) ? 2n : 1n)))) & 4n) === 0n)));
     const op = al_at(s, al_wrap((p + hdr)));
@@ -1066,20 +1208,14 @@ function xavFpDecVex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint):
     if (((mapSel < 1n) || (mapSel > 3n))) {
       return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
     } else if (((mapSel === 1n) && (op === 119n))) {
-      return [al_wrap((pMrm - p0)), sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
+      return [al_wrap((pMrm - p0)), sym("other"), 0n, 0n, null, 0n, null, sym("avx2"), [sym("kill-all")]];
     } else {
-      const mr = xavFpDecModrm(s, pMrm, end, rexR, rexB);
+      const mr = xavFpDecModrm(s, pMrm, end, rexR, rexX, rexB);
       const pImm = al_at(mr, 0n);
       const hasImm = ((mapSel === 3n) ? true : ((mapSel === 1n) ? xavFpVexM1Imm8P(op) : null));
       const pEnd = (((pImm >= 0n) && al_truthy(hasImm)) ? al_wrap((pImm + 1n)) : pImm);
-      const fpx = (((mapSel === 2n) && al_truthy(xavFpFma3OpP(op))) ? sym("fma") : ((al_truthy(vexL) && al_truthy(xavFpAvx2IntOpP(mapSel, op))) ? sym("avx2") : ((al_truthy(vex3) && (mapSel === 1n) && ((op === 110n) || (op === 126n))) ? sym("avx2") : ((((mapSel === 2n) && (op === 19n)) || ((mapSel === 3n) && (op === 29n))) ? sym("f16c") : null))));
-      const wrP = (
-        al_bool((mapSel === 1n)) &&
-        (
-          al_bool((op === 17n)) ||
-          (al_bool((op === 127n)) || (al_bool((op === 41n)) || al_bool((op === 214n))))
-        )
-      );
+      const fpx = (((mapSel === 2n) && al_truthy(xavFpFma3OpP(op))) ? sym("fma") : ((((mapSel === 2n) && (op === 19n)) || ((mapSel === 3n) && (op === 29n))) ? sym("f16c") : ((al_truthy(vexL) || (!(al_truthy(xavFpVexBmiOpP(mapSel, op))))) ? sym("avx2") : null)));
+      const wrP = xavFpVexWrOpP(mapSel, op);
       const ripP = al_at(mr, 4n);
       const ripA = (al_truthy(ripP) ? al_wrap((al_wrap((pc + al_wrap((pEnd - p0)))) + al_at(mr, 5n))) : 0n);
       const rk = (al_truthy(ripP) ? (al_truthy(wrP) ? sym("write") : sym("read")) : null);
@@ -1102,24 +1238,19 @@ function xavFpDecEvex(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint)
     const e1 = al_at(s, al_wrap((p + 2n)));
     const mapSel = (e0 & 7n);
     const rexR = (((e0 & 128n) === 0n) ? 1n : 0n);
+    const rexX = (((e0 & 64n) === 0n) ? 1n : 0n);
     const rexB = (((e0 & 32n) === 0n) ? 1n : 0n);
     const op = al_at(s, al_wrap((p + 4n)));
     const pMrm = al_wrap((p + 5n));
     if (((!((e0 & 8n) === 0n)) || (!((e1 & 4n) === 4n)) || (mapSel < 1n) || (mapSel > 3n))) {
       return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
     } else {
-      const mr = xavFpDecModrm(s, pMrm, end, rexR, rexB);
+      const mr = xavFpDecModrm(s, pMrm, end, rexR, rexX, rexB);
       const pImm = al_at(mr, 0n);
       const hasImm = ((mapSel === 3n) ? true : ((mapSel === 1n) ? xavFpVexM1Imm8P(op) : null));
       const pEnd = (((pImm >= 0n) && al_truthy(hasImm)) ? al_wrap((pImm + 1n)) : pImm);
       const fpx = sym("avx512");
-      const wrP = (
-        al_bool((mapSel === 1n)) &&
-        (
-          al_bool((op === 17n)) ||
-          (al_bool((op === 127n)) || (al_bool((op === 41n)) || al_bool((op === 214n))))
-        )
-      );
+      const wrP = xavFpVexWrOpP(mapSel, op);
       const ripP = al_at(mr, 4n);
       const ripA = (al_truthy(ripP) ? al_wrap((al_wrap((pc + al_wrap((pEnd - p0)))) + al_at(mr, 5n))) : 0n);
       const rk = (al_truthy(ripP) ? (al_truthy(wrP) ? sym("write") : sym("read")) : null);
@@ -1236,7 +1367,7 @@ function xavFp0fModrmOkP(op: bigint): boolean {
 
 /** Decode a 2-byte `0F <op2>` instruction starting at `p2` (byte after `0F`), fail-closed on unknown opcodes. */
 // local
-function xavFpDec0f(s: string, p0: bigint, p2: bigint, end: bigint, pc: bigint, rexR: bigint, rexB: bigint): readonly unknown[] {
+function xavFpDec0f(s: string, p0: bigint, p2: bigint, end: bigint, pc: bigint, rexR: bigint, rexX: bigint, rexB: bigint): readonly unknown[] {
   if ((p2 >= end)) {
     return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
   } else {
@@ -1290,7 +1421,7 @@ function xavFpDec0f(s: string, p0: bigint, p2: bigint, end: bigint, pc: bigint, 
         return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
       } else {
         const op3 = al_at(s, p3);
-        const mr = xavFpDecModrm(s, al_wrap((p3 + 1n)), end, rexR, rexB);
+        const mr = xavFpDecModrm(s, al_wrap((p3 + 1n)), end, rexR, rexX, rexB);
         const pe = ((op === 58n) ? al_wrap((al_at(mr, 0n) + 1n)) : al_at(mr, 0n));
         const fpx = (((op === 58n) && (op3 === 11n)) ? sym("sse41") : null);
         if (((al_at(mr, 0n) < 0n) || (pe > end))) {
@@ -1312,7 +1443,7 @@ function xavFpDec0f(s: string, p0: bigint, p2: bigint, end: bigint, pc: bigint, 
     } else if ((!al_truthy(xavFp0fModrmOkP(op)))) {
       return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
     } else {
-      const mr = xavFpDecModrm(s, p3, end, rexR, rexB);
+      const mr = xavFpDecModrm(s, p3, end, rexR, rexX, rexB);
       const pImm = al_at(mr, 0n);
       const hasI8 = (
         al_bool((op === 112n)) ||
@@ -1343,18 +1474,48 @@ function xavFpDec0f(s: string, p0: bigint, p2: bigint, end: bigint, pc: bigint, 
       const wrP = (
         al_bool((op === 17n)) ||
         (
-          al_bool((op === 41n)) ||
+          al_bool((op === 19n)) ||
           (
-            al_bool((op === 127n)) ||
+            al_bool((op === 23n)) ||
             (
-              al_bool((op === 176n)) ||
+              al_bool((op === 41n)) ||
               (
-                al_bool((op === 177n)) ||
+                al_bool((op === 43n)) ||
                 (
-                  al_bool((op === 192n)) ||
+                  al_bool((op === 126n)) ||
                   (
-                    al_bool((op === 193n)) ||
-                    (al_bool((op === 214n)) || (al_bool((op >= 144n)) && al_bool((op <= 159n))))
+                    al_bool((op === 127n)) ||
+                    (
+                      al_bool((op === 171n)) ||
+                      (
+                        al_bool((op === 174n)) ||
+                        (
+                          al_bool((op === 176n)) ||
+                          (
+                            al_bool((op === 177n)) ||
+                            (
+                              al_bool((op === 179n)) ||
+                              (
+                                al_bool((op === 186n)) ||
+                                (
+                                  al_bool((op === 187n)) ||
+                                  (
+                                    al_bool((op === 192n)) ||
+                                    (
+                                      al_bool((op === 193n)) ||
+                                      (
+                                        al_bool((op === 214n)) ||
+                                        (al_bool((op === 231n)) || (al_bool((op >= 144n)) && al_bool((op <= 159n))))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
                   )
                 )
               )
@@ -1553,7 +1714,7 @@ function xavFp8bitOpP(op: bigint): boolean {
 
 /** Compute strict-allowlist `reg-op` for a validated 1-byte ModRM instruction (conservative on 8-bit reg writes & FS/GS). */
 // local
-function xavFp1bRop(op: bigint, mod: bigint, reg: bigint, rm: bigint, regLo: bigint, rexW: bigint, p66: boolean, pseg: boolean, ripP: boolean, rk: unknown, ripA: bigint, rbpP: boolean, rbpD: bigint, wrP: boolean, iv: bigint): readonly unknown[] {
+function xavFp1bRop(op: bigint, mod: bigint, reg: bigint, rm: bigint, sibB: bigint, sibI: bigint, regLo: bigint, rexW: bigint, p66: boolean, pseg: boolean, ripP: boolean, rk: unknown, ripA: bigint, rbpP: boolean, rbpD: bigint, wrP: boolean, iv: bigint): readonly unknown[] {
   const is8 = xavFp8bitOpP(op);
   const wSz = (al_truthy(is8) ? 1n : ((rexW === 1n) ? 8n : (al_truthy(p66) ? 2n : 4n)));
   const cmpP = (
@@ -1606,7 +1767,7 @@ function xavFp1bRop(op: bigint, mod: bigint, reg: bigint, rm: bigint, regLo: big
   } else if ((al_truthy(ripP) && (op === 141n))) {
     return [sym("lea-rip"), reg];
   } else if (((op === 141n) && (!(mod === 3n)))) {
-    return [sym("lea-reg"), reg, rm];
+    return [sym("lea-reg"), reg, sibB, sibI];
   } else if (((op === 137n) && (rexW === 1n) && (mod === 3n))) {
     return [sym("mov-rr"), rm, reg];
   } else if (((op === 139n) && (rexW === 1n) && (mod === 3n))) {
@@ -1666,8 +1827,8 @@ function xavFp1bRop(op: bigint, mod: bigint, reg: bigint, rm: bigint, regLo: big
 
 /** Decode a 1-byte x86-64 opcode with ModRM (strict allowlist; fails closed on unknown opcodes). */
 // local
-function xavFpDec1bModrm(s: string, p0: bigint, op: bigint, p: bigint, end: bigint, pc: bigint, rexW: bigint, rexR: bigint, rexB: bigint, p66: boolean, plock: boolean, pseg: boolean): readonly unknown[] {
-  const mr = xavFpDecModrm(s, p, end, rexR, rexB);
+function xavFpDec1bModrm(s: string, p0: bigint, op: bigint, p: bigint, end: bigint, pc: bigint, rexW: bigint, rexR: bigint, rexX: bigint, rexB: bigint, p66: boolean, plock: boolean, pseg: boolean): readonly unknown[] {
+  const mr = xavFpDecModrm(s, p, end, rexR, rexX, rexB);
   const pImm = al_at(mr, 0n);
   const mod = al_at(mr, 1n);
   const reg = al_at(mr, 2n);
@@ -1675,6 +1836,8 @@ function xavFpDec1bModrm(s: string, p0: bigint, op: bigint, p: bigint, end: bigi
   const ripP = al_at(mr, 4n);
   const rbpP = al_at(mr, 6n);
   const rbpD = al_at(mr, 7n);
+  const sibB = al_at(mr, 8n);
+  const sibI = al_at(mr, 9n);
   const regLo = (reg & 7n);
   if (((pImm < 0n) || (!(al_truthy(xavFp1bModrmOkP(op, regLo)))))) {
     return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
@@ -1757,7 +1920,7 @@ function xavFpDec1bModrm(s: string, p0: bigint, op: bigint, p: bigint, end: bigi
       );
       const rk = ((!al_truthy(ripP)) ? null : (al_truthy(pseg) ? (al_truthy(wrP) ? sym("write") : sym("read")) : ((op === 141n) ? sym("lea") : (al_truthy(wrP) ? sym("write") : (((op === 139n) && (rexW === 1n)) ? sym("load") : ((((op === 131n) || (op === 129n)) && (rexW === 1n) && (regLo === 7n) && (iv === 0n)) ? sym("cmp0") : (((op === 133n) || ((op === 247n) && (regLo <= 1n))) ? sym("test") : sym("read"))))))));
       const kind = (((op === 255n) && (regLo === 2n)) ? sym("icall") : (((op === 255n) && (regLo === 4n)) ? sym("ijmp") : sym("other")));
-      const rop = xavFp1bRop(op, mod, reg, rm, regLo, rexW, p66, pseg, ripP, rk, ripA, rbpP, rbpD, wrP, iv);
+      const rop = xavFp1bRop(op, mod, reg, rm, sibB, sibI, regLo, rexW, p66, pseg, ripP, rk, ripA, rbpP, rbpD, wrP, iv);
       return [ln, kind, 0n, 0n, rk, ripA, imms, null, rop];
     }
   }
@@ -1788,6 +1951,7 @@ function xavFpDecPfx(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint, 
       const hasRex = (al_bool((b >= 64n)) && al_bool((b <= 79n)));
       const rexW = (al_truthy(hasRex) ? ((b >> 3n) & 1n) : 0n);
       const rexR = (al_truthy(hasRex) ? ((b >> 2n) & 1n) : 0n);
+      const rexX = (al_truthy(hasRex) ? ((b >> 1n) & 1n) : 0n);
       const rexB = (al_truthy(hasRex) ? (b & 1n) : 0n);
       const p1 = (al_truthy(hasRex) ? al_wrap((p + 1n)) : p);
       if ((p1 >= end)) {
@@ -1796,7 +1960,7 @@ function xavFpDecPfx(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint, 
         const op = al_at(s, p1);
         const p2 = al_wrap((p1 + 1n));
         if ((op === 15n)) {
-          return xavFpDec0f(s, p0, p2, end, pc, rexR, rexB);
+          return xavFpDec0f(s, p0, p2, end, pc, rexR, rexX, rexB);
         } else if ((op === 232n)) {
           if ((al_wrap((p2 + 4n)) > end)) {
             return [-1n, sym("other"), 0n, 0n, null, 0n, null, null, [sym("kill-all")]];
@@ -2012,7 +2176,7 @@ function xavFpDecPfx(s: string, p0: bigint, p: bigint, end: bigint, pc: bigint, 
             return [al_wrap((al_wrap((p2 + 2n)) - p0)), sym("ret"), 0n, 0n, null, 0n, null, null, [sym("nop")]];
           }
         } else {
-          return xavFpDec1bModrm(s, p0, op, p2, end, pc, rexW, rexR, rexB, p66, plock, pseg);
+          return xavFpDec1bModrm(s, p0, op, p2, end, pc, rexW, rexR, rexX, rexB, p66, plock, pseg);
         }
       }
     }
@@ -2362,7 +2526,7 @@ function xavFpKnownStubP(nm: string): boolean {
 
 /**
  * Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
- * allowed to execute non-FMA3/non-F16C AVX2 integer instructions (`'avx2`), never `'fma` or `'f16c`.
+ * allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
  */
 // local
 function xavFpHwAvx2StubP(nm: string): boolean {
@@ -2381,19 +2545,76 @@ function xavFpHwAvx2StubP(nm: string): boolean {
               (
                 al_equal(nm, "rt_argon2_fill_block_avx512") ||
                 (
-                  al_equal(nm, "rt_sha512_blocks_avx512") ||
+                  al_equal(nm, "rt_sha512_blocks_hw") ||
                   (
-                    al_equal(nm, "rt_keccak1x_avx512") ||
+                    al_equal(nm, "rt_sha512_blocks_avx512") ||
                     (
-                      al_equal(nm, "rt_keccak1x_absorb_avx512") ||
+                      al_equal(nm, "rt_keccak1x_avx512") ||
                       (
-                        al_equal(nm, "rt_keccak4x_hw") ||
+                        al_equal(nm, "rt_keccak1x_absorb_avx512") ||
                         (
-                          al_equal(nm, "rt_ntt_avx2") ||
+                          al_equal(nm, "rt_keccak4x_hw") ||
                           (
-                            al_equal(nm, "rt_pqmul_avx2") ||
-                            (al_equal(nm, "rt_adler32_hw") || al_equal(nm, "rt_crc32_ieee_hw"))
+                            al_equal(nm, "rt_ntt_avx2") ||
+                            (
+                              al_equal(nm, "rt_pqmul_avx2") ||
+                              (
+                                al_equal(nm, "rt_ecc_lookup_hw") ||
+                                (
+                                  al_equal(nm, "rt_p384_lookup_hw") ||
+                                  (
+                                    al_equal(nm, "rt_mont_gather_hw") ||
+                                    (al_equal(nm, "rt_adler32_hw") || al_equal(nm, "rt_crc32_ieee_hw"))
+                                  )
+                                )
+                              )
+                            )
                           )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
+ * gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
+ */
+// local
+function xavFpHwAvx2RtP(nm: string): boolean {
+  return (
+    al_equal(nm, "rt_adler32_hw") ||
+    (
+      al_equal(nm, "rt_crc32_ieee_hw") ||
+      (
+        al_equal(nm, "rt_r4_byte_op_hw") ||
+        (
+          al_equal(nm, "rt_r4_swizzle4_hw") ||
+          (
+            al_equal(nm, "rt_r4_deinterleave_hw") ||
+            (
+              al_equal(nm, "rt_r4_interleave_hw") ||
+              (
+                al_equal(nm, "rt_r4_macc_u8_hw") ||
+                (
+                  al_equal(nm, "rt_r4_resample_h_hw") ||
+                  (
+                    al_equal(nm, "rt_r4_resample_v16_hw") ||
+                    (
+                      al_equal(nm, "rt_r5_png_unfilter_hw") ||
+                      (
+                        al_equal(nm, "rt_r5_vp8l_xform_hw") ||
+                        (
+                          al_equal(nm, "rt_r5_idct8x8_hw") ||
+                          (al_equal(nm, "rt_r5_fdct8x8_hw") || al_equal(nm, "rt_r5_vp8_lpf_hw"))
                         )
                       )
                     )
@@ -2604,9 +2825,12 @@ function xavFpCheckItemInsts(insts: readonly unknown[], o2i: ReadonlyMap<unknown
             null,
             null
           ];
-        } else if ((al_eq(kd, sym("call")) && (!(tgt === ist)) && (!(al_eq(al_at(it, 1n), sym("stub")))))) {
+        } else if ((al_eq(kd, sym("call")) &&
+          (!(tgt === ist)) &&
+          (!(al_eq(al_at(it, 1n), sym("stub")))) &&
+          (!(al_eq(al_at(it, 1n), sym("rt")) && al_truthy(xavFpHwAvx2RtP(nm)))))) {
           return [(nm + "@" + al_str(pc) + ": call targets nonzero interior offset of self"), null, null, null];
-        } else if (al_eq(kd, sym("call"))) {
+        } else if ((al_eq(kd, sym("call")) && (tgt === ist))) {
           return xavFpCheckItemInsts(insts, o2i, al_wrap((i + 1n)), n, it, iv, niv, detSt, detEn, sseSt, vbase, textEnd, dv, rwEnd, gFma, gF16, gS41, g512, dranges, cons([sym("call"), nm, pc], edges), ir[1], entries);
         } else {
           return xavFpCheckItemInsts(insts, o2i, al_wrap((i + 1n)), n, it, iv, niv, detSt, detEn, sseSt, vbase, textEnd, dv, rwEnd, gFma, gF16, gS41, g512, dranges, edges, ir[1], entries);
@@ -2860,9 +3084,12 @@ function xavFpSeedEntries(nm: string, pcs: readonly unknown[], o2i: ReadonlyMap<
   }
 }
 
-/** Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`). */
+/**
+ * Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
+ * `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
+ */
 // local
-function xavFpCheckItemFpx(insts: readonly unknown[], states: readonly unknown[], i: bigint, n: bigint, nm: string, uFma: boolean, hwStub: boolean): readonly unknown[] {
+function xavFpCheckItemFpx(insts: readonly unknown[], states: readonly unknown[], i: bigint, n: bigint, nm: string, uFma: boolean, hwMode: bigint): readonly unknown[] {
   if ((i >= n)) {
     return ["", uFma];
   } else {
@@ -2877,15 +3104,17 @@ function xavFpCheckItemFpx(insts: readonly unknown[], states: readonly unknown[]
         (nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
         null
       ];
-    } else if ((al_eq(fpx, sym("avx512")) && (!al_truthy(hwStub)) && ((gm & 8n) === 0n))) {
+    } else if ((al_eq(fpx, sym("avx512")) && (!(hwMode === 2n)) && ((gm & 8n) === 0n))) {
       return [
         (nm + "@" + al_str(al_at(ins, 0n)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
         null
       ];
-    } else if (((al_eq(fpx, sym("fma")) || al_eq(fpx, sym("avx2"))) && ((gm & 1n) === 0n))) {
-      return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, true, hwStub);
+    } else if ((al_eq(fpx, sym("fma")) && ((gm & 1n) === 0n))) {
+      return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, true, hwMode);
+    } else if ((al_eq(fpx, sym("avx2")) && (hwMode === 0n) && ((gm & 1n) === 0n))) {
+      return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, true, hwMode);
     } else {
-      return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, uFma, hwStub);
+      return xavFpCheckItemFpx(insts, states, al_wrap((i + 1n)), n, nm, uFma, hwMode);
     }
   }
 }
@@ -3434,8 +3663,12 @@ function xavFpCptrStep(nm: string, kdItem: unknown, ins: readonly unknown[], cm:
   } else if (al_eq(tag, sym("lea-rip"))) {
     return cons("", mapDel(cm, nth(1n, rop)));
   } else if (al_eq(tag, sym("lea-reg"))) {
-    if (cm.has(nth(2n, rop))) {
-      return cons((nm + "@" + al_str(pc) + ": code-pointer arithmetic via lea on r" + al_str(nth(2n, rop))), cm);
+    const b = nth(2n, rop);
+    const ix = nth(3n, rop);
+    if (((b >= 0n) && cm.has(b))) {
+      return cons((nm + "@" + al_str(pc) + ": code-pointer arithmetic via lea on r" + al_str(b)), cm);
+    } else if (((ix >= 0n) && cm.has(ix))) {
+      return cons((nm + "@" + al_str(pc) + ": code-pointer arithmetic via lea index r" + al_str(ix)), cm);
     } else {
       return cons("", mapDel(cm, nth(1n, rop)));
     }
@@ -3609,12 +3842,12 @@ function xavFpRunGuards(iv: readonly unknown[], i: bigint, n: bigint, instsV: re
       return [al_at(r1, 0n), statesV, p0];
     } else {
       const sts1 = xavFpGuardWl(al_at(r1, 2n), insV, ni, o2i, al_at(r1, 1n), gFma, gF16, gS41, g512, callOkM);
-      const hwAvx2 = (al_eq(al_at(it, 1n), sym("stub")) ? xavFpHwAvx2StubP(nm) : null);
-      const fr = xavFpCheckItemFpx(insV, sts1, 0n, ni, nm, null, hwAvx2);
+      const hwMode = ((al_eq(al_at(it, 1n), sym("stub")) && al_truthy(xavFpHwAvx2StubP(nm))) ? 2n : ((al_eq(al_at(it, 1n), sym("rt")) && al_truthy(xavFpHwAvx2RtP(nm))) ? 1n : 0n));
+      const fr = xavFpCheckItemFpx(insV, sts1, 0n, ni, nm, null, hwMode);
       if ((!(al_equal(al_at(fr, 0n), "")))) {
         return [al_at(fr, 0n), statesV, p0];
       } else {
-        return xavFpRunGuards(iv, al_wrap((i + 1n)), n, instsV, o2iV, entM, gFma, gF16, gS41, g512, callOkM, vecSet(statesV, i, sts1), ((al_truthy(al_at(fr, 1n)) && (!al_truthy(hwAvx2))) ? mapPut(p0, nm, true) : p0));
+        return xavFpRunGuards(iv, al_wrap((i + 1n)), n, instsV, o2iV, entM, gFma, gF16, gS41, g512, callOkM, vecSet(statesV, i, sts1), (al_truthy(al_at(fr, 1n)) ? mapPut(p0, nm, true) : p0));
       }
     }
   }
@@ -3851,7 +4084,9 @@ function xavFpreVerifyImageBody(elf: string, form0: unknown, comp: string, td: s
       } else {
         const s41O = ((al_at(do_, 1n)).get("rt_has_sse41") ?? null);
         const a512O = ((al_at(do_, 1n)).get("rt_has_avx512vl_dq") ?? null);
-        return xavFpreVerifyImageTail(elf, form0, iv, niv, vbase, textEnd, dataOff, dv, dataFilesz, rwEnd, detIt, gFma, gF16, (pairp(s41O) ? head(s41O) : 0n), (pairp(a512O) ? head(a512O) : 0n), sseSt, al_at(do_, 2n), drefsCl, rootsCl, nth(4n, g), nth(5n, g), xavFpPutList(nth(6n, g), new Map()));
+        const jtblSet = xavFpCollectJtbls(nth(4n, form0), new Map());
+        const xstrRanges = xavFpXstrPayloadRanges(dobjsCl, elf, dataOff, dv, al_wrap((dv + nth(1n, g))), al_wrap((dv + dataFilesz)), jtblSet, null);
+        return xavFpreVerifyImageTail(elf, form0, iv, niv, vbase, textEnd, dataOff, dv, dataFilesz, rwEnd, detIt, gFma, gF16, (pairp(s41O) ? head(s41O) : 0n), (pairp(a512O) ? head(a512O) : 0n), sseSt, al_at(do_, 2n), xstrRanges, drefsCl, rootsCl, nth(4n, g), nth(5n, g), xavFpPutList(nth(6n, g), new Map()));
       }
     }
   }
@@ -3859,8 +4094,8 @@ function xavFpreVerifyImageBody(elf: string, form0: unknown, comp: string, td: s
 
 /** Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d). */
 // local
-function xavFpreVerifyImageTail(elf: string, form0: unknown, iv: readonly unknown[], niv: bigint, vbase: bigint, textEnd: bigint, dataOff: bigint, dv: bigint, dataFilesz: bigint, rwEnd: bigint, detIt: readonly unknown[], gFma: bigint, gF16: bigint, gS41: bigint, g512: bigint, sseSt: bigint, dranges: readonly unknown[], drefsCl: unknown, rootsCl: unknown, coreR: readonly unknown[], errR: readonly unknown[], fpreM: ReadonlyMap<unknown, unknown>): string {
-  const sr = xavFpScanSLoop(elf, dataOff, dv, 0n, (dataFilesz & -8n), iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, null);
+function xavFpreVerifyImageTail(elf: string, form0: unknown, iv: readonly unknown[], niv: bigint, vbase: bigint, textEnd: bigint, dataOff: bigint, dv: bigint, dataFilesz: bigint, rwEnd: bigint, detIt: readonly unknown[], gFma: bigint, gF16: bigint, gS41: bigint, g512: bigint, sseSt: bigint, dranges: readonly unknown[], xstrRanges: readonly unknown[], drefsCl: unknown, rootsCl: unknown, coreR: readonly unknown[], errR: readonly unknown[], fpreM: ReadonlyMap<unknown, unknown>): string {
+  const sr = xavFpScanSLoop(elf, dataOff, dv, 0n, (dataFilesz & -8n), iv, niv, vbase, textEnd, gFma, gF16, gS41, g512, xstrRanges, null);
   if ((!(al_equal(al_at(sr, 0n), "")))) {
     return al_at(sr, 0n);
   } else {
@@ -3868,9 +4103,10 @@ function xavFpreVerifyImageTail(elf: string, form0: unknown, iv: readonly unknow
     if ((!(al_equal(drefsCl, scanS)))) {
       return "recorded drefs differ from authoritative image data-word scan S";
     } else {
+      const codeS = xavFpFilterNonXstrS(scanS, xstrRanges, null);
       const detSt = al_at(detIt, 2n);
       const detEn = al_at(detIt, 3n);
-      const se = xavFpSEntries(scanS, iv, niv, detSt, detEn, new Map());
+      const se = xavFpSEntries(codeS, iv, niv, detSt, detEn, new Map());
       if ((!(al_equal(al_at(se, 0n), "")))) {
         return al_at(se, 0n);
       } else {
@@ -3897,7 +4133,7 @@ function xavFpreVerifyImageTail(elf: string, form0: unknown, iv: readonly unknow
               return al_at(gr, 0n);
             } else {
               const pp = xavFpClosePprime(iv, al_at(da, 1n), al_at(da, 3n), al_at(da, 4n), al_at(da, 2n), al_at(gr, 1n), elf, vbase, al_at(gr, 2n), 0n, niv, null);
-              return xavFpCheckRules(iv, al_at(da, 3n), al_at(da, 4n), pp, scanS, rootsM, fpreM, 0n, niv);
+              return xavFpCheckRules(iv, al_at(da, 3n), al_at(da, 4n), pp, codeS, rootsM, fpreM, 0n, niv);
             }
           }
         }
@@ -4085,8 +4321,10 @@ export function xavFpreDecoderUnitTests(): string {
   const cS41Bad = (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gF16) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + s41Ret);
   const c512Ok = (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), g512) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n, 98n, 242n, 245n, 40n, 64n, 194n], null) + vprolqRet);
   const c512Bad = (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gFma) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n], null) + vpmullqRet);
+  const cLeaSib = (xavFpUBytes([72n, 141n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), tgt) + xavFpUBytes([72n, 141n, 68n, 28n, 40n, 255n, 224n], null));
   const cases = [
     ["ptrarith", "xa_init_program", sym("stub"), cPtra, "code-pointer arithmetic"],
+    ["leasib", "xa_init_program", sym("stub"), cLeaSib, "code-pointer arithmetic via lea index"],
     ["detarith", "xa_init_program", sym("stub"), cDeta, "code-pointer arithmetic"],
     ["stk", "xa_init_program", sym("stub"), cStk, "code-pointer"],
     ["pushret", "xa_init_program", sym("stub"), cPret, "code-pointer pushed to stack"],
@@ -4140,6 +4378,62 @@ export function xavFpreDecoderUnitTests(): string {
       "UNGUARDED"
     ],
     [
+      "avx2-vpsadbw-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 101n, 246n, 254n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpmaddubsw-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 101n, 4n, 220n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpmaddwd-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 225n, 101n, 245n, 221n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpshufb-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 226n, 125n, 0n, 193n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vpermq-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 227n, 253n, 0n, 193n, 0n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx2-vperm2i128-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([196n, 227n, 125n, 70n, 193n, 1n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx-vaddpd-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([197n, 245n, 88n, 194n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
+      "avx-vzeroupper-unguarded",
+      "xfn_u",
+      sym("user"),
+      xavFpUBytes([197n, 248n, 119n, 195n], null),
+      "UNGUARDED"
+    ],
+    [
       "avx-vmovq-unguarded",
       "xfn_u",
       sym("user"),
@@ -4152,6 +4446,21 @@ export function xavFpreDecoderUnitTests(): string {
       sym("user"),
       (xavFpUBytes([76n, 139n, 29n], null) + xavFpURel32(al_wrap((st + 7n)), gFma) + xavFpUBytes([77n, 133n, 219n, 117n, 1n, 195n, 197n, 245n, 212n, 194n, 195n], null)),
       "GUARDED"
+    ],
+    [
+      "hw-rt-adler32-avx2-ok",
+      "rt_adler32_hw",
+      sym("rt"),
+      xavFpUBytes([196n, 225n, 101n, 246n, 254n, 195n], null),
+      "GUARDED"
+    ],
+    ["hw-rt-adler32-fma-still-p0", "rt_adler32_hw", sym("rt"), fmaRet, "UNGUARDED"],
+    [
+      "hw-rt-adler32-avx512-reject",
+      "rt_adler32_hw",
+      sym("rt"),
+      vpmullqRet,
+      "unguarded AVX-512 EVEX instruction"
     ],
     ["highbyte", "rt_unit", sym("rt"), cHb1, "UNGUARDED"],
     ["highbyte2", "rt_unit", sym("rt"), cHb2, "UNGUARDED"]

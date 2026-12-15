@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 78 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5348,6 +5348,184 @@ function xavA64CspNegMovwCases() {
   ];
 }
 
+/**
+ * Negative AArch64 MIR and A-CSP fixtures sealing 61-bit fixnum wraparound in `tc`/`stk` pointer offsets,
+ * `sub-ext` stack-frame sizing, and A-CSP `add-r-lsl`/`add-r`/`and-bm` constant folding.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegWrapCases() {
+  return [
+    [
+      "a64-neg-subext-sp-140tb",
+      true,
+      xavA64CspTDump("xfn_wrap_sp", 0n, [
+        [sym("lbl"), "xfn_wrap_sp"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 1n, 32768n, 2n],
+        [sym("sub-ext"), 31n, 31n, 1n],
+        [sym("add-ext"), 31n, 31n, 1n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unaligned or out-of-range sp ext adjustment"
+    ],
+    [
+      "a64-neg-tc-add-k48-overflow",
+      true,
+      xavA64CspTDump("xfn_wrap_tc", 0n, [
+        [sym("lbl"), "xfn_wrap_tc"],
+        [sym("mov-rr"), 0n, 28n],
+        [sym("movz"), 1n, 65535n, 2n],
+        [sym("add-r"), 0n, 0n, 1n],
+        [sym("movz"), 3n, 0n, 0n],
+        [sym("str-x"), 3n, 0n, 232n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ]),
+      "store through unknown-offset frame/TC pointer x0"
+    ],
+    [
+      "a64-neg-stk-sub-k48-overflow",
+      true,
+      xavA64CspTDump("xfn_wrap_stk", 0n, [
+        [sym("lbl"), "xfn_wrap_stk"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("mov-rr"), 0n, 29n],
+        [sym("movz"), 1n, 65535n, 2n],
+        [sym("sub-r"), 0n, 0n, 1n],
+        [sym("movz"), 3n, 7n, 0n],
+        [sym("stur-x"), 3n, 0n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "store through unknown-offset frame/TC pointer x0"
+    ],
+    [
+      "a64-csp-neg-addrlsl-61bit-wrap-tag3",
+      true,
+      xavA64CspTDump("xfn_wrap_lsl3", 1n, [
+        [sym("lbl"), "xfn_wrap_lsl3"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 1n, 0n],
+        [sym("stur-x"), 16n, 29n, -8n],
+        [sym("movz"), 17n, 7n, 0n],
+        [sym("stur-x"), 17n, 29n, -16n],
+        [sym("movz"), 0n, 3n, 0n],
+        [sym("movz"), 1n, 1n, 2n],
+        [sym("add-r-lsl"), 16n, 0n, 1n, 29n],
+        [sym("stur-x"), 16n, 29n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 7n, 0n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ],
+    [
+      "a64-csp-neg-addrlsl-61bit-wrap-nil",
+      true,
+      xavA64CspTDump("xfn_wrap_lsl7", 1n, [
+        [sym("lbl"), "xfn_wrap_lsl7"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 1n, 0n],
+        [sym("stur-x"), 16n, 29n, -8n],
+        [sym("movz"), 17n, 7n, 0n],
+        [sym("stur-x"), 17n, 29n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 1n, 2n],
+        [sym("add-r-lsl"), 16n, 0n, 1n, 29n],
+        [sym("stur-x"), 16n, 29n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 7n, 0n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ],
+    [
+      "a64-csp-neg-addr-dbl-61bit-wrap-nil",
+      true,
+      xavA64CspTDump("xfn_wrap_dbl7", 1n, [
+        [sym("lbl"), "xfn_wrap_dbl7"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 1n, 0n],
+        [sym("stur-x"), 16n, 29n, -8n],
+        [sym("movz"), 17n, 7n, 0n],
+        [sym("stur-x"), 17n, 29n, -16n],
+        [sym("movz"), 1n, 32768n, 2n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-i"), 1n, 1n, 7n],
+        [sym("stur-x"), 1n, 29n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 7n, 0n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ],
+    [
+      "a64-csp-neg-andbm-imms59-wrap-nil",
+      true,
+      xavA64CspTDump("xfn_wrap_bm7", 1n, [
+        [sym("lbl"), "xfn_wrap_bm7"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 1n, 0n],
+        [sym("stur-x"), 16n, 29n, -8n],
+        [sym("movz"), 17n, 7n, 0n],
+        [sym("stur-x"), 17n, 29n, -16n],
+        [sym("movz"), 1n, 0n, 0n],
+        [sym("orr-bm"), 1n, 1n, 0n, 59n],
+        [sym("add-i"), 1n, 1n, 1n],
+        [sym("add-r"), 1n, 1n, 1n],
+        [sym("add-i"), 1n, 1n, 7n],
+        [sym("stur-x"), 1n, 29n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("movz"), 1n, 7n, 0n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+    ]
+  ];
+}
+
 /** All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures. */
 // local
 /** @returns {readonly unknown[]} */
@@ -5374,7 +5552,10 @@ function xavA64NegCspCases() {
                       xavA64NegL2Cases(),
                       append(
                         xavA64CspNegR1074Cases(),
-                        append(xavA64CspNegTag0Cases(), append(xavA64CspNegMovwCases(), xavA64NegX27PinCases()))
+                        append(
+                          xavA64CspNegTag0Cases(),
+                          append(xavA64CspNegMovwCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                        )
                       )
                     )
                   )

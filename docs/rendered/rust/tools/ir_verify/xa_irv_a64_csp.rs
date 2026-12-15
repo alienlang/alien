@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2723,20 +2723,72 @@ fn xav_a64_csp_gset(st: Vec<Val>, r: Val, x: Val) -> Vec<Val> {
     }
 }
 
-/// Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
-/// multiple of 8 stay `tag0`, others become fresh.
+/// Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+/// bits stay zero, else `fresh`.
+// local
+fn xav_a64_csp_kadd_tok(a: i64, b: i64, sub_p: bool, fresh: Val) -> Val {
+    if (al_truthy(&(xav_a64_k48_p(a))) && al_truthy(&(xav_a64_k48_p(b)))) {
+        let nv = (if al_truthy(&(sub_p)) { al_wrap((a - b)) } else { al_wrap((a + b)) });
+        if al_truthy(&(xav_a64_k48_p(nv))) {
+            cons(sym("k"), nv)
+        } else if ((nv & 7) == 0) {
+            sym("tag0")
+        } else {
+            fresh
+        }
+    } else if (((a & 7) == 0) && ((b & 7) == 0)) {
+        sym("tag0")
+    } else {
+        fresh
+    }
+}
+
+/// Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+/// or result leaves `[-2^48, 2^48 - 1]`.
+// local
+fn xav_a64_csp_lsl_k48(a: i64, b: i64, sh: i64, sub_p: bool) -> Option<i64> {
+    if (!(al_truthy(&(xav_a64_k48_p(a))) && al_truthy(&(xav_a64_k48_p(b))) && (sh >= 0) && (sh <= 48))) {
+        None
+    } else {
+        let lim = (if (sh == 0) { 281474976710656 } else { (281474976710656 >> (sh & 63)) });
+        if ((b >= al_wrap((0 - lim))) && (b < lim)) {
+            let term = al_wrap((b << (sh & 63)));
+            let nv = (if al_truthy(&(sub_p)) { al_wrap((a - term)) } else { al_wrap((a + term)) });
+            if al_truthy(&(xav_a64_k48_p(nv))) {
+                nv
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+/// wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
 // local
 fn xav_a64_csp_tadd(a: Val, k: i64, fresh: Val) -> Val {
     if (pairp(a) && al_eq(head(a), sym("f"))) {
-        cons(sym("f"), al_wrap((tail(a) + k)))
+        let no = xav_a64_off_add(tail(a), k);
+        if al_truthy(&(fixnump(no))) {
+            cons(sym("f"), no)
+        } else {
+            sym("fpu")
+        }
     } else if al_eq(a, sym("fpu")) {
         sym("fpu")
     } else if (pairp(a) && al_eq(head(a), sym("tc"))) {
-        cons(sym("tc"), al_wrap((tail(a) + k)))
+        let no = xav_a64_off_add(tail(a), k);
+        if al_truthy(&(fixnump(no))) {
+            cons(sym("tc"), no)
+        } else {
+            sym("tcu")
+        }
     } else if al_eq(a, sym("tcu")) {
         sym("tcu")
     } else if (pairp(a) && al_eq(head(a), sym("k"))) {
-        cons(sym("k"), al_wrap((tail(a) + k)))
+        xav_a64_csp_kadd_tok(tail(a), k, None, fresh)
     } else if (al_eq(a, sym("tag0")) && ((k & 7) == 0)) {
         sym("tag0")
     } else {
@@ -2744,8 +2796,8 @@ fn xav_a64_csp_tadd(a: Val, k: i64, fresh: Val) -> Val {
     }
 }
 
-/// Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
-/// frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
+/// Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+/// with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
 // local
 fn xav_a64_csp_tadd_r(a: Val, b: Val, sub_p: bool, fresh: Val, gcs: HashMap<Val, Val>) -> Val {
     let kc = (|x| -> bool {
@@ -2758,10 +2810,7 @@ fn xav_a64_csp_tadd_r(a: Val, b: Val, sub_p: bool, fresh: Val, gcs: HashMap<Val,
         (al_truthy(&(xav_a64_csp_frame_tok_p(b))) || al_truthy(&(xav_a64_csp_tc_tok_p(b))))) {
         xav_a64_csp_tadd(b, tail(a), (if al_truthy(&(xav_a64_csp_frame_tok_p(b))) { sym("fpu") } else { sym("tcu") }))
     } else if (al_truthy(&(kc(a))) && al_truthy(&(kc(b)))) {
-        cons(
-            sym("k"),
-            (if al_truthy(&(sub_p)) { al_wrap((tail(a) - tail(b))) } else { al_wrap((tail(a) + tail(b))) })
-        )
+        xav_a64_csp_kadd_tok(tail(a), tail(b), sub_p, fresh)
     } else if (al_truthy(&(xav_a64_csp_frame_tok_p(a))) || al_truthy(&(xav_a64_csp_frame_tok_p(b)))) {
         sym("fpu")
     } else if (al_truthy(&(xav_a64_csp_tc_tok_p(a))) || al_truthy(&(xav_a64_csp_tc_tok_p(b)))) {
@@ -3191,15 +3240,8 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
                 al_eq(head(a), sym("k")) &&
                 pairp(b) &&
                 al_eq(head(b), sym("k")) &&
-                (sh < 60)) {
-                xav_a64_csp_gset(st, d, cons(
-                    sym("k"),
-                    if al_eq(op, sym("add-r-lsl")) {
-                        al_wrap((tail(a) + al_wrap((tail(b) << (sh & 63)))))
-                    } else {
-                        al_wrap((tail(a) - al_wrap((tail(b) << (sh & 63)))))
-                    }
-                ))
+                al_truthy(&(fixnump(xav_a64_csp_lsl_k48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl"))))))) {
+                xav_a64_csp_gset(st, d, cons(sym("k"), xav_a64_csp_lsl_k48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl")))))
             } else if (((sh >= 3) || al_truthy(&(xav_a64_csp_tag0_p(b, al_at(cx, 6))))) &&
                 (al_eq(op, sym("and-r-lsl")) || al_truthy(&(xav_a64_csp_tag0_p(a, al_at(cx, 6)))))) {
                 xav_a64_csp_gset(st, d, sym("tag0"))
@@ -3231,10 +3273,11 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
             xav_a64_csp_gset(st, d, sym("tag0"))
         } else if (pairp(c) &&
             al_eq(head(c), sym("k")) &&
+            al_truthy(&(fixnump(tail(c)))) &&
             (xav_i3(ins) == 0) &&
             al_truthy(&(fixnump(xav_i4(ins)))) &&
             (xav_i4(ins) >= 0) &&
-            (xav_i4(ins) < 60)) {
+            (xav_i4(ins) < 59)) {
             let m = al_wrap((al_wrap((1 << (al_wrap((xav_i4(ins) + 1)) & 63))) - 1));
             xav_a64_csp_gset(st, d, cons(
                 sym("k"),

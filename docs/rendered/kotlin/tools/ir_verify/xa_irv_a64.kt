@@ -2417,6 +2417,16 @@ private fun xavA64StepFrame(ins: List<Any?>, st: List<Any?>, wmask: Long, fnName
                             fnName + "@" + idx.toString() + ": stack pointer sp raised above frame base"
                         )
                     }
+                    !(xavA64OffOkP(nsp) != null) -> {
+                        return listOf(
+                            null,
+                            sp,
+                            fr,
+                            fps,
+                            fpo,
+                            fnName + "@" + idx.toString() + ": stack pointer sp out of frame bounds"
+                        )
+                    }
                     else -> {
                         return listOf(true, nsp, fr, fps, fpo, "")
                     }
@@ -2426,8 +2436,10 @@ private fun xavA64StepFrame(ins: List<Any?>, st: List<Any?>, wmask: Long, fnName
         ((op == "sub-ext" || op == "add-ext") && xavI1(ins) == 31L) -> {
             if (xavI2(ins) == 31L && consts.containsKey(xavI3(ins))) {
                 val mag = consts[xavI3(ins)]
-                val nsp = if (op == "sub-ext") sp - mag else sp + mag
-                if (mag > 0L && (nsp and 15L) == 0L && nsp <= (if (fr != null || fps != null) fpo else 0L)) {
+                val nsp = if (mag > 0L && xavA64OffOkP(mag) != null) xavA64OffAdd(sp, if (op == "sub-ext") 0L - mag else mag) else null
+                if (fixnump(nsp) != null &&
+                    (nsp and 15L) == 0L &&
+                    nsp <= (if (fr != null || fps != null) fpo else 0L)) {
                     return listOf(true, nsp, fr, fps, fpo, "")
                 } else {
                     return listOf(
@@ -2646,14 +2658,12 @@ private fun xavA64StepPtrs(ins: List<Any?>, st: List<Any?>, wmask: Long, framed:
                 val delta = if (op == "sub-i" || op == "sub-i12") 0L - mag else mag
                 when {
                     (rn == 28L || tcIn.containsKey(rn)) -> {
-                        return listOf(
-                            (tc0 + (rd to (if (rn == 28L) 0L else tcIn[rn]) + delta)),
-                            stk0,
-                            unk0,
-                            ctop0,
-                            ccand0,
-                            crec0
-                        )
+                        val no = xavA64OffAdd(if (rn == 28L) 0L else tcIn[rn], delta)
+                        if (fixnump(no) != null) {
+                            return listOf((tc0 + (rd to no)), stk0, unk0, ctop0, ccand0, crec0)
+                        } else {
+                            return listOf(tc0, stk0, unk0 or rbit, ctop0, ccand0, crec0)
+                        }
                     }
                     ((framed && rn == 29L) || rn == 31L || stkIn.containsKey(rn)) -> {
                         val bo = run {
@@ -2669,7 +2679,12 @@ private fun xavA64StepPtrs(ins: List<Any?>, st: List<Any?>, wmask: Long, framed:
                                 }
                             }
                         }
-                        return listOf(tc0, (stk0 + (rd to bo + delta)), unk0, ctop0, ccand0, crec0)
+                        val no = xavA64OffAdd(bo, delta)
+                        if (fixnump(no) != null) {
+                            return listOf(tc0, (stk0 + (rd to no)), unk0, ctop0, ccand0, crec0)
+                        } else {
+                            return listOf(tc0, stk0, unk0 or rbit, ctop0, ccand0, crec0)
+                        }
                     }
                     (op == "add-i" && delta == 32L && rn < 31L && !((st[27] and xavBit(rn)) == 0L)) -> {
                         return listOf(tc0, stk0, unk0 or rbit, ctop0, ccand0 or rbit, crec0)
@@ -2688,21 +2703,15 @@ private fun xavA64StepPtrs(ins: List<Any?>, st: List<Any?>, wmask: Long, framed:
                 val rn = xavI2(ins)
                 val rm = xavI3(ins)
                 val isSub = (op == "sub-r" || op == "sub-ext")
-                val hasC = (consts.containsKey(rm) && consts[rm] >= 0L)
+                val hasC = (consts.containsKey(rm) && consts[rm] >= 0L && xavA64OffOkP(consts[rm]) != null)
                 val delta = if (hasC != null) if (isSub != null) 0L - consts[rm] else consts[rm] else 0L
                 val pm = xavA64AllPtrMask(st) or (if (op == "add-ext" || op == "sub-ext") xavBit(31L) else 0L)
                 val rmPtr = (rm < 31L && !((pm and xavBit(rm)) == 0L))
                 when {
                     (!(rmPtr != null) && (rn == 28L || tcIn.containsKey(rn))) -> {
-                        if (hasC != null) {
-                            return listOf(
-                                (tc0 + (rd to (if (rn == 28L) 0L else tcIn[rn]) + delta)),
-                                stk0,
-                                unk0,
-                                ctop0,
-                                ccand0,
-                                crec0
-                            )
+                        val no = if (hasC != null) xavA64OffAdd(if (rn == 28L) 0L else tcIn[rn], delta) else null
+                        if (fixnump(no) != null) {
+                            return listOf((tc0 + (rd to no)), stk0, unk0, ctop0, ccand0, crec0)
                         } else {
                             return listOf(tc0, stk0, unk0 or rbit, ctop0, ccand0, crec0)
                         }
@@ -2711,21 +2720,22 @@ private fun xavA64StepPtrs(ins: List<Any?>, st: List<Any?>, wmask: Long, framed:
                         ((framed && rn == 29L) ||
                             ((op == "add-ext" || op == "sub-ext") && rn == 31L) ||
                             stkIn.containsKey(rn))) -> {
-                        if (hasC != null) {
-                            val bo = run {
-                                when {
-                                    rn == 29L -> {
-                                        fpOff
-                                    }
-                                    rn == 31L -> {
-                                        spOff
-                                    }
-                                    else -> {
-                                        stkIn[rn]
-                                    }
+                        val bo = run {
+                            when {
+                                rn == 29L -> {
+                                    fpOff
+                                }
+                                rn == 31L -> {
+                                    spOff
+                                }
+                                else -> {
+                                    stkIn[rn]
                                 }
                             }
-                            return listOf(tc0, (stk0 + (rd to bo + delta)), unk0, ctop0, ccand0, crec0)
+                        }
+                        val no = if (hasC != null) xavA64OffAdd(bo, delta) else null
+                        if (fixnump(no) != null) {
+                            return listOf(tc0, (stk0 + (rd to no)), unk0, ctop0, ccand0, crec0)
                         } else {
                             return listOf(tc0, stk0, unk0 or rbit, ctop0, ccand0, crec0)
                         }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3111,22 +3111,80 @@ function xavA64CspGset(st, r, x) {
 }
 
 /**
- * Token of `a + k` for a token `a`: frame addresses and constants offset exactly, `fpu` stays, tag-000 words plus a
- * multiple of 8 stay `tag0`, others become fresh.
+ * Exact signed 48-bit result `(k . v)` for `a + k` or `a - b` without 61-bit wrap; falls back to `'tag0` when low 3
+ * bits stay zero, else `fresh`.
  */
 // local
-/** @param {bigint} k @param {unknown} fresh @returns {unknown} */
+/** @param {bigint} a @param {bigint} b @param {boolean} subP */
+function xavA64CspKaddTok(a, b, subP, fresh) {
+  if ((al_truthy(xavA64K48P(a)) && al_truthy(xavA64K48P(b)))) {
+    const nv = (al_truthy(subP) ? al_wrap((a - b)) : al_wrap((a + b)));
+    if (al_truthy(xavA64K48P(nv))) {
+      return cons(sym("k"), nv);
+    } else if (((nv & 7n) === 0n)) {
+      return sym("tag0");
+    } else {
+      return fresh;
+    }
+  } else if ((((a & 7n) === 0n) && ((b & 7n) === 0n))) {
+    return sym("tag0");
+  } else {
+    return fresh;
+  }
+}
+
+/**
+ * Exact signed 48-bit result for `a +/- (b << sh)` without 61-bit `fxshl`/`fx+` wrap, or nil when any intermediate
+ * or result leaves `[-2^48, 2^48 - 1]`.
+ */
+// local
+/** @param {bigint} a @param {bigint} b @param {bigint} sh @param {boolean} subP @returns {(bigint | null)} */
+function xavA64CspLslK48(a, b, sh, subP) {
+  if ((!(al_truthy(xavA64K48P(a)) && al_truthy(xavA64K48P(b)) && (sh >= 0n) && (sh <= 48n)))) {
+    return null;
+  } else {
+    const lim = ((sh === 0n) ? 281474976710656n : (281474976710656n >> (sh & 63n)));
+    if (((b >= al_wrap((0n - lim))) && (b < lim))) {
+      const term = al_wrap((b << (sh & 63n)));
+      const nv = (al_truthy(subP) ? al_wrap((a - term)) : al_wrap((a + term)));
+      if (al_truthy(xavA64K48P(nv))) {
+        return nv;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Token of `a + k` for a token `a`: bounded frame/TC addresses and exact signed 48-bit constants offset without 61-bit
+ * wrap, overflowed frame/TC offsets widen to `fpu`/`tcu`, tag-000 words plus a multiple of 8 stay `tag0`, else `fresh`.
+ */
+// local
+/** @param {bigint} k */
 function xavA64CspTadd(a, k, fresh) {
   if ((pairp(a) && al_eq(head(a), sym("f")))) {
-    return cons(sym("f"), al_wrap((tail(a) + k)));
+    const no = xavA64OffAdd(tail(a), k);
+    if (al_truthy(fixnump(no))) {
+      return cons(sym("f"), no);
+    } else {
+      return sym("fpu");
+    }
   } else if (al_eq(a, sym("fpu"))) {
     return sym("fpu");
   } else if ((pairp(a) && al_eq(head(a), sym("tc")))) {
-    return cons(sym("tc"), al_wrap((tail(a) + k)));
+    const no = xavA64OffAdd(tail(a), k);
+    if (al_truthy(fixnump(no))) {
+      return cons(sym("tc"), no);
+    } else {
+      return sym("tcu");
+    }
   } else if (al_eq(a, sym("tcu"))) {
     return sym("tcu");
   } else if ((pairp(a) && al_eq(head(a), sym("k")))) {
-    return cons(sym("k"), al_wrap((tail(a) + k)));
+    return xavA64CspKaddTok(tail(a), k, null, fresh);
   } else if ((al_eq(a, sym("tag0")) && ((k & 7n) === 0n))) {
     return sym("tag0");
   } else {
@@ -3135,11 +3193,11 @@ function xavA64CspTadd(a, k, fresh) {
 }
 
 /**
- * Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus constant exact, any other mix with a
- * frame/TC address `fpu`/`tcu`, two constants folded, two tag-000 words stay `tag0`, anything else fresh.
+ * Token of a register add / subtract of tokens `a` and `b`: frame/TC address plus bounded constant exact, any other mix
+ * with a frame/TC address `fpu`/`tcu`, two signed 48-bit constants folded without 61-bit wrap, two tag-000 words stay `tag0`, else `fresh`.
  */
 // local
-/** @param {boolean} subP @param {unknown} fresh @param {ReadonlyMap<unknown, unknown>} gcs @returns {unknown} */
+/** @param {boolean} subP @param {ReadonlyMap<unknown, unknown>} gcs */
 function xavA64CspTaddR(a, b, subP, fresh, gcs) {
   const kc = ((x) => {
     return (pairp(x) && al_eq(head(x), sym("k")));
@@ -3151,7 +3209,7 @@ function xavA64CspTaddR(a, b, subP, fresh, gcs) {
     (al_truthy(xavA64CspFrameTokP(b)) || al_truthy(xavA64CspTcTokP(b))))) {
     return xavA64CspTadd(b, tail(a), (al_truthy(xavA64CspFrameTokP(b)) ? sym("fpu") : sym("tcu")));
   } else if ((al_truthy(kc(a)) && al_truthy(kc(b)))) {
-    return cons(sym("k"), (al_truthy(subP) ? al_wrap((tail(a) - tail(b))) : al_wrap((tail(a) + tail(b)))));
+    return xavA64CspKaddTok(tail(a), tail(b), subP, fresh);
   } else if ((al_truthy(xavA64CspFrameTokP(a)) || al_truthy(xavA64CspFrameTokP(b)))) {
     return sym("fpu");
   } else if ((al_truthy(xavA64CspTcTokP(a)) || al_truthy(xavA64CspTcTokP(b)))) {
@@ -3669,15 +3727,8 @@ function xavA64CspStepRaw(st, ins, j, cx) {
           al_eq(head(a), sym("k")) &&
           pairp(b) &&
           al_eq(head(b), sym("k")) &&
-          (sh < 60n))) {
-          return xavA64CspGset(st, d, cons(
-            sym("k"),
-            (
-              al_eq(op, sym("add-r-lsl"))
-                ? al_wrap((tail(a) + al_wrap((tail(b) << (sh & 63n)))))
-                : al_wrap((tail(a) - al_wrap((tail(b) << (sh & 63n)))))
-            )
-          ));
+          al_truthy(fixnump(xavA64CspLslK48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl"))))))) {
+          return xavA64CspGset(st, d, cons(sym("k"), xavA64CspLslK48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl")))));
         } else if ((((sh >= 3n) || al_truthy(xavA64CspTag0P(b, al_at(cx, 6n)))) &&
           (al_eq(op, sym("and-r-lsl")) || al_truthy(xavA64CspTag0P(a, al_at(cx, 6n)))))) {
           return xavA64CspGset(st, d, sym("tag0"));
@@ -3716,10 +3767,11 @@ function xavA64CspStepRaw(st, ins, j, cx) {
         return xavA64CspGset(st, d, sym("tag0"));
       } else if ((pairp(c) &&
         al_eq(head(c), sym("k")) &&
+        al_truthy(fixnump(tail(c))) &&
         al_equal(xavI3(ins), 0n) &&
         al_truthy(fixnump(xavI4(ins))) &&
         (xavI4(ins) >= 0n) &&
-        (xavI4(ins) < 60n))) {
+        (xavI4(ins) < 59n))) {
         const m = al_wrap((al_wrap((1n << (al_wrap((xavI4(ins) + 1n)) & 63n))) - 1n));
         return xavA64CspGset(st, d, cons(
           sym("k"),

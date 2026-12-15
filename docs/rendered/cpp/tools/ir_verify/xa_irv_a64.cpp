@@ -2841,6 +2841,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         return std::make_tuple(false, sp, al_truthy(fr), al_truthy(fps), fpo, al_cat(fn_name, "@", al_str(idx), ": unaligned stack pointer sp (", al_str(nsp), ")"));
       } else if (nsp > al_if((al_truthy(fr) || al_truthy(fps)), [&]() { return fpo; }, [&]() { return int64_t{0}; })) {
         return std::make_tuple(false, sp, al_truthy(fr), al_truthy(fps), fpo, al_cat(fn_name, "@", al_str(idx), ": stack pointer sp raised above frame base"));
+      } else if (!al_truthy(xav_a64_off_ok_p(nsp))) {
+        return std::make_tuple(false, sp, al_truthy(fr), al_truthy(fps), fpo, al_cat(fn_name, "@", al_str(idx), ": stack pointer sp out of frame bounds"));
       } else {
         return std::make_tuple(true, nsp, al_truthy(fr), al_truthy(fps), fpo, "");
       }
@@ -2849,8 +2851,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (xav_i1(ins) == int64_t{31})) {
     if ((xav_i2(ins) == int64_t{31}) && al_has(consts, xav_i3(ins))) {
       const auto mag = al_get(consts, xav_i3(ins));
-      const auto nsp = al_if(al_eq(op, al_sym("sub-ext")), [&]() { return al_fx_sub(sp, mag); }, [&]() { return al_fx_add(sp, mag); });
-      if ((mag > int64_t{0}) &&
+      const auto nsp = [&]() -> AlVal {
+        if ((mag > int64_t{0}) && al_truthy(xav_a64_off_ok_p(mag))) {
+          return xav_a64_off_add(
+            sp,
+            al_if(al_eq(op, al_sym("sub-ext")), [&]() { return al_fx_sub(int64_t{0}, mag); }, [&]() { return mag; })
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      if (al_truthy(fixnump(nsp)) &&
         ((nsp & int64_t{15}) == int64_t{0}) &&
         (nsp <= al_if((al_truthy(fr) || al_truthy(fps)), [&]() { return fpo; }, [&]() { return int64_t{0}; }))) {
         return std::make_tuple(true, nsp, al_truthy(fr), al_truthy(fps), fpo, "");
@@ -3006,7 +3017,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
       const auto mag = al_if((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
       const auto delta = al_if((al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_sub(int64_t{0}, mag); }, [&]() { return mag; });
       if ((rn == int64_t{28}) || al_has(tc_in, rn)) {
-        return std::make_tuple(al_put(tc0, rd, al_fx_add(al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }), delta)), stk0, unk0, ctop0, ccand0, crec0);
+        const auto no = xav_a64_off_add(
+          al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }),
+          delta
+        );
+        if (al_truthy(fixnump(no))) {
+          return std::make_tuple(al_put(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0);
+        } else {
+          return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+        }
       } else if ((framed && (rn == int64_t{29})) || (rn == int64_t{31}) || al_has(stk_in, rn)) {
         const auto bo = [&]() -> AlVal {
           if (rn == int64_t{29}) {
@@ -3017,7 +3036,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
             return al_get(stk_in, rn);
           }
         }();
-        return std::make_tuple(tc0, al_put(stk0, rd, al_fx_add(bo, delta)), unk0, ctop0, ccand0, crec0);
+        const auto no = xav_a64_off_add(bo, delta);
+        if (al_truthy(fixnump(no))) {
+          return std::make_tuple(tc0, al_put(stk0, rd, no), unk0, ctop0, ccand0, crec0);
+        } else {
+          return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+        }
       } else if (al_eq(op, al_sym("add-i")) &&
         (delta == int64_t{32}) &&
         (rn < int64_t{31}) &&
@@ -3039,7 +3063,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
       const auto rn = xav_i2(ins);
       const auto rm = xav_i3(ins);
       const auto is_sub = (al_eq(op, al_sym("sub-r")) || al_eq(op, al_sym("sub-ext")));
-      const auto has_c = (al_has(consts, rm) && (al_get(consts, rm) >= int64_t{0}));
+      const auto has_c = al_and(
+        al_has(consts, rm),
+        [&]() -> AlVal {
+          return al_and(
+            (al_get(consts, rm) >= int64_t{0}),
+            [&]() -> AlVal {
+              return xav_a64_off_ok_p(al_get(consts, rm));
+            }
+          );
+        }
+      );
       const auto delta = [&]() -> AlVal {
         if (al_truthy(has_c)) {
           if (al_truthy(is_sub)) {
@@ -3054,8 +3088,18 @@ inline std::string al_read_file(const std::string&) { return {}; }
       const auto pm = (xav_a64_all_ptr_mask(st) | al_if((al_eq(op, al_sym("add-ext")) || al_eq(op, al_sym("sub-ext"))), [&]() { return xav_bit(int64_t{31}); }, [&]() { return int64_t{0}; }));
       const auto rm_ptr = ((rm < int64_t{31}) && (!((pm & xav_bit(rm)) == int64_t{0})));
       if ((!al_truthy(rm_ptr)) && ((rn == int64_t{28}) || al_has(tc_in, rn))) {
-        if (al_truthy(has_c)) {
-          return std::make_tuple(al_put(tc0, rd, al_fx_add(al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }), delta)), stk0, unk0, ctop0, ccand0, crec0);
+        const auto no = [&]() -> AlVal {
+          if (al_truthy(has_c)) {
+            return xav_a64_off_add(
+              al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }),
+              delta
+            );
+          } else {
+            return nullptr;
+          }
+        }();
+        if (al_truthy(fixnump(no))) {
+          return std::make_tuple(al_put(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0);
         } else {
           return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
         }
@@ -3063,17 +3107,18 @@ inline std::string al_read_file(const std::string&) { return {}; }
         ((framed && (rn == int64_t{29})) ||
           ((al_eq(op, al_sym("add-ext")) || al_eq(op, al_sym("sub-ext"))) && (rn == int64_t{31})) ||
           al_has(stk_in, rn))) {
-        if (al_truthy(has_c)) {
-          const auto bo = [&]() -> AlVal {
-            if (rn == int64_t{29}) {
-              return fp_off;
-            } else if (rn == int64_t{31}) {
-              return sp_off;
-            } else {
-              return al_get(stk_in, rn);
-            }
-          }();
-          return std::make_tuple(tc0, al_put(stk0, rd, al_fx_add(bo, delta)), unk0, ctop0, ccand0, crec0);
+        const auto bo = [&]() -> AlVal {
+          if (rn == int64_t{29}) {
+            return fp_off;
+          } else if (rn == int64_t{31}) {
+            return sp_off;
+          } else {
+            return al_get(stk_in, rn);
+          }
+        }();
+        const auto no = al_if(al_truthy(has_c), [&]() { return xav_a64_off_add(bo, delta); }, [&]() { return nullptr; });
+        if (al_truthy(fixnump(no))) {
+          return std::make_tuple(tc0, al_put(stk0, rd, no), unk0, ctop0, ccand0, crec0);
         } else {
           return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 139 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -220,6 +220,7 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
     return out;
   } else { (void)x; return R{}; }
 }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -546,9 +547,10 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 
+[[nodiscard]] AlMap xav_fp_jtbl_names(auto jts, AlMap m);
 [[nodiscard]] std::string xav_fp_check_roots_loop(std::vector<AlVal> ks, AlMap iset);
 [[nodiscard]] std::string xav_fpre_verify_image_body(std::string elf, auto form0, std::string comp, std::string td, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t data_off, int64_t dv, int64_t data_filesz, int64_t data_memsz, int64_t rw_end, std::vector<AlVal> det_it, int64_t g_fma, int64_t g_f16, int64_t g_sha, int64_t sse_st, auto dargs_cl, auto iargs_cl, auto dobjs_cl, auto drefs_cl, auto roots_cl);
-[[nodiscard]] std::string xav_fpre_verify_image_tail(std::string elf, auto form0, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t data_off, int64_t dv, int64_t data_filesz, int64_t rw_end, std::vector<AlVal> det_it, int64_t g_fma, int64_t g_f16, int64_t g_s41, int64_t g_512, int64_t sse_st, std::vector<AlVal> dranges, auto drefs_cl, auto roots_cl, std::vector<AlVal> core_r, std::vector<AlVal> err_r, AlMap fpre_m);
+[[nodiscard]] std::string xav_fpre_verify_image_tail(std::string elf, auto form0, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t data_off, int64_t dv, int64_t data_filesz, int64_t rw_end, std::vector<AlVal> det_it, int64_t g_fma, int64_t g_f16, int64_t g_s41, int64_t g_512, int64_t sse_st, std::vector<AlVal> dranges, std::vector<AlVal> xstr_ranges, auto drefs_cl, auto roots_cl, std::vector<AlVal> core_r, std::vector<AlVal> err_r, AlMap fpre_m);
 [[nodiscard]] std::string xav_fp_u_run_cases(std::vector<AlVal> cs);
 
 /// Read signed 8-bit integer at offset `p` in `s`.
@@ -1192,33 +1194,190 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// True when `va` lies strictly inside `[lo, hi)` of some verified static string payload span in `ranges`.
+// local
+[[nodiscard]] bool xav_fp_in_xstr_payload_p(std::vector<AlVal> ranges, int64_t va) {
+  if (al_list_empty(ranges)) {
+    return false;
+  } else if ((va >= al_head(al_head(ranges))) && (va < al_tail(al_head(ranges)))) {
+    return true;
+  } else {
+    return xav_fp_in_xstr_payload_p(al_tail(ranges), va);
+  }
+}
+
+/// Collect declared jump-table label names from `USER-MIR` function entries `(flbl ngc ... insts jts ...)`.
+// local
+[[nodiscard]] AlMap xav_fp_collect_jtbls(auto umir, AlMap m) {
+  if (!al_is_pair(umir)) {
+    return m;
+  } else {
+    const auto fe = al_head(umir);
+    const auto jts = al_if((al_is_pair(fe) && (xav_list_len(fe) >= int64_t{6})), [&]() { return al_nth(int64_t{5}, fe); }, [&]() { return nullptr; });
+    return xav_fp_collect_jtbls(al_tail(umir), xav_fp_jtbl_names(jts, m));
+  }
+}
+
+/// Insert each jump-table label `(car jt)` from `jts` into set map `m`.
+// local
+[[nodiscard]] AlMap xav_fp_jtbl_names(auto jts, AlMap m) {
+  if (!al_is_pair(jts)) {
+    return m;
+  } else {
+    const auto jt = al_head(jts);
+    return xav_fp_jtbl_names(
+      al_tail(jts),
+      al_if((al_is_pair(jt) && al_is_str(al_head(jt))), [&]() { return al_put(m, al_head(jt), true); }, [&]() { return m; })
+    );
+  }
+}
+
+/// True when ELF bytes `[p, end)` are all NUL (`0`).
+// local
+[[nodiscard]] bool xav_fp_zero_bytes_p(std::string elf, int64_t p, int64_t end) {
+  if (p >= end) {
+    return true;
+  } else if (!(al_at(elf, p) == int64_t{0})) {
+    return false;
+  } else {
+    return xav_fp_zero_bytes_p(elf, al_fx_add(p, int64_t{1}), end);
+  }
+}
+
+/// Collect verified static string payload spans `[base+16, base+sz)` from user file-backed `data-objs` (`xstr_*`,
+/// not in `jtbl-set`, exact static HDR_STR `(sz<<8)|16` header, exact `slen` length word, and zero NUL+pad tail).
+// local
+[[nodiscard]] std::vector<AlVal> xav_fp_xstr_payload_ranges(std::vector<AlVal> dobjs, std::string elf, int64_t data_off, int64_t dv, int64_t udata_lo, int64_t fb_end, AlMap jtbl_set, std::vector<AlVal> acc) {
+  if (al_list_empty(dobjs)) {
+    return al_reverse(acc);
+  } else {
+    const auto o = al_head(dobjs);
+    const auto nm = al_nth(int64_t{0}, o);
+    const auto base = al_nth(int64_t{1}, o);
+    const auto sz = al_nth(int64_t{2}, o);
+    const auto en = al_fx_add(base, sz);
+    if (al_truthy(xav_str_starts_with_p(nm, "xstr_")) &&
+      (!(al_has(jtbl_set, nm))) &&
+      (base >= udata_lo) &&
+      (en <= fb_end) &&
+      (sz >= int64_t{24}) &&
+      ((base & int64_t{7}) == int64_t{0}) &&
+      ((sz & int64_t{7}) == int64_t{0})) {
+      const auto foff = al_fx_add(data_off, al_fx_sub(base, dv));
+      const auto hdr = xav_fp_u64(elf, foff);
+      const auto slen = xav_fp_u64(elf, al_fx_add(foff, int64_t{8}));
+      const auto want_hdr = (al_shl(sz, int64_t{8}) | int64_t{16});
+      const auto ok = al_and(
+        fixnump(hdr),
+        [&]() -> AlVal {
+          return al_and(
+            (hdr == want_hdr),
+            [&]() -> AlVal {
+              return al_and(
+                fixnump(slen),
+                [&]() -> AlVal {
+                  return ((slen >= int64_t{0}) &&
+                    (slen <= al_fx_sub(sz, int64_t{17})) &&
+                    ((al_fx_add(al_fx_add(int64_t{17}, slen), int64_t{7}) & int64_t{-8}) == sz) &&
+                    xav_fp_zero_bytes_p(
+                      elf,
+                      al_fx_add(foff, al_fx_add(int64_t{16}, slen)),
+                      al_fx_add(foff, sz)
+                    ));
+                }
+              );
+            }
+          );
+        }
+      );
+      return xav_fp_xstr_payload_ranges(
+        al_tail(dobjs),
+        elf,
+        data_off,
+        dv,
+        udata_lo,
+        fb_end,
+        jtbl_set,
+        al_if(al_truthy(ok), [&]() { return al_cons(al_cons(al_fx_add(base, int64_t{16}), en), acc); }, [&]() { return acc; })
+      );
+    } else {
+      return xav_fp_xstr_payload_ranges(
+        al_tail(dobjs),
+        elf,
+        data_off,
+        dv,
+        udata_lo,
+        fb_end,
+        jtbl_set,
+        acc
+      );
+    }
+  }
+}
+
+/// Drop `scan-s` entries whose data-word VA lies inside a verified `xstr_*` string literal payload (`xstr-ranges`).
+// local
+[[nodiscard]] std::vector<AlVal> xav_fp_filter_non_xstr_s(std::vector<AlVal> scan_s, std::vector<AlVal> xstr_ranges, std::vector<AlVal> acc) {
+  if (al_list_empty(scan_s)) {
+    return al_reverse(acc);
+  } else {
+    const auto d = al_head(scan_s);
+    return xav_fp_filter_non_xstr_s(
+      al_tail(scan_s),
+      xstr_ranges,
+      al_if(xav_fp_in_xstr_payload_p(xstr_ranges, al_nth(int64_t{0}, d)), [&]() { return acc; }, [&]() { return al_cons(d, acc); })
+    );
+  }
+}
+
 /// Scan every 8-aligned word of `[data-off, data-off + (data-filesz & ~7))`, returning `#(err scan-list)`.
 // local
-[[nodiscard]] std::vector<AlVal> xav_fp_scan_s_loop(std::string elf, int64_t doff, int64_t dv, int64_t j, int64_t end, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t g_fma, int64_t g_f16, int64_t g_s41, int64_t g_512, std::vector<AlVal> acc) {
+[[nodiscard]] std::vector<AlVal> xav_fp_scan_s_loop(std::string elf, int64_t doff, int64_t dv, int64_t j, int64_t end, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t g_fma, int64_t g_f16, int64_t g_s41, int64_t g_512, std::vector<AlVal> xstr_ranges, std::vector<AlVal> acc) {
   if (j >= end) {
     return std::vector<AlVal>{"", al_reverse(acc)};
   } else {
+    const auto dva = al_fx_add(dv, j);
     const auto w = xav_fp_u64(elf, al_fx_add(doff, j));
-    if (xav_fp_in_flag_p(w, g_fma) ||
-      xav_fp_in_flag_p(w, g_f16) ||
-      ((g_s41 > int64_t{0}) && xav_fp_in_flag_p(w, g_s41)) ||
-      ((g_512 > int64_t{0}) && xav_fp_in_flag_p(w, g_512))) {
+    const auto in_xstr = xav_fp_in_xstr_payload_p(xstr_ranges, dva);
+    if ((!al_truthy(in_xstr)) &&
+      (xav_fp_in_flag_p(w, g_fma) ||
+        xav_fp_in_flag_p(w, g_f16) ||
+        ((g_s41 > int64_t{0}) && xav_fp_in_flag_p(w, g_s41)) ||
+        ((g_512 > int64_t{0}) && xav_fp_in_flag_p(w, g_512)))) {
       return std::vector<AlVal>{
-        al_cat("data word at ", al_str(al_fx_add(dv, j)), " names a guard flag address"),
+        al_cat("data word at ", al_str(dva), " names a guard flag address"),
         nullptr,
       };
-    } else if ((w >= vbase) && (w < al_fx_add(vbase, int64_t{192}))) {
+    } else if ((!al_truthy(in_xstr)) && (w >= vbase) && (w < al_fx_add(vbase, int64_t{192}))) {
       return std::vector<AlVal>{
-        al_cat("data word at ", al_str(al_fx_add(dv, j)), " points into ELF header prefix"),
+        al_cat("data word at ", al_str(dva), " points into ELF header prefix"),
         nullptr,
       };
     } else if ((w >= al_fx_add(vbase, int64_t{192})) && (w < al_fx_add(vbase, text_end))) {
       const auto it = xav_fp_find_item(iv, int64_t{0}, niv, w);
-      if (al_is_null(it)) {
+      if (al_is_null(it) && (!al_truthy(in_xstr))) {
         return std::vector<AlVal>{
-          al_cat("data word at ", al_str(al_fx_add(dv, j)), " points into an alignment gap"),
+          al_cat("data word at ", al_str(dva), " points into an alignment gap"),
           nullptr,
         };
+      } else if (al_is_null(it)) {
+        return xav_fp_scan_s_loop(
+          elf,
+          doff,
+          dv,
+          al_fx_add(j, int64_t{8}),
+          end,
+          iv,
+          niv,
+          vbase,
+          text_end,
+          g_fma,
+          g_f16,
+          g_s41,
+          g_512,
+          xstr_ranges,
+          acc
+        );
       } else {
         return xav_fp_scan_s_loop(
           elf,
@@ -1234,7 +1393,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           g_f16,
           g_s41,
           g_512,
-          al_cons(al_list(al_fx_add(dv, j), al_at_c<0>(it), w), acc)
+          xstr_ranges,
+          al_cons(al_list(dva, al_at_c<0>(it), w), acc)
         );
       }
     } else {
@@ -1252,6 +1412,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         g_f16,
         g_s41,
         g_512,
+        xstr_ranges,
         acc
       );
     }
@@ -1704,9 +1865,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Decode ModRM + optional SIB + displacement starting at `p` (after opcode byte).
-/// Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp)`.
+/// Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp sib-base sib-idx)`.
 // local
-[[nodiscard]] std::vector<AlVal> xav_fp_dec_modrm(std::string s, int64_t p, int64_t end, int64_t rex_r, int64_t rex_b) {
+[[nodiscard]] std::vector<AlVal> xav_fp_dec_modrm(std::string s, int64_t p, int64_t end, int64_t rex_r, int64_t rex_x, int64_t rex_b) {
   if (p >= end) {
     return std::vector<AlVal>{
       int64_t{-1},
@@ -1717,6 +1878,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       int64_t{0},
       nullptr,
       int64_t{0},
+      int64_t{-1},
+      int64_t{-1},
     };
   } else {
     const auto mrm = al_at(s, p);
@@ -1726,7 +1889,18 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     const auto rm = (rm_lo | al_shl(rex_b, int64_t{3}));
     const auto p1 = al_fx_add(p, int64_t{1});
     if (mod == int64_t{3}) {
-      return std::vector<AlVal>{p1, int64_t{3}, reg, rm, nullptr, int64_t{0}, nullptr, int64_t{0}};
+      return std::vector<AlVal>{
+        p1,
+        int64_t{3},
+        reg,
+        rm,
+        nullptr,
+        int64_t{0},
+        nullptr,
+        int64_t{0},
+        int64_t{-1},
+        int64_t{-1},
+      };
     } else if ((mod == int64_t{0}) && (rm_lo == int64_t{5})) {
       if (al_fx_add(p1, int64_t{4}) > end) {
         return std::vector<AlVal>{
@@ -1738,6 +1912,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           int64_t{0},
           nullptr,
           int64_t{0},
+          int64_t{-1},
+          int64_t{-1},
         };
       } else {
         return std::vector<AlVal>{
@@ -1749,6 +1925,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           xav_fp_i32(s, p1),
           nullptr,
           int64_t{0},
+          int64_t{-1},
+          int64_t{-1},
         };
       }
     } else {
@@ -1756,6 +1934,17 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto sib = al_if((al_truthy(has_sib) && (p1 < end)), [&]() { return al_at(s, p1); }, [&]() { return int64_t{0}; });
       const auto p2 = al_if(al_truthy(has_sib), [&]() { return al_fx_add(p1, int64_t{1}); }, [&]() { return p1; });
       const auto base_lo = al_if(al_truthy(has_sib), [&]() { return (sib & int64_t{7}); }, [&]() { return rm_lo; });
+      const auto sib_base = [&]() -> AlVal {
+        if (!al_truthy(has_sib)) {
+          return rm;
+        } else if ((mod == int64_t{0}) && (base_lo == int64_t{5})) {
+          return int64_t{-1};
+        } else {
+          return (base_lo | al_shl(rex_b, int64_t{3}));
+        }
+      }();
+      const auto idx_raw = al_if(al_truthy(has_sib), [&]() { return ((al_shr(sib, int64_t{3}) & int64_t{7}) | al_shl(rex_x, int64_t{3})); }, [&]() { return int64_t{4}; });
+      const auto sib_idx = al_if((idx_raw == int64_t{4}), [&]() { return int64_t{-1}; }, [&]() { return idx_raw; });
       const auto disp_len = [&]() -> AlVal {
         if (mod == int64_t{1}) {
           return int64_t{1};
@@ -1792,9 +1981,22 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           int64_t{0},
           nullptr,
           int64_t{0},
+          int64_t{-1},
+          int64_t{-1},
         };
       } else {
-        return std::vector<AlVal>{p3, mod, reg, rm, nullptr, int64_t{0}, rbp_p, rbp_d};
+        return std::vector<AlVal>{
+          p3,
+          mod,
+          reg,
+          rm,
+          nullptr,
+          int64_t{0},
+          rbp_p,
+          rbp_d,
+          sib_base,
+          sib_idx,
+        };
       }
     }
   }
@@ -1818,31 +2020,45 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     (op == int64_t{198}));
 }
 
-/// True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
-/// `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
-/// vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+/// True when VEX.128 (`L=0`) map/opcode is a scalar BMI1/BMI2 GPR instruction (not an AVX/AVX2 vector op).
+/// BMI1/BMI2 map 2: 0xF2 andn, 0xF3 blsr/blsmsk/blsi, 0xF5 bzhi/pext/pdep, 0xF6 mulx, 0xF7 bextr/shlx/sarx/shrx; map 3: 0xF0 rorx.
 // local
-[[nodiscard]] bool xav_fp_avx2_int_op_p(int64_t map_sel, int64_t op) {
-  return (((map_sel == int64_t{2}) && (op == int64_t{89})) ||
-    ((map_sel == int64_t{3}) && ((op == int64_t{56}) || (op == int64_t{57}))) ||
-    ((map_sel == int64_t{1}) &&
-      ((op == int64_t{251}) ||
-        (op == int64_t{219}) ||
-        (op == int64_t{244}) ||
-        (op == int64_t{108}) ||
-        (op == int64_t{115}) ||
-        (op == int64_t{112}) ||
-        (op == int64_t{212}) ||
-        (op == int64_t{239}) ||
-        (op == int64_t{235}) ||
-        (op == int64_t{116}) ||
-        (op == int64_t{100}) ||
-        (op == int64_t{102}) ||
-        (op == int64_t{111}) ||
-        (op == int64_t{127}))));
+[[nodiscard]] bool xav_fp_vex_bmi_op_p(int64_t map_sel, int64_t op) {
+  return (((map_sel == int64_t{2}) &&
+      ((op == int64_t{242}) ||
+        (op == int64_t{243}) ||
+        (op == int64_t{245}) ||
+        (op == int64_t{246}) ||
+        (op == int64_t{247}))) ||
+    ((map_sel == int64_t{3}) && (op == int64_t{240})));
+}
+
+/// True when VEX/EVEX map/opcode can write its memory operand (`mod != 3`), conservatively covering all vector/lane stores.
+// local
+[[nodiscard]] bool xav_fp_vex_wr_op_p(int64_t map_sel, int64_t op) {
+  return (((map_sel == int64_t{1}) &&
+      ((op == int64_t{17}) ||
+        (op == int64_t{19}) ||
+        (op == int64_t{23}) ||
+        (op == int64_t{41}) ||
+        (op == int64_t{43}) ||
+        (op == int64_t{126}) ||
+        (op == int64_t{127}) ||
+        (op == int64_t{174}) ||
+        (op == int64_t{214}) ||
+        (op == int64_t{231}))) ||
+    ((map_sel == int64_t{2}) &&
+      ((op == int64_t{46}) || (op == int64_t{47}) || (op == int64_t{142}))) ||
+    ((map_sel == int64_t{3}) &&
+      (((op >= int64_t{20}) && (op <= int64_t{23})) ||
+        (op == int64_t{25}) ||
+        (op == int64_t{29}) ||
+        (op == int64_t{57}))));
 }
 
 /// Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
+/// Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
+/// every other VEX instruction (all 256-bit AVX/AVX2 FP/int, 128-bit VEX AVX/AVX2, vzeroupper/vzeroall) -> `'avx2`.
 // local
 [[nodiscard]] std::vector<AlVal> xav_fp_dec_vex(std::string s, int64_t p0, int64_t p, int64_t end, int64_t pc) {
   const auto v0 = al_at(s, p);
@@ -1864,6 +2080,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     const auto b1 = al_at(s, al_fx_add(p, int64_t{1}));
     const auto map_sel = al_if(al_truthy(vex3), [&]() { return (b1 & int64_t{31}); }, [&]() { return int64_t{1}; });
     const auto rex_r = (((b1 & int64_t{128}) == int64_t{0}) ? int64_t{1} : int64_t{0});
+    const auto rex_x = ((al_truthy(vex3) && ((b1 & int64_t{64}) == int64_t{0})) ? int64_t{1} : int64_t{0});
     const auto rex_b = ((al_truthy(vex3) && ((b1 & int64_t{32}) == int64_t{0})) ? int64_t{1} : int64_t{0});
     const auto vex_l = (!((al_at(s, al_fx_add(p, (al_truthy(vex3) ? int64_t{2} : int64_t{1}))) & int64_t{4}) == int64_t{0}));
     const auto op = al_at(s, al_fx_add(p, hdr));
@@ -1889,11 +2106,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         nullptr,
         int64_t{0},
         nullptr,
-        nullptr,
+        al_sym("avx2"),
         sexp(al_sym("kill-all")),
       };
     } else {
-      const auto mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_b);
+      const auto mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_x, rex_b);
       const auto p_imm = al_at_c<0>(mr);
       const auto has_imm = al_or(
         (map_sel == int64_t{3}),
@@ -1905,21 +2122,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto fpx = [&]() -> AlVal {
         if ((map_sel == int64_t{2}) && xav_fp_fma3_op_p(op)) {
           return al_sym("fma");
-        } else if (al_truthy(vex_l) && xav_fp_avx2_int_op_p(map_sel, op)) {
-          return al_sym("avx2");
-        } else if (al_truthy(vex3) &&
-          (map_sel == int64_t{1}) &&
-          ((op == int64_t{110}) || (op == int64_t{126}))) {
-          return al_sym("avx2");
         } else if (((map_sel == int64_t{2}) && (op == int64_t{19})) ||
           ((map_sel == int64_t{3}) && (op == int64_t{29}))) {
           return al_sym("f16c");
+        } else if (al_truthy(vex_l) || (!(xav_fp_vex_bmi_op_p(map_sel, op)))) {
+          return al_sym("avx2");
         } else {
           return nullptr;
         }
       }();
-      const auto wr_p = ((map_sel == int64_t{1}) &&
-        ((op == int64_t{17}) || (op == int64_t{127}) || (op == int64_t{41}) || (op == int64_t{214})));
+      const auto wr_p = xav_fp_vex_wr_op_p(map_sel, op);
       const auto rip_p = al_at_c<4>(mr);
       const auto rip_a = al_if(al_truthy(rip_p), [&]() { return al_fx_add(al_fx_add(pc, al_fx_sub(p_end, p0)), al_at_c<5>(mr)); }, [&]() { return int64_t{0}; });
       const auto rk = [&]() -> AlVal {
@@ -1982,6 +2194,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     const auto e1 = al_at(s, al_fx_add(p, int64_t{2}));
     const auto map_sel = (e0 & int64_t{7});
     const auto rex_r = (((e0 & int64_t{128}) == int64_t{0}) ? int64_t{1} : int64_t{0});
+    const auto rex_x = (((e0 & int64_t{64}) == int64_t{0}) ? int64_t{1} : int64_t{0});
     const auto rex_b = (((e0 & int64_t{32}) == int64_t{0}) ? int64_t{1} : int64_t{0});
     const auto op = al_at(s, al_fx_add(p, int64_t{4}));
     const auto p_mrm = al_fx_add(p, int64_t{5});
@@ -2001,7 +2214,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         sexp(al_sym("kill-all")),
       };
     } else {
-      const auto mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_b);
+      const auto mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_x, rex_b);
       const auto p_imm = al_at_c<0>(mr);
       const auto has_imm = al_or(
         (map_sel == int64_t{3}),
@@ -2011,8 +2224,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       );
       const auto p_end = al_if(((p_imm >= int64_t{0}) && al_truthy(has_imm)), [&]() { return al_fx_add(p_imm, int64_t{1}); }, [&]() { return p_imm; });
       const auto fpx = al_sym("avx512");
-      const auto wr_p = ((map_sel == int64_t{1}) &&
-        ((op == int64_t{17}) || (op == int64_t{127}) || (op == int64_t{41}) || (op == int64_t{214})));
+      const auto wr_p = xav_fp_vex_wr_op_p(map_sel, op);
       const auto rip_p = al_at_c<4>(mr);
       const auto rip_a = al_if(al_truthy(rip_p), [&]() { return al_fx_add(al_fx_add(pc, al_fx_sub(p_end, p0)), al_at_c<5>(mr)); }, [&]() { return int64_t{0}; });
       const auto rk = [&]() -> AlVal {
@@ -2096,7 +2308,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Decode a 2-byte `0F <op2>` instruction starting at `p2` (byte after `0F`), fail-closed on unknown opcodes.
 // local
-[[nodiscard]] std::vector<AlVal> xav_fp_dec_0f(std::string s, int64_t p0, int64_t p2, int64_t end, int64_t pc, int64_t rex_r, int64_t rex_b) {
+[[nodiscard]] std::vector<AlVal> xav_fp_dec_0f(std::string s, int64_t p0, int64_t p2, int64_t end, int64_t pc, int64_t rex_r, int64_t rex_x, int64_t rex_b) {
   if (p2 >= end) {
     return std::vector<AlVal>{
       int64_t{-1},
@@ -2194,7 +2406,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         };
       } else {
         const auto op3 = al_at(s, p3);
-        const auto mr = xav_fp_dec_modrm(s, al_fx_add(p3, int64_t{1}), end, rex_r, rex_b);
+        const auto mr = xav_fp_dec_modrm(s, al_fx_add(p3, int64_t{1}), end, rex_r, rex_x, rex_b);
         const auto pe = al_if((op == int64_t{58}), [&]() { return al_fx_add(al_at_c<0>(mr), int64_t{1}); }, [&]() { return al_at_c<0>(mr); });
         const auto fpx = al_if(((op == int64_t{58}) && (op3 == int64_t{11})), [&]() { return al_sym("sse41"); }, [&]() { return nullptr; });
         if ((al_at_c<0>(mr) < int64_t{0}) || (pe > end)) {
@@ -2236,7 +2448,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         sexp(al_sym("kill-all")),
       };
     } else {
-      const auto mr = xav_fp_dec_modrm(s, p3, end, rex_r, rex_b);
+      const auto mr = xav_fp_dec_modrm(s, p3, end, rex_r, rex_x, rex_b);
       const auto p_imm = al_at_c<0>(mr);
       const auto has_i8 = ((op == int64_t{112}) ||
         (op == int64_t{113}) ||
@@ -2251,13 +2463,23 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         (op == int64_t{198}));
       const auto pe = al_if(((p_imm >= int64_t{0}) && al_truthy(has_i8)), [&]() { return al_fx_add(p_imm, int64_t{1}); }, [&]() { return p_imm; });
       const auto wr_p = ((op == int64_t{17}) ||
+        (op == int64_t{19}) ||
+        (op == int64_t{23}) ||
         (op == int64_t{41}) ||
+        (op == int64_t{43}) ||
+        (op == int64_t{126}) ||
         (op == int64_t{127}) ||
+        (op == int64_t{171}) ||
+        (op == int64_t{174}) ||
         (op == int64_t{176}) ||
         (op == int64_t{177}) ||
+        (op == int64_t{179}) ||
+        (op == int64_t{186}) ||
+        (op == int64_t{187}) ||
         (op == int64_t{192}) ||
         (op == int64_t{193}) ||
         (op == int64_t{214}) ||
+        (op == int64_t{231}) ||
         ((op >= int64_t{144}) && (op <= int64_t{159})));
       const auto rip_p = al_at_c<4>(mr);
       const auto rip_a = al_if(al_truthy(rip_p), [&]() { return al_fx_add(al_fx_add(pc, al_fx_sub(pe, p0)), al_at_c<5>(mr)); }, [&]() { return int64_t{0}; });
@@ -2394,7 +2616,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Compute strict-allowlist `reg-op` for a validated 1-byte ModRM instruction (conservative on 8-bit reg writes & FS/GS).
 // local
-[[nodiscard]] std::vector<AlVal> xav_fp_1b_rop(int64_t op, int64_t mod, int64_t reg, int64_t rm, int64_t reg_lo, int64_t rex_w, bool p66, bool pseg, bool rip_p, AlVal rk, int64_t rip_a, bool rbp_p, int64_t rbp_d, bool wr_p, int64_t iv) {
+[[nodiscard]] std::vector<AlVal> xav_fp_1b_rop(int64_t op, int64_t mod, int64_t reg, int64_t rm, int64_t sib_b, int64_t sib_i, int64_t reg_lo, int64_t rex_w, bool p66, bool pseg, bool rip_p, auto rk, int64_t rip_a, bool rbp_p, int64_t rbp_d, bool wr_p, int64_t iv) {
   const auto is8 = xav_fp_8bit_op_p(op);
   const auto w_sz = [&]() -> AlVal {
     if (al_truthy(is8)) {
@@ -2441,7 +2663,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   } else if (rip_p && (op == int64_t{141})) {
     return std::vector<AlVal>{al_sym("lea-rip"), reg};
   } else if ((op == int64_t{141}) && (!(mod == int64_t{3}))) {
-    return std::vector<AlVal>{al_sym("lea-reg"), reg, rm};
+    return std::vector<AlVal>{al_sym("lea-reg"), reg, sib_b, sib_i};
   } else if ((op == int64_t{137}) && (rex_w == int64_t{1}) && (mod == int64_t{3})) {
     return std::vector<AlVal>{al_sym("mov-rr"), rm, reg};
   } else if ((op == int64_t{139}) && (rex_w == int64_t{1}) && (mod == int64_t{3})) {
@@ -2502,8 +2724,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Decode a 1-byte x86-64 opcode with ModRM (strict allowlist; fails closed on unknown opcodes).
 // local
-[[nodiscard]] std::vector<AlVal> xav_fp_dec_1b_modrm(std::string s, int64_t p0, int64_t op, int64_t p, int64_t end, int64_t pc, int64_t rex_w, int64_t rex_r, int64_t rex_b, bool p66, bool plock, bool pseg) {
-  const auto mr = xav_fp_dec_modrm(s, p, end, rex_r, rex_b);
+[[nodiscard]] std::vector<AlVal> xav_fp_dec_1b_modrm(std::string s, int64_t p0, int64_t op, int64_t p, int64_t end, int64_t pc, int64_t rex_w, int64_t rex_r, int64_t rex_x, int64_t rex_b, bool p66, bool plock, bool pseg) {
+  const auto mr = xav_fp_dec_modrm(s, p, end, rex_r, rex_x, rex_b);
   const auto p_imm = al_at_c<0>(mr);
   const auto mod = al_at_c<1>(mr);
   const auto reg = al_at_c<2>(mr);
@@ -2511,6 +2733,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto rip_p = al_at_c<4>(mr);
   const auto rbp_p = al_at_c<6>(mr);
   const auto rbp_d = al_at_c<7>(mr);
+  const auto sib_b = al_at_c<8>(mr);
+  const auto sib_i = al_at_c<9>(mr);
   const auto reg_lo = (reg & int64_t{7});
   if ((p_imm < int64_t{0}) || (!(xav_fp_1b_modrm_ok_p(op, reg_lo)))) {
     return std::vector<AlVal>{
@@ -2673,6 +2897,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         mod,
         reg,
         rm,
+        sib_b,
+        sib_i,
         reg_lo,
         rex_w,
         p66,
@@ -2730,6 +2956,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto has_rex = ((b >= int64_t{64}) && (b <= int64_t{79}));
       const auto rex_w = al_if(al_truthy(has_rex), [&]() { return (al_shr(b, int64_t{3}) & int64_t{1}); }, [&]() { return int64_t{0}; });
       const auto rex_r = al_if(al_truthy(has_rex), [&]() { return (al_shr(b, int64_t{2}) & int64_t{1}); }, [&]() { return int64_t{0}; });
+      const auto rex_x = al_if(al_truthy(has_rex), [&]() { return (al_shr(b, int64_t{1}) & int64_t{1}); }, [&]() { return int64_t{0}; });
       const auto rex_b = al_if(al_truthy(has_rex), [&]() { return (b & int64_t{1}); }, [&]() { return int64_t{0}; });
       const auto p1 = al_if(al_truthy(has_rex), [&]() { return al_fx_add(p, int64_t{1}); }, [&]() { return p; });
       if (p1 >= end) {
@@ -2748,7 +2975,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         const auto op = al_at(s, p1);
         const auto p2 = al_fx_add(p1, int64_t{1});
         if (op == int64_t{15}) {
-          return xav_fp_dec_0f(s, p0, p2, end, pc, rex_r, rex_b);
+          return xav_fp_dec_0f(s, p0, p2, end, pc, rex_r, rex_x, rex_b);
         } else if (op == int64_t{232}) {
           if (al_fx_add(p2, int64_t{4}) > end) {
             return std::vector<AlVal>{
@@ -3130,7 +3357,21 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
             };
           }
         } else {
-          return xav_fp_dec_1b_modrm(s, p0, op, p2, end, pc, rex_w, rex_r, rex_b, p66, plock, pseg);
+          return xav_fp_dec_1b_modrm(
+            s,
+            p0,
+            op,
+            p2,
+            end,
+            pc,
+            rex_w,
+            rex_r,
+            rex_x,
+            rex_b,
+            p66,
+            plock,
+            pseg
+          );
         }
       }
     }
@@ -3301,7 +3542,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
-/// allowed to execute non-FMA3/non-F16C AVX2 integer instructions (`'avx2`), never `'fma` or `'f16c`.
+/// allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
 // local
 [[nodiscard]] bool xav_fp_hw_avx2_stub_p(std::string nm) {
   return (al_equal(nm, "rt_aead_aes128_gcm_hw") ||
@@ -3311,14 +3552,38 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_aead_chacha20_avx512") ||
     al_equal(nm, "rt_argon2_fill_block_avx2") ||
     al_equal(nm, "rt_argon2_fill_block_avx512") ||
+    al_equal(nm, "rt_sha512_blocks_hw") ||
     al_equal(nm, "rt_sha512_blocks_avx512") ||
     al_equal(nm, "rt_keccak1x_avx512") ||
     al_equal(nm, "rt_keccak1x_absorb_avx512") ||
     al_equal(nm, "rt_keccak4x_hw") ||
     al_equal(nm, "rt_ntt_avx2") ||
     al_equal(nm, "rt_pqmul_avx2") ||
+    al_equal(nm, "rt_ecc_lookup_hw") ||
+    al_equal(nm, "rt_p384_lookup_hw") ||
+    al_equal(nm, "rt_mont_gather_hw") ||
     al_equal(nm, "rt_adler32_hw") ||
     al_equal(nm, "rt_crc32_ieee_hw"));
+}
+
+/// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
+/// gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
+// local
+[[nodiscard]] bool xav_fp_hw_avx2_rt_p(std::string nm) {
+  return (al_equal(nm, "rt_adler32_hw") ||
+    al_equal(nm, "rt_crc32_ieee_hw") ||
+    al_equal(nm, "rt_r4_byte_op_hw") ||
+    al_equal(nm, "rt_r4_swizzle4_hw") ||
+    al_equal(nm, "rt_r4_deinterleave_hw") ||
+    al_equal(nm, "rt_r4_interleave_hw") ||
+    al_equal(nm, "rt_r4_macc_u8_hw") ||
+    al_equal(nm, "rt_r4_resample_h_hw") ||
+    al_equal(nm, "rt_r4_resample_v16_hw") ||
+    al_equal(nm, "rt_r5_png_unfilter_hw") ||
+    al_equal(nm, "rt_r5_vp8l_xform_hw") ||
+    al_equal(nm, "rt_r5_idct8x8_hw") ||
+    al_equal(nm, "rt_r5_fdct8x8_hw") ||
+    al_equal(nm, "rt_r5_vp8_lpf_hw"));
 }
 
 /// Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
@@ -3626,14 +3891,17 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
             nullptr,
             nullptr,
           };
-        } else if (al_eq(kd, al_sym("call")) && (!(tgt == ist)) && (!(al_eq(al_at_c<1>(it), al_sym("stub"))))) {
+        } else if (al_eq(kd, al_sym("call")) &&
+          (!(tgt == ist)) &&
+          (!(al_eq(al_at_c<1>(it), al_sym("stub")))) &&
+          (!(al_eq(al_at_c<1>(it), al_sym("rt")) && xav_fp_hw_avx2_rt_p(nm)))) {
           return std::vector<AlVal>{
             al_cat(nm, "@", al_str(pc), ": call targets nonzero interior offset of self"),
             nullptr,
             nullptr,
             nullptr,
           };
-        } else if (al_eq(kd, al_sym("call"))) {
+        } else if (al_eq(kd, al_sym("call")) && (tgt == ist)) {
           return xav_fp_check_item_insts(
             insts,
             o2i,
@@ -4147,8 +4415,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
+/// `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
 // local
-[[nodiscard]] std::vector<AlVal> xav_fp_check_item_fpx(std::vector<AlVal> insts, std::vector<AlVal> states, int64_t i, int64_t n, std::string nm, bool u_fma, bool hw_stub) {
+[[nodiscard]] std::vector<AlVal> xav_fp_check_item_fpx(std::vector<AlVal> insts, std::vector<AlVal> states, int64_t i, int64_t n, std::string nm, bool u_fma, int64_t hw_mode) {
   if (i >= n) {
     return std::vector<AlVal>{"", u_fma};
   } else {
@@ -4166,16 +4435,19 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         al_cat(nm, "@", al_str(al_at_c<0>(ins)), ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
         nullptr,
       };
-    } else if (al_eq(fpx, al_sym("avx512")) && (!hw_stub) && ((gm & int64_t{8}) == int64_t{0})) {
+    } else if (al_eq(fpx, al_sym("avx512")) &&
+      (!(hw_mode == int64_t{2})) &&
+      ((gm & int64_t{8}) == int64_t{0})) {
       return std::vector<AlVal>{
         al_cat(nm, "@", al_str(al_at_c<0>(ins)), ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
         nullptr,
       };
-    } else if ((al_eq(fpx, al_sym("fma")) || al_eq(fpx, al_sym("avx2"))) &&
-      ((gm & int64_t{1}) == int64_t{0})) {
-      return xav_fp_check_item_fpx(insts, states, al_fx_add(i, int64_t{1}), n, nm, true, hw_stub);
+    } else if (al_eq(fpx, al_sym("fma")) && ((gm & int64_t{1}) == int64_t{0})) {
+      return xav_fp_check_item_fpx(insts, states, al_fx_add(i, int64_t{1}), n, nm, true, hw_mode);
+    } else if (al_eq(fpx, al_sym("avx2")) && (hw_mode == int64_t{0}) && ((gm & int64_t{1}) == int64_t{0})) {
+      return xav_fp_check_item_fpx(insts, states, al_fx_add(i, int64_t{1}), n, nm, true, hw_mode);
     } else {
-      return xav_fp_check_item_fpx(insts, states, al_fx_add(i, int64_t{1}), n, nm, u_fma, hw_stub);
+      return xav_fp_check_item_fpx(insts, states, al_fx_add(i, int64_t{1}), n, nm, u_fma, hw_mode);
     }
   }
 }
@@ -4790,8 +5062,12 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   } else if (al_eq(tag, al_sym("lea-rip"))) {
     return std::pair<std::string, AlMap>{"", al_del(cm, al_nth(int64_t{1}, rop))};
   } else if (al_eq(tag, al_sym("lea-reg"))) {
-    if (al_has(cm, al_nth(int64_t{2}, rop))) {
-      return std::pair<std::string, AlMap>{al_cat(nm, "@", al_str(pc), ": code-pointer arithmetic via lea on r", al_str(al_nth(int64_t{2}, rop))), cm};
+    const auto b = al_nth(int64_t{2}, rop);
+    const auto ix = al_nth(int64_t{3}, rop);
+    if ((b >= int64_t{0}) && al_has(cm, b)) {
+      return std::pair<std::string, AlMap>{al_cat(nm, "@", al_str(pc), ": code-pointer arithmetic via lea on r", al_str(b)), cm};
+    } else if ((ix >= int64_t{0}) && al_has(cm, ix)) {
+      return std::pair<std::string, AlMap>{al_cat(nm, "@", al_str(pc), ": code-pointer arithmetic via lea index r", al_str(ix)), cm};
     } else {
       return std::pair<std::string, AlMap>{"", al_del(cm, al_nth(int64_t{1}, rop))};
     }
@@ -5080,8 +5356,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         g_512,
         call_ok_m
       );
-      const auto hw_avx2 = (al_eq(al_at_c<1>(it), al_sym("stub")) && xav_fp_hw_avx2_stub_p(nm));
-      const auto fr = xav_fp_check_item_fpx(ins_v, sts1, int64_t{0}, ni, nm, false, al_truthy(hw_avx2));
+      const auto hw_mode = [&]() -> AlVal {
+        if (al_eq(al_at_c<1>(it), al_sym("stub")) && xav_fp_hw_avx2_stub_p(nm)) {
+          return int64_t{2};
+        } else if (al_eq(al_at_c<1>(it), al_sym("rt")) && xav_fp_hw_avx2_rt_p(nm)) {
+          return int64_t{1};
+        } else {
+          return int64_t{0};
+        }
+      }();
+      const auto fr = xav_fp_check_item_fpx(ins_v, sts1, int64_t{0}, ni, nm, false, hw_mode);
       if (!(al_equal(al_at_c<0>(fr), ""))) {
         return std::vector<AlVal>{al_at_c<0>(fr), states_v, p0};
       } else {
@@ -5098,7 +5382,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           g_512,
           call_ok_m,
           al_vec_set(states_v, i, sts1),
-          al_if((al_truthy(al_at_c<1>(fr)) && (!al_truthy(hw_avx2))), [&]() { return al_put(p0, nm, true); }, [&]() { return p0; })
+          al_if(al_truthy(al_at_c<1>(fr)), [&]() { return al_put(p0, nm, true); }, [&]() { return p0; })
         );
       }
     }
@@ -5503,6 +5787,17 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       } else {
         const auto s41_o = al_get(al_at_c<1>(do_), "rt_has_sse41");
         const auto a512_o = al_get(al_at_c<1>(do_), "rt_has_avx512vl_dq");
+        const auto jtbl_set = xav_fp_collect_jtbls(al_nth(int64_t{4}, form0), {});
+        const auto xstr_ranges = xav_fp_xstr_payload_ranges(
+          al_narrow<std::vector<AlVal>>(dobjs_cl),
+          elf,
+          data_off,
+          dv,
+          al_fx_add(dv, al_nth(int64_t{1}, g)),
+          al_fx_add(dv, data_filesz),
+          jtbl_set,
+          {}
+        );
         return xav_fpre_verify_image_tail(
           elf,
           form0,
@@ -5521,6 +5816,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           al_if(al_is_pair(a512_o), [&]() { return al_head(a512_o); }, [&]() { return int64_t{0}; }),
           sse_st,
           al_at_c<2>(do_),
+          xstr_ranges,
           drefs_cl,
           roots_cl,
           al_nth(int64_t{4}, g),
@@ -5534,7 +5830,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d).
 // local
-[[nodiscard]] std::string xav_fpre_verify_image_tail(std::string elf, auto form0, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t data_off, int64_t dv, int64_t data_filesz, int64_t rw_end, std::vector<AlVal> det_it, int64_t g_fma, int64_t g_f16, int64_t g_s41, int64_t g_512, int64_t sse_st, std::vector<AlVal> dranges, auto drefs_cl, auto roots_cl, std::vector<AlVal> core_r, std::vector<AlVal> err_r, AlMap fpre_m) {
+[[nodiscard]] std::string xav_fpre_verify_image_tail(std::string elf, auto form0, std::vector<AlVal> iv, int64_t niv, int64_t vbase, int64_t text_end, int64_t data_off, int64_t dv, int64_t data_filesz, int64_t rw_end, std::vector<AlVal> det_it, int64_t g_fma, int64_t g_f16, int64_t g_s41, int64_t g_512, int64_t sse_st, std::vector<AlVal> dranges, std::vector<AlVal> xstr_ranges, auto drefs_cl, auto roots_cl, std::vector<AlVal> core_r, std::vector<AlVal> err_r, AlMap fpre_m) {
   const auto sr = xav_fp_scan_s_loop(
     elf,
     data_off,
@@ -5549,6 +5845,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     g_f16,
     g_s41,
     g_512,
+    xstr_ranges,
     {}
   );
   if (!(al_equal(al_at_c<0>(sr), ""))) {
@@ -5558,9 +5855,10 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     if (!(al_equal(drefs_cl, scan_s))) {
       return "recorded drefs differ from authoritative image data-word scan S";
     } else {
+      const auto code_s = xav_fp_filter_non_xstr_s(scan_s, xstr_ranges, {});
       const auto det_st = al_at_c<2>(det_it);
       const auto det_en = al_at_c<3>(det_it);
-      const auto se = xav_fp_s_entries(scan_s, iv, niv, det_st, det_en, {});
+      const auto se = xav_fp_s_entries(code_s, iv, niv, det_st, det_en, {});
       if (!(al_equal(al_at_c<0>(se), ""))) {
         return al_at_c<0>(se);
       } else {
@@ -5640,7 +5938,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
                 al_at_c<3>(da),
                 al_at_c<4>(da),
                 pp,
-                scan_s,
+                code_s,
                 roots_m,
                 fpre_m,
                 int64_t{0},
@@ -6048,6 +6346,18 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     sexp(int64_t{77}, int64_t{133}, int64_t{219}, int64_t{117}, int64_t{1}, int64_t{195}),
     {}
   ), vpmullq_ret);
+  const auto c_lea_sib = al_cat(xav_fp_u_bytes(sexp(int64_t{72}, int64_t{141}, int64_t{29}), {}), xav_fp_u_rel32(al_fx_add(st, int64_t{7}), tgt), xav_fp_u_bytes(
+    sexp(
+      int64_t{72},
+      int64_t{141},
+      int64_t{68},
+      int64_t{28},
+      int64_t{40},
+      int64_t{255},
+      int64_t{224}
+    ),
+    {}
+  ));
   const auto cases = al_list(
     al_list(
       "ptrarith",
@@ -6055,6 +6365,13 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       al_sym("stub"),
       c_ptra,
       "code-pointer arithmetic"
+    ),
+    al_list(
+      "leasib",
+      "xa_init_program",
+      al_sym("stub"),
+      c_lea_sib,
+      "code-pointer arithmetic via lea index"
     ),
     al_list(
       "detarith",
@@ -6205,6 +6522,99 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       "UNGUARDED"
     ),
     al_list(
+      "avx2-vpsadbw-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{101}, int64_t{246}, int64_t{254}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpmaddubsw-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{101}, int64_t{4}, int64_t{220}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpmaddwd-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{101}, int64_t{245}, int64_t{221}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpshufb-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{226}, int64_t{125}, int64_t{0}, int64_t{193}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vpermq-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(
+          int64_t{196},
+          int64_t{227},
+          int64_t{253},
+          int64_t{0},
+          int64_t{193},
+          int64_t{0},
+          int64_t{195}
+        ),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx2-vperm2i128-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(
+          int64_t{196},
+          int64_t{227},
+          int64_t{125},
+          int64_t{70},
+          int64_t{193},
+          int64_t{1},
+          int64_t{195}
+        ),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx-vaddpd-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(
+        sexp(int64_t{197}, int64_t{245}, int64_t{88}, int64_t{194}, int64_t{195}),
+        {}
+      ),
+      "UNGUARDED"
+    ),
+    al_list(
+      "avx-vzeroupper-unguarded",
+      "xfn_u",
+      al_sym("user"),
+      xav_fp_u_bytes(sexp(int64_t{197}, int64_t{248}, int64_t{119}, int64_t{195}), {}),
+      "UNGUARDED"
+    ),
+    al_list(
       "avx-vmovq-unguarded",
       "xfn_u",
       al_sym("user"),
@@ -6235,6 +6645,30 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         {}
       )),
       "GUARDED"
+    ),
+    al_list(
+      "hw-rt-adler32-avx2-ok",
+      "rt_adler32_hw",
+      al_sym("rt"),
+      xav_fp_u_bytes(
+        sexp(int64_t{196}, int64_t{225}, int64_t{101}, int64_t{246}, int64_t{254}, int64_t{195}),
+        {}
+      ),
+      "GUARDED"
+    ),
+    al_list(
+      "hw-rt-adler32-fma-still-p0",
+      "rt_adler32_hw",
+      al_sym("rt"),
+      fma_ret,
+      "UNGUARDED"
+    ),
+    al_list(
+      "hw-rt-adler32-avx512-reject",
+      "rt_adler32_hw",
+      al_sym("rt"),
+      vpmullq_ret,
+      "unguarded AVX-512 EVEX instruction"
     ),
     al_list("highbyte", "rt_unit", al_sym("rt"), c_hb1, "UNGUARDED"),
     al_list("highbyte2", "rt_unit", al_sym("rt"), c_hb2, "UNGUARDED")

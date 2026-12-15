@@ -5232,10 +5232,11 @@ xav_amir_arity_need(M) ->
 %% allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
 %% slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
 %% (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
-%% in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
-%% call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
-%% address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
-%% define (but in Tier A another unit's export) fail closed.
+%% in rsi must be a non-negative same-block constant covering them (`-1` is the variadic sentinel in `rt_call_clo`,
+%% which skips the fixed-arity check and passes raw `argc`/`argv` in `rdi`/`rsi`): a guarded closure call trusts the
+%% arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry address is
+%% xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not define (but
+%% in Tier A another unit's export) fail closed.
 % local
 % -spec xav_amir_alloc_clo_err(xai_amir_st(), xai_inst_vec(), integer(), any()) -> string().
 xav_amir_alloc_clo_err(St, Imap, Idx, RtTbls) ->
@@ -5256,10 +5257,7 @@ xav_amir_alloc_clo_err(St, Imap, Idx, RtTbls) ->
                 true -> xav_amir_arity_need(maps:get(Lbl, Amap, nil));
                 false -> 0
             end,
-            Arity = case (Need > 0) of
-                true -> xav_amir_const_src(Imap, al_wrap((Idx - 1)), 6, 64);
-                false -> 0
-            end,
+            Arity = xav_amir_const_src(Imap, al_wrap((Idx - 1)), 6, 64),
             Nenv = case (K > 0) of
                 true -> xav_amir_const_src(Imap, al_wrap((Idx - 1)), 2, 64);
                 false -> 0
@@ -5269,8 +5267,8 @@ xav_amir_alloc_clo_err(St, Imap, Idx, RtTbls) ->
                 false -> case ((not maps:is_key(Lbl, Amap)) andalso
                     (al_truthy(xav_rt_strict_unpriv_p(RtTbls)) orelse al_truthy(xav_amir_fn_same_unit_p(Lbl)))) of
                     true -> ("rt_alloc_clo of " ++ Lbl ++ ", a closure body this dump does not define (its captured slots are unknown)");
-                    false -> case ((Need > 0) andalso
-                        ((not al_truthy(fixnump(Arity))) orelse ((Arity >= 0) andalso (Arity < Need)))) of
+                    false -> case (((Need > 0) andalso ((not al_truthy(fixnump(Arity))) orelse (Arity < Need))) orelse
+                        (al_truthy(fixnump(Arity)) andalso (Arity < 0))) of
                         true -> ("rt_alloc_clo of " ++ Lbl ++ " declares arity " ++ case al_truthy(fixnump(Arity)) of
     true -> al_str(Arity);
     false -> "<no same-block constant>"

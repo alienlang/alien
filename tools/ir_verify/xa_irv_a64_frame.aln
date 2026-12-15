@@ -1370,6 +1370,16 @@
 (def xav-a64-k48-p ((c i64)) -> bool
   (and (fx>= c -281474976710656) (fx< c 281474976710656)))
 
+;; True when a tracked stack/TC byte offset lies inside `[-10^9, 10^9]`, preventing 61-bit fixnum wraparound.
+(def xav-a64-off-ok-p ((x i64)) -> bool
+  (and (fx>= x -1000000000) (fx<= x 1000000000)))
+
+;; Add signed byte offsets `bo` and `delta`, returning `bo + delta` when both inputs and sum fit `[-10^9, 10^9]`, else nil.
+(def xav-a64-off-add ((bo i64) (delta i64)) -> (? i64)
+  (if (and (xav-a64-off-ok-p bo) (xav-a64-off-ok-p delta))
+    (let ((s (fx+ bo delta))) (if (xav-a64-off-ok-p s) s nil))
+    nil))
+
 ;; `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact
 ;; (xav-a64-k48-p: `hi` 0 or 65535, such as `movn rd 3 0`, -4, or a `movk rd 0 3` on a 48-bit constant), else
 ;; without `rd`.

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 19 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 20 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6209,7 +6209,126 @@ function xavAirNegVpackCases() {
   ];
 }
 
-/** Expected rejection reasons for `xav-air-neg-soundness-cases` and `xav-air-neg-vpack-cases`. */
+/** Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes. */
+// local
+/** @returns {readonly unknown[]} */
+function xavAirNegCloFpxCases() {
+  return [
+    cons(
+      "air-mir-neg-alloc-clo-arity-neg1",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_clo_n1_body",
+            0n,
+            32n,
+            true,
+            [
+              [0n, "xfn_clo_n1_body"],
+              [1n, 0n, 7n],
+              [23n, 0n, 6n],
+              [23n, 0n, 2n],
+              [23n, 0n, 1n],
+              [23n, 0n, 8n],
+              [23n, 0n, 9n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_clo_n1_main",
+            0n,
+            32n,
+            true,
+            [
+              [0n, "xfn_clo_n1_main"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [15n, 7n, "xfn_clo_n1_body"],
+              [4n, 6n, -1n],
+              [4n, 2n, 0n],
+              [4n, 1n, 7n],
+              [9n, "rt_alloc_clo"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-alloc-clo-arity-neg1-zero",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          ["xfn_clo_n2_body", 0n, 32n, true, [[0n, "xfn_clo_n2_body"], [4n, 0n, 7n], [21n]]],
+          [
+            "xfn_clo_n2_main",
+            0n,
+            32n,
+            true,
+            [
+              [0n, "xfn_clo_n2_main"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [15n, 7n, "xfn_clo_n2_body"],
+              [4n, 6n, -1n],
+              [4n, 2n, 0n],
+              [4n, 1n, 7n],
+              [9n, "rt_alloc_clo"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-fpx-vfmadd231pd-110",
+      "xfn_fpx_n1",
+      0n,
+      true,
+      [0n, "xfn_fpx_n1"],
+      [110n, 0n, 1n, 2n],
+      [4n, 0n, 7n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-fpx-vfmadd231sd-161",
+      "xfn_fpx_n2",
+      0n,
+      true,
+      [0n, "xfn_fpx_n2"],
+      [161n, 0n, 1n, 2n],
+      [4n, 0n, 7n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-fpx-vfmadd213pd-175",
+      "xfn_fpx_n3",
+      0n,
+      true,
+      [0n, "xfn_fpx_n3"],
+      [175n, 0n, 1n, 2n],
+      [4n, 0n, 7n],
+      [21n]
+    )
+  ];
+}
+
+/** Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`. */
 /** @returns {XaiStrPairList} */
 function xavAirNegExpectedSoundness() {
   return [
@@ -6278,7 +6397,27 @@ function xavAirNegExpectedSoundness() {
       "air-neg-vpack-dst-mty-mismatch",
       "f/entry: v.pack needs one destination matching its (type T)"
     ),
-    cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))")
+    cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))"),
+    cons(
+      "air-mir-neg-alloc-clo-arity-neg1",
+      "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers"
+    ),
+    cons(
+      "air-mir-neg-alloc-clo-arity-neg1-zero",
+      "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers"
+    ),
+    cons(
+      "air-mir-neg-fpx-vfmadd231pd-110",
+      "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard"
+    ),
+    cons(
+      "air-mir-neg-fpx-vfmadd231sd-161",
+      "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard"
+    ),
+    cons(
+      "air-mir-neg-fpx-vfmadd213pd-175",
+      "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard"
+    )
   ];
 }
 
@@ -6350,6 +6489,7 @@ function xavAirNegativeTests() {
       xavAirNegU64Cases(),
       xavAirNegSoundnessCases(),
       xavAirNegVpackCases(),
+      xavAirNegCloFpxCases(),
       xavAirNegLeafCases(),
       xavAirNegNilmCases()
     ],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 19 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6218,7 +6218,125 @@ func xavAirNegVpackCases() []any {
 	}
 }
 
-// Expected rejection reasons for `xav-air-neg-soundness-cases` and `xav-air-neg-vpack-cases`.
+// Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes.
+// local
+func xavAirNegCloFpxCases() []any {
+	return []any{
+		alCons("air-mir-neg-alloc-clo-arity-neg1", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_clo_n1_body",
+					0,
+					32,
+					true,
+					[]any{
+						[]any{0, "xfn_clo_n1_body"},
+						[]any{1, 0, 7},
+						[]any{23, 0, 6},
+						[]any{23, 0, 2},
+						[]any{23, 0, 1},
+						[]any{23, 0, 8},
+						[]any{23, 0, 9},
+						[]any{21},
+					},
+				},
+				[]any{
+					"xfn_clo_n1_main",
+					0,
+					32,
+					true,
+					[]any{
+						[]any{0, "xfn_clo_n1_main"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 16},
+						[]any{15, 7, "xfn_clo_n1_body"},
+						[]any{4, 6, -1},
+						[]any{4, 2, 0},
+						[]any{4, 1, 7},
+						[]any{9, "rt_alloc_clo"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		alCons("air-mir-neg-alloc-clo-arity-neg1-zero", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_clo_n2_body",
+					0,
+					32,
+					true,
+					[]any{[]any{0, "xfn_clo_n2_body"}, []any{4, 0, 7}, []any{21}},
+				},
+				[]any{
+					"xfn_clo_n2_main",
+					0,
+					32,
+					true,
+					[]any{
+						[]any{0, "xfn_clo_n2_main"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 16},
+						[]any{15, 7, "xfn_clo_n2_body"},
+						[]any{4, 6, -1},
+						[]any{4, 2, 0},
+						[]any{4, 1, 7},
+						[]any{9, "rt_alloc_clo"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		xavAmirNeg(
+			"air-mir-neg-fpx-vfmadd231pd-110",
+			"xfn_fpx_n1",
+			0,
+			true,
+			[]any{0, "xfn_fpx_n1"},
+			[]any{110, 0, 1, 2},
+			[]any{4, 0, 7},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fpx-vfmadd231sd-161",
+			"xfn_fpx_n2",
+			0,
+			true,
+			[]any{0, "xfn_fpx_n2"},
+			[]any{161, 0, 1, 2},
+			[]any{4, 0, 7},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fpx-vfmadd213pd-175",
+			"xfn_fpx_n3",
+			0,
+			true,
+			[]any{0, "xfn_fpx_n3"},
+			[]any{175, 0, 1, 2},
+			[]any{4, 0, 7},
+			[]any{21},
+		),
+	}
+}
+
+// Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`.
 func xavAirNegExpectedSoundness() XaiStrPairList {
 	return []any{
 		alCons("air-mir-neg-rep-movsb-rsi-root", "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
@@ -6242,6 +6360,11 @@ func xavAirNegExpectedSoundness() XaiStrPairList {
 		alCons("air-neg-vpack-mixed-lanes", "f/entry: v.pack (vec f64 2) requires two f64 or two (vec f64 2) operands"),
 		alCons("air-neg-vpack-dst-mty-mismatch", "f/entry: v.pack needs one destination matching its (type T)"),
 		alCons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))"),
+		alCons("air-mir-neg-alloc-clo-arity-neg1", "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers"),
+		alCons("air-mir-neg-alloc-clo-arity-neg1-zero", "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers"),
+		alCons("air-mir-neg-fpx-vfmadd231pd-110", "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard"),
+		alCons("air-mir-neg-fpx-vfmadd231sd-161", "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard"),
+		alCons("air-mir-neg-fpx-vfmadd213pd-175", "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard"),
 	}
 }
 
@@ -6313,6 +6436,7 @@ func xavAirNegativeTests() any {
 			xavAirNegU64Cases(),
 			xavAirNegSoundnessCases(),
 			xavAirNegVpackCases(),
+			xavAirNegCloFpxCases(),
 			xavAirNegLeafCases(),
 			xavAirNegNilmCases(),
 		},

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -517,35 +517,151 @@ fn xav_fp_in_data_objs_p(ranges: Vec<Val>, va: i64) -> bool {
     }
 }
 
+/// True when `va` lies strictly inside `[lo, hi)` of some verified static string payload span in `ranges`.
+// local
+fn xav_fp_in_xstr_payload_p(ranges: Vec<Val>, va: i64) -> bool {
+    if ranges.is_none() {
+        None
+    } else if ((va >= head(head(ranges))) && (va < tail(head(ranges)))) {
+        true
+    } else {
+        xav_fp_in_xstr_payload_p(tail(ranges), va)
+    }
+}
+
+/// Collect declared jump-table label names from `USER-MIR` function entries `(flbl ngc ... insts jts ...)`.
+// local
+fn xav_fp_collect_jtbls(umir: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (!pairp(umir)) {
+        m
+    } else {
+        let fe = head(umir);
+        let jts = (if (pairp(fe) && (xav_list_len(fe) >= 6)) { nth(5, fe) } else { None });
+        xav_fp_collect_jtbls(tail(umir), xav_fp_jtbl_names(jts, m))
+    }
+}
+
+/// Insert each jump-table label `(car jt)` from `jts` into set map `m`.
+// local
+fn xav_fp_jtbl_names(jts: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (!pairp(jts)) {
+        m
+    } else {
+        let jt = head(jts);
+        xav_fp_jtbl_names(tail(jts), (if (pairp(jt) && stringp(head(jt))) { map_put(m, head(jt), true) } else { m }))
+    }
+}
+
+/// True when ELF bytes `[p, end)` are all NUL (`0`).
+// local
+fn xav_fp_zero_bytes_p(elf: String, p: i64, end: i64) -> bool {
+    if (p >= end) {
+        true
+    } else if (!(al_at(elf, p) == 0)) {
+        None
+    } else {
+        xav_fp_zero_bytes_p(elf, al_wrap((p + 1)), end)
+    }
+}
+
+/// Collect verified static string payload spans `[base+16, base+sz)` from user file-backed `data-objs` (`xstr_*`,
+/// not in `jtbl-set`, exact static HDR_STR `(sz<<8)|16` header, exact `slen` length word, and zero NUL+pad tail).
+// local
+fn xav_fp_xstr_payload_ranges(dobjs: Vec<Val>, elf: String, data_off: i64, dv: i64, udata_lo: i64, fb_end: i64, jtbl_set: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
+    if dobjs.is_none() {
+        reverse(acc)
+    } else {
+        let o = head(dobjs);
+        let nm = nth(0, o);
+        let base = nth(1, o);
+        let sz = nth(2, o);
+        let en = al_wrap((base + sz));
+        if (al_truthy(&(xav_str_starts_with_p(nm, "xstr_"))) &&
+            (!jtbl_set.contains_key(nm)) &&
+            (base >= udata_lo) &&
+            (en <= fb_end) &&
+            (sz >= 24) &&
+            ((base & 7) == 0) &&
+            ((sz & 7) == 0)) {
+            let foff = al_wrap((data_off + al_wrap((base - dv))));
+            let hdr = xav_fp_u64(elf, foff);
+            let slen = xav_fp_u64(elf, al_wrap((foff + 8)));
+            let want_hdr = (al_wrap((sz << 8)) | 16);
+            let ok = if al_truthy(&(fixnump(hdr))) {
+                if (hdr == want_hdr) {
+                    if al_truthy(&(fixnump(slen))) {
+                        if (slen >= 0) {
+                            if (slen <= al_wrap((sz - 17))) {
+                                if ((al_wrap((al_wrap((17 + slen)) + 7)) & -8) == sz) {
+                                    xav_fp_zero_bytes_p(elf, al_wrap((foff + al_wrap((16 + slen)))), al_wrap((foff + sz)))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            xav_fp_xstr_payload_ranges(tail(dobjs), elf, data_off, dv, udata_lo, fb_end, jtbl_set, (if al_truthy(&(ok)) { cons(cons(al_wrap((base + 16)), en), acc) } else { acc }))
+        } else {
+            xav_fp_xstr_payload_ranges(tail(dobjs), elf, data_off, dv, udata_lo, fb_end, jtbl_set, acc)
+        }
+    }
+}
+
+/// Drop `scan-s` entries whose data-word VA lies inside a verified `xstr_*` string literal payload (`xstr-ranges`).
+// local
+fn xav_fp_filter_non_xstr_s(scan_s: Vec<Val>, xstr_ranges: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if scan_s.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(scan_s);
+        xav_fp_filter_non_xstr_s(tail(scan_s), xstr_ranges, if al_truthy(&(xav_fp_in_xstr_payload_p(xstr_ranges, nth(0, d)))) {
+            acc
+        } else {
+            cons(d, acc)
+        })
+    }
+}
+
 /// Scan every 8-aligned word of `[data-off, data-off + (data-filesz & ~7))`, returning `#(err scan-list)`.
 // local
-fn xav_fp_scan_s_loop(elf: String, doff: i64, dv: i64, j: i64, end: i64, iv: Vec<Val>, niv: i64, vbase: i64, text_end: i64, g_fma: i64, g_f16: i64, g_s41: i64, g_512: i64, acc: Vec<Val>) -> Vec<Val> {
+fn xav_fp_scan_s_loop(elf: String, doff: i64, dv: i64, j: i64, end: i64, iv: Vec<Val>, niv: i64, vbase: i64, text_end: i64, g_fma: i64, g_f16: i64, g_s41: i64, g_512: i64, xstr_ranges: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if (j >= end) {
         vec!["", reverse(acc)]
     } else {
+        let dva = al_wrap((dv + j));
         let w = xav_fp_u64(elf, al_wrap((doff + j)));
-        if (al_truthy(&(xav_fp_in_flag_p(w, g_fma))) ||
-            al_truthy(&(xav_fp_in_flag_p(w, g_f16))) ||
-            ((g_s41 > 0) && al_truthy(&(xav_fp_in_flag_p(w, g_s41)))) ||
-            ((g_512 > 0) && al_truthy(&(xav_fp_in_flag_p(w, g_512))))) {
-            vec![concat("data word at ", (al_wrap((dv + j))).to_string(), " names a guard flag address"), None]
-        } else if ((w >= vbase) && (w < al_wrap((vbase + 192)))) {
-            vec![
-                concat("data word at ", (al_wrap((dv + j))).to_string(), " points into ELF header prefix"),
-                None
-            ]
+        let in_xstr = xav_fp_in_xstr_payload_p(xstr_ranges, dva);
+        if ((!al_truthy(&(in_xstr))) &&
+            (al_truthy(&(xav_fp_in_flag_p(w, g_fma))) ||
+                al_truthy(&(xav_fp_in_flag_p(w, g_f16))) ||
+                ((g_s41 > 0) && al_truthy(&(xav_fp_in_flag_p(w, g_s41)))) ||
+                ((g_512 > 0) && al_truthy(&(xav_fp_in_flag_p(w, g_512)))))) {
+            vec![concat("data word at ", dva.to_string(), " names a guard flag address"), None]
+        } else if ((!al_truthy(&(in_xstr))) && (w >= vbase) && (w < al_wrap((vbase + 192)))) {
+            vec![concat("data word at ", dva.to_string(), " points into ELF header prefix"), None]
         } else if ((w >= al_wrap((vbase + 192))) && (w < al_wrap((vbase + text_end)))) {
             let it = xav_fp_find_item(iv, 0, niv, w);
-            if it.is_none() {
-                vec![
-                    concat("data word at ", (al_wrap((dv + j))).to_string(), " points into an alignment gap"),
-                    None
-                ]
+            if (it.is_none() && (!al_truthy(&(in_xstr)))) {
+                vec![concat("data word at ", dva.to_string(), " points into an alignment gap"), None]
+            } else if it.is_none() {
+                xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, acc)
             } else {
-                xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, cons(vec![al_wrap((dv + j)), al_at(it, 0), w], acc))
+                xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, cons(vec![dva, al_at(it, 0), w], acc))
             }
         } else {
-            xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, acc)
+            xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, acc)
         }
     }
 }
@@ -906,11 +1022,11 @@ fn xav_fp_check_user_reenc(iv: Vec<Val>, i: i64, n: i64, elf: String, vbase: i64
 }
 
 /// Decode ModRM + optional SIB + displacement starting at `p` (after opcode byte).
-/// Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp)`.
+/// Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp sib-base sib-idx)`.
 // local
-fn xav_fp_dec_modrm(s: String, p: i64, end: i64, rex_r: i64, rex_b: i64) -> Vec<Val> {
+fn xav_fp_dec_modrm(s: String, p: i64, end: i64, rex_r: i64, rex_x: i64, rex_b: i64) -> Vec<Val> {
     if (p >= end) {
-        vec![-1, 0, 0, 0, None, 0, None, 0]
+        vec![-1, 0, 0, 0, None, 0, None, 0, -1, -1]
     } else {
         let mrm = al_at(s, p);
         let mod_ = (mrm >> 6);
@@ -919,18 +1035,21 @@ fn xav_fp_dec_modrm(s: String, p: i64, end: i64, rex_r: i64, rex_b: i64) -> Vec<
         let rm = (rm_lo | al_wrap((rex_b << 3)));
         let p1 = al_wrap((p + 1));
         if (mod_ == 3) {
-            vec![p1, 3, reg, rm, None, 0, None, 0]
+            vec![p1, 3, reg, rm, None, 0, None, 0, -1, -1]
         } else if ((mod_ == 0) && (rm_lo == 5)) {
             if (al_wrap((p1 + 4)) > end) {
-                vec![-1, 0, 0, 0, None, 0, None, 0]
+                vec![-1, 0, 0, 0, None, 0, None, 0, -1, -1]
             } else {
-                vec![al_wrap((p1 + 4)), 0, reg, rm, true, xav_fp_i32(s, p1), None, 0]
+                vec![al_wrap((p1 + 4)), 0, reg, rm, true, xav_fp_i32(s, p1), None, 0, -1, -1]
             }
         } else {
             let has_sib = (rm_lo == 4);
             let sib = (if (al_truthy(&(has_sib)) && (p1 < end)) { al_at(s, p1) } else { 0 });
             let p2 = (if al_truthy(&(has_sib)) { al_wrap((p1 + 1)) } else { p1 });
             let base_lo = (if al_truthy(&(has_sib)) { (sib & 7) } else { rm_lo });
+            let sib_base = (if (!al_truthy(&(has_sib))) { rm } else { (if ((mod_ == 0) && (base_lo == 5)) { -1 } else { (base_lo | al_wrap((rex_b << 3))) }) });
+            let idx_raw = (if al_truthy(&(has_sib)) { (((sib >> 3) & 7) | al_wrap((rex_x << 3))) } else { 4 });
+            let sib_idx = (if (idx_raw == 4) { -1 } else { idx_raw });
             let disp_len = (if (mod_ == 1) { 1 } else { (if (mod_ == 2) { 4 } else { (if ((mod_ == 0) && al_truthy(&(has_sib)) && (base_lo == 5)) { 4 } else { 0 }) }) });
             let p3 = al_wrap((p2 + disp_len));
             let rbp_p = ((!al_truthy(&(has_sib))) && ((rm == 5) && ((mod_ == 1) || (mod_ == 2))));
@@ -940,9 +1059,9 @@ fn xav_fp_dec_modrm(s: String, p: i64, end: i64, rex_r: i64, rex_b: i64) -> Vec<
                 0
             };
             if ((al_truthy(&(has_sib)) && (p1 >= end)) || (p3 > end)) {
-                vec![-1, 0, 0, 0, None, 0, None, 0]
+                vec![-1, 0, 0, 0, None, 0, None, 0, -1, -1]
             } else {
-                vec![p3, mod_, reg, rm, None, 0, rbp_p, rbp_d]
+                vec![p3, mod_, reg, rm, None, 0, rbp_p, rbp_d, sib_base, sib_idx]
             }
         }
     }
@@ -960,48 +1079,49 @@ fn xav_fp_vex_m1_imm8_p(op: i64) -> bool {
     (((op >= 112) && (op <= 115)) || ((op == 194) || ((op == 196) || ((op == 197) || (op == 198)))))
 }
 
-/// True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
-/// `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
-/// vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+/// True when VEX.128 (`L=0`) map/opcode is a scalar BMI1/BMI2 GPR instruction (not an AVX/AVX2 vector op).
+/// BMI1/BMI2 map 2: 0xF2 andn, 0xF3 blsr/blsmsk/blsi, 0xF5 bzhi/pext/pdep, 0xF6 mulx, 0xF7 bextr/shlx/sarx/shrx; map 3: 0xF0 rorx.
 // local
-fn xav_fp_avx2_int_op_p(map_sel: i64, op: i64) -> bool {
+fn xav_fp_vex_bmi_op_p(map_sel: i64, op: i64) -> bool {
     (
-        ((map_sel == 2) && (op == 89)) ||
         (
-            ((map_sel == 3) && ((op == 56) || (op == 57))) ||
+            (map_sel == 2) &&
+            ((op == 242) || ((op == 243) || ((op == 245) || ((op == 246) || (op == 247)))))
+        ) ||
+        ((map_sel == 3) && (op == 240))
+    )
+}
+
+/// True when VEX/EVEX map/opcode can write its memory operand (`mod != 3`), conservatively covering all vector/lane stores.
+// local
+fn xav_fp_vex_wr_op_p(map_sel: i64, op: i64) -> bool {
+    (
+        (
+            (map_sel == 1) &&
             (
-                (map_sel == 1) &&
+                (op == 17) ||
                 (
-                    (op == 251) ||
+                    (op == 19) ||
                     (
-                        (op == 219) ||
+                        (op == 23) ||
                         (
-                            (op == 244) ||
-                            (
-                                (op == 108) ||
-                                (
-                                    (op == 115) ||
-                                    (
-                                        (op == 112) ||
-                                        (
-                                            (op == 212) ||
-                                            (
-                                                (op == 239) ||
-                                                ((op == 235) || ((op == 116) || ((op == 100) || ((op == 102) || ((op == 111) || (op == 127))))))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                            (op == 41) ||
+                            ((op == 43) || ((op == 126) || ((op == 127) || ((op == 174) || ((op == 214) || (op == 231))))))
                         )
                     )
                 )
             )
+        ) ||
+        (
+            ((map_sel == 2) && ((op == 46) || ((op == 47) || (op == 142)))) ||
+            ((map_sel == 3) && (((op >= 20) && (op <= 23)) || ((op == 25) || ((op == 29) || (op == 57)))))
         )
     )
 }
 
 /// Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
+/// Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
+/// every other VEX instruction (all 256-bit AVX/AVX2 FP/int, 128-bit VEX AVX/AVX2, vzeroupper/vzeroall) -> `'avx2`.
 // local
 fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
     let v0 = al_at(s, p);
@@ -1013,6 +1133,7 @@ fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
         let b1 = al_at(s, al_wrap((p + 1)));
         let map_sel = (if al_truthy(&(vex3)) { (b1 & 31) } else { 1 });
         let rex_r = (if ((b1 & 128) == 0) { 1 } else { 0 });
+        let rex_x = (if (al_truthy(&(vex3)) && ((b1 & 64) == 0)) { 1 } else { 0 });
         let rex_b = (if (al_truthy(&(vex3)) && ((b1 & 32) == 0)) { 1 } else { 0 });
         let vex_l = (!((al_at(s, al_wrap((p + (if al_truthy(&(vex3)) { 2 } else { 1 })))) & 4) == 0));
         let op = al_at(s, al_wrap((p + hdr)));
@@ -1020,9 +1141,9 @@ fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
         if ((map_sel < 1) || (map_sel > 3)) {
             vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
         } else if ((map_sel == 1) && (op == 119)) {
-            vec![al_wrap((p_mrm - p0)), sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
+            vec![al_wrap((p_mrm - p0)), sym("other"), 0, 0, None, 0, None, sym("avx2"), vec![sym("kill-all")]]
         } else {
-            let mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_b);
+            let mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_x, rex_b);
             let p_imm = al_at(mr, 0);
             let has_imm = if (map_sel == 3) {
                 true
@@ -1030,8 +1151,8 @@ fn xav_fp_dec_vex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
                 (if (map_sel == 1) { xav_fp_vex_m1_imm8_p(op) } else { None })
             };
             let p_end = (if ((p_imm >= 0) && al_truthy(&(has_imm))) { al_wrap((p_imm + 1)) } else { p_imm });
-            let fpx = (if ((map_sel == 2) && al_truthy(&(xav_fp_fma3_op_p(op)))) { sym("fma") } else { (if (al_truthy(&(vex_l)) && al_truthy(&(xav_fp_avx2_int_op_p(map_sel, op)))) { sym("avx2") } else { (if (al_truthy(&(vex3)) && (map_sel == 1) && ((op == 110) || (op == 126))) { sym("avx2") } else { (if (((map_sel == 2) && (op == 19)) || ((map_sel == 3) && (op == 29))) { sym("f16c") } else { None }) }) }) });
-            let wr_p = ((map_sel == 1) && ((op == 17) || ((op == 127) || ((op == 41) || (op == 214)))));
+            let fpx = (if ((map_sel == 2) && al_truthy(&(xav_fp_fma3_op_p(op)))) { sym("fma") } else { (if (((map_sel == 2) && (op == 19)) || ((map_sel == 3) && (op == 29))) { sym("f16c") } else { (if (al_truthy(&(vex_l)) || (!(al_truthy(&(xav_fp_vex_bmi_op_p(map_sel, op)))))) { sym("avx2") } else { None }) }) });
+            let wr_p = xav_fp_vex_wr_op_p(map_sel, op);
             let rip_p = al_at(mr, 4);
             let rip_a = if al_truthy(&(rip_p)) {
                 al_wrap((al_wrap((pc + al_wrap((p_end - p0)))) + al_at(mr, 5)))
@@ -1062,13 +1183,14 @@ fn xav_fp_dec_evex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
         let e1 = al_at(s, al_wrap((p + 2)));
         let map_sel = (e0 & 7);
         let rex_r = (if ((e0 & 128) == 0) { 1 } else { 0 });
+        let rex_x = (if ((e0 & 64) == 0) { 1 } else { 0 });
         let rex_b = (if ((e0 & 32) == 0) { 1 } else { 0 });
         let op = al_at(s, al_wrap((p + 4)));
         let p_mrm = al_wrap((p + 5));
         if ((!((e0 & 8) == 0)) || (!((e1 & 4) == 4)) || (map_sel < 1) || (map_sel > 3)) {
             vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
         } else {
-            let mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_b);
+            let mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_x, rex_b);
             let p_imm = al_at(mr, 0);
             let has_imm = if (map_sel == 3) {
                 true
@@ -1077,7 +1199,7 @@ fn xav_fp_dec_evex(s: String, p0: i64, p: i64, end: i64, pc: i64) -> Vec<Val> {
             };
             let p_end = (if ((p_imm >= 0) && al_truthy(&(has_imm))) { al_wrap((p_imm + 1)) } else { p_imm });
             let fpx = sym("avx512");
-            let wr_p = ((map_sel == 1) && ((op == 17) || ((op == 127) || ((op == 41) || (op == 214)))));
+            let wr_p = xav_fp_vex_wr_op_p(map_sel, op);
             let rip_p = al_at(mr, 4);
             let rip_a = if al_truthy(&(rip_p)) {
                 al_wrap((al_wrap((pc + al_wrap((p_end - p0)))) + al_at(mr, 5)))
@@ -1193,7 +1315,7 @@ fn xav_fp_0f_modrm_ok_p(op: i64) -> bool {
 
 /// Decode a 2-byte `0F <op2>` instruction starting at `p2` (byte after `0F`), fail-closed on unknown opcodes.
 // local
-fn xav_fp_dec_0f(s: String, p0: i64, p2: i64, end: i64, pc: i64, rex_r: i64, rex_b: i64) -> Vec<Val> {
+fn xav_fp_dec_0f(s: String, p0: i64, p2: i64, end: i64, pc: i64, rex_r: i64, rex_x: i64, rex_b: i64) -> Vec<Val> {
     if (p2 >= end) {
         vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
     } else {
@@ -1257,7 +1379,7 @@ fn xav_fp_dec_0f(s: String, p0: i64, p2: i64, end: i64, pc: i64, rex_r: i64, rex
                 vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
             } else {
                 let op3 = al_at(s, p3);
-                let mr = xav_fp_dec_modrm(s, al_wrap((p3 + 1)), end, rex_r, rex_b);
+                let mr = xav_fp_dec_modrm(s, al_wrap((p3 + 1)), end, rex_r, rex_x, rex_b);
                 let pe = (if (op == 58) { al_wrap((al_at(mr, 0) + 1)) } else { al_at(mr, 0) });
                 let fpx = (if ((op == 58) && (op3 == 11)) { sym("sse41") } else { None });
                 if ((al_at(mr, 0) < 0) || (pe > end)) {
@@ -1283,7 +1405,7 @@ fn xav_fp_dec_0f(s: String, p0: i64, p2: i64, end: i64, pc: i64, rex_r: i64, rex
         } else if (!al_truthy(&(xav_fp_0f_modrm_ok_p(op)))) {
             vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
         } else {
-            let mr = xav_fp_dec_modrm(s, p3, end, rex_r, rex_b);
+            let mr = xav_fp_dec_modrm(s, p3, end, rex_r, rex_x, rex_b);
             let p_imm = al_at(mr, 0);
             let has_i8 = (
                 (op == 112) ||
@@ -1305,12 +1427,42 @@ fn xav_fp_dec_0f(s: String, p0: i64, p2: i64, end: i64, pc: i64, rex_r: i64, rex
             let wr_p = (
                 (op == 17) ||
                 (
-                    (op == 41) ||
+                    (op == 19) ||
                     (
-                        (op == 127) ||
+                        (op == 23) ||
                         (
-                            (op == 176) ||
-                            ((op == 177) || ((op == 192) || ((op == 193) || ((op == 214) || ((op >= 144) && (op <= 159))))))
+                            (op == 41) ||
+                            (
+                                (op == 43) ||
+                                (
+                                    (op == 126) ||
+                                    (
+                                        (op == 127) ||
+                                        (
+                                            (op == 171) ||
+                                            (
+                                                (op == 174) ||
+                                                (
+                                                    (op == 176) ||
+                                                    (
+                                                        (op == 177) ||
+                                                        (
+                                                            (op == 179) ||
+                                                            (
+                                                                (op == 186) ||
+                                                                (
+                                                                    (op == 187) ||
+                                                                    ((op == 192) || ((op == 193) || ((op == 214) || ((op == 231) || ((op >= 144) && (op <= 159))))))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
                         )
                     )
                 )
@@ -1511,7 +1663,7 @@ fn xav_fp_8bit_op_p(op: i64) -> bool {
 
 /// Compute strict-allowlist `reg-op` for a validated 1-byte ModRM instruction (conservative on 8-bit reg writes & FS/GS).
 // local
-fn xav_fp_1b_rop(op: i64, mod_: i64, reg: i64, rm: i64, reg_lo: i64, rex_w: i64, p66: bool, pseg: bool, rip_p: bool, rk: Val, rip_a: i64, rbp_p: bool, rbp_d: i64, wr_p: bool, iv: i64) -> Vec<Val> {
+fn xav_fp_1b_rop(op: i64, mod_: i64, reg: i64, rm: i64, sib_b: i64, sib_i: i64, reg_lo: i64, rex_w: i64, p66: bool, pseg: bool, rip_p: bool, rk: Val, rip_a: i64, rbp_p: bool, rbp_d: i64, wr_p: bool, iv: i64) -> Vec<Val> {
     let is8 = xav_fp_8bit_op_p(op);
     let w_sz = (if al_truthy(&(is8)) { 1 } else { (if (rex_w == 1) { 8 } else { (if al_truthy(&(p66)) { 2 } else { 4 }) }) });
     let cmp_p = (
@@ -1561,7 +1713,7 @@ fn xav_fp_1b_rop(op: i64, mod_: i64, reg: i64, rm: i64, reg_lo: i64, rex_w: i64,
     } else if (al_truthy(&(rip_p)) && (op == 141)) {
         vec![sym("lea-rip"), reg]
     } else if ((op == 141) && (!(mod_ == 3))) {
-        vec![sym("lea-reg"), reg, rm]
+        vec![sym("lea-reg"), reg, sib_b, sib_i]
     } else if ((op == 137) && (rex_w == 1) && (mod_ == 3)) {
         vec![sym("mov-rr"), rm, reg]
     } else if ((op == 139) && (rex_w == 1) && (mod_ == 3)) {
@@ -1603,8 +1755,8 @@ fn xav_fp_1b_rop(op: i64, mod_: i64, reg: i64, rm: i64, reg_lo: i64, rex_w: i64,
 
 /// Decode a 1-byte x86-64 opcode with ModRM (strict allowlist; fails closed on unknown opcodes).
 // local
-fn xav_fp_dec_1b_modrm(s: String, p0: i64, op: i64, p: i64, end: i64, pc: i64, rex_w: i64, rex_r: i64, rex_b: i64, p66: bool, plock: bool, pseg: bool) -> Vec<Val> {
-    let mr = xav_fp_dec_modrm(s, p, end, rex_r, rex_b);
+fn xav_fp_dec_1b_modrm(s: String, p0: i64, op: i64, p: i64, end: i64, pc: i64, rex_w: i64, rex_r: i64, rex_x: i64, rex_b: i64, p66: bool, plock: bool, pseg: bool) -> Vec<Val> {
+    let mr = xav_fp_dec_modrm(s, p, end, rex_r, rex_x, rex_b);
     let p_imm = al_at(mr, 0);
     let mod_ = al_at(mr, 1);
     let reg = al_at(mr, 2);
@@ -1612,6 +1764,8 @@ fn xav_fp_dec_1b_modrm(s: String, p0: i64, op: i64, p: i64, end: i64, pc: i64, r
     let rip_p = al_at(mr, 4);
     let rbp_p = al_at(mr, 6);
     let rbp_d = al_at(mr, 7);
+    let sib_b = al_at(mr, 8);
+    let sib_i = al_at(mr, 9);
     let reg_lo = (reg & 7);
     if ((p_imm < 0) || (!(al_truthy(&(xav_fp_1b_modrm_ok_p(op, reg_lo)))))) {
         vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
@@ -1687,7 +1841,7 @@ fn xav_fp_dec_1b_modrm(s: String, p0: i64, op: i64, p: i64, end: i64, pc: i64, r
             };
             let rk = (if (!al_truthy(&(rip_p))) { None } else { (if al_truthy(&(pseg)) { (if al_truthy(&(wr_p)) { sym("write") } else { sym("read") }) } else { (if (op == 141) { sym("lea") } else { (if al_truthy(&(wr_p)) { sym("write") } else { (if ((op == 139) && (rex_w == 1)) { sym("load") } else { (if (((op == 131) || (op == 129)) && (rex_w == 1) && (reg_lo == 7) && (iv == 0)) { sym("cmp0") } else { (if ((op == 133) || ((op == 247) && (reg_lo <= 1))) { sym("test") } else { sym("read") }) }) }) }) }) }) });
             let kind = (if ((op == 255) && (reg_lo == 2)) { sym("icall") } else { (if ((op == 255) && (reg_lo == 4)) { sym("ijmp") } else { sym("other") }) });
-            let rop = xav_fp_1b_rop(op, mod_, reg, rm, reg_lo, rex_w, p66, pseg, rip_p, rk, rip_a, rbp_p, rbp_d, wr_p, iv);
+            let rop = xav_fp_1b_rop(op, mod_, reg, rm, sib_b, sib_i, reg_lo, rex_w, p66, pseg, rip_p, rk, rip_a, rbp_p, rbp_d, wr_p, iv);
             vec![ln, kind, 0, 0, rk, rip_a, imms, None, rop]
         }
     }
@@ -1718,6 +1872,7 @@ fn xav_fp_dec_pfx(s: String, p0: i64, p: i64, end: i64, pc: i64, p66: bool, pf2:
             let has_rex = ((b >= 64) && (b <= 79));
             let rex_w = (if al_truthy(&(has_rex)) { ((b >> 3) & 1) } else { 0 });
             let rex_r = (if al_truthy(&(has_rex)) { ((b >> 2) & 1) } else { 0 });
+            let rex_x = (if al_truthy(&(has_rex)) { ((b >> 1) & 1) } else { 0 });
             let rex_b = (if al_truthy(&(has_rex)) { (b & 1) } else { 0 });
             let p1 = (if al_truthy(&(has_rex)) { al_wrap((p + 1)) } else { p });
             if (p1 >= end) {
@@ -1726,7 +1881,7 @@ fn xav_fp_dec_pfx(s: String, p0: i64, p: i64, end: i64, pc: i64, p66: bool, pf2:
                 let op = al_at(s, p1);
                 let p2 = al_wrap((p1 + 1));
                 if (op == 15) {
-                    xav_fp_dec_0f(s, p0, p2, end, pc, rex_r, rex_b)
+                    xav_fp_dec_0f(s, p0, p2, end, pc, rex_r, rex_x, rex_b)
                 } else if (op == 232) {
                     if (al_wrap((p2 + 4)) > end) {
                         vec![-1, sym("other"), 0, 0, None, 0, None, None, vec![sym("kill-all")]]
@@ -1946,7 +2101,7 @@ fn xav_fp_dec_pfx(s: String, p0: i64, p: i64, end: i64, pc: i64, p66: bool, pf2:
                         vec![al_wrap((al_wrap((p2 + 2)) - p0)), sym("ret"), 0, 0, None, 0, None, None, vec![sym("nop")]]
                     }
                 } else {
-                    xav_fp_dec_1b_modrm(s, p0, op, p2, end, pc, rex_w, rex_r, rex_b, p66, plock, pseg)
+                    xav_fp_dec_1b_modrm(s, p0, op, p2, end, pc, rex_w, rex_r, rex_x, rex_b, p66, plock, pseg)
                 }
             }
         }
@@ -2298,7 +2453,7 @@ fn xav_fp_known_stub_p(nm: String) -> bool {
 }
 
 /// Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
-/// allowed to execute non-FMA3/non-F16C AVX2 integer instructions (`'avx2`), never `'fma` or `'f16c`.
+/// allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
 // local
 fn xav_fp_hw_avx2_stub_p(nm: String) -> bool {
     (
@@ -2316,17 +2471,69 @@ fn xav_fp_hw_avx2_stub_p(nm: String) -> bool {
                             (
                                 (nm == "rt_argon2_fill_block_avx512") ||
                                 (
-                                    (nm == "rt_sha512_blocks_avx512") ||
+                                    (nm == "rt_sha512_blocks_hw") ||
                                     (
-                                        (nm == "rt_keccak1x_avx512") ||
+                                        (nm == "rt_sha512_blocks_avx512") ||
                                         (
-                                            (nm == "rt_keccak1x_absorb_avx512") ||
+                                            (nm == "rt_keccak1x_avx512") ||
                                             (
-                                                (nm == "rt_keccak4x_hw") ||
+                                                (nm == "rt_keccak1x_absorb_avx512") ||
                                                 (
-                                                    (nm == "rt_ntt_avx2") ||
-                                                    ((nm == "rt_pqmul_avx2") || ((nm == "rt_adler32_hw") || (nm == "rt_crc32_ieee_hw")))
+                                                    (nm == "rt_keccak4x_hw") ||
+                                                    (
+                                                        (nm == "rt_ntt_avx2") ||
+                                                        (
+                                                            (nm == "rt_pqmul_avx2") ||
+                                                            (
+                                                                (nm == "rt_ecc_lookup_hw") ||
+                                                                (
+                                                                    (nm == "rt_p384_lookup_hw") ||
+                                                                    ((nm == "rt_mont_gather_hw") || ((nm == "rt_adler32_hw") || (nm == "rt_crc32_ieee_hw")))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
                                                 )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
+/// gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
+// local
+fn xav_fp_hw_avx2_rt_p(nm: String) -> bool {
+    (
+        (nm == "rt_adler32_hw") ||
+        (
+            (nm == "rt_crc32_ieee_hw") ||
+            (
+                (nm == "rt_r4_byte_op_hw") ||
+                (
+                    (nm == "rt_r4_swizzle4_hw") ||
+                    (
+                        (nm == "rt_r4_deinterleave_hw") ||
+                        (
+                            (nm == "rt_r4_interleave_hw") ||
+                            (
+                                (nm == "rt_r4_macc_u8_hw") ||
+                                (
+                                    (nm == "rt_r4_resample_h_hw") ||
+                                    (
+                                        (nm == "rt_r4_resample_v16_hw") ||
+                                        (
+                                            (nm == "rt_r5_png_unfilter_hw") ||
+                                            (
+                                                (nm == "rt_r5_vp8l_xform_hw") ||
+                                                ((nm == "rt_r5_idct8x8_hw") || ((nm == "rt_r5_fdct8x8_hw") || (nm == "rt_r5_vp8_lpf_hw")))
                                             )
                                         )
                                     )
@@ -2541,14 +2748,17 @@ fn xav_fp_check_item_insts(insts: Vec<Val>, o2i: HashMap<Val, Val>, i: i64, n: i
                         None,
                         None
                     ]
-                } else if (al_eq(kd, sym("call")) && (!(tgt == ist)) && (!(al_eq(al_at(it, 1), sym("stub"))))) {
+                } else if (al_eq(kd, sym("call")) &&
+                    (!(tgt == ist)) &&
+                    (!(al_eq(al_at(it, 1), sym("stub")))) &&
+                    (!(al_eq(al_at(it, 1), sym("rt")) && al_truthy(&(xav_fp_hw_avx2_rt_p(nm)))))) {
                     vec![
                         concat(nm, "@", pc.to_string(), ": call targets nonzero interior offset of self"),
                         None,
                         None,
                         None
                     ]
-                } else if al_eq(kd, sym("call")) {
+                } else if (al_eq(kd, sym("call")) && (tgt == ist)) {
                     xav_fp_check_item_insts(insts, o2i, al_wrap((i + 1)), n, it, iv, niv, det_st, det_en, sse_st, vbase, text_end, dv, rw_end, g_fma, g_f16, g_s41, g_512, dranges, cons(vec![sym("call"), nm, pc], edges), tail(ir), entries)
                 } else {
                     xav_fp_check_item_insts(insts, o2i, al_wrap((i + 1)), n, it, iv, niv, det_st, det_en, sse_st, vbase, text_end, dv, rw_end, g_fma, g_f16, g_s41, g_512, dranges, edges, tail(ir), entries)
@@ -2815,8 +3025,9 @@ fn xav_fp_seed_entries(nm: String, pcs: Vec<Val>, o2i: HashMap<Val, Val>, states
 }
 
 /// Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
+/// `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
 // local
-fn xav_fp_check_item_fpx(insts: Vec<Val>, states: Vec<Val>, i: i64, n: i64, nm: String, u_fma: bool, hw_stub: bool) -> Vec<Val> {
+fn xav_fp_check_item_fpx(insts: Vec<Val>, states: Vec<Val>, i: i64, n: i64, nm: String, u_fma: bool, hw_mode: i64) -> Vec<Val> {
     if (i >= n) {
         vec!["", u_fma]
     } else {
@@ -2834,15 +3045,17 @@ fn xav_fp_check_item_fpx(insts: Vec<Val>, states: Vec<Val>, i: i64, n: i64, nm: 
                 concat(nm, "@", (al_at(ins, 0)).to_string(), ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
                 None
             ]
-        } else if (al_eq(fpx, sym("avx512")) && (!al_truthy(&(hw_stub))) && ((gm & 8) == 0)) {
+        } else if (al_eq(fpx, sym("avx512")) && (!(hw_mode == 2)) && ((gm & 8) == 0)) {
             vec![
                 concat(nm, "@", (al_at(ins, 0)).to_string(), ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
                 None
             ]
-        } else if ((al_eq(fpx, sym("fma")) || al_eq(fpx, sym("avx2"))) && ((gm & 1) == 0)) {
-            xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, true, hw_stub)
+        } else if (al_eq(fpx, sym("fma")) && ((gm & 1) == 0)) {
+            xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, true, hw_mode)
+        } else if (al_eq(fpx, sym("avx2")) && (hw_mode == 0) && ((gm & 1) == 0)) {
+            xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, true, hw_mode)
         } else {
-            xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, u_fma, hw_stub)
+            xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, u_fma, hw_mode)
         }
     }
 }
@@ -3394,9 +3607,13 @@ fn xav_fp_cptr_step(nm: String, kd_item: Val, ins: Vec<Val>, cm: HashMap<Val, Va
     } else if al_eq(tag, sym("lea-rip")) {
         cons("", map_del(cm, nth(1, rop)))
     } else if al_eq(tag, sym("lea-reg")) {
-        if cm.contains_key(nth(2, rop)) {
+        let b = nth(2, rop);
+        let ix = nth(3, rop);
+        if ((b >= 0) && cm.contains_key(b)) {
+            cons(concat(nm, "@", pc.to_string(), ": code-pointer arithmetic via lea on r", b.to_string()), cm)
+        } else if ((ix >= 0) && cm.contains_key(ix)) {
             cons(
-                concat(nm, "@", pc.to_string(), ": code-pointer arithmetic via lea on r", (nth(2, rop)).to_string()),
+                concat(nm, "@", pc.to_string(), ": code-pointer arithmetic via lea index r", ix.to_string()),
                 cm
             )
         } else {
@@ -3588,16 +3805,12 @@ fn xav_fp_run_guards(iv: Vec<Val>, i: i64, n: i64, insts_v: Vec<Val>, o2i_v: Vec
             vec![al_at(r1, 0), states_v, p0]
         } else {
             let sts1 = xav_fp_guard_wl(al_at(r1, 2), ins_v, ni, o2i, al_at(r1, 1), g_fma, g_f16, g_s41, g_512, call_ok_m);
-            let hw_avx2 = (if al_eq(al_at(it, 1), sym("stub")) { xav_fp_hw_avx2_stub_p(nm) } else { None });
-            let fr = xav_fp_check_item_fpx(ins_v, sts1, 0, ni, nm, None, hw_avx2);
+            let hw_mode = (if (al_eq(al_at(it, 1), sym("stub")) && al_truthy(&(xav_fp_hw_avx2_stub_p(nm)))) { 2 } else { (if (al_eq(al_at(it, 1), sym("rt")) && al_truthy(&(xav_fp_hw_avx2_rt_p(nm)))) { 1 } else { 0 }) });
+            let fr = xav_fp_check_item_fpx(ins_v, sts1, 0, ni, nm, None, hw_mode);
             if (!(al_at(fr, 0) == "")) {
                 vec![al_at(fr, 0), states_v, p0]
             } else {
-                xav_fp_run_guards(iv, al_wrap((i + 1)), n, insts_v, o2i_v, ent_m, g_fma, g_f16, g_s41, g_512, call_ok_m, vec_set(states_v, i, sts1), if (al_truthy(&(al_at(fr, 1))) && (!al_truthy(&(hw_avx2)))) {
-                    map_put(p0, nm, true)
-                } else {
-                    p0
-                })
+                xav_fp_run_guards(iv, al_wrap((i + 1)), n, insts_v, o2i_v, ent_m, g_fma, g_f16, g_s41, g_512, call_ok_m, vec_set(states_v, i, sts1), (if al_truthy(&(al_at(fr, 1))) { map_put(p0, nm, true) } else { p0 }))
             }
         }
     }
@@ -3840,7 +4053,9 @@ fn xav_fpre_verify_image_body(elf: String, form0: Val, comp: String, td: String,
             } else {
                 let s41_o = (al_at(do_, 1)).get("rt_has_sse41");
                 let a512_o = (al_at(do_, 1)).get("rt_has_avx512vl_dq");
-                xav_fpre_verify_image_tail(elf, form0, iv, niv, vbase, text_end, data_off, dv, data_filesz, rw_end, det_it, g_fma, g_f16, (if pairp(s41_o) { head(s41_o) } else { 0 }), (if pairp(a512_o) { head(a512_o) } else { 0 }), sse_st, al_at(do_, 2), drefs_cl, roots_cl, nth(4, g), nth(5, g), xav_fp_put_list(nth(6, g), HashMap::new()))
+                let jtbl_set = xav_fp_collect_jtbls(nth(4, form0), HashMap::new());
+                let xstr_ranges = xav_fp_xstr_payload_ranges(dobjs_cl, elf, data_off, dv, al_wrap((dv + nth(1, g))), al_wrap((dv + data_filesz)), jtbl_set, None);
+                xav_fpre_verify_image_tail(elf, form0, iv, niv, vbase, text_end, data_off, dv, data_filesz, rw_end, det_it, g_fma, g_f16, (if pairp(s41_o) { head(s41_o) } else { 0 }), (if pairp(a512_o) { head(a512_o) } else { 0 }), sse_st, al_at(do_, 2), xstr_ranges, drefs_cl, roots_cl, nth(4, g), nth(5, g), xav_fp_put_list(nth(6, g), HashMap::new()))
             }
         }
     }
@@ -3848,8 +4063,8 @@ fn xav_fpre_verify_image_body(elf: String, form0: Val, comp: String, td: String,
 
 /// Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d).
 // local
-fn xav_fpre_verify_image_tail(elf: String, form0: Val, iv: Vec<Val>, niv: i64, vbase: i64, text_end: i64, data_off: i64, dv: i64, data_filesz: i64, rw_end: i64, det_it: Vec<Val>, g_fma: i64, g_f16: i64, g_s41: i64, g_512: i64, sse_st: i64, dranges: Vec<Val>, drefs_cl: Val, roots_cl: Val, core_r: Vec<Val>, err_r: Vec<Val>, fpre_m: HashMap<Val, Val>) -> String {
-    let sr = xav_fp_scan_s_loop(elf, data_off, dv, 0, (data_filesz & -8), iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, None);
+fn xav_fpre_verify_image_tail(elf: String, form0: Val, iv: Vec<Val>, niv: i64, vbase: i64, text_end: i64, data_off: i64, dv: i64, data_filesz: i64, rw_end: i64, det_it: Vec<Val>, g_fma: i64, g_f16: i64, g_s41: i64, g_512: i64, sse_st: i64, dranges: Vec<Val>, xstr_ranges: Vec<Val>, drefs_cl: Val, roots_cl: Val, core_r: Vec<Val>, err_r: Vec<Val>, fpre_m: HashMap<Val, Val>) -> String {
+    let sr = xav_fp_scan_s_loop(elf, data_off, dv, 0, (data_filesz & -8), iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, None);
     if (!(al_at(sr, 0) == "")) {
         al_at(sr, 0)
     } else {
@@ -3857,9 +4072,10 @@ fn xav_fpre_verify_image_tail(elf: String, form0: Val, iv: Vec<Val>, niv: i64, v
         if (!(drefs_cl == scan_s)) {
             "recorded drefs differ from authoritative image data-word scan S"
         } else {
+            let code_s = xav_fp_filter_non_xstr_s(scan_s, xstr_ranges, None);
             let det_st = al_at(det_it, 2);
             let det_en = al_at(det_it, 3);
-            let se = xav_fp_s_entries(scan_s, iv, niv, det_st, det_en, HashMap::new());
+            let se = xav_fp_s_entries(code_s, iv, niv, det_st, det_en, HashMap::new());
             if (!(al_at(se, 0) == "")) {
                 al_at(se, 0)
             } else {
@@ -3890,7 +4106,7 @@ fn xav_fpre_verify_image_tail(elf: String, form0: Val, iv: Vec<Val>, niv: i64, v
                             al_at(gr, 0)
                         } else {
                             let pp = xav_fp_close_pprime(iv, al_at(da, 1), al_at(da, 3), al_at(da, 4), al_at(da, 2), al_at(gr, 1), elf, vbase, al_at(gr, 2), 0, niv, None);
-                            xav_fp_check_rules(iv, al_at(da, 3), al_at(da, 4), pp, scan_s, roots_m, fpre_m, 0, niv)
+                            xav_fp_check_rules(iv, al_at(da, 3), al_at(da, 4), pp, code_s, roots_m, fpre_m, 0, niv)
                         }
                     }
                 }
@@ -4076,8 +4292,10 @@ pub fn xav_fpre_decoder_unit_tests() -> String {
     let c_s41_bad = concat(xav_fp_u_bytes(vec![76, 139, 29], None), xav_fp_u_rel32(al_wrap((st + 7)), g_f16), xav_fp_u_bytes(vec![77, 133, 219, 117, 1, 195], None), s41_ret);
     let c_512_ok = concat(xav_fp_u_bytes(vec![76, 139, 29], None), xav_fp_u_rel32(al_wrap((st + 7)), g_512), xav_fp_u_bytes(vec![77, 133, 219, 117, 1, 195, 98, 242, 245, 40, 64, 194], None), vprolq_ret);
     let c_512_bad = concat(xav_fp_u_bytes(vec![76, 139, 29], None), xav_fp_u_rel32(al_wrap((st + 7)), g_fma), xav_fp_u_bytes(vec![77, 133, 219, 117, 1, 195], None), vpmullq_ret);
+    let c_lea_sib = concat(xav_fp_u_bytes(vec![72, 141, 29], None), xav_fp_u_rel32(al_wrap((st + 7)), tgt), xav_fp_u_bytes(vec![72, 141, 68, 28, 40, 255, 224], None));
     let cases = vec![
         vec!["ptrarith", "xa_init_program", sym("stub"), c_ptra, "code-pointer arithmetic"],
+        vec!["leasib", "xa_init_program", sym("stub"), c_lea_sib, "code-pointer arithmetic via lea index"],
         vec!["detarith", "xa_init_program", sym("stub"), c_deta, "code-pointer arithmetic"],
         vec!["stk", "xa_init_program", sym("stub"), c_stk, "code-pointer"],
         vec!["pushret", "xa_init_program", sym("stub"), c_pret, "code-pointer pushed to stack"],
@@ -4167,6 +4385,62 @@ pub fn xav_fpre_decoder_unit_tests() -> String {
             "UNGUARDED"
         ],
         vec![
+            "avx2-vpsadbw-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 225, 101, 246, 254, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpmaddubsw-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 226, 101, 4, 220, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpmaddwd-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 225, 101, 245, 221, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpshufb-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 226, 125, 0, 193, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vpermq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 227, 253, 0, 193, 0, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx2-vperm2i128-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![196, 227, 125, 70, 193, 1, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx-vaddpd-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![197, 245, 88, 194, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
+            "avx-vzeroupper-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes(vec![197, 248, 119, 195], None),
+            "UNGUARDED"
+        ],
+        vec![
             "avx-vmovq-unguarded",
             "xfn_u",
             sym("user"),
@@ -4179,6 +4453,21 @@ pub fn xav_fpre_decoder_unit_tests() -> String {
             sym("user"),
             concat(xav_fp_u_bytes(vec![76, 139, 29], None), xav_fp_u_rel32(al_wrap((st + 7)), g_fma), xav_fp_u_bytes(vec![77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195], None)),
             "GUARDED"
+        ],
+        vec![
+            "hw-rt-adler32-avx2-ok",
+            "rt_adler32_hw",
+            sym("rt"),
+            xav_fp_u_bytes(vec![196, 225, 101, 246, 254, 195], None),
+            "GUARDED"
+        ],
+        vec!["hw-rt-adler32-fma-still-p0", "rt_adler32_hw", sym("rt"), fma_ret, "UNGUARDED"],
+        vec![
+            "hw-rt-adler32-avx512-reject",
+            "rt_adler32_hw",
+            sym("rt"),
+            vpmullq_ret,
+            "unguarded AVX-512 EVEX instruction"
         ],
         vec!["highbyte", "rt_unit", sym("rt"), c_hb1, "UNGUARDED"],
         vec!["highbyte2", "rt_unit", sym("rt"), c_hb2, "UNGUARDED"]

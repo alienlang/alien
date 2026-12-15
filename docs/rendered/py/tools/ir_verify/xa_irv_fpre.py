@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -478,28 +478,133 @@ def xav_fp_in_data_objs_p(ranges: list[Any], va: int) -> bool:
     else:
         return xav_fp_in_data_objs_p(tail(ranges), va)
 
+# True when `va` lies strictly inside `[lo, hi)` of some verified static string payload span in `ranges`.
+# local
+def xav_fp_in_xstr_payload_p(ranges: list[Any], va: int) -> bool:
+    if (ranges is None):
+        return None
+    elif ((va >= head(head(ranges))) and (va < tail(head(ranges)))):
+        return True
+    else:
+        return xav_fp_in_xstr_payload_p(tail(ranges), va)
+
+# Collect declared jump-table label names from `USER-MIR` function entries `(flbl ngc ... insts jts ...)`.
+# local
+def xav_fp_collect_jtbls(umir, m: dict[Any, Any]) -> dict[Any, Any]:
+    if (not pairp(umir)):
+        return m
+    else:
+        fe = head(umir)
+        jts = (nth(5, fe) if (pairp(fe) and (xav_list_len(fe) >= 6)) else None)
+        return xav_fp_collect_jtbls(tail(umir), xav_fp_jtbl_names(jts, m))
+
+# Insert each jump-table label `(car jt)` from `jts` into set map `m`.
+# local
+def xav_fp_jtbl_names(jts, m: dict[Any, Any]) -> dict[Any, Any]:
+    if (not pairp(jts)):
+        return m
+    else:
+        jt = head(jts)
+        return xav_fp_jtbl_names(tail(jts), (map_put(m, head(jt), True) if (pairp(jt) and stringp(head(jt))) else m))
+
+# True when ELF bytes `[p, end)` are all NUL (`0`).
+# local
+def xav_fp_zero_bytes_p(elf: str, p: int, end: int) -> bool:
+    if (p >= end):
+        return True
+    elif (not al_num_eq(al_at(elf, p), 0)):
+        return None
+    else:
+        return xav_fp_zero_bytes_p(elf, al_wrap((p + 1)), end)
+
+# Collect verified static string payload spans `[base+16, base+sz)` from user file-backed `data-objs` (`xstr_*`,
+# not in `jtbl-set`, exact static HDR_STR `(sz<<8)|16` header, exact `slen` length word, and zero NUL+pad tail).
+# local
+def xav_fp_xstr_payload_ranges(dobjs: list[Any], elf: str, data_off: int, dv: int, udata_lo: int, fb_end: int, jtbl_set: dict[Any, Any], acc: list[Any]) -> list[Any]:
+    if (dobjs is None):
+        return reverse(acc)
+    else:
+        o = head(dobjs)
+        nm = nth(0, o)
+        base = nth(1, o)
+        sz = nth(2, o)
+        en = al_wrap((base + sz))
+        if (al_truthy(xav_str_starts_with_p(nm, "xstr_")) and
+            (not (nm in jtbl_set)) and
+            (base >= udata_lo) and
+            (en <= fb_end) and
+            (sz >= 24) and
+            al_num_eq((base & 7), 0) and
+            al_num_eq((sz & 7), 0)):
+            foff = al_wrap((data_off + al_wrap((base - dv))))
+            hdr = xav_fp_u64(elf, foff)
+            slen = xav_fp_u64(elf, al_wrap((foff + 8)))
+            want_hdr = (al_wrap((sz << 8)) | 16)
+            ok = (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    xav_fp_zero_bytes_p(elf, al_wrap((foff + al_wrap((16 + slen)))), al_wrap((foff + sz)))
+                                    if al_num_eq((al_wrap((al_wrap((17 + slen)) + 7)) & -8), sz)
+                                    else None
+                                )
+                                if (slen <= al_wrap((sz - 17)))
+                                else None
+                            )
+                            if (slen >= 0)
+                            else None
+                        )
+                        if al_truthy(fixnump(slen))
+                        else None
+                    )
+                    if al_num_eq(hdr, want_hdr)
+                    else None
+                )
+                if al_truthy(fixnump(hdr))
+                else None
+            )
+            return xav_fp_xstr_payload_ranges(tail(dobjs), elf, data_off, dv, udata_lo, fb_end, jtbl_set, (cons(cons(al_wrap((base + 16)), en), acc) if al_truthy(ok) else acc))
+        else:
+            return xav_fp_xstr_payload_ranges(tail(dobjs), elf, data_off, dv, udata_lo, fb_end, jtbl_set, acc)
+
+# Drop `scan-s` entries whose data-word VA lies inside a verified `xstr_*` string literal payload (`xstr-ranges`).
+# local
+def xav_fp_filter_non_xstr_s(scan_s: list[Any], xstr_ranges: list[Any], acc: list[Any]) -> list[Any]:
+    if (scan_s is None):
+        return reverse(acc)
+    else:
+        d = head(scan_s)
+        return xav_fp_filter_non_xstr_s(tail(scan_s), xstr_ranges, (acc if al_truthy(xav_fp_in_xstr_payload_p(xstr_ranges, nth(0, d))) else cons(d, acc)))
+
 # Scan every 8-aligned word of `[data-off, data-off + (data-filesz & ~7))`, returning `#(err scan-list)`.
 # local
-def xav_fp_scan_s_loop(elf: str, doff: int, dv: int, j: int, end: int, iv: list[Any], niv: int, vbase: int, text_end: int, g_fma: int, g_f16: int, g_s41: int, g_512: int, acc: list[Any]) -> list[Any]:
+def xav_fp_scan_s_loop(elf: str, doff: int, dv: int, j: int, end: int, iv: list[Any], niv: int, vbase: int, text_end: int, g_fma: int, g_f16: int, g_s41: int, g_512: int, xstr_ranges: list[Any], acc: list[Any]) -> list[Any]:
     if (j >= end):
         return ["", reverse(acc)]
     else:
+        dva = al_wrap((dv + j))
         w = xav_fp_u64(elf, al_wrap((doff + j)))
-        if (al_truthy(xav_fp_in_flag_p(w, g_fma)) or
-            al_truthy(xav_fp_in_flag_p(w, g_f16)) or
-            ((g_s41 > 0) and al_truthy(xav_fp_in_flag_p(w, g_s41))) or
-            ((g_512 > 0) and al_truthy(xav_fp_in_flag_p(w, g_512)))):
-            return [("data word at " + str(al_wrap((dv + j))) + " names a guard flag address"), None]
-        elif ((w >= vbase) and (w < al_wrap((vbase + 192)))):
-            return [("data word at " + str(al_wrap((dv + j))) + " points into ELF header prefix"), None]
+        in_xstr = xav_fp_in_xstr_payload_p(xstr_ranges, dva)
+        if ((not al_truthy(in_xstr)) and
+            (al_truthy(xav_fp_in_flag_p(w, g_fma)) or
+                al_truthy(xav_fp_in_flag_p(w, g_f16)) or
+                ((g_s41 > 0) and al_truthy(xav_fp_in_flag_p(w, g_s41))) or
+                ((g_512 > 0) and al_truthy(xav_fp_in_flag_p(w, g_512))))):
+            return [("data word at " + str(dva) + " names a guard flag address"), None]
+        elif ((not al_truthy(in_xstr)) and (w >= vbase) and (w < al_wrap((vbase + 192)))):
+            return [("data word at " + str(dva) + " points into ELF header prefix"), None]
         elif ((w >= al_wrap((vbase + 192))) and (w < al_wrap((vbase + text_end)))):
             it = xav_fp_find_item(iv, 0, niv, w)
-            if (it is None):
-                return [("data word at " + str(al_wrap((dv + j))) + " points into an alignment gap"), None]
+            if ((it is None) and (not al_truthy(in_xstr))):
+                return [("data word at " + str(dva) + " points into an alignment gap"), None]
+            elif (it is None):
+                return xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, acc)
             else:
-                return xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, cons([al_wrap((dv + j)), al_at(it, 0), w], acc))
+                return xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, cons([dva, al_at(it, 0), w], acc))
         else:
-            return xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, acc)
+            return xav_fp_scan_s_loop(elf, doff, dv, al_wrap((j + 8)), end, iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, acc)
 
 # Build `(name va)` label pairs from all items in `iv` and all `(sym base size)` entries in `dobjs`.
 # local
@@ -795,11 +900,11 @@ def xav_fp_check_user_reenc(iv: list[Any], i: int, n: int, elf: str, vbase: int,
                     return xav_fp_check_user_reenc(iv, al_wrap((i + 1)), n, elf, vbase, reenc_m)
 
 # Decode ModRM + optional SIB + displacement starting at `p` (after opcode byte).
-# Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp)`.
+# Returns `#(next-p mod reg rm rip-p rip-disp rbp-p rbp-disp sib-base sib-idx)`.
 # local
-def xav_fp_dec_modrm(s: str, p: int, end: int, rex_r: int, rex_b: int) -> list[Any]:
+def xav_fp_dec_modrm(s: str, p: int, end: int, rex_r: int, rex_x: int, rex_b: int) -> list[Any]:
     if (p >= end):
-        return [-1, 0, 0, 0, None, 0, None, 0]
+        return [-1, 0, 0, 0, None, 0, None, 0, -1, -1]
     else:
         mrm = al_at(s, p)
         mod = (mrm >> 6)
@@ -808,17 +913,20 @@ def xav_fp_dec_modrm(s: str, p: int, end: int, rex_r: int, rex_b: int) -> list[A
         rm = (rm_lo | al_wrap((rex_b << 3)))
         p1 = al_wrap((p + 1))
         if al_num_eq(mod, 3):
-            return [p1, 3, reg, rm, None, 0, None, 0]
+            return [p1, 3, reg, rm, None, 0, None, 0, -1, -1]
         elif (al_num_eq(mod, 0) and al_num_eq(rm_lo, 5)):
             if (al_wrap((p1 + 4)) > end):
-                return [-1, 0, 0, 0, None, 0, None, 0]
+                return [-1, 0, 0, 0, None, 0, None, 0, -1, -1]
             else:
-                return [al_wrap((p1 + 4)), 0, reg, rm, True, xav_fp_i32(s, p1), None, 0]
+                return [al_wrap((p1 + 4)), 0, reg, rm, True, xav_fp_i32(s, p1), None, 0, -1, -1]
         else:
             has_sib = al_bool(al_num_eq(rm_lo, 4))
             sib = (al_at(s, p1) if (al_truthy(has_sib) and (p1 < end)) else 0)
             p2 = (al_wrap((p1 + 1)) if al_truthy(has_sib) else p1)
             base_lo = ((sib & 7) if al_truthy(has_sib) else rm_lo)
+            sib_base = (rm if (not al_truthy(has_sib)) else (-1 if (al_num_eq(mod, 0) and al_num_eq(base_lo, 5)) else (base_lo | al_wrap((rex_b << 3)))))
+            idx_raw = ((((sib >> 3) & 7) | al_wrap((rex_x << 3))) if al_truthy(has_sib) else 4)
+            sib_idx = (-1 if al_num_eq(idx_raw, 4) else idx_raw)
             disp_len = (1 if al_num_eq(mod, 1) else (4 if al_num_eq(mod, 2) else (4 if (al_num_eq(mod, 0) and al_truthy(has_sib) and al_num_eq(base_lo, 5)) else 0)))
             p3 = al_wrap((p2 + disp_len))
             rbp_p = (
@@ -831,9 +939,9 @@ def xav_fp_dec_modrm(s: str, p: int, end: int, rex_r: int, rex_b: int) -> list[A
                 else 0
             )
             if ((al_truthy(has_sib) and (p1 >= end)) or (p3 > end)):
-                return [-1, 0, 0, 0, None, 0, None, 0]
+                return [-1, 0, 0, 0, None, 0, None, 0, -1, -1]
             else:
-                return [p3, mod, reg, rm, None, 0, rbp_p, rbp_d]
+                return [p3, mod, reg, rm, None, 0, rbp_p, rbp_d, sib_base, sib_idx]
 
 # True when VEX/EVEX map-2 opcode `op` is any FMA3 instruction (`96..9F`, `A6..AF`, `B6..BF`).
 # local
@@ -857,45 +965,45 @@ def xav_fp_vex_m1_imm8_p(op: int) -> bool:
         )
     )
 
-# True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
-# `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
-# vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+# True when VEX.128 (`L=0`) map/opcode is a scalar BMI1/BMI2 GPR instruction (not an AVX/AVX2 vector op).
+# BMI1/BMI2 map 2: 0xF2 andn, 0xF3 blsr/blsmsk/blsi, 0xF5 bzhi/pext/pdep, 0xF6 mulx, 0xF7 bextr/shlx/sarx/shrx; map 3: 0xF0 rorx.
 # local
-def xav_fp_avx2_int_op_p(map_sel: int, op: int) -> bool:
+def xav_fp_vex_bmi_op_p(map_sel: int, op: int) -> bool:
     return (
-        (al_bool(al_num_eq(map_sel, 2)) and al_bool(al_num_eq(op, 89))) or
         (
-            (al_bool(al_num_eq(map_sel, 3)) and (al_bool(al_num_eq(op, 56)) or al_bool(al_num_eq(op, 57)))) or
+            al_bool(al_num_eq(map_sel, 2)) and
             (
-                al_bool(al_num_eq(map_sel, 1)) and
+                al_bool(al_num_eq(op, 242)) or
                 (
-                    al_bool(al_num_eq(op, 251)) or
+                    al_bool(al_num_eq(op, 243)) or
+                    (al_bool(al_num_eq(op, 245)) or (al_bool(al_num_eq(op, 246)) or al_bool(al_num_eq(op, 247))))
+                )
+            )
+        ) or
+        (al_bool(al_num_eq(map_sel, 3)) and al_bool(al_num_eq(op, 240)))
+    )
+
+# True when VEX/EVEX map/opcode can write its memory operand (`mod != 3`), conservatively covering all vector/lane stores.
+# local
+def xav_fp_vex_wr_op_p(map_sel: int, op: int) -> bool:
+    return (
+        (
+            al_bool(al_num_eq(map_sel, 1)) and
+            (
+                al_bool(al_num_eq(op, 17)) or
+                (
+                    al_bool(al_num_eq(op, 19)) or
                     (
-                        al_bool(al_num_eq(op, 219)) or
+                        al_bool(al_num_eq(op, 23)) or
                         (
-                            al_bool(al_num_eq(op, 244)) or
+                            al_bool(al_num_eq(op, 41)) or
                             (
-                                al_bool(al_num_eq(op, 108)) or
+                                al_bool(al_num_eq(op, 43)) or
                                 (
-                                    al_bool(al_num_eq(op, 115)) or
+                                    al_bool(al_num_eq(op, 126)) or
                                     (
-                                        al_bool(al_num_eq(op, 112)) or
-                                        (
-                                            al_bool(al_num_eq(op, 212)) or
-                                            (
-                                                al_bool(al_num_eq(op, 239)) or
-                                                (
-                                                    al_bool(al_num_eq(op, 235)) or
-                                                    (
-                                                        al_bool(al_num_eq(op, 116)) or
-                                                        (
-                                                            al_bool(al_num_eq(op, 100)) or
-                                                            (al_bool(al_num_eq(op, 102)) or (al_bool(al_num_eq(op, 111)) or al_bool(al_num_eq(op, 127))))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
+                                        al_bool(al_num_eq(op, 127)) or
+                                        (al_bool(al_num_eq(op, 174)) or (al_bool(al_num_eq(op, 214)) or al_bool(al_num_eq(op, 231))))
                                     )
                                 )
                             )
@@ -903,10 +1011,25 @@ def xav_fp_avx2_int_op_p(map_sel: int, op: int) -> bool:
                     )
                 )
             )
+        ) or
+        (
+            (
+                al_bool(al_num_eq(map_sel, 2)) and
+                (al_bool(al_num_eq(op, 46)) or (al_bool(al_num_eq(op, 47)) or al_bool(al_num_eq(op, 142))))
+            ) or
+            (
+                al_bool(al_num_eq(map_sel, 3)) and
+                (
+                    (al_bool((op >= 20)) and al_bool((op <= 23))) or
+                    (al_bool(al_num_eq(op, 25)) or (al_bool(al_num_eq(op, 29)) or al_bool(al_num_eq(op, 57))))
+                )
+            )
         )
     )
 
 # Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
+# Fail-closed CPU feature classification: FMA3 -> `'fma`, F16C -> `'f16c`, scalar L=0 BMI1/BMI2 -> `nil`,
+# every other VEX instruction (all 256-bit AVX/AVX2 FP/int, 128-bit VEX AVX/AVX2, vzeroupper/vzeroall) -> `'avx2`.
 # local
 def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
     v0 = al_at(s, p)
@@ -918,6 +1041,7 @@ def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
         b1 = al_at(s, al_wrap((p + 1)))
         map_sel = ((b1 & 31) if al_truthy(vex3) else 1)
         rex_r = (1 if al_num_eq((b1 & 128), 0) else 0)
+        rex_x = (1 if (al_truthy(vex3) and al_num_eq((b1 & 64), 0)) else 0)
         rex_b = (1 if (al_truthy(vex3) and al_num_eq((b1 & 32), 0)) else 0)
         vex_l = al_bool((not al_num_eq((al_at(s, al_wrap((p + (2 if al_truthy(vex3) else 1)))) & 4), 0)))
         op = al_at(s, al_wrap((p + hdr)))
@@ -925,9 +1049,9 @@ def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
         if ((map_sel < 1) or (map_sel > 3)):
             return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
         elif (al_num_eq(map_sel, 1) and al_num_eq(op, 119)):
-            return [al_wrap((p_mrm - p0)), sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
+            return [al_wrap((p_mrm - p0)), sym("other"), 0, 0, None, 0, None, sym("avx2"), [sym("kill-all")]]
         else:
-            mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_b)
+            mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_x, rex_b)
             p_imm = al_at(mr, 0)
             has_imm = (
                 True
@@ -935,14 +1059,8 @@ def xav_fp_dec_vex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
                 else (xav_fp_vex_m1_imm8_p(op) if al_num_eq(map_sel, 1) else None)
             )
             p_end = (al_wrap((p_imm + 1)) if ((p_imm >= 0) and al_truthy(has_imm)) else p_imm)
-            fpx = (sym("fma") if (al_num_eq(map_sel, 2) and al_truthy(xav_fp_fma3_op_p(op))) else (sym("avx2") if (al_truthy(vex_l) and al_truthy(xav_fp_avx2_int_op_p(map_sel, op))) else (sym("avx2") if (al_truthy(vex3) and al_num_eq(map_sel, 1) and (al_num_eq(op, 110) or al_num_eq(op, 126))) else (sym("f16c") if ((al_num_eq(map_sel, 2) and al_num_eq(op, 19)) or (al_num_eq(map_sel, 3) and al_num_eq(op, 29))) else None))))
-            wr_p = (
-                al_bool(al_num_eq(map_sel, 1)) and
-                (
-                    al_bool(al_num_eq(op, 17)) or
-                    (al_bool(al_num_eq(op, 127)) or (al_bool(al_num_eq(op, 41)) or al_bool(al_num_eq(op, 214))))
-                )
-            )
+            fpx = (sym("fma") if (al_num_eq(map_sel, 2) and al_truthy(xav_fp_fma3_op_p(op))) else (sym("f16c") if ((al_num_eq(map_sel, 2) and al_num_eq(op, 19)) or (al_num_eq(map_sel, 3) and al_num_eq(op, 29))) else (sym("avx2") if (al_truthy(vex_l) or (not al_truthy(xav_fp_vex_bmi_op_p(map_sel, op)))) else None)))
+            wr_p = xav_fp_vex_wr_op_p(map_sel, op)
             rip_p = al_at(mr, 4)
             rip_a = (al_wrap((al_wrap((pc + al_wrap((p_end - p0)))) + al_at(mr, 5))) if al_truthy(rip_p) else 0)
             rk = ((sym("write") if al_truthy(wr_p) else sym("read")) if al_truthy(rip_p) else None)
@@ -961,13 +1079,14 @@ def xav_fp_dec_evex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
         e1 = al_at(s, al_wrap((p + 2)))
         map_sel = (e0 & 7)
         rex_r = (1 if al_num_eq((e0 & 128), 0) else 0)
+        rex_x = (1 if al_num_eq((e0 & 64), 0) else 0)
         rex_b = (1 if al_num_eq((e0 & 32), 0) else 0)
         op = al_at(s, al_wrap((p + 4)))
         p_mrm = al_wrap((p + 5))
         if ((not al_num_eq((e0 & 8), 0)) or (not al_num_eq((e1 & 4), 4)) or (map_sel < 1) or (map_sel > 3)):
             return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
         else:
-            mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_b)
+            mr = xav_fp_dec_modrm(s, p_mrm, end, rex_r, rex_x, rex_b)
             p_imm = al_at(mr, 0)
             has_imm = (
                 True
@@ -976,13 +1095,7 @@ def xav_fp_dec_evex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
             )
             p_end = (al_wrap((p_imm + 1)) if ((p_imm >= 0) and al_truthy(has_imm)) else p_imm)
             fpx = sym("avx512")
-            wr_p = (
-                al_bool(al_num_eq(map_sel, 1)) and
-                (
-                    al_bool(al_num_eq(op, 17)) or
-                    (al_bool(al_num_eq(op, 127)) or (al_bool(al_num_eq(op, 41)) or al_bool(al_num_eq(op, 214))))
-                )
-            )
+            wr_p = xav_fp_vex_wr_op_p(map_sel, op)
             rip_p = al_at(mr, 4)
             rip_a = (al_wrap((al_wrap((pc + al_wrap((p_end - p0)))) + al_at(mr, 5))) if al_truthy(rip_p) else 0)
             rk = ((sym("write") if al_truthy(wr_p) else sym("read")) if al_truthy(rip_p) else None)
@@ -1094,7 +1207,7 @@ def xav_fp_0f_modrm_ok_p(op: int) -> bool:
 
 # Decode a 2-byte `0F <op2>` instruction starting at `p2` (byte after `0F`), fail-closed on unknown opcodes.
 # local
-def xav_fp_dec_0f(s: str, p0: int, p2: int, end: int, pc: int, rex_r: int, rex_b: int) -> list[Any]:
+def xav_fp_dec_0f(s: str, p0: int, p2: int, end: int, pc: int, rex_r: int, rex_x: int, rex_b: int) -> list[Any]:
     if (p2 >= end):
         return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
     else:
@@ -1147,7 +1260,7 @@ def xav_fp_dec_0f(s: str, p0: int, p2: int, end: int, pc: int, rex_r: int, rex_b
                 return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
             else:
                 op3 = al_at(s, p3)
-                mr = xav_fp_dec_modrm(s, al_wrap((p3 + 1)), end, rex_r, rex_b)
+                mr = xav_fp_dec_modrm(s, al_wrap((p3 + 1)), end, rex_r, rex_x, rex_b)
                 pe = (al_wrap((al_at(mr, 0) + 1)) if al_num_eq(op, 58) else al_at(mr, 0))
                 fpx = (sym("sse41") if (al_num_eq(op, 58) and al_num_eq(op3, 11)) else None)
                 if ((al_at(mr, 0) < 0) or (pe > end)):
@@ -1167,7 +1280,7 @@ def xav_fp_dec_0f(s: str, p0: int, p2: int, end: int, pc: int, rex_r: int, rex_b
         elif (not al_truthy(xav_fp_0f_modrm_ok_p(op))):
             return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
         else:
-            mr = xav_fp_dec_modrm(s, p3, end, rex_r, rex_b)
+            mr = xav_fp_dec_modrm(s, p3, end, rex_r, rex_x, rex_b)
             p_imm = al_at(mr, 0)
             has_i8 = (
                 al_bool(al_num_eq(op, 112)) or
@@ -1198,18 +1311,48 @@ def xav_fp_dec_0f(s: str, p0: int, p2: int, end: int, pc: int, rex_r: int, rex_b
             wr_p = (
                 al_bool(al_num_eq(op, 17)) or
                 (
-                    al_bool(al_num_eq(op, 41)) or
+                    al_bool(al_num_eq(op, 19)) or
                     (
-                        al_bool(al_num_eq(op, 127)) or
+                        al_bool(al_num_eq(op, 23)) or
                         (
-                            al_bool(al_num_eq(op, 176)) or
+                            al_bool(al_num_eq(op, 41)) or
                             (
-                                al_bool(al_num_eq(op, 177)) or
+                                al_bool(al_num_eq(op, 43)) or
                                 (
-                                    al_bool(al_num_eq(op, 192)) or
+                                    al_bool(al_num_eq(op, 126)) or
                                     (
-                                        al_bool(al_num_eq(op, 193)) or
-                                        (al_bool(al_num_eq(op, 214)) or (al_bool((op >= 144)) and al_bool((op <= 159))))
+                                        al_bool(al_num_eq(op, 127)) or
+                                        (
+                                            al_bool(al_num_eq(op, 171)) or
+                                            (
+                                                al_bool(al_num_eq(op, 174)) or
+                                                (
+                                                    al_bool(al_num_eq(op, 176)) or
+                                                    (
+                                                        al_bool(al_num_eq(op, 177)) or
+                                                        (
+                                                            al_bool(al_num_eq(op, 179)) or
+                                                            (
+                                                                al_bool(al_num_eq(op, 186)) or
+                                                                (
+                                                                    al_bool(al_num_eq(op, 187)) or
+                                                                    (
+                                                                        al_bool(al_num_eq(op, 192)) or
+                                                                        (
+                                                                            al_bool(al_num_eq(op, 193)) or
+                                                                            (
+                                                                                al_bool(al_num_eq(op, 214)) or
+                                                                                (al_bool(al_num_eq(op, 231)) or (al_bool((op >= 144)) and al_bool((op <= 159))))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1401,7 +1544,7 @@ def xav_fp_8bit_op_p(op: int) -> bool:
 
 # Compute strict-allowlist `reg-op` for a validated 1-byte ModRM instruction (conservative on 8-bit reg writes & FS/GS).
 # local
-def xav_fp_1b_rop(op: int, mod: int, reg: int, rm: int, reg_lo: int, rex_w: int, p66: bool, pseg: bool, rip_p: bool, rk: Any, rip_a: int, rbp_p: bool, rbp_d: int, wr_p: bool, iv: int) -> list[Any]:
+def xav_fp_1b_rop(op: int, mod: int, reg: int, rm: int, sib_b: int, sib_i: int, reg_lo: int, rex_w: int, p66: bool, pseg: bool, rip_p: bool, rk, rip_a: int, rbp_p: bool, rbp_d: int, wr_p: bool, iv: int) -> list[Any]:
     is8 = xav_fp_8bit_op_p(op)
     w_sz = (1 if al_truthy(is8) else (8 if al_num_eq(rex_w, 1) else (2 if al_truthy(p66) else 4)))
     cmp_p = (
@@ -1453,7 +1596,7 @@ def xav_fp_1b_rop(op: int, mod: int, reg: int, rm: int, reg_lo: int, rex_w: int,
     elif (al_truthy(rip_p) and al_num_eq(op, 141)):
         return [sym("lea-rip"), reg]
     elif (al_num_eq(op, 141) and (not al_num_eq(mod, 3))):
-        return [sym("lea-reg"), reg, rm]
+        return [sym("lea-reg"), reg, sib_b, sib_i]
     elif (al_num_eq(op, 137) and al_num_eq(rex_w, 1) and al_num_eq(mod, 3)):
         return [sym("mov-rr"), rm, reg]
     elif (al_num_eq(op, 139) and al_num_eq(rex_w, 1) and al_num_eq(mod, 3)):
@@ -1511,8 +1654,8 @@ def xav_fp_1b_rop(op: int, mod: int, reg: int, rm: int, reg_lo: int, rex_w: int,
 
 # Decode a 1-byte x86-64 opcode with ModRM (strict allowlist; fails closed on unknown opcodes).
 # local
-def xav_fp_dec_1b_modrm(s: str, p0: int, op: int, p: int, end: int, pc: int, rex_w: int, rex_r: int, rex_b: int, p66: bool, plock: bool, pseg: bool) -> list[Any]:
-    mr = xav_fp_dec_modrm(s, p, end, rex_r, rex_b)
+def xav_fp_dec_1b_modrm(s: str, p0: int, op: int, p: int, end: int, pc: int, rex_w: int, rex_r: int, rex_x: int, rex_b: int, p66: bool, plock: bool, pseg: bool) -> list[Any]:
+    mr = xav_fp_dec_modrm(s, p, end, rex_r, rex_x, rex_b)
     p_imm = al_at(mr, 0)
     mod = al_at(mr, 1)
     reg = al_at(mr, 2)
@@ -1520,6 +1663,8 @@ def xav_fp_dec_1b_modrm(s: str, p0: int, op: int, p: int, end: int, pc: int, rex
     rip_p = al_at(mr, 4)
     rbp_p = al_at(mr, 6)
     rbp_d = al_at(mr, 7)
+    sib_b = al_at(mr, 8)
+    sib_i = al_at(mr, 9)
     reg_lo = (reg & 7)
     if ((p_imm < 0) or (not al_truthy(xav_fp_1b_modrm_ok_p(op, reg_lo)))):
         return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
@@ -1616,7 +1761,7 @@ def xav_fp_dec_1b_modrm(s: str, p0: int, op: int, p: int, end: int, pc: int, rex
                 al_num_eq(reg_lo, 7) and
                 al_num_eq(iv, 0)) else (sym("test") if (al_num_eq(op, 133) or (al_num_eq(op, 247) and (reg_lo <= 1))) else sym("read"))))))))
             kind = (sym("icall") if (al_num_eq(op, 255) and al_num_eq(reg_lo, 2)) else (sym("ijmp") if (al_num_eq(op, 255) and al_num_eq(reg_lo, 4)) else sym("other")))
-            rop = xav_fp_1b_rop(op, mod, reg, rm, reg_lo, rex_w, p66, pseg, rip_p, rk, rip_a, rbp_p, rbp_d, wr_p, iv)
+            rop = xav_fp_1b_rop(op, mod, reg, rm, sib_b, sib_i, reg_lo, rex_w, p66, pseg, rip_p, rk, rip_a, rbp_p, rbp_d, wr_p, iv)
             return [ln, kind, 0, 0, rk, rip_a, imms, None, rop]
 
 # Consume legacy prefixes and optional REX byte, then dispatch to VEX / EVEX / 0F / 1-byte decoder (fail-closed).
@@ -1649,6 +1794,7 @@ def xav_fp_dec_pfx(s: str, p0: int, p: int, end: int, pc: int, p66: bool, pf2: b
             has_rex = (al_bool((b >= 64)) and al_bool((b <= 79)))
             rex_w = (((b >> 3) & 1) if al_truthy(has_rex) else 0)
             rex_r = (((b >> 2) & 1) if al_truthy(has_rex) else 0)
+            rex_x = (((b >> 1) & 1) if al_truthy(has_rex) else 0)
             rex_b = ((b & 1) if al_truthy(has_rex) else 0)
             p1 = (al_wrap((p + 1)) if al_truthy(has_rex) else p)
             if (p1 >= end):
@@ -1657,7 +1803,7 @@ def xav_fp_dec_pfx(s: str, p0: int, p: int, end: int, pc: int, p66: bool, pf2: b
                 op = al_at(s, p1)
                 p2 = al_wrap((p1 + 1))
                 if al_num_eq(op, 15):
-                    return xav_fp_dec_0f(s, p0, p2, end, pc, rex_r, rex_b)
+                    return xav_fp_dec_0f(s, p0, p2, end, pc, rex_r, rex_x, rex_b)
                 elif al_num_eq(op, 232):
                     if (al_wrap((p2 + 4)) > end):
                         return [-1, sym("other"), 0, 0, None, 0, None, None, [sym("kill-all")]]
@@ -1862,7 +2008,7 @@ def xav_fp_dec_pfx(s: str, p0: int, p: int, end: int, pc: int, p66: bool, pf2: b
                     else:
                         return [al_wrap((al_wrap((p2 + 2)) - p0)), sym("ret"), 0, 0, None, 0, None, None, [sym("nop")]]
                 else:
-                    return xav_fp_dec_1b_modrm(s, p0, op, p2, end, pc, rex_w, rex_r, rex_b, p66, plock, pseg)
+                    return xav_fp_dec_1b_modrm(s, p0, op, p2, end, pc, rex_w, rex_r, rex_x, rex_b, p66, plock, pseg)
 
 # Decode one x86-64 instruction at file offset `p` (virtual address `pc`), returning the 9-element tuple.
 def xav_fp_decode_one(s: str, p: int, end: int, pc: int) -> list[Any]:
@@ -2198,7 +2344,7 @@ def xav_fp_known_stub_p(nm: str) -> bool:
     )
 
 # Known trusted HW stubs gated by their own CPUID/XGETBV probe (AES-NI/VAES/VPCLMULQDQ/AVX2/AVX-512),
-# allowed to execute non-FMA3/non-F16C AVX2 integer instructions (`'avx2`), never `'fma` or `'f16c`.
+# allowed to execute non-FMA3/non-F16C AVX2/AVX-512 vector instructions (`'avx2`/`'avx512`), never `'fma` or `'f16c`.
 # local
 def xav_fp_hw_avx2_stub_p(nm: str) -> bool:
     return (
@@ -2216,19 +2362,73 @@ def xav_fp_hw_avx2_stub_p(nm: str) -> bool:
                             (
                                 al_equal(nm, "rt_argon2_fill_block_avx512") or
                                 (
-                                    al_equal(nm, "rt_sha512_blocks_avx512") or
+                                    al_equal(nm, "rt_sha512_blocks_hw") or
                                     (
-                                        al_equal(nm, "rt_keccak1x_avx512") or
+                                        al_equal(nm, "rt_sha512_blocks_avx512") or
                                         (
-                                            al_equal(nm, "rt_keccak1x_absorb_avx512") or
+                                            al_equal(nm, "rt_keccak1x_avx512") or
                                             (
-                                                al_equal(nm, "rt_keccak4x_hw") or
+                                                al_equal(nm, "rt_keccak1x_absorb_avx512") or
                                                 (
-                                                    al_equal(nm, "rt_ntt_avx2") or
+                                                    al_equal(nm, "rt_keccak4x_hw") or
                                                     (
-                                                        al_equal(nm, "rt_pqmul_avx2") or
-                                                        (al_equal(nm, "rt_adler32_hw") or al_equal(nm, "rt_crc32_ieee_hw"))
+                                                        al_equal(nm, "rt_ntt_avx2") or
+                                                        (
+                                                            al_equal(nm, "rt_pqmul_avx2") or
+                                                            (
+                                                                al_equal(nm, "rt_ecc_lookup_hw") or
+                                                                (
+                                                                    al_equal(nm, "rt_p384_lookup_hw") or
+                                                                    (
+                                                                        al_equal(nm, "rt_mont_gather_hw") or
+                                                                        (al_equal(nm, "rt_adler32_hw") or al_equal(nm, "rt_crc32_ieee_hw"))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
                                                     )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
+# gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed non-FMA3/non-F16C/non-AVX-512 `'avx2` ops only.
+# local
+def xav_fp_hw_avx2_rt_p(nm: str) -> bool:
+    return (
+        al_equal(nm, "rt_adler32_hw") or
+        (
+            al_equal(nm, "rt_crc32_ieee_hw") or
+            (
+                al_equal(nm, "rt_r4_byte_op_hw") or
+                (
+                    al_equal(nm, "rt_r4_swizzle4_hw") or
+                    (
+                        al_equal(nm, "rt_r4_deinterleave_hw") or
+                        (
+                            al_equal(nm, "rt_r4_interleave_hw") or
+                            (
+                                al_equal(nm, "rt_r4_macc_u8_hw") or
+                                (
+                                    al_equal(nm, "rt_r4_resample_h_hw") or
+                                    (
+                                        al_equal(nm, "rt_r4_resample_v16_hw") or
+                                        (
+                                            al_equal(nm, "rt_r5_png_unfilter_hw") or
+                                            (
+                                                al_equal(nm, "rt_r5_vp8l_xform_hw") or
+                                                (
+                                                    al_equal(nm, "rt_r5_idct8x8_hw") or
+                                                    (al_equal(nm, "rt_r5_fdct8x8_hw") or al_equal(nm, "rt_r5_vp8_lpf_hw"))
                                                 )
                                             )
                                         )
@@ -2428,9 +2628,10 @@ def xav_fp_check_item_insts(insts: list[Any], o2i: dict[Any, Any], i: int, n: in
                     ]
                 elif (al_eq(kd, sym("call")) and
                     (not al_num_eq(tgt, ist)) and
-                    (not al_eq(al_at(it, 1), sym("stub")))):
+                    (not al_eq(al_at(it, 1), sym("stub"))) and
+                    (not (al_eq(al_at(it, 1), sym("rt")) and al_truthy(xav_fp_hw_avx2_rt_p(nm))))):
                     return [(nm + "@" + str(pc) + ": call targets nonzero interior offset of self"), None, None, None]
-                elif al_eq(kd, sym("call")):
+                elif (al_eq(kd, sym("call")) and al_num_eq(tgt, ist)):
                     return xav_fp_check_item_insts(insts, o2i, al_wrap((i + 1)), n, it, iv, niv, det_st, det_en, sse_st, vbase, text_end, dv, rw_end, g_fma, g_f16, g_s41, g_512, dranges, cons([sym("call"), nm, pc], edges), tail(ir), entries)
                 else:
                     return xav_fp_check_item_insts(insts, o2i, al_wrap((i + 1)), n, it, iv, niv, det_st, det_en, sse_st, vbase, text_end, dv, rw_end, g_fma, g_f16, g_s41, g_512, dranges, edges, tail(ir), entries)
@@ -2657,8 +2858,9 @@ def xav_fp_seed_entries(nm: str, pcs: list[Any], o2i: dict[Any, Any], states: li
             return xav_fp_seed_entries(nm, tail(pcs), o2i, head(r), tail(r))
 
 # Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
+# `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
 # local
-def xav_fp_check_item_fpx(insts: list[Any], states: list[Any], i: int, n: int, nm: str, u_fma: bool, hw_stub: bool) -> list[Any]:
+def xav_fp_check_item_fpx(insts: list[Any], states: list[Any], i: int, n: int, nm: str, u_fma: bool, hw_mode: int) -> list[Any]:
     if (i >= n):
         return ["", u_fma]
     else:
@@ -2673,15 +2875,17 @@ def xav_fp_check_item_fpx(insts: list[Any], states: list[Any], i: int, n: int, n
                 (nm + "@" + str(al_at(ins, 0)) + ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
                 None
             ]
-        elif (al_eq(fpx, sym("avx512")) and (not al_truthy(hw_stub)) and al_num_eq((gm & 8), 0)):
+        elif (al_eq(fpx, sym("avx512")) and (not al_num_eq(hw_mode, 2)) and al_num_eq((gm & 8), 0)):
             return [
                 (nm + "@" + str(al_at(ins, 0)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
                 None
             ]
-        elif ((al_eq(fpx, sym("fma")) or al_eq(fpx, sym("avx2"))) and al_num_eq((gm & 1), 0)):
-            return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, True, hw_stub)
+        elif (al_eq(fpx, sym("fma")) and al_num_eq((gm & 1), 0)):
+            return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, True, hw_mode)
+        elif (al_eq(fpx, sym("avx2")) and al_num_eq(hw_mode, 0) and al_num_eq((gm & 1), 0)):
+            return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, True, hw_mode)
         else:
-            return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, u_fma, hw_stub)
+            return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, u_fma, hw_mode)
 
 # Check whether an item has any unguarded edge into `pprime` (unreachable PCs are treated as UNGUARDED `gm = 0`).
 # local
@@ -3160,8 +3364,12 @@ def xav_fp_cptr_step(nm: str, kd_item: Any, ins: list[Any], cm: dict[Any, Any], 
     elif al_eq(tag, sym("lea-rip")):
         return cons("", map_del(cm, nth(1, rop)))
     elif al_eq(tag, sym("lea-reg")):
-        if (nth(2, rop) in cm):
-            return cons((nm + "@" + str(pc) + ": code-pointer arithmetic via lea on r" + str(nth(2, rop))), cm)
+        b = nth(2, rop)
+        ix = nth(3, rop)
+        if ((b >= 0) and (b in cm)):
+            return cons((nm + "@" + str(pc) + ": code-pointer arithmetic via lea on r" + str(b)), cm)
+        elif ((ix >= 0) and (ix in cm)):
+            return cons((nm + "@" + str(pc) + ": code-pointer arithmetic via lea index r" + str(ix)), cm)
         else:
             return cons("", map_del(cm, nth(1, rop)))
     elif al_eq(tag, sym("mov-rr")):
@@ -3318,12 +3526,12 @@ def xav_fp_run_guards(iv: list[Any], i: int, n: int, insts_v: list[Any], o2i_v: 
             return [al_at(r1, 0), states_v, p0]
         else:
             sts1 = xav_fp_guard_wl(al_at(r1, 2), ins_v, ni, o2i, al_at(r1, 1), g_fma, g_f16, g_s41, g_512, call_ok_m)
-            hw_avx2 = (xav_fp_hw_avx2_stub_p(nm) if al_eq(al_at(it, 1), sym("stub")) else None)
-            fr = xav_fp_check_item_fpx(ins_v, sts1, 0, ni, nm, None, hw_avx2)
+            hw_mode = (2 if (al_eq(al_at(it, 1), sym("stub")) and al_truthy(xav_fp_hw_avx2_stub_p(nm))) else (1 if (al_eq(al_at(it, 1), sym("rt")) and al_truthy(xav_fp_hw_avx2_rt_p(nm))) else 0))
+            fr = xav_fp_check_item_fpx(ins_v, sts1, 0, ni, nm, None, hw_mode)
             if (not al_equal(al_at(fr, 0), "")):
                 return [al_at(fr, 0), states_v, p0]
             else:
-                return xav_fp_run_guards(iv, al_wrap((i + 1)), n, insts_v, o2i_v, ent_m, g_fma, g_f16, g_s41, g_512, call_ok_m, vec_set(states_v, i, sts1), (map_put(p0, nm, True) if (al_truthy(al_at(fr, 1)) and (not al_truthy(hw_avx2))) else p0))
+                return xav_fp_run_guards(iv, al_wrap((i + 1)), n, insts_v, o2i_v, ent_m, g_fma, g_f16, g_s41, g_512, call_ok_m, vec_set(states_v, i, sts1), (map_put(p0, nm, True) if al_truthy(al_at(fr, 1)) else p0))
 
 # Collect all root names from `(roots (core ...) (err ...) (static ...))` into a map.
 # local
@@ -3533,12 +3741,14 @@ def xav_fpre_verify_image_body(elf: str, form0, comp: str, td: str, iv: list[Any
             else:
                 s41_o = (al_at(do, 1)).get("rt_has_sse41")
                 a512_o = (al_at(do, 1)).get("rt_has_avx512vl_dq")
-                return xav_fpre_verify_image_tail(elf, form0, iv, niv, vbase, text_end, data_off, dv, data_filesz, rw_end, det_it, g_fma, g_f16, (head(s41_o) if pairp(s41_o) else 0), (head(a512_o) if pairp(a512_o) else 0), sse_st, al_at(do, 2), drefs_cl, roots_cl, nth(4, g), nth(5, g), xav_fp_put_list(nth(6, g), {}))
+                jtbl_set = xav_fp_collect_jtbls(nth(4, form0), {})
+                xstr_ranges = xav_fp_xstr_payload_ranges(dobjs_cl, elf, data_off, dv, al_wrap((dv + nth(1, g))), al_wrap((dv + data_filesz)), jtbl_set, None)
+                return xav_fpre_verify_image_tail(elf, form0, iv, niv, vbase, text_end, data_off, dv, data_filesz, rw_end, det_it, g_fma, g_f16, (head(s41_o) if pairp(s41_o) else 0), (head(a512_o) if pairp(a512_o) else 0), sse_st, al_at(do, 2), xstr_ranges, drefs_cl, roots_cl, nth(4, g), nth(5, g), xav_fp_put_list(nth(6, g), {}))
 
 # Final stage of linked-image verification: `drefs = S`, full item decode/T1-T3, roots, guard dataflow, and rules (a)-(d).
 # local
-def xav_fpre_verify_image_tail(elf: str, form0, iv: list[Any], niv: int, vbase: int, text_end: int, data_off: int, dv: int, data_filesz: int, rw_end: int, det_it: list[Any], g_fma: int, g_f16: int, g_s41: int, g_512: int, sse_st: int, dranges: list[Any], drefs_cl, roots_cl, core_r: list[Any], err_r: list[Any], fpre_m: dict[Any, Any]) -> str:
-    sr = xav_fp_scan_s_loop(elf, data_off, dv, 0, (data_filesz & -8), iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, None)
+def xav_fpre_verify_image_tail(elf: str, form0, iv: list[Any], niv: int, vbase: int, text_end: int, data_off: int, dv: int, data_filesz: int, rw_end: int, det_it: list[Any], g_fma: int, g_f16: int, g_s41: int, g_512: int, sse_st: int, dranges: list[Any], xstr_ranges: list[Any], drefs_cl, roots_cl, core_r: list[Any], err_r: list[Any], fpre_m: dict[Any, Any]) -> str:
+    sr = xav_fp_scan_s_loop(elf, data_off, dv, 0, (data_filesz & -8), iv, niv, vbase, text_end, g_fma, g_f16, g_s41, g_512, xstr_ranges, None)
     if (not al_equal(al_at(sr, 0), "")):
         return al_at(sr, 0)
     else:
@@ -3546,9 +3756,10 @@ def xav_fpre_verify_image_tail(elf: str, form0, iv: list[Any], niv: int, vbase: 
         if (not al_equal(drefs_cl, scan_s)):
             return "recorded drefs differ from authoritative image data-word scan S"
         else:
+            code_s = xav_fp_filter_non_xstr_s(scan_s, xstr_ranges, None)
             det_st = al_at(det_it, 2)
             det_en = al_at(det_it, 3)
-            se = xav_fp_s_entries(scan_s, iv, niv, det_st, det_en, {})
+            se = xav_fp_s_entries(code_s, iv, niv, det_st, det_en, {})
             if (not al_equal(al_at(se, 0), "")):
                 return al_at(se, 0)
             else:
@@ -3575,7 +3786,7 @@ def xav_fpre_verify_image_tail(elf: str, form0, iv: list[Any], niv: int, vbase: 
                             return al_at(gr, 0)
                         else:
                             pp = xav_fp_close_pprime(iv, al_at(da, 1), al_at(da, 3), al_at(da, 4), al_at(da, 2), al_at(gr, 1), elf, vbase, al_at(gr, 2), 0, niv, None)
-                            return xav_fp_check_rules(iv, al_at(da, 3), al_at(da, 4), pp, scan_s, roots_m, fpre_m, 0, niv)
+                            return xav_fp_check_rules(iv, al_at(da, 3), al_at(da, 4), pp, code_s, roots_m, fpre_m, 0, niv)
 
 # Verify a linked x86-64 ELF at `elf-path` against its `(rt-air-v1 ...)` dump at `mir-path`; return "" on PASS.
 # !caps: (!fs !exec !try)
@@ -3737,8 +3948,10 @@ def xav_fpre_decoder_unit_tests() -> str:
     c_s41_bad = (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_f16) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + s41_ret)
     c_512_ok = (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_512) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 98, 242, 245, 40, 64, 194], None) + vprolq_ret)
     c_512_bad = (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_fma) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + vpmullq_ret)
+    c_lea_sib = (xav_fp_u_bytes([72, 141, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), tgt) + xav_fp_u_bytes([72, 141, 68, 28, 40, 255, 224], None))
     cases = [
         ["ptrarith", "xa_init_program", sym("stub"), c_ptra, "code-pointer arithmetic"],
+        ["leasib", "xa_init_program", sym("stub"), c_lea_sib, "code-pointer arithmetic via lea index"],
         ["detarith", "xa_init_program", sym("stub"), c_deta, "code-pointer arithmetic"],
         ["stk", "xa_init_program", sym("stub"), c_stk, "code-pointer"],
         ["pushret", "xa_init_program", sym("stub"), c_pret, "code-pointer pushed to stack"],
@@ -3804,6 +4017,62 @@ def xav_fpre_decoder_unit_tests() -> str:
             "UNGUARDED"
         ],
         [
+            "avx2-vpsadbw-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 225, 101, 246, 254, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmaddubsw-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 226, 101, 4, 220, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpmaddwd-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 225, 101, 245, 221, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpshufb-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 226, 125, 0, 193, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vpermq-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 227, 253, 0, 193, 0, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx2-vperm2i128-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([196, 227, 125, 70, 193, 1, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx-vaddpd-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([197, 245, 88, 194, 195], None),
+            "UNGUARDED"
+        ],
+        [
+            "avx-vzeroupper-unguarded",
+            "xfn_u",
+            sym("user"),
+            xav_fp_u_bytes([197, 248, 119, 195], None),
+            "UNGUARDED"
+        ],
+        [
             "avx-vmovq-unguarded",
             "xfn_u",
             sym("user"),
@@ -3816,6 +4085,21 @@ def xav_fpre_decoder_unit_tests() -> str:
             sym("user"),
             (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_fma) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195], None)),
             "GUARDED"
+        ],
+        [
+            "hw-rt-adler32-avx2-ok",
+            "rt_adler32_hw",
+            sym("rt"),
+            xav_fp_u_bytes([196, 225, 101, 246, 254, 195], None),
+            "GUARDED"
+        ],
+        ["hw-rt-adler32-fma-still-p0", "rt_adler32_hw", sym("rt"), fma_ret, "UNGUARDED"],
+        [
+            "hw-rt-adler32-avx512-reject",
+            "rt_adler32_hw",
+            sym("rt"),
+            vpmullq_ret,
+            "unguarded AVX-512 EVEX instruction"
         ],
         ["highbyte", "rt_unit", sym("rt"), c_hb1, "UNGUARDED"],
         ["highbyte2", "rt_unit", sym("rt"), c_hb2, "UNGUARDED"]
