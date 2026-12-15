@@ -735,7 +735,12 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
     }
     const auto [mkind, mb, md, mw] = xav_amir_mem_info(ins);
     if (mkind == int64_t{7}) {
-      return (base & int64_t{4294967295LL});
+      if (al_is_null(xav_fp_base_ea(mb, rsp, framed, fpm)) &&
+        al_is_null(xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm))) {
+        return base;
+      } else {
+        return (base & int64_t{4294967295LL});
+      }
     } else if ((mkind == int64_t{4}) || (mkind == int64_t{5})) {
       const auto be = xav_fp_base_ea(mb, rsp, framed, fpm);
       if (al_eq(be, al_sym("raw")) || ((!al_truthy(framed)) && (!al_is_null(be)))) {

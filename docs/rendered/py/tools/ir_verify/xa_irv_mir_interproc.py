@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from collections.abc import Sequence
 # Alien semantics helpers used below
@@ -549,54 +549,6 @@ def xav_amir_xfer_arg_use(imap: XaiInstVec, ins: list[Any], idx: int, is_jtbl: b
     else:
         return (966, (263 if al_truthy(call_p) else 0), None)
 
-# True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
-# local
-def xav_amir_isr_epi_tail_p(imap: XaiInstVec, i: int, n: int) -> bool:
-    if (i >= n):
-        return None
-    else:
-        ins = al_at(imap, i)
-        op = head(ins)
-        if (al_equal(ins, [1, 4, 5]) and
-            (al_wrap((i + 2)) < n) and
-            al_equal(al_at(imap, al_wrap((i + 1))), [19, 5]) and
-            al_equal(al_at(imap, al_wrap((i + 2))), [21])):
-            return True
-        elif (al_num_eq(op, 2) and al_equal(xav_i2(ins), 5)):
-            return xav_amir_isr_epi_tail_p(imap, al_wrap((i + 1)), n)
-        else:
-            return None
-
-# True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to negative slots distinct
-# from `slot`.
-# local
-def xav_amir_isr_pro_saves_p(imap: XaiInstVec, i: int, save_idx: int, slot: int) -> bool:
-    if (i >= save_idx):
-        return True
-    else:
-        ins = al_at(imap, i)
-        return (
-            (
-                (
-                    (
-                        (
-                            xav_amir_isr_pro_saves_p(imap, al_wrap((i + 1)), save_idx, slot)
-                            if (not al_num_eq(xav_i2(ins), slot))
-                            else None
-                        )
-                        if (xav_i2(ins) <= -16)
-                        else None
-                    )
-                    if al_truthy(fixnump(xav_i2(ins)))
-                    else None
-                )
-                if al_equal(xav_i1(ins), 5)
-                else None
-            )
-            if al_num_eq(head(ins), 3)
-            else None
-        )
-
 # True when `imap[0..save-idx)` matches the exact uncounted ISR prologue: entry label(s) `(0 lbl)`, `push rbp`,
 # `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and contiguous prologue saves.
 # local
@@ -620,7 +572,7 @@ def xav_amir_isr_pro_ok_p(imap: XaiInstVec, i: int, save_idx: int, slot: int) ->
                             (
                                 (
                                     (
-                                        xav_amir_isr_pro_saves_p(imap, al_wrap((i + 4)), save_idx, slot)
+                                        xav_amir_cs_pro_saves_p(imap, al_wrap((i + 4)), save_idx, slot)
                                         if (xav_i2(i3) >= al_wrap((al_wrap((0 - slot)) - 8)))
                                         else None
                                     )
@@ -1045,15 +997,28 @@ def xav_amir_tsv_lbl_idx(imap: XaiInstVec, i: int, n: int, m: XaiStrIntMap) -> X
         ins = al_at(imap, i)
         return xav_amir_tsv_lbl_idx(imap, al_wrap((i + 1)), n, (map_put(m, xav_lbl_key(xav_i1(ins)), i) if al_num_eq(head(ins), 0) else m))
 
+# Walk every verified jump-table target block id in `bids` for `xav-amir-tsv-dead-p`.
+# local
+def xav_amir_tsv_dead_jtbl(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, rret: int, jctx, bids: XaiIntList, seen: XaiIntSet, fuel: int) -> tuple[bool, XaiIntSet, int]:
+    if (bids is None):
+        return (True, seen, fuel)
+    else:
+        ok, s2, f2 = xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, head(al_at(head(jctx), head(bids))), seen, fuel)
+        if al_truthy(ok):
+            return xav_amir_tsv_dead_jtbl(imap, n, lmap, rb, rret, jctx, tail(bids), s2, f2)
+        else:
+            return (None, s2, f2)
+
 # True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
 # partial write) or ends in `ud2`, a `ret` that returns no register of `rret` (xav-amir-tsv-ret-mask), or a runtime
 # tail transfer whose xav-amir-rt-use-mask omits it, before any read. A store that may write the multi-value count or
 # marker (xav-amir-tsv-mv-store-p) reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
-# call or transfer, an indirect one, a jump table, any transfer to rt_unwind_return (which hands the unwind target the
-# multi-value registers too), an unknown label or running out of `fuel` fails closed. Labels already walked (`seen`)
-# count as covered, which closes loops. Returns `(values dead seen fuel)`.
+# call or transfer, an unverified indirect transfer, any transfer to rt_unwind_return (which hands the unwind target
+# the multi-value registers too), an unknown label or running out of `fuel` fails closed. Verified jump-table
+# dispatches (`op 60` resolving in `jctx` = `(bmap . jmap)` when `rb` is not the target register) check every arm.
+# Labels already walked (`seen`) count as covered, which closes loops. Returns `(values dead seen fuel)`.
 # local
-def xav_amir_tsv_dead_p(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, rret: int, i: int, seen: XaiIntSet, fuel: int) -> tuple[bool, XaiIntSet, int]:
+def xav_amir_tsv_dead_p(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, rret: int, jctx, i: int, seen: XaiIntSet, fuel: int) -> tuple[bool, XaiIntSet, int]:
     if ((i >= n) or (fuel <= 0)):
         return (None, seen, 0)
     else:
@@ -1063,14 +1028,24 @@ def xav_amir_tsv_dead_p(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, r
             if (i in seen):
                 return (True, seen, fuel)
             else:
-                return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, al_wrap((i + 1)), map_put(seen, i, True), al_wrap((fuel - 1)))
+                return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, al_wrap((i + 1)), map_put(seen, i, True), al_wrap((fuel - 1)))
         elif al_num_eq(op, 21):
             return (al_bool(al_num_eq(((rret & 65535) & rb), 0)), seen, fuel)
         elif al_num_eq(op, 75):
             return (True, seen, fuel)
         elif (al_num_eq(op, 5) or al_num_eq(op, 7) or al_num_eq(op, 9)):
-            return xav_amir_tsv_dead_xfer(imap, n, lmap, rb, rret, i, ins, op, seen, fuel)
-        elif (al_num_eq(op, 6) or al_num_eq(op, 8) or al_num_eq(op, 59) or al_num_eq(op, 60)):
+            return xav_amir_tsv_dead_xfer(imap, n, lmap, rb, rret, jctx, i, ins, op, seen, fuel)
+        elif al_num_eq(op, 60):
+            treg = xav_i1(ins)
+            if ((jctx is None) or (not al_truthy(fixnump(treg))) or (not al_num_eq((rb & xav_bitm(treg)), 0))):
+                return (None, seen, fuel)
+            else:
+                _jl, tlbl = xav_amir_jtbl_load_site(imap, 0, al_wrap((i - 1)), treg, 3)
+                if (stringp(tlbl) and (tlbl in tail(jctx))):
+                    return xav_amir_tsv_dead_jtbl(imap, n, lmap, rb, rret, jctx, tail(jctx).get(tlbl), seen, al_wrap((fuel - 1)))
+                else:
+                    return (None, seen, fuel)
+        elif (al_num_eq(op, 6) or al_num_eq(op, 8) or al_num_eq(op, 59)):
             return (None, seen, fuel)
         else:
             rm, wm, _xr, _xw = xav_amir_rw_masks(ins)
@@ -1085,11 +1060,11 @@ def xav_amir_tsv_dead_p(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, r
                     al_num_eq(op, 53)))):
                 return (True, seen, fuel)
             else:
-                return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, al_wrap((i + 1)), seen, al_wrap((fuel - 1)))
+                return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, al_wrap((i + 1)), seen, al_wrap((fuel - 1)))
 
 # xav-amir-tsv-dead-p step for a direct call `(9 tgt)`, jump `(7 tgt)` or conditional jump `(5 cc tgt)` at `i`.
 # local
-def xav_amir_tsv_dead_xfer(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, rret: int, i: int, ins: list[Any], op: int, seen: XaiIntSet, fuel: int) -> tuple[bool, XaiIntSet, int]:
+def xav_amir_tsv_dead_xfer(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int, rret: int, jctx, i: int, ins: list[Any], op: int, seen: XaiIntSet, fuel: int) -> tuple[bool, XaiIntSet, int]:
     tgt = (xav_i2(ins) if al_num_eq(op, 5) else xav_i1(ins))
     li = (
         al_map_get_or(lmap, xav_lbl_key(tgt), -1)
@@ -1097,11 +1072,11 @@ def xav_amir_tsv_dead_xfer(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int
         else -1
     )
     if ((li >= 0) and al_num_eq(op, 7)):
-        return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, li, seen, al_wrap((fuel - 1)))
+        return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, li, seen, al_wrap((fuel - 1)))
     elif (li >= 0):
-        ok, s2, f2 = xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, li, seen, al_wrap((fuel - 1)))
+        ok, s2, f2 = xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, li, seen, al_wrap((fuel - 1)))
         if al_truthy(ok):
-            return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, al_wrap((i + 1)), s2, f2)
+            return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, al_wrap((i + 1)), s2, f2)
         else:
             return (None, s2, f2)
     elif (not (stringp(tgt) and al_truthy(string_eq_at(tgt, 0, "rt_")))):
@@ -1115,12 +1090,12 @@ def xav_amir_tsv_dead_xfer(imap: XaiInstVec, n: int, lmap: XaiStrIntMap, rb: int
     elif al_num_eq(op, 7):
         return (True, seen, fuel)
     else:
-        return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, al_wrap((i + 1)), seen, al_wrap((fuel - 1)))
+        return xav_amir_tsv_dead_p(imap, n, lmap, rb, rret, jctx, al_wrap((i + 1)), seen, al_wrap((fuel - 1)))
 
 # True when `imap[i..n)` has an exact reload `(2 r 5 off)` (or `seen` one already) and every one leaves `r` dead
 # (xav-amir-tsv-dead-p, `ret` returning the registers of `rret`).
 # local
-def xav_amir_tsv_reloads_dead_p(imap: XaiInstVec, i: int, n: int, off: int, r: int, lmap: XaiStrIntMap, rret: int, seen: bool) -> bool:
+def xav_amir_tsv_reloads_dead_p(imap: XaiInstVec, i: int, n: int, off: int, r: int, lmap: XaiStrIntMap, rret: int, jctx, seen: bool) -> bool:
     if (i >= n):
         return seen
     elif al_truthy((
@@ -1130,26 +1105,24 @@ def xav_amir_tsv_reloads_dead_p(imap: XaiInstVec, i: int, n: int, off: int, r: i
                 (al_equal(xav_i1(ins), r) and (al_equal(xav_i2(ins), 5) and al_equal(xav_i3(ins), off)))
             )
     )(al_at(imap, i))):
-        ok, _s, _f = xav_amir_tsv_dead_p(imap, n, lmap, xav_bitm(r), rret, al_wrap((i + 1)), {}, 16384)
+        ok, _s, _f = xav_amir_tsv_dead_p(imap, n, lmap, xav_bitm(r), rret, jctx, al_wrap((i + 1)), {}, 16384)
         return (
-            xav_amir_tsv_reloads_dead_p(imap, al_wrap((i + 1)), n, off, r, lmap, rret, True)
+            xav_amir_tsv_reloads_dead_p(imap, al_wrap((i + 1)), n, off, r, lmap, rret, jctx, True)
             if al_truthy(ok)
             else None
         )
     else:
-        return xav_amir_tsv_reloads_dead_p(imap, al_wrap((i + 1)), n, off, r, lmap, rret, seen)
+        return xav_amir_tsv_reloads_dead_p(imap, al_wrap((i + 1)), n, off, r, lmap, rret, jctx, seen)
 
 # True when the spill `(3 5 off r)` at `si` of caller-saved `r` only parks r for reloads that leave r dead: the slot is
 # an aligned frame word below every GC slot a collection may scan (xav-amir-tsv-gc-hi from the declared `ngc`, so the
 # parked word, which may be any caller's dead, frame or thread-context value, is never a root), nothing else can
 # observe `[rbp + off]` (xav-amir-tsv-slot-ok-p), at least one exact reload exists after the frame setup
-# (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload, so the parked
-# value reaches no use and the spill reads nothing that matters, in whichever block it sits. The x86-64 RA emits such a
-# temporary save around a hoisted computation (the `lib/sat_gen.aln` `shuffle` loop preheader parks rcx in `[rbp-80]`
-# below its 5 GC slots, just after the stack-guard block), and counting it as a read made a tail caller's dead,
-# clobbered rcx an argument.
+# (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload (with `rax` bit 0
+# always live at `ret`), so the parked value reaches no use and the spill reads nothing that matters, in whichever block
+# it sits.
 # local
-def xav_amir_tsv_save_p(imap: XaiInstVec, si: int, off: int, r: int, ngc: int) -> bool:
+def xav_amir_tsv_save_p(imap: XaiInstVec, si: int, off: int, r: int, ngc: int, jctx) -> bool:
     n = al_len(imap)
     hi = xav_amir_tsv_gc_hi(imap, 0, n, ngc)
     return (
@@ -1161,7 +1134,7 @@ def xav_amir_tsv_save_p(imap: XaiInstVec, si: int, off: int, r: int, ngc: int) -
                             lambda fs:
                                 (
                                     (
-                                        xav_amir_tsv_reloads_dead_p(imap, al_wrap((fs + 1)), n, off, r, lmap, xav_amir_tsv_ret_mask(imap, 0, n, 0), None)
+                                        xav_amir_tsv_reloads_dead_p(imap, al_wrap((fs + 1)), n, off, r, lmap, (1 | xav_amir_tsv_ret_mask(imap, 0, n, 0)), jctx, None)
                                         if al_truthy(xav_amir_tsv_slot_ok_p(imap, 0, n, si, off, r, lmap))
                                         else None
                                     )
@@ -1180,17 +1153,122 @@ def xav_amir_tsv_save_p(imap: XaiInstVec, si: int, off: int, r: int, ngc: int) -
         else None
     )
 
+# True when every instruction in `imap[i..n)` other than `si` keeps `[rbp + off]` isolated (`xav-amir-tsv-ins-ok-p`,
+# disjoint `rbp` loads/stores via `xav-amir-cs-rbp-disjoint-p`, or a straight-line paired scratch `push`/`pop` below
+# `[rbp + off]` tracked by `pbal`) and any exact reload `(2 r 5 off)` sits strictly after `si` in a `ret`-ending
+# epilogue tail (`xav-amir-isr-epi-tail-p`).
+# local
+def xav_amir_cs_slot_ok_p(imap: XaiInstVec, i: int, n: int, si: int, off: int, r: int, lmap: XaiStrIntMap, pbal: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        ins = al_at(imap, i)
+        op = head(ins)
+        rst = (
+            al_bool(al_num_eq(op, 0)) or
+            (
+                al_bool(al_num_eq(op, 5)) or
+                (
+                    al_bool(al_num_eq(op, 6)) or
+                    (
+                        al_bool(al_num_eq(op, 7)) or
+                        (
+                            al_bool(al_num_eq(op, 8)) or
+                            (
+                                al_bool(al_num_eq(op, 9)) or
+                                (al_bool(al_num_eq(op, 21)) or (al_bool(al_num_eq(op, 59)) or al_bool(al_num_eq(op, 60))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if al_num_eq(i, si):
+            return xav_amir_cs_slot_ok_p(imap, al_wrap((i + 1)), n, si, off, r, lmap, 0)
+        elif (al_num_eq(op, 19) and
+            (pbal > 0) and
+            (i > si) and
+            al_truthy(fixnump(xav_i1(ins))) and
+            (not al_num_eq(xav_i1(ins), 4)) and
+            (not al_num_eq(xav_i1(ins), 5))):
+            return xav_amir_cs_slot_ok_p(imap, al_wrap((i + 1)), n, si, off, r, lmap, al_wrap((pbal - 1)))
+        elif (al_num_eq(op, 2) and
+            al_equal(xav_i1(ins), r) and
+            al_equal(xav_i2(ins), 5) and
+            al_equal(xav_i3(ins), off)):
+            return (
+                (
+                    xav_amir_cs_slot_ok_p(imap, al_wrap((i + 1)), n, si, off, r, lmap, 0)
+                    if al_truthy(xav_amir_isr_epi_tail_p(imap, al_wrap((i + 1)), n))
+                    else None
+                )
+                if (i > si)
+                else None
+            )
+        elif (al_truthy(xav_amir_tsv_ins_ok_p(imap, i, si, off, r, lmap)) or
+            al_truthy(xav_amir_cs_rbp_disjoint_p(ins, off))):
+            nb = (0 if al_truthy(rst) else (al_wrap((pbal + 1)) if (al_num_eq(op, 18) and (i > si)) else pbal))
+            return xav_amir_cs_slot_ok_p(imap, al_wrap((i + 1)), n, si, off, r, lmap, nb)
+        else:
+            return None
+
+# True when `(3 5 off r)` at entry-block index `si` is a pure SysV callee-save of `rbx`/`r14`/`r15` to an un-scanned
+# frame slot (either an NHR header slot distinct from declared r12/r13 save slots with no other header write, or strictly
+# below every GC slot) that is only ever read by `ret`-ending epilogue restores.
+# local
+def xav_amir_cs_pro_save_p(imap: XaiInstVec, si: int, off: int, r: int, ngc: int) -> bool:
+    ph = xav_amir_cs_pro_hdr(imap, 0, si, off)
+    return (
+        (
+            lambda n:
+                (
+                    lambda hdr_idx:
+                        (
+                            lambda hdr:
+                                (
+                                    lambda hm:
+                                        (
+                                            lambda nogc:
+                                                (
+                                                    xav_amir_cs_slot_ok_p(imap, 0, n, si, off, r, xav_amir_tsv_lbl_idx(imap, 0, n, {}), 0)
+                                                    if al_truthy(nogc)
+                                                    else None
+                                                )
+                                        )((
+                                                (
+                                                    (
+                                                        xav_amir_cs_no_other_hdr_p(imap, 0, n, hdr_idx)
+                                                        if (not al_num_eq(off, al_wrap((-8 * (hm & 15)))))
+                                                        else None
+                                                    )
+                                                    if (not al_num_eq(off, al_wrap((-8 * ((hm >> 4) & 15)))))
+                                                    else None
+                                                )
+                                                if ((hm > 0) and al_num_eq(ngc, 0))
+                                                else (
+                                                    lambda hi:
+                                                        (al_bool((hi >= 0)) and al_bool((off <= al_wrap((-8 * al_wrap((hi + 2)))))))
+                                                )(xav_amir_tsv_gc_hi(imap, 0, n, ngc))
+                                            ))
+                                )(xav_amir_nhr_hdr_meta(hdr))
+                        )(tail(ph))
+                )(head(ph))
+        )(al_len(imap))
+        if pairp(ph)
+        else None
+    )
+
 # Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 # `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
 # block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
 # implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
-# cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR prologue
-# callee-save restored only in epilogue tails, or a spill whose reloads all leave the register dead
-# (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+# cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR or SysV
+# callee-save prologue spill restored only in `ret`-ending epilogue tails, or a spill whose reloads all leave the
+# register dead (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 # rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 # them as values after the call.
 # local
-def xav_amir_blk_arg_sum(imap: XaiInstVec, idx: int, end: int, l2b: XaiStrIntMap, is_jtbl: bool, trap_succ: bool, entry_p: bool, ngc: int, used: int, defd: int, callees: list[Any]):
+def xav_amir_blk_arg_sum(imap: XaiInstVec, idx: int, end: int, l2b: XaiStrIntMap, is_jtbl: bool, trap_succ: bool, entry_p: bool, ngc: int, jctx, used: int, defd: int, callees: list[Any]):
     if (idx >= end):
         return (used, defd, callees)
     else:
@@ -1200,26 +1278,26 @@ def xav_amir_blk_arg_sum(imap: XaiInstVec, idx: int, end: int, l2b: XaiStrIntMap
         __xar_case_k = op
         if al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             if (xav_lbl_key((xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else xav_i1(ins))) in l2b):
-                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees)
+                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees)
             else:
-                return xav_amir_blk_arg_xfer(imap, ins, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_xfer(imap, ins, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60):
-            return xav_amir_blk_arg_xfer(imap, ins, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+            return xav_amir_blk_arg_xfer(imap, ins, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 21):
-            return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (1 & avail)), defd, callees)
+            return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, (used | (1 & avail)), defd, callees)
         elif al_equal(__xar_case_k, 18):
             if (al_num_eq(al_wrap((idx + 20)), end) and
                 al_truthy(xav_amir_catch_arena_unwind_p(imap, idx, end))):
                 return ((used | (512 & avail)), defd, callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 4):
             if (al_num_eq(al_wrap((idx + 11)), end) and al_truthy(xav_amir_catch_ret_tail_p(imap, idx, end))):
                 k = xav_i2(ins)
                 rm = (902 if (k >= 4) else (646 if al_num_eq(k, 3) else 644))
                 return ((used | (rm & avail)), defd, callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 71):
             if al_equal(xav_i1(ins), 216):
                 r = xav_i2(ins)
@@ -1233,64 +1311,96 @@ def xav_amir_blk_arg_sum(imap: XaiInstVec, idx: int, end: int, l2b: XaiStrIntMap
                     else 4
                 )
                 rm = (xav_bitm(r) | xav_amir_mv_need_mask(k))
-                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), defd, callees)
+                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, (used | (rm & avail)), defd, callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 150):
             if al_equal(xav_i1(ins), 216):
                 iv = xav_i2(ins)
                 rm = xav_amir_mv_need_mask((iv if al_truthy(fixnump(iv)) else 4))
-                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), defd, callees)
+                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, (used | (rm & avail)), defd, callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 140):
             if ((al_wrap((idx + 1)) < end) and
                 al_truthy(xav_amir_setcc_zext_p(al_at(imap, al_wrap((idx + 1))), ins))):
-                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 2)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, (defd | (xav_bitm(xav_i2(ins)) & 53199)), callees)
+                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 2)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, (defd | (xav_bitm(xav_i2(ins)) & 53199)), callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
             if ((al_wrap((idx + 1)) < end) and
                 al_truthy(xav_amir_bsx_cmove_p(al_at(imap, al_wrap((idx + 1))), ins))):
                 rm = (xav_bitm(xav_i2(ins)) | xav_bitm(nth(3, al_at(imap, al_wrap((idx + 1))))))
-                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 2)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), (defd | (xav_bitm(xav_i1(ins)) & 53199)), callees)
+                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 2)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, (used | (rm & avail)), (defd | (xav_bitm(xav_i1(ins)) & 53199)), callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         elif al_equal(__xar_case_k, 3):
             if (al_equal(xav_i1(ins), 5) and
                 (al_truthy(trap_succ) or
                     (al_truthy(fixnump(xav_i2(ins))) and
                         al_truthy(fixnump(xav_i3(ins))) and
-                        (not al_num_eq((xav_bitm(xav_i3(ins)) & 4038), 0)) and
-                        ((al_truthy(entry_p) and
-                                al_truthy(xav_amir_isr_pro_ok_p(imap, 0, idx, xav_i2(ins))) and
-                                al_truthy(xav_amir_isr_slot_ok_p(imap, al_wrap((idx + 1)), al_len(imap), idx, xav_i2(ins), xav_i3(ins), None))) or
-                            ((not al_num_eq((xav_bitm(xav_i3(ins)) & avail), 0)) and
-                                al_truthy(xav_amir_tsv_save_p(imap, idx, xav_i2(ins), xav_i3(ins), ngc))))))):
-                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees)
+                        al_truthy((
+                            lambda rb:
+                                al_or(
+                                    (
+                                        (
+                                            (
+                                                xav_amir_isr_slot_ok_p(imap, al_wrap((idx + 1)), al_len(imap), idx, xav_i2(ins), xav_i3(ins), None)
+                                                if al_truthy(xav_amir_isr_pro_ok_p(imap, 0, idx, xav_i2(ins)))
+                                                else None
+                                            )
+                                            if (not al_num_eq((rb & 4038), 0))
+                                            else None
+                                        )
+                                        if al_truthy(entry_p)
+                                        else None
+                                    ),
+                                    lambda: al_or(
+                                        (
+                                            (
+                                                xav_amir_cs_pro_save_p(imap, idx, xav_i2(ins), xav_i3(ins), ngc)
+                                                if (not al_num_eq((rb & 49160), 0))
+                                                else None
+                                            )
+                                            if (idx < 24)
+                                            else None
+                                        ),
+                                        lambda: (
+                                            (
+                                                xav_amir_tsv_save_p(imap, idx, xav_i2(ins), xav_i3(ins), ngc, jctx)
+                                                if (not al_num_eq((rb & avail), 0))
+                                                else None
+                                            )
+                                            if (not al_num_eq((rb & 4039), 0))
+                                            else None
+                                        )
+                                    )
+                                )
+                        )(xav_bitm(xav_i3(ins))))))):
+                return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees)
             else:
-                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+                return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
         else:
-            return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, used, defd, callees, avail)
+            return xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, used, defd, callees, avail)
 
 # xav-amir-blk-arg-sum step for a non-local transfer (xav-amir-xfer-arg-use): its argument uses, return-register
 # definitions and user callee edge.
 # local
-def xav_amir_blk_arg_xfer(imap: XaiInstVec, ins: list[Any], idx: int, end: int, l2b: XaiStrIntMap, is_jtbl: bool, trap_succ: bool, entry_p: bool, ngc: int, used: int, defd: int, callees: list[Any], avail: int):
+def xav_amir_blk_arg_xfer(imap: XaiInstVec, ins: list[Any], idx: int, end: int, l2b: XaiStrIntMap, is_jtbl: bool, trap_succ: bool, entry_p: bool, ngc: int, jctx, used: int, defd: int, callees: list[Any], avail: int):
     rm, dm, callee = xav_amir_xfer_arg_use(imap, ins, idx, is_jtbl)
-    return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), (defd | (dm & 53199)), (callees if (callee is None) else cons(cons(callee, avail), callees)))
+    return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, (used | (rm & avail)), (defd | (dm & 53199)), (callees if (callee is None) else cons(cons(callee, avail), callees)))
 
 # xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
 # setcc, bsf/bsr or syscall) defines its destination.
 # local
-def xav_amir_blk_arg_plain(imap: XaiInstVec, ins: list[Any], op: int, idx: int, end: int, l2b: XaiStrIntMap, is_jtbl: bool, trap_succ: bool, entry_p: bool, ngc: int, used: int, defd: int, callees: list[Any], avail: int):
+def xav_amir_blk_arg_plain(imap: XaiInstVec, ins: list[Any], op: int, idx: int, end: int, l2b: XaiStrIntMap, is_jtbl: bool, trap_succ: bool, entry_p: bool, ngc: int, jctx, used: int, defd: int, callees: list[Any], avail: int):
     rm, wm, _xr, _xw = xav_amir_rw_masks(ins)
     full_w = al_bool((not (al_num_eq(op, 76) or
         al_num_eq(op, 140) or
         al_num_eq(op, 78) or
         al_num_eq(op, 139) or
         al_num_eq(op, 53))))
-    return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), ((defd | (wm & 53199)) if al_truthy(full_w) else defd), callees)
+    return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, jctx, (used | (rm & avail)), ((defd | (wm & 53199)) if al_truthy(full_w) else defd), callees)
 
 # Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 # local
@@ -1316,7 +1426,8 @@ def xav_amir_fn_arg_blks(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, lli
                 if pairp(succs)
                 else None
             )
-            u, d, cs = xav_amir_blk_arg_sum(imap, head(br), tail(br), l2b, is_jtbl, trap_succ, al_bool(al_num_eq(b, 0)), ngc, 0, 0, None)
+            jctx = (cons(bmap, jtbl_map) if al_truthy(has_jtbl) else None)
+            u, d, cs = xav_amir_blk_arg_sum(imap, head(br), tail(br), l2b, is_jtbl, trap_succ, al_bool(al_num_eq(b, 0)), ngc, jctx, 0, 0, None)
             return xav_amir_fn_arg_blks(al_wrap((b + 1)), nb, bmap, imap, llist, l2b, fn_name, ngc, has_jtbl, jtbl_map, map_put(acc, b, [u, d, succs, cs]), (xav_amir_succs_after_p(succs, b) if al_truthy(acyc) else None), (
                 lambda cl1:
                     (cons(fn_name, cl1) if al_truthy(xav_amir_has_blk_p(succs, 0)) else cl1)

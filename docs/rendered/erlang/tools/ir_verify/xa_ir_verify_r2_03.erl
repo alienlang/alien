@@ -240,7 +240,11 @@ xav_amir_step_nilm(Ins, St, Wmask, Nfx0) ->
                 AlCase_4 when AlCase_4 =:= 63; AlCase_4 =:= 64 -> (Base band 4294967295);
                 _ -> {values, Mkind, Mb, Md, Mw} = xav_amir_mem_info(Ins),
                 case (Mkind =:= 7) of
-                    true -> (Base band 4294967295);
+                    true -> case (al_null(xav_fp_base_ea(Mb, Rsp, Framed, Fpm)) andalso
+                        al_null(xav_fp_base_ea(xav_i2(Ins), Rsp, Framed, Fpm))) of
+                        true -> Base;
+                        false -> (Base band 4294967295)
+                    end;
                     false -> case ((Mkind =:= 4) orelse (Mkind =:= 5)) of
                         true -> Be_2 = xav_fp_base_ea(Mb, Rsp, Framed, Fpm),
                         case ((Be_2 =:= raw) orelse

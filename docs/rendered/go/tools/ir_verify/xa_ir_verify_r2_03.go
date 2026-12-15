@@ -357,7 +357,12 @@ func xavAmirStepNilm(ins []any, st XaiAmirSt, wmask int64, nfx0 int64) int64 {
 		default:
 			mkind, mb, md, mw := xavAmirMemInfo(ins)
 			if (mkind == 7) {
-				return (base & 4294967295)
+				if ((xavFpBaseEa(mb, rsp, framed, fpm) == nil) &&
+					(xavFpBaseEa(xavI2(ins), rsp, framed, fpm) == nil)) {
+					return base
+				} else {
+					return (base & 4294967295)
+				}
 			} else if ((mkind == 4) || (mkind == 5)) {
 				be := xavFpBaseEa(mb, rsp, framed, fpm)
 				if (alEq(be, alSym("raw")) || ((!alTruthy(framed)) && (!(be == nil)))) {

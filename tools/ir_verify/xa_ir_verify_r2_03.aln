@@ -143,7 +143,11 @@
           (else
            (bind (mkind mb md mw) (xav-amir-mem-info ins)
              (cond
-               ((fx= mkind 7) (fxand base 4294967295))
+               ((fx= mkind 7)
+                (if (and (null (xav-fp-base-ea mb rsp framed fpm))
+                         (null (xav-fp-base-ea (xav-i2 ins) rsp framed fpm)))
+                  base
+                  (fxand base 4294967295)))
                ((or (fx= mkind 4) (fx= mkind 5))
                 (let ((be (xav-fp-base-ea mb rsp framed fpm)))
                   (cond
