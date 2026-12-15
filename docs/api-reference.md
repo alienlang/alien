@@ -557,7 +557,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
-- **[`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1269):**
+- **[`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1271):**
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
@@ -1094,19 +1094,19 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
-- **[`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L2066):**
+- **[`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L2068):**
   - **Signature:** `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)`
   - **Cap:** `pure`
   - **Description:** Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it.
-- **[`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1571):**
+- **[`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1573):**
   - **Signature:** `(f32-beam-search s b q fl stride g gb gs skip sl)`
   - **Cap:** `pure`
   - **Description:** A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`.
-- **[`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1727):**
+- **[`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1729):**
   - **Signature:** `(u8-vec-hamming-rows q codes nb start cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`.
-- **[`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1730):**
+- **[`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1732):**
   - **Signature:** `(u8-vec-adc-rows codes m lut start cnt out)`
   - **Cap:** `pure`
   - **Description:** Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first.
@@ -1284,11 +1284,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
   - **Description:** Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written.
-- **[`u8-vec-copy-str-2d`](../src/xa_air_rt_w1_data_str.aln#L1871):**
+- **[`u8-vec-copy-str-2d`](../src/xa_air_rt_w1_data_str.aln#L1873):**
   - **Signature:** `(u8-vec-copy-str-2d v offset stride rows s)`
   - **Cap:** `pure`
   - **Description:** Write `s` into `rows` rows of `v`, row `r` at `offset + r * stride`, in ascending order (an overlapping later row wins). Same checks, errors and sharing as `u8-vec-copy-str`: the whole rectangle must fit before any byte is written, and `rows = 0` or an empty `s` only checks `offset <= len(v)`.
-- **[`u8-vec-blit-2d`](../src/xa_air_rt_w1_data_str.aln#L1881):**
+- **[`u8-vec-blit-2d`](../src/xa_air_rt_w1_data_str.aln#L1883):**
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
@@ -1391,7 +1391,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2762):**
+- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2764):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.
@@ -1662,15 +1662,15 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
-- **[`sha256`](../src/xa_air_rt_w1_data_str.aln#L958):**
+- **[`sha256`](../src/xa_air_rt_w1_data_str.aln#L956):**
   - **Signature:** `(sha256 s)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`.
-- **[`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1185):**
+- **[`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1187):**
   - **Signature:** `(hmac-sha256 key msg)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`.
-- **[`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L757):**
+- **[`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L728):**
   - **Signature:** `(bytes-aes128-ecb-block key block)`
   - **Cap:** `pure`
   - **Description:** Encrypt one 16-byte block under a 16-byte AES-128 key (FIPS 197), for QUIC header protection. Uses AES-NI when available, otherwise a portable arithmetic S-box without secret-indexed table lookups. Other lengths are fatal.
@@ -1694,72 +1694,72 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-aes128-ctr32be key iv data)`
   - **Cap:** `pure`
   - **Description:** Encrypt or decrypt `data` with AES-128 CTR (16-byte key, 16-byte initial counter block `iv` whose final 32-bit big-endian word increments modulo `2^32` per block). Dispatches to the 4-block pipelined `rt_aead_aes128_ctr_hw` leaf on x86-64 and AArch64 (`--ct-leaf` audited) or the constant-time portable fallback (`ALIEN_NO_HW_AEAD=1`). Invalid key or IV lengths are fatal.
-- **[`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L860):**
+- **[`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L799):**
   - **Signature:** `(bytes-aes128-gcm-seal key nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** AES-128-GCM (NIST SP 800-38D, 16-byte key, 12-byte nonce) returning `ciphertext || tag(16)` (bad lengths or `pt > 2^36 - 32` bytes are fatal).
   - **Hardware Dispatch:** 8-block VAES+VPCLMULQDQ or 4-block AES-NI+PCLMULQDQ (`ALIEN_NO_HW_AEAD=2`), AArch64 4-block AESE/AESMC+PMULL, or bit-identical portable path (`ALIEN_NO_HW_AEAD=1`).
-- **[`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L864):**
+- **[`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L800):**
   - **Signature:** `(bytes-aes128-gcm-open key nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** Returns plaintext on success, or `nil` on authentication failure or short input. The x86-64 hardware leaf decrypts and hashes in one pass, compares the full tag in constant time and wipes the output before returning `nil`; the AArch64 and portable paths compare the tag before decrypting.
-- **[`bytes-aes256-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L868):**
+- **[`bytes-aes256-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L801):**
   - **Signature:** `(bytes-aes256-gcm-seal key nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** AES-256-GCM (FIPS 197 14 rounds, NIST SP 800-38D) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. Same hardware dispatch, portable fallback and limits as `bytes-aes128-gcm-seal`.
-- **[`bytes-aes256-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L872):**
+- **[`bytes-aes256-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L802):**
   - **Signature:** `(bytes-aes256-gcm-open key nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** AES-256-GCM open with a 32-byte key: returns the plaintext, or `nil` on authentication failure or short input, with the same one-pass hardware path and output wipe as `bytes-aes128-gcm-open`.
-- **[`bytes-aes128-gcm-seal-iv`](../src/xa_air_rt_w1_data_aead.aln#L876):**
+- **[`bytes-aes128-gcm-seal-iv`](../src/xa_air_rt_w1_data_aead.aln#L803):**
   - **Signature:** `(bytes-aes128-gcm-seal-iv key iv aad pt)`
   - **Cap:** `pure`
   - **Description:** AES-128-GCM (NIST SP 800-38D §7.1) with a 16-byte key and arbitrary-length IV (`1..2^28` bytes; 12-byte IVs take the zero-overhead fast path, other lengths derive `J0` via GHASH on the active hardware or portable path): returns `ciphertext || tag(16)`. Empty IVs, IVs over `2^28` bytes, bad key lengths, and `pt` over `2^36 - 32` bytes are fatal.
-- **[`bytes-aes128-gcm-open-iv`](../src/xa_air_rt_w1_data_aead.aln#L880):**
+- **[`bytes-aes128-gcm-open-iv`](../src/xa_air_rt_w1_data_aead.aln#L804):**
   - **Signature:** `(bytes-aes128-gcm-open-iv key iv aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** AES-128-GCM open with arbitrary-length IV (`1..2^28` bytes per NIST SP 800-38D §7.1): returns plaintext on success, or `nil` on authentication failure or short input, sharing the hardware AES-GCM leaves and constant-time tag verification / output wipe of `bytes-aes128-gcm-open`. Empty IVs, IVs over `2^28` bytes, and bad key lengths are fatal (consistent with `bytes-aes128-gcm-open`).
-- **[`bytes-aes256-gcm-seal-iv`](../src/xa_air_rt_w1_data_aead.aln#L884):**
+- **[`bytes-aes256-gcm-seal-iv`](../src/xa_air_rt_w1_data_aead.aln#L805):**
   - **Signature:** `(bytes-aes256-gcm-seal-iv key iv aad pt)`
   - **Cap:** `pure`
   - **Description:** AES-256-GCM (FIPS 197 14 rounds, NIST SP 800-38D §7.1) with a 32-byte key and arbitrary-length IV (`1..2^28` bytes): returns `ciphertext || tag(16)`. Same hardware dispatch, portable fallback, and limits as `bytes-aes128-gcm-seal-iv`.
-- **[`bytes-aes256-gcm-open-iv`](../src/xa_air_rt_w1_data_aead.aln#L888):**
+- **[`bytes-aes256-gcm-open-iv`](../src/xa_air_rt_w1_data_aead.aln#L806):**
   - **Signature:** `(bytes-aes256-gcm-open-iv key iv aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** AES-256-GCM open with a 32-byte key and arbitrary-length IV (`1..2^28` bytes per NIST SP 800-38D §7.1): returns plaintext or `nil` on authentication failure or short input; empty/oversize IVs and bad key lengths are fatal.
-- **[`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L925):**
+- **[`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L874):**
   - **Signature:** `(bytes-chacha20-poly1305-seal key nonce aad pt)`
   - **Cap:** `pure`
   - **Description:** ChaCha20-Poly1305 (RFC 8439) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. On x86-64 one fused leaf runs 8-block AVX2 ChaCha20 (AVX-512VL rotates and BMI2 `mulx` when present) interleaved with radix-2^64 Poly1305; AArch64 Linux fuses 4-block NEON ChaCha20 with radix-2^64 Poly1305; `ALIEN_NO_HW_AEAD=1` selects the portable path. `pt` over `2^38 - 64` bytes (32-bit block counter exhaustion) is fatal.
-- **[`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L958):**
+- **[`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L875):**
   - **Signature:** `(bytes-chacha20-poly1305-open key nonce aad ct-tag)`
   - **Cap:** `pure`
   - **Description:** Returns the plaintext or `nil` on authentication failure or short input. The fused x86-64 and AArch64 Linux leaves authenticate while decrypting into a private buffer, compare the full tag before release, and wipe the buffer on mismatch. The portable path verifies before decrypting.
-- **[`bytes-keccak-f1600`](../src/xa_air_rt_w1_data_aead.aln#L1154):**
+- **[`bytes-keccak-f1600`](../src/xa_air_rt_w1_data_aead.aln#L1035):**
   - **Signature:** `(bytes-keccak-f1600 state)`
   - **Cap:** `pure`
   - **Description:** Return a Keccak-f[1600] permuted copy of a 200-byte state (25 little-endian 64-bit lanes, FIPS 202 lane order). Constant time: an x86-64 scalar leaf or AArch64 Linux SHA3 instructions (`HWCAP_SHA3`); otherwise, or with `ALIEN_NO_HW_PQC=1`, the portable permutation. Any other length is fatal.
-- **[`bytes-keccak-absorb`](../src/xa_air_rt_w1_data_aead.aln#L1168):**
+- **[`bytes-keccak-absorb`](../src/xa_air_rt_w1_data_aead.aln#L1049):**
   - **Signature:** `(bytes-keccak-absorb msg rate ds)`
   - **Cap:** `pure`
   - **Description:** FIPS 202 sponge absorb: XOR `msg` into a zero state in `rate`-byte blocks, pad with domain byte `ds` and the closing `0x80`, permute, and return the 200-byte state, whose first `rate` bytes are the first output block (streaming SHAKE). `rate` must be a multiple of 8 in `8..192` and `ds` in `1..255`; otherwise fatal.
-- **[`bytes-keccak-sponge`](../src/xa_air_rt_w1_data_aead.aln#L1187):**
+- **[`bytes-keccak-sponge`](../src/xa_air_rt_w1_data_aead.aln#L1068):**
   - **Signature:** `(bytes-keccak-sponge msg rate ds outlen)`
   - **Cap:** `pure`
   - **Description:** One-shot FIPS 202 sponge returning `outlen` bytes: SHA3-256 is `(bytes-keccak-sponge m 136 6 32)`, SHAKE128 is rate 168 with `ds` 31. Same parameter rules as `bytes-keccak-absorb`; `outlen` must be in `0..2^32`. Used by [`lib/crypto_sha3.aln`](../lib/crypto_sha3.aln).
-- **[`bytes-keccak-f1600-4x`](../src/xa_air_rt_w1_data_aead.aln#L1337):**
+- **[`bytes-keccak-f1600-4x`](../src/xa_air_rt_w1_data_aead.aln#L1218):**
   - **Signature:** `(bytes-keccak-f1600-4x states)`
   - **Cap:** `pure`
   - **Description:** Permute four independent 200-byte Keccak states at once: the 800-byte result equals four `bytes-keccak-f1600` calls on the consecutive 200-byte quarters. x86-64 with AVX2 runs a 4-lane leaf (one ymm register per lane index of all four states, frame and registers wiped); other targets, CPUs without AVX2 or `ALIEN_NO_HW_PQC=1` run four portable permutations. Any length other than 800 is fatal.
-- **[`bytes-keccak-xof4x`](../src/xa_air_rt_w1_data_aead.aln#L1355):**
+- **[`bytes-keccak-xof4x`](../src/xa_air_rt_w1_data_aead.aln#L1236):**
   - **Signature:** `(bytes-keccak-xof4x msgs rate ds outlen)`
   - **Cap:** `pure`
   - **Description:** Four FIPS 202 sponges in one pass over the four equal quarters of `msgs` (its length must be a multiple of 4): returns `4 outlen + 800` bytes, stream `j` at `[j outlen, (j + 1) outlen)` followed by the four final 200-byte sponge states, so whole-block outputs can keep squeezing. Same `rate` / `ds` rules as `bytes-keccak-absorb`, `outlen` in `0..2^30`, same 4-lane dispatch as `bytes-keccak-f1600-4x`. Used by [`crypto_sha3/shake-x4`](../lib/crypto_sha3.aln) for the ML-KEM / ML-DSA matrix, CBD, `ExpandS` and `ExpandMask` streams.
-- **[`bytes-sha512`](../src/xa_air_rt_w1_data_aead.aln#L2030):**
+- **[`bytes-sha512`](../src/xa_air_rt_w1_data_aead.aln#L1909):**
   - **Signature:** `(bytes-sha512 s)`
   - **Cap:** `pure`
   - **Description:** Return the 64-byte FIPS 180-4 SHA-512 digest of byte string `s`. AArch64 Linux uses the ARMv8.2 `SHA512H`/`SHA512H2`/`SHA512SU0`/`SHA512SU1` leaf when `AT_HWCAP` bit 21 is set; x86-64 with BMI1/BMI2 and AVX uses a `rorx`/`andn` scalar round leaf with a 2-word AVX message schedule; elsewhere (or with `ALIEN_NO_HW_SHA=1`) a portable unrolled compressor. Data-independent control flow; used by [`lib/crypto.aln`](../lib/crypto.aln) `sha512` / `hmac-sha512` and Ed25519.
-- **[`bytes-sha384`](../src/xa_air_rt_w1_data_aead.aln#L2034):**
+- **[`bytes-sha384`](../src/xa_air_rt_w1_data_aead.aln#L1913):**
   - **Signature:** `(bytes-sha384 s)`
   - **Cap:** `pure`
   - **Description:** Return the 48-byte FIPS 180-4 SHA-384 digest of `s` (SHA-512 compression from the SHA-384 initial value, truncated), with the same hardware dispatch as `bytes-sha512`. Used by `crypto/sha384`, `x509_crypto/sha384` and the TLS 1.3 `TLS_AES_256_GCM_SHA384` transcript hash.
@@ -1804,12 +1804,12 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Cap:** `pure`
   - **Description:** Constant-time 64-bit Montgomery modular exponentiation `(base ^ exp) mod mod` over big-endian unsigned byte strings (`0 <= len(base), len(exp) <= 512`, `1 <= len(mod) <= 512`, odd `mod >= 3`), returning an exact `len(mod)`-byte big-endian string (left zero-padded). Uses a 4-bit fixed window with constant-time linear masked table gather (zero secret branches or secret-indexed memory accesses w.r.t. `base`, `exp`, and `mod` values for valid moduli; byte lengths and modulus validity are public) and wipes both the scratch buffer and dead callee stack frames via `store-rel` + `fence` before return. Invalid types, lengths, even moduli, or `mod < 3` are fatal.
   - **Hardware Dispatch:** Standalone x86-64 Linux ELF and JIT builds dispatch to BMI2+ADX+AVX2 SOS multiply/squaring, `R mod N`, and 256-bit table-gather leaves (`--ct-leaf` audited, full GPR/vector/flag scrub) unless `ALIEN_NO_HW_MOD=1`; object/library builds and non-x86-64 targets (AArch64, Windows, Wasm32) run the portable 64-bit CIOS runtime.
-- **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1697):**
+- **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1578):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
   - **Description:** Constant-time NTT transform over `n` consecutive 256-coeff polynomials at offset `o` of `v` (modes `0`/`1`: FIPS 204 NTT/invNTT; `2`/`3`: FIPS 203 NTT/invNTT; updates `!i64-vec` in place, copies shared; bit-identical to [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) / [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln); outputs sign-extended from bit 60).
   - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf for exact-range lanes (`|x| < 2^30, 2^29, 2^15, 2^13`); AArch64 Linux ASIMD 2-lane Montgomery leaf; `ALIEN_NO_HW_PQC=1` forces portable code; invalid mode or out-of-range slice is fatal.
-- **[`i64-vec-pqmul`](../src/xa_air_rt_w1_data_aead.aln#L1838):**
+- **[`i64-vec-pqmul`](../src/xa_air_rt_w1_data_aead.aln#L1719):**
   - **Signature:** `(i64-vec-pqmul d a b spec)`
   - **Cap:** `pure`
   - **Description:** Constant-time NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
@@ -1900,8 +1900,32 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(secret-slot-ct-eq h1 h2)`
   - **Cap:** `pure`
   - **Description:** Constant-time full-length equality comparison between two live `SecretSlot` handles.
+- **`ffi-aes128-gcm-seal`** ([`rt_ffi_zc_aes128_gcm_seal`](../src/xa_air_rt_w1_data_zc_crypto.aln#L309)):
+  - **Signature:** `(ffi-aes128-gcm-seal key key-len nonce nonce-len aad aad-len src src-len dst dst-cap tag-out tag-len)`
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy AES-128-GCM seal over borrowed C pointers and signed `int64_t` lengths (`key-len == 16`, `nonce-len == 12`, `tag-len == 16`, `dst-cap >= src-len`, `<= 1 GiB`). Allows exact `dst == src` and contiguous `ct || tag`; returns `src-len` or `-1` on invalid span/overlap (zero writes), and raises a capability violation inside a Tier-1 sandbox. Forwarder `export-c` wrappers compile to TC-free leaf shims on x86-64 SysV (`gs`/`r15`) and AArch64.
+- **`ffi-aes128-gcm-open`** ([`rt_ffi_zc_aes128_gcm_open`](../src/xa_air_rt_w1_data_zc_crypto.aln#L310)):
+  - **Signature:** `(ffi-aes128-gcm-open key key-len nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap)`
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy AES-128-GCM open over borrowed C pointers with constant-time tag verification. Returns `src-len` on success, `-1` on invalid span/overlap (zero writes), or `-2` on auth failure after DSE-immune zeroing of `dst[0..src-len)`; raises a capability violation inside a Tier-1 sandbox.
+- **`ffi-aes256-gcm-seal` / `ffi-aes256-gcm-open`** ([`rt_ffi_zc_aes256_gcm_seal`](../src/xa_air_rt_w1_data_zc_crypto.aln#L311), [`rt_ffi_zc_aes256_gcm_open`](../src/xa_air_rt_w1_data_zc_crypto.aln#L312)):
+  - **Signature:** `(ffi-aes256-gcm-seal ...)` / `(ffi-aes256-gcm-open ...)` (same 12-argument layout as AES-128-GCM with `key-len == 32`)
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy AES-256-GCM seal and open over borrowed C buffers with identical validation, overlap, constant-time tag, and DSE-immune auth-failure zeroing contracts.
+- **`ffi-chacha20-poly1305-seal` / `ffi-chacha20-poly1305-open`** ([`rt_ffi_zc_chacha20_poly1305_seal`](../src/xa_air_rt_w1_data_zc_crypto.aln#L313), [`rt_ffi_zc_chacha20_poly1305_open`](../src/xa_air_rt_w1_data_zc_crypto.aln#L314)):
+  - **Signature:** `(ffi-chacha20-poly1305-seal ...)` / `(ffi-chacha20-poly1305-open ...)` (same 12-argument layout with `key-len == 32`)
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy RFC 8439 ChaCha20-Poly1305 seal and open over borrowed C buffers with detached 16-byte tag, exact in-place support, overlap rejection (`-1`), and DSE-immune wipe on auth failure (`-2`).
+- **`ffi-sha256`** ([`rt_ffi_zc_sha256`](../src/xa_air_rt_w1_data_zc_crypto.aln#L290)):
+  - **Signature:** `(ffi-sha256 msg msg-len out out-cap)`
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy SHA-256 over borrowed `(msg, msg-len)` into `(out, out-cap >= 32)`. Allows exact `out == msg`; returns `32` or `-1` on invalid span/overlap, and raises a capability violation inside a Tier-1 sandbox. Forwarder `export-c` wrappers compile to a frameless 1-instruction tail jump on x86-64 SysV and AArch64.
+- **`ffi-hmac-sha256`** ([`rt_ffi_zc_hmac_sha256`](../src/xa_air_rt_w1_data_zc_crypto.aln#L299)):
+  - **Signature:** `(ffi-hmac-sha256 key key-len msg msg-len out out-cap)`
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy HMAC-SHA256 over borrowed `(key, key-len)` and `(msg, msg-len)` into `(out, out-cap >= 32)`. Allows exact `out == msg` and requires `out[0..32)` disjoint from `key`; returns `32` or `-1`, and raises a capability violation inside a Tier-1 sandbox. Forwarder `export-c` wrappers compile to a frameless 1-instruction tail jump on x86-64 SysV and AArch64.
 
-- The AEAD and block-cipher builtins (`bytes-aes128-*`, `bytes-aes256-ecb-*`, `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the `secret-slot-*` builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-sha256-midstate`/`bytes-sha256-from-midstate`, `bytes-modexp-ct`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there; `bytes-sha256-slice` is bound in `alien-eval` and fails closed in `alien-verify`/`alien-lean`).
+- The AEAD and block-cipher builtins (`bytes-aes128-*`, `bytes-aes256-ecb-*`, `bytes-aes256-gcm-*`, `bytes-aes256-gcm-siv-*`, `bytes-chacha20-poly1305-*`), the `secret-slot-*` builtins, the 8 zero-copy `ffi-{aes128-gcm,aes256-gcm,chacha20-poly1305}-{seal,open}` / `ffi-{sha256,hmac-sha256}` builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, `bytes-hmac-sha256-init`/`bytes-hmac-sha256-mac`, `bytes-sha256-midstate`/`bytes-sha256-from-midstate`, `bytes-modexp-ct`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there; `bytes-sha256-slice` is bound in `alien-eval` and fails closed in `alien-verify`/`alien-lean`).
 - The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---

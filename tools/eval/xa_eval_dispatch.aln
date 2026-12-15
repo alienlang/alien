@@ -71,7 +71,9 @@
       ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
       ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-      ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi)
+      ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
+      ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
+      ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-sha256 ffi-hmac-sha256)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
     ((sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
@@ -385,6 +387,13 @@
                        (vec xae-ok-sentinel v ng))))))))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
+;; Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
+(def- xae-reg-builtins! ((m (!map sym any)) (specs xae-sym-list)) -> (!map sym any)
+  (if (null specs)
+    m
+    (let ((sym (car specs)))
+      (xae-reg-builtins! (put m sym (xae-make-builtin sym)) (cdr specs)))))
+
 ;; Registers a list of builtin symbol names as descriptor closures in the global binding map.
 (def xae-reg-builtins ((m xae-sym-map) (specs xae-sym-list)) -> xae-sym-map
   (if (null specs)
@@ -392,9 +401,8 @@
     (let ((sym (car specs)))
       (xae-reg-builtins (put m sym (xae-make-builtin sym)) (cdr specs)))))
 
-;; Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
-;; Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
-(def- xae-put-sym-codes ((v vec) (i i64) (n i64) (m (map sym i64))) -> (map sym i64)
+;; Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector.
+(def- xae-put-sym-codes ((v vec) (i i64) (n i64) (m (!map sym i64))) -> (!map sym i64)
   (if (fx>= i n)
     m
     (xae-put-sym-codes v (fx+ i 2) n (put m (at v i) (at v (fx+ i 1))))))
@@ -418,13 +426,14 @@
               __xae_b_vec-set 64 __xae_b_plain-vec-p 64 __xae_b_raw-f64-struct-p 64
               __xae_b_raw-i64-struct-p 64 __xae_b_eq 64 __xae_b_fx= 64 __xae_b_fx>= 64
               __xae_b_fx< 64 __xae_b_fx- 64 __xae_b_fx+ 64 __xae_b_>= 64 __xae_b_< 64
-              __xae_b_numberp 64 fxshl 65 fxshr 65)))
-    (xae-put-sym-codes v 0 (len v) (map))))
+              __xae_b_numberp 64 fxshl 65 fxshr 65))
+        ((m0 (!map sym i64)) (map)))
+    (xae-put-sym-codes v 0 (len v) m0)))
 
 ;; Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 (def xae-make-env-ex ((is-child bool)) -> vec
-  (let* ((m0 (map))
-         (m1 (xae-reg-builtins m0
+  (let* (((m0 (!map sym any)) (map))
+         ((m1 (!map sym any)) (xae-reg-builtins! m0
                '(cons car cdr cadr cddr caar cdar list null not
                  pairp symbolp stringp numberp integerp fixnump functionp eq equal
                  append reverse length nth elt assoc member
@@ -434,7 +443,7 @@
                  string-to-number number-to-string
                  funcall apply read-file mmap-file write-file write-stdout append-file read-line cli-args
                  format-sexp format-program parse-lisp print print-err error)))
-         (m2 (xae-reg-builtins m1
+         ((m2 (!map sym any)) (xae-reg-builtins! m1
                '(vec vec-ref vec-set vec-len vecp
                  make-map map-get map-put map-del map-has map-len map-keys mapp
                  bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32
@@ -479,6 +488,8 @@
                  ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
+                 ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
+                 ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-sha256 ffi-hmac-sha256
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (vec (xae-t21-reg-builtins (xae-word-reg-builtins m2)) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil
@@ -509,6 +520,8 @@
                  ffi-read-bytes-into! ffi-crc32c ffi-xxh64 ffi-find-byte
                  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
+                 ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes256-gcm-seal ffi-aes256-gcm-open
+                 ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-sha256 ffi-hmac-sha256
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))
