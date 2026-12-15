@@ -1737,9 +1737,106 @@
     (chk (or (fx= st 0) (and (fx= st 2) (fx= i1 1) (fx= p1 0))) "flt17 mode0 crafted bit31+sym<256 returns st=2")
     0))
 
+;; Initializes an opt-token buffer of cap bytes + 256B 0xA5 tail canary, pos=4160, bb=0x123456, bc=19, dc_prev=dc0.
+(def- mk-opt-tb ((cap i64) (dc0 i64)) -> !u8-vec
+  (let* (((o0 !u8-vec) (u8-vec-make (fx+ cap 256) 165))
+         ((o1 !u8-vec) (u8-vec-copy o0 0 (u8-vec-make 4160 0) 0 4160))
+         ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o1 0 4160) 4 cap))
+         ((o3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u56 o2 12 1193046) 20 19))
+         ((o4 !u8-vec) (u8-vec-set-u32 o3 24 0)))
+    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o4 28 (fx+ dc0 2048)) 32 2048) 36 2048)))
+
+;; Recounts emitted tokens in tb[4160..pos) into a 1024-entry i32-vec and verifies exact parity with tb[64..4160).
+(def- chk-opt-hist-loop ((tb u8-vec) (off i64) (end i64) (cnt !i32-vec)) -> i32-vec
+  (if (fx>= off end)
+    cnt
+    (let* ((tok (u8-vec-u32-at tb off))
+           (sym (fxand (fxshr tok 16) 1023)))
+      (chk-opt-hist-loop tb (fx+ off 4) end (i32-vec-set cnt sym (fx+ (i32-vec-ref cnt sym) 1))))))
+
+;; Compares 1024 histogram u32s in tb[64..4160) against recounted vector cnt.
+(def- chk-opt-hist-eq ((tb u8-vec) (cnt i32-vec) (i i64) (tag str)) -> i64
+  (if (fx>= i 1024)
+    0
+    (let ((got (u8-vec-u32-at tb (fx+ 64 (fxshl i 2))))
+          (want (i32-vec-ref cnt i)))
+      (chk (fx= got want) (cat tag " hist[" (str i) "] got=" (str got) " want=" (str want)))
+      (chk-opt-hist-eq tb cnt (fx+ i 1) tag))))
+
+;; Verifies flt=15 opt modes 4 (Gray8), 5 (Y420 strip), 15 (RGB24->Y420) + flt=14 SWAR emit (parity, canaries, err=2, tight-cap).
+(def- test-flt15-opt-modes () -> i64 (!io)
+  (let* ((pr (mk-bb-etab 4))
+         (etab-full (car pr))
+         (hu8 (cdr pr))
+         (etab-opt (u8-vec-copy (u8-vec-make 6144 0) 0 etab-full 0 6144))
+         (etab1 (u8-vec-copy (u8-vec-make 6144 0) 0 (car (mk-bb-etab 1)) 0 6144))
+         (raw-g (make-rand-u8 512 9504))
+         (raw-s (make-rand-u8 1536 9505))
+         (raw-r (make-rand-u8 3072 9515))
+         (probe (u8-vec-png-unfilter-row 15 0 (mk-bb-out 0 0 0) 32 raw-g 0 etab-full 0 1))
+         (hw-on (fx= (u8-vec-u32-at probe 56) 1))
+         (o4 (u8-vec-png-unfilter-row 15 4 (mk-opt-tb 16384 0) 32 raw-g 0 etab-opt 0 4))
+         (o5 (u8-vec-png-unfilter-row 15 5 (mk-opt-tb 16384 0) 48 raw-s 0 etab-opt 0 3))
+         (o15 (u8-vec-png-unfilter-row 15 15 (mk-opt-tb 16384 0) 144 raw-r 0 etab-opt 0 3))
+         (chk-opt (lambda ((v u8-vec) (nmcu i64) (tag str)) -> i64
+                    (let ((pos (u8-vec-u32-at v 0)) (err (u8-vec-u32-at v 24)) (done (u8-vec-u32-at v 56))
+                          (bc (u8-vec-u32-at v 20)) (blo (u8-vec-u32-at v 12)))
+                      (chk-canary v 16384 16640 165 (cat tag " tail"))
+                      (if (not hw-on)
+                        (chk (fx= done 0) (cat tag " sw done==0"))
+                        (let* ((_1 (chk (and (fx= err 0) (fx= done nmcu) (fx> pos 4160) (fx= (fxand pos 3) 0))
+                                        (cat tag " done/pos/err")))
+                               (_2 (chk (and (fx= bc 19) (fx= blo 1193046)) (cat tag " opt preserves bb/bc")))
+                               (ntok (fxshr (fx- pos 4160) 2))
+                               (e14 (u8-vec-png-unfilter-row 14 0 (mk-bb-out 0 0 0) 0 v 1040 hu8 0 ntok))
+                               (d14 (u8-vec-u32-at e14 56))
+                               (bc14 (u8-vec-u32-at e14 20)))
+                          (chk-canary v pos 16384 165 (cat tag " unused tail"))
+                          (chk-opt-hist-eq v (chk-opt-hist-loop v 4160 pos (i32-vec-make 1024 0)) 0 tag)
+                          (chk (and (fx= d14 ntok) (fx<= bc14 7)) (cat tag " flt14 emit all"))
+                          (chk-canary e14 16384 16640 165 (cat tag " flt14 tail")))))))
+         ;; err=2 DC diff overflow (all-255 -> dc=+1016, dc_prev=-2040 -> diff=+3056 > 2047) on modes 4, 5, 15,
+         ;; plus AC |c| > 1023 overflow (0/255 half-block -> dc=0, |ac(0,1)| > 2000 with qms recip=shift=65535).
+         (r255 (u8-vec-make 3072 255))
+         (e4 (u8-vec-png-unfilter-row 15 4 (mk-opt-tb 16384 -2040) 32 r255 0 etab1 0 2))
+         (e5 (u8-vec-png-unfilter-row 15 5 (mk-opt-tb 16384 -2040) 48 r255 0 etab1 0 2))
+         (e15 (u8-vec-png-unfilter-row 15 15 (mk-opt-tb 16384 -2040) 144 r255 0 etab1 0 2))
+         (etab-ac (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-copy (u8-vec-make 6144 0) 0 etab1 0 6144) 130 65535) 258 65535))
+         (r-ac (u8-vec-copy (u8-vec-make 256 0) 4 (u8-vec-make 252 255) 0 4))
+         (e4ac (u8-vec-png-unfilter-row 15 4 (mk-opt-tb 16384 0) 8 (u8-vec-copy (u8-vec-copy (u8-vec-copy r-ac 12 r-ac 4 4) 20 r-ac 4 4) 28 r-ac 4 4) 0 etab-ac 0 1))
+         ;; Tight-cap partial stop (cap=5760 = 4160+1600 => exactly 1 MCU fits, then pos > cap-1600 stops cleanly).
+         (t4 (u8-vec-png-unfilter-row 15 4 (mk-opt-tb 5760 0) 32 raw-g 0 etab-opt 0 4))
+         (t5 (u8-vec-png-unfilter-row 15 5 (mk-opt-tb 5760 0) 48 raw-s 0 etab-opt 0 3))
+         (t15 (u8-vec-png-unfilter-row 15 15 (mk-opt-tb 5760 0) 144 raw-r 0 etab-opt 0 3))
+         ;; flt=14 0xFF byte-stuffing + bad-token early stop (tok[4] = -1 stops at done=4).
+         ((tkff !i32-vec) (i32-vec-make 6 (fxor (fxshl 767 16) (fxor (fxshl 8 12) 255))))
+         (tkbad (i32-vec-set tkff 4 -1))
+         (o14ff (u8-vec-png-unfilter-row 14 0 (mk-bb-out 0 0 0) 0 tkbad 0 hu8 0 6)))
+    (funcall chk-opt o4 4 "flt15 mode=4")
+    (funcall chk-opt o5 3 "flt15 mode=5")
+    (funcall chk-opt o15 3 "flt15 mode=15")
+    (chk-canary t4 5760 6016 165 "flt15 mode=4 tight tail")
+    (chk-canary t5 5760 6016 165 "flt15 mode=5 tight tail")
+    (chk-canary t15 5760 6016 165 "flt15 mode=15 tight tail")
+    (if hw-on
+      (let* ((_e4 (chk (and (fx= (u8-vec-u32-at e4 24) 2) (fx= (u8-vec-u32-at e4 20) 19)) "flt15 m4 err=2"))
+             (_e4a (chk (and (fx= (u8-vec-u32-at e4ac 24) 2) (fx= (u8-vec-u32-at e4ac 20) 19)) "flt15 m4 ac err=2"))
+             (_e5 (chk (and (fx= (u8-vec-u32-at e5 24) 2) (fx= (u8-vec-u32-at e5 20) 19)) "flt15 m5 err=2"))
+             (_e15 (chk (and (fx= (u8-vec-u32-at e15 24) 2) (fx= (u8-vec-u32-at e15 20) 19)) "flt15 m15 err=2"))
+             (_t4 (chk (and (fx= (u8-vec-u32-at t4 24) 0) (fx= (u8-vec-u32-at t4 56) 1)) "flt15 m4 tight done=1"))
+             (_t5 (chk (and (fx= (u8-vec-u32-at t5 24) 0) (fx= (u8-vec-u32-at t5 56) 1)) "flt15 m5 tight done=1"))
+             (_t15 (chk (and (fx= (u8-vec-u32-at t15 24) 0) (fx= (u8-vec-u32-at t15 56) 1)) "flt15 m15 tight done=1"))
+             (_ff (chk (and (fx= (u8-vec-u32-at o14ff 56) 4) (fx= (u8-vec-ref o14ff 64) 255)
+                            (fx= (u8-vec-ref o14ff 65) 0)) "flt14 0xFF stuff + bad-tok stop"))
+             (dig (sha256 (cat (u8->str o4) (cat (u8->str o5) (cat (u8->str o15) (u8->str o14ff)))))))
+        (print (cat "R5_FLT15_OPT hw=1 " (to-hex-loop dig 0 (len dig) (strbuf-new 64))))
+        0)
+      (progn (print "R5_FLT15_OPT hw=0 (portable fallback)") 0))))
+
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40 NEON regressions + GC clone stress and returns hex digest.
 (def main () -> str (!io !try)
   (test-flt16-scaled-oob)
+  (test-flt15-opt-modes)
   (test-flt17-port)
   (test-flt17-m0-guards)
   (let* ((d1 (test-png))

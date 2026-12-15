@@ -776,12 +776,14 @@
                (cons '(ldr-w 0 10 0)) (cons '(ldr-w 1 10 4)) (cons '(mov-rr 15 0)))))
     (xa-r5a-jenc-put64 ".Lr5a_jeeb" a6)))
 
-;; Emit the AArch64 JPEG fast-encoder epilogue: MCU loop advance, bit-buffer byte drain, state storeback, and restore.
+;; Emit the AArch64 JPEG encoder epilogue: MCU loop advance, fast-mode bit-buffer drain, state storeback, and restore.
 (def- xa-r5a-jenc-row-epilogue (acc)
   (->> acc
     (cons '(lbl ".Lr5a_je_bdn"))
     (cons '(ldr-x 5 31 1024))
     (cons '(cbz 5 ".Lr5a_jem_nx"))
+    (cons '(cmp-i 5 4))
+    (cons '(bcond "eq" ".Lr5a_jem_nx"))
     (cons '(movz 0 3 0))
     (cons '(cmp-i 5 12))
     (cons '(bcond "eq" ".Lr5a_jeb_c"))
@@ -800,8 +802,11 @@
     (cons '(lbl ".Lr5a_je_err"))
     (cons '(movz 0 2 0))
     (cons '(str-w 0 19 24))
-    ;; Drain remaining whole bytes from (x24=bb, x25=bc) back to u32/u64 state in out[0..59] (bb is u64 at +12)!
+    ;; Drain remaining whole bytes from (x24=bb, x25=bc) back to u32/u64 state in out[0..59] (skip for opt modes 4/5/15).
     (cons '(lbl ".Lr5a_je_dn"))
+    (cons '(ldr-x 0 31 1048))
+    (cons '(cbnz 0 ".Lr5a_je_st2"))
+    (cons '(lbl ".Lr5a_je_dr"))
     (cons '(cmp-i 25 8))
     (cons '(bcond "lo" ".Lr5a_je_st"))
     (cons '(sub-i 25 25 8))
@@ -810,15 +815,16 @@
     (cons '(str-b 0 22 0))
     (cons '(add-i 22 22 1))
     (cons '(cmp-i 0 255))
-    (cons '(bcond "ne" ".Lr5a_je_dn"))
+    (cons '(bcond "ne" ".Lr5a_je_dr"))
     (cons '(str-b 31 22 0))
     (cons '(add-i 22 22 1))
-    (cons '(b ".Lr5a_je_dn"))
+    (cons '(b ".Lr5a_je_dr"))
     (cons '(lbl ".Lr5a_je_st"))
     (cons '(movz 0 1 0))
     (cons '(lslv 0 0 25))
     (cons '(sub-i 0 0 1))
     (cons '(and-r 24 24 0))
+    (cons '(lbl ".Lr5a_je_st2"))
     (cons '(sub-r 22 22 19))
     (cons '(str-w 22 19 0))
     (cons '(stur-x 24 19 12))
