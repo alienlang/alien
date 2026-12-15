@@ -161,6 +161,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alValues(xs ...any) []any { return xs }
 
@@ -626,38 +633,71 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		k := func() any { if alTruthy(subP) { return alWrap((0 - k0)) }; return k0 }()
 		a := xcbReg(st, rn)
 		b := xctConst(k0)
-		r := xcbSoImm(xctAddsub(a, b, subP), a, k)
-		if ((!alTruthy(fl)) && (d == 31) && (!(xctSo(a) == nil)) && (xctSo(r) == nil)) {
-			return xctViol(c, alCat(xcbWhere(c, idx), ": sp arithmetic offset overflow (fail closed)")), st, 3, nil
+		iv := alGet(c, "iv")
+		nx := func() any { if (alWrap((idx + 1)) < alLen(iv)) { return alAt(iv, alWrap((idx + 1))) }; return nil }()
+		deferAl := alAnd(
+			xavStrEndsWithP(s, "12"),
+			func() any {
+				return alAnd(
+					pairp(nx),
+					func() any {
+						return alAnd(
+							(xavListLen(nx) == 4),
+							func() any {
+								return alAnd(
+									alOr(
+										alAnd(subP, func() any { return alEq(alHead(nx), alSym("sub-i")) }),
+										func() any {
+											return ((!alTruthy(subP)) && alEq(alHead(nx), alSym("add-i")))
+										},
+									),
+									func() any {
+										return (alEqual(nth(1, nx), d) && alEqual(nth(2, nx), d))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		c2, alv := func() any { if (alTruthy(fl) || (d == 31) || alTruthy(deferAl)) { return alValues(c, nil) }; return xcbTryAllocaMat(c, a, k) }()
+		if (!(alv == nil)) {
+			return c2, xcbSetVn(st, d, alv, xcbFresh(idx)), 0, nil
 		} else {
-			st1 := func() any {
-				if alTruthy(fl) {
-					return xcaWz(st, d, r, xcbFresh(idx))
-				} else if (d == 31) {
-					return xcbSet(st, 31, r)
-				} else {
-					return xcbOffVn(
-						xcbSetVn(st, d, r, xcbFresh(idx)),
-						func() any { if (rn == 31) { return nil }; return xcbVn(st, rn) }(),
-						k,
-						idx,
-					)
-				}
-			}()
-			if alTruthy(fl) {
-				va0 := func() any { if ((rn == 31) || (d == rn)) { return nil }; return xcbVn(st, rn) }()
-				needVn := alAnd(subP, func() any { return ((!(rn == 31)) && (!(d == rn)) && (va0 == nil)) })
-				va := func() any { if alTruthy(needVn) { return alCat("n", alStr(idx)) }; return va0 }()
-				st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, rn, a, va) }; return st1 }()
-				return c, xcbSetFlagsXk(
-					st2,
-					xctS(a),
-					func() any { if alTruthy(subP) { return xcbCmpSrc(a, b, nil) }; return xcbArithSrc(r) }(),
-					func() any { if (alTruthy(subP) && (!(va == nil))) { return alCons(va, xcbBnd(b)) }; return nil }(),
-					func() any { if alTruthy(subP) { return xcbSmallK(b) }; return nil }(),
-				), 0, nil
+			r := xcbSoImm(xctAddsub(a, b, subP), a, k)
+			if ((!alTruthy(fl)) && (d == 31) && (!(xctSo(a) == nil)) && (xctSo(r) == nil)) {
+				return xctViol(c, alCat(xcbWhere(c, idx), ": sp arithmetic offset overflow (fail closed)")), st, 3, nil
 			} else {
-				return c, st1, 0, nil
+				st1 := func() any {
+					if alTruthy(fl) {
+						return xcaWz(st, d, r, xcbFresh(idx))
+					} else if (d == 31) {
+						return xcbSet(st, 31, r)
+					} else {
+						return xcbOffVn(
+							xcbSetVn(st, d, r, xcbFresh(idx)),
+							func() any { if (rn == 31) { return nil }; return xcbVn(st, rn) }(),
+							k,
+							idx,
+						)
+					}
+				}()
+				if alTruthy(fl) {
+					va0 := func() any { if ((rn == 31) || (d == rn)) { return nil }; return xcbVn(st, rn) }()
+					needVn := alAnd(subP, func() any { return ((!(rn == 31)) && (!(d == rn)) && (va0 == nil)) })
+					va := func() any { if alTruthy(needVn) { return alCat("n", alStr(idx)) }; return va0 }()
+					st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, rn, a, va) }; return st1 }()
+					return c, xcbSetFlagsXk(
+						st2,
+						xctS(a),
+						func() any { if alTruthy(subP) { return xcbCmpSrc(a, b, nil) }; return xcbArithSrc(r) }(),
+						func() any { if (alTruthy(subP) && (!(va == nil))) { return alCons(va, xcbBnd(b)) }; return nil }(),
+						func() any { if alTruthy(subP) { return xcbSmallK(b) }; return nil }(),
+					), 0, nil
+				} else {
+					return c, st1, 0, nil
+				}
 			}
 		}
 	}
@@ -1328,7 +1368,15 @@ func xcaLd(c XaiCfgMap, st any, idx int64, dst int64, b int64, ix int64, sc int6
 		return alValues(xcbAddrCheck(c1, st, b, ix, idx), func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, v, vn) }(), 0, nil)
 	} else {
 		c2, av := xcbLoadSc(c, st, b, ix, sc, disp, w, signedP, idx)
-		return alValues(c2, func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, av, vn) }(), 0, nil)
+		return alValues(c2, func() any {
+			if (dst == 31) {
+				return st
+			} else if (dst < 31) {
+				return xcbBindStackLdVn(c2, st, dst, b, ix, disp, w, av, vn)
+			} else {
+				return xcbSetVn(st, dst, av, vn)
+			}
+		}(), 0, nil)
 	}
 }
 
@@ -1505,12 +1553,34 @@ func xcaStepPair(c XaiCfgMap, st any, ins any, idx int64) any {
 		if alEq(op, alSym("stp-pre")) {
 			bv := xcbReg(st, b)
 			nbv := xcbSoImm(xctAddsub(bv, xctConst(off), nil), bv, off)
+			lrSave := alAnd(
+				(r1 == 29),
+				func() any {
+					return alAnd(
+						(r2 == 30),
+						func() any {
+							return alAnd(
+								(b == 31),
+								func() any {
+									return alAnd(
+										(imm7 == -2),
+										func() any {
+											return alAnd(alEqual(xctSo(bv), 0), func() any { return xcbA64LrRegP(st) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 			if ((!(xctSo(bv) == nil)) && (xctSo(nbv) == nil)) {
 				return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": stp-pre stack offset overflow (fail closed)")), xcbDropSv(st), 3, nil)
 			} else {
 				st1 := xcbSet(st, b, nbv)
 				c1, st2, _, _ := xcaSt(c, st1, idx, b, -1, 1, 0, 8, xcaRz(st, r1))
-				return xcaSt(c1, st2, idx, b, -1, 1, 8, 8, xcaRz(st, r2))
+				c2, st3, k2, t2 := xcaSt(c1, st2, idx, b, -1, 1, 8, 8, xcaRz(st, r2))
+				return alValues(c2, func() any { if alTruthy(lrSave) { return xcbA64MarkLrSlot(st3) }; return st3 }(), k2, t2)
 			}
 		} else if alEq(op, alSym("ldp-post")) {
 			c1, st1 := xcaLdPair(c, st, idx, r1, r2, b, 0, 8)
@@ -1997,9 +2067,18 @@ func xcaClobber(st any, k int64) any {
 // Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 func xcaRtCall(c XaiCfgMap, st any, name string, idx int64) any {
 	where := xcbWhere(c, idx)
-	args := xcaArgAvs(st)
+	baseArgs := xcaArgAvs(st)
 	site := alCat(alGet(c, "fn"), "@", alStr(idx))
-	c2, r, handled := xctRtApply(c, name, args, site, where)
+	c1, args := func() any {
+	nex := xcbRtExtraArgN(name, "a64")
+	if (nex > 0) {
+		return xcbRtLoadExtra(c, st, 0, nex, where, baseArgs)
+	} else {
+		return alValues(c, baseArgs)
+	}
+}()
+	c2a, r, handled := xctRtApply(alPut(c1, "bdi", xcbDi(st)), name, args, site, where)
+	c2 := alDel(c2a, "bdi")
 	if (!alTruthy(handled)) {
 		return alValues(xctViol(c2, alCat(where, ": call to unaudited runtime helper ", name, " (fail closed)")), nil)
 	} else if (r == nil) {
@@ -2024,6 +2103,11 @@ func xcaStepCall(c XaiCfgMap, st any, ins any, idx int64) any {
 		return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": call with untracked stack pointer")), st, 3, nil)
 	} else if (sp > 0) {
 		return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": call with stack pointer above entry frame (fail closed)")), st, 3, nil)
+	} else if (stringp(tgt) && alTruthy(xcbHwStubShadowP(c, tgt))) {
+		return alValues(xctViol(
+			c,
+			alCat(xcbWhere(c, idx), ": trusted HW leaf ", tgt, " is shadowed by a MIR stub in --ct-rt dump (fail closed)"),
+		), st, 3, nil)
 	} else if (stringp(tgt) && alHas(alGet(c, "mfns"), tgt)) {
 		c2, st2 := xcbUserCall(c, xcbSet(st, 30, xctPub()), tgt, sp, nil, idx)
 		if (st2 == nil) {
@@ -2033,6 +2117,15 @@ func xcaStepCall(c XaiCfgMap, st any, ins any, idx int64) any {
 		}
 	} else if (stringp(tgt) && alTruthy(xcbRtTargetP(c, tgt))) {
 		c2, st2 := xcaRtCall(c, st, tgt, idx)
+		if (st2 == nil) {
+			return alValues(c2, st, 3, nil)
+		} else {
+			return alValues(c2, st2, 0, nil)
+		}
+	} else if (stringp(tgt) &&
+		alTruthy(alGet(c, "rt-mode")) &&
+		(alEqual(tgt, "getenv") || alEqual(tgt, "getauxval"))) {
+		c2, st2 := xcbRtExtCall(c, st, tgt, idx, true)
 		if (st2 == nil) {
 			return alValues(c2, st, 3, nil)
 		} else {
@@ -2052,7 +2145,12 @@ func xcaTail(c XaiCfgMap, st any, tgt string, idx int64) any {
 	sp := xctSo(spv)
 	mfnP := alHas(alGet(c, "mfns"), tgt)
 	abortP := xcbRtAbortTgtP(c, tgt)
-	if ((sp == nil) || alTruthy(xctS(spv))) {
+	if alTruthy(xcbHwStubShadowP(c, tgt)) {
+		return xctViol(
+			c,
+			alCat(xcbWhere(c, idx), ": trusted HW leaf ", tgt, " is shadowed by a MIR stub in --ct-rt dump (fail closed)"),
+		)
+	} else if ((sp == nil) || alTruthy(xctS(spv))) {
 		return xctViol(
 			c,
 			alCat(xcbWhere(c, idx), ": tail transfer with untracked or secret stack pointer (fail closed)"),
@@ -2249,6 +2347,7 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 				return alAnd(tb, func() any { return ((nth(2, ins) == 63) && (!(xcbVn(st, nth(1, ins)) == nil))) })
 			},
 		)
+		rvn := func() any { if (alTruthy(bc) || alTruthy(tb) || alTruthy(secret)) { return nil }; return xcbVn(st, nth(1, ins)) }()
 		sp := xcaSp(st)
 		sts := func() any {
 			if alTruthy(bc) {
@@ -2257,6 +2356,10 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 				return alCons(xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))), st)
 			} else if alTruthy(sg) {
 				return alCons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))))
+			} else if (alEq(op, alSym("cbz")) && (!(rvn == nil))) {
+				return alCons(st, xcbApplyDiz(st, rvn))
+			} else if (alEq(op, alSym("cbnz")) && (!(rvn == nil))) {
+				return alCons(xcbApplyDiz(st, rvn), st)
 			} else {
 				return alCons(st, st)
 			}
@@ -2309,7 +2412,16 @@ func xcaStepJmp(c XaiCfgMap, st any, ins any, idx int64) any {
 			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": indirect blr (unaudited control transfer, fail closed)")), st, 3, nil)
 		} else {
 			tlbl := xcbJttOf(st, nth(1, ins))
-			js := func() any { if ((tlbl == nil) || alTruthy(alGet(c, "unkwr")) || alHas(alGet(c, "store"), alCat("g:", tlbl))) { return nil }; return xcbJtblIdxsFor(c, tlbl) }()
+			js := func() any {
+				if ((tlbl == nil) ||
+					alTruthy(alGet(c, "unkwr")) ||
+					alTruthy(alGet(c, "unkstk")) ||
+					alHas(alGet(c, "store"), alCat("g:", tlbl))) {
+					return nil
+				} else {
+					return xcbJtblIdxsFor(c, tlbl)
+				}
+			}()
 			if (alEq(js, alSym("bad")) || (js == nil)) {
 				return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": indirect br without audited jump table (fail closed)")), st, 3, nil)
 			} else {

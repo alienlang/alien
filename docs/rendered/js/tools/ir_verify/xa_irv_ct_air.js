@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 256 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 261 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -81,6 +81,7 @@ function xctMk(s, kz, ko, hz, fx, rs, so) {
     null,
     null,
     null,
+    null,
     null
   ];
 }
@@ -159,6 +160,11 @@ function xctUub(v) {
   return al_at(v, 12n);
 }
 
+/** Exact unmodified entry boxed borrowed-buffer span tag (`"p:arg<i>"` or `"c:arg<i>"`), or nil. */
+function xctZct(v) {
+  return al_at(v, 13n);
+}
+
 /** Effective exclusive unsigned upper bound u > 0 (0 <=u v < u) from slot 12 and known bits (hz + kz), or nil. */
 function xctUubOf(v) {
   const u0 = xctUub(v);
@@ -175,6 +181,51 @@ function xctUubOf(v) {
     return kb;
   } else {
     return null;
+  }
+}
+
+/** Effective lower bound of a non-negative scalar `v` (from slot 11 or exact known constant), or nil. */
+function xctLbOf(v) {
+  if (numberp(xctLb(v))) {
+    return xctLb(v);
+  } else if (al_truthy(xctKnownP(v))) {
+    return xctKo(v);
+  } else {
+    return null;
+  }
+}
+
+/** Align an inclusive non-negative bound `m` down using trailing known-zero bits `kz` (up to 64-byte stride). */
+// local
+/** @param {bigint} m @param {bigint} kz @returns {bigint} */
+function xctAlignMax(m, kz) {
+  if (((kz & 63n) === 63n)) {
+    return (m & -64n);
+  } else if (((kz & 31n) === 31n)) {
+    return (m & -32n);
+  } else if (((kz & 15n) === 15n)) {
+    return (m & -16n);
+  } else if (((kz & 7n) === 7n)) {
+    return (m & -8n);
+  } else if (((kz & 3n) === 3n)) {
+    return (m & -4n);
+  } else if (((kz & 1n) === 1n)) {
+    return (m & -2n);
+  } else {
+    return m;
+  }
+}
+
+/**
+ * Inclusive upper bound of a proven non-negative scalar `v` (from exclusive `xct-uub-of` and trailing known-zero
+ * alignment bits in `kz`), or nil when unbounded.
+ */
+function xctMaxOf(v) {
+  const u = xctUubOf(v);
+  if (((!numberp(u)) || (u <= 0n))) {
+    return null;
+  } else {
+    return xctAlignMax(al_wrap((u - 1n)), xctKz(v));
   }
 }
 
@@ -351,6 +402,74 @@ function xctRsJoin(a, b) {
 }
 
 /**
+ * Monotonic finite-height upper-bound join for `slot 12` (`uub`): preserves exact `u` when both sides agree or one
+ * side is a known constant `< u`, otherwise jumps up through a 9-level power-of-two ladder to guarantee O(1) fixpoint.
+ */
+// local
+/** @param {bigint} u */
+function xctUubLadder(u) {
+  if ((u <= 16n)) {
+    return 16n;
+  } else if ((u <= 32n)) {
+    return 32n;
+  } else if ((u <= 64n)) {
+    return 64n;
+  } else if ((u <= 128n)) {
+    return 128n;
+  } else if ((u <= 256n)) {
+    return 256n;
+  } else if ((u <= 512n)) {
+    return 512n;
+  } else if ((u <= 1024n)) {
+    return 1024n;
+  } else if ((u <= 4096n)) {
+    return 4096n;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
+ * Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
+ * bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+ */
+// local
+function xctUubJoin(a, b, ua, ub) {
+  const sa = xctUub(a);
+  const sb = xctUub(b);
+  if (((!numberp(ua)) || (!numberp(ub)))) {
+    return null;
+  } else if (((sa === null) && (sb === null))) {
+    return null;
+  } else if ((numberp(sa) && ((sb === null) || (sb <= sa)) && (ub <= sa))) {
+    return sa;
+  } else if (((sa === null) && numberp(sb) && (ua <= sb))) {
+    return sb;
+  } else if ((numberp(sa) && numberp(sb) && (sa === sb))) {
+    return sa;
+  } else if ((ua === ub)) {
+    return ua;
+  } else if ((al_truthy(xctKnownP(a)) && (xctKo(a) < ub))) {
+    return ub;
+  } else if ((al_truthy(xctKnownP(b)) && (xctKo(b) < ua))) {
+    return ua;
+  } else if (al_truthy((() => {
+    const hi = ((ua > ub) ? ua : ub);
+    const mn = ((ua < ub) ? ua : ub);
+    return (al_bool((hi <= 4096n)) && al_bool((hi >= al_wrap((2n * mn)))));
+  })())) {
+    if ((ua > ub)) {
+      return ua;
+    } else {
+      return ub;
+    }
+  } else {
+    return xctUubLadder(((ua > ub) ? ua : ub));
+  }
+}
+
+/**
  * Least upper bound of two abstract values (nil is bottom = not yet reached).
  * Joining a heap pointer with the exact tagged nil sentinel (word 7, modeled as "const" at Level A) keeps
  * its region set plus "const" rather than widening to "unk".
@@ -359,6 +478,8 @@ function xctJoin(a, b) {
   if ((a === null)) {
     return b;
   } else if ((b === null)) {
+    return a;
+  } else if (al_truthy(xctSameP(a, b))) {
     return a;
   } else {
     const soA = xctSo(a);
@@ -377,13 +498,15 @@ function xctJoin(a, b) {
     const rs = xctRsJoin(ra, rb);
     const rs2 = (((!al_truthy(soEq)) && ((!(soA === null)) || (!(soB === null)))) ? xctRsAddUnk(rs) : rs);
     const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) & xctKz(b)), (xctKo(a) & xctKo(b)), (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), rs2, (al_truthy(soEq) ? soA : null));
+    const la = xctLbOf(a);
+    const lb = xctLbOf(b);
     const ua = xctUubOf(a);
     const ub = xctUubOf(b);
-    return mapPut(mapPut(mapPut(xctWithLn(xctWithPo(((al_truthy(xctNn(a)) && al_truthy(xctNn(b))) ? xctWithNn(r) : r), xctPoJoin(xctPo(a), xctPo(b))), xctLnJoin(xctLn(a), xctLn(b))), 10n, (al_truthy(xctSm(a)) ? xctSm(b) : null)), 11n, (
-      (numberp(xctLb(a)) && numberp(xctLb(b)))
-        ? ((xctLb(a) < xctLb(b)) ? xctLb(a) : xctLb(b))
+    return mapPut(mapPut(mapPut(mapPut(xctWithLn(xctWithPo(((al_truthy(xctNn(a)) && al_truthy(xctNn(b))) ? xctWithNn(r) : r), xctPoJoin(xctPo(a), xctPo(b))), xctLnJoin(xctLn(a), xctLn(b))), 10n, (al_truthy(xctSm(a)) ? xctSm(b) : null)), 11n, (
+      (numberp(la) && numberp(lb) && (numberp(xctLb(a)) || numberp(xctLb(b)) || (!(la === lb))))
+        ? ((la < lb) ? la : lb)
         : null
-    )), 12n, ((numberp(ua) && numberp(ub)) ? ((ua > ub) ? ua : ub) : null));
+    )), 12n, xctUubJoin(a, b, ua, ub)), 13n, (((!(xctZct(a) === null)) && al_equal(xctZct(a), xctZct(b))) ? xctZct(a) : null));
   }
 }
 
@@ -398,74 +521,12 @@ function xctPoLb(p) {
   }
 }
 
-/** Join of two object positions: equal exact positions stay exact, otherwise the smaller lower bound. */
-function xctPoJoin(a, b) {
-  if (((a === null) || (b === null))) {
-    return null;
-  } else if ((numberp(a) && numberp(b) && (a === b))) {
-    return a;
-  } else {
-    return [((xctPoLb(a) < xctPoLb(b)) ? xctPoLb(a) : xctPoLb(b))];
-  }
-}
-
-/** Add two fixnums, returning nil if either operand or the sum leaves [-2^58, 2^58] so object positions stay below 2^63. */
-/** @param {bigint} a @param {bigint} b */
-function xctPoSum(a, b) {
-  const lim = 288230376151711744n;
-  if (((a < al_wrap((0n - lim))) || (a > lim) || (b < al_wrap((0n - lim))) || (b > lim))) {
-    return null;
-  } else {
-    const s = al_wrap((a + b));
-    if (((s < al_wrap((0n - lim))) || (s > lim))) {
-      return null;
-    } else {
-      return s;
-    }
-  }
-}
-
-/** Shift an object position by a constant (exactness preserved; drops to nil if the offset leaves [-2^58, 2^58]). */
-/** @param {bigint} k */
-function xctPoAdd(p, k) {
-  if ((p === null)) {
-    return null;
-  } else {
-    const s = xctPoSum(xctPoLb(p), k);
-    if ((s === null)) {
-      return null;
-    } else if (pairp(p)) {
-      return [s];
-    } else {
-      return s;
-    }
-  }
-}
-
-/**
- * Position of a + b (or a - b): pointer plus a known constant shifts it; an exact pointer position plus one
- * non-negative scalar keeps a lower bound (chaining a second unbounded nn offset fails closed against 2^64 wrap).
- */
-/** @param {boolean} subP */
-function xctPoAddsub(a, b, subP) {
-  const pa = xctPo(a);
-  const pb = xctPo(b);
-  if (((!(pa === null)) && (pb === null) && al_truthy(xctKnownP(b)))) {
-    return xctPoAdd(pa, (al_truthy(subP) ? al_wrap((0n - xctKo(b))) : xctKo(b)));
-  } else if ((numberp(pa) &&
-    (pb === null) &&
-    (!al_truthy(subP)) &&
-    al_truthy(xctNn(b)) &&
-    (xctRs(b) === null))) {
-    return [pa];
-  } else if (((!al_truthy(subP)) && (!(pb === null)) && (pa === null) && al_truthy(xctKnownP(a)))) {
-    return xctPoAdd(pb, xctKo(a));
-  } else if (((!al_truthy(subP)) &&
-    numberp(pb) &&
-    (pa === null) &&
-    al_truthy(xctNn(a)) &&
-    (xctRs(a) === null))) {
-    return [pb];
+/** Upper bound of an object position (exact integer or `(lo . hi)` finite interval; nil when unbounded/unknown). */
+function xctPoUb(p) {
+  if (numberp(p)) {
+    return p;
+  } else if ((pairp(p) && numberp(tail(p)))) {
+    return tail(p);
   } else {
     return null;
   }
@@ -487,7 +548,7 @@ function xctSer(v) {
   if ((v === null)) {
     return "_";
   } else {
-    return ((al_truthy(xctS(v)) ? "S" : "P") + al_str(xctKz(v)) + "/" + al_str(xctKo(v)) + (al_truthy(xctHz(v)) ? "h" : "") + (al_truthy(xctFx(v)) ? "f" : "") + xctRsSer(xctRs(v)) + ((xctSo(v) === null) ? "" : ("@" + al_str(xctSo(v)))) + (al_truthy(xctNn(v)) ? "n" : "") + ((xctPo(v) === null) ? "" : ("p" + al_str(xctPo(v)))) + ((xctLn(v) === null) ? "" : ("l" + al_str(mapKeys(xctLn(v))))) + (al_truthy(xctSm(v)) ? "q" : "") + ((xctLb(v) === null) ? "" : ("b" + al_str(xctLb(v)))) + ((xctUub(v) === null) ? "" : ("u" + al_str(xctUub(v)))));
+    return ((al_truthy(xctS(v)) ? "S" : "P") + al_str(xctKz(v)) + "/" + al_str(xctKo(v)) + (al_truthy(xctHz(v)) ? "h" : "") + (al_truthy(xctFx(v)) ? "f" : "") + xctRsSer(xctRs(v)) + ((xctSo(v) === null) ? "" : ("@" + al_str(xctSo(v)))) + (al_truthy(xctNn(v)) ? "n" : "") + ((xctPo(v) === null) ? "" : ("p" + al_str(xctPo(v)))) + ((xctLn(v) === null) ? "" : ("l" + al_str(mapKeys(xctLn(v))))) + (al_truthy(xctSm(v)) ? "q" : "") + ((xctLb(v) === null) ? "" : ("b" + al_str(xctLb(v)))) + ((xctUub(v) === null) ? "" : ("u" + al_str(xctUub(v)))) + ((xctZct(v) === null) ? "" : ("z" + al_str(xctZct(v)))));
   }
 }
 
@@ -499,16 +560,29 @@ function xctSameP(a, b) {
 
 /**
  * Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
- * a non-negative fixnum m gives a result in [0, m], so it is a non-negative fixnum whatever the other operand.
+ * a non-negative fixnum m gives a result in [0, m], and for any non-negative scalar `a` with `0 <= a < u`,
+ * `(a & b) <= a < u` preserves the exclusive upper bound `u` (and symmetrically for `b`).
  */
 function xctAnd(a, b) {
   const hz = al_or(xctHz(a), () => xctHz(b));
   const nfx = al_or((al_truthy(xctNn(a)) ? xctFx(a) : null), () => (al_truthy(xctNn(b)) ? xctFx(b) : null));
   const r = xctMk(al_or(xctS(a), () => xctS(b)), (xctKz(a) | xctKz(b)), (xctKo(a) & xctKo(b)), hz, (al_truthy(hz) ? hz : (al_truthy(nfx) ? nfx : (al_truthy(xctFx(a)) ? xctFx(b) : null))), xctRsUnion(xctMemRs(a), xctMemRs(b)), null);
-  if ((al_truthy(xctNn(a)) || al_truthy(xctNn(b)))) {
-    return xctWithNn(r);
+  const r1 = ((al_truthy(xctNn(a)) || al_truthy(xctNn(b))) ? xctWithNn(r) : r);
+  const ua = (
+    (al_truthy(xctNn(a)) && al_truthy(xctScalarP(a)) && al_truthy(xctScalarP(b)))
+      ? xctUub(a)
+      : null
+  );
+  const ub = (
+    (al_truthy(xctNn(b)) && al_truthy(xctScalarP(a)) && al_truthy(xctScalarP(b)))
+      ? xctUub(b)
+      : null
+  );
+  const u = ((numberp(ua) && numberp(ub)) ? ((ua < ub) ? ua : ub) : (numberp(ua) ? ua : (numberp(ub) ? ub : null)));
+  if ((numberp(u) && (!al_truthy(xctKnownP(r1))))) {
+    return mapPut(r1, 12n, u);
   } else {
-    return r;
+    return r1;
   }
 }
 
@@ -566,15 +640,56 @@ function xctAddsub(a, b, subP) {
 }
 
 /**
- * a - k for a non-negative fixnum a with lower bound lb >= k (k a known constant): the result r is a non-negative
- * fixnum with lower bound lb - k.
+ * Propagate lower bound (`lb`, slot 11) and exclusive unsigned upper bound (`uub`, slot 12) for pure scalar
+ * `a - k` (when `lb(a) >= k >= 0`) and `a + b` (when both `a` and `b` are non-negative with bounded `xct-max-of`).
  */
 /** @param {boolean} subP */
 function xctLbSub(a, b, subP, r) {
-  if ((al_truthy(subP) && al_truthy(xctNfxKP(a, b)) && numberp(xctLb(a)) && (xctLb(a) >= xctKo(b)))) {
-    return mapPut(xctWithNn(mapPut(r, 4n, true)), 11n, al_wrap((xctLb(a) - xctKo(b))));
+  const pure = (al_truthy(xctScalarP(a)) ? xctScalarP(b) : null);
+  const la = xctLbOf(a);
+  const r1 = ((al_truthy(subP) && al_truthy(xctNfxKP(a, b)) && numberp(la) && (la >= xctKo(b))) ? (() => {
+    const k = xctKo(b);
+    const r0 = mapPut(xctWithNn(mapPut(r, 4n, true)), 11n, al_wrap((la - k)));
+    const ma = xctMaxOf(a);
+    if ((numberp(ma) && (ma <= 67108864n) && (ma >= k))) {
+      return mapPut(r0, 12n, al_wrap((al_wrap((ma - k)) + 1n)));
+    } else {
+      return r0;
+    }
+  })() : (((!al_truthy(subP)) &&
+    al_truthy(xctNfxKP(a, b)) &&
+    numberp(la) &&
+    (la >= 0n) &&
+    (xctKo(b) >= 0n) &&
+    (!al_truthy(xctKnownP(r)))) ? mapPut(r, 11n, la) : r));
+  if (((!al_truthy(subP)) &&
+    al_truthy(pure) &&
+    al_truthy(xctNn(a)) &&
+    al_truthy(xctNn(b)) &&
+    (!al_truthy(xctKnownP(r1))))) {
+    const ma = xctMaxOf(a);
+    const mb = xctMaxOf(b);
+    if ((numberp(ma) && numberp(mb) && (ma <= 67108864n) && (mb <= 67108864n))) {
+      const sm = al_wrap((ma + mb));
+      const r2 = mapPut(xctWithNn(r1), 4n, true);
+      const r3 = ((sm < 65536n) ? mapPut(r2, 3n, true) : r2);
+      if (((numberp(xctUub(a)) || numberp(xctUub(b))) && (sm <= 4096n))) {
+        const ea = (numberp(xctUub(a)) ? xctAlignMax(al_wrap((xctUub(a) - 1n)), xctKz(a)) : ma);
+        const eb = (numberp(xctUub(b)) ? xctAlignMax(al_wrap((xctUub(b) - 1n)), xctKz(b)) : mb);
+        const es = al_wrap((ea + eb));
+        if ((es <= 4096n)) {
+          return mapPut(r3, 12n, al_wrap((es + 1n)));
+        } else {
+          return r3;
+        }
+      } else {
+        return r3;
+      }
+    } else {
+      return r1;
+    }
   } else {
-    return r;
+    return r1;
   }
 }
 
@@ -604,7 +719,7 @@ function xctNfxKP(a, b) {
   );
 }
 
-/** Multiplication: trailing known-zero bits add up. */
+/** Multiply: preserve trailing zero bits, exact constants, and (for non-negative bounded scalars) power-of-two shifts or bounded `uub`. */
 function xctMul(a, b) {
   const za = xctTz(a, 0n);
   const zb = xctTz(b, 0n);
@@ -612,6 +727,39 @@ function xctMul(a, b) {
   const rs = xctRsUnion(xctMemRs(a), xctMemRs(b));
   if ((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b)))) {
     return xctWithRs(xctConst((xctKo(a) * xctKo(b))), rs, null);
+  } else if ((al_truthy(xctKnownP(b)) &&
+    (xctRs(a) === null) &&
+    (xctSo(a) === null) &&
+    (xctRs(b) === null) &&
+    (xctSo(b) === null))) {
+    const k = xctKo(b);
+    if ((k === 2n)) {
+      return xctShlK(a, 1n);
+    } else if ((k === 4n)) {
+      return xctShlK(a, 2n);
+    } else if ((k === 8n)) {
+      return xctShlK(a, 3n);
+    } else if ((k === 16n)) {
+      return xctShlK(a, 4n);
+    } else if ((k === 32n)) {
+      return xctShlK(a, 5n);
+    } else if ((k === 64n)) {
+      return xctShlK(a, 6n);
+    } else {
+      const ma = (al_truthy(xctNn(a)) ? xctMaxOf(a) : null);
+      const r0 = xctMk(al_or(xctS(a), () => xctS(b)), xctLomask(z), 0n, null, null, rs, null);
+      if (((k > 0n) && (k <= 4096n) && numberp(ma) && (ma <= 16384n))) {
+        return mapPut(xctWithNn(mapPut(r0, 4n, true)), 12n, al_wrap((al_wrap((ma * k)) + 1n)));
+      } else {
+        return r0;
+      }
+    }
+  } else if ((al_truthy(xctKnownP(a)) &&
+    (xctRs(a) === null) &&
+    (xctSo(a) === null) &&
+    (xctRs(b) === null) &&
+    (xctSo(b) === null))) {
+    return xctMul(b, a);
   } else {
     return xctMk(al_or(xctS(a), () => xctS(b)), xctLomask(z), 0n, null, null, rs, null);
   }
@@ -654,17 +802,28 @@ function xctShlK(a, k) {
         : null
     );
     const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), hz, (al_truthy(hzNn) ? hzNn : (al_truthy(fxNn) ? xctSm(a) : null)), xctMemRs(a), null);
-    if ((al_truthy(hzNn) || al_truthy(fxNn))) {
-      return xctWithNn(r);
+    const ua = (
+      (al_truthy(xctNn(a)) && (xctRs(a) === null) && (xctSo(a) === null))
+        ? (numberp(xctUub(a)) ? xctUub(a) : xctUubOf(a))
+        : null
+    );
+    const nu = (
+      (numberp(ua) && (ua > 0n) && (ua <= 67108864n) && (al_wrap((ua << (k & 63n))) <= 67108864n))
+        ? al_wrap((ua << (k & 63n)))
+        : null
+    );
+    const r1 = ((al_truthy(hzNn) || al_truthy(fxNn) || numberp(nu)) ? xctWithNn(r) : r);
+    if (numberp(nu)) {
+      return mapPut(r1, 12n, nu);
     } else {
-      return r;
+      return r1;
     }
   }
 }
 
 /**
  * Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
- * non-negative (the sign bit shifted in by sar is 0).
+ * non-negative (the sign bit shifted in by sar is 0) and tightens any proven `uub`.
  */
 /** @param {bigint} k @param {boolean} arithP */
 function xctShrK(a, k, arithP) {
@@ -673,18 +832,17 @@ function xctShrK(a, k, arithP) {
     () => ((k >= 4n) ? true : al_or(xctHz(a), () => (al_truthy(arithP) ? xctFx(a) : null)))
   );
   const rs = xctMemRs(a);
-  if ((k <= 0n)) {
-    return a;
-  } else if (((k >= 16n) && al_truthy(xctHz(a)))) {
-    return xctWithRs(xctConst(0n), rs, null);
-  } else if ((k >= 16n)) {
-    return xctMk(xctS(a), 0n, 0n, null, fx, rs, null);
-  } else if (al_truthy(xctHz(a))) {
-    return xctMk(xctS(a), ((xctKz(a) >> (k & 63n)) | (65535n ^ (65535n >> (k & 63n)))), (xctKo(a) >> (k & 63n)), true, true, rs, null);
-  } else if ((!al_truthy(xctNn(a)))) {
-    return xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null);
+  const ua = ((al_truthy(xctNn(a)) && (xctRs(a) === null) && (xctSo(a) === null)) ? xctUubOf(a) : null);
+  const nu = (
+    (numberp(ua) && (ua > 0n) && (k < 16n))
+      ? al_wrap(((al_wrap((ua - 1n)) >> (k & 63n)) + 1n))
+      : null
+  );
+  const r = ((k <= 0n) ? a : (((k >= 16n) && al_truthy(xctHz(a))) ? xctWithRs(xctConst(0n), rs, null) : ((k >= 16n) ? xctMk(xctS(a), 0n, 0n, null, fx, rs, null) : (al_truthy(xctHz(a)) ? xctMk(xctS(a), ((xctKz(a) >> (k & 63n)) | (65535n ^ (65535n >> (k & 63n)))), (xctKo(a) >> (k & 63n)), true, true, rs, null) : ((!al_truthy(xctNn(a))) ? xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null) : xctWithNn(xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null)))))));
+  if (((k > 0n) && numberp(nu))) {
+    return mapPut(r, 12n, nu);
   } else {
-    return xctWithNn(xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null));
+    return r;
   }
 }
 
@@ -1229,8 +1387,8 @@ function xctFldPut(c, id, off, v) {
 
 /**
  * Heap store of v (taint s, range flag fx) through regions ids: an exact aligned word store updates the field slots
- * of every tracked region and joins the region-wide bits; any other store (or one through an unattributed pointer)
- * drops the slots of every region it may reach.
+ * of every tracked region and joins the region-wide bits (recording definite-init `"di:<id>:<off>"` in `c["facts"]`
+ * when writing an exact single `l.alloca` region); any other store drops the slots of every region it may reach.
  */
 /** @param {XaiCfgMap} c @param {XaiStrList} ids @param {bigint} w @returns {XaiCfgMap} */
 function xctHeapStore(c, ids, objrel, w, v, s, fx) {
@@ -1241,45 +1399,33 @@ function xctHeapStore(c, ids, objrel, w, v, s, fx) {
       }),
       ids
     )))))) {
-    return xavListFold(
+    const c1 = xavListFold(
       ((acc, id) => {
         return xctFldPut(acc, id, objrel, v);
       }),
       xctRgJoinLoop(c, ids, objrel, s, fx),
       ids
     );
+    const alsz = (c1.get("alsz") ?? null);
+    const fs = (c1.get("facts") ?? null);
+    if (((!(alsz === null)) &&
+      mapp(fs) &&
+      (xavListLen(ids) === 1n) &&
+      alsz.has(head(ids)) &&
+      (!(al_truthy(xctAllocaRecP(c1, head(ids))))))) {
+      return mapPut(c1, "facts", mapPut(fs, ("di:" + head(ids) + ":" + al_str(objrel)), true));
+    } else {
+      return c1;
+    }
   } else {
     return xctRgWriteLoop(c, ids, objrel, s, fx);
   }
 }
 
-/**
- * Exact value of an aligned word load at objrel through regions ids: the join of their slots when every region is
- * tracked and holds that slot, else nil (the caller uses the region-wide bits).
- */
+/** Exact value of an aligned word load at objrel through regions ids, requiring definite init via `c["facts"]` or `c["bdi"]`. */
 /** @param {XaiCfgMap} c @param {XaiStrList} ids @param {bigint} w */
 function xctFldLoad(c, ids, objrel, w) {
-  if ((al_truthy(xctFldWordP(objrel, w)) &&
-    al_truthy(xavListAllP(
-      ((id) => {
-        return (
-          al_truthy(xctFldLiveP(c, id))
-            ? al_bool(((c.get("fld") ?? null).get(id) ?? null).has(objrel))
-            : null
-        );
-      }),
-      ids
-    )))) {
-    return xavListFold(
-      ((acc, id) => {
-        return xctJoin(acc, (((c.get("fld") ?? null).get(id) ?? null).get(objrel) ?? null));
-      }),
-      null,
-      ids
-    );
-  } else {
-    return null;
-  }
+  return xctFldLoadDi(c, ids, objrel, w, (c.get("bdi") ?? null));
 }
 
 /**
@@ -1937,6 +2083,23 @@ function xctRtKind(name) {
     return "unbox";
   } else if (al_equal(name, "rt_i64_to_val")) {
     return "box";
+  } else if (al_equal(name, "rt_aead_hw_probe")) {
+    return "hw-probe";
+  } else if ((al_equal(name, "rt_aead_aes128_gcm_hw") || al_equal(name, "rt_aead_aes256_gcm_hw"))) {
+    return "zc-gcm-hw";
+  } else if ((al_equal(name, "rt_aead_chacha20_avx2") || al_equal(name, "rt_aead_chacha20_avx512"))) {
+    return "zc-cc-hw";
+  } else if (al_equal(name, "rt_sha256_blocks_shani")) {
+    return "zc-shani";
+  } else if ((al_equal(name, "rt_ffi_zc_sha256") || al_equal(name, "rt_ffi_zc_hmac_sha256"))) {
+    return "zc-ffi-hash";
+  } else if ((al_equal(name, "rt_ffi_zc_aes128_gcm_seal") ||
+    al_equal(name, "rt_ffi_zc_aes128_gcm_open") ||
+    al_equal(name, "rt_ffi_zc_aes256_gcm_seal") ||
+    al_equal(name, "rt_ffi_zc_aes256_gcm_open") ||
+    al_equal(name, "rt_ffi_zc_chacha20_poly1305_seal") ||
+    al_equal(name, "rt_ffi_zc_chacha20_poly1305_open"))) {
+    return "zc-ffi-aead";
   } else if (al_truthy(xctRtAbortP(name))) {
     return "abort";
   } else {
@@ -2813,6 +2976,29 @@ function xctRtApply(c, name, args, site, where) {
     return xctRtUnbox(c, xctArg(args, 0n), name, where);
   } else if (al_equal(kind, "box")) {
     return xctRtBox(c, xctArg(args, 0n), name, where);
+  } else if (al_equal(kind, "hw-probe")) {
+    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
+      return [xctViol(c, (where + ": privileged HW probe " + name + " forbidden outside --ct-rt (fail closed)")), xctTop(), null];
+    } else {
+      return [xctNeedPub(c, xctArg(args, 0n), ("argument passed to " + name), where), xctPub(), true];
+    }
+  } else if ((al_equal(kind, "zc-gcm-hw") || al_equal(kind, "zc-cc-hw"))) {
+    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
+      return [xctViol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xctSec(), null];
+    } else {
+      const [c2, r] = xctRtZcAeadHw(c, al_equal(kind, "zc-gcm-hw"), name, args, where);
+      return [c2, r, true];
+    }
+  } else if (al_equal(kind, "zc-shani")) {
+    if ((!(al_truthy((c.get("rt-mode") ?? null))))) {
+      return [xctViol(c, (where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)")), xctSec(), null];
+    } else {
+      const [c2, r] = xctRtZcShani(c, name, args, where);
+      return [c2, r, true];
+    }
+  } else if ((al_equal(kind, "zc-ffi-hash") || al_equal(kind, "zc-ffi-aead"))) {
+    const [c2, r] = xctRtZcFfi(c, name, args, where);
+    return [c2, r, true];
   } else {
     const [c2, r] = xctRtWrite(c, kind, name, args, site, where);
     return [c2, r, true];
@@ -2853,7 +3039,7 @@ function xctLastColon(s, i) {
   }
 }
 
-/** Kind named by a spec suffix byte, or nil. */
+/** Kind named by a spec suffix byte, or nil (`p` = borrowed secret raw buffer, `P` = borrowed public raw buffer). */
 /** @param {bigint} b */
 function xctSuffixKind(b) {
   if ((b === 115n)) {
@@ -2864,6 +3050,10 @@ function xctSuffixKind(b) {
     return "i64fix";
   } else if ((b === 120n)) {
     return "fix";
+  } else if ((b === 112n)) {
+    return "rawbuf-s";
+  } else if ((b === 80n)) {
+    return "rawbuf-p";
   } else {
     return null;
   }
@@ -2907,7 +3097,7 @@ function xctParseIdxList(s, i, acc, have, out, ovr) {
   }
 }
 
-/** True when a struct field list opens at i: "[" (boxed struct) or "r[" (raw i64 struct). */
+/** True when a struct field list opens at i: "[" (boxed struct), "r[" (raw Alien struct), or "c[" (raw C-ABI struct). */
 /** @param {string} s @param {bigint} i @returns {boolean} */
 function xctStructOpenP(s, i) {
   return (
@@ -2915,7 +3105,7 @@ function xctStructOpenP(s, i) {
     (
       al_bool((al_at(s, i) === 91n)) ||
       (
-        al_bool((al_at(s, i) === 114n)) &&
+        (al_bool((al_at(s, i) === 114n)) || al_bool((al_at(s, i) === 99n))) &&
         (al_bool((al_wrap((i + 1n)) < al_len(s))) && al_bool((al_at(s, al_wrap((i + 1n))) === 91n)))
       )
     )
@@ -2923,15 +3113,13 @@ function xctStructOpenP(s, i) {
 }
 
 /**
- * Parse a struct parameter spec at i into ((list raw-p fields) . next-index) or 'bad. Each field is one kind
- * byte (p public scalar, x secret scalar, P public object, s / S string with secret / public bytes, v / V i64-vec
- * with secret / public elements, n i64-vec with secret fixnum-range elements), a decimal public constant ("."
- * separates adjacent constants) or a nested struct spec.
+ * Parse a struct parameter spec at i into ((list mode fields) . next-index) or 'bad, with mode nil (boxed Alien),
+ * t (raw Alien `r[...]`), or `'c` (raw C-ABI `c[...]`).
  */
 /** @param {string} s @param {bigint} i */
 function xctParseStruct(s, i) {
-  const rawP = al_bool((al_at(s, i) === 114n));
-  return xctParseFields(s, (al_truthy(rawP) ? al_wrap((i + 2n)) : al_wrap((i + 1n))), rawP, null);
+  const mode = ((al_at(s, i) === 99n) ? sym("c") : ((al_at(s, i) === 114n) ? true : null));
+  return xctParseFields(s, ((mode === null) ? al_wrap((i + 1n)) : al_wrap((i + 2n))), mode, null);
 }
 
 /** Index just past the decimal digit run of s starting at i. */
@@ -2955,25 +3143,29 @@ function xctDigitsVal(s, i, e, acc) {
 }
 
 /** Field-list loop of xct-parse-struct (fields accumulated in reverse). */
-/** @param {string} s @param {bigint} i @param {boolean} rawP @param {readonly unknown[]} acc */
-function xctParseFields(s, i, rawP, acc) {
+/** @param {string} s @param {bigint} i @param {readonly unknown[]} acc */
+function xctParseFields(s, i, mode, acc) {
+  const cP = al_eq(mode, sym("c"));
+  const rawP = al_eq(mode, true);
   if ((i >= al_len(s))) {
     return sym("bad");
   } else if ((al_at(s, i) === 93n)) {
-    return cons([rawP, reverse(acc)], al_wrap((i + 1n)));
+    return cons([mode, reverse(acc)], al_wrap((i + 1n)));
   } else if ((al_at(s, i) === 46n)) {
-    return xctParseFields(s, al_wrap((i + 1n)), rawP, acc);
+    return xctParseFields(s, al_wrap((i + 1n)), mode, acc);
   } else if (((al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
     const e = xctDigitsEnd(s, i);
     if ((al_wrap((e - i)) > 6n)) {
       return sym("bad");
     } else {
-      return xctParseFields(s, e, rawP, cons(xctDigitsVal(s, i, e, 0n), acc));
+      return xctParseFields(s, e, mode, cons(xctDigitsVal(s, i, e, 0n), acc));
     }
-  } else if (((!al_truthy(rawP)) && al_truthy(xctStructOpenP(s, i)))) {
+  } else if (((!al_truthy(rawP)) &&
+    al_truthy(xctStructOpenP(s, i)) &&
+    ((!al_truthy(cP)) || (al_at(s, i) === 99n)))) {
     const r = xctParseStruct(s, i);
     if (pairp(r)) {
-      return xctParseFields(s, tail(r), rawP, cons(head(r), acc));
+      return xctParseFields(s, tail(r), mode, cons(head(r), acc));
     } else {
       return sym("bad");
     }
@@ -2981,9 +3173,9 @@ function xctParseFields(s, i, rawP, acc) {
     ((b) => {
       return al_bool((b === al_at(s, i)));
     }),
-    (al_truthy(rawP) ? [112n, 120n] : [112n, 120n, 80n, 115n, 83n, 118n, 86n, 110n])
+    (al_truthy(cP) ? [112n, 120n, 98n, 66n] : (al_truthy(rawP) ? [112n, 120n] : [112n, 120n, 80n, 115n, 83n, 118n, 86n, 110n]))
   ))) {
-    return xctParseFields(s, al_wrap((i + 1n)), rawP, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
+    return xctParseFields(s, al_wrap((i + 1n)), mode, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
   } else {
     return sym("bad");
   }
@@ -3078,30 +3270,36 @@ function xctEntryAv(c, kind, id, secret) {
     return [xctRgPut(c, id, null, secret, null, "i64vec"), xctPtrAv(id, "i64vec")];
   } else if (al_equal(kind, "i64fix")) {
     return [xctRgPut(c, id, null, secret, true, "i64vec"), xctPtrAv(id, "i64vec")];
+  } else if (al_equal(kind, "rawbuf-s")) {
+    return [xctRgPut(c, id, true, true, null, "rawbuf"), xctWithPo(xctMk(null, 0n, 0n, null, null, mapPut(new Map(), id, true), null), 0n)];
+  } else if (al_equal(kind, "rawbuf-p")) {
+    return [xctRgPut(c, id, null, null, null, "rawbuf"), xctWithPo(xctMk(null, 0n, 0n, null, null, mapPut(new Map(), id, true), null), 0n)];
   } else {
     return [xctRgPut(c, id, secret, secret, null, "obj"), xctMk(secret, 0n, 0n, null, null, mapPut(new Map(), id, true), null)];
   }
 }
 
 /**
- * Entry struct region id for spec (list raw-p fields), laid out as the compiler allocates it: a raw i64 struct has
- * header ((16 + 8n) << 8) | 152, the type symbol at 8 and fields from 16; a boxed struct header ((24 + 8n) << 8) | 104,
- * length n + 1 at 8, the type symbol at 16 and fields from 24. Every other word reads as secret (fail closed past the
- * declared fields). Returns (values c tagged-pointer).
+ * Entry struct region id for spec (list mode fields): mode `'c` builds a raw C-ABI struct (`xct-entry-c-struct`),
+ * mode `t` builds a raw Alien struct, and mode `nil` builds a boxed Alien struct.
  */
 /** @param {XaiCfgMap} c @param {string} id */
 function xctEntryStruct(c, spec, id) {
-  const rawP = nth(0n, spec);
-  const n = xavListLen(nth(1n, spec));
-  const hdr = (
-    al_truthy(rawP)
-      ? (al_wrap((al_wrap((16n + al_wrap((8n * n)))) << 8n)) | 152n)
-      : (al_wrap((al_wrap((24n + al_wrap((8n * n)))) << 8n)) | 104n)
-  );
-  const m0 = mapPut(mapPut(new Map(), 0n, xctConst(hdr)), 8n, (al_truthy(rawP) ? xctPtrAv("const", "obj") : xctConst(al_wrap((n + 1n)))));
-  const m1 = (al_truthy(rawP) ? m0 : mapPut(m0, 16n, xctPtrAv("const", "obj")));
-  const [c2, m] = xctEntryFields(c, nth(1n, spec), id, rawP, (al_truthy(rawP) ? 16n : 24n), 0n, m1);
-  return [xctFldInit(mapPut(xctRgPut(c2, id, null, true, null, "obj"), "sspec", true), id, m), xctWithPo(xctMk(null, 2n, 5n, null, null, mapPut(new Map(), id, true), null), 5n)];
+  if (al_eq(nth(0n, spec), sym("c"))) {
+    return xctEntryCStruct(c, nth(1n, spec), id);
+  } else {
+    const rawP = nth(0n, spec);
+    const n = xavListLen(nth(1n, spec));
+    const hdr = (
+      al_truthy(rawP)
+        ? (al_wrap((al_wrap((16n + al_wrap((8n * n)))) << 8n)) | 152n)
+        : (al_wrap((al_wrap((24n + al_wrap((8n * n)))) << 8n)) | 104n)
+    );
+    const m0 = mapPut(mapPut(new Map(), 0n, xctConst(hdr)), 8n, (al_truthy(rawP) ? xctPtrAv("const", "obj") : xctConst(al_wrap((n + 1n)))));
+    const m1 = (al_truthy(rawP) ? m0 : mapPut(m0, 16n, xctPtrAv("const", "obj")));
+    const [c2, m] = xctEntryFields(c, nth(1n, spec), id, rawP, (al_truthy(rawP) ? 16n : 24n), 0n, m1);
+    return [xctFldInit(mapPut(xctRgPut(c2, id, null, true, null, "obj"), "sspec", true), id, m), xctWithPo(xctMk(null, 2n, 5n, null, null, mapPut(new Map(), id, true), null), 5n)];
+  }
 }
 
 /** Build the slots of the struct fields from byte offset off: (values c slots). */
@@ -3141,17 +3339,7 @@ function xctEntryField(c, f, id, rawP) {
 /** Build the entry argument list for parameter kinds against the secret index list: (values c avs). */
 /** @param {XaiCfgMap} c @param {XaiStrList} kinds @param {bigint} i @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} acc */
 function xctEntryArgsLoop(c, kinds, i, idxs, ovr, acc) {
-  if ((kinds === null)) {
-    return [c, reverse(acc)];
-  } else {
-    const [c2, av] = xctEntryArg(c, al_map_get_or(ovr, i, head(kinds)), i, xavListAnyP(
-  ((j) => {
-    return al_bool((j === i));
-  }),
-  idxs
-));
-    return xctEntryArgsLoop(c2, tail(kinds), al_wrap((i + 1n)), idxs, ovr, cons(av, acc));
-  }
+  return xctEntryArgsZc(c, kinds, i, idxs, ovr, null, acc);
 }
 
 /** Build the declassify lookup map: `(exact . name)` entries map to `'exact`, CLI string entries map to `t`. */
@@ -3405,8 +3593,8 @@ function xctOpnd(c, x) {
 }
 
 /**
- * Value of SSA name n refined by dominating "t0:n" (tag-0 fixnum word), "fx:n" (0 <= n < 2^60), and "ub:n"
- * (0 <= n < 2^16) branch facts for public pure scalars. Secret values and pointers are never narrowed by range facts.
+ * Value of SSA name n refined in place by dominating "t0:n", "fx:n", "ub:n", and "u:<U>:n" branch facts for public
+ * pure scalars. Intersects new bounds with existing bounds (never drops `lb`/`sm` or widens `uub`).
  */
 /** @param {XaiCfgMap} c @param {string} n */
 function xctTag0Refine(c, n, v) {
@@ -3418,25 +3606,51 @@ function xctTag0Refine(c, n, v) {
     const v1 = (
       f.has(("t0:" + n))
         ? (() => {
-          const r = xctMk(xctS(v), (xctKz(v) | 7n), (xctKo(v) & 65528n), xctHz(v), xctFx(v), xctRs(v), xctSo(v));
-          return xctWithPo((al_truthy(xctNn(v)) ? xctWithNn(r) : r), xctPo(v));
+          const kz = (xctKz(v) | 7n);
+          const ko = (xctKo(v) & 65528n);
+          const full = (al_truthy(xctHz(v)) ? al_bool(((kz | ko) === 65535n)) : null);
+          const r = mapPut(mapPut(v, 1n, kz), 2n, ko);
+          if (al_truthy(full)) {
+            return mapPut(mapPut(r, 0n, null), 4n, true);
+          } else {
+            return r;
+          }
         })()
         : v
     );
-    const v2 = (
-      ((!al_truthy(xctS(v1))) &&
-        al_truthy(xctScalarP(v1)) &&
-        (f.has(("fx:" + n)) || f.has(("fx:" + vn))))
-        ? xctWithNn(mapPut(v1, 4n, true))
+    const v1b = (
+      ((!al_truthy(xctS(v1))) && al_truthy(xctScalarP(v1)) && (f.has(n) || f.has(vn)))
+        ? xctWithNn(v1)
         : v1
     );
-    if (((!al_truthy(xctS(v2))) &&
-      al_truthy(xctNn(v2)) &&
-      al_truthy(xctScalarP(v2)) &&
-      (f.has(("ub:" + n)) || f.has(("ub:" + vn))))) {
-      return xctWithNn(xctMk(null, xctKz(v2), xctKo(v2), true, true, null, null));
+    const v2 = (
+      ((!al_truthy(xctS(v1b))) &&
+        al_truthy(xctScalarP(v1b)) &&
+        (f.has(("fx:" + n)) || f.has(("fx:" + vn))))
+        ? xctWithNn(mapPut(v1b, 4n, true))
+        : v1b
+    );
+    const v3 = (
+      ((!al_truthy(xctS(v2))) &&
+        al_truthy(xctNn(v2)) &&
+        al_truthy(xctScalarP(v2)) &&
+        (f.has(("ub:" + n)) || f.has(("ub:" + vn))))
+        ? (() => {
+          const ou = xctUub(v2);
+          const nu = ((numberp(ou) && (ou < 65536n)) ? ou : 65536n);
+          const r = mapPut(mapPut(mapPut(xctWithNn(v2), 3n, true), 4n, true), 12n, nu);
+          if (((xctKz(r) | xctKo(r)) === 65535n)) {
+            return mapPut(r, 0n, null);
+          } else {
+            return r;
+          }
+        })()
+        : v2
+    );
+    if (((!al_truthy(xctS(v3))) && al_truthy(xctNn(v3)) && al_truthy(xctScalarP(v3)))) {
+      return xctRefineUFacts(mapKeys(f), n, vn, v3);
     } else {
-      return v2;
+      return v3;
     }
   }
 }
@@ -3693,7 +3907,7 @@ function xctScaledIdxNnP(idx, nn0, sc) {
   }
 }
 
-/** Transfer and sink checks for l.load / l.loadx and their ordered variants. */
+/** Transfer and sink checks for l.load / l.loadx and their ordered variants (with Level A `l.alloca` span checks). */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} dsts @param {readonly unknown[]} args */
 function xctEvalLoad(c, op, dsts, args) {
   const sh = xctMemShape(op, args);
@@ -3712,22 +3926,39 @@ function xctEvalLoad(c, op, dsts, args) {
         ? xctViol(c2a, (xctWhere(c2a) + ": secret scale in " + op + " (secret table lookup)"))
         : c2a
     );
-    const idxNn = (
-      al_truthy(indexed)
-        ? xctScaledIdxNnP(idx, xctIdxNnP(c, nth(1n, sh), idx), xctIdxScale(nth(2n, sh), scav))
-        : null
-    );
-    const orel = xctOrelW(xctObjrel(base, xctDispOf(nth(3n, sh)), indexed, idxNn), (al_wrap((xctTyWidth(ty) + 7n)) >> 3n));
-    const [s, fx] = xctRgReadWord(c2, xctBaseIds(base), orel, (al_truthy(indexed) ? 0n : (al_wrap((xctTyWidth(ty) + 7n)) >> 3n)));
+    const w = (al_wrap((xctTyWidth(ty) + 7n)) >> 3n);
+    const sc = (al_truthy(indexed) ? xctIdxScale(nth(2n, sh), scav) : 1n);
+    const disp = xctDispOf(nth(3n, sh));
+    const idxNn = (al_truthy(indexed) ? xctScaledIdxNnP(idx, xctIdxNnP(c, nth(1n, sh), idx), sc) : null);
+    const ids0 = xctBaseIds(base);
+    const rawOrel = xctObjrel(base, disp, indexed, idxNn);
+    const orel = xctOrelW(rawOrel, w);
+    const dynD = (al_bool((!al_truthy(indexed))) && al_bool((disp === null)));
+    const [oerr, alw] = xctAllocaAccessCheck(
+  c2,
+  ids0,
+  base,
+  (al_truthy(indexed) ? indexed : dynD),
+  (al_truthy(dynD) ? dav : idx),
+  (al_truthy(dynD) ? 1n : sc),
+  (al_truthy(dynD) ? 0n : disp),
+  rawOrel,
+  w
+);
+    const c2b = ((oerr === null) ? c2 : xctViol(c2, (xctWhere(c2) + ": " + oerr)));
+    const rids = (al_truthy(alw) ? cons("unk", xcbAllocaAllIds(c2b, ids0)) : ids0);
+    const rorel = (al_truthy(alw) ? null : orel);
+    const [s, fx] = xctRgReadWord(c2b, rids, rorel, (((!al_truthy(indexed)) && (!al_truthy(alw))) ? w : 0n));
     const v = xctLoaded(ty, s, fx);
     const fv = (
-      (al_truthy(indexed) || (!al_truthy(xctWordTyP(ty))))
+      (al_truthy(indexed) || al_truthy(alw) || (!al_truthy(xctWordTyP(ty))))
         ? null
-        : xctFldLoad(c2, xctBaseIds(base), orel, 8n)
+        : xctFldLoad(c2b, ids0, orel, 8n)
     );
-    return xctDefDsts(c2, dsts, ((!(fv === null)) ? fv : (((!al_truthy(indexed)) &&
+    return xctDefDsts(c2b, dsts, ((!(fv === null)) ? fv : (((!al_truthy(indexed)) &&
+      (!al_truthy(alw)) &&
       (al_equal(ty, "i64") || al_equal(ty, "u64")) &&
-      al_truthy(xctMetaLoadP(c2, base, orel, 8n))) ? xctMetaAv(v, orel) : v)));
+      al_truthy(xctMetaLoadP(c2b, base, orel, 8n))) ? xctMetaAv(v, orel) : v)));
   }
 }
 
@@ -3751,7 +3982,7 @@ function xctIdxNnP(c, x, idx) {
   );
 }
 
-/** Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants. */
+/** Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants (with Level A `l.alloca` span checks). */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} args */
 function xctEvalStore(c, op, args) {
   const sh = xctMemShape(op, args);
@@ -3775,13 +4006,28 @@ function xctEvalStore(c, op, args) {
     );
     const fx = (al_equal(ty, "i64") ? xctFx(val) : null);
     const w = (al_wrap((xctTyWidth(ty) + 7n)) >> 3n);
-    const idxNn = (
-      al_truthy(indexed)
-        ? xctScaledIdxNnP(idx, xctIdxNnP(c, nth(1n, sh), idx), xctIdxScale(nth(2n, sh), scav))
-        : null
-    );
-    const orel = xctOrelW(xctObjrel(base, xctDispOf(nth(3n, sh)), indexed, idxNn), w);
-    return xctHeapStore(c2, xctBaseIds(base), orel, ((al_truthy(indexed) || (!al_truthy(xctWordTyP(ty)))) ? 0n : w), val, xctStoreTaint(c2, val), fx);
+    const sc = (al_truthy(indexed) ? xctIdxScale(nth(2n, sh), scav) : 1n);
+    const disp = xctDispOf(nth(3n, sh));
+    const idxNn = (al_truthy(indexed) ? xctScaledIdxNnP(idx, xctIdxNnP(c, nth(1n, sh), idx), sc) : null);
+    const ids0 = xctBaseIds(base);
+    const rawOrel = xctObjrel(base, disp, indexed, idxNn);
+    const orel = xctOrelW(rawOrel, w);
+    const dynD = (al_bool((!al_truthy(indexed))) && al_bool((disp === null)));
+    const [oerr, alw] = xctAllocaAccessCheck(
+  c2,
+  ids0,
+  base,
+  (al_truthy(indexed) ? indexed : dynD),
+  (al_truthy(dynD) ? dav : idx),
+  (al_truthy(dynD) ? 1n : sc),
+  (al_truthy(dynD) ? 0n : disp),
+  rawOrel,
+  w
+);
+    const c2b = ((oerr === null) ? c2 : xctViol(c2, (xctWhere(c2) + ": " + oerr)));
+    const wids = (al_truthy(alw) ? cons("unk", xcbAllocaAllIds(c2b, ids0)) : ids0);
+    const sorel = (al_truthy(alw) ? null : orel);
+    return xctHeapStore(c2b, wids, sorel, ((al_truthy(indexed) || al_truthy(alw) || (!al_truthy(xctWordTyP(ty)))) ? 0n : w), val, xctStoreTaint(c2b, val), fx);
   }
 }
 
@@ -4057,7 +4303,10 @@ function xctEvalUnop(c, op, dst, args, cls) {
     const narrow = al_bool((dw < 64n));
     if ((a === null)) {
       return c;
-    } else if ((al_equal(op, "l.val.bits") || al_equal(op, "h.refine"))) {
+    } else if ((al_equal(op, "l.val.bits") ||
+      al_equal(op, "h.refine") ||
+      al_equal(op, "l.i64.to.ptr") ||
+      al_equal(op, "l.ptr.to.i64"))) {
       return xctDef(xctLocAlias(c, dst, xctVn(c, srcOp), xctVnLocalP(c, srcOp)), dst, a);
     } else if (al_equal(op, "l.fix.word")) {
       if ((al_truthy(xctFixnumP(a)) || al_truthy(xavAirClausesHasAttrP(cls, "tag0")))) {
@@ -4303,20 +4552,26 @@ function xctUnopP(op) {
           (
             al_equal(op, "l.bitcast") ||
             (
-              al_equal(op, "l.tag") ||
+              al_equal(op, "l.i64.to.ptr") ||
               (
-                al_equal(op, "l.zext") ||
+                al_equal(op, "l.ptr.to.i64") ||
                 (
-                  al_equal(op, "l.sext") ||
+                  al_equal(op, "l.tag") ||
                   (
-                    al_equal(op, "l.trunc") ||
+                    al_equal(op, "l.zext") ||
                     (
-                      al_equal(op, "l.not") ||
+                      al_equal(op, "l.sext") ||
                       (
-                        al_equal(op, "l.neg") ||
+                        al_equal(op, "l.trunc") ||
                         (
-                          al_equal(op, "l.popcnt") ||
-                          (al_equal(op, "l.clz") || (al_equal(op, "l.ctz") || al_equal(op, "l.bswap")))
+                          al_equal(op, "l.not") ||
+                          (
+                            al_equal(op, "l.neg") ||
+                            (
+                              al_equal(op, "l.popcnt") ||
+                              (al_equal(op, "l.clz") || (al_equal(op, "l.ctz") || al_equal(op, "l.bswap")))
+                            )
+                          )
                         )
                       )
                     )
@@ -4437,6 +4692,14 @@ function xctEvalInst(c, ins) {
     return xctEvalSelect(c_2, dst, args);
   } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
     return xctEvalAlloc(c_2, op, dst, args);
+  } else if (al_equal(op, "l.alloca")) {
+    return xctEvalAlloca(c_2, dst, args);
+  } else if (al_equal(op, "v.load")) {
+    return xctEvalVload(c_2, dsts, args);
+  } else if (al_equal(op, "v.store")) {
+    return xctEvalVstore(c_2, args);
+  } else if (al_equal(op, "call.ext.raw")) {
+    return xctEvalExtRaw(c_2, dsts, args);
   } else if (al_truthy(xctFloatOpP(op))) {
     return xctEvalFloat(c_2, op, dsts, args);
   } else if (al_equal(op, "l.tc.load")) {
@@ -4503,7 +4766,7 @@ function xctEvalTcstore(c, args) {
   }
 }
 
-/** memcpy/memset: a secret length or pointer is a sink; contents flow into the destination regions. */
+/** memcpy/memset: a secret length or pointer is a sink; validates `l.alloca` span bounds and flows contents into destination. */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} args */
 function xctEvalMem(c, op, args) {
   const d = xctOpnd(c, nth(0n, args));
@@ -4517,15 +4780,22 @@ function xctEvalMem(c, op, args) {
         ? xctViol(c, (xctWhere(c) + ": secret pointer or length in " + op))
         : c
     );
+    const nbytes = (al_truthy(xctKnownP(n)) ? xctKo(n) : ((al_truthy(xctNn(n)) && numberp(xctMaxOf(n)) && (xctMaxOf(n) <= 67108864n)) ? xctMaxOf(n) : null));
+    const dAe = xctZcBufAllocaErr(c1, d, nbytes, "destination", op);
+    const sAe = (al_equal(op, "l.memcpy") ? xctZcBufAllocaErr(c1, sv, nbytes, "source", op) : null);
+    const c2a = ((dAe === null) ? c1 : xctViol(c1, (xctWhere(c1) + ": " + dAe)));
+    const c2 = ((sAe === null) ? c2a : xctViol(c2a, (xctWhere(c2a) + ": " + sAe)));
+    const sids = ((sAe === null) ? xctBaseIds(sv) : xcbAllocaAllIds(c2, xctBaseIds(sv)));
+    const dids = ((dAe === null) ? xctBaseIds(d) : cons("unk", xcbAllocaAllIds(c2, xctBaseIds(d))));
     const s = (
       al_equal(op, "l.memcpy")
         ? (() => {
-          const [rs, rfx] = xctRgReadLoop(c1, xctBaseIds(sv), null, null, true);
+          const [rs, _rfx] = xctRgReadLoop(c2, sids, null, null, true);
           return rs;
         })()
         : xctS(sv)
     );
-    return xctRgWriteLoop(c1, xctBaseIds(d), null, s, null);
+    return xctRgWriteLoop(c2, dids, null, s, null);
   }
 }
 
@@ -4547,8 +4817,8 @@ function xctEvalCall(c, op, dsts, args) {
 
 /**
  * Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
- * A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
- * stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
+ * In `--ct-rt` mode, a module stub sharing a trusted HW leaf's name (`hw-probe`, `zc-gcm-hw`, `zc-cc-hw`, `zc-shani`)
+ * fails closed instead of shadowing the audited HW summary.
  */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} args @param {string} dst */
 function xctDoCall(c, op, args, dst) {
@@ -4559,8 +4829,16 @@ function xctDoCall(c, op, args, dst) {
     return [c, null];
   } else if ((name === null)) {
     return [xctViol(c, (where + ": indirect call (unaudited control transfer)")), xctTop()];
-  } else if (((al_equal(op, "call") || al_equal(op, "tailcall")) && (c.get("fns") ?? null).has(name))) {
-    return xctCallFn(c, name, avs);
+  } else if ((al_truthy((c.get("rt-mode") ?? null)) &&
+    al_truthy(xctRtHwLeafKindP(xctRtKind(name))) &&
+    (c.get("fns") ?? null).has(name))) {
+    return [xctViol(c, (where + ": trusted HW leaf " + name + " is shadowed by a module stub in --ct-rt dump (fail closed)")), xctTop()];
+  } else if (((al_equal(op, "call") ||
+      al_equal(op, "tailcall") ||
+      (al_truthy((c.get("rt-mode") ?? null)) &&
+        (al_equal(op, "call.rt") || al_equal(op, "tailcall.rt")))) &&
+    (c.get("fns") ?? null).has(name))) {
+    return xctCallFn(c, name, avs, dst);
   } else if (al_equal(name, "rt_x64_wr_slow")) {
     return [xctViol(c, (where + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")), xctTop()];
   } else {
@@ -4616,7 +4894,8 @@ function xctEdge(c, bname, argforms, extra) {
       (c.get("facts") ?? null),
       extra
     ));
-    const nn = xctParamNn(cx, al_at(b, 1n), argforms, avs, null);
+    const avs2 = xctOpnds(cx, argforms);
+    const nn = xctParamNn(cx, al_at(b, 1n), argforms, avs2, null);
     const ex = xavListFold(
       ((acc, k) => {
         if (al_truthy(xctFactRedefP(ps, k))) {
@@ -4628,7 +4907,7 @@ function xctEdge(c, bname, argforms, extra) {
       null,
       extra
     );
-    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(ex, nn), ps), al_at(b, 1n), avs);
+    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(ex, nn), ps), al_at(b, 1n), avs2);
     const reach = (c1.get("reach") ?? null);
     if (reach.has(bname)) {
       return c1;
@@ -4820,11 +5099,8 @@ function xctSh3UbFacts(c, nm, va) {
 }
 
 /**
- * Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
- * non-negative on the edge where the comparison holds; a signed public pure-scalar compare x < K or x <= K (or the
- * failing edge of x >= K or x > K) against a public scalar K in [0, 2^16) records "ub:x" (plus "ub:orig" when x is a
- * block-local non-wrapping 64-bit orig << 3) and the other edge proves x non-negative; the true edge of a tag test
- * t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
+ * Facts a br on a compare establishes: (then-names . else-names), including tight `"u:<U>:x"` upper bounds and
+ * callee return-0 definite-init facts (`diz:<nm>`) when comparing a call result against 0.
  */
 /** @param {XaiCfgMap} c @returns {[readonly unknown[], readonly unknown[]]} */
 function xctBrFacts(c, condX) {
@@ -4847,41 +5123,72 @@ function xctBrFacts(c, condX) {
         return [(pfx + nm)];
       }
     });
-    const ubs = (() => {
-      return append(both("ub:"), xctSh3UbFacts(c, nm, va));
-    });
-    const ufx = (() => {
-      if (((!al_truthy(xctS(b))) &&
-        al_truthy(xctScalarP(b)) &&
-        al_truthy(xctFx(b)) &&
-        (!al_truthy(xctS(a))) &&
-        al_truthy(xctScalarP(a)))) {
-        return append(both(""), both("fx:"));
+    const bmax = (
+      ((!al_truthy(xctS(b))) && al_truthy(xctScalarP(b)) && al_truthy(xctNn(b)))
+        ? xctMaxOf(b)
+        : null
+    );
+    const uf = ((strict) => {
+      const u = (numberp(bmax) ? (al_truthy(strict) ? bmax : al_wrap((bmax + 1n))) : null);
+      if ((numberp(u) && (u > 0n) && (u < 65536n))) {
+        return both(("u:" + al_str(u) + ":"));
       } else {
-        return both("");
+        return null;
       }
     });
-    if ((al_equal(head(d), "eq") &&
-      al_truthy(xctKnownP(b)) &&
-      (xctKo(b) === 0n) &&
-      (c.get("cdefs") ?? null).has(("t7:" + nm)))) {
-      return cons([("t0:" + ((c.get("cdefs") ?? null).get(("t7:" + nm)) ?? null))], null);
+    const ubs = ((strict) => {
+      return append(uf(strict), append(both("ub:"), xctSh3UbFacts(c, nm, va)));
+    });
+    const ufx = ((strict) => {
+      const base = (
+        ((!al_truthy(xctS(b))) &&
+          al_truthy(xctScalarP(b)) &&
+          al_truthy(xctFx(b)) &&
+          (!al_truthy(xctS(a))) &&
+          al_truthy(xctScalarP(a)))
+          ? append(both(""), both("fx:"))
+          : both("")
+      );
+      return append(uf(strict), base);
+    });
+    const diz = al_or(
+      ((c.get("cdefs") ?? null).get(("diz:" + nm)) ?? null),
+      () => ((va === null) ? null : ((c.get("cdefs") ?? null).get(("diz:" + va)) ?? null))
+    );
+    const dizKs = (mapp(diz) ? mapKeys(diz) : null);
+    if ((al_equal(head(d), "eq") && al_truthy(xctKnownP(b)) && (xctKo(b) === 0n))) {
+      const t0 = (
+        (c.get("cdefs") ?? null).has(("t7:" + nm))
+          ? [("t0:" + ((c.get("cdefs") ?? null).get(("t7:" + nm)) ?? null))]
+          : null
+      );
+      return cons(append(t0, dizKs), null);
+    } else if ((al_equal(head(d), "ne") && al_truthy(xctKnownP(b)) && (xctKo(b) === 0n) && pairp(dizKs))) {
+      return cons(null, dizKs);
     } else if ((!al_truthy(xctNn(b)))) {
       return cons(null, null);
-    } else if ((al_equal(head(d), "ult") || al_equal(head(d), "ule"))) {
-      return cons(ufx(), null);
-    } else if ((al_equal(head(d), "uge") || al_equal(head(d), "ugt"))) {
-      return cons(null, ufx());
+    } else if (al_equal(head(d), "ult")) {
+      return cons(ufx(true), null);
+    } else if (al_equal(head(d), "ule")) {
+      return cons(ufx(null), null);
+    } else if (al_equal(head(d), "uge")) {
+      return cons(null, ufx(true));
+    } else if (al_equal(head(d), "ugt")) {
+      return cons(null, ufx(null));
     } else if ((!((al_truthy(xctKnownP(b)) || al_truthy(xctHz(b))) &&
       (!al_truthy(xctS(b))) &&
       al_truthy(xctScalarP(b)) &&
       (!al_truthy(xctS(a))) &&
       al_truthy(xctScalarP(a))))) {
       return cons(null, null);
-    } else if ((al_equal(head(d), "lt") || al_equal(head(d), "le"))) {
-      return cons(ubs(), both(""));
-    } else if ((al_equal(head(d), "ge") || al_equal(head(d), "gt"))) {
-      return cons(both(""), ubs());
+    } else if (al_equal(head(d), "lt")) {
+      return cons(ubs(true), both(""));
+    } else if (al_equal(head(d), "le")) {
+      return cons(ubs(null), both(""));
+    } else if (al_equal(head(d), "ge")) {
+      return cons(both(""), ubs(true));
+    } else if (al_equal(head(d), "gt")) {
+      return cons(both(""), ubs(null));
     } else {
       return cons(null, null);
     }
@@ -4912,7 +5219,7 @@ function xctEvalSwitch(c, term) {
   }
 }
 
-/** Join a returned value into the function result. */
+/** Join a returned value into the function result and intersect definite-init facts over all exits (and over ret==0 exits). */
 /** @param {XaiCfgMap} c @returns {XaiCfgMap} */
 function xctAddRet(c, r) {
   if ((r === null)) {
@@ -4920,10 +5227,26 @@ function xctAddRet(c, r) {
   } else {
     const old = (c.get("ret") ?? null);
     const nv = xctJoin(old, r);
-    if (((!(old === null)) && al_truthy(xctSameP(old, nv)))) {
+    const di = xctDiOnly((c.get("facts") ?? null));
+    const oldDi = (c.get("ret-di") ?? null);
+    const ndi = xctDiInter(oldDi, di);
+    const mayZ = al_bool((xctKo(r) === 0n));
+    const oldDz = (c.get("ret-diz") ?? null);
+    const ndz = (al_truthy(mayZ) ? xctDiInter(oldDz, di) : oldDz);
+    const chg = (
+      al_bool((old === null)) ||
+      (
+        al_bool((!(al_truthy(xctSameP(old, nv))))) ||
+        (
+          al_bool((!(al_equal(xctDiSer(oldDi), xctDiSer(ndi))))) ||
+          al_bool((!(al_equal(xctDiSer(oldDz), xctDiSer(ndz)))))
+        )
+      )
+    );
+    if ((!al_truthy(chg))) {
       return c;
     } else {
-      return mapPut(mapPut(c, "ret", nv), "chg", true);
+      return mapPut(mapPut(mapPut(mapPut(c, "ret", nv), "ret-di", ndi), "ret-diz", ndz), "chg", true);
     }
   }
 }
@@ -4977,21 +5300,28 @@ function xctEvalTerm(c, term) {
   }
 }
 
-/** True when fact key k ("x", "ub:x", "t0:x", "fx:x", optionally with an "@+k" offset) is about a value defs redefines. */
+/** True when fact key k ("x", "ub:x", "t0:x", "fx:x", "u:<U>:x", optionally with "@+k") is about a value defs redefines. */
 /** @param {XctAmap} defs @param {string} k @returns {boolean} */
 function xctFactRedefP(defs, k) {
-  const k1 = (
-    (al_truthy(xavStrStartsWithP(k, "ub:")) ||
+  if (al_truthy(xavStrStartsWithP(k, "di:"))) {
+    return null;
+  } else {
+    const k1 = ((al_truthy(xavStrStartsWithP(k, "ub:")) ||
       al_truthy(xavStrStartsWithP(k, "t0:")) ||
-      al_truthy(xavStrStartsWithP(k, "fx:")))
-      ? al_sub(k, 3n, al_len(k))
-      : k
-  );
-  const atI = stringFind(k1, "@+", 0n);
-  return (
-    al_bool(defs.has(k)) ||
-    (al_bool(defs.has(k1)) || (al_bool((atI >= 0n)) && al_bool(defs.has(al_sub(k1, 0n, atI)))))
-  );
+      al_truthy(xavStrStartsWithP(k, "fx:"))) ? al_sub(k, 3n, al_len(k)) : (al_truthy(xavStrStartsWithP(k, "u:")) ? (() => {
+      const c2 = stringFind(k, ":", 2n);
+      if ((c2 > 2n)) {
+        return al_sub(k, al_wrap((c2 + 1n)), al_len(k));
+      } else {
+        return k;
+      }
+    })() : k));
+    const atI = stringFind(k1, "@+", 0n);
+    return (
+      al_bool(defs.has(k)) ||
+      (al_bool(defs.has(k1)) || (al_bool((atI >= 0n)) && al_bool(defs.has(al_sub(k1, 0n, atI)))))
+    );
+  }
 }
 
 /**
@@ -5079,6 +5409,8 @@ function xctFrameKeys() {
     "vals",
     "reach",
     "ret",
+    "ret-di",
+    "ret-diz",
     "chg",
     "loc",
     "tys",
@@ -5101,21 +5433,30 @@ function xctCopyKeys(dst, src, ks) {
   }
 }
 
-/** Analyze parsed function pf for argument values avs to its fixpoint plus one checking pass: (values c ret). */
-/** @param {XaiCfgMap} c @param {readonly unknown[]} avs */
-function xctRunFn(c, pf, avs) {
+/** Analyze parsed function pf for argument values avs and incoming definite-init facts `in-di`: (values c ret ret-di ret-diz). */
+/** @param {XaiCfgMap} c @param {readonly unknown[]} avs @param {XctAmap} inDi */
+function xctRunFnDi(c, pf, avs, inDi) {
   const entry = head(al_at(pf, 2n));
   const c0 = xctCopyKeys(new Map(), c, xctFrameKeys());
-  const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(c, "fn", al_at(pf, 0n)), "pf", pf), "ret", null), "loc", new Map()), "tys", new Map());
-  const c2 = mapPut(mapPut(mapPut(mapPut(c1, "vals", new Map()), "reach", mapPut(new Map(), al_at(entry, 0n), true)), "check", null), "bfacts", mapPut(new Map(), al_at(entry, 0n), new Map()));
+  const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c, "fn", al_at(pf, 0n)), "pf", pf), "ret", null), "ret-di", null), "ret-diz", null), "loc", new Map()), "tys", new Map());
+  const c2 = mapPut(mapPut(mapPut(mapPut(c1, "vals", new Map()), "reach", mapPut(new Map(), al_at(entry, 0n), true)), "check", null), "bfacts", mapPut(new Map(), al_at(entry, 0n), inDi));
   if ((!(xavListLen(avs) === xavListLen(al_at(entry, 1n))))) {
-    return [xctCopyKeys(xctViol(mapPut(c2, "check", true), ("[A] " + al_at(pf, 0n) + ": argument count mismatch")), c0, xctFrameKeys()), xctTop()];
+    return [xctCopyKeys(xctViol(mapPut(c2, "check", true), ("[A] " + al_at(pf, 0n) + ": argument count mismatch")), c0, xctFrameKeys()), xctTop(), null, null];
   } else {
     const c3 = xctFixLoop(xctBindParams(c2, al_at(entry, 1n), avs), 0n);
     const c4 = xctPass(mapPut(c3, "check", true));
     const r = (c4.get("ret") ?? null);
-    return [xctCopyKeys(c4, c0, xctFrameKeys()), r];
+    const rdi = (c4.get("ret-di") ?? null);
+    const rdz = (c4.get("ret-diz") ?? null);
+    return [xctCopyKeys(c4, c0, xctFrameKeys()), r, rdi, rdz];
   }
+}
+
+/** Analyze parsed function pf for argument values avs to its fixpoint plus one checking pass: (values c ret). */
+/** @param {XaiCfgMap} c @param {readonly unknown[]} avs */
+function xctRunFn(c, pf, avs) {
+  const [c2, r, _rdi, _rdz] = xctRunFnDi(c, pf, avs, new Map());
+  return [c2, r];
 }
 
 /** Parsed record of module function name (cached); an unparsable body yields its error string. */
@@ -5152,13 +5493,11 @@ function xctSerList(avs) {
   );
 }
 
-/**
- * Interprocedural call of module function name: per-round memoized by context; a context already on the call
- * stack (recursion) uses the previous round's summary, and the round loop iterates until summaries are stable.
- */
-/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} avs0 */
-function xctCallFn(c, name, avs0) {
-  const n = al_map_get_or((c.get("nctx") ?? null), name, 0n);
+/** Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts. */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} avs0 @param {string} dst */
+function xctCallFn(c, name, avs0, dst) {
+  const c0 = xctRecMark(c, name);
+  const n = al_map_get_or((c0.get("nctx") ?? null), name, 0n);
   const avs = (
     (n >= 16n)
       ? reverse(
@@ -5172,22 +5511,37 @@ function xctCallFn(c, name, avs0) {
       )
       : avs0
   );
-  const key = (name + "|" + xctSerList(avs));
-  if (((c.get("rdone") ?? null).has(key) || (c.get("inprog") ?? null).has(key))) {
-    return [c, ((c.get("memo") ?? null).get(key) ?? null)];
+  const inDi = xctDiOnly((c0.get("facts") ?? null));
+  const key = (name + "|" + xctSerList(avs) + "|" + xctDiSer(inDi));
+  if (((c0.get("rdone") ?? null).has(key) || (c0.get("inprog") ?? null).has(key))) {
+    return xctApplyCallSum(c0, ((c0.get("memo") ?? null).get(key) ?? null), dst);
   } else {
-    const [c1, pf] = xctGetParsed(mapPut(mapPut(c, "nctx", mapPut((c.get("nctx") ?? null), name, al_wrap((n + 1n)))), "inprog", mapPut((c.get("inprog") ?? null), key, true)), name);
+    const ostk = (c0.get("act-stack") ?? null);
+    const [c1, pf] = xctGetParsed(mapPut(mapPut(mapPut(c0, "nctx", mapPut((c0.get("nctx") ?? null), name, al_wrap((n + 1n)))), "inprog", mapPut((c0.get("inprog") ?? null), key, true)), "act-stack", cons(name, ostk)), name);
     if (stringp(pf)) {
-      return [mapPut(xctViol(mapPut(c1, "check", true), ("[A] unparsable AIR-L function " + pf)), "check", (c1.get("check") ?? null)), xctTop()];
+      return [mapPut(mapPut(xctViol(mapPut(c1, "check", true), ("[A] unparsable AIR-L function " + pf)), "check", (c1.get("check") ?? null)), "act-stack", ostk), xctTop()];
     } else {
-      const [c2, r] = xctRunFn(c1, pf, avs);
+      const [c2, r, rdi, rdz] = xctRunFnDi(c1, pf, avs, inDi);
+      const sum_2 = ((r === null) ? null : [r, rdi, rdz]);
       const old = ((c2.get("memo") ?? null).get(key) ?? null);
-      const c3 = (
-        ((c2.get("memo") ?? null).has(key) && al_equal(xctSer(old), xctSer(r)))
-          ? c2
-          : mapPut(c2, "mchg", true)
+      const same = (
+        (c2.get("memo") ?? null).has(key)
+          ? (
+            ((old === null) || (sum_2 === null))
+              ? (al_bool((old === null)) && al_bool((sum_2 === null)))
+              : (
+                al_equal(xctSer(nth(0n, old)), xctSer(nth(0n, sum_2))) &&
+                (
+                  al_equal(xctDiSer(nth(1n, old)), xctDiSer(nth(1n, sum_2))) &&
+                  al_equal(xctDiSer(nth(2n, old)), xctDiSer(nth(2n, sum_2)))
+                )
+              )
+          )
+          : null
       );
-      return [mapPut(mapPut(mapPut(c3, "memo", mapPut((c3.get("memo") ?? null), key, r)), "rdone", mapPut((c3.get("rdone") ?? null), key, true)), "inprog", mapDel((c3.get("inprog") ?? null), key)), r];
+      const c3 = (al_truthy(same) ? c2 : mapPut(c2, "mchg", true));
+      const c4 = mapPut(mapPut(mapPut(mapPut(c3, "memo", mapPut((c3.get("memo") ?? null), key, sum_2)), "rdone", mapPut((c3.get("rdone") ?? null), key, true)), "inprog", mapDel((c3.get("inprog") ?? null), key)), "act-stack", ostk);
+      return xctApplyCallSum(c4, sum_2, dst);
     }
   }
 }
@@ -5196,8 +5550,8 @@ function xctCallFn(c, name, avs0) {
 /** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} avs @param {bigint} n @returns {XaiCfgMap} */
 function xctRounds(c, name, avs, n) {
   const sv = al_map_get_or(c, "sver", 0n);
-  const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c, "viol", null), "vseen", new Map()), "rdone", new Map()), "mchg", null), "inprog", new Map()), "nctx", new Map());
-  const [c2, r] = xctCallFn(c1, name, avs);
+  const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c, "viol", null), "vseen", new Map()), "rdone", new Map()), "mchg", null), "inprog", new Map()), "nctx", new Map()), "act-stack", null);
+  const [c2, r] = xctCallFn(c1, name, avs, "");
   if (((!(al_truthy((c2.get("mchg") ?? null)))) && (sv === al_map_get_or(c2, "sver", 0n)))) {
     return xctNoretCheck(c2, ("[A] " + name), r);
   } else if ((n > 40n)) {
@@ -5227,11 +5581,11 @@ function xctNoretCheck(c, who, r) {
 }
 
 /**
- * Level A entry point: check function want (str or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
- * Returns (values ok-p message violations resolved-name).
+ * Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
+ * `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
  */
-/** @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass */
-function xctCheckAir(lmod, want0, idxs, ovr, declass) {
+/** @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass @param {boolean} rtMode */
+function xctCheckAirOpts(lmod, want0, idxs, ovr, declass, rtMode) {
   const exactP = pairp(want0);
   const want = (pairp(want0) ? tail(want0) : want0);
   const [ok, fns, names, err] = xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null);
@@ -5261,11 +5615,20 @@ function xctCheckAir(lmod, want0, idxs, ovr, declass) {
       if (al_truthy(bad)) {
         return [null, (name + ": secret parameter index out of range (arity " + al_str(xavListLen(kinds)) + ")"), null, name];
       } else {
-        const [c0, avs] = xctEntryArgsLoop(mapPut(mapPut(xctNewCtx(declass), "fns", fns), "pfs", new Map()), kinds, 0n, idxs, ovr, null);
+        const [c0, avs] = xctEntryArgsLoop(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "rt-mode", rtMode), "fns", fns), "pfs", new Map()), "rec-fns", xctPrecomputeRecFns(fns, rtMode)), kinds, 0n, idxs, ovr, null);
         const viols = reverse(((xctRounds(c0, name, avs, 0n)).get("viol") ?? null));
         return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols, name];
       }
     }
   }
+}
+
+/**
+ * Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
+ * Returns (values ok-p message violations resolved-name).
+ */
+/** @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass */
+function xctCheckAir(lmod, want0, idxs, ovr, declass) {
+  return xctCheckAirOpts(lmod, want0, idxs, ovr, declass, null);
 }
 

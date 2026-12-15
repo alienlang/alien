@@ -48,16 +48,7 @@ func xaAirRtW1dHmacInitRawRoutine() any {
 		[]any{
 			[]any{alSym("scratch"), alSym("ptr"), []any{alSym("alloca"), 128}},
 			[]any{alSym("opad"), alSym("ptr"), []any{alSym("ptr+"), alSym("scratch"), 64}},
-			[]any{
-				alSym("shani"),
-				alSym("i64"),
-				[]any{
-					alSym("load"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-					0,
-				},
-			},
+			[]any{alSym("shani"), alSym("i64"), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}},
 		},
 		[]any{
 			alSym("if"),
@@ -598,16 +589,7 @@ func xaAirRtW1dHmacMacRawRoutine() any {
 			[]any{alSym("scratch"), alSym("ptr"), []any{alSym("alloca"), 160}},
 			[]any{alSym("mblk"), alSym("ptr"), []any{alSym("ptr+"), alSym("scratch"), 32}},
 			[]any{alSym("sptr"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("stp")}},
-			[]any{
-				alSym("shani"),
-				alSym("i64"),
-				[]any{
-					alSym("load"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-					0,
-				},
-			},
+			[]any{alSym("shani"), alSym("i64"), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}},
 			[]any{alSym("pos"), alSym("i64"), 0},
 		},
 		[]any{
@@ -1239,16 +1221,7 @@ func xaAirRtW1dSha256MidstateRoutines() any {
 						alSym("ptr"),
 						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("out_obj"), 16}},
 					},
-					[]any{
-						alSym("shani"),
-						alSym("i64"),
-						[]any{
-							alSym("load"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-							0,
-						},
-					},
+					[]any{alSym("shani"), alSym("i64"), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}},
 				},
 				[]any{
 					alSym("vstore"),
@@ -1443,16 +1416,7 @@ func xaAirRtW1dSha256FromMidRawRoutine() any {
 				[]any{alSym("shl"), []any{alSym("+"), alSym("pfx"), alSym("tot_tail")}, 3},
 			},
 		},
-		[]any{
-			alSym("shani"),
-			alSym("i64"),
-			[]any{
-				alSym("load"),
-				alSym("i64"),
-				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-				0,
-			},
-		},
+		[]any{alSym("shani"), alSym("i64"), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}},
 		[]any{alSym("wipe_n"), alSym("i64"), 96},
 	}, []any{
 		alSym("store"),

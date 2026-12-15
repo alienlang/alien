@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xcl_ab/3, xcl_asx/2, xcl_az/1, xcl_avk/1, xcl_a4/3, xcl_a64_dec/4, xcl_a64_br/2, xcl_a64_dpi/1, xcl_a64_dpr/1, xcl_a64_dpr2/4, xcl_als/5, xcl_als_wl/3, xcl_a64_ls/1, xcl_a64_simd/1, xcl_a64_3same/4, xcl_a64_copy/3, xcl_a64_modimm/2, xcl_unit_cases/0, xcl_errs_has/2, xcl_selftest_loop/2, xcl_selftest/0]).
 
@@ -85,7 +85,13 @@ xcl_a64_br(W, Addr) ->
                                             true -> 3;
                                             false -> case (Cc =:= 8) of
                                                 true -> 4;
-                                                false -> 0
+                                                false -> case (Cc =:= 0) of
+                                                    true -> 5;
+                                                    false -> case (Cc =:= 1) of
+                                                        true -> 6;
+                                                        false -> 0
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -111,17 +117,21 @@ xcl_a64_br(W, Addr) ->
                             end))
                         );
                         false -> case (((W band 2113929216) =:= 905969664) andalso (not ((W band 31) =:= 31))) of
-                            true -> xcl_ins(
-                                4,
-                                4,
-                                nil,
-                                [(W band 31)],
-                                nil,
-                                al_wrap((Addr + al_wrap((4 * xcl_asx(xcl_ab(W, 5, 14), 14))))),
-                                "tbz/tbnz"
+                            true -> vec_set(
+                                xcl_ins(
+                                    4,
+                                    4,
+                                    nil,
+                                    [(W band 31)],
+                                    nil,
+                                    al_wrap((Addr + al_wrap((4 * xcl_asx(xcl_ab(W, 5, 14), 14))))),
+                                    "tbz/tbnz"
+                                ),
+                                9,
+                                al_wrap((14 + xcl_ab(W, 24, 1)))
                             );
                             false -> case ((W band 4227858432) =:= 2483027968) of
-                                true -> xcl_bad(4, "bl (leaves must not call out)");
+                                true -> xcl_ins(4, 18, nil, nil, nil, al_wrap((Addr + al_wrap((4 * xcl_asx(xcl_ab(W, 0, 26), 26))))), "bl");
                                 false -> xcl_bad(4, ("unmodeled branch/system word 0x" ++ xcl_hex(W)))
                             end
                         end
@@ -139,7 +149,18 @@ xcl_a64_dpi(W) ->
     K = xcl_ab(W, 23, 3),
     S = (xcl_ab(W, 29, 1) =:= 1),
     case (K < 2) of
-        true -> xcl_ins(4, 12, xcl_az(Rd), nil, al_vec([-2, -1, 0, 0, 0, 1]), -1, "adr");
+        true -> xcl_ins(
+            4,
+            12,
+            xcl_az(Rd),
+            nil,
+            al_vec([-2, -1, 0, 0, 0, 1]),
+            -1,
+            case (xcl_ab(W, 31, 1) =:= 1) of
+                true -> "adrp";
+                false -> "adr"
+            end
+        );
         false -> case (K =:= 2) of
             true -> Imm = al_wrap((xcl_ab(W, 10, 12) bsl (case (xcl_ab(W, 22, 1) =:= 1) of
     true -> 12;
@@ -439,9 +460,12 @@ xcl_als(Ld, Keys, Mem, Txt, Sx) ->
         true -> xcl_ins(4, 0, Keys, nil, Mem, -1, Txt);
         false -> case al_truthy(Ld) of
             true -> xcl_ins(4, 1, Keys, nil, Mem, -1, Txt);
-            false -> case (xav_list_len(Keys) =:= 1) of
-                true -> xcl_ins(4, 1, nil, Keys, Mem, -1, Txt);
-                false -> xcl_ins(4, 0, nil, Keys, Mem, -1, Txt)
+            false -> case (Keys =:= nil orelse Keys =:= []) of
+                true -> vec_set(xcl_ins(4, 2, nil, nil, Mem, -1, Txt), 9, 0);
+                false -> case (xav_list_len(Keys) =:= 1) of
+                    true -> xcl_ins(4, 1, nil, Keys, Mem, -1, Txt);
+                    false -> xcl_ins(4, 0, nil, Keys, Mem, -1, Txt)
+                end
             end
         end
     end.
@@ -473,8 +497,9 @@ xcl_als_wl(Size, V, Opc) ->
         end
     end.
 
-%% Loads and stores: unsigned offset, unscaled immediate and register offset single registers, and signed-offset
-%% pairs; literal loads, writeback forms, exclusives and structure loads fail closed.
+%% Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
+%% pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
+%% (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
 % -spec xcl_a64_ls(integer()) -> any().
 xcl_a64_ls(W) ->
     Rt = (W band 31),
@@ -490,138 +515,202 @@ xcl_a64_ls(W) ->
         true -> nil;
         false -> [Key]
     end,
-    case ((W band 989855744) =:= 402653184) of
-        true -> xcl_bad(4, "pc-relative literal load (inline data in .text)");
-        false -> case ((W band 989855744) =:= 956301312) of
-            true -> Wl = xcl_als_wl(Size, V, Opc),
-            case (Wl =:= nil orelse Wl =:= []) of
-                true -> xcl_bad(4, "unmodeled load/store");
-                false ->
-                    xcl_als(
-                        al_at(Wl, 1),
-                        Keys,
-                        al_vec([
-                            Rn,
-                            -1,
-                            al_wrap((xcl_ab(W, 10, 12) * al_at(Wl, 0))),
-                            al_at(Wl, 0),
-                            case al_truthy(al_at(Wl, 1)) of
-                                true -> 1;
-                                false -> 2
-                            end,
-                            1
-                        ]),
-                        "ldr/str",
-                        al_at(Wl, 2)
-                    )
-            end;
-            false -> case ((W band 991952896) =:= 939524096) of
-                true -> Wl_1 = xcl_als_wl(Size, V, Opc),
-                M = xcl_ab(W, 10, 2),
-                case ((Wl_1 =:= nil orelse Wl_1 =:= []) orelse (not (M =:= 0))) of
-                    true -> xcl_bad(4, "unmodeled load/store (writeback or unprivileged)");
-                    false ->
-                        xcl_als(
-                            al_at(Wl_1, 1),
-                            Keys,
-                            al_vec([
-                                Rn,
-                                -1,
-                                xcl_asx(xcl_ab(W, 12, 9), 9),
-                                al_at(Wl_1, 0),
-                                case al_truthy(al_at(Wl_1, 1)) of
-                                    true -> 1;
-                                    false -> 2
-                                end,
-                                1
-                            ]),
-                            "ldur/stur",
-                            al_at(Wl_1, 2)
-                        )
-                end;
-                false -> case ((W band 991955968) =:= 941623296) of
-                    true -> Wl_2 = xcl_als_wl(Size, V, Opc),
-                    Rm = xcl_ab(W, 16, 5),
-                    Opt = xcl_ab(W, 13, 3),
-                    case ((Wl_2 =:= nil orelse Wl_2 =:= []) orelse
-                        (Rm =:= 31) orelse
-                        (not ((Opt =:= 2) orelse (Opt =:= 3)))) of
-                        true -> xcl_bad(4, "unmodeled register-offset load/store (only uxtw/lsl index)");
-                        false ->
-                            xcl_als(
-                                al_at(Wl_2, 1),
-                                Keys,
-                                al_vec([
-                                    Rn,
-                                    Rm,
-                                    0,
-                                    al_at(Wl_2, 0),
-                                    case al_truthy(al_at(Wl_2, 1)) of
-                                        true -> 1;
-                                        false -> 2
-                                    end,
-                                    case (xcl_ab(W, 12, 1) =:= 1) of
-                                        true -> al_at(Wl_2, 0);
-                                        false -> 1
-                                    end
-                                ]),
-                                "ldr/str reg",
-                                al_at(Wl_2, 2)
-                            )
-                    end;
-                    false -> case ((W band 973078528) =:= 671088640) of
-                        true -> M_1 = xcl_ab(W, 23, 2),
-                        Ld = (xcl_ab(W, 22, 1) =:= 1),
-                        O2 = xcl_ab(W, 30, 2),
-                        Wd = case (V =:= 1) of
-                            true -> al_wrap((4 bsl (O2 band 63)));
-                            false -> case (O2 =:= 2) of
-                                true -> 8;
-                                false -> 4
-                            end
-                        end,
-                        Rt2 = xcl_ab(W, 10, 5),
-                        K2 = case (V =:= 1) of
-                            true -> xcl_avk(Rt2);
-                            false -> Rt2
-                        end,
-                        Ks = xav_append_fast(
-                            Keys,
-                            case ((V =:= 0) andalso (Rt2 =:= 31)) of
-                                true -> nil;
-                                false -> [K2]
-                            end
-                        ),
-                        case ((M_1 =:= 1) orelse (M_1 =:= 3) orelse (O2 =:= 3) orelse ((V =:= 0) andalso (O2 =:= 1))) of
-                            true -> xcl_bad(4, "unmodeled load/store pair (writeback)");
+    case (((W band 1073740800) =:= 148896768) andalso ((Size =:= 0) orelse (Size =:= 3))) of
+        true -> xcl_ins(4, 24, Keys, nil, al_vec([Rn, -1, 0, al_wrap((1 bsl (Size band 63))), 1, 1]), -1, "ldar");
+        false -> case ((W band 4294966272) =:= 3361733632) of
+            true -> xcl_ins(4, 23, Keys, [Rn], nil, -1, "ldaxr");
+            false -> case ((W band 4292934656) =:= 3355507712) of
+                true -> xcl_ins(4, 23, xcl_az(xcl_ab(W, 16, 5)), al_cons(Rn, Keys), nil, -1, "stlxr");
+                false -> case ((W band 989855744) =:= 402653184) of
+                    true -> xcl_bad(4, "pc-relative literal load (inline data in .text)");
+                    false -> case ((W band 989855744) =:= 956301312) of
+                        true -> Wl = xcl_als_wl(Size, V, Opc),
+                        case (Wl =:= nil orelse Wl =:= []) of
+                            true -> xcl_bad(4, "unmodeled load/store");
                             false ->
-                                xcl_ins(
-                                    4,
-                                    0,
-                                    case al_truthy(Ld) of
-                                        true -> Ks;
-                                        false -> nil
-                                    end,
-                                    case al_truthy(Ld) of
-                                        true -> nil;
-                                        false -> Ks
-                                    end,
+                                xcl_als(
+                                    al_at(Wl, 1),
+                                    Keys,
                                     al_vec([
                                         Rn,
                                         -1,
-                                        al_wrap((xcl_asx(xcl_ab(W, 15, 7), 7) * Wd)),
-                                        al_wrap((2 * Wd)),
-                                        case al_truthy(Ld) of
+                                        al_wrap((xcl_ab(W, 10, 12) * al_at(Wl, 0))),
+                                        al_at(Wl, 0),
+                                        case al_truthy(al_at(Wl, 1)) of
                                             true -> 1;
                                             false -> 2
                                         end,
                                         1
                                     ]),
-                                    -1,
-                                    "ldp/stp"
+                                    "ldr/str",
+                                    al_at(Wl, 2)
                                 )
                         end;
-                        false -> xcl_bad(4, ("unmodeled load/store word 0x" ++ xcl_hex(W)))
+                        false -> case ((W band 991952896) =:= 939524096) of
+                            true -> Wl_1 = xcl_als_wl(Size, V, Opc),
+                            M = xcl_ab(W, 10, 2),
+                            case ((Wl_1 =:= nil orelse Wl_1 =:= []) orelse (not (M =:= 0))) of
+                                true -> xcl_bad(4, "unmodeled load/store (writeback or unprivileged)");
+                                false ->
+                                    xcl_als(
+                                        al_at(Wl_1, 1),
+                                        Keys,
+                                        al_vec([
+                                            Rn,
+                                            -1,
+                                            xcl_asx(xcl_ab(W, 12, 9), 9),
+                                            al_at(Wl_1, 0),
+                                            case al_truthy(al_at(Wl_1, 1)) of
+                                                true -> 1;
+                                                false -> 2
+                                            end,
+                                            1
+                                        ]),
+                                        "ldur/stur",
+                                        al_at(Wl_1, 2)
+                                    )
+                            end;
+                            false -> case ((W band 991955968) =:= 941623296) of
+                                true -> Wl_2 = xcl_als_wl(Size, V, Opc),
+                                Rm = xcl_ab(W, 16, 5),
+                                Opt = xcl_ab(W, 13, 3),
+                                case ((Wl_2 =:= nil orelse Wl_2 =:= []) orelse
+                                    (Rm =:= 31) orelse
+                                    (not ((Opt =:= 2) orelse (Opt =:= 3)))) of
+                                    true -> xcl_bad(4, "unmodeled register-offset load/store (only uxtw/lsl index)");
+                                    false ->
+                                        xcl_als(
+                                            al_at(Wl_2, 1),
+                                            Keys,
+                                            al_vec([
+                                                Rn,
+                                                Rm,
+                                                0,
+                                                al_at(Wl_2, 0),
+                                                case al_truthy(al_at(Wl_2, 1)) of
+                                                    true -> 1;
+                                                    false -> 2
+                                                end,
+                                                case (xcl_ab(W, 12, 1) =:= 1) of
+                                                    true -> al_at(Wl_2, 0);
+                                                    false -> 1
+                                                end
+                                            ]),
+                                            "ldr/str reg",
+                                            al_at(Wl_2, 2)
+                                        )
+                                end;
+                                false -> case ((W band 973078528) =:= 671088640) of
+                                    true -> M_1 = xcl_ab(W, 23, 2),
+                                    Ld = (xcl_ab(W, 22, 1) =:= 1),
+                                    O2 = xcl_ab(W, 30, 2),
+                                    Wd = case (V =:= 1) of
+                                        true -> al_wrap((4 bsl (O2 band 63)));
+                                        false -> case (O2 =:= 2) of
+                                            true -> 8;
+                                            false -> 4
+                                        end
+                                    end,
+                                    Rt2 = xcl_ab(W, 10, 5),
+                                    K2 = case (V =:= 1) of
+                                        true -> xcl_avk(Rt2);
+                                        false -> Rt2
+                                    end,
+                                    Ks = xav_append_fast(
+                                        Keys,
+                                        case ((V =:= 0) andalso (Rt2 =:= 31)) of
+                                            true -> nil;
+                                            false -> [K2]
+                                        end
+                                    ),
+                                    case ((V =:= 0) andalso
+                                        (O2 =:= 2) andalso
+                                        (((M_1 =:= 3) andalso (not al_truthy(Ld))) orelse ((M_1 =:= 1) andalso al_truthy(Ld))) andalso
+                                        (Rn =:= 31)) of
+                                        true -> vec_set(
+                                            vec_set(
+                                                xcl_ins(
+                                                    4,
+                                                    22,
+                                                    case al_truthy(Ld) of
+                                                        true -> Ks;
+                                                        false -> nil
+                                                    end,
+                                                    case al_truthy(Ld) of
+                                                        true -> nil;
+                                                        false -> Ks
+                                                    end,
+                                                    al_vec([
+                                                        Rn,
+                                                        -1,
+                                                        0,
+                                                        16,
+                                                        case al_truthy(Ld) of
+                                                            true -> 1;
+                                                            false -> 2
+                                                        end,
+                                                        1
+                                                    ]),
+                                                    -1,
+                                                    "ldp/stp-wb"
+                                                ),
+                                                9,
+                                                al_wrap((xcl_asx(xcl_ab(W, 15, 7), 7) * Wd))
+                                            ),
+                                            10,
+                                            al_vec([Rt, Rt2])
+                                        );
+                                        false -> case ((M_1 =:= 1) orelse (M_1 =:= 3) orelse (O2 =:= 3) orelse ((V =:= 0) andalso (O2 =:= 1))) of
+                                            true -> xcl_bad(4, "unmodeled load/store pair (writeback)");
+                                            false -> Ins = xcl_ins(
+                                                4,
+                                                0,
+                                                case al_truthy(Ld) of
+                                                    true -> Ks;
+                                                    false -> nil
+                                                end,
+                                                case al_truthy(Ld) of
+                                                    true -> nil;
+                                                    false -> Ks
+                                                end,
+                                                al_vec([
+                                                    Rn,
+                                                    -1,
+                                                    al_wrap((xcl_asx(xcl_ab(W, 15, 7), 7) * Wd)),
+                                                    al_wrap((2 * Wd)),
+                                                    case al_truthy(Ld) of
+                                                        true -> 1;
+                                                        false -> 2
+                                                    end,
+                                                    1
+                                                ]),
+                                                -1,
+                                                "ldp/stp"
+                                            ),
+                                            case (Wd =:= 8) of
+                                                true ->
+                                                    vec_set(
+                                                        Ins,
+                                                        10,
+                                                        al_vec([
+                                                            case ((V =:= 0) andalso (Rt =:= 31)) of
+                                                                true -> -1;
+                                                                false -> Key
+                                                            end,
+                                                            case ((V =:= 0) andalso (Rt2 =:= 31)) of
+                                                                true -> -1;
+                                                                false -> K2
+                                                            end
+                                                        ])
+                                                    );
+                                                false -> Ins
+                                            end
+                                        end
+                                    end;
+                                    false -> xcl_bad(4, ("unmodeled load/store word 0x" ++ xcl_hex(W)))
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -1166,6 +1255,33 @@ xcl_selftest_loop(Cases, N) ->
             end
     end.
 
+%% Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
+% local
+% -spec xcl_shim_r3_selftest_ok_p() -> boolean().
+xcl_shim_r3_selftest_ok_p() ->
+    St0 = xcl_cput(
+        xcl_init_st(
+            31,
+            [al_cons(28, 11), al_cons(9, xcl_spv(-256, -256)), al_cons(31, xcl_spv(-512, -512))]
+        ),
+        -3,
+        xcl_spv(-256, -256)
+    ),
+    StNo = xcl_cput(St0, -3, xcl_spv(-448, -448)),
+    Cx = al_put(al_put(al_put(#{}, "arch", "aarch64"), "pol", al_vec([6, 0, nil])), "av", xcl_av("aarch64", 6)),
+    InsTc = vec_set(xcl_ins(4, 18, nil, nil, nil, 0, "bl"), 10, 'tc-save'),
+    ROv = xcl_shim_step_call(St0, InsTc, Cx),
+    RNo = xcl_shim_step_call(StNo, InsTc, Cx),
+    (al_null(al_cdr(ROv)) andalso
+        (not maps:is_key(-3, al_at(al_car(ROv), 1))) andalso
+        al_null(al_cdr(RNo)) andalso
+        (al_map_get_or(al_at(al_car(RNo), 1), -3, -1) =:= xcl_spv(-448, -448)) andalso
+        (xcl_addi_v_ex(xcl_tcb_hi_with_off(8192), 512, 8) =:= 19) andalso
+        (xcl_addi_v_ex(xcl_tcb_hi_with_off(65536), 1088, 8) =:= 19) andalso
+        (not (xcl_addi_v_ex(xcl_tcb_hi_with_off(4096), 512, 8) =:= 19)) andalso
+        (not (xcl_addi_v_ex(xcl_tcb_hi_with_off(8192), 1088, 8) =:= 19)) andalso
+        (not (xcl_addi_v_ex(51, 512, 8) =:= 19))).
+
 %% Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 xcl_selftest() ->
     JtblOk = ((xcb_digits("1152921504606846975", 0, 0) =:= 1152921504606846975) andalso
@@ -1176,7 +1292,10 @@ xcl_selftest() ->
         true -> al_cons(nil, "xcb-digits 61-bit overflow wraparound regression");
         false -> case (not al_truthy(xcb_coord_selftest_ok_p())) of
             true -> al_cons(nil, "xcb 61-bit checked stack-coordinate regression");
-            false -> xcl_selftest_loop(xcl_unit_cases(), 0)
+            false -> case (not al_truthy(xcl_shim_r3_selftest_ok_p())) of
+                true -> al_cons(nil, "xcl shim R3 tc-save token / CATCH_REC offset regression");
+                false -> xcl_selftest_loop(xcl_unit_cases(), 0)
+            end
         end
     end.
 
@@ -1200,6 +1319,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

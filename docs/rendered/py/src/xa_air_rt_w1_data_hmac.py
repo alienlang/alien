@@ -45,11 +45,7 @@ def xa_air_rt_w1d_hmac_init_raw_routine():
         [
             [sym("scratch"), sym("ptr"), [sym("alloca"), 128]],
             [sym("opad"), sym("ptr"), [sym("ptr+"), sym("scratch"), 64]],
-            [
-                sym("shani"),
-                sym("i64"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0]
-            ]
+            [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]]
         ],
         [
             sym("if"),
@@ -349,11 +345,7 @@ def xa_air_rt_w1d_hmac_mac_raw_routine():
             [sym("scratch"), sym("ptr"), [sym("alloca"), 160]],
             [sym("mblk"), sym("ptr"), [sym("ptr+"), sym("scratch"), 32]],
             [sym("sptr"), sym("ptr"), [sym("i64->ptr"), sym("stp")]],
-            [
-                sym("shani"),
-                sym("i64"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0]
-            ],
+            [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]],
             [sym("pos"), sym("i64"), 0]
         ],
         [
@@ -837,11 +829,7 @@ def xa_air_rt_w1d_sha256_midstate_routines():
                 [
                     [sym("h0p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]]]],
                     [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("out_obj"), 16]]],
-                    [
-                        sym("shani"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0]
-                    ]
+                    [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]]
                 ],
                 [
                     sym("vstore"),
@@ -987,11 +975,7 @@ def xa_air_rt_w1d_sha256_from_mid_raw_routine():
             sym("i64"),
             [sym("bswap64"), [sym("shl"), [sym("+"), sym("pfx"), sym("tot_tail")], 3]]
         ],
-        [
-            sym("shani"),
-            sym("i64"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0]
-        ],
+        [sym("shani"), sym("i64"), [sym("call"), "rt_w1d_sha256_hw_flag"]],
         [sym("wipe_n"), sym("i64"), 96]
     ], [sym("store"), sym("i64"), sym("scratch"), 0, [sym("load"), sym("i64"), sym("sptr"), 0]], [sym("store"), sym("i64"), sym("scratch"), 8, [sym("load"), sym("i64"), sym("sptr"), 8]], [sym("store"), sym("i64"), sym("scratch"), 16, [sym("load"), sym("i64"), sym("sptr"), 16]], [sym("store"), sym("i64"), sym("scratch"), 24, [sym("load"), sym("i64"), sym("sptr"), 24]], [
         sym("if"),

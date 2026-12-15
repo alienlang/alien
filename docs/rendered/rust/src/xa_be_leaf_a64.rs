@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 96 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2748,6 +2748,24 @@ pub fn xa_be_a64_leaf_u_assemble(c_sym: Val, ps: Val, r: Val, tags: Val, stk_cls
     }
 }
 
+/// Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+// local
+fn xa_be_a64_leaf_entry_guards(c_sym: Val, slow: Val) -> Val {
+    vec![
+        vec![sym("cbnz"), 9, slow],
+        vec![sym("ldar-b"), 9, 9],
+        vec![sym("adr-lbl"), 9, "rt_lib_init_errbuf"],
+        vec![sym("cbnz"), 9, slow],
+        vec![sym("ldar-x"), 9, 9],
+        vec![sym("adr-lbl"), 9, "rt_lib_err_active"],
+        vec![sym("bcond"), "ne", slow],
+        vec![sym("cmp-i"), 9, 1],
+        vec![sym("ldar-x"), 9, 9],
+        vec![sym("adr-lbl"), 9, "rt_lib_init_state"],
+        vec![sym("lbl"), c_sym]
+    ]
+}
+
 /// Three-symbol AArch64 leaf (Section 3.6): `c-sym` (acquire loads of the lifecycle globals and the per-tag entry
 /// checks branching to `xa_lf_slow_<c-sym>` before touching any argument register; Tier 1 then packs), the fast body,
 /// and the general trampoline relabelled `xa_lf_slow_<c-sym>`.
@@ -2756,19 +2774,7 @@ pub fn xa_be_a64_leaf_emit_tramp3(c_sym: Val, params0: Val, cl: Val, general: Va
     let stk_cls = (if (cl.len() > 5) { cl[5] } else { None });
     let params = xa_be_leaf_entry_params(params0, tags);
     let slow = xa_be_leaf_slow_lbl(c_sym);
-    let guards = {
-        let __th_1 = vec![vec![sym("lbl"), c_sym]];
-        let __th_2 = cons(vec![sym("adr-lbl"), 9, "rt_lib_init_state"], __th_1);
-        let __th_3 = cons(vec![sym("ldar-x"), 9, 9], __th_2);
-        let __th_4 = cons(vec![sym("cmp-i"), 9, 1], __th_3);
-        let __th_5 = cons(vec![sym("bcond"), "ne", slow], __th_4);
-        let __th_6 = cons(vec![sym("adr-lbl"), 9, "rt_lib_err_active"], __th_5);
-        let __th_7 = cons(vec![sym("ldar-x"), 9, 9], __th_6);
-        let __th_8 = cons(vec![sym("cbnz"), 9, slow], __th_7);
-        let __th_9 = cons(vec![sym("adr-lbl"), 9, "rt_lib_init_errbuf"], __th_8);
-        let __th_10 = cons(vec![sym("ldar-b"), 9, 9], __th_9);
-        cons(vec![sym("cbnz"), 9, slow], __th_10)
-    };
+    let guards = xa_be_a64_leaf_entry_guards(c_sym, slow);
     let chk = if (!stk_cls.is_none()) {
         xa_be_a64_leaf_check_cls(stk_cls, tags, slow, guards)
     } else {
@@ -2778,17 +2784,64 @@ pub fn xa_be_a64_leaf_emit_tramp3(c_sym: Val, params0: Val, cl: Val, general: Va
     xa_rev_prepend(entry, xa_append_fast(cl[1], cons(vec![sym("lbl"), slow], tail(general))))
 }
 
+/// Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
+// local
+fn xa_be_a64_leaf_zc_tramp_try(d: Val, flbl: Val, idx: Val, general: Val) -> Val {
+    let m = xa_be_leaf_zc_crypto_match(d, flbl, idx);
+    if m.is_none() {
+        general
+    } else {
+        let c_sym = xa_ffi_exp_c_sym(d);
+        let slow = xa_be_leaf_slow_lbl(c_sym);
+        let fast = if (tail(m) <= 6) {
+            vec![vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)], vec![sym("b"), head(m)]]
+        } else {
+            {
+                let fd = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, None, None, 96, None);
+                cons(
+                    vec![sym("lbl"), xa_be_leaf_fast_lbl(c_sym)],
+                    xa_append_fast(
+                        xa_be_a64_leaf_prologue(fd),
+                        xa_append_fast(
+                            vec![
+                                vec![sym("stp-off"), 0, 1, 31, 0],
+                                vec![sym("stp-off"), 2, 3, 31, 2],
+                                vec![sym("stp-off"), 4, 5, 31, 4],
+                                vec![sym("stp-off"), 6, 7, 31, 6],
+                                vec![sym("ldp-off"), 9, 10, 29, 2],
+                                vec![sym("ldp-off"), 11, 12, 29, 4],
+                                vec![sym("stp-off"), 9, 10, 31, 8],
+                                vec![sym("stp-off"), 11, 12, 31, 10],
+                                vec![sym("mov-rr"), 0, 31],
+                                vec![sym("bl"), head(m)]
+                            ],
+                            xa_be_a64_leaf_epilogue(fd, vec![sym("ret")])
+                        )
+                    )
+                )
+            }
+        };
+        xa_rev_prepend(
+            xa_be_a64_leaf_entry_guards(c_sym, slow),
+            xa_append_fast(fast, cons(vec![sym("lbl"), slow], tail(general)))
+        )
+    }
+}
+
 /// Target-aware AArch64 leaf dispatcher (Wave 4A-3: passes td to `xa-be-a64-classify-args` for Apple packed slots).
 pub fn xa_be_a64_leaf_tramp3_try_td(d: Val, flbl: Val, idx: Val, general: Val, td: Val) -> Val {
+    let ok = (pairp(general) && (head(general) == vec![sym("lbl"), xa_ffi_exp_c_sym(d)]));
     let u = if (pairp(general) && (head(general) == vec![sym("lbl"), xa_ffi_exp_c_sym(d)])) {
         xa_be_a64_leaf_u_try_td(d, flbl, idx, td)
     } else {
         None
     };
-    if u.is_none() {
-        general
-    } else {
+    if (!u.is_none()) {
         xa_be_a64_leaf_emit_tramp3(xa_ffi_exp_c_sym(d), xa_ffi_exp_params(d), u, general)
+    } else if al_truthy(&(ok)) {
+        xa_be_a64_leaf_zc_tramp_try(d, flbl, idx, general)
+    } else {
+        general
     }
 }
 

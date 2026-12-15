@@ -362,7 +362,7 @@ fun xaAirOptHRtProvenFact(rtn: Any?): Any? {
             xaWordRtKind(rtn) == "string" -> {
                 return listOf("kind", "string")
             }
-            xaWordRtFixresP(rtn) != null -> {
+            (xaWordRtFixresP(rtn) != null || xaWordRtZcFfiP(rtn) != null) -> {
                 return "fix"
             }
             xaWordNttRtP(rtn) != null -> {
