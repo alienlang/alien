@@ -575,6 +575,25 @@
   (let ((p0 (xa-kv-pos k tbl)))
     (if (fx< p0 0) -1 (xa-kv-uint-loop tbl p0 0))))
 
+;; Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+(def- xa-set-find (k tbl (kl i64) (tl i64) (p i64))
+  (let ((i (string-find tbl k p)))
+    (cond
+      ((fx< i 0) nil)
+      ((and (fx> i 0) (fx= (char-code-at tbl (fx- i 1)) 32)
+            (fx< (fx+ i kl) tl) (fx= (char-code-at tbl (fx+ i kl)) 32))
+       t)
+      (t (xa-set-find k tbl kl tl (fx+ i 1))))))
+
+;; Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+(def xa-set-has (k tbl)
+  (if (not (stringp k))
+    nil
+    (let ((kl (len k)))
+      (if (or (fx= kl 0) (fx>= (string-find k " " 0) 0))
+        nil
+        (xa-set-find k tbl kl (len tbl) 1)))))
+
 ;; Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 (def- xa-bi-tbl (name tbl)
   (if (or (not (stringp name)) (fx= (len name) 0) (fx>= (string-find name " " 0) 0) (fx>= (string-find name ":" 0) 0))
