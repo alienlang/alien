@@ -1924,6 +1924,383 @@
         (xav-fs-test-target-and-root-binding rt-a rt-b)
         (xav-fs-test-cli-guards))))
 
+;; Build a 2-fn AIR+MIR dump testing `l.select` GFP fixnum-return propagation in A64-MIR-GC (`mode`: `'pos`, `'neg-param`, `'neg-nil`).
+(def- xav-a64-gfp-gc-lsel-dump ((fname str) (mode sym)) -> list
+  (let* ((cnm (cat fname "_cal"))
+         (cins (list (list 'lbl cnm) '(movz 2 8 0) (if (eq mode 'neg-nil) '(movz 3 7 0) '(movz 3 16 0)) '(cmp-i 1 0)
+                 (if (eq mode 'neg-param) '(csel 0 2 0 "ne") '(csel 0 2 3 "ne"))
+                 '(ret)))
+         (minss (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                  '(mov-rr 19 0) (list 'bl cnm) '(mov-rr 21 0) '(add-i 21 21 8)
+                  '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                  '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+         (sel-ins (cond
+                    ((eq mode 'neg-param) '(= (r val) (l.select c a p)))
+                    ((eq mode 'neg-nil) '(= (r val) (l.select c nv a)))
+                    (t '(= (r val) (l.select c a b))))))
+    (list 'xa-air-a64-mir-dump "a64-gfp-lsel" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol cnm) '((p val) (c b1)) '-> '(val) '(attrs)
+          (list 'block 'entry '((p val) (c b1))
+            '(= (a val) (h.const (i 1)) (facts fix))
+            '(= (b val) (h.const (i 2)) (facts fix))
+            '(= (nv val) (h.const nil) (facts (tag 7)))
+            sel-ins '(ret r)))
+        (list 'func (string-to-symbol fname) '((x val) (c b1)) '-> '(val) '(attrs)
+          (list 'block 'entry '((x val) (c b1))
+            (list '= '(r0 val) (list 'call (list 'sym (string-to-symbol cnm)) 'x 'c))
+            '(= (k val) (call.rt (sym rt_b_cons) x r0))
+            '(ret k))))
+      (list (list cnm 0 16 t cins) (list fname 3 48 t minss)))))
+
+;; Build a 2-fn AIR+MIR dump testing entry-dominator fixnum trap-guard GFP propagation in A64-MIR-GC (`mode`: `'pos`, `'neg-notrap`, `'neg-hdl`, `'neg-pol`, `'neg-k2`, `'neg-m3`).
+(def- xav-a64-gfp-gc-guard-dump ((fname str) (mode sym)) -> list
+  (let* ((cnm (cat fname "_cal"))
+         (cins (list (list 'lbl cnm) '(and-bm 2 0 0 2) '(cmp-i 2 2) '(bcond "ne" ".Lt1")
+                 '(and-bm 2 1 0 2) '(cbnz 2 ".Lt2") '(mov-rr 0 1) '(ret)
+                 '(lbl ".Lt1") '(bl "rt_err_type") '(brk 0)
+                 '(lbl ".Lt2") '(bl "rt_err_type") '(brk 0)))
+         (minss (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                  '(mov-rr 19 0) (list 'bl cnm) '(mov-rr 21 0) '(add-i 21 21 8)
+                  '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                  '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+         (cmp-op (if (eq mode 'neg-pol) 'l.ne 'l.eq))
+         (mask-k (if (eq mode 'neg-m3) '(i 3) '(i 7)))
+         (cmp-k (if (eq mode 'neg-k2) '(i 2) '(i 0)))
+         (t2-blk (if (eq mode 'neg-notrap) '(block t2 () (ret p)) '(block t2 () (attrs cold) (trap (sym i64) p))))
+         (hdl-blks (if (eq mode 'neg-hdl) '((block hdl ((ev val)) (attrs handler) (ret ev))) nil)))
+    (list 'xa-air-a64-mir-dump "a64-gfp-grd" nil
+      (list 'air-module 'm
+        (append
+          (list 'func (string-to-symbol cnm) '((s val) (p val)) '-> '(val) '(attrs)
+            '(block entry ((s val) (p val))
+              (= (b0 i64) (l.val.bits s)) (= (t0 i64) (l.and b0 (i 7))) (= (c0 b1) (l.eq t0 (i 2))) (br c0 lb0 t1))
+            '(block t1 () (attrs cold) (trap (sym type)))
+            (list 'block 'lb0 '()
+              '(= (b1 i64) (l.val.bits p)) (list '= '(m1 i64) (list 'l.and 'b1 mask-k))
+              (list '= '(c1 b1) (list cmp-op 'm1 cmp-k)) '(br c1 ok t2))
+            t2-blk '(block ok () (ret p)))
+          hdl-blks)
+        (list 'func (string-to-symbol fname) '((s val) (p val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((s val) (p val))
+            (list '= '(r0 val) (list 'call (list 'sym (string-to-symbol cnm)) 's 'p))
+            '(= (k val) (call.rt (sym rt_b_cons) s r0))
+            '(ret k))))
+      (list (list cnm 0 16 t cins) (list fname 3 48 t minss)))))
+
+;; Build an AIR-bound `-v2` dump testing PWF tailcall wrapper chain fixnum guard propagation into A-CSP (non-vacuous:
+;; `.Lent` checks `p` via in-place `and-bm` on a raw-slot reload, so only PTW proves `x23` is `tag0`).
+(def- xav-a64-gfp-csp-ptw-dump ((fname str) (mode sym)) -> list
+  (let* ((wnm (cat fname "_pwf"))
+         (wins (list (list 'lbl wnm) '(mov-rr 0 1) '(ret)))
+         (gc-wrap (eq mode 'neg-gc-wrap))
+         (sp-attr (eq mode 'neg-nogc-sp-attr))
+         (sp-pre (eq mode 'neg-sp-before-guard))
+         (sd (if sp-pre 3 0))
+         (minss (append
+                  (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                    '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24) '(stur-x 23 29 -40)
+                    '(mov-rr 19 0) '(mov-rr 23 1) '(stur-x 1 29 -32)
+                    '(ldr-x 2 28 320) '(cmp-i 2 2) '(bcond "eq" ".Lent")
+                    '(mov-rr 0 19) (if gc-wrap '(bl "rt_b_cons") '(bl "rt_w1d_vec_writable")) '(cbz 0 ".Lent")
+                    '(mov-rr 0 19) '(mov-rr 1 23) '(ldur-x 19 29 -16) '(ldur-x 23 29 -40) '(mov-rr 31 29) '(ldp-post 29 30 31 2) (list 'b wnm)
+                    '(lbl ".Lent"))
+                  (if sp-pre '((mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")) nil)
+                  (list '(ldur-x 2 29 -32) '(and-bm 2 2 0 2) (if (eq mode 'neg-pol) '(cbz 2 ".Ltr") '(cbnz 2 ".Ltr"))
+                    '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons") '(add-i 0 23 8)
+                    '(ldur-x 19 29 -16) '(ldur-x 23 29 -40) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                    '(lbl ".Ltr") '(bl "rt_err_type") '(brk 0))))
+         (ow-blk (cond
+                   (gc-wrap '(block ptw_ow () (= (w val) (call.rt (sym rt_b_cons) a a)) (= (wb i64) (l.val.bits w)) (= (c1 b1) (l.ne wb (i 0))) (br c1 ptw_go entry)))
+                   (sp-attr '(block ptw_ow () (= (w i64) (call.rt (sym rt_w1d_vec_writable) a) (attrs safepoint)) (= (c1 b1) (l.ne w (i 0))) (br c1 ptw_go entry)))
+                   (t '(block ptw_ow () (= (w i64) (call.rt (sym rt_w1d_vec_writable) a)) (= (c1 b1) (l.ne w (i 0))) (br c1 ptw_go entry)))))
+         (ent-body (append
+                     (if sp-pre '((= (k0 val) (call.rt (sym rt_b_cons) a a))) nil)
+                     (list '(= (pb i64) (l.val.bits p))
+                       (list '= '(pt i64) (list 'l.and 'pb (if (eq mode 'neg-m3) '(i 3) '(i 7))))
+                       (list '= '(c2 b1) (list (if (eq mode 'neg-pol) 'l.ne 'l.eq) 'pt (if (eq mode 'neg-k2) '(i 2) '(i 0))))
+                       '(br c2 ok tr))))
+         (ent-imap (if sp-pre
+                     '((3 0 main 25 29) (3 1 main 29 29) (3 2 main 29 31) (3 3 main 31 31) (3 4 main 31 32))
+                     '((3 0 main 25 26) (3 1 main 26 28) (3 2 main 28 28) (3 3 main 28 29))))
+         (calls-ls (append
+                     (list 'calls (list 16 '(air 1 0 main) (if (or gc-wrap sp-attr) 1 0)))
+                     (if sp-pre '((28 (air 3 0 main) 1)) nil)
+                     (list (list (fx+ 31 sd) '(air 4 0 main) 1) (list (fx+ 39 sd) '(rt trap) 0)))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-gfp-ptw" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol wnm) '((a val) (p val)) '-> '(val) '(attrs)
+          '(block entry ((a val) (p val)) (ret p)))
+        (list 'func (string-to-symbol fname) '((a val) (p val)) '-> '(val) '(attrs)
+          '(block ptw_sb ((a val) (p val))
+            (= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (c0 b1) (l.ne sb (i 2))) (br c0 ptw_ow entry))
+          ow-blk
+          (list 'block 'ptw_go '() (list 'tailcall (list 'sym (string-to-symbol wnm)) 'a 'p))
+          (cons 'block (cons 'entry (cons '() ent-body)))
+          '(block ok () (= (k val) (call.rt (sym rt_b_cons) a a)) (= (pb2 i64) (l.val.bits p)) (= (b2 i64) (l.add pb2 (i 8))) (= (v val) (l.fix.word b2) (attr tag0 t)) (ret v))
+          '(block tr () (attrs cold) (trap (sym i64) p))))
+      (list
+        (list wnm 0 16 t wins nil
+          (list 'ev 1
+            (list 'csp-v1 0 -1 (list 'imap (list 'fn wnm) '(0 0 main 1 3)) '(def ("a" ((main -2 0)) "x0") ("p" ((main -2 0)) "x1")) '(use) '(calls))
+            (list 'air-fn wnm)
+            '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
+        (list fname 2 64 t minss nil
+          (list 'ev 1
+            (list 'csp-v1 2 7
+              (append (list 'imap (list 'fn fname) '(0 0 main 12 13) '(0 1 main 13 13) '(0 2 main 13 15))
+                (append
+                  (if gc-wrap
+                    '((1 0 main 15 17) (1 1 main 17 17) (1 2 main 17 17) (1 3 main 17 18))
+                    '((1 0 main 15 17) (1 1 main 17 17) (1 2 main 17 18)))
+                  (append '((2 0 main 18 25))
+                    (append ent-imap
+                      (list (list 4 0 'main (fx+ 29 sd) (fx+ 32 sd)) (list 4 1 'main (fx+ 32 sd) (fx+ 32 sd))
+                            (list 4 2 'main (fx+ 32 sd) (fx+ 33 sd)) (list 4 3 'main (fx+ 33 sd) (fx+ 33 sd))
+                            (list 4 4 'main (fx+ 33 sd) (fx+ 38 sd))
+                            (list 5 0 'main (fx+ 38 sd) (fx+ 41 sd)))))))
+              (append '(def ("a" ((main -2 0)) "x19") ("p" ((main -2 0)) "x23") ("pb" ((main -1 0)) "=p") ("pb2" ((main -1 0)) "=p"))
+                (if sp-attr '(("w" ((main 16 0)) "x0")) nil))
+              '(use) calls-ls)
+            (list 'air-fn fname)
+            '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build an AIR-bound `-v2` dump testing in-place `(and-bm 0 0 0 2)` copy refinement in A-CSP (`mode`: `'pos`, `'neg-clob`, `'neg-pol`).
+(def- xav-a64-gfp-csp-inplace-dump ((fname str) (mode sym)) -> list
+  (let* ((clob-p (eq mode 'neg-clob))
+         (pol-p (eq mode 'neg-pol))
+         (d (if clob-p 1 0))
+         (minss (append
+                  (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                    '(movz 16 2 0) '(stp-off 19 16 29 -2) '(stp-off 23 20 29 -4)
+                    '(mov-rr 19 0) '(mov-rr 20 1) '(mov-rr 23 0))
+                  (if clob-p '((mov-rr 23 1)) nil)
+                  (list '(and-bm 0 0 0 2) (if pol-p '(cbz 0 ".Lno") '(cbnz 0 ".Lno"))
+                    '(mov-rr 0 20) '(mov-rr 1 20) '(bl "rt_b_cons") '(add-i 0 23 8)
+                    '(ldp-off 20 19 29 -3) '(ldur-x 23 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                    '(lbl ".Lno") '(movz 0 7 0)
+                    '(ldp-off 20 19 29 -3) '(ldur-x 23 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-gfp-inpl" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol fname) '((n val) (a val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((n val) (a val))
+            '(= (b0 i64) (l.val.bits n)) '(= (t0 i64) (l.and b0 (i 7)))
+            (list '= '(c0 b1) (list (if pol-p 'l.ne 'l.eq) 't0 '(i 0))) '(br c0 ok no))
+          '(block ok () (= (k val) (call.rt (sym rt_b_cons) a a)) (= (b1 i64) (l.val.bits n)) (= (b2 i64) (l.add b1 (i 8))) (= (v val) (l.fix.word b2) (attr tag0 t)) (ret v))
+          '(block no () (= (z val) (h.const nil)) (ret z))))
+      (list
+        (list fname 2 64 t minss nil
+          (list 'ev 1
+            (list 'csp-v1 2 6
+              (list 'imap (list 'fn fname)
+                (list 0 0 'main 9 (fx+ 10 d)) (list 0 1 'main (fx+ 10 d) (fx+ 11 d)) (list 0 2 'main (fx+ 11 d) (fx+ 11 d)) (list 0 3 'main (fx+ 11 d) (fx+ 12 d))
+                (list 1 0 'main (fx+ 12 d) (fx+ 15 d)) (list 1 1 'main (fx+ 15 d) (fx+ 15 d)) (list 1 2 'main (fx+ 15 d) (fx+ 16 d)) (list 1 3 'main (fx+ 16 d) (fx+ 16 d)) (list 1 4 'main (fx+ 16 d) (fx+ 21 d))
+                (list 2 0 'main (fx+ 21 d) (fx+ 23 d)) (list 2 1 'main (fx+ 23 d) (fx+ 28 d)))
+              '(def ("n" ((main -2 0)) "x19") ("a" ((main -2 0)) "x20") ("b0" ((main 9 0)) "x23") ("b1" ((main -1 0)) "=n"))
+              '(use) (list 'calls (list (fx+ 14 d) '(air 1 0 main) 1)))
+            (list 'air-fn fname)
+            '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build an AIR-bound `-v2` dump testing `orr-r 0 23 24` before in-place `(and-bm 0 0 0 2)` refines both `x23` and `x24`.
+(def- xav-a64-gfp-csp-inplace-orr-dump ((fname str)) -> list
+  (let ((minss (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 64)
+                 '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4) '(stp-off 24 23 29 -6)
+                 '(mov-rr 19 0) '(mov-rr 20 1) '(mov-rr 21 2) '(mov-rr 23 0) '(mov-rr 24 1)
+                 '(orr-r 0 23 24) '(and-bm 0 0 0 2) '(cbnz 0 ".Lno")
+                 '(mov-rr 0 21) '(mov-rr 1 21) '(bl "rt_b_cons") '(add-r 0 23 24)
+                 '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(ldp-off 24 23 29 -6) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                 '(lbl ".Lno") '(movz 0 7 0)
+                 '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(ldp-off 24 23 29 -6) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-gfp-iorr" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol fname) '((n val) (m val) (a val)) '-> '(val) '(attrs)
+          '(block entry ((n val) (m val) (a val))
+            (= (b0 i64) (l.val.bits n)) (= (b1 i64) (l.val.bits m)) (= (o0 i64) (l.or b0 b1))
+            (= (t0 i64) (l.and o0 (i 7))) (= (c0 b1) (l.eq t0 (i 0))) (br c0 ok no))
+          '(block ok () (= (k val) (call.rt (sym rt_b_cons) a a)) (= (nb i64) (l.val.bits n)) (= (mb i64) (l.val.bits m)) (= (s0 i64) (l.add nb mb)) (= (v val) (l.fix.word s0) (attr tag0 t)) (ret v))
+          '(block no () (= (z val) (h.const nil)) (ret z))))
+      (list
+        (list fname 3 80 t minss nil
+          (list 'ev 1
+            (list 'csp-v1 3 6
+              (list 'imap (list 'fn fname)
+                '(0 0 main 11 12) '(0 1 main 12 13) '(0 2 main 13 14) '(0 3 main 14 15) '(0 4 main 15 15) '(0 5 main 15 16)
+                '(1 0 main 16 19) '(1 1 main 19 19) '(1 2 main 19 19) '(1 3 main 19 20) '(1 4 main 20 20) '(1 5 main 20 26)
+                '(2 0 main 26 28) '(2 1 main 28 34))
+              '(def ("n" ((main -2 0)) "x19") ("m" ((main -2 0)) "x20") ("a" ((main -2 0)) "x21")
+                    ("b0" ((main 11 0)) "x23") ("b1" ((main 12 0)) "x24") ("nb" ((main -1 0)) "=n") ("mb" ((main -1 0)) "=m"))
+              '(use) '(calls (18 (air 1 0 main) 1)))
+            (list 'air-fn fname)
+            '(tier2-v1 (sig (params val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Positive AArch64 fixtures for `l.select` + entry-guard GFP fixnum returns, PWF wrapper & in-place `and-bm` A-CSP.
+(def xav-a64-pos-gfp-guard-cases () -> list
+  (list
+    (list "a64-pos-gc-lsel-fixret" nil (xav-a64-gfp-gc-lsel-dump "xfn_gfp_ls_p" 'pos))
+    (list "a64-pos-gc-entry-guard-fixret" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_p" 'pos))
+    (list "a64-pos-csp-ptw-guard" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_p" 'pos))
+    (list "a64-pos-csp-inplace-andbm" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_p" 'pos))
+    (list "a64-pos-csp-inplace-orr" nil (xav-a64-gfp-csp-inplace-orr-dump "xfn_gfp_io_p"))))
+
+;; Negative AArch64 fixtures for non-fixnum `l.select` arms, non-trap/handler/wrong-polarity/mask/const guards,
+;; GC/safepoint-attr in PWF wrapper, safepoint before PTW guard, clobbered/inverted in-place `and-bm`, and `x16` live across `.Ltm_*`.
+(def xav-a64-neg-gfp-guard-cases () -> list
+  (list
+    (list "a64-neg-gc-lsel-param-arm" nil (xav-a64-gfp-gc-lsel-dump "xfn_gfp_ls_n1" 'neg-param)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-gc-lsel-nil-arm" nil (xav-a64-gfp-gc-lsel-dump "xfn_gfp_ls_n2" 'neg-nil)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-gc-guard-notrap" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_n1" 'neg-notrap)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-gc-guard-handler" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_n2" 'neg-hdl)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-gc-guard-polarity" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_n3" 'neg-pol)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-gc-guard-const2" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_n4" 'neg-k2)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-gc-guard-mask3" nil (xav-a64-gfp-gc-guard-dump "xfn_gfp_gr_n5" 'neg-m3)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-neg-csp-ptw-gc-wrap" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_n1" 'neg-gc-wrap)
+      "val p live across a cold safepoint is in no root register or GC slot")
+    (list "a64-neg-csp-ptw-nogc-sp-attr" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_n2" 'neg-nogc-sp-attr)
+      "val p live across a cold safepoint is in no root register or GC slot")
+    (list "a64-neg-csp-ptw-sp-before-guard" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_n3" 'neg-sp-before-guard)
+      "val p live across a cold safepoint is in no root register or GC slot")
+    (list "a64-neg-csp-ptw-const2" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_n4" 'neg-k2)
+      "val p live across a cold safepoint is in no root register or GC slot")
+    (list "a64-neg-csp-ptw-mask3" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_n5" 'neg-m3)
+      "val p live across a cold safepoint is in no root register or GC slot")
+    (list "a64-neg-csp-ptw-polarity" nil (xav-a64-gfp-csp-ptw-dump "xfn_gfp_ptw_n6" 'neg-pol)
+      "val p live across a cold safepoint is in no root register or GC slot")
+    (list "a64-neg-csp-inplace-clob" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_n1" 'neg-clob)
+      "x23 read after a safepoint left it stale")
+    (list "a64-neg-csp-inplace-pol" nil (xav-a64-gfp-csp-inplace-dump "xfn_gfp_in_n2" 'neg-pol)
+      "x23 read after a safepoint left it stale")
+    (list "a64-neg-mv-epi-x16-lbl" nil
+      (let ((ins '((lbl "xfn_gfp_mv16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                   (movz 16 1 0) (stp-off 19 16 29 -2) (movz 16 2 0) (cbz 0 ".Ltm_bad")
+                   (movz 0 8 0) (lbl ".Ltm_bad") (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                   (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+        (list 'xa-air-a64-mir-dump-v2 "a64-gfp-mv16" nil
+          '(air-module m
+             (func xfn_gfp_mv16 ((x val) (y val)) -> (val val) (attrs)
+               (block entry ((x val) (y val)) (= (b0 i64) (l.val.bits x)) (= (c0 b1) (l.eq b0 (i 0))) (br c0 b1 b2))
+               (block b2 () (= (k val) (h.const (i 1)) (facts fix)) (ret k y))
+               (block b1 () (ret x y))))
+          (list
+            (list "xfn_gfp_mv16" 1 32 t ins nil
+              '(ev 1 (csp-v1 1 5
+                       (imap (fn "xfn_gfp_mv16") (0 0 main 6 7) (0 1 main 7 7) (0 2 main 7 8)
+                             (1 0 main 8 9) (1 1 main 9 9) (2 0 main 9 17))
+                       (def ("x" ((main -2 0)) "x0") ("y" ((main -2 0)) "x1")) (use) (calls))
+                 (air-fn "xfn_gfp_mv16")
+                 (tier2-v1 (sig (params val val) (rets val val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))))))
+      "x16 read after a call clobbered it")))
+
+;; Real-compile AArch64 `-v2` backend regression kernels: 7-value MV tail-merge `x16` discipline (`src/xa_be_a64_asm_a.aln`),
+;; `mat-mul-t-loop` same-imm `own-source`, and `os-ui-derive-shape-ok-p` `csel` cascade monotonicity (`src/xa_be_a64_peep.aln`).
+(def- xav-a64-gfp-real-src () -> str
+  (cat "(def mv7-cal ((x i64)) -> (values i64 i64 i64 i64 i64 i64 i64)\n"
+       "  (values x (fx+ x 1) (fx+ x 2) (fx+ x 3) (fx+ x 4) (fx+ x 5) (fx+ x 6)))\n"
+       "(def mv7-wrap ((f i64) (x i64)) -> (values i64 i64 i64 i64 i64 i64 i64)\n"
+       "  (if (fx= f 0)\n"
+       "    (bind (a b c d e g h) (mv7-cal x)\n"
+       "      (if (fx= a 0) (values -1 b c d e g h) (values a b c d e g h)))\n"
+       "    (bind (a b c d e g h) (mv7-cal (fx+ x 1))\n"
+       "      (if (fx= a 0) (values -1 b c d e g h) (values a b c d e g h)))))\n"
+       "(def- tile4 ((a f64-vec) (b f64-vec) (out !f64-vec) (ia i64) (ib i64) (st i64) (idx i64) (rem i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec\n"
+       "  (if (fx<= rem 0)\n"
+       "    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx s0) (fx+ idx 1) s1) (fx+ idx 2) s2) (fx+ idx 3) s3)\n"
+       "    (tile4 a b out (fx+ ia 1) (fx+ ib 1) st idx (fx- rem 1) (f64+ s0 (f64-vec-ref a ia)) (f64+ s1 (f64-vec-ref b ib)) s2 s3)))\n"
+       "(def- dot1 ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (rem i64) (s f64)) -> f64\n"
+       "  (if (fx<= rem 0) s (dot1 a b (fx+ ia 1) (fx+ ib 1) (fx- rem 1) (f64+ s (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))))\n"
+       "(def- mul-t-lp ((a f64-vec) (b f64-vec) (out !f64-vec) (rows i64) (inner i64) (cols i64) (r i64) (roff i64) (c i64) (coff i64) (idx i64)) -> f64-vec\n"
+       "  (cond\n"
+       "    ((fx>= r rows) out)\n"
+       "    ((fx>= c cols) (mul-t-lp a b out rows inner cols (fx+ r 1) (fx+ roff inner) 0 0 idx))\n"
+       "    ((fx<= (fx+ c 4) cols)\n"
+       "     (mul-t-lp a b (tile4 a b out roff coff inner idx inner 0.0 0.0 0.0 0.0) rows inner cols r roff (fx+ c 4) (fx+ coff (fxshl inner 2)) (fx+ idx 4)))\n"
+       "    (t (let ((d (dot1 a b roff coff inner 0.0)))\n"
+       "         (mul-t-lp a b (f64-vec-set out idx d) rows inner cols r roff (fx+ c 1) (fx+ coff inner) (fx+ idx 1))))))\n"
+       "(def- flg-p ((x i64)) -> bool (or (fx= x 0) (fx= x 1)))\n"
+       "(def- in-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))\n"
+       "(def- ts-p ((ts i64)) -> bool (and (fx>= ts 0) (fx<= ts 4503599627370495)))\n"
+       "(def- derive-shape-ok ((p-cap-kind i64) (p-kind i64) (p-rights i64) (p-in-mask i64) (p-depth i64) (p-flags i64) (p-lease i64)\n"
+       "                       (c-rights i64) (c-in-mask i64) (c-depth i64) (c-flags i64) (c-lease i64) (tgt-holder i64)\n"
+       "                       (tgt-untrusted i64) (tgt-live i64) (tgt-allowed i64) (dom-slots i64) (quarantined i64)) -> bool\n"
+       "  (and (in-p p-cap-kind 0 5) (in-p p-kind 0 5) (in-p p-rights 0 15) (in-p c-rights 0 15)\n"
+       "       (in-p p-in-mask 0 31) (in-p c-in-mask 0 31) (in-p p-depth 0 2) (in-p c-depth 0 2)\n"
+       "       (in-p p-flags 0 7) (in-p c-flags 0 7) (ts-p p-lease) (ts-p c-lease)\n"
+       "       (in-p tgt-holder 0 4) (flg-p tgt-untrusted) (flg-p tgt-live) (flg-p tgt-allowed) (ts-p dom-slots) (flg-p quarantined)\n"
+       "       (fx= p-cap-kind 1) (or (fx= p-kind 0) (fx= p-kind 1)) (fx= (fxand p-rights 2) 2) (fx= p-flags 0)\n"
+       "       (fx= (fxand c-rights p-rights) c-rights) (fx= (fxand c-in-mask p-in-mask) c-in-mask)\n"
+       "       (fx<= p-depth 1) (fx= c-depth (fx+ p-depth 1))\n"
+       "       (or (fx= p-lease 0) (and (fx>= c-lease 1) (fx<= c-lease p-lease)))\n"
+       "       (or (fx= tgt-holder 3) (fx= tgt-holder 4))\n"
+       "       (if (fx= tgt-untrusted 1) (fx= tgt-holder 4) (not (fx= tgt-holder 4)))\n"
+       "       (fx= tgt-live 1) (fx= tgt-allowed 1) (fx< dom-slots 128) (fx= quarantined 0) (fx= (fxand c-flags 3) 0)\n"
+       "       (if (fx= tgt-untrusted 1) (and (fx= (fxand c-rights 14) 0) (fx= c-in-mask 0) (fx= (fxand c-flags 4) 4)) (fx= c-flags 0))))\n"
+       "(def derive-wrap ((f i64) (p-cap-kind i64) (p-kind i64) (p-rights i64) (p-in-mask i64) (p-depth i64) (p-flags i64) (p-lease i64)\n"
+       "                  (c-rights i64) (c-in-mask i64) (c-depth i64) (c-flags i64) (c-lease i64) (tgt-holder i64)\n"
+       "                  (tgt-untrusted i64) (tgt-live i64) (tgt-allowed i64) (dom-slots i64) (quarantined i64)) -> bool\n"
+       "  (if (fx= f 0)\n"
+       "    (derive-shape-ok p-cap-kind p-kind p-rights p-in-mask p-depth p-flags p-lease c-rights c-in-mask c-depth c-flags c-lease tgt-holder tgt-untrusted tgt-live tgt-allowed dom-slots quarantined)\n"
+       "    (derive-shape-ok p-cap-kind p-kind p-rights p-in-mask p-depth p-flags p-lease c-rights c-in-mask c-depth c-flags c-lease tgt-holder tgt-untrusted tgt-live tgt-allowed dom-slots 0)))\n"
+       "(def main ((r i64) (k i64) (c i64)) -> i64\n"
+       "  (bind (a _b _c _d _e _g _h) (mv7-wrap 0 5)\n"
+       "    (let* ((ma (f64-vec-make 16 1.0)) (mb (f64-vec-make 16 1.0))\n"
+       "           (v (mul-t-lp ma mb (f64-vec-make 16 0.0) r k c 0 0 0 0 0))\n"
+       "           (ok (if (derive-wrap 0 1 0 3 1 0 0 0 1 1 1 0 0 3 0 1 1 0 0) 1 0)))\n"
+       "      (fx+ a (fx+ ok (f64-vec-len v))))))\n"
+       "(main 4 4 4)\n"))
+
+;; Real-compile AArch64 `-v2` A-CSP regression kernels reduced from `regex_test` `xfn_923` (PTW guard) and `control_test` `xfn_273` (in-place `and-bm`).
+(def- xav-a64-gfp-real-src-b () -> str
+  (cat "(def- copy-leaves ((mem !i32-vec) (i i64) (end i64) (st2 i64) (g2 i64) (nw i64) (nn i64)) -> !i32-vec\n"
+       "  (if (fx>= i end) (put mem 31 nn)\n"
+       "    (let* ((q (at mem i)) (si (fx+ st2 q)))\n"
+       "      (if (fx= (at mem si) g2)\n"
+       "        (copy-leaves mem (fx+ i 1) end st2 g2 nw nn)\n"
+       "        (copy-leaves (put (put mem si g2) (fx+ nw nn) q) (fx+ i 1) end st2 g2 nw (fx+ nn 1))))))\n"
+       "(def run-leaves ((v !i32-vec) (st2 i64) (f i64)) -> i64\n"
+       "  (let* ((nw (at v 25)) (nn (at v 31))\n"
+       "         (ko0 (fx+ (i32-vec-ref v 28) (i32-vec-ref v 27)))\n"
+       "         (kn0 (i32-vec-ref v 29)) (g2 (i32-vec-ref v 30))\n"
+       "         ((v2 !i32-vec) (if (fx= f 0)\n"
+       "                          (copy-leaves v (fx+ ko0 1) (fx- (fx+ ko0 kn0) 1) st2 g2 nw nn)\n"
+       "                          (copy-leaves v (fx+ ko0 2) (fx+ ko0 kn0) st2 g2 nw nn))))\n"
+       "    (i32-vec-ref v2 31)))\n"
+       "(def bounded-int? ((x int) (lo int) (hi int)) -> bool (and (fixnump x) (>= x lo) (<= x hi)))\n"
+       "(def lane-i ((x int)) -> i64 (if (fixnump x) x -1))\n"
+       "(def- eye-lp ((out !f64-vec) (i i64) (n i64) (step i64)) -> f64-vec\n"
+       "  (if (fx>= i n) out (eye-lp (f64-vec-set out (fx* i step) 1.0) (fx+ i 1) n step)))\n"
+       "(def mat-eye-k ((n int)) -> f64-vec\n"
+       "  (if (not (bounded-int? n 1 5792)) (f64-vec-make 0 0.0)\n"
+       "    (let ((ni (lane-i n))) (eye-lp (f64-vec-make (fx* ni ni) 0.0) 0 ni (fx+ ni 1)))))\n"
+       "(def main () -> i64 (fx+ (run-leaves (i32-vec-make 64 0) 8 0) (f64-vec-len (mat-eye-k 4))))\n"
+       "(main)\n"))
+
+;; Compile and verify the MV-epilogue, `own-source`, `os_*` `csel`, PTW, and in-place `and-bm` real-dump kernels at `-O1` and `-O2` under `--strict-binding`.
+(def- xav-a64-gfp-run-real ((comp str) (td str) (rt-a list)) -> any (!fs !exec !try)
+  (let ((d1 (xav-a64-csp-real-dump comp td "a64_gfp_real_o1" (xav-a64-gfp-real-src) nil))
+        (d2 (xav-a64-csp-real-dump comp td "a64_gfp_real_o2" (xav-a64-gfp-real-src) t))
+        (d3 (xav-a64-csp-real-dump comp td "a64_gfp_realb_o1" (xav-a64-gfp-real-src-b) nil))
+        (d4 (xav-a64-csp-real-dump comp td "a64_gfp_realb_o2" (xav-a64-gfp-real-src-b) t)))
+    (cond
+      ((stringp d1) d1)
+      ((stringp d2) d2)
+      ((stringp d3) d3)
+      ((stringp d4) d4)
+      (t
+       (bind (okp np errp)
+         (xav-a64-run-pos-loop
+           (list (list "a64-gfp-real-o1" nil d1) (list "a64-gfp-real-o2" nil d2)
+                 (list "a64-gfp-realb-o1" nil d3) (list "a64-gfp-realb-o2" nil d4))
+           (xav-a64-csp-strict-tbls rt-a) rt-a 0)
+         (if (null okp) errp np))))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -1953,7 +2330,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -1964,7 +2341,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (xav-a64-csp-pos-cases)))))))))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
@@ -1977,10 +2354,13 @@
                 (let ((rc (xav-a64-csp-run-real comp td rt-a)))
                   (if (stringp rc)
                     (vec nil nn np nil rc)
-                    (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
-                      (if (null okct)
-                        (vec nil nn np nil errct)
-                        (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
-                          (if (null okr)
-                            (vec nil nn np logs errr)
-                            (vec t (fx+ (fx+ nn nct) rc) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))))
+                    (let ((rc2 (xav-a64-gfp-run-real comp td rt-a)))
+                      (if (stringp rc2)
+                        (vec nil nn np nil rc2)
+                        (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
+                          (if (null okct)
+                            (vec nil nn np nil errct)
+                            (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
+                              (if (null okr)
+                                (vec nil nn np logs errr)
+                                (vec t (fx+ (fx+ nn nct) (fx+ rc rc2)) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))))))
