@@ -51,6 +51,7 @@ const INDEPENDENT_DECODE_EXPORTS = [
   'alien_exit_code',
   'alien_lib_init',
   'alien_lib_thread_detach',
+  'alien_lib_thread_trim',
   'alien_lib_shutdown',
   'amm_profile_level',
   'amm_wasm_exif_orient',
