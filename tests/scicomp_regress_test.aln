@@ -1094,6 +1094,27 @@
                 (match (ost/ros-2d-init rhs 0.0 1.0 (f64-vec-make 1 1.0) opts) ((res/Err _) t) (_ nil))
                 (f64= (f64-vec-ref (ode/rk45-3d-ext-loop rhs (f64-vec-make 0 0.0) nil 0 0 10 0 0.0 0.1 1.0 2.0 3.0 0.0 0.0 0.0) 11) 3.0))))))
 
+;; Verifies ode_core fast-pow remains accurate across extreme normal/subnormal exponents where |y*ln(x)| > 700.
+(def reg-ode-fast-pow-extreme () -> bool
+  (let* ((a (oc/fast-pow 1.0e306 1.0))
+         (b (oc/fast-pow 1.0e308 0.999))
+         (c (oc/fast-pow 1.0e-310 1.0))
+         (d (oc/fast-pow 5.0e-324 1.0))
+         (e (oc/fast-pow 1.0e308 -1.0))
+         (f (oc/fast-pow 1.0e-310 -1.0))
+         (g (oc/fast-pow 2.0 0.5))
+         (h (oc/fast-pow 1.0e306 1.5))
+         (z (oc/fast-pow 0.0 1.0)))
+    (and (f64= (f64- a a) 0.0) (f64< (f64/ (oc/absf (f64- a 1.0e306)) 1.0e306) 1.0e-14)
+         (f64= (f64- b b) 0.0) (f64> b 4.9e307) (f64< b 5.0e307)
+         (f64= (f64- c c) 0.0) (f64< (f64/ (oc/absf (f64- c 1.0e-310)) 1.0e-310) 1.0e-14)
+         (f64= d 5.0e-324)
+         (f64= (f64- e e) 0.0) (f64< (f64/ (oc/absf (f64- e 1.0e-308)) 1.0e-308) 1.0e-14)
+         (f64> f 1.0e308) (not (f64= (f64- f f) 0.0))
+         (f64< (oc/absf (f64- g 1.4142135623730951)) 1.0e-14)
+         (not (f64= h h))
+         (not (f64= z z)))))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1147,5 +1168,6 @@
                     (tally "forged-grid-axis" (reg-forged-grid-axis))
                     (tally "ode-core-guards" (reg-ode-core-guards))
                     (tally "interp-quad-guards" (reg-interp-quad-guards))
-                    (tally "ode-sparse-core-guards" (reg-ode-sparse-core-guards)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=52 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ode-sparse-core-guards" (reg-ode-sparse-core-guards))
+                    (tally "ode-fast-pow-extreme" (reg-ode-fast-pow-extreme)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=53 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

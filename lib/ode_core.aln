@@ -382,10 +382,9 @@
     (if (not (and (finite-p x) (f64> x 0.0) (finite-p y) (not (f64> (absf y) 1.0))))
       (f64/ 0.0 0.0)
       (let ((z (f64* y (fast-ln x 0))))
-        (cond
-          ((f64> z 700.0) (inf-f64))
-          ((f64< z -700.0) 0.0)
-          (t (fast-exp z))))))
+        (if (or (f64> z 700.0) (f64< z -700.0))
+          (m/pow x y)
+          (fast-exp z)))))
 
   ;; Copies the rows of a newest-first row list into one flat row-major vector.
   (def- flatten-loop ((rows (list f64-vec)) (out !f64-vec) (r i64) (dim i64)) -> f64-vec
