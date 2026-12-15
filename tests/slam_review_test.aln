@@ -604,7 +604,7 @@
                         ((r/Err _) t) ((r/Ok _) nil)))))
     (and ok-6x2 ok-ang ok-m3 ok-ill ok-hi ok-kap ok-huge ok-rej
          (ukf-m1-chol6-regression o) (ukf-scale-and-spd2-regressions o) (ukf-6x2-consistency-regressions o)
-         (ukf-exact-chol6-regression o))))
+         (ukf-exact-chol6-regression o) (ukf-2x2-bit-pin o))))
 
 ;; Batch observation helper for extreme-scale correlated 6x2 UKF posterior regression.
 (def- corr-obs-loop ((pts f64-vec) (rows i64) (k i64) (out !f64-vec)) -> f64-vec
@@ -714,6 +714,20 @@
            ((r/Err _) nil)
            ((r/Ok u) (let ((c (s/ukfstate-cov (s/ukfupdate-state u))))
                        (and (= (f64->bits (at c 2)) 4564212176201545728) (= (f64->bits (at c 22)) 4356604586471695730))))))))
+
+;; Pins bit-exact 2x2 Cholesky (l11 = sqrt(c11 - l10^2)) on correlated 6x2 UKF innovations against 15e8541 bits.
+(def- ukf-2x2-bit-pin ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 1.0 2.0 0.0))
+         (p0 (diag6-pair 1.0 0 1 0.999))
+         (q (diag6-pair 1.0e-6 0 0 0.0))
+         (rn (f64-vec-from-list (list 1.0e-6 0.0 0.0 1.0e-6)))
+         (x (f64-vec-from-list (list 0.1 -0.2 0.3 0.0 0.0 0.0)))
+         (z (f64-vec-from-list (list 0.4 -0.1))))
+    (match (s/ukf-step-batch o (s/make-ukfstate x p0) mp ukf-id-batch q ukf6-proj2-batch z rn -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok u)
+       (and (= (f64->bits (s/innovation-mahalanobis2 (s/ukfupdate-innovation u))) 4626322745310441322)
+            (= (f64->bits (at (s/ukfstate-mean (s/ukfupdate-state u)) 0)) 4600875579675197300))))))
 
 ;; Relative closeness that rejects NaN and treats both-zero as equal.
 (def- rel-close? ((a f64) (b f64) (tol f64)) -> bool
@@ -851,8 +865,15 @@
          (mp-inf (s/make-merweparams 2.0 2.0 1.0e308))
          (ok-c0inf (match (s/ukf-step-batch o u-asym mp-inf ukf-id-batch q1 ukf6-proj2-batch z rn -1 -1)
                      ((r/Err e) (equal e "slam: invalid UKF state or spread"))
-                     ((r/Ok _) nil))))
-    (and ok-sing ok-negz ok-sinv ok-ssing ok-c0inf (ukf-cx-underflow-regression o))))
+                     ((r/Ok _) nil)))
+         (pinf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0))
+         (ok-nonfin-spd
+           (and (match (s/ukf-step-batch o u1 mp ukf-id-batch (f64-vec-set q1 14 pinf) ukf6-proj2-batch z rn -1 -1) ((r/Err _) t) ((r/Ok _) nil))
+                (match (s/ukf-step-batch o u1 mp ukf-id-batch (f64-vec-set q1 21 nan) ukf6-proj2-batch z rn -1 -1) ((r/Err _) t) ((r/Ok _) nil))
+                (match (s/ukf-step-batch o u1 mp ukf-id-batch q1 ukf6-proj2-batch z (f64-vec-set rn 3 pinf) -1 -1) ((r/Err _) t) ((r/Ok _) nil))
+                (match (s/ukf-step-batch o u1 mp ukf-id-batch q1 ukf6-proj2-batch z (f64-vec-set rn 0 nan) -1 -1) ((r/Err _) t) ((r/Ok _) nil))
+                (match (s/ukf-step-batch o (s/make-ukfstate x0 (f64-vec-set q1 7 pinf)) mp ukf-id-batch q1 ukf6-proj2-batch z rn -1 -1) ((r/Err _) t) ((r/Ok _) nil)))))
+    (and ok-sing ok-negz ok-sinv ok-ssing ok-c0inf ok-nonfin-spd (ukf-cx-underflow-regression o))))
 
 ;; Verifies bit-exact 4-wide LCG uniformity against scalar next-seed for arbitrary particle counts n.
 (def- pf-prng-match? ((us f64-vec) (seed i64) (i i64) (n i64)) -> bool
