@@ -1321,7 +1321,8 @@
          (let ((cw (get consts v)))
            (if (fixnump cw) (list (cons 'v r) (cons 'k cw)) 'skip))
          (list (cons 'v r)))))
-    ((and (pairp arg) (equal (xav-a64-csp-head arg) "i") (fixnump (nth 1 arg)))
+    ((and (pairp arg) (equal (xav-a64-csp-head arg) "i") (fixnump (nth 1 arg))
+          (fx>= (nth 1 arg) -35184372088832) (fx<= (nth 1 arg) 35184372088831))
      (list (cons 'k (fxshl (nth 1 arg) 3))))
     (t 'skip)))
 

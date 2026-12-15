@@ -2548,28 +2548,23 @@
 (def- xav-a64-gc-step-gpr ((ins list) (st0 vec)) -> vec
   (let ((op (car ins)) (rr (at st0 4)) (nfx (at st0 5)) (am (at st0 6)) (cs (at st0 9)) (pfix (at st0 14)) (om (at st0 15)))
     (cond
-      ((eq op 'movz)
+      ((or (eq op 'movz) (eq op 'movn))
        (let ((rd (xav-i1 ins)) (imm (xav-i2 ins)) (sh (xav-i3 ins)))
-         (if (not (and (fixnump rd) (fixnump imm) (fixnump sh))) st0
-           (let* ((v (fxshl imm (fx* sh 16))) (fx0 (fx= (fxand v 7) 0))
+         (if (not (and (fixnump rd) (fixnump imm) (fixnump sh) (fx>= sh 0) (fx<= sh 3))) st0
+           (let* ((v (xav-a64-movw-k48 op imm sh))
+                  (fx0 (if (eq op 'movz) (or (fx> sh 0) (fx= (fxand imm 7) 0)) (and (fx= sh 0) (fx= (fxand imm 7) 7))))
+                  (tag-p (or fx0 (and (fixnump v) (xav-a64-gc-const-tag-p v))))
                   (keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0))))
-             (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-const-tag-p v) (not fx0) fx0 nil v
-               (if keep-ci (at st0 12) 0) (if keep-ci (at st0 13) -2))))))
-      ((eq op 'movn)
-       (let ((rd (xav-i1 ins)) (imm (xav-i2 ins)) (sh (xav-i3 ins)))
-         (if (not (and (fixnump rd) (fixnump imm) (fixnump sh))) st0
-           (let* ((v (fxxor (fxshl imm (fx* sh 16)) -1)) (fx0 (fx= (fxand v 7) 0))
-                  (keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0))))
-             (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-const-tag-p v) (not fx0) fx0 nil v
+             (xav-a64-gc-upd-gpr st0 rd tag-p (and tag-p (not fx0)) fx0 nil v
                (if keep-ci (at st0 12) 0) (if keep-ci (at st0 13) -2))))))
       ((eq op 'movk)
        (let ((rd (xav-i1 ins)) (imm (xav-i2 ins)) (sh0 (xav-i3 ins)))
-         (if (not (and (fixnump rd) (fixnump imm) (fixnump sh0))) st0
-           (let* ((sh (fx* sh0 16))
-                  (v (if (has cs rd) (fxor (fxand (get cs rd) (fxxor (fxshl 65535 sh) -1)) (fxshl imm sh)) nil))
-                  (fx0 (and (fixnump v) (fx= (fxand v 7) 0)))
+         (if (not (and (fixnump rd) (fixnump imm) (fixnump sh0) (fx>= sh0 0) (fx<= sh0 3))) st0
+           (let* ((v (if (has cs rd) (xav-a64-movk-k48 (get cs rd) imm sh0) nil))
+                  (fx0 (cond ((fixnump v) (fx= (fxand v 7) 0)) ((fx> sh0 0) (xav-a64-gc-reg-pfix-p rd pfix)) (t nil)))
+                  (tag-p (or fx0 (and (fixnump v) (xav-a64-gc-const-tag-p v))))
                   (keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0))))
-             (xav-a64-gc-upd-gpr st0 rd (and (fixnump v) (xav-a64-gc-const-tag-p v)) (and (fixnump v) (not fx0)) fx0 nil v
+             (xav-a64-gc-upd-gpr st0 rd tag-p (and tag-p (not fx0)) fx0 nil v
                (if keep-ci (at st0 12) 0) (if keep-ci (at st0 13) -2))))))
       ((eq op 'mov-rr)
        (let ((rd (xav-i1 ins)) (rs (xav-i2 ins)))
