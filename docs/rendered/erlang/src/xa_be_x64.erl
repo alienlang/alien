@@ -917,18 +917,29 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                     (RtName =:= "rt_ffi_cbytes_to_val") orelse
                     (RtName =:= "rt_ffi_cmutbytes_to_val") orelse
                     (RtName =:= "rt_ffi_handle_set") orelse
-                    (RtName =:= "rt_ffi_handle_put")) of
+                    (RtName =:= "rt_ffi_handle_put") orelse
+                    (RtName =:= "rt_ffi_crc32c") orelse
+                    (RtName =:= "rt_ffi_read_i32_vec")) of
                     true -> 2;
                     false -> case ((RtName =:= "rt_fbip_vec_set") orelse
                         (RtName =:= "rt_fbip_map_put") orelse
                         (RtName =:= "rt_fbip_ffi_read_f64_vec_into") orelse
-                        (RtName =:= "rt_ffi_f64_dot_ptr_u")) of
+                        (RtName =:= "rt_ffi_f64_dot_ptr_u") orelse
+                        (RtName =:= "rt_ffi_xxh64") orelse
+                        (RtName =:= "rt_ffi_read_bytes_into") orelse
+                        (RtName =:= "rt_fbip_ffi_read_bytes_into") orelse
+                        (RtName =:= "rt_ffi_read_i32_vec_into") orelse
+                        (RtName =:= "rt_fbip_ffi_read_i32_vec_into") orelse
+                        (RtName =:= "rt_ffi_write_i32_vec")) of
                         true -> 3;
-                        false -> case (RtName =:= "rt_fbip_f64_vec_axpy_u") of
-                            true -> 2;
-                            false -> case ((RtName =:= "rt_ffi_leb128_dec_bmi2") orelse (RtName =:= "rt_ffi_leb128_enc_bmi2")) of
-                                true -> 5;
-                                false -> -1
+                        false -> case (RtName =:= "rt_ffi_find_byte") of
+                            true -> 4;
+                            false -> case (RtName =:= "rt_fbip_f64_vec_axpy_u") of
+                                true -> 2;
+                                false -> case ((RtName =:= "rt_ffi_leb128_dec_bmi2") orelse (RtName =:= "rt_ffi_leb128_enc_bmi2")) of
+                                    true -> 5;
+                                    false -> -1
+                                end
                             end
                         end
                     end

@@ -923,7 +923,7 @@ fun xaAirLUniqFreshBase(bn: Any?, argc: Any?): Any? {
             return "f32-vec"
         }
         ((argc == 1L && bn == "i32-vec-from-list") ||
-            (argc == 2L && (bn == "i32-vec-make" || bn == "i32-vec-add"))) -> {
+            (argc == 2L && (bn == "i32-vec-make" || bn == "i32-vec-add" || bn == "ffi-read-i32-vec"))) -> {
             return "i32-vec"
         }
         ((argc == 1L && bn == "u8-vec-from-list") ||
@@ -1062,7 +1062,9 @@ fun xaAirLUniqUpdIdx(bn: Any?, argc: Any?): Any? {
                 bn == "u8-vec-set-u56" ||
                 bn == "u8-vec-copy-str" ||
                 bn == "map-put" ||
-                bn == "ffi-read-f64-vec-into!")) -> {
+                bn == "ffi-read-f64-vec-into!" ||
+                bn == "ffi-read-bytes-into!" ||
+                bn == "ffi-read-i32-vec-into!")) -> {
             return 0L
         }
         (argc == 4L && bn == "u8-vec-fill") -> {
@@ -1220,6 +1222,20 @@ fun xaAirLFbipUpdLbl(hn: Any?, args: Any?, env: Any?, st: Any?): Any? {
         bn == "ffi-read-f64-vec-into!" -> {
             if (xaAirLUniqExprBase(args.first, env, st) == "f64-vec") {
                 return "rt_fbip_ffi_read_f64_vec_into"
+            } else {
+                return null
+            }
+        }
+        bn == "ffi-read-bytes-into!" -> {
+            if (xaAirLUniqExprBase(args.first, env, st) == "u8-vec") {
+                return "rt_fbip_ffi_read_bytes_into"
+            } else {
+                return null
+            }
+        }
+        bn == "ffi-read-i32-vec-into!" -> {
+            if (xaAirLUniqExprBase(args.first, env, st) == "i32-vec") {
+                return "rt_fbip_ffi_read_i32_vec_into"
             } else {
                 return null
             }

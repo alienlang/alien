@@ -369,10 +369,10 @@
       (97 (equal lbl "rt_ffi_alloc_buf"))
       (98 (or (equal lbl "rt_ffi_bool_to_val") (equal lbl "rt_ffi_box_f64")))
       (99 (or (equal lbl "rt_ffi_cleanup_pop_one") (equal lbl "rt_ffi_cleanup_unwind") (equal lbl
-              "rt_ffi_clear_last_err") (equal lbl "rt_ffi_copy_at") (equal lbl "rt_ffi_cstr_to_val")))
+              "rt_ffi_clear_last_err") (equal lbl "rt_ffi_copy_at") (equal lbl "rt_ffi_crc32c") (equal lbl "rt_ffi_cstr_to_val")))
       (101 (equal lbl "rt_ffi_ext_bytes_wrap"))
       (102 (or (equal lbl "rt_ffi_f64_dot_norm_ptr") (equal lbl "rt_ffi_f64_dot_ptr") (equal lbl "rt_ffi_f64_dot_ptr_u") (equal lbl
-               "rt_ffi_find_json_special") (equal lbl "rt_ffi_free_buf")))
+               "rt_ffi_find_byte") (equal lbl "rt_ffi_find_json_special") (equal lbl "rt_ffi_free_buf")))
       (104 (or (equal lbl "rt_ffi_handle_new") (equal lbl "rt_ffi_handle_get") (equal lbl "rt_ffi_handle_set")
                (equal lbl "rt_ffi_handle_take") (equal lbl "rt_ffi_handle_put") (equal lbl "rt_ffi_handle_poison")
                (equal lbl "rt_ffi_handle_free") (equal lbl "rt_ffi_handle_valid_p")))
@@ -381,8 +381,9 @@
       (110 (equal lbl "rt_ffi_null_ptr"))
       (112 (or (equal lbl "rt_ffi_parse_f64_to") (equal lbl "rt_ffi_parse_i64_to") (equal lbl "rt_ffi_ptr_add")
                (equal lbl "rt_ffi_ptr_null_p")))
-      (114 (or (equal lbl "rt_ffi_read_bytes") (equal lbl "rt_ffi_read_cstr") (equal lbl "rt_ffi_read_f32") (equal lbl "rt_ffi_read_f64") (equal
+      (114 (or (equal lbl "rt_ffi_read_bytes") (equal lbl "rt_ffi_read_bytes_into") (equal lbl "rt_ffi_read_cstr") (equal lbl "rt_ffi_read_f32") (equal lbl "rt_ffi_read_f64") (equal
                lbl "rt_ffi_read_f64_vec") (equal lbl "rt_ffi_read_f64_vec_into") (equal lbl "rt_ffi_read_i32")
+               (equal lbl "rt_ffi_read_i32_vec") (equal lbl "rt_ffi_read_i32_vec_into")
                (equal lbl "rt_ffi_read_i64") (equal lbl "rt_ffi_read_i64_fx") (equal lbl "rt_ffi_read_i64_vec")
                (equal lbl "rt_ffi_read_leb128_to") (equal lbl "rt_ffi_read_str") (equal lbl "rt_ffi_read_u32")
                (equal lbl "rt_ffi_read_u32_be") (equal lbl "rt_ffi_read_u64_be")
@@ -396,9 +397,10 @@
                "rt_ffi_val_to_f32") (equal lbl "rt_ffi_val_to_f64") (equal lbl "rt_ffi_val_to_i32") (equal lbl
                "rt_ffi_val_to_i64") (equal lbl "rt_ffi_val_to_u32") (equal lbl "rt_ffi_val_to_u64")))
       (119 (or (equal lbl "rt_ffi_write_bytes") (equal lbl "rt_ffi_write_f32") (equal lbl "rt_ffi_write_f64") (equal lbl "rt_ffi_write_f64_vec")
-               (equal lbl "rt_ffi_write_i32") (equal lbl "rt_ffi_write_i64") (equal lbl "rt_ffi_write_i64_dec") (equal lbl "rt_ffi_write_i64_vec")
+               (equal lbl "rt_ffi_write_i32") (equal lbl "rt_ffi_write_i32_vec") (equal lbl "rt_ffi_write_i64") (equal lbl "rt_ffi_write_i64_dec") (equal lbl "rt_ffi_write_i64_vec")
                (equal lbl "rt_ffi_write_leb128") (equal lbl "rt_ffi_write_u32_be") (equal lbl "rt_ffi_write_u64_be") (equal lbl "rt_ffi_write_u8") (equal lbl "rt_ffi_write_zigzag")
                (equal lbl "rt_ffi_write_zigzag_array") (equal lbl "rt_ffi_write_zigzag_from")))
+      (120 (equal lbl "rt_ffi_xxh64"))
       (122 (equal lbl "rt_ffi_zeroize"))
       (else nil))))
 
@@ -886,6 +888,7 @@
       (99 (cond
             ((or (equal nm "rt_ffi_cleanup_pop_one") (equal nm "rt_ffi_clear_last_err")) 0)
             ((or (equal nm "rt_ffi_cleanup_unwind") (equal nm "rt_ffi_cstr_to_val")) 1)
+            ((equal nm "rt_ffi_crc32c") 2)
             ((equal nm "rt_ffi_copy_at") 5)
             (t -1)))
       (101 (if (equal nm "rt_ffi_ext_bytes_wrap") 1 -1))
@@ -893,6 +896,7 @@
              ((equal nm "rt_ffi_free_buf") 2)
              ((or (equal nm "rt_ffi_f64_dot_norm_ptr") (equal nm "rt_ffi_f64_dot_ptr") (equal nm "rt_ffi_f64_dot_ptr_u")
                   (equal nm "rt_ffi_find_json_special")) 3)
+             ((equal nm "rt_ffi_find_byte") 4)
              (t -1)))
       (104 (cond
              ((or (equal nm "rt_ffi_handle_new") (equal nm "rt_ffi_handle_get") (equal nm "rt_ffi_handle_take")
@@ -913,10 +917,10 @@
              (t -1)))
       (114 (cond
              ((or (equal nm "rt_ffi_read_bytes") (equal nm "rt_ffi_read_cstr") (equal nm "rt_ffi_read_f32") (equal nm "rt_ffi_read_f64")
-                  (equal nm "rt_ffi_read_f64_vec") (equal nm "rt_ffi_read_i32") (equal nm "rt_ffi_read_i64")
+                  (equal nm "rt_ffi_read_f64_vec") (equal nm "rt_ffi_read_i32") (equal nm "rt_ffi_read_i32_vec") (equal nm "rt_ffi_read_i64")
                   (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i64_vec") (equal nm "rt_ffi_read_str")
                   (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_read_u32_be") (equal nm "rt_ffi_read_u64_be") (equal nm "rt_ffi_read_u8")) 2)
-             ((equal nm "rt_ffi_read_f64_vec_into") 3)
+             ((or (equal nm "rt_ffi_read_f64_vec_into") (equal nm "rt_ffi_read_bytes_into") (equal nm "rt_ffi_read_i32_vec_into")) 3)
              ((or (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_array")
                   (equal nm "rt_ffi_read_zigzag_to")) 5)
              (t -1)))
@@ -935,11 +939,12 @@
                    (equal nm "rt_ffi_val_to_u32") (equal nm "rt_ffi_val_to_u64")) 1 -1))
       (119 (cond
              ((or (equal nm "rt_ffi_write_bytes") (equal nm "rt_ffi_write_f32") (equal nm "rt_ffi_write_f64") (equal nm "rt_ffi_write_f64_vec")
-                  (equal nm "rt_ffi_write_i32") (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_i64_vec")
+                  (equal nm "rt_ffi_write_i32") (equal nm "rt_ffi_write_i32_vec") (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_i64_vec")
                   (equal nm "rt_ffi_write_u32_be") (equal nm "rt_ffi_write_u64_be") (equal nm "rt_ffi_write_u8")) 3)
              ((or (equal nm "rt_ffi_write_i64_dec") (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")) 4)
              ((or (equal nm "rt_ffi_write_zigzag_array") (equal nm "rt_ffi_write_zigzag_from")) 5)
              (t -1)))
+      (120 (if (equal nm "rt_ffi_xxh64") 3 -1))
       (122 (if (equal nm "rt_ffi_zeroize") 2 -1))
       (else -1))))
 

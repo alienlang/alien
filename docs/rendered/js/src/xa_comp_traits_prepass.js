@@ -2228,6 +2228,13 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-write-f64-vec") ||
           al_equal(nm, "ffi-read-i64-vec") ||
           al_equal(nm, "ffi-write-i64-vec") ||
+          al_equal(nm, "ffi-read-i32-vec") ||
+          al_equal(nm, "ffi-read-i32-vec-into!") ||
+          al_equal(nm, "ffi-write-i32-vec") ||
+          al_equal(nm, "ffi-read-bytes-into!") ||
+          al_equal(nm, "ffi-crc32c") ||
+          al_equal(nm, "ffi-xxh64") ||
+          al_equal(nm, "ffi-find-byte") ||
           al_equal(nm, "ffi-f64-dot-ptr") ||
           al_equal(nm, "ffi-f64-dot-norm-ptr"))) {
           return "ffi";

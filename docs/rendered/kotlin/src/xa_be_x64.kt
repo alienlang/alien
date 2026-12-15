@@ -1132,14 +1132,25 @@ fun xaBeX64RtFixedArity2(rtName: Any?): Any? {
                     rtName == "rt_ffi_cbytes_to_val" ||
                     rtName == "rt_ffi_cmutbytes_to_val" ||
                     rtName == "rt_ffi_handle_set" ||
-                    rtName == "rt_ffi_handle_put") -> {
+                    rtName == "rt_ffi_handle_put" ||
+                    rtName == "rt_ffi_crc32c" ||
+                    rtName == "rt_ffi_read_i32_vec") -> {
                     return 2L
                 }
                 (rtName == "rt_fbip_vec_set" ||
                     rtName == "rt_fbip_map_put" ||
                     rtName == "rt_fbip_ffi_read_f64_vec_into" ||
-                    rtName == "rt_ffi_f64_dot_ptr_u") -> {
+                    rtName == "rt_ffi_f64_dot_ptr_u" ||
+                    rtName == "rt_ffi_xxh64" ||
+                    rtName == "rt_ffi_read_bytes_into" ||
+                    rtName == "rt_fbip_ffi_read_bytes_into" ||
+                    rtName == "rt_ffi_read_i32_vec_into" ||
+                    rtName == "rt_fbip_ffi_read_i32_vec_into" ||
+                    rtName == "rt_ffi_write_i32_vec") -> {
                     return 3L
+                }
+                rtName == "rt_ffi_find_byte" -> {
+                    return 4L
                 }
                 rtName == "rt_fbip_f64_vec_axpy_u" -> {
                     return 2L

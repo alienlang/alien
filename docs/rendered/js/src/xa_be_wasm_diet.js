@@ -7787,7 +7787,8 @@ function xaBeWasmRefineCapsRaw(caps0, visited, bodyM, td, bcloTbl) {
     "rt_b_i32_vec_filter_range",
     "rt_b_i32_vec_filter_sel",
     "rt_b_i32_vec_pack_cond",
-    "rt_b_i32_vec_add"
+    "rt_b_i32_vec_add",
+    "rt_ffi_read_i32_vec"
   ], visited);
   const c4 = xaBeWasmCapOrRt(c3, "has-i64v", [
     "rt_b_i64_vec_make",

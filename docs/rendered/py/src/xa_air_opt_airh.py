@@ -349,7 +349,10 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_ffi_write_zigzag_from") or
         al_equal(rtn, "rt_ffi_write_zigzag_array") or
         al_equal(rtn, "rt_ffi_write_bytes") or
-        al_equal(rtn, "rt_ffi_write_i64_dec")):
+        al_equal(rtn, "rt_ffi_write_i64_dec") or
+        al_equal(rtn, "rt_ffi_crc32c") or
+        al_equal(rtn, "rt_ffi_find_byte") or
+        al_equal(rtn, "rt_ffi_write_i32_vec")):
         return "fix"
     elif (al_equal(rtn, "rt_ffi_write_i64") or
         al_equal(rtn, "rt_ffi_write_i32") or
@@ -379,7 +382,10 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f64_vec_filter_sel") or
         al_equal(rtn, "rt_b_i32_vec_add") or
         al_equal(rtn, "rt_b_i32_vec_pack_cond") or
-        al_equal(rtn, "rt_b_i32_vec_filter_sel")):
+        al_equal(rtn, "rt_b_i32_vec_filter_sel") or
+        al_equal(rtn, "rt_ffi_read_i32_vec") or
+        al_equal(rtn, "rt_ffi_read_i32_vec_into") or
+        al_equal(rtn, "rt_fbip_ffi_read_i32_vec_into")):
         return ["kind", "i32-vec"]
     elif (al_equal(rtn, "rt_b_f32_vec_make") or
         al_equal(rtn, "rt_b_f32_vec_from_list") or
@@ -402,7 +408,10 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_u8_vec_copy_str_2d") or
         al_equal(rtn, "rt_fbip_u8_vec_copy_str_2d") or
         al_equal(rtn, "rt_b_u8_vec_blit_2d") or
-        al_equal(rtn, "rt_fbip_u8_vec_blit_2d")):
+        al_equal(rtn, "rt_fbip_u8_vec_blit_2d") or
+        al_equal(rtn, "rt_ffi_read_bytes") or
+        al_equal(rtn, "rt_ffi_read_bytes_into") or
+        al_equal(rtn, "rt_fbip_ffi_read_bytes_into")):
         return ["kind", "u8-vec"]
     elif (al_equal(rtn, "rt_b_make_map") or
         al_equal(rtn, "rt_b_map_put") or
@@ -2097,7 +2106,19 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
                                                                                                                                         al_equal(rt_name, "rt_ffi_write_zigzag_from") or
                                                                                                                                         (
                                                                                                                                             al_equal(rt_name, "rt_ffi_write_zigzag_array") or
-                                                                                                                                            (al_equal(rt_name, "rt_ffi_write_bytes") or al_equal(rt_name, "rt_ffi_write_i64_dec"))
+                                                                                                                                            (
+                                                                                                                                                al_equal(rt_name, "rt_ffi_write_bytes") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(rt_name, "rt_ffi_write_i64_dec") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(rt_name, "rt_ffi_crc32c") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(rt_name, "rt_ffi_xxh64") or
+                                                                                                                                                            (al_equal(rt_name, "rt_ffi_find_byte") or al_equal(rt_name, "rt_ffi_write_i32_vec"))
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )

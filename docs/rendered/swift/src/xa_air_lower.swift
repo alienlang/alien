@@ -3326,6 +3326,10 @@ func xaAirLRtBuiltinLo(_ hn: Any?) -> Any? {
         return [5, 5, "rt_ffi_write_zigzag_from", "ffi"]
     } else if hn == "ffi-write-zigzag-array" {
         return [5, 5, "rt_ffi_write_zigzag_array", "ffi"]
+    } else if hn == "ffi-f64-dot-ptr" {
+        return [3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
+    } else if hn == "ffi-f64-dot-norm-ptr" {
+        return [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     } else if hn == "ffi-read-f64-vec" {
         return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
     } else if hn == "ffi-read-f64-vec-into!" {
@@ -3336,10 +3340,20 @@ func xaAirLRtBuiltinLo(_ hn: Any?) -> Any? {
         return [2, 2, "rt_ffi_read_i64_vec", "ffi"]
     } else if hn == "ffi-write-i64-vec" {
         return [3, 3, "rt_ffi_write_i64_vec", "ffi"]
-    } else if hn == "ffi-f64-dot-ptr" {
-        return [3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
-    } else if hn == "ffi-f64-dot-norm-ptr" {
-        return [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
+    } else if hn == "ffi-read-i32-vec" {
+        return [2, 2, "rt_ffi_read_i32_vec", "ffi"]
+    } else if hn == "ffi-read-i32-vec-into!" {
+        return [3, 3, "rt_ffi_read_i32_vec_into", "ffi"]
+    } else if hn == "ffi-write-i32-vec" {
+        return [3, 3, "rt_ffi_write_i32_vec", "ffi"]
+    } else if hn == "ffi-read-bytes-into!" {
+        return [3, 3, "rt_ffi_read_bytes_into", "ffi"]
+    } else if hn == "ffi-crc32c" {
+        return [2, 2, "rt_ffi_crc32c", "ffi"]
+    } else if hn == "ffi-xxh64" {
+        return [3, 3, "rt_ffi_xxh64", "ffi"]
+    } else if hn == "ffi-find-byte" {
+        return [4, 4, "rt_ffi_find_byte", "ffi"]
     } else if hn == "cli-args" {
         return [0, 0, "rt_b_cli_args", "io"]
     } else if hn == "append-file" {

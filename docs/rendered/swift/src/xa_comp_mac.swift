@@ -1198,8 +1198,16 @@ func xaBuiltinInfoFfi(_ name: Any?) -> Any? {
         return [2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"]
     } else if name == "ffi-read-bytes" {
         return [2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"]
+    } else if name == "ffi-read-bytes-into!" {
+        return [3, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into"]
     } else if name == "ffi-write-bytes" {
         return [3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"]
+    } else if name == "ffi-crc32c" {
+        return [2, "rt_ffi_crc32c", "rt_clo_ffi_crc32c"]
+    } else if name == "ffi-xxh64" {
+        return [3, "rt_ffi_xxh64", "rt_clo_ffi_xxh64"]
+    } else if name == "ffi-find-byte" {
+        return [4, "rt_ffi_find_byte", "rt_clo_ffi_find_byte"]
     } else if name == "ffi-read-str" {
         return [2, "rt_ffi_read_str", "rt_clo_ffi_read_str"]
     } else if name == "ffi-read-cstr" {
@@ -1312,6 +1320,12 @@ func xaBuiltinInfoFfi(_ name: Any?) -> Any? {
         return [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
     } else if name == "ffi-write-i64-vec" {
         return [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
+    } else if name == "ffi-read-i32-vec" {
+        return [2, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec"]
+    } else if name == "ffi-read-i32-vec-into!" {
+        return [3, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into"]
+    } else if name == "ffi-write-i32-vec" {
+        return [3, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec"]
     } else if name == "ffi-f64-dot-ptr" {
         return [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"]
     } else if name == "ffi-f64-dot-norm-ptr" {
@@ -4067,6 +4081,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
                 "ffi-read-u32",
                 "ffi-read-u32-be",
                 "ffi-read-u8",
+                "ffi-crc32c",
                 "ffi-zeroize!",
                 "ffi-handle-set",
                 "ffi-handle-put",
@@ -4100,7 +4115,8 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-memcpy",
             "ffi-memset",
             "ffi-write-f64-vec",
-            "ffi-write-i64-vec"
+            "ffi-write-i64-vec",
+            "ffi-write-i32-vec"
         )) != nil {
             return 1
         } else {
@@ -4119,6 +4135,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-write-leb128",
             "ffi-write-zigzag",
             "ffi-write-i64-dec",
+            "ffi-find-byte",
             "ext-bytes-crc32c",
             "ext-bytes-cmp-str-range"
         )) != nil {
@@ -4275,8 +4292,9 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
             let sr = xaTypBuiltinRetStr(hname, argc)
             if !(sr == 0) {
                 return sr
-            } else if (argc == 2 &&
-                (xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at")) != nil) {
+            } else if ((argc == 2 &&
+                    (xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at")) != nil) ||
+                (argc == 3 && hname == "ffi-xxh64")) {
                 return "int"
             } else if ((argc == 1 && (xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap")) != nil) ||
                 (argc == 3 && hname == "ext-bytes-slice")) {
@@ -4371,9 +4389,15 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                 (argc == 7 && hname == "i64-vec-jpeg-fdct8x8")) {
                 return "i64-vec"
             } else if ((argc == 1 && hname == "i32-vec-from-list") ||
-                (argc == 2 && (xaStrIn(hname, "i32-vec-make", "i32-vec-add")) != nil) ||
+                (argc == 2 && (xaStrIn(hname, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")) != nil) ||
                 (argc == 3 &&
-                    (xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")) != nil) ||
+                    (xaStrIn(
+                        hname,
+                        "i32-vec-set",
+                        "ffi-read-i32-vec-into!",
+                        "fd-mmap-read-i32-vec",
+                        "bytes-to-i32-vec"
+                    )) != nil) ||
                 (argc == 4 && hname == "i32-vec-filter-sel") ||
                 (argc == 5 &&
                     (xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8")) != nil) ||
@@ -4391,6 +4415,7 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                         "u8-vec-set-u16",
                         "u8-vec-set-u32",
                         "u8-vec-set-u56",
+                        "ffi-read-bytes-into!",
                         "fd-mmap-read-u8"
                     )) != nil) ||
                 (argc == 4 && hname == "u8-vec-fill") ||
