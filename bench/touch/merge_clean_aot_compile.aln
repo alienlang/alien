@@ -171,6 +171,8 @@
 (struct LinuxWallBundle
   (tc LinuxToolchains)
   (methodology str)
+  (c11-aot-only bool)
+  (gradle-in-proc bool)
   (rows (map str LinuxWallRow))
   (embedded-gradle (map str GradleRow)))
 
@@ -188,6 +190,7 @@
   (gradle-ver str)
   (android-sdk str)
   (methodology str)
+  (kotlin-in-proc bool)
   (rows (map str GradleRow)))
 
 ;; Aggregated macOS iphoneos ARM64 inputs across one or more shard files.
@@ -471,7 +474,163 @@
 ;; Stat & size decoders + mathematical invariant validators
 ;; ---------------------------------------------------------------------------
 
-;; Validates wall-time invariants, recording an explicit warning for legacy runs=3 p95.
+;; Decodes an optional JSON boolean: -1 absent, 0 false, 1 true; rejects other types.
+(def- opt-bool ((m (map str sym)) (k str) (ctx str)) -> i64
+  (if (not (has m k))
+    -1
+    (let ((v (get m k)))
+      (cond
+        ((j/json-true-p v) 1)
+        ((j/json-false-p v) 0)
+        (t (error (cat "merge_clean_aot_compile: expected boolean at " ctx "." k)))))))
+
+;; Lowercase ASCII letters in s for case-insensitive contradiction checks.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (lb (if (and (>= b 65) (<= b 90)) (+ b 32) b)))
+      (ascii-lower-loop s (+ i 1) n (strbuf-push-byte! sb lb)))))
+
+;; Convert ASCII uppercase letters to lowercase without touching UTF-8 bytes.
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; Return true if hay contains any needle from needles.
+(def- has-any-sub? ((hay str) (needles (list str))) -> bool
+  (cond
+    ((null needles) nil)
+    ((contains-sub? hay (car needles)) t)
+    (t (has-any-sub? hay (cdr needles)))))
+
+;; Split text into sentence/clause fragments on '.', ';', or newline boundaries.
+(def- split-clauses-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i n)
+     (reverse (if (> n start) (cons (sub s start n) acc) acc)))
+    ((or (= (byte s i) 46) (= (byte s i) 59) (= (byte s i) 10))
+     (split-clauses-loop s (+ i 1) n (+ i 1)
+                         (if (> i start) (cons (sub s start i) acc) acc)))
+    (t (split-clauses-loop s (+ i 1) n start acc))))
+
+;; Reject --quick smoke inputs in strict mode; warn explicitly under --allow-legacy.
+(def- check-quick-flag ((root (map str sym)) (label str) (allow-legacy bool)
+                        (warns (list str))) -> (list str)
+  (let ((q (opt-bool root "quick" label)))
+    (if (= q 1)
+      (if allow-legacy
+        (cons (cat "quick smoke input preserved under --allow-legacy at " label) warns)
+        (error (cat "merge_clean_aot_compile: refusing to publish --quick smoke input in strict mode at " label)))
+      warns)))
+
+;; Derive Linux C11 AOT-only provenance from structured fields and reject contradictory wording.
+(def- resolve-linux-aot-only ((root (map str sym)) (meth str) (label str)
+                              (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
+  (let* ((low (ascii-lower meth))
+         (neg (has-any-sub? low
+                (list "without alien_touch_aot_only" "without -dalien_touch_aot_only"
+                      "no alien_touch_aot_only" "not alien_touch_aot_only"
+                      "not set alien_touch_aot_only" "did not set alien_touch_aot_only"
+                      "does not set alien_touch_aot_only" "omits alien_touch_aot_only"
+                      "omitted alien_touch_aot_only" "omitted -dalien_touch_aot_only"
+                      "excludes alien_touch_aot_only" "without aot_only"
+                      "full engine including reload" "includes am_reload")))
+         (pos (and (not neg) (contains-sub? meth "ALIEN_TOUCH_AOT_ONLY")))
+         (flag (opt-bool root "c11_aot_only" label)))
+    (cond
+      ((and (= flag 1) neg)
+       (error (cat "merge_clean_aot_compile: contradictory Linux AOT-only methodology at " label)))
+      ((= flag 1) (cons t warns))
+      ((= flag 0)
+       (if allow-legacy
+         (cons nil (cons (cat "legacy non-AOT-only Linux C11 wall provenance at " label) warns))
+         (error (cat "merge_clean_aot_compile: c11_aot_only is false in strict mode at " label))))
+      (pos (cons t warns))
+      (allow-legacy
+       (cons nil (cons (cat "legacy Linux wall input lacks AOT-only provenance at " label) warns)))
+      (t
+       (error (cat "merge_clean_aot_compile: missing/contradictory Linux AOT-only provenance at " label))))))
+
+;; Derive Gradle in-process Kotlin provenance and reject contradictory wording.
+(def- resolve-gradle-inproc ((root (map str sym)) (meth str) (label str)
+                             (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
+  (let* ((low (ascii-lower meth))
+         (neg (has-any-sub? low
+                (list "not in-process" "out-of-process" "detached compiler"
+                      "did not force" "did not explicitly force" "does not establish")))
+         (pos (and (not neg) (contains-sub? low "in-process")))
+         (inproc (opt-bool root "gradle_kotlin_in_process" label))
+         (inc (opt-bool root "gradle_kotlin_incremental" label)))
+    (cond
+      ((and (= inproc 1) neg)
+       (error (cat "merge_clean_aot_compile: contradictory Gradle in-process methodology at " label)))
+      ((= inc 1)
+       (error (cat "merge_clean_aot_compile: gradle_kotlin_incremental must be false at " label)))
+      ((= inproc 1) (cons t warns))
+      ((= inproc 0)
+       (if allow-legacy
+         (cons nil (cons (cat "legacy non-in-process Gradle provenance at " label) warns))
+         (error (cat "merge_clean_aot_compile: gradle_kotlin_in_process is false in strict mode at " label))))
+      (pos (cons t warns))
+      (allow-legacy
+       (cons nil (cons (cat "legacy Gradle input lacks in-process Kotlin provenance at " label) warns)))
+      (t
+       (error (cat "merge_clean_aot_compile: missing/contradictory Gradle in-process Kotlin provenance at " label))))))
+
+;; Reject macOS methodology text that contradicts exact-artifact pre-strip nm audit scope.
+(def- check-mac-methodology-clean ((meth str) (exact-scope bool) (label str)) -> i64
+  (if (not exact-scope)
+    0
+    (let ((low (ascii-lower meth)))
+      (if (has-any-sub? low
+            (list "no nm" "without nm" "not established" "unverified"
+                  "did not run" "does not run" "did not verify" "not verified"
+                  "omits nm" "skipped nm" "no symbol audit" "without symbol audit"))
+        (error (cat "merge_clean_aot_compile: macOS methodology contradicts exact-artifact symbol audit at " label))
+        0))))
+
+;; Reject any positive iOS symbol-audit claim inside a single clause when iOS audit is absent.
+(def- check-unaudited-clause ((clause str) (ctx str)) -> i64
+  (let* ((low (ascii-lower clause))
+         (claims-pass (has-any-sub? low
+                        (list "all exact links passed" "exact links passed" "links passed"
+                              "audit passed" "audit pass" "zero_vm_symbols_audit"
+                              "final-timed-release-links-before-strip"
+                              "verified 0 vm" "verified zero vm" "0 vm/reload"
+                              "zero vm/reload" "nm -u passed" "nm passed")))
+         (negated (has-any-sub? low
+                    (list "not " "no " "does not " "do not " "did not "
+                          "unverified" "omitting" "omitted" "without "))))
+    (if (and claims-pass (not negated))
+      (error (cat "merge_clean_aot_compile: --meta claims verified iOS symbol audit on unaudited inputs at " ctx ": " clause))
+      0)))
+
+;; Validate every sentence/clause of a string against unaudited iOS audit claims.
+(def- check-unaudited-clauses ((cs (list str)) (ctx str)) -> i64
+  (if (null cs) 0
+    (progn (check-unaudited-clause (car cs) ctx)
+           (check-unaudited-clauses (cdr cs) ctx))))
+
+;; Validate a list of meta notes against unaudited iOS symbol-audit claims.
+(def- check-unaudited-notes ((ns (list str)) (i i64)) -> i64
+  (if (null ns) 0
+    (progn
+      (check-unaudited-clauses (split-clauses-loop (car ns) 0 (len (car ns)) 0 nil)
+                               (cat "meta.notes[" (str i) "]"))
+      (check-unaudited-notes (cdr ns) (+ i 1)))))
+
+;; Ensure --meta text never contradicts derived iOS symbol-audit provenance.
+(def- check-meta-provenance ((meta MetaBlock) (ios-audited bool)) -> i64
+  (if ios-audited
+    0
+    (progn
+      (check-unaudited-clauses (split-clauses-loop (metablock-cold-process meta) 0 (len (metablock-cold-process meta)) 0 nil) "meta.cold_process_timing")
+      (check-unaudited-clauses (split-clauses-loop (metablock-linux-perf-stat meta) 0 (len (metablock-linux-perf-stat meta)) 0 nil) "meta.linux_perf_stat")
+      (check-unaudited-clauses (split-clauses-loop (metablock-stripped-sizes meta) 0 (len (metablock-stripped-sizes meta)) 0 nil) "meta.stripped_sizes")
+      (check-unaudited-clauses (split-clauses-loop (metablock-runner-note meta) 0 (len (metablock-runner-note meta)) 0 nil) "meta.reproduce_note")
+      (check-unaudited-notes (metablock-notes meta) 0))))
+
+;; Validates wall-time invariants, enforcing exact small-sample runner formulas in strict mode.
 (def- validate-wall-stat ((st WallStat) (ctx str) (allow-legacy bool) (warns (list str))) -> (list str)
   (let ((runs (wallstat-runs st))
         (warm (wallstat-warmup st))
@@ -493,6 +652,17 @@
        (error (cat "merge_clean_aot_compile: negative iqr_us at " ctx)))
       ((and (= runs 1) (or (not (= mn med)) (not (= med p95)) (not (= iqr 0))))
        (error (cat "merge_clean_aot_compile: runs=1 requires min=median=p95 and iqr=0 at " ctx)))
+      ((and (= runs 2) (or (not (= p95 (+ mn iqr))) (not (= med (/ (+ mn p95) 2)))))
+       (error (cat "merge_clean_aot_compile: runs=2 requires p95=min+iqr and median=(min+p95)/2 at " ctx
+                   " (min=" (str mn) ", median=" (str med) ", p95=" (str p95) ", iqr=" (str iqr) ")")))
+      ((and (= runs 3) (> p95 (+ mn iqr)))
+       (error (cat "merge_clean_aot_compile: runs=3 requires p95_us==min_us+iqr_us (got p95>min+iqr) at " ctx
+                   " (min=" (str mn) ", p95=" (str p95) ", iqr=" (str iqr) ")")))
+      ((and (= runs 4)
+            (let ((q1 (- p95 iqr)))
+              (or (< q1 mn) (< med q1) (> med (/ (+ q1 p95) 2)))))
+       (error (cat "merge_clean_aot_compile: runs=4 small-sample invariant failed at " ctx
+                   " (min=" (str mn) ", median=" (str med) ", p95=" (str p95) ", iqr=" (str iqr) ")")))
       ((< p95 (+ mn iqr))
        (if (and allow-legacy (= runs 3) (= p95 med))
          (cons (cat "legacy runs=3 p95_us==median_us < min_us+iqr_us preserved verbatim at " ctx
@@ -562,6 +732,9 @@
                    " (min=" (str mn) ", median=" (str med) ", max=" (str mx) ")")))
       ((and (= runs 1) (or (not (= mn med)) (not (= med mx))))
        (error (cat "merge_clean_aot_compile: perf runs=1 requires min=median=max at " sub-ctx)))
+      ((and (= runs 2) (not (= med (/ (+ mn mx) 2))))
+       (error (cat "merge_clean_aot_compile: perf runs=2 requires insns_u_median==(min+max)/2 at " sub-ctx
+                   " (min=" (str mn) ", median=" (str med) ", max=" (str mx) ")")))
       (t (make-perfstat runs med mn mx)))))
 
 ;; Decodes and validates a SizeRec from object m at key k.
@@ -762,10 +935,11 @@
 ;; Decodes and validates all --linux input documents into one LinuxWallBundle.
 (def- ingest-linux-wall-loop ((docs (list (pair str str))) (allow-legacy bool)
                               (has-prev bool) (prev-tc LinuxToolchains) (prev-meth str)
+                              (prev-aot bool) (prev-ginp bool)
                               (rows (map str LinuxWallRow)) (grows (map str GradleRow))
                               (warns (list str))) -> (pair LinuxWallBundle (list str))
   (if (null docs)
-    (cons (make-linuxwallbundle prev-tc prev-meth rows grows) warns)
+    (cons (make-linuxwallbundle prev-tc prev-meth prev-aot prev-ginp rows grows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -775,6 +949,15 @@
                 0))
            (meth (req-str root "methodology" label))
            (_ (check-clean-provenance meth (cat label ".methodology")))
+           (wq (check-quick-flag root label allow-legacy warns))
+           (raot (resolve-linux-aot-only root meth label allow-legacy wq))
+           (aot-ok (car raot))
+           (has-emb (and (has root "android_gradle_compose")
+                         (> (len (req-vec root "android_gradle_compose" label)) 0)))
+           (rginp (if has-emb
+                    (resolve-gradle-inproc root meth label allow-legacy (cdr raot))
+                    (cons nil (cdr raot))))
+           (ginp-ok (car rginp))
            (tco (req-obj root "toolchains" label))
            (tc (make-linuxtoolchains
                  (req-str tco "clang" (cat label ".toolchains"))
@@ -793,16 +976,18 @@
                            (not (equal (linuxtoolchains-kotlinc tc) (linuxtoolchains-kotlinc prev-tc)))
                            (not (equal (linuxtoolchains-gradle tc) (linuxtoolchains-gradle prev-tc)))
                            (not (equal (linuxtoolchains-android-sdk tc) (linuxtoolchains-android-sdk prev-tc)))
-                           (not (equal meth prev-meth))))
+                           (not (equal meth prev-meth))
+                           (not (eq aot-ok prev-aot))))
                 (error (cat "merge_clean_aot_compile: inconsistent Linux wall provenance across shards at " label))
                 0))
            (wv (req-vec root "workloads" label))
-           (r1 (decode-linux-wall-vec wv 0 (len wv) label allow-legacy rows warns))
+           (r1 (decode-linux-wall-vec wv 0 (len wv) label allow-legacy rows (cdr rginp)))
            (r2 (if (has root "android_gradle_compose")
                  (let ((gv (req-vec root "android_gradle_compose" label)))
                    (decode-gradle-vec gv 0 (len gv) label allow-legacy grows (cdr r1)))
                  (cons grows (cdr r1)))))
-      (ingest-linux-wall-loop (cdr docs) allow-legacy t tc meth (car r1) (car r2) (cdr r2)))))
+      (ingest-linux-wall-loop (cdr docs) allow-legacy t tc meth aot-ok (or prev-ginp ginp-ok)
+                              (car r1) (car r2) (cdr r2)))))
 
 ;; Decodes one Linux perf workload row and validates its counter and size invariants.
 (def- decode-linux-perf-row ((o (map str sym)) (ctx str)) -> LinuxPerfRow
@@ -839,11 +1024,12 @@
             (decode-linux-perf-vec v (+ i 1) n ctx (put acc id row))))))))
 
 ;; Decodes and validates all --linux-perf input documents into one LinuxPerfBundle.
-(def- ingest-linux-perf-loop ((docs (list (pair str str))) (has-prev bool)
+(def- ingest-linux-perf-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
                               (p-clang str) (p-swift str) (p-kt str) (p-sdk str) (p-meth str)
-                              (rows (map str LinuxPerfRow))) -> LinuxPerfBundle
+                              (rows (map str LinuxPerfRow))
+                              (warns (list str))) -> (pair LinuxPerfBundle (list str))
   (if (null docs)
-    (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth rows)
+    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -853,6 +1039,7 @@
                 0))
            (meth (req-str root "methodology" label))
            (_ (check-clean-provenance meth (cat label ".methodology")))
+           (wq (check-quick-flag root label allow-legacy warns))
            (tco (req-obj root "toolchains" label))
            (cl (req-str tco "clang" (cat label ".toolchains")))
            (sw (req-str tco "swiftc" (cat label ".toolchains")))
@@ -870,15 +1057,15 @@
                 0))
            (wv (req-vec root "workloads" label))
            (rows2 (decode-linux-perf-vec wv 0 (len wv) label rows)))
-      (ingest-linux-perf-loop (cdr docs) t cl sw kt sdk meth rows2))))
+      (ingest-linux-perf-loop (cdr docs) allow-legacy t cl sw kt sdk meth rows2 wq))))
 
 ;; Decodes and validates all --linux-gradle input documents into one GradleBundle.
 (def- ingest-gradle-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
-                          (p-gr str) (p-sdk str) (p-meth str)
+                          (p-gr str) (p-sdk str) (p-meth str) (p-inproc bool)
                           (rows (map str GradleRow))
                           (warns (list str))) -> (pair GradleBundle (list str))
   (if (null docs)
-    (cons (make-gradlebundle p-gr p-sdk p-meth rows) warns)
+    (cons (make-gradlebundle p-gr p-sdk p-meth p-inproc rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -888,6 +1075,9 @@
                 0))
            (meth (req-str root "methodology" label))
            (_ (check-clean-provenance meth (cat label ".methodology")))
+           (wq (check-quick-flag root label allow-legacy warns))
+           (rip (resolve-gradle-inproc root meth label allow-legacy wq))
+           (inproc (car rip))
            (tco (req-obj root "toolchains" label))
            (gr (req-str tco "gradle" (cat label ".toolchains")))
            (sdk (req-str tco "android_sdk" (cat label ".toolchains")))
@@ -897,12 +1087,13 @@
            (_ (check-clean-provenance gr (cat label ".toolchains.gradle")))
            (_ (check-clean-provenance sdk (cat label ".toolchains.android_sdk")))
            (_ (if (and has-prev
-                       (or (not (equal gr p-gr)) (not (equal sdk p-sdk)) (not (equal meth p-meth))))
+                       (or (not (equal gr p-gr)) (not (equal sdk p-sdk))
+                           (not (equal meth p-meth)) (not (eq inproc p-inproc))))
                 (error (cat "merge_clean_aot_compile: inconsistent Gradle provenance across shards at " label))
                 0))
            (gv (req-vec root "android_gradle_compose" label))
-           (r1 (decode-gradle-vec gv 0 (len gv) label allow-legacy rows warns)))
-      (ingest-gradle-loop (cdr docs) allow-legacy t gr sdk meth (car r1) (cdr r1)))))
+           (r1 (decode-gradle-vec gv 0 (len gv) label allow-legacy rows (cdr rip))))
+      (ingest-gradle-loop (cdr docs) allow-legacy t gr sdk meth inproc (car r1) (cdr r1)))))
 
 ;; Decodes a macOS workload's required metrics, checking zero_vm_symbols_audit honestly.
 (def- decode-mac-row ((o (map str sym)) (ctx str) (allow-legacy bool) (exact-scope bool)
@@ -1026,7 +1217,9 @@
                 0))
            (exact-scope (and (has root "zero_vm_symbols_audit_scope")
                              (equal (req-str root "zero_vm_symbols_audit_scope" label) "final-timed-release-links-before-strip")))
-           (hw-r (decode-mac-hw root label allow-legacy warns))
+           (_ (check-mac-methodology-clean meth exact-scope label))
+           (wq (check-quick-flag root label allow-legacy warns))
+           (hw-r (decode-mac-hw root label allow-legacy wq))
            (hw (car hw-r))
            (wv (req-vec root "workloads" label)))
       (bind ((rows2 (map str MacRow)) (hw2 (map str MacHw)) (w2 (list str)))
@@ -1152,6 +1345,25 @@
               (not (= (perfstat-runs (gradlerow-rel-perf ref)) (perfstat-runs (gradlerow-rel-perf cur)))))
         (error (cat "merge_clean_aot_compile: inconsistent Gradle runs/warmup scope on " id))
         (check-gradle-scopes (cdr specs) ref gmap)))))
+
+;; Reject --quick-sized sample counts in strict mode even when the quick flag is omitted.
+(def- check-strict-sample-floors ((l-ref (map str RawWallStat)) (p-ref (map str PerfStat))
+                                  (m-ref (map str RawWallStat)) (g-ref GradleRow)
+                                  (allow-legacy bool)) -> i64
+  (if allow-legacy
+    0
+    (let ((lf (wallstat-runs (rawwallstat-wall (get l-ref "alien_direct_arm64_ios_obj"))))
+          (ls (wallstat-runs (rawwallstat-wall (get l-ref "swiftc_o"))))
+          (pf (perfstat-runs (get p-ref "alien_direct_arm64_ios_obj")))
+          (mf (wallstat-runs (rawwallstat-wall (get m-ref "alien_direct_arm64_ios_obj"))))
+          (ms (wallstat-runs (rawwallstat-wall (get m-ref "swiftc_o"))))
+          (gw (wallstat-runs (rawwallstat-wall (gradlerow-dbg-wall g-ref))))
+          (gp (perfstat-runs (gradlerow-dbg-perf g-ref))))
+      (if (and (>= lf 5) (>= ls 3) (>= pf 2) (>= mf 5) (>= ms 3) (>= gw 3) (>= gp 2))
+        0
+        (error (cat "merge_clean_aot_compile: sample count below full-run minimum in strict mode (use full runs without --quick; lf="
+                    (str lf) ", ls=" (str ls) ", pf=" (str pf) ", mf=" (str mf)
+                    ", ms=" (str ms) ", gw=" (str gw) ", gp=" (str gp) ")"))))))
 
 ;; Checks that wall and perf agree on raw_bytes and text_bytes when both supply ELF sizes.
 (def- check-shared-elf-sizes ((keys (list str)) (ws (map str SizeRec)) (ps (map str SizeRec))
@@ -1337,15 +1549,14 @@
       (and (macrow-has-audit (get rows (workloadspec-id (car specs))))
            (all-mac-audited (cdr specs) rows))))
 
-;; Builds canonical v1 methodology notes directly from input provenance (zero circularity).
-(def- default-meta-block ((lin-meth str) (gradle-meth str) (ios-audited bool)
+;; Builds canonical v1 methodology notes directly from structured provenance (zero circularity).
+(def- default-meta-block ((aot-wall bool) (gr-inproc bool) (gradle-meth str) (ios-audited bool)
                           (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
                           (warns (list str))) -> MetaBlock
-  (let* ((aot-wall (contains-sub? lin-meth "ALIEN_TOUCH_AOT_ONLY"))
-         (note0 (if aot-wall
+  (let* ((note0 (if aot-wall
                   "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)."
-                  "Linux x86-64 wall-time runs were captured under the legacy pre-AOT-only wall harness (input methodology omitted -DALIEN_TOUCH_AOT_ONLY); load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)."))
-         (note1 (if (contains-sub? gradle-meth "in-process") gradle-meth
+                  "Linux x86-64 wall-time runs were captured under the legacy pre-AOT-only wall harness (input provenance did not establish -DALIEN_TOUCH_AOT_ONLY); load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)."))
+         (note1 (if gr-inproc gradle-meth
                   (cat gradle-meth " This input does not establish that Kotlin ran in the Gradle process; detached compiler work may not be counted.")))
          (ios-raw (sizerec-raw-bytes ap-lin-ios))
          (lin-gz (sizerec-gzip9-bytes ap-lin-ios))
@@ -1708,11 +1919,12 @@
          (empty-ws (make-wallstat 0 0 0 0 0 0))
          (empty-rw (make-rawwallstat empty-ws 0 nil 0 0))
          (empty-hw (make-machw "" empty-rw empty-rw empty-rw))
-         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" (map) (map) nil))
+         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" nil nil (map) (map) nil))
          (lb (car lin-r))
-         (pb (ingest-linux-perf-loop perf-docs nil "" "" "" "" "" (map)))
+         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" (map) (cdr lin-r)))
+         (pb (car perf-r))
          (has-gr (not (null gr-docs)))
-         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" (map) (cdr lin-r)))
+         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" nil (map) (cdr perf-r)))
          (gb (car gr-r))
          (mac-r (ingest-mac-loop mac-docs (= (len mac-docs) 1) allow-legacy
                                  nil "" empty-mtc "" empty-hw (map) (map) (cdr gr-r)))
@@ -1736,6 +1948,12 @@
               (macrow-stats (get (macbundle-rows mb) "alienpic"))
               (macbundle-rows mb)))
          (_ (check-gradle-scopes gspecs (get gmap "pulse_feed_generated_compose") gmap))
+         (_ (check-strict-sample-floors
+              (linuxwallrow-stats (get (linuxwallbundle-rows lb) "alienpic"))
+              (linuxperfrow-perf (get (linuxperfbundle-rows pb) "alienpic"))
+              (macrow-stats (get (macbundle-rows mb) "alienpic"))
+              (get gmap "pulse_feed_generated_compose")
+              allow-legacy))
          (mr (merge-linux-rows-loop specs (linuxwallbundle-rows lb)
                                     (linuxperfbundle-rows pb) (macbundle-rows mb)
                                     allow-legacy nil (cdr mac-r)))
@@ -1743,13 +1961,16 @@
          (warns (reverse (cdr mr)))
          (hw (select-mac-hw mb hw-id))
          (gr-meth (if has-gr (gradlebundle-methodology gb) (linuxwallbundle-methodology lb)))
+         (gr-inproc (if has-gr (gradlebundle-kotlin-in-proc gb) (linuxwallbundle-gradle-in-proc lb)))
+         (ios-audited (all-mac-audited specs (macbundle-rows mb)))
          (ap-merged (car merged-rows))
          (ap-mac-ios (get (macrow-stats (get (macbundle-rows mb) "alienpic")) "alien_direct_arm64_ios_obj"))
          (meta (if has-meta
                  (decode-meta-template meta-raw meta-label)
-                 (default-meta-block (linuxwallbundle-methodology lb) gr-meth
-                                     (all-mac-audited specs (macbundle-rows mb))
+                 (default-meta-block (linuxwallbundle-c11-aot-only lb) gr-inproc gr-meth
+                                     ios-audited
                                      (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns)))
+         (_ (check-meta-provenance meta ios-audited))
          (lc (resolve-line-counts (macbundle-rows mb) gmap (metablock-meta-lines meta)))
          (json-out (fmt-v1-document meta lc ltc merged-rows gmap mb hw))
          (_ (check-clean-output json-out))
@@ -1901,17 +2122,44 @@
                    (str (len (mergereport-warnings rep))) " warning(s))"))
        0))))
 
+;; Run deterministic self-check regression fixtures for stats and provenance checks.
+(def- merge-self-check () -> i64 (!io !try)
+  (let* ((bad-n3 (xa-try (lambda () (validate-wall-stat (make-wallstat 3 1 200 1000000300 100 200) "n3" nil nil))))
+         (bad-n2 (xa-try (lambda () (validate-wall-stat (make-wallstat 2 1 100 300 100 200) "n2" nil nil))))
+         (ok-n3 (validate-wall-stat (make-wallstat 3 1 200 300 100 200) "n3-ok" nil nil))
+         (p2-bad-obj (parse-json-root "{\"m\":{\"runs\":2,\"insns_u_median\":100,\"insns_u_min\":100,\"insns_u_max\":300}}" "p2"))
+         (p2-bad (xa-try (lambda () (decode-perf-stat p2-bad-obj "m" "p2"))))
+         (p2-ok-obj (parse-json-root "{\"m\":{\"runs\":2,\"insns_u_median\":200,\"insns_u_min\":100,\"insns_u_max\":300}}" "p2-ok"))
+         (p2-ok (decode-perf-stat p2-ok-obj "m" "p2-ok"))
+         (bad-mac (xa-try (lambda () (check-mac-methodology-clean "No nm ran on the final artifact." t "mac"))))
+         (empty-m (parse-json-root "{}" "empty"))
+         (bad-lin (xa-try (lambda () (resolve-linux-aot-only empty-m "Build does not set ALIEN_TOUCH_AOT_ONLY." "lin" nil nil))))
+         (bad-gr (xa-try (lambda () (resolve-gradle-inproc empty-m "Gradle did not force in-process Kotlin." "gr" nil nil))))
+         (bad-meta (make-metablock "ok" "ok" "ok" "ok" "ok" "ok" nil "" "" "" "" ""
+                                   (list "No issues. All exact links passed.")
+                                   (make-linecounts nil "" 0 0 0 0 0 0)))
+         (meta-rej (xa-try (lambda () (check-meta-provenance bad-meta nil)))))
+    (if (and (null ok-n3) (= (perfstat-med p2-ok) 200)
+             (eq (at bad-n3 0) 'err) (eq (at bad-n2 0) 'err) (eq (at p2-bad 0) 'err)
+             (eq (at bad-mac 0) 'err) (eq (at bad-lin 0) 'err) (eq (at bad-gr 0) 'err)
+             (eq (at meta-rej 0) 'err))
+      (progn (print "[PASS] merge_clean_aot_compile self-check fixtures") 0)
+      (error "merge_clean_aot_compile: self-check fixture accepted invalid input"))))
+
 ;; CLI entry point catching errors cleanly to exit 1 with a single diagnostic.
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !try)
-  (let ((res (xa-try
-               (lambda ()
-                 (let ((opts (parse-cli-args (cdr (sys-argv))
-                               (make-mergeopts nil nil nil nil "" "" "pulse_feed" nil nil))))
-                   (if (mergeopts-show-help opts)
-                     (print-usage)
-                     (run-merge opts)))))))
-    (if (eq (at res 0) 'ok)
-      (j-erase (at res 1))
-      (progn
-        (print-err (cat "[FAIL] " (j-erase (at res 1))))
-        1))))
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--self-check"))
+      (merge-self-check)
+      (let ((res (xa-try
+                   (lambda ()
+                     (let ((opts (parse-cli-args args
+                                   (make-mergeopts nil nil nil nil "" "" "pulse_feed" nil nil))))
+                       (if (mergeopts-show-help opts)
+                         (print-usage)
+                         (run-merge opts)))))))
+        (if (eq (at res 0) 'ok)
+          (j-erase (at res 1))
+          (progn
+            (print-err (cat "[FAIL] " (j-erase (at res 1))))
+            1))))))
