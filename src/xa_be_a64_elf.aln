@@ -645,7 +645,8 @@
                  (tgt (nth 2 o1)))
              (if (and (fx= (fxand live-aft rbit) 0)
                       (xa-be-a64-peep-flags-dead-blk-ft-p tail-out flag-m ft-fdead 16)
-                      (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))
+                      (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                          (and (not (null flag-m)) (has flag-m tgt))))
                (let ((eff-cc (if (equal (nth 1 o1) "ne") cc (xa-be-a64-invert-cc cc))))
                  (list (list 'bcond eff-cc tgt) tail-out tail-lout))
                nil)))
@@ -743,7 +744,8 @@
                     (equal (nth 1 o0) d) (not (equal b d)) (fx< b 31)
                     (fx= (fxand (car lout) (xa-be-a64-peep-gbit d)) 0)
                     (if (null tail-out) ft-fdead (xa-be-a64-peep-flags-dead-blk-p tail-out flag-m 16))
-                    (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))
+                    (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                        (and (not (null flag-m)) (has flag-m tgt))))
              (let ((cop (case (car sk) (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr))))
                (list 'shcmp (list cop b rn (cdr sk)) (list 'bcond sw tgt) tail-out tail-lout (car (cdr lout))))
              nil)))
@@ -809,7 +811,8 @@
                           (let ((after-o3 (cdr (cdr tail-out)))
                                 (tgt (nth 2 o3)))
                             (and (if (null after-o3) ft-fdead (xa-be-a64-peep-flags-dead-blk-p after-o3 flag-m 16))
-                                 (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))))))
+                                 (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                                     (and (not (null flag-m)) (has flag-m tgt))))))))
               (let* ((dst (nth 1 o1))
                      (o2 (car tail-out))
                      (lo2 (fxshr (nth 3 o1) k))
@@ -838,7 +841,8 @@
                        (or (equal (nth 1 o1) "ne") (equal (nth 1 o1) "eq"))
                        (let ((tgt (nth 2 o1)))
                          (and (xa-be-a64-peep-flags-dead-blk-ft-p tail-out flag-m ft-fdead 16)
-                              (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has flag-m tgt)))))
+                              (or (not (xa-be-x64-peep-local-lbl-p tgt))
+                                  (and (not (null flag-m)) (has flag-m tgt))))))
                   (let ((eff-cc (if (equal (nth 1 o1) "ne") cc (xa-be-a64-invert-cc cc))))
                     (list 'cset2 ins (list 'bcond eff-cc (nth 2 o1)) tail-out tail-lout laft)))
                  (t nil))))))
@@ -1859,14 +1863,16 @@
 
 ;; Run `xa-be-a64-peep-pair-ldst-ex-bp` while preventing `merge-epilogues` from threading or deduping across any `bp-lbls` edge.
 (def xa-be-a64-peep-pair-ldst-bp (xs fp-only bp-lbls)
-  (if (or fp-only (null bp-lbls) (fx= (map-len bp-lbls) 0))
-    (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls)
-    (if (not (xa-be-a64-bp-guard-needed-p xs bp-lbls))
-      (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls)
-      (let ((tok (list 'nop)))
-        (xa-be-a64-bp-guard-strip
-          (xa-be-a64-peep-pair-ldst-ex-bp (xa-be-a64-bp-guard-insert xs bp-lbls tok nil) nil fp-only bp-lbls)
-          tok nil)))))
+  (cond
+    ((or fp-only (null bp-lbls) (fx= (map-len bp-lbls) 0))
+     (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls))
+    ((not (xa-be-a64-bp-guard-needed-p xs bp-lbls))
+     (xa-be-a64-peep-pair-ldst-ex-bp xs nil fp-only bp-lbls))
+    (t
+     (let ((tok (list 'nop)))
+       (xa-be-a64-bp-guard-strip
+         (xa-be-a64-peep-pair-ldst-ex-bp (xa-be-a64-bp-guard-insert xs bp-lbls tok nil) nil fp-only bp-lbls)
+         tok nil)))))
 
 ;; Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`).
 (def- xa-be-a64-peep-drop-keys-loop (ks m drop-m acc)
