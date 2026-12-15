@@ -41,7 +41,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="docs/RECSYS.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>600</strong> Lean proofs.
+      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>600</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -293,7 +293,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 **Alien-ML (`lib/ml/`, 318 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
-  - **Single-GPU A100:** **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast`, **1.69x** faster real-weight `Gemma-4-31B` NVFP4 at **1.95x** less VRAM ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)), and **2.06x** faster `GPT-OSS-120B` MXFP4 (`155.9 tok/s`, [results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
+  - **Single-GPU A100:** **1.05x-4.32x** faster Llama-3 than PyTorch `gpt-fast` (60 wins, 0 ties, 0 losses), **1.69x** faster `Gemma-4-31B` NVFP4 at **1.95x** less VRAM ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)), and **2.06x** faster `GPT-OSS-120B` MXFP4 (`155.9 tok/s`, [results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
   - **4xB300 Blackwell (`sm_103`, vs PyTorch `2.9` + cuDNN `9.12` · [results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, **1.28x-2.81x** 1-GPU NVFP4 (**1.28x** 38-cell geomean, 6 microkernel cells Active WIP; unscored **1.17x** 2-CTA `FP8` FA4 `1,854 TF` vs `BF16`)
   - **2xH100 NV18 & 4x/8xA100:** **1.15x-1.29x** faster 70B TP2 decode on 2xH100 (`1,682 tok/s` FP8, [results](bench/ml/results_msl_2xh100_sm90a_oss.json)), **1.54x** faster 8xA100 TP8 70B (`557.8 tok/s`, [results](bench/ml/results_8gpu_70b_oss.json)), and **1.54x** faster 4xA100 70B speculative decoding ([results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
   - **Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**

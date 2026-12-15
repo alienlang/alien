@@ -443,98 +443,98 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` l
 
 Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, median with `[min, max]` interval overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json)).
 
-Baseline: PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`).
+Baseline: PyTorch `2.8.0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + Triton `3.4.0` + FlashAttn-2 + matched cuBLAS `12.8.4` / `120804`), on the same NVIDIA A100-SXM4-80GB host (fresh 3-process Alien-ML runs reusing the PyTorch `2.8.0` / Triton `3.4.0` captures from the same host session under identical 5-replay prefill warmup).
 
-- **Overall 60-cell scorecard:** **53 Alien wins / 7 ties / 0 PyTorch wins**.
+- **Overall 60-cell scorecard:** **60 Alien wins / 0 ties / 0 PyTorch wins** (**1.05x-4.32x** faster across all 60 cells).
 - **By phase:**
-  - Decode: **35 wins / 1 tie / 0 losses**
-  - Prefill: **18 wins / 6 ties / 0 losses**
+  - Decode: **36 wins / 0 ties / 0 losses**
+  - Prefill: **24 wins / 0 ties / 0 losses**
 - **By precision:**
-  - `W8A16`: **15 wins / 0 ties / 0 losses**
-  - `W4A16`: **15 wins / 0 ties / 0 losses**
-  - `BF16`: **13 wins / 2 ties / 0 losses**
-  - Strict IEEE `FP32`: **10 wins / 5 ties / 0 losses**
-- **Correctness & memory:** **7/7** numerical parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`, all non-tie top-1 exact, `active_handles == 0` across all 3 runs).
+  - `W8A16`: **15 wins / 0 ties / 0 losses** (**1.14x-2.23x**)
+  - `W4A16`: **15 wins / 0 ties / 0 losses** (**1.28x-4.32x**)
+  - `BF16`: **15 wins / 0 ties / 0 losses** (**1.07x-1.37x**)
+  - Strict IEEE `FP32`: **15 wins / 0 ties / 0 losses** (**1.05x-2.10x**; opt-in `XFORM_STATIC_WEIGHTS` caches K-major FP32 linear weights when NN times faster, up to `2x` FP32 linear-weight VRAM)
+- **Correctness & memory:** **7/7** numerical parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`, all non-tie top-1 exact, all `22/22` Alien and `22/22` PyTorch logit tensors finite, `active_handles == 0` across all 3 runs).
 
 <details>
-<summary>Full 60-cell NVIDIA A100-80GB Llama-3 inference table</summary>
+<summary>Full 60-cell NVIDIA A100-80GB Llama-3 inference breakdown</summary>
 
 - **Llama-3 1B `BF16`:**
-  - **Prefill `S=128` (ms):** 2.89 vs 3.13 (1.08x tie)
-  - **Prefill `S=512` (ms):** **6.06** vs 7.13 (**1.18x**)
-  - **Decode `B=1` (ms/tok):** **2.07** vs 2.66 (**1.28x**)
-  - **Decode `B=8` (ms/step):** **2.62** vs 2.82 (**1.08x**)
-  - **Decode `B=32` (ms/step):** **2.69** vs 3.19 (**1.19x**)
+  - **Prefill `S=128` (ms):** **2.68** vs 3.14 (**1.17x**)
+  - **Prefill `S=512` (ms):** **5.98** vs 7.32 (**1.22x**)
+  - **Decode `B=1` (ms/tok):** **1.95** vs 2.67 (**1.37x**)
+  - **Decode `B=8` (ms/step):** **2.13** vs 2.79 (**1.31x**)
+  - **Decode `B=32` (ms/step):** **2.43** vs 3.12 (**1.28x**)
 - **Llama-3 1B `W8A16`:**
-  - **Prefill `S=128` (ms):** **4.70** vs 8.83 (**1.88x**)
-  - **Prefill `S=512` (ms):** **11.06** vs 12.42 (**1.12x**)
-  - **Decode `B=1` (ms/tok):** **1.71** vs 2.31 (**1.35x**)
-  - **Decode `B=8` (ms/step):** **1.95** vs 2.37 (**1.21x**)
-  - **Decode `B=32` (ms/step):** **2.71** vs 3.36 (**1.24x**)
+  - **Prefill `S=128` (ms):** **4.65** vs 8.65 (**1.86x**)
+  - **Prefill `S=512` (ms):** **10.53** vs 14.16 (**1.34x**)
+  - **Decode `B=1` (ms/tok):** **1.63** vs 2.25 (**1.38x**)
+  - **Decode `B=8` (ms/step):** **1.82** vs 2.47 (**1.36x**)
+  - **Decode `B=32` (ms/step):** **2.45** vs 3.26 (**1.33x**)
 - **Llama-3 1B `W4A16`:**
-  - **Prefill `S=128` (ms):** **4.75** vs 14.80 (**3.12x**)
-  - **Prefill `S=512` (ms):** **15.30** vs 55.97 (**3.66x**)
-  - **Decode `B=1` (ms/tok):** **1.38** vs 1.64 (**1.19x**)
-  - **Decode `B=8` (ms/step):** **2.05** vs 2.50 (**1.22x**)
-  - **Decode `B=32` (ms/step):** **2.77** vs 6.10 (**2.20x**)
+  - **Prefill `S=128` (ms):** **4.73** vs 14.92 (**3.16x**)
+  - **Prefill `S=512` (ms):** **14.77** vs 56.05 (**3.80x**)
+  - **Decode `B=1` (ms/tok):** **1.25** vs 1.66 (**1.33x**)
+  - **Decode `B=8` (ms/step):** **1.60** vs 2.49 (**1.56x**)
+  - **Decode `B=32` (ms/step):** **2.52** vs 6.08 (**2.42x**)
 - **Llama-3 1B `FP32`:**
-  - **Prefill `S=128` (ms):** 18.05 vs 18.16 (1.01x tie)
-  - **Prefill `S=512` (ms):** **60.74** vs 62.73 (**1.03x**)
-  - **Decode `B=1` (ms/tok):** **3.87** vs 4.36 (**1.13x**)
-  - **Decode `B=8` (ms/step):** **6.41** vs 7.94 (**1.24x**)
-  - **Decode `B=32` (ms/step):** **7.22** vs 10.49 (**1.45x**)
+  - **Prefill `S=128` (ms):** **16.06** vs 19.42 (**1.21x**)
+  - **Prefill `S=512` (ms):** **59.07** vs 65.93 (**1.12x**)
+  - **Decode `B=1` (ms/tok):** **3.40** vs 4.09 (**1.20x**)
+  - **Decode `B=8` (ms/step):** **3.68** vs 7.75 (**2.10x**)
+  - **Decode `B=32` (ms/step):** **6.15** vs 10.76 (**1.75x**)
 - **Llama-3 3B `BF16`:**
-  - **Prefill `S=128` (ms):** **6.63** vs 7.32 (**1.10x**)
-  - **Prefill `S=512` (ms):** **15.14** vs 15.76 (**1.04x**)
-  - **Decode `B=1` (ms/tok):** **4.86** vs 5.77 (**1.19x**)
-  - **Decode `B=8` (ms/step):** **5.85** vs 6.27 (**1.07x**)
-  - **Decode `B=32` (ms/step):** **6.06** vs 6.95 (**1.15x**)
+  - **Prefill `S=128` (ms):** **6.39** vs 7.55 (**1.18x**)
+  - **Prefill `S=512` (ms):** **14.49** vs 15.72 (**1.08x**)
+  - **Decode `B=1` (ms/tok):** **4.73** vs 5.78 (**1.22x**)
+  - **Decode `B=8` (ms/step):** **5.04** vs 6.27 (**1.25x**)
+  - **Decode `B=32` (ms/step):** **5.75** vs 6.91 (**1.20x**)
 - **Llama-3 3B `W8A16`:**
-  - **Prefill `S=128` (ms):** **10.62** vs 20.22 (**1.90x**)
-  - **Prefill `S=512` (ms):** **25.98** vs 30.35 (**1.17x**)
-  - **Decode `B=1` (ms/tok):** **3.56** vs 4.66 (**1.31x**)
-  - **Decode `B=8` (ms/step):** **3.92** vs 4.93 (**1.26x**)
-  - **Decode `B=32` (ms/step):** **5.74** vs 6.89 (**1.20x**)
+  - **Prefill `S=128` (ms):** **10.52** vs 20.29 (**1.93x**)
+  - **Prefill `S=512` (ms):** **24.57** vs 30.35 (**1.24x**)
+  - **Decode `B=1` (ms/tok):** **3.58** vs 4.55 (**1.27x**)
+  - **Decode `B=8` (ms/step):** **4.00** vs 5.06 (**1.26x**)
+  - **Decode `B=32` (ms/step):** **5.51** vs 6.95 (**1.26x**)
 - **Llama-3 3B `W4A16`:**
-  - **Prefill `S=128` (ms):** **11.06** vs 41.19 (**3.72x**)
-  - **Prefill `S=512` (ms):** **39.24** vs 159.17 (**4.06x**)
-  - **Decode `B=1` (ms/tok):** **2.69** vs 3.32 (**1.23x**)
-  - **Decode `B=8` (ms/step):** **3.99** vs 5.76 (**1.45x**)
-  - **Decode `B=32` (ms/step):** **5.95** vs 12.51 (**2.10x**)
+  - **Prefill `S=128` (ms):** **10.94** vs 41.35 (**3.78x**)
+  - **Prefill `S=512` (ms):** **37.85** vs 159.33 (**4.21x**)
+  - **Decode `B=1` (ms/tok):** **2.58** vs 3.36 (**1.30x**)
+  - **Decode `B=8` (ms/step):** **3.38** vs 5.77 (**1.71x**)
+  - **Decode `B=32` (ms/step):** **5.68** vs 12.82 (**2.26x**)
 - **Llama-3 3B `FP32`:**
-  - **Prefill `S=128` (ms):** 46.60 vs 47.70 (1.02x tie)
-  - **Prefill `S=512` (ms):** 175.19 vs 173.77 (0.99x tie)
-  - **Decode `B=1` (ms/tok):** **9.17** vs 10.08 (**1.10x**)
-  - **Decode `B=8` (ms/step):** **15.51** vs 16.88 (**1.09x**)
-  - **Decode `B=32` (ms/step):** **17.36** vs 23.21 (**1.34x**)
+  - **Prefill `S=128` (ms):** **43.01** vs 48.99 (**1.14x**)
+  - **Prefill `S=512` (ms):** **167.75** vs 177.95 (**1.06x**)
+  - **Decode `B=1` (ms/tok):** **8.54** vs 9.80 (**1.15x**)
+  - **Decode `B=8` (ms/step):** **9.15** vs 16.62 (**1.82x**)
+  - **Decode `B=32` (ms/step):** **15.33** vs 22.23 (**1.45x**)
 - **Llama-3 8B `BF16`:**
-  - **Prefill `S=128` (ms):** **13.80** vs 15.53 (**1.12x**)
-  - **Prefill `S=512` (ms):** **33.52** vs 34.62 (**1.03x**)
-  - **Decode `B=1` (ms/tok):** **10.04** vs 11.24 (**1.12x**)
-  - **Decode `B=8` (ms/step):** 11.05 vs 11.00 (0.99x tie)
-  - **Decode `B=32` (ms/step):** **12.04** vs 13.31 (**1.10x**)
+  - **Prefill `S=128` (ms):** **13.57** vs 15.36 (**1.13x**)
+  - **Prefill `S=512` (ms):** **32.48** vs 34.63 (**1.07x**)
+  - **Decode `B=1` (ms/tok):** **9.92** vs 11.24 (**1.13x**)
+  - **Decode `B=8` (ms/step):** **10.32** vs 11.39 (**1.10x**)
+  - **Decode `B=32` (ms/step):** **11.79** vs 13.01 (**1.10x**)
 - **Llama-3 8B `W8A16`:**
-  - **Prefill `S=128` (ms):** **22.11** vs 48.29 (**2.18x**)
-  - **Prefill `S=512` (ms):** **59.83** vs 69.20 (**1.16x**)
-  - **Decode `B=1` (ms/tok):** **6.43** vs 8.62 (**1.34x**)
-  - **Decode `B=8` (ms/step):** **7.45** vs 8.88 (**1.19x**)
-  - **Decode `B=32` (ms/step):** **10.09** vs 11.21 (**1.11x**)
+  - **Prefill `S=128` (ms):** **21.74** vs 48.48 (**2.23x**)
+  - **Prefill `S=512` (ms):** **57.69** vs 69.38 (**1.20x**)
+  - **Decode `B=1` (ms/tok):** **6.73** vs 9.20 (**1.37x**)
+  - **Decode `B=8` (ms/step):** **7.83** vs 8.95 (**1.14x**)
+  - **Decode `B=32` (ms/step):** **9.83** vs 11.36 (**1.16x**)
 - **Llama-3 8B `W4A16`:**
-  - **Prefill `S=128` (ms):** **24.66** vs 99.94 (**4.05x**)
-  - **Prefill `S=512` (ms):** **93.22** vs 389.82 (**4.18x**)
-  - **Decode `B=1` (ms/tok):** **4.88** vs 6.02 (**1.24x**)
-  - **Decode `B=8` (ms/step):** **7.05** vs 10.16 (**1.44x**)
-  - **Decode `B=32` (ms/step):** **10.60** vs 27.63 (**2.61x**)
+  - **Prefill `S=128` (ms):** **24.20** vs 99.75 (**4.12x**)
+  - **Prefill `S=512` (ms):** **90.52** vs 390.67 (**4.32x**)
+  - **Decode `B=1` (ms/tok):** **4.75** vs 6.08 (**1.28x**)
+  - **Decode `B=8` (ms/step):** **6.22** vs 12.04 (**1.94x**)
+  - **Decode `B=32` (ms/step):** **10.36** vs 27.63 (**2.67x**)
 - **Llama-3 8B `FP32`:**
-  - **Prefill `S=128` (ms):** 111.61 vs 110.92 (0.99x tie)
-  - **Prefill `S=512` (ms):** 420.89 vs 417.41 (0.99x tie)
-  - **Decode `B=1` (ms/tok):** **19.92** vs 20.67 (**1.04x**)
-  - **Decode `B=8` (ms/step):** **32.67** vs 35.29 (**1.08x**)
-  - **Decode `B=32` (ms/step):** **37.07** vs 45.75 (**1.23x**)
+  - **Prefill `S=128` (ms):** **105.71** vs 112.44 (**1.06x**)
+  - **Prefill `S=512` (ms):** **405.11** vs 427.40 (**1.05x**)
+  - **Decode `B=1` (ms/tok):** **18.82** vs 20.28 (**1.08x**)
+  - **Decode `B=8` (ms/step):** **20.26** vs 34.39 (**1.70x**)
+  - **Decode `B=32` (ms/step):** **33.38** vs 44.53 (**1.33x**)
 
 </details>
 
-- **Tie band**: All 7 inference ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band.
+- **Zero ties & clean separation:** All 60 inference cells separate cleanly outside the 3% tie band (minimum win **1.055x** on strict IEEE `8B FP32 S=512` at `91.3%` of A100's `19.5 TF/s` FP32 peak).
 - **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), **8/8 parity-verified wins**, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW):
   - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`).
   - **`gpt-bf16`:** **15.55 ms** (`42.3%` MFU) vs `16.94 ms` (**1.089x**).

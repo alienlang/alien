@@ -1979,19 +1979,22 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
 
 On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, interval-overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json)):
 
-- **Headline result**: Alien-ML (`alien-ml-cuda`) scores **53 wins / 7 ties / 0 PyTorch wins** across the 60-cell Llama-3 (`1B`, `3B`, `8B`) matrix against PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`).
+- **Headline result**: Alien-ML (`alien-ml-cuda`) scores **60 wins / 0 ties / 0 PyTorch wins** (**1.05x-4.32x**) across Llama-3 (`1B`, `3B`, `8B`) vs PyTorch `2.8.0` `gpt-fast` (`torch.compile` + CUDA Graphs + Triton `3.4.0` + FlashAttn-2 + matched cuBLAS `12.8.4` / `120804`).
+  - Measured on the same NVIDIA A100-SXM4-80GB host: fresh 3-process Alien-ML runs reusing the PyTorch `2.8.0` / Triton `3.4.0` captures from the same host session under symmetric 5-replay prefill warmup.
 - **By stage**:
-  - Decode: **35 wins / 1 tie / 0 losses**.
-  - Prefill: **18 wins / 6 ties / 0 losses**.
+  - Decode: **36 wins / 0 ties / 0 losses**.
+  - Prefill: **24 wins / 0 ties / 0 losses**.
 - **By precision**:
-  - `W8A16`: **15 / 0 / 0** clean sweep (up to **2.18x** prefill and **1.35x** decode).
-  - `W4A16`: **15 / 0 / 0** clean sweep (up to **4.18x** prefill and **2.61x** `B=32` decode).
-  - `BF16`: **13 / 2 / 0** (`8B` `S=512` at `33.52` vs `34.62 ms`; `B=1` at `10.04` vs `11.24 ms`, `73.4%` HBM2e peak; ties at `1B S=128` and `8B B=8`).
-  - Strict IEEE `FP32`: **10 / 5 / 0** (`9/9` decode wins, `1/6` prefill win, and `5` prefill ties within `0.6%-2.3%`).
+  - `W8A16`: **15 / 0 / 0** clean sweep (up to **2.23x** prefill and **1.38x** decode).
+  - `W4A16`: **15 / 0 / 0** clean sweep (up to **4.32x** prefill and **2.67x** `B=32` decode).
+  - `BF16`: **15 / 0 / 0** clean sweep (**1.07x-1.37x**; `1B S=128` `2.68` vs `3.14 ms`; `8B B=8` `10.32` vs `11.39 ms`, `72.0%` HBM2e).
+  - Strict IEEE `FP32`: **15 / 0 / 0** clean sweep (**1.05x-2.10x**; `8B S=512` at `405.11` vs `427.40 ms`, `91.3%` FP32 peak; `8B B=1` at `18.82` vs `20.28 ms`, `78.3%` HBM2e).
 - **Key kernel optimizations**:
   - Quantized MMA & GEMV: W8A16/W4A16 tensor-core MMA GEMM (`M > 8`) and batched 4-bit Turbo GEMV.
-  - Prefill & attention: native-BSHD `FLASH_ATTN_FWD`, bounded cached cuBLASLt on cuBLAS `13.5.1`, stream-drained cuBLASLt tuning budget, and 64-row CTA FP32 FlashAttention forward.
-  - Fused decode: `ROPE_PAGED_KV_WRITE`, 128-bit BF16 GEMV, and fused residual RMSNorm + SwiGLU.
+  - Prefill & attention: native-BSHD `FLASH_ATTN_FWD`, fused BF16 `XFORM_GEMM_SWIGLU` (`128x80`, `180` CTAs across `108` SMs on 8B), fused GQA `XFORM_ROPE_QKV_BSHD`, 64-candidate cuBLASLt cold-L2 autotuning, and 64-row CTA FP32 FlashAttention forward.
+  - Opt-in `XFORM_STATIC_WEIGHTS 1`: caches K-major FP32 linear weights when NN times faster (up to `2x` FP32 linear-weight VRAM).
+  - Revoking with `XFORM_STATIC_WEIGHTS 0` advances `static_epoch`: prior static-weight graphs must be freed and recaptured (`CGRAPH_RUN` returns `ERR_STALE_HANDLE`), and `1 -> 0 -> 1` while an old graph stays live can briefly hold old and new copies until freed.
+  - Fused decode: `ROPE_PAGED_KV_WRITE`, 128-bit BF16/FP32 GEMV (`M=1`), skinny-M split-K MMA/FFMA (`M=2..8`), and fused residual RMSNorm + SwiGLU.
 - **Parity & leak gate**: **7/7** parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`), `active_handles == 0` on every run. See the full 60-cell breakdown in [`docs/benchmarks.md`](benchmarks.md#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard).
 - **Single-GPU A100-80GB LLM pre-training scorecard ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW)**:
   - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`, update rel-L2 `<= 5.3e-4`).
