@@ -421,7 +421,7 @@ func xaAirOptDceLiveOps(wl any, live map[any]any) map[any]any {
 // In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 // local
 // !unique: live: !map
-func xaAirOptDceLiveSweep(blocks any, todo any, live map[any]any, edits any, b any, insts any, i any, acc any, changed any, dstTail any) any {
+func xaAirOptDceLiveSweep(blocks []any, todo any, live map[any]any, edits any, b int64, insts any, i int64, acc any, changed any, dstTail any) any {
 	if (i >= 0) {
 		ins := alVecRef(insts, i)
 		first := alEq(dstTail, alSym("start"))
