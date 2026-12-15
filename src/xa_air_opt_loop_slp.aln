@@ -1857,7 +1857,7 @@
     ((equal ety "f32") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.add" "v.mul" "v.fma") (map)))
     ((equal ety "i32")
      (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil)
-       (list "v.add" "v.sub" "v.mul" "v.and" "v.or" "v.xor" "v.cmpgt" "v.cmpeq") (map)))
+       (list "v.add" "v.sub" "v.mul" "v.and" "v.or" "v.xor" "v.cmpgt") (map)))
     ((equal ety "i8") (xa-air-opt-lv-w4-ops-p (xa-air-opt-lv-ms-trees gs nil) (list "v.xor" "v.or") (map)))
     (t nil)))
 
@@ -2667,18 +2667,22 @@
 ;; Memoized `i32` DAG builder: parses `a` (tagged by `<< 3` when `tag-p`) into an SLP value DAG, returning `(node . memo)`
 ;; or nil. Supports loads, constants, invariants, `+`/`-`/`*`/`&`/`|`/`^`, shifts, `l.select`, and constant `fx/`/`fxmod`.
 (def- xa-air-opt-lv-vt-i32 (a tag-p cx lds memo (d i64))
-  (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1))
+  (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
+         (fx (vec-ref cx 1))
          (cv (xa-air-opt-lv-i64-const r cx))
          (mkey (if (xa-air-opt-licm-var-p r) (cat (nth 1 r) (if tag-p ":t" ":u")) "")))
     (cond
       ((fx> d 48) nil)
       ((and (not (equal mkey "")) (has memo mkey)) (cons (get memo mkey) memo))
       ((numberp cv)
-       (if tag-p
-         (if (= (mod cv 8) 0)
-           (let ((u (/ cv 8))) (if (and (>= u -2147483648) (<= u 2147483647)) (cons (list 'ic u) memo) nil))
-           nil)
-         (if (and (>= cv -2147483648) (<= cv 2147483647)) (cons (list 'ic cv) memo) nil)))
+       (cond
+         (tag-p
+          (if (= (mod cv 8) 0)
+            (let ((u (/ cv 8))) (if (and (>= u -2147483648) (<= u 2147483647)) (cons (list 'ic u) memo) nil))
+            nil))
+         ((and (>= cv -2147483648) (<= cv 2147483647))
+          (cons (list 'ic cv) memo))
+         (t nil)))
       ((not (xa-air-opt-licm-var-p r)) nil)
       ((and (equal (xa-air-opt-licm-type-of (nth 1 r) (vec-ref fx 2)) "i64") (xa-air-opt-lv-vt-inv-p r cx))
        (cons (list 'ii32 r tag-p) memo))
