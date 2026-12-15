@@ -38,6 +38,8 @@
     "(export-c \"mb_swizzle\" mb-swizzle ((src c-bytes) (dst c-mut-bytes) (perm i32) (cnt i32)) -> i32 :on-error -77)\n"
     "(export-c \"mb_yuv420_rgba\" mb-yuv420-rgba ((y c-bytes) (uv c-bytes) (dst c-mut-bytes) (w i32) (h i32) (bpp i32)) -> i32 :on-error -77)\n"
     "(export-c \"mb_i420_direct\" mb-i420-direct ((y c-bytes) (u c-bytes) (v c-bytes) (dst c-mut-bytes) (yoff i32) (yst i32) (uoff i32) (uvst i32) (voff i32) (dstst i32) (w i32) (h i32) (mode i32)) -> i32 :on-error -77)\n"
+    "(export-c \"mb_nv12_direct\" mb-nv12-direct ((y c-bytes) (uv c-bytes) (dst c-mut-bytes) (doff i32) (yoff i32) (yst i32) (uoff i32) (uvst i32) (dstst i32) (w i32) (h i32) (mode i32)) -> i32 :on-error -77)\n"
+    "(export-c \"mb_nv12_alias\" mb-nv12-alias ((y c-bytes) (dst c-mut-bytes) (w i32) (h i32) (mode i32)) -> i32 :on-error -77)\n"
     "(export-c \"mb_yuv420_ref_hash\" mb-yuv420-ref-hash ((y c-bytes) (uv c-bytes) (w i32) (h i32) (bpp i32)) -> i64 :on-error -77)\n"
     "(export-c \"mb_png_unfilter\" mb-png-unfilter ((raw c-bytes) (dst c-mut-bytes) (w i32) (h i32) (bpp i32)) -> i32 :on-error -77)\n"
     "(export-c \"mb_make_slot\" mb-make-slot () -> i64 :on-error -77)\n"
@@ -90,6 +92,14 @@
     "      (fxor yoff (fxshl yst 30)) (fxor uoff (fxshl uvst 30))\n"
     "      (fxor voff (fxshl dstst 30)) (fxor w (fxor (fxshl h 16) (fxshl mode 32))))\n"
     "    (mut-bytes-len dst)))\n"
+    "(def mb-nv12-direct ((y str) (uv str) (dst mut-bytes) (doff i64) (yoff i64) (yst i64) (uoff i64) (uvst i64) (dstst i64) (w i64) (h i64) (mode i64)) -> i64\n"
+    "  (progn\n"
+    "    (mut-bytes-yuv420-to-rgba! dst doff y uv \"\"\n"
+    "      (fxor yoff (fxshl yst 30)) (fxor uoff (fxshl uvst 30))\n"
+    "      (fxshl dstst 30) (fxor w (fxor (fxshl h 16) (fxshl mode 32))))\n"
+    "    (mut-bytes-len dst)))\n"
+    "(def mb-nv12-alias ((y str) (dst mut-bytes) (w i64) (h i64) (mode i64)) -> i64\n"
+    "  (progn (mut-bytes-yuv420-to-rgba! dst 0 y dst \"\" 0 0 0 (fxor w (fxor (fxshl h 16) (fxshl mode 32)))) 1))\n"
     "(def- yuv-rows-u8 ((y u8-vec) (uv u8-vec) (dst !u8-vec) (row i64) (h i64) (w i64) (bpp i64)) -> u8-vec\n"
     "  (if (fx>= row h) dst\n"
     "    (let* ((db (if (fx= bpp 3) 3 4))\n"
@@ -345,24 +355,109 @@
     "  }\n"
     "  /* OOB & bad-mode traps on mut-bytes-yuv420-to-rgba! */\n"
     "  if (mb_i420_direct(iy, (size_t)(7 + IH * IYS), iu, (size_t)(5 + ICH * IUVS), iv, (size_t)(3 + ICH * IUVS), id4, (size_t)((IH - 1) * IDST4 + IW * 4 - 1), 7, IYS, 5, IUVS, 3, IDST4, IW, IH, 0) != -77) return 39;\n"
-    "  if (mb_i420_direct(iy, (size_t)(7 + IH * IYS), iu, (size_t)(5 + ICH * IUVS), iv, (size_t)(3 + ICH * IUVS), id4, (size_t)(IH * IDST4), 7, IYS, 5, IUVS, 3, IDST4, IW, IH, 3) != -77) return 40;\n"
+    "  if (mb_i420_direct(iy, (size_t)(7 + IH * IYS), iu, (size_t)(5 + ICH * IUVS), iv, (size_t)(3 + ICH * IUVS), id4, (size_t)(IH * IDST4), 7, IYS, 5, IUVS, 3, IDST4, IW, IH, 7) != -77) return 40;\n"
     "  free(iy); free(iu); free(iv); free(id4); free(id3);\n"
-    "  /* 15. 720p direct whole-frame I420->RGBA benchmark (1 call, 0 sub/pack copies) */\n"
+    (mb-c-host-nv12-src)
+    "  /* 15. 720p direct whole-frame I420->RGBA & NV12->RGBA benchmark */\n"
     "  const int FW = 1280, FH = 720, FCW = FW / 2, FCH = FH / 2;\n"
     "  uint8_t *fy = malloc((size_t)(FW * FH)), *fu = malloc((size_t)(FCW * FCH)), *fv = malloc((size_t)(FCW * FCH));\n"
+    "  uint8_t *fuv = malloc((size_t)(FCH * FW));\n"
     "  uint8_t *frgba = malloc((size_t)(FW * FH * 4));\n"
-    "  memset(fy, 128, (size_t)(FW * FH)); memset(fu, 128, (size_t)(FCW * FCH)); memset(fv, 128, (size_t)(FCW * FCH));\n"
+    "  for (int i = 0; i < FW * FH; i++) fy[i] = (uint8_t)((i * 17 + 5) & 255);\n"
+    "  memset(fu, 128, (size_t)(FCW * FCH)); memset(fv, 128, (size_t)(FCW * FCH));\n"
+    "  for (int i = 0; i < FCH * FW; i++) fuv[i] = (uint8_t)((i * 31 + 11) & 255);\n"
     "  mb_i420_direct(fy, (size_t)(FW * FH), fu, (size_t)(FCW * FCH), fv, (size_t)(FCW * FCH), frgba, (size_t)(FW * FH * 4), 0, 0, 0, 0, 0, 0, FW, FH, 0);\n"
     "  struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);\n"
     "  for (int r = 0; r < 10; r++)\n"
     "    if (mb_i420_direct(fy, (size_t)(FW * FH), fu, (size_t)(FCW * FCH), fv, (size_t)(FCW * FCH), frgba, (size_t)(FW * FH * 4), 0, 0, 0, 0, 0, 0, FW, FH, 0) != FW * FH * 4) return 41;\n"
     "  clock_gettime(CLOCK_MONOTONIC, &t1);\n"
     "  double ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6) / 10.0;\n"
-    "  free(fy); free(fu); free(fv); free(frgba);\n"
+    "  mb_nv12_direct(fy, (size_t)(FW * FH), fuv, (size_t)(FCH * FW), frgba, (size_t)(FW * FH * 4), 0, 0, 0, 0, 0, 0, FW, FH, 3);\n"
+    "  uint64_t h720 = hash_buf(frgba, (size_t)(FW * FH * 4));\n"
+    "  clock_gettime(CLOCK_MONOTONIC, &t0);\n"
+    "  for (int r = 0; r < 10; r++)\n"
+    "    if (mb_nv12_direct(fy, (size_t)(FW * FH), fuv, (size_t)(FCH * FW), frgba, (size_t)(FW * FH * 4), 0, 0, 0, 0, 0, 0, FW, FH, 3) != FW * FH * 4) return 59;\n"
+    "  clock_gettime(CLOCK_MONOTONIC, &t1);\n"
+    "  double ms_nv = ((double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6) / 10.0;\n"
+    "  free(fy); free(fu); free(fv); free(fuv); free(frgba);\n"
     "  alien_lib_shutdown();\n"
-    "  printf(\"MB_X64_ALL_OK 720p_i420_direct=%.2fms\\n\", ms);\n"
+    "  printf(\"MB_X64_ALL_OK 720p_i420=%.2fms 720p_nv12=%.2fms nv12_h=%016llx h720=%08llx\\n\", ms, ms_nv, (unsigned long long)nv_agg, (unsigned long long)h720);\n"
     "  return 0;\n"
     "}\n"))
+
+;; Emits C host verification for semi-planar NV12/NV21 modes 3..6 (widths 1..65, canaries, mode=2 parity, hostile bounds).
+(def- mb-c-host-nv12-src () -> str
+  (cat
+    "  /* 14b. Semi-planar NV12/NV21 (modes 3..6): widths 1..65, odd/even, strides, offsets, canaries, planar mode=2 parity & traps */\n"
+    "  uint64_t nv_agg = 14695981039346656037ULL;\n"
+    "  for (int w = 1; w <= 65; w++) {\n"
+    "    int h = (w % 5) + 1, cw = (w + 1) / 2, ch = (h + 1) / 2;\n"
+    "    int yst = w + (w % 7), uvst = 2 * cw + (w % 5), dstst = w * 4 + (w % 3) * 4;\n"
+    "    int doff = (w % 4) * 3, yoff = w % 5, uoff = w % 6;\n"
+    "    size_t ylen = (size_t)yoff + (size_t)(h - 1) * yst + w;\n"
+    "    size_t ulen = (size_t)uoff + (size_t)(ch - 1) * uvst + 2 * cw;\n"
+    "    size_t dlen = (size_t)doff + (size_t)(h - 1) * dstst + w * 4 + 32;\n"
+    "    uint8_t *ny = malloc(ylen), *nu = malloc(ulen), *nd = malloc(dlen), *nd2 = malloc(dlen);\n"
+    "    uint8_t *pu = malloc((size_t)ch * cw), *pv = malloc((size_t)ch * cw);\n"
+    "    for (size_t i = 0; i < ylen; i++) ny[i] = (uint8_t)((i * 37 + w * 13 + 7) & 255);\n"
+    "    for (size_t i = 0; i < ulen; i++) nu[i] = (uint8_t)((i * 53 + w * 29 + 19) & 255);\n"
+    "    for (int mode = 3; mode <= 6; mode++) {\n"
+    "      int swp = (mode >= 5), ful = (mode == 4 || mode == 6);\n"
+    "      memset(nd, 0xA5, dlen);\n"
+    "      if (mb_nv12_direct(ny, ylen, nu, ulen, nd, dlen, doff, yoff, yst, uoff, uvst, dstst, w, h, mode) != (int)dlen) return 44;\n"
+    "      for (int i = 0; i < doff; i++) if (nd[i] != 0xA5) return 45;\n"
+    "      for (size_t i = (size_t)doff + (size_t)(h - 1) * dstst + w * 4; i < dlen; i++) if (nd[i] != 0xA5) return 46;\n"
+    "      for (int r = 0; r < h; r++) {\n"
+    "        int cy = r >> 1;\n"
+    "        for (int x = 0; x < w; x++) {\n"
+    "          int cx = x >> 1, yv = ny[yoff + r * yst + x];\n"
+    "          int b0 = nu[uoff + cy * uvst + 2 * cx], b1 = nu[uoff + cy * uvst + 2 * cx + 1];\n"
+    "          int u = swp ? b1 : b0, v = swp ? b0 : b1, R, G, B;\n"
+    "          if (!ful) {\n"
+    "            int ym = (19077 * yv) >> 8;\n"
+    "            R = (ym + ((26149 * v) >> 8) - 14234) >> 6;\n"
+    "            G = (ym - ((6419 * u) >> 8) - ((13320 * v) >> 8) + 8708) >> 6;\n"
+    "            B = (ym + ((33050 * u) >> 8) - 17685) >> 6;\n"
+    "          } else {\n"
+    "            int cb = u - 128, cr = v - 128;\n"
+    "            R = yv + ((91881 * cr + 32768) >> 16);\n"
+    "            G = yv + ((-22554 * cb - 46802 * cr + 32768) >> 16);\n"
+    "            B = yv + ((116130 * cb + 32768) >> 16);\n"
+    "          }\n"
+    "          R = R < 0 ? 0 : (R > 255 ? 255 : R); G = G < 0 ? 0 : (G > 255 ? 255 : G); B = B < 0 ? 0 : (B > 255 ? 255 : B);\n"
+    "          const uint8_t *px = nd + doff + r * dstst + x * 4;\n"
+    "          if (px[0] != R || px[1] != G || px[2] != B || px[3] != 255) return 47;\n"
+    "        }\n"
+    "      }\n"
+    "      if (!ful && doff == 0) {\n"
+    "        for (int cy = 0; cy < ch; cy++) for (int cx = 0; cx < cw; cx++) {\n"
+    "          int b0 = nu[uoff + cy * uvst + 2 * cx], b1 = nu[uoff + cy * uvst + 2 * cx + 1];\n"
+    "          pu[cy * cw + cx] = (uint8_t)(swp ? b1 : b0); pv[cy * cw + cx] = (uint8_t)(swp ? b0 : b1);\n"
+    "        }\n"
+    "        memset(nd2, 0xA5, dlen);\n"
+    "        if (mb_i420_direct(ny, ylen, pu, (size_t)ch * cw, pv, (size_t)ch * cw, nd2, dlen, yoff, yst, 0, cw, 0, dstst, w, h, 2) != (int)dlen) return 48;\n"
+    "        if (memcmp(nd, nd2, dlen) != 0) return 49;\n"
+    "      }\n"
+    "      nv_agg = (nv_agg ^ hash_buf(nd, dlen)) * 1099511628211ULL;\n"
+    "    }\n"
+    "    free(ny); free(nu); free(nd); free(nd2); free(pu); free(pv);\n"
+    "  }\n"
+    "  /* Hostile NV12/NV21 bounds, stride, contiguous Y+UV, aliasing, & invalid mode traps */\n"
+    "  { int W = 95, H = 35, CW = 48, CH = 18, YST = 104, UVST = 104, DSTST = 95 * 4 + 16;\n"
+    "    size_t ysz = (size_t)H * YST, uvsz = (size_t)(CH - 1) * UVST + 2 * CW, tot = ysz + uvsz;\n"
+    "    size_t dsz = (size_t)(H - 1) * DSTST + W * 4;\n"
+    "    uint8_t *cb = malloc(tot), *cd = calloc(dsz + 16, 1);\n"
+    "    for (size_t i = 0; i < tot; i++) cb[i] = (uint8_t)((i * 29 + 3) & 255);\n"
+    "    if (mb_i420_direct(cb, tot, cb, tot, cb, tot, cd, dsz, 0, YST, (int)ysz, UVST, 0, DSTST, W, H, 3) != (int)dsz) return 50;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot - 1, cd, dsz, 0, 0, YST, (int)ysz, UVST, DSTST, W, H, 3) != -77) return 51;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot, cd, dsz, 0, 0, YST, (int)ysz, 2 * CW - 1, DSTST, W, H, 4) != -77) return 52;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot, cd, dsz, 0, 0, 0, 0, 0, 0, 0, H, 3) != -77) return 53;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot, cd, dsz, 0, 0, 0, 0, 0, 0, W, 0, 5) != -77) return 54;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot, cd, dsz, -1, 0, YST, (int)ysz, UVST, DSTST, W, H, 6) != -77) return 55;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot, cd, dsz - 1, 0, 0, YST, (int)ysz, UVST, DSTST, W, H, 6) != -77) return 56;\n"
+    "    if (mb_nv12_direct(cb, tot, cb, tot, cd, dsz, 0, 0, YST, (int)ysz, UVST, DSTST, W, H, 7) != -77) return 57;\n"
+    "    if (mb_nv12_alias(cb, tot, cd, dsz, 8, 4, 3) != -77) return 58;\n"
+    "    free(cb); free(cd); }\n"))
 
 ;; Minimal Wasm32 `c-mut-bytes` library source tested live under Node.js.
 (def- mb-wasm-src () -> str
@@ -372,6 +467,7 @@
     "(export-c \"w_swiz\" w-swiz ((src c-bytes) (dst c-mut-bytes) (cnt i32)) -> i32 :on-error -77)\n"
     "(export-c \"w_fmt\" w-fmt ((dst c-mut-bytes)) -> i32 :on-error -77)\n"
     "(export-c \"w_i420\" w-i420 ((y c-bytes) (u c-bytes) (v c-bytes) (dst c-mut-bytes) (w i32) (h i32)) -> i32 :on-error -77)\n"
+    "(export-c \"w_nv12\" w-nv12 ((y c-bytes) (uv c-bytes) (dst c-mut-bytes) (w i32) (h i32) (mode i32)) -> i32 :on-error -77)\n"
     "(export-c \"w_v8s\" w-v8s ((y c-bytes) (uv c-bytes) (dst c-mut-bytes) (w i32) (meta i32) (uvst i32)) -> i32 :on-error -77)\n"
     "(def w-fill-set ((src str) (dst mut-bytes)) -> i64\n"
     "  (let* ((n (mut-bytes-len dst))\n"
@@ -387,6 +483,8 @@
     "  (if (equal (format-sexp dst) \"#<mut-bytes>\") 1 -1))\n"
     "(def w-i420 ((y str) (u str) (v str) (dst mut-bytes) (w i64) (h i64)) -> i64\n"
     "  (progn (mut-bytes-yuv420-to-rgba! dst 0 y u v 0 0 0 (fxor w (fxshl h 16))) (mut-bytes-len dst)))\n"
+    "(def w-nv12 ((y str) (uv str) (dst mut-bytes) (w i64) (h i64) (mode i64)) -> i64\n"
+    "  (progn (mut-bytes-yuv420-to-rgba! dst 0 y uv \"\" 0 0 0 (fxor w (fxor (fxshl h 16) (fxshl mode 32)))) (mut-bytes-len dst)))\n"
     "(def w-v8s ((y str) (uv str) (dst mut-bytes) (w i64) (meta i64) (uvst i64)) -> i64\n"
     "  (progn (mut-bytes-color-conv! 10 15 dst 0 y meta uv uvst w) (mut-bytes-len dst)))\n"))
 
@@ -428,6 +526,18 @@
     "if (ex.w_v8s(yp, 8, uvs, 40, ds, 32, 4, meta_nf, 2) !== 32) throw new Error('w_v8s nf rc');\n"
     "const vs = new Uint8Array(ex.memory.buffer, ds, 32);\n"
     "if (vs[2] !== 130 || vs[6] !== 130 || vs[10] !== 255 || vs[14] !== 255) throw new Error('w_v8s nf mismatch: ' + vs[6]);\n"
+    "const nuv = ex.alien_wasm_alloc(4); new Uint8Array(ex.memory.buffer, nuv, 4).set([128, 200, 200, 128]);\n"
+    "if (ex.w_nv12(yp, 8, nuv, 4, d4, 32, 4, 2, 3) !== 32) throw new Error('w_nv12 m3 rc');\n"
+    "const v3 = new Uint8Array(ex.memory.buffer, d4, 32);\n"
+    "if (v3[0] !== 245 || v3[1] !== 72 || v3[2] !== 130 || v3[3] !== 255 || v3[8] !== 130 || v3[10] !== 255) throw new Error('w_nv12 m3 bad');\n"
+    "if (ex.w_nv12(yp, 8, nuv, 4, d4, 32, 4, 2, 5) !== 32) throw new Error('w_nv12 m5 rc');\n"
+    "if (v3[0] !== 130 || v3[2] !== 255 || v3[8] !== 245 || v3[10] !== 130) throw new Error('w_nv12 m5 bad');\n"
+    "if (ex.w_nv12(yp, 8, nuv, 4, d4, 32, 4, 2, 4) !== 32) throw new Error('w_nv12 m4 rc');\n"
+    "if (v3[0] !== 229 || v3[1] !== 77 || v3[2] !== 128 || v3[3] !== 255) throw new Error('w_nv12 m4 bad');\n"
+    "if (ex.w_nv12(yp, 8, nuv, 4, d4, 32, 4, 2, 6) !== 32) throw new Error('w_nv12 m6 rc');\n"
+    "if (v3[0] !== 128 || v3[1] !== 103 || v3[2] !== 255 || v3[3] !== 255) throw new Error('w_nv12 m6 bad');\n"
+    "if (ex.w_nv12(yp, 8, nuv, 3, d4, 32, 4, 2, 3) !== -77) throw new Error('w_nv12 short u not trapped');\n"
+    "if (ex.w_nv12(yp, 8, nuv, 4, d4, 32, 4, 2, 7) !== -77) throw new Error('w_nv12 mode 7 not trapped');\n"
     "console.log('MB_WASM_ALL_OK');\n"))
 
 ;; Alien source testing runtime type guards (def param, let, def return, lambda/def rt_tail_guard, and nested fix+mut-bytes).
@@ -610,6 +720,84 @@
                  (fx>= (int fe) 1)))))
       t)))
 
+;; Freestanding AArch64 Linux C host verifying NEON `ld2` HW == SW parity for NV12/NV21 modes 3..6 under qemu-aarch64.
+(def- mb-a64-nv12-host-src () -> str
+  (cat
+    "#include <stdint.h>\n#include <stddef.h>\n#include \"mb_lib.h\"\n"
+    "typedef unsigned long u64; typedef long i64; u64 entry_sp; static void *tls; char **g_envp;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n"
+    " ldr x2,[x0]\\n add x3,x0,x2,lsl #3\\n add x3,x3,#16\\n adrp x1,g_envp\\n str x3,[x1,:lo12:g_envp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "static inline i64 sc6(u64 nr,u64 a0,u64 a1,u64 a2,u64 a3,u64 a4,u64 a5){\n"
+    " register u64 x0 __asm__(\"x0\")=a0,x1 __asm__(\"x1\")=a1,x2 __asm__(\"x2\")=a2,x3 __asm__(\"x3\")=a3,x4 __asm__(\"x4\")=a4,x5 __asm__(\"x5\")=a5,x8 __asm__(\"x8\")=nr;\n"
+    " __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x4),\"r\"(x5),\"r\"(x8):\"memory\"); return (i64)x0;}\n"
+    "u64 pthread_self(void){return 1;} int pthread_getattr_np(u64 t,void*a){(void)t;(void)a;return 0;}\n"
+    "int pthread_attr_getstack(void*a,void**b,u64*n){(void)a;*n=4ul<<20;*b=(void*)((entry_sp&~4095ul)-*n);return 0;}\n"
+    "int pthread_attr_destroy(void*a){(void)a;return 0;} int pthread_key_create(unsigned*k,void(*d)(void*)){(void)d;*k=0;return 0;}\n"
+    "int pthread_key_delete(unsigned k){(void)k;tls=0;return 0;} void*pthread_getspecific(unsigned k){(void)k;return tls;}\n"
+    "int pthread_setspecific(unsigned k,const void*p){(void)k;tls=(void*)p;return 0;}\n"
+    "int pthread_join(u64 t,void**r){(void)t;if(r)*r=0;return 0;} u64 getauxval(u64 t){return t==16?2:0;}\n"
+    "int32_t c_host_reenter_cb(int32_t t){return t;}\n"
+    "void*mmap(void*a,size_t l,int p,int f,int fd,long o){return (void*)sc6(222,(u64)a,l,(u64)p,(u64)f,(u64)fd,(u64)o);}\n"
+    "int munmap(void*a,size_t l){return (int)sc6(215,(u64)a,l,0,0,0,0);}\n"
+    "int madvise(void*a,size_t l,int v){return (int)sc6(233,(u64)a,l,(u64)v,0,0,0);}\n"
+    "long write(int fd,const void*b,size_t n){return sc6(64,(u64)fd,(u64)b,n,0,0,0);}\n"
+    "char*getenv(const char*nm){if(!g_envp||!nm)return 0;size_t l=0;while(nm[l])l++;\n"
+    " for(char**e=g_envp;*e;e++){size_t i=0;while(i<l&&(*e)[i]==nm[i])i++;if(i==l&&(*e)[l]=='=')return *e+l+1;}return 0;}\n"
+    "void*memset(void*d,int c,size_t n){uint8_t*p=d;for(size_t i=0;i<n;i++)p[i]=(uint8_t)c;return d;}\n"
+    "int memcmp(const void*a,const void*b,size_t n){const uint8_t*p=a,*q=b;for(size_t i=0;i<n;i++)if(p[i]!=q[i])return p[i]-q[i];return 0;}\n"
+    "static uint8_t*abuf(size_t n){return (uint8_t*)mmap(0,(n+4095)&~4095ul,3,0x22,-1,0);}\n"
+    "static void fbuf(void*p,size_t n){munmap(p,(n+4095)&~4095ul);}\n"
+    "static u64 hbuf(const uint8_t*p,size_t n){u64 h=0;for(size_t i=0;i<n;i++)h=(h*131u+p[i])&0x7fffffffu;return h;}\n"
+    "static void put_s(const char*s){size_t n=0;while(s[n])n++;write(1,s,n);}\n"
+    "static void put_x(u64 v){char b[17];const char*h=\"0123456789abcdef\";for(int i=15;i>=0;i--){b[i]=h[v&15];v>>=4;}b[16]=0;put_s(b);}\n"
+    "int main(void){\n"
+    " if(alien_lib_init()!=0)return 1; u64 agg=14695981039346656037ULL;\n"
+    " for(int w=1;w<=65;w++){int h=(w%5)+1,cw=(w+1)/2,ch=(h+1)/2,yst=w+(w%7),uvst=2*cw+(w%5),dstst=w*4+(w%3)*4;\n"
+    "  int doff=(w%4)*3,yoff=w%5,uoff=w%6;\n"
+    "  size_t yl=(size_t)yoff+(size_t)(h-1)*yst+w, ul=(size_t)uoff+(size_t)(ch-1)*uvst+2*cw, dl=(size_t)doff+(size_t)(h-1)*dstst+w*4+32;\n"
+    "  uint8_t*ny=abuf(yl),*nu=abuf(ul),*nd=abuf(dl);\n"
+    "  for(size_t i=0;i<yl;i++)ny[i]=(uint8_t)((i*37+w*13+7)&255);\n"
+    "  for(size_t i=0;i<ul;i++)nu[i]=(uint8_t)((i*53+w*29+19)&255);\n"
+    "  for(int mode=3;mode<=6;mode++){\n"
+    "   memset(nd,0xA5,dl);\n"
+    "   if(mb_nv12_direct(ny,yl,nu,ul,nd,dl,doff,yoff,yst,uoff,uvst,dstst,w,h,mode)!=(int)dl)return 2;\n"
+    "   for(int i=0;i<doff;i++)if(nd[i]!=0xA5)return 3;\n"
+    "   for(size_t i=(size_t)doff+(size_t)(h-1)*dstst+w*4;i<dl;i++)if(nd[i]!=0xA5)return 4;\n"
+    "   agg=(agg^hbuf(nd,dl))*1099511628211ULL;\n"
+    "  }\n"
+    "  fbuf(ny,yl);fbuf(nu,ul);fbuf(nd,dl);}\n"
+    " put_s(\"A64_NV12_OK nv12_h=\"); put_x(agg); put_s(\"\\n\"); alien_lib_shutdown(); return 0;}\n"))
+
+;; Compile/link and execute live AArch64 NEON `ld2` HW vs SW parity test under qemu-aarch64 (skips cleanly if tools absent).
+(def- mb-check-a64-nv12-live ((dir str) (obj-a64 str) (x64-hash str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((clang (sh/which "clang"))
+         (lld0 (sh/which "ld.lld"))
+         (lld1 (if (null lld0)
+                 (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") "")))
+                   (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) nil))
+                 lld0))
+         (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((null clang) (progn (print "  [SKIP] AArch64 live NV12 NEON parity: clang not found") t))
+      ((null lld1) (progn (print "  [SKIP] AArch64 live NV12 NEON parity: ld.lld not found") t))
+      ((null qemu) (progn (print "  [SKIP] AArch64 live NV12 NEON parity: qemu-aarch64 not found") t))
+      (t
+       (let ((ac (cat dir "/a64_nv12.c"))
+             (ao (cat dir "/a64_nv12.o"))
+             (ax (cat dir "/a64_nv12")))
+         (write-file ac (mb-a64-nv12-host-src))
+         (mb-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-I" dir "-c" ac "-o" ao))
+         (mb-run (list lld1 "-static" "-o" ax ao obj-a64))
+         (let* ((ohw (s/trim (mb-run (list qemu ax))))
+                (osw (s/trim (mb-run-env1 "ALIEN_NO_HW_MEDIA=1" (list qemu ax))))
+                (hhw (if (s/contains ohw "nv12_h=") (nth 1 (s/split-str ohw "nv12_h=")) ""))
+                (hsw (if (s/contains osw "nv12_h=") (nth 1 (s/split-str osw "nv12_h=")) "")))
+           (mb-check (cat "AArch64 NEON ld2 live NV12/NV21 HW == SW == x86-64 (" ohw ")")
+             (and (s/contains ohw "A64_NV12_OK")
+                  (s/contains osw "A64_NV12_OK")
+                  (equal hhw hsw)
+                  (or (equal x64-hash "") (equal hhw x64-hash))))))))))
+
 ;; Entrypoint executing all `c-mut-bytes`, per-codec R5 tree-shaking, and `ALIEN_NO_HW_MEDIA` checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
@@ -637,22 +825,30 @@
              (s/contains htxt "int64_t mb_words(uint8_t *dst, size_t dst_len)"))))
     (mb-run (list alien "-O2" "--gc-size" "65536" "--lib" "--strict-types" "--strict-c-abi" "--verify-ir"
                   "--file" src "--out-obj" obj-gc))
-    (if (not (null gcc))
-      (let ((csrc (cat dir "/mb_host.c"))
-            (e1 (cat dir "/mb_host_o2"))
-            (e2 (cat dir "/mb_host_gc64k")))
-        (write-file csrc (mb-c-host-src))
-        (mb-run (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-I" dir csrc obj-o2 "-lm" "-pthread" "-o" e1))
-        (let ((out1 (s/trim (mb-run (list e1)))))
-          (mb-check (cat "x86-64 -O2 --lib live C host (" out1 ")") (s/contains out1 "MB_X64_ALL_OK")))
-        (mb-run (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-I" dir csrc obj-gc "-lm" "-pthread" "-o" e2))
-        (let ((out2 (s/trim (mb-run (list e2)))))
-          (mb-check (cat "x86-64 GC64K --lib live C host (" out2 ")") (s/contains out2 "MB_X64_ALL_OK"))))
-      (print "  [SKIP] x86-64 live C host: gcc not found"))
-    ;; Cross-target compilations: AArch64 Linux, Android ARM64, Apple Silicon Darwin, Win64 MSVC.
-    (mb-run (list alien "-O2" "--lib" "--target" "aarch64-linux" "--strict-types" "--strict-c-abi" "--verify-ir"
-                  "--file" src "--out-obj" obj-a64))
-    (mb-check "aarch64-linux --lib c-mut-bytes compiles with --verify-ir" (sh/file-p obj-a64))
+    (let ((x64-nv-h
+            (if (not (null gcc))
+              (let ((csrc (cat dir "/mb_host.c"))
+                    (e1 (cat dir "/mb_host_o2"))
+                    (e2 (cat dir "/mb_host_gc64k")))
+                (write-file csrc (mb-c-host-src))
+                (mb-run (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-I" dir csrc obj-o2 "-lm" "-pthread" "-o" e1))
+                (let* ((out1 (s/trim (mb-run (list e1))))
+                       (out1-sw (s/trim (mb-run-env1 "ALIEN_NO_HW_MEDIA=1" (list e1))))
+                       (h1 (if (s/contains out1 "nv12_h=") (car (s/split-str (nth 1 (s/split-str out1 "nv12_h=")) " ")) "")))
+                  (mb-check (cat "x86-64 -O2 --lib live C host HW (" out1 ")") (s/contains out1 "MB_X64_ALL_OK"))
+                  (mb-check (cat "x86-64 -O2 --lib live C host SW == HW (" out1-sw ")")
+                    (and (s/contains out1-sw "MB_X64_ALL_OK")
+                         (equal (nth 1 (s/split-str out1 "nv12_h=")) (nth 1 (s/split-str out1-sw "nv12_h=")))))
+                  (mb-run (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-I" dir csrc obj-gc "-lm" "-pthread" "-o" e2))
+                  (let ((out2 (s/trim (mb-run (list e2)))))
+                    (mb-check (cat "x86-64 GC64K --lib live C host (" out2 ")") (s/contains out2 "MB_X64_ALL_OK")))
+                  h1))
+              (progn (print "  [SKIP] x86-64 live C host: gcc not found") ""))))
+      ;; Cross-target compilations: AArch64 Linux, Android ARM64, Apple Silicon Darwin, Win64 MSVC.
+      (mb-run (list alien "-O2" "--lib" "--target" "aarch64-linux" "--strict-types" "--strict-c-abi" "--verify-ir"
+                    "--file" src "--out-obj" obj-a64))
+      (mb-check "aarch64-linux --lib c-mut-bytes compiles with --verify-ir" (sh/file-p obj-a64))
+      (mb-check-a64-nv12-live dir obj-a64 x64-nv-h))
     (mb-run (list alien "-Os" "--lib" "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi" "--verify-ir"
                   "--file" src "--out-obj" obj-and))
     (mb-check "aarch64-linux-android -Os --lib c-mut-bytes compiles with --verify-ir" (sh/file-p obj-and))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -115,8 +115,7 @@ function xaR5xSt3Eax(acc: unknown, base: unknown): unknown {
 }
 
 /** Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13). */
-// local
-function xaR5xVmem(acc: unknown, mmmmm: unknown, l: unknown, pp: unknown, opc: unknown, reg: unknown, base: unknown, disp: unknown): unknown {
+export function xaR5xVmem(acc: unknown, mmmmm: unknown, l: unknown, pp: unknown, opc: unknown, reg: unknown, base: unknown, disp: unknown): unknown {
   const rInv = ((reg >= 8n) ? 0n : 128n);
   const bInv = ((base >= 8n) ? 0n : 32n);
   const b1 = (rInv + 64n + bInv + mmmmm);
@@ -220,6 +219,15 @@ function xaR5xUp420Uv16(acc: unknown): unknown {
   return xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(a8, 1n, 0n, 1n, 7n, 97n, 3n, 6n, -1n), 1n, 0n, 1n, 7n, 105n, 4n, 6n, -1n), 3n, 0n, 1n, 3n, 70n, 1n, 4n, 32n), 3n, 0n, 1n, 3n, 70n, 2n, 4n, 49n);
 }
 
+/** Pack 16x i16 (ymm3=R, ymm4=G, ymm5=B, ymm14=255) into 64B RGBA32 and store at [rsi]. */
+export function xaR5xRgba16St(acc: unknown): unknown {
+  return xaAsm(
+    xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(acc, 1n, 0n, 1n, 3n, 103n, 3n, 5n, -1n), 1n, 0n, 1n, 4n, 103n, 4n, 14n, -1n), 1n, 0n, 1n, 3n, 96n, 6n, 4n, -1n), 1n, 0n, 1n, 3n, 104n, 7n, 4n, -1n), 1n, 0n, 1n, 6n, 97n, 1n, 7n, -1n), 1n, 0n, 1n, 6n, 105n, 2n, 7n, -1n), 3n, 0n, 1n, 1n, 70n, 3n, 2n, 32n), 3n, 0n, 1n, 1n, 70n, 4n, 2n, 49n),
+    vmovdquMy(6n, 0n, 3n),
+    vmovdquMy(6n, 32n, 4n)
+  );
+}
+
 /** Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!). */
 // local
 function xaR5xVp8FancyOnto(acc: unknown): unknown {
@@ -320,11 +328,9 @@ function xaR5xVp8FancyOnto(acc: unknown): unknown {
   const vf4 = xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(vf3, 1n, 0n, 1n, 0n, 228n, 0n, 8n, -1n), 1n, 0n, 1n, 2n, 228n, 3n, 9n, -1n), 1n, 0n, 1n, 0n, 253n, 4n, 10n, -1n), 1n, 0n, 1n, 3n, 253n, 3n, 4n, -1n), 1n, 0n, 1n, 3n, 113n, 4n, 3n, 6n);
   const vf5 = xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(vf4, 1n, 0n, 1n, 1n, 228n, 4n, 11n, -1n), 1n, 0n, 1n, 2n, 228n, 5n, 12n, -1n), 1n, 0n, 1n, 0n, 253n, 6n, 13n, -1n), 1n, 0n, 1n, 6n, 249n, 6n, 4n, -1n), 1n, 0n, 1n, 6n, 249n, 4n, 5n, -1n), 1n, 0n, 1n, 4n, 113n, 4n, 4n, 6n);
   const vf6 = xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaAsm(vf5, vmovdquYm(7n, 4n, 64n)), 1n, 0n, 1n, 1n, 228n, 5n, 15n, -1n), 1n, 0n, 1n, 5n, 249n, 5n, 7n, -1n), 1n, 0n, 1n, 0n, 237n, 5n, 5n, -1n), 1n, 0n, 1n, 5n, 113n, 4n, 5n, 6n);
-  const vf7 = xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(xaR5xVex(vf6, 1n, 0n, 1n, 3n, 103n, 3n, 5n, -1n), 1n, 0n, 1n, 4n, 103n, 4n, 14n, -1n), 1n, 0n, 1n, 3n, 96n, 6n, 4n, -1n), 1n, 0n, 1n, 3n, 104n, 7n, 4n, -1n), 1n, 0n, 1n, 6n, 97n, 1n, 7n, -1n), 1n, 0n, 1n, 6n, 105n, 2n, 7n, -1n), 3n, 0n, 1n, 1n, 70n, 3n, 2n, 32n), 3n, 0n, 1n, 1n, 70n, 4n, 2n, 49n);
+  const vf7 = xaR5xRgba16St(vf6);
   return xaAsm(
     vf7,
-    vmovdquMy(6n, 0n, 3n),
-    vmovdquMy(6n, 32n, 4n),
     addRi(2n, 16n),
     addRi(1n, 8n),
     addRi(10n, 8n),
@@ -424,7 +430,7 @@ function xaR5xColorYccOnto(acc: unknown): unknown {
     vzeroupper(),
     jmp(29n)
   );
-  const vf7 = xaR5xVp8FancyOnto(v10);
+  const vf7 = xaR5xNv12Onto(xaR5xVp8FancyOnto(v10));
   const c0 = xaAsm(
     vf7,
     label("Lr5c_ycc"),
@@ -437,6 +443,8 @@ function xaR5xColorYccOnto(acc: unknown): unknown {
     cmpRi(9n, 5n),
     jcc("e", "Lr5c_vp8_yuv"),
     label("Lr5c_ycc_chk"),
+    cmpRi(9n, 13n),
+    jcc("e", "Lr5c_nv12"),
     cmpRi(9n, 5n),
     jcc("e", "Lr5c_vp8_fancy"),
     cmpRi(9n, 14n),
@@ -773,8 +781,7 @@ function xaR5xColorRgb420Onto(acc: unknown): unknown {
 }
 
 /** Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8). */
-// local
-function xaR5xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
+export function xaR5xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
   const rInv = ((reg >= 8n) ? 0n : 128n);
   const bInv = ((rm >= 8n) ? 0n : 32n);
   const b1 = (rInv + 64n + bInv + mmmmm);
@@ -784,8 +791,7 @@ function xaR5xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: un
 }
 
 /** Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm. */
-// local
-function xaR5xSt32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+export function xaR5xSt32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
   if ((ws === null)) {
     return acc;
   } else {
@@ -4515,8 +4521,7 @@ function xaR5xPackI32I16(acc: unknown, srcOff: unknown, dstOff: unknown, r: unkn
 }
 
 /** Broadcast 32-bit immediate into all 8 i32 lanes of `ymm` using scratch GPR `tmp`. */
-// local
-function xaR5xVsplat32(acc: unknown, ymm: unknown, tmp: unknown, imm: unknown): unknown {
+export function xaR5xVsplat32(acc: unknown, ymm: unknown, tmp: unknown, imm: unknown): unknown {
   const a0 = xaAsm(acc, movRi(tmp, imm));
   const a1 = xaR5xVex(a0, 1n, 0n, 0n, 0n, 110n, ymm, tmp, -1n);
   return xaR5xVex(a1, 2n, 0n, 1n, 0n, 88n, ymm, ymm, -1n);
