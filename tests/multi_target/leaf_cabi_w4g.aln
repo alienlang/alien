@@ -55,7 +55,7 @@
       "--globalize-symbol=xa_lf_slow_w4g_many" "--globalize-symbol=xa_lf_slow_w4g_stride"
       "--globalize-symbol=xa_lf_slow_w4g_ptr_id" "--globalize-symbol=xa_lf_slow_w4g_ptr_diff"
       "--globalize-symbol=xa_lf_slow_w4g_wr" "--globalize-symbol=xa_lf_slow_w4g_pick"
-      "--globalize-symbol=xa_lf_slow_w4g_mix"))
+      "--globalize-symbol=xa_lf_slow_w4g_mix" "--globalize-symbol=xa_lf_slow_w4g_digits"))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
   (def w4g-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
