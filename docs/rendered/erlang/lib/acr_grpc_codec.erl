@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 75 fns, 3 structs | 0 effectful]
+% [Alien pure view (erlang) | 76 fns, 3 structs | 0 effectful]
 -module(acr_grpc_codec).
 -export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, gs_hdr_clen/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1, grpc_settings_has_iws_p/3, grpc_parse_settings/6]).
 
@@ -59,15 +59,21 @@ u32_be(V) ->
 u16_be(V) ->
     (bytes_byte(((V bsr 8) band 255)) ++ bytes_byte((V band 255))).
 
-%% Read a big-endian 16-bit integer at off.
+%% Read a big-endian 16-bit integer at off (returns 0 if out of range).
 % -spec rd_u16(string(), integer()) -> integer().
 rd_u16(S, Off) ->
-    (al_wrap((al_at(S, Off) bsl 8)) bor al_at(S, al_wrap((Off + 1)))).
+    case ((Off < 0) orelse (Off > al_wrap((al_len(S) - 2)))) of
+        true -> 0;
+        false -> (al_wrap((al_at(S, Off) bsl 8)) bor al_at(S, al_wrap((Off + 1))))
+    end.
 
-%% Read a big-endian 32-bit integer at off.
+%% Read a big-endian 32-bit integer at off (returns 0 if out of range).
 % -spec rd_u32(string(), integer()) -> integer().
 rd_u32(S, Off) ->
-    (al_wrap((al_at(S, Off) bsl 24)) bor (al_wrap((al_at(S, al_wrap((Off + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((Off + 2))) bsl 8)) bor al_at(S, al_wrap((Off + 3)))))).
+    case ((Off < 0) orelse (Off > al_wrap((al_len(S) - 4)))) of
+        true -> 0;
+        false -> (al_wrap((al_at(S, Off) bsl 24)) bor (al_wrap((al_at(S, al_wrap((Off + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((Off + 2))) bsl 8)) bor al_at(S, al_wrap((Off + 3))))))
+    end.
 
 %% True when s begins with prefix.
 % -spec starts_with(string(), string()) -> boolean().
@@ -254,9 +260,10 @@ grpc_base64_decode(S) ->
         false -> b64_dec_loop(S, 0, N, 0, 0, nil)
     end.
 
-%% Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
-% -spec parse_digits(string(), integer(), integer(), integer()) -> integer().
-parse_digits(S, I, N, Acc) ->
+%% Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow.
+% local
+% -spec parse_digits_loop(string(), integer(), integer(), integer()) -> integer().
+parse_digits_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
         false ->
@@ -266,10 +273,18 @@ parse_digits(S, I, N, Acc) ->
                     D = al_wrap((C - 48)),
                     case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
                         true -> -1;
-                        false -> parse_digits(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                        false -> parse_digits_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
                     end;
                 false -> -1
             end
+    end.
+
+%% Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on out-of-range bounds, non-digit, or overflow.
+% -spec parse_digits(string(), integer(), integer(), integer()) -> integer().
+parse_digits(S, I, N, Acc) ->
+    case ((I < 0) orelse (N < 0) orelse (N > al_len(S)) orelse (Acc < 0)) of
+        true -> -1;
+        false -> parse_digits_loop(S, I, N, Acc)
     end.
 
 %% Ceiling division for non-negative operands.
@@ -424,22 +439,26 @@ md_to_wire(Md, Keys, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             K0 = al_car(Keys),
-            K = string:lowercase(K0),
-            V0 = maps:get(K0, Md, nil),
-            Start = common_util:md_left(V0, 0, al_len(V0)),
-            V = case al_truthy(ends_with(K, "-bin")) of
-                true -> V0;
-                false -> al_sub(V0, Start, md_right(V0, Start, al_len(V0)))
-            end,
-            case ((not al_truthy(md_name_ok(K))) orelse al_truthy(md_reserved(K))) of
+            case (not maps:is_key(K0, Md)) of
                 true -> md_to_wire(Md, al_cdr(Keys), Acc);
-                false -> case al_truthy(ends_with(K, "-bin")) of
-                    true -> md_to_wire(Md, al_cdr(Keys), al_cons(al_cons(K, grpc_base64_encode(V)), Acc));
-                    false -> case al_truthy(md_value_ok(V)) of
-                        true -> md_to_wire(Md, al_cdr(Keys), al_cons(al_cons(K, V), Acc));
-                        false -> md_to_wire(Md, al_cdr(Keys), Acc)
+                false ->
+                    K = string:lowercase(K0),
+                    V0 = maps:get(K0, Md, nil),
+                    Start = common_util:md_left(V0, 0, al_len(V0)),
+                    V = case al_truthy(ends_with(K, "-bin")) of
+                        true -> V0;
+                        false -> al_sub(V0, Start, md_right(V0, Start, al_len(V0)))
+                    end,
+                    case ((not al_truthy(md_name_ok(K))) orelse al_truthy(md_reserved(K))) of
+                        true -> md_to_wire(Md, al_cdr(Keys), Acc);
+                        false -> case al_truthy(ends_with(K, "-bin")) of
+                            true -> md_to_wire(Md, al_cdr(Keys), al_cons(al_cons(K, grpc_base64_encode(V)), Acc));
+                            false -> case al_truthy(md_value_ok(V)) of
+                                true -> md_to_wire(Md, al_cdr(Keys), al_cons(al_cons(K, V), Acc));
+                                false -> md_to_wire(Md, al_cdr(Keys), Acc)
+                            end
+                        end
                     end
-                end
             end
     end.
 
@@ -946,10 +965,11 @@ gs_hpack_field_end(Block, Pos, Prefix) ->
 %% table size updates before retaining any pair. On overflow close the connection.
 % -spec gs_hpack_decode(acr_h2:hpackctx(), string(), integer(), integer(), integer(), integer(), list({string(), string()})) -> acr_h2:hpackdecoderes().
 gs_hpack_decode(Ctx, Block, Pos, Size, Count, Upds, Acc) ->
-    case (Pos =:= al_len(Block)) of
-        true -> acr_h2:hpackok(lists:reverse(Acc), Ctx);
-        false ->
-            B = al_at(Block, Pos),
+    case ((Pos < 0) orelse (Pos > al_len(Block))) of
+        true -> acr_h2:hpackerr("HPACK decode offset out of range");
+        false -> case (Pos =:= al_len(Block)) of
+            true -> acr_h2:hpackok(lists:reverse(Acc), Ctx);
+            false -> B = al_at(Block, Pos),
             Prefix = case (B >= 128) of
                 true -> 7;
                 false -> case (B >= 64) of
@@ -987,6 +1007,7 @@ gs_hpack_decode(Ctx, Block, Pos, Size, Count, Upds, Acc) ->
                     end
                 end
             end
+        end
     end.
 
 %% Strip PADDED and PRIORITY fields from a HEADERS payload, failing closed to "" if truncated or over-padded.
@@ -1042,7 +1063,7 @@ chunks_len(Xs, Acc) ->
         false -> chunks_len(al_cdr(Xs), al_wrap((Acc + al_len(al_car(Xs)))))
     end.
 
-%% Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped >= 1 to guarantee progress).
+%% Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped to 1..16777215).
 % -spec header_frames(integer(), string(), integer(), integer(), boolean(), boolean(), list(string())) -> string().
 header_frames(Sid, Block, Off, MaxFrame, Es, First, Acc) ->
     N = al_len(Block),
@@ -1055,7 +1076,10 @@ header_frames(Sid, Block, Off, MaxFrame, Es, First, Acc) ->
     end,
     Mf = case (MaxFrame < 1) of
         true -> 16384;
-        false -> MaxFrame
+        false -> case (MaxFrame > 16777215) of
+            true -> 16777215;
+            false -> MaxFrame
+        end
     end,
     Take = imin(al_wrap((N - Pos)), Mf),
     Last = (al_wrap((Pos + Take)) >= N),
@@ -1157,11 +1181,12 @@ grpcsettings_with_ms(Rec, Val) -> Rec#grpcsettings{ms = Val}.
 %% Return t iff SETTINGS payload p[off..n) contains any SETTINGS_INITIAL_WINDOW_SIZE (id 4) entry.
 % -spec grpc_settings_has_iws_p(string(), integer(), integer()) -> boolean().
 grpc_settings_has_iws_p(P, Off, N) ->
-    case (Off >= N) of
+    Lim = imin(N, al_len(P)),
+    case ((Off < 0) orelse (Off > al_wrap((Lim - 6)))) of
         true -> nil;
         false -> case (rd_u16(P, Off) =:= 4) of
             true -> true;
-            false -> grpc_settings_has_iws_p(P, al_wrap((Off + 6)), N)
+            false -> grpc_settings_has_iws_p(P, al_wrap((Off + 6)), Lim)
         end
     end.
 
@@ -1205,7 +1230,7 @@ parse_settings_go(P, Off, N, OldIw, MaxWin, FromServer, HasHt, Ht, MinHt, Iw, Mf
                     false -> case (Id =:= 3) of
                         true -> parse_settings_go(P, Next, N, OldIw, MaxWin, FromServer, HasHt, Ht, MinHt, Iw, Mf, V);
                         false -> case (Id =:= 4) of
-                            true -> case ((V > 2147483647) orelse (al_wrap((MaxWin + al_wrap((V - OldIw)))) > 2147483647)) of
+                            true -> case ((V > 2147483647) orelse (al_wrap((V - OldIw)) > al_wrap((2147483647 - MaxWin)))) of
                                 true -> make_grpcsettings(3, nil, 0, 0, Iw, Mf, Ms);
                                 false -> parse_settings_go(P, Next, N, OldIw, MaxWin, FromServer, HasHt, Ht, MinHt, V, Mf, Ms)
                             end;
@@ -1222,10 +1247,15 @@ parse_settings_go(P, Off, N, OldIw, MaxWin, FromServer, HasHt, Ht, MinHt, Iw, Mf
             end
     end.
 
-%% Validate SETTINGS payload p in O(K), checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
+%% Validate SETTINGS payload p in O(K), rejecting non-6-byte lengths with FRAME_SIZE_ERROR (6)
+%% and checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
 % -spec grpc_parse_settings(string(), integer(), integer(), integer(), integer(), boolean()) -> grpcsettings().
 grpc_parse_settings(P, OldIw, MaxWin, OldMf, OldMs, FromServer) ->
-    parse_settings_go(P, 0, al_len(P), OldIw, MaxWin, FromServer, nil, 0, 0, OldIw, OldMf, OldMs).
+    N = al_len(P),
+    case (not (al_mod(N, 6) =:= 0)) of
+        true -> make_grpcsettings(6, nil, 0, 0, OldIw, OldMf, OldMs);
+        false -> parse_settings_go(P, 0, N, OldIw, MaxWin, FromServer, nil, 0, 0, OldIw, OldMf, OldMs)
+    end.
 
 %% Alien semantics helpers
 

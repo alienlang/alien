@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 89 fns, 8 structs | 32 effectful]
+% [Alien pure view (erlang) | 91 fns, 8 structs | 32 effectful]
 % effects: spawn=1
 -module(acr_swim).
 -export([swim_incarnation_max/0, swim_dead_cap/0, swim_relay_cap/0, swim_dead_retention_ns/1, swim_default_config/0, swim_state_tick/2, swim_state_handle/3, swim_state_new/4, swim_state_members/1, swim_state_member/2, swim_state_incarnation/1, swim_state_probe_phase/1, swim_state_probe_target/1, swim_state_probe_seq/1, swim_state_relay_count/1, swim_state_next_tick_ns/1, swim_start_opts/2, swim_start/1, swim_join/2, swim_members/1, swim_alive_members/1, swim_gossip_state/3, swim_get_state/2, swim_inject_suspect/3, swim_crash_node/1, swim_stop/1]).
@@ -746,6 +746,39 @@ expire_relays(St, Now) ->
         false -> with_relays(St, live_relays(swimstate_relays(St), Now, nil))
     end.
 
+%% Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1).
+% local
+% -spec ns_add(integer(), integer()) -> integer().
+ns_add(A, B) ->
+    Mx = swim_incarnation_max(),
+    case (B =< 0) of
+        true -> A;
+        false -> case (A >= al_wrap((Mx - B))) of
+            true -> Mx;
+            false -> al_wrap((A + B))
+        end
+    end.
+
+%% Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now).
+% local
+% -spec ns_rem(integer(), integer()) -> integer().
+ns_rem(Deadline, Now) ->
+    case (Deadline =< Now) of
+        true -> 0;
+        false -> case ((Deadline >= 0) andalso (Now < 0)) of
+            true -> Mx = swim_incarnation_max(),
+            NegNow = case (Now =:= -1152921504606846976) of
+                true -> swim_incarnation_max();
+                false -> al_wrap((0 - Now))
+            end,
+            case (Deadline >= al_wrap((Mx - NegNow))) of
+                true -> Mx;
+                false -> al_wrap((Deadline + NegNow))
+            end;
+            false -> al_wrap((Deadline - Now))
+        end
+    end.
+
 %% Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
 %% target at once when no helper (or no target pid) is available.
 % local
@@ -780,7 +813,7 @@ escalate_direct_probe(St, Pr, Now) ->
                         swimprobe_seq(Pr),
                         Tid,
                         Tpid,
-                        al_wrap((Now + ms_to_ns(swimconfig_indirect_timeout_ms(Cfg))))
+                        ns_add(Now, ms_to_ns(swimconfig_indirect_timeout_ms(Cfg)))
                     )
                 ),
                 al_cdr(Picked)
@@ -885,7 +918,7 @@ maybe_start_probe(St, Now) ->
     case ((not (swimprobe_phase(Pr) =:= idle)) orelse (Now < swimstate_next_probe_ns(St))) of
         true -> St;
         false ->
-            NextP = al_wrap((Now + ms_to_ns(swimconfig_period_ms(Cfg)))),
+            NextP = ns_add(Now, ms_to_ns(swimconfig_period_ms(Cfg))),
             Members = swimstate_members(St),
             Peers = collect_peers_loop(maps:keys(Members), Members, swimstate_id(St), "", nil, nil),
             case (Peers =:= nil orelse Peers =:= []) of
@@ -899,7 +932,7 @@ maybe_start_probe(St, Now) ->
                     _ = (Tpid ! {swimping, Seq, swimstate_id(St), swimstate_me(St), Rumors, Wire}),
                     St1 = with_probe_round(
                         with_cursor(St, Tid),
-                        make_swimprobe(direct, Seq, Tid, Tpid, al_wrap((Now + ms_to_ns(swimconfig_ack_timeout_ms(Cfg))))),
+                        make_swimprobe(direct, Seq, Tid, Tpid, ns_add(Now, ms_to_ns(swimconfig_ack_timeout_ms(Cfg)))),
                         case (Seq >= swim_incarnation_max()) of
                             true -> 1;
                             false -> al_wrap((Seq + 1))
@@ -918,11 +951,11 @@ maybe_start_probe(St, Now) ->
 next_wait_ms(St, Now) ->
     Cfg = swimstate_cfg(St),
     Cap = swimconfig_period_ms(Cfg),
-    DProbe = al_wrap((swimstate_next_probe_ns(St) - Now)),
+    DProbe = ns_rem(swimstate_next_probe_ns(St), Now),
     Pr = swimstate_probe(St),
     DNs = case (swimprobe_phase(Pr) =:= idle) of
         true -> DProbe;
-        false -> fx_min(DProbe, al_wrap((swimprobe_deadline_ns(Pr) - Now)))
+        false -> fx_min(DProbe, ns_rem(swimprobe_deadline_ns(Pr), Now))
     end,
     Ms = al_wrap(al_div(DNs, 1000000)),
     case (Ms =< 5) of
@@ -943,16 +976,21 @@ swim_state_tick(St, Now) ->
     St3 = expire_relays(St2, Now),
     St4 = check_probe_timeout(St3, Now),
     St5 = maybe_start_probe(St4, Now),
-    with_next_tick(St5, al_wrap((Now + ms_to_ns(next_wait_ms(St5, Now))))).
+    with_next_tick(St5, ns_add(Now, ms_to_ns(next_wait_ms(St5, Now)))).
 
 %% Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns.
 % local
 % -spec wait_until_ms(integer(), integer()) -> integer().
 wait_until_ms(DeadlineNs, Now) ->
-    D = al_wrap((DeadlineNs - Now)),
+    D = ns_rem(DeadlineNs, Now),
     case (D =< 0) of
         true -> 0;
-        false -> al_wrap(al_div(al_wrap((D + 999999)), 1000000))
+        false ->
+            Q = al_wrap(al_div(D, 1000000)),
+            case (al_mod(D, 1000000) =:= 0) of
+                true -> Q;
+                false -> al_wrap((Q + 1))
+            end
     end.
 
 %% Handle a direct SwimPing: merge piggybacked state and reply with an ACK carrying our snapshot.
@@ -992,7 +1030,7 @@ on_ping_req(St, Seq, TargetId, TargetPid, Requester, Rumors, Now) ->
     case (al_len(swimstate_relays(St1)) >= swim_relay_cap()) of
         true -> St1;
         false ->
-            Dl = al_wrap((Now + ms_to_ns(swimconfig_indirect_timeout_ms(swimstate_cfg(St1))))),
+            Dl = ns_add(Now, ms_to_ns(swimconfig_indirect_timeout_ms(swimstate_cfg(St1)))),
             (TargetPid ! {swimindirectping, Seq, swimstate_me(St1), Requester}),
             with_relays(
                 St1,
@@ -1079,7 +1117,7 @@ swim_state_handle(St, Msg, Now) ->
 %% Create a fresh single-member SwimState for node id with handle me at monotonic time now.
 % -spec swim_state_new(string(), swimpid(), swimconfig(), integer()) -> swimstate().
 swim_state_new(Id, Me, Cfg, Now) ->
-    P = al_wrap((Now + ms_to_ns(swimconfig_period_ms(Cfg)))),
+    P = ns_add(Now, ms_to_ns(swimconfig_period_ms(Cfg))),
     make_swimstate(
         Id,
         Me,

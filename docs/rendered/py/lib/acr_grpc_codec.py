@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 75 fns, 3 structs | 0 effectful]
+# [Alien pure view (python) | 76 fns, 3 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -78,13 +78,19 @@ def acr_grpc_codec__u32_be(v: int) -> str:
 def acr_grpc_codec__u16_be(v: int) -> str:
     return (bytes_byte(((v >> 8) & 255)) + bytes_byte((v & 255)))
 
-# Read a big-endian 16-bit integer at off.
+# Read a big-endian 16-bit integer at off (returns 0 if out of range).
 def acr_grpc_codec__rd_u16(s: str, off: int) -> int:
-    return (al_wrap((al_at(s, off) << 8)) | al_at(s, al_wrap((off + 1))))
+    if ((off < 0) or (off > al_wrap((al_len(s) - 2)))):
+        return 0
+    else:
+        return (al_wrap((al_at(s, off) << 8)) | al_at(s, al_wrap((off + 1))))
 
-# Read a big-endian 32-bit integer at off.
+# Read a big-endian 32-bit integer at off (returns 0 if out of range).
 def acr_grpc_codec__rd_u32(s: str, off: int) -> int:
-    return (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
+    if ((off < 0) or (off > al_wrap((al_len(s) - 4)))):
+        return 0
+    else:
+        return (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
 
 # True when s begins with prefix.
 def acr_grpc_codec__starts_with(s: str, prefix: str) -> bool:
@@ -223,8 +229,9 @@ def acr_grpc_codec__grpc_base64_decode(s: str) -> str | None:
     else:
         return acr_grpc_codec__b64_dec_loop(s, 0, n, 0, 0, None)
 
-# Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
-def acr_grpc_codec__parse_digits(s: str, i: int, n: int, acc: int) -> int:
+# Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow.
+# local
+def acr_grpc_codec__parse_digits_loop(s: str, i: int, n: int, acc: int) -> int:
     if (i >= n):
         return acc
     else:
@@ -234,9 +241,16 @@ def acr_grpc_codec__parse_digits(s: str, i: int, n: int, acc: int) -> int:
             if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
                 return -1
             else:
-                return acr_grpc_codec__parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+                return acr_grpc_codec__parse_digits_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return -1
+
+# Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on out-of-range bounds, non-digit, or overflow.
+def acr_grpc_codec__parse_digits(s: str, i: int, n: int, acc: int) -> int:
+    if ((i < 0) or (n < 0) or (n > al_len(s)) or (acc < 0)):
+        return -1
+    else:
+        return acr_grpc_codec__parse_digits_loop(s, i, n, acc)
 
 # Ceiling division for non-negative operands.
 # local
@@ -375,22 +389,25 @@ def acr_grpc_codec__md_to_wire(md: dict[str, str], keys: list[str], acc: list[tu
         return reverse(acc)
     else:
         k0 = head(keys)
-        k = string_downcase(k0)
-        v0 = md.get(k0)
-        start = _cu.md_left(v0, 0, al_len(v0))
-        v = (
-            v0
-            if al_truthy(acr_grpc_codec__ends_with(k, "-bin"))
-            else al_sub(v0, start, acr_grpc_codec__md_right(v0, start, al_len(v0)))
-        )
-        if ((not al_truthy(acr_grpc_codec__md_name_ok(k))) or al_truthy(acr_grpc_codec__md_reserved(k))):
+        if (not (k0 in md)):
             return acr_grpc_codec__md_to_wire(md, tail(keys), acc)
-        elif al_truthy(acr_grpc_codec__ends_with(k, "-bin")):
-            return acr_grpc_codec__md_to_wire(md, tail(keys), cons(cons(k, acr_grpc_codec__grpc_base64_encode(v)), acc))
-        elif al_truthy(acr_grpc_codec__md_value_ok(v)):
-            return acr_grpc_codec__md_to_wire(md, tail(keys), cons(cons(k, v), acc))
         else:
-            return acr_grpc_codec__md_to_wire(md, tail(keys), acc)
+            k = string_downcase(k0)
+            v0 = md.get(k0)
+            start = _cu.md_left(v0, 0, al_len(v0))
+            v = (
+                v0
+                if al_truthy(acr_grpc_codec__ends_with(k, "-bin"))
+                else al_sub(v0, start, acr_grpc_codec__md_right(v0, start, al_len(v0)))
+            )
+            if ((not al_truthy(acr_grpc_codec__md_name_ok(k))) or al_truthy(acr_grpc_codec__md_reserved(k))):
+                return acr_grpc_codec__md_to_wire(md, tail(keys), acc)
+            elif al_truthy(acr_grpc_codec__ends_with(k, "-bin")):
+                return acr_grpc_codec__md_to_wire(md, tail(keys), cons(cons(k, acr_grpc_codec__grpc_base64_encode(v)), acc))
+            elif al_truthy(acr_grpc_codec__md_value_ok(v)):
+                return acr_grpc_codec__md_to_wire(md, tail(keys), cons(cons(k, v), acc))
+            else:
+                return acr_grpc_codec__md_to_wire(md, tail(keys), acc)
 
 # Trim HTTP optional whitespace from the right of one metadata value.
 # local
@@ -827,7 +844,9 @@ def acr_grpc_codec__gs_hpack_field_end(block: str, pos: int, prefix: int) -> int
 # Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
 # table size updates before retaining any pair. On overflow close the connection.
 def acr_grpc_codec__gs_hpack_decode(ctx: h2.Hpackctx, block: str, pos: int, size: int, count: int, upds: int, acc: list[tuple[str, str]]) -> h2.Hpackdecoderes:
-    if al_num_eq(pos, al_len(block)):
+    if ((pos < 0) or (pos > al_len(block))):
+        return h2.hpackerr("HPACK decode offset out of range")
+    elif al_num_eq(pos, al_len(block)):
         return h2.hpackok(reverse(acc), ctx)
     else:
         b = al_at(block, pos)
@@ -896,11 +915,11 @@ def acr_grpc_codec__chunks_len(xs: list[str], acc: int) -> int:
     else:
         return acr_grpc_codec__chunks_len(tail(xs), al_wrap((acc + al_len(head(xs)))))
 
-# Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped >= 1 to guarantee progress).
+# Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped to 1..16777215).
 def acr_grpc_codec__header_frames(sid: int, block: str, off: int, max_frame: int, es: bool, first: bool, acc: list[str]) -> str:
     n = al_len(block)
     pos = (0 if (off < 0) else (n if (off > n) else off))
-    mf = (16384 if (max_frame < 1) else max_frame)
+    mf = (16384 if (max_frame < 1) else (16777215 if (max_frame > 16777215) else max_frame))
     take = acr_grpc_codec__imin(al_wrap((n - pos)), mf)
     last = al_bool((al_wrap((pos + take)) >= n))
     flags = ((1 if (al_truthy(first) and al_truthy(es)) else 0) | (4 if al_truthy(last) else 0))
@@ -977,12 +996,13 @@ class AcrGrpcCodec__GrpcSettings:
 
 # Return t iff SETTINGS payload p[off..n) contains any SETTINGS_INITIAL_WINDOW_SIZE (id 4) entry.
 def acr_grpc_codec__grpc_settings_has_iws_p(p: str, off: int, n: int) -> bool:
-    if (off >= n):
+    lim = acr_grpc_codec__imin(n, al_len(p))
+    if ((off < 0) or (off > al_wrap((lim - 6)))):
         return None
     elif al_num_eq(acr_grpc_codec__rd_u16(p, off), 4):
         return True
     else:
-        return acr_grpc_codec__grpc_settings_has_iws_p(p, al_wrap((off + 6)), n)
+        return acr_grpc_codec__grpc_settings_has_iws_p(p, al_wrap((off + 6)), lim)
 
 # Single-pass RFC 9113 Section 6.5.2/6.5.3 SETTINGS validator checking in-order window overflow
 # against max-win and tracking min HEADER_TABLE_SIZE so callers adjust streams and HPACK once.
@@ -1004,7 +1024,7 @@ def acr_grpc_codec__parse_settings_go(p: str, off: int, n: int, old_iw: int, max
         elif al_num_eq(id, 3):
             return acr_grpc_codec__parse_settings_go(p, next, n, old_iw, max_win, from_server, has_ht, ht, min_ht, iw, mf, v)
         elif al_num_eq(id, 4):
-            if ((v > 2147483647) or (al_wrap((max_win + al_wrap((v - old_iw)))) > 2147483647)):
+            if ((v > 2147483647) or (al_wrap((v - old_iw)) > al_wrap((2147483647 - max_win)))):
                 return acr_grpc_codec__make_grpcsettings(3, None, 0, 0, iw, mf, ms)
             else:
                 return acr_grpc_codec__parse_settings_go(p, next, n, old_iw, max_win, from_server, has_ht, ht, min_ht, v, mf, ms)
@@ -1016,7 +1036,12 @@ def acr_grpc_codec__parse_settings_go(p: str, off: int, n: int, old_iw: int, max
         else:
             return acr_grpc_codec__parse_settings_go(p, next, n, old_iw, max_win, from_server, has_ht, ht, min_ht, iw, mf, ms)
 
-# Validate SETTINGS payload p in O(K), checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
+# Validate SETTINGS payload p in O(K), rejecting non-6-byte lengths with FRAME_SIZE_ERROR (6)
+# and checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
 def acr_grpc_codec__grpc_parse_settings(p: str, old_iw: int, max_win: int, old_mf: int, old_ms: int, from_server: bool) -> AcrGrpcCodec__GrpcSettings:
-    return acr_grpc_codec__parse_settings_go(p, 0, al_len(p), old_iw, max_win, from_server, None, 0, 0, old_iw, old_mf, old_ms)
+    n = al_len(p)
+    if (not al_num_eq((n % 6), 0)):
+        return acr_grpc_codec__make_grpcsettings(6, None, 0, 0, old_iw, old_mf, old_ms)
+    else:
+        return acr_grpc_codec__parse_settings_go(p, 0, n, old_iw, max_win, from_server, None, 0, 0, old_iw, old_mf, old_ms)
 
