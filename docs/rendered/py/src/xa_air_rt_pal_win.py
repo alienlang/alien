@@ -4394,7 +4394,12 @@ def xa_air_rt_pal_lib_trim_routines():
         [
             sym("routine"),
             "rt_lib_trim_tc_unused",
-            [[sym("tc"), sym("i64")], [sym("hp"), sym("i64")], [sym("keep_floor"), sym("i64")]],
+            [
+                [sym("tc"), sym("i64")],
+                [sym("hp"), sym("i64")],
+                [sym("old_floor"), sym("i64")],
+                [sym("nur_floor"), sym("i64")]
+            ],
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard"), sym("no-tc")],
@@ -4440,7 +4445,7 @@ def xa_air_rt_pal_lib_trim_routines():
                     [
                         sym("let*"),
                         [
-                            [sym("ofl"), sym("i64"), [sym("+"), sym("os"), sym("keep_floor")]],
+                            [sym("ofl"), sym("i64"), [sym("+"), sym("os"), sym("old_floor")]],
                             [
                                 sym("olo"),
                                 sym("i64"),
@@ -4474,7 +4479,7 @@ def xa_air_rt_pal_lib_trim_routines():
                     [
                         sym("let*"),
                         [
-                            [sym("nfl"), sym("i64"), [sym("+"), sym("ns"), sym("keep_floor")]],
+                            [sym("nfl"), sym("i64"), [sym("+"), sym("ns"), sym("nur_floor")]],
                             [
                                 sym("nlo"),
                                 sym("i64"),
@@ -4560,7 +4565,11 @@ def xa_air_rt_pal_lib_trim_routines():
                                     sym("i64"),
                                     [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70016]], 0]
                                 ],
-                                [sym("advised"), sym("i64"), [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576]]
+                                [
+                                    sym("advised"),
+                                    sym("i64"),
+                                    [sym("call"), "rt_lib_trim_tc_unused", sym("tc"), sym("hp"), 1048576, 1048576]
+                                ]
                             ],
                             [
                                 sym("impl"),

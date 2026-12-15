@@ -5721,7 +5721,8 @@ func xaAirRtPalLibTrimRoutines() any {
 			[]any{
 				[]any{alSym("tc"), alSym("i64")},
 				[]any{alSym("hp"), alSym("i64")},
-				[]any{alSym("keep_floor"), alSym("i64")},
+				[]any{alSym("old_floor"), alSym("i64")},
+				[]any{alSym("nur_floor"), alSym("i64")},
 			},
 			alSym("->"),
 			[]any{alSym("i64")},
@@ -5844,7 +5845,7 @@ func xaAirRtPalLibTrimRoutines() any {
 					[]any{
 						alSym("let*"),
 						[]any{
-							[]any{alSym("ofl"), alSym("i64"), []any{alSym("+"), alSym("os"), alSym("keep_floor")}},
+							[]any{alSym("ofl"), alSym("i64"), []any{alSym("+"), alSym("os"), alSym("old_floor")}},
 							[]any{
 								alSym("olo"),
 								alSym("i64"),
@@ -5886,7 +5887,7 @@ func xaAirRtPalLibTrimRoutines() any {
 					[]any{
 						alSym("let*"),
 						[]any{
-							[]any{alSym("nfl"), alSym("i64"), []any{alSym("+"), alSym("ns"), alSym("keep_floor")}},
+							[]any{alSym("nfl"), alSym("i64"), []any{alSym("+"), alSym("ns"), alSym("nur_floor")}},
 							[]any{
 								alSym("nlo"),
 								alSym("i64"),
@@ -6027,7 +6028,7 @@ func xaAirRtPalLibTrimRoutines() any {
 								[]any{
 									alSym("advised"),
 									alSym("i64"),
-									[]any{alSym("call"), "rt_lib_trim_tc_unused", alSym("tc"), alSym("hp"), 1048576},
+									[]any{alSym("call"), "rt_lib_trim_tc_unused", alSym("tc"), alSym("hp"), 1048576, 1048576},
 								},
 							},
 							[]any{
