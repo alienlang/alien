@@ -173,13 +173,19 @@ end),
 xa_air_opt_tags_has_p(Items, Key) ->
     case (not (is_list(Items) andalso Items =/= [])) of
         true -> nil;
-        false -> case (al_str(case al_pairp(al_car(Items)) of
-            true -> al_car(al_car(Items));
-            false -> al_car(Items)
-        end) =:= Key) of
-            true -> true;
-            false -> xa_air_opt_tags_has_p(al_cdr(Items), Key)
-        end
+        false ->
+            It = al_car(Items),
+            H = case (is_list(It) andalso It =/= []) of
+                true -> al_car(It);
+                false -> It
+            end,
+            case (case is_list(H) of
+                true -> H;
+                false -> al_str(H)
+            end =:= Key) of
+                true -> true;
+                false -> xa_air_opt_tags_has_p(al_cdr(Items), Key)
+            end
     end.
 
 %% True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.

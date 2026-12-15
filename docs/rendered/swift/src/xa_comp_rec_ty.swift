@@ -3858,73 +3858,85 @@ private func xaAirR1OpM8P(_ opnd: Any?, _ m8M: Any?) -> Any? {
 }
 
 /// Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
-/// `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
-private func xaAirR1ScanBlk(_ insts: [Any], _ i: Int64, _ n: Int64, _ b: Int64, _ defM: Any?, _ dposM: Any?, _ s3eM: Any?, _ s3aM: Any?) -> Any? {
-    if i >= n {
-        return [defM, dposM, s3eM, s3aM]
-    } else {
+/// Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
+// !unique: defM: !map, dposM: !map, s3eM: !map, s3aM: !map
+private func xaAirR1ScanU(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ insts: Any?, _ i: Int64, _ ni: Int64, _ defM: [AnyHashable: Any], _ dposM: [AnyHashable: Any], _ s3eM: [AnyHashable: Any], _ s3aM: [AnyHashable: Any]) -> Any? {
+    if i < ni {
         let ins = insts[Int(i)]
         let ds = xaAirInstDsts(ins)
-        let `as` = xaAirInstArgs(ins)
         if !(pairp(ds) && ds.1 == nil) {
-            return xaAirR1ScanBlk(insts, i + 1, n, b, defM, dposM, s3eM, s3aM)
+            return xaAirR1ScanU(blocks, b, nb, insts, i + 1, ni, defM, dposM, s3eM, s3aM)
         } else {
-            let dn = xaAirVDstName(ds.0)
-            let op = String(xaAirInstOp(ins))
-            let isS3 = (op == "l.sar" &&
-                xaListLen(`as`) == 2 &&
-                String(xaAirVParamType(ds.0)) == "i64" &&
+            let d0 = ds.0
+            let dn = xaAirVDstName(d0)
+            let op0 = xaAirInstOp(ins)
+            let op = (stringp(op0) ? op0 : String(op0))
+            let `as` = xaAirInstArgs(ins)
+            let isS3 = (Int64(op.count) == 5 &&
+                op == "l.sar" &&
+                pairp(`as`) &&
+                pairp(`as`.1) &&
+                cddr(`as`) == nil &&
+                ({
+                    let ty0 = xaAirVParamType(d0)
+                    return ((stringp(ty0) ? ty0 : String(ty0))) == "i64"
+                }()) &&
                 xaAirVOpTag(nth(0, `as`)) == "var" &&
                 xaAirVOpTag(nth(1, `as`)) == "imm-i" &&
                 xaAirVOpArg1(nth(1, `as`)) == 3)
             let v0 = (isS3 != nil ? xaAirVOpArg1(nth(0, `as`)) : nil)
-            let s3e1 = (isS3 != nil ? s3eM.merging([v0: ([dn, b, i], s3eM[v0])]) { _, new in new } : s3eM)
             let ai = (isS3 != nil ? defM[v0] : nil)
             let aas = ({
                 if (ai != nil &&
-                    String(xaAirInstOp(ai)) == "l.add" &&
-                    String(xaAirVParamType(xaAirInstDsts(ai).0)) == "i64") {
+                    ({
+                        let ao = xaAirInstOp(ai)
+                        return ((stringp(ao) ? ao : String(ao))) == "l.add"
+                    }()) &&
+                    ({
+                        let at0 = xaAirVParamType(xaAirInstDsts(ai).0)
+                        return ((stringp(at0) ? at0 : String(at0))) == "i64"
+                    }())) {
                     return xaAirInstArgs(ai)
                 } else {
                     return nil
                 }
             }())
-            let s3a1 = ({
-                if (xaListLen(aas) == 2 &&
-                    xaAirVOpTag(nth(0, aas)) == "var" &&
-                    xaAirVOpTag(nth(1, aas)) == "imm-i" &&
-                    (xaAirS3FixnumP(xaAirVOpArg1(nth(1, aas)))) != nil &&
-                    (xaAirVOpArg1(nth(1, aas)) & 7) == 0 &&
-                    xaAirVOpArg1(nth(1, aas)) >= -1024 &&
-                    xaAirVOpArg1(nth(1, aas)) <= 1024) {
-                    let bv = xaAirVOpArg1(nth(0, aas))
-                    return s3aM.merging([bv: ([dn, xaAirVOpArg1(nth(1, aas)) >> 3, b, i], s3aM[bv])]) { _, new in new }
-                } else {
-                    return s3aM
-                }
-            }())
-            return xaAirR1ScanBlk(
+            let aok = (pairp(aas) &&
+                pairp(aas.1) &&
+                cddr(aas) == nil &&
+                xaAirVOpTag(nth(0, aas)) == "var" &&
+                xaAirVOpTag(nth(1, aas)) == "imm-i" &&
+                ({
+                    let k = xaAirVOpArg1(nth(1, aas))
+                    return (xaAirS3FixnumP(k) != nil && (k & 7) == 0 && k >= -1024 && k <= 1024)
+                }()) != nil)
+            let bv = (aok != nil ? xaAirVOpArg1(nth(0, aas)) : nil)
+            let bk = (aok != nil ? xaAirVOpArg1(nth(1, aas)) >> 3 : 0)
+            let cb = b - 1
+            return xaAirR1ScanU(
+                blocks,
+                b,
+                nb,
                 insts,
                 i + 1,
-                n,
-                b,
+                ni,
                 defM.merging([dn: ins]) { _, new in new },
-                dposM.merging([dn: (b, i)]) { _, new in new },
-                s3e1,
-                s3a1
+                dposM.merging([dn: (cb, i)]) { _, new in new },
+                (isS3 != nil ? s3eM.merging([v0: ([dn, cb, i], s3eM[v0])]) { _, new in new } : s3eM),
+                (aok != nil ? s3aM.merging([bv: ([dn, bk, cb, i], s3aM[bv])]) { _, new in new } : s3aM)
             )
         }
+    } else if b >= nb {
+        return [defM, dposM, s3eM, s3aM]
+    } else {
+        let nis = xaAirBlkInsts(blocks[Int(b)])
+        return xaAirR1ScanU(blocks, b + 1, nb, nis, 0, Int64(nis.count), defM, dposM, s3eM, s3aM)
     }
 }
 
-func xaAirR1ScanBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defM: Any?, _ dposM: Any?, _ s3eM: Any?, _ s3aM: Any?) -> Any? {
-    if b >= nb {
-        return [defM, dposM, s3eM, s3aM]
-    } else {
-        let insts = xaAirBlkInsts(blocks[Int(b)])
-        let r = xaAirR1ScanBlk(insts, 0, Int64(insts.count), b, defM, dposM, s3eM, s3aM)
-        return xaAirR1ScanBlks(blocks, b + 1, nb, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
-    }
+// !unique: defM: !map, dposM: !map, s3eM: !map, s3aM: !map
+func xaAirR1ScanBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defM: [AnyHashable: Any], _ dposM: [AnyHashable: Any], _ s3eM: [AnyHashable: Any], _ s3aM: [AnyHashable: Any]) -> Any? {
+    return xaAirR1ScanU(blocks, b, nb, nil, 0, 0, defM, dposM, s3eM, s3aM)
 }
 
 /// Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction.

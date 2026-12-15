@@ -669,10 +669,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_opt_tags_has_p(auto items, auto key) {
   if (!al_is_pair(items)) {
     return nullptr;
-  } else if (al_equal(al_str(al_if(al_is_pair(al_head(items)), [&]() { return al_head(al_head(items)); }, [&]() { return al_head(items); })), key)) {
-    return true;
   } else {
-    return xa_air_opt_tags_has_p(al_tail(items), key);
+    const auto it = al_head(items);
+    const auto h = al_if(al_is_pair(it), [&]() { return al_head(it); }, [&]() { return it; });
+    if (al_equal(al_if(al_is_str(h), [&]() { return h; }, [&]() { return al_str(h); }), key)) {
+      return true;
+    } else {
+      return xa_air_opt_tags_has_p(al_tail(items), key);
+    }
   }
 }
 

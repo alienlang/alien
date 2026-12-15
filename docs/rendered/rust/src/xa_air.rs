@@ -2375,19 +2375,11 @@ pub fn xa_air_v_has_tag_p(items: Vec<Val>, key: String) -> bool {
         None
     } else {
         let it = head(items);
-        if al_truthy(&(if pairp(it) {
-            if (head(it).to_string() == key) {
-                true
-            } else {
-                if al_truthy(&(al_or(string_eq_at(key, 0, "("), || string_eq_at(key, 0, "'")))) {
-                    (it.to_string() == key)
-                } else {
-                    None
-                }
-            }
-        } else {
-            (it.to_string() == key)
-        })) {
+        let h = (if pairp(it) { head(it) } else { it });
+        if (((if stringp(h) { h } else { h.to_string() }) == key) ||
+            (pairp(it) &&
+                (al_truthy(&(string_eq_at(key, 0, "("))) || al_truthy(&(string_eq_at(key, 0, "'")))) &&
+                (it.to_string() == key))) {
             true
         } else {
             xa_air_v_has_tag_p(tail(items), key)
@@ -2402,7 +2394,8 @@ pub fn xa_air_v_get_tag_val(items: Vec<Val>, key: String) -> Val {
     } else {
         let it = head(items);
         let tail_2 = (if pairp(it) { tail(it) } else { None });
-        if (pairp(tail_2) && (head(it).to_string() == key)) {
+        let h = (if pairp(tail_2) { head(it) } else { None });
+        if (pairp(tail_2) && ((if stringp(h) { h } else { h.to_string() }) == key)) {
             cons(true, head(tail_2))
         } else {
             xa_air_v_get_tag_val(tail(items), key)

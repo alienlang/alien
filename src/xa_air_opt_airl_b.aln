@@ -75,10 +75,11 @@
 ;; Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), matching
 ;; xa-air-v-has-tag-p without printing list entries.
 (def xa-air-opt-tags-has-p (items key)
-  (cond
-    ((not (pairp items)) nil)
-    ((equal (str (if (pairp (car items)) (car (car items)) (car items))) key) t)
-    (t (xa-air-opt-tags-has-p (cdr items) key))))
+  (if (not (pairp items))
+    nil
+    (let* ((it (car items))
+           (h (if (pairp it) (car it) it)))
+      (if (equal (if (stringp h) h (str h)) key) t (xa-air-opt-tags-has-p (cdr items) key)))))
 
 ;; True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
 (def xa-air-opt-h-fix2-cmp-p (op)

@@ -3761,16 +3761,18 @@ xa_air_opt_idom_pv_loop(PredsM, B, Nb, Pv) ->
         false -> xa_air_opt_idom_pv_loop(PredsM, al_wrap((B + 1)), Nb, vec_set(Pv, B, maps:get(B, PredsM, nil)))
     end.
 
-%% 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
+%% 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
 % local
 % !unique: Idv: !i64-vec, -> !i64-vec
-% -spec xa_air_opt_idom_d_inter(integer(), integer(), list(integer()), list(integer()), integer()) -> list(integer()).
-xa_air_opt_idom_d_inter(F1, F2, Idv, Rnv, Nb) ->
+% -spec xa_air_opt_idom_d_inter2(integer(), integer(), integer(), integer(), list(integer()), list(integer())) -> list(integer()).
+xa_air_opt_idom_d_inter2(F1, F2, R1, R2, Idv, Rnv) ->
     case (F1 =:= F2) of
-        true -> i64_vec_set(Idv, al_wrap((Nb + 1)), F1);
-        false -> case (al_at(Rnv, F1) > al_at(Rnv, F2)) of
-            true -> xa_air_opt_idom_d_inter(al_at(Idv, F1), F2, Idv, Rnv, Nb);
-            false -> xa_air_opt_idom_d_inter(F1, al_at(Idv, F2), Idv, Rnv, Nb)
+        true -> i64_vec_set(Idv, al_wrap((al_len(Idv) - 1)), F1);
+        false -> case (R1 > R2) of
+            true -> Nf1 = al_at(Idv, F1),
+            xa_air_opt_idom_d_inter2(Nf1, F2, al_at(Rnv, Nf1), R2, Idv, Rnv);
+            false -> Nf2 = al_at(Idv, F2),
+            xa_air_opt_idom_d_inter2(F1, Nf2, R1, al_at(Rnv, Nf2), Idv, Rnv)
         end
     end.
 
@@ -3786,7 +3788,7 @@ xa_air_opt_idom_d_merge(Ps, Cur, Idv, Rnv, Nb) ->
             case (al_at(Idv, P) < 0) of
                 true -> xa_air_opt_idom_d_merge(al_cdr(Ps), Cur, Idv, Rnv, Nb);
                 false ->
-                    V1 = xa_air_opt_idom_d_inter(P, Cur, Idv, Rnv, Nb),
+                    V1 = xa_air_opt_idom_d_inter2(P, Cur, al_at(Rnv, P), al_at(Rnv, Cur), Idv, Rnv),
                     xa_air_opt_idom_d_merge(al_cdr(Ps), al_at(V1, al_wrap((Nb + 1))), V1, Rnv, Nb)
             end
     end.
