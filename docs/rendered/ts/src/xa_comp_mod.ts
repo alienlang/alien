@@ -2504,7 +2504,8 @@ function xaAirM4bSexpMvEscP(stk: unknown, m0: unknown): boolean {
         return xaAirM4bSexpMvEscP((pairp(tl) ? cons(head(tl), xaAirM4bPushCaseBodies(tail(tl), rem)) : rem), m0);
       } else if (al_eq(hd, sym("lambda"))) {
         const lb = (pairp(tl) ? tail(tl) : null);
-        if (al_truthy(xaAirM4bSexpHasMvProdP(xaAirM4bPushAll(lb, null)))) {
+        const lbstk = xaAirM4bPushAll(lb, null);
+        if ((al_truthy(xaAirM4bSexpHasMvProdP(lbstk)) || al_truthy(xaAirM4bSexpCallsMvmP(lbstk, m0)))) {
           return true;
         } else {
           return xaAirM4bSexpMvEscP(xaAirM4bPushAll(lb, rem), m0);
@@ -2842,17 +2843,15 @@ function xaAirM4bSafeTailBiP(nm: string, rtM: unknown): boolean {
   );
 }
 
-/** Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`. */
+/** Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`. */
 // local
 function xaAirM4bBvarName(b: unknown): unknown {
   if (stringp(b)) {
     return b;
   } else if (symbolp(b)) {
     return al_str(b);
-  } else if ((pairp(b) && stringp(head(b)))) {
-    return head(b);
-  } else if ((pairp(b) && symbolp(head(b)))) {
-    return al_str(head(b));
+  } else if (pairp(b)) {
+    return xaAirM4bBvarName(head(b));
   } else {
     return null;
   }

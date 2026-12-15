@@ -2836,7 +2836,8 @@ func xaAirM4bSexpMvEscP(stk any, m0 any) bool {
 				)
 			} else if alEq(hd, alSym("lambda")) {
 				lb := func() any { if pairp(tl) { return alTail(tl) }; return nil }()
-				if alTruthy(xaAirM4bSexpHasMvProdP(xaAirM4bPushAll(lb, nil))) {
+				lbstk := xaAirM4bPushAll(lb, nil)
+				if (alTruthy(xaAirM4bSexpHasMvProdP(lbstk)) || alTruthy(xaAirM4bSexpCallsMvmP(lbstk, m0))) {
 					return true
 				} else {
 					return xaAirM4bSexpMvEscP(xaAirM4bPushAll(lb, rem), m0)
@@ -3060,17 +3061,15 @@ func xaAirM4bSafeTailBiP(nm string, rtM any) bool {
 		alEqual(nm, "f32-vec-ref"))
 }
 
-// Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`.
+// Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 // local
 func xaAirM4bBvarName(b any) any {
 	if stringp(b) {
 		return b
 	} else if symbolp(b) {
 		return alStr(b)
-	} else if (pairp(b) && stringp(alHead(b))) {
-		return alHead(b)
-	} else if (pairp(b) && symbolp(alHead(b))) {
-		return alStr(alHead(b))
+	} else if pairp(b) {
+		return xaAirM4bBvarName(alHead(b))
 	} else {
 		return nil
 	}
