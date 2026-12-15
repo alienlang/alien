@@ -817,7 +817,7 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
 
 // =========================================================================
 // 4. Wave 12 raw Wasm + JS bridge tests: probe, decodeRegion, extractMeta
-//    (0 imports, 20/25 exports, overlap rejection, OOB trap, exact-fit, size-discovery!)
+//    (0 imports, 21/27 exports, overlap rejection, OOB trap, exact-fit, size-discovery!)
 // =========================================================================
 {
   const decW12 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
@@ -1200,7 +1200,7 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     mPar.dispose();
   }
 
-  // Legacy 25-export W12 manifest loader test (no amm_wasm_decode_thumbnail -> loads cleanly, decodeThumbnail throws PROFILE_DISABLED)
+  // Legacy 26-export W12 manifest loader test (no amm_wasm_decode_thumbnail -> loads cleanly, decodeThumbnail throws PROFILE_DISABLED)
   {
     const encUleb = (n) => {
       const out = [];
@@ -1217,7 +1217,9 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     const fnNames = FULL_W12_EXPORTS.filter((nm) => nm !== 'memory');
     // Types: 0: ()->i32, 1: ()->i64, 2: (i32)->i32
     const typeSec = sec(1, [3, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x7e, 0x60, 1, 0x7f, 1, 0x7f]);
-    const funcTypes = fnNames.map((nm) => (nm === 'amm_profile_level' ? 1 : nm === 'alien_wasm_alloc' ? 2 : 0));
+    const funcTypes = fnNames.map((nm) =>
+      nm === 'amm_profile_level' || nm === 'alien_lib_thread_trim' ? 1 : nm === 'alien_wasm_alloc' ? 2 : 0,
+    );
     const funcSec = sec(3, [...encUleb(funcTypes.length), ...funcTypes]);
     const memSec = sec(5, [1, 0, 64]); // 4 MiB linear memory
     // Mutable i32 global 0 = bump ptr starting at 1024
@@ -1235,6 +1237,7 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     const expSec = sec(7, expBody);
     const codeBodies = fnNames.map((nm) => {
       if (nm === 'amm_profile_level') return [4, 0, 0x42, 0x01, 0x0b]; // i64.const 1
+      if (nm === 'alien_lib_thread_trim') return [4, 0, 0x42, 0x00, 0x0b]; // i64.const 0
       if (nm === 'alien_wasm_alloc') {
         // local 1 = old ptr; global.set 0 (old + ((size + 15) & ~15)); return old
         const body = [

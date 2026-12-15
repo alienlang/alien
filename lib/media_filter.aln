@@ -5,7 +5,7 @@
   (export FilterStage FilterBrightness FilterContrast FilterSaturation
           FilterColorMatrix FilterVignette FilterGrain color-matrix-stage
           FilterPreflight filterpreflight-p
-          filterpreflight-n-stages filterpreflight-n-vig filterpreflight-n-lut
+          filterpreflight-n-stages filterpreflight-n-vig filterpreflight-n-lut filterpreflight-n-compose
           filterpreflight-w-px filterpreflight-b-vig-tabs filterpreflight-b-lut-tabs
           filterpreflight-rem-work filter-row-scratch-bytes
           FilterPlan filterplan-p filter-pop-leading-1d-lut
@@ -48,6 +48,7 @@
     (n-stages i64)
     (n-vig i64)
     (n-lut i64)
+    (n-compose i64)
     (has-mat-sat bool)
     (w-px i64)
     (b-vig-tabs i64)
@@ -91,51 +92,57 @@
         (if (if is-bias (or (fx< v -65536) (fx> v 65536)) (or (fx< v -1024) (fx> v 1024)))
           nil
           (valid-matrix? m (fx+ i 1))))))
-  ;; Preflight walk over FilterStage list debiting 16 work units per stage (+ 256 per LUT stage) from rem-work.
+  ;; Preflight walk over FilterStage list debiting 16 work/stage (+ 256/LUT + 256/composition pass) from rem-work.
   (def- preflight-go ((all (list FilterStage)) (xs (list FilterStage)) (ns i64) (nv i64) (nl i64)
-                       (hms? bool) (wpx i64) (rem i64)) -> (res/Result FilterPreflight str)
+                       (nc i64) (prev-1d? bool) (hms? bool) (wpx i64) (rem i64)) -> (res/Result FilterPreflight str)
     (cond
       ((null xs)
-       (res/Ok (make-FilterPreflight all ns nv nl hms? wpx
-                                     (mf/sat-bytes-mul nv (mf/cap-align 1028))
-                                     (mf/sat-bytes-mul nl (mf/cap-align 256))
-                                     rem)))
+       (let* ((b-tabs (mf/sat-bytes-mul nl (mf/cap-align 256)))
+              (b-plan (if (fx> nc 0) (mf/sat-bytes-mul 48 ns) 0)))
+         (res/Ok (make-FilterPreflight all ns nv nl nc hms? wpx
+                                       (mf/sat-bytes-mul nv (mf/cap-align 1028))
+                                       (mf/sat-bytes-add b-tabs b-plan)
+                                       rem))))
       ((fx< rem 16) (res/Err "media: work limit exceeded during admission"))
       (t
        (let ((st (car xs))
              (rem1 (fx- rem 16)))
          (match st
            ((FilterBrightness d)
-            (cond
-              ((or (fx< d -255) (fx> d 255)) (res/Err "media: brightness delta out of [-255, 255]"))
-              ((fx< rem1 256) (res/Err "media: work limit exceeded during admission"))
-              (t (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ nl 1) hms? (fx+ wpx 3) (fx- rem1 256)))))
+            (let ((cost (if prev-1d? 512 256)))
+              (cond
+                ((or (fx< d -255) (fx> d 255)) (res/Err "media: brightness delta out of [-255, 255]"))
+                ((fx< rem1 cost) (res/Err "media: work limit exceeded during admission"))
+                (t (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ nl 1)
+                                 (if prev-1d? (fx+ nc 1) nc) t hms? (fx+ wpx 3) (fx- rem1 cost))))))
            ((FilterContrast g)
-            (cond
-              ((or (fx< g 0) (fx> g 1024)) (res/Err "media: contrast gain_q8 out of [0, 1024]"))
-              ((fx< rem1 256) (res/Err "media: work limit exceeded during admission"))
-              (t (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ nl 1) hms? (fx+ wpx 6) (fx- rem1 256)))))
+            (let ((cost (if prev-1d? 512 256)))
+              (cond
+                ((or (fx< g 0) (fx> g 1024)) (res/Err "media: contrast gain_q8 out of [0, 1024]"))
+                ((fx< rem1 cost) (res/Err "media: work limit exceeded during admission"))
+                (t (preflight-go all (cdr xs) (fx+ ns 1) nv (fx+ nl 1)
+                                 (if prev-1d? (fx+ nc 1) nc) t hms? (fx+ wpx 6) (fx- rem1 cost))))))
            ((FilterSaturation s)
             (if (or (fx< s 0) (fx> s 1024))
               (res/Err "media: saturation sat_q8 out of [0, 1024]")
-              (preflight-go all (cdr xs) (fx+ ns 1) nv nl t (fx+ wpx 10) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv nl nc nil t (fx+ wpx 10) rem1)))
            ((FilterColorMatrix m)
             (if (or (not (fx= (i64-vec-len m) 12)) (not (valid-matrix? m 0)))
               (res/Err "media: invalid 3x4 color matrix parameter")
-              (preflight-go all (cdr xs) (fx+ ns 1) nv nl t (fx+ wpx 18) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) nv nl nc nil t (fx+ wpx 18) rem1)))
            ((FilterVignette str-q8 inn out)
             (if (or (fx< str-q8 0) (fx> str-q8 256)
                     (fx< inn 0) (fx> inn 255)
                     (fx<= out inn) (fx> out 256))
               (res/Err "media: invalid vignette parameter range")
-              (preflight-go all (cdr xs) (fx+ ns 1) (fx+ nv 1) nl hms? (fx+ wpx 8) rem1)))
+              (preflight-go all (cdr xs) (fx+ ns 1) (fx+ nv 1) nl nc nil hms? (fx+ wpx 8) rem1)))
            ((FilterGrain amt seed)
             (if (or (fx< amt 0) (fx> amt 64) (fx< seed 0) (fx> seed 2147483647))
               (res/Err "media: invalid film grain parameter range")
-              (preflight-go all (cdr xs) (fx+ ns 1) nv nl hms? (fx+ wpx 12) rem1))))))))
-  ;; Validates stage parameters while debiting 16 work units per stage (+ 256 per LUT stage) from rem-work.
+              (preflight-go all (cdr xs) (fx+ ns 1) nv nl nc nil hms? (fx+ wpx 12) rem1))))))))
+  ;; Validates stage parameters while debiting 16 work/stage (+ 256/LUT + 256/composition pass) from rem-work.
   (def filter-preflight ((stages (list FilterStage)) (rem-work i64)) -> (res/Result FilterPreflight str)
-    (preflight-go stages stages 0 0 0 nil 0 rem-work))
+    (preflight-go stages stages 0 0 0 0 nil nil 0 rem-work))
   ;; Builds one 257-entry vignette gain table G[0..256] (entries in 0..256).
   (def- build-vig-tab-go ((str-q8 i64) (inn i64) (out i64) (r2 i64) (tab !i32-vec)) -> i32-vec
     (if (fx> r2 256)
@@ -207,10 +214,22 @@
            (values (res/Some (car ltabs)) (make-FilterPlan (cdr stages) (filterplan-vig-tabs fp) (cdr ltabs))))
           (_ (values (res/None) fp))))))
 
+  ;; Collects individual 256-byte LUTs when no adjacent 1D stages exist, reusing the caller's stage list with zero extra cons cells.
+  (def- collect-lut-tabs ((xs (list FilterStage)) (acc (list u8-vec))) -> (list u8-vec)
+    (if (null xs)
+      (reverse acc)
+      (match (car xs)
+        ((FilterBrightness d) (collect-lut-tabs (cdr xs) (cons (build-bright-lut-go d 0 (u8-vec-make 256 0)) acc)))
+        ((FilterContrast g) (collect-lut-tabs (cdr xs) (cons (build-contrast-lut-go g 0 (u8-vec-make 256 0)) acc)))
+        (_ (collect-lut-tabs (cdr xs) acc)))))
+
   ;; Builds a FilterPlan directly from an already-validated FilterPreflight (zero second validation pass).
   (def filter-plan-from-preflight ((pf FilterPreflight)) -> FilterPlan
-    (let ((stages (filterpreflight-stages pf)))
-      (build-fused-plan stages (collect-vig-tabs stages nil) nil nil nil (FilterBrightness 0) (u8-vec-make 0 0))))
+    (let ((stages (filterpreflight-stages pf))
+          (vtabs (collect-vig-tabs (filterpreflight-stages pf) nil)))
+      (if (fx= (filterpreflight-n-compose pf) 0)
+        (make-FilterPlan stages vtabs (collect-lut-tabs stages nil))
+        (build-fused-plan stages vtabs nil nil nil (FilterBrightness 0) (u8-vec-make 0 0)))))
 
   ;; Validates stages and builds a FilterPlan with precomputed read-only vignette gain tables (never traps on bad params).
   (def filter-build-plan ((stages (list FilterStage))) -> (res/Result FilterPlan str)
@@ -535,6 +554,7 @@
                 (let* ((ns (filterpreflight-n-stages pf))
                        (nv (filterpreflight-n-vig pf))
                        (nl (filterpreflight-n-lut pf))
+                       (nc (filterpreflight-n-compose pf))
                        (wpx (filterpreflight-w-px pf))
                        (eff-wpx (if (fx> wpx ch) wpx ch))
                        (b-tabs (mf/sat-bytes-add (filterpreflight-b-vig-tabs pf)
@@ -545,7 +565,7 @@
                                (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))))
                        (wk (mf/sat-work-add 16
                              (mf/sat-work-add (mf/sat-work-mul 16 ns)
-                               (mf/sat-work-add (mf/sat-work-mul 256 nl)
+                               (mf/sat-work-add (mf/sat-work-mul 256 (mf/sat-work-add nl nc))
                                  (mf/sat-work-add (mf/sat-work-mul 257 nv)
                                    (mf/sat-work-mul eff-wpx (mf/sat-work-mul w h))))))))
                   (cond

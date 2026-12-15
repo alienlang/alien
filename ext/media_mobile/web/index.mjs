@@ -2,7 +2,7 @@
  * Alien Mobile Media Web / Wasm32 SDK (Wave 12).
  *
  * - Zero host imports verified on WebAssembly.Module.imports(mod).
- * - Exact 20-export (decode-only), legacy 25-export (W12 full), or 26-export (W13 full) allowlist verified.
+ * - Exact 21-export (decode-only), legacy 26-export (W12 full), or 27-export (W13 full) allowlist verified.
  * - Calls alien_lib_init() once at startup.
  * - Pre-allocates fixed 16 MiB input + 16 MiB output + metadata exchange buffers once via alien_wasm_alloc.
  * - Normalizes all i32 pointers with >>> 0 and reacquires views over exports.memory.buffer after every Wasm call.
@@ -192,7 +192,7 @@ function verifyExactExports(mod, expectedProfile) {
     if (!matches(fullSet) && !matches(fullW12Set)) {
       throw new AlienMediaError(
         AMM_ERR_INVALID_ARG,
-        `full wasm export allowlist mismatch (got ${actual.length}, expected 25 or 26)`,
+        `full wasm export allowlist mismatch (got ${actual.length}, expected ${fullW12Set.length} or ${fullSet.length})`,
       );
     }
     return 1;
@@ -201,7 +201,7 @@ function verifyExactExports(mod, expectedProfile) {
   if (matches(fullSet) || matches(fullW12Set)) return 1;
   throw new AlienMediaError(
     AMM_ERR_INVALID_ARG,
-    `wasm export allowlist mismatch (got ${actual.length} exports; expected 20 decode, 25 W12 full, or 26 W13 full)`,
+    `wasm export allowlist mismatch (got ${actual.length} exports; expected ${decodeSet.length} decode, ${fullW12Set.length} W12 full, or ${fullSet.length} W13 full)`,
   );
 }
 
