@@ -1113,13 +1113,13 @@
            (if (fx= rep 1) (put st1 "samples" (add-sample (get st1 "samples") (at eo 1) (sh/file-size path))) st1))))))
 
 ;; Structural check of an emit output beyond its magic: an AMBC file's header length field (bytes 8-11) must equal
-;; the file size and its last 32 bytes must be the SHA-256 of everything before them (the trailer the VM verifies);
+;; the file size, it must hold the 48-byte header plus the trailer, and its last 32 bytes must be the SHA-256 of everything before them (the trailer the VM verifies);
 ;; the AOT object must be a well-formed AArch64 (machine 183) relocatable with code (see output-valid-p).
 (def- emit-valid-p ((id str) (b str)) -> bool
   (if (equal id "app_alienpic_aot")
-    (and (fx= (le b 18 2) 183) (rel-valid-p b))
+    (and (rel-valid-p b) (fx= (le b 18 2) 183))
     (let ((n (len b)))
-      (and (fx>= n 48) (fx= (le b 8 4) n) (equal (sha256 (sub b 0 (fx- n 32))) (sub b (fx- n 32) n))))))
+      (and (fx>= n 80) (fx= (le b 8 4) n) (equal (sha256 (sub b 0 (fx- n 32))) (sub b (fx- n 32) n))))))
 
 ;; True when b is a well-formed compile output, so a truncated or corrupt file is a harness error rather than a size
 ;; win that --ratchet would record: an ELF64 executable with in-bounds program headers and a non-empty executable
@@ -2248,6 +2248,15 @@
   (if (fx<= n 0) b (st-le (strbuf-push-byte! b (fxand v 255)) (fxshr v 8) (fx- n 1))))
 
 ;; A synthetic ELF64 image: header plus program headers #(type flags filesz memsz).
+;; An 80-byte AMBC file for self-tests: magic, version 1, the given length field, 36 zero bytes and the SHA-256 trailer.
+(def- st-ambc ((n i64)) -> str
+  (let ((body (strbuf-to-str (st-bytes (strbuf-push-str! (strbuf-new 64) "AMBC") (append (list 1 0 0 0 n 0 0 0) (st-zeros 36 nil))))))
+    (cat body (sha256 body))))
+
+;; n zero bytes as a list.
+(def- st-zeros ((n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (st-zeros (fx- n 1) (cons 0 acc))))
+
 ;; A Wasm module for self-tests: magic, version 1, then the given section bytes.
 (def- st-wasm ((bytes (list any))) -> str
   (strbuf-to-str (st-bytes (strbuf-push-str! (strbuf-push-byte! (strbuf-new 64) 0) "asm") (append (list 1 0 0 0) bytes))))
@@ -2308,7 +2317,9 @@
                      (not (emit-valid-p "app_alienpic_ambc" "AMBC\x01\x00\x00\x00"))
                      (wasm-valid-p (st-wasm (list 1 1 0 10 2 1 0))) (not (wasm-valid-p (st-wasm (list 1 1 0))))
                      (not (wasm-valid-p (st-wasm (list 10 5 1 0)))) (not (wasm-valid-p (st-wasm (list 14 1 0 10 2 1 0))))
-                     (not (output-valid-p "asm")) (not (rel-valid-p (st-elf (list (vec 1 5 64 64)))))
+                     (not (output-valid-p "asm")) (not (emit-valid-p "app_alienpic_aot" (magic-bytes "\x7fELF")))
+                     (emit-valid-p "app_alienpic_ambc" (st-ambc 80)) (not (emit-valid-p "app_alienpic_ambc" (st-ambc 81)))
+                     (not (rel-valid-p (st-elf (list (vec 1 5 64 64)))))
                      (heavy1-id-p "size.lib_x.bytes" (list (vec "lib_x" "heavy1" "a.aln" "-O1" "x86-64-linux" "obj" nil)))
                      (equal (drop-exempt (map "stage2" t "heavy" nil "gzip-bin" "g" "objdump-bin" "o" "rss-helper" "/x"
                                               "catalog" (list (vec "lib_x" "heavy1" "a.aln" "-O1" "x86-64-linux" "obj" nil)))
