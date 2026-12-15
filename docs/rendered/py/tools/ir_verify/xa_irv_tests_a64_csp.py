@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -537,6 +537,22 @@ def xav_a64_csp_pos_cases() -> list[Any]:
                 [sym("ldp-post"), 29, 30, 31, 2],
                 [sym("ret")]
             ])
+        ],
+        [
+            "a64-csp-pos-vdup-d2-vmov-sturq-nil",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_p1", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("v-mov"), 1, 0],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56]
+            ])
+        ],
+        [
+            "a64-csp-pos-call-v8-qk-lo-nil",
+            None,
+            xav_a64_csp_neon_q2_dump("xfn_vq_p2", [[sym("stur-d"), 8, 29, -32], [sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("d2"), 8, 5]], [[sym("fmov-xd"), 4, 8]], [[sym("ldur-d"), 8, 29, -32]])
         ]
     ], xav_a64_pos_r703_cases()))))
 
@@ -5471,6 +5487,323 @@ def xav_a64_neg_wrap_cases() -> list[Any]:
         ]
     ]
 
+# Build an AIR-bound `-v2` dump running `pre` before `bl rt_b_cons`, `mid` before storing `x4` into `[x29-24]`, and `post` before epilogue.
+# local
+def xav_a64_csp_neon_q2_dump(fname: str, pre: list[Any], mid: list[Any], post: list[Any]) -> list[Any]:
+    p = xav_list_len(pre)
+    pro = [
+        [sym("lbl"), fname],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("sub-i"), 31, 31, 64],
+        [sym("movz"), 16, 2, 0],
+        [sym("stp-off"), 19, 16, 29, -2],
+        [sym("movz"), 16, 7, 0],
+        [sym("stur-x"), 16, 29, -24]
+    ]
+    call_seq = [[sym("mov-rr"), 1, 0], [sym("bl"), "rt_b_cons"]]
+    ep = [
+        [sym("ldur-x"), 19, 29, -16],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ]
+    insts = append(
+        pro,
+        append(pre, append(call_seq, append(mid, cons([sym("stur-x"), 4, 29, -24], append(post, ep)))))
+    )
+    n = xav_list_len(insts)
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-neon-q",
+        None,
+        [
+            sym("air-module"),
+            sym("m"),
+            [
+                sym("func"),
+                string_to_symbol(fname),
+                [[sym("a"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("a"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                    ],
+                    [sym("ret"), sym("r")]
+                ]
+            ]
+        ],
+        [
+            [
+                fname,
+                2,
+                64,
+                True,
+                insts,
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        [
+                            sym("imap"),
+                            [sym("fn"), fname],
+                            [0, 0, sym("main"), 8, al_wrap((10 + p))],
+                            [0, 1, sym("main"), al_wrap((10 + p)), n]
+                        ],
+                        [sym("def"), ["a", [[sym("main"), -2, 0]], "x0"], ["r", [[sym("main"), al_wrap((9 + p)), 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls"), [al_wrap((9 + p)), [sym("air"), 0, 0, sym("main")], 1]]
+                    ],
+                    [sym("air-fn"), fname],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Build an AIR-bound `-v2` dump executing `mid` after `bl rt_b_cons` and storing `x4` into GC slot `[x29-24]`.
+# local
+def xav_a64_csp_neon_q_dump(fname: str, mid: list[Any]) -> list[Any]:
+    return xav_a64_csp_neon_q2_dump(fname, None, mid, None)
+
+# Negative A-CSP fixtures: sub-64-bit `v-dup-gpr` forgery, scalar FP to 128-bit `stur-q` forgery, and `v8..v15` call-clobber.
+# local
+def xav_a64_csp_neg_vdup_q_cases() -> list[Any]:
+    return [
+        [
+            "a64-csp-neg-vdup-b16-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n1", [[sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("b16"), 0, 5], [sym("fmov-xd"), 4, 0]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-b8-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n2", [[sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("b8"), 0, 5], [sym("fmov-xd"), 4, 0]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-h8-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n3", [[sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("h8"), 0, 5], [sym("fmov-xd"), 4, 0]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-s4-nil-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n4", [[sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("s4"), 0, 5], [sym("fmov-xd"), 4, 0]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-fmovdx-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n5", [
+                [sym("movz"), 5, 7, 0],
+                [sym("fmov-dx"), 0, 5],
+                [sym("stur-q"), 0, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-fmovdd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n6", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("fmov-dd"), 1, 0],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-ldurd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n7", [
+                [sym("movz"), 5, 7, 0],
+                [sym("stur-x"), 5, 29, -48],
+                [sym("ldur-d"), 0, 29, -48],
+                [sym("stur-q"), 0, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-pro-vdup-b16-nil",
+            True,
+            xav_a64_csp_v2("xfn_vq_n8", 5, [
+                [sym("lbl"), "xfn_vq_n8"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 64],
+                [sym("movz"), 16, 5, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("v-dup-gpr"), sym("b16"), 31, 16],
+                [sym("stp-q-off"), 31, 31, 29, -3],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ], [
+                sym("ev"),
+                1,
+                [
+                    sym("csp-v1"),
+                    5,
+                    8,
+                    [sym("imap")],
+                    [sym("def")],
+                    [sym("use")],
+                    [sym("calls"), [9, [sym("call"), "rt_b_cons"], 1]]
+                ]
+            ]),
+            "differs from the prologue"
+        ],
+        [
+            "a64-csp-neg-vdup-s4-256-fmovxd",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n9", [[sym("movz"), 5, 256, 0], [sym("v-dup-gpr"), sym("s4"), 0, 5], [sym("fmov-xd"), 4, 0]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-call-v8-qk-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q2_dump("xfn_vq_nc8", [[sym("stur-d"), 8, 29, -32], [sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("d2"), 8, 5]], [[sym("stur-q"), 8, 29, -64], [sym("ldur-x"), 4, 29, -56], [sym("add-i"), 4, 4, 1]], [[sym("ldur-d"), 8, 29, -32]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-call-v15-qk-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q2_dump("xfn_vq_nc15", [[sym("stur-d"), 15, 29, -32], [sym("movz"), 5, 7, 0], [sym("v-dup-gpr"), sym("d2"), 15, 5]], [[sym("stur-q"), 15, 29, -64], [sym("ldur-x"), 4, 29, -56], [sym("add-i"), 4, 4, 1]], [[sym("ldur-d"), 15, 29, -32]]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-fmovxd-fmovdx-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n10", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("fmov-xd"), 6, 0],
+                [sym("fmov-dx"), 1, 6],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-sturd-ldurd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n11", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("stur-d"), 0, 29, -40],
+                [sym("ldur-d"), 1, 29, -40],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-stpd-lane2-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n12", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("stp-d-off"), 0, 0, 29, -6],
+                [sym("ldp-d-off"), 1, 2, 29, -6],
+                [sym("stur-q"), 2, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-stpd-lane1-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n13", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("stp-d-off"), 0, 0, 29, -6],
+                [sym("ldp-d-off"), 1, 2, 29, -6],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-tc-strd-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n14", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("str-d"), 0, 28, 520],
+                [sym("ldr-d"), 1, 28, 520],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-tc-stpd-lane1-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n15", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("add-i"), 9, 28, 512],
+                [sym("stp-d-off"), 0, 0, 9, 1],
+                [sym("ldp-d-off"), 1, 2, 9, 1],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ],
+        [
+            "a64-csp-neg-vdup-d2-tc-stpd-lane2-sturq-hi64-tag1",
+            None,
+            xav_a64_csp_neon_q_dump("xfn_vq_n16", [
+                [sym("movz"), 5, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 0, 5],
+                [sym("add-i"), 9, 28, 512],
+                [sym("stp-d-off"), 0, 0, 9, 1],
+                [sym("ldp-d-off"), 2, 1, 9, 1],
+                [sym("stur-q"), 1, 29, -64],
+                [sym("ldur-x"), 4, 29, -56],
+                [sym("add-i"), 4, 4, 1]
+            ]),
+            "stores a word of unproven type"
+        ]
+    ]
+
 # All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 # local
 def xav_a64_neg_csp_cases() -> list[Any]:
@@ -5502,7 +5835,10 @@ def xav_a64_neg_csp_cases() -> list[Any]:
                                                         xav_a64_csp_neg_movw_cases(),
                                                         append(
                                                             xav_a64_csp_neg_str_eq_cases(),
-                                                            append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                            append(
+                                                                xav_a64_csp_neg_vdup_q_cases(),
+                                                                append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                            )
                                                         )
                                                     )
                                                 )

@@ -3243,12 +3243,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-/// derived pointers `(dp . N)`, else fresh.
+/// Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+/// stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 // local
 [[nodiscard]] AlVal xav_a64_csp_qtok(auto q, auto fr, auto vt, AlMap gcs) {
-  if (al_is_pair(q) && al_eq(al_head(q), al_sym("k"))) {
-    return q;
+  if (al_is_pair(q) && al_eq(al_head(q), al_sym("qk"))) {
+    return al_cons(al_sym("k"), al_tail(q));
   } else if (al_eq(q, al_sym("stale"))) {
     return al_sym("stale");
   } else if (xav_a64_csp_ptr_src_p(q, vt, gcs)) {
@@ -4047,7 +4047,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_truthy(al_member(op, sexp(al_sym("str-x"), al_sym("stur-x")))) && (k >= int64_t{0})) {
       return al_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), nullptr));
     } else if (al_truthy(al_member(op, sexp(al_sym("str-d"), al_sym("stur-d")))) && (k >= int64_t{0})) {
-      return al_put(fm, k, al_at(st, al_fx_add(int64_t{32}, xav_i1(ins))));
+      return al_put(fm, k, xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i1(ins)))));
     } else if (al_eq(op, al_sym("stp-off")) && (k >= int64_t{0})) {
       const auto m1 = al_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), nullptr));
       if (k2 >= int64_t{0}) {
@@ -4056,9 +4056,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return m1;
       }
     } else if (al_eq(op, al_sym("stp-d-off")) && (k >= int64_t{0})) {
-      const auto m1 = al_put(fm, k, al_at(st, al_fx_add(int64_t{32}, xav_i1(ins))));
+      const auto m1 = al_put(fm, k, xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i1(ins)))));
       if (k2 >= int64_t{0}) {
-        return al_put(m1, k2, al_at(st, al_fx_add(int64_t{32}, xav_i2(ins))));
+        return al_put(m1, k2, xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i2(ins)))));
       } else {
         return m1;
       }
