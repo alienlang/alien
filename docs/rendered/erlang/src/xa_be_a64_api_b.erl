@@ -4432,9 +4432,13 @@ xa_be_a64_peep_strip_ft_b(Xs) ->
 %% Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 % local
 xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, Nhr, Ipra, EvP) ->
-    AirLFn0b = case al_truthy(FastRaP) of
+    AirLFn0a = case al_truthy(FastRaP) of
         true -> AirLFn0;
         false -> xa_be_a64_hoist_loop_consts(AirLFn0)
+    end,
+    AirLFn0b = case al_truthy(FastRaP) of
+        true -> AirLFn0a;
+        false -> xa_be_a64_mark_os_direct_allocs(AirLFn0a)
     end,
     IpraM = case (Ipra =:= nil orelse Ipra =:= []) of
         true -> nil;

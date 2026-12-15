@@ -49,7 +49,7 @@
                '(routine "rt_w1s_gc_sweep_syms_2gen" ((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (is_maj i64)) -> ()
                   (attrs noguard) (ret)))
              '(routine "rt_w1s_fut_weak_sweep" ((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (is_maj i64)) -> () (attrs noguard) (ret))
-             '(routine "rt_w1s_sbin_sweep" ((tc i64)) -> () (attrs noguard) (ret))
+             '(routine "rt_w1s_sbin_sweep" ((tc i64)) -> (i64) (attrs noguard) (ret 0))
              '(routine "rt_w1s_slab_pool_op" ((op i64) (a i64) (b i64)) -> (i64) (attrs noguard no-tc) (ret 0))
              '(routine "rt_w1s_slab_drop_tc" ((tc i64) (m i64)) -> () (attrs noguard no-tc) (ret))
              '(routine "rt_w1s_worker_slab_alloc" ((totb i64) (sub i64) (n i64)) -> (i64) (attrs noguard) (ret 0))

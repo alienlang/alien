@@ -3778,7 +3778,7 @@ function xaAirRtW1sSbinRoutines(): unknown {
       "rt_w1s_sbin_sweep",
       [[sym("tc"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
@@ -3787,7 +3787,8 @@ function xaAirRtW1sSbinRoutines(): unknown {
             sym("tab"),
             sym("i64"),
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n]
-          ]
+          ],
+          [sym("live_los"), sym("i64"), 0n]
         ],
         [
           sym("if"),
@@ -3816,15 +3817,13 @@ function xaAirRtW1sSbinRoutines(): unknown {
                   sym("if"),
                   [sym("!="), [sym("and"), sym("marked"), 1n], 0n],
                   [
-                    sym("progn"),
+                    sym("let"),
+                    [[sym("m"), sym("i64"), [sym("and"), sym("marked"), -2n]]],
+                    [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("w"), 8n, 0n, sym("m")],
                     [
-                      sym("storex"),
-                      sym("i64"),
-                      [sym("i64->ptr"), sym("ep")],
-                      sym("w"),
-                      8n,
-                      0n,
-                      [sym("and"), sym("marked"), -2n]
+                      sym("set!"),
+                      sym("live_los"),
+                      [sym("+"), sym("live_los"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0n]]
                     ],
                     [sym("set!"), sym("w"), [sym("+"), sym("w"), 1n]]
                   ],
@@ -3865,7 +3864,8 @@ function xaAirRtW1sSbinRoutines(): unknown {
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n, 0n],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n, 0n]
           ]
-        ]
+        ],
+        [sym("ret"), sym("live_los")]
       ]
     ]
   ];

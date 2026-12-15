@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 198 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1520,6 +1520,14 @@ def xa_obj_lmod_opt_size_p(lmod):
     fns = xa_air_mod_funcs(lmod)
     return (xa_air_v_has_attr_p(xa_air_fn_attrs(head(fns)), "opt-size") if pairp(fns) else None)
 
+# True when `BTBL2` backtrace metadata should be emitted (omitted only for stripped `--lib -Os` without `-g`).
+# local
+def xa_obj_keep_btbl_p(lib_p, lmod, cmod, td):
+    return al_bool((not (al_truthy(lib_p) and
+        al_truthy(xa_obj_lmod_opt_size_p(lmod)) and
+        (xa_cmod_xcmdbg(cmod) is None) and
+        ((nth(8, td) if (pairp(td) and (not al_truthy(xa_tgt_wasm_p(td)))) else None) is None))))
+
 # Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
 # local
 def xa_obj_life_names_opt(lib_pfx, eb_p):
@@ -1531,7 +1539,7 @@ def xa_obj_life_names_opt(lib_pfx, eb_p):
 # Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 # local
 # !caps: (!fs-ro !try)
-def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p):
+def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, btbl_p):
     _chk_chain = (
         None
         if al_equal(xa_air_rt_target_chain("x86-64"), cons("static", xa_air_rt_target_chain("x86-64-linux")))
@@ -1575,7 +1583,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
                     )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
             )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
     )(xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), tmpl_refs))
-    udata0 = xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls)
+    udata0 = xa_build_user_data_shaken_fns_opts(modf, code_refs, kept_fns, kept_flbls, btbl_p)
     udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
     pre_refs = xa_obj_x64_collect_ref_lbls(udata, code_refs)
     tramp_base = xa_obj_x64_tramps_shaken(None, None, None, (lib_p if al_truthy(lib_p) else has_ffi), None, xa_sb_has_p("rt_gc_run", kept_m), xa_rt_ffi_bmi2_needed_p(kept_m), pre_refs, None)
@@ -1795,7 +1803,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             (not al_truthy(uses_jit_p)) and
             ((tgt_desc is None) or al_equal(xa_tgt_name(tgt_desc), "x86-64-linux")) and
             al_truthy(xa_air_m4b_tmpl_have_p())):
-            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p)
+            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
         else:
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode)
             rt_mod = head(rt_pr)
@@ -1846,7 +1854,13 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 else None
             )
             udata0 = (
-                xa_build_user_data_shaken_fns(modf, code_refs_nt, kept_fns, kept_flbls)
+                xa_build_user_data_shaken_fns_opts(
+                    modf,
+                    code_refs_nt,
+                    kept_fns,
+                    kept_flbls,
+                    xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc)
+                )
                 if (not (code_refs_nt is None))
                 else xa_air_m4b_user_data_qs(modf, qs_data)
             )
@@ -2275,7 +2289,13 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
             )(xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), t_refs))
         )
         udata0 = xa_be_a64_x86data_to_a64_loop(
-            xa_build_user_data_shaken_fns(modf, code_refs, kept_fns, kept_flbls),
+            xa_build_user_data_shaken_fns_opts(
+                modf,
+                code_refs,
+                kept_fns,
+                kept_flbls,
+                xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc)
+            ),
             None
         )
         udata = (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0)

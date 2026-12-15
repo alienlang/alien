@@ -2396,11 +2396,20 @@ private func xaBeA64MirInstOp(_ ins: Any?, _ opstr: Any?, _ c0: Any?, _ vmap: An
         if (c2 == 99 && opstr == "l.clo.self") {
             return xaAirRaMkMinst(opstr, xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil), nil, nil, 0)
         } else if (c2 == 97 && opstr == "l.alloc") {
-            let coldConstP = xaBeA64AllocConstFastP(rawArgs)
-            let clobbers = (coldConstP != nil ? nil : ["x0", "x1"])
+            let dirP = xaBeA64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct")
+            let coldConstP = (!(dirP != nil) && xaBeA64AllocConstFastP(rawArgs) != nil)
+            let clobbers = ({
+                if dirP != nil {
+                    return allCallerClobs
+                } else if coldConstP != nil {
+                    return nil
+                } else {
+                    return ["x0", "x1"]
+                }
+            }())
             let uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
             let defs = xaBeA64MirPlainDefs(defVids, vrepM)
-            return xaAirRaMkMinst(opstr, uses, defs, clobbers, 257)
+            return xaAirRaMkMinst(opstr, uses, defs, clobbers, (dirP != nil ? 1 : 257))
         } else if (c2 == 97 && opstr == "l.alloc.fill") {
             let uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
             let defs = xaBeA64MirPlainDefs(defVids, vrepM)

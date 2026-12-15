@@ -5871,7 +5871,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 // local
 [[nodiscard]] AlVal xa_be_a64_compile_air_fn_sv_ipra(auto air_l_fn0, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target, auto sv_m, auto nhr, auto ipra, auto ev_p) {
-  const auto air_l_fn0b = al_if(al_truthy(fast_ra_p), [&]() { return air_l_fn0; }, [&]() { return xa_be_a64_hoist_loop_consts(air_l_fn0); });
+  const auto air_l_fn0a = al_if(al_truthy(fast_ra_p), [&]() { return air_l_fn0; }, [&]() { return xa_be_a64_hoist_loop_consts(air_l_fn0); });
+  const auto air_l_fn0b = al_if(al_truthy(fast_ra_p), [&]() { return air_l_fn0a; }, [&]() { return xa_be_a64_mark_os_direct_allocs(air_l_fn0a); });
   const auto ipra_m = al_if(al_is_null(ipra), [&]() { return nullptr; }, [&]() { return al_at_c<1>(ipra); });
   const auto ipra_lbl_m = al_if(al_is_null(ipra), [&]() { return nullptr; }, [&]() { return al_at_c<2>(ipra); });
   const auto rm = xa_be_a64_ra_remat_nhr_ipra(

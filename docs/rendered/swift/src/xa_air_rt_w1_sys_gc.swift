@@ -2689,11 +2689,11 @@ private func xaAirRtW1sSbinRoutines() -> Any? {
             "rt_w1s_sbin_sweep",
             [["tc", "i64"]],
             "->",
-            nil,
+            ["i64"],
             ["attrs", "noguard"],
             [
                 "let",
-                [["tab", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0]]],
+                [["tab", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 69648]], 0]], ["live_los", "i64", 0]],
                 [
                     "if",
                     ["!=", "tab", 0],
@@ -2715,8 +2715,10 @@ private func xaAirRtW1sSbinRoutines() -> Any? {
                                     "if",
                                     ["!=", ["and", "marked", 1], 0],
                                     [
-                                        "progn",
-                                        ["storex", "i64", ["i64->ptr", "ep"], "w", 8, 0, ["and", "marked", -2]],
+                                        "let",
+                                        [["m", "i64", ["and", "marked", -2]]],
+                                        ["storex", "i64", ["i64->ptr", "ep"], "w", 8, 0, "m"],
+                                        ["set!", "live_los", ["+", "live_los", ["load", "i64", ["i64->ptr", "m"], 0]]],
                                         ["set!", "w", ["+", "w", 1]]
                                     ],
                                     ["call-void", "rt_w1s_slab_drop_tc", "tc", "marked"]
@@ -2746,7 +2748,8 @@ private func xaAirRtW1sSbinRoutines() -> Any? {
                         ["store", "i64", ["i64->ptr", ["+", "tc", 69704]], 0, 0],
                         ["store", "i64", ["i64->ptr", ["+", "tc", 69712]], 0, 0]
                     ]
-                ]
+                ],
+                ["ret", "live_los"]
             ]
         ]
     ]

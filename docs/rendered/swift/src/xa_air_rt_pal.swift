@@ -5295,6 +5295,66 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
     return [
         [
             "routine",
+            "rt_lib_drop_idle_if_ten",
+            [["tc", "i64"], ["prev", "i64"], ["v", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
+            [
+                "if",
+                [
+                    "or",
+                    ["==", "prev", "v"],
+                    ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0], 0],
+                    ["u>=", ["-", ["and", "prev", 7], 1], 6]
+                ],
+                ["ret"]
+            ],
+            [
+                "let*",
+                [
+                    ["obj", "i64", ["-", "prev", ["and", "prev", 7]]],
+                    ["hdr", "i64", ["if", ["!=", "obj", 0], ["load", "i64", ["i64->ptr", "obj"], 0], 0]],
+                    ["os", "i64", ["tc-load", "old-start"]],
+                    ["oe", "i64", ["tc-load", "old-end"]],
+                    ["in_old", "b1", ["and", ["!=", "os", 0], ["u<", ["-", "obj", "os"], ["-", "oe", "os"]]]]
+                ],
+                [
+                    "if",
+                    ["or", ["!=", ["and", "hdr", 4], 0], ["and", "in_old", ["u>=", ["shr", "hdr", 8], 65536]]],
+                    ["progn", ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0], ["ret"]]
+                ],
+                [
+                    "if",
+                    "in_old",
+                    [
+                        "let*",
+                        [
+                            ["vtg", "i64", ["and", "v", 7]],
+                            ["vo", "i64", ["if", ["u<", ["-", "vtg", 1], 6], ["-", "v", "vtg"], 0]],
+                            ["ns", "i64", ["tc-load", "nursery-start"]],
+                            ["ne", "i64", ["tc-load", "nursery-end"]]
+                        ],
+                        [
+                            "if",
+                            [
+                                "or",
+                                ["==", "vo", 0],
+                                [
+                                    "and",
+                                    ["or", ["==", "ns", 0], ["u>=", ["-", "vo", "ns"], ["-", "ne", "ns"]]],
+                                    ["or", ["==", "os", 0], ["u>=", ["-", "vo", "os"], ["-", "oe", "os"]]],
+                                    ["==", ["and", ["load", "i64", ["i64->ptr", "vo"], 0], 4], 0]
+                                ]
+                            ],
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "routine",
             "rt_lib_exit_maybe_trim_slow",
             nil,
             "->",
@@ -5329,6 +5389,17 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                                 "i64",
                                 ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "ob", "os"], 0]
                             ],
+                            ["u_los", "i64", ["call", "rt_lib_tc_los_bytes", "tc"]],
+                            [
+                                "u_ten",
+                                "i64",
+                                [
+                                    "if",
+                                    ["u>", "u_old", ["-", 9223372036854775807, "u_los"]],
+                                    9223372036854775807,
+                                    ["+", "u_old", "u_los"]
+                                ]
+                            ],
                             [
                                 "f_nur",
                                 "i64",
@@ -5340,42 +5411,88 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                                 ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "oe", "ob"], 0]
                             ],
                             ["f_alt", "i64", ["if", ["and", ["!=", "as", 0], ["u>", "ae", "as"]], ["-", "ae", "as"], 0]],
-                            ["live0", "i64", ["tc-load", "gc-bytes-live"]],
+                            ["idle0", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
+                            ["idle_live", "i64", ["if", ["u<", "u_ten", "idle0"], "u_ten", "idle0"]],
                             [
                                 "thr0",
                                 "i64",
-                                ["if", ["u>", "live0", 4611686018427387903], 4611686018427387903, ["shl", "live0", 1]]
+                                ["if", ["u>", "idle_live", 4611686018427387903], 4611686018427387903, ["shl", "idle_live", 1]]
                             ],
                             ["thr", "i64", ["if", ["u>", "thr0", 4194304], "thr0", 4194304]],
-                            ["delta_old", "i64", ["if", ["u>", "u_old", "live0"], ["-", "u_old", "live0"], 0]],
+                            ["delta_ten", "i64", ["if", ["u>", "u_ten", "idle_live"], ["-", "u_ten", "idle_live"], 0]],
                             [
                                 "delta_tot",
                                 "i64",
                                 [
                                     "if",
-                                    ["u>", "u_nur", ["-", 9223372036854775807, "delta_old"]],
+                                    ["u>", "u_nur", ["-", 9223372036854775807, "delta_ten"]],
                                     9223372036854775807,
-                                    ["+", "u_nur", "delta_old"]
+                                    ["+", "u_nur", "delta_ten"]
                                 ]
                             ],
                             ["need_gc", "b1", ["and", ["==", ["tc-load", "arena-depth"], 0], ["u>", "delta_tot", "thr"]]],
                             ["ep", "i64", ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1]],
+                            ["pool_b", "i64", 0]
+                        ],
+                        ["if", ["u<", "u_ten", "idle0"], ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "u_ten"]],
+                        [
+                            "impl",
                             [
-                                "need_trim",
-                                "b1",
+                                "linux-kernel",
+                                ["set!", "pool_b", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_slab_pool"]], 16]]
+                            ]
+                        ],
+                        [
+                            "let",
+                            [
                                 [
-                                    "and",
-                                    ["!=", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
-                                    ["or", ["u>", "f_nur", 4194304], ["u>", "f_old", 4194304], ["u>", "f_alt", 4194304]]
+                                    "loc_trim",
+                                    "b1",
+                                    [
+                                        "and",
+                                        ["!=", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
+                                        ["or", ["u>", "f_nur", 4194304], ["u>", "f_old", 4194304], ["u>", "f_alt", 4194304]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                "if",
+                                ["and", ["not", "need_gc"], ["not", "loc_trim"]],
+                                [
+                                    "progn",
+                                    [
+                                        "if",
+                                        ["u>", "pool_b", 0],
+                                        ["impl", ["linux-kernel", ["call", "rt_w1s_slab_pool_op", 2, 0, 0]]]
+                                    ],
+                                    ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, "ep"],
+                                    ["ret"]
                                 ]
                             ]
                         ],
                         [
                             "if",
-                            ["and", ["not", "need_gc"], ["not", "need_trim"]],
-                            ["progn", ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, "ep"], ["ret"]]
+                            "need_gc",
+                            [
+                                "progn",
+                                ["tc-store", "is-major", 1],
+                                ["call-void", "rt_gc_run"],
+                                [
+                                    "let*",
+                                    [
+                                        ["l1", "i64", ["tc-load", "gc-bytes-live"]],
+                                        ["l2", "i64", ["call", "rt_lib_tc_los_bytes", "tc"]]
+                                    ],
+                                    [
+                                        "store",
+                                        "i64",
+                                        ["i64->ptr", ["+", "tc", 73800]],
+                                        0,
+                                        ["if", ["u>", "l1", ["-", 9223372036854775807, "l2"]], 9223372036854775807, ["+", "l1", "l2"]]
+                                    ]
+                                ]
+                            ]
                         ],
-                        ["if", "need_gc", ["progn", ["tc-store", "is-major", 1], ["call-void", "rt_gc_run"]]],
                         [
                             "let",
                             [
@@ -5422,13 +5539,23 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                         "let*",
                         [
                             ["tc", "i64", ["tc-load", "base"]],
-                            ["ep", "i64", ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1]]
+                            ["ep", "i64", ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1]],
+                            ["pool_b", "i64", 0]
+                        ],
+                        [
+                            "impl",
+                            [
+                                "linux-kernel",
+                                ["set!", "pool_b", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_slab_pool"]], 16]]
+                            ]
                         ],
                         [
                             "if",
                             [
                                 "and",
                                 ["==", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
+                                ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 69704]], 0], 0],
+                                ["==", "pool_b", 0],
                                 ["u<=", ["-", ["hp-get"], ["tc-load", "nursery-start"]], 2097152],
                                 ["u<=", ["-", ["tc-load", "old-bump"], ["tc-load", "old-start"]], 2097152]
                             ],

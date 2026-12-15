@@ -3088,7 +3088,12 @@ xa_air_rt_pal_ffi_state() ->
                     ]
                 ]
             ],
-            [store, val, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0, v],
+            [
+                'let',
+                [[prev, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0]]],
+                [store, val, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0, v],
+                ['call-void', "rt_lib_drop_idle_if_ten", ['tc-load', base], prev, ['val->i64', v]]
+            ],
             [ret, v]
         ]
     ].

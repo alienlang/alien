@@ -219,9 +219,9 @@ def xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p):
             "rt_w1s_sbin_sweep",
             [[sym("tc"), sym("i64")]],
             sym("->"),
-            None,
+            [sym("i64")],
             [sym("attrs"), sym("noguard")],
-            [sym("ret")]
+            [sym("ret"), 0]
         ],
         [
             sym("routine"),

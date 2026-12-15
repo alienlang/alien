@@ -4423,6 +4423,64 @@ export function xaAirRtPalLibTrimRoutines(): unknown {
   return [
     [
       sym("routine"),
+      "rt_lib_tc_los_bytes",
+      [[sym("tc"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [
+          [
+            sym("tab"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("=="), sym("tc"), 0n],
+              0n,
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n]
+            ]
+          ],
+          [sym("tot"), sym("i64"), 0n]
+        ],
+        [sym("if"), [sym("=="), sym("tab"), 0n], [sym("ret"), 0n]],
+        [
+          sym("let"),
+          [
+            [sym("len"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n]],
+            [sym("ep"), sym("i64"), [sym("+"), sym("tab"), 16n]],
+            [sym("i"), sym("i64"), 0n]
+          ],
+          [
+            sym("while"),
+            [sym("<"), sym("i"), sym("len")],
+            [
+              sym("let"),
+              [
+                [
+                  sym("m"),
+                  sym("i64"),
+                  [sym("and"), [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("i"), 8n, 0n], -2n]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("m"), 0n],
+                [
+                  sym("set!"),
+                  sym("tot"),
+                  [sym("+"), sym("tot"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0n]]
+                ]
+              ]
+            ],
+            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+          ]
+        ],
+        [sym("ret"), sym("tot")]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_lib_trim_tc_unused",
       [[sym("tc"), sym("i64")], [sym("hp"), sym("i64")], [sym("keep_floor"), sym("i64")]],
       sym("->"),
@@ -4564,7 +4622,11 @@ export function xaAirRtPalLibTrimRoutines(): unknown {
             ]
           ]
         ],
-        [sym("ret"), sym("tot")]
+        [
+          sym("let"),
+          [[sym("_dr"), sym("i64"), [sym("call"), "rt_w1s_slab_pool_op", 2n, 0n, 0n]]],
+          [sym("ret"), sym("tot")]
+        ]
       ]
     ],
     [

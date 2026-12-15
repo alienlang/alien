@@ -2629,21 +2629,30 @@ fun xaBeA64EmitAlloc(dstXloc: Any?, args: Any?, attrs: Any?, fillP: Any?, valtbl
     }
 }
 
-// Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+// Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 private fun xaBeA64EmitAllocConst(dstXloc: Any?, attrs: Any?, fr: Any?, saves: Any?, st: Any?, opHdr: Any?, immEffSz: Any?): Any? {
-    val batchMemberP = xaBeA64AttrFlagP(attrs, "alloc-batch-member")
-    val btH = xaAirVGetAttr(attrs, "alloc-batch-total")
-    val ntot = if (btH != null && numberp(btH.second) && btH.second >= immEffSz && btH.second <= 32768L) btH.second else immEffSz
-    return xaBeA64EmitAllocConstFast(
-        dstXloc,
-        immEffSz,
-        ntot,
-        xaAirVOpArg1(opHdr),
-        batchMemberP,
-        saves,
-        fr,
-        st
-    )
+    if ((xaBeA64AttrFlagP(attrs, "alloc-direct")) != null) {
+        val __th_1 = st
+        val __th_2 = xaBeA64EmitImm64(0L, immEffSz, __th_1)
+        val __th_3 = xaBeA64Emit(listOf("bl", "rt_alloc"), __th_2)
+        val __th_4 = xaBeA64EmitImm64(16L, xaAirVOpArg1(opHdr), __th_3)
+        val __th_5 = xaBeA64Emit(listOf("str-x", 16L, 0L, 0L), __th_4)
+        return xaBeA64StoreGpr(dstXloc, 0L, __th_5)
+    } else {
+        val batchMemberP = xaBeA64AttrFlagP(attrs, "alloc-batch-member")
+        val btH = xaAirVGetAttr(attrs, "alloc-batch-total")
+        val ntot = if (btH != null && numberp(btH.second) && btH.second >= immEffSz && btH.second <= 32768L) btH.second else immEffSz
+        return xaBeA64EmitAllocConstFast(
+            dstXloc,
+            immEffSz,
+            ntot,
+            xaAirVOpArg1(opHdr),
+            batchMemberP,
+            saves,
+            fr,
+            st
+        )
+    }
 }
 
 // Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint

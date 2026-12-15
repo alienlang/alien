@@ -367,9 +367,9 @@ func xaBeWasmDietGcHooks(usesSyms any, rtSet any, compactP any) any {
 			"rt_w1s_sbin_sweep",
 			[]any{[]any{alSym("tc"), alSym("i64")}},
 			alSym("->"),
-			nil,
+			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("ret")},
+			[]any{alSym("ret"), 0},
 		},
 		[]any{
 			alSym("routine"),

@@ -2471,7 +2471,12 @@ private func xaAirRtPalFfiHandlesRw() -> Any? {
                                     ["sb", "i64", ["+", ["+", "tc", 72704], ["shl", "i", 4]]],
                                     ["meta", "i64", ["load", "i64", ["i64->ptr", "sb"], 8]]
                                 ],
-                                ["store", "val", ["i64->ptr", "sb"], 0, [nil]],
+                                [
+                                    "let",
+                                    [["prev", "i64", ["load", "i64", ["i64->ptr", "sb"], 0]]],
+                                    ["store", "val", ["i64->ptr", "sb"], 0, [nil]],
+                                    ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                ],
                                 ["store", "i64", ["i64->ptr", "sb"], 8, ["or", ["and", "meta", -5], 2]],
                                 ["set!", "lm", ["and", "lm", ["xor", ["shl", 1, "i"], -1]]]
                             ]
@@ -2696,7 +2701,12 @@ private func xaAirRtPalFfiHandlesRw() -> Any? {
                                     ]
                                 ]
                             ],
-                            ["store", "val", ["i64->ptr", "sb"], 0, "v"],
+                            [
+                                "let",
+                                [["prev", "i64", ["load", "i64", ["i64->ptr", "sb"], 0]]],
+                                ["store", "val", ["i64->ptr", "sb"], 0, "v"],
+                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", ["val->i64", "v"]]
+                            ],
                             ["ret", ["fix-word", 8]]
                         ]
                     ]
@@ -2847,7 +2857,12 @@ private func xaAirRtPalFfiHandlesCtl() -> Any? {
                                     ]
                                 ]
                             ],
-                            ["store", "val", ["i64->ptr", "sb"], 0, "v"],
+                            [
+                                "let",
+                                [["prev", "i64", ["load", "i64", ["i64->ptr", "sb"], 0]]],
+                                ["store", "val", ["i64->ptr", "sb"], 0, "v"],
+                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", ["val->i64", "v"]]
+                            ],
                             ["store", "i64", ["i64->ptr", "sb"], 8, ["and", "meta", -5]],
                             [
                                 "store",
@@ -2913,7 +2928,12 @@ private func xaAirRtPalFfiHandlesCtl() -> Any? {
                                 ],
                                 ["ret", ["fix-word", 0]]
                             ],
-                            ["store", "val", ["i64->ptr", "sb"], 0, [nil]],
+                            [
+                                "let",
+                                [["prev", "i64", ["load", "i64", ["i64->ptr", "sb"], 0]]],
+                                ["store", "val", ["i64->ptr", "sb"], 0, [nil]],
+                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                            ],
                             ["store", "i64", ["i64->ptr", "sb"], 8, ["or", ["and", "meta", -5], 2]],
                             [
                                 "store",
@@ -2987,7 +3007,12 @@ private func xaAirRtPalFfiHandlesCtl() -> Any? {
                                 ],
                                 ["ret", ["fix-word", 0]]
                             ],
-                            ["store", "val", ["i64->ptr", "sb"], 0, [nil]],
+                            [
+                                "let",
+                                [["prev", "i64", ["load", "i64", ["i64->ptr", "sb"], 0]]],
+                                ["store", "val", ["i64->ptr", "sb"], 0, [nil]],
+                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                            ],
                             ["store", "i64", ["i64->ptr", "sb"], 8, ["and", "meta", -8]],
                             [
                                 "store",

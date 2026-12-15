@@ -2781,11 +2781,24 @@ private fun xaBeA64MirInstOp(ins: Any?, opstr: Any?, c0: Any?, vmap: Any?, vrepM
                     return xaAirRaMkMinst(opstr, xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null), null, null, 0L)
                 }
                 (c2 == 97L && opstr == "l.alloc") -> {
-                    val coldConstP = xaBeA64AllocConstFastP(rawArgs)
-                    val clobbers = if (coldConstP != null) null else listOf("x0", "x1")
+                    val dirP = xaBeA64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct")
+                    val coldConstP = (!(dirP != null) && xaBeA64AllocConstFastP(rawArgs) != null)
+                    val clobbers = run {
+                        when {
+                            dirP != null -> {
+                                allCallerClobs
+                            }
+                            coldConstP != null -> {
+                                null
+                            }
+                            else -> {
+                                listOf("x0", "x1")
+                            }
+                        }
+                    }
                     val uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null)
                     val defs = xaBeA64MirPlainDefs(defVids, vrepM)
-                    return xaAirRaMkMinst(opstr, uses, defs, clobbers, 257L)
+                    return xaAirRaMkMinst(opstr, uses, defs, clobbers, if (dirP != null) 1L else 257L)
                 }
                 (c2 == 97L && opstr == "l.alloc.fill") -> {
                     val uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null)
