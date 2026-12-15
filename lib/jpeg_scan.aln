@@ -6,7 +6,7 @@
 ;;; fused strip-by-strip progressive IDCT->color conversion (zero full-frame 8-bit plane allocation).
 
 (module jpeg_scan
-  (export ScanCtx make-scanctx scanctx-sc-idx scanctx-ns scanctx-sc-td scanctx-sc-ta
+  (export ScanCtx make-scanctx scanctx-end scanctx-sc-idx scanctx-ns scanctx-sc-td scanctx-sc-ta
           BaseScanOut basescanout-pos basescanout-marker basescanout-planes
           ProgDcOut progdcout-pos progdcout-marker progdcout-coefs
           McuRowState make-mcurowstate
@@ -16,7 +16,7 @@
           McuRowOut mcurowout-state mcurowout-planes
           scan-err-msg decode-baseline-scan decode-baseline-1comp-inplace
           decode-base-mcu-row!
-          decode-prog-dc-flat decode-prog-ac-inplace assemble-prog-image)
+          decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar assemble-prog-image)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -228,10 +228,18 @@
            ((s4 !i64-vec) (i64-vec-set s3 3 mk)))
       (i64-vec-set s4 5 err)))
 
+  ;; Bounded 0xFF search in data[p..end); uses SIMD bytes-find-byte when end equals string length.
+  (def- find-rst-ff ((data str) (p i64) (end i64)) -> i64
+    (cond
+      ((fx>= p end) -1)
+      ((fx= end (len data)) (bytes-find-byte data p 255))
+      ((fx= (byte data p) 255) p)
+      (t (find-rst-ff data (fx+ p 1) end))))
+
   ;; Scans forward in data[p..end) for the next non-stuffed JPEG marker, skipping any trailing padding/junk bytes
   ;; (matching libjpeg process_restart tolerant behavior so sequential and parallel DRI paths always agree).
   (def- find-next-rst-marker ((data str) (p i64) (end i64)) -> (values i64 i64)
-    (let ((ff (bytes-find-byte data p 255)))
+    (let ((ff (find-rst-ff data p end)))
       (if (or (fx< ff 0) (fx>= ff end))
         (values end -1)
         (let ((p2 (scan-skip-ff data (fx+ ff 1) end)))
@@ -246,9 +254,11 @@
   (def- consume-rst-reg ((data str) (end i64) (rst-idx i64) (pos i64) (mk i64)) -> (values i64 i64 i64)
     (let ((want (fx+ 208 (fxand rst-idx 7))))
       (if (not (fx= mk 0))
-        (if (fx= mk want) (values pos 0 0) (values pos mk 3))
+        (if (fx= mk want) (values pos 0 0)
+          (values pos mk (if (and (fx= mk -1) (fx= pos end) (fx< end (len data))) 5 3)))
         (bind ((p1 i64) (m1 i64)) (find-next-rst-marker data pos end)
-          (if (fx= m1 want) (values p1 0 0) (values p1 m1 3))))))
+          (if (fx= m1 want) (values p1 0 0)
+            (values p1 m1 (if (and (fx= m1 -1) (fx= p1 end) (fx< end (len data))) 5 3)))))))
 
   ;; Consumes restart marker updating scan state st (resets bb=0, bc=0, dc-preds=0 on match).
   (def- consume-rst-st ((data str) (end i64) (rst-idx i64) (st !i64-vec)) -> !i64-vec
@@ -1000,7 +1010,8 @@
                     (dc-tab (vec-ref (scanctx-dc-tabs ctx) td))
                     ((s1 !i64-vec) (prog-dc-step data end dc-tab ah al ci st)))
                (if (not (fx= (i64-vec-ref s1 5) 0))
-                 (res/Err (scan-err-msg (i64-vec-ref s1 5)))
+                 (res/Err (scan-err-msg (if (and (fx= (i64-vec-ref s1 5) 1) (fx= (i64-vec-ref s1 3) -1)
+                   (fx= (i64-vec-ref s1 0) end) (fx< end (len data))) 5 (i64-vec-ref s1 5))))
                  (let* ((bw (i64-vec-ref (scanctx-comp-bw ctx) ci))
                         (idx (fx+ (fx* (fx+ (fx* my vi) by) bw) (fx+ (fx* mx hi) bx)))
                         (v (i64-vec-ref s1 6))
@@ -1369,6 +1380,87 @@
                ((p6 !i64-vec) (i64-vec-set p5 6 (scanctx-ah ctx)))
                (pm (i64-vec-set p6 7 (scanctx-al ctx))))
           (pac-block-loop (scanctx-data ctx) (scanctx-end ctx) ac-tab pm 0 0 0 dri pos 0 0 0 0 coef)))))
+
+  ;; Bridges checked R5 coefficient bytes to the scalar decoder's packed signed-i32 workspace.
+  (def- ac-u8-load! ((coef &u8-vec) (cf !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) cf
+      (let ((v (u8-vec-u32-at coef (fxshl i 2))))
+        (ac-u8-load! coef (i32-vec-set cf i (if (fx>= v 2147483648) (fx- v 4294967296) v)) (fx+ i 1) n))))
+
+  ;; Copies decoded packed words back without changing the reusable 64-byte R5 status footer.
+  (def- ac-u8-store! ((cf &i32-vec) (coef !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) coef
+      (ac-u8-store! cf (u8-vec-set-u32 coef (fxshl i 2) (fxand (i32-vec-ref cf i) 4294967295)) (fx+ i 1) n)))
+
+  ;; Rejects malformed public AC contexts before indexing or allocating either decoder's workspace.
+  (def- ac-u8-valid? ((ctx ScanCtx) (pos i64) (coef &u8-vec)) -> bool
+    (let* ((so (fx- (len coef) 64)) (end (scanctx-end ctx)) (dn (len (scanctx-data ctx)))
+           (nf (scanctx-ncomp ctx)) (ss (scanctx-ss ctx)) (se (scanctx-se ctx))
+           (ah (scanctx-ah ctx)) (al (scanctx-al ctx))
+          (idx (scanctx-sc-idx ctx)) (ta (scanctx-sc-ta ctx)))
+      (and (fx>= so 0) (fx= (fxand so 3) 0) (fx<= (fxshr so 2) 134217720)
+           (fx>= pos 0) (fx>= end pos) (fx<= end 2147483647) (fx<= end dn)
+           (fx= (scanctx-ns ctx) 1) (fx= (scanctx-dri ctx) 0)
+           (fx>= (len idx) 1) (fx>= (len ta) 1)
+           (fx>= ss 1) (fx<= se 63) (fx<= ss se)
+           (fx>= ah 0) (fx<= ah 13) (fx>= al 0) (fx<= al 13)
+           (or (fx= ah 0) (fx= ah (fx+ al 1)))
+           (let* ((ci (i64-vec-ref idx 0)) (ai (i64-vec-ref ta 0))
+                  (bws (scanctx-comp-bw ctx)) (cws (scanctx-comp-cbw ctx))
+                  (chs (scanctx-comp-cbh ctx)) (tabs (scanctx-ac-tabs ctx)))
+             (and (fx>= ci 0) (fx< ci nf) (fx<= nf 4)
+                  (fx< ci (len bws)) (fx< ci (len cws)) (fx< ci (len chs))
+                  (fx>= ai 0) (fx< ai (len tabs)) (fx>= (len (vec-ref tabs ai)) 2336)
+                  (let ((bw (i64-vec-ref bws ci)) (cw (i64-vec-ref cws ci)) (ch (i64-vec-ref chs ci)))
+                    (and (fx>= bw 1) (fx<= bw 4096) (fx>= cw 1) (fx<= cw bw)
+                         (fx>= ch 1) (fx<= ch 4096) (fx>= so (fxshl (fx* bw ch) 7)))))))))
+
+  ;; Clears only a present footer's status so rejected inputs cannot reuse an earlier success flag.
+  (def- ac-u8-invalid! ((coef !u8-vec)) -> !u8-vec
+    (let ((n (len coef)))
+      (if (fx< n 64) coef
+        (u8-vec-set-u32 (u8-vec-set-u32 coef (fx- n 8) 0) (fx- n 4) 0))))
+
+  ;; Retains the existing native AC ABI for checked contexts and unbounded scan inputs.
+  (def- ac-u8-native! ((ctx ScanCtx) (pos i64) (coef !u8-vec)) -> !u8-vec
+    (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (cw (i64-vec-ref (scanctx-comp-cbw ctx) ci))
+           (data (scanctx-data ctx)))
+      (jcol/prog-ac-r5-scan data (len data) pos
+        (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) 0))
+        (scanctx-ss ctx) (scanctx-se ctx) (scanctx-ah ctx) (scanctx-al ctx)
+        (i64-vec-ref (scanctx-comp-bw ctx) ci) cw
+        (fx* cw (i64-vec-ref (scanctx-comp-cbh ctx) ci)) (fx- (len coef) 64) coef)))
+
+  ;; Internal bridge requires checked context/position (end <= 2147483647) and a full 128-byte/block plane plus 64-byte footer.
+  ;; Rejects short/unaligned workspaces; untrusted callers use decode-prog-ac-u8. Preserves signed coefficients and bounded EOF.
+  (def decode-prog-ac-u8-scalar ((ctx ScanCtx) (pos i64) (coef !u8-vec)) -> !u8-vec
+    (let* ((so (fx- (len coef) 64)) (words (fxshr so 2)))
+      (if (or (fx< so 128) (not (fx= (fxand so 3) 0)) (fx> words 134217720)) (ac-u8-invalid! coef)
+        (let* (((cf !i32-vec) (ac-u8-load! coef (i32-vec-make (fx+ words 4) 0) 0 words))
+           ((out !i32-vec) (decode-prog-ac-inplace ctx pos cf))
+           (p (i32-vec-ref out words)) (mk (i32-vec-ref out (fx+ words 1)))
+           (err (i32-vec-ref out (fx+ words 2)))
+           (status (cond ((fx= err 0) 1)
+             ((and (fx< (scanctx-end ctx) (len (scanctx-data ctx)))
+                   (or (fx= err 5) (and (fx= err 1) (fx= mk -1) (fx= p (scanctx-end ctx))))) 5) (t 0)))
+           ((v0 !u8-vec) (ac-u8-store! out coef 0 words))
+           ((v1 !u8-vec) (u8-vec-set-u32 v0 so (if (fx> mk 0) (fx- p 2) p)))
+           ((v2 !u8-vec) (u8-vec-set-u32 v1 (fx+ so 4) 0))
+           ((v3 !u8-vec) (u8-vec-set-u32 v2 (fx+ so 56) status)))
+          (u8-vec-set-u32 v3 (fx+ so 60) 0)))))
+
+  ;; Checks AC geometry; scale-8 uses bounded scalar decoding or a transactional native attempt with exact scalar retry.
+  ;; Footer status is 1 for success, 5 for bounded EOF, and 0 for invalid input; other scales retain the native path.
+  (def decode-prog-ac-u8 ((ctx ScanCtx) (pos i64) (coef !u8-vec) (bounded bool)) -> !u8-vec
+    (cond ((not (ac-u8-valid? ctx pos coef)) (ac-u8-invalid! coef))
+      ((not bounded) (ac-u8-native! ctx pos coef))
+      ((and (fx= (scanctx-end ctx) (len (scanctx-data ctx))) (jcol/prog-idct-r5-hw-ok?))
+       (let* ((n (len coef))
+              ((tmp !u8-vec) (u8-vec-copy (u8-vec-make n 0) 0 coef 0 n))
+              ((out !u8-vec) (ac-u8-native! ctx pos tmp)))
+         (if (and (fx= (len out) n) (fx= (u8-vec-u32-at out (fx- n 8)) 1) (fx= (u8-vec-u32-at out (fx- n 4)) 0)) out
+           (decode-prog-ac-u8-scalar ctx pos coef))))
+      (t (decode-prog-ac-u8-scalar ctx pos coef))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fused strip-by-strip progressive IDCT -> color conversion (zero full-frame 8-bit planes!)
