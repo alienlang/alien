@@ -316,7 +316,12 @@ function xavAmirStepNilm(ins, st, wmask, nfx0) {
       {
         const [mkind, mb, md, mw] = xavAmirMemInfo(ins);
         if ((mkind === 7n)) {
-          return (base & 4294967295n);
+          if (((xavFpBaseEa(mb, rsp, framed, fpm) === null) &&
+            (xavFpBaseEa(xavI2(ins), rsp, framed, fpm) === null))) {
+            return base;
+          } else {
+            return (base & 4294967295n);
+          }
         } else if (((mkind === 4n) || (mkind === 5n))) {
           const be = xavFpBaseEa(mb, rsp, framed, fpm);
           if ((al_eq(be, sym("raw")) || ((!al_truthy(framed)) && (!(be === null))))) {

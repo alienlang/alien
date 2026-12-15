@@ -234,7 +234,11 @@ def xav_amir_step_nilm(ins: list[Any], st: XaiAmirSt, wmask: int, nfx0: int) -> 
         else:
             mkind, mb, md, mw = xav_amir_mem_info(ins)
             if al_num_eq(mkind, 7):
-                return (base & 4294967295)
+                if ((xav_fp_base_ea(mb, rsp, framed, fpm) is None) and
+                    (xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm) is None)):
+                    return base
+                else:
+                    return (base & 4294967295)
             elif (al_num_eq(mkind, 4) or al_num_eq(mkind, 5)):
                 be = xav_fp_base_ea(mb, rsp, framed, fpm)
                 if (al_eq(be, sym("raw")) or ((not al_truthy(framed)) and (not (be is None)))):

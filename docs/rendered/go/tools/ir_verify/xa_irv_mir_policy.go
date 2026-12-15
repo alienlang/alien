@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3522,6 +3522,158 @@ func xavAmirTgClobErr(st XaiAmirSt, imap XaiInstVec, rtTbls any, fnName string, 
 	}
 }
 
+// True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+func xavAmirIsrEpiTailP(imap XaiInstVec, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if (alEqual(ins, []any{1, 4, 5}) &&
+			(alWrap((i + 2)) < n) &&
+			alEqual(alAt(imap, alWrap((i + 1))), []any{19, 5}) &&
+			alEqual(alAt(imap, alWrap((i + 2))), []any{21})) {
+			return true
+		} else if ((op == 2) && alEqual(xavI2(ins), 5)) {
+			return xavAmirIsrEpiTailP(imap, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to slots <= -16 distinct from `slot`.
+func xavAmirCsProSavesP(imap XaiInstVec, i int64, saveIdx int64, slot int64) bool {
+	if (i >= saveIdx) {
+		return true
+	} else {
+		ins := alAt(imap, i)
+		return ((alHead(ins) == 3) &&
+			alEqual(xavI1(ins), 5) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			(xavI2(ins) <= -16) &&
+			(!(xavI2(ins) == slot)) &&
+			alTruthy(xavAmirCsProSavesP(imap, alWrap((i + 1)), saveIdx, slot)))
+	}
+}
+
+// Verify `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` at `i` covering `[rbp + slot]` followed by contiguous
+// prologue saves up to `save-idx`, returning `(cons hdr-idx hdr)` on match or nil.
+// local
+func xavAmirCsProHdrBody(imap XaiInstVec, i int64, saveIdx int64, slot int64) any {
+	if (alWrap((saveIdx - i)) < 4) {
+		return nil
+	} else {
+		i0 := alAt(imap, i)
+		i1 := alAt(imap, alWrap((i + 1)))
+		i2 := alAt(imap, alWrap((i + 2)))
+		i3 := alAt(imap, alWrap((i + 3)))
+		if (alEqual(i0, []any{18, 5}) &&
+			alEqual(i1, []any{1, 5, 4}) &&
+			(alHead(i2) == 20) &&
+			alTruthy(fixnump(xavI1(i2))) &&
+			(alHead(i3) == 12) &&
+			alEqual(xavI1(i3), 4) &&
+			alTruthy(fixnump(xavI2(i3))) &&
+			(xavI2(i3) >= alWrap((alWrap((0 - slot)) - 8))) &&
+			alTruthy(xavAmirCsProSavesP(imap, alWrap((i + 4)), saveIdx, slot))) {
+			return alCons(alWrap((i + 2)), xavI1(i2))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return `(cons hdr-idx hdr)` for a callee-saved prologue before `save-idx` (leading labels, optional standard stack
+// guard, then `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` and contiguous saves), or nil.
+func xavAmirCsProHdr(imap XaiInstVec, i int64, saveIdx int64, slot int64) any {
+	if ((slot > -16) || (!((slot & 7) == 0))) {
+		return nil
+	} else if ((i < saveIdx) && (alHead(alAt(imap, i)) == 0)) {
+		return xavAmirCsProHdr(imap, alWrap((i + 1)), saveIdx, slot)
+	} else if ((i > 0) &&
+		(alWrap((i + 3)) <= saveIdx) &&
+		alEqual(alAt(imap, i), []any{70, 11, 504}) &&
+		alEqual(alAt(imap, alWrap((i + 1))), []any{22, 4, 11}) &&
+		alEqual(alAt(imap, alWrap((i + 2))), []any{5, "be", "rt_sb_stack_err"})) {
+		return xavAmirCsProHdrBody(imap, alWrap((i + 3)), saveIdx, slot)
+	} else if (i > 0) {
+		return xavAmirCsProHdrBody(imap, i, saveIdx, slot)
+	} else {
+		return nil
+	}
+}
+
+// True when no instruction in `imap[i..n)` other than `hdr-idx` is a `push-i` or a frame store overlapping `[-8, 0)`.
+func xavAmirCsNoOtherHdrP(imap XaiInstVec, i int64, n int64, hdrIdx int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if (i == hdrIdx) {
+			return xavAmirCsNoOtherHdrP(imap, alWrap((i + 1)), n, hdrIdx)
+		} else if (op == 20) {
+			return nil
+		} else {
+			mk, b, d, w := xavAmirMemInfo(ins)
+			if (((mk == 3) || (mk == 4) || (mk == 5)) &&
+				alEqual(b, 5) &&
+				((!alTruthy(fixnump(d))) || (!alTruthy(fixnump(w))) || ((d < 0) && (alWrap((d + w)) > -8)))) {
+				return nil
+			} else {
+				return xavAmirCsNoOtherHdrP(imap, alWrap((i + 1)), n, hdrIdx)
+			}
+		}
+	}
+}
+
+// True when `[rbp + off, rbp + off + 8)` is disjoint from a non-atomic, non-escaping `rbp`-based load/store `ins`
+// (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
+func xavAmirCsRbpDisjointP(ins []any, off int64) bool {
+	op := alHead(ins)
+	return ((!((op == 3) || (op == 72) || (op == 73) || (op == 74))) &&
+		((!((op == 39) || (op == 136) || (op == 144))) ||
+			(alTruthy(fixnump(xavI3(ins))) && (!(xavI3(ins) == 4)) && (!(xavI3(ins) == 5)))) &&
+		alTruthy(func() any {
+			mk, b, d, w := xavAmirMemInfo(ins)
+			return alAnd(
+				(mk >= 1),
+				func() any {
+					return alAnd(
+						(mk <= 5),
+						func() any {
+							return alAnd(
+								alEqual(b, 5),
+								func() any {
+									return alAnd(
+										fixnump(d),
+										func() any {
+											return alAnd(
+												fixnump(w),
+												func() any {
+													return alAnd(
+														((d >= alWrap((off + 8))) || (alWrap((d + w)) <= off)),
+														func() any {
+															return func() any {
+																rm, wm, _, _ := xavAmirRwMasks(ins)
+																return (((rm & 16) == 0) && ((wm & 48) == 0))
+															}()
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
 // Reject R2-03 address-derived or raw allocation pointers (`amask`, `aux.untag`, `cd.adr`) across interprocedural
 // transfers (`ret`, direct user calls/tail-jumps, indirect `call-r`/`jmp-r`, and closure/tail-guard dispatchers).
 func xavAmirTransferAdrErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, jtl bool, rtTbls any, fnName string, idx int64) string {
@@ -3533,7 +3685,7 @@ func xavAmirTransferAdrErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, j
 		return ""
 	} else {
 		adrM := xavAmirTransferAdrMask(st)
-		if ((adrM & 4095) == 0) {
+		if ((adrM & 53199) == 0) {
 			return ""
 		} else if (op == 21) {
 			mvk := (xavCdMv(alAt(st, 13)) & 7)
