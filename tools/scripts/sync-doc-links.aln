@@ -274,28 +274,32 @@
         (t (build-paren-closes-loop line (fx+ i 1) n stk m))))))
 
 ;; Scans destination and optional quoted title inside (...) starting at k (after '(').
-;; Respects balanced parens in URLs and unbalanced parens inside quoted title strings.
+;; Respects balanced parens (CommonMark 32-level cap), tail-token rules after destination, and quoted titles.
 (def- scan-paren-target-loop ((line str) (k i64) (n i64) (pdepth i64) (tgt-start i64) (tgt-end i64) (qch i64))
   (if (fx>= k n)
     nil
     (let ((c (byte line k)))
       (cond
-        ((fx= c 92)
+        ((and (fx= c 92) (or (not (fx= qch 0)) (fx< tgt-end 0) (fx> pdepth 1)))
          (scan-paren-target-loop line (fx+ k 2) n pdepth tgt-start tgt-end qch))
         ((not (fx= qch 0))
          (if (fx= c qch)
            (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end 0)
            (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end qch)))
-        ((and (fx>= tgt-end 0) (or (fx= c 34) (fx= c 39)))
+        ((and (fx>= tgt-end 0) (fx= pdepth 1) (or (fx= c 34) (fx= c 39)))
          (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end c))
         ((fx= c 40)
-         (scan-paren-target-loop line (fx+ k 1) n (fx+ pdepth 1) tgt-start tgt-end 0))
+         (if (fx>= pdepth 33)
+           nil
+           (scan-paren-target-loop line (fx+ k 1) n (fx+ pdepth 1) tgt-start tgt-end 0)))
         ((fx= c 41)
          (if (fx= pdepth 1)
            (let ((te (if (fx< tgt-end 0) k tgt-end))) (vec tgt-start te k))
            (scan-paren-target-loop line (fx+ k 1) n (fx- pdepth 1) tgt-start tgt-end 0)))
         ((and (fx< tgt-end 0) (ws-byte-p c))
          (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start k 0))
+        ((and (fx>= tgt-end 0) (fx= pdepth 1) (not (ws-byte-p c)))
+         nil)
         (t
          (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end 0))))))
 
@@ -317,6 +321,35 @@
                  ((fx= (byte line after) 41) (vec (fx+ k0 1) gt after))
                  (t (scan-paren-target-loop line after n 1 (fx+ k0 1) gt 0)))))))
         (t (scan-paren-target-loop line k0 n 1 k0 -1 0))))))
+
+;; Scans inside a Markdown link label line[i..end) for embedded ![alt](src) image links outside inline code spans.
+(def- scan-label-images-loop ((line str) (i i64) (end i64) (bmap (map i64 i64)) (pmap (map i64 i64))
+                              (last-q i64) (last-rp i64) (no-bt (map i64 bool)) (acc LinkList)) -> LinkList
+  (if (fx>= i end)
+    acc
+    (let ((c (byte line i)))
+      (cond
+        ((fx= c 92) (scan-label-images-loop line (fx+ i 2) end bmap pmap last-q last-rp no-bt acc))
+        ((fx= c 96)
+         (let* ((end-run (skip-byte-run line i end 96))
+                (rlen (fx- end-run i)))
+           (if (has no-bt rlen)
+             (scan-label-images-loop line end-run end bmap pmap last-q last-rp no-bt acc)
+             (let ((close-bt (find-closing-backticks line end-run end rlen)))
+               (if (fx>= close-bt 0)
+                 (scan-label-images-loop line close-bt end bmap pmap last-q last-rp no-bt acc)
+                 (scan-label-images-loop line end-run end bmap pmap last-q last-rp (put no-bt rlen t) acc))))))
+        ((and (fx= c 33) (fx< (fx+ i 1) end) (fx= (byte line (fx+ i 1)) 91))
+         (let ((cl (get-or bmap (fx+ i 1) -1)))
+           (if (and (fx>= cl 0) (fx< (fx+ cl 1) end) (fx= (byte line (fx+ cl 1)) 40))
+             (let ((pt (scan-paren-target line (fx+ cl 1) end pmap last-q last-rp)))
+               (if (null pt)
+                 (scan-label-images-loop line (fx+ i 2) end bmap pmap last-q last-rp no-bt acc)
+                 (let ((tgt (sub line (at pt 0) (at pt 1))))
+                   (scan-label-images-loop line (fx+ (at pt 2) 1) end bmap pmap last-q last-rp no-bt
+                     (if (fx> (len tgt) 0) (cons (vec (sub line (fx+ i 2) cl) tgt (at pt 0) (at pt 1)) acc) acc)))))
+             (scan-label-images-loop line (fx+ i 2) end bmap pmap last-q last-rp no-bt acc))))
+        (t (scan-label-images-loop line (fx+ i 1) end bmap pmap last-q last-rp no-bt acc))))))
 
 ;; Tail-recursively extracts all inline Markdown links and image embeds from line outside inline code spans in O(N).
 (def- scan-md-links-loop ((line str) (i i64) (n i64) (bmap (map i64 i64)) (pmap (map i64 i64))
@@ -356,11 +389,12 @@
                  (let* ((tstart (at pt 0))
                         (tend (at pt 1))
                         (cparen (at pt 2))
+                        (acc1 (scan-label-images-loop line (fx+ i 1) cl bmap pmap last-q last-rp no-bt acc))
                         (lbl (sub line (fx+ i 1) cl))
                         (tgt (sub line tstart tend)))
                    (if (fx> (len tgt) 0)
-                     (scan-md-links-loop line (fx+ cparen 1) n bmap pmap last-q last-rp no-bt (cons (vec lbl tgt tstart tend) acc))
-                     (scan-md-links-loop line (fx+ cparen 1) n bmap pmap last-q last-rp no-bt acc)))))
+                     (scan-md-links-loop line (fx+ cparen 1) n bmap pmap last-q last-rp no-bt (cons (vec lbl tgt tstart tend) acc1))
+                     (scan-md-links-loop line (fx+ cparen 1) n bmap pmap last-q last-rp no-bt acc1)))))
              (scan-md-links-loop line (fx+ i 1) n bmap pmap last-q last-rp no-bt acc))))
         (t (scan-md-links-loop line (fx+ i 1) n bmap pmap last-q last-rp no-bt acc))))))
 
