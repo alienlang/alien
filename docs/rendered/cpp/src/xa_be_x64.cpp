@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1568,28 +1568,13 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 [[nodiscard]] AlVal xa_be_x64_rt_fixed_arity_1(auto rt_name) {
   if (al_len(rt_name) < int64_t{6}) {
     return int64_t{-1};
-  } else if (al_truthy(xa_word_rt_arity2_p(rt_name))) {
-    return int64_t{2};
-  } else if (al_truthy(xa_word_rt_arity1_p(rt_name))) {
-    return int64_t{1};
-  } else if (al_truthy(xa_word_rt_arity4_p(rt_name))) {
-    return int64_t{4};
-  } else if (al_truthy(xa_word_rt_arity3_p(rt_name))) {
-    return int64_t{3};
-  } else if (al_truthy(xa_word_rt_arity5_p(rt_name))) {
-    return int64_t{5};
-  } else if (al_truthy(xa_word_rt_arity6_p(rt_name))) {
-    return int64_t{6};
-  } else if (al_truthy(xa_word_rt_arity7_p(rt_name))) {
-    return int64_t{7};
-  } else if (al_truthy(xa_word_rt_arity8_p(rt_name))) {
-    return int64_t{8};
-  } else if (al_truthy(xa_word_rt_arity9_p(rt_name))) {
-    return int64_t{9};
-  } else if ((al_at_c<3>(rt_name) == int64_t{98}) && (al_at_c<4>(rt_name) == int64_t{95})) {
-    return xa_be_x64_rt_fixed_arity_b(rt_name);
   } else {
-    return xa_be_x64_rt_fixed_arity_2(rt_name);
+    const auto a = al_if(((al_at_c<3>(rt_name) == int64_t{98}) && (al_at_c<4>(rt_name) == int64_t{95})), [&]() { return xa_be_x64_rt_fixed_arity_b(rt_name); }, [&]() { return xa_be_x64_rt_fixed_arity_2(rt_name); });
+    if (a >= int64_t{0}) {
+      return a;
+    } else {
+      return xa_word_rt_arity(rt_name);
+    }
   }
 }
 
@@ -3733,6 +3718,53 @@ template <typename A = AlVal>
   }
 }
 
+/// Emit a typed vector constant (`u8-vec`/`i32-vec`/`i64-vec`) into `cmod` data and load its tagged address into `reg`.
+[[nodiscard]] AlVal xa_be_x64_load_const_tvec(auto kind, auto payload, auto reg, auto st) {
+  const auto lp = xa_be_x64_new_data_lbl("xbx_dtv_", st);
+  const auto lbl = al_head(lp);
+  const auto st1 = al_tail(lp);
+  const auto xs = al_if(al_is_null(payload), [&]() { return nullptr; }, [&]() { return xa_be_x64_vec_to_list(payload); });
+  const auto n = xa_list_len(xs);
+  const auto knum = [&]() -> AlVal {
+    if (al_equal(kind, "u8-vec")) {
+      return int64_t{248};
+    } else if (al_equal(kind, "i32-vec")) {
+      return int64_t{184};
+    } else {
+      return int64_t{136};
+    }
+  }();
+  const auto eb = [&]() -> AlVal {
+    if (al_equal(kind, "u8-vec")) {
+      return int64_t{1};
+    } else if (al_equal(kind, "i32-vec")) {
+      return int64_t{4};
+    } else {
+      return int64_t{8};
+    }
+  }();
+  const auto hdr = (knum + (xa_be_x64_align_up((int64_t{16} + (n * eb)), int64_t{8}) * int64_t{256}));
+  const auto cm1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_nth(int64_t{2}, st1);
+    [[maybe_unused]] const auto _x_th_2 = xa_cmod_emit_data(al_list(int64_t{50}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_cmod_emit_data(al_list(int64_t{0}, lbl), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_cmod_emit_data(al_list(int64_t{46}, hdr), _x_th_3);
+    return xa_cmod_emit_data(al_list(int64_t{46}, n), _x_th_4);
+  }();
+  [[maybe_unused]] const auto _x_th_1 = [&]() -> AlVal {
+    if (al_equal(kind, "u8-vec")) {
+      return xa_be_x64_emit_byte_list_data(xs, cm1);
+    } else if (al_equal(kind, "i32-vec")) {
+      return xa_be_x64_emit_i32_list_data(xs, cm1);
+    } else {
+      return xa_be_x64_emit_i64_list_data(xs, cm1);
+    }
+  }();
+  [[maybe_unused]] const auto _x_th_2 = al_list(al_nth(int64_t{0}, st1), al_nth(int64_t{1}, st1), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{15}, reg, lbl), _x_th_2);
+  return xa_be_x64_emit(al_list(int64_t{11}, reg, int64_t{5}), _x_th_3);
+}
+
 /// Load constant operand into GPR `reg`, updating `cmod` in `st`
 [[nodiscard]] AlVal xa_be_x64_load_const_reg(auto op, auto reg, auto box_int_p, auto data_map, auto st) {
   const auto tag = xa_air_v_op_tag(op);
@@ -3810,7 +3842,13 @@ template <typename A = AlVal>
     } else {
       const auto kind = al_nth(int64_t{0}, entry);
       const auto payload = al_nth(int64_t{1}, entry);
-      if (al_equal(kind, "string")) {
+      if (al_equal(kind, "leaf-ro")) {
+        const auto dlbl = payload;
+        const auto tag_2 = (al_eq(al_head(al_nth(int64_t{2}, entry)), al_sym("str")) ? int64_t{2} : int64_t{5});
+        [[maybe_unused]] const auto _x_th_1 = st;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{15}, reg, dlbl), _x_th_1);
+        return xa_be_x64_emit(al_list(int64_t{11}, reg, tag_2), _x_th_2);
+      } else if (al_equal(kind, "string")) {
         return xa_be_x64_load_const_reg(
           al_list(al_sym("imm-str"), payload),
           reg,
@@ -3910,50 +3948,7 @@ template <typename A = AlVal>
           return xa_be_x64_load_const_reg(al_list(al_sym("imm-f"), s), reg, box_int_p, data_map, st);
         }
       } else if (al_equal(kind, "u8-vec") || al_equal(kind, "i32-vec") || al_equal(kind, "i64-vec")) {
-        const auto lp = xa_be_x64_new_data_lbl("xbx_dtv_", st);
-        const auto lbl = al_head(lp);
-        const auto st1 = al_tail(lp);
-        const auto xs = al_if(al_is_null(payload), [&]() { return nullptr; }, [&]() { return xa_be_x64_vec_to_list(payload); });
-        const auto n = xa_list_len(xs);
-        const auto knum = [&]() -> AlVal {
-          if (al_equal(kind, "u8-vec")) {
-            return int64_t{248};
-          } else if (al_equal(kind, "i32-vec")) {
-            return int64_t{184};
-          } else {
-            return int64_t{136};
-          }
-        }();
-        const auto eb = [&]() -> AlVal {
-          if (al_equal(kind, "u8-vec")) {
-            return int64_t{1};
-          } else if (al_equal(kind, "i32-vec")) {
-            return int64_t{4};
-          } else {
-            return int64_t{8};
-          }
-        }();
-        const auto aligned = xa_be_x64_align_up((int64_t{16} + (n * eb)), int64_t{8});
-        const auto hdr = (knum + (aligned * int64_t{256}));
-        const auto cm1 = [&]() -> AlVal {
-          [[maybe_unused]] const auto _x_th_1 = al_nth(int64_t{2}, st1);
-          [[maybe_unused]] const auto _x_th_2 = xa_cmod_emit_data(al_list(int64_t{50}), _x_th_1);
-          [[maybe_unused]] const auto _x_th_3 = xa_cmod_emit_data(al_list(int64_t{0}, lbl), _x_th_2);
-          [[maybe_unused]] const auto _x_th_4 = xa_cmod_emit_data(al_list(int64_t{46}, hdr), _x_th_3);
-          return xa_cmod_emit_data(al_list(int64_t{46}, n), _x_th_4);
-        }();
-        [[maybe_unused]] const auto _x_th_1 = [&]() -> AlVal {
-          if (al_equal(kind, "u8-vec")) {
-            return xa_be_x64_emit_byte_list_data(xs, cm1);
-          } else if (al_equal(kind, "i32-vec")) {
-            return xa_be_x64_emit_i32_list_data(xs, cm1);
-          } else {
-            return xa_be_x64_emit_i64_list_data(xs, cm1);
-          }
-        }();
-        [[maybe_unused]] const auto _x_th_2 = al_list(al_nth(int64_t{0}, st1), al_nth(int64_t{1}, st1), _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{15}, reg, lbl), _x_th_2);
-        return xa_be_x64_emit(al_list(int64_t{11}, reg, int64_t{5}), _x_th_3);
+        return xa_be_x64_load_const_tvec(kind, payload, reg, st);
       } else if (al_equal(kind, "pair") || al_equal(kind, "vec") || al_equal(kind, "map")) {
         const auto cm = al_nth(int64_t{2}, st);
         const auto pair = xa_be_x64_data_quote(kind, a1, payload, cm);

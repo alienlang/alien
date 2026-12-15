@@ -2320,11 +2320,16 @@
                                     (eq (xa-air-v-op-tag (car args)) 'imm-sym)
                                     (let ((sn (str (xa-air-v-op-arg1 (car args)))))
                                       (and (fx>= (len sn) 11) (string-eq-at sn 0 "__alien_cb_"))))))))
-         (e0 (if (and (null priv-p) (null ffi-i2p-p) (not (fx= (fxand op-flags 1024) 0)))
+         (full-priv-p (eq priv-p t))
+         (leaf-alloca-p (and (eq priv-p 'leaf) (equal opstr "l.alloca") (pairp args)
+                             (eq (xa-air-v-op-tag (car args)) 'imm-i)
+                             (let ((n (xa-air-v-op-arg1 (car args))))
+                               (and (numberp n) (not (f64p n)) (>= n 1) (<= n 256)))))
+         (e0 (if (and (null full-priv-p) (null ffi-i2p-p) (null leaf-alloca-p) (not (fx= (fxand op-flags 1024) 0)))
                (xa-air-v-push-err errs fn-name blk-name src
                  (cat "Privileged op " (cat opstr " requires privileged module")))
                errs))
-         (e1 (if priv-p
+         (e1 (if full-priv-p
                e0
                (let* ((ea (xa-air-v-check-cap-allowed extra-cap fn-caps fn-name blk-name src opstr e0))
                       (cr (xa-air-v-check-attr-caps attrs (xa-air-v-attr-allowed opstr args fn-caps fn-map)
@@ -2363,14 +2368,14 @@
            (cons (fxor (fxor (fxor used-eff op-eff) attr-eff) call-trap) e1)
            (let* ((ceff (let ((ce (xa-air-fn-effects callee))) (if (null ce) 0 ce)))
                   (u2 (fxor (fxor (fxor (fxor used-eff ceff) attr-eff) call-trap) rec-div))
-                  (e2 (if priv-p
+                  (e2 (if full-priv-p
                         e1
                         (xa-air-v-check-cap-allowed (xa-air-v-fn-eff-caps cname callee fn-map) fn-caps
                           fn-name blk-name src (xa-cat3 opstr " " cname) e1))))
              (cons u2 e2)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
        (let* ((call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
-              (u1 (if (and priv-p has-attr-eff)
+              (u1 (if (and full-priv-p has-attr-eff)
                     (fxor (fxor used-eff attr-eff) call-trap)
                     (fxor (fxor (fxor used-eff op-eff) attr-eff) call-trap))))
          (cons u1 e1)))
@@ -2431,7 +2436,9 @@
   (let* ((fn-name (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
-         (priv-p (and allow-priv-p (xa-air-v-has-attr-p mod-attrs "privileged")))
+         (priv-p (cond ((eq allow-priv-p 'leaf) 'leaf)
+                       ((and allow-priv-p (xa-air-v-has-attr-p mod-attrs "privileged")) t)
+                       (t nil)))
          (fn-caps (xa-air-fn-caps fn))
          (decl-eff (let ((de (xa-air-fn-effects fn))) (if (null de) 0 de)))
          (res (xa-air-v-caps-eff-blks blocks 0 nb priv-p fn-caps fn-map fn-name 0 errs))
@@ -2533,7 +2540,8 @@
              (e11 (if (not (fx= (fxand feat-mask 8) 0))
                     (xa-air-v-check-consume-uses fn rpo-num rstack-m ordered-vars uses-m e10)
                     e10))
-             (e12 (xa-air-v-check-caps-and-effects fn mod-attrs allow-priv-p fn-map rpo succs-m rpo-num e11))
+             (e12 (xa-air-v-check-caps-and-effects fn mod-attrs
+                    (if (and (null allow-priv-p) allow-leaf-bail-p) 'leaf allow-priv-p) fn-map rpo succs-m rpo-num e11))
              (errs (reverse e12)))
         (list (null errs) errs)))))
 
