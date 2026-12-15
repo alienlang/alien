@@ -25320,10 +25320,7 @@ static bool rt_xf_gemm_swiglu(RtState *st, char **toks, int ntoks, char *errcode
         !rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[3], mf2, &A[0], mk, false, errcode, errbuf, errsz) ||
         !rt_xf_check_exact_alias("XFORM_GEMM_SWIGLU", &A[3], mf2, &A[1], f2k, false, errcode, errbuf, errsz))
         return false;
-    bool is_blackwell_bf16 = (A[0].dt == DT_BF16 &&
-                              st->sm_arch[0] == 's' && st->sm_arch[1] == 'm' && st->sm_arch[2] == '_' &&
-                              strtoul(st->sm_arch + 3, NULL, 10) >= 100u);
-    if (A[0].dt == DT_BF16 && !is_blackwell_bf16 && M >= 16 && M <= 128) {
+    if (A[0].dt == DT_BF16 && rt_sk_swiglu_arch_ok(st) && M >= 16 && M <= 128) {
         int sk = rt_sk_bf16_gemm_swiglu(st, A[0].ptr, A[1].ptr, A[2].ptr, M, F, K, errcode, errbuf, errsz);
         if (sk != 0) return sk > 0;
     }
