@@ -254,13 +254,15 @@
       (let ((t (f64 (f64->int x))))
         (if (f64> x t) (f64+ t 1.0) t))))
 
-  ;; Round half away from zero (Excel ROUND convention) for finite f64.
+  ;; Round half away from zero (Excel ROUND convention) for finite f64 without x + 0.5 double-rounding.
   (def xlsx-f64-round-away ((x f64)) -> f64
     (cond
       ((or (not (xlsx-f64-finite? x)) (xlsx-f64-ge? x 4503599627370496.0) (xlsx-f64-le? x -4503599627370496.0))
        x)
-      ((xlsx-f64-ge? x 0.0) (xlsx-f64-floor (f64+ x 0.5)))
-      (t (f64- 0.0 (xlsx-f64-floor (f64+ (f64- 0.0 x) 0.5))))))
+      ((xlsx-f64-ge? x 0.0)
+       (let ((fl (xlsx-f64-floor x))) (if (f64< (f64- x fl) 0.5) fl (f64+ fl 1.0))))
+      (t (let* ((ax (f64- 0.0 x)) (fl (xlsx-f64-floor ax)))
+           (f64- 0.0 (if (f64< (f64- ax fl) 0.5) fl (f64+ fl 1.0)))))))
 
   ;; Convert finite f64 to fixnum by truncating toward zero and clamping to [-1e15, 1e15] (never raises f64->int).
   (def xlsx-f64-to-clamped-i64 ((x f64)) -> (r/Result i64 str)

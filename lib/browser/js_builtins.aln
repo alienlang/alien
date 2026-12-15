@@ -11,7 +11,7 @@
           toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok?
           skip-optional-tail handler-call-source query-dom-keys restore-bindings bind-args join-displays list-wrap
           member-dot? member-args function-end
-          fg-dig? fg-ws? fg-skip-ws fg-trim num-prefix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
+          fg-dig? fg-ws? fg-skip-ws fg-trim js-skip-ws num-prefix radix-literal int-prefix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
           template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid?
           StringResult Text Texts Count Flag ScanFlag Oversize string-method number-method relative-index bounded-index)
 
@@ -338,22 +338,25 @@
     (if (and (fx< i n) (jdigit? (byte s i))) (digits-end s (fx+ i 1) n) i))
 
   ;; One pass over a number token from i: (m << 5) | k for its significand m (every digit, the `.` skipped) and its k
-  ;; fraction digits, stopping at a second `.` as the token's value always has; -1 once a 16th significant digit or a
+  ;; fraction digits, stopping at a second `.` or any non-digit byte; -1 once a 16th significant digit or a
   ;; 23rd fraction digit appears, so m converts to a double exactly and 10^k is an exact double.
   (def- num-token-scan ((s str) (i i64) (n i64) (acc i64) (sig i64) (k i64) (frac? bool)) -> i64
-    (cond
-      ((fx>= i n) (fxor (fxshl acc 5) k))
-      ((fx= (byte s i) 46) (if frac? (fxor (fxshl acc 5) k) (num-token-scan s (fx+ i 1) n acc sig k t)))
-      (t (let* ((acc1 (fx+ (fx* acc 10) (fx- (byte s i) 48)))
-                (sig1 (if (fx= acc1 0) 0 (fx+ sig 1)))
-                (k1 (if frac? (fx+ k 1) k)))
-           (if (or (fx> sig1 15) (fx> k1 22)) -1 (num-token-scan s (fx+ i 1) n acc1 sig1 k1 frac?))))))
+    (if (fx>= i n)
+      (fxor (fxshl acc 5) k)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 46) (if frac? (fxor (fxshl acc 5) k) (num-token-scan s (fx+ i 1) n acc sig k t)))
+          ((not (jdigit? b)) (fxor (fxshl acc 5) k))
+          (t (let* ((acc1 (fx+ (fx* acc 10) (fx- b 48)))
+                    (sig1 (if (fx= acc1 0) 0 (fx+ sig 1)))
+                    (k1 (if frac? (fx+ k 1) k)))
+               (if (or (fx> sig1 15) (fx> k1 22)) -1 (num-token-scan s (fx+ i 1) n acc1 sig1 k1 frac?))))))))
 
   ;; acc * 10^k (exact for 10^k up to 10^22, the largest power of ten a double holds exactly).
   (def- pow10 ((k i64) (acc f64)) -> f64
     (if (fx<= k 0) acc (pow10 (fx- k 1) (f64* acc 10.0))))
 
-  ;; Value of a number token (digits, then an optional `.` and fraction digits; a further `.` ends it, as before),
+  ;; Value of a number token (digits, then an optional `.` and fraction digits; a further `.` or non-digit ends it),
   ;; rounded to the nearest double like an ES NumericLiteral (accumulating digits in floating point made 0.3, 1e-6
   ;; and 2^63 - 1 one or more ulps off). Up to 15 significant and 22 fraction digits take Clinger's exact fast path
   ;; (one allocation-free pass, then at most one correctly rounded division of two exact doubles); longer tokens use
@@ -364,8 +367,9 @@
       (cond
         ((fx< r 0)
          (let* ((ie (digits-end s 0 n))
-                (fe (if (and (fx< ie n) (fx= (byte s ie) 46)) (digits-end s (fx+ ie 1) n) ie)))
-           (f64 (sub s 0 (if (fx> fe (fx+ ie 1)) fe ie)))))
+                (fe (if (and (fx< ie n) (fx= (byte s ie) 46)) (digits-end s (fx+ ie 1) n) ie))
+                (end (if (fx> fe (fx+ ie 1)) fe ie)))
+           (if (fx= end 0) 0.0 (f64 (sub s 0 end)))))
         ((fx= (fxand r 31) 0) (f64 (fxshr r 5)))
         (t (f64/ (f64 (fxshr r 5)) (pow10 (fxand r 31) 1.0))))))
 
@@ -815,20 +819,107 @@
   (def fg-trim ((s str)) -> str
     (let* ((n (len s)) (a (fg-skip-ws s 0 n))) (sub s a (fg-trim-r s n a))))
 
-  ;; Leading decimal number of s after whitespace (`parseFloat` grammar): (value . end), end -1 when none.
+  ;; UTF-8 byte width of an ES StrWhiteSpaceChar at s[i, n) (ASCII TAB/LF/VT/FF/CR/SP, NBSP, U+1680,
+  ;; U+2000..U+200A, LS, PS, U+202F, U+205F, U+3000, BOM), or 0 when non-whitespace or truncated.
+  (def- jsws-len ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) 1)
+          ((fx= b 194) (if (and (fx<= (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 160)) 2 0))
+          ((fx<= (fx+ i 3) n)
+           (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+             (if (or (and (fx= b 225) (fx= b1 154) (fx= b2 128))
+                     (and (fx= b 226) (fx= b1 128)
+                          (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175)))
+                     (and (fx= b 226) (fx= b1 129) (fx= b2 159))
+                     (and (fx= b 227) (fx= b1 128) (fx= b2 128))
+                     (and (fx= b 239) (fx= b1 187) (fx= b2 191)))
+               3 0)))
+          (t 0)))))
+
+  ;; Index after ES StrWhiteSpaceChar prefix starting at i in s[0, n).
+  (def js-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (let ((w (jsws-len s i n)))
+      (if (fx> w 0) (js-skip-ws s (fx+ i w) n) i)))
+
+  ;; Index before trailing ES StrWhiteSpaceChar suffix down to lo in s[lo, i).
+  (def- js-trim-r ((s str) (i i64) (lo i64)) -> i64
+    (cond
+      ((and (fx> i lo) (fx= (jsws-len s (fx- i 1) i) 1)) (js-trim-r s (fx- i 1) lo))
+      ((and (fx>= (fx- i lo) 2) (fx= (jsws-len s (fx- i 2) i) 2)) (js-trim-r s (fx- i 2) lo))
+      ((and (fx>= (fx- i lo) 3) (fx= (jsws-len s (fx- i 3) i) 3)) (js-trim-r s (fx- i 3) lo))
+      (t i)))
+
+  ;; Leading decimal number or Infinity of s after whitespace (`parseFloat` grammar): (value . end), end -1 when none.
   (def num-prefix ((s str) (i0 i64) (n i64)) -> (pair f64 i64)
-    (let* ((i (fg-skip-ws s i0 n))
+    (let* ((i (js-skip-ws s i0 n))
            (a (if (and (< i n) (or (= (byte s i) 45) (= (byte s i) 43))) (+ i 1) i))
            (ie (dig-end s a n))
-           (fe (if (and (< ie n) (= (byte s ie) 46) (< (+ ie 1) n) (fg-dig? (byte s (+ ie 1)))) (dig-end s (+ ie 1) n) ie))
-           (es (if (and (< fe n) (or (= (byte s fe) 101) (= (byte s fe) 69)))
-                 (if (and (< (+ fe 1) n) (or (= (byte s (+ fe 1)) 43) (= (byte s (+ fe 1)) 45))) (+ fe 2) (+ fe 1))
-                 fe))
-           (ee (if (> es fe) (dig-end s es n) fe))
-           (e (if (and (> es fe) (> ee es) (<= (- ee es) 3)) ee fe)))
-      (if (= ie a)
+           (dot? (and (< ie n) (= (byte s ie) 46)))
+           (fe (if dot? (dig-end s (+ ie 1) n) ie)))
+      (if (not (or (> ie a) (> fe (+ ie 1))))
+        (if (and (<= (+ a 8) n) (equal (sub s a (+ a 8)) "Infinity"))
+          (cons (if (and (> a i) (= (byte s i) 45)) (f64/ -1.0 0.0) (f64/ 1.0 0.0)) (+ a 8))
+          (cons (f64/ 0.0 0.0) -1))
+        (let* ((fe1 (if (and dot? (= fe (+ ie 1)) (> ie a)) (+ ie 1) fe))
+               (es (if (and (< fe1 n) (or (= (byte s fe1) 101) (= (byte s fe1) 69)))
+                     (if (and (< (+ fe1 1) n) (or (= (byte s (+ fe1 1)) 43) (= (byte s (+ fe1 1)) 45))) (+ fe1 2) (+ fe1 1))
+                     fe1))
+               (ee (if (> es fe1) (dig-end s es n) fe1))
+               (e (if (and (> es fe1) (> ee es)) ee fe1))
+               (x (f64 (sub s a e))))
+          (cons (if (and (> a i) (= (byte s i) 45)) (f64* -1.0 x) x) e)))))
+
+  ;; Numeric value of ASCII digit byte b in base r (2, 8, 10, 16), or -1 when invalid.
+  (def- radix-dig ((b i64) (r i64)) -> i64
+    (let ((d (cond
+               ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+               ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+               ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+               (t -1))))
+      (if (and (fx>= d 0) (fx< d r)) d -1)))
+
+  ;; Accumulate radix-r digits of s[i, n) into exact int acc, freezing growth past 1100 significant digits (> 2^1024).
+  (def- radix-run ((s str) (i i64) (n i64) (r i64) (acc int) (sig i64)) -> (pair f64 i64)
+    (if (fx>= i n)
+      (cons (f64 acc) i)
+      (let ((d (radix-dig (byte s i) r)))
+        (cond
+          ((fx< d 0) (cons (f64 acc) i))
+          ((or (fx>= sig 1100) (and (fx= sig 0) (fx= d 0)))
+           (radix-run s (fx+ i 1) n r acc sig))
+          (t (radix-run s (fx+ i 1) n r (+ (* acc r) d) (fx+ sig 1)))))))
+
+  ;; ES NonDecimalIntegerLiteral (unsigned `0x`/`0o`/`0b`, any case) spanning the whole trimmed string: (value . ok).
+  (def radix-literal ((s str)) -> (pair f64 bool)
+    (let* ((n (len s))
+           (a (js-skip-ws s 0 n))
+           (b (js-trim-r s n a)))
+      (if (or (fx< (fx- b a) 3) (not (fx= (byte s a) 48)))
+        (cons 0.0 nil)
+        (let* ((p (byte s (fx+ a 1)))
+               (r (cond ((or (fx= p 120) (fx= p 88)) 16)
+                        ((or (fx= p 111) (fx= p 79)) 8)
+                        ((or (fx= p 98) (fx= p 66)) 2)
+                        (t 0))))
+          (if (fx= r 0)
+            (cons 0.0 nil)
+            (let ((res (radix-run s (fx+ a 2) b r 0 0)))
+              (if (fx= (cdr res) b) (cons (car res) t) (cons 0.0 nil))))))))
+
+  ;; Leading integer prefix of s after whitespace (`parseInt` grammar: optional sign, `0x`/`0X` hex or base-10).
+  (def int-prefix ((s str) (i0 i64) (n i64)) -> (pair f64 i64)
+    (let* ((i (js-skip-ws s i0 n))
+           (neg (and (fx< i n) (fx= (byte s i) 45)))
+           (a (if (and (fx< i n) (or neg (fx= (byte s i) 43))) (fx+ i 1) i))
+           (hex? (and (fx< (fx+ a 1) n) (fx= (byte s a) 48)
+                      (or (fx= (byte s (fx+ a 1)) 120) (fx= (byte s (fx+ a 1)) 88))))
+           (st (if hex? (fx+ a 2) a))
+           (p (radix-run s st n (if hex? 16 10) 0 0)))
+      (if (fx= (cdr p) st)
         (cons (f64/ 0.0 0.0) -1)
-        (let ((x (f64 (sub s a e)))) (cons (if (and (> a i) (= (byte s i) 45)) (f64* -1.0 x) x) e)))))
+        (cons (if neg (f64* -1.0 (car p)) (car p)) (cdr p)))))
 
   ;; floor / ceil of x (identity outside the exact-integer range; preserves -0.0 sign).
   (def nat-floor ((x f64)) -> f64
