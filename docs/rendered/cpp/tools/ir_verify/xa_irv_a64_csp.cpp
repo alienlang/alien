@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1229,7 +1229,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7.
+/// True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 // local
 [[nodiscard]] bool xav_a64_csp_vnil_p(std::vector<AlVal> v, int64_t p, int64_t j, AlVal r) {
   if (j <= p) {
@@ -1237,6 +1237,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (!((xav_a64_fp_dest_mask(al_at(v, j)) & xav_a64_vbit(r)) == int64_t{0})) {
     const auto ins = al_at(v, j);
     return (al_eq(al_head(ins), al_sym("v-dup-gpr")) &&
+      al_eq(xav_i1(ins), al_sym("d2")) &&
       (xav_a64_csp_const(v, al_fx_add(p, int64_t{1}), j, xav_i3(ins), int64_t{-1}) == int64_t{7}));
   } else {
     return xav_a64_csp_vnil_p(v, p, al_fx_sub(j, int64_t{1}), r);
@@ -1289,7 +1290,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("movk"))) {
     return (al_equal(xav_i1(ins), int64_t{16}) || al_equal(xav_i1(ins), int64_t{17}));
   } else if (al_equal(xar_case_k, al_sym("v-dup-gpr"))) {
-    return (al_equal(xav_i3(ins), int64_t{16}) || al_equal(xav_i3(ins), int64_t{17}));
+    return (al_eq(xav_i1(ins), al_sym("d2")) &&
+      (al_equal(xav_i3(ins), int64_t{16}) || al_equal(xav_i3(ins), int64_t{17})));
   } else if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x"))) {
     return (al_is_pair(fs) && xav_a64_csp_pro_src_ok(v, p, i, xav_i1(ins), w0));
   } else if (al_equal(xar_case_k, al_sym("stp-off"))) {
@@ -3560,6 +3562,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`.
+[[nodiscard]] AlVal xav_a64_csp_ftok(auto x) {
+  if (al_is_pair(x) && al_eq(al_head(x), al_sym("qk"))) {
+    return al_cons(al_sym("k"), al_tail(x));
+  } else {
+    return x;
+  }
+}
+
 /// State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
 /// and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
 // local
@@ -3574,7 +3585,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x"))) {
       return al_list(al_cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), false)));
     } else if (al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-d"))) {
-      return al_list(al_cons(lo, al_at(st, al_fx_add(int64_t{32}, xav_i1(ins)))));
+      return al_list(al_cons(lo, xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i1(ins))))));
     } else if (al_equal(xar_case_k, al_sym("stp-off"))) {
       return al_list(
         al_cons(lo, xav_a64_csp_gtok(st, xav_i1(ins), false)),
@@ -3582,8 +3593,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     } else if (al_equal(xar_case_k, al_sym("stp-d-off"))) {
       return al_list(
-        al_cons(lo, al_at(st, al_fx_add(int64_t{32}, xav_i1(ins)))),
-        al_cons(al_fx_add(lo, int64_t{8}), al_at(st, al_fx_add(int64_t{32}, xav_i2(ins))))
+        al_cons(lo, xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i1(ins))))),
+        al_cons(al_fx_add(lo, int64_t{8}), xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i2(ins)))))
       );
     } else if (al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-q"))) {
       const auto q = xav_a64_csp_qtok(
@@ -3630,19 +3641,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_q_narrow(std::vector<AlVal> st, int64_t r, int64_t e) {
+  if (r >= e) {
+    return st;
+  } else {
+    const auto x = al_at(st, r);
+    const auto nx = xav_a64_csp_ftok(x);
+    return xav_a64_csp_q_narrow(
+      al_if(al_eq(nx, x), [&]() { return st; }, [&]() { return al_put(st, r, nx); }),
+      al_fx_add(r, int64_t{1}),
+      e
+    );
+  }
+}
+
 /// State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
-/// register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
-/// root registers and the GC footprint (`nn` slots) turns stale.
+/// register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+/// at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_step_call(std::vector<AlVal> st, int64_t j, int64_t g, int64_t f, bool sp_p, AlVal vt, int64_t nn, AlMap raw) {
   const auto s1 = xav_a64_csp_clob_range(st, int64_t{0}, int64_t{19}, g, j);
-  const auto s2a = al_put(xav_a64_csp_clob_range(
+  const auto s2c = xav_a64_csp_clob_range(
     xav_a64_csp_clob_range(s1, int64_t{32}, int64_t{40}, al_fx_add(int64_t{32}, f), j),
     int64_t{48},
     int64_t{64},
     int64_t{0},
     j
-  ), int64_t{30}, al_sym("clob"));
+  );
+  const auto s2a = al_put(xav_a64_csp_q_narrow(s2c, int64_t{40}, int64_t{48}), int64_t{30}, al_sym("clob"));
   const auto td = ((sp_p && al_is_map(vt)) ? al_sym("stale") : al_sym("clob"));
   const auto s2 = al_put(s2a, int64_t{64}, al_put(al_map_fold([=](AlMap m, int64_t k, auto t1) -> AlMap {
     return al_put(m, k, al_if((k >= int64_t{1000000}), [&]() { return td; }, [&]() { return t1; }));
@@ -4067,17 +4095,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
       d,
       xav_a64_csp_movk_tok(xav_a64_csp_gtok(st, d, false), xav_i2(ins), xav_i3(ins), cx, fr)
     );
-  } else if (al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("v-mov"))) {
+  } else if (al_equal(xar_case_k, al_sym("v-mov"))) {
     return al_put(st, al_fx_add(int64_t{32}, d), al_at(st, al_fx_add(int64_t{32}, xav_i2(ins))));
+  } else if (al_equal(xar_case_k, al_sym("fmov-dd"))) {
+    return al_put(st, al_fx_add(int64_t{32}, d), xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i2(ins)))));
   } else if (al_equal(xar_case_k, al_sym("fmov-xd"))) {
-    return xav_a64_csp_gset(st, d, al_at(st, al_fx_add(int64_t{32}, xav_i2(ins))));
+    return xav_a64_csp_gset(
+      st,
+      d,
+      xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i2(ins))))
+    );
   } else if (al_equal(xar_case_k, al_sym("fmov-dx"))) {
     return al_put(st, al_fx_add(int64_t{32}, d), xav_a64_csp_gtok(st, xav_i2(ins), false));
   } else if (al_equal(xar_case_k, al_sym("v-dup-gpr"))) {
     return al_put(st, al_fx_add(int64_t{32}, xav_i2(ins)), [&]() -> AlVal {
       const auto c = xav_a64_csp_gtok(st, xav_i3(ins), false);
-      if (al_is_pair(c) && al_eq(al_head(c), al_sym("k"))) {
-        return c;
+      if (al_is_pair(c) &&
+        al_eq(al_head(c), al_sym("k")) &&
+        (al_eq(xav_i1(ins), al_sym("d2")) || (al_tail(c) == int64_t{0}))) {
+        return al_cons(al_sym("qk"), al_tail(c));
       } else if (xav_a64_csp_frame_tok_p(c)) {
         return al_sym("fpu");
       } else if (al_truthy(xav_a64_csp_tc_tok_p(c))) {
@@ -4387,7 +4423,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto xar_case_k = al_head(ins);
   if (al_equal(xar_case_k, al_sym("mov-rr"))) {
     return xav_a64_csp_gtok(st, xav_i2(ins), true);
-  } else if (al_equal(xar_case_k, al_sym("fmov-xd")) || al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("v-mov"))) {
+  } else if (al_equal(xar_case_k, al_sym("fmov-xd")) || al_equal(xar_case_k, al_sym("fmov-dd"))) {
+    return xav_a64_csp_ftok(al_at(st, al_fx_add(int64_t{32}, xav_i2(ins))));
+  } else if (al_equal(xar_case_k, al_sym("v-mov"))) {
     return al_at(st, al_fx_add(int64_t{32}, xav_i2(ins)));
   } else if (al_equal(xar_case_k, al_sym("fmov-dx"))) {
     return xav_a64_csp_gtok(st, xav_i2(ins), false);

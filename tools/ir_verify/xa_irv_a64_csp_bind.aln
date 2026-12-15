@@ -1181,11 +1181,11 @@
      t)
     (t (xav-a64-csp-fp-mask-ptr-p st m (fx+ r 1) vt gcs))))
 
-;; Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-;; derived pointers `(dp . N)`, else fresh.
+;; Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+;; stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 (def- xav-a64-csp-qtok (q fr vt (gcs map)) -> any
   (cond
-    ((and (pairp q) (eq (car q) 'k)) q)
+    ((and (pairp q) (eq (car q) 'qk)) (cons 'k (cdr q)))
     ((eq q 'stale) 'stale)
     ((xav-a64-csp-ptr-src-p q vt gcs) (cons 'dp (cdr fr)))
     (t fr)))
@@ -1606,13 +1606,13 @@
     (put st 64
       (cond
         ((and (member op '(str-x stur-x)) (fx>= k 0)) (put fm k (xav-a64-csp-gtok st (xav-i1 ins) nil)))
-        ((and (member op '(str-d stur-d)) (fx>= k 0)) (put fm k (at st (fx+ 32 (xav-i1 ins)))))
+        ((and (member op '(str-d stur-d)) (fx>= k 0)) (put fm k (xav-a64-csp-ftok (at st (fx+ 32 (xav-i1 ins))))))
         ((and (eq op 'stp-off) (fx>= k 0))
          (let ((m1 (put fm k (xav-a64-csp-gtok st (xav-i1 ins) nil))))
            (if (fx>= k2 0) (put m1 k2 (xav-a64-csp-gtok st (xav-i2 ins) nil)) m1)))
         ((and (eq op 'stp-d-off) (fx>= k 0))
-         (let ((m1 (put fm k (at st (fx+ 32 (xav-i1 ins))))))
-           (if (fx>= k2 0) (put m1 k2 (at st (fx+ 32 (xav-i2 ins)))) m1)))
+         (let ((m1 (put fm k (xav-a64-csp-ftok (at st (fx+ 32 (xav-i1 ins)))))))
+           (if (fx>= k2 0) (put m1 k2 (xav-a64-csp-ftok (at st (fx+ 32 (xav-i2 ins))))) m1)))
         (t (xav-a64-csp-tc-drop-ov fm lo hi))))))
 
 ;; State after a load `ins` at `j` through an unknown-offset TC base `tcu`: propagates `clob`/`stale` if the post-call

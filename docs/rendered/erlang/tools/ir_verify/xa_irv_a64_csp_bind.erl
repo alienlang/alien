@@ -2743,13 +2743,13 @@ xav_a64_csp_fp_mask_ptr_p(St, M, R, Vt, Gcs) ->
         end
     end.
 
-%% Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-%% derived pointers `(dp . N)`, else fresh.
+%% Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+%% stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 % local
 % -spec xav_a64_csp_qtok(any(), any(), any(), map()) -> any().
 xav_a64_csp_qtok(Q, Fr, Vt, Gcs) ->
-    case ((is_list(Q) andalso Q =/= []) andalso (al_car(Q) =:= k)) of
-        true -> Q;
+    case ((is_list(Q) andalso Q =/= []) andalso (al_car(Q) =:= qk)) of
+        true -> al_cons(k, al_cdr(Q));
         false -> case (Q =:= stale) of
             true -> stale;
             false -> case al_truthy(xav_a64_csp_ptr_src_p(Q, Vt, Gcs)) of
@@ -3591,7 +3591,7 @@ xav_a64_csp_step_tc_store(St, Ins, Lo, Hi) ->
     al_put(St, 64, case (al_truthy(member(Op, ['str-x', 'stur-x'])) andalso (K >= 0)) of
     true -> al_put(Fm, K, xav_a64_csp_gtok(St, xav_i1(Ins), nil));
     false -> case (al_truthy(member(Op, ['str-d', 'stur-d'])) andalso (K >= 0)) of
-        true -> al_put(Fm, K, al_at(St, al_wrap((32 + xav_i1(Ins)))));
+        true -> al_put(Fm, K, xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i1(Ins))))));
         false -> case ((Op =:= 'stp-off') andalso (K >= 0)) of
             true -> M1 = al_put(Fm, K, xav_a64_csp_gtok(St, xav_i1(Ins), nil)),
             case (K2 >= 0) of
@@ -3599,9 +3599,9 @@ xav_a64_csp_step_tc_store(St, Ins, Lo, Hi) ->
                 false -> M1
             end;
             false -> case ((Op =:= 'stp-d-off') andalso (K >= 0)) of
-                true -> M1_1 = al_put(Fm, K, al_at(St, al_wrap((32 + xav_i1(Ins))))),
+                true -> M1_1 = al_put(Fm, K, xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i1(Ins)))))),
                 case (K2 >= 0) of
-                    true -> al_put(M1_1, K2, al_at(St, al_wrap((32 + xav_i2(Ins)))));
+                    true -> al_put(M1_1, K2, xav_a64_csp_ftok(al_at(St, al_wrap((32 + xav_i2(Ins))))));
                     false -> M1_1
                 end;
                 false -> xav_a64_csp_tc_drop_ov(Fm, Lo, Hi)

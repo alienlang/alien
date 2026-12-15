@@ -2623,13 +2623,13 @@ function xavA64CspFpMaskPtrP(st: readonly unknown[], m: bigint, r: bigint, vt: u
 }
 
 /**
- * Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
- * derived pointers `(dp . N)`, else fresh.
+ * Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+ * stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
  */
 // local
 function xavA64CspQtok(q: unknown, fr: unknown, vt: unknown, gcs: ReadonlyMap<unknown, unknown>): unknown {
-  if ((pairp(q) && al_eq(head(q), sym("k")))) {
-    return q;
+  if ((pairp(q) && al_eq(head(q), sym("qk")))) {
+    return cons(sym("k"), tail(q));
   } else if (al_eq(q, sym("stale"))) {
     return sym("stale");
   } else if (al_truthy(xavA64CspPtrSrcP(q, vt, gcs))) {
@@ -3479,7 +3479,7 @@ function xavA64CspStepTcStore(st: readonly unknown[], ins: readonly unknown[], l
   const fm = al_at(st, 64n);
   const k = xavA64CspTcKey(lo);
   const k2 = xavA64CspTcKey(al_wrap((lo + 8n)));
-  return mapPut(st, 64n, ((al_truthy(member(op, [sym("str-x"), sym("stur-x")])) && (k >= 0n)) ? mapPut(fm, k, xavA64CspGtok(st, xavI1(ins), null)) : ((al_truthy(member(op, [sym("str-d"), sym("stur-d")])) && (k >= 0n)) ? mapPut(fm, k, al_at(st, al_wrap((32n + xavI1(ins))))) : ((al_eq(op, sym("stp-off")) && (k >= 0n)) ? (() => {
+  return mapPut(st, 64n, ((al_truthy(member(op, [sym("str-x"), sym("stur-x")])) && (k >= 0n)) ? mapPut(fm, k, xavA64CspGtok(st, xavI1(ins), null)) : ((al_truthy(member(op, [sym("str-d"), sym("stur-d")])) && (k >= 0n)) ? mapPut(fm, k, xavA64CspFtok(al_at(st, al_wrap((32n + xavI1(ins)))))) : ((al_eq(op, sym("stp-off")) && (k >= 0n)) ? (() => {
     const m1 = mapPut(fm, k, xavA64CspGtok(st, xavI1(ins), null));
     if ((k2 >= 0n)) {
       return mapPut(m1, k2, xavA64CspGtok(st, xavI2(ins), null));
@@ -3487,9 +3487,9 @@ function xavA64CspStepTcStore(st: readonly unknown[], ins: readonly unknown[], l
       return m1;
     }
   })() : ((al_eq(op, sym("stp-d-off")) && (k >= 0n)) ? (() => {
-    const m1 = mapPut(fm, k, al_at(st, al_wrap((32n + xavI1(ins)))));
+    const m1 = mapPut(fm, k, xavA64CspFtok(al_at(st, al_wrap((32n + xavI1(ins))))));
     if ((k2 >= 0n)) {
-      return mapPut(m1, k2, al_at(st, al_wrap((32n + xavI2(ins)))));
+      return mapPut(m1, k2, xavA64CspFtok(al_at(st, al_wrap((32n + xavI2(ins))))));
     } else {
       return m1;
     }

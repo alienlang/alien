@@ -2812,12 +2812,12 @@ func xavA64CspFpMaskPtrP(st []any, m int64, r int64, vt any, gcs map[any]any) bo
 	}
 }
 
-// Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
-// derived pointers `(dp . N)`, else fresh.
+// Token a Q store writes into each word: a 128-bit splat constant `(qk . v)` yields `(k . v)` for both lanes,
+// stale stays stale, pointer-bearing words become derived pointers `(dp . N)`, else fresh.
 // local
 func xavA64CspQtok(q any, fr any, vt any, gcs map[any]any) any {
-	if (pairp(q) && alEq(alHead(q), alSym("k"))) {
-		return q
+	if (pairp(q) && alEq(alHead(q), alSym("qk"))) {
+		return alCons(alSym("k"), alTail(q))
 	} else if alEq(q, alSym("stale")) {
 		return alSym("stale")
 	} else if alTruthy(xavA64CspPtrSrcP(q, vt, gcs)) {
@@ -3581,7 +3581,7 @@ func xavA64CspStepTcStore(st []any, ins []any, lo int64, hi int64) []any {
 		if (alTruthy(member(op, []any{alSym("str-x"), alSym("stur-x")})) && (k >= 0)) {
 			return alPut(fm, k, xavA64CspGtok(st, xavI1(ins), nil))
 		} else if (alTruthy(member(op, []any{alSym("str-d"), alSym("stur-d")})) && (k >= 0)) {
-			return alPut(fm, k, alAt(st, alWrap((32 + xavI1(ins)))))
+			return alPut(fm, k, xavA64CspFtok(alAt(st, alWrap((32 + xavI1(ins))))))
 		} else if (alEq(op, alSym("stp-off")) && (k >= 0)) {
 			m1 := alPut(fm, k, xavA64CspGtok(st, xavI1(ins), nil))
 			if (k2 >= 0) {
@@ -3590,9 +3590,9 @@ func xavA64CspStepTcStore(st []any, ins []any, lo int64, hi int64) []any {
 				return m1
 			}
 		} else if (alEq(op, alSym("stp-d-off")) && (k >= 0)) {
-			m1 := alPut(fm, k, alAt(st, alWrap((32 + xavI1(ins)))))
+			m1 := alPut(fm, k, xavA64CspFtok(alAt(st, alWrap((32 + xavI1(ins))))))
 			if (k2 >= 0) {
-				return alPut(m1, k2, alAt(st, alWrap((32 + xavI2(ins)))))
+				return alPut(m1, k2, xavA64CspFtok(alAt(st, alWrap((32 + xavI2(ins))))))
 			} else {
 				return m1
 			}

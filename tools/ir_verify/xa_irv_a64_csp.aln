@@ -328,13 +328,14 @@
 
 ;;; ---- A-CSP-4: prologue regions and the counted frame ----
 
-;; True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7.
+;; True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 (def- xav-a64-csp-vnil-p ((v vec) (p i64) (j i64) (r any)) -> bool
   (cond
     ((fx<= j p) nil)
     ((not (fx= (fxand (xav-a64-fp-dest-mask (at v j)) (xav-a64-vbit r)) 0))
      (let ((ins (at v j)))
-       (and (eq (car ins) 'v-dup-gpr) (fx= (xav-a64-csp-const v (fx+ p 1) j (xav-i3 ins) -1) 7))))
+       (and (eq (car ins) 'v-dup-gpr) (eq (xav-i1 ins) 'd2)
+            (fx= (xav-a64-csp-const v (fx+ p 1) j (xav-i3 ins) -1) 7))))
     (t (xav-a64-csp-vnil-p v p (fx- j 1) r))))
 
 ;; True when GPR `r` may source the prologue word at x29 offset `woff` (nil when unknown) at index `i` (push at `p`):
@@ -365,7 +366,7 @@
       (add-i (and (or (equal (xav-i1 ins) 16) (equal (xav-i1 ins) 17)) (equal (xav-i2 ins) 29)))
       (sub-ext (and (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31)))
       ((movz movk) (or (equal (xav-i1 ins) 16) (equal (xav-i1 ins) 17)))
-      (v-dup-gpr (or (equal (xav-i3 ins) 16) (equal (xav-i3 ins) 17)))
+      (v-dup-gpr (and (eq (xav-i1 ins) 'd2) (or (equal (xav-i3 ins) 16) (equal (xav-i3 ins) 17))))
       ((stur-x str-x) (and (pairp fs) (xav-a64-csp-pro-src-ok v p i (xav-i1 ins) w0)))
       (stp-off (and (pairp fs)
                     (or (and (equal (xav-i2 ins) 31) (equal (xav-i3 ins) 29) (equal (xav-i4 ins) -2))
@@ -1281,6 +1282,10 @@
 (def- xav-a64-csp-fm-del ((m map) (k i64) (hi i64)) -> map
   (if (fx>= k hi) m (xav-a64-csp-fm-del (if (has m k) (del m k) m) (fx+ k 1) hi)))
 
+;; Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`.
+(def xav-a64-csp-ftok (x)
+  (if (and (pairp x) (eq (car x) 'qk)) (cons 'k (cdr x)) x))
+
 ;; State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
 ;; and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
 (def- xav-a64-csp-step-store ((st vec) (ins list) (j i64) (o i64) (cx vec)) -> vec
@@ -1291,9 +1296,10 @@
          (fr (cons 'i (fx+ (fx* j 64) 62)))
          (ws (case op
                ((stur-x str-x) (list (cons lo (xav-a64-csp-gtok st (xav-i1 ins) nil))))
-               ((stur-d str-d) (list (cons lo (at st (fx+ 32 (xav-i1 ins))))))
+               ((stur-d str-d) (list (cons lo (xav-a64-csp-ftok (at st (fx+ 32 (xav-i1 ins)))))))
                (stp-off (list (cons lo (xav-a64-csp-gtok st (xav-i1 ins) nil)) (cons (fx+ lo 8) (xav-a64-csp-gtok st (xav-i2 ins) nil))))
-               (stp-d-off (list (cons lo (at st (fx+ 32 (xav-i1 ins)))) (cons (fx+ lo 8) (at st (fx+ 32 (xav-i2 ins))))))
+               (stp-d-off (list (cons lo (xav-a64-csp-ftok (at st (fx+ 32 (xav-i1 ins)))))
+                                (cons (fx+ lo 8) (xav-a64-csp-ftok (at st (fx+ 32 (xav-i2 ins)))))))
                ((stur-q str-q) (let ((q (xav-a64-csp-qtok (at st (fx+ 32 (xav-i1 ins))) fr (at cx 2) (at cx 6)))) (list (cons lo q) (cons (fx+ lo 8) q))))
                (stp-q-off (let ((q1 (xav-a64-csp-qtok (at st (fx+ 32 (xav-i1 ins))) fr (at cx 2) (at cx 6)))
                                 (q2 (xav-a64-csp-qtok (at st (fx+ 32 (xav-i2 ins))) fr (at cx 2) (at cx 6))))
@@ -1305,12 +1311,21 @@
 (def- xav-a64-csp-fresh-words ((lo i64) (hi i64) fr) -> list
   (if (and (fx= (fxand (fx- 0 lo) 7) 0) (fx>= (fx- hi lo) 8)) (list (cons lo fr)) nil))
 
+;; Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
+(def- xav-a64-csp-q-narrow ((st vec) (r i64) (e i64)) -> vec
+  (if (fx>= r e)
+    st
+    (let* ((x (at st r))
+           (nx (xav-a64-csp-ftok x)))
+      (xav-a64-csp-q-narrow (if (eq nx x) st (put st r nx)) (fx+ r 1) e))))
+
 ;; State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
-;; register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
-;; root registers and the GC footprint (`nn` slots) turns stale.
+;; register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+;; at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
 (def- xav-a64-csp-step-call ((st vec) (j i64) (g i64) (f i64) (sp-p bool) (vt any) (nn i64) (raw map)) -> vec
   (let* ((s1 (xav-a64-csp-clob-range st 0 19 g j))
-         (s2a (put (xav-a64-csp-clob-range (xav-a64-csp-clob-range s1 32 40 (fx+ 32 f) j) 48 64 0 j) 30 'clob))
+         (s2c (xav-a64-csp-clob-range (xav-a64-csp-clob-range s1 32 40 (fx+ 32 f) j) 48 64 0 j))
+         (s2a (put (xav-a64-csp-q-narrow s2c 40 48) 30 'clob))
          (td (if (and sp-p (mapp vt)) 'stale 'clob))
          (s2 (put s2a 64 (put (map-fold (lambda ((m map) (k i64) t1) -> map (put m k (if (fx>= k 1000000) td t1))) (map) (at s2a 64)) 1000000 td))))
     (if (and sp-p (mapp vt)) (xav-a64-csp-stale s2 vt nn raw) s2)))
@@ -1499,12 +1514,13 @@
        (let ((s1 (xav-a64-csp-step-tag0 st ins d (at cx 2) (at cx 6))))
          (if (null s1) (xav-a64-csp-step-mem st ins j cx) s1)))
       (movk (xav-a64-csp-gset st d (xav-a64-csp-movk-tok (xav-a64-csp-gtok st d nil) (xav-i2 ins) (xav-i3 ins) cx fr)))
-      ((fmov-dd v-mov) (put st (fx+ 32 d) (at st (fx+ 32 (xav-i2 ins)))))
-      (fmov-xd (xav-a64-csp-gset st d (at st (fx+ 32 (xav-i2 ins)))))
+      (v-mov (put st (fx+ 32 d) (at st (fx+ 32 (xav-i2 ins)))))
+      (fmov-dd (put st (fx+ 32 d) (xav-a64-csp-ftok (at st (fx+ 32 (xav-i2 ins))))))
+      (fmov-xd (xav-a64-csp-gset st d (xav-a64-csp-ftok (at st (fx+ 32 (xav-i2 ins))))))
       (fmov-dx (put st (fx+ 32 d) (xav-a64-csp-gtok st (xav-i2 ins) nil)))
       (v-dup-gpr (put st (fx+ 32 (xav-i2 ins))
                    (let ((c (xav-a64-csp-gtok st (xav-i3 ins) nil)))
-                     (cond ((and (pairp c) (eq (car c) 'k)) c)
+                     (cond ((and (pairp c) (eq (car c) 'k) (or (eq (xav-i1 ins) 'd2) (fx= (cdr c) 0))) (cons 'qk (cdr c)))
                            ((xav-a64-csp-frame-tok-p c) 'fpu)
                            ((xav-a64-csp-tc-tok-p c) 'tcu)
                            ((xav-a64-csp-ptr-src-p c (at cx 2) (at cx 6)) (cons 'dp (cdr fr)))
@@ -1638,7 +1654,8 @@
 (def- xav-a64-csp-copy-src ((st vec) (ins list) (sl i64)) -> any
   (case (car ins)
     (mov-rr (xav-a64-csp-gtok st (xav-i2 ins) t))
-    ((fmov-xd fmov-dd v-mov) (at st (fx+ 32 (xav-i2 ins))))
+    ((fmov-xd fmov-dd) (xav-a64-csp-ftok (at st (fx+ 32 (xav-i2 ins)))))
+    (v-mov (at st (fx+ 32 (xav-i2 ins))))
     (fmov-dx (xav-a64-csp-gtok st (xav-i2 ins) nil))
     ((ldur-x ldr-x ldur-d ldr-d)
      (let ((b (xav-a64-csp-gtok st (xav-i2 ins) t)))
