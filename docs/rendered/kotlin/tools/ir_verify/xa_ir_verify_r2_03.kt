@@ -260,7 +260,12 @@ fun xavAmirStepNilm(ins: List<Any?>, st: XaiAmirSt, wmask: Long, nfx0: Long): Lo
                 val (mkind, mb, md, mw) = xavAmirMemInfo(ins)
                 when {
                     mkind == 7L -> {
-                        return base and 4294967295L
+                        if ((xavFpBaseEa(mb, rsp, framed, fpm)) == null &&
+                            (xavFpBaseEa(xavI2(ins), rsp, framed, fpm)) == null) {
+                            return base
+                        } else {
+                            return base and 4294967295L
+                        }
                     }
                     (mkind == 4L || mkind == 5L) -> {
                         val be = xavFpBaseEa(mb, rsp, framed, fpm)

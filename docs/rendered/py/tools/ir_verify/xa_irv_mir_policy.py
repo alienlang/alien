@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3275,6 +3275,167 @@ def xav_amir_tg_clob_err(st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Any, fn_name:
         else:
             return (fn_name + "@" + str(idx) + ": call-clobbered register " + xav_reg_name(xav_first_bit_loop(bad, 0)) + " forwarded through rt_tail_guard to " + (tg_lbl if stringp(tg_lbl) else "<dynamic>"))
 
+# True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+def xav_amir_isr_epi_tail_p(imap: XaiInstVec, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        ins = al_at(imap, i)
+        op = head(ins)
+        if (al_equal(ins, [1, 4, 5]) and
+            (al_wrap((i + 2)) < n) and
+            al_equal(al_at(imap, al_wrap((i + 1))), [19, 5]) and
+            al_equal(al_at(imap, al_wrap((i + 2))), [21])):
+            return True
+        elif (al_num_eq(op, 2) and al_equal(xav_i2(ins), 5)):
+            return xav_amir_isr_epi_tail_p(imap, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to slots <= -16 distinct from `slot`.
+def xav_amir_cs_pro_saves_p(imap: XaiInstVec, i: int, save_idx: int, slot: int) -> bool:
+    if (i >= save_idx):
+        return True
+    else:
+        ins = al_at(imap, i)
+        return (
+            (
+                (
+                    (
+                        (
+                            xav_amir_cs_pro_saves_p(imap, al_wrap((i + 1)), save_idx, slot)
+                            if (not al_num_eq(xav_i2(ins), slot))
+                            else None
+                        )
+                        if (xav_i2(ins) <= -16)
+                        else None
+                    )
+                    if al_truthy(fixnump(xav_i2(ins)))
+                    else None
+                )
+                if al_equal(xav_i1(ins), 5)
+                else None
+            )
+            if al_num_eq(head(ins), 3)
+            else None
+        )
+
+# Verify `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` at `i` covering `[rbp + slot]` followed by contiguous
+# prologue saves up to `save-idx`, returning `(cons hdr-idx hdr)` on match or nil.
+# local
+def xav_amir_cs_pro_hdr_body(imap: XaiInstVec, i: int, save_idx: int, slot: int):
+    if (al_wrap((save_idx - i)) < 4):
+        return None
+    else:
+        i0 = al_at(imap, i)
+        i1 = al_at(imap, al_wrap((i + 1)))
+        i2 = al_at(imap, al_wrap((i + 2)))
+        i3 = al_at(imap, al_wrap((i + 3)))
+        if (al_equal(i0, [18, 5]) and
+            al_equal(i1, [1, 5, 4]) and
+            al_num_eq(head(i2), 20) and
+            al_truthy(fixnump(xav_i1(i2))) and
+            al_num_eq(head(i3), 12) and
+            al_equal(xav_i1(i3), 4) and
+            al_truthy(fixnump(xav_i2(i3))) and
+            (xav_i2(i3) >= al_wrap((al_wrap((0 - slot)) - 8))) and
+            al_truthy(xav_amir_cs_pro_saves_p(imap, al_wrap((i + 4)), save_idx, slot))):
+            return cons(al_wrap((i + 2)), xav_i1(i2))
+        else:
+            return None
+
+# Return `(cons hdr-idx hdr)` for a callee-saved prologue before `save-idx` (leading labels, optional standard stack
+# guard, then `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` and contiguous saves), or nil.
+def xav_amir_cs_pro_hdr(imap: XaiInstVec, i: int, save_idx: int, slot: int):
+    if ((slot > -16) or (not al_num_eq((slot & 7), 0))):
+        return None
+    elif ((i < save_idx) and al_num_eq(head(al_at(imap, i)), 0)):
+        return xav_amir_cs_pro_hdr(imap, al_wrap((i + 1)), save_idx, slot)
+    elif ((i > 0) and
+        (al_wrap((i + 3)) <= save_idx) and
+        al_equal(al_at(imap, i), [70, 11, 504]) and
+        al_equal(al_at(imap, al_wrap((i + 1))), [22, 4, 11]) and
+        al_equal(al_at(imap, al_wrap((i + 2))), [5, "be", "rt_sb_stack_err"])):
+        return xav_amir_cs_pro_hdr_body(imap, al_wrap((i + 3)), save_idx, slot)
+    elif (i > 0):
+        return xav_amir_cs_pro_hdr_body(imap, i, save_idx, slot)
+    else:
+        return None
+
+# True when no instruction in `imap[i..n)` other than `hdr-idx` is a `push-i` or a frame store overlapping `[-8, 0)`.
+def xav_amir_cs_no_other_hdr_p(imap: XaiInstVec, i: int, n: int, hdr_idx: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        ins = al_at(imap, i)
+        op = head(ins)
+        if al_num_eq(i, hdr_idx):
+            return xav_amir_cs_no_other_hdr_p(imap, al_wrap((i + 1)), n, hdr_idx)
+        elif al_num_eq(op, 20):
+            return None
+        else:
+            mk, b, d, w = xav_amir_mem_info(ins)
+            if ((al_num_eq(mk, 3) or al_num_eq(mk, 4) or al_num_eq(mk, 5)) and
+                al_equal(b, 5) and
+                ((not al_truthy(fixnump(d))) or
+                    (not al_truthy(fixnump(w))) or
+                    ((d < 0) and (al_wrap((d + w)) > -8)))):
+                return None
+            else:
+                return xav_amir_cs_no_other_hdr_p(imap, al_wrap((i + 1)), n, hdr_idx)
+
+# True when `[rbp + off, rbp + off + 8)` is disjoint from a non-atomic, non-escaping `rbp`-based load/store `ins`
+# (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
+def xav_amir_cs_rbp_disjoint_p(ins: list[Any], off: int) -> bool:
+    op = head(ins)
+    return (
+        (
+            (
+                lambda mk, b, d, w:
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                lambda rm, wm, _xr, _xw:
+                                                    (al_bool(al_num_eq((rm & 16), 0)) and al_bool(al_num_eq((wm & 48), 0)))
+                                            )(*(xav_amir_rw_masks(ins)))
+                                            if ((d >= al_wrap((off + 8))) or (al_wrap((d + w)) <= off))
+                                            else None
+                                        )
+                                        if al_truthy(fixnump(w))
+                                        else None
+                                    )
+                                    if al_truthy(fixnump(d))
+                                    else None
+                                )
+                                if al_equal(b, 5)
+                                else None
+                            )
+                            if (mk <= 5)
+                            else None
+                        )
+                        if (mk >= 1)
+                        else None
+                    )
+            )(*(xav_amir_mem_info(ins)))
+            if al_truthy((
+                True
+                if (not (al_num_eq(op, 39) or al_num_eq(op, 136) or al_num_eq(op, 144)))
+                else (
+                    (al_bool((not al_num_eq(xav_i3(ins), 4))) and al_bool((not al_num_eq(xav_i3(ins), 5))))
+                    if al_truthy(fixnump(xav_i3(ins)))
+                    else None
+                )
+            ))
+            else None
+        )
+        if (not (al_num_eq(op, 3) or al_num_eq(op, 72) or al_num_eq(op, 73) or al_num_eq(op, 74)))
+        else None
+    )
+
 # Reject R2-03 address-derived or raw allocation pointers (`amask`, `aux.untag`, `cd.adr`) across interprocedural
 # transfers (`ret`, direct user calls/tail-jumps, indirect `call-r`/`jmp-r`, and closure/tail-guard dispatchers).
 def xav_amir_transfer_adr_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstVec, jtl: bool, rt_tbls: Any, fn_name: str, idx: int) -> str:
@@ -3286,7 +3447,7 @@ def xav_amir_transfer_adr_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiI
         return ""
     else:
         adr_m = xav_amir_transfer_adr_mask(st)
-        if al_num_eq((adr_m & 4095), 0):
+        if al_num_eq((adr_m & 53199), 0):
             return ""
         elif al_num_eq(op, 21):
             mvk = (xav_cd_mv(al_at(st, 13)) & 7)

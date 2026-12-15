@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 38 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -308,6 +308,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_fx_flag_slot_cases();
 [[nodiscard]] std::vector<AlVal> xav_pol_pos_fxret_adr_cases();
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_fxret_adr_cases();
+[[nodiscard]] std::vector<AlVal> xav_pol_pos_cs_jtbl_nilm_cases();
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_cs_jtbl_nilm_cases();
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -4793,7 +4795,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
     )
-  ), al_append(xav_pol_neg_bsx_fpx_cases(), al_append(xav_pol_neg_t2_wrs_zgrd_cases(), al_append(xav_t2_neg_r1074_loop_phi_cases(), al_append(xav_pol_neg_bsx_nz_prespill_cases(), al_append(xav_pol_neg_fx_flag_slot_cases(), xav_pol_neg_fxret_adr_cases()))))));
+  ), al_append(xav_pol_neg_bsx_fpx_cases(), al_append(xav_pol_neg_t2_wrs_zgrd_cases(), al_append(xav_t2_neg_r1074_loop_phi_cases(), al_append(xav_pol_neg_bsx_nz_prespill_cases(), al_append(xav_pol_neg_fx_flag_slot_cases(), al_append(xav_pol_neg_fxret_adr_cases(), xav_pol_neg_cs_jtbl_nilm_cases())))))));
 }
 
 /// Negative controls for raw-mv `rt_x64_wr_slow`/`$f64` clobber seeding and `xav-zero-guard-shape` flag/cc bounds.
@@ -6320,7 +6322,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       )
     )
-  ), al_append(xav_pol_pos_bsx_fpx_cases(), al_append(xav_pol_pos_t2_wrs_zgrd_cases(), al_append(xav_t2_pos_r1074_loop_phi_cases(), al_append(xav_pol_pos_bsx_nz_prespill_cases(), al_append(xav_pol_pos_fx_flag_slot_cases(), xav_pol_pos_fxret_adr_cases()))))));
+  ), al_append(xav_pol_pos_bsx_fpx_cases(), al_append(xav_pol_pos_t2_wrs_zgrd_cases(), al_append(xav_t2_pos_r1074_loop_phi_cases(), al_append(xav_pol_pos_bsx_nz_prespill_cases(), al_append(xav_pol_pos_fx_flag_slot_cases(), al_append(xav_pol_pos_fxret_adr_cases(), xav_pol_pos_cs_jtbl_nilm_cases())))))));
 }
 
 /// Positive regressions for raw-mv `rt_x64_wr_slow`/`rax-only`/`cca-set`/`setcc+movzx` seeding, `rt_x64_wr_slow`
@@ -8408,6 +8410,839 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       "xfn_adrn4_drv@6: address-derived or raw allocation pointer in rdi passed to xfn_adrn4_sink"
+    ),
+  };
+}
+
+/// Positive MIR fixtures for SysV callee-saved prologue saves (`rbx`/`r14`/`r15`) in un-scanned slots, `rax` temporary
+/// saves across verified jump tables (`op 60`), and `nilsm` preservation across non-frame heap SIB stores (`mkind 7`).
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_pos_cs_jtbl_nilm_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "r203-pos-nhr-cs-r15-save-disjoint-simd-pushpop",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csp1_cal",
+            int64_t{0},
+            int64_t{128},
+            nullptr,
+            sexp(
+              sexp(int64_t{0}, "xfn_csp1_cal"),
+              sexp(int64_t{70}, int64_t{11}, int64_t{504}),
+              sexp(int64_t{22}, int64_t{4}, int64_t{11}),
+              sexp(int64_t{5}, "be", "rt_sb_stack_err"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{120}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{168}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{98}, int64_t{5}, int64_t{-80}, int64_t{0}),
+              sexp(int64_t{18}, int64_t{0}),
+              sexp(int64_t{135}, int64_t{0}, int64_t{5}, int64_t{-80}),
+              sexp(int64_t{136}, int64_t{5}, int64_t{-80}, int64_t{0}),
+              sexp(int64_t{19}, int64_t{0}),
+              sexp(int64_t{97}, int64_t{0}, int64_t{5}, int64_t{-80}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csp1_drv",
+            int64_t{0},
+            int64_t{128},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csp1_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{24}, int64_t{15}, int64_t{6}),
+              sexp(int64_t{14}, int64_t{10}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csp1_cal"),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      )
+    ),
+    al_list(
+      "r203-pos-nonnhr-cs-r15-below-gc",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csp2_cal",
+            int64_t{0},
+            int64_t{64},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csp2_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{40}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{15}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csp2_drv",
+            int64_t{0},
+            int64_t{64},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csp2_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{24}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{15}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{24}, int64_t{15}, int64_t{6}),
+              sexp(int64_t{14}, int64_t{10}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csp2_cal"),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      )
+    ),
+    al_list(
+      "r203-pos-tsv-rax-dead-jtbl",
+      nullptr,
+      al_list(
+        al_sym("xa-air-mir-dump"),
+        "pos",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_tj1_cal",
+            int64_t{0},
+            int64_t{64},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_tj1_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{40}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{0}),
+              sexp(int64_t{1}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{36}, int64_t{0}, int64_t{3}),
+              sexp(int64_t{10}, int64_t{0}, int64_t{2}),
+              sexp(int64_t{5}, "ae", int64_t{9801}),
+              sexp(int64_t{15}, int64_t{11}, "xjtbl_tj1"),
+              sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+              sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{60}, int64_t{11}),
+              sexp(int64_t{0}, int64_t{9801}),
+              sexp(int64_t{0}, "xjta_tj1_0"),
+              sexp(int64_t{163}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21}),
+              sexp(int64_t{0}, "xjta_tj1_1"),
+              sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            sexp(sexp("xjtbl_tj1", "xjta_tj1_0", "xjta_tj1_1"))
+          ),
+          al_list(
+            "xfn_tj1_drv",
+            int64_t{0},
+            int64_t{64},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_tj1_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{14}, int64_t{0}, int64_t{7}, int64_t{-2}),
+              sexp(int64_t{9}, "xfn_tj1_cal"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      )
+    ),
+    al_list(
+      "r203-pos-nilm-sib-store-preserves-nilsm",
+      nullptr,
+      xav_pol_dump(
+        "xfn_ns1",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_ns1"),
+          sexp(int64_t{18}, int64_t{5}),
+          sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+          sexp(int64_t{20}, int64_t{0}),
+          sexp(int64_t{12}, int64_t{4}, int64_t{96}),
+          sexp(int64_t{142}, int64_t{5}, int64_t{-96}, int64_t{7}),
+          sexp(int64_t{43}, int64_t{7}, int64_t{6}, int64_t{1}, int64_t{11}),
+          sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-96}),
+          sexp(int64_t{12}, int64_t{0}, int64_t{1}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{3}),
+          sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+          sexp(int64_t{19}, int64_t{5}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+  };
+}
+
+/// Negative MIR fixtures pinning the `53199` transfer-adr check (`r14`/`r15`), every guard of `xav-amir-cs-pro-save-p`
+/// (body read, GC-scanned slot, mid-body reload, tail-call reload, overlapping 32-bit load, transitive callee read,
+/// unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_cs_jtbl_nilm_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "r203-neg-call-passes-r12-in-r15-clean-low12",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_adrn5_sink",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_adrn5_sink"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{15}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_adrn5_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_adrn5_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{16}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{15}),
+              sexp(int64_t{1}, int64_t{15}, int64_t{12}),
+              sexp(int64_t{9}, "xfn_adrn5_sink"),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_adrn5_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_adrn5_sink"
+    ),
+    al_list(
+      "r203-neg-call-passes-r12-in-r14-clean-low12",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_adrn6_sink",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_adrn6_sink"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{14}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_adrn6_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_adrn6_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{16}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{14}),
+              sexp(int64_t{1}, int64_t{14}, int64_t{12}),
+              sexp(int64_t{9}, "xfn_adrn6_sink"),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_adrn6_drv@7: address-derived or raw allocation pointer in r14 passed to xfn_adrn6_sink"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-read-in-body",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn1_cal",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn1_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{1}, int64_t{0}, int64_t{15}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn1_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn1_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csn1_cal"),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn1_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn1_cal"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-gc-scanned-slot",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn2_cal",
+            int64_t{3},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn2_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{40}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn2_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn2_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{24}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{15}),
+              sexp(int64_t{1}, int64_t{15}, int64_t{12}),
+              sexp(int64_t{9}, "xfn_csn2_cal"),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn2_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_csn2_cal"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-midbody-reload",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn3_cal",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn3_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{1}, int64_t{0}, int64_t{15}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn3_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn3_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csn3_cal"),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn3_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn3_cal"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-tailcall-reload",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn4_sink",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn4_sink"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{15}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn4_cal",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn4_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{40}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{7}, "xfn_csn4_sink")
+            )
+          ),
+          sexp(
+            "xfn_csn4_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn4_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{24}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{15}),
+              sexp(int64_t{1}, int64_t{15}, int64_t{12}),
+              sexp(int64_t{9}, "xfn_csn4_cal"),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn4_drv@7: address-derived or raw allocation pointer in r15 passed to xfn_csn4_cal"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-overlap-load32",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn5_cal",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn5_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{135}, int64_t{0}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{34}, int64_t{0}, int64_t{3}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn5_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn5_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csn5_cal"),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn5_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn5_cal"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-transitive-callee",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn6_leaf",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn6_leaf"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{15}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn6_cal",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn6_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{9}, "xfn_csn6_leaf"),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn6_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn6_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csn6_cal"),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn6_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn6_cal"
+    ),
+    al_list(
+      "r203-neg-tsv-rax-jtbl-arm-returns-rax",
+      nullptr,
+      al_list(
+        al_sym("xa-air-mir-dump"),
+        "neg",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_tjn1_cal",
+            int64_t{0},
+            int64_t{64},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_tjn1_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{40}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{0}),
+              sexp(int64_t{1}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{36}, int64_t{0}, int64_t{3}),
+              sexp(int64_t{10}, int64_t{0}, int64_t{2}),
+              sexp(int64_t{5}, "ae", int64_t{9802}),
+              sexp(int64_t{15}, int64_t{11}, "xjtbl_tjn1"),
+              sexp(int64_t{44}, int64_t{11}, int64_t{11}, int64_t{0}),
+              sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{60}, int64_t{11}),
+              sexp(int64_t{0}, int64_t{9802}),
+              sexp(int64_t{0}, "xjta_tjn1_0"),
+              sexp(int64_t{163}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21}),
+              sexp(int64_t{0}, "xjta_tjn1_1"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            sexp(sexp("xjtbl_tjn1", "xjta_tjn1_0", "xjta_tjn1_1"))
+          ),
+          al_list(
+            "xfn_tjn1_drv",
+            int64_t{0},
+            int64_t{64},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_tjn1_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{14}, int64_t{0}, int64_t{7}, int64_t{-2}),
+              sexp(int64_t{9}, "xfn_tjn1_cal"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_tjn1_drv@6: address-derived or raw allocation pointer in rax passed to xfn_tjn1_cal"
+    ),
+    al_list(
+      "r203-neg-cs-pro-r15-unpaired-pop",
+      nullptr,
+      xav_pol_fns_dump(
+        sexp(
+          sexp(
+            "xfn_csn7_cal",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn7_cal"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{18}, int64_t{0}),
+              sexp(int64_t{0}, int64_t{9803}),
+              sexp(int64_t{19}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{15}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          sexp(
+            "xfn_csn7_drv",
+            int64_t{0},
+            int64_t{80},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_csn7_drv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{1515870806}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{56}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{14}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{15}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{12}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{13}),
+              sexp(int64_t{14}, int64_t{15}, int64_t{7}, int64_t{-1}),
+              sexp(int64_t{9}, "xfn_csn7_cal"),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+              sexp(int64_t{2}, int64_t{14}, int64_t{5}, int64_t{-24}),
+              sexp(int64_t{2}, int64_t{15}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{2}, int64_t{12}, int64_t{5}, int64_t{-40}),
+              sexp(int64_t{2}, int64_t{13}, int64_t{5}, int64_t{-48}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          )
+        )
+      ),
+      "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"
     ),
   };
 }

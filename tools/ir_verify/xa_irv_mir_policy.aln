@@ -1701,6 +1701,92 @@
           (cat fn-name "@" (str idx) ": call-clobbered register " (xav-reg-name (xav-first-bit-loop bad 0))
                " forwarded through rt_tail_guard to " (if (stringp tg-lbl) tg-lbl "<dynamic>")))))))
 
+;; True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+(def xav-amir-isr-epi-tail-p ((imap xai-inst-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((and (equal ins '(1 4 5)) (fx< (fx+ i 2) n)
+              (equal (at imap (fx+ i 1)) '(19 5))
+              (equal (at imap (fx+ i 2)) '(21)))
+         t)
+        ((and (fx= op 2) (equal (xav-i2 ins) 5))
+         (xav-amir-isr-epi-tail-p imap (fx+ i 1) n))
+        (t nil)))))
+
+;; True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to slots <= -16 distinct from `slot`.
+(def xav-amir-cs-pro-saves-p ((imap xai-inst-vec) (i i64) (save-idx i64) (slot i64)) -> bool
+  (if (fx>= i save-idx)
+    t
+    (let ((ins (at imap i)))
+      (and (fx= (car ins) 3) (equal (xav-i1 ins) 5)
+           (fixnump (xav-i2 ins)) (fx<= (xav-i2 ins) -16) (not (fx= (xav-i2 ins) slot))
+           (xav-amir-cs-pro-saves-p imap (fx+ i 1) save-idx slot)))))
+
+;; Verify `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` at `i` covering `[rbp + slot]` followed by contiguous
+;; prologue saves up to `save-idx`, returning `(cons hdr-idx hdr)` on match or nil.
+(def- xav-amir-cs-pro-hdr-body ((imap xai-inst-vec) (i i64) (save-idx i64) (slot i64))
+  (if (fx< (fx- save-idx i) 4)
+    nil
+    (let ((i0 (at imap i))
+          (i1 (at imap (fx+ i 1)))
+          (i2 (at imap (fx+ i 2)))
+          (i3 (at imap (fx+ i 3))))
+      (if (and (equal i0 '(18 5))
+               (equal i1 '(1 5 4))
+               (fx= (car i2) 20) (fixnump (xav-i1 i2))
+               (fx= (car i3) 12) (equal (xav-i1 i3) 4)
+               (fixnump (xav-i2 i3)) (fx>= (xav-i2 i3) (fx- (fx- 0 slot) 8))
+               (xav-amir-cs-pro-saves-p imap (fx+ i 4) save-idx slot))
+        (cons (fx+ i 2) (xav-i1 i2))
+        nil))))
+
+;; Return `(cons hdr-idx hdr)` for a callee-saved prologue before `save-idx` (leading labels, optional standard stack
+;; guard, then `push rbp; mov rbp, rsp; push hdr; sub rsp, frame` and contiguous saves), or nil.
+(def xav-amir-cs-pro-hdr ((imap xai-inst-vec) (i i64) (save-idx i64) (slot i64))
+  (cond
+    ((or (fx> slot -16) (not (fx= (fxand slot 7) 0))) nil)
+    ((and (fx< i save-idx) (fx= (car (at imap i)) 0))
+     (xav-amir-cs-pro-hdr imap (fx+ i 1) save-idx slot))
+    ((and (fx> i 0) (fx<= (fx+ i 3) save-idx)
+          (equal (at imap i) '(70 11 504))
+          (equal (at imap (fx+ i 1)) '(22 4 11))
+          (equal (at imap (fx+ i 2)) '(5 "be" "rt_sb_stack_err")))
+     (xav-amir-cs-pro-hdr-body imap (fx+ i 3) save-idx slot))
+    ((fx> i 0) (xav-amir-cs-pro-hdr-body imap i save-idx slot))
+    (t nil)))
+
+;; True when no instruction in `imap[i..n)` other than `hdr-idx` is a `push-i` or a frame store overlapping `[-8, 0)`.
+(def xav-amir-cs-no-other-hdr-p ((imap xai-inst-vec) (i i64) (n i64) (hdr-idx i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= i hdr-idx) (xav-amir-cs-no-other-hdr-p imap (fx+ i 1) n hdr-idx))
+        ((fx= op 20) nil)
+        (t
+         (bind (mk b d w) (xav-amir-mem-info ins)
+           (if (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (equal b 5)
+                    (or (not (fixnump d)) (not (fixnump w)) (and (fx< d 0) (fx> (fx+ d w) -8))))
+             nil
+             (xav-amir-cs-no-other-hdr-p imap (fx+ i 1) n hdr-idx))))))))
+
+;; True when `[rbp + off, rbp + off + 8)` is disjoint from a non-atomic, non-escaping `rbp`-based load/store `ins`
+;; (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
+(def xav-amir-cs-rbp-disjoint-p ((ins list) (off i64)) -> bool
+  (let ((op (car ins)))
+    (and (not (or (fx= op 3) (fx= op 72) (fx= op 73) (fx= op 74)))
+         (or (not (or (fx= op 39) (fx= op 136) (fx= op 144)))
+             (and (fixnump (xav-i3 ins)) (not (fx= (xav-i3 ins) 4)) (not (fx= (xav-i3 ins) 5))))
+         (bind (mk b d w) (xav-amir-mem-info ins)
+           (and (fx>= mk 1) (fx<= mk 5) (equal b 5) (fixnump d) (fixnump w)
+                (or (fx>= d (fx+ off 8)) (fx<= (fx+ d w) off))
+                (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
+                  (and (fx= (fxand rm 16) 0) (fx= (fxand wm 48) 0))))))))
+
 ;; Reject R2-03 address-derived or raw allocation pointers (`amask`, `aux.untag`, `cd.adr`) across interprocedural
 ;; transfers (`ret`, direct user calls/tail-jumps, indirect `call-r`/`jmp-r`, and closure/tail-guard dispatchers).
 (def xav-amir-transfer-adr-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (jtl bool) (rt-tbls any)
@@ -1710,7 +1796,7 @@
     ""
     (let ((adr-m (xav-amir-transfer-adr-mask st)))
       (cond
-        ((fx= (fxand adr-m 4095) 0) "")
+        ((fx= (fxand adr-m 53199) 0) "")
         ((fx= op 21)
          (let* ((mvk (fxand (xav-cd-mv (at st 13)) 7))
                 (e0 (if (xav-str-ends-with-p fn-name "$f64") ""

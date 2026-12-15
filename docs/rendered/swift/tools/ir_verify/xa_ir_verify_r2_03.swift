@@ -232,7 +232,12 @@ func xavAmirStepNilm(_ ins: [Any], _ st: XaiAmirSt, _ wmask: Int64, _ nfx0: Int6
         default:
             let (mkind, mb, md, mw) = xavAmirMemInfo(ins)
             if mkind == 7 {
-                return base & 4294967295
+                if ((xavFpBaseEa(mb, rsp, framed, fpm)) == nil &&
+                    (xavFpBaseEa(xavI2(ins), rsp, framed, fpm)) == nil) {
+                    return base
+                } else {
+                    return base & 4294967295
+                }
             } else if (mkind == 4 || mkind == 5) {
                 let be = xavFpBaseEa(mb, rsp, framed, fpm)
                 if (be == "raw" || (!(framed != nil) && be != nil)) {
