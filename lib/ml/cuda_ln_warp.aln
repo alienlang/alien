@@ -1457,7 +1457,8 @@
   ;; CR16-W6 Warp-Per-Row (G=32) single-pass register-cached LayerNorm for cols in {128, 256, 384, 512}
   ;; ---------------------------------------------------------------------------
   ;; 8 warps / CTA (256 threads = 8 rows / CTA), 1 full warp per row. Each lane holds M/2 v4.u32 + (M%2) v2.u32
-  ;; words (M = cols / 128), zero column predication, hoisted w/b, 47-48 regs for cols in {128, 256, 384, 512}.
+  ;; words (M = cols / 128), zero column predication, hoisted w/b, plain ld.global on x, st.global.cs on y;
+  ;; 48 regs on sm_80 (39 on sm_86/90/100) c384, 0 spills.
 
   ;; True when the warp-per-row (G=32) PTX LayerNorm serves (dt, cols).
   (def ln-pk-warp-ok-p ((dt sym) (cols i64)) -> bool
@@ -1542,13 +1543,15 @@
                              (v8/pk-silu x1 "%f27"))
                      (ln-pk-widen2 dt (_cu/rg "w" q) x0 x1)))))
       (list (_cu/ins "mov.f32 %f30, 0f00000000"))
-      (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str) (list (_cu/ins (cat "add.f32 %f30, %f30, " (_cu/rg "x" i))))))
-      (ln-pk-bfly-n 32 "%f30")
-      (list (_cu/ins "mul.f32 %f32, %f30, %f102") (_cu/ins "mov.f32 %f34, 0f00000000"))
       (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str)
-                         (let ((xi (_cu/rg "x" i)))
+                         (list (_cu/ins (cat "add.f32 %f30, %f30, " (_cu/rg "x" i))))))
+      (ln-pk-bfly-n 32 "%f30")
+      (list (_cu/ins "mul.f32 %f32, %f30, %f102") (_cu/ins "mov.f32 %f34, 0f00000000") (_cu/ins "mov.f32 %f35, 0f00000000"))
+      (lfor (fx* 2 nw) (lambda ((i i64)) -> (list str)
+                         (let ((xi (_cu/rg "x" i)) (acc (if (fx= (fxmod i 2) 0) "%f34" "%f35")))
                            (list (_cu/ins (cat "sub.f32 " xi ", " xi ", %f32"))
-                                 (_cu/ins (cat "fma.rn.f32 %f34, " xi ", " xi ", %f34"))))))
+                                 (_cu/ins (cat "fma.rn.f32 " acc ", " xi ", " xi ", " acc))))))
+      (list (_cu/ins "add.f32 %f34, %f34, %f35"))
       (ln-pk-bfly-n 32 "%f34")
       (list (_cu/ins "fma.rn.f32 %f34, %f34, %f102, %f100") (_cu/ins "rsqrt.approx.f32 %f36, %f34"))
       (lfor nw (lambda ((q i64)) -> (list str)
