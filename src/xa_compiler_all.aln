@@ -41158,13 +41158,25 @@
             (xa-air-l-r1w-local-p (xa-air-v-op-arg1 op) b j fn preds 4))))
     (t nil)))
 
-;; True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-;; backend fuses into a one-operand multiply that carries no fixnum proof.
+;; True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+;; `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+(def- xa-air-l-r1w-mulh-pair-p (nb a)
+  (and (xa-air-l-r1w-eq2 (str (xa-air-inst-op nb)) "l.mulh" "l.umulh")
+       (let ((na (xa-air-inst-args nb)))
+         (and (pairp a) (pairp (cdr a)) (pairp na) (pairp (cdr na))
+              (or (and (equal (nth 0 na) (nth 0 a)) (equal (nth 1 na) (nth 1 a)))
+                  (and (equal (nth 0 na) (nth 1 a)) (equal (nth 1 na) (nth 0 a))))))))
+
+;; True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+;; operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
 (def xa-air-l-r1w-mulh-next-p (insts j)
-  (and (fx< (fx+ j 1) (vec-len insts))
-       (let ((nx (vec-ref insts (fx+ j 1))))
-         (and (xa-air-l-r1w-eq2 (str (xa-air-inst-op nx)) "l.mulh" "l.umulh")
-              (equal (xa-air-inst-args nx) (xa-air-inst-args (vec-ref insts j)))))))
+  (let ((ins (vec-ref insts j)))
+    (and (equal (str (xa-air-inst-op ins)) "l.mul")
+         (let ((a (xa-air-inst-args ins)))
+           (or (and (fx< (fx+ j 1) (vec-len insts))
+                    (xa-air-l-r1w-mulh-pair-p (vec-ref insts (fx+ j 1)) a))
+               (and (fx> j 0)
+                    (xa-air-l-r1w-mulh-pair-p (vec-ref insts (fx- j 1)) a)))))))
 
 ;; True when string `s` equals `a` or `b`.
 (def xa-air-l-r1w-eq2 (s a b)
@@ -215875,7 +215887,12 @@ RI U2 ^ !RI0 xA8w
       (cond
         ((or (fx= op 0) (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-ovf-dead-p r (cdr xs) lt-m call-arity-m ret-mask (fx- fuel 1)))
         ((fx= op 21) (fx= (fxand ret-mask rb) 0))
-        ((fx= op 9) (fx= (fxand (xa-be-x64-lv-call-use-mask (nth 1 ins) call-arity-m) rb) 0))
+        ((fx= op 9)
+         (if (equal (nth 1 ins) "rt_x64_wr_slow")
+           (cond ((fx= r 10) nil)
+                 ((fx= r 11) t)
+                 (t (xa-be-x64-ovf-dead-p r (cdr xs) lt-m call-arity-m ret-mask (fx- fuel 1))))
+           (fx= (fxand (xa-be-x64-lv-call-use-mask (nth 1 ins) call-arity-m) rb) 0)))
         ((and (or (fx= op 7) (fx= op 8)) (has lt-m (nth 1 ins)))
          (xa-be-x64-ovf-dead-p r (get lt-m (nth 1 ins)) lt-m call-arity-m ret-mask (fx- fuel 1)))
         ((or (and (or (fx= op 4) (fx= op 15) (fx= op 16) (fx= op 70)) (fx= (nth 1 ins) r))
@@ -221811,6 +221828,7 @@ RI U2 ^ !RI0 xA8w
   (let ((arity (if (null call-arity-m) nil (get call-arity-m tgt))))
     (cond
       ((or (equal tgt "rt_tail_guard_chk") (equal tgt "rt_tail_guard")) 65535)
+      ((equal tgt "rt_x64_wr_slow") 1040)
       ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")) 13556)
       ((not (null arity)) (xa-be-x64-lv-arity-use-mask arity))
       ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "rt_"))
@@ -221863,9 +221881,10 @@ RI U2 ^ !RI0 xA8w
       (60 65535)
       (9
        (let ((tgt (cadr ins)))
-         (if (equal tgt "rt_tail_guard_chk")
-           65535
-           (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m))))))
+         (cond
+           ((equal tgt "rt_tail_guard_chk") 65535)
+           ((equal tgt "rt_x64_wr_slow") (fxor (fxand live 62463) 1040))
+           (t (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))))))
       (59
        (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins)))))
       (1
@@ -221961,12 +221980,16 @@ RI U2 ^ !RI0 xA8w
          (xa-be-x64-lv-body-ud rem u k call-arity-m))
         (9
          (let ((tgt (cadr ins)))
-           (if (equal tgt "rt_tail_guard_chk")
-             (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m)
-             (xa-be-x64-lv-body-ud rem
-               (fxor (fxand u 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
-               (fxor k 69575)
-               call-arity-m))))
+           (cond
+             ((equal tgt "rt_tail_guard_chk")
+              (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m))
+             ((equal tgt "rt_x64_wr_slow")
+              (xa-be-x64-lv-body-ud rem (fxor (fxand u 62463) 1040) (fxor k 68608) call-arity-m))
+             (t
+              (xa-be-x64-lv-body-ud rem
+                (fxor (fxand u 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
+                (fxor k 69575)
+                call-arity-m)))))
         (59
          (xa-be-x64-lv-body-ud rem
            (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (cadr ins))))
@@ -230974,7 +230997,11 @@ RI U2 ^ !RI0 xA8w
       (cond
         ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) nil)
         ((fx= op 141) (if (fx= (nth 1 ins) f) nil (xa-be-x64-sh-reg-killed-p iv (fx- i 1) r f)))
-        ((or (fx= op 9) (fx= op 59)) t)
+        ((fx= op 9)
+         (if (equal (nth 1 ins) "rt_x64_wr_slow")
+           (if (or (fx= r 10) (fx= r 11)) t (xa-be-x64-sh-reg-killed-p iv (fx- i 1) r f))
+           t))
+        ((fx= op 59) t)
         ((and (fx= op 76) (fx= (nth 2 ins) r)) t)
         ((and (or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 14) (fx= op 11) (fx= op 12) (fx= op 23) (fx= op 24)
                   (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35)
