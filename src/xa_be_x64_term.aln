@@ -2878,7 +2878,8 @@
            (cond ((fx= r 10) nil)
                  ((fx= r 11) t)
                  (t (xa-be-x64-ovf-dead-p r (cdr xs) lt-m call-arity-m ret-mask (fx- fuel 1))))
-           (fx= (fxand (xa-be-x64-lv-call-use-mask (nth 1 ins) call-arity-m) rb) 0)))
+           (and (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+                (fx= (fxand (xa-be-x64-lv-call-use-mask (nth 1 ins) call-arity-m) rb) 0))))
         ((and (or (fx= op 7) (fx= op 8)) (has lt-m (nth 1 ins)))
          (xa-be-x64-ovf-dead-p r (get lt-m (nth 1 ins)) lt-m call-arity-m ret-mask (fx- fuel 1)))
         ((or (and (or (fx= op 4) (fx= op 15) (fx= op 16) (fx= op 70)) (fx= (nth 1 ins) r))
@@ -2948,7 +2949,7 @@
 ;; in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
 (def xa-be-x64-ovf-undo (ir call-arity-m mv-ret-p)
   (if (or (null ir) (not (fx= (car (car ir)) 0)) (not (stringp (nth 1 (car ir)))) (not (xa-be-x64-ovf-has-jo-p ir))) ir
-    (let ((rm (if (or mv-ret-p (xa-be-x64-ovf-has-mv-p ir)) 61759 61497)))
+    (let ((rm (cond ((xa-be-x64-lv-has-lcall-p ir nil nil) 131071) ((or mv-ret-p (xa-be-x64-ovf-has-mv-p ir)) 61759) (t 61497))))
       (xa-be-x64-ovf-walk ir (xa-be-x64-pp-lbl-tails ir (map)) call-arity-m rm (cat ".Lovf_" (nth 1 (car ir)) "_") 0 nil nil))))
 
 ;; Run final microarchitectural polish over a compiled x86-64 function IR (guarded or raw).

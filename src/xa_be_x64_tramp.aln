@@ -1779,7 +1779,7 @@
     (let* ((ref-m (xa-be-x64-collect-ref-lbls ir (map)))
            (sp (xa-be-x64-lv-split ir ref-m nil 0 nil nil nil (not no-mv-ret-p) nil (map)))
            (blks-raw (nth 0 sp)) (lbl-to-bid (nth 1 sp))
-           (ret-mask (cond ((nth 2 sp) 61759) ((eq no-mv-ret-p 'sr1) 61497) (t 61501)))
+           (ret-mask (cond ((xa-be-x64-lv-has-lcall-p ir nil nil) 131071) ((nth 2 sp) 61759) ((eq no-mv-ret-p 'sr1) 61497) (t 61501)))
            (blks (if (null blks-raw) nil (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid nil ret-mask nil)))
            (live-in-m (if (null blks) nil (xa-be-x64-lv-solve blks (vec-len blks)))))
       (if (null live-in-m) nil (list lbl-to-bid live-in-m ret-mask -1)))))
@@ -2723,7 +2723,7 @@
 ;; Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller.
 (def xa-be-x64-pp-lc-stlf (ir no-mv-ret-p lv-ctx)
   (if (or (not (xa-be-x64-lc-has-ldst-p ir nil nil))
-          (xa-be-x64-pp-has-indirect-lbl-p ir)
+          (xa-be-x64-pp-has-ind-or-60-p ir)
           (not (xa-be-x64-pp-sld-last-nft-p ir nil))
           (xa-be-x64-pp-csf-frame-split-p (cdr ir) nil))
     ir
