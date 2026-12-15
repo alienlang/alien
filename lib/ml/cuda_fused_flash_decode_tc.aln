@@ -3,8 +3,8 @@
 ;;;
 ;;; 100% pure (--caps none, zero C edits, zero dynamic effects, 0 bra.uni, 0 stack, 0 spills, 0 atomics).
 ;;; 4 warps/CTA = 2 D-split pairs cooperatively streaming contiguous 32-token (8 KB) K/V tiles
-;;; (block=128, 26.62 KB SMEM, 6 CTAs/SM = 648 CTAs/wave = 24 warps/SM on A100 -> 1-wave on 512 CTAs,
-;;; 2-wave on 1024 CTAs!). Q is resident in 8 b32 registers per thread (zero sm_q, zero 8-way SMEM
+;;; (block=128, 26.62 KB SMEM, 93-96 regs on sm_80 -> 5 CTAs/SM = 540 CTAs/wave = 20 warps/SM on A100 ->
+;;; 1-wave on 512 CTAs, 2-wave on 1024 CTAs!). Q is resident in 8 b32 registers per thread (zero sm_q, zero 8-way SMEM
 ;;; bank conflicts on Llama-3 70B GQA-8!), 3-slot 8 KB XOR-swizzled K/V cp.async ring (wait_group 2,
 ;;; 16 KB/CTA always in flight), 1 static barrier, zero div/rem in paged loop, and coalesced v4.f32 epilogue.
 
@@ -83,13 +83,14 @@
       (list
         "  mad.lo.u32 %r48, %r11, %r7, %r52; mul.wide.u32 %rd25, %r48, 4; add.u64 %rd25, %rd6, %rd25;"
         "  ld.global.nc.u32 %r49, [%rd25]; setp.ge.u32 %p0, %r49, %r51; @%p0 trap;"
-        "  mad.lo.u32 %r46, %r18, %r8, %r53; add.u32 %r46, %r46, %r26;")
+        "  mov.u32 %r47, %tid.x; and.b32 %r48, %r47, 63; shr.u32 %r48, %r48, 4; and.b32 %r47, %r47, 15;"
+        "  mad.lo.u32 %r46, %r18, %r8, %r53; add.u32 %r46, %r46, %r48;")
       (if (equal arch "sm_80")
         (list
           "  cvt.u64.u32 %rd25, %r46; mad.wide.u32 %rd25, %r49, %r50, %rd25;"
-          "  shl.b64 %rd25, %rd25, 8; shl.b32 %r46, %r27, 4; cvt.u64.u32 %rd26, %r46; add.u64 %rd25, %rd25, %rd26;")
+          "  shl.b64 %rd25, %rd25, 8; shl.b32 %r46, %r47, 4; cvt.u64.u32 %rd26, %r46; add.u64 %rd25, %rd25, %rd26;")
         (list
-          "  mul.wide.u32 %rd25, %r46, 256; shl.b32 %r46, %r27, 4; cvt.u64.u32 %rd26, %r46; add.u64 %rd25, %rd25, %rd26;"
+          "  mul.wide.u32 %rd25, %r46, 256; shl.b32 %r46, %r47, 4; cvt.u64.u32 %rd26, %r46; add.u64 %rd25, %rd25, %rd26;"
           "  shl.b32 %r46, %r50, 8; mad.wide.u32 %rd25, %r49, %r46, %rd25;"))
       (list "  add.u64 %rd23, %rd2, %rd25; add.u64 %rd24, %rd4, %rd25;")))
 
@@ -112,12 +113,16 @@
   (def- emit-cp-tail ((tag str) (slotreg str) (treg str) (gptr str)) -> (list str)
     (let ((l0 (cat "L_TL_" tag)))
       (list
-        (cat "  shl.b32 %r46, %r26, 8; cvt.u64.u32 %rd26, %r46; sub.u64 %rd26, " gptr ", %rd26;")
+        "  mov.u32 %r44, %tid.x; and.b32 %r45, %r44, 63; shr.u32 %r45, %r45, 4; shl.b32 %r46, %r45, 8;"
+        (cat "  cvt.u64.u32 %rd26, %r46; sub.u64 %rd26, " gptr ", %rd26;")
         (cat "  mov.u64 %rd25, " gptr "; mov.u32 %r35, 0;")
         (cat l0 ":")
-        (cat "  shl.b32 %r46, %r35, 2; add.u32 %r46, %r46, %r26; add.u32 %r47, %r46, " treg ";")
+        "  mov.u32 %r44, %tid.x; and.b32 %r46, %r44, 63; shr.u32 %r46, %r46, 4; and.b32 %r44, %r44, 15;"
+        (cat "  shl.b32 %r47, %r35, 2; add.u32 %r46, %r47, %r46; add.u32 %r47, %r46, " treg ";")
         "  setp.lt.u32 %p1, %r47, %r20; selp.u32 %r45, 16, 0, %p1; selp.u64 %rd27, %rd25, %rd26, %p1;"
-        (cat "  and.b32 %r44, %r46, 7; xor.b32 %r44, %r27, %r44; shl.b32 %r44, %r44, 4; shl.b32 %r46, %r46, 8; add.u32 %r44, %r44, %r46; add.u32 %r44, %r44, %r28; add.u32 %r44, %r44, " slotreg ";")
+        "  and.b32 %r47, %r46, 7; xor.b32 %r44, %r44, %r47; shl.b32 %r44, %r44, 4; shl.b32 %r46, %r46, 8; add.u32 %r44, %r44, %r46;"
+        "  mov.u32 %r47, %tid.x; shr.u32 %r47, %r47, 6; shl.b32 %r47, %r47, 12; mov.u32 %r46, sm_kv; add.u32 %r47, %r47, %r46;"
+        (cat "  add.u32 %r44, %r44, %r47; add.u32 %r44, %r44, " slotreg ";")
         "  cp.async.cg.shared.global [%r44], [%rd27], 16, %r45;"
         "  add.u64 %rd25, %rd25, 1024; add.u32 %r35, %r35, 1; setp.lt.u32 %p1, %r35, 4; @%p1 bra " l0 ";")))
 
@@ -160,7 +165,7 @@
     (append
       (list
         "  mul.f32 %f4, %f4, %f0; mul.f32 %f5, %f5, %f0; mul.f32 %f2, %f2, %f0; mul.f32 %f3, %f3, %f0;"
-        "  shl.b32 %r46, %r23, 1; add.u32 %r46, %r19, %r46;"
+        "  mov.u32 %r46, %tid.x; and.b32 %r46, %r46, 3; shl.b32 %r46, %r46, 1; add.u32 %r46, %r19, %r46;"
         "  setp.ge.u32 %p1, %r46, %r20; selp.f32 %f4, 0fff800000, %f4, %p1;"
         "  add.u32 %r47, %r46, 1; setp.ge.u32 %p1, %r47, %r20; selp.f32 %f5, 0fff800000, %f5, %p1;"
         "  add.u32 %r47, %r46, 8; setp.ge.u32 %p1, %r47, %r20; selp.f32 %f2, 0fff800000, %f2, %p1;"
@@ -214,6 +219,8 @@
         (list
           "L_TC_ST:"
           "  cp.async.wait_group 0; bar.sync 0;"
+          "  mov.u32 %r12, %tid.x; shr.u32 %r25, %r12, 6; and.b32 %r14, %r12, 63; shr.u32 %r32, %r14, 5;"
+          "  and.b32 %r15, %r12, 31; shr.u32 %r22, %r15, 2; and.b32 %r23, %r15, 3;"
           "  @!%p2 bra L_TC_EB;"
           "  mov.u32 %r46, sm_kv; mul.lo.u32 %r47, %r25, 4352; add.u32 %r46, %r46, %r47;"
           "  mul.lo.u32 %r47, %r22, 544; add.u32 %r46, %r46, %r47;"
@@ -338,9 +345,7 @@
         "  mov.u32 %r9, %ctaid.x; mov.u32 %r18, %ctaid.y; mov.u32 %r11, %ctaid.z; mov.u32 %r12, %tid.x;"
         "  shr.u32 %r25, %r12, 6; and.b32 %r14, %r12, 63; shr.u32 %r32, %r14, 5; and.b32 %r15, %r12, 31;"
         "  shr.u32 %r22, %r15, 2; and.b32 %r23, %r15, 3; mov.b32 %rb19, 0;"
-        "  setp.lt.u32 %p2, %r22, %r4;"
-        "  mov.u32 %r38, sm_s; shl.b32 %r46, %r25, 10; add.u32 %r38, %r38, %r46; shl.b32 %r46, %r15, 4; add.u32 %r38, %r38, %r46;"
-        "  shl.b32 %r46, %r32, 9; add.u32 %r39, %r38, %r46; xor.b32 %r46, %r46, 512; add.u32 %r38, %r38, %r46;")
+        "  setp.lt.u32 %p2, %r22, %r4;")
       (emit-zero-o-lp 0)
       (list
         "  mov.f32 %f14, 0fff800000; mov.f32 %f15, 0f00000000;"
@@ -399,12 +404,15 @@
           (list
             "L_TC_T:"
             "  cp.async.wait_group 2; bar.sync 0;"
+            "  setp.ge.u32 %p1, %r19, %r20; @%p1 bra L_TC_SKQ;"
             "  add.u32 %r44, %r40, %r29;"
             "  mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;"
             "  mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;")
           (emit-qk-mma-lp mdt 0)
           (list
-            "  @%p2 st.shared.v4.f32 [%r39], {%f4, %f5, %f2, %f3};"
+            "  mov.u32 %r46, %tid.x; shl.b32 %r47, %r46, 4; mov.u32 %r46, sm_s; add.u32 %r46, %r46, %r47;"
+            "  @%p2 st.shared.v4.f32 [%r46], {%f4, %f5, %f2, %f3};"
+            "L_TC_SKQ:"
             "  bar.sync 0;"
             (if paged
               "  setp.ge.u32 %p0, %r34, %r20; @%p0 bra L_TC_NV;"
@@ -413,14 +421,21 @@
           (list
             "L_TC_NV:"
             "  cp.async.commit_group;"
-            "  @%p2 ld.shared.v4.f32 {%f6, %f7, %f8, %f9}, [%r38];"
+            "  setp.ge.u32 %p1, %r19, %r20; @%p1 bra L_TC_SKS;"
+            "  mov.u32 %r46, %tid.x; xor.b32 %r46, %r46, 32; shl.b32 %r47, %r46, 4; mov.u32 %r46, sm_s; add.u32 %r46, %r46, %r47;"
+            "  @%p2 ld.shared.v4.f32 {%f6, %f7, %f8, %f9}, [%r46];"
             "  add.f32 %f4, %f4, %f6; add.f32 %f5, %f5, %f7; add.f32 %f2, %f2, %f8; add.f32 %f3, %f3, %f9;")
           (emit-softmax-16 mdt)
-          (list "  cp.async.wait_group 2; bar.sync 0; add.u32 %r45, %r42, %r31;")
+          (list
+            "L_TC_SKS:"
+            "  cp.async.wait_group 2; bar.sync 0;"
+            "  setp.ge.u32 %p1, %r19, %r20; @%p1 bra L_TC_SKV;"
+            "  add.u32 %r45, %r42, %r31;")
           (emit-pv-mma-lp mdt 0)
           (list
+            "L_TC_SKV:"
             "  bar.sync 0;"
-            "  mov.u32 %r19, %r34; shl.b32 %r46, %r25, 4; sub.u32 %r46, %r19, %r46; setp.ge.u32 %p0, %r46, %r20; @%p0 bra L_TC_ST;"
+            "  mov.u32 %r19, %r34; mov.u32 %r46, %tid.x; shr.u32 %r46, %r46, 6; shl.b32 %r46, %r46, 4; sub.u32 %r46, %r19, %r46; setp.ge.u32 %p0, %r46, %r20; @%p0 bra L_TC_ST;"
             "  add.u32 %r34, %r19, 32; setp.ge.u32 %p0, %r34, %r20; @%p0 bra L_TC_NK;")
           (if paged
             (append (emit-paged-adv32) (emit-paged-from-idx arch))

@@ -164,21 +164,37 @@
     (must (xf/xf-cast! sess h tmp n) "cast")
     (let ((v (down! sess tmp))) (must (rt/rt-free sess tmp) "free") v)))
 
-;; Max |a - b| over [i, n) (b read at boff + i).
+;; True when x is finite (neither NaN nor +/-Inf).
+(def- finite-p ((x f64)) -> bool (and (f64= x x) (f64< (fabs x) 1.0e300)))
+
+;; Max |a - b| over [i, n) (b read at boff + i); returns NaN if any element is non-finite.
 (def- max-diff ((a f32-vec) (b f32-vec) (boff i64) (i i64) (n i64) (acc f64)) -> f64
   (if (fx>= i n) acc
-    (max-diff a b boff (fx+ i 1) n
-              (let ((d (fabs (f64- (f32-vec-ref a i) (f32-vec-ref b (fx+ boff i)))))) (if (f64> d acc) d acc)))))
+    (let* ((va (f32-vec-ref a i)) (vb (f32-vec-ref b (fx+ boff i)))
+           (d (if (and (finite-p va) (finite-p vb)) (fabs (f64- va vb)) (f64/ 0.0 0.0)))
+           (nxt (cond ((not (f64= acc acc)) acc) ((not (f64= d d)) d) ((f64> d acc) d) (t acc))))
+      (max-diff a b boff (fx+ i 1) n nxt))))
 
 ;; Max |a| over [0, n).
 (def- max-abs ((a f32-vec) (i i64) (n i64) (acc f64)) -> f64
   (if (fx>= i n) acc (max-abs a (fx+ i 1) n (let ((d (fabs (f32-vec-ref a i)))) (if (f64> d acc) d acc)))))
 
-;; Requires max |a - b| <= tol * max(1, max |b|).
+;; Requires every element finite and max |a - b| <= tol * max(1, max |b|).
 (def- near ((label str) (a f32-vec) (b f32-vec) (n i64) (tol f64)) -> bool !io
   (let* ((d (max-diff a b 0 0 n 0.0)) (scale (let ((m (max-abs b 0 n 0.0))) (if (f64> m 1.0) m 1.0))))
-    (check (cat label ": max err " (str d) " <= " (str (f64* tol scale))) (not (f64> d (f64* tol scale))))
+    (check (cat label ": max err " (str d) " <= " (str (f64* tol scale)))
+           (and (finite-p d) (not (f64> d (f64* tol scale)))))
     (print (cat "[PASS] " label " (max err " (str d) ")"))))
+
+;; Unit check that max-diff rejects NaN and +/-Inf inputs instead of returning 0.0.
+(def- check-max-diff-nan! () -> bool !io
+  (let* ((nan-v (f32-vec-from-list (list (f64/ 0.0 0.0) 1.0)))
+         (inf-v (f32-vec-from-list (list (f64/ 1.0 0.0) 1.0)))
+         (ok-v  (f32-vec-from-list (list 1.0 1.0))))
+    (check "max-diff rejects NaN in a" (not (finite-p (max-diff nan-v ok-v 0 0 2 0.0))))
+    (check "max-diff rejects NaN in b" (not (finite-p (max-diff ok-v nan-v 0 0 2 0.0))))
+    (check "max-diff rejects Inf in a" (not (finite-p (max-diff inf-v ok-v 0 0 2 0.0))))
+    (check "max-diff accepts finite match" (f64= (max-diff ok-v ok-v 0 0 2 0.0) 0.0))))
 
 ;; Issues a ViT verb.
 (def- vit! ((sess rt/RtSession) (verb str) (args (list str))) -> any (!io !net !try)
@@ -411,6 +427,7 @@
 
 ;; Entry point.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (check-max-diff-nan!)
   (let ((dev (equal (argv-opt (sys-argv) "--skip-scorecard" "0") "1")))
     (check-hygiene (append (list "bench/ml/bench_a100_vit_models.py" "bench/ml/bench_a100_vit_models.aln"
                                  "tests/ml/m14_vit_parity_test.aln" "ext/ml/rt_cuda_vit_fused.h")
