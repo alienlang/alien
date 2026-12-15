@@ -1678,6 +1678,10 @@ def xa_air_rt_w1d_pvec_p01():
                         ],
                         [sym("tailcall"), "rt_w1x_i64_sum_avx", sym("p"), sym("n")]
                     ]
+                ],
+                [
+                    sym("aarch64"),
+                    [sym("if"), [sym(">="), sym("n"), 8], [sym("tailcall"), "rt_w1x_i64_sum_avx", sym("p"), sym("n")]]
                 ]
             ],
             [
@@ -2786,6 +2790,7 @@ def xa_air_rt_w1d_pvec_p04():
         [[sym("v"), sym("val")]],
         sym("->"),
         [sym("val")],
+        [sym("attrs"), sym("noguard")],
         [
             sym("let"),
             [[sym("s"), sym("f64"), [sym("call"), "rt_b_f64_vec_sum_u", sym("v")]]],
@@ -3027,6 +3032,7 @@ def xa_air_rt_w1d_pvec_p05():
             [[sym("a"), sym("val")], [sym("b"), sym("val")]],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [[sym("s"), sym("f64"), [sym("call"), "rt_b_f64_vec_dot_u", sym("a"), sym("b")]]],
@@ -4434,13 +4440,14 @@ def xa_air_rt_w1d_pvec_p08():
             [[sym("v"), sym("val")]],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
                 [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("w"), 7], 5],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("w")], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("w")]
                 ],
                 [
                     sym("let"),
@@ -4448,7 +4455,7 @@ def xa_air_rt_w1d_pvec_p08():
                     [
                         sym("if"),
                         [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], 248], 88],
-                        [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("w")], [sym("ret"), [None]]]
+                        [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("w")]
                     ],
                     [
                         sym("let"),
@@ -4795,6 +4802,7 @@ def xa_air_rt_w1d_pvec_p08():
             [[sym("a"), sym("val")], [sym("b"), sym("val")]],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [
@@ -4812,7 +4820,7 @@ def xa_air_rt_w1d_pvec_p08():
                             88
                         ]
                     ],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("wa")], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("wa")]
                 ],
                 [
                     sym("if"),
@@ -4825,7 +4833,7 @@ def xa_air_rt_w1d_pvec_p08():
                             88
                         ]
                     ],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("wb")], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("wb")]
                 ],
                 [
                     sym("let*"),
@@ -4833,11 +4841,7 @@ def xa_air_rt_w1d_pvec_p08():
                         [sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 8]],
                         [sym("nb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 8]]
                     ],
-                    [
-                        sym("if"),
-                        [sym("!="), sym("na"), sym("nb")],
-                        [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
-                    ],
+                    [sym("if"), [sym("!="), sym("na"), sym("nb")], [sym("tailcall"), "rt_prim_oob_val"]],
                     [
                         sym("if"),
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
@@ -5253,13 +5257,14 @@ def xa_air_rt_w1d_pvec_p09():
             [[sym("v"), sym("val")]],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
                 [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("w"), 7], 5],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("w")], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("w")]
                 ],
                 [
                     sym("let"),
@@ -5267,7 +5272,7 @@ def xa_air_rt_w1d_pvec_p09():
                     [
                         sym("if"),
                         [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], 248], 184],
-                        [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("w")], [sym("ret"), [None]]]
+                        [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("w")]
                     ],
                     [
                         sym("let"),
@@ -5574,6 +5579,7 @@ def xa_air_rt_w1d_pvec_p10():
         [[sym("a"), sym("val")], [sym("b"), sym("val")]],
         sym("->"),
         [sym("val")],
+        [sym("attrs"), sym("noguard")],
         [
             sym("let"),
             [
@@ -5591,7 +5597,7 @@ def xa_air_rt_w1d_pvec_p10():
                         184
                     ]
                 ],
-                [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("wa")], [sym("ret"), [None]]]
+                [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("wa")]
             ],
             [
                 sym("if"),
@@ -5604,7 +5610,7 @@ def xa_air_rt_w1d_pvec_p10():
                         184
                     ]
                 ],
-                [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("wb")], [sym("ret"), [None]]]
+                [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("wb")]
             ],
             [
                 sym("let*"),
@@ -5612,11 +5618,7 @@ def xa_air_rt_w1d_pvec_p10():
                     [sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 8]],
                     [sym("nb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 8]]
                 ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("na"), sym("nb")],
-                    [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
-                ],
+                [sym("if"), [sym("!="), sym("na"), sym("nb")], [sym("tailcall"), "rt_prim_oob_val"]],
                 [
                     sym("if"),
                     [sym("=="), [sym("tc-load"), sym("sandbox")], 2],

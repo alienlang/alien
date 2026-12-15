@@ -1155,7 +1155,8 @@ xa_air_rt_w1d_pvec_p01() ->
                         ['and', ['>=', n, 8], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
                         [tailcall, "rt_w1x_i64_sum_avx", p, n]
                     ]
-                ]
+                ],
+                [aarch64, ['if', ['>=', n, 8], [tailcall, "rt_w1x_i64_sum_avx", p, n]]]
             ],
             [
                 'let',
@@ -1764,6 +1765,7 @@ xa_air_rt_w1d_pvec_p04() ->
             [[v, val]],
             '->',
             [val],
+            [attrs, noguard],
             ['let', [[s, f64, [call, "rt_b_f64_vec_sum_u", v]]], [tailcall, "rt_f64_box", s]]
         ],
         [
@@ -1942,6 +1944,7 @@ xa_air_rt_w1d_pvec_p05() ->
             [[a, val], [b, val]],
             '->',
             [val],
+            [attrs, noguard],
             ['let', [[s, f64, [call, "rt_b_f64_vec_dot_u", a, b]]], [tailcall, "rt_f64_box", s]]
         ],
         [
@@ -2758,17 +2761,18 @@ xa_air_rt_w1d_pvec_p08() ->
             [[v, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
                 [[w, i64, ['val->i64', v]]],
-                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_f32v", w], [ret, [nil]]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_err_not_f32v_val", w]],
                 [
                     'let',
                     [[ov, i64, ['-', w, 5]]],
                     [
                         'if',
                         ['!=', ['and', [load, i64, ['i64->ptr', ov], 0], 248], 88],
-                        [progn, ['call-void', "rt_err_not_f32v", w], [ret, [nil]]]
+                        [tailcall, "rt_w1d_err_not_f32v_val", w]
                     ],
                     [
                         'let',
@@ -2976,6 +2980,7 @@ xa_air_rt_w1d_pvec_p08() ->
             [[a, val], [b, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
@@ -2986,7 +2991,7 @@ xa_air_rt_w1d_pvec_p08() ->
                         ['!=', ['and', wa, 7], 5],
                         ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 88]
                     ],
-                    [progn, ['call-void', "rt_err_not_f32v", wa], [ret, [nil]]]
+                    [tailcall, "rt_w1d_err_not_f32v_val", wa]
                 ],
                 [
                     'if',
@@ -2995,7 +3000,7 @@ xa_air_rt_w1d_pvec_p08() ->
                         ['!=', ['and', wb, 7], 5],
                         ['!=', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 88]
                     ],
-                    [progn, ['call-void', "rt_err_not_f32v", wb], [ret, [nil]]]
+                    [tailcall, "rt_w1d_err_not_f32v_val", wb]
                 ],
                 [
                     'let*',
@@ -3003,7 +3008,7 @@ xa_air_rt_w1d_pvec_p08() ->
                         [na, i64, [load, i64, ['i64->ptr', ['-', wa, 5]], 8]],
                         [nb, i64, [load, i64, ['i64->ptr', ['-', wb, 5]], 8]]
                     ],
-                    ['if', ['!=', na, nb], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                    ['if', ['!=', na, nb], [tailcall, "rt_prim_oob_val"]],
                     ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', na, 1]]],
                     [
                         'let',
@@ -3284,17 +3289,18 @@ xa_air_rt_w1d_pvec_p09() ->
             [[v, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
                 [[w, i64, ['val->i64', v]]],
-                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_i32v", w], [ret, [nil]]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_err_not_i32v_val", w]],
                 [
                     'let',
                     [[ov, i64, ['-', w, 5]]],
                     [
                         'if',
                         ['!=', ['and', [load, i64, ['i64->ptr', ov], 0], 248], 184],
-                        [progn, ['call-void', "rt_err_not_i32v", w], [ret, [nil]]]
+                        [tailcall, "rt_w1d_err_not_i32v_val", w]
                     ],
                     [
                         'let',
@@ -3473,6 +3479,7 @@ xa_air_rt_w1d_pvec_p10() ->
             [[a, val], [b, val]],
             '->',
             [val],
+            [attrs, noguard],
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
@@ -3483,7 +3490,7 @@ xa_air_rt_w1d_pvec_p10() ->
                         ['!=', ['and', wa, 7], 5],
                         ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 184]
                     ],
-                    [progn, ['call-void', "rt_err_not_i32v", wa], [ret, [nil]]]
+                    [tailcall, "rt_w1d_err_not_i32v_val", wa]
                 ],
                 [
                     'if',
@@ -3492,7 +3499,7 @@ xa_air_rt_w1d_pvec_p10() ->
                         ['!=', ['and', wb, 7], 5],
                         ['!=', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 184]
                     ],
-                    [progn, ['call-void', "rt_err_not_i32v", wb], [ret, [nil]]]
+                    [tailcall, "rt_w1d_err_not_i32v_val", wb]
                 ],
                 [
                     'let*',
@@ -3500,7 +3507,7 @@ xa_air_rt_w1d_pvec_p10() ->
                         [na, i64, [load, i64, ['i64->ptr', ['-', wa, 5]], 8]],
                         [nb, i64, [load, i64, ['i64->ptr', ['-', wb, 5]], 8]]
                     ],
-                    ['if', ['!=', na, nb], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                    ['if', ['!=', na, nb], [tailcall, "rt_prim_oob_val"]],
                     ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', na, 1]]],
                     [
                         'let-mv',

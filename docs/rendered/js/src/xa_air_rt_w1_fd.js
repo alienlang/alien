@@ -1316,6 +1316,7 @@ function xaAirRtW1fCrc32cRoutines() {
       ],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [[sym("bw"), sym("i64"), [sym("val->i64"), sym("buf_v")]]],
@@ -1336,7 +1337,7 @@ function xaAirRtW1fCrc32cRoutines() {
             [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
             [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_err_not_num_val"]
         ],
         [
           sym("let"),
@@ -1366,7 +1367,7 @@ function xaAirRtW1fCrc32cRoutines() {
                 [sym("<"), sym("blen"), 0n],
                 [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("vlen")]
               ],
-              [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
+              [sym("tailcall"), "rt_prim_oob_val"]
             ],
             [
               sym("let"),
@@ -1397,14 +1398,11 @@ function xaAirRtW1fCrc32cRoutines() {
       ],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [[sym("sw"), sym("i64"), [sym("val->i64"), sym("s_v")]]],
-        [
-          sym("if"),
-          [sym("!="), [sym("and"), sym("sw"), 7n], 2n],
-          [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]
-        ],
+        [sym("if"), [sym("!="), [sym("and"), sym("sw"), 7n], 2n], [sym("tailcall"), "rt_err_not_str_val"]],
         [
           sym("if"),
           [
@@ -1413,7 +1411,7 @@ function xaAirRtW1fCrc32cRoutines() {
             [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
             [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_err_not_num_val"]
         ],
         [
           sym("let*"),
@@ -1432,7 +1430,7 @@ function xaAirRtW1fCrc32cRoutines() {
               [sym("<"), sym("blen"), 0n],
               [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("slen")]
             ],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
+            [sym("tailcall"), "rt_prim_oob_val"]
           ],
           [
             sym("let"),

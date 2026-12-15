@@ -2064,12 +2064,13 @@
             (ret res)))))
    ))
 
-;; AVX2 exact 128-bit i64-vec sum kernel (`rt_w1x_i64_sum_avx`): sums sign-extended lo32/hi32 lanes via vpmovsxdq +
-;; vpaddq and counts negative low halves via vmovmskps + popcnt, then folds to an inline fixnum or BigInt.
+;; AVX2 + AArch64 NEON exact 128-bit i64-vec sum kernel (`rt_w1x_i64_sum_avx`): sums sign-extended lo32/hi32 lanes and
+;; counts negative low halves, then folds to an inline fixnum or BigInt.
 (def xa-air-rt-w1d-simd-extra-b ()
   '(
-    ;; AVX2 exact 128-bit sum of n i64 lanes at p: each x = (sext(hi32) + (lo32 < 0 ? 1 : 0)) * 2^32 + sext(lo32).
-    ;; Unrolls 16 i64s (128B, one popcnt) per iter using 4 YMM accumulators + 1 temp (5 YMMs total, Win64-safe).
+    ;; Exact 128-bit sum of n i64 lanes at p: each x = (sext(hi32) + (lo32 < 0 ? 1 : 0)) * 2^32 + sext(lo32).
+    ;; x86-64: 16 i64s (128B, one popcnt) per iter using 4 YMM accumulators + 1 temp (5 YMMs total, Win64-safe).
+    ;; AArch64: 4 i64s (32B) per iter using SXTL (.2D <- .2S) + CMGT(0, w) into 3 Q accumulators (no spills).
     (routine "rt_w1x_i64_sum_avx" ((p i64) (n i64)) -> (val)
       (attrs noguard)
       (impl
@@ -2110,6 +2111,31 @@
             (let ((sl i64 (+ (load i64 buf 0) (load i64 buf 16)))
                   (sh i64 (+ (+ (load i64 buf 8) (load i64 buf 24)) neg_cnt))
                   (r i64 (and n 3)))
+              (while (> r 0)
+                (set! sl (+ sl (zext i64 (load i32 c 0)))) (set! sh (+ sh (sext i64 (load i32 c 4))))
+                (set! c (ptr+ c 8)) (set! r (- r 1)))
+              (let* ((l1 i64 (shl sh 32)) (lo i64 (+ l1 sl))
+                     (hi i64 (+ (+ (sar sh 32) (sar sl 63)) (if (u< lo l1) 1 0))))
+                (if (== hi (sar lo 63))
+                  (let ((sx i64 (shl lo 3))) (if (== (sar sx 3) lo) (ret (fix-word sx)))))
+                (tailcall "rt_w1d_i128_to_val" lo hi)))))
+        (aarch64
+          (let ((s0 (vec i64 2) (vzero (vec i64 2))) (s1 (vec i64 2) (vzero (vec i64 2)))
+                (nc (vec i64 2) (vzero (vec i64 2))) (z (vec i64 2) (vzero (vec i64 2)))
+                (c ptr (i64->ptr p)) (k i64 (shr n 2)))
+            (while (> k 0)
+              (let ((w0 (vec i64 2) (vwiden (vec i64 2) (vload (vec i32 2) c 0)))
+                    (w1 (vec i64 2) (vwiden (vec i64 2) (vload (vec i32 2) c 8)))
+                    (w2 (vec i64 2) (vwiden (vec i64 2) (vload (vec i32 2) c 16)))
+                    (w3 (vec i64 2) (vwiden (vec i64 2) (vload (vec i32 2) c 24))))
+                (set! s0 (vadd s0 (vadd w0 w1)))
+                (set! s1 (vadd s1 (vadd w2 w3)))
+                (set! nc (vadd nc (vadd (vadd (vgt z w0) (vgt z w1)) (vadd (vgt z w2) (vgt z w3))))))
+              (set! c (ptr+ c 32)) (set! k (- k 1)))
+            (let* ((s (vec i64 2) (vadd s0 s1))
+                   (sl i64 (vget i64 s 0))
+                   (sh i64 (- (vget i64 s 1) (vget i64 nc 0)))
+                   (r i64 (and n 3)))
               (while (> r 0)
                 (set! sl (+ sl (zext i64 (load i32 c 0)))) (set! sh (+ sh (sext i64 (load i32 c 4))))
                 (set! c (ptr+ c 8)) (set! r (- r 1)))
