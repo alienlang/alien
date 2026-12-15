@@ -1682,18 +1682,15 @@
       (xa-be-a64-emit-alloc-const dst-xloc attrs fr saves st op-hdr imm-eff-sz)
       (xa-be-a64-emit-alloc-dyn dst-xloc args fill-p valtbl loc-map vmap fr data-map saves st op-sz op-hdr sz-imm-p imm-oob imm-eff-sz))))
 
-;; Lower an `l.alloc` whose constant size takes the bump fast path, honoring `alloc-batch-total` batching hints.
+;; Lower an `l.alloc` whose constant size takes the bump fast path (or direct `rt_alloc` for non-loop `-Os`).
 (def- xa-be-a64-emit-alloc-const (dst-xloc attrs fr saves st op-hdr imm-eff-sz)
-  (let* ((batch-member-p (xa-be-a64-attr-flag-p attrs "alloc-batch-member"))
-         (bt-h (xa-air-v-get-attr attrs "alloc-batch-total"))
-         (ntot (if (and (not (null bt-h))
-                        (numberp (cdr bt-h))
-                        (fx>= (cdr bt-h) imm-eff-sz)
-                        (fx<= (cdr bt-h) 32768))
-                 (cdr bt-h)
-                 imm-eff-sz)))
-    (xa-be-a64-emit-alloc-const-fast
-      dst-xloc imm-eff-sz ntot (xa-air-v-op-arg1 op-hdr) batch-member-p saves fr st)))
+  (if (xa-be-a64-attr-flag-p attrs "alloc-direct")
+    (->> st (xa-be-a64-emit-imm64 0 imm-eff-sz) (xa-be-a64-emit (list 'bl "rt_alloc"))
+      (xa-be-a64-emit-imm64 16 (xa-air-v-op-arg1 op-hdr)) (xa-be-a64-emit (list 'str-x 16 0 0)) (xa-be-a64-store-gpr dst-xloc 0))
+    (let* ((batch-member-p (xa-be-a64-attr-flag-p attrs "alloc-batch-member"))
+           (bt-h (xa-air-v-get-attr attrs "alloc-batch-total"))
+           (ntot (if (and (not (null bt-h)) (numberp (cdr bt-h)) (fx>= (cdr bt-h) imm-eff-sz) (fx<= (cdr bt-h) 32768)) (cdr bt-h) imm-eff-sz)))
+      (xa-be-a64-emit-alloc-const-fast dst-xloc imm-eff-sz ntot (xa-air-v-op-arg1 op-hdr) batch-member-p saves fr st))))
 
 ;; Lower a dynamic or `l.alloc.fill` allocation: bounds/alignment check, cold `rt_alloc` slow path with cold-safepoint
 ;; saves/restores, then the fill loop (via `xa-be-a64-emit-alloc-fill-loop`) or the plain result store.

@@ -4627,7 +4627,24 @@ function xaAirRtPalFfiState() {
           ]
         ]
       ],
-      [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, sym("v")],
+      [
+        sym("let"),
+        [
+          [
+            sym("prev"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n]
+          ]
+        ],
+        [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, sym("v")],
+        [
+          sym("call-void"),
+          "rt_lib_drop_idle_if_ten",
+          [sym("tc-load"), sym("base")],
+          sym("prev"),
+          [sym("val->i64"), sym("v")]
+        ]
+      ],
       [sym("ret"), sym("v")]
     ]
   ];

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3019,43 +3019,73 @@ func xaBeA64PeepFoldDeadFpInit(xs any, acc any) any {
 	}
 }
 
-// True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
-// `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
+// True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 // local
 func xaBeA64PeepEpiOpP(ins any) any {
 	op := alHead(ins)
 	return (alEqual(ins, []any{alSym("mov-rr"), 31, 29}) ||
 		alEqual(ins, []any{alSym("ldp-post"), 29, 30, 31, 2}) ||
 		(alEq(op, alSym("ldp-off")) &&
-			(nth(3, ins) == 29) &&
+			((nth(3, ins) == 29) || (nth(3, ins) == 31)) &&
 			(nth(1, ins) >= 19) &&
 			(nth(1, ins) <= 28) &&
 			(nth(2, ins) >= 19) &&
 			(nth(2, ins) <= 28)) ||
 		((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) &&
-			(nth(2, ins) == 29) &&
+			((nth(2, ins) == 29) || (nth(2, ins) == 31)) &&
 			(nth(1, ins) >= 19) &&
 			(nth(1, ins) <= 28)) ||
 		(alEq(op, alSym("ldp-d-off")) &&
-			(nth(3, ins) == 29) &&
+			((nth(3, ins) == 29) || (nth(3, ins) == 31)) &&
 			(nth(1, ins) >= 8) &&
 			(nth(1, ins) <= 15) &&
 			(nth(2, ins) >= 8) &&
 			(nth(2, ins) <= 15)) ||
 		((alEq(op, alSym("ldur-d")) || alEq(op, alSym("ldr-d"))) &&
-			(nth(2, ins) == 29) &&
+			((nth(2, ins) == 29) || (nth(2, ins) == 31)) &&
 			(nth(1, ins) >= 8) &&
 			(nth(1, ins) <= 15)) ||
 		(alEq(op, alSym("add-i")) && (nth(1, ins) == 31) && (nth(2, ins) == 31)))
 }
 
-// Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`.
+// True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`).
+// local
+func xaBeA64PeepEpiDeepPairP(prev any, cur any) any {
+	pop := alHead(prev)
+	cop := alHead(cur)
+	return ((alEq(pop, alSym("sub-i")) || alEq(pop, alSym("sub-i12"))) &&
+		(nth(2, prev) == 29) &&
+		((alEq(cop, alSym("ldr-x")) &&
+				(nth(3, cur) == 0) &&
+				(nth(1, prev) == nth(2, cur)) &&
+				((nth(1, cur) == nth(2, cur)) || (nth(2, cur) == 17)) &&
+				(nth(1, cur) >= 19) &&
+				(nth(1, cur) <= 28)) ||
+			(alEq(cop, alSym("ldr-d")) &&
+				(nth(3, cur) == 0) &&
+				(nth(2, cur) == 17) &&
+				(nth(1, prev) == 17) &&
+				(nth(1, cur) >= 8) &&
+				(nth(1, cur) <= 15))))
+}
+
+// Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`.
 // local
 func xaBeA64PeepEpiTake(revPref any, acc any, n any) any {
-	if ((revPref == nil) || (n >= 12) || (!alTruthy(xaBeA64PeepEpiOpP(alHead(revPref))))) {
+	if ((revPref == nil) || (n >= 20)) {
 		return []any{n, acc, revPref}
-	} else {
+	} else if alTruthy(xaBeA64PeepEpiOpP(alHead(revPref))) {
 		return xaBeA64PeepEpiTake(alTail(revPref), alCons(alHead(revPref), acc), alWrap((n + 1)))
+	} else if ((n <= 18) &&
+		pairp(alTail(revPref)) &&
+		alTruthy(xaBeA64PeepEpiDeepPairP(alHead(alTail(revPref)), alHead(revPref)))) {
+		return xaBeA64PeepEpiTake(
+			alTail(alTail(revPref)),
+			alCons(alHead(alTail(revPref)), alCons(alHead(revPref), acc)),
+			alWrap((n + 2)),
+		)
+	} else {
+		return []any{n, acc, revPref}
 	}
 }
 

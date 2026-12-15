@@ -183,9 +183,9 @@ private fun xaBeWasmDietGcHooks(usesSyms: Any?, rtSet: Any?, compactP: Any?): An
             "rt_w1s_sbin_sweep",
             listOf(listOf("tc", "i64")),
             "->",
-            null,
+            listOf("i64"),
             listOf("attrs", "noguard"),
-            listOf("ret")
+            listOf("ret", 0L)
         ),
         listOf(
             "routine",

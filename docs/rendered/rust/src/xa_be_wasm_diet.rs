@@ -211,9 +211,9 @@ fn xa_be_wasm_diet_gc_hooks(uses_syms: Val, rt_set: Val, compact_p: Val) -> Val 
         "rt_w1s_sbin_sweep",
         vec![vec![sym("tc"), sym("i64")]],
         sym("->"),
-        None,
+        vec![sym("i64")],
         vec![sym("attrs"), sym("noguard")],
-        vec![sym("ret")]
+        vec![sym("ret"), 0]
     ], vec![
         sym("routine"),
         "rt_w1s_slab_pool_op",

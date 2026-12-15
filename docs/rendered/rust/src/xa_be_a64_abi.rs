@@ -2662,11 +2662,12 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
                 0
             )
         } else if ((c2 == 97) && (opstr == "l.alloc")) {
-            let cold_const_p = xa_be_a64_alloc_const_fast_p(raw_args);
-            let clobbers = (if al_truthy(&(cold_const_p)) { None } else { vec!["x0", "x1"] });
+            let dir_p = xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "alloc-direct");
+            let cold_const_p = (if (!al_truthy(&(dir_p))) { xa_be_a64_alloc_const_fast_p(raw_args) } else { None });
+            let clobbers = (if al_truthy(&(dir_p)) { all_caller_clobs } else { (if al_truthy(&(cold_const_p)) { None } else { vec!["x0", "x1"] }) });
             let uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None);
             let defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);
-            xa_air_ra_mk_minst(opstr, uses, defs, clobbers, 257)
+            xa_air_ra_mk_minst(opstr, uses, defs, clobbers, (if al_truthy(&(dir_p)) { 1 } else { 257 }))
         } else if ((c2 == 97) && (opstr == "l.alloc.fill")) {
             let uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None);
             let defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);

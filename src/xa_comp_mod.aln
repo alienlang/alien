@@ -1390,32 +1390,26 @@
          (aliases (car r)))
     (if (fx= (map-len aliases) 0) fwd (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
 
-;; Assemble user data, optionally pooling native constants and appending the native backtrace extension.
-;; Build user `.data` with optional constant pooling, compact `BTBL2`, and `live-m` filtering of unreferenced `def-` closures.
+;; Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+(def- xa-emit-user-data-prefix (mod pool-p)
+  (let* ((rbigs (reverse (xa-cmod-xcmbigord mod))) (rsyms (reverse (xa-cmod-xcmsymord mod)))
+         (d0 (xa-asm nil (label "xa_user_globals_start") (label "xa_const_globals_start")))
+         (d4 (->> d0 (xa-emit-data-bigslots rbigs mod)
+                (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod)) mod) (xa-emit-data-symslots rsyms mod)))
+         (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod
+                (xa-asm d4 (label "xa_const_globals_end") (label "xa_mut_globals_start"))))
+         (d5 (xa-asm d4d (label "xa_mut_globals_end") (label "xa_user_globals_end"))))
+    (->> d5 (xa-emit-data-symstrs rsyms mod) (xa-emit-data-bigstrs rbigs mod)
+      (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod)
+      (xa-rev-prepend (if pool-p (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) (reverse (xa-cmod-xcmdata mod)))))))
+
+;; Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
 (def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
-  (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
-         (rsyms (reverse (xa-cmod-xcmsymord mod)))
-         (exps (xa-host-export-names-for mod))
+  (let* ((exps (xa-host-export-names-for mod))
          (exp-m (if (null live-m) nil (xa-str-list-to-sb exps (map))))
-         (d0 (xa-asm nil (label "xa_user_globals_start")))
-         (d1 (xa-asm d0 (label "xa_const_globals_start")))
-         (d2 (xa-emit-data-bigslots rbigs mod d1))
-         (d3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod)) mod d2))
-         (d4 (xa-emit-data-symslots rsyms mod d3))
-         (d4b (xa-asm d4 (label "xa_const_globals_end")))
-         (d4c (xa-asm d4b (label "xa_mut_globals_start")))
-         (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod d4c))
-         (d4e (xa-asm d4d (label "xa_mut_globals_end")))
-         (d5 (xa-asm d4e (label "xa_user_globals_end")))
-         (d6 (xa-emit-data-symstrs rsyms mod d5))
-         (d7 (xa-emit-data-bigstrs rbigs mod d6))
-         (d8 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod d7))
-         (d8b (xa-rev-prepend
-                (if pool-p (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) (reverse (xa-cmod-xcmdata mod)))
-                d8))
+         (d8b (xa-emit-user-data-prefix mod pool-p))
          (d9 (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
-         (d10 (xa-asm d9 (label "xa_exports_table")))
-         (d11 (xa-emit-data-exports-body exps mod d10))
+         (d11 (xa-emit-data-exports-body exps mod (xa-asm d9 (label "xa_exports_table"))))
          (d12 (if btbl-p (xa-emit-data-btbl mod d11) (xa-emit-exports-term-onto d11))))
     (->> d12 (xa-emit-data-prof-table mod) reverse)))
 
@@ -1528,68 +1522,48 @@
 (def xa-filter-xcmdata-live (xcmdata kept-flbls)
   (if (null kept-flbls) xcmdata (xa-filter-xcmdata-bclo-fwd (reverse xcmdata) kept-flbls nil)))
 
-;; Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
-;; while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
-(def xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
+;; Keep only export names whose `xclo_<id>` is live in `live-m` (for `rt_clo_name` without `rt_find_export`).
+(def- xa-filter-live-clo-exps (names mod live-m acc)
+  (if (null names) (reverse acc)
+    (let* ((nm (car names)) (frec (cdr (xa-sb-get nm (xa-cmod-xcmfuns mod)))))
+      (xa-filter-live-clo-exps (cdr names) mod live-m
+        (if (xa-sb-has-p (xa-clo-lbl-of (car frec) nm mod) live-m) (cons nm acc) acc)))))
+
+;; Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL2`.
+;; Without `rt_find_export`, drops unreachable export entries; with `btbl-p = nil` (`--lib -Os` without `-g`),
+;; emits only the 24B zero terminator for `xa_exports_table` (omitting `BTBL2` and dead `xen_*` strings).
+(def xa-build-user-data-shaken-fns-opts (mod live-m kept-fns kept-flbls btbl-p)
   (let* ((xdat (xa-filter-xcmdata-live (xa-cmod-xcmdata mod) kept-flbls))
          (mod2 (if (null kept-flbls) mod (xa-cmod-upd mod :data xdat))))
     (cond
-      ((or (null live-m) (not (xa-sb-has-p "xa_exports_table" live-m)))
-       (xa-build-user-data-shaken mod2 live-m))
-      ((null kept-fns)
-       (xa-build-user-data-opts mod2 t t))
+      ((or (null live-m) (not (xa-sb-has-p "xa_exports_table" live-m))) (xa-build-user-data-shaken mod2 live-m))
+      ((null kept-fns) (xa-build-user-data-opts mod2 t t))
       (t
        (let* ((kept-ord (xa-filter-kept-fnames (xa-cmod-xcmfunord mod2) kept-fns nil))
-              (kept-exps (xa-filter-kept-fnames (xa-host-export-names-for mod2) kept-fns nil))
-              (xen-set (xa-build-xen-set kept-ord mod2 (map)))
-              (rbigs (reverse (xa-cmod-xcmbigord mod2)))
-              (rsyms (reverse (xa-cmod-xcmsymord mod2)))
-              (d0 (xa-asm nil (label "xa_user_globals_start")))
-              (d1 (xa-asm d0 (label "xa_const_globals_start")))
-              (d2 (xa-emit-data-bigslots rbigs mod2 d1))
-              (d3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod2)) mod2 d2))
-              (d4 (xa-emit-data-symslots rsyms mod2 d3))
-              (d4b (xa-asm d4 (label "xa_const_globals_end")))
-              (d4c (xa-asm d4b (label "xa_mut_globals_start")))
-              (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod2)) mod2 d4c))
-              (d4e (xa-asm d4d (label "xa_mut_globals_end")))
-              (d5 (xa-asm d4e (label "xa_user_globals_end")))
-              (d6 (xa-emit-data-symstrs rsyms mod2 d5))
-              (d7 (xa-emit-data-bigstrs rbigs mod2 d6))
-              (d8 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod2)) mod2 d7))
-              (d8b (xa-rev-prepend (xa-air-pool-raw-data xdat) d8))
-              (exp-m (xa-str-list-to-sb kept-exps (map)))
-              (d9 (xa-emit-data-fnclos-sel kept-ord mod2 exp-m live-m d8b))
-              (d10 (xa-asm d9 (label "xa_exports_table")))
-              (d11 (xa-emit-data-exports-body kept-exps mod2 d10))
-              (d12 (->> d11
-                     xa-emit-exports-btbl2-term-onto
-                     (xa-emit-data-btbl2-body kept-ord mod2)
-                     (xa-emit-data-lam-btbl2-fwd (reverse xdat) mod2 xen-set)
-                     xa-emit-btbl2-end-onto))
-              (d13 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12)))
-         (reverse d13))))))
+              (find-p (xa-sb-has-p "rt_find_export" live-m)) (keep-bt (or find-p btbl-p))
+              (kept-exps0 (xa-filter-kept-fnames (xa-host-export-names-for mod2) kept-fns nil))
+              (kept-exps (cond (find-p kept-exps0) (keep-bt (xa-filter-live-clo-exps kept-exps0 mod2 live-m nil)) (t nil)))
+              (xen-set (if keep-bt (xa-build-xen-set kept-ord mod2 (map)) (map)))
+              (d8b (xa-emit-user-data-prefix mod2 t))
+              (d9 (if keep-bt
+                    (xa-emit-data-fnclos-sel kept-ord mod2 (xa-str-list-to-sb kept-exps (map)) live-m d8b)
+                    (xa-emit-data-fnclos-live kept-ord mod2 live-m d8b)))
+              (d11 (xa-emit-data-exports-body kept-exps mod2 (xa-asm d9 (label "xa_exports_table"))))
+              (d12 (if keep-bt
+                     (->> d11 xa-emit-exports-btbl2-term-onto (xa-emit-data-btbl2-body kept-ord mod2)
+                       (xa-emit-data-lam-btbl2-fwd (reverse xdat) mod2 xen-set) xa-emit-btbl2-end-onto)
+                     (xa-emit-exports-term-onto d11))))
+         (reverse (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12)))))))
+
+;; Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
+(def xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
+  (xa-build-user-data-shaken-fns-opts mod live-m kept-fns kept-flbls t))
 
 ;; Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 (def xa-build-user-data-shaken (mod live-m)
   (if (or (null live-m) (xa-sb-has-p "xa_exports_table" live-m))
     (xa-build-user-data-opts mod t t)
-    (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
-           (rsyms (reverse (xa-cmod-xcmsymord mod)))
-           (d0 (xa-asm nil (label "xa_user_globals_start")))
-           (d1 (xa-asm d0 (label "xa_const_globals_start")))
-           (d2 (xa-emit-data-bigslots rbigs mod d1))
-           (d3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod)) mod d2))
-           (d4 (xa-emit-data-symslots rsyms mod d3))
-           (d4b (xa-asm d4 (label "xa_const_globals_end")))
-           (d4c (xa-asm d4b (label "xa_mut_globals_start")))
-           (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod d4c))
-           (d4e (xa-asm d4d (label "xa_mut_globals_end")))
-           (d5 (xa-asm d4e (label "xa_user_globals_end")))
-           (d6 (xa-emit-data-symstrs rsyms mod d5))
-           (d7 (xa-emit-data-bigstrs rbigs mod d6))
-           (d8 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod d7))
-           (d8b (xa-rev-prepend (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) d8))
+    (let* ((d8b (xa-emit-user-data-prefix mod t))
            (d9 (xa-emit-data-fnclos-live (xa-cmod-xcmfunord mod) mod live-m d8b))
            (d10 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod d9) d9)))
       (reverse d10))))

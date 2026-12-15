@@ -3675,7 +3675,12 @@ fn xa_air_rt_pal_ffi_handles_rw() -> Val {
                                     ],
                                     vec![sym("meta"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 8]]
                                 ],
-                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, vec![None]],
+                                vec![
+                                    sym("let"),
+                                    vec![vec![sym("prev"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]]],
+                                    vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, vec![None]],
+                                    vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                ],
                                 vec![
                                     sym("store"),
                                     sym("i64"),
@@ -4002,7 +4007,18 @@ fn xa_air_rt_pal_ffi_handles_rw() -> Val {
                                     ]
                                 ]
                             ],
-                            vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("prev"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]]],
+                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                                vec![
+                                    sym("call-void"),
+                                    "rt_lib_drop_idle_if_ten",
+                                    sym("tc"),
+                                    sym("prev"),
+                                    vec![sym("val->i64"), sym("v")]
+                                ]
+                            ],
                             vec![sym("ret"), vec![sym("fix-word"), 8]]
                         ]
                     ]
@@ -4204,7 +4220,18 @@ fn xa_air_rt_pal_ffi_handles_ctl() -> Val {
                                     ]
                                 ]
                             ],
-                            vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("prev"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]]],
+                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, sym("v")],
+                                vec![
+                                    sym("call-void"),
+                                    "rt_lib_drop_idle_if_ten",
+                                    sym("tc"),
+                                    sym("prev"),
+                                    vec![sym("val->i64"), sym("v")]
+                                ]
+                            ],
                             vec![
                                 sym("store"),
                                 sym("i64"),
@@ -4302,7 +4329,12 @@ fn xa_air_rt_pal_ffi_handles_ctl() -> Val {
                                 ],
                                 vec![sym("ret"), vec![sym("fix-word"), 0]]
                             ],
-                            vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, vec![None]],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("prev"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]]],
+                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, vec![None]],
+                                vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                            ],
                             vec![
                                 sym("store"),
                                 sym("i64"),
@@ -4412,7 +4444,12 @@ fn xa_air_rt_pal_ffi_handles_ctl() -> Val {
                                 ],
                                 vec![sym("ret"), vec![sym("fix-word"), 0]]
                             ],
-                            vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, vec![None]],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("prev"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]]],
+                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("sb")], 0, vec![None]],
+                                vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                            ],
                             vec![
                                 sym("store"),
                                 sym("i64"),

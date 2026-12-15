@@ -2673,11 +2673,26 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		if ((c2 == 99) && alEqual(opstr, "l.clo.self")) {
 			return xaAirRaMkMinst(opstr, xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil), nil, nil, 0)
 		} else if ((c2 == 97) && alEqual(opstr, "l.alloc")) {
-			coldConstP := xaBeA64AllocConstFastP(rawArgs)
-			clobbers := func() any { if alTruthy(coldConstP) { return nil }; return []any{"x0", "x1"} }()
+			dirP := xaBeA64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct")
+			coldConstP := alAnd((!alTruthy(dirP)), func() any { return xaBeA64AllocConstFastP(rawArgs) })
+			clobbers := func() any {
+				if alTruthy(dirP) {
+					return allCallerClobs
+				} else if alTruthy(coldConstP) {
+					return nil
+				} else {
+					return []any{"x0", "x1"}
+				}
+			}()
 			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
 			defs := xaBeA64MirPlainDefs(defVids, vrepM)
-			return xaAirRaMkMinst(opstr, uses, defs, clobbers, 257)
+			return xaAirRaMkMinst(
+				opstr,
+				uses,
+				defs,
+				clobbers,
+				func() any { if alTruthy(dirP) { return 1 }; return 257 }(),
+			)
 		} else if ((c2 == 97) && alEqual(opstr, "l.alloc.fill")) {
 			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
 			defs := xaBeA64MirPlainDefs(defVids, vrepM)

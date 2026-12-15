@@ -1598,29 +1598,35 @@
              (xa-be-a64-peep-fold-dead-fp-init r1b (cons (list 'stp-off rt1n rt2n 29 q) acc)))))
         (t (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc)))))))
 
-;; True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores,
-;; `mov sp, x29`, `ldp x29, x30, [sp], #16`, or `add sp, sp, #imm`) eligible for suffix-aware tail-merging.
+;; True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
 (def- xa-be-a64-peep-epi-op-p (ins)
   (let ((op (car ins)))
-    (or (equal ins '(mov-rr 31 29))
-        (equal ins '(ldp-post 29 30 31 2))
-        (and (eq op 'ldp-off) (fx= (nth 3 ins) 29)
-             (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 28)
-             (fx>= (nth 2 ins) 19) (fx<= (nth 2 ins) 28))
-        (and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fx= (nth 2 ins) 29)
+    (or (equal ins '(mov-rr 31 29)) (equal ins '(ldp-post 29 30 31 2))
+        (and (eq op 'ldp-off) (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31))
+             (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 28) (fx>= (nth 2 ins) 19) (fx<= (nth 2 ins) 28))
+        (and (or (eq op 'ldur-x) (eq op 'ldr-x)) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31))
              (fx>= (nth 1 ins) 19) (fx<= (nth 1 ins) 28))
-        (and (eq op 'ldp-d-off) (fx= (nth 3 ins) 29)
-             (fx>= (nth 1 ins) 8) (fx<= (nth 1 ins) 15)
-             (fx>= (nth 2 ins) 8) (fx<= (nth 2 ins) 15))
-        (and (or (eq op 'ldur-d) (eq op 'ldr-d)) (fx= (nth 2 ins) 29)
+        (and (eq op 'ldp-d-off) (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31))
+             (fx>= (nth 1 ins) 8) (fx<= (nth 1 ins) 15) (fx>= (nth 2 ins) 8) (fx<= (nth 2 ins) 15))
+        (and (or (eq op 'ldur-d) (eq op 'ldr-d)) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31))
              (fx>= (nth 1 ins) 8) (fx<= (nth 1 ins) 15))
         (and (eq op 'add-i) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31)))))
 
-;; Extract pure framed-epilogue core immediately before `term` from reversed prefix `rev-pref`.
+;; True when `(prev, cur)` is an atomic deep-frame callee-save restore pair (`sub r, x29, #off; ldr r/d, [r]`).
+(def- xa-be-a64-peep-epi-deep-pair-p (prev cur)
+  (let ((pop (car prev)) (cop (car cur)))
+    (and (or (eq pop 'sub-i) (eq pop 'sub-i12)) (fx= (nth 2 prev) 29)
+         (or (and (eq cop 'ldr-x) (fx= (nth 3 cur) 0) (fx= (nth 1 prev) (nth 2 cur))
+                  (or (fx= (nth 1 cur) (nth 2 cur)) (fx= (nth 2 cur) 17)) (fx>= (nth 1 cur) 19) (fx<= (nth 1 cur) 28))
+             (and (eq cop 'ldr-d) (fx= (nth 3 cur) 0) (fx= (nth 2 cur) 17) (fx= (nth 1 prev) 17) (fx>= (nth 1 cur) 8) (fx<= (nth 1 cur) 15))))))
+
+;; Peel up to 20 trailing framed-epilogue restore/teardown instructions (including atomic deep-frame pairs) off `rev-pref`.
 (def- xa-be-a64-peep-epi-take (rev-pref acc n)
-  (if (or (null rev-pref) (fx>= n 12) (not (xa-be-a64-peep-epi-op-p (car rev-pref))))
-    (list n acc rev-pref)
-    (xa-be-a64-peep-epi-take (cdr rev-pref) (cons (car rev-pref) acc) (fx+ n 1))))
+  (cond ((or (null rev-pref) (fx>= n 20)) (list n acc rev-pref))
+        ((xa-be-a64-peep-epi-op-p (car rev-pref)) (xa-be-a64-peep-epi-take (cdr rev-pref) (cons (car rev-pref) acc) (fx+ n 1)))
+        ((and (fx<= n 18) (pairp (cdr rev-pref)) (xa-be-a64-peep-epi-deep-pair-p (cadr rev-pref) (car rev-pref)))
+         (xa-be-a64-peep-epi-take (cddr rev-pref) (cons (cadr rev-pref) (cons (car rev-pref) acc)) (fx+ n 2)))
+        (t (list n acc rev-pref))))
 
 ;; True when `ins` is a tail-mergeable return or external tail-call terminator.
 (def- xa-be-a64-peep-epi-term-p (ins)

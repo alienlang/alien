@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 197 fns, 0 structs | 22 effectful]
+// [Alien pure view (js) | 198 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1695,6 +1695,15 @@ function xaObjLmodOptSizeP(lmod) {
   return (pairp(fns) ? xaAirVHasAttrP(xaAirFnAttrs(head(fns)), "opt-size") : null);
 }
 
+/** True when `BTBL2` backtrace metadata should be emitted (omitted only for stripped `--lib -Os` without `-g`). */
+// local
+function xaObjKeepBtblP(libP, lmod, cmod, td) {
+  return al_bool((!(al_truthy(libP) &&
+    al_truthy(xaObjLmodOptSizeP(lmod)) &&
+    (xaCmodXcmdbg(cmod) === null) &&
+    (((pairp(td) && (!al_truthy(xaTgtWasmP(td)))) ? nth(8n, td) : null) === null))));
+}
+
 /** Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names. */
 // local
 function xaObjLifeNamesOpt(libPfx, ebP) {
@@ -1708,7 +1717,7 @@ function xaObjLifeNamesOpt(libPfx, ebP) {
 /** Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines. */
 // local
 /** @caps (!fs-ro !try) */
-function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP) {
+function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, btblP) {
   const _chkChain = (
     al_equal(xaAirRtTargetChain("x86-64"), cons("static", xaAirRtTargetChain("x86-64-linux")))
       ? null
@@ -1738,7 +1747,7 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
     const __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7);
     return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8);
   })();
-  const udata0 = xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls);
+  const udata0 = xaBuildUserDataShakenFnsOpts(modf, codeRefs, keptFns, keptFlbls, btblP);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
   const preRefs = xaObjX64CollectRefLbls(udata, codeRefs);
   const trampBase = xaObjX64TrampsShaken(null, null, null, (al_truthy(libP) ? libP : hasFfi), null, xaSbHasP("rt_gc_run", keptM), xaRtFfiBmi2NeededP(keptM), preRefs, null);
@@ -1926,7 +1935,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       (!al_truthy(usesJitP)) &&
       ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")) &&
       al_truthy(xaAirM4bTmplHaveP()))) {
-      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP);
+      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc));
     } else {
       const rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, null, linkMode);
       const rtMod = head(rtPr);
@@ -1967,7 +1976,13 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       );
       const udata0 = (
         (!(codeRefsNt === null))
-          ? xaBuildUserDataShakenFns(modf, codeRefsNt, keptFns, keptFlbls)
+          ? xaBuildUserDataShakenFnsOpts(
+            modf,
+            codeRefsNt,
+            keptFns,
+            keptFlbls,
+            xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc)
+          )
           : xaAirM4bUserDataQs(modf, qsData)
       );
       const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
@@ -2354,7 +2369,16 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
           return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_5);
         })()
     );
-    const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls), null);
+    const udata0 = xaBeA64X86dataToA64Loop(
+      xaBuildUserDataShakenFnsOpts(
+        modf,
+        codeRefs,
+        keptFns,
+        keptFlbls,
+        xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc)
+      ),
+      null
+    );
     const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
     const preRefs = (al_truthy(usesJitP) ? null : xaObjA64CollectRefLbls(udata, codeRefs));
     const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", preRefs));

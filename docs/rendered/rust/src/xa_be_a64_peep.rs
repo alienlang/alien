@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1615,6 +1615,185 @@ fn xa_be_a64_hc_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, block
                     let npv = xa_be_a64_hc_append_pre(pv, al_vec_ref(blocks, pre), pins);
                     xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, id1, true)
                 }
+            }
+        }
+    }
+}
+
+/// True when `ins` is a non-batched, constant-size `l.alloc` eligible for `-Os` direct `bl rt_alloc`.
+// local
+fn xa_be_a64_os_da_inst_p(ins: Val) -> Val {
+    if (xa_be_a64_op_str(xa_air_inst_op(ins)) == "l.alloc") {
+        {
+            let at = xa_air_inst_attrs(ins);
+            if (!(al_truthy(&(xa_be_a64_attr_flag_p(at, "alloc-batch-member"))))) {
+                if (xa_air_v_get_attr(at, "alloc-batch-total")).is_none() {
+                    if (!(al_truthy(&(xa_be_a64_attr_flag_p(at, "alloc-direct"))))) {
+                        xa_be_a64_alloc_const_fast_p(xa_air_inst_args(ins))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+// local
+fn xa_be_a64_os_da_irred_s(ss: Val, b: Val, rb: Val, rn: Val, idom: Val) -> Val {
+    if ss.is_none() {
+        None
+    } else if al_truthy(&({
+        let rs = rn.get(head(ss));
+        ((!rs.is_none()) && ((rs <= rb) && (!(al_truthy(&(xa_air_v_dom_p(head(ss), b, idom)))))))
+    })) {
+        true
+    } else {
+        xa_be_a64_os_da_irred_s(tail(ss), b, rb, rn, idom)
+    }
+}
+
+/// True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
+// local
+fn xa_be_a64_os_da_irred_p(rpo: Val, blks: Val, blkidx: Val, rn: Val, idom: Val) -> Val {
+    if rpo.is_none() {
+        None
+    } else if al_truthy(&(xa_be_a64_os_da_irred_s(xa_air_opt_blk_succs_opt(al_vec_ref(blks, head(rpo)), blkidx, None), head(rpo), rn.get(head(rpo)), rn, idom))) {
+        true
+    } else {
+        xa_be_a64_os_da_irred_p(tail(rpo), blks, blkidx, rn, idom)
+    }
+}
+
+/// Insert all keys `ks` into loop-membership map `acc`.
+// local
+fn xa_be_a64_os_da_union(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_be_a64_os_da_union(tail(ks), map_put(acc, head(ks), true))
+    }
+}
+
+/// Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
+// local
+fn xa_be_a64_os_da_loop_set(hdrs: Val, hm: Val, preds_m: Val, rn: Val, acc: Val) -> Val {
+    if hdrs.is_none() {
+        acc
+    } else {
+        let body = xa_air_opt_licm_body_wl(hm.get(head(hdrs)), map_put(HashMap::new(), head(hdrs), true), preds_m, rn);
+        xa_be_a64_os_da_loop_set(tail(hdrs), hm, preds_m, rn, xa_be_a64_os_da_union(map_keys(body), acc))
+    }
+}
+
+/// Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
+// local
+fn xa_be_a64_os_da_rw_iv(iv: Val, i: i64, n: i64, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let ins = al_vec_ref(iv, i);
+        if al_truthy(&(xa_be_a64_os_da_inst_p(ins))) {
+            xa_be_a64_os_da_rw_iv(iv, al_wrap((i + 1)), n, cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    xa_air_inst_op(ins),
+                    xa_air_inst_args(ins),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_opt_attrs_set(xa_air_inst_attrs(ins), "alloc-direct", true)
+                ),
+                acc
+            ), true)
+        } else {
+            xa_be_a64_os_da_rw_iv(iv, al_wrap((i + 1)), n, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Rewrite all non-loop blocks (those absent from `lset`); return `nil` if no instruction changed.
+// local
+fn xa_be_a64_os_da_rw_blks(blks: Val, i: i64, nb: i64, lset: Val, acc: Val, chg: Val) -> Val {
+    if (i >= nb) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let blk = al_vec_ref(blks, i);
+        let iv = xa_air_blk_insts(blk);
+        let niv = (if lset.contains_key(i) { None } else { xa_be_a64_os_da_rw_iv(iv, 0, iv.len(), None, None) });
+        xa_be_a64_os_da_rw_blks(blks, al_wrap((i + 1)), nb, lset, cons(
+            if niv.is_none() {
+                blk
+            } else {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    niv,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            },
+            acc
+        ), (if al_truthy(&(chg)) { chg } else { (!niv.is_none()) }))
+    }
+}
+
+/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+pub fn xa_be_a64_mark_os_direct_allocs(fn_: Val) -> Val {
+    let at = xa_air_fn_attrs(fn_);
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    let blkidx = xa_air_fn_blkidx(fn_);
+    if ((nb <= 0) ||
+        blkidx.is_none() ||
+        (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size"))))) ||
+        al_truthy(&(xa_air_v_has_attr_p(at, "isr")))) {
+        fn_
+    } else {
+        let lset = if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) {
+            HashMap::new()
+        } else {
+            if (al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
+                    al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
+                None
+            } else {
+                {
+                    let pri = xa_air_opt_blks_pri(blocks, blkidx);
+                    let rpo = nth(1, pri);
+                    let idom = nth(2, pri);
+                    let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
+                    let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
+                    if al_truthy(&(xa_be_a64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
+                        None
+                    } else {
+                        xa_be_a64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, HashMap::new())
+                    }
+                }
+            }
+        };
+        if lset.is_none() {
+            fn_
+        } else {
+            let nblks = xa_be_a64_os_da_rw_blks(blocks, 0, nb, lset, None, None);
+            if nblks.is_none() {
+                fn_
+            } else {
+                xa_air_opt_rebuild_fn(fn_, nblks)
             }
         }
     }
