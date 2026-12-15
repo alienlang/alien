@@ -359,8 +359,67 @@
          ((eq op 'sqrt) (if (f64< x 0.0) (t/XErr "#NUM!") (t/XNum (f64sqrt x))))
          (t (t/XErr "#NAME?"))))))
 
-  ;; Scale factor 10^d for ROUND.
-  (def- pow10-signed ((d i64)) -> f64 (t/xlsx-f64-pow 10.0 (f64 d)))
+  ;; Exact fixnum power 10^k for 0 <= k <= 17.
+  (def- pow10i ((k i64) (acc i64)) -> i64
+    (if (fx<= k 0) acc (pow10i (fx- k 1) (fx* acc 10))))
+
+  ;; Parse signed decimal exponent in s[i .. n) (after 'e') into a fixnum.
+  (def- exp-int ((s str) (i i64) (n i64) (sign i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) (fx* sign acc))
+      ((fx= (byte s i) 45) (exp-int s (fx+ i 1) n -1 acc))
+      ((fx= (byte s i) 43) (exp-int s (fx+ i 1) n 1 acc))
+      (t (exp-int s (fx+ i 1) n sign (fx+ (fx* acc 10) (fx- (byte s i) 48))))))
+
+  ;; Parse Ryu mantissa s[i .. end) into (values D frac) where mantissa value is D * 10^(-frac).
+  (def- mant-digits ((s str) (i i64) (end i64) (acc i64) (frac i64) (seen-dot bool)) -> (values i64 i64)
+    (if (fx>= i end)
+      (values acc frac)
+      (let ((b (byte s i)))
+        (if (fx= b 46)
+          (mant-digits s (fx+ i 1) end acc frac t)
+          (mant-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)) (if seen-dot (fx+ frac 1) frac) seen-dot)))))
+
+  ;; Excel ROUND on the shortest round-trip decimal |x| = D * 10^E (half away from zero), then one f64 parse.
+  (def- round-dec ((x f64) (d i64)) -> f64
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (s (str ax))
+           (n (len s))
+           (ep (string-find s "e" 0))
+           (mend (if (fx< ep 0) n ep))
+           (ex (if (fx< ep 0) 0 (exp-int s (fx+ ep 1) n 1 0))))
+      (bind (m frac) (mant-digits s 0 mend 0 0 nil)
+        (let ((k (fx- (fx- 0 d) (fx- ex frac))))
+          (cond
+            ((fx<= k 0) x)
+            ((fx> k 17) 0.0)
+            (t (let* ((p10 (pow10i k 1))
+                      (q0 (fx/ m p10))
+                      (rem (fx- m (fx* q0 p10)))
+                      (q (if (fx>= rem (fxshr p10 1)) (fx+ q0 1) q0)))
+                 (if (fx= q 0)
+                   0.0
+                   (let ((mag (f64 (cat (str q) "e" (str (fx- 0 d))))))
+                     (if neg (f64- 0.0 mag) mag))))))))))
+
+  ;; Fast binary64 ROUND path for |d| <= 22 when scaled p < 2^52 is farther than 4.0e-16 * p from 0.5, else round-dec.
+  (def- round-fast ((x f64) (d i64)) -> f64
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (sc (t/xlsx-f64-pow 10.0 (f64 (if (fx>= d 0) d (fx- 0 d)))))
+           (p (if (fx>= d 0) (f64* ax sc) (f64/ ax sc))))
+      (if (f64< p 4503599627370496.0)
+        (let* ((fl (f64 (f64->int p)))
+               (fr (f64- p fl)))
+          (if (f64> (t/xlsx-f64-abs (f64- fr 0.5)) (f64* 4.0e-16 p))
+            (let ((k (if (f64< fr 0.5) fl (f64+ fl 1.0))))
+              (if (f64= k 0.0)
+                0.0
+                (let ((r (if (fx>= d 0) (f64/ k sc) (f64* k sc))))
+                  (if neg (f64- 0.0 r) r))))
+            (round-dec x d)))
+        (round-dec x d))))
 
   ;; Apply binary math function (ROUND, FLOOR, CEILING, POWER, MOD) to two evaluated arguments.
   (def- apply-math-2 ((v1 t/XlsxCellVal) (v2 t/XlsxCellVal) (op sym)) -> t/XlsxCellVal
@@ -376,13 +435,14 @@
                ((r/Err e) (t/XErr e))
                ((r/Ok d)
                 (cond
-                  ((fx> d 300) (t/XNum x))
-                  ((fx< d -300) (t/XNum 0.0))
-                  ((fx>= d 0)
-                   (let* ((sc (pow10-signed d)) (r (f64/ (t/xlsx-f64-round-away (f64* x sc)) sc)))
-                     (if (t/xlsx-f64-finite? r) (t/XNum r) (t/XNum x))))
-                  (t (let* ((sc (pow10-signed (fx- 0 d))) (r (f64* (t/xlsx-f64-round-away (f64/ x sc)) sc)))
-                       (if (t/xlsx-f64-finite? r) (t/XNum r) (t/XErr "#NUM!"))))))))
+                  ((fx> d 324) (t/XNum x))
+                  ((fx< d -308) (t/XNum 0.0))
+                  ((f64= x 0.0) (t/XNum 0.0))
+                  (t (let ((r (if (and (fx<= d 22) (fx>= d -22)) (round-fast x d) (round-dec x d))))
+                       (cond
+                         ((t/xlsx-f64-finite? r) (t/XNum r))
+                         ((fx>= d 0) (t/XNum x))
+                         (t (t/XErr "#NUM!")))))))))
             ((eq op 'floor)
              (cond
                ((f64= y 0.0) (if (f64= x 0.0) (t/XNum 0.0) (t/XErr "#DIV/0!")))

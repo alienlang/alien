@@ -461,14 +461,111 @@
                 (r/ok-p (xfp/xlsx-parse-formula-ast "Sheet1!A1:sheet1!B2" 32))
                 (r/ok-p (xfp/xlsx-parse-formula-ast "'Sheet 1'!A1:'sheet 1'!B2" 32)))))))
 
-;; Run all 15 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; Regression: POWER negative base with large integer exponents, subnormal negative integer exponents, and extreme ROUND.
+(def- test-power-round-extremes () -> bool (!io !try)
+  (let* ((sh (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-num-cell 1 1 1.0)) nil))
+         (wb (mk-wb (list sh)))
+         (p2-1025 (xt/xlsx-f64-pow 2.0 -1025.0))
+         (p2-1074 (xt/xlsx-f64-pow 2.0 -1074.0))
+         (p10-310 (xt/xlsx-f64-pow 10.0 -310.0))
+         (pm2-1025 (xt/xlsx-f64-pow -2.0 -1025.0))
+         (pm05-odd (xt/xlsx-f64-pow -0.5 2000000001.0))
+         (pm05-even (xt/xlsx-f64-pow -0.5 2000000000.0))
+         (pm2-neg-odd (xt/xlsx-f64-pow -2.0 -9007199254740991.0)))
+    (and
+      (chk "POWER(-1, 1000000001) = -1" (fval-ok? wb "S1" "=POWER(-1,1000000001)" (xt/XNum -1.0)))
+      (chk "POWER(-1, 1000000002) = 1" (fval-ok? wb "S1" "=POWER(-1,1000000002)" (xt/XNum 1.0)))
+      (chk "POWER(-1, -1000000001) = -1" (fval-ok? wb "S1" "=POWER(-1,-1000000001)" (xt/XNum -1.0)))
+      (chk "POWER(-0.5, 1000000001) = 0" (fval-ok? wb "S1" "=POWER(-0.5,1000000001)" (xt/XNum 0.0)))
+      (chk "POWER(-0.5, 2000000001) = -0.0 sign bit"
+           (and (f64= pm05-odd 0.0) (u64= (f64->bits pm05-odd) 9223372036854775808)))
+      (chk "POWER(-0.5, 2000000000) = +0.0 sign bit"
+           (and (f64= pm05-even 0.0) (u64= (f64->bits pm05-even) 0)))
+      (chk "POWER(-2, -(2^53-1)) = -0.0 sign bit"
+           (and (f64= pm2-neg-odd 0.0) (u64= (f64->bits pm2-neg-odd) 9223372036854775808)))
+      (chk "POWER(2, -1025) subnormal exact" (f64= p2-1025 2.7813423231340017e-309))
+      (chk "POWER(2, -1074) min subnormal exact" (f64= p2-1074 4.9406564584124654e-324))
+      (chk "POWER(-2, -1025) negative subnormal" (f64= pm2-1025 -2.7813423231340017e-309))
+      (chk "POWER(10, -310) subnormal non-zero" (and (f64> p10-310 9.99e-311) (f64< p10-310 1.01e-310)))
+      (chk "POWER(-8, 1/3) = #NUM!" (fval-ok? wb "S1" "=POWER(-8,1/3)" (xt/XErr "#NUM!")))
+      (chk "POWER(-0.25, 2.5) = #NUM!" (fval-ok? wb "S1" "=POWER(-0.25,2.5)" (xt/XErr "#NUM!")))
+      (chk "xlsx-f64-round-away direct half-away & 0.5-eps"
+           (and (f64= (xt/xlsx-f64-round-away 0.49999999999999994) 0.0)
+                (f64= (xt/xlsx-f64-round-away -0.49999999999999994) 0.0)
+                (f64= (xt/xlsx-f64-round-away 2.5) 3.0)
+                (f64= (xt/xlsx-f64-round-away -2.5) -3.0)
+                (f64= (xt/xlsx-f64-round-away 4503599627370497.0) 4503599627370497.0)
+                (f64= (xt/xlsx-f64-round-away -4503599627370497.0) -4503599627370497.0)))
+      (chk "ROUND(1E305, -305) = 1E305" (fval-ok? wb "S1" "=ROUND(1E305,-305)" (xt/XNum 1.0e305)))
+      (chk "ROUND(5E307, -308) = 1E308" (fval-ok? wb "S1" "=ROUND(5E307,-308)" (xt/XNum 1.0e308)))
+      (chk "ROUND(1.5E308, -308) overflows to #NUM!" (fval-ok? wb "S1" "=ROUND(1.5E308,-308)" (xt/XErr "#NUM!")))
+      (chk "ROUND(1E308, -309) = 0" (fval-ok? wb "S1" "=ROUND(1E308,-309)" (xt/XNum 0.0)))
+      (chk "ROUND(1.6E-305, 305) = 2E-305 exact"
+           (and (fval-ok? wb "S1" "=ROUND(1.6E-305,305)" (xt/XNum 2.0e-305))
+                (match (xf/xlsx-eval-formula wb "S1" "=ROUND(1.6E-305,305)")
+                  ((r/Ok (xt/XNum v)) (u64= (f64->bits v) (f64->bits 2.0e-305)))
+                  (_ nil))))
+      (chk "ROUND(1.6E-315, 315) = 2E-315 exact" (fval-ok? wb "S1" "=ROUND(1.6E-315,315)" (xt/XNum 2.0e-315)))
+      (chk "ROUND(1.5, 30) = 1.5 exact" (fval-ok? wb "S1" "=ROUND(1.5,30)" (xt/XNum 1.5)))
+      (chk "ROUND(1E-100, 320) = 1E-100 exact" (fval-ok? wb "S1" "=ROUND(1E-100,320)" (xt/XNum 1.0e-100)))
+      (chk "ROUND(1.6E-308, 308) = 2E-308" (fval-ok? wb "S1" "=ROUND(1.6E-308,308)" (xt/XNum 2.0e-308)))
+      (chk "ROUND(1.6E-320, 320) = 2E-320" (fval-ok? wb "S1" "=ROUND(1.6E-320,320)" (xt/XNum 2.0e-320)))
+      (chk "ROUND(5E25, -26) = 1E26" (fval-ok? wb "S1" "=ROUND(5E25,-26)" (xt/XNum 1.0e26)))
+      (chk "ROUND(0.49999999999999994, 0) = 0" (fval-ok? wb "S1" "=ROUND(0.49999999999999994,0)" (xt/XNum 0.0)))
+      (chk "ROUND(-0.49999999999999994, 0) = 0" (fval-ok? wb "S1" "=ROUND(-0.49999999999999994,0)" (xt/XNum 0.0))))))
+
+;; True iff evaluating formula on wb/sheet does not raise and yields XNum with exact IEEE-754 bits equal to exp.
+(def- fbits-ok? ((wb xt/XlsxWorkbook) (sheet str) (form str) (exp f64)) -> bool !try
+  (try-run (lambda () -> bool
+             (match (xf/xlsx-eval-formula wb sheet form)
+               ((r/Ok (xt/XNum v)) (u64= (f64->bits v) (f64->bits exp)))
+               (_ nil)))))
+
+;; Regression: Excel ROUND shortest-decimal half-away-from-zero semantics with exact IEEE-754 bit checks.
+(def- test-round-shortest-decimal () -> bool (!io !try)
+  (let* ((p2m24 (f64/ 1.0 16777216.0))
+         (dmax 1.7976931348623157e308)
+         (sh (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-num-cell 1 1 p2m24) (xw/xlsx-num-cell 2 1 dmax)) nil))
+         (wb (mk-wb (list sh))))
+    (and
+      (chk "ROUND(1.005, 2) = 1.01 exact bits" (fbits-ok? wb "S1" "=ROUND(1.005,2)" 1.01))
+      (chk "ROUND(2.675, 2) = 2.68 exact bits" (fbits-ok? wb "S1" "=ROUND(2.675,2)" 2.68))
+      (chk "ROUND(-2.675, 2) = -2.68 exact bits" (fbits-ok? wb "S1" "=ROUND(-2.675,2)" -2.68))
+      (chk "ROUND(2^-24, 23) = 2^-24 exact bits" (fbits-ok? wb "S1" "=ROUND(A1,23)" p2m24))
+      (chk "ROUND(0.49999999999999994, 19) exact bits"
+           (fbits-ok? wb "S1" "=ROUND(0.49999999999999994,19)" 0.49999999999999994))
+      (chk "ROUND(DBL_MAX, -12) = DBL_MAX exact bits" (fbits-ok? wb "S1" "=ROUND(A2,-12)" dmax))
+      (chk "ROUND(-1.0491767874274904E173, -2) exact bits"
+           (fbits-ok? wb "S1" "=ROUND(-1.0491767874274904E173,-2)" -1.0491767874274904e173))
+      (chk "ROUND(1.8767038898075E-114, 126) = 1.876703889808E-114 exact bits"
+           (fbits-ok? wb "S1" "=ROUND(1.8767038898075E-114,126)" 1.876703889808e-114))
+      (chk "ROUND(-9.635E265, -263) = -9.64E265 exact bits"
+           (fbits-ok? wb "S1" "=ROUND(-9.635E265,-263)" -9.64e265))
+      (chk "ROUND(5E-324, 323) = 1E-323 exact bits" (fbits-ok? wb "S1" "=ROUND(5E-324,323)" 1.0e-323))
+      (chk "ROUND(5.139513363285E22, -11) = 5.13951336329E22 exact bits"
+           (fbits-ok? wb "S1" "=ROUND(5.139513363285E22,-11)" 5.13951336329e22))
+      (chk "ROUND(-2197.2635, 1) = -2197.3 negative fast-path sign"
+           (fbits-ok? wb "S1" "=ROUND(-2197.2635,1)" -2197.3))
+      (chk "ROUND(-2197.23, 1) = -2197.2 negative fast-path down"
+           (fbits-ok? wb "S1" "=ROUND(-2197.23,1)" -2197.2))
+      (chk "ROUND(9.264364085954448E32, -30) = 9.26E32 decimal path |d|>22"
+           (fbits-ok? wb "S1" "=ROUND(9.264364085954448E32,-30)" 9.26e32))
+      (chk "ROUND(50000000000000.016, -14) = 1E14 k=17 exact bits"
+           (fbits-ok? wb "S1" "=ROUND(50000000000000.016,-14)" 1.0e14))
+      (chk "ROUND(-5.0000000000000005E-17, 16) = -1E-16 k=17 cutoff"
+           (fbits-ok? wb "S1" "=ROUND(-5.0000000000000005E-17,16)" -1.0e-16))
+      (chk "ROUND(1E-50, 25) = 0 k>17 cutoff"
+           (fbits-ok? wb "S1" "=ROUND(1E-50,25)" 0.0)))))
+
+;; Run all 17 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
          (r9 (test-m3)) (r10 (test-m4)) (r11 (test-m5)) (r12 (test-m7))
          (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale))
-         (r15 (test-slice-iso-cross-sheet)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15)
+         (r15 (test-slice-iso-cross-sheet)) (r16 (test-power-round-extremes))
+         (r17 (test-round-shortest-decimal)))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 
