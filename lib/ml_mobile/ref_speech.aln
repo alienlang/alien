@@ -307,7 +307,9 @@
   (def ref-reflect-pad ((xs (list f64)) (pad-left i64) (pad-right i64) (zero-r bool)) -> (list f64)
     (let* ((v (list->pvec-f xs (pvec-empty)))
            (n (pvec-len v)))
-      (if (or (fx< n 1) (fx< pad-left 0) (fx< pad-right 0) (fx>= pad-left n) (and (not zero-r) (fx>= pad-right n)))
+      (if (or (fx< n 1) (fx< pad-left 0) (fx< pad-right 0) (fx>= pad-left n)
+              (and (not zero-r) (fx>= pad-right n))
+              (fx> pad-right (fx- (fx- 1152921504606846975 n) pad-left)))
         nil
         (reflect-loop v n pad-left zero-r 0 (fx+ n (fx+ pad-left pad-right)) nil))))
 
@@ -528,9 +530,11 @@
            (tw (if (null twiddles) (fft400-twiddles) twiddles))
            (twr (list->pvec-f (car tw) (pvec-empty)))
            (twi (list->pvec-f (cdr tw) (pvec-empty)))
-           (need (fx+ (fx* (fx- n-frames 1) 160) 400)))
+           (plen (pvec-len pv)))
       (cond
-        ((or (fx< n-frames 1) (fx< (pvec-len pv) need) (not (fx= (pvec-len hv) 400))
+        ((or (fx< n-frames 1) (fx< plen 400)
+             (fx> (fx- n-frames 1) (fx/ (fx- plen 400) 160))
+             (not (fx= (pvec-len hv) 400))
              (not (fx= (pvec-len twr) 400)) (not (fx= (pvec-len twi) 400)))
          (cons (rn/err-arg) nil))
         ((or (not (all-finite-pvec twr 0 400)) (not (all-finite-pvec twi 0 400)))
@@ -586,10 +590,17 @@
   (def- all-finite-mat ((mat (list (list f64)))) -> bool
     (cond ((null mat) t) ((all-finite-list (car mat)) (all-finite-mat (cdr mat))) (t nil)))
 
+  ;; True iff every row of a 2D f64 matrix has exact length want.
+  (def- all-rows-len-p ((mat (list (list f64))) (want i64)) -> bool
+    (cond ((null mat) t) ((fx= (len (car mat)) want) (all-rows-len-p (cdr mat) want)) (t nil)))
+
   ;; Bit-exact Whisper MEL_LOG: 8-partial dot, 1e-10 floor, log10, clamp to global max - 8, (+ 4) * 0.25.
   (def ref-mel-log ((power (list (list f64))) (mel-filters (list (list f64)))) -> (pair i64 (list (list f64)))
     (cond
       ((or (null power) (null mel-filters)) (cons (rn/err-arg) nil))
+      ((let ((nbins (len (car power))))
+         (or (fx<= nbins 0) (not (all-rows-len-p power nbins)) (not (all-rows-len-p mel-filters nbins))))
+       (cons (rn/err-arg) nil))
       ((or (not (all-finite-mat power)) (not (all-finite-mat mel-filters))) (cons (rn/err-nonfinite) nil))
       (t (let* ((mel-min (rn/f32-from-bits 786163455))
                 (p1 (mel-pass1 power mel-filters mel-min nil 0.0 nil)))
@@ -642,7 +653,9 @@
     (let* ((in-len (len x)) (pl (fx+ in-len (fx* 2 pad))))
       (cond
         ((or (fx< c-in 1) (fx< c-out 1) (fx< k-w 1) (fx< stride 1) (fx< in-len 1) (fx< pad 0) (fx> pad 1)
-             (fx< pl k-w) (not (fx= (len w) c-out)) (and (not (null bias)) (not (fx= (len bias) c-out))))
+             (fx< pl k-w) (not (fx= (len w) c-out)) (and (not (null bias)) (not (fx= (len bias) c-out)))
+             (fx> k-w (fx/ 1152921504606846975 c-in))
+             (not (all-rows-len-p x c-in)) (not (all-rows-len-p w (fx* k-w c-in))))
          (cons (rn/err-arg) nil))
         ((or (not (all-finite-mat x)) (not (all-finite-mat w))
              (and (not (null bias)) (not (all-finite-list bias))))
@@ -690,7 +703,8 @@
     (cond
       ((or (fx< hid 1) (not (fx= (len h-prev) hid)) (not (fx= (len c-prev) hid))
            (not (fx= (len w) (fx* 4 hid)))
-           (and (not (null bias)) (not (fx= (len bias) (fx* 4 hid)))))
+           (and (not (null bias)) (not (fx= (len bias) (fx* 4 hid))))
+           (not (all-rows-len-p w (fx+ (len x) hid))))
        (cons (rn/err-arg) (cons nil nil)))
       ((or (not (all-finite-list x)) (not (all-finite-list h-prev)) (not (all-finite-list c-prev))
            (not (all-finite-mat w)) (and (not (null bias)) (not (all-finite-list bias))))

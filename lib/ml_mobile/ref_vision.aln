@@ -10,7 +10,9 @@
 
 (module ml_mobile.ref_vision
   (import ml.num :as num)
+  (import ml_mobile.ampk_check :as ac)
   (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_plan_check :as pc)
   (import ml_mobile.ref_layout :as rl)
   (import ml_mobile.ref_numerics :as rn)
   (import ml_mobile.ref_speech :as rs)
@@ -39,9 +41,13 @@
     (if (or (fx<= s 0) (fx<= w 0) (fx<= h 0))
       (list 0 0 0 0)
       (let* ((clip (fx= arch 8))
-             (fw (if (and clip (fx> w h)) (fx/ (fx* s w) h) s))
-             (fh (if (and clip (fx<= w h)) (fx/ (fx* s h) w) s)))
-        (list fw fh (fx/ (fx- fw s) 2) (fx/ (fx- fh s) 2)))))
+             (sw (if (and clip (fx> w h)) (ad/mul48 s w) 0))
+             (sh (if (and clip (fx<= w h)) (ad/mul48 s h) 0)))
+        (if (or (fx< sw 0) (fx< sh 0))
+          (list 0 0 0 0)
+          (let* ((fw (if (and clip (fx> w h)) (fx/ sw h) s))
+                 (fh (if (and clip (fx<= w h)) (fx/ sh w) s)))
+            (list fw fh (fx/ (fx- fw s) 2) (fx/ (fx- fh s) 2)))))))
 
   ;; Round num / 2^33 half away from zero.
   (def- round33 ((num i64)) -> i64
@@ -77,7 +83,7 @@
   ;; (xmin . Q22 coefficients) of absolute output index o of an n -> bn axis; empty coefficients when the
   ;; tap bound kmax is violated (the executor then fails with AMPK_ERR_BACKEND).
   (def vis-axis-coefs ((n i64) (bn i64) (o i64) (kmax i64)) -> (pair i64 (list i64))
-    (if (or (fx<= n 0) (fx<= bn 0) (fx< o 0) (fx>= o bn) (fx<= kmax 0))
+    (if (or (fx<= n 0) (fx<= bn 0) (fx> n 268435456) (fx> bn 268435456) (fx< o 0) (fx>= o bn) (fx<= kmax 0))
       (cons 0 nil)
       (let* ((sn (if (fx> n bn) n bn))
              (c2 (fx* (fx+ (fx* 2 o) 1) n))
@@ -174,10 +180,13 @@
 
   ;; IMAGE_NORM: RGB_IN (HWC u8) to CHW planar binary32 with the architecture's mean and std.
   (def ref-image-norm ((arch i64) (s i64) (rgb str)) -> (list f64)
-    (let ((n (fx* s s)))
-      (append (norm-plane rgb 0 0 n (norm-mean arch 0) (norm-std arch 0) nil)
-              (append (norm-plane rgb 1 0 n (norm-mean arch 1) (norm-std arch 1) nil)
-                      (norm-plane rgb 2 0 n (norm-mean arch 2) (norm-std arch 2) nil)))))
+    (let* ((n (if (fx> s 0) (ad/mul48 s s) -1))
+           (need (if (fx> n 0) (ad/mul48 3 n) -1)))
+      (if (or (fx<= s 0) (fx< need 0) (fx< (len rgb) need))
+        nil
+        (append (norm-plane rgb 0 0 n (norm-mean arch 0) (norm-std arch 0) nil)
+                (append (norm-plane rgb 1 0 n (norm-mean arch 1) (norm-std arch 1) nil)
+                        (norm-plane rgb 2 0 n (norm-mean arch 2) (norm-std arch 2) nil))))))
 
   ;; Push xs onto a pvec.
   (def- push-all ((v (pvec f64)) (xs (list f64))) -> (pvec f64)
@@ -245,9 +254,16 @@
       (let ((y (rn/r32-div (sum8 (column rows d nil) 0 (zeros8)) nf)))
         (if (num/f64-finite-p y) (mean-cols rows (fx+ d 1) emb nf (cons y acc)) nil))))
 
+  ;; True iff every row in rows has at least emb elements.
+  (def- rows-len-ge-p ((rows (list (list f64))) (emb i64)) -> bool
+    (cond ((null rows) t) ((fx>= (len (car rows)) emb) (rows-len-ge-p (cdr rows) emb)) (t nil)))
+
   ;; POOL mode 1: 8-partial mean over the rows divided by f32(rows), checked finite.
   (def ref-pool-mean ((rows (list (list f64))) (emb i64)) -> (pair i64 (list f64))
-    (let ((r (mean-cols rows 0 emb (f64 (len rows)) nil))) (if (null r) (cons (rn/err-nonfinite) nil) (cons (rn/err-ok) r))))
+    (if (or (null rows) (fx<= emb 0) (not (rows-len-ge-p rows emb)))
+      (cons (rn/err-arg) nil)
+      (let ((r (mean-cols rows 0 emb (f64 (len rows)) nil)))
+        (if (null r) (cons (rn/err-nonfinite) nil) (cons (rn/err-ok) r)))))
 
   ;; Absolute value of a binary32 in an f64 (sign cleared).
   (def- abs32 ((x f64)) -> f64 (rn/f32-from-bits (fxand (rn/f32-bits x) 2147483647)))
@@ -350,9 +366,10 @@
     (let ((i (ad/kind-index p kind 0 (ad/u32 p 12))))
       (if (fx< i 0) (cons 0 0) (cons (ad/u64-at p (ad/slot-off i 8)) (ad/u64-at p (ad/slot-off i 16))))))
 
-  ;; Section bytes of kind.
+  ;; Section bytes of kind, returning empty string when out of bounds.
   (def- sec-bytes ((pkg str) (kind i64)) -> str
-    (let ((s (sec-of (sub pkg 0 1152) kind))) (sub pkg (car s) (fx+ (car s) (cdr s)))))
+    (let* ((s (sec-of (sub pkg 0 1152) kind)) (off (car s)) (sz (cdr s)) (n (len pkg)))
+      (if (or (fx< off 0) (fx< sz 0) (fx> off n) (fx> sz (fx- n off))) "" (sub pkg off (fx+ off sz)))))
 
   ;; Parse the sections the interpreter reads.
   (def- vpkg-of ((pkg str)) -> VPkg
@@ -650,22 +667,48 @@
   (def- all-finite-p ((xs (list f64))) -> bool
     (cond ((null xs) t) ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs))) (t nil)))
 
+  ;; True when pkg passes both structural package validation and full PLAN/MEMPLAN validation.
+  (def- pkg-valid-p ((pkg str)) -> bool
+    (if (or (fx< (len pkg) 1152) (not (ac/v-ok-p (ac/check-package pkg nil))))
+      nil
+      (let ((k (vpkg-of pkg)))
+        (ac/v-ok-p (pc/check-plan-full (vpkg-p k) (vpkg-ts k) (vpkg-pl k) (vpkg-mp k))))))
+
   ;; Run a package's IMAGE_ENCODE program on RGB_IN bytes: (rc . the EMBEDDING_OUT values), with the executor's
-  ;; final finiteness check (rc 4 = unsupported op or missing program, 5 = non-finite, 6 = range).
+  ;; final finiteness check (rc 1 = bad args/invalid package, 4 = unsupported op or missing program, 5 = non-finite, 6 = range).
   (def ref-image-encode ((pkg str) (rgb-in str)) -> (pair i64 (list f64))
-    (let* ((k (vpkg-of pkg)) (pl (vpkg-pl k)) (np (ad/u32 pl 0)) (nv (ad/u32 pl 8))
-           (pr (image-prog pl 0 np)) (rgb-b (role-buf k 3)) (emb-b (role-buf k 5)) (dim (ad/meta32 (vpkg-p k) 100)))
-      (if (or (fx= (cdr pr) 0) (fx< rgb-b 0) (fx< emb-b 0))
-        (cons 4 nil)
-        (let* ((st0 (make-vst (map) (put (map) rgb-b (pv-store-i (zpvec-i (buf-size k rgb-b) (pvec-empty)) 0 (str-bytes rgb-in 0 (len rgb-in) nil)))))
-               (r (run-ops k st0 (fx+ 16 (fx+ (fx* 16 np) (fx* 32 nv))) (car pr) (fx+ (car pr) (cdr pr)))))
-          (if (not (fx= (opr-rc r) 0))
-            (cons (opr-rc r) nil)
-            (let ((e (pv-slice-f (fbuf k (opr-st r) emb-b) 0 dim nil)))
-              (if (all-finite-p e) (cons 0 e) (cons (rn/err-nonfinite) nil))))))))
+    (if (not (pkg-valid-p pkg))
+      (cons (rn/err-arg) nil)
+      (let* ((k (vpkg-of pkg)) (pl (vpkg-pl k)) (mp (vpkg-mp k)))
+        (if (or (fx< (len pl) 16) (fx< (len mp) 16))
+          (cons (rn/err-arg) nil)
+          (let* ((np (ad/u32 pl 0)) (nv (ad/u32 pl 8))
+                 (nb (ad/u16 mp 8)) (nr (ad/u16 mp 10))
+                 (pl-hdr (fx+ 16 (fx+ (ad/mul48 16 np) (ad/mul48 32 nv))))
+                 (mp-need (fx+ 16 (fx+ (ad/mul48 32 nb) (ad/mul48 8 nr)))))
+            (if (or (fx< (ad/mul48 16 np) 0) (fx< (ad/mul48 32 nv) 0) (fx> pl-hdr (len pl))
+                    (fx< (ad/mul48 32 nb) 0) (fx< (ad/mul48 8 nr) 0) (fx> mp-need (len mp)))
+              (cons (rn/err-arg) nil)
+              (let* ((pr (image-prog pl 0 np)) (rgb-b (role-buf k 3)) (emb-b (role-buf k 5))
+                     (dim (ad/meta32 (vpkg-p k) 100)))
+                (cond
+                  ((or (fx= (cdr pr) 0) (fx< rgb-b 0) (fx>= rgb-b nb) (fx< emb-b 0) (fx>= emb-b nb))
+                   (cons 4 nil))
+                  ((or (fx> (len rgb-in) (buf-size k rgb-b)) (fx< dim 0)
+                       (fx> (ad/mul48 4 dim) (buf-size k emb-b)))
+                   (cons (rn/err-arg) nil))
+                  (t
+                   (let* ((st0 (make-vst (map) (put (map) rgb-b (pv-store-i (zpvec-i (buf-size k rgb-b) (pvec-empty)) 0 (str-bytes rgb-in 0 (len rgb-in) nil)))))
+                          (r (run-ops k st0 pl-hdr (car pr) (fx+ (car pr) (cdr pr)))))
+                     (if (not (fx= (opr-rc r) 0))
+                       (cons (opr-rc r) nil)
+                       (let ((e (pv-slice-f (fbuf k (opr-st r) emb-b) 0 dim nil)))
+                         (if (all-finite-p e) (cons 0 e) (cons (rn/err-nonfinite) nil))))))))))))))
 
   ;; Embed a w x h RGB8 image (rows stride bytes apart) with a package: AMPK-RS1 resize into RGB_IN then
-  ;; IMAGE_ENCODE (rc 8 = AMPK_ERR_BACKEND when a resize tap bound is violated).
+  ;; IMAGE_ENCODE (rc 1 = invalid package, 8 = AMPK_ERR_BACKEND when a resize tap bound is violated).
   (def ref-image-embed ((pkg str) (rgb str) (w i64) (h i64) (stride i64)) -> (pair i64 (list f64))
-    (let* ((p (sub pkg 0 1152)) (rin (ref-resize (ad/meta32 p 4) (ad/meta32 p 96) rgb w h stride)))
-      (if (null rin) (cons 8 nil) (ref-image-encode pkg rin)))))
+    (if (not (pkg-valid-p pkg))
+      (cons (rn/err-arg) nil)
+      (let* ((p (sub pkg 0 1152)) (rin (ref-resize (ad/meta32 p 4) (ad/meta32 p 96) rgb w h stride)))
+        (if (null rin) (cons 8 nil) (ref-image-encode pkg rin))))))
