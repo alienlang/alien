@@ -884,6 +884,53 @@
            "n=8 m=3 DARE with subnormal diagonal SPD R must solve via the Cholesky path")
          (check (err? dn) "n=8 m=3 DARE with a zero R diagonal must still be rejected"))))
 
+;; Builds an 8x8 unstable plant with A[0,0]=0 (dh[0]==0 in sda-iter8), A[i,i]=1.02, A[i,i+1]=0.1.
+(def- sw227-make-a3 ((a !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 8) a
+    (let* (((a1 !f64-vec) (f64-vec-set a (fx+ (fx* i 8) i) (if (fx= i 0) 0.0 1.02)))
+           ((a2 !f64-vec) (if (fx< i 7) (f64-vec-set a1 (fx+ (fx* i 8) (fx+ i 1)) 0.1) a1)))
+      (sw227-make-a3 a2 (fx+ i 1)))))
+
+;; Builds an 8x3 input matrix with B[i, i mod 3] = 1.0.
+(def- sw227-make-b3 ((b !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 8) b
+    (sw227-make-b3 (f64-vec-set b (fx+ (fx* i 3) (fxmod i 3)) 1.0) (fx+ i 1))))
+
+;; Max relative error between ps / s and unit-scale reference p1 across 64 lanes.
+(def- sw227-rel-p-err ((ps f64-vec) (p1 f64-vec) (s f64) (i i64) (mx f64)) -> f64
+  (if (fx>= i 64) mx
+    (let* ((ref (f64-vec-ref p1 i))
+           (got (f64/ (f64-vec-ref ps i) s))
+           (d (cn/ctrl-abs (f64- got ref)))
+           (den (if (f64> (cn/ctrl-abs ref) 1.0) (cn/ctrl-abs ref) 1.0))
+           (rel (f64/ d den)))
+      (sw227-rel-p-err ps p1 s (fx+ i 1) (if (f64> rel mx) rel mx)))))
+
+;; Swing227 zero-lag regression: sda-iter8 non-fast-go branch must not mutate hk in place before checking
+;; h2 bounds or pass (ag_iter, hn1_{iter+1}) to sda8-lu-fb; extreme Q=R=s*I must match s*P_1 cleanly.
+(def- test-swing227-sda8-inplace-scale-regress () -> bool
+  (let* ((l (ss/ctrl-default-limits))
+         (a (sw227-make-a3 (f64-vec-make 64 0.0) 0))
+         (b (sw227-make-b3 (f64-vec-make 24 0.0) 0))
+         (d1 (must (lqr/ctrl-dare a b (fill-diag-mat (f64-vec-make 64 0.0) 0 8 1.0)
+                     (fill-diag-mat (f64-vec-make 9 0.0) 0 3 1.0) 8 3 l)))
+         (p1 (lqr/dareresult-p d1))
+         (r-t1 (lqr/ctrl-dare a b (fill-diag-mat (f64-vec-make 64 0.0) 0 8 1.0e-135)
+                 (fill-diag-mat (f64-vec-make 9 0.0) 0 3 1.0e-135) 8 3 l))
+         (r-t2 (lqr/ctrl-dare a b (fill-diag-mat (f64-vec-make 64 0.0) 0 8 1.0e-140)
+                 (fill-diag-mat (f64-vec-make 9 0.0) 0 3 1.0e-140) 8 3 l))
+         (r-big (lqr/ctrl-dare a b (fill-diag-mat (f64-vec-make 64 0.0) 0 8 1.0e153)
+                  (fill-diag-mat (f64-vec-make 9 0.0) 0 3 1.0e153) 8 3 l))
+         (ok-one (lambda ((rv (r/Result lqr/DareResult str)) (sc f64)) -> bool
+                   (match rv
+                     ((r/Ok dr) (and (f64< (lqr/dareresult-rho-bound dr) 1.0)
+                                     (= (lqr/dareresult-iters dr) (lqr/dareresult-iters d1))
+                                     (f64< (sw227-rel-p-err (lqr/dareresult-p dr) p1 sc 0 0.0) 1.0e-11)))
+                     ((r/Err _e) nil)))))
+    (and (check (ok-one r-t1 1.0e-135) "sda-iter8 tiny SPD Q=R=1e-135*I preserves scale-invariant DARE")
+         (check (ok-one r-t2 1.0e-140) "sda-iter8 tiny SPD Q=R=1e-140*I preserves scale-invariant DARE")
+         (check (ok-one r-big 1.0e153) "sda-iter8 huge SPD Q=R=1e153*I preserves scale-invariant DARE"))))
+
 ;; Executes all R79/R81/R83/R85/R86/R88/R104/R410/R635/R821/Swing164/Swing183/Swing209/Swing227 control regressions across native modes and AArch64.
 (def main () -> str
   (test-psd-and-riccati-indef)
@@ -909,4 +956,5 @@
   (test-swing209-tri-sweep-wide)
   (test-swing209-dare-schur-cancel)
   (test-swing227-subnormal-r)
+  (test-swing227-sda8-inplace-scale-regress)
   "CONTROL_R79_REGRESS_OK")

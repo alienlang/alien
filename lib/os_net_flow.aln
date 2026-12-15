@@ -1428,7 +1428,8 @@
                (let ((clen (len bytes)))
                  (cond
                    ((or (fx<= clen 0) (fx> clen (FLOW-MAX-CHUNK-BYTES))
-                        (fx> (fx+ (flowctx-bytes-read ctx) clen) obj-size))
+                        (fx< (flowctx-bytes-read ctx) 0) (fx< obj-size clen)
+                        (fx> (flowctx-bytes-read ctx) (fx- obj-size clen)))
                     (flow-abort st kt ctx "ERR_SIZE"))
                    ((not (acc/os-net-chunk-admit (flowctx-payload-sent ctx) clen
                                                  (flowctx-max-req-bytes ctx)))
@@ -1582,8 +1583,8 @@
          (flow-abort st kt ctx "ERR_STATE"))
         ((and (not is-final) (fx>= status 100) (fx<= status 199) (not (fx= status 101)))
          ;; Informational 1xx (excluding 101): reject framing headers & >4 responses (Section 6.4).
-         (let ((info-cnt (fx+ (flowctx-framing-reserved ctx) 1)))
-           (if (or (fx>= content-length 0) has-transfer-encoding (fx> info-cnt 4))
+         (let ((prev-info (flowctx-framing-reserved ctx)))
+           (if (or (fx>= content-length 0) has-transfer-encoding (fx< prev-info 0) (fx>= prev-info 4))
              (flow-abort st kt ctx "ERR_NET_PROTO")
              (let ((ctx2 (make-flowctx
                            (FLOW-PHASE-F6) (flowctx-caller ctx) (flowctx-slot-id ctx)
@@ -1593,7 +1594,7 @@
                            (flowctx-handle ctx) (flowctx-handle-gen ctx) (flowctx-conn-id ctx)
                            (flowctx-conn-gen ctx) (flowctx-ifc-id ctx) (flowctx-ifc-epoch ctx)
                            (flowctx-peer-literal ctx) (flowctx-peer-port ctx) (flowctx-peer-zone ctx)
-                           (flowctx-head-buf-cap ctx) info-cnt (flowctx-head-bytes ctx)
+                           (flowctx-head-buf-cap ctx) (fx+ prev-info 1) (flowctx-head-bytes ctx)
                            (flowctx-head-ticket-issued ctx) (flowctx-head-ticket-spent ctx)
                            (flowctx-nonce ctx) "" (flowctx-preflight ctx) (flowctx-key-entry-id ctx)
                            (flowctx-idem-key ctx) (flowctx-stream-id ctx) snap (FLOW-STAGE-FREE) ""
