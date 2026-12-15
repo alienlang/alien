@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3493,6 +3493,7 @@ fn xa_be_wasm_diet_no_f64_one(nm: Val) -> Val {
 }
 
 /// Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false.
+/// No-float arithmetic and `rt_b_int` overrides when closed-world analysis proves no `f64` values exist.
 // local
 fn xa_be_wasm_diet_no_f64_arith(rt_set: Val) -> Val {
     let r0 = if (!rt_set.get("rt_b_f64_div").is_none()) {
@@ -3510,10 +3511,44 @@ fn xa_be_wasm_diet_no_f64_arith(rt_set: Val) -> Val {
     } else {
         r1
     };
-    if (!rt_set.get("rt_b_f64_add").is_none()) {
+    let r3 = if (!rt_set.get("rt_b_f64_add").is_none()) {
         cons(xa_be_wasm_diet_no_f64_one("rt_b_f64_add"), r2)
     } else {
         r2
+    };
+    if (!rt_set.get("rt_b_int").is_none()) {
+        cons(
+            vec![
+                sym("routine"),
+                "rt_b_int",
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]],
+                        vec![sym("tg"), sym("i64"), vec![sym("and"), sym("w"), 7]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("tg"), 0], vec![sym("=="), sym("tg"), 6]],
+                        vec![sym("ret"), sym("x")]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("tg"), 2],
+                        vec![sym("tailcall"), "rt_b_string_to_number", sym("x")]
+                    ],
+                    vec![sym("call-void"), "rt_err_expects", vec![sym("data"), "rt_d_ef_int"], sym("w")],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            r3
+        )
+    } else {
+        r3
     }
 }
 
@@ -8109,25 +8144,23 @@ fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val, ffi_
             r0
         )
     };
-    let r0b = if al_truthy(&(compact_p)) {
+    let r0b0 = xa_append_fast(
+        xa_be_wasm_diet_compact_gc_loops(),
         xa_append_fast(
-            xa_be_wasm_diet_compact_gc_loops(),
+            xa_be_wasm_diet_compact_gc_run(),
             xa_append_fast(
-                xa_be_wasm_diet_compact_gc_run(),
+                xa_be_wasm_diet_compact_heap_routines(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_sha256_routine(),
-                    xa_append_fast(
-                        xa_be_wasm_diet_compact_heap_routines(),
-                        xa_append_fast(
-                            xa_be_wasm_diet_compact_vec_routines(),
-                            xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0a)
-                        )
-                    )
+                    xa_be_wasm_diet_compact_vec_routines(),
+                    xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0a)
                 )
             )
         )
+    );
+    let r0b = if al_truthy(&(compact_p)) {
+        xa_append_fast(xa_be_wasm_diet_compact_sha256_routine(), r0b0)
     } else {
-        r0a
+        r0b0
     };
     let r0c = if (!caps.get("has-map").is_none()) {
         r0b
@@ -8239,7 +8272,7 @@ fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val, ffi_
         r1
     );
     let r3 = xa_append_fast(
-        xa_be_wasm_diet_fmt_num_routines(has_big, compact_p),
+        xa_be_wasm_diet_fmt_num_routines(has_big, true),
         xa_append_fast(
             xa_be_wasm_diet_strbuf_i64_routines(),
             xa_append_fast(
@@ -9504,7 +9537,33 @@ fn xa_be_wasm_insts_has_ps_p(insts: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`.
+/// True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6).
+// local
+fn xa_be_wasm_int_rt_p(nm: Val) -> Val {
+    xa_be_wasm_str_case(
+        nm,
+        ("rt_b_i64_vec_ref"(
+            "rt_b_i32_vec_ref",
+            "rt_b_u8_vec_ref",
+            "rt_i64_to_val",
+            "rt_u64_to_val",
+            "rt_b_int",
+            "rt_b_f64_to_int",
+            "rt_b_len",
+            "rt_b_length",
+            "rt_b_string_length",
+            "rt_b_vec_len",
+            "rt_b_i64_vec_len",
+            "rt_b_i32_vec_len",
+            "rt_b_u8_vec_len",
+            "rt_b_f64_vec_len",
+            "rt_b_f32_vec_len"
+        ))(true),
+        else_(None)
+    )
+}
+
+/// Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 // local
 fn xa_be_wasm_sf_insts(insts: Val, i: Val, n: Val, dm: Val, sm: Val, fm: Val) -> Val {
     if (i >= n) {
@@ -9519,66 +9578,99 @@ fn xa_be_wasm_sf_insts(insts: Val, i: Val, n: Val, dm: Val, sm: Val, fm: Val) ->
             let op = xa_air_inst_op(ins).to_string();
             let args = xa_air_inst_args(ins);
             let fk = xa_air_h2l_extract_fact_kind(xa_air_inst_facts(ins));
+            let v0 = if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
+                xa_air_v_op_arg1(head(args))
+            } else {
+                None
+            };
             let is_s = if (fk == "string") {
                 true
             } else {
                 al_or(
-                    if (op == "h.const") {
-                        if pairp(args) {
-                            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")) {
-                                true
-                            } else {
-                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) {
-                                    {
-                                        let e = (if dm.is_none() { None } else { dm.get(xa_air_v_op_arg1(head(args))) });
-                                        (pairp(e) && (nth(0, e) == "string"))
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                    if ((op == "h.refine") || (op == "l.copy")) {
+                        (if al_truthy(&(v0)) { (!sm.get(v0).is_none()) } else { None })
                     } else {
                         None
                     },
-                    || if ((op == "l.tag") &&
-                            pairp(tail(args)) &&
-                            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
-                            (xa_air_v_op_arg1(nth(1, args)) == 2)) {
-                        true
-                    } else {
-                        (if (op == "call.rt") { xa_be_wasm_str_rt_p(xa_air_v_callee_name(args)) } else { None })
-                    }
-                )
-            };
-            let is_f = if (fk == "fix") {
-                true
-            } else {
-                if (op == "l.fix.word") {
-                    true
-                } else {
-                    if (op == "h.const") {
-                        if pairp(args) {
-                            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) {
-                                if numberp(xa_air_v_op_arg1(head(args))) {
-                                    if (!f64p(xa_air_v_op_arg1(head(args)))) {
-                                        xa_be_a64_fixnum_fits(xa_air_v_op_arg1(head(args)))
+                    || al_or(
+                        if (op == "h.const") {
+                            if pairp(args) {
+                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")) {
+                                    true
+                                } else {
+                                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) {
+                                        {
+                                            let e = (if dm.is_none() { None } else { dm.get(xa_air_v_op_arg1(head(args))) });
+                                            (pairp(e) && (nth(0, e) == "string"))
+                                        }
                                     } else {
                                         None
                                     }
-                                } else {
-                                    None
                                 }
                             } else {
                                 None
                             }
                         } else {
                             None
+                        },
+                        || if ((op == "l.tag") &&
+                                pairp(tail(args)) &&
+                                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+                                (xa_air_v_op_arg1(nth(1, args)) == 2)) {
+                            true
+                        } else {
+                            (if (op == "call.rt") { xa_be_wasm_str_rt_p(xa_air_v_callee_name(args)) } else { None })
                         }
+                    )
+                )
+            };
+            let is_f = if (fk == "fix") {
+                true
+            } else {
+                if (fk == "int") {
+                    true
+                } else {
+                    if (op == "l.fix.word") {
+                        true
                     } else {
-                        None
+                        al_or(
+                            if ((op == "h.refine") || (op == "l.copy")) {
+                                (if al_truthy(&(v0)) { (!fm.get(v0).is_none()) } else { None })
+                            } else {
+                                None
+                            },
+                            || if ((op == "l.tag") &&
+                                    pairp(tail(args)) &&
+                                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+                                    (xa_air_v_op_arg1(nth(1, args)) == 0)) {
+                                true
+                            } else {
+                                al_or(
+                                    (if (op == "call.rt") { xa_be_wasm_int_rt_p(xa_air_v_callee_name(args)) } else { None }),
+                                    || if (op == "h.const") {
+                                        if pairp(args) {
+                                            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) {
+                                                if numberp(xa_air_v_op_arg1(head(args))) {
+                                                    if (!f64p(xa_air_v_op_arg1(head(args)))) {
+                                                        xa_be_a64_fixnum_fits(xa_air_v_op_arg1(head(args)))
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                )
+                            }
+                        )
                     }
                 }
             };
@@ -10226,7 +10318,7 @@ fn xa_be_wasm_sf_seed_params(ps: Val, sm: Val, fm: Val) -> Val {
         let fs = xa_air_v_param_facts(p);
         let kf = xa_air_v_get_fact(fs, "kind");
         let is_s = (pairp(kf) && (tail(kf).to_string() == "string"));
-        let is_f = xa_air_v_has_fact_p(fs, "fix");
+        let is_f = al_or(xa_air_v_has_fact_p(fs, "fix"), || (pairp(kf) && (tail(kf).to_string() == "int")));
         xa_be_wasm_sf_seed_params(tail(ps), (if al_truthy(&(is_s)) { map_put(sm, pn, true) } else { sm }), (if al_truthy(&(is_f)) { map_put(fm, pn, true) } else { fm }))
     }
 }
@@ -10256,13 +10348,14 @@ fn xa_be_wasm_spec_print_fns(fns: Val, dm: Val, acc: Val) -> Val {
                     let fg = xa_be_wasm_seed_fix_guards(blks, 0, nb, entry, reach, nth(0, rcfg), HashMap::new());
                     let feff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), fg);
                     let sm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st));
+                    let fm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), feff, nth(1, st));
                     xa_air_mk_fn(
                         xa_air_fn_name(fn_),
                         xa_air_fn_params(fn_),
                         xa_air_fn_rets(fn_),
                         xa_air_fn_effects(fn_),
                         xa_air_fn_caps(fn_),
-                        xa_be_wasm_spec_blks(blks, 0, nb, reach, eff, feff, sm, nth(1, st), None),
+                        xa_be_wasm_spec_blks(blks, 0, nb, reach, eff, feff, sm, fm, None),
                         xa_air_fn_valtbl(fn_),
                         xa_air_fn_valord(fn_),
                         xa_air_fn_blkidx(fn_),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3563,6 +3563,1214 @@ function xaAirPtwRootApply(fns, roots, env, acc, extra) {
       return xaAirPtwRootApply(tail(fns), roots, env, cons(fn, acc), extra);
     } else {
       return xaAirPtwRootApply(tail(fns), roots, env, cons(xaAirPtwWrapOrig(nth(0n, ri)), acc), cons(tw, extra));
+    }
+  }
+}
+
+/** True when `s` starts with prefix `pfx`. */
+// local
+function xaAirPtwCwPfxP(s, pfx) {
+  const pl = al_len(pfx);
+  return (al_bool((al_len(s) >= pl)) && al_equal(al_sub(s, 0n, pl), pfx));
+}
+
+/**
+ * Packed-vector subtag (`56`/`88`/`136`/`184`/`248`) produced unconditionally as a fresh/writable vector by `nm`, else `0`.
+ * Excludes identity-returning no-op ops (`u8_vec_copy`/`u8_vec_fill` on len==0 or self-span), handled via `xa-air-ptw-cw-pass0-sub`.
+ */
+// local
+function xaAirPtwCwRtSub(nm) {
+  if ((al_equal(nm, "rt_b_f64_vec_make") ||
+    al_equal(nm, "rt_b_f64_vec_from_list") ||
+    al_equal(nm, "rt_b_f64_vec_set") ||
+    al_equal(nm, "rt_fbip_f64_vec_set") ||
+    al_equal(nm, "rt_w1d_f64v_copy"))) {
+    return 56n;
+  } else if ((al_equal(nm, "rt_b_f32_vec_make") ||
+    al_equal(nm, "rt_b_f32_vec_from_list") ||
+    al_equal(nm, "rt_b_f32_vec_set") ||
+    al_equal(nm, "rt_fbip_f32_vec_set") ||
+    al_equal(nm, "rt_w1d_f32v_copy"))) {
+    return 88n;
+  } else if ((al_equal(nm, "rt_b_i64_vec_make") ||
+    al_equal(nm, "rt_b_i64_vec_from_list") ||
+    al_equal(nm, "rt_b_i64_vec_set") ||
+    al_equal(nm, "rt_fbip_i64_vec_set") ||
+    al_equal(nm, "rt_w1d_i64v_copy"))) {
+    return 136n;
+  } else if ((al_equal(nm, "rt_b_i32_vec_make") ||
+    al_equal(nm, "rt_b_i32_vec_from_list") ||
+    al_equal(nm, "rt_b_i32_vec_set") ||
+    al_equal(nm, "rt_fbip_i32_vec_set") ||
+    al_equal(nm, "rt_w1d_i32v_copy"))) {
+    return 184n;
+  } else if ((al_equal(nm, "rt_b_u8_vec_make") ||
+    al_equal(nm, "rt_b_u8_vec_from_list") ||
+    al_equal(nm, "rt_b_u8_vec_set") ||
+    al_equal(nm, "rt_fbip_u8_vec_set") ||
+    al_equal(nm, "rt_w1d_u8v_copy"))) {
+    return 248n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Subtag preserved by an identity-on-noop or copy runtime helper `nm` when arg 0 is already proven writable (`-1` = any subtag). */
+// local
+function xaAirPtwCwPass0Sub(nm) {
+  if (al_equal(nm, "rt_tvec_copy_wasm")) {
+    return -1n;
+  } else if ((al_equal(nm, "rt_b_u8_vec_copy") ||
+    al_equal(nm, "rt_fbip_u8_vec_copy") ||
+    al_equal(nm, "rt_b_u8_vec_fill") ||
+    al_equal(nm, "rt_fbip_u8_vec_fill"))) {
+    return 248n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * True when `nm` can enter an arena, sandbox, multicore/actor/future pool, freeze/LOS-share, or JIT/eval context.
+ * Reuses the canonical `xa-air-rt-refs-use-par-p` / `xa-air-rt-refs-use-arena-p` classifiers so concurrency/arena sets never drift.
+ */
+// local
+function xaAirPtwCwForbidRtP(nm) {
+  return al_or(
+    xaAirRtRefsUseParP([nm]),
+    () => al_or(
+      xaAirRtRefsUseArenaP([nm]),
+      () => al_or(
+        xaAirPtwCwPfxP(nm, "rt_arena_"),
+        () => al_or(
+          xaAirPtwCwPfxP(nm, "rt_sb_"),
+          () => al_or(
+            xaAirPtwCwPfxP(nm, "rt_sandbox_"),
+            () => al_or(
+              xaAirPtwCwPfxP(nm, "rt_b_sandbox_"),
+              () => al_or(
+                xaAirPtwCwPfxP(nm, "rt_w2s_sb_"),
+                () => al_or(
+                  xaAirPtwCwPfxP(nm, "rt_w2p_"),
+                  () => al_or(
+                    xaAirPtwCwPfxP(nm, "rt_par_"),
+                    () => al_or(
+                      xaAirPtwCwPfxP(nm, "rt_spawn"),
+                      () => al_or(
+                        xaAirPtwCwPfxP(nm, "rt_actor_"),
+                        () => al_or(
+                          xaAirPtwCwPfxP(nm, "rt_b_actor"),
+                          () => al_or(
+                            xaAirPtwCwPfxP(nm, "rt_pmap"),
+                            () => al_or(
+                              xaAirPtwCwPfxP(nm, "rt_pfold"),
+                              () => al_or(
+                                xaAirPtwCwPfxP(nm, "rt_b_chan"),
+                                () => al_or(
+                                  xaAirPtwCwPfxP(nm, "rt_b_thread"),
+                                  () => al_or(
+                                    xaAirPtwCwPfxP(nm, "rt_freeze_"),
+                                    () => al_or(
+                                      xaAirPtwCwPfxP(nm, "rt_w1s_freeze_"),
+                                      () => al_or(
+                                        xaAirPtwCwPfxP(nm, "rt_w1s_los_freeze"),
+                                        () => al_or(
+                                          xaAirPtwCwPfxP(nm, "rt_b_jit"),
+                                          () => al_or(
+                                            xaAirPtwCwPfxP(nm, "rt_jit_"),
+                                            () => al_or(
+                                              xaAirPtwCwPfxP(nm, "rt_b_eval"),
+                                              () => al_or(
+                                                xaAirPtwCwPfxP(nm, "rt_eval_"),
+                                                () => (al_equal(nm, "rt_clone_thread") || al_equal(nm, "rt_pal_posix_spawn"))
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Push vector elements `i..n-1` onto atom scan worklist `stk`. */
+// local
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n */
+function xaAirPtwCwPushVec(v, i, n, stk) {
+  if ((i >= n)) {
+    return stk;
+  } else {
+    return xaAirPtwCwPushVec(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), stk));
+  }
+}
+
+/** True when no escaped atom or first-class builtin closure (`rt_clo_*` -> `(target arity)` in `bclo-tbl`) in `ks` is forbidden. */
+// local
+function xaAirPtwCwEscSafeP(ks, bcloTbl) {
+  if ((ks === null)) {
+    return true;
+  } else {
+    const a = head(ks);
+    const hit = (al_truthy(xaAirPtwCwPfxP(a, "rt_clo_")) ? xaSbGetVal(a, bcloTbl) : null);
+    const tgt = (pairp(hit) ? head(hit) : null);
+    const bad = al_or(
+      xaAirPtwCwForbidRtP(a),
+      () => al_or(
+        (stringp(tgt) ? xaAirPtwCwForbidRtP(tgt) : null),
+        () => (
+          al_truthy(xaAirPtwCwPfxP(a, "rt_clo_"))
+            ? al_or(
+              xaAirPtwCwPfxP(a, "rt_clo_par"),
+              () => al_or(
+                xaAirPtwCwPfxP(a, "rt_clo_pmap"),
+                () => al_or(
+                  xaAirPtwCwPfxP(a, "rt_clo_pfold"),
+                  () => al_or(
+                    xaAirPtwCwPfxP(a, "rt_clo_spawn"),
+                    () => al_or(
+                      xaAirPtwCwPfxP(a, "rt_clo_force"),
+                      () => al_or(
+                        xaAirPtwCwPfxP(a, "rt_clo_future"),
+                        () => al_or(
+                          xaAirPtwCwPfxP(a, "rt_clo_actor"),
+                          () => al_or(
+                            xaAirPtwCwPfxP(a, "rt_clo_send"),
+                            () => al_or(
+                              xaAirPtwCwPfxP(a, "rt_clo_recv"),
+                              () => al_or(
+                                xaAirPtwCwPfxP(a, "rt_clo_chan"),
+                                () => al_or(
+                                  xaAirPtwCwPfxP(a, "rt_clo_node_"),
+                                  () => al_or(
+                                    xaAirPtwCwPfxP(a, "rt_clo_sandbox"),
+                                    () => al_or(
+                                      xaAirPtwCwPfxP(a, "rt_clo_eval"),
+                                      () => al_or(xaAirPtwCwPfxP(a, "rt_clo_jit"), () => xaAirPtwCwPfxP(a, "rt_clo_arena"))
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+            : null
+        )
+      )
+    );
+    if (al_truthy(bad)) {
+      return null;
+    } else {
+      return xaAirPtwCwEscSafeP(tail(ks), bcloTbl);
+    }
+  }
+}
+
+/** True when no canonical builtin closure reference (`h.clo.new` / data / code) in `bclos` targets a forbidden runtime fn. */
+// local
+function xaAirPtwCwBclosSafeP(bclos, bcloTbl) {
+  if ((bclos === null)) {
+    return true;
+  } else {
+    const cn = head(bclos);
+    const hit = xaSbGetVal(cn, bcloTbl);
+    const tgt = (pairp(hit) ? head(hit) : null);
+    if ((al_truthy(xaAirPtwCwForbidRtP(cn)) || (stringp(tgt) && al_truthy(xaAirPtwCwForbidRtP(tgt))))) {
+      return null;
+    } else {
+      return xaAirPtwCwBclosSafeP(tail(bclos), bcloTbl);
+    }
+  }
+}
+
+/** Find index of parameter name `want` in block param list `ps`, else `-1`. */
+// local
+/** @param {bigint} k */
+function xaAirPtwCwParamIdx(ps, want, k) {
+  if ((ps === null)) {
+    return -1n;
+  } else if (al_equal(xaAirVParamName(head(ps)), want)) {
+    return k;
+  } else {
+    return xaAirPtwCwParamIdx(tail(ps), want, al_wrap((k + 1n)));
+  }
+}
+
+/** Find index of `(var want)` inside `args`, else `-1`. */
+// local
+/** @param {bigint} k */
+function xaAirPtwCwArgVarIdx(args, want, k) {
+  if ((args === null)) {
+    return -1n;
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) && al_equal(xaAirVOpArg1(head(args)), want))) {
+    return k;
+  } else {
+    return xaAirPtwCwArgVarIdx(tail(args), want, al_wrap((k + 1n)));
+  }
+}
+
+/** True when every arg in `args` is `(var p)` for some parameter `p` of `b0` (`ps`). */
+// local
+function xaAirPtwCwArgsInPsP(args, ps) {
+  if ((args === null)) {
+    return true;
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    (xaAirPtwCwParamIdx(ps, xaAirVOpArg1(head(args)), 0n) >= 0n))) {
+    return xaAirPtwCwArgsInPsP(tail(args), ps);
+  } else {
+    return null;
+  }
+}
+
+/** True when `fn` carries any export/ABI/instrumentation attribute incompatible with private wrapper collapse. */
+// local
+function xaAirPtwCwFnExportedP(fn, expM, topFn) {
+  const nm = xaAirFnName(fn);
+  const at = xaAirFnAttrs(fn);
+  return (
+    al_equal(nm, "main")
+      ? true
+      : (
+        al_equal(nm, "xa-cli-main")
+          ? true
+          : (
+            al_equal(nm, topFn)
+              ? true
+              : (
+                (!((expM.get(nm) ?? null) === null))
+                  ? true
+                  : al_or(
+                    xaAirVHasAttrP(at, "ffi-export"),
+                    () => al_or(
+                      xaAirVHasAttrP(at, "abi-entry"),
+                      () => al_or(
+                        xaAirVHasAttrP(at, "export"),
+                        () => al_or(
+                          xaAirVHasAttrP(at, "prof"),
+                          () => al_or(
+                            xaAirVHasAttrP(at, "prof-id"),
+                            () => al_or(xaAirVHasAttrP(at, "prof-fid"), () => xaAirVHasAttrP(at, "trace"))
+                          )
+                        )
+                      )
+                    )
+                  )
+              )
+          )
+      )
+  );
+}
+
+/** Extract `(list pwf-nm pidx sub-k pwf-pidx)` when `fn` is a private single-writable-param PTW wrapper with matching `__pwf`, else nil. */
+// local
+function xaAirPtwCwMatchCand(fn, fnM, expM, topFn) {
+  if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "ptw-wrap")))) ||
+    al_truthy(xaAirPtwCwFnExportedP(fn, expM, topFn)))) {
+    return null;
+  } else {
+    const bn = xaAirFnName(fn);
+    const pwfNm = (bn + "__pwf");
+    const pfn = (fnM.get(pwfNm) ?? null);
+    const blks = xaAirFnBlocks(fn);
+    if (((pfn === null) ||
+      al_truthy(xaAirPtwCwFnExportedP(pfn, expM, topFn)) ||
+      (!(xaListLen(xaAirFnRets(fn)) === xaListLen(xaAirFnRets(pfn)))) ||
+      (!vecp(blks)) ||
+      (al_len(blks) < 5n))) {
+      return null;
+    } else {
+      const b0 = al_vec_ref(blks, 0n);
+      const b1 = al_vec_ref(blks, 1n);
+      const b2 = al_vec_ref(blks, 2n);
+      const b3 = al_vec_ref(blks, 3n);
+      const b4 = al_vec_ref(blks, 4n);
+      const i1 = xaAirBlkInsts(b1);
+      const i2 = xaAirBlkInsts(b2);
+      const i4 = xaAirBlkInsts(b4);
+      const t3 = xaAirBlkTerm(b3);
+      const t4 = xaAirBlkTerm(b4);
+      if (((!(al_equal(al_str(xaAirBlkName(b0)), "ptw_sb"))) ||
+        (!(al_equal(al_str(xaAirBlkName(b1)), "ptw_tg"))) ||
+        (!(al_equal(al_str(xaAirBlkName(b2)), "ptw_hd"))) ||
+        (!(al_equal(al_str(xaAirBlkName(b3)), "ptw_ow"))) ||
+        (!(al_equal(al_str(xaAirBlkName(b4)), "ptw_go"))) ||
+        (xaAirVNinsts(i1) < 1n) ||
+        (xaAirVNinsts(i2) < 3n) ||
+        (!(xaAirVNinsts(i4) === 0n)) ||
+        (t3 === null) ||
+        (!(al_equal(al_str(xaAirTermOp(t3)), "br"))) ||
+        (t4 === null) ||
+        (!(al_equal(al_str(xaAirTermOp(t4)), "tailcall"))))) {
+        return null;
+      } else {
+        const in10 = xaAirVInstAt(i1, 0n);
+        const in22 = xaAirVInstAt(i2, 2n);
+        const b0ps = xaAirBlkParams(b0);
+        const pnm = (
+          (al_equal(xaAirPwfOp(in10), "l.val.bits") &&
+            pairp(xaAirInstArgs(in10)) &&
+            al_eq(xaAirVOpTag(head(xaAirInstArgs(in10))), sym("var")))
+            ? xaAirVOpArg1(head(xaAirInstArgs(in10)))
+            : null
+        );
+        const pidx = (al_truthy(pnm) ? xaAirPtwCwParamIdx(b0ps, pnm, 0n) : -1n);
+        const sub = (
+          (al_equal(xaAirPwfOp(in22), "l.eq") &&
+            (xaListLen(xaAirInstArgs(in22)) >= 2n) &&
+            al_eq(xaAirVOpTag(nth(1n, xaAirInstArgs(in22))), sym("imm-i")))
+            ? xaAirVOpArg1(nth(1n, xaAirInstArgs(in22)))
+            : -1n
+        );
+        const t3a = xaAirTermArgs(t3);
+        const t4a = xaAirTermArgs(t4);
+        const pwfPidx = ((al_truthy(pnm) && pairp(t4a)) ? xaAirPtwCwArgVarIdx(tail(t4a), pnm, 0n) : -1n);
+        if (((pidx >= 0n) &&
+          (pwfPidx >= 0n) &&
+          ((sub === 56n) || (sub === 88n) || (sub === 136n) || (sub === 184n) || (sub === 248n)) &&
+          (xaListLen(t3a) >= 2n) &&
+          al_eq(head(nth(1n, t3a)), sym("blk-ref")) &&
+          al_equal(al_str(nth(1n, nth(1n, t3a))), "ptw_go") &&
+          pairp(t4a) &&
+          al_eq(xaAirVOpTag(head(t4a)), sym("imm-sym")) &&
+          al_equal(al_str(xaAirVOpArg1(head(t4a))), pwfNm) &&
+          (xaListLen(tail(t4a)) === xaListLen(xaAirFnParams(pfn))) &&
+          al_truthy(xaAirPtwCwArgsInPsP(tail(t4a), b0ps)))) {
+          return [pwfNm, pidx, sub, pwfPidx];
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Collect all single-param PTW wrapper candidates across `fns` into `bn -> (list pwf-nm pidx sub)`. */
+// local
+function xaAirPtwCwCollectCands(fns, fnM, expM, topFn, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const c = xaAirPtwCwMatchCand(fn, fnM, expM, topFn);
+    return xaAirPtwCwCollectCands(tail(fns), fnM, expM, topFn, ((c === null) ? acc : mapPut(acc, xaAirFnName(fn), c)));
+  }
+}
+
+/** Collect all string/symbol atoms appearing anywhere in an arbitrary S-expr/vector worklist `stk` into `acc` (100% tail-recursive). */
+// local
+function xaAirPtwCwScanAtoms(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (pairp(x)) {
+      return xaAirPtwCwScanAtoms(cons(head(x), cons(tail(x), rem)), acc);
+    } else if (vecp(x)) {
+      return xaAirPtwCwScanAtoms(xaAirPtwCwPushVec(x, 0n, al_len(x), rem), acc);
+    } else if (stringp(x)) {
+      return xaAirPtwCwScanAtoms(rem, mapPut(acc, x, true));
+    } else if ((symbolp(x) && (!(x === null)))) {
+      return xaAirPtwCwScanAtoms(rem, mapPut(acc, al_str(x), true));
+    } else {
+      return xaAirPtwCwScanAtoms(rem, acc);
+    }
+  }
+}
+
+/** Scan instructions `i..n-1` for module-wide forbidden ops/calls and non-direct-call symbol escapes into `(cons ok-p esc-m)`. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirPtwCwScanInsts(insts, i, n, esc) {
+  if ((i >= n)) {
+    return cons(true, esc);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    if ((al_equal(op, "l.arena.enter") ||
+      al_equal(op, "h.arena.enter") ||
+      al_equal(op, "l.arena.exit") ||
+      al_equal(op, "h.arena.exit") ||
+      al_equal(op, "h.eval") ||
+      al_equal(op, "l.eval") ||
+      (al_equal(op, "l.tc.store") &&
+        pairp(tail(args)) &&
+        al_truthy((() => {
+          const k = al_str(xaAirVOpArg1(nth(1n, args)));
+          return (al_equal(k, "sandbox") || (al_equal(k, "arena-base") || al_equal(k, "arena-depth")));
+        })())) ||
+      (al_equal(op, "call.rt") &&
+        pairp(args) &&
+        al_truthy(xaAirPtwCwForbidRtP(xaAirVCalleeName(args)))))) {
+      return cons(null, esc);
+    } else if (al_equal(op, "call")) {
+      return xaAirPtwCwScanInsts(insts, al_wrap((i + 1n)), n, xaAirPtwCwScanAtoms(tail(args), esc));
+    } else {
+      return xaAirPtwCwScanInsts(insts, al_wrap((i + 1n)), n, xaAirPtwCwScanAtoms(args, esc));
+    }
+  }
+}
+
+/** Scan all blocks of one function for module-wide safety and non-direct-call symbol escapes. */
+// local
+/** @param {bigint} bi @param {bigint} nb */
+function xaAirPtwCwScanBlks(blks, bi, nb, esc) {
+  if ((bi >= nb)) {
+    return cons(true, esc);
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(b);
+    const ir = xaAirPtwCwScanInsts(insts, 0n, xaAirVNinsts(insts), esc);
+    if ((!al_truthy(head(ir)))) {
+      return ir;
+    } else {
+      const tm = xaAirBlkTerm(b);
+      const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+      const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+      if ((al_equal(top, "tailcall.rt") &&
+        pairp(targs) &&
+        al_truthy(xaAirPtwCwForbidRtP(xaAirVCalleeName(targs))))) {
+        return cons(null, tail(ir));
+      } else {
+        const esc1 = xaAirPtwCwScanAtoms((al_equal(top, "tailcall") ? tail(targs) : targs), tail(ir));
+        return xaAirPtwCwScanBlks(blks, al_wrap((bi + 1n)), nb, esc1);
+      }
+    }
+  }
+}
+
+/** Scan all functions in `fns` and `mod-data`; returns `(cons safe-p esc-m)`. */
+// local
+function xaAirPtwCwScanMod(fns, esc) {
+  if ((fns === null)) {
+    return cons(true, esc);
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    const r = xaAirPtwCwScanBlks(blks, 0n, al_len(blks), esc);
+    if ((!al_truthy(head(r)))) {
+      return r;
+    } else {
+      return xaAirPtwCwScanMod(tail(fns), tail(r));
+    }
+  }
+}
+
+/** Filter `cand-m` dropping any candidate whose `<base>` or `<base>__pwf` appears in `esc-m`. */
+// local
+function xaAirPtwCwFilterEsc(ks, candM, escM, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const bn = head(ks);
+    const ci = (candM.get(bn) ?? null);
+    const pwfNm = nth(0n, ci);
+    return xaAirPtwCwFilterEsc(tail(ks), candM, escM, ((escM.has(bn) || escM.has(pwfNm)) ? acc : mapPut(acc, bn, ci)));
+  }
+}
+
+/** Resolve callee return provenance from `ret-m` (`('const . sub)` or `('pass pidx sub)`) applied to call `cargs` and `pm`. */
+// local
+function xaAirPtwCwCallSub(cn, cargs, retM, pm) {
+  const ri = (retM.get(cn) ?? null);
+  if ((ri === null)) {
+    return 0n;
+  } else if (al_eq(head(ri), sym("const"))) {
+    return tail(ri);
+  } else if (al_eq(head(ri), sym("pass"))) {
+    const pidx = nth(1n, ri);
+    const want = nth(2n, ri);
+    const a = ((pidx < xaListLen(cargs)) ? nth(pidx, cargs) : null);
+    const av = ((a === null) ? null : xaAirPwfVar(a));
+    if ((al_truthy(av) && al_equal((pm.get(av) ?? null), want))) {
+      return want;
+    } else {
+      return 0n;
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/** Update provenance map `pm` across instructions `i..n-1` of one block. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirPtwCwProvInsts(insts, i, n, retM, pm) {
+  if ((i >= n)) {
+    return pm;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const dn = xaAirPwfDst(ins);
+    if ((dn === null)) {
+      return xaAirPtwCwProvInsts(insts, al_wrap((i + 1n)), n, retM, pm);
+    } else {
+      const op = xaAirPwfOp(ins);
+      const args = xaAirInstArgs(ins);
+      const sub = ((al_equal(op, "call.rt") && pairp(args)) ? (() => {
+        const rtn = xaAirVCalleeName(args);
+        const s0 = xaAirPtwCwRtSub(rtn);
+        const ps = ((s0 > 0n) ? 0n : xaAirPtwCwPass0Sub(rtn));
+        if ((s0 > 0n)) {
+          return s0;
+        } else if (((!(ps === 0n)) && pairp(tail(args)))) {
+          const v = xaAirPwfVar(nth(1n, args));
+          const pv = (al_truthy(v) ? (pm.get(v) ?? null) : null);
+          if ((al_truthy(pv) && ((ps < 0n) || (pv === ps)))) {
+            return pv;
+          } else {
+            return 0n;
+          }
+        } else {
+          return 0n;
+        }
+      })() : ((al_equal(op, "call") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? xaAirPtwCwCallSub(al_str(xaAirVOpArg1(head(args))), tail(args), retM, pm) : (((al_equal(op, "h.refine") || al_equal(op, "l.copy")) && pairp(args)) ? (() => {
+        const v = xaAirPwfVar(head(args));
+        const pv = (al_truthy(v) ? (pm.get(v) ?? null) : null);
+        if (al_truthy(pv)) {
+          return pv;
+        } else {
+          return 0n;
+        }
+      })() : ((al_equal(op, "l.select") && (xaListLen(args) >= 3n)) ? (() => {
+        const v1 = xaAirPwfVar(nth(1n, args));
+        const v2 = xaAirPwfVar(nth(2n, args));
+        const s1 = (al_truthy(v1) ? (pm.get(v1) ?? null) : null);
+        const s2 = (al_truthy(v2) ? (pm.get(v2) ?? null) : null);
+        if ((al_truthy(s1) && al_truthy(s2) && (s1 === s2))) {
+          return s1;
+        } else {
+          return 0n;
+        }
+      })() : 0n))));
+      return xaAirPtwCwProvInsts(insts, al_wrap((i + 1n)), n, retM, (((sub > 0n) && (!(al_equal((pm.get(dn) ?? null), sub)))) ? mapPut(pm, dn, sub) : pm));
+    }
+  }
+}
+
+/** True when every incoming arg-list in `es` passes a var with exact provenance `want` at index `k`. */
+// local
+/** @param {bigint} k @param {bigint} want */
+function xaAirPtwCwIncAllSubP(es, k, want, pm) {
+  if ((es === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const al = head(es);
+    const a = ((k < xaListLen(al)) ? nth(k, al) : null);
+    const av = (al_truthy(a) ? xaAirPwfVar(a) : null);
+    return (al_truthy(av) ? al_equal((pm.get(av) ?? null), want) : null);
+  })())) {
+    return xaAirPtwCwIncAllSubP(tail(es), k, want, pm);
+  } else {
+    return null;
+  }
+}
+
+/** Helper seeding `val`-typed block params `ps` with `want` into `bpm`. */
+// local
+/** @param {bigint} want */
+function xaAirPtwCwOptSeedPs(ps, want, bpm) {
+  if ((ps === null)) {
+    return bpm;
+  } else {
+    const p = head(ps);
+    return xaAirPtwCwOptSeedPs(tail(ps), want, (al_equal(al_str(xaAirVParamType(p)), "val") ? mapPut(bpm, xaAirVParamName(p), want) : bpm));
+  }
+}
+
+/** Seed every non-entry, non-handler `val`-typed block parameter in `blks[bi..nb)` with `want` (optimistic GFP init). */
+// local
+/** @param {bigint} bi @param {bigint} nb @param {bigint} want */
+function xaAirPtwCwOptSeedBps(blks, bi, nb, want, incM, bpm) {
+  if ((bi >= nb)) {
+    return bpm;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const bn = al_str(xaAirBlkName(b));
+    const ps = xaAirBlkParams(b);
+    const ok = (
+      al_bool((bi > 0n)) &&
+      (
+        pairp(ps) &&
+        (
+          al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler"))))) &&
+          al_bool((!((incM.get(bn) ?? null) === null)))
+        )
+      )
+    );
+    const bpm1 = (al_truthy(ok) ? xaAirPtwCwOptSeedPs(ps, want, bpm) : bpm);
+    return xaAirPtwCwOptSeedBps(blks, al_wrap((bi + 1n)), nb, want, incM, bpm1);
+  }
+}
+
+/** Merge keys `ks` from `src` into `dst`. */
+// local
+function xaAirPtwCwMergeBpm(ks, src, dst) {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    return xaAirPtwCwMergeBpm(tail(ks), src, mapPut(dst, head(ks), (src.get(head(ks)) ?? null)));
+  }
+}
+
+/** Evaluate instructions across all blocks `blks[bi..nb)` once starting from `pm`. */
+// local
+/** @param {bigint} bi @param {bigint} nb */
+function xaAirPtwCwEvalBlks(blks, bi, nb, retM, pm) {
+  if ((bi >= nb)) {
+    return pm;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi));
+    return xaAirPtwCwEvalBlks(blks, al_wrap((bi + 1n)), nb, retM, xaAirPtwCwProvInsts(insts, 0n, xaAirVNinsts(insts), retM, pm));
+  }
+}
+
+/** Iterate `xa-air-ptw-cw-eval-blks` to fixed point (handles arbitrary non-RPO block ordering). */
+// local
+/** @param {bigint} nb @param {bigint} rem */
+function xaAirPtwCwEvalFp(blks, nb, retM, pm, rem) {
+  if ((rem <= 0n)) {
+    return pm;
+  } else {
+    const pm1 = xaAirPtwCwEvalBlks(blks, 0n, nb, retM, pm);
+    if ((al_len(pm1) === al_len(pm))) {
+      return pm1;
+    } else {
+      return xaAirPtwCwEvalFp(blks, nb, retM, pm1, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Prune optimistic block params `ps` that have any incoming edge in `es` without exact provenance `want`. */
+// local
+/** @param {bigint} k @param {bigint} want */
+function xaAirPtwCwPrunePs(ps, k, want, es, pm, oldBpm, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const pn = xaAirVParamName(head(ps));
+    const keep = (al_equal((oldBpm.get(pn) ?? null), want) ? xaAirPtwCwIncAllSubP(es, k, want, pm) : null);
+    return xaAirPtwCwPrunePs(tail(ps), al_wrap((k + 1n)), want, es, pm, oldBpm, (al_truthy(keep) ? mapPut(acc, pn, want) : acc));
+  }
+}
+
+/** One optimistic GFP pruning pass over all block params in `blks[bi..nb)` (including entry backedges when present). */
+// local
+/** @param {bigint} bi @param {bigint} nb @param {bigint} want */
+function xaAirPtwCwPruneBps(blks, bi, nb, want, incM, pm, oldBpm, newBpm) {
+  if ((bi >= nb)) {
+    return newBpm;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const bn = al_str(xaAirBlkName(b));
+    const ps = xaAirBlkParams(b);
+    const es = (
+      ((ps === null) || al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")))
+        ? null
+        : (incM.get(bn) ?? null)
+    );
+    const nb1 = (((bi === 0n) && (es === null)) ? xaAirPtwCwKeepB0Ps(ps, want, oldBpm, newBpm) : ((es === null) ? newBpm : xaAirPtwCwPrunePs(ps, 0n, want, es, pm, oldBpm, newBpm)));
+    return xaAirPtwCwPruneBps(blks, al_wrap((bi + 1n)), nb, want, incM, pm, oldBpm, nb1);
+  }
+}
+
+/** Preserve entry block params already seeded in `old-bpm` when block 0 has no backedges. */
+// local
+/** @param {bigint} want */
+function xaAirPtwCwKeepB0Ps(ps, want, oldBpm, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const pn = xaAirVParamName(head(ps));
+    return xaAirPtwCwKeepB0Ps(tail(ps), want, oldBpm, (al_equal((oldBpm.get(pn) ?? null), want) ? mapPut(acc, pn, want) : acc));
+  }
+}
+
+/** Compute sound optimistic-GFP provenance map `pm` for `fn` on subtag `want` seeded with `pm0` (handles loop phis and b0 backedges). */
+// local
+/** @param {bigint} want @param {bigint} rem */
+function xaAirPtwCwFnProvSub(fn, want, retM, pm0, rem) {
+  const blks = xaAirFnBlocks(fn);
+  const nb = al_len(blks);
+  const incM = xaAirR5CollectIncArgs(blks, 0n, nb, new Map());
+  const bpm0 = xaAirPtwCwOptSeedBps(blks, 0n, nb, want, incM, pm0);
+  return xaAirPtwCwFnProvSubLoop(blks, nb, want, incM, retM, bpm0, rem);
+}
+
+/** Iteration helper for optimistic-GFP block-param provenance on `want`; FAILS CLOSED (`(map)`) on budget exhaustion. */
+// local
+/** @param {bigint} nb @param {bigint} want @param {bigint} rem */
+function xaAirPtwCwFnProvSubLoop(blks, nb, want, incM, retM, bpm, rem) {
+  const pm = xaAirPtwCwEvalFp(blks, nb, retM, bpm, 8n);
+  if ((al_len(bpm) === 0n)) {
+    return pm;
+  } else {
+    const bpm1 = xaAirPtwCwPruneBps(blks, 0n, nb, want, incM, pm, bpm, new Map());
+    if ((al_len(bpm1) === al_len(bpm))) {
+      return pm;
+    } else if ((rem <= 0n)) {
+      return new Map();
+    } else {
+      return xaAirPtwCwFnProvSubLoop(blks, nb, want, incM, retM, bpm1, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Compute combined provenance map across all candidate subtags `subs` for `fn` seeded with `pm0`. */
+// local
+function xaAirPtwCwFnProvSubs(fn, subs, retM, pm0, acc) {
+  if ((subs === null)) {
+    return acc;
+  } else {
+    const pm = xaAirPtwCwFnProvSub(fn, head(subs), retM, pm0, 32n);
+    return xaAirPtwCwFnProvSubs(fn, tail(subs), retM, pm0, xaAirPtwCwMergeBpm(mapKeys(pm), pm, acc));
+  }
+}
+
+/** Check whether EVERY `ret`/`tailcall` in `blks` returns exact provenance `want` (under `pm` and `ret-m`). */
+// local
+/** @param {bigint} bi @param {bigint} nb @param {bigint} want */
+function xaAirPtwCwBlksRetSubP(blks, bi, nb, want, retM, pm) {
+  if ((bi >= nb)) {
+    return true;
+  } else {
+    const tm = xaAirBlkTerm(xaAirVBlkAt(blks, bi));
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    if (al_equal(top, "ret")) {
+      const v = ((pairp(targs) && (tail(targs) === null)) ? xaAirPwfVar(head(targs)) : null);
+      if ((al_truthy(v) && al_equal((pm.get(v) ?? null), want))) {
+        return xaAirPtwCwBlksRetSubP(blks, al_wrap((bi + 1n)), nb, want, retM, pm);
+      } else {
+        return null;
+      }
+    } else if (al_equal(top, "tailcall")) {
+      const cn = (
+        (pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+          ? al_str(xaAirVOpArg1(head(targs)))
+          : null
+      );
+      if ((al_truthy(cn) && (xaAirPtwCwCallSub(cn, tail(targs), retM, pm) === want))) {
+        return xaAirPtwCwBlksRetSubP(blks, al_wrap((bi + 1n)), nb, want, retM, pm);
+      } else {
+        return null;
+      }
+    } else if (al_equal(top, "tailcall.rt")) {
+      const rtn = (pairp(targs) ? xaAirVCalleeName(targs) : null);
+      const s0 = (al_truthy(rtn) ? xaAirPtwCwRtSub(rtn) : 0n);
+      const ps = (al_truthy(rtn) ? xaAirPtwCwPass0Sub(rtn) : 0n);
+      const ok = (
+        (s0 === want)
+          ? true
+          : (
+            (!(ps === 0n))
+              ? (
+                ((ps < 0n) || (ps === want))
+                  ? (
+                    pairp(tail(targs))
+                      ? (() => {
+                        const v = xaAirPwfVar(nth(1n, targs));
+                        return (al_truthy(v) ? al_equal((pm.get(v) ?? null), want) : null);
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+      );
+      if (al_truthy(ok)) {
+        return xaAirPtwCwBlksRetSubP(blks, al_wrap((bi + 1n)), nb, want, retM, pm);
+      } else {
+        return null;
+      }
+    } else if ((al_equal(top, "jump") ||
+      al_equal(top, "br") ||
+      al_equal(top, "switch") ||
+      al_equal(top, "trap") ||
+      al_equal(top, "unreachable"))) {
+      return xaAirPtwCwBlksRetSubP(blks, al_wrap((bi + 1n)), nb, want, retM, pm);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Infer initial candidate return provenance (`'const` or `'pass 0 sub`) for single-return functions in `fns` (GFP seed). */
+// local
+function xaAirPtwCwInitRetm(fns, subs, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const blks = xaAirFnBlocks(fn);
+    const acc1 = (
+      ((xaListLen(xaAirFnRets(fn)) === 1n) && (al_len(blks) > 0n))
+        ? xaAirPtwCwInitRetmOne(fn, nm, subs, acc)
+        : acc
+    );
+    return xaAirPtwCwInitRetm(tail(fns), subs, acc1);
+  }
+}
+
+/** Seed `ret-m` for one function `fn`: `'const` if it returns a fresh `sub` without param assumptions, else `'pass` on param 0. */
+// local
+function xaAirPtwCwInitRetmOne(fn, nm, subs, acc) {
+  if ((subs === null)) {
+    return acc;
+  } else {
+    const sub = head(subs);
+    const ps = xaAirBlkParams(xaAirVBlkAt(xaAirFnBlocks(fn), 0n));
+    const p0 = (pairp(ps) ? xaAirVParamName(head(ps)) : null);
+    const pmC = xaAirPtwCwFnProvSub(fn, sub, mapPut(new Map(), nm, cons(sym("const"), sub)), new Map(), 32n);
+    if (al_truthy(xaAirPtwCwBlksRetSubP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), sub, mapPut(new Map(), nm, cons(sym("const"), sub)), pmC))) {
+      return mapPut(acc, nm, cons(sym("const"), sub));
+    } else if ((p0 === null)) {
+      return xaAirPtwCwInitRetmOne(fn, nm, tail(subs), acc);
+    } else {
+      const seedM = mapPut(new Map(), nm, [sym("pass"), 0n, sub]);
+      const pmP = xaAirPtwCwFnProvSub(fn, sub, seedM, mapPut(new Map(), p0, sub), 32n);
+      if (al_truthy(xaAirPtwCwBlksRetSubP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), sub, seedM, pmP))) {
+        return mapPut(acc, nm, [sym("pass"), 0n, sub]);
+      } else {
+        return xaAirPtwCwInitRetmOne(fn, nm, tail(subs), acc);
+      }
+    }
+  }
+}
+
+/** Seed `ret-m` with tentative `'pass pidx sub` entries for all candidates in `cand-m` (and their `__pwf` twins) + single-ret helpers. */
+// local
+function xaAirPtwCwSeedRetm(fns, candM, subs) {
+  const r0 = xaAirPtwCwInitRetm(fns, subs, new Map());
+  return xaAirPtwCwSeedCandRetm(mapKeys(candM), candM, r0);
+}
+
+/** Add tentative `(list 'pass pidx sub)` to `ret-m` for every candidate `<base>` and `<base>__pwf` not already `'const`. */
+// local
+function xaAirPtwCwSeedCandRetm(ks, candM, r) {
+  if ((ks === null)) {
+    return r;
+  } else {
+    const bn = head(ks);
+    const ci = (candM.get(bn) ?? null);
+    const pwfNm = nth(0n, ci);
+    const pidx = nth(1n, ci);
+    const sub = nth(2n, ci);
+    const pwfPidx = nth(3n, ci);
+    const r1 = (r.has(bn) ? r : mapPut(r, bn, [sym("pass"), pidx, sub]));
+    const r2 = (r1.has(pwfNm) ? r1 : mapPut(r1, pwfNm, [sym("pass"), pwfPidx, sub]));
+    return xaAirPtwCwSeedCandRetm(tail(ks), candM, r2);
+  }
+}
+
+/** One greatest-fixpoint pruning pass over `ret-m`, dropping entries whose function fails `xa-air-ptw-cw-blks-ret-sub-p`. */
+// local
+function xaAirPtwCwPruneRetm(ks, fnM, retM, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const nm = head(ks);
+    const ri = (retM.get(nm) ?? null);
+    const fn = (fnM.get(nm) ?? null);
+    const blks = ((fn === null) ? null : xaAirFnBlocks(fn));
+    const ok = (
+      (!(fn === null))
+        ? (
+          (xaListLen(xaAirFnRets(fn)) === 1n)
+            ? (
+              (al_len(blks) > 0n)
+                ? (() => {
+                  const want = (al_eq(head(ri), sym("const")) ? tail(ri) : nth(2n, ri));
+                  const ps = xaAirBlkParams(xaAirVBlkAt(blks, 0n));
+                  const pm0 = (
+                    al_eq(head(ri), sym("const"))
+                      ? new Map()
+                      : (() => {
+                        const pidx = nth(1n, ri);
+                        if ((pidx < xaListLen(ps))) {
+                          return mapPut(new Map(), xaAirVParamName(nth(pidx, ps)), want);
+                        } else {
+                          return new Map();
+                        }
+                      })()
+                  );
+                  const pm = xaAirPtwCwFnProvSub(fn, want, retM, pm0, 32n);
+                  return xaAirPtwCwBlksRetSubP(blks, 0n, al_len(blks), want, retM, pm);
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirPtwCwPruneRetm(tail(ks), fnM, retM, (al_truthy(ok) ? mapPut(acc, nm, ri) : acc));
+  }
+}
+
+/** Iterate greatest-fixpoint pruning on `ret-m` until stable; FAILS CLOSED (`(map)`) on budget exhaustion. */
+// local
+/** @param {bigint} rem */
+function xaAirPtwCwGfpRetm(fnM, retM, rem) {
+  if ((al_len(retM) === 0n)) {
+    return retM;
+  } else {
+    const r1 = xaAirPtwCwPruneRetm(mapKeys(retM), fnM, retM, new Map());
+    if ((al_len(r1) === al_len(retM))) {
+      return r1;
+    } else if ((rem <= 0n)) {
+      return new Map();
+    } else {
+      return xaAirPtwCwGfpRetm(fnM, r1, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Check all direct `call`/`tailcall` sites in `fn` against `direct-m`, returning updated `bad-m` of disproved candidates. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirPtwCwCheckCallsInsts(insts, i, n, directM, pm, badM) {
+  if ((i >= n)) {
+    return badM;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    const bad1 = (
+      (al_equal(op, "call") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? xaAirPtwCwCheckOneCall(al_str(xaAirVOpArg1(head(args))), tail(args), directM, pm, badM)
+        : badM
+    );
+    return xaAirPtwCwCheckCallsInsts(insts, al_wrap((i + 1n)), n, directM, pm, bad1);
+  }
+}
+
+/** Verify one direct call `(cn cargs...)` against `direct-m`; mark `cn` in `bad-m` if arg `pidx` lacks exact `sub`. */
+// local
+function xaAirPtwCwCheckOneCall(cn, cargs, directM, pm, badM) {
+  const ci = (directM.get(cn) ?? null);
+  if ((ci === null)) {
+    return badM;
+  } else {
+    const pidx = nth(1n, ci);
+    const want = nth(2n, ci);
+    const a = ((pidx < xaListLen(cargs)) ? nth(pidx, cargs) : null);
+    const av = (al_truthy(a) ? xaAirPwfVar(a) : null);
+    if ((al_truthy(av) && al_equal((pm.get(av) ?? null), want))) {
+      return badM;
+    } else {
+      return mapPut(badM, cn, true);
+    }
+  }
+}
+
+/** Check all blocks of one caller `fn` against `direct-m` (skipping old wrapper `<base>` bodies whose calls die on collapse). */
+// local
+/** @param {bigint} bi @param {bigint} nb */
+function xaAirPtwCwCheckCallerBlks(blks, bi, nb, directM, pm, badM) {
+  if ((bi >= nb)) {
+    return badM;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(b);
+    const bad1 = xaAirPtwCwCheckCallsInsts(insts, 0n, xaAirVNinsts(insts), directM, pm, badM);
+    const tm = xaAirBlkTerm(b);
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    const bad2 = (
+      (al_equal(top, "tailcall") && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+        ? xaAirPtwCwCheckOneCall(al_str(xaAirVOpArg1(head(targs))), tail(targs), directM, pm, bad1)
+        : bad1
+    );
+    return xaAirPtwCwCheckCallerBlks(blks, al_wrap((bi + 1n)), nb, directM, pm, bad2);
+  }
+}
+
+/** Build `pwf-nm -> base-nm` lookup map for `direct-m`. */
+// local
+function xaAirPtwCwPwfToBase(ks, directM, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const bn = head(ks);
+    return xaAirPtwCwPwfToBase(tail(ks), directM, mapPut(acc, nth(0n, (directM.get(bn) ?? null)), bn));
+  }
+}
+
+/** One greatest-fixpoint check pass over all callers in `fns`, returning `bad-m` of candidates with any unproven call site. */
+// local
+function xaAirPtwCwCheckAllCallers(fns, directM, pwf2b, retM, subs, badM) {
+  if ((fns === null)) {
+    return badM;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    if (directM.has(nm)) {
+      return xaAirPtwCwCheckAllCallers(tail(fns), directM, pwf2b, retM, subs, badM);
+    } else {
+      const bn = (pwf2b.get(nm) ?? null);
+      const ci = (al_truthy(bn) ? (directM.get(bn) ?? null) : null);
+      const blks = xaAirFnBlocks(fn);
+      const ps = ((al_len(blks) > 0n) ? xaAirBlkParams(xaAirVBlkAt(blks, 0n)) : null);
+      const pm0 = (
+        (al_truthy(ci) && (nth(3n, ci) < xaListLen(ps)))
+          ? mapPut(new Map(), xaAirVParamName(nth(nth(3n, ci), ps)), nth(2n, ci))
+          : new Map()
+      );
+      const pm = xaAirPtwCwFnProvSubs(fn, subs, retM, pm0, new Map());
+      const bad1 = xaAirPtwCwCheckCallerBlks(blks, 0n, al_len(blks), directM, pm, badM);
+      return xaAirPtwCwCheckAllCallers(tail(fns), directM, pwf2b, retM, subs, bad1);
+    }
+  }
+}
+
+/** Drop keys in `bad-m` from `direct-m`. */
+// local
+function xaAirPtwCwDropBad(ks, directM, badM, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaAirPtwCwDropBad(tail(ks), directM, badM, (badM.has(k) ? acc : mapPut(acc, k, (directM.get(k) ?? null))));
+  }
+}
+
+/** Iterate greatest-fixpoint verification on `direct-m` until every surviving candidate is proven; FAILS CLOSED (`(map)`) on exhaustion. */
+// local
+/** @param {bigint} rem */
+function xaAirPtwCwGfpDirect(fns, directM, retM, subs, rem) {
+  if ((al_len(directM) === 0n)) {
+    return directM;
+  } else {
+    const pwf2b = xaAirPtwCwPwfToBase(mapKeys(directM), directM, new Map());
+    const bad = xaAirPtwCwCheckAllCallers(fns, directM, pwf2b, retM, subs, new Map());
+    if ((al_len(bad) === 0n)) {
+      return directM;
+    } else if ((rem <= 0n)) {
+      return new Map();
+    } else {
+      return xaAirPtwCwGfpDirect(fns, xaAirPtwCwDropBad(mapKeys(directM), directM, bad, new Map()), retM, subs, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/**
+ * Collapse every verified `<base>` wrapper in `direct-m` to a single 1-block tailcall trampoline to `<base>__pwf`
+ * (dropping `ptw_sb`/`ptw_tg`/`ptw_hd`/`ptw_ow` and the entire dead fallback body while keeping all names/labels intact).
+ */
+// local
+function xaAirPtwCwCollapseOne(fn) {
+  const blks = xaAirFnBlocks(fn);
+  const b0 = al_vec_ref(blks, 0n);
+  const b4 = al_vec_ref(blks, 4n);
+  const nb0 = xaAirMkBlk(0n, "ptw_go", xaAirBlkParams(b0), xaAirBlkInsts(b4), xaAirBlkTerm(b4), null);
+  const nblks = xaAirListToVec([nb0]);
+  const nfn = xaAirMkFn(
+    xaAirFnName(fn),
+    xaAirFnParams(fn),
+    xaAirFnRets(fn),
+    xaAirFnEffects(fn),
+    xaAirFnCaps(fn),
+    nblks,
+    new Map(),
+    null,
+    new Map(),
+    xaAirFnAttrs(fn)
+  );
+  return xaAirOptRebuildFn(nfn, nblks);
+}
+
+/** Apply 1-block `ptw_go` collapse to every verified wrapper in `direct-m` across `fns`. */
+// local
+function xaAirPtwCwApply(fns, directM, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    return xaAirPtwCwApply(tail(fns), directM, cons((directM.has(xaAirFnName(fn)) ? xaAirPtwCwCollapseOne(fn) : fn), acc));
+  }
+}
+
+/** Collect unique candidate subtags from `cand-m`. */
+// local
+function xaAirPtwCwCandSubs(ks, candM, seen, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const s = nth(2n, (candM.get(head(ks)) ?? null));
+    if (seen.has(s)) {
+      return xaAirPtwCwCandSubs(tail(ks), candM, seen, acc);
+    } else {
+      return xaAirPtwCwCandSubs(tail(ks), candM, mapPut(seen, s, true), cons(s, acc));
+    }
+  }
+}
+
+/** Convert an optional list or map of exported names `exps` into a fast O(1) lookup map. */
+// local
+function xaAirPtwCwToMap(exps, acc) {
+  if (mapp(exps)) {
+    return exps;
+  } else if ((exps === null)) {
+    return acc;
+  } else {
+    return xaAirPtwCwToMap(tail(exps), mapPut(acc, al_str(head(exps)), true));
+  }
+}
+
+/** Closed-world post-R4 pass: collapse provably writable single-param PTW wrapper/twin pairs in standalone `lmod`. */
+function xaAirPtwCollapseCwMod(lmod, expM, topFn) {
+  const fns = xaAirModFuncs(lmod);
+  const em = xaAirPtwCwToMap(expM, new Map());
+  const fnM = xaAirWproofFnMapAdd(fns, new Map());
+  const c0 = xaAirPtwCwCollectCands(fns, fnM, em, topFn, new Map());
+  if ((al_len(c0) === 0n)) {
+    return lmod;
+  } else {
+    const modData = xaAirModData(lmod);
+    const sr = xaAirPtwCwScanMod(fns, xaAirPtwCwScanAtoms(modData, new Map()));
+    const bcloTbl = xaAirRtBcloTable();
+    const br0 = (al_truthy(head(sr)) ? xaAirRtCollectFnsBclos(fns, bcloTbl, new Map(), null) : null);
+    const br1 = (al_truthy(head(sr)) ? xaAirRtScanSexpBclos(modData, bcloTbl, head(br0), tail(br0)) : null);
+    if (((!al_truthy(head(sr))) ||
+      (!(al_truthy(xaAirPtwCwEscSafeP(mapKeys(tail(sr)), bcloTbl)))) ||
+      (!(al_truthy(xaAirPtwCwBclosSafeP(tail(br1), bcloTbl)))))) {
+      return lmod;
+    } else {
+      const c1 = xaAirPtwCwFilterEsc(mapKeys(c0), c0, tail(sr), new Map());
+      if ((al_len(c1) === 0n)) {
+        return lmod;
+      } else {
+        const subs = xaAirPtwCwCandSubs(mapKeys(c1), c1, new Map(), null);
+        const ret0 = xaAirPtwCwSeedRetm(fns, c1, subs);
+        const retM = xaAirPtwCwGfpRetm(fnM, ret0, 32n);
+        const directM = xaAirPtwCwGfpDirect(fns, c1, retM, subs, 32n);
+        if ((al_len(directM) === 0n)) {
+          return lmod;
+        } else {
+          return xaAirMkMod(xaAirModName(lmod), modData, xaAirPtwCwApply(fns, directM, null), xaAirModAttrs(lmod));
+        }
+      }
     }
   }
 }

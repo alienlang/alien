@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3648,6 +3648,19 @@ def xa_be_wasm_wasi_imports(wasi):
     else:
         return None
 
+# Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
+# local
+def xa_be_wasm_prep_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps, shake_p):
+    l0 = (
+        xa_air_opt_no_sb2_mod(xa_air_ptw_collapse_cw_mod(lmod, {}, top_fn))
+        if (al_truthy(shake_p) and (not al_truthy(lib_p)) and (exps is None))
+        else lmod
+    )
+    if al_truthy(shake_p):
+        return xa_be_wasm_shake_user_lmod(l0, cmod, top_fn, fn_lbl_map, lib_p, exps)
+    else:
+        return l0
+
 # Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 # Lowering marks modules with validated extern-c imports privileged for FFI.
 # !caps: (!fs-ro !exec !try)
@@ -3658,11 +3671,7 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
     td = tgt_desc
     wasi = xa_tgt_wasi_p(td)
     has_ffi = (al_bool((not (exps is None))) or al_bool((not (exts is None))))
-    lmod1 = (
-        xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps)
-        if al_truthy(shake_p)
-        else lmod
-    )
+    lmod1 = xa_be_wasm_prep_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps, shake_p)
     wl_pr = xa_be_wasm_prep_leaf_mod(lmod1, exps, td)
     lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(head(wl_pr), data_map), cmod, td)
     bclo_tbl = xa_air_rt_bclo_table()

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5562,6 +5562,17 @@ func xaBeWasmWasiImports(wasi any) any {
 	}
 }
 
+// Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns.
+// local
+func xaBeWasmPrepUserLmod(lmod any, cmod any, topFn any, fnLblMap any, libP any, exps any, shakeP any) any {
+	l0 := func() any { if (alTruthy(shakeP) && (!alTruthy(libP)) && (exps == nil)) { return xaAirOptNoSb2Mod(xaAirPtwCollapseCwMod(lmod, map[any]any{}, topFn)) }; return lmod }()
+	if alTruthy(shakeP) {
+		return xaBeWasmShakeUserLmod(l0, cmod, topFn, fnLblMap, libP, exps)
+	} else {
+		return l0
+	}
+}
+
 // Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 // Lowering marks modules with validated extern-c imports privileged for FFI.
 // !caps: (!fs-ro !exec !try)
@@ -5572,7 +5583,7 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	td := tgtDesc
 	wasi := xaTgtWasiP(td)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
-	lmod1 := func() any { if alTruthy(shakeP) { return xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) }; return lmod }()
+	lmod1 := xaBeWasmPrepUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps, shakeP)
 	wlPr := xaBeWasmPrepLeafMod(lmod1, exps, td)
 	lmod2 := xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(alHead(wlPr), dataMap), cmod, td)
 	bcloTbl := xaAirRtBcloTable()
