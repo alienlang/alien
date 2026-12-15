@@ -5078,30 +5078,35 @@ fn xa_air_fns_x64_tgt_p(fns: Val) -> Val {
     }
 }
 
+/// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 pub fn xa_air_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
     let f0 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn_, ro_fns)))));
-    if ((!al_truthy(&(xa_air_opt_loop_enabled_p(f0)))) || al_truthy(&(xa_air_ptw_cold_wrap_p(f0)))) {
-        xa_air_wproof_l_check(f0)
-    } else {
-        let f1 = xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(f0));
-        let f2 = xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(f1));
-        let f2b = (if al_eq(f2, f1) { f2 } else { xa_air_opt_r1_sar3_fn(f2) });
-        let f3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(f2b));
-        let f3b = (if al_eq(f3, f2b) { f3 } else { xa_air_opt_r1_sar3_fn(f3) });
-        let f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
-        let f5 = xa_air_opt_r1_load2_win_fn(f4);
-        let f6 = (if al_eq(f5, f4) { f5 } else { xa_air_opt_r1_sink_br_fn(f5) });
-        let f7 = {
-            let fa = xa_air_fn_attrs(f6);
-            if (al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-wasm"))) ||
-                al_truthy(&(xa_air_v_has_attr_p(fa, "opt-size")))) {
-                f6
-            } else {
-                xa_air_opt_l_hoist_imm64_fn(f6)
+    xa_be_wasm_spec_str_fn(
+        if ((!al_truthy(&(xa_air_opt_loop_enabled_p(f0)))) || al_truthy(&(xa_air_ptw_cold_wrap_p(f0)))) {
+            xa_air_wproof_l_check(f0)
+        } else {
+            {
+                let f1 = xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(f0));
+                let f2 = xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(f1));
+                let f2b = (if al_eq(f2, f1) { f2 } else { xa_air_opt_r1_sar3_fn(f2) });
+                let f3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(f2b));
+                let f3b = (if al_eq(f3, f2b) { f3 } else { xa_air_opt_r1_sar3_fn(f3) });
+                let f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
+                let f5 = xa_air_opt_r1_load2_win_fn(f4);
+                let f6 = (if al_eq(f5, f4) { f5 } else { xa_air_opt_r1_sink_br_fn(f5) });
+                let f7 = {
+                    let fa = xa_air_fn_attrs(f6);
+                    if (al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-wasm"))) ||
+                        al_truthy(&(xa_air_v_has_attr_p(fa, "opt-size")))) {
+                        f6
+                    } else {
+                        xa_air_opt_l_hoist_imm64_fn(f6)
+                    }
+                };
+                xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7))
             }
-        };
-        xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7))
-    }
+        }
+    )
 }
 
 pub fn xa_air_opt_l_fn_post(fn_: Val) -> Val {

@@ -165,9 +165,14 @@
             (if (<= slen 0) (ret (data "rt_d_empty")))
             (if (== slen 1)
               (let* ((sp ptr (i64->ptr (- w 5))) (bstr val (load val sp 8)) (off i64 (load i64 sp 16))
-                     (b i64 (zext i64 (load i8 (i64->ptr (+ (- (val->i64 bstr) 2) 16)) off)))
-                     (tbl i64 (val->i64 (data "rt_d_byte_strs"))))
-                (ret (i64->val (or (+ tbl (* b 24)) 2)))))
+                     (b i64 (zext i64 (load i8 (i64->ptr (+ (- (val->i64 bstr) 2) 16)) off))))
+                (impl
+                  (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+                  (portable
+                    (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0)))
+                      (if (== tbl 0)
+                        (tailcall "rt_w1d_byte_str_init_get" b))
+                      (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2))))))))
             (let* ((out val (call "rt_str_alloc_any" slen)) (oo i64 (- (val->i64 out) 2))
                    (sp ptr (i64->ptr (- (val->i64 sl) 5))) (bstr val (load val sp 8))
                    (off i64 (load i64 sp 16)) (src i64 (+ (+ (- (val->i64 bstr) 2) 16) off)))

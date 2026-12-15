@@ -584,10 +584,46 @@ private fun xaAirRtW1dSlicePart02(): Any? {
                                             "off"
                                         )
                                     )
-                                ),
-                                listOf("tbl", "i64", listOf("val->i64", listOf("data", "rt_d_byte_strs")))
+                                )
                             ),
-                            listOf("ret", listOf("i64->val", listOf("or", listOf("+", "tbl", listOf("*", "b", 24L)), 2L)))
+                            listOf(
+                                "impl",
+                                listOf(
+                                    "wasm32",
+                                    listOf(
+                                        "ret",
+                                        listOf(
+                                            "i64->val",
+                                            listOf(
+                                                "or",
+                                                listOf("+", listOf("val->i64", listOf("data", "rt_d_byte_strs")), listOf("*", "b", 24L)),
+                                                2L
+                                            )
+                                        )
+                                    )
+                                ),
+                                listOf(
+                                    "portable",
+                                    listOf(
+                                        "let",
+                                        listOf(
+                                            listOf(
+                                                "tbl",
+                                                "i64",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_bss_str_cache")), 0L)
+                                            )
+                                        ),
+                                        listOf("if", listOf("==", "tbl", 0L), listOf("tailcall", "rt_w1d_byte_str_init_get", "b")),
+                                        listOf(
+                                            "ret",
+                                            listOf(
+                                                "i64->val",
+                                                listOf("or", listOf("+", listOf("+", "tbl", 2400L), listOf("*", "b", 24L)), 2L)
+                                            )
+                                        )
+                                    )
+                                )
+                            )
                         )
                     ),
                     listOf(

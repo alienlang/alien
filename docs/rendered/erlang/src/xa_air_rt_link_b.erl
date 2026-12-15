@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 62 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
@@ -17,7 +17,6 @@ xa_air_rt_diet_ref_bits_hi(Nm, Bits) ->
     end,
     B10 = case (al_truthy(xa_air_rt_diet_has_sub_p(Nm, "map")) orelse
         al_truthy(xa_air_rt_diet_has_sub_p(Nm, "hnode")) orelse
-        al_truthy(xa_air_rt_diet_has_sub_p(Nm, "parse_lisp")) orelse
         al_truthy(xa_air_rt_diet_has_sub_p(Nm, "json"))) of
         true -> (B9 bor 1024);
         false -> B9
@@ -209,6 +208,49 @@ xa_air_rt_refs_use_sym_p(Refs) ->
         end
     end.
 
+%% True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+% local
+xa_air_rt_refs_use_hot_sym_p(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Nm = al_car(Refs),
+            (is_list(Nm) andalso
+                ((Nm =:= "rt_b_string_to_symbol") orelse
+                    (Nm =:= "rt_clo_string_to_symbol") orelse
+                    (Nm =:= "rt_b_sym") orelse
+                    (Nm =:= "rt_clo_sym") orelse
+                    (Nm =:= "rt_b_slice_to_symbol") orelse
+                    (Nm =:= "rt_clo_slice_to_symbol") orelse
+                    (Nm =:= "rt_str_range_to_sym") orelse
+                    (Nm =:= "rt_b_parse_lisp") orelse
+                    (Nm =:= "rt_clo_parse_lisp")))
+        end) of
+            true -> true;
+            false -> xa_air_rt_refs_use_hot_sym_p(al_cdr(Refs))
+        end
+    end.
+
+%% True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+% local
+xa_air_rt_refs_use_eb_p(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Nm = al_car(Refs),
+            (is_list(Nm) andalso
+                ((Nm =:= "rt_ext_bytes_from_str") orelse
+                    (Nm =:= "rt_clo_ext_bytes_from_str") orelse
+                    (Nm =:= "rt_ffi_ext_bytes_wrap") orelse
+                    (Nm =:= "rt_clo_ffi_ext_bytes_wrap") orelse
+                    (Nm =:= "rt_ffi_cmutbytes_to_val") orelse
+                    (Nm =:= "rt_b_ext_bytes_from_str")))
+        end) of
+            true -> true;
+            false -> xa_air_rt_refs_use_eb_p(al_cdr(Refs))
+        end
+    end.
+
 %% Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 % local
 xa_air_rt_append_cli_zero_alts(UAll, Cmod, CliMainP, AllZeroP, HasReplP, ScalarP, CliArgsP, Ubits, Acc) ->
@@ -284,7 +326,10 @@ end) | al_cons(["rt_cli_args_list" | "rt_cli_noop_id"], B0)];
     end,
     case ((not al_truthy(CliMainP)) andalso al_truthy(AllZeroP) andalso al_truthy(ScalarP)) of
         true -> al_cons(["rt_cli_emit_result" | "rt_cli_emit_result_scalar"], A1);
-        false -> A1
+        false -> case ((not al_truthy(CliMainP)) andalso al_truthy(xa_air_m4b_exports_no_ret_pair_p(Cmod))) of
+            true -> al_cons(["rt_cli_emit_result" | "rt_cli_emit_result_nopair"], A1);
+            false -> A1
+        end
     end.
 
 %% Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
@@ -324,10 +369,20 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
             (not al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", ExtraRoots)));
         false -> nil
     end,
-    A0 = xa_air_rt_standalone_jit_alts(),
+    A0 = al_cons(["rt_w1n_fmt_u64_long" | "rt_w1n_fmt_u64_long_diet"], xa_air_rt_standalone_jit_alts()),
     A1 = case al_truthy(ParP) of
         true -> A0;
-        false -> al_cons(["rt_sb_unlock_locks" | "rt_sb_unlock_locks_nopar"], A0)
+        false ->
+            xa_append_fast(
+                [
+                    ["rt_sb_unlock_locks" | "rt_sb_unlock_locks_nopar"],
+                    ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w2p_sbin_drop" | "rt_w1s_los_drop"],
+                    ["rt_w2p_sbin_release_all_tc" | "rt_w1s_los_release_all_tc"],
+                    ["rt_w1s_gc_scan_major_loop_sbin" | "rt_w1s_gc_scan_major_loop_sbin_diet"]
+                ],
+                A0
+            )
     end,
     A2 = case (al_truthy(ParP) orelse
         al_truthy(xa_air_rt_refs_use_apply_p(UBoth)) orelse
@@ -340,7 +395,7 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
     end,
     A3 = case al_truthy(DaemonP) of
         true -> A2;
-        false -> al_cons(["rt_cli_run_comp_daemon" | "rt_cli_no_comp_daemon"], A2)
+        false -> [["rt_cli_run_comp_daemon" | "rt_cli_no_comp_daemon"] | [["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"] | [["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1s_helper_reap" | "rt_pal_futex_table_destroy"], A2)]]]
     end,
     A3b = case ((not (Cmod =:= nil orelse Cmod =:= [])) andalso al_null(xa_cmod_xcmprof(Cmod))) of
         true -> al_cons(["rt_print_profile" | "rt_print_profile_empty"], A3);
@@ -350,15 +405,35 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
         true -> A3b;
         false -> al_cons(["rt_err_arity_clo" | "rt_err_arity"], A3b)
     end,
-    A3d = case al_truthy(TryP) of
+    A3c1 = case (al_truthy(xa_air_rt_in_list_p("rt_err_i64_val", UBoth)) orelse
+        al_truthy(xa_air_rt_in_list_p("rt_err_i64_val", ExtraRoots))) of
         true -> A3c;
-        false -> al_cons(["rt_fatal_str" | "rt_fatal_str_plain"], A3c)
+        false -> al_cons(["rt_err_i64_msg" | "rt_err_type"], A3c)
+    end,
+    A3c2 = case al_truthy(ArenaP) of
+        true -> A3c1;
+        false ->
+            xa_append_fast(
+                [
+                    ["rt_arena_unwind_to" | "rt_pal_futex_table_destroy"],
+                    ["rt_arena_unwind_to_depth" | "rt_pal_futex_table_destroy"],
+                    ["rt_w1s_sync_arenas" | "rt_pal_futex_table_destroy"],
+                    ["rt_w1s_arena_grow" | "rt_pal_futex_table_init"]
+                ],
+                A3c1
+            )
+    end,
+    A3d = case al_truthy(TryP) of
+        true -> A3c2;
+        false -> al_cons(["rt_fatal_str" | "rt_fatal_str_plain"], A3c2)
     end,
     Ubits = xa_air_rt_diet_scan_bits(UBoth, 0),
     NoConsts = ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
         al_null(xa_cmod_xcmsymord(Cmod)) andalso
         al_null(xa_cmod_xcmbigord(Cmod)) andalso
         al_null(xa_cmod_xcmquos(Cmod))),
+    NoQs = ((Cmod =:= nil orelse Cmod =:= []) orelse
+        al_null(xa_qs_static_quos(xa_cmod_xcmquos(Cmod), nil))),
     ScalarP = case (not al_truthy(ParP)) of
         true ->
             case (not al_truthy(TryP)) of
@@ -414,13 +489,19 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
             end;
         false -> nil
     end,
+    StSymP = ((not al_truthy(NoSymP)) andalso
+        (not al_truthy(ParP)) andalso
+        (not al_truthy(xa_air_rt_refs_use_hot_sym_p(UBoth)))),
     A3f = case al_truthy(NoSymP) of
         true -> [["rt_intern_buf" | "rt_intern_t_only"] | al_cons(["rt_w1s_gc_sweep_syms_2gen" | "rt_freeze_noop"], A3e)];
-        false -> A3e
+        false -> case al_truthy(StSymP) of
+            true -> [["rt_intern_buf" | "rt_st_intern_buf_ptr"] | [["rt_intern_buf_ptr" | "rt_st_intern_buf_ptr"] | al_cons(["rt_b_string_to_symbol" | "rt_st_string_to_symbol"], A3e)]];
+            false -> A3e
+        end
     end,
-    A3g = case (al_truthy(ParP) orelse (not al_truthy(NoConsts))) of
+    A3g = case (al_truthy(ParP) orelse (not al_truthy(NoQs))) of
         true -> A3f;
-        false -> case al_truthy(ScalarP) of
+        false -> case (al_truthy(NoConsts) andalso al_truthy(ScalarP)) of
             true -> al_cons(["rt_freeze_const_globals" | "rt_freeze_noop"], A3f);
             false -> al_cons(["rt_freeze_const_globals" | "rt_freeze_soft_init"], A3f)
         end
@@ -432,15 +513,38 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
     case (not ((Bits band 16384) =:= 0)) of
         true -> A3g;
         false ->
+            EbP = case xa_air_rt_refs_use_eb_p(UBoth) of
+                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                _ ->
+                    xa_air_rt_refs_use_eb_p(ExtraRoots)
+            end,
+            A3h = case al_truthy(EbP) of
+                true -> A3g;
+                false -> [["rt_ext_bytes_prescan_no_host" | "rt_pal_futex_table_destroy"] | al_cons(["rt_ext_bytes_prescan_no_host_chk" | "rt_lib_stop_threads_nopar"], A3g)]
+            end,
+            A3i = case ((not al_truthy(ParP)) andalso (not al_truthy(EbP)) andalso ((Bits band 258) =:= 0)) of
+                true -> al_cons(["rt_w1d_fmt_cold" | "rt_w1d_fmt_obj_str"], A3h);
+                false -> A3h
+            end,
             A4 = case ((Bits band 1) =:= 0) of
-                true -> xa_append_fast(xa_air_rt_no_flt_elf_alts(), A3g);
-                false -> A3g
+                true -> xa_append_fast(xa_air_rt_no_flt_elf_alts(), A3i);
+                false -> case (((Ubits band 1) =:= 0) andalso al_truthy(xa_air_m4b_exports_no_arg_flt_p(Cmod))) of
+                    true -> al_cons(["rt_f64_parse_str" | "rt_f64_parse_str_diet"], xa_append_fast(xa_air_rt_no_flt_except_parse_alts(), A3i));
+                    false -> case ((Ubits band 1) =:= 0) of
+                        true -> [["rt_f64_parse_str" | "rt_f64_parse_str_diet"] | al_cons(["rt_ryu_format" | "rt_w1n_ryu_diet"], A3i)];
+                        false -> A3i
+                    end
+                end
             end,
             A5 = case ((Bits band 2) =:= 0) of
                 true -> xa_append_fast(xa_air_rt_no_fut_elf_alts(), A4);
                 false -> A4
             end,
-            A6 = xa_air_rt_append_sub_elf_alts(Bits, A5),
+            A5b = case ((Bits band 508) =:= 0) of
+                true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A5)]];
+                false -> A5
+            end,
+            A6 = xa_air_rt_append_sub_elf_alts(Bits, A5b),
             case ((not al_truthy(ArenaP)) andalso
                 (not al_truthy(ParP)) andalso
                 (not al_truthy(TryP)) andalso
@@ -549,13 +653,13 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
                     xa_air_rt_refs_use_arena_p(ExtraRoots)
             end
     end,
-    A0 = xa_append_fast(
-        xa_air_rt_standalone_jit_alts(),
-        xa_append_fast(
-            xa_air_rt_nonjit_sb_alts(),
-            [["rt_ffi_sb_cap_val" | "rt_err_type"], ["rt_ffi_sb_cap_i64" | "rt_err_type"]]
-        )
-    ),
+    A0 = al_cons(["rt_w1n_fmt_u64_long" | "rt_w1n_fmt_u64_long_diet"], xa_append_fast(
+    xa_air_rt_standalone_jit_alts(),
+    xa_append_fast(
+        xa_air_rt_nonjit_sb_alts(),
+        [["rt_ffi_sb_cap_val" | "rt_err_type"], ["rt_ffi_sb_cap_i64" | "rt_err_type"]]
+    )
+)),
     A1a = case al_truthy(ParP) of
         true -> A0;
         false ->
@@ -564,6 +668,7 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
                     ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
                     ["rt_w2p_sbin_drop" | "rt_w1s_los_drop"],
                     ["rt_w2p_sbin_release_all_tc" | "rt_w1s_los_release_all_tc"],
+                    ["rt_w1s_gc_scan_major_loop_sbin" | "rt_w1s_gc_scan_major_loop_sbin_diet"],
                     ["rt_w2p_sym_young_clear" | "rt_lib_stop_threads_nopar"]
                 ],
                 xa_append_fast(xa_air_rt_compact_nopar_alts(), A0)
@@ -695,11 +800,28 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
             case al_truthy(AllValP) of
                 true -> A3;
                 false ->
-                    A4 = case ((Bits band 1) =:= 0) of
-                        true -> xa_append_fast(xa_air_rt_no_flt_elf_alts(), A3);
-                        false -> A3
+                    EbP = case xa_air_rt_refs_use_eb_p(URefs) of
+                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                        _ ->
+                            xa_air_rt_refs_use_eb_p(ExtraRoots)
                     end,
-                    xa_air_rt_append_sub_obj_alts(Bits, A4)
+                    A3b = case al_truthy(EbP) of
+                        true -> A3;
+                        false -> [["rt_ext_bytes_prescan_no_host" | "rt_aot_jit_unwind"] | al_cons(["rt_ext_bytes_prescan_no_host_chk" | "rt_lib_stop_threads_nopar"], A3)]
+                    end,
+                    A3c = case ((not al_truthy(ParP)) andalso (not al_truthy(EbP)) andalso ((Bits band 258) =:= 0)) of
+                        true -> al_cons(["rt_w1d_fmt_cold" | "rt_w1d_fmt_obj_str"], A3b);
+                        false -> A3b
+                    end,
+                    A4 = case ((Bits band 1) =:= 0) of
+                        true -> xa_append_fast(xa_air_rt_no_flt_elf_alts(), A3c);
+                        false -> A3c
+                    end,
+                    A4b = case ((Bits band 508) =:= 0) of
+                        true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A4)]];
+                        false -> A4
+                    end,
+                    xa_air_rt_append_sub_obj_alts(Bits, A4b)
             end
     end.
 
@@ -1593,7 +1715,8 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_has_sse42",
         "rt_mmap_tab",
         "rt_uring_tab",
-        "rt_slab_pool"
+        "rt_slab_pool",
+        "rt_bss_str_cache"
     ],
     All = xa_append_fast(maps:keys(Lmap), xa_append_fast(Tramps, xa_append_fast(Globals, maps:keys(Bclo)))),
     xa_air_rt_jit_syms_dedup(xa_air_rt_jit_filter_keys(All, nil), #{}, nil).

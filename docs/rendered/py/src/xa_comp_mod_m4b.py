@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -713,32 +713,157 @@ def xa_air_m4b_generic_cli_roots():
         "rt_cli_emit_result"
     ]
 
-# Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+# True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
 # local
-def xa_air_m4b_exports_arity_loop(names, cmod, funs, mode):
+def xa_air_m4b_scalar_gk_ok_p(gk, mode):
+    if (not stringp(gk)):
+        return None
+    elif al_eq(mode, sym("nopair")):
+        return (al_bool((not al_equal(gk, "pair"))) and al_bool((not al_equal(gk, "list"))))
+    elif al_eq(mode, sym("noflt")):
+        return al_bool((not (xa_str_in(
+            gk,
+            "fix",
+            "int",
+            "bigint",
+            "string",
+            "symbol",
+            "pid",
+            "slice",
+            "strbuf",
+            "ext-bytes",
+            "mut-bytes",
+            "closure",
+            "i64-vec",
+            "i32-vec",
+            "u8-vec",
+            "raw-i64-struct"
+        ) is None)))
+    else:
+        return None
+
+# True when every union member descriptor in `ds` satisfies `mode`.
+# local
+def xa_air_m4b_guard_list_ok_p(ds, mode):
+    if (ds is None):
+        return True
+    elif al_truthy(xa_air_m4b_guard_desc_ok_p(head(ds), mode)):
+        return xa_air_m4b_guard_list_ok_p(tail(ds), mode)
+    else:
+        return None
+
+# True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+# satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+# local
+def xa_air_m4b_guard_desc_ok_p(d, mode):
+    if stringp(d):
+        return xa_air_m4b_scalar_gk_ok_p(d, mode)
+    elif (not pairp(d)):
+        return None
+    elif al_eq(head(d), sym("opt")):
+        return xa_air_m4b_guard_desc_ok_p(nth(1, d), mode)
+    elif al_eq(head(d), sym("or")):
+        return (xa_air_m4b_guard_list_ok_p(tail(d), mode) if pairp(tail(d)) else None)
+    elif (al_eq(head(d), sym("symlit")) or al_eq(head(d), sym("raw-i64-struct"))):
+        return True
+    elif al_eq(head(d), sym("tvec")):
+        if al_eq(mode, sym("noflt")):
+            return al_bool((not (xa_str_in(nth(1, d), "i64-vec", "i32-vec", "u8-vec") is None)))
+        else:
+            return True
+    elif (al_eq(head(d), sym("rec")) or
+        al_eq(head(d), sym("pvec")) or
+        al_eq(head(d), sym("tup")) or
+        al_eq(head(d), sym("struct")) or
+        al_eq(head(d), sym("adt")) or
+        al_eq(head(d), sym("raw-f64-struct"))):
+        return al_bool((not al_eq(mode, sym("noflt"))))
+    else:
+        return None
+
+# True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+# When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+# local
+def xa_air_m4b_tc_enforced_ok_p(tc, cmod, mode, param_p, allowbig):
+    sg = xa_air_l_cmod_struct_ret_guard(tc, cmod)
+    if ((not (sg is None)) and
+        ((not al_truthy(param_p)) or
+            stringp(sg) or
+            (not (xa_air_l_cmod_struct_guard_expr(sym("p"), tc, cmod) is None)))):
+        return xa_air_m4b_guard_desc_ok_p(sg, mode)
+    else:
+        ts = xa_air_l_cmod_type_sym_name(tc, allowbig)
+        gk = (None if (ts is None) else xa_air_l_cmod_guard_kind_str(ts))
+        if (gk is None):
+            return None
+        else:
+            return xa_air_m4b_scalar_gk_ok_p(gk, mode)
+
+# True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value.
+# local
+def xa_air_m4b_pts_non_flt_p(pts, cmod, allowbig):
+    if (pts is None):
+        return True
+    elif al_truthy(xa_air_m4b_tc_enforced_ok_p(head(pts), cmod, sym("noflt"), True, allowbig)):
+        return xa_air_m4b_pts_non_flt_p(tail(pts), cmod, allowbig)
+    else:
+        return None
+
+# Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+# arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+# export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+# local
+def xa_air_m4b_exports_arity_loop(names, cmod, funs, ftypes, mode):
     if (names is None):
-        return al_eq(mode, sym("zero"))
+        return (al_eq(mode, sym("zero")) or (al_eq(mode, sym("nopair")) or al_eq(mode, sym("noargflt"))))
     else:
         nm = head(names)
         if (not al_truthy(xa_air_m4b_export_p(cmod, nm))):
-            return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+            return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
         else:
             rec = xa_sb_get_val(nm, funs)
             ar = (nth(1, rec) if pairp(rec) else -1)
             if al_eq(mode, sym("zero")):
                 if (numberp(ar) and al_num_eq(ar, 0)):
-                    return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+                    return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
                 else:
                     return None
+            elif al_eq(mode, sym("nopair")):
+                thit = (None if (ftypes is None) else xa_sb_get(nm, ftypes))
+                rt0 = (tail(tail(thit)) if (pairp(thit) and pairp(tail(thit))) else 0)
+                rt = xa_air_l_cmod_guard_ret_type(nm, rt0, cmod)
+                body0 = (nth(3, rec) if pairp(rec) else None)
+                obody1 = ([None] if (body0 is None) else body0)
+                if ((not (al_equal(rt, 1) and al_truthy(xa_air_l_cmod_raw_i64_ref_p(nm, obody1, cmod)))) and
+                    al_truthy(xa_air_m4b_tc_enforced_ok_p(rt, cmod, sym("nopair"), None, None))):
+                    return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
+                else:
+                    return None
+            elif al_eq(mode, sym("noargflt")):
+                if (numberp(ar) and al_num_eq(ar, 0)):
+                    return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
+                elif ((not numberp(ar)) or (ar < 0) or (ftypes is None)):
+                    return None
+                else:
+                    thit = xa_sb_get(nm, ftypes)
+                    pts = (head(tail(thit)) if (pairp(thit) and pairp(tail(thit))) else None)
+                    rt0 = (tail(tail(thit)) if (pairp(thit) and pairp(tail(thit))) else 0)
+                    body0 = (nth(3, rec) if pairp(rec) else None)
+                    obody1 = ([None] if (body0 is None) else body0)
+                    allowbig = xa_air_l_cmod_raw_i64_ctor_p(nm, rt0, obody1, cmod)
+                    if (al_num_eq(xa_list_len(pts), ar) and al_truthy(xa_air_m4b_pts_non_flt_p(pts, cmod, allowbig))):
+                        return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
+                    else:
+                        return None
             elif (numberp(ar) and (al_num_eq(ar, 2) or al_num_eq(ar, -1))):
                 return True
             else:
-                return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+                return xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
 
 # True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
 def xa_air_m4b_exports_all_zero_p(cmod):
     return (
-        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("zero"))
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), None, sym("zero"))
         if (not (cmod is None))
         else None
     )
@@ -746,7 +871,35 @@ def xa_air_m4b_exports_all_zero_p(cmod):
 # True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
 def xa_air_m4b_exports_has_repl_step_p(cmod):
     return (
-        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("repl"))
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), None, sym("repl"))
+        if (not (cmod is None))
+        else None
+    )
+
+# True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`).
+def xa_air_m4b_exports_no_ret_pair_p(cmod):
+    tt = (None if (cmod is None) else xa_cmod_typtbl(cmod))
+    ft = (head(tt) if pairp(tt) else None)
+    return (
+        (
+            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), ft, sym("nopair"))
+            if (not (ft is None))
+            else None
+        )
+        if (not (cmod is None))
+        else None
+    )
+
+# True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`).
+def xa_air_m4b_exports_no_arg_flt_p(cmod):
+    tt = (None if (cmod is None) else xa_cmod_typtbl(cmod))
+    ft = (head(tt) if pairp(tt) else None)
+    return (
+        (
+            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), ft, sym("noargflt"))
+            if (not (ft is None))
+            else None
+        )
         if (not (cmod is None))
         else None
     )
@@ -4450,10 +4603,7 @@ def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
                     )
             )(xa_air_fn_attrs(q17))
             q18 = xa_air_opt_r1_sink_cold_fn(q17b)
-            if (xa_air_wproof_calls_of(q18) is None):
-                return q18
-            else:
-                return xa_air_wproof_l_check(q18)
+            return xa_be_wasm_spec_str_fn((q18 if (xa_air_wproof_calls_of(q18) is None) else xa_air_wproof_l_check(q18)))
 
 # Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 def xa_air_m4b_opt_l_fn(fn0):

@@ -5058,38 +5058,41 @@ xa_air_fns_x64_tgt_p(Fns) ->
                 (not al_truthy(xa_air_v_has_attr_p(At, "tgt-wasm"))))
     end.
 
+%% Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 xa_air_opt_l_fn_post_ro(Fn, RoFns) ->
     F0 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(Fn, RoFns))))),
-    case ((not al_truthy(xa_air_opt_loop_enabled_p(F0))) orelse al_truthy(xa_air_ptw_cold_wrap_p(F0))) of
-        true -> xa_air_wproof_l_check(F0);
-        false ->
-            F1 = xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(F0)),
-            F2 = xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(F1)),
-            F2b = case (F2 =:= F1) of
-                true -> F2;
-                false -> xa_air_opt_r1_sar3_fn(F2)
-            end,
-            F3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(F2b)),
-            F3b = case (F3 =:= F2b) of
-                true -> F3;
-                false -> xa_air_opt_r1_sar3_fn(F3)
-            end,
-            F4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(F3b)),
-            F5 = xa_air_opt_r1_load2_win_fn(F4),
-            F6 = case (F5 =:= F4) of
-                true -> F5;
-                false -> xa_air_opt_r1_sink_br_fn(F5)
-            end,
-            F7 = begin
-                Fa = xa_air_fn_attrs(F6),
-                case (al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")) orelse
-                    al_truthy(xa_air_v_has_attr_p(Fa, "opt-size"))) of
-                    true -> F6;
-                    false -> xa_air_opt_l_hoist_imm64_fn(F6)
-                end
-            end,
-            xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(F7))
-    end.
+    xa_be_wasm_spec_str_fn(
+        case ((not al_truthy(xa_air_opt_loop_enabled_p(F0))) orelse al_truthy(xa_air_ptw_cold_wrap_p(F0))) of
+            true -> xa_air_wproof_l_check(F0);
+            false ->
+                F1 = xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(F0)),
+                F2 = xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(F1)),
+                F2b = case (F2 =:= F1) of
+                    true -> F2;
+                    false -> xa_air_opt_r1_sar3_fn(F2)
+                end,
+                F3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(F2b)),
+                F3b = case (F3 =:= F2b) of
+                    true -> F3;
+                    false -> xa_air_opt_r1_sar3_fn(F3)
+                end,
+                F4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(F3b)),
+                F5 = xa_air_opt_r1_load2_win_fn(F4),
+                F6 = case (F5 =:= F4) of
+                    true -> F5;
+                    false -> xa_air_opt_r1_sink_br_fn(F5)
+                end,
+                F7 = begin
+                    Fa = xa_air_fn_attrs(F6),
+                    case (al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")) orelse
+                        al_truthy(xa_air_v_has_attr_p(Fa, "opt-size"))) of
+                        true -> F6;
+                        false -> xa_air_opt_l_hoist_imm64_fn(F6)
+                    end
+                end,
+                xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(F7))
+        end
+    ).
 
 xa_air_opt_l_fn_post(Fn) ->
     xa_air_opt_l_fn_post_ro(Fn, nil).

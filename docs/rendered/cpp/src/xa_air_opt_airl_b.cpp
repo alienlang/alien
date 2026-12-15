@@ -6154,6 +6154,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
+/// Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 [[nodiscard]] AlVal xa_air_opt_l_fn(auto fn0) {
   return xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(fn0));
 }

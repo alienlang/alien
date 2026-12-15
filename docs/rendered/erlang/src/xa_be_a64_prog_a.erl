@@ -251,6 +251,8 @@ xa_be_a64_rt_data_hw_tail_opts(TgtDesc, Minos, ShaniP) ->
         [
             [lbl, "rt_has_avx2_fma"],
             [u64, 1],
+            [lbl, "rt_bss_str_cache"],
+            [u64, 0],
             [lbl, "rt_has_sha_ni"],
             [
                 u64,

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -139,7 +139,6 @@ func xaAirRtDietRefBitsHi(nm any, bits any) any {
 	b10 := func() any {
 		if (alTruthy(xaAirRtDietHasSubP(nm, "map")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "hnode")) ||
-			alTruthy(xaAirRtDietHasSubP(nm, "parse_lisp")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "json"))) {
 			return (b9 | 1024)
 		} else {
@@ -318,6 +317,51 @@ func xaAirRtRefsUseSymP(refs any) any {
 	}
 }
 
+// True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+// local
+func xaAirRtRefsUseHotSymP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		nm := alHead(refs)
+		return (stringp(nm) &&
+			(alEqual(nm, "rt_b_string_to_symbol") ||
+				alEqual(nm, "rt_clo_string_to_symbol") ||
+				alEqual(nm, "rt_b_sym") ||
+				alEqual(nm, "rt_clo_sym") ||
+				alEqual(nm, "rt_b_slice_to_symbol") ||
+				alEqual(nm, "rt_clo_slice_to_symbol") ||
+				alEqual(nm, "rt_str_range_to_sym") ||
+				alEqual(nm, "rt_b_parse_lisp") ||
+				alEqual(nm, "rt_clo_parse_lisp")))
+	}()) {
+		return true
+	} else {
+		return xaAirRtRefsUseHotSymP(alTail(refs))
+	}
+}
+
+// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+// local
+func xaAirRtRefsUseEbP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		nm := alHead(refs)
+		return (stringp(nm) &&
+			(alEqual(nm, "rt_ext_bytes_from_str") ||
+				alEqual(nm, "rt_clo_ext_bytes_from_str") ||
+				alEqual(nm, "rt_ffi_ext_bytes_wrap") ||
+				alEqual(nm, "rt_clo_ffi_ext_bytes_wrap") ||
+				alEqual(nm, "rt_ffi_cmutbytes_to_val") ||
+				alEqual(nm, "rt_b_ext_bytes_from_str")))
+	}()) {
+		return true
+	} else {
+		return xaAirRtRefsUseEbP(alTail(refs))
+	}
+}
+
 // Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 // local
 func xaAirRtAppendCliZeroAlts(uAll any, cmod any, cliMainP any, allZeroP any, hasReplP any, scalarP any, cliArgsP any, ubits any, acc any) any {
@@ -372,6 +416,8 @@ func xaAirRtAppendCliZeroAlts(uAll any, cmod any, cliMainP any, allZeroP any, ha
 	}()
 	if ((!alTruthy(cliMainP)) && alTruthy(allZeroP) && alTruthy(scalarP)) {
 		return alCons(alCons("rt_cli_emit_result", "rt_cli_emit_result_scalar"), a1)
+	} else if ((!alTruthy(cliMainP)) && alTruthy(xaAirM4bExportsNoRetPairP(cmod))) {
+		return alCons(alCons("rt_cli_emit_result", "rt_cli_emit_result_nopair"), a1)
 	} else {
 		return a1
 	}
@@ -396,8 +442,23 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return (!(alTruthy(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots))))
 		},
 	)
-	a0 := xaAirRtStandaloneJitAlts()
-	a1 := func() any { if alTruthy(parP) { return a0 }; return alCons(alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0) }()
+	a0 := alCons(alCons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAirRtStandaloneJitAlts())
+	a1 := func() any {
+		if alTruthy(parP) {
+			return a0
+		} else {
+			return xaAppendFast(
+				[]any{
+					alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+					alCons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+					alCons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+					alCons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
+				},
+				a0,
+			)
+		}
+	}()
 	a2 := func() any {
 		if (alTruthy(parP) ||
 			alTruthy(xaAirRtRefsUseApplyP(uBoth)) ||
@@ -409,15 +470,39 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return alCons(alCons("rt_apply_list", "rt_apply_list_plain"), a1)
 		}
 	}()
-	a3 := func() any { if alTruthy(daemonP) { return a2 }; return alCons(alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2) }()
+	a3 := func() any { if alTruthy(daemonP) { return a2 }; return alCons(alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), alCons(alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)))) }()
 	a3b := func() any { if ((!(cmod == nil)) && (xaCmodXcmprof(cmod) == nil)) { return alCons(alCons("rt_print_profile", "rt_print_profile_empty"), a3) }; return a3 }()
 	a3c := func() any { if alTruthy(cloP) { return a3b }; return alCons(alCons("rt_err_arity_clo", "rt_err_arity"), a3b) }()
-	a3d := func() any { if alTruthy(tryP) { return a3c }; return alCons(alCons("rt_fatal_str", "rt_fatal_str_plain"), a3c) }()
+	a3c1 := func() any {
+		if (alTruthy(xaAirRtInListP("rt_err_i64_val", uBoth)) ||
+			alTruthy(xaAirRtInListP("rt_err_i64_val", extraRoots))) {
+			return a3c
+		} else {
+			return alCons(alCons("rt_err_i64_msg", "rt_err_type"), a3c)
+		}
+	}()
+	a3c2 := func() any {
+		if alTruthy(arenaP) {
+			return a3c1
+		} else {
+			return xaAppendFast(
+				[]any{
+					alCons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
+					alCons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
+					alCons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
+					alCons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
+				},
+				a3c1,
+			)
+		}
+	}()
+	a3d := func() any { if alTruthy(tryP) { return a3c2 }; return alCons(alCons("rt_fatal_str", "rt_fatal_str_plain"), a3c2) }()
 	ubits := xaAirRtDietScanBits(uBoth, 0)
 	noConsts := ((!(cmod == nil)) &&
 		(xaCmodXcmsymord(cmod) == nil) &&
 		(xaCmodXcmbigord(cmod) == nil) &&
 		(xaCmodXcmquos(cmod) == nil))
+	noQs := ((cmod == nil) || (xaQsStaticQuos(xaCmodXcmquos(cmod), nil) == nil))
 	scalarP := alAnd(
 		(!alTruthy(parP)),
 		func() any {
@@ -476,11 +561,20 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			)
 		},
 	)
-	a3f := func() any { if alTruthy(noSymP) { return alCons(alCons("rt_intern_buf", "rt_intern_t_only"), alCons(alCons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e)) }; return a3e }()
+	stSymP := ((!alTruthy(noSymP)) && (!alTruthy(parP)) && (!alTruthy(xaAirRtRefsUseHotSymP(uBoth))))
+	a3f := func() any {
+		if alTruthy(noSymP) {
+			return alCons(alCons("rt_intern_buf", "rt_intern_t_only"), alCons(alCons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e))
+		} else if alTruthy(stSymP) {
+			return alCons(alCons("rt_intern_buf", "rt_st_intern_buf_ptr"), alCons(alCons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"), alCons(alCons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a3e)))
+		} else {
+			return a3e
+		}
+	}()
 	a3g := func() any {
-		if (alTruthy(parP) || (!alTruthy(noConsts))) {
+		if (alTruthy(parP) || (!alTruthy(noQs))) {
 			return a3f
-		} else if alTruthy(scalarP) {
+		} else if (alTruthy(noConsts) && alTruthy(scalarP)) {
 			return alCons(alCons("rt_freeze_const_globals", "rt_freeze_noop"), a3f)
 		} else {
 			return alCons(alCons("rt_freeze_const_globals", "rt_freeze_soft_init"), a3f)
@@ -490,9 +584,23 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 	if (!((bits & 16384) == 0)) {
 		return a3g
 	} else {
-		a4 := func() any { if ((bits & 1) == 0) { return xaAppendFast(xaAirRtNoFltElfAlts(), a3g) }; return a3g }()
+		ebP := alOr(xaAirRtRefsUseEbP(uBoth), func() any { return xaAirRtRefsUseEbP(extraRoots) })
+		a3h := func() any { if alTruthy(ebP) { return a3g }; return alCons(alCons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"), alCons(alCons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3g)) }()
+		a3i := func() any { if ((!alTruthy(parP)) && (!alTruthy(ebP)) && ((bits & 258) == 0)) { return alCons(alCons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3h) }; return a3h }()
+		a4 := func() any {
+			if ((bits & 1) == 0) {
+				return xaAppendFast(xaAirRtNoFltElfAlts(), a3i)
+			} else if (((ubits & 1) == 0) && alTruthy(xaAirM4bExportsNoArgFltP(cmod))) {
+				return alCons(alCons("rt_f64_parse_str", "rt_f64_parse_str_diet"), xaAppendFast(xaAirRtNoFltExceptParseAlts(), a3i))
+			} else if ((ubits & 1) == 0) {
+				return alCons(alCons("rt_f64_parse_str", "rt_f64_parse_str_diet"), alCons(alCons("rt_ryu_format", "rt_w1n_ryu_diet"), a3i))
+			} else {
+				return a3i
+			}
+		}()
 		a5 := func() any { if ((bits & 2) == 0) { return xaAppendFast(xaAirRtNoFutElfAlts(), a4) }; return a4 }()
-		a6 := xaAirRtAppendSubElfAlts(bits, a5)
+		a5b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a5))) }; return a5 }()
+		a6 := xaAirRtAppendSubElfAlts(bits, a5b)
 		if ((!alTruthy(arenaP)) &&
 			(!alTruthy(parP)) &&
 			(!alTruthy(tryP)) &&
@@ -564,13 +672,13 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 			return alOr(xaAirRtRefsUseArenaP(uRefs), func() any { return xaAirRtRefsUseArenaP(extraRoots) })
 		},
 	)
-	a0 := xaAppendFast(
+	a0 := alCons(alCons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAppendFast(
 		xaAirRtStandaloneJitAlts(),
 		xaAppendFast(
 			xaAirRtNonjitSbAlts(),
 			[]any{alCons("rt_ffi_sb_cap_val", "rt_err_type"), alCons("rt_ffi_sb_cap_i64", "rt_err_type")},
 		),
-	)
+	))
 	a1a := func() any {
 		if alTruthy(parP) {
 			return a0
@@ -580,6 +688,7 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 					alCons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
 					alCons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
 					alCons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+					alCons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
 					alCons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar"),
 				},
 				xaAppendFast(xaAirRtCompactNoparAlts(), a0),
@@ -707,8 +816,12 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 		if alTruthy(allValP) {
 			return a3
 		} else {
-			a4 := func() any { if ((bits & 1) == 0) { return xaAppendFast(xaAirRtNoFltElfAlts(), a3) }; return a3 }()
-			return xaAirRtAppendSubObjAlts(bits, a4)
+			ebP := alOr(xaAirRtRefsUseEbP(uRefs), func() any { return xaAirRtRefsUseEbP(extraRoots) })
+			a3b := func() any { if alTruthy(ebP) { return a3 }; return alCons(alCons("rt_ext_bytes_prescan_no_host", "rt_aot_jit_unwind"), alCons(alCons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3)) }()
+			a3c := func() any { if ((!alTruthy(parP)) && (!alTruthy(ebP)) && ((bits & 258) == 0)) { return alCons(alCons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3b) }; return a3b }()
+			a4 := func() any { if ((bits & 1) == 0) { return xaAppendFast(xaAirRtNoFltElfAlts(), a3c) }; return a3c }()
+			a4b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4))) }; return a4 }()
+			return xaAirRtAppendSubObjAlts(bits, a4b)
 		}
 	}
 }
@@ -1627,6 +1740,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_mmap_tab",
 		"rt_uring_tab",
 		"rt_slab_pool",
+		"rt_bss_str_cache",
 	}
 	all := xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))))
 	return xaAirRtJitSymsDedup(xaAirRtJitFilterKeys(all, nil), map[any]any{}, nil)

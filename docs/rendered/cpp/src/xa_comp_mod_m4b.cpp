@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -573,6 +573,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_qs_fix_ir(auto a0);
 [[nodiscard]] AlVal xa_air_m4b_init_program_core(auto qmod0, auto rquos, auto top_fn, auto sst, auto pre_ir);
+[[nodiscard]] AlVal xa_air_m4b_guard_desc_ok_p(auto d, auto mode);
 [[nodiscard]] AlVal xa_air_m4b_export_p(auto cmod, auto nm);
 [[nodiscard]] AlVal xa_air_m4b_inline_private(auto names, auto locals, auto exports, auto acc);
 [[nodiscard]] AlVal xa_air_m4b_inline_data_ok_p(auto args, auto kinds);
@@ -1555,28 +1556,175 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+/// True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
 // local
-[[nodiscard]] AlVal xa_air_m4b_exports_arity_loop(auto names, auto cmod, auto funs, auto mode) {
+[[nodiscard]] AlVal xa_air_m4b_scalar_gk_ok_p(auto gk, auto mode) {
+  if (!al_is_str(gk)) {
+    return nullptr;
+  } else if (al_eq(mode, al_sym("nopair"))) {
+    return ((!(al_equal(gk, "pair"))) && (!(al_equal(gk, "list"))));
+  } else if (al_eq(mode, al_sym("noflt"))) {
+    return (!(al_is_null(xa_str_in(
+      gk,
+      "fix",
+      "int",
+      "bigint",
+      "string",
+      "symbol",
+      "pid",
+      "slice",
+      "strbuf",
+      "ext-bytes",
+      "mut-bytes",
+      "closure",
+      "i64-vec",
+      "i32-vec",
+      "u8-vec",
+      "raw-i64-struct"
+    ))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when every union member descriptor in `ds` satisfies `mode`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_guard_list_ok_p(auto ds, auto mode) {
+  if (al_is_null(ds)) {
+    return true;
+  } else if (al_truthy(xa_air_m4b_guard_desc_ok_p(al_head(ds), mode))) {
+    return xa_air_m4b_guard_list_ok_p(al_tail(ds), mode);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+/// satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+// local
+[[nodiscard]] AlVal xa_air_m4b_guard_desc_ok_p(auto d, auto mode) {
+  if (al_is_str(d)) {
+    return xa_air_m4b_scalar_gk_ok_p(d, mode);
+  } else if (!al_is_pair(d)) {
+    return nullptr;
+  } else if (al_eq(al_head(d), al_sym("opt"))) {
+    return xa_air_m4b_guard_desc_ok_p(al_nth(int64_t{1}, d), mode);
+  } else if (al_eq(al_head(d), al_sym("or"))) {
+    return al_and(
+      al_is_pair(al_tail(d)),
+      [&]() -> AlVal {
+        return xa_air_m4b_guard_list_ok_p(al_tail(d), mode);
+      }
+    );
+  } else if (al_eq(al_head(d), al_sym("symlit")) || al_eq(al_head(d), al_sym("raw-i64-struct"))) {
+    return true;
+  } else if (al_eq(al_head(d), al_sym("tvec"))) {
+    if (al_eq(mode, al_sym("noflt"))) {
+      return (!(al_is_null(xa_str_in(al_nth(int64_t{1}, d), "i64-vec", "i32-vec", "u8-vec"))));
+    } else {
+      return true;
+    }
+  } else if (al_eq(al_head(d), al_sym("rec")) ||
+    al_eq(al_head(d), al_sym("pvec")) ||
+    al_eq(al_head(d), al_sym("tup")) ||
+    al_eq(al_head(d), al_sym("struct")) ||
+    al_eq(al_head(d), al_sym("adt")) ||
+    al_eq(al_head(d), al_sym("raw-f64-struct"))) {
+    return (!(al_eq(mode, al_sym("noflt"))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+/// When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tc_enforced_ok_p(auto tc, auto cmod, auto mode, auto param_p, auto allowbig) {
+  const auto sg = xa_air_l_cmod_struct_ret_guard(tc, cmod);
+  if ((!al_is_null(sg)) &&
+    ((!al_truthy(param_p)) ||
+      al_is_str(sg) ||
+      (!(al_is_null(xa_air_l_cmod_struct_guard_expr(al_sym("p"), tc, cmod)))))) {
+    return xa_air_m4b_guard_desc_ok_p(sg, mode);
+  } else {
+    const auto ts = xa_air_l_cmod_type_sym_name(tc, allowbig);
+    const auto gk = al_if(al_is_null(ts), [&]() { return nullptr; }, [&]() { return xa_air_l_cmod_guard_kind_str(ts); });
+    if (al_is_null(gk)) {
+      return nullptr;
+    } else {
+      return xa_air_m4b_scalar_gk_ok_p(gk, mode);
+    }
+  }
+}
+
+/// True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value.
+// local
+[[nodiscard]] AlVal xa_air_m4b_pts_non_flt_p(auto pts, auto cmod, auto allowbig) {
+  if (al_is_null(pts)) {
+    return true;
+  } else if (al_truthy(xa_air_m4b_tc_enforced_ok_p(al_head(pts), cmod, al_sym("noflt"), true, allowbig))) {
+    return xa_air_m4b_pts_non_flt_p(al_tail(pts), cmod, allowbig);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+/// arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+/// export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_exports_arity_loop(auto names, auto cmod, auto funs, auto ftypes, auto mode) {
   if (al_is_null(names)) {
-    return al_eq(mode, al_sym("zero"));
+    return (al_eq(mode, al_sym("zero")) ||
+      al_eq(mode, al_sym("nopair")) ||
+      al_eq(mode, al_sym("noargflt")));
   } else {
     const auto nm = al_head(names);
     if (!(al_truthy(xa_air_m4b_export_p(cmod, nm)))) {
-      return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, mode);
+      return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, ftypes, mode);
     } else {
       const auto rec = xa_sb_get_val(nm, funs);
       const auto ar = al_if(al_is_pair(rec), [&]() { return al_nth(int64_t{1}, rec); }, [&]() { return int64_t{-1}; });
       if (al_eq(mode, al_sym("zero"))) {
         if (al_is_int(ar) && (ar == int64_t{0})) {
-          return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, mode);
+          return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, ftypes, mode);
         } else {
           return nullptr;
+        }
+      } else if (al_eq(mode, al_sym("nopair"))) {
+        const auto thit = al_if(al_is_null(ftypes), [&]() { return nullptr; }, [&]() { return xa_sb_get(nm, ftypes); });
+        const auto rt0 = al_if((al_is_pair(thit) && al_is_pair(al_tail(thit))), [&]() { return al_tail(al_tail(thit)); }, [&]() { return int64_t{0}; });
+        const auto rt = xa_air_l_cmod_guard_ret_type(nm, rt0, cmod);
+        const auto body0 = al_if(al_is_pair(rec), [&]() { return al_nth(int64_t{3}, rec); }, [&]() { return nullptr; });
+        const auto obody1 = al_if(al_is_null(body0), [&]() { return al_list(nullptr); }, [&]() { return body0; });
+        if ((!(al_equal(rt, int64_t{1}) && al_truthy(xa_air_l_cmod_raw_i64_ref_p(nm, obody1, cmod)))) &&
+          al_truthy(xa_air_m4b_tc_enforced_ok_p(rt, cmod, al_sym("nopair"), nullptr, nullptr))) {
+          return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, ftypes, mode);
+        } else {
+          return nullptr;
+        }
+      } else if (al_eq(mode, al_sym("noargflt"))) {
+        if (al_is_int(ar) && (ar == int64_t{0})) {
+          return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, ftypes, mode);
+        } else if ((!al_is_int(ar)) || (ar < int64_t{0}) || al_is_null(ftypes)) {
+          return nullptr;
+        } else {
+          const auto thit = xa_sb_get(nm, ftypes);
+          const auto pts = al_if((al_is_pair(thit) && al_is_pair(al_tail(thit))), [&]() { return al_head(al_tail(thit)); }, [&]() { return nullptr; });
+          const auto rt0 = al_if((al_is_pair(thit) && al_is_pair(al_tail(thit))), [&]() { return al_tail(al_tail(thit)); }, [&]() { return int64_t{0}; });
+          const auto body0 = al_if(al_is_pair(rec), [&]() { return al_nth(int64_t{3}, rec); }, [&]() { return nullptr; });
+          const auto obody1 = al_if(al_is_null(body0), [&]() { return al_list(nullptr); }, [&]() { return body0; });
+          const auto allowbig = xa_air_l_cmod_raw_i64_ctor_p(nm, rt0, obody1, cmod);
+          if ((xa_list_len(pts) == ar) && al_truthy(xa_air_m4b_pts_non_flt_p(pts, cmod, allowbig))) {
+            return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, ftypes, mode);
+          } else {
+            return nullptr;
+          }
         }
       } else if (al_is_int(ar) && ((ar == int64_t{2}) || (ar == int64_t{-1}))) {
         return true;
       } else {
-        return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, mode);
+        return xa_air_m4b_exports_arity_loop(al_tail(names), cmod, funs, ftypes, mode);
       }
     }
   }
@@ -1591,6 +1739,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         xa_cmod_xcmfunord(cmod),
         cmod,
         xa_cmod_xcmfuns(cmod),
+        nullptr,
         al_sym("zero")
       );
     }
@@ -1606,7 +1755,54 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         xa_cmod_xcmfunord(cmod),
         cmod,
         xa_cmod_xcmfuns(cmod),
+        nullptr,
         al_sym("repl")
+      );
+    }
+  );
+}
+
+/// True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`).
+[[nodiscard]] AlVal xa_air_m4b_exports_no_ret_pair_p(auto cmod) {
+  const auto tt = al_if(al_is_null(cmod), [&]() { return nullptr; }, [&]() { return xa_cmod_typtbl(cmod); });
+  const auto ft = al_if(al_is_pair(tt), [&]() { return al_head(tt); }, [&]() { return nullptr; });
+  return al_and(
+    (!al_is_null(cmod)),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(ft)),
+        [&]() -> AlVal {
+          return xa_air_m4b_exports_arity_loop(
+            xa_cmod_xcmfunord(cmod),
+            cmod,
+            xa_cmod_xcmfuns(cmod),
+            ft,
+            al_sym("nopair")
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`).
+[[nodiscard]] AlVal xa_air_m4b_exports_no_arg_flt_p(auto cmod) {
+  const auto tt = al_if(al_is_null(cmod), [&]() { return nullptr; }, [&]() { return xa_cmod_typtbl(cmod); });
+  const auto ft = al_if(al_is_pair(tt), [&]() { return al_head(tt); }, [&]() { return nullptr; });
+  return al_and(
+    (!al_is_null(cmod)),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(ft)),
+        [&]() -> AlVal {
+          return xa_air_m4b_exports_arity_loop(
+            xa_cmod_xcmfunord(cmod),
+            cmod,
+            xa_cmod_xcmfuns(cmod),
+            ft,
+            al_sym("noargflt")
+          );
+        }
       );
     }
   );
@@ -6808,11 +7004,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
       }();
       const auto q18 = xa_air_opt_r1_sink_cold_fn(q17b);
-      if (al_is_null(xa_air_wproof_calls_of(q18))) {
-        return q18;
-      } else {
-        return xa_air_wproof_l_check(q18);
-      }
+      return xa_be_wasm_spec_str_fn(al_if(al_is_null(xa_air_wproof_calls_of(q18)), [&]() { return q18; }, [&]() { return xa_air_wproof_l_check(q18); }));
     }
   }
 }

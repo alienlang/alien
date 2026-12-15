@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_map_inter/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
+-export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_map_inter/3, xa_be_wasm_spec_str_fn/1, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
 %% Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
 %% Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
@@ -7368,6 +7368,294 @@ xa_be_wasm_spec_print_fns(Fns, Dm, Acc) ->
                         )
                 end, Acc)
             )
+    end.
+
+%% True when `fn` mentions any direct `rt_b_str` or `rt_b_equal` call or tail call.
+% local
+xa_be_wasm_fn_has_str_p(Blks, Bi, Nb) ->
+    case (Bi >= Nb) of
+        true -> nil;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Tm = xa_air_blk_term(B),
+            Tn = case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_str(xa_air_term_op(Tm)) =:= "tailcall.rt")) of
+                true -> xa_air_v_callee_name(xa_air_term_args(Tm));
+                false -> nil
+            end,
+            Hit = ((Tn =:= "rt_b_str") orelse (Tn =:= "rt_b_equal")),
+            case (al_truthy(Hit) orelse
+                al_truthy(xa_be_wasm_insts_has_str_eq_p(xa_air_blk_insts(B), 0, xa_air_v_ninsts(xa_air_blk_insts(B))))) of
+                true -> true;
+                false -> xa_be_wasm_fn_has_str_p(Blks, al_wrap((Bi + 1)), Nb)
+            end
+    end.
+
+%% True when any instruction in `insts[i..n)` is `(call.rt rt_b_str ...)` or `(call.rt rt_b_equal ...)`.
+% local
+xa_be_wasm_insts_has_str_eq_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Cn = case (al_str(xa_air_inst_op(Ins)) =:= "call.rt") of
+                true -> xa_air_v_callee_name(xa_air_inst_args(Ins));
+                false -> nil
+            end,
+            case ((Cn =:= "rt_b_str") orelse (Cn =:= "rt_b_equal")) of
+                true -> true;
+                false -> xa_be_wasm_insts_has_str_eq_p(Insts, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Eliminate proven-string `(call.rt rt_b_str v)` via SSA var substitution (`subst`), rewrite integer-proven
+%% `rt_b_str` -> `rt_b_number_to_string`, and rewrite string-string `rt_b_equal` -> `rt_b_str_eq` in `insts[i..n)`.
+% local
+xa_be_wasm_spec_str_insts(Insts, I, N, Sm, Gm, Fm, Fgm, Acc, Subst) ->
+    case (I >= N) of
+        true -> al_cons(Acc, Subst);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Dsts = xa_air_inst_dsts(Ins),
+            Nm = case (Op =:= "call.rt") of
+                true -> xa_air_v_callee_name(Args);
+                false -> nil
+            end,
+            Cargs = case (Nm =:= nil orelse Nm =:= []) of
+                true -> nil;
+                false -> al_cdr(Args)
+            end,
+            Src = xa_air_inst_src(Ins),
+            At = xa_air_inst_attrs(Ins),
+            case ((Nm =:= "rt_b_str") andalso
+                (xa_list_len(Cargs) =:= 1) andalso
+                (xa_air_v_op_tag(al_car(Cargs)) =:= var) andalso
+                (is_list(Dsts) andalso Dsts =/= []) andalso
+                al_null(al_cdr(Dsts)) andalso
+                al_truthy(xa_be_wasm_all_str_ops_p(Cargs, Sm, Gm))) of
+                true -> xa_be_wasm_spec_str_insts(
+                    Insts,
+                    al_wrap((I + 1)),
+                    N,
+                    Sm,
+                    Gm,
+                    Fm,
+                    Fgm,
+                    Acc,
+                    al_put(Subst, al_car(al_car(Dsts)), al_car(Cargs))
+                );
+                false -> case ((Nm =:= "rt_b_str") andalso
+                    (xa_list_len(Cargs) =:= 1) andalso
+                    (xa_air_v_op_tag(al_car(Cargs)) =:= var) andalso
+                    (al_truthy(maps:get(xa_air_v_op_arg1(al_car(Cargs)), Fm, nil)) orelse
+                        ((not (Fgm =:= nil orelse Fgm =:= [])) andalso
+                            al_truthy(maps:get(xa_air_v_op_arg1(al_car(Cargs)), Fgm, nil))))) of
+                    true -> xa_be_wasm_spec_str_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Sm,
+                        Gm,
+                        Fm,
+                        Fgm,
+                        al_cons(xa_air_mk_inst(
+                            Dsts,
+                            "call.rt",
+                            al_cons(['imm-sym', "rt_b_number_to_string"], Cargs),
+                            xa_air_inst_facts(Ins),
+                            Src,
+                            At
+                        ), Acc),
+                        Subst
+                    );
+                    false -> case ((Nm =:= "rt_b_equal") andalso
+                        (xa_list_len(Cargs) =:= 2) andalso
+                        al_truthy(xa_be_wasm_all_str_ops_p(Cargs, Sm, Gm))) of
+                        true -> xa_be_wasm_spec_str_insts(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            Sm,
+                            Gm,
+                            Fm,
+                            Fgm,
+                            al_cons(xa_air_mk_inst(
+                                Dsts,
+                                "call.rt",
+                                al_cons(['imm-sym', "rt_b_str_eq"], Cargs),
+                                xa_air_inst_facts(Ins),
+                                Src,
+                                At
+                            ), Acc),
+                            Subst
+                        );
+                        false -> xa_be_wasm_spec_str_insts(Insts, al_wrap((I + 1)), N, Sm, Gm, Fm, Fgm, al_cons(Ins, Acc), Subst)
+                    end
+                end
+            end
+    end.
+
+%% Rewrite all blocks of one AIR-L function for target-independent string/integer `rt_b_str` and string `rt_b_equal`,
+%% returning `(new-blocks . subst)` where `subst` maps eliminated proven-string `rt_b_str` defs to their argument var.
+% local
+xa_be_wasm_spec_str_blks(Blks, Bi, Nb, Reach, Eff, Feff, Sm, Fm, Acc, Subst) ->
+    case (Bi >= Nb) of
+        true -> al_cons(xa_air_list_to_vec(lists:reverse(Acc)), Subst);
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Bn = xa_air_blk_name(B),
+            Gm = case al_null(maps:get(Bn, Reach, nil)) of
+                true -> nil;
+                false -> xa_be_wasm_blk_gm(Bn, Eff)
+            end,
+            Fgm = case al_null(maps:get(Bn, Reach, nil)) of
+                true -> nil;
+                false -> xa_be_wasm_blk_gm(Bn, Feff)
+            end,
+            Insts = xa_air_blk_insts(B),
+            Ir = xa_be_wasm_spec_str_insts(Insts, 0, xa_air_v_ninsts(Insts), Sm, Gm, Fm, Fgm, nil, Subst),
+            Irev = al_car(Ir),
+            Subst1 = al_cdr(Ir),
+            Tm = xa_air_blk_term(B),
+            Top = case (Tm =:= nil orelse Tm =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Tm))
+            end,
+            Targs = case (Tm =:= nil orelse Tm =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Tm)
+            end,
+            Tnm = case (Top =:= "tailcall.rt") of
+                true -> xa_air_v_callee_name(Targs);
+                false -> nil
+            end,
+            Tcargs = case (Tnm =:= nil orelse Tnm =:= []) of
+                true -> nil;
+                false -> al_cdr(Targs)
+            end,
+            Tm1 = case ((Tnm =:= "rt_b_str") andalso
+                (xa_list_len(Tcargs) =:= 1) andalso
+                (xa_air_v_op_tag(al_car(Tcargs)) =:= var) andalso
+                al_truthy(xa_be_wasm_all_str_ops_p(Tcargs, Sm, Gm))) of
+                true -> xa_air_mk_term("ret", Tcargs, xa_air_term_src(Tm), xa_air_term_attrs(Tm));
+                false -> case ((Tnm =:= "rt_b_str") andalso
+                    (xa_list_len(Tcargs) =:= 1) andalso
+                    (xa_air_v_op_tag(al_car(Tcargs)) =:= var) andalso
+                    (al_truthy(maps:get(xa_air_v_op_arg1(al_car(Tcargs)), Fm, nil)) orelse
+                        ((not (Fgm =:= nil orelse Fgm =:= [])) andalso
+                            al_truthy(maps:get(xa_air_v_op_arg1(al_car(Tcargs)), Fgm, nil))))) of
+                    true -> xa_air_mk_term(
+                        "tailcall.rt",
+                        al_cons(['imm-sym', "rt_b_number_to_string"], Tcargs),
+                        xa_air_term_src(Tm),
+                        xa_air_term_attrs(Tm)
+                    );
+                    false -> case ((Tnm =:= "rt_b_equal") andalso
+                        (xa_list_len(Tcargs) =:= 2) andalso
+                        al_truthy(xa_be_wasm_all_str_ops_p(Tcargs, Sm, Gm))) of
+                        true -> xa_air_mk_term(
+                            "tailcall.rt",
+                            al_cons(['imm-sym', "rt_b_str_eq"], Tcargs),
+                            xa_air_term_src(Tm),
+                            xa_air_term_attrs(Tm)
+                        );
+                        false -> Tm
+                    end
+                end
+            end,
+            xa_be_wasm_spec_str_blks(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                Reach,
+                Eff,
+                Feff,
+                Sm,
+                Fm,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(B),
+                    Bn,
+                    xa_air_blk_params(B),
+                    xa_air_list_to_vec(lists:reverse(Irev)),
+                    Tm1,
+                    xa_air_blk_attrs(B)
+                ), Acc),
+                Subst1
+            )
+    end.
+
+%% Chase `subst` var chain starting at `op` to its surviving root operand (bounded by `rem` hops for termination).
+% local
+xa_be_wasm_chase_subst(Op, Subst, Rem) ->
+    case ((Rem =< 0) orelse (not (xa_air_v_op_tag(Op) =:= var))) of
+        true -> Op;
+        false ->
+            K = xa_air_v_op_arg1(Op),
+            case maps:is_key(K, Subst) of
+                true -> xa_be_wasm_chase_subst(maps:get(K, Subst, nil), Subst, al_wrap((Rem - 1)));
+                false -> Op
+            end
+    end.
+
+%% Flatten every entry in `subst` to a direct 1-hop mapping so arbitrarily deep `(str ...)` chains never hit hop caps.
+% local
+xa_be_wasm_flatten_subst_loop(Ks, Subst, N, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            xa_be_wasm_flatten_subst_loop(
+                al_cdr(Ks),
+                Subst,
+                N,
+                al_put(Acc, K, xa_be_wasm_chase_subst(maps:get(K, Subst, nil), Subst, N))
+            )
+    end.
+
+%% Target-independent flow-sensitive AIR-L pass specializing proven integer `(str x)` -> `rt_b_number_to_string`,
+%% eliminating proven string `(str x)` via flattened SSA substitution (or `ret x` for tail calls), and specializing
+%% proven string-string `rt_b_equal` -> `rt_b_str_eq`.
+xa_be_wasm_spec_str_fn(Fn) ->
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blks),
+    case ((Nb =< 0) orelse (not al_truthy(xa_be_wasm_fn_has_str_p(Blks, 0, Nb)))) of
+        true -> Fn;
+        false ->
+            Entry = xa_air_blk_name(xa_air_v_blk_at(Blks, 0)),
+            P0 = xa_be_wasm_sf_seed_params(xa_air_fn_params(Fn), #{}, #{}),
+            P1 = xa_be_wasm_sf_seed_params(xa_air_blk_params(xa_air_v_blk_at(Blks, 0)), al_car(P0), al_cdr(P0)),
+            St = xa_be_wasm_sf_blks(Blks, 0, Nb, #{}, al_car(P1), al_cdr(P1), #{}, #{}),
+            Reach = xa_be_wasm_cfg_reach([Entry], #{}, al_nth(3, St)),
+            Rcfg = xa_be_wasm_build_reach_cfg(Blks, 0, Nb, Reach, al_nth(3, St), #{}, #{}, #{}),
+            Sg = xa_be_wasm_seed_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), #{}),
+            Eff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), Sg),
+            Fg = xa_be_wasm_seed_fix_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), #{}),
+            Feff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), Fg),
+            Sm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Eff, al_nth(0, St)),
+            Fm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Feff, al_nth(1, St)),
+            Res = xa_be_wasm_spec_str_blks(Blks, 0, Nb, Reach, Eff, Feff, Sm, Fm, nil, #{}),
+            Nblks = al_car(Res),
+            Subst0 = al_cdr(Res),
+            Ns = al_len(Subst0),
+            case (Ns > 0) of
+                true ->
+                    Subst = xa_be_wasm_flatten_subst_loop(maps:keys(Subst0), Subst0, Ns, #{}),
+                    xa_air_opt_rebuild_fn(Fn, xa_air_opt_apply_subst_blks(Nblks, 0, Nb, Subst, nil));
+                false ->
+                    xa_air_mk_fn(
+                        xa_air_fn_name(Fn),
+                        xa_air_fn_params(Fn),
+                        xa_air_fn_rets(Fn),
+                        xa_air_fn_effects(Fn),
+                        xa_air_fn_caps(Fn),
+                        Nblks,
+                        xa_air_fn_valtbl(Fn),
+                        xa_air_fn_valord(Fn),
+                        xa_air_fn_blkidx(Fn),
+                        xa_air_fn_attrs(Fn)
+                    )
+            end
     end.
 
 %% Specialize statically-proven all-string `rt_b_print`/`rt_b_print_err` and fixnum `rt_b_str` calls in user `lmod`.
