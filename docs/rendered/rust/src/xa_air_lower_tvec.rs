@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 281 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5125,7 +5125,7 @@ fn xa_air_l_r1w_fx_def_p(insts: Val, j: Val, fx: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let as_ = xa_air_inst_args(ins);
     if pairp(ds) {
-        if tail(ds).is_none() {
+        if (tail(ds).is_none() || (op == "l.mul.ovf") || (op == "l.add.ovf") || (op == "l.sub.ovf")) {
             if pairp(as_) {
                 {
                     let dt = xa_air_v_param_type(head(ds)).to_string();
@@ -5179,13 +5179,18 @@ fn xa_air_l_r1w_fx_def_p(insts: Val, j: Val, fx: Val) -> Val {
                                 )
                             )
                         )
-                    } else if (op == "l.mul") {
+                    } else if ((op == "l.mul") || (op == "l.mul.ovf")) {
                         if (!(al_truthy(&(xa_air_l_r1w_mulh_next_p(insts, j))))) {
                             al_or(xa_air_l_r1w_fx_arg_p(a0, fx), || xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))
                         } else {
                             None
                         }
-                    } else if ((op == "l.add") || (op == "l.sub") || (op == "l.or") || (op == "l.xor")) {
+                    } else if ((op == "l.add") ||
+                        (op == "l.add.ovf") ||
+                        (op == "l.sub") ||
+                        (op == "l.sub.ovf") ||
+                        (op == "l.or") ||
+                        (op == "l.xor")) {
                         if al_truthy(&(xa_air_l_r1w_fx_arg_p(a0, fx))) {
                             xa_air_l_r1w_fx_arg_p(nth(1, as_), fx)
                         } else {
@@ -5280,9 +5285,103 @@ fn xa_air_l_r1w_fx_bind(ps: Val, vs: Val, src_fx: Val, dst_fx: Val) -> Val {
     }
 }
 
-/// Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
+/// Tail-recursively add worklist `wl` vars (and `l.or`/`l.val.bits` sources in `dm`) to `fx`, visiting each var at most once.
 // local
-fn xa_air_l_r1w_fx_edges(args: Val, src_fx: Val, blocks: Val, blkidx: Val, in_m: Val, chg: Val) -> Val {
+fn xa_air_l_r1w_br_add(wl: Val, dm: Val, fx: Val, seen: Val) -> Val {
+    if (wl.is_none() || (fx.len() >= 512)) {
+        fx
+    } else {
+        let op = head(wl);
+        let rest = tail(wl);
+        if (!(al_eq(xa_air_v_op_tag(op), sym("var")))) {
+            xa_air_l_r1w_br_add(rest, dm, fx, seen)
+        } else {
+            let nm = xa_air_v_op_arg1(op);
+            if seen.contains_key(nm) {
+                xa_air_l_r1w_br_add(rest, dm, fx, seen)
+            } else {
+                let seen1 = map_put(seen, nm, true);
+                let fx1 = map_put(fx, nm, true);
+                let ins = dm.get(nm);
+                if ins.is_none() {
+                    xa_air_l_r1w_br_add(rest, dm, fx1, seen1)
+                } else {
+                    let o = xa_air_inst_op(ins).to_string();
+                    let as_ = xa_air_inst_args(ins);
+                    if ((o == "l.val.bits") && pairp(as_)) {
+                        xa_air_l_r1w_br_add(cons(head(as_), rest), dm, fx1, seen1)
+                    } else if ((o == "l.or") && pairp(as_) && pairp(tail(as_))) {
+                        xa_air_l_r1w_br_add(cons(nth(0, as_), cons(nth(1, as_), rest)), dm, fx1, seen1)
+                    } else {
+                        xa_air_l_r1w_br_add(rest, dm, fx1, seen1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build single-block `dst -> ins` map `dm` for `insts[j..n)` (used only for `br` tag0 refinement).
+// local
+fn xa_air_l_r1w_br_dm(insts: Val, j: Val, n: Val, dm: Val) -> Val {
+    if (j >= n) {
+        dm
+    } else {
+        let ins = al_vec_ref(insts, j);
+        let ds = xa_air_inst_dsts(ins);
+        xa_air_l_r1w_br_dm(insts, al_wrap((j + 1)), n, if (pairp(ds) && tail(ds).is_none()) {
+            map_put(dm, xa_air_v_dst_name(head(ds)), ins)
+        } else {
+            dm
+        })
+    }
+}
+
+/// If `tm` is `(br cond t-tgt f-tgt)` testing `(x & 7) == 0` (`l.eq 0` or `l.ne 0`), return `(cons t0-idx refined-fx)`.
+// local
+fn xa_air_l_r1w_br_t0(is: Val, tm: Val, efx: Val) -> Val {
+    let ta = xa_air_term_args(tm);
+    if (!((xa_air_term_op(tm).to_string() == "br") &&
+        (xa_list_len(ta) == 3) &&
+        al_eq(xa_air_v_op_tag(head(ta)), sym("var")))) {
+        None
+    } else {
+        let dm = xa_air_l_r1w_br_dm(is, 0, is.len(), HashMap::new());
+        let ci = dm.get(xa_air_v_op_arg1(head(ta)));
+        let co = (if ci.is_none() { "" } else { xa_air_inst_op(ci).to_string() });
+        let ca = (if ci.is_none() { None } else { xa_air_inst_args(ci) });
+        let z0 = (
+            pairp(ca) &&
+            (
+                pairp(tail(ca)) &&
+                (
+                    al_eq(xa_air_v_op_tag(nth(1, ca)), sym("imm-i")) &&
+                    ((xa_air_v_op_arg1(nth(1, ca)) == 0) && al_eq(xa_air_v_op_tag(nth(0, ca)), sym("var")))
+                )
+            )
+        );
+        let ai = if (al_truthy(&(z0)) && ((co == "l.eq") || (co == "l.ne"))) {
+            dm.get(xa_air_v_op_arg1(nth(0, ca)))
+        } else {
+            None
+        };
+        let aa = if ((!ai.is_none()) && (xa_air_inst_op(ai).to_string() == "l.and")) {
+            xa_air_inst_args(ai)
+        } else {
+            None
+        };
+        let x = (if (!(pairp(aa) && pairp(tail(aa)))) { None } else { (if (al_eq(xa_air_v_op_tag(nth(1, aa)), sym("imm-i")) && (xa_air_v_op_arg1(nth(1, aa)) == 7)) { nth(0, aa) } else { (if (al_eq(xa_air_v_op_tag(nth(0, aa)), sym("imm-i")) && (xa_air_v_op_arg1(nth(0, aa)) == 7)) { nth(1, aa) } else { None }) }) });
+        if x.is_none() {
+            None
+        } else {
+            cons((if (co == "l.eq") { 1 } else { 2 }), xa_air_l_r1w_br_add(vec![x], dm, efx, HashMap::new()))
+        }
+    }
+}
+
+/// Propagate exit `src-fx` (and optional `br` tag0 refinement `bt0 = (idx . rfx)`) across terminator edges `args[idx..]`.
+// local
+fn xa_air_l_r1w_fx_edges(args: Val, idx: Val, src_fx: Val, bt0: Val, blocks: Val, blkidx: Val, in_m: Val, chg: Val) -> Val {
     if args.is_none() {
         cons(in_m, chg)
     } else {
@@ -5292,18 +5391,19 @@ fn xa_air_l_r1w_fx_edges(args: Val, src_fx: Val, blocks: Val, blkidx: Val, in_m:
         if ((!numberp(bi)) ||
             (bi == 0) ||
             al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, bi)), "handler")))) {
-            xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, in_m, chg)
+            xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, in_m, chg)
         } else {
-            let efx = xa_air_l_r1w_fx_bind(xa_air_blk_params(al_vec_ref(blocks, bi)), nth(2, br), src_fx, src_fx);
+            let sfx = (if ((!bt0.is_none()) && (idx == head(bt0))) { tail(bt0) } else { src_fx });
+            let efx = xa_air_l_r1w_fx_bind(xa_air_blk_params(al_vec_ref(blocks, bi)), nth(2, br), sfx, sfx);
             let old = in_m.get(bi);
             if old.is_none() {
-                xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, map_put(in_m, bi, efx), true)
+                xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, map_put(in_m, bi, efx), true)
             } else {
                 let jn = xa_air_l_r1w_fx_inter(map_keys(old), efx, HashMap::new());
                 if (jn.len() == old.len()) {
-                    xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, in_m, chg)
+                    xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, in_m, chg)
                 } else {
-                    xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, map_put(in_m, bi, jn), true)
+                    xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, map_put(in_m, bi, jn), true)
                 }
             }
         }
@@ -5312,48 +5412,54 @@ fn xa_air_l_r1w_fx_edges(args: Val, src_fx: Val, blocks: Val, blkidx: Val, in_m:
 
 /// One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
 // local
-fn xa_air_l_r1w_fx_pass(blocks: Val, b: Val, nb: Val, blkidx: Val, in_m: Val, chg: Val) -> Val {
+fn xa_air_l_r1w_fx_pass(blocks: Val, b: Val, nb: Val, blkidx: Val, rt0_p: Val, in_m: Val, chg: Val) -> Val {
     if (b >= nb) {
         cons(in_m, chg)
     } else {
         let bfx = in_m.get(b);
         if bfx.is_none() {
-            xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, in_m, chg)
+            xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, rt0_p, in_m, chg)
         } else {
             let blk = al_vec_ref(blocks, b);
             let is = xa_air_blk_insts(blk);
             let tm = xa_air_blk_term(blk);
             let efx = xa_air_l_r1w_fx_insts(is, 0, is.len(), bfx);
+            let bt0 = (if (al_truthy(&(rt0_p)) && (!tm.is_none())) { xa_air_l_r1w_br_t0(is, tm, efx) } else { None });
             let r = if tm.is_none() {
                 cons(in_m, chg)
             } else {
-                xa_air_l_r1w_fx_edges(xa_air_term_args(tm), efx, blocks, blkidx, in_m, chg)
+                xa_air_l_r1w_fx_edges(xa_air_term_args(tm), 0, efx, bt0, blocks, blkidx, in_m, chg)
             };
-            xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, head(r), tail(r))
+            xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, rt0_p, head(r), tail(r))
         }
     }
 }
 
-/// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
-pub fn xa_air_l_r1w_fx_fix(blocks: Val, nb: Val, blkidx: Val, in_m: Val, rem: Val) -> Val {
-    if ((rem <= 0) || (nb > 128)) {
+/// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
+pub fn xa_air_l_r1w_fx_fix(blocks: Val, nb: Val, blkidx: Val, rt0_p: Val, in_m: Val, rem: Val) -> Val {
+    if ((rem <= 0) || (nb > 384)) {
         HashMap::new()
     } else {
-        let r = xa_air_l_r1w_fx_pass(blocks, 0, nb, blkidx, in_m, None);
+        let r = xa_air_l_r1w_fx_pass(blocks, 0, nb, blkidx, rt0_p, in_m, None);
         if tail(r).is_none() {
             head(r)
         } else {
-            xa_air_l_r1w_fx_fix(blocks, nb, blkidx, head(r), al_wrap((rem - 1)))
+            xa_air_l_r1w_fx_fix(blocks, nb, blkidx, rt0_p, head(r), al_wrap((rem - 1)))
         }
+    }
+}
+
+/// Run `xa-air-l-r1w-fx-fix` with optional runtime `br` tag0 refinement (`rt0-p = nil` is MIR-verifier-proven `fx`).
+pub fn xa_air_l_r1w_fx_run_ex(blocks: Val, nb: Val, blkidx: Val, rt0_p: Val) -> Val {
+    if (nb > 384) {
+        HashMap::new()
+    } else {
+        xa_air_l_r1w_fx_fix(blocks, nb, blkidx, rt0_p, xa_air_l_r1w_fx_seed(blocks, 0, nb, HashMap::new()), 12)
     }
 }
 
 /// Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
 pub fn xa_air_l_r1w_fx_run(blocks: Val, nb: Val, blkidx: Val) -> Val {
-    if (nb > 128) {
-        HashMap::new()
-    } else {
-        xa_air_l_r1w_fx_fix(blocks, nb, blkidx, xa_air_l_r1w_fx_seed(blocks, 0, nb, HashMap::new()), 12)
-    }
+    xa_air_l_r1w_fx_run_ex(blocks, nb, blkidx, None)
 }
 
