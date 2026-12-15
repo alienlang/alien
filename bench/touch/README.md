@@ -4,7 +4,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/touch-clean-aot-dark.svg">
-  <img src="../../docs/assets/bench/touch-clean-aot-light.svg" alt="Raw bytes for linked, stripped AlienPic iOS release executables built with direct ARM64, C11, and generated SwiftUI" width="390">
+  <img src="../../docs/assets/bench/touch-clean-aot-light.svg" alt="Raw bytes for linked, stripped iOS release executables across AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI)" width="390">
 </picture>
 
 These measurements use public repository apps: the multi-screen [AlienPic](../../examples/alienpic/alienpic.aln), the 10,000-row [PulseFeed](../../examples/touch/pulse_feed.aln), and five [engine workloads](workloads/). The generated backends use the same app source. The handwritten comparators are separate: PulseFeed covers the same feed scenario; the compact AlienPic Compose comparator does not reproduce the full multi-screen app.
@@ -19,7 +19,7 @@ These measurements use public repository apps: the multi-screen [AlienPic](../..
 
 The ejected AlienPic projects contain 10,095 SwiftUI source lines and 10,703 Compose source lines versus 737 shared Alien source lines. For PulseFeed those counts are 6,563 SwiftUI, 6,920 Compose, and 16 Alien. These are physical lines, including generated runtime and entry points. They exclude build manifests and do not estimate how much handwritten Swift or Kotlin a developer would need.
 
-Object-only builds do less work than executable and APK builds. Do not interpret ratios between them as end-to-end build speedups. Likewise, C11 and direct ARM64 UIKit binaries include a statically linked Touch engine, whereas the handwritten SwiftUI binary links OS frameworks. The linked PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose footprint reductions are `Active WIP`.
+Object-only builds do less work than executable and APK builds. Do not interpret ratios between them as end-to-end build speedups. Likewise, C11 and direct ARM64 UIKit binaries include a statically linked Touch engine, whereas the handwritten SwiftUI binary links OS frameworks. In the iOS schema, `alien_direct_arm64_linked_release_o2` and `alien_direct_arm64_linked_release_os` link the same Direct ARM64 object against the same `-Os` UIKit archive (link-time `-O2`/`-Os` is equivalent; small timing differences are measurement noise). The linked PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose compile-time and footprint reductions are `Active WIP`.
 
 ## Reproduce
 
