@@ -5112,8 +5112,8 @@ func xaBeX64UpWalk(xs any, smin any, ks any, sm any, acc any) any {
 			pairp(alTail(r1)) &&
 			((alHead(alHead(alTail(r1))) == 5) || (alHead(alHead(alTail(r1))) == 6)) &&
 			alTruthy(xaBeX64UpCmpIndepP(ins, alHead(r1)))) {
-			ks1 := xaBeX64UpNextKs(alHead(r1), alHead(alHead(r1)), smin, ks, acc)
-			sm1 := xaBeX64UpNextSm(alHead(r1), alHead(alHead(r1)), smin, sm)
+			ks1 := func() any { if (smin == 0) { return nil }; return xaBeX64UpNextKs(alHead(r1), alHead(alHead(r1)), smin, ks, acc) }()
+			sm1 := func() any { if (smin == 0) { return nil }; return xaBeX64UpNextSm(alHead(r1), alHead(alHead(r1)), smin, sm) }()
 			return xaBeX64UpWalk(
 				alTail(alTail(r1)),
 				smin,
@@ -5125,8 +5125,8 @@ func xaBeX64UpWalk(xs any, smin any, ks any, sm any, acc any) any {
 			return xaBeX64UpWalk(
 				r1,
 				smin,
-				xaBeX64UpNextKs(ins, op, smin, ks, acc),
-				xaBeX64UpNextSm(ins, op, smin, sm),
+				func() any { if (smin == 0) { return nil }; return xaBeX64UpNextKs(ins, op, smin, ks, acc) }(),
+				func() any { if (smin == 0) { return nil }; return xaBeX64UpNextSm(ins, op, smin, sm) }(),
 				alCons(ins, acc),
 			)
 		}

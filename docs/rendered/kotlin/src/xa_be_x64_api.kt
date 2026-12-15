@@ -4467,43 +4467,42 @@ private fun xaBeX64PpI32DecTry(xs: Any?, ltM: Any?, noMvRetP: Any?): Any? {
                 (xaBeX64PpR2DeadSrP(d, tl, ltM, noMvRetP, 96L)) != null &&
                 (xaBeX64PpR2DeadSrP(r, tl, ltM, noMvRetP, 96L)) != null &&
                 (xaBeX64PpR2FlagsDeadLtP(tl, ltM, 16L)) != null)
-            if (!(trOk != null)) {
-                return null
-            } else {
-                when {
-                    (pairp(r5) &&
-                        pairp(r5.second) &&
-                        r5.first == listOf(10L, d, 1L) &&
-                        cadr(r5).first == 5L &&
-                        (nth(1L, cadr(r5)) == "e" || nth(1L, cadr(r5)) == "ne") &&
-                        (run {
-                            val j2 = cadr(r5)
-                            val r7 = cddr(r5)
-                            val tl2 = ltM[nth(2L, j2)]
-                            (tl2 != null &&
-                                (xaBeX64PpR2DeadSrP(d, tl2, ltM, noMvRetP, 96L)) != null &&
-                                (xaBeX64PpR2DeadSrP(r, tl2, ltM, noMvRetP, 96L)) != null &&
-                                (xaBeX64PpR2FlagsDeadLtP(tl2, ltM, 16L)) != null &&
-                                (xaBeX64PpR2DeadSrP(d, r7, ltM, noMvRetP, 96L)) != null &&
-                                (xaBeX64PpR2DeadSrP(r, r7, ltM, noMvRetP, 96L)) != null &&
-                                (xaBeX64PpR2FlagsDeadLtP(r7, ltM, 16L)) != null)
-                        }) != null) -> {
-                        return Pair(listOf(
-                            listOf(42L, d, b, ix, disp),
-                            listOf(266L, d, -1L),
-                            listOf(5L, "o", nth(2L, i3)),
-                            stD,
-                            cadr(r5)
-                        ), cddr(r5))
-                    }
-                    ((xaBeX64PpR2DeadSrP(d, r5, ltM, noMvRetP, 96L)) != null &&
-                        (xaBeX64PpR2DeadSrP(r, r5, ltM, noMvRetP, 96L)) != null &&
-                        (xaBeX64PpR2FlagsDeadLtP(r5, ltM, 16L)) != null) -> {
-                        return Pair(listOf(listOf(42L, d, b, ix, disp), listOf(266L, d, -1L), listOf(5L, "o", nth(2L, i3)), stD), r5)
-                    }
-                    else -> {
-                        return null
-                    }
+            when {
+                !(trOk != null) -> {
+                    return null
+                }
+                (pairp(r5) &&
+                    pairp(r5.second) &&
+                    r5.first == listOf(10L, d, 1L) &&
+                    cadr(r5).first == 5L &&
+                    (nth(1L, cadr(r5)) == "e" || nth(1L, cadr(r5)) == "ne") &&
+                    (run {
+                        val j2 = cadr(r5)
+                        val r7 = cddr(r5)
+                        val tl2 = ltM[nth(2L, j2)]
+                        (tl2 != null &&
+                            (xaBeX64PpR2DeadSrP(d, tl2, ltM, noMvRetP, 96L)) != null &&
+                            (xaBeX64PpR2DeadSrP(r, tl2, ltM, noMvRetP, 96L)) != null &&
+                            (xaBeX64PpR2FlagsDeadLtP(tl2, ltM, 16L)) != null &&
+                            (xaBeX64PpR2DeadSrP(d, r7, ltM, noMvRetP, 96L)) != null &&
+                            (xaBeX64PpR2DeadSrP(r, r7, ltM, noMvRetP, 96L)) != null &&
+                            (xaBeX64PpR2FlagsDeadLtP(r7, ltM, 16L)) != null)
+                    }) != null) -> {
+                    return Pair(listOf(
+                        listOf(42L, d, b, ix, disp),
+                        listOf(266L, d, -1L),
+                        listOf(5L, "o", nth(2L, i3)),
+                        stD,
+                        cadr(r5)
+                    ), cddr(r5))
+                }
+                ((xaBeX64PpR2DeadSrP(d, r5, ltM, noMvRetP, 96L)) != null &&
+                    (xaBeX64PpR2DeadSrP(r, r5, ltM, noMvRetP, 96L)) != null &&
+                    (xaBeX64PpR2FlagsDeadLtP(r5, ltM, 16L)) != null) -> {
+                    return Pair(listOf(listOf(42L, d, b, ix, disp), listOf(266L, d, -1L), listOf(5L, "o", nth(2L, i3)), stD), r5)
+                }
+                else -> {
+                    return null
                 }
             }
         } else {
@@ -4805,57 +4804,32 @@ private fun xaBeX64PpDm120Rw(xs: Any?, ltM: Any?, refM: Any?, hasInd: Boolean, n
         return reverse(acc)
     } else {
         val ins = xs.first
+        val op = ins.first
         val r1 = xs.second
-        val incHit = xaBeX64PpI32IncTry(xs, ltM, refM, hasInd, noMvRetP)
-        val decHit = if (incHit == null) xaBeX64PpI32DecTry(xs, ltM, noMvRetP) else null
-        val scHit = if (incHit == null && decHit == null) xaBeX64PpSetccZTry(xs, ltM, noMvRetP, lvCtx) else null
-        val shHit = if (incHit == null && decHit == null && scHit == null) xaBeX64PpSinkShlTry(xs, ltM, refM, hasInd, noMvRetP, lvCtx) else null
+        val hit = run {
+            when {
+                op == 135L -> {
+                    xaBeX64PpI32IncTry(xs, ltM, refM, hasInd, noMvRetP)
+                }
+                op == 120L -> {
+                    xaBeX64PpI32DecTry(xs, ltM, noMvRetP)
+                }
+                ((op == 10L || op == 22L) && pairp(r1) && r1.first.first == 140L) -> {
+                    xaBeX64PpSetccZTry(xs, ltM, noMvRetP, lvCtx)
+                }
+                (op == 1L && pairp(r1) && r1.first.first == 34L) -> {
+                    xaBeX64PpSinkShlTry(xs, ltM, refM, hasInd, noMvRetP, lvCtx)
+                }
+                else -> {
+                    null
+                }
+            }
+        }
         when {
-            incHit != null -> {
-                return xaBeX64PpDm120Rw(
-                    incHit.second,
-                    ltM,
-                    refM,
-                    hasInd,
-                    noMvRetP,
-                    lvCtx,
-                    xaRevPrepend(incHit.first, acc)
-                )
+            hit != null -> {
+                return xaBeX64PpDm120Rw(hit.second, ltM, refM, hasInd, noMvRetP, lvCtx, xaRevPrepend(hit.first, acc))
             }
-            decHit != null -> {
-                return xaBeX64PpDm120Rw(
-                    decHit.second,
-                    ltM,
-                    refM,
-                    hasInd,
-                    noMvRetP,
-                    lvCtx,
-                    xaRevPrepend(decHit.first, acc)
-                )
-            }
-            scHit != null -> {
-                return xaBeX64PpDm120Rw(
-                    scHit.second,
-                    ltM,
-                    refM,
-                    hasInd,
-                    noMvRetP,
-                    lvCtx,
-                    xaRevPrepend(scHit.first, acc)
-                )
-            }
-            shHit != null -> {
-                return xaBeX64PpDm120Rw(
-                    shHit.second,
-                    ltM,
-                    refM,
-                    hasInd,
-                    noMvRetP,
-                    lvCtx,
-                    xaRevPrepend(shHit.first, acc)
-                )
-            }
-            (ins.first == 145L &&
+            (op == 145L &&
                 nth(1L, ins) == 32L &&
                 nth(2L, ins) == nth(3L, ins) &&
                 pairp(r1) &&

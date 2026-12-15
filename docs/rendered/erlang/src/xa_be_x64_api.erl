@@ -4832,50 +4832,49 @@ xa_be_x64_pp_i32_dec_try(Xs, LtM, NoMvRetP) ->
                     end,
                     case (not al_truthy(TrOk)) of
                         true -> nil;
-                        false ->
-                            case ((is_list(R5) andalso R5 =/= []) andalso
-                                al_pairp(al_cdr(R5)) andalso
-                                (al_car(R5) =:= [10, D_1, 1]) andalso
-                                (al_car(al_car(al_cdr(R5))) =:= 5) andalso
-                                ((al_nth(1, al_car(al_cdr(R5))) =:= "e") orelse (al_nth(1, al_car(al_cdr(R5))) =:= "ne")) andalso
-                                al_truthy(begin
-                                    J2 = al_car(al_cdr(R5)),
-                                    R7 = al_cdr(al_cdr(R5)),
-                                    Tl2 = maps:get(al_nth(2, J2), LtM, nil),
-                                    case (not (Tl2 =:= nil orelse Tl2 =:= [])) of
-                                        true ->
-                                            case al_truthy(xa_be_x64_pp_r2_dead_sr_p(D_1, Tl2, LtM, NoMvRetP, 96)) of
-                                                true ->
-                                                    case al_truthy(xa_be_x64_pp_r2_dead_sr_p(R_1, Tl2, LtM, NoMvRetP, 96)) of
-                                                        true ->
-                                                            case al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(Tl2, LtM, 16)) of
-                                                                true ->
-                                                                    case al_truthy(xa_be_x64_pp_r2_dead_sr_p(D_1, R7, LtM, NoMvRetP, 96)) of
-                                                                        true ->
-                                                                            case al_truthy(xa_be_x64_pp_r2_dead_sr_p(R_1, R7, LtM, NoMvRetP, 96)) of
-                                                                                true ->
-                                                                                    xa_be_x64_pp_r2_flags_dead_lt_p(R7, LtM, 16);
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end
-                                end)) of
-                                true -> al_cons([[42, D_1, B_1, Ix_1, Disp_1], [266, D_1, -1], [5, "o", al_nth(2, I3)], StD, al_car(al_cdr(R5))], al_cdr(al_cdr(R5)));
-                                false -> case (al_truthy(xa_be_x64_pp_r2_dead_sr_p(D_1, R5, LtM, NoMvRetP, 96)) andalso
-                                    al_truthy(xa_be_x64_pp_r2_dead_sr_p(R_1, R5, LtM, NoMvRetP, 96)) andalso
-                                    al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(R5, LtM, 16))) of
-                                    true -> al_cons([[42, D_1, B_1, Ix_1, Disp_1], [266, D_1, -1], [5, "o", al_nth(2, I3)], StD], R5);
+                        false -> case ((is_list(R5) andalso R5 =/= []) andalso
+                            al_pairp(al_cdr(R5)) andalso
+                            (al_car(R5) =:= [10, D_1, 1]) andalso
+                            (al_car(al_car(al_cdr(R5))) =:= 5) andalso
+                            ((al_nth(1, al_car(al_cdr(R5))) =:= "e") orelse (al_nth(1, al_car(al_cdr(R5))) =:= "ne")) andalso
+                            al_truthy(begin
+                                J2 = al_car(al_cdr(R5)),
+                                R7 = al_cdr(al_cdr(R5)),
+                                Tl2 = maps:get(al_nth(2, J2), LtM, nil),
+                                case (not (Tl2 =:= nil orelse Tl2 =:= [])) of
+                                    true ->
+                                        case al_truthy(xa_be_x64_pp_r2_dead_sr_p(D_1, Tl2, LtM, NoMvRetP, 96)) of
+                                            true ->
+                                                case al_truthy(xa_be_x64_pp_r2_dead_sr_p(R_1, Tl2, LtM, NoMvRetP, 96)) of
+                                                    true ->
+                                                        case al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(Tl2, LtM, 16)) of
+                                                            true ->
+                                                                case al_truthy(xa_be_x64_pp_r2_dead_sr_p(D_1, R7, LtM, NoMvRetP, 96)) of
+                                                                    true ->
+                                                                        case al_truthy(xa_be_x64_pp_r2_dead_sr_p(R_1, R7, LtM, NoMvRetP, 96)) of
+                                                                            true ->
+                                                                                xa_be_x64_pp_r2_flags_dead_lt_p(R7, LtM, 16);
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
                                     false -> nil
                                 end
+                            end)) of
+                            true -> al_cons([[42, D_1, B_1, Ix_1, Disp_1], [266, D_1, -1], [5, "o", al_nth(2, I3)], StD, al_car(al_cdr(R5))], al_cdr(al_cdr(R5)));
+                            false -> case (al_truthy(xa_be_x64_pp_r2_dead_sr_p(D_1, R5, LtM, NoMvRetP, 96)) andalso
+                                al_truthy(xa_be_x64_pp_r2_dead_sr_p(R_1, R5, LtM, NoMvRetP, 96)) andalso
+                                al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(R5, LtM, 16))) of
+                                true -> al_cons([[42, D_1, B_1, Ix_1, Disp_1], [266, D_1, -1], [5, "o", al_nth(2, I3)], StD], R5);
+                                false -> nil
                             end
+                        end
                     end;
                 false -> nil
             end
@@ -5296,213 +5295,181 @@ xa_be_x64_pp_dm120_rw(Xs, LtM, RefM, HasInd, NoMvRetP, LvCtx, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Ins = al_car(Xs),
+            Op = al_car(Ins),
             R1 = al_cdr(Xs),
-            IncHit = xa_be_x64_pp_i32_inc_try(Xs, LtM, RefM, HasInd, NoMvRetP),
-            DecHit = case (IncHit =:= nil orelse IncHit =:= []) of
-                true -> xa_be_x64_pp_i32_dec_try(Xs, LtM, NoMvRetP);
-                false -> nil
+            Hit = case (Op =:= 135) of
+                true -> xa_be_x64_pp_i32_inc_try(Xs, LtM, RefM, HasInd, NoMvRetP);
+                false -> case (Op =:= 120) of
+                    true -> xa_be_x64_pp_i32_dec_try(Xs, LtM, NoMvRetP);
+                    false -> case (((Op =:= 10) orelse (Op =:= 22)) andalso
+                        (is_list(R1) andalso R1 =/= []) andalso
+                        (al_car(al_car(R1)) =:= 140)) of
+                        true -> xa_be_x64_pp_setcc_z_try(Xs, LtM, NoMvRetP, LvCtx);
+                        false -> case ((Op =:= 1) andalso (is_list(R1) andalso R1 =/= []) andalso (al_car(al_car(R1)) =:= 34)) of
+                            true -> xa_be_x64_pp_sink_shl_try(Xs, LtM, RefM, HasInd, NoMvRetP, LvCtx);
+                            false -> nil
+                        end
+                    end
+                end
             end,
-            ScHit = case ((IncHit =:= nil orelse IncHit =:= []) andalso (DecHit =:= nil orelse DecHit =:= [])) of
-                true -> xa_be_x64_pp_setcc_z_try(Xs, LtM, NoMvRetP, LvCtx);
-                false -> nil
-            end,
-            ShHit = case ((IncHit =:= nil orelse IncHit =:= []) andalso
-                (DecHit =:= nil orelse DecHit =:= []) andalso
-                (ScHit =:= nil orelse ScHit =:= [])) of
-                true -> xa_be_x64_pp_sink_shl_try(Xs, LtM, RefM, HasInd, NoMvRetP, LvCtx);
-                false -> nil
-            end,
-            case (not (IncHit =:= nil orelse IncHit =:= [])) of
+            case (not (Hit =:= nil orelse Hit =:= [])) of
                 true -> xa_be_x64_pp_dm120_rw(
-                    al_cdr(IncHit),
+                    al_cdr(Hit),
                     LtM,
                     RefM,
                     HasInd,
                     NoMvRetP,
                     LvCtx,
-                    xa_rev_prepend(al_car(IncHit), Acc)
+                    xa_rev_prepend(al_car(Hit), Acc)
                 );
-                false -> case (not (DecHit =:= nil orelse DecHit =:= [])) of
+                false -> case ((Op =:= 145) andalso
+                    (al_nth(1, Ins) =:= 32) andalso
+                    (al_nth(2, Ins) =:= al_nth(3, Ins)) andalso
+                    (is_list(R1) andalso R1 =/= []) andalso
+                    al_pairp(al_cdr(R1)) andalso
+                    ((al_car(al_car(R1)) =:= 43) orelse (al_car(al_car(R1)) =:= 136)) andalso
+                    (al_car(al_cdr(R1)) =:= Ins)) of
                     true -> xa_be_x64_pp_dm120_rw(
-                        al_cdr(DecHit),
+                        al_cdr(al_cdr(R1)),
                         LtM,
                         RefM,
                         HasInd,
                         NoMvRetP,
                         LvCtx,
-                        xa_rev_prepend(al_car(DecHit), Acc)
+                        [al_car(R1) | al_cons(Ins, Acc)]
                     );
-                    false -> case (not (ScHit =:= nil orelse ScHit =:= [])) of
-                        true -> xa_be_x64_pp_dm120_rw(
-                            al_cdr(ScHit),
-                            LtM,
-                            RefM,
-                            HasInd,
-                            NoMvRetP,
-                            LvCtx,
-                            xa_rev_prepend(al_car(ScHit), Acc)
-                        );
-                        false -> case (not (ShHit =:= nil orelse ShHit =:= [])) of
-                            true -> xa_be_x64_pp_dm120_rw(
-                                al_cdr(ShHit),
-                                LtM,
-                                RefM,
-                                HasInd,
-                                NoMvRetP,
-                                LvCtx,
-                                xa_rev_prepend(al_car(ShHit), Acc)
-                            );
-                            false -> case ((al_car(Ins) =:= 145) andalso
-                                (al_nth(1, Ins) =:= 32) andalso
-                                (al_nth(2, Ins) =:= al_nth(3, Ins)) andalso
+                    false -> case ((al_car(Ins) =:= 145) andalso
+                        (al_nth(1, Ins) =:= 32) andalso
+                        (al_nth(2, Ins) =:= al_nth(3, Ins)) andalso
+                        (not (al_nth(2, Ins) =:= 4)) andalso
+                        (not (al_nth(2, Ins) =:= 5)) andalso
+                        al_truthy(xa_be_x64_pp_dm120_low32_win_p(al_nth(2, Ins), R1, 4, LtM, NoMvRetP, nil))) of
+                        true -> xa_be_x64_pp_dm120_rw(R1, LtM, RefM, HasInd, NoMvRetP, LvCtx, Acc);
+                        false -> case ((al_car(Ins) =:= 135) andalso
+                            (is_list(R1) andalso R1 =/= []) andalso
+                            al_pairp(al_cdr(R1)) andalso
+                            al_pairp(al_cdr(al_cdr(R1))) andalso
+                            al_truthy(begin
+                                D = al_nth(1, Ins),
+                                I1 = al_car(R1),
+                                I2 = al_car(al_cdr(R1)),
+                                I3 = al_nth(2, R1),
+                                R3 = al_cdr(al_cdr(al_cdr(R1))),
+                                Tl = case (al_car(I3) =:= 5) of
+                                    true -> maps:get(al_nth(2, I3), LtM, nil);
+                                    false -> nil
+                                end,
+                                case (not (D =:= 4)) of
+                                    true ->
+                                        case (not (D =:= 5)) of
+                                            true ->
+                                                case (I1 =:= [145, 32, D, D]) of
+                                                    true ->
+                                                        case (I2 =:= [28, D, D]) of
+                                                            true ->
+                                                                case (al_car(I3) =:= 5) of
+                                                                    true ->
+                                                                        case ((al_nth(1, I3) =:= "e") orelse (al_nth(1, I3) =:= "ne")) of
+                                                                            true ->
+                                                                                case (not (Tl =:= nil orelse Tl =:= [])) of
+                                                                                    true ->
+                                                                                        case al_truthy(xa_be_x64_pp_r2_dead_sr_p(D, al_cons(I3, R3), LtM, NoMvRetP, 96)) of
+                                                                                            true ->
+                                                                                                case al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(R3, LtM, 16)) of
+                                                                                                    true ->
+                                                                                                        xa_be_x64_pp_r2_flags_dead_lt_p(Tl, LtM, 16);
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
+                            end)) of
+                            true -> xa_be_x64_pp_dm120_rw(al_cdr(R1), LtM, RefM, HasInd, NoMvRetP, LvCtx, al_cons(Ins, Acc));
+                            false -> case ((al_car(Ins) =:= 1) andalso
                                 (is_list(R1) andalso R1 =/= []) andalso
-                                al_pairp(al_cdr(R1)) andalso
-                                ((al_car(al_car(R1)) =:= 43) orelse (al_car(al_car(R1)) =:= 136)) andalso
-                                (al_car(al_cdr(R1)) =:= Ins)) of
-                                true -> xa_be_x64_pp_dm120_rw(
-                                    al_cdr(al_cdr(R1)),
+                                (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
+                                (not (al_nth(1, Ins) =:= 4)) andalso
+                                (not (al_nth(2, Ins) =:= 4)) andalso
+                                (not (al_nth(1, Ins) =:= 5)) andalso
+                                (not (al_nth(2, Ins) =:= 5))) of
+                                true -> B = al_nth(1, Ins),
+                                A = al_nth(2, Ins),
+                                Cw = xa_be_x64_pp_cp_rw_win(B, A, R1, 4, nil, nil),
+                                Nr1 = case al_truthy(al_car(Cw)) of
+                                    true -> al_cdr(Cw);
+                                    false -> R1
+                                end,
+                                CsSafe = ((not (B =:= 3)) andalso (B < 12)),
+                                DeadB = case al_truthy(CsSafe) of
+                                    true ->
+                                        case case (not (LvCtx =:= nil orelse LvCtx =:= [])) of
+                                            true ->
+                                                case (not (B =:= al_nth(3, LvCtx))) of
+                                                    true ->
+                                                        case (not (B =:= 11)) of
+                                                            true ->
+                                                                xa_be_x64_pp_hbm_reg_dead_p(B, Nr1, al_nth(0, LvCtx), al_nth(1, LvCtx), al_nth(2, LvCtx));
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                case case al_truthy(al_car(Cw)) of
+                                                    true ->
+                                                        xa_be_x64_pp_r2_dead_sr_p(B, Nr1, LtM, NoMvRetP, 96);
+                                                    false -> nil
+                                                end of
+                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                    _ ->
+                                                        case (LvCtx =:= nil orelse LvCtx =:= []) of
+                                                            true ->
+                                                                xa_be_x64_pp_r2_dead_sr_p(B, Nr1, LtM, NoMvRetP, 12);
+                                                            false -> nil
+                                                        end
+                                                end
+                                        end;
+                                    false -> nil
+                                end,
+                                xa_be_x64_pp_dm120_rw(
+                                    Nr1,
                                     LtM,
                                     RefM,
                                     HasInd,
                                     NoMvRetP,
                                     LvCtx,
-                                    [al_car(R1) | al_cons(Ins, Acc)]
-                                );
-                                false -> case ((al_car(Ins) =:= 145) andalso
-                                    (al_nth(1, Ins) =:= 32) andalso
-                                    (al_nth(2, Ins) =:= al_nth(3, Ins)) andalso
-                                    (not (al_nth(2, Ins) =:= 4)) andalso
-                                    (not (al_nth(2, Ins) =:= 5)) andalso
-                                    al_truthy(xa_be_x64_pp_dm120_low32_win_p(al_nth(2, Ins), R1, 4, LtM, NoMvRetP, nil))) of
-                                    true -> xa_be_x64_pp_dm120_rw(R1, LtM, RefM, HasInd, NoMvRetP, LvCtx, Acc);
-                                    false -> case ((al_car(Ins) =:= 135) andalso
-                                        (is_list(R1) andalso R1 =/= []) andalso
-                                        al_pairp(al_cdr(R1)) andalso
-                                        al_pairp(al_cdr(al_cdr(R1))) andalso
-                                        al_truthy(begin
-                                            D = al_nth(1, Ins),
-                                            I1 = al_car(R1),
-                                            I2 = al_car(al_cdr(R1)),
-                                            I3 = al_nth(2, R1),
-                                            R3 = al_cdr(al_cdr(al_cdr(R1))),
-                                            Tl = case (al_car(I3) =:= 5) of
-                                                true -> maps:get(al_nth(2, I3), LtM, nil);
-                                                false -> nil
-                                            end,
-                                            case (not (D =:= 4)) of
-                                                true ->
-                                                    case (not (D =:= 5)) of
-                                                        true ->
-                                                            case (I1 =:= [145, 32, D, D]) of
-                                                                true ->
-                                                                    case (I2 =:= [28, D, D]) of
-                                                                        true ->
-                                                                            case (al_car(I3) =:= 5) of
-                                                                                true ->
-                                                                                    case ((al_nth(1, I3) =:= "e") orelse (al_nth(1, I3) =:= "ne")) of
-                                                                                        true ->
-                                                                                            case (not (Tl =:= nil orelse Tl =:= [])) of
-                                                                                                true ->
-                                                                                                    case al_truthy(xa_be_x64_pp_r2_dead_sr_p(D, al_cons(I3, R3), LtM, NoMvRetP, 96)) of
-                                                                                                        true ->
-                                                                                                            case al_truthy(xa_be_x64_pp_r2_flags_dead_lt_p(R3, LtM, 16)) of
-                                                                                                                true ->
-                                                                                                                    xa_be_x64_pp_r2_flags_dead_lt_p(Tl, LtM, 16);
-                                                                                                                false -> nil
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end;
-                                                                                                false -> nil
-                                                                                            end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end
-                                        end)) of
-                                        true -> xa_be_x64_pp_dm120_rw(al_cdr(R1), LtM, RefM, HasInd, NoMvRetP, LvCtx, al_cons(Ins, Acc));
-                                        false -> case ((al_car(Ins) =:= 1) andalso
-                                            (is_list(R1) andalso R1 =/= []) andalso
-                                            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
-                                            (not (al_nth(1, Ins) =:= 4)) andalso
-                                            (not (al_nth(2, Ins) =:= 4)) andalso
-                                            (not (al_nth(1, Ins) =:= 5)) andalso
-                                            (not (al_nth(2, Ins) =:= 5))) of
-                                            true -> B = al_nth(1, Ins),
-                                            A = al_nth(2, Ins),
-                                            Cw = xa_be_x64_pp_cp_rw_win(B, A, R1, 4, nil, nil),
-                                            Nr1 = case al_truthy(al_car(Cw)) of
-                                                true -> al_cdr(Cw);
-                                                false -> R1
-                                            end,
-                                            CsSafe = ((not (B =:= 3)) andalso (B < 12)),
-                                            DeadB = case al_truthy(CsSafe) of
-                                                true ->
-                                                    case case (not (LvCtx =:= nil orelse LvCtx =:= [])) of
-                                                        true ->
-                                                            case (not (B =:= al_nth(3, LvCtx))) of
-                                                                true ->
-                                                                    case (not (B =:= 11)) of
-                                                                        true ->
-                                                                            xa_be_x64_pp_hbm_reg_dead_p(B, Nr1, al_nth(0, LvCtx), al_nth(1, LvCtx), al_nth(2, LvCtx));
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end of
-                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                        _ ->
-                                                            case case al_truthy(al_car(Cw)) of
-                                                                true ->
-                                                                    xa_be_x64_pp_r2_dead_sr_p(B, Nr1, LtM, NoMvRetP, 96);
-                                                                false -> nil
-                                                            end of
-                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                                _ ->
-                                                                    case (LvCtx =:= nil orelse LvCtx =:= []) of
-                                                                        true ->
-                                                                            xa_be_x64_pp_r2_dead_sr_p(B, Nr1, LtM, NoMvRetP, 12);
-                                                                        false -> nil
-                                                                    end
-                                                            end
-                                                    end;
-                                                false -> nil
-                                            end,
-                                            xa_be_x64_pp_dm120_rw(
-                                                Nr1,
-                                                LtM,
-                                                RefM,
-                                                HasInd,
-                                                NoMvRetP,
-                                                LvCtx,
-                                                case al_truthy(DeadB) of
-                                                    true -> Acc;
-                                                    false -> al_cons(Ins, Acc)
-                                                end
-                                            );
-                                            false -> case ((al_car(Ins) =:= 120) andalso
-                                                al_truthy(xa_be_x64_pp_dm120_ok_p(al_nth(1, Ins), R1, LtM, NoMvRetP))) of
-                                                true -> xa_be_x64_pp_dm120_rw(
-                                                    R1,
-                                                    LtM,
-                                                    RefM,
-                                                    HasInd,
-                                                    NoMvRetP,
-                                                    LvCtx,
-                                                    al_cons([42, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xa_idx_disp(Ins)], Acc)
-                                                );
-                                                false -> xa_be_x64_pp_dm120_rw(R1, LtM, RefM, HasInd, NoMvRetP, LvCtx, al_cons(Ins, Acc))
-                                            end
-                                        end
+                                    case al_truthy(DeadB) of
+                                        true -> Acc;
+                                        false -> al_cons(Ins, Acc)
                                     end
+                                );
+                                false -> case ((al_car(Ins) =:= 120) andalso
+                                    al_truthy(xa_be_x64_pp_dm120_ok_p(al_nth(1, Ins), R1, LtM, NoMvRetP))) of
+                                    true -> xa_be_x64_pp_dm120_rw(
+                                        R1,
+                                        LtM,
+                                        RefM,
+                                        HasInd,
+                                        NoMvRetP,
+                                        LvCtx,
+                                        al_cons([42, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xa_idx_disp(Ins)], Acc)
+                                    );
+                                    false -> xa_be_x64_pp_dm120_rw(R1, LtM, RefM, HasInd, NoMvRetP, LvCtx, al_cons(Ins, Acc))
                                 end
                             end
                         end

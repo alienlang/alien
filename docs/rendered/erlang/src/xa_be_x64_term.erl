@@ -5401,8 +5401,14 @@ xa_be_x64_up_walk(Xs, Smin, Ks, Sm, Acc) ->
                                         al_pairp(al_cdr(R1)) andalso
                                         ((al_car(al_car(al_cdr(R1))) =:= 5) orelse (al_car(al_car(al_cdr(R1))) =:= 6)) andalso
                                         al_truthy(xa_be_x64_up_cmp_indep_p(Ins, al_car(R1)))) of
-                                        true -> Ks1 = xa_be_x64_up_next_ks(al_car(R1), al_car(al_car(R1)), Smin, Ks, Acc),
-                                        Sm1_1 = xa_be_x64_up_next_sm(al_car(R1), al_car(al_car(R1)), Smin, Sm),
+                                        true -> Ks1 = case (Smin =:= 0) of
+                                            true -> nil;
+                                            false -> xa_be_x64_up_next_ks(al_car(R1), al_car(al_car(R1)), Smin, Ks, Acc)
+                                        end,
+                                        Sm1_1 = case (Smin =:= 0) of
+                                            true -> nil;
+                                            false -> xa_be_x64_up_next_sm(al_car(R1), al_car(al_car(R1)), Smin, Sm)
+                                        end,
                                         xa_be_x64_up_walk(
                                             al_cdr(al_cdr(R1)),
                                             Smin,
@@ -5413,8 +5419,14 @@ xa_be_x64_up_walk(Xs, Smin, Ks, Sm, Acc) ->
                                         false -> xa_be_x64_up_walk(
                                             R1,
                                             Smin,
-                                            xa_be_x64_up_next_ks(Ins, Op, Smin, Ks, Acc),
-                                            xa_be_x64_up_next_sm(Ins, Op, Smin, Sm),
+                                            case (Smin =:= 0) of
+                                                true -> nil;
+                                                false -> xa_be_x64_up_next_ks(Ins, Op, Smin, Ks, Acc)
+                                            end,
+                                            case (Smin =:= 0) of
+                                                true -> nil;
+                                                false -> xa_be_x64_up_next_sm(Ins, Op, Smin, Sm)
+                                            end,
                                             al_cons(Ins, Acc)
                                         )
                                     end
