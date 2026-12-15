@@ -572,25 +572,29 @@ fun xaAirLR1wClearsP(ins: Any?): Any? {
         }) != null)
 }
 
-// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-// operand. A tainted value may be a raw word to alien-ir-verify.
-fun xaAirLR1wTaintsP(insts: Any?, j: Any?, b: Any?, fn: Any?, preds: Any?, tm: Any?): Any? {
+// True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+fun xaAirLR1wTaintsP(insts: Any?, j: Any?, b: Any?, fn: Any?, preds: Any?, tm: Any?, fx_2: Any?): Any? {
     val ins = insts[j.toInt()]
     val ds = xaAirInstDsts(ins)
     val op = xaAirInstOp(ins).toString()
+    val `as` = xaAirInstArgs(ins)
     return (pairp(ds) &&
         xaAirVParamType(ds.first).toString() == "i64" &&
         (run {
             when {
                 (xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) != null -> {
-                    !((xaAirLR1wMulOkP(insts, j, b, fn, preds)) != null)
+                    (!((xaAirLR1wMulOkP(insts, j, b, fn, preds)) != null) &&
+                        !(pairp(`as`) &&
+                            pairp(`as`.second) &&
+                            !((xaAirLR1wMulhNextP(insts, j)) != null) &&
+                            ((xaAirLR1wFxArgP(nth(0L, `as`), fx_2)) != null ||
+                                (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null)))
                 }
                 xaAirLR1wClearsP(ins) != null -> {
                     null
                 }
                 (stringEqAt(op, 0L, "l.")) != null -> {
-                    xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm)
+                    xaAirLR1wAnyTaintedP(`as`, tm)
                 }
                 else -> {
                     null
@@ -599,8 +603,8 @@ fun xaAirLR1wTaintsP(insts: Any?, j: Any?, b: Any?, fn: Any?, preds: Any?, tm: A
         }) != null)
 }
 
-// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-fun xaAirLR1wTaintInsts(insts: Any?, j: Any?, n: Any?, b: Any?, fn: Any?, preds: Any?, tm: Any?): Any? {
+// Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+fun xaAirLR1wTaintInsts(insts: Any?, j: Any?, n: Any?, b: Any?, fn: Any?, preds: Any?, tm: Any?, fx_2: Any?): Any? {
     if (j >= n) {
         return tm
     } else {
@@ -611,7 +615,8 @@ fun xaAirLR1wTaintInsts(insts: Any?, j: Any?, n: Any?, b: Any?, fn: Any?, preds:
             b,
             fn,
             preds,
-            if ((xaAirLR1wTaintsP(insts, j, b, fn, preds, tm)) != null) (tm + (xaAirVDstName(xaAirInstDsts(insts[j.toInt()]).first) to true)) else tm
+            if ((xaAirLR1wTaintsP(insts, j, b, fn, preds, tm, fx_2)) != null) (tm + (xaAirVDstName(xaAirInstDsts(insts[j.toInt()]).first) to true)) else tm,
+            xaAirLR1wFxStep(insts, j, fx_2)
         )
     }
 }
@@ -664,14 +669,22 @@ fun xaAirLR1wTaintEdges(args: Any?, fn: Any?, tm: Any?): Any? {
     }
 }
 
-// One pass of the taint analysis over `blocks[b..nb)`.
-fun xaAirLR1wTaintBlks(blocks: Any?, b: Any?, nb: Any?, fn: Any?, preds: Any?, tm: Any?): Any? {
+// One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+fun xaAirLR1wTaintBlks(blocks: Any?, b: Any?, nb: Any?, fn: Any?, preds: Any?, tm: Any?, fxIn: Any?): Any? {
     if (b >= nb) {
         return tm
     } else {
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
-        val tm1 = xaAirLR1wTaintInsts(insts, 0L, insts.size, b, fn, preds, tm)
+        val bfx = run {
+            val f0 = fxIn[b]
+            if (f0 == null) {
+                emptyMap()
+            } else {
+                f0
+            }
+        }
+        val tm1 = xaAirLR1wTaintInsts(insts, 0L, insts.size, b, fn, preds, tm, bfx)
         val term = xaAirBlkTerm(blk)
         return xaAirLR1wTaintBlks(
             blocks,
@@ -679,18 +692,19 @@ fun xaAirLR1wTaintBlks(blocks: Any?, b: Any?, nb: Any?, fn: Any?, preds: Any?, t
             nb,
             fn,
             preds,
-            if (term != null) xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) else tm1
+            if (term != null) xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) else tm1,
+            fxIn
         )
     }
 }
 
 // Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-fun xaAirLR1wTaintFix(blocks: Any?, nb: Any?, fn: Any?, preds: Any?, tm: Any?): Any? {
-    val tm1 = xaAirLR1wTaintBlks(blocks, 0L, nb, fn, preds, tm)
+fun xaAirLR1wTaintFix(blocks: Any?, nb: Any?, fn: Any?, preds: Any?, tm: Any?, fxIn: Any?): Any? {
+    val tm1 = xaAirLR1wTaintBlks(blocks, 0L, nb, fn, preds, tm, fxIn)
     if (tm1.size == tm.size) {
         return tm1
     } else {
-        return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1)
+        return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1, fxIn)
     }
 }
 
@@ -838,7 +852,8 @@ fun xaAirLR1wFn(fn: Any?): Any? {
     } else {
         val preds0: Map<Any?, Any?> = (emptyMap() + (xaAirBlkName(blocks[0]) to Pair(1L, -1L))) // !unique
         val preds = xaAirLR1wPreds(blocks, 0L, nb, preds0)
-        val tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, emptyMap())
+        val fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
+        val tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, emptyMap(), fxIn)
         val nbs = if (tm.size == 0L) null else xaAirLR1wBlks(blocks, 0L, nb, tm, null, null)
         if (nbs == null) {
             return fn
