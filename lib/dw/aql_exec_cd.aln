@@ -353,9 +353,33 @@
     (make-dwcdraw 64 0 (i64-vec-make 64 0) (u8-vec-make 64 0) (i64-vec-make 64 0) (i64-vec-make 0 0)
                   64 0 (i64-vec-make 64 0) (i64-vec-make 64 0) (u8-vec-make 64 0)))
 
+  ;; True iff every flat-buffer state in sts has valid non-negative p-cnt within its backing vectors.
+  (def- flat-sts-ok-p ((sts (list DwCdRaw))) -> bool
+    (if (null sts) t
+      (let* ((s0 (car sts)) (pc (dwcdraw-p-cnt s0)))
+        (and (fx>= pc 0)
+             (fx<= pc (i64-vec-len (dwcdraw-p-gkeys s0)))
+             (fx<= pc (i64-vec-len (dwcdraw-p-vals s0)))
+             (flat-sts-ok-p (cdr sts))))))
+
+  ;; True iff deduplicated state st has g-cap within its backing group vectors.
+  (def- dedup-st-ok-p ((st DwCdRaw) (has-case bool)) -> bool
+    (let ((cap (dwcdraw-g-cap st)))
+      (and (fx>= cap 0)
+           (fx<= cap (i64-vec-len (dwcdraw-g-keys st)))
+           (fx<= cap (u8-vec-len (dwcdraw-g-used st)))
+           (fx<= cap (i64-vec-len (dwcdraw-g-cd st)))
+           (or (not has-case) (fx<= cap (i64-vec-len (dwcdraw-g-csum st)))))))
+
+  ;; True iff strides s1/s2 are strictly positive for the active group-key arity ng.
+  (def- strides-ok-p ((ng i64) (s1 i64) (s2 i64)) -> bool
+    (and (or (fx< ng 2) (fx> s1 0))
+         (or (fx< ng 3) (fx> s2 0))))
+
   ;; Partitioned dedup merge over dense flat worker buffers (zero sparse-table scans, zero g-csum allocation).
   (def dw-cd-merge-part-flat ((sts (list DwCdRaw)) (part i64) (nparts i64)) -> DwCdRaw
-    (if (null sts) (empty-cd-raw)
+    (if (or (null sts) (fx<= nparts 0) (fx< part 0) (fx>= part nparts) (not (flat-sts-ok-p sts)))
+      (empty-cd-raw)
       (let* ((pc (cnt-flat-part-sts sts part nparts 0))
              (cap (_cu/next-pow2 (fx+ (fx* pc 2) 16) 64))
              (mask (fx- cap 1))
@@ -366,7 +390,7 @@
 
   ;; Single-threaded dedup merge over dense flat worker buffers (also handles single-worker deduplication).
   (def dw-cd-merge-flat ((sts (list DwCdRaw))) -> DwCdRaw
-    (if (null sts) (empty-cd-raw)
+    (if (or (null sts) (not (flat-sts-ok-p sts))) (empty-cd-raw)
       (let* ((pc (sum-flat-pcnt sts 0))
              (cap (_cu/next-pow2 (fx+ (fx* pc 2) 16) 64))
              (mask (fx- cap 1))
@@ -437,17 +461,22 @@
   (def dw-cd-finalize-rows ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
                             (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
                             (st0 DwCdRaw)) -> (list (pvec s/DwVal))
-    (let* ((st (dw-cd-ensure-dedup st0))
-           (cap (dwcdraw-g-cap st)))
-      (if (and (fx= ng 3) (not has-case)
-               (match ty0 (s/DwI32 t) (_ nil))
-               (match ty1 (s/DwI32 t) (_ nil))
-               (match ty2 (s/DwI32 t) (_ nil)))
-        (fin-3i32-rev-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
-                         mn0 mn1 s1 mn2 s2 (fx- cap 1) nil)
-        (fin-gen-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
-                        (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st) (dwcdraw-g-csum st)
-                        (fx- cap 1) nil))))
+    (if (not (strides-ok-p ng s1 s2))
+      nil
+      (let* ((st (dw-cd-ensure-dedup st0))
+             (cap (dwcdraw-g-cap st)))
+        (cond
+          ((or (fx= cap 0) (not (dedup-st-ok-p st has-case))) nil)
+          ((and (fx= ng 3) (not has-case)
+                (match ty0 (s/DwI32 t) (_ nil))
+                (match ty1 (s/DwI32 t) (_ nil))
+                (match ty2 (s/DwI32 t) (_ nil)))
+           (fin-3i32-rev-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
+                            mn0 mn1 s1 mn2 s2 (fx- cap 1) nil))
+          (t
+           (fin-gen-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
+                           (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st) (dwcdraw-g-csum st)
+                           (fx- cap 1) nil))))))
 
   ;; Backward HAVING filter loop over deduplicated groups, retaining only TriTrue rows.
   (def- fin-having-rev-lp ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
@@ -472,15 +501,19 @@
   ;; Finalize COUNT(DISTINCT) groups with optional fused HAVING predicate.
   (def dw-cd-finalize-having-rows ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
                                    (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
-                                   (st0 DwCdRaw) (hpred (? p/DwPred)))
-                                  -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (if (null hpred)
-      (res/Ok (dw-cd-finalize-rows ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case st0))
-      (let* ((st (dw-cd-ensure-dedup st0))
-             (cap (dwcdraw-g-cap st)))
-        (fin-having-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
-                           (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st) (dwcdraw-g-csum st)
-                           hpred (fx- cap 1) nil))))
+                                   (st0 DwCdRaw) (hpred (? p/DwPred))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (cond
+      ((not (strides-ok-p ng s1 s2)) (res/Ok nil))
+      ((null hpred)
+       (res/Ok (dw-cd-finalize-rows ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case st0)))
+      (t
+       (let* ((st (dw-cd-ensure-dedup st0))
+              (cap (dwcdraw-g-cap st)))
+         (if (or (fx= cap 0) (not (dedup-st-ok-p st has-case)))
+           (res/Ok nil)
+           (fin-having-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
+                              (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st) (dwcdraw-g-csum st)
+                              hpred (fx- cap 1) nil))))))
 
   ;; True iff Top-K keys match exact (desc cd, asc k0, asc k1, asc k2) for 3-key ChunkI32 COUNT(DISTINCT) without CASE.
   (def dw-cd-topn-3i32-p ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType) (has-case bool)
@@ -547,10 +580,15 @@
   ;; Extract only Top-kcap rows from a deduplicated 3-key ChunkI32 COUNT(DISTINCT) partition (0 boxing of losers!).
   (def dw-cd-topn-part-3i32 ((mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
                              (st0 DwCdRaw) (kcap i64)) -> (list (pvec s/DwVal))
-    (let* ((st (dw-cd-ensure-dedup st0))
-           (best (cd-topn-scan-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
-                                  0 (dwcdraw-g-cap st) kcap 0 nil)))
-      (cd-topn-box-lp best mn0 mn1 s1 mn2 s2 nil)))
+    (if (or (fx<= kcap 0) (fx<= s1 0) (fx<= s2 0))
+      nil
+      (let* ((st (dw-cd-ensure-dedup st0))
+             (cap (dwcdraw-g-cap st)))
+        (if (or (fx= cap 0) (not (dedup-st-ok-p st nil)))
+          nil
+          (let ((best (cd-topn-scan-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
+                                       0 cap kcap 0 nil)))
+            (cd-topn-box-lp best mn0 mn1 s1 mn2 s2 nil))))))
 
   ;; Frozen context for zero-materialization INNER + ANTI + 3-key ChunkI32 COUNT(DISTINCT) flat extraction (Q16!).
   (struct CdJoinAntiCtx
@@ -722,34 +760,40 @@
   ;; Streaming sorted-key GROUP BY i64 SUM(f64 * cast(i32 f64)) -> columnar DwTable (0 large DirectArray, O(nrows) RAM!).
   (def dw-cd-try-sorted-mulcast-table ((sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
                                        (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (? c/DwTable)
-    (let ((nr (c/dwtable-total-rows tbl)))
+    (let ((nr (c/dwtable-total-rows tbl))
+          (ncols (s/dw-schema-col-count sc)))
       (if (or (not (null pred)) (fx<= nr 0) (fx> nr 131072) (not (fx= (pvec-len gcs) 1)) (not (fx= (pvec-len aggs) 1)))
         nil
-        (let* ((gc (pvec-ref gcs 0)) (sp (pvec-ref aggs 0)) (ex (p/dwaggspec-expr sp))
-               (gty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) gc))))
-          (if (or (null ex) (not (match gty (s/DwI64 t) (_ nil))) (not (match (p/dwaggspec-op sp) (p/AggSum t) (_ nil)))) nil
-            (let ((ab (match ex
-                        ((p/ExprBin p/BinMul (p/ExprCol a) (p/ExprCastF64 (p/ExprCol b))) (cons a b))
-                        ((p/ExprBin p/BinMul (p/ExprCastF64 (p/ExprCol b)) (p/ExprCol a)) (cons a b))
-                        (_ nil))))
-              (if (or (null ab)
-                      (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (car ab))) (s/DwF64 t) (_ nil)))
-                      (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (cdr ab))) (s/DwI32 t) (_ nil))))
-                nil
-                (let* ((sts (c/dwtable-stripes tbl))
-                       (chs (tbl-all-chs sts 0 (pvec-len sts) (pvec-empty)))
-                       (res3 (smc-chs-lp chs 0 (pvec-len chs) gc (car ab) (cdr ab) nil 0 0.0 0
-                                         (i64-vec-make nr 0) (f64-vec-make nr 0.0))))
-                  (if (null res3) nil
-                    (let ((n (vec-ref res3 0)) (gcd (pvec-ref (s/dwschema-cols sc) gc)))
-                      (match (s/dw-make-schema "agg"
-                               (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef (s/dwcoldef-name gcd) (s/DwI64) t))
-                                          (s/make-dwcoldef (p/dwaggspec-alias sp) (s/DwF64) t))
-                               (pvec-empty))
-                        ((res/Err _) nil)
-                        ((res/Ok osc)
-                         (let ((ochs (slice-i64-f64-chs (vec-ref res3 1) (vec-ref res3 2) 0 n (pvec-empty))))
-                           (c/dw-table-from-stripes osc (au/dw-build-stripes-range osc ochs 0 (pvec-len ochs) (pvec-empty))))))))))))))))
+        (let ((gc (pvec-ref gcs 0)) (sp (pvec-ref aggs 0)))
+          (if (or (fx< gc 0) (fx>= gc ncols))
+            nil
+            (let* ((ex (p/dwaggspec-expr sp))
+                   (gty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) gc))))
+              (if (or (null ex) (not (match gty (s/DwI64 t) (_ nil))) (not (match (p/dwaggspec-op sp) (p/AggSum t) (_ nil)))) nil
+                (let ((ab (match ex
+                            ((p/ExprBin p/BinMul (p/ExprCol a) (p/ExprCastF64 (p/ExprCol b))) (cons a b))
+                            ((p/ExprBin p/BinMul (p/ExprCastF64 (p/ExprCol b)) (p/ExprCol a)) (cons a b))
+                            (_ nil))))
+                  (if (or (null ab)
+                          (fx< (car ab) 0) (fx>= (car ab) ncols)
+                          (fx< (cdr ab) 0) (fx>= (cdr ab) ncols)
+                          (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (car ab))) (s/DwF64 t) (_ nil)))
+                          (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (cdr ab))) (s/DwI32 t) (_ nil))))
+                    nil
+                    (let* ((sts (c/dwtable-stripes tbl))
+                           (chs (tbl-all-chs sts 0 (pvec-len sts) (pvec-empty)))
+                           (res3 (smc-chs-lp chs 0 (pvec-len chs) gc (car ab) (cdr ab) nil 0 0.0 0
+                                             (i64-vec-make nr 0) (f64-vec-make nr 0.0))))
+                      (if (null res3) nil
+                        (let ((n (vec-ref res3 0)) (gcd (pvec-ref (s/dwschema-cols sc) gc)))
+                          (match (s/dw-make-schema "agg"
+                                   (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef (s/dwcoldef-name gcd) (s/DwI64) t))
+                                              (s/make-dwcoldef (p/dwaggspec-alias sp) (s/DwF64) t))
+                                   (pvec-empty))
+                            ((res/Err _) nil)
+                            ((res/Ok osc)
+                             (let ((ochs (slice-i64-f64-chs (vec-ref res3 1) (vec-ref res3 2) 0 n (pvec-empty))))
+                               (c/dw-table-from-stripes osc (au/dw-build-stripes-range osc ochs 0 (pvec-len ochs) (pvec-empty))))))))))))))))))
 
   ;; Self-tail Top-K insertion loop for descending (k . v) pairs (O(1) Wasm32 stack).
   (def- topk-f64-ins-lp ((k i64) (v f64) (xs (list (pair i64 f64))) (rem i64)
