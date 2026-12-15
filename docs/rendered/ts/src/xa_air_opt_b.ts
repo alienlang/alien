@@ -2246,22 +2246,23 @@ export function xaAirOptLDpInsts(insts: readonly unknown[], i: bigint, n: bigint
           )
         );
       })())) ? xaAirVOpArg1(nth(1n, args)) : null));
-    const ptrM0 = xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl);
+    const ptrM0 = ((refSrc === null) ? ptrM0a : xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl));
     const addM0 = (((!al_truthy(hasAdd)) || al_truthy(keepAdd)) ? addM : xaAirOptDpKeepVl(addM));
-    const srng1 = (
-      (al_truthy(one) && al_equal(dty, "i64"))
-        ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng)
-        : srng
+    const isI64 = (al_truthy(one) ? al_equal(dty, "i64") : null);
+    const srng1 = (al_truthy(isI64) ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) : srng);
+    const dpEx = (al_truthy(isI64) ? xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) : null);
+    const ptrM1a = ((dpEx === null) ? ptrM0 : head(dpEx));
+    const ptrM1 = (
+      (al_truthy(isI64) || (al_truthy(one) && al_equal(dty, "val") && al_equal(op, "l.fix.word")))
+        ? xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a)
+        : ptrM1a
     );
-    const dpEx = (
-      (al_truthy(one) && al_equal(dty, "i64"))
-        ? xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1)
+    const srng2 = ((dpEx === null) ? srng1 : tail(dpEx));
+    const fsub = (
+      (al_truthy(isI64) && (facts === null) && (attrs === null))
+        ? xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0)
         : null
     );
-    const ptrM1a = ((dpEx === null) ? ptrM0 : head(dpEx));
-    const ptrM1 = (al_truthy(one) ? xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a) : ptrM1a);
-    const srng2 = ((dpEx === null) ? srng1 : tail(dpEx));
-    const fsub = xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0);
     const keepAcc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
     if ((!(fsub === null))) {
       const ft = head(fsub);

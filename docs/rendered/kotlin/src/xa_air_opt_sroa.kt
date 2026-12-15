@@ -5389,8 +5389,13 @@ fun xaAirOptDpKeepPtrInv2(ptrM: Any?): Any? {
 
 // Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 fun xaAirOptDpTrackRel(d0: Any?, dty: Any?, op: Any?, args: Any?, valtbl: Any?, ptrM: Any?): Any? {
+    val pmNonempty = ptrM.size > 0L
     when {
-        (dty == "val" && op == "l.fix.word" && pairp(args) && xaAirVOpTag(args.first) == "var") -> {
+        (pmNonempty != null &&
+            dty == "val" &&
+            op == "l.fix.word" &&
+            pairp(args) &&
+            xaAirVOpTag(args.first) == "var") -> {
             val h = ptrM["lb8:" + xaAirVOpArg1(args.first)]
             if (h == null) {
                 return ptrM
@@ -5408,10 +5413,11 @@ fun xaAirOptDpTrackRel(d0: Any?, dty: Any?, op: Any?, args: Any?, valtbl: Any?, 
             xaAirVOpTag(cadr(args)) == "var" &&
             xaAirVOpTag(nth(2L, args)) == "imm-i") -> {
             val v = xaAirVOpArg1(cadr(args))
-            val rv = xaAirOptDpRefGet(v, ptrM)
+            val rv = if (pmNonempty != null) xaAirOptDpRefGet(v, ptrM) else v
             val off = xaAirVOpArg1(nth(2L, args))
             if ((xaAirOptLicmVecLenArgsP(args, valtbl)) != null ||
-                (off == 3L &&
+                (pmNonempty != null &&
+                    off == 3L &&
                     (ptrM.containsKey("s104:" + v) ||
                         ptrM.containsKey("s104:" + rv) ||
                         ptrM.containsKey("pv:" + v) ||
@@ -5422,7 +5428,7 @@ fun xaAirOptDpTrackRel(d0: Any?, dty: Any?, op: Any?, args: Any?, valtbl: Any?, 
                 return ptrM
             }
         }
-        (op == "l.val.bits" && pairp(args) && xaAirVOpTag(args.first) == "var") -> {
+        (pmNonempty != null && op == "l.val.bits" && pairp(args) && xaAirVOpTag(args.first) == "var") -> {
             val h = ptrM["lbv:" + xaAirVOpArg1(args.first)]
             if (h == null) {
                 return ptrM
@@ -5430,7 +5436,8 @@ fun xaAirOptDpTrackRel(d0: Any?, dty: Any?, op: Any?, args: Any?, valtbl: Any?, 
                 return (ptrM + ("lb8:" + d0 to h))
             }
         }
-        (op == "l.shl" &&
+        (pmNonempty != null &&
+            op == "l.shl" &&
             pairp(args) &&
             pairp(args.second) &&
             xaAirVOpTag(args.first) == "var" &&
@@ -5442,7 +5449,8 @@ fun xaAirOptDpTrackRel(d0: Any?, dty: Any?, op: Any?, args: Any?, valtbl: Any?, 
                 return ((ptrM + ("ls3:" + d0 to rv)) + ("lb8:" + d0 to Pair(rv, 0L)))
             }
         }
-        (op == "l.sar" &&
+        (pmNonempty != null &&
+            op == "l.sar" &&
             pairp(args) &&
             pairp(args.second) &&
             xaAirVOpTag(args.first) == "var" &&
@@ -5477,9 +5485,9 @@ fun xaAirOptDpTrackRel(d0: Any?, dty: Any?, op: Any?, args: Any?, valtbl: Any?, 
                 val bn = v0.first
                 val d = if (subP != null) 0L - v0.second else v0.second
                 val p1 = if (d >= 1L && d <= 64L) (ptrM + ("ak:" + d0 to Pair(bn, d))) else ptrM
-                val lv = ptrM["lv:" + bn]
-                val ls3 = ptrM["ls3:" + bn]
-                val ub = ptrM["ubv:" + bn]
+                val lv = if (pmNonempty != null) ptrM["lv:" + bn] else null
+                val ls3 = if (pmNonempty != null) ptrM["ls3:" + bn] else null
+                val ub = if (pmNonempty != null) ptrM["ubv:" + bn] else null
                 val p2 = if (lv != null && d >= -64L && d <= 0L) (p1 + ("lb:" + d0 to Pair(lv, 0L - d))) else p1
                 val p3 = if (ls3 != null && d >= -512L && d <= 0L && (d % 8L) == 0L) (p2 + ("lb8:" + d0 to Pair(ls3, (0L - d) / 8L))) else p2
                 if (ub != null && d >= 1L && d < ub.second) {

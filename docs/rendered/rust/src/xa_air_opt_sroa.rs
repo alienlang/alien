@@ -4546,7 +4546,9 @@ pub fn xa_air_opt_dp_keep_ptr_inv2(ptr_m: Val) -> Val {
 
 /// Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 pub fn xa_air_opt_dp_track_rel(d0: Val, dty: Val, op: Val, args: Val, valtbl: Val, ptr_m: Val) -> Val {
-    if ((dty == "val") &&
+    let pm_nonempty = (ptr_m.len() > 0);
+    if (al_truthy(&(pm_nonempty)) &&
+        (dty == "val") &&
         (op == "l.fix.word") &&
         pairp(args) &&
         al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
@@ -4565,10 +4567,11 @@ pub fn xa_air_opt_dp_track_rel(d0: Val, dty: Val, op: Val, args: Val, valtbl: Va
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")) &&
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))) {
         let v = xa_air_v_op_arg1(head(tail(args)));
-        let rv = xa_air_opt_dp_ref_get(v, ptr_m);
+        let rv = (if al_truthy(&(pm_nonempty)) { xa_air_opt_dp_ref_get(v, ptr_m) } else { v });
         let off = xa_air_v_op_arg1(nth(2, args));
         if (al_truthy(&(xa_air_opt_licm_vec_len_args_p(args, valtbl))) ||
-            ((off == 3) &&
+            (al_truthy(&(pm_nonempty)) &&
+                (off == 3) &&
                 (ptr_m.contains_key(concat("s104:", v)) ||
                     ptr_m.contains_key(concat("s104:", rv)) ||
                     ptr_m.contains_key(concat("pv:", v)) ||
@@ -4578,14 +4581,18 @@ pub fn xa_air_opt_dp_track_rel(d0: Val, dty: Val, op: Val, args: Val, valtbl: Va
         } else {
             ptr_m
         }
-    } else if ((op == "l.val.bits") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
+    } else if (al_truthy(&(pm_nonempty)) &&
+        (op == "l.val.bits") &&
+        pairp(args) &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
         let h = ptr_m.get(concat("lbv:", xa_air_v_op_arg1(head(args))));
         if h.is_none() {
             ptr_m
         } else {
             map_put(ptr_m, concat("lb8:", d0), h)
         }
-    } else if ((op == "l.shl") &&
+    } else if (al_truthy(&(pm_nonempty)) &&
+        (op == "l.shl") &&
         pairp(args) &&
         pairp(tail(args)) &&
         al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
@@ -4596,7 +4603,8 @@ pub fn xa_air_opt_dp_track_rel(d0: Val, dty: Val, op: Val, args: Val, valtbl: Va
         } else {
             map_put(map_put(ptr_m, concat("ls3:", d0), rv), concat("lb8:", d0), cons(rv, 0))
         }
-    } else if ((op == "l.sar") &&
+    } else if (al_truthy(&(pm_nonempty)) &&
+        (op == "l.sar") &&
         pairp(args) &&
         pairp(tail(args)) &&
         al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
@@ -4622,9 +4630,9 @@ pub fn xa_air_opt_dp_track_rel(d0: Val, dty: Val, op: Val, args: Val, valtbl: Va
             let bn = head(v0);
             let d = (if al_truthy(&(sub_p)) { (0 - tail(v0)) } else { tail(v0) });
             let p1 = (if ((d >= 1) && (d <= 64)) { map_put(ptr_m, concat("ak:", d0), cons(bn, d)) } else { ptr_m });
-            let lv = ptr_m.get(concat("lv:", bn));
-            let ls3 = ptr_m.get(concat("ls3:", bn));
-            let ub = ptr_m.get(concat("ubv:", bn));
+            let lv = (if al_truthy(&(pm_nonempty)) { ptr_m.get(concat("lv:", bn)) } else { None });
+            let ls3 = (if al_truthy(&(pm_nonempty)) { ptr_m.get(concat("ls3:", bn)) } else { None });
+            let ub = (if al_truthy(&(pm_nonempty)) { ptr_m.get(concat("ubv:", bn)) } else { None });
             let p2 = if ((!lv.is_none()) && (d >= -64) && (d <= 0)) {
                 map_put(p1, concat("lb:", d0), cons(lv, (0 - d)))
             } else {

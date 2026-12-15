@@ -934,6 +934,9 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
             let ext1 = (fstore1 == fstoreM ? ext : [fit61M, allocM, fstore1])
             let accKeep = xaAirOptLSrAcc(insts, i, ins_2, acc, chg, subChg_2)
             let nchgKeep = (chg != nil || subChg_2 != nil)
+            let dty0 = (c0 == 108 ? xaAirVParamType(dsts.0) : "")
+            let dty = (stringp(dty0) ? dty0 : String(dty0))
+            let isI64 = dty == "i64"
             if c0 == 104 {
                 return xaAirOptLSrHigh(
                     insts,
@@ -1069,7 +1072,6 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                 pairp(args) &&
                 pairp(args.1) &&
                 xaAirVOpTag(nth(1, args)) == "imm-i") {
-                let ndef = defM.merging([d0: ["tag", nth(0, args), xaAirVOpArg1(nth(1, args))]]) { _, new in new }
                 return xaAirOptLSrInsts(
                     insts,
                     i + 1,
@@ -1080,18 +1082,14 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     ci64M,
                     cb1M,
                     notB1M,
-                    ndef,
+                    defM.merging([d0: ["tag", nth(0, args), xaAirVOpArg1(nth(1, args))]]) { _, new in new },
                     subst,
                     ext1,
                     tmpId,
                     accKeep,
                     nchgKeep
                 )
-            } else if (c2 == 108 &&
-                opstr == "l.load" &&
-                fstore1 != nil &&
-                String(xaAirVParamType(dsts.0)) == "f64" &&
-                pairp(args)) {
+            } else if (c2 == 108 && opstr == "l.load" && fstore1 != nil && dty == "f64" && pairp(args)) {
                 return xaAirOptLSrF64Load(
                     insts,
                     i,
@@ -1117,8 +1115,8 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     fstore1
                 )
             } else if (c2 == 108 &&
+                isI64 != nil &&
                 opstr == "l.load" &&
-                (xaAirVTypeIsP(xaAirVParamType(dsts.0), "i64")) != nil &&
                 pairp(cddr(args)) &&
                 (xaAirOptLSrLenLoadFit61P(args, valtbl)) != nil) {
                 return xaAirOptLSrInsts(
@@ -1159,11 +1157,11 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     (nchgKeep != nil || lxf != nil)
                 )
             } else if (c2 == 117 &&
-                String(xaAirVParamType(dsts.0)) == "i64" &&
+                isI64 != nil &&
                 (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
                 pairp(args) &&
                 pairp(args.1) &&
-                String(xaAirVOpType(nth(0, args), valtbl)) == "i64") {
+                (xaAirVTypeIsP(xaAirVOpType(nth(0, args), valtbl), "i64")) != nil) {
                 return xaAirOptLSrUnsignedDivrem(
                     insts,
                     i,
@@ -1194,11 +1192,11 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     fstore1
                 )
             } else if (c2 == 115 &&
-                String(xaAirVParamType(dsts.0)) == "i64" &&
+                isI64 != nil &&
                 (opstr == "l.sdiv" || opstr == "l.srem") &&
                 pairp(args) &&
                 pairp(args.1) &&
-                String(xaAirVOpType(nth(0, args), valtbl)) == "i64") {
+                (xaAirVTypeIsP(xaAirVOpType(nth(0, args), valtbl), "i64")) != nil) {
                 return xaAirOptLSrSignedDivrem(
                     insts,
                     i,
@@ -1228,10 +1226,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     allocM,
                     fstore1
                 )
-            } else if (String(xaAirVParamType(dsts.0)) == "i64" &&
-                pairp(args) &&
-                pairp(args.1) &&
-                xaAirOptLBinOpP(opstr) != nil) {
+            } else if (isI64 != nil && pairp(args) && pairp(args.1) && xaAirOptLBinOpP(opstr) != nil) {
                 return xaAirOptLSrBinop(
                     insts,
                     i,
@@ -1262,7 +1257,9 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     allocM,
                     fstore1
                 )
-            } else if ((opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
+            } else if (olen == 9 &&
+                (c2 == 97 || c2 == 115 || c2 == 109) &&
+                (opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
                 pairp(args) &&
                 pairp(args.1)) {
                 return xaAirOptLSrOverflow(
@@ -1320,7 +1317,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     ins_2,
                     fit61M
                 )
-            } else if (c2 == 115 && opstr == "l.select" && pairp(args) && pairp(args.1) && pairp(args.1.1)) {
+            } else if (c2 == 115 && opstr == "l.select" && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
                 return xaAirOptLSrSelect(
                     insts,
                     i,
@@ -1347,7 +1344,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     allocM,
                     fstore1
                 )
-            } else if (c2 == 122 && opstr == "l.zext" && String(xaAirVParamType(dsts.0)) == "i64" && pairp(args)) {
+            } else if (c2 == 122 && isI64 != nil && opstr == "l.zext" && pairp(args)) {
                 return xaAirOptLSrZext(
                     insts,
                     i,
@@ -1376,7 +1373,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     allocM,
                     fstore1
                 )
-            } else if (c2 == 115 && opstr == "l.sext" && String(xaAirVParamType(dsts.0)) == "i64" && pairp(args)) {
+            } else if (c2 == 115 && isI64 != nil && opstr == "l.sext" && pairp(args)) {
                 return xaAirOptLSrSext(
                     insts,
                     i,
@@ -1399,9 +1396,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     allocM,
                     fstore1
                 )
-            } else if (String(xaAirVParamType(dsts.0)) == "i64" &&
-                pairp(args) &&
-                (opstr == "l.ctz" || opstr == "l.not")) {
+            } else if (olen == 5 && isI64 != nil && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) {
                 return xaAirOptLSrInsts(
                     insts,
                     i + 1,
@@ -1412,7 +1407,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     ci64M,
                     cb1M,
                     notB1M,
-                    defM.merging([d0: [(opstr == "l.ctz" ? "ctz" : "not"), nth(0, args)]]) { _, new in new },
+                    defM.merging([d0: [(c2 == 99 ? "ctz" : "not"), nth(0, args)]]) { _, new in new },
                     subst,
                     ext1,
                     tmpId,

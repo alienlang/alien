@@ -4616,7 +4616,9 @@ export function xaAirOptDpKeepPtrInv2(ptrM: unknown): unknown {
 
 /** Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`. */
 export function xaAirOptDpTrackRel(d0: unknown, dty: unknown, op: unknown, args: unknown, valtbl: unknown, ptrM: unknown): unknown {
-  if ((al_equal(dty, "val") &&
+  const pmNonempty = al_bool((al_len(ptrM) > 0n));
+  if ((al_truthy(pmNonempty) &&
+    al_equal(dty, "val") &&
     al_equal(op, "l.fix.word") &&
     pairp(args) &&
     al_eq(xaAirVOpTag(head(args)), sym("var")))) {
@@ -4635,10 +4637,11 @@ export function xaAirOptDpTrackRel(d0: unknown, dty: unknown, op: unknown, args:
     al_eq(xaAirVOpTag(head(tail(args))), sym("var")) &&
     al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")))) {
     const v = xaAirVOpArg1(head(tail(args)));
-    const rv = xaAirOptDpRefGet(v, ptrM);
+    const rv = (al_truthy(pmNonempty) ? xaAirOptDpRefGet(v, ptrM) : v);
     const off = xaAirVOpArg1(nth(2n, args));
     if ((al_truthy(xaAirOptLicmVecLenArgsP(args, valtbl)) ||
-      (al_equal(off, 3n) &&
+      (al_truthy(pmNonempty) &&
+        al_equal(off, 3n) &&
         (ptrM.has(("s104:" + v)) ||
           ptrM.has(("s104:" + rv)) ||
           ptrM.has(("pv:" + v)) ||
@@ -4648,14 +4651,18 @@ export function xaAirOptDpTrackRel(d0: unknown, dty: unknown, op: unknown, args:
     } else {
       return ptrM;
     }
-  } else if ((al_equal(op, "l.val.bits") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var")))) {
+  } else if ((al_truthy(pmNonempty) &&
+    al_equal(op, "l.val.bits") &&
+    pairp(args) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")))) {
     const h = (ptrM.get(("lbv:" + xaAirVOpArg1(head(args)))) ?? null);
     if ((h === null)) {
       return ptrM;
     } else {
       return mapPut(ptrM, ("lb8:" + d0), h);
     }
-  } else if ((al_equal(op, "l.shl") &&
+  } else if ((al_truthy(pmNonempty) &&
+    al_equal(op, "l.shl") &&
     pairp(args) &&
     pairp(tail(args)) &&
     al_eq(xaAirVOpTag(head(args)), sym("var")) &&
@@ -4666,7 +4673,8 @@ export function xaAirOptDpTrackRel(d0: unknown, dty: unknown, op: unknown, args:
     } else {
       return mapPut(mapPut(ptrM, ("ls3:" + d0), rv), ("lb8:" + d0), cons(rv, 0n));
     }
-  } else if ((al_equal(op, "l.sar") &&
+  } else if ((al_truthy(pmNonempty) &&
+    al_equal(op, "l.sar") &&
     pairp(args) &&
     pairp(tail(args)) &&
     al_eq(xaAirVOpTag(head(args)), sym("var")) &&
@@ -4692,9 +4700,9 @@ export function xaAirOptDpTrackRel(d0: unknown, dty: unknown, op: unknown, args:
       const bn = head(v0);
       const d = (al_truthy(subP) ? (0n - tail(v0)) : tail(v0));
       const p1 = (((d >= 1n) && (d <= 64n)) ? mapPut(ptrM, ("ak:" + d0), cons(bn, d)) : ptrM);
-      const lv = (ptrM.get(("lv:" + bn)) ?? null);
-      const ls3 = (ptrM.get(("ls3:" + bn)) ?? null);
-      const ub = (ptrM.get(("ubv:" + bn)) ?? null);
+      const lv = (al_truthy(pmNonempty) ? (ptrM.get(("lv:" + bn)) ?? null) : null);
+      const ls3 = (al_truthy(pmNonempty) ? (ptrM.get(("ls3:" + bn)) ?? null) : null);
+      const ub = (al_truthy(pmNonempty) ? (ptrM.get(("ubv:" + bn)) ?? null) : null);
       const p2 = (
         ((!(lv === null)) && (d >= -64n) && (d <= 0n))
           ? mapPut(p1, ("lb:" + d0), cons(lv, (0n - d)))

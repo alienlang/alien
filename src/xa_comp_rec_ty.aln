@@ -2419,42 +2419,51 @@
         (xa-air-r1-prop-bparams blocks (fx+ b 1) nb in-m sw-m)
         (xa-air-r1-prop-bparams blocks (fx+ b 1) nb in-m (xa-air-r1-prop-bps-one ps 0 es sw-m))))))
 
-;; Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
-(def- xa-air-r1-ucnt-bargs (as ucnt bm)
-  (if (null as) (cons ucnt bm)
-    (let ((a (car as)))
-      (if (eq (xa-air-v-op-tag a) 'var)
-        (let* ((v (xa-air-v-op-arg1 a)) (c (get ucnt v)))
-          (xa-air-r1-ucnt-bargs (cdr as) (put ucnt v (if (null c) 1 2)) (put bm v t)))
-        (xa-air-r1-ucnt-bargs (cdr as) ucnt bm)))))
+;; Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`).
+(def- xa-air-r1-ucnt-u ((blocks vec) (b i64) (nb i64) (cur-b i64) insts (i i64) (ni i64) tm wl (ucnt !map) (bm !map) (buse-m !map))
+  (cond
+    ((pairp wl)
+     (let* ((a (car wl))
+            (rem (cdr wl))
+            (tg (xa-air-v-op-tag a)))
+       (cond
+         ((eq tg 'var)
+          (let* ((v (xa-air-v-op-arg1 a)) (c (get ucnt v)))
+            (xa-air-r1-ucnt-u blocks b nb cur-b insts i ni tm rem (put ucnt v (if (null c) 1 2)) (put bm v t) buse-m)))
+         ((eq tg 'blk-ref)
+          (let ((ba (xa-air-v-op-arg2 a)))
+            (xa-air-r1-ucnt-u blocks b nb cur-b insts i ni tm (if (null rem) ba (xa-rev-prepend ba rem)) ucnt bm buse-m)))
+         ((eq tg 'sw-arm)
+          (let* ((br (xa-air-v-op-arg2 a))
+                 (ba (if (eq (xa-air-v-op-tag br) 'blk-ref) (xa-air-v-op-arg2 br) nil)))
+            (xa-air-r1-ucnt-u blocks
+              b
+              nb
+              cur-b
+              insts
+              i
+              ni
+              tm
+              (cond
+                ((null ba) rem)
+                ((null rem) ba)
+                (t (xa-rev-prepend ba rem)))
+              ucnt
+              bm
+              buse-m)))
+         (t (xa-air-r1-ucnt-u blocks b nb cur-b insts i ni tm rem ucnt bm buse-m)))))
+    ((fx< i ni)
+     (xa-air-r1-ucnt-u blocks b nb cur-b insts (fx+ i 1) ni tm (xa-air-inst-args (vec-ref insts i)) ucnt bm buse-m))
+    ((not (null tm))
+     (xa-air-r1-ucnt-u blocks b nb cur-b insts i ni nil (xa-air-term-args tm) ucnt bm buse-m))
+    (t
+     (let (((bm-out !map) (if (fx>= cur-b 0) (put buse-m cur-b bm) buse-m)))
+       (if (fx>= b nb) (cons ucnt bm-out)
+         (let* ((blk (vec-ref blocks b)) (nis (xa-air-blk-insts blk)))
+           (xa-air-r1-ucnt-u blocks (fx+ b 1) nb b nis 0 (vec-len nis) (xa-air-blk-term blk) nil ucnt (map) bm-out)))))))
 
-(def- xa-air-r1-ucnt-ops (as ucnt bm)
-  (if (null as) (cons ucnt bm)
-    (let* ((a (car as)) (tg (xa-air-v-op-tag a)))
-      (cond
-        ((eq tg 'var)
-         (let* ((v (xa-air-v-op-arg1 a)) (c (get ucnt v)))
-           (xa-air-r1-ucnt-ops (cdr as) (put ucnt v (if (null c) 1 2)) (put bm v t))))
-        ((eq tg 'blk-ref)
-         (let ((r (xa-air-r1-ucnt-bargs (xa-air-v-op-arg2 a) ucnt bm)))
-           (xa-air-r1-ucnt-ops (cdr as) (car r) (cdr r))))
-        ((eq tg 'sw-arm)
-         (let* ((br (xa-air-v-op-arg2 a))
-                (r (if (eq (xa-air-v-op-tag br) 'blk-ref) (xa-air-r1-ucnt-bargs (xa-air-v-op-arg2 br) ucnt bm) (cons ucnt bm))))
-           (xa-air-r1-ucnt-ops (cdr as) (car r) (cdr r))))
-        (t (xa-air-r1-ucnt-ops (cdr as) ucnt bm))))))
-
-(def- xa-air-r1-ucnt-insts ((insts vec) (i i64) (n i64) ucnt bm)
-  (if (fx>= i n) (cons ucnt bm)
-    (let ((r (xa-air-r1-ucnt-ops (xa-air-inst-args (vec-ref insts i)) ucnt bm)))
-      (xa-air-r1-ucnt-insts insts (fx+ i 1) n (car r) (cdr r)))))
-
-(def xa-air-r1-ucnt-blks ((blocks vec) (b i64) (nb i64) ucnt buse-m)
-  (if (fx>= b nb) (cons ucnt buse-m)
-    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (r0 (xa-air-r1-ucnt-insts insts 0 (vec-len insts) ucnt (map)))
-           (r1 (if (null tm) r0 (xa-air-r1-ucnt-ops (xa-air-term-args tm) (car r0) (cdr r0)))))
-      (xa-air-r1-ucnt-blks blocks (fx+ b 1) nb (car r1) (put buse-m b (cdr r1))))))
+(def xa-air-r1-ucnt-blks ((blocks vec) (b i64) (nb i64) (ucnt !map) (buse-m !map))
+  (xa-air-r1-ucnt-u blocks b nb -1 nil 0 0 nil nil ucnt (map) buse-m))
 
 ;; Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).
 ;; NOTE: `ult-m` is used strictly to prove `0 <= var < 2^56` (no 64-bit signed overflow on small `+k`), NEVER as an object bound!

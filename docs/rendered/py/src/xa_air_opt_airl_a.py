@@ -1062,6 +1062,9 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
             ext1 = (ext if al_eq(fstore1, fstore_m) else [fit61_m, alloc_m, fstore1])
             acc_keep = xa_air_opt_l_sr_acc(insts, i, ins_2, acc, chg, sub_chg_2)
             nchg_keep = (chg if al_truthy(chg) else sub_chg_2)
+            dty0 = (xa_air_v_param_type(head(dsts)) if al_num_eq(c0, 108) else "")
+            dty = (dty0 if stringp(dty0) else str(dty0))
+            is_i64 = al_equal(dty, "i64")
             if al_num_eq(c0, 104):
                 return xa_air_opt_l_sr_high(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, op, opstr, c2, args, facts, isrc, attrs, ins_2, sub_chg_2, fit61_m, alloc_m, fstore1)
             elif (not al_num_eq(c0, 108)):
@@ -1077,17 +1080,16 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 pairp(args) and
                 pairp(tail(args)) and
                 al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))):
-                ndef = map_put(def_m, d0, [sym("tag"), nth(0, args), xa_air_v_op_arg1(nth(1, args))])
-                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, acc_keep, nchg_keep)
+                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, [sym("tag"), nth(0, args), xa_air_v_op_arg1(nth(1, args))]), subst, ext1, tmp_id, acc_keep, nchg_keep)
             elif (al_num_eq(c2, 108) and
                 al_equal(opstr, "l.load") and
                 (not (fstore1 is None)) and
-                al_equal(str(xa_air_v_param_type(head(dsts))), "f64") and
+                al_equal(dty, "f64") and
                 pairp(args)):
                 return xa_air_opt_l_sr_f64_load(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, args, ins_2, fit61_m, fstore1)
             elif (al_num_eq(c2, 108) and
+                al_truthy(is_i64) and
                 al_equal(opstr, "l.load") and
-                al_truthy(xa_air_v_type_is_p(xa_air_v_param_type(head(dsts)), "i64")) and
                 pairp(tail(tail(args))) and
                 al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))):
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, [map_put(fit61_m, d0, True), alloc_m, fstore1], tmp_id, acc_keep, nchg_keep)
@@ -1096,25 +1098,27 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 lxf = (xa_word_l_fold_loadx_add(dsts, args, facts, isrc, attrs, def_m) if (lxf0 is None) else lxf0)
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, (acc_keep if (lxf is None) else xa_air_opt_l_sr_acc(insts, i, lxf, acc, chg, True)), (nchg_keep if al_truthy(nchg_keep) else al_bool((not (lxf is None)))))
             elif (al_num_eq(c2, 117) and
-                al_equal(str(xa_air_v_param_type(head(dsts))), "i64") and
+                al_truthy(is_i64) and
                 (al_equal(opstr, "l.udiv") or al_equal(opstr, "l.urem") or al_equal(opstr, "l.umulh")) and
                 pairp(args) and
                 pairp(tail(args)) and
-                al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64")):
+                al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(nth(0, args), valtbl), "i64"))):
                 return xa_air_opt_l_sr_unsigned_divrem(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, opstr, args, facts, isrc, attrs, fit61_m, alloc_m, fstore1)
             elif (al_num_eq(c2, 115) and
-                al_equal(str(xa_air_v_param_type(head(dsts))), "i64") and
+                al_truthy(is_i64) and
                 (al_equal(opstr, "l.sdiv") or al_equal(opstr, "l.srem")) and
                 pairp(args) and
                 pairp(tail(args)) and
-                al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64")):
+                al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(nth(0, args), valtbl), "i64"))):
                 return xa_air_opt_l_sr_signed_divrem(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, opstr, args, facts, isrc, attrs, fit61_m, alloc_m, fstore1)
-            elif (al_equal(str(xa_air_v_param_type(head(dsts))), "i64") and
+            elif (al_truthy(is_i64) and
                 pairp(args) and
                 pairp(tail(args)) and
                 al_truthy(xa_air_opt_l_bin_op_p(opstr))):
                 return xa_air_opt_l_sr_binop(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, opstr, args, facts, isrc, attrs, ins_2, fit61_m, alloc_m, fstore1)
-            elif ((al_equal(opstr, "l.add.ovf") or al_equal(opstr, "l.sub.ovf") or al_equal(opstr, "l.mul.ovf")) and
+            elif (al_num_eq(olen, 9) and
+                (al_num_eq(c2, 97) or al_num_eq(c2, 115) or al_num_eq(c2, 109)) and
+                (al_equal(opstr, "l.add.ovf") or al_equal(opstr, "l.sub.ovf") or al_equal(opstr, "l.mul.ovf")) and
                 pairp(args) and
                 pairp(tail(args))):
                 return xa_air_opt_l_sr_overflow(
@@ -1152,20 +1156,15 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 pairp(tail(args)) and
                 pairp(tail(tail(args)))):
                 return xa_air_opt_l_sr_select(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, args, ins_2, fit61_m, alloc_m, fstore1)
-            elif (al_num_eq(c2, 122) and
-                al_equal(opstr, "l.zext") and
-                al_equal(str(xa_air_v_param_type(head(dsts))), "i64") and
-                pairp(args)):
+            elif (al_num_eq(c2, 122) and al_truthy(is_i64) and al_equal(opstr, "l.zext") and pairp(args)):
                 return xa_air_opt_l_sr_zext(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, args, facts, isrc, attrs, fit61_m, alloc_m, fstore1)
-            elif (al_num_eq(c2, 115) and
-                al_equal(opstr, "l.sext") and
-                al_equal(str(xa_air_v_param_type(head(dsts))), "i64") and
-                pairp(args)):
+            elif (al_num_eq(c2, 115) and al_truthy(is_i64) and al_equal(opstr, "l.sext") and pairp(args)):
                 return xa_air_opt_l_sr_sext(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep, d0, args, fit61_m, alloc_m, fstore1)
-            elif (al_equal(str(xa_air_v_param_type(head(dsts))), "i64") and
+            elif (al_num_eq(olen, 5) and
+                al_truthy(is_i64) and
                 pairp(args) and
                 (al_equal(opstr, "l.ctz") or al_equal(opstr, "l.not"))):
-                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, [(sym("ctz") if al_equal(opstr, "l.ctz") else sym("not")), nth(0, args)]), subst, ext1, tmp_id, acc_keep, nchg_keep)
+                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, [(sym("ctz") if al_num_eq(c2, 99) else sym("not")), nth(0, args)]), subst, ext1, tmp_id, acc_keep, nchg_keep)
             else:
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
 

@@ -5132,7 +5132,7 @@ func xaAirRaLxRelocFixed(_ fi: Int64, _ rs: Any?, _ s: Int64, _ cx: Any?, _ acti
                 let vc = cx[6][Int(code)]
                 let vrs = ent.1.0
                 let vcm = ((code == 1 && (cx[13].index(forKey: xaAirRaIvClass(v)) != nil)) ? xaAirRaLxClobMask(v, cx) | cx[7][0] : xaAirRaLxClobMask(v, cx))
-                let r = xaAirRaLxRelocPick(vc, fi, v, vrs, vcm, active, pm, used | cx[10], true)
+                let r = xaAirRaLxRelocPick(vc, fi, v[2], vrs, vcm, active, pm, used | cx[10], true, -1)
                 if r >= 0 {
                     return [fi, ent, r]
                 } else {
