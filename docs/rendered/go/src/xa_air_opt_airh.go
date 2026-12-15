@@ -553,7 +553,10 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
 		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
 		alEqual(rtn, "rt_ffi_write_bytes") ||
-		alEqual(rtn, "rt_ffi_write_i64_dec")) {
+		alEqual(rtn, "rt_ffi_write_i64_dec") ||
+		alEqual(rtn, "rt_ffi_crc32c") ||
+		alEqual(rtn, "rt_ffi_find_byte") ||
+		alEqual(rtn, "rt_ffi_write_i32_vec")) {
 		return "fix"
 	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
 		alEqual(rtn, "rt_ffi_write_i32") ||
@@ -583,7 +586,10 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f64_vec_filter_sel") ||
 		alEqual(rtn, "rt_b_i32_vec_add") ||
 		alEqual(rtn, "rt_b_i32_vec_pack_cond") ||
-		alEqual(rtn, "rt_b_i32_vec_filter_sel")) {
+		alEqual(rtn, "rt_b_i32_vec_filter_sel") ||
+		alEqual(rtn, "rt_ffi_read_i32_vec") ||
+		alEqual(rtn, "rt_ffi_read_i32_vec_into") ||
+		alEqual(rtn, "rt_fbip_ffi_read_i32_vec_into")) {
 		return []any{"kind", "i32-vec"}
 	} else if (alEqual(rtn, "rt_b_f32_vec_make") ||
 		alEqual(rtn, "rt_b_f32_vec_from_list") ||
@@ -606,7 +612,10 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_u8_vec_copy_str_2d") ||
 		alEqual(rtn, "rt_fbip_u8_vec_copy_str_2d") ||
 		alEqual(rtn, "rt_b_u8_vec_blit_2d") ||
-		alEqual(rtn, "rt_fbip_u8_vec_blit_2d")) {
+		alEqual(rtn, "rt_fbip_u8_vec_blit_2d") ||
+		alEqual(rtn, "rt_ffi_read_bytes") ||
+		alEqual(rtn, "rt_ffi_read_bytes_into") ||
+		alEqual(rtn, "rt_fbip_ffi_read_bytes_into")) {
 		return []any{"kind", "u8-vec"}
 	} else if (alEqual(rtn, "rt_b_make_map") ||
 		alEqual(rtn, "rt_b_map_put") ||
@@ -2649,7 +2658,11 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 			alEqual(rtName, "rt_ffi_write_zigzag_from") ||
 			alEqual(rtName, "rt_ffi_write_zigzag_array") ||
 			alEqual(rtName, "rt_ffi_write_bytes") ||
-			alEqual(rtName, "rt_ffi_write_i64_dec"))
+			alEqual(rtName, "rt_ffi_write_i64_dec") ||
+			alEqual(rtName, "rt_ffi_crc32c") ||
+			alEqual(rtName, "rt_ffi_xxh64") ||
+			alEqual(rtName, "rt_ffi_find_byte") ||
+			alEqual(rtName, "rt_ffi_write_i32_vec"))
 	}
 }
 

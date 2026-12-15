@@ -625,6 +625,8 @@
           (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
           (equal s "ffi-write-f64-vec")
           (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")
+          (equal s "ffi-read-i32-vec") (equal s "ffi-read-i32-vec-into!") (equal s "ffi-write-i32-vec")
+          (equal s "ffi-read-bytes-into!") (equal s "ffi-crc32c") (equal s "ffi-xxh64") (equal s "ffi-find-byte")
           (equal s "ffi-f64-dot-ptr") (equal s "ffi-f64-dot-norm-ptr")
           (equal s "ffi-alloc-buf") (equal s "ffi-free-buf") (equal s "ffi-state-get") (equal s "ffi-state-set") (equal s "ffi-secret-alloc") (equal s "ffi-zeroize!")
           (equal s "ffi-ext-bytes-wrap")

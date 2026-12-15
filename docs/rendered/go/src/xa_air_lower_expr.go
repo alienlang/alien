@@ -1064,7 +1064,8 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 			(alEqual(bn, "f32-vec-make") || alEqual(bn, "f32-vec-add") || alEqual(bn, "f32-vec-scale")))) {
 		return "f32-vec"
 	} else if (((argc == 1) && alEqual(bn, "i32-vec-from-list")) ||
-		((argc == 2) && (alEqual(bn, "i32-vec-make") || alEqual(bn, "i32-vec-add")))) {
+		((argc == 2) &&
+			(alEqual(bn, "i32-vec-make") || alEqual(bn, "i32-vec-add") || alEqual(bn, "ffi-read-i32-vec")))) {
 		return "i32-vec"
 	} else if (((argc == 1) && alEqual(bn, "u8-vec-from-list")) ||
 		((argc == 2) &&
@@ -1184,7 +1185,9 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 			alEqual(bn, "u8-vec-set-u56") ||
 			alEqual(bn, "u8-vec-copy-str") ||
 			alEqual(bn, "map-put") ||
-			alEqual(bn, "ffi-read-f64-vec-into!"))) {
+			alEqual(bn, "ffi-read-f64-vec-into!") ||
+			alEqual(bn, "ffi-read-bytes-into!") ||
+			alEqual(bn, "ffi-read-i32-vec-into!"))) {
 		return 0
 	} else if ((argc == 4) && alEqual(bn, "u8-vec-fill")) {
 		return 0
@@ -1342,6 +1345,18 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 	} else if alEqual(bn, "ffi-read-f64-vec-into!") {
 		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "f64-vec") {
 			return "rt_fbip_ffi_read_f64_vec_into"
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "ffi-read-bytes-into!") {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
+			return "rt_fbip_ffi_read_bytes_into"
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "ffi-read-i32-vec-into!") {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "i32-vec") {
+			return "rt_fbip_ffi_read_i32_vec_into"
 		} else {
 			return nil
 		}

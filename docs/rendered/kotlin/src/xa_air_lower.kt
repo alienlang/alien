@@ -3979,6 +3979,12 @@ fun xaAirLRtBuiltinLo(hn: Any?): Any? {
         hn == "ffi-write-zigzag-array" -> {
             return listOf(5L, 5L, "rt_ffi_write_zigzag_array", "ffi")
         }
+        hn == "ffi-f64-dot-ptr" -> {
+            return listOf(3L, 3L, "rt_ffi_f64_dot_ptr", "ffi")
+        }
+        hn == "ffi-f64-dot-norm-ptr" -> {
+            return listOf(3L, 3L, "rt_ffi_f64_dot_norm_ptr", "ffi")
+        }
         hn == "ffi-read-f64-vec" -> {
             return listOf(2L, 2L, "rt_ffi_read_f64_vec", "ffi")
         }
@@ -3994,11 +4000,26 @@ fun xaAirLRtBuiltinLo(hn: Any?): Any? {
         hn == "ffi-write-i64-vec" -> {
             return listOf(3L, 3L, "rt_ffi_write_i64_vec", "ffi")
         }
-        hn == "ffi-f64-dot-ptr" -> {
-            return listOf(3L, 3L, "rt_ffi_f64_dot_ptr", "ffi")
+        hn == "ffi-read-i32-vec" -> {
+            return listOf(2L, 2L, "rt_ffi_read_i32_vec", "ffi")
         }
-        hn == "ffi-f64-dot-norm-ptr" -> {
-            return listOf(3L, 3L, "rt_ffi_f64_dot_norm_ptr", "ffi")
+        hn == "ffi-read-i32-vec-into!" -> {
+            return listOf(3L, 3L, "rt_ffi_read_i32_vec_into", "ffi")
+        }
+        hn == "ffi-write-i32-vec" -> {
+            return listOf(3L, 3L, "rt_ffi_write_i32_vec", "ffi")
+        }
+        hn == "ffi-read-bytes-into!" -> {
+            return listOf(3L, 3L, "rt_ffi_read_bytes_into", "ffi")
+        }
+        hn == "ffi-crc32c" -> {
+            return listOf(2L, 2L, "rt_ffi_crc32c", "ffi")
+        }
+        hn == "ffi-xxh64" -> {
+            return listOf(3L, 3L, "rt_ffi_xxh64", "ffi")
+        }
+        hn == "ffi-find-byte" -> {
+            return listOf(4L, 4L, "rt_ffi_find_byte", "ffi")
         }
         hn == "cli-args" -> {
             return listOf(0L, 0L, "rt_b_cli_args", "io")

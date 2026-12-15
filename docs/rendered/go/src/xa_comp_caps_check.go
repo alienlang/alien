@@ -1172,7 +1172,7 @@ func xaUqFreshProdType(hn any, argc any) any {
 		(alEqual(argc, 2) && alTruthy(xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) {
 		return "f32-vec"
 	} else if ((alEqual(argc, 1) && alEqual(hn, "i32-vec-from-list")) ||
-		(alEqual(argc, 2) && alTruthy(xaStrIn(hn, "i32-vec-make", "i32-vec-add")))) {
+		(alEqual(argc, 2) && alTruthy(xaStrIn(hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")))) {
 		return "i32-vec"
 	} else if ((alEqual(argc, 1) && alEqual(hn, "u8-vec-from-list")) ||
 		(alEqual(argc, 2) &&
@@ -1352,7 +1352,7 @@ func xaUqUpdResultBase(hn any, vbase any) any {
 		return "f64-vec"
 	} else if alEqual(hn, "f32-vec-set") {
 		return "f32-vec"
-	} else if alEqual(hn, "i32-vec-set") {
+	} else if (alEqual(hn, "i32-vec-set") || alEqual(hn, "ffi-read-i32-vec-into!")) {
 		return "i32-vec"
 	} else if alTruthy(xaStrIn(
 		hn,
@@ -1363,6 +1363,7 @@ func xaUqUpdResultBase(hn any, vbase any) any {
 		"u8-vec-copy-str",
 		"u8-vec-copy-str-2d",
 		"u8-vec-fill",
+		"ffi-read-bytes-into!",
 	)) {
 		return "u8-vec"
 	} else if alEqual(hn, "vec-set") {
@@ -1394,7 +1395,9 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 				alEqual(hn, "u8-vec-set-u56") ||
 				alEqual(hn, "u8-vec-copy-str") ||
 				alEqual(hn, "map-put") ||
-				alEqual(hn, "ffi-read-f64-vec-into!"))) ||
+				alEqual(hn, "ffi-read-f64-vec-into!") ||
+				alEqual(hn, "ffi-read-bytes-into!") ||
+				alEqual(hn, "ffi-read-i32-vec-into!"))) ||
 		(alEqual(argc, 4) && alEqual(hn, "u8-vec-fill")) ||
 		(alEqual(argc, 5) && alEqual(hn, "u8-vec-copy-str-2d")) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {
@@ -2193,7 +2196,16 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					} else if ((alEqual(argc, 1) && alTruthy(xaUqRo1argP(bhn))) ||
 						(alEqual(argc, 2) && alTruthy(xaUqRo2argP(bhn))) ||
 						(alEqual(argc, 3) &&
-							alTruthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
+							alTruthy(xaStrIn(
+								bhn,
+								"u8-vec-find",
+								"__xa_raw_f64_struct_p",
+								"__xa_raw_i64_struct_p",
+								"ffi-write-bytes",
+								"ffi-write-f64-vec",
+								"ffi-write-i64-vec",
+								"ffi-write-i32-vec",
+							))) ||
 						(alEqual(argc, 4) &&
 							alTruthy(xaStrIn(
 								bhn,

@@ -4743,6 +4743,10 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{5}, int64_t{5}, "rt_ffi_write_zigzag_from", "ffi");
   } else if (al_equal(hn, "ffi-write-zigzag-array")) {
     return al_list(int64_t{5}, int64_t{5}, "rt_ffi_write_zigzag_array", "ffi");
+  } else if (al_equal(hn, "ffi-f64-dot-ptr")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_f64_dot_ptr", "ffi");
+  } else if (al_equal(hn, "ffi-f64-dot-norm-ptr")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_f64_dot_norm_ptr", "ffi");
   } else if (al_equal(hn, "ffi-read-f64-vec")) {
     return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_f64_vec", "ffi");
   } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {
@@ -4753,10 +4757,20 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i64_vec", "ffi");
   } else if (al_equal(hn, "ffi-write-i64-vec")) {
     return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_i64_vec", "ffi");
-  } else if (al_equal(hn, "ffi-f64-dot-ptr")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_f64_dot_ptr", "ffi");
-  } else if (al_equal(hn, "ffi-f64-dot-norm-ptr")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_f64_dot_norm_ptr", "ffi");
+  } else if (al_equal(hn, "ffi-read-i32-vec")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i32_vec", "ffi");
+  } else if (al_equal(hn, "ffi-read-i32-vec-into!")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_read_i32_vec_into", "ffi");
+  } else if (al_equal(hn, "ffi-write-i32-vec")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_i32_vec", "ffi");
+  } else if (al_equal(hn, "ffi-read-bytes-into!")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_read_bytes_into", "ffi");
+  } else if (al_equal(hn, "ffi-crc32c")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_crc32c", "ffi");
+  } else if (al_equal(hn, "ffi-xxh64")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_xxh64", "ffi");
+  } else if (al_equal(hn, "ffi-find-byte")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_ffi_find_byte", "ffi");
   } else if (al_equal(hn, "cli-args")) {
     return al_list(int64_t{0}, int64_t{0}, "rt_b_cli_args", "io");
   } else if (al_equal(hn, "append-file")) {

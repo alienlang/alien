@@ -144,11 +144,40 @@
           (if (> n 0)
             (memcpy (i64->ptr dst) (i64->ptr p) n))
           (ret s))))
+   ))
 
+;; Marshal C byte slices `(ptr, len)` into immutable Alien `str` values with a frameless fast path.
+(def- xa-air-rt-pal-ffi-cbytes ()
+  '(
     ;; Marshal C byte slice `(ptr, len)` into an immutable Alien `str` (binary-safe, zero `strlen`, `--caps none` friendly).
+    ;; Frameless fast path inlines the nursery bump, string header, NUL-pad word, and memcpy for 1..64 MiB non-wrapping slices.
     (routine "rt_ffi_cbytes_to_val" ((p i64) (n i64)) -> (val)
       (attrs noguard)
       __SB__
+      (if (== n 0) (ret (data "rt_d_empty")))
+      (impl
+        (wasm32 (tailcall "rt_ffi_cbytes_to_val_slow" p n))
+        (portable
+          (if (and (!= p 0) (u<= (- n 1) 67108863) (u>= (+ p n) p))
+            (let* ((totb i64 (and (+ n 24) -8))
+                   (cur i64 (hp-get))
+                   (nxt i64 (+ cur totb)))
+              (if (and (u>= nxt cur) (u<= nxt (hl-get)))
+                (progn
+                  (hp-set nxt)
+                  (let ((pp ptr (i64->ptr cur)))
+                    (store i64 pp 0 (or (shl totb 8) 16))
+                    (store i64 pp 8 n)
+                    (store i64 (i64->ptr nxt) -8 0)
+                    (impl
+                      (aarch64 (call "rt_ffi_memcpy_raw" (+ cur 16) p n))
+                      (portable (memcpy (i64->ptr (+ cur 16)) (i64->ptr p) n)))
+                    (ret (i64->val (or cur 2))))))))))
+      (tailcall "rt_ffi_cbytes_to_val_slow" p n))
+
+    ;; Cold slow path for rt_ffi_cbytes_to_val (OOB, NULL, pointer wrap, > 64 MiB, nursery full, wasm32).
+    (routine "rt_ffi_cbytes_to_val_slow" ((p i64) (n i64)) -> (val)
+      (attrs noguard)
       (if (or (< n 0) (> n 1073741824)) __OOB__)
       (if (== n 0) (tailcall "rt_str_alloc" 0))
       (if (== p 0) __NUL__)
@@ -157,6 +186,11 @@
              (dst i64 (+ (- (val->i64 s) 2) 16)))
         (memcpy (i64->ptr dst) (i64->ptr p) n)
         (ret s)))
+   ))
+
+;; Marshal Alien strings into NUL-terminated foreign buffers and unwind LIFO FFI cleanup nodes.
+(def- xa-air-rt-pal-ffi-cstr-cleanup ()
+  '(
 
     ;; Marshal Alien str into a NUL-terminated foreign buffer registered on TC[70064] (ffi-cleanup-top) as a 16B LIFO
     ;; node {prev, size} followed by the bytes; returns the byte pointer (node + 16). Rejects non-strings and interior
@@ -355,28 +389,34 @@
 (def- xa-air-rt-pal-ffi-bytes-and-strings ()
   '(
     ;; Builtin (ffi-read-bytes p n): read n bytes from foreign pointer p into a fresh immutable Alien u8-vec (0 <= n <= 256 MiB).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
+    ;; Frameless fixnum fast path inlines the nursery bump, u8-vec header, zero-pad word, and memcpy; BigInt/OOB/NULL/GC route slow.
     (routine "rt_ffi_read_bytes" ((pv val) (nv val)) -> (val)
       (attrs noguard)
       __SB__
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0) __NUL__)
-        (if (or (< n 0) (u> n 268435456)) __OOB__)
-        (if (> n 0)
-          (call "rt_ffi_ptr_add_raw" p n))
-        (let* ((totb i64 (and (+ (+ 16 n) 7) -8))
-               (raw i64 (call "rt_alloc" totb))
-               (pp ptr (i64->ptr raw)))
-          (store i64 pp 0 (or (shl totb 8) 248))
-          (store i64 pp 8 n)
-          (if (> n 0)
-            (progn
-              (store i64 pp (- totb 8) 0)
-              (impl
-                (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p n))
-                (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) n)))))
-          (ret (i64->val (or raw 5))))))
+      (impl
+        (wasm32 (tailcall "rt_ffi_read_bytes_slow" pv nv))
+        (portable
+          (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
+            (if (and (== (and (or wp wn) 7) 0) (> wp 0) (u<= wn 2147483648))
+              (let* ((p i64 (shr wp 3))
+                     (n i64 (shr wn 3))
+                     (totb i64 (and (+ n 23) -8))
+                     (cur i64 (hp-get))
+                     (nxt i64 (+ cur totb)))
+                (if (and (u>= nxt cur) (u<= nxt (hl-get)))
+                  (progn
+                    (hp-set nxt)
+                    (let ((pp ptr (i64->ptr cur)))
+                      (store i64 pp 0 (or (shl totb 8) 248))
+                      (store i64 pp 8 n)
+                      (if (> n 0)
+                        (progn
+                          (store i64 (i64->ptr nxt) -8 0)
+                          (impl
+                            (aarch64 (call "rt_ffi_memcpy_raw" (+ cur 16) p n))
+                            (portable (memcpy (i64->ptr (+ cur 16)) (i64->ptr p) n)))))
+                      (ret (i64->val (or cur 5)))))))))))
+      (tailcall "rt_ffi_read_bytes_slow" pv nv))
 
     ;; Builtin (ffi-write-bytes p cap b): write Alien u8-vec OR str b into foreign buffer p[0..cap); returns len.
     ;; Frameless fixnum fast path delegates copies up to cap (<= 256 MiB) directly to rt_ffi_memcpy_raw;
@@ -405,54 +445,35 @@
                             (tailcall "rt_ffi_memcpy_raw" (shr wp 3) (+ obj 16) n))))))))))))
       (tailcall "rt_ffi_write_bytes_slow" pv capv b))
 
-    ;; Cold slow path for rt_ffi_write_bytes (BigInt ptr/cap, cap > 256 MiB, NULL/OOB/type traps).
-    (routine "rt_ffi_write_bytes_slow" ((pv val) (capv val) (b val)) -> (val)
-      (attrs noguard)
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (cap i64 (call "rt_ffi_val_to_i64" capv)))
-        (if (== p 0) __NUL__)
-        (let* ((w i64 (val->i64 b))
-               (tg i64 (and w 7)))
-          (if (== tg 5)
-            (let* ((obj i64 (- w 5))
-                   (hdr i64 (load i64 (i64->ptr obj) 0)))
-              (if (!= (and hdr 248) 248)
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
-              (let ((n i64 (load i64 (i64->ptr obj) 8)))
-                (if (or (< cap 0) (u> n cap)) __OOB__)
-                (if (> n 0)
-                  (progn
-                    (call "rt_ffi_ptr_add_raw" p n)
-                    (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n)))
-                (ret (fix-word (shl n 3))))))
-          (if (!= tg 2) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
-          (let* ((obj i64 (- w 2))
-                 (n i64 (load i64 (i64->ptr obj) 8)))
-            (if (or (< cap 0) (u> n cap)) __OOB__)
-            (if (> n 0)
-              (progn
-                (call "rt_ffi_ptr_add_raw" p n)
-                (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n)))
-            (ret (fix-word (shl n 3)))))))
-
     ;; Builtin (ffi-read-str p n): read n bytes from foreign pointer p into a fresh immutable Alien str (0 <= n <= 256 MiB).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
+    ;; Frameless fixnum fast path inlines the nursery bump, str header, NUL-pad word, and memcpy; BigInt/OOB/NULL/GC route slow.
     (routine "rt_ffi_read_str" ((pv val) (nv val)) -> (val)
       (attrs noguard)
       __SB__
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0) __NUL__)
-        (if (or (< n 0) (u> n 268435456)) __OOB__)
-        (if (> n 0)
-          (call "rt_ffi_ptr_add_raw" p n))
-        (let* ((s val (call "rt_str_alloc" n))
-               (dst i64 (+ (- (val->i64 s) 2) 16)))
-          (if (> n 0)
-            (impl
-              (aarch64 (call "rt_ffi_memcpy_raw" dst p n))
-              (portable (memcpy (i64->ptr dst) (i64->ptr p) n))))
-          (ret s))))
+      (impl
+        (wasm32 (tailcall "rt_ffi_read_str_slow" pv nv))
+        (portable
+          (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
+            (if (and (== (and (or wp wn) 7) 0) (> wp 0) (u<= wn 536870912))
+              (progn
+                (if (== wn 0) (ret (data "rt_d_empty")))
+                (let* ((p i64 (shr wp 3))
+                       (n i64 (shr wn 3))
+                       (totb i64 (and (+ n 24) -8))
+                       (cur i64 (hp-get))
+                       (nxt i64 (+ cur totb)))
+                  (if (and (u>= nxt cur) (u<= nxt (hl-get)))
+                    (progn
+                      (hp-set nxt)
+                      (let ((pp ptr (i64->ptr cur)))
+                        (store i64 pp 0 (or (shl totb 8) 16))
+                        (store i64 pp 8 n)
+                        (store i64 (i64->ptr nxt) -8 0)
+                        (impl
+                          (aarch64 (call "rt_ffi_memcpy_raw" (+ cur 16) p n))
+                          (portable (memcpy (i64->ptr (+ cur 16)) (i64->ptr p) n)))
+                        (ret (i64->val (or cur 2))))))))))))
+      (tailcall "rt_ffi_read_str_slow" pv nv))
 
     ;; Builtin (ffi-read-cstr p max-n): read NUL-terminated C string up to min(max_n, 16 MiB); returns nil if p == 0.
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
@@ -486,6 +507,77 @@
             (if (> n 0)
               (memcpy (i64->ptr dst) (i64->ptr p) n))
             (ret s)))))
+   ))
+
+;; Cold slow paths for rt_ffi_read_bytes, rt_ffi_write_bytes, and rt_ffi_read_str.
+(def- xa-air-rt-pal-ffi-bytes-slow ()
+  '(
+    ;; Cold slow path for rt_ffi_read_bytes (BigInt ptr/len, NULL, OOB, pointer wrap, nursery full, wasm32).
+    (routine "rt_ffi_read_bytes_slow" ((pv val) (nv val)) -> (val)
+      (attrs noguard)
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (== p 0) __NUL__)
+        (if (or (< n 0) (u> n 268435456)) __OOB__)
+        (if (> n 0) (call "rt_ffi_ptr_add_raw" p n))
+        (let* ((totb i64 (and (+ (+ 16 n) 7) -8))
+               (raw i64 (call "rt_alloc" totb))
+               (pp ptr (i64->ptr raw)))
+          (store i64 pp 0 (or (shl totb 8) 248))
+          (store i64 pp 8 n)
+          (if (> n 0)
+            (progn
+              (store i64 pp (- totb 8) 0)
+              (impl
+                (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p n))
+                (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) n)))))
+          (ret (i64->val (or raw 5))))))
+
+    ;; Cold slow path for rt_ffi_write_bytes (BigInt ptr/cap, cap > 256 MiB, NULL/OOB/type traps).
+    (routine "rt_ffi_write_bytes_slow" ((pv val) (capv val) (b val)) -> (val)
+      (attrs noguard)
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+             (cap i64 (call "rt_ffi_val_to_i64" capv)))
+        (if (== p 0) __NUL__)
+        (let* ((w i64 (val->i64 b))
+               (tg i64 (and w 7)))
+          (if (== tg 5)
+            (let* ((obj i64 (- w 5))
+                   (hdr i64 (load i64 (i64->ptr obj) 0)))
+              (if (!= (and hdr 248) 248)
+                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
+              (let ((n i64 (load i64 (i64->ptr obj) 8)))
+                (if (or (< cap 0) (u> n cap)) __OOB__)
+                (if (> n 0)
+                  (progn
+                    (call "rt_ffi_ptr_add_raw" p n)
+                    (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n)))
+                (ret (fix-word (shl n 3))))))
+          (if (!= tg 2) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
+          (let* ((obj i64 (- w 2))
+                 (n i64 (load i64 (i64->ptr obj) 8)))
+            (if (or (< cap 0) (u> n cap)) __OOB__)
+            (if (> n 0)
+              (progn
+                (call "rt_ffi_ptr_add_raw" p n)
+                (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n)))
+            (ret (fix-word (shl n 3)))))))
+
+    ;; Cold slow path for rt_ffi_read_str (BigInt ptr/len, NULL, OOB, > 64 MiB, pointer wrap, nursery full, wasm32).
+    (routine "rt_ffi_read_str_slow" ((pv val) (nv val)) -> (val)
+      (attrs noguard)
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (== p 0) __NUL__)
+        (if (or (< n 0) (u> n 268435456)) __OOB__)
+        (if (> n 0) (call "rt_ffi_ptr_add_raw" p n))
+        (let* ((s val (call "rt_str_alloc" n))
+               (dst i64 (+ (- (val->i64 s) 2) 16)))
+          (if (> n 0)
+            (impl
+              (aarch64 (call "rt_ffi_memcpy_raw" dst p n))
+              (portable (memcpy (i64->ptr dst) (i64->ptr p) n))))
+          (ret s))))
    ))
 
 ;; Look up interned symbol `el` in a small `(sym . val)` alist via pointer `eq`, returning `el` unchanged on miss.
@@ -667,7 +759,7 @@
        (xa-air-rt-ffi-exp-walk (cdr pending) (cons nel done) stk sb nul oob ovf)))))
 
 ;; Expand repeated sandbox-gate and FFI trap shorthands across a routine bundle.
-(def- xa-air-rt-pal-ffi-expand (forms)
+(def xa-air-rt-pal-ffi-expand (forms)
   (let ((sb '(if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val")))
         (nul '(progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
         (oob '(progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
@@ -1723,8 +1815,11 @@
           (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
           (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
           (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
+          (xa-append-fast (xa-air-rt-pal-ffi-bytes-slow))
           (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings)))))
     (xa-append-fast (xa-air-rt-pal-ffi-errors-and-pointers))
+    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-cstr-cleanup)))
+    (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-cbytes)))
     (xa-append-fast (xa-air-rt-pal-ffi-expand (xa-air-rt-pal-ffi-strings-and-cleanup)))
     (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
 

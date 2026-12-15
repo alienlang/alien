@@ -5334,7 +5334,10 @@ template <typename A = AlVal>
     al_equal(nm, "rt_ffi_write_zigzag_from") ||
     al_equal(nm, "rt_ffi_write_zigzag_array") ||
     al_equal(nm, "rt_ffi_write_bytes") ||
-    al_equal(nm, "rt_ffi_write_i64_dec"));
+    al_equal(nm, "rt_ffi_write_i64_dec") ||
+    al_equal(nm, "rt_ffi_crc32c") ||
+    al_equal(nm, "rt_ffi_find_byte") ||
+    al_equal(nm, "rt_ffi_write_i32_vec"));
 }
 
 /// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.

@@ -1347,8 +1347,20 @@ fun xaBuiltinInfoFfi(name: Any?): Any? {
         name == "ffi-read-bytes" -> {
             return listOf(2L, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes")
         }
+        name == "ffi-read-bytes-into!" -> {
+            return listOf(3L, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into")
+        }
         name == "ffi-write-bytes" -> {
             return listOf(3L, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes")
+        }
+        name == "ffi-crc32c" -> {
+            return listOf(2L, "rt_ffi_crc32c", "rt_clo_ffi_crc32c")
+        }
+        name == "ffi-xxh64" -> {
+            return listOf(3L, "rt_ffi_xxh64", "rt_clo_ffi_xxh64")
+        }
+        name == "ffi-find-byte" -> {
+            return listOf(4L, "rt_ffi_find_byte", "rt_clo_ffi_find_byte")
         }
         name == "ffi-read-str" -> {
             return listOf(2L, "rt_ffi_read_str", "rt_clo_ffi_read_str")
@@ -1517,6 +1529,15 @@ fun xaBuiltinInfoFfi(name: Any?): Any? {
         }
         name == "ffi-write-i64-vec" -> {
             return listOf(3L, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec")
+        }
+        name == "ffi-read-i32-vec" -> {
+            return listOf(2L, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec")
+        }
+        name == "ffi-read-i32-vec-into!" -> {
+            return listOf(3L, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into")
+        }
+        name == "ffi-write-i32-vec" -> {
+            return listOf(3L, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec")
         }
         name == "ffi-f64-dot-ptr" -> {
             return listOf(3L, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr")
@@ -5023,6 +5044,7 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                     "ffi-read-u32",
                     "ffi-read-u32-be",
                     "ffi-read-u8",
+                    "ffi-crc32c",
                     "ffi-zeroize!",
                     "ffi-handle-set",
                     "ffi-handle-put",
@@ -5057,7 +5079,8 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 "ffi-memcpy",
                 "ffi-memset",
                 "ffi-write-f64-vec",
-                "ffi-write-i64-vec"
+                "ffi-write-i64-vec",
+                "ffi-write-i32-vec"
             )) != null) {
                 return 1L
             } else {
@@ -5077,6 +5100,7 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 "ffi-write-leb128",
                 "ffi-write-zigzag",
                 "ffi-write-i64-dec",
+                "ffi-find-byte",
                 "ext-bytes-crc32c",
                 "ext-bytes-cmp-str-range"
             )) != null) {
@@ -5196,8 +5220,9 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                 !(sr == 0L) -> {
                     return sr
                 }
-                (argc == 2L &&
-                    (xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at")) != null) -> {
+                ((argc == 2L &&
+                        (xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at", "mut-bytes-i64-at")) != null) ||
+                    (argc == 3L && hname == "ffi-xxh64")) -> {
                     return "int"
                 }
                 ((argc == 1L && (xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap")) != null) ||
@@ -5277,9 +5302,12 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     return "i64-vec"
                 }
                 ((argc == 1L && hname == "i32-vec-from-list") ||
-                    (argc == 2L && (xaStrIn(hname, "i32-vec-make", "i32-vec-add")) != null) ||
+                    (argc == 2L && (xaStrIn(hname, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")) != null) ||
                     (argc == 3L &&
-                        (xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")) != null) ||
+                        (xaStrIn(
+                            hname, "i32-vec-set", "ffi-read-i32-vec-into!", "fd-mmap-read-i32-vec",
+                            "bytes-to-i32-vec"
+                        )) != null) ||
                     (argc == 4L && hname == "i32-vec-filter-sel") ||
                     (argc == 5L &&
                         (xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8")) != null) ||
@@ -5294,7 +5322,7 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 3L &&
                         (xaStrIn(
                             hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56",
-                            "fd-mmap-read-u8"
+                            "ffi-read-bytes-into!", "fd-mmap-read-u8"
                         )) != null) ||
                     (argc == 4L && hname == "u8-vec-fill") ||
                     (argc == 5L &&

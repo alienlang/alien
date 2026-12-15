@@ -630,7 +630,8 @@ function xaBeA64RtFixedArity1(rtName) {
         } else if ((al_equal(rtName, "rt_b_map_put") ||
           al_equal(rtName, "rt_b_vec_set") ||
           al_equal(rtName, "rt_slice_chk") ||
-          al_equal(rtName, "rt_crc32c_hw"))) {
+          al_equal(rtName, "rt_crc32c_hw") ||
+          al_equal(rtName, "rt_ffi_xxh64"))) {
           return 3n;
         } else if (al_equal(rtName, "rt_alloc_clo")) {
           return 4n;
@@ -665,7 +666,8 @@ function xaBeA64RtFixedArity1(rtName) {
           al_equal(rtName, "rt_b_pmap_vec") ||
           al_equal(rtName, "rt_b_slice_eq") ||
           al_equal(rtName, "rt_b_sys_exec") ||
-          al_equal(rtName, "rt_equal_bool"))) {
+          al_equal(rtName, "rt_equal_bool") ||
+          al_equal(rtName, "rt_ffi_crc32c"))) {
           return 2n;
         } else if ((al_equal(rtName, "rt_b_map_fold") || al_equal(rtName, "rt_ryu_format"))) {
           return 3n;
@@ -784,6 +786,8 @@ function xaBeA64RtFixedArity1(rtName) {
           al_equal(rtName, "rt_b_u8_vec_find") ||
           al_equal(rtName, "rt_b_xa_jit_call"))) {
           return 3n;
+        } else if (al_equal(rtName, "rt_ffi_find_byte")) {
+          return 4n;
         } else {
           return -1n;
         }
@@ -872,7 +876,7 @@ function xaBeA64RtFixedArity1G2(rtName) {
         return 3n;
       } else if (al_equal(rtName, "rt_jit_invoke_tramp")) {
         return 7n;
-      } else if (al_equal(rtName, "rt_b_f64_vec_axpy_u")) {
+      } else if ((al_equal(rtName, "rt_b_f64_vec_axpy_u") || al_equal(rtName, "rt_ffi_read_i32_vec"))) {
         return 2n;
       } else {
         return -1n;
@@ -898,6 +902,7 @@ function xaBeA64RtFixedArity1G2(rtName) {
         al_equal(rtName, "rt_b_bytes_patch_u32") ||
         al_equal(rtName, "rt_b_map_get_str_sub") ||
         al_equal(rtName, "rt_ffi_f64_dot_ptr_u") ||
+        al_equal(rtName, "rt_ffi_write_i32_vec") ||
         al_equal(rtName, "rt_sha1_blocks_shani"))) {
         return 3n;
       } else if (al_equal(rtName, "rt_map_get_str_range")) {
@@ -932,7 +937,7 @@ function xaBeA64RtFixedArity1G2(rtName) {
         return 1n;
       } else if (al_equal(rtName, "rt_fbip_f64_vec_axpy_u")) {
         return 2n;
-      } else if (al_equal(rtName, "rt_sha256_blocks_shani")) {
+      } else if ((al_equal(rtName, "rt_sha256_blocks_shani") || al_equal(rtName, "rt_ffi_read_bytes_into"))) {
         return 3n;
       } else {
         return -1n;
@@ -952,6 +957,8 @@ function xaBeA64RtFixedArity1G2(rtName) {
     {
       if (al_equal(rtName, "rt_arena_unwind_to_depth")) {
         return 2n;
+      } else if (al_equal(rtName, "rt_ffi_read_i32_vec_into")) {
+        return 3n;
       } else {
         return -1n;
       }
@@ -966,7 +973,8 @@ function xaBeA64RtFixedArity1G2(rtName) {
     }
     case 27n:
     {
-      if (al_equal(rtName, "rt_b_unix_read_line_bounded")) {
+      if ((al_equal(rtName, "rt_b_unix_read_line_bounded") ||
+        al_equal(rtName, "rt_fbip_ffi_read_bytes_into"))) {
         return 3n;
       } else {
         return -1n;
@@ -976,6 +984,14 @@ function xaBeA64RtFixedArity1G2(rtName) {
     {
       if (al_equal(rtName, "rt_b_bytes_find_html_special")) {
         return 2n;
+      } else {
+        return -1n;
+      }
+    }
+    case 29n:
+    {
+      if (al_equal(rtName, "rt_fbip_ffi_read_i32_vec_into")) {
+        return 3n;
       } else {
         return -1n;
       }

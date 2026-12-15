@@ -1662,7 +1662,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(bn, "f32-vec-scale")))) {
     return "f32-vec";
   } else if (((argc == int64_t{1}) && al_equal(bn, "i32-vec-from-list")) ||
-    ((argc == int64_t{2}) && (al_equal(bn, "i32-vec-make") || al_equal(bn, "i32-vec-add")))) {
+    ((argc == int64_t{2}) &&
+      (al_equal(bn, "i32-vec-make") ||
+        al_equal(bn, "i32-vec-add") ||
+        al_equal(bn, "ffi-read-i32-vec")))) {
     return "i32-vec";
   } else if (((argc == int64_t{1}) && al_equal(bn, "u8-vec-from-list")) ||
     ((argc == int64_t{2}) &&
@@ -1788,7 +1791,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(bn, "u8-vec-set-u56") ||
       al_equal(bn, "u8-vec-copy-str") ||
       al_equal(bn, "map-put") ||
-      al_equal(bn, "ffi-read-f64-vec-into!"))) {
+      al_equal(bn, "ffi-read-f64-vec-into!") ||
+      al_equal(bn, "ffi-read-bytes-into!") ||
+      al_equal(bn, "ffi-read-i32-vec-into!"))) {
     return int64_t{0};
   } else if ((argc == int64_t{4}) && al_equal(bn, "u8-vec-fill")) {
     return int64_t{0};
@@ -1951,6 +1956,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(bn, "ffi-read-f64-vec-into!")) {
     if (al_equal(xa_air_l_uniq_expr_base(al_head(args), env, st), "f64-vec")) {
       return "rt_fbip_ffi_read_f64_vec_into";
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(bn, "ffi-read-bytes-into!")) {
+    if (al_equal(xa_air_l_uniq_expr_base(al_head(args), env, st), "u8-vec")) {
+      return "rt_fbip_ffi_read_bytes_into";
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(bn, "ffi-read-i32-vec-into!")) {
+    if (al_equal(xa_air_l_uniq_expr_base(al_head(args), env, st), "i32-vec")) {
+      return "rt_fbip_ffi_read_i32_vec_into";
     } else {
       return nullptr;
     }
