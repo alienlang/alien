@@ -545,16 +545,15 @@
                                         (f64* r4# (f64+ (log-c tab# 7) (f64* (log-c tab# 8) r#)))))))))
        (f64+ hi# (f64+ lo# p#))))
 
-  ;; Cold subnormal helper for log-slow, kept separate so log-slow stays out of line from log-k.
-  (def- log-subnormal ((x f64)) -> f64
-    (let* ((b (f64->bits (f64* x 18014398509481984.0)))
-           (hi32 (u64->fx (u64-shr b 32))))
-      (log-normal b hi32 -54)))
-
   ;; Cold path of ln(x) for subnormals (normalized in one 2^54 multiply), +-0, +inf, negatives and NaN.
   (def- log-slow ((x f64)) -> f64
     (cond
-      ((f64> x 0.0) (if (f64< x (f64/ 1.0 0.0)) (log-subnormal x) x))
+      ((f64> x 0.0)
+       (if (f64< x (f64/ 1.0 0.0))
+         (let* ((b (f64->bits (f64* x 18014398509481984.0)))
+                (hi32 (u64->fx (u64-shr b 32))))
+           (log-normal b hi32 -54))
+         x))
       ((f64= x 0.0) (f64/ -1.0 0.0))
       ((f64= x x) (f64/ 0.0 0.0))
       (t (f64+ x x))))
