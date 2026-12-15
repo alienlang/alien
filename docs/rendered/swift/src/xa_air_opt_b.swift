@@ -2149,14 +2149,15 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                 return nil
             }
         }())
-        let ptrM0 = xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl)
+        let ptrM0 = (refSrc == nil ? ptrM0a : xaAirOptDpBindRefInst(d0, op, args, refSrc, ptrM0a, valtbl))
         let addM0 = ((!(hasAdd != nil) || keepAdd != nil) ? addM : xaAirOptDpKeepVl(addM))
-        let srng1 = ((one != nil && dty == "i64") ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) : srng)
-        let dpEx = ((one != nil && dty == "i64") ? xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) : nil)
+        let isI64 = (one != nil && dty == "i64")
+        let srng1 = (isI64 != nil ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) : srng)
+        let dpEx = (isI64 != nil ? xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) : nil)
         let ptrM1a = (dpEx == nil ? ptrM0 : dpEx.0)
-        let ptrM1 = (one != nil ? xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a) : ptrM1a)
+        let ptrM1 = ((isI64 != nil || (one != nil && dty == "val" && op == "l.fix.word")) ? xaAirOptDpTrackRel(d0, dty, op, args, valtbl, ptrM1a) : ptrM1a)
         let srng2 = (dpEx == nil ? srng1 : dpEx.1)
-        let fsub = xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0)
+        let fsub = ((isI64 != nil && facts == nil && attrs == nil) ? xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0) : nil)
         let keepAcc = ({
             if chg != nil {
                 return (ins, acc)

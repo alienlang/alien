@@ -965,31 +965,40 @@
 ;; First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
 ;; whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
 ;; none.
-(def xa-air-ra-lx-reloc-pick (cands q v vrs vcm active pm used used-only)
+;; Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+;; When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
+(def xa-air-ra-lx-reloc-pick (cands (q i64) (vs i64) vrs (vcm i64) active pm (used i64) used-only (best-u i64)) -> i64
   (if (null cands)
-    -1
-    (let ((r (car cands)))
-      (if (and (not (fx= r q))
-               (fx= (fxand vcm (fxshl 1 r)) 0)
-               (or (not used-only) (not (fx= (fxand used (fxshl 1 r)) 0)))
-               (fx< (i64-vec-ref pm r) (vec-ref v 2))
-               (xa-air-ra-lx-fits-all-p (vec-ref active r) vrs))
-        r
-        (xa-air-ra-lx-reloc-pick (cdr cands) q v vrs vcm active pm used used-only)))))
+    best-u
+    (let* ((r (car cands)) (bit (fxshl 1 r)))
+      (if (or (fx= r q) (not (fx= (fxand vcm bit) 0)))
+        (xa-air-ra-lx-reloc-pick (cdr cands) q vs vrs vcm active pm used used-only best-u)
+        (let ((is-u (not (fx= (fxand used bit) 0))))
+          (cond
+            (is-u
+             (if (and (fx< (i64-vec-ref pm r) vs) (xa-air-ra-lx-fits-all-p (vec-ref active r) vrs))
+               r
+               (xa-air-ra-lx-reloc-pick (cdr cands) q vs vrs vcm active pm used used-only best-u)))
+            ((or used-only (fx>= best-u 0))
+             (xa-air-ra-lx-reloc-pick (cdr cands) q vs vrs vcm active pm used used-only best-u))
+            ((and (fx< (i64-vec-ref pm r) vs) (xa-air-ra-lx-fits-all-p (vec-ref active r) vrs))
+             (xa-air-ra-lx-reloc-pick (cdr cands) q vs vrs vcm active pm used used-only r))
+            (t
+             (xa-air-ra-lx-reloc-pick (cdr cands) q vs vrs vcm active pm used used-only best-u))))))))
 
 ;; Read-only relocation target search taking `active` and `pm` directly.
-(def- xa-air-ra-lx-reloc-target-u (ent q cx active pm (used i64)) -> i64
+(def- xa-air-ra-lx-reloc-target-u (ent (q i64) cx active pm (used i64)) -> i64
   (let* ((v (cdr (cdr ent)))
+         (vs (vec-ref v 2))
          (code (xa-air-ra-lx-cand-code v (vec-ref cx 3))))
-    (if (or (null code) (fx< (vec-ref v 2) 0))
+    (if (or (null code) (fx< vs 0))
       -1
       (let* ((vc (vec-ref (vec-ref cx 6) code))
              (vrs (car (cdr ent)))
              (vcm (if (and (fx= code 1) (has (vec-ref cx 13) (xa-air-ra-iv-class v)))
                     (fxor (xa-air-ra-lx-clob-mask v cx) (vec-ref (vec-ref cx 7) 0))
-                    (xa-air-ra-lx-clob-mask v cx)))
-             (r (xa-air-ra-lx-reloc-pick vc q v vrs vcm active pm used t)))
-        (if (fx>= r 0) r (xa-air-ra-lx-reloc-pick vc q v vrs vcm active pm used nil))))))
+                    (xa-air-ra-lx-clob-mask v cx))))
+        (xa-air-ra-lx-reloc-pick vc q vs vrs vcm active pm used nil -1)))))
 
 ;; Read-only relocation search returning `(list q ent r)` or nil (no mutation of `active` or `loc-map`).
 (def- xa-air-ra-lx-reloc-find (iv rs s cm cands cx active pm (used i64))

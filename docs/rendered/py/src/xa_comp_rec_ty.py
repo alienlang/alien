@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3963,63 +3963,43 @@ def xa_air_r1_prop_bparams(blocks: list[Any], b: int, nb: int, in_m, sw_m):
         else:
             return xa_air_r1_prop_bparams(blocks, al_wrap((b + 1)), nb, in_m, xa_air_r1_prop_bps_one(ps, 0, es, sw_m))
 
-# Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
+# Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`).
 # local
-def xa_air_r1_ucnt_bargs(as_, ucnt, bm):
-    if (as_ is None):
-        return cons(ucnt, bm)
-    else:
-        a = head(as_)
-        if al_eq(xa_air_v_op_tag(a), sym("var")):
-            v = xa_air_v_op_arg1(a)
-            c = ucnt.get(v)
-            return xa_air_r1_ucnt_bargs(tail(as_), map_put(ucnt, v, (1 if (c is None) else 2)), map_put(bm, v, True))
-        else:
-            return xa_air_r1_ucnt_bargs(tail(as_), ucnt, bm)
-
-# local
-def xa_air_r1_ucnt_ops(as_, ucnt, bm):
-    if (as_ is None):
-        return cons(ucnt, bm)
-    else:
-        a = head(as_)
+# !unique: ucnt: !map, bm: !map, buse_m: !map
+def xa_air_r1_ucnt_u(blocks: list[Any], b: int, nb: int, cur_b: int, insts, i: int, ni: int, tm, wl, ucnt: dict[Any, Any], bm: dict[Any, Any], buse_m: dict[Any, Any]):
+    if pairp(wl):
+        a = head(wl)
+        rem = tail(wl)
         tg = xa_air_v_op_tag(a)
         if al_eq(tg, sym("var")):
             v = xa_air_v_op_arg1(a)
             c = ucnt.get(v)
-            return xa_air_r1_ucnt_ops(tail(as_), map_put(ucnt, v, (1 if (c is None) else 2)), map_put(bm, v, True))
+            return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, rem, map_put(ucnt, v, (1 if (c is None) else 2)), map_put(bm, v, True), buse_m)
         elif al_eq(tg, sym("blk-ref")):
-            r = xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(a), ucnt, bm)
-            return xa_air_r1_ucnt_ops(tail(as_), head(r), tail(r))
+            ba = xa_air_v_op_arg2(a)
+            return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, (ba if (rem is None) else xa_rev_prepend(ba, rem)), ucnt, bm, buse_m)
         elif al_eq(tg, sym("sw-arm")):
             br = xa_air_v_op_arg2(a)
-            r = (
-                xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(br), ucnt, bm)
-                if al_eq(xa_air_v_op_tag(br), sym("blk-ref"))
-                else cons(ucnt, bm)
-            )
-            return xa_air_r1_ucnt_ops(tail(as_), head(r), tail(r))
+            ba = (xa_air_v_op_arg2(br) if al_eq(xa_air_v_op_tag(br), sym("blk-ref")) else None)
+            return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, (rem if (ba is None) else (ba if (rem is None) else xa_rev_prepend(ba, rem))), ucnt, bm, buse_m)
         else:
-            return xa_air_r1_ucnt_ops(tail(as_), ucnt, bm)
-
-# local
-def xa_air_r1_ucnt_insts(insts: list[Any], i: int, n: int, ucnt, bm):
-    if (i >= n):
-        return cons(ucnt, bm)
+            return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, tm, rem, ucnt, bm, buse_m)
+    elif (i < ni):
+        return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, al_wrap((i + 1)), ni, tm, xa_air_inst_args(al_vec_ref(insts, i)), ucnt, bm, buse_m)
+    elif (not (tm is None)):
+        return xa_air_r1_ucnt_u(blocks, b, nb, cur_b, insts, i, ni, None, xa_air_term_args(tm), ucnt, bm, buse_m)
     else:
-        r = xa_air_r1_ucnt_ops(xa_air_inst_args(al_vec_ref(insts, i)), ucnt, bm)
-        return xa_air_r1_ucnt_insts(insts, al_wrap((i + 1)), n, head(r), tail(r))
+        bm_out: dict[Any, Any] = (map_put(buse_m, cur_b, bm) if (cur_b >= 0) else buse_m)  # !unique
+        if (b >= nb):
+            return cons(ucnt, bm_out)
+        else:
+            blk = al_vec_ref(blocks, b)
+            nis = xa_air_blk_insts(blk)
+            return xa_air_r1_ucnt_u(blocks, al_wrap((b + 1)), nb, b, nis, 0, al_len(nis), xa_air_blk_term(blk), None, ucnt, {}, bm_out)
 
-def xa_air_r1_ucnt_blks(blocks: list[Any], b: int, nb: int, ucnt, buse_m):
-    if (b >= nb):
-        return cons(ucnt, buse_m)
-    else:
-        blk = al_vec_ref(blocks, b)
-        insts = xa_air_blk_insts(blk)
-        tm = xa_air_blk_term(blk)
-        r0 = xa_air_r1_ucnt_insts(insts, 0, al_len(insts), ucnt, {})
-        r1 = (r0 if (tm is None) else xa_air_r1_ucnt_ops(xa_air_term_args(tm), head(r0), tail(r0)))
-        return xa_air_r1_ucnt_blks(blocks, al_wrap((b + 1)), nb, head(r1), map_put(buse_m, b, tail(r1)))
+# !unique: ucnt: !map, buse_m: !map
+def xa_air_r1_ucnt_blks(blocks: list[Any], b: int, nb: int, ucnt: dict[Any, Any], buse_m: dict[Any, Any]):
+    return xa_air_r1_ucnt_u(blocks, b, nb, -1, None, 0, 0, None, None, ucnt, {}, buse_m)
 
 # Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).
 # NOTE: `ult-m` is used strictly to prove `0 <= var < 2^56` (no 64-bit signed overflow on small `+k`), NEVER as an object bound!

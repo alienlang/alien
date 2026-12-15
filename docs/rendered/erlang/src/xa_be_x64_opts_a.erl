@@ -88,6 +88,7 @@ xa_be_x64_lv_get(LiveIn, Bid) ->
 %% Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 %% reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 %% dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
+% -spec xa_be_x64_lv_step(any(), integer(), any(), any(), any(), integer()) -> integer().
 xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
     Op = al_car(Ins),
     case Op of
@@ -186,6 +187,7 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
 
 %% Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 %% Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
+% -spec xa_be_x64_lv_body_ud(any(), integer(), integer(), any()) -> any().
 xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
     case (RevBody =:= nil orelse RevBody =:= []) of
         true -> (U bor al_wrap((K bsl 17)));
@@ -389,7 +391,7 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
 %% inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 %% tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
 % !unique: LblMap: !map
-% -spec xa_be_x64_lv_split(any(), any(), any(), any(), any(), any(), any(), any(), any(), map()) -> any().
+% -spec xa_be_x64_lv_split(any(), any(), any(), integer(), any(), any(), any(), any(), any(), map()) -> any().
 xa_be_x64_lv_split(Xs, RefM, ColdFirst, Bid, CurLbls, CurRev, CurJcc, MvP, BlksAcc, LblMap) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
@@ -401,8 +403,8 @@ xa_be_x64_lv_split(Xs, RefM, ColdFirst, Bid, CurLbls, CurRev, CurJcc, MvP, BlksA
         false ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
-            case (Op =:= 0) of
-                true -> Lbl = al_nth(1, Ins),
+            case Op of
+                0 -> Lbl = al_nth(1, Ins),
                 case ((not (RefM =:= nil orelse RefM =:= [])) andalso
                     al_truthy(xa_be_x64_peep_local_lbl_p(Lbl)) andalso
                     (not maps:is_key(Lbl, RefM)) andalso
@@ -436,53 +438,77 @@ xa_be_x64_lv_split(Xs, RefM, ColdFirst, Bid, CurLbls, CurRev, CurJcc, MvP, BlksA
                         )
                     end
                 end;
-                false -> case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 21) orelse (Op =:= 60)) of
-                    true -> Nbid_1 = al_wrap((Bid + 1)),
-                    xa_be_x64_lv_split(
-                        al_cdr(Xs),
-                        RefM,
-                        ColdFirst,
-                        Nbid_1,
-                        nil,
-                        nil,
-                        nil,
-                        MvP,
-                        al_cons(al_vec([Bid, lists:reverse(CurLbls), al_cons(Ins, CurRev), nil, CurJcc]), BlksAcc),
-                        LblMap
-                    );
-                    false -> case ((Op =:= 5) orelse (Op =:= 6)) of
-                        true -> xa_be_x64_lv_split(
-                            al_cdr(Xs),
-                            RefM,
-                            ColdFirst,
-                            Bid,
-                            CurLbls,
-                            al_cons(Ins, CurRev),
-                            true,
-                            MvP,
-                            BlksAcc,
-                            LblMap
-                        );
-                        false -> Mv1 = case MvP of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                (((Op =:= 71) andalso ((al_nth(1, Ins) =:= 216) orelse (al_nth(1, Ins) =:= 224))) orelse
-                                    ((Op =:= 70) andalso (al_nth(2, Ins) =:= 224)))
-                        end,
-                        xa_be_x64_lv_split(
-                            al_cdr(Xs),
-                            RefM,
-                            ColdFirst,
-                            Bid,
-                            CurLbls,
-                            al_cons(Ins, CurRev),
-                            CurJcc,
-                            Mv1,
-                            BlksAcc,
-                            LblMap
-                        )
-                    end
-                end
+                AlCase_1 when AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 21; AlCase_1 =:= 60 -> Nbid_1 = al_wrap((Bid + 1)),
+                xa_be_x64_lv_split(
+                    al_cdr(Xs),
+                    RefM,
+                    ColdFirst,
+                    Nbid_1,
+                    nil,
+                    nil,
+                    nil,
+                    MvP,
+                    al_cons(al_vec([Bid, lists:reverse(CurLbls), al_cons(Ins, CurRev), nil, CurJcc]), BlksAcc),
+                    LblMap
+                );
+                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6 -> xa_be_x64_lv_split(
+                    al_cdr(Xs),
+                    RefM,
+                    ColdFirst,
+                    Bid,
+                    CurLbls,
+                    al_cons(Ins, CurRev),
+                    true,
+                    MvP,
+                    BlksAcc,
+                    LblMap
+                );
+                71 -> Mv1 = case MvP of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        ((al_nth(1, Ins) =:= 216) orelse (al_nth(1, Ins) =:= 224))
+                end,
+                xa_be_x64_lv_split(
+                    al_cdr(Xs),
+                    RefM,
+                    ColdFirst,
+                    Bid,
+                    CurLbls,
+                    al_cons(Ins, CurRev),
+                    CurJcc,
+                    Mv1,
+                    BlksAcc,
+                    LblMap
+                );
+                70 -> Mv1_1 = case MvP of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        (al_nth(2, Ins) =:= 224)
+                end,
+                xa_be_x64_lv_split(
+                    al_cdr(Xs),
+                    RefM,
+                    ColdFirst,
+                    Bid,
+                    CurLbls,
+                    al_cons(Ins, CurRev),
+                    CurJcc,
+                    Mv1_1,
+                    BlksAcc,
+                    LblMap
+                );
+                _ -> xa_be_x64_lv_split(
+                    al_cdr(Xs),
+                    RefM,
+                    ColdFirst,
+                    Bid,
+                    CurLbls,
+                    al_cons(Ins, CurRev),
+                    CurJcc,
+                    MvP,
+                    BlksAcc,
+                    LblMap
+                )
             end
     end.
 

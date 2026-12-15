@@ -115,7 +115,7 @@ pub fn xa_be_x64_lv_get(live_in: Val, bid: Val) -> Val {
 /// Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 /// reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 /// dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
-pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+pub fn xa_be_x64_lv_step(ins: Val, live: i64, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: i64) -> i64 {
     let op = head(ins);
     match op {
         0 | 51 | 191 | 267 | 75 | 186 => {
@@ -303,7 +303,7 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
 
 /// Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 /// Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) -> Val {
+pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val) -> Val {
     if rev_body.is_none() {
         (u | al_wrap((k << 17)))
     } else {
@@ -470,7 +470,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
 /// inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 /// tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
 // !unique: lbl_map: !map
-pub fn xa_be_x64_lv_split(xs: Val, ref_m: Val, cold_first: Val, bid: Val, cur_lbls: Val, cur_rev: Val, cur_jcc: Val, mv_p: Val, blks_acc: Val, lbl_map: HashMap<Val, Val>) -> Val {
+pub fn xa_be_x64_lv_split(xs: Val, ref_m: Val, cold_first: Val, bid: i64, cur_lbls: Val, cur_rev: Val, cur_jcc: Val, mv_p: Val, blks_acc: Val, lbl_map: HashMap<Val, Val>) -> Val {
     if xs.is_none() {
         let b_final = if (cur_lbls.is_none() && cur_rev.is_none()) {
             blks_acc
@@ -481,34 +481,39 @@ pub fn xa_be_x64_lv_split(xs: Val, ref_m: Val, cold_first: Val, bid: Val, cur_lb
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if (op == 0) {
-            let lbl = nth(1, ins);
-            if ((!ref_m.is_none()) &&
-                al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) &&
-                (!ref_m.contains_key(lbl)) &&
-                (!(ins == cold_first))) {
-                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cur_rev, cur_jcc, mv_p, blks_acc, lbl_map)
-            } else if cur_rev.is_none() {
-                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cons(ins, cur_lbls), None, None, mv_p, blks_acc, map_put(lbl_map, lbl, bid))
-            } else {
-                let nbid = al_wrap((bid + 1));
-                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, nbid, vec![ins], None, None, mv_p, cons(vec![bid, reverse(cur_lbls), cur_rev, true, cur_jcc], blks_acc), map_put(lbl_map, lbl, nbid))
+        match op {
+            0 => {
+                let lbl = nth(1, ins);
+                if ((!ref_m.is_none()) &&
+                    al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) &&
+                    (!ref_m.contains_key(lbl)) &&
+                    (!(ins == cold_first))) {
+                    xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cur_rev, cur_jcc, mv_p, blks_acc, lbl_map)
+                } else if cur_rev.is_none() {
+                    xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cons(ins, cur_lbls), None, None, mv_p, blks_acc, map_put(lbl_map, lbl, bid))
+                } else {
+                    let nbid = al_wrap((bid + 1));
+                    xa_be_x64_lv_split(tail(xs), ref_m, cold_first, nbid, vec![ins], None, None, mv_p, cons(vec![bid, reverse(cur_lbls), cur_rev, true, cur_jcc], blks_acc), map_put(lbl_map, lbl, nbid))
+                }
             }
-        } else if ((op == 7) || (op == 8) || (op == 21) || (op == 60)) {
-            let nbid = al_wrap((bid + 1));
-            xa_be_x64_lv_split(tail(xs), ref_m, cold_first, nbid, None, None, None, mv_p, cons(vec![bid, reverse(cur_lbls), cons(ins, cur_rev), None, cur_jcc], blks_acc), lbl_map)
-        } else if ((op == 5) || (op == 6)) {
-            xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), true, mv_p, blks_acc, lbl_map)
-        } else {
-            let mv1 = if al_truthy(&(mv_p)) {
-                mv_p
-            } else {
-                (
-                    ((op == 71) && ((nth(1, ins) == 216) || (nth(1, ins) == 224))) ||
-                    ((op == 70) && (nth(2, ins) == 224))
-                )
-            };
-            xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv1, blks_acc, lbl_map)
+            7 | 8 | 21 | 60 => {
+                let nbid = al_wrap((bid + 1));
+                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, nbid, None, None, None, mv_p, cons(vec![bid, reverse(cur_lbls), cons(ins, cur_rev), None, cur_jcc], blks_acc), lbl_map)
+            }
+            5 | 6 => {
+                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), true, mv_p, blks_acc, lbl_map)
+            }
+            71 => {
+                let mv1 = (if al_truthy(&(mv_p)) { mv_p } else { ((nth(1, ins) == 216) || (nth(1, ins) == 224)) });
+                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv1, blks_acc, lbl_map)
+            }
+            70 => {
+                let mv1 = (if al_truthy(&(mv_p)) { mv_p } else { (nth(2, ins) == 224) });
+                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv1, blks_acc, lbl_map)
+            }
+            _ => {
+                xa_be_x64_lv_split(tail(xs), ref_m, cold_first, bid, cur_lbls, cons(ins, cur_rev), cur_jcc, mv_p, blks_acc, lbl_map)
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 244 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/4, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/5, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_opt_in_fields_p/2, xa_gtrec_op_merge/4, xa_gtrec_merge_widen/4, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_vk/1, xa_air_ptw_vroot/1, xa_air_ptw_meet_val/2, xa_air_ptw_param_kind/2, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4, xa_air_opt_br_select_fn/1, xa_air_s3_fixnum_p/1, xa_air_opt_unbox_sar_fn/1, xa_air_sbb_no_escape_p/5, xa_air_sbb_insts_uses_any_p/4, xa_air_opt_licm_cnt_opt_dconst/3, xa_air_opt_licm_drop_opt_dconst/4, xa_air_s3_try_op/5, xa_air_s3_emit_r/5, xa_air_s3_try_cmp/10, xa_air_bp_objlen_def_blk/5, xa_air_bp_apply_ins/2, xa_air_opt_bce_pair_fn/1, xa_air_r1_dom_p/4, xa_air_r1_op_sw/2, xa_air_r1_scan_blks/7, xa_air_r1_prop_blks/6, xa_air_r1_collect_in/5, xa_air_r1_prop_bparams/5, xa_air_r1_ucnt_blks/5, xa_air_r1_shl3_var/3, xa_air_opt_r1_sar3_fn_ex/2, xa_air_opt_r1_sar3_fn/1]).
 
@@ -5187,88 +5187,133 @@ xa_air_r1_prop_bparams(Blocks, B, Nb, InM, SwM) ->
             end
     end.
 
-%% Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
+%% Unified in-place `!map` counter of var uses (`1` vs `2`) and per-block use sets (`buse-m`: `bid -> map(var -> t)`).
 % local
-xa_air_r1_ucnt_bargs(As, Ucnt, Bm) ->
-    case (As =:= nil orelse As =:= []) of
-        true -> al_cons(Ucnt, Bm);
-        false ->
-            A = al_car(As),
-            case (xa_air_v_op_tag(A) =:= var) of
-                true ->
-                    V = xa_air_v_op_arg1(A),
-                    C = maps:get(V, Ucnt, nil),
-                    xa_air_r1_ucnt_bargs(
-                        al_cdr(As),
-                        al_put(Ucnt, V, case (C =:= nil orelse C =:= []) of
-                            true -> 1;
-                            false -> 2
-                        end),
-                        al_put(Bm, V, true)
-                    );
-                false -> xa_air_r1_ucnt_bargs(al_cdr(As), Ucnt, Bm)
-            end
-    end.
-
-% local
-xa_air_r1_ucnt_ops(As, Ucnt, Bm) ->
-    case (As =:= nil orelse As =:= []) of
-        true -> al_cons(Ucnt, Bm);
-        false ->
-            A = al_car(As),
-            Tg = xa_air_v_op_tag(A),
-            case (Tg =:= var) of
-                true -> V = xa_air_v_op_arg1(A),
-                C = maps:get(V, Ucnt, nil),
-                xa_air_r1_ucnt_ops(
-                    al_cdr(As),
-                    al_put(Ucnt, V, case (C =:= nil orelse C =:= []) of
-                        true -> 1;
-                        false -> 2
-                    end),
-                    al_put(Bm, V, true)
+% !unique: Ucnt: !map, Bm: !map, BuseM: !map
+% -spec xa_air_r1_ucnt_u(list(), integer(), integer(), integer(), any(), integer(), integer(), any(), any(), map(), map(), map()) -> any().
+xa_air_r1_ucnt_u(Blocks, B, Nb, CurB, Insts, I, Ni, Tm, Wl, Ucnt, Bm, BuseM) ->
+    case (is_list(Wl) andalso Wl =/= []) of
+        true -> A = al_car(Wl),
+        Rem = al_cdr(Wl),
+        Tg = xa_air_v_op_tag(A),
+        case (Tg =:= var) of
+            true -> V = xa_air_v_op_arg1(A),
+            C = maps:get(V, Ucnt, nil),
+            xa_air_r1_ucnt_u(
+                Blocks,
+                B,
+                Nb,
+                CurB,
+                Insts,
+                I,
+                Ni,
+                Tm,
+                Rem,
+                al_put(Ucnt, V, case (C =:= nil orelse C =:= []) of
+                    true -> 1;
+                    false -> 2
+                end),
+                al_put(Bm, V, true),
+                BuseM
+            );
+            false -> case (Tg =:= 'blk-ref') of
+                true -> Ba = xa_air_v_op_arg2(A),
+                xa_air_r1_ucnt_u(
+                    Blocks,
+                    B,
+                    Nb,
+                    CurB,
+                    Insts,
+                    I,
+                    Ni,
+                    Tm,
+                    case (Rem =:= nil orelse Rem =:= []) of
+                        true -> Ba;
+                        false -> xa_rev_prepend(Ba, Rem)
+                    end,
+                    Ucnt,
+                    Bm,
+                    BuseM
                 );
-                false -> case (Tg =:= 'blk-ref') of
-                    true -> R = xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(A), Ucnt, Bm),
-                    xa_air_r1_ucnt_ops(al_cdr(As), al_car(R), al_cdr(R));
-                    false -> case (Tg =:= 'sw-arm') of
-                        true -> Br = xa_air_v_op_arg2(A),
-                        R_1 = case (xa_air_v_op_tag(Br) =:= 'blk-ref') of
-                            true -> xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(Br), Ucnt, Bm);
-                            false -> al_cons(Ucnt, Bm)
+                false -> case (Tg =:= 'sw-arm') of
+                    true -> Br = xa_air_v_op_arg2(A),
+                    Ba_1 = case (xa_air_v_op_tag(Br) =:= 'blk-ref') of
+                        true -> xa_air_v_op_arg2(Br);
+                        false -> nil
+                    end,
+                    xa_air_r1_ucnt_u(
+                        Blocks,
+                        B,
+                        Nb,
+                        CurB,
+                        Insts,
+                        I,
+                        Ni,
+                        Tm,
+                        case (Ba_1 =:= nil orelse Ba_1 =:= []) of
+                            true -> Rem;
+                            false -> case (Rem =:= nil orelse Rem =:= []) of
+                                true -> Ba_1;
+                                false -> xa_rev_prepend(Ba_1, Rem)
+                            end
                         end,
-                        xa_air_r1_ucnt_ops(al_cdr(As), al_car(R_1), al_cdr(R_1));
-                        false -> xa_air_r1_ucnt_ops(al_cdr(As), Ucnt, Bm)
-                    end
+                        Ucnt,
+                        Bm,
+                        BuseM
+                    );
+                    false -> xa_air_r1_ucnt_u(Blocks, B, Nb, CurB, Insts, I, Ni, Tm, Rem, Ucnt, Bm, BuseM)
                 end
             end
+        end;
+        false -> case (I < Ni) of
+            true -> xa_air_r1_ucnt_u(
+                Blocks,
+                B,
+                Nb,
+                CurB,
+                Insts,
+                al_wrap((I + 1)),
+                Ni,
+                Tm,
+                xa_air_inst_args(al_at(Insts, I)),
+                Ucnt,
+                Bm,
+                BuseM
+            );
+            false -> case (not (Tm =:= nil orelse Tm =:= [])) of
+                true -> xa_air_r1_ucnt_u(Blocks, B, Nb, CurB, Insts, I, Ni, nil, xa_air_term_args(Tm), Ucnt, Bm, BuseM);
+                false -> BmOut = case (CurB >= 0) of
+                    true -> al_put(BuseM, CurB, Bm);
+                    false -> BuseM
+                end,
+                case (B >= Nb) of
+                    true -> al_cons(Ucnt, BmOut);
+                    false ->
+                        Blk = al_at(Blocks, B),
+                        Nis = xa_air_blk_insts(Blk),
+                        xa_air_r1_ucnt_u(
+                            Blocks,
+                            al_wrap((B + 1)),
+                            Nb,
+                            B,
+                            Nis,
+                            0,
+                            al_len(Nis),
+                            xa_air_blk_term(Blk),
+                            nil,
+                            Ucnt,
+                            #{},
+                            BmOut
+                        )
+                end
+            end
+        end
     end.
 
-% local
-% -spec xa_air_r1_ucnt_insts(list(), integer(), integer(), any(), any()) -> any().
-xa_air_r1_ucnt_insts(Insts, I, N, Ucnt, Bm) ->
-    case (I >= N) of
-        true -> al_cons(Ucnt, Bm);
-        false ->
-            R = xa_air_r1_ucnt_ops(xa_air_inst_args(al_at(Insts, I)), Ucnt, Bm),
-            xa_air_r1_ucnt_insts(Insts, al_wrap((I + 1)), N, al_car(R), al_cdr(R))
-    end.
-
-% -spec xa_air_r1_ucnt_blks(list(), integer(), integer(), any(), any()) -> any().
+% !unique: Ucnt: !map, BuseM: !map
+% -spec xa_air_r1_ucnt_blks(list(), integer(), integer(), map(), map()) -> any().
 xa_air_r1_ucnt_blks(Blocks, B, Nb, Ucnt, BuseM) ->
-    case (B >= Nb) of
-        true -> al_cons(Ucnt, BuseM);
-        false ->
-            Blk = al_at(Blocks, B),
-            Insts = xa_air_blk_insts(Blk),
-            Tm = xa_air_blk_term(Blk),
-            R0 = xa_air_r1_ucnt_insts(Insts, 0, al_len(Insts), Ucnt, #{}),
-            R1 = case (Tm =:= nil orelse Tm =:= []) of
-                true -> R0;
-                false -> xa_air_r1_ucnt_ops(xa_air_term_args(Tm), al_car(R0), al_cdr(R0))
-            end,
-            xa_air_r1_ucnt_blks(Blocks, al_wrap((B + 1)), Nb, al_car(R1), al_put(BuseM, B, al_cdr(R1)))
-    end.
+    xa_air_r1_ucnt_u(Blocks, B, Nb, -1, nil, 0, 0, nil, nil, Ucnt, #{}, BuseM).
 
 %% Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).
 %% NOTE: `ult-m` is used strictly to prove `0 <= var < 2^56` (no 64-bit signed overflow on small `+k`), NEVER as an object bound!

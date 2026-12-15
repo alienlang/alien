@@ -1328,26 +1328,37 @@ def xa_air_ra_lx_fits_all_p(occ, rs):
 # First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
 # whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
 # none.
-def xa_air_ra_lx_reloc_pick(cands, q, v, vrs, vcm, active, pm, used, used_only):
+# Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+# When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
+def xa_air_ra_lx_reloc_pick(cands, q: int, vs: int, vrs, vcm: int, active, pm, used: int, used_only, best_u: int) -> int:
     if (cands is None):
-        return -1
+        return best_u
     else:
         r = head(cands)
-        if ((not al_num_eq(r, q)) and
-            al_num_eq((vcm & al_wrap((1 << (r & 63)))), 0) and
-            ((not al_truthy(used_only)) or (not al_num_eq((used & al_wrap((1 << (r & 63)))), 0))) and
-            (al_vec_ref(pm, r) < v[2]) and
-            al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs))):
-            return r
+        bit = al_wrap((1 << (r & 63)))
+        if (al_num_eq(r, q) or (not al_num_eq((vcm & bit), 0))):
+            return xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
         else:
-            return xa_air_ra_lx_reloc_pick(tail(cands), q, v, vrs, vcm, active, pm, used, used_only)
+            is_u = al_bool((not al_num_eq((used & bit), 0)))
+            if al_truthy(is_u):
+                if ((al_vec_ref(pm, r) < vs) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs))):
+                    return r
+                else:
+                    return xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
+            elif (al_truthy(used_only) or (best_u >= 0)):
+                return xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
+            elif ((al_vec_ref(pm, r) < vs) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs))):
+                return xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, r)
+            else:
+                return xa_air_ra_lx_reloc_pick(tail(cands), q, vs, vrs, vcm, active, pm, used, used_only, best_u)
 
 # Read-only relocation target search taking `active` and `pm` directly.
 # local
-def xa_air_ra_lx_reloc_target_u(ent, q, cx, active, pm, used: int) -> int:
+def xa_air_ra_lx_reloc_target_u(ent, q: int, cx, active, pm, used: int) -> int:
     v = tail(tail(ent))
+    vs = v[2]
     code = xa_air_ra_lx_cand_code(v, cx[3])
-    if ((code is None) or (v[2] < 0)):
+    if ((code is None) or (vs < 0)):
         return -1
     else:
         vc = al_vec_ref(cx[6], code)
@@ -1357,11 +1368,7 @@ def xa_air_ra_lx_reloc_target_u(ent, q, cx, active, pm, used: int) -> int:
             if (al_num_eq(code, 1) and (xa_air_ra_iv_class(v) in cx[13]))
             else xa_air_ra_lx_clob_mask(v, cx)
         )
-        r = xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, True)
-        if (r >= 0):
-            return r
-        else:
-            return xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, None)
+        return xa_air_ra_lx_reloc_pick(vc, q, vs, vrs, vcm, active, pm, used, None, -1)
 
 # Read-only relocation search returning `(list q ent r)` or nil (no mutation of `active` or `loc-map`).
 # local

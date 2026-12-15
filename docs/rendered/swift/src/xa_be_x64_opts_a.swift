@@ -90,7 +90,7 @@ func xaBeX64LvGet(_ liveIn: Any?, _ bid: Any?) -> Any? {
 /// Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
 /// reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
 /// dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
-func xaBeX64LvStep(_ ins: Any?, _ live: Any?, _ lblToBid: Any?, _ liveInM: Any?, _ callArityM: Any?, _ retMask: Any?) -> Any? {
+func xaBeX64LvStep(_ ins: Any?, _ live: Int64, _ lblToBid: Any?, _ liveInM: Any?, _ callArityM: Any?, _ retMask: Int64) -> Int64 {
     let op = ins.0
     switch op {
     case 0, 51, 191, 267, 75, 186:
@@ -241,7 +241,7 @@ func xaBeX64LvStep(_ ins: Any?, _ live: Any?, _ lblToBid: Any?, _ liveInM: Any?,
 
 /// Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 /// Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Any?, _ k: Any?, _ callArityM: Any?) -> Any? {
+func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Int64, _ k: Int64, _ callArityM: Any?) -> Any? {
     if revBody == nil {
         return u | (k << 17)
     } else {
@@ -393,14 +393,15 @@ func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Any?, _ k: Any?, _ callArityM: Any?) 
 /// inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 /// tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
 // !unique: lblMap: !map
-func xaBeX64LvSplit(_ xs: Any?, _ refM: Any?, _ coldFirst: Any?, _ bid: Any?, _ curLbls: Any?, _ curRev: Any?, _ curJcc: Any?, _ mvP: Any?, _ blksAcc: Any?, _ lblMap: [AnyHashable: Any]) -> Any? {
+func xaBeX64LvSplit(_ xs: Any?, _ refM: Any?, _ coldFirst: Any?, _ bid: Int64, _ curLbls: Any?, _ curRev: Any?, _ curJcc: Any?, _ mvP: Any?, _ blksAcc: Any?, _ lblMap: [AnyHashable: Any]) -> Any? {
     if xs == nil {
         let bFinal = ((curLbls == nil && curRev == nil) ? blksAcc : ([bid, reverse(curLbls), curRev, nil, curJcc], blksAcc))
         return [reverse(bFinal), lblMap, mvP]
     } else {
         let ins = xs.0
         let op = ins.0
-        if op == 0 {
+        switch op {
+        case 0:
             let lbl = nth(1, ins)
             if (refM != nil &&
                 xaBeX64PeepLocalLblP(lbl) != nil &&
@@ -435,7 +436,7 @@ func xaBeX64LvSplit(_ xs: Any?, _ refM: Any?, _ coldFirst: Any?, _ bid: Any?, _ 
                     lblMap.merging([lbl: nbid]) { _, new in new }
                 )
             }
-        } else if (op == 7 || op == 8 || op == 21 || op == 60) {
+        case 7, 8, 21, 60:
             let nbid = bid + 1
             return xaBeX64LvSplit(
                 xs.1,
@@ -449,13 +450,16 @@ func xaBeX64LvSplit(_ xs: Any?, _ refM: Any?, _ coldFirst: Any?, _ bid: Any?, _ 
                 ([bid, reverse(curLbls), (ins, curRev), nil, curJcc], blksAcc),
                 lblMap
             )
-        } else if (op == 5 || op == 6) {
+        case 5, 6:
             return xaBeX64LvSplit(xs.1, refM, coldFirst, bid, curLbls, (ins, curRev), true, mvP, blksAcc, lblMap)
-        } else {
-            let mv1 = (mvP != nil ||
-                (op == 71 && (nth(1, ins) == 216 || nth(1, ins) == 224)) ||
-                (op == 70 && nth(2, ins) == 224))
+        case 71:
+            let mv1 = (mvP != nil || nth(1, ins) == 216 || nth(1, ins) == 224)
             return xaBeX64LvSplit(xs.1, refM, coldFirst, bid, curLbls, (ins, curRev), curJcc, mv1, blksAcc, lblMap)
+        case 70:
+            let mv1 = (mvP != nil || nth(2, ins) == 224)
+            return xaBeX64LvSplit(xs.1, refM, coldFirst, bid, curLbls, (ins, curRev), curJcc, mv1, blksAcc, lblMap)
+        default:
+            return xaBeX64LvSplit(xs.1, refM, coldFirst, bid, curLbls, (ins, curRev), curJcc, mvP, blksAcc, lblMap)
         }
     }
 }

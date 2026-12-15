@@ -2750,16 +2750,20 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Shl3Bad, A
                     false -> nil
                 end
             end,
-            PtrM0 = xa_air_opt_dp_bind_ref_inst(D0, Op, Args, RefSrc, PtrM0a, Valtbl),
+            PtrM0 = case (RefSrc =:= nil orelse RefSrc =:= []) of
+                true -> PtrM0a;
+                false -> xa_air_opt_dp_bind_ref_inst(D0, Op, Args, RefSrc, PtrM0a, Valtbl)
+            end,
             AddM0 = case ((not al_truthy(HasAdd)) orelse al_truthy(KeepAdd)) of
                 true -> AddM;
                 false -> xa_air_opt_dp_keep_vl(AddM)
             end,
-            Srng1 = case (al_truthy(One) andalso (Dty =:= "i64")) of
+            IsI64 = case al_truthy(One) of true -> (Dty =:= "i64"); false -> nil end,
+            Srng1 = case al_truthy(IsI64) of
                 true -> xa_air_opt_l_dp_srng_inst(D0, Op, Args, Valtbl, Srng);
                 false -> Srng
             end,
-            DpEx = case (al_truthy(One) andalso (Dty =:= "i64")) of
+            DpEx = case al_truthy(IsI64) of
                 true -> xa_air_opt_dp_track_i64(D0, Op, Args, Valtbl, PtrM0, Srng1);
                 false -> nil
             end,
@@ -2767,7 +2771,7 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Shl3Bad, A
                 true -> PtrM0;
                 false -> al_car(DpEx)
             end,
-            PtrM1 = case al_truthy(One) of
+            PtrM1 = case (al_truthy(IsI64) orelse (al_truthy(One) andalso (Dty =:= "val") andalso (Op =:= "l.fix.word"))) of
                 true -> xa_air_opt_dp_track_rel(D0, Dty, Op, Args, Valtbl, PtrM1a);
                 false -> PtrM1a
             end,
@@ -2775,7 +2779,12 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Blocks, Shl3Bad, A
                 true -> Srng1;
                 false -> al_cdr(DpEx)
             end,
-            Fsub = xa_air_opt_dp_fast_sub(One, Op, Dty, Args, Facts, Attrs, Valtbl, PtrM1, AddM0),
+            Fsub = case (al_truthy(IsI64) andalso
+                (Facts =:= nil orelse Facts =:= []) andalso
+                (Attrs =:= nil orelse Attrs =:= [])) of
+                true -> xa_air_opt_dp_fast_sub(One, Op, Dty, Args, Facts, Attrs, Valtbl, PtrM1, AddM0);
+                false -> nil
+            end,
             KeepAcc = case al_truthy(Chg) of
                 true -> al_cons(Ins, Acc);
                 false -> case al_truthy(SubChg) of
