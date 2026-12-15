@@ -76,7 +76,7 @@
     "size.app_ml_retrieval_a64.bytes": 467296,
     "size.app_ml_retrieval_a64.data": 89568,
     "size.app_ml_retrieval_a64.text": 377728,
-    "size.app_ml_retrieval_wasm32.bytes": 352935,
+    "size.app_ml_retrieval_wasm32.bytes": 352933,
     "size.app_ml_retrieval_x64.bss": 68808,
     "size.app_ml_retrieval_x64.bytes": 770696,
     "size.app_ml_retrieval_x64.data": 86664,
