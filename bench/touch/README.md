@@ -1,0 +1,60 @@
+# AlienTouch clean compilation benchmarks
+
+[Results](results_clean_aot_compile.json) and [native codegen guide](../../docs/TOUCH-NATIVE-CODEGEN.md#clean-aot-compile-time-zero-hot-reload-and-real-app-stripped-binary-sizes).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/touch-clean-aot-dark.svg">
+  <img src="../../docs/assets/bench/touch-clean-aot-light.svg" alt="Raw bytes for linked, stripped AlienPic iOS release executables built with direct ARM64, C11, and generated SwiftUI" width="390">
+</picture>
+
+These measurements use public repository apps: the multi-screen [AlienPic](../../examples/alienpic/alienpic.aln), the 10,000-row [PulseFeed](../../examples/touch/pulse_feed.aln), and five [engine workloads](workloads/). The generated backends use the same app source. The handwritten comparators are separate: PulseFeed covers the same feed scenario; the compact AlienPic Compose comparator does not reproduce the full multi-screen app.
+
+## What the rows measure
+
+- **Alien Direct ARM64:** A fresh `.aln` to target `.o` compiler process. The iOS UIKit link rows separately measure object emission and linking against a prebuilt engine. Full-build rows rebuild the engine too.
+- **C11:** Alien-to-C lowering plus Clang compile and link, with separate prebuilt-engine and from-scratch rows.
+- **Swift 6:** Alien-to-Swift generation and downstream `swiftc` compilation are timed separately. Linux output is a headless ELF; `iphoneos` output is a SwiftUI Mach-O, not an `.app` bundle.
+- **Kotlin:** Alien-to-Kotlin generation is separate from `kotlinc` and `d8`. A headless JAR or DEX is not an APK. Compose packaging, with R8 for release, is measured separately.
+- **Size:** Raw bytes, native `.text` or `__TEXT,__text` bytes when applicable, and gzip level 9. APK and `classes.dex` are reported separately. Demo assets are excluded. The named artifact and gzip implementation affect the archived gzip measurements; the new runner omits filename and timestamp metadata with `gzip -9 -n`.
+
+The ejected AlienPic projects contain 10,095 SwiftUI source lines and 10,703 Compose source lines versus 737 shared Alien source lines. For PulseFeed those counts are 6,563 SwiftUI, 6,920 Compose, and 16 Alien. These are physical lines, including generated runtime and entry points. They exclude build manifests and do not estimate how much handwritten Swift or Kotlin a developer would need.
+
+Object-only builds do less work than executable and APK builds. Do not interpret ratios between them as end-to-end build speedups. Likewise, C11 and direct ARM64 UIKit binaries include a statically linked Touch engine, whereas the handwritten SwiftUI binary links OS frameworks. The linked PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose footprint reductions are `Active WIP`.
+
+## Reproduce
+
+From the repository root, build `build/alien` and `build/alien-run`. On Linux, install Clang, Swift 6, Kotlin 2.1.21, JDK 21, and Android SDK 35 with build-tools 35.0.0. Put `$JAVA_HOME/bin` first on `PATH`. Set `SWIFTC`, `KOTLINC`, `KT_STDLIB`, `ANDROID_SDK_ROOT`, and `GRADLE` as needed for your installation. For Gradle, install Gradle 8.11.1 and populate its dependency cache before timing; the benchmark runs offline. Counter runs require working Linux `perf` access. The `--self-check` mode exercises parser regressions without a mobile SDK.
+
+```sh
+work=$(mktemp -d)
+bench=bench/touch/bench_clean_aot_compile.aln
+./build/alien-run --lib-dir lib "$bench" --mode linux --skip-gradle --work "$work/wall" --out "$work/linux-wall.json"
+./build/alien-run --lib-dir lib "$bench" --mode linux-perf --work "$work/perf" --out "$work/linux-perf.json"
+./build/alien-run --lib-dir lib "$bench" --mode linux-gradle --work "$work/android" --out "$work/linux-gradle.json"
+```
+
+On Apple Silicon with full Xcode and the `iphoneos` SDK, run `macos-ios` with `--bin-dir` pointing at native macOS builds of `emit_arm64`, `emit_aot`, and `emit_swift`. Use `--workload pulse_feed --quick` for a smoke test, not a benchmark result. For wall measurements, use an otherwise idle machine and report the host and affinity settings. The runner keeps OS and downloaded dependency caches warm while deleting previous build outputs. It measures counters in separate runs from wall time. With the current sample counts (`n <= 15`), nearest-rank `p95` is the maximum observed sample, not a stable estimate of tail latency. In the archived Gradle rows (`runs=3` wall, `runs=2` perf), `iqr_us` equals the full 3-sample range and `insns_u_median` is the arithmetic mean of 2 runs.
+
+After copying the complete `macos-ios` output to `$work/macos-ios.json`, combine the four outputs with the [checked merger](merge_clean_aot_compile.aln):
+
+```sh
+./build/alien-run --lib-dir lib --strict-types bench/touch/merge_clean_aot_compile.aln \
+  --linux "$work/linux-wall.json" --linux-perf "$work/linux-perf.json" \
+  --linux-gradle "$work/linux-gradle.json" --macos-ios "$work/macos-ios.json" \
+  --out "$work/results_clean_aot_compile.json"
+```
+
+Repeat a mode flag to supply per-workload input shards. The merger rejects missing workloads, duplicate records, inconsistent instruction or byte counts, and iOS release rows without a check on the exact timed link. `--allow-legacy` is only for inspecting older data. It warns about provenance differences and omits any unsupported iOS symbol-audit claim.
+
+The JSON records an archived platform snapshot. In particular, the old Linux C11 wall runs and AOT-only instruction runs use different core source sets. The previously recorded Compose runs did not force Kotlin into the Gradle process, and the archived iOS symbol check did not verify the exact binary later stripped and sized. Do not treat those rows as a fresh run of the current runner or as evidence that those checks passed.
+
+To regenerate the size charts from the results, run [`gen_clean_aot_chart.aln`](gen_clean_aot_chart.aln) with `./build/alien-run --lib-dir lib`. The benchmark-doc updater also refreshes and checks both themes.
+
+## One-line edit probe
+
+The separate [edit probe](bench_clean_aot_edit.aln) runs on Linux with JDK 21 and a warm Android dependency cache. It compares the same source edit in AlienPic and PulseFeed. The C11 test checks that the AMDP delta reconstructs the edited AMBC byte for byte and that the reloaded app emits the new text without a state reset. The Kotlin test times a one-file edit to the generated source in an already-built Gradle project. It checks the compiler report, runs a JVM rendering check, and inspects the rebuilt debug APK. Kotlin project generation is measured separately. These are headless or build-stage checks, not device installation or UI-reconciliation timings.
+
+```sh
+./build/alien --lib-dir lib -O2 --file bench/touch/bench_clean_aot_edit.aln --bin "$work/bench_clean_aot_edit"
+"$work/bench_clean_aot_edit" --workload pulse_feed --reps 5 --out "$work/edit-probe.json"
+```

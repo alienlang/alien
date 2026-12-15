@@ -1008,6 +1008,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-4-light.svg"><img src="assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
+- **AlienTouch clean compilation and stripped sizes:** The [native codegen benchmark](../bench/touch/README.md) measures AlienPic and PulseFeed across direct ARM64, C11, Swift, and Kotlin. It separates object emission from executable and APK builds, and Linux instruction counts from wall-clock runs.
 - **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite:**
   - **1-line `AMDP v1` live push:** **5.58 ms** iOS (`176 B` delta vs `1.48 s` warm SwiftUI rebuild+install+launch / `0.77 s` warm `swiftc`, **266x**) / **1.28 ms** Android (`104 B` delta vs `5.91 s` Android SDK rebuild+install+launch, **4,613x**).
   - **10K scroll (p50 / max):** **208.6 us** p50 / **2.72 ms** max iOS (**0.00%** 120 Hz jank) / **452.5 us** p50 Android.
