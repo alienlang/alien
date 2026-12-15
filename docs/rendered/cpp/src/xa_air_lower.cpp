@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 239 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -502,9 +502,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; bool first = true;
+    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }
+    return out;
+  } else { (void)xs; (void)sep; return {}; }
+}
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
+}
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
@@ -4582,315 +4594,117 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
 }
 
 /// Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
-[[nodiscard]] AlVal xa_air_l_rt_builtin_lo(auto hn) {
-  if (al_equal(hn, "len")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_len", nullptr);
-  } else if (al_equal(hn, "length")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_length", nullptr);
-  } else if (al_equal(hn, "at")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_at", nullptr);
-  } else if (al_equal(hn, "elt")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_elt", nullptr);
-  } else if (al_equal(hn, "append")) {
-    return al_list(int64_t{0}, int64_t{-1}, "rt_b_append", nullptr);
-  } else if (al_equal(hn, "assoc")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_assoc", nullptr);
-  } else if (al_equal(hn, "del")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_map_del", nullptr);
-  } else if (al_equal(hn, "has")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_map_has", nullptr);
-  } else if (al_equal(hn, "apply")) {
-    return al_list(int64_t{2}, int64_t{-1}, "rt_b_apply", "dyn");
-  } else if (al_equal(hn, "funcall")) {
-    return al_list(int64_t{1}, int64_t{-1}, "rt_b_funcall", "dyn");
-  } else if (al_equal(hn, "char-code")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_char_code", nullptr);
-  } else if (al_equal(hn, "int")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_int", nullptr);
-  } else if (al_equal(hn, "f64")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64", nullptr);
-  } else if (al_equal(hn, "f64->int")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64_to_int", nullptr);
-  } else if (al_equal(hn, "f64->str")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64_to_str", nullptr);
-  } else if (al_equal(hn, "f64+")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_add", nullptr);
-  } else if (al_equal(hn, "f64-")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_sub", nullptr);
-  } else if (al_equal(hn, "f64*")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_mul", nullptr);
-  } else if (al_equal(hn, "f64/")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_div", nullptr);
-  } else if (al_equal(hn, "f64sqrt")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64_sqrt", nullptr);
-  } else if (al_equal(hn, "f64-floor")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64_floor", nullptr);
-  } else if (al_equal(hn, "f64-ceil")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64_ceil", nullptr);
-  } else if (al_equal(hn, "f64-trunc")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64_trunc", nullptr);
-  } else if (al_equal(hn, "f64<")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_lt", nullptr);
-  } else if (al_equal(hn, "f64>")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_gt", nullptr);
-  } else if (al_equal(hn, "f64=")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_f64_eq", nullptr);
-  } else if (al_equal(hn, "format-sexp")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_format_sexp", nullptr);
-  } else if (al_equal(hn, "ffi-ptr-add")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_ptr_add", "ffi");
-  } else if (al_equal(hn, "ffi-read-bytes")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_bytes", "ffi");
-  } else if (al_equal(hn, "ffi-write-bytes")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_bytes", "ffi");
-  } else if (al_equal(hn, "ffi-read-str")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_str", "ffi");
-  } else if (al_equal(hn, "ffi-read-cstr")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_cstr", "ffi");
-  } else if (al_equal(hn, "ffi-read-i64")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i64", "ffi");
-  } else if (al_equal(hn, "ffi-read-i64-fx")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i64_fx", "ffi");
-  } else if (al_equal(hn, "ffi-write-i64")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_i64", "ffi");
-  } else if (al_equal(hn, "ffi-read-i32")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i32", "ffi");
-  } else if (al_equal(hn, "ffi-read-u32")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_u32", "ffi");
-  } else if (al_equal(hn, "ffi-write-i32")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_i32", "ffi");
-  } else if (al_equal(hn, "ffi-read-f64")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_f64", "ffi");
-  } else if (al_equal(hn, "ffi-write-f64")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_f64", "ffi");
-  } else if (al_equal(hn, "ffi-read-f32")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_f32", "ffi");
-  } else if (al_equal(hn, "ffi-write-f32")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_f32", "ffi");
-  } else if (al_equal(hn, "ffi-read-u32-be")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_u32_be", "ffi");
-  } else if (al_equal(hn, "ffi-write-u32-be")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_u32_be", "ffi");
-  } else if (al_equal(hn, "ffi-read-u64-be")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_u64_be", "ffi");
-  } else if (al_equal(hn, "ffi-write-u64-be")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_u64_be", "ffi");
-  } else if (al_equal(hn, "ffi-alloc-buf")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_alloc_buf", "ffi");
-  } else if (al_equal(hn, "ffi-free-buf")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_free_buf", "ffi");
-  } else if (al_equal(hn, "ffi-state-get")) {
-    return al_list(int64_t{0}, int64_t{0}, "rt_ffi_state_get", "ffi");
-  } else if (al_equal(hn, "ffi-state-set")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_state_set", "ffi");
-  } else if (al_equal(hn, "ffi-handle-new")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_new", "ffi");
-  } else if (al_equal(hn, "ffi-handle-get")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_get", "ffi");
-  } else if (al_equal(hn, "ffi-handle-set")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_handle_set", "ffi");
-  } else if (al_equal(hn, "ffi-handle-take")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_take", "ffi");
-  } else if (al_equal(hn, "ffi-handle-put")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_handle_put", "ffi");
-  } else if (al_equal(hn, "ffi-handle-poison")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_poison", "ffi");
-  } else if (al_equal(hn, "ffi-handle-free")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_free", "ffi");
-  } else if (al_equal(hn, "ffi-handle-valid-p")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_valid_p", "ffi");
-  } else if (al_equal(hn, "ffi-secret-alloc")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_secret_alloc", "ffi");
-  } else if (al_equal(hn, "ffi-zeroize!")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_zeroize", "ffi");
-  } else if (al_equal(hn, "ffi-read-u8")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_u8", "ffi");
-  } else if (al_equal(hn, "ffi-write-u8")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_u8", "ffi");
-  } else if (al_equal(hn, "ffi-memcpy")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_memcpy", "ffi");
-  } else if (al_equal(hn, "ffi-memset")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_memset", "ffi");
-  } else if (al_equal(hn, "ffi-find-json-special")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_find_json_special", "ffi");
-  } else if (al_equal(hn, "ffi-skip-json-ws")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_skip_json_ws", "ffi");
-  } else if (al_equal(hn, "ffi-span-eq")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_span_eq", "ffi");
-  } else if (al_equal(hn, "ffi-copy-at")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_copy_at", "ffi");
-  } else if (al_equal(hn, "ffi-scan-copy-json-str")) {
-    return al_list(int64_t{6}, int64_t{6}, "rt_ffi_scan_copy_json_str", "ffi");
-  } else if (al_equal(hn, "ffi-parse-i64-to")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_parse_i64_to", "ffi");
-  } else if (al_equal(hn, "ffi-parse-f64-to")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_parse_f64_to", "ffi");
-  } else if (al_equal(hn, "ffi-memeq")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_memeq", "ffi");
-  } else if (al_equal(hn, "ffi-read-leb128-to")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_read_leb128_to", "ffi");
-  } else if (al_equal(hn, "ffi-read-zigzag-to")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_read_zigzag_to", "ffi");
-  } else if (al_equal(hn, "ffi-read-zigzag-array")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_read_zigzag_array", "ffi");
-  } else if (al_equal(hn, "ffi-write-leb128")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_ffi_write_leb128", "ffi");
-  } else if (al_equal(hn, "ffi-write-zigzag")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_ffi_write_zigzag", "ffi");
-  } else if (al_equal(hn, "ffi-write-i64-dec")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_ffi_write_i64_dec", "ffi");
-  } else if (al_equal(hn, "ffi-write-zigzag-from")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_write_zigzag_from", "ffi");
-  } else if (al_equal(hn, "ffi-write-zigzag-array")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_ffi_write_zigzag_array", "ffi");
-  } else if (al_equal(hn, "ffi-f64-dot-ptr")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_f64_dot_ptr", "ffi");
-  } else if (al_equal(hn, "ffi-f64-dot-norm-ptr")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_f64_dot_norm_ptr", "ffi");
-  } else if (al_equal(hn, "ffi-read-f64-vec")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_f64_vec", "ffi");
-  } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_read_f64_vec_into", "ffi");
-  } else if (al_equal(hn, "ffi-write-f64-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_f64_vec", "ffi");
-  } else if (al_equal(hn, "ffi-read-i64-vec")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i64_vec", "ffi");
-  } else if (al_equal(hn, "ffi-write-i64-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_i64_vec", "ffi");
-  } else if (al_equal(hn, "ffi-read-i32-vec")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_read_i32_vec", "ffi");
-  } else if (al_equal(hn, "ffi-read-i32-vec-into!")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_read_i32_vec_into", "ffi");
-  } else if (al_equal(hn, "ffi-write-i32-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_write_i32_vec", "ffi");
-  } else if (al_equal(hn, "ffi-read-bytes-into!")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_read_bytes_into", "ffi");
-  } else if (al_equal(hn, "ffi-crc32c")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_crc32c", "ffi");
-  } else if (al_equal(hn, "ffi-xxh64")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_ffi_xxh64", "ffi");
-  } else if (al_equal(hn, "ffi-find-byte")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_ffi_find_byte", "ffi");
-  } else if (al_equal(hn, "cli-args")) {
-    return al_list(int64_t{0}, int64_t{0}, "rt_b_cli_args", "io");
-  } else if (al_equal(hn, "append-file")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_append_file", "fs-rw");
-  } else if (al_equal(hn, "fd-open")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_open", "fs-rw");
-  } else if (al_equal(hn, "fd-close")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_close", "fs-rw");
-  } else if (al_equal(hn, "fd-size")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_size", "fs-ro");
-  } else if (al_equal(hn, "fd-pread")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_pread", "fs-ro");
-  } else if (al_equal(hn, "fd-pwrite")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_pwrite", "fs-rw");
-  } else if (al_equal(hn, "fd-write-append")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_fd_write_append", "fs-rw");
-  } else if (al_equal(hn, "fd-pread-u8")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_pread_u8", "fs-ro");
-  } else if (al_equal(hn, "fd-pwrite-u8")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_b_fd_pwrite_u8", "fs-rw");
-  } else if (al_equal(hn, "fd-pwrite-u8-slice")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_b_fd_pwrite_u8", "fs-rw");
-  } else if (al_equal(hn, "crc32c-u8-vec")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32c_u8_vec", nullptr);
-  } else if (al_equal(hn, "crc32c-str")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32c_str", nullptr);
-  } else if (al_equal(hn, "crc32-ieee-u8-vec")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32_ieee_u8_vec", nullptr);
-  } else if (al_equal(hn, "crc32-ieee-str")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_crc32_ieee_str", nullptr);
-  } else if (al_equal(hn, "adler32-update")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_adler32_update", nullptr);
-  } else if (al_equal(hn, "adler32-combine")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_adler32_combine", nullptr);
-  } else if (al_equal(hn, "fd-fdatasync")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_fdatasync", "fs-rw");
-  } else if (al_equal(hn, "fd-ftruncate")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_fd_ftruncate", "fs-rw");
-  } else if (al_equal(hn, "fd-fallocate")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_fallocate", "fs-rw");
-  } else if (al_equal(hn, "fd-fallocate-keep-size")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_fallocate_keep_size", "fs-rw");
-  } else if (al_equal(hn, "fd-fsync-dir")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_fsync_dir", "fs-rw");
-  } else if (al_equal(hn, "fd-flock")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_fd_flock", "fs-rw");
-  } else if (al_equal(hn, "fd-mmap-ro")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_mmap_ro", "fs-ro");
-  } else if (al_equal(hn, "fd-munmap")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_munmap", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-len")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_fd_mmap_len", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-read-u8")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_mmap_read_u8", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-read-i64")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_fd_mmap_read_i64", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-read-i64-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_mmap_read_i64_vec", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-read-f64-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_mmap_read_f64_vec", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-read-i32-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_mmap_read_i32_vec", "fs-ro");
-  } else if (al_equal(hn, "fd-mmap-read-f32-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_fd_mmap_read_f32_vec", "fs-ro");
-  } else if (al_equal(hn, "bytes-crc32c")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_bytes_crc32c", nullptr);
-  } else if (al_equal(hn, "bytes-to-i64-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_bytes_to_i64_vec", nullptr);
-  } else if (al_equal(hn, "bytes-to-f64-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_bytes_to_f64_vec", nullptr);
-  } else if (al_equal(hn, "bytes-to-i32-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_bytes_to_i32_vec", nullptr);
-  } else if (al_equal(hn, "bytes-to-f32-vec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_bytes_to_f32_vec", nullptr);
-  } else if (al_equal(hn, "bytes-from-tvec")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_bytes_from_tvec", nullptr);
-  } else if (al_equal(hn, "i32-vec-filter-range")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_b_i32_vec_filter_range", nullptr);
-  } else if (al_equal(hn, "f64-vec-filter-sel")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_b_f64_vec_filter_sel", nullptr);
-  } else if (al_equal(hn, "i32-vec-hist")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_i32_vec_hist", nullptr);
-  } else if (al_equal(hn, "f64-vec-scatter-add")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_b_f64_vec_scatter_add", nullptr);
-  } else if (al_equal(hn, "i64-vec-radix-part8")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_i64_vec_radix_part8", nullptr);
-  } else if (al_equal(hn, "i32-vec-pack-cond")) {
-    return al_list(int64_t{7}, int64_t{7}, "rt_b_i32_vec_pack_cond", nullptr);
-  } else if (al_equal(hn, "i64-vec-count-distinct-sel")) {
-    return al_list(int64_t{2}, int64_t{2}, "rt_b_i64_vec_count_distinct_sel", nullptr);
-  } else if (al_equal(hn, "i64-vec-hash-sum")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_i64_vec_hash_sum", nullptr);
-  } else if (al_equal(hn, "f64-vec-mul-add1")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_f64_vec_mul_add1", nullptr);
-  } else if (al_equal(hn, "f64-vec-scatter-add2")) {
-    return al_list(int64_t{6}, int64_t{6}, "rt_b_f64_vec_scatter_add2", nullptr);
-  } else if (al_equal(hn, "i32-vec-filter-sel")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_i32_vec_filter_sel", nullptr);
-  } else if (al_equal(hn, "f64-vec-dot-sel")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_b_f64_vec_dot_sel", nullptr);
-  } else if (al_equal(hn, "i32-vec-mask-range")) {
-    return al_list(int64_t{5}, int64_t{5}, "rt_b_i32_vec_mask_range", nullptr);
-  } else if (al_equal(hn, "f64-vec-mask-filter")) {
-    return al_list(int64_t{6}, int64_t{6}, "rt_b_f64_vec_mask_filter", nullptr);
-  } else if (al_equal(hn, "f64-vec-mask-dot")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_b_f64_vec_mask_dot", nullptr);
-  } else if (al_equal(hn, "__xa_b_f64")) {
-    return al_list(int64_t{1}, int64_t{1}, "rt_b_f64", nullptr);
-  } else if (al_equal(hn, "__xa_slice_chk")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_slice_chk", nullptr);
-  } else if (al_equal(hn, "__xa_str_range_to_str")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_str_range_to_str", nullptr);
-  } else if (al_equal(hn, "__xa_str_range_to_sym")) {
-    return al_list(int64_t{3}, int64_t{3}, "rt_str_range_to_sym", nullptr);
-  } else if (al_equal(hn, "__xa_map_get_str_range")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_map_get_str_range", nullptr);
-  } else if (al_equal(hn, "__xa_str_range_eq")) {
-    return al_list(int64_t{4}, int64_t{4}, "rt_str_range_eq", nullptr);
+[[nodiscard]] AlVal xa_bi_stem_u(std::string s, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return al_string_join(al_reverse(acc), "");
   } else {
+    const auto c = al_at(s, i);
+    if ((c == int64_t{45}) &&
+      (al_fx_add(i, int64_t{1}) < n) &&
+      (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{62})) {
+      return xa_bi_stem_u(s, al_fx_add(i, int64_t{2}), n, al_cons("_to_", acc));
+    } else if (c == int64_t{45}) {
+      return xa_bi_stem_u(s, al_fx_add(i, int64_t{1}), n, al_cons("_", acc));
+    } else if (c == int64_t{33}) {
+      return xa_bi_stem_u(s, al_fx_add(i, int64_t{1}), n, acc);
+    } else if (c == int64_t{63}) {
+      return xa_bi_stem_u(s, al_fx_add(i, int64_t{1}), n, al_cons("_p", acc));
+    } else {
+      return xa_bi_stem_u(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_cons(al_sub(s, i, al_fx_add(i, int64_t{1})), acc)
+      );
+    }
+  }
+}
+
+[[nodiscard]] int64_t xa_bi_parse_int(std::string s, int64_t i, int64_t end, int64_t acc, int64_t neg) {
+  if (i >= end) {
+    if (neg == int64_t{1}) {
+      return al_fx_sub(int64_t{0}, acc);
+    } else {
+      return acc;
+    }
+  } else if (al_at(s, i) == int64_t{45}) {
+    return xa_bi_parse_int(s, al_fx_add(i, int64_t{1}), end, acc, int64_t{1});
+  } else {
+    return xa_bi_parse_int(
+      s,
+      al_fx_add(i, int64_t{1}),
+      end,
+      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48})),
+      neg
+    );
+  }
+}
+
+/// Table-driven AIR-L runtime builtin lookup (includes "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="
+/// "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr" "ffi-handle-new" "ffi-handle-get" "ffi-handle-set"
+/// "ffi-handle-take" "ffi-handle-put" "ffi-handle-poison" "ffi-handle-free" "ffi-handle-valid-p").
+[[nodiscard]] AlVal xa_air_l_rt_builtin_lo(auto hn) {
+  if ((!al_is_str(hn)) ||
+    (al_len(hn) == int64_t{0}) ||
+    (al_string_find(hn, " ", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(hn, ":", int64_t{0}) >= int64_t{0})) {
     return al_or(xa_air_l_rt_builtin_eb(hn), [&]() -> AlVal { return xa_air_l_w13_fp_builtin(hn); });
+  } else {
+    const auto tbl = " len:1 length:1 at:2 elt:2 append:0:-1:: assoc:2 del:2:2:rt_b_map_del: has:2:2:rt_b_map_has: apply:2:-1::dyn funcall:1:-1::dyn char-code:1 int:1 f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 ffi-ptr-add:2:F ffi-read-bytes:2:F ffi-write-bytes:3:F ffi-read-str:2:F ffi-read-cstr:2:F ffi-read-i64:2:F ffi-read-i64-fx:2:F ffi-write-i64:3:F ffi-read-i32:2:F ffi-read-u32:2:F ffi-write-i32:3:F ffi-read-f64:2:F ffi-write-f64:3:F ffi-read-f32:2:F ffi-write-f32:3:F ffi-read-u32-be:2:F ffi-write-u32-be:3:F ffi-read-u64-be:2:F ffi-write-u64-be:3:F ffi-alloc-buf:1:F ffi-free-buf:2:F ffi-state-get:0:F ffi-state-set:1:F ffi-handle-new:1:F ffi-handle-get:1:F ffi-handle-set:2:F ffi-handle-take:1:F ffi-handle-put:2:F ffi-handle-poison:1:F ffi-handle-free:1:F ffi-handle-valid-p:1:F ffi-secret-alloc:1:F ffi-zeroize!:2:F ffi-read-u8:2:F ffi-write-u8:3:F ffi-memcpy:3:F ffi-memset:3:F ffi-find-json-special:3:F ffi-skip-json-ws:3:F ffi-span-eq:3:F ffi-copy-at:5:F ffi-scan-copy-json-str:6:F ffi-parse-i64-to:5:F ffi-parse-f64-to:5:F ffi-memeq:5:F ffi-read-leb128-to:5:F ffi-read-zigzag-to:5:F ffi-read-zigzag-array:5:F ffi-write-leb128:4:F ffi-write-zigzag:4:F ffi-write-i64-dec:4:F ffi-write-zigzag-from:5:F ffi-write-zigzag-array:5:F ffi-f64-dot-ptr:3:F ffi-f64-dot-norm-ptr:3:F ffi-read-f64-vec:2:F ffi-read-f64-vec-into!:3:F ffi-write-f64-vec:3:F ffi-read-i64-vec:2:F ffi-write-i64-vec:3:F ffi-read-i32-vec:2:F ffi-read-i32-vec-into!:3:F ffi-write-i32-vec:3:F ffi-read-bytes-into!:3:F ffi-crc32c:2:F ffi-xxh64:3:F ffi-find-byte:4:F cli-args:0:0::io append-file:2:2::fs-rw fd-open:3:3::fs-rw fd-close:1:1::fs-rw fd-size:1:1::fs-ro fd-pread:3:3::fs-ro fd-pwrite:3:3::fs-rw fd-write-append:2:2::fs-rw fd-pread-u8:3:3::fs-ro fd-pwrite-u8:5:5::fs-rw fd-pwrite-u8-slice:5:5:rt_b_fd_pwrite_u8:fs-rw crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 adler32-combine:3 fd-fdatasync:1:1::fs-rw fd-ftruncate:2:2::fs-rw fd-fallocate:3:3::fs-rw fd-fallocate-keep-size:3:3::fs-rw fd-fsync-dir:1:1::fs-rw fd-flock:2:2::fs-rw fd-mmap-ro:3:3::fs-ro fd-munmap:1:1::fs-ro fd-mmap-len:1:1::fs-ro fd-mmap-read-u8:3:3::fs-ro fd-mmap-read-i64:2:2::fs-ro fd-mmap-read-i64-vec:3:3::fs-ro fd-mmap-read-f64-vec:3:3::fs-ro fd-mmap-read-i32-vec:3:3::fs-ro fd-mmap-read-f32-vec:3:3::fs-ro bytes-crc32c:3 bytes-to-i64-vec:3 bytes-to-f64-vec:3 bytes-to-i32-vec:3 bytes-to-f32-vec:3 bytes-from-tvec:3 i32-vec-filter-range:5 f64-vec-filter-sel:5 i32-vec-hist:4 f64-vec-scatter-add:5 i64-vec-radix-part8:4 i32-vec-pack-cond:7 i64-vec-count-distinct-sel:2 i64-vec-hash-sum:4 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 i32-vec-filter-sel:4 f64-vec-dot-sel:3 i32-vec-mask-range:5 f64-vec-mask-filter:6 f64-vec-mask-dot:4 __xa_b_f64:1:1:rt_b_f64: __xa_slice_chk:3:3:rt_slice_chk: __xa_str_range_to_str:3:3:rt_str_range_to_str: __xa_str_range_to_sym:3:3:rt_str_range_to_sym: __xa_map_get_str_range:4:4:rt_map_get_str_range: __xa_str_range_eq:4:4:rt_str_range_eq: ";
+    const auto pat = al_cat(" ", al_cat(hn, ":"));
+    const auto pos = al_string_find(tbl, pat, int64_t{0});
+    if (pos < int64_t{0}) {
+      return al_or(xa_air_l_rt_builtin_eb(hn), [&]() -> AlVal { return xa_air_l_w13_fp_builtin(hn); });
+    } else {
+      const auto p0 = al_fx_add(pos, al_len(pat));
+      const auto sp = al_string_find(tbl, " ", p0);
+      const auto c1 = al_string_find(tbl, ":", p0);
+      if ((c1 < int64_t{0}) || (c1 > sp)) {
+        const auto ar = xa_bi_parse_int(tbl, p0, sp, int64_t{0}, int64_t{0});
+        return al_list(
+          ar,
+          ar,
+          al_cat("rt_b_", xa_bi_stem_u(al_narrow<std::string>(hn), int64_t{0}, al_len(hn), nullptr)),
+          nullptr
+        );
+      } else {
+        const auto lo = xa_bi_parse_int(tbl, p0, c1, int64_t{0}, int64_t{0});
+        const auto p1 = al_fx_add(c1, int64_t{1});
+        const auto c2 = al_string_find(tbl, ":", p1);
+        if ((c2 < int64_t{0}) || (c2 > sp)) {
+          return al_list(
+            lo,
+            lo,
+            al_cat("rt_ffi_", xa_bi_stem_u(al_narrow<std::string>(hn), int64_t{4}, al_len(hn), nullptr)),
+            "ffi"
+          );
+        } else {
+          const auto hi = xa_bi_parse_int(tbl, p1, c2, int64_t{0}, int64_t{0});
+          const auto p2 = al_fx_add(c2, int64_t{1});
+          const auto c3 = al_string_find(tbl, ":", p2);
+          const auto rt0 = al_sub(tbl, p2, c3);
+          const auto tg0 = al_sub(tbl, al_fx_add(c3, int64_t{1}), sp);
+          const auto is_ffi = (al_equal(tg0, "ffi") &&
+            (al_len(hn) >= int64_t{4}) &&
+            al_string_eq_at(hn, int64_t{0}, "ffi-"));
+          const auto rt = [&]() -> AlVal {
+            if (al_len(rt0) > int64_t{0}) {
+              return rt0;
+            } else if (al_truthy(is_ffi)) {
+              return al_cat("rt_ffi_", xa_bi_stem_u(al_narrow<std::string>(hn), int64_t{4}, al_len(hn), nullptr));
+            } else {
+              return al_cat("rt_b_", xa_bi_stem_u(al_narrow<std::string>(hn), int64_t{0}, al_len(hn), nullptr));
+            }
+          }();
+          return al_list(
+            lo,
+            hi,
+            rt,
+            al_if((al_len(tg0) == int64_t{0}), [&]() { return nullptr; }, [&]() { return tg0; })
+          );
+        }
+      }
+    }
   }
 }
 

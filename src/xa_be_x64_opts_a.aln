@@ -1127,7 +1127,7 @@
 ;; live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 ;; `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 ;; `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
-(def xa-be-x64-lv-rewrite-blk (rev-insts live out out-lives lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m)
+(def xa-be-x64-lv-rewrite-blk (rev-insts (live i64) out out-lives lbl-to-bid live-in-m call-arity-m (ret-mask i64) safe-slot-min nz-r local-slot-m)
   (if (null rev-insts)
     (xa-be-x64-lv-finish-blk nz-r out out-lives)
     (let* ((ins0 (car rev-insts))
