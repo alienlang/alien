@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 203 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1415,6 +1415,36 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return int64_t{-1};
   } else {
     return xa_kv_uint_loop(tbl, p0, int64_t{0});
+  }
+}
+
+/// Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+// local
+[[nodiscard]] AlVal xa_set_find(auto k, auto tbl, int64_t kl, int64_t tl, int64_t p) {
+  const auto i = al_string_find(tbl, k, p);
+  if (i < int64_t{0}) {
+    return nullptr;
+  } else if ((i > int64_t{0}) &&
+    (al_at(tbl, al_fx_sub(i, int64_t{1})) == int64_t{32}) &&
+    (al_fx_add(i, kl) < tl) &&
+    (al_at(tbl, al_fx_add(i, kl)) == int64_t{32})) {
+    return true;
+  } else {
+    return xa_set_find(k, tbl, kl, tl, al_fx_add(i, int64_t{1}));
+  }
+}
+
+/// Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+[[nodiscard]] AlVal xa_set_has(auto k, auto tbl) {
+  if (!al_is_str(k)) {
+    return nullptr;
+  } else {
+    const auto kl = al_len(k);
+    if ((kl == int64_t{0}) || (al_string_find(k, " ", int64_t{0}) >= int64_t{0})) {
+      return nullptr;
+    } else {
+      return xa_set_find(k, tbl, kl, al_len(tbl), int64_t{1});
+    }
   }
 }
 

@@ -415,38 +415,9 @@ func xaBorBindAliasList(pnames any, vars any, ld any, ad any, uid any, slot any)
 
 // Builtins that store an argument inside the container they build or update.
 func xaBorStoreCtorP(fname any) any {
-	return alAnd(
-		stringp(fname),
-		func() any {
-			return xaStrIn(
-				fname,
-				"cons",
-				"list",
-				"list*",
-				"vec",
-				"map",
-				"make-map",
-				"pvec",
-				"pvec-conj",
-				"pvec-set",
-				"append",
-				"put",
-				"map-put",
-				"vec-set",
-				"vec-set!",
-				"vec-push",
-				"vec-make",
-				"__xa_par_vec",
-				"make-vec",
-				"hash-set",
-				"send",
-				"spawn",
-				"atom",
-				"reset!",
-				"box",
-				"set-box!",
-			)
-		},
+	return xaSetHas(
+		fname,
+		" cons list list* vec map make-map pvec pvec-conj pvec-set append put map-put vec-set vec-set! vec-push vec-make __xa_par_vec make-vec hash-set send spawn atom reset! box set-box! ",
 	)
 }
 

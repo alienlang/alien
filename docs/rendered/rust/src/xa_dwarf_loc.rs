@@ -37,19 +37,7 @@ pub fn xa_dwl_param_name(p: Val) -> Val {
 /// already resolved there; a refinement keeps the base type at its head).
 pub fn xa_dwl_f64_type_p(ty: Val) -> Val {
     if stringp(ty) {
-        (
-            (ty == "f64") ||
-            (
-                (ty == "f32") ||
-                (
-                    (ty == "f64x2") ||
-                    (
-                        (ty == "f32x4") ||
-                        ((ty == "i64x2") || ((ty == "i32x4") || ((ty == "i16x8") || (ty == "i8x16"))))
-                    )
-                )
-            )
-        )
+        xa_set_has(ty, " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 ")
     } else if symbolp(ty) {
         xa_dwl_f64_type_p(symbol_to_string(ty))
     } else if pairp(ty) {

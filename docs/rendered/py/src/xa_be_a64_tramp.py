@@ -1028,10 +1028,10 @@ def xa_be_a64_compile_full_rt_packed(rforms, sigs, fn_lbl_map, data_map, cmod):
 
 # Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 def xa_be_a64_ast_sv_builtin_p(bn):
-    return al_bool((xa_kv_code(
+    return xa_set_has(
         bn,
-        " +:1 -:1 *:1 /:1 mod:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fxand:1 fxor:1 fxxor:1 fxshl:1 fxshr:1 fx=:1 fx<:1 fx<=:1 fx>:1 fx>=:1 =:1 <:1 <=:1 >:1 >=:1 eq:1 equal:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 mapp:1 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 cons:1 list:1 vec:1 len:1 length:1 at:1 put:1 get:1 get-or:1 has:1 del:1 cat:1 sub:1 byte:1 char-code:1 char-code-at:1 substring:1 reverse:1 string-append:1 string-downcase:1 bytes-concat:1 bytes-skip-ws:1 bytes-scan-atom:1 bytes-find-byte:1 bytes-find-html-special:1 str-range-to-sym:1 str-range-to-str:1 slice:1 vec-ref:1 vec-len:1 map:1 make-map:1 map-get:1 map-put:1 map-get-or:1 map-has:1 map-del:1 map-keys:1 map-len:1 int:1 str:1 sym:1 format-sexp:1 string-to-symbol:1 symbol-to-string:1 string-to-number:1 number-to-string:1 error:1 string-ref:1 append:1 assoc:1 nth:1 elt:1 member:1 "
-    ) > 0))
+        " + - * / mod fx+ fx- fx* fx/ fxmod fxand fxor fxxor fxshl fxshr fx= fx< fx<= fx> fx>= = < <= > >= eq equal null not pairp symbolp stringp numberp f64p vecp mapp car cdr cadr cddr caar cdar cons list vec len length at put get get-or has del cat sub byte char-code char-code-at substring reverse string-append string-downcase bytes-concat bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-find-html-special str-range-to-sym str-range-to-str slice vec-ref vec-len map make-map map-get map-put map-get-or map-has map-del map-keys map-len int str sym format-sexp string-to-symbol symbol-to-string string-to-number number-to-string error string-ref append assoc nth elt member "
+    )
 
 # Push tail expression of every `cond` clause onto the AST single-value scan stack.
 def xa_be_a64_ast_sv_push_cond(cls, env, stk):
