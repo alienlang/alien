@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -136,6 +136,8 @@ function xaBeLeafUbStep(ref, step) {
     return xaBeLeafRwR13(ref0, a);
   } else if (al_eq(rule, sym("r14"))) {
     return xaBeLeafRwR14(ref0, a);
+  } else if (al_eq(rule, sym("r15"))) {
+    return xaBeLeafRwR15(ref0, a);
   } else {
     return sym("fail");
   }
@@ -939,9 +941,10 @@ function xaBeLeafUbRounds(s, r, cap, prevIr) {
 }
 
 /**
- * Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, the
- * untagging passes (R11p, R12, R13), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`,
- * `u32` stripping / witnessed `nz`, and dead-code removal.
+ * Step 3d tail and Step 3e division work in the final round f: per-`ret` conversions, the uniform return type, raw-bool
+ * select fusion (R15, on its own attempt counter), the untagging passes (R11p, R12, R13, and the loop-raw R14 / R12g
+ * variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
+ * witnessed `nz`, and dead-code removal.
  */
 function xaBeLeafUbFinish(s, f, usedNc) {
   const sm = (
@@ -952,7 +955,8 @@ function xaBeLeafUbFinish(s, f, usedNc) {
   const s0 = xaBeLeafUbWarm([xaBeLeafRwDirty(mapPut(nth(0n, sm), "round", f)), nth(1n, sm), null, nth(3n, sm)]);
   const s0r = [xaBeLeafRwR6Seed(nth(0n, s0)), nth(1n, s0), nth(2n, s0), nth(3n, s0)];
   const s1 = xaBeLeafUbTryEachCapped(s0r, f, sym("r6"), xaBeLeafUbBlksByTop(nth(0n, s0r), ((nth(0n, s0r)).get("order") ?? null), "ret"));
-  const s2 = xaBeLeafUbTry(s1, [f, sym("r6final")]);
+  const s2r = xaBeLeafUbTry(s1, [f, sym("r6final")]);
+  const s2 = xaBeLeafUbR15Pass(s2r, f);
   if (al_truthy(((nth(0n, s2)).get("no-untag") ?? null))) {
     return xaBeLeafUbFinishTail(s2, f);
   } else if (al_truthy(((nth(0n, s2)).get("no-loopraw") ?? null))) {
@@ -978,6 +982,20 @@ function xaBeLeafUbFinishLoopraw(s2, f, usedNc) {
   } else {
     return xaBeLeafUbFinishVariants(s2, s1p, f, usedNc);
   }
+}
+
+/**
+ * R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
+ * budget; the result carries s2's remaining budget unchanged.
+ */
+function xaBeLeafUbR15Pass(s2, f) {
+  const cs = xaBeLeafUbInstsWhere(nth(0n, s2), ((nth(0n, s2)).get("order") ?? null), ["l.select"], null, null);
+  const r = (
+    (cs === null)
+      ? s2
+      : xaBeLeafUbTryEach([nth(0n, s2), nth(1n, s2), nth(2n, s2), xaListLen(cs)], f, sym("r15"), cs)
+  );
+  return [nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, s2)];
 }
 
 /**

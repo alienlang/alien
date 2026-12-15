@@ -13,6 +13,8 @@
 ;;;      its fast body bails to the slow path for a null last pointer on the dereferencing arm).
 ;;;   9. `w4g_mix`: loop-carried accumulator `((acc << 3) + p[i]) & (2^60 - 1)` whose tagged form wraps past 64 bits
 ;;;      (R14 raw carrier, R12g distribution, exact under wraparound, Tier 1).
+;;;  10. `w4g_digits`: ASCII digit count through a let-bound compound bool phi `(and (>= b 48) (<= b 57))` (R15 fuses
+;;;      the raw 0/1 selects into one unsigned range check, Tier 1; docs/ALIEN-LEAF-CABI-DESIGN.md Section 7.10).
 
 (def- w4g-chase-loop ((p int) (i i64) (n i64) (acc i64)) -> i64 (!ffi)
   (if (fx>= i n)
@@ -69,3 +71,13 @@
 (def w4g-mix ((p int) (n i64)) -> i64 (!ffi)
   (if (and (> p 0) (fx>= n 0) (fx<= n 4096)) (w4g-mix-loop p 0 n 0) -1))
 (export-c "w4g_mix" w4g-mix ((p c-ptr) (n i32)) -> i64)
+
+(def- w4g-digits-loop ((p int) (i i64) (n i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    acc
+    (let* ((b (ffi-read-u8 p i)) (ok (and (fx>= b 48) (fx<= b 57))))
+      (w4g-digits-loop p (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+;; Number of ASCII digits among n bytes at p, or -1 for a null pointer or n outside [0, 65536].
+(def w4g-digits ((p int) (n i64)) -> i64 (!ffi)
+  (if (and (> p 0) (fx>= n 0) (fx<= n 65536)) (w4g-digits-loop p 0 n 0) -1))
+(export-c "w4g_digits" w4g-digits ((p c-ptr) (n i32)) -> i64)

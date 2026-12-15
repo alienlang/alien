@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4698,6 +4698,262 @@ pub fn xa_be_leaf_rw_r9g(ref_: Val, dn: Val) -> Val {
         );
         let r4 = map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), dbn, vec![dbn, okn, bln]));
         xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r4, vec![sym("r9g"), dbn, okn, bln, dn]))
+    }
+}
+
+/// (R15) Fuse the raw 0/1 selects R7b leaves for a let-bound compound bool phi. Every form is exact on `i64` / `b1`
+/// values (no analysis needed): `nm = (l.select c (i 1) (i 0))` becomes `(l.zext (type i64) c)`; a range pair
+/// `nm = (l.select c1 y (i 0))` with y the single-use 0/1 of c2 and `{c1, c2} = {x >= lo, x <= hi}` (signed, lo <= hi)
+/// becomes `(l.zext (type i64) (l.ule (l.sub x lo) (hi - lo)))` (the signed interval maps onto [0, hi - lo] under the
+/// wrapping subtraction); and `nm = (l.select (l.eq t (i 0)) a b)` with t the single-use 0/1 of c (and the test read
+/// once) becomes `(l.select c b a)` (ne keeps the arm order). Returns the new ref (analysis dirtied, names from `xa-be-leaf-rw-fresh`) or 'fail.
+pub fn xa_be_leaf_rw_r15(ref_: Val, nm: Val) -> Val {
+    let d = xa_be_leaf_rw_def(ref_, nm);
+    let ins = (if (pairp(d) && (!(al_eq(tail(d), sym("param"))))) { tail(d) } else { None });
+    let sel = if al_truthy(&(ins)) {
+        ((xa_be_leaf_rw_op(ins) == "l.select") && (xa_list_len(xa_air_inst_args(ins)) == 3))
+    } else {
+        None
+    };
+    let c = (if al_truthy(&(sel)) { xa_be_leaf_rw_r15_b1(ref_, xa_be_leaf_rw_arg(ins, 0)) } else { None });
+    if c.is_none() {
+        sym("fail")
+    } else if al_truthy(&(xa_be_leaf_rw_r15_eqz(ref_, c))) {
+        xa_be_leaf_rw_r15_swap(ref_, head(d), ins, nm, xa_be_leaf_rw_r15_eqz(ref_, c))
+    } else if (!(xa_be_leaf_rw_dty(ins) == "i64")) {
+        sym("fail")
+    } else if (al_truthy(&(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(ins, 1), 1))) &&
+        al_truthy(&(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(ins, 2), 0)))) {
+        xa_be_leaf_rw_r15_set(ref_, head(d), ins, nm, None, c)
+    } else if al_truthy(&(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(ins, 2), 0))) {
+        xa_be_leaf_rw_r15_range(ref_, head(d), ins, nm, c)
+    } else {
+        sym("fail")
+    }
+}
+
+/// The `b1` variable name of operand o, else nil.
+pub fn xa_be_leaf_rw_r15_b1(ref_: Val, o: Val) -> Val {
+    let v = xa_be_leaf_rw_vname(o);
+    if (al_truthy(&(v)) && (xa_be_leaf_rw_ty(ref_, v) == "b1")) {
+        v
+    } else {
+        None
+    }
+}
+
+/// The `b1` c when `i64` t is `(l.zext (type i64) c)` or `(l.select c (i 1) (i 0))`, else nil.
+pub fn xa_be_leaf_rw_r15_01(ref_: Val, t: Val) -> Val {
+    let i = (if al_truthy(&(t)) { xa_be_leaf_rw_dinst(ref_, t) } else { None });
+    if (i.is_none() || (!(xa_be_leaf_rw_dty(i) == "i64"))) {
+        None
+    } else if ((xa_be_leaf_rw_op(i) == "l.zext") && al_truthy(&(xa_be_leaf_rw_r15_zext_b1(ref_, i)))) {
+        xa_be_leaf_rw_r15_zext_b1(ref_, i)
+    } else if ((xa_be_leaf_rw_op(i) == "l.select") &&
+        (xa_list_len(xa_air_inst_args(i)) == 3) &&
+        al_truthy(&(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(i, 1), 1))) &&
+        al_truthy(&(xa_be_leaf_rw_r15_imm_eq(xa_be_leaf_rw_arg(i, 2), 0)))) {
+        xa_be_leaf_rw_r15_b1(ref_, xa_be_leaf_rw_arg(i, 0))
+    } else if al_truthy(&(t)) {
+        None
+    } else {
+        None
+    }
+}
+
+/// The `b1` source of `(l.zext (type i64) c)` instruction i, else nil.
+pub fn xa_be_leaf_rw_r15_zext_b1(ref_: Val, i: Val) -> Val {
+    let as_ = xa_air_inst_args(i);
+    if ((xa_list_len(as_) == 2) &&
+        pairp(head(as_)) &&
+        al_eq(head(head(as_)), sym("imm-type")) &&
+        ((nth(1, head(as_))).to_string() == "i64")) {
+        xa_be_leaf_rw_r15_b1(ref_, nth(1, as_))
+    } else {
+        None
+    }
+}
+
+/// `(c . eq-p)` when `b1` e is `(l.eq t (i 0))` / `(l.ne t (i 0))` (either order) with t the 0/1 of c, e and t each
+/// read once (so the test and the 0/1 both die once the select reads c), else nil.
+pub fn xa_be_leaf_rw_r15_eqz(ref_: Val, e: Val) -> Val {
+    let i = xa_be_leaf_rw_dinst(ref_, e);
+    let op = (if al_truthy(&(i)) { xa_be_leaf_rw_op(i) } else { "" });
+    let ok = if al_truthy(&(i)) {
+        (((op == "l.eq") || (op == "l.ne")) && (xa_list_len(xa_air_inst_args(i)) == 2))
+    } else {
+        None
+    };
+    let a0 = (if al_truthy(&(ok)) { xa_be_leaf_rw_arg(i, 0) } else { None });
+    let a1 = (if al_truthy(&(ok)) { xa_be_leaf_rw_arg(i, 1) } else { None });
+    let t0 = (if (!al_truthy(&(ok))) { None } else { (if al_truthy(&(xa_be_leaf_rw_r15_imm_eq(a1, 0))) { xa_be_leaf_rw_vname(a0) } else { (if al_truthy(&(xa_be_leaf_rw_r15_imm_eq(a0, 0))) { xa_be_leaf_rw_vname(a1) } else { None }) }) });
+    let c = if (al_truthy(&(t0)) &&
+            (xa_be_leaf_rw_nuses(ref_, e) == 1) &&
+            (xa_be_leaf_rw_nuses(ref_, t0) == 1)) {
+        xa_be_leaf_rw_r15_01(ref_, t0)
+    } else {
+        None
+    };
+    if al_truthy(&(c)) {
+        cons(c, (op == "l.eq"))
+    } else {
+        None
+    }
+}
+
+/// True when operand o is an immediate whose signed 64-bit word is k.
+pub fn xa_be_leaf_rw_r15_imm_eq(o: Val, k: Val) -> Val {
+    let w = xa_be_leaf_rw_imm_s(o);
+    (if al_truthy(&(w)) { (w == k) } else { None })
+}
+
+/// Replace the select ins (nm, block bn) by `(l.select c b a)` for an eq test, `(l.select c a b)` for ne.
+pub fn xa_be_leaf_rw_r15_swap(ref_: Val, bn: Val, ins: Val, nm: Val, ce: Val) -> Val {
+    let a = xa_be_leaf_rw_arg(ins, 1);
+    let b = xa_be_leaf_rw_arg(ins, 2);
+    xa_be_leaf_rw_dirty(
+        xa_be_leaf_rw_log(
+            xa_be_leaf_rw_repl_inst(
+                ref_,
+                bn,
+                ins,
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "l.select",
+                    vec![
+                        vec![sym("var"), head(ce)],
+                        (if al_truthy(&(tail(ce))) { b } else { a }),
+                        (if al_truthy(&(tail(ce))) { a } else { b })
+                    ],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+            ),
+            vec![sym("r15"), bn, nm]
+        )
+    )
+}
+
+/// Replace ins (nm, block bn) by `[pre...] nm = (l.zext (type i64) c)`.
+pub fn xa_be_leaf_rw_r15_set(ref_: Val, bn: Val, ins: Val, nm: Val, pre: Val, c: Val) -> Val {
+    xa_be_leaf_rw_dirty(
+        xa_be_leaf_rw_log(
+            xa_be_leaf_rw_repl_inst_many(
+                ref_,
+                bn,
+                ins,
+                xa_append_fast(
+                    pre,
+                    vec![
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(ins),
+                            "l.zext",
+                            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), c]],
+                            None,
+                            xa_air_inst_src(ins),
+                            None
+                        )
+                    ]
+                )
+            ),
+            vec![sym("r15"), bn, nm]
+        )
+    )
+}
+
+/// Range pair: nm = (l.select c1 y (i 0)) with y single-use and the 0/1 of c2, c1 and c2 a lower and an upper signed
+/// bound on the same `i64` x with lo <= hi; unless lo is 0, c1 or c2 must be single-use, so the fold never grows the
+/// clone (the two-instruction `l.sub` / `l.ule` replaces y and a dying compare).
+pub fn xa_be_leaf_rw_r15_range(ref_: Val, bn: Val, ins: Val, nm: Val, c1: Val) -> Val {
+    let y = xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(ins, 1));
+    let c2 = if (al_truthy(&(y)) && (xa_be_leaf_rw_nuses(ref_, y) == 1)) {
+        xa_be_leaf_rw_r15_01(ref_, y)
+    } else {
+        None
+    };
+    let b1 = (if al_truthy(&(c2)) { xa_be_leaf_rw_r15_bound(ref_, c1) } else { None });
+    let b2 = (if al_truthy(&(c2)) { xa_be_leaf_rw_r15_bound(ref_, c2) } else { None });
+    let lo = (if (b1.is_none() || b2.is_none()) { None } else { (if (al_eq(nth(1, b1), sym("lo")) && al_eq(nth(1, b2), sym("hi"))) { nth(2, b1) } else { (if (al_eq(nth(1, b1), sym("hi")) && al_eq(nth(1, b2), sym("lo"))) { nth(2, b2) } else { None }) }) });
+    let hi = (if lo.is_none() { None } else { (if al_eq(nth(1, b1), sym("hi")) { nth(2, b1) } else { nth(2, b2) }) });
+    if (lo.is_none() ||
+        (!(head(b1) == head(b2))) ||
+        (lo > hi) ||
+        (!((lo == 0) || (xa_be_leaf_rw_nuses(ref_, c1) == 1) || (xa_be_leaf_rw_nuses(ref_, c2) == 1)))) {
+        sym("fail")
+    } else {
+        let r = xa_be_leaf_rw_chk_insts(ref_, nm, vec![sym("var"), head(b1)], lo, hi);
+        let is = xa_be_leaf_rw_r15_norm(nth(1, r), None);
+        xa_be_leaf_rw_r15_set(nth(0, r), bn, ins, nm, is, nth(2, r))
+    }
+}
+
+/// Word-normalize the immediates of the range-check instructions is (`xa-be-leaf-iv-word`).
+pub fn xa_be_leaf_rw_r15_norm(is: Val, acc: Val) -> Val {
+    if is.is_none() {
+        reverse(acc)
+    } else {
+        let i = head(is);
+        xa_be_leaf_rw_r15_norm(tail(is), cons(
+            xa_air_mk_inst(
+                xa_air_inst_dsts(i),
+                xa_air_inst_op(i),
+                xa_be_leaf_rw_r15_wargs(xa_air_inst_args(i), None),
+                None,
+                None,
+                None
+            ),
+            acc
+        ))
+    }
+}
+
+pub fn xa_be_leaf_rw_r15_wargs(as_: Val, acc: Val) -> Val {
+    if as_.is_none() {
+        reverse(acc)
+    } else if (pairp(head(as_)) && al_eq(head(head(as_)), sym("imm-i"))) {
+        xa_be_leaf_rw_r15_wargs(tail(as_), cons(vec![sym("imm-i"), head(xa_be_leaf_iv_word(nth(1, head(as_))))], acc))
+    } else {
+        xa_be_leaf_rw_r15_wargs(tail(as_), cons(head(as_), acc))
+    }
+}
+
+/// `(x side k)` for a `b1` signed bound c on `i64` variable x: side 'lo for `x >= k` (`x > k - 1`, `k <= x`, ...), 'hi
+/// for `x <= k`, with k the bound's signed word (an exclusive bound at the end of the signed range fails), else nil.
+pub fn xa_be_leaf_rw_r15_bound(ref_: Val, c: Val) -> Val {
+    let i = xa_be_leaf_rw_dinst(ref_, c);
+    let op = (if al_truthy(&(i)) { xa_be_leaf_rw_op(i) } else { "" });
+    let ok = if al_truthy(&(i)) {
+        ((xa_list_len(xa_air_inst_args(i)) == 2) && (xa_be_leaf_rw_dty(i) == "b1"))
+    } else {
+        None
+    };
+    let a0 = (if al_truthy(&(ok)) { xa_be_leaf_rw_arg(i, 0) } else { None });
+    let a1 = (if al_truthy(&(ok)) { xa_be_leaf_rw_arg(i, 1) } else { None });
+    let xv = (if (!al_truthy(&(ok))) { None } else { (if (al_truthy(&(xa_be_leaf_rw_imm_s(a1))) && al_truthy(&(xa_be_leaf_rw_vname(a0)))) { xa_be_leaf_rw_vname(a0) } else { (if (al_truthy(&(xa_be_leaf_rw_imm_s(a0))) && al_truthy(&(xa_be_leaf_rw_vname(a1)))) { xa_be_leaf_rw_vname(a1) } else { None }) }) });
+    let left = if al_truthy(&(xv)) {
+        (if al_truthy(&(xa_be_leaf_rw_vname(a0))) { (xa_be_leaf_rw_vname(a0) == xv) } else { None })
+    } else {
+        None
+    };
+    let k = if al_truthy(&(xv)) {
+        (if al_truthy(&(left)) { xa_be_leaf_rw_imm_s(a1) } else { xa_be_leaf_rw_imm_s(a0) })
+    } else {
+        None
+    };
+    let sop = (if xv.is_none() { "" } else { (if al_truthy(&(left)) { op } else { (if (op == "l.ge") { "l.le" } else { (if (op == "l.le") { "l.ge" } else { (if (op == "l.gt") { "l.lt" } else { (if (op == "l.lt") { "l.gt" } else { "" }) }) }) }) }) });
+    if (xv.is_none() || (!(xa_be_leaf_rw_ty(ref_, xv) == "i64"))) {
+        None
+    } else if (sop == "l.ge") {
+        vec![xv, sym("lo"), k]
+    } else if (sop == "l.le") {
+        vec![xv, sym("hi"), k]
+    } else if ((sop == "l.gt") && (k < xa_be_leaf_iv_smax())) {
+        vec![xv, sym("lo"), (k + 1)]
+    } else if ((sop == "l.lt") && (k > (0 - xa_be_leaf_iv_smax() - 1))) {
+        vec![xv, sym("hi"), (k - 1)]
+    } else {
+        None
     }
 }
 
