@@ -702,6 +702,19 @@
               nil)
             0))))))
 
+;; Sync the two Touch clean AOT size charts when the generator is present.
+(def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln")))
+    (if (not (try-file-p script)) 0
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd "")))
+        (if (fx= (at res 0) 0)
+          (progn (if (not quiet) (print "[OK] both Touch clean AOT size SVGs are up to date") nil) 0)
+          (progn (print-err (cat "ERROR: Touch clean AOT SVG check/update failed: " (str (at res 2)))) 1))))))
+
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
   (if (not (try-file-p results-path))
@@ -749,8 +762,9 @@
                         (let* ((rc (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet))
                                (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))
                                (rc3 (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2))
-                               (rc4 (if (fx= rc3 0) (sync-embedded-svgs root check-mode quiet) rc3)))
-                          (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4))))))))))))))
+                               (rc4 (if (fx= rc3 0) (sync-embedded-svgs root check-mode quiet) rc3))
+                               (rc5 (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4)))
+                          (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)

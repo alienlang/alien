@@ -1,0 +1,1917 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/merge_clean_aot_compile.aln -- Deterministic pure-Alien merger
+;;; and validator that assembles the four bench_clean_aot_compile.aln mode
+;;; outputs (--mode linux, linux-perf, linux-gradle, macos-ios; single files or
+;;; per-workload shards) into the canonical v1 results_clean_aot_compile.json
+;;; schema.
+;;;
+;;; Uses lib/json (RFC 8259 strict, --strict-types clean; lib/sjson fails
+;;; --strict-types at baseline due to an explicit 'any' field in sjson/decframe).
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib bench/touch/merge_clean_aot_compile.aln \
+;;;       --linux FILE [--linux FILE ...] \
+;;;       --linux-perf FILE [--linux-perf FILE ...] \
+;;;       [--linux-gradle FILE ...] \
+;;;       --macos-ios FILE [--macos-ios FILE ...] \
+;;;       --out FILE \
+;;;       [--meta FILE] \
+;;;       [--macos-hw-workload ID] \
+;;;       [--allow-legacy]
+
+(import json :as j)
+
+;; CLI configuration parsed from argv.
+(struct MergeOpts
+  (linux-files (list str))
+  (perf-files (list str))
+  (gradle-files (list str))
+  (macos-files (list str))
+  (out-path str)
+  (meta-path str)
+  (macos-hw-id str)
+  (allow-legacy bool)
+  (show-help bool))
+
+;; Canonical workload descriptor (id and repo-relative source path).
+(struct WorkloadSpec
+  (id str)
+  (source str))
+
+;; Canonical Android Gradle Compose project descriptor.
+(struct GradleSpec
+  (id str)
+  (kind str)
+  (source str))
+
+;; Wall-time summary statistics (microseconds) emitted in v1 compile_wall_us.
+(struct WallStat
+  (runs i64)
+  (warmup i64)
+  (median-us i64)
+  (p95-us i64)
+  (min-us i64)
+  (iqr-us i64))
+
+;; Raw wall-time entry from bench_clean_aot_compile.aln including artifact sizes.
+(struct RawWallStat
+  (wall WallStat)
+  (output-bytes i64)
+  (has-text bool)
+  (text-bytes i64)
+  (gzip9-bytes i64))
+
+;; Retired user-space instruction summary from Linux perf stat -e instructions:u.
+(struct PerfStat
+  (runs i64)
+  (med i64)
+  (min-v i64)
+  (max-v i64))
+
+;; Artifact byte-size breakdown (raw, optional .text/__text, gzip-9).
+(struct SizeRec
+  (raw-bytes i64)
+  (has-text bool)
+  (text-bytes i64)
+  (gzip9-bytes i64))
+
+;; Decoded Linux wall-time workload row.
+(struct LinuxWallRow
+  (id str)
+  (source str)
+  (stats (map str RawWallStat))
+  (has-stripped bool)
+  (stripped (map str SizeRec)))
+
+;; Decoded Linux perf-stat and stripped-size workload row.
+(struct LinuxPerfRow
+  (id str)
+  (source str)
+  (perf (map str PerfStat))
+  (kt-src SizeRec)
+  (stripped (map str SizeRec)))
+
+;; Decoded Android SDK 35 Gradle Compose row.
+(struct GradleRow
+  (id str)
+  (kind str)
+  (source str)
+  (dbg-wall RawWallStat)
+  (dbg-perf PerfStat)
+  (rel-wall RawWallStat)
+  (rel-perf PerfStat)
+  (apk-bytes i64)
+  (dex-bytes i64)
+  (dex-gz9 i64)
+  (has-kt-lines bool)
+  (kt-lines i64))
+
+;; Decoded Apple Silicon macOS iphoneos ARM64 workload row.
+(struct MacRow
+  (id str)
+  (source str)
+  (has-audit bool)
+  (audit str)
+  (stats (map str RawWallStat))
+  (has-from-scratch bool)
+  (has-lines bool)
+  (alien-lines i64)
+  (swift-lines i64))
+
+;; Optional physical source line count summary for AlienPic and PulseFeed.
+(struct LineCounts
+  (present bool)
+  (method str)
+  (ap-alien i64)
+  (ap-swift i64)
+  (ap-compose i64)
+  (pf-alien i64)
+  (pf-swift i64)
+  (pf-compose i64))
+
+;; Decoded handwritten SwiftUI PulseFeed comparator block.
+(struct MacHw
+  (source str)
+  (onone RawWallStat)
+  (opt-o RawWallStat)
+  (osize RawWallStat))
+
+;; Linux toolchain provenance block.
+(struct LinuxToolchains
+  (clang str)
+  (swiftc str)
+  (kotlinc str)
+  (gradle str)
+  (android-sdk str))
+
+;; macOS toolchain provenance block.
+(struct MacToolchains
+  (xcode str)
+  (swiftc str)
+  (clang str))
+
+;; Top-level v1 methodology metadata block.
+(struct MetaBlock
+  (cold-process str)
+  (linux-perf-stat str)
+  (stripped-sizes str)
+  (scope-pf str)
+  (scope-ap str)
+  (scope-ios str)
+  (use-runner-note bool)
+  (runner-note str)
+  (cmd-wall str)
+  (cmd-perf str)
+  (cmd-gradle str)
+  (cmd-mac str)
+  (notes (list str))
+  (meta-lines LineCounts))
+
+;; Aggregated Linux wall inputs across one or more shard files.
+(struct LinuxWallBundle
+  (tc LinuxToolchains)
+  (methodology str)
+  (rows (map str LinuxWallRow))
+  (embedded-gradle (map str GradleRow)))
+
+;; Aggregated Linux perf inputs across one or more shard files.
+(struct LinuxPerfBundle
+  (clang str)
+  (swiftc str)
+  (kotlinc str)
+  (android-sdk str)
+  (methodology str)
+  (rows (map str LinuxPerfRow)))
+
+;; Aggregated Android Gradle Compose inputs across one or more shard files.
+(struct GradleBundle
+  (gradle-ver str)
+  (android-sdk str)
+  (methodology str)
+  (rows (map str GradleRow)))
+
+;; Aggregated macOS iphoneos ARM64 inputs across one or more shard files.
+(struct MacBundle
+  (cpu str)
+  (tc MacToolchains)
+  (methodology str)
+  (rows (map str MacRow))
+  (hw-by-id (map str MacHw))
+  (single-file bool)
+  (first-hw MacHw))
+
+;; Final validated Linux workload row ready for v1 serialization.
+(struct MergedLinuxRow
+  (id str)
+  (source str)
+  (wall (map str WallStat))
+  (perf (map str PerfStat))
+  (c11-src SizeRec)
+  (swift-src SizeRec)
+  (kt-src SizeRec)
+  (ios-obj SizeRec)
+  (and-obj SizeRec)
+  (c11-app SizeRec)
+  (c11-full SizeRec)
+  (swift-osz SizeRec)
+  (kt-jar SizeRec)
+  (d8-dex SizeRec))
+
+;; Pure validation result carrying either (t . payload) or (nil . error-message).
+(struct MergeReport
+  (json-text str)
+  (warnings (list str)))
+
+;; ---------------------------------------------------------------------------
+;; Canonical schema tables
+;; ---------------------------------------------------------------------------
+
+;; Returns the 7 canonical AlienTouch benchmark workloads in v1 output order.
+(def- canonical-workloads () -> (list WorkloadSpec)
+  (list
+    (make-workloadspec "alienpic" "examples/alienpic/alienpic.aln")
+    (make-workloadspec "pulse_feed" "examples/touch/pulse_feed.aln")
+    (make-workloadspec "w1_flex500" "bench/touch/workloads/w1_flex500.aln")
+    (make-workloadspec "w2_diff1k" "bench/touch/workloads/w2_diff1k.aln")
+    (make-workloadspec "w3_lazy10k" "bench/touch/workloads/w3_lazy10k.aln")
+    (make-workloadspec "w4_bump10k" "bench/touch/workloads/w4_bump10k.aln")
+    (make-workloadspec "w5_chat60" "bench/touch/workloads/w5_chat60.aln")))
+
+;; Returns the 4 canonical Android SDK 35 Gradle Compose comparators in v1 order.
+(def- canonical-gradle-specs () -> (list GradleSpec)
+  (list
+    (make-gradlespec "pulse_feed_generated_compose" "generated_compose"
+                     "examples/touch/pulse_feed.aln")
+    (make-gradlespec "pulse_feed_handwritten_compose" "handwritten_compose"
+                     "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt")
+    (make-gradlespec "alienpic_generated_compose" "generated_compose"
+                     "examples/alienpic/alienpic.aln")
+    (make-gradlespec "alienpic_handwritten_compose" "handwritten_compose"
+                     "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt")))
+
+;; Returns the 17 Linux compile metric keys in v1 output order.
+(def- linux-metric-keys () -> (list str)
+  (list "alien_direct_arm64_ios_obj"
+        "alien_direct_arm64_android_obj"
+        "alien_emit_c11"
+        "c11_clang_o0_app_link"
+        "c11_clang_o2_app_link"
+        "c11_clang_o0_full"
+        "c11_clang_o2_full"
+        "alien_emit_swift"
+        "swiftc_onone"
+        "swiftc_o"
+        "swiftc_osize"
+        "alien_emit_kotlin"
+        "kotlinc"
+        "d8_debug"
+        "d8_release"
+        "kotlinc_plus_d8_debug"
+        "kotlinc_plus_d8_release"))
+
+;; Returns the 4 mandatory stripped ELF release size keys from Linux perf/wall.
+(def- linux-elf-size-keys () -> (list str)
+  (list "alien_direct_arm64_android_obj"
+        "c11_clang_o2_app_link_stripped"
+        "c11_clang_o2_full_stripped"
+        "swiftc_osize_stripped"))
+
+;; Returns the 11 base macOS iphoneos compile wall keys in v1 output order.
+(def- mac-base-keys () -> (list str)
+  (list "alien_direct_arm64_ios_obj"
+        "alien_direct_arm64_linked_debug_o1"
+        "alien_direct_arm64_linked_release_o2"
+        "alien_direct_arm64_linked_release_os"
+        "alien_emit_c11"
+        "c11_clang_o0_linked"
+        "c11_clang_o2_linked"
+        "alien_emit_swift"
+        "swiftc_onone"
+        "swiftc_o"
+        "swiftc_osize_stripped"))
+
+;; Returns the 4 macOS full from-scratch compile wall keys (required on real apps).
+(def- mac-from-scratch-keys () -> (list str)
+  (list "alien_direct_arm64_full_from_scratch_o1"
+        "alien_direct_arm64_full_from_scratch_os"
+        "c11_clang_full_from_scratch_o0"
+        "c11_clang_full_from_scratch_o2"))
+
+;; Looks up a canonical WorkloadSpec by id, returning nil when unknown.
+(def- find-workload-spec ((id str) (specs (list WorkloadSpec))) -> (list WorkloadSpec)
+  (cond
+    ((null specs) nil)
+    ((equal (workloadspec-id (car specs)) id) (list (car specs)))
+    (t (find-workload-spec id (cdr specs)))))
+
+;; Looks up a canonical GradleSpec by id, returning nil when unknown.
+(def- find-gradle-spec ((id str) (specs (list GradleSpec))) -> (list GradleSpec)
+  (cond
+    ((null specs) nil)
+    ((equal (gradlespec-id (car specs)) id) (list (car specs)))
+    (t (find-gradle-spec id (cdr specs)))))
+
+;; ---------------------------------------------------------------------------
+;; Pure string, whitespace, and leak-hygiene utilities
+;; ---------------------------------------------------------------------------
+
+;; Tests whether byte b is ASCII whitespace (space, tab, LF, CR).
+(def- ws-byte? ((b i64)) -> bool
+  (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+;; Collapses internal ASCII whitespace runs to single spaces and trims ends.
+(def- norm-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (started bool) (out !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str out)
+    (let ((b (byte s i)))
+      (if (ws-byte? b)
+        (norm-ws-loop s (+ i 1) n t started out)
+        (let (((o1 !strbuf) (if (and started in-ws) (strbuf-push-byte! out 32) out)))
+          (norm-ws-loop s (+ i 1) n nil t (strbuf-push-byte! o1 b)))))))
+
+;; Normalizes tool provenance strings (such as multiline xcodebuild -version).
+(def- normalize-ws ((s str)) -> str
+  (norm-ws-loop s 0 (len s) nil nil (strbuf-new (+ (len s) 8))))
+
+;; Returns t iff needle appears anywhere in haystack.
+(def- contains-sub? ((haystack str) (needle str)) -> bool
+  (>= (string-find haystack needle 0) 0))
+
+;; Checks text against a list of forbidden substrings, aborting with context on hit.
+(def- check-forbidden-list ((text str) (pats (list str)) (ctx str)) -> i64
+  (if (null pats)
+    0
+    (let ((p (car pats)))
+      (if (contains-sub? text p)
+        (error (cat "merge_clean_aot_compile: forbidden token " (j/quote-str p) " found in " ctx))
+        (check-forbidden-list text (cdr pats) ctx)))))
+
+;; Returns general-purpose forbidden patterns (local/user paths, private host suffixes, em dash).
+(def- global-forbidden-patterns () -> (list str)
+  (list (cat "/" "home/")
+        (cat "/" "Users/")
+        (cat "/" "root/")
+        (cat "/" "data/users/")
+        (cat "/" "var/tmp/")
+        "file://"
+        ".internal"
+        ".corp"
+        ".local"
+        (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)))))
+
+;; Rejects local/temp/absolute paths, private host suffixes, and em dashes in provenance fields.
+(def- check-clean-provenance ((text str) (ctx str)) -> i64
+  (if (and (> (len text) 0) (= (byte text 0) 47))
+    (error (cat "merge_clean_aot_compile: absolute path forbidden in " ctx))
+    (check-forbidden-list text (cons "/tmp/" (global-forbidden-patterns)) ctx)))
+
+;; Rejects local home paths, internal domains, and em dashes anywhere in output JSON.
+(def- check-clean-output ((text str)) -> i64
+  (check-forbidden-list text (global-forbidden-patterns) "merged output JSON"))
+
+;; Rejects absolute or parent-traversing source paths.
+(def- check-repo-source ((src str) (expected str) (ctx str)) -> i64
+  (cond
+    ((not (equal src expected))
+     (error (cat "merge_clean_aot_compile: " ctx " source mismatch: expected " expected ", got " src)))
+    ((or (= (len src) 0) (= (byte src 0) 47) (contains-sub? src ".."))
+     (error (cat "merge_clean_aot_compile: " ctx " invalid non-repo source path: " src)))
+    (t 0)))
+
+;; Joins strings with a separator using a single linear pass over a string buffer.
+(def- join-sb-loop ((xs (list str)) (sep str) (first bool) (out !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str out)
+    (let* (((o1 !strbuf) (if first out (strbuf-push-str! out sep)))
+           ((o2 !strbuf) (strbuf-push-str! o1 (car xs))))
+      (join-sb-loop (cdr xs) sep nil o2))))
+
+;; Joins a list of strings with sep.
+(def- join-sep ((xs (list str)) (sep str)) -> str
+  (join-sb-loop xs sep t (strbuf-new 256)))
+
+;; ---------------------------------------------------------------------------
+;; Strict JSON extraction boundary (pure, --strict-types safe via lib/json)
+;; ---------------------------------------------------------------------------
+
+;; Erases static type at the heterogeneous decoded-JSON boundary before tag checks.
+(def- (j-erase a b) ((v a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 v) k)))
+
+;; Parses an RFC 8259 JSON string rejecting duplicate object keys, returning root map.
+(def- parse-json-root ((raw str) (label str)) -> (map str sym)
+  (let ((res (j/parse-unique raw)))
+    (if (not (car res))
+      (error (cat "merge_clean_aot_compile: invalid JSON in " label ": " (j-erase (cdr res))))
+      (let ((root (j-erase (cdr res))))
+        (if (mapp root)
+          (j-erase root)
+          (error (cat "merge_clean_aot_compile: top-level JSON value must be an object in " label)))))))
+
+;; Returns a required nested JSON object at key k, failing closed on missing or wrong type.
+(def- req-obj ((m (map str sym)) (k str) (ctx str)) -> (map str sym)
+  (if (not (has m k))
+    (error (cat "merge_clean_aot_compile: missing object key " k " in " ctx))
+    (let ((v (get m k)))
+      (if (mapp v)
+        (j-erase v)
+        (error (cat "merge_clean_aot_compile: expected object at " ctx "." k))))))
+
+;; Returns a required JSON array at key k, failing closed on missing or wrong type.
+(def- req-vec ((m (map str sym)) (k str) (ctx str)) -> (vec sym)
+  (if (not (has m k))
+    (error (cat "merge_clean_aot_compile: missing array key " k " in " ctx))
+    (let ((v (get m k)))
+      (if (vecp v)
+        (j-erase v)
+        (error (cat "merge_clean_aot_compile: expected array at " ctx "." k))))))
+
+;; Returns a required non-empty JSON string at key k.
+(def- req-str ((m (map str sym)) (k str) (ctx str)) -> str
+  (if (not (has m k))
+    (error (cat "merge_clean_aot_compile: missing string key " k " in " ctx))
+    (let ((v (get m k)))
+      (if (stringp v)
+        (let ((s (j-erase v)))
+          (if (> (len s) 0)
+            s
+            (error (cat "merge_clean_aot_compile: empty string at " ctx "." k))))
+        (error (cat "merge_clean_aot_compile: expected string at " ctx "." k))))))
+
+;; Returns a required exact i64 integer at key k, rejecting floats and non-numbers.
+(def- req-i64 ((m (map str sym)) (k str) (ctx str)) -> i64
+  (if (not (has m k))
+    (error (cat "merge_clean_aot_compile: missing integer key " k " in " ctx))
+    (let ((v (get m k)))
+      (if (fixnump v)
+        (j-erase v)
+        (error (cat "merge_clean_aot_compile: expected exact integer at " ctx "." k))))))
+
+;; Decodes a JSON array of non-empty strings into a list.
+(def- req-str-list-loop ((v (vec sym)) (i i64) (n i64) (ctx str) (acc (list str))) -> (list str)
+  (if (>= i n)
+    (reverse acc)
+    (let ((elem (at v i)))
+      (if (stringp elem)
+        (let ((s (j-erase elem)))
+          (if (> (len s) 0)
+            (req-str-list-loop v (+ i 1) n ctx (cons s acc))
+            (error (cat "merge_clean_aot_compile: empty string at " ctx "[" (str i) "]"))))
+        (error (cat "merge_clean_aot_compile: expected string at " ctx "[" (str i) "]"))))))
+
+;; Extracts a non-empty array of strings from object m at key k.
+(def- req-str-list ((m (map str sym)) (k str) (ctx str)) -> (list str)
+  (let* ((v (req-vec m k ctx))
+         (n (len v)))
+    (if (= n 0)
+      (error (cat "merge_clean_aot_compile: empty array at " ctx "." k))
+      (req-str-list-loop v 0 n (cat ctx "." k) nil))))
+
+;; ---------------------------------------------------------------------------
+;; Stat & size decoders + mathematical invariant validators
+;; ---------------------------------------------------------------------------
+
+;; Validates wall-time invariants, recording an explicit warning for legacy runs=3 p95.
+(def- validate-wall-stat ((st WallStat) (ctx str) (allow-legacy bool) (warns (list str))) -> (list str)
+  (let ((runs (wallstat-runs st))
+        (warm (wallstat-warmup st))
+        (med (wallstat-median-us st))
+        (p95 (wallstat-p95-us st))
+        (mn (wallstat-min-us st))
+        (iqr (wallstat-iqr-us st)))
+    (cond
+      ((<= runs 0)
+       (error (cat "merge_clean_aot_compile: invalid runs<=0 at " ctx)))
+      ((< warm 0)
+       (error (cat "merge_clean_aot_compile: invalid warmup<0 at " ctx)))
+      ((<= mn 0)
+       (error (cat "merge_clean_aot_compile: invalid min_us<=0 at " ctx)))
+      ((or (> mn med) (> med p95))
+       (error (cat "merge_clean_aot_compile: wall ordering violation (need min<=median<=p95) at " ctx
+                   " (min=" (str mn) ", median=" (str med) ", p95=" (str p95) ")")))
+      ((< iqr 0)
+       (error (cat "merge_clean_aot_compile: negative iqr_us at " ctx)))
+      ((and (= runs 1) (or (not (= mn med)) (not (= med p95)) (not (= iqr 0))))
+       (error (cat "merge_clean_aot_compile: runs=1 requires min=median=p95 and iqr=0 at " ctx)))
+      ((< p95 (+ mn iqr))
+       (if (and allow-legacy (= runs 3) (= p95 med))
+         (cons (cat "legacy runs=3 p95_us==median_us < min_us+iqr_us preserved verbatim at " ctx
+                    " (p95=" (str p95) ", min+iqr=" (str (+ mn iqr)) ")")
+               warns)
+         (error (cat "merge_clean_aot_compile: wall invariant p95_us >= min_us+iqr_us failed at " ctx
+                     " (runs=" (str runs) ", min=" (str mn) ", median=" (str med)
+                     ", p95=" (str p95) ", iqr=" (str iqr)
+                     "; pass --allow-legacy only for pre-fix runs=3 archives)"))))
+      (t warns))))
+
+;; Validates size invariants (positive raw/gzip9, optional 0 < text_bytes <= raw_bytes).
+(def- validate-size-rec ((sz SizeRec) (need-text bool) (ctx str)) -> i64
+  (let ((raw (sizerec-raw-bytes sz))
+        (ht (sizerec-has-text sz))
+        (tb (sizerec-text-bytes sz))
+        (gz (sizerec-gzip9-bytes sz)))
+    (cond
+      ((<= raw 0)
+       (error (cat "merge_clean_aot_compile: non-positive raw_bytes at " ctx)))
+      ((<= gz 0)
+       (error (cat "merge_clean_aot_compile: non-positive gzip9_bytes at " ctx)))
+      ((> gz (+ raw 64))
+       (error (cat "merge_clean_aot_compile: implausible gzip9_bytes > raw_bytes+64 at " ctx
+                   " (raw=" (str raw) ", gz9=" (str gz) ")")))
+      ((and need-text (not ht))
+       (error (cat "merge_clean_aot_compile: missing required text_bytes at " ctx)))
+      ((and ht (or (<= tb 0) (> tb raw)))
+       (error (cat "merge_clean_aot_compile: invalid text_bytes at " ctx
+                   " (text=" (str tb) ", raw=" (str raw) ")")))
+      (t 0))))
+
+;; Decodes and validates a RawWallStat from object m at key k.
+(def- decode-raw-wall ((m (map str sym)) (k str) (ctx str) (need-text bool)
+                       (allow-legacy bool) (warns (list str))) -> (pair RawWallStat (list str))
+  (let* ((sub-ctx (cat ctx "." k))
+         (o (req-obj m k ctx))
+         (w (make-wallstat (req-i64 o "runs" sub-ctx)
+                           (req-i64 o "warmup" sub-ctx)
+                           (req-i64 o "median_us" sub-ctx)
+                           (req-i64 o "p95_us" sub-ctx)
+                           (req-i64 o "min_us" sub-ctx)
+                           (req-i64 o "iqr_us" sub-ctx)))
+         (w2 (validate-wall-stat w sub-ctx allow-legacy warns))
+         (ob (req-i64 o "output_bytes" sub-ctx))
+         (ht (has o "text_bytes"))
+         (tb (if ht (req-i64 o "text_bytes" sub-ctx) 0))
+         (gz (req-i64 o "gzip9_bytes" sub-ctx))
+         (_ (validate-size-rec (make-sizerec ob ht tb gz) need-text sub-ctx)))
+    (cons (make-rawwallstat w ob ht tb gz) w2)))
+
+;; Decodes and validates a PerfStat from object m at key k.
+(def- decode-perf-stat ((m (map str sym)) (k str) (ctx str)) -> PerfStat
+  (let* ((sub-ctx (cat ctx "." k))
+         (o (req-obj m k ctx))
+         (runs (req-i64 o "runs" sub-ctx))
+         (med (req-i64 o "insns_u_median" sub-ctx))
+         (mn (req-i64 o "insns_u_min" sub-ctx))
+         (mx (req-i64 o "insns_u_max" sub-ctx)))
+    (cond
+      ((<= runs 0)
+       (error (cat "merge_clean_aot_compile: invalid perf runs<=0 at " sub-ctx)))
+      ((<= mn 0)
+       (error (cat "merge_clean_aot_compile: invalid perf insns_u_min<=0 at " sub-ctx)))
+      ((or (> mn med) (> med mx))
+       (error (cat "merge_clean_aot_compile: perf ordering violation (need min<=median<=max) at " sub-ctx
+                   " (min=" (str mn) ", median=" (str med) ", max=" (str mx) ")")))
+      ((and (= runs 1) (or (not (= mn med)) (not (= med mx))))
+       (error (cat "merge_clean_aot_compile: perf runs=1 requires min=median=max at " sub-ctx)))
+      (t (make-perfstat runs med mn mx)))))
+
+;; Decodes and validates a SizeRec from object m at key k.
+(def- decode-size-rec ((m (map str sym)) (k str) (need-text bool) (ctx str)) -> SizeRec
+  (let* ((sub-ctx (cat ctx "." k))
+         (o (req-obj m k ctx))
+         (raw (req-i64 o "raw_bytes" sub-ctx))
+         (ht (has o "text_bytes"))
+         (tb (if ht (req-i64 o "text_bytes" sub-ctx) 0))
+         (gz (req-i64 o "gzip9_bytes" sub-ctx))
+         (sz (make-sizerec raw ht tb gz))
+         (_ (validate-size-rec sz need-text sub-ctx)))
+    sz))
+
+;; ---------------------------------------------------------------------------
+;; Decoding the 4 raw mode files (single file or multi-shard)
+;; ---------------------------------------------------------------------------
+
+;; Decodes all Linux wall metrics in keys from row object o.
+(def- decode-wall-keys ((o (map str sym)) (keys (list str)) (ctx str)
+                        (allow-legacy bool) (acc (map str RawWallStat))
+                        (warns (list str))) -> (pair (map str RawWallStat) (list str))
+  (if (null keys)
+    (cons acc warns)
+    (let* ((k (car keys))
+           (r (decode-raw-wall o k ctx nil allow-legacy warns)))
+      (decode-wall-keys o (cdr keys) ctx allow-legacy (put acc k (car r)) (cdr r)))))
+
+;; Decodes all Linux perf metrics in keys from perf_instructions_u object o.
+(def- decode-perf-keys ((o (map str sym)) (keys (list str)) (ctx str)
+                        (acc (map str PerfStat))) -> (map str PerfStat)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (decode-perf-keys o (cdr keys) ctx (put acc k (decode-perf-stat o k ctx))))))
+
+;; Decodes the 4 mandatory ELF stripped sizes plus optional ios/jar/dex entries if present.
+(def- decode-linux-stripped ((o (map str sym)) (ctx str)) -> (map str SizeRec)
+  (let* ((m0 (put (put (put (put (map)
+                                 "alien_direct_arm64_android_obj"
+                                 (decode-size-rec o "alien_direct_arm64_android_obj" t ctx))
+                            "c11_clang_o2_app_link_stripped"
+                            (decode-size-rec o "c11_clang_o2_app_link_stripped" t ctx))
+                       "c11_clang_o2_full_stripped"
+                       (decode-size-rec o "c11_clang_o2_full_stripped" t ctx))
+                  "swiftc_osize_stripped"
+                  (decode-size-rec o "swiftc_osize_stripped" t ctx)))
+         (m1 (if (has o "alien_direct_arm64_ios_obj")
+               (put m0 "alien_direct_arm64_ios_obj" (decode-size-rec o "alien_direct_arm64_ios_obj" nil ctx))
+               m0))
+         (m2 (if (has o "kotlinc_jar")
+               (put m1 "kotlinc_jar" (decode-size-rec o "kotlinc_jar" nil ctx))
+               m1))
+         (m3 (if (has o "d8_debug_dex")
+               (put m2 "d8_debug_dex" (decode-size-rec o "d8_debug_dex" nil ctx))
+               m2))
+         (has-rel-a (has o "d8_release_dex"))
+         (has-rel-b (has o "d8_release_classes_dex")))
+    (cond
+      ((and has-rel-a has-rel-b)
+       (let ((sa (decode-size-rec o "d8_release_dex" nil ctx))
+             (sb (decode-size-rec o "d8_release_classes_dex" nil ctx)))
+         (if (and (= (sizerec-raw-bytes sa) (sizerec-raw-bytes sb))
+                  (= (sizerec-gzip9-bytes sa) (sizerec-gzip9-bytes sb)))
+           (put m3 "d8_release_classes_dex" sa)
+           (error (cat "merge_clean_aot_compile: conflicting d8_release_dex and d8_release_classes_dex in " ctx)))))
+      (has-rel-a
+       (put m3 "d8_release_classes_dex" (decode-size-rec o "d8_release_dex" nil ctx)))
+      (has-rel-b
+       (put m3 "d8_release_classes_dex" (decode-size-rec o "d8_release_classes_dex" nil ctx)))
+      (t m3))))
+
+;; Validates paired Kotlin+d8 wall invariants for debug or release mode.
+(def- check-kt-d8-wall ((stats (map str RawWallStat)) (d8-k str) (tot-k str) (ctx str)) -> i64
+  (let* ((rk (get stats "kotlinc"))
+         (rd (get stats d8-k))
+         (rt (get stats tot-k))
+         (wk (rawwallstat-wall rk))
+         (wd (rawwallstat-wall rd))
+         (wt (rawwallstat-wall rt)))
+    (cond
+      ((or (not (= (wallstat-runs wk) (wallstat-runs wd)))
+           (not (= (wallstat-runs wk) (wallstat-runs wt)))
+           (not (= (wallstat-warmup wk) (wallstat-warmup wd)))
+           (not (= (wallstat-warmup wk) (wallstat-warmup wt))))
+       (error (cat "merge_clean_aot_compile: paired kotlinc+d8 runs/warmup mismatch at " ctx "." tot-k)))
+      ((< (wallstat-min-us wt) (+ (wallstat-min-us wk) (wallstat-min-us wd)))
+       (error (cat "merge_clean_aot_compile: paired wall min_us violation at " ctx "." tot-k)))
+      ((not (= (rawwallstat-output-bytes rt) (rawwallstat-output-bytes rd)))
+       (error (cat "merge_clean_aot_compile: paired output_bytes mismatch at " ctx "." tot-k)))
+      (t 0))))
+
+;; Validates paired Kotlin+d8 perf invariants for debug or release mode.
+(def- check-kt-d8-perf ((perf (map str PerfStat)) (d8-k str) (tot-k str) (ctx str)) -> i64
+  (let ((pk (get perf "kotlinc"))
+        (pd (get perf d8-k))
+        (pt (get perf tot-k)))
+    (cond
+      ((or (not (= (perfstat-runs pk) (perfstat-runs pd)))
+           (not (= (perfstat-runs pk) (perfstat-runs pt))))
+       (error (cat "merge_clean_aot_compile: paired perf runs mismatch at " ctx "." tot-k)))
+      ((< (perfstat-min-v pt) (+ (perfstat-min-v pk) (perfstat-min-v pd)))
+       (error (cat "merge_clean_aot_compile: paired perf min violation at " ctx "." tot-k)))
+      ((> (perfstat-max-v pt) (+ (perfstat-max-v pk) (perfstat-max-v pd)))
+       (error (cat "merge_clean_aot_compile: paired perf max violation at " ctx "." tot-k)))
+      (t 0))))
+
+;; Decodes one Android Gradle Compose row from object o and checks its invariants.
+(def- decode-gradle-row ((o (map str sym)) (ctx str) (allow-legacy bool)
+                         (warns (list str))) -> (pair GradleRow (list str))
+  (let* ((id (req-str o "id" ctx))
+         (sp-l (find-gradle-spec id (canonical-gradle-specs)))
+         (_ (if (null sp-l)
+              (error (cat "merge_clean_aot_compile: unknown Gradle id " id " in " ctx))
+              0))
+         (sp (car sp-l))
+         (row-ctx (cat ctx "[" id "]"))
+         (kind (req-str o "kind" row-ctx))
+         (src (req-str o "source" row-ctx))
+         (_ (if (not (equal kind (gradlespec-kind sp)))
+              (error (cat "merge_clean_aot_compile: kind mismatch for " row-ctx ": got " kind))
+              0))
+         (_ (check-repo-source src (gradlespec-source sp) row-ctx))
+         (r-dbg (decode-raw-wall o "assemble_debug" row-ctx nil allow-legacy warns))
+         (p-dbg (decode-perf-stat o "assemble_debug_perf" row-ctx))
+         (r-rel (decode-raw-wall o "assemble_release_r8" row-ctx nil allow-legacy (cdr r-dbg)))
+         (p-rel (decode-perf-stat o "assemble_release_r8_perf" row-ctx))
+         (apk (req-i64 o "release_apk_bytes" row-ctx))
+         (dex (req-i64 o "release_classes_dex_bytes" row-ctx))
+         (dgz (req-i64 o "release_classes_dex_gzip9_bytes" row-ctx))
+         (has-kl (has o "kotlin_physical_source_lines"))
+         (kl (if has-kl (req-i64 o "kotlin_physical_source_lines" row-ctx) 0))
+         (_ (cond
+              ((not (= apk (rawwallstat-output-bytes (car r-rel))))
+               (error (cat "merge_clean_aot_compile: release_apk_bytes != assemble_release_r8.output_bytes at " row-ctx)))
+              ((or (<= apk 0) (< dex 112) (<= dgz 0) (> dgz dex))
+               (error (cat "merge_clean_aot_compile: invalid Gradle APK/DEX sizes at " row-ctx)))
+              ((and has-kl (<= kl 0))
+               (error (cat "merge_clean_aot_compile: invalid kotlin_physical_source_lines<=0 at " row-ctx)))
+              (t 0))))
+    (cons (make-gradlerow id kind src (car r-dbg) p-dbg (car r-rel) p-rel apk dex dgz has-kl kl)
+          (cdr r-rel))))
+
+;; Inserts all Gradle rows from a JSON array into acc, rejecting duplicates.
+(def- decode-gradle-vec ((v (vec sym)) (i i64) (n i64) (ctx str) (allow-legacy bool)
+                         (acc (map str GradleRow)) (warns (list str))) -> (pair (map str GradleRow) (list str))
+  (if (>= i n)
+    (cons acc warns)
+    (let ((elem (at v i)))
+      (if (not (mapp elem))
+        (error (cat "merge_clean_aot_compile: expected Gradle row object at " ctx "[" (str i) "]"))
+        (let* ((r (decode-gradle-row (j-erase elem) ctx allow-legacy warns))
+               (row (car r))
+               (id (gradlerow-id row)))
+          (if (has acc id)
+            (error (cat "merge_clean_aot_compile: duplicate Gradle id " id " in " ctx))
+            (decode-gradle-vec v (+ i 1) n ctx allow-legacy (put acc id row) (cdr r))))))))
+
+;; Decodes one Linux wall workload row and checks source and paired Kotlin+d8 invariants.
+(def- decode-linux-wall-row ((o (map str sym)) (ctx str) (allow-legacy bool)
+                             (warns (list str))) -> (pair LinuxWallRow (list str))
+  (let* ((id (req-str o "workload" ctx))
+         (sp-l (find-workload-spec id (canonical-workloads)))
+         (_ (if (null sp-l)
+              (error (cat "merge_clean_aot_compile: unknown Linux workload " id " in " ctx))
+              0))
+         (sp (car sp-l))
+         (row-ctx (cat ctx "[" id "]"))
+         (src (req-str o "source" row-ctx))
+         (_ (check-repo-source src (workloadspec-source sp) row-ctx))
+         (st-r (decode-wall-keys o (linux-metric-keys) row-ctx allow-legacy (map) warns))
+         (stats (car st-r))
+         (_ (check-kt-d8-wall stats "d8_debug" "kotlinc_plus_d8_debug" row-ctx))
+         (_ (check-kt-d8-wall stats "d8_release" "kotlinc_plus_d8_release" row-ctx))
+         (has-s (has o "linux_stripped_release_sizes"))
+         (smap (if has-s
+                 (decode-linux-stripped (req-obj o "linux_stripped_release_sizes" row-ctx)
+                                        (cat row-ctx ".linux_stripped_release_sizes"))
+                 (map))))
+    (cons (make-linuxwallrow id src stats has-s smap) (cdr st-r))))
+
+;; Inserts all Linux wall workload rows from a JSON array into acc, rejecting duplicates.
+(def- decode-linux-wall-vec ((v (vec sym)) (i i64) (n i64) (ctx str) (allow-legacy bool)
+                             (acc (map str LinuxWallRow))
+                             (warns (list str))) -> (pair (map str LinuxWallRow) (list str))
+  (if (>= i n)
+    (cons acc warns)
+    (let ((elem (at v i)))
+      (if (not (mapp elem))
+        (error (cat "merge_clean_aot_compile: expected workload object at " ctx "[" (str i) "]"))
+        (let* ((r (decode-linux-wall-row (j-erase elem) ctx allow-legacy warns))
+               (row (car r))
+               (id (linuxwallrow-id row)))
+          (if (has acc id)
+            (error (cat "merge_clean_aot_compile: duplicate Linux wall workload " id " in " ctx))
+            (decode-linux-wall-vec v (+ i 1) n ctx allow-legacy (put acc id row) (cdr r))))))))
+
+;; Decodes and validates all --linux input documents into one LinuxWallBundle.
+(def- ingest-linux-wall-loop ((docs (list (pair str str))) (allow-legacy bool)
+                              (has-prev bool) (prev-tc LinuxToolchains) (prev-meth str)
+                              (rows (map str LinuxWallRow)) (grows (map str GradleRow))
+                              (warns (list str))) -> (pair LinuxWallBundle (list str))
+  (if (null docs)
+    (cons (make-linuxwallbundle prev-tc prev-meth rows grows) warns)
+    (let* ((doc (car docs))
+           (label (car doc))
+           (root (parse-json-root (cdr doc) label))
+           (plat (req-str root "platform" label))
+           (_ (if (not (equal plat "linux-x86_64"))
+                (error (cat "merge_clean_aot_compile: expected platform linux-x86_64 in " label ", got " plat))
+                0))
+           (meth (req-str root "methodology" label))
+           (_ (check-clean-provenance meth (cat label ".methodology")))
+           (tco (req-obj root "toolchains" label))
+           (tc (make-linuxtoolchains
+                 (req-str tco "clang" (cat label ".toolchains"))
+                 (req-str tco "swiftc" (cat label ".toolchains"))
+                 (req-str tco "kotlinc" (cat label ".toolchains"))
+                 (req-str tco "gradle" (cat label ".toolchains"))
+                 (req-str tco "android_sdk" (cat label ".toolchains"))))
+           (_ (check-clean-provenance (linuxtoolchains-clang tc) (cat label ".toolchains.clang")))
+           (_ (check-clean-provenance (linuxtoolchains-swiftc tc) (cat label ".toolchains.swiftc")))
+           (_ (check-clean-provenance (linuxtoolchains-kotlinc tc) (cat label ".toolchains.kotlinc")))
+           (_ (check-clean-provenance (linuxtoolchains-gradle tc) (cat label ".toolchains.gradle")))
+           (_ (check-clean-provenance (linuxtoolchains-android-sdk tc) (cat label ".toolchains.android_sdk")))
+           (_ (if (and has-prev
+                       (or (not (equal (linuxtoolchains-clang tc) (linuxtoolchains-clang prev-tc)))
+                           (not (equal (linuxtoolchains-swiftc tc) (linuxtoolchains-swiftc prev-tc)))
+                           (not (equal (linuxtoolchains-kotlinc tc) (linuxtoolchains-kotlinc prev-tc)))
+                           (not (equal (linuxtoolchains-gradle tc) (linuxtoolchains-gradle prev-tc)))
+                           (not (equal (linuxtoolchains-android-sdk tc) (linuxtoolchains-android-sdk prev-tc)))
+                           (not (equal meth prev-meth))))
+                (error (cat "merge_clean_aot_compile: inconsistent Linux wall provenance across shards at " label))
+                0))
+           (wv (req-vec root "workloads" label))
+           (r1 (decode-linux-wall-vec wv 0 (len wv) label allow-legacy rows warns))
+           (r2 (if (has root "android_gradle_compose")
+                 (let ((gv (req-vec root "android_gradle_compose" label)))
+                   (decode-gradle-vec gv 0 (len gv) label allow-legacy grows (cdr r1)))
+                 (cons grows (cdr r1)))))
+      (ingest-linux-wall-loop (cdr docs) allow-legacy t tc meth (car r1) (car r2) (cdr r2)))))
+
+;; Decodes one Linux perf workload row and validates its counter and size invariants.
+(def- decode-linux-perf-row ((o (map str sym)) (ctx str)) -> LinuxPerfRow
+  (let* ((id (req-str o "workload" ctx))
+         (sp-l (find-workload-spec id (canonical-workloads)))
+         (_ (if (null sp-l)
+              (error (cat "merge_clean_aot_compile: unknown Linux perf workload " id " in " ctx))
+              0))
+         (sp (car sp-l))
+         (row-ctx (cat ctx "[" id "]"))
+         (src (req-str o "source" row-ctx))
+         (_ (check-repo-source src (workloadspec-source sp) row-ctx))
+         (po (req-obj o "perf_instructions_u" row-ctx))
+         (pmap (decode-perf-keys po (linux-metric-keys) (cat row-ctx ".perf_instructions_u") (map)))
+         (_ (check-kt-d8-perf pmap "d8_debug" "kotlinc_plus_d8_debug" row-ctx))
+         (_ (check-kt-d8-perf pmap "d8_release" "kotlinc_plus_d8_release" row-ctx))
+         (kt-src (decode-size-rec o "kotlin_emitted_source_total" nil row-ctx))
+         (smap (decode-linux-stripped (req-obj o "linux_stripped_release_sizes" row-ctx)
+                                      (cat row-ctx ".linux_stripped_release_sizes"))))
+    (make-linuxperfrow id src pmap kt-src smap)))
+
+;; Inserts all Linux perf workload rows from a JSON array into acc, rejecting duplicates.
+(def- decode-linux-perf-vec ((v (vec sym)) (i i64) (n i64) (ctx str)
+                             (acc (map str LinuxPerfRow))) -> (map str LinuxPerfRow)
+  (if (>= i n)
+    acc
+    (let ((elem (at v i)))
+      (if (not (mapp elem))
+        (error (cat "merge_clean_aot_compile: expected perf workload object at " ctx "[" (str i) "]"))
+        (let* ((row (decode-linux-perf-row (j-erase elem) ctx))
+               (id (linuxperfrow-id row)))
+          (if (has acc id)
+            (error (cat "merge_clean_aot_compile: duplicate Linux perf workload " id " in " ctx))
+            (decode-linux-perf-vec v (+ i 1) n ctx (put acc id row))))))))
+
+;; Decodes and validates all --linux-perf input documents into one LinuxPerfBundle.
+(def- ingest-linux-perf-loop ((docs (list (pair str str))) (has-prev bool)
+                              (p-clang str) (p-swift str) (p-kt str) (p-sdk str) (p-meth str)
+                              (rows (map str LinuxPerfRow))) -> LinuxPerfBundle
+  (if (null docs)
+    (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth rows)
+    (let* ((doc (car docs))
+           (label (car doc))
+           (root (parse-json-root (cdr doc) label))
+           (plat (req-str root "platform" label))
+           (_ (if (not (equal plat "linux-x86_64"))
+                (error (cat "merge_clean_aot_compile: expected platform linux-x86_64 in " label ", got " plat))
+                0))
+           (meth (req-str root "methodology" label))
+           (_ (check-clean-provenance meth (cat label ".methodology")))
+           (tco (req-obj root "toolchains" label))
+           (cl (req-str tco "clang" (cat label ".toolchains")))
+           (sw (req-str tco "swiftc" (cat label ".toolchains")))
+           (kt (req-str tco "kotlinc" (cat label ".toolchains")))
+           (sdk (req-str tco "android_sdk" (cat label ".toolchains")))
+           (_ (check-clean-provenance cl (cat label ".toolchains.clang")))
+           (_ (check-clean-provenance sw (cat label ".toolchains.swiftc")))
+           (_ (check-clean-provenance kt (cat label ".toolchains.kotlinc")))
+           (_ (check-clean-provenance sdk (cat label ".toolchains.android_sdk")))
+           (_ (if (and has-prev
+                       (or (not (equal cl p-clang)) (not (equal sw p-swift))
+                           (not (equal kt p-kt)) (not (equal sdk p-sdk))
+                           (not (equal meth p-meth))))
+                (error (cat "merge_clean_aot_compile: inconsistent Linux perf provenance across shards at " label))
+                0))
+           (wv (req-vec root "workloads" label))
+           (rows2 (decode-linux-perf-vec wv 0 (len wv) label rows)))
+      (ingest-linux-perf-loop (cdr docs) t cl sw kt sdk meth rows2))))
+
+;; Decodes and validates all --linux-gradle input documents into one GradleBundle.
+(def- ingest-gradle-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
+                          (p-gr str) (p-sdk str) (p-meth str)
+                          (rows (map str GradleRow))
+                          (warns (list str))) -> (pair GradleBundle (list str))
+  (if (null docs)
+    (cons (make-gradlebundle p-gr p-sdk p-meth rows) warns)
+    (let* ((doc (car docs))
+           (label (car doc))
+           (root (parse-json-root (cdr doc) label))
+           (plat (req-str root "platform" label))
+           (_ (if (not (equal plat "linux-x86_64-android-gradle"))
+                (error (cat "merge_clean_aot_compile: expected platform linux-x86_64-android-gradle in " label ", got " plat))
+                0))
+           (meth (req-str root "methodology" label))
+           (_ (check-clean-provenance meth (cat label ".methodology")))
+           (tco (req-obj root "toolchains" label))
+           (gr (req-str tco "gradle" (cat label ".toolchains")))
+           (sdk (req-str tco "android_sdk" (cat label ".toolchains")))
+           (_ (if (equal gr "skipped")
+                (error (cat "merge_clean_aot_compile: invalid gradle=\"skipped\" in " label))
+                0))
+           (_ (check-clean-provenance gr (cat label ".toolchains.gradle")))
+           (_ (check-clean-provenance sdk (cat label ".toolchains.android_sdk")))
+           (_ (if (and has-prev
+                       (or (not (equal gr p-gr)) (not (equal sdk p-sdk)) (not (equal meth p-meth))))
+                (error (cat "merge_clean_aot_compile: inconsistent Gradle provenance across shards at " label))
+                0))
+           (gv (req-vec root "android_gradle_compose" label))
+           (r1 (decode-gradle-vec gv 0 (len gv) label allow-legacy rows warns)))
+      (ingest-gradle-loop (cdr docs) allow-legacy t gr sdk meth (car r1) (cdr r1)))))
+
+;; Decodes a macOS workload's required metrics, checking zero_vm_symbols_audit honestly.
+(def- decode-mac-row ((o (map str sym)) (ctx str) (allow-legacy bool) (exact-scope bool)
+                      (warns (list str))) -> (pair MacRow (list str))
+  (let* ((id (req-str o "workload" ctx))
+         (sp-l (find-workload-spec id (canonical-workloads)))
+         (_ (if (null sp-l)
+              (error (cat "merge_clean_aot_compile: unknown macOS workload " id " in " ctx))
+              0))
+         (sp (car sp-l))
+         (row-ctx (cat ctx "[" id "]"))
+         (src (req-str o "source" row-ctx))
+         (_ (check-repo-source src (workloadspec-source sp) row-ctx))
+         (has-aud (has o "zero_vm_symbols_audit"))
+         (audit (if has-aud (req-str o "zero_vm_symbols_audit" row-ctx) ""))
+         (verified (and exact-scope has-aud (equal audit "PASS")))
+         (w-aud (cond
+                  ((and has-aud (not (equal audit "PASS")))
+                   (error (cat "merge_clean_aot_compile: non-PASS zero-VM audit at " row-ctx)))
+                  (verified warns)
+                  (allow-legacy
+                   (cons (cat "no verified exact-artifact symbol audit at " row-ctx " (omitting zero_vm_symbols_audit)") warns))
+                  (t
+                   (error (cat "merge_clean_aot_compile: missing exact-artifact zero-VM audit at " row-ctx)))))
+         (has-al (has o "alien_physical_source_lines"))
+         (has-sl (has o "swift_physical_source_lines"))
+         (al (if has-al (req-i64 o "alien_physical_source_lines" row-ctx) 0))
+         (sl (if has-sl (req-i64 o "swift_physical_source_lines" row-ctx) 0))
+         (_ (if (or (and has-al (<= al 0)) (and has-sl (<= sl 0)))
+              (error (cat "merge_clean_aot_compile: invalid physical source line count<=0 at " row-ctx))
+              0))
+         (r-base (decode-wall-keys o (mac-base-keys) row-ctx allow-legacy (map) w-aud))
+         (s0 (car r-base))
+         (w0 (cdr r-base))
+         ;; Release artifacts and ios.o on macOS must carry Mach-O __TEXT/__text sizes.
+         (_ (if (and (rawwallstat-has-text (get s0 "alien_direct_arm64_ios_obj"))
+                     (rawwallstat-has-text (get s0 "alien_direct_arm64_linked_release_o2"))
+                     (rawwallstat-has-text (get s0 "alien_direct_arm64_linked_release_os"))
+                     (rawwallstat-has-text (get s0 "c11_clang_o2_linked"))
+                     (rawwallstat-has-text (get s0 "swiftc_osize_stripped")))
+              0
+              (error (cat "merge_clean_aot_compile: missing required Mach-O text_bytes at " row-ctx))))
+         (need-fs (or (equal id "alienpic") (equal id "pulse_feed")))
+         (has-fs (has o "alien_direct_arm64_full_from_scratch_o1"))
+         (_ (if (and need-fs (not has-fs))
+              (error (cat "merge_clean_aot_compile: missing required from-scratch metrics at " row-ctx))
+              0))
+         (r-all (if has-fs
+                  (decode-wall-keys o (mac-from-scratch-keys) row-ctx allow-legacy s0 w0)
+                  (cons s0 w0)))
+         (_ (if has-fs
+              (if (and (rawwallstat-has-text (get (car r-all) "alien_direct_arm64_full_from_scratch_os"))
+                       (rawwallstat-has-text (get (car r-all) "c11_clang_full_from_scratch_o2")))
+                0
+                (error (cat "merge_clean_aot_compile: missing Mach-O text_bytes on from-scratch release at " row-ctx)))
+              0)))
+    (cons (make-macrow id src verified audit (car r-all) has-fs (and has-al has-sl) al sl) (cdr r-all))))
+
+;; Decodes the handwritten_swiftui_pulse_feed object from a macOS document.
+(def- decode-mac-hw ((root (map str sym)) (ctx str) (allow-legacy bool)
+                     (warns (list str))) -> (pair MacHw (list str))
+  (let* ((hw-ctx (cat ctx ".handwritten_swiftui_pulse_feed"))
+         (o (req-obj root "handwritten_swiftui_pulse_feed" ctx))
+         (src (req-str o "source" hw-ctx))
+         (_ (check-repo-source src "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift" hw-ctx))
+         (r1 (decode-raw-wall o "swiftc_onone" hw-ctx nil allow-legacy warns))
+         (r2 (decode-raw-wall o "swiftc_o" hw-ctx nil allow-legacy (cdr r1)))
+         (r3 (decode-raw-wall o "swiftc_osize_stripped" hw-ctx t allow-legacy (cdr r2))))
+    (cons (make-machw src (car r1) (car r2) (car r3)) (cdr r3))))
+
+;; Inserts all macOS workload rows from a JSON array into acc, tracking hw-by-id.
+(def- decode-mac-vec ((v (vec sym)) (i i64) (n i64) (ctx str) (hw MacHw) (allow-legacy bool)
+                      (exact-scope bool) (acc (map str MacRow)) (hw-map (map str MacHw))
+                      (warns (list str))) -> (values (map str MacRow) (map str MacHw) (list str))
+  (if (>= i n)
+    (values acc hw-map warns)
+    (let ((elem (at v i)))
+      (if (not (mapp elem))
+        (error (cat "merge_clean_aot_compile: expected macOS workload object at " ctx "[" (str i) "]"))
+        (let* ((r (decode-mac-row (j-erase elem) ctx allow-legacy exact-scope warns))
+               (row (car r))
+               (id (macrow-id row)))
+          (if (has acc id)
+            (error (cat "merge_clean_aot_compile: duplicate macOS workload " id " in " ctx))
+            (decode-mac-vec v (+ i 1) n ctx hw allow-legacy exact-scope
+                            (put acc id row) (put hw-map id hw) (cdr r))))))))
+
+;; Decodes and validates all --macos-ios input documents into one MacBundle.
+(def- ingest-mac-loop ((docs (list (pair str str))) (single bool) (allow-legacy bool)
+                       (has-prev bool) (p-cpu str) (p-tc MacToolchains) (p-meth str) (first-hw MacHw)
+                       (rows (map str MacRow)) (hw-map (map str MacHw))
+                       (warns (list str))) -> (pair MacBundle (list str))
+  (if (null docs)
+    (cons (make-macbundle p-cpu p-tc p-meth rows hw-map single first-hw) warns)
+    (let* ((doc (car docs))
+           (label (car doc))
+           (root (parse-json-root (cdr doc) label))
+           (plat (req-str root "platform" label))
+           (_ (if (not (equal plat "macos-arm64-iphoneos"))
+                (error (cat "merge_clean_aot_compile: expected platform macos-arm64-iphoneos in " label ", got " plat))
+                0))
+           (cpu (req-str root "cpu" label))
+           (meth (req-str root "methodology" label))
+           (_ (check-clean-provenance cpu (cat label ".cpu")))
+           (_ (check-clean-provenance meth (cat label ".methodology")))
+           (tco (req-obj root "toolchains" label))
+           (tc (make-mactoolchains
+                 (normalize-ws (req-str tco "xcode" (cat label ".toolchains")))
+                 (req-str tco "swiftc" (cat label ".toolchains"))
+                 (req-str tco "clang" (cat label ".toolchains"))))
+           (_ (check-clean-provenance (mactoolchains-xcode tc) (cat label ".toolchains.xcode")))
+           (_ (check-clean-provenance (mactoolchains-swiftc tc) (cat label ".toolchains.swiftc")))
+           (_ (check-clean-provenance (mactoolchains-clang tc) (cat label ".toolchains.clang")))
+           (_ (if (and has-prev
+                       (or (not (equal cpu p-cpu))
+                           (not (equal meth p-meth))
+                           (not (equal (mactoolchains-xcode tc) (mactoolchains-xcode p-tc)))
+                           (not (equal (mactoolchains-swiftc tc) (mactoolchains-swiftc p-tc)))
+                           (not (equal (mactoolchains-clang tc) (mactoolchains-clang p-tc)))))
+                (error (cat "merge_clean_aot_compile: inconsistent macOS provenance across shards at " label))
+                0))
+           (exact-scope (and (has root "zero_vm_symbols_audit_scope")
+                             (equal (req-str root "zero_vm_symbols_audit_scope" label) "final-timed-release-links-before-strip")))
+           (hw-r (decode-mac-hw root label allow-legacy warns))
+           (hw (car hw-r))
+           (wv (req-vec root "workloads" label)))
+      (bind ((rows2 (map str MacRow)) (hw2 (map str MacHw)) (w2 (list str)))
+            (decode-mac-vec wv 0 (len wv) label hw allow-legacy exact-scope rows hw-map (cdr hw-r))
+        (ingest-mac-loop (cdr docs) single allow-legacy t cpu tc meth
+                         (if has-prev first-hw hw) rows2 hw2 w2)))))
+
+;; ---------------------------------------------------------------------------
+;; Cross-mode, completeness, and warmup/runs scope validation
+;; ---------------------------------------------------------------------------
+
+;; Verifies that all 7 canonical workloads exist in Linux wall, perf, and macOS maps.
+(def- check-all-workloads-present ((specs (list WorkloadSpec))
+                                   (lmap (map str LinuxWallRow))
+                                   (pmap (map str LinuxPerfRow))
+                                   (mmap (map str MacRow))) -> i64
+  (if (null specs)
+    0
+    (let ((id (workloadspec-id (car specs))))
+      (cond
+        ((not (has lmap id))
+         (error (cat "merge_clean_aot_compile: missing Linux wall workload: " id)))
+        ((not (has pmap id))
+         (error (cat "merge_clean_aot_compile: missing Linux perf workload: " id)))
+        ((not (has mmap id))
+         (error (cat "merge_clean_aot_compile: missing macOS workload: " id)))
+        (t (check-all-workloads-present (cdr specs) lmap pmap mmap))))))
+
+;; Verifies that all 4 canonical Gradle Compose rows exist without gaps.
+(def- check-all-gradle-present ((specs (list GradleSpec)) (gmap (map str GradleRow))) -> i64
+  (if (null specs)
+    0
+    (let ((id (gradlespec-id (car specs))))
+      (if (not (has gmap id))
+        (error (cat "merge_clean_aot_compile: missing Android Gradle Compose row: " id))
+        (check-all-gradle-present (cdr specs) gmap)))))
+
+;; Merges embedded --linux Gradle rows with --linux-gradle rows, rejecting duplicate IDs.
+(def- merge-gradle-maps ((keys (list str)) (src (map str GradleRow))
+                         (dst (map str GradleRow))) -> (map str GradleRow)
+  (if (null keys)
+    dst
+    (let ((k (car keys)))
+      (if (has dst k)
+        (error (cat "merge_clean_aot_compile: duplicate Gradle id " k " across --linux and --linux-gradle"))
+        (merge-gradle-maps (cdr keys) src (put dst k (get src k)))))))
+
+;; Checks that every workload shares the same (runs, warmup) scope per Linux wall key.
+(def- check-linux-wall-scope-keys ((keys (list str)) (ref (map str RawWallStat))
+                                   (cur (map str RawWallStat)) (wid str)) -> i64
+  (if (null keys)
+    0
+    (let* ((k (car keys))
+           (r (rawwallstat-wall (get ref k)))
+           (c (rawwallstat-wall (get cur k))))
+      (if (or (not (= (wallstat-runs r) (wallstat-runs c)))
+              (not (= (wallstat-warmup r) (wallstat-warmup c))))
+        (error (cat "merge_clean_aot_compile: inconsistent Linux wall runs/warmup scope on " wid "." k))
+        (check-linux-wall-scope-keys (cdr keys) ref cur wid)))))
+
+;; Checks uniform (runs, warmup) scope across all 7 Linux wall workloads.
+(def- check-linux-wall-scopes ((specs (list WorkloadSpec)) (ref (map str RawWallStat))
+                               (lmap (map str LinuxWallRow))) -> i64
+  (if (null specs)
+    0
+    (let* ((id (workloadspec-id (car specs)))
+           (row (get lmap id)))
+      (check-linux-wall-scope-keys (linux-metric-keys) ref (linuxwallrow-stats row) id)
+      (check-linux-wall-scopes (cdr specs) ref lmap))))
+
+;; Checks uniform runs scope per Linux perf key across all 7 workloads.
+(def- check-linux-perf-scope-keys ((keys (list str)) (ref (map str PerfStat))
+                                   (cur (map str PerfStat)) (wid str)) -> i64
+  (if (null keys)
+    0
+    (let* ((k (car keys))
+           (r (get ref k))
+           (c (get cur k)))
+      (if (not (= (perfstat-runs r) (perfstat-runs c)))
+        (error (cat "merge_clean_aot_compile: inconsistent Linux perf runs scope on " wid "." k))
+        (check-linux-perf-scope-keys (cdr keys) ref cur wid)))))
+
+;; Checks uniform perf runs scope across all 7 Linux perf workloads.
+(def- check-linux-perf-scopes ((specs (list WorkloadSpec)) (ref (map str PerfStat))
+                               (pmap (map str LinuxPerfRow))) -> i64
+  (if (null specs)
+    0
+    (let* ((id (workloadspec-id (car specs)))
+           (row (get pmap id)))
+      (check-linux-perf-scope-keys (linux-metric-keys) ref (linuxperfrow-perf row) id)
+      (check-linux-perf-scopes (cdr specs) ref pmap))))
+
+;; Checks uniform (runs, warmup) scope across all 7 macOS workloads (base + from-scratch).
+(def- check-mac-scopes ((specs (list WorkloadSpec)) (ref (map str RawWallStat))
+                        (mmap (map str MacRow))) -> i64
+  (if (null specs)
+    0
+    (let* ((id (workloadspec-id (car specs)))
+           (row (get mmap id))
+           (cur (macrow-stats row)))
+      (check-linux-wall-scope-keys (mac-base-keys) ref cur id)
+      (if (macrow-has-from-scratch row)
+        (check-linux-wall-scope-keys (mac-from-scratch-keys) ref cur id)
+        0)
+      (check-mac-scopes (cdr specs) ref mmap))))
+
+;; Checks uniform wall and perf trial scopes across all 4 Android Gradle Compose rows.
+(def- check-gradle-scopes ((specs (list GradleSpec)) (ref GradleRow)
+                           (gmap (map str GradleRow))) -> i64
+  (if (null specs)
+    0
+    (let* ((id (gradlespec-id (car specs)))
+           (cur (get gmap id))
+           (rd (rawwallstat-wall (gradlerow-dbg-wall ref)))
+           (cd (rawwallstat-wall (gradlerow-dbg-wall cur)))
+           (rr (rawwallstat-wall (gradlerow-rel-wall ref)))
+           (cr (rawwallstat-wall (gradlerow-rel-wall cur))))
+      (if (or (not (= (wallstat-runs rd) (wallstat-runs cd)))
+              (not (= (wallstat-warmup rd) (wallstat-warmup cd)))
+              (not (= (wallstat-runs rr) (wallstat-runs cr)))
+              (not (= (wallstat-warmup rr) (wallstat-warmup cr)))
+              (not (= (perfstat-runs (gradlerow-dbg-perf ref)) (perfstat-runs (gradlerow-dbg-perf cur))))
+              (not (= (perfstat-runs (gradlerow-rel-perf ref)) (perfstat-runs (gradlerow-rel-perf cur)))))
+        (error (cat "merge_clean_aot_compile: inconsistent Gradle runs/warmup scope on " id))
+        (check-gradle-scopes (cdr specs) ref gmap)))))
+
+;; Checks that wall and perf agree on raw_bytes and text_bytes when both supply ELF sizes.
+(def- check-shared-elf-sizes ((keys (list str)) (ws (map str SizeRec)) (ps (map str SizeRec))
+                              (wid str)) -> i64
+  (if (null keys)
+    0
+    (let* ((k (car keys))
+           (a (get ws k))
+           (b (get ps k)))
+      (if (or (not (= (sizerec-raw-bytes a) (sizerec-raw-bytes b)))
+              (not (= (sizerec-text-bytes a) (sizerec-text-bytes b))))
+        (error (cat "merge_clean_aot_compile: wall vs perf stripped size mismatch on " wid "." k
+                    " (wall raw=" (str (sizerec-raw-bytes a)) ", perf raw=" (str (sizerec-raw-bytes b)) ")"))
+        (check-shared-elf-sizes (cdr keys) ws ps wid)))))
+
+;; Picks an optional size entry from perf if present (verifying raw_bytes against wall), else wall.
+(def- resolve-opt-size ((ps (map str SizeRec)) (pk str) (w-raw RawWallStat) (ctx str)) -> SizeRec
+  (if (has ps pk)
+    (let ((psz (get ps pk)))
+      (if (not (= (sizerec-raw-bytes psz) (rawwallstat-output-bytes w-raw)))
+        (error (cat "merge_clean_aot_compile: perf vs wall raw_bytes mismatch on " ctx "." pk
+                    " (perf=" (str (sizerec-raw-bytes psz)) ", wall=" (str (rawwallstat-output-bytes w-raw)) ")"))
+        psz))
+    (make-sizerec (rawwallstat-output-bytes w-raw) nil 0 (rawwallstat-gzip9-bytes w-raw))))
+
+;; Extracts plain WallStat map from a RawWallStat map for v1 compile_wall_us output.
+(def- strip-raw-wall-map ((keys (list str)) (src (map str RawWallStat))
+                          (acc (map str WallStat))) -> (map str WallStat)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (strip-raw-wall-map (cdr keys) src (put acc k (rawwallstat-wall (get src k)))))))
+
+;; Combines Linux wall, Linux perf, and macOS rows for one workload, checking cross-mode parity.
+(def- merge-one-linux-row ((sp WorkloadSpec) (lw LinuxWallRow) (lp LinuxPerfRow) (mw MacRow)
+                           (allow-legacy bool) (warns (list str))) -> (pair MergedLinuxRow (list str))
+  (let* ((id (workloadspec-id sp))
+         (lstats (linuxwallrow-stats lw))
+         (mstats (macrow-stats mw))
+         (pstrip (linuxperfrow-stripped lp))
+         (w-ios (get lstats "alien_direct_arm64_ios_obj"))
+         (m-ios (get mstats "alien_direct_arm64_ios_obj"))
+         (w-and (get lstats "alien_direct_arm64_android_obj"))
+         (p-and (get pstrip "alien_direct_arm64_android_obj"))
+         (w-c11 (get lstats "alien_emit_c11"))
+         (m-c11 (get mstats "alien_emit_c11"))
+         (w-sw (get lstats "alien_emit_swift"))
+         (w-kt (get lstats "alien_emit_kotlin"))
+         (p-kt (linuxperfrow-kt-src lp))
+         (_ (cond
+              ((not (= (rawwallstat-output-bytes w-ios) (rawwallstat-output-bytes m-ios)))
+               (error (cat "merge_clean_aot_compile: cross-platform ios-arm64.o size mismatch on " id
+                           " (linux=" (str (rawwallstat-output-bytes w-ios))
+                           ", macos=" (str (rawwallstat-output-bytes m-ios)) ")")))
+              ((not (= (rawwallstat-output-bytes w-and) (sizerec-raw-bytes p-and)))
+               (error (cat "merge_clean_aot_compile: wall vs perf android-arm64.o size mismatch on " id
+                           " (wall=" (str (rawwallstat-output-bytes w-and))
+                           ", perf=" (str (sizerec-raw-bytes p-and)) ")")))
+              ((not (= (rawwallstat-output-bytes w-c11) (rawwallstat-output-bytes m-c11)))
+               (error (cat "merge_clean_aot_compile: cross-platform emitted C11 size mismatch on " id)))
+              (t 0)))
+         (_ (if (linuxwallrow-has-stripped lw)
+              (check-shared-elf-sizes (linux-elf-size-keys) (linuxwallrow-stripped lw) pstrip id)
+              0))
+         (w2
+           (cond
+             ((= (rawwallstat-output-bytes w-kt) (sizerec-raw-bytes p-kt))
+              warns)
+             ((and allow-legacy (< (rawwallstat-output-bytes w-kt) (sizerec-raw-bytes p-kt)))
+              (cons (cat "legacy single-file alien_emit_kotlin wall size on " id
+                         " (wall=" (str (rawwallstat-output-bytes w-kt))
+                         " B < perf total=" (str (sizerec-raw-bytes p-kt))
+                         " B); using perf kotlin_emitted_source_total")
+                    warns))
+             (t
+              (error (cat "merge_clean_aot_compile: wall vs perf Kotlin emitted source size mismatch on " id
+                          " (wall=" (str (rawwallstat-output-bytes w-kt))
+                          ", perf=" (str (sizerec-raw-bytes p-kt))
+                          "; pass --allow-legacy only for pre-kt-dir archives)")))))
+         (ios-sz (resolve-opt-size pstrip "alien_direct_arm64_ios_obj" w-ios id))
+         (_ (if (and (sizerec-has-text ios-sz)
+                     (not (= (sizerec-text-bytes ios-sz) (rawwallstat-text-bytes m-ios))))
+              (error (cat "merge_clean_aot_compile: cross-platform ios-arm64.o text_bytes mismatch on " id))
+              0))
+         (_ (if (has pstrip "d8_debug_dex")
+              (let ((dbg-sz (get pstrip "d8_debug_dex"))
+                    (w-dbg (get lstats "d8_debug")))
+                (if (= (sizerec-raw-bytes dbg-sz) (rawwallstat-output-bytes w-dbg))
+                  0
+                  (error (cat "merge_clean_aot_compile: perf vs wall d8_debug_dex raw_bytes mismatch on " id))))
+              0))
+         (jar-sz (resolve-opt-size pstrip "kotlinc_jar" (get lstats "kotlinc") id))
+         (dex-sz (resolve-opt-size pstrip "d8_release_classes_dex" (get lstats "d8_release") id)))
+    (cons
+      (make-mergedlinuxrow
+        id (workloadspec-source sp)
+        (strip-raw-wall-map (linux-metric-keys) lstats (map))
+        (linuxperfrow-perf lp)
+        (make-sizerec (rawwallstat-output-bytes w-c11) nil 0 (rawwallstat-gzip9-bytes w-c11))
+        (make-sizerec (rawwallstat-output-bytes w-sw) nil 0 (rawwallstat-gzip9-bytes w-sw))
+        p-kt
+        ios-sz
+        p-and
+        (get pstrip "c11_clang_o2_app_link_stripped")
+        (get pstrip "c11_clang_o2_full_stripped")
+        (get pstrip "swiftc_osize_stripped")
+        jar-sz
+        dex-sz)
+      w2)))
+
+;; Merges all 7 canonical Linux workload rows in order.
+(def- merge-linux-rows-loop ((specs (list WorkloadSpec))
+                             (lmap (map str LinuxWallRow))
+                             (pmap (map str LinuxPerfRow))
+                             (mmap (map str MacRow))
+                             (allow-legacy bool)
+                             (acc (list MergedLinuxRow))
+                             (warns (list str))) -> (pair (list MergedLinuxRow) (list str))
+  (if (null specs)
+    (cons (reverse acc) warns)
+    (let* ((sp (car specs))
+           (id (workloadspec-id sp))
+           (r (merge-one-linux-row sp (get lmap id) (get pmap id) (get mmap id) allow-legacy warns)))
+      (merge-linux-rows-loop (cdr specs) lmap pmap mmap allow-legacy (cons (car r) acc) (cdr r)))))
+
+;; ---------------------------------------------------------------------------
+;; Methodology metadata (read-only --meta template or provenance-derived default)
+;; ---------------------------------------------------------------------------
+
+;; Decodes an optional source_line_counts block from a --meta template.
+(def- decode-meta-lines ((root (map str sym)) (label str)) -> LineCounts
+  (if (not (has root "source_line_counts"))
+    (make-linecounts nil "" 0 0 0 0 0 0)
+    (let* ((slc (req-obj root "source_line_counts" label))
+           (ctx (cat label ".source_line_counts"))
+           (meth (req-str slc "method" ctx))
+           (ap (req-obj slc "alienpic" ctx))
+           (pf (req-obj slc "pulse_feed" ctx))
+           (apa (req-i64 ap "alien" (cat ctx ".alienpic")))
+           (aps (req-i64 ap "swiftui" (cat ctx ".alienpic")))
+           (apc (req-i64 ap "compose" (cat ctx ".alienpic")))
+           (apt (req-i64 ap "swiftui_plus_compose" (cat ctx ".alienpic")))
+           (pfa (req-i64 pf "alien" (cat ctx ".pulse_feed")))
+           (pfs (req-i64 pf "swiftui" (cat ctx ".pulse_feed")))
+           (pfc (req-i64 pf "compose" (cat ctx ".pulse_feed")))
+           (pft (req-i64 pf "swiftui_plus_compose" (cat ctx ".pulse_feed"))))
+      (if (or (<= apa 0) (<= aps 0) (<= apc 0) (not (= apt (+ aps apc)))
+              (<= pfa 0) (<= pfs 0) (<= pfc 0) (not (= pft (+ pfs pfc))))
+        (error (cat "merge_clean_aot_compile: invalid source_line_counts in " ctx))
+        (make-linecounts t meth apa aps apc pfa pfs pfc)))))
+
+;; Parses an optional read-only metadata template, rejecting merged results files.
+(def- decode-meta-template ((raw str) (label str)) -> MetaBlock
+  (let* ((root (parse-json-root raw label))
+         (_ (if (or (has root "linux_x86_64") (has root "macos_arm64_iphoneos") (has root "schema"))
+              (error (cat "merge_clean_aot_compile: --meta template must not be a merged results file (" label ")"))
+              0))
+         (mo (if (has root "methodology") (req-obj root "methodology" label) root))
+         (cs (req-obj mo "comparator_scope_notes" (cat label ".methodology")))
+         (use-note (has mo "reproduce_current_runner"))
+         (r-note (if use-note (req-str mo "reproduce_current_runner" (cat label ".methodology")) ""))
+         (rc (if use-note (map) (req-obj mo "reproduce_commands" (cat label ".methodology"))))
+         (mlc (decode-meta-lines root label)))
+    (make-metablock
+      (req-str mo "cold_process" label)
+      (req-str mo "linux_perf_stat" label)
+      (req-str mo "stripped_sizes_no_demo_assets" label)
+      (req-str cs "pulse_feed" (cat label ".comparator_scope_notes"))
+      (req-str cs "alienpic" (cat label ".comparator_scope_notes"))
+      (req-str cs "ios_runtime_boundary" (cat label ".comparator_scope_notes"))
+      use-note
+      r-note
+      (if use-note "" (req-str rc "linux_wall" (cat label ".reproduce_commands")))
+      (if use-note "" (req-str rc "linux_perf_and_elf_sizes" (cat label ".reproduce_commands")))
+      (if use-note "" (req-str rc "linux_android_gradle_r8" (cat label ".reproduce_commands")))
+      (if use-note "" (req-str rc "macos_ios_arm64" (cat label ".reproduce_commands")))
+      (req-str-list mo "notes" label)
+      mlc)))
+
+;; Report the exact-artifact audit scope only when every published iOS row has it.
+(def- all-mac-audited ((specs (list WorkloadSpec)) (rows (map str MacRow))) -> bool
+  (or (null specs)
+      (and (macrow-has-audit (get rows (workloadspec-id (car specs))))
+           (all-mac-audited (cdr specs) rows))))
+
+;; Builds canonical v1 methodology notes directly from input provenance (zero circularity).
+(def- default-meta-block ((lin-meth str) (gradle-meth str) (ios-audited bool)
+                          (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
+                          (warns (list str))) -> MetaBlock
+  (let* ((aot-wall (contains-sub? lin-meth "ALIEN_TOUCH_AOT_ONLY"))
+         (note0 (if aot-wall
+                  "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)."
+                  "Linux x86-64 wall-time runs were captured under the legacy pre-AOT-only wall harness (input methodology omitted -DALIEN_TOUCH_AOT_ONLY); load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)."))
+         (note1 (if (contains-sub? gradle-meth "in-process") gradle-meth
+                  (cat gradle-meth " This input does not establish that Kotlin ran in the Gradle process; detached compiler work may not be counted.")))
+         (ios-raw (sizerec-raw-bytes ap-lin-ios))
+         (lin-gz (sizerec-gzip9-bytes ap-lin-ios))
+         (mac-gz (rawwallstat-gzip9-bytes ap-mac-ios))
+         (note2 (cat (if ios-audited
+                       "Apple Silicon iphoneos runs audit the final timed AOT-only link with xcrun nm -U before stripping. "
+                       "Archived Apple Silicon iphoneos runs do not establish a symbol audit of the exact timed binaries. ")
+                     "The AlienPic iOS objects both report " (str ios-raw) " raw bytes, with "
+                     (str lin-gz) " gzip bytes on Linux and " (str mac-gz) " on macOS. Gzip implementations and archived filename metadata may differ."))
+         (base-notes (list note0 note1 note2))
+         (notes (if (null warns)
+                  base-notes
+                  (append base-notes
+                          (list (cat "Merged with --allow-legacy (" (str (len warns))
+                                     " archived-input discrepancy notice(s); all raw measurements preserved verbatim without altering values or manufacturing PASS)."))))))
+    (make-metablock
+      "Trials start fresh compiler processes after deleting previous build outputs. OS and dependency caches remain warm. See the archived-input and Gradle caveats below."
+      "Hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u) are measured separately from wall time."
+      "Binary sizes exclude demo assets. Linux ELF .text sums all sections with that name; Apple release executable text size uses __TEXT,__text. Sizes describe their named artifact boundaries, not necessarily equivalent bundles."
+      "Generated PulseFeed backends use the same Alien source. Handwritten SwiftUI and Compose comparators cover the same feed scenario, not a byte-identical app. Object emission, linking, and packaging are separate rows."
+      "AlienPic is a multi-screen app. The compact handwritten Compose feed, zoom, and filter comparator uses the same Gradle configuration but does not reproduce every screen."
+      "Alien Direct ARM64 AOT and C11 iOS executables statically bundle the self-contained cross-platform C11 layout/reconciler/animation engine and UIKit host bridge inside the Mach-O binary, whereas handwritten SwiftUI dynamically links OS-resident SwiftUI.framework."
+      nil
+      ""
+      "JAVA_HOME=<jdk21> PATH=\"$JAVA_HOME/bin:$PATH\" ./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode linux --skip-gradle --out <work>/linux-wall.json"
+      "JAVA_HOME=<jdk21> PATH=\"$JAVA_HOME/bin:$PATH\" ./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode linux-perf --out <work>/linux-perf.json"
+      "JAVA_HOME=<jdk21> PATH=\"$JAVA_HOME/bin:$PATH\" ./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode linux-gradle --out <work>/linux-gradle.json"
+      "./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode macos-ios --bin-dir <arm64-bins> --out <work>/macos-ios.json"
+      notes
+      (make-linecounts nil "" 0 0 0 0 0 0))))
+
+;; Resolves physical source_line_counts from measured macOS+Gradle inputs or --meta fallback.
+(def- resolve-line-counts ((mmap (map str MacRow)) (gmap (map str GradleRow))
+                           (meta-lc LineCounts)) -> LineCounts
+  (let ((m-ap (get mmap "alienpic"))
+        (m-pf (get mmap "pulse_feed"))
+        (g-ap (get gmap "alienpic_generated_compose"))
+        (g-pf (get gmap "pulse_feed_generated_compose")))
+    (if (and (macrow-has-lines m-ap) (macrow-has-lines m-pf)
+             (gradlerow-has-kt-lines g-ap) (gradlerow-has-kt-lines g-pf))
+      (make-linecounts
+        t
+        "Physical lines including comments and blank lines. Includes generated runtime and entry point sources; excludes build manifests and assets. Counts generated source volume, not code a developer has to write."
+        (macrow-alien-lines m-ap) (macrow-swift-lines m-ap) (gradlerow-kt-lines g-ap)
+        (macrow-alien-lines m-pf) (macrow-swift-lines m-pf) (gradlerow-kt-lines g-pf))
+      meta-lc)))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic v1 pretty-JSON serializer
+;; ---------------------------------------------------------------------------
+
+;; Formats a WallStat object at indentation ind.
+(def- fmt-wall-stat ((st WallStat) (ind str)) -> str
+  (let ((i2 (cat ind "  ")))
+    (cat "{\n"
+         i2 "\"runs\": " (str (wallstat-runs st)) ",\n"
+         i2 "\"warmup\": " (str (wallstat-warmup st)) ",\n"
+         i2 "\"median_us\": " (str (wallstat-median-us st)) ",\n"
+         i2 "\"p95_us\": " (str (wallstat-p95-us st)) ",\n"
+         i2 "\"min_us\": " (str (wallstat-min-us st)) ",\n"
+         i2 "\"iqr_us\": " (str (wallstat-iqr-us st)) "\n"
+         ind "}")))
+
+;; Formats a PerfStat object at indentation ind.
+(def- fmt-perf-stat ((pf PerfStat) (ind str)) -> str
+  (let ((i2 (cat ind "  ")))
+    (cat "{\n"
+         i2 "\"runs\": " (str (perfstat-runs pf)) ",\n"
+         i2 "\"insns_u_median\": " (str (perfstat-med pf)) ",\n"
+         i2 "\"insns_u_min\": " (str (perfstat-min-v pf)) ",\n"
+         i2 "\"insns_u_max\": " (str (perfstat-max-v pf)) "\n"
+         ind "}")))
+
+;; Formats a SizeRec object at indentation ind, emitting text_bytes only when present.
+(def- fmt-size-rec ((sz SizeRec) (ind str)) -> str
+  (let ((i2 (cat ind "  ")))
+    (cat "{\n"
+         i2 "\"raw_bytes\": " (str (sizerec-raw-bytes sz)) ",\n"
+         (if (sizerec-has-text sz)
+           (cat i2 "\"text_bytes\": " (str (sizerec-text-bytes sz)) ",\n")
+           "")
+         i2 "\"gzip9_bytes\": " (str (sizerec-gzip9-bytes sz)) "\n"
+         ind "}")))
+
+;; Formats an ordered wall-stat map at indentation ind.
+(def- fmt-wall-map-loop ((keys (list str)) (m (map str WallStat)) (ind str)
+                         (acc (list str))) -> (list str)
+  (if (null keys)
+    (reverse acc)
+    (let ((k (car keys)))
+      (fmt-wall-map-loop (cdr keys) m ind
+                         (cons (cat ind (j/quote-str k) ": " (fmt-wall-stat (get m k) ind)) acc)))))
+
+;; Formats an ordered perf-stat map at indentation ind.
+(def- fmt-perf-map-loop ((keys (list str)) (m (map str PerfStat)) (ind str)
+                         (acc (list str))) -> (list str)
+  (if (null keys)
+    (reverse acc)
+    (let ((k (car keys)))
+      (fmt-perf-map-loop (cdr keys) m ind
+                         (cons (cat ind (j/quote-str k) ": " (fmt-perf-stat (get m k) ind)) acc)))))
+
+;; Formats one merged Linux workload row in canonical v1 shape.
+(def- fmt-linux-row ((r MergedLinuxRow)) -> str
+  (let ((w-entries (fmt-wall-map-loop (linux-metric-keys) (mergedlinuxrow-wall r) "          " nil))
+        (p-entries (fmt-perf-map-loop (linux-metric-keys) (mergedlinuxrow-perf r) "          " nil)))
+    (cat "      {\n"
+         "        \"workload\": " (j/quote-str (mergedlinuxrow-id r)) ",\n"
+         "        \"source\": " (j/quote-str (mergedlinuxrow-source r)) ",\n"
+         "        \"compile_wall_us\": {\n" (join-sep w-entries ",\n") "\n        },\n"
+         "        \"compile_perf_instructions_u\": {\n" (join-sep p-entries ",\n") "\n        },\n"
+         "        \"emitted_source_sizes\": {\n"
+         "          \"c11_source\": " (fmt-size-rec (mergedlinuxrow-c11-src r) "          ") ",\n"
+         "          \"swift_source\": " (fmt-size-rec (mergedlinuxrow-swift-src r) "          ") ",\n"
+         "          \"kotlin_source_total\": " (fmt-size-rec (mergedlinuxrow-kt-src r) "          ") "\n"
+         "        },\n"
+         "        \"stripped_release_sizes_no_demo_assets\": {\n"
+         "          \"alien_direct_arm64_ios_obj\": " (fmt-size-rec (mergedlinuxrow-ios-obj r) "          ") ",\n"
+         "          \"alien_direct_arm64_android_obj\": " (fmt-size-rec (mergedlinuxrow-and-obj r) "          ") ",\n"
+         "          \"c11_clang_o2_app_link_stripped\": " (fmt-size-rec (mergedlinuxrow-c11-app r) "          ") ",\n"
+         "          \"c11_clang_o2_full_stripped\": " (fmt-size-rec (mergedlinuxrow-c11-full r) "          ") ",\n"
+         "          \"swiftc_osize_stripped\": " (fmt-size-rec (mergedlinuxrow-swift-osz r) "          ") ",\n"
+         "          \"kotlinc_jar\": " (fmt-size-rec (mergedlinuxrow-kt-jar r) "          ") ",\n"
+         "          \"d8_release_classes_dex\": " (fmt-size-rec (mergedlinuxrow-d8-dex r) "          ") "\n"
+         "        }\n"
+         "      }")))
+
+;; Formats all merged Linux workload rows.
+(def- fmt-linux-rows ((rs (list MergedLinuxRow)) (acc (list str))) -> (list str)
+  (if (null rs)
+    (reverse acc)
+    (fmt-linux-rows (cdr rs) (cons (fmt-linux-row (car rs)) acc))))
+
+;; Formats one Android SDK 35 Gradle Compose row in canonical v1 shape.
+(def- fmt-gradle-row ((g GradleRow)) -> str
+  (cat "      {\n"
+       "        \"id\": " (j/quote-str (gradlerow-id g)) ",\n"
+       "        \"kind\": " (j/quote-str (gradlerow-kind g)) ",\n"
+       "        \"source\": " (j/quote-str (gradlerow-source g)) ",\n"
+       "        \"assemble_debug_wall_us\": " (fmt-wall-stat (rawwallstat-wall (gradlerow-dbg-wall g)) "        ") ",\n"
+       "        \"assemble_debug_perf_instructions_u\": " (fmt-perf-stat (gradlerow-dbg-perf g) "        ") ",\n"
+       "        \"assemble_release_r8_wall_us\": " (fmt-wall-stat (rawwallstat-wall (gradlerow-rel-wall g)) "        ") ",\n"
+       "        \"assemble_release_r8_perf_instructions_u\": " (fmt-perf-stat (gradlerow-rel-perf g) "        ") ",\n"
+       "        \"release_sizes_no_demo_assets\": {\n"
+       "          \"apk_bytes\": " (str (gradlerow-apk-bytes g)) ",\n"
+       "          \"classes_dex_bytes\": " (str (gradlerow-dex-bytes g)) ",\n"
+       "          \"classes_dex_gzip9_bytes\": " (str (gradlerow-dex-gz9 g)) "\n"
+       "        }\n"
+       "      }"))
+
+;; Formats canonical Android Gradle Compose rows in v1 order.
+(def- fmt-gradle-rows ((specs (list GradleSpec)) (gmap (map str GradleRow))
+                       (acc (list str))) -> (list str)
+  (if (null specs)
+    (reverse acc)
+    (fmt-gradle-rows (cdr specs) gmap (cons (fmt-gradle-row (get gmap (gradlespec-id (car specs)))) acc))))
+
+;; Extracts a SizeRec (with text_bytes) from a macOS RawWallStat.
+(def- raw-wall-to-size ((rw RawWallStat)) -> SizeRec
+  (make-sizerec (rawwallstat-output-bytes rw)
+                (rawwallstat-has-text rw)
+                (rawwallstat-text-bytes rw)
+                (rawwallstat-gzip9-bytes rw)))
+
+;; Formats one Apple Silicon macOS iphoneos workload row in canonical v1 shape.
+(def- fmt-mac-row ((r MacRow)) -> str
+  (let* ((keys (if (macrow-has-from-scratch r)
+                 (append (mac-base-keys) (mac-from-scratch-keys))
+                 (mac-base-keys)))
+         (st (macrow-stats r))
+         (wmap (strip-raw-wall-map keys st (map)))
+         (w-entries (fmt-wall-map-loop keys wmap "          " nil)))
+    (cat "      {\n"
+         "        \"workload\": " (j/quote-str (macrow-id r)) ",\n"
+         "        \"source\": " (j/quote-str (macrow-source r)) ",\n"
+         (if (macrow-has-audit r)
+           (cat "        \"zero_vm_symbols_audit\": " (j/quote-str (macrow-audit r)) ",\n")
+           "")
+         "        \"compile_wall_us\": {\n" (join-sep w-entries ",\n") "\n        },\n"
+         "        \"stripped_release_sizes_no_demo_assets\": {\n"
+         "          \"alien_direct_arm64_ios_obj\": " (fmt-size-rec (raw-wall-to-size (get st "alien_direct_arm64_ios_obj")) "          ") ",\n"
+         "          \"alien_direct_arm64_linked_release_os\": " (fmt-size-rec (raw-wall-to-size (get st "alien_direct_arm64_linked_release_os")) "          ") ",\n"
+         "          \"c11_clang_o2_linked_release\": " (fmt-size-rec (raw-wall-to-size (get st "c11_clang_o2_linked")) "          ") ",\n"
+         "          \"swiftc_osize_stripped\": " (fmt-size-rec (raw-wall-to-size (get st "swiftc_osize_stripped")) "          ") "\n"
+         "        }\n"
+         "      }")))
+
+;; Formats all 7 canonical macOS workload rows in v1 order.
+(def- fmt-mac-rows ((specs (list WorkloadSpec)) (mmap (map str MacRow))
+                    (acc (list str))) -> (list str)
+  (if (null specs)
+    (reverse acc)
+    (fmt-mac-rows (cdr specs) mmap (cons (fmt-mac-row (get mmap (workloadspec-id (car specs)))) acc))))
+
+;; Formats the handwritten_swiftui_pulse_feed section in canonical v1 shape.
+(def- fmt-mac-hw ((hw MacHw)) -> str
+  (cat "    \"handwritten_swiftui_pulse_feed\": {\n"
+       "      \"source\": " (j/quote-str (machw-source hw)) ",\n"
+       "      \"compile_wall_us\": {\n"
+       "        \"swiftc_onone\": " (fmt-wall-stat (rawwallstat-wall (machw-onone hw)) "        ") ",\n"
+       "        \"swiftc_o\": " (fmt-wall-stat (rawwallstat-wall (machw-opt-o hw)) "        ") ",\n"
+       "        \"swiftc_osize_stripped\": " (fmt-wall-stat (rawwallstat-wall (machw-osize hw)) "        ") "\n"
+       "      },\n"
+       "      \"stripped_release_size_no_demo_assets\": "
+       (fmt-size-rec (raw-wall-to-size (machw-osize hw)) "      ") "\n"
+       "    }"))
+
+;; Formats a JSON string list for methodology.notes.
+(def- fmt-note-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (fmt-note-lines (cdr xs) (cons (cat "      " (j/quote-str (car xs))) acc))))
+
+;; Formats the top-level methodology object in canonical v1 shape.
+(def- fmt-methodology ((m MetaBlock)) -> str
+  (cat "  \"methodology\": {\n"
+       "    \"cold_process\": " (j/quote-str (metablock-cold-process m)) ",\n"
+       "    \"linux_perf_stat\": " (j/quote-str (metablock-linux-perf-stat m)) ",\n"
+       "    \"stripped_sizes_no_demo_assets\": " (j/quote-str (metablock-stripped-sizes m)) ",\n"
+       "    \"comparator_scope_notes\": {\n"
+       "      \"pulse_feed\": " (j/quote-str (metablock-scope-pf m)) ",\n"
+       "      \"alienpic\": " (j/quote-str (metablock-scope-ap m)) ",\n"
+       "      \"ios_runtime_boundary\": " (j/quote-str (metablock-scope-ios m)) "\n"
+       "    },\n"
+       (if (metablock-use-runner-note m)
+         (cat "    \"reproduce_current_runner\": " (j/quote-str (metablock-runner-note m)) ",\n")
+         (cat "    \"reproduce_commands\": {\n"
+              "      \"linux_wall\": " (j/quote-str (metablock-cmd-wall m)) ",\n"
+              "      \"linux_perf_and_elf_sizes\": " (j/quote-str (metablock-cmd-perf m)) ",\n"
+              "      \"linux_android_gradle_r8\": " (j/quote-str (metablock-cmd-gradle m)) ",\n"
+              "      \"macos_ios_arm64\": " (j/quote-str (metablock-cmd-mac m)) "\n"
+              "    },\n"))
+       "    \"notes\": [\n" (join-sep (fmt-note-lines (metablock-notes m) nil) ",\n") "\n    ]\n"
+       "  }"))
+
+;; Formats the optional top-level source_line_counts block when measured or templated.
+(def- fmt-line-counts ((lc LineCounts)) -> str
+  (if (not (linecounts-present lc))
+    ""
+    (cat "  \"source_line_counts\": {\n"
+         "    \"method\": " (j/quote-str (linecounts-method lc)) ",\n"
+         "    \"alienpic\": {\"alien\": " (str (linecounts-ap-alien lc))
+         ", \"swiftui\": " (str (linecounts-ap-swift lc))
+         ", \"compose\": " (str (linecounts-ap-compose lc))
+         ", \"swiftui_plus_compose\": " (str (+ (linecounts-ap-swift lc) (linecounts-ap-compose lc))) "},\n"
+         "    \"pulse_feed\": {\"alien\": " (str (linecounts-pf-alien lc))
+         ", \"swiftui\": " (str (linecounts-pf-swift lc))
+         ", \"compose\": " (str (linecounts-pf-compose lc))
+         ", \"swiftui_plus_compose\": " (str (+ (linecounts-pf-swift lc) (linecounts-pf-compose lc))) "}\n"
+         "  },\n")))
+
+;; Formats the complete v1 merged JSON document.
+(def- fmt-v1-document ((meta MetaBlock) (lc LineCounts) (ltc LinuxToolchains)
+                       (lrows (list MergedLinuxRow)) (gmap (map str GradleRow))
+                       (mac MacBundle) (hw MacHw)) -> str
+  (let* ((mtc (macbundle-tc mac))
+         (ios-audited (all-mac-audited (canonical-workloads) (macbundle-rows mac)))
+         (mac-meth (if ios-audited
+                     (macbundle-methodology mac)
+                     "Archived cold-process iOS device build on Apple Silicon. Alien and C11 release configurations use -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY and -Wl,-dead_strip. Exact-artifact pre-strip zero-VM symbol audit is not established on these archived inputs.")))
+    (cat "{\n"
+         "  \"schema\": \"alien.touch.clean_aot_compile_bench.v1\",\n"
+         "  \"benchmark_script\": \"bench/touch/bench_clean_aot_compile.aln\",\n"
+         (fmt-methodology meta) ",\n"
+         (fmt-line-counts lc)
+         "  \"linux_x86_64\": {\n"
+         "    \"platform\": \"linux-x86_64\",\n"
+         "    \"toolchains\": {\n"
+         "      \"clang\": " (j/quote-str (linuxtoolchains-clang ltc)) ",\n"
+         "      \"swiftc\": " (j/quote-str (linuxtoolchains-swiftc ltc)) ",\n"
+         "      \"kotlinc\": " (j/quote-str (linuxtoolchains-kotlinc ltc)) ",\n"
+         "      \"gradle\": " (j/quote-str (linuxtoolchains-gradle ltc)) ",\n"
+         "      \"android_sdk\": " (j/quote-str (linuxtoolchains-android-sdk ltc)) "\n"
+         "    },\n"
+         "    \"workloads\": [\n" (join-sep (fmt-linux-rows lrows nil) ",\n") "\n    ],\n"
+         "    \"android_sdk35_gradle_compose\": [\n"
+         (join-sep (fmt-gradle-rows (canonical-gradle-specs) gmap nil) ",\n") "\n    ]\n"
+         "  },\n"
+         "  \"macos_arm64_iphoneos\": {\n"
+         "    \"platform\": \"macos-arm64-iphoneos\",\n"
+         "    \"cpu\": " (j/quote-str (macbundle-cpu mac)) ",\n"
+         "    \"toolchains\": {\n"
+         "      \"xcode\": " (j/quote-str (mactoolchains-xcode mtc)) ",\n"
+         "      \"swiftc\": " (j/quote-str (mactoolchains-swiftc mtc)) ",\n"
+         "      \"clang\": " (j/quote-str (mactoolchains-clang mtc)) "\n"
+         "    },\n"
+         "    \"methodology\": " (j/quote-str mac-meth) ",\n"
+         "    \"workloads\": [\n" (join-sep (fmt-mac-rows (canonical-workloads) (macbundle-rows mac) nil) ",\n") "\n    ],\n"
+         (fmt-mac-hw hw) "\n"
+         "  }\n"
+         "}\n")))
+
+;; ---------------------------------------------------------------------------
+;; Pure end-to-end merge pipeline
+;; ---------------------------------------------------------------------------
+
+;; Selects the deterministic handwritten_swiftui_pulse_feed block from macOS inputs.
+(def- select-mac-hw ((mac MacBundle) (hw-id str)) -> MacHw
+  (if (macbundle-single-file mac)
+    (macbundle-first-hw mac)
+    (let ((hmap (macbundle-hw-by-id mac)))
+      (if (has hmap hw-id)
+        (get hmap hw-id)
+        (error (cat "merge_clean_aot_compile: --macos-hw-workload " hw-id
+                    " not found in any --macos-ios shard"))))))
+
+;; Extracts the leading "Android SDK N, build-tools V" prefix (up to second comma).
+(def- sdk-core-prefix ((s str)) -> str
+  (let ((c1 (string-find s "," 0)))
+    (if (< c1 0)
+      s
+      (let ((c2 (string-find s "," (+ c1 1))))
+        (if (< c2 0) s (sub s 0 c2))))))
+
+;; Validates cross-mode Linux toolchain consistency and resolves merged LinuxToolchains.
+(def- resolve-linux-toolchains ((lb LinuxWallBundle) (pb LinuxPerfBundle)
+                                (has-gr bool) (gb GradleBundle)) -> LinuxToolchains
+  (let* ((ltc (linuxwallbundle-tc lb))
+         (cl (linuxtoolchains-clang ltc))
+         (sw (linuxtoolchains-swiftc ltc))
+         (kt (linuxtoolchains-kotlinc ltc))
+         (l-gr (linuxtoolchains-gradle ltc))
+         (l-sdk (linuxtoolchains-android-sdk ltc))
+         (l-pre (sdk-core-prefix l-sdk))
+         (p-pre (sdk-core-prefix (linuxperfbundle-android-sdk pb))))
+    (cond
+      ((not (equal cl (linuxperfbundle-clang pb)))
+       (error (cat "merge_clean_aot_compile: clang version mismatch between --linux and --linux-perf")))
+      ((not (equal sw (linuxperfbundle-swiftc pb)))
+       (error (cat "merge_clean_aot_compile: swiftc version mismatch between --linux and --linux-perf")))
+      ((not (equal kt (linuxperfbundle-kotlinc pb)))
+       (error (cat "merge_clean_aot_compile: kotlinc version mismatch between --linux and --linux-perf")))
+      ((not (equal l-pre p-pre))
+       (error (cat "merge_clean_aot_compile: android_sdk mismatch between --linux (" l-pre
+                   ") and --linux-perf (" p-pre ")")))
+      (has-gr
+       (let ((g-ver (gradlebundle-gradle-ver gb))
+             (g-pre (sdk-core-prefix (gradlebundle-android-sdk gb))))
+         (cond
+           ((not (equal l-pre g-pre))
+            (error (cat "merge_clean_aot_compile: android_sdk mismatch between --linux (" l-pre
+                        ") and --linux-gradle (" g-pre ")")))
+           ((and (not (equal l-gr "skipped")) (not (equal l-gr g-ver)))
+            (error (cat "merge_clean_aot_compile: gradle version mismatch between --linux (" l-gr
+                        ") and --linux-gradle (" g-ver ")")))
+           (t (make-linuxtoolchains cl sw kt g-ver l-sdk)))))
+      ((equal l-gr "skipped")
+       (error "merge_clean_aot_compile: --linux had gradle=\"skipped\" and no --linux-gradle files were supplied"))
+      (t ltc))))
+
+;; Purely validates, merges, serializes, and self-checks all 4 benchmark mode payloads.
+(def- merge-clean-aot-pure ((lin-docs (list (pair str str)))
+                            (perf-docs (list (pair str str)))
+                            (gr-docs (list (pair str str)))
+                            (mac-docs (list (pair str str)))
+                            (has-meta bool) (meta-label str) (meta-raw str)
+                            (hw-id str) (allow-legacy bool)) -> MergeReport
+  (let* ((empty-ltc (make-linuxtoolchains "" "" "" "" ""))
+         (empty-mtc (make-mactoolchains "" "" ""))
+         (empty-ws (make-wallstat 0 0 0 0 0 0))
+         (empty-rw (make-rawwallstat empty-ws 0 nil 0 0))
+         (empty-hw (make-machw "" empty-rw empty-rw empty-rw))
+         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" (map) (map) nil))
+         (lb (car lin-r))
+         (pb (ingest-linux-perf-loop perf-docs nil "" "" "" "" "" (map)))
+         (has-gr (not (null gr-docs)))
+         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" (map) (cdr lin-r)))
+         (gb (car gr-r))
+         (mac-r (ingest-mac-loop mac-docs (= (len mac-docs) 1) allow-legacy
+                                 nil "" empty-mtc "" empty-hw (map) (map) (cdr gr-r)))
+         (mb (car mac-r))
+         (gmap (merge-gradle-maps (map-keys (gradlebundle-rows gb))
+                                  (gradlebundle-rows gb)
+                                  (linuxwallbundle-embedded-gradle lb)))
+         (ltc (resolve-linux-toolchains lb pb has-gr gb))
+         (specs (canonical-workloads))
+         (gspecs (canonical-gradle-specs))
+         (_ (check-all-workloads-present specs (linuxwallbundle-rows lb)
+                                         (linuxperfbundle-rows pb) (macbundle-rows mb)))
+         (_ (check-all-gradle-present gspecs gmap))
+         (_ (check-linux-wall-scopes specs
+              (linuxwallrow-stats (get (linuxwallbundle-rows lb) "alienpic"))
+              (linuxwallbundle-rows lb)))
+         (_ (check-linux-perf-scopes specs
+              (linuxperfrow-perf (get (linuxperfbundle-rows pb) "alienpic"))
+              (linuxperfbundle-rows pb)))
+         (_ (check-mac-scopes specs
+              (macrow-stats (get (macbundle-rows mb) "alienpic"))
+              (macbundle-rows mb)))
+         (_ (check-gradle-scopes gspecs (get gmap "pulse_feed_generated_compose") gmap))
+         (mr (merge-linux-rows-loop specs (linuxwallbundle-rows lb)
+                                    (linuxperfbundle-rows pb) (macbundle-rows mb)
+                                    allow-legacy nil (cdr mac-r)))
+         (merged-rows (car mr))
+         (warns (reverse (cdr mr)))
+         (hw (select-mac-hw mb hw-id))
+         (gr-meth (if has-gr (gradlebundle-methodology gb) (linuxwallbundle-methodology lb)))
+         (ap-merged (car merged-rows))
+         (ap-mac-ios (get (macrow-stats (get (macbundle-rows mb) "alienpic")) "alien_direct_arm64_ios_obj"))
+         (meta (if has-meta
+                 (decode-meta-template meta-raw meta-label)
+                 (default-meta-block (linuxwallbundle-methodology lb) gr-meth
+                                     (all-mac-audited specs (macbundle-rows mb))
+                                     (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns)))
+         (lc (resolve-line-counts (macbundle-rows mb) gmap (metablock-meta-lines meta)))
+         (json-out (fmt-v1-document meta lc ltc merged-rows gmap mb hw))
+         (_ (check-clean-output json-out))
+         ;; Self-verify emitted JSON parses cleanly under strict unique-key RFC 8259 parser.
+         (_ (parse-json-root json-out "emitted v1 JSON")))
+    (make-mergereport json-out warns)))
+
+;; ---------------------------------------------------------------------------
+;; Imperative CLI shell (!fs !fs-ro !io !try)
+;; ---------------------------------------------------------------------------
+
+;; Prints CLI usage instructions to stderr.
+(def- print-usage () -> i64 (!io)
+  (print-err
+    (cat "usage: merge_clean_aot_compile.aln\n"
+         "  --linux FILE [--linux FILE ...]\n"
+         "  --linux-perf FILE [--linux-perf FILE ...]\n"
+         "  [--linux-gradle FILE ...]\n"
+         "  --macos-ios FILE [--macos-ios FILE ...]\n"
+         "  --out FILE\n"
+         "  [--meta FILE]\n"
+         "  [--macos-hw-workload ID]\n"
+         "  [--allow-legacy]\n"
+         "  [--help]"))
+  0)
+
+;; Parses CLI arguments into MergeOpts, failing closed on unknown or missing values.
+(def- parse-cli-args ((args (list str)) (acc MergeOpts)) -> MergeOpts
+  (cond
+    ((null args)
+     (make-mergeopts (reverse (mergeopts-linux-files acc))
+                     (reverse (mergeopts-perf-files acc))
+                     (reverse (mergeopts-gradle-files acc))
+                     (reverse (mergeopts-macos-files acc))
+                     (mergeopts-out-path acc)
+                     (mergeopts-meta-path acc)
+                     (mergeopts-macos-hw-id acc)
+                     (mergeopts-allow-legacy acc)
+                     (mergeopts-show-help acc)))
+    ((or (equal (car args) "-h") (equal (car args) "--help"))
+     (parse-cli-args (cdr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (mergeopts-gradle-files acc) (mergeopts-macos-files acc)
+                       (mergeopts-out-path acc) (mergeopts-meta-path acc)
+                       (mergeopts-macos-hw-id acc) (mergeopts-allow-legacy acc) t)))
+    ((equal (car args) "--allow-legacy")
+     (parse-cli-args (cdr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (mergeopts-gradle-files acc) (mergeopts-macos-files acc)
+                       (mergeopts-out-path acc) (mergeopts-meta-path acc)
+                       (mergeopts-macos-hw-id acc) t (mergeopts-show-help acc))))
+    ((and (equal (car args) "--linux") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (cons (cadr args) (mergeopts-linux-files acc))
+                       (mergeopts-perf-files acc) (mergeopts-gradle-files acc)
+                       (mergeopts-macos-files acc) (mergeopts-out-path acc)
+                       (mergeopts-meta-path acc) (mergeopts-macos-hw-id acc)
+                       (mergeopts-allow-legacy acc) (mergeopts-show-help acc))))
+    ((and (equal (car args) "--linux-perf") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (mergeopts-linux-files acc)
+                       (cons (cadr args) (mergeopts-perf-files acc))
+                       (mergeopts-gradle-files acc) (mergeopts-macos-files acc)
+                       (mergeopts-out-path acc) (mergeopts-meta-path acc)
+                       (mergeopts-macos-hw-id acc) (mergeopts-allow-legacy acc)
+                       (mergeopts-show-help acc))))
+    ((and (equal (car args) "--linux-gradle") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (cons (cadr args) (mergeopts-gradle-files acc))
+                       (mergeopts-macos-files acc) (mergeopts-out-path acc)
+                       (mergeopts-meta-path acc) (mergeopts-macos-hw-id acc)
+                       (mergeopts-allow-legacy acc) (mergeopts-show-help acc))))
+    ((and (equal (car args) "--macos-ios") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (mergeopts-gradle-files acc)
+                       (cons (cadr args) (mergeopts-macos-files acc))
+                       (mergeopts-out-path acc) (mergeopts-meta-path acc)
+                       (mergeopts-macos-hw-id acc) (mergeopts-allow-legacy acc)
+                       (mergeopts-show-help acc))))
+    ((and (equal (car args) "--out") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (mergeopts-gradle-files acc) (mergeopts-macos-files acc)
+                       (cadr args) (mergeopts-meta-path acc)
+                       (mergeopts-macos-hw-id acc) (mergeopts-allow-legacy acc)
+                       (mergeopts-show-help acc))))
+    ((and (equal (car args) "--meta") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (mergeopts-gradle-files acc) (mergeopts-macos-files acc)
+                       (mergeopts-out-path acc) (cadr args)
+                       (mergeopts-macos-hw-id acc) (mergeopts-allow-legacy acc)
+                       (mergeopts-show-help acc))))
+    ((and (equal (car args) "--macos-hw-workload") (not (null (cdr args))))
+     (parse-cli-args (cddr args)
+       (make-mergeopts (mergeopts-linux-files acc) (mergeopts-perf-files acc)
+                       (mergeopts-gradle-files acc) (mergeopts-macos-files acc)
+                       (mergeopts-out-path acc) (mergeopts-meta-path acc)
+                       (cadr args) (mergeopts-allow-legacy acc)
+                       (mergeopts-show-help acc))))
+    (t (error (cat "merge_clean_aot_compile: unknown or incomplete argument: " (car args))))))
+
+;; Reads a list of input file paths into (path . contents) pairs.
+(def- read-docs ((paths (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro)
+  (if (null paths)
+    (reverse acc)
+    (let ((p (car paths)))
+      (read-docs (cdr paths) (cons (cons p (read-file p)) acc)))))
+
+;; Emits all warning lines to stderr.
+(def- print-warnings ((ws (list str))) -> i64 (!io)
+  (if (null ws)
+    0
+    (progn
+      (print-err (cat "[WARN] " (car ws)))
+      (print-warnings (cdr ws)))))
+
+;; Executes validated merge and writes --out only after every check passes.
+(def- run-merge ((opts MergeOpts)) -> i64 (!fs !fs-ro !io)
+  (cond
+    ((equal (mergeopts-out-path opts) "")
+     (error "merge_clean_aot_compile: missing required --out FILE"))
+    ((null (mergeopts-linux-files opts))
+     (error "merge_clean_aot_compile: at least one --linux FILE is required"))
+    ((null (mergeopts-perf-files opts))
+     (error "merge_clean_aot_compile: at least one --linux-perf FILE is required"))
+    ((null (mergeopts-macos-files opts))
+     (error "merge_clean_aot_compile: at least one --macos-ios FILE is required"))
+    ((and (not (equal (mergeopts-meta-path opts) ""))
+          (equal (mergeopts-meta-path opts) (mergeopts-out-path opts)))
+     (error "merge_clean_aot_compile: --meta FILE must not equal --out FILE"))
+    (t
+     (let* ((lin-docs (read-docs (mergeopts-linux-files opts) nil))
+            (perf-docs (read-docs (mergeopts-perf-files opts) nil))
+            (gr-docs (read-docs (mergeopts-gradle-files opts) nil))
+            (mac-docs (read-docs (mergeopts-macos-files opts) nil))
+            (has-meta (not (equal (mergeopts-meta-path opts) "")))
+            (meta-raw (if has-meta (read-file (mergeopts-meta-path opts)) ""))
+            (rep (merge-clean-aot-pure lin-docs perf-docs gr-docs mac-docs
+                                       has-meta (mergeopts-meta-path opts) meta-raw
+                                       (mergeopts-macos-hw-id opts)
+                                       (mergeopts-allow-legacy opts))))
+       (print-warnings (mergereport-warnings rep))
+       (write-file (mergeopts-out-path opts) (mergereport-json-text rep))
+       (print (cat "[PASS] merged clean AOT v1 JSON -> " (mergeopts-out-path opts)
+                   " (" (str (len (mergereport-json-text rep))) " B, 7 Linux + 4 Gradle + 7 macOS workloads, "
+                   (str (len (mergereport-warnings rep))) " warning(s))"))
+       0))))
+
+;; CLI entry point catching errors cleanly to exit 1 with a single diagnostic.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !try)
+  (let ((res (xa-try
+               (lambda ()
+                 (let ((opts (parse-cli-args (cdr (sys-argv))
+                               (make-mergeopts nil nil nil nil "" "" "pulse_feed" nil nil))))
+                   (if (mergeopts-show-help opts)
+                     (print-usage)
+                     (run-merge opts)))))))
+    (if (eq (at res 0) 'ok)
+      (j-erase (at res 1))
+      (progn
+        (print-err (cat "[FAIL] " (j-erase (at res 1))))
+        1))))
