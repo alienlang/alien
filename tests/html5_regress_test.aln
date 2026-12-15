@@ -753,7 +753,14 @@
                (match r2 ((res/Ok xs) (null xs)) (_ nil))
                (match r3 ((res/Ok id) (fx= id -1)) (_ nil))
                (not (css/css-matches-compiled? d root s-empty))
-               (not (css/css-matches-compiled? d root s-mismatch))))))))
+               (not (css/css-matches-compiled? d root s-mismatch))))))
+    (probe "html-esc-end clamps out-of-bounds end and negative start offsets cleanly"
+      (lambda () -> bool
+        (and (fx= (h/html-esc-end "hello" 0 100 1) 5)
+             (fx= (h/html-esc-end "hello" -1 5 1) 5)
+             (fx= (h/html-esc-end "<a>" -5 100 1) 0)
+             (fx= (h/html-esc-end "ab&cd" 0 100 1) 2)
+             (fx= (h/html-esc-end "hello" 10 5 1) 5))))))
 
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
