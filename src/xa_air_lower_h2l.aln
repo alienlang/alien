@@ -358,28 +358,31 @@
                     (and (equal op "l.shl") (xa-air-l-fixnum-fits (xa-air-v-op-arg1 c))
                          (fx>= (fxand (xa-air-v-op-arg1 c) 63) 3))))))))
 
-;; True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
-;; (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
-;; operand. A tainted value may be a raw word to alien-ir-verify.
-(def xa-air-l-r1w-taints-p (insts j b fn preds tm)
+;; True when the first destination of `ins` is tainted by it, given tainted set `tm` and live `tag0` set `fx`.
+(def xa-air-l-r1w-taints-p (insts j b fn preds tm fx)
   (let* ((ins (vec-ref insts j))
          (ds (xa-air-inst-dsts ins))
-         (op (str (xa-air-inst-op ins))))
+         (op (str (xa-air-inst-op ins)))
+         (as (xa-air-inst-args ins)))
     (and (pairp ds) (equal (str (xa-air-v-param-type (car ds))) "i64")
          (cond
-           ((xa-air-l-r1w-eq2 op "l.mul" "l.mul.ovf") (not (xa-air-l-r1w-mul-ok-p insts j b fn preds)))
+           ((xa-air-l-r1w-eq2 op "l.mul" "l.mul.ovf")
+            (and (not (xa-air-l-r1w-mul-ok-p insts j b fn preds))
+                 (not (and (pairp as) (pairp (cdr as)) (not (xa-air-l-r1w-mulh-next-p insts j))
+                           (or (xa-air-l-r1w-fx-arg-p (nth 0 as) fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx))))))
            ((xa-air-l-r1w-clears-p ins) nil)
-           ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p (xa-air-inst-args ins) tm))
+           ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p as tm))
            (t nil)))))
 
-;; Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
-(def xa-air-l-r1w-taint-insts (insts j n b fn preds tm)
+;; Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+(def xa-air-l-r1w-taint-insts (insts j n b fn preds tm fx)
   (if (fx>= j n)
     tm
     (xa-air-l-r1w-taint-insts insts (fx+ j 1) n b fn preds
-      (if (xa-air-l-r1w-taints-p insts j b fn preds tm)
+      (if (xa-air-l-r1w-taints-p insts j b fn preds tm fx)
         (put tm (xa-air-v-dst-name (car (xa-air-inst-dsts (vec-ref insts j)))) t)
-        tm))))
+        tm)
+      (xa-air-l-r1w-fx-step insts j fx))))
 
 ;; Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
 (def xa-air-l-r1w-taint-params (params vals tm)
@@ -402,21 +405,22 @@
           (xa-air-l-r1w-taint-params (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) bi)) (nth 2 br) tm)
           tm)))))
 
-;; One pass of the taint analysis over `blocks[b..nb)`.
-(def xa-air-l-r1w-taint-blks (blocks b nb fn preds tm)
+;; One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
+(def xa-air-l-r1w-taint-blks (blocks b nb fn preds tm fx-in)
   (if (fx>= b nb)
     tm
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (tm1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm))
+           (bfx (let ((f0 (get fx-in b))) (if (null f0) (map) f0)))
+           (tm1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm bfx))
            (term (xa-air-blk-term blk)))
       (xa-air-l-r1w-taint-blks blocks (fx+ b 1) nb fn preds
-        (if (not (null term)) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1)))))
+        (if (not (null term)) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1) fx-in))))
 
 ;; Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-(def xa-air-l-r1w-taint-fix (blocks nb fn preds tm)
-  (let ((tm1 (xa-air-l-r1w-taint-blks blocks 0 nb fn preds tm)))
-    (if (fx= (map-len tm1) (map-len tm)) tm1 (xa-air-l-r1w-taint-fix blocks nb fn preds tm1))))
+(def xa-air-l-r1w-taint-fix (blocks nb fn preds tm fx-in)
+  (let ((tm1 (xa-air-l-r1w-taint-blks blocks 0 nb fn preds tm fx-in)))
+    (if (fx= (map-len tm1) (map-len tm)) tm1 (xa-air-l-r1w-taint-fix blocks nb fn preds tm1 fx-in))))
 
 ;; `attrs` without its `tag0` entries.
 (def xa-air-l-r1w-drop-tag0 (attrs acc)
@@ -492,7 +496,8 @@
       fn
       (let* (((preds0 !map) (put (map) (xa-air-blk-name (vec-ref blocks 0)) (cons 1 -1)))
              (preds (xa-air-l-r1w-preds blocks 0 nb preds0))
-             (tm (xa-air-l-r1w-taint-fix blocks nb fn preds (map)))
+             (fx-in (xa-air-l-r1w-fx-run blocks nb (xa-air-fn-blkidx fn)))
+             (tm (xa-air-l-r1w-taint-fix blocks nb fn preds (map) fx-in))
              (nbs (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks blocks 0 nb tm nil nil))))
         (if (null nbs)
           fn

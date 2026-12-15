@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 277 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4957,6 +4957,267 @@ function xaAirWproofProbe(fi, op, r) {
     return ["cnt8"];
   } else {
     return null;
+  }
+}
+
+/** True when operand `op` is an `'imm-i` multiple of 8 or a `'var` proven `tag0` in live set `fx`. */
+function xaAirLR1wFxArgP(op, fx_2) {
+  const tg = xaAirVOpTag(op);
+  if (al_eq(tg, sym("imm-i"))) {
+    const k = xaAirVOpArg1(op);
+    return (numberp(k) && (al_bool((!f64p(k))) && al_bool((al_mod(k, 8n) === 0n))));
+  } else if (al_eq(tg, sym("var"))) {
+    return al_bool(fx_2.has(xaAirVOpArg1(op)));
+  } else {
+    return null;
+  }
+}
+
+/** True when `ins` may cross a call, allocation, or barrier (clearing machine `aux.fx` proofs). */
+// local
+function xaAirLR1wFxCallP(ins) {
+  const o = al_str(xaAirInstOp(ins));
+  return (
+    al_truthy(xaAirLR1wCallInsP(ins))
+      ? (
+        al_bool((!(al_equal(o, "h.const")))) &&
+        (al_bool((!(al_equal(o, "h.refine")))) && al_bool((!(al_equal(o, "l.alloca")))))
+      )
+      : null
+  );
+}
+
+/** True when `insts[j]` produces a machine-visible `tag0` first destination (`aux.fx`/`tag0` on both x64 and A64). */
+// local
+function xaAirLR1wFxDefP(insts, j, fx_2) {
+  const ins = al_vec_ref(insts, j);
+  const ds = xaAirInstDsts(ins);
+  const op = al_str(xaAirInstOp(ins));
+  const as = xaAirInstArgs(ins);
+  return (
+    pairp(ds)
+      ? (
+        (tail(ds) === null)
+          ? (
+            pairp(as)
+              ? (() => {
+                const dt = al_str(xaAirVParamType(head(ds)));
+                const a0 = head(as);
+                if (al_equal(op, "h.const")) {
+                  return (
+                    al_equal(dt, "val")
+                      ? (
+                        al_eq(xaAirVOpTag(a0), sym("imm-i"))
+                          ? (() => {
+                            const k = xaAirVOpArg1(a0);
+                            return (
+                              numberp(k) &&
+                              (al_bool((!f64p(k))) && (al_bool((k >= -140737488355328n)) && al_bool((k <= 140737488355327n))))
+                            );
+                          })()
+                          : null
+                      )
+                      : null
+                  );
+                } else if ((al_equal(op, "l.val.bits") || al_equal(op, "l.copy") || al_equal(op, "h.refine"))) {
+                  return (al_eq(xaAirVOpTag(a0), sym("var")) && al_bool(fx_2.has(xaAirVOpArg1(a0))));
+                } else if (al_equal(op, "l.fix.word")) {
+                  return (al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0")) ? xaAirLR1wFxArgP(a0, fx_2) : null);
+                } else if (((!(al_equal(dt, "i64"))) || (!pairp(tail(as))))) {
+                  return null;
+                } else if (al_equal(op, "l.shl")) {
+                  const a1 = nth(1n, as);
+                  return (
+                    al_eq(xaAirVOpTag(a1), sym("imm-i"))
+                      ? (
+                        al_truthy(xaAirLFixnumFits(xaAirVOpArg1(a1)))
+                          ? al_bool(((xaAirVOpArg1(a1) & 63n) >= 3n))
+                          : null
+                      )
+                      : null
+                  );
+                } else if (al_equal(op, "l.and")) {
+                  const a1 = nth(1n, as);
+                  return al_or(
+                    (al_eq(xaAirVOpTag(a1), sym("imm-i")) ? xaAirLR1wFxArgP(a1, fx_2) : null),
+                    () => al_or(
+                      (al_eq(xaAirVOpTag(a0), sym("imm-i")) ? xaAirLR1wFxArgP(a0, fx_2) : null),
+                      () => (
+                        al_eq(xaAirVOpTag(a0), sym("var")) &&
+                        (
+                          al_bool(fx_2.has(xaAirVOpArg1(a0))) &&
+                          (al_eq(xaAirVOpTag(a1), sym("var")) && al_bool(fx_2.has(xaAirVOpArg1(a1))))
+                        )
+                      )
+                    )
+                  );
+                } else if (al_equal(op, "l.mul")) {
+                  return (
+                    (!(al_truthy(xaAirLR1wMulhNextP(insts, j))))
+                      ? al_or(xaAirLR1wFxArgP(a0, fx_2), () => xaAirLR1wFxArgP(nth(1n, as), fx_2))
+                      : null
+                  );
+                } else if (al_equal(op, "l.add")) {
+                  return (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null);
+                } else if (al_equal(op, "l.sub")) {
+                  return (
+                    (!(al_eq(xaAirVOpTag(a0), sym("imm-i")) && (xaAirVOpArg1(a0) === 0n)))
+                      ? (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null)
+                      : null
+                  );
+                } else if ((al_equal(op, "l.or") || al_equal(op, "l.xor"))) {
+                  return (
+                    al_eq(xaAirVOpTag(a0), sym("var")) &&
+                    (
+                      al_bool(fx_2.has(xaAirVOpArg1(a0))) &&
+                      (al_eq(xaAirVOpTag(nth(1n, as)), sym("var")) && al_bool(fx_2.has(xaAirVOpArg1(nth(1n, as)))))
+                    )
+                  );
+                } else {
+                  return null;
+                }
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 64 for O(1) joins. */
+function xaAirLR1wFxStep(insts, j, fx_2) {
+  const ins = al_vec_ref(insts, j);
+  if (al_truthy(xaAirLR1wFxCallP(ins))) {
+    return new Map();
+  } else if (((al_len(fx_2) < 64n) && al_truthy(xaAirLR1wFxDefP(insts, j, fx_2)))) {
+    return mapPut(fx_2, xaAirVDstName(head(xaAirInstDsts(ins))), true);
+  } else {
+    return fx_2;
+  }
+}
+
+/** Live `tag0` set at the end of `insts[j..n)` starting from `fx`. */
+// local
+function xaAirLR1wFxInsts(insts, j, n, fx_2) {
+  if ((j >= n)) {
+    return fx_2;
+  } else {
+    return xaAirLR1wFxInsts(insts, al_wrap((j + 1n)), n, xaAirLR1wFxStep(insts, j, fx_2));
+  }
+}
+
+/** Map intersection of `tag0` set `b` against key list `ks`. */
+// local
+function xaAirLR1wFxInter(ks, b, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if (b.has(head(ks))) {
+    return xaAirLR1wFxInter(tail(ks), b, mapPut(acc, head(ks), true));
+  } else {
+    return xaAirLR1wFxInter(tail(ks), b, acc);
+  }
+}
+
+/** Seed block 0 and every `handler` block in `blocks[b..nb)` with empty `(map)` so handler edges participate in joins. */
+// local
+function xaAirLR1wFxSeed(blocks, b, nb, m) {
+  if ((b >= nb)) {
+    return m;
+  } else {
+    return xaAirLR1wFxSeed(blocks, al_wrap((b + 1n)), nb, (
+      ((b === 0n) || al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, b)), "handler")))
+        ? mapPut(m, b, new Map())
+        : m
+    ));
+  }
+}
+
+/** Bind destination block params `ps` from edge args `vs` using `src-fx` (dropping non-`tag0` params). */
+// local
+function xaAirLR1wFxBind(ps, vs, srcFx, dstFx) {
+  if (((ps === null) || (vs === null))) {
+    return dstFx;
+  } else {
+    const nm = xaAirVParamName(head(ps));
+    return xaAirLR1wFxBind(tail(ps), tail(vs), srcFx, (al_truthy(xaAirLR1wFxArgP(head(vs), srcFx)) ? mapPut(dstFx, nm, true) : mapDel(dstFx, nm)));
+  }
+}
+
+/** Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`. */
+// local
+function xaAirLR1wFxEdges(args, srcFx, blocks, blkidx, inM, chg) {
+  if ((args === null)) {
+    return cons(inM, chg);
+  } else {
+    const a = head(args);
+    const br = (al_eq(xaAirVOpTag(a), sym("blk-ref")) ? a : (al_eq(xaAirVOpTag(a), sym("sw-arm")) ? nth(2n, a) : null));
+    const bi = ((br === null) ? null : (blkidx.get(xaAirVOpArg1(br)) ?? null));
+    if (((!numberp(bi)) ||
+      (bi === 0n) ||
+      al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, bi)), "handler")))) {
+      return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, inM, chg);
+    } else {
+      const efx = xaAirLR1wFxBind(xaAirBlkParams(al_vec_ref(blocks, bi)), nth(2n, br), srcFx, srcFx);
+      const old = (inM.get(bi) ?? null);
+      if ((old === null)) {
+        return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, mapPut(inM, bi, efx), true);
+      } else {
+        const jn = xaAirLR1wFxInter(mapKeys(old), efx, new Map());
+        if ((al_len(jn) === al_len(old))) {
+          return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, inM, chg);
+        } else {
+          return xaAirLR1wFxEdges(tail(args), srcFx, blocks, blkidx, mapPut(inM, bi, jn), true);
+        }
+      }
+    }
+  }
+}
+
+/** One forward pass of the `tag0` dataflow over `blocks[b..nb)`. */
+// local
+function xaAirLR1wFxPass(blocks, b, nb, blkidx, inM, chg) {
+  if ((b >= nb)) {
+    return cons(inM, chg);
+  } else {
+    const bfx = (inM.get(b) ?? null);
+    if ((bfx === null)) {
+      return xaAirLR1wFxPass(blocks, al_wrap((b + 1n)), nb, blkidx, inM, chg);
+    } else {
+      const blk = al_vec_ref(blocks, b);
+      const is = xaAirBlkInsts(blk);
+      const tm = xaAirBlkTerm(blk);
+      const efx = xaAirLR1wFxInsts(is, 0n, al_len(is), bfx);
+      const r = (
+        (tm === null)
+          ? cons(inM, chg)
+          : xaAirLR1wFxEdges(xaAirTermArgs(tm), efx, blocks, blkidx, inM, chg)
+      );
+      return xaAirLR1wFxPass(blocks, al_wrap((b + 1n)), nb, blkidx, head(r), tail(r));
+    }
+  }
+}
+
+/** Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions). */
+function xaAirLR1wFxFix(blocks, nb, blkidx, inM, rem) {
+  if (((rem <= 0n) || (nb > 128n))) {
+    return new Map();
+  } else {
+    const r = xaAirLR1wFxPass(blocks, 0n, nb, blkidx, inM, null);
+    if ((tail(r) === null)) {
+      return head(r);
+    } else {
+      return xaAirLR1wFxFix(blocks, nb, blkidx, head(r), al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty. */
+function xaAirLR1wFxRun(blocks, nb, blkidx) {
+  if ((nb > 128n)) {
+    return new Map();
+  } else {
+    return xaAirLR1wFxFix(blocks, nb, blkidx, xaAirLR1wFxSeed(blocks, 0n, nb, new Map()), 12n);
   }
 }
 
