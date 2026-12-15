@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/4, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_sw_parse_leaf_cfg/4, xa_be_x64_sw_emit_leaf_cfg/4, xa_be_x64_pp_try_r2_ex3/8, xa_be_x64_pp_try_r2_ex/5, xa_be_x64_pp_try_r2/4, xa_be_x64_pp_r2_flags_dead_lt_p/3, xa_be_x64_pp_r2_dead_sr_p/5, xa_be_x64_pp_r2_loop_ex3/9, xa_be_x64_lv_fold_cmov_bool/8, xa_be_x64_lv_fold_bt_mask/8, xa_be_x64_pp_r2_pass_ex4/4]).
+-export([xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/4, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_tsc_rw/5, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_sw_parse_leaf_cfg/4, xa_be_x64_sw_emit_leaf_cfg/4, xa_be_x64_pp_try_r2_ex3/8, xa_be_x64_pp_try_r2_ex/5, xa_be_x64_pp_try_r2/4, xa_be_x64_pp_r2_flags_dead_lt_p/3, xa_be_x64_pp_r2_dead_sr_p/5, xa_be_x64_pp_r2_loop_ex3/9, xa_be_x64_lv_fold_cmov_bool/8, xa_be_x64_lv_fold_bt_mask/8, xa_be_x64_pp_r2_pass_ex4/4]).
 
 %% Return true if GPR `r` appears as destination or source in register-copy alist `al`.
 xa_be_x64_peep_al_has_copy_p(R, Al) ->
@@ -1431,7 +1431,33 @@ xa_be_x64_peep_run_ex(Xs, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, Const
             Ins = xa_be_x64_peep_subst_ins(Ins0, CopyM),
             R1 = al_cdr(Xs),
             Op = al_car(Ins),
-            case Op of
+            Tsc = case ((Op =:= 28) andalso
+                (is_list(LastFlags) andalso LastFlags =/= []) andalso
+                (al_car(LastFlags) =:= setcc) andalso
+                (al_nth(1, Ins) =:= al_nth(2, LastFlags)) andalso
+                (al_nth(2, Ins) =:= al_nth(2, LastFlags)) andalso
+                al_truthy(xa_be_x64_invertible_cc_p(al_nth(3, LastFlags)))) of
+                true -> xa_be_x64_peep_tsc_rw(R1, al_nth(3, LastFlags), 0, nil, nil);
+                false -> nil
+            end,
+            case case al_truthy(Tsc) of
+    true -> -1;
+    false -> Op
+end of
+                -1 -> xa_be_x64_peep_run_ex(
+                    Tsc,
+                    RefM,
+                    SafeSlotMin,
+                    HasJtblP,
+                    CopyM,
+                    AndM,
+                    SlotM,
+                    ConstM,
+                    LastFlags,
+                    BackM,
+                    EdgeCm,
+                    Acc
+                );
                 0 -> xa_be_x64_peep_arm_0(
                     Ins,
                     R1,
@@ -1508,6 +1534,56 @@ xa_be_x64_peep_run_ex(Xs, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, Const
                     Acc
                 )
             end
+    end.
+
+%% Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
+%% `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
+%% the test goes (the setcc and its zero-extension then die with d, via liveness). Scans xs (after the test) across the
+%% flag-free moves of `xa-be-x64-pp-scg-ok-p`; ends at a flag writer, or at any other instruction where the flags are
+%% dead; another flag reader fails, and so does any label before the first rewritten cmov. Returns the rewritten xs, or
+%% nil (also when no cmov was rewritten).
+% -spec xa_be_x64_peep_tsc_rw(any(), any(), integer(), any(), any()) -> any().
+xa_be_x64_peep_tsc_rw(Xs, Cc, K, Seen, Acc) ->
+    Ins = case (is_list(Xs) andalso Xs =/= []) of
+        true -> al_car(Xs);
+        false -> nil
+    end,
+    Op = case ((is_list(Xs) andalso Xs =/= []) andalso al_pairp(al_car(Xs))) of
+        true -> al_car(al_car(Xs));
+        false -> -1
+    end,
+    case ((Xs =:= nil orelse Xs =:= []) orelse (K > 16)) of
+        true -> nil;
+        false -> case ((Op =:= 76) andalso ((al_nth(1, Ins) =:= "e") orelse (al_nth(1, Ins) =:= "ne"))) of
+            true -> xa_be_x64_peep_tsc_rw(
+                al_cdr(Xs),
+                Cc,
+                al_wrap((K + 1)),
+                true,
+                al_cons([
+                    76,
+                    case (al_nth(1, Ins) =:= "ne") of
+                        true -> Cc;
+                        false -> xa_be_x64_invert_cc(Cc)
+                    end,
+                    al_nth(2, Ins),
+                    al_nth(3, Ins)
+                ], Acc)
+            );
+            false -> case al_truthy(member(Op, [1, 2, 3, 4, 14, 135, 136, 148])) of
+                true -> xa_be_x64_peep_tsc_rw(al_cdr(Xs), Cc, al_wrap((K + 1)), Seen, al_cons(Ins, Acc));
+                false -> case (not al_truthy(Seen)) of
+                    true -> nil;
+                    false -> case al_truthy(member(Op, [10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 163])) of
+                        true -> xa_rev_prepend(Acc, Xs);
+                        false -> case al_truthy(xa_be_x64_pp_r2_flags_dead_p(Xs, 16)) of
+                            true -> xa_rev_prepend(Acc, Xs);
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
     end.
 
 %% Dispatch remaining (less-common) opcode arms of `xa-be-x64-peep-run-ex` to keep the main dispatcher under 150 LOC.
@@ -5916,7 +5992,13 @@ xa_be_x64_pp_try_r2_ex3(Ins, R1, LtM, RefM, St32M, LposM, CurI, NoMvRetP) ->
                                                                             al_pairp(al_cdr(R1)) andalso
                                                                             (al_car(al_cdr(R1)) =:= [28, al_nth(2, Ins), al_nth(2, Ins)])) of
                                                                             true -> xa_be_x64_pp_try_setcc_cmov(al_nth(1, Ins), al_nth(2, Ins), al_cdr(al_cdr(R1)), LtM, NoMvRetP);
-                                                                            false -> nil
+                                                                            false -> case ((Op =:= 140) andalso
+                                                                                al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Ins))) andalso
+                                                                                (is_list(R1) andalso R1 =/= []) andalso
+                                                                                (al_car(R1) =:= [141, al_nth(2, Ins)])) of
+                                                                                true -> xa_be_x64_pp_try_setcc_gap_cmov(al_nth(1, Ins), al_nth(2, Ins), al_cdr(R1), nil, 0, LtM, NoMvRetP);
+                                                                                false -> nil
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -5934,6 +6016,47 @@ xa_be_x64_pp_try_r2_ex3(Ins, R1, LtM, RefM, St32M, LposM, CurI, NoMvRetP) ->
                 end
             end
         end
+    end.
+
+%% `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
+%% then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
+%% flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
+%% and the setcc + movzx go too when c is dead after the cmov. Returns `(cons rev-emitted rest)` or nil.
+% local
+% -spec xa_be_x64_pp_try_setcc_gap_cmov(any(), integer(), any(), any(), integer(), any(), any()) -> any().
+xa_be_x64_pp_try_setcc_gap_cmov(Cc, C, Xs, Gap, K, LtM, NoMvRetP) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (K > 8)) of
+        true -> nil;
+        false -> case ((al_car(Xs) =:= [28, C, C]) andalso (K > 0)) of
+            true -> xa_be_x64_pp_scm_loop(Cc, C, al_cdr(Xs), 0, Gap, LtM, NoMvRetP);
+            false -> case al_truthy(xa_be_x64_pp_scg_ok_p(al_car(Xs), C)) of
+                true -> xa_be_x64_pp_try_setcc_gap_cmov(
+                    Cc,
+                    C,
+                    al_cdr(Xs),
+                    al_cons(al_car(Xs), Gap),
+                    al_wrap((K + 1)),
+                    LtM,
+                    NoMvRetP
+                );
+                false -> nil
+            end
+        end
+    end.
+
+%% A flag-free instruction (mov-rr 1, mov-rm 2, mov-mr 3, mov-ri 4 (always `movl $imm`, never `xor`), lea 14, mov-rm32 135,
+%% mov-mr32 136, lea-sib 148) none of whose operand fields is the register c (so it neither reads nor writes c).
+% local
+% -spec xa_be_x64_pp_scg_ok_p(any(), integer()) -> any().
+xa_be_x64_pp_scg_ok_p(Ins, C) ->
+    case (is_list(Ins) andalso Ins =/= []) of
+        true ->
+            case al_truthy(member(al_car(Ins), [1, 2, 3, 4, 14, 135, 136, 148])) of
+                true ->
+                    (not al_truthy(member(C, al_cdr(Ins))));
+                false -> nil
+            end;
+        false -> nil
     end.
 
 xa_be_x64_pp_try_r2_ex(Ins, R1, LtM, RefM, NoMvRetP) ->
@@ -7246,7 +7369,8 @@ xa_be_x64_pp_r2_pass_ex4(Ir, NoMvRetP, UnrefOkP, HbLblOkP) ->
 xa_be_x64_pp_try_setcc_cmov(Cc, C, Xs, LtM, NoMvRetP) ->
     xa_be_x64_pp_scm_loop(Cc, C, Xs, 0, nil, LtM, NoMvRetP).
 
-%% Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+%% Inner scanner for `xa-be-x64-pp-try-setcc-cmov`: up to 2 mov-rr / mov-ri (`(4 r k)` always encodes as `movl $k`, never
+%% the flag-clobbering `xor`) not touching c before the cmov.
 % local
 % -spec xa_be_x64_pp_scm_loop(any(), integer(), any(), integer(), any(), any(), any()) -> any().
 xa_be_x64_pp_scm_loop(Cc, C, Xs, K, Mid, LtM, NoMvRetP) ->
