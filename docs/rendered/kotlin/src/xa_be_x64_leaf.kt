@@ -4781,14 +4781,14 @@ fun xaBeX64FpxUserTable(): Any? {
     }
 }
 
-// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
-private fun xaBeX64FpxArgsPrivP(args: Any?, rem: Any?): Boolean {
+// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key.
+private fun xaBeX64FpxArgsPrivP(args: Any?, rem: Any?, p: Any?): Boolean {
     when {
         !pairp(args) -> {
             if (rem == null) {
                 return null
             } else {
-                return xaBeX64FpxArgsPrivP(rem.first, rem.second)
+                return xaBeX64FpxArgsPrivP(rem.first, rem.second, p)
             }
         }
         else -> {
@@ -4797,31 +4797,32 @@ private fun xaBeX64FpxArgsPrivP(args: Any?, rem: Any?): Boolean {
             when {
                 (tag == "imm-sym" || tag == "imm-data") -> {
                     val nm = xaAirVOpArg1(o)
-                    if ((xaBeX64FpxPrivateLabelP(if (stringp(nm)) nm else nm.toString())) != null) {
+                    val s = if (stringp(nm)) nm else nm.toString()
+                    if (xaBeX64FpxPrivateLabelP(s) != null || (p != null && (xaSbGetVal(s, p)) != null)) {
                         return true
                     } else {
-                        return xaBeX64FpxArgsPrivP(args.second, rem)
+                        return xaBeX64FpxArgsPrivP(args.second, rem, p)
                     }
                 }
                 tag == "blk-ref" -> {
                     val a2 = xaAirVOpArg2(o)
                     if (pairp(a2)) {
-                        return xaBeX64FpxArgsPrivP(a2, if (pairp(args.second)) Pair(args.second, rem) else rem)
+                        return xaBeX64FpxArgsPrivP(a2, if (pairp(args.second)) Pair(args.second, rem) else rem, p)
                     } else {
-                        return xaBeX64FpxArgsPrivP(args.second, rem)
+                        return xaBeX64FpxArgsPrivP(args.second, rem, p)
                     }
                 }
                 tag == "sw-arm" -> {
                     val br = xaAirVOpArg2(o)
                     val a2 = if (pairp(br) && br.first == "blk-ref") xaAirVOpArg2(br) else null
                     if (pairp(a2)) {
-                        return xaBeX64FpxArgsPrivP(a2, if (pairp(args.second)) Pair(args.second, rem) else rem)
+                        return xaBeX64FpxArgsPrivP(a2, if (pairp(args.second)) Pair(args.second, rem) else rem, p)
                     } else {
-                        return xaBeX64FpxArgsPrivP(args.second, rem)
+                        return xaBeX64FpxArgsPrivP(args.second, rem, p)
                     }
                 }
                 else -> {
-                    return xaBeX64FpxArgsPrivP(args.second, rem)
+                    return xaBeX64FpxArgsPrivP(args.second, rem, p)
                 }
             }
         }
@@ -4850,16 +4851,16 @@ private fun xaBeX64FpxOpInterestingP(op0: Any?): Any? {
         })
 }
 
-// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
-private fun xaBeX64FpxUserNeedsP(bs: Any?, b: Long, nb: Long, `is`: Any?, i: Long, ni: Long): Boolean {
+// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+private fun xaBeX64FpxUserNeedsP(bs: Any?, b: Long, nb: Long, `is`: Any?, i: Long, ni: Long, p: Any?): Boolean {
     when {
         i < ni -> {
             val `in` = `is`[i.toInt()]
             val op = xaAirInstOp(`in`)
-            if (xaBeX64FpxOpInterestingP(op) != null || xaBeX64FpxArgsPrivP(xaAirInstArgs(`in`), null)) {
+            if (xaBeX64FpxOpInterestingP(op) != null || xaBeX64FpxArgsPrivP(xaAirInstArgs(`in`), null, p)) {
                 return true
             } else {
-                return xaBeX64FpxUserNeedsP(bs, b, nb, `is`, i + 1L, ni)
+                return xaBeX64FpxUserNeedsP(bs, b, nb, `is`, i + 1L, ni, p)
             }
         }
         b >= nb -> {
@@ -4868,11 +4869,11 @@ private fun xaBeX64FpxUserNeedsP(bs: Any?, b: Long, nb: Long, `is`: Any?, i: Lon
         else -> {
             val blk = bs[b.toInt()]
             val tm = xaAirBlkTerm(blk)
-            if (tm != null && xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), null)) {
+            if (tm != null && xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), null, p)) {
                 return true
             } else {
                 val nis = xaAirBlkInsts(blk)
-                return xaBeX64FpxUserNeedsP(bs, b + 1L, nb, nis, 0L, nis.size)
+                return xaBeX64FpxUserNeedsP(bs, b + 1L, nb, nis, 0L, nis.size, p)
             }
         }
     }
@@ -4881,9 +4882,7 @@ private fun xaBeX64FpxUserNeedsP(bs: Any?, b: Long, nb: Long, `is`: Any?, i: Lon
 // Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 fun xaBeX64LegalizeFpx(orig: Any?, p: Any?, runtime: Any?): Any? {
     val bs0 = xaAirFnBlocks(orig)
-    if (runtime == null &&
-        p == null &&
-        !(xaBeX64FpxUserNeedsP(bs0, 0L, xaAirVNblks(bs0), null, 0L, 0L))) {
+    if (runtime == null && !(xaBeX64FpxUserNeedsP(bs0, 0L, xaAirVNblks(bs0), null, 0L, 0L, p))) {
         return orig
     } else {
         val fn = xaBeX64FpxFold(orig)

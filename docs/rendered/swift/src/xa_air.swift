@@ -421,7 +421,7 @@ func xaAirBlkInsts(_ b: Any?) -> Any? {
     if vecp(b) {
         return b[4]
     } else {
-        return nth(3, (pairp(b) ? b.1 : nil))
+        return nth(4, b)
     }
 }
 
@@ -430,9 +430,7 @@ func xaAirBlkTerm(_ b: Any?) -> Any? {
     if vecp(b) {
         return b[5]
     } else {
-        let t1 = (pairp(b) ? b.1 : nil)
-        let t2 = (pairp(t1) ? t1.1 : nil)
-        return nth(3, t2)
+        return nth(5, b)
     }
 }
 
@@ -441,10 +439,7 @@ func xaAirBlkAttrs(_ b: Any?) -> Any? {
     if vecp(b) {
         return b[6]
     } else {
-        let t1 = (pairp(b) ? b.1 : nil)
-        let t2 = (pairp(t1) ? t1.1 : nil)
-        let t3 = (pairp(t2) ? t2.1 : nil)
-        return nth(3, t3)
+        return nth(6, b)
     }
 }
 
@@ -485,7 +480,7 @@ func xaAirInstFacts(_ ins: Any?) -> Any? {
     if vecp(ins) {
         return ins[4]
     } else {
-        return nth(3, (pairp(ins) ? ins.1 : nil))
+        return nth(4, ins)
     }
 }
 
@@ -494,9 +489,7 @@ func xaAirInstSrc(_ ins: Any?) -> Any? {
     if vecp(ins) {
         return ins[5]
     } else {
-        let t1 = (pairp(ins) ? ins.1 : nil)
-        let t2 = (pairp(t1) ? t1.1 : nil)
-        return nth(3, t2)
+        return nth(5, ins)
     }
 }
 
@@ -505,10 +498,7 @@ func xaAirInstAttrs(_ ins: Any?) -> Any? {
     if vecp(ins) {
         return ins[6]
     } else {
-        let t1 = (pairp(ins) ? ins.1 : nil)
-        let t2 = (pairp(t1) ? t1.1 : nil)
-        let t3 = (pairp(t2) ? t2.1 : nil)
-        return nth(3, t3)
+        return nth(6, ins)
     }
 }
 

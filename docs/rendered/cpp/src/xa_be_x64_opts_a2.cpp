@@ -6330,226 +6330,344 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
 /// without poisoning GPR emergency-scratch elimination on that slot.
 // local
-[[nodiscard]] AlVal xa_be_x64_lv_ls_scan(auto xs, auto gc_lo, auto safe_min, auto defd_m, auto read_m, auto bad_m) {
+// !unique: defd_m: !map, read_m: !map
+[[nodiscard]] AlVal xa_be_x64_lv_ls_scan(auto xs, auto gc_lo, auto safe_min, AlMap defd_m, AlMap read_m, auto bad_m) {
   if (al_is_null(xs)) {
     return xa_be_x64_lv_ls_filter(al_map_keys(read_m), bad_m, AlMap{});
   } else {
     const auto ins = al_head(xs);
     const auto op = al_head(ins);
     const auto r1 = al_tail(xs);
-    if ((op == int64_t{0}) ||
-      (op == int64_t{5}) ||
-      (op == int64_t{6}) ||
-      (op == int64_t{7}) ||
-      (op == int64_t{8}) ||
-      (op == int64_t{9}) ||
-      (op == int64_t{21}) ||
-      (op == int64_t{59}) ||
-      (op == int64_t{60})) {
-      return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, AlMap{}, read_m, bad_m);
-    } else if ((op == int64_t{3}) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{2}, ins);
-      if ((off <= int64_t{-1}) && (off >= int64_t{-15})) {
-        return nullptr;
-      } else if ((off < gc_lo) &&
-        (off >= safe_min) &&
-        ((off & int64_t{7}) == int64_t{0}) &&
-        (!(al_has(bad_m, off)))) {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          al_put(defd_m, off, al_sym("gpr")),
-          read_m,
-          bad_m
-        );
-      } else {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          defd_m,
-          read_m,
-          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
-        );
+    const auto xar_case_k = op;
+    if (al_is_int(xar_case_k)) {
+      switch (al_int(xar_case_k)) {
+        case int64_t{0}:
+        case int64_t{5}:
+        case int64_t{6}:
+        case int64_t{7}:
+        case int64_t{8}:
+        case int64_t{9}:
+        case int64_t{21}:
+        case int64_t{59}:
+        case int64_t{60}:
+        {
+          return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, {}, read_m, bad_m);
+        }
+        case int64_t{18}:
+        case int64_t{19}:
+        case int64_t{20}:
+        case int64_t{51}:
+        case int64_t{52}:
+        case int64_t{54}:
+        case int64_t{55}:
+        case int64_t{75}:
+        case int64_t{186}:
+        case int64_t{191}:
+        case int64_t{243}:
+        case int64_t{244}:
+        case int64_t{267}:
+        {
+          return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+        }
+        case int64_t{1}:
+        {
+          const auto d = al_nth(int64_t{1}, ins);
+          const auto s = al_nth(int64_t{2}, ins);
+          if (((!(d == int64_t{5})) && (!(s == int64_t{5}))) ||
+            ((d == int64_t{5}) && (s == int64_t{4})) ||
+            ((d == int64_t{4}) && (s == int64_t{5}))) {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          } else {
+            return nullptr;
+          }
+        }
+        case int64_t{4}:
+        case int64_t{10}:
+        case int64_t{11}:
+        case int64_t{12}:
+        case int64_t{13}:
+        case int64_t{15}:
+        case int64_t{16}:
+        case int64_t{31}:
+        case int64_t{32}:
+        case int64_t{33}:
+        case int64_t{34}:
+        case int64_t{35}:
+        case int64_t{36}:
+        case int64_t{61}:
+        case int64_t{62}:
+        case int64_t{70}:
+        case int64_t{80}:
+        case int64_t{84}:
+        case int64_t{93}:
+        case int64_t{132}:
+        case int64_t{137}:
+        case int64_t{138}:
+        case int64_t{141}:
+        case int64_t{183}:
+        case int64_t{207}:
+        case int64_t{266}:
+        case int64_t{271}:
+        case int64_t{272}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{17}:
+        case int64_t{71}:
+        case int64_t{79}:
+        case int64_t{92}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{22}:
+        case int64_t{23}:
+        case int64_t{24}:
+        case int64_t{25}:
+        case int64_t{26}:
+        case int64_t{27}:
+        case int64_t{28}:
+        case int64_t{29}:
+        case int64_t{30}:
+        case int64_t{37}:
+        case int64_t{56}:
+        case int64_t{77}:
+        case int64_t{78}:
+        case int64_t{139}:
+        case int64_t{163}:
+        case int64_t{189}:
+        case int64_t{263}:
+        {
+          if ((al_nth(int64_t{1}, ins) == int64_t{5}) || (al_nth(int64_t{2}, ins) == int64_t{5})) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{3}:
+        case int64_t{96}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            const auto off = al_nth(int64_t{2}, ins);
+            if ((off <= int64_t{-1}) && (off >= int64_t{-15})) {
+              return nullptr;
+            } else if ((off < gc_lo) &&
+              (off >= safe_min) &&
+              ((off & int64_t{7}) == int64_t{0}) &&
+              (!(al_has(bad_m, off)))) {
+              return xa_be_x64_lv_ls_scan(
+                r1,
+                gc_lo,
+                safe_min,
+                al_put(defd_m, off, ((op == int64_t{3}) ? al_sym("gpr") : al_sym("xmm"))),
+                read_m,
+                bad_m
+              );
+            } else {
+              return xa_be_x64_lv_ls_scan(
+                r1,
+                gc_lo,
+                safe_min,
+                defd_m,
+                read_m,
+                xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
+              );
+            }
+          } else if ((op == int64_t{3}) && (al_nth(int64_t{3}, ins) == int64_t{5})) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{2}:
+        case int64_t{95}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            const auto off = al_nth(int64_t{3}, ins);
+            const auto want = ((op == int64_t{2}) ? al_sym("gpr") : al_sym("xmm"));
+            if ((off < gc_lo) &&
+              (off >= safe_min) &&
+              ((off & int64_t{7}) == int64_t{0}) &&
+              al_eq(al_get(defd_m, off), want) &&
+              (!(al_has(bad_m, off)))) {
+              return xa_be_x64_lv_ls_scan(
+                r1,
+                gc_lo,
+                safe_min,
+                al_del(defd_m, off),
+                al_if((op == int64_t{2}), [&]() { return al_put(read_m, off, true); }, [&]() { return read_m; }),
+                bad_m
+              );
+            } else {
+              return xa_be_x64_lv_ls_scan(
+                r1,
+                gc_lo,
+                safe_min,
+                al_del(defd_m, off),
+                read_m,
+                xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
+              );
+            }
+          } else if ((op == int64_t{2}) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{14}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            const auto off = al_nth(int64_t{3}, ins);
+            if ((off >= gc_lo) || (off < safe_min)) {
+              return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+            } else {
+              return nullptr;
+            }
+          } else if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{38}:
+        case int64_t{135}:
+        case int64_t{143}:
+        case int64_t{245}:
+        case int64_t{261}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            return xa_be_x64_lv_ls_scan(
+              r1,
+              gc_lo,
+              safe_min,
+              defd_m,
+              read_m,
+              xa_be_x64_lv_mark_bad_span(al_nth(int64_t{3}, ins), int64_t{8}, bad_m)
+            );
+          } else if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{39}:
+        case int64_t{136}:
+        case int64_t{142}:
+        case int64_t{144}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            const auto off = al_nth(int64_t{2}, ins);
+            if ((off <= int64_t{-1}) && (off >= int64_t{-15})) {
+              return nullptr;
+            } else {
+              return xa_be_x64_lv_ls_scan(
+                r1,
+                gc_lo,
+                safe_min,
+                defd_m,
+                read_m,
+                xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
+              );
+            }
+          } else if ((!(op == int64_t{142})) && (al_nth(int64_t{3}, ins) == int64_t{5})) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{81}:
+        case int64_t{97}:
+        case int64_t{106}:
+        case int64_t{111}:
+        case int64_t{114}:
+        case int64_t{121}:
+        case int64_t{126}:
+        case int64_t{127}:
+        case int64_t{134}:
+        case int64_t{171}:
+        {
+          return xa_be_x64_lv_ls_scan(
+            r1,
+            gc_lo,
+            safe_min,
+            defd_m,
+            read_m,
+            al_if((al_nth(int64_t{2}, ins) == int64_t{5}), [&]() { return xa_be_x64_lv_mark_bad_span(al_nth(int64_t{3}, ins), int64_t{32}, bad_m); }, [&]() { return bad_m; })
+          );
+        }
+        case int64_t{98}:
+        case int64_t{107}:
+        case int64_t{115}:
+        case int64_t{122}:
+        case int64_t{128}:
+        case int64_t{151}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            const auto off = al_nth(int64_t{2}, ins);
+            if ((off <= int64_t{-1}) && (off >= int64_t{-39})) {
+              return nullptr;
+            } else {
+              return xa_be_x64_lv_ls_scan(
+                r1,
+                gc_lo,
+                safe_min,
+                defd_m,
+                read_m,
+                xa_be_x64_lv_mark_bad_span(off, int64_t{32}, bad_m)
+              );
+            }
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{40}:
+        case int64_t{42}:
+        case int64_t{44}:
+        case int64_t{120}:
+        case int64_t{148}:
+        case int64_t{187}:
+        case int64_t{196}:
+        case int64_t{197}:
+        case int64_t{210}:
+        case int64_t{246}:
+        case int64_t{247}:
+        {
+          if ((al_nth(int64_t{2}, ins) == int64_t{5}) ||
+            (al_nth(int64_t{3}, ins) == int64_t{5}) ||
+            ((!((op == int64_t{196}) || (op == int64_t{197}) || (op == int64_t{210}))) &&
+              (al_nth(int64_t{1}, ins) == int64_t{5}))) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        case int64_t{41}:
+        case int64_t{43}:
+        case int64_t{45}:
+        case int64_t{188}:
+        case int64_t{190}:
+        case int64_t{211}:
+        case int64_t{248}:
+        {
+          if ((al_nth(int64_t{1}, ins) == int64_t{5}) ||
+            (al_nth(int64_t{2}, ins) == int64_t{5}) ||
+            ((!(op == int64_t{211})) && (al_nth(int64_t{3}, ins) == int64_t{5}))) {
+            return nullptr;
+          } else {
+            return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+          }
+        }
+        default: break;
       }
-    } else if ((op == int64_t{2}) && (al_nth(int64_t{2}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{3}, ins);
-      if ((off < gc_lo) &&
-        (off >= safe_min) &&
-        ((off & int64_t{7}) == int64_t{0}) &&
-        al_eq(al_get(defd_m, off), al_sym("gpr")) &&
-        (!(al_has(bad_m, off)))) {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          al_del(defd_m, off),
-          al_put(read_m, off, true),
-          bad_m
-        );
-      } else {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          al_del(defd_m, off),
-          read_m,
-          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
-        );
-      }
-    } else if ((op == int64_t{96}) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{2}, ins);
-      if ((off <= int64_t{-1}) && (off >= int64_t{-15})) {
-        return nullptr;
-      } else if ((off < gc_lo) &&
-        (off >= safe_min) &&
-        ((off & int64_t{7}) == int64_t{0}) &&
-        (!(al_has(bad_m, off)))) {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          al_put(defd_m, off, al_sym("xmm")),
-          read_m,
-          bad_m
-        );
-      } else {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          defd_m,
-          read_m,
-          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
-        );
-      }
-    } else if ((op == int64_t{95}) && (al_nth(int64_t{2}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{3}, ins);
-      if ((off < gc_lo) &&
-        (off >= safe_min) &&
-        ((off & int64_t{7}) == int64_t{0}) &&
-        al_eq(al_get(defd_m, off), al_sym("xmm")) &&
-        (!(al_has(bad_m, off)))) {
-        return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, al_del(defd_m, off), read_m, bad_m);
-      } else {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          al_del(defd_m, off),
-          read_m,
-          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
-        );
-      }
-    } else if ((op == int64_t{14}) && (al_nth(int64_t{2}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{3}, ins);
-      if ((off >= gc_lo) || (off < safe_min)) {
-        return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
-      } else {
-        return nullptr;
-      }
-    } else if ((op == int64_t{148}) &&
-      ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5}))) {
-      return nullptr;
-    } else if (al_equal(ins, sexp(int64_t{18}, int64_t{5})) ||
-      al_equal(ins, sexp(int64_t{19}, int64_t{5})) ||
-      al_equal(ins, sexp(int64_t{1}, int64_t{5}, int64_t{4})) ||
-      al_equal(ins, sexp(int64_t{1}, int64_t{4}, int64_t{5}))) {
-      return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
-    } else if (((op == int64_t{38}) ||
-        (op == int64_t{135}) ||
-        (op == int64_t{143}) ||
-        (op == int64_t{245}) ||
-        (op == int64_t{261})) &&
-      (al_nth(int64_t{2}, ins) == int64_t{5})) {
-      return xa_be_x64_lv_ls_scan(
-        r1,
-        gc_lo,
-        safe_min,
-        defd_m,
-        read_m,
-        xa_be_x64_lv_mark_bad_span(al_nth(int64_t{3}, ins), int64_t{8}, bad_m)
-      );
-    } else if (((op == int64_t{39}) ||
-        (op == int64_t{136}) ||
-        (op == int64_t{142}) ||
-        (op == int64_t{144})) &&
-      (al_nth(int64_t{1}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{2}, ins);
-      if ((off <= int64_t{-1}) && (off >= int64_t{-15})) {
-        return nullptr;
-      } else {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          defd_m,
-          read_m,
-          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
-        );
-      }
-    } else if (((op == int64_t{81}) ||
-        (op == int64_t{97}) ||
-        (op == int64_t{106}) ||
-        (op == int64_t{111}) ||
-        (op == int64_t{114}) ||
-        (op == int64_t{121}) ||
-        (op == int64_t{126}) ||
-        (op == int64_t{127}) ||
-        (op == int64_t{134}) ||
-        (op == int64_t{171})) &&
-      (al_nth(int64_t{2}, ins) == int64_t{5})) {
-      return xa_be_x64_lv_ls_scan(
-        r1,
-        gc_lo,
-        safe_min,
-        defd_m,
-        read_m,
-        xa_be_x64_lv_mark_bad_span(al_nth(int64_t{3}, ins), int64_t{32}, bad_m)
-      );
-    } else if (((op == int64_t{98}) ||
-        (op == int64_t{107}) ||
-        (op == int64_t{115}) ||
-        (op == int64_t{122}) ||
-        (op == int64_t{128}) ||
-        (op == int64_t{151})) &&
-      (al_nth(int64_t{1}, ins) == int64_t{5})) {
-      const auto off = al_nth(int64_t{2}, ins);
-      if ((off <= int64_t{-1}) && (off >= int64_t{-39})) {
-        return nullptr;
-      } else {
-        return xa_be_x64_lv_ls_scan(
-          r1,
-          gc_lo,
-          safe_min,
-          defd_m,
-          read_m,
-          xa_be_x64_lv_mark_bad_span(off, int64_t{32}, bad_m)
-        );
-      }
-    } else if (((op == int64_t{40}) ||
-        (op == int64_t{42}) ||
-        (op == int64_t{44}) ||
-        (op == int64_t{120}) ||
-        (op == int64_t{187}) ||
-        (op == int64_t{246}) ||
-        (op == int64_t{247}) ||
-        (op == int64_t{196}) ||
-        (op == int64_t{197}) ||
-        (op == int64_t{210})) &&
-      ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5}))) {
-      return nullptr;
-    } else if (((op == int64_t{41}) ||
-        (op == int64_t{43}) ||
-        (op == int64_t{45}) ||
-        (op == int64_t{188}) ||
-        (op == int64_t{190}) ||
-        (op == int64_t{211}) ||
-        (op == int64_t{248})) &&
-      ((al_nth(int64_t{1}, ins) == int64_t{5}) || (al_nth(int64_t{2}, ins) == int64_t{5}))) {
-      return nullptr;
-    } else if ((!((xa_be_x64_lv_step(ins, int64_t{0}, nullptr, nullptr, nullptr, int64_t{0}) & int64_t{32}) == int64_t{0})) ||
+    }
+    if ((!((xa_be_x64_lv_step(ins, int64_t{0}, nullptr, nullptr, nullptr, int64_t{0}) & int64_t{32}) == int64_t{0})) ||
       ((xa_be_x64_lv_step(ins, int64_t{131071}, nullptr, nullptr, nullptr, int64_t{65535}) & int64_t{32}) == int64_t{0})) {
       return nullptr;
     } else {
@@ -6616,14 +6734,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_is_null(pro) || (al_head(pro) >= int64_t{0})) {
       return nullptr;
     } else {
-      return xa_be_x64_lv_ls_scan(
-        ir_list,
-        al_head(pro),
-        safe_slot_min,
-        AlMap{},
-        AlMap{},
-        al_tail(pro)
-      );
+      return xa_be_x64_lv_ls_scan(ir_list, al_head(pro), safe_slot_min, {}, {}, al_tail(pro));
     }
   }
 }

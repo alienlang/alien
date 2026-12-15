@@ -576,7 +576,7 @@ function xaAirBlkInsts(b) {
   if (vecp(b)) {
     return al_vec_ref(b, 4n);
   } else {
-    return nth(3n, (pairp(b) ? tail(b) : null));
+    return nth(4n, b);
   }
 }
 
@@ -585,9 +585,7 @@ function xaAirBlkTerm(b) {
   if (vecp(b)) {
     return al_vec_ref(b, 5n);
   } else {
-    const t1 = (pairp(b) ? tail(b) : null);
-    const t2 = (pairp(t1) ? tail(t1) : null);
-    return nth(3n, t2);
+    return nth(5n, b);
   }
 }
 
@@ -596,10 +594,7 @@ function xaAirBlkAttrs(b) {
   if (vecp(b)) {
     return al_vec_ref(b, 6n);
   } else {
-    const t1 = (pairp(b) ? tail(b) : null);
-    const t2 = (pairp(t1) ? tail(t1) : null);
-    const t3 = (pairp(t2) ? tail(t2) : null);
-    return nth(3n, t3);
+    return nth(6n, b);
   }
 }
 
@@ -640,7 +635,7 @@ function xaAirInstFacts(ins) {
   if (vecp(ins)) {
     return al_vec_ref(ins, 4n);
   } else {
-    return nth(3n, (pairp(ins) ? tail(ins) : null));
+    return nth(4n, ins);
   }
 }
 
@@ -649,9 +644,7 @@ function xaAirInstSrc(ins) {
   if (vecp(ins)) {
     return al_vec_ref(ins, 5n);
   } else {
-    const t1 = (pairp(ins) ? tail(ins) : null);
-    const t2 = (pairp(t1) ? tail(t1) : null);
-    return nth(3n, t2);
+    return nth(5n, ins);
   }
 }
 
@@ -660,10 +653,7 @@ function xaAirInstAttrs(ins) {
   if (vecp(ins)) {
     return al_vec_ref(ins, 6n);
   } else {
-    const t1 = (pairp(ins) ? tail(ins) : null);
-    const t2 = (pairp(t1) ? tail(t1) : null);
-    const t3 = (pairp(t2) ? tail(t2) : null);
-    return nth(3n, t3);
+    return nth(6n, ins);
   }
 }
 
