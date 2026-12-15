@@ -3,6 +3,7 @@
 (import mesh_core :as mesh)
 (import mesh_gen :as gen)
 (import sparse :as sp)
+(import ddg_closed :as cl)
 (import ddg_laplace :as lap)
 (import ddg_geodesic :as geo)
 (import ddg_param :as param)
@@ -245,11 +246,98 @@
               (rejected? (lap/ddg-mcf-cached m1 bad-es 0.01 1 lim))
               (res/ok-p (lap/ddg-assemble-cached m1 cache))))))))
 
+;; Builds a closed bipyramid around north/south poles (0, 1) and a 20-vertex equator (vertex 0 has degree 20 > 16).
+(def- bipyramid-pos ((pos !f64-vec) (i i64) (m i64) (zpole f64)) -> f64-vec
+  (if (fx>= i m)
+    (let* (((p0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set pos 0 0.0) 1 0.0) 2 zpole)))
+      (f64-vec-set (f64-vec-set (f64-vec-set p0 3 0.0) 4 0.0) 5 (f64- 0.0 zpole)))
+    (let* ((q (fx/ i 5)) (k (fxmod i 5)) (s (f64* 0.1 (f64 (fx+ (fx* 2 k) 1))))
+           (d (f64+ 1.0 (f64* s s))) (u (f64/ (f64- 1.0 (f64* s s)) d)) (v (f64/ (f64* 2.0 s) d))
+           (r (f64+ 1.0 (f64* 0.12 (f64- (f64 (fxand i 1)) 0.5))))
+           (x (f64* r (cond ((fx= q 0) u) ((fx= q 1) (f64- 0.0 v)) ((fx= q 2) (f64- 0.0 u)) (t v))))
+           (y (f64* r (cond ((fx= q 0) v) ((fx= q 1) u) ((fx= q 2) (f64- 0.0 v)) (t (f64- 0.0 u)))))
+           (o (fx* (fx+ i 2) 3)))
+      (bipyramid-pos (f64-vec-set (f64-vec-set (f64-vec-set pos o x) (fx+ o 1) y) (fx+ o 2) 0.0) (fx+ i 1) m zpole))))
+
+;; Builds bipyramid triangle indices with 20 north and 20 south triangles (vertex 0 has 20 higher-index neighbors > 16).
+(def- bipyramid-tris ((tr !i32-vec) (i i64) (m i64) (flip-first bool)) -> i32-vec
+  (if (fx>= i m) tr
+    (let* ((u (fx+ i 2)) (v (fx+ (if (fx= (fx+ i 1) m) 0 (fx+ i 1)) 2)) (o (fx* i 6))
+           ((t1 !i32-vec)
+            (if (and flip-first (fx= i 0))
+              (i32-vec-set (i32-vec-set (i32-vec-set tr o 0) (fx+ o 1) v) (fx+ o 2) u)
+              (i32-vec-set (i32-vec-set (i32-vec-set tr o 0) (fx+ o 1) u) (fx+ o 2) v)))
+           ((t2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set t1 (fx+ o 3) 1) (fx+ o 4) v) (fx+ o 5) u)))
+      (bipyramid-tris t2 (fx+ i 1) m flip-first))))
+
+;; Verifies Gauss-Bonnet sum == 4*pi and finite curvatures on one closed bipyramid mesh.
+(def- check-closed-gb? ((mesh0 mesh/Mesh) (nv i64) (lim lap/DdgLimits)) -> bool
+  (match (lap/ddg-curvatures mesh0 lim)
+    ((res/Err _) nil)
+    ((res/Ok c)
+     (let ((err (f64- (f64-vec-sum (lap/ddgcurvature-gaussian c)) 12.566370614359172)))
+       (and (f64< (if (f64< err 0.0) (f64- 0.0 err) err) 1.0e-11)
+            (fx= (f64-vec-len (lap/ddgcurvature-mean c)) nv))))))
+
+;; Verifies closed-mesh >16-neighbor hub spill (pair-edges-spill), mixed obtuse/sharp cold fixup, and flipped orientation.
+(def- closed-hub-and-mixed? ((lim lap/DdgLimits)) -> bool
+  (let* ((m 20) (nv (fx+ m 2))
+         (pos-sharp (bipyramid-pos (f64-vec-make (fx* nv 3) 0.0) 0 m 2.5))
+         (pos-obtuse (bipyramid-pos (f64-vec-make (fx* nv 3) 0.0) 0 m 0.2))
+         (tr-ok (bipyramid-tris (i32-vec-make (fx* m 6) 0) 0 m nil))
+         (tr-flip (bipyramid-tris (i32-vec-make (fx* m 6) 0) 0 m t)))
+    (and (check-closed-gb? (raw pos-sharp tr-ok) nv lim)
+         (check-closed-gb? (raw pos-obtuse tr-ok) nv lim)
+         (check-closed-gb? (raw pos-sharp tr-flip) nv lim))))
+
+;; Verifies M1 topology-before-geometry error precedence: pinched vertex with a subnormal-flat face still reports fan error.
+(def- pinch-precedence-ok? ((lim lap/DdgLimits)) -> bool
+  (let* ((pv (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.5 1.0e-320 0.0 0.0 0.0 1.0
+                                      1.0 0.0 2.0 0.0 1.0 2.0 0.0 0.0 3.0)))
+         (pt (i32-vec-from-list (list 0 1 2 0 2 3 0 3 1 1 3 2 3 4 5 3 5 6 3 6 4 4 6 5)))
+         (pm (raw pv pt))
+         (want "ddg: non-manifold vertex fan"))
+    (and (match (lap/ddg-cotan-laplacian pm lim) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+         (match (lap/ddg-cotan-stiffness pm lim) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+         (match (lap/ddg-curvatures pm lim) ((res/Err e) (equal e want)) ((res/Ok _) nil)))))
+
+;; Verifies a direct finish-closed-csr call with a valid open-mesh PreTopo is rejected instead of reading out of bounds.
+(def- open-pretopo-rejected? () -> bool
+  (let* ((p (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 0.0)))
+         (tr (i32-vec-from-list (list 0 1 2 0 2 3))) (m (raw p tr)))
+    (match (cl/checked-pre-topo m 100 100 t nil)
+      ((res/Err _) nil)
+      ((res/Ok pt)
+       (match (cl/finish-closed-csr tr pt t (f64-vec-make 6 0.5) (f64-vec-make 4 1.0) (f64-vec-make 4 0.0) 4.0)
+         ((res/Err e) (equal e "ddg: invalid closed-mesh buffers"))
+         ((res/Ok _) nil))))))
+
+;; Copies src triangle corners shifted by k into dst starting at o.
+(def- shift-tris! ((dst !i32-vec) (src i32-vec) (i i64) (o i64) (k i64)) -> !i32-vec
+  (if (fx>= i (i32-vec-len src)) dst (shift-tris! (i32-vec-set dst (fx+ o i) (fx+ k (i32-vec-ref src i))) src (fx+ i 1) o k)))
+
+;; Verifies per-vertex geometry error order on the closed fast path: 320 clean faces come first, then a zero-area
+;; tetrahedron (vertices 0..3) and a 1e-310 sliver tetrahedron (vertices 4..7); the earlier vertex-area error wins.
+(def- area-before-diag-precedence? ((lim lap/DdgLimits)) -> bool
+  (let* ((s 1.0e-170) (ico (gen/mesh-icosphere 3.0 0.0 0.0 1.0 2))
+         (tp (f64-vec-from-list (list 0.0 0.0 0.0 s 0.0 0.0 0.0 s 0.0 0.0 0.0 s
+                                      0.0 0.0 0.0 1.0 0.0 0.0 0.5 1.0e-310 0.0 0.5 0.5 1.0)))
+         (tt (i32-vec-from-list (list 0 2 1 0 1 3 0 3 2 1 2 3 4 6 5 4 5 7 4 7 6 5 6 7)))
+         (it (mesh/mesh-tris ico)) (ni (i32-vec-len it))
+         (tr (shift-tris! (shift-tris! (i32-vec-make (fx+ ni 24) 0) it 0 0 8) tt 0 ni 0))
+         (m (raw (mesh/f64-vec-concat tp (mesh/mesh-positions ico)) tr))
+         (want "ddg: non-positive or non-finite vertex area"))
+    (and (match (lap/ddg-cotan-laplacian m lim) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+         (match (lap/ddg-cotan-stiffness m lim) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+         (match (lap/ddg-curvatures m lim) ((res/Err e) (equal e want)) ((res/Ok _) nil)))))
+
 ;; Emits the marker only if every case completed without a raise or an unexpected value.
 (def main () -> str
   (let* ((lim (lap/ddg-default-limits)) (done (fuzz 0 1729 lim)))
     (if (and (fx= done 60000) (fixed-wide 0 lim) (winding-rejected? lim)
              (perturbed-torus-mean-edge? lim) (open-grid-stack-ok? lim)
-             (open-strip-and-pinch6? lim) (forged-cache-rejected? lim))
+             (open-strip-and-pinch6? lim) (forged-cache-rejected? lim)
+             (closed-hub-and-mixed? lim) (pinch-precedence-ok? lim)
+             (open-pretopo-rejected?) (area-before-diag-precedence? lim))
       "DDG_EDGE_OK 60000 trials ALL_TESTS_PASSED"
       (cat "DDG_EDGE_FAILED at trial " (str done)))))
