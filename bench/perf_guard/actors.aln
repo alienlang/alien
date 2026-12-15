@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; bench/perf_guard/actors.aln -- Fixed actor workloads for the perf guard (tools/scripts/check_perf_guard.aln).
-;;; Built with --acr; the guard runs it with ALIEN_ACR_WORKERS=1, so the green-thread scheduler is nearly deterministic
-;;; (instruction counts vary about 0.3% run to run). Usage: actors <pingpong|spawn> [outer] [inner]
+;;; Built with --acr; the guard runs pingpong and spawn with ALIEN_ACR_WORKERS=1, and ring_mw with ALIEN_ACR_WORKERS=4.
+;;; Usage: actors <pingpong|spawn|ring_mw> [outer] [inner]
 ;;; pingpong: two actors bounce a counter `inner` round trips (message send, receive and scheduler wakeups).
 ;;; spawn: `inner` short-lived actors are spawned, each replies once and exits (spawn, mailbox and exit paths).
+;;; ring_mw: 4 concurrent 16-actor rings pass tokens for `inner` laps each (multi-worker ACR message passing).
 ;;; Prints `RESULT <name> median_us=<us> min_us=<us> check=<n> verify=OK|FAIL`, like the other guard drivers.
 
 ;; Responder loop echoing tok+1 back to peer for rem rounds.
@@ -53,11 +54,70 @@
            (_s (spawn-range (self) lo hi)))
       (spawn-round n hi (collect (fx- hi lo) acc)))))
 
+;; Ring relay actor: forwards `laps` tokens to `next`, incrementing each token by 1.
+(def- ring-node ((next pid) (laps i64)) !actors
+  (if (fx<= laps 0)
+    nil
+    (let ((tok (recv)))
+      (send next (fx+ tok 1))
+      (ring-node next (fx- laps 1)))))
+
+;; Ring tail actor: receives head pid, acknowledges readiness to parent, relays laps-1 times, then sends final token.
+(def- ring-tail ((parent pid) (laps i64)) !actors
+  (let ((head (recv)))
+    (progn
+      (send parent 'ready)
+      (ring-tail-loop parent head laps))))
+
+;; Tail loop of ring-tail: forwards laps-1 tokens back to head and reports the final token to parent.
+(def- ring-tail-loop ((parent pid) (head pid) (rem i64)) !actors
+  (if (fx<= rem 0)
+    nil
+    (let ((tok (fx+ (recv) 1)))
+      (if (fx= rem 1)
+        (send parent tok)
+        (progn (send head tok) (ring-tail-loop parent head (fx- rem 1)))))))
+
+;; Builds a chain of `rem` ring-node actors feeding into `next` and returns the head pid.
+(def- build-ring-chain ((next pid) (laps i64) (rem i64)) -> pid !actors
+  (if (fx<= rem 0)
+    next
+    (build-ring-chain (spawn ring-node (list next laps)) laps (fx- rem 1))))
+
+;; Spawns one 16-actor ring, synchronizes tail setup before any token starts, and returns the head pid.
+(def- setup-ring ((parent pid) (laps i64)) -> pid !actors
+  (let* ((tail (spawn ring-tail (list parent laps)))
+         (head (build-ring-chain tail laps 15)))
+    (progn
+      (send tail head)
+      (let ((_ack (recv)))
+        head))))
+
+;; Spawns k independent 16-actor rings and returns their head pids.
+(def- setup-rings ((parent pid) (laps i64) (k i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= k 0)
+    (reverse acc)
+    (setup-rings parent laps (fx- k 1) (cons (setup-ring parent laps) acc))))
+
+;; Injects initial seed tokens 0..k-1 into each ring head so all rings run concurrently across workers.
+(def- inject-rings ((heads (list pid)) (seed i64)) -> i64 !actors
+  (if (null heads)
+    0
+    (progn (send (car heads) seed) (inject-rings (cdr heads) (fx+ seed 1)))))
+
+;; Multi-worker ring round: 4 concurrent 16-actor rings x `laps` laps each; exact sum = 6 + 64 * laps.
+(def- ring-mw-round ((laps i64)) -> i64 !actors
+  (let ((heads (setup-rings (self) laps 4 nil)))
+    (progn
+      (inject-rings heads 0)
+      (collect 4 0))))
+
 ;; Green driver actor: runs one round of workload wk and sends the check value to parent.
 (def- driver ((parent pid) (wk str) (inner i64)) !actors
   (send parent (cond
                  ((equal wk "pingpong") (pingpong inner))
                  ((equal wk "spawn") (spawn-round inner 0 0))
+                 ((equal wk "ring_mw") (ring-mw-round inner))
                  (t -1))))
 
 ;; Runs one round of workload wk inside a green driver actor (the root thread only waits, so no work runs on the
@@ -69,11 +129,17 @@
 
 ;; Default inner count per workload.
 (def- default-inner ((wk str)) -> i64
-  (if (equal wk "pingpong") 20000 2000))
+  (cond
+    ((equal wk "pingpong") 20000)
+    ((equal wk "ring_mw") 200)
+    (t 2000)))
 
-;; Known check value at the default inner count.
+;; Known check value at the given inner count.
 (def- expected-check ((wk str) (inner i64)) -> i64
-  (if (equal wk "pingpong") inner (fx* inner (fx- inner 1))))
+  (cond
+    ((equal wk "pingpong") inner)
+    ((equal wk "ring_mw") (fx+ 6 (fx* 64 inner)))
+    (t (fx* inner (fx- inner 1)))))
 
 ;; Times `outer` rounds; returns the timings and whether every check matched.
 (def- measure ((wk str) (i i64) (outer i64) (inner i64) (ts i64-vec) (want i64) (ok bool)) -> (values i64-vec bool) (!io !actors)
