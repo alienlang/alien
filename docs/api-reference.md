@@ -784,7 +784,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Signature:** `(i64-vec-set v i val)` (accepts `val : int` in `[-2^63, 2^63 - 1]`, enabling zero-box stores from `u64->i64`; values outside signed 64-bit range raise at runtime)
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!i64-vec`).
-- **[`i64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L419):**
+- **[`i64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L421):**
   - **Signature:** `(i64-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Sum of all elements in `v`.
@@ -865,51 +865,51 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 
 **4-Wide 256-Bit AVX2+FMA3 `f64-vec` (`12`)**:
 
-- **[`f64-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L891):**
+- **[`f64-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L895):**
   - **Signature:** `(f64-vec-make n fill)`
   - **Cap:** `pure`
   - **Description:** Allocate an `n`-lane `f64` vector with every lane `fill` (an `f64` keeps its exact bits, `-0.0` and NaN payloads included; an integer, BigInts included, converts like `f64-vec-set`). `0 <= n <= 33554432`; a zero fill is one `memset`. Raises `Expected integer` for a non-integer count, `Vector size out of range` past the cap, and `expected an f64 value` for a non-number fill. A literal count `N` infers `(f64-vec N)`; the result is a fresh `!f64-vec`.
-- **[`f64-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L426):**
+- **[`f64-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L428):**
   - **Signature:** `(f64-vec-from-list xs)`
   - **Cap:** `pure`
   - **Description:** Build an `f64-vec` from a list of `f64` or integers (integers converted to `f64`).
-- **[`f64-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L422):**
+- **[`f64-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L424):**
   - **Signature:** `(f64-vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `f64-vec` (distinct header subtag; prints `#<f64-vec:N>`, never a string).
-- **[`f64-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L424):**
+- **[`f64-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L426):**
   - **Signature:** `(f64-vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of `f64` lanes in `v`.
-- **[`f64-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L428):**
+- **[`f64-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L430):**
   - **Signature:** `(f64-vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Read lane `i` as `f64`.
-- **[`f64-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L438):**
+- **[`f64-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L440):**
   - **Signature:** `(f64-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at lane `i` (`val` may be `f64` or integer; in-place FBIP on `!f64-vec`).
-- **[`f64-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L760):**
+- **[`f64-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L763):**
   - **Signature:** `(f64-vec-dot a b)`
   - **Cap:** `pure`
   - **Description:** 4×-unrolled AVX2+FMA3 dot product returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane; the call never collects, so a caller keeps no GC frame for it).
-- **[`f64-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L709):**
+- **[`f64-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L712):**
   - **Signature:** `(f64-vec-add a b)`
   - **Cap:** `pure`
   - **Description:** Element-wise `a[i] + b[i]` returning a new `f64-vec`.
-- **[`f64-vec-mul`](../src/xa_air_rt_w1_data_pvec.aln#L713):**
+- **[`f64-vec-mul`](../src/xa_air_rt_w1_data_pvec.aln#L716):**
   - **Signature:** `(f64-vec-mul a b)`
   - **Cap:** `pure`
   - **Description:** Element-wise `a[i] * b[i]` returning a new `f64-vec`.
-- **[`f64-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L749):**
+- **[`f64-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L752):**
   - **Signature:** `(f64-vec-scale v s)`
   - **Cap:** `pure`
   - **Description:** Scale every lane by `s` (**`s` must be `f64`**, not integer; a computed or proven `f64` `s` is passed unboxed).
-- **[`f64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L691):**
+- **[`f64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L693):**
   - **Signature:** `(f64-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Sum of all lanes returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane; the call never collects, so a caller keeps no GC frame for it).
-- **[`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L804):**
+- **[`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L808):**
   - **Signature:** `(f64-vec-axpy a x y)`
   - **Cap:** `pure`
   - **Description:** Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; a computed or proven `f64` `a` is passed unboxed; FBIP in-place in `-O2`). The result is always unique: a `!f64-vec` `y` is updated in place, and a shared `y` is never written (the result is a fresh vector), so the result can bind to a `!f64-vec`.
@@ -1008,43 +1008,43 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 
 ### Packed 8-Wide AVX2 `f32-vec` (`10`)
 
-- **[`f32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L827):**
+- **[`f32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L831):**
   - **Signature:** `(f32-vec-make n fill)`
   - **Cap:** `pure`
   - **Description:** Allocate an `n`-lane IEEE `f32` vector initialized to `fill`.
-- **[`f32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L868):**
+- **[`f32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L872):**
   - **Signature:** `(f32-vec-from-list xs)`
   - **Cap:** `pure`
   - **Description:** Build an `f32-vec` from a list of `f64`/numeric values (narrowed to `f32`).
-- **[`f32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L821):**
+- **[`f32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L825):**
   - **Signature:** `(f32-vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `f32-vec`.
-- **[`f32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L823):**
+- **[`f32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L827):**
   - **Signature:** `(f32-vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of `f32` lanes in `v`.
-- **[`f32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L934):**
+- **[`f32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L938):**
   - **Signature:** `(f32-vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Read lane `i` widened to `f64`.
-- **[`f32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L940):**
+- **[`f32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L944):**
   - **Signature:** `(f32-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at lane `i` (in-place FBIP on `!f32-vec`).
-- **[`f32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1182):**
+- **[`f32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1187):**
   - **Signature:** `(f32-vec-add a b)`
   - **Cap:** `pure`
   - **Description:** Element-wise IEEE `f32` addition (`inf` on `f32` overflow).
-- **[`f32-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L1215):**
+- **[`f32-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L1220):**
   - **Signature:** `(f32-vec-scale v s)`
   - **Cap:** `pure`
   - **Description:** Element-wise IEEE `f32` scaling (`inf` on `f32` overflow).
-- **[`f32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1232):**
+- **[`f32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1237):**
   - **Signature:** `(f32-vec-dot a b)`
   - **Cap:** `pure`
   - **Description:** Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback).
-- **[`f32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1157):**
+- **[`f32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1161):**
   - **Signature:** `(f32-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path.
@@ -1062,15 +1062,15 @@ unused entries `(1e300, -1)`) and the candidate pairs (a min-heap). Every argume
 payload) is checked before use and a bad one traps; the vector a builtin returns is updated in place only when it is a
 uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is returned and the argument is unchanged.
 
-- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2715):**
+- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2687):**
   - **Signature:** `(f32-vec-dot-batch q fl dim stride ids off cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`.
-- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2720):**
+- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2692):**
   - **Signature:** `(f32-vec-dot-rows q fl dim stride start cnt out)`
   - **Cap:** `pure`
   - **Description:** As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`.
-- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2729):**
+- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2701):**
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
@@ -1113,66 +1113,66 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 
 ### Packed 8-Wide AVX2 `i32-vec` (`9`)
 
-- **[`i32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1267):**
+- **[`i32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1273):**
   - **Signature:** `(i32-vec-make n fill)`
   - **Cap:** `pure`
   - **Description:** Allocate an `n`-lane signed 32-bit vector initialized to `fill`.
-- **[`i32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1306):**
+- **[`i32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1312):**
   - **Signature:** `(i32-vec-from-list xs)`
   - **Cap:** `pure`
   - **Description:** Build an `i32-vec` from a list of integers.
-- **[`i32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1257):**
+- **[`i32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1263):**
   - **Signature:** `(i32-vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `i32-vec`.
-- **[`i32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1259):**
+- **[`i32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1265):**
   - **Signature:** `(i32-vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of `i32` lanes in `v`.
-- **[`i32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1308):**
+- **[`i32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1314):**
   - **Signature:** `(i32-vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Read lane `i` as a signed integer.
-- **[`i32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1314):**
+- **[`i32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1320):**
   - **Signature:** `(i32-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at lane `i` (in-place FBIP on `!i32-vec`).
-- **[`i32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1388):**
+- **[`i32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1395):**
   - **Signature:** `(i32-vec-add a b)`
   - **Cap:** `pure`
   - **Description:** Element-wise addition **wrapping 32-bit lanes modulo `2^32`**.
-- **[`i32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1445):**
+- **[`i32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1452):**
   - **Signature:** `(i32-vec-dot a b)`
   - **Cap:** `pure`
   - **Description:** Dot product returning an **exact arbitrary-precision integer**.
-- **[`i32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1354):**
+- **[`i32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1360):**
   - **Signature:** `(i32-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Sum of all lanes returning an **exact arbitrary-precision integer**.
 
 ### Packed 32-Wide AVX2 `u8-vec` (`19`)
 
-- **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1491):**
+- **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1499):**
   - **Signature:** `(u8-vec-make n fill)`
   - **Cap:** `pure`
   - **Description:** Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`).
-- **[`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1529):**
+- **[`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1537):**
   - **Signature:** `(u8-vec-from-list xs)`
   - **Cap:** `pure`
   - **Description:** Build a `u8-vec` from a list of byte integers.
-- **[`u8-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1462):**
+- **[`u8-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1470):**
   - **Signature:** `(u8-vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a `u8-vec`.
-- **[`u8-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1464):**
+- **[`u8-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1472):**
   - **Signature:** `(u8-vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of bytes in `v`.
-- **[`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1531):**
+- **[`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1539):**
   - **Signature:** `(u8-vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Read unsigned byte (`0..255`) at index `i`.
-- **[`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1541):**
+- **[`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1549):**
   - **Signature:** `(u8-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!u8-vec`).
@@ -1280,11 +1280,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
-- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1648):**
+- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1656):**
   - **Signature:** `(u8-vec-find v byte start)`
   - **Cap:** `pure`
   - **Description:** 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent.
-- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1644):**
+- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1652):**
   - **Signature:** `(u8-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Exact sum of all bytes in `v`.
@@ -1517,15 +1517,15 @@ Unaligned IEEE-754 loads returning an `f64` with exact stored bits (signed zeros
 - Require a string (`Expected string`) and an in-bounds fixnum offset (`Index out of bounds`), never reading past the end.
 - On statically typed `str`, `-O1`/`-O2` lower inline to two bounds compares and an unboxed load (x86-64 `movsd`/`movss`+`cvtss2sd`/`mov`+`bswap`+`movq`; AArch64 `ldr d`/`ldr s`+`fcvt`/`ldr x`+`rev`+`fmov`).
 
-- **[`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2382):**
+- **[`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2354):**
   - **Signature:** `(bytes-f64-at s idx)`
   - **Cap:** `pure`
   - **Description:** Read the little-endian double at `idx` (`0 <= idx <= len - 8`).
-- **[`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2383):**
+- **[`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2355):**
   - **Signature:** `(bytes-f32-at s idx)`
   - **Cap:** `pure`
   - **Description:** Read the little-endian single at `idx` (`0 <= idx <= len - 4`), widened to `f64`.
-- **[`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2384):**
+- **[`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2356):**
   - **Signature:** `(bytes-f64be-at s idx)`
   - **Cap:** `pure`
   - **Description:** Read the big-endian double at `idx` (network order, as SQLite and many wire formats store it).
@@ -1534,11 +1534,11 @@ Unaligned IEEE-754 loads returning an `f64` with exact stored bits (signed zeros
 
 Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII letters change; every other byte, including NUL and the bytes of non-ASCII UTF-8 sequences, is copied unchanged. When no byte changes (an empty string included) the argument itself is returned without allocating. A non-string raises `Expected string`.
 
-- **[`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2393):**
+- **[`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2365):**
   - **Signature:** `(bytes-ascii-upcase s)`
   - **Cap:** `pure`
   - **Description:** `s` with `a`..`z` mapped to `A`..`Z`.
-- **[`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2394):**
+- **[`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2366):**
   - **Signature:** `(bytes-ascii-downcase s)`
   - **Cap:** `pure`
   - **Description:** `s` with `A`..`Z` mapped to `a`..`z` (the same result as `string-downcase`).
@@ -1549,15 +1549,15 @@ Upstream xxHash (v0.8) XXH32 and XXH64 over `s[start..end)` bit-for-bit without 
 - Hashes 4 untagged 32-bit/64-bit lanes per stripe (16 or 32 bytes) with zero tagging or allocation inside the loop (portable across x86-64 and AArch64).
 - Validates `str` (`Expected string`), integer `start`/`end`/`seed` (`Expected integer`; BigInt seeds wrap mod `2^32`/`2^64`), and `0 <= start <= end <= (len s)` (`Index out of bounds`); sandboxes charge fuel for the range length.
 
-- **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2842):**
+- **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2813):**
   - **Signature:** `(bytes-xxh32 s start end seed)`
   - **Cap:** `pure`
   - **Description:** XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`.
-- **[`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2843):**
+- **[`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2814):**
   - **Signature:** `(bytes-xxh64 s start end seed)`
   - **Cap:** `pure`
   - **Description:** XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up.
-- **[`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2844):**
+- **[`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2815):**
   - **Signature:** `(bytes-xxh64-low s start end seed)`
   - **Cap:** `pure`
   - **Description:** The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation.

@@ -1751,6 +1751,10 @@ function xaAirRtW1dPvecP01(): unknown {
             ],
             [sym("tailcall"), "rt_w1x_i64_sum_avx", sym("p"), sym("n")]
           ]
+        ],
+        [
+          sym("aarch64"),
+          [sym("if"), [sym(">="), sym("n"), 8n], [sym("tailcall"), "rt_w1x_i64_sum_avx", sym("p"), sym("n")]]
         ]
       ],
       [
@@ -2867,6 +2871,7 @@ function xaAirRtW1dPvecP04(): unknown {
     [[sym("v"), sym("val")]],
     sym("->"),
     [sym("val")],
+    [sym("attrs"), sym("noguard")],
     [
       sym("let"),
       [[sym("s"), sym("f64"), [sym("call"), "rt_b_f64_vec_sum_u", sym("v")]]],
@@ -3109,6 +3114,7 @@ function xaAirRtW1dPvecP05(): unknown {
       [[sym("a"), sym("val")], [sym("b"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [[sym("s"), sym("f64"), [sym("call"), "rt_b_f64_vec_dot_u", sym("a"), sym("b")]]],
@@ -4542,13 +4548,14 @@ function xaAirRtW1dPvecP08(): unknown {
       [[sym("v"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("w"), 7n], 5n],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("w")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("w")]
         ],
         [
           sym("let"),
@@ -4556,7 +4563,7 @@ function xaAirRtW1dPvecP08(): unknown {
           [
             sym("if"),
             [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], 248n], 88n],
-            [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("w")], [sym("ret"), [null]]]
+            [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("w")]
           ],
           [
             sym("let"),
@@ -4907,6 +4914,7 @@ function xaAirRtW1dPvecP08(): unknown {
       [[sym("a"), sym("val")], [sym("b"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [
@@ -4924,7 +4932,7 @@ function xaAirRtW1dPvecP08(): unknown {
               88n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("wa")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("wa")]
         ],
         [
           sym("if"),
@@ -4937,7 +4945,7 @@ function xaAirRtW1dPvecP08(): unknown {
               88n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f32v", sym("wb")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_f32v_val", sym("wb")]
         ],
         [
           sym("let*"),
@@ -4945,11 +4953,7 @@ function xaAirRtW1dPvecP08(): unknown {
             [sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 8n]],
             [sym("nb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5n]], 8n]]
           ],
-          [
-            sym("if"),
-            [sym("!="), sym("na"), sym("nb")],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
-          ],
+          [sym("if"), [sym("!="), sym("na"), sym("nb")], [sym("tailcall"), "rt_prim_oob_val"]],
           [
             sym("if"),
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
@@ -5374,13 +5378,14 @@ function xaAirRtW1dPvecP09(): unknown {
       [[sym("v"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("w"), 7n], 5n],
-          [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("w")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("w")]
         ],
         [
           sym("let"),
@@ -5388,7 +5393,7 @@ function xaAirRtW1dPvecP09(): unknown {
           [
             sym("if"),
             [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], 248n], 184n],
-            [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("w")], [sym("ret"), [null]]]
+            [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("w")]
           ],
           [
             sym("let"),
@@ -5706,6 +5711,7 @@ function xaAirRtW1dPvecP10(): unknown {
       [[sym("a"), sym("val")], [sym("b"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
         [
@@ -5723,7 +5729,7 @@ function xaAirRtW1dPvecP10(): unknown {
               184n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("wa")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("wa")]
         ],
         [
           sym("if"),
@@ -5736,7 +5742,7 @@ function xaAirRtW1dPvecP10(): unknown {
               184n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_i32v", sym("wb")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_i32v_val", sym("wb")]
         ],
         [
           sym("let*"),
@@ -5744,11 +5750,7 @@ function xaAirRtW1dPvecP10(): unknown {
             [sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 8n]],
             [sym("nb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5n]], 8n]]
           ],
-          [
-            sym("if"),
-            [sym("!="), sym("na"), sym("nb")],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
-          ],
+          [sym("if"), [sym("!="), sym("na"), sym("nb")], [sym("tailcall"), "rt_prim_oob_val"]],
           [
             sym("if"),
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
