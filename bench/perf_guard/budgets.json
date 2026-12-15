@@ -898,7 +898,7 @@
         "size.app_db_offline_wasm32.gz9": 80479,
         "size.app_dbm_wasm32.gz9": 235934,
         "size.app_games_hyperion_wasm32.gz9": 39727,
-        "size.app_ml_retrieval_wasm32.gz9": 131366,
+        "size.app_ml_retrieval_wasm32.gz9": 131255,
         "size.app_os_fs_wasm32.gz9": 211766,
         "size.browser_web_wasm32.gz9": 345462,
         "size.deltablue_o2_wasm32.gz9": 36269,
