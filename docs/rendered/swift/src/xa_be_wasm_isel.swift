@@ -1853,25 +1853,10 @@ func xaBeWasmSysConst(_ nm: Any?) -> Any? {
 
 /// Format a user-facing diagnostic for an unsupported syscall on wasm32.
 func xaBeWasmUnsupSysMsg(_ nm: Any?, _ wasi: Any?) -> Any? {
-    if (nm == "openat" ||
-        nm == "open" ||
-        nm == "statx" ||
-        nm == "newfstatat" ||
-        nm == "fstat" ||
-        nm == "stat" ||
-        nm == "lstat" ||
-        nm == "unlinkat" ||
-        nm == "unlink" ||
-        nm == "mkdirat" ||
-        nm == "mkdir" ||
-        nm == "renameat" ||
-        nm == "rename" ||
-        nm == "getdents64" ||
-        nm == "readlinkat" ||
-        nm == "getcwd" ||
-        nm == "ftruncate" ||
-        nm == "fallocate" ||
-        nm == "lseek") {
+    if (xaSetHas(
+        nm,
+        " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek "
+    )) != nil {
         return "unsupported on " + ((wasi != nil ? "wasm32-wasi" : "wasm32")) + ": filesystem access (" + ({
             if nm == "openat" {
                 return "open"

@@ -70,30 +70,9 @@ pub fn xa_trace_retcounts(mod_: Val) -> Val {
 
 /// Test whether a compiler runtime flag consumes the following argv element as its value.
 pub fn xa_cli_val_flag_p(a: Val) -> Val {
-    xa_str_in(
+    xa_set_has(
         a,
-        "--call",
-        "--args",
-        "--arg",
-        "--int-arg",
-        "--file-arg",
-        "--file-arg2",
-        "--aln-file-arg",
-        "--aln-manifest",
-        "--out",
-        "--out-elf",
-        "--out-elf-hex",
-        "--out-elf-raw",
-        "--jit-aln",
-        "--gc-size",
-        "--gc-thresh",
-        "-s",
-        "--bench",
-        "--repl-init",
-        "--repl-step",
-        "--repl-reply",
-        "--turn-sep",
-        "--script-file"
+        " --call --args --arg --int-arg --file-arg --file-arg2 --aln-file-arg --aln-manifest --out --out-elf --out-elf-hex --out-elf-raw --jit-aln --gc-size --gc-thresh -s --bench --repl-init --repl-step --repl-reply --turn-sep --script-file "
     )
 }
 
@@ -2648,10 +2627,10 @@ fn xa_air_m4b_safe_tail_bi_p(nm: String, rt_m: Val) -> bool {
         } else {
             None
         },
-        || (xa_kv_code(
+        || xa_set_has(
             nm,
-            " cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 "
-        ) > 0)
+            " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "
+        )
     )
 }
 

@@ -764,38 +764,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Builtins that store an argument inside the container they build or update.
 [[nodiscard]] AlVal xa_bor_store_ctor_p(auto fname) {
-  return al_and(
-    al_is_str(fname),
-    [&]() -> AlVal {
-      return xa_str_in(
-        fname,
-        "cons",
-        "list",
-        "list*",
-        "vec",
-        "map",
-        "make-map",
-        "pvec",
-        "pvec-conj",
-        "pvec-set",
-        "append",
-        "put",
-        "map-put",
-        "vec-set",
-        "vec-set!",
-        "vec-push",
-        "vec-make",
-        "__xa_par_vec",
-        "make-vec",
-        "hash-set",
-        "send",
-        "spawn",
-        "atom",
-        "reset!",
-        "box",
-        "set-box!"
-      );
-    }
+  return xa_set_has(
+    fname,
+    " cons list list* vec map make-map pvec pvec-conj pvec-set append put map-put vec-set vec-set! vec-push vec-make __xa_par_vec make-vec hash-set send spawn atom reset! box set-box! "
   );
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -792,6 +792,31 @@ def xa_kv_uint(k, tbl) -> int:
         return -1
     else:
         return xa_kv_uint_loop(tbl, p0, 0)
+
+# Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`.
+# local
+def xa_set_find(k, tbl, kl: int, tl: int, p: int):
+    i = string_find(tbl, k, p)
+    if (i < 0):
+        return None
+    elif ((i > 0) and
+        al_num_eq(al_at(tbl, al_wrap((i - 1))), 32) and
+        (al_wrap((i + kl)) < tl) and
+        al_num_eq(al_at(tbl, al_wrap((i + kl))), 32)):
+        return True
+    else:
+        return xa_set_find(k, tbl, kl, tl, al_wrap((i + 1)))
+
+# Zero-allocation flat-set membership (`" k1 k2 ... "` entries).
+def xa_set_has(k, tbl):
+    if (not stringp(k)):
+        return None
+    else:
+        kl = al_len(k)
+        if (al_num_eq(kl, 0) or (string_find(k, " ", 0) >= 0)):
+            return None
+        else:
+            return xa_set_find(k, tbl, kl, al_len(tbl), 1)
 
 # Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 # local

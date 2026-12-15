@@ -2117,25 +2117,10 @@ xa_be_wasm_sys_const(Nm) ->
 
 %% Format a user-facing diagnostic for an unsupported syscall on wasm32.
 xa_be_wasm_unsup_sys_msg(Nm, Wasi) ->
-    case ((Nm =:= "openat") orelse
-        (Nm =:= "open") orelse
-        (Nm =:= "statx") orelse
-        (Nm =:= "newfstatat") orelse
-        (Nm =:= "fstat") orelse
-        (Nm =:= "stat") orelse
-        (Nm =:= "lstat") orelse
-        (Nm =:= "unlinkat") orelse
-        (Nm =:= "unlink") orelse
-        (Nm =:= "mkdirat") orelse
-        (Nm =:= "mkdir") orelse
-        (Nm =:= "renameat") orelse
-        (Nm =:= "rename") orelse
-        (Nm =:= "getdents64") orelse
-        (Nm =:= "readlinkat") orelse
-        (Nm =:= "getcwd") orelse
-        (Nm =:= "ftruncate") orelse
-        (Nm =:= "fallocate") orelse
-        (Nm =:= "lseek")) of
+    case al_truthy(xa_set_has(
+        Nm,
+        " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek "
+    )) of
         true ->
             ("unsupported on " ++ case al_truthy(Wasi) of
     true -> "wasm32-wasi";

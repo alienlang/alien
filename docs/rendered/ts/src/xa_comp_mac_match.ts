@@ -3253,10 +3253,10 @@ export function xaMacRwFuture(args: unknown, kstk: unknown, stbl: unknown, gid: 
 
 /** Rejects special forms and macro/definition heads as `->>` pipeline steps (preserving One Reader parity). */
 export function xaMacThreadBadHeadP(hn: unknown): unknown {
-  return al_bool((xaKvCode(
+  return xaSetHas(
     hn,
-    " quote:1 __xa_vec_lit:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 struct:1 defstruct:1 data:1 module:1 import:1 export:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 quasiquote:1 unquote:1 unquote-splicing:1 defmacro:1 if-some:1 when-some:1 if-match:1 when-match:1 pack-dyn:1 newtype:1 "
-  ) > 0n));
+    " quote __xa_vec_lit if cond case match recv-match let let* par-let mv-let bind lambda progn and or def defun def- defun-local struct defstruct data module import export setq defvar while with-arena catch-return return-val values future map ->> quasiquote unquote unquote-splicing defmacro if-some when-some if-match when-match pack-dyn newtype "
+  );
 }
 
 /** Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head. */
