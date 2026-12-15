@@ -480,6 +480,48 @@
          (fx= (b (ld/ldpcdecode-bits g8) 0) 0)
          (= (u64-shr (f64->bits (f64-vec-ref (ld/ldpcdecode-posterior g8) 0)) 63) 1))))
 
+;; Build a 32-row, 64-col QC-6 matrix (min-gap6 = 10 >= 8, cnt = 32 > step exercises multi-chunk AVX2 scatter!).
+;; When swap-odd is t, swaps lanes 0/1 on odd rows to force the general c32 decoder on the exact same row-major graph.
+(def- qc6-chunk-cols ((out !i64-vec) (r i64) (m i64) (swap-odd bool)) -> i64-vec
+  (if (fx>= r m) out
+    (let* ((o (fx* r 6))
+           (c0 (fxmod r 32)) (c1 (fx+ 32 (fxmod r 32)))
+           (c2 (fxmod (fx+ r 10) 32)) (c3 (fx+ 32 (fxmod (fx+ r 10) 32)))
+           (c4 (fxmod (fx+ r 21) 32)) (c5 (fx+ 32 (fxmod (fx+ r 21) 32)))
+           (sw (and swap-odd (fx= (fxand r 1) 1)))
+           (k0 (if sw c1 c0)) (k1 (if sw c0 c1))
+           ((o1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out o k0) (fx+ o 1) k1) (fx+ o 2) c2)))
+      (qc6-chunk-cols (i64-vec-set (i64-vec-set (i64-vec-set o1 (fx+ o 3) c3) (fx+ o 4) c4) (fx+ o 5) c5)
+                      (fx+ r 1) m swap-odd))))
+
+;; Fill CSR row offsets [0, 6, 12, ..., 6*m] for a uniform degree-6 check matrix.
+(def- qc6-offs ((out !i64-vec) (i i64) (m i64)) -> i64-vec
+  (if (fx> i m) out (qc6-offs (i64-vec-set out i (fx* i 6)) (fx+ i 1) m)))
+
+;; Verify multi-chunk AVX2 QC-6 scatter (step >= 8, cnt > step) matches c32 general-row decoder bit-for-bit on posteriors
+;; across both in-range (zero-copy ch reuse) and >50.0 (clipped) LLRs with a -0.0 lane on iter >= 1.
+(def- ldpc-qc6-chunked-parity? ((lim rs/EccLimits)) -> bool
+  (let* ((m 32) (n 64)
+         (offs (qc6-offs (i64-vec-make (fx+ m 1) 0) 0 m))
+         (cols-qc (qc6-chunk-cols (i64-vec-make (fx* m 6) 0) 0 m nil))
+         (cols-ref (qc6-chunk-cols (i64-vec-make (fx* m 6) 0) 0 m t))
+         (nz (f64* -1.0 0.0))
+         (llr-in (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make n 2.5) 0 -1.5) 7 -0.8) 13 nz) 32 -1.2))
+         (llr-clip (f64-vec-set llr-in 45 60.0))
+         (q1 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-in 8 0.75 0.125 lim)))
+         (r1 (must (ld/ecc-ldpc-decode-nms offs cols-ref llr-in 8 0.75 0.125 lim)))
+         (q2 (must (ld/ecc-ldpc-decode-nms offs cols-qc llr-clip 8 0.75 0.125 lim)))
+         (r2 (must (ld/ecc-ldpc-decode-nms offs cols-ref llr-clip 8 0.75 0.125 lim))))
+    (and (equal (ld/ldpcdecode-syndrome-zero q1) (ld/ldpcdecode-syndrome-zero r1))
+         (= (ld/ldpcdecode-iterations q1) (ld/ldpcdecode-iterations r1))
+         (> (ld/ldpcdecode-iterations q1) 0)
+         (equal (ld/ldpcdecode-bits q1) (ld/ldpcdecode-bits r1))
+         (equal (ld/ldpcdecode-posterior q1) (ld/ldpcdecode-posterior r1))
+         (equal (ld/ldpcdecode-syndrome-zero q2) (ld/ldpcdecode-syndrome-zero r2))
+         (= (ld/ldpcdecode-iterations q2) (ld/ldpcdecode-iterations r2))
+         (equal (ld/ldpcdecode-bits q2) (ld/ldpcdecode-bits r2))
+         (equal (ld/ldpcdecode-posterior q2) (ld/ldpcdecode-posterior r2)))))
+
 ;; Verify NASA K=7 retains shifted penalties and per-step normalization on near-ties (regression for M2).
 (def- viterbi-k7-neartie? ((lim rs/EccLimits)) -> bool
   (let* ((g (i64-vec-from-list '(121 91)))
@@ -503,6 +545,7 @@
       (check (rs-ambiguity lim) "RS out-of-radius ambiguity")
       (check (ldpc-qc6-row-order? lim) "LDPC QC-6 row-order scatter parity")
       (check (ldpc-neg-zero? lim) "LDPC -0.0 posterior sign preservation")
+      (check (ldpc-qc6-chunked-parity? lim) "LDPC QC-6 multi-chunk AVX2 scatter bit-exact parity")
       (check (viterbi-k7-neartie? lim) "Viterbi NASA K=7 exact normalized near-tie parity")
       (check (equal numeric "polar-normalize=t viterbi-normalize=t polar-sc-sign=t") numeric)
       (cat "RS=740 STRIPES=2002 LDPC=336 VITERBI=64 POLAR=6 CRC=2 ECC_SHA256="
