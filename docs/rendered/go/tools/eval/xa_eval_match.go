@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 22 effectful]
 // effects: sys-exec=1, io=4
 package alien
 
@@ -3859,6 +3859,38 @@ func xaeBI32VecDot(args any, genv any) any {
 
 func init() {
 	xaeDefB(xaeBI32VecSum, "i32-vec-sum", i32VecSum, i32vec)
+}
+
+// Builtin handler for i32-vec-simd-batch delegating to the host SIMD/portable batch primitive.
+func xaeBI32VecSimdBatch(args any, genv any) any {
+	xaeArityExact(args, 5, "i32-vec-simd-batch")
+	op := xaeExpectCidx(nth(0, args), "i32-vec-simd-batch")
+	n := xaeExpectCidx(nth(4, args), "i32-vec-simd-batch")
+	dst := xaeExpectI32vec(nth(1, args), "i32-vec-simd-batch")
+	a := xaeExpectI32vec(nth(2, args), "i32-vec-simd-batch")
+	b := xaeExpectI32vec(nth(3, args), "i32-vec-simd-batch")
+	return i32VecSimdBatch(op, dst, a, b, n)
+}
+
+// Builtin handler for i32-vec-cms3-add delegating to the host 3-row saturating CMS batch-add primitive.
+func xaeBI32VecCms3Add(args any, genv any) any {
+	xaeArityExact(args, 5, "i32-vec-cms3-add")
+	c := xaeExpectI32vec(nth(0, args), "i32-vec-cms3-add")
+	k := xaeExpectI64vec(nth(1, args), "i32-vec-cms3-add")
+	w := xaeExpectCidx(nth(2, args), "i32-vec-cms3-add")
+	s := xaeExpectCidx(nth(3, args), "i32-vec-cms3-add")
+	wt := xaeExpectCidx(nth(4, args), "i32-vec-cms3-add")
+	return i32VecCms3Add(c, k, w, s, wt)
+}
+
+// Builtin handler for i32-vec-cms3-sum delegating to the host 3-row saturating CMS batch-query-sum primitive.
+func xaeBI32VecCms3Sum(args any, genv any) any {
+	xaeArity4(args, "i32-vec-cms3-sum")
+	c := xaeExpectI32vec(nth(0, args), "i32-vec-cms3-sum")
+	k := xaeExpectI64vec(nth(1, args), "i32-vec-cms3-sum")
+	w := xaeExpectCidx(nth(2, args), "i32-vec-cms3-sum")
+	s := xaeExpectCidx(nth(3, args), "i32-vec-cms3-sum")
+	return i32VecCms3Sum(c, k, w, s)
 }
 
 func init() {

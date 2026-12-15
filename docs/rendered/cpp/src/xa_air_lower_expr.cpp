@@ -1692,7 +1692,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{2};
   } else if (((argc == int64_t{8}) && al_equal(bn, "u8-vec-byte-op")) ||
     ((argc == int64_t{6}) &&
-      (al_equal(bn, "i32-vec-vp8l-xform") || al_equal(bn, "u8-vec-vp8-lpf")))) {
+      (al_equal(bn, "i32-vec-vp8l-xform") || al_equal(bn, "u8-vec-vp8-lpf"))) ||
+    ((argc == int64_t{5}) && al_equal(bn, "i32-vec-simd-batch"))) {
     return int64_t{1};
   } else if (((argc == int64_t{8}) &&
       (al_equal(bn, "u8-vec-blit-2d") ||
@@ -1710,7 +1711,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(bn, "i64-vec-jpeg-fdct8x8"))) ||
     ((argc == int64_t{6}) && (al_equal(bn, "u8-vec-lut256") || al_equal(bn, "u8-vec-swizzle4"))) ||
     ((argc == int64_t{5}) &&
-      (al_equal(bn, "u8-vec-copy") || al_equal(bn, "i32-vec-jpeg-idct8x8")))) {
+      (al_equal(bn, "u8-vec-copy") ||
+        al_equal(bn, "i32-vec-jpeg-idct8x8") ||
+        al_equal(bn, "i32-vec-cms3-add")))) {
     return int64_t{0};
   } else if ((argc == int64_t{7}) && al_equal(bn, "f32-vec-dot-rows")) {
     return int64_t{6};
@@ -1741,7 +1744,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(bn, "u8-vec-resample-h") ||
     al_equal(bn, "i32-vec-argon2-fill-block") ||
     al_equal(bn, "i32-vec-vp8l-xform") ||
-    al_equal(bn, "i32-vec-jpeg-idct8x8")) {
+    al_equal(bn, "i32-vec-jpeg-idct8x8") ||
+    al_equal(bn, "i32-vec-simd-batch") ||
+    al_equal(bn, "i32-vec-cms3-add")) {
     return "i32-vec";
   } else if (al_equal(bn, "u8-vec-blit-2d") ||
     al_equal(bn, "u8-vec-copy") ||

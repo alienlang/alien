@@ -998,7 +998,8 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
     } else if (argc == 9 && hn == "u8-vec-png-unfilter-row") {
         return 2
     } else if ((argc == 8 && hn == "u8-vec-byte-op") ||
-        (argc == 6 && (xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")) != nil)) {
+        (argc == 6 && (xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")) != nil) ||
+        (argc == 5 && hn == "i32-vec-simd-batch")) {
         return 1
     } else if ((argc == 8 &&
             (xaStrIn(
@@ -1021,7 +1022,7 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
                 "i64-vec-jpeg-fdct8x8"
             )) != nil) ||
         (argc == 6 && (xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4")) != nil) ||
-        (argc == 5 && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")) != nil)) {
+        (argc == 5 && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")) != nil)) {
         return 0
     } else if (argc == 7 && hn == "f32-vec-dot-rows") {
         return 6
@@ -1080,6 +1081,8 @@ func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any?
             "u8-vec-macc-u8",
             "u8-vec-png-unfilter-row",
             "i32-vec-vp8l-xform",
+            "i32-vec-simd-batch",
+            "i32-vec-cms3-add",
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
@@ -1795,7 +1798,8 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
                                 "crc32-ieee-u8-vec",
                                 "adler32-update",
                                 "ext-bytes-f32-dot-at",
-                                "ext-bytes-f32-l2-at"
+                                "ext-bytes-f32-l2-at",
+                                "i32-vec-cms3-sum"
                             )) != nil) ||
                         (argc == 5 &&
                             (xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")) != nil)) {

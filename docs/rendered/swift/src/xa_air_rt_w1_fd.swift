@@ -1301,11 +1301,11 @@ private func xaAirRtW1fMediaHwRoutines() -> Any? {
                                         [
                                             "if",
                                             ["and", ["==", "c0", 50], ["==", "c1", 0]],
-                                            ["set!", "v", ["and", "hw", -21]],
+                                            ["set!", "v", ["and", "hw", -117]],
                                             [
                                                 "if",
                                                 ["and", ["==", "c0", 51], ["==", "c1", 0]],
-                                                ["set!", "v", ["and", "hw", -17]],
+                                                ["set!", "v", ["and", "hw", -113]],
                                                 ["set!", "v", "hw"]
                                             ]
                                         ]

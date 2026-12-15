@@ -1017,7 +1017,8 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
             return 2L
         }
         ((argc == 8L && hn == "u8-vec-byte-op") ||
-            (argc == 6L && (xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")) != null)) -> {
+            (argc == 6L && (xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")) != null) ||
+            (argc == 5L && hn == "i32-vec-simd-batch")) -> {
             return 1L
         }
         ((argc == 8L &&
@@ -1041,7 +1042,7 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
                     "i64-vec-jpeg-fdct8x8"
                 )) != null) ||
             (argc == 6L && (xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4")) != null) ||
-            (argc == 5L && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")) != null)) -> {
+            (argc == 5L && (xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")) != null)) -> {
             return 0L
         }
         (argc == 7L && hn == "f32-vec-dot-rows") -> {
@@ -1113,6 +1114,8 @@ fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
             "u8-vec-macc-u8",
             "u8-vec-png-unfilter-row",
             "i32-vec-vp8l-xform",
+            "i32-vec-simd-batch",
+            "i32-vec-cms3-add",
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
@@ -1996,7 +1999,7 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                                 (argc == 4L &&
                                     (xaStrIn(
                                         bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update",
-                                        "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"
+                                        "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at", "i32-vec-cms3-sum"
                                     )) != null) ||
                                 (argc == 5L &&
                                     (xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")) != null)) -> {

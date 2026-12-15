@@ -1777,11 +1777,11 @@ function xaAirRtW1fMediaHwRoutines() {
                     [
                       sym("if"),
                       [sym("and"), [sym("=="), sym("c0"), 50n], [sym("=="), sym("c1"), 0n]],
-                      [sym("set!"), sym("v"), [sym("and"), sym("hw"), -21n]],
+                      [sym("set!"), sym("v"), [sym("and"), sym("hw"), -117n]],
                       [
                         sym("if"),
                         [sym("and"), [sym("=="), sym("c0"), 51n], [sym("=="), sym("c1"), 0n]],
-                        [sym("set!"), sym("v"), [sym("and"), sym("hw"), -17n]],
+                        [sym("set!"), sym("v"), [sym("and"), sym("hw"), -113n]],
                         [sym("set!"), sym("v"), sym("hw")]
                       ]
                     ]

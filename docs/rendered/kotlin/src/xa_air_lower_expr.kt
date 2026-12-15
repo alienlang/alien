@@ -954,7 +954,8 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
             return 2L
         }
         ((argc == 8L && bn == "u8-vec-byte-op") ||
-            (argc == 6L && (bn == "i32-vec-vp8l-xform" || bn == "u8-vec-vp8-lpf"))) -> {
+            (argc == 6L && (bn == "i32-vec-vp8l-xform" || bn == "u8-vec-vp8-lpf")) ||
+            (argc == 5L && bn == "i32-vec-simd-batch")) -> {
             return 1L
         }
         ((argc == 8L &&
@@ -972,7 +973,8 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
                     bn == "i32-vec-argon2-fill-block" ||
                     bn == "i64-vec-jpeg-fdct8x8")) ||
             (argc == 6L && (bn == "u8-vec-lut256" || bn == "u8-vec-swizzle4")) ||
-            (argc == 5L && (bn == "u8-vec-copy" || bn == "i32-vec-jpeg-idct8x8"))) -> {
+            (argc == 5L &&
+                (bn == "u8-vec-copy" || bn == "i32-vec-jpeg-idct8x8" || bn == "i32-vec-cms3-add"))) -> {
             return 0L
         }
         (argc == 7L && bn == "f32-vec-dot-rows") -> {
@@ -1005,7 +1007,9 @@ fun xaAirLRoUpdBase(bn: Any?): Any? {
             bn == "u8-vec-resample-h" ||
             bn == "i32-vec-argon2-fill-block" ||
             bn == "i32-vec-vp8l-xform" ||
-            bn == "i32-vec-jpeg-idct8x8") -> {
+            bn == "i32-vec-jpeg-idct8x8" ||
+            bn == "i32-vec-simd-batch" ||
+            bn == "i32-vec-cms3-add") -> {
             return "i32-vec"
         }
         (bn == "u8-vec-blit-2d" ||

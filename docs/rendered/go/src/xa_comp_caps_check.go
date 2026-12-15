@@ -1226,7 +1226,8 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 	} else if (alEqual(argc, 9) && alEqual(hn, "u8-vec-png-unfilter-row")) {
 		return 2
 	} else if ((alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) ||
-		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))) {
+		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf"))) ||
+		(alEqual(argc, 5) && alEqual(hn, "i32-vec-simd-batch"))) {
 		return 1
 	} else if ((alEqual(argc, 8) &&
 			alTruthy(xaStrIn(
@@ -1249,7 +1250,8 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 				"i64-vec-jpeg-fdct8x8",
 			))) ||
 		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
-		(alEqual(argc, 5) && alTruthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))) {
+		(alEqual(argc, 5) &&
+			alTruthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")))) {
 		return 0
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
@@ -1308,6 +1310,8 @@ func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
 			"u8-vec-macc-u8",
 			"u8-vec-png-unfilter-row",
 			"i32-vec-vp8l-xform",
+			"i32-vec-simd-batch",
+			"i32-vec-cms3-add",
 			"i64-vec-jpeg-fdct8x8",
 			"secret-slot-aead-seal-into",
 			"secret-slot-aead-open-into",
@@ -2214,6 +2218,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 								"adler32-update",
 								"ext-bytes-f32-dot-at",
 								"ext-bytes-f32-l2-at",
+								"i32-vec-cms3-sum",
 							))) ||
 						(alEqual(argc, 5) &&
 							alTruthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))) {
