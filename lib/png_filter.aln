@@ -874,7 +874,8 @@
              (t (let ((crows (let ((c (fx/ chunk-target out-rb))) (if (fx< c 1) 1 c))))
                   (decode-a7-chunked sp chunks 0 crows out-rb bpp)))))))))
 
-  ;; Reconstructs decoded pixel storage from a validated contiguous inflated scanline u8-vec (zero str copy on direct 8-bit).
+  ;; Reconstructs decoded pixel storage from a validated contiguous inflated scanline u8-vec (zero str copy on direct
+  ;; 8-bit; non-direct buffers above the 64 MiB string limit route through 32 KiB pages via decode-u8-fallback).
   (def png-decode-pixels-u8 ((sp PngSpec) (raw u8-vec) (raw-len i64)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
     (match (validate-spec sp)
       ((res/Err e) (res/Err e))
@@ -894,8 +895,7 @@
              (match (decode-direct-u8-rows raw 0 (u8-vec-make tot 0) 0 h out-rb bpp)
                ((res/Err e) (res/Err e))
                ((res/Ok bv) (res/Ok (vec bv (vec) 0))))
-             (png-decode-pixels-str-with sp (bytes-from-tvec raw 0 raw-len)
-                                         (ops/max-u8-vec-bytes) (ops/chunk-target-bytes))))))))
+             (decode-u8-fallback sp raw raw-len)))))))
 
   ;; Reconstructs decoded pixel storage from a validated contiguous inflated scanline string.
   (def png-decode-pixels-str ((sp PngSpec) (raw str)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
@@ -904,6 +904,23 @@
   ;; Reconstructs decoded pixel storage from validated 32 KiB inflated IDAT pages.
   (def png-decode-pixels ((sp PngSpec) (chunks (vec u8-vec))) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
     (png-decode-pixels-with sp chunks (ops/max-u8-vec-bytes) (ops/chunk-target-bytes)))
+
+  ;; Splits a contiguous u8-vec raw[0..n) into 32 KiB pages matching the inflated-chunk layout (used when n > 64 MiB).
+  (def- u8-to-chunks-loop ((raw u8-vec) (pos i64) (n i64) (idx i64) (dst (!vec u8-vec))) -> (vec u8-vec)
+    (if (fx>= pos n)
+      dst
+      (let* ((k (if (fx< (fx- n pos) 32768) (fx- n pos) 32768))
+             ((pg !u8-vec) (u8-vec-copy (u8-vec-make k 0) 0 raw pos k)))
+        (u8-to-chunks-loop raw (fx+ pos k) n (fx+ idx 1) (vec-set dst idx (ops/freeze-u8-local pg))))))
+
+  ;; Decodes non-direct u8-vec scanlines, routing >64 MiB buffers through 32 KiB pages to avoid the string ceiling.
+  (def- decode-u8-fallback ((sp PngSpec) (raw u8-vec) (raw-len i64)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
+    (if (fx> raw-len 67108864)
+      (let ((np (fx/ (fx+ raw-len 32767) 32768)))
+        (png-decode-pixels-with sp (u8-to-chunks-loop raw 0 raw-len 0 (vec-make np (u8-vec-make 0 0)))
+                                (ops/max-u8-vec-bytes) (ops/chunk-target-bytes)))
+      (png-decode-pixels-str-with sp (bytes-from-tvec raw 0 raw-len)
+                                  (ops/max-u8-vec-bytes) (ops/chunk-target-bytes))))
 
   ;; ---------------------------------------------------------------------------
   ;; Reduced-ceiling strip-routing self-check (design Section 7.2, portable to wasm32)
