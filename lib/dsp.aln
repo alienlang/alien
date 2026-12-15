@@ -422,13 +422,16 @@
       (let ((v (if (or (fx= (fxmod (fx+ i 1) w) 0) (fx= i (fx- n 1))) (f64-vec-ref g i) (dc/dsp-fmin m (f64-vec-ref g i)))))
         (block-suffix g (f64-vec-set s i v) (fx- i 1) n w v))))
 
-  ;; Forward window minimum over [i, i + w) (clipped at the end) from the block prefix/suffix minima.
-  (def- window-min ((p f64-vec) (s f64-vec) (dst !f64-vec) (i i64) (n i64) (w i64)) -> !f64-vec
+  ;; Forward window minimum over [i, min(n, i + w)) from block prefix/suffix minima, including trailing partial blocks.
+  (def- window-min ((p f64-vec) (s f64-vec) (dst !f64-vec) (i i64) (n i64) (w i64) (last-blk i64)) -> !f64-vec
     (if (fx>= i n)
       dst
-      (let ((j (fx+ i (fx- w 1))))
-        (window-min p s (f64-vec-set dst i (if (fx< j n) (dc/dsp-fmin (f64-vec-ref s i) (f64-vec-ref p j)) (f64-vec-ref s i)))
-                    (fx+ i 1) n w))))
+      (let* ((j (fx+ i (fx- w 1)))
+             (v (cond
+                  ((fx< j n) (dc/dsp-fmin (f64-vec-ref s i) (f64-vec-ref p j)))
+                  ((fx< i last-blk) (dc/dsp-fmin (f64-vec-ref s i) (f64-vec-ref p (fx- n 1))))
+                  (t (f64-vec-ref s i)))))
+        (window-min p s (f64-vec-set dst i v) (fx+ i 1) n w last-blk))))
 
   ;; Applies the look-ahead gain with instant attack and one-pole release (never above the required gain); a product
   ;; that rounds past the ceiling is clamped to it.
@@ -455,11 +458,15 @@
         ((not (and (dc/dsp-finite-p lookahead-ms) (not (f64< lookahead-ms 0.0)) (not (f64> lookahead-ms 1000.0))))
          (err-v "dsp: lookahead must be in [0, 1000] ms"))
         (t (let* ((n (f64-vec-len x)) (ceil (dc/dsp-db-to-amp ceiling-db))
-                  (w (fx+ 1 (f64->int (dc/dsp-floor (f64* (f64* 0.001 lookahead-ms) fs)))))
+                  (w0 (fx+ 1 (f64->int (dc/dsp-floor (f64* (f64* 0.001 lookahead-ms) fs)))))
+                  (w (if (fx> w0 n) n w0))
                   (g (need-gain x (f64-vec-make n 0.0) 0 n ceil))
-                  (gm (if (fx<= w 1) g (window-min (block-prefix g (f64-vec-make n 0.0) 0 n w 1.0)
-                                                   (block-suffix g (f64-vec-make n 0.0) (fx- n 1) n w 1.0)
-                                                   (f64-vec-make n 0.0) 0 n w))))
+                  (gm (if (fx<= w 1)
+                        g
+                        (let ((last-blk (fx- (fx- n 1) (fxmod (fx- n 1) w))))
+                          (window-min (block-prefix g (f64-vec-make n 0.0) 0 n w 1.0)
+                                      (block-suffix g (f64-vec-make n 0.0) (fx- n 1) n w 1.0)
+                                      (f64-vec-make n 0.0) 0 n w last-blk)))))
              (res/Ok (limit-apply x gm (f64-vec-make n 0.0) 0 n (tc-coef release-ms fs) 1.0 ceil)))))))
 
   ;; ---------------------------------------------------------------------------

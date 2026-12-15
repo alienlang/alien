@@ -269,6 +269,27 @@
       (assert-true (match r-c11-wide ((ac/AotOk s) (fx> (len s) 0)) (_ nil))
                    "o1-stack: 120-operand wide (and ...) compiles cleanly in aot_c11"))))
 
+;; Regression: linker handles OP-NOP/OP-UNREACHABLE, empty/truncated bodies, and out-of-range roots safely.
+(def- test-linker-nop-and-bounds () -> bool !io
+  (let* ((nop-body (cat (we/u32-leb 4) (bytes-byte 0)
+                        (bytes-byte (we/OP-NOP)) (bytes-byte (we/OP-UNREACHABLE)) (bytes-byte (we/OP-END))))
+         (opt-nop (wl/peephole-bodies (list nop-body) -1))
+         (lnk-nop (wl/link-fns nil (list "t0") (list nop-body) (list 0)))
+         (opt-empty (wl/peephole-bodies (list "" (bytes-byte 128)) -1))
+         (lnk-oob (wl/link-fns nil nil nil (list -1 99))))
+    (progn
+      (assert-true (and (= (len opt-nop) 1) (equal (car opt-nop) nop-body))
+                   "linker peephole preserves OP-NOP and OP-UNREACHABLE cleanly")
+      (assert-true (and (= (len (wl/wasmlink-bodies lnk-nop)) 1)
+                        (equal (car (wl/wasmlink-bodies lnk-nop)) nop-body)
+                        (equal (wl/wasmlink-exports lnk-nop) (list 0)))
+                   "linker link-fns handles OP-NOP and OP-UNREACHABLE bodies")
+      (assert-true (and (= (len opt-empty) 2) (equal (car opt-empty) ""))
+                   "linker peephole handles empty and truncated LEB bodies without OOB")
+      (assert-true (and (= (len (wl/wasmlink-bodies lnk-oob)) 0)
+                        (= (len (wl/wasmlink-exports lnk-oob)) 2))
+                   "linker link-fns handles out-of-range export roots without OOB"))))
+
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io
   (progn
@@ -280,5 +301,6 @@
     (test-w25b-compact-helpers)
     (test-w26a-redteam-regressions)
     (test-o1-stack-deep-aot)
+    (test-linker-nop-and-bounds)
     (print "AOT_WASM32_TESTS_OK")
     0))
