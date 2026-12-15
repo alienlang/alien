@@ -33,6 +33,7 @@
       ((eq rule 'R5u64a) (xa-be-leaf-rw-r5u64a ref0))
       ((eq rule 'R5f) (xa-be-leaf-rw-r5f ref0))
       ((eq rule 'R5s) (xa-be-leaf-rw-r5s ref0 a))
+      ((eq rule 'R5a) (xa-be-leaf-rw-r5a ref0 a))
       ((eq rule 'R6) (xa-be-leaf-rw-r6 ref0 a))
       ((eq rule 'R6final) (xa-be-leaf-rw-r6-final ref0))
       ((eq rule 'R7) (xa-be-leaf-rw-r7 ref0 a))
@@ -57,6 +58,7 @@
       ((eq rule 'R13) (xa-be-leaf-rw-r13 ref0 a))
       ((eq rule 'R14) (xa-be-leaf-rw-r14 ref0 a))
       ((eq rule 'R15) (xa-be-leaf-rw-r15 ref0 a))
+      ((eq rule 'R17) (xa-be-leaf-rw-r17 ref0 a))
       (t 'fail))))
 
 ;; Search state `(ref script-rev applied-p budget)`: try step while budget > 0; on success record it.
@@ -117,6 +119,9 @@
     ((let* ((i (car is)) (op (xa-be-leaf-rw-op i)) (rs (xa-be-leaf-rw-rt-sym i))
             (a0 (if (equal op "h.const") (xa-be-leaf-rw-arg i 0) nil)))
        (or (equal op "l.alloc")
+           (xa-be-x64-leaf-in-p rs '("rt_b_u8_vec_make" "rt_b_i32_vec_make" "rt_b_i64_vec_make"
+                                     "rt_ffi_crc32c" "rt_ffi_find_byte" "rt_ffi_memeq"
+                                     "rt_ffi_memset" "rt_ffi_memcpy" "rt_ffi_copy_at"))
            (and has-bigs
                 (or (and (pairp a0) (eq (car a0) 'imm-data)
                          (let ((bv (get (get ref "bigs") (str (nth 1 a0)))))
@@ -344,10 +349,27 @@
            (hit (and (pairp (xa-be-leaf-rb-params b)) (has pc bn) (fx= (get pc bn) 1))))
       (xa-be-leaf-ub-sp-loop ref (cdr ns) pc (if hit (cons bn acc) acc)))))
 
+;; One-pass collector returning `(r5a-cands . r17-cands)` for a round (skips `R17` when `ffi` cap is absent).
+(def xa-be-leaf-ub-r5a17-cands (ref ns is ffi-p a5 a17)
+  (cond
+    ((pairp is)
+     (if (not (equal (xa-be-leaf-rw-op (car is)) "call.rt"))
+       (xa-be-leaf-ub-r5a17-cands ref ns (cdr is) ffi-p a5 a17)
+       (let ((rs (xa-be-leaf-rw-rt-sym (car is))))
+         (cond
+           ((or (equal rs "rt_b_u8_vec_make") (equal rs "rt_b_i32_vec_make") (equal rs "rt_b_i64_vec_make"))
+            (xa-be-leaf-ub-r5a17-cands ref ns (cdr is) ffi-p (cons (xa-be-leaf-rw-d0 (car is)) a5) a17))
+           ((and ffi-p (or (equal rs "rt_ffi_crc32c") (equal rs "rt_ffi_find_byte") (equal rs "rt_ffi_memeq")
+                           (equal rs "rt_ffi_memset") (equal rs "rt_ffi_memcpy") (equal rs "rt_ffi_copy_at")))
+            (xa-be-leaf-ub-r5a17-cands ref ns (cdr is) ffi-p a5 (cons (xa-be-leaf-rw-d0 (car is)) a17)))
+           (t (xa-be-leaf-ub-r5a17-cands ref ns (cdr is) ffi-p a5 a17))))))
+    ((null ns) (cons (reverse a5) (reverse a17)))
+    (t (xa-be-leaf-ub-r5a17-cands ref (cdr ns) (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))) ffi-p a5 a17))))
+
 ;; One Step 3e round r: fold proven-constant branches (prune), fold constant-BigInt comparisons (R1b), collapse wide
 ;; reads and wide writes, return boxes and fixnum-range u64/i64 boxes, booleans (single select and closed networks),
-;; fresh f64 boxes, fresh non-escaping pair/struct SRA (R5s), single-pred param elim (R10s), delete dead code, then
-;; rewrite every cold/trap block strictly inside PRE to `(trap "leaf_bail")`.
+;; fresh f64 boxes, fresh non-escaping pair/struct SRA (R5s), small stack-scratch promotion (R5a), single-pred param
+;; elim (R10s), delete dead code, then rewrite every cold/trap block strictly inside PRE to `(trap "leaf_bail")`.
 (def xa-be-leaf-ub-round (s r)
   (let* ((s0 (xa-be-leaf-ub-warm (list (xa-be-leaf-rw-dirty (put (nth 0 s) "round" r)) (nth 1 s) nil (nth 3 s))))
          (km (xa-be-leaf-ub-keep-w2-map (nth 0 s0)))
@@ -357,7 +379,14 @@
                      (pairp (xa-be-leaf-ub-insts-where (nth 0 s1) (get (nth 0 s1) "order") '("l.alloc") "ptr" nil))))
          (s1s (if has-sa (xa-be-leaf-ub-try-each s1 r 'R10s (xa-be-leaf-ub-sp-blks (nth 0 s1))) s1))
          (s1a (xa-be-leaf-ub-try-each s1s r 'R5s (xa-be-leaf-ub-insts-where (nth 0 s1s) (get (nth 0 s1s) "order") '("l.alloc") "ptr" nil)))
-         (s1u (if (fx> (map-len (get (nth 0 s1a) "bigs")) 0) (xa-be-leaf-ub-try s1a (list r 'R5u64a)) s1a))
+         (r517 (if (and (fx> r 1) (get (nth 0 s1a) "no-r5a17")) (cons nil nil)
+                 (xa-be-leaf-ub-r5a17-cands (nth 0 s1a) (get (nth 0 s1a) "order") nil
+                   (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (let ((c (get (nth 0 s1a) "caps"))) (if (null c) 0 c))) nil nil)))
+         (s1a1 (if (and (null (car r517)) (null (cdr r517)))
+                 (list (put (nth 0 s1a) "no-r5a17" t) (nth 1 s1a) (nth 2 s1a) (nth 3 s1a)) s1a))
+         (s1a2 (if (pairp (car r517)) (xa-be-leaf-ub-try-each s1a1 r 'R5a (car r517)) s1a1))
+         (s1a3 (if (pairp (cdr r517)) (xa-be-leaf-ub-try-each s1a2 r 'R17 (cdr r517)) s1a2))
+         (s1u (if (fx> (map-len (get (nth 0 s1a3) "bigs")) 0) (xa-be-leaf-ub-try s1a3 (list r 'R5u64a)) s1a3))
          (s1b (if (fx> (map-len (get (nth 0 s1u) "bigs")) 0)
                 (xa-be-leaf-ub-try-each s1u r 'R1b (xa-be-leaf-ub-blks-by-top (nth 0 s1u) (get (nth 0 s1u) "order") "br"))
                 s1u))
@@ -709,23 +738,91 @@
   (or (xa-be-x64-leaf-air-op-ok-p op)
       (xa-be-x64-leaf-in-p op
         '("l.fadd" "l.fsub" "l.fmul" "l.fdiv" "l.fsqrt" "l.ffloor" "l.fceil" "l.ftrunc" "l.fmin" "l.fmax" "l.fcmp" "l.cvt.f64.i64" "l.bitcast"
-          "l.i64.to.ptr" "l.load" "l.loadx" "l.store" "l.storex" "l.memcpy" "l.cvt.f64.f32" "l.cvt.f32.f64"
+          "l.i64.to.ptr" "l.alloca" "l.load" "l.loadx" "l.store" "l.storex" "l.memcpy" "l.cvt.f64.f32" "l.cvt.f32.f64"
           "l.umulh" "l.mulh" "l.add.c" "l.sub.c" "l.add.ovf" "l.sub.ovf" "l.mul.ovf" "l.sdiv" "l.srem" "l.udiv" "l.urem"))))
+
+;; True when `l.load`/`l.store`/`l.loadx`/`l.storex` instruction `i` in block `bn` accesses an `l.alloca (i N)` base
+;; strictly within `[0, N)` as proven by analysis `an` (so stack scratch can never overwrite frame/caller memory).
+(def xa-be-leaf-ub-alloca-mem-ok-p (ref an bn i)
+  (let* ((op (xa-be-leaf-rw-op i)) (as (xa-air-inst-args i))
+         (ty (if (and (pairp as) (pairp (car as)) (eq (car (car as)) 'imm-type)) (str (nth 1 (car as))) ""))
+         (sz (cond ((equal ty "i8") 1) ((equal ty "i16") 2) ((or (equal ty "i32") (equal ty "f32")) 4)
+                   ((or (equal ty "i64") (equal ty "f64")) 8) (t 0)))
+         (ai (if (and (fx> sz 0) (pairp (cdr as))) (xa-be-leaf-rw-dop ref (xa-be-leaf-rw-vname (nth 1 as)) "l.alloca") nil))
+         (a0 (if ai (xa-be-leaf-rw-arg ai 0) nil))
+         (asz (if (and (pairp a0) (eq (car a0) 'imm-i) (numberp (nth 1 a0)) (not (f64p (nth 1 a0))) (>= (nth 1 a0) 1) (<= (nth 1 a0) 256)) (nth 1 a0) nil)))
+    (cond
+      ((null asz) nil)
+      ((or (equal op "l.load") (equal op "l.store"))
+       (and (pairp (nth 2 as)) (eq (car (nth 2 as)) 'imm-i) (numberp (nth 1 (nth 2 as))) (not (f64p (nth 1 (nth 2 as))))
+            (>= (nth 1 (nth 2 as)) 0) (<= (+ (nth 1 (nth 2 as)) sz) asz)))
+      ((and (or (equal op "l.loadx") (equal op "l.storex")) bn (not (eq an 'fail))
+            (pairp (nth 3 as)) (eq (car (nth 3 as)) 'imm-i) (numberp (nth 1 (nth 3 as))) (not (f64p (nth 1 (nth 3 as))))
+            (pairp (nth 4 as)) (eq (car (nth 4 as)) 'imm-i) (numberp (nth 1 (nth 4 as))) (not (f64p (nth 1 (nth 4 as)))))
+       (let* ((sc (nth 1 (nth 3 as))) (disp (nth 1 (nth 4 as))) (av (xa-be-leaf-rw-av an bn (nth 2 as))))
+         (and (> sc 0) (<= sc 8) (vecp av) (>= (+ (* sc (xa-be-leaf-iv-lo av)) disp) 0) (<= (+ (+ (* sc (xa-be-leaf-iv-hi av)) disp) sz) asz))))
+      (t nil))))
 
 ;; True when operand o names a `ptr-raw` value (produced by `l.i64.to.ptr`).
 (def xa-be-leaf-ub-ptr-p (ref o) (not (null (xa-be-leaf-rw-dop ref (xa-be-leaf-rw-vname o) "l.i64.to.ptr"))))
 
-;; Per-instruction obligation: allowlisted op; `h.const` only an in-range fixnum `val`; foreign memory on `ptr-raw`
-;; bases with an admitted width; `l.memcpy` length `0 <= k <= 64`; `l.i64.to.ptr` carrying `("cap" "ffi")`; no residual
-;; `"u32"` on a division; overflow/division destinations `i64`.
-(def xa-be-leaf-ub-inst-ok-p (ref i)
+;; True when every site in `ss` is a proven in-bounds read-only load on immutable `.rodata` entry `re` via `(var nm)`.
+(def xa-be-leaf-ub-ro-sites-ok-p (an nm re ss)
+  (if (null ss) t
+    (let* ((s (car ss)) (inst-p (eq (nth 1 s) 'inst)) (bn (nth 0 s)) (i (nth 2 s))
+           (op (if inst-p (xa-be-leaf-rw-op i) "")) (as (if inst-p (xa-air-inst-args i) nil))
+           (k (car re)) (n (nth 1 re)) (na (xa-list-len as))
+           (ty (if (and (pairp as) (pairp (car as)) (eq (car (car as)) 'imm-type)) (str (nth 1 (car as))) ""))
+           (md (cond ((eq k 'str) '("i8" 1 6 14)) ((eq k 'vec) '("val" 8 3 11)) ((eq k 'u8v) '("i8" 1 3 11))
+                     ((eq k 'i32v) '("i32" 4 3 11)) (t '("i64" 8 3 11))))
+           (ety (nth 0 md)) (eb (nth 1 md)) (lo-off (nth 2 md)) (base (nth 3 md))
+           (ok (cond
+                 ((and (equal op "l.load") (fx= na 3) (xa-be-leaf-rw-var-p (nth 1 as) nm) (pairp (nth 2 as)) (eq (car (nth 2 as)) 'imm-i))
+                  (let ((off (nth 1 (nth 2 as))))
+                    (or (and (equal ty "i64") (fx= off lo-off))
+                        (and (equal ty ety) (fx>= off base) (fx= (fxand (fx- off base) (fx- eb 1)) 0) (fx< (fx- off base) (fx* n eb))))))
+                 ((and (equal op "l.loadx") (fx= na 5) (xa-be-leaf-rw-var-p (nth 1 as) nm) (equal ty ety)
+                       (pairp (nth 3 as)) (eq (car (nth 3 as)) 'imm-i) (pairp (nth 4 as)) (eq (car (nth 4 as)) 'imm-i))
+                  (let ((sc (nth 1 (nth 3 as))) (disp (nth 1 (nth 4 as))) (av (if (eq an 'fail) nil (xa-be-leaf-rw-av an bn (nth 2 as)))))
+                    (and (vecp av) (>= (xa-be-leaf-iv-lo av) 0) (fx= disp base)
+                         (or (and (fx= sc eb) (< (xa-be-leaf-iv-hi av) n))
+                             (and (fx= eb 8) (fx= sc 1) (xa-be-leaf-iv-z av) (<= (xa-be-leaf-iv-hi av) (* 8 (- n 1))))))))
+                 (t nil))))
+      (and ok (xa-be-leaf-ub-ro-sites-ok-p an nm re (cdr ss))))))
+
+;; True when SSA name `nm` is an immutable `.rodata` LUT `val` (`val-ro`) whose EVERY use is a proven in-bounds
+;; read-only load (never escapes to `ret`, stores, calls, or block-param edges).
+(def xa-be-leaf-ub-ro-val-p (ref an nm)
+  (let* ((ro (get ref "ro"))
+         (i (if (and (mapp ro) (fx> (map-len ro) 0) nm) (xa-be-leaf-rw-dop ref nm "h.const") nil))
+         (a0 (if (and i (equal (xa-be-leaf-rw-dty i) "val")) (xa-be-leaf-rw-arg i 0) nil))
+         (re (if (and (pairp a0) (eq (car a0) 'imm-data) (has ro (str (nth 1 a0)))) (get ro (str (nth 1 a0))) nil)))
+    (and re (not (eq an 'fail)) (xa-be-leaf-ub-ro-sites-ok-p an nm re (xa-be-leaf-rw-sites ref nm)))))
+
+;; Per-instruction obligation: allowlisted op; `h.const` an in-range fixnum `val` or non-escaping `val-ro` LUT;
+;; foreign memory on `ptr-raw` bases (or read-only `val-ro` LUT bases); `l.memcpy` length `0 <= k <= 64`;
+;; `l.i64.to.ptr` carrying `("cap" "ffi")`; no residual `"u32"` on a division; overflow/division destinations `i64`.
+(def xa-be-leaf-ub-inst-ok-an-p (ref an bn i)
   (let* ((op (xa-be-leaf-rw-op i)) (a0 (xa-be-leaf-rw-arg i 0)) (as (xa-air-inst-args i)))
     (and (xa-be-leaf-ub-op-ok-p op)
          (cond
-           ((equal op "h.const") (and (equal (xa-be-leaf-rw-dty i) "val") (pairp a0) (eq (car a0) 'imm-i) (xa-be-leaf-iv-fix-p (nth 1 a0))))
-           ((or (equal op "l.load") (equal op "l.loadx") (equal op "l.store") (equal op "l.storex"))
+           ((equal op "h.const")
+            (and (equal (xa-be-leaf-rw-dty i) "val") (pairp a0)
+                 (or (and (eq (car a0) 'imm-i) (xa-be-leaf-iv-fix-p (nth 1 a0)))
+                     (and (eq (car a0) 'imm-data) (xa-be-leaf-ub-ro-val-p ref an (xa-be-leaf-rw-d0 i))))))
+           ((equal op "l.alloca")
+            (and (equal (xa-be-leaf-rw-dty i) "ptr") (pairp a0) (eq (car a0) 'imm-i)
+                 (numberp (nth 1 a0)) (not (f64p (nth 1 a0))) (>= (nth 1 a0) 1) (<= (nth 1 a0) 256)
+                 (fx<= (xa-be-leaf-rw-r5a-ta ref (get ref "order") nil 0) 256)))
+           ((or (equal op "l.load") (equal op "l.loadx"))
+            (and (pairp a0) (eq (car a0) 'imm-type) (member (str (nth 1 a0)) '("i8" "i16" "i32" "i64" "f32" "f64" "val"))
+                 (or (and (not (equal (str (nth 1 a0)) "val")) (xa-be-leaf-ub-ptr-p ref (xa-be-leaf-rw-arg i 1)))
+                     (and (not (null (get ref "ro"))) (xa-be-leaf-ub-ro-val-p ref an (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 1))))
+                     (and (get ref "has-alloca") (xa-be-leaf-ub-alloca-mem-ok-p ref an bn i)))))
+           ((or (equal op "l.store") (equal op "l.storex"))
             (and (pairp a0) (eq (car a0) 'imm-type) (member (str (nth 1 a0)) '("i8" "i16" "i32" "i64" "f32" "f64"))
-                 (xa-be-leaf-ub-ptr-p ref (xa-be-leaf-rw-arg i 1))))
+                 (or (xa-be-leaf-ub-ptr-p ref (xa-be-leaf-rw-arg i 1))
+                     (and (get ref "has-alloca") (xa-be-leaf-ub-alloca-mem-ok-p ref an bn i)))))
            ((equal op "l.memcpy")
             (and (fx= (xa-list-len as) 3) (xa-be-leaf-ub-ptr-p ref (nth 0 as)) (xa-be-leaf-ub-ptr-p ref (nth 1 as))
                  (pairp (nth 2 as)) (eq (car (nth 2 as)) 'imm-i) (>= (nth 1 (nth 2 as)) 0) (<= (nth 1 (nth 2 as)) 64)))
@@ -736,12 +833,15 @@
            (t t)))))
 
 ;; Every instruction of every block satisfies its obligation.
-(def xa-be-leaf-ub-insts-ok-p (ref ns)
+(def xa-be-leaf-ub-insts-ok-an-p (ref an ns)
   (cond ((null ns) t)
-        ((xa-be-leaf-ub-is-ok-p ref (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))))
-         (xa-be-leaf-ub-insts-ok-p ref (cdr ns)))
+        ((xa-be-leaf-ub-is-ok-an-p ref an (car ns) (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))))
+         (xa-be-leaf-ub-insts-ok-an-p ref an (cdr ns)))
         (t nil)))
-(def xa-be-leaf-ub-is-ok-p (ref is) (cond ((null is) t) ((xa-be-leaf-ub-inst-ok-p ref (car is)) (xa-be-leaf-ub-is-ok-p ref (cdr is))) (t nil)))
+(def xa-be-leaf-ub-is-ok-an-p (ref an bn is)
+  (cond ((null is) t) ((xa-be-leaf-ub-inst-ok-an-p ref an bn (car is)) (xa-be-leaf-ub-is-ok-an-p ref an bn (cdr is))) (t nil)))
+(def xa-be-leaf-ub-insts-ok-p (ref ns)
+  (let ((ra (xa-be-leaf-rw-an ref))) (xa-be-leaf-ub-insts-ok-an-p (car ra) (cdr ra) ns)))
 
 ;; Terminator obligation: `jump`, `br`, `switch`, `ret`, or `(trap "leaf_bail")` with zero extra operands at
 ;; `touched-effect == false` (Step 3f: no surviving `call.rt`/`tailcall`/other trap anywhere).
@@ -763,16 +863,18 @@
     (t nil)))
 (def xa-be-leaf-ub-blk-vals-fx-p (ref an bn)
   (let ((b (xa-be-leaf-rw-blk ref bn)))
-    (and (xa-be-leaf-ub-names-fx-p an bn (xa-be-leaf-ub-val-names (xa-be-leaf-rb-params b) nil))
-         (xa-be-leaf-ub-names-fx-p an bn (xa-be-leaf-ub-val-dsts (xa-be-leaf-rb-insts b) nil)))))
+    (and (xa-be-leaf-ub-names-fx-p ref an bn (xa-be-leaf-ub-val-names (xa-be-leaf-rb-params b) nil))
+         (xa-be-leaf-ub-names-fx-p ref an bn (xa-be-leaf-ub-val-dsts (xa-be-leaf-rb-insts b) nil)))))
 (def xa-be-leaf-ub-val-names (ps acc)
   (cond ((null ps) acc) ((equal (str (xa-air-v-param-type (car ps))) "val") (xa-be-leaf-ub-val-names (cdr ps) (cons (car (car ps)) acc)))
         (t (xa-be-leaf-ub-val-names (cdr ps) acc))))
 (def xa-be-leaf-ub-val-dsts (is acc)
   (if (null is) acc (xa-be-leaf-ub-val-dsts (cdr is) (xa-be-leaf-ub-val-names (xa-air-inst-dsts (car is)) acc))))
-(def xa-be-leaf-ub-names-fx-p (an bn ns)
+(def xa-be-leaf-ub-names-fx-p (ref an bn ns)
   (cond ((null ns) t)
-        ((xa-be-leaf-iv-z (xa-be-leaf-rw-av an bn (list 'var (car ns)))) (xa-be-leaf-ub-names-fx-p an bn (cdr ns)))
+        ((or (xa-be-leaf-iv-z (xa-be-leaf-rw-av an bn (list 'var (car ns))))
+             (xa-be-leaf-ub-ro-val-p ref an (car ns)))
+         (xa-be-leaf-ub-names-fx-p ref an bn (cdr ns)))
         (t nil)))
 
 ;; Representation tags are final and agree with the parameter carriers: `val` for `tagged-*`/`raw-i32`/`raw-u32`,
@@ -803,7 +905,7 @@
     (and (not (eq an 'fail))
          (xa-be-leaf-ub-tags-ok-p ref1 (get ref1 "params"))
          (equal (get ref1 "rets") (list (xa-be-leaf-rw-uniform-ret (get ref1 "cret"))))
-         (xa-be-leaf-ub-insts-ok-p ref1 ns)
+         (xa-be-leaf-ub-insts-ok-an-p ref1 an ns)
          (xa-be-leaf-ub-terms-ok-p ref1 ns (xa-be-leaf-rw-touched ref1))
          (xa-be-leaf-ub-vals-fx-p ref1 an ns)
          (or (not (xa-be-leaf-ub-has-i2p-p ref1))
@@ -921,10 +1023,25 @@
                          (eq (nth 4 e) 'add) (has em bn)))
              'fail
              (xa-be-leaf-ub-eff-replay (cdr es) (put em bn (xa-append-fast (get em bn) (list (cons (nth 3 e) (nth 2 e))))) r8))))
+        ((eq tag 'R5aswap)
+         (let* ((bn (nth 1 e)) (dn (nth 2 e)) (sptr (nth 3 e)) (nst (nth 4 e))
+                (rep (if (has em bn) (xa-be-leaf-ub-eff-r5a (get em bn) (cons "call.rt" dn)
+                                       (cons (cons "l.alloca" sptr) (xa-be-leaf-ub-eff-nst nst nil)) nil) nil)))
+           (if (null rep) 'fail (xa-be-leaf-ub-eff-replay (cdr es) (put em bn rep) r8))))
+        ((eq tag 'R17)
+         (let* ((bn (nth 1 e)) (jn (nth 2 e)) (dn (nth 3 e)) (peffs (nth 4 e)) (beffs (nth 5 e)) (bail (nth 6 e))
+                (sp (if (and (has em bn) (not (has em jn))) (xa-be-leaf-ub-eff-split (get em bn) dn nil) nil)))
+           (if (null sp)
+             'fail
+             (let* ((em1 (put (put em bn (xa-append-fast (car sp) peffs)) jn (cdr (cdr sp))))
+                    (em2 (xa-be-leaf-ub-eff-put-all beffs em1))
+                    (r81 (if bail (put r8 bail t) r8)))
+               (xa-be-leaf-ub-eff-replay (cdr es) em2 r81)))))
         ((eq tag 'R9g)
          (let* ((dbn (nth 1 e)) (okn (nth 2 e)) (bln (nth 3 e)) (dn (nth 4 e))
                 (sp (if (and (has em dbn) (not (has em okn)) (not (has em bln)))
-                      (xa-be-leaf-ub-eff-split (get em dbn) dn nil) nil)))
+                      (if (eq dn 'after-pure) (cons nil (get em dbn)) (xa-be-leaf-ub-eff-split (get em dbn) dn nil))
+                      nil)))
            (if (null sp)
              'fail
              (xa-be-leaf-ub-eff-replay (cdr es)
@@ -965,6 +1082,13 @@
     ((null es) nil)
     ((equal (cdr (car es)) dn) (cons (reverse pre) es))
     (t (xa-be-leaf-ub-eff-split (cdr es) dn (cons (car es) pre)))))
+(def xa-be-leaf-ub-eff-nst (k acc) (if (fx<= k 0) acc (xa-be-leaf-ub-eff-nst (fx- k 1) (cons (cons "l.store" nil) acc))))
+(def xa-be-leaf-ub-eff-r5a (es old news pre)
+  (cond ((null es) nil)
+        ((equal (car es) old) (xa-rev-prepend pre (xa-append-fast news (cdr es))))
+        (t (xa-be-leaf-ub-eff-r5a (cdr es) old news (cons (car es) pre)))))
+(def xa-be-leaf-ub-eff-put-all (ps em)
+  (if (null ps) em (xa-be-leaf-ub-eff-put-all (cdr ps) (put em (car (car ps)) (cdr (car ps))))))
 
 ;; Single O(|log|) pass building `(mm rm r0s r8m)` maps for O(N + |log|) exit accounting.
 (def xa-be-leaf-ub-exit-maps (es mm rm r0s r8m)
@@ -973,7 +1097,10 @@
     (let* ((e (car es)) (tag (if (pairp e) (nth 0 e) nil)))
       (cond
         ((eq tag 'R10m) (xa-be-leaf-ub-exit-maps (cdr es) (put mm (nth 2 e) (nth 1 e)) rm r0s r8m))
-        ((eq tag 'R9g) (xa-be-leaf-ub-exit-maps (cdr es) (put mm (nth 1 e) (nth 2 e)) rm r0s (put r8m (nth 3 e) t)))
+        ((eq tag 'R9g)
+         (xa-be-leaf-ub-exit-maps (cdr es) (if (has mm (nth 1 e)) mm (put mm (nth 1 e) (nth 2 e))) rm r0s (put r8m (nth 3 e) t)))
+        ((eq tag 'R17)
+         (xa-be-leaf-ub-exit-maps (cdr es) (if (has mm (nth 1 e)) mm (put mm (nth 1 e) (nth 2 e))) rm r0s (if (nth 6 e) (put r8m (nth 6 e) t) r8m)))
         ((eq tag 'prune) (xa-be-leaf-ub-exit-maps (cdr es) mm (put rm (nth 1 e) t) r0s r8m))
         ((and (eq tag 'R0) (pairp (nth 2 e))) (xa-be-leaf-ub-exit-maps (cdr es) mm (put rm (nth 1 e) t) (put r0s (nth 1 e) t) r8m))
         ((eq tag 'R8) (xa-be-leaf-ub-exit-maps (cdr es) mm rm r0s (put r8m (nth 1 e) t)))
@@ -1021,15 +1148,15 @@
   (cond ((null steps) ref)
         (t (let ((r (xa-be-leaf-ub-step ref (car steps)))) (if (eq r 'fail) 'fail (xa-be-leaf-ub-replay r (cdr steps)))))))
 
-;; Build packed module static-data descriptor `#(leaf-mod-data v-data-map bigs-map)` from `(xa-air-mod-data lmod)`
-;; for pre-unbox AIR verification and R1b constant-BigInt folding (unprivileged only; malformed data returns nil).
+;; Build packed module static-data descriptor `#(leaf-mod-data v-data-map bigs-map ro-map ro-vdm)` once per module.
 (def xa-be-leaf-mod-data-pack (mod-data)
-  (if (null mod-data)
-    nil
-    (let ((vr (xa-air-v-build-data-map-opts mod-data (map) nil nil)))
-      (if (not (null (cdr vr)))
-        nil
-        (vec 'leaf-mod-data (car vr) (xa-be-leaf-mod-bigs mod-data (map)))))))
+  (let* ((vr (if (null mod-data) (cons (map) nil) (xa-air-v-build-data-map-opts mod-data (map) nil nil)))
+         (ro0 (xa-be-leaf-mod-ro mod-data (map)))
+         (rv0 (if (has (car vr) "__leaf_crc32c_t0") (map) (put (map) "__leaf_crc32c_t0" "i32-vec")))
+         (rvdm (xa-be-leaf-md-ro-vdm-ks (car vr) (map-keys ro0) rv0)))
+    (if (not (null (cdr vr)))
+      nil
+      (vec 'leaf-mod-data (car vr) (xa-be-leaf-mod-bigs mod-data (map)) ro0 rvdm))))
 (def xa-be-leaf-mod-bigs (ds m)
   (if (null ds)
     m
@@ -1038,8 +1165,109 @@
       (xa-be-leaf-mod-bigs (cdr ds)
         (if (and (equal kind "bigint") (numberp pl) (not (f64p pl)) (not (xa-be-leaf-iv-fix-p pl)))
           (put m lbl pl) m)))))
-(def xa-be-leaf-md-vdm (md) (if (and (vecp md) (fx= (vec-len md) 3) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 1) (map)))
-(def xa-be-leaf-md-bigs (md) (if (and (vecp md) (fx= (vec-len md) 3) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 2) (map)))
+;; Collect read-only LUT entries (`string`/`bytes` <= 4096 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
+;; Skips internal data (`rt_*`, `xbx_*`, `m4b_*`, `__leaf_*`) and checks `vec-len <= 1024` BEFORE list conversion (O(1)).
+(def xa-be-leaf-mod-ro (ds m)
+  (if (null ds) m
+    (let* ((d (car ds)) (kind (str (nth 1 d)))
+           (s-p (or (equal kind "string") (equal kind "bytes")))
+           (v-p (and (not s-p) (or (equal kind "vec") (equal kind "u8-vec") (equal kind "i32-vec") (equal kind "i64-vec")))))
+      (if (not (or s-p v-p))
+        (xa-be-leaf-mod-ro (cdr ds) m)
+        (let* ((lbl (str (nth 0 d)))
+               (pl (if (and (pairp (cdr d)) (pairp (cdr (cdr d)))) (nth 2 d) nil))
+               (ent (cond
+                      ((or (xa-be-leaf-md-prefix-p lbl "rt_") (xa-be-leaf-md-prefix-p lbl "xbx_")
+                           (xa-be-leaf-md-prefix-p lbl "m4b_") (xa-be-leaf-md-prefix-p lbl "__leaf_")) nil)
+                      ((and s-p (stringp pl) (fx>= (len pl) 1) (fx<= (len pl) 4096)) (list 'str (len pl) pl))
+                      ((and v-p (or (and (vecp pl) (fx>= (vec-len pl) 1) (fx<= (vec-len pl) 1024)) (pairp pl)))
+                       (let* ((xs (xa-be-x64-vec-to-list pl)) (n (xa-list-len xs))
+                              (k (cond ((equal kind "vec") 'vec) ((equal kind "u8-vec") 'u8v) ((equal kind "i32-vec") 'i32v) (t 'i64v))))
+                         (if (and (fx>= n 1) (fx<= n 1024)) (xa-be-leaf-mod-ro-chk xs k n nil nil) nil)))
+                      (t nil))))
+          (xa-be-leaf-mod-ro (cdr ds) (if ent (put m lbl ent) m)))))))
+(def xa-be-leaf-mod-ro-chk (xs k n mn mx)
+  (let ((r (xa-be-leaf-mod-ro-loop xs k mn mx nil)))
+    (cond
+      ((null r) nil)
+      ((eq k 'vec) (list 'vec n (nth 0 r) (nth 1 r) (nth 2 r)))
+      (t (list k n (nth 2 r))))))
+(def xa-be-leaf-mod-ro-loop (xs k mn mx acc)
+  (if (null xs) (list mn mx (reverse acc))
+    (let ((e (car xs)))
+      (if (and (numberp e) (not (f64p e))
+               (cond ((eq k 'vec) (xa-be-leaf-iv-fix-p e)) ((eq k 'u8v) (and (>= e 0) (<= e 255)))
+                     ((eq k 'i32v) (and (>= e -2147483648) (<= e 2147483647))) (t (and (>= e -9223372036854775808) (<= e 9223372036854775807)))))
+        (xa-be-leaf-mod-ro-loop (cdr xs) k (if (or (null mn) (< e mn)) e mn) (if (or (null mx) (> e mx)) e mx) (cons e acc))
+        nil))))
+(def xa-be-leaf-md-vdm (md) (if (and (vecp md) (fx>= (vec-len md) 3) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 1) (map)))
+(def xa-be-leaf-md-bigs (md) (if (and (vecp md) (fx>= (vec-len md) 3) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 2) (map)))
+(def xa-be-leaf-md-ro (md) (if (and (vecp md) (fx>= (vec-len md) 4) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 3) (map)))
+
+;; Return verified read-only data-type map for `mdata` (empty when `mdata` is nil).
+(def xa-be-leaf-md-ro-vdm (mdata)
+  (if (and (vecp mdata) (fx>= (vec-len mdata) 5) (eq (vec-ref mdata 0) 'leaf-mod-data))
+    (vec-ref mdata 4) (map)))
+(def xa-be-leaf-md-ro-vdm-ks (vdm ks acc)
+  (if (null ks) acc (xa-be-leaf-md-ro-vdm-ks vdm (cdr ks) (if (has vdm (car ks)) (put acc (car ks) (get vdm (car ks))) acc))))
+
+;; Collect distinct `imm-data` label names referenced in AIR function `f` that exist in `mdata`'s read-only map.
+(def xa-be-leaf-fn-ro-lbls (f mdata)
+  (let* ((ro (xa-be-leaf-md-ro mdata)) (crc-ok (has (xa-be-leaf-md-ro-vdm mdata) "__leaf_crc32c_t0"))
+         (ro-p (and (mapp ro) (fx> (map-len ro) 0))))
+    (if (and (not ro-p) (or (not crc-ok) (not (xa-be-leaf-fn-has-op-p f '("l.loadx"))))) nil
+      (map-keys (xa-be-leaf-fn-ro-blks (xa-air-fn-blocks f) 0 0 ro crc-ok (map))))))
+(def xa-be-leaf-fn-ro-blks (bs i k ro crc-ok acc)
+  (if (fx>= i (xa-air-v-nblks bs)) acc
+    (let ((is (xa-air-blk-insts (xa-air-v-blk-at bs i))))
+      (if (fx>= k (xa-air-v-ninsts is)) (xa-be-leaf-fn-ro-blks bs (fx+ i 1) 0 ro crc-ok acc)
+        (let* ((ins (xa-air-v-inst-at is k)) (a0 (if (equal (xa-be-leaf-rw-op ins) "h.const") (xa-be-leaf-rw-arg ins 0) nil))
+               (nm (if (and (pairp a0) (eq (car a0) 'imm-data)) (str (nth 1 a0)) nil)))
+          (xa-be-leaf-fn-ro-blks bs i (fx+ k 1) ro crc-ok
+            (if (and nm (or (has ro nm) (and crc-ok (equal nm "__leaf_crc32c_t0")))) (put acc nm t) acc)))))))
+
+;; Canonical static `.rodata` symbol, clone `data-map` enrichment, and allowed label set.
+(def xa-be-leaf-ro-add-dm (dm lbls ro)
+  (if (null lbls) dm
+    (let* ((l (car lbls)) (re (if (has ro l) (get ro l) '(i32v 256 nil))))
+      (xa-be-leaf-ro-add-dm (put dm l (list "leaf-ro" (cat "xa_lf_ro_" l) re)) (cdr lbls) ro))))
+(def xa-be-leaf-ro-sym-set (lbls acc)
+  (if (null lbls) acc (xa-be-leaf-ro-sym-set (cdr lbls) (put acc (cat "xa_lf_ro_" (car lbls)) t))))
+
+;; Scan `exp-ir` for referenced `xa_lf_ro_*` symbols and emit each referenced immutable `.rodata` table once.
+(def xa-be-leaf-cmod-add-ro (exp-ir mdata cm isa)
+  (if (null exp-ir) cm
+    (let ((used (xa-be-leaf-scan-ro-ir exp-ir isa (map))))
+      (if (fx= (map-len used) 0) cm (xa-be-leaf-cmod-emit-ro-ks (map-keys used) (xa-be-leaf-md-ro mdata) cm)))))
+(def xa-be-leaf-scan-ro-ir (xs isa acc)
+  (if (null xs) acc
+    (let* ((ins (car xs))
+           (lbl (if (and (pairp ins) (stringp (nth 2 ins))
+                         (or (and (equal isa "x86-64") (equal (car ins) 15))
+                             (and (not (equal isa "x86-64")) (or (eq (car ins) 'adr-lbl-add) (eq (car ins) 'adr-lbl)))))
+                  (nth 2 ins) nil)))
+      (xa-be-leaf-scan-ro-ir (cdr xs) isa
+        (if (and lbl (xa-be-leaf-md-prefix-p lbl "xa_lf_ro_")) (put acc (sub lbl 9 (len lbl)) t) acc)))))
+(def xa-be-leaf-cmod-emit-ro-ks (ks ro cm)
+  (if (null ks) cm
+    (let* ((l (car ks))
+           (re (cond ((equal l "__leaf_crc32c_t0") (xa-be-leaf-crc32c-loop 0 0 8 nil))
+                     ((and (mapp ro) (has ro l)) (get ro l))
+                     (t nil))))
+      (if (null re) (xa-be-leaf-cmod-emit-ro-ks (cdr ks) ro cm)
+        (let* ((k (car re)) (n (nth 1 re)) (dlbl (cat "xa_lf_ro_" l))
+               (md (cond ((eq k 'str) '(16 1 17)) ((eq k 'vec) '(104 8 16)) ((eq k 'u8v) '(248 1 16)) ((eq k 'i32v) '(184 4 16)) (t '(136 8 16))))
+               (al (xa-be-x64-align-up (+ (nth 2 md) (* n (nth 1 md))) 8))
+               (cm1 (->> cm (xa-cmod-emit-data '(50)) (xa-cmod-emit-data (list 0 dlbl))
+                      (xa-cmod-emit-data (list 46 (+ (nth 0 md) (* al 256)))) (xa-cmod-emit-data (list 46 n))))
+               (cm2 (cond ((eq k 'str) (xa-cmod-emit-data (list 49 (fx- al (fx+ 16 n))) (xa-cmod-emit-data (list 48 (nth 2 re)) cm1)))
+                          ((eq k 'vec) (xa-be-leaf-emit-fix-words (nth 4 re) cm1))
+                          ((eq k 'u8v) (xa-be-x64-emit-byte-list-data (nth 2 re) cm1))
+                          ((eq k 'i32v) (xa-be-x64-emit-i32-list-data (nth 2 re) cm1))
+                          (t (xa-be-x64-emit-i64-list-data (nth 2 re) cm1)))))
+          (xa-be-leaf-cmod-emit-ro-ks (cdr ks) ro cm2))))))
+(def xa-be-leaf-emit-fix-words (xs cm)
+  (if (null xs) cm (xa-be-leaf-emit-fix-words (cdr xs) (xa-cmod-emit-data (list 46 (* (car xs) 8)) cm))))
 
 ;; Extract packed module data from leaf index `idx` (under symbol key `'xa-leaf-mod-data`), or nil.
 (def xa-be-leaf-idx-mod-data (idx)
@@ -1054,7 +1282,9 @@
 (def xa-be-leaf-ub-verify-fn-ref-from (fn-pre lfn-unpriv cps cret script mdata pre)
   (let ((ref (cond ((not (and (xa-be-leaf-ub-pre-size-ok-p fn-pre) (xa-be-leaf-ub-size-ok-p lfn-unpriv))) 'fail)
                    ((pairp pre) (if (eq (cdr pre) 'fail) 'fail (xa-be-leaf-ub-replay (cdr pre) (xa-be-leaf-ub-drop script (car pre)))))
-                   (t (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn-ex fn-pre cps cret (xa-be-leaf-md-bigs mdata)) script)))))
+                   (t (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn-ex fn-pre cps cret
+                        (list 'bigs-ro (xa-be-leaf-md-bigs mdata) (xa-be-leaf-md-ro mdata)
+                          (has (xa-be-leaf-md-ro-vdm mdata) "__leaf_crc32c_t0"))) script)))))
     (if (and (not (eq ref 'fail))
              (not (xa-air-v-has-attr-p (xa-air-fn-attrs lfn-unpriv) "no-tc"))
              (not (xa-air-v-has-attr-p (xa-air-fn-attrs lfn-unpriv) "noguard"))
@@ -1148,20 +1378,20 @@
         (xa-be-leaf-ub-dom-any-tch-p ref an idom bi tch (cdr ibs))))))
 
 (def xa-be-leaf-ub-r8nc-cands (ref)
-  (let* ((rt (xa-be-leaf-rw-touched-res ref)) (ref1 (car rt)) (tch (cdr rt)) (ord (get ref1 "order"))
+  (let* ((rt (xa-be-leaf-rw-touched-res ref)) (ref0 (car rt)) (tch (cdr rt))
+         (ra0 (xa-be-leaf-rw-an ref0)) (ref1 (car ra0)) (an (cdr ra0)) (ord (get ref1 "order"))
          (direct0 (if (pairp ord) (xa-be-leaf-ub-r8nc-scan ref1 (cdr ord) tch nil) nil))
          (non-def (xa-be-leaf-ub-r8nc-nondef ref1 direct0 nil)))
     (if (pairp non-def)
       (cons ref1 non-def)
-      (let* ((ra (xa-be-leaf-rw-an ref1)) (ref2 (car ra)) (an (cdr ra))
-             (ibs (if (eq an 'fail) nil (xa-be-leaf-ub-irred-bidxs ref2 an (cdr ord) nil)))
-             (doms (if (null ibs) nil (xa-be-leaf-ub-r8nc-dom-scan ref2 an (cdr ord) tch ibs nil)))
-             (idoms (if (or (pairp doms) (null ibs)) nil (xa-be-leaf-ub-r8nc-idom-scan ref2 an (cdr ord) tch ibs nil))))
+      (let* ((ibs (if (eq an 'fail) nil (xa-be-leaf-ub-irred-bidxs ref1 an (cdr ord) nil)))
+             (doms (if (null ibs) nil (xa-be-leaf-ub-r8nc-dom-scan ref1 an (cdr ord) tch ibs nil)))
+             (idoms (if (or (pairp doms) (null ibs)) nil (xa-be-leaf-ub-r8nc-idom-scan ref1 an (cdr ord) tch ibs nil))))
         (cond
-          ((pairp doms) (cons ref2 doms))
-          ((pairp idoms) (cons ref2 idoms))
-          ((pairp direct0) (cons ref2 (list (car (reverse direct0)))))
-          (t (cons ref2 nil)))))))
+          ((pairp doms) (cons ref1 doms))
+          ((pairp idoms) (cons ref1 idoms))
+          ((pairp direct0) (cons ref1 (list (car (reverse direct0)))))
+          (t (cons ref1 nil)))))))
 (def xa-be-leaf-ub-r8nc-nondef (ref bs acc)
   (if (null bs) (reverse acc)
     (let ((b (xa-be-leaf-rw-blk ref (car bs))))
@@ -1248,7 +1478,9 @@
 (def xa-be-leaf-ub-search-data-opt (fn-pre cps cret mdata untag-p)
   (let* ((bs (xa-air-fn-blocks fn-pre)) (nb0 (xa-air-v-nblks bs)) (ni0 (xa-be-leaf-ub-ninsts bs 0 nb0 0))
          (budget (fx+ 1024 (fx* 12 (fx+ nb0 ni0))))
-         (ref0 (put (put (xa-be-leaf-rw-of-fn-ex fn-pre cps cret (xa-be-leaf-md-bigs mdata)) "no-untag" (not untag-p)) "no-loopraw" (eq untag-p 'base)))
+         (ref0 (put (put (xa-be-leaf-rw-of-fn-ex fn-pre cps cret
+                           (list 'bigs-ro (xa-be-leaf-md-bigs mdata) (xa-be-leaf-md-ro mdata)
+                             (has (xa-be-leaf-md-ro-vdm mdata) "__leaf_crc32c_t0"))) "no-untag" (not untag-p)) "no-loopraw" (eq untag-p 'base)))
          (s0 (xa-be-leaf-ub-phase0 (list ref0 nil nil budget)))
          (cap (xa-be-leaf-iv-min 64 (fx+ (xa-list-len (get (nth 0 s0) "order")) 8)))
          (rr0 (xa-be-leaf-ub-rounds s0 1 cap (xa-be-leaf-ub-irred-count (nth 0 s0))))
@@ -1301,7 +1533,9 @@
 ;; steps from fn ('fail when the prefix fails), so the loop-raw and base results each replay only their own suffix.
 (def xa-be-leaf-ub-shared-pre (fn cps cret mdata a b)
   (let ((k (xa-be-leaf-ub-common-len a b 0)))
-    (cons k (xa-be-leaf-ub-replay-n (xa-be-leaf-rw-of-fn-ex fn cps cret (xa-be-leaf-md-bigs mdata)) a k))))
+    (cons k (xa-be-leaf-ub-replay-n (xa-be-leaf-rw-of-fn-ex fn cps cret
+              (list 'bigs-ro (xa-be-leaf-md-bigs mdata) (xa-be-leaf-md-ro mdata)
+                (has (xa-be-leaf-md-ro-vdm mdata) "__leaf_crc32c_t0"))) a k))))
 ;; Length of the common prefix of step lists a and b.
 (def xa-be-leaf-ub-common-len (a b k)
   (if (and (pairp a) (pairp b) (equal (car a) (car b))) (xa-be-leaf-ub-common-len (cdr a) (cdr b) (fx+ k 1)) k))
@@ -1315,7 +1549,7 @@
 ;; verifier or the replay rejects it, or 'bad when only the final attribute check fails. pre is the shared prefix
 ;; replay of `xa-be-leaf-ub-verify-fn-ref-from` (or nil).
 (def xa-be-leaf-unify-check (fn sr cps cret mdata pre)
-  (let ((vref (if (and sr (xa-be-leaf-ub-verify-air-p (nth 0 sr) t))
+  (let ((vref (if (and sr (xa-be-leaf-ub-verify-air-dm-p (nth 0 sr) (xa-be-leaf-md-ro-vdm mdata) t))
                 (xa-be-leaf-ub-verify-fn-ref-from fn (nth 0 sr) cps cret (nth 1 sr) mdata pre) nil)))
     (if (null vref)
       nil
