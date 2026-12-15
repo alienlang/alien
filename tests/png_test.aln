@@ -1157,27 +1157,48 @@
                          (fxand (fx* i 29) 255))
       (fx+ i 1) pn)))
 
+;; Fills an n-byte buffer with a deterministic non-constant gradient for 16-bit streaming filter verification.
+(def- fill-grad-u8! ((buf !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n)
+    buf
+    (fill-grad-u8! (u8-vec-set buf i (fxand (fx+ (fx* i 37) (fxshr i 7)) 255)) (fx+ i 1) n)))
+
 ;; Verifies single-pass streaming pal8 (filters 0..4, flush boundaries, tRNS RGBA, OOB reject) and 16-bit streaming.
 (def- test-streaming-pal8-and-16bit () -> bool
   (let* ((w 512) (h 300)
          (rows256 (mk-pal8-flt-rows w h 256 0 0 (strbuf-new (fx* h (fx+ w 1)))))
          (png-rgb (mk-pal8-png-raw w h 256 nil rows256))
          (png-rgba (mk-pal8-png-raw w h 256 t rows256))
+         (plte256-s (mk-pal-rgb (strbuf-new 768) 0 256))
+         (plte256-v (u8-vec-copy-str (u8-vec-make 768 0) 0 plte256-s))
+         (trns256-v (u8-vec-set (u8-vec-make 256 200) 0 0))
+         (sp256-rgb (pf/make-pngspec w h 8 3 0 3 8 'rgb plte256-v 256 nil (u8-vec-make 0 0) 0 0 0))
+         (sp256-rgba (pf/make-pngspec w h 8 3 0 4 8 'rgba plte256-v 256 t trns256-v 0 0 0))
          (rows16 (mk-pal8-flt-rows w h 16 0 0 (strbuf-new (fx* h (fx+ w 1)))))
          (png-rgba16 (mk-pal8-png-raw w h 16 t rows16))
          ;; Inject an OOB palette index (16 >= 16) on row 0 (ft=0) in pal8+tRNS streaming (>64 KiB) -> must Err!
          (rows-oob (cat (bytes-of (list 0 16) (strbuf-new 2)) (sub rows16 2 (len rows16))))
          (png-oob (mk-pal8-png-raw w h 16 t rows-oob))
-         ;; Also test 16-bit RGB streaming (>512 KiB: 320x300x6 = 576 KiB) round-trip.
-         (im16 (ok-img (img/image-make 320 300 3 16 (u8-vec-make (fx* 320 (fx* 300 6)) 42)) "mk16"))
+         ;; Also test non-constant 16-bit RGB (>512 KiB) & 16-bit RGBA (>512 KiB) streaming round-trips.
+         (im16 (ok-img (img/image-make 320 300 3 16 (fill-grad-u8! (u8-vec-make (fx* 320 (fx* 300 6)) 0) 0 (fx* 320 (fx* 300 6)))) "mk16"))
          (png16 (match (png/png-encode-opts im16 1 'adaptive) ((res/Ok s) s) ((res/Err e) (error e))))
+         (im16a (ok-img (img/image-make 320 240 4 16 (fill-grad-u8! (u8-vec-make (fx* 320 (fx* 240 8)) 0) 0 (fx* 320 (fx* 240 8)))) "mk16a"))
+         (png16a (match (png/png-encode-opts im16a 1 'adaptive) ((res/Ok s) s) ((res/Err e) (error e))))
          (ok-rgb (match (png/png-decode-image png-rgb)
                    ((res/Ok im)
-                    (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) 3)))
+                    (match (pf/png-decode-pixels-str sp256-rgb rows256)
+                      ((res/Ok sto)
+                       (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) 3)
+                            (u8-vec-eq-range (img/image-bytes im) 0 (vec-ref sto 0) 0 (fx* (fx* w h) 3))))
+                      ((res/Err _) nil)))
                    ((res/Err _) nil)))
          (ok-rgba (match (png/png-decode-image png-rgba)
                     ((res/Ok im)
-                     (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) 4)))
+                     (match (pf/png-decode-pixels-str sp256-rgba rows256)
+                       ((res/Ok sto)
+                        (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) 4)
+                             (u8-vec-eq-range (img/image-bytes im) 0 (vec-ref sto 0) 0 (fx* (fx* w h) 4))))
+                       ((res/Err _) nil)))
                     ((res/Err _) nil)))
          (ok-rgba16 (match (png/png-decode-image png-rgba16)
                       ((res/Ok im)
@@ -1193,8 +1214,11 @@
          (ok-oob (err-eq? (png/png-decode png-oob) "png: palette index out of range"))
          (ok-16 (match (png/png-decode-image png16)
                   ((res/Ok im) (img/image-equal? im im16))
-                  ((res/Err _) nil))))
-    (and ok-rgb ok-rgba ok-rgba16 ok-oob ok-16)))
+                  ((res/Err _) nil)))
+         (ok-16a (match (png/png-decode-image png16a)
+                   ((res/Ok im) (img/image-equal? im im16a))
+                   ((res/Err _) nil))))
+    (and ok-rgb ok-rgba ok-rgba16 ok-oob ok-16 ok-16a)))
 
 ;; Runs all png pure tests.
 (def main () -> str
