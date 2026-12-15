@@ -1833,7 +1833,53 @@
         0)
       (progn (print "R5_FLT15_OPT hw=0 (portable fallback)") 0))))
 
-;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40 NEON regressions + GC clone stress and returns hex digest.
+;; Runs flt=20 mode=0 (fused row recon, mb_w=2) with skip=1, is_i4, mode m, and has_top ht on high-contrast borders.
+(def- run-m2d-pred-row ((is-i4 i64) (m i64) (ht i64)) -> u8-vec
+  (let* (((d0 !u8-vec) (make-rand-u8-loop 0 2304 (fx+ 2400 (fx+ (fxshl is-i4 5) (fx+ (fxshl m 2) ht))) (u8-vec-make 2560 0)))
+         ;; Inject extreme 0/255 pixels in slot-1 bottom rows (Y row 31, U row 13, V row 16) to force TM_PRED <0 and >255 clamps!
+         ((d1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d0 992 0) 993 255) 1007 255) 1008 0))
+         ((d2 !u8-vec) (put-i64-le! (put-i64-le! (put-i64-le! d1 2304 0) 2320 255) 2328 0))
+         ((t0 !u8-vec) (u8-vec-make 1500 0))
+         ((t1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set t0 1457 1) 1458 is-i4) 1459 m) 1460 m))
+         ((t2 !u8-vec) (if (fx= is-i4 1) (u8-vec-fill t1 1460 16 m) t1))
+         ((t3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set t2 1477 1) 1478 is-i4) 1479 m) 1480 m))
+         ((t4 !u8-vec) (if (fx= is-i4 1) (u8-vec-fill t3 1480 16 m) t3)))
+    (u8-vec-png-unfilter-row 20 0 d2 ht "0123456789abcdef" 16 t4 0 2)))
+
+;; Verifies M2D NEON VP8 intra predictors (16x16/8x8 DC/TM/V/H + 4x4 B_DC/B_TM border & interior) and 16-bit sqdmulh VP8 fancy YUV8.
+(def- test-m2d-vp8-pred-yuv-parity () -> str (!io)
+  (let* ((r0 (run-m2d-pred-row 0 0 0))
+         (hw-on (fx= (u8-vec-u32-at r0 2360) 1))
+         (p-i16 (cat (u8->str r0) (cat (u8->str (run-m2d-pred-row 0 0 1))
+                 (cat (u8->str (run-m2d-pred-row 0 1 0)) (cat (u8->str (run-m2d-pred-row 0 1 1))
+                 (cat (u8->str (run-m2d-pred-row 0 2 0)) (cat (u8->str (run-m2d-pred-row 0 2 1))
+                 (cat (u8->str (run-m2d-pred-row 0 3 0)) (u8->str (run-m2d-pred-row 0 3 1))))))))))
+         (p-i4 (cat (u8->str (run-m2d-pred-row 1 0 0)) (cat (u8->str (run-m2d-pred-row 1 0 1))
+                (cat (u8->str (run-m2d-pred-row 1 1 0)) (u8->str (run-m2d-pred-row 1 1 1))))))
+         (pdig (sha256 (cat p-i16 p-i4)))
+         ;; VP8 fancy YUV420->RGBA32 (flt=10 bpp=15, fancy + nearest) on extreme (Y,U,V) corners (0/255 saturation in R/G/B!).
+         (w 36) (cw 18) (yst 36)
+         ((yp0 !u8-vec) (make-rand-u8-loop 0 (fx* 16 yst) 2501 (u8-vec-make (fx* 16 yst) 0)))
+         ((yp1 !u8-vec) (u8-vec-fill (u8-vec-fill (u8-vec-fill yp0 0 (fx* 4 yst) 255) (fx* 4 yst) (fx* 4 yst) 0)
+                                     (fx* 8 yst) (fx* 4 yst) 255))
+         ((uv0 !u8-vec) (make-rand-u8-loop 0 (fx* 20 cw) 2502 (u8-vec-make (fx* 20 cw) 0)))
+         ;; Set U rows (0..3) and V rows (10..13) to extreme 0 and 255 to exercise B sqadd saturation & R order!
+         ((uv1 !u8-vec) (u8-vec-fill (u8-vec-fill uv0 0 (fx* 4 cw) 255) (fx* 10 cw) (fx* 4 cw) 255))
+         ((uv2 !u8-vec) (u8-vec-fill (u8-vec-fill uv1 (fx* 4 cw) (fx* 2 cw) 0) (fx* 14 cw) (fx* 2 cw) 0))
+         (rv (fxor 0 (fxor (fxshl 16 8) (fxor 65536 (fxor 131072 (fxshl yst 24))))))
+         (rvn (fxor rv 262144))
+         (f1 (u8-vec-png-unfilter-row 10 15 (u8-vec-make (fx+ 128 (fx* 16 (fxshl w 2))) 165) 64 yp1 rv uv2 cw w))
+         (f3 (u8-vec-png-unfilter-row 10 15 (u8-vec-make (fx+ 128 (fx* 16 (fxshl w 2))) 165) 64 yp1 rvn uv2 cw w)))
+    (chk-canary f1 0 64 165 "m2d vp8f head")
+    (chk-canary f1 (fx+ 64 (fx* 16 (fxshl w 2))) (u8-vec-len f1) 165 "m2d vp8f tail")
+    (chk-canary f3 0 64 165 "m2d vp8n head")
+    (chk-canary f3 (fx+ 64 (fx* 16 (fxshl w 2))) (u8-vec-len f3) 165 "m2d vp8n tail")
+    (if hw-on
+      (print (cat "R5_M2D_VP8_PRED hw=1 " (to-hex-loop pdig 0 (len pdig) (strbuf-new 64))))
+      (print "R5_M2D_VP8_PRED hw=0 (portable fallback)"))
+    (sha256 (cat (u8->str f1) (u8->str f3)))))
+
+;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40/M2D NEON regressions + GC clone stress and returns hex digest.
 (def main () -> str (!io !try)
   (test-flt16-scaled-oob)
   (test-flt15-opt-modes)
@@ -1849,8 +1895,9 @@
          (d8 (test-media-dispatch-parity))
          (d9 (test-m1a-r5-parity))
          (d10 (test-flt19-scaled-parity))
+         (d11 (test-m2d-vp8-pred-yuv-parity))
          (gcs (test-gc-clone-loop 0 (make-rand-u8 4096 501) (make-rand-i32 1024 502)
                                   (i64-vec-make 160 12) (i64-vec-make 64 4) 0))
-         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 (str gcs))))
+         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 (str gcs))))
          (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (cat "MEDIA_R5_SIMD_OK " hex)))
