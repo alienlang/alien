@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2948,6 +2948,55 @@ function xavA64MovwHi(op, imm, hw) {
 }
 
 /**
+ * Exact signed 48-bit constant (`[-2^48, 2^48 - 1]`) written by `movz`/`movn` (`imm` in 0..65535, `hw` in 0..3),
+ * or nil when bits 48..63 are neither all-0 nor all-1 (preventing 61-bit `fxshl` wrap on `hw = 3`).
+ */
+/** @param {bigint} imm @param {bigint} hw @returns {(bigint | null)} */
+function xavA64MovwK48(op, imm, hw) {
+  if ((!((imm >= 0n) && (imm <= 65535n) && (hw >= 0n) && (hw <= 3n)))) {
+    return null;
+  } else {
+    const lo = xavA64MovwLo(op, imm, hw);
+    const hi = xavA64MovwHi(op, imm, hw);
+    if ((hi === 0n)) {
+      return lo;
+    } else if ((hi === 65535n)) {
+      return al_wrap((lo - 281474976710656n));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Exact signed 48-bit constant after `movk` (`imm` in 0..65535, `hw` in 0..3) onto prior `k48` value `old`, or nil
+ * when the resulting 64-bit word leaves `[-2^48, 2^48 - 1]` (preventing 61-bit `fxshl` wrap on `hw = 3`).
+ */
+/** @param {bigint} old @param {bigint} imm @param {bigint} hw @returns {(bigint | null)} */
+function xavA64MovkK48(old, imm, hw) {
+  if ((!(al_truthy(xavA64K48P(old)) && (imm >= 0n) && (imm <= 65535n) && (hw >= 0n) && (hw <= 3n)))) {
+    return null;
+  } else {
+    const lo0 = (old & 281474976710655n);
+    if ((hw <= 2n)) {
+      const sh = al_wrap((hw * 16n));
+      const lo = ((lo0 & (al_wrap((65535n << (sh & 63n))) ^ 281474976710655n)) | al_wrap((imm << (sh & 63n))));
+      if ((old < 0n)) {
+        return al_wrap((lo - 281474976710656n));
+      } else {
+        return lo;
+      }
+    } else if ((imm === 0n)) {
+      return lo0;
+    } else if ((imm === 65535n)) {
+      return al_wrap((lo0 - 281474976710656n));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
  * True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
  * tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
  */
@@ -3118,6 +3167,296 @@ function xavA64RmvTailErr(tgt, rmvM, retM, fnName, idx) {
     return "";
   } else {
     return (fnName + "@" + al_str(idx) + ": raw-mv function tail-transfers to target " + al_str(tgt) + " that does not return all required GPR lanes");
+  }
+}
+
+/** True when AIR-L operand `a` is a proven tagged fixnum for `l.select` (`(i 0)` or an SSA var already in `acc`). */
+// local
+/** @param {XaiStrSet} acc @returns {boolean} */
+function xavA64GcLselArmFixP(a, acc) {
+  return (
+    (pairp(a) && al_equal(xavAirId(head(a)), "i") && pairp(tail(a)) && al_equal(nth(1n, a), 0n))
+      ? true
+      : (() => {
+        const sn = xavAirId(a);
+        return (stringp(sn) && al_bool(acc.has(sn)));
+      })()
+  );
+}
+
+/** True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums. */
+/** @param {XaiStrSet} acc @returns {boolean} */
+function xavA64GcLselFixP(dst, rhs, acc) {
+  return (
+    pairp(dst)
+      ? (
+        pairp(tail(dst))
+          ? (
+            al_equal(xavAirId(nth(1n, dst)), "val")
+              ? (
+                pairp(rhs)
+                  ? (
+                    al_equal(xavAirId(head(rhs)), "l.select")
+                      ? (
+                        (xavListLen(rhs) === 4n)
+                          ? (
+                            al_truthy(xavA64GcLselArmFixP(nth(2n, rhs), acc))
+                              ? xavA64GcLselArmFixP(nth(3n, rhs), acc)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause. */
+// local
+/** @returns {boolean} */
+function xavA64GcAnyHandlerP(blks) {
+  if ((!pairp(blks))) {
+    return null;
+  } else if (al_truthy((() => {
+    const b = head(blks);
+    const body = (
+      (pairp(b) && al_equal(xavAirId(head(b)), "block") && (xavListLen(b) >= 4n))
+        ? tail(tail(tail(b)))
+        : null
+    );
+    return (
+      pairp(body)
+        ? (
+          pairp(head(body))
+            ? (
+              al_equal(xavAirId(head(head(body))), "attrs")
+                ? xavA64GcAttrsHasP(tail(head(body)), "handler")
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  })())) {
+    return true;
+  } else {
+    return xavA64GcAnyHandlerP(tail(blks));
+  }
+}
+
+/** Build `(values entry-name bmap pred-cnt)` across AIR-L `blks` (counting incoming terminator/operand edges per block). */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} bm @param {XaiStrIntMap} pc @returns {[unknown, ReadonlyMap<unknown, unknown>, XaiStrIntMap]} */
+function xavA64GcEntryCfg(blks, entry, bm, pc) {
+  if ((!pairp(blks))) {
+    return [entry, bm, pc];
+  } else {
+    const b = head(blks);
+    if ((pairp(b) && al_equal(xavAirId(head(b)), "block") && (xavListLen(b) >= 4n))) {
+      const bn = xavAirId(nth(1n, b));
+      const body = tail(tail(tail(b)));
+      const tm = xavA64GcLastElem(body);
+      const pc1 = xavA64GcIncRefs(xavA64GcBparamTermEdges(tm), pc);
+      return xavA64GcEntryCfg(tail(blks), ((entry === null) ? bn : entry), (stringp(bn) ? mapPut(bm, bn, b) : bm), pc1);
+    } else {
+      return xavA64GcEntryCfg(tail(blks), entry, bm, pc);
+    }
+  }
+}
+
+/** Increment incoming-edge counts in `pc` for each `(bname . args)` edge in `refs`. */
+// local
+/** @param {readonly unknown[]} refs @param {XaiStrIntMap} pc @returns {XaiStrIntMap} */
+function xavA64GcIncRefs(refs, pc) {
+  if ((refs === null)) {
+    return pc;
+  } else {
+    const bn = head(head(refs));
+    return xavA64GcIncRefs(tail(refs), (stringp(bn) ? mapPut(pc, bn, al_wrap((al_map_get_or(pc, bn, 0n) + 1n))) : pc));
+  }
+}
+
+/** True when block `bn` in `bm` is a pure trap block with zero instructions before `(trap ...)`. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} bm @param {string} bn @returns {boolean} */
+function xavA64GcPureTrapP(bm, bn) {
+  const b = al_map_get_or(bm, bn, null);
+  if ((!(pairp(b) && (xavListLen(b) >= 4n)))) {
+    return null;
+  } else {
+    const body0 = tail(tail(tail(b)));
+    const body = (
+      (pairp(body0) && pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs"))
+        ? tail(body0)
+        : body0
+    );
+    return (
+      pairp(body) &&
+      (
+        al_bool((tail(body) === null)) &&
+        (pairp(head(body)) && al_equal(xavAirId(head(head(body))), "trap"))
+      )
+    );
+  }
+}
+
+/** True when block body `insts` (excluding its terminator) contains no calls or catch-enter ops. */
+// local
+/** @returns {boolean} */
+function xavA64GcGuardBodyPureP(insts) {
+  if (((!pairp(insts)) || (tail(insts) === null))) {
+    return true;
+  } else {
+    const it = head(insts);
+    const rhs = ((pairp(it) && al_equal(xavAirId(head(it)), "=") && (xavListLen(it) >= 3n)) ? nth(2n, it) : it);
+    const op = (pairp(rhs) ? xavAirId(head(rhs)) : "");
+    if ((al_equal(op, "call") ||
+      al_equal(op, "call.u") ||
+      al_equal(op, "call.clo") ||
+      al_equal(op, "call.rt") ||
+      al_equal(op, "h.catch.enter") ||
+      al_equal(op, "l.catch.enter"))) {
+      return null;
+    } else {
+      return xavA64GcGuardBodyPureP(tail(insts));
+    }
+  }
+}
+
+/** Extract the plain block name of a zero-argument `br` target `ref` (`bname` or `(bname)`), else nil. */
+// local
+/** @returns {unknown} */
+function xavA64GcPlainBref(ref) {
+  if (pairp(ref)) {
+    if ((tail(ref) === null)) {
+      return xavAirId(head(ref));
+    } else {
+      return null;
+    }
+  } else {
+    return xavAirId(ref);
+  }
+}
+
+/** Match `(= (cond-nm b1) (want-op (l.and (l.val.bits V) (i 7)) (i 0)))` in `defs`, returning SSA var `V` or nil. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} defs @param {string} condNm @param {string} wantOp @returns {unknown} */
+function xavA64GcMatchFixGuard(defs, condNm, wantOp) {
+  const p1 = al_map_get_or(defs, condNm, null);
+  if ((!(pairp(p1) && al_equal(xavAirId(head(p1)), wantOp) && (xavListLen(p1) === 3n)))) {
+    return null;
+  } else {
+    const a1 = nth(1n, p1);
+    const a2 = nth(2n, p1);
+    const mnm = ((pairp(a2) && al_equal(xavAirId(head(a2)), "i") && al_equal(nth(1n, a2), 0n)) ? xavAirId(a1) : ((pairp(a1) && al_equal(xavAirId(head(a1)), "i") && al_equal(nth(1n, a1), 0n)) ? xavAirId(a2) : null));
+    const p2 = (stringp(mnm) ? al_map_get_or(defs, mnm, null) : null);
+    if ((!(pairp(p2) && al_equal(xavAirId(head(p2)), "l.and") && (xavListLen(p2) === 3n)))) {
+      return null;
+    } else {
+      const b1 = nth(1n, p2);
+      const b2 = nth(2n, p2);
+      const bnm = ((pairp(b2) && al_equal(xavAirId(head(b2)), "i") && al_equal(nth(1n, b2), 7n)) ? xavAirId(b1) : ((pairp(b1) && al_equal(xavAirId(head(b1)), "i") && al_equal(nth(1n, b1), 7n)) ? xavAirId(b2) : null));
+      const p3 = (stringp(bnm) ? al_map_get_or(defs, bnm, null) : null);
+      if ((pairp(p3) && al_equal(xavAirId(head(p3)), "l.val.bits") && (xavListLen(p3) === 2n))) {
+        return xavAirId(nth(1n, p3));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64GcBlkDefs(insts, m) {
+  if (((!pairp(insts)) || (tail(insts) === null))) {
+    return m;
+  } else {
+    const it = head(insts);
+    const m1 = (
+      (pairp(it) &&
+        al_equal(xavAirId(head(it)), "=") &&
+        (xavListLen(it) >= 3n) &&
+        pairp(nth(1n, it)) &&
+        (!(pairp(head(nth(1n, it))))))
+        ? (() => {
+          const dnm = xavAirId(head(nth(1n, it)));
+          if (stringp(dnm)) {
+            return mapPut(m, dnm, nth(2n, it));
+          } else {
+            return m;
+          }
+        })()
+        : m
+    );
+    return xavA64GcBlkDefs(tail(insts), m1);
+  }
+}
+
+/** Walk the straight-line single-predecessor entry trap-guard chain from `bn`, adding guarded fixnum vars to `acc`. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} bm @param {XaiStrIntMap} pc @param {XaiStrSet} vis @param {bigint} fuel @param {XaiStrSet} acc @returns {XaiStrSet} */
+function xavA64GcEntryGuardsLoop(bm, pc, bn, vis, fuel, acc) {
+  if (((fuel <= 0n) || (!stringp(bn)) || vis.has(bn) || (!bm.has(bn)))) {
+    return acc;
+  } else {
+    const b = (bm.get(bn) ?? null);
+    const body0 = tail(tail(tail(b)));
+    const body = (
+      (pairp(body0) && pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs"))
+        ? tail(body0)
+        : body0
+    );
+    const tm = xavA64GcLastElem(body);
+    if ((!(al_truthy(xavA64GcGuardBodyPureP(body)) &&
+      pairp(tm) &&
+      al_equal(xavAirId(head(tm)), "br") &&
+      (xavListLen(tm) === 4n)))) {
+      return acc;
+    } else {
+      const cn = xavAirId(nth(1n, tm));
+      const t0 = xavA64GcPlainBref(nth(2n, tm));
+      const t1 = xavA64GcPlainBref(nth(3n, tm));
+      const tr0 = (stringp(t0) ? xavA64GcPureTrapP(bm, t0) : null);
+      const tr1 = (stringp(t1) ? xavA64GcPureTrapP(bm, t1) : null);
+      const defs = (
+        (stringp(cn) && (al_truthy(tr0) || al_truthy(tr1)))
+          ? xavA64GcBlkDefs(body, new Map())
+          : new Map()
+      );
+      if ((al_truthy(tr1) && (!al_truthy(tr0)) && stringp(t0) && (al_map_get_or(pc, t0, 0n) === 1n))) {
+        const v = (stringp(cn) ? xavA64GcMatchFixGuard(defs, cn, "l.eq") : null);
+        return xavA64GcEntryGuardsLoop(bm, pc, t0, mapPut(vis, bn, true), al_wrap((fuel - 1n)), (stringp(v) ? mapPut(acc, v, true) : acc));
+      } else if ((al_truthy(tr0) && (!al_truthy(tr1)) && stringp(t1) && (al_map_get_or(pc, t1, 0n) === 1n))) {
+        const v = (stringp(cn) ? xavA64GcMatchFixGuard(defs, cn, "l.ne") : null);
+        return xavA64GcEntryGuardsLoop(bm, pc, t1, mapPut(vis, bn, true), al_wrap((fuel - 1n)), (stringp(v) ? mapPut(acc, v, true) : acc));
+      } else {
+        return acc;
+      }
+    }
+  }
+}
+
+/** Add entry-dominating fixnum trap-guard variables of AIR-L `blks` into `acc` (skipped when any `handler` block exists). */
+/** @param {XaiStrSet} acc @returns {XaiStrSet} */
+function xavA64GcEntryFixGuards(blks, acc) {
+  if (((!pairp(blks)) || al_truthy(xavA64GcAnyHandlerP(blks)))) {
+    return acc;
+  } else {
+    const [entry, bm, pc] = xavA64GcEntryCfg(blks, null, new Map(), new Map());
+    if ((stringp(entry) && (al_map_get_or(pc, entry, 0n) === 0n))) {
+      return xavA64GcEntryGuardsLoop(bm, pc, entry, new Map(), 16n, acc);
+    } else {
+      return acc;
+    }
   }
 }
 

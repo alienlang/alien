@@ -2008,7 +2008,11 @@ fn xav_a64_csp_entry_fix_names(af: Vec<Val>, eqv: HashMap<Val, Val>, bid: i64, f
                 let v = xav_a64_csp_fix_guard_var(b, cn, "l.ne");
                 xav_a64_csp_entry_fix_names(af, eqv, t1, al_wrap((fuel - 1)), (if stringp(v) { map_put(m, xav_a64_csp_root(eqv, v, 16), sym("tag0")) } else { m }))
             } else {
-                m
+                if (bid == 0) {
+                    xav_a64_csp_entry_fix_ptw(af, eqv, m)
+                } else {
+                    m
+                }
             }
         } else {
             m
@@ -2880,7 +2884,11 @@ fn xav_a64_csp_bad_sel_clob(o1: Vec<Val>, r0: Vec<Val>, v: Vec<Val>, cfg: Vec<Va
 fn xav_a64_csp_const_word(pi: Vec<Val>) -> Val {
     if ((nth(1, pi) == "h.const") && pairp(nth(2, pi))) {
         let arg = nth(0, nth(2, pi));
-        if (pairp(arg) && (xav_a64_csp_head(arg) == "i") && al_truthy(&(fixnump(nth(1, arg))))) {
+        if (pairp(arg) &&
+            (xav_a64_csp_head(arg) == "i") &&
+            al_truthy(&(fixnump(nth(1, arg)))) &&
+            (nth(1, arg) >= -35184372088832) &&
+            (nth(1, arg) <= 35184372088831)) {
             al_wrap((nth(1, arg) << 3))
         } else if arg.is_none() {
             7

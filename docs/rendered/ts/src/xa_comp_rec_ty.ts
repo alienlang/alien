@@ -5633,7 +5633,17 @@ function xaAirR2S3fCinsts(insts: readonly unknown[], i: bigint, n: bigint, b: bi
           })())) ? xaAirVOpArg1(nth(1n, das)) : null))
         : null
     );
-    const cv = (((bv === null) && (bv2 === null)) ? xaAirR2S3fCmpVar(op, as, defM, swM, m8M) : null);
+    const cv0 = (((bv === null) && (bv2 === null)) ? xaAirR2S3fCmpVar(op, as, defM, swM, m8M) : null);
+    const cv = (
+      ((!(cv0 === null)) &&
+        ((!al_truthy(isLh)) ||
+          al_truthy((() => {
+            const cdp = (defbM.get(cv0) ?? null);
+            return (pairp(cdp) && al_bool((!(head(cdp) === b))));
+          })())))
+        ? cv0
+        : null
+    );
     const tv = ((!(bv === null)) ? bv : ((!(bv2 === null)) ? bv2 : cv));
     const dp = ((tv === null) ? null : (defbM.get(tv) ?? null));
     const noS3 = (

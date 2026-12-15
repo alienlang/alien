@@ -4729,7 +4729,12 @@ func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
         }
     }())
     let f3 = ((xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != nil ? xaAirOptLO2Pre(f2) : xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))
-    return xaAirOptLO2PostPre((wasmP != nil ? f3 : xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f3))))
+    let f4 = xaAirOptLO2PostPre(f3)
+    if wasmP != nil {
+        return f4
+    } else {
+        return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f4))
+    }
 }
 
 func xaAirOptLFn(_ fn0: Any?) -> Any? {

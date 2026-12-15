@@ -2845,7 +2845,7 @@ func xavA64BlkRegSrc(_ imap: [Any], _ i: Int64, _ r: Int64, _ rem: Int64, _ want
         } else if (wantLbl && op == "adr-lbl" && stringp(xavI2(ins))) {
             return xavI2(ins)
         } else if (!wantLbl && op == "movz" && fixnump(xavI2(ins)) != nil && fixnump(xavI3(ins)) != nil) {
-            return xavI2(ins) << (16 * xavI3(ins))
+            return xavA64MovwK48("movz", xavI2(ins), xavI3(ins))
         } else {
             return nil
         }

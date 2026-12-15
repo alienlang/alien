@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 252 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -558,6 +558,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_leaf_iv_list_max(auto xs);
 [[nodiscard]] AlVal xa_be_leaf_iv_list_ext(auto xs, auto acc, auto max_p);
 [[nodiscard]] AlVal xa_be_leaf_iv_list_min(auto xs);
+[[nodiscard]] AlVal xa_be_leaf_iv_shl3_facts(auto cfg, auto b, auto lp, auto cont, auto m);
+[[nodiscard]] AlVal xa_be_leaf_iv_shl3_insts(auto cfg, auto insts, auto i, auto n, auto xk, auto av8, auto m);
 [[nodiscard]] AlVal xa_be_leaf_iv_pcontribs(auto st, auto b, auto rs, auto j, auto ps);
 [[nodiscard]] AlVal xa_be_leaf_iv_gvals(auto st, auto b, auto ents, auto env, auto ps, auto lp, auto fr, auto gl, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_iv_gfacts(auto cfg, auto gs, auto m);
@@ -5072,7 +5074,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto coff0 = al_get(lp, "coff");
   const auto coff = al_if(al_is_int(coff0), [&]() { return coff0; }, [&]() { return int64_t{0}; });
   const auto zs = xa_be_leaf_iv_steps_z8_p(steps);
-  const auto zx = al_and(xa_be_leaf_iv_z(eh), [&]() -> AlVal { return zs; });
+  const auto zx = al_and(
+    (!al_truthy(shl3)),
+    [&]() -> AlVal {
+      return al_and(xa_be_leaf_iv_z(eh), [&]() -> AlVal { return zs; });
+    }
+  );
   const auto zb = xa_be_leaf_iv_z(bv);
   const auto ilo = xa_be_leaf_iv_lo(eh);
   const auto ihi = xa_be_leaf_iv_hi(eh);
@@ -5268,8 +5275,86 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto gs = al_if(al_truthy(fr), [&]() { return xa_be_leaf_iv_gvals(st, b, ents, env, ps, lp, fr, al_get(lp, "g"), nullptr); }, [&]() { return nullptr; });
   return al_list(
     xa_be_leaf_iv_plist(st, b, frs, ents, ps, ps, int64_t{0}, lp, fr, gs, nullptr),
-    al_if(al_truthy(fr), [&]() { return al_cons(al_get(lp, "slot"), al_if(al_truthy(al_nth(int64_t{2}, fr)), [&]() { return al_sym("bot"); }, [&]() { return xa_be_leaf_iv_gfacts(cfg, gs, al_put(AlMap{}, al_get(lp, "xk"), al_nth(int64_t{1}, fr))); })); }, [&]() { return nullptr; })
+    [&]() -> AlVal {
+      if (al_truthy(fr)) {
+        return al_cons(al_get(lp, "slot"), [&]() -> AlVal {
+          if (al_truthy(al_nth(int64_t{2}, fr))) {
+            return al_sym("bot");
+          } else {
+            return xa_be_leaf_iv_gfacts(
+              cfg,
+              gs,
+              xa_be_leaf_iv_shl3_facts(
+                cfg,
+                b,
+                lp,
+                al_nth(int64_t{1}, fr),
+                al_put(AlMap{}, al_get(lp, "xk"), al_nth(int64_t{1}, fr))
+              )
+            );
+          }
+        }());
+      } else {
+        return nullptr;
+      }
+    }()
   );
+}
+
+/// Propagate exact 8x continuation-edge bounds onto any header-defined `i64` `(l.shl xk (i 3))` when rule (f)
+/// proved `shl3` overflow-free (`smin <= 8 * cont-lo <= 8 * cont-hi <= smax`).
+// local
+[[nodiscard]] AlVal xa_be_leaf_iv_shl3_facts(auto cfg, auto b, auto lp, auto cont, auto m) {
+  if (!(al_truthy(al_get(lp, "shl3")) && al_is_vec(cont))) {
+    return m;
+  } else {
+    const auto lo8 = (int64_t{8} * xa_be_leaf_iv_lo(cont));
+    const auto hi8 = (int64_t{8} * xa_be_leaf_iv_hi(cont));
+    if ((lo8 < xa_be_leaf_iv_smin()) || (hi8 > xa_be_leaf_iv_smax())) {
+      return m;
+    } else {
+      const auto insts = xa_air_blk_insts(xa_air_v_blk_at(al_get(cfg, "blks"), b));
+      const auto av8 = xa_be_leaf_iv_sv(true, lo8, hi8, true);
+      return xa_be_leaf_iv_shl3_insts(
+        cfg,
+        insts,
+        int64_t{0},
+        xa_air_v_ninsts(insts),
+        al_get(lp, "xk"),
+        av8,
+        m
+      );
+    }
+  }
+}
+
+/// Scan header instructions `insts[i..n)` for `(l.shl xk (i 3))` definitions to refine on the continuation edge.
+// local
+[[nodiscard]] AlVal xa_be_leaf_iv_shl3_insts(auto cfg, auto insts, auto i, auto n, auto xk, auto av8, auto m) {
+  if (i >= n) {
+    return m;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto as = xa_air_inst_args(ins);
+    const auto m1 = [&]() -> AlVal {
+      if (al_equal(al_str(xa_air_inst_op(ins)), "l.shl") &&
+        al_is_pair(ds) &&
+        al_is_null(al_tail(ds)) &&
+        al_equal(al_str(xa_air_v_param_type(al_head(ds))), "i64") &&
+        al_is_pair(as) &&
+        al_is_pair(al_tail(as)) &&
+        al_is_pair(al_head(as)) &&
+        al_eq(al_head(al_head(as)), al_sym("var")) &&
+        al_equal(xa_be_leaf_iv_ckey(cfg, al_nth(int64_t{1}, al_head(as))), xk) &&
+        al_equal(xa_be_leaf_iv_shcnt(al_nth(int64_t{1}, as)), int64_t{3})) {
+        return al_put(m, xa_be_leaf_iv_ckey(cfg, xa_air_v_dst_name(al_head(ds))), av8);
+      } else {
+        return m;
+      }
+    }();
+    return xa_be_leaf_iv_shl3_insts(cfg, insts, al_fx_add(i, int64_t{1}), n, xk, av8, m1);
+  }
 }
 
 /// Contributions at parameter j of block b from refs rs, plus the synthetic entry edge when b is the entry block.

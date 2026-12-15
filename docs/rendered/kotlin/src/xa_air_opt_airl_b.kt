@@ -5259,7 +5259,12 @@ fun xaAirOptLFnPre(fn0: Any?): Any? {
         }
     }
     val f3 = if ((xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != null) xaAirOptLO2Pre(f2) else xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))
-    return xaAirOptLO2PostPre(if (wasmP != null) f3 else xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f3)))
+    val f4 = xaAirOptLO2PostPre(f3)
+    if (wasmP != null) {
+        return f4
+    } else {
+        return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f4))
+    }
 }
 
 fun xaAirOptLFn(fn0: Any?): Any? {

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_t2_a64_air_maps/2, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_fs_priv_op_p/1, xav_a64_chk_d4a_op/5, xav_a64_check_unpriv_d4a_fns/1, xav_a64_staged_window_err/6, xav_a64_clo_disp_ok_p/2, xav_a64_sink_err/6, xav_a64_cd_own_spill_p/2, xav_a64_check_ptr_escape/6, xav_a64_cd_stp_pre_p/1, xav_a64_check_store/7, xav_a64_step_cd/4, xav_a64_inst_policy_err/9, xav_a64_exit_ptr_err/3, xav_a64_build_mv_pub_set/2, xav_a64_fn_reads_mv_p/3, xav_a64_flags_merge/3, xav_a64_build_mv_sets/2, xav_a64_step_mv_flags/6, xav_a64_mir_fail_msg/5, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_unwind_len/3, xav_a64_catch_tail_err/4, xav_a64_rmv_tail_err/5]).
+-export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_t2_a64_air_maps/2, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_fs_priv_op_p/1, xav_a64_chk_d4a_op/5, xav_a64_check_unpriv_d4a_fns/1, xav_a64_staged_window_err/6, xav_a64_clo_disp_ok_p/2, xav_a64_sink_err/6, xav_a64_cd_own_spill_p/2, xav_a64_check_ptr_escape/6, xav_a64_cd_stp_pre_p/1, xav_a64_check_store/7, xav_a64_step_cd/4, xav_a64_inst_policy_err/9, xav_a64_exit_ptr_err/3, xav_a64_build_mv_pub_set/2, xav_a64_fn_reads_mv_p/3, xav_a64_flags_merge/3, xav_a64_build_mv_sets/2, xav_a64_step_mv_flags/6, xav_a64_mir_fail_msg/5, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_movw_k48/3, xav_a64_movk_k48/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_unwind_len/3, xav_a64_catch_tail_err/4, xav_a64_rmv_tail_err/5, xav_a64_gc_lsel_fix_p/3, xav_a64_gc_entry_fix_guards/2]).
 
 %% True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 %% `crec-m`).
@@ -2419,6 +2419,53 @@ xav_a64_movw_hi(Op, Imm, Hw) ->
         false -> W
     end.
 
+%% Exact signed 48-bit constant (`[-2^48, 2^48 - 1]`) written by `movz`/`movn` (`imm` in 0..65535, `hw` in 0..3),
+%% or nil when bits 48..63 are neither all-0 nor all-1 (preventing 61-bit `fxshl` wrap on `hw = 3`).
+% -spec xav_a64_movw_k48(any(), integer(), integer()) -> integer() | nil.
+xav_a64_movw_k48(Op, Imm, Hw) ->
+    case (not ((Imm >= 0) andalso (Imm =< 65535) andalso (Hw >= 0) andalso (Hw =< 3))) of
+        true -> nil;
+        false ->
+            Lo = xav_a64_movw_lo(Op, Imm, Hw),
+            Hi = xav_a64_movw_hi(Op, Imm, Hw),
+            case (Hi =:= 0) of
+                true -> Lo;
+                false -> case (Hi =:= 65535) of
+                    true -> al_wrap((Lo - 281474976710656));
+                    false -> nil
+                end
+            end
+    end.
+
+%% Exact signed 48-bit constant after `movk` (`imm` in 0..65535, `hw` in 0..3) onto prior `k48` value `old`, or nil
+%% when the resulting 64-bit word leaves `[-2^48, 2^48 - 1]` (preventing 61-bit `fxshl` wrap on `hw = 3`).
+% -spec xav_a64_movk_k48(integer(), integer(), integer()) -> integer() | nil.
+xav_a64_movk_k48(Old, Imm, Hw) ->
+    case (not (al_truthy(xav_a64_k48_p(Old)) andalso
+        (Imm >= 0) andalso
+        (Imm =< 65535) andalso
+        (Hw >= 0) andalso
+        (Hw =< 3))) of
+        true -> nil;
+        false ->
+            Lo0 = (Old band 281474976710655),
+            case (Hw =< 2) of
+                true -> Sh = al_wrap((Hw * 16)),
+                Lo = ((Lo0 band (al_wrap((65535 bsl (Sh band 63))) bxor 281474976710655)) bor al_wrap((Imm bsl (Sh band 63)))),
+                case (Old < 0) of
+                    true -> al_wrap((Lo - 281474976710656));
+                    false -> Lo
+                end;
+                false -> case (Imm =:= 0) of
+                    true -> Lo0;
+                    false -> case (Imm =:= 65535) of
+                        true -> al_wrap((Lo0 - 281474976710656));
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
 %% True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
 %% tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
 % local
@@ -2587,6 +2634,371 @@ xav_a64_rmv_tail_err(Tgt, RmvM, RetM, FnName, Idx) ->
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": raw-mv function tail-transfers to target " ++ al_str(Tgt) ++ " that does not return all required GPR lanes")
         end
+    end.
+
+%% True when AIR-L operand `a` is a proven tagged fixnum for `l.select` (`(i 0)` or an SSA var already in `acc`).
+% local
+% -spec xav_a64_gc_lsel_arm_fix_p(any(), xai_str_set()) -> boolean().
+xav_a64_gc_lsel_arm_fix_p(A, Acc) ->
+    case ((is_list(A) andalso A =/= []) andalso
+        (xav_air_id(al_car(A)) =:= "i") andalso
+        al_pairp(al_cdr(A)) andalso
+        (al_nth(1, A) =:= 0)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Sn = xav_air_id(A),
+                (is_list(Sn) andalso maps:is_key(Sn, Acc))
+            end
+    end.
+
+%% True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums.
+% -spec xav_a64_gc_lsel_fix_p(any(), any(), xai_str_set()) -> boolean().
+xav_a64_gc_lsel_fix_p(Dst, Rhs, Acc) ->
+    case (is_list(Dst) andalso Dst =/= []) of
+        true ->
+            case al_pairp(al_cdr(Dst)) of
+                true ->
+                    case (xav_air_id(al_nth(1, Dst)) =:= "val") of
+                        true ->
+                            case (is_list(Rhs) andalso Rhs =/= []) of
+                                true ->
+                                    case (xav_air_id(al_car(Rhs)) =:= "l.select") of
+                                        true ->
+                                            case (xav_list_len(Rhs) =:= 4) of
+                                                true ->
+                                                    case al_truthy(xav_a64_gc_lsel_arm_fix_p(al_nth(2, Rhs), Acc)) of
+                                                        true ->
+                                                            xav_a64_gc_lsel_arm_fix_p(al_nth(3, Rhs), Acc);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause.
+% local
+% -spec xav_a64_gc_any_handler_p(any()) -> boolean().
+xav_a64_gc_any_handler_p(Blks) ->
+    case (not (is_list(Blks) andalso Blks =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            B = al_car(Blks),
+            Body = case ((is_list(B) andalso B =/= []) andalso
+                (xav_air_id(al_car(B)) =:= "block") andalso
+                (xav_list_len(B) >= 4)) of
+                true -> al_cdr(al_cdr(al_cdr(B)));
+                false -> nil
+            end,
+            case (is_list(Body) andalso Body =/= []) of
+                true ->
+                    case al_pairp(al_car(Body)) of
+                        true ->
+                            case (xav_air_id(al_car(al_car(Body))) =:= "attrs") of
+                                true ->
+                                    xav_a64_gc_attrs_has_p(al_cdr(al_car(Body)), "handler");
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xav_a64_gc_any_handler_p(al_cdr(Blks))
+        end
+    end.
+
+%% Build `(values entry-name bmap pred-cnt)` across AIR-L `blks` (counting incoming terminator/operand edges per block).
+% local
+% -spec xav_a64_gc_entry_cfg(any(), any(), map(), xai_str_int_map()) -> {any(), map(), xai_str_int_map()}.
+xav_a64_gc_entry_cfg(Blks, Entry, Bm, Pc) ->
+    case (not (is_list(Blks) andalso Blks =/= [])) of
+        true -> {values, Entry, Bm, Pc};
+        false ->
+            B = al_car(Blks),
+            case ((is_list(B) andalso B =/= []) andalso
+                (xav_air_id(al_car(B)) =:= "block") andalso
+                (xav_list_len(B) >= 4)) of
+                true ->
+                    Bn = xav_air_id(al_nth(1, B)),
+                    Body = al_cdr(al_cdr(al_cdr(B))),
+                    Tm = xav_a64_gc_last_elem(Body),
+                    Pc1 = xav_a64_gc_inc_refs(xav_a64_gc_bparam_term_edges(Tm), Pc),
+                    xav_a64_gc_entry_cfg(
+                        al_cdr(Blks),
+                        case (Entry =:= nil orelse Entry =:= []) of
+                            true -> Bn;
+                            false -> Entry
+                        end,
+                        case is_list(Bn) of
+                            true -> al_put(Bm, Bn, B);
+                            false -> Bm
+                        end,
+                        Pc1
+                    );
+                false -> xav_a64_gc_entry_cfg(al_cdr(Blks), Entry, Bm, Pc)
+            end
+    end.
+
+%% Increment incoming-edge counts in `pc` for each `(bname . args)` edge in `refs`.
+% local
+% -spec xav_a64_gc_inc_refs(list(), xai_str_int_map()) -> xai_str_int_map().
+xav_a64_gc_inc_refs(Refs, Pc) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> Pc;
+        false ->
+            Bn = al_car(al_car(Refs)),
+            xav_a64_gc_inc_refs(
+                al_cdr(Refs),
+                case is_list(Bn) of
+                    true -> al_put(Pc, Bn, al_wrap((al_map_get_or(Pc, Bn, 0) + 1)));
+                    false -> Pc
+                end
+            )
+    end.
+
+%% True when block `bn` in `bm` is a pure trap block with zero instructions before `(trap ...)`.
+% local
+% -spec xav_a64_gc_pure_trap_p(map(), string()) -> boolean().
+xav_a64_gc_pure_trap_p(Bm, Bn) ->
+    B = al_map_get_or(Bm, Bn, nil),
+    case (not ((is_list(B) andalso B =/= []) andalso (xav_list_len(B) >= 4))) of
+        true -> nil;
+        false ->
+            Body0 = al_cdr(al_cdr(al_cdr(B))),
+            Body = case ((is_list(Body0) andalso Body0 =/= []) andalso
+                al_pairp(al_car(Body0)) andalso
+                (xav_air_id(al_car(al_car(Body0))) =:= "attrs")) of
+                true -> al_cdr(Body0);
+                false -> Body0
+            end,
+            ((is_list(Body) andalso Body =/= []) andalso
+                al_null(al_cdr(Body)) andalso
+                al_pairp(al_car(Body)) andalso
+                (xav_air_id(al_car(al_car(Body))) =:= "trap"))
+    end.
+
+%% True when block body `insts` (excluding its terminator) contains no calls or catch-enter ops.
+% local
+% -spec xav_a64_gc_guard_body_pure_p(any()) -> boolean().
+xav_a64_gc_guard_body_pure_p(Insts) ->
+    case ((not (is_list(Insts) andalso Insts =/= [])) orelse al_null(al_cdr(Insts))) of
+        true -> true;
+        false -> It = al_car(Insts),
+        Rhs = case ((is_list(It) andalso It =/= []) andalso
+            (xav_air_id(al_car(It)) =:= "=") andalso
+            (xav_list_len(It) >= 3)) of
+            true -> al_nth(2, It);
+            false -> It
+        end,
+        Op = case (is_list(Rhs) andalso Rhs =/= []) of
+            true -> xav_air_id(al_car(Rhs));
+            false -> ""
+        end,
+        case ((Op =:= "call") orelse
+            (Op =:= "call.u") orelse
+            (Op =:= "call.clo") orelse
+            (Op =:= "call.rt") orelse
+            (Op =:= "h.catch.enter") orelse
+            (Op =:= "l.catch.enter")) of
+            true -> nil;
+            false -> xav_a64_gc_guard_body_pure_p(al_cdr(Insts))
+        end
+    end.
+
+%% Extract the plain block name of a zero-argument `br` target `ref` (`bname` or `(bname)`), else nil.
+% local
+% -spec xav_a64_gc_plain_bref(any()) -> any().
+xav_a64_gc_plain_bref(Ref) ->
+    case (is_list(Ref) andalso Ref =/= []) of
+        true -> case al_null(al_cdr(Ref)) of
+            true -> xav_air_id(al_car(Ref));
+            false -> nil
+        end;
+        false -> xav_air_id(Ref)
+    end.
+
+%% Match `(= (cond-nm b1) (want-op (l.and (l.val.bits V) (i 7)) (i 0)))` in `defs`, returning SSA var `V` or nil.
+% local
+% -spec xav_a64_gc_match_fix_guard(map(), string(), string()) -> any().
+xav_a64_gc_match_fix_guard(Defs, CondNm, WantOp) ->
+    P1 = al_map_get_or(Defs, CondNm, nil),
+    case (not ((is_list(P1) andalso P1 =/= []) andalso
+        (xav_air_id(al_car(P1)) =:= WantOp) andalso
+        (xav_list_len(P1) =:= 3))) of
+        true -> nil;
+        false ->
+            A1 = al_nth(1, P1),
+            A2 = al_nth(2, P1),
+            Mnm = case ((is_list(A2) andalso A2 =/= []) andalso
+                (xav_air_id(al_car(A2)) =:= "i") andalso
+                (al_nth(1, A2) =:= 0)) of
+                true -> xav_air_id(A1);
+                false -> case ((is_list(A1) andalso A1 =/= []) andalso
+                    (xav_air_id(al_car(A1)) =:= "i") andalso
+                    (al_nth(1, A1) =:= 0)) of
+                    true -> xav_air_id(A2);
+                    false -> nil
+                end
+            end,
+            P2 = case is_list(Mnm) of
+                true -> al_map_get_or(Defs, Mnm, nil);
+                false -> nil
+            end,
+            case (not ((is_list(P2) andalso P2 =/= []) andalso
+                (xav_air_id(al_car(P2)) =:= "l.and") andalso
+                (xav_list_len(P2) =:= 3))) of
+                true -> nil;
+                false ->
+                    B1 = al_nth(1, P2),
+                    B2 = al_nth(2, P2),
+                    Bnm = case ((is_list(B2) andalso B2 =/= []) andalso
+                        (xav_air_id(al_car(B2)) =:= "i") andalso
+                        (al_nth(1, B2) =:= 7)) of
+                        true -> xav_air_id(B1);
+                        false -> case ((is_list(B1) andalso B1 =/= []) andalso
+                            (xav_air_id(al_car(B1)) =:= "i") andalso
+                            (al_nth(1, B1) =:= 7)) of
+                            true -> xav_air_id(B2);
+                            false -> nil
+                        end
+                    end,
+                    P3 = case is_list(Bnm) of
+                        true -> al_map_get_or(Defs, Bnm, nil);
+                        false -> nil
+                    end,
+                    case ((is_list(P3) andalso P3 =/= []) andalso
+                        (xav_air_id(al_car(P3)) =:= "l.val.bits") andalso
+                        (xav_list_len(P3) =:= 2)) of
+                        true -> xav_air_id(al_nth(1, P3));
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`.
+% local
+% -spec xav_a64_gc_blk_defs(any(), map()) -> map().
+xav_a64_gc_blk_defs(Insts, M) ->
+    case ((not (is_list(Insts) andalso Insts =/= [])) orelse al_null(al_cdr(Insts))) of
+        true -> M;
+        false ->
+            It = al_car(Insts),
+            M1 = case ((is_list(It) andalso It =/= []) andalso
+                (xav_air_id(al_car(It)) =:= "=") andalso
+                (xav_list_len(It) >= 3) andalso
+                al_pairp(al_nth(1, It)) andalso
+                (not al_pairp(al_car(al_nth(1, It))))) of
+                true ->
+                    Dnm = xav_air_id(al_car(al_nth(1, It))),
+                    case is_list(Dnm) of
+                        true -> al_put(M, Dnm, al_nth(2, It));
+                        false -> M
+                    end;
+                false -> M
+            end,
+            xav_a64_gc_blk_defs(al_cdr(Insts), M1)
+    end.
+
+%% Walk the straight-line single-predecessor entry trap-guard chain from `bn`, adding guarded fixnum vars to `acc`.
+% local
+% -spec xav_a64_gc_entry_guards_loop(map(), xai_str_int_map(), any(), xai_str_set(), integer(), xai_str_set()) -> xai_str_set().
+xav_a64_gc_entry_guards_loop(Bm, Pc, Bn, Vis, Fuel, Acc) ->
+    case ((Fuel =< 0) orelse
+        (not is_list(Bn)) orelse
+        maps:is_key(Bn, Vis) orelse
+        (not maps:is_key(Bn, Bm))) of
+        true -> Acc;
+        false ->
+            B = maps:get(Bn, Bm, nil),
+            Body0 = al_cdr(al_cdr(al_cdr(B))),
+            Body = case ((is_list(Body0) andalso Body0 =/= []) andalso
+                al_pairp(al_car(Body0)) andalso
+                (xav_air_id(al_car(al_car(Body0))) =:= "attrs")) of
+                true -> al_cdr(Body0);
+                false -> Body0
+            end,
+            Tm = xav_a64_gc_last_elem(Body),
+            case (not (al_truthy(xav_a64_gc_guard_body_pure_p(Body)) andalso
+                (is_list(Tm) andalso Tm =/= []) andalso
+                (xav_air_id(al_car(Tm)) =:= "br") andalso
+                (xav_list_len(Tm) =:= 4))) of
+                true -> Acc;
+                false ->
+                    Cn = xav_air_id(al_nth(1, Tm)),
+                    T0 = xav_a64_gc_plain_bref(al_nth(2, Tm)),
+                    T1 = xav_a64_gc_plain_bref(al_nth(3, Tm)),
+                    Tr0 = case is_list(T0) of true -> xav_a64_gc_pure_trap_p(Bm, T0); false -> nil end,
+                    Tr1 = case is_list(T1) of true -> xav_a64_gc_pure_trap_p(Bm, T1); false -> nil end,
+                    Defs = case (is_list(Cn) andalso (al_truthy(Tr0) orelse al_truthy(Tr1))) of
+                        true -> xav_a64_gc_blk_defs(Body, #{});
+                        false -> #{}
+                    end,
+                    case (al_truthy(Tr1) andalso
+                        (not al_truthy(Tr0)) andalso
+                        is_list(T0) andalso
+                        (al_map_get_or(Pc, T0, 0) =:= 1)) of
+                        true -> V = case is_list(Cn) of
+                            true -> xav_a64_gc_match_fix_guard(Defs, Cn, "l.eq");
+                            false -> nil
+                        end,
+                        xav_a64_gc_entry_guards_loop(
+                            Bm,
+                            Pc,
+                            T0,
+                            al_put(Vis, Bn, true),
+                            al_wrap((Fuel - 1)),
+                            case is_list(V) of
+                                true -> al_put(Acc, V, true);
+                                false -> Acc
+                            end
+                        );
+                        false -> case (al_truthy(Tr0) andalso
+                            (not al_truthy(Tr1)) andalso
+                            is_list(T1) andalso
+                            (al_map_get_or(Pc, T1, 0) =:= 1)) of
+                            true -> V_1 = case is_list(Cn) of
+                                true -> xav_a64_gc_match_fix_guard(Defs, Cn, "l.ne");
+                                false -> nil
+                            end,
+                            xav_a64_gc_entry_guards_loop(
+                                Bm,
+                                Pc,
+                                T1,
+                                al_put(Vis, Bn, true),
+                                al_wrap((Fuel - 1)),
+                                case is_list(V_1) of
+                                    true -> al_put(Acc, V_1, true);
+                                    false -> Acc
+                                end
+                            );
+                            false -> Acc
+                        end
+                    end
+            end
+    end.
+
+%% Add entry-dominating fixnum trap-guard variables of AIR-L `blks` into `acc` (skipped when any `handler` block exists).
+% -spec xav_a64_gc_entry_fix_guards(any(), xai_str_set()) -> xai_str_set().
+xav_a64_gc_entry_fix_guards(Blks, Acc) ->
+    case ((not (is_list(Blks) andalso Blks =/= [])) orelse al_truthy(xav_a64_gc_any_handler_p(Blks))) of
+        true -> Acc;
+        false ->
+            {values, Entry, Bm, Pc} = xav_a64_gc_entry_cfg(Blks, nil, #{}, #{}),
+            case (is_list(Entry) andalso (al_map_get_or(Pc, Entry, 0) =:= 0)) of
+                true -> xav_a64_gc_entry_guards_loop(Bm, Pc, Entry, #{}, 16, Acc);
+                false -> Acc
+            end
     end.
 
 %% Alien semantics helpers

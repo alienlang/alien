@@ -1870,7 +1870,11 @@ private func xavA64CspEntryFixNames(_ af: [Any], _ eqv: [AnyHashable: Any], _ bi
                     (stringp(v) ? m.merging([xavA64CspRoot(eqv, v, 16): "tag0"]) { _, new in new } : m)
                 )
             } else {
-                return m
+                if bid == 0 {
+                    return xavA64CspEntryFixPtw(af, eqv, m)
+                } else {
+                    return m
+                }
             }
         } else {
             return m
@@ -2643,7 +2647,11 @@ private func xavA64CspBadSelClob(_ o1: [Any], _ r0: [Any], _ v: [Any], _ cfg: [A
 private func xavA64CspConstWord(_ pi: [Any]) -> Any {
     if (nth(1, pi) == "h.const" && pairp(nth(2, pi))) {
         let arg = nth(0, nth(2, pi))
-        if (pairp(arg) && xavA64CspHead(arg) == "i" && (fixnump(nth(1, arg))) != nil) {
+        if (pairp(arg) &&
+            xavA64CspHead(arg) == "i" &&
+            (fixnump(nth(1, arg))) != nil &&
+            nth(1, arg) >= -35184372088832 &&
+            nth(1, arg) <= 35184372088831) {
             return nth(1, arg) << 3
         } else if arg == nil {
             return 7
