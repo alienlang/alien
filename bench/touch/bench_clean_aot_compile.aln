@@ -1,0 +1,1642 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/bench_clean_aot_compile.aln -- Reproducible cold-process
+;;; clean AOT compile-time (wall + Linux perf stat instructions:u) and
+;;; stripped real-app binary size (raw + .text + gzip-9, excluding demo
+;;; assets) benchmark comparing:
+;;;   1. Alien Direct ARM64 AOT (.aln -> arm64 .o, plus linked AOT-only
+;;;      iOS UIKit arm64 Mach-O at -O1 debug and -O2/-Os release on
+;;;      Apple Silicon macOS with 0 VM/reload symbols verified pre-strip)
+;;;   2. Swift 6 (swiftc -Onone debug, -O release, -Osize release) on both
+;;;      generated SwiftUI and handwritten PulseFeedApp.swift
+;;;   3. Kotlin (kotlinc + Android d8 --debug/--release, plus Android SDK 35
+;;;      Gradle --no-daemon --no-build-cache assembleDebug / assembleRelease
+;;;      with R8 on generated and handwritten Compose activities)
+;;;   4. C11 lowered (clang -O0 debug and -O2 AOT-only release, both
+;;;      app+prebuilt-lib and full from-scratch engine+app)
+;;; across AlienPic, PulseFeed, and w1..w5.
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln \
+;;;       --mode linux|linux-perf|linux-gradle|macos-ios --out FILE \
+;;;       [--work DIR] [--bin-dir DIR] [--workload ID] [--quick] [--skip-gradle]
+
+(import sh :as sh)
+
+;; Record describing one AlienTouch workload to compile.
+(struct Workload
+  (id str)
+  (app-name str)
+  (pkg-slug str)
+  (src-path str))
+
+;; CLI options parsed from argv.
+(struct CliOpts
+  (mode str)
+  (out-path str)
+  (work-dir str)
+  (bin-dir str)
+  (workload-filter str)
+  (quick bool)
+  (skip-gradle bool))
+
+;; Wall-time summary statistics (microseconds) plus raw and gzip-9 artifact sizes in bytes.
+(struct BenchStat
+  (runs i64)
+  (warmup i64)
+  (median-us i64)
+  (p95-us i64)
+  (min-us i64)
+  (iqr-us i64)
+  (bytes i64)
+  (gzip9-bytes i64))
+
+;; Stripped binary or object code-size breakdown (bytes, excluding demo assets).
+(struct SizeInfo
+  (raw-bytes i64)
+  (text-bytes i64)
+  (gzip9-bytes i64))
+
+;; Retired user-space instruction statistics from Linux perf stat -e instructions:u.
+(struct PerfStat
+  (runs i64)
+  (median-insns i64)
+  (min-insns i64)
+  (max-insns i64))
+
+;; Paired Kotlin + Android d8 wall stats from one clean cold-trial sequence.
+(struct KtD8Stats
+  (kotlinc BenchStat)
+  (d8-dbg BenchStat)
+  (d8-rel BenchStat)
+  (tot-dbg BenchStat)
+  (tot-rel BenchStat))
+
+;; Paired Kotlin + Android d8 perf stat instruction stats from one cold-trial sequence.
+(struct KtD8Perf
+  (kotlinc PerfStat)
+  (d8-dbg PerfStat)
+  (d8-rel PerfStat)
+  (tot-dbg PerfStat)
+  (tot-rel PerfStat))
+
+;; Standard 7 AlienTouch workloads measured across every compiler backend.
+(def- all-workloads () -> (list Workload)
+  (list
+    (make-workload "alienpic" "AlienPic" "alienpic" "examples/alienpic/alienpic.aln")
+    (make-workload "pulse_feed" "PulseFeed" "pulsefeed" "examples/touch/pulse_feed.aln")
+    (make-workload "w1_flex500" "W1Flex500" "w1flex500" "bench/touch/workloads/w1_flex500.aln")
+    (make-workload "w2_diff1k" "W2Diff1k" "w2diff1k" "bench/touch/workloads/w2_diff1k.aln")
+    (make-workload "w3_lazy10k" "W3Lazy10k" "w3lazy10k" "bench/touch/workloads/w3_lazy10k.aln")
+    (make-workload "w4_bump10k" "W4Bump10k" "w4bump10k" "bench/touch/workloads/w4_bump10k.aln")
+    (make-workload "w5_chat60" "W5Chat60" "w5chat60" "bench/touch/workloads/w5_chat60.aln")))
+
+;; Filter workloads by --workload ID when non-empty; error if no workload matches.
+(def- filter-workloads-loop ((ws (list Workload)) (flt str) (acc (list Workload))) -> (list Workload)
+  (cond
+    ((null ws) (reverse acc))
+    ((or (equal flt "") (equal (workload-id (car ws)) flt))
+     (filter-workloads-loop (cdr ws) flt (cons (car ws) acc)))
+    (t (filter-workloads-loop (cdr ws) flt acc))))
+
+(def- selected-workloads ((flt str)) -> (list Workload)
+  (let ((res (filter-workloads-loop (all-workloads) flt nil)))
+    (if (null res)
+      (error (cat "bench_clean_aot_compile: unknown --workload filter: " flt))
+      res)))
+
+;; Core C11 sources required by the debug headless oracle host (includes am_reload.c).
+(def- core-oracle-dbg-srcs () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
+        "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"))
+
+;; Core C11 sources required by the AOT-only release headless oracle host (omits am_reload.c;
+;; am_vm.c compiled under -DALIEN_TOUCH_AOT_ONLY retains only value constructors, 0 VM symbols).
+(def- core-oracle-aot-srcs () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
+        "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"))
+
+;; Core C11 + iOS UIKit host sources for debug iphoneos ARM64 builds (includes am_reload.c).
+(def- core-ios-uikit-dbg-srcs () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_anim.c"
+        "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
+        "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"
+        "ext/touch/ios/am_ios_reconciler.c"))
+
+;; Core C11 + iOS UIKit host sources for AOT-only release iphoneos ARM64 builds (omits am_reload.c).
+(def- core-ios-uikit-aot-srcs () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_anim.c"
+        "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
+        "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"
+        "ext/touch/ios/am_ios_reconciler.c"))
+
+;; Minimal standalone iOS UIKit AOT app entry point linking app_vtable.
+(def- ios-uikit-main-m () -> str
+  (cat "#import <UIKit/UIKit.h>\n"
+       "#import \"AMUIKitHost.h\"\n"
+       "extern const AmAotVTable app_vtable;\n"
+       "@interface CleanAotAppDelegate : UIResponder <UIApplicationDelegate>\n"
+       "@property(nonatomic, strong) UIWindow *window;\n"
+       "@property(nonatomic, strong) AMUIKitViewController *hostVC;\n"
+       "@end\n"
+       "@implementation CleanAotAppDelegate\n"
+       "- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)opts {\n"
+       "  (void)application; (void)opts;\n"
+       "  self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];\n"
+       "  self.hostVC = [[AMUIKitViewController alloc] initWithProfile:AM_PROFILE_UI_V1 policyMask:(AM_CAP_TIMER | AM_CAP_HAPTIC) slabConfig:&AM_SLAB_FEED];\n"
+       "  [self.hostVC registerAotModule:&app_vtable];\n"
+       "  self.window.rootViewController = self.hostVC;\n"
+       "  [self.window makeKeyAndVisible];\n"
+       "  return YES;\n"
+       "}\n"
+       "@end\n"
+       "int main(int argc, char *argv[]) {\n"
+       "  @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([CleanAotAppDelegate class])); }\n"
+       "}\n"))
+
+;; Handwritten Jetpack Compose build.gradle.kts (matched BOM/minSdk/AGP/Kotlin/deps).
+(def- hw-compose-build-gradle ((pkg str)) -> str
+  (cat "plugins {\n"
+       "  id(\"com.android.application\")\n"
+       "  id(\"org.jetbrains.kotlin.android\")\n"
+       "  id(\"org.jetbrains.kotlin.plugin.compose\")\n"
+       "}\n\n"
+       "android {\n"
+       "  namespace = \"" pkg "\"\n"
+       "  compileSdk = 35\n"
+       "  defaultConfig {\n"
+       "    applicationId = \"" pkg "\"\n"
+       "    minSdk = 26\n"
+       "    targetSdk = 35\n"
+       "    versionCode = 1\n"
+       "    versionName = \"1.0\"\n"
+       "  }\n"
+       "  buildTypes {\n"
+       "    release {\n"
+       "      isMinifyEnabled = true\n"
+       "      isShrinkResources = true\n"
+       "      proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")\n"
+       "    }\n"
+       "  }\n"
+       "  compileOptions {\n"
+       "    sourceCompatibility = JavaVersion.VERSION_21\n"
+       "    targetCompatibility = JavaVersion.VERSION_21\n"
+       "  }\n"
+       "  kotlinOptions { jvmTarget = \"21\" }\n"
+       "  buildFeatures { compose = true }\n"
+       "}\n\n"
+       "dependencies {\n"
+       "  val composeBom = platform(\"androidx.compose:compose-bom:2025.02.00\")\n"
+       "  implementation(composeBom)\n"
+       "  implementation(\"androidx.activity:activity-compose:1.9.3\")\n"
+       "  implementation(\"androidx.compose.ui:ui\")\n"
+       "  implementation(\"androidx.compose.foundation:foundation\")\n"
+       "  implementation(\"androidx.compose.material3:material3\")\n"
+       "  implementation(\"androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7\")\n"
+       "  implementation(\"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0\")\n"
+       "}\n"))
+
+;; Minimal AndroidManifest.xml for handwritten Compose comparators.
+(def- hw-compose-manifest ((act str) (label str)) -> str
+  (cat "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
+       "  <application android:label=\"" label "\">\n"
+       "    <activity android:name=\"." act "\" android:exported=\"true\">\n"
+       "      <intent-filter>\n"
+       "        <action android:name=\"android.intent.action.MAIN\" />\n"
+       "        <category android:name=\"android.intent.category.LAUNCHER\" />\n"
+       "      </intent-filter>\n"
+       "    </activity>\n"
+       "  </application>\n"
+       "</manifest>\n"))
+
+;; Parse CLI arguments into CliOpts.
+(def- parse-args ((args (list str)) (acc CliOpts)) -> CliOpts
+  (cond
+    ((null args) acc)
+    ((and (equal (car args) "--mode") (not (null (cdr args))))
+     (parse-args (cddr args)
+       (make-cliopts (cadr args) (cliopts-out-path acc) (cliopts-work-dir acc)
+                     (cliopts-bin-dir acc) (cliopts-workload-filter acc)
+                     (cliopts-quick acc) (cliopts-skip-gradle acc))))
+    ((and (equal (car args) "--out") (not (null (cdr args))))
+     (parse-args (cddr args)
+       (make-cliopts (cliopts-mode acc) (cadr args) (cliopts-work-dir acc)
+                     (cliopts-bin-dir acc) (cliopts-workload-filter acc)
+                     (cliopts-quick acc) (cliopts-skip-gradle acc))))
+    ((and (equal (car args) "--work") (not (null (cdr args))))
+     (parse-args (cddr args)
+       (make-cliopts (cliopts-mode acc) (cliopts-out-path acc) (cadr args)
+                     (cliopts-bin-dir acc) (cliopts-workload-filter acc)
+                     (cliopts-quick acc) (cliopts-skip-gradle acc))))
+    ((and (equal (car args) "--bin-dir") (not (null (cdr args))))
+     (parse-args (cddr args)
+       (make-cliopts (cliopts-mode acc) (cliopts-out-path acc) (cliopts-work-dir acc)
+                     (cadr args) (cliopts-workload-filter acc)
+                     (cliopts-quick acc) (cliopts-skip-gradle acc))))
+    ((and (equal (car args) "--workload") (not (null (cdr args))))
+     (parse-args (cddr args)
+       (make-cliopts (cliopts-mode acc) (cliopts-out-path acc) (cliopts-work-dir acc)
+                     (cliopts-bin-dir acc) (cadr args)
+                     (cliopts-quick acc) (cliopts-skip-gradle acc))))
+    ((equal (car args) "--quick")
+     (parse-args (cdr args)
+       (make-cliopts (cliopts-mode acc) (cliopts-out-path acc) (cliopts-work-dir acc)
+                     (cliopts-bin-dir acc) (cliopts-workload-filter acc)
+                     t (cliopts-skip-gradle acc))))
+    ((equal (car args) "--skip-gradle")
+     (parse-args (cdr args)
+       (make-cliopts (cliopts-mode acc) (cliopts-out-path acc) (cliopts-work-dir acc)
+                     (cliopts-bin-dir acc) (cliopts-workload-filter acc)
+                     (cliopts-quick acc) t)))
+    (t (error (cat "bench_clean_aot_compile: unknown argument: " (car args))))))
+
+;; Run a shell command via /bin/sh -c and abort with stderr on non-zero exit.
+(def- must-sh ((cmd str) (label str)) -> str (!exec !io)
+  (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" cmd) ""))
+         (rc (at r 0)))
+    (if (= rc 0)
+      (at r 1)
+      (error (cat "bench_clean_aot_compile: " label " failed (rc=" (str rc) "): " (at r 1) "\n" (at r 2))))))
+
+;; Execute argv directly and abort with stderr on non-zero exit.
+(def- must-exec ((argv (list str)) (label str)) -> str (!exec !io)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (= rc 0)
+      (at r 1)
+      (error (cat "bench_clean_aot_compile: " label " failed (rc=" (str rc) "): " (at r 1) "\n" (at r 2))))))
+
+;; Return file byte size via read-file length, asserting positive size.
+(def- file-bytes ((path str) (label str)) -> i64 (!fs-ro !io)
+  (let ((n (len (read-file path))))
+    (if (> n 0)
+      n
+      (error (cat "bench_clean_aot_compile: empty or missing output for " label ": " path)))))
+
+;; Insert x into ascending sorted i64 list.
+(def- ins-sorted ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (ins-sorted x (cdr xs))))))
+
+;; Parse unsigned decimal integer from trimmed string; fails closed on non-digits or empty input.
+(def- parse-dec-strict-loop ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (>= i n)
+    (if seen
+      acc
+      (error (cat "bench_clean_aot_compile: empty decimal: \"" s "\"")))
+    (let ((b (byte s i)))
+      (cond
+        ((and (>= b 48) (<= b 57))
+         (parse-dec-strict-loop s (+ i 1) n (+ (* acc 10) (- b 48)) t))
+        ((or (= b 32) (= b 9) (= b 10) (= b 13))
+         (parse-dec-strict-loop s (+ i 1) n acc seen))
+        (t (error (cat "bench_clean_aot_compile: invalid decimal: \"" s "\"")))))))
+
+(def- parse-dec ((s str)) -> i64
+  (parse-dec-strict-loop s 0 (len s) 0 nil))
+
+;; Compute gzip -9 compressed byte count of path via shell pipeline.
+(def- file-gzip9-bytes ((path str) (label str)) -> i64 (!exec !io)
+  (let* ((raw (must-sh (cat "gzip -9 -c \"" path "\" | wc -c") (cat "gzip -9 " label)))
+         (n (parse-dec raw)))
+    (if (> n 0)
+      n
+      (error (cat "bench_clean_aot_compile: zero gzip-9 size for " label ": " path)))))
+
+;; Compute total raw bytes and gzip-9 bytes across all sorted *.kt files in dir.
+(def- kt-dir-raw-bytes ((dir str) (label str)) -> i64 (!exec !io)
+  (let* ((raw (must-sh (cat "find \"" dir "\" -name '*.kt' | sort | xargs cat | wc -c")
+                       (cat "kt dir raw bytes " label)))
+         (n (parse-dec raw)))
+    (if (> n 0)
+      n
+      (error (cat "bench_clean_aot_compile: zero kt dir size for " label ": " dir)))))
+
+(def- kt-dir-gzip9-bytes ((dir str) (label str)) -> i64 (!exec !io)
+  (let* ((raw (must-sh (cat "find \"" dir "\" -name '*.kt' | sort | xargs cat | gzip -9 -c | wc -c")
+                       (cat "kt dir gz9 bytes " label)))
+         (n (parse-dec raw)))
+    (if (> n 0)
+      n
+      (error (cat "bench_clean_aot_compile: zero kt dir gz9 for " label ": " dir)))))
+
+;; Sum all ELF .text section sizes (handles multi-.text Swift ELFs) via /usr/bin/size -A.
+(def- elf-text-bytes ((path str) (label str)) -> i64 (!exec !io)
+  (let* ((cmd (cat "/usr/bin/size -A \"" path
+                   "\" | awk '$1 == \".text\" { s += $2 } END { printf \"%.0f\\n\", s + 0 }'"))
+         (raw (must-sh cmd (cat "elf .text size " label)))
+         (n (parse-dec raw)))
+    (if (> n 0)
+      n
+      (error (cat "bench_clean_aot_compile: zero ELF .text size for " label ": " path)))))
+
+;; Extract Mach-O __TEXT,__text section size for both MH_OBJECT (.o) and MH_EXECUTE binaries.
+(def- macho-text-bytes ((path str) (label str)) -> i64 (!exec !io)
+  (let* ((cmd (cat "xcrun size -m \"" path "\" | awk '"
+                   "/^Segment __TEXT:/ { in_t = 1; next } "
+                   "/^Segment / { in_t = 0; next } "
+                   "/Section \\(__TEXT, __text\\):/ { s += $4 + 0; next } "
+                   "in_t && /Section __text:/ { s += $3 + 0; next } "
+                   "END { printf \"%.0f\\n\", s + 0 }'"))
+         (raw (must-sh cmd (cat "macho __TEXT,__text size " label)))
+         (n (parse-dec raw)))
+    (if (> n 0)
+      n
+      (error (cat "bench_clean_aot_compile: zero Mach-O __text size for " label ": " path)))))
+
+;; Assert zero VM, bytecode-verifier, or hot-reload symbols in an unstripped AOT-only release Mach-O.
+(def- assert-zero-vm-macho ((path str) (label str)) -> i64 (!exec !io)
+  (let ((hits (chomp (must-sh (cat "xcrun nm -U \"" path
+                                   "\" | grep -E ' _?(am_vm_invoke|am_vm_load_slot|am_bc_verify|am_app_load_bytecode|am_app_hot_reload|am_reload_)' || true")
+                              (cat "nm zero-vm check " label)))))
+    (if (equal hits "")
+      0
+      (error (cat "bench_clean_aot_compile: forbidden VM/reload symbols in " label ":\n" hits)))))
+
+;; Copy ELF executable to dst, run strip -s, and return SizeInfo(raw, .text, gzip-9).
+(def- strip-elf-size ((src str) (dst str) (label str)) -> SizeInfo (!exec !fs-ro !io)
+  (must-exec (list "cp" "-f" src dst) (cat "cp " label))
+  (must-exec (list "strip" "-s" dst) (cat "strip -s " label))
+  (make-sizeinfo
+    (file-bytes dst label)
+    (elf-text-bytes dst label)
+    (file-gzip9-bytes dst label)))
+
+;; Measure an ELF object file (.o) returning SizeInfo(raw, .text, gzip-9).
+(def- elf-obj-size ((path str) (label str)) -> SizeInfo (!exec !fs-ro !io)
+  (make-sizeinfo
+    (file-bytes path label)
+    (elf-text-bytes path label)
+    (file-gzip9-bytes path label)))
+
+;; Measure an already-stripped Mach-O executable or Mach-O .o file returning SizeInfo(raw, __text, gzip-9).
+(def- macho-size ((path str) (label str)) -> SizeInfo (!exec !fs-ro !io)
+  (make-sizeinfo
+    (file-bytes path label)
+    (macho-text-bytes path label)
+    (file-gzip9-bytes path label)))
+
+;; Compute BenchStat from a non-empty sorted ascending list of samples (us).
+(def- compute-stat ((sorted (list i64)) (warm i64) (out-bytes i64) (gz9-bytes i64)) -> BenchStat
+  (let* ((n (len sorted))
+         (mid (/ n 2))
+         (med (if (= (mod n 2) 0)
+                (/ (+ (nth (- mid 1) sorted) (nth mid sorted)) 2)
+                (nth mid sorted)))
+         (p95-raw (- (/ (+ (* 95 n) 99) 100) 1))
+         (p95-i
+           (cond
+             ((< p95-raw 0) 0)
+             ((>= p95-raw n) (- n 1))
+             (t p95-raw)))
+         (p95 (nth p95-i sorted))
+         (mn (car sorted))
+         (q1 (nth (/ n 4) sorted))
+         (q3 (nth (/ (* 3 n) 4) sorted)))
+    (make-benchstat n warm med p95 mn (- q3 q1) out-bytes gz9-bytes)))
+
+;; Compute PerfStat from a non-empty sorted ascending list of instruction counts.
+(def- compute-perf ((sorted (list i64))) -> PerfStat
+  (let* ((n (len sorted))
+         (mid (/ n 2))
+         (med (if (= (mod n 2) 0)
+                (/ (+ (nth (- mid 1) sorted) (nth mid sorted)) 2)
+                (nth mid sorted)))
+         (mn (car sorted))
+         (mx (nth (- n 1) sorted)))
+    (make-perfstat n med mn mx)))
+
+;; Split string by delimiter byte.
+(def- split-byte-loop ((s str) (delim i64) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i n) (reverse (cons (sub s start n) acc)))
+    ((= (byte s i) delim)
+     (split-byte-loop s delim (+ i 1) n (+ i 1) (cons (sub s start i) acc)))
+    (t (split-byte-loop s delim (+ i 1) n start acc))))
+
+;; Split newline-separated non-empty lines.
+(def- split-lines ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i n)
+     (reverse (if (> n start) (cons (sub s start n) acc) acc)))
+    ((= (byte s i) 10)
+     (let ((line (sub s start i)))
+       (split-lines s (+ i 1) n (+ i 1) (if (> (len line) 0) (cons line acc) acc))))
+    (t (split-lines s (+ i 1) n start acc))))
+
+;; Extract instructions:u count from perf stat -x , CSV lines.
+(def- find-perf-insns-line ((lines (list str)) (raw str) (label str)) -> i64
+  (if (null lines)
+    (error (cat "bench_clean_aot_compile: missing instructions:u in perf CSV for " label ":\n" raw))
+    (let ((ln (car lines)))
+      (if (or (= (len ln) 0) (= (byte ln 0) 35))
+        (find-perf-insns-line (cdr lines) raw label)
+        (let ((cols (split-byte-loop ln 44 0 (len ln) 0 nil)))
+          (if (and (>= (len cols) 3) (equal (nth 2 cols) "instructions:u"))
+            (let ((cnt (parse-dec (nth 0 cols))))
+              (if (> cnt 0)
+                cnt
+                (error (cat "bench_clean_aot_compile: zero instructions:u for " label ": " ln))))
+            (find-perf-insns-line (cdr lines) raw label)))))))
+
+;; Run one argv command directly under /usr/bin/perf stat -x , -e instructions:u -o pfile.
+(def- perf-step-insns ((argv (list str)) (pfile str) (label str)) -> i64 (!exec !fs-ro !io)
+  (must-exec (list "rm" "-f" pfile) "rm perf csv")
+  (must-exec (append (list "/usr/bin/perf" "stat" "-x" "," "-e" "instructions:u" "-o" pfile "--") argv)
+             (cat "perf stat " label))
+  (let* ((raw (read-file pfile))
+         (lines (split-lines raw 0 (len raw) 0 nil)))
+    (find-perf-insns-line lines raw label)))
+
+;; Sum retired user-space instructions across sequential argv steps (no shell wrapper).
+(def- perf-sum-steps ((steps (list (list str))) (pfile str) (label str) (acc i64)) -> i64 (!exec !fs-ro !io)
+  (if (null steps)
+    acc
+    (perf-sum-steps (cdr steps) pfile label (+ acc (perf-step-insns (car steps) pfile label)))))
+
+;; Delete every path in clean-paths before starting a cold trial.
+(def- clean-outputs ((paths (list str))) -> i64 (!exec !io)
+  (if (null paths)
+    0
+    (progn
+      (must-exec (list "rm" "-rf" (car paths)) "rm -rf clean output")
+      (clean-outputs (cdr paths)))))
+
+;; Run one cold-process timed sequence of argv steps sequentially.
+(def- run-steps ((steps (list (list str))) (label str)) -> i64 (!exec !io)
+  (if (null steps)
+    0
+    (progn
+      (must-exec (car steps) label)
+      (run-steps (cdr steps) label))))
+
+;; Execute a single cold wall-time trial: delete outputs, measure steps with sys-time-ns.
+(def- one-trial-us ((clean-paths (list str)) (steps (list (list str))) (label str)) -> i64 (!exec !io)
+  (clean-outputs clean-paths)
+  (let* ((t0 (sys-time-ns))
+         (_ (run-steps steps label))
+         (t1 (sys-time-ns))
+         (dt (- t1 t0)))
+    (if (<= dt 0) 0 (/ dt 1000))))
+
+;; Run k untimed warmups (each cleaning outputs so no build artifacts carry over).
+(def- do-warmups ((k i64) (clean-paths (list str)) (steps (list (list str))) (label str)) -> i64 (!exec !io)
+  (if (<= k 0)
+    0
+    (progn
+      (one-trial-us clean-paths steps label)
+      (do-warmups (- k 1) clean-paths steps label))))
+
+;; Run n timed wall trials, returning ascending sorted list of elapsed microseconds.
+(def- do-trials ((n i64) (clean-paths (list str)) (steps (list (list str)))
+                 (label str) (acc (list i64))) -> (list i64) (!exec !io)
+  (if (<= n 0)
+    acc
+    (let ((u (one-trial-us clean-paths steps label)))
+      (do-trials (- n 1) clean-paths steps label (ins-sorted u acc)))))
+
+;; Measure warm + reps cold wall trials and verify out-path exists and is non-empty.
+(def- measure-steps ((clean-paths (list str)) (steps (list (list str)))
+                     (out-path str) (warm i64) (reps i64) (label str)) -> BenchStat (!exec !fs-ro !io)
+  (do-warmups warm clean-paths steps label)
+  (let* ((sorted (do-trials reps clean-paths steps label nil))
+         (sz (file-bytes out-path label))
+         (gz (file-gzip9-bytes out-path label)))
+    (compute-stat sorted warm sz gz)))
+
+;; Measure warm + reps cold wall trials where output size is a directory of *.kt files.
+(def- measure-steps-kt-dir ((clean-paths (list str)) (steps (list (list str)))
+                            (kt-dir str) (warm i64) (reps i64) (label str)) -> BenchStat (!exec !fs-ro !io)
+  (do-warmups warm clean-paths steps label)
+  (let* ((sorted (do-trials reps clean-paths steps label nil))
+         (sz (kt-dir-raw-bytes kt-dir label))
+         (gz (kt-dir-gzip9-bytes kt-dir label)))
+    (compute-stat sorted warm sz gz)))
+
+;; Run n cold perf stat trials (each cleaning outputs first), returning sorted instructions:u.
+(def- do-perf-trials ((n i64) (clean-paths (list str)) (steps (list (list str)))
+                      (pfile str) (label str) (acc (list i64))) -> (list i64) (!exec !fs-ro !io)
+  (if (<= n 0)
+    acc
+    (progn
+      (clean-outputs clean-paths)
+      (let ((ins (perf-sum-steps steps pfile label 0)))
+        (do-perf-trials (- n 1) clean-paths steps pfile label (ins-sorted ins acc))))))
+
+;; Measure reps cold perf stat trials returning PerfStat.
+(def- measure-perf ((clean-paths (list str)) (steps (list (list str)))
+                    (pfile str) (reps i64) (label str)) -> PerfStat (!exec !fs-ro !io)
+  (compute-perf (do-perf-trials reps clean-paths steps pfile label nil)))
+
+;; Run one paired cold wall trial of kotlinc + d8 --debug + d8 --release.
+(def- one-kt-d8-trial ((kt-jar str) (dex-dbg-dir str) (dex-rel-dir str)
+                       (kt-argv (list str)) (d8-dbg-argv (list str))
+                       (d8-rel-argv (list str)) (id str)) -> (list i64) (!exec !io)
+  (clean-outputs (list kt-jar dex-dbg-dir dex-rel-dir))
+  (let* ((t0 (sys-time-ns))
+         (_ (must-exec kt-argv (cat id " kotlinc")))
+         (t1 (sys-time-ns))
+         (_ (must-exec (list "mkdir" "-p" dex-dbg-dir) (cat id " mkdir dex_dbg")))
+         (t2 (sys-time-ns))
+         (_ (must-exec d8-dbg-argv (cat id " d8 --debug")))
+         (t3 (sys-time-ns))
+         (_ (must-exec (list "mkdir" "-p" dex-rel-dir) (cat id " mkdir dex_rel")))
+         (t4 (sys-time-ns))
+         (_ (must-exec d8-rel-argv (cat id " d8 --release")))
+         (t5 (sys-time-ns))
+         (uk (if (<= (- t1 t0) 0) 0 (/ (- t1 t0) 1000)))
+         (ud (if (<= (- t3 t2) 0) 0 (/ (- t3 t2) 1000)))
+         (ur (if (<= (- t5 t4) 0) 0 (/ (- t5 t4) 1000))))
+    (list uk ud ur)))
+
+(def- warm-kt-d8 ((k i64) (kt-jar str) (dex-dbg-dir str) (dex-rel-dir str)
+                  (kt-argv (list str)) (d8-dbg-argv (list str))
+                  (d8-rel-argv (list str)) (id str)) -> i64 (!exec !io)
+  (if (<= k 0)
+    0
+    (progn
+      (one-kt-d8-trial kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv id)
+      (warm-kt-d8 (- k 1) kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv id))))
+
+(def- loop-kt-d8 ((n i64) (kt-jar str) (dex-dbg-dir str) (dex-rel-dir str)
+                  (kt-argv (list str)) (d8-dbg-argv (list str))
+                  (d8-rel-argv (list str)) (id str)
+                  (ak (list i64)) (ad (list i64)) (ar (list i64))
+                  (atd (list i64)) (atr (list i64))) -> (list (list i64)) (!exec !io)
+  (if (<= n 0)
+    (list ak ad ar atd atr)
+    (let* ((r (one-kt-d8-trial kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv id))
+           (uk (nth 0 r))
+           (ud (nth 1 r))
+           (ur (nth 2 r)))
+      (loop-kt-d8 (- n 1) kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv id
+                  (ins-sorted uk ak) (ins-sorted ud ad) (ins-sorted ur ar)
+                  (ins-sorted (+ uk ud) atd) (ins-sorted (+ uk ur) atr)))))
+
+;; Paired cold wall measurement of kotlinc + d8 --debug + d8 --release.
+(def- measure-kotlin-d8 ((kt-jar str) (dex-dbg-dir str) (dex-rel-dir str)
+                         (kt-argv (list str)) (d8-dbg-argv (list str))
+                         (d8-rel-argv (list str)) (warm i64) (reps i64) (id str)) -> KtD8Stats (!exec !fs-ro !io)
+  (warm-kt-d8 warm kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv id)
+  (let* ((acc (loop-kt-d8 reps kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv id
+                          nil nil nil nil nil))
+         (jar-sz (file-bytes kt-jar (cat id " kotlinc jar")))
+         (jar-gz (file-gzip9-bytes kt-jar (cat id " kotlinc jar")))
+         (dd-p (cat dex-dbg-dir "/classes.dex"))
+         (dd-sz (file-bytes dd-p (cat id " d8 debug dex")))
+         (dd-gz (file-gzip9-bytes dd-p (cat id " d8 debug dex")))
+         (dr-p (cat dex-rel-dir "/classes.dex"))
+         (dr-sz (file-bytes dr-p (cat id " d8 release dex")))
+         (dr-gz (file-gzip9-bytes dr-p (cat id " d8 release dex"))))
+    (make-ktd8stats
+      (compute-stat (nth 0 acc) warm jar-sz jar-gz)
+      (compute-stat (nth 1 acc) warm dd-sz dd-gz)
+      (compute-stat (nth 2 acc) warm dr-sz dr-gz)
+      (compute-stat (nth 3 acc) warm dd-sz dd-gz)
+      (compute-stat (nth 4 acc) warm dr-sz dr-gz))))
+
+;; Paired cold perf stat measurement of kotlinc + d8 --debug + d8 --release.
+(def- loop-kt-d8-perf ((n i64) (kt-jar str) (dex-dbg-dir str) (dex-rel-dir str)
+                       (kt-argv (list str)) (d8-dbg-argv (list str))
+                       (d8-rel-argv (list str)) (pfile str) (id str)
+                       (ak (list i64)) (ad (list i64)) (ar (list i64))
+                       (atd (list i64)) (atr (list i64))) -> (list (list i64)) (!exec !fs-ro !io)
+  (if (<= n 0)
+    (list ak ad ar atd atr)
+    (progn
+      (clean-outputs (list kt-jar dex-dbg-dir dex-rel-dir))
+      (let* ((ik (perf-step-insns kt-argv pfile (cat id " kotlinc")))
+             (_ (must-exec (list "mkdir" "-p" dex-dbg-dir) (cat id " mkdir dex_dbg")))
+             (idbg (perf-step-insns d8-dbg-argv pfile (cat id " d8 --debug")))
+             (_ (must-exec (list "mkdir" "-p" dex-rel-dir) (cat id " mkdir dex_rel")))
+             (irel (perf-step-insns d8-rel-argv pfile (cat id " d8 --release"))))
+        (loop-kt-d8-perf (- n 1) kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv pfile id
+                         (ins-sorted ik ak) (ins-sorted idbg ad) (ins-sorted irel ar)
+                         (ins-sorted (+ ik idbg) atd) (ins-sorted (+ ik irel) atr))))))
+
+(def- measure-kotlin-d8-perf ((kt-jar str) (dex-dbg-dir str) (dex-rel-dir str)
+                              (kt-argv (list str)) (d8-dbg-argv (list str))
+                              (d8-rel-argv (list str)) (pfile str) (reps i64) (id str)) -> KtD8Perf (!exec !fs-ro !io)
+  (let ((acc (loop-kt-d8-perf reps kt-jar dex-dbg-dir dex-rel-dir kt-argv d8-dbg-argv d8-rel-argv pfile id
+                              nil nil nil nil nil)))
+    (make-ktd8perf
+      (compute-perf (nth 0 acc))
+      (compute-perf (nth 1 acc))
+      (compute-perf (nth 2 acc))
+      (compute-perf (nth 3 acc))
+      (compute-perf (nth 4 acc)))))
+
+;; Measure warm + reps cold trials running a shell command string.
+(def- measure-sh ((clean-paths (list str)) (cmd str)
+                  (out-path str) (warm i64) (reps i64) (label str)) -> BenchStat (!exec !fs-ro !io)
+  (measure-steps clean-paths (list (list "/bin/sh" "-c" cmd)) out-path warm reps label))
+
+;; Format integer tenths of ms (e.g. 27240 us -> "27.24 ms") for stdout logging.
+(def- fmt-ms ((us i64)) -> str
+  (let* ((ms (/ us 1000))
+         (rem (/ (mod us 1000) 10))
+         (pad (if (< rem 10) "0" "")))
+    (cat (str ms) "." pad (str rem) " ms")))
+
+;; Escape double quotes and backslashes for JSON strings.
+(def- json-esc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (byte s i)))
+      (cond
+        ((= b 34) (json-esc-loop s (+ i 1) n (cons "\\\"" acc)))
+        ((= b 92) (json-esc-loop s (+ i 1) n (cons "\\\\" acc)))
+        ((= b 10) (json-esc-loop s (+ i 1) n (cons "\\n" acc)))
+        ((= b 13) (json-esc-loop s (+ i 1) n acc))
+        (t (json-esc-loop s (+ i 1) n (cons (bytes-byte b) acc)))))))
+
+(def- json-str ((s str)) -> str
+  (cat "\"" (json-esc-loop s 0 (len s) nil) "\""))
+
+;; Trim trailing CR/LF from a captured stdout line.
+(def- chomp ((s str)) -> str
+  (let ((n (len s)))
+    (cond
+      ((<= n 0) "")
+      ((or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13))
+       (chomp (sub s 0 (- n 1))))
+      (t s))))
+
+;; Render BenchStat, SizeInfo, and PerfStat as compact JSON.
+(def- stat-json ((st BenchStat)) -> str
+  (cat "{\"runs\": " (str (benchstat-runs st))
+       ", \"warmup\": " (str (benchstat-warmup st))
+       ", \"median_us\": " (str (benchstat-median-us st))
+       ", \"p95_us\": " (str (benchstat-p95-us st))
+       ", \"min_us\": " (str (benchstat-min-us st))
+       ", \"iqr_us\": " (str (benchstat-iqr-us st))
+       ", \"output_bytes\": " (str (benchstat-bytes st))
+       ", \"gzip9_bytes\": " (str (benchstat-gzip9-bytes st)) "}"))
+
+(def- stat-with-text-json ((st BenchStat) (text-b i64)) -> str
+  (cat "{\"runs\": " (str (benchstat-runs st))
+       ", \"warmup\": " (str (benchstat-warmup st))
+       ", \"median_us\": " (str (benchstat-median-us st))
+       ", \"p95_us\": " (str (benchstat-p95-us st))
+       ", \"min_us\": " (str (benchstat-min-us st))
+       ", \"iqr_us\": " (str (benchstat-iqr-us st))
+       ", \"output_bytes\": " (str (benchstat-bytes st))
+       ", \"text_bytes\": " (str text-b)
+       ", \"gzip9_bytes\": " (str (benchstat-gzip9-bytes st)) "}"))
+
+(def- size-json ((sz SizeInfo)) -> str
+  (cat "{\"raw_bytes\": " (str (sizeinfo-raw-bytes sz))
+       ", \"text_bytes\": " (str (sizeinfo-text-bytes sz))
+       ", \"gzip9_bytes\": " (str (sizeinfo-gzip9-bytes sz)) "}"))
+
+(def- perf-json ((pf PerfStat)) -> str
+  (cat "{\"runs\": " (str (perfstat-runs pf))
+       ", \"insns_u_median\": " (str (perfstat-median-insns pf))
+       ", \"insns_u_min\": " (str (perfstat-min-insns pf))
+       ", \"insns_u_max\": " (str (perfstat-max-insns pf)) "}"))
+
+;; Join strings with separator.
+(def- join-sep ((xs (list str)) (sep str)) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) sep (join-sep (cdr xs) sep)))))
+
+;; Compile native compiler binaries on Linux if bin-dir was not supplied.
+(def- ensure-linux-bins ((work-dir str) (bin-dir str)) -> str (!exec !io !fs-ro)
+  (if (not (equal bin-dir ""))
+    bin-dir
+    (let ((bdir (cat work-dir "/bins")))
+      (must-exec (list "mkdir" "-p" bdir) "mkdir bins")
+      (print "Building native AOT emitter binaries (once before timed runs)...")
+      (must-exec (list "./build/alien" "--lib-dir" "lib" "--strict-types" "-O2"
+                       "--file" "examples/touch/emit_arm64.aln" "--bin" (cat bdir "/emit_arm64"))
+                 "compile emit_arm64")
+      (must-exec (list "./build/alien" "--lib-dir" "lib" "--strict-types" "-O2"
+                       "--file" "examples/touch/emit_aot.aln" "--bin" (cat bdir "/emit_aot"))
+                 "compile emit_aot")
+      (must-exec (list "./build/alien" "--lib-dir" "lib" "-O2"
+                       "--file" "examples/touch/emit_swift.aln" "--bin" (cat bdir "/emit_swift"))
+                 "compile emit_swift")
+      (must-exec (list "./build/alien" "--lib-dir" "lib" "-O2"
+                       "--file" "examples/touch/emit_kotlin.aln" "--bin" (cat bdir "/emit_kotlin"))
+                 "compile emit_kotlin")
+      bdir)))
+
+;; Build prebuilt C11 static libraries for Linux oracle linking (-O0 debug and -O2 AOT-only release).
+(def- build-linux-c11-dbg-objs ((srcs (list str)) (d0 str) (clang str) (idx i64)) -> i64 (!exec !io)
+  (if (null srcs)
+    0
+    (let ((s (car srcs)))
+      (must-exec (list clang "-std=c11" "-O0" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                       "-c" s "-o" (cat d0 "/obj_" (str idx) ".o"))
+                 (cat "cc -O0 " s))
+      (build-linux-c11-dbg-objs (cdr srcs) d0 clang (+ idx 1)))))
+
+(def- build-linux-c11-rel-objs ((srcs (list str)) (d2 str) (clang str) (idx i64)) -> i64 (!exec !io)
+  (if (null srcs)
+    0
+    (let ((s (car srcs)))
+      (must-exec (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                       "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                       "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                       "-c" s "-o" (cat d2 "/obj_" (str idx) ".o"))
+                 (cat "cc -O2 AOT-only " s))
+      (build-linux-c11-rel-objs (cdr srcs) d2 clang (+ idx 1)))))
+
+(def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !io)
+  (let* ((d0 (cat work-dir "/rt_o0"))
+         (d2 (cat work-dir "/rt_o2"))
+         (_ (must-exec (list "mkdir" "-p" d0 d2) "mkdir rt libs"))
+         (dbg-srcs (append (core-oracle-dbg-srcs) (list "tests/touch/test_native_codegen_oracle.c")))
+         (rel-srcs (append (core-oracle-aot-srcs) (list "tests/touch/test_native_codegen_oracle.c"))))
+    (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
+    (build-linux-c11-rel-objs rel-srcs d2 clang 0)
+    (must-sh (cat "ar rcs " work-dir "/libtouch_o0.a " d0 "/*.o") "ar libtouch_o0.a")
+    (must-sh (cat "ar rcs " work-dir "/libtouch_o2.a " d2 "/*.o") "ar libtouch_o2.a")
+    0))
+
+;; Benchmark wall-time + stripped binary sizes for one AlienTouch workload on Linux x86-64.
+(def- bench-linux-one ((w Workload) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
+                       (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                       (quick bool)) -> str (!exec !fs-ro !io)
+  (let* ((id (workload-id w))
+         (app (workload-app-name w))
+         (src (workload-src-path w))
+         (d (cat work-dir "/" id))
+         (_ (must-exec (list "mkdir" "-p" d) (cat "mkdir " id)))
+         (fast-w (if quick 1 2))
+         (fast-n (if quick 3 15))
+         (med-w 1)
+         (med-n (if quick 2 5))
+         (c-w (if quick 1 2))
+         (c-n (if quick 3 11))
+         (emit-arm64 (cat bdir "/emit_arm64"))
+         (emit-aot (cat bdir "/emit_aot"))
+         (emit-sw (cat bdir "/emit_swift"))
+         (emit-kt (cat bdir "/emit_kotlin"))
+         ;; 1. Alien Direct ARM64 AOT (.aln -> ios-arm64.o and android-arm64.o)
+         (ios-o (cat d "/app_ios.o"))
+         (and-o (cat d "/app_android.o"))
+         (st-arm-ios (measure-steps (list ios-o)
+                       (list (list emit-arm64 src ios-o "app" "ios" "wave3"))
+                       ios-o fast-w fast-n (cat id " emit_arm64 ios")))
+         (st-arm-and (measure-steps (list and-o)
+                       (list (list emit-arm64 src and-o "app" "android" "wave3"))
+                       and-o fast-w fast-n (cat id " emit_arm64 android")))
+         (sz-arm-and (elf-obj-size and-o (cat id " android_arm64.o")))
+         ;; 2. C11 lowered (emit_aot + clang -O0 debug and -O2 AOT-only release)
+         (c-file (cat d "/app.c"))
+         (st-emit-c (measure-steps (list c-file)
+                      (list (list emit-aot src c-file "app"))
+                      c-file fast-w fast-n (cat id " emit_aot")))
+         (c-bin-o0 (cat d "/app_c_o0"))
+         (c-bin-o2 (cat d "/app_c_o2"))
+         (st-c-o0 (measure-steps (list c-file c-bin-o0)
+                    (list (list emit-aot src c-file "app")
+                          (list clang "-std=c11" "-O0" "-Iext/touch/core"
+                                c-file (cat work-dir "/libtouch_o0.a") "-o" c-bin-o0))
+                    c-bin-o0 c-w c-n (cat id " c11 -O0 app+lib")))
+         (st-c-o2 (measure-steps (list c-file c-bin-o2)
+                    (list (list emit-aot src c-file "app")
+                          (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                "-Iext/touch/core" c-file (cat work-dir "/libtouch_o2.a") "-o" c-bin-o2))
+                    c-bin-o2 c-w c-n (cat id " c11 -O2 app+lib")))
+         (sz-c-o2 (strip-elf-size c-bin-o2 (cat d "/app_c_o2.stripped") (cat id " c11 -O2 stripped")))
+         (c-full-o0 (cat d "/app_c_full_o0"))
+         (c-full-o2 (cat d "/app_c_full_o2"))
+         (st-c-full-o0 (measure-steps (list c-file c-full-o0)
+                         (list (list emit-aot src c-file "app")
+                               (append (list clang "-std=c11" "-O0" "-Iext/touch/core"
+                                             "-DAM_ORACLE_MODE_AOT"
+                                             "tests/touch/test_native_codegen_oracle.c" c-file)
+                                       (append (core-oracle-dbg-srcs) (list "-o" c-full-o0))))
+                         c-full-o0 med-w med-n (cat id " c11 -O0 full")))
+         (st-c-full-o2 (measure-steps (list c-file c-full-o2)
+                         (list (list emit-aot src c-file "app")
+                               (append (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                             "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                                             "tests/touch/test_native_codegen_oracle.c" c-file)
+                                       (append (core-oracle-aot-srcs) (list "-o" c-full-o2))))
+                         c-full-o2 med-w med-n (cat id " c11 -O2 full")))
+         (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
+         ;; 3. Swift 6 headless on Linux (-Onone, -O, -Osize + stripped size)
+         (sw-file (cat d "/" app ".swift"))
+         (st-emit-sw (measure-steps (list sw-file)
+                       (list (list emit-sw src "--app-name" app "--headless" "--out" sw-file))
+                       sw-file fast-w fast-n (cat id " emit_swift")))
+         (sw-dbg (cat d "/sw_onone"))
+         (sw-rel (cat d "/sw_o"))
+         (sw-osz (cat d "/sw_osize"))
+         (st-sw-onone (measure-steps (list sw-dbg)
+                        (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
+                                    "-Onone" sw-file "-o" sw-dbg))
+                        sw-dbg med-w med-n (cat id " swiftc -Onone")))
+         (st-sw-o (measure-steps (list sw-rel)
+                    (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
+                                "-O" sw-file "-o" sw-rel))
+                    sw-rel med-w med-n (cat id " swiftc -O")))
+         (st-sw-osz (measure-steps (list sw-osz)
+                      (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
+                                  "-Osize" sw-file "-o" sw-osz))
+                      sw-osz med-w med-n (cat id " swiftc -Osize")))
+         (sz-sw-osz (strip-elf-size sw-osz (cat d "/sw_osize.stripped") (cat id " swiftc -Osize stripped")))
+         ;; 4. Kotlin (kotlinc + Android d8 --debug and --release)
+         (kt-dir (cat d "/kt_src"))
+         (kt-lock (cat kt-dir ".eject.lock"))
+         (pslug (workload-pkg-slug w))
+         (pkg (cat "com.bench." pslug))
+         (st-emit-kt (measure-steps-kt-dir (list kt-dir kt-lock)
+                       (list (list emit-kt src "--app-name" app "--package" pkg "--headless" "--out" kt-dir))
+                       kt-dir fast-w fast-n (cat id " emit_kotlin")))
+         (kt-raw (must-sh (cat "find " kt-dir " -name '*.kt' | sort") (cat id " find kt")))
+         (kt-files (split-lines kt-raw 0 (len kt-raw) 0 nil))
+         (kt-jar (cat d "/app.jar"))
+         (dex-dbg-dir (cat d "/dex_dbg"))
+         (dex-rel-dir (cat d "/dex_rel"))
+         (kt-d8 (measure-kotlin-d8
+                  kt-jar dex-dbg-dir dex-rel-dir
+                  (append (list kotlinc "-d" kt-jar) kt-files)
+                  (list d8 "--debug" "--min-api" "26" "--lib" android-jar
+                        "--classpath" kt-stdlib "--output" dex-dbg-dir kt-jar)
+                  (list d8 "--release" "--min-api" "26" "--lib" android-jar
+                        "--classpath" kt-stdlib "--output" dex-rel-dir kt-jar)
+                  med-w med-n id))
+         (st-kotlinc (ktd8stats-kotlinc kt-d8))
+         (st-d8-dbg (ktd8stats-d8-dbg kt-d8))
+         (st-d8-rel (ktd8stats-d8-rel kt-d8))
+         (st-kt-d8-dbg (ktd8stats-tot-dbg kt-d8))
+         (st-kt-d8-rel (ktd8stats-tot-rel kt-d8)))
+    (print (cat "  [linux " id "] arm64_ios.o=" (fmt-ms (benchstat-median-us st-arm-ios))
+                " arm64_and.o=" (fmt-ms (benchstat-median-us st-arm-and))
+                " | c11(-O0/-O2)=" (fmt-ms (benchstat-median-us st-c-o0)) "/" (fmt-ms (benchstat-median-us st-c-o2))
+                " | swift(-Onone/-O/-Osize)=" (fmt-ms (benchstat-median-us st-sw-onone)) "/"
+                (fmt-ms (benchstat-median-us st-sw-o)) "/" (fmt-ms (benchstat-median-us st-sw-osz))
+                " | kotlinc+d8(dbg/rel)=" (fmt-ms (benchstat-median-us st-kt-d8-dbg)) "/"
+                (fmt-ms (benchstat-median-us st-kt-d8-rel))))
+    (cat "    {\n"
+         "      \"workload\": " (json-str id) ",\n"
+         "      \"source\": " (json-str src) ",\n"
+         "      \"alien_direct_arm64_ios_obj\": " (stat-json st-arm-ios) ",\n"
+         "      \"alien_direct_arm64_android_obj\": " (stat-with-text-json st-arm-and (sizeinfo-text-bytes sz-arm-and)) ",\n"
+         "      \"alien_emit_c11\": " (stat-json st-emit-c) ",\n"
+         "      \"c11_clang_o0_app_link\": " (stat-json st-c-o0) ",\n"
+         "      \"c11_clang_o2_app_link\": " (stat-json st-c-o2) ",\n"
+         "      \"c11_clang_o0_full\": " (stat-json st-c-full-o0) ",\n"
+         "      \"c11_clang_o2_full\": " (stat-json st-c-full-o2) ",\n"
+         "      \"alien_emit_swift\": " (stat-json st-emit-sw) ",\n"
+         "      \"swiftc_onone\": " (stat-json st-sw-onone) ",\n"
+         "      \"swiftc_o\": " (stat-json st-sw-o) ",\n"
+         "      \"swiftc_osize\": " (stat-json st-sw-osz) ",\n"
+         "      \"alien_emit_kotlin\": " (stat-json st-emit-kt) ",\n"
+         "      \"kotlinc\": " (stat-json st-kotlinc) ",\n"
+         "      \"d8_debug\": " (stat-json st-d8-dbg) ",\n"
+         "      \"d8_release\": " (stat-json st-d8-rel) ",\n"
+         "      \"kotlinc_plus_d8_debug\": " (stat-json st-kt-d8-dbg) ",\n"
+         "      \"kotlinc_plus_d8_release\": " (stat-json st-kt-d8-rel) ",\n"
+         "      \"linux_stripped_release_sizes\": {\n"
+         "        \"alien_direct_arm64_android_obj\": " (size-json sz-arm-and) ",\n"
+         "        \"c11_clang_o2_app_link_stripped\": " (size-json sz-c-o2) ",\n"
+         "        \"c11_clang_o2_full_stripped\": " (size-json sz-c-full-o2) ",\n"
+         "        \"swiftc_osize_stripped\": " (size-json sz-sw-osz) "\n"
+         "      }\n"
+         "    }")))
+
+;; Map Linux wall benchmark across selected workloads.
+(def- bench-linux-list ((ws (list Workload)) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
+                        (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                        (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
+  (if (null ws)
+    (reverse acc)
+    (bench-linux-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar clang quick
+                      (cons (bench-linux-one (car ws) work-dir bdir swiftc kotlinc kt-stdlib
+                                             d8 android-jar clang quick)
+                            acc))))
+
+;; Measure perf stat instructions:u + stripped ELF sizes for one workload on Linux x86-64.
+(def- bench-linux-perf-one ((w Workload) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
+                            (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                            (quick bool)) -> str (!exec !fs-ro !io)
+  (let* ((id (workload-id w))
+         (app (workload-app-name w))
+         (src (workload-src-path w))
+         (d (cat work-dir "/perf_" id))
+         (_ (must-exec (list "mkdir" "-p" d) (cat "mkdir perf_" id)))
+         (pf (cat d "/perf.csv"))
+         (fast-r (if quick 2 5))
+         (slow-r (if quick 2 3))
+         (emit-arm64 (cat bdir "/emit_arm64"))
+         (emit-aot (cat bdir "/emit_aot"))
+         (emit-sw (cat bdir "/emit_swift"))
+         (emit-kt (cat bdir "/emit_kotlin"))
+         ;; 1. Alien Direct ARM64 AOT
+         (ios-o (cat d "/app_ios.o"))
+         (and-o (cat d "/app_android.o"))
+         (pf-arm-ios (measure-perf (list ios-o)
+                       (list (list emit-arm64 src ios-o "app" "ios" "wave3"))
+                       pf fast-r (cat id " emit_arm64 ios")))
+         (pf-arm-and (measure-perf (list and-o)
+                       (list (list emit-arm64 src and-o "app" "android" "wave3"))
+                       pf fast-r (cat id " emit_arm64 android")))
+         (sz-arm-and (elf-obj-size and-o (cat id " android_arm64.o")))
+         ;; 2. C11 lowered
+         (c-file (cat d "/app.c"))
+         (c-bin-o0 (cat d "/app_c_o0"))
+         (c-bin-o2 (cat d "/app_c_o2"))
+         (c-full-o0 (cat d "/app_c_full_o0"))
+         (c-full-o2 (cat d "/app_c_full_o2"))
+         (pf-emit-c (measure-perf (list c-file)
+                      (list (list emit-aot src c-file "app"))
+                      pf fast-r (cat id " emit_aot")))
+         (pf-c-o0 (measure-perf (list c-file c-bin-o0)
+                    (list (list emit-aot src c-file "app")
+                          (list clang "-std=c11" "-O0" "-Iext/touch/core"
+                                c-file (cat work-dir "/libtouch_o0.a") "-o" c-bin-o0))
+                    pf fast-r (cat id " c11 -O0 app+lib")))
+         (pf-c-o2 (measure-perf (list c-file c-bin-o2)
+                    (list (list emit-aot src c-file "app")
+                          (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                "-Iext/touch/core" c-file (cat work-dir "/libtouch_o2.a") "-o" c-bin-o2))
+                    pf fast-r (cat id " c11 -O2 app+lib")))
+         (sz-c-o2 (strip-elf-size c-bin-o2 (cat d "/app_c_o2.stripped") (cat id " c11 -O2 stripped")))
+         (pf-c-full-o0 (measure-perf (list c-file c-full-o0)
+                         (list (list emit-aot src c-file "app")
+                               (append (list clang "-std=c11" "-O0" "-Iext/touch/core"
+                                             "-DAM_ORACLE_MODE_AOT"
+                                             "tests/touch/test_native_codegen_oracle.c" c-file)
+                                       (append (core-oracle-dbg-srcs) (list "-o" c-full-o0))))
+                         pf slow-r (cat id " c11 -O0 full")))
+         (pf-c-full-o2 (measure-perf (list c-file c-full-o2)
+                         (list (list emit-aot src c-file "app")
+                               (append (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                             "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
+                                             "tests/touch/test_native_codegen_oracle.c" c-file)
+                                       (append (core-oracle-aot-srcs) (list "-o" c-full-o2))))
+                         pf slow-r (cat id " c11 -O2 full")))
+         (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
+         ;; 3. Swift 6 headless on Linux
+         (sw-file (cat d "/" app ".swift"))
+         (sw-dbg (cat d "/sw_onone"))
+         (sw-rel (cat d "/sw_o"))
+         (sw-osz (cat d "/sw_osize"))
+         (pf-emit-sw (measure-perf (list sw-file)
+                       (list (list emit-sw src "--app-name" app "--headless" "--out" sw-file))
+                       pf fast-r (cat id " emit_swift")))
+         (pf-sw-onone (measure-perf (list sw-dbg)
+                        (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
+                                    "-Onone" sw-file "-o" sw-dbg))
+                        pf slow-r (cat id " swiftc -Onone")))
+         (pf-sw-o (measure-perf (list sw-rel)
+                    (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
+                                "-O" sw-file "-o" sw-rel))
+                    pf slow-r (cat id " swiftc -O")))
+         (pf-sw-osz (measure-perf (list sw-osz)
+                      (list (list swiftc "-swift-version" "6" "-strict-concurrency=complete"
+                                  "-Osize" sw-file "-o" sw-osz))
+                      pf slow-r (cat id " swiftc -Osize")))
+         (sz-sw-osz (strip-elf-size sw-osz (cat d "/sw_osize.stripped") (cat id " swiftc -Osize stripped")))
+         ;; 4. Kotlin + Android d8
+         (kt-dir (cat d "/kt_src"))
+         (kt-lock (cat kt-dir ".eject.lock"))
+         (pslug (workload-pkg-slug w))
+         (pkg (cat "com.bench." pslug))
+         (pf-emit-kt (measure-perf (list kt-dir kt-lock)
+                       (list (list emit-kt src "--app-name" app "--package" pkg "--headless" "--out" kt-dir))
+                       pf fast-r (cat id " emit_kotlin")))
+         (kt-raw-b (kt-dir-raw-bytes kt-dir (cat id " emit_kotlin")))
+         (kt-gz-b (kt-dir-gzip9-bytes kt-dir (cat id " emit_kotlin")))
+         (kt-raw (must-sh (cat "find " kt-dir " -name '*.kt' | sort") (cat id " find kt")))
+         (kt-files (split-lines kt-raw 0 (len kt-raw) 0 nil))
+         (kt-jar (cat d "/app.jar"))
+         (dex-dbg-dir (cat d "/dex_dbg"))
+         (dex-rel-dir (cat d "/dex_rel"))
+         (kt-pf (measure-kotlin-d8-perf
+                  kt-jar dex-dbg-dir dex-rel-dir
+                  (append (list kotlinc "-d" kt-jar) kt-files)
+                  (list d8 "--debug" "--min-api" "26" "--lib" android-jar
+                        "--classpath" kt-stdlib "--output" dex-dbg-dir kt-jar)
+                  (list d8 "--release" "--min-api" "26" "--lib" android-jar
+                        "--classpath" kt-stdlib "--output" dex-rel-dir kt-jar)
+                  pf slow-r id)))
+    (print (cat "  [perf " id "] arm64_ios=" (str (perfstat-median-insns pf-arm-ios))
+                " c11_o2=" (str (perfstat-median-insns pf-c-o2))
+                " swift_o=" (str (perfstat-median-insns pf-sw-o))
+                " kt+d8_rel=" (str (perfstat-median-insns (ktd8perf-tot-rel kt-pf)))
+                " | stripped(.text): arm64.o=" (str (sizeinfo-text-bytes sz-arm-and))
+                " c11=" (str (sizeinfo-text-bytes sz-c-o2))
+                " swift=" (str (sizeinfo-text-bytes sz-sw-osz))))
+    (cat "    {\n"
+         "      \"workload\": " (json-str id) ",\n"
+         "      \"source\": " (json-str src) ",\n"
+         "      \"perf_instructions_u\": {\n"
+         "        \"alien_direct_arm64_ios_obj\": " (perf-json pf-arm-ios) ",\n"
+         "        \"alien_direct_arm64_android_obj\": " (perf-json pf-arm-and) ",\n"
+         "        \"alien_emit_c11\": " (perf-json pf-emit-c) ",\n"
+         "        \"c11_clang_o0_app_link\": " (perf-json pf-c-o0) ",\n"
+         "        \"c11_clang_o2_app_link\": " (perf-json pf-c-o2) ",\n"
+         "        \"c11_clang_o0_full\": " (perf-json pf-c-full-o0) ",\n"
+         "        \"c11_clang_o2_full\": " (perf-json pf-c-full-o2) ",\n"
+         "        \"alien_emit_swift\": " (perf-json pf-emit-sw) ",\n"
+         "        \"swiftc_onone\": " (perf-json pf-sw-onone) ",\n"
+         "        \"swiftc_o\": " (perf-json pf-sw-o) ",\n"
+         "        \"swiftc_osize\": " (perf-json pf-sw-osz) ",\n"
+         "        \"alien_emit_kotlin\": " (perf-json pf-emit-kt) ",\n"
+         "        \"kotlinc\": " (perf-json (ktd8perf-kotlinc kt-pf)) ",\n"
+         "        \"d8_debug\": " (perf-json (ktd8perf-d8-dbg kt-pf)) ",\n"
+         "        \"d8_release\": " (perf-json (ktd8perf-d8-rel kt-pf)) ",\n"
+         "        \"kotlinc_plus_d8_debug\": " (perf-json (ktd8perf-tot-dbg kt-pf)) ",\n"
+         "        \"kotlinc_plus_d8_release\": " (perf-json (ktd8perf-tot-rel kt-pf)) "\n"
+         "      },\n"
+         "      \"kotlin_emitted_source_total\": {\"raw_bytes\": " (str kt-raw-b)
+         ", \"gzip9_bytes\": " (str kt-gz-b) "},\n"
+         "      \"linux_stripped_release_sizes\": {\n"
+         "        \"alien_direct_arm64_android_obj\": " (size-json sz-arm-and) ",\n"
+         "        \"c11_clang_o2_app_link_stripped\": " (size-json sz-c-o2) ",\n"
+         "        \"c11_clang_o2_full_stripped\": " (size-json sz-c-full-o2) ",\n"
+         "        \"swiftc_osize_stripped\": " (size-json sz-sw-osz) "\n"
+         "      }\n"
+         "    }")))
+
+(def- bench-linux-perf-list ((ws (list Workload)) (work-dir str) (bdir str) (swiftc str) (kotlinc str)
+                             (kt-stdlib str) (d8 str) (android-jar str) (clang str)
+                             (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
+  (if (null ws)
+    (reverse acc)
+    (bench-linux-perf-list (cdr ws) work-dir bdir swiftc kotlinc kt-stdlib d8 android-jar clang quick
+                           (cons (bench-linux-perf-one (car ws) work-dir bdir swiftc kotlinc kt-stdlib
+                                                       d8 android-jar clang quick)
+                                 acc))))
+
+;; Measure one Gradle Android Compose project (wall + perf stat instructions:u + APK/DEX sizes).
+(def- bench-gradle-project ((id str) (kind str) (src str) (proj-dir str) (gradle str)
+                            (quick bool)) -> str (!exec !fs-ro !io)
+  (let* ((warm 1)
+         (reps (if quick 2 3))
+         (perf-r (if quick 1 2))
+         (cleans (list (cat proj-dir "/app/build") (cat proj-dir "/.gradle")))
+         (dbg-apk (cat proj-dir "/app/build/outputs/apk/debug/app-debug.apk"))
+         (rel-apk (cat proj-dir "/app/build/outputs/apk/release/app-release-unsigned.apk"))
+         (dbg-argv (list gradle "-p" proj-dir "--no-daemon" "--no-build-cache" "--offline" ":app:assembleDebug"))
+         (rel-argv (list gradle "-p" proj-dir "--no-daemon" "--no-build-cache" "--offline" ":app:assembleRelease"))
+         (st-dbg (measure-steps cleans (list dbg-argv) dbg-apk warm reps (cat id " assembleDebug")))
+         (st-rel (measure-steps cleans (list rel-argv) rel-apk warm reps (cat id " assembleRelease")))
+         (pf-file (cat proj-dir "/perf_gradle.csv"))
+         (pf-dbg (measure-perf cleans (list dbg-argv) pf-file perf-r (cat id " perf assembleDebug")))
+         (pf-rel (measure-perf cleans (list rel-argv) pf-file perf-r (cat id " perf assembleRelease")))
+         (dex-raw (parse-dec (must-sh (cat "unzip -p \"" rel-apk "\" classes.dex | wc -c")
+                                      (cat id " classes.dex raw"))))
+         (dex-gz9 (parse-dec (must-sh (cat "unzip -p \"" rel-apk "\" classes.dex | gzip -9 -c | wc -c")
+                                      (cat id " classes.dex gz9")))))
+    (print (cat "  [gradle " id "] assembleDebug=" (fmt-ms (benchstat-median-us st-dbg))
+                " (" (str (perfstat-median-insns pf-dbg)) " insns)"
+                " assembleRelease(R8)=" (fmt-ms (benchstat-median-us st-rel))
+                " (" (str (perfstat-median-insns pf-rel)) " insns)"
+                " apk=" (str (benchstat-bytes st-rel)) " B dex=" (str dex-raw) " B (gz9=" (str dex-gz9) " B)"))
+    (cat "    {\n"
+         "      \"id\": " (json-str id) ",\n"
+         "      \"kind\": " (json-str kind) ",\n"
+         "      \"source\": " (json-str src) ",\n"
+         "      \"assemble_debug\": " (stat-json st-dbg) ",\n"
+         "      \"assemble_debug_perf\": " (perf-json pf-dbg) ",\n"
+         "      \"assemble_release_r8\": " (stat-json st-rel) ",\n"
+         "      \"assemble_release_r8_perf\": " (perf-json pf-rel) ",\n"
+         "      \"release_apk_bytes\": " (str (benchstat-bytes st-rel)) ",\n"
+         "      \"release_classes_dex_bytes\": " (str dex-raw) ",\n"
+         "      \"release_classes_dex_gzip9_bytes\": " (str dex-gz9) "\n"
+         "    }")))
+
+;; Stage a handwritten Jetpack Compose project using the exact same Gradle/AGP/Kotlin/BOM config.
+(def- stage-hw-compose ((tmpl-dir str) (dst-dir str) (name str) (pkg str) (pkg-path str)
+                        (act str) (src-kt str) (sdk-dir str)) -> i64 (!exec !fs !io)
+  (must-exec (list "rm" "-rf" dst-dir) (cat "rm " dst-dir))
+  (must-exec (list "mkdir" "-p" (cat dst-dir "/app/src/main/java/" pkg-path)) (cat "mkdir " dst-dir))
+  (must-exec (list "cp" (cat tmpl-dir "/build.gradle.kts") (cat dst-dir "/build.gradle.kts")) "cp root gradle")
+  (must-exec (list "cp" (cat tmpl-dir "/gradle.properties") (cat dst-dir "/gradle.properties")) "cp gradle.properties")
+  (write-file (cat dst-dir "/settings.gradle.kts")
+              (cat "pluginManagement {\n"
+                   "  repositories { google(); mavenCentral(); gradlePluginPortal() }\n"
+                   "}\n"
+                   "dependencyResolutionManagement {\n"
+                   "  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                   "  repositories { google(); mavenCentral() }\n"
+                   "}\n"
+                   "rootProject.name = \"" name "\"\n"
+                   "include(\":app\")\n"))
+  (write-file (cat dst-dir "/app/build.gradle.kts") (hw-compose-build-gradle pkg))
+  (write-file (cat dst-dir "/app/proguard-rules.pro") (cat "-keep class " pkg "." act " { *; }\n"))
+  (write-file (cat dst-dir "/app/src/main/AndroidManifest.xml") (hw-compose-manifest act name))
+  (must-exec (list "cp" src-kt (cat dst-dir "/app/src/main/java/" pkg-path "/" act ".kt")) "cp hw kt")
+  (write-file (cat dst-dir "/local.properties") (cat "sdk.dir=" sdk-dir "\n"))
+  0)
+
+;; Run selected (or all 4) Android SDK 35 Compose Gradle clean benchmarks.
+(def- bench-linux-gradle ((work-dir str) (bdir str) (gradle str) (sdk-dir str)
+                          (flt str) (quick bool)) -> (list str) (!exec !fs !fs-ro !io)
+  (let* ((emit-kt (cat bdir "/emit_kotlin"))
+         (pf-gen (cat work-dir "/gradle_pf_gen"))
+         (ap-gen (cat work-dir "/gradle_ap_gen"))
+         (pf-hw (cat work-dir "/gradle_pf_hw"))
+         (ap-hw (cat work-dir "/gradle_ap_hw")))
+    (must-exec (list "rm" "-rf" pf-gen (cat pf-gen ".eject.lock") ap-gen (cat ap-gen ".eject.lock")) "clean gradle dirs")
+    (must-exec (list emit-kt "examples/touch/pulse_feed.aln" "--app-name" "PulseFeed"
+                     "--package" "com.alien.pulsefeed.gen" "--mode" "eject" "--release" "--out" pf-gen)
+               "eject PulseFeed Compose")
+    (write-file (cat pf-gen "/local.properties") (cat "sdk.dir=" sdk-dir "\n"))
+    (must-exec (list emit-kt "examples/alienpic/alienpic.aln" "--app-name" "AlienPic"
+                     "--package" "com.alien.alienpic.gen" "--mode" "eject" "--release" "--out" ap-gen)
+               "eject AlienPic Compose")
+    (write-file (cat ap-gen "/local.properties") (cat "sdk.dir=" sdk-dir "\n"))
+    (stage-hw-compose pf-gen pf-hw "PulseFeedHandwritten" "com.comparator.pulsefeed.compose"
+                      "com/comparator/pulsefeed/compose" "PulseFeedComposeActivity"
+                      "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt" sdk-dir)
+    (stage-hw-compose pf-gen ap-hw "AlienPicHandwritten" "com.comparator.alienpic.compose"
+                      "com/comparator/alienpic/compose" "AlienPicComposeActivity"
+                      "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt" sdk-dir)
+    (let* ((r1 (if (or (equal flt "") (equal flt "pulse_feed_generated_compose"))
+                 (list (bench-gradle-project "pulse_feed_generated_compose" "generated_compose"
+                                             "examples/touch/pulse_feed.aln" pf-gen gradle quick))
+                 nil))
+           (r2 (if (or (equal flt "") (equal flt "pulse_feed_handwritten_compose"))
+                 (list (bench-gradle-project "pulse_feed_handwritten_compose" "handwritten_compose"
+                                             "bench/touch/comparators/android-compose/PulseFeedComposeActivity.kt" pf-hw gradle quick))
+                 nil))
+           (r3 (if (or (equal flt "") (equal flt "alienpic_generated_compose"))
+                 (list (bench-gradle-project "alienpic_generated_compose" "generated_compose"
+                                             "examples/alienpic/alienpic.aln" ap-gen gradle quick))
+                 nil))
+           (r4 (if (or (equal flt "") (equal flt "alienpic_handwritten_compose"))
+                 (list (bench-gradle-project "alienpic_handwritten_compose" "handwritten_compose"
+                                             "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt" ap-hw gradle quick))
+                 nil))
+           (all-r (append r1 (append r2 (append r3 r4)))))
+      (if (null all-r)
+        (error (cat "bench_clean_aot_compile: unknown Gradle --workload filter: " flt))
+        all-r))))
+
+;; Execute full Linux x86-64 clean AOT wall-time + stripped-size suite.
+(def- run-linux ((opts CliOpts)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((work-dir (cliopts-work-dir opts))
+         (_ (must-exec (list "mkdir" "-p" work-dir) "mkdir work-dir"))
+         (bdir (ensure-linux-bins work-dir (cliopts-bin-dir opts)))
+         (home (sh/getenv-or "HOME" ""))
+         (swiftc (sh/getenv-or "SWIFTC" (cat home "/.local/opt/swift-6.1/usr/bin/swiftc")))
+         (kotlinc (sh/getenv-or "KOTLINC" (cat home "/.local/opt/kotlinc/bin/kotlinc")))
+         (kt-stdlib (sh/getenv-or "KT_STDLIB" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
+         (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
+         (d8 (cat sdk-dir "/build-tools/35.0.0/d8"))
+         (android-jar (cat sdk-dir "/platforms/android-35/android.jar"))
+         (gradle (sh/getenv-or "GRADLE" (cat home "/.local/opt/gradle-8.11.1/bin/gradle")))
+         (clang (sh/getenv-or "CLANG" "clang"))
+         (clang-ver (chomp (must-sh (cat clang " --version | head -1") "clang version")))
+         (swift-ver (chomp (must-sh (cat swiftc " --version 2>&1 | head -1") "swift version")))
+         (kt-ver (chomp (must-sh (cat kotlinc " -version 2>&1 | head -1") "kotlinc version")))
+         (gradle-ver (chomp (must-sh (cat gradle " --version | grep '^Gradle ' | head -1") "gradle version")))
+         (ws (selected-workloads (cliopts-workload-filter opts)))
+         (_ (print "=== Clean AOT Compile-Time Benchmark (Linux x86-64, Zero Hot Reload) ==="))
+         (_ (build-linux-c11-libs work-dir clang))
+         (w-rows (bench-linux-list ws work-dir bdir swiftc kotlinc kt-stdlib
+                                   d8 android-jar clang (cliopts-quick opts) nil))
+         (g-rows (if (cliopts-skip-gradle opts)
+                   nil
+                   (bench-linux-gradle work-dir bdir gradle sdk-dir "" (cliopts-quick opts))))
+         (json (cat "{\n"
+                    "  \"platform\": \"linux-x86_64\",\n"
+                    "  \"methodology\": \"Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9).\",\n"
+                    "  \"toolchains\": {\n"
+                    "    \"clang\": " (json-str clang-ver) ",\n"
+                    "    \"swiftc\": " (json-str swift-ver) ",\n"
+                    "    \"kotlinc\": " (json-str kt-ver) ",\n"
+                    "    \"gradle\": " (json-str gradle-ver) ",\n"
+                    "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
+                    "  },\n"
+                    "  \"workloads\": [\n" (join-sep w-rows ",\n") "\n  ],\n"
+                    "  \"android_gradle_compose\": [\n" (join-sep g-rows ",\n") "\n  ]\n"
+                    "}\n")))
+    (write-file (cliopts-out-path opts) json)
+    (print (cat "[PASS] wrote " (cliopts-out-path opts)))
+    0))
+
+;; Execute Linux perf stat instructions:u + stripped ELF size suite.
+(def- run-linux-perf ((opts CliOpts)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((work-dir (cliopts-work-dir opts))
+         (_ (must-exec (list "mkdir" "-p" work-dir) "mkdir work-dir"))
+         (bdir (ensure-linux-bins work-dir (cliopts-bin-dir opts)))
+         (home (sh/getenv-or "HOME" ""))
+         (swiftc (sh/getenv-or "SWIFTC" (cat home "/.local/opt/swift-6.1/usr/bin/swiftc")))
+         (kotlinc (sh/getenv-or "KOTLINC" (cat home "/.local/opt/kotlinc/bin/kotlinc")))
+         (kt-stdlib (sh/getenv-or "KT_STDLIB" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
+         (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
+         (d8 (cat sdk-dir "/build-tools/35.0.0/d8"))
+         (android-jar (cat sdk-dir "/platforms/android-35/android.jar"))
+         (clang (sh/getenv-or "CLANG" "clang"))
+         (clang-ver (chomp (must-sh (cat clang " --version | head -1") "clang version")))
+         (swift-ver (chomp (must-sh (cat swiftc " --version 2>&1 | head -1") "swift version")))
+         (kt-ver (chomp (must-sh (cat kotlinc " -version 2>&1 | head -1") "kotlinc version")))
+         (ws (selected-workloads (cliopts-workload-filter opts)))
+         (_ (print "=== Clean AOT Perf Stat (instructions:u) + Stripped ELF Size Benchmark (Linux x86-64) ==="))
+         (_ (build-linux-c11-libs work-dir clang))
+         (p-rows (bench-linux-perf-list ws work-dir bdir swiftc kotlinc kt-stdlib
+                                        d8 android-jar clang (cliopts-quick opts) nil))
+         (json (cat "{\n"
+                    "  \"platform\": \"linux-x86_64\",\n"
+                    "  \"methodology\": \"Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9).\",\n"
+                    "  \"toolchains\": {\n"
+                    "    \"clang\": " (json-str clang-ver) ",\n"
+                    "    \"swiftc\": " (json-str swift-ver) ",\n"
+                    "    \"kotlinc\": " (json-str kt-ver) ",\n"
+                    "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), JDK 21\"\n"
+                    "  },\n"
+                    "  \"workloads\": [\n" (join-sep p-rows ",\n") "\n  ]\n"
+                    "}\n")))
+    (write-file (cliopts-out-path opts) json)
+    (print (cat "[PASS] wrote " (cliopts-out-path opts)))
+    0))
+
+;; Build prebuilt iphoneos ARM64 UIKit host static libraries (-O1 debug and -Os AOT-only release).
+(def- build-macos-ios-dbg-c-objs ((srcs (list str)) (d-dbg str) (idx i64)) -> i64 (!exec !io)
+  (if (null srcs)
+    0
+    (let ((s (car srcs)))
+      (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                       "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
+                       "-c" s "-o" (cat d-dbg "/c_" (str idx) ".o"))
+                 (cat "ios clang -O1 " s))
+      (build-macos-ios-dbg-c-objs (cdr srcs) d-dbg (+ idx 1)))))
+
+(def- build-macos-ios-rel-c-objs ((srcs (list str)) (d-rel str) (idx i64)) -> i64 (!exec !io)
+  (if (null srcs)
+    0
+    (let ((s (car srcs)))
+      (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                       "-std=c11" "-Os" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                       "-Iext/touch/core" "-Iext/touch/ios"
+                       "-c" s "-o" (cat d-rel "/c_" (str idx) ".o"))
+                 (cat "ios clang -Os AOT-only " s))
+      (build-macos-ios-rel-c-objs (cdr srcs) d-rel (+ idx 1)))))
+
+(def- build-macos-ios-libs ((work-dir str) (main-m str)) -> i64 (!exec !io)
+  (let* ((d-dbg (cat work-dir "/ios_rt_dbg"))
+         (d-rel (cat work-dir "/ios_rt_rel"))
+         (_ (must-exec (list "mkdir" "-p" d-dbg d-rel) "mkdir ios rt libs")))
+    (build-macos-ios-dbg-c-objs (core-ios-uikit-dbg-srcs) d-dbg 0)
+    (build-macos-ios-rel-c-objs (core-ios-uikit-aot-srcs) d-rel 0)
+    ;; Compile AMUIKitHost.m and minimal UIKit AOT main.m for debug (-O1) and AOT-only release (-Os)
+    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                     "-fobjc-arc" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
+                     "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-dbg "/AMUIKitHost.o"))
+               "ios clang -O1 AMUIKitHost.m")
+    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                     "-fobjc-arc" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
+                     "-c" main-m "-o" (cat d-dbg "/main.o"))
+               "ios clang -O1 main.m")
+    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                     "-fobjc-arc" "-Os" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                     "-Iext/touch/core" "-Iext/touch/ios"
+                     "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-rel "/AMUIKitHost.o"))
+               "ios clang -Os AOT-only AMUIKitHost.m")
+    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                     "-fobjc-arc" "-Os" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                     "-Iext/touch/core" "-Iext/touch/ios"
+                     "-c" main-m "-o" (cat d-rel "/main.o"))
+               "ios clang -Os AOT-only main.m")
+    (must-sh (cat "xcrun --sdk iphoneos ar rcs " work-dir "/libalien_uikit_dbg.a " d-dbg "/*.o") "ar ios dbg")
+    (must-sh (cat "xcrun --sdk iphoneos ar rcs " work-dir "/libalien_uikit_rel.a " d-rel "/*.o") "ar ios rel")
+    0))
+
+;; Common iOS UIKit link frameworks.
+(def- ios-frameworks () -> (list str)
+  (list "-framework" "UIKit" "-framework" "Foundation"
+        "-framework" "CoreGraphics" "-framework" "QuartzCore" "-framework" "ImageIO"))
+
+;; Benchmark full from-scratch engine + app build on Apple Silicon macOS (AlienPic & PulseFeed).
+(def- bench-macos-from-scratch ((id str) (src str) (d str) (bdir str) (main-m str)
+                                (quick bool)) -> str (!exec !fs-ro !io)
+  (let* ((warm 1)
+         (reps (if quick 2 5))
+         (emit-arm64 (cat bdir "/emit_arm64"))
+         (emit-aot (cat bdir "/emit_aot"))
+         (ios-o (cat d "/fs_app.o"))
+         (c-file (cat d "/fs_app.c"))
+         (b-arm-o1 (cat d "/fs_arm_o1"))
+         (b-arm-os (cat d "/fs_arm_os"))
+         (b-c-o0 (cat d "/fs_c_o0"))
+         (b-c-o2 (cat d "/fs_c_o2"))
+         (dbg-srcs (join-sep (core-ios-uikit-dbg-srcs) " "))
+         (aot-srcs (join-sep (core-ios-uikit-aot-srcs) " "))
+         (fw "-framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework ImageIO")
+         (cmd-arm-o1 (cat emit-arm64 " " src " " ios-o " app ios wave3 && "
+                          "xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fobjc-arc -O1 -Iext/touch/core -Iext/touch/ios "
+                          ios-o " " dbg-srcs " ext/touch/ios/AMUIKitHost.m " main-m " " fw " -o " b-arm-o1))
+         (cmd-arm-os (cat emit-arm64 " " src " " ios-o " app ios wave3 && "
+                          "xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fobjc-arc -Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip -Iext/touch/core -Iext/touch/ios "
+                          ios-o " " aot-srcs " ext/touch/ios/AMUIKitHost.m " main-m " " fw " -o " b-arm-os " && strip -x " b-arm-os))
+         (cmd-c-o0 (cat emit-aot " " src " " c-file " app && "
+                        "xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fobjc-arc -O0 -Iext/touch/core -Iext/touch/ios "
+                        c-file " " dbg-srcs " ext/touch/ios/AMUIKitHost.m " main-m " " fw " -o " b-c-o0))
+         (cmd-c-o2 (cat emit-aot " " src " " c-file " app && "
+                        "xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fobjc-arc -O2 -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip -Iext/touch/core -Iext/touch/ios "
+                        c-file " " aot-srcs " ext/touch/ios/AMUIKitHost.m " main-m " " fw " -o " b-c-o2 " && strip -x " b-c-o2))
+         (st-arm-o1 (measure-sh (list ios-o b-arm-o1) cmd-arm-o1 b-arm-o1 warm reps (cat id " full arm64 -O1")))
+         (st-arm-os (measure-sh (list ios-o b-arm-os) cmd-arm-os b-arm-os warm reps (cat id " full arm64 -Os")))
+         (tx-arm-os (macho-text-bytes b-arm-os (cat id " full arm64 -Os")))
+         (st-c-o0 (measure-sh (list c-file b-c-o0) cmd-c-o0 b-c-o0 warm reps (cat id " full c11 -O0")))
+         (st-c-o2 (measure-sh (list c-file b-c-o2) cmd-c-o2 b-c-o2 warm reps (cat id " full c11 -O2")))
+         (tx-c-o2 (macho-text-bytes b-c-o2 (cat id " full c11 -O2"))))
+    (print (cat "  [macos-ios from-scratch " id "] arm64(-O1/-Os)="
+                (fmt-ms (benchstat-median-us st-arm-o1)) "/" (fmt-ms (benchstat-median-us st-arm-os))
+                " | c11(-O0/-O2)="
+                (fmt-ms (benchstat-median-us st-c-o0)) "/" (fmt-ms (benchstat-median-us st-c-o2))))
+    (cat ",\n"
+         "      \"alien_direct_arm64_full_from_scratch_o1\": " (stat-json st-arm-o1) ",\n"
+         "      \"alien_direct_arm64_full_from_scratch_os\": " (stat-with-text-json st-arm-os tx-arm-os) ",\n"
+         "      \"c11_clang_full_from_scratch_o0\": " (stat-json st-c-o0) ",\n"
+         "      \"c11_clang_full_from_scratch_o2\": " (stat-with-text-json st-c-o2 tx-c-o2))))
+
+;; Benchmark one AlienTouch workload on Apple Silicon macOS (Xcode iphoneos ARM64 SDK).
+(def- bench-macos-one ((w Workload) (work-dir str) (bdir str) (main-m str)
+                       (quick bool)) -> str (!exec !fs-ro !io)
+  (let* ((id (workload-id w))
+         (app (workload-app-name w))
+         (src (workload-src-path w))
+         (d (cat work-dir "/" id))
+         (_ (must-exec (list "mkdir" "-p" d) (cat "mkdir " id)))
+         (fast-w (if quick 1 2))
+         (fast-n (if quick 3 15))
+         (c-w (if quick 1 2))
+         (c-n (if quick 3 11))
+         (sw-w 1)
+         (sw-n (if quick 2 5))
+         (emit-arm64 (cat bdir "/emit_arm64"))
+         (emit-aot (cat bdir "/emit_aot"))
+         (emit-sw (cat bdir "/emit_swift"))
+         (lib-dbg (cat work-dir "/libalien_uikit_dbg.a"))
+         (lib-rel (cat work-dir "/libalien_uikit_rel.a"))
+         ;; 1. Alien Direct ARM64 AOT (.o + linked AOT-only iphoneos ARM64 UIKit Mach-O)
+         (ios-o (cat d "/app_ios.o"))
+         (bin-o1 (cat d "/app_arm64_o1"))
+         (bin-o2 (cat d "/app_arm64_o2"))
+         (bin-os (cat d "/app_arm64_os"))
+         (bin-os-unstripped (cat d "/app_arm64_os_unstripped"))
+         (st-arm-o (measure-steps (list ios-o)
+                     (list (list emit-arm64 src ios-o "app" "ios" "wave3"))
+                     ios-o fast-w fast-n (cat id " emit_arm64")))
+         (sz-arm-o (macho-size ios-o (cat id " app_ios.o")))
+         (st-arm-o1 (measure-steps (list ios-o bin-o1)
+                      (list (list emit-arm64 src ios-o "app" "ios" "wave3")
+                            (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
+                                          "-miphoneos-version-min=17.0" "-O1" ios-o lib-dbg)
+                                    (append (ios-frameworks) (list "-o" bin-o1))))
+                      bin-o1 fast-w fast-n (cat id " arm64 link -O1")))
+         (st-arm-o2 (measure-steps (list ios-o bin-o2)
+                      (list (list emit-arm64 src ios-o "app" "ios" "wave3")
+                            (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
+                                          "-miphoneos-version-min=17.0" "-O2" "-Wl,-dead_strip" ios-o lib-rel)
+                                    (append (ios-frameworks) (list "-o" bin-o2)))
+                            (list "strip" "-x" bin-o2))
+                      bin-o2 fast-w fast-n (cat id " arm64 link -O2")))
+         (sz-arm-o2 (macho-size bin-o2 (cat id " arm64 link -O2")))
+         ;; Pre-strip zero-VM symbol audit on linked AOT-only release Mach-O
+         (_ (must-exec (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
+                                     "-miphoneos-version-min=17.0" "-Os" "-Wl,-dead_strip" ios-o lib-rel)
+                               (append (ios-frameworks) (list "-o" bin-os-unstripped)))
+                       (cat id " link unstripped audit")))
+         (_ (assert-zero-vm-macho bin-os-unstripped (cat id " arm64 AOT-only -Os")))
+         (st-arm-os (measure-steps (list ios-o bin-os)
+                      (list (list emit-arm64 src ios-o "app" "ios" "wave3")
+                            (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
+                                          "-miphoneos-version-min=17.0" "-Os" "-Wl,-dead_strip" ios-o lib-rel)
+                                    (append (ios-frameworks) (list "-o" bin-os)))
+                            (list "strip" "-x" bin-os))
+                      bin-os fast-w fast-n (cat id " arm64 link -Os")))
+         (sz-arm-os (macho-size bin-os (cat id " arm64 link -Os")))
+         ;; 2. C11 lowered (emit_aot + iphoneos clang -O0 debug and -O2 AOT-only release)
+         (c-file (cat d "/app.c"))
+         (c-bin-o0 (cat d "/app_c11_o0"))
+         (c-bin-o2 (cat d "/app_c11_o2"))
+         (st-emit-c (measure-steps (list c-file)
+                      (list (list emit-aot src c-file "app"))
+                      c-file fast-w fast-n (cat id " emit_aot")))
+         (st-c-o0 (measure-steps (list c-file c-bin-o0)
+                    (list (list emit-aot src c-file "app")
+                          (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
+                                        "-miphoneos-version-min=17.0" "-std=c11" "-O0" "-Iext/touch/core"
+                                        c-file lib-dbg)
+                                  (append (ios-frameworks) (list "-o" c-bin-o0))))
+                    c-bin-o0 c-w c-n (cat id " c11 -O0 link")))
+         (st-c-o2 (measure-steps (list c-file c-bin-o2)
+                    (list (list emit-aot src c-file "app")
+                          (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
+                                        "-miphoneos-version-min=17.0" "-std=c11" "-O2"
+                                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                        "-Wl,-dead_strip" "-Iext/touch/core" c-file lib-rel)
+                                  (append (ios-frameworks) (list "-o" c-bin-o2)))
+                          (list "strip" "-x" c-bin-o2))
+                    c-bin-o2 c-w c-n (cat id " c11 -O2 link")))
+         (sz-c-o2 (macho-size c-bin-o2 (cat id " c11 -O2 link")))
+         ;; 3. Swift 6 + SwiftUI (eject + iphoneos swiftc -Onone, -O, -Osize + strip -x)
+         (sw-dir (cat d "/swift_proj"))
+         (sw-lock (cat sw-dir ".eject.lock"))
+         (sw-gen (cat sw-dir "/Sources/" app "/" app "Generated.swift"))
+         (sw-app (cat sw-dir "/Sources/" app "/" app "App.swift"))
+         (st-emit-sw (measure-steps (list sw-dir sw-lock)
+                       (list (list emit-sw src "--app-name" app "--mode" "eject" "--release" "--out" sw-dir))
+                       sw-gen fast-w fast-n (cat id " emit_swift eject")))
+         (sw-b-dbg (cat d "/sw_onone"))
+         (sw-b-rel (cat d "/sw_o"))
+         (sw-b-osz (cat d "/sw_osize"))
+         (st-sw-onone (measure-steps (list sw-b-dbg)
+                        (list (list "xcrun" "--sdk" "iphoneos" "swiftc"
+                                    "-swift-version" "6" "-strict-concurrency=complete"
+                                    "-target" "arm64-apple-ios17.0" "-Onone"
+                                    sw-gen sw-app "-o" sw-b-dbg))
+                        sw-b-dbg sw-w sw-n (cat id " swiftc -Onone")))
+         (st-sw-o (measure-steps (list sw-b-rel)
+                    (list (list "xcrun" "--sdk" "iphoneos" "swiftc"
+                                "-swift-version" "6" "-strict-concurrency=complete"
+                                "-target" "arm64-apple-ios17.0" "-O"
+                                sw-gen sw-app "-o" sw-b-rel))
+                    sw-b-rel sw-w sw-n (cat id " swiftc -O")))
+         (st-sw-osz (measure-steps (list sw-b-osz)
+                      (list (list "xcrun" "--sdk" "iphoneos" "swiftc"
+                                  "-swift-version" "6" "-strict-concurrency=complete"
+                                  "-target" "arm64-apple-ios17.0" "-Osize"
+                                  sw-gen sw-app "-o" sw-b-osz)
+                            (list "strip" "-x" sw-b-osz))
+                      sw-b-osz sw-w sw-n (cat id " swiftc -Osize")))
+         (sz-sw-osz (macho-size sw-b-osz (cat id " swiftc -Osize stripped")))
+         (fs-extra (if (or (equal id "alienpic") (equal id "pulse_feed"))
+                     (bench-macos-from-scratch id src d bdir main-m quick)
+                     "")))
+    (print (cat "  [macos-ios " id "] arm64(.o/link-O1/link-Os)="
+                (fmt-ms (benchstat-median-us st-arm-o)) "/"
+                (fmt-ms (benchstat-median-us st-arm-o1)) "/"
+                (fmt-ms (benchstat-median-us st-arm-os))
+                " (raw=" (str (sizeinfo-raw-bytes sz-arm-os)) " .text=" (str (sizeinfo-text-bytes sz-arm-os))
+                " gz9=" (str (sizeinfo-gzip9-bytes sz-arm-os)) ")"
+                " | c11(-O0/-O2)=" (fmt-ms (benchstat-median-us st-c-o0)) "/" (fmt-ms (benchstat-median-us st-c-o2))
+                " | swiftui(-Onone/-O/-Osize)=" (fmt-ms (benchstat-median-us st-sw-onone)) "/"
+                (fmt-ms (benchstat-median-us st-sw-o)) "/" (fmt-ms (benchstat-median-us st-sw-osz))
+                " (raw=" (str (sizeinfo-raw-bytes sz-sw-osz)) " .text=" (str (sizeinfo-text-bytes sz-sw-osz))
+                " gz9=" (str (sizeinfo-gzip9-bytes sz-sw-osz)) ")"))
+    (cat "    {\n"
+         "      \"workload\": " (json-str id) ",\n"
+         "      \"source\": " (json-str src) ",\n"
+         "      \"zero_vm_symbols_audit\": \"PASS\",\n"
+         "      \"alien_direct_arm64_ios_obj\": " (stat-with-text-json st-arm-o (sizeinfo-text-bytes sz-arm-o)) ",\n"
+         "      \"alien_direct_arm64_linked_debug_o1\": " (stat-json st-arm-o1) ",\n"
+         "      \"alien_direct_arm64_linked_release_o2\": " (stat-with-text-json st-arm-o2 (sizeinfo-text-bytes sz-arm-o2)) ",\n"
+         "      \"alien_direct_arm64_linked_release_os\": " (stat-with-text-json st-arm-os (sizeinfo-text-bytes sz-arm-os)) ",\n"
+         "      \"alien_emit_c11\": " (stat-json st-emit-c) ",\n"
+         "      \"c11_clang_o0_linked\": " (stat-json st-c-o0) ",\n"
+         "      \"c11_clang_o2_linked\": " (stat-with-text-json st-c-o2 (sizeinfo-text-bytes sz-c-o2)) ",\n"
+         "      \"alien_emit_swift\": " (stat-json st-emit-sw) ",\n"
+         "      \"swiftc_onone\": " (stat-json st-sw-onone) ",\n"
+         "      \"swiftc_o\": " (stat-json st-sw-o) ",\n"
+         "      \"swiftc_osize_stripped\": " (stat-with-text-json st-sw-osz (sizeinfo-text-bytes sz-sw-osz)) fs-extra "\n"
+         "    }")))
+
+(def- bench-macos-list ((ws (list Workload)) (work-dir str) (bdir str) (main-m str)
+                        (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
+  (if (null ws)
+    (reverse acc)
+    (bench-macos-list (cdr ws) work-dir bdir main-m quick
+                      (cons (bench-macos-one (car ws) work-dir bdir main-m quick) acc))))
+
+;; Execute full Apple Silicon macOS (Xcode iphoneos ARM64 SDK) clean AOT compile-time + size suite.
+(def- run-macos-ios ((opts CliOpts)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((work-dir (cliopts-work-dir opts))
+         (bdir (cliopts-bin-dir opts))
+         (_ (if (equal bdir "") (error "macos-ios mode requires --bin-dir <dir with native arm64 emit_arm64/emit_aot/emit_swift>") 0))
+         (_ (must-exec (list "mkdir" "-p" work-dir) "mkdir work-dir"))
+         (main-m (cat work-dir "/clean_aot_uikit_main.m"))
+         (_ (write-file main-m (ios-uikit-main-m)))
+         (xcode-ver (chomp (must-sh "xcodebuild -version | tr '\n' ' '" "xcodebuild version")))
+         (swift-ver (chomp (must-sh "xcrun --sdk iphoneos swiftc --version | head -1" "ios swiftc version")))
+         (clang-ver (chomp (must-sh "xcrun --sdk iphoneos clang --version | head -1" "ios clang version")))
+         (cpu-brand (chomp (must-sh "sysctl -n machdep.cpu.brand_string" "mac cpu")))
+         (ws (selected-workloads (cliopts-workload-filter opts)))
+         (_ (print "=== Clean AOT Compile-Time + Stripped Size Benchmark (Apple Silicon macOS / Xcode iphoneos ARM64) ==="))
+         (_ (build-macos-ios-libs work-dir main-m))
+         (w-rows (bench-macos-list ws work-dir bdir main-m (cliopts-quick opts) nil))
+         ;; Handwritten SwiftUI PulseFeedApp.swift comparator
+         (hw-src "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift")
+         (hw-w (if (cliopts-quick opts) 1 2))
+         (hw-n (if (cliopts-quick opts) 3 9))
+         (hw-dbg (cat work-dir "/hw_pf_onone"))
+         (hw-rel (cat work-dir "/hw_pf_o"))
+         (hw-osz (cat work-dir "/hw_pf_osize"))
+         (st-hw-onone (measure-steps (list hw-dbg)
+                        (list (list "xcrun" "--sdk" "iphoneos" "swiftc" "-parse-as-library"
+                                    "-swift-version" "6" "-strict-concurrency=complete"
+                                    "-target" "arm64-apple-ios17.0" "-Onone"
+                                    hw-src "-o" hw-dbg))
+                        hw-dbg hw-w hw-n "handwritten PulseFeedApp.swift -Onone"))
+         (st-hw-o (measure-steps (list hw-rel)
+                    (list (list "xcrun" "--sdk" "iphoneos" "swiftc" "-parse-as-library"
+                                "-swift-version" "6" "-strict-concurrency=complete"
+                                "-target" "arm64-apple-ios17.0" "-O"
+                                hw-src "-o" hw-rel))
+                    hw-rel hw-w hw-n "handwritten PulseFeedApp.swift -O"))
+         (st-hw-osz (measure-steps (list hw-osz)
+                      (list (list "xcrun" "--sdk" "iphoneos" "swiftc" "-parse-as-library"
+                                  "-swift-version" "6" "-strict-concurrency=complete"
+                                  "-target" "arm64-apple-ios17.0" "-Osize"
+                                  hw-src "-o" hw-osz)
+                            (list "strip" "-x" hw-osz))
+                      hw-osz hw-w hw-n "handwritten PulseFeedApp.swift -Osize"))
+         (sz-hw-osz (macho-size hw-osz "handwritten PulseFeedApp.swift -Osize stripped"))
+         (_ (print (cat "  [macos-ios handwritten PulseFeedApp.swift] swiftui(-Onone/-O/-Osize)="
+                        (fmt-ms (benchstat-median-us st-hw-onone)) "/"
+                        (fmt-ms (benchstat-median-us st-hw-o)) "/"
+                        (fmt-ms (benchstat-median-us st-hw-osz))
+                        " (raw=" (str (sizeinfo-raw-bytes sz-hw-osz))
+                        " .text=" (str (sizeinfo-text-bytes sz-hw-osz))
+                        " gz9=" (str (sizeinfo-gzip9-bytes sz-hw-osz)) ")")))
+         (json (cat "{\n"
+                    "  \"platform\": \"macos-arm64-iphoneos\",\n"
+                    "  \"cpu\": " (json-str cpu-brand) ",\n"
+                    "  \"methodology\": \"Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip via xcrun nm) and strip -x; raw, __TEXT/__text (xcrun size -m), and gzip -9 sizes are measured on the exact same stripped Mach-O executable (excluding demo assets).\",\n"
+                    "  \"toolchains\": {\n"
+                    "    \"xcode\": " (json-str xcode-ver) ",\n"
+                    "    \"swiftc\": " (json-str swift-ver) ",\n"
+                    "    \"clang\": " (json-str clang-ver) "\n"
+                    "  },\n"
+                    "  \"workloads\": [\n" (join-sep w-rows ",\n") "\n  ],\n"
+                    "  \"handwritten_swiftui_pulse_feed\": {\n"
+                    "    \"source\": " (json-str hw-src) ",\n"
+                    "    \"swiftc_onone\": " (stat-json st-hw-onone) ",\n"
+                    "    \"swiftc_o\": " (stat-json st-hw-o) ",\n"
+                    "    \"swiftc_osize_stripped\": " (stat-with-text-json st-hw-osz (sizeinfo-text-bytes sz-hw-osz)) "\n"
+                    "  }\n"
+                    "}\n")))
+    (write-file (cliopts-out-path opts) json)
+    (print (cat "[PASS] wrote " (cliopts-out-path opts)))
+    0))
+
+;; Execute standalone Android SDK 35 Compose Gradle clean compile-time + perf + APK/DEX suite.
+(def- run-linux-gradle ((opts CliOpts)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((work-dir (cliopts-work-dir opts))
+         (_ (must-exec (list "mkdir" "-p" work-dir) "mkdir work-dir"))
+         (bdir (ensure-linux-bins work-dir (cliopts-bin-dir opts)))
+         (home (sh/getenv-or "HOME" ""))
+         (sdk-dir (sh/getenv-or "ANDROID_SDK_ROOT" (cat home "/.local/android-sdk")))
+         (gradle (sh/getenv-or "GRADLE" (cat home "/.local/opt/gradle-8.11.1/bin/gradle")))
+         (gradle-ver (chomp (must-sh (cat gradle " --version | grep '^Gradle ' | head -1") "gradle version")))
+         (_ (print "=== Clean AOT Compile-Time + Perf Stat Benchmark (Android SDK 35 Gradle Compose + R8) ==="))
+         (g-rows (bench-linux-gradle work-dir bdir gradle sdk-dir (cliopts-workload-filter opts) (cliopts-quick opts)))
+         (json (cat "{\n"
+                    "  \"platform\": \"linux-x86_64-android-gradle\",\n"
+                    "  \"methodology\": \"Cold-process clean Android SDK 35 Gradle compilation (gradle -p <dir> --no-daemon --no-build-cache --offline, deleting app/build and .gradle before every trial, zero hot reload, zero daemon, zero incremental cache) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.\",\n"
+                    "  \"toolchains\": {\n"
+                    "    \"gradle\": " (json-str gradle-ver) ",\n"
+                    "    \"android_sdk\": \"Android SDK 35, build-tools 35.0.0 (d8), AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, JDK 21\"\n"
+                    "  },\n"
+                    "  \"android_gradle_compose\": [\n" (join-sep g-rows ",\n") "\n  ]\n"
+                    "}\n")))
+    (write-file (cliopts-out-path opts) json)
+    (print (cat "[PASS] wrote " (cliopts-out-path opts)))
+    0))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((opts (parse-args (cdr (sys-argv))
+                 (make-cliopts "" "" "/tmp/clean_aot_bench_work" "" "" nil nil))))
+    (cond
+      ((equal (cliopts-out-path opts) "")
+       (progn (print-err "usage: bench_clean_aot_compile.aln --mode linux|linux-perf|linux-gradle|macos-ios --out FILE [--work DIR] [--bin-dir DIR] [--workload ID] [--quick] [--skip-gradle]") 2))
+      ((equal (cliopts-mode opts) "linux") (run-linux opts))
+      ((equal (cliopts-mode opts) "linux-perf") (run-linux-perf opts))
+      ((equal (cliopts-mode opts) "linux-gradle") (run-linux-gradle opts))
+      ((equal (cliopts-mode opts) "macos-ios") (run-macos-ios opts))
+      (t (progn (print-err (cat "unknown --mode: " (cliopts-mode opts))) 2)))))
