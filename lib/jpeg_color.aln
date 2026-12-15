@@ -1346,7 +1346,7 @@
              ((cp !u8-vec) (u8-vec-make (fxshl cw 2) 0)))
         (ops/freeze-u8-local (prog-render-420-direct! dst w h c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 bh1 0 mrows ps cs cp)))))
 
-  ;; Probes whether R5 flt=19 mode=2 AVX2 batched IDCT is active on this host (returns nil on Wasm32/AArch64/non-AVX2).
+  ;; Probes whether R5 flt=19 mode=2 AVX2/NEON batched IDCT is active on this host (returns nil on Wasm32/scalar).
   ;; Uses the exact production call shape of prog-render-420-strip (bw=1, ny=1, 64B dst, 128B coef, 192B qzz).
   (def prog-idct-r5-hw-ok? () -> bool
     (let* ((c (ops/freeze-u8-local (u8-vec-set (u8-vec-make 128 0) 0 8)))
@@ -1452,13 +1452,15 @@
            (mrows (fxshr (fx+ h 15) 4))
            (out-b (fx* (fx* sw sh) 3))
            (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
-      (if (or (fx= ms 0) (fx< w 1) (fx< h 1) (fx< sw 1) (fx< sh 1) (fx> sw pw)
+      (if (or (fx= ms 0) (fx< w 1) (fx> w 65536) (fx< h 1) (fx> h 65536)
+              (fx< sw 1) (fx< sh 1) (fx> sw pw)
               (fx< bw0 1) (fx> bw0 4096) (fx< bh0 1) (fx> bh0 4096)
               (fx< bw1 1) (fx> bw1 4096) (fx< bh1 1) (fx> bh1 4096)
-              (not (fx= bw0 (fxshl bw1 1))) (fx< bh1 mrows)
+              (not (fx= bw0 (fxshl bw1 1))) (fx< bh0 (fxshr (fx+ h 7) 3)) (fx< bh1 mrows)
               (fx< (u8-vec-len c0) (fxshl (fx* bw0 bh0) 7))
               (fx< (u8-vec-len c1) (fxshl (fx* bw1 bh1) 7))
               (fx< (u8-vec-len c2) (fxshl (fx* bw1 bh1) 7))
+              (fx< (i64-vec-len qt0) 64) (fx< (i64-vec-len qt1) 64) (fx< (i64-vec-len qt2) 64)
               (not (qtab-s16-ok? qt0 0)) (not (qtab-s16-ok? qt1 0)) (not (qtab-s16-ok? qt2 0))
               (fx> out-b lim-b)
               (and (fx= cm 2)

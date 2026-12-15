@@ -1547,13 +1547,21 @@
     (test-flt16-scaled-canary 6 mtab zraw hw-on))
   0)
 
-;; Helper: builds a 192-byte flt=19 qzz table (q[k] = 3+(k&7) as s16 + identity zz[k]=k) for scaled IDCT tests.
+;; Helper: builds a 192-byte flt=19 qzz table (q[k] = 3+(k&7) as s16 + canonical JPEG zigzag-to-natural permutation).
 (def- mk-flt19-qzz ((i i64) (dst !u8-vec)) -> !u8-vec
-  (if (fx>= i 64)
+  (let ((zz '(0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5
+              12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28
+              35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51
+              58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63)))
+    (mk-flt19-qzz-loop 0 zz dst)))
+
+;; Recursive fill helper for mk-flt19-qzz writing q[i] and canonical zz[i].
+(def- mk-flt19-qzz-loop ((i i64) (zz (list i64)) (dst !u8-vec)) -> !u8-vec
+  (if (or (fx>= i 64) (null zz))
     dst
     (let* ((q (fx+ 3 (fxand i 7)))
            ((d0 !u8-vec) (u8-vec-set-u16 dst (fxshl i 1) q)))
-      (mk-flt19-qzz (fx+ i 1) (u8-vec-set d0 (fx+ 128 i) i)))))
+      (mk-flt19-qzz-loop (fx+ i 1) (cdr zz) (u8-vec-set d0 (fx+ 128 i) (car zz))))))
 
 ;; Helper: fills nblks*64 s16 zigzag coeffs with non-constant AC energy (small enough for s16 range check).
 (def- mk-flt19-coefs ((i i64) (n i64) (dst !u8-vec)) -> !u8-vec
@@ -1563,23 +1571,50 @@
            (u16 (fxand v 65535)))
       (mk-flt19-coefs (fx+ i 1) n (u8-vec-set-u16 dst (fxshl i 1) u16)))))
 
-;; Verifies flt=19 modes 6/7/8 (4x4, 2x2, 1x1) + mode 2/5 OOB rejection, head/tail canaries, and 4-way non-constant AC parity.
+;; Helper: builds a 4608B flt=19 AC Huffman table where 1-bit code 0 maps to ZRL (0xF0) for terminal-ZRL testing.
+(def- mk-zrl-ac-tab () -> u8-vec
+  (let* (((t0 !u8-vec) (u8-vec-make 4608 0))
+         ;; 10-bit fast table entries [0..511]: len=1 | (0xF0 << 6) = 1 + 15360 = 15361.
+         ((t1 !u8-vec) (mk-zrl-fast-loop 0 t0))
+         ((t2 !u8-vec) (u8-vec-set-u32 t1 4096 1)))
+    (u8-vec-set t2 4224 240)))
+
+;; Fills entries 0..511 of the 10-bit fast AC table with len=1, sym=0xF0.
+(def- mk-zrl-fast-loop ((i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= i 512)
+    dst
+    (mk-zrl-fast-loop (fx+ i 1) (u8-vec-set-u32 dst (fxshl i 2) 15361))))
+
+;; Verifies flt=19 modes 6/7/8 + mode 2/5 OOB (incl. non-bijective/non-canonical zz), canaries, terminal ZRL, and 4-way parity.
 (def- test-flt19-scaled-parity () -> str (!try)
   (let* ((qzz (mk-flt19-qzz 0 (u8-vec-make 192 0)))
          (bad-q (u8-vec-set (mk-flt19-qzz 0 (u8-vec-make 192 0)) 128 64))
+         (dup-q (u8-vec-make 192 0))
+         (swp-q (u8-vec-set (u8-vec-set (mk-flt19-qzz 0 (u8-vec-make 192 0)) 128 1) 129 0))
          (c6 (mk-flt19-coefs 0 (fx* 6 64) (u8-vec-make (fx* 6 128) 0)))
          (c-big (u8-vec-set-u16 (mk-flt19-coefs 0 64 (u8-vec-make 128 0)) 2 500)))
     (chk-err (lambda () (u8-vec-png-unfilter-row 19 9 (u8-vec-make 256 0) 3 c6 0 qzz 0 2)) "flt19 mode=9 OOB")
     (chk-err (lambda () (u8-vec-png-unfilter-row 19 6 (u8-vec-make 95 0) 3 c6 0 qzz 0 2)) "flt19 mode=6 short dst OOB")
     (chk-err (lambda () (u8-vec-png-unfilter-row 19 7 (u8-vec-make 256 0) 3 (u8-vec-make 767 0) 0 qzz 0 2)) "flt19 mode=7 short raw OOB")
     (chk-err (lambda () (u8-vec-png-unfilter-row 19 8 (u8-vec-make 256 0) 3 c6 0 bad-q 0 2)) "flt19 mode=8 bad zz OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 19 6 (u8-vec-make 256 0) 1 c6 0 dup-q 0 1)) "flt19 mode=6 dup zz OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 19 7 (u8-vec-make 256 0) 1 c6 0 swp-q 0 1)) "flt19 mode=7 non-canonical zz OOB")
+    (chk-err (lambda () (u8-vec-png-unfilter-row 19 2 (u8-vec-make 256 0) 1 c6 0 dup-q 0 1)) "flt19 mode=2 dup zz OOB")
     (let* ((o6 (u8-vec-png-unfilter-row 19 6 (u8-vec-make 352 165) 3 c6 0 qzz 64 2))
            (o7 (u8-vec-png-unfilter-row 19 7 (u8-vec-make 352 165) 3 c6 0 qzz 64 2))
            (o8 (u8-vec-png-unfilter-row 19 8 (u8-vec-make 352 165) 3 c6 0 qzz 64 2))
            (s-ok (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c6 0 qzz 0 6))
            (s-ng (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 c-big 0 qzz 0 1))
            (st-ok (u8-vec-ref s-ok 0))
-           (st-ng (u8-vec-ref s-ng 0)))
+           (st-ng (u8-vec-ref s-ng 0))
+           ;; Terminal ZRL regression: AC First ss=1, se=16, 1-bit code 0 => 0xF0 (k: 1 -> 17 == se+1, valid!).
+           (ztab (mk-zrl-ac-tab))
+           (zraw (bytes-from-tvec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 3 0) 0 127) 1 255) 2 217) 0 3))
+           (zprm (fxor 1 (fxor (fxshl 16 8) (fxor (fxshl 1 24) (fxshl 1 40)))))
+           (zd0 (u8-vec-set-u32 (u8-vec-make 192 0) 160 1))
+           (zd1 (u8-vec-set-u32 (u8-vec-set-u32 zd0 176 (fxand zprm 4294967295)) 180 (fxshr zprm 32)))
+           (zout (u8-vec-png-unfilter-row 19 0 zd1 128 zraw 3 ztab 0 0))
+           (zst (u8-vec-ref zout 184)))
       (chk-canary o6 0 64 165 "flt19 mode=6 head canary")
       (chk-canary o6 160 352 165 "flt19 mode=6 tail canary")
       (chk-canary o7 0 64 165 "flt19 mode=7 head canary")
@@ -1587,6 +1622,7 @@
       (chk-canary o8 0 64 165 "flt19 mode=8 head canary")
       (chk-canary o8 70 352 165 "flt19 mode=8 tail canary")
       (chk (or (and (fx= st-ok 0) (fx= st-ng 0)) (and (fx= st-ok 1) (fx= st-ng 2))) "flt19 mode=5 safe/unsafe exact")
+      (chk (or (fx= st-ok 0) (fx= zst 1)) "flt19 mode=0 terminal ZRL k=se+1 accepted")
       (sha256 (cat (u8->str o6) (cat (u8->str o7) (u8->str o8)))))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40 NEON regressions + GC clone stress and returns hex digest.

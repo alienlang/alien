@@ -2829,7 +2829,7 @@
                      (if (< sym 0) (set! ok 0)
                        (let ((r i64 (shr sym 4)) (sz i64 (and sym 15)))
                          (if (== sz 0)
-                           (if (== r 15) (progn (set! k (+ k 16)) (if (> k se) (set! ok 0)))
+                           (if (== r 15) (progn (set! k (+ k 16)) (if (> k (+ se 1)) (set! ok 0)))
                              (if (== r 0) (set! k (+ se 1))
                                (let ((bc i64 (load i64 br 16)))
                                  (if (< bc r) (set! ok 0)
