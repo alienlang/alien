@@ -49,8 +49,10 @@
 (def- compile-catalog () -> (list any)
   (append (compile-catalog-v1) (append (compile-catalog-v2) (compile-catalog-apps))))
 
-;; Real-world application and library compiles (ids app_*): AlienDB, AlienDB Mobile, AlienWeb, crypto, ML retrieval and
-;; the media codecs, on x86-64, AArch64 and Wasm32, each compiled once per --full run. (Tier "heavy1", for compiles
+;; Real-world application and library compiles (ids app_*): AlienDB, AlienDB Mobile, AlienWeb, crypto, ML retrieval,
+;; the media codecs, the AlienPic universal touch app and its web DB and playground backend Wasm32 modules, and the
+;; AlienNet OS networking stack benchmark (TCP, HPACK, QPACK, TLS 1.3), on x86-64, AArch64 and Wasm32, each compiled
+;; once per --full run. (Tier "heavy1", for compiles
 ;; that should run only with --full --heavy, is supported but currently unused.)
 (def- compile-catalog-apps () -> (list any)
   (let ((ret "examples/ml/typed_retrieval_demo.aln")
@@ -58,6 +60,9 @@
         (dbb "bench/db/bench_aliendb.aln")
         (cry "examples/crypto_ct_verified.aln")
         (mf "lib/media_ffi_full_native.aln")
+        (ta "examples/alienpic/mvc/touch_app.aln")
+        (osn "bench/os_net/baselines/alien_os_net_bench_bin.aln")
+        (st (list "--strict-types" "--lib-dir" "lib"))
         (ld (list "--lib-dir" "lib"))
         (acr (list "--acr" "--strict-types" "--lib-dir" "lib")))
     (list (vec "app_aliendb_x64" "full1" dbb "-O2" "x86-64-linux" "elf" ld)
@@ -76,7 +81,16 @@
           (vec "app_ml_retrieval_a64" "full1" ret "-Os" "aarch64-linux" "elf" ld)
           (vec "app_ml_retrieval_wasm32" "full1" ret "-Os" "wasm32" "obj" ld)
           (vec "app_media_full_x64" "full1" mf "-Os" "x86-64-linux" "obj" (media-flags))
-          (vec "app_media_full_a64" "full1" mf "-Os" "aarch64-linux" "obj" (media-flags)))))
+          (vec "app_media_full_a64" "full1" mf "-Os" "aarch64-linux" "obj" (media-flags))
+          (vec "app_alienpic_touch_x64" "full1" ta "-O2" "x86-64-linux" "elf" st)
+          (vec "app_alienpic_touch_a64" "full1" ta "-Os" "aarch64-linux" "elf" st)
+          (vec "app_alienpic_db_wasm32" "full1" "examples/alienpic/mvc/alienpic_db_wasm.aln" "-O1" "wasm32-web" "obj"
+               (list "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "8" "--lib-dir" "lib"))
+          (vec "app_alienpic_backend_wasm32" "full1" "examples/alienpic/playground/backend_wasm.aln" "-O1" "wasm32-web" "obj"
+               (list "--verify-ir" "--warn=non-exhaustive" "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16"
+                     "--wasm-stack-size" "512" "--lib-dir" "lib"))
+          (vec "app_os_net_x64" "full1" osn "-O2" "x86-64-linux" "elf" ld)
+          (vec "app_os_net_a64" "full1" osn "-Os" "aarch64-linux" "elf" ld))))
 
 ;; The v2 size-matrix compiles: AArch64 -O1/-O2/-Os code size, the media decode bundle (AArch64 -Os, the mobile
 ;; shipping configuration) and the lean live-web browser Wasm32 build.
@@ -121,12 +135,13 @@
         "pc_lib_o1_a64" "pc_lib_o2_a64" "pc_lib_os_a64" "media_os_a64" "browser_web_wasm32"
         "app_aliendb_x64" "app_aliendb_a64" "app_dbm_wasm32" "app_db_offline_wasm32" "app_web_starter_x64"
         "app_web_starter_a64" "app_crypto_x64" "app_crypto_a64" "app_ml_retrieval_x64" "app_ml_retrieval_a64"
-        "app_ml_retrieval_wasm32" "app_media_full_x64" "app_media_full_a64"))
+        "app_ml_retrieval_wasm32" "app_media_full_x64" "app_media_full_a64" "app_alienpic_touch_x64"
+        "app_alienpic_touch_a64" "app_alienpic_db_wasm32" "app_alienpic_backend_wasm32" "app_os_net_x64" "app_os_net_a64"))
 
 ;; Wasm32 outputs whose gzip -9 size is budgeted as size.<id>.gz9.
 (def- gz-outputs () -> (list str)
   (list "hello_o1_wasm32" "queens_o1_wasm32" "deltablue_o2_wasm32" "browser_web_wasm32" "app_dbm_wasm32"
-        "app_db_offline_wasm32" "app_ml_retrieval_wasm32"))
+        "app_db_offline_wasm32" "app_ml_retrieval_wasm32" "app_alienpic_db_wasm32" "app_alienpic_backend_wasm32"))
 
 ;; ELF outputs (x86-64 and AArch64) whose code, data and zero-fill sizes are budgeted (size.<id>.text, .data, .bss),
 ;; so code growth cannot hide behind data or padding changes: executables by PT_LOAD segment, relocatable objects (the
@@ -134,7 +149,8 @@
 (def- segment-outputs () -> (list str)
   (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64" "app_aliendb_x64" "app_web_starter_x64" "app_crypto_x64"
         "app_ml_retrieval_x64" "app_aliendb_a64" "app_web_starter_a64" "app_crypto_a64" "app_ml_retrieval_a64"
-        "app_media_full_x64" "app_media_full_a64" "media_os_a64"))
+        "app_media_full_x64" "app_media_full_a64" "media_os_a64" "app_alienpic_touch_x64" "app_alienpic_touch_a64"
+        "app_os_net_x64" "app_os_net_a64"))
 
 ;; x86-64 ELF outputs disassembled with objdump for the zero-(bad)-instruction invariant.
 (def- disasm-outputs () -> (list str)
@@ -178,14 +194,18 @@
              (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic_a64_aot.r@REP@.o" "alien_touch_aot" "android" "wave3")
              "emit" nil)
         (vec "app_alienpic_ambc" "full" "emit_bc" (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.r@REP@.ambc")
+             "emit" nil)
+        (vec "app_alienpic_wasm" "full" "emit_wasm" (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic.r@REP@.wasm")
              "emit" nil)))
 
 ;; Output file of repetition rep, size metric and 4-byte file magic of an emit entry (an app compiled by its own
-;; Alien-written compiler: the AlienPic AArch64 AOT object and its AMBC bytecode): #(file-name size-id magic).
+;; Alien-written compiler: the AlienPic AArch64 AOT object, its AMBC bytecode and its direct Wasm32 AOT module):
+;; #(file-name size-id magic).
 (def- emit-out ((id str) (rep i64)) -> (vec any)
-  (if (equal id "app_alienpic_aot")
-    (vec (cat "alienpic_a64_aot.r" (str rep) ".o") "size.alienpic_a64_aot.bytes" "\x7fELF")
-    (vec (cat "alienpic.r" (str rep) ".ambc") "size.app_alienpic_ambc.bytes" "AMBC")))
+  (cond
+    ((equal id "app_alienpic_aot") (vec (cat "alienpic_a64_aot.r" (str rep) ".o") "size.alienpic_a64_aot.bytes" "\x7fELF"))
+    ((equal id "app_alienpic_wasm") (vec (cat "alienpic.r" (str rep) ".wasm") "size.app_alienpic_wasm.bytes" "WASM"))
+    (t (vec (cat "alienpic.r" (str rep) ".ambc") "size.app_alienpic_ambc.bytes" "AMBC"))))
 
 ;; Expands emit arguments: a leading @ROOT@ or @WORK@ becomes the checkout or work directory, and @REP@ in the rest of
 ;; the argument becomes the repetition number (markers inside the expanded directories are never touched).
@@ -231,7 +251,8 @@
         (vec "actors" "bench/perf_guard/actors.aln" (list "--acr") "elf" "")
         (vec "hello_elf" "examples/hello_pure.aln" nil "elf" "hello_o1_x64" "-O1")
         (vec "emit_arm64" "examples/touch/emit_arm64.aln" (list "--lib-dir" "lib") "elf" "")
-        (vec "emit_bc" "examples/touch/emit_bytecode.aln" (list "--lib-dir" "lib") "elf" "")))
+        (vec "emit_bc" "examples/touch/emit_bytecode.aln" (list "--lib-dir" "lib") "elf" "")
+        (vec "emit_wasm" "examples/touch/emit_wasm.aln" (list "--lib-dir" "lib") "elf" "")))
 
 ;; Optimization level of a runtime build (slot 5, default -O2).
 (def- build-opt ((b any)) -> str
@@ -677,7 +698,7 @@
 ;; Every host-independent metric id of the catalog (sizes and invariants, every tier).
 (def- all-size-ids () -> (list str)
   (append (list "size.compiler.bytes" "size.src.loc" "size.compiler.text" "size.compiler.data" "size.compiler.bss"
-                "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes" "invariant.elf_wx_segments" "invariant.elf_exec_stack"
+                "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes" "size.app_alienpic_wasm.bytes" "invariant.elf_wx_segments" "invariant.elf_exec_stack"
                 "invariant.elf_dynamic" "invariant.elf_unreadable" "invariant.src_files_over_cap" "invariant.disasm_bad"
                 "invariant.browser_web_over_1mib" "invariant.stage2_fixed_point")
           (append (size-id-list (sized-outputs)) (seg-ids (segment-outputs) nil))))
@@ -1114,12 +1135,14 @@
 
 ;; Structural check of an emit output beyond its magic: an AMBC file must be format version 1, its header length field (bytes 8-11) must equal
 ;; the file size, it must hold the 48-byte header plus the trailer, and its last 32 bytes must be the SHA-256 of everything before them (the trailer the VM verifies);
-;; the AOT object must be a well-formed AArch64 (machine 183) relocatable with code (see output-valid-p).
+;; the AOT object must be a well-formed AArch64 (machine 183) relocatable with code and the Wasm32 AOT module a
+;; well-formed Wasm module (see output-valid-p).
 (def- emit-valid-p ((id str) (b str)) -> bool
-  (if (equal id "app_alienpic_aot")
-    (and (rel-valid-p b) (fx= (le b 18 2) 183))
-    (let ((n (len b)))
-      (and (fx>= n 80) (fx= (le b 4 4) 1) (fx= (le b 8 4) n) (equal (sha256 (sub b 0 (fx- n 32))) (sub b (fx- n 32) n))))))
+  (cond
+    ((equal id "app_alienpic_aot") (and (rel-valid-p b) (fx= (le b 18 2) 183)))
+    ((equal id "app_alienpic_wasm") (wasm-valid-p b))
+    (t (let ((n (len b)))
+         (and (fx>= n 80) (fx= (le b 4 4) 1) (fx= (le b 8 4) n) (equal (sha256 (sub b 0 (fx- n 32))) (sub b (fx- n 32) n)))))))
 
 ;; True when b is a well-formed compile output, so a truncated or corrupt file is a harness error rather than a size
 ;; win that --ratchet would record. Outputs for a native target must be ELF for its machine (62 x86-64, 183 AArch64):
@@ -1181,9 +1204,12 @@
                       st)
                     (cdr cs)))))
 
-;; The 4 magic bytes named by m ("\x7fELF" is 0x7f followed by ELF).
+;; The 4 magic bytes named by m ("\x7fELF" is 0x7f followed by ELF, "WASM" is 0x00 followed by asm).
 (def- magic-bytes ((m str)) -> str
-  (if (equal m "\x7fELF") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 127) "ELF")) m))
+  (cond
+    ((equal m "\x7fELF") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 127) "ELF")))
+    ((equal m "WASM") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 0) "asm")))
+    (t m)))
 
 ;; Adds the peak-RSS sample of a compile task that ran under the maxrss helper (a missing or zero value is an error).
 (def- absorb-rss ((cfg any) (st any) (id str)) -> any (!fs-ro !try)
@@ -2335,6 +2361,9 @@
                      (not (output-valid-p (st-machine (st-elf (list (vec 1 5 64 64))) 62) "aarch64-linux")) (not (emit-valid-p "app_alienpic_aot" (magic-bytes "\x7fELF")))
                      (emit-valid-p "app_alienpic_ambc" (st-ambc 1 80)) (not (emit-valid-p "app_alienpic_ambc" (st-ambc 1 81)))
                      (not (emit-valid-p "app_alienpic_ambc" (st-ambc 2 80)))
+                     (emit-valid-p "app_alienpic_wasm" (st-wasm (list 3 2 1 0 10 4 1 2 0 11)))
+                     (not (emit-valid-p "app_alienpic_wasm" (st-ambc 1 80))) (equal (magic-bytes "WASM") (sub (st-wasm nil) 0 4))
+                     (equal (at (emit-out "app_alienpic_wasm" 2) 0) "alienpic.r2.wasm")
                      (not (rel-valid-p (st-elf (list (vec 1 5 64 64)))))
                      (heavy1-id-p "size.lib_x.bytes" (list (vec "lib_x" "heavy1" "a.aln" "-O1" "x86-64-linux" "obj" nil)))
                      (equal (drop-exempt (map "stage2" t "heavy" nil "gzip-bin" "g" "objdump-bin" "o" "rss-helper" "/x"

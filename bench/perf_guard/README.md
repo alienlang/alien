@@ -45,13 +45,18 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - AlienPic (AlienTouch):
     - `app_alienpic_aot`: the AArch64 AOT object (`size.alienpic_a64_aot.bytes`).
     - `app_alienpic_ambc`: the AMBC bytecode that the web and mobile VMs run.
-    - The selector for both is `--only app_alienpic` (the size id keeps its older name, `size.alienpic_a64_aot.bytes`).
-    - Both are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF or `AMBC`), a valid structure (an AArch64 relocatable ELF with an in-bounds section table, or an AMBC header whose length field equals the file size) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
+    - `app_alienpic_wasm`: the direct Wasm32 AOT module (`examples/touch/emit_wasm.aln`, no external compiler).
+    - These three are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`, `emit_wasm.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF, `AMBC` or Wasm), a valid structure (an AArch64 relocatable ELF with an in-bounds section table, an AMBC file with version 1, matching length and SHA-256 trailer, or a well-formed Wasm module) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
+    - `app_alienpic_touch_x64` and `app_alienpic_touch_a64`: the universal AlienPic touch app (`examples/alienpic/mvc/touch_app.aln`, `--strict-types`, `-O2` and `-Os`).
+    - `app_alienpic_db_wasm32`: the web app's lazy AlienDB Mobile engine (`examples/alienpic/mvc/alienpic_db_wasm.aln`, `wasm32-web -O1` with the `build_web.aln` flags).
+    - `app_alienpic_backend_wasm32`: the playground's AlienWeb + AlienDB browser backend (`examples/alienpic/playground/backend_wasm.aln`, `wasm32-web -O1` with the `build_playground.aln` flags).
+    - The selector `--only app_alienpic` picks all of them (the AOT size id keeps its older name, `size.alienpic_a64_aot.bytes`).
   - AlienDB:
     - `app_aliendb_x64` and `app_aliendb_a64` (`bench/db/bench_aliendb.aln`, `-O2` and `-Os`).
     - `app_dbm_wasm32`: the AlienDB Mobile core profile, `lib/db_mobile/profile_core.aln`, Wasm32 `--lib`.
     - `app_db_offline_wasm32`: `examples/db/offline_wasm_app.aln`.
   - AlienWeb: `app_web_starter_x64` and `app_web_starter_a64` (`examples/web/starter_api.aln`, `--acr`).
+  - AlienNet: `app_os_net_x64` (`-O2`) and `app_os_net_a64` (`-Os`), the OS networking benchmark binary (`bench/os_net/baselines/alien_os_net_bench_bin.aln`: TCP, HPACK, QPACK and TLS 1.3 with every check active). These are the largest app compiles (about 160 billion instructions).
   - Cryptography: `app_crypto_x64` and `app_crypto_a64` (`examples/crypto_ct_verified.aln`).
   - ML: `app_ml_retrieval_x64`, `_a64` and `_wasm32` (`examples/ml/typed_retrieval_demo.aln`).
   - Media codecs: `app_media_full_x64` and `app_media_full_a64` (`lib/media_ffi_full_native.aln`, decode plus encode, `-Os`). Each takes about 40 s, so they run in parallel with the rest of the first repetition.
@@ -67,7 +72,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - x86-64 `hello`, `mini`, `richards`, `deltablue`, and `pc_lib` at `-O1/-O2/-Os`.
     - AArch64 `mini`, `deltablue` and `pc_lib` at `-O1/-O2/-Os` each, and the media bundle at `-Os`.
     - Wasm32 `hello`, `queens`, `deltablue` and the browser bundle.
-  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, crypto, ML), and the media library objects. Executables are measured by PT_LOAD segment; relocatable objects by allocated section (executable, other file-backed, SHT_NOBITS).
+  - `size.<id>.text/.data/.bss` for the x86-64 `hello`, `mini` and `deltablue` ELFs, the x86-64 and AArch64 ELFs of the real-world apps (AlienDB, AlienWeb, AlienNet, AlienPic touch, crypto, ML), and the media library objects. Executables are measured by PT_LOAD segment; relocatable objects by allocated section (executable, other file-backed, SHT_NOBITS).
   - `size.<id>.bytes` also covers every real-world app output (see above).
   - `size.<id>.gz9` (`gzip -9 -n`) for the Wasm32 outputs. These live in the host profile (keyed by CPU, not by gzip build), because the compressed size follows the gzip build.
   - `size.alienpic_a64_aot.bytes`: the AlienPic AArch64 object from the mobile AOT path (`examples/touch/emit_arm64.aln`; see the real-world section).
