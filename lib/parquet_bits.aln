@@ -209,7 +209,7 @@
     (let ((k (width mx)))
       (cond
         ((or (fx<= count 0) (fx< o 0) (fx> count (fx- (len out) o))) out)
-        ((not (and (fx>= mx 1) (fx<= k 32) (fx<= end (len s))
+        ((not (and (fx>= mx 1) (fx<= k 32) (fx<= count (max-run-values)) (fx<= end (len s))
                    (w/fits? p (fxshr (fx+ 7 (fx* count k)) 3) end)))
          (fail out o))
         (t (old-loop s p k mx o (fx+ o count) 0 out o)))))
@@ -258,7 +258,7 @@
     (let ((k (width mx)))
       (cond
         ((fx<= count 0) t)
-        ((not (and (fx>= mx 1) (fx<= k 32) (fx<= end (len s))
+        ((not (and (fx>= mx 1) (fx<= k 32) (fx<= count (max-run-values)) (fx<= end (len s))
                    (w/fits? p (fxshr (fx+ 7 (fx* count k)) 3) end))) nil)
         (t (legacy-scan-loop s p k mx count 0)))))
 
