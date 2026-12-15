@@ -576,7 +576,6 @@
       (cons '(lbl ".Lr5a_col_z")) (cons '(movz 0 0 0))
       (cons '(lbl ".Lr5a_col_r")) (cons '(str-x 31 28 224)) (cons '(ret)))))
 
-;; Top-level AArch64 NEON baseline/scaled JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6).
 ;; Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
 ;; Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
 (def- xa-r5a-jprog-idct-onto (acc)
