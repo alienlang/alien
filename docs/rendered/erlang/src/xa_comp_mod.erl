@@ -2704,7 +2704,9 @@ xa_air_m4b_sexp_mv_esc_p(Stk, M0) ->
                                         true -> al_cdr(Tl);
                                         false -> nil
                                     end,
-                                    case al_truthy(xa_air_m4b_sexp_has_mv_prod_p(xa_air_m4b_push_all(Lb, nil))) of
+                                    Lbstk = xa_air_m4b_push_all(Lb, nil),
+                                    case (al_truthy(xa_air_m4b_sexp_has_mv_prod_p(Lbstk)) orelse
+                                        al_truthy(xa_air_m4b_sexp_calls_mvm_p(Lbstk, M0))) of
                                         true -> true;
                                         false -> xa_air_m4b_sexp_mv_esc_p(xa_air_m4b_push_all(Lb, Rem), M0)
                                     end;
@@ -2975,19 +2977,16 @@ xa_air_m4b_safe_tail_bi_p(Nm, RtM) ->
                 (Nm =:= "f32-vec-ref"))
     end.
 
-%% Extract a bound variable name string from a parameter/binding entry (`sym` or `(sym type ...)`), else `nil`.
+%% Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 % local
 xa_air_m4b_bvar_name(B) ->
     case is_list(B) of
         true -> B;
         false -> case is_atom(B) of
             true -> al_str(B);
-            false -> case ((is_list(B) andalso B =/= []) andalso is_list(al_car(B))) of
-                true -> al_car(B);
-                false -> case ((is_list(B) andalso B =/= []) andalso is_atom(al_car(B))) of
-                    true -> al_str(al_car(B));
-                    false -> nil
-                end
+            false -> case (is_list(B) andalso B =/= []) of
+                true -> xa_air_m4b_bvar_name(al_car(B));
+                false -> nil
             end
         end
     end.
