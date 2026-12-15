@@ -603,66 +603,62 @@ function xaTrUniformTy(tys, first) {
 
 /** Conservative result types of the builtins monomorphization must see through to resolve dispatch. */
 function xaTrBuiltinTy(hn, tys) {
-  if (al_truthy(xaStrIn(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"))) {
-    return sym("i64");
-  } else if (al_truthy(xaStrIn(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"))) {
-    return sym("str");
-  } else if (al_equal(hn, "sym")) {
-    return sym("sym");
-  } else if (al_truthy(xaStrIn(
-    hn,
-    "null",
-    "pairp",
-    "vecp",
-    "mapp",
-    "numberp",
-    "stringp",
-    "symbolp",
-    "f64p",
-    "not",
-    "equal",
-    "eq",
-    "<",
-    ">",
-    "<=",
-    ">=",
-    "=",
-    "fx<",
-    "fx>",
-    "fx<=",
-    "fx>=",
-    "fx=",
-    "f64<",
-    "f64>",
-    "f64="
-  ))) {
-    return sym("bool");
-  } else if (al_truthy(xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "float"))) {
-    return sym("f64");
-  } else if (al_equal(hn, "list")) {
-    const u = xaTrUniformTy(tys, null);
-    if ((u === null)) {
-      return null;
-    } else {
-      return [sym("list"), u];
-    }
-  } else if (al_equal(hn, "vec")) {
-    const u = xaTrUniformTy(tys, null);
-    if ((u === null)) {
-      return null;
-    } else {
-      return [sym("vec"), u];
-    }
-  } else if (al_truthy(xaStrIn(hn, "+", "-", "*"))) {
-    if (al_truthy(xaTrAllTyP(tys, "i64"))) {
+  switch (xaKvCode(
+  hn,
+  " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+)) {
+    case 105n:
+    {
       return sym("i64");
-    } else if (al_truthy(xaTrAllTyP(tys, "f64"))) {
+    }
+    case 115n:
+    {
+      return sym("str");
+    }
+    case 121n:
+    {
+      return sym("sym");
+    }
+    case 98n:
+    {
+      return sym("bool");
+    }
+    case 102n:
+    {
       return sym("f64");
-    } else {
+    }
+    case 108n:
+    {
+      const u = xaTrUniformTy(tys, null);
+      if ((u === null)) {
+        return null;
+      } else {
+        return [sym("list"), u];
+      }
+    }
+    case 118n:
+    {
+      const u = xaTrUniformTy(tys, null);
+      if ((u === null)) {
+        return null;
+      } else {
+        return [sym("vec"), u];
+      }
+    }
+    case 97n:
+    {
+      if (al_truthy(xaTrAllTyP(tys, "i64"))) {
+        return sym("i64");
+      } else if (al_truthy(xaTrAllTyP(tys, "f64"))) {
+        return sym("f64");
+      } else {
+        return null;
+      }
+    }
+    default:
+    {
       return null;
     }
-  } else {
-    return null;
   }
 }
 

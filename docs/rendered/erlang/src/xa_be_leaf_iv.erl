@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 266 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 267 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_leaf_iv_p63/0, xa_be_leaf_iv_p64/0, xa_be_leaf_iv_smin/0, xa_be_leaf_iv_smax/0, xa_be_leaf_iv_umax/0, xa_be_leaf_iv_min/2, xa_be_leaf_iv_max/2, xa_be_leaf_iv_pow2/1, xa_be_leaf_iv_pow2_acc/2, xa_be_leaf_iv_fdiv/2, xa_be_leaf_iv_ceil8/1, xa_be_leaf_iv_floor8/1, xa_be_leaf_iv_bcm/2, xa_be_leaf_iv_puts/2, xa_be_leaf_iv_lo/1, xa_be_leaf_iv_hi/1, xa_be_leaf_iv_ulo/1, xa_be_leaf_iv_uhi/1, xa_be_leaf_iv_z/1, xa_be_leaf_iv_top/0, xa_be_leaf_iv_bridge/5, xa_be_leaf_iv_norm/5, xa_be_leaf_iv_sv/4, xa_be_leaf_iv_su/5, xa_be_leaf_iv_join/2, xa_be_leaf_iv_meet/2, xa_be_leaf_iv_leq/2, xa_be_leaf_iv_eqv/2, xa_be_leaf_iv_word/1, xa_be_leaf_iv_const/1, xa_be_leaf_iv_fix_p/1, xa_be_leaf_iv_seed/1, xa_be_leaf_iv_shcnt/1, xa_be_leaf_iv_immw/1, xa_be_leaf_iv_width/1, xa_be_leaf_iv_addsub/3, xa_be_leaf_iv_singw/1, xa_be_leaf_iv_mul/4, xa_be_leaf_iv_uand/2, xa_be_leaf_iv_uand_acc/4, xa_be_leaf_iv_and/4, xa_be_leaf_iv_orxor/3, xa_be_leaf_iv_shift/3, xa_be_leaf_iv_shift2/4, xa_be_leaf_iv_shift_rng/4, xa_be_leaf_iv_ovf_range/3, xa_be_leaf_iv_ovf_fits_p/3, xa_be_leaf_iv_ovf_val/3, xa_be_leaf_iv_xfer/6, xa_be_leaf_iv_cs/4, xa_be_leaf_iv_rf_lt/4, xa_be_leaf_iv_rf_ne1/2, xa_be_leaf_iv_refine/4, xa_be_leaf_iv_rf_swap/1, xa_be_leaf_iv_cmp_eval/3, xa_be_leaf_iv_cmp_op_p/1, xa_be_leaf_iv_term_refs/1, xa_be_leaf_iv_brefs/3, xa_be_leaf_iv_cfg/1, xa_be_leaf_iv_cfg_names/4, xa_be_leaf_iv_cfg_ptys/2, xa_be_leaf_iv_cfg_blks/5, xa_be_leaf_iv_cfg_bp_tys/4, xa_be_leaf_iv_cfg_insts/6, xa_be_leaf_iv_cfg_dsts/5, xa_be_leaf_iv_cfg_edges/5, xa_be_leaf_iv_cfg_uses/4, xa_be_leaf_iv_uses_insts/5, xa_be_leaf_iv_uses_ops/3, xa_be_leaf_iv_cfg_xuses/4, xa_be_leaf_iv_uses_add/3, xa_be_leaf_iv_xuses_op/3, xa_be_leaf_iv_sar3_src/3, xa_be_leaf_iv_pidx/3, xa_be_leaf_iv_sub_src/2, xa_be_leaf_iv_xuses_cmp_op/4, xa_be_leaf_iv_xuses_cmp/4, xa_be_leaf_iv_xuses_sel/4, xa_be_leaf_iv_xuses_mid/4, xa_be_leaf_iv_xuses_sr/4, xa_be_leaf_iv_xuses_insts/6, xa_be_leaf_iv_succs/2, xa_be_leaf_iv_preds/2, xa_be_leaf_iv_rpo/1, xa_be_leaf_iv_rpo_loop/4, xa_be_leaf_iv_rpo_pos/3, xa_be_leaf_iv_idom/3, xa_be_leaf_iv_idom_fix/5, xa_be_leaf_iv_idom_pass/5, xa_be_leaf_iv_idom_preds/4, xa_be_leaf_iv_isect/4, xa_be_leaf_iv_dom_p/3, xa_be_leaf_iv_reducible_p/4, xa_be_leaf_iv_retreat_ok_p/4, xa_be_leaf_iv_def/2, xa_be_leaf_iv_def_blk/2, xa_be_leaf_iv_ty/2, xa_be_leaf_iv_a0var/1, xa_be_leaf_iv_key/2, xa_be_leaf_iv_key_f/3, xa_be_leaf_iv_vkey/2, xa_be_leaf_iv_vkey_f/3, xa_be_leaf_iv_mask8/1, xa_be_leaf_iv_ckey/2, xa_be_leaf_iv_base/2, xa_be_leaf_iv_opv_env/3, xa_be_leaf_iv_env/2, xa_be_leaf_iv_at/3, xa_be_leaf_iv_oty/2, xa_be_leaf_iv_env_add/3, xa_be_leaf_iv_env_merge/2, xa_be_leaf_iv_env_merge_ks/3, xa_be_leaf_iv_vargs/1, xa_be_leaf_iv_ro_load/6, xa_be_leaf_iv_inst_eval/3, xa_be_leaf_iv_shl_factor/2, xa_be_leaf_iv_sr_lin/6, xa_be_leaf_iv_select_eval/6, xa_be_leaf_iv_sel_op/5, xa_be_leaf_iv_sel_op_step/5, xa_be_leaf_iv_gm_rem/4, xa_be_leaf_iv_gm_qd/2, xa_be_leaf_iv_gm_shq/4, xa_be_leaf_iv_gm_i64_dst_p/1, xa_be_leaf_iv_gm_q_ok_p/5, xa_be_leaf_iv_gm_ineq/4, xa_be_leaf_iv_gm_umulh/3, xa_be_leaf_iv_gm_addsh/3, xa_be_leaf_iv_gm_addsh1/4, xa_be_leaf_iv_ssrc/3, xa_be_leaf_iv_single_edge_var/3, xa_be_leaf_iv_mask_rem/4, xa_be_leaf_iv_mid/5, xa_be_leaf_iv_mid1/5, xa_be_leaf_iv_hconst/2, xa_be_leaf_iv_b1_of/2, xa_be_leaf_iv_br_info/2, xa_be_leaf_iv_rf_add/6, xa_be_leaf_iv_rf_map/5, xa_be_leaf_iv_edge_rf/3, xa_be_leaf_iv_edge_env/3, xa_be_leaf_iv_imp_of/2, xa_be_leaf_iv_imp_has_p/3, xa_be_leaf_iv_apply_imp/3, xa_be_leaf_iv_apply_imp_ks/4, xa_be_leaf_iv_apply_imp_e0/7, xa_be_leaf_iv_imp_chain_parent/8, xa_be_leaf_iv_apply_imp_ps/3, xa_be_leaf_iv_imp_seed_ps/2, xa_be_leaf_iv_imp_entry_ps/4, xa_be_leaf_iv_imp_grow_ps/3, xa_be_leaf_iv_imp_grow_blks/5, xa_be_leaf_iv_imp_grow_ps1/6, xa_be_leaf_iv_imp_args_in_p/6, xa_be_leaf_iv_imp_seed_ns/2, xa_be_leaf_iv_imp_br_add/4, xa_be_leaf_iv_imp_br_ns/5, xa_be_leaf_iv_imp_grow_ns/3, xa_be_leaf_iv_nonneg_p/1, xa_be_leaf_iv_imp_sub_src/4, xa_be_leaf_iv_imp_live_in_p/4, xa_be_leaf_iv_imp_chain_has_p/9, xa_be_leaf_iv_imp_pidx/4, xa_be_leaf_iv_imp_holds_p/5, xa_be_leaf_iv_imp_edge_ok_p/5, xa_be_leaf_iv_blk_imp/4, xa_be_leaf_iv_blk_imp_ns/8, xa_be_leaf_iv_blk_imp_ps/8, xa_be_leaf_iv_imp_eq/2, xa_be_leaf_iv_imp_eq_ks/3, xa_be_leaf_iv_imp_sound_p/4, xa_be_leaf_iv_imp_sound_ks/6, xa_be_leaf_iv_imp_sound_ps/6, xa_be_leaf_iv_split_preds/6, xa_be_leaf_iv_pass_p/3, xa_be_leaf_iv_step_of/4, xa_be_leaf_iv_step_addsub/4, xa_be_leaf_iv_step_base_p/4, xa_be_leaf_iv_steps/7, xa_be_leaf_iv_qstep_one/8, xa_be_leaf_iv_qstep/10, xa_be_leaf_iv_phi_idx/4, xa_be_leaf_iv_all_sign_p/2, xa_be_leaf_iv_all_eq_p/2, xa_be_leaf_iv_invariant_p/5, xa_be_leaf_iv_entry_param_p/2, xa_be_leaf_iv_pass_names/4, xa_be_leaf_iv_gparams/9, xa_be_leaf_iv_flip_cmp/1, xa_be_leaf_iv_hdr_phi/4, xa_be_leaf_iv_hdr_off/6, xa_be_leaf_iv_match_loop/5, xa_be_leaf_iv_slot_ref/2, xa_be_leaf_iv_backs_dom_p/3, xa_be_leaf_iv_loops/4, xa_be_leaf_iv_hull/2, xa_be_leaf_iv_b1_join/1, xa_be_leaf_iv_all_same_p/2, xa_be_leaf_iv_feasible/3, xa_be_leaf_iv_contrib/4, xa_be_leaf_iv_contribs/5, xa_be_leaf_iv_seed_of/3, xa_be_leaf_iv_closed_f/3, xa_be_leaf_iv_steps_z8_p/1, xa_be_leaf_iv_list_max/1, xa_be_leaf_iv_list_ext/3, xa_be_leaf_iv_list_min/1, xa_be_leaf_iv_closed_g/5, xa_be_leaf_iv_blk_env/3, xa_be_leaf_iv_has_back_or_base_p/4, xa_be_leaf_iv_env_jmerge/3, xa_be_leaf_iv_env_jks/5, xa_be_leaf_iv_ents/4, xa_be_leaf_iv_params_eval/4, xa_be_leaf_iv_pcontribs/5, xa_be_leaf_iv_gstep_latches/4, xa_be_leaf_iv_gvals/9, xa_be_leaf_iv_gfacts/3, xa_be_leaf_iv_gfind/2, xa_be_leaf_iv_plist/11, xa_be_leaf_iv_thresh/4, xa_be_leaf_iv_thr/8, xa_be_leaf_iv_put_param/2, xa_be_leaf_iv_put_params/3, xa_be_leaf_iv_put_facts/3, xa_be_leaf_iv_put_insts/6, xa_be_leaf_iv_env_eq/2, xa_be_leaf_iv_env_eq_ks/3, xa_be_leaf_iv_out_eenvs/2, xa_be_leaf_iv_eenvs_eq/2, xa_be_leaf_iv_visit/2, xa_be_leaf_iv_ef_stale/3, xa_be_leaf_iv_ef_drop/2, xa_be_leaf_iv_dependents_ck/3, xa_be_leaf_iv_arg_tgts/3, xa_be_leaf_iv_arg_tgts_k/3, xa_be_leaf_iv_ktgts/4, xa_be_leaf_iv_ktgts_rs/6, xa_be_leaf_iv_ktgts_as/6, xa_be_leaf_iv_ref_tgts/2, xa_be_leaf_iv_readers/3, xa_be_leaf_iv_imp_readers/4, xa_be_leaf_iv_imp_mentions_p/3, xa_be_leaf_iv_wl_add/3, xa_be_leaf_iv_wl_ins/3, xa_be_leaf_iv_wl_ins_acc/4, xa_be_leaf_iv_wl/3, xa_be_leaf_iv_env_sound_p/3, xa_be_leaf_iv_all_leq_p/2, xa_be_leaf_iv_chk_param/7, xa_be_leaf_iv_minus_refs/2, xa_be_leaf_iv_minus_refs_acc/3, xa_be_leaf_iv_chk_params/7, xa_be_leaf_iv_chk_insts/5, xa_be_leaf_iv_chk_facts/2, xa_be_leaf_iv_chk_blk/2, xa_be_leaf_iv_chk_all/2, xa_be_leaf_iv_kuses/4, xa_be_leaf_iv_kids/3, xa_be_leaf_iv_nparams/4, xa_be_leaf_iv_analyze/2, xa_be_leaf_iv_reached_p/2, xa_be_leaf_iv_decision/2, xa_be_leaf_iv_bidx/2]).
 
@@ -47,9 +47,10 @@ xa_be_leaf_iv_fdiv(X, D) ->
 
 %% Round x up / down to a multiple of 8.
 xa_be_leaf_iv_ceil8(X) ->
-    case (al_mod(X, 8) == 0) of
+    R = al_mod(X, 8),
+    case (R == 0) of
         true -> X;
-        false -> (X + (8 - al_mod(X, 8)))
+        false -> (X + (8 - R))
     end.
 
 xa_be_leaf_iv_floor8(X) ->
@@ -89,20 +90,39 @@ xa_be_leaf_iv_top() ->
 %% One bridging + Z-rounding pass: `lo >= 0 -> U := U intersect S`, `uhi <= 2^63 - 1 -> S := S intersect U` (the ONLY
 %% cross-view inference), and `Z` rounds both views inward to multiples of 8.
 xa_be_leaf_iv_bridge(Lo, Hi, Ulo, Uhi, Z) ->
-    U1lo = case (Lo >= 0) of
-        true -> xa_be_leaf_iv_max(Ulo, Lo);
+    P0 = (Lo >= 0),
+    U1lo = case al_truthy(P0) of
+        true ->
+            case (Ulo < Lo) of
+                true -> Lo;
+                false -> Ulo
+            end;
         false -> Ulo
     end,
-    U1hi = case (Lo >= 0) of
-        true -> xa_be_leaf_iv_min(Uhi, Hi);
+    U1hi = case al_truthy(P0) of
+        true ->
+            case (Uhi < Hi) of
+                true -> Uhi;
+                false -> Hi
+            end;
         false -> Uhi
     end,
-    S1lo = case (U1hi =< xa_be_leaf_iv_smax()) of
-        true -> xa_be_leaf_iv_max(Lo, U1lo);
+    Smax = xa_be_leaf_iv_smax(),
+    P1 = (U1hi =< Smax),
+    S1lo = case al_truthy(P1) of
+        true ->
+            case (Lo < U1lo) of
+                true -> U1lo;
+                false -> Lo
+            end;
         false -> Lo
     end,
-    S1hi = case (U1hi =< xa_be_leaf_iv_smax()) of
-        true -> xa_be_leaf_iv_min(Hi, U1hi);
+    S1hi = case al_truthy(P1) of
+        true ->
+            case (Hi < U1hi) of
+                true -> Hi;
+                false -> U1hi
+            end;
         false -> Hi
     end,
     case al_truthy(Z) of
@@ -116,62 +136,138 @@ xa_be_leaf_iv_bridge(Lo, Hi, Ulo, Uhi, Z) ->
         false -> [S1lo, S1hi, U1lo, U1hi]
     end.
 
+%% Zero-cons helper for `xa-be-leaf-iv-norm`: runs 1 or 2 bridging+Z passes (skipping pass 2 when pass 1 is a fixed point).
+% local
+xa_be_leaf_iv_norm_step(Lo, Hi, Ulo, Uhi, Z, Smax, Pass2) ->
+    P0 = (Lo >= 0),
+    U1lo = case al_truthy(P0) of
+        true ->
+            case (Ulo < Lo) of
+                true -> Lo;
+                false -> Ulo
+            end;
+        false -> Ulo
+    end,
+    U1hi = case al_truthy(P0) of
+        true ->
+            case (Uhi < Hi) of
+                true -> Uhi;
+                false -> Hi
+            end;
+        false -> Uhi
+    end,
+    P1 = (U1hi =< Smax),
+    S1lo = case al_truthy(P1) of
+        true ->
+            case (Lo < U1lo) of
+                true -> U1lo;
+                false -> Lo
+            end;
+        false -> Lo
+    end,
+    S1hi = case al_truthy(P1) of
+        true ->
+            case (Hi < U1hi) of
+                true -> Hi;
+                false -> U1hi
+            end;
+        false -> Hi
+    end,
+    R0 = case al_truthy(Z) of
+        true -> xa_be_leaf_iv_ceil8(S1lo);
+        false -> S1lo
+    end,
+    R1 = case al_truthy(Z) of
+        true -> xa_be_leaf_iv_floor8(S1hi);
+        false -> S1hi
+    end,
+    R2 = case al_truthy(Z) of
+        true -> xa_be_leaf_iv_ceil8(U1lo);
+        false -> U1lo
+    end,
+    R3 = case al_truthy(Z) of
+        true -> xa_be_leaf_iv_floor8(U1hi);
+        false -> U1hi
+    end,
+    case (al_truthy(Pass2) orelse
+        ((R0 == Lo) andalso (R1 == Hi) andalso (R2 == Ulo) andalso (R3 == Uhi))) of
+        true ->
+            case ((R0 > R1) orelse (R2 > R3)) of
+                true -> bot;
+                false ->
+                    al_vec([
+                        R0,
+                        R1,
+                        R2,
+                        R3,
+                        case al_truthy(Z) of
+                            true -> true;
+                            false -> nil
+                        end
+                    ])
+            end;
+        false -> xa_be_leaf_iv_norm_step(R0, R1, R2, R3, Z, Smax, true)
+    end.
+
 %% Normalize raw bounds into an AV: clamp to the word ranges, bridge twice, and return 'bot when any view is empty
 %% (an inverted interval is never stored).
 xa_be_leaf_iv_norm(Lo, Hi, Ulo, Uhi, Z) ->
-    B1 = xa_be_leaf_iv_bridge(
-        xa_be_leaf_iv_max(Lo, xa_be_leaf_iv_smin()),
-        xa_be_leaf_iv_min(Hi, xa_be_leaf_iv_smax()),
-        xa_be_leaf_iv_max(Ulo, 0),
-        xa_be_leaf_iv_min(Uhi, xa_be_leaf_iv_umax()),
-        Z
-    ),
-    B2 = xa_be_leaf_iv_bridge(al_nth(0, B1), al_nth(1, B1), al_nth(2, B1), al_nth(3, B1), Z),
-    case ((al_nth(0, B2) > al_nth(1, B2)) orelse (al_nth(2, B2) > al_nth(3, B2))) of
-        true -> bot;
-        false ->
-            al_vec([
-                al_nth(0, B2),
-                al_nth(1, B2),
-                al_nth(2, B2),
-                al_nth(3, B2),
-                case al_truthy(Z) of
-                    true -> true;
-                    false -> nil
-                end
-            ])
-    end.
+    Smin = xa_be_leaf_iv_smin(),
+    Smax = xa_be_leaf_iv_smax(),
+    Umax = xa_be_leaf_iv_umax(),
+    xa_be_leaf_iv_norm_step(
+        case (Lo < Smin) of
+            true -> Smin;
+            false -> Lo
+        end,
+        case (Hi < Smax) of
+            true -> Hi;
+            false -> Smax
+        end,
+        case (Ulo < 0) of
+            true -> 0;
+            false -> Ulo
+        end,
+        case (Uhi < Umax) of
+            true -> Uhi;
+            false -> Umax
+        end,
+        Z,
+        Smax,
+        nil
+    ).
 
 %% An AV from a signed interval only (top unsigned view), or top_s when `ok` is false or the bounds leave the word.
 xa_be_leaf_iv_sv(Ok, Lo, Hi, Z) ->
-    case (al_truthy(Ok) andalso
-        (Lo >= xa_be_leaf_iv_smin()) andalso
-        (Hi =< xa_be_leaf_iv_smax()) andalso
-        (Lo =< Hi)) of
-        true -> xa_be_leaf_iv_norm(Lo, Hi, 0, xa_be_leaf_iv_umax(), Z);
-        false -> xa_be_leaf_iv_norm(xa_be_leaf_iv_smin(), xa_be_leaf_iv_smax(), 0, xa_be_leaf_iv_umax(), Z)
+    Smin = xa_be_leaf_iv_smin(),
+    Smax = xa_be_leaf_iv_smax(),
+    Umax = xa_be_leaf_iv_umax(),
+    case (al_truthy(Ok) andalso (Lo >= Smin) andalso (Hi =< Smax) andalso (Lo =< Hi)) of
+        true -> xa_be_leaf_iv_norm_step(Lo, Hi, 0, Umax, Z, Smax, nil);
+        false -> xa_be_leaf_iv_norm_step(Smin, Smax, 0, Umax, Z, Smax, nil)
     end.
 
 %% Combine an S result `sv` and a U result `(uok ulo uhi)` into one AV (each view keeps its own proof).
 xa_be_leaf_iv_su(Sv, Uok, Ulo, Uhi, Z) ->
-    UOk = case al_truthy(Uok) of
-        true ->
-            ((Ulo >= 0) andalso (Uhi =< xa_be_leaf_iv_umax()) andalso (Ulo =< Uhi));
-        false -> nil
-    end,
     case (Sv =:= bot) of
         true -> bot;
         false ->
+            Umax = xa_be_leaf_iv_umax(),
+            UOk = case al_truthy(Uok) of
+                true ->
+                    ((Ulo >= 0) andalso (Uhi =< Umax) andalso (Ulo =< Uhi));
+                false -> nil
+            end,
             xa_be_leaf_iv_norm(
-                xa_be_leaf_iv_lo(Sv),
-                xa_be_leaf_iv_hi(Sv),
+                al_at(Sv, 0),
+                al_at(Sv, 1),
                 case al_truthy(UOk) of
                     true -> Ulo;
                     false -> 0
                 end,
                 case al_truthy(UOk) of
                     true -> Uhi;
-                    false -> xa_be_leaf_iv_umax()
+                    false -> Umax
                 end,
                 Z
             )
@@ -179,17 +275,40 @@ xa_be_leaf_iv_su(Sv, Uok, Ulo, Uhi, Z) ->
 
 %% Hull (non-loop block-parameter join); 'bot is the identity.
 xa_be_leaf_iv_join(A, B) ->
-    case (A =:= bot) of
-        true -> B;
-        false -> case (B =:= bot) of
-            true -> A;
-            false -> xa_be_leaf_iv_norm(
-                xa_be_leaf_iv_min(xa_be_leaf_iv_lo(A), xa_be_leaf_iv_lo(B)),
-                xa_be_leaf_iv_max(xa_be_leaf_iv_hi(A), xa_be_leaf_iv_hi(B)),
-                xa_be_leaf_iv_min(xa_be_leaf_iv_ulo(A), xa_be_leaf_iv_ulo(B)),
-                xa_be_leaf_iv_max(xa_be_leaf_iv_uhi(A), xa_be_leaf_iv_uhi(B)),
-                case al_truthy(xa_be_leaf_iv_z(A)) of true -> xa_be_leaf_iv_z(B); false -> nil end
-            )
+    case (A =:= B) of
+        true -> A;
+        false -> case (A =:= bot) of
+            true -> B;
+            false -> case (B =:= bot) of
+                true -> A;
+                false -> Al = al_at(A, 0),
+                Bl = al_at(B, 0),
+                Ah = al_at(A, 1),
+                Bh = al_at(B, 1),
+                Aul = al_at(A, 2),
+                Bul = al_at(B, 2),
+                Auh = al_at(A, 3),
+                Buh = al_at(B, 3),
+                xa_be_leaf_iv_norm(
+                    case (Al < Bl) of
+                        true -> Al;
+                        false -> Bl
+                    end,
+                    case (Ah < Bh) of
+                        true -> Bh;
+                        false -> Ah
+                    end,
+                    case (Aul < Bul) of
+                        true -> Aul;
+                        false -> Bul
+                    end,
+                    case (Auh < Buh) of
+                        true -> Buh;
+                        false -> Auh
+                    end,
+                    case al_truthy(al_at(A, 4)) of true -> al_at(B, 4); false -> nil end
+                )
+            end
         end
     end.
 
@@ -201,54 +320,92 @@ xa_be_leaf_iv_meet(A, B) ->
             true -> B;
             false -> case (B =:= nil orelse B =:= []) of
                 true -> A;
-                false -> xa_be_leaf_iv_norm(
-                    xa_be_leaf_iv_max(xa_be_leaf_iv_lo(A), xa_be_leaf_iv_lo(B)),
-                    xa_be_leaf_iv_min(xa_be_leaf_iv_hi(A), xa_be_leaf_iv_hi(B)),
-                    xa_be_leaf_iv_max(xa_be_leaf_iv_ulo(A), xa_be_leaf_iv_ulo(B)),
-                    xa_be_leaf_iv_min(xa_be_leaf_iv_uhi(A), xa_be_leaf_iv_uhi(B)),
-                    case xa_be_leaf_iv_z(A) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xa_be_leaf_iv_z(B)
-                    end
-                )
+                false -> case (A =:= B) of
+                    true -> A;
+                    false -> Al = al_at(A, 0),
+                    Bl = al_at(B, 0),
+                    Ah = al_at(A, 1),
+                    Bh = al_at(B, 1),
+                    Aul = al_at(A, 2),
+                    Bul = al_at(B, 2),
+                    Auh = al_at(A, 3),
+                    Buh = al_at(B, 3),
+                    xa_be_leaf_iv_norm(
+                        case (Al < Bl) of
+                            true -> Bl;
+                            false -> Al
+                        end,
+                        case (Ah < Bh) of
+                            true -> Ah;
+                            false -> Bh
+                        end,
+                        case (Aul < Bul) of
+                            true -> Bul;
+                            false -> Aul
+                        end,
+                        case (Auh < Buh) of
+                            true -> Auh;
+                            false -> Buh
+                        end,
+                        case al_at(A, 4) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_at(B, 4) end
+                    )
+                end
             end
         end
     end.
 
 %% Containment `a subset-of b` (every concretization of a is one of b).
 xa_be_leaf_iv_leq(A, B) ->
-    case (A =:= bot) of
+    case (A =:= B) of
         true -> true;
-        false -> case (B =:= bot) of
-            true -> nil;
-            false -> case (xa_be_leaf_iv_lo(A) >= xa_be_leaf_iv_lo(B)) of
-                true ->
-                    case (xa_be_leaf_iv_hi(A) =< xa_be_leaf_iv_hi(B)) of
-                        true ->
-                            case (xa_be_leaf_iv_ulo(A) >= xa_be_leaf_iv_ulo(B)) of
-                                true ->
-                                    case (xa_be_leaf_iv_uhi(A) =< xa_be_leaf_iv_uhi(B)) of
-                                        true ->
-                                            case (not al_truthy(xa_be_leaf_iv_z(B))) of
-                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                _ ->
-                                                    xa_be_leaf_iv_z(A)
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
+        false -> case (A =:= bot) of
+            true -> true;
+            false -> case (B =:= bot) of
+                true -> nil;
+                false -> case (al_at(A, 0) >= al_at(B, 0)) of
+                    true ->
+                        case (al_at(A, 1) =< al_at(B, 1)) of
+                            true ->
+                                case (al_at(A, 2) >= al_at(B, 2)) of
+                                    true ->
+                                        case (al_at(A, 3) =< al_at(B, 3)) of
+                                            true ->
+                                                case (not al_truthy(al_at(B, 4))) of
+                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                    _ ->
+                                                        al_at(A, 4)
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
             end
         end
     end.
 
 %% Exact equality of two AVs.
 xa_be_leaf_iv_eqv(A, B) ->
-    case al_truthy(xa_be_leaf_iv_leq(A, B)) of true -> xa_be_leaf_iv_leq(B, A); false -> nil end.
+    case (A =:= B) of
+        true -> true;
+        false -> case ((A =:= bot) orelse (B =:= bot)) of
+            true -> nil;
+            false -> ((al_at(A, 0) == al_at(B, 0)) andalso
+                (al_at(A, 1) == al_at(B, 1)) andalso
+                (al_at(A, 2) == al_at(B, 2)) andalso
+                (al_at(A, 3) == al_at(B, 3)) andalso
+                (case al_truthy(al_at(A, 4)) of
+                    true -> true;
+                    false -> nil
+                end =:= case al_truthy(al_at(B, 4)) of
+                    true -> true;
+                    false -> nil
+                end))
+        end
+    end.
 
 %% Raw `i64` immediate k normalized to its 64-bit machine word FIRST (Sol R4-1): `u = k mod 2^64`,
 %% `s = u - 2^64` if `u >= 2^63`; returns `(s . u)`.
