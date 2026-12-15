@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -839,7 +839,7 @@ func xavA64CspFspan(ins []any, xb any) any {
 	}
 }
 
-// True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7.
+// True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 // local
 func xavA64CspVnilP(v []any, p int64, j int64, r any) bool {
 	if (j <= p) {
@@ -847,6 +847,7 @@ func xavA64CspVnilP(v []any, p int64, j int64, r any) bool {
 	} else if (!((xavA64FpDestMask(alAt(v, j)) & xavA64Vbit(r)) == 0)) {
 		ins := alAt(v, j)
 		return (alEq(alHead(ins), alSym("v-dup-gpr")) &&
+			alEq(xavI1(ins), alSym("d2")) &&
 			(xavA64CspConst(v, alWrap((p + 1)), j, xavI3(ins), -1) == 7))
 	} else {
 		return xavA64CspVnilP(v, p, alWrap((j - 1)), r)
@@ -898,7 +899,7 @@ func xavA64CspProP(v []any, p int64, i int64, xb any) bool {
 	case alSym("movz"), alSym("movk"):
 		return (alEqual(xavI1(ins), 16) || alEqual(xavI1(ins), 17))
 	case alSym("v-dup-gpr"):
-		return (alEqual(xavI3(ins), 16) || alEqual(xavI3(ins), 17))
+		return (alEq(xavI1(ins), alSym("d2")) && (alEqual(xavI3(ins), 16) || alEqual(xavI3(ins), 17)))
 	case alSym("stur-x"), alSym("str-x"):
 		return (pairp(fs) && alTruthy(xavA64CspProSrcOk(v, p, i, xavI1(ins), w0)))
 	case alSym("stp-off"):
@@ -3050,6 +3051,15 @@ func xavA64CspFmDel(m map[any]any, k int64, hi int64) map[any]any {
 	}
 }
 
+// Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`.
+func xavA64CspFtok(x any) any {
+	if (pairp(x) && alEq(alHead(x), alSym("qk"))) {
+		return alCons(alSym("k"), alTail(x))
+	} else {
+		return x
+	}
+}
+
 // State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
 // and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
 // local
@@ -3065,7 +3075,7 @@ func xavA64CspStepStore(st []any, ins []any, j int64, o int64, cx []any) []any {
 		case alSym("stur-x"), alSym("str-x"):
 			return []any{alCons(lo, xavA64CspGtok(st, xavI1(ins), nil))}
 		case alSym("stur-d"), alSym("str-d"):
-			return []any{alCons(lo, alAt(st, alWrap((32 + xavI1(ins)))))}
+			return []any{alCons(lo, xavA64CspFtok(alAt(st, alWrap((32 + xavI1(ins))))))}
 		case alSym("stp-off"):
 			return []any{
 				alCons(lo, xavA64CspGtok(st, xavI1(ins), nil)),
@@ -3073,8 +3083,8 @@ func xavA64CspStepStore(st []any, ins []any, j int64, o int64, cx []any) []any {
 			}
 		case alSym("stp-d-off"):
 			return []any{
-				alCons(lo, alAt(st, alWrap((32 + xavI1(ins))))),
-				alCons(alWrap((lo + 8)), alAt(st, alWrap((32 + xavI2(ins))))),
+				alCons(lo, xavA64CspFtok(alAt(st, alWrap((32 + xavI1(ins)))))),
+				alCons(alWrap((lo + 8)), xavA64CspFtok(alAt(st, alWrap((32 + xavI2(ins)))))),
 			}
 		case alSym("stur-q"), alSym("str-q"):
 			q := xavA64CspQtok(alAt(st, alWrap((32 + xavI1(ins)))), fr, alAt(cx, 2), alAt(cx, 6))
@@ -3105,13 +3115,30 @@ func xavA64CspFreshWords(lo int64, hi int64, fr any) []any {
 	}
 }
 
+// Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
+// local
+func xavA64CspQNarrow(st []any, r int64, e int64) []any {
+	if (r >= e) {
+		return st
+	} else {
+		x := alAt(st, r)
+		nx := xavA64CspFtok(x)
+		return xavA64CspQNarrow(
+			func() any { if alEq(nx, x) { return st }; return alPut(st, r, nx) }(),
+			alWrap((r + 1)),
+			e,
+		)
+	}
+}
+
 // State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
-// register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
-// root registers and the GC footprint (`nn` slots) turns stale.
+// register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+// at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
 // local
 func xavA64CspStepCall(st []any, j int64, g int64, f int64, spP bool, vt any, nn int64, raw map[any]any) []any {
 	s1 := xavA64CspClobRange(st, 0, 19, g, j)
-	s2a := alPut(xavA64CspClobRange(xavA64CspClobRange(s1, 32, 40, alWrap((32 + f)), j), 48, 64, 0, j), 30, alSym("clob"))
+	s2c := xavA64CspClobRange(xavA64CspClobRange(s1, 32, 40, alWrap((32 + f)), j), 48, 64, 0, j)
+	s2a := alPut(xavA64CspQNarrow(s2c, 40, 48), 30, alSym("clob"))
 	td := func() any { if (alTruthy(spP) && mapp(vt)) { return alSym("stale") }; return alSym("clob") }()
 	s2 := alPut(s2a, 64, alPut(alMapFold(func(m map[any]any, k int64, t1 any) map[any]any {
 		return alNarrow[map[any]any](alPut(m, k, func() any { if (k >= 1000000) { return td }; return t1 }()))
@@ -3503,17 +3530,19 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			d,
 			xavA64CspMovkTok(xavA64CspGtok(st, d, nil), xavI2(ins), xavI3(ins), cx, fr),
 		)
-	case alSym("fmov-dd"), alSym("v-mov"):
+	case alSym("v-mov"):
 		return alNarrow[[]any](alPut(st, alWrap((32 + d)), alAt(st, alWrap((32 + xavI2(ins))))))
+	case alSym("fmov-dd"):
+		return alNarrow[[]any](alPut(st, alWrap((32 + d)), xavA64CspFtok(alAt(st, alWrap((32 + xavI2(ins)))))))
 	case alSym("fmov-xd"):
-		return xavA64CspGset(st, d, alAt(st, alWrap((32 + xavI2(ins)))))
+		return xavA64CspGset(st, d, xavA64CspFtok(alAt(st, alWrap((32 + xavI2(ins))))))
 	case alSym("fmov-dx"):
 		return alNarrow[[]any](alPut(st, alWrap((32 + d)), xavA64CspGtok(st, xavI2(ins), nil)))
 	case alSym("v-dup-gpr"):
 		return alNarrow[[]any](alPut(st, alWrap((32 + xavI2(ins))), func() any {
 			c := xavA64CspGtok(st, xavI3(ins), nil)
-			if (pairp(c) && alEq(alHead(c), alSym("k"))) {
-				return c
+			if (pairp(c) && alEq(alHead(c), alSym("k")) && (alEq(xavI1(ins), alSym("d2")) || (alTail(c) == 0))) {
+				return alCons(alSym("qk"), alTail(c))
 			} else if alTruthy(xavA64CspFrameTokP(c)) {
 				return alSym("fpu")
 			} else if alTruthy(xavA64CspTcTokP(c)) {
@@ -3809,7 +3838,9 @@ func xavA64CspCopySrc(st []any, ins []any, sl int64) any {
 	switch __xar_case_k {
 	case alSym("mov-rr"):
 		return xavA64CspGtok(st, xavI2(ins), true)
-	case alSym("fmov-xd"), alSym("fmov-dd"), alSym("v-mov"):
+	case alSym("fmov-xd"), alSym("fmov-dd"):
+		return xavA64CspFtok(alAt(st, alWrap((32 + xavI2(ins)))))
+	case alSym("v-mov"):
 		return alAt(st, alWrap((32 + xavI2(ins))))
 	case alSym("fmov-dx"):
 		return xavA64CspGtok(st, xavI2(ins), nil)

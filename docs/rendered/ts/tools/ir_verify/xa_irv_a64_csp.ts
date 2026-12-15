@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -875,7 +875,7 @@ function xavA64CspFspan(ins: readonly unknown[], xb: unknown): unknown {
   }
 }
 
-/** True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr` of a GPR holding 7. */
+/** True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7. */
 // local
 function xavA64CspVnilP(v: readonly unknown[], p: bigint, j: bigint, r: unknown): boolean {
   if ((j <= p)) {
@@ -884,7 +884,10 @@ function xavA64CspVnilP(v: readonly unknown[], p: bigint, j: bigint, r: unknown)
     const ins = al_at(v, j);
     return (
       al_eq(head(ins), sym("v-dup-gpr")) &&
-      al_bool((xavA64CspConst(v, al_wrap((p + 1n)), j, xavI3(ins), -1n) === 7n))
+      (
+        al_eq(xavI1(ins), sym("d2")) &&
+        al_bool((xavA64CspConst(v, al_wrap((p + 1n)), j, xavI3(ins), -1n) === 7n))
+      )
     );
   } else {
     return xavA64CspVnilP(v, p, al_wrap((j - 1n)), r);
@@ -954,7 +957,7 @@ export function xavA64CspProP(v: readonly unknown[], p: bigint, i: bigint, xb: u
     }
     case sym("v-dup-gpr"):
     {
-      return (al_equal(xavI3(ins), 16n) || al_equal(xavI3(ins), 17n));
+      return (al_eq(xavI1(ins), sym("d2")) && (al_equal(xavI3(ins), 16n) || al_equal(xavI3(ins), 17n)));
     }
     case sym("stur-x"):
     case sym("str-x"):
@@ -3178,6 +3181,15 @@ function xavA64CspFmDel(m: ReadonlyMap<unknown, unknown>, k: bigint, hi: bigint)
   }
 }
 
+/** Low 64-bit scalar view of FP register token `x`: unwraps a 128-bit splat constant `(qk . v)` to `(k . v)`. */
+export function xavA64CspFtok(x: unknown): unknown {
+  if ((pairp(x) && al_eq(head(x), sym("qk")))) {
+    return cons(sym("k"), tail(x));
+  } else {
+    return x;
+  }
+}
+
 /**
  * State after store `ins` at `j` through a frame base of offset `o` (its span from xav-a64-csp-store-span): 8-byte X
  * and D words take their source tokens, nil-vector Q words the vector's constant, partial and other words fresh.
@@ -3199,7 +3211,7 @@ function xavA64CspStepStore(st: readonly unknown[], ins: readonly unknown[], j: 
       case sym("stur-d"):
       case sym("str-d"):
       {
-        return [cons(lo, al_at(st, al_wrap((32n + xavI1(ins)))))];
+        return [cons(lo, xavA64CspFtok(al_at(st, al_wrap((32n + xavI1(ins))))))];
       }
       case sym("stp-off"):
       {
@@ -3211,8 +3223,8 @@ function xavA64CspStepStore(st: readonly unknown[], ins: readonly unknown[], j: 
       case sym("stp-d-off"):
       {
         return [
-          cons(lo, al_at(st, al_wrap((32n + xavI1(ins))))),
-          cons(al_wrap((lo + 8n)), al_at(st, al_wrap((32n + xavI2(ins)))))
+          cons(lo, xavA64CspFtok(al_at(st, al_wrap((32n + xavI1(ins)))))),
+          cons(al_wrap((lo + 8n)), xavA64CspFtok(al_at(st, al_wrap((32n + xavI2(ins))))))
         ];
       }
       case sym("stur-q"):
@@ -3251,15 +3263,28 @@ function xavA64CspFreshWords(lo: bigint, hi: bigint, fr: unknown): readonly unkn
   }
 }
 
+/** Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`). */
+// local
+function xavA64CspQNarrow(st: readonly unknown[], r: bigint, e: bigint): readonly unknown[] {
+  if ((r >= e)) {
+    return st;
+  } else {
+    const x = al_at(st, r);
+    const nx = xavA64CspFtok(x);
+    return xavA64CspQNarrow((al_eq(nx, x) ? st : mapPut(st, r, nx)), al_wrap((r + 1n)), e);
+  }
+}
+
 /**
  * State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
- * register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered; at a safepoint (`sp-p`) every `val` token outside the
- * root registers and the GC footprint (`nn` slots) turns stale.
+ * register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;
+ * at a safepoint (`sp-p`) every `val` token outside the root registers and the GC footprint (`nn` slots) turns stale.
  */
 // local
 function xavA64CspStepCall(st: readonly unknown[], j: bigint, g: bigint, f: bigint, spP: boolean, vt: unknown, nn: bigint, raw: ReadonlyMap<unknown, unknown>): readonly unknown[] {
   const s1 = xavA64CspClobRange(st, 0n, 19n, g, j);
-  const s2a = mapPut(xavA64CspClobRange(xavA64CspClobRange(s1, 32n, 40n, al_wrap((32n + f)), j), 48n, 64n, 0n, j), 30n, sym("clob"));
+  const s2c = xavA64CspClobRange(xavA64CspClobRange(s1, 32n, 40n, al_wrap((32n + f)), j), 48n, 64n, 0n, j);
+  const s2a = mapPut(xavA64CspQNarrow(s2c, 40n, 48n), 30n, sym("clob"));
   const td = ((al_truthy(spP) && mapp(vt)) ? sym("stale") : sym("clob"));
   const s2 = mapPut(s2a, 64n, mapPut(al_map_fold(((m: ReadonlyMap<unknown, unknown>, k: bigint, t1: any): ReadonlyMap<unknown, unknown> => {
     return mapPut(m, k, ((k >= 1000000n) ? td : t1));
@@ -3697,14 +3722,17 @@ function xavA64CspStepRaw(st: readonly unknown[], ins: readonly unknown[], j: bi
     {
       return xavA64CspGset(st, d, xavA64CspMovkTok(xavA64CspGtok(st, d, null), xavI2(ins), xavI3(ins), cx, fr));
     }
-    case sym("fmov-dd"):
     case sym("v-mov"):
     {
       return mapPut(st, al_wrap((32n + d)), al_at(st, al_wrap((32n + xavI2(ins)))));
     }
+    case sym("fmov-dd"):
+    {
+      return mapPut(st, al_wrap((32n + d)), xavA64CspFtok(al_at(st, al_wrap((32n + xavI2(ins))))));
+    }
     case sym("fmov-xd"):
     {
-      return xavA64CspGset(st, d, al_at(st, al_wrap((32n + xavI2(ins)))));
+      return xavA64CspGset(st, d, xavA64CspFtok(al_at(st, al_wrap((32n + xavI2(ins))))));
     }
     case sym("fmov-dx"):
     {
@@ -3714,8 +3742,8 @@ function xavA64CspStepRaw(st: readonly unknown[], ins: readonly unknown[], j: bi
     {
       return mapPut(st, al_wrap((32n + xavI2(ins))), (() => {
         const c = xavA64CspGtok(st, xavI3(ins), null);
-        if ((pairp(c) && al_eq(head(c), sym("k")))) {
-          return c;
+        if ((pairp(c) && al_eq(head(c), sym("k")) && (al_eq(xavI1(ins), sym("d2")) || (tail(c) === 0n)))) {
+          return cons(sym("qk"), tail(c));
         } else if (al_truthy(xavA64CspFrameTokP(c))) {
           return sym("fpu");
         } else if (al_truthy(xavA64CspTcTokP(c))) {
@@ -3998,6 +4026,9 @@ function xavA64CspCopySrc(st: readonly unknown[], ins: readonly unknown[], sl: b
     }
     case sym("fmov-xd"):
     case sym("fmov-dd"):
+    {
+      return xavA64CspFtok(al_at(st, al_wrap((32n + xavI2(ins)))));
+    }
     case sym("v-mov"):
     {
       return al_at(st, al_wrap((32n + xavI2(ins))));
