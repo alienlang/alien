@@ -4044,7 +4044,7 @@ function xaAirIpaLrMergeSite(tgt, args, cands, lm, vrm, nplen, nprng, widenP, ch
   }
 }
 
-/** Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA. */
+/** Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA (dispatched by leading char `c0`/`c2`). */
 // local
 /** @param {bigint} i @param {bigint} n */
 function xaAirIpaLrInsts(insts, i, n, valtbl, cands, lpres, rlenM, rrngM, lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, widenP, chg) {
@@ -4052,191 +4052,231 @@ function xaAirIpaLrInsts(insts, i, n, valtbl, cands, lpres, rlenM, rrngM, lm, rm
     return [lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, chg];
   } else {
     const ins = al_vec_ref(insts, i);
-    const op = al_str(xaAirInstOp(ins));
-    const args = xaAirInstArgs(ins);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    const olen = al_len(op);
+    const c0 = ((olen > 0n) ? al_at(op, 0n) : 0n);
     const dsts = xaAirInstDsts(ins);
     const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
-    const d0 = (al_truthy(one) ? xaAirVDstName(head(dsts)) : null);
-    const isCall = (
-      (al_equal(op, "call") || al_equal(op, "call.u")) &&
-      (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
-    );
-    const tgt = (al_truthy(isCall) ? al_str(xaAirVOpArg1(head(args))) : null);
-    const cfn = ((tgt === null) ? null : (cands.get(tgt) ?? null));
-    const mr = (
-      (tgt === null)
-        ? [nplen, nprng, chg]
-        : xaAirIpaLrMergeSite(tgt, tail(args), cands, lm, vrm, nplen, nprng, widenP, chg)
-    );
-    const lm1 = ((!al_truthy(one)) ? lm : ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? (() => {
-      const rtn = al_str(xaAirVOpArg1(head(args)));
-      if ((al_truthy(xaAirIpaLrMakeRtP(rtn)) && pairp(tail(args)))) {
-        const nr = xaAirIpaLrValRng(nth(1n, args), vrm);
-        if ((pairp(nr) &&
-          (!(head(nr) === null)) &&
-          (!(tail(nr) === null)) &&
-          (head(nr) === tail(nr)) &&
-          (head(nr) >= 0n) &&
-          (head(nr) <= 1048576n))) {
-          return mapPut(lm, d0, cons(sym("len"), head(nr)));
-        } else {
-          return lm;
-        }
-      } else if ((al_truthy(xaAirIpaLrSetRtP(rtn)) && pairp(tail(args)))) {
-        const lv = xaAirIpaLrValLen(nth(1n, args), lm);
-        if ((al_eq(lv, sym("top")) || (pairp(lv) && al_eq(head(lv), sym("len"))))) {
-          return mapPut(lm, d0, lv);
-        } else {
-          return lm;
-        }
-      } else {
-        return lm;
-      }
-    })() : ((al_equal(op, "h.refine") && pairp(args)) ? (() => {
-      const lv = xaAirIpaLrValLen(head(args), lm);
-      if ((al_eq(lv, sym("top")) || (pairp(lv) && al_eq(head(lv), sym("len"))))) {
-        return mapPut(lm, d0, lv);
-      } else {
-        return lm;
-      }
-    })() : (((!(tgt === null)) && lpres.has(tgt) && pairp(tail(args))) ? (() => {
-      const lv = xaAirIpaLrValLen(nth(1n, args), lm);
-      if ((al_eq(lv, sym("top")) || (pairp(lv) && al_eq(head(lv), sym("len"))))) {
-        return mapPut(lm, d0, lv);
-      } else {
-        return lm;
-      }
-    })() : ((!(cfn === null)) ? (() => {
-      const rl = (rlenM.get(tgt) ?? null);
-      if (((rl === null) || al_eq(rl, sym("top")))) {
-        return mapPut(lm, d0, sym("top"));
-      } else if ((pairp(rl) && al_eq(head(rl), sym("len")))) {
-        return mapPut(lm, d0, rl);
-      } else {
-        return lm;
-      }
-    })() : lm)))));
-    const vrm1 = ((!al_truthy(one)) ? vrm : ((al_equal(op, "h.const") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-i"))) ? (() => {
-      const k = xaAirVOpArg1(head(args));
-      if ((numberp(k) && (!f64p(k)) && (k >= -1152921504606846976n) && (k <= 1152921504606846975n))) {
-        return mapPut(vrm, d0, cons(k, k));
-      } else {
-        return vrm;
-      }
-    })() : ((al_equal(op, "l.fix.word") && pairp(args)) ? (() => {
-      const ir = xaAirIpaLrI64Rng(head(args), rm, addkM);
-      if (al_eq(ir, sym("bot"))) {
-        return mapPut(vrm, d0, sym("bot"));
-      } else if (pairp(ir)) {
-        const lo = ((head(ir) === null) ? null : xaAirDpSarExact(head(ir), 3n));
-        const hi = ((tail(ir) === null) ? null : xaAirDpSarExact(tail(ir), 3n));
-        const lo1 = (
-          ((!(lo === null)) && (lo >= -1152921504606846976n) && (lo <= 1152921504606846975n))
-            ? lo
-            : null
+    if (((!al_truthy(one)) && (!(c0 === 99n)))) {
+      return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, widenP, chg);
+    } else {
+      const args = xaAirInstArgs(ins);
+      const d0 = (al_truthy(one) ? xaAirVDstName(head(dsts)) : null);
+      const c2 = ((olen > 2n) ? al_at(op, 2n) : 0n);
+      if ((c0 === 99n)) {
+        const isCall = (
+          (al_equal(op, "call") || al_equal(op, "call.u")) &&
+          (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
         );
-        const hi1 = (
-          ((!(hi === null)) && (hi >= -1152921504606846976n) && (hi <= 1152921504606846975n))
-            ? hi
-            : null
+        const tgt = (al_truthy(isCall) ? al_str(xaAirVOpArg1(head(args))) : null);
+        const cfn = ((tgt === null) ? null : (cands.get(tgt) ?? null));
+        const mr = (
+          (tgt === null)
+            ? [nplen, nprng, chg]
+            : xaAirIpaLrMergeSite(tgt, tail(args), cands, lm, vrm, nplen, nprng, widenP, chg)
         );
-        if (al_truthy(xaAirIpaLrRngOkP(lo1, hi1))) {
-          return mapPut(vrm, d0, cons(lo1, hi1));
-        } else {
-          return vrm;
-        }
-      } else {
-        return vrm;
-      }
-    })() : ((al_equal(op, "h.refine") && pairp(args)) ? (() => {
-      const vr = xaAirIpaLrValRng(head(args), vrm);
-      if ((al_eq(vr, sym("bot")) || pairp(vr))) {
-        return mapPut(vrm, d0, vr);
-      } else {
-        return vrm;
-      }
-    })() : ((al_equal(op, "l.select") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) ? (() => {
-      const vr = xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1n, args), vrm), xaAirIpaLrValRng(nth(2n, args), vrm), null);
-      if ((al_eq(vr, sym("bot")) || pairp(vr))) {
-        return mapPut(vrm, d0, vr);
-      } else {
-        return vrm;
-      }
-    })() : ((!(cfn === null)) ? (() => {
-      const rr = (rrngM.get(tgt) ?? null);
-      if (((rr === null) || al_eq(rr, sym("bot")))) {
-        return mapPut(vrm, d0, sym("bot"));
-      } else if (pairp(rr)) {
-        return mapPut(vrm, d0, rr);
-      } else {
-        return vrm;
-      }
-    })() : vrm))))));
-    const vbits1 = (
-      (al_truthy(one) &&
-        al_equal(op, "l.val.bits") &&
-        pairp(args) &&
-        al_eq(xaAirVOpTag(head(args)), sym("var")) &&
-        al_truthy(xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(head(args)), valtbl), "fix")))
-        ? mapPut(vbitsM, d0, xaAirVOpArg1(head(args)))
-        : vbitsM
-    );
-    const addk1 = (
-      (al_truthy(one) &&
-        (al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
-        pairp(args) &&
-        pairp(tail(args)))
-        ? (() => {
-          const a0 = nth(0n, args);
-          const a1 = nth(1n, args);
-          if ((al_eq(xaAirVOpTag(a0), sym("var")) &&
-            al_eq(xaAirVOpTag(a1), sym("imm-i")) &&
-            numberp(xaAirVOpArg1(a1)) &&
-            (!f64p(xaAirVOpArg1(a1))))) {
-            const k = xaAirVOpArg1(a1);
-            return mapPut(addkM, d0, cons(xaAirVOpArg1(a0), (al_equal(op, "l.add") ? k : (0n - k))));
-          } else if ((al_equal(op, "l.add") &&
-            al_eq(xaAirVOpTag(a1), sym("var")) &&
-            al_eq(xaAirVOpTag(a0), sym("imm-i")) &&
-            numberp(xaAirVOpArg1(a0)) &&
-            (!f64p(xaAirVOpArg1(a0))))) {
-            return mapPut(addkM, d0, cons(xaAirVOpArg1(a1), xaAirVOpArg1(a0)));
+        const lm1 = ((!al_truthy(one)) ? lm : ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? (() => {
+          const rtn = al_str(xaAirVOpArg1(head(args)));
+          if ((al_truthy(xaAirIpaLrMakeRtP(rtn)) && pairp(tail(args)))) {
+            const nr = xaAirIpaLrValRng(nth(1n, args), vrm);
+            if ((pairp(nr) &&
+              (!(head(nr) === null)) &&
+              (!(tail(nr) === null)) &&
+              (head(nr) === tail(nr)) &&
+              (head(nr) >= 0n) &&
+              (head(nr) <= 1048576n))) {
+              return mapPut(lm, d0, cons(sym("len"), head(nr)));
+            } else {
+              return lm;
+            }
+          } else if ((al_truthy(xaAirIpaLrSetRtP(rtn)) && pairp(tail(args)))) {
+            const lv = xaAirIpaLrValLen(nth(1n, args), lm);
+            if ((al_eq(lv, sym("top")) || (pairp(lv) && al_eq(head(lv), sym("len"))))) {
+              return mapPut(lm, d0, lv);
+            } else {
+              return lm;
+            }
           } else {
-            return addkM;
+            return lm;
           }
-        })()
-        : addkM
-    );
-    const rm1 = ((!al_truthy(one)) ? rm : ((al_equal(op, "l.val.bits") && pairp(args)) ? (() => {
-      const vr = xaAirIpaLrValRng(head(args), vrm1);
-      if (al_eq(vr, sym("bot"))) {
-        return mapPut(rm, d0, sym("bot"));
-      } else if (pairp(vr)) {
-        const lo = ((head(vr) === null) ? null : (head(vr) * 8n));
-        const hi = ((tail(vr) === null) ? null : (tail(vr) * 8n));
-        if (al_truthy(xaAirIpaLrRngOkP(lo, hi))) {
-          return mapPut(rm, d0, cons(lo, hi));
-        } else {
-          return rm;
-        }
+        })() : (((!(tgt === null)) && lpres.has(tgt) && pairp(tail(args))) ? (() => {
+          const lv = xaAirIpaLrValLen(nth(1n, args), lm);
+          if ((al_eq(lv, sym("top")) || (pairp(lv) && al_eq(head(lv), sym("len"))))) {
+            return mapPut(lm, d0, lv);
+          } else {
+            return lm;
+          }
+        })() : ((!(cfn === null)) ? (() => {
+          const rl = (rlenM.get(tgt) ?? null);
+          if (((rl === null) || al_eq(rl, sym("top")))) {
+            return mapPut(lm, d0, sym("top"));
+          } else if ((pairp(rl) && al_eq(head(rl), sym("len")))) {
+            return mapPut(lm, d0, rl);
+          } else {
+            return lm;
+          }
+        })() : lm))));
+        const vrm1 = (
+          (al_truthy(one) && (!(cfn === null)))
+            ? (() => {
+              const rr = (rrngM.get(tgt) ?? null);
+              if (((rr === null) || al_eq(rr, sym("bot")))) {
+                return mapPut(vrm, d0, sym("bot"));
+              } else if (pairp(rr)) {
+                return mapPut(vrm, d0, rr);
+              } else {
+                return vrm;
+              }
+            })()
+            : vrm
+        );
+        return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm1, rm, vrm1, vbitsM, addkM, cmpM, nth(0n, mr), nth(1n, mr), widenP, nth(2n, mr));
+      } else if ((c0 === 104n)) {
+        const lm1 = (
+          ((c2 === 114n) && al_equal(op, "h.refine") && pairp(args))
+            ? (() => {
+              const lv = xaAirIpaLrValLen(head(args), lm);
+              if ((al_eq(lv, sym("top")) || (pairp(lv) && al_eq(head(lv), sym("len"))))) {
+                return mapPut(lm, d0, lv);
+              } else {
+                return lm;
+              }
+            })()
+            : lm
+        );
+        const vrm1 = (((c2 === 99n) &&
+          al_equal(op, "h.const") &&
+          pairp(args) &&
+          al_eq(xaAirVOpTag(head(args)), sym("imm-i"))) ? (() => {
+          const k = xaAirVOpArg1(head(args));
+          if ((numberp(k) && (!f64p(k)) && (k >= -1152921504606846976n) && (k <= 1152921504606846975n))) {
+            return mapPut(vrm, d0, cons(k, k));
+          } else {
+            return vrm;
+          }
+        })() : (((c2 === 114n) && al_equal(op, "h.refine") && pairp(args)) ? (() => {
+          const vr = xaAirIpaLrValRng(head(args), vrm);
+          if ((al_eq(vr, sym("bot")) || pairp(vr))) {
+            return mapPut(vrm, d0, vr);
+          } else {
+            return vrm;
+          }
+        })() : vrm));
+        return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm1, rm, vrm1, vbitsM, addkM, cmpM, nplen, nprng, widenP, chg);
+      } else if ((c0 === 108n)) {
+        const vrm1 = (((c2 === 102n) && al_equal(op, "l.fix.word") && pairp(args)) ? (() => {
+          const ir = xaAirIpaLrI64Rng(head(args), rm, addkM);
+          if (al_eq(ir, sym("bot"))) {
+            return mapPut(vrm, d0, sym("bot"));
+          } else if (pairp(ir)) {
+            const lo = ((head(ir) === null) ? null : xaAirDpSarExact(head(ir), 3n));
+            const hi = ((tail(ir) === null) ? null : xaAirDpSarExact(tail(ir), 3n));
+            const lo1 = (
+              ((!(lo === null)) && (lo >= -1152921504606846976n) && (lo <= 1152921504606846975n))
+                ? lo
+                : null
+            );
+            const hi1 = (
+              ((!(hi === null)) && (hi >= -1152921504606846976n) && (hi <= 1152921504606846975n))
+                ? hi
+                : null
+            );
+            if (al_truthy(xaAirIpaLrRngOkP(lo1, hi1))) {
+              return mapPut(vrm, d0, cons(lo1, hi1));
+            } else {
+              return vrm;
+            }
+          } else {
+            return vrm;
+          }
+        })() : (((c2 === 115n) &&
+          al_equal(op, "l.select") &&
+          pairp(args) &&
+          pairp(tail(args)) &&
+          pairp(tail(tail(args)))) ? (() => {
+          const vr = xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1n, args), vrm), xaAirIpaLrValRng(nth(2n, args), vrm), null);
+          if ((al_eq(vr, sym("bot")) || pairp(vr))) {
+            return mapPut(vrm, d0, vr);
+          } else {
+            return vrm;
+          }
+        })() : vrm));
+        const vbits1 = (
+          ((c2 === 118n) &&
+            al_equal(op, "l.val.bits") &&
+            pairp(args) &&
+            al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+            al_truthy(xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(head(args)), valtbl), "fix")))
+            ? mapPut(vbitsM, d0, xaAirVOpArg1(head(args)))
+            : vbitsM
+        );
+        const addk1 = (
+          (((c2 === 97n) || (c2 === 115n)) &&
+            (al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
+            pairp(args) &&
+            pairp(tail(args)))
+            ? (() => {
+              const a0 = nth(0n, args);
+              const a1 = nth(1n, args);
+              if ((al_eq(xaAirVOpTag(a0), sym("var")) &&
+                al_eq(xaAirVOpTag(a1), sym("imm-i")) &&
+                numberp(xaAirVOpArg1(a1)) &&
+                (!f64p(xaAirVOpArg1(a1))))) {
+                const k = xaAirVOpArg1(a1);
+                return mapPut(addkM, d0, cons(xaAirVOpArg1(a0), (al_equal(op, "l.add") ? k : (0n - k))));
+              } else if ((al_equal(op, "l.add") &&
+                al_eq(xaAirVOpTag(a1), sym("var")) &&
+                al_eq(xaAirVOpTag(a0), sym("imm-i")) &&
+                numberp(xaAirVOpArg1(a0)) &&
+                (!f64p(xaAirVOpArg1(a0))))) {
+                return mapPut(addkM, d0, cons(xaAirVOpArg1(a1), xaAirVOpArg1(a0)));
+              } else {
+                return addkM;
+              }
+            })()
+            : addkM
+        );
+        const rm1 = (((c2 === 118n) && al_equal(op, "l.val.bits") && pairp(args)) ? (() => {
+          const vr = xaAirIpaLrValRng(head(args), vrm1);
+          if (al_eq(vr, sym("bot"))) {
+            return mapPut(rm, d0, sym("bot"));
+          } else if (pairp(vr)) {
+            const lo = ((head(vr) === null) ? null : (head(vr) * 8n));
+            const hi = ((tail(vr) === null) ? null : (tail(vr) * 8n));
+            if (al_truthy(xaAirIpaLrRngOkP(lo, hi))) {
+              return mapPut(rm, d0, cons(lo, hi));
+            } else {
+              return rm;
+            }
+          } else {
+            return rm;
+          }
+        })() : (((c2 === 108n) ||
+          (c2 === 99n) ||
+          (c2 === 112n) ||
+          (c2 === 115n) ||
+          (c2 === 122n) ||
+          (c2 === 97n)) ? xaAirIpaLrI64Op(d0, op, args, valtbl, lm, rm, addkM) : rm));
+        const cmp1 = (
+          ((olen === 4n) &&
+            ((c2 === 108n) || (c2 === 103n) || (c2 === 101n) || (c2 === 110n)) &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            (al_equal(op, "l.lt") ||
+              al_equal(op, "l.le") ||
+              al_equal(op, "l.gt") ||
+              al_equal(op, "l.ge") ||
+              al_equal(op, "l.eq") ||
+              al_equal(op, "l.ne")))
+            ? mapPut(cmpM, d0, [op, nth(0n, args), nth(1n, args)])
+            : cmpM
+        );
+        return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm, rm1, vrm1, vbits1, addk1, cmp1, nplen, nprng, widenP, chg);
       } else {
-        return rm;
+        return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm, rm, vrm, vbitsM, addkM, cmpM, nplen, nprng, widenP, chg);
       }
-    })() : xaAirIpaLrI64Op(d0, op, args, valtbl, lm1, rm, addkM)));
-    const cmp1 = (
-      (al_truthy(one) &&
-        pairp(args) &&
-        pairp(tail(args)) &&
-        (al_equal(op, "l.lt") ||
-          al_equal(op, "l.le") ||
-          al_equal(op, "l.gt") ||
-          al_equal(op, "l.ge") ||
-          al_equal(op, "l.eq") ||
-          al_equal(op, "l.ne")))
-        ? mapPut(cmpM, d0, [op, nth(0n, args), nth(1n, args)])
-        : cmpM
-    );
-    return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm1, rm1, vrm1, vbits1, addk1, cmp1, nth(0n, mr), nth(1n, mr), widenP, nth(2n, mr));
+    }
   }
 }
 

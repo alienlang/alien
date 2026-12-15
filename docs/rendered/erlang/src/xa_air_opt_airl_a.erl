@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 141 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_dbp_mark_ops/2, xa_air_dbp_mark_facts/2, xa_air_dbp_filter/3, xa_air_opt_drop_dead_bp_fn/1, xa_air_uiv_in_edges/6, xa_air_uiv_set_nth/4, xa_air_uiv_fact_refs/5, xa_air_uiv_find_vbits/4, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4]).
 
@@ -4521,18 +4521,29 @@ xa_air_dbp_inst_tgts_blks(Blks, B, Nb, M) ->
             xa_air_dbp_inst_tgts_blks(Blks, al_wrap((B + 1)), Nb, M1)
     end.
 
-%% Scan instructions `i..n-1` for instruction-level `blk-ref` targets.
+%% Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 % local
 % -spec xa_air_dbp_inst_tgts_is(any(), integer(), integer(), any()) -> any().
 xa_air_dbp_inst_tgts_is(Insts, I, N, M) ->
     case (I >= N) of
         true -> M;
         false ->
+            Ins = al_at(Insts, I),
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
             xa_air_dbp_inst_tgts_is(
                 Insts,
                 al_wrap((I + 1)),
                 N,
-                xa_air_dbp_inst_tgts_ops(xa_air_inst_args(al_at(Insts, I)), M)
+                case ((al_len(Op) > 1) andalso
+                    (al_at(Op, 0) =:= 104) andalso
+                    ((Op =:= "h.case") orelse (Op =:= "h.catch.enter"))) of
+                    true -> xa_air_dbp_inst_tgts_ops(xa_air_inst_args(Ins), M);
+                    false -> M
+                end
             )
     end.
 
@@ -4754,11 +4765,23 @@ xa_air_dbp_rw_ops(Ops, DropM, Acc, Chg) ->
             end
     end.
 
+%% True when any non-entry block in `blks[b..nb)` has at least one block parameter.
+% local
+% -spec xa_air_dbp_has_bp_p(any(), integer(), integer()) -> boolean().
+xa_air_dbp_has_bp_p(Blks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_pairp(xa_air_blk_params(al_at(Blks, B))) of
+            true -> true;
+            false -> xa_air_dbp_has_bp_p(Blks, al_wrap((B + 1)), Nb)
+        end
+    end.
+
 %% Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers.
 xa_air_opt_drop_dead_bp_fn(Fn) ->
     Blks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blks),
-    case (Nb =< 1) of
+    case ((Nb =< 1) orelse (not al_truthy(xa_air_dbp_has_bp_p(Blks, 1, Nb)))) of
         true -> Fn;
         false ->
             Blkidx = xa_air_fn_blkidx(Fn),

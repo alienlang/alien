@@ -330,10 +330,14 @@ func xaAirOptGvnSpecialKeyP(it any) any {
 func xaAirOptTagsHasP(items any, key any) any {
 	if (!pairp(items)) {
 		return nil
-	} else if alEqual(alStr(func() any { if pairp(alHead(items)) { return alHead(alHead(items)) }; return alHead(items) }()), key) {
-		return true
 	} else {
-		return xaAirOptTagsHasP(alTail(items), key)
+		it := alHead(items)
+		h := func() any { if pairp(it) { return alHead(it) }; return it }()
+		if alEqual(func() any { if stringp(h) { return h }; return alStr(h) }(), key) {
+			return true
+		} else {
+			return xaAirOptTagsHasP(alTail(items), key)
+		}
 	}
 }
 

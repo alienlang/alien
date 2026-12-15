@@ -134,10 +134,14 @@ func xaAirOptGvnSpecialKeyP(_ it: Any?) -> Any? {
 func xaAirOptTagsHasP(_ items: Any?, _ key: Any?) -> Any? {
     if !pairp(items) {
         return nil
-    } else if String((pairp(items.0) ? items.0.0 : items.0)) == key {
-        return true
     } else {
-        return xaAirOptTagsHasP(items.1, key)
+        let it = items.0
+        let h = (pairp(it) ? it.0 : it)
+        if ((stringp(h) ? h : String(h))) == key {
+            return true
+        } else {
+            return xaAirOptTagsHasP(items.1, key)
+        }
     }
 }
 

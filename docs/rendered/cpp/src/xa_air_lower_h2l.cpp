@@ -5490,16 +5490,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
+/// 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
 // local
 // !unique: idv: !i64-vec, -> !i64-vec
-[[nodiscard]] std::vector<int64_t> xa_air_opt_idom_d_inter(int64_t f1, int64_t f2, std::vector<int64_t> idv, std::vector<int64_t> rnv, int64_t nb) {
+[[nodiscard]] std::vector<int64_t> xa_air_opt_idom_d_inter2(int64_t f1, int64_t f2, int64_t r1, int64_t r2, std::vector<int64_t> idv, std::vector<int64_t> rnv) {
   if (f1 == f2) {
-    return al_vec_set(idv, al_fx_add(nb, int64_t{1}), f1);
-  } else if (al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2)) {
-    return xa_air_opt_idom_d_inter(al_vec_ref(idv, f1), f2, idv, rnv, nb);
+    return al_vec_set(idv, al_fx_sub(al_len(idv), int64_t{1}), f1);
+  } else if (r1 > r2) {
+    const auto nf1 = al_vec_ref(idv, f1);
+    return xa_air_opt_idom_d_inter2(nf1, f2, al_vec_ref(rnv, nf1), r2, idv, rnv);
   } else {
-    return xa_air_opt_idom_d_inter(f1, al_vec_ref(idv, f2), idv, rnv, nb);
+    const auto nf2 = al_vec_ref(idv, f2);
+    return xa_air_opt_idom_d_inter2(f1, nf2, r1, al_vec_ref(rnv, nf2), idv, rnv);
   }
 }
 
@@ -5514,7 +5516,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (al_vec_ref(idv, p) < int64_t{0}) {
       return xa_air_opt_idom_d_merge(al_tail(ps), cur, idv, rnv, nb);
     } else {
-      const std::vector<int64_t> v1 = xa_air_opt_idom_d_inter(p, cur, idv, rnv, nb); // !unique
+      const std::vector<int64_t> v1 = xa_air_opt_idom_d_inter2(p, cur, al_vec_ref(rnv, p), al_vec_ref(rnv, cur), idv, rnv); // !unique
       return xa_air_opt_idom_d_merge(
         al_tail(ps),
         al_vec_ref(v1, al_fx_add(nb, int64_t{1})),

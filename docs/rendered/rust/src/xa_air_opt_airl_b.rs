@@ -202,10 +202,14 @@ pub fn xa_air_opt_gvn_special_key_p(it: Val) -> Val {
 pub fn xa_air_opt_tags_has_p(items: Val, key: Val) -> Val {
     if (!pairp(items)) {
         None
-    } else if ((if pairp(head(items)) { head(head(items)) } else { head(items) }).to_string() == key) {
-        true
     } else {
-        xa_air_opt_tags_has_p(tail(items), key)
+        let it = head(items);
+        let h = (if pairp(it) { head(it) } else { it });
+        if ((if stringp(h) { h } else { h.to_string() }) == key) {
+            true
+        } else {
+            xa_air_opt_tags_has_p(tail(items), key)
+        }
     }
 }
 

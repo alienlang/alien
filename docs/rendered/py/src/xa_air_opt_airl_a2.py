@@ -3626,160 +3626,198 @@ def xa_air_ipa_lr_merge_site(tgt, args, cands, lm, vrm, nplen, nprng, widen_p, c
     else:
         return xa_air_ipa_lr_merge_call(pt, None, args, xa_air_fn_params(pfn), 0, lm, vrm, nth(0, mr1), nth(1, mr1), widen_p, nth(2, mr1))
 
-# Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
+# Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA (dispatched by leading char `c0`/`c2`).
 # local
 def xa_air_ipa_lr_insts(insts, i: int, n: int, valtbl, cands, lpres, rlen_m, rrng_m, lm, rm, vrm, vbits_m, addk_m, cmp_m, nplen, nprng, widen_p, chg):
     if (i >= n):
         return [lm, rm, vrm, vbits_m, addk_m, cmp_m, nplen, nprng, chg]
     else:
         ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        args = xa_air_inst_args(ins)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        olen = al_len(op)
+        c0 = (al_at(op, 0) if (olen > 0) else 0)
         dsts = xa_air_inst_dsts(ins)
         one = (pairp(dsts) and al_bool((tail(dsts) is None)))
-        d0 = (xa_air_v_dst_name(head(dsts)) if al_truthy(one) else None)
-        is_call = (
-            (al_equal(op, "call") or al_equal(op, "call.u")) and
-            (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
-        )
-        tgt = (str(xa_air_v_op_arg1(head(args))) if al_truthy(is_call) else None)
-        cfn = (None if (tgt is None) else cands.get(tgt))
-        mr = (
-            [nplen, nprng, chg]
-            if (tgt is None)
-            else xa_air_ipa_lr_merge_site(tgt, tail(args), cands, lm, vrm, nplen, nprng, widen_p, chg)
-        )
-        lm1 = (lm if (not al_truthy(one)) else ((
-            lambda rtn:
-                ((
-                    lambda nr:
-                        (
-                            map_put(lm, d0, cons(sym("len"), head(nr)))
-                            if (pairp(nr) and
-                                (not (head(nr) is None)) and
-                                (not (tail(nr) is None)) and
-                                al_num_eq(head(nr), tail(nr)) and
-                                (head(nr) >= 0) and
-                                (head(nr) <= 1048576))
-                            else lm
-                        )
-                )(xa_air_ipa_lr_val_rng(nth(1, args), vrm)) if (al_truthy(xa_air_ipa_lr_make_rt_p(rtn)) and pairp(tail(args))) else ((
+        if ((not al_truthy(one)) and (not al_num_eq(c0, 99))):
+            return xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm, rm, vrm, vbits_m, addk_m, cmp_m, nplen, nprng, widen_p, chg)
+        else:
+            args = xa_air_inst_args(ins)
+            d0 = (xa_air_v_dst_name(head(dsts)) if al_truthy(one) else None)
+            c2 = (al_at(op, 2) if (olen > 2) else 0)
+            if al_num_eq(c0, 99):
+                is_call = (
+                    (al_equal(op, "call") or al_equal(op, "call.u")) and
+                    (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+                )
+                tgt = (str(xa_air_v_op_arg1(head(args))) if al_truthy(is_call) else None)
+                cfn = (None if (tgt is None) else cands.get(tgt))
+                mr = (
+                    [nplen, nprng, chg]
+                    if (tgt is None)
+                    else xa_air_ipa_lr_merge_site(tgt, tail(args), cands, lm, vrm, nplen, nprng, widen_p, chg)
+                )
+                lm1 = (lm if (not al_truthy(one)) else ((
+                    lambda rtn:
+                        ((
+                            lambda nr:
+                                (
+                                    map_put(lm, d0, cons(sym("len"), head(nr)))
+                                    if (pairp(nr) and
+                                        (not (head(nr) is None)) and
+                                        (not (tail(nr) is None)) and
+                                        al_num_eq(head(nr), tail(nr)) and
+                                        (head(nr) >= 0) and
+                                        (head(nr) <= 1048576))
+                                    else lm
+                                )
+                        )(xa_air_ipa_lr_val_rng(nth(1, args), vrm)) if (al_truthy(xa_air_ipa_lr_make_rt_p(rtn)) and pairp(tail(args))) else ((
+                            lambda lv:
+                                (
+                                    map_put(lm, d0, lv)
+                                    if (al_eq(lv, sym("top")) or (pairp(lv) and al_eq(head(lv), sym("len"))))
+                                    else lm
+                                )
+                        )(xa_air_ipa_lr_val_len(nth(1, args), lm)) if (al_truthy(xa_air_ipa_lr_set_rt_p(rtn)) and pairp(tail(args))) else lm))
+                )(str(xa_air_v_op_arg1(head(args)))) if (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else ((
                     lambda lv:
                         (
                             map_put(lm, d0, lv)
                             if (al_eq(lv, sym("top")) or (pairp(lv) and al_eq(head(lv), sym("len"))))
                             else lm
                         )
-                )(xa_air_ipa_lr_val_len(nth(1, args), lm)) if (al_truthy(xa_air_ipa_lr_set_rt_p(rtn)) and pairp(tail(args))) else lm))
-        )(str(xa_air_v_op_arg1(head(args)))) if (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else ((
-            lambda lv:
-                (
-                    map_put(lm, d0, lv)
-                    if (al_eq(lv, sym("top")) or (pairp(lv) and al_eq(head(lv), sym("len"))))
-                    else lm
-                )
-        )(xa_air_ipa_lr_val_len(head(args), lm)) if (al_equal(op, "h.refine") and pairp(args)) else ((
-            lambda lv:
-                (
-                    map_put(lm, d0, lv)
-                    if (al_eq(lv, sym("top")) or (pairp(lv) and al_eq(head(lv), sym("len"))))
-                    else lm
-                )
-        )(xa_air_ipa_lr_val_len(nth(1, args), lm)) if ((not (tgt is None)) and (tgt in lpres) and pairp(tail(args))) else ((
-            lambda rl:
-                (map_put(lm, d0, sym("top")) if ((rl is None) or al_eq(rl, sym("top"))) else (map_put(lm, d0, rl) if (pairp(rl) and al_eq(head(rl), sym("len"))) else lm))
-        )(rlen_m.get(tgt)) if (not (cfn is None)) else lm)))))
-        vrm1 = (vrm if (not al_truthy(one)) else ((
-            lambda k:
-                (
-                    map_put(vrm, d0, cons(k, k))
-                    if (numberp(k) and (not f64p(k)) and (k >= -1152921504606846976) and (k <= 1152921504606846975))
+                )(xa_air_ipa_lr_val_len(nth(1, args), lm)) if ((not (tgt is None)) and (tgt in lpres) and pairp(tail(args))) else ((
+                    lambda rl:
+                        (map_put(lm, d0, sym("top")) if ((rl is None) or al_eq(rl, sym("top"))) else (map_put(lm, d0, rl) if (pairp(rl) and al_eq(head(rl), sym("len"))) else lm))
+                )(rlen_m.get(tgt)) if (not (cfn is None)) else lm))))
+                vrm1 = (
+                    (
+                        lambda rr:
+                            (map_put(vrm, d0, sym("bot")) if ((rr is None) or al_eq(rr, sym("bot"))) else (map_put(vrm, d0, rr) if pairp(rr) else vrm))
+                    )(rrng_m.get(tgt))
+                    if (al_truthy(one) and (not (cfn is None)))
                     else vrm
                 )
-        )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.const") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) else ((
-            lambda ir:
-                (map_put(vrm, d0, sym("bot")) if al_eq(ir, sym("bot")) else ((
-                    lambda lo:
+                return xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm1, rm, vrm1, vbits_m, addk_m, cmp_m, nth(0, mr), nth(1, mr), widen_p, nth(2, mr))
+            elif al_num_eq(c0, 104):
+                lm1 = (
+                    (
+                        lambda lv:
+                            (
+                                map_put(lm, d0, lv)
+                                if (al_eq(lv, sym("top")) or (pairp(lv) and al_eq(head(lv), sym("len"))))
+                                else lm
+                            )
+                    )(xa_air_ipa_lr_val_len(head(args), lm))
+                    if (al_num_eq(c2, 114) and al_equal(op, "h.refine") and pairp(args))
+                    else lm
+                )
+                vrm1 = ((
+                    lambda k:
                         (
-                            lambda hi:
+                            map_put(vrm, d0, cons(k, k))
+                            if (numberp(k) and (not f64p(k)) and (k >= -1152921504606846976) and (k <= 1152921504606846975))
+                            else vrm
+                        )
+                )(xa_air_v_op_arg1(head(args))) if (al_num_eq(c2, 99) and
+                    al_equal(op, "h.const") and
+                    pairp(args) and
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) else ((
+                    lambda vr:
+                        (map_put(vrm, d0, vr) if (al_eq(vr, sym("bot")) or pairp(vr)) else vrm)
+                )(xa_air_ipa_lr_val_rng(head(args), vrm)) if (al_num_eq(c2, 114) and al_equal(op, "h.refine") and pairp(args)) else vrm))
+                return xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm1, rm, vrm1, vbits_m, addk_m, cmp_m, nplen, nprng, widen_p, chg)
+            elif al_num_eq(c0, 108):
+                vrm1 = ((
+                    lambda ir:
+                        (map_put(vrm, d0, sym("bot")) if al_eq(ir, sym("bot")) else ((
+                            lambda lo:
                                 (
-                                    lambda lo1:
+                                    lambda hi:
                                         (
-                                            lambda hi1:
-                                                (map_put(vrm, d0, cons(lo1, hi1)) if al_truthy(xa_air_ipa_lr_rng_ok_p(lo1, hi1)) else vrm)
+                                            lambda lo1:
+                                                (
+                                                    lambda hi1:
+                                                        (map_put(vrm, d0, cons(lo1, hi1)) if al_truthy(xa_air_ipa_lr_rng_ok_p(lo1, hi1)) else vrm)
+                                                )((
+                                                        hi
+                                                        if ((not (hi is None)) and (hi >= -1152921504606846976) and (hi <= 1152921504606846975))
+                                                        else None
+                                                    ))
                                         )((
-                                                hi
-                                                if ((not (hi is None)) and (hi >= -1152921504606846976) and (hi <= 1152921504606846975))
+                                                lo
+                                                if ((not (lo is None)) and (lo >= -1152921504606846976) and (lo <= 1152921504606846975))
                                                 else None
                                             ))
-                                )((
-                                        lo
-                                        if ((not (lo is None)) and (lo >= -1152921504606846976) and (lo <= 1152921504606846975))
-                                        else None
-                                    ))
-                        )((None if (tail(ir) is None) else xa_air_dp_sar_exact(tail(ir), 3)))
-                )((None if (head(ir) is None) else xa_air_dp_sar_exact(head(ir), 3))) if pairp(ir) else vrm))
-        )(xa_air_ipa_lr_i64_rng(head(args), rm, addk_m)) if (al_equal(op, "l.fix.word") and pairp(args)) else ((
-            lambda vr:
-                (map_put(vrm, d0, vr) if (al_eq(vr, sym("bot")) or pairp(vr)) else vrm)
-        )(xa_air_ipa_lr_val_rng(head(args), vrm)) if (al_equal(op, "h.refine") and pairp(args)) else ((
-            lambda vr:
-                (map_put(vrm, d0, vr) if (al_eq(vr, sym("bot")) or pairp(vr)) else vrm)
-        )(xa_air_ipa_lr_rng_join(xa_air_ipa_lr_val_rng(nth(1, args), vrm), xa_air_ipa_lr_val_rng(nth(2, args), vrm), None)) if (al_equal(op, "l.select") and pairp(args) and pairp(tail(args)) and pairp(tail(tail(args)))) else ((
-            lambda rr:
-                (map_put(vrm, d0, sym("bot")) if ((rr is None) or al_eq(rr, sym("bot"))) else (map_put(vrm, d0, rr) if pairp(rr) else vrm))
-        )(rrng_m.get(tgt)) if (not (cfn is None)) else vrm))))))
-        vbits1 = (
-            map_put(vbits_m, d0, xa_air_v_op_arg1(head(args)))
-            if (al_truthy(one) and
-                al_equal(op, "l.val.bits") and
-                pairp(args) and
-                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
-                al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(head(args)), valtbl), "fix")))
-            else vbits_m
-        )
-        addk1 = (
-            (
-                lambda a0, a1:
-                    ((
-                        lambda k:
-                            map_put(addk_m, d0, cons(xa_air_v_op_arg1(a0), (k if al_equal(op, "l.add") else (0 - k))))
-                    )(xa_air_v_op_arg1(a1)) if (al_eq(xa_air_v_op_tag(a0), sym("var")) and
-                        al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
-                        numberp(xa_air_v_op_arg1(a1)) and
-                        (not f64p(xa_air_v_op_arg1(a1)))) else (map_put(addk_m, d0, cons(xa_air_v_op_arg1(a1), xa_air_v_op_arg1(a0))) if (al_equal(op, "l.add") and
-                        al_eq(xa_air_v_op_tag(a1), sym("var")) and
-                        al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
-                        numberp(xa_air_v_op_arg1(a0)) and
-                        (not f64p(xa_air_v_op_arg1(a0)))) else addk_m))
-            )(nth(0, args), nth(1, args))
-            if (al_truthy(one) and
-                (al_equal(op, "l.add") or al_equal(op, "l.sub")) and
-                pairp(args) and
-                pairp(tail(args)))
-            else addk_m
-        )
-        rm1 = (rm if (not al_truthy(one)) else ((
-            lambda vr:
-                (map_put(rm, d0, sym("bot")) if al_eq(vr, sym("bot")) else ((
-                    lambda lo, hi:
-                        (map_put(rm, d0, cons(lo, hi)) if al_truthy(xa_air_ipa_lr_rng_ok_p(lo, hi)) else rm)
-                )((None if (head(vr) is None) else (head(vr) * 8)), (None if (tail(vr) is None) else (tail(vr) * 8))) if pairp(vr) else rm))
-        )(xa_air_ipa_lr_val_rng(head(args), vrm1)) if (al_equal(op, "l.val.bits") and pairp(args)) else xa_air_ipa_lr_i64_op(d0, op, args, valtbl, lm1, rm, addk_m)))
-        cmp1 = (
-            map_put(cmp_m, d0, [op, nth(0, args), nth(1, args)])
-            if (al_truthy(one) and
-                pairp(args) and
-                pairp(tail(args)) and
-                (al_equal(op, "l.lt") or
-                    al_equal(op, "l.le") or
-                    al_equal(op, "l.gt") or
-                    al_equal(op, "l.ge") or
-                    al_equal(op, "l.eq") or
-                    al_equal(op, "l.ne")))
-            else cmp_m
-        )
-        return xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm1, rm1, vrm1, vbits1, addk1, cmp1, nth(0, mr), nth(1, mr), widen_p, nth(2, mr))
+                                )((None if (tail(ir) is None) else xa_air_dp_sar_exact(tail(ir), 3)))
+                        )((None if (head(ir) is None) else xa_air_dp_sar_exact(head(ir), 3))) if pairp(ir) else vrm))
+                )(xa_air_ipa_lr_i64_rng(head(args), rm, addk_m)) if (al_num_eq(c2, 102) and al_equal(op, "l.fix.word") and pairp(args)) else ((
+                    lambda vr:
+                        (map_put(vrm, d0, vr) if (al_eq(vr, sym("bot")) or pairp(vr)) else vrm)
+                )(xa_air_ipa_lr_rng_join(xa_air_ipa_lr_val_rng(nth(1, args), vrm), xa_air_ipa_lr_val_rng(nth(2, args), vrm), None)) if (al_num_eq(c2, 115) and
+                    al_equal(op, "l.select") and
+                    pairp(args) and
+                    pairp(tail(args)) and
+                    pairp(tail(tail(args)))) else vrm))
+                vbits1 = (
+                    map_put(vbits_m, d0, xa_air_v_op_arg1(head(args)))
+                    if (al_num_eq(c2, 118) and
+                        al_equal(op, "l.val.bits") and
+                        pairp(args) and
+                        al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                        al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(head(args)), valtbl), "fix")))
+                    else vbits_m
+                )
+                addk1 = (
+                    (
+                        lambda a0, a1:
+                            ((
+                                lambda k:
+                                    map_put(addk_m, d0, cons(xa_air_v_op_arg1(a0), (k if al_equal(op, "l.add") else (0 - k))))
+                            )(xa_air_v_op_arg1(a1)) if (al_eq(xa_air_v_op_tag(a0), sym("var")) and
+                                al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
+                                numberp(xa_air_v_op_arg1(a1)) and
+                                (not f64p(xa_air_v_op_arg1(a1)))) else (map_put(addk_m, d0, cons(xa_air_v_op_arg1(a1), xa_air_v_op_arg1(a0))) if (al_equal(op, "l.add") and
+                                al_eq(xa_air_v_op_tag(a1), sym("var")) and
+                                al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
+                                numberp(xa_air_v_op_arg1(a0)) and
+                                (not f64p(xa_air_v_op_arg1(a0)))) else addk_m))
+                    )(nth(0, args), nth(1, args))
+                    if ((al_num_eq(c2, 97) or al_num_eq(c2, 115)) and
+                        (al_equal(op, "l.add") or al_equal(op, "l.sub")) and
+                        pairp(args) and
+                        pairp(tail(args)))
+                    else addk_m
+                )
+                rm1 = ((
+                    lambda vr:
+                        (map_put(rm, d0, sym("bot")) if al_eq(vr, sym("bot")) else ((
+                            lambda lo, hi:
+                                (map_put(rm, d0, cons(lo, hi)) if al_truthy(xa_air_ipa_lr_rng_ok_p(lo, hi)) else rm)
+                        )((None if (head(vr) is None) else (head(vr) * 8)), (None if (tail(vr) is None) else (tail(vr) * 8))) if pairp(vr) else rm))
+                )(xa_air_ipa_lr_val_rng(head(args), vrm1)) if (al_num_eq(c2, 118) and al_equal(op, "l.val.bits") and pairp(args)) else (xa_air_ipa_lr_i64_op(d0, op, args, valtbl, lm, rm, addk_m) if (al_num_eq(c2, 108) or
+                    al_num_eq(c2, 99) or
+                    al_num_eq(c2, 112) or
+                    al_num_eq(c2, 115) or
+                    al_num_eq(c2, 122) or
+                    al_num_eq(c2, 97)) else rm))
+                cmp1 = (
+                    map_put(cmp_m, d0, [op, nth(0, args), nth(1, args)])
+                    if (al_num_eq(olen, 4) and
+                        (al_num_eq(c2, 108) or al_num_eq(c2, 103) or al_num_eq(c2, 101) or al_num_eq(c2, 110)) and
+                        pairp(args) and
+                        pairp(tail(args)) and
+                        (al_equal(op, "l.lt") or
+                            al_equal(op, "l.le") or
+                            al_equal(op, "l.gt") or
+                            al_equal(op, "l.ge") or
+                            al_equal(op, "l.eq") or
+                            al_equal(op, "l.ne")))
+                    else cmp_m
+                )
+                return xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm, rm1, vrm1, vbits1, addk1, cmp1, nplen, nprng, widen_p, chg)
+            else:
+                return xa_air_ipa_lr_insts(insts, al_wrap((i + 1)), n, valtbl, cands, lpres, rlen_m, rrng_m, lm, rm, vrm, vbits_m, addk_m, cmp_m, nplen, nprng, widen_p, chg)
 
 # Interval transfer for one `i64`-producing AIR-L instruction (load len, bitops, shifts, add/sub, sext/zext, select).
 # local

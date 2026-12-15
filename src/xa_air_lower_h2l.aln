@@ -2121,13 +2121,16 @@
     pv
     (xa-air-opt-idom-pv-loop preds-m (fx+ b 1) nb (vec-set pv b (get preds-m b)))))
 
-;; 5-register-arg CHK dominator intersection using `!i64-vec` (slot `nb + 1` returns result; zero borrows, zero allocs, zero spills).
-(def- xa-air-opt-idom-d-inter ((f1 i64) (f2 i64) (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
+;; 6-register-arg CHK dominator intersection caching `rnv[f1]`/`rnv[f2]` (1 load/step; stores result in `idv[len - 1]`).
+(def- xa-air-opt-idom-d-inter2 ((f1 i64) (f2 i64) (r1 i64) (r2 i64) (idv !i64-vec) (rnv i64-vec)) -> !i64-vec
   (cond
-    ((fx= f1 f2) (i64-vec-set idv (fx+ nb 1) f1))
-    ((fx> (i64-vec-ref rnv f1) (i64-vec-ref rnv f2))
-     (xa-air-opt-idom-d-inter (i64-vec-ref idv f1) f2 idv rnv nb))
-    (t (xa-air-opt-idom-d-inter f1 (i64-vec-ref idv f2) idv rnv nb))))
+    ((fx= f1 f2) (i64-vec-set idv (fx- (i64-vec-len idv) 1) f1))
+    ((fx> r1 r2)
+     (let ((nf1 (i64-vec-ref idv f1)))
+       (xa-air-opt-idom-d-inter2 nf1 f2 (i64-vec-ref rnv nf1) r2 idv rnv)))
+    (t
+     (let ((nf2 (i64-vec-ref idv f2)))
+       (xa-air-opt-idom-d-inter2 f1 nf2 r1 (i64-vec-ref rnv nf2) idv rnv)))))
 
 ;; Intersect remaining processed predecessors in `ps` into `cur`, storing result in `idv[nb + 1]` (zero borrows/allocs).
 (def- xa-air-opt-idom-d-merge (ps (cur i64) (idv !i64-vec) (rnv i64-vec) (nb i64)) -> !i64-vec
@@ -2135,7 +2138,7 @@
     (let ((p (car ps)))
       (if (fx< (i64-vec-ref idv p) 0)
         (xa-air-opt-idom-d-merge (cdr ps) cur idv rnv nb)
-        (let (((v1 !i64-vec) (xa-air-opt-idom-d-inter p cur idv rnv nb)))
+        (let (((v1 !i64-vec) (xa-air-opt-idom-d-inter2 p cur (i64-vec-ref rnv p) (i64-vec-ref rnv cur) idv rnv)))
           (xa-air-opt-idom-d-merge (cdr ps) (i64-vec-ref v1 (fx+ nb 1)) v1 rnv nb))))))
 
 ;; Find first processed predecessor in `ps` and merge the rest into `idv[nb + 1]` (-1 if none processed).

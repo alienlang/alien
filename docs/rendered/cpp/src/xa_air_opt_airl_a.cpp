@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 141 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5250,17 +5250,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Scan instructions `i..n-1` for instruction-level `blk-ref` targets.
+/// Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 // local
 [[nodiscard]] AlVal xa_air_dbp_inst_tgts_is(auto insts, int64_t i, int64_t n, auto m) {
   if (i >= n) {
     return m;
   } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op0 = xa_air_inst_op(ins);
+    const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
     return xa_air_dbp_inst_tgts_is(
       insts,
       al_fx_add(i, int64_t{1}),
       n,
-      xa_air_dbp_inst_tgts_ops(xa_air_inst_args(al_vec_ref(insts, i)), m)
+      [&]() -> AlVal {
+        if ((al_len(op) > int64_t{1}) &&
+          (al_at_c<0>(op) == int64_t{104}) &&
+          (al_equal(op, "h.case") || al_equal(op, "h.catch.enter"))) {
+          return xa_air_dbp_inst_tgts_ops(xa_air_inst_args(ins), m);
+        } else {
+          return m;
+        }
+      }()
     );
   }
 }
@@ -5483,11 +5494,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when any non-entry block in `blks[b..nb)` has at least one block parameter.
+// local
+[[nodiscard]] bool xa_air_dbp_has_bp_p(auto blks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return false;
+  } else if (al_is_pair(xa_air_blk_params(al_vec_ref(blks, b)))) {
+    return true;
+  } else {
+    return xa_air_dbp_has_bp_p(blks, al_fx_add(b, int64_t{1}), nb);
+  }
+}
+
 /// Drop unused self-only block parameters (like loop-invariant `c_lh0` copied by LICM) to free live registers.
 [[nodiscard]] AlVal xa_air_opt_drop_dead_bp_fn(auto fn) {
   const auto blks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blks);
-  if (nb <= int64_t{1}) {
+  if ((nb <= int64_t{1}) || (!(xa_air_dbp_has_bp_p(blks, int64_t{1}, nb)))) {
     return fn;
   } else {
     const auto blkidx = xa_air_fn_blkidx(fn);
