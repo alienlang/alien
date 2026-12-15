@@ -2256,10 +2256,14 @@
   (if (fx<= n 0) b (st-le (strbuf-push-byte! b (fxand v 255)) (fxshr v 8) (fx- n 1))))
 
 ;; A synthetic ELF64 image: header plus program headers #(type flags filesz memsz).
-;; An 80-byte AMBC file for self-tests: magic, version 1, the given length field, 36 zero bytes and the SHA-256 trailer.
-(def- st-ambc ((n i64)) -> str
-  (let ((body (strbuf-to-str (st-bytes (strbuf-push-str! (strbuf-new 64) "AMBC") (append (list 1 0 0 0 n 0 0 0) (st-zeros 36 nil))))))
+;; An 80-byte AMBC file for self-tests: magic, the given version and length field, 36 zero bytes and the SHA-256 trailer.
+(def- st-ambc ((ver i64) (n i64)) -> str
+  (let ((body (strbuf-to-str (st-bytes (strbuf-push-str! (strbuf-new 64) "AMBC") (append (list ver 0 0 0 n 0 0 0) (st-zeros 36 nil))))))
     (cat body (sha256 body))))
+
+;; Sets the e_machine field (bytes 18-19) of a self-test ELF image.
+(def- st-machine ((e str) (m i64)) -> str
+  (cat (sub e 0 18) (strbuf-to-str (st-bytes (strbuf-new 2) (list m 0))) (sub e 20 (len e))))
 
 ;; n zero bytes as a list.
 (def- st-zeros ((n i64) (acc (list any))) -> (list any)
@@ -2324,10 +2328,13 @@
                      (not (secs-valid-p (list (vec 1 2 100 50)) 120)) (secs-valid-p (list (vec 8 3 1000000 0)) 120)
                      (not (emit-valid-p "app_alienpic_ambc" "AMBC\x01\x00\x00\x00"))
                      (wasm-valid-p (st-wasm (list 1 1 0 3 2 1 0 10 4 1 2 0 11))) (not (wasm-valid-p (st-wasm (list 1 1 0))))
-                     (not (wasm-valid-p (st-wasm (list 3 2 2 0 0 10 4 1 2 0 11))))
+                     (not (wasm-valid-p (st-wasm (list 3 3 2 0 0 10 4 1 2 0 11))))
                      (not (wasm-valid-p (st-wasm (list 10 5 1 0)))) (not (wasm-valid-p (st-wasm (list 14 1 0 10 2 1 0))))
-                     (not (output-valid-p "asm" "x86-64-linux")) (not (output-valid-p (st-elf (list (vec 1 5 64 64))) "aarch64-linux")) (not (emit-valid-p "app_alienpic_aot" (magic-bytes "\x7fELF")))
-                     (emit-valid-p "app_alienpic_ambc" (st-ambc 80)) (not (emit-valid-p "app_alienpic_ambc" (st-ambc 81)))
+                     (not (output-valid-p "asm" "x86-64-linux")) (not (output-valid-p (st-elf (list (vec 1 5 64 64))) "aarch64-linux"))
+                     (output-valid-p (st-machine (st-elf (list (vec 1 5 64 64))) 62) "x86-64-linux")
+                     (not (output-valid-p (st-machine (st-elf (list (vec 1 5 64 64))) 62) "aarch64-linux")) (not (emit-valid-p "app_alienpic_aot" (magic-bytes "\x7fELF")))
+                     (emit-valid-p "app_alienpic_ambc" (st-ambc 1 80)) (not (emit-valid-p "app_alienpic_ambc" (st-ambc 1 81)))
+                     (not (emit-valid-p "app_alienpic_ambc" (st-ambc 2 80)))
                      (not (rel-valid-p (st-elf (list (vec 1 5 64 64)))))
                      (heavy1-id-p "size.lib_x.bytes" (list (vec "lib_x" "heavy1" "a.aln" "-O1" "x86-64-linux" "obj" nil)))
                      (equal (drop-exempt (map "stage2" t "heavy" nil "gzip-bin" "g" "objdump-bin" "o" "rss-helper" "/x"
