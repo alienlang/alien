@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2238,7 +2238,11 @@ def xav_a64_csp_lsel_arm_specs(arg, eqv: dict[Any, Any], consts: dict[Any, Any])
                 return sym("skip")
         else:
             return [cons(sym("v"), r)]
-    elif (pairp(arg) and al_equal(xav_a64_csp_head(arg), "i") and al_truthy(fixnump(nth(1, arg)))):
+    elif (pairp(arg) and
+        al_equal(xav_a64_csp_head(arg), "i") and
+        al_truthy(fixnump(nth(1, arg))) and
+        (nth(1, arg) >= -35184372088832) and
+        (nth(1, arg) <= 35184372088831)):
         return [cons(sym("k"), al_wrap((nth(1, arg) << 3)))]
     else:
         return sym("skip")
@@ -2308,9 +2312,47 @@ def xav_a64_csp_refine_tag0_pair_wr(st: list[Any], v: list[Any], ps: int, idx: i
     else:
         return s1
 
+# Refine unmodified register copies of `src` created before an in-place `(and-bm src src 0 2)` at `idx` (`k` down to `ps`).
+# local
+def xav_a64_csp_refine_inplace_copies(st: list[Any], v: list[Any], ps: int, k: int, src: int, wr: int, gcs: dict[Any, Any]) -> list[Any]:
+    if (k < ps):
+        return st
+    else:
+        ins = al_at(v, k)
+        op = head(ins)
+        wm = xav_a64_gpr_write_mask(ins)
+        if al_truthy(member(op, [sym("bl"), sym("blr"), sym("hvc"), sym("smc"), sym("svc")])):
+            return st
+        elif (al_eq(op, sym("mov-rr")) and
+            al_equal(xav_i2(ins), src) and
+            al_truthy(fixnump(xav_i1(ins))) and
+            (xav_i1(ins) >= 0) and
+            (xav_i1(ins) < 31) and
+            (not al_num_eq(xav_i1(ins), src))):
+            d = xav_i1(ins)
+            s1 = (xav_a64_csp_refine_tag0(st, d, gcs) if al_num_eq((wr & xav_bit(d)), 0) else st)
+            return xav_a64_csp_refine_inplace_copies(s1, v, ps, al_wrap((k - 1)), src, (wr | wm), gcs)
+        elif (al_eq(op, sym("mov-rr")) and
+            al_equal(xav_i1(ins), src) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            (xav_i2(ins) >= 0) and
+            (xav_i2(ins) < 31) and
+            (not al_num_eq(xav_i2(ins), src))):
+            s = xav_i2(ins)
+            if al_num_eq((wr & xav_bit(s)), 0):
+                return xav_a64_csp_refine_tag0(st, s, gcs)
+            else:
+                return st
+        elif (al_eq(op, sym("mov-rr")) and al_equal(xav_i1(ins), src) and al_equal(xav_i2(ins), src)):
+            return xav_a64_csp_refine_inplace_copies(st, v, ps, al_wrap((k - 1)), src, wr, gcs)
+        elif (not al_num_eq((wm & xav_bit(src)), 0)):
+            return st
+        else:
+            return xav_a64_csp_refine_inplace_copies(st, v, ps, al_wrap((k - 1)), src, (wr | wm), gcs)
+
 # Scan backward in basic block `v[ps, idx]` for `(and-bm r src 0 2)` defining `r` before a zero-branch on `r`,
 # tracking GPRs written after the candidate in `wr` (stopping on calls or any other write to `r`); if found and
-# `src` was not overwritten in `(idx, branch)`, refine `src` (and unmodified `orr-r` inputs) to `tag0`.
+# `src` was not overwritten in `(idx, branch)`, refine `src` (and unmodified `orr-r` inputs or pre-clobber copies) to `tag0`.
 # local
 def xav_a64_csp_refine_and_bm_zero(st: list[Any], v: list[Any], ps: int, idx: int, r: int, wr: int, gcs: dict[Any, Any]) -> list[Any]:
     if ((idx < ps) or (r < 0) or (r >= 31)):
@@ -2327,7 +2369,11 @@ def xav_a64_csp_refine_and_bm_zero(st: list[Any], v: list[Any], ps: int, idx: in
             al_equal(xav_i4(ins), 2)):
             src = xav_i2(ins)
             if ((src >= 0) and (src < 31) and al_num_eq((wr & xav_bit(src)), 0)):
-                return xav_a64_csp_refine_tag0_pair_wr(st, v, ps, idx, src, wr, gcs)
+                s1 = xav_a64_csp_refine_tag0_pair_wr(st, v, ps, idx, src, wr, gcs)
+                if al_num_eq(src, r):
+                    return xav_a64_csp_refine_inplace_copies(s1, v, ps, al_wrap((idx - 1)), src, wr, gcs)
+                else:
+                    return s1
             else:
                 return st
         else:
@@ -3017,4 +3063,144 @@ def xav_t2_air_pc_succs(succs, out_pc, seeds, in_m, wl):
                 return xav_t2_air_pc_succs(tail(succs), out_pc, seeds, map_put(in_m, s, nv), cons(s, wl))
             else:
                 return xav_t2_air_pc_succs(tail(succs), out_pc, seeds, in_m, wl)
+
+# True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots.
+# local
+def xav_a64_csp_ptw_blk_scan(insts: list[Any], eqv: dict[Any, Any], nogc: list[Any], used: dict[Any, Any]) -> tuple[bool, dict[Any, Any]]:
+    if (insts is None):
+        return (True, used)
+    else:
+        pi = head(insts)
+        op = nth(1, pi)
+        ok = (None if al_truthy(xav_air_clauses_has_attr_p(nth(3, pi), "safepoint")) else (None if al_truthy(member(
+            op,
+            [
+                "call",
+                "call.u",
+                "call.clo",
+                "h.mv.call",
+                "call.ext",
+                "l.alloc",
+                "l.alloc.fill",
+                "h.alloc",
+                "h.catch.enter",
+                "l.catch.enter",
+                "h.catch.exit",
+                "h.arena.exit"
+            ]
+        )) else (al_bool((not (member(xav_a64_csp_callee(nth(2, pi)), nogc) is None))) if al_equal(op, "call.rt") else (None if al_truthy(xav_air_op_always_sp_p(op)) else True))))
+        if (not al_truthy(ok)):
+            return (None, used)
+        else:
+            u1 = xav_list_fold(
+                (lambda acc, nm: map_put(acc, xav_a64_csp_root(eqv, nm, 16), True)),
+                used,
+                xav_a64_csp_uses(pi, None)
+            )
+            return xav_a64_csp_ptw_blk_scan(tail(insts), eqv, nogc, u1)
+
+# True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists).
+# local
+def xav_a64_csp_preds_in_set_p(af: list[Any], target: int, allowed: dict[Any, Any]) -> bool:
+    ps = xav_a64_csp_air_preds(al_at(af, 7), target, 0, al_at(af, 6), None)
+    return (
+        xav_list_fold((lambda ok, p: (al_bool((p in allowed)) if al_truthy(ok) else None)), True, ps)
+        if pairp(ps)
+        else None
+    )
+
+# Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`.
+# local
+def xav_a64_csp_ptw_walk(af: list[Any], eqv: dict[Any, Any], nogc: list[Any], bid: int, fb: int, vis: dict[Any, Any], used: dict[Any, Any], fuel: int) -> tuple[int, dict[Any, Any], dict[Any, Any]]:
+    if ((fuel <= 0) or (bid < 0) or (bid >= al_at(af, 6)) or (bid in vis)):
+        return (-1, used, vis)
+    else:
+        b = al_at(al_at(af, 10), bid)
+        term = al_at(b, 4)
+        top = (nth(1, term) if pairp(term) else "")
+        es = al_at(al_at(af, 7), bid)
+        vis1 = map_put(vis, bid, True)
+        ok, u1 = xav_a64_csp_ptw_blk_scan(al_at(b, 3), eqv, nogc, used)
+        if (not al_truthy(ok)):
+            return (-1, u1, vis1)
+        elif (al_truthy(member(top, ["tailcall", "tailcall.u"])) and (al_at(b, 3) is None) and (fb >= 0)):
+            if al_truthy(xav_a64_csp_preds_in_set_p(af, fb, vis1)):
+                return (fb, u1, vis1)
+            else:
+                return (-1, u1, vis1)
+        elif (al_equal(top, "br") and al_num_eq(xav_list_len(es), 2)):
+            t0 = head(nth(0, es))
+            t1 = head(nth(1, es))
+            if al_num_eq(t0, t1):
+                return (-1, u1, vis1)
+            elif (fb >= 0):
+                if (al_num_eq(t1, fb) and al_truthy(xav_a64_csp_preds_in_set_p(af, t0, map_put({}, bid, True)))):
+                    return xav_a64_csp_ptw_walk(af, eqv, nogc, t0, fb, vis1, u1, al_wrap((fuel - 1)))
+                elif (al_num_eq(t0, fb) and al_truthy(xav_a64_csp_preds_in_set_p(af, t1, map_put({}, bid, True)))):
+                    return xav_a64_csp_ptw_walk(af, eqv, nogc, t1, fb, vis1, u1, al_wrap((fuel - 1)))
+                else:
+                    return (-1, u1, vis1)
+            else:
+                r0, u0, v0 = (
+    xav_a64_csp_ptw_walk(af, eqv, nogc, t0, t1, vis1, u1, al_wrap((fuel - 1)))
+    if al_truthy(xav_a64_csp_preds_in_set_p(af, t0, map_put({}, bid, True)))
+    else (-1, u1, vis1)
+)
+                if (r0 >= 0):
+                    return (r0, u0, v0)
+                elif al_truthy(xav_a64_csp_preds_in_set_p(af, t1, map_put({}, bid, True))):
+                    return xav_a64_csp_ptw_walk(af, eqv, nogc, t1, t0, vis1, u1, al_wrap((fuel - 1)))
+                else:
+                    return (-1, u1, vis1)
+        else:
+            return (-1, u1, vis1)
+
+# Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`.
+def xav_a64_csp_entry_fix_ptw(af: list[Any], eqv: dict[Any, Any], m: dict[Any, Any]) -> dict[Any, Any]:
+    if (al_truthy(al_at(af, 9)) or (al_at(af, 6) <= 1)):
+        return m
+    else:
+        fb, used, _vis = xav_a64_csp_ptw_walk(af, eqv, xav_a64_csp_rt_nogc_names(), 0, -1, {}, {}, 12)
+        if (fb < 0):
+            return m
+        else:
+            return xav_a64_csp_entry_fix_filt(af, eqv, fb, 16, used, m)
+
+# Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`.
+# local
+def xav_a64_csp_entry_fix_filt(af: list[Any], eqv: dict[Any, Any], bid: int, fuel: int, skip: dict[Any, Any], m: dict[Any, Any]) -> dict[Any, Any]:
+    if ((fuel <= 0) or (bid < 0) or (bid >= al_at(af, 6))):
+        return m
+    else:
+        b = al_at(al_at(af, 10), bid)
+        term = al_at(b, 4)
+        es = al_at(al_at(af, 7), bid)
+        if (pairp(term) and
+            al_equal(nth(1, term), "br") and
+            al_num_eq(xav_list_len(es), 2) and
+            pairp(nth(2, term)) and
+            symbolp(nth(0, nth(2, term))) and
+            al_truthy((
+                lambda ok, _u:
+                    ok
+            )(*(xav_a64_csp_ptw_blk_scan(al_at(b, 3), eqv, xav_a64_csp_rt_nogc_names(), {}))))):
+            t0 = head(nth(0, es))
+            t1 = head(nth(1, es))
+            cn = str(nth(0, nth(2, term)))
+            if (al_truthy(xav_a64_csp_trap_blk_p(af, t1)) and
+                (not al_truthy(xav_a64_csp_trap_blk_p(af, t0))) and
+                al_truthy(xav_a64_csp_preds_in_set_p(af, t0, map_put({}, bid, True)))):
+                v = xav_a64_csp_fix_guard_var(b, cn, "l.eq")
+                rt = (xav_a64_csp_root(eqv, v, 16) if stringp(v) else "")
+                return xav_a64_csp_entry_fix_filt(af, eqv, t0, al_wrap((fuel - 1)), skip, (map_put(m, rt, sym("tag0")) if (stringp(v) and (not (rt in skip))) else m))
+            elif (al_truthy(xav_a64_csp_trap_blk_p(af, t0)) and
+                (not al_truthy(xav_a64_csp_trap_blk_p(af, t1))) and
+                al_truthy(xav_a64_csp_preds_in_set_p(af, t1, map_put({}, bid, True)))):
+                v = xav_a64_csp_fix_guard_var(b, cn, "l.ne")
+                rt = (xav_a64_csp_root(eqv, v, 16) if stringp(v) else "")
+                return xav_a64_csp_entry_fix_filt(af, eqv, t1, al_wrap((fuel - 1)), skip, (map_put(m, rt, sym("tag0")) if (stringp(v) and (not (rt in skip))) else m))
+            else:
+                return m
+        else:
+            return m
 

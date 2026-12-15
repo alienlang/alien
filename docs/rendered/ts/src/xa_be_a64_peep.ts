@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 234 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2434,7 +2434,20 @@ export function xaBeA64OwnNewRun(xv: unknown, j0: unknown, j: unknown, e: unknow
         al_truthy(xaBeA64OwnAllLblsP(iv, dv, 0n)) &&
         vecp(po) &&
         (!(al_truthy(al_at(po, 2n)))) &&
-        (al_at(po, 0n) >= 0n)) ? po : (((i >= 0n) && al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) ? al_at(ov, al_at(dv, i)) : ((!(one === null)) ? one : ((al_len(dv) === 0n) ? null : ((al_truthy(longP) && (xaBeA64OwnNthOp(head(ins), iv, dv, 0n, 0n) < 0n)) ? null : al_at(ov, xaBeA64OwnSource(ins, iv, dv, xaBeA64OwnOpCount(xv, j0, j, head(ins), 0n))))))))))),
+        (al_at(po, 0n) >= 0n)) ? po : (((i >= 0n) && al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) ? al_at(ov, al_at(dv, i)) : ((!(one === null)) ? one : ((al_len(dv) === 0n) ? null : ((al_truthy(longP) && (xaBeA64OwnNthOp(head(ins), iv, dv, 0n, 0n) < 0n)) ? null : (() => {
+        const nth = xaBeA64OwnOpCount(xv, j0, j, head(ins), 0n);
+        const o1 = al_at(ov, xaBeA64OwnSource(ins, iv, dv, nth, xaBeA64OwnTailCount(xv, j0, j, ins, 0n), xaBeA64OwnImmCount(xv, j0, j, ins, 0n)));
+        if ((vecp(o1) &&
+          vecp(po) &&
+          (!(al_truthy(al_at(po, 2n)))) &&
+          (!(al_truthy(al_at(o1, 2n)))) &&
+          (al_at(o1, 0n) === al_at(po, 0n)) &&
+          (al_at(o1, 1n) < al_at(po, 1n)))) {
+          return al_at(ov, xaBeA64OwnSource(ins, iv, dv, nth, -1n, -1n));
+        } else {
+          return o1;
+        }
+      })())))))))),
       acc
     ), longP);
   }
@@ -2527,6 +2540,32 @@ export function xaBeA64OwnOpCount(xv: unknown, j: unknown, e: unknown, op: unkno
   }
 }
 
+/** Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`. */
+export function xaBeA64OwnTailCount(xv: unknown, j: unknown, e: unknown, ins: unknown, k: unknown): unknown {
+  if ((j >= e)) {
+    return k;
+  } else if ((al_eq(head(al_at(xv, j)), head(ins)) &&
+    pairp(tail(tail(al_at(xv, j)))) &&
+    al_equal(tail(tail(al_at(xv, j))), tail(tail(ins))))) {
+    return xaBeA64OwnTailCount(xv, al_wrap((j + 1n)), e, ins, al_wrap((k + 1n)));
+  } else {
+    return xaBeA64OwnTailCount(xv, al_wrap((j + 1n)), e, ins, k);
+  }
+}
+
+/** Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`. */
+export function xaBeA64OwnImmCount(xv: unknown, j: unknown, e: unknown, ins: unknown, k: unknown): unknown {
+  if ((j >= e)) {
+    return k;
+  } else if ((al_eq(head(al_at(xv, j)), head(ins)) &&
+    pairp(tail(tail(tail(al_at(xv, j))))) &&
+    al_equal(tail(tail(tail(al_at(xv, j)))), tail(tail(tail(ins)))))) {
+    return xaBeA64OwnImmCount(xv, al_wrap((j + 1n)), e, ins, al_wrap((k + 1n)));
+  } else {
+    return xaBeA64OwnImmCount(xv, al_wrap((j + 1n)), e, ins, k);
+  }
+}
+
 /** Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`. */
 export function xaBeA64OwnUnused(i: unknown, lo: unknown, used: unknown, acc: unknown): unknown {
   if ((i <= lo)) {
@@ -2540,15 +2579,11 @@ export function xaBeA64OwnUnused(i: unknown, lo: unknown, used: unknown, acc: un
 
 /**
  * Input index among the non-empty `dv` of the instruction a new instruction `ins` was rewritten from: for a register
- * move, the last writing its destination (a move a pass adds restores a register whose value the replaced code
- * computed, such as a shrink-wrap restore of a renamed prefix temporary); else the last of the same opcode writing the
- * same register (a forwarded reload); else the `nth`
- * instruction of the same opcode (`nth`: the earlier new instructions of that opcode in the run; several fused
- * computations keep their order), else the last of the same opcode (a fused computation keeps the opcode of the
- * instruction computing its value; the moves around it are glue), else the last writing `ins`'s first destination
- * register (a pair load of two loads, a fused move), else the first.
+ * move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
+ * tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
+ * tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
  */
-export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: unknown): unknown {
+export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: unknown, nt: unknown, ni: unknown): unknown {
   const ds = xaBeA64EvDstRegs(ins);
   const kw = ((ds === null) ? -1n : xaBeA64OwnLastWrites(head(ds), iv, dv, al_len(dv)));
   const kwn = (
@@ -2556,7 +2591,8 @@ export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: un
       ? -1n
       : xaBeA64OwnLastNonmovWrites(head(ds), iv, dv, al_len(dv))
   );
-  const km0 = (pairp(tail(tail(ins))) ? xaBeA64OwnSameTail(ins, iv, dv, al_len(dv)) : -1n);
+  const km0a = (pairp(tail(tail(ins))) ? xaBeA64OwnNthSameTail(ins, iv, dv, 0n, nt) : -1n);
+  const km0 = ((km0a >= 0n) ? km0a : (pairp(tail(tail(ins))) ? xaBeA64OwnSameTail(ins, iv, dv, al_len(dv)) : -1n));
   const km = ((km0 >= 0n) ? km0 : ((pairp(tail(tail(tail(ins)))) &&
     al_truthy(member(
       head(ins),
@@ -2580,7 +2616,14 @@ export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: un
         sym("eor-bm"),
         sym("tst-bm")
       ]
-    ))) ? xaBeA64OwnSameImm(ins, iv, dv, al_len(dv)) : -1n));
+    ))) ? (() => {
+    const kia = xaBeA64OwnNthSameImm(ins, iv, dv, 0n, ni);
+    if ((kia >= 0n)) {
+      return kia;
+    } else {
+      return xaBeA64OwnSameImm(ins, iv, dv, al_len(dv));
+    }
+  })() : -1n));
   const k0 = xaBeA64OwnNthOp(head(ins), iv, dv, 0n, nth);
   const k = ((k0 >= 0n) ? k0 : xaBeA64OwnLastOp(head(ins), iv, dv, al_len(dv)));
   if ((al_truthy(member(head(ins), [sym("mov-rr"), sym("fmov-dd")])) && (kw >= 0n))) {
@@ -2604,6 +2647,22 @@ export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: un
   }
 }
 
+/** Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1. */
+export function xaBeA64OwnNthSameTail(ins: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
+  if (((k < 0n) || (i >= al_len(dv)))) {
+    return -1n;
+  } else {
+    const prev = al_at(iv, al_at(dv, i));
+    if ((!(al_eq(head(prev), head(ins)) && al_equal(tail(tail(prev)), tail(tail(ins)))))) {
+      return xaBeA64OwnNthSameTail(ins, iv, dv, al_wrap((i + 1n)), k);
+    } else if ((k === 0n)) {
+      return al_at(dv, i);
+    } else {
+      return xaBeA64OwnNthSameTail(ins, iv, dv, al_wrap((i + 1n)), al_wrap((k - 1n)));
+    }
+  }
+}
+
 /** Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1. */
 export function xaBeA64OwnSameTail(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
   if ((e <= 0n)) {
@@ -2614,6 +2673,24 @@ export function xaBeA64OwnSameTail(ins: unknown, iv: unknown, dv: unknown, e: un
       return al_at(dv, al_wrap((e - 1n)));
     } else {
       return xaBeA64OwnSameTail(ins, iv, dv, al_wrap((e - 1n)));
+    }
+  }
+}
+
+/** Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1. */
+export function xaBeA64OwnNthSameImm(ins: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
+  if (((k < 0n) || (i >= al_len(dv)))) {
+    return -1n;
+  } else {
+    const prev = al_at(iv, al_at(dv, i));
+    if ((!(al_eq(head(prev), head(ins)) &&
+      pairp(tail(tail(tail(prev)))) &&
+      al_equal(tail(tail(tail(prev))), tail(tail(tail(ins))))))) {
+      return xaBeA64OwnNthSameImm(ins, iv, dv, al_wrap((i + 1n)), k);
+    } else if ((k === 0n)) {
+      return al_at(dv, i);
+    } else {
+      return xaBeA64OwnNthSameImm(ins, iv, dv, al_wrap((i + 1n)), al_wrap((k - 1n)));
     }
   }
 }

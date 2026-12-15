@@ -5725,8 +5725,18 @@ fn xa_air_r2_s3f_cinsts(insts: Vec<Val>, i: i64, n: i64, b: i64, is_lh: Val, def
         } else {
             None
         };
-        let cv = if (bv.is_none() && bv2.is_none()) {
+        let cv0 = if (bv.is_none() && bv2.is_none()) {
             xa_air_r2_s3f_cmp_var(op, as_, def_m, sw_m, m8_m)
+        } else {
+            None
+        };
+        let cv = if ((!cv0.is_none()) &&
+                ((!al_truthy(&(is_lh))) ||
+                    al_truthy(&({
+                        let cdp = defb_m.get(cv0);
+                        (pairp(cdp) && (!(head(cdp) == b)))
+                    })))) {
+            cv0
         } else {
             None
         };

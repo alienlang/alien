@@ -4367,21 +4367,14 @@ def xa_air_m4b_opt_l_fn_pre(fn0):
             else f1
         )
         if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size")):
-            return xa_air_opt_l_o2_post_pre(
-                xa_air_opt_l_cse_imm64_fn(
-                    (
-                        xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(f2))
-                        if al_truthy(cyc)
-                        else xa_air_opt_l_o2_pre(f2)
-                    )
-                )
-            )
+            f4 = xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(f2))
+            return xa_air_opt_l_cse_imm64_fn((xa_air_opt_l_hoist_imm64_fn(f4) if al_truthy(cyc) else f4))
         elif al_truthy(cyc):
-            return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
+            return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
         else:
             f2p = (f2 if (al_eq(f2, f00) and al_num_eq((pm & 40), 0)) else xa_air_opt_l_o2_pre(f2))
             f2b = (f2p if (al_eq(f2p, f00) and al_num_eq((pm & 8), 0)) else xa_air_opt_bw_fn(f2p))
-            return xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(f2b))
+            return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_o2_post_pre(f2b))
 
 # Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
 # (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.

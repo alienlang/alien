@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 252 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 254 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3587,7 +3587,7 @@ function xaBeLeafIvClosedF(lp, eh, bv) {
   const coff0 = (lp.get("coff") ?? null);
   const coff = (numberp(coff0) ? coff0 : 0n);
   const zs = xaBeLeafIvStepsZ8P(steps);
-  const zx = (al_truthy(xaBeLeafIvZ(eh)) ? zs : null);
+  const zx = ((!al_truthy(shl3)) ? (al_truthy(xaBeLeafIvZ(eh)) ? zs : null) : null);
   const zb = xaBeLeafIvZ(bv);
   const ilo = xaBeLeafIvLo(eh);
   const ihi = xaBeLeafIvHi(eh);
@@ -3750,12 +3750,60 @@ function xaBeLeafIvParamsEval(st, b, frs, env) {
           (
             al_truthy(nth(2n, fr))
               ? sym("bot")
-              : xaBeLeafIvGfacts(cfg, gs, mapPut(new Map(), (lp.get("xk") ?? null), nth(1n, fr)))
+              : xaBeLeafIvGfacts(cfg, gs, xaBeLeafIvShl3Facts(cfg, b, lp, nth(1n, fr), mapPut(new Map(), (lp.get("xk") ?? null), nth(1n, fr))))
           )
         )
         : null
     )
   ];
+}
+
+/**
+ * Propagate exact 8x continuation-edge bounds onto any header-defined `i64` `(l.shl xk (i 3))` when rule (f)
+ * proved `shl3` overflow-free (`smin <= 8 * cont-lo <= 8 * cont-hi <= smax`).
+ */
+// local
+function xaBeLeafIvShl3Facts(cfg, b, lp, cont, m) {
+  if ((!(al_truthy((lp.get("shl3") ?? null)) && vecp(cont)))) {
+    return m;
+  } else {
+    const lo8 = (8n * xaBeLeafIvLo(cont));
+    const hi8 = (8n * xaBeLeafIvHi(cont));
+    if (((lo8 < xaBeLeafIvSmin()) || (hi8 > xaBeLeafIvSmax()))) {
+      return m;
+    } else {
+      const insts = xaAirBlkInsts(xaAirVBlkAt((cfg.get("blks") ?? null), b));
+      const av8 = xaBeLeafIvSv(true, lo8, hi8, true);
+      return xaBeLeafIvShl3Insts(cfg, insts, 0n, xaAirVNinsts(insts), (lp.get("xk") ?? null), av8, m);
+    }
+  }
+}
+
+/** Scan header instructions `insts[i..n)` for `(l.shl xk (i 3))` definitions to refine on the continuation edge. */
+// local
+function xaBeLeafIvShl3Insts(cfg, insts, i, n, xk, av8, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const as = xaAirInstArgs(ins);
+    const m1 = (
+      (al_equal(al_str(xaAirInstOp(ins)), "l.shl") &&
+        pairp(ds) &&
+        (tail(ds) === null) &&
+        al_equal(al_str(xaAirVParamType(head(ds))), "i64") &&
+        pairp(as) &&
+        pairp(tail(as)) &&
+        pairp(head(as)) &&
+        al_eq(head(head(as)), sym("var")) &&
+        al_equal(xaBeLeafIvCkey(cfg, nth(1n, head(as))), xk) &&
+        al_equal(xaBeLeafIvShcnt(nth(1n, as)), 3n))
+        ? mapPut(m, xaBeLeafIvCkey(cfg, xaAirVDstName(head(ds))), av8)
+        : m
+    );
+    return xaBeLeafIvShl3Insts(cfg, insts, al_wrap((i + 1n)), n, xk, av8, m1);
+  }
 }
 
 /** Contributions at parameter j of block b from refs rs, plus the synthetic entry edge when b is the entry block. */

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2660,7 +2660,11 @@ fn xav_a64_csp_lsel_arm_specs(arg: Val, eqv: HashMap<Val, Val>, consts: HashMap<
         } else {
             vec![cons(sym("v"), r)]
         }
-    } else if (pairp(arg) && (xav_a64_csp_head(arg) == "i") && al_truthy(&(fixnump(nth(1, arg))))) {
+    } else if (pairp(arg) &&
+        (xav_a64_csp_head(arg) == "i") &&
+        al_truthy(&(fixnump(nth(1, arg)))) &&
+        (nth(1, arg) >= -35184372088832) &&
+        (nth(1, arg) <= 35184372088831)) {
         vec![cons(sym("k"), al_wrap((nth(1, arg) << 3)))]
     } else {
         sym("skip")
@@ -2738,9 +2742,51 @@ fn xav_a64_csp_refine_tag0_pair_wr(st: Vec<Val>, v: Vec<Val>, ps: i64, idx: i64,
     }
 }
 
+/// Refine unmodified register copies of `src` created before an in-place `(and-bm src src 0 2)` at `idx` (`k` down to `ps`).
+// local
+fn xav_a64_csp_refine_inplace_copies(st: Vec<Val>, v: Vec<Val>, ps: i64, k: i64, src: i64, wr: i64, gcs: HashMap<Val, Val>) -> Vec<Val> {
+    if (k < ps) {
+        st
+    } else {
+        let ins = al_at(v, k);
+        let op = head(ins);
+        let wm = xav_a64_gpr_write_mask(ins);
+        if al_truthy(&(member(op, vec![sym("bl"), sym("blr"), sym("hvc"), sym("smc"), sym("svc")]))) {
+            st
+        } else if (al_eq(op, sym("mov-rr")) &&
+            (xav_i2(ins) == src) &&
+            al_truthy(&(fixnump(xav_i1(ins)))) &&
+            (xav_i1(ins) >= 0) &&
+            (xav_i1(ins) < 31) &&
+            (!(xav_i1(ins) == src))) {
+            let d = xav_i1(ins);
+            let s1 = (if ((wr & xav_bit(d)) == 0) { xav_a64_csp_refine_tag0(st, d, gcs) } else { st });
+            xav_a64_csp_refine_inplace_copies(s1, v, ps, al_wrap((k - 1)), src, (wr | wm), gcs)
+        } else if (al_eq(op, sym("mov-rr")) &&
+            (xav_i1(ins) == src) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            (xav_i2(ins) >= 0) &&
+            (xav_i2(ins) < 31) &&
+            (!(xav_i2(ins) == src))) {
+            let s = xav_i2(ins);
+            if ((wr & xav_bit(s)) == 0) {
+                xav_a64_csp_refine_tag0(st, s, gcs)
+            } else {
+                st
+            }
+        } else if (al_eq(op, sym("mov-rr")) && (xav_i1(ins) == src) && (xav_i2(ins) == src)) {
+            xav_a64_csp_refine_inplace_copies(st, v, ps, al_wrap((k - 1)), src, wr, gcs)
+        } else if (!((wm & xav_bit(src)) == 0)) {
+            st
+        } else {
+            xav_a64_csp_refine_inplace_copies(st, v, ps, al_wrap((k - 1)), src, (wr | wm), gcs)
+        }
+    }
+}
+
 /// Scan backward in basic block `v[ps, idx]` for `(and-bm r src 0 2)` defining `r` before a zero-branch on `r`,
 /// tracking GPRs written after the candidate in `wr` (stopping on calls or any other write to `r`); if found and
-/// `src` was not overwritten in `(idx, branch)`, refine `src` (and unmodified `orr-r` inputs) to `tag0`.
+/// `src` was not overwritten in `(idx, branch)`, refine `src` (and unmodified `orr-r` inputs or pre-clobber copies) to `tag0`.
 // local
 fn xav_a64_csp_refine_and_bm_zero(st: Vec<Val>, v: Vec<Val>, ps: i64, idx: i64, r: i64, wr: i64, gcs: HashMap<Val, Val>) -> Vec<Val> {
     if ((idx < ps) || (r < 0) || (r >= 31)) {
@@ -2757,7 +2803,12 @@ fn xav_a64_csp_refine_and_bm_zero(st: Vec<Val>, v: Vec<Val>, ps: i64, idx: i64, 
             (xav_i4(ins) == 2)) {
             let src = xav_i2(ins);
             if ((src >= 0) && (src < 31) && ((wr & xav_bit(src)) == 0)) {
-                xav_a64_csp_refine_tag0_pair_wr(st, v, ps, idx, src, wr, gcs)
+                let s1 = xav_a64_csp_refine_tag0_pair_wr(st, v, ps, idx, src, wr, gcs);
+                if (src == r) {
+                    xav_a64_csp_refine_inplace_copies(s1, v, ps, al_wrap((idx - 1)), src, wr, gcs)
+                } else {
+                    s1
+                }
             } else {
                 st
             }
@@ -3597,6 +3648,176 @@ fn xav_t2_air_pc_succs(succs: Val, out_pc: Val, seeds: Val, in_m: Val, wl: Val) 
             } else {
                 xav_t2_air_pc_succs(tail(succs), out_pc, seeds, in_m, wl)
             }
+        }
+    }
+}
+
+/// True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots.
+// local
+fn xav_a64_csp_ptw_blk_scan(insts: Vec<Val>, eqv: HashMap<Val, Val>, nogc: Vec<Val>, used: HashMap<Val, Val>) -> (bool, HashMap<Val, Val>) {
+    if insts.is_none() {
+        (true, used)
+    } else {
+        let pi = head(insts);
+        let op = nth(1, pi);
+        let ok = (if al_truthy(&(xav_air_clauses_has_attr_p(nth(3, pi), "safepoint"))) { None } else { (if al_truthy(&(member(
+            op,
+            vec![
+                "call",
+                "call.u",
+                "call.clo",
+                "h.mv.call",
+                "call.ext",
+                "l.alloc",
+                "l.alloc.fill",
+                "h.alloc",
+                "h.catch.enter",
+                "l.catch.enter",
+                "h.catch.exit",
+                "h.arena.exit"
+            ]
+        ))) { None } else { (if (op == "call.rt") { (!((member(xav_a64_csp_callee(nth(2, pi)), nogc)).is_none())) } else { (if al_truthy(&(xav_air_op_always_sp_p(op))) { None } else { true }) }) }) });
+        if (!al_truthy(&(ok))) {
+            (None, used)
+        } else {
+            let u1 = xav_list_fold(
+                (|acc: HashMap<Val, Val>, nm| -> HashMap<Val, Val> {
+                    map_put(acc, xav_a64_csp_root(eqv, nm, 16), true)
+                }),
+                used,
+                xav_a64_csp_uses(pi, None)
+            );
+            xav_a64_csp_ptw_blk_scan(tail(insts), eqv, nogc, u1)
+        }
+    }
+}
+
+/// True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists).
+// local
+fn xav_a64_csp_preds_in_set_p(af: Vec<Val>, target: i64, allowed: HashMap<Val, Val>) -> bool {
+    let ps = xav_a64_csp_air_preds(al_at(af, 7), target, 0, al_at(af, 6), None);
+    if pairp(ps) {
+        xav_list_fold(
+            (|ok: bool, p: i64| -> bool {
+                (if al_truthy(&(ok)) { allowed.contains_key(p) } else { None })
+            }),
+            true,
+            ps
+        )
+    } else {
+        None
+    }
+}
+
+/// Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`.
+// local
+fn xav_a64_csp_ptw_walk(af: Vec<Val>, eqv: HashMap<Val, Val>, nogc: Vec<Val>, bid: i64, fb: i64, vis: HashMap<Val, Val>, used: HashMap<Val, Val>, fuel: i64) -> (i64, HashMap<Val, Val>, HashMap<Val, Val>) {
+    if ((fuel <= 0) || (bid < 0) || (bid >= al_at(af, 6)) || vis.contains_key(bid)) {
+        (-1, used, vis)
+    } else {
+        let b = al_at(al_at(af, 10), bid);
+        let term = al_at(b, 4);
+        let top = (if pairp(term) { nth(1, term) } else { "" });
+        let es = al_at(al_at(af, 7), bid);
+        let vis1 = map_put(vis, bid, true);
+        let (ok, u1) = xav_a64_csp_ptw_blk_scan(al_at(b, 3), eqv, nogc, used);
+        if (!al_truthy(&(ok))) {
+            (-1, u1, vis1)
+        } else if (al_truthy(&(member(top, vec!["tailcall", "tailcall.u"]))) &&
+            (al_at(b, 3)).is_none() &&
+            (fb >= 0)) {
+            if al_truthy(&(xav_a64_csp_preds_in_set_p(af, fb, vis1))) {
+                (fb, u1, vis1)
+            } else {
+                (-1, u1, vis1)
+            }
+        } else if ((top == "br") && (xav_list_len(es) == 2)) {
+            let t0 = head(nth(0, es));
+            let t1 = head(nth(1, es));
+            if (t0 == t1) {
+                (-1, u1, vis1)
+            } else if (fb >= 0) {
+                if ((t1 == fb) &&
+                    al_truthy(&(xav_a64_csp_preds_in_set_p(af, t0, map_put(HashMap::new(), bid, true))))) {
+                    xav_a64_csp_ptw_walk(af, eqv, nogc, t0, fb, vis1, u1, al_wrap((fuel - 1)))
+                } else if ((t0 == fb) &&
+                    al_truthy(&(xav_a64_csp_preds_in_set_p(af, t1, map_put(HashMap::new(), bid, true))))) {
+                    xav_a64_csp_ptw_walk(af, eqv, nogc, t1, fb, vis1, u1, al_wrap((fuel - 1)))
+                } else {
+                    (-1, u1, vis1)
+                }
+            } else {
+                let (r0, u0, v0) = if al_truthy(&(xav_a64_csp_preds_in_set_p(af, t0, map_put(HashMap::new(), bid, true)))) {
+    xav_a64_csp_ptw_walk(af, eqv, nogc, t0, t1, vis1, u1, al_wrap((fuel - 1)))
+} else {
+    (-1, u1, vis1)
+};
+                if (r0 >= 0) {
+                    (r0, u0, v0)
+                } else if al_truthy(&(xav_a64_csp_preds_in_set_p(af, t1, map_put(HashMap::new(), bid, true)))) {
+                    xav_a64_csp_ptw_walk(af, eqv, nogc, t1, t0, vis1, u1, al_wrap((fuel - 1)))
+                } else {
+                    (-1, u1, vis1)
+                }
+            }
+        } else {
+            (-1, u1, vis1)
+        }
+    }
+}
+
+/// Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`.
+pub fn xav_a64_csp_entry_fix_ptw(af: Vec<Val>, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (al_truthy(&(al_at(af, 9))) || (al_at(af, 6) <= 1)) {
+        m
+    } else {
+        let (fb, used, _vis) = xav_a64_csp_ptw_walk(af, eqv, xav_a64_csp_rt_nogc_names(), 0, -1, HashMap::new(), HashMap::new(), 12);
+        if (fb < 0) {
+            m
+        } else {
+            xav_a64_csp_entry_fix_filt(af, eqv, fb, 16, used, m)
+        }
+    }
+}
+
+/// Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`.
+// local
+fn xav_a64_csp_entry_fix_filt(af: Vec<Val>, eqv: HashMap<Val, Val>, bid: i64, fuel: i64, skip: HashMap<Val, Val>, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ((fuel <= 0) || (bid < 0) || (bid >= al_at(af, 6))) {
+        m
+    } else {
+        let b = al_at(al_at(af, 10), bid);
+        let term = al_at(b, 4);
+        let es = al_at(al_at(af, 7), bid);
+        if (pairp(term) &&
+            (nth(1, term) == "br") &&
+            (xav_list_len(es) == 2) &&
+            pairp(nth(2, term)) &&
+            symbolp(nth(0, nth(2, term))) &&
+            al_truthy(&({
+                let (ok, _u) = xav_a64_csp_ptw_blk_scan(al_at(b, 3), eqv, xav_a64_csp_rt_nogc_names(), HashMap::new());
+                ok
+            }))) {
+            let t0 = head(nth(0, es));
+            let t1 = head(nth(1, es));
+            let cn = (nth(0, nth(2, term))).to_string();
+            if (al_truthy(&(xav_a64_csp_trap_blk_p(af, t1))) &&
+                (!(al_truthy(&(xav_a64_csp_trap_blk_p(af, t0))))) &&
+                al_truthy(&(xav_a64_csp_preds_in_set_p(af, t0, map_put(HashMap::new(), bid, true))))) {
+                let v = xav_a64_csp_fix_guard_var(b, cn, "l.eq");
+                let rt = (if stringp(v) { xav_a64_csp_root(eqv, v, 16) } else { "" });
+                xav_a64_csp_entry_fix_filt(af, eqv, t0, al_wrap((fuel - 1)), skip, (if (stringp(v) && (!skip.contains_key(rt))) { map_put(m, rt, sym("tag0")) } else { m }))
+            } else if (al_truthy(&(xav_a64_csp_trap_blk_p(af, t0))) &&
+                (!(al_truthy(&(xav_a64_csp_trap_blk_p(af, t1))))) &&
+                al_truthy(&(xav_a64_csp_preds_in_set_p(af, t1, map_put(HashMap::new(), bid, true))))) {
+                let v = xav_a64_csp_fix_guard_var(b, cn, "l.ne");
+                let rt = (if stringp(v) { xav_a64_csp_root(eqv, v, 16) } else { "" });
+                xav_a64_csp_entry_fix_filt(af, eqv, t1, al_wrap((fuel - 1)), skip, (if (stringp(v) && (!skip.contains_key(rt))) { map_put(m, rt, sym("tag0")) } else { m }))
+            } else {
+                m
+            }
+        } else {
+            m
         }
     }
 }

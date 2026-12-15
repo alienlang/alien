@@ -3763,8 +3763,9 @@ template <typename V = AlVal>
   }
 }
 
-/// Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-/// Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+/// Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+/// Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+/// prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_epi_mv_pref(auto rem) {
   const auto s0 = al_head(rem);
@@ -3775,12 +3776,12 @@ template <typename V = AlVal>
     (al_equal(al_head(r1), sexp(al_sym("ldr-x"), int64_t{16}, int64_t{29}, int64_t{0})) ||
       al_equal(al_head(r1), sexp(al_sym("ldur-x"), int64_t{16}, int64_t{29}, int64_t{0}))));
   const auto r2 = al_if(al_truthy(has_ldr), [&]() { return al_tail(r1); }, [&]() { return r1; });
-  const auto has_cnt = (al_is_pair(r2) &&
+  const auto has_cnt0 = (al_is_pair(r2) &&
     (al_equal(al_head(r2), sexp(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{216})) ||
       al_equal(al_head(r2), sexp(al_sym("stur-x"), int64_t{16}, int64_t{28}, int64_t{216}))));
-  const auto r3 = al_if(al_truthy(has_cnt), [&]() { return al_tail(r2); }, [&]() { return r2; });
+  const auto r3 = al_if(al_truthy(has_cnt0), [&]() { return al_tail(r2); }, [&]() { return r2; });
   const auto has_mov = al_and(
-    has_cnt,
+    has_cnt0,
     [&]() -> AlVal {
       return (al_is_pair(r3) &&
         al_eq(al_head(al_head(r3)), al_sym("movz")) &&
@@ -3788,12 +3789,17 @@ template <typename V = AlVal>
         al_equal(al_nth(int64_t{3}, al_head(r3)), int64_t{0}));
     }
   );
-  const auto p0 = al_list(s0);
-  const auto p1 = al_if(al_truthy(has_ldr), [&]() { return al_cons(al_head(r1), p0); }, [&]() { return p0; });
-  const auto p2 = al_if(al_truthy(has_cnt), [&]() { return al_cons(al_head(r2), p1); }, [&]() { return p1; });
-  const auto p3 = al_if(al_truthy(has_mov), [&]() { return al_cons(al_head(r3), p2); }, [&]() { return p2; });
-  const auto n = al_fx_add(int64_t{1}, al_fx_add((al_truthy(has_ldr) ? int64_t{1} : int64_t{0}), al_fx_add((al_truthy(has_cnt) ? int64_t{1} : int64_t{0}), (al_truthy(has_mov) ? int64_t{1} : int64_t{0}))));
-  return al_cons(n, p3);
+  const auto has_cnt = has_mov;
+  if ((al_equal(r, int64_t{16}) || al_equal(r, int64_t{17})) && (!al_truthy(has_ldr))) {
+    return nullptr;
+  } else {
+    const auto p0 = al_list(s0);
+    const auto p1 = al_if(al_truthy(has_ldr), [&]() { return al_cons(al_head(r1), p0); }, [&]() { return p0; });
+    const auto p2 = al_if(al_truthy(has_cnt), [&]() { return al_cons(al_head(r2), p1); }, [&]() { return p1; });
+    const auto p3 = al_if(al_truthy(has_mov), [&]() { return al_cons(al_head(r3), p2); }, [&]() { return p2; });
+    const auto n = al_fx_add(int64_t{1}, al_fx_add((al_truthy(has_ldr) ? int64_t{1} : int64_t{0}), al_fx_add((al_truthy(has_cnt) ? int64_t{1} : int64_t{0}), (al_truthy(has_mov) ? int64_t{1} : int64_t{0}))));
+    return al_cons(n, p3);
+  }
 }
 
 /// Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
@@ -3823,11 +3829,15 @@ template <typename V = AlVal>
       return nullptr;
     } else if (al_truthy(is_mv_pub)) {
       const auto mv = xa_be_a64_peep_epi_mv_pref(rem);
-      return al_list(
-        al_fx_add(n, al_head(mv)),
-        nullptr,
-        al_cons(term, xa_append_fast(al_tail(mv), core))
-      );
+      if (al_is_null(mv)) {
+        return al_list(n, nullptr, al_cons(term, core));
+      } else {
+        return al_list(
+          al_fx_add(n, al_head(mv)),
+          nullptr,
+          al_cons(term, xa_append_fast(al_tail(mv), core))
+        );
+      }
     } else {
       return al_list(n, has_clr, al_cons(term, core));
     }

@@ -4565,7 +4565,11 @@ xav_a64_gc_fn_fix_vars_insts(Insts, Cand, Acc) ->
                                                     end of
                                                         AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                                         _ ->
-                                                            xav_a64_gc_inst_has_fix_fact_p(al_cdr(al_cdr(al_cdr(It))))
+                                                            case xav_a64_gc_lsel_fix_p(Dst, Rhs, Acc) of
+                                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                                _ ->
+                                                                    xav_a64_gc_inst_has_fix_fact_p(al_cdr(al_cdr(al_cdr(It))))
+                                                            end
                                                     end
                                             end
                                     end
@@ -4617,11 +4621,11 @@ xav_a64_gc_fn_fix_vars_fp(Blks, Cand, Jmap, Bad, Acc, Rem) ->
             end
     end.
 
-%% Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+%% Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 % local
 % -spec xav_a64_gc_fn_fix_vars_blks(any(), xai_str_int_map(), xai_str_set()) -> xai_str_set().
 xav_a64_gc_fn_fix_vars_blks(Blks, Cand, Acc) ->
-    A1 = xav_a64_gc_fn_fix_vars_blks_raw(Blks, Cand, Acc),
+    A1 = xav_a64_gc_fn_fix_vars_blks_raw(Blks, Cand, xav_a64_gc_entry_fix_guards(Blks, Acc)),
     case (not al_truthy(xav_a64_gc_any_nonentry_bparams_p(Blks, nil))) of
         true ->
             A2 = xav_a64_gc_fn_fix_vars_blks_raw(Blks, Cand, A1),
@@ -6835,21 +6839,33 @@ xav_a64_gc_step_gpr(Ins, St0) ->
     Cs = al_at(St0, 9),
     Pfix = al_at(St0, 14),
     Om = al_at(St0, 15),
-    case (Op =:= movz) of
+    case ((Op =:= movz) orelse (Op =:= movn)) of
         true -> Rd = xav_i1(Ins),
         Imm = xav_i2(Ins),
         Sh = xav_i3(Ins),
-        case (not (al_truthy(fixnump(Rd)) andalso al_truthy(fixnump(Imm)) andalso al_truthy(fixnump(Sh)))) of
+        case (not (al_truthy(fixnump(Rd)) andalso
+            al_truthy(fixnump(Imm)) andalso
+            al_truthy(fixnump(Sh)) andalso
+            (Sh >= 0) andalso
+            (Sh =< 3))) of
             true -> St0;
             false ->
-                V = al_wrap((Imm bsl (al_wrap((Sh * 16)) band 63))),
-                Fx0 = ((V band 7) =:= 0),
+                V = xav_a64_movw_k48(Op, Imm, Sh),
+                Fx0 = case (Op =:= movz) of
+                    true -> ((Sh > 0) orelse ((Imm band 7) =:= 0));
+                    false -> ((Sh =:= 0) andalso ((Imm band 7) =:= 7))
+                end,
+                TagP = case Fx0 of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case al_truthy(fixnump(V)) of true -> xav_a64_gc_const_tag_p(V); false -> nil end
+                end,
                 KeepCi = ((not (Rd =:= al_at(St0, 13))) andalso ((al_at(St0, 12) band xav_bit(Rd)) =:= 0)),
                 xav_a64_gc_upd_gpr(
                     St0,
                     Rd,
-                    xav_a64_gc_const_tag_p(V),
-                    (not al_truthy(Fx0)),
+                    TagP,
+                    case al_truthy(TagP) of true -> (not al_truthy(Fx0)); false -> nil end,
                     Fx0,
                     nil,
                     V,
@@ -6863,21 +6879,39 @@ xav_a64_gc_step_gpr(Ins, St0) ->
                     end
                 )
         end;
-        false -> case (Op =:= movn) of
+        false -> case (Op =:= movk) of
             true -> Rd_1 = xav_i1(Ins),
             Imm_1 = xav_i2(Ins),
-            Sh_1 = xav_i3(Ins),
-            case (not (al_truthy(fixnump(Rd_1)) andalso al_truthy(fixnump(Imm_1)) andalso al_truthy(fixnump(Sh_1)))) of
+            Sh0 = xav_i3(Ins),
+            case (not (al_truthy(fixnump(Rd_1)) andalso
+                al_truthy(fixnump(Imm_1)) andalso
+                al_truthy(fixnump(Sh0)) andalso
+                (Sh0 >= 0) andalso
+                (Sh0 =< 3))) of
                 true -> St0;
                 false ->
-                    V_1 = (al_wrap((Imm_1 bsl (al_wrap((Sh_1 * 16)) band 63))) bxor -1),
-                    Fx0_1 = ((V_1 band 7) =:= 0),
+                    V_1 = case maps:is_key(Rd_1, Cs) of
+                        true -> xav_a64_movk_k48(maps:get(Rd_1, Cs, nil), Imm_1, Sh0);
+                        false -> nil
+                    end,
+                    Fx0_1 = case al_truthy(fixnump(V_1)) of
+                        true -> ((V_1 band 7) =:= 0);
+                        false -> case (Sh0 > 0) of
+                            true -> xav_a64_gc_reg_pfix_p(Rd_1, Pfix);
+                            false -> nil
+                        end
+                    end,
+                    TagP_1 = case Fx0_1 of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case al_truthy(fixnump(V_1)) of true -> xav_a64_gc_const_tag_p(V_1); false -> nil end
+                    end,
                     KeepCi_1 = ((not (Rd_1 =:= al_at(St0, 13))) andalso ((al_at(St0, 12) band xav_bit(Rd_1)) =:= 0)),
                     xav_a64_gc_upd_gpr(
                         St0,
                         Rd_1,
-                        xav_a64_gc_const_tag_p(V_1),
-                        (not al_truthy(Fx0_1)),
+                        TagP_1,
+                        case al_truthy(TagP_1) of true -> (not al_truthy(Fx0_1)); false -> nil end,
                         Fx0_1,
                         nil,
                         V_1,
@@ -6891,413 +6925,380 @@ xav_a64_gc_step_gpr(Ins, St0) ->
                         end
                     )
             end;
-            false -> case (Op =:= movk) of
+            false -> case (Op =:= 'mov-rr') of
                 true -> Rd_2 = xav_i1(Ins),
-                Imm_2 = xav_i2(Ins),
-                Sh0 = xav_i3(Ins),
-                case (not (al_truthy(fixnump(Rd_2)) andalso al_truthy(fixnump(Imm_2)) andalso al_truthy(fixnump(Sh0)))) of
+                Rs = xav_i2(Ins),
+                case (not (al_truthy(fixnump(Rd_2)) andalso al_truthy(fixnump(Rs)))) of
                     true -> St0;
                     false ->
-                        Sh_2 = al_wrap((Sh0 * 16)),
-                        V_2 = case maps:is_key(Rd_2, Cs) of
-                            true -> ((maps:get(Rd_2, Cs, nil) band (al_wrap((65535 bsl (Sh_2 band 63))) bxor -1)) bor al_wrap((Imm_2 bsl (Sh_2 band 63))));
-                            false -> nil
-                        end,
-                        Fx0_2 = case al_truthy(fixnump(V_2)) of true -> ((V_2 band 7) =:= 0); false -> nil end,
                         KeepCi_2 = ((not (Rd_2 =:= al_at(St0, 13))) andalso ((al_at(St0, 12) band xav_bit(Rd_2)) =:= 0)),
-                        xav_a64_gc_upd_gpr(
+                        Ncfxm = case al_truthy(KeepCi_2) of
+                            true -> al_at(St0, 12);
+                            false -> 0
+                        end,
+                        Ncinv = case al_truthy(KeepCi_2) of
+                            true -> al_at(St0, 13);
+                            false -> -2
+                        end,
+                        Orig0 = case ((Rs >= 0) andalso (Rs < 31) andalso maps:is_key(al_wrap((Rs + 256)), Om)) of
+                            true -> maps:get(al_wrap((Rs + 256)), Om, nil);
+                            false -> Rs
+                        end,
+                        Orig = case (Orig0 =:= Rd_2) of
+                            true -> Rs;
+                            false -> Orig0
+                        end,
+                        S1 = xav_a64_gc_upd_gpr(
                             St0,
                             Rd_2,
-                            case al_truthy(fixnump(V_2)) of true -> xav_a64_gc_const_tag_p(V_2); false -> nil end,
-                            case al_truthy(fixnump(V_2)) of true -> (not al_truthy(Fx0_2)); false -> nil end,
-                            Fx0_2,
-                            nil,
-                            V_2,
-                            case al_truthy(KeepCi_2) of
-                                true -> al_at(St0, 12);
-                                false -> 0
+                            xav_a64_gc_reg_tag_p(Rs, Rr),
+                            xav_a64_gc_reg_nfx_p(Rs, Nfx),
+                            xav_a64_gc_reg_pfix_p(Rs, Pfix),
+                            ((Rs >= 0) andalso (Rs < 31) andalso (not ((Am band xav_bit(Rs)) =:= 0))),
+                            case (Rs =:= 31) of
+                                true -> 0;
+                                false -> case maps:is_key(Rs, Cs) of
+                                    true -> maps:get(Rs, Cs, nil);
+                                    false -> nil
+                                end
                             end,
-                            case al_truthy(KeepCi_2) of
-                                true -> al_at(St0, 13);
-                                false -> -2
+                            Ncfxm,
+                            Ncinv
+                        ),
+                        S2 = case ((Rd_2 >= 0) andalso
+                            (Rd_2 < 31) andalso
+                            (Rs >= 0) andalso
+                            (Rs < 31) andalso
+                            maps:is_key(al_wrap((600 + Rs)), al_at(S1, 15))) of
+                            true -> al_put(S1, 15, al_put(al_at(S1, 15), al_wrap((600 + Rd_2)), maps:get(al_wrap((600 + Rs)), al_at(S1, 15), nil)));
+                            false -> S1
+                        end,
+                        {values, IsFp, Boff} = case (al_truthy(al_at(St0, 1)) andalso (Rd_2 >= 0) andalso (Rd_2 < 31)) of
+                            true -> xav_a64_gc_fp_base(Rs, St0);
+                            false -> {values, nil, 0}
+                        end,
+                        case al_truthy(IsFp) of
+                            true -> al_put(S2, 15, al_put(al_at(S2, 15), al_wrap((Rd_2 + 64)), Boff));
+                            false -> case ((Rd_2 >= 0) andalso
+                                (Rd_2 < 31) andalso
+                                (Orig >= 0) andalso
+                                (Orig < 31) andalso
+                                (not (Rd_2 =:= Orig))) of
+                                true -> al_put(S2, 15, al_put(al_at(S2, 15), al_wrap((Rd_2 + 256)), Orig));
+                                false -> S2
                             end
-                        )
+                        end
                 end;
-                false -> case (Op =:= 'mov-rr') of
+                false -> case (Op =:= csel) of
                     true -> Rd_3 = xav_i1(Ins),
-                    Rs = xav_i2(Ins),
-                    case (not (al_truthy(fixnump(Rd_3)) andalso al_truthy(fixnump(Rs)))) of
+                    R1 = xav_i2(Ins),
+                    R2 = xav_i3(Ins),
+                    Cc = xav_i4(Ins),
+                    case (not (al_truthy(fixnump(Rd_3)) andalso al_truthy(fixnump(R1)) andalso al_truthy(fixnump(R2)))) of
                         true -> St0;
                         false ->
-                            KeepCi_3 = ((not (Rd_3 =:= al_at(St0, 13))) andalso ((al_at(St0, 12) band xav_bit(Rd_3)) =:= 0)),
-                            Ncfxm = case al_truthy(KeepCi_3) of
-                                true -> al_at(St0, 12);
+                            MvKeep = case (Cc =:= "gt") of
+                                true ->
+                                    case (R1 >= 1) of
+                                        true ->
+                                            case (R1 =< 7) of
+                                                true ->
+                                                    case (al_map_get_or(Om, 131, -1) =:= R1) of
+                                                        true ->
+                                                            case (not ((al_map_get_or(Om, 129, 0) band xav_bit(R1)) =:= 0)) of
+                                                                true ->
+                                                                    case al_truthy(xav_a64_gc_reg_pfix_p(R1, Pfix)) of
+                                                                        true ->
+                                                                            xav_a64_gc_reg_tag_p(R2, Rr);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end,
+                            Fxm = case ((al_at(St0, 13) =:= -1) andalso (not (al_at(St0, 12) =:= 0))) of
+                                true -> (xav_a64_gc_expand_copies(maps:keys(Om), Om, al_at(St0, 12), al_at(St0, 12)) band ((Am bor 2080374784) bxor -1));
                                 false -> 0
                             end,
-                            Ncinv = case al_truthy(KeepCi_3) of
-                                true -> al_at(St0, 13);
-                                false -> -2
-                            end,
-                            Orig0 = case ((Rs >= 0) andalso (Rs < 31) andalso maps:is_key(al_wrap((Rs + 256)), Om)) of
-                                true -> maps:get(al_wrap((Rs + 256)), Om, nil);
-                                false -> Rs
-                            end,
-                            Orig = case (Orig0 =:= Rd_3) of
-                                true -> Rs;
-                                false -> Orig0
-                            end,
-                            S1 = xav_a64_gc_upd_gpr(
-                                St0,
-                                Rd_3,
-                                xav_a64_gc_reg_tag_p(Rs, Rr),
-                                xav_a64_gc_reg_nfx_p(Rs, Nfx),
-                                xav_a64_gc_reg_pfix_p(Rs, Pfix),
-                                ((Rs >= 0) andalso (Rs < 31) andalso (not ((Am band xav_bit(Rs)) =:= 0))),
-                                case (Rs =:= 31) of
-                                    true -> 0;
-                                    false -> case maps:is_key(Rs, Cs) of
-                                        true -> maps:get(Rs, Cs, nil);
+                            R1Fx = (((Cc =:= "eq") orelse (Cc =:= "e")) andalso
+                                (R1 >= 0) andalso
+                                (R1 < 26) andalso
+                                (not ((Fxm band xav_bit(R1)) =:= 0))),
+                            R2Fx = ((Cc =:= "ne") andalso (R2 >= 0) andalso (R2 < 26) andalso (not ((Fxm band xav_bit(R2)) =:= 0))),
+                            IsPf = case MvKeep of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (al_truthy(R1Fx) orelse al_truthy(xav_a64_gc_reg_pfix_p(R1, Pfix))) of
+                                        true ->
+                                            case R2Fx of
+                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                _ ->
+                                                    xav_a64_gc_reg_pfix_p(R2, Pfix)
+                                            end;
                                         false -> nil
                                     end
-                                end,
-                                Ncfxm,
-                                Ncinv
-                            ),
-                            S2 = case ((Rd_3 >= 0) andalso
-                                (Rd_3 < 31) andalso
-                                (Rs >= 0) andalso
-                                (Rs < 31) andalso
-                                maps:is_key(al_wrap((600 + Rs)), al_at(S1, 15))) of
-                                true -> al_put(S1, 15, al_put(al_at(S1, 15), al_wrap((600 + Rd_3)), maps:get(al_wrap((600 + Rs)), al_at(S1, 15), nil)));
-                                false -> S1
                             end,
-                            {values, IsFp, Boff} = case (al_truthy(al_at(St0, 1)) andalso (Rd_3 >= 0) andalso (Rd_3 < 31)) of
-                                true -> xav_a64_gc_fp_base(Rs, St0);
-                                false -> {values, nil, 0}
+                            IsTag = case MvKeep of
+                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                _ ->
+                                    case (al_truthy(R1Fx) orelse al_truthy(xav_a64_gc_reg_tag_p(R1, Rr))) of
+                                        true ->
+                                            case R2Fx of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    xav_a64_gc_reg_tag_p(R2, Rr)
+                                            end;
+                                        false -> nil
+                                    end
                             end,
-                            case al_truthy(IsFp) of
-                                true -> al_put(S2, 15, al_put(al_at(S2, 15), al_wrap((Rd_3 + 64)), Boff));
-                                false -> case ((Rd_3 >= 0) andalso
-                                    (Rd_3 < 31) andalso
-                                    (Orig >= 0) andalso
-                                    (Orig < 31) andalso
-                                    (not (Rd_3 =:= Orig))) of
-                                    true -> al_put(S2, 15, al_put(al_at(S2, 15), al_wrap((Rd_3 + 256)), Orig));
-                                    false -> S2
-                                end
-                            end
+                            IsNfx = case (not al_truthy(MvKeep)) of
+                                true ->
+                                    case (not al_truthy(IsPf)) of
+                                        true ->
+                                            case xav_a64_gc_reg_nfx_p(R1, Nfx) of
+                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                _ ->
+                                                    xav_a64_gc_reg_nfx_p(R2, Nfx)
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end,
+                            xav_a64_gc_upd_gpr(St0, Rd_3, IsTag, IsNfx, IsPf, nil, nil, 0, -2)
                     end;
-                    false -> case (Op =:= csel) of
+                    false -> case (Op =:= csneg) of
                         true -> Rd_4 = xav_i1(Ins),
-                        R1 = xav_i2(Ins),
-                        R2 = xav_i3(Ins),
-                        Cc = xav_i4(Ins),
-                        case (not (al_truthy(fixnump(Rd_4)) andalso al_truthy(fixnump(R1)) andalso al_truthy(fixnump(R2)))) of
+                        R1_1 = xav_i2(Ins),
+                        R2_1 = xav_i3(Ins),
+                        case (not (al_truthy(fixnump(Rd_4)) andalso al_truthy(fixnump(R1_1)) andalso al_truthy(fixnump(R2_1)))) of
                             true -> St0;
                             false ->
-                                MvKeep = case (Cc =:= "gt") of
+                                IsPf_1 = case al_truthy(xav_a64_gc_reg_pfix_p(R1_1, Pfix)) of
                                     true ->
-                                        case (R1 >= 1) of
-                                            true ->
-                                                case (R1 =< 7) of
-                                                    true ->
-                                                        case (al_map_get_or(Om, 131, -1) =:= R1) of
-                                                            true ->
-                                                                case (not ((al_map_get_or(Om, 129, 0) band xav_bit(R1)) =:= 0)) of
+                                        xav_a64_gc_reg_pfix_p(R2_1, Pfix);
+                                    false -> nil
+                                end,
+                                xav_a64_gc_upd_gpr(St0, Rd_4, IsPf_1, nil, IsPf_1, nil, nil, 0, -2)
+                        end;
+                        false -> case (Op =:= cset) of
+                            true -> Rd_5 = xav_i1(Ins),
+                            case (not al_truthy(fixnump(Rd_5))) of
+                                true -> St0;
+                                false ->
+                                    xav_a64_gc_cset_om(
+                                        St0,
+                                        xav_a64_gc_upd_gpr(St0, Rd_5, nil, nil, nil, nil, nil, 0, -2),
+                                        Rd_5,
+                                        xav_i2(Ins)
+                                    )
+                            end;
+                            false -> case ((Op =:= csinc) orelse (Op =:= csinv)) of
+                                true -> xav_a64_gc_step_csop(Op, Ins, St0);
+                                false -> case (Op =:= 'adr-ldr-x') of
+                                    true -> case al_truthy(fixnump(xav_i1(Ins))) of
+                                        true -> xav_a64_gc_upd_gpr(St0, xav_i1(Ins), true, nil, nil, nil, nil, 0, -2);
+                                        false -> St0
+                                    end;
+                                    false -> case (Op =:= 'adr-lbl-add') of
+                                        true -> Rd_6 = xav_i1(Ins),
+                                        Off = xav_i3(Ins),
+                                        case (not al_truthy(fixnump(Rd_6))) of
+                                            true -> St0;
+                                            false ->
+                                                Ok = case al_truthy(fixnump(Off)) of true -> ((Off >= 1) andalso (Off =< 6)); false -> nil end,
+                                                xav_a64_gc_upd_gpr(St0, Rd_6, Ok, Ok, nil, nil, nil, 0, -2)
+                                        end;
+                                        false -> case ((Op =:= 'and-bm') orelse (Op =:= 'and-bm0')) of
+                                            true -> Rd_7 = xav_i1(Ins),
+                                            Rn = xav_i2(Ins),
+                                            Ir = xav_i3(Ins),
+                                            Is = xav_i4(Ins),
+                                            case (not (al_truthy(fixnump(Rd_7)) andalso
+                                                al_truthy(fixnump(Rn)) andalso
+                                                al_truthy(fixnump(Ir)) andalso
+                                                al_truthy(fixnump(Is)))) of
+                                                true -> St0;
+                                                false ->
+                                                    IsT7 = ((Op =:= 'and-bm') andalso (Ir =:= 0) andalso (Is =:= 2)),
+                                                    IsFx = case case (Op =:= 'and-bm0') of
+                                                        true -> xav_a64_gc_bm0_fix_p(Ir, Is);
+                                                        false -> xav_a64_gc_andbm_fix_p(Ir, Is)
+                                                    end of
+                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                        _ ->
+                                                            case (Op =:= 'and-bm0') of true -> xav_a64_gc_reg_pfix_p(Rn, Pfix); false -> nil end
+                                                    end,
+                                                    Fm = case (al_truthy(IsT7) andalso (Rn >= 0) andalso (Rn < 31)) of
+                                                        true ->
+                                                            xav_a64_gc_andbm_t7_mask(
+                                                                Rd_7,
+                                                                Rn,
+                                                                Om,
+                                                                case (Rd_7 =:= Rn) of
+                                                                    true -> xav_a64_gc_expand_copies(maps:keys(Om), Om, xav_bit(Rn), xav_bit(Rn));
+                                                                    false -> 0
+                                                                end
+                                                            );
+                                                        false -> 0
+                                                    end,
+                                                    S1_1 = xav_a64_gc_upd_gpr(
+                                                        St0,
+                                                        Rd_7,
+                                                        IsFx,
+                                                        nil,
+                                                        IsFx,
+                                                        nil,
+                                                        nil,
+                                                        Fm,
+                                                        case (not (Fm =:= 0)) of
+                                                            true -> Rd_7;
+                                                            false -> -2
+                                                        end
+                                                    ),
+                                                    xav_a64_gc_andbm_slot_om(S1_1, Om, IsT7, Rd_7, Rn, Fm)
+                                            end;
+                                            false -> case (Op =:= ubfm) of
+                                                true -> Rd_8 = xav_i1(Ins),
+                                                Rn_1 = xav_i2(Ins),
+                                                Ir_1 = xav_i3(Ins),
+                                                Is_1 = xav_i4(Ins),
+                                                case (not (al_truthy(fixnump(Rd_8)) andalso
+                                                    al_truthy(fixnump(Rn_1)) andalso
+                                                    al_truthy(fixnump(Ir_1)) andalso
+                                                    al_truthy(fixnump(Is_1)))) of
+                                                    true -> St0;
+                                                    false ->
+                                                        Fxp = case xav_a64_gc_ubfm_fix_p(Ir_1, Is_1) of
+                                                            AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                            _ ->
+                                                                case (Ir_1 >= 1) of
                                                                     true ->
-                                                                        case al_truthy(xav_a64_gc_reg_pfix_p(R1, Pfix)) of
+                                                                        case (Ir_1 =< 63) of
                                                                             true ->
-                                                                                xav_a64_gc_reg_tag_p(R2, Rr);
+                                                                                case (Is_1 >= 0) of
+                                                                                    true ->
+                                                                                        case (Is_1 < Ir_1) of true -> xav_a64_gc_reg_pfix_p(Rn_1, Pfix); false -> nil end;
+                                                                                    false -> nil
+                                                                                end;
                                                                             false -> nil
                                                                         end;
                                                                     false -> nil
-                                                                end;
-                                                            false -> nil
-                                                        end;
-                                                    false -> nil
-                                                end;
-                                            false -> nil
-                                        end;
-                                    false -> nil
-                                end,
-                                Fxm = case ((al_at(St0, 13) =:= -1) andalso (not (al_at(St0, 12) =:= 0))) of
-                                    true -> (xav_a64_gc_expand_copies(maps:keys(Om), Om, al_at(St0, 12), al_at(St0, 12)) band ((Am bor 2080374784) bxor -1));
-                                    false -> 0
-                                end,
-                                R1Fx = (((Cc =:= "eq") orelse (Cc =:= "e")) andalso
-                                    (R1 >= 0) andalso
-                                    (R1 < 26) andalso
-                                    (not ((Fxm band xav_bit(R1)) =:= 0))),
-                                R2Fx = ((Cc =:= "ne") andalso (R2 >= 0) andalso (R2 < 26) andalso (not ((Fxm band xav_bit(R2)) =:= 0))),
-                                IsPf = case MvKeep of
-                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                    _ ->
-                                        case (al_truthy(R1Fx) orelse al_truthy(xav_a64_gc_reg_pfix_p(R1, Pfix))) of
-                                            true ->
-                                                case R2Fx of
-                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                    _ ->
-                                                        xav_a64_gc_reg_pfix_p(R2, Pfix)
-                                                end;
-                                            false -> nil
-                                        end
-                                end,
-                                IsTag = case MvKeep of
-                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                    _ ->
-                                        case (al_truthy(R1Fx) orelse al_truthy(xav_a64_gc_reg_tag_p(R1, Rr))) of
-                                            true ->
-                                                case R2Fx of
-                                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                                    _ ->
-                                                        xav_a64_gc_reg_tag_p(R2, Rr)
-                                                end;
-                                            false -> nil
-                                        end
-                                end,
-                                IsNfx = case (not al_truthy(MvKeep)) of
-                                    true ->
-                                        case (not al_truthy(IsPf)) of
-                                            true ->
-                                                case xav_a64_gc_reg_nfx_p(R1, Nfx) of
-                                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                                    _ ->
-                                                        xav_a64_gc_reg_nfx_p(R2, Nfx)
-                                                end;
-                                            false -> nil
-                                        end;
-                                    false -> nil
-                                end,
-                                xav_a64_gc_upd_gpr(St0, Rd_4, IsTag, IsNfx, IsPf, nil, nil, 0, -2)
-                        end;
-                        false -> case (Op =:= csneg) of
-                            true -> Rd_5 = xav_i1(Ins),
-                            R1_1 = xav_i2(Ins),
-                            R2_1 = xav_i3(Ins),
-                            case (not (al_truthy(fixnump(Rd_5)) andalso al_truthy(fixnump(R1_1)) andalso al_truthy(fixnump(R2_1)))) of
-                                true -> St0;
-                                false ->
-                                    IsPf_1 = case al_truthy(xav_a64_gc_reg_pfix_p(R1_1, Pfix)) of
-                                        true ->
-                                            xav_a64_gc_reg_pfix_p(R2_1, Pfix);
-                                        false -> nil
-                                    end,
-                                    xav_a64_gc_upd_gpr(St0, Rd_5, IsPf_1, nil, IsPf_1, nil, nil, 0, -2)
-                            end;
-                            false -> case (Op =:= cset) of
-                                true -> Rd_6 = xav_i1(Ins),
-                                case (not al_truthy(fixnump(Rd_6))) of
-                                    true -> St0;
-                                    false ->
-                                        xav_a64_gc_cset_om(
-                                            St0,
-                                            xav_a64_gc_upd_gpr(St0, Rd_6, nil, nil, nil, nil, nil, 0, -2),
-                                            Rd_6,
-                                            xav_i2(Ins)
-                                        )
-                                end;
-                                false -> case ((Op =:= csinc) orelse (Op =:= csinv)) of
-                                    true -> xav_a64_gc_step_csop(Op, Ins, St0);
-                                    false -> case (Op =:= 'adr-ldr-x') of
-                                        true -> case al_truthy(fixnump(xav_i1(Ins))) of
-                                            true -> xav_a64_gc_upd_gpr(St0, xav_i1(Ins), true, nil, nil, nil, nil, 0, -2);
-                                            false -> St0
-                                        end;
-                                        false -> case (Op =:= 'adr-lbl-add') of
-                                            true -> Rd_7 = xav_i1(Ins),
-                                            Off = xav_i3(Ins),
-                                            case (not al_truthy(fixnump(Rd_7))) of
-                                                true -> St0;
-                                                false ->
-                                                    Ok = case al_truthy(fixnump(Off)) of true -> ((Off >= 1) andalso (Off =< 6)); false -> nil end,
-                                                    xav_a64_gc_upd_gpr(St0, Rd_7, Ok, Ok, nil, nil, nil, 0, -2)
-                                            end;
-                                            false -> case ((Op =:= 'and-bm') orelse (Op =:= 'and-bm0')) of
-                                                true -> Rd_8 = xav_i1(Ins),
-                                                Rn = xav_i2(Ins),
-                                                Ir = xav_i3(Ins),
-                                                Is = xav_i4(Ins),
-                                                case (not (al_truthy(fixnump(Rd_8)) andalso
-                                                    al_truthy(fixnump(Rn)) andalso
-                                                    al_truthy(fixnump(Ir)) andalso
-                                                    al_truthy(fixnump(Is)))) of
-                                                    true -> St0;
-                                                    false ->
-                                                        IsT7 = ((Op =:= 'and-bm') andalso (Ir =:= 0) andalso (Is =:= 2)),
-                                                        IsFx = case case (Op =:= 'and-bm0') of
-                                                            true -> xav_a64_gc_bm0_fix_p(Ir, Is);
-                                                            false -> xav_a64_gc_andbm_fix_p(Ir, Is)
-                                                        end of
-                                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                                            _ ->
-                                                                case (Op =:= 'and-bm0') of true -> xav_a64_gc_reg_pfix_p(Rn, Pfix); false -> nil end
+                                                                end
                                                         end,
-                                                        Fm = case (al_truthy(IsT7) andalso (Rn >= 0) andalso (Rn < 31)) of
-                                                            true ->
-                                                                xav_a64_gc_andbm_t7_mask(
-                                                                    Rd_8,
-                                                                    Rn,
-                                                                    Om,
-                                                                    case (Rd_8 =:= Rn) of
-                                                                        true -> xav_a64_gc_expand_copies(maps:keys(Om), Om, xav_bit(Rn), xav_bit(Rn));
-                                                                        false -> 0
-                                                                    end
-                                                                );
-                                                            false -> 0
-                                                        end,
-                                                        S1_1 = xav_a64_gc_upd_gpr(
-                                                            St0,
-                                                            Rd_8,
-                                                            IsFx,
-                                                            nil,
-                                                            IsFx,
-                                                            nil,
-                                                            nil,
-                                                            Fm,
-                                                            case (not (Fm =:= 0)) of
-                                                                true -> Rd_8;
-                                                                false -> -2
-                                                            end
-                                                        ),
-                                                        xav_a64_gc_andbm_slot_om(S1_1, Om, IsT7, Rd_8, Rn, Fm)
+                                                        xav_a64_gc_upd_gpr(St0, Rd_8, Fxp, nil, Fxp, nil, nil, 0, -2)
                                                 end;
-                                                false -> case (Op =:= ubfm) of
+                                                false -> case ((Op =:= 'add-i') orelse
+                                                    (Op =:= 'sub-i') orelse
+                                                    (Op =:= 'adds-i') orelse
+                                                    (Op =:= 'subs-i') orelse
+                                                    (Op =:= 'add-i12') orelse
+                                                    (Op =:= 'sub-i12') orelse
+                                                    (Op =:= 'adds-i12') orelse
+                                                    (Op =:= 'subs-i12')) of
                                                     true -> Rd_9 = xav_i1(Ins),
-                                                    Rn_1 = xav_i2(Ins),
-                                                    Ir_1 = xav_i3(Ins),
-                                                    Is_1 = xav_i4(Ins),
-                                                    case (not (al_truthy(fixnump(Rd_9)) andalso
-                                                        al_truthy(fixnump(Rn_1)) andalso
-                                                        al_truthy(fixnump(Ir_1)) andalso
-                                                        al_truthy(fixnump(Is_1)))) of
+                                                    Rn_2 = xav_i2(Ins),
+                                                    Imm0 = xav_i3(Ins),
+                                                    case (not (al_truthy(fixnump(Rd_9)) andalso al_truthy(fixnump(Rn_2)) andalso al_truthy(fixnump(Imm0)))) of
                                                         true -> St0;
                                                         false ->
-                                                            Fxp = case xav_a64_gc_ubfm_fix_p(Ir_1, Is_1) of
-                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                                _ ->
-                                                                    case (Ir_1 >= 1) of
-                                                                        true ->
-                                                                            case (Ir_1 =< 63) of
-                                                                                true ->
-                                                                                    case (Is_1 >= 0) of
-                                                                                        true ->
-                                                                                            case (Is_1 < Ir_1) of true -> xav_a64_gc_reg_pfix_p(Rn_1, Pfix); false -> nil end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end
+                                                            Sh12 = ((Op =:= 'add-i12') orelse
+                                                                (Op =:= 'sub-i12') orelse
+                                                                (Op =:= 'adds-i12') orelse
+                                                                (Op =:= 'subs-i12')),
+                                                            Imm_2 = case al_truthy(Sh12) of
+                                                                true -> al_wrap((Imm0 bsl 12));
+                                                                false -> Imm0
                                                             end,
-                                                            xav_a64_gc_upd_gpr(St0, Rd_9, Fxp, nil, Fxp, nil, nil, 0, -2)
-                                                    end;
-                                                    false -> case ((Op =:= 'add-i') orelse
-                                                        (Op =:= 'sub-i') orelse
-                                                        (Op =:= 'adds-i') orelse
-                                                        (Op =:= 'subs-i') orelse
-                                                        (Op =:= 'add-i12') orelse
-                                                        (Op =:= 'sub-i12') orelse
-                                                        (Op =:= 'adds-i12') orelse
-                                                        (Op =:= 'subs-i12')) of
-                                                        true -> Rd_10 = xav_i1(Ins),
-                                                        Rn_2 = xav_i2(Ins),
-                                                        Imm0 = xav_i3(Ins),
-                                                        case (not (al_truthy(fixnump(Rd_10)) andalso al_truthy(fixnump(Rn_2)) andalso al_truthy(fixnump(Imm0)))) of
-                                                            true -> St0;
-                                                            false ->
-                                                                Sh12 = ((Op =:= 'add-i12') orelse
-                                                                    (Op =:= 'sub-i12') orelse
+                                                            RnAm = ((Rn_2 >= 0) andalso (Rn_2 < 31) andalso (not ((Am band xav_bit(Rn_2)) =:= 0))),
+                                                            IsTagAlloc = case (Op =:= 'add-i') of
+                                                                true ->
+                                                                    case al_truthy(RnAm) of true -> ((Imm_2 >= 1) andalso (Imm_2 =< 6)); false -> nil end;
+                                                                false -> nil
+                                                            end,
+                                                            IsAllocBump = case al_truthy(RnAm) of true -> ((Imm_2 band 7) =:= 0); false -> nil end,
+                                                            Imm8 = ((Imm_2 band 7) =:= 0),
+                                                            IsPf_2 = case al_truthy(Imm8) of true -> xav_a64_gc_reg_pfix_p(Rn_2, Pfix); false -> nil end,
+                                                            IsFx_1 = case IsPf_2 of
+                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                _ ->
+                                                                    case (Imm_2 =:= 0) of true -> xav_a64_gc_reg_tag_p(Rn_2, Rr); false -> nil end
+                                                            end,
+                                                            S1_2 = begin
+                                                                S0 = xav_a64_gc_upd_gpr(
+                                                                    St0,
+                                                                    Rd_9,
+                                                                    case IsTagAlloc of AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11; _ -> IsFx_1 end,
+                                                                    case IsTagAlloc of
+                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                        _ ->
+                                                                            case (Imm_2 =:= 0) of true -> xav_a64_gc_reg_nfx_p(Rn_2, Nfx); false -> nil end
+                                                                    end,
+                                                                    IsPf_2,
+                                                                    IsAllocBump,
+                                                                    nil,
+                                                                    0,
+                                                                    -2
+                                                                ),
+                                                                case ((Op =:= 'adds-i') orelse
+                                                                    (Op =:= 'subs-i') orelse
                                                                     (Op =:= 'adds-i12') orelse
-                                                                    (Op =:= 'subs-i12')),
-                                                                Imm_3 = case al_truthy(Sh12) of
-                                                                    true -> al_wrap((Imm0 bsl 12));
-                                                                    false -> Imm0
-                                                                end,
-                                                                RnAm = ((Rn_2 >= 0) andalso (Rn_2 < 31) andalso (not ((Am band xav_bit(Rn_2)) =:= 0))),
-                                                                IsTagAlloc = case (Op =:= 'add-i') of
-                                                                    true ->
-                                                                        case al_truthy(RnAm) of true -> ((Imm_3 >= 1) andalso (Imm_3 =< 6)); false -> nil end;
-                                                                    false -> nil
-                                                                end,
-                                                                IsAllocBump = case al_truthy(RnAm) of true -> ((Imm_3 band 7) =:= 0); false -> nil end,
-                                                                Imm8 = ((Imm_3 band 7) =:= 0),
-                                                                IsPf_2 = case al_truthy(Imm8) of true -> xav_a64_gc_reg_pfix_p(Rn_2, Pfix); false -> nil end,
-                                                                IsFx_1 = case IsPf_2 of
-                                                                    AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                                                    _ ->
-                                                                        case (Imm_3 =:= 0) of true -> xav_a64_gc_reg_tag_p(Rn_2, Rr); false -> nil end
-                                                                end,
-                                                                S1_2 = begin
-                                                                    S0 = xav_a64_gc_upd_gpr(
-                                                                        St0,
-                                                                        Rd_10,
-                                                                        case IsTagAlloc of AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9; _ -> IsFx_1 end,
-                                                                        case IsTagAlloc of
-                                                                            AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
-                                                                            _ ->
-                                                                                case (Imm_3 =:= 0) of true -> xav_a64_gc_reg_nfx_p(Rn_2, Nfx); false -> nil end
-                                                                        end,
-                                                                        IsPf_2,
-                                                                        IsAllocBump,
-                                                                        nil,
-                                                                        0,
-                                                                        -2
-                                                                    ),
-                                                                    case ((Op =:= 'adds-i') orelse
-                                                                        (Op =:= 'subs-i') orelse
-                                                                        (Op =:= 'adds-i12') orelse
-                                                                        (Op =:= 'subs-i12')) of
-                                                                        true -> al_put(S0, 15, maps:remove(850, maps:remove(640, maps:remove(131, al_at(S0, 15)))));
-                                                                        false -> S0
-                                                                    end
-                                                                end,
-                                                                IsFpOp = case al_truthy(al_at(St0, 1)) of
-                                                                    true ->
-                                                                        ((Rd_10 >= 0) andalso
-                                                                            (Rd_10 < 31) andalso
-                                                                            ((Op =:= 'add-i') orelse (Op =:= 'sub-i') orelse (Op =:= 'add-i12') orelse (Op =:= 'sub-i12')));
-                                                                    false -> nil
-                                                                end,
-                                                                {values, IsFp_1, Boff_1} = case al_truthy(IsFpOp) of
-                                                                    true -> xav_a64_gc_fp_base(Rn_2, St0);
-                                                                    false -> {values, nil, 0}
-                                                                end,
-                                                                case al_truthy(IsFp_1) of
-                                                                    true -> al_put(S1_2, 15, al_put(al_at(S1_2, 15), al_wrap((Rd_10 + 64)), case ((Op =:= 'sub-i') orelse (Op =:= 'sub-i12')) of
-    true -> al_wrap((Boff_1 - Imm_3));
-    false -> al_wrap((Boff_1 + Imm_3))
+                                                                    (Op =:= 'subs-i12')) of
+                                                                    true -> al_put(S0, 15, maps:remove(850, maps:remove(640, maps:remove(131, al_at(S0, 15)))));
+                                                                    false -> S0
+                                                                end
+                                                            end,
+                                                            IsFpOp = case al_truthy(al_at(St0, 1)) of
+                                                                true ->
+                                                                    ((Rd_9 >= 0) andalso
+                                                                        (Rd_9 < 31) andalso
+                                                                        ((Op =:= 'add-i') orelse (Op =:= 'sub-i') orelse (Op =:= 'add-i12') orelse (Op =:= 'sub-i12')));
+                                                                false -> nil
+                                                            end,
+                                                            {values, IsFp_1, Boff_1} = case al_truthy(IsFpOp) of
+                                                                true -> xav_a64_gc_fp_base(Rn_2, St0);
+                                                                false -> {values, nil, 0}
+                                                            end,
+                                                            case al_truthy(IsFp_1) of
+                                                                true -> al_put(S1_2, 15, al_put(al_at(S1_2, 15), al_wrap((Rd_9 + 64)), case ((Op =:= 'sub-i') orelse (Op =:= 'sub-i12')) of
+    true -> al_wrap((Boff_1 - Imm_2));
+    false -> al_wrap((Boff_1 + Imm_2))
 end));
-                                                                    false -> case ((Op =:= 'add-i') andalso
-                                                                        (Imm_3 >= 11) andalso
-                                                                        ((al_wrap((Imm_3 - 11)) band 7) =:= 0) andalso
-                                                                        (Rd_10 >= 0) andalso
-                                                                        (Rd_10 < 31) andalso
+                                                                false -> case ((Op =:= 'add-i') andalso
+                                                                    (Imm_2 >= 11) andalso
+                                                                    ((al_wrap((Imm_2 - 11)) band 7) =:= 0) andalso
+                                                                    (Rd_9 >= 0) andalso
+                                                                    (Rd_9 < 31) andalso
+                                                                    (Rn_2 >= 0) andalso
+                                                                    (Rn_2 < 31) andalso
+                                                                    (al_map_get_or(Om, al_wrap((600 + Rn_2)), 0) =:= 1)) of
+                                                                    true -> al_put(S1_2, 15, al_put(al_at(S1_2, 15), al_wrap((600 + Rd_9)), 2));
+                                                                    false -> case (al_truthy(Imm8) andalso
+                                                                        (not al_truthy(RnAm)) andalso
+                                                                        (Rd_9 >= 0) andalso
+                                                                        (Rd_9 < 26) andalso
                                                                         (Rn_2 >= 0) andalso
-                                                                        (Rn_2 < 31) andalso
-                                                                        (al_map_get_or(Om, al_wrap((600 + Rn_2)), 0) =:= 1)) of
-                                                                        true -> al_put(S1_2, 15, al_put(al_at(S1_2, 15), al_wrap((600 + Rd_10)), 2));
-                                                                        false -> case (al_truthy(Imm8) andalso
-                                                                            (not al_truthy(RnAm)) andalso
-                                                                            (Rd_10 >= 0) andalso
-                                                                            (Rd_10 < 26) andalso
-                                                                            (Rn_2 >= 0) andalso
-                                                                            (Rn_2 < 26) andalso
-                                                                            (not maps:is_key(al_wrap((Rn_2 + 64)), Om))) of
-                                                                            true -> Orig_1 = case maps:is_key(al_wrap((Rn_2 + 256)), Om) of
-                                                                                true -> maps:get(al_wrap((Rn_2 + 256)), Om, nil);
-                                                                                false -> Rn_2
-                                                                            end,
-                                                                            case ((Orig_1 >= 0) andalso (Orig_1 < 26) andalso (not (Rd_10 =:= Orig_1))) of
-                                                                                true -> al_put(S1_2, 15, al_put(al_at(S1_2, 15), al_wrap((Rd_10 + 256)), Orig_1));
-                                                                                false -> S1_2
-                                                                            end;
+                                                                        (Rn_2 < 26) andalso
+                                                                        (not maps:is_key(al_wrap((Rn_2 + 64)), Om))) of
+                                                                        true -> Orig_1 = case maps:is_key(al_wrap((Rn_2 + 256)), Om) of
+                                                                            true -> maps:get(al_wrap((Rn_2 + 256)), Om, nil);
+                                                                            false -> Rn_2
+                                                                        end,
+                                                                        case ((Orig_1 >= 0) andalso (Orig_1 < 26) andalso (not (Rd_9 =:= Orig_1))) of
+                                                                            true -> al_put(S1_2, 15, al_put(al_at(S1_2, 15), al_wrap((Rd_9 + 256)), Orig_1));
                                                                             false -> S1_2
-                                                                        end
+                                                                        end;
+                                                                        false -> S1_2
                                                                     end
                                                                 end
-                                                        end;
-                                                        false -> xav_a64_gc_step_gpr_alu(Ins, St0)
-                                                    end
+                                                            end
+                                                    end;
+                                                    false -> xav_a64_gc_step_gpr_alu(Ins, St0)
                                                 end
                                             end
                                         end

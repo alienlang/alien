@@ -2096,7 +2096,11 @@ function xavA64CspEntryFixNames(af: readonly unknown[], eqv: ReadonlyMap<unknown
         const v = xavA64CspFixGuardVar(b, cn, "l.ne");
         return xavA64CspEntryFixNames(af, eqv, t1, al_wrap((fuel - 1n)), (stringp(v) ? mapPut(m, xavA64CspRoot(eqv, v, 16n), sym("tag0")) : m));
       } else {
-        return m;
+        if ((bid === 0n)) {
+          return xavA64CspEntryFixPtw(af, eqv, m);
+        } else {
+          return m;
+        }
       }
     } else {
       return m;
@@ -2995,7 +2999,11 @@ function xavA64CspBadSelClob(o1: readonly unknown[], r0: readonly unknown[], v: 
 function xavA64CspConstWord(pi: readonly unknown[]): unknown {
   if ((al_equal(nth(1n, pi), "h.const") && pairp(nth(2n, pi)))) {
     const arg = nth(0n, nth(2n, pi));
-    if ((pairp(arg) && al_equal(xavA64CspHead(arg), "i") && al_truthy(fixnump(nth(1n, arg))))) {
+    if ((pairp(arg) &&
+      al_equal(xavA64CspHead(arg), "i") &&
+      al_truthy(fixnump(nth(1n, arg))) &&
+      (nth(1n, arg) >= -35184372088832n) &&
+      (nth(1n, arg) <= 35184372088831n))) {
       return al_wrap((nth(1n, arg) << 3n));
     } else if ((arg === null)) {
       return 7n;

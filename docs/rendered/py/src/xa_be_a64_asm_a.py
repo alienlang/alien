@@ -2609,8 +2609,9 @@ def xa_be_a64_peep_has_mv_store_p(xs):
     else:
         return xa_be_a64_peep_has_mv_store_p(tail(xs))
 
-# Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-# Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+# Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+# Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+# prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 # local
 def xa_be_a64_peep_epi_mv_pref(rem):
     s0 = head(rem)
@@ -2627,14 +2628,14 @@ def xa_be_a64_peep_epi_mv_pref(rem):
         )
     )
     r2 = (tail(r1) if al_truthy(has_ldr) else r1)
-    has_cnt = (
+    has_cnt0 = (
         pairp(r2) and
         (
             al_equal(head(r2), [sym("str-x"), 16, 28, 216]) or
             al_equal(head(r2), [sym("stur-x"), 16, 28, 216])
         )
     )
-    r3 = (tail(r2) if al_truthy(has_cnt) else r2)
+    r3 = (tail(r2) if al_truthy(has_cnt0) else r2)
     has_mov = (
         (
             pairp(r3) and
@@ -2643,15 +2644,19 @@ def xa_be_a64_peep_epi_mv_pref(rem):
                 (al_equal(nth(1, head(r3)), 16) and al_equal(nth(3, head(r3)), 0))
             )
         )
-        if al_truthy(has_cnt)
+        if al_truthy(has_cnt0)
         else None
     )
-    p0 = [s0]
-    p1 = (cons(head(r1), p0) if al_truthy(has_ldr) else p0)
-    p2 = (cons(head(r2), p1) if al_truthy(has_cnt) else p1)
-    p3 = (cons(head(r3), p2) if al_truthy(has_mov) else p2)
-    n = al_wrap((1 + al_wrap(((1 if al_truthy(has_ldr) else 0) + al_wrap(((1 if al_truthy(has_cnt) else 0) + (1 if al_truthy(has_mov) else 0)))))))
-    return cons(n, p3)
+    has_cnt = has_mov
+    if ((al_equal(r, 16) or al_equal(r, 17)) and (not al_truthy(has_ldr))):
+        return None
+    else:
+        p0 = [s0]
+        p1 = (cons(head(r1), p0) if al_truthy(has_ldr) else p0)
+        p2 = (cons(head(r2), p1) if al_truthy(has_cnt) else p1)
+        p3 = (cons(head(r3), p2) if al_truthy(has_mov) else p2)
+        n = al_wrap((1 + al_wrap(((1 if al_truthy(has_ldr) else 0) + al_wrap(((1 if al_truthy(has_cnt) else 0) + (1 if al_truthy(has_mov) else 0)))))))
+        return cons(n, p3)
 
 # Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 # returns `(list n has-clr key)` where `key` is `(cons term core-seq)`. Multi-value publish epilogues include
@@ -2682,7 +2687,10 @@ def xa_be_a64_peep_epi_match(term, rev_pref, has_mv):
             return None
         elif al_truthy(is_mv_pub):
             mv = xa_be_a64_peep_epi_mv_pref(rem)
-            return [al_wrap((n + head(mv))), None, cons(term, xa_append_fast(tail(mv), core))]
+            if (mv is None):
+                return [n, None, cons(term, core)]
+            else:
+                return [al_wrap((n + head(mv))), None, cons(term, xa_append_fast(tail(mv), core))]
         else:
             return [n, has_clr, cons(term, core)]
     elif (al_eq(head(term), sym("ret")) and

@@ -5321,7 +5321,12 @@ func xaAirOptLFnPre(fn0 any) any {
 		}
 	}()
 	f3 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) { return xaAirOptLO2Pre(f2) }; return xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))) }()
-	return xaAirOptLO2PostPre(func() any { if alTruthy(wasmP) { return f3 }; return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f3)) }())
+	f4 := xaAirOptLO2PostPre(f3)
+	if alTruthy(wasmP) {
+		return f4
+	} else {
+		return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f4))
+	}
 }
 
 func xaAirOptLFn(fn0 any) any {
