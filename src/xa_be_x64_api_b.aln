@@ -2759,3 +2759,202 @@
     ((and (pairp (car ir)) (fx= (car (car ir)) op)) t)
     (t (xa-be-x64-ir-has-op-p (cdr ir) op))))
 
+;; ============================================================================
+;; R26-1: Exact-CFG Redundant `movsxd` (`op 145 32`) Elimination, `(135)+(145 32)->(261)` Fusion,
+;;        and Exact-Liveness Dead-`mov` (`op 1`) Elimination (`xa-be-x64-pp-elim-sext32`).
+;;   Forward monotonic CFG dataflow computes the 16-bit mask `s32` of GPRs guaranteed to hold a
+;;   32-bit sign-extended value (`r == sext32(r)`). Uses exact CFG `lv-ctx` for deadness proofs.
+;; ============================================================================
+
+;; Fast O(N) pre-check: returns 2 if `ir` has `(145 32 ...)`, 1 if only a non-rsp/rbp `(1 d s)`, else 0.
+(def- xa-be-x64-pp-es32-cand-k (xs (acc i64)) -> i64
+  (if (null xs) acc
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 145) (fx= (nth 1 ins) 32)) 2)
+        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (xa-be-x64-pp-es32-cand-k (cdr xs) 1))
+        (t (xa-be-x64-pp-es32-cand-k (cdr xs) acc))))))
+
+;; Advance `s32` (bitmask of GPRs proven equal to `sext32(r)`) across one instruction `ins` (fail-closed -> 0).
+(def- xa-be-x64-pp-es32-step (ins (s32 i64)) -> i64
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 120) (fx= op 261)) (fxor s32 (fxshl 1 (nth 1 ins))))
+      ((fx= op 145) (fxor s32 (fxshl 1 (nth 2 ins))))
+      ((fx= op 1)
+       (let ((db (fxshl 1 (nth 1 ins))))
+         (if (not (fx= (fxand s32 (fxshl 1 (nth 2 ins))) 0))
+           (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
+      ((fx= op 4)
+       (let ((db (fxshl 1 (nth 1 ins))) (imm (nth 2 ins)))
+         (if (and (xa-air-s3-fixnum-p imm) (fx>= imm -2147483648) (fx<= imm 2147483647))
+           (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
+      ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins))) (fxor s32 (fxshl 1 (nth 1 ins))))
+      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21)
+           (fx= op 51) (fx= op 75) (fx= op 191) (fx= op 267) (fx= op 71) (fx= op 150)) s32)
+      ((fx= op 70) (fxand s32 (fxxor 65535 (fxshl 1 (nth 1 ins)))))
+      ((or (fx= op 18) (fx= op 20)) (fxand s32 (fxxor 65535 16)))
+      (t (let ((rwd (xa-be-x64-lc-rw-def ins)))
+           (if (null rwd) 0 (fxand s32 (fxxor 65535 (cdr rwd)))))))))
+
+;; Merge incoming `s32` into local label `tgt` in `in-m`, returning `(cons new-in-m chg)`.
+(def- xa-be-x64-pp-es32-merge (tgt (s32 i64) in-m (chg bool))
+  (cond
+    ((not (xa-be-x64-peep-local-lbl-p tgt)) (cons in-m chg))
+    ((not (has in-m tgt)) (cons (put in-m tgt s32) t))
+    (t
+     (let* ((old (get in-m tgt)) (nw (fxand old s32)))
+       (if (fx= nw old) (cons in-m chg) (cons (put in-m tgt nw) t))))))
+
+;; One forward pass of reachable-only `s32` CFG dataflow.
+(def- xa-be-x64-pp-es32-pass (xs (ft bool) (s32 i64) in-m (chg bool))
+  (if (null xs) (cons in-m chg)
+    (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
+      (cond
+        ((fx= op 0)
+         (let ((lbl (nth 1 ins)))
+           (if (not (xa-be-x64-peep-local-lbl-p lbl))
+             (xa-be-x64-pp-es32-pass r1 t 0 in-m chg)
+             (let* ((mg (if ft (xa-be-x64-pp-es32-merge lbl s32 in-m chg) (cons in-m chg)))
+                    (im1 (car mg)) (ch1 (cdr mg)))
+               (if (has im1 lbl)
+                 (xa-be-x64-pp-es32-pass r1 t (get im1 lbl) im1 ch1)
+                 (xa-be-x64-pp-es32-pass r1 nil 0 im1 ch1))))))
+        ((not ft) (xa-be-x64-pp-es32-pass r1 nil 0 in-m chg))
+        ((or (fx= op 5) (fx= op 6))
+         (let ((mg (xa-be-x64-pp-es32-merge (nth 2 ins) s32 in-m chg)))
+           (xa-be-x64-pp-es32-pass r1 t s32 (car mg) (cdr mg))))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((mg (xa-be-x64-pp-es32-merge (nth 1 ins) s32 in-m chg)))
+           (xa-be-x64-pp-es32-pass r1 nil 0 (car mg) (cdr mg))))
+        ((or (fx= op 21) (fx= op 60)) (xa-be-x64-pp-es32-pass r1 nil 0 in-m chg))
+        ((and (fx= op 9) (xa-be-x64-pp-sld-trap-call-p (nth 1 ins)))
+         (xa-be-x64-pp-es32-pass r1 nil 0 in-m chg))
+        (t (xa-be-x64-pp-es32-pass r1 t (xa-be-x64-pp-es32-step ins s32) in-m chg))))))
+
+;; Fixed-point driver (fails closed to empty map if fuel exhausts before convergence).
+(def- xa-be-x64-pp-es32-solve (ir in-m (rem i64))
+  (if (fx<= rem 0) (map)
+    (let ((r (xa-be-x64-pp-es32-pass ir t 0 in-m nil)))
+      (if (not (cdr r)) (car r) (xa-be-x64-pp-es32-solve ir (car r) (fx- rem 1))))))
+
+;; Try rewriting a single `(28|10|22)` consumer of `(145 32 d s)` when `d` is dead immediately after.
+(def- xa-be-x64-pp-es32-fold-cmp ((d i64) (s i64) nx)
+  (let ((op (car nx)))
+    (cond
+      ((and (fx= op 28) (fx= (nth 1 nx) d) (fx= (nth 2 nx) d)) (list 28 s s))
+      ((and (fx= op 10) (fx= (nth 1 nx) d)) (list 10 s (nth 2 nx)))
+      ((and (fx= op 22) (or (fx= (nth 1 nx) d) (fx= (nth 2 nx) d)))
+       (list 22 (if (fx= (nth 1 nx) d) s (nth 1 nx)) (if (fx= (nth 2 nx) d) s (nth 2 nx))))
+      (t nil))))
+
+;; Rewrite pass for R26-1: fuse `(135)+(145 32)->(261)`, drop/fold redundant `(145 32)`, and drop dead `(1 d s)`.
+(def- xa-be-x64-pp-es32-rw (xs (ft bool) (s32 i64) in-m (has-ind bool) lt-m no-mv-ret-p ctx (chg bool) acc)
+  (if (null xs) (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins)))
+      (cond
+        ((fx= op 0)
+         (let* ((lbl (nth 1 ins))
+                (s1 (if (or has-ind (not (xa-be-x64-peep-local-lbl-p lbl)) (not (has in-m lbl))) 0 (get in-m lbl))))
+           (xa-be-x64-pp-es32-rw r1 t s1 in-m has-ind lt-m no-mv-ret-p ctx chg (cons ins acc))))
+        ((and (fx= op 135) (pairp r1) (fx= (car (car r1)) 145) (fx= (nth 1 (car r1)) 32)
+              (fx= (nth 2 (car r1)) (nth 1 ins)) (fx= (nth 3 (car r1)) (nth 1 ins))
+              (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (let ((d (nth 1 ins)))
+           (xa-be-x64-pp-es32-rw (cdr r1) ft (if ft (fxor s32 (fxshl 1 d)) 0) in-m has-ind lt-m no-mv-ret-p ctx t
+             (cons (list 261 d (nth 2 ins) (nth 3 ins)) acc))))
+        ((and ft (fx= op 145) (fx= (nth 1 ins) 32)
+              (not (fx= (fxand s32 (fxshl 1 (nth 3 ins))) 0)))
+         (let ((d (nth 2 ins)) (s (nth 3 ins)))
+           (cond
+             ((fx= d s) (xa-be-x64-pp-es32-rw r1 t s32 in-m has-ind lt-m no-mv-ret-p ctx t acc))
+             ((and (not (fx= d 4)) (not (fx= d 5)) (pairp r1)
+                   (not (null (xa-be-x64-pp-es32-fold-cmp d s (car r1))))
+                   (xa-be-x64-pp-sld-dead-p d (cdr r1) lt-m no-mv-ret-p ctx))
+              (xa-be-x64-pp-es32-rw (cdr r1) t (fxand s32 (fxxor 65535 (fxshl 1 d))) in-m has-ind lt-m no-mv-ret-p ctx t
+                (cons (xa-be-x64-pp-es32-fold-cmp d s (car r1)) acc)))
+             ((and (not (fx= d 4)) (not (fx= d 5)) (xa-be-x64-pp-sld-dead-p d r1 lt-m no-mv-ret-p ctx))
+              (xa-be-x64-pp-es32-rw r1 t (fxand s32 (fxxor 65535 (fxshl 1 d))) in-m has-ind lt-m no-mv-ret-p ctx t acc))
+             (t (xa-be-x64-pp-es32-rw r1 t (fxor s32 (fxshl 1 d)) in-m has-ind lt-m no-mv-ret-p ctx t
+                  (cons (list 1 d s) acc))))))
+        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+              (or (fx= (nth 1 ins) (nth 2 ins)) (xa-be-x64-pp-sld-dead-p (nth 1 ins) r1 lt-m no-mv-ret-p ctx)))
+         (xa-be-x64-pp-es32-rw r1 ft (if ft (fxand s32 (fxxor 65535 (fxshl 1 (nth 1 ins)))) 0)
+           in-m has-ind lt-m no-mv-ret-p ctx t acc))
+        ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
+             (and (fx= op 9) (xa-be-x64-pp-sld-trap-call-p (nth 1 ins))))
+         (xa-be-x64-pp-es32-rw r1 nil 0 in-m has-ind lt-m no-mv-ret-p ctx chg (cons ins acc)))
+        (t (xa-be-x64-pp-es32-rw r1 ft (if ft (xa-be-x64-pp-es32-step ins s32) 0)
+             in-m has-ind lt-m no-mv-ret-p ctx chg (cons ins acc)))))))
+
+;; Return true if `ir` has any indirect-jump/label-address op (`15/16/17/47/50/180`), `op 60` (`jmp *r`), or local-label `op 9`.
+(def- xa-be-x64-pp-has-60-or-lcall-p ((xs (list any))) -> bool
+  (cond
+    ((null xs) nil)
+    ((or (fx= (car (car xs)) 60)
+         (and (fx= (car (car xs)) 9) (xa-be-x64-peep-local-lbl-p (nth 1 (car xs))))) t)
+    (t (xa-be-x64-pp-has-60-or-lcall-p (cdr xs)))))
+
+(def xa-be-x64-pp-has-ind-or-60-p ((xs (list any))) -> bool
+  (or (xa-be-x64-pp-has-indirect-lbl-p xs) (xa-be-x64-pp-has-60-or-lcall-p xs)))
+
+;; Public entry for R26-1: returns `(cons new-ir lv-ctx)`.
+(def xa-be-x64-pp-elim-sext32 (ir no-mv-ret-p lv-ctx)
+  (let ((k (xa-be-x64-pp-es32-cand-k ir 0)))
+    (if (fx= k 0) (cons ir lv-ctx)
+      (let* ((has-145 (fx= k 2))
+             (has-ind (if has-145 (xa-be-x64-pp-has-ind-or-60-p ir) t))
+             (in-m (if has-ind (map) (xa-be-x64-pp-es32-solve ir (map) 8)))
+             (lt-m (xa-be-x64-pp-dm120-lbl-map ir (map)))
+             (ctx (if has-145 (xa-be-x64-pp-sld-lv-ctx ir no-mv-ret-p lv-ctx) lv-ctx))
+             (rw (xa-be-x64-pp-es32-rw ir t 0 in-m has-ind lt-m no-mv-ret-p ctx nil nil)))
+        (cons (if (null rw) ir rw) ctx)))))
+
+;; Shared helpers for R26-2 (`xa-be-x64-pp-lc-fma` in `xa_be_x64_tramp.aln`).
+(def xa-be-x64-lcf-has-mul-p (xs) -> bool
+  (cond ((null xs) nil) ((fx= (car (car xs)) 37) t) (t (xa-be-x64-lcf-has-mul-p (cdr xs)))))
+
+;; Return the negated x86-64 condition code string for `cc`, or nil if unknown.
+(def xa-be-x64-lcf-inv-cc ((cc str))
+  (cond ((equal cc "e") "ne") ((equal cc "ne") "e") ((equal cc "l") "ge") ((equal cc "ge") "l")
+        ((equal cc "le") "g") ((equal cc "g") "le") ((equal cc "b") "ae") ((equal cc "ae") "b")
+        ((equal cc "be") "a") ((equal cc "a") "be") (t nil)))
+
+;; Return bitmask of defined regs if every instruction in `xs` is `(120|42 d a breg disp)` with `d != a, breg`; else `-1`.
+(def xa-be-x64-lcf-pure-blds-mask (xs (a i64) (breg i64) (dm i64)) -> i64
+  (if (null xs) dm
+    (let* ((ins (car xs)) (op (car ins)) (d (nth 1 ins)))
+      (if (and (or (fx= op 120) (fx= op 42)) (fx= (nth 2 ins) a) (fx= (nth 3 ins) breg)
+               (not (fx= d a)) (not (fx= d breg)))
+        (xa-be-x64-lcf-pure-blds-mask (cdr xs) a breg (fxor dm (fxshl 1 d))) -1))))
+
+;; Skip consecutive local labels `(0 L)` at the head of `xs`.
+(def xa-be-x64-lcf-skip-lbls (xs)
+  (if (and (pairp xs) (fx= (car (car xs)) 0) (xa-be-x64-peep-local-lbl-p (nth 1 (car xs))))
+    (xa-be-x64-lcf-skip-lbls (cdr xs)) xs))
+
+;; Match cached-index sign-extending load `(120 ri A breg off) (22 ri lim) (5|6 "ae" _) [(0 _)*] (34 ri shk) (120 rv A ri disp)`.
+(def xa-be-x64-lcf-match-cld (xs)
+  (if (fx< (xa-list-len xs) 5) nil
+    (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (r3 (xa-be-x64-lcf-skip-lbls (cddr (cdr xs)))))
+      (if (not (and (fx= (car i0) 120) (fx= (car i1) 22) (or (fx= (car i2) 5) (fx= (car i2) 6))
+                    (equal (nth 1 i2) "ae") (pairp r3) (pairp (cdr r3)))) nil
+        (let* ((ri (nth 1 i0)) (a (nth 2 i0)) (br (nth 3 i0)) (lim (nth 2 i1))
+               (i3 (car r3)) (i4 (cadr r3)) (rv (nth 1 i4))
+               (fb (fxor 48 (fxor (fxshl 1 a) (fxor (fxshl 1 br) (fxshl 1 lim))))))
+          (if (and (fx= (nth 1 i1) ri) (fx= (car i3) 34) (fx= (nth 1 i3) ri)
+                   (numberp (nth 2 i3)) (fx>= (nth 2 i3) 1) (fx<= (nth 2 i3) 4)
+                   (fx= (car i4) 120) (fx= (nth 2 i4) a) (fx= (nth 3 i4) ri)
+                   (fx= (fxand fb (fxor (fxshl 1 ri) (fxshl 1 rv))) 0)
+                   (fx= (fxand 48 (fxor (fxshl 1 a) (fxshl 1 lim))) 0))
+            (list ri rv a br (xa-idx-disp i0) lim (nth 2 i3) (xa-idx-disp i4) (cddr r3)) nil))))))
+
+;; Rewrite straight-line prefix `xs` for lane `step` (`>= 0`), redirecting every `(5|6 cc _)` to `bail`.
+(def xa-be-x64-lcf-rw-pfx (xs (first bool) (step i64) bail acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (op (car ins))
+           (ni (cond ((and first (fx> step 0)) (list op (nth 1 ins) (nth 2 ins) (nth 3 ins) (fx+ (xa-idx-disp ins) (fx* 4 step))))
+                     ((or (fx= op 5) (fx= op 6)) (list 5 (nth 1 ins) bail))
+                     (t ins))))
+      (xa-be-x64-lcf-rw-pfx (cdr xs) nil step bail (cons ni acc)))))

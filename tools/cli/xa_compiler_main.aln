@@ -103,7 +103,9 @@
         (cons "xa-nte-valid-meta-p" 1)
         (cons "xa-be-x64-pp-sink-ld32-cmp-ex" 3)
         (cons "xa-be-x64-pp-lc-stlf" 3)
-        (cons "xa-be-x64-liveness-opt-r3" 6)))
+        (cons "xa-be-x64-liveness-opt-r3" 6)
+        (cons "xa-be-x64-pp-elim-sext32" 3)
+        (cons "xa-be-x64-pp-lc-fma" 3)))
 
 ;; Find the entry named `name`, or nil when `--call` names a function outside the table.
 (def- xacm-find ((es (list any)) (name str)) -> any
@@ -365,6 +367,8 @@
     ((equal name "xa-be-x64-pp-lc-stlf") (xa-be-x64-pp-lc-stlf (nth 0 xs) (nth 1 xs) (nth 2 xs)))
     ((equal name "xa-be-x64-liveness-opt-r3")
      (xa-be-x64-liveness-opt-r3 (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)))
+    ((equal name "xa-be-x64-pp-elim-sext32") (car (xa-be-x64-pp-elim-sext32 (nth 0 xs) (nth 1 xs) (nth 2 xs))))
+    ((equal name "xa-be-x64-pp-lc-fma") (xa-be-x64-pp-lc-fma (nth 0 xs) (nth 1 xs) (nth 2 xs)))
     (t (error (cat "alien-compiler: no dispatch for " name)))))
 
 ;; C `main` of object-built compilers: dispatch `--call <fn>` with the packed ELF runtime's argument conventions.

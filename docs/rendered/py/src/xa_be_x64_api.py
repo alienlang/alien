@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3360,19 +3360,41 @@ def xa_be_x64_pp_hoist_bt_mask_ex(ir, no_mv_ret_p, reloc_ok_p):
         )(xa_be_x64_collect_ref_lbls(ir0, {}))
     )
     ir_dm0 = xa_be_x64_pp_demote_movsxd_rx32_ex(head(hbm), no_mv_ret_p, tail(hbm))
-    sld_r = (
-        xa_be_x64_pp_sink_ld32_cmp_ex(ir_dm0, no_mv_ret_p, tail(hbm))
+    es32_r = (
+        xa_be_x64_pp_elim_sext32(ir_dm0, no_mv_ret_p, (tail(hbm) if al_eq(ir_dm0, head(hbm)) else None))
         if al_eq(reloc_ok_p, sym("o2"))
         else cons(ir_dm0, tail(hbm))
     )
+    ir_es = head(es32_r)
+    sld_r = (
+        xa_be_x64_pp_sink_ld32_cmp_ex(ir_es, no_mv_ret_p, (tail(es32_r) if al_eq(ir_es, ir_dm0) else None))
+        if al_eq(reloc_ok_p, sym("o2"))
+        else cons(ir_es, tail(es32_r))
+    )
     ir_sld = head(sld_r)
-    ir_lc = (
-        xa_be_x64_pp_lc_stlf(ir_sld, no_mv_ret_p, (tail(sld_r) if al_eq(ir_sld, ir_dm0) else None))
+    ir_lf = (
+        xa_be_x64_pp_lc_fma(ir_sld, no_mv_ret_p, (tail(sld_r) if al_eq(ir_sld, ir_es) else None))
         if al_eq(reloc_ok_p, sym("o2"))
         else ir_sld
     )
+    ir_lc = (
+        xa_be_x64_pp_lc_stlf(
+            ir_lf,
+            no_mv_ret_p,
+            (tail(sld_r) if (al_eq(ir_lf, ir_sld) and al_eq(ir_sld, ir_es)) else None)
+        )
+        if al_eq(reloc_ok_p, sym("o2"))
+        else ir_lf
+    )
     ir_dm1 = (
-        xa_be_x64_pp_cmov_stlf_fwd(ir_lc, no_mv_ret_p, (tail(hbm) if (al_eq(ir_lc, ir_sld) and al_eq(ir_sld, ir_dm0)) else None))
+        xa_be_x64_pp_cmov_stlf_fwd(ir_lc, no_mv_ret_p, (
+            tail(hbm)
+            if (al_eq(ir_lc, ir_lf) and
+                al_eq(ir_lf, ir_sld) and
+                al_eq(ir_sld, ir_es) and
+                al_eq(ir_es, head(hbm)))
+            else None
+        ))
         if al_truthy(reloc_ok_p)
         else ir_lc
     )
@@ -5440,4 +5462,209 @@ def xa_be_x64_pp_align_back_loops_ex(ir, align64_p):
 
 def xa_be_x64_pp_align_back_loops(ir):
     return xa_be_x64_pp_align_back_loops_ex(ir, None)
+
+# Build one fast-loop lane (`step = 0` or `1`) using cached `(ki1 kv1 ki2 kv2)` and scratch `(breg rsrc rdst rv)`.
+# When `hmw-p` is true, copies `rdst -> rv` before shifting so `rdst` stays unshifted and bit-identical to original.
+# local
+def xa_be_x64_lcf_lane(step: int, hmw_p: bool, pfx0_f, p1_hd, p1_tl, pfx2, a: int, breg: int, off1: int, off2: int, lim: int, shk: int, disp: int, rsrc: int, rdst: int, rv: int, ki1: int, kv1: int, ki2: int, kv2: int, bail):
+    s0 = xa_be_x64_lcf_rw_pfx(pfx0_f, True, step, bail, None)
+    s1 = xa_be_x64_lcf_rw_pfx(p1_hd, None, 0, bail, None)
+    chk = [
+        [120, rsrc, a, breg, off1],
+        [22, rsrc, ki1],
+        [5, "ne", bail],
+        [120, rsrc, a, breg, off2],
+        [22, rsrc, ki2],
+        [5, "ne", bail]
+    ]
+    s2 = xa_be_x64_lcf_rw_pfx(pfx2, None, 0, bail, None)
+    __th_1 = (
+        [[1, rv, rdst], [34, rv, shk], [43, a, rv, rsrc, disp]]
+        if al_truthy(hmw_p)
+        else [[34, rdst, shk], [43, a, rdst, rsrc, disp]]
+    )
+    __th_2 = xa_append_fast(
+        [
+            [22, rsrc, lim],
+            [5, "ae", bail],
+            [22, rdst, lim],
+            [5, "ae", bail],
+            [22, rdst, ki1],
+            [5, "e", bail],
+            [22, rdst, ki2],
+            [5, "e", bail],
+            [34, rsrc, shk],
+            [120, rv, a, rsrc, disp],
+            [37, rv, kv1],
+            [23, rv, kv2],
+            [145, 32, rsrc, rv],
+            [22, rsrc, rv],
+            [5, "ne", bail]
+        ],
+        __th_1
+    )
+    __th_3 = xa_append_fast(s2, __th_2)
+    __th_4 = xa_append_fast(p1_tl, __th_3)
+    __th_5 = xa_append_fast(chk, __th_4)
+    __th_6 = xa_append_fast(s1, __th_5)
+    return xa_append_fast(s0, __th_6)
+
+# Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`.
+def xa_be_x64_lcf_rw_fn(xs, tail_inc, thr_p: bool, iv: int, end: int, cc: str, ex_l, seed_l, acc, stubs):
+    if (xs is None):
+        return xa_rev_prepend(acc, stubs)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if al_eq(xs, tail_inc):
+            inc = nth(0, xs)
+            rest = (tail(tail(xs)) if al_truthy(thr_p) else tail(tail(tail(tail(xs)))))
+            return xa_be_x64_lcf_rw_fn(rest, None, thr_p, iv, end, cc, ex_l, seed_l, cons([7, ex_l], cons([5, cc, seed_l], cons([22, iv, end], cons(inc, acc)))), stubs)
+        elif al_num_eq(op, 6):
+            return xa_be_x64_lcf_rw_fn(tail(xs), tail_inc, thr_p, iv, end, cc, ex_l, seed_l, cons([5, nth(1, ins), nth(2, ins)], acc), stubs)
+        elif al_num_eq(op, 8):
+            return xa_be_x64_lcf_rw_fn(tail(xs), tail_inc, thr_p, iv, end, cc, ex_l, seed_l, cons([7, nth(1, ins)], acc), stubs)
+        else:
+            return xa_be_x64_lcf_rw_fn(tail(xs), tail_inc, thr_p, iv, end, cc, ex_l, seed_l, cons(ins, acc), stubs)
+
+# Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root).
+def xa_be_x64_lcf_build_stubs(hit, lp: str):
+    hdr = nth(0, hit)
+    pfx0 = nth(1, hit)
+    cc0 = nth(2, hit)
+    p1_hd = nth(3, hit)
+    p1_tl = nth(4, hit)
+    pfx2 = nth(5, hit)
+    a = nth(6, hit)
+    breg = nth(7, hit)
+    off1 = nth(8, hit)
+    off2 = nth(9, hit)
+    lim = nth(10, hit)
+    shk = nth(11, hit)
+    disp = nth(12, hit)
+    rsrc = nth(13, hit)
+    rdst = nth(14, hit)
+    rv = nth(15, hit)
+    iv = nth(16, hit)
+    end = nth(17, hit)
+    cc = nth(18, hit)
+    ex_l = nth(19, hit)
+    ks = nth(21, hit)
+    ki1 = nth(0, ks)
+    kv1 = nth(1, ks)
+    ki2 = nth(2, ks)
+    kv2 = nth(3, ks)
+    zm = nth(23, hit)
+    zgc = (
+        lambda z0:
+            (
+                lambda z1:
+                    (cons([27, 3, 3], z1) if (not al_num_eq((zm & 8), 0)) else z1)
+            )((cons([27, 14, 14], z0) if (not al_num_eq((zm & 16384), 0)) else z0))
+    )(([[27, 15, 15]] if (not al_num_eq((zm & 32768), 0)) else None))
+    hmw_p = nth(24, hit)
+    seed_l = (lp + "seed")
+    lp_l = (lp + "lp")
+    rem_l = (lp + "rem")
+    ovf_l = (lp + "ovf")
+    b0_l = (lp + "b0")
+    b1_l = (lp + "b1")
+    bs_l = (lp + "bs")
+    inv_cc = ("ge" if al_equal(cc, "l") else "ae")
+    rev0 = reverse(pfx0)
+    p0_last = head(rev0)
+    drop_c1 = (
+        al_equal(cc0, "ne") and
+        (
+            al_bool(al_num_eq(head(p0_last), 10)) and
+            (
+                pairp(p1_hd) and
+                (
+                    pairp(tail(p1_hd)) and
+                    (
+                        al_bool(al_num_eq(head(head(p1_hd)), 10)) and
+                        (
+                            al_bool(al_num_eq(nth(1, head(p1_hd)), nth(1, p0_last))) and
+                            (
+                                al_bool((not al_equal(nth(2, head(p1_hd)), nth(2, p0_last)))) and
+                                (
+                                    (
+                                        al_bool(al_num_eq(head(head(tail(p1_hd))), 5)) or
+                                        al_bool(al_num_eq(head(head(tail(p1_hd))), 6))
+                                    ) and
+                                    al_equal(nth(1, head(tail(p1_hd))), "ne")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    pfx0_f = (
+        reverse(tail(rev0))
+        if al_truthy(drop_c1)
+        else xa_append_fast(pfx0, [[5, xa_be_x64_lcf_inv_cc(cc0), bs_l]])
+    )
+    seed_seq = xa_append_fast(
+        [[0, seed_l]],
+        xa_append_fast(
+            xa_be_x64_lcf_rw_pfx(pfx0_f, True, 0, bs_l, None),
+            xa_append_fast(
+                xa_be_x64_lcf_rw_pfx(p1_hd, None, 0, bs_l, None),
+                [
+                    [120, ki1, a, breg, off1],
+                    [22, ki1, lim],
+                    [5, "ae", bs_l],
+                    [1, rsrc, ki1],
+                    [34, rsrc, shk],
+                    [120, kv1, a, rsrc, disp],
+                    [14, rsrc, kv1, 268435456],
+                    [10, rsrc, 536870912],
+                    [5, "ae", bs_l],
+                    [120, ki2, a, breg, off2],
+                    [22, ki2, lim],
+                    [5, "ae", bs_l],
+                    [1, rsrc, ki2],
+                    [34, rsrc, shk],
+                    [120, kv2, a, rsrc, disp],
+                    [11, end, -1],
+                    [5, "o", ovf_l],
+                    [22, iv, end],
+                    [5, inv_cc, rem_l]
+                ]
+            )
+        )
+    )
+    lane0 = xa_be_x64_lcf_lane(0, hmw_p, pfx0_f, p1_hd, p1_tl, pfx2, a, breg, off1, off2, lim, shk, disp, rsrc, rdst, rv, ki1, kv1, ki2, kv2, b0_l)
+    lane1 = xa_be_x64_lcf_lane(1, hmw_p, pfx0_f, p1_hd, p1_tl, pfx2, a, breg, off1, off2, lim, shk, disp, rsrc, rdst, rv, ki1, kv1, ki2, kv2, b1_l)
+    tail_seq = xa_append_fast(
+        [[11, iv, 2], [22, iv, end], [5, cc, lp_l], [0, rem_l], [11, end, 1]],
+        xa_append_fast(
+            zgc,
+            xa_append_fast(
+                [
+                    [22, iv, end],
+                    [5, inv_cc, ex_l],
+                    [7, hdr],
+                    [0, ovf_l],
+                    [11, end, 1],
+                    [7, bs_l],
+                    [0, b0_l],
+                    [11, end, 1],
+                    [7, bs_l],
+                    [0, b1_l],
+                    [11, end, 1],
+                    [11, iv, 1],
+                    [7, bs_l],
+                    [0, bs_l]
+                ],
+                xa_append_fast(zgc, [[7, hdr]])
+            )
+        )
+    )
+    return xa_append_fast(
+        seed_seq,
+        xa_append_fast([[51], [0, lp_l]], xa_append_fast(lane0, xa_append_fast(lane1, tail_seq)))
+    )
 
