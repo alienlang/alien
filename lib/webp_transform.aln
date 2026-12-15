@@ -3,6 +3,7 @@
 (module webp_transform
   (export RgbaReady rgbaready-data rgbaready-defer-green rgbaready-defer-pal
           RgbaReadyU8 rgbareadyu8-data rgbareadyu8-defer-green rgbareadyu8-defer-pal
+          RgbaEither RgbaU8 RgbaI32
           decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim
           decode-transforms-u8-lim decode-transforms-u8-budget decode-transforms-for-rgba-budget bundle-bits
           vp8l-pack-rgba vp8l-pack-rgba-u8)
@@ -687,22 +688,15 @@
        (inverses-u8! (undo-cp-u8! buf (car trs) (car (cdr trs)) nil height) (cdr (cdr trs)) height))
       (t (inverses-u8! (undo-u8! buf (car trs) height) (cdr trs) height))))
 
-  ;; Reads VP8L transforms and decodes main raster into !u8-vec via R5 flt=17; returns (Ok (None . (rl . rw))) on fallback.
+  ;; Reads VP8L transforms and decodes main raster via R5 flt=17, continuing in place on i32 fallback when budgeted.
   (def- transforms-u8 ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
                        (limit i64) (max-pixels i64) (rem-huff i64) (rem-work i64) (budgeted bool))
-                       -> (res/Result (pair (res/Option RgbaReadyU8) (pair i64 i64)) str)
+                       -> (res/Result (pair RgbaEither (pair i64 i64)) str)
     (let* ((flag (h/read-bits in bit0 1)) (q (fx+ bit0 1)))
       (cond
         ((fx< flag 0) (res/Err "webp: truncated transform list"))
         ((fx= flag 0)
-         (let* (((out !u8-vec) (if budgeted (p/decode-pixels-u8-r5-budget in q w height limit max-pixels rem-huff rem-work)
-                                 (p/decode-pixels-u8-r5 in q w height limit max-pixels rem-huff)))
-                (olen (u8-vec-len out)))
-           (cond
-             ((fx= olen 1) (res/Err (p/code-err-msg (fx- 0 (u8-vec-ref out 0)))))
-             ((fx= olen 16) (res/Ok (cons (res/None) (cons (u8-get-i64 out 0) (u8-get-i64 out 8)))))
-             (t (let ((rlut (u8-get-i64 out (fx- olen 24))) (rwork (u8-get-i64 out (fx- olen 16))))
-                  (res/Ok (cons (res/Some (inverses-u8! out trs height)) (cons rlut rwork))))))))
+         (finish-main-u8 in q w height trs limit max-pixels rem-huff rem-work budgeted))
         (t (let* ((kind (h/read-bits in q 2)) (bit (if (fx< kind 0) 0 (fxshl 1 kind)))
                   (advance (fx+ q 2)) (m (fxor seen bit)))
              (cond
@@ -739,15 +733,16 @@
       (cond
         ((or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
          (res/Err "webp: invalid image stream"))
-        ((or (fx< (fx* w height) 4096) (fx> (fx* w height) 16777216)
-             (fx< (fxshr (h/bitinput-end in) 3) 32) (not (p/vp8l-r5-hw-ok?)))
+        ((or (fx< (fx* w height) 4096) (fx> (fx* w height) 16777216) (fx> w 16384)
+             (fx< (fxshr (h/bitinput-end in) 3) 32) (fx> (fxshr (h/bitinput-end in) 3) 134217728)
+             (not (p/vp8l-r5-hw-ok?)))
          (res/Err ""))
         (t (match (transforms-u8 in bit0 w height 0 nil limit cap 8388608 1125899906842624 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok r)
               (match (car r)
-                ((res/Some rd) (res/Ok rd))
-                ((res/None) (res/Err "")))))))))
+                ((RgbaU8 rd) (res/Ok rd))
+                ((RgbaI32 _) (res/Err "")))))))))
 
   ;; Packs straight RGBA bytes from an i32 ARGB vector into affine !u8-vec without pulling rt_r5_media_ext_hw.
   (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
@@ -824,18 +819,70 @@
   (def- u8-sub-rw ((v i32-vec) (n i64) (rw i64) (bud bool)) -> i64
     (if bud (fxor (i32-vec-ref v (fx- n 2)) (fxshl (i32-vec-ref v (fx- n 1)) 31)) rw))
 
-  ;; Dual-budget R5 !u8-vec VP8L decoder entry point threading (rem-lut, rem-work); returns (Ok (None . buds)) on fallback.
+  ;; Tagged union returned by budgeted R5-first VP8L decoding (u8 R5 raster or in-place i32 fallback).
+  (data RgbaEither
+    (RgbaU8 RgbaReadyU8)
+    (RgbaI32 RgbaReady))
+
+  ;; Finishes an !i32-vec pixel buffer into RgbaEither + (rlut . rwork) using already-decoded transforms trs.
+  (def- finish-i32-trs ((out !i32-vec) (trs (list Transform)) (height i64) (rw-def i64) (budgeted bool))
+                        -> (res/Result (pair RgbaEither (pair i64 i64)) str)
+    (let* ((blen (i32-vec-len out))
+           (ts (if budgeted 5 3))
+           (st (i32-vec-ref out (fx- blen ts)))
+           (rlut (i32-vec-ref out (fx- blen (fx- ts 2))))
+           (rwork (if budgeted (fxor (i32-vec-ref out (fx- blen 2)) (fxshl (i32-vec-ref out (fx- blen 1)) 31)) rw-def)))
+      (if (fx< st 0)
+        (res/Err (p/code-err-msg st))
+        (res/Ok (cons (RgbaI32 (inverses! out trs height t)) (cons rlut rwork))))))
+
+  ;; Decodes the main VP8L pixel stream after transforms, falling back in place without re-decoding transforms or meta.
+  (def- finish-main-u8 ((in h/BitInput) (q i64) (w i64) (height i64) (trs (list Transform))
+                        (limit i64) (max-pixels i64) (rem-huff i64) (rem-work i64) (budgeted bool))
+                        -> (res/Result (pair RgbaEither (pair i64 i64)) str)
+    (let ((n (fx* w height))
+          (send (fxshr (h/bitinput-end in) 3)))
+      (if (or (fx< n 4096) (fx> n 16777216) (fx> w 16384) (fx< send 32) (fx> send 134217728))
+        (if budgeted
+          (finish-i32-trs (p/decode-pixels-owned-budget in q w height t limit max-pixels rem-huff rem-work)
+                          trs height rem-work t)
+          (res/Err ""))
+        (let* ((pm (p/read-pixel-meta in q w height limit max-pixels rem-huff rem-work budgeted))
+               (pst (p/pixmeta-st pm))
+               (cnt (p/pixmeta-count pm)))
+          (cond
+            ((fx< pst 0) (res/Err (p/code-err-msg pst)))
+            ((or (fx> cnt 512) (and (fx< n 16384) (fx> cnt 4)))
+             (if budgeted
+               (finish-i32-trs (p/decode-pixels-from-meta-i32 in pm w height limit t) trs height (p/pixmeta-rw pm) t)
+               (res/Err "")))
+            (t
+             (let* (((out !u8-vec) (p/decode-pixels-from-meta-u8 in pm w height budgeted))
+                    (olen (u8-vec-len out)))
+               (cond
+                 ((fx= olen 1) (res/Err (p/code-err-msg (fx- 0 (u8-vec-ref out 0)))))
+                 ((fx= olen 16)
+                  (if budgeted
+                    (finish-i32-trs (p/decode-pixels-from-meta-i32 in pm w height limit t) trs height (p/pixmeta-rw pm) t)
+                    (res/Err "")))
+                 (t (let ((rlut (u8-get-i64 out (fx- olen 24))) (rwork (u8-get-i64 out (fx- olen 16))))
+                      (res/Ok (cons (RgbaU8 (inverses-u8! out trs height)) (cons rlut rwork)))))))))))))
+
+  ;; Dual-budget R5-first VP8L decoder threading (rem-lut, rem-work) with single-pass in-place i32 fallback.
   (def decode-transforms-u8-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64)
                                     (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64))
-                                    -> (res/Result (pair (res/Option RgbaReadyU8) (pair i64 i64)) str)
+                                    -> (res/Result (pair RgbaEither (pair i64 i64)) str)
     (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels))))
       (cond
         ((or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
          (res/Err "webp: invalid image stream"))
         ((fx< rem-work 0) (res/Err "webp: animation work limit exceeded"))
-        ((or (fx< (fx* w height) 4096) (fx> (fx* w height) 16777216)
-             (fx< (fxshr (h/bitinput-end in) 3) 32) (not (p/vp8l-r5-hw-ok?)))
-         (res/Ok (cons (res/None) (cons rem-lut rem-work))))
+        ((or (fx< (fx* w height) 4096) (fx> (fx* w height) 16777216) (fx> w 16384)
+             (fx< (fxshr (h/bitinput-end in) 3) 32) (fx> (fxshr (h/bitinput-end in) 3) 134217728)
+             (not (p/vp8l-r5-hw-ok?)))
+         (match (transforms-budget in bit0 w height 0 nil limit cap rem-lut rem-work)
+           ((res/Err e) (res/Err e))
+           ((res/Ok rdb) (res/Ok (cons (RgbaI32 (car rdb)) (cdr rdb))))))
         (t (transforms-u8 in bit0 w height 0 nil limit cap rem-lut rem-work t)))))
 
   ;; Packs an R5 flt=17 u8 raster (deferred palette or subtract-green) into npx straight RGBA8 pixels
