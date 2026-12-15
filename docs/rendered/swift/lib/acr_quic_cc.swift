@@ -31,9 +31,9 @@ enum AcrQuicCc {
     }
 
     /// Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-    /// and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+    /// and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
     static func pathNextToken(_ p: QPath, _ ip: String, _ port: Int64) -> (QPath, String) {
-        let n = p.seq + 1
+        let n = W.fxSatAdd(W.imax(0, p.seq), 1)
         let cnt = W.be32(n >> 32) + W.be32(n)
         let tok = sub(sha256(p.secret + cnt + ip + ":" + String(port)), 0, 8)
         return (qpathWithSeq(p, n), tok)
@@ -366,32 +366,36 @@ enum AcrQuicCc {
         return localCidsLoop(cs.local, nil)
     }
 
-    /// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
-    private static func issueLocalLoop(_ secret: String, _ seq: Int64, _ rem: Int64, _ loc: [QLocalCid], _ reg: [String], _ out: [(Int64, (String, String))]) -> ([QLocalCid], ([String], [(Int64, (String, String))])) {
+    /// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
+    private static func issueLocalLoop(_ secret: String, _ seq: Int64, _ rem: Int64, _ newLoc: [QLocalCid], _ reg: [String], _ out: [(Int64, (String, String))]) -> ([QLocalCid], ([String], [(Int64, (String, String))])) {
         if rem <= 0 {
-            return (loc, (reg, reverse(out)))
+            return (reverse(newLoc), (reg, reverse(out)))
         } else {
             let cid = sub(sha256(secret + "cid-id:" + String(seq)), 0, 8)
             let tok = sub(sha256(secret + "cid-rst:" + String(seq)), 0, 16)
-            return issueLocalLoop(
-                secret,
-                seq + 1,
-                rem - 1,
-                append(loc, [QLocalCid(seq: seq, cid: cid)]),
-                (cid, reg),
-                ((seq, (cid, tok)), out)
-            )
+            let loc1 = (QLocalCid(seq: seq, cid: cid), newLoc)
+            let reg1 = (cid, reg)
+            let out1 = ((seq, (cid, tok)), out)
+            if rem <= 1 {
+                return (reverse(loc1), (reg1, reverse(out1)))
+            } else {
+                return issueLocalLoop(secret, seq + 1, rem - 1, loc1, reg1, out1)
+            }
         }
     }
 
-    /// Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+    /// Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
     static func cidsIssueLocal(_ cs: QCids, _ secret: String, _ count: Int64) -> (QCids, [(Int64, (String, String))]) {
-        if count <= 0 {
+        let lmax = W.imax(0, cs.localMax)
+        let headroom = 1152921504606846975 - lmax
+        let slotRoom = 64 - Int64(cs.local.count)
+        let n = W.imin(W.imin(count, slotRoom), headroom)
+        if n <= 0 {
             return (cs, nil)
         } else {
-            let start = cs.localMax + 1
-            let r = issueLocalLoop(secret, start, count, cs.local, cs.epReg, nil)
-            let cs1 = QCids(activeSeq: cs.activeSeq, retireHi: cs.retireHi, peer: cs.peer, local: r.0, localMax: cs.localMax + count, epReg: r.1.0, epUnreg: cs.epUnreg)
+            let start = lmax + 1
+            let r = issueLocalLoop(secret, start, n, nil, cs.epReg, nil)
+            let cs1 = QCids(activeSeq: cs.activeSeq, retireHi: cs.retireHi, peer: cs.peer, local: append(cs.local, r.0), localMax: lmax + n, epReg: r.1.0, epUnreg: cs.epUnreg)
             return (cs1, r.1.1)
         }
     }
