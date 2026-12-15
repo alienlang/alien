@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3173,4 +3173,1080 @@ def xa_air_ptw_root_apply(fns, roots, env, acc, extra):
             return xa_air_ptw_root_apply(tail(fns), roots, env, cons(fn, acc), extra)
         else:
             return xa_air_ptw_root_apply(tail(fns), roots, env, cons(xa_air_ptw_wrap_orig(nth(0, ri)), acc), cons(tw, extra))
+
+# True when `s` starts with prefix `pfx`.
+# local
+def xa_air_ptw_cw_pfx_p(s, pfx):
+    pl = al_len(pfx)
+    return (al_bool((al_len(s) >= pl)) and al_equal(al_sub(s, 0, pl), pfx))
+
+# Packed-vector subtag (`56`/`88`/`136`/`184`/`248`) produced unconditionally as a fresh/writable vector by `nm`, else `0`.
+# Excludes identity-returning no-op ops (`u8_vec_copy`/`u8_vec_fill` on len==0 or self-span), handled via `xa-air-ptw-cw-pass0-sub`.
+# local
+def xa_air_ptw_cw_rt_sub(nm):
+    if (al_equal(nm, "rt_b_f64_vec_make") or
+        al_equal(nm, "rt_b_f64_vec_from_list") or
+        al_equal(nm, "rt_b_f64_vec_set") or
+        al_equal(nm, "rt_fbip_f64_vec_set") or
+        al_equal(nm, "rt_w1d_f64v_copy")):
+        return 56
+    elif (al_equal(nm, "rt_b_f32_vec_make") or
+        al_equal(nm, "rt_b_f32_vec_from_list") or
+        al_equal(nm, "rt_b_f32_vec_set") or
+        al_equal(nm, "rt_fbip_f32_vec_set") or
+        al_equal(nm, "rt_w1d_f32v_copy")):
+        return 88
+    elif (al_equal(nm, "rt_b_i64_vec_make") or
+        al_equal(nm, "rt_b_i64_vec_from_list") or
+        al_equal(nm, "rt_b_i64_vec_set") or
+        al_equal(nm, "rt_fbip_i64_vec_set") or
+        al_equal(nm, "rt_w1d_i64v_copy")):
+        return 136
+    elif (al_equal(nm, "rt_b_i32_vec_make") or
+        al_equal(nm, "rt_b_i32_vec_from_list") or
+        al_equal(nm, "rt_b_i32_vec_set") or
+        al_equal(nm, "rt_fbip_i32_vec_set") or
+        al_equal(nm, "rt_w1d_i32v_copy")):
+        return 184
+    elif (al_equal(nm, "rt_b_u8_vec_make") or
+        al_equal(nm, "rt_b_u8_vec_from_list") or
+        al_equal(nm, "rt_b_u8_vec_set") or
+        al_equal(nm, "rt_fbip_u8_vec_set") or
+        al_equal(nm, "rt_w1d_u8v_copy")):
+        return 248
+    else:
+        return 0
+
+# Subtag preserved by an identity-on-noop or copy runtime helper `nm` when arg 0 is already proven writable (`-1` = any subtag).
+# local
+def xa_air_ptw_cw_pass0_sub(nm):
+    if al_equal(nm, "rt_tvec_copy_wasm"):
+        return -1
+    elif (al_equal(nm, "rt_b_u8_vec_copy") or
+        al_equal(nm, "rt_fbip_u8_vec_copy") or
+        al_equal(nm, "rt_b_u8_vec_fill") or
+        al_equal(nm, "rt_fbip_u8_vec_fill")):
+        return 248
+    else:
+        return 0
+
+# True when `nm` can enter an arena, sandbox, multicore/actor/future pool, freeze/LOS-share, or JIT/eval context.
+# Reuses the canonical `xa-air-rt-refs-use-par-p` / `xa-air-rt-refs-use-arena-p` classifiers so concurrency/arena sets never drift.
+# local
+def xa_air_ptw_cw_forbid_rt_p(nm):
+    return al_or(
+        xa_air_rt_refs_use_par_p([nm]),
+        lambda: al_or(
+            xa_air_rt_refs_use_arena_p([nm]),
+            lambda: al_or(
+                xa_air_ptw_cw_pfx_p(nm, "rt_arena_"),
+                lambda: al_or(
+                    xa_air_ptw_cw_pfx_p(nm, "rt_sb_"),
+                    lambda: al_or(
+                        xa_air_ptw_cw_pfx_p(nm, "rt_sandbox_"),
+                        lambda: al_or(
+                            xa_air_ptw_cw_pfx_p(nm, "rt_b_sandbox_"),
+                            lambda: al_or(
+                                xa_air_ptw_cw_pfx_p(nm, "rt_w2s_sb_"),
+                                lambda: al_or(
+                                    xa_air_ptw_cw_pfx_p(nm, "rt_w2p_"),
+                                    lambda: al_or(
+                                        xa_air_ptw_cw_pfx_p(nm, "rt_par_"),
+                                        lambda: al_or(
+                                            xa_air_ptw_cw_pfx_p(nm, "rt_spawn"),
+                                            lambda: al_or(
+                                                xa_air_ptw_cw_pfx_p(nm, "rt_actor_"),
+                                                lambda: al_or(
+                                                    xa_air_ptw_cw_pfx_p(nm, "rt_b_actor"),
+                                                    lambda: al_or(
+                                                        xa_air_ptw_cw_pfx_p(nm, "rt_pmap"),
+                                                        lambda: al_or(
+                                                            xa_air_ptw_cw_pfx_p(nm, "rt_pfold"),
+                                                            lambda: al_or(
+                                                                xa_air_ptw_cw_pfx_p(nm, "rt_b_chan"),
+                                                                lambda: al_or(
+                                                                    xa_air_ptw_cw_pfx_p(nm, "rt_b_thread"),
+                                                                    lambda: al_or(
+                                                                        xa_air_ptw_cw_pfx_p(nm, "rt_freeze_"),
+                                                                        lambda: al_or(
+                                                                            xa_air_ptw_cw_pfx_p(nm, "rt_w1s_freeze_"),
+                                                                            lambda: al_or(
+                                                                                xa_air_ptw_cw_pfx_p(nm, "rt_w1s_los_freeze"),
+                                                                                lambda: al_or(
+                                                                                    xa_air_ptw_cw_pfx_p(nm, "rt_b_jit"),
+                                                                                    lambda: al_or(
+                                                                                        xa_air_ptw_cw_pfx_p(nm, "rt_jit_"),
+                                                                                        lambda: al_or(
+                                                                                            xa_air_ptw_cw_pfx_p(nm, "rt_b_eval"),
+                                                                                            lambda: al_or(
+                                                                                                xa_air_ptw_cw_pfx_p(nm, "rt_eval_"),
+                                                                                                lambda: (al_equal(nm, "rt_clone_thread") or al_equal(nm, "rt_pal_posix_spawn"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Push vector elements `i..n-1` onto atom scan worklist `stk`.
+# local
+def xa_air_ptw_cw_push_vec(v: list[Any], i: int, n: int, stk):
+    if (i >= n):
+        return stk
+    else:
+        return xa_air_ptw_cw_push_vec(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), stk))
+
+# True when no escaped atom or first-class builtin closure (`rt_clo_*` -> `(target arity)` in `bclo-tbl`) in `ks` is forbidden.
+# local
+def xa_air_ptw_cw_esc_safe_p(ks, bclo_tbl):
+    if (ks is None):
+        return True
+    else:
+        a = head(ks)
+        hit = (xa_sb_get_val(a, bclo_tbl) if al_truthy(xa_air_ptw_cw_pfx_p(a, "rt_clo_")) else None)
+        tgt = (head(hit) if pairp(hit) else None)
+        bad = al_or(
+            xa_air_ptw_cw_forbid_rt_p(a),
+            lambda: al_or(
+                (xa_air_ptw_cw_forbid_rt_p(tgt) if stringp(tgt) else None),
+                lambda: (
+                    al_or(
+                        xa_air_ptw_cw_pfx_p(a, "rt_clo_par"),
+                        lambda: al_or(
+                            xa_air_ptw_cw_pfx_p(a, "rt_clo_pmap"),
+                            lambda: al_or(
+                                xa_air_ptw_cw_pfx_p(a, "rt_clo_pfold"),
+                                lambda: al_or(
+                                    xa_air_ptw_cw_pfx_p(a, "rt_clo_spawn"),
+                                    lambda: al_or(
+                                        xa_air_ptw_cw_pfx_p(a, "rt_clo_force"),
+                                        lambda: al_or(
+                                            xa_air_ptw_cw_pfx_p(a, "rt_clo_future"),
+                                            lambda: al_or(
+                                                xa_air_ptw_cw_pfx_p(a, "rt_clo_actor"),
+                                                lambda: al_or(
+                                                    xa_air_ptw_cw_pfx_p(a, "rt_clo_send"),
+                                                    lambda: al_or(
+                                                        xa_air_ptw_cw_pfx_p(a, "rt_clo_recv"),
+                                                        lambda: al_or(
+                                                            xa_air_ptw_cw_pfx_p(a, "rt_clo_chan"),
+                                                            lambda: al_or(
+                                                                xa_air_ptw_cw_pfx_p(a, "rt_clo_node_"),
+                                                                lambda: al_or(
+                                                                    xa_air_ptw_cw_pfx_p(a, "rt_clo_sandbox"),
+                                                                    lambda: al_or(
+                                                                        xa_air_ptw_cw_pfx_p(a, "rt_clo_eval"),
+                                                                        lambda: al_or(xa_air_ptw_cw_pfx_p(a, "rt_clo_jit"), lambda: xa_air_ptw_cw_pfx_p(a, "rt_clo_arena"))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    if al_truthy(xa_air_ptw_cw_pfx_p(a, "rt_clo_"))
+                    else None
+                )
+            )
+        )
+        if al_truthy(bad):
+            return None
+        else:
+            return xa_air_ptw_cw_esc_safe_p(tail(ks), bclo_tbl)
+
+# True when no canonical builtin closure reference (`h.clo.new` / data / code) in `bclos` targets a forbidden runtime fn.
+# local
+def xa_air_ptw_cw_bclos_safe_p(bclos, bclo_tbl):
+    if (bclos is None):
+        return True
+    else:
+        cn = head(bclos)
+        hit = xa_sb_get_val(cn, bclo_tbl)
+        tgt = (head(hit) if pairp(hit) else None)
+        if (al_truthy(xa_air_ptw_cw_forbid_rt_p(cn)) or
+            (stringp(tgt) and al_truthy(xa_air_ptw_cw_forbid_rt_p(tgt)))):
+            return None
+        else:
+            return xa_air_ptw_cw_bclos_safe_p(tail(bclos), bclo_tbl)
+
+# Find index of parameter name `want` in block param list `ps`, else `-1`.
+# local
+def xa_air_ptw_cw_param_idx(ps, want, k: int):
+    if (ps is None):
+        return -1
+    elif al_equal(xa_air_v_param_name(head(ps)), want):
+        return k
+    else:
+        return xa_air_ptw_cw_param_idx(tail(ps), want, al_wrap((k + 1)))
+
+# Find index of `(var want)` inside `args`, else `-1`.
+# local
+def xa_air_ptw_cw_arg_var_idx(args, want, k: int):
+    if (args is None):
+        return -1
+    elif (al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+        al_equal(xa_air_v_op_arg1(head(args)), want)):
+        return k
+    else:
+        return xa_air_ptw_cw_arg_var_idx(tail(args), want, al_wrap((k + 1)))
+
+# True when every arg in `args` is `(var p)` for some parameter `p` of `b0` (`ps`).
+# local
+def xa_air_ptw_cw_args_in_ps_p(args, ps):
+    if (args is None):
+        return True
+    elif (al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+        (xa_air_ptw_cw_param_idx(ps, xa_air_v_op_arg1(head(args)), 0) >= 0)):
+        return xa_air_ptw_cw_args_in_ps_p(tail(args), ps)
+    else:
+        return None
+
+# True when `fn` carries any export/ABI/instrumentation attribute incompatible with private wrapper collapse.
+# local
+def xa_air_ptw_cw_fn_exported_p(fn, exp_m, top_fn):
+    nm = xa_air_fn_name(fn)
+    at = xa_air_fn_attrs(fn)
+    return (
+        True
+        if al_equal(nm, "main")
+        else (
+            True
+            if al_equal(nm, "xa-cli-main")
+            else (
+                True
+                if al_equal(nm, top_fn)
+                else (
+                    True
+                    if (not (exp_m.get(nm) is None))
+                    else al_or(
+                        xa_air_v_has_attr_p(at, "ffi-export"),
+                        lambda: al_or(
+                            xa_air_v_has_attr_p(at, "abi-entry"),
+                            lambda: al_or(
+                                xa_air_v_has_attr_p(at, "export"),
+                                lambda: al_or(
+                                    xa_air_v_has_attr_p(at, "prof"),
+                                    lambda: al_or(
+                                        xa_air_v_has_attr_p(at, "prof-id"),
+                                        lambda: al_or(xa_air_v_has_attr_p(at, "prof-fid"), lambda: xa_air_v_has_attr_p(at, "trace"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Extract `(list pwf-nm pidx sub-k pwf-pidx)` when `fn` is a private single-writable-param PTW wrapper with matching `__pwf`, else nil.
+# local
+def xa_air_ptw_cw_match_cand(fn, fn_m, exp_m, top_fn):
+    if ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ptw-wrap"))) or
+        al_truthy(xa_air_ptw_cw_fn_exported_p(fn, exp_m, top_fn))):
+        return None
+    else:
+        bn = xa_air_fn_name(fn)
+        pwf_nm = (bn + "__pwf")
+        pfn = fn_m.get(pwf_nm)
+        blks = xa_air_fn_blocks(fn)
+        if ((pfn is None) or
+            al_truthy(xa_air_ptw_cw_fn_exported_p(pfn, exp_m, top_fn)) or
+            (not al_num_eq(xa_list_len(xa_air_fn_rets(fn)), xa_list_len(xa_air_fn_rets(pfn)))) or
+            (not vecp(blks)) or
+            (al_len(blks) < 5)):
+            return None
+        else:
+            b0 = blks[0]
+            b1 = blks[1]
+            b2 = blks[2]
+            b3 = blks[3]
+            b4 = blks[4]
+            i1 = xa_air_blk_insts(b1)
+            i2 = xa_air_blk_insts(b2)
+            i4 = xa_air_blk_insts(b4)
+            t3 = xa_air_blk_term(b3)
+            t4 = xa_air_blk_term(b4)
+            if ((not al_equal(str(xa_air_blk_name(b0)), "ptw_sb")) or
+                (not al_equal(str(xa_air_blk_name(b1)), "ptw_tg")) or
+                (not al_equal(str(xa_air_blk_name(b2)), "ptw_hd")) or
+                (not al_equal(str(xa_air_blk_name(b3)), "ptw_ow")) or
+                (not al_equal(str(xa_air_blk_name(b4)), "ptw_go")) or
+                (xa_air_v_ninsts(i1) < 1) or
+                (xa_air_v_ninsts(i2) < 3) or
+                (not al_num_eq(xa_air_v_ninsts(i4), 0)) or
+                (t3 is None) or
+                (not al_equal(str(xa_air_term_op(t3)), "br")) or
+                (t4 is None) or
+                (not al_equal(str(xa_air_term_op(t4)), "tailcall"))):
+                return None
+            else:
+                in10 = xa_air_v_inst_at(i1, 0)
+                in22 = xa_air_v_inst_at(i2, 2)
+                b0ps = xa_air_blk_params(b0)
+                pnm = (
+                    xa_air_v_op_arg1(head(xa_air_inst_args(in10)))
+                    if (al_equal(xa_air_pwf_op(in10), "l.val.bits") and
+                        pairp(xa_air_inst_args(in10)) and
+                        al_eq(xa_air_v_op_tag(head(xa_air_inst_args(in10))), sym("var")))
+                    else None
+                )
+                pidx = (xa_air_ptw_cw_param_idx(b0ps, pnm, 0) if al_truthy(pnm) else -1)
+                sub = (
+                    xa_air_v_op_arg1(nth(1, xa_air_inst_args(in22)))
+                    if (al_equal(xa_air_pwf_op(in22), "l.eq") and
+                        (xa_list_len(xa_air_inst_args(in22)) >= 2) and
+                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(in22))), sym("imm-i")))
+                    else -1
+                )
+                t3a = xa_air_term_args(t3)
+                t4a = xa_air_term_args(t4)
+                pwf_pidx = (xa_air_ptw_cw_arg_var_idx(tail(t4a), pnm, 0) if (al_truthy(pnm) and pairp(t4a)) else -1)
+                if ((pidx >= 0) and
+                    (pwf_pidx >= 0) and
+                    (al_num_eq(sub, 56) or
+                        al_num_eq(sub, 88) or
+                        al_num_eq(sub, 136) or
+                        al_num_eq(sub, 184) or
+                        al_num_eq(sub, 248)) and
+                    (xa_list_len(t3a) >= 2) and
+                    al_eq(head(nth(1, t3a)), sym("blk-ref")) and
+                    al_equal(str(nth(1, nth(1, t3a))), "ptw_go") and
+                    pairp(t4a) and
+                    al_eq(xa_air_v_op_tag(head(t4a)), sym("imm-sym")) and
+                    al_equal(str(xa_air_v_op_arg1(head(t4a))), pwf_nm) and
+                    al_num_eq(xa_list_len(tail(t4a)), xa_list_len(xa_air_fn_params(pfn))) and
+                    al_truthy(xa_air_ptw_cw_args_in_ps_p(tail(t4a), b0ps))):
+                    return [pwf_nm, pidx, sub, pwf_pidx]
+                else:
+                    return None
+
+# Collect all single-param PTW wrapper candidates across `fns` into `bn -> (list pwf-nm pidx sub)`.
+# local
+def xa_air_ptw_cw_collect_cands(fns, fn_m, exp_m, top_fn, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        c = xa_air_ptw_cw_match_cand(fn, fn_m, exp_m, top_fn)
+        return xa_air_ptw_cw_collect_cands(tail(fns), fn_m, exp_m, top_fn, (acc if (c is None) else map_put(acc, xa_air_fn_name(fn), c)))
+
+# Collect all string/symbol atoms appearing anywhere in an arbitrary S-expr/vector worklist `stk` into `acc` (100% tail-recursive).
+# local
+def xa_air_ptw_cw_scan_atoms(stk, acc):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if pairp(x):
+            return xa_air_ptw_cw_scan_atoms(cons(head(x), cons(tail(x), rem)), acc)
+        elif vecp(x):
+            return xa_air_ptw_cw_scan_atoms(xa_air_ptw_cw_push_vec(x, 0, al_len(x), rem), acc)
+        elif stringp(x):
+            return xa_air_ptw_cw_scan_atoms(rem, map_put(acc, x, True))
+        elif (symbolp(x) and (not (x is None))):
+            return xa_air_ptw_cw_scan_atoms(rem, map_put(acc, str(x), True))
+        else:
+            return xa_air_ptw_cw_scan_atoms(rem, acc)
+
+# Scan instructions `i..n-1` for module-wide forbidden ops/calls and non-direct-call symbol escapes into `(cons ok-p esc-m)`.
+# local
+def xa_air_ptw_cw_scan_insts(insts, i: int, n: int, esc):
+    if (i >= n):
+        return cons(True, esc)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = xa_air_pwf_op(ins)
+        args = xa_air_inst_args(ins)
+        if (al_equal(op, "l.arena.enter") or
+            al_equal(op, "h.arena.enter") or
+            al_equal(op, "l.arena.exit") or
+            al_equal(op, "h.arena.exit") or
+            al_equal(op, "h.eval") or
+            al_equal(op, "l.eval") or
+            (al_equal(op, "l.tc.store") and
+                pairp(tail(args)) and
+                al_truthy((
+                    lambda k:
+                        (al_equal(k, "sandbox") or (al_equal(k, "arena-base") or al_equal(k, "arena-depth")))
+                )(str(xa_air_v_op_arg1(nth(1, args)))))) or
+            (al_equal(op, "call.rt") and
+                pairp(args) and
+                al_truthy(xa_air_ptw_cw_forbid_rt_p(xa_air_v_callee_name(args))))):
+            return cons(None, esc)
+        elif al_equal(op, "call"):
+            return xa_air_ptw_cw_scan_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_cw_scan_atoms(tail(args), esc))
+        else:
+            return xa_air_ptw_cw_scan_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_cw_scan_atoms(args, esc))
+
+# Scan all blocks of one function for module-wide safety and non-direct-call symbol escapes.
+# local
+def xa_air_ptw_cw_scan_blks(blks, bi: int, nb: int, esc):
+    if (bi >= nb):
+        return cons(True, esc)
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        insts = xa_air_blk_insts(b)
+        ir = xa_air_ptw_cw_scan_insts(insts, 0, xa_air_v_ninsts(insts), esc)
+        if (not al_truthy(head(ir))):
+            return ir
+        else:
+            tm = xa_air_blk_term(b)
+            top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+            targs = (None if (tm is None) else xa_air_term_args(tm))
+            if (al_equal(top, "tailcall.rt") and
+                pairp(targs) and
+                al_truthy(xa_air_ptw_cw_forbid_rt_p(xa_air_v_callee_name(targs)))):
+                return cons(None, tail(ir))
+            else:
+                esc1 = xa_air_ptw_cw_scan_atoms((tail(targs) if al_equal(top, "tailcall") else targs), tail(ir))
+                return xa_air_ptw_cw_scan_blks(blks, al_wrap((bi + 1)), nb, esc1)
+
+# Scan all functions in `fns` and `mod-data`; returns `(cons safe-p esc-m)`.
+# local
+def xa_air_ptw_cw_scan_mod(fns, esc):
+    if (fns is None):
+        return cons(True, esc)
+    else:
+        blks = xa_air_fn_blocks(head(fns))
+        r = xa_air_ptw_cw_scan_blks(blks, 0, al_len(blks), esc)
+        if (not al_truthy(head(r))):
+            return r
+        else:
+            return xa_air_ptw_cw_scan_mod(tail(fns), tail(r))
+
+# Filter `cand-m` dropping any candidate whose `<base>` or `<base>__pwf` appears in `esc-m`.
+# local
+def xa_air_ptw_cw_filter_esc(ks, cand_m, esc_m, acc):
+    if (ks is None):
+        return acc
+    else:
+        bn = head(ks)
+        ci = cand_m.get(bn)
+        pwf_nm = nth(0, ci)
+        return xa_air_ptw_cw_filter_esc(tail(ks), cand_m, esc_m, (acc if ((bn in esc_m) or (pwf_nm in esc_m)) else map_put(acc, bn, ci)))
+
+# Resolve callee return provenance from `ret-m` (`('const . sub)` or `('pass pidx sub)`) applied to call `cargs` and `pm`.
+# local
+def xa_air_ptw_cw_call_sub(cn, cargs, ret_m, pm):
+    ri = ret_m.get(cn)
+    if (ri is None):
+        return 0
+    elif al_eq(head(ri), sym("const")):
+        return tail(ri)
+    elif al_eq(head(ri), sym("pass")):
+        pidx = nth(1, ri)
+        want = nth(2, ri)
+        a = (nth(pidx, cargs) if (pidx < xa_list_len(cargs)) else None)
+        av = (None if (a is None) else xa_air_pwf_var(a))
+        if (al_truthy(av) and al_equal(pm.get(av), want)):
+            return want
+        else:
+            return 0
+    else:
+        return 0
+
+# Update provenance map `pm` across instructions `i..n-1` of one block.
+# local
+def xa_air_ptw_cw_prov_insts(insts, i: int, n: int, ret_m, pm):
+    if (i >= n):
+        return pm
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        dn = xa_air_pwf_dst(ins)
+        if (dn is None):
+            return xa_air_ptw_cw_prov_insts(insts, al_wrap((i + 1)), n, ret_m, pm)
+        else:
+            op = xa_air_pwf_op(ins)
+            args = xa_air_inst_args(ins)
+            sub = ((
+                lambda rtn:
+                    (
+                        lambda s0:
+                            (
+                                lambda ps:
+                                    (s0 if (s0 > 0) else ((
+                                        lambda v:
+                                            (
+                                                lambda pv:
+                                                    (pv if (al_truthy(pv) and ((ps < 0) or al_num_eq(pv, ps))) else 0)
+                                            )((pm.get(v) if al_truthy(v) else None))
+                                    )(xa_air_pwf_var(nth(1, args))) if ((not al_num_eq(ps, 0)) and pairp(tail(args))) else 0))
+                            )((0 if (s0 > 0) else xa_air_ptw_cw_pass0_sub(rtn)))
+                    )(xa_air_ptw_cw_rt_sub(rtn))
+            )(xa_air_v_callee_name(args)) if (al_equal(op, "call.rt") and pairp(args)) else (xa_air_ptw_cw_call_sub(str(xa_air_v_op_arg1(head(args))), tail(args), ret_m, pm) if (al_equal(op, "call") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else ((
+                lambda v:
+                    (lambda pv: (pv if al_truthy(pv) else 0))((pm.get(v) if al_truthy(v) else None))
+            )(xa_air_pwf_var(head(args))) if ((al_equal(op, "h.refine") or al_equal(op, "l.copy")) and pairp(args)) else ((
+                lambda v1:
+                    (
+                        lambda v2:
+                            (
+                                lambda s1:
+                                    (
+                                        lambda s2:
+                                            (s1 if (al_truthy(s1) and al_truthy(s2) and al_num_eq(s1, s2)) else 0)
+                                    )((pm.get(v2) if al_truthy(v2) else None))
+                            )((pm.get(v1) if al_truthy(v1) else None))
+                    )(xa_air_pwf_var(nth(2, args)))
+            )(xa_air_pwf_var(nth(1, args))) if (al_equal(op, "l.select") and (xa_list_len(args) >= 3)) else 0))))
+            return xa_air_ptw_cw_prov_insts(insts, al_wrap((i + 1)), n, ret_m, (map_put(pm, dn, sub) if ((sub > 0) and (not al_equal(pm.get(dn), sub))) else pm))
+
+# True when every incoming arg-list in `es` passes a var with exact provenance `want` at index `k`.
+# local
+def xa_air_ptw_cw_inc_all_sub_p(es, k: int, want: int, pm):
+    if (es is None):
+        return True
+    elif al_truthy((
+        lambda al:
+            (
+                lambda a:
+                    (
+                        lambda av:
+                            (al_equal(pm.get(av), want) if al_truthy(av) else None)
+                    )((xa_air_pwf_var(a) if al_truthy(a) else None))
+            )((nth(k, al) if (k < xa_list_len(al)) else None))
+    )(head(es))):
+        return xa_air_ptw_cw_inc_all_sub_p(tail(es), k, want, pm)
+    else:
+        return None
+
+# Helper seeding `val`-typed block params `ps` with `want` into `bpm`.
+# local
+def xa_air_ptw_cw_opt_seed_ps(ps, want: int, bpm):
+    if (ps is None):
+        return bpm
+    else:
+        p = head(ps)
+        return xa_air_ptw_cw_opt_seed_ps(tail(ps), want, (
+            map_put(bpm, xa_air_v_param_name(p), want)
+            if al_equal(str(xa_air_v_param_type(p)), "val")
+            else bpm
+        ))
+
+# Seed every non-entry, non-handler `val`-typed block parameter in `blks[bi..nb)` with `want` (optimistic GFP init).
+# local
+def xa_air_ptw_cw_opt_seed_bps(blks, bi: int, nb: int, want: int, inc_m, bpm):
+    if (bi >= nb):
+        return bpm
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = str(xa_air_blk_name(b))
+        ps = xa_air_blk_params(b)
+        ok = (
+            al_bool((bi > 0)) and
+            (
+                pairp(ps) and
+                (
+                    al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) and
+                    al_bool((not (inc_m.get(bn) is None)))
+                )
+            )
+        )
+        bpm1 = (xa_air_ptw_cw_opt_seed_ps(ps, want, bpm) if al_truthy(ok) else bpm)
+        return xa_air_ptw_cw_opt_seed_bps(blks, al_wrap((bi + 1)), nb, want, inc_m, bpm1)
+
+# Merge keys `ks` from `src` into `dst`.
+# local
+def xa_air_ptw_cw_merge_bpm(ks, src, dst):
+    if (ks is None):
+        return dst
+    else:
+        return xa_air_ptw_cw_merge_bpm(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
+
+# Evaluate instructions across all blocks `blks[bi..nb)` once starting from `pm`.
+# local
+def xa_air_ptw_cw_eval_blks(blks, bi: int, nb: int, ret_m, pm):
+    if (bi >= nb):
+        return pm
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
+        return xa_air_ptw_cw_eval_blks(blks, al_wrap((bi + 1)), nb, ret_m, xa_air_ptw_cw_prov_insts(insts, 0, xa_air_v_ninsts(insts), ret_m, pm))
+
+# Iterate `xa-air-ptw-cw-eval-blks` to fixed point (handles arbitrary non-RPO block ordering).
+# local
+def xa_air_ptw_cw_eval_fp(blks, nb: int, ret_m, pm, rem: int):
+    if (rem <= 0):
+        return pm
+    else:
+        pm1 = xa_air_ptw_cw_eval_blks(blks, 0, nb, ret_m, pm)
+        if al_num_eq(al_len(pm1), al_len(pm)):
+            return pm1
+        else:
+            return xa_air_ptw_cw_eval_fp(blks, nb, ret_m, pm1, al_wrap((rem - 1)))
+
+# Prune optimistic block params `ps` that have any incoming edge in `es` without exact provenance `want`.
+# local
+def xa_air_ptw_cw_prune_ps(ps, k: int, want: int, es, pm, old_bpm, acc):
+    if (ps is None):
+        return acc
+    else:
+        pn = xa_air_v_param_name(head(ps))
+        keep = (xa_air_ptw_cw_inc_all_sub_p(es, k, want, pm) if al_equal(old_bpm.get(pn), want) else None)
+        return xa_air_ptw_cw_prune_ps(tail(ps), al_wrap((k + 1)), want, es, pm, old_bpm, (map_put(acc, pn, want) if al_truthy(keep) else acc))
+
+# One optimistic GFP pruning pass over all block params in `blks[bi..nb)` (including entry backedges when present).
+# local
+def xa_air_ptw_cw_prune_bps(blks, bi: int, nb: int, want: int, inc_m, pm, old_bpm, new_bpm):
+    if (bi >= nb):
+        return new_bpm
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = str(xa_air_blk_name(b))
+        ps = xa_air_blk_params(b)
+        es = (
+            None
+            if ((ps is None) or al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))
+            else inc_m.get(bn)
+        )
+        nb1 = (xa_air_ptw_cw_keep_b0_ps(ps, want, old_bpm, new_bpm) if (al_num_eq(bi, 0) and (es is None)) else (new_bpm if (es is None) else xa_air_ptw_cw_prune_ps(ps, 0, want, es, pm, old_bpm, new_bpm)))
+        return xa_air_ptw_cw_prune_bps(blks, al_wrap((bi + 1)), nb, want, inc_m, pm, old_bpm, nb1)
+
+# Preserve entry block params already seeded in `old-bpm` when block 0 has no backedges.
+# local
+def xa_air_ptw_cw_keep_b0_ps(ps, want: int, old_bpm, acc):
+    if (ps is None):
+        return acc
+    else:
+        pn = xa_air_v_param_name(head(ps))
+        return xa_air_ptw_cw_keep_b0_ps(tail(ps), want, old_bpm, (map_put(acc, pn, want) if al_equal(old_bpm.get(pn), want) else acc))
+
+# Compute sound optimistic-GFP provenance map `pm` for `fn` on subtag `want` seeded with `pm0` (handles loop phis and b0 backedges).
+# local
+def xa_air_ptw_cw_fn_prov_sub(fn, want: int, ret_m, pm0, rem: int):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    inc_m = xa_air_r5_collect_inc_args(blks, 0, nb, {})
+    bpm0 = xa_air_ptw_cw_opt_seed_bps(blks, 0, nb, want, inc_m, pm0)
+    return xa_air_ptw_cw_fn_prov_sub_loop(blks, nb, want, inc_m, ret_m, bpm0, rem)
+
+# Iteration helper for optimistic-GFP block-param provenance on `want`; FAILS CLOSED (`(map)`) on budget exhaustion.
+# local
+def xa_air_ptw_cw_fn_prov_sub_loop(blks, nb: int, want: int, inc_m, ret_m, bpm, rem: int):
+    pm = xa_air_ptw_cw_eval_fp(blks, nb, ret_m, bpm, 8)
+    if al_num_eq(al_len(bpm), 0):
+        return pm
+    else:
+        bpm1 = xa_air_ptw_cw_prune_bps(blks, 0, nb, want, inc_m, pm, bpm, {})
+        if al_num_eq(al_len(bpm1), al_len(bpm)):
+            return pm
+        elif (rem <= 0):
+            return {}
+        else:
+            return xa_air_ptw_cw_fn_prov_sub_loop(blks, nb, want, inc_m, ret_m, bpm1, al_wrap((rem - 1)))
+
+# Compute combined provenance map across all candidate subtags `subs` for `fn` seeded with `pm0`.
+# local
+def xa_air_ptw_cw_fn_prov_subs(fn, subs, ret_m, pm0, acc):
+    if (subs is None):
+        return acc
+    else:
+        pm = xa_air_ptw_cw_fn_prov_sub(fn, head(subs), ret_m, pm0, 32)
+        return xa_air_ptw_cw_fn_prov_subs(fn, tail(subs), ret_m, pm0, xa_air_ptw_cw_merge_bpm(map_keys(pm), pm, acc))
+
+# Check whether EVERY `ret`/`tailcall` in `blks` returns exact provenance `want` (under `pm` and `ret-m`).
+# local
+def xa_air_ptw_cw_blks_ret_sub_p(blks, bi: int, nb: int, want: int, ret_m, pm):
+    if (bi >= nb):
+        return True
+    else:
+        tm = xa_air_blk_term(xa_air_v_blk_at(blks, bi))
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        if al_equal(top, "ret"):
+            v = (xa_air_pwf_var(head(targs)) if (pairp(targs) and (tail(targs) is None)) else None)
+            if (al_truthy(v) and al_equal(pm.get(v), want)):
+                return xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+            else:
+                return None
+        elif al_equal(top, "tailcall"):
+            cn = (
+                str(xa_air_v_op_arg1(head(targs)))
+                if (pairp(targs) and al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
+                else None
+            )
+            if (al_truthy(cn) and al_num_eq(xa_air_ptw_cw_call_sub(cn, tail(targs), ret_m, pm), want)):
+                return xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+            else:
+                return None
+        elif al_equal(top, "tailcall.rt"):
+            rtn = (xa_air_v_callee_name(targs) if pairp(targs) else None)
+            s0 = (xa_air_ptw_cw_rt_sub(rtn) if al_truthy(rtn) else 0)
+            ps = (xa_air_ptw_cw_pass0_sub(rtn) if al_truthy(rtn) else 0)
+            ok = (
+                True
+                if al_num_eq(s0, want)
+                else (
+                    (
+                        (
+                            (lambda v: (al_equal(pm.get(v), want) if al_truthy(v) else None))(xa_air_pwf_var(nth(1, targs)))
+                            if pairp(tail(targs))
+                            else None
+                        )
+                        if ((ps < 0) or al_num_eq(ps, want))
+                        else None
+                    )
+                    if (not al_num_eq(ps, 0))
+                    else None
+                )
+            )
+            if al_truthy(ok):
+                return xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+            else:
+                return None
+        elif (al_equal(top, "jump") or
+            al_equal(top, "br") or
+            al_equal(top, "switch") or
+            al_equal(top, "trap") or
+            al_equal(top, "unreachable")):
+            return xa_air_ptw_cw_blks_ret_sub_p(blks, al_wrap((bi + 1)), nb, want, ret_m, pm)
+        else:
+            return None
+
+# Infer initial candidate return provenance (`'const` or `'pass 0 sub`) for single-return functions in `fns` (GFP seed).
+# local
+def xa_air_ptw_cw_init_retm(fns, subs, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        blks = xa_air_fn_blocks(fn)
+        acc1 = (
+            xa_air_ptw_cw_init_retm_one(fn, nm, subs, acc)
+            if (al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1) and (al_len(blks) > 0))
+            else acc
+        )
+        return xa_air_ptw_cw_init_retm(tail(fns), subs, acc1)
+
+# Seed `ret-m` for one function `fn`: `'const` if it returns a fresh `sub` without param assumptions, else `'pass` on param 0.
+# local
+def xa_air_ptw_cw_init_retm_one(fn, nm, subs, acc):
+    if (subs is None):
+        return acc
+    else:
+        sub = head(subs)
+        ps = xa_air_blk_params(xa_air_v_blk_at(xa_air_fn_blocks(fn), 0))
+        p0 = (xa_air_v_param_name(head(ps)) if pairp(ps) else None)
+        pm_c = xa_air_ptw_cw_fn_prov_sub(fn, sub, map_put({}, nm, cons(sym("const"), sub)), {}, 32)
+        if al_truthy(xa_air_ptw_cw_blks_ret_sub_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)), sub, map_put({}, nm, cons(sym("const"), sub)), pm_c)):
+            return map_put(acc, nm, cons(sym("const"), sub))
+        elif (p0 is None):
+            return xa_air_ptw_cw_init_retm_one(fn, nm, tail(subs), acc)
+        else:
+            seed_m = map_put({}, nm, [sym("pass"), 0, sub])
+            pm_p = xa_air_ptw_cw_fn_prov_sub(fn, sub, seed_m, map_put({}, p0, sub), 32)
+            if al_truthy(xa_air_ptw_cw_blks_ret_sub_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)), sub, seed_m, pm_p)):
+                return map_put(acc, nm, [sym("pass"), 0, sub])
+            else:
+                return xa_air_ptw_cw_init_retm_one(fn, nm, tail(subs), acc)
+
+# Seed `ret-m` with tentative `'pass pidx sub` entries for all candidates in `cand-m` (and their `__pwf` twins) + single-ret helpers.
+# local
+def xa_air_ptw_cw_seed_retm(fns, cand_m, subs):
+    r0 = xa_air_ptw_cw_init_retm(fns, subs, {})
+    return xa_air_ptw_cw_seed_cand_retm(map_keys(cand_m), cand_m, r0)
+
+# Add tentative `(list 'pass pidx sub)` to `ret-m` for every candidate `<base>` and `<base>__pwf` not already `'const`.
+# local
+def xa_air_ptw_cw_seed_cand_retm(ks, cand_m, r):
+    if (ks is None):
+        return r
+    else:
+        bn = head(ks)
+        ci = cand_m.get(bn)
+        pwf_nm = nth(0, ci)
+        pidx = nth(1, ci)
+        sub = nth(2, ci)
+        pwf_pidx = nth(3, ci)
+        r1 = (r if (bn in r) else map_put(r, bn, [sym("pass"), pidx, sub]))
+        r2 = (r1 if (pwf_nm in r1) else map_put(r1, pwf_nm, [sym("pass"), pwf_pidx, sub]))
+        return xa_air_ptw_cw_seed_cand_retm(tail(ks), cand_m, r2)
+
+# One greatest-fixpoint pruning pass over `ret-m`, dropping entries whose function fails `xa-air-ptw-cw-blks-ret-sub-p`.
+# local
+def xa_air_ptw_cw_prune_retm(ks, fn_m, ret_m, acc):
+    if (ks is None):
+        return acc
+    else:
+        nm = head(ks)
+        ri = ret_m.get(nm)
+        fn = fn_m.get(nm)
+        blks = (None if (fn is None) else xa_air_fn_blocks(fn))
+        ok = (
+            (
+                (
+                    (
+                        lambda want:
+                            (
+                                lambda ps:
+                                    (
+                                        lambda pm0:
+                                            (
+                                                lambda pm:
+                                                    xa_air_ptw_cw_blks_ret_sub_p(blks, 0, al_len(blks), want, ret_m, pm)
+                                            )(xa_air_ptw_cw_fn_prov_sub(fn, want, ret_m, pm0, 32))
+                                    )((
+                                            {}
+                                            if al_eq(head(ri), sym("const"))
+                                            else (
+                                                lambda pidx:
+                                                    (map_put({}, xa_air_v_param_name(nth(pidx, ps)), want) if (pidx < xa_list_len(ps)) else {})
+                                            )(nth(1, ri))
+                                        ))
+                            )(xa_air_blk_params(xa_air_v_blk_at(blks, 0)))
+                    )((tail(ri) if al_eq(head(ri), sym("const")) else nth(2, ri)))
+                    if (al_len(blks) > 0)
+                    else None
+                )
+                if al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1)
+                else None
+            )
+            if (not (fn is None))
+            else None
+        )
+        return xa_air_ptw_cw_prune_retm(tail(ks), fn_m, ret_m, (map_put(acc, nm, ri) if al_truthy(ok) else acc))
+
+# Iterate greatest-fixpoint pruning on `ret-m` until stable; FAILS CLOSED (`(map)`) on budget exhaustion.
+# local
+def xa_air_ptw_cw_gfp_retm(fn_m, ret_m, rem: int):
+    if al_num_eq(al_len(ret_m), 0):
+        return ret_m
+    else:
+        r1 = xa_air_ptw_cw_prune_retm(map_keys(ret_m), fn_m, ret_m, {})
+        if al_num_eq(al_len(r1), al_len(ret_m)):
+            return r1
+        elif (rem <= 0):
+            return {}
+        else:
+            return xa_air_ptw_cw_gfp_retm(fn_m, r1, al_wrap((rem - 1)))
+
+# Check all direct `call`/`tailcall` sites in `fn` against `direct-m`, returning updated `bad-m` of disproved candidates.
+# local
+def xa_air_ptw_cw_check_calls_insts(insts, i: int, n: int, direct_m, pm, bad_m):
+    if (i >= n):
+        return bad_m
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = xa_air_pwf_op(ins)
+        args = xa_air_inst_args(ins)
+        bad1 = (
+            xa_air_ptw_cw_check_one_call(str(xa_air_v_op_arg1(head(args))), tail(args), direct_m, pm, bad_m)
+            if (al_equal(op, "call") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else bad_m
+        )
+        return xa_air_ptw_cw_check_calls_insts(insts, al_wrap((i + 1)), n, direct_m, pm, bad1)
+
+# Verify one direct call `(cn cargs...)` against `direct-m`; mark `cn` in `bad-m` if arg `pidx` lacks exact `sub`.
+# local
+def xa_air_ptw_cw_check_one_call(cn, cargs, direct_m, pm, bad_m):
+    ci = direct_m.get(cn)
+    if (ci is None):
+        return bad_m
+    else:
+        pidx = nth(1, ci)
+        want = nth(2, ci)
+        a = (nth(pidx, cargs) if (pidx < xa_list_len(cargs)) else None)
+        av = (xa_air_pwf_var(a) if al_truthy(a) else None)
+        if (al_truthy(av) and al_equal(pm.get(av), want)):
+            return bad_m
+        else:
+            return map_put(bad_m, cn, True)
+
+# Check all blocks of one caller `fn` against `direct-m` (skipping old wrapper `<base>` bodies whose calls die on collapse).
+# local
+def xa_air_ptw_cw_check_caller_blks(blks, bi: int, nb: int, direct_m, pm, bad_m):
+    if (bi >= nb):
+        return bad_m
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        insts = xa_air_blk_insts(b)
+        bad1 = xa_air_ptw_cw_check_calls_insts(insts, 0, xa_air_v_ninsts(insts), direct_m, pm, bad_m)
+        tm = xa_air_blk_term(b)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        bad2 = (
+            xa_air_ptw_cw_check_one_call(str(xa_air_v_op_arg1(head(targs))), tail(targs), direct_m, pm, bad1)
+            if (al_equal(top, "tailcall") and
+                pairp(targs) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
+            else bad1
+        )
+        return xa_air_ptw_cw_check_caller_blks(blks, al_wrap((bi + 1)), nb, direct_m, pm, bad2)
+
+# Build `pwf-nm -> base-nm` lookup map for `direct-m`.
+# local
+def xa_air_ptw_cw_pwf_to_base(ks, direct_m, acc):
+    if (ks is None):
+        return acc
+    else:
+        bn = head(ks)
+        return xa_air_ptw_cw_pwf_to_base(tail(ks), direct_m, map_put(acc, nth(0, direct_m.get(bn)), bn))
+
+# One greatest-fixpoint check pass over all callers in `fns`, returning `bad-m` of candidates with any unproven call site.
+# local
+def xa_air_ptw_cw_check_all_callers(fns, direct_m, pwf2b, ret_m, subs, bad_m):
+    if (fns is None):
+        return bad_m
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        if (nm in direct_m):
+            return xa_air_ptw_cw_check_all_callers(tail(fns), direct_m, pwf2b, ret_m, subs, bad_m)
+        else:
+            bn = pwf2b.get(nm)
+            ci = (direct_m.get(bn) if al_truthy(bn) else None)
+            blks = xa_air_fn_blocks(fn)
+            ps = (xa_air_blk_params(xa_air_v_blk_at(blks, 0)) if (al_len(blks) > 0) else None)
+            pm0 = (
+                map_put({}, xa_air_v_param_name(nth(nth(3, ci), ps)), nth(2, ci))
+                if (al_truthy(ci) and (nth(3, ci) < xa_list_len(ps)))
+                else {}
+            )
+            pm = xa_air_ptw_cw_fn_prov_subs(fn, subs, ret_m, pm0, {})
+            bad1 = xa_air_ptw_cw_check_caller_blks(blks, 0, al_len(blks), direct_m, pm, bad_m)
+            return xa_air_ptw_cw_check_all_callers(tail(fns), direct_m, pwf2b, ret_m, subs, bad1)
+
+# Drop keys in `bad-m` from `direct-m`.
+# local
+def xa_air_ptw_cw_drop_bad(ks, direct_m, bad_m, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return xa_air_ptw_cw_drop_bad(tail(ks), direct_m, bad_m, (acc if (k in bad_m) else map_put(acc, k, direct_m.get(k))))
+
+# Iterate greatest-fixpoint verification on `direct-m` until every surviving candidate is proven; FAILS CLOSED (`(map)`) on exhaustion.
+# local
+def xa_air_ptw_cw_gfp_direct(fns, direct_m, ret_m, subs, rem: int):
+    if al_num_eq(al_len(direct_m), 0):
+        return direct_m
+    else:
+        pwf2b = xa_air_ptw_cw_pwf_to_base(map_keys(direct_m), direct_m, {})
+        bad = xa_air_ptw_cw_check_all_callers(fns, direct_m, pwf2b, ret_m, subs, {})
+        if al_num_eq(al_len(bad), 0):
+            return direct_m
+        elif (rem <= 0):
+            return {}
+        else:
+            return xa_air_ptw_cw_gfp_direct(fns, xa_air_ptw_cw_drop_bad(map_keys(direct_m), direct_m, bad, {}), ret_m, subs, al_wrap((rem - 1)))
+
+# Collapse every verified `<base>` wrapper in `direct-m` to a single 1-block tailcall trampoline to `<base>__pwf`
+# (dropping `ptw_sb`/`ptw_tg`/`ptw_hd`/`ptw_ow` and the entire dead fallback body while keeping all names/labels intact).
+# local
+def xa_air_ptw_cw_collapse_one(fn):
+    blks = xa_air_fn_blocks(fn)
+    b0 = blks[0]
+    b4 = blks[4]
+    nb0 = xa_air_mk_blk(0, "ptw_go", xa_air_blk_params(b0), xa_air_blk_insts(b4), xa_air_blk_term(b4), None)
+    nblks = xa_air_list_to_vec([nb0])
+    nfn = xa_air_mk_fn(
+        xa_air_fn_name(fn),
+        xa_air_fn_params(fn),
+        xa_air_fn_rets(fn),
+        xa_air_fn_effects(fn),
+        xa_air_fn_caps(fn),
+        nblks,
+        {},
+        None,
+        {},
+        xa_air_fn_attrs(fn)
+    )
+    return xa_air_opt_rebuild_fn(nfn, nblks)
+
+# Apply 1-block `ptw_go` collapse to every verified wrapper in `direct-m` across `fns`.
+# local
+def xa_air_ptw_cw_apply(fns, direct_m, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        return xa_air_ptw_cw_apply(tail(fns), direct_m, cons((xa_air_ptw_cw_collapse_one(fn) if (xa_air_fn_name(fn) in direct_m) else fn), acc))
+
+# Collect unique candidate subtags from `cand-m`.
+# local
+def xa_air_ptw_cw_cand_subs(ks, cand_m, seen, acc):
+    if (ks is None):
+        return acc
+    else:
+        s = nth(2, cand_m.get(head(ks)))
+        if (s in seen):
+            return xa_air_ptw_cw_cand_subs(tail(ks), cand_m, seen, acc)
+        else:
+            return xa_air_ptw_cw_cand_subs(tail(ks), cand_m, map_put(seen, s, True), cons(s, acc))
+
+# Convert an optional list or map of exported names `exps` into a fast O(1) lookup map.
+# local
+def xa_air_ptw_cw_to_map(exps, acc):
+    if mapp(exps):
+        return exps
+    elif (exps is None):
+        return acc
+    else:
+        return xa_air_ptw_cw_to_map(tail(exps), map_put(acc, str(head(exps)), True))
+
+# Closed-world post-R4 pass: collapse provably writable single-param PTW wrapper/twin pairs in standalone `lmod`.
+def xa_air_ptw_collapse_cw_mod(lmod, exp_m, top_fn):
+    fns = xa_air_mod_funcs(lmod)
+    em = xa_air_ptw_cw_to_map(exp_m, {})
+    fn_m = xa_air_wproof_fn_map_add(fns, {})
+    c0 = xa_air_ptw_cw_collect_cands(fns, fn_m, em, top_fn, {})
+    if al_num_eq(al_len(c0), 0):
+        return lmod
+    else:
+        mod_data = xa_air_mod_data(lmod)
+        sr = xa_air_ptw_cw_scan_mod(fns, xa_air_ptw_cw_scan_atoms(mod_data, {}))
+        bclo_tbl = xa_air_rt_bclo_table()
+        br0 = (xa_air_rt_collect_fns_bclos(fns, bclo_tbl, {}, None) if al_truthy(head(sr)) else None)
+        br1 = (
+            xa_air_rt_scan_sexp_bclos(mod_data, bclo_tbl, head(br0), tail(br0))
+            if al_truthy(head(sr))
+            else None
+        )
+        if ((not al_truthy(head(sr))) or
+            (not al_truthy(xa_air_ptw_cw_esc_safe_p(map_keys(tail(sr)), bclo_tbl))) or
+            (not al_truthy(xa_air_ptw_cw_bclos_safe_p(tail(br1), bclo_tbl)))):
+            return lmod
+        else:
+            c1 = xa_air_ptw_cw_filter_esc(map_keys(c0), c0, tail(sr), {})
+            if al_num_eq(al_len(c1), 0):
+                return lmod
+            else:
+                subs = xa_air_ptw_cw_cand_subs(map_keys(c1), c1, {}, None)
+                ret0 = xa_air_ptw_cw_seed_retm(fns, c1, subs)
+                ret_m = xa_air_ptw_cw_gfp_retm(fn_m, ret0, 32)
+                direct_m = xa_air_ptw_cw_gfp_direct(fns, c1, ret_m, subs, 32)
+                if al_num_eq(al_len(direct_m), 0):
+                    return lmod
+                else:
+                    return xa_air_mk_mod(
+                        xa_air_mod_name(lmod),
+                        mod_data,
+                        xa_air_ptw_cw_apply(fns, direct_m, None),
+                        xa_air_mod_attrs(lmod)
+                    )
 

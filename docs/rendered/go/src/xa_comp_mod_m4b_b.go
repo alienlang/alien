@@ -596,7 +596,7 @@ func xaAirM4bStage1UserMtFpc(forms any, capsStr any, shk any, pure any, o2 any, 
 	lmod0 := nth(3, resPr)
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod0, cmod0b)
 	usesJitP := xaAirM4bModUsesJitP(lmod0, bcloRefs0)
-	lmod := func() any { if ((!alTruthy(usesJitP)) && (xaCmodSandboxP(cmod0b) == nil)) { return xaAirOptNoSb2Mod(lmod0) }; return lmod0 }()
+	lmod := func() any { if ((!alTruthy(usesJitP)) && (xaCmodSandboxP(cmod0b) == nil)) { return xaAirOptNoSb2Mod(func() any { if ((!alTruthy(xaCmodOutObjP(cmod0b))) && (!alTruthy(xaCmodLibModeP(cmod0b)))) { return xaAirPtwCollapseCwMod(lmod0, xaHostExportNamesFor(cmod0b), topFn) }; return lmod0 }()) }; return lmod0 }()
 	_verify := func() any { if alTruthy(verifyP) { return xaAirM4bVerifyUser(lmod) }; return true }()
 	return []any{topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0}
 }
@@ -2716,7 +2716,7 @@ func xaAirM4bFinishHmodChk(cmod0 any, topFn any, prof any, inlineP any, noInl an
 	bcloTbl := func() any { if (alTail(optRes) == nil) { return xaAirRtBcloTable() }; return alTail(optRes) }()
 	bcloRefs0 := xaAirM4bCollectBcloRefsTbl(lmod0b, cmod0b, bcloTbl)
 	usesJitP := xaAirM4bModUsesJitP(lmod0b, bcloRefs0)
-	lmod := func() any { if ((!alTruthy(usesJitP)) && (xaCmodSandboxP(cmod0b) == nil)) { return xaAirOptNoSb2Mod(lmod0b) }; return lmod0b }()
+	lmod := func() any { if ((!alTruthy(usesJitP)) && (xaCmodSandboxP(cmod0b) == nil)) { return xaAirOptNoSb2Mod(func() any { if ((prof == nil) && (!alTruthy(xaCmodOutObjP(cmod0b))) && (!alTruthy(xaCmodLibModeP(cmod0b)))) { return xaAirPtwCollapseCwMod(lmod0b, xaHostExportNamesFor(cmod0b), topFn) }; return lmod0b }()) }; return lmod0b }()
 	_verify := func() any { if alTruthy(verifyIr) { return xaAirM4bVerifyUser(lmod) }; return true }()
 	jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
 	s2 := xaAirM4bStage2RtOptsTbl(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP, bcloTbl)

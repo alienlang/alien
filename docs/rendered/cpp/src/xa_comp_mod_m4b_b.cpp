@@ -1122,7 +1122,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto lmod0 = al_nth(int64_t{3}, res_pr);
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod0, cmod0b);
   const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod0, bclo_refs0);
-  const auto lmod = al_if(((!al_truthy(uses_jit_p)) && al_is_null(xa_cmod_sandbox_p(cmod0b))), [&]() { return xa_air_opt_no_sb2_mod(lmod0); }, [&]() { return lmod0; });
+  const auto lmod = al_if(((!al_truthy(uses_jit_p)) && al_is_null(xa_cmod_sandbox_p(cmod0b))), [&]() { return xa_air_opt_no_sb2_mod(al_if(((!al_truthy(xa_cmod_out_obj_p(cmod0b))) && (!al_truthy(xa_cmod_lib_mode_p(cmod0b)))), [&]() { return xa_air_ptw_collapse_cw_mod(lmod0, xa_host_export_names_for(cmod0b), top_fn); }, [&]() { return lmod0; })); }, [&]() { return lmod0; });
   [[maybe_unused]] const auto _verify = al_if(al_truthy(verify_p), [&]() { return xa_air_m4b_verify_user(lmod); }, [&]() { return true; });
   return al_list(top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0);
 }
@@ -3608,7 +3608,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto bclo_tbl = al_if(al_is_null(al_tail(opt_res)), [&]() { return xa_air_rt_bclo_table(); }, [&]() { return al_tail(opt_res); });
   const auto bclo_refs0 = xa_air_m4b_collect_bclo_refs_tbl(lmod0b, cmod0b, bclo_tbl);
   const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod0b, bclo_refs0);
-  const auto lmod = al_if(((!al_truthy(uses_jit_p)) && al_is_null(xa_cmod_sandbox_p(cmod0b))), [&]() { return xa_air_opt_no_sb2_mod(lmod0b); }, [&]() { return lmod0b; });
+  const auto lmod = [&]() -> AlVal {
+    if ((!al_truthy(uses_jit_p)) && al_is_null(xa_cmod_sandbox_p(cmod0b))) {
+      return xa_air_opt_no_sb2_mod(
+        [&]() -> AlVal {
+          if (al_is_null(prof) &&
+            (!al_truthy(xa_cmod_out_obj_p(cmod0b))) &&
+            (!al_truthy(xa_cmod_lib_mode_p(cmod0b)))) {
+            return xa_air_ptw_collapse_cw_mod(lmod0b, xa_host_export_names_for(cmod0b), top_fn);
+          } else {
+            return lmod0b;
+          }
+        }()
+      );
+    } else {
+      return lmod0b;
+    }
+  }();
   [[maybe_unused]] const auto _verify = al_if(al_truthy(verify_ir), [&]() { return xa_air_m4b_verify_user(lmod); }, [&]() { return true; });
   const auto jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
   const auto s2 = xa_air_m4b_stage2_rt_opts_tbl(
