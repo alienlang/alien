@@ -791,6 +791,68 @@
         (cat "      (= (lo i64) (l.mul a (i 16777619)))\n"
              "      (= (pv val) (l.fix.word lo) (attr tag0 t)) (= (hv2 val) (h.const (i 0)))")))))
 
+;; Standalone AIR-L regression cases for `xa-air-l-r1w-sarmul-run`, bidirectional/commuted `l.mul`+`l.mulh` fusion,
+;; fresh `valtbl` rebuild after dropping `l.sar`/`l.add`, and post-`vsib-fold` R1 re-legalization.
+(def- r1w-mir-cases-sarmul () -> list
+  (list
+    (vec "r1_sarmul_rev_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_sm_rev (attrs target-independent)"
+        "  (func f_sm_rev ((x val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block b0 ((x val))"
+        "      (= (xb i64) (l.val.bits x)) (= (w i64) (l.shl xb (i 3)))"
+        "      (= (hi i64) (l.mulh w (i 3))) (= (sr i64) (l.sar w (i 3))) (= (lo i64) (l.mul sr (i 24)))"
+        "      (= (lov val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hiv i64) (l.shl hi (i 3))) (= (hvv val) (l.fix.word hiv) (attr tag0 t))"
+        "      (= (q val) (call.rt (sym rt_b_cons) lov hvv)) (ret q))))") "\n") t)
+    (vec "r1_sarmul_fwd_comm_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_sm_fcomm (attrs target-independent)"
+        "  (func f_sm_fcomm ((x val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block b0 ((x val))"
+        "      (= (xb i64) (l.val.bits x)) (= (w i64) (l.shl xb (i 3)))"
+        "      (= (sr i64) (l.sar w (i 3))) (= (lo i64) (l.mul sr (i 24))) (= (hi i64) (l.mulh (i 3) w))"
+        "      (= (lov val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hiv i64) (l.shl hi (i 3))) (= (hvv val) (l.fix.word hiv) (attr tag0 t))"
+        "      (= (q val) (call.rt (sym rt_b_cons) lov hvv)) (ret q))))") "\n") t)
+    (vec "r1_sarmul_hoist_rev_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_sm_hrev (attrs target-independent)"
+        "  (func f_sm_hrev ((x val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block b0 ((x val))"
+        "      (= (xb i64) (l.val.bits x)) (= (w i64) (l.shl xb (i 3)))"
+        "      (= (hi i64) (l.mulh w (i 3))) (= (k i64) (l.add (i 24) (i 0)))"
+        "      (= (sr i64) (l.sar w (i 3))) (= (lo i64) (l.mul sr k))"
+        "      (= (lov val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hiv i64) (l.shl hi (i 3))) (= (hvv val) (l.fix.word hiv) (attr tag0 t))"
+        "      (= (q val) (call.rt (sym rt_b_cons) lov hvv)) (ret q))))") "\n") t)
+    (vec "r1_sarmul_valtbl_shl3_no_mask" t
+      (string-join (list
+        "(air-module r1_sm_vt (attrs target-independent)"
+        "  (func f_sm_vt ((x val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block b0 ((x val))"
+        "      (= (xb i64) (l.val.bits x)) (= (w i64) (l.shl xb (i 3)))"
+        "      (= (sr i64) (l.sar w (i 3))) (= (m i64) (l.mul sr (i 24)))"
+        "      (= (sh i64) (l.shl m (i 3))) (= (sv val) (l.fix.word sh)) (ret sv))))") "\n"))
+    (vec "r1_vsib_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_vsib_mh (attrs target-independent)"
+        "  (func f_vsib_mh ((x val) (base val) (idx i64)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block b0 ((x val) (base val) (idx i64))"
+        "      (= (xb i64) (l.val.bits x)) (= (w i64) (l.shl xb (i 3)))"
+        "      (= (lo i64) (l.mul w (i 3))) (= (off i64) (l.add idx (i 16))) (= (hi i64) (l.mulh w (i 3)))"
+        "      (= (vv (v i64 2)) (v.load (type (v i64 2)) base off))"
+        "      (= (ve i64) (v.extract (type i64) vv (i 0)))"
+        "      (= (lov val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hv0 i64) (l.xor hi ve)) (= (hiv i64) (l.shl hv0 (i 3)))"
+        "      (= (hvv val) (l.fix.word hiv) (attr tag0 t))"
+        "      (= (q val) (call.rt (sym rt_b_cons) lov hvv)) (ret q))))") "\n") t)))
+
 ;; Privileged 1-fn AIR-L fixture with `(entry xfn_tc0_alias)` targeted by `(sym tc0_alias)` via `tc-op`
 ;; (`tailcall` or `tailcall.u`), containing only the single `tag0` `l.fix.word` so MIR mask count is 0 pre-fix and >= 1 post-fix.
 (def- r1w-alias-mir-src ((tc-op str)) -> str
@@ -1046,7 +1108,8 @@
                  0))
            (f3 (fx+ (test-r1w-mir-loop (r1w-mir-cases) comp irv dir 0)
                     (fx+ (test-r1w-mir-loop (r1w-mir-cases-extra) comp irv dir 0)
-                         (test-r1w-mir-loop (r1w-mir-cases-mulh) comp irv dir 0))))
+                         (fx+ (test-r1w-mir-loop (r1w-mir-cases-mulh) comp irv dir 0)
+                              (test-r1w-mir-loop (r1w-mir-cases-sarmul) comp irv dir 0)))))
            (f4 (fx+ (test-r1w-alias-one "tailcall" "r1_self_tailcall_xfn_alias" comp dir)
                     (test-r1w-alias-one "tailcall.u" "r1_self_tailcall_u_xfn_alias" comp dir))))
       (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
