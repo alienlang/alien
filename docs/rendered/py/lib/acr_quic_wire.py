@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 13 structs | 2 effectful]
+# [Alien pure view (python) | 155 fns, 13 structs | 2 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -71,20 +71,34 @@ def acr_quic_wire__be32(v: int) -> str:
 def acr_quic_wire__be64(v: int) -> str:
     return (acr_quic_wire__be32((v >> 32)) + acr_quic_wire__be32(v))
 
-# Read a big-endian 24-bit integer at offset i.
+# Read a big-endian 24-bit integer at offset i (returns 0 if out of range).
 def acr_quic_wire__rd24(s: str, i: int) -> int:
-    return (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
+    if ((i < 0) or (i > al_wrap((al_len(s) - 3)))):
+        return 0
+    else:
+        return (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
 
-# Read a big-endian 32-bit integer at offset i.
+# Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 def acr_quic_wire__rd32(s: str, i: int) -> int:
-    return (al_wrap((acr_quic_wire__rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
+    if ((i < 0) or (i > al_wrap((al_len(s) - 4)))):
+        return 0
+    else:
+        return (al_wrap((acr_quic_wire__rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
 
-# Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-def acr_quic_wire__be_int(s: str, i: int, end: int, acc: int) -> int:
+# Inner loop folding validated big-endian byte span s[i..end) into acc.
+# local
+def acr_quic_wire__be_int_loop(s: str, i: int, end: int, acc: int) -> int:
     if (i >= end):
         return acc
     else:
-        return acr_quic_wire__be_int(s, al_wrap((i + 1)), end, (al_wrap((acc << 8)) | al_at(s, i)))
+        return acr_quic_wire__be_int_loop(s, al_wrap((i + 1)), end, (al_wrap((acc << 8)) | al_at(s, i)))
+
+# Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0).
+def acr_quic_wire__be_int(s: str, i: int, end: int, acc: int) -> int:
+    if (i < 0):
+        return acc
+    else:
+        return acr_quic_wire__be_int_loop(s, i, acr_quic_wire__imin(end, al_len(s)), acc)
 
 # Accumulate n copies of byte b into chunk list acc.
 # local
@@ -115,10 +129,12 @@ def acr_quic_wire__xor_sb_loop(a: str, b: str, i: int, n: int, sb: Strbuf) -> st
     else:
         return acr_quic_wire__xor_sb_loop(a, b, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(a, i) ^ al_at(b, i))))
 
-# XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
+# XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks.
 def acr_quic_wire__xor_bytes(a: str, b: str) -> str:
-    n = al_len(a)
-    if al_num_eq(n, 1):
+    n = acr_quic_wire__imin(al_len(a), al_len(b))
+    if (n <= 0):
+        return ""
+    elif al_num_eq(n, 1):
         return bytes_byte((al_at(a, 0) ^ al_at(b, 0)))
     elif al_num_eq(n, 2):
         return (bytes_byte((al_at(a, 0) ^ al_at(b, 0))) + bytes_byte((al_at(a, 1) ^ al_at(b, 1))))
@@ -185,15 +201,20 @@ def acr_quic_wire__fx_sat_mul_pos(a: int, b: int) -> int:
 def acr_quic_wire__hex_nib(v: int) -> str:
     return bytes_byte((al_wrap((48 + v)) if (v < 10) else al_wrap((87 + v))))
 
-# Hex-encode s from the end so the chunk list comes out in order.
-def acr_quic_wire__hex_loop(s: str, i: int, acc: list[str]) -> str:
+# Inner loop hex-encoding s[0..i] from the end for validated i < len(s).
+# local
+def acr_quic_wire__hex_loop_go(s: str, i: int, acc: list[str]) -> str:
     if (i < 0):
         return bytes_concat(acc)
     else:
-        return acr_quic_wire__hex_loop(s, al_wrap((i - 1)), cons(
+        return acr_quic_wire__hex_loop_go(s, al_wrap((i - 1)), cons(
             acr_quic_wire__hex_nib((al_at(s, i) >> 4)),
             cons(acr_quic_wire__hex_nib((al_at(s, i) & 15)), acc)
         ))
+
+# Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order.
+def acr_quic_wire__hex_loop(s: str, i: int, acc: list[str]) -> str:
+    return acr_quic_wire__hex_loop_go(s, acr_quic_wire__imin(i, al_wrap((al_len(s) - 1))), acc)
 
 # Decode one hex digit to 0..15, or -1 when invalid.
 # local
@@ -260,26 +281,33 @@ def acr_quic_wire__vlq(v: int) -> str:
     else:
         return e
 
-# Encoded size announced by the two high bits of the first byte.
+# Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds).
 def acr_quic_wire__vlq_size_at(s: str, off: int) -> int:
-    return al_wrap((1 << ((al_at(s, off) >> 6) & 63)))
+    if ((off < 0) or (off >= al_len(s))):
+        return 0
+    else:
+        return al_wrap((1 << ((al_at(s, off) >> 6) & 63)))
 
-# True when a complete varint fits before end and its value stays within the fixnum ceiling.
+# True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 def acr_quic_wire__vlq_ok(s: str, off: int, end: int) -> bool:
+    lim = acr_quic_wire__imin(end, al_len(s))
     return (
         al_bool((off >= 0)) and
         (
-            al_bool((off < end)) and
+            al_bool((off < lim)) and
             (
-                al_bool((al_wrap((off + acr_quic_wire__vlq_size_at(s, off))) <= end)) and
+                al_bool((al_wrap((off + acr_quic_wire__vlq_size_at(s, off))) <= lim)) and
                 (al_bool((al_at(s, off) < 192)) or al_bool(((al_at(s, off) & 63) < 16)))
             )
         )
     )
 
-# Value of the varint at off (caller has checked vlq-ok).
+# Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 def acr_quic_wire__vlq_at(s: str, off: int) -> int:
-    return acr_quic_wire__be_int(s, al_wrap((off + 1)), al_wrap((off + acr_quic_wire__vlq_size_at(s, off))), (al_at(s, off) & 63))
+    if (not al_truthy(acr_quic_wire__vlq_ok(s, off, al_len(s)))):
+        return 0
+    else:
+        return acr_quic_wire__be_int(s, al_wrap((off + 1)), al_wrap((off + acr_quic_wire__vlq_size_at(s, off))), (al_at(s, off) & 63))
 
 # Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 def acr_quic_wire__vlq_decode(s: str, off: int) -> tuple[int, int] | None:
@@ -297,13 +325,15 @@ def acr_quic_wire__vlqs(s: str, off: int, end: int, n: int, acc: list[int]) -> t
     else:
         return None
 
-# Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
+# Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers).
 def acr_quic_wire__pn_bytes(pn: int, n: int) -> str:
-    if al_num_eq(n, 1):
+    if (n <= 0):
+        return ""
+    elif al_num_eq(n, 1):
         return bytes_byte((pn & 255))
     elif al_num_eq(n, 2):
         return (bytes_byte(((pn >> 8) & 255)) + bytes_byte((pn & 255)))
-    elif al_num_eq(n, 4):
+    elif (n >= 4):
         return acr_quic_wire__be32(pn)
     else:
         return al_sub(acr_quic_wire__be32(pn), al_wrap((4 - n)), 4)
@@ -321,31 +351,44 @@ def acr_quic_wire__enc_ack_ranges(prev_lo: int, rs: list[tuple[int, int]], acc: 
             acc
         ))
 
-# Encode an ACK frame (type 0x02) from descending ranges.
+# Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty).
 def acr_quic_wire__enc_ack(delay: int, rs: list[tuple[int, int]]) -> str:
-    hi = head(head(rs))
-    lo = tail(head(rs))
-    return (acr_quic_wire__b1(2) + acr_quic_wire__vlq(hi) + acr_quic_wire__vlq(delay) + acr_quic_wire__vlq(al_wrap((al_len(rs) - 1))) + acr_quic_wire__vlq(al_wrap((hi - lo))) + acr_quic_wire__enc_ack_ranges(lo, tail(rs), None))
+    if (rs is None):
+        return ""
+    else:
+        hi = head(head(rs))
+        lo = tail(head(rs))
+        return (acr_quic_wire__b1(2) + acr_quic_wire__vlq(hi) + acr_quic_wire__vlq(delay) + acr_quic_wire__vlq(al_wrap((al_len(rs) - 1))) + acr_quic_wire__vlq(al_wrap((hi - lo))) + acr_quic_wire__enc_ack_ranges(lo, tail(rs), None))
 
 # Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
 # received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
 def acr_quic_wire__max_stream_count() -> int:
     return 288230376151711744
 
-# Count a run of zero bytes (consecutive PADDING frames).
-def acr_quic_wire__zero_run(s: str, i: int, end: int) -> int:
-    if ((i < end) and al_num_eq(al_at(s, i), 0)):
-        return acr_quic_wire__zero_run(s, al_wrap((i + 1)), end)
+# Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s).
+# local
+def acr_quic_wire__zero_run_loop(s: str, i: int, lim: int) -> int:
+    if ((i < lim) and al_num_eq(al_at(s, i), 0)):
+        return acr_quic_wire__zero_run_loop(s, al_wrap((i + 1)), lim)
     else:
         return i
+
+# Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)).
+def acr_quic_wire__zero_run(s: str, i: int, end: int) -> int:
+    if (i < 0):
+        return i
+    else:
+        return acr_quic_wire__zero_run_loop(s, i, acr_quic_wire__imin(end, al_len(s)))
 
 # Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
 # 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
 def acr_quic_wire__stream_count_at(s: str, off: int, end: int) -> tuple[int, int] | None:
-    if al_truthy(acr_quic_wire__vlq_ok(s, off, end)):
+    lim = acr_quic_wire__imin(end, al_len(s))
+    if al_truthy(acr_quic_wire__vlq_ok(s, off, lim)):
         return cons(acr_quic_wire__vlq_at(s, off), al_wrap((off + acr_quic_wire__vlq_size_at(s, off))))
     elif ((off >= 0) and
-        (al_wrap((off + 8)) <= end) and
+        (off < lim) and
+        (8 <= al_wrap((lim - off))) and
         al_num_eq(al_at(s, off), 208) and
         al_num_eq(acr_quic_wire__zero_run(s, al_wrap((off + 1)), al_wrap((off + 8))), al_wrap((off + 8)))):
         return cons(acr_quic_wire__vlq_ceiling(), al_wrap((off + 8)))
@@ -372,27 +415,34 @@ def acr_quic_wire__dec_ack_ranges(s: str, p: int, end: int, n: int, prev_lo: int
                 else:
                     return acr_quic_wire__dec_ack_ranges(s, tail(r), end, al_wrap((n - 1)), al_wrap((hi - rl)), cons(cons(hi, al_wrap((hi - rl))), acc))
 
-# Decode a varint length followed by that many bytes as (bytes . next), or nil.
+# Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil.
 def acr_quic_wire__dec_lenbytes(s: str, p: int, end: int) -> tuple[str, int] | None:
-    if (not al_truthy(acr_quic_wire__vlq_ok(s, p, end))):
+    lim = acr_quic_wire__imin(end, al_len(s))
+    if (not al_truthy(acr_quic_wire__vlq_ok(s, p, lim))):
         return None
     else:
         n = acr_quic_wire__vlq_at(s, p)
         q = al_wrap((p + acr_quic_wire__vlq_size_at(s, p)))
-        if ((n < 0) or (n > al_wrap((end - q)))):
+        if ((n < 0) or (n > al_wrap((lim - q)))):
             return None
         else:
             return cons(al_sub(s, q, al_wrap((q + n))), al_wrap((q + n)))
 
-# Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
+# Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0).
 def acr_quic_wire__pn_nonce(iv: str, pn: int) -> str:
-    w1 = (bytes_u32_at(iv, 4) ^ acr_quic_wire__swap32((pn >> 32)))
-    w2 = (bytes_u32_at(iv, 8) ^ acr_quic_wire__swap32(pn))
-    return (al_sub(iv, 0, 4) + bytes_u32(w1) + bytes_u32(w2))
+    if ((not al_num_eq(al_len(iv), 12)) or (pn < 0)):
+        return ""
+    else:
+        w1 = (bytes_u32_at(iv, 4) ^ acr_quic_wire__swap32((pn >> 32)))
+        w2 = (bytes_u32_at(iv, 8) ^ acr_quic_wire__swap32(pn))
+        return (al_sub(iv, 0, 4) + bytes_u32(w1) + bytes_u32(w2))
 
-# ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+# ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B.
 def acr_quic_wire__hp_mask(hp: str, sample: str) -> str:
-    return al_sub((tls.chacha20_block(hp, bytes_u32_at(sample, 0), al_sub(sample, 4, 16))), 0, 5)
+    if ((not al_num_eq(al_len(hp), 32)) or (not al_num_eq(al_len(sample), 16))):
+        return ""
+    else:
+        return al_sub((tls.chacha20_block(hp, bytes_u32_at(sample, 0), al_sub(sample, 4, 16))), 0, 5)
 
 # Append zero bytes (PADDING frames) until payload has at least n bytes.
 def acr_quic_wire__pad_min(payload: str, n: int) -> str:
@@ -1628,7 +1678,11 @@ def acr_quic_wire__pn_window_add(rs: list[tuple[int, int]], floor: int, pn: int)
     gone = acr_quic_wire__drop_ranges(all, 32)
     return cons(
         acr_quic_wire__take_ranges(all, 32, None),
-        (floor if (gone is None) else acr_quic_wire__imax(floor, al_wrap((head(head(gone)) + 1))))
+        (
+            floor
+            if (gone is None)
+            else acr_quic_wire__imax(floor, acr_quic_wire__fx_sat_add(head(head(gone)), 1))
+        )
     )
 
 # True when pn was already received or lies below the replay floor.
@@ -1699,11 +1753,11 @@ def acr_quic_wire__parse_hdr_raw(s: str, short_dcid_len: int) -> AcrQuicWire__Hd
                             al_wrap((pnoff + plen))
                         )
 
-# Keys of map m whose value equals target.
+# Keys of map m whose value equals target (skips keys absent from m).
 def acr_quic_wire__map_keys_for[V](m: dict[str, V], ks: list[str], target: V, acc: list[str]) -> list[str]:
     if (ks is None):
         return acc
-    elif al_equal(m.get(head(ks)), target):
+    elif ((head(ks) in m) and al_equal(m.get(head(ks)), target)):
         return acr_quic_wire__map_keys_for(m, tail(ks), target, cons(head(ks), acc))
     else:
         return acr_quic_wire__map_keys_for(m, tail(ks), target, acc)
@@ -1757,24 +1811,25 @@ def acr_quic_wire__dec_ack_raw(s: str, p: int, end: int, ecn: bool) -> tuple[tup
 
 # Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
 def acr_quic_wire__dec_stream_raw(s: str, p: int, end: int, ft: int) -> tuple[tuple[tuple[int, int], tuple[str, bool]], int] | None:
-    if (not al_truthy(acr_quic_wire__vlq_ok(s, p, end))):
+    lim = acr_quic_wire__imin(end, al_len(s))
+    if (not al_truthy(acr_quic_wire__vlq_ok(s, p, lim))):
         return None
     else:
         sid = acr_quic_wire__vlq_at(s, p)
         p1 = al_wrap((p + acr_quic_wire__vlq_size_at(s, p)))
         has_off = al_bool(al_num_eq((ft & 4), 4))
         has_len = al_bool(al_num_eq((ft & 2), 2))
-        if (al_truthy(has_off) and (not al_truthy(acr_quic_wire__vlq_ok(s, p1, end)))):
+        if (al_truthy(has_off) and (not al_truthy(acr_quic_wire__vlq_ok(s, p1, lim)))):
             return None
         else:
             off = (acr_quic_wire__vlq_at(s, p1) if al_truthy(has_off) else 0)
             p2 = (al_wrap((p1 + acr_quic_wire__vlq_size_at(s, p1))) if al_truthy(has_off) else p1)
-            if (al_truthy(has_len) and (not al_truthy(acr_quic_wire__vlq_ok(s, p2, end)))):
+            if (al_truthy(has_len) and (not al_truthy(acr_quic_wire__vlq_ok(s, p2, lim)))):
                 return None
             else:
-                n = (acr_quic_wire__vlq_at(s, p2) if al_truthy(has_len) else al_wrap((end - p2)))
+                n = (acr_quic_wire__vlq_at(s, p2) if al_truthy(has_len) else al_wrap((lim - p2)))
                 p3 = (al_wrap((p2 + acr_quic_wire__vlq_size_at(s, p2))) if al_truthy(has_len) else p2)
-                if ((n < 0) or (n > al_wrap((end - p3))) or (off > al_wrap((acr_quic_wire__vlq_ceiling() - n)))):
+                if ((n < 0) or (n > al_wrap((lim - p3))) or (off > al_wrap((acr_quic_wire__vlq_ceiling() - n)))):
                     return None
                 else:
                     return cons(
@@ -1784,11 +1839,12 @@ def acr_quic_wire__dec_stream_raw(s: str, p: int, end: int, ft: int) -> tuple[tu
 
 # Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
 def acr_quic_wire__dec_close_raw(s: str, p: int, end: int, app: bool) -> tuple[tuple[tuple[int, int], str], int] | None:
-    r = acr_quic_wire__vlqs(s, p, end, (1 if al_truthy(app) else 2), None)
+    lim = acr_quic_wire__imin(end, al_len(s))
+    r = acr_quic_wire__vlqs(s, p, lim, (1 if al_truthy(app) else 2), None)
     if (r is None):
         return None
     else:
-        rs = acr_quic_wire__dec_lenbytes(s, tail(r), end)
+        rs = acr_quic_wire__dec_lenbytes(s, tail(r), lim)
         if (rs is None):
             return None
         else:
@@ -1797,8 +1853,9 @@ def acr_quic_wire__dec_close_raw(s: str, p: int, end: int, app: bool) -> tuple[t
 # Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
 # Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
 def acr_quic_wire__dec_new_cid_raw(s: str, p: int, end: int) -> tuple[tuple[int, int], tuple[tuple[str, str], int]] | None:
-    r = acr_quic_wire__vlqs(s, p, end, 2, None)
-    if ((r is None) or (tail(r) >= end)):
+    lim = acr_quic_wire__imin(end, al_len(s))
+    r = acr_quic_wire__vlqs(s, p, lim, 2, None)
+    if ((r is None) or (tail(r) >= lim)):
         return None
     else:
         seq = nth(0, head(r))
@@ -1808,19 +1865,21 @@ def acr_quic_wire__dec_new_cid_raw(s: str, p: int, end: int) -> tuple[tuple[int,
         c0 = al_wrap((q + 1))
         c1 = al_wrap((c0 + cl))
         nxt = al_wrap((c1 + 16))
-        if ((seq < 1) or (ret < 0) or (ret > seq) or (cl < 1) or (cl > 20) or (nxt > end)):
+        if ((seq < 1) or (ret < 0) or (ret > seq) or (cl < 1) or (cl > 20) or (nxt > lim)):
             return None
         else:
             return cons(cons(seq, ret), cons(cons(al_sub(s, c0, c1), al_sub(s, c1, nxt)), nxt))
 
-# Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+# Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates).
 def acr_quic_wire__stream_totals_map(m: dict[int, AcrQuicWire__QStream], ks: list[int], b: int, n: int, off: int) -> list[int]:
     if (ks is None):
         return [b, n, off]
+    elif (not (head(ks) in m)):
+        return acr_quic_wire__stream_totals_map(m, tail(ks), b, n, off)
     else:
         st = m.get(head(ks))
         ch = acr_quic_wire__qstream_rx_chunks(st)
-        return acr_quic_wire__stream_totals_map(m, tail(ks), al_wrap((b + acr_quic_wire__ck_bytes(ch))), al_wrap((n + acr_quic_wire__ck_count(ch))), al_wrap((off + acr_quic_wire__qstream_rx_off(st))))
+        return acr_quic_wire__stream_totals_map(m, tail(ks), acr_quic_wire__fx_sat_add(b, acr_quic_wire__ck_bytes(ch)), acr_quic_wire__fx_sat_add(n, acr_quic_wire__ck_count(ch)), acr_quic_wire__fx_sat_add(off, acr_quic_wire__qstream_rx_off(st)))
 
 # Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
 def acr_quic_wire__window_end(consumed: int, w: int) -> int:

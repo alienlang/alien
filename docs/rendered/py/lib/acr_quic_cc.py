@@ -65,9 +65,9 @@ def acr_quic_cc__path_clear(p: AcrQuicCc__QPath) -> AcrQuicCc__QPath:
     )
 
 # Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-# and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+# and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
 def acr_quic_cc__path_next_token(p: AcrQuicCc__QPath, ip: str, port: int) -> tuple[AcrQuicCc__QPath, str]:
-    n = al_wrap((acr_quic_cc__qpath_seq(p) + 1))
+    n = w.fx_sat_add(w.imax(0, acr_quic_cc__qpath_seq(p)), 1)
     cnt = (w.be32((n >> 32)) + w.be32(n))
     tok = al_sub((sha256((acr_quic_cc__qpath_secret(p) + cnt + ip + ":" + str(port)))), 0, 8)
     return cons(acr_quic_cc__qpath_with_seq(p, n), tok)
@@ -403,29 +403,39 @@ def acr_quic_cc__local_cids_loop(xs: list[AcrQuicCc__QLocalCid], acc: list[str])
 def acr_quic_cc__cids_local_list(cs: AcrQuicCc__QCids) -> list[str]:
     return acr_quic_cc__local_cids_loop(acr_quic_cc__qcids_local(cs), None)
 
-# Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
+# Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
 # local
-def acr_quic_cc__issue_local_loop(secret: str, seq: int, rem: int, loc: list[AcrQuicCc__QLocalCid], reg: list[str], out: list[tuple[int, tuple[str, str]]]) -> tuple[list[AcrQuicCc__QLocalCid], tuple[list[str], list[tuple[int, tuple[str, str]]]]]:
+def acr_quic_cc__issue_local_loop(secret: str, seq: int, rem: int, new_loc: list[AcrQuicCc__QLocalCid], reg: list[str], out: list[tuple[int, tuple[str, str]]]) -> tuple[list[AcrQuicCc__QLocalCid], tuple[list[str], list[tuple[int, tuple[str, str]]]]]:
     if (rem <= 0):
-        return cons(loc, cons(reg, reverse(out)))
+        return cons(reverse(new_loc), cons(reg, reverse(out)))
     else:
         cid = al_sub((sha256((secret + "cid-id:" + str(seq)))), 0, 8)
         tok = al_sub((sha256((secret + "cid-rst:" + str(seq)))), 0, 16)
-        return acr_quic_cc__issue_local_loop(secret, al_wrap((seq + 1)), al_wrap((rem - 1)), append(loc, [acr_quic_cc__make_qlocalcid(seq, cid)]), cons(cid, reg), cons(cons(seq, cons(cid, tok)), out))
+        loc1 = cons(acr_quic_cc__make_qlocalcid(seq, cid), new_loc)
+        reg1 = cons(cid, reg)
+        out1 = cons(cons(seq, cons(cid, tok)), out)
+        if (rem <= 1):
+            return cons(reverse(loc1), cons(reg1, reverse(out1)))
+        else:
+            return acr_quic_cc__issue_local_loop(secret, al_wrap((seq + 1)), al_wrap((rem - 1)), loc1, reg1, out1)
 
-# Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+# Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
 def acr_quic_cc__cids_issue_local(cs: AcrQuicCc__QCids, secret: str, count: int) -> tuple[AcrQuicCc__QCids, list[tuple[int, tuple[str, str]]]]:
-    if (count <= 0):
+    lmax = w.imax(0, acr_quic_cc__qcids_local_max(cs))
+    headroom = al_wrap((1152921504606846975 - lmax))
+    slot_room = al_wrap((64 - al_len(acr_quic_cc__qcids_local(cs))))
+    n = w.imin(w.imin(count, slot_room), headroom)
+    if (n <= 0):
         return cons(cs, None)
     else:
-        start = al_wrap((acr_quic_cc__qcids_local_max(cs) + 1))
-        r = acr_quic_cc__issue_local_loop(secret, start, count, acr_quic_cc__qcids_local(cs), acr_quic_cc__qcids_ep_reg(cs), None)
+        start = al_wrap((lmax + 1))
+        r = acr_quic_cc__issue_local_loop(secret, start, n, None, acr_quic_cc__qcids_ep_reg(cs), None)
         cs1 = acr_quic_cc__make_qcids(
             acr_quic_cc__qcids_active_seq(cs),
             acr_quic_cc__qcids_retire_hi(cs),
             acr_quic_cc__qcids_peer(cs),
-            head(r),
-            al_wrap((acr_quic_cc__qcids_local_max(cs) + count)),
+            append(acr_quic_cc__qcids_local(cs), head(r)),
+            al_wrap((lmax + n)),
             head(tail(r)),
             acr_quic_cc__qcids_ep_unreg(cs)
         )

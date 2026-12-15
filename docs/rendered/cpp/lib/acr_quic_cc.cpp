@@ -458,9 +458,9 @@ struct QCids;
 }
 
 /// Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-/// and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+/// and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
 [[nodiscard]] std::pair<QPath, std::string> path_next_token(QPath p, std::string ip, int64_t port) {
-  const auto n = al_fx_add(p.seq, int64_t{1});
+  const auto n = w::fx_sat_add(w::imax(int64_t{0}, p.seq), int64_t{1});
   const auto cnt = al_cat(w::be32(al_shr(n, int64_t{32})), w::be32(n));
   const auto tok = al_sub(al_sha256(al_cat(p.secret, cnt, ip, ":", al_str(port))), int64_t{0}, int64_t{8});
   return std::pair<QPath, std::string>{qpath_with_seq(p, n), tok};
@@ -811,38 +811,49 @@ template <typename F = AlVal>
   return local_cids_loop(cs.local, {});
 }
 
-/// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
+/// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
 // local
-[[nodiscard]] std::pair<std::vector<QLocalCid>, std::pair<std::vector<std::string>, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>>> issue_local_loop(std::string secret, int64_t seq, int64_t rem, std::vector<QLocalCid> loc, std::vector<std::string> reg, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>> out) {
+[[nodiscard]] std::pair<std::vector<QLocalCid>, std::pair<std::vector<std::string>, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>>> issue_local_loop(std::string secret, int64_t seq, int64_t rem, std::vector<QLocalCid> new_loc, std::vector<std::string> reg, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>> out) {
   if (rem <= int64_t{0}) {
-    return std::pair<std::vector<QLocalCid>, std::pair<std::vector<std::string>, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>>>{loc, al_cons(reg, al_reverse(out))};
+    return std::pair<std::vector<QLocalCid>, std::pair<std::vector<std::string>, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>>>{al_reverse(new_loc), al_cons(reg, al_reverse(out))};
   } else {
     const auto cid = al_sub(al_sha256(al_cat(secret, "cid-id:", al_str(seq))), int64_t{0}, int64_t{8});
     const auto tok = al_sub(al_sha256(al_cat(secret, "cid-rst:", al_str(seq))), int64_t{0}, int64_t{16});
-    return issue_local_loop(
-      secret,
-      al_fx_add(seq, int64_t{1}),
-      al_fx_sub(rem, int64_t{1}),
-      al_append(loc, al_list(make_qlocalcid(seq, cid))),
-      al_cons(cid, reg),
-      al_cons(al_cons(seq, al_cons(cid, tok)), out)
-    );
+    const auto loc1 = al_cons(make_qlocalcid(seq, cid), new_loc);
+    const auto reg1 = al_cons(cid, reg);
+    const auto out1 = al_cons(al_cons(seq, al_cons(cid, tok)), out);
+    if (rem <= int64_t{1}) {
+      return std::pair<std::vector<QLocalCid>, std::pair<std::vector<std::string>, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>>>{al_reverse(loc1), al_cons(reg1, al_reverse(out1))};
+    } else {
+      return issue_local_loop(
+        secret,
+        al_fx_add(seq, int64_t{1}),
+        al_fx_sub(rem, int64_t{1}),
+        loc1,
+        reg1,
+        out1
+      );
+    }
   }
 }
 
-/// Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+/// Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
 [[nodiscard]] std::pair<QCids, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>> cids_issue_local(QCids cs, std::string secret, int64_t count) {
-  if (count <= int64_t{0}) {
+  const auto lmax = w::imax(int64_t{0}, cs.local_max);
+  const auto headroom = al_fx_sub(int64_t{1152921504606846975LL}, lmax);
+  const auto slot_room = al_fx_sub(int64_t{64}, al_len(cs.local));
+  const auto n = w::imin(w::imin(count, slot_room), headroom);
+  if (n <= int64_t{0}) {
     return std::pair<QCids, std::vector<std::pair<int64_t, std::pair<std::string, std::string>>>>{cs, nullptr};
   } else {
-    const auto start = al_fx_add(cs.local_max, int64_t{1});
-    const auto r = issue_local_loop(secret, start, count, cs.local, cs.ep_reg, {});
+    const auto start = al_fx_add(lmax, int64_t{1});
+    const auto r = issue_local_loop(secret, start, n, {}, cs.ep_reg, {});
     const auto cs1 = make_qcids(
       cs.active_seq,
       cs.retire_hi,
       cs.peer,
-      al_head(r),
-      al_fx_add(cs.local_max, count),
+      al_append(cs.local, al_head(r)),
+      al_fx_add(lmax, n),
       al_head(al_tail(r)),
       cs.ep_unreg
     );

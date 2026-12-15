@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 152 fns, 13 structs | 2 effectful]
+// [Alien pure view (cpp) | 155 fns, 13 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -781,6 +781,7 @@ struct StreamRxRes;
 struct StreamResetRes;
 struct CreditRes;
 [[nodiscard]] std::string zeros_pos(int64_t n);
+[[nodiscard]] int64_t imin(int64_t a, int64_t b);
 [[nodiscard]] bool ranges_desc_loop(std::vector<std::pair<int64_t, int64_t>> rs, std::pair<int64_t, int64_t> prev);
 [[nodiscard]] int64_t pn_encode_len(int64_t pn, int64_t largest_acked);
 
@@ -818,22 +819,40 @@ struct CreditRes;
   return al_cat(be32(al_shr(v, int64_t{32})), be32(v));
 }
 
-/// Read a big-endian 24-bit integer at offset i.
+/// Read a big-endian 24-bit integer at offset i (returns 0 if out of range).
 [[nodiscard]] int64_t rd24(std::string s, int64_t i) {
-  return (al_shl(al_at(s, i), int64_t{16}) | (al_shl(al_at(s, al_fx_add(i, int64_t{1})), int64_t{8}) | al_at(s, al_fx_add(i, int64_t{2}))));
+  if ((i < int64_t{0}) || (i > al_fx_sub(al_len(s), int64_t{3}))) {
+    return int64_t{0};
+  } else {
+    return (al_shl(al_at(s, i), int64_t{16}) | (al_shl(al_at(s, al_fx_add(i, int64_t{1})), int64_t{8}) | al_at(s, al_fx_add(i, int64_t{2}))));
+  }
 }
 
-/// Read a big-endian 32-bit integer at offset i.
+/// Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 [[nodiscard]] int64_t rd32(std::string s, int64_t i) {
-  return (al_shl(rd24(s, i), int64_t{8}) | al_at(s, al_fx_add(i, int64_t{3})));
+  if ((i < int64_t{0}) || (i > al_fx_sub(al_len(s), int64_t{4}))) {
+    return int64_t{0};
+  } else {
+    return (al_shl(rd24(s, i), int64_t{8}) | al_at(s, al_fx_add(i, int64_t{3})));
+  }
 }
 
-/// Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-[[nodiscard]] int64_t be_int(std::string s, int64_t i, int64_t end, int64_t acc) {
+/// Inner loop folding validated big-endian byte span s[i..end) into acc.
+// local
+[[nodiscard]] int64_t be_int_loop(std::string s, int64_t i, int64_t end, int64_t acc) {
   if (i >= end) {
     return acc;
   } else {
-    return be_int(s, al_fx_add(i, int64_t{1}), end, (al_shl(acc, int64_t{8}) | al_at(s, i)));
+    return be_int_loop(s, al_fx_add(i, int64_t{1}), end, (al_shl(acc, int64_t{8}) | al_at(s, i)));
+  }
+}
+
+/// Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0).
+[[nodiscard]] int64_t be_int(std::string s, int64_t i, int64_t end, int64_t acc) {
+  if (i < int64_t{0}) {
+    return acc;
+  } else {
+    return be_int_loop(s, i, imin(end, al_len(s)), acc);
   }
 }
 
@@ -883,10 +902,12 @@ struct CreditRes;
   }
 }
 
-/// XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
+/// XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks.
 [[nodiscard]] std::string xor_bytes(std::string a, std::string b) {
-  const auto n = al_len(a);
-  if (n == int64_t{1}) {
+  const auto n = imin(al_len(a), al_len(b));
+  if (n <= int64_t{0}) {
+    return "";
+  } else if (n == int64_t{1}) {
     return al_bytes_byte((al_at_c<0>(a) ^ al_at_c<0>(b)));
   } else if (n == int64_t{2}) {
     return al_cat(al_bytes_byte((al_at_c<0>(a) ^ al_at_c<0>(b))), al_bytes_byte((al_at_c<1>(a) ^ al_at_c<1>(b))));
@@ -969,17 +990,23 @@ struct CreditRes;
   return al_bytes_byte(al_if((v < int64_t{10}), [&]() { return al_fx_add(int64_t{48}, v); }, [&]() { return al_fx_add(int64_t{87}, v); }));
 }
 
-/// Hex-encode s from the end so the chunk list comes out in order.
-[[nodiscard]] std::string hex_loop(std::string s, int64_t i, std::vector<std::string> acc) {
+/// Inner loop hex-encoding s[0..i] from the end for validated i < len(s).
+// local
+[[nodiscard]] std::string hex_loop_go(std::string s, int64_t i, std::vector<std::string> acc) {
   if (i < int64_t{0}) {
     return al_bytes_concat(acc);
   } else {
-    return hex_loop(
+    return hex_loop_go(
       s,
       al_fx_sub(i, int64_t{1}),
       al_cons(hex_nib(al_shr(al_at(s, i), int64_t{4})), al_cons(hex_nib((al_at(s, i) & int64_t{15})), acc))
     );
   }
+}
+
+/// Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order.
+[[nodiscard]] std::string hex_loop(std::string s, int64_t i, std::vector<std::string> acc) {
+  return hex_loop_go(s, imin(i, al_fx_sub(al_len(s), int64_t{1})), acc);
 }
 
 /// Decode one hex digit to 0..15, or -1 when invalid.
@@ -1061,27 +1088,36 @@ struct CreditRes;
   }
 }
 
-/// Encoded size announced by the two high bits of the first byte.
+/// Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds).
 [[nodiscard]] int64_t vlq_size_at(std::string s, int64_t off) {
-  return al_shl(int64_t{1}, al_shr(al_at(s, off), int64_t{6}));
+  if ((off < int64_t{0}) || (off >= al_len(s))) {
+    return int64_t{0};
+  } else {
+    return al_shl(int64_t{1}, al_shr(al_at(s, off), int64_t{6}));
+  }
 }
 
-/// True when a complete varint fits before end and its value stays within the fixnum ceiling.
+/// True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 [[nodiscard]] bool vlq_ok(std::string s, int64_t off, int64_t end) {
+  const auto lim = imin(end, al_len(s));
   return ((off >= int64_t{0}) &&
-    (off < end) &&
-    (al_fx_add(off, vlq_size_at(s, off)) <= end) &&
+    (off < lim) &&
+    (al_fx_add(off, vlq_size_at(s, off)) <= lim) &&
     ((al_at(s, off) < int64_t{192}) || ((al_at(s, off) & int64_t{63}) < int64_t{16})));
 }
 
-/// Value of the varint at off (caller has checked vlq-ok).
+/// Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 [[nodiscard]] int64_t vlq_at(std::string s, int64_t off) {
-  return be_int(
-    s,
-    al_fx_add(off, int64_t{1}),
-    al_fx_add(off, vlq_size_at(s, off)),
-    (al_at(s, off) & int64_t{63})
-  );
+  if (!(vlq_ok(s, off, al_len(s)))) {
+    return int64_t{0};
+  } else {
+    return be_int(
+      s,
+      al_fx_add(off, int64_t{1}),
+      al_fx_add(off, vlq_size_at(s, off)),
+      (al_at(s, off) & int64_t{63})
+    );
+  }
 }
 
 /// Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
@@ -1110,13 +1146,15 @@ struct CreditRes;
   }
 }
 
-/// Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
+/// Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers).
 [[nodiscard]] std::string pn_bytes(int64_t pn, int64_t n) {
-  if (n == int64_t{1}) {
+  if (n <= int64_t{0}) {
+    return "";
+  } else if (n == int64_t{1}) {
     return al_bytes_byte((pn & int64_t{255}));
   } else if (n == int64_t{2}) {
     return al_cat(al_bytes_byte((al_shr(pn, int64_t{8}) & int64_t{255})), al_bytes_byte((pn & int64_t{255})));
-  } else if (n == int64_t{4}) {
+  } else if (n >= int64_t{4}) {
     return be32(pn);
   } else {
     return al_sub(be32(pn), al_fx_sub(int64_t{4}, n), int64_t{4});
@@ -1139,11 +1177,15 @@ struct CreditRes;
   }
 }
 
-/// Encode an ACK frame (type 0x02) from descending ranges.
+/// Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty).
 [[nodiscard]] std::string enc_ack(int64_t delay, std::vector<std::pair<int64_t, int64_t>> rs) {
-  const auto hi = al_head(al_head(rs));
-  const auto lo = al_tail(al_head(rs));
-  return al_cat(b1(int64_t{2}), vlq(hi), vlq(delay), vlq(al_fx_sub(al_len(rs), int64_t{1})), vlq(al_fx_sub(hi, lo)), enc_ack_ranges(lo, al_tail(rs), {}));
+  if (al_list_empty(rs)) {
+    return "";
+  } else {
+    const auto hi = al_head(al_head(rs));
+    const auto lo = al_tail(al_head(rs));
+    return al_cat(b1(int64_t{2}), vlq(hi), vlq(delay), vlq(al_fx_sub(al_len(rs), int64_t{1})), vlq(al_fx_sub(hi, lo)), enc_ack_ranges(lo, al_tail(rs), {}));
+  }
 }
 
 /// Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
@@ -1152,22 +1194,34 @@ struct CreditRes;
   return int64_t{288230376151711744LL};
 }
 
-/// Count a run of zero bytes (consecutive PADDING frames).
-[[nodiscard]] int64_t zero_run(std::string s, int64_t i, int64_t end) {
-  if ((i < end) && (al_at(s, i) == int64_t{0})) {
-    return zero_run(s, al_fx_add(i, int64_t{1}), end);
+/// Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s).
+// local
+[[nodiscard]] int64_t zero_run_loop(std::string s, int64_t i, int64_t lim) {
+  if ((i < lim) && (al_at(s, i) == int64_t{0})) {
+    return zero_run_loop(s, al_fx_add(i, int64_t{1}), lim);
   } else {
     return i;
+  }
+}
+
+/// Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)).
+[[nodiscard]] int64_t zero_run(std::string s, int64_t i, int64_t end) {
+  if (i < int64_t{0}) {
+    return i;
+  } else {
+    return zero_run_loop(s, i, imin(end, al_len(s)));
   }
 }
 
 /// Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
 /// 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
 [[nodiscard]] std::optional<std::pair<int64_t, int64_t>> stream_count_at(std::string s, int64_t off, int64_t end) {
-  if (vlq_ok(s, off, end)) {
+  const auto lim = imin(end, al_len(s));
+  if (vlq_ok(s, off, lim)) {
     return al_cons(vlq_at(s, off), al_fx_add(off, vlq_size_at(s, off)));
   } else if ((off >= int64_t{0}) &&
-    (al_fx_add(off, int64_t{8}) <= end) &&
+    (off < lim) &&
+    (int64_t{8} <= al_fx_sub(lim, off)) &&
     (al_at(s, off) == int64_t{208}) &&
     (zero_run(s, al_fx_add(off, int64_t{1}), al_fx_add(off, int64_t{8})) == al_fx_add(off, int64_t{8}))) {
     return al_cons(vlq_ceiling(), al_fx_add(off, int64_t{8}));
@@ -1208,14 +1262,15 @@ struct CreditRes;
   }
 }
 
-/// Decode a varint length followed by that many bytes as (bytes . next), or nil.
+/// Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil.
 [[nodiscard]] std::optional<std::pair<std::string, int64_t>> dec_lenbytes(std::string s, int64_t p, int64_t end) {
-  if (!(vlq_ok(s, p, end))) {
+  const auto lim = imin(end, al_len(s));
+  if (!(vlq_ok(s, p, lim))) {
     return std::nullopt;
   } else {
     const auto n = vlq_at(s, p);
     const auto q = al_fx_add(p, vlq_size_at(s, p));
-    if ((n < int64_t{0}) || (n > al_fx_sub(end, q))) {
+    if ((n < int64_t{0}) || (n > al_fx_sub(lim, q))) {
       return std::nullopt;
     } else {
       return al_cons(al_sub(s, q, al_fx_add(q, n)), al_fx_add(q, n));
@@ -1223,20 +1278,28 @@ struct CreditRes;
   }
 }
 
-/// Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
+/// Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0).
 [[nodiscard]] std::string pn_nonce(std::string iv, int64_t pn) {
-  const auto w1 = (al_bytes_u32_at(iv, int64_t{4}) ^ swap32(al_shr(pn, int64_t{32})));
-  const auto w2 = (al_bytes_u32_at(iv, int64_t{8}) ^ swap32(pn));
-  return al_cat(al_sub(iv, int64_t{0}, int64_t{4}), al_bytes_u32(w1), al_bytes_u32(w2));
+  if ((!(al_len(iv) == int64_t{12})) || (pn < int64_t{0})) {
+    return "";
+  } else {
+    const auto w1 = (al_bytes_u32_at(iv, int64_t{4}) ^ swap32(al_shr(pn, int64_t{32})));
+    const auto w2 = (al_bytes_u32_at(iv, int64_t{8}) ^ swap32(pn));
+    return al_cat(al_sub(iv, int64_t{0}, int64_t{4}), al_bytes_u32(w1), al_bytes_u32(w2));
+  }
 }
 
-/// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+/// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B.
 [[nodiscard]] std::string hp_mask(std::string hp, std::string sample) {
-  return al_sub(tls::chacha20_block(
-    hp,
-    al_bytes_u32_at(sample, int64_t{0}),
-    al_sub(sample, int64_t{4}, int64_t{16})
-  ), int64_t{0}, int64_t{5});
+  if ((!(al_len(hp) == int64_t{32})) || (!(al_len(sample) == int64_t{16}))) {
+    return "";
+  } else {
+    return al_sub(tls::chacha20_block(
+      hp,
+      al_bytes_u32_at(sample, int64_t{0}),
+      al_sub(sample, int64_t{4}, int64_t{16})
+    ), int64_t{0}, int64_t{5});
+  }
 }
 
 /// Append zero bytes (PADDING frames) until payload has at least n bytes.
@@ -2600,7 +2663,7 @@ template <typename F = AlVal>
 [[nodiscard]] std::pair<std::vector<std::pair<int64_t, int64_t>>, int64_t> pn_window_add(std::vector<std::pair<int64_t, int64_t>> rs, int64_t floor, int64_t pn) {
   const auto all = ranges_add_loop(rs, pn, {});
   const auto gone = drop_ranges(all, int64_t{32});
-  return std::pair<std::vector<std::pair<int64_t, int64_t>>, int64_t>{take_ranges(all, int64_t{32}, {}), al_if(al_list_empty(gone), [&]() { return floor; }, [&]() { return imax(floor, al_fx_add(al_head(al_head(gone)), int64_t{1})); })};
+  return std::pair<std::vector<std::pair<int64_t, int64_t>>, int64_t>{take_ranges(all, int64_t{32}, {}), al_if(al_list_empty(gone), [&]() { return floor; }, [&]() { return imax(floor, fx_sat_add(al_head(al_head(gone)), int64_t{1})); })};
 }
 
 /// True when pn was already received or lies below the replay floor.
@@ -2670,12 +2733,12 @@ template <typename F = AlVal>
   }
 }
 
-/// Keys of map m whose value equals target.
+/// Keys of map m whose value equals target (skips keys absent from m).
 template <typename V = AlVal>
 [[nodiscard]] std::vector<std::string> map_keys_for(std::unordered_map<std::string, V> m, std::vector<std::string> ks, V target, std::vector<std::string> acc) {
   if (al_list_empty(ks)) {
     return acc;
-  } else if (al_equal(al_get(m, al_head(ks)), target)) {
+  } else if (al_has(m, al_head(ks)) && al_equal(al_get(m, al_head(ks)), target)) {
     return map_keys_for(m, al_tail(ks), target, al_cons(al_head(ks), acc));
   } else {
     return map_keys_for(m, al_tail(ks), target, acc);
@@ -2748,24 +2811,25 @@ template <typename V = AlVal>
 
 /// Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
 [[nodiscard]] std::optional<std::pair<std::pair<std::pair<int64_t, int64_t>, std::pair<std::string, bool>>, int64_t>> dec_stream_raw(std::string s, int64_t p, int64_t end, int64_t ft) {
-  if (!(vlq_ok(s, p, end))) {
+  const auto lim = imin(end, al_len(s));
+  if (!(vlq_ok(s, p, lim))) {
     return std::nullopt;
   } else {
     const auto sid = vlq_at(s, p);
     const auto p1 = al_fx_add(p, vlq_size_at(s, p));
     const auto has_off = ((ft & int64_t{4}) == int64_t{4});
     const auto has_len = ((ft & int64_t{2}) == int64_t{2});
-    if (al_truthy(has_off) && (!(vlq_ok(s, p1, end)))) {
+    if (al_truthy(has_off) && (!(vlq_ok(s, p1, lim)))) {
       return std::nullopt;
     } else {
       const auto off = al_if(al_truthy(has_off), [&]() { return vlq_at(s, p1); }, [&]() { return int64_t{0}; });
       const auto p2 = al_if(al_truthy(has_off), [&]() { return al_fx_add(p1, vlq_size_at(s, p1)); }, [&]() { return p1; });
-      if (al_truthy(has_len) && (!(vlq_ok(s, p2, end)))) {
+      if (al_truthy(has_len) && (!(vlq_ok(s, p2, lim)))) {
         return std::nullopt;
       } else {
-        const auto n = al_if(al_truthy(has_len), [&]() { return vlq_at(s, p2); }, [&]() { return al_fx_sub(end, p2); });
+        const auto n = al_if(al_truthy(has_len), [&]() { return vlq_at(s, p2); }, [&]() { return al_fx_sub(lim, p2); });
         const auto p3 = al_if(al_truthy(has_len), [&]() { return al_fx_add(p2, vlq_size_at(s, p2)); }, [&]() { return p2; });
-        if ((n < int64_t{0}) || (n > al_fx_sub(end, p3)) || (off > al_fx_sub(vlq_ceiling(), n))) {
+        if ((n < int64_t{0}) || (n > al_fx_sub(lim, p3)) || (off > al_fx_sub(vlq_ceiling(), n))) {
           return std::nullopt;
         } else {
           return al_cons(al_cons(al_cons(sid, off), al_cons(al_sub(s, p3, al_fx_add(p3, n)), ((ft & int64_t{1}) == int64_t{1}))), al_fx_add(p3, n));
@@ -2777,11 +2841,12 @@ template <typename V = AlVal>
 
 /// Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
 [[nodiscard]] std::optional<std::pair<std::pair<std::pair<int64_t, int64_t>, std::string>, int64_t>> dec_close_raw(std::string s, int64_t p, int64_t end, bool app) {
-  const auto r = vlqs(s, p, end, (app ? int64_t{1} : int64_t{2}), {});
+  const auto lim = imin(end, al_len(s));
+  const auto r = vlqs(s, p, lim, (app ? int64_t{1} : int64_t{2}), {});
   if (al_is_null(r)) {
     return std::nullopt;
   } else {
-    const auto rs = dec_lenbytes(s, al_tail(r), end);
+    const auto rs = dec_lenbytes(s, al_tail(r), lim);
     if (al_is_null(rs)) {
       return std::nullopt;
     } else {
@@ -2793,8 +2858,9 @@ template <typename V = AlVal>
 /// Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
 /// Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
 [[nodiscard]] std::optional<std::pair<std::pair<int64_t, int64_t>, std::pair<std::pair<std::string, std::string>, int64_t>>> dec_new_cid_raw(std::string s, int64_t p, int64_t end) {
-  const auto r = vlqs(s, p, end, int64_t{2}, {});
-  if (al_is_null(r) || (al_tail(r) >= end)) {
+  const auto lim = imin(end, al_len(s));
+  const auto r = vlqs(s, p, lim, int64_t{2}, {});
+  if (al_is_null(r) || (al_tail(r) >= lim)) {
     return std::nullopt;
   } else {
     const auto seq = al_nth(int64_t{0}, al_head(r));
@@ -2809,7 +2875,7 @@ template <typename V = AlVal>
       (ret > seq) ||
       (cl < int64_t{1}) ||
       (cl > int64_t{20}) ||
-      (nxt > end)) {
+      (nxt > lim)) {
       return std::nullopt;
     } else {
       return al_cons(al_cons(seq, ret), al_cons(al_cons(al_sub(s, c0, c1), al_sub(s, c1, nxt)), nxt));
@@ -2817,19 +2883,21 @@ template <typename V = AlVal>
   }
 }
 
-/// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+/// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates).
 [[nodiscard]] std::vector<int64_t> stream_totals_map(std::unordered_map<int64_t, QStream> m, std::vector<int64_t> ks, int64_t b, int64_t n, int64_t off) {
   if (al_list_empty(ks)) {
     return std::vector<int64_t>{b, n, off};
+  } else if (!(al_has(m, al_head(ks)))) {
+    return stream_totals_map(m, al_tail(ks), b, n, off);
   } else {
     const auto st = al_get(m, al_head(ks));
     const auto ch = st.rx_chunks;
     return stream_totals_map(
       m,
       al_tail(ks),
-      al_fx_add(b, ck_bytes(ch)),
-      al_fx_add(n, ck_count(ch)),
-      al_fx_add(off, st.rx_off)
+      fx_sat_add(b, ck_bytes(ch)),
+      fx_sat_add(n, ck_count(ch)),
+      fx_sat_add(off, st.rx_off)
     );
   }
 }
