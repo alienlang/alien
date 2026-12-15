@@ -339,9 +339,10 @@
                                            (sub "0123456789abcdef" (fxand c 15) (fx+ (fxand c 15) 1)))
                                       acc)))))
 
-  ;; "%!.20e" text of a non-zero double: 21 significant digits, trailing zeros trimmed ("Inf" for infinity).
+  ;; "%!.20e" text of a non-zero double: 21 significant digits, trailing zeros trimmed ("NaN"/"Inf" for non-finite).
   (def real-text-e20 ((r f64)) -> str
     (cond
+      ((nan-p r) "NaN")
       ((f64< r 0.0) (cat "-" (real-text-e20 (f64* r -1.0))))
       ((not (f64< r (f64-inf))) "Inf")
       (t
