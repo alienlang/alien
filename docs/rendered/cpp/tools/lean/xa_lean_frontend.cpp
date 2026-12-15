@@ -1441,6 +1441,13 @@ template <typename A = AlVal>
       al_equal(s, "ffi-write-f64-vec") ||
       al_equal(s, "ffi-read-i64-vec") ||
       al_equal(s, "ffi-write-i64-vec") ||
+      al_equal(s, "ffi-read-i32-vec") ||
+      al_equal(s, "ffi-read-i32-vec-into!") ||
+      al_equal(s, "ffi-write-i32-vec") ||
+      al_equal(s, "ffi-read-bytes-into!") ||
+      al_equal(s, "ffi-crc32c") ||
+      al_equal(s, "ffi-xxh64") ||
+      al_equal(s, "ffi-find-byte") ||
       al_equal(s, "ffi-alloc-buf") ||
       al_equal(s, "ffi-free-buf") ||
       al_equal(s, "ffi-state-get") ||

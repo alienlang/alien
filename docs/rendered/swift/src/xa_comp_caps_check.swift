@@ -952,7 +952,7 @@ func xaUqFreshProdType(_ hn: Any?, _ argc: Any?) -> Any? {
         (argc == 2 && (xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")) != nil)) {
         return "f32-vec"
     } else if ((argc == 1 && hn == "i32-vec-from-list") ||
-        (argc == 2 && (xaStrIn(hn, "i32-vec-make", "i32-vec-add")) != nil)) {
+        (argc == 2 && (xaStrIn(hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")) != nil)) {
         return "i32-vec"
     } else if ((argc == 1 && hn == "u8-vec-from-list") ||
         (argc == 2 && (xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")) != nil)) {
@@ -1115,7 +1115,7 @@ func xaUqUpdResultBase(_ hn: Any?, _ vbase: Any?) -> Any? {
         return "f64-vec"
     } else if hn == "f32-vec-set" {
         return "f32-vec"
-    } else if hn == "i32-vec-set" {
+    } else if (hn == "i32-vec-set" || hn == "ffi-read-i32-vec-into!") {
         return "i32-vec"
     } else if (xaStrIn(
         hn,
@@ -1125,7 +1125,8 @@ func xaUqUpdResultBase(_ hn: Any?, _ vbase: Any?) -> Any? {
         "u8-vec-set-u56",
         "u8-vec-copy-str",
         "u8-vec-copy-str-2d",
-        "u8-vec-fill"
+        "u8-vec-fill",
+        "ffi-read-bytes-into!"
     )) != nil {
         return "u8-vec"
     } else if hn == "vec-set" {
@@ -1157,7 +1158,9 @@ func xaUqUpdTargetIdx(_ hn: Any?, _ argc: Any?) -> Any? {
                 hn == "u8-vec-set-u56" ||
                 hn == "u8-vec-copy-str" ||
                 hn == "map-put" ||
-                hn == "ffi-read-f64-vec-into!")) ||
+                hn == "ffi-read-f64-vec-into!" ||
+                hn == "ffi-read-bytes-into!" ||
+                hn == "ffi-read-i32-vec-into!")) ||
         (argc == 4 && hn == "u8-vec-fill") ||
         (argc == 5 && hn == "u8-vec-copy-str-2d") ||
         (argc == 2 && (hn == "map-del" || hn == "del"))) {
@@ -1775,7 +1778,16 @@ func xaUqEvalCall(_ hn: Any?, _ args: Any?, _ borrowP: Any?, _ env: Any?, _ dead
                     } else if ((argc == 1 && xaUqRo1argP(bhn) != nil) ||
                         (argc == 2 && xaUqRo2argP(bhn) != nil) ||
                         (argc == 3 &&
-                            (xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")) != nil) ||
+                            (xaStrIn(
+                                bhn,
+                                "u8-vec-find",
+                                "__xa_raw_f64_struct_p",
+                                "__xa_raw_i64_struct_p",
+                                "ffi-write-bytes",
+                                "ffi-write-f64-vec",
+                                "ffi-write-i64-vec",
+                                "ffi-write-i32-vec"
+                            )) != nil) ||
                         (argc == 4 &&
                             (xaStrIn(
                                 bhn,

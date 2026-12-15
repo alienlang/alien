@@ -10056,6 +10056,7 @@ func xaBeWasmRefineCapsRaw(caps0 any, visited any, bodyM any, td any, bcloTbl an
 			"rt_b_i32_vec_filter_sel",
 			"rt_b_i32_vec_pack_cond",
 			"rt_b_i32_vec_add",
+			"rt_ffi_read_i32_vec",
 		},
 		visited,
 	)

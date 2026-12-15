@@ -934,7 +934,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           } else if (al_equal(rt_name, "rt_b_map_put") ||
             al_equal(rt_name, "rt_b_vec_set") ||
             al_equal(rt_name, "rt_slice_chk") ||
-            al_equal(rt_name, "rt_crc32c_hw")) {
+            al_equal(rt_name, "rt_crc32c_hw") ||
+            al_equal(rt_name, "rt_ffi_xxh64")) {
             return int64_t{3};
           } else if (al_equal(rt_name, "rt_alloc_clo")) {
             return int64_t{4};
@@ -969,7 +970,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_pmap_vec") ||
             al_equal(rt_name, "rt_b_slice_eq") ||
             al_equal(rt_name, "rt_b_sys_exec") ||
-            al_equal(rt_name, "rt_equal_bool")) {
+            al_equal(rt_name, "rt_equal_bool") ||
+            al_equal(rt_name, "rt_ffi_crc32c")) {
             return int64_t{2};
           } else if (al_equal(rt_name, "rt_b_map_fold") || al_equal(rt_name, "rt_ryu_format")) {
             return int64_t{3};
@@ -1088,6 +1090,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_u8_vec_find") ||
             al_equal(rt_name, "rt_b_xa_jit_call")) {
             return int64_t{3};
+          } else if (al_equal(rt_name, "rt_ffi_find_byte")) {
+            return int64_t{4};
           } else {
             return int64_t{-1};
           }
@@ -1175,7 +1179,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_jit_invoke_tramp")) {
           return int64_t{7};
-        } else if (al_equal(rt_name, "rt_b_f64_vec_axpy_u")) {
+        } else if (al_equal(rt_name, "rt_b_f64_vec_axpy_u") || al_equal(rt_name, "rt_ffi_read_i32_vec")) {
           return int64_t{2};
         } else {
           return int64_t{-1};
@@ -1201,6 +1205,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_equal(rt_name, "rt_b_bytes_patch_u32") ||
           al_equal(rt_name, "rt_b_map_get_str_sub") ||
           al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") ||
+          al_equal(rt_name, "rt_ffi_write_i32_vec") ||
           al_equal(rt_name, "rt_sha1_blocks_shani")) {
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_map_get_str_range")) {
@@ -1235,7 +1240,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return int64_t{1};
         } else if (al_equal(rt_name, "rt_fbip_f64_vec_axpy_u")) {
           return int64_t{2};
-        } else if (al_equal(rt_name, "rt_sha256_blocks_shani")) {
+        } else if (al_equal(rt_name, "rt_sha256_blocks_shani") || al_equal(rt_name, "rt_ffi_read_bytes_into")) {
           return int64_t{3};
         } else {
           return int64_t{-1};
@@ -1255,6 +1260,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       {
         if (al_equal(rt_name, "rt_arena_unwind_to_depth")) {
           return int64_t{2};
+        } else if (al_equal(rt_name, "rt_ffi_read_i32_vec_into")) {
+          return int64_t{3};
         } else {
           return int64_t{-1};
         }
@@ -1269,7 +1276,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
       case int64_t{27}:
       {
-        if (al_equal(rt_name, "rt_b_unix_read_line_bounded")) {
+        if (al_equal(rt_name, "rt_b_unix_read_line_bounded") ||
+          al_equal(rt_name, "rt_fbip_ffi_read_bytes_into")) {
           return int64_t{3};
         } else {
           return int64_t{-1};
@@ -1279,6 +1287,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       {
         if (al_equal(rt_name, "rt_b_bytes_find_html_special")) {
           return int64_t{2};
+        } else {
+          return int64_t{-1};
+        }
+      }
+      case int64_t{29}:
+      {
+        if (al_equal(rt_name, "rt_fbip_ffi_read_i32_vec_into")) {
+          return int64_t{3};
         } else {
           return int64_t{-1};
         }

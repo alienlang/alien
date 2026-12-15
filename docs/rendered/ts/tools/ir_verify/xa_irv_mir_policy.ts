@@ -849,7 +849,10 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
             al_equal(lbl, "rt_ffi_cleanup_unwind") ||
             (
               al_equal(lbl, "rt_ffi_clear_last_err") ||
-              (al_equal(lbl, "rt_ffi_copy_at") || al_equal(lbl, "rt_ffi_cstr_to_val"))
+              (
+                al_equal(lbl, "rt_ffi_copy_at") ||
+                (al_equal(lbl, "rt_ffi_crc32c") || al_equal(lbl, "rt_ffi_cstr_to_val"))
+              )
             )
           )
         );
@@ -866,7 +869,10 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
             al_equal(lbl, "rt_ffi_f64_dot_ptr") ||
             (
               al_equal(lbl, "rt_ffi_f64_dot_ptr_u") ||
-              (al_equal(lbl, "rt_ffi_find_json_special") || al_equal(lbl, "rt_ffi_free_buf"))
+              (
+                al_equal(lbl, "rt_ffi_find_byte") ||
+                (al_equal(lbl, "rt_ffi_find_json_special") || al_equal(lbl, "rt_ffi_free_buf"))
+              )
             )
           )
         );
@@ -923,36 +929,45 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
         return (
           al_equal(lbl, "rt_ffi_read_bytes") ||
           (
-            al_equal(lbl, "rt_ffi_read_cstr") ||
+            al_equal(lbl, "rt_ffi_read_bytes_into") ||
             (
-              al_equal(lbl, "rt_ffi_read_f32") ||
+              al_equal(lbl, "rt_ffi_read_cstr") ||
               (
-                al_equal(lbl, "rt_ffi_read_f64") ||
+                al_equal(lbl, "rt_ffi_read_f32") ||
                 (
-                  al_equal(lbl, "rt_ffi_read_f64_vec") ||
+                  al_equal(lbl, "rt_ffi_read_f64") ||
                   (
-                    al_equal(lbl, "rt_ffi_read_f64_vec_into") ||
+                    al_equal(lbl, "rt_ffi_read_f64_vec") ||
                     (
-                      al_equal(lbl, "rt_ffi_read_i32") ||
+                      al_equal(lbl, "rt_ffi_read_f64_vec_into") ||
                       (
-                        al_equal(lbl, "rt_ffi_read_i64") ||
+                        al_equal(lbl, "rt_ffi_read_i32") ||
                         (
-                          al_equal(lbl, "rt_ffi_read_i64_fx") ||
+                          al_equal(lbl, "rt_ffi_read_i32_vec") ||
                           (
-                            al_equal(lbl, "rt_ffi_read_i64_vec") ||
+                            al_equal(lbl, "rt_ffi_read_i32_vec_into") ||
                             (
-                              al_equal(lbl, "rt_ffi_read_leb128_to") ||
+                              al_equal(lbl, "rt_ffi_read_i64") ||
                               (
-                                al_equal(lbl, "rt_ffi_read_str") ||
+                                al_equal(lbl, "rt_ffi_read_i64_fx") ||
                                 (
-                                  al_equal(lbl, "rt_ffi_read_u32") ||
+                                  al_equal(lbl, "rt_ffi_read_i64_vec") ||
                                   (
-                                    al_equal(lbl, "rt_ffi_read_u32_be") ||
+                                    al_equal(lbl, "rt_ffi_read_leb128_to") ||
                                     (
-                                      al_equal(lbl, "rt_ffi_read_u64_be") ||
+                                      al_equal(lbl, "rt_ffi_read_str") ||
                                       (
-                                        al_equal(lbl, "rt_ffi_read_u8") ||
-                                        (al_equal(lbl, "rt_ffi_read_zigzag_array") || al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                        al_equal(lbl, "rt_ffi_read_u32") ||
+                                        (
+                                          al_equal(lbl, "rt_ffi_read_u32_be") ||
+                                          (
+                                            al_equal(lbl, "rt_ffi_read_u64_be") ||
+                                            (
+                                              al_equal(lbl, "rt_ffi_read_u8") ||
+                                              (al_equal(lbl, "rt_ffi_read_zigzag_array") || al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                            )
+                                          )
+                                        )
                                       )
                                     )
                                   )
@@ -1031,22 +1046,25 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
                 (
                   al_equal(lbl, "rt_ffi_write_i32") ||
                   (
-                    al_equal(lbl, "rt_ffi_write_i64") ||
+                    al_equal(lbl, "rt_ffi_write_i32_vec") ||
                     (
-                      al_equal(lbl, "rt_ffi_write_i64_dec") ||
+                      al_equal(lbl, "rt_ffi_write_i64") ||
                       (
-                        al_equal(lbl, "rt_ffi_write_i64_vec") ||
+                        al_equal(lbl, "rt_ffi_write_i64_dec") ||
                         (
-                          al_equal(lbl, "rt_ffi_write_leb128") ||
+                          al_equal(lbl, "rt_ffi_write_i64_vec") ||
                           (
-                            al_equal(lbl, "rt_ffi_write_u32_be") ||
+                            al_equal(lbl, "rt_ffi_write_leb128") ||
                             (
-                              al_equal(lbl, "rt_ffi_write_u64_be") ||
+                              al_equal(lbl, "rt_ffi_write_u32_be") ||
                               (
-                                al_equal(lbl, "rt_ffi_write_u8") ||
+                                al_equal(lbl, "rt_ffi_write_u64_be") ||
                                 (
-                                  al_equal(lbl, "rt_ffi_write_zigzag") ||
-                                  (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                  al_equal(lbl, "rt_ffi_write_u8") ||
+                                  (
+                                    al_equal(lbl, "rt_ffi_write_zigzag") ||
+                                    (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                  )
                                 )
                               )
                             )
@@ -1060,6 +1078,10 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
             )
           )
         );
+      }
+      case 120n:
+      {
+        return al_equal(lbl, "rt_ffi_xxh64");
       }
       case 122n:
       {
@@ -2234,6 +2256,8 @@ function xavAmirRtArityFfi(nm: string): bigint {
           return 0n;
         } else if ((al_equal(nm, "rt_ffi_cleanup_unwind") || al_equal(nm, "rt_ffi_cstr_to_val"))) {
           return 1n;
+        } else if (al_equal(nm, "rt_ffi_crc32c")) {
+          return 2n;
         } else if (al_equal(nm, "rt_ffi_copy_at")) {
           return 5n;
         } else {
@@ -2257,6 +2281,8 @@ function xavAmirRtArityFfi(nm: string): bigint {
           al_equal(nm, "rt_ffi_f64_dot_ptr_u") ||
           al_equal(nm, "rt_ffi_find_json_special"))) {
           return 3n;
+        } else if (al_equal(nm, "rt_ffi_find_byte")) {
+          return 4n;
         } else {
           return -1n;
         }
@@ -2330,6 +2356,7 @@ function xavAmirRtArityFfi(nm: string): bigint {
           al_equal(nm, "rt_ffi_read_f64") ||
           al_equal(nm, "rt_ffi_read_f64_vec") ||
           al_equal(nm, "rt_ffi_read_i32") ||
+          al_equal(nm, "rt_ffi_read_i32_vec") ||
           al_equal(nm, "rt_ffi_read_i64") ||
           al_equal(nm, "rt_ffi_read_i64_fx") ||
           al_equal(nm, "rt_ffi_read_i64_vec") ||
@@ -2339,7 +2366,9 @@ function xavAmirRtArityFfi(nm: string): bigint {
           al_equal(nm, "rt_ffi_read_u64_be") ||
           al_equal(nm, "rt_ffi_read_u8"))) {
           return 2n;
-        } else if (al_equal(nm, "rt_ffi_read_f64_vec_into")) {
+        } else if ((al_equal(nm, "rt_ffi_read_f64_vec_into") ||
+          al_equal(nm, "rt_ffi_read_bytes_into") ||
+          al_equal(nm, "rt_ffi_read_i32_vec_into"))) {
           return 3n;
         } else if ((al_equal(nm, "rt_ffi_read_leb128_to") ||
           al_equal(nm, "rt_ffi_read_zigzag_array") ||
@@ -2397,6 +2426,7 @@ function xavAmirRtArityFfi(nm: string): bigint {
           al_equal(nm, "rt_ffi_write_f64") ||
           al_equal(nm, "rt_ffi_write_f64_vec") ||
           al_equal(nm, "rt_ffi_write_i32") ||
+          al_equal(nm, "rt_ffi_write_i32_vec") ||
           al_equal(nm, "rt_ffi_write_i64") ||
           al_equal(nm, "rt_ffi_write_i64_vec") ||
           al_equal(nm, "rt_ffi_write_u32_be") ||
@@ -2409,6 +2439,14 @@ function xavAmirRtArityFfi(nm: string): bigint {
           return 4n;
         } else if ((al_equal(nm, "rt_ffi_write_zigzag_array") || al_equal(nm, "rt_ffi_write_zigzag_from"))) {
           return 5n;
+        } else {
+          return -1n;
+        }
+      }
+      case 120n:
+      {
+        if (al_equal(nm, "rt_ffi_xxh64")) {
+          return 3n;
         } else {
           return -1n;
         }

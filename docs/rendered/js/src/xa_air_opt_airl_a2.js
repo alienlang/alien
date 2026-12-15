@@ -943,7 +943,19 @@ function xaAirOptLSbposRtGatedP(rtn) {
                                                                     al_equal(rtn, "rt_ffi_write_zigzag_from") ||
                                                                     (
                                                                       al_equal(rtn, "rt_ffi_write_zigzag_array") ||
-                                                                      (al_equal(rtn, "rt_ffi_write_bytes") || al_equal(rtn, "rt_ffi_write_i64_dec"))
+                                                                      (
+                                                                        al_equal(rtn, "rt_ffi_write_bytes") ||
+                                                                        (
+                                                                          al_equal(rtn, "rt_ffi_write_i64_dec") ||
+                                                                          (
+                                                                            al_equal(rtn, "rt_ffi_crc32c") ||
+                                                                            (
+                                                                              al_equal(rtn, "rt_ffi_xxh64") ||
+                                                                              (al_equal(rtn, "rt_ffi_find_byte") || al_equal(rtn, "rt_ffi_write_i32_vec"))
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
                                                                     )
                                                                   )
                                                                 )
@@ -1361,6 +1373,10 @@ function xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzM) {
     al_equal(rtn, "rt_ffi_write_zigzag") ||
     al_equal(rtn, "rt_ffi_write_bytes") ||
     al_equal(rtn, "rt_ffi_write_i64_dec") ||
+    al_equal(rtn, "rt_ffi_crc32c") ||
+    al_equal(rtn, "rt_ffi_xxh64") ||
+    al_equal(rtn, "rt_ffi_find_byte") ||
+    al_equal(rtn, "rt_ffi_write_i32_vec") ||
     al_equal(rtn, "rt_ffi_ptr_add"))) {
     return mapPut(nzM, p1, true);
   } else {
@@ -1404,7 +1420,16 @@ function xaAirOptLSbposRtFixRetP(rtn) {
                                   al_equal(rtn, "rt_ffi_write_bytes") ||
                                   (
                                     al_equal(rtn, "rt_ffi_write_i64_dec") ||
-                                    (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                    (
+                                      al_equal(rtn, "rt_ffi_crc32c") ||
+                                      (
+                                        al_equal(rtn, "rt_ffi_find_byte") ||
+                                        (
+                                          al_equal(rtn, "rt_ffi_write_i32_vec") ||
+                                          (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                        )
+                                      )
+                                    )
                                   )
                                 )
                               )

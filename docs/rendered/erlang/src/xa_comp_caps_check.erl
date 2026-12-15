@@ -1055,7 +1055,8 @@ xa_uq_fresh_prod_type(Hn, Argc) ->
                                 ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))) of
                                 true -> "f32-vec";
                                 false -> case (((Argc =:= 1) andalso (Hn =:= "i32-vec-from-list")) orelse
-                                    ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "i32-vec-make", "i32-vec-add")))) of
+                                    ((Argc =:= 2) andalso
+                                        al_truthy(xa_str_in(Hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")))) of
                                     true -> "i32-vec";
                                     false -> case (((Argc =:= 1) andalso (Hn =:= "u8-vec-from-list")) orelse
                                         ((Argc =:= 2) andalso
@@ -1235,7 +1236,7 @@ xa_uq_upd_result_base(Hn, Vbase) ->
             true -> "f64-vec";
             false -> case (Hn =:= "f32-vec-set") of
                 true -> "f32-vec";
-                false -> case (Hn =:= "i32-vec-set") of
+                false -> case ((Hn =:= "i32-vec-set") orelse (Hn =:= "ffi-read-i32-vec-into!")) of
                     true -> "i32-vec";
                     false -> case al_truthy(xa_str_in(
                         Hn,
@@ -1245,7 +1246,8 @@ xa_uq_upd_result_base(Hn, Vbase) ->
                         "u8-vec-set-u56",
                         "u8-vec-copy-str",
                         "u8-vec-copy-str-2d",
-                        "u8-vec-fill"
+                        "u8-vec-fill",
+                        "ffi-read-bytes-into!"
                     )) of
                         true -> "u8-vec";
                         false -> case (Hn =:= "vec-set") of
@@ -1281,7 +1283,9 @@ xa_uq_upd_target_idx(Hn, Argc) ->
                         (Hn =:= "u8-vec-set-u56") orelse
                         (Hn =:= "u8-vec-copy-str") orelse
                         (Hn =:= "map-put") orelse
-                        (Hn =:= "ffi-read-f64-vec-into!"))) orelse
+                        (Hn =:= "ffi-read-f64-vec-into!") orelse
+                        (Hn =:= "ffi-read-bytes-into!") orelse
+                        (Hn =:= "ffi-read-i32-vec-into!"))) orelse
                 ((Argc =:= 4) andalso (Hn =:= "u8-vec-fill")) orelse
                 ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy-str-2d")) orelse
                 ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of
@@ -2036,7 +2040,16 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                 false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
                                                                     ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
                                                                     ((Argc =:= 3) andalso
-                                                                        al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
+                                                                        al_truthy(xa_str_in(
+                                                                            Bhn,
+                                                                            "u8-vec-find",
+                                                                            "__xa_raw_f64_struct_p",
+                                                                            "__xa_raw_i64_struct_p",
+                                                                            "ffi-write-bytes",
+                                                                            "ffi-write-f64-vec",
+                                                                            "ffi-write-i64-vec",
+                                                                            "ffi-write-i32-vec"
+                                                                        ))) orelse
                                                                     ((Argc =:= 4) andalso
                                                                         al_truthy(xa_str_in(
                                                                             Bhn,

@@ -5124,7 +5124,8 @@ xa_be_wasm_refine_caps_raw(Caps0, Visited, BodyM, Td, BcloTbl) ->
             "rt_b_i32_vec_filter_range",
             "rt_b_i32_vec_filter_sel",
             "rt_b_i32_vec_pack_cond",
-            "rt_b_i32_vec_add"
+            "rt_b_i32_vec_add",
+            "rt_ffi_read_i32_vec"
         ],
         Visited
     ),

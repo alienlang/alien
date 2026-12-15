@@ -909,7 +909,16 @@ pub fn xa_air_opt_l_sbpos_rt_gated_p(rtn: Val) -> Val {
                                                                                                                                         (rtn == "rt_ffi_write_zigzag_from") ||
                                                                                                                                         (
                                                                                                                                             (rtn == "rt_ffi_write_zigzag_array") ||
-                                                                                                                                            ((rtn == "rt_ffi_write_bytes") || (rtn == "rt_ffi_write_i64_dec"))
+                                                                                                                                            (
+                                                                                                                                                (rtn == "rt_ffi_write_bytes") ||
+                                                                                                                                                (
+                                                                                                                                                    (rtn == "rt_ffi_write_i64_dec") ||
+                                                                                                                                                    (
+                                                                                                                                                        (rtn == "rt_ffi_crc32c") ||
+                                                                                                                                                        ((rtn == "rt_ffi_xxh64") || ((rtn == "rt_ffi_find_byte") || (rtn == "rt_ffi_write_i32_vec")))
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )
@@ -1305,6 +1314,10 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         (rtn == "rt_ffi_write_zigzag") ||
         (rtn == "rt_ffi_write_bytes") ||
         (rtn == "rt_ffi_write_i64_dec") ||
+        (rtn == "rt_ffi_crc32c") ||
+        (rtn == "rt_ffi_xxh64") ||
+        (rtn == "rt_ffi_find_byte") ||
+        (rtn == "rt_ffi_write_i32_vec") ||
         (rtn == "rt_ffi_ptr_add")) {
         map_put(nz_m, p1, true)
     } else {
@@ -1348,7 +1361,16 @@ pub fn xa_air_opt_l_sbpos_rt_fix_ret_p(rtn: Val) -> Val {
                                                                     (rtn == "rt_ffi_write_bytes") ||
                                                                     (
                                                                         (rtn == "rt_ffi_write_i64_dec") ||
-                                                                        ((rtn == "rt_ffi_find_json_special") || (rtn == "rt_ffi_skip_json_ws"))
+                                                                        (
+                                                                            (rtn == "rt_ffi_crc32c") ||
+                                                                            (
+                                                                                (rtn == "rt_ffi_find_byte") ||
+                                                                                (
+                                                                                    (rtn == "rt_ffi_write_i32_vec") ||
+                                                                                    ((rtn == "rt_ffi_find_json_special") || (rtn == "rt_ffi_skip_json_ws"))
+                                                                                )
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )

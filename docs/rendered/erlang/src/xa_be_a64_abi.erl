@@ -310,7 +310,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                     false -> case ((RtName =:= "rt_b_map_put") orelse
                                                         (RtName =:= "rt_b_vec_set") orelse
                                                         (RtName =:= "rt_slice_chk") orelse
-                                                        (RtName =:= "rt_crc32c_hw")) of
+                                                        (RtName =:= "rt_crc32c_hw") orelse
+                                                        (RtName =:= "rt_ffi_xxh64")) of
                                                         true -> 3;
                                                         false -> case (RtName =:= "rt_alloc_clo") of
                                                             true -> 4;
@@ -344,7 +345,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                         (RtName =:= "rt_b_pmap_vec") orelse
                                                         (RtName =:= "rt_b_slice_eq") orelse
                                                         (RtName =:= "rt_b_sys_exec") orelse
-                                                        (RtName =:= "rt_equal_bool")) of
+                                                        (RtName =:= "rt_equal_bool") orelse
+                                                        (RtName =:= "rt_ffi_crc32c")) of
                                                         true -> 2;
                                                         false -> case ((RtName =:= "rt_b_map_fold") orelse (RtName =:= "rt_ryu_format")) of
                                                             true -> 3;
@@ -461,7 +463,10 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                             (RtName =:= "rt_b_u8_vec_find") orelse
                                                             (RtName =:= "rt_b_xa_jit_call")) of
                                                             true -> 3;
-                                                            false -> -1
+                                                            false -> case (RtName =:= "rt_ffi_find_byte") of
+                                                                true -> 4;
+                                                                false -> -1
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -546,7 +551,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 true -> 3;
                 false -> case (RtName =:= "rt_jit_invoke_tramp") of
                     true -> 7;
-                    false -> case (RtName =:= "rt_b_f64_vec_axpy_u") of
+                    false -> case ((RtName =:= "rt_b_f64_vec_axpy_u") orelse (RtName =:= "rt_ffi_read_i32_vec")) of
                         true -> 2;
                         false -> -1
                     end
@@ -571,6 +576,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                         (RtName =:= "rt_b_bytes_patch_u32") orelse
                         (RtName =:= "rt_b_map_get_str_sub") orelse
                         (RtName =:= "rt_ffi_f64_dot_ptr_u") orelse
+                        (RtName =:= "rt_ffi_write_i32_vec") orelse
                         (RtName =:= "rt_sha1_blocks_shani")) of
                         true -> 3;
                         false -> case (RtName =:= "rt_map_get_str_range") of
@@ -603,7 +609,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             true -> 1;
             false -> case (RtName =:= "rt_fbip_f64_vec_axpy_u") of
                 true -> 2;
-                false -> case (RtName =:= "rt_sha256_blocks_shani") of
+                false -> case ((RtName =:= "rt_sha256_blocks_shani") orelse (RtName =:= "rt_ffi_read_bytes_into")) of
                     true -> 3;
                     false -> -1
                 end
@@ -618,18 +624,25 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
         end;
         24 -> case (RtName =:= "rt_arena_unwind_to_depth") of
             true -> 2;
-            false -> -1
+            false -> case (RtName =:= "rt_ffi_read_i32_vec_into") of
+                true -> 3;
+                false -> -1
+            end
         end;
         25 -> case (RtName =:= "rt_b_bytes_find_non_ascii") of
             true -> 2;
             false -> -1
         end;
-        27 -> case (RtName =:= "rt_b_unix_read_line_bounded") of
+        27 -> case ((RtName =:= "rt_b_unix_read_line_bounded") orelse (RtName =:= "rt_fbip_ffi_read_bytes_into")) of
             true -> 3;
             false -> -1
         end;
         28 -> case (RtName =:= "rt_b_bytes_find_html_special") of
             true -> 2;
+            false -> -1
+        end;
+        29 -> case (RtName =:= "rt_fbip_ffi_read_i32_vec_into") of
+            true -> 3;
             false -> -1
         end;
         _ -> -1

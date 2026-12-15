@@ -1054,13 +1054,23 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_ffi_cbytes_to_val") or
             al_equal(rt_name, "rt_ffi_cmutbytes_to_val") or
             al_equal(rt_name, "rt_ffi_handle_set") or
-            al_equal(rt_name, "rt_ffi_handle_put")):
+            al_equal(rt_name, "rt_ffi_handle_put") or
+            al_equal(rt_name, "rt_ffi_crc32c") or
+            al_equal(rt_name, "rt_ffi_read_i32_vec")):
             return 2
         elif (al_equal(rt_name, "rt_fbip_vec_set") or
             al_equal(rt_name, "rt_fbip_map_put") or
             al_equal(rt_name, "rt_fbip_ffi_read_f64_vec_into") or
-            al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")):
+            al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") or
+            al_equal(rt_name, "rt_ffi_xxh64") or
+            al_equal(rt_name, "rt_ffi_read_bytes_into") or
+            al_equal(rt_name, "rt_fbip_ffi_read_bytes_into") or
+            al_equal(rt_name, "rt_ffi_read_i32_vec_into") or
+            al_equal(rt_name, "rt_fbip_ffi_read_i32_vec_into") or
+            al_equal(rt_name, "rt_ffi_write_i32_vec")):
             return 3
+        elif al_equal(rt_name, "rt_ffi_find_byte"):
+            return 4
         elif al_equal(rt_name, "rt_fbip_f64_vec_axpy_u"):
             return 2
         elif (al_equal(rt_name, "rt_ffi_leb128_dec_bmi2") or al_equal(rt_name, "rt_ffi_leb128_enc_bmi2")):

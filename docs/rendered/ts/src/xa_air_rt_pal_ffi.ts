@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 48 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -360,7 +360,14 @@ function xaAirRtPalFfiStringsAndCleanup(): unknown {
           [sym("ret"), sym("s")]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Marshal C byte slices `(ptr, len)` into immutable Alien `str` values with a frameless fast path. */
+// local
+function xaAirRtPalFfiCbytes(): unknown {
+  return [
     [
       sym("routine"),
       "rt_ffi_cbytes_to_val",
@@ -369,6 +376,72 @@ function xaAirRtPalFfiStringsAndCleanup(): unknown {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       sym("__sb__"),
+      [sym("if"), [sym("=="), sym("n"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]]],
+      [
+        sym("impl"),
+        [sym("wasm32"), [sym("tailcall"), "rt_ffi_cbytes_to_val_slow", sym("p"), sym("n")]],
+        [
+          sym("portable"),
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("!="), sym("p"), 0n],
+              [sym("u<="), [sym("-"), sym("n"), 1n], 67108863n],
+              [sym("u>="), [sym("+"), sym("p"), sym("n")], sym("p")]
+            ],
+            [
+              sym("let*"),
+              [
+                [sym("totb"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 24n], -8n]],
+                [sym("cur"), sym("i64"), [sym("hp-get")]],
+                [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
+              ],
+              [
+                sym("if"),
+                [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), [sym("hl-get")]]],
+                [
+                  sym("progn"),
+                  [sym("hp-set"), sym("nxt")],
+                  [
+                    sym("let"),
+                    [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]],
+                    [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 16n]],
+                    [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("nxt")], -8n, 0n],
+                    [
+                      sym("impl"),
+                      [
+                        sym("aarch64"),
+                        [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16n], sym("p"), sym("n")]
+                      ],
+                      [
+                        sym("portable"),
+                        [
+                          sym("memcpy"),
+                          [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+                          [sym("i64->ptr"), sym("p")],
+                          sym("n")
+                        ]
+                      ]
+                    ],
+                    [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2n]]]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      [sym("tailcall"), "rt_ffi_cbytes_to_val_slow", sym("p"), sym("n")]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_cbytes_to_val_slow",
+      [[sym("p"), sym("i64")], [sym("n"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("if"),
         [sym("or"), [sym("<"), sym("n"), 0n], [sym(">"), sym("n"), 1073741824n]],
@@ -386,7 +459,14 @@ function xaAirRtPalFfiStringsAndCleanup(): unknown {
         [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("p")], sym("n")],
         [sym("ret"), sym("s")]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Marshal Alien strings into NUL-terminated foreign buffers and unwind LIFO FFI cleanup nodes. */
+// local
+function xaAirRtPalFfiCstrCleanup(): unknown {
+  return [
     [
       sym("routine"),
       "rt_ffi_val_to_cstr_buf",
@@ -943,54 +1023,78 @@ function xaAirRtPalFfiBytesAndStrings(): unknown {
       [sym("attrs"), sym("noguard")],
       sym("__sb__"),
       [
-        sym("let*"),
+        sym("impl"),
+        [sym("wasm32"), [sym("tailcall"), "rt_ffi_read_bytes_slow", sym("pv"), sym("nv")]],
         [
-          [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
-          [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
-        ],
-        [sym("if"), [sym("=="), sym("p"), 0n], sym("__nul__")],
-        [
-          sym("if"),
-          [sym("or"), [sym("<"), sym("n"), 0n], [sym("u>"), sym("n"), 268435456n]],
-          sym("__oob__")
-        ],
-        [sym("if"), [sym(">"), sym("n"), 0n], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
-        [
-          sym("let*"),
+          sym("portable"),
           [
-            [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16n, sym("n")], 7n], -8n]],
-            [sym("raw"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
-            [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("raw")]]
-          ],
-          [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 248n]],
-          [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
-          [
-            sym("if"),
-            [sym(">"), sym("n"), 0n],
+            sym("let"),
             [
-              sym("progn"),
-              [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("totb"), 8n], 0n],
+              [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
+              [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]]
+            ],
+            [
+              sym("if"),
               [
-                sym("impl"),
+                sym("and"),
+                [sym("=="), [sym("and"), [sym("or"), sym("wp"), sym("wn")], 7n], 0n],
+                [sym(">"), sym("wp"), 0n],
+                [sym("u<="), sym("wn"), 2147483648n]
+              ],
+              [
+                sym("let*"),
                 [
-                  sym("aarch64"),
-                  [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("raw"), 16n], sym("p"), sym("n")]
+                  [sym("p"), sym("i64"), [sym("shr"), sym("wp"), 3n]],
+                  [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3n]],
+                  [sym("totb"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 23n], -8n]],
+                  [sym("cur"), sym("i64"), [sym("hp-get")]],
+                  [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
                 ],
                 [
-                  sym("portable"),
+                  sym("if"),
+                  [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), [sym("hl-get")]]],
                   [
-                    sym("memcpy"),
-                    [sym("i64->ptr"), [sym("+"), sym("raw"), 16n]],
-                    [sym("i64->ptr"), sym("p")],
-                    sym("n")
+                    sym("progn"),
+                    [sym("hp-set"), sym("nxt")],
+                    [
+                      sym("let"),
+                      [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]],
+                      [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 248n]],
+                      [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+                      [
+                        sym("if"),
+                        [sym(">"), sym("n"), 0n],
+                        [
+                          sym("progn"),
+                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("nxt")], -8n, 0n],
+                          [
+                            sym("impl"),
+                            [
+                              sym("aarch64"),
+                              [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16n], sym("p"), sym("n")]
+                            ],
+                            [
+                              sym("portable"),
+                              [
+                                sym("memcpy"),
+                                [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+                                [sym("i64->ptr"), sym("p")],
+                                sym("n")
+                              ]
+                            ]
+                          ]
+                        ]
+                      ],
+                      [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
+                    ]
                   ]
                 ]
               ]
             ]
-          ],
-          [sym("ret"), [sym("i64->val"), [sym("or"), sym("raw"), 5n]]]
+          ]
         ]
-      ]
+      ],
+      [sym("tailcall"), "rt_ffi_read_bytes_slow", sym("pv"), sym("nv")]
     ],
     [
       sym("routine"),
@@ -1081,6 +1185,239 @@ function xaAirRtPalFfiBytesAndStrings(): unknown {
         ]
       ],
       [sym("tailcall"), "rt_ffi_write_bytes_slow", sym("pv"), sym("capv"), sym("b")]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_read_str",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      sym("__sb__"),
+      [
+        sym("impl"),
+        [sym("wasm32"), [sym("tailcall"), "rt_ffi_read_str_slow", sym("pv"), sym("nv")]],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
+              [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), [sym("and"), [sym("or"), sym("wp"), sym("wn")], 7n], 0n],
+                [sym(">"), sym("wp"), 0n],
+                [sym("u<="), sym("wn"), 536870912n]
+              ],
+              [
+                sym("progn"),
+                [sym("if"), [sym("=="), sym("wn"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]]],
+                [
+                  sym("let*"),
+                  [
+                    [sym("p"), sym("i64"), [sym("shr"), sym("wp"), 3n]],
+                    [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3n]],
+                    [sym("totb"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 24n], -8n]],
+                    [sym("cur"), sym("i64"), [sym("hp-get")]],
+                    [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), [sym("hl-get")]]],
+                    [
+                      sym("progn"),
+                      [sym("hp-set"), sym("nxt")],
+                      [
+                        sym("let"),
+                        [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]],
+                        [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 16n]],
+                        [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("nxt")], -8n, 0n],
+                        [
+                          sym("impl"),
+                          [
+                            sym("aarch64"),
+                            [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16n], sym("p"), sym("n")]
+                          ],
+                          [
+                            sym("portable"),
+                            [
+                              sym("memcpy"),
+                              [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]],
+                              [sym("i64->ptr"), sym("p")],
+                              sym("n")
+                            ]
+                          ]
+                        ],
+                        [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2n]]]
+                      ]
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      [sym("tailcall"), "rt_ffi_read_str_slow", sym("pv"), sym("nv")]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_read_cstr",
+      [[sym("pv"), sym("val")], [sym("maxv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      sym("__sb__"),
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+          [sym("max_n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("maxv")]]
+        ],
+        [sym("if"), [sym("=="), sym("p"), 0n], [sym("ret"), [null]]],
+        [sym("if"), [sym("<"), sym("max_n"), 0n], sym("__oob__")],
+        [
+          sym("let"),
+          [
+            [sym("lim"), sym("i64"), [sym("if"), [sym(">"), sym("max_n"), 16777216n], 16777216n, sym("max_n")]],
+            [sym("top"), sym("i64"), 0n],
+            [sym("n"), sym("i64"), 0n],
+            [sym("found"), sym("i64"), 0n]
+          ],
+          [
+            sym("impl"),
+            [
+              sym("wasm32"),
+              [sym("set!"), sym("top"), [sym("shl"), [sym("call"), "rt_wasm_memory_size"], 16n]],
+              [sym("if"), [sym("u>"), sym("p"), sym("top")], sym("__oob__")]
+            ],
+            [sym("portable"), [sym("progn")]]
+          ],
+          [
+            sym("while"),
+            [sym("<"), sym("n"), sym("lim")],
+            [
+              sym("let"),
+              [[sym("addr"), sym("i64"), [sym("+"), sym("p"), sym("n")]]],
+              [
+                sym("if"),
+                [sym("and"), [sym(">"), sym("n"), 0n], [sym("u<"), sym("addr"), sym("p")]],
+                [
+                  sym("progn"),
+                  [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_ptr_ovf"]],
+                  [sym("ret"), [null]]
+                ]
+              ],
+              [
+                sym("impl"),
+                [sym("wasm32"), [sym("if"), [sym("u>="), sym("addr"), sym("top")], sym("__oob__")]],
+                [sym("portable"), [sym("progn")]]
+              ],
+              [
+                sym("if"),
+                [
+                  sym("=="),
+                  [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("addr")], 0n]],
+                  0n
+                ],
+                [sym("progn"), [sym("set!"), sym("found"), 1n], [sym("break")]]
+              ]
+            ],
+            [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("found"), 0n],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_cstr_term"]],
+              [sym("ret"), [null]]
+            ]
+          ],
+          [
+            sym("let*"),
+            [
+              [sym("s"), sym("val"), [sym("call"), "rt_str_alloc", sym("n")]],
+              [sym("dst"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n]]
+            ],
+            [
+              sym("if"),
+              [sym(">"), sym("n"), 0n],
+              [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("p")], sym("n")]
+            ],
+            [sym("ret"), sym("s")]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Cold slow paths for rt_ffi_read_bytes, rt_ffi_write_bytes, and rt_ffi_read_str. */
+// local
+function xaAirRtPalFfiBytesSlow(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_ffi_read_bytes_slow",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+          [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+        ],
+        [sym("if"), [sym("=="), sym("p"), 0n], sym("__nul__")],
+        [
+          sym("if"),
+          [sym("or"), [sym("<"), sym("n"), 0n], [sym("u>"), sym("n"), 268435456n]],
+          sym("__oob__")
+        ],
+        [sym("if"), [sym(">"), sym("n"), 0n], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
+        [
+          sym("let*"),
+          [
+            [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16n, sym("n")], 7n], -8n]],
+            [sym("raw"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+            [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("raw")]]
+          ],
+          [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 248n]],
+          [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+          [
+            sym("if"),
+            [sym(">"), sym("n"), 0n],
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("totb"), 8n], 0n],
+              [
+                sym("impl"),
+                [
+                  sym("aarch64"),
+                  [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("raw"), 16n], sym("p"), sym("n")]
+                ],
+                [
+                  sym("portable"),
+                  [
+                    sym("memcpy"),
+                    [sym("i64->ptr"), [sym("+"), sym("raw"), 16n]],
+                    [sym("i64->ptr"), sym("p")],
+                    sym("n")
+                  ]
+                ]
+              ]
+            ]
+          ],
+          [sym("ret"), [sym("i64->val"), [sym("or"), sym("raw"), 5n]]]
+        ]
+      ]
     ],
     [
       sym("routine"),
@@ -1187,12 +1524,11 @@ function xaAirRtPalFfiBytesAndStrings(): unknown {
     ],
     [
       sym("routine"),
-      "rt_ffi_read_str",
+      "rt_ffi_read_str_slow",
       [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      sym("__sb__"),
       [
         sym("let*"),
         [
@@ -1225,96 +1561,6 @@ function xaAirRtPalFfiBytesAndStrings(): unknown {
             ]
           ],
           [sym("ret"), sym("s")]
-        ]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_ffi_read_cstr",
-      [[sym("pv"), sym("val")], [sym("maxv"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [sym("attrs"), sym("noguard")],
-      sym("__sb__"),
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
-          [sym("max_n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("maxv")]]
-        ],
-        [sym("if"), [sym("=="), sym("p"), 0n], [sym("ret"), [null]]],
-        [sym("if"), [sym("<"), sym("max_n"), 0n], sym("__oob__")],
-        [
-          sym("let"),
-          [
-            [sym("lim"), sym("i64"), [sym("if"), [sym(">"), sym("max_n"), 16777216n], 16777216n, sym("max_n")]],
-            [sym("top"), sym("i64"), 0n],
-            [sym("n"), sym("i64"), 0n],
-            [sym("found"), sym("i64"), 0n]
-          ],
-          [
-            sym("impl"),
-            [
-              sym("wasm32"),
-              [sym("set!"), sym("top"), [sym("shl"), [sym("call"), "rt_wasm_memory_size"], 16n]],
-              [sym("if"), [sym("u>"), sym("p"), sym("top")], sym("__oob__")]
-            ],
-            [sym("portable"), [sym("progn")]]
-          ],
-          [
-            sym("while"),
-            [sym("<"), sym("n"), sym("lim")],
-            [
-              sym("let"),
-              [[sym("addr"), sym("i64"), [sym("+"), sym("p"), sym("n")]]],
-              [
-                sym("if"),
-                [sym("and"), [sym(">"), sym("n"), 0n], [sym("u<"), sym("addr"), sym("p")]],
-                [
-                  sym("progn"),
-                  [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_ptr_ovf"]],
-                  [sym("ret"), [null]]
-                ]
-              ],
-              [
-                sym("impl"),
-                [sym("wasm32"), [sym("if"), [sym("u>="), sym("addr"), sym("top")], sym("__oob__")]],
-                [sym("portable"), [sym("progn")]]
-              ],
-              [
-                sym("if"),
-                [
-                  sym("=="),
-                  [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("addr")], 0n]],
-                  0n
-                ],
-                [sym("progn"), [sym("set!"), sym("found"), 1n], [sym("break")]]
-              ]
-            ],
-            [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
-          ],
-          [
-            sym("if"),
-            [sym("=="), sym("found"), 0n],
-            [
-              sym("progn"),
-              [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_cstr_term"]],
-              [sym("ret"), [null]]
-            ]
-          ],
-          [
-            sym("let*"),
-            [
-              [sym("s"), sym("val"), [sym("call"), "rt_str_alloc", sym("n")]],
-              [sym("dst"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n]]
-            ],
-            [
-              sym("if"),
-              [sym(">"), sym("n"), 0n],
-              [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("p")], sym("n")]
-            ],
-            [sym("ret"), sym("s")]
-          ]
         ]
       ]
     ]
@@ -1578,8 +1824,7 @@ function xaAirRtFfiExpWalk(pending: unknown, done: unknown, stk: unknown, sb: un
 }
 
 /** Expand repeated sandbox-gate and FFI trap shorthands across a routine bundle. */
-// local
-function xaAirRtPalFfiExpand(forms: unknown): unknown {
+export function xaAirRtPalFfiExpand(forms: unknown): unknown {
   const sb = [
     sym("if"),
     [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
@@ -4921,13 +5166,16 @@ export function xaAirRtPalFfiRoutines(): unknown {
       const __th_7 = xaAppendFast(xaAirRtPalFfiByteMemory(), __th_6);
       const __th_8 = xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_7);
       const __th_9 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_8);
-      return xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_9);
+      const __th_10 = xaAppendFast(xaAirRtPalFfiBytesSlow(), __th_9);
+      return xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_10);
     })()),
     __th_5
   );
   const __th_7 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_6);
-  const __th_8 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiStringsAndCleanup()), __th_7);
-  return xaAppendFast(xaAirRtPalFfiScalars(), __th_8);
+  const __th_8 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCstrCleanup()), __th_7);
+  const __th_9 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCbytes()), __th_8);
+  const __th_10 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiStringsAndCleanup()), __th_9);
+  return xaAppendFast(xaAirRtPalFfiScalars(), __th_10);
 }
 
 /** Scan the remaining JSON string with bounded word loads, then copy only after validation. */

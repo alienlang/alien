@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_pal_ffi_sub/2, xa_air_rt_sub_rows/4, xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_bmi2_nonx64_stubs/0, xa_air_rt_pal_ffi_scan_routines/0]).
+-export([xa_air_rt_pal_ffi_sub/2, xa_air_rt_sub_rows/4, xa_air_rt_pal_ffi_expand/1, xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_bmi2_nonx64_stubs/0, xa_air_rt_pal_ffi_scan_routines/0]).
 
 %% Enforce the foreign-memory capability gate and marshal scalar values.
 % local
@@ -256,7 +256,13 @@ xa_air_rt_pal_ffi_strings_and_cleanup() ->
                     [ret, s]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Marshal C byte slices `(ptr, len)` into immutable Alien `str` values with a frameless fast path.
+% local
+xa_air_rt_pal_ffi_cbytes() ->
+    [
         [
             routine,
             "rt_ffi_cbytes_to_val",
@@ -265,6 +271,52 @@ xa_air_rt_pal_ffi_strings_and_cleanup() ->
             [val],
             [attrs, noguard],
             '__sb__',
+            ['if', ['==', n, 0], [ret, [data, "rt_d_empty"]]],
+            [
+                impl,
+                [wasm32, [tailcall, "rt_ffi_cbytes_to_val_slow", p, n]],
+                [
+                    portable,
+                    [
+                        'if',
+                        ['and', ['!=', p, 0], ['u<=', ['-', n, 1], 67108863], ['u>=', ['+', p, n], p]],
+                        [
+                            'let*',
+                            [[totb, i64, ['and', ['+', n, 24], -8]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, totb]]],
+                            [
+                                'if',
+                                ['and', ['u>=', nxt, cur], ['u<=', nxt, ['hl-get']]],
+                                [
+                                    progn,
+                                    ['hp-set', nxt],
+                                    [
+                                        'let',
+                                        [[pp, ptr, ['i64->ptr', cur]]],
+                                        [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
+                                        [store, i64, pp, 8, n],
+                                        [store, i64, ['i64->ptr', nxt], -8, 0],
+                                        [
+                                            impl,
+                                            [aarch64, [call, "rt_ffi_memcpy_raw", ['+', cur, 16], p, n]],
+                                            [portable, [memcpy, ['i64->ptr', ['+', cur, 16]], ['i64->ptr', p], n]]
+                                        ],
+                                        [ret, ['i64->val', ['or', cur, 2]]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_ffi_cbytes_to_val_slow", p, n]
+        ],
+        [
+            routine,
+            "rt_ffi_cbytes_to_val_slow",
+            [[p, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
             ['if', ['or', ['<', n, 0], ['>', n, 1073741824]], '__oob__'],
             ['if', ['==', n, 0], [tailcall, "rt_str_alloc", 0]],
             ['if', ['==', p, 0], '__nul__'],
@@ -275,7 +327,13 @@ xa_air_rt_pal_ffi_strings_and_cleanup() ->
                 [memcpy, ['i64->ptr', dst], ['i64->ptr', p], n],
                 [ret, s]
             ]
-        ],
+        ]
+    ].
+
+%% Marshal Alien strings into NUL-terminated foreign buffers and unwind LIFO FFI cleanup nodes.
+% local
+xa_air_rt_pal_ffi_cstr_cleanup() ->
+    [
         [
             routine,
             "rt_ffi_val_to_cstr_buf",
@@ -646,36 +704,59 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
             [attrs, noguard],
             '__sb__',
             [
-                'let*',
-                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
-                ['if', ['==', p, 0], '__nul__'],
-                ['if', ['or', ['<', n, 0], ['u>', n, 268435456]], '__oob__'],
-                ['if', ['>', n, 0], [call, "rt_ffi_ptr_add_raw", p, n]],
+                impl,
+                [wasm32, [tailcall, "rt_ffi_read_bytes_slow", pv, nv]],
                 [
-                    'let*',
+                    portable,
                     [
-                        [totb, i64, ['and', ['+', ['+', 16, n], 7], -8]],
-                        [raw, i64, [call, "rt_alloc", totb]],
-                        [pp, ptr, ['i64->ptr', raw]]
-                    ],
-                    [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
-                    [store, i64, pp, 8, n],
-                    [
-                        'if',
-                        ['>', n, 0],
+                        'let',
+                        [[wp, i64, ['val->i64', pv]], [wn, i64, ['val->i64', nv]]],
                         [
-                            progn,
-                            [store, i64, pp, ['-', totb, 8], 0],
+                            'if',
+                            ['and', ['==', ['and', ['or', wp, wn], 7], 0], ['>', wp, 0], ['u<=', wn, 2147483648]],
                             [
-                                impl,
-                                [aarch64, [call, "rt_ffi_memcpy_raw", ['+', raw, 16], p, n]],
-                                [portable, [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], n]]
+                                'let*',
+                                [
+                                    [p, i64, [shr, wp, 3]],
+                                    [n, i64, [shr, wn, 3]],
+                                    [totb, i64, ['and', ['+', n, 23], -8]],
+                                    [cur, i64, ['hp-get']],
+                                    [nxt, i64, ['+', cur, totb]]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['u>=', nxt, cur], ['u<=', nxt, ['hl-get']]],
+                                    [
+                                        progn,
+                                        ['hp-set', nxt],
+                                        [
+                                            'let',
+                                            [[pp, ptr, ['i64->ptr', cur]]],
+                                            [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
+                                            [store, i64, pp, 8, n],
+                                            [
+                                                'if',
+                                                ['>', n, 0],
+                                                [
+                                                    progn,
+                                                    [store, i64, ['i64->ptr', nxt], -8, 0],
+                                                    [
+                                                        impl,
+                                                        [aarch64, [call, "rt_ffi_memcpy_raw", ['+', cur, 16], p, n]],
+                                                        [portable, [memcpy, ['i64->ptr', ['+', cur, 16]], ['i64->ptr', p], n]]
+                                                    ]
+                                                ]
+                                            ],
+                                            [ret, ['i64->val', ['or', cur, 5]]]
+                                        ]
+                                    ]
+                                ]
                             ]
                         ]
-                    ],
-                    [ret, ['i64->val', ['or', raw, 5]]]
+                    ]
                 ]
-            ]
+            ],
+            [tailcall, "rt_ffi_read_bytes_slow", pv, nv]
         ],
         [
             routine,
@@ -731,6 +812,171 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
                 ]
             ],
             [tailcall, "rt_ffi_write_bytes_slow", pv, capv, b]
+        ],
+        [
+            routine,
+            "rt_ffi_read_str",
+            [[pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            '__sb__',
+            [
+                impl,
+                [wasm32, [tailcall, "rt_ffi_read_str_slow", pv, nv]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[wp, i64, ['val->i64', pv]], [wn, i64, ['val->i64', nv]]],
+                        [
+                            'if',
+                            ['and', ['==', ['and', ['or', wp, wn], 7], 0], ['>', wp, 0], ['u<=', wn, 536870912]],
+                            [
+                                progn,
+                                ['if', ['==', wn, 0], [ret, [data, "rt_d_empty"]]],
+                                [
+                                    'let*',
+                                    [
+                                        [p, i64, [shr, wp, 3]],
+                                        [n, i64, [shr, wn, 3]],
+                                        [totb, i64, ['and', ['+', n, 24], -8]],
+                                        [cur, i64, ['hp-get']],
+                                        [nxt, i64, ['+', cur, totb]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['and', ['u>=', nxt, cur], ['u<=', nxt, ['hl-get']]],
+                                        [
+                                            progn,
+                                            ['hp-set', nxt],
+                                            [
+                                                'let',
+                                                [[pp, ptr, ['i64->ptr', cur]]],
+                                                [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
+                                                [store, i64, pp, 8, n],
+                                                [store, i64, ['i64->ptr', nxt], -8, 0],
+                                                [
+                                                    impl,
+                                                    [aarch64, [call, "rt_ffi_memcpy_raw", ['+', cur, 16], p, n]],
+                                                    [portable, [memcpy, ['i64->ptr', ['+', cur, 16]], ['i64->ptr', p], n]]
+                                                ],
+                                                [ret, ['i64->val', ['or', cur, 2]]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_ffi_read_str_slow", pv, nv]
+        ],
+        [
+            routine,
+            "rt_ffi_read_cstr",
+            [[pv, val], [maxv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            '__sb__',
+            [
+                'let*',
+                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [max_n, i64, [call, "rt_ffi_val_to_i64", maxv]]],
+                ['if', ['==', p, 0], [ret, [nil]]],
+                ['if', ['<', max_n, 0], '__oob__'],
+                [
+                    'let',
+                    [
+                        [lim, i64, ['if', ['>', max_n, 16777216], 16777216, max_n]],
+                        [top, i64, 0],
+                        [n, i64, 0],
+                        [found, i64, 0]
+                    ],
+                    [
+                        impl,
+                        [wasm32, ['set!', top, [shl, [call, "rt_wasm_memory_size"], 16]], ['if', ['u>', p, top], '__oob__']],
+                        [portable, [progn]]
+                    ],
+                    [
+                        while,
+                        ['<', n, lim],
+                        [
+                            'let',
+                            [[addr, i64, ['+', p, n]]],
+                            [
+                                'if',
+                                ['and', ['>', n, 0], ['u<', addr, p]],
+                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_ptr_ovf"]], [ret, [nil]]]
+                            ],
+                            [impl, [wasm32, ['if', ['u>=', addr, top], '__oob__']], [portable, [progn]]],
+                            [
+                                'if',
+                                ['==', [zext, i64, [load, i8, ['i64->ptr', addr], 0]], 0],
+                                [progn, ['set!', found, 1], [break]]
+                            ]
+                        ],
+                        ['set!', n, ['+', n, 1]]
+                    ],
+                    [
+                        'if',
+                        ['==', found, 0],
+                        [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_cstr_term"]], [ret, [nil]]]
+                    ],
+                    [
+                        'let*',
+                        [[s, val, [call, "rt_str_alloc", n]], [dst, i64, ['+', ['-', ['val->i64', s], 2], 16]]],
+                        ['if', ['>', n, 0], [memcpy, ['i64->ptr', dst], ['i64->ptr', p], n]],
+                        [ret, s]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Cold slow paths for rt_ffi_read_bytes, rt_ffi_write_bytes, and rt_ffi_read_str.
+% local
+xa_air_rt_pal_ffi_bytes_slow() ->
+    [
+        [
+            routine,
+            "rt_ffi_read_bytes_slow",
+            [[pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
+                ['if', ['==', p, 0], '__nul__'],
+                ['if', ['or', ['<', n, 0], ['u>', n, 268435456]], '__oob__'],
+                ['if', ['>', n, 0], [call, "rt_ffi_ptr_add_raw", p, n]],
+                [
+                    'let*',
+                    [
+                        [totb, i64, ['and', ['+', ['+', 16, n], 7], -8]],
+                        [raw, i64, [call, "rt_alloc", totb]],
+                        [pp, ptr, ['i64->ptr', raw]]
+                    ],
+                    [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
+                    [store, i64, pp, 8, n],
+                    [
+                        'if',
+                        ['>', n, 0],
+                        [
+                            progn,
+                            [store, i64, pp, ['-', totb, 8], 0],
+                            [
+                                impl,
+                                [aarch64, [call, "rt_ffi_memcpy_raw", ['+', raw, 16], p, n]],
+                                [portable, [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], n]]
+                            ]
+                        ]
+                    ],
+                    [ret, ['i64->val', ['or', raw, 5]]]
+                ]
+            ]
         ],
         [
             routine,
@@ -799,12 +1045,11 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
         ],
         [
             routine,
-            "rt_ffi_read_str",
+            "rt_ffi_read_str_slow",
             [[pv, val], [nv, val]],
             '->',
             [val],
             [attrs, noguard],
-            '__sb__',
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -824,66 +1069,6 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
                         ]
                     ],
                     [ret, s]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_ffi_read_cstr",
-            [[pv, val], [maxv, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            '__sb__',
-            [
-                'let*',
-                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [max_n, i64, [call, "rt_ffi_val_to_i64", maxv]]],
-                ['if', ['==', p, 0], [ret, [nil]]],
-                ['if', ['<', max_n, 0], '__oob__'],
-                [
-                    'let',
-                    [
-                        [lim, i64, ['if', ['>', max_n, 16777216], 16777216, max_n]],
-                        [top, i64, 0],
-                        [n, i64, 0],
-                        [found, i64, 0]
-                    ],
-                    [
-                        impl,
-                        [wasm32, ['set!', top, [shl, [call, "rt_wasm_memory_size"], 16]], ['if', ['u>', p, top], '__oob__']],
-                        [portable, [progn]]
-                    ],
-                    [
-                        while,
-                        ['<', n, lim],
-                        [
-                            'let',
-                            [[addr, i64, ['+', p, n]]],
-                            [
-                                'if',
-                                ['and', ['>', n, 0], ['u<', addr, p]],
-                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_ptr_ovf"]], [ret, [nil]]]
-                            ],
-                            [impl, [wasm32, ['if', ['u>=', addr, top], '__oob__']], [portable, [progn]]],
-                            [
-                                'if',
-                                ['==', [zext, i64, [load, i8, ['i64->ptr', addr], 0]], 0],
-                                [progn, ['set!', found, 1], [break]]
-                            ]
-                        ],
-                        ['set!', n, ['+', n, 1]]
-                    ],
-                    [
-                        'if',
-                        ['==', found, 0],
-                        [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_cstr_term"]], [ret, [nil]]]
-                    ],
-                    [
-                        'let*',
-                        [[s, val, [call, "rt_str_alloc", n]], [dst, i64, ['+', ['-', ['val->i64', s], 2], 16]]],
-                        ['if', ['>', n, 0], [memcpy, ['i64->ptr', dst], ['i64->ptr', p], n]],
-                        [ret, s]
-                    ]
                 ]
             ]
         ]
@@ -1236,7 +1421,6 @@ xa_air_rt_ffi_exp_walk(Pending, Done, Stk, Sb, Nul, Oob, Ovf) ->
     end.
 
 %% Expand repeated sandbox-gate and FFI trap shorthands across a routine bundle.
-% local
 xa_air_rt_pal_ffi_expand(Forms) ->
     Sb = ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
     Nul = [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]],
@@ -3159,14 +3343,17 @@ xa_air_rt_pal_ffi_routines() ->
                 _Th7 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th6),
                 _Th8 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th7),
                 _Th9 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th8),
-                xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th9)
+                _Th10 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), _Th9),
+                xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th10)
             end
         ),
         _Th5
     ),
     _Th7_1 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th6_1),
-    _Th8_1 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_strings_and_cleanup()), _Th7_1),
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th8_1).
+    _Th8_1 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_cstr_cleanup()), _Th7_1),
+    _Th9_1 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_cbytes()), _Th8_1),
+    _Th10_1 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_strings_and_cleanup()), _Th9_1),
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th10_1).
 
 %% Scan the remaining JSON string with bounded word loads, then copy only after validation.
 % local

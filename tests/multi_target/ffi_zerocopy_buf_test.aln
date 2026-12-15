@@ -1,0 +1,385 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/ffi_zerocopy_buf_test.aln -- Regressions for zero-copy raw-pointer FFI buffers:
+;;;   * Differential parity of ffi-crc32c, ffi-xxh64, ffi-find-byte, ffi-read-bytes-into!,
+;;;     ffi-read-i32-vec, ffi-read-i32-vec-into!, ffi-write-i32-vec, and frameless ffi-read-bytes /
+;;;     ffi-read-str / c-bytes across lengths 0, 1, 7, 15, 16, 31, 32, 63, 64, 128, 1024, 4096.
+;;;   * Error/boundary checks: NULL, negative, start>end, OOB dst, byte<0 / byte>255, pointer wrap,
+;;;     Tier-1 sandbox rejection, shared vs affine FBIP semantics, 0-byte allocation via --gc-stats.
+;;;   * Cross-target: x86-64-linux (--lib-tc=gs & --lib-tc=r15 live C host), aarch64-linux (object +
+;;;     live ELF under qemu-aarch64 when present), x86-64-pc-windows-msvc (COFF object).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check into (pass . fail) and print status.
+(def- zb-chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Run one command and print diagnostics on non-zero exit.
+(def- zb-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let ((r (sys-exec cmd "")))
+    (if (fx= (nth 0 r) 0) nil
+      (print-err (cat "  [rc=" (str (nth 0 r)) "] " label "\n  out: " (nth 1 r) "\n  err: " (nth 2 r))))
+    r))
+
+;; Scan decimal digits from `txt` starting at `i`, returning accumulated integer or -1 if none.
+(def- zb-scan-digits ((txt str) (i i64) (n i64) (acc i64) (any-d bool)) -> i64
+  (if (fx>= i n) (if any-d acc -1)
+    (let ((c (at txt i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (zb-scan-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t)
+        (if any-d acc -1)))))
+
+;; Parse integer following `key=` from `--gc-stats` stderr/stdout, or -1 if absent.
+(def- zb-parse-stat ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0) -1
+      (zb-scan-digits txt (fx+ p (len key)) (len txt) 0 nil))))
+
+;; Standalone Alien suite testing differential parity, error bounds, shared/affine FBIP, and 0-alloc loops.
+(def- zb-suite-part1 () -> str
+  (cat
+    "(def fill-buf-lp ((p int) (i i64) (n i64) (seed i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) n (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 37) seed) 255)) (fill-buf-lp p (fx+ i 1) n seed))))\n"
+    "(def fill-buf ((p int) (n i64) (seed i64)) -> i64 !ffi (fill-buf-lp p 0 n seed))\n"
+    "(def check-u8-eq-lp ((v u8-vec) (s str) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t (if (fx= (u8-vec-ref v i) (byte s i)) (check-u8-eq-lp v s (fx+ i 1) n) nil)))\n"
+    "(def check-u8-eq ((v u8-vec) (s str) (n i64)) -> bool (check-u8-eq-lp v s 0 n))\n"
+    "(def check-len-parity ((n i64)) -> bool !ffi\n"
+    "  (let* ((p (ffi-alloc-buf 8192))\n"
+    "         (_ (fill-buf p n 19))\n"
+    "         (s (ffi-read-str p n))\n"
+    "         (u (ffi-read-bytes p n))\n"
+    "         (ok-s (and (fx= (len s) n) (fx= (u8-vec-len u) n) (check-u8-eq u s n)))\n"
+    "         (c1 (ffi-crc32c p n))\n"
+    "         (c2 (bytes-crc32c s 0 n))\n"
+    "         (big-seed (+ (* 4294967296 3735928559) 3405691582))\n"
+    "         (ok-x (and (= (ffi-xxh64 p n 0) (bytes-xxh64 s 0 n 0))\n"
+    "                    (= (ffi-xxh64 p n 42) (bytes-xxh64 s 0 n 42))\n"
+    "                    (= (ffi-xxh64 p n -1) (bytes-xxh64 s 0 n -1))\n"
+    "                    (= (ffi-xxh64 p n big-seed) (bytes-xxh64 s 0 n big-seed))))\n"
+    "         (last-b (if (fx> n 0) (byte s (fx- n 1)) 77))\n"
+    "         (mid (fx/ n 2))\n"
+    "         (ok-f (and (= (ffi-find-byte p 0 n 0) (bytes-find-byte s 0 0))\n"
+    "                    (= (ffi-find-byte p 0 n 255) (bytes-find-byte s 0 255))\n"
+    "                    (= (ffi-find-byte p 0 n last-b) (bytes-find-byte s 0 last-b))\n"
+    "                    (= (ffi-find-byte p mid n last-b) (bytes-find-byte s mid last-b))\n"
+    "                    (= (ffi-find-byte p mid mid 19) -1)))\n"
+    "         ((dst !u8-vec) (u8-vec-make (fx+ n 8) 170))\n"
+    "         ((dst2 !u8-vec) (ffi-read-bytes-into! dst p n))\n"
+    "         (dst-sh dst2)\n"
+    "         (ok-bi (and (check-u8-eq dst-sh s n)\n"
+    "                     (fx= (u8-vec-ref dst-sh n) 170)\n"
+    "                     (fx= (u8-vec-ref dst-sh (fx+ n 7)) 170)))\n"
+    "         (_ (ffi-free-buf p 8192)))\n"
+    "    (and ok-s (= c1 c2) ok-x ok-f ok-bi)))\n"))
+
+;; Part 2 of standalone Alien suite: i32-vec parity, shared vs affine FBIP, error cases, and zero-alloc loops.
+(def- zb-suite-part2 () -> str
+  (cat
+    "(def fill-i32-lp ((p int) (i i64) (n i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) 0\n"
+    "    (let ((v (cond ((fx= i 0) -2147483648) ((fx= i 1) 2147483647) (t (fx- (fx* i 10007) 500000)))))\n"
+    "      (ffi-write-i32 p (fx* i 4) v) (fill-i32-lp p (fx+ i 1) n))))\n"
+    "(def chk-i32-lp ((p int) (q int) (v i32-vec) (dst2 i32-vec) (i i64) (n i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t\n"
+    "    (let ((ev (ffi-read-i32 p (fx* i 4))))\n"
+    "      (if (and (= (i32-vec-ref v i) ev) (= (i32-vec-ref dst2 i) ev) (= (ffi-read-i32 q (fx* i 4)) ev))\n"
+    "        (chk-i32-lp p q v dst2 (fx+ i 1) n) nil))))\n"
+    "(def check-i32-parity ((n i64)) -> bool !ffi\n"
+    "  (let* ((bytes (if (fx> (fx* (fx+ n 4) 4) 64) (fx* (fx+ n 4) 4) 64))\n"
+    "         (p (ffi-alloc-buf bytes))\n"
+    "         (q (ffi-alloc-buf bytes))\n"
+    "         (_ (fill-i32-lp p 0 n))\n"
+    "         (v (ffi-read-i32-vec p n))\n"
+    "         (wn (ffi-write-i32-vec q n v))\n"
+    "         ((dst !i32-vec) (i32-vec-make (fx+ n 3) -777))\n"
+    "         ((dst2 !i32-vec) (ffi-read-i32-vec-into! dst q n))\n"
+    "         (dst-sh dst2)\n"
+    "         (ok (and (fx= (i32-vec-len v) n) (fx= wn n)\n"
+    "                  (fx= (i32-vec-ref dst-sh n) -777) (fx= (i32-vec-ref dst-sh (fx+ n 2)) -777)\n"
+    "                  (chk-i32-lp p q v dst-sh 0 n)))\n"
+    "         (_ (ffi-free-buf p bytes)) (_ (ffi-free-buf q bytes)))\n"
+    "    ok))\n"
+    "(def check-shared-vs-affine () -> bool !ffi\n"
+    "  (let* ((p (ffi-alloc-buf 64))\n"
+    "         (_ (ffi-write-bytes p 64 \"ABCDEFGH\"))\n"
+    "         (_ (ffi-write-i32 p 16 111)) (_ (ffi-write-i32 p 20 -222))\n"
+    "         (sh-u (u8-vec-from-list (list 1 2 3 4 5 6)))\n"
+    "         (al-u sh-u)\n"
+    "         (up-u (ffi-read-bytes-into! sh-u p 4))\n"
+    "         (up-u2 (apply ffi-read-bytes-into! (list al-u p 4)))\n"
+    "         (sh-i (i32-vec-from-list (list 10 20 30)))\n"
+    "         (al-i sh-i)\n"
+    "         (up-i (ffi-read-i32-vec-into! sh-i (ffi-ptr-add p 16) 2))\n"
+    "         (up-i2 (apply ffi-read-i32-vec-into! (list al-i (ffi-ptr-add p 16) 2)))\n"
+    "         (_ (ffi-free-buf p 64)))\n"
+    "    (and (fx= (u8-vec-ref al-u 0) 1) (fx= (u8-vec-ref al-u 3) 4)\n"
+    "         (fx= (u8-vec-ref up-u 0) 65) (fx= (u8-vec-ref up-u 4) 5)\n"
+    "         (fx= (u8-vec-ref up-u2 0) 65) (fx= (u8-vec-ref up-u2 5) 6)\n"
+    "         (fx= (i32-vec-ref al-i 0) 10) (fx= (i32-vec-ref al-i 1) 20)\n"
+    "         (fx= (i32-vec-ref up-i 0) 111) (fx= (i32-vec-ref up-i 1) -222) (fx= (i32-vec-ref up-i 2) 30)\n"
+    "         (fx= (i32-vec-ref up-i2 0) 111) (fx= (i32-vec-ref up-i2 2) 30))))\n"
+    "(def err-p ((r any)) -> bool (and (vecp r) (eq (at r 0) 'err)))\n"
+    "(def check-errors () -> bool (!ffi !try)\n"
+    "  (let* ((p (ffi-alloc-buf 64))\n"
+    "         (hi (- (* 4294967296 4294967296) 8))\n"
+    "         (u (u8-vec-make 8 0))\n"
+    "         (iv (i32-vec-make 4 0))\n"
+    "         (ok (and\n"
+    "           (err-p (xa-try (lambda () (ffi-crc32c 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-crc32c p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-crc32c p 268435457))))\n"
+    "           (err-p (xa-try (lambda () (ffi-crc32c hi 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-xxh64 0 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-xxh64 p -1 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-xxh64 p 268435457 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-xxh64 p 4 \"bad\"))))\n"
+    "           (err-p (xa-try (lambda () (ffi-xxh64 hi 16 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte 0 0 0 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p -1 4 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p 5 4 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p 0 268435457 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p 0 4 -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p 0 4 256))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte hi 0 16 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes-into! u 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes-into! u p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes-into! u p 9))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes-into! iv p 4))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes-into! u hi 8))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec p 67108865))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec hi 4))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec-into! iv 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec-into! iv p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec-into! iv p 5))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec-into! u p 2))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec-into! iv hi 4))))\n"
+    "           (err-p (xa-try (lambda () (ffi-write-i32-vec 0 4 iv))))\n"
+    "           (err-p (xa-try (lambda () (ffi-write-i32-vec p -1 iv))))\n"
+    "           (err-p (xa-try (lambda () (ffi-write-i32-vec p 3 iv))))\n"
+    "           (err-p (xa-try (lambda () (ffi-write-i32-vec p 4 u))))\n"
+    "           (err-p (xa-try (lambda () (ffi-write-i32-vec hi 4 iv))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes hi 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-str 0 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-str hi 16))))))\n"
+    "         (_ (ffi-free-buf p 64)))\n"
+    "    ok))\n"))
+
+;; Part 3 of standalone Alien suite: zero-alloc loop driver + main entrypoint.
+(def- zb-suite-part3 () -> str
+  (cat
+    "(def zalloc-lp ((p int) (q int) (k i64) (u !u8-vec) (iv !i32-vec) (s i64)) -> i64 !ffi\n"
+    "  (if (fx<= k 0) s\n"
+    "    (let* ((c (ffi-crc32c p 256))\n"
+    "           (f (ffi-find-byte p 0 256 7))\n"
+    "           ((u2 !u8-vec) (ffi-read-bytes-into! u p 256))\n"
+    "           ((i2 !i32-vec) (ffi-read-i32-vec-into! iv p 64))\n"
+    "           (w (ffi-write-i32-vec q 64 i2)))\n"
+    "      (zalloc-lp p q (fx- k 1) u2 i2 (fx+ s (fx+ (fx+ c f) w))))))\n"
+    "(def run-zero-alloc ((iters i64)) -> i64 !ffi\n"
+    "  (let* ((p (ffi-alloc-buf 4096))\n"
+    "         (q (ffi-alloc-buf 4096))\n"
+    "         (_ (fill-buf p 256 7))\n"
+    "         ((ub !u8-vec) (u8-vec-make 256 0))\n"
+    "         ((ib !i32-vec) (i32-vec-make 64 0))\n"
+    "         (acc (zalloc-lp p q iters ub ib 0))\n"
+    "         (_ (ffi-free-buf p 4096)) (_ (ffi-free-buf q 4096)))\n"
+    "    acc))\n"
+    "(def run-len-list ((xs (list i64))) -> bool !ffi\n"
+    "  (if (null xs) t (if (check-len-parity (car xs)) (run-len-list (cdr xs)) nil)))\n"
+    "(def run-i32-list ((xs (list i64))) -> bool !ffi\n"
+    "  (if (null xs) t (if (check-i32-parity (car xs)) (run-i32-list (cdr xs)) nil)))\n"
+    "(def main () -> i64 (!ffi !io !try)\n"
+    "  (let* ((ok1 (run-len-list (list 0 1 7 15 16 31 32 63 64 128 1024 4096)))\n"
+    "         (ok2 (run-i32-list (list 0 1 2 3 7 15 16 31 32 63 64 128 1024)))\n"
+    "         (ok3 (check-shared-vs-affine))\n"
+    "         (ok4 (check-errors)))\n"
+    "    (if (and ok1 ok2 ok3 ok4) (progn (print \"OK_SUITE\") 0) (progn (print (list 'FAIL_SUITE ok1 ok2 ok3 ok4)) 1))))\n"
+    "(def main-zalloc ((n i64)) -> i64 (!ffi !io) (print (run-zero-alloc n)) 0)\n"))
+
+;; Tier-1 sandbox rejection test (runs inside x86-64/aarch64 ELF via xa-jit-sandbox host closures).
+(def- zb-sandbox-src () -> str
+  (cat
+    "(def- mk-x64-tramp ((fn-addr int) (arity i64) (jitvbase int))\n"
+    "  (let* ((tbytes (bytes-concat (list (bytes-byte 195)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr) (bytes-byte 255) (bytes-byte 224))))\n"
+    "         (dataoff 65536) (pad (- 0 (- dataoff (len tbytes)))) (dva (+ jitvbase dataoff))\n"
+    "         (dbytes (bytes-concat (list \"run\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)\n"
+    "                   (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)\n"
+    "                   (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)\n"
+    "                   (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))\n"
+    "    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))\n"
+    "(def- hc-pkg ((forms any) (symalist any) (jitvbase int))\n"
+    "  (let ((hit (assoc (car forms) symalist)))\n"
+    "    (if (null hit) (error \"missing\") (mk-x64-tramp (cdr hit) (cadr forms) jitvbase))))\n"
+    "(def xa-jit-compile-sandbox ((forms any) (symalist any) (jitvbase int) (caps any))\n"
+    "  (hc-pkg forms symalist jitvbase))\n"
+    "(def- sb-rej-p ((f any) (args (list any))) -> bool (!jit !try !dyn !io)\n"
+    "  (let ((r (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list f args) \"all\" 1048576 100000)))\n"
+    "    (if (and (vecp r) (eq (at r 0) 'err) (equal (at r 1) \"Capability violation\")) t (progn (print r) nil))))\n"
+    "(def main () -> i64 (!ffi !jit !io !try !dyn)\n"
+    "  (let* ((p (ffi-alloc-buf 64)) (u (u8-vec-make 16 0)) (iv (i32-vec-make 4 0))\n"
+    "         (ok (and\n"
+    "           (sb-rej-p ffi-crc32c (list p 16))\n"
+    "           (sb-rej-p ffi-xxh64 (list p 16 0))\n"
+    "           (sb-rej-p ffi-find-byte (list p 0 16 65))\n"
+    "           (sb-rej-p ffi-read-bytes-into! (list u p 16))\n"
+    "           (sb-rej-p ffi-read-i32-vec (list p 4))\n"
+    "           (sb-rej-p ffi-read-i32-vec-into! (list iv p 4))\n"
+    "           (sb-rej-p ffi-write-i32-vec (list p 4 iv))\n"
+    "           (sb-rej-p (lambda ((x int)) (ffi-crc32c x 16)) (list p))\n"
+    "           (sb-rej-p (lambda ((x int)) (ffi-find-byte x 0 16 65)) (list p))))\n"
+    "         (_ (ffi-free-buf p 64)))\n"
+    "    (if ok (progn (print \"OK_SB\") 0) (progn (print \"FAIL_SB\") 1))))\n"))
+
+;; Alien --lib source exporting C-ABI wrappers over (c-ptr, i64) and c-bytes.
+(def- zb-lib-src () -> str
+  (cat
+    "(def c-crc ((p int) (n i64)) -> i64 !ffi (ffi-crc32c p n))\n"
+    "(def c-xxh ((p int) (n i64) (seed i64)) -> int !ffi (ffi-xxh64 p n seed))\n"
+    "(def c-find ((p int) (s i64) (e i64) (b i64)) -> i64 !ffi (ffi-find-byte p s e b))\n"
+    "(def c-i32-sum ((p int) (n i64)) -> i64 !ffi (i32-vec-sum (ffi-read-i32-vec p n)))\n"
+    "(def c-i32-copy ((dst int) (src int) (n i64)) -> i64 !ffi\n"
+    "  (let* (((v !i32-vec) (i32-vec-make n 0))\n"
+    "         ((v2 !i32-vec) (ffi-read-i32-vec-into! v src n)))\n"
+    "    (ffi-write-i32-vec dst n v2)))\n"
+    "(def c-cbytes-crc ((s str)) -> i64 (bytes-crc32c s 0 (len s)))\n"
+    "(export-c \"zb_crc\" c-crc ((p c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"zb_xxh\" c-xxh ((p c-ptr) (n i64) (seed i64)) -> u64)\n"
+    "(export-c \"zb_find\" c-find ((p c-ptr) (s i64) (e i64) (b i64)) -> i64)\n"
+    "(export-c \"zb_i32_sum\" c-i32-sum ((p c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"zb_i32_copy\" c-i32-copy ((dst c-ptr) (src c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"zb_cbytes_crc\" c-cbytes-crc ((s c-bytes)) -> i64)\n"))
+
+;; C host harness linked against both --lib-tc=gs and --lib-tc=r15 objects.
+(def- zb-c-host () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern int64_t zb_crc(const void*, int64_t);\n"
+    "extern uint64_t zb_xxh(const void*, int64_t, int64_t);\n"
+    "extern int64_t zb_find(const void*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t zb_i32_sum(const void*, int64_t);\n"
+    "extern int64_t zb_i32_copy(void*, const void*, int64_t);\n"
+    "extern int64_t zb_cbytes_crc(const void*, int64_t);\n"
+    "extern int alien_lib_init(void);\nextern void alien_lib_shutdown(void);\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 2;\n"
+    "  uint8_t buf[1024];\n"
+    "  for (int i = 0; i < 1024; i++) buf[i] = (uint8_t)((i * 37 + 11) & 255);\n"
+    "  buf[777] = 0xFE;\n"
+    "  int64_t c1 = zb_crc(buf, 1024), c2 = zb_cbytes_crc(buf, 1024);\n"
+    "  if (c1 != c2 || zb_cbytes_crc(NULL, 0) != 0 || zb_crc(buf, 0) != 0) return 3;\n"
+    "  int64_t f = zb_find(buf, 100, 1024, 0xFE);\n"
+    "  if (f < 100 || buf[f] != 0xFE) return 4;\n"
+    "  int32_t src[17], dst[17]; int64_t sum = 0;\n"
+    "  for (int i = 0; i < 17; i++) { src[i] = i * 100 - 800; sum += src[i]; }\n"
+    "  if (zb_i32_sum(src, 17) != sum) return 5;\n"
+    "  if (zb_i32_copy(dst, src, 17) != 17 || memcmp(src, dst, sizeof(src)) != 0) return 6;\n"
+    "  printf(\"%lld:%llu\\n\", (long long)c1, (unsigned long long)zb_xxh(buf, 1024, 42));\n"
+    "  alien_lib_shutdown();\n  return 0;\n}\n"))
+
+;; Check each builtin case fails under alien-eval (mode 0) or without !ffi at compile time (mode 1).
+(def- zb-gate-loop ((dir str) (xs (list (pair str str))) (mode i64)) -> bool (!fs !exec)
+  (if (null xs) t
+    (let* ((f (cat dir (if (fx= mode 0) "/ev.aln" "/cap.aln")))
+           (src (if (fx= mode 0)
+                  (cat "(def main () " (cdr (car xs)) ")\n")
+                  (cat "(def main () -> any " (cdr (car xs)) ")\n")))
+           (_ (write-file f src))
+           (cmd (if (fx= mode 0)
+                  (list "./build/alien-eval" "--eval-file" f "--call" "main")
+                  (list "./build/alien" "--file" f "--out-elf" (cat dir "/cap.elf"))))
+           (r (sys-exec cmd ""))
+           (out (cat (nth 1 r) (nth 2 r)))
+           (want (if (fx= mode 0) "FFI error:" "Capability error")))
+      (if (and (not (fx= (nth 0 r) 0)) (s/contains out want))
+        (zb-gate-loop dir (cdr xs) mode)
+        nil))))
+
+;; Verify alien-eval rejects all 7 new !ffi builtins and compile-time !ffi gating rejects missing !ffi.
+(def- zb-test-gates ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((cases (list
+                  (cons "ffi-crc32c" "(ffi-crc32c 1 0)")
+                  (cons "ffi-xxh64" "(ffi-xxh64 1 0 0)")
+                  (cons "ffi-find-byte" "(ffi-find-byte 1 0 0 0)")
+                  (cons "ffi-read-bytes-into!" "(ffi-read-bytes-into! (u8-vec-make 1 0) 1 0)")
+                  (cons "ffi-read-i32-vec" "(ffi-read-i32-vec 1 0)")
+                  (cons "ffi-read-i32-vec-into!" "(ffi-read-i32-vec-into! (i32-vec-make 1 0) 1 0)")
+                  (cons "ffi-write-i32-vec" "(ffi-write-i32-vec 1 1 (i32-vec-make 1 0))")))
+         (st1 (zb-chk st "alien-eval refuses all 7 new !ffi builtins" (zb-gate-loop dir cases 0))))
+    (zb-chk st1 "compile-time !ffi capability check rejects all 7 without !ffi" (zb-gate-loop dir cases 1))))
+
+;; Run native x86-64 parity, --gc-stats zero-alloc, Tier-1 sandbox, C-ABI gs/r15, AArch64, and Win64 checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-ffi-zcbuf"
+    (lambda ((dir str))
+      (let* ((suite-aln (cat dir "/suite.aln"))
+             (suite-elf (cat dir "/suite.x64"))
+             (suite-a64 (cat dir "/suite.a64"))
+             (sb-aln (cat dir "/sb.aln"))
+             (sb-elf (cat dir "/sb.x64"))
+             (lib-aln (cat dir "/lib.aln"))
+             (host-c (cat dir "/host.c"))
+             (_ (write-file suite-aln (cat (zb-suite-part1) (zb-suite-part2) (zb-suite-part3))))
+             (_ (write-file sb-aln (zb-sandbox-src)))
+             (_ (write-file lib-aln (zb-lib-src)))
+             (_ (write-file host-c (zb-c-host)))
+             (st (cons 0 0))
+             ;; 1. Compile and run x86-64 parity + error + shared/affine suite (default + tight 64KiB GC)
+             (b1 (zb-run "build suite x64" (list "./build/alien" "-O2" "--file" suite-aln "--out-elf" suite-elf)))
+             (st (zb-chk st "x86-64 suite compiles (-O2)" (fx= (nth 0 b1) 0)))
+             (r1 (if (fx= (nth 0 b1) 0) (zb-run "run suite x64" (list suite-elf "--call" "main")) (list 1 "" "")))
+             (st (zb-chk st "x86-64 parity + errors + shared/affine PASS" (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) "OK_SUITE\n0"))))
+             (r1g (if (fx= (nth 0 b1) 0) (zb-run "run suite gc64k" (list suite-elf "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
+             (st (zb-chk st "x86-64 tight 64 KiB nursery slow-path fallback PASS" (and (fx= (nth 0 r1g) 0) (equal (s/trim (nth 1 r1g)) "OK_SUITE\n0"))))
+             ;; 2. Zero-allocation proof via --gc-stats
+             (za1 (if (fx= (nth 0 b1) 0) (zb-run "zalloc 100" (list suite-elf "--gc-stats" "--call" "main-zalloc" "--args" "(100)")) (list 1 "" "")))
+             (za2 (if (fx= (nth 0 b1) 0) (zb-run "zalloc 2100" (list suite-elf "--gc-stats" "--call" "main-zalloc" "--args" "(2100)")) (list 1 "" "")))
+             (ab1 (zb-parse-stat (cat (nth 1 za1) (nth 2 za1)) "ALLOC_BYTES="))
+             (ab2 (zb-parse-stat (cat (nth 1 za2) (nth 2 za2)) "ALLOC_BYTES="))
+             (st (zb-chk st "zero-copy + FBIP into! allocates 0 bytes over 2000 iters"
+                   (and (fx= (nth 0 za1) 0) (fx= (nth 0 za2) 0) (fx>= ab1 0) (fx= ab1 ab2))))
+             ;; 3. Tier-1 sandbox rejection + alien-eval + compile-time !ffi gate
+             (bsb (zb-run "build sb x64" (list "./build/alien" "-O1" "--file" sb-aln "--out-elf" sb-elf)))
+             (rsb (if (fx= (nth 0 bsb) 0) (zb-run "run sb x64" (list sb-elf "--call" "main")) (list 1 "" "")))
+             (st (zb-chk st "Tier-1 sandbox rejects all 7 new FFI builtins" (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "OK_SB\n0"))))
+             (st (zb-test-gates dir st))
+             ;; 4. Cross-target: x86-64 --lib-tc=gs & --lib-tc=r15 live C host
+             (ogs (cat dir "/lib_gs.o")) (or15 (cat dir "/lib_r15.o"))
+             (bgs (zb-run "lib gs" (list "./build/alien" "--lib" "-O2" "--lib-tc=gs" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" ogs)))
+             (br15 (zb-run "lib r15" (list "./build/alien" "--lib" "-O2" "--lib-tc=r15" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" or15)))
+             (cc (sh/which "cc"))
+             (st (if (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0) (not (null cc)))
+                   (let* ((l1 (zb-run "link gs" (list cc "-O2" "-pthread" host-c ogs "-o" (cat dir "/h_gs"))))
+                          (l2 (zb-run "link r15" (list cc "-O2" "-pthread" host-c or15 "-o" (cat dir "/h_r15"))))
+                          (e1 (if (fx= (nth 0 l1) 0) (zb-run "run gs" (list (cat dir "/h_gs"))) (list 1 "" "")))
+                          (e2 (if (fx= (nth 0 l2) 0) (zb-run "run r15" (list (cat dir "/h_r15"))) (list 1 "" ""))))
+                     (zb-chk st "x86-64 --lib-tc=gs and --lib-tc=r15 live C host parity"
+                       (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (fx> (len (s/trim (nth 1 e1))) 0)
+                            (equal (nth 1 e1) (nth 1 e2)))))
+                   (zb-chk st "x86-64 --lib-tc=gs and --lib-tc=r15 objects build"
+                     (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0)))))
+             ;; 5. Cross-target: AArch64 Linux object + standalone ELF (+ live QEMU run if available)
+             (ba64o (zb-run "a64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "aarch64-linux" "--file" lib-aln "--out-obj" (cat dir "/lib_a64.o"))))
+             (ba64e (zb-run "a64 suite elf" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" suite-aln "--out-elf" suite-a64)))
+             (st (zb-chk st "aarch64-linux --lib obj + standalone ELF build" (and (fx= (nth 0 ba64o) 0) (fx= (nth 0 ba64e) 0))))
+             (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
+             (st (if (and (fx= (nth 0 ba64e) 0) (stringp qemu) (sh/exec-p qemu))
+                   (let ((rq (zb-run "qemu a64 suite" (list qemu suite-a64 "--call" "main"))))
+                     (zb-chk st "aarch64-linux live parity + errors under qemu-aarch64"
+                       (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_SUITE\n0"))))
+                   (progn (print "  [SKIP] aarch64-linux live run: qemu-aarch64 not found") st)))
+             ;; 6. Cross-target: Win64 MSVC COFF object
+             (bwin (zb-run "win64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" (cat dir "/lib_win.obj"))))
+             (st (zb-chk st "x86-64-pc-windows-msvc --lib COFF object builds" (fx= (nth 0 bwin) 0))))
+        (print (cat "=== ffi_zerocopy_buf_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+        (if (fx= (cdr st) 0) 0 1)))))
