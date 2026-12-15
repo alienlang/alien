@@ -1973,7 +1973,7 @@
 
 ;; Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion.
 (def xa-be-x64-pp-sink-ld32-cmp-ex (ir no-mv-ret-p lv-ctx)
-  (if (not (xa-be-x64-pp-sld-has-cand-p ir)) (cons ir lv-ctx)
+  (if (or (not (xa-be-x64-pp-sld-has-cand-p ir)) (xa-be-x64-pp-local-ctl-p ir nil nil)) (cons ir lv-ctx)
     (let* ((lt-m (xa-be-x64-pp-dm120-lbl-map ir (map)))
            (ref-m (xa-be-x64-collect-ref-lbls ir (map)))
            (ctx (xa-be-x64-pp-sld-lv-ctx ir no-mv-ret-p lv-ctx))
@@ -2500,9 +2500,10 @@
                  (t
                   (xa-be-x64-lcf-scan-pfx1 r1 (fx- rem 1) ref-m nil (fxor rwm (car rwd)) (fxor dm (cdr rwd)) (fxor hrw (car rwd)) (cons ins hd) tl)))))))))))
 
-;; Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+;; Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+;; before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
 ;; Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
-(def- xa-be-x64-lcf-scan-pfx2 (xs (rem i64) ref-m a lim (shk i64) (disp i64) (keep-m i64) rwm dm acc)
+(def- xa-be-x64-lcf-scan-pfx2 (xs (rem i64) ref-m a lim (shk i64) (disp i64) (keep-m i64) (fok bool) rwm dm acc)
   (if (or (null xs) (fx<= rem 0)) nil
     (let ((lm (xa-be-x64-lc-match-ld (xa-be-x64-lcf-skip-lbls xs))))
       (if (and (not (null lm)) (fx= (nth 0 lm) 120) (fx= (nth 2 lm) a) (fx= (nth 4 lm) lim)
@@ -2512,14 +2513,18 @@
           (cond
             ((fx= op 0)
              (if (and (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has ref-m (nth 1 ins))))
-               (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m rwm dm acc) nil))
+               (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m fok rwm dm acc) nil))
             ((or (fx= op 5) (fx= op 6))
-             (if (xa-be-x64-peep-local-lbl-p (nth 2 ins))
-               (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m rwm dm (cons ins acc)) nil))
+             (if (and fok (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+               (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m t rwm dm (cons ins acc)) nil))
             ((not (xa-be-x64-lc-no-store-p op)) nil)
-            (t (let ((rwd (xa-be-x64-lc-rw-def ins)))
+            ((and (not fok) (or (fx= op 76) (fx= op 140))) nil)
+            (t (let ((rwd (xa-be-x64-lc-rw-def ins))
+                     (fok1 (or fok (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 22) (fx= op 23)
+                               (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 28) (fx= op 31)
+                               (fx= op 32) (fx= op 33) (fx= op 61) (fx= op 163))))
                  (if (or (null rwd) (not (fx= (fxand (car rwd) keep-m) 0))) nil
-                   (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m (fxor rwm (car rwd)) (fxor dm (cdr rwd)) (cons ins acc)))))))))))
+                   (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m fok1 (fxor rwm (car rwd)) (fxor dm (cdr rwd)) (cons ins acc)))))))))))
 
 ;; Match FMA + i32 range-check + store + loop latch after `ld3` (inline or via 1-test threaded latch block).
 ;; Returns `(list rdst iv end cc ex-l tail-inc thr-p dm-fma)` or nil.
@@ -2577,7 +2582,7 @@
                               (if (and (or norm-p swap-p)
                                        (not (fx= rw rv)) (not (fx= rt rw)) (not (fx= rres rw)) (not (fx= rres rt))
                                        (or (not hmw) (not (fx= rw rdst)))
-                                       (fx= (fxand rxm (fxshl 1 rw)) 0)
+                                       (fx= (fxand rxm (fxor (fxshl 1 rw) (fxshl 1 rt))) 0)
                                        (fx= (car st) 43) (fx= (nth 1 st) a) (fx= (nth 2 st) rw) (fx= (nth 3 st) rres)
                                        (fx= (xa-idx-disp st) disp)
                                        (fx= (car inc) 11) (equal (nth 2 inc) 1)
@@ -2628,7 +2633,7 @@
                (lim (nth 5 ld1)) (shk (nth 6 ld1)) (disp (nth 7 ld1))
                (r2i (nth 0 ld2)) (rv2 (nth 1 ld2))
                (keep-m (fxor (fxshl 1 r1i) (fxor (fxshl 1 rv1) (fxor (fxshl 1 r2i) (fxshl 1 rv2)))))
-               (p2 (xa-be-x64-lcf-scan-pfx2 (nth 8 ld2) 8 ref-m a lim shk disp keep-m 0 0 nil))
+               (p2 (xa-be-x64-lcf-scan-pfx2 (nth 8 ld2) 8 ref-m a lim shk disp keep-m nil 0 0 nil))
                (ld3 (if (null p2) nil (nth 1 p2)))
                (fm (if (null ld3) nil (xa-be-x64-lcf-match-fma (xa-be-x64-lcf-skip-lbls (nth 9 ld3)) (nth 1 ld3) rv1 rv2 a lim shk disp hdr lt-m))))
           (if (null fm)
@@ -2655,7 +2660,7 @@
                    (ok-iv (and (not (null (xa-be-x64-lcf-inv-cc (nth 1 p0))))
                                (or (fx= (car fi0) 120) (fx= (car fi0) 42)) (fx= (nth 2 fi0) a) (fx= (nth 3 fi0) iv)
                                (fx<= (xa-idx-disp fi0) 2147483600)
-                               (fx= (fxand (fxor all-dm rdst-bit) inv-m) 0)
+                               (fx= (fxand (fxor all-dm rdst-bit) (fxor inv-m 48)) 0)
                                (fx= (fxand keep-m (fxor p1m (fxshl 1 rv))) 0)
                                (xa-be-x64-lc-u2-pfx-ok-p (cdr pfx0) ivem lt-m)
                                (fx>= p1m 0) (fx= (fxand p1m sdm) sdm)
