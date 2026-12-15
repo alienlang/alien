@@ -497,6 +497,41 @@ fun xavPolPosVscrExtCases(): List<Any?> {
                     listOf(21L)
                 )
             )
+        ),
+        listOf(
+            "str-eq-pos-arity2-rdx-clob",
+            true,
+            xavPolFnsDump(
+                listOf(
+                    listOf(
+                        "xfn_streq_p1",
+                        0L,
+                        80L,
+                        true,
+                        listOf(
+                            listOf(0L, "xfn_streq_p1"),
+                            listOf(18L, 5L),
+                            listOf(1L, 5L, 4L),
+                            listOf(20L, 0L),
+                            listOf(9L, "xfn_streq_p1h"),
+                            listOf(4L, 7L, 7L),
+                            listOf(4L, 6L, 7L),
+                            listOf(9L, "rt_b_str_eq"),
+                            listOf(4L, 0L, 7L),
+                            listOf(1L, 4L, 5L),
+                            listOf(19L, 5L),
+                            listOf(21L)
+                        )
+                    ),
+                    listOf(
+                        "xfn_streq_p1h",
+                        0L,
+                        80L,
+                        true,
+                        listOf(listOf(0L, "xfn_streq_p1h"), listOf(70L, 2L, 0L), listOf(4L, 0L, 7L), listOf(21L))
+                    )
+                )
+            )
         )
     )
 }
@@ -954,6 +989,63 @@ fun xavPolNegVscrExtCases(): List<Any?> {
                 )
             ),
             "R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        listOf(
+            "str-eq-neg-rsi-clob",
+            true,
+            xavPolFnsDump(
+                listOf(
+                    listOf(
+                        "xfn_streq_n1",
+                        0L,
+                        80L,
+                        true,
+                        listOf(
+                            listOf(0L, "xfn_streq_n1"),
+                            listOf(18L, 5L),
+                            listOf(1L, 5L, 4L),
+                            listOf(20L, 0L),
+                            listOf(9L, "xfn_streq_n1h"),
+                            listOf(4L, 7L, 7L),
+                            listOf(9L, "rt_b_str_eq"),
+                            listOf(4L, 0L, 7L),
+                            listOf(1L, 4L, 5L),
+                            listOf(19L, 5L),
+                            listOf(21L)
+                        )
+                    ),
+                    listOf(
+                        "xfn_streq_n1h",
+                        0L,
+                        80L,
+                        true,
+                        listOf(listOf(0L, "xfn_streq_n1h"), listOf(70L, 6L, 0L), listOf(4L, 0L, 7L), listOf(21L))
+                    )
+                )
+            ),
+            "call-clobbered register passed in rsi to rt_b_str_eq"
+        ),
+        listOf(
+            "str-eq-neg-rdi-raw",
+            true,
+            xavPolDump(
+                "xfn_streq_n2",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_streq_n2"),
+                    listOf(18L, 5L),
+                    listOf(1L, 5L, 4L),
+                    listOf(20L, 0L),
+                    listOf(4L, 7L, 2L),
+                    listOf(4L, 6L, 7L),
+                    listOf(9L, "rt_b_str_eq"),
+                    listOf(4L, 0L, 7L),
+                    listOf(1L, 4L, 5L),
+                    listOf(19L, 5L),
+                    listOf(21L)
+                )
+            ),
+            "raw/unboxed value passed in rdi to rt_b_str_eq"
         )
     )
 }
@@ -1016,8 +1108,10 @@ fun xavRunVscrUnitTests(): Any? {
             xavAmirRtArity("rt_fma_soft_v4f32") == 1L &&
             xavAmirRtArity("rt_f16_narrow_v") == 1L &&
             xavAmirRtArity("rt_f16_widen_v") == 2L &&
+            xavAmirRtArity("rt_b_str_eq") == 2L &&
             xavAmirRtUseMask("rt_fma_soft_v2f64") == 128L &&
-            xavAmirRtUseMask("rt_f16_widen_v") == 192L) -> {
+            xavAmirRtUseMask("rt_f16_widen_v") == 192L &&
+            xavAmirRtUseMask("rt_b_str_eq") == 192L) -> {
             return Pair(null, "vscr unit failed: vector scratch helper arity/use-mask mismatch")
         }
         !((xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame")) != null) -> {

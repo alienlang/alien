@@ -3563,7 +3563,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_p384_lookup_hw") ||
     al_equal(nm, "rt_mont_gather_hw") ||
     al_equal(nm, "rt_adler32_hw") ||
-    al_equal(nm, "rt_crc32_ieee_hw"));
+    al_equal(nm, "rt_crc32_ieee_hw") ||
+    al_equal(nm, "rt_crc32c_hw"));
 }
 
 /// Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are
