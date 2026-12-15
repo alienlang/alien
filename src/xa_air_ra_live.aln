@@ -2549,13 +2549,13 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half).
-(def xa-air-ra-st-level (v half i n acc)
+(def xa-air-ra-st-level ((v vec) (half i64) (i i64) (n i64) acc)
   (if (fx>= (fx+ i half) n)
     (xa-air-list-to-vec (reverse acc))
     (xa-air-ra-st-level v half (fx+ i 1) n (cons (fxor (vec-ref v i) (vec-ref v (fx+ i half))) acc))))
 
 ;; Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty.
-(def xa-air-ra-st-build-loop (prev half acc)
+(def xa-air-ra-st-build-loop ((prev vec) (half i64) acc)
   (if (fx>= half (vec-len prev))
     (reverse acc)
     (let ((w (xa-air-ra-st-level prev half 0 (vec-len prev) nil)))
@@ -2566,12 +2566,12 @@
   (xa-air-list-to-vec (xa-air-ra-st-build-loop v 1 (list v))))
 
 ;; floor(log2 n) for n >= 1.
-(def xa-air-ra-ilog2 (n acc)
+(def xa-air-ra-ilog2 ((n i64) (acc i64)) -> i64
   (if (fx<= n 1) acc (xa-air-ra-ilog2 (fxshr n 1) (fx+ acc 1))))
 
 ;; OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows,
 ;; fast-pathing lengths 1 and 2 without computing ilog2.
-(def xa-air-ra-st-query (st lo hi)
+(def xa-air-ra-st-query ((st vec) (lo i64) (hi i64)) -> i64
   (let ((d (fx- hi lo)))
     (cond
       ((fx= d 1) (vec-ref (vec-ref st 0) lo))
@@ -2603,12 +2603,14 @@
       (xa-air-ra-xq-pos-masks ipv (fx+ k 1) n csp-v pos-mask caller (cons (if (null pm) m0 (fxor m0 pm)) acc)))))
 
 ;; Fills the next-position table in place for positions `p..maxp`: `nv[p]` is the index of the first interesting
-;; position of `ipv` above `p`.
-(def- xa-air-ra-xq-next-fill ((nv !i64-vec) ipv n k p maxp) -> !i64-vec
+;; position of `ipv` above `p`, caching `np = ipv[k]` (or `maxp + 1` when `k >= n`) in an unboxed `i64`.
+(def- xa-air-ra-xq-next-fill ((nv !i64-vec) (ipv vec) (n i64) (k i64) (np i64) (p i64) (maxp i64)) -> !i64-vec
   (cond
     ((fx> p maxp) nv)
-    ((and (fx< k n) (fx<= (vec-ref ipv k) p)) (xa-air-ra-xq-next-fill nv ipv n (fx+ k 1) p maxp))
-    (t (xa-air-ra-xq-next-fill (i64-vec-set nv p k) ipv n k (fx+ p 1) maxp))))
+    ((fx<= np p)
+     (let ((k1 (fx+ k 1)))
+       (xa-air-ra-xq-next-fill nv ipv n k1 (if (fx< k1 n) (vec-ref ipv k1) (fx+ maxp 1)) p maxp)))
+    (t (xa-air-ra-xq-next-fill (i64-vec-set nv p k) ipv n k np (fx+ p 1) maxp))))
 
 ;; Compact crossing context `(vec ipv n table-a table-b nil next-v)`, `next-v` an i64-vec: when the target has <= 56
 ;; numbered registers (both x86-64 and AArch64), packs `(mask << 4) | kind` into one sparse table (`table-b = nil`) to
@@ -2623,7 +2625,8 @@
                      (xa-air-ra-lx-pos-masks (map-keys exp-m) exp-m (xa-air-ra-tgt-reg-idx-map target) (map))))
          (csp-v (vec-ref clob-map 1))
          (caller (xa-air-ra-tgt-caller-mask target))
-         (next-v (xa-air-ra-xq-next-fill (i64-vec-make (if (fx< maxp 0) 0 (fx+ maxp 1)) 0) ipv n 0 0 maxp)))
+         (np0 (if (fx< 0 n) (vec-ref ipv 0) (fx+ maxp 1)))
+         (next-v (xa-air-ra-xq-next-fill (i64-vec-make (if (fx< maxp 0) 0 (fx+ maxp 1)) 0) ipv n 0 np0 0 maxp)))
     (if (fx<= (vec-len (xa-air-ra-tgt-reg-names target)) 56)
       (vec ipv n (xa-air-ra-st-build (xa-air-ra-xq-packed-vals ipv kv 0 n csp-v pos-mask caller nil)) nil nil next-v)
       (vec ipv n (xa-air-ra-st-build kv)
@@ -2631,7 +2634,7 @@
            nil next-v))))
 
 ;; Queries the packed `(mask << 4) | kind` sparse table over ascending live ranges, accumulating OR in `acc`.
-(def xa-air-ra-xq-ranges-packed (rs nv pt acc)
+(def xa-air-ra-xq-ranges-packed (rs (nv i64-vec) (pt vec) (acc i64))
   (if (null rs)
     (if (fx= acc 0) nil (cons (fxand acc 15) (fxshr acc 4)))
     (let* ((r0 (car rs))
@@ -2646,7 +2649,7 @@
 
 ;; Queries the kinds and clobber mask strictly inside the live ranges; returns `(bits . mask)` or nil.
 ;; When `mt` is nil, `kt` is a single packed `(mask << 4) | kind` sparse table.
-(def xa-air-ra-xq-ranges (rs nv kt mt bits mask)
+(def xa-air-ra-xq-ranges (rs (nv i64-vec) (kt vec) mt (bits i64) (mask i64))
   (cond
     ((null mt)
      (if (and (pairp rs) (null (cdr rs)))
@@ -2683,7 +2686,7 @@
       (xa-air-ra-xq-csps-scan cv (xa-air-ra-vec-first-gt cv (car (car rs)) 0 (vec-len cv)) (cdr (car rs)) acc))))
 
 ;; Prepends the positions `cv[k..]` below `hi`.
-(def xa-air-ra-xq-csps-scan (cv k hi acc)
+(def xa-air-ra-xq-csps-scan ((cv vec) (k i64) (hi i64) acc)
   (if (or (fx>= k (vec-len cv)) (fx>= (vec-ref cv k) hi))
     acc
     (xa-air-ra-xq-csps-scan cv (fx+ k 1) hi (cons (vec-ref cv k) acc))))
