@@ -1274,9 +1274,10 @@ private fun xaAirRtW1sGcArenaRoutinesPart03(): Any? {
                     listOf("ret", 0L)
                 ),
                 listOf(
-                    "let",
+                    "let*",
                     listOf(
                         listOf("tcb", "i64", listOf("tc-load", "base")),
+                        listOf("hwm", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tcb", 73760L)), 0L)),
                         listOf("cur", "i64", listOf("-", "ne", "ns")),
                         listOf("nne", "i64", "ne")
                     ),
@@ -1289,8 +1290,29 @@ private fun xaAirRtW1sGcArenaRoutinesPart03(): Any? {
                         "if",
                         listOf("and", listOf("u<", "cur", "step"), listOf(">", "cur", 0L)),
                         listOf(
-                            "let",
-                            listOf(listOf("tgt", "i64", "cur")),
+                            "let*",
+                            listOf(
+                                listOf(
+                                    "warm",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf("and", listOf("u>", "hwm", "ne"), listOf("u<=", "hwm", "re")),
+                                        listOf("-", "hwm", "ns"),
+                                        "cur"
+                                    )
+                                ),
+                                listOf(
+                                    "tgt",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf("or", listOf("u>=", "cur", 8388608L), listOf("u>", listOf("-", "need", "ns"), 8388608L)),
+                                        "step",
+                                        "warm"
+                                    )
+                                )
+                            ),
                             listOf(
                                 "while",
                                 listOf("and", listOf("u<", "tgt", "step"), listOf("u<", listOf("+", "ns", "tgt"), "need")),
@@ -1327,7 +1349,6 @@ private fun xaAirRtW1sGcArenaRoutinesPart03(): Any? {
                         listOf(
                             "let*",
                             listOf(
-                                listOf("hwm", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tcb", 73760L)), 0L)),
                                 listOf("pf_lo0", "i64", listOf("+", "need", 262144L)),
                                 listOf("pf_lo", "i64", listOf("if", listOf("u>", "hwm", "pf_lo0"), "hwm", "pf_lo0")),
                                 listOf(
@@ -1501,11 +1522,10 @@ private fun xaAirRtW1sGcArenaRoutinesPart03(): Any? {
                         listOf("store-rel", "i64", "rbp_a", 0L, 0L),
                         listOf("store-rel", "i64", "rep_a", 0L, 0L),
                         listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 73768L)),
-                            0L,
-                            0L
+                            "let",
+                            listOf(listOf("tc", "i64", listOf("tc-load", "base"))),
+                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73760L)), 0L, 0L),
+                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73768L)), 0L, 0L)
                         ),
                         listOf("sys-void", "munmap", "rb", listOf("-", "re", "rb"))
                     ),
