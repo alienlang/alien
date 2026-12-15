@@ -3339,10 +3339,11 @@ def xa_air_rt_core_list_part_1():
             [[sym("col"), sym("val")], [sym("idx"), sym("val")]],
             sym("->"),
             [sym("val")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("if"),
                 [sym("!="), [sym("and"), [sym("val->i64"), sym("idx")], 7], 0],
-                [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                [sym("tailcall"), "rt_err_not_num_val"]
             ],
             [
                 sym("let*"),

@@ -3418,10 +3418,11 @@ function xaAirRtCoreListPart1() {
       [[sym("col"), sym("val")], [sym("idx"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("if"),
         [sym("!="), [sym("and"), [sym("val->i64"), sym("idx")], 7n], 0n],
-        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+        [sym("tailcall"), "rt_err_not_num_val"]
       ],
       [
         sym("let*"),
