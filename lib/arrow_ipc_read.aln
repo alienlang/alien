@@ -319,25 +319,37 @@
       (let ((x (bytes-u32-at s q)))
         (if (or (fx< x prev) (fx> x lim)) -1 (offsets32-tail s (fx+ q 4) qend x lim)))))
 
-  ;; Checks 8 int32 offsets per iteration via incremental branchless sign-bit OR (3 live values, zero stack spills).
+  ;; Checks 16 int32 offsets (64 bytes, 1 cache line) per iteration via untagged u64 differences (zero tag shifts,
+  ;; zero spills, single branch).
   (def- offsets32-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (lim i64)) -> i64
     (if (fx>= q qstop) (offsets32-tail s q qend prev lim)
-      (let* ((x0 (bytes-u32-at s q)) (b0 (fx- x0 prev))
-             (x1 (bytes-u32-at s (fx+ q 4))) (b1 (fxor b0 (fx- x1 x0)))
-             (x2 (bytes-u32-at s (fx+ q 8))) (b2 (fxor b1 (fx- x2 x1)))
-             (x3 (bytes-u32-at s (fx+ q 12))) (b3 (fxor b2 (fx- x3 x2)))
-             (x4 (bytes-u32-at s (fx+ q 16))) (b4 (fxor b3 (fx- x4 x3)))
-             (x5 (bytes-u32-at s (fx+ q 20))) (b5 (fxor b4 (fx- x5 x4)))
-             (x6 (bytes-u32-at s (fx+ q 24))) (b6 (fxor b5 (fx- x6 x5)))
-             (x7 (bytes-u32-at s (fx+ q 28)))
-             (bad (fxor b6 (fxor (fx- x7 x6) (fx- lim x7)))))
-        (if (fx< bad 0) -1 (offsets32-fast s (fx+ q 32) qstop qend x7 lim)))))
+      (let* ((up (u64 prev)) (ulim (u64 lim))
+             (x0 (u64 (bytes-u32-at s q))) (b0 (u64- x0 up))
+             (x1 (u64 (bytes-u32-at s (fx+ q 4)))) (b1 (u64-or b0 (u64- x1 x0)))
+             (x2 (u64 (bytes-u32-at s (fx+ q 8)))) (b2 (u64-or b1 (u64- x2 x1)))
+             (x3 (u64 (bytes-u32-at s (fx+ q 12)))) (b3 (u64-or b2 (u64- x3 x2)))
+             (x4 (u64 (bytes-u32-at s (fx+ q 16)))) (b4 (u64-or b3 (u64- x4 x3)))
+             (x5 (u64 (bytes-u32-at s (fx+ q 20)))) (b5 (u64-or b4 (u64- x5 x4)))
+             (x6 (u64 (bytes-u32-at s (fx+ q 24)))) (b6 (u64-or b5 (u64- x6 x5)))
+             (x7 (u64 (bytes-u32-at s (fx+ q 28)))) (b7 (u64-or b6 (u64- x7 x6)))
+             (x8 (u64 (bytes-u32-at s (fx+ q 32)))) (b8 (u64-or b7 (u64- x8 x7)))
+             (x9 (u64 (bytes-u32-at s (fx+ q 36)))) (b9 (u64-or b8 (u64- x9 x8)))
+             (xa (u64 (bytes-u32-at s (fx+ q 40)))) (ba (u64-or b9 (u64- xa x9)))
+             (xb (u64 (bytes-u32-at s (fx+ q 44)))) (bb (u64-or ba (u64- xb xa)))
+             (xc (u64 (bytes-u32-at s (fx+ q 48)))) (bc (u64-or bb (u64- xc xb)))
+             (xd (u64 (bytes-u32-at s (fx+ q 52)))) (bd (u64-or bc (u64- xd xc)))
+             (xe (u64 (bytes-u32-at s (fx+ q 56)))) (be (u64-or bd (u64- xe xd)))
+             (xf (u64 (bytes-u32-at s (fx+ q 60))))
+             (bad (u64-or be (u64-or (u64- xf xe) (u64- ulim xf)))))
+        (if (not (u64= (u64-shr bad 63) 0)) -1
+          (let ((nx (u64-and xf 2147483647)))
+            (offsets32-fast s (fx+ q 64) qstop qend (if (fixnump nx) nx 0) lim))))))
 
   ;; Checks int32 offsets 0..n at p: each below 2^31, nondecreasing and at most limit; returns the last or -1.
   (def- offsets32 ((s str) (p i64) (n i64) (limit i64)) -> i64
     (let* ((lim (if (fx< limit 2147483647) limit 2147483647))
            (qend (fx+ p (fxshl (fx+ n 1) 2)))
-           (qstop (fx- qend 28)))
+           (qstop (fx- qend 60)))
       (if (fx< lim 0) -1 (offsets32-fast s p qstop qend 0 lim))))
 
   ;; Checks remaining int64 offsets at byte offsets q..qend (step 8): nondecreasing and at most limit.
@@ -346,15 +358,18 @@
       (let ((x (m/u60-at s q)))
         (if (or (fx< x prev) (fx> x limit)) -1 (offsets64-tail s (fx+ q 8) qend x limit)))))
 
-  ;; Checks 4 int64 offsets per iteration via incremental branchless sign-bit OR (zero stack spills).
+  ;; Checks 4 int64 offsets per iteration via untagged u64 loads: verifies all 4 < 2^60, nondecreasing, and <= limit.
   (def- offsets64-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (limit i64)) -> i64
     (if (fx>= q qstop) (offsets64-tail s q qend prev limit)
-      (let* ((x0 (m/u60-at s q)) (b0 (fxor x0 (fx- x0 prev)))
-             (x1 (m/u60-at s (fx+ q 8))) (b1 (fxor b0 (fxor x1 (fx- x1 x0))))
-             (x2 (m/u60-at s (fx+ q 16))) (b2 (fxor b1 (fxor x2 (fx- x2 x1))))
-             (x3 (m/u60-at s (fx+ q 24)))
-             (bad (fxor b2 (fxor x3 (fxor (fx- x3 x2) (fx- limit x3))))))
-        (if (fx< bad 0) -1 (offsets64-fast s (fx+ q 32) qstop qend x3 limit)))))
+      (let* ((up (u64 prev)) (ulim (u64 limit))
+             (x0 (bytes-u64-at s q)) (x1 (bytes-u64-at s (fx+ q 8)))
+             (x2 (bytes-u64-at s (fx+ q 16))) (x3 (bytes-u64-at s (fx+ q 24)))
+             (hi (u64-shr (u64-or (u64-or x0 x1) (u64-or x2 x3)) 60))
+             (d (u64-or (u64-or (u64- x0 up) (u64- x1 x0))
+                        (u64-or (u64- x2 x1) (u64-or (u64- x3 x2) (u64- ulim x3))))))
+        (if (or (not (u64= hi 0)) (not (u64= (u64-shr d 63) 0))) -1
+          (let ((nx (u64-and x3 1152921504606846975)))
+            (offsets64-fast s (fx+ q 32) qstop qend (if (fixnump nx) nx 0) limit))))))
 
   ;; Checks int64 offsets 0..n at p: nondecreasing, below 2^60 and at most limit; returns the last or -1.
   (def- offsets64 ((s str) (p i64) (n i64) (limit i64)) -> i64
