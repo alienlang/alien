@@ -308,6 +308,87 @@
                     ((res/Ok f2) (mf/frame-equal? f f2)))))))
       (test-format-bijection fmt ch (fx+ ori 1) (chk ok (cat "bijection-" (str fmt) "-o" (str ori)) errs)))))
 
+;; Compares ch bytes at sb[soff..] and db[doff..] with zero heap allocation.
+(def- px-bytes-eq? ((sb u8-vec) (soff i64) (db u8-vec) (doff i64) (c i64) (ch i64)) -> bool
+  (cond
+    ((fx>= c ch) t)
+    ((fx= (u8-vec-ref sb (fx+ soff c)) (u8-vec-ref db (fx+ doff c)))
+     (px-bytes-eq? sb soff db doff (fx+ c 1) ch))
+    (t nil)))
+
+;; Verifies every pixel byte of dst against eg/d4-map-x and eg/d4-map-y over src with zero allocation.
+(def- verify-d4-exact ((sb u8-vec) (soff i64) (sstride i64) (sw i64) (sh i64)
+                       (db u8-vec) (dstride i64) (dw i64) (dh i64)
+                       (ori i64) (ch i64) (dx i64) (dy i64)) -> bool
+  (cond
+    ((fx>= dy dh) t)
+    ((fx>= dx dw) (verify-d4-exact sb soff sstride sw sh db dstride dw dh ori ch 0 (fx+ dy 1)))
+    (t
+     (let* ((sx (eg/d4-map-x sw sh ori dx dy))
+            (sy (eg/d4-map-y sw sh ori dx dy))
+            (sp (fx+ soff (fx+ (fx* sy sstride) (fx* sx ch))))
+            (dp (fx+ (fx* dy dstride) (fx* dx ch))))
+       (if (px-bytes-eq? sb sp db dp 0 ch)
+         (verify-d4-exact sb soff sstride sw sh db dstride dw dh ori ch (fx+ dx 1) dy)
+         nil)))))
+
+;; Checks frame-orient across orientations 1..8 for one (w, h, fmt, ch, off, pad) against eg/d4-map-x/y.
+(def- test-d4-matrix-oris ((f mf/Frame) (w i64) (h i64) (fmt sym) (ch i64)
+                           (tag-pfx str) (ori i64) (errs (list str))) -> (list str)
+  (if (fx> ori 8)
+    errs
+    (let* ((fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (dw (eg/d4-dst-w w h ori))
+           (dh (eg/d4-dst-h w h ori))
+           (dstride (fx* dw ch))
+           (tag (cat tag-pfx "-" (str fmt) "-" (str w) "x" (str h) "-o" (str ori)))
+           (e1 (match (mf/frame-orient f ori fl pl)
+                 ((res/Err m) (chk nil (cat tag ":" m) errs))
+                 ((res/Ok out)
+                  (let* ((sp0 (mf/frame-plane f 0))
+                         (op0 (mf/frame-plane out 0))
+                         (sb (mf/frame-buffer f (mf/plane-slot sp0)))
+                         (db (mf/frame-buffer out 0))
+                         (layout-ok (and (fx= (mf/frame-width out) dw)
+                                         (fx= (mf/frame-height out) dh)
+                                         (fx= (mf/plane-offset op0) 0)
+                                         (fx= (mf/plane-row-stride op0) dstride)
+                                         (fx= (u8-vec-len db) (fx* dstride dh))
+                                         (not (eq sb db))))
+                         (px-ok (and layout-ok
+                                     (verify-d4-exact sb (mf/plane-offset sp0) (mf/plane-row-stride sp0)
+                                                      w h db dstride dw dh ori ch 0 0))))
+                    (chk px-ok tag errs))))))
+      (test-d4-matrix-oris f w h fmt ch tag-pfx (fx+ ori 1) e1))))
+
+;; Runs all 3 packed channel counts (1, 3, 4) for one shape (w, h) with both padded and tight buffers.
+(def- test-d4-matrix-shape ((w i64) (h i64) (errs (list str))) -> (list str)
+  (let* ((e1 (test-d4-matrix-oris (mk-padded-frame w h 'gray8 1 13 11) w h 'gray8 1 "pad" 1 errs))
+         (e2 (test-d4-matrix-oris (mk-padded-frame w h 'rgb8 3 13 11) w h 'rgb8 3 "pad" 1 e1))
+         (e3 (test-d4-matrix-oris (mk-padded-frame w h 'rgba8 4 13 11) w h 'rgba8 4 "pad" 1 e2))
+         (e4 (test-d4-matrix-oris (mk-padded-frame w h 'gray8 1 0 0) w h 'gray8 1 "tight" 1 e3))
+         (e5 (test-d4-matrix-oris (mk-padded-frame w h 'rgb8 3 0 0) w h 'rgb8 3 "tight" 1 e4))
+         (e6 (test-d4-matrix-oris (mk-padded-frame w h 'rgba8 4 0 0) w h 'rgba8 4 "tight" 1 e5)))
+    e6))
+
+;; Runs exhaustive D4 parity across odd, tile-crossing, tight, padded, and 2K-aliased-stride shapes.
+(def- test-d4-exhaustive-parity ((errs (list str))) -> (list str)
+  (let* ((e1 (test-d4-matrix-shape 1 1 errs))
+         (e2 (test-d4-matrix-shape 1 35 e1))
+         (e3 (test-d4-matrix-shape 35 1 e2))
+         (e4 (test-d4-matrix-shape 31 33 e3))
+         (e5 (test-d4-matrix-shape 32 32 e4))
+         (e6 (test-d4-matrix-shape 33 65 e5))
+         (e7 (test-d4-matrix-shape 65 33 e6))
+         (e8 (test-d4-matrix-shape 1 65 e7))
+         (e9 (test-d4-matrix-shape 65 1 e8))
+         ;; 1024-byte-aligned stride triggers the L1D-alias-avoidance tw=16 tile path.
+         (e10 (test-d4-matrix-oris (mk-padded-frame 19 17 'gray8 1 9 (fx- 1024 19)) 19 17 'gray8 1 "alias1k" 1 e9))
+         (e11 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgb8 3 9 (fx- 1024 57)) 19 17 'rgb8 3 "alias1k" 1 e10))
+         (e12 (test-d4-matrix-oris (mk-padded-frame 19 17 'rgba8 4 9 (fx- 1024 76)) 19 17 'rgba8 4 "alias1k" 1 e11)))
+    e12))
+
 ;; Tests D4 goldens, 5-format bijection, and frame-orient error guards.
 (def- test-d4-and-frame-orient ((errs (list str))) -> (list str)
   (let* ((e1 (test-shape-goldens 5 3 1 errs))
@@ -329,8 +410,9 @@
          (e13 (chk (match (mf/frame-orient f 6 fl (mf/pipeline-limits 100 1000000)) ((res/Err _) t) ((res/Ok _) nil))
                    "ori-plim-wb-reject" e12))
          (e14 (chk (match (mf/frame-orient f 6 fl (mf/pipeline-limits 1000000 10)) ((res/Err _) t) ((res/Ok _) nil))
-                   "ori-plim-wk-reject" e13)))
-    e14))
+                   "ori-plim-wk-reject" e13))
+         (e15 (test-d4-exhaustive-parity e14)))
+    e15))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. TIFF IFD0 (II/MM, odd offset, absent 0 vs 1, str vs u8-vec) & JPEG APP1
