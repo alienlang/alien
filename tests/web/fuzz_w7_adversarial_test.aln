@@ -940,9 +940,71 @@
                  (and (fx>= (wt/webresp-status dec) 200) (fx<= (wt/webresp-status dec) 599)))))
       (fuzz-awc1-loop base (fx+ i 1) x1 (acc-chk cnt "awc1-mut" ok)))))
 
+;; Verify RFC 9111 quoted Cache-Control parsing, trailer Vary/CSP enforcement, and RFC 9110 Connection-nominated stripping.
+(def- test-cache-http-rfc9111-and-trailers ((cnt i64)) -> i64
+  (let* ((cfg (ch/make-responsecachecfg (ch/CacheShared) "n" "https" 3600000 nil nil 65536 nil
+                (list (ch/make-cacheroute "/api" nil)) "" nil))
+         (plan (match (ch/response-cache-validate cfg (list (hc/make-routekey "GET" "/api/x")) 65536)
+                 ((res/Ok x) x) ((res/Err _) (error "plan"))))
+         (req (mk-req "GET" "/api/x" nil (wt/ReqEmpty)))
+         (mk-cc (lambda ((cc str)) -> wt/WebResp (wt/resp-with-header (wt/resp-text 200 "hello") "Cache-Control" cc)))
+         (adm-ttl (lambda ((r wt/WebResp)) -> i64
+                    (let ((a (ch/response-cache-admit plan req r))) (if (null a) -1 (cdr a)))))
+         (r-smug (funcall mk-cc "public, max-age=3600, ext=\"a, s-maxage=10, b\""))
+         (r-esc (funcall mk-cc "public, max-age=3600, ext=\"a\\\"b, s-maxage=10, c\""))
+         (r-bs-priv (funcall mk-cc "public, max-age=60, ext=\"a\\\\\", private"))
+         (r-no-false-ref (funcall mk-cc "public, max-age=60, ext=\"a, no-store, b\""))
+         (r-qma (funcall mk-cc "public, max-age=\"60\""))
+         (r-qma0 (funcall mk-cc "public, max-age=\"0\""))
+         (r-qsma (funcall mk-cc "public, max-age=60, s-maxage=\"15\""))
+         (r-unterm (funcall mk-cc "public, max-age=60, ext=\"unterminated"))
+         (r-trail-junk (funcall mk-cc "public, max-age=60, ext=\"a\"junk"))
+         (r-stray-q (funcall mk-cc "public, max-age=60, ext=foo\"bar"))
+         (r-bad-name (funcall mk-cc "\"no-store\""))
+         (base-h (wt/webresp-headers (funcall mk-cc "public, max-age=60")))
+         (r-tvary-star (wt/make-webresp 200 base-h (list (cons "Vary" "*")) (wt/RespBytes "hi") nil))
+         (r-tvary-unlisted (wt/make-webresp 200 base-h (list (cons "Vary" "X-Tenant")) (wt/RespBytes "hi") nil))
+         (r-tcsp (wt/make-webresp 200 base-h (list (cons "Content-Security-Policy" "script-src 'nonce-abc123'")) (wt/RespBytes "hi") nil))
+         (r-tcspro (wt/make-webresp 200 base-h (list (cons "Content-Security-Policy-Report-Only" "script-src 'nonce-abc123'")) (wt/RespBytes "hi") nil))
+         (r-conn (wt/make-webresp 200
+                   (list (cons "Content-Type" "text/plain") (cons "Connection" "x-hop-secret, X-Hop-Two")
+                         (cons "X-Hop-Secret" "topsecret") (cons "x-hop-two" "secret2") (cons "X-Keep" "ok"))
+                   nil (wt/RespBytes "hi") nil))
+         (env-conn (ch/resp-envelope-encode r-conn))
+         (dec-conn (if (null env-conn) nil (ch/resp-envelope-decode env-conn)))
+         (r-conn-sc (wt/make-webresp 200
+                      (list (cons "Content-Type" "text/plain") (cons "Connection" "set-cookie") (cons "Set-Cookie" "sid=1"))
+                      nil (wt/RespBytes "hi") nil))
+         (r-conn-ct (wt/make-webresp 200
+                      (list (cons "Content-Type" "text/plain") (cons "Connection" "content-type"))
+                      nil (wt/RespBytes "hi") nil))
+         (c1 (acc-chk cnt "quoted ext does not smuggle s-maxage" (fx= (funcall adm-ttl r-smug) 3600000)))
+         (c2 (acc-chk c1 "escaped quote stays inside quoted ext" (fx= (funcall adm-ttl r-esc) 3600000)))
+         (c3 (acc-chk c2 "escaped backslash closes quote before private" (fx= (funcall adm-ttl r-bs-priv) -1)))
+         (c4 (acc-chk c3 "quoted ext with no-store is not falsely refused" (fx= (funcall adm-ttl r-no-false-ref) 60000)))
+         (c5 (acc-chk c4 "quoted max-age=\"60\" accepted" (fx= (funcall adm-ttl r-qma) 60000)))
+         (c6 (acc-chk c5 "quoted max-age=\"0\" refused" (fx= (funcall adm-ttl r-qma0) -1)))
+         (c7 (acc-chk c6 "quoted s-maxage=\"15\" applied in shared cache" (fx= (funcall adm-ttl r-qsma) 15000)))
+         (c8 (acc-chk c7 "malformed/unterminated quoted Cache-Control refused"
+               (and (fx= (funcall adm-ttl r-unterm) -1) (fx= (funcall adm-ttl r-trail-junk) -1)
+                    (fx= (funcall adm-ttl r-stray-q) -1) (fx= (funcall adm-ttl r-bad-name) -1))))
+         (c9 (acc-chk c8 "trailer Vary:* and unlisted Vary rejected"
+               (and (fx= (funcall adm-ttl r-tvary-star) -1) (fx= (funcall adm-ttl r-tvary-unlisted) -1))))
+         (c10 (acc-chk c9 "trailer CSP and CSP-Report-Only nonce rejected"
+                (and (fx= (funcall adm-ttl r-tcsp) -1) (fx= (funcall adm-ttl r-tcspro) -1))))
+         (c11 (acc-chk c10 "AWC1 strips Connection-nominated hop-by-hop headers"
+                (and (not (null dec-conn))
+                     (null (hc/header-values (wt/webresp-headers dec-conn) "x-hop-secret"))
+                     (null (hc/header-values (wt/webresp-headers dec-conn) "x-hop-two"))
+                     (equal (hc/header-values (wt/webresp-headers dec-conn) "x-keep") (list "ok")))))
+         (c12 (acc-chk c11 "Connection:set-cookie still refused and Connection:content-type preserves encode/decode parity"
+                (and (null (ch/resp-envelope-encode r-conn-sc))
+                     (null (ch/resp-envelope-encode r-conn-ct))))))
+    c12))
+
 ;; Run Section 5: cache_http fuzzing.
 (def- run-section-5 () -> i64
-  (test-awc1-fuzz (test-cache-http-security 0)))
+  (test-cache-http-rfc9111-and-trailers (test-awc1-fuzz (test-cache-http-security 0))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. 20,000-Op Signed-i61 GCRA & web.ratelimit_core Fuzzing

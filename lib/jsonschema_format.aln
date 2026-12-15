@@ -250,9 +250,9 @@
            (or (fx< k 4) (not (and (fx= (byte s (fx+ i 2)) 45) (fx= (byte s (fx+ i 3)) 45)))
                (let ((a (fxor (byte s i) 32)) (b (fxor (byte s (fx+ i 1)) 32))) (and (fx= a 120) (fx= b 110)))))))
 
-  ;; Internationalized hostname: U-labels are converted to A-labels (uri IDNA), then checked as a hostname.
+  ;; Internationalized hostname: U-labels and ACE ("--") labels are validated via uri IDNA, then checked as a hostname.
   (def- idn-hostname? ((s str)) -> bool
-    (if (ascii? s)
+    (if (and (ascii? s) (fx< (string-find s "--" 0) 0))
       (hostname? s)
       (match (uri/idna-to-ascii s)
         ((res/Ok a) (hostname? a))
