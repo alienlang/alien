@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_u64_bytes/3, xa_air_rt_pal_u64s_bytes/2, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_routines/0]).
 
@@ -5195,7 +5195,53 @@ xa_air_rt_pal_lib_trim_routines() ->
         ],
         [
             routine,
-            "rt_lib_exit_maybe_trim",
+            "rt_lib_thread_trim",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [static, [ret, 0]],
+                [win64, [ret, 0]],
+                [wasm32, [ret, 0]],
+                [
+                    portable,
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1], [ret, -1]],
+                    [
+                        'let*',
+                        [
+                            [key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]],
+                            [tc, i64, ['call-ext-raw', "pthread_getspecific", 0, key]]
+                        ],
+                        ['if', ['==', tc, 0], [ret, 0]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0]
+                            ],
+                            [ret, -1]
+                        ],
+                        [
+                            'let',
+                            [[hp, i64, [load, i64, ['i64->ptr', ['+', tc, 70016]], 0]]],
+                            [ret, [call, "rt_lib_trim_tc_unused", tc, hp, 1048576]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
+% local
+xa_air_rt_pal_lib_exit_trim_routines() ->
+    [
+        [
+            routine,
+            "rt_lib_exit_maybe_trim_slow",
             nil,
             '->',
             nil,
@@ -5250,7 +5296,11 @@ xa_air_rt_pal_lib_trim_routines() ->
                                 ]
                             ]
                         ],
-                        ['if', ['and', ['not', need_gc], ['not', need_trim]], [ret]],
+                        [
+                            'if',
+                            ['and', ['not', need_gc], ['not', need_trim]],
+                            [progn, [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep], [ret]]
+                        ],
                         ['if', need_gc, [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_run"]]],
                         [
                             'let',
@@ -5267,40 +5317,35 @@ xa_air_rt_pal_lib_trim_routines() ->
         ],
         [
             routine,
-            "rt_lib_thread_trim",
+            "rt_lib_exit_maybe_trim",
             nil,
             '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
+            nil,
+            [attrs, noguard],
             [
                 impl,
-                [static, [ret, 0]],
-                [win64, [ret, 0]],
-                [wasm32, [ret, 0]],
+                [static, [ret]],
+                [win64, [ret]],
+                [wasm32, [ret]],
                 [
                     portable,
-                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1], [ret, -1]],
                     [
                         'let*',
                         [
-                            [key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]],
-                            [tc, i64, ['call-ext-raw', "pthread_getspecific", 0, key]]
+                            [tc, i64, ['tc-load', base]],
+                            [ep, i64, ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1]]
                         ],
-                        ['if', ['==', tc, 0], [ret, 0]],
                         [
                             'if',
                             [
-                                'or',
-                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0],
-                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0]
+                                'and',
+                                ['==', ep, [load, i64, ['i64->ptr', ['+', tc, 70136]], 0]],
+                                ['u<=', ['-', ['hp-get'], ['tc-load', 'nursery-start']], 4194304],
+                                ['u<=', ['-', ['tc-load', 'old-bump'], ['tc-load', 'old-start']], 4194304]
                             ],
-                            [ret, -1]
+                            [ret]
                         ],
-                        [
-                            'let',
-                            [[hp, i64, [load, i64, ['i64->ptr', ['+', tc, 70016]], 0]]],
-                            [ret, [call, "rt_lib_trim_tc_unused", tc, hp, 1048576]]
-                        ]
+                        [tailcall, "rt_lib_exit_maybe_trim_slow"]
                     ]
                 ]
             ]
@@ -5322,6 +5367,7 @@ xa_air_rt_pal_routines() ->
             xa_air_rt_pal_mut_bytes_core(),
             xa_air_rt_pal_mut_bytes_write(),
             xa_air_rt_pal_lib_trim_routines(),
+            xa_air_rt_pal_lib_exit_trim_routines(),
             xa_air_rt_pal_lib_routines()
         ]
     ).
