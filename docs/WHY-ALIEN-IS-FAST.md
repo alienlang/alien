@@ -270,7 +270,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - DDIO/P2P one-shot AllReduce (`<= 512 KB`) beats NCCL by **3.71x-8.59x**.
   - Zero-repack `tcmoe` W4A16/NVFP4/MXFP4 kernels avoid small-batch tile padding.
 - **Verified GPU & CPU results ([`benchmarks.md`](benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)):**
-  - A100-80GB Llama-3 inference vs PyTorch `gpt-fast`: up to **4.18x** faster across all 60 cells (0 PyTorch wins).
+  - A100-80GB Llama-3 inference vs PyTorch `gpt-fast`: **1.05x-4.32x** faster across all 60 cells (60 wins, 0 ties, 0 PyTorch wins).
   - A100-80GB single-GPU LLM pre-training vs PyTorch (`torch.compile` + CUDA Graph + FA2 + fused AdamW): **1.009x** FP32 (`83.1%` MFU) and **1.089x-1.262x** BF16 across all 8 cells (`24/24` strict 5-step parity reps PASS, 0 PyTorch wins).
   - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
   - A100-40GB 43-cell RecSys suite: up to **12.59x** faster (all 43 cells faster in raw latency, 0 PyTorch wins).
