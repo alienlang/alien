@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1596,8 +1596,35 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 		ins := xaBeX64PeepSubstIns(ins0, copyM)
 		r1 := alTail(xs)
 		op := alHead(ins)
-		__xar_case_k := op
+		tsc := func() any {
+			if ((op == 28) &&
+				pairp(lastFlags) &&
+				alEq(alHead(lastFlags), alSym("setcc")) &&
+				(nth(1, ins) == nth(2, lastFlags)) &&
+				(nth(2, ins) == nth(2, lastFlags)) &&
+				alTruthy(xaBeX64InvertibleCcP(nth(3, lastFlags)))) {
+				return xaBeX64PeepTscRw(r1, nth(3, lastFlags), 0, nil, nil)
+			} else {
+				return nil
+			}
+		}()
+		__xar_case_k := func() any { if alTruthy(tsc) { return -1 }; return op }()
 		switch __xar_case_k {
+		case -1:
+			return xaBeX64PeepRunEx(
+				tsc,
+				refM,
+				safeSlotMin,
+				hasJtblP,
+				copyM,
+				andM,
+				slotM,
+				constM,
+				lastFlags,
+				backM,
+				edgeCm,
+				acc,
+			)
 		case 0:
 			return xaBeX64PeepArm0(
 				ins,
@@ -1679,6 +1706,43 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 				acc,
 			)
 		}
+	}
+}
+
+// Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
+// `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
+// the test goes (the setcc and its zero-extension then die with d, via liveness). Scans xs (after the test) across the
+// flag-free moves of `xa-be-x64-pp-scg-ok-p`; ends at a flag writer, or at any other instruction where the flags are
+// dead; another flag reader fails, and so does any label before the first rewritten cmov. Returns the rewritten xs, or
+// nil (also when no cmov was rewritten).
+func xaBeX64PeepTscRw(xs any, cc any, k int64, seen any, acc any) any {
+	ins := func() any { if pairp(xs) { return alHead(xs) }; return nil }()
+	op := func() any { if (pairp(xs) && pairp(alHead(xs))) { return alHead(alHead(xs)) }; return -1 }()
+	if ((xs == nil) || (k > 16)) {
+		return nil
+	} else if ((op == 76) && (alEqual(nth(1, ins), "e") || alEqual(nth(1, ins), "ne"))) {
+		return xaBeX64PeepTscRw(
+			alTail(xs),
+			cc,
+			alWrap((k + 1)),
+			true,
+			alCons([]any{
+				76,
+				func() any { if alEqual(nth(1, ins), "ne") { return cc }; return xaBeX64InvertCc(cc) }(),
+				nth(2, ins),
+				nth(3, ins),
+			}, acc),
+		)
+	} else if alTruthy(member(op, []any{1, 2, 3, 4, 14, 135, 136, 148})) {
+		return xaBeX64PeepTscRw(alTail(xs), cc, alWrap((k + 1)), seen, alCons(ins, acc))
+	} else if (!alTruthy(seen)) {
+		return nil
+	} else if alTruthy(member(op, []any{10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 163})) {
+		return xaRevPrepend(acc, xs)
+	} else if alTruthy(xaBeX64PpR2FlagsDeadP(xs, 16)) {
+		return xaRevPrepend(acc, xs)
+	} else {
+		return nil
 	}
 }
 
@@ -5645,9 +5709,56 @@ func xaBeX64PpTryR2Ex3(ins any, r1 any, ltM any, refM any, st32M any, lposM any,
 		pairp(alTail(r1)) &&
 		alEqual(alHead(alTail(r1)), []any{28, nth(2, ins), nth(2, ins)})) {
 		return xaBeX64PpTrySetccCmov(nth(1, ins), nth(2, ins), alTail(alTail(r1)), ltM, noMvRetP)
+	} else if ((op == 140) &&
+		alTruthy(xaBeX64InvertibleCcP(nth(1, ins))) &&
+		pairp(r1) &&
+		alEqual(alHead(r1), []any{141, nth(2, ins)})) {
+		return xaBeX64PpTrySetccGapCmov(nth(1, ins), nth(2, ins), alTail(r1), nil, 0, ltM, noMvRetP)
 	} else {
 		return nil
 	}
+}
+
+// `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
+// then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
+// flags no instruction in between changed, so the cmov reads the compare's flags directly (with cc inverted for e),
+// and the setcc + movzx go too when c is dead after the cmov. Returns `(cons rev-emitted rest)` or nil.
+// local
+func xaBeX64PpTrySetccGapCmov(cc any, c int64, xs any, gap any, k int64, ltM any, noMvRetP any) any {
+	if ((xs == nil) || (k > 8)) {
+		return nil
+	} else if (alEqual(alHead(xs), []any{28, c, c}) && (k > 0)) {
+		return xaBeX64PpScmLoop(cc, c, alTail(xs), 0, gap, ltM, noMvRetP)
+	} else if alTruthy(xaBeX64PpScgOkP(alHead(xs), c)) {
+		return xaBeX64PpTrySetccGapCmov(
+			cc,
+			c,
+			alTail(xs),
+			alCons(alHead(xs), gap),
+			alWrap((k + 1)),
+			ltM,
+			noMvRetP,
+		)
+	} else {
+		return nil
+	}
+}
+
+// A flag-free instruction (mov-rr 1, mov-rm 2, mov-mr 3, mov-ri 4 (always `movl $imm`, never `xor`), lea 14, mov-rm32 135,
+// mov-mr32 136, lea-sib 148) none of whose operand fields is the register c (so it neither reads nor writes c).
+// local
+func xaBeX64PpScgOkP(ins any, c int64) any {
+	return alAnd(
+		pairp(ins),
+		func() any {
+			return alAnd(
+				member(alHead(ins), []any{1, 2, 3, 4, 14, 135, 136, 148}),
+				func() any {
+					return (!(alTruthy(member(c, alTail(ins)))))
+				},
+			)
+		},
+	)
 }
 
 func xaBeX64PpTryR2Ex(ins any, r1 any, ltM any, refM any, noMvRetP any) any {
@@ -6828,7 +6939,8 @@ func xaBeX64PpTrySetccCmov(cc any, c int64, xs any, ltM any, noMvRetP any) any {
 	return xaBeX64PpScmLoop(cc, c, xs, 0, nil, ltM, noMvRetP)
 }
 
-// Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+// Inner scanner for `xa-be-x64-pp-try-setcc-cmov`: up to 2 mov-rr / mov-ri (`(4 r k)` always encodes as `movl $k`, never
+// the flag-clobbering `xor`) not touching c before the cmov.
 // local
 func xaBeX64PpScmLoop(cc any, c int64, xs any, k int64, mid any, ltM any, noMvRetP any) any {
 	if (xs == nil) {
