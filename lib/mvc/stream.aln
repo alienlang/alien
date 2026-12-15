@@ -144,6 +144,8 @@
       ((or (fx< uid 0) (fx< epoch 0) (fx< after-seq 0)) (res/Err "stream-grant: negative uid, epoch or cursor"))
       ((or (fx= (len sid) 0) (fx> (len sid) 256)) (res/Err "stream-grant: invalid sid"))
       ((or (fx< ttl-s 1) (fx> ttl-s 300)) (res/Err "stream-grant: ttl must be 1..300 s"))
+      ((or (fx< now-u 0) (fx> now-u (fx- 1152921504606846975 ttl-s)))
+       (res/Err "stream-grant: timestamp out of range"))
       (t (res/Ok (make-streamattachgrant token uid epoch sid channel after-seq (fx+ now-u ttl-s))))))
 
   ;; JSON body of the POST /mvc/stream/grant reply consumed by /mvc/stream.js.
@@ -362,10 +364,10 @@
     (ring-push-cap c op (STREAM-RING-CAP) (STREAM-RING-MAX-BYTES)))
 
   ;; Channel re-anchored at watermark w: every stale ring entry (all are below w) is cleared, and the ring holds
-  ;; just op when the re-anchor was caused by an op at w.
+  ;; just op when the re-anchor was caused by an op at w. Empty rings use oldest=1, newest=0 so w at 2^60 - 1 never wraps.
   (def- re-anchor ((c ChanState) (w i64) (op (? mt/StreamOp))) -> ChanState
     (if (null op)
-      (make-chanstate w (map) (fx+ w 1) w 0 (chanstate-subs c))
+      (make-chanstate w (map) 1 0 0 (chanstate-subs c))
       (make-chanstate w (put (map) w op) w w (op-bytes op) (chanstate-subs c))))
 
   ;; One subscriber after the channel reached broker-seq s (op is the op at s, nil for a watermark sweep): a gapped
@@ -416,7 +418,7 @@
   ;; Watermark sweep: a durable watermark w beyond broker-seq proves a lost final publish, so the channel
   ;; re-anchors at w and every subscriber below w is gapped with SubResync(w).
   (def- on-sweep ((st BrokerSt) (ch str) (w i64)) -> BrokerSt (!actors !try)
-    (if (not (mt/stream-channel-valid-p ch))
+    (if (or (not (mt/stream-channel-valid-p ch)) (fx< w 0))
       st
       (let ((c (chan-get st ch)))
         (if (fx<= w (chanstate-seq c))
@@ -444,6 +446,13 @@
         (grants-of (cdr ks) gm pk
           (if (and (not (null g)) (equal (princ-key (streamattachgrant-uid g) (streamattachgrant-sid g)) pk)) (fx+ acc 1) acc)))))
 
+  ;; Four times cap, saturated at 2^60 - 1 so large caps never wrap 61-bit i64 into a negative limit.
+  (def- cap-quad ((c i64)) -> i64
+    (cond
+      ((fx<= c 0) 0)
+      ((fx> c 288230376151711743) 1152921504606846975)
+      (t (fx* 4 c))))
+
   ;; Mint: purge expired grants, then store g unless it is invalid, expired, a duplicate token, beyond the
   ;; outstanding-grant caps (4 x max-global overall, 4 x max-per-principal per principal), or issued to an
   ;; identity the ledger already revoked.
@@ -457,9 +466,9 @@
               (fx= (len (streamattachgrant-sid g)) 0)
               (fx> now-u (streamattachgrant-expires-at-unix g))
               (has gm (streamattachgrant-id g))
-              (fx>= (len gm) (fx* 4 (brokerst-max-global st)))
+              (fx>= (len gm) (cap-quad (brokerst-max-global st)))
               (fx>= (grants-of (map-keys gm) gm (princ-key (streamattachgrant-uid g) (streamattachgrant-sid g)) 0)
-                    (fx* 4 (brokerst-max-per st)))
+                    (cap-quad (brokerst-max-per st)))
               (revoked-p st (streamattachgrant-uid g) (streamattachgrant-epoch g) (streamattachgrant-sid g)))
         (make-brkres (brokerst-with-grants st gm) nil 0 "stream: grant refused")
         (make-brkres (brokerst-with-grants st (put gm (streamattachgrant-id g) g)) t 0 ""))))
@@ -871,10 +880,10 @@
   ;; 5. Broker client API
   ;; ---------------------------------------------------------------------------
 
-  ;; Start a StreamBroker with per-principal and global subscriber caps (each clamped to >= 1).
+  ;; Start a StreamBroker with per-principal and global subscriber caps (each clamped to [1, 268435456]).
   (def stream-broker-start ((max-per-principal i64) (max-global i64)) -> StreamBroker (!io !actors !try)
-    (let ((mp (if (fx< max-per-principal 1) 1 max-per-principal))
-          (mg (if (fx< max-global 1) 1 max-global)))
+    (let ((mp (cond ((fx< max-per-principal 1) 1) ((fx> max-per-principal 268435456) 268435456) (t max-per-principal)))
+          (mg (cond ((fx< max-global 1) 1) ((fx> max-global 268435456) 268435456) (t max-global))))
       (spawn (lambda () (brk-loop (make-brokerst (map) (map) (map) (map) (map) (map) (map) 0 1 mp mg) nil nil nil)) nil)))
 
   ;; Register a minted grant (t iff stored; see on-mint for the refusals).
