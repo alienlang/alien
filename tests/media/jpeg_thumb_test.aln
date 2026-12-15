@@ -7,6 +7,7 @@
 (import image :as img)
 (import png :as png)
 (import jpeg :as jpg)
+(import jpeg_color :as jcol)
 (import jpeg_enc :as jenc)
 (import jpeg_thumb :as jth)
 (import jpeg_thumb_geom :as jtg)
@@ -480,27 +481,59 @@
       (check-r5-vs-sw-scale j 8 (cat tag " 1/8"))
       (test-r5-dims-loop (cdr ds)))))
 
-;; Verifies progressive scaled 1/2, 1/4, 1/8 R5 fast path matches pinned scalar reference digests and enforces tight budget.
-(def- check-prog-r5-case ((path str) (sc i64) (b0 i64) (b1 i64)) -> i64 (!io !fs-ro)
+;; Verifies progressive scaled 1/2, 1/4, 1/8 R5 fast path matches pinned full 32B scalar SHA-256 and enforces strict budgets.
+(def- check-prog-r5-case ((path str) (sc i64) (exp-hex str)) -> i64 (!io !fs-ro)
   (let* ((raw (read-file path))
          (lim (img/image-default-limits))
+         (hw (jcol/prog-idct-r5-hw-ok?))
          (im (unwrap-ok (jth/jpeg-decode-scaled raw sc lim) (cat path " sc=" (str sc))))
          (px (img/image-bytes im))
          (dg (sha256 (bytes-from-tvec px 0 (u8-vec-len px)))))
-    (check (and (fx= (byte dg 0) b0) (fx= (byte dg 1) b1)) (cat path " sc=" (str sc) " sha256 parity"))
+    (check (equal (hex-str dg 0 8 "") exp-hex) (cat path " sc=" (str sc) " sha256 parity"))
+    (if hw
+      (let* ((pr (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 raw sc lim 100000000) (cat path " direct R5")))
+             (px2 (img/image-bytes (car pr)))
+             (spent (fx- 100000000 (cdr pr))))
+        (check (equal (bytes-from-tvec px 0 (u8-vec-len px)) (bytes-from-tvec px2 0 (u8-vec-len px2)))
+               (cat path " direct R5 == scaled"))
+        (match (jpg/jpeg-decode-prog-scaled-r5 raw sc lim (fx- spent 1))
+          ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat path " exact-1 budget err")))
+          ((res/Ok _) (error (cat path " spent-1 budget must fail")))))
+      0)
     (match (jth/jpeg-decode-scaled-work raw sc lim 64)
-      ((res/Err _) 0)
+      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat path " tight budget err")))
       ((res/Ok _) (error (cat path " tight budget should fail")))))
   0)
 
-;; Tests Wave M1B progressive 4:2:0 scaled R5 streaming decode (1/2, 1/4, 1/8) on multi-scan fixtures.
+;; Converts binary SHA-256 string to lowercase hex for full 32-byte digest assertions.
+(def- hex-str ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let* ((b (byte s i))
+           (h "0123456789abcdef"))
+      (hex-str s (fx+ i 1) n (cat acc (cat (sub h (fxshr b 4) (fx+ (fxshr b 4) 1))
+                                           (sub h (fxand b 15) (fx+ (fxand b 15) 1))))))))
+
+;; Tests Wave M1B progressive 4:2:0 scaled R5 streaming decode (1/2, 1/4, 1/8), max-pixels cap, and invalid bh0/qt guards.
 (def- test-m1b-prog-scaled-r5 () -> i64 (!io !fs-ro)
-  (check-prog-r5-case "tests/data/image/jpg_prog_256.jpg" 2 6 233)
-  (check-prog-r5-case "tests/data/image/jpg_prog_256.jpg" 4 80 171)
-  (check-prog-r5-case "tests/data/image/jpg_prog_256.jpg" 8 115 205)
-  (check-prog-r5-case "tests/data/image/jpg_prog_420.jpg" 2 181 208)
-  (check-prog-r5-case "tests/data/image/jpg_prog_420.jpg" 4 46 126)
-  (check-prog-r5-case "tests/data/image/jpg_prog_420.jpg" 8 10 92)
+  (check-prog-r5-case "tests/data/image/jpg_prog_256.jpg" 2 "06e9c7f4035eef1f")
+  (check-prog-r5-case "tests/data/image/jpg_prog_256.jpg" 4 "50ab21aac07f7135")
+  (check-prog-r5-case "tests/data/image/jpg_prog_256.jpg" 8 "73cdb2b88dce614e")
+  (check-prog-r5-case "tests/data/image/jpg_prog_420.jpg" 2 "b5d065aadbde0a4d")
+  (check-prog-r5-case "tests/data/image/jpg_prog_420.jpg" 4 "2e7eb7f7c23da759")
+  (check-prog-r5-case "tests/data/image/jpg_prog_420.jpg" 8 "0a5c27f24558f593")
+  ;; Direct exported jpeg-decode-prog-scaled-r5 must enforce ImageLimits.max-pixels!
+  (let* ((raw (read-file "tests/data/image/jpg_prog_256.jpg"))
+         (lim1 (img/image-limits-i64 16384 16384 1 1073741824)))
+    (match (jpg/jpeg-decode-prog-scaled-r5 raw 2 lim1 100000000)
+      ((res/Err _) 0)
+      ((res/Ok _) (error "direct prog-scaled-r5 ignored max-pixels=1"))))
+  ;; Exported prog-render-420-scaled-r5 must return empty u8-vec on invalid bh0 or short qt (never trap).
+  (let* ((c0 (u8-vec-make 1024 0)) (qt (i64-vec-make 64 1)) (sqt (i64-vec-make 16 1)))
+    (check (fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 17 2 1048576 c0 c0 c0 qt qt qt 2 2 1 2)) 0)
+           "bad bh0 returns empty")
+    (check (fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 2 1048576 c0 c0 c0 sqt qt qt 2 2 1 1)) 0)
+           "short qt returns empty"))
   0)
 
 ;; Entrypoint executing all Wave 13 Part B thumbnail tests and returning "MEDIA_JPEG_THUMB_OK".

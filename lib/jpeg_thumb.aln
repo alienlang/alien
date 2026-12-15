@@ -686,15 +686,16 @@
           ((res/Err e) (res/Err e))
           ((res/Ok pr) (res/Ok pr))))))
 
-  ;; Decodes progressive SOF2 JPEG at allowlisted eff-s in {2, 4, 8} with per-component jdmaster.c scaling.
   ;; Decodes progressive JPEG at eff-s in {2, 4, 8}: tries R5 compact 16-bit streaming fast path first, else scalar fallback.
   (def- decode-prog-scaled ((data str) (lay jpg/JpegSofLayout) (eff-s i64) (lim img/ImageLimits)
                             (rem-work i64)) -> (res/Result (pair img/Image i64) str)
     (match (jpg/jpeg-decode-prog-scaled-r5 data eff-s lim rem-work)
       ((res/Ok pr) (res/Ok pr))
-      ((res/Err _)
-       (match (jpg/jpeg-parse-prog-for-region data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim)
-                                              (img/imagelimits-max-bytes lim) rem-work)
+      ((res/Err e)
+       (if (equal e "jpeg: work budget exceeded")
+         (res/Err e)
+         (match (jpg/jpeg-parse-prog-for-region data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim)
+                                                (img/imagelimits-max-bytes lim) rem-work)
          ((res/Err e) (res/Err e))
          ((res/Ok pp)
           (let* ((w (jpg/jpegprogparsed-w pp)) (h (jpg/jpegprogparsed-h pp)) (nf (jpg/jpegprogparsed-ncomp pp))
@@ -716,7 +717,7 @@
                      (geom (build-scaled-geom w h nf hs vs bw mh mv eff-s)))
                 (match (assemble-scaled-img sw sh nf (jpg/jpegprogparsed-cs pp) (vec p0 p1 p2 (i32-vec-make 0 0)) geom)
                   ((res/Err e) (res/Err e))
-                  ((res/Ok im) (res/Ok (cons im (fx- rw1 idct-cost)))))))))))))
+                  ((res/Ok im) (res/Ok (cons im (fx- rw1 idct-cost))))))))))))))
 
   ;; Skips repeated 0xFF fill bytes during zero-alloc entropy pre-check, returning (marker . next-pos) or (-1 . n).
   (def- skip-ent-ff ((data str) (pos i64) (n i64)) -> (pair i64 i64)

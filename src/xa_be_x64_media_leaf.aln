@@ -1154,9 +1154,9 @@
          (a2 (xa-asm a1
                (mov-rr 9 0) (and-ri 9 15) (shr-ri 0 4)
                (cmp-ri 9 0) (jcc "ne" "Lr5jp_f0_nz")
-               ;; sz == 0: r==15 => ZRL (k+=16, must stay <= se); r<15 => EOBn!
+               ;; sz == 0: r==15 => ZRL (k+=16, valid up to se+1 for terminal ZRL); r<15 => EOBn!
                (cmp-ri 0 15) (jcc "ne" "Lr5jp_f0_eb")
-               (add-ri 8 16) (mov-rm 6 4 56) (cmp-rr 8 6) (jcc "g" "Lr5jp_rb") (jmp "Lr5jp_f0_lp")
+               (add-ri 8 16) (mov-rm 6 4 56) (add-ri 6 1) (cmp-rr 8 6) (jcc "g" "Lr5jp_rb") (jmp "Lr5jp_f0_lp")
                (label "Lr5jp_f0_eb")
                (cmp-ri 0 0) (jcc "e" "Lr5jp_next")
                (cmp-rr 0 13) (jcc "a" "Lr5jp_rb")
