@@ -399,7 +399,10 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     (Rtn =:= "rt_ffi_write_zigzag_from") orelse
                     (Rtn =:= "rt_ffi_write_zigzag_array") orelse
                     (Rtn =:= "rt_ffi_write_bytes") orelse
-                    (Rtn =:= "rt_ffi_write_i64_dec")) of
+                    (Rtn =:= "rt_ffi_write_i64_dec") orelse
+                    (Rtn =:= "rt_ffi_crc32c") orelse
+                    (Rtn =:= "rt_ffi_find_byte") orelse
+                    (Rtn =:= "rt_ffi_write_i32_vec")) of
                     true -> "fix";
                     false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
                         (Rtn =:= "rt_ffi_write_i32") orelse
@@ -429,7 +432,10 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                                 (Rtn =:= "rt_b_f64_vec_filter_sel") orelse
                                 (Rtn =:= "rt_b_i32_vec_add") orelse
                                 (Rtn =:= "rt_b_i32_vec_pack_cond") orelse
-                                (Rtn =:= "rt_b_i32_vec_filter_sel")) of
+                                (Rtn =:= "rt_b_i32_vec_filter_sel") orelse
+                                (Rtn =:= "rt_ffi_read_i32_vec") orelse
+                                (Rtn =:= "rt_ffi_read_i32_vec_into") orelse
+                                (Rtn =:= "rt_fbip_ffi_read_i32_vec_into")) of
                                 true -> ["kind", "i32-vec"];
                                 false -> case ((Rtn =:= "rt_b_f32_vec_make") orelse
                                     (Rtn =:= "rt_b_f32_vec_from_list") orelse
@@ -452,7 +458,10 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                                         (Rtn =:= "rt_b_u8_vec_copy_str_2d") orelse
                                         (Rtn =:= "rt_fbip_u8_vec_copy_str_2d") orelse
                                         (Rtn =:= "rt_b_u8_vec_blit_2d") orelse
-                                        (Rtn =:= "rt_fbip_u8_vec_blit_2d")) of
+                                        (Rtn =:= "rt_fbip_u8_vec_blit_2d") orelse
+                                        (Rtn =:= "rt_ffi_read_bytes") orelse
+                                        (Rtn =:= "rt_ffi_read_bytes_into") orelse
+                                        (Rtn =:= "rt_fbip_ffi_read_bytes_into")) of
                                         true -> ["kind", "u8-vec"];
                                         false -> case ((Rtn =:= "rt_b_make_map") orelse
                                             (Rtn =:= "rt_b_map_put") orelse
@@ -2839,7 +2848,11 @@ xa_air_opt_h_inline_leaf_rt_p(RtName) ->
                 (RtName =:= "rt_ffi_write_zigzag_from") orelse
                 (RtName =:= "rt_ffi_write_zigzag_array") orelse
                 (RtName =:= "rt_ffi_write_bytes") orelse
-                (RtName =:= "rt_ffi_write_i64_dec"))
+                (RtName =:= "rt_ffi_write_i64_dec") orelse
+                (RtName =:= "rt_ffi_crc32c") orelse
+                (RtName =:= "rt_ffi_xxh64") orelse
+                (RtName =:= "rt_ffi_find_byte") orelse
+                (RtName =:= "rt_ffi_write_i32_vec"))
     end.
 
 %% True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.

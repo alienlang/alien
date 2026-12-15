@@ -1146,13 +1146,23 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_ffi_cbytes_to_val") ||
                 (rt_name == "rt_ffi_cmutbytes_to_val") ||
                 (rt_name == "rt_ffi_handle_set") ||
-                (rt_name == "rt_ffi_handle_put")) {
+                (rt_name == "rt_ffi_handle_put") ||
+                (rt_name == "rt_ffi_crc32c") ||
+                (rt_name == "rt_ffi_read_i32_vec")) {
                 2
             } else if ((rt_name == "rt_fbip_vec_set") ||
                 (rt_name == "rt_fbip_map_put") ||
                 (rt_name == "rt_fbip_ffi_read_f64_vec_into") ||
-                (rt_name == "rt_ffi_f64_dot_ptr_u")) {
+                (rt_name == "rt_ffi_f64_dot_ptr_u") ||
+                (rt_name == "rt_ffi_xxh64") ||
+                (rt_name == "rt_ffi_read_bytes_into") ||
+                (rt_name == "rt_fbip_ffi_read_bytes_into") ||
+                (rt_name == "rt_ffi_read_i32_vec_into") ||
+                (rt_name == "rt_fbip_ffi_read_i32_vec_into") ||
+                (rt_name == "rt_ffi_write_i32_vec")) {
                 3
+            } else if (rt_name == "rt_ffi_find_byte") {
+                4
             } else if (rt_name == "rt_fbip_f64_vec_axpy_u") {
                 2
             } else if ((rt_name == "rt_ffi_leb128_dec_bmi2") || (rt_name == "rt_ffi_leb128_enc_bmi2")) {

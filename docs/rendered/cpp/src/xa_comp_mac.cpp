@@ -1707,8 +1707,16 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{2}, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add");
   } else if (al_equal(name, "ffi-read-bytes")) {
     return al_list(int64_t{2}, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes");
+  } else if (al_equal(name, "ffi-read-bytes-into!")) {
+    return al_list(int64_t{3}, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into");
   } else if (al_equal(name, "ffi-write-bytes")) {
     return al_list(int64_t{3}, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes");
+  } else if (al_equal(name, "ffi-crc32c")) {
+    return al_list(int64_t{2}, "rt_ffi_crc32c", "rt_clo_ffi_crc32c");
+  } else if (al_equal(name, "ffi-xxh64")) {
+    return al_list(int64_t{3}, "rt_ffi_xxh64", "rt_clo_ffi_xxh64");
+  } else if (al_equal(name, "ffi-find-byte")) {
+    return al_list(int64_t{4}, "rt_ffi_find_byte", "rt_clo_ffi_find_byte");
   } else if (al_equal(name, "ffi-read-str")) {
     return al_list(int64_t{2}, "rt_ffi_read_str", "rt_clo_ffi_read_str");
   } else if (al_equal(name, "ffi-read-cstr")) {
@@ -1821,6 +1829,12 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{2}, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec");
   } else if (al_equal(name, "ffi-write-i64-vec")) {
     return al_list(int64_t{3}, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec");
+  } else if (al_equal(name, "ffi-read-i32-vec")) {
+    return al_list(int64_t{2}, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec");
+  } else if (al_equal(name, "ffi-read-i32-vec-into!")) {
+    return al_list(int64_t{3}, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into");
+  } else if (al_equal(name, "ffi-write-i32-vec")) {
+    return al_list(int64_t{3}, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec");
   } else if (al_equal(name, "ffi-f64-dot-ptr")) {
     return al_list(int64_t{3}, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr");
   } else if (al_equal(name, "ffi-f64-dot-norm-ptr")) {
@@ -4925,6 +4939,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         "ffi-read-u32",
         "ffi-read-u32-be",
         "ffi-read-u8",
+        "ffi-crc32c",
         "ffi-zeroize!",
         "ffi-handle-set",
         "ffi-handle-put",
@@ -4958,7 +4973,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "ffi-memcpy",
       "ffi-memset",
       "ffi-write-f64-vec",
-      "ffi-write-i64-vec"
+      "ffi-write-i64-vec",
+      "ffi-write-i32-vec"
     ))) {
       return int64_t{1};
     } else {
@@ -4977,6 +4993,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "ffi-write-leb128",
       "ffi-write-zigzag",
       "ffi-write-i64-dec",
+      "ffi-find-byte",
       "ext-bytes-crc32c",
       "ext-bytes-cmp-str-range"
     ))) {
@@ -5135,14 +5152,15 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       const auto sr = xa_typ_builtin_ret_str(hname, argc);
       if (!(al_equal(sr, int64_t{0}))) {
         return sr;
-      } else if (al_equal(argc, int64_t{2}) &&
-        al_truthy(xa_str_in(
-          hname,
-          "ffi-read-u64-be",
-          "ext-bytes-i64-at",
-          "ext-bytes-u64-at",
-          "mut-bytes-i64-at"
-        ))) {
+      } else if ((al_equal(argc, int64_t{2}) &&
+          al_truthy(xa_str_in(
+            hname,
+            "ffi-read-u64-be",
+            "ext-bytes-i64-at",
+            "ext-bytes-u64-at",
+            "mut-bytes-i64-at"
+          ))) ||
+        (al_equal(argc, int64_t{3}) && al_equal(hname, "ffi-xxh64"))) {
         return "int";
       } else if ((al_equal(argc, int64_t{1}) &&
           al_truthy(xa_str_in(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap"))) ||
@@ -5245,9 +5263,16 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         (al_equal(argc, int64_t{7}) && al_equal(hname, "i64-vec-jpeg-fdct8x8"))) {
         return "i64-vec";
       } else if ((al_equal(argc, int64_t{1}) && al_equal(hname, "i32-vec-from-list")) ||
-        (al_equal(argc, int64_t{2}) && al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add"))) ||
+        (al_equal(argc, int64_t{2}) &&
+          al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec"))) ||
         (al_equal(argc, int64_t{3}) &&
-          al_truthy(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
+          al_truthy(xa_str_in(
+            hname,
+            "i32-vec-set",
+            "ffi-read-i32-vec-into!",
+            "fd-mmap-read-i32-vec",
+            "bytes-to-i32-vec"
+          ))) ||
         (al_equal(argc, int64_t{4}) && al_equal(hname, "i32-vec-filter-sel")) ||
         (al_equal(argc, int64_t{5}) &&
           al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8"))) ||
@@ -5267,6 +5292,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
             "u8-vec-set-u16",
             "u8-vec-set-u32",
             "u8-vec-set-u56",
+            "ffi-read-bytes-into!",
             "fd-mmap-read-u8"
           ))) ||
         (al_equal(argc, int64_t{4}) && al_equal(hname, "u8-vec-fill")) ||

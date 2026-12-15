@@ -773,7 +773,8 @@ def xa_uq_fresh_prod_type(hn, argc):
         (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))):
         return "f32-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "i32-vec-from-list")) or
-        (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "i32-vec-make", "i32-vec-add")))):
+        (al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")))):
         return "i32-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "u8-vec-from-list")) or
         (al_equal(argc, 2) and
@@ -935,7 +936,7 @@ def xa_uq_upd_result_base(hn, vbase):
         return "f64-vec"
     elif al_equal(hn, "f32-vec-set"):
         return "f32-vec"
-    elif al_equal(hn, "i32-vec-set"):
+    elif (al_equal(hn, "i32-vec-set") or al_equal(hn, "ffi-read-i32-vec-into!")):
         return "i32-vec"
     elif al_truthy(xa_str_in(
         hn,
@@ -945,7 +946,8 @@ def xa_uq_upd_result_base(hn, vbase):
         "u8-vec-set-u56",
         "u8-vec-copy-str",
         "u8-vec-copy-str-2d",
-        "u8-vec-fill"
+        "u8-vec-fill",
+        "ffi-read-bytes-into!"
     )):
         return "u8-vec"
     elif al_equal(hn, "vec-set"):
@@ -976,7 +978,9 @@ def xa_uq_upd_target_idx(hn, argc):
                 al_equal(hn, "u8-vec-set-u56") or
                 al_equal(hn, "u8-vec-copy-str") or
                 al_equal(hn, "map-put") or
-                al_equal(hn, "ffi-read-f64-vec-into!"))) or
+                al_equal(hn, "ffi-read-f64-vec-into!") or
+                al_equal(hn, "ffi-read-bytes-into!") or
+                al_equal(hn, "ffi-read-i32-vec-into!"))) or
         (al_equal(argc, 4) and al_equal(hn, "u8-vec-fill")) or
         (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy-str-2d")) or
         (al_equal(argc, 2) and (al_equal(hn, "map-del") or al_equal(hn, "del")))):
@@ -1458,7 +1462,16 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(bhn))) or
                         (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(bhn))) or
                         (al_equal(argc, 3) and
-                            al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) or
+                            al_truthy(xa_str_in(
+                                bhn,
+                                "u8-vec-find",
+                                "__xa_raw_f64_struct_p",
+                                "__xa_raw_i64_struct_p",
+                                "ffi-write-bytes",
+                                "ffi-write-f64-vec",
+                                "ffi-write-i64-vec",
+                                "ffi-write-i32-vec"
+                            ))) or
                         (al_equal(argc, 4) and
                             al_truthy(xa_str_in(
                                 bhn,

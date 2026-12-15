@@ -845,6 +845,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_cleanup_unwind") ||
 				alEqual(lbl, "rt_ffi_clear_last_err") ||
 				alEqual(lbl, "rt_ffi_copy_at") ||
+				alEqual(lbl, "rt_ffi_crc32c") ||
 				alEqual(lbl, "rt_ffi_cstr_to_val"))
 		case 101:
 			return alEqual(lbl, "rt_ffi_ext_bytes_wrap")
@@ -852,6 +853,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 			return (alEqual(lbl, "rt_ffi_f64_dot_norm_ptr") ||
 				alEqual(lbl, "rt_ffi_f64_dot_ptr") ||
 				alEqual(lbl, "rt_ffi_f64_dot_ptr_u") ||
+				alEqual(lbl, "rt_ffi_find_byte") ||
 				alEqual(lbl, "rt_ffi_find_json_special") ||
 				alEqual(lbl, "rt_ffi_free_buf"))
 		case 104:
@@ -876,12 +878,15 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_ptr_null_p"))
 		case 114:
 			return (alEqual(lbl, "rt_ffi_read_bytes") ||
+				alEqual(lbl, "rt_ffi_read_bytes_into") ||
 				alEqual(lbl, "rt_ffi_read_cstr") ||
 				alEqual(lbl, "rt_ffi_read_f32") ||
 				alEqual(lbl, "rt_ffi_read_f64") ||
 				alEqual(lbl, "rt_ffi_read_f64_vec") ||
 				alEqual(lbl, "rt_ffi_read_f64_vec_into") ||
 				alEqual(lbl, "rt_ffi_read_i32") ||
+				alEqual(lbl, "rt_ffi_read_i32_vec") ||
+				alEqual(lbl, "rt_ffi_read_i32_vec_into") ||
 				alEqual(lbl, "rt_ffi_read_i64") ||
 				alEqual(lbl, "rt_ffi_read_i64_fx") ||
 				alEqual(lbl, "rt_ffi_read_i64_vec") ||
@@ -919,6 +924,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_write_f64") ||
 				alEqual(lbl, "rt_ffi_write_f64_vec") ||
 				alEqual(lbl, "rt_ffi_write_i32") ||
+				alEqual(lbl, "rt_ffi_write_i32_vec") ||
 				alEqual(lbl, "rt_ffi_write_i64") ||
 				alEqual(lbl, "rt_ffi_write_i64_dec") ||
 				alEqual(lbl, "rt_ffi_write_i64_vec") ||
@@ -929,6 +935,8 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_write_zigzag") ||
 				alEqual(lbl, "rt_ffi_write_zigzag_array") ||
 				alEqual(lbl, "rt_ffi_write_zigzag_from"))
+		case 120:
+			return alEqual(lbl, "rt_ffi_xxh64")
 		case 122:
 			return alEqual(lbl, "rt_ffi_zeroize")
 		default:
@@ -1956,6 +1964,8 @@ func xavAmirRtArityFfi(nm string) int64 {
 				return 0
 			} else if (alEqual(nm, "rt_ffi_cleanup_unwind") || alEqual(nm, "rt_ffi_cstr_to_val")) {
 				return 1
+			} else if alEqual(nm, "rt_ffi_crc32c") {
+				return 2
 			} else if alEqual(nm, "rt_ffi_copy_at") {
 				return 5
 			} else {
@@ -1975,6 +1985,8 @@ func xavAmirRtArityFfi(nm string) int64 {
 				alEqual(nm, "rt_ffi_f64_dot_ptr_u") ||
 				alEqual(nm, "rt_ffi_find_json_special")) {
 				return 3
+			} else if alEqual(nm, "rt_ffi_find_byte") {
+				return 4
 			} else {
 				return -1
 			}
@@ -2034,6 +2046,7 @@ func xavAmirRtArityFfi(nm string) int64 {
 				alEqual(nm, "rt_ffi_read_f64") ||
 				alEqual(nm, "rt_ffi_read_f64_vec") ||
 				alEqual(nm, "rt_ffi_read_i32") ||
+				alEqual(nm, "rt_ffi_read_i32_vec") ||
 				alEqual(nm, "rt_ffi_read_i64") ||
 				alEqual(nm, "rt_ffi_read_i64_fx") ||
 				alEqual(nm, "rt_ffi_read_i64_vec") ||
@@ -2043,7 +2056,9 @@ func xavAmirRtArityFfi(nm string) int64 {
 				alEqual(nm, "rt_ffi_read_u64_be") ||
 				alEqual(nm, "rt_ffi_read_u8")) {
 				return 2
-			} else if alEqual(nm, "rt_ffi_read_f64_vec_into") {
+			} else if (alEqual(nm, "rt_ffi_read_f64_vec_into") ||
+				alEqual(nm, "rt_ffi_read_bytes_into") ||
+				alEqual(nm, "rt_ffi_read_i32_vec_into")) {
 				return 3
 			} else if (alEqual(nm, "rt_ffi_read_leb128_to") ||
 				alEqual(nm, "rt_ffi_read_zigzag_array") ||
@@ -2093,6 +2108,7 @@ func xavAmirRtArityFfi(nm string) int64 {
 				alEqual(nm, "rt_ffi_write_f64") ||
 				alEqual(nm, "rt_ffi_write_f64_vec") ||
 				alEqual(nm, "rt_ffi_write_i32") ||
+				alEqual(nm, "rt_ffi_write_i32_vec") ||
 				alEqual(nm, "rt_ffi_write_i64") ||
 				alEqual(nm, "rt_ffi_write_i64_vec") ||
 				alEqual(nm, "rt_ffi_write_u32_be") ||
@@ -2105,6 +2121,12 @@ func xavAmirRtArityFfi(nm string) int64 {
 				return 4
 			} else if (alEqual(nm, "rt_ffi_write_zigzag_array") || alEqual(nm, "rt_ffi_write_zigzag_from")) {
 				return 5
+			} else {
+				return -1
+			}
+		case 120:
+			if alEqual(nm, "rt_ffi_xxh64") {
+				return 3
 			} else {
 				return -1
 			}

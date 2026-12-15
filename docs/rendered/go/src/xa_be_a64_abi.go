@@ -513,7 +513,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 			} else if (alEqual(rtName, "rt_b_map_put") ||
 				alEqual(rtName, "rt_b_vec_set") ||
 				alEqual(rtName, "rt_slice_chk") ||
-				alEqual(rtName, "rt_crc32c_hw")) {
+				alEqual(rtName, "rt_crc32c_hw") ||
+				alEqual(rtName, "rt_ffi_xxh64")) {
 				return 3
 			} else if alEqual(rtName, "rt_alloc_clo") {
 				return 4
@@ -546,7 +547,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				alEqual(rtName, "rt_b_pmap_vec") ||
 				alEqual(rtName, "rt_b_slice_eq") ||
 				alEqual(rtName, "rt_b_sys_exec") ||
-				alEqual(rtName, "rt_equal_bool")) {
+				alEqual(rtName, "rt_equal_bool") ||
+				alEqual(rtName, "rt_ffi_crc32c")) {
 				return 2
 			} else if (alEqual(rtName, "rt_b_map_fold") || alEqual(rtName, "rt_ryu_format")) {
 				return 3
@@ -659,6 +661,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				alEqual(rtName, "rt_b_u8_vec_find") ||
 				alEqual(rtName, "rt_b_xa_jit_call")) {
 				return 3
+			} else if alEqual(rtName, "rt_ffi_find_byte") {
+				return 4
 			} else {
 				return -1
 			}
@@ -738,7 +742,7 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return 3
 		} else if alEqual(rtName, "rt_jit_invoke_tramp") {
 			return 7
-		} else if alEqual(rtName, "rt_b_f64_vec_axpy_u") {
+		} else if (alEqual(rtName, "rt_b_f64_vec_axpy_u") || alEqual(rtName, "rt_ffi_read_i32_vec")) {
 			return 2
 		} else {
 			return -1
@@ -762,6 +766,7 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_bytes_patch_u32") ||
 			alEqual(rtName, "rt_b_map_get_str_sub") ||
 			alEqual(rtName, "rt_ffi_f64_dot_ptr_u") ||
+			alEqual(rtName, "rt_ffi_write_i32_vec") ||
 			alEqual(rtName, "rt_sha1_blocks_shani")) {
 			return 3
 		} else if alEqual(rtName, "rt_map_get_str_range") {
@@ -792,7 +797,7 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return 1
 		} else if alEqual(rtName, "rt_fbip_f64_vec_axpy_u") {
 			return 2
-		} else if alEqual(rtName, "rt_sha256_blocks_shani") {
+		} else if (alEqual(rtName, "rt_sha256_blocks_shani") || alEqual(rtName, "rt_ffi_read_bytes_into")) {
 			return 3
 		} else {
 			return -1
@@ -808,6 +813,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 	case 24:
 		if alEqual(rtName, "rt_arena_unwind_to_depth") {
 			return 2
+		} else if alEqual(rtName, "rt_ffi_read_i32_vec_into") {
+			return 3
 		} else {
 			return -1
 		}
@@ -818,7 +825,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return -1
 		}
 	case 27:
-		if alEqual(rtName, "rt_b_unix_read_line_bounded") {
+		if (alEqual(rtName, "rt_b_unix_read_line_bounded") ||
+			alEqual(rtName, "rt_fbip_ffi_read_bytes_into")) {
 			return 3
 		} else {
 			return -1
@@ -826,6 +834,12 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 	case 28:
 		if alEqual(rtName, "rt_b_bytes_find_html_special") {
 			return 2
+		} else {
+			return -1
+		}
+	case 29:
+		if alEqual(rtName, "rt_fbip_ffi_read_i32_vec_into") {
+			return 3
 		} else {
 			return -1
 		}

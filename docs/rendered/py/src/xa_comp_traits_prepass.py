@@ -1947,6 +1947,13 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-write-f64-vec") or
                 al_equal(nm, "ffi-read-i64-vec") or
                 al_equal(nm, "ffi-write-i64-vec") or
+                al_equal(nm, "ffi-read-i32-vec") or
+                al_equal(nm, "ffi-read-i32-vec-into!") or
+                al_equal(nm, "ffi-write-i32-vec") or
+                al_equal(nm, "ffi-read-bytes-into!") or
+                al_equal(nm, "ffi-crc32c") or
+                al_equal(nm, "ffi-xxh64") or
+                al_equal(nm, "ffi-find-byte") or
                 al_equal(nm, "ffi-f64-dot-ptr") or
                 al_equal(nm, "ffi-f64-dot-norm-ptr")):
                 return "ffi"

@@ -970,7 +970,7 @@ fun xaUqFreshProdType(hn: Any?, argc: Any?): Any? {
             return "f32-vec"
         }
         ((argc == 1L && hn == "i32-vec-from-list") ||
-            (argc == 2L && (xaStrIn(hn, "i32-vec-make", "i32-vec-add")) != null)) -> {
+            (argc == 2L && (xaStrIn(hn, "i32-vec-make", "i32-vec-add", "ffi-read-i32-vec")) != null)) -> {
             return "i32-vec"
         }
         ((argc == 1L && hn == "u8-vec-from-list") ||
@@ -1152,12 +1152,13 @@ fun xaUqUpdResultBase(hn: Any?, vbase: Any?): Any? {
         hn == "f32-vec-set" -> {
             return "f32-vec"
         }
-        hn == "i32-vec-set" -> {
+        (hn == "i32-vec-set" || hn == "ffi-read-i32-vec-into!") -> {
             return "i32-vec"
         }
         (xaStrIn(
             hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56",
-            "u8-vec-copy-str", "u8-vec-copy-str-2d", "u8-vec-fill"
+            "u8-vec-copy-str", "u8-vec-copy-str-2d", "u8-vec-fill",
+            "ffi-read-bytes-into!"
         )) != null -> {
             return "u8-vec"
         }
@@ -1196,7 +1197,9 @@ fun xaUqUpdTargetIdx(hn: Any?, argc: Any?): Any? {
                     hn == "u8-vec-set-u56" ||
                     hn == "u8-vec-copy-str" ||
                     hn == "map-put" ||
-                    hn == "ffi-read-f64-vec-into!")) ||
+                    hn == "ffi-read-f64-vec-into!" ||
+                    hn == "ffi-read-bytes-into!" ||
+                    hn == "ffi-read-i32-vec-into!")) ||
             (argc == 4L && hn == "u8-vec-fill") ||
             (argc == 5L && hn == "u8-vec-copy-str-2d") ||
             (argc == 2L && (hn == "map-del" || hn == "del"))) -> {
@@ -1985,7 +1988,11 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                             ((argc == 1L && xaUqRo1argP(bhn) != null) ||
                                 (argc == 2L && xaUqRo2argP(bhn) != null) ||
                                 (argc == 3L &&
-                                    (xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")) != null) ||
+                                    (xaStrIn(
+                                        bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p",
+                                        "ffi-write-bytes", "ffi-write-f64-vec", "ffi-write-i64-vec",
+                                        "ffi-write-i32-vec"
+                                    )) != null) ||
                                 (argc == 4L &&
                                     (xaStrIn(
                                         bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update",

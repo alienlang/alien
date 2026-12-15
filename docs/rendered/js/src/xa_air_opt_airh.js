@@ -421,7 +421,10 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_ffi_write_zigzag_from") ||
     al_equal(rtn, "rt_ffi_write_zigzag_array") ||
     al_equal(rtn, "rt_ffi_write_bytes") ||
-    al_equal(rtn, "rt_ffi_write_i64_dec"))) {
+    al_equal(rtn, "rt_ffi_write_i64_dec") ||
+    al_equal(rtn, "rt_ffi_crc32c") ||
+    al_equal(rtn, "rt_ffi_find_byte") ||
+    al_equal(rtn, "rt_ffi_write_i32_vec"))) {
     return "fix";
   } else if ((al_equal(rtn, "rt_ffi_write_i64") ||
     al_equal(rtn, "rt_ffi_write_i32") ||
@@ -451,7 +454,10 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_f64_vec_filter_sel") ||
     al_equal(rtn, "rt_b_i32_vec_add") ||
     al_equal(rtn, "rt_b_i32_vec_pack_cond") ||
-    al_equal(rtn, "rt_b_i32_vec_filter_sel"))) {
+    al_equal(rtn, "rt_b_i32_vec_filter_sel") ||
+    al_equal(rtn, "rt_ffi_read_i32_vec") ||
+    al_equal(rtn, "rt_ffi_read_i32_vec_into") ||
+    al_equal(rtn, "rt_fbip_ffi_read_i32_vec_into"))) {
     return ["kind", "i32-vec"];
   } else if ((al_equal(rtn, "rt_b_f32_vec_make") ||
     al_equal(rtn, "rt_b_f32_vec_from_list") ||
@@ -474,7 +480,10 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_u8_vec_copy_str_2d") ||
     al_equal(rtn, "rt_fbip_u8_vec_copy_str_2d") ||
     al_equal(rtn, "rt_b_u8_vec_blit_2d") ||
-    al_equal(rtn, "rt_fbip_u8_vec_blit_2d"))) {
+    al_equal(rtn, "rt_fbip_u8_vec_blit_2d") ||
+    al_equal(rtn, "rt_ffi_read_bytes") ||
+    al_equal(rtn, "rt_ffi_read_bytes_into") ||
+    al_equal(rtn, "rt_fbip_ffi_read_bytes_into"))) {
     return ["kind", "u8-vec"];
   } else if ((al_equal(rtn, "rt_b_make_map") ||
     al_equal(rtn, "rt_b_map_put") ||
@@ -2268,7 +2277,19 @@ function xaAirOptHInlineLeafRtP(rtName) {
                                                                     al_equal(rtName, "rt_ffi_write_zigzag_from") ||
                                                                     (
                                                                       al_equal(rtName, "rt_ffi_write_zigzag_array") ||
-                                                                      (al_equal(rtName, "rt_ffi_write_bytes") || al_equal(rtName, "rt_ffi_write_i64_dec"))
+                                                                      (
+                                                                        al_equal(rtName, "rt_ffi_write_bytes") ||
+                                                                        (
+                                                                          al_equal(rtName, "rt_ffi_write_i64_dec") ||
+                                                                          (
+                                                                            al_equal(rtName, "rt_ffi_crc32c") ||
+                                                                            (
+                                                                              al_equal(rtName, "rt_ffi_xxh64") ||
+                                                                              (al_equal(rtName, "rt_ffi_find_byte") || al_equal(rtName, "rt_ffi_write_i32_vec"))
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
                                                                     )
                                                                   )
                                                                 )

@@ -1572,7 +1572,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_equal(rtn, "rt_ffi_write_zigzag_from") ||
     al_equal(rtn, "rt_ffi_write_zigzag_array") ||
     al_equal(rtn, "rt_ffi_write_bytes") ||
-    al_equal(rtn, "rt_ffi_write_i64_dec"));
+    al_equal(rtn, "rt_ffi_write_i64_dec") ||
+    al_equal(rtn, "rt_ffi_crc32c") ||
+    al_equal(rtn, "rt_ffi_xxh64") ||
+    al_equal(rtn, "rt_ffi_find_byte") ||
+    al_equal(rtn, "rt_ffi_write_i32_vec"));
 }
 
 /// True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
@@ -1847,6 +1851,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_equal(rtn, "rt_ffi_write_zigzag") ||
     al_equal(rtn, "rt_ffi_write_bytes") ||
     al_equal(rtn, "rt_ffi_write_i64_dec") ||
+    al_equal(rtn, "rt_ffi_crc32c") ||
+    al_equal(rtn, "rt_ffi_xxh64") ||
+    al_equal(rtn, "rt_ffi_find_byte") ||
+    al_equal(rtn, "rt_ffi_write_i32_vec") ||
     al_equal(rtn, "rt_ffi_ptr_add")) {
     return al_put(nz_m, p1, true);
   } else {
@@ -1873,6 +1881,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_equal(rtn, "rt_ffi_write_zigzag_array") ||
     al_equal(rtn, "rt_ffi_write_bytes") ||
     al_equal(rtn, "rt_ffi_write_i64_dec") ||
+    al_equal(rtn, "rt_ffi_crc32c") ||
+    al_equal(rtn, "rt_ffi_find_byte") ||
+    al_equal(rtn, "rt_ffi_write_i32_vec") ||
     al_equal(rtn, "rt_ffi_find_json_special") ||
     al_equal(rtn, "rt_ffi_skip_json_ws"));
 }
