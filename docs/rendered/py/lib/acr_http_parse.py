@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 4 structs | 39 effectful]
+# [Alien pure view (python) | 150 fns, 4 structs | 39 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -123,31 +123,25 @@ AcrHttpParse__TlsBufRes = AcrHttpParse__TlsBufOk | AcrHttpParse__TlsBufTooLarge 
 def acr_http_parse__ascii_lower(s: str) -> str:
     return bytes_ascii_downcase(s)
 
-# Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
+# Advances index i past leading HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3; any byte above SP stops at once).
 # local
 def acr_http_parse__trim_left_idx(s: str, i: int, n: int) -> int:
     if ((i >= n) or
         al_truthy((
             lambda b:
-                (
-                    al_bool((b > 32)) or
-                    al_bool((not (al_num_eq(b, 32) or al_num_eq(b, 9) or al_num_eq(b, 13) or al_num_eq(b, 10))))
-                )
+                (al_bool((b > 32)) or al_bool((not (al_num_eq(b, 32) or al_num_eq(b, 9)))))
         )(al_at(s, i)))):
         return i
     else:
         return acr_http_parse__trim_left_idx(s, al_wrap((i + 1)), n)
 
-# Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
+# Retreats index hi past trailing HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3).
 # local
 def acr_http_parse__trim_right_idx(s: str, lo: int, hi: int) -> int:
     if ((hi <= lo) or
         al_truthy((
             lambda b:
-                (
-                    al_bool((b > 32)) or
-                    al_bool((not (al_num_eq(b, 32) or al_num_eq(b, 9) or al_num_eq(b, 13) or al_num_eq(b, 10))))
-                )
+                (al_bool((b > 32)) or al_bool((not (al_num_eq(b, 32) or al_num_eq(b, 9)))))
         )(al_at(s, al_wrap((hi - 1)))))):
         return hi
     else:
@@ -983,23 +977,45 @@ def acr_http_parse__header_has_token_ci_loop(val: str, pos: int, n: int, target_
 def acr_http_parse__header_has_token_ci_p(val: str, target_lower: str) -> bool:
     return acr_http_parse__header_has_token_ci_loop(val, 0, al_len(val), target_lower)
 
+# Returns t if any string element of xs carries exact comma-separated token target-lower (case-insensitive).
+# local
+def acr_http_parse__header_list_has_token_ci_p(xs: list[str], target_lower: str) -> bool:
+    if (xs is None):
+        return None
+    elif (stringp(head(xs)) and al_truthy(acr_http_parse__header_has_token_ci_p(head(xs), target_lower))):
+        return True
+    else:
+        return acr_http_parse__header_list_has_token_ci_p(tail(xs), target_lower)
+
 # Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+# Handles both single-string and list-valued Connection entries so repeated Connection lines never fail open.
 # local
 def acr_http_parse__should_keep_alive_p(version: str, headers: AcrHttpParse__HttpHeaders) -> bool:
     conn0 = headers.get("connection")
-    conn = (conn0 if stringp(conn0) else "")
-    if ((conn is None) or al_num_eq(al_len(conn), 0)):
+    if (conn0 is None):
         return al_bool((not al_equal(version, "HTTP/1.0")))
-    elif (al_equal(conn, "keep-alive") or al_equal(conn, "Keep-Alive")):
-        return True
-    elif (al_equal(conn, "close") or al_equal(conn, "Close")):
-        return None
-    elif al_truthy(acr_http_parse__header_has_token_ci_p(conn, "close")):
-        return None
-    elif al_equal(version, "HTTP/1.0"):
-        return acr_http_parse__header_has_token_ci_p(conn, "keep-alive")
+    elif stringp(conn0):
+        if al_num_eq(al_len(conn0), 0):
+            return al_bool((not al_equal(version, "HTTP/1.0")))
+        elif (al_equal(conn0, "keep-alive") or al_equal(conn0, "Keep-Alive")):
+            return True
+        elif (al_equal(conn0, "close") or al_equal(conn0, "Close")):
+            return None
+        elif al_truthy(acr_http_parse__header_has_token_ci_p(conn0, "close")):
+            return None
+        elif al_equal(version, "HTTP/1.0"):
+            return acr_http_parse__header_has_token_ci_p(conn0, "keep-alive")
+        else:
+            return True
+    elif pairp(conn0):
+        if al_truthy(acr_http_parse__header_list_has_token_ci_p(conn0, "close")):
+            return None
+        elif al_equal(version, "HTTP/1.0"):
+            return acr_http_parse__header_list_has_token_ci_p(conn0, "keep-alive")
+        else:
+            return True
     else:
-        return True
+        return al_bool((not al_equal(version, "HTTP/1.0")))
 
 # Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
 # duplicate Host lines are rejected separately.
@@ -2588,11 +2604,11 @@ def acr_http_parse__format_http_response_parts(status0: int, hdrs: AcrHttpParse_
     elif (al_num_eq(hlen, 1) and ("content-type" in hdrs)):
         ct = hdrs.get("content-type")
         return acr_http_parse__format_simple_response(status_line, (
-            lambda __xar_t18_tmp536:
+            lambda __xar_t18_tmp538:
                 (
                     ("content-type: " + acr_http_parse__sanitize_hdr_str(str(ct)) + "\r\n")
-                    if (__xar_t18_tmp536 is None)
-                    else (lambda line: line)(__xar_t18_tmp536)
+                    if (__xar_t18_tmp538 is None)
+                    else (lambda line: line)(__xar_t18_tmp538)
                 )
         )(acr_http_parse__canonical_content_type_line(ct)), conn_hdr, body, al_len(body0), no_body)
     else:

@@ -561,8 +561,8 @@ enum AcrH3 {
     }
 
     /// True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-    /// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
-    private static func fieldsAllowed(_ fs: [(String, String)], _ allowed: [String], _ seen: [String]) -> Bool {
+    /// and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
+    private static func fieldsAllowed(_ fs: [(String, String)], _ allowed: [String], _ seen: [String], _ allowTe: Bool) -> Bool {
         if fs == nil {
             return true
         } else {
@@ -570,19 +570,19 @@ enum AcrH3 {
             if connSpecific(n, fs.0.1) {
                 return nil
             } else if n == "te" {
-                if (member("te", seen)) != nil {
+                if (!allowTe || (member("te", seen)) != nil) {
                     return nil
                 } else {
-                    return fieldsAllowed(fs.1, allowed, ("te", seen))
+                    return fieldsAllowed(fs.1, allowed, ("te", seen), allowTe)
                 }
             } else if pseudoP(n) {
                 if ((member(n, allowed)) == nil || (member(n, seen)) != nil) {
                     return nil
                 } else {
-                    return fieldsAllowed(fs.1, allowed, (n, seen))
+                    return fieldsAllowed(fs.1, allowed, (n, seen), allowTe)
                 }
             } else {
-                return fieldsAllowed(fs.1, allowed, seen)
+                return fieldsAllowed(fs.1, allowed, seen, allowTe)
             }
         }
     }
@@ -622,7 +622,7 @@ enum AcrH3 {
         let sc = h3HeaderGet(fs, ":scheme")
         let p = h3HeaderGet(fs, ":path")
         return (fieldsValid(fs, nil) &&
-            fieldsAllowed(fs, [":method", ":scheme", ":authority", ":path"], nil) &&
+            fieldsAllowed(fs, [":method", ":scheme", ":authority", ":path"], nil, true) &&
             tokenOk(m, 0) &&
             hostAuthorityOk(fs) &&
             ({
@@ -637,10 +637,10 @@ enum AcrH3 {
             }()) != nil)
     }
 
-    /// True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+    /// True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
     private static func responseFieldsOk(_ fs: [(String, String)]) -> Bool {
         return (fieldsValid(fs, nil) &&
-            fieldsAllowed(fs, [":status"], nil) &&
+            fieldsAllowed(fs, [":status"], nil, nil) &&
             countField(fs, ":status", 0) == 1)
     }
 
@@ -649,7 +649,7 @@ enum AcrH3 {
     private static func trailersFieldsOk(_ fs: [(String, String)]?) -> Bool {
         return (fs != nil &&
             fieldsValid(fs, nil) &&
-            fieldsAllowed(fs, nil, nil) &&
+            fieldsAllowed(fs, nil, nil, nil) &&
             countField(fs, "content-length", 0) == 0 &&
             countField(fs, "host", 0) == 0 &&
             countField(fs, "te", 0) == 0)
@@ -727,6 +727,7 @@ enum AcrH3 {
         let fields: [(String, String)]
         let status: Int64
         let body: String
+        let hasTrailers: Bool
     }
 
     /// Bound work on frames that make no progress on headers or body bytes.
@@ -802,7 +803,7 @@ enum AcrH3 {
     // !unique: body: !strbuf
     private static func messageLoop(_ wire: String, _ off: Int64, _ left: Int64, _ interim: Int64, _ response: Bool, _ decode: (String) -> ([(String, String)]?, Bool), _ fs: [(String, String)], _ st: Int64, _ body: Strbuf, _ trailers: Bool) -> H3Parsed {
         if off == Int64(wire.count) {
-            return H3Parsed(code: (st == -2 ? -1 : 0), fields: fs, status: st, body: (st < 0 ? "" : strbufToStr(body)))
+            return H3Parsed(code: (st == -2 ? -1 : 0), fields: fs, status: st, body: (st < 0 ? "" : strbufToStr(body)), hasTrailers: trailers)
         } else {
             let size = Int64(wire.count)
             let typeOk = Qw.vlqOk(wire, off, size)
@@ -815,9 +816,9 @@ enum AcrH3 {
             let err = messageFrameError(ft, (lenOk != nil && n <= (size - p)), response)
             let end = (err == 0 ? p + n : p)
             if err > 0 {
-                return H3Parsed(code: err, fields: nil, status: -1, body: "")
+                return H3Parsed(code: err, fields: nil, status: -1, body: "", hasTrailers: nil)
             } else if rem < 0 {
-                return H3Parsed(code: 0, fields: nil, status: -1, body: "")
+                return H3Parsed(code: 0, fields: nil, status: -1, body: "", hasTrailers: nil)
             } else if st < 0 {
                 return messageLoop(wire, end, rem, interim, response, decode, nil, st, body, nil)
             } else if ft == 0 {
@@ -845,7 +846,7 @@ enum AcrH3 {
                     let fields = dec.0
                     let status = (dec.1 != nil ? -2 : messageStatus(fields, response))
                     if (status == 1 && interim >= interimLimit()) {
-                        return H3Parsed(code: 0, fields: nil, status: -1, body: "")
+                        return H3Parsed(code: 0, fields: nil, status: -1, body: "", hasTrailers: nil)
                     } else {
                         return messageLoop(
                             wire,
@@ -889,14 +890,14 @@ enum AcrH3 {
         }
     }
 
-    /// Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+    /// Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
     private static func parsedResponse(_ p: H3Parsed, _ head: Bool) -> H3Response? {
         let fs = p.fields
         let body = p.body
         let st = p.status
         let noContent = (head || st == 204 || st == 304)
         if (fs == nil ||
-            (noContent != nil && Int64(body.count) > 0) ||
+            (noContent != nil && (Int64(body.count) > 0 || p.hasTrailers != nil)) ||
             !(lengthOk(fs, Int64(body.count), !(noContent != nil)))) {
             return nil
         } else {
@@ -2212,7 +2213,7 @@ enum AcrH3 {
             }
         }())
         let wire = rd.wire
-        let parsed = (wire == nil ? H3Parsed(code: 0, fields: nil, status: -1, body: "") : parseMessageOpt(wire, sid, owner, nil, qpackOn, deadline))
+        let parsed = (wire == nil ? H3Parsed(code: 0, fields: nil, status: -1, body: "", hasTrailers: nil) : parseMessageOpt(wire, sid, owner, nil, qpackOn, deadline))
         let code = parsed.code
         let req = parsedRequest(parsed)
         let _rel = (rd.held > 0 ? send(owner, H3Ctl.h3charge(`self`(), 0, 0 - rd.held)) : nil)
@@ -3473,7 +3474,7 @@ enum AcrH3 {
         let c = cl.conn
         let qon = cl.qpack
         let tag = rr.0
-        let parsed = (tag == "ok" ? parseMessageOpt(rr.1, sid, cl.ctl, true, qon, deadline) : H3Parsed(code: 0, fields: nil, status: -1, body: ""))
+        let parsed = (tag == "ok" ? parseMessageOpt(rr.1, sid, cl.ctl, true, qon, deadline) : H3Parsed(code: 0, fields: nil, status: -1, body: "", hasTrailers: nil))
         let code = parsed.code
         let pr = parsedResponse(parsed, head)
         if code > 0 {
