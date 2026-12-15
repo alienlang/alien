@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -871,6 +871,23 @@ pub fn xa_fixnum_fits(n: Val) -> Val {
 }
 
 /// Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
+/// Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
+pub fn xa_kv_code(k: Val, tbl: Val) -> i64 {
+    if ((!stringp(k)) ||
+        (k.len() == 0) ||
+        (string_find(k, " ", 0) >= 0) ||
+        (string_find(k, ":", 0) >= 0)) {
+        0
+    } else {
+        let p0 = xa_tbl_find(tbl, k, k.len(), 1);
+        if (p0 < 0) {
+            0
+        } else {
+            al_at(tbl, p0)
+        }
+    }
+}
+
 /// Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 // local
 fn xa_bi_tbl(name: Val, tbl: Val) -> Val {
@@ -880,12 +897,10 @@ fn xa_bi_tbl(name: Val, tbl: Val) -> Val {
         (string_find(name, ":", 0) >= 0)) {
         None
     } else {
-        let pat = concat(" ", concat(name, ":"));
-        let pos = string_find(tbl, pat, 0);
-        if (pos < 0) {
+        let p0 = xa_tbl_find(tbl, name, name.len(), 1);
+        if (p0 < 0) {
             None
         } else {
-            let p0 = al_wrap((pos + pat.len()));
             let sp = string_find(tbl, " ", p0);
             let c1 = string_find(tbl, ":", p0);
             if ((c1 < 0) || (c1 > sp)) {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_vecn_packed_head_p/1, xa_raw_type_has_param_loop/1, xa_raw_type_has_param_p/1, xa_raw_data_vars_has_param_p/1, xa_scan_pre_params_has_param_p/1, xa_scan_pre_defun_has_param_p/2, xa_scan_pre_mark_gen/1, xa_scan_pre_struct_meta/2, xa_data_vars_raw_types/2, xa_scan_pre_data_meta/2, xa_scan_pre_mark_user_std/2, xa_scan_pre_has_typed_p/1, xa_scan_pre_ho_sc/4, xa_scan_pre_ho_loop/3, xa_scan_pre_add_syms/2, xa_scan_pre_push_case/3, xa_scan_pre_push_cond/3, xa_scan_pre_ho_let/8, xa_scan_pre_push_param_preds/3, xa_scan_pre_push_ret_pred/5, xa_scan_pre_defun_ho_in/3, xa_scan_pre_defun_ho/1, xa_scan_pre_mark_ho/1, xa_scan_pre_mark_ho_strong/1, xa_scan_pre_mark_let_ann/1, xa_scan_pre_st_put/3, xa_scan_pre_st_cons/3, xa_data_genfn_count/2, xa_scan_pre_metas_loop/5, xa_scan_pre_metas/2, xa_cflags_drop_strict/1, xa_scan_top_loop_if/3, xa_scan_top_loop/2, xa_scan_top_loop_pre/2, xa_scan_top_raw/2, xa_scan_ffi_cb_spine/2, xa_scan_has_ffi_cb_p/1, xa_scan_cb_rewrite_top/1, xa_scan_cb_note/2, xa_scan_ffi_param_norms/2, xa_scan_extern_c/3, xa_scan_export_c/3, xa_scan_data_put_tags/3, xa_scan_export/3, xa_parse_typed_params_tp/8, xa_scan_record_fntype/5, xa_scan_record_rest/3, xa_rest_any_p/1, xa_scan_record_raw_fntype/5, xa_scan_record_fntparams/3, xa_parse_param_uniques/3, xa_scan_record_fnmeta/5, xa_cmod_declared_retcnt/2, xa_validate_fn_type_effs/2, xa_validate_tdecl_effs/2, xa_scan_record_fneff/4, xa_scan_record_ffi_raw_fntype/5, xa_scan_record_declared_retcnt/4, xa_scan_record_pending_contract/3, xa_contract_retcnt_defs/4, xa_wrap_pending_contracts_loop/6, xa_scan_finish_pending_contracts/1, xa_scan_record_raw_i64_fn/4, xa_scan_defun/4, xa_scan_defun_locflag/3, xa_scan_defun_update/7, xa_scan_defvar/3, xa_sym_set_add_list/2, xa_let_bind_names/2, xa_push_exprs_with/3, xa_push_let_rhss/3, xa_push_letstar/3, xa_push_cond_clauses/3, xa_free_vars_loop/4, xa_free_var_sym/6, xa_push_case_clauses/3, xa_free_var_form/7, xa_free_var_mvlet/6, xa_free_var_case/6, xa_free_var_let/6, xa_free_var_letstar/6, xa_free_var_lambda/6, xa_free_var_setq/6, xa_scan_mutcap_loop/3, xa_scan_mc_case/5, xa_scan_mc_case_cls/5, xa_scan_mc_setq/5, xa_scan_mc_lam/5, xa_scan_mc_let/5, xa_scan_mc_letstar/5, xa_push_mc_rhss/2, xa_push_mc_rhss_safe/2, xa_scan_mc_cond/5, xa_intersect_sets/3, xa_avl_keys_stk/2, xa_analyze_fn_body_with/2, xa_str_in_list_p/2, xa_op_required_cap/1, xa_op_stdio_fd_lit_p/1, xa_op_stdio_fd_call_p/2, xa_op_call_required_cap/2, xa_caps_drop_jit/2, xa_cap_allowed_p/2, xa_split_comma_loop/5, xa_split_comma/1, xa_caps_to_strs/2, xa_parse_caps_spec/1, xa_sandbox_caps_spec/1, xa_macro_scratch_caps/0, xa_macro_scratch_caps_p/1, xa_cap_let_names/2, xa_cap_push_letstar/3, xa_cap_check_let/7, xa_cap_check_letstar/7, xa_cap_check_mvlet/7, xa_cap_check_lambda/7, xa_cap_check_form/9, xa_cap_check_loop/5, xa_cap_check_funs/4, xa_caps_from_deny_mask/1, xa_caps_eff_deny_mask/1, xa_check_caps_mod/1, xa_leaf_cond_push/2, xa_inline_compound_quote_p/1, xa_ref_scan_push_case/2, xa_ref_scan_loop/4, xa_ref_scan_let/5, xa_ref_scan_sym/5, xa_shake_bfs_loop/3, xa_shake_seed_names/4, xa_shake_collect_pub/3, xa_shake_filter_ord/3, xa_shake_mod_opts/3, xa_shake_mod/2, xa_shake_mod_pub/2, xa_shake_mod_finish/3, xa_static_fix_expr_p/3, xa_fp_std_hook_p/1, xa_fp_can_seed_p/4, xa_fp_seed_locals/5, xa_fp_init_flags/3, xa_fp_pfix_has_p/2, xa_fp_arg_fix_p/3, xa_fp_merge_args/7, xa_fp_mark_escape/2, xa_fp_record_call/6, xa_fp_seed_pfix/3, xa_fp_let_body_pfix/5, xa_fp_push_letstar/5, xa_fp_push_exprs_tbl/4, xa_fp_scan_loop/5, xa_fp_scan_let/7, xa_fp_scan_letstar/7, xa_fp_scan_mvlet/7, xa_fp_scan_lam/7, xa_fp_prepare_defuns_with/5, xa_fp_scan_defuns/4, xa_fp_finalize/3, xa_fp_run_pass/6, xa_infer_fixparams_with/2, xa_infer_fixparams/1]).
 
@@ -2582,6 +2582,26 @@ xa_str_in_list_p(S, Xs) ->
 
 %% Maps a builtin (or `__xa_b_` alias) to its required static capability (`io`, `fs-ro`, `fs-rw`, `net`,
 %% `exec`, `actors`, `jit`, `try`).
+%% Decode 1-byte capability code from `xa-kv-code` to its static capability string, or nil.
+% local
+% -spec xa_cap_decode(integer()) -> any().
+xa_cap_decode(C) ->
+    case C of
+        97 -> "actors";
+        101 -> "exec";
+        102 -> "ffi";
+        114 -> "fs-ro";
+        119 -> "fs-rw";
+        105 -> "io";
+        70 -> "io+ffi";
+        82 -> "io+fs-ro";
+        87 -> "io+fs-rw";
+        106 -> "jit";
+        110 -> "net";
+        116 -> "try";
+        _ -> nil
+    end.
+
 xa_op_required_cap(Hname0) ->
     Nm = xa_bi_name(Hname0),
     N = al_len(Nm),
@@ -2589,16 +2609,12 @@ xa_op_required_cap(Hname0) ->
         true -> nil;
         false ->
             case al_at(Nm, 0) of
-                95 -> case ((Nm =:= "__xa_recv_stash_take") orelse
-                    (Nm =:= "__xa_recv_stash_put") orelse
-                    (Nm =:= "__xa_recv_deadline") orelse
-                    (Nm =:= "__xa_recv_mbox_raw")) of
-                    true -> "actors";
-                    false -> case (Nm =:= "__xa_ffi_cb") of
-                        true -> "ffi";
-                        false -> nil
-                    end
-                end;
+                95 -> xa_cap_decode(
+                    xa_kv_code(
+                        Nm,
+                        " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f "
+                    )
+                );
                 97 -> case (Nm =:= "append-file") of
                     true -> "fs-rw";
                     false -> nil
@@ -2611,222 +2627,49 @@ xa_op_required_cap(Hname0) ->
                     true -> "io";
                     false -> nil
                 end;
-                102 -> case ((Nm =:= "ffi-ptr-add") orelse
-                    (Nm =:= "ffi-read-bytes") orelse
-                    (Nm =:= "ffi-write-bytes") orelse
-                    (Nm =:= "ffi-read-str") orelse
-                    (Nm =:= "ffi-read-cstr") orelse
-                    (Nm =:= "ffi-read-i64") orelse
-                    (Nm =:= "ffi-read-i64-fx") orelse
-                    (Nm =:= "ffi-write-i64") orelse
-                    (Nm =:= "ffi-read-i32") orelse
-                    (Nm =:= "ffi-read-u32") orelse
-                    (Nm =:= "ffi-write-i32") orelse
-                    (Nm =:= "ffi-read-f64") orelse
-                    (Nm =:= "ffi-write-f64") orelse
-                    (Nm =:= "ffi-read-f32") orelse
-                    (Nm =:= "ffi-write-f32") orelse
-                    (Nm =:= "ffi-read-u32-be") orelse
-                    (Nm =:= "ffi-write-u32-be") orelse
-                    (Nm =:= "ffi-read-u64-be") orelse
-                    (Nm =:= "ffi-write-u64-be") orelse
-                    (Nm =:= "ffi-alloc-buf") orelse
-                    (Nm =:= "ffi-free-buf") orelse
-                    (Nm =:= "ffi-read-u8") orelse
-                    (Nm =:= "ffi-state-get") orelse
-                    (Nm =:= "ffi-state-set") orelse
-                    (Nm =:= "ffi-handle-new") orelse
-                    (Nm =:= "ffi-handle-get") orelse
-                    (Nm =:= "ffi-handle-set") orelse
-                    (Nm =:= "ffi-handle-take") orelse
-                    (Nm =:= "ffi-handle-put") orelse
-                    (Nm =:= "ffi-handle-poison") orelse
-                    (Nm =:= "ffi-handle-free") orelse
-                    (Nm =:= "ffi-handle-valid-p") orelse
-                    (Nm =:= "ffi-ext-bytes-wrap") orelse
-                    (Nm =:= "ffi-secret-alloc") orelse
-                    (Nm =:= "ffi-zeroize!") orelse
-                    (Nm =:= "ffi-write-u8") orelse
-                    (Nm =:= "ffi-memcpy") orelse
-                    (Nm =:= "ffi-copy-at") orelse
-                    (Nm =:= "ffi-memset") orelse
-                    (Nm =:= "ffi-find-json-special") orelse
-                    (Nm =:= "ffi-skip-json-ws") orelse
-                    (Nm =:= "ffi-span-eq") orelse
-                    (Nm =:= "ffi-memeq") orelse
-                    (Nm =:= "ffi-scan-copy-json-str") orelse
-                    (Nm =:= "ffi-parse-i64-to") orelse
-                    (Nm =:= "ffi-parse-f64-to") orelse
-                    (Nm =:= "ffi-read-leb128-to") orelse
-                    (Nm =:= "ffi-read-zigzag-to") orelse
-                    (Nm =:= "ffi-read-zigzag-array") orelse
-                    (Nm =:= "ffi-write-leb128") orelse
-                    (Nm =:= "ffi-write-zigzag") orelse
-                    (Nm =:= "ffi-write-zigzag-from") orelse
-                    (Nm =:= "ffi-write-zigzag-array") orelse
-                    (Nm =:= "ffi-write-i64-dec") orelse
-                    (Nm =:= "ffi-read-f64-vec") orelse
-                    (Nm =:= "ffi-read-f64-vec-into!") orelse
-                    (Nm =:= "ffi-write-f64-vec") orelse
-                    (Nm =:= "ffi-read-i64-vec") orelse
-                    (Nm =:= "ffi-write-i64-vec") orelse
-                    (Nm =:= "ffi-read-i32-vec") orelse
-                    (Nm =:= "ffi-read-i32-vec-into!") orelse
-                    (Nm =:= "ffi-write-i32-vec") orelse
-                    (Nm =:= "ffi-read-bytes-into!") orelse
-                    (Nm =:= "ffi-crc32c") orelse
-                    (Nm =:= "ffi-xxh64") orelse
-                    (Nm =:= "ffi-find-byte") orelse
-                    (Nm =:= "ffi-f64-dot-ptr") orelse
-                    (Nm =:= "ffi-f64-dot-norm-ptr")) of
-                    true -> "ffi";
-                    false -> case ((Nm =:= "fd-pread") orelse
-                        (Nm =:= "fd-pread-u8") orelse
-                        (Nm =:= "fd-size") orelse
-                        (Nm =:= "fd-mmap-ro") orelse
-                        (Nm =:= "fd-munmap") orelse
-                        (Nm =:= "fd-mmap-len") orelse
-                        (Nm =:= "fd-mmap-read-u8") orelse
-                        (Nm =:= "fd-mmap-read-i64") orelse
-                        (Nm =:= "fd-mmap-read-i64-vec") orelse
-                        (Nm =:= "fd-mmap-read-f64-vec") orelse
-                        (Nm =:= "fd-mmap-read-i32-vec") orelse
-                        (Nm =:= "fd-mmap-read-f32-vec")) of
-                        true -> "fs-ro";
-                        false -> case ((Nm =:= "fd-open") orelse
-                            (Nm =:= "fd-close") orelse
-                            (Nm =:= "fd-pwrite") orelse
-                            (Nm =:= "fd-write-append") orelse
-                            (Nm =:= "fd-pwrite-u8") orelse
-                            (Nm =:= "fd-pwrite-u8-slice") orelse
-                            (Nm =:= "fd-fdatasync") orelse
-                            (Nm =:= "fd-ftruncate") orelse
-                            (Nm =:= "fd-fallocate") orelse
-                            (Nm =:= "fd-fallocate-keep-size") orelse
-                            (Nm =:= "fd-fsync-dir") orelse
-                            (Nm =:= "fd-flock")) of
-                            true -> "fs-rw";
-                            false -> nil
-                        end
-                    end
+                102 -> case al_at(Nm, 1) of
+                    102 -> xa_cap_decode(
+                        xa_kv_code(
+                            Nm,
+                            " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f "
+                        )
+                    );
+                    100 -> xa_cap_decode(
+                        xa_kv_code(
+                            Nm,
+                            " fd-pread:r fd-pread-u8:r fd-size:r fd-mmap-ro:r fd-munmap:r fd-mmap-len:r fd-mmap-read-u8:r fd-mmap-read-i64:r fd-mmap-read-i64-vec:r fd-mmap-read-f64-vec:r fd-mmap-read-i32-vec:r fd-mmap-read-f32-vec:r fd-open:w fd-close:w fd-pwrite:w fd-write-append:w fd-pwrite-u8:w fd-pwrite-u8-slice:w fd-fdatasync:w fd-ftruncate:w fd-fallocate:w fd-fallocate-keep-size:w fd-fsync-dir:w fd-flock:w "
+                        )
+                    );
+                    _ -> nil
                 end;
-                109 -> case (Nm =:= "mmap-file") of
-                    true -> "fs-ro";
-                    false -> case (Nm =:= "make-pid") of
-                        true -> "net";
-                        false -> case (Nm =:= "monitor") of
-                            true -> "actors";
-                            false -> nil
-                        end
-                    end
-                end;
-                110 -> case ((Nm =:= "node-listen") orelse (Nm =:= "node-connect")) of
-                    true -> "net";
-                    false -> nil
-                end;
-                112 -> case ((Nm =:= "print") orelse (Nm =:= "print-err")) of
-                    true -> "io";
-                    false -> case (Nm =:= "pmap") of
-                        true -> "actors";
-                        false -> case ((Nm =:= "proc-spawn") orelse
-                            (Nm =:= "proc-write") orelse
-                            (Nm =:= "proc-read-line") orelse
-                            (Nm =:= "proc-wait")) of
-                            true -> "exec";
-                            false -> nil
-                        end
-                    end
-                end;
-                114 -> case (Nm =:= "read-line") of
-                    true -> "io";
-                    false -> case (Nm =:= "read-file") of
-                        true -> "fs-ro";
-                        false -> case ((Nm =:= "recv") orelse (Nm =:= "recv-timeout")) of
-                            true -> "actors";
-                            false -> nil
-                        end
-                    end
-                end;
-                115 -> case ((Nm =:= "sys-argv") orelse (Nm =:= "sys-time-ns") orelse (Nm =:= "sys-wall-seconds")) of
-                    true -> "io";
-                    false -> case (Nm =:= "sys-fd-read-bytes") of
-                        true -> "io+fs-ro";
-                        false -> case (Nm =:= "sys-fd-write-bytes") of
-                            true -> "io+fs-rw";
-                            false -> case ((Nm =:= "sys-fd-read-ptr") orelse
-                                (Nm =:= "sys-fd-read-exact-ptr") orelse
-                                (Nm =:= "sys-fd-write-ptr")) of
-                                true -> "io+ffi";
-                                false -> case ((Nm =:= "sys-stat") orelse
-                                    (Nm =:= "sys-readdir") orelse
-                                    (Nm =:= "sys-lstat") orelse
-                                    (Nm =:= "sys-readlink") orelse
-                                    (Nm =:= "sys-getcwd") orelse
-                                    (Nm =:= "sys-random-bytes") orelse
-                                    (Nm =:= "secret-slot-random")) of
-                                    true -> "fs-ro";
-                                    false -> case (Nm =:= "secret-slot-from-ffi") of
-                                        true -> "ffi";
-                                        false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
-                                            true -> "fs-rw";
-                                            false -> case (Nm =:= "sys-exec") of
-                                                true -> "exec";
-                                                false -> case ((Nm =:= "spawn") orelse (Nm =:= "self") orelse (Nm =:= "send")) of
-                                                    true -> "actors";
-                                                    false -> case ((Nm =:= "shm-ring-attach") orelse (Nm =:= "shm-ring-call") orelse (Nm =:= "shm-ring-close")) of
-                                                        true -> "net";
-                                                        false -> nil
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end;
-                117 -> case ((Nm =:= "unix-listen") orelse
-                    (Nm =:= "unix-accept") orelse
-                    (Nm =:= "unix-connect") orelse
-                    (Nm =:= "unix-read-line") orelse
-                    (Nm =:= "unix-read-line-bounded") orelse
-                    (Nm =:= "unix-write") orelse
-                    (Nm =:= "unix-write-bounded") orelse
-                    (Nm =:= "unix-close")) of
-                    true -> "net";
-                    false -> case ((Nm =:= "uring-probe") orelse
-                        (Nm =:= "uring-batch-pread-u8") orelse
-                        (Nm =:= "uring-open") orelse
-                        (Nm =:= "uring-close") orelse
-                        (Nm =:= "uring-ring-pread-u8")) of
-                        true -> "fs-ro";
-                        false -> case ((Nm =:= "uring-batch-pwrite-sync") orelse (Nm =:= "uring-ring-pwrite-sync")) of
-                            true -> "fs-rw";
-                            false -> nil
-                        end
-                    end
-                end;
-                119 -> case (Nm =:= "write-file") of
-                    true -> "fs-rw";
-                    false -> case (Nm =:= "write-stdout") of
-                        true -> "io";
-                        false -> nil
-                    end
-                end;
-                120 -> case (Nm =:= "xa-try") of
-                    true -> "try";
-                    false -> case (Nm =:= "xa-write-elf-raw") of
-                        true -> "fs-rw";
-                        false -> case ((Nm =:= "xa-jit-call") orelse
-                            (Nm =:= "xa-jit-sandbox") orelse
-                            (Nm =:= "xa-jit-sandbox-stats") orelse
-                            (Nm =:= "xa-jit-sandbox-isolated")) of
-                            true -> "jit";
-                            false -> nil
-                        end
-                    end
-                end;
+                109 -> xa_cap_decode(xa_kv_code(Nm, " mmap-file:r make-pid:n monitor:a "));
+                110 -> xa_cap_decode(xa_kv_code(Nm, " node-listen:n node-connect:n "));
+                112 -> xa_cap_decode(
+                    xa_kv_code(
+                        Nm,
+                        " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e "
+                    )
+                );
+                114 -> xa_cap_decode(xa_kv_code(Nm, " read-line:i read-file:r recv:a recv-timeout:a "));
+                115 -> xa_cap_decode(
+                    xa_kv_code(
+                        Nm,
+                        " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n "
+                    )
+                );
+                117 -> xa_cap_decode(
+                    xa_kv_code(
+                        Nm,
+                        " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w "
+                    )
+                );
+                119 -> xa_cap_decode(xa_kv_code(Nm, " write-file:w write-stdout:i "));
+                120 -> xa_cap_decode(
+                    xa_kv_code(
+                        Nm,
+                        " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j "
+                    )
+                );
                 _ -> nil
             end
     end.
