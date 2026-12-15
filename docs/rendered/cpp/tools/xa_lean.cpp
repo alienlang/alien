@@ -1100,8 +1100,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     (!(al_equal(isa_oracle, "x86-64") || al_equal(isa_oracle, "aarch64")))) {
     return xal_err(al_cat("invalid --isa-oracle (expected x86-64 or aarch64): ", isa_oracle));
   } else if (al_truthy(emit_pre)) {
-    if ((!al_is_null(in_file)) || (!al_is_null(sources)) || al_truthy(import_pre)) {
-      return xal_err("--emit-prelude cannot be combined with --file, --source, or --import-prelude");
+    if ((!al_is_null(in_file)) ||
+      (!al_is_null(sources)) ||
+      al_truthy(import_pre) ||
+      (!(al_is_null(al_map_get_or(opts, "roots", nullptr)))) ||
+      (!al_is_null(qdefs_raw)) ||
+      al_truthy(standalone_p) ||
+      (!(al_is_null(al_map_get_or(opts, "mmio-model", nullptr)))) ||
+      (!al_is_null(isa_oracle)) ||
+      al_truthy(al_map_get_or(opts, "model-unchecked", nullptr))) {
+      return xal_err("--emit-prelude cannot be combined with --file, --source, --import-prelude, --roots, --quoted-def, --standalone-leaves, --mmio-model, --isa-oracle, or --model-unchecked-as-checked");
     } else {
       return xal_as_finish_output(
         opts,
@@ -1471,22 +1479,30 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+/// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 // local
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xal_run_emit_prelude(std::unordered_map<std::string, AlVal> opts) {
-  const auto out_path = al_map_get_or(opts, "out", nullptr);
-  const auto res = xal_emit_prelude_standalone();
-  if (!al_is_null(out_path)) {
-    const auto werr = xal_safe_write_out(out_path, res, nullptr);
-    if (!al_is_null(werr)) {
-      return xal_err(werr);
+  if ((!(al_is_null(al_map_get_or(opts, "file", nullptr)))) ||
+    al_truthy(al_map_get_or(opts, "import-prelude", nullptr)) ||
+    (!(al_is_null(al_map_get_or(opts, "roots", nullptr)))) ||
+    al_truthy(al_map_get_or(opts, "module-set", nullptr)) ||
+    al_truthy(al_map_get_or(opts, "stats", nullptr))) {
+    return xal_err("--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats");
+  } else {
+    const auto out_path = al_map_get_or(opts, "out", nullptr);
+    const auto res = xal_emit_prelude_standalone();
+    if (!al_is_null(out_path)) {
+      const auto werr = xal_safe_write_out(out_path, res, nullptr);
+      if (!al_is_null(werr)) {
+        return xal_err(werr);
+      } else {
+        return int64_t{0};
+      }
     } else {
+      (void)(xal_write_stdout(res));
       return int64_t{0};
     }
-  } else {
-    (void)(xal_write_stdout(res));
-    return int64_t{0};
   }
 }
 
