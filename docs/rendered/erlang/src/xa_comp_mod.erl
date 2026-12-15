@@ -2920,76 +2920,10 @@ xa_air_m4b_safe_tail_bi_p(Nm, RtM) ->
     end of
         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
         _ ->
-            ((Nm =:= "cons") orelse
-                (Nm =:= "car") orelse
-                (Nm =:= "cdr") orelse
-                (Nm =:= "list") orelse
-                (Nm =:= "vec") orelse
-                (Nm =:= "null") orelse
-                (Nm =:= "not") orelse
-                (Nm =:= "eq") orelse
-                (Nm =:= "equal") orelse
-                (Nm =:= "error") orelse
-                (Nm =:= "+") orelse
-                (Nm =:= "-") orelse
-                (Nm =:= "*") orelse
-                (Nm =:= "/") orelse
-                (Nm =:= "mod") orelse
-                (Nm =:= "=") orelse
-                (Nm =:= "<") orelse
-                (Nm =:= ">") orelse
-                (Nm =:= "<=") orelse
-                (Nm =:= ">=") orelse
-                (Nm =:= "fx+") orelse
-                (Nm =:= "fx-") orelse
-                (Nm =:= "fx*") orelse
-                (Nm =:= "fx/") orelse
-                (Nm =:= "fxmod") orelse
-                (Nm =:= "fx=") orelse
-                (Nm =:= "fx<") orelse
-                (Nm =:= "fx>") orelse
-                (Nm =:= "fx<=") orelse
-                (Nm =:= "fx>=") orelse
-                (Nm =:= "f64") orelse
-                (Nm =:= "f64+") orelse
-                (Nm =:= "f64-") orelse
-                (Nm =:= "f64*") orelse
-                (Nm =:= "f64/") orelse
-                (Nm =:= "f64=") orelse
-                (Nm =:= "f64<") orelse
-                (Nm =:= "f64>") orelse
-                (Nm =:= "f64<=") orelse
-                (Nm =:= "f64>=") orelse
-                (Nm =:= "f64p") orelse
-                (Nm =:= "pairp") orelse
-                (Nm =:= "symbolp") orelse
-                (Nm =:= "stringp") orelse
-                (Nm =:= "numberp") orelse
-                (Nm =:= "vecp") orelse
-                (Nm =:= "int") orelse
-                (Nm =:= "str") orelse
-                (Nm =:= "sym") orelse
-                (Nm =:= "sub") orelse
-                (Nm =:= "cat") orelse
-                (Nm =:= "len") orelse
-                (Nm =:= "at") orelse
-                (Nm =:= "put") orelse
-                (Nm =:= "get") orelse
-                (Nm =:= "has") orelse
-                (Nm =:= "nth") orelse
-                (Nm =:= "reverse") orelse
-                (Nm =:= "string-join") orelse
-                (Nm =:= "string-append") orelse
-                (Nm =:= "string-ref") orelse
-                (Nm =:= "char-code-at") orelse
-                (Nm =:= "vec-ref") orelse
-                (Nm =:= "vec-len") orelse
-                (Nm =:= "vec-set") orelse
-                (Nm =:= "i64-vec-ref") orelse
-                (Nm =:= "i32-vec-ref") orelse
-                (Nm =:= "u8-vec-ref") orelse
-                (Nm =:= "f64-vec-ref") orelse
-                (Nm =:= "f32-vec-ref"))
+            (xa_kv_code(
+    Nm,
+    " cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 "
+) > 0)
     end.
 
 %% Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.

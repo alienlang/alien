@@ -1327,81 +1327,22 @@ func xaFevThreadLoop(cur any, steps any) any {
 // True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 // local
 func xaFevBiArityOkP(hn any, argc any) any {
-	if alTruthy(xaStrIn(hn, "list", "append", "cat", "string-append")) {
+	__xar_case_k := xaKvCode(
+		hn,
+		" list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 ",
+	)
+	switch __xar_case_k {
+	case 42:
 		return true
-	} else if alTruthy(xaStrIn(
-		hn,
-		"car",
-		"cdr",
-		"caar",
-		"cadr",
-		"cdar",
-		"cddr",
-		"reverse",
-		"null",
-		"not",
-		"pairp",
-		"symbolp",
-		"stringp",
-		"numberp",
-		"f64p",
-		"vecp",
-		"str",
-		"symbol-to-string",
-		"sym",
-		"string-to-symbol",
-		"string-downcase",
-		"len",
-		"length",
-		"string-length",
-		"bytes-concat",
-		"bytes-byte",
-		"bytes-u32",
-		"format-sexp",
-		"error",
-		"__xam_spl",
-		"xa-std-proper-list-p",
-	)) {
+	case 49:
 		return (argc == 1)
-	} else if alTruthy(xaStrIn(
-		hn,
-		"cons",
-		"nth",
-		"eq",
-		"equal",
-		"member",
-		"assoc",
-		"char-code-at",
-		"at",
-		"byte",
-		"fx+",
-		"fx-",
-		"fx*",
-		"fx/",
-		"fxmod",
-		"fx=",
-		"fx<",
-		"fx>",
-		"fx<=",
-		"fx>=",
-		"-",
-		"/",
-		"mod",
-		"=",
-		"<",
-		">",
-		"<=",
-		">=",
-		"__xam_mg",
-		"__xam_len",
-		"__xam_drop",
-	)) {
+	case 50:
 		return (argc == 2)
-	} else if (alEqual(hn, "+") || alEqual(hn, "*")) {
+	case 43:
 		return (argc >= 2)
-	} else if alTruthy(xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at")) {
+	case 51:
 		return (argc == 3)
-	} else {
+	default:
 		return nil
 	}
 }

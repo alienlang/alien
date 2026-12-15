@@ -1209,85 +1209,16 @@ xa_fev_thread_loop(Cur, Steps) ->
 %% True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 % local
 xa_fev_bi_arity_ok_p(Hn, Argc) ->
-    case al_truthy(xa_str_in(Hn, "list", "append", "cat", "string-append")) of
-        true -> true;
-        false -> case al_truthy(xa_str_in(
-            Hn,
-            "car",
-            "cdr",
-            "caar",
-            "cadr",
-            "cdar",
-            "cddr",
-            "reverse",
-            "null",
-            "not",
-            "pairp",
-            "symbolp",
-            "stringp",
-            "numberp",
-            "f64p",
-            "vecp",
-            "str",
-            "symbol-to-string",
-            "sym",
-            "string-to-symbol",
-            "string-downcase",
-            "len",
-            "length",
-            "string-length",
-            "bytes-concat",
-            "bytes-byte",
-            "bytes-u32",
-            "format-sexp",
-            "error",
-            "__xam_spl",
-            "xa-std-proper-list-p"
-        )) of
-            true -> (Argc =:= 1);
-            false -> case al_truthy(xa_str_in(
-                Hn,
-                "cons",
-                "nth",
-                "eq",
-                "equal",
-                "member",
-                "assoc",
-                "char-code-at",
-                "at",
-                "byte",
-                "fx+",
-                "fx-",
-                "fx*",
-                "fx/",
-                "fxmod",
-                "fx=",
-                "fx<",
-                "fx>",
-                "fx<=",
-                "fx>=",
-                "-",
-                "/",
-                "mod",
-                "=",
-                "<",
-                ">",
-                "<=",
-                ">=",
-                "__xam_mg",
-                "__xam_len",
-                "__xam_drop"
-            )) of
-                true -> (Argc =:= 2);
-                false -> case ((Hn =:= "+") orelse (Hn =:= "*")) of
-                    true -> (Argc >= 2);
-                    false -> case al_truthy(xa_str_in(Hn, "sub", "substring", "string-find", "string-eq-at")) of
-                        true -> (Argc =:= 3);
-                        false -> nil
-                    end
-                end
-            end
-        end
+    case xa_kv_code(
+    Hn,
+    " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+) of
+        42 -> true;
+        49 -> (Argc =:= 1);
+        50 -> (Argc =:= 2);
+        43 -> (Argc >= 2);
+        51 -> (Argc =:= 3);
+        _ -> nil
     end.
 
 %% True when every binding in a `let`/`let*` header is a plain `(sym init)` form (rejecting duplicate binders in `let`).
