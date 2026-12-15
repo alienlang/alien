@@ -1657,6 +1657,119 @@
                       "36-combo (dst_a x src_a) + span alpha-over & dispose=1 full-clear bit-exact parity")))
     (fx+ f-lim (fx+ f-vl (fx+ f-wl (fx+ f-vp (fx+ f-va (fx+ f-rej f-bl))))))))
 
+;; Encodes a 16x16 intra mode (ym in 0=DC,1=TM,2=V,3=H) and 8x8 UV mode (uvm in 0..3) into P0 bool encoder.
+(def- encode-mb-i16-mode ((e BoolEnc) (ym i64) (uvm i64)) -> BoolEnc
+  (let* ((e1 (be-put e 1 145))
+         (e2 (cond
+               ((fx= ym 0) (be-put (be-put e1 0 156) 0 163))
+               ((fx= ym 2) (be-put (be-put e1 0 156) 1 163))
+               ((fx= ym 3) (be-put (be-put e1 1 156) 0 128))
+               (t (be-put (be-put e1 1 156) 1 128)))))
+    (cond
+      ((fx= uvm 0) (be-put e2 0 142))
+      ((fx= uvm 2) (be-put (be-put e2 1 142) 0 114))
+      ((fx= uvm 3) (be-put (be-put (be-put e2 1 142) 1 114) 0 183))
+      (t (be-put (be-put (be-put e2 1 142) 1 114) 1 183)))))
+
+;; Encodes a B_PRED macroblock with all 16 subblocks using B_TM_PRED (mode 1) and UV TM_PRED.
+(def- encode-mb-bpred-tm ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc
+  (cond
+    ((fx= k 0) (encode-mb-bpred-tm (be-put e 0 145) bm-probs 1))
+    ((fx> k 16) (be-put (be-put (be-put e 1 142) 1 114) 1 183))
+    (t
+     (let* ((top (if (fx<= k 4) 0 1))
+            (lf (if (fx= (fxand (fx- k 1) 3) 0) 0 1))
+            (pb (fx* (fx+ (fx* top 10) lf) 9))
+            ;; B_TM is node 0 -> 1, node 1 -> 0 in RFC 6386 b_mode_tree!
+            (e1 (be-put (be-put e 1 (u8-vec-ref bm-probs pb)) 0 (u8-vec-ref bm-probs (fx+ pb 1)))))
+       (encode-mb-bpred-tm e1 bm-probs (fx+ k 1))))))
+
+;; Encodes 16 alternating-sign extreme CAT6 tokens (e.g. -32768 / +32767 / +-2048 / +-1) into one Y/UV block.
+(def- encode-extreme-blk ((e BoolEnc) (defp u8-vec) (c6 u8-vec) (bands u8-vec)
+                          (tp i64) (k i64) (ctx i64) (m0 i64) (m1 i64)) -> BoolEnc
+  (if (fx>= k 16)
+    e
+    (let* ((b (u8-vec-ref bands k))
+           (mag (if (fx= (fxand k 1) 0) m0 m1))
+           (sgn (fxand (fxshr k 1) 1)))
+      (encode-extreme-blk
+        (if (fx= mag 1)
+          (encode-one-tok e defp tp b ctx sgn)
+          (encode-cat6-tok e defp tp b ctx mag sgn c6))
+        defp c6 bands tp (fx+ k 1) (if (fx= mag 1) 1 2) m0 m1))))
+
+;; Checks exact byte-for-byte parity between webp-decode (HW fused stream), rgba-stream, and portable YUV+RGBA SW.
+(def- check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io)
+  (let* ((wbytes (riff-webp (riff-chunk "VP8 " frame)))
+         (r-yuv (vd/vp8-decode-yuv-limits frame 0 (len frame) 16383 16383 8388608 33554432))
+         (r-full (webp/webp-decode wbytes)))
+    (check (match r-yuv
+             ((res/Err _) nil)
+             ((res/Ok yuv)
+              (let ((ref (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
+                                             (u8-vec-make 0 0) (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv)
+                                             (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))))
+                (match r-full
+                  ((res/Err _) nil)
+                  ((res/Ok im)
+                   (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
+                     (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
+                       ((res/Err _) ok-full)
+                       ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
+           label)))
+
+;; Group 16: Wave M2D AArch64 NEON VP8 IDCT extreme i16 (-32768..+32767) & TM/DC/V/H intra-prediction regressions.
+(def- test-m2d-vp8-neon-corners () -> i64 (!io)
+  (let* ((defp (tbl/vp8-default-coeffs-proba))
+         (c6 (tbl/vp8-cat6-probs))
+         (bands (tbl/vp8-bands))
+         (bmp (tbl/vp8-b-mode-probs))
+         (pad "00000000000000000000000000000000")
+         ;; 1. Extreme i16 IDCT (-32768 & +32640 at q=103 ac=128 -> |t*35468| > 2^31 in horizontal pass!) + q=125 (+32767!).
+         (p0-ex (be-finish (encode-mb-bpred-dc (encode-p0-hdr 0 0 0 0 0 0 103 0 0 0 0 0 0 0) bmp 0)))
+         (t-ex0 (encode-extreme-blk (be-new) defp c6 bands 3 0 0 256 255))
+         (t-ex1 (encode-extreme-blk t-ex0 defp c6 bands 3 0 2 16 1))
+         (t-ex2 (encode-eobs t-ex1 defp 3 0 0 14))
+         (t-ex3 (encode-eobs (encode-extreme-blk t-ex2 defp c6 bands 2 0 0 256 255) defp 2 0 0 7))
+         (f-ex1 (mk-vp8-frame 16 16 (cat p0-ex pad) (cat (be-finish t-ex3) pad)))
+         (p0-ex2 (be-finish (encode-mb-bpred-dc (encode-p0-hdr 0 0 0 0 0 0 125 0 0 0 0 0 0 0) bmp 0)))
+         (t-e20 (encode-extreme-blk (be-new) defp c6 bands 3 0 0 217 120))
+         (t-e21 (encode-eobs (encode-eobs t-e20 defp 3 0 0 15) defp 2 0 0 8))
+         (f-ex2 (mk-vp8-frame 16 16 (cat p0-ex2 pad) (cat (be-finish t-e21) pad)))
+         ;; 2. 32x32 2x2 MB covering ALL 4 16x16/8x8 modes (DC, TM, V, H) across ALL 4 (has_top, has_left) corners + clamping!
+         (p0-sq (be-finish
+                  (encode-mb-i16-mode
+                    (encode-mb-i16-mode
+                      (encode-mb-i16-mode
+                        (encode-mb-i16-mode (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) 1 1)
+                        3 3)
+                      2 2)
+                    1 1)))
+         ;; High-contrast residuals on MB(0,0), MB(1,0), MB(0,1) so MB(1,1) TM_PRED hits both <0 and >255 clamps!
+         (ts0 (encode-eobs (encode-eobs (encode-cat6-tok (be-new) defp 1 0 0 90 0 c6) defp 0 1 0 16) defp 2 0 0 8))
+         (ts1 (encode-eobs (encode-eobs (encode-cat6-tok ts0 defp 1 0 1 90 1 c6) defp 0 1 0 16) defp 2 0 0 8))
+         (ts2 (encode-eobs (encode-eobs (encode-cat6-tok ts1 defp 1 0 1 95 0 c6) defp 0 1 0 16) defp 2 0 0 8))
+         (ts3 (encode-eobs (encode-eobs (encode-eob ts2 defp 1 0 2) defp 0 1 0 16) defp 2 0 0 8))
+         (f-sq (mk-vp8-frame 32 32 (cat p0-sq pad) (cat (be-finish ts3) pad)))
+         ;; 3. 32x32 2x2 I4x4 B_TM covering BOTH border (!has_top||!has_left) AND interior (has_top&&has_left) subblocks!
+         (p0-tm4 (be-finish
+                   (encode-mb-bpred-tm
+                     (encode-mb-bpred-tm
+                       (encode-mb-bpred-tm
+                         (encode-mb-bpred-tm (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) bmp 0)
+                         bmp 0)
+                       bmp 0)
+                     bmp 0)))
+         (tt0 (encode-eobs (encode-eobs (encode-extreme-blk (be-new) defp c6 bands 3 0 0 80 70) defp 3 0 0 15) defp 2 0 0 8))
+         (tt1 (encode-eobs (encode-eobs tt0 defp 3 0 0 16) defp 2 0 0 8))
+         (tt2 (encode-eobs (encode-eobs tt1 defp 3 0 0 16) defp 2 0 0 8))
+         (tt3 (encode-eobs (encode-eobs tt2 defp 3 0 0 16) defp 2 0 0 8))
+         (f-tm4 (mk-vp8-frame 32 32 (cat p0-tm4 pad) (cat (be-finish tt3) pad))))
+    (fx+ (check-vp8-frame-parity f-ex1 "m2d extreme i16 IDCT (-32768/+32640/+-2048/+-128, 64b horiz smull)")
+         (fx+ (check-vp8-frame-parity f-ex2 "m2d extreme i16 IDCT (+32767/-32767 corner)")
+              (fx+ (check-vp8-frame-parity f-sq "m2d 16x16/8x8 DC/TM/V/H all 4 border corners + TM clamp")
+                   (check-vp8-frame-parity f-tm4 "m2d 4x4 B_TM border + frameless interior parity"))))))
+
 ;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
 (def- run-suite ((n-mut i64)) -> str (!io !fs-ro)
   (let ((fails (fx+ (test-bool-and-geom)
@@ -1675,7 +1788,8 @@
                                                                                 (fx+ (test-vp8-tiny-p0-bomb)
                                                                                      (fx+ (test-vp8-bool-entry-guards)
                                                                                           (fx+ (test-libwebp-alph-goldens)
-                                                                                               (test-m5b-32mp-and-alpha-blend)))))))))))))))))))
+                                                                                               (fx+ (test-m5b-32mp-and-alpha-blend)
+                                                                                                    (test-m2d-vp8-neon-corners))))))))))))))))))))
     (if (fx= fails 0)
       (cat "MEDIA_WEBP_VP8_OK n=" (str n-mut) " transcript=" (run-mutants n-mut))
       (error (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))))))
