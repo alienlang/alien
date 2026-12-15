@@ -356,7 +356,7 @@
                             (gtr? bool) (has-grade? bool) (src-w i64) (src-h i64) (src-rb i64)
                             (dst-w i64) (dst-h i64) (out-rb i64) (ch i64)
                             (y0 i64) (ys i64) (y1 i64) (step i64)
-                            (dst !u8-vec) (dst-off i64)) -> !u8-vec
+                            (strip !u8-vec) (dst !u8-vec) (dst-off i64)) -> !u8-vec
     (if (fx>= ys y1)
       dst
       (let* ((spec (pipeplan-spec plan))
@@ -369,17 +369,16 @@
              (lplan (pipeplan-lut-plan plan))
              (fplan (pipeplan-fplan plan))
              ((st0 !u8-vec) (fill-src-strip-into! (pipeplan-src plan) (pipespec-yuv-mode spec)
-                                                  (pipeplan-y-frac-lut plan) ssy0 ssy1 ch
-                                                  (u8-vec-make (fx* srows src-rb) 0)))
-             (st1 (if (and gtr? has-grade?)
-                    (grade-buf! lplan fplan st0 0 src-rb src-w src-h ssy0 srows ch)
-                    st0))
+                                                  (pipeplan-y-frac-lut plan) ssy0 ssy1 ch strip))
+             ((st1 !u8-vec) (if (and gtr? has-grade?)
+                             (grade-buf! lplan fplan st0 0 src-rb src-w src-h ssy0 srows ch)
+                             st0))
              ((d1 !u8-vec) (mres/resize-band-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb))
              ((d2 !u8-vec) (if (and (not gtr?) has-grade?)
                              (grade-buf! lplan fplan d1 doff out-rb dst-w dst-h ys orows ch)
                              d1)))
         (exec-tiled-strips! plan rplan rmode gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
-                            y0 ye y1 step d2 dst-off))))
+                            y0 ye y1 step st1 d2 dst-off))))
 
   ;; Executes band b into affine dst[dst-off..] (zero shared mutable state across bands).
   (def- exec-band-into! ((plan PipePlan) (b i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
@@ -422,8 +421,10 @@
                 (need-strip? (or yuv-in? (and gtr? has-grade?))))
            (if need-strip?
              (if (and (fx> out-rows 24) (fx> (fx* src-rows src-rb) 1048576))
-               (exec-tiled-strips! plan rplan rmode gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
-                                   y0 y0 y1 24 dst dst-off)
+               (let* ((bound (fx+ (fx/ (fx+ (fx* 24 src-h) (fx- dst-h 1)) dst-h) 2))
+                      (capacity (if (fx< bound src-rows) bound src-rows)))
+                 (exec-tiled-strips! plan rplan rmode gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
+                                     y0 y0 y1 24 (u8-vec-make (fx* capacity src-rb) 0) dst dst-off))
                (let* (((st0 !u8-vec) (fill-src-strip-into! src (pipespec-yuv-mode spec) ylut sy0 sy1 ch
                                                            (u8-vec-make (fx* src-rows src-rb) 0)))
                       (st1 (if (and gtr? has-grade?)
