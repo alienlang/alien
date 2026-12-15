@@ -71,6 +71,8 @@ def xa_be_x64_lv_call_use_mask(tgt, call_arity_m):
     arity = (None if (call_arity_m is None) else call_arity_m.get(tgt))
     if (al_equal(tgt, "rt_tail_guard_chk") or al_equal(tgt, "rt_tail_guard")):
         return 65535
+    elif al_equal(tgt, "rt_x64_wr_slow"):
+        return 1040
     elif (al_equal(tgt, "rt_call_clo") or al_equal(tgt, "rt_call_clo_vec")):
         return 13556
     elif (not (arity is None)):
@@ -154,6 +156,8 @@ def xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
         tgt = head(tail(ins))
         if al_equal(tgt, "rt_tail_guard_chk"):
             return 65535
+        elif al_equal(tgt, "rt_x64_wr_slow"):
+            return ((live & 62463) | 1040)
         else:
             return ((live & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)))
     elif al_equal(__xar_case_k, 59):
@@ -270,6 +274,8 @@ def xa_be_x64_lv_body_ud(rev_body, u, k, call_arity_m):
             tgt = head(tail(ins))
             if al_equal(tgt, "rt_tail_guard_chk"):
                 return xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m)
+            elif al_equal(tgt, "rt_x64_wr_slow"):
+                return xa_be_x64_lv_body_ud(rem, ((u & 62463) | 1040), (k | 68608), call_arity_m)
             else:
                 return xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m)
         elif al_equal(__xar_case_k, 59):

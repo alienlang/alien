@@ -5237,7 +5237,17 @@ function xaBeX64OvfDeadP(r, xs, ltM, callArityM, retMask, fuel) {
     } else if ((op === 21n)) {
       return al_bool(((retMask & rb) === 0n));
     } else if ((op === 9n)) {
-      return al_bool(((xaBeX64LvCallUseMask(nth(1n, ins), callArityM) & rb) === 0n));
+      if (al_equal(nth(1n, ins), "rt_x64_wr_slow")) {
+        if ((r === 10n)) {
+          return null;
+        } else if ((r === 11n)) {
+          return true;
+        } else {
+          return xaBeX64OvfDeadP(r, tail(xs), ltM, callArityM, retMask, al_wrap((fuel - 1n)));
+        }
+      } else {
+        return al_bool(((xaBeX64LvCallUseMask(nth(1n, ins), callArityM) & rb) === 0n));
+      }
     } else if ((((op === 7n) || (op === 8n)) && ltM.has(nth(1n, ins)))) {
       return xaBeX64OvfDeadP(r, (ltM.get(nth(1n, ins)) ?? null), ltM, callArityM, retMask, al_wrap((fuel - 1n)));
     } else if (((((op === 4n) || (op === 15n) || (op === 16n) || (op === 70n)) && (nth(1n, ins) === r)) ||

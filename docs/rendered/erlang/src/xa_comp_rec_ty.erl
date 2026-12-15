@@ -6109,20 +6109,29 @@ xa_air_r1_rw_insts(Insts, I, N, B, Blocks, Ctx, Vt, Taken, SubM, Acc, Chg) ->
                             S3eM = al_at(Ctx, 3),
                             Idom = al_at(Ctx, 4),
                             Nb = al_at(Ctx, 6),
+                            FfiP = al_at(Ctx, 13),
                             S0 = xa_air_r1_shl3_var(A0, DefM, SwM),
                             S1 = xa_air_r1_shl3_var(A1, DefM, SwM),
                             D1 = case ((not (S0 =:= nil orelse S0 =:= [])) andalso
                                 (S1 =:= nil orelse S1 =:= []) andalso
                                 (xa_air_v_op_tag(A1) =:= var) andalso
                                 maps:is_key(xa_air_v_op_arg1(A1), M8M)) of
-                                true -> xa_air_r1_any_dom_s3(maps:get(xa_air_v_op_arg1(A1), S3eM, nil), B, I, DefM, Idom, Nb);
+                                true ->
+                                    case al_truthy(FfiP) of
+                                        true -> xa_air_r1_dom_s3(xa_air_v_op_arg1(A1), B, I, nil, Ctx);
+                                        false -> xa_air_r1_any_dom_s3(maps:get(xa_air_v_op_arg1(A1), S3eM, nil), B, I, DefM, Idom, Nb)
+                                    end;
                                 false -> nil
                             end,
                             D0 = case ((not (S1 =:= nil orelse S1 =:= [])) andalso
                                 (S0 =:= nil orelse S0 =:= []) andalso
                                 (xa_air_v_op_tag(A0) =:= var) andalso
                                 maps:is_key(xa_air_v_op_arg1(A0), M8M)) of
-                                true -> xa_air_r1_any_dom_s3(maps:get(xa_air_v_op_arg1(A0), S3eM, nil), B, I, DefM, Idom, Nb);
+                                true ->
+                                    case al_truthy(FfiP) of
+                                        true -> xa_air_r1_dom_s3(xa_air_v_op_arg1(A0), B, I, nil, Ctx);
+                                        false -> xa_air_r1_any_dom_s3(maps:get(xa_air_v_op_arg1(A0), S3eM, nil), B, I, DefM, Idom, Nb)
+                                    end;
                                 false -> nil
                             end,
                             Nins = case ((not (S0 =:= nil orelse S0 =:= [])) andalso (not (S1 =:= nil orelse S1 =:= []))) of
@@ -6265,7 +6274,12 @@ xa_air_opt_r1_sar3_once(Fn) ->
     LenM = xa_air_bp_objlen_def_blk(Blocks, 0, Nb, Vt, #{}),
     PredCnt = xa_air_opt_l_dp_pred_counts(Blocks, 0, Nb, Blkidx, #{}),
     UltM = xa_air_r1_collect_ult(Blocks, 0, Nb, Blkidx, PredCnt, LenM, #{}),
-    Lto = xa_air_r1_collect_lt(Blocks, 0, Nb, Blkidx, PredCnt, al_nth(0, Sc), Vt, al_cdr(P2), Sw2b, #{}, #{}),
+    Caps = xa_air_fn_caps(Fn),
+    FfiP = (is_number(Caps) andalso (not ((Caps band 512) =:= 0))),
+    Lto = case al_truthy(FfiP) of
+        true -> al_cons(#{}, #{});
+        false -> xa_air_r1_collect_lt(Blocks, 0, Nb, Blkidx, PredCnt, al_nth(0, Sc), Vt, al_cdr(P2), Sw2b, #{}, #{})
+    end,
     Ur = xa_air_r1_ucnt_blks(Blocks, 0, Nb, #{}, #{}),
     Ctx = al_vec([
         al_nth(0, Sc),
@@ -6280,7 +6294,8 @@ xa_air_opt_r1_sar3_once(Fn) ->
         PredCnt,
         al_nth(3, Sc),
         al_car(Lto),
-        al_cdr(Lto)
+        al_cdr(Lto),
+        FfiP
     ]),
     Res = xa_air_r1_rw_blks(Blocks, 0, Nb, Ctx, Vt, #{}, #{}, nil, nil),
     case (not al_truthy(al_nth(2, Res))) of
@@ -6310,18 +6325,22 @@ xa_air_r2_s3f_in_blk_p(Es, Db) ->
 
 %% Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
 % local
-% -spec xa_air_r2_s3f_count(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_r2_s3f_count(Blocks, B, Nb, DefM, SwM, M8M, S3eM, DefbM, PostP, CntM) ->
+% -spec xa_air_r2_s3f_count(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_r2_s3f_count(Blocks, B, Nb, DefM, SwM, M8M, S3eM, DefbM, PostP, AllowLh, CntM) ->
     case (B >= Nb) of
         true -> CntM;
         false ->
             Blk = al_at(Blocks, B),
             At = xa_air_blk_attrs(Blk),
             Iv = xa_air_blk_insts(Blk),
-            IsLh = case xa_air_opt_licm_tag_p(At, "loop-header") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_air_opt_licm_tag_p(At, "lv-bce-fh")
+            IsLh = case al_truthy(AllowLh) of
+                true ->
+                    case xa_air_opt_licm_tag_p(At, "loop-header") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_air_opt_licm_tag_p(At, "lv-bce-fh")
+                    end;
+                false -> nil
             end,
             xa_air_r2_s3f_count(
                 Blocks,
@@ -6333,6 +6352,7 @@ xa_air_r2_s3f_count(Blocks, B, Nb, DefM, SwM, M8M, S3eM, DefbM, PostP, CntM) ->
                 S3eM,
                 DefbM,
                 PostP,
+                AllowLh,
                 xa_air_r2_s3f_cinsts(Iv, 0, al_len(Iv), B, IsLh, DefM, SwM, M8M, S3eM, DefbM, PostP, CntM)
             )
     end.
@@ -6593,16 +6613,22 @@ xa_air_r2_s3_factor_fn(Fn, PostP) ->
     InM = xa_air_r1_collect_in(Blocks, 0, Nb, xa_air_fn_blkidx(Fn), #{}),
     P1 = xa_air_r1_prop_blks(Blocks, 0, Nb, #{}, #{}, Vt),
     Sw1b = xa_air_r1_prop_bparams(Blocks, 0, Nb, InM, al_car(P1)),
+    Caps = xa_air_fn_caps(Fn),
+    AllowLh = ((not is_number(Caps)) orelse ((Caps band 512) =:= 0)),
     CntM = xa_air_r2_s3f_count(
         Blocks,
         0,
         Nb,
         al_nth(0, Sc),
-        Sw1b,
+        case al_truthy(AllowLh) of
+            true -> Sw1b;
+            false -> al_car(P1)
+        end,
         al_cdr(P1),
         al_nth(2, Sc),
         al_nth(1, Sc),
         PostP,
+        AllowLh,
         #{}
     ),
     WantM = xa_air_r2_s3f_want(maps:keys(CntM), CntM, Vt, #{}, #{}),

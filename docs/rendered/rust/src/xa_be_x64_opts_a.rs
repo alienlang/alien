@@ -54,6 +54,8 @@ pub fn xa_be_x64_lv_call_use_mask(tgt: Val, call_arity_m: Val) -> Val {
     let arity = (if call_arity_m.is_none() { None } else { call_arity_m.get(tgt) });
     if ((tgt == "rt_tail_guard_chk") || (tgt == "rt_tail_guard")) {
         65535
+    } else if (tgt == "rt_x64_wr_slow") {
+        1040
     } else if ((tgt == "rt_call_clo") || (tgt == "rt_call_clo_vec")) {
         13556
     } else if (!arity.is_none()) {
@@ -150,6 +152,8 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
             let tgt = head(tail(ins));
             if (tgt == "rt_tail_guard_chk") {
                 65535
+            } else if (tgt == "rt_x64_wr_slow") {
+                ((live & 62463) | 1040)
             } else {
                 ((live & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m)))
             }
@@ -317,6 +321,8 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
                 let tgt = head(tail(ins));
                 if (tgt == "rt_tail_guard_chk") {
                     xa_be_x64_lv_body_ud(rem, 65535, (k | 65536), call_arity_m)
+                } else if (tgt == "rt_x64_wr_slow") {
+                    xa_be_x64_lv_body_ud(rem, ((u & 62463) | 1040), (k | 68608), call_arity_m)
                 } else {
                     xa_be_x64_lv_body_ud(rem, ((u & 61496) | (49160 | xa_be_x64_lv_call_use_mask(tgt, call_arity_m))), (k | 69575), call_arity_m)
                 }

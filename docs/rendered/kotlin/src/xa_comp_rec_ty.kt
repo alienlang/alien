@@ -5720,10 +5720,11 @@ private fun xaAirR1RwInsts(insts: List<Any?>, i: Long, n: Long, b: Long, blocks:
                 val s3eM = ctx[3]
                 val idom = ctx[4]
                 val nb = ctx[6]
+                val ffiP = ctx[13]
                 val s0 = xaAirR1Shl3Var(a0, defM, swM)
                 val s1 = xaAirR1Shl3Var(a1, defM, swM)
-                val d1 = if (s0 != null && s1 == null && xaAirVOpTag(a1) == "var" && m8M.containsKey(xaAirVOpArg1(a1))) xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a1)], b, i, defM, idom, nb) else null
-                val d0 = if (s1 != null && s0 == null && xaAirVOpTag(a0) == "var" && m8M.containsKey(xaAirVOpArg1(a0))) xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a0)], b, i, defM, idom, nb) else null
+                val d1 = if (s0 != null && s1 == null && xaAirVOpTag(a1) == "var" && m8M.containsKey(xaAirVOpArg1(a1))) if (ffiP != null) xaAirR1DomS3(xaAirVOpArg1(a1), b, i, null, ctx) else xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a1)], b, i, defM, idom, nb) else null
+                val d0 = if (s1 != null && s0 == null && xaAirVOpTag(a0) == "var" && m8M.containsKey(xaAirVOpArg1(a0))) if (ffiP != null) xaAirR1DomS3(xaAirVOpArg1(a0), b, i, null, ctx) else xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a0)], b, i, defM, idom, nb) else null
                 val nins = run {
                     when {
                         (s0 != null && s1 != null) -> {
@@ -5852,19 +5853,27 @@ private fun xaAirOptR1Sar3Once(fn: Any?): Any? {
     val lenM = xaAirBpObjlenDefBlk(blocks, 0L, nb, vt, emptyMap())
     val predCnt = xaAirOptLDpPredCounts(blocks, 0L, nb, blkidx, emptyMap())
     val ultM = xaAirR1CollectUlt(blocks, 0L, nb, blkidx, predCnt, lenM, emptyMap())
-    val lto = xaAirR1CollectLt(
-        blocks,
-        0L,
-        nb,
-        blkidx,
-        predCnt,
-        nth(0L, sc),
-        vt,
-        p2.second,
-        sw2b,
-        emptyMap(),
-        emptyMap()
-    )
+    val caps = xaAirFnCaps(fn)
+    val ffiP = (numberp(caps) && !((caps and 512L) == 0L))
+    val lto = run {
+        if (ffiP != null) {
+            Pair(emptyMap(), emptyMap())
+        } else {
+            xaAirR1CollectLt(
+                blocks,
+                0L,
+                nb,
+                blkidx,
+                predCnt,
+                nth(0L, sc),
+                vt,
+                p2.second,
+                sw2b,
+                emptyMap(),
+                emptyMap()
+            )
+        }
+    }
     val ur = xaAirR1UcntBlks(blocks, 0L, nb, emptyMap(), emptyMap())
     val ctx = listOf(
         nth(0L, sc),
@@ -5879,7 +5888,8 @@ private fun xaAirOptR1Sar3Once(fn: Any?): Any? {
         predCnt,
         nth(3L, sc),
         lto.first,
-        lto.second
+        lto.second,
+        ffiP
     )
     val res = xaAirR1RwBlks(blocks, 0L, nb, ctx, vt, emptyMap(), emptyMap(), null, null)
     if (!((nth(2L, res)) != null)) {
@@ -5910,14 +5920,15 @@ private fun xaAirR2S3fInBlkP(es: Any?, db: Any?): Any? {
 }
 
 // Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
-private fun xaAirR2S3fCount(blocks: List<Any?>, b: Long, nb: Long, defM: Any?, swM: Any?, m8M: Any?, s3eM: Any?, defbM: Any?, postP: Any?, cntM: Any?): Any? {
+private fun xaAirR2S3fCount(blocks: List<Any?>, b: Long, nb: Long, defM: Any?, swM: Any?, m8M: Any?, s3eM: Any?, defbM: Any?, postP: Any?, allowLh: Any?, cntM: Any?): Any? {
     if (b >= nb) {
         return cntM
     } else {
         val blk = blocks[b.toInt()]
         val at = xaAirBlkAttrs(blk)
         val iv = xaAirBlkInsts(blk)
-        val isLh = ((xaAirOptLicmTagP(at, "loop-header")) != null || (xaAirOptLicmTagP(at, "lv-bce-fh")) != null)
+        val isLh = (allowLh != null &&
+            ((xaAirOptLicmTagP(at, "loop-header")) != null || (xaAirOptLicmTagP(at, "lv-bce-fh")) != null))
         return xaAirR2S3fCount(
             blocks,
             b + 1L,
@@ -5928,6 +5939,7 @@ private fun xaAirR2S3fCount(blocks: List<Any?>, b: Long, nb: Long, defM: Any?, s
             s3eM,
             defbM,
             postP,
+            allowLh,
             xaAirR2S3fCinsts(iv, 0L, iv.size, b, isLh, defM, swM, m8M, s3eM, defbM, postP, cntM)
         )
     }
@@ -6170,16 +6182,19 @@ private fun xaAirR2S3FactorFn(fn: Any?, postP: Any?): Any? {
     val inM = xaAirR1CollectIn(blocks, 0L, nb, xaAirFnBlkidx(fn), emptyMap())
     val p1 = xaAirR1PropBlks(blocks, 0L, nb, emptyMap(), emptyMap(), vt)
     val sw1b = xaAirR1PropBparams(blocks, 0L, nb, inM, p1.first)
+    val caps = xaAirFnCaps(fn)
+    val allowLh = (!numberp(caps) || (caps and 512L) == 0L)
     val cntM = xaAirR2S3fCount(
         blocks,
         0L,
         nb,
         nth(0L, sc),
-        sw1b,
+        if (allowLh != null) sw1b else p1.first,
         p1.second,
         nth(2L, sc),
         nth(1L, sc),
         postP,
+        allowLh,
         emptyMap()
     )
     val wantM = xaAirR2S3fWant(mapKeys(cntM), cntM, vt, emptyMap(), emptyMap())

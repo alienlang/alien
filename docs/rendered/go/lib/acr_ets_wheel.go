@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package acr_ets_wheel
 
 // Alien semantics helpers used below
@@ -234,22 +234,37 @@ func metaHt(m int64) int64 {
 	return alWrap(((m & 4294967295) - 4))
 }
 
-// Return the exact expiration tick stored for node nid.
+// True iff nid is an allocated node index in [0, plen).
+// local
 // &borrow: w: &i64-vec
-func wheelNodeExp(w []int64, nid int64) int64 {
-	return alVecRef(w, nodeBase(nid))
+func validNidP(w []int64, nid int64) bool {
+	return ((nid >= 0) && (nid < alVecRef(w, wOffPlen())))
 }
 
-// Return the hash-table slot back-pointer stored for node nid.
+// Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
+// &borrow: w: &i64-vec
+func wheelNodeExp(w []int64, nid int64) int64 {
+	if alTruthy(validNidP(w, nid)) {
+		return alVecRef(w, nodeBase(nid))
+	} else {
+		return 0
+	}
+}
+
+// Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
 // &borrow: w: &i64-vec
 func wheelNodeHt(w []int64, nid int64) int64 {
-	return metaHt(alVecRef(w, alWrap((nodeBase(nid) + 3))))
+	if alTruthy(validNidP(w, nid)) {
+		return metaHt(alVecRef(w, alWrap((nodeBase(nid) + 3))))
+	} else {
+		return -1
+	}
 }
 
 // Update only the hash-table slot back-pointer of node nid after a shift or rehash.
 // !unique: w: !i64-vec, -> !i64-vec
 func wheelSetHt(w []int64, nid int64, newHt int64) []int64 {
-	if (nid < 0) {
+	if (!(alTruthy(validNidP(w, nid)))) {
 		return w
 	} else {
 		off := alWrap((nodeBase(nid) + 3))
@@ -419,7 +434,7 @@ func wheelUnlinkExp(w []int64, nid int64) []int64 {
 func wheelSchedule(w []int64, oldNid int64, ht int64, exp int64) []int64 {
 	cur := alVecRef(w, wOffCur())
 	bkt := bucketFor(cur, exp)
-	obkt := func() any { if (oldNid >= 0) { return metaBkt(alVecRef(w, alWrap((nodeBase(oldNid) + 3)))) }; return wBktNone() }()
+	obkt := func() any { if alTruthy(validNidP(w, oldNid)) { return metaBkt(alVecRef(w, alWrap((nodeBase(oldNid) + 3)))) }; return wBktNone() }()
 	if (obkt < 161) {
 		var w1 []int64 = wheelUnlink(w, oldNid) // !unique
 		var w2 []int64 = wheelLink(w1, oldNid, bkt, ht, exp) // !unique
@@ -438,10 +453,10 @@ func wheelSchedule(w []int64, oldNid int64, ht int64, exp int64) []int64 {
 	}
 }
 
-// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
+// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
 // !unique: w: !i64-vec, -> !i64-vec
 func wheelCancel(w []int64, nid int64) []int64 {
-	if (nid < 0) {
+	if (!(alTruthy(validNidP(w, nid)))) {
 		return w
 	} else {
 		bkt := metaBkt(alVecRef(w, alWrap((nodeBase(nid) + 3))))

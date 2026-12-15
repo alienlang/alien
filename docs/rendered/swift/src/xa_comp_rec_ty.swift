@@ -4923,6 +4923,7 @@ private func xaAirR1RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ b: Int64, 
             let s3eM = ctx[3]
             let idom = ctx[4]
             let nb = ctx[6]
+            let ffiP = ctx[13]
             let s0 = xaAirR1Shl3Var(a0, defM, swM)
             let s1 = xaAirR1Shl3Var(a1, defM, swM)
             let d1 = ({
@@ -4930,7 +4931,11 @@ private func xaAirR1RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ b: Int64, 
                     s1 == nil &&
                     xaAirVOpTag(a1) == "var" &&
                     (m8M.index(forKey: xaAirVOpArg1(a1)) != nil)) {
-                    return xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a1)], b, i, defM, idom, nb)
+                    if ffiP != nil {
+                        return xaAirR1DomS3(xaAirVOpArg1(a1), b, i, nil, ctx)
+                    } else {
+                        return xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a1)], b, i, defM, idom, nb)
+                    }
                 } else {
                     return nil
                 }
@@ -4940,7 +4945,11 @@ private func xaAirR1RwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ b: Int64, 
                     s0 == nil &&
                     xaAirVOpTag(a0) == "var" &&
                     (m8M.index(forKey: xaAirVOpArg1(a0)) != nil)) {
-                    return xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a0)], b, i, defM, idom, nb)
+                    if ffiP != nil {
+                        return xaAirR1DomS3(xaAirVOpArg1(a0), b, i, nil, ctx)
+                    } else {
+                        return xaAirR1AnyDomS3(s3eM[xaAirVOpArg1(a0)], b, i, defM, idom, nb)
+                    }
                 } else {
                     return nil
                 }
@@ -5043,7 +5052,9 @@ private func xaAirOptR1Sar3Once(_ fn: Any?) -> Any? {
     let lenM = xaAirBpObjlenDefBlk(blocks, 0, nb, vt, [:])
     let predCnt = xaAirOptLDpPredCounts(blocks, 0, nb, blkidx, [:])
     let ultM = xaAirR1CollectUlt(blocks, 0, nb, blkidx, predCnt, lenM, [:])
-    let lto = xaAirR1CollectLt(blocks, 0, nb, blkidx, predCnt, nth(0, sc), vt, p2.1, sw2b, [:], [:])
+    let caps = xaAirFnCaps(fn)
+    let ffiP = (numberp(caps) && !((caps & 512) == 0))
+    let lto = (ffiP != nil ? ([:], [:]) : xaAirR1CollectLt(blocks, 0, nb, blkidx, predCnt, nth(0, sc), vt, p2.1, sw2b, [:], [:]))
     let ur = xaAirR1UcntBlks(blocks, 0, nb, [:], [:])
     let ctx = [
         nth(0, sc),
@@ -5058,7 +5069,8 @@ private func xaAirOptR1Sar3Once(_ fn: Any?) -> Any? {
         predCnt,
         nth(3, sc),
         lto.0,
-        lto.1
+        lto.1,
+        ffiP
     ]
     let res = xaAirR1RwBlks(blocks, 0, nb, ctx, vt, [:], [:], nil, nil)
     if !((nth(2, res)) != nil) {
@@ -5085,14 +5097,15 @@ private func xaAirR2S3fInBlkP(_ es: Any?, _ db: Any?) -> Any? {
 }
 
 /// Count factorable `(l.sar (l.add/l.sub v 8*K) 3)` and loop-header `cmp` uses across all blocks.
-private func xaAirR2S3fCount(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defM: Any?, _ swM: Any?, _ m8M: Any?, _ s3eM: Any?, _ defbM: Any?, _ postP: Any?, _ cntM: Any?) -> Any? {
+private func xaAirR2S3fCount(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defM: Any?, _ swM: Any?, _ m8M: Any?, _ s3eM: Any?, _ defbM: Any?, _ postP: Any?, _ allowLh: Any?, _ cntM: Any?) -> Any? {
     if b >= nb {
         return cntM
     } else {
         let blk = blocks[Int(b)]
         let at = xaAirBlkAttrs(blk)
         let iv = xaAirBlkInsts(blk)
-        let isLh = ((xaAirOptLicmTagP(at, "loop-header")) != nil || (xaAirOptLicmTagP(at, "lv-bce-fh")) != nil)
+        let isLh = (allowLh != nil &&
+            ((xaAirOptLicmTagP(at, "loop-header")) != nil || (xaAirOptLicmTagP(at, "lv-bce-fh")) != nil))
         return xaAirR2S3fCount(
             blocks,
             b + 1,
@@ -5103,6 +5116,7 @@ private func xaAirR2S3fCount(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defM: A
             s3eM,
             defbM,
             postP,
+            allowLh,
             xaAirR2S3fCinsts(iv, 0, Int64(iv.count), b, isLh, defM, swM, m8M, s3eM, defbM, postP, cntM)
         )
     }
@@ -5320,7 +5334,21 @@ private func xaAirR2S3FactorFn(_ fn: Any?, _ postP: Any?) -> Any? {
     let inM = xaAirR1CollectIn(blocks, 0, nb, xaAirFnBlkidx(fn), [:])
     let p1 = xaAirR1PropBlks(blocks, 0, nb, [:], [:], vt)
     let sw1b = xaAirR1PropBparams(blocks, 0, nb, inM, p1.0)
-    let cntM = xaAirR2S3fCount(blocks, 0, nb, nth(0, sc), sw1b, p1.1, nth(2, sc), nth(1, sc), postP, [:])
+    let caps = xaAirFnCaps(fn)
+    let allowLh = (!numberp(caps) || (caps & 512) == 0)
+    let cntM = xaAirR2S3fCount(
+        blocks,
+        0,
+        nb,
+        nth(0, sc),
+        (allowLh != nil ? sw1b : p1.0),
+        p1.1,
+        nth(2, sc),
+        nth(1, sc),
+        postP,
+        allowLh,
+        [:]
+    )
     let wantM = xaAirR2S3fWant(mapKeys(cntM), cntM, vt, [:], [:])
     if Int64(wantM.count) == 0 {
         return fn
