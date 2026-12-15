@@ -1160,6 +1160,7 @@ typedef struct {
     int active_blobs;
     size_t active_bytes;
     size_t peak_bytes;
+    uint64_t qd_fast_hits;
     uint64_t next_blob_id;
     uint64_t handle_seed;
     int next_kernel_id;
