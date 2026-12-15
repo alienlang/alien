@@ -546,66 +546,53 @@ pub fn xa_tr_uniform_ty(tys: Val, first: Val) -> Val {
 
 /// Conservative result types of the builtins monomorphization must see through to resolve dispatch.
 pub fn xa_tr_builtin_ty(hn: Val, tys: Val) -> Val {
-    if al_truthy(&(xa_str_in(hn, "len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"))) {
-        sym("i64")
-    } else if al_truthy(&(xa_str_in(hn, "cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"))) {
-        sym("str")
-    } else if (hn == "sym") {
-        sym("sym")
-    } else if al_truthy(&(xa_str_in(
-        hn,
-        "null",
-        "pairp",
-        "vecp",
-        "mapp",
-        "numberp",
-        "stringp",
-        "symbolp",
-        "f64p",
-        "not",
-        "equal",
-        "eq",
-        "<",
-        ">",
-        "<=",
-        ">=",
-        "=",
-        "fx<",
-        "fx>",
-        "fx<=",
-        "fx>=",
-        "fx=",
-        "f64<",
-        "f64>",
-        "f64="
-    ))) {
-        sym("bool")
-    } else if al_truthy(&(xa_str_in(hn, "f64+", "f64-", "f64*", "f64/", "float"))) {
-        sym("f64")
-    } else if (hn == "list") {
-        let u = xa_tr_uniform_ty(tys, None);
-        if u.is_none() {
-            None
-        } else {
-            vec![sym("list"), u]
-        }
-    } else if (hn == "vec") {
-        let u = xa_tr_uniform_ty(tys, None);
-        if u.is_none() {
-            None
-        } else {
-            vec![sym("vec"), u]
-        }
-    } else if al_truthy(&(xa_str_in(hn, "+", "-", "*"))) {
-        if al_truthy(&(xa_tr_all_ty_p(tys, "i64"))) {
+    match xa_kv_code(
+    hn,
+    " len:i fx+:i fx-:i fx*:i fx/:i string-find:i int:i byte:i cat:s str:s sub:s string-downcase:s string-upcase:s format-sexp:s sym:y null:b pairp:b vecp:b mapp:b numberp:b stringp:b symbolp:b f64p:b not:b equal:b eq:b <:b >:b <=:b >=:b =:b fx<:b fx>:b fx<=:b fx>=:b fx=:b f64<:b f64>:b f64=:b f64+:f f64-:f f64*:f f64/:f float:f list:l vec:v +:a -:a *:a "
+) {
+        105 => {
             sym("i64")
-        } else if al_truthy(&(xa_tr_all_ty_p(tys, "f64"))) {
+        }
+        115 => {
+            sym("str")
+        }
+        121 => {
+            sym("sym")
+        }
+        98 => {
+            sym("bool")
+        }
+        102 => {
             sym("f64")
-        } else {
+        }
+        108 => {
+            let u = xa_tr_uniform_ty(tys, None);
+            if u.is_none() {
+                None
+            } else {
+                vec![sym("list"), u]
+            }
+        }
+        118 => {
+            let u = xa_tr_uniform_ty(tys, None);
+            if u.is_none() {
+                None
+            } else {
+                vec![sym("vec"), u]
+            }
+        }
+        97 => {
+            if al_truthy(&(xa_tr_all_ty_p(tys, "i64"))) {
+                sym("i64")
+            } else if al_truthy(&(xa_tr_all_ty_p(tys, "f64"))) {
+                sym("f64")
+            } else {
+                None
+            }
+        }
+        _ => {
             None
         }
-    } else {
-        None
     }
 }
 

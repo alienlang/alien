@@ -1095,65 +1095,43 @@ export function xaVlinSvMakeSubtag(rtn: unknown): unknown {
 
 /** Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil. */
 export function xaVlinSvSetSubtag(rtn: unknown): unknown {
-  if ((al_equal(rtn, "rt_b_f64_vec_set") || al_equal(rtn, "rt_fbip_f64_vec_set"))) {
-    return 56n;
-  } else if ((al_equal(rtn, "rt_b_i64_vec_set") ||
-    al_equal(rtn, "rt_fbip_i64_vec_set") ||
-    al_equal(rtn, "rt_b_i64_vec_jpeg_fdct8x8") ||
-    al_equal(rtn, "rt_fbip_i64_vec_jpeg_fdct8x8"))) {
-    return 136n;
-  } else if ((al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_fbip_f32_vec_set"))) {
-    return 88n;
-  } else if ((al_equal(rtn, "rt_b_i32_vec_set") ||
-    al_equal(rtn, "rt_fbip_i32_vec_set") ||
-    al_equal(rtn, "rt_b_u8_vec_resample_h") ||
-    al_equal(rtn, "rt_fbip_u8_vec_resample_h") ||
-    al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") ||
-    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block") ||
-    al_equal(rtn, "rt_b_i32_vec_vp8l_xform") ||
-    al_equal(rtn, "rt_fbip_i32_vec_vp8l_xform") ||
-    al_equal(rtn, "rt_b_i32_vec_jpeg_idct8x8") ||
-    al_equal(rtn, "rt_fbip_i32_vec_jpeg_idct8x8"))) {
-    return 184n;
-  } else if ((al_equal(rtn, "rt_b_u8_vec_set") ||
-    al_equal(rtn, "rt_fbip_u8_vec_set") ||
-    al_equal(rtn, "rt_b_u8_vec_set_u16") ||
-    al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
-    al_equal(rtn, "rt_b_u8_vec_set_u32") ||
-    al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
-    al_equal(rtn, "rt_b_u8_vec_set_u56") ||
-    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
-    al_equal(rtn, "rt_b_u8_vec_copy") ||
-    al_equal(rtn, "rt_fbip_u8_vec_copy") ||
-    al_equal(rtn, "rt_b_u8_vec_fill") ||
-    al_equal(rtn, "rt_fbip_u8_vec_fill") ||
-    al_equal(rtn, "rt_b_secret_slot_aead_seal_into") ||
-    al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into") ||
-    al_equal(rtn, "rt_b_secret_slot_quic_1rtt_seal_into") ||
-    al_equal(rtn, "rt_fbip_secret_slot_quic_1rtt_seal_into") ||
-    al_equal(rtn, "rt_b_u8_vec_lut256") ||
-    al_equal(rtn, "rt_fbip_u8_vec_lut256") ||
-    al_equal(rtn, "rt_b_u8_vec_swizzle4") ||
-    al_equal(rtn, "rt_fbip_u8_vec_swizzle4") ||
-    al_equal(rtn, "rt_b_u8_vec_deinterleave") ||
-    al_equal(rtn, "rt_fbip_u8_vec_deinterleave") ||
-    al_equal(rtn, "rt_b_u8_vec_interleave") ||
-    al_equal(rtn, "rt_fbip_u8_vec_interleave") ||
-    al_equal(rtn, "rt_b_u8_vec_macc_u8") ||
-    al_equal(rtn, "rt_fbip_u8_vec_macc_u8") ||
-    al_equal(rtn, "rt_b_u8_vec_resample_v16") ||
-    al_equal(rtn, "rt_fbip_u8_vec_resample_v16") ||
-    al_equal(rtn, "rt_b_u8_vec_png_unfilter_row") ||
-    al_equal(rtn, "rt_fbip_u8_vec_png_unfilter_row") ||
-    (stringp(rtn) &&
-      (al_truthy(stringEqAt(rtn, 0n, "rt_b_r5_")) || al_truthy(stringEqAt(rtn, 0n, "rt_fbip_r5_")))) ||
-    al_equal(rtn, "rt_b_u8_vec_vp8_lpf") ||
-    al_equal(rtn, "rt_fbip_u8_vec_vp8_lpf"))) {
-    return 248n;
-  } else if ((al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
-    return 104n;
-  } else {
-    return null;
+  switch (xaKvCode(
+  rtn,
+  " rt_b_f64_vec_set:a rt_fbip_f64_vec_set:a rt_b_i64_vec_set:b rt_fbip_i64_vec_set:b rt_b_i64_vec_jpeg_fdct8x8:b rt_fbip_i64_vec_jpeg_fdct8x8:b rt_b_f32_vec_set:c rt_fbip_f32_vec_set:c rt_b_i32_vec_set:d rt_fbip_i32_vec_set:d rt_b_u8_vec_resample_h:d rt_fbip_u8_vec_resample_h:d rt_b_i32_vec_argon2_fill_block:d rt_fbip_i32_vec_argon2_fill_block:d rt_b_i32_vec_vp8l_xform:d rt_fbip_i32_vec_vp8l_xform:d rt_b_i32_vec_jpeg_idct8x8:d rt_fbip_i32_vec_jpeg_idct8x8:d rt_b_u8_vec_set:e rt_fbip_u8_vec_set:e rt_b_u8_vec_set_u16:e rt_fbip_u8_vec_set_u16:e rt_b_u8_vec_set_u32:e rt_fbip_u8_vec_set_u32:e rt_b_u8_vec_set_u56:e rt_fbip_u8_vec_set_u56:e rt_b_u8_vec_copy:e rt_fbip_u8_vec_copy:e rt_b_u8_vec_fill:e rt_fbip_u8_vec_fill:e rt_b_secret_slot_aead_seal_into:e rt_fbip_secret_slot_aead_seal_into:e rt_b_secret_slot_quic_1rtt_seal_into:e rt_fbip_secret_slot_quic_1rtt_seal_into:e rt_b_u8_vec_lut256:e rt_fbip_u8_vec_lut256:e rt_b_u8_vec_swizzle4:e rt_fbip_u8_vec_swizzle4:e rt_b_u8_vec_deinterleave:e rt_fbip_u8_vec_deinterleave:e rt_b_u8_vec_interleave:e rt_fbip_u8_vec_interleave:e rt_b_u8_vec_macc_u8:e rt_fbip_u8_vec_macc_u8:e rt_b_u8_vec_resample_v16:e rt_fbip_u8_vec_resample_v16:e rt_b_u8_vec_png_unfilter_row:e rt_fbip_u8_vec_png_unfilter_row:e rt_b_u8_vec_vp8_lpf:e rt_fbip_u8_vec_vp8_lpf:e rt_b_vec_set:f rt_fbip_vec_set:f "
+)) {
+    case 97n:
+    {
+      return 56n;
+    }
+    case 98n:
+    {
+      return 136n;
+    }
+    case 99n:
+    {
+      return 88n;
+    }
+    case 100n:
+    {
+      return 184n;
+    }
+    case 101n:
+    {
+      return 248n;
+    }
+    case 102n:
+    {
+      return 104n;
+    }
+    default:
+    {
+      if ((stringp(rtn) &&
+        (al_truthy(stringEqAt(rtn, 0n, "rt_b_r5_")) || al_truthy(stringEqAt(rtn, 0n, "rt_fbip_r5_"))))) {
+        return 248n;
+      } else {
+        return null;
+      }
+    }
   }
 }
 
