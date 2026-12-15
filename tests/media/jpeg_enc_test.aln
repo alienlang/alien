@@ -1320,7 +1320,13 @@
     (chk-sha4 d422-64 18 198 73 125 "m1a 422 dec64")
     (chk-sha4 d422-63 196 232 233 63 "m1a 422 dec63")))
 
-;; Tests high-megapixel (>33.5 MiB worst-tok-bytes) R5 direct encoding parity for fast, opt, and tight max-out caps.
+;; Fills a u8-vec with deterministic high-entropy PRNG bytes (LCG) for tight-cap opt regressions.
+(def- m4c-fill-noise ((v !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295)))
+      (m4c-fill-noise (u8-vec-set v i (fxand (fxshr s1 24) 255)) (fx+ i 1) n s1))))
+
+;; Tests >33.5 MiB worst-tok-bytes R5 direct encoding: golden SHA-256 parity, partial-bottom tight cap, & >65K-MCU raw.
 (def- test-large-direct-r5-parity () -> i64
   (let* ((w 3008) (h 2000) (n (fx* (fx* w h) 3))
          (pix (m1a-fill-img (u8-vec-make n 0) 0 n))
@@ -1328,18 +1334,27 @@
          (bf (match (je/jpeg-encode-fast im 82) ((res/Ok s) s) ((res/Err e) (error e))))
          (bo (match (je/jpeg-encode im 82) ((res/Ok s) s) ((res/Err e) (error e))))
          (cap-fast (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 nil 0 4096)))
-         (cap-opt (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 t 0 4096))))
-    (chk (and (fx> (len bf) 10000) (fx< (len bo) (len bf))) "m4c large opt smaller than fast")
+         (cap-opt (je/jpeg-encode-opts im (je/jpeg-enc-opts 82 'y420 t 0 4096)))
+         (im-part (match (img/image-make 4096 24 3 8 (m4c-fill-noise (u8-vec-make 294912 0) 0 294912 42))
+                    ((res/Ok i) i) ((res/Err e) (error e))))
+         (cap-part (je/jpeg-encode-opts im-part (je/jpeg-enc-opts 100 'y420 t 0 4096)))
+         ;; >65536 MCUs (4096x1032 Gray8 = 66,048 MCUs): jpeg-encode-fast-raw matches jpeg-encode-fast byte-for-byte.
+         (gn (fx* 4096 1032))
+         (gpix (m1a-fill-img (u8-vec-make gn 0) 0 gn))
+         (graw (bytes-from-tvec gpix 0 gn))
+         (gim (match (img/image-make 4096 1032 1 8 gpix) ((res/Ok i) i) ((res/Err e) (error e))))
+         (gb-im (match (je/jpeg-encode-fast gim 82) ((res/Ok s) s) ((res/Err e) (error e))))
+         (gb-raw (match (je/jpeg-encode-fast-raw graw 4096 1032 1 82) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk-sha4 bf 191 247 38 103 "m4c 3008x2000 fast sha")
+    (chk-sha4 bo 122 190 166 167 "m4c 3008x2000 opt sha")
+    (chk (and (fx= (len bf) 4169347) (fx= (len bo) 3948407)) "m4c 3008x2000 exact lens")
     (chk (match cap-fast ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
          "m4c large fast max-out 4096")
     (chk (match cap-opt ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
          "m4c large opt max-out 4096")
-    (chk (match (jd/jpeg-decode-image bf) ((res/Ok d) (and (fx= (img/image-width d) w) (fx= (img/image-height d) h)))
-           ((res/Err _) nil))
-         "m4c large fast decode")
-    (chk (match (jd/jpeg-decode-image bo) ((res/Ok d) (and (fx= (img/image-width d) w) (fx= (img/image-height d) h)))
-           ((res/Err _) nil))
-         "m4c large opt decode")))
+    (chk (match cap-part ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+         "m4c partial-bottom noisy opt max-out 4096")
+    (chk (equal gb-raw gb-im) "m4c >65536-MCU gray raw == image fast")))
 
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
