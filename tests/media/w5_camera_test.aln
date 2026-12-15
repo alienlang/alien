@@ -1137,6 +1137,89 @@
                 (chk (fx= (u8-vec-ref (mf/frame-buffer ov 0) 0) 128) "resize-100k-v-fallback" e1)))))))
     e2))
 
+;; Checks strided output rows and untouched padding against a packed resize reference.
+(def- check-stream-padding ((buf u8-vec) (ref u8-vec) (off i64) (stride i64)
+                            (span i64) (rows i64) (i i64)) -> bool
+  (if (fx>= i (u8-vec-len buf))
+    t
+    (let* ((p (fx- i off))
+           (row (if (fx>= p 0) (fx/ p stride) -1))
+           (col (if (fx>= p 0) (fxmod p stride) -1))
+           (inside (and (fx>= row 0) (fx< row rows) (fx< col span)))
+           (want (if inside (u8-vec-ref ref (fx+ (fx* row span) col)) 165)))
+      (and (fx= (u8-vec-ref buf i) want)
+           (check-stream-padding buf ref off stride span rows (fx+ i 1))))))
+
+;; Exercises reusable scratch on odd downscale/upscale strips, comparing the untiled seven-band path and canaries.
+(def- run-stream-resize ((ch i64) (dh i64) (mode mres/ResizeMode)) -> bool
+  (let* ((sw 257) (sh 513) (dw 193)
+         (src (synth-u8 (fx* (fx* sw sh) ch) (fx+ ch dh)))
+         (fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits))
+         (fmt (if (fx= ch 3) 'rgb8 'rgba8))
+         (rb (fx* dw ch)) (stride (fx+ rb 7))
+         (plan (mres/resize-build-plan sw sh dw dh ch mode)))
+    (match (mf/frame-make-packed sw sh fmt src fl)
+      ((res/Err _) nil)
+      ((res/Ok fr)
+       (match (mres/resize-frame-bands fr dw dh mode 7 fl pl)
+         ((res/Err _) nil)
+         ((res/Ok ref)
+          (let ((want (mf/frame-buffer ref 0))
+                (out (mres/resize-band-into! plan src 0 (fx* sw ch) 0 sh 0 dh
+                                            (u8-vec-make (fx+ 10 (fx* dh stride)) 165) 5 stride)))
+            (and (check-stream-padding out want 5 stride rb dh 0)
+                 (match (mres/resize-frame fr dw dh mode fl pl)
+                   ((res/Err _) nil)
+                   ((res/Ok got) (mf/frame-equal? ref got)))))))))))
+
+;; Forces the pipeline's reusable source strip on both orders, with RGB/RGBA and a partial final strip.
+(def- run-stream-pipeline ((ch i64) (order mp/PipeOrder)) -> bool
+  (let* ((sw 769) (sh 513) (dw 193) (dh 127)
+         (fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits))
+         (fmt (if (fx= ch 3) 'rgb8 'rgba8))
+         (stages (list (mfilt/FilterBrightness 31) (mfilt/FilterContrast 300)
+                       (mfilt/FilterSaturation 346) (mfilt/FilterBrightness -17)))
+         (spec (mp/pipe-spec order (myuv/YuvLibyuvBt601) (res/None) stages
+                            (mp/DoResize dw dh (mres/ResizeArea)))))
+    (match (mf/frame-make-packed sw sh fmt (synth-u8 (fx* (fx* sw sh) ch) ch) fl)
+      ((res/Err _) nil)
+      ((res/Ok fr)
+       (match (mp/pipeline-run-bands fr spec 7 fl pl)
+         ((res/Err _) nil)
+         ((res/Ok ref)
+          (match (mp/pipeline-run fr spec fl pl)
+            ((res/Err _) nil)
+            ((res/Ok got) (mf/frame-equal? ref got)))))))))
+
+;; Builds an identity 1D chain to test fused-plan self-tail recursion without Wasm tail-call support.
+(def- mk-1d-stages ((n i64) (acc (list mfilt/FilterStage))) -> (list mfilt/FilterStage)
+  (if (fx<= n 0) acc
+    (mk-1d-stages (fx- n 1) (cons (mfilt/FilterBrightness 0) acc))))
+
+;; Verifies fusion preserves intermediate clipping and rounding, alpha, and boundaries around saturation.
+(def- test-stream-and-fusion ((errs (list str))) -> (list str)
+  (let* ((e1 (chk (and (run-stream-resize 3 127 (mres/ResizeArea))
+                       (run-stream-resize 4 127 (mres/ResizeArea))
+                       (run-stream-resize 3 127 (mres/ResizeBilinear))
+                       (run-stream-resize 4 127 (mres/ResizeBilinear))
+                       (run-stream-resize 3 769 (mres/ResizeArea))
+                       (run-stream-resize 4 769 (mres/ResizeBilinear)))
+                  "stream-resize-odd-strips-and-padding" errs))
+         (e2 (chk (and (run-stream-pipeline 3 (mp/OrderGradeThenResize))
+                       (run-stream-pipeline 4 (mp/OrderGradeThenResize))
+                       (run-stream-pipeline 3 (mp/OrderResizeThenGrade))
+                       (run-stream-pipeline 4 (mp/OrderResizeThenGrade)))
+                  "stream-pipeline-both-orders" e1))
+         (fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits))
+         (e3 (match (mf/frame-make-packed 2 2 'rgba8 (synth-u8 16 777) fl)
+               ((res/Err _) (chk nil "fused-stack-src" e2))
+               ((res/Ok fr)
+                (chk (match (mfilt/filter-frame fr (mk-1d-stages 4000 nil) fl pl)
+                       ((res/Err _) nil)
+                       ((res/Ok out) (mf/frame-equal? fr out)))
+                     "fused-4000-stage-identity" e2)))))
+    e3))
+
 ;; Builds n identity FilterSaturation/FilterBrightness/FilterGrain stages for Wasm32 --wasm-no-tail-call O(1)-stack testing.
 (def- mk-many-stages ((n i64) (acc (list mfilt/FilterStage))) -> (list mfilt/FilterStage)
   (if (fx<= n 0)
@@ -1199,7 +1282,8 @@
          (e6 (chk rs-ok "resize-rgba-alpha-and-rgb8-tail-oracle" e5))
          (e7 (test-w6-lut-and-resize e6))
          (e8 (test-wasm-filter-stack e7))
-         (errs (test-wide-par e8)))
+         (e9 (test-stream-and-fusion e8))
+         (errs (test-wide-par e9)))
     (if (null errs)
       "MEDIA_W5_CAMERA_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))
