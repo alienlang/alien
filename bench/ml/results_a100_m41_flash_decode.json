@@ -11,7 +11,7 @@
     "ptxas": "44/44 PASS (11 kernels x sm_80/86/90/100, 0 errors, 0 warnings, 0 stack, 0 spills; ffd_splitk_tc_* 93 regs contig / 96 regs paged on sm_80, 26624 B SMEM -> 5 CTAs/SM)",
     "live_a100": "M41_CUDA_FUSED_FLASH_DECODE_PASS",
     "compute_sanitizer": "memcheck=0, racecheck=0, synccheck=0, initcheck=0 (including odd-tile Tkv=16/48 -Inf tests)",
-    "parity_vs_fp64_and_pytorch28": "Exact FP64 oracle parity across bf16/f16/f32, GQA 1..8 (Llama-3 8B/70B & MHA), contiguous & paged (page_size=16,32 reversed block_table), odd-tile Tkv=16/48 with -Inf keys, tail & empty splits, cgraph=0 & 1, 0 leaks",
+    "parity_vs_fp64_cpu_ref": "Within tolerance vs independent FP64 CPU reference for both output and LSE across all batches and all query heads (f32 abs <= 1e-4, f16 abs <= 8e-3, bf16 abs <= 3e-2; odd-tile Tkv=16/48 partial -Inf keys & distinct per-tile V abs <= 2e-2), covering GQA 1..8 (Llama-3 8B/70B & MHA), contiguous & paged (page_size=16,32 reversed block_table), tail & empty splits, cgraph=0 & 1, 0 leaks (PyTorch 2.8 SDPA was compared for GPU kernel timing)",
     "cpu_ptx_oracle": "Gate 1d PASS (86 prologue guards across split/reduce/tc/tc-paged/gqa4 + 64-bit contig/paged K/V + paged OOB + empty-split/NaN/-Inf)"
   },
   "shapes": [
