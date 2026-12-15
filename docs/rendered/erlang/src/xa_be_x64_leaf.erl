@@ -5036,14 +5036,14 @@ xa_be_x64_fpx_user_table() ->
         false -> P
     end.
 
-%% Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+%% Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key.
 % local
-% -spec xa_be_x64_fpx_args_priv_p(any(), any()) -> boolean().
-xa_be_x64_fpx_args_priv_p(Args, Rem) ->
+% -spec xa_be_x64_fpx_args_priv_p(any(), any(), any()) -> boolean().
+xa_be_x64_fpx_args_priv_p(Args, Rem, P) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> case (Rem =:= nil orelse Rem =:= []) of
             true -> nil;
-            false -> xa_be_x64_fpx_args_priv_p(al_car(Rem), al_cdr(Rem))
+            false -> xa_be_x64_fpx_args_priv_p(al_car(Rem), al_cdr(Rem), P)
         end;
         false -> O = al_car(Args),
         Tag = case (is_list(O) andalso O =/= []) of
@@ -5052,14 +5052,14 @@ xa_be_x64_fpx_args_priv_p(Args, Rem) ->
         end,
         case ((Tag =:= 'imm-sym') orelse (Tag =:= 'imm-data')) of
             true -> Nm = xa_air_v_op_arg1(O),
-            case al_truthy(xa_be_x64_fpx_private_label_p(
-                case is_list(Nm) of
-                    true -> Nm;
-                    false -> al_str(Nm)
-                end
-            )) of
+            S = case is_list(Nm) of
+                true -> Nm;
+                false -> al_str(Nm)
+            end,
+            case (al_truthy(xa_be_x64_fpx_private_label_p(S)) orelse
+                (al_truthy(P) andalso al_truthy(xa_sb_get_val(S, P)))) of
                 true -> true;
-                false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem)
+                false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
             end;
             false -> case (Tag =:= 'blk-ref') of
                 true -> A2 = xa_air_v_op_arg2(O),
@@ -5070,9 +5070,10 @@ xa_be_x64_fpx_args_priv_p(Args, Rem) ->
                             case al_pairp(al_cdr(Args)) of
                                 true -> al_cons(al_cdr(Args), Rem);
                                 false -> Rem
-                            end
+                            end,
+                            P
                         );
-                    false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem)
+                    false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
                 end;
                 false -> case (Tag =:= 'sw-arm') of
                     true -> Br = xa_air_v_op_arg2(O),
@@ -5087,11 +5088,12 @@ xa_be_x64_fpx_args_priv_p(Args, Rem) ->
                                 case al_pairp(al_cdr(Args)) of
                                     true -> al_cons(al_cdr(Args), Rem);
                                     false -> Rem
-                                end
+                                end,
+                                P
                             );
-                        false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem)
+                        false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
                     end;
-                    false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem)
+                    false -> xa_be_x64_fpx_args_priv_p(al_cdr(Args), Rem, P)
                 end
             end
         end
@@ -5127,28 +5129,28 @@ xa_be_x64_fpx_op_interesting_p(Op0) ->
         false -> nil
     end.
 
-%% One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+%% One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
 % local
-% -spec xa_be_x64_fpx_user_needs_p(any(), integer(), integer(), any(), integer(), integer()) -> boolean().
-xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, I, Ni) ->
+% -spec xa_be_x64_fpx_user_needs_p(any(), integer(), integer(), any(), integer(), integer(), any()) -> boolean().
+xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, I, Ni, P) ->
     case (I < Ni) of
         true -> In = al_at(Is, I),
         Op = xa_air_inst_op(In),
         case (al_truthy(xa_be_x64_fpx_op_interesting_p(Op)) orelse
-            al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(In), nil))) of
+            al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(In), nil, P))) of
             true -> true;
-            false -> xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, al_wrap((I + 1)), Ni)
+            false -> xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, al_wrap((I + 1)), Ni, P)
         end;
         false -> case (B >= Nb) of
             true -> nil;
             false -> Blk = al_at(Bs, B),
             Tm = xa_air_blk_term(Blk),
             case ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_term_args(Tm), nil))) of
+                al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_term_args(Tm), nil, P))) of
                 true -> true;
                 false ->
                     Nis = xa_air_blk_insts(Blk),
-                    xa_be_x64_fpx_user_needs_p(Bs, al_wrap((B + 1)), Nb, Nis, 0, al_len(Nis))
+                    xa_be_x64_fpx_user_needs_p(Bs, al_wrap((B + 1)), Nb, Nis, 0, al_len(Nis), P)
             end
         end
     end.
@@ -5157,8 +5159,7 @@ xa_be_x64_fpx_user_needs_p(Bs, B, Nb, Is, I, Ni) ->
 xa_be_x64_legalize_fpx(Orig, P, Runtime) ->
     Bs0 = xa_air_fn_blocks(Orig),
     case ((Runtime =:= nil orelse Runtime =:= []) andalso
-        (P =:= nil orelse P =:= []) andalso
-        (not al_truthy(xa_be_x64_fpx_user_needs_p(Bs0, 0, xa_air_v_nblks(Bs0), nil, 0, 0)))) of
+        (not al_truthy(xa_be_x64_fpx_user_needs_p(Bs0, 0, xa_air_v_nblks(Bs0), nil, 0, 0, P)))) of
         true -> Orig;
         false ->
             Fn = xa_be_x64_fpx_fold(Orig),

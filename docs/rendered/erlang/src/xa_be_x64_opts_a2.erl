@@ -4097,6 +4097,8 @@ xa_be_x64_lv_mark_bad_loop(Cur, Hi, BadM) ->
 %% unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
 %% without poisoning GPR emergency-scratch elimination on that slot.
 % local
+% !unique: DefdM: !map, ReadM: !map
+% -spec xa_be_x64_lv_ls_scan(any(), any(), any(), map(), map(), any()) -> any().
 xa_be_x64_lv_ls_scan(Xs, GcLo, SafeMin, DefdM, ReadM, BadM) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_be_x64_lv_ls_filter(maps:keys(ReadM), BadM, #{});
@@ -4104,17 +4106,30 @@ xa_be_x64_lv_ls_scan(Xs, GcLo, SafeMin, DefdM, ReadM, BadM) ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             R1 = al_cdr(Xs),
-            case ((Op =:= 0) orelse
-                (Op =:= 5) orelse
-                (Op =:= 6) orelse
-                (Op =:= 7) orelse
-                (Op =:= 8) orelse
-                (Op =:= 9) orelse
-                (Op =:= 21) orelse
-                (Op =:= 59) orelse
-                (Op =:= 60)) of
-                true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, #{}, ReadM, BadM);
-                false -> case ((Op =:= 3) andalso (al_nth(1, Ins) =:= 5)) of
+            case Op of
+                AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 21; AlCase_1 =:= 59; AlCase_1 =:= 60 -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, #{}, ReadM, BadM);
+                AlCase_2 when AlCase_2 =:= 18; AlCase_2 =:= 19; AlCase_2 =:= 20; AlCase_2 =:= 51; AlCase_2 =:= 52; AlCase_2 =:= 54; AlCase_2 =:= 55; AlCase_2 =:= 75; AlCase_2 =:= 186; AlCase_2 =:= 191; AlCase_2 =:= 243; AlCase_2 =:= 244; AlCase_2 =:= 267 -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM);
+                1 -> D = al_nth(1, Ins),
+                S = al_nth(2, Ins),
+                case (((not (D =:= 5)) andalso (not (S =:= 5))) orelse
+                    ((D =:= 5) andalso (S =:= 4)) orelse
+                    ((D =:= 4) andalso (S =:= 5))) of
+                    true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM);
+                    false -> nil
+                end;
+                AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 138; AlCase_3 =:= 141; AlCase_3 =:= 183; AlCase_3 =:= 207; AlCase_3 =:= 266; AlCase_3 =:= 271; AlCase_3 =:= 272 -> case (al_nth(1, Ins) =:= 5) of
+                    true -> nil;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                end;
+                AlCase_4 when AlCase_4 =:= 17; AlCase_4 =:= 71; AlCase_4 =:= 79; AlCase_4 =:= 92 -> case (al_nth(2, Ins) =:= 5) of
+                    true -> nil;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                end;
+                AlCase_5 when AlCase_5 =:= 22; AlCase_5 =:= 23; AlCase_5 =:= 24; AlCase_5 =:= 25; AlCase_5 =:= 26; AlCase_5 =:= 27; AlCase_5 =:= 28; AlCase_5 =:= 29; AlCase_5 =:= 30; AlCase_5 =:= 37; AlCase_5 =:= 56; AlCase_5 =:= 77; AlCase_5 =:= 78; AlCase_5 =:= 139; AlCase_5 =:= 163; AlCase_5 =:= 189; AlCase_5 =:= 263 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
+                    true -> nil;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                end;
+                AlCase_6 when AlCase_6 =:= 3; AlCase_6 =:= 96 -> case (al_nth(1, Ins) =:= 5) of
                     true -> Off = al_nth(2, Ins),
                     case ((Off =< -1) andalso (Off >= -15)) of
                         true -> nil;
@@ -4122,157 +4137,135 @@ xa_be_x64_lv_ls_scan(Xs, GcLo, SafeMin, DefdM, ReadM, BadM) ->
                             (Off >= SafeMin) andalso
                             ((Off band 7) =:= 0) andalso
                             (not maps:is_key(Off, BadM))) of
-                            true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, al_put(DefdM, Off, gpr), ReadM, BadM);
+                            true -> xa_be_x64_lv_ls_scan(
+                                R1,
+                                GcLo,
+                                SafeMin,
+                                al_put(DefdM, Off, case (Op =:= 3) of
+                                    true -> gpr;
+                                    false -> xmm
+                                end),
+                                ReadM,
+                                BadM
+                            );
                             false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, xa_be_x64_lv_mark_bad_span(Off, 8, BadM))
                         end
                     end;
-                    false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5)) of
-                        true -> Off_1 = al_nth(3, Ins),
-                        case ((Off_1 < GcLo) andalso
-                            (Off_1 >= SafeMin) andalso
-                            ((Off_1 band 7) =:= 0) andalso
-                            (maps:get(Off_1, DefdM, nil) =:= gpr) andalso
-                            (not maps:is_key(Off_1, BadM))) of
-                            true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, maps:remove(Off_1, DefdM), al_put(ReadM, Off_1, true), BadM);
-                            false ->
-                                xa_be_x64_lv_ls_scan(
-                                    R1,
-                                    GcLo,
-                                    SafeMin,
-                                    maps:remove(Off_1, DefdM),
-                                    ReadM,
-                                    xa_be_x64_lv_mark_bad_span(Off_1, 8, BadM)
-                                )
-                        end;
-                        false -> case ((Op =:= 96) andalso (al_nth(1, Ins) =:= 5)) of
-                            true -> Off_2 = al_nth(2, Ins),
-                            case ((Off_2 =< -1) andalso (Off_2 >= -15)) of
-                                true -> nil;
-                                false -> case ((Off_2 < GcLo) andalso
-                                    (Off_2 >= SafeMin) andalso
-                                    ((Off_2 band 7) =:= 0) andalso
-                                    (not maps:is_key(Off_2, BadM))) of
-                                    true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, al_put(DefdM, Off_2, xmm), ReadM, BadM);
-                                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, xa_be_x64_lv_mark_bad_span(Off_2, 8, BadM))
-                                end
-                            end;
-                            false -> case ((Op =:= 95) andalso (al_nth(2, Ins) =:= 5)) of
-                                true -> Off_3 = al_nth(3, Ins),
-                                case ((Off_3 < GcLo) andalso
-                                    (Off_3 >= SafeMin) andalso
-                                    ((Off_3 band 7) =:= 0) andalso
-                                    (maps:get(Off_3, DefdM, nil) =:= xmm) andalso
-                                    (not maps:is_key(Off_3, BadM))) of
-                                    true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, maps:remove(Off_3, DefdM), ReadM, BadM);
-                                    false ->
-                                        xa_be_x64_lv_ls_scan(
-                                            R1,
-                                            GcLo,
-                                            SafeMin,
-                                            maps:remove(Off_3, DefdM),
-                                            ReadM,
-                                            xa_be_x64_lv_mark_bad_span(Off_3, 8, BadM)
-                                        )
-                                end;
-                                false -> case ((Op =:= 14) andalso (al_nth(2, Ins) =:= 5)) of
-                                    true -> Off_4 = al_nth(3, Ins),
-                                    case ((Off_4 >= GcLo) orelse (Off_4 < SafeMin)) of
-                                        true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM);
-                                        false -> nil
-                                    end;
-                                    false -> case ((Op =:= 148) andalso ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5))) of
-                                        true -> nil;
-                                        false -> case ((Ins =:= [18, 5]) orelse
-                                            (Ins =:= [19, 5]) orelse
-                                            (Ins =:= [1, 5, 4]) orelse
-                                            (Ins =:= [1, 4, 5])) of
-                                            true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM);
-                                            false -> case (((Op =:= 38) orelse (Op =:= 135) orelse (Op =:= 143) orelse (Op =:= 245) orelse (Op =:= 261)) andalso
-                                                (al_nth(2, Ins) =:= 5)) of
-                                                true -> xa_be_x64_lv_ls_scan(
-                                                    R1,
-                                                    GcLo,
-                                                    SafeMin,
-                                                    DefdM,
-                                                    ReadM,
-                                                    xa_be_x64_lv_mark_bad_span(al_nth(3, Ins), 8, BadM)
-                                                );
-                                                false -> case (((Op =:= 39) orelse (Op =:= 136) orelse (Op =:= 142) orelse (Op =:= 144)) andalso
-                                                    (al_nth(1, Ins) =:= 5)) of
-                                                    true -> Off_5 = al_nth(2, Ins),
-                                                    case ((Off_5 =< -1) andalso (Off_5 >= -15)) of
-                                                        true -> nil;
-                                                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, xa_be_x64_lv_mark_bad_span(Off_5, 8, BadM))
-                                                    end;
-                                                    false -> case (((Op =:= 81) orelse
-                                                            (Op =:= 97) orelse
-                                                            (Op =:= 106) orelse
-                                                            (Op =:= 111) orelse
-                                                            (Op =:= 114) orelse
-                                                            (Op =:= 121) orelse
-                                                            (Op =:= 126) orelse
-                                                            (Op =:= 127) orelse
-                                                            (Op =:= 134) orelse
-                                                            (Op =:= 171)) andalso
-                                                        (al_nth(2, Ins) =:= 5)) of
-                                                        true -> xa_be_x64_lv_ls_scan(
-                                                            R1,
-                                                            GcLo,
-                                                            SafeMin,
-                                                            DefdM,
-                                                            ReadM,
-                                                            xa_be_x64_lv_mark_bad_span(al_nth(3, Ins), 32, BadM)
-                                                        );
-                                                        false -> case (((Op =:= 98) orelse
-                                                                (Op =:= 107) orelse
-                                                                (Op =:= 115) orelse
-                                                                (Op =:= 122) orelse
-                                                                (Op =:= 128) orelse
-                                                                (Op =:= 151)) andalso
-                                                            (al_nth(1, Ins) =:= 5)) of
-                                                            true -> Off_6 = al_nth(2, Ins),
-                                                            case ((Off_6 =< -1) andalso (Off_6 >= -39)) of
-                                                                true -> nil;
-                                                                false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, xa_be_x64_lv_mark_bad_span(Off_6, 32, BadM))
-                                                            end;
-                                                            false -> case (((Op =:= 40) orelse
-                                                                    (Op =:= 42) orelse
-                                                                    (Op =:= 44) orelse
-                                                                    (Op =:= 120) orelse
-                                                                    (Op =:= 187) orelse
-                                                                    (Op =:= 246) orelse
-                                                                    (Op =:= 247) orelse
-                                                                    (Op =:= 196) orelse
-                                                                    (Op =:= 197) orelse
-                                                                    (Op =:= 210)) andalso
-                                                                ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5))) of
-                                                                true -> nil;
-                                                                false -> case (((Op =:= 41) orelse
-                                                                        (Op =:= 43) orelse
-                                                                        (Op =:= 45) orelse
-                                                                        (Op =:= 188) orelse
-                                                                        (Op =:= 190) orelse
-                                                                        (Op =:= 211) orelse
-                                                                        (Op =:= 248)) andalso
-                                                                    ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5))) of
-                                                                    true -> nil;
-                                                                    false -> case ((not ((xa_be_x64_lv_step(Ins, 0, nil, nil, nil, 0) band 32) =:= 0)) orelse
-                                                                        ((xa_be_x64_lv_step(Ins, 131071, nil, nil, nil, 65535) band 32) =:= 0)) of
-                                                                        true -> nil;
-                                                                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                    false -> case ((Op =:= 3) andalso (al_nth(3, Ins) =:= 5)) of
+                        true -> nil;
+                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
                     end
+                end;
+                AlCase_7 when AlCase_7 =:= 2; AlCase_7 =:= 95 -> case (al_nth(2, Ins) =:= 5) of
+                    true -> Off_1 = al_nth(3, Ins),
+                    Want = case (Op =:= 2) of
+                        true -> gpr;
+                        false -> xmm
+                    end,
+                    case ((Off_1 < GcLo) andalso
+                        (Off_1 >= SafeMin) andalso
+                        ((Off_1 band 7) =:= 0) andalso
+                        (maps:get(Off_1, DefdM, nil) =:= Want) andalso
+                        (not maps:is_key(Off_1, BadM))) of
+                        true ->
+                            xa_be_x64_lv_ls_scan(
+                                R1,
+                                GcLo,
+                                SafeMin,
+                                maps:remove(Off_1, DefdM),
+                                case (Op =:= 2) of
+                                    true -> al_put(ReadM, Off_1, true);
+                                    false -> ReadM
+                                end,
+                                BadM
+                            );
+                        false ->
+                            xa_be_x64_lv_ls_scan(
+                                R1,
+                                GcLo,
+                                SafeMin,
+                                maps:remove(Off_1, DefdM),
+                                ReadM,
+                                xa_be_x64_lv_mark_bad_span(Off_1, 8, BadM)
+                            )
+                    end;
+                    false -> case ((Op =:= 2) andalso (al_nth(1, Ins) =:= 5)) of
+                        true -> nil;
+                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                    end
+                end;
+                14 -> case (al_nth(2, Ins) =:= 5) of
+                    true -> Off_2 = al_nth(3, Ins),
+                    case ((Off_2 >= GcLo) orelse (Off_2 < SafeMin)) of
+                        true -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM);
+                        false -> nil
+                    end;
+                    false -> case (al_nth(1, Ins) =:= 5) of
+                        true -> nil;
+                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                    end
+                end;
+                AlCase_8 when AlCase_8 =:= 38; AlCase_8 =:= 135; AlCase_8 =:= 143; AlCase_8 =:= 245; AlCase_8 =:= 261 -> case (al_nth(2, Ins) =:= 5) of
+                    true -> xa_be_x64_lv_ls_scan(
+                        R1,
+                        GcLo,
+                        SafeMin,
+                        DefdM,
+                        ReadM,
+                        xa_be_x64_lv_mark_bad_span(al_nth(3, Ins), 8, BadM)
+                    );
+                    false -> case (al_nth(1, Ins) =:= 5) of
+                        true -> nil;
+                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                    end
+                end;
+                AlCase_9 when AlCase_9 =:= 39; AlCase_9 =:= 136; AlCase_9 =:= 142; AlCase_9 =:= 144 -> case (al_nth(1, Ins) =:= 5) of
+                    true -> Off_3 = al_nth(2, Ins),
+                    case ((Off_3 =< -1) andalso (Off_3 >= -15)) of
+                        true -> nil;
+                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, xa_be_x64_lv_mark_bad_span(Off_3, 8, BadM))
+                    end;
+                    false -> case ((not (Op =:= 142)) andalso (al_nth(3, Ins) =:= 5)) of
+                        true -> nil;
+                        false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                    end
+                end;
+                AlCase_10 when AlCase_10 =:= 81; AlCase_10 =:= 97; AlCase_10 =:= 106; AlCase_10 =:= 111; AlCase_10 =:= 114; AlCase_10 =:= 121; AlCase_10 =:= 126; AlCase_10 =:= 127; AlCase_10 =:= 134; AlCase_10 =:= 171 -> xa_be_x64_lv_ls_scan(
+                    R1,
+                    GcLo,
+                    SafeMin,
+                    DefdM,
+                    ReadM,
+                    case (al_nth(2, Ins) =:= 5) of
+                        true -> xa_be_x64_lv_mark_bad_span(al_nth(3, Ins), 32, BadM);
+                        false -> BadM
+                    end
+                );
+                AlCase_11 when AlCase_11 =:= 98; AlCase_11 =:= 107; AlCase_11 =:= 115; AlCase_11 =:= 122; AlCase_11 =:= 128; AlCase_11 =:= 151 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        Off_4 = al_nth(2, Ins),
+                        case ((Off_4 =< -1) andalso (Off_4 >= -39)) of
+                            true -> nil;
+                            false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, xa_be_x64_lv_mark_bad_span(Off_4, 32, BadM))
+                        end;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                end;
+                AlCase_12 when AlCase_12 =:= 40; AlCase_12 =:= 42; AlCase_12 =:= 44; AlCase_12 =:= 120; AlCase_12 =:= 148; AlCase_12 =:= 187; AlCase_12 =:= 196; AlCase_12 =:= 197; AlCase_12 =:= 210; AlCase_12 =:= 246; AlCase_12 =:= 247 -> case ((al_nth(2, Ins) =:= 5) orelse
+                    (al_nth(3, Ins) =:= 5) orelse
+                    ((not ((Op =:= 196) orelse (Op =:= 197) orelse (Op =:= 210))) andalso (al_nth(1, Ins) =:= 5))) of
+                    true -> nil;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                end;
+                AlCase_13 when AlCase_13 =:= 41; AlCase_13 =:= 43; AlCase_13 =:= 45; AlCase_13 =:= 188; AlCase_13 =:= 190; AlCase_13 =:= 211; AlCase_13 =:= 248 -> case ((al_nth(1, Ins) =:= 5) orelse
+                    (al_nth(2, Ins) =:= 5) orelse
+                    ((not (Op =:= 211)) andalso (al_nth(3, Ins) =:= 5))) of
+                    true -> nil;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
+                end;
+                _ -> case ((not ((xa_be_x64_lv_step(Ins, 0, nil, nil, nil, 0) band 32) =:= 0)) orelse
+                    ((xa_be_x64_lv_step(Ins, 131071, nil, nil, nil, 65535) band 32) =:= 0)) of
+                    true -> nil;
+                    false -> xa_be_x64_lv_ls_scan(R1, GcLo, SafeMin, DefdM, ReadM, BadM)
                 end
             end
     end.

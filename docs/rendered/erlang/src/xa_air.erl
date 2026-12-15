@@ -584,47 +584,21 @@ xa_air_blk_params(B) ->
 xa_air_blk_insts(B) ->
     case (is_tuple(B) andalso element(1, B) =:= al_vec) of
         true -> al_at(B, 4);
-        false ->
-            al_nth(3, case (is_list(B) andalso B =/= []) of
-    true -> al_cdr(B);
-    false -> nil
-end)
+        false -> al_nth(4, B)
     end.
 
 %% Extracts the terminating air-term record that ends a basic block.
 xa_air_blk_term(B) ->
     case (is_tuple(B) andalso element(1, B) =:= al_vec) of
         true -> al_at(B, 5);
-        false ->
-            T1 = case (is_list(B) andalso B =/= []) of
-                true -> al_cdr(B);
-                false -> nil
-            end,
-            T2 = case (is_list(T1) andalso T1 =/= []) of
-                true -> al_cdr(T1);
-                false -> nil
-            end,
-            al_nth(3, T2)
+        false -> al_nth(5, B)
     end.
 
 %% Extracts the block-level attribute list from an air-blk record.
 xa_air_blk_attrs(B) ->
     case (is_tuple(B) andalso element(1, B) =:= al_vec) of
         true -> al_at(B, 6);
-        false ->
-            T1 = case (is_list(B) andalso B =/= []) of
-                true -> al_cdr(B);
-                false -> nil
-            end,
-            T2 = case (is_list(T1) andalso T1 =/= []) of
-                true -> al_cdr(T1);
-                false -> nil
-            end,
-            T3 = case (is_list(T2) andalso T2 =/= []) of
-                true -> al_cdr(T2);
-                false -> nil
-            end,
-            al_nth(3, T3)
+        false -> al_nth(6, B)
     end.
 
 %% Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
@@ -656,47 +630,21 @@ xa_air_inst_args(Ins) ->
 xa_air_inst_facts(Ins) ->
     case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
         true -> al_at(Ins, 4);
-        false ->
-            al_nth(3, case (is_list(Ins) andalso Ins =/= []) of
-    true -> al_cdr(Ins);
-    false -> nil
-end)
+        false -> al_nth(4, Ins)
     end.
 
 %% Extracts the optional source-location span tag from an air-inst record.
 xa_air_inst_src(Ins) ->
     case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
         true -> al_at(Ins, 5);
-        false ->
-            T1 = case (is_list(Ins) andalso Ins =/= []) of
-                true -> al_cdr(Ins);
-                false -> nil
-            end,
-            T2 = case (is_list(T1) andalso T1 =/= []) of
-                true -> al_cdr(T1);
-                false -> nil
-            end,
-            al_nth(3, T2)
+        false -> al_nth(5, Ins)
     end.
 
 %% Extracts the trailing (key value) attribute alist from an air-inst record.
 xa_air_inst_attrs(Ins) ->
     case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
         true -> al_at(Ins, 6);
-        false ->
-            T1 = case (is_list(Ins) andalso Ins =/= []) of
-                true -> al_cdr(Ins);
-                false -> nil
-            end,
-            T2 = case (is_list(T1) andalso T1 =/= []) of
-                true -> al_cdr(T1);
-                false -> nil
-            end,
-            T3 = case (is_list(T2) andalso T2 =/= []) of
-                true -> al_cdr(T2);
-                false -> nil
-            end,
-            al_nth(3, T3)
+        false -> al_nth(6, Ins)
     end.
 
 %% Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).

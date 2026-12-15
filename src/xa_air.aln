@@ -291,24 +291,13 @@
 (def xa-air-blk-params (b) (if (vecp b) (vec-ref b 3) (nth 3 b)))
 
 ;; Extracts the sequential air-inst instruction vector from an air-blk record.
-(def xa-air-blk-insts (b) (if (vecp b) (vec-ref b 4) (nth 3 (if (pairp b) (cdr b) nil))))
+(def xa-air-blk-insts (b) (if (vecp b) (vec-ref b 4) (nth 4 b)))
 
 ;; Extracts the terminating air-term record that ends a basic block.
-(def xa-air-blk-term (b)
-  (if (vecp b)
-    (vec-ref b 5)
-    (let* ((t1 (if (pairp b) (cdr b) nil))
-           (t2 (if (pairp t1) (cdr t1) nil)))
-      (nth 3 t2))))
+(def xa-air-blk-term (b) (if (vecp b) (vec-ref b 5) (nth 5 b)))
 
 ;; Extracts the block-level attribute list from an air-blk record.
-(def xa-air-blk-attrs (b)
-  (if (vecp b)
-    (vec-ref b 6)
-    (let* ((t1 (if (pairp b) (cdr b) nil))
-           (t2 (if (pairp t1) (cdr t1) nil))
-           (t3 (if (pairp t2) (cdr t2) nil)))
-      (nth 3 t3))))
+(def xa-air-blk-attrs (b) (if (vecp b) (vec-ref b 6) (nth 6 b)))
 
 ;; Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
 (def xa-air-mk-inst (dsts op args facts src attrs)
@@ -324,24 +313,13 @@
 (def xa-air-inst-args (ins) (if (vecp ins) (vec-ref ins 3) (nth 3 ins)))
 
 ;; Extracts the refinement facts attached to an instruction's result.
-(def xa-air-inst-facts (ins) (if (vecp ins) (vec-ref ins 4) (nth 3 (if (pairp ins) (cdr ins) nil))))
+(def xa-air-inst-facts (ins) (if (vecp ins) (vec-ref ins 4) (nth 4 ins)))
 
 ;; Extracts the optional source-location span tag from an air-inst record.
-(def xa-air-inst-src (ins)
-  (if (vecp ins)
-    (vec-ref ins 5)
-    (let* ((t1 (if (pairp ins) (cdr ins) nil))
-           (t2 (if (pairp t1) (cdr t1) nil)))
-      (nth 3 t2))))
+(def xa-air-inst-src (ins) (if (vecp ins) (vec-ref ins 5) (nth 5 ins)))
 
 ;; Extracts the trailing (key value) attribute alist from an air-inst record.
-(def xa-air-inst-attrs (ins)
-  (if (vecp ins)
-    (vec-ref ins 6)
-    (let* ((t1 (if (pairp ins) (cdr ins) nil))
-           (t2 (if (pairp t1) (cdr t1) nil))
-           (t3 (if (pairp t2) (cdr t2) nil)))
-      (nth 3 t3))))
+(def xa-air-inst-attrs (ins) (if (vecp ins) (vec-ref ins 6) (nth 6 ins)))
 
 ;; Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).
 (def xa-air-mk-term (op args src attrs)
