@@ -417,23 +417,24 @@ def xa_air_rt_w1d_sha256_block_routine():
         [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")], [sym("nblks"), sym("i64")]],
         sym("->"),
         None,
-        [sym("attrs"), sym("noguard")],
+        [sym("attrs"), sym("noguard"), sym("no-tc")],
         [sym("if"), [sym("<="), sym("nblks"), 0], [sym("ret")]],
         [
             sym("let"),
             [
-                [sym("wbuf"), sym("ptr"), [sym("alloca"), 264]],
+                [sym("wbuf"), sym("ptr"), [sym("alloca"), 256]],
+                [sym("stslot"), sym("ptr"), [sym("alloca"), 8]],
                 [sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("blk")]],
                 [sym("nrem"), sym("i64"), sym("nblks")]
             ],
-            [sym("store"), sym("i64"), sym("wbuf"), 256, [sym("ptr->i64"), sym("st")]],
+            [sym("store"), sym("i64"), sym("stslot"), 0, [sym("ptr->i64"), sym("st")]],
             [
                 sym("while"),
                 [sym(">"), sym("nrem"), 0],
                 [
                     sym("let*"),
                     [
-                        [sym("stp0"), sym("ptr"), [sym("i64->ptr"), [sym("load"), sym("i64"), sym("wbuf"), 256]]],
+                        [sym("stp0"), sym("ptr"), [sym("i64->ptr"), [sym("load"), sym("i64"), sym("stslot"), 0]]],
                         [sym("kptr"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha_k64"]]]],
                         [sym("wp"), sym("ptr"), sym("wbuf")],
                         [sym("a"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("stp0"), 0]]],
@@ -444,40 +445,40 @@ def xa_air_rt_w1d_sha256_block_routine():
                         [sym("f"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("stp0"), 20]]],
                         [sym("g"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("stp0"), 24]]],
                         [sym("h"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("stp0"), 28]]],
-                        [sym("rem"), sym("i64"), 2]
+                        [sym("woff"), sym("i64"), 0]
                     ],
                     [
                         sym("progn"),
                         [
                             sym("while"),
-                            [sym(">"), sym("rem"), 0],
+                            [sym("<"), sym("woff"), 64],
                             [
                                 sym("progn"),
+                                [sym("set!"), sym("wp"), [sym("ptr+"), sym("wbuf"), sym("woff")]],
                                 cons(sym("let"), sym("$x0")),
-                                [sym("set!"), sym("wp"), [sym("ptr+"), sym("wp"), 16]],
+                                [sym("set!"), sym("wp"), [sym("ptr+"), sym("wbuf"), [sym("+"), sym("woff"), 16]]],
                                 [sym("set!"), sym("kptr"), [sym("ptr+"), sym("kptr"), 32]],
                                 cons(sym("let"), sym("$x1")),
                                 [sym("set!"), sym("bp"), [sym("ptr+"), sym("bp"), 32]],
-                                [sym("set!"), sym("wp"), [sym("ptr+"), sym("wp"), 16]],
                                 [sym("set!"), sym("kptr"), [sym("ptr+"), sym("kptr"), 32]],
-                                [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 1]]
+                                [sym("set!"), sym("woff"), [sym("+"), sym("woff"), 32]]
                             ]
                         ],
-                        [sym("set!"), sym("rem"), 6],
+                        [sym("set!"), sym("woff"), 64],
                         [
                             sym("while"),
-                            [sym(">"), sym("rem"), 0],
+                            [sym("<"), sym("woff"), 256],
                             [
                                 sym("progn"),
+                                [sym("set!"), sym("wp"), [sym("ptr+"), sym("wbuf"), sym("woff")]],
                                 [sym("$@"), sym("$x2")],
-                                [sym("set!"), sym("wp"), [sym("ptr+"), sym("wp"), 32]],
                                 [sym("set!"), sym("kptr"), [sym("ptr+"), sym("kptr"), 64]],
-                                [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 1]]
+                                [sym("set!"), sym("woff"), [sym("+"), sym("woff"), 32]]
                             ]
                         ],
                         [
                             sym("let"),
-                            [[sym("stp"), sym("ptr"), [sym("i64->ptr"), [sym("load"), sym("i64"), sym("wbuf"), 256]]]],
+                            [[sym("stp"), sym("ptr"), [sym("i64->ptr"), [sym("load"), sym("i64"), sym("stslot"), 0]]]],
                             [
                                 sym("store"),
                                 sym("i32"),
@@ -576,7 +577,7 @@ def xa_air_rt_w1d_sha256_block_routine():
                 [[sym("wbase"), sym("i64"), [sym("ptr->i64"), sym("wbuf")]], [sym("wi"), sym("i64"), 0]],
                 [
                     sym("while"),
-                    [sym("<"), sym("wi"), 264],
+                    [sym("<"), sym("wi"), 256],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("wbase"), sym("wi")]], 0, 0],
                     [sym("set!"), sym("wi"), [sym("+"), sym("wi"), 8]]
                 ]
@@ -7015,7 +7016,10 @@ def xa_air_rt_w1d_routines():
     return xa_append_fast(
         xa_append_fast(
             xa_air_rt_w1d_blake2b_routines(),
-            xa_air_rt_tmpl_s4([[sym("$@"), sym("$x0")], [sym("$@"), sym("$x1")], [sym("$@"), sym("$x2")], [sym("$@"), sym("$x3")]], [sym("$x0"), sym("$x1"), sym("$x2"), sym("$x3")], xa_air_rt_w1d_hmac_routines(), xa_air_rt_w1d_sha1_routines(), xa_air_rt_w1d_modexp_routines(), xa_air_rt_w1d_siv_routines())
+            xa_append_fast(
+                xa_air_rt_tmpl_s4([[sym("$@"), sym("$x0")], [sym("$@"), sym("$x1")], [sym("$@"), sym("$x2")], [sym("$@"), sym("$x3")]], [sym("$x0"), sym("$x1"), sym("$x2"), sym("$x3")], xa_air_rt_w1d_hmac_routines(), xa_air_rt_w1d_sha1_routines(), xa_air_rt_w1d_modexp_routines(), xa_air_rt_w1d_siv_routines()),
+                xa_air_rt_w1d_zc_crypto_routines()
+            )
         ),
         __th_15
     )

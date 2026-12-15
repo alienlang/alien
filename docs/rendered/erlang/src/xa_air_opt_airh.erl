@@ -333,7 +333,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     true -> ["kind", "f64"];
                     false -> case (xa_word_rt_kind(Rtn) =:= "string") of
                         true -> ["kind", "string"];
-                        false -> case al_truthy(xa_word_rt_fixres_p(Rtn)) of
+                        false -> case (al_truthy(xa_word_rt_fixres_p(Rtn)) orelse al_truthy(xa_word_rt_zc_ffi_p(Rtn))) of
                             true -> "fix";
                             false -> case al_truthy(xa_word_ntt_rt_p(Rtn)) of
                                 true -> ["kind", "i64-vec"];

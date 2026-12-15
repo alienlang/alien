@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 21 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 22 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -88,7 +88,7 @@ pub fn xcl_a64_br(w: i64, addr: i64) -> Val {
             xcl_jcc(
                 4,
                 tgt,
-                (if (cc == 3) { 1 } else { (if (cc == 2) { 2 } else { (if (cc == 9) { 3 } else { (if (cc == 8) { 4 } else { 0 }) }) }) }),
+                (if (cc == 3) { 1 } else { (if (cc == 2) { 2 } else { (if (cc == 9) { 3 } else { (if (cc == 8) { 4 } else { (if (cc == 0) { 5 } else { (if (cc == 1) { 6 } else { 0 }) }) }) }) }) }),
                 "b.cond"
             )
         }
@@ -107,17 +107,29 @@ pub fn xcl_a64_br(w: i64, addr: i64) -> Val {
             al_wrap((al_wrap((10 + xcl_ab(w, 24, 1))) + (if (xcl_ab(w, 31, 1) == 1) { 0 } else { 2 })))
         )
     } else if (((w & 2113929216) == 905969664) && (!((w & 31) == 31))) {
-        xcl_ins(
-            4,
-            4,
-            None,
-            vec![(w & 31)],
-            None,
-            al_wrap((addr + al_wrap((4 * xcl_asx(xcl_ab(w, 5, 14), 14))))),
-            "tbz/tbnz"
+        vec_set(
+            xcl_ins(
+                4,
+                4,
+                None,
+                vec![(w & 31)],
+                None,
+                al_wrap((addr + al_wrap((4 * xcl_asx(xcl_ab(w, 5, 14), 14))))),
+                "tbz/tbnz"
+            ),
+            9,
+            al_wrap((14 + xcl_ab(w, 24, 1)))
         )
     } else if ((w & 4227858432) == 2483027968) {
-        xcl_bad(4, "bl (leaves must not call out)")
+        xcl_ins(
+            4,
+            18,
+            None,
+            None,
+            None,
+            al_wrap((addr + al_wrap((4 * xcl_asx(xcl_ab(w, 0, 26), 26))))),
+            "bl"
+        )
     } else {
         xcl_bad(4, concat("unmodeled branch/system word 0x", xcl_hex(w)))
     }
@@ -130,7 +142,15 @@ pub fn xcl_a64_dpi(w: i64) -> Val {
     let k = xcl_ab(w, 23, 3);
     let s = (xcl_ab(w, 29, 1) == 1);
     if (k < 2) {
-        xcl_ins(4, 12, xcl_az(rd), None, vec![-2, -1, 0, 0, 0, 1], -1, "adr")
+        xcl_ins(
+            4,
+            12,
+            xcl_az(rd),
+            None,
+            vec![-2, -1, 0, 0, 0, 1],
+            -1,
+            (if (xcl_ab(w, 31, 1) == 1) { "adrp" } else { "adr" })
+        )
     } else if (k == 2) {
         let imm = al_wrap((xcl_ab(w, 10, 12) << ((if (xcl_ab(w, 22, 1) == 1) { 12 } else { 0 }) & 63)));
         let sub = (xcl_ab(w, 30, 1) == 1);
@@ -324,6 +344,8 @@ pub fn xcl_als(ld: bool, keys: Val, mem: Val, txt: String, sx: bool) -> Val {
         xcl_ins(4, 0, keys, None, mem, -1, txt)
     } else if al_truthy(&(ld)) {
         xcl_ins(4, 1, keys, None, mem, -1, txt)
+    } else if keys.is_none() {
+        vec_set(xcl_ins(4, 2, None, None, mem, -1, txt), 9, 0)
     } else if (xav_list_len(keys) == 1) {
         xcl_ins(4, 1, None, keys, mem, -1, txt)
     } else {
@@ -355,8 +377,9 @@ pub fn xcl_als_wl(size: i64, v: i64, opc: i64) -> Val {
     }
 }
 
-/// Loads and stores: unsigned offset, unscaled immediate and register offset single registers, and signed-offset
-/// pairs; literal loads, writeback forms, exclusives and structure loads fail closed.
+/// Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
+/// pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
+/// (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
 pub fn xcl_a64_ls(w: i64) -> Val {
     let rt = (w & 31);
     let rn = xcl_ab(w, 5, 5);
@@ -365,7 +388,13 @@ pub fn xcl_a64_ls(w: i64) -> Val {
     let opc = xcl_ab(w, 22, 2);
     let key = (if (v == 1) { xcl_avk(rt) } else { rt });
     let keys = (if ((v == 0) && (rt == 31)) { None } else { vec![key] });
-    if ((w & 989855744) == 402653184) {
+    if (((w & 1073740800) == 148896768) && ((size == 0) || (size == 3))) {
+        xcl_ins(4, 24, keys, None, vec![rn, -1, 0, al_wrap((1 << (size & 63))), 1, 1], -1, "ldar")
+    } else if ((w & 4294966272) == 3361733632) {
+        xcl_ins(4, 23, keys, vec![rn], None, -1, "ldaxr")
+    } else if ((w & 4292934656) == 3355507712) {
+        xcl_ins(4, 23, xcl_az(xcl_ab(w, 16, 5)), cons(rn, keys), None, -1, "stlxr")
+    } else if ((w & 989855744) == 402653184) {
         xcl_bad(4, "pc-relative literal load (inline data in .text)")
     } else if ((w & 989855744) == 956301312) {
         let wl = xcl_als_wl(size, v, opc);
@@ -420,10 +449,31 @@ pub fn xcl_a64_ls(w: i64) -> Val {
         let rt2 = xcl_ab(w, 10, 5);
         let k2 = (if (v == 1) { xcl_avk(rt2) } else { rt2 });
         let ks = xav_append_fast(keys, (if ((v == 0) && (rt2 == 31)) { None } else { vec![k2] }));
-        if ((m == 1) || (m == 3) || (o2 == 3) || ((v == 0) && (o2 == 1))) {
+        if ((v == 0) &&
+            (o2 == 2) &&
+            (((m == 3) && (!al_truthy(&(ld)))) || ((m == 1) && al_truthy(&(ld)))) &&
+            (rn == 31)) {
+            vec_set(
+                vec_set(
+                    xcl_ins(
+                        4,
+                        22,
+                        (if al_truthy(&(ld)) { ks } else { None }),
+                        (if al_truthy(&(ld)) { None } else { ks }),
+                        vec![rn, -1, 0, 16, (if al_truthy(&(ld)) { 1 } else { 2 }), 1],
+                        -1,
+                        "ldp/stp-wb"
+                    ),
+                    9,
+                    al_wrap((xcl_asx(xcl_ab(w, 15, 7), 7) * wd))
+                ),
+                10,
+                vec![rt, rt2]
+            )
+        } else if ((m == 1) || (m == 3) || (o2 == 3) || ((v == 0) && (o2 == 1))) {
             xcl_bad(4, "unmodeled load/store pair (writeback)")
         } else {
-            xcl_ins(
+            let ins = xcl_ins(
                 4,
                 0,
                 (if al_truthy(&(ld)) { ks } else { None }),
@@ -438,7 +488,19 @@ pub fn xcl_a64_ls(w: i64) -> Val {
                 ],
                 -1,
                 "ldp/stp"
-            )
+            );
+            if (wd == 8) {
+                vec_set(
+                    ins,
+                    10,
+                    vec![
+                        (if ((v == 0) && (rt == 31)) { -1 } else { key }),
+                        (if ((v == 0) && (rt2 == 31)) { -1 } else { k2 })
+                    ]
+                )
+            } else {
+                ins
+            }
         }
     } else {
         xcl_bad(4, concat("unmodeled load/store word 0x", xcl_hex(w)))
@@ -931,6 +993,46 @@ pub fn xcl_selftest_loop(cases: Val, n: i64) -> Val {
     }
 }
 
+/// Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
+// local
+fn xcl_shim_r3_selftest_ok_p() -> bool {
+    let st0 = xcl_cput(
+        xcl_init_st(31, vec![cons(28, 11), cons(9, xcl_spv(-256, -256)), cons(31, xcl_spv(-512, -512))]),
+        -3,
+        xcl_spv(-256, -256)
+    );
+    let st_no = xcl_cput(st0, -3, xcl_spv(-448, -448));
+    let cx = map_put(map_put(map_put(HashMap::new(), "arch", "aarch64"), "pol", vec![6, 0, None]), "av", xcl_av("aarch64", 6));
+    let ins_tc = vec_set(xcl_ins(4, 18, None, None, None, 0, "bl"), 10, sym("tc-save"));
+    let r_ov = xcl_shim_step_call(st0, ins_tc, cx);
+    let r_no = xcl_shim_step_call(st_no, ins_tc, cx);
+    (
+        tail(r_ov).is_none() &&
+        (
+            (!((al_at(head(r_ov), 1)).contains_key(-3))) &&
+            (
+                tail(r_no).is_none() &&
+                (
+                    (al_map_get_or(al_at(head(r_no), 1), -3, -1) == xcl_spv(-448, -448)) &&
+                    (
+                        (xcl_addi_v_ex(xcl_tcb_hi_with_off(8192), 512, 8) == 19) &&
+                        (
+                            (xcl_addi_v_ex(xcl_tcb_hi_with_off(65536), 1088, 8) == 19) &&
+                            (
+                                (!(xcl_addi_v_ex(xcl_tcb_hi_with_off(4096), 512, 8) == 19)) &&
+                                (
+                                    (!(xcl_addi_v_ex(xcl_tcb_hi_with_off(8192), 1088, 8) == 19)) &&
+                                    (!(xcl_addi_v_ex(51, 512, 8) == 19))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 pub fn xcl_selftest() -> Val {
     let jtbl_ok = (
@@ -947,6 +1049,8 @@ pub fn xcl_selftest() -> Val {
         cons(None, "xcb-digits 61-bit overflow wraparound regression")
     } else if (!al_truthy(&(xcb_coord_selftest_ok_p()))) {
         cons(None, "xcb 61-bit checked stack-coordinate regression")
+    } else if (!al_truthy(&(xcl_shim_r3_selftest_ok_p()))) {
+        cons(None, "xcl shim R3 tc-save token / CATCH_REC offset regression")
     } else {
         xcl_selftest_loop(xcl_unit_cases(), 0)
     }

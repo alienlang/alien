@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 21 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 22 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -148,6 +148,16 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -157,6 +167,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Unsigned bit field w[lo, lo + n).
 func xclAb(w int64, lo int64, n int64) int64 {
@@ -240,6 +251,10 @@ func xclA64Br(w int64, addr int64) any {
 						return 3
 					} else if (cc == 8) {
 						return 4
+					} else if (cc == 0) {
+						return 5
+					} else if (cc == 1) {
+						return 6
 					} else {
 						return 0
 					}
@@ -262,17 +277,21 @@ func xclA64Br(w int64, addr int64) any {
 			alWrap((alWrap((10 + xclAb(w, 24, 1))) + func() any { if (xclAb(w, 31, 1) == 1) { return 0 }; return 2 }())),
 		)
 	} else if (((w & 2113929216) == 905969664) && (!((w & 31) == 31))) {
-		return xclIns(
-			4,
-			4,
-			nil,
-			[]any{(w & 31)},
-			nil,
-			alWrap((addr + alWrap((4 * xclAsx(xclAb(w, 5, 14), 14))))),
-			"tbz/tbnz",
+		return vecSet(
+			xclIns(
+				4,
+				4,
+				nil,
+				[]any{(w & 31)},
+				nil,
+				alWrap((addr + alWrap((4 * xclAsx(xclAb(w, 5, 14), 14))))),
+				"tbz/tbnz",
+			),
+			9,
+			alWrap((14 + xclAb(w, 24, 1))),
 		)
 	} else if ((w & 4227858432) == 2483027968) {
-		return xclBad(4, "bl (leaves must not call out)")
+		return xclIns(4, 18, nil, nil, nil, alWrap((addr + alWrap((4 * xclAsx(xclAb(w, 0, 26), 26))))), "bl")
 	} else {
 		return xclBad(4, alCat("unmodeled branch/system word 0x", xclHex(w)))
 	}
@@ -285,7 +304,15 @@ func xclA64Dpi(w int64) any {
 	k := xclAb(w, 23, 3)
 	s := (xclAb(w, 29, 1) == 1)
 	if (k < 2) {
-		return xclIns(4, 12, xclAz(rd), nil, []any{-2, -1, 0, 0, 0, 1}, -1, "adr")
+		return xclIns(
+			4,
+			12,
+			xclAz(rd),
+			nil,
+			[]any{-2, -1, 0, 0, 0, 1},
+			-1,
+			func() any { if (xclAb(w, 31, 1) == 1) { return "adrp" }; return "adr" }(),
+		)
 	} else if (k == 2) {
 		imm := alWrap(alShl(xclAb(w, 10, 12), func() any { if (xclAb(w, 22, 1) == 1) { return 12 }; return 0 }()))
 		sub := (xclAb(w, 30, 1) == 1)
@@ -507,6 +534,8 @@ func xclAls(ld bool, keys any, mem any, txt string, sx bool) any {
 		return xclIns(4, 0, keys, nil, mem, -1, txt)
 	} else if alTruthy(ld) {
 		return xclIns(4, 1, keys, nil, mem, -1, txt)
+	} else if (keys == nil) {
+		return vecSet(xclIns(4, 2, nil, nil, mem, -1, txt), 9, 0)
 	} else if (xavListLen(keys) == 1) {
 		return xclIns(4, 1, nil, keys, mem, -1, txt)
 	} else {
@@ -538,8 +567,9 @@ func xclAlsWl(size int64, v int64, opc int64) any {
 	}
 }
 
-// Loads and stores: unsigned offset, unscaled immediate and register offset single registers, and signed-offset
-// pairs; literal loads, writeback forms, exclusives and structure loads fail closed.
+// Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
+// pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
+// (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
 func xclA64Ls(w int64) any {
 	rt := (w & 31)
 	rn := xclAb(w, 5, 5)
@@ -548,7 +578,13 @@ func xclA64Ls(w int64) any {
 	opc := xclAb(w, 22, 2)
 	key := func() any { if (v == 1) { return xclAvk(rt) }; return rt }()
 	keys := func() any { if ((v == 0) && (rt == 31)) { return nil }; return []any{key} }()
-	if ((w & 989855744) == 402653184) {
+	if (((w & 1073740800) == 148896768) && ((size == 0) || (size == 3))) {
+		return xclIns(4, 24, keys, nil, []any{rn, -1, 0, alWrap(alShl(1, size)), 1, 1}, -1, "ldar")
+	} else if ((w & 4294966272) == 3361733632) {
+		return xclIns(4, 23, keys, []any{rn}, nil, -1, "ldaxr")
+	} else if ((w & 4292934656) == 3355507712) {
+		return xclIns(4, 23, xclAz(xclAb(w, 16, 5)), alCons(rn, keys), nil, -1, "stlxr")
+	} else if ((w & 989855744) == 402653184) {
 		return xclBad(4, "pc-relative literal load (inline data in .text)")
 	} else if ((w & 989855744) == 956301312) {
 		wl := xclAlsWl(size, v, opc)
@@ -632,10 +668,31 @@ func xclA64Ls(w int64) any {
 			keys,
 			func() any { if ((v == 0) && (rt2 == 31)) { return nil }; return []any{k2} }(),
 		)
-		if ((m == 1) || (m == 3) || (o2 == 3) || ((v == 0) && (o2 == 1))) {
+		if ((v == 0) &&
+			(o2 == 2) &&
+			(((m == 3) && (!alTruthy(ld))) || ((m == 1) && alTruthy(ld))) &&
+			(rn == 31)) {
+			return vecSet(
+				vecSet(
+					xclIns(
+						4,
+						22,
+						func() any { if alTruthy(ld) { return ks }; return nil }(),
+						func() any { if alTruthy(ld) { return nil }; return ks }(),
+						[]any{rn, -1, 0, 16, func() any { if alTruthy(ld) { return 1 }; return 2 }(), 1},
+						-1,
+						"ldp/stp-wb",
+					),
+					9,
+					alWrap((xclAsx(xclAb(w, 15, 7), 7) * wd)),
+				),
+				10,
+				[]any{rt, rt2},
+			)
+		} else if ((m == 1) || (m == 3) || (o2 == 3) || ((v == 0) && (o2 == 1))) {
 			return xclBad(4, "unmodeled load/store pair (writeback)")
 		} else {
-			return xclIns(
+			ins := xclIns(
 				4,
 				0,
 				func() any { if alTruthy(ld) { return ks }; return nil }(),
@@ -651,6 +708,18 @@ func xclA64Ls(w int64) any {
 				-1,
 				"ldp/stp",
 			)
+			if (wd == 8) {
+				return vecSet(
+					ins,
+					10,
+					[]any{
+						func() any { if ((v == 0) && (rt == 31)) { return -1 }; return key }(),
+						func() any { if ((v == 0) && (rt2 == 31)) { return -1 }; return k2 }(),
+					},
+				)
+			} else {
+				return ins
+			}
 		}
 	} else {
 		return xclBad(4, alCat("unmodeled load/store word 0x", xclHex(w)))
@@ -1177,6 +1246,33 @@ func xclSelftestLoop(cases any, n int64) any {
 	}
 }
 
+// Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
+// local
+func xclShimR3SelftestOkP() bool {
+	st0 := xclCput(
+		xclInitSt(
+			31,
+			[]any{alCons(28, 11), alCons(9, xclSpv(-256, -256)), alCons(31, xclSpv(-512, -512))},
+		),
+		-3,
+		xclSpv(-256, -256),
+	)
+	stNo := xclCput(st0, -3, xclSpv(-448, -448))
+	cx := alPut(alPut(alPut(map[any]any{}, "arch", "aarch64"), "pol", []any{6, 0, nil}), "av", xclAv("aarch64", 6))
+	insTc := vecSet(xclIns(4, 18, nil, nil, nil, 0, "bl"), 10, alSym("tc-save"))
+	rOv := xclShimStepCall(st0, insTc, cx)
+	rNo := xclShimStepCall(stNo, insTc, cx)
+	return ((alTail(rOv) == nil) &&
+		(!(alHas(alAt(alHead(rOv), 1), -3))) &&
+		(alTail(rNo) == nil) &&
+		(alMapGetOr(alAt(alHead(rNo), 1), -3, -1) == xclSpv(-448, -448)) &&
+		(xclAddiVEx(xclTcbHiWithOff(8192), 512, 8) == 19) &&
+		(xclAddiVEx(xclTcbHiWithOff(65536), 1088, 8) == 19) &&
+		(!(xclAddiVEx(xclTcbHiWithOff(4096), 512, 8) == 19)) &&
+		(!(xclAddiVEx(xclTcbHiWithOff(8192), 1088, 8) == 19)) &&
+		(!(xclAddiVEx(51, 512, 8) == 19)))
+}
+
 // Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 func xclSelftest() any {
 	jtblOk := (alEqual(xcbDigits("1152921504606846975", 0, 0), 1152921504606846975) &&
@@ -1187,6 +1283,8 @@ func xclSelftest() any {
 		return alCons(nil, "xcb-digits 61-bit overflow wraparound regression")
 	} else if (!alTruthy(xcbCoordSelftestOkP())) {
 		return alCons(nil, "xcb 61-bit checked stack-coordinate regression")
+	} else if (!alTruthy(xclShimR3SelftestOkP())) {
+		return alCons(nil, "xcl shim R3 tc-save token / CATCH_REC offset regression")
 	} else {
 		return xclSelftestLoop(xclUnitCases(), 0)
 	}

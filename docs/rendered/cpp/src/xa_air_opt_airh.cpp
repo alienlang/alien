@@ -880,7 +880,7 @@ inline std::string al_string_downcase(std::string s) {
       return al_list("kind", "f64");
     } else if (al_equal(xa_word_rt_kind(rtn), "string")) {
       return al_list("kind", "string");
-    } else if (al_truthy(xa_word_rt_fixres_p(rtn))) {
+    } else if (al_truthy(xa_word_rt_fixres_p(rtn)) || al_truthy(xa_word_rt_zc_ffi_p(rtn))) {
       return "fix";
     } else if (al_truthy(xa_word_ntt_rt_p(rtn))) {
       return al_list("kind", "i64-vec");

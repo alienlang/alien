@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 96 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4832,6 +4832,24 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Reversed AArch64 lifecycle entry guards for `c-sym` branching to `slow` before touching any C argument register.
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_entry_guards(auto c_sym, auto slow) {
+  return al_list(
+    al_list(al_sym("cbnz"), int64_t{9}, slow),
+    sexp(al_sym("ldar-b"), int64_t{9}, int64_t{9}),
+    sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_init_errbuf"),
+    al_list(al_sym("cbnz"), int64_t{9}, slow),
+    sexp(al_sym("ldar-x"), int64_t{9}, int64_t{9}),
+    sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_err_active"),
+    al_list(al_sym("bcond"), "ne", slow),
+    sexp(al_sym("cmp-i"), int64_t{9}, int64_t{1}),
+    sexp(al_sym("ldar-x"), int64_t{9}, int64_t{9}),
+    sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_init_state"),
+    al_list(al_sym("lbl"), c_sym)
+  );
+}
+
 /// Three-symbol AArch64 leaf (Section 3.6): `c-sym` (acquire loads of the lifecycle globals and the per-tag entry
 /// checks branching to `xa_lf_slow_<c-sym>` before touching any argument register; Tier 1 then packs), the fast body,
 /// and the general trampoline relabelled `xa_lf_slow_<c-sym>`.
@@ -4840,19 +4858,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto stk_cls = al_if((al_len(cl) > int64_t{5}), [&]() { return al_at_c<5>(cl); }, [&]() { return nullptr; });
   const auto params = xa_be_leaf_entry_params(params0, tags);
   const auto slow = xa_be_leaf_slow_lbl(c_sym);
-  const auto guards = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_list(al_list(al_sym("lbl"), c_sym));
-    [[maybe_unused]] const auto _x_th_2 = al_cons(sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_init_state"), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(sexp(al_sym("ldar-x"), int64_t{9}, int64_t{9}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(sexp(al_sym("cmp-i"), int64_t{9}, int64_t{1}), _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("bcond"), "ne", slow), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_err_active"), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(sexp(al_sym("ldar-x"), int64_t{9}, int64_t{9}), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = al_cons(sexp(al_sym("adr-lbl"), int64_t{9}, "rt_lib_init_errbuf"), _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = al_cons(sexp(al_sym("ldar-b"), int64_t{9}, int64_t{9}), _x_th_9);
-    return al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), _x_th_10);
-  }();
+  const auto guards = xa_be_a64_leaf_entry_guards(c_sym, slow);
   const auto chk = al_if((!al_is_null(stk_cls)), [&]() { return xa_be_a64_leaf_check_cls(stk_cls, tags, slow, guards); }, [&]() { return xa_be_a64_leaf_check_args(params, int64_t{0}, slow, guards); });
   const auto entry = [&]() -> AlVal {
     if (al_truthy(xa_be_leaf_desc_raw_p(al_at_c<2>(cl)))) {
@@ -4869,8 +4875,54 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_zc_tramp_try(auto d, auto flbl, auto idx, auto general) {
+  const auto m = xa_be_leaf_zc_crypto_match(d, flbl, idx);
+  if (al_is_null(m)) {
+    return general;
+  } else {
+    const auto c_sym = xa_ffi_exp_c_sym(d);
+    const auto slow = xa_be_leaf_slow_lbl(c_sym);
+    const auto fast = [&]() -> AlVal {
+      if (al_tail(m) <= int64_t{6}) {
+        return al_list(
+          al_list(al_sym("lbl"), xa_be_leaf_fast_lbl(c_sym)),
+          al_list(al_sym("b"), al_head(m))
+        );
+      } else {
+        const auto fd = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, nullptr, nullptr, int64_t{96}, nullptr);
+        return al_cons(al_list(al_sym("lbl"), xa_be_leaf_fast_lbl(c_sym)), xa_append_fast(
+          xa_be_a64_leaf_prologue(fd),
+          xa_append_fast(
+            al_list(
+              sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+              sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+              sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{2}),
+              sexp(al_sym("ldp-off"), int64_t{11}, int64_t{12}, int64_t{29}, int64_t{4}),
+              sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{31}, int64_t{8}),
+              sexp(al_sym("stp-off"), int64_t{11}, int64_t{12}, int64_t{31}, int64_t{10}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{31}),
+              al_list(al_sym("bl"), al_head(m))
+            ),
+            xa_be_a64_leaf_epilogue(fd, sexp(al_sym("ret")))
+          )
+        ));
+      }
+    }();
+    return xa_rev_prepend(
+      xa_be_a64_leaf_entry_guards(c_sym, slow),
+      xa_append_fast(fast, al_cons(al_list(al_sym("lbl"), slow), al_tail(general)))
+    );
+  }
+}
+
 /// Target-aware AArch64 leaf dispatcher (Wave 4A-3: passes td to `xa-be-a64-classify-args` for Apple packed slots).
 [[nodiscard]] AlVal xa_be_a64_leaf_tramp3_try_td(auto d, auto flbl, auto idx, auto general, auto td) {
+  const auto ok = (al_is_pair(general) &&
+    al_equal(al_head(general), al_list(al_sym("lbl"), xa_ffi_exp_c_sym(d))));
   const auto u = [&]() -> AlVal {
     if (al_is_pair(general) &&
       al_equal(al_head(general), al_list(al_sym("lbl"), xa_ffi_exp_c_sym(d)))) {
@@ -4879,10 +4931,12 @@ inline std::string al_string_downcase(std::string s) {
       return nullptr;
     }
   }();
-  if (al_is_null(u)) {
-    return general;
-  } else {
+  if (!al_is_null(u)) {
     return xa_be_a64_leaf_emit_tramp3(xa_ffi_exp_c_sym(d), xa_ffi_exp_params(d), u, general);
+  } else if (al_truthy(ok)) {
+    return xa_be_a64_leaf_zc_tramp_try(d, flbl, idx, general);
+  } else {
+    return general;
   }
 }
 

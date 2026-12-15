@@ -2948,14 +2948,10 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
             listOf(listOf("st", "ptr"), listOf("blk", "i64")),
             "->",
             null,
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "if",
-                listOf(
-                    "!=",
-                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L),
-                    0L
-                ),
+                listOf("!=", listOf("call", "rt_w1d_sha256_hw_flag"), 0L),
                 listOf("tailcall", "rt_sha256_blocks_shani", "st", "blk", 1L),
                 listOf("tailcall", "rt_w1d_sha256_blocks_scalar", "st", "blk", 1L)
             )
@@ -2966,7 +2962,7 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
             listOf(listOf("st", "ptr")),
             "->",
             null,
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "memcpy",
                 "st",
@@ -2981,7 +2977,7 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
             listOf(listOf("st", "ptr"), listOf("buf", "i64"), listOf("n", "i64")),
             "->",
             null,
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "let*",
                 listOf(
@@ -3022,11 +3018,7 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
                                 listOf(listOf("end_p", "i64", listOf("+", "pos", listOf("shl", "rem_b", 6L)))),
                                 listOf(
                                     "if",
-                                    listOf(
-                                        "!=",
-                                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L),
-                                        0L
-                                    ),
+                                    listOf("!=", listOf("call", "rt_w1d_sha256_hw_flag"), 0L),
                                     listOf("call-void", "rt_sha256_blocks_shani", "st", listOf("+", "buf", "pos"), "rem_b"),
                                     listOf("call-void", "rt_w1d_sha256_blocks_scalar", "st", listOf("+", "buf", "pos"), "rem_b")
                                 ),
@@ -3057,7 +3049,7 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
             listOf(listOf("st", "ptr"), listOf("out32", "i64")),
             "->",
             null,
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "let*",
                 listOf(
@@ -3126,7 +3118,8 @@ private fun xaAirRtW1dCryptoPart02(): Any? {
             listOf(listOf("msg_ptr", "i64"), listOf("mlen", "i64"), listOf("out32_ptr", "i64")),
             "->",
             null,
-            listOf("attrs", "noguard"),
+            listOf("attrs", "noguard", "no-tc"),
+            listOf("if", listOf("<", "mlen", 0L), listOf("ret")),
             listOf(
                 "let*",
                 listOf(
@@ -3134,11 +3127,7 @@ private fun xaAirRtW1dCryptoPart02(): Any? {
                     listOf("st", "ptr", "scratch"),
                     listOf("blk", "ptr", listOf("ptr+", "scratch", 32L)),
                     listOf("h0p", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha_h0")))),
-                    listOf(
-                        "shani",
-                        "i64",
-                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L)
-                    ),
+                    listOf("shani", "i64", listOf("call", "rt_w1d_sha256_hw_flag")),
                     listOf("pos", "i64", 0L)
                 ),
                 listOf(
@@ -3173,13 +3162,14 @@ private fun xaAirRtW1dCryptoPart02(): Any? {
                 listOf(
                     "let",
                     listOf(
-                        listOf("rem", "i64", listOf("-", "mlen", "pos")),
+                        listOf("rem", "i64", listOf("and", "mlen", 63L)),
+                        listOf("r8", "i64", listOf("and", "mlen", 56L)),
                         listOf("mptr", "ptr", listOf("i64->ptr", listOf("+", "msg_ptr", "pos"))),
                         listOf("i", "i64", 0L)
                     ),
                     listOf(
                         "while",
-                        listOf("<=", listOf("+", "i", 8L), "rem"),
+                        listOf("<", "i", "r8"),
                         listOf("store", "i64", "blk", "i", listOf("load", "i64", "mptr", "i")),
                         listOf("set!", "i", listOf("+", "i", 8L))
                     ),
@@ -3344,11 +3334,7 @@ private fun xaAirRtW1dHmacSha256RawPiece1(): Any? {
         "let*",
         listOf(
             listOf("scratch", "ptr", listOf("alloca", 288L)),
-            listOf(
-                "shani",
-                "i64",
-                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L)
-            )
+            listOf("shani", "i64", listOf("call", "rt_w1d_sha256_hw_flag"))
         ),
         listOf(
             "if",
@@ -3380,7 +3366,7 @@ private fun xaAirRtW1dHmacSha256RawPiece1(): Any? {
             ),
             listOf(
                 "if",
-                listOf(">", "klen", 64L),
+                listOf("u>", "klen", 64L),
                 listOf(
                     "progn",
                     listOf(
@@ -3426,11 +3412,12 @@ private fun xaAirRtW1dHmacSha256RawPiece1(): Any? {
                         listOf("kptr", "ptr", listOf("i64->ptr", "kp")),
                         listOf("ipad", "ptr", listOf("ptr+", "scratch", 32L)),
                         listOf("opad", "ptr", listOf("ptr+", "scratch", 160L)),
+                        listOf("k8", "i64", listOf("and", "klen", -8L)),
                         listOf("i", "i64", 0L)
                     ),
                     listOf(
                         "while",
-                        listOf("<=", listOf("+", "i", 8L), "klen"),
+                        listOf("<", "i", "k8"),
                         listOf("store", "i64", "ipad", "i", listOf("load", "i64", "kptr", "i")),
                         listOf("set!", "i", listOf("+", "i", 8L))
                     ),
@@ -3495,17 +3482,18 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
     return listOf(
         listOf(
             "if",
-            listOf("<", "mlen", 56L),
+            listOf("u<", "mlen", 56L),
             listOf(
                 "let",
                 listOf(
                     listOf("mptr", "ptr", listOf("i64->ptr", "mp")),
                     listOf("mblk", "ptr", listOf("ptr+", "scratch", 96L)),
+                    listOf("m8", "i64", listOf("and", "mlen", -8L)),
                     listOf("i", "i64", 0L)
                 ),
                 listOf(
                     "while",
-                    listOf("<=", listOf("+", "i", 8L), "mlen"),
+                    listOf("<", "i", "m8"),
                     listOf("store", "i64", "mblk", "i", listOf("load", "i64", "mptr", "i")),
                     listOf("set!", "i", listOf("+", "i", 8L))
                 ),
@@ -3593,14 +3581,15 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                     listOf(
                         "let",
                         listOf(
-                            listOf("rem", "i64", listOf("-", "mlen", "pos")),
+                            listOf("rem", "i64", listOf("and", "mlen", 63L)),
+                            listOf("r8", "i64", listOf("and", "mlen", 56L)),
                             listOf("mptr", "ptr", listOf("i64->ptr", listOf("+", "mp", "pos"))),
                             listOf("mblk", "ptr", listOf("ptr+", "scratch", 96L)),
                             listOf("i", "i64", 0L)
                         ),
                         listOf(
                             "while",
-                            listOf("<=", listOf("+", "i", 8L), "rem"),
+                            listOf("<", "i", "r8"),
                             listOf("store", "i64", "mblk", "i", listOf("load", "i64", "mptr", "i")),
                             listOf("set!", "i", listOf("+", "i", 8L))
                         ),
@@ -3827,7 +3816,8 @@ private fun xaAirRtW1dHmacSha256RawForm(): Any? {
                 ),
                 "->",
                 null,
-                listOf("attrs", "noguard")
+                listOf("attrs", "noguard", "no-tc"),
+                listOf("if", listOf("or", listOf("<", "klen", 0L), listOf("<", "mlen", 0L)), listOf("ret"))
             ),
             listOf(xaAirRtW1dConcat(listOf(xaAirRtW1dHmacSha256RawPiece1(), xaAirRtW1dHmacSha256RawPiece2())))
         )

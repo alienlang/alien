@@ -517,29 +517,56 @@ function xcaStepAddi(c, st, ins, idx) {
     const k = (al_truthy(subP) ? al_wrap((0n - k0)) : k0);
     const a = xcbReg(st, rn);
     const b = xctConst(k0);
-    const r = xcbSoImm(xctAddsub(a, b, subP), a, k);
-    if (((!al_truthy(fl)) && (d === 31n) && (!(xctSo(a) === null)) && (xctSo(r) === null))) {
-      return [xctViol(c, (xcbWhere(c, idx) + ": sp arithmetic offset overflow (fail closed)")), st, 3n, null];
-    } else {
-      const st1 = (al_truthy(fl) ? xcaWz(st, d, r, xcbFresh(idx)) : ((d === 31n) ? xcbSet(st, 31n, r) : xcbOffVn(xcbSetVn(st, d, r, xcbFresh(idx)), ((rn === 31n) ? null : xcbVn(st, rn)), k, idx)));
-      if (al_truthy(fl)) {
-        const va0 = (((rn === 31n) || (d === rn)) ? null : xcbVn(st, rn));
-        const needVn = (
-          al_truthy(subP)
-            ? (al_bool((!(rn === 31n))) && (al_bool((!(d === rn))) && al_bool((va0 === null))))
+    const iv = (c.get("iv") ?? null);
+    const nx = ((al_wrap((idx + 1n)) < al_len(iv)) ? al_at(iv, al_wrap((idx + 1n))) : null);
+    const deferAl = (
+      al_truthy(xavStrEndsWithP(s, "12"))
+        ? (
+          pairp(nx)
+            ? (
+              (xavListLen(nx) === 4n)
+                ? (
+                  al_truthy(al_or(
+                    (al_truthy(subP) ? al_eq(head(nx), sym("sub-i")) : null),
+                    () => (al_bool((!al_truthy(subP))) && al_eq(head(nx), sym("add-i")))
+                  ))
+                    ? (al_equal(nth(1n, nx), d) && al_equal(nth(2n, nx), d))
+                    : null
+                )
+                : null
+            )
             : null
-        );
-        const va = (al_truthy(needVn) ? ("n" + al_str(idx)) : va0);
-        const st2 = (al_truthy(needVn) ? xcbSetVn(st1, rn, a, va) : st1);
-        return [c, xcbSetFlagsXk(
-          st2,
-          xctS(a),
-          (al_truthy(subP) ? xcbCmpSrc(a, b, null) : xcbArithSrc(r)),
-          ((al_truthy(subP) && (!(va === null))) ? cons(va, xcbBnd(b)) : null),
-          (al_truthy(subP) ? xcbSmallK(b) : null)
-        ), 0n, null];
+        )
+        : null
+    );
+    const [c2, alv] = ((al_truthy(fl) || (d === 31n) || al_truthy(deferAl)) ? [c, null] : xcbTryAllocaMat(c, a, k));
+    if ((!(alv === null))) {
+      return [c2, xcbSetVn(st, d, alv, xcbFresh(idx)), 0n, null];
+    } else {
+      const r = xcbSoImm(xctAddsub(a, b, subP), a, k);
+      if (((!al_truthy(fl)) && (d === 31n) && (!(xctSo(a) === null)) && (xctSo(r) === null))) {
+        return [xctViol(c, (xcbWhere(c, idx) + ": sp arithmetic offset overflow (fail closed)")), st, 3n, null];
       } else {
-        return [c, st1, 0n, null];
+        const st1 = (al_truthy(fl) ? xcaWz(st, d, r, xcbFresh(idx)) : ((d === 31n) ? xcbSet(st, 31n, r) : xcbOffVn(xcbSetVn(st, d, r, xcbFresh(idx)), ((rn === 31n) ? null : xcbVn(st, rn)), k, idx)));
+        if (al_truthy(fl)) {
+          const va0 = (((rn === 31n) || (d === rn)) ? null : xcbVn(st, rn));
+          const needVn = (
+            al_truthy(subP)
+              ? (al_bool((!(rn === 31n))) && (al_bool((!(d === rn))) && al_bool((va0 === null))))
+              : null
+          );
+          const va = (al_truthy(needVn) ? ("n" + al_str(idx)) : va0);
+          const st2 = (al_truthy(needVn) ? xcbSetVn(st1, rn, a, va) : st1);
+          return [c, xcbSetFlagsXk(
+            st2,
+            xctS(a),
+            (al_truthy(subP) ? xcbCmpSrc(a, b, null) : xcbArithSrc(r)),
+            ((al_truthy(subP) && (!(va === null))) ? cons(va, xcbBnd(b)) : null),
+            (al_truthy(subP) ? xcbSmallK(b) : null)
+          ), 0n, null];
+        } else {
+          return [c, st1, 0n, null];
+        }
       }
     }
   }
@@ -1107,7 +1134,7 @@ function xcaLd(c, st, idx, dst, b, ix, sc, disp, w, signedP, vn) {
     return [xcbAddrCheck(c1, st, b, ix, idx), ((dst === 31n) ? st : xcbSetVn(st, dst, v, vn)), 0n, null];
   } else {
     const [c2, av] = xcbLoadSc(c, st, b, ix, sc, disp, w, signedP, idx);
-    return [c2, ((dst === 31n) ? st : xcbSetVn(st, dst, av, vn)), 0n, null];
+    return [c2, ((dst === 31n) ? st : ((dst < 31n) ? xcbBindStackLdVn(c2, st, dst, b, ix, disp, w, av, vn) : xcbSetVn(st, dst, av, vn))), 0n, null];
   }
 }
 
@@ -1288,12 +1315,26 @@ function xcaStepPair(c, st, ins, idx) {
     if (al_eq(op, sym("stp-pre"))) {
       const bv = xcbReg(st, b);
       const nbv = xcbSoImm(xctAddsub(bv, xctConst(off), null), bv, off);
+      const lrSave = (
+        (r1 === 29n)
+          ? (
+            (r2 === 30n)
+              ? (
+                (b === 31n)
+                  ? ((imm7 === -2n) ? (al_equal(xctSo(bv), 0n) ? xcbA64LrRegP(st) : null) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
       if (((!(xctSo(bv) === null)) && (xctSo(nbv) === null))) {
         return [xctViol(c, (xcbWhere(c, idx) + ": stp-pre stack offset overflow (fail closed)")), xcbDropSv(st), 3n, null];
       } else {
         const st1 = xcbSet(st, b, nbv);
         const [c1, st2, k1, t1] = xcaSt(c, st1, idx, b, -1n, 1n, 0n, 8n, xcaRz(st, r1));
-        return xcaSt(c1, st2, idx, b, -1n, 1n, 8n, 8n, xcaRz(st, r2));
+        const [c2, st3, k2, t2] = xcaSt(c1, st2, idx, b, -1n, 1n, 8n, 8n, xcaRz(st, r2));
+        return [c2, (al_truthy(lrSave) ? xcbA64MarkLrSlot(st3) : st3), k2, t2];
       }
     } else if (al_eq(op, sym("ldp-post"))) {
       const [c1, st1] = xcaLdPair(c, st, idx, r1, r2, b, 0n, 8n);
@@ -2051,9 +2092,18 @@ function xcaClobber(st, k) {
 /** @param {XaiCfgMap} c @param {string} name @param {bigint} idx */
 function xcaRtCall(c, st, name, idx) {
   const where = xcbWhere(c, idx);
-  const args = xcaArgAvs(st);
+  const baseArgs = xcaArgAvs(st);
   const site = ((c.get("fn") ?? null) + "@" + al_str(idx));
-  const [c2, r, handled] = xctRtApply(c, name, args, site, where);
+  const [c1, args] = (() => {
+  const nex = xcbRtExtraArgN(name, "a64");
+  if ((nex > 0n)) {
+    return xcbRtLoadExtra(c, st, 0n, nex, where, baseArgs);
+  } else {
+    return [c, baseArgs];
+  }
+})();
+  const [c2a, r, handled] = xctRtApply(mapPut(c1, "bdi", xcbDi(st)), name, args, site, where);
+  const c2 = mapDel(c2a, "bdi");
   if ((!al_truthy(handled))) {
     return [xctViol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), null];
   } else if ((r === null)) {
@@ -2079,6 +2129,11 @@ function xcaStepCall(c, st, ins, idx) {
     return [xctViol(c, (xcbWhere(c, idx) + ": call with untracked stack pointer")), st, 3n, null];
   } else if ((sp > 0n)) {
     return [xctViol(c, (xcbWhere(c, idx) + ": call with stack pointer above entry frame (fail closed)")), st, 3n, null];
+  } else if ((stringp(tgt) && al_truthy(xcbHwStubShadowP(c, tgt)))) {
+    return [xctViol(
+      c,
+      (xcbWhere(c, idx) + ": trusted HW leaf " + tgt + " is shadowed by a MIR stub in --ct-rt dump (fail closed)")
+    ), st, 3n, null];
   } else if ((stringp(tgt) && (c.get("mfns") ?? null).has(tgt))) {
     const [c2, st2] = xcbUserCall(c, xcbSet(st, 30n, xctPub()), tgt, sp, null, idx);
     if ((st2 === null)) {
@@ -2088,6 +2143,15 @@ function xcaStepCall(c, st, ins, idx) {
     }
   } else if ((stringp(tgt) && al_truthy(xcbRtTargetP(c, tgt)))) {
     const [c2, st2] = xcaRtCall(c, st, tgt, idx);
+    if ((st2 === null)) {
+      return [c2, st, 3n, null];
+    } else {
+      return [c2, st2, 0n, null];
+    }
+  } else if ((stringp(tgt) &&
+    al_truthy((c.get("rt-mode") ?? null)) &&
+    (al_equal(tgt, "getenv") || al_equal(tgt, "getauxval")))) {
+    const [c2, st2] = xcbRtExtCall(c, st, tgt, idx, true);
     if ((st2 === null)) {
       return [c2, st, 3n, null];
     } else {
@@ -2110,7 +2174,12 @@ function xcaTail(c, st, tgt, idx) {
   const sp = xctSo(spv);
   const mfnP = al_bool((c.get("mfns") ?? null).has(tgt));
   const abortP = xcbRtAbortTgtP(c, tgt);
-  if (((sp === null) || al_truthy(xctS(spv)))) {
+  if (al_truthy(xcbHwStubShadowP(c, tgt))) {
+    return xctViol(
+      c,
+      (xcbWhere(c, idx) + ": trusted HW leaf " + tgt + " is shadowed by a MIR stub in --ct-rt dump (fail closed)")
+    );
+  } else if (((sp === null) || al_truthy(xctS(spv)))) {
     return xctViol(
       c,
       (xcbWhere(c, idx) + ": tail transfer with untracked or secret stack pointer (fail closed)")
@@ -2289,8 +2358,9 @@ function xcaStepCond(c, st, ins, idx) {
         )
         : null
     );
+    const rvn = ((al_truthy(bc) || al_truthy(tb) || al_truthy(secret)) ? null : xcbVn(st, nth(1n, ins)));
     const sp = xcaSp(st);
-    const sts = (al_truthy(bc) ? xcbEdgeStates(st, sp, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins))), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins)))) : cons(st, st))));
+    const sts = (al_truthy(bc) ? xcbEdgeStates(st, sp, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins))), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins)))) : ((al_eq(op, sym("cbz")) && (!(rvn === null))) ? cons(st, xcbApplyDiz(st, rvn)) : ((al_eq(op, sym("cbnz")) && (!(rvn === null))) ? cons(xcbApplyDiz(st, rvn), st) : cons(st, st))))));
     return xcaCondOut(c1, sts, idx, dec, tgt);
   }
 }
@@ -2345,6 +2415,7 @@ function xcaStepJmp(c, st, ins, idx) {
       const js = (
         ((tlbl === null) ||
           al_truthy((c.get("unkwr") ?? null)) ||
+          al_truthy((c.get("unkstk") ?? null)) ||
           (c.get("store") ?? null).has(("g:" + tlbl)))
           ? null
           : xcbJtblIdxsFor(c, tlbl)

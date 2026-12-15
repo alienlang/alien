@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 200 fns, 0 structs | 22 effectful]
+// [Alien pure view (js) | 202 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1714,6 +1714,86 @@ function xaObjLifeNamesOpt(libPfx, ebP) {
   }
 }
 
+/** Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn). */
+// local
+function xaObjX64PrewarmInitIr(entryIr, aeadP, shaP, r15P, inInit, acc) {
+  if (((entryIr === null) || ((!al_truthy(aeadP)) && (!al_truthy(shaP))))) {
+    if ((acc === null)) {
+      return entryIr;
+    } else {
+      return xaRevPrepend(acc, entryIr);
+    }
+  } else {
+    const ins = head(entryIr);
+    const rest = tail(entryIr);
+    const l0 = (
+      pairp(ins)
+        ? (
+          al_equal(head(ins), 0n)
+            ? (pairp(tail(ins)) ? (stringp(head(tail(ins))) ? head(tail(ins)) : null) : null)
+            : null
+        )
+        : null
+    );
+    const in1 = (al_equal(ins, [0n, "rt_lib_run_init_on_tc"]) ? true : inInit);
+    const calls = xaAppendFast(
+      (al_truthy(aeadP) ? [[9n, "rt_w1d_aead_hw_flags"]] : null),
+      (al_truthy(shaP) ? [[9n, "rt_w1d_sha256_hw_flag"]] : null)
+    );
+    if ((al_truthy(inInit) &&
+      (al_equal(ins, [21n]) || (al_truthy(l0) && (!((al_len(l0) > 0n) && (al_at(l0, 0n) === 46n))))))) {
+      return xaRevPrepend(acc, entryIr);
+    } else if ((al_truthy(in1) && (!al_truthy(r15P)) && al_equal(ins, [3n, 4n, 8n, 7n]))) {
+      return xaRevPrepend(cons(ins, acc), xaAppendFast(calls, cons([2n, 7n, 4n, 8n], rest)));
+    } else if ((al_truthy(in1) && al_truthy(r15P) && al_equal(ins, [1n, 5n, 4n]))) {
+      return xaRevPrepend(cons(ins, acc), cons([1n, 3n, 7n], xaAppendFast(calls, cons([1n, 7n, 3n], rest))));
+    } else {
+      return xaObjX64PrewarmInitIr(rest, aeadP, shaP, r15P, in1, cons(ins, acc));
+    }
+  }
+}
+
+/** Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn). */
+// local
+function xaObjA64PrewarmInitIr(entryIr, aeadP, shaP, inInit, acc) {
+  if (((entryIr === null) || ((!al_truthy(aeadP)) && (!al_truthy(shaP))))) {
+    if ((acc === null)) {
+      return entryIr;
+    } else {
+      return xaRevPrepend(acc, entryIr);
+    }
+  } else {
+    const ins = head(entryIr);
+    const rest = tail(entryIr);
+    const l0 = (
+      pairp(ins)
+        ? (
+          al_eq(head(ins), sym("lbl"))
+            ? (pairp(tail(ins)) ? (stringp(head(tail(ins))) ? head(tail(ins)) : null) : null)
+            : null
+        )
+        : null
+    );
+    const in1 = (al_equal(ins, [sym("lbl"), "rt_lib_run_init_on_tc"]) ? true : inInit);
+    const calls = xaAppendFast(
+      (al_truthy(aeadP) ? [[sym("bl"), "rt_w1d_aead_hw_flags"]] : null),
+      (al_truthy(shaP) ? [[sym("bl"), "rt_w1d_sha256_hw_flag"]] : null)
+    );
+    if ((al_truthy(inInit) &&
+      (al_equal(ins, [sym("ret")]) ||
+        (al_truthy(l0) && (!((al_len(l0) > 0n) && (al_at(l0, 0n) === 46n))))))) {
+      return xaRevPrepend(acc, entryIr);
+    } else if ((al_truthy(in1) && al_equal(ins, [sym("mov-rr"), 28n, 0n]))) {
+      return xaRevPrepend(
+        acc,
+        cons([sym("mov-rr"), 19n, 0n], xaAppendFast(calls, cons([sym("mov-rr"), 28n, 19n], rest)))
+      );
+    } else {
+      return xaObjA64PrewarmInitIr(rest, aeadP, shaP, in1, cons(ins, acc));
+    }
+  }
+}
+
 /** Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines. */
 // local
 /** @caps (!fs-ro !try) */
@@ -1728,6 +1808,11 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
   const rtIrs = nth(1n, hyb);
   const bcloRefs1 = nth(2n, hyb);
   const keptM = nth(3n, hyb);
+  const entryIr_2 = (
+    al_truthy(libP)
+      ? xaObjX64PrewarmInitIr(entryIr, xaSbHasP("rt_w1d_aead_hw_flags", keptM), xaSbHasP("rt_w1d_sha256_hw_flag", keptM), null, null, null)
+      : entryIr
+  );
   const rtPos = nth(4n, hyb);
   const rtSdefs = nth(5n, hyb);
   const rtCacc = nth(6n, hyb);
@@ -1738,7 +1823,7 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
   const tmplRefs = xaObjX64CaccRefLbls(rtCacc, new Map());
   const codeRefs = (() => {
     const __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), tmplRefs);
-    const __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1);
+    const __th_2 = xaObjX64CollectRefLbls(entryIr_2, __th_1);
     const __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2);
     const __th_4 = xaObjX64CollectRefLbls(expIr, __th_3);
     const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
@@ -1759,7 +1844,7 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
   const stubRefs = xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs));
   const cstubs = xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, new Map(), null);
   const codeAll = xaObjFlattenIrsRev([
-    entryIr,
+    entryIr_2,
     cbEnterIr,
     expIr,
     cbIr,
@@ -1970,12 +2055,18 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       const modf = nth(0n, ipr);
       const initIr = nth(1n, ipr);
       const qsData = nth(2n, ipr);
+      const rtFns = xaAirModFuncs(rtMod);
+      const entryIr_2 = (
+        al_truthy(libP)
+          ? xaObjX64PrewarmInitIr(entryIr, xaObjA64HasFnP(rtFns, "rt_w1d_aead_hw_flags"), xaObjA64HasFnP(rtFns, "rt_w1d_sha256_hw_flag"), (al_truthy(tcR15P) ? tcR15P : win64P), null, null)
+          : entryIr
+      );
       const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
       const codeRefsNt = (
         ((qsData === null) && (!(keptFns === null)))
           ? (() => {
             const __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), new Map());
-            const __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1);
+            const __th_2 = xaObjX64CollectRefLbls(entryIr_2, __th_1);
             const __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2);
             const __th_4 = xaObjX64CollectRefLbls(expIr, __th_3);
             const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
@@ -2000,7 +2091,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
       const preRefs = (() => {
         const __th_1 = xaObjX64CollectRefLbls(udata, new Map());
-        const __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1);
+        const __th_2 = xaObjX64CollectRefLbls(entryIr_2, __th_1);
         const __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2);
         const __th_4 = xaObjX64CollectRefLbls(expIr, __th_3);
         const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
@@ -2009,7 +2100,6 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
         const __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7);
         return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8);
       })();
-      const rtFns = xaAirModFuncs(rtMod);
       const trampBase = xaObjX64TrampsShaken(tcR15P, androidP, win64P, (al_truthy(libP) ? libP : hasFfi), usesJitP, xaObjA64HasFnP(rtFns, "rt_gc_run"), xaRtFfiBmi2NeededPFns(rtFns), preRefs, tail(pswap));
       const pthrIr = xaObjX64PthrIr(win64P, tcR15P, usesJitP, preRefs, saP);
       const stubRefs = (
@@ -2023,7 +2113,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
           : xaObjX64CompactStubsLive(objAlts, rtFns, stubRefs, new Map(), null)
       );
       const codeAll = xaObjFlattenIrsRev([
-        entryIr,
+        entryIr_2,
         cbEnterIr,
         expIr,
         cbIr,
@@ -2358,6 +2448,11 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
     const rtSigs = nth(2n, raw);
     const rtLblMap = nth(3n, raw);
     const rtNamesM = xaAirRtRformNamesMap(rtRforms0, new Map());
+    const entryIr_2 = (
+      al_truthy(libP)
+        ? xaObjA64PrewarmInitIr(entryIr, xaSbHasP("rt_w1d_aead_hw_flags", rtNamesM), xaSbHasP("rt_w1d_sha256_hw_flag", rtNamesM), null, null)
+        : entryIr
+    );
     const rtDm = xaBeX64BuildDataMapLoop(rtModData, new Map());
     const cmod2p = xaAirPreinternDataLoop(rtModData, cmod2_2);
     const pswap = xaObjA64ApplePthreadSwapRforms((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), rtRforms0, rtNamesM);
@@ -2388,7 +2483,7 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
         ? null
         : (() => {
           const __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), tRefs);
-          const __th_2 = xaObjA64CollectRefLbls(entryIr, __th_1);
+          const __th_2 = xaObjA64CollectRefLbls(entryIr_2, __th_1);
           const __th_3 = xaObjA64CollectRefLbls(expIr, __th_2);
           const __th_4 = xaObjA64CollectRefLbls(cbIr, __th_3);
           const __th_5 = xaObjA64CollectRefLbls(initIr, __th_4);
@@ -2440,7 +2535,7 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
     );
     const trampIr = xaAppendFast(trampBase, cstubs);
     const codeAll = xaObjFlattenIrsRev([
-      entryIr,
+      entryIr_2,
       expIr,
       cbIr,
       trampIr,
