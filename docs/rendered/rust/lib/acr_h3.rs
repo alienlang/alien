@@ -668,9 +668,9 @@ pub mod acr_h3 {
     }
 
     /// True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-    /// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
+    /// and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
     // local
-    fn fields_allowed(fs: Vec<(String, String)>, allowed: Vec<String>, seen: Vec<String>) -> bool {
+    fn fields_allowed(fs: Vec<(String, String)>, allowed: Vec<String>, seen: Vec<String>, allow_te: bool) -> bool {
         if fs.is_none() {
             true
         } else {
@@ -678,19 +678,19 @@ pub mod acr_h3 {
             if al_truthy(&(conn_specific(n, tail(head(fs))))) {
                 None
             } else if (n == "te") {
-                if (!((member("te", seen)).is_none())) {
+                if ((!al_truthy(&(allow_te))) || (!((member("te", seen)).is_none()))) {
                     None
                 } else {
-                    fields_allowed(tail(fs), allowed, cons("te", seen))
+                    fields_allowed(tail(fs), allowed, cons("te", seen), allow_te)
                 }
             } else if al_truthy(&(pseudo_p(n))) {
                 if ((member(n, allowed)).is_none() || (!((member(n, seen)).is_none()))) {
                     None
                 } else {
-                    fields_allowed(tail(fs), allowed, cons(n, seen))
+                    fields_allowed(tail(fs), allowed, cons(n, seen), allow_te)
                 }
             } else {
-                fields_allowed(tail(fs), allowed, seen)
+                fields_allowed(tail(fs), allowed, seen, allow_te)
             }
         }
     }
@@ -755,7 +755,7 @@ pub mod acr_h3 {
         let sc = h3_header_get(fs, ":scheme");
         let p = h3_header_get(fs, ":path");
         if al_truthy(&(fields_valid(fs, None))) {
-            if al_truthy(&(fields_allowed(fs, vec![":method", ":scheme", ":authority", ":path"], None))) {
+            if al_truthy(&(fields_allowed(fs, vec![":method", ":scheme", ":authority", ":path"], None, true))) {
                 if al_truthy(&(token_ok(m, 0))) {
                     if al_truthy(&(host_authority_ok(fs))) {
                         if (m == "CONNECT") {
@@ -789,11 +789,11 @@ pub mod acr_h3 {
         }
     }
 
-    /// True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+    /// True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
     // local
     fn response_fields_ok(fs: Vec<(String, String)>) -> bool {
         if al_truthy(&(fields_valid(fs, None))) {
-            if al_truthy(&(fields_allowed(fs, vec![":status"], None))) {
+            if al_truthy(&(fields_allowed(fs, vec![":status"], None, None))) {
                 (count_field(fs, ":status", 0) == 1)
             } else {
                 None
@@ -809,7 +809,7 @@ pub mod acr_h3 {
     fn trailers_fields_ok(fs: Option<Vec<(String, String)>>) -> bool {
         if (!fs.is_none()) {
             if al_truthy(&(fields_valid(fs, None))) {
-                if al_truthy(&(fields_allowed(fs, None, None))) {
+                if al_truthy(&(fields_allowed(fs, None, None, None))) {
                     (
                         (count_field(fs, "content-length", 0) == 0) &&
                         ((count_field(fs, "host", 0) == 0) && (count_field(fs, "te", 0) == 0))
@@ -905,10 +905,11 @@ pub mod acr_h3 {
         pub fields: Vec<(String, String)>,
         pub status: i64,
         pub body: String,
+        pub has_trailers: bool,
     }
 
-    pub fn make_h3parsed(code: i64, fields: Vec<(String, String)>, status: i64, body: String) -> H3Parsed {
-        H3Parsed { code, fields, status, body }
+    pub fn make_h3parsed(code: i64, fields: Vec<(String, String)>, status: i64, body: String, has_trailers: bool) -> H3Parsed {
+        H3Parsed { code, fields, status, body, has_trailers }
     }
 
     /// Bound work on frames that make no progress on headers or body bytes.
@@ -995,7 +996,8 @@ pub mod acr_h3 {
                 (if (st == -2) { -1 } else { 0 }),
                 fs,
                 st,
-                (if (st < 0) { "" } else { strbuf_to_str(body) })
+                (if (st < 0) { "" } else { strbuf_to_str(body) }),
+                trailers
             )
         } else {
             let size = wire.len();
@@ -1009,9 +1011,9 @@ pub mod acr_h3 {
             let err = message_frame_error(ft, (if al_truthy(&(len_ok)) { (n <= al_wrap((size - p))) } else { None }), response);
             let end = (if (err == 0) { al_wrap((p + n)) } else { p });
             if (err > 0) {
-                make_h3parsed(err, None, -1, "")
+                make_h3parsed(err, None, -1, "", None)
             } else if (rem < 0) {
-                make_h3parsed(0, None, -1, "")
+                make_h3parsed(0, None, -1, "", None)
             } else if (st < 0) {
                 message_loop(wire, end, rem, interim, response, decode, None, st, body, None)
             } else if (ft == 0) {
@@ -1028,7 +1030,7 @@ pub mod acr_h3 {
                     let fields = head(dec);
                     let status = (if al_truthy(&(tail(dec))) { -2 } else { message_status(fields, response) });
                     if ((status == 1) && (interim >= interim_limit())) {
-                        make_h3parsed(0, None, -1, "")
+                        make_h3parsed(0, None, -1, "", None)
                     } else {
                         message_loop(wire, end, rem, (if (status == 1) { al_wrap((interim + 1)) } else { interim }), response, decode, (if ((status < 0) || (status == 1)) { None } else { fields }), status, body, None)
                     }
@@ -1068,7 +1070,7 @@ pub mod acr_h3 {
         }
     }
 
-    /// Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+    /// Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
     // local
     fn parsed_response(p: H3Parsed, head_2: bool) -> Option<H3Response> {
         let fs = h3parsed_fields(p);
@@ -1076,7 +1078,7 @@ pub mod acr_h3 {
         let st = h3parsed_status(p);
         let no_content = (if al_truthy(&(head_2)) { head_2 } else { ((st == 204) || (st == 304)) });
         if (fs.is_none() ||
-            (al_truthy(&(no_content)) && (body.len() > 0)) ||
+            (al_truthy(&(no_content)) && ((body.len() > 0) || al_truthy(&(h3parsed_has_trailers(p))))) ||
             (!(al_truthy(&(length_ok(fs, body.len(), (!al_truthy(&(no_content))))))))) {
             None
         } else {
@@ -2444,7 +2446,7 @@ pub mod acr_h3 {
         } } else { read_request(c, sid, owner, None, 0, 0, deadline) }) });
         let wire = h3body_wire(rd);
         let parsed = if wire.is_none() {
-            make_h3parsed(0, None, -1, "")
+            make_h3parsed(0, None, -1, "", None)
         } else {
             parse_message_opt(wire, sid, owner, None, qpack_on, deadline)
         };
@@ -3644,7 +3646,7 @@ pub mod acr_h3 {
         let parsed = if al_eq(tag, sym("ok")) {
             parse_message_opt(rr.1, sid, h3client_ctl(cl), true, qon, deadline)
         } else {
-            make_h3parsed(0, None, -1, "")
+            make_h3parsed(0, None, -1, "", None)
         };
         let code = h3parsed_code(parsed);
         let pr = parsed_response(parsed, head_2);
