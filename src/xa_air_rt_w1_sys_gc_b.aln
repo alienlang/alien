@@ -301,7 +301,9 @@
                         (>= (and fhd 4294967295) 64))
                   (set! maj_req 1)))))))
       (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)))
-    (list (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p)))))
+    (list
+      (xa-air-rt-gc-form 9 nil nil)
+      (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p)))))
 
 ;; Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
 (def- xa-air-rt-w1s-rt-gc-run-path-a-form ()
@@ -360,7 +362,7 @@
              (call-void "rt_w1s_fut_weak_sweep" tc ns ne os oe 0)
              (tc-store remset-count 0)
              (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1))
-             (tc-store gc-bytes-live (- new_ob os))
+             ,(xa-air-rt-gc-form 2 '(- new_ob os) t)
              (if (and (!= alt_s 0) (== (and alt_s 1) 0) (!= alt_s os) (u> alt_e alt_s))
                (progn
                  (if (u> (- alt_e alt_s) nsz)
@@ -557,6 +559,7 @@
                (set! s_cur (if (u> sd 2147483648) 2147483648 sd))))
            (tc-store semi-size s_cur)
            (tc-store gc-bytes-live live_o)
+           ,@(xa-air-rt-gc-form 3 nil nil)
            (if (u< live_t (load i64 (i64->ptr (+ tc 73800)) 0))
              (store i64 (i64->ptr (+ tc 73800)) 0 live_t))))
        (tc-store remset-count 0)
