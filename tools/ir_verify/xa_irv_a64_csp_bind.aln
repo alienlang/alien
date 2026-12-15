@@ -857,8 +857,9 @@
       ((or (null li) (and taken fall)) st)
       ((and (or (and (eq op 'cbz) taken) (and (eq op 'cbnz) fall)) (fixnump (xav-i1 li)))
        (let* ((r (xav-i1 li))
-              (s1 (xav-a64-csp-refine-const st r 0 ax bid2 (xav-a64-csp-edge-blk-p v cfg b))))
-         (xav-a64-csp-refine-and-bm-zero s1 v ps (fx- pe 2) r 0 gcs)))
+              (s1 (xav-a64-csp-refine-const st r 0 ax bid2 (xav-a64-csp-edge-blk-p v cfg b)))
+              (s2 (xav-a64-csp-refine-tag0 s1 r gcs)))
+         (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-and-bm-zero s2 v ps (fx- pe 2) r 0 gcs) r)))
       ((and (eq op 'bcond) (fx> (fx- pe 1) ps))
        (let ((prev (at v (fx- pe 2))) (cc (xav-i1 li)))
          (cond
@@ -867,10 +868,13 @@
             (let* ((r (xav-i1 prev))
                    (k (xav-i2 prev))
                    (s1 (xav-a64-csp-refine-const st r k ax bid2 (xav-a64-csp-edge-blk-p v cfg b))))
-              (if (fx= k 0) (xav-a64-csp-refine-and-bm-zero s1 v ps (fx- pe 3) r 0 gcs) s1)))
+              (if (fx= k 0)
+                (xav-a64-csp-refine-tmap-zero
+                  (xav-a64-csp-refine-and-bm-zero (xav-a64-csp-refine-tag0 s1 r gcs) v ps (fx- pe 3) r 0 gcs) r)
+                s1)))
            ((and (eq (car prev) 'tst-bm) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0) (equal (xav-i3 prev) 2)
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))
-            (xav-a64-csp-refine-tag0-pair st v ps (fx- pe 2) (xav-i1 prev) gcs))
+            (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-tag0-pair st v ps (fx- pe 2) (xav-i1 prev) gcs) (xav-i1 prev)))
            (t st))))
       (t st))))
 
@@ -1386,20 +1390,13 @@
          (or (and (equal op "l.shl") (fx>= (nth 1 (nth 1 args)) 3))
              (and (equal op "l.and") (fx= (fxand (nth 1 (nth 1 args)) 7) 0))))))
 
-;; Propagate tag-000 (`b1`) through pure integer arithmetic and block parameters (phis whose non-self incoming args are
-;; all tag-000) in `af`, `rounds` sweeps.
+;; Propagate tag-000 (`tag0`) through pure integer arithmetic, `l.fix.word` of proven tag-000 operands, and block
+;; parameters (phis whose non-self incoming args are all tag-000 or proven tag-000 on a guarded `br` edge), up to `rounds`.
 (def- xav-a64-csp-tag0-prop ((af vec) (eqv map) (m map) (rounds i64)) -> map
-  (let ((pm (xav-a64-csp-in-edges-map (at af 7) 0 (at af 6) (map))))
+  (let ((pm (xav-a64-csp-in-edges-tag0 af eqv (xav-a64-csp-af-defs af) 0 (at af 6) (map))))
     (xav-a64-csp-tag0-prop-loop af eqv pm m rounds)))
 
-;; Build map `target-bid -> list of incoming edge-arg lists` in O(nb + E).
-(def- xav-a64-csp-in-edges-map ((succs vec) (u i64) (nb i64) (pm map)) -> map
-  (if (fx>= u nb)
-    pm
-    (xav-a64-csp-in-edges-map succs (fx+ u 1) nb
-      (xav-list-fold (lambda ((m map) e) -> map (put m (car e) (cons (cdr e) (get-or m (car e) nil)))) pm (at succs u)))))
-
-;; Sweep loop of xav-a64-csp-tag0-prop with prebuilt incoming-edge map `pm`.
+;; Sweep loop of xav-a64-csp-tag0-prop with prebuilt branch-guarded incoming-edge map `pm`.
 (def- xav-a64-csp-tag0-prop-loop ((af vec) (eqv map) (pm map) (m map) (rounds i64)) -> map
   (if (fx<= rounds 0)
     m
@@ -1413,11 +1410,11 @@
                      acc (at b 3)))
                  m (at af 1)))
            (m2 (xav-a64-csp-tag0-phis af eqv pm m1 1 (at af 6))))
-      (xav-a64-csp-tag0-prop-loop af eqv pm m2 (fx- rounds 1)))))
+      (if (fx= (map-len m2) (map-len m)) m2 (xav-a64-csp-tag0-prop-loop af eqv pm m2 (fx- rounds 1))))))
 
 ;; Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
 ;; caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
-;; `m` as `tag0`.
+;; `m` (or by their branch edge guard) as `tag0`.
 (def- xav-a64-csp-tag0-phis ((af vec) (eqv map) (pm map) (m map) (bi i64) (nb i64)) -> map
   (if (fx>= bi nb)
     m
@@ -1427,8 +1424,8 @@
         (if (or (null ps) (null ies)) m (xav-a64-csp-tag0-blk-phis eqv ies m ps 0))
         (fx+ bi 1) nb))))
 
-;; Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
-;; when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
+;; Check each block parameter at index `pi` against incoming `(edge-tag0-root . edge-args)` entries `ies` and mark its
+;; canonical root as `tag0` when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
 (def- xav-a64-csp-tag0-blk-phis ((eqv map) (ies list) (m map) (ps list) (pi i64)) -> map
   (if (null ps)
     m
@@ -1436,14 +1433,17 @@
            (m1 (if (eq (get-or m pnm nil) 'tag0)
                  m
                  (let ((st (xav-list-fold
-                             (lambda (acc as) -> any
+                             (lambda (acc ie) -> any
                                (if (not (car acc))
                                  acc
-                                 (let* ((a (if (and (pairp as) (fx< pi (xav-list-len as))) (nth pi as) nil))
+                                 (let* ((gt0 (car ie))
+                                        (as (cdr ie))
+                                        (a (if (and (pairp as) (fx< pi (xav-list-len as))) (nth pi as) nil))
                                         (ar (if (symbolp a) (xav-a64-csp-root eqv (str a) 16) "")))
                                    (cond
                                      ((and (symbolp a) (equal ar pnm)) acc)
-                                     ((xav-a64-csp-arg-tag0-p a eqv m) (cons t t))
+                                     ((or (xav-a64-csp-arg-tag0-p a eqv m)
+                                          (and (stringp gt0) (symbolp a) (equal ar gt0))) (cons t t))
                                      (t (cons nil nil))))))
                              (cons t nil) ies)))
                    (if (and (car st) (cdr st)) (put m pnm 'tag0) m)))))
@@ -1461,6 +1461,7 @@
   (let ((op (nth 1 pi)) (args (nth 2 pi)))
     (cond
       ((xav-a64-csp-air-tag0-p pi) t)
+      ((and (equal op "l.fix.word") (pairp args) (null (cdr args))) (xav-a64-csp-arg-tag0-p (nth 0 args) eqv m))
       ((and (equal op "l.select") (pairp args) (fx= (xav-list-len args) 3))
        (and (xav-a64-csp-arg-tag0-p (nth 1 args) eqv m) (xav-a64-csp-arg-tag0-p (nth 2 args) eqv m)))
       ((not (and (pairp args) (fx= (xav-list-len args) 2))) nil)

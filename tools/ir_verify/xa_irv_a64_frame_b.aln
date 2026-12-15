@@ -1683,7 +1683,7 @@
         (if (and (stringp nm) (xav-a64-gc-facts-fix-p fs)) (put acc nm t) acc)))))
 
 ;; Scan instructions of one block to add proven-fixnum SSA destinations into `acc` (consulting GFP `cand` for calls).
-(def- xav-a64-gc-fn-fix-vars-insts (insts (cand xai-str-int-map) (acc xai-str-set)) -> xai-str-set
+(def- xav-a64-gc-fn-fix-vars-insts (insts (cand xai-str-int-map) (defs map) (acc xai-str-set)) -> xai-str-set
   (if (not (pairp insts))
     acc
     (let* ((it (car insts))
@@ -1705,11 +1705,11 @@
                                      (and (or (equal rop "h.refine") (equal rop "l.copy") (equal rop "h.copy"))
                                           (pairp (cdr rhs))
                                           (let ((sn (xav-air-id (nth 1 rhs)))) (and (stringp sn) (has acc sn))))
-                                     (xav-a64-gc-lsel-fix-p dst rhs acc)
+                                     (xav-a64-gc-lsel-fix-p dst rhs acc defs)
                                      (xav-a64-gc-inst-has-fix-fact-p (cdr (cdr (cdr it)))))))
                      (if (and (stringp dnm) is-fx) (put acc dnm t) acc))))
                acc)))
-      (xav-a64-gc-fn-fix-vars-insts (cdr insts) cand acc1))))
+      (xav-a64-gc-fn-fix-vars-insts (cdr insts) cand defs acc1))))
 
 ;; Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params and instructions, one pass).
 (def- xav-a64-gc-fn-fix-vars-blks-raw (blks (cand xai-str-int-map) (acc xai-str-set)) -> xai-str-set
@@ -1717,8 +1717,9 @@
     acc
     (let ((b (car blks)))
       (if (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4))
-        (let ((a1 (xav-a64-gc-fn-fix-vars-params (nth 2 b) acc)))
-          (xav-a64-gc-fn-fix-vars-blks-raw (cdr blks) cand (xav-a64-gc-fn-fix-vars-insts (cdr (cdr (cdr b))) cand a1)))
+        (let ((a1 (xav-a64-gc-fn-fix-vars-params (nth 2 b) acc)) (body (cdr (cdr (cdr b)))))
+          (xav-a64-gc-fn-fix-vars-blks-raw (cdr blks) cand
+            (xav-a64-gc-fn-fix-vars-insts body cand (xav-a64-gc-blk-defs body (map)) a1)))
         (xav-a64-gc-fn-fix-vars-blks-raw (cdr blks) cand acc)))))
 
 ;; Iterate instruction + non-entry non-handler block-parameter fixnum closure to fixpoint (bounded by `rem` rounds).
@@ -2630,7 +2631,7 @@
                   (is-fx (or (if (eq op 'and-bm0) (xav-a64-gc-bm0-fix-p ir is) (xav-a64-gc-andbm-fix-p ir is))
                              (and (eq op 'and-bm0) (xav-a64-gc-reg-pfix-p rn pfix))))
                   (fm (if (and is-t7 (fx>= rn 0) (fx< rn 31))
-                        (xav-a64-gc-andbm-t7-mask rd rn om (if (fx= rd rn) (xav-a64-gc-expand-copies (map-keys om) om (xav-bit rn) (xav-bit rn)) 0)) 0))
+                        (xav-a64-gc-andbm-t7-mask rd rn om (xav-a64-gc-expand-copies (map-keys om) om (xav-bit rn) (xav-bit rn))) 0))
                   (s1 (xav-a64-gc-upd-gpr st0 rd is-fx nil is-fx nil nil fm (if (not (fx= fm 0)) rd -2))))
              (xav-a64-gc-andbm-slot-om s1 om is-t7 rd rn fm)))))
       ((eq op 'ubfm)
@@ -2738,11 +2739,10 @@
               (fm (if (and (not (fx= (at st0 12) 0)) (fx= r (at st0 13))) (at st0 12) (get om (fx+ 700 r))))
               (om1 (xav-a64-gc-cmp-slot-om (del (del om 131) 640) op r 0)))
          (values t (xav-a64-gc-mk (at st0 0) (at st0 1) (at st0 2) (at st0 3) rr nfx am vn (at st0 8) cs (at st0 10) (at st0 11) fm -1 pf om1) "")))
-      ((and (or (eq op 'cmp-i) (eq op 'cmn-i)) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
-            (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 26) (fx= (fxand (xav-i2 ins) 7) 0))
+      ((not (fx= (xav-a64-gc-cmp-fxm op ins pf) 0))
        (let ((om1 (xav-a64-gc-cmp-slot-om (xav-a64-gc-fxv-flag-om ins (xav-a64-gc-mv-flag-om ins om) pf) op (xav-i1 ins) (xav-i2 ins))))
          (values t (xav-a64-gc-mk (at st0 0) (at st0 1) (at st0 2) (at st0 3) rr nfx am vn (at st0 8) cs (at st0 10) (at st0 11)
-                     (xav-bit (xav-i1 ins)) -1 pf om1) "")))
+                     (xav-a64-gc-cmp-fxm op ins pf) -1 pf om1) "")))
       ((and (eq op 'ccmp-i) (not (fx= (at st0 12) 0))
             (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) 15) (stringp (xav-i4 ins))
             (let ((ci (at st0 13)) (cc (xav-i4 ins)))

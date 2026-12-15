@@ -1527,12 +1527,33 @@
   (or (and (pairp a) (equal (xav-air-id (car a)) "i") (pairp (cdr a)) (equal (nth 1 a) 0))
       (let ((sn (xav-air-id a))) (and (stringp sn) (has acc sn)))))
 
-;; True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose two value arms are both proven fixnums.
-(def xav-a64-gc-lsel-fix-p (dst rhs (acc xai-str-set)) -> bool
+;; True when `l.select` arm `a` is guaranteed tag-000 assuming SSA var `gv` (if non-nil) is tag-000, unfolding nested
+;; `l.select` definitions in `defs` up to `fuel` levels.
+(def- xav-a64-gc-lsel-arm-fix-if-p (a gv (defs map) (acc xai-str-set) (fuel i64)) -> bool
+  (cond
+    ((xav-a64-gc-lsel-arm-fix-p a acc) t)
+    ((and (stringp gv) (equal (xav-air-id a) gv)) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((sn (xav-air-id a))
+            (d (if (stringp sn) (get-or defs sn nil) nil)))
+       (and (pairp d) (equal (xav-air-id (car d)) "l.select") (fx= (xav-list-len d) 4)
+            (xav-a64-gc-lsel-arm-fix-if-p (nth 2 d) gv defs acc (fx- fuel 1))
+            (xav-a64-gc-lsel-arm-fix-if-p (nth 3 d) gv defs acc (fx- fuel 1)))))))
+
+;; True when `dst = rhs` is a `val`-typed `(l.select cond t-val f-val)` whose result is proven tag-000 (both arms in
+;; `acc`, or `cond` tests `(V & 7) == 0` / `!= 0` and the guarded arm yields only `V` or fixnums while the other is in `acc`).
+(def xav-a64-gc-lsel-fix-p (dst rhs (acc xai-str-set) (defs map)) -> bool
   (and (pairp dst) (pairp (cdr dst)) (equal (xav-air-id (nth 1 dst)) "val")
        (pairp rhs) (equal (xav-air-id (car rhs)) "l.select") (fx= (xav-list-len rhs) 4)
-       (xav-a64-gc-lsel-arm-fix-p (nth 2 rhs) acc)
-       (xav-a64-gc-lsel-arm-fix-p (nth 3 rhs) acc)))
+       (let ((a1 (nth 2 rhs)) (a2 (nth 3 rhs)) (cn (xav-air-id (nth 1 rhs))))
+         (or (and (xav-a64-gc-lsel-arm-fix-p a1 acc) (xav-a64-gc-lsel-arm-fix-p a2 acc))
+             (and (stringp cn) (xav-a64-gc-lsel-arm-fix-p a2 acc)
+                  (let ((gv (xav-a64-gc-match-fix-guard defs cn "l.eq")))
+                    (and (stringp gv) (xav-a64-gc-lsel-arm-fix-if-p a1 gv defs acc 8))))
+             (and (stringp cn) (xav-a64-gc-lsel-arm-fix-p a1 acc)
+                  (let ((gv (xav-a64-gc-match-fix-guard defs cn "l.ne")))
+                    (and (stringp gv) (xav-a64-gc-lsel-arm-fix-if-p a2 gv defs acc 8))))))))
 
 ;; True when any block in AIR-L block list `blks` carries a `(attrs ... handler ...)` clause.
 (def- xav-a64-gc-any-handler-p (blks) -> bool
@@ -1618,7 +1639,7 @@
               nil)))))))
 
 ;; Collect `dnm -> rhs` map over non-terminator instructions of block body `insts`.
-(def- xav-a64-gc-blk-defs (insts (m map)) -> map
+(def xav-a64-gc-blk-defs (insts (m map)) -> map
   (if (or (not (pairp insts)) (null (cdr insts)))
     m
     (let* ((it (car insts))
