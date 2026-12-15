@@ -3675,6 +3675,7 @@ private fun xavA64GcFnFixVarsInsts(insts: Any?, cand: XaiStrIntMap, acc: XaiStrS
                                 val sn = xavAirId(nth(1L, rhs))
                                 (stringp(sn) && acc.containsKey(sn))
                             }) ||
+                        (xavA64GcLselFixP(dst, rhs, acc)) != null ||
                         xavA64GcInstHasFixFactP(it.second.second.second))
                     if (stringp(dnm) && isFx != null) {
                         (acc + (dnm to true))
@@ -3724,9 +3725,9 @@ private fun xavA64GcFnFixVarsFp(blks: Any?, cand: XaiStrIntMap, jmap: Map<Any?, 
     }
 }
 
-// Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+// Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 private fun xavA64GcFnFixVarsBlks(blks: Any?, cand: XaiStrIntMap, acc: XaiStrSet): XaiStrSet {
-    val a1 = xavA64GcFnFixVarsBlksRaw(blks, cand, acc)
+    val a1 = xavA64GcFnFixVarsBlksRaw(blks, cand, xavA64GcEntryFixGuards(blks, acc))
     if (!(xavA64GcAnyNonentryBparamsP(blks, null))) {
         val a2 = xavA64GcFnFixVarsBlksRaw(blks, cand, a1)
         if (a2.size == a1.size) {
@@ -5460,44 +5461,22 @@ private fun xavA64GcStepGpr(ins: List<Any?>, st0: List<Any?>): List<Any?> {
     val pfix = st0[14]
     val om = st0[15]
     when {
-        op == "movz" -> {
+        (op == "movz" || op == "movn") -> {
             val rd = xavI1(ins)
             val imm = xavI2(ins)
             val sh = xavI3(ins)
-            if (!(fixnump(rd) != null && fixnump(imm) != null && fixnump(sh) != null)) {
+            if (!(fixnump(rd) != null && fixnump(imm) != null && fixnump(sh) != null && sh >= 0L && sh <= 3L)) {
                 return st0
             } else {
-                val v = imm shl (sh * 16L)
-                val fx0 = (v and 7L) == 0L
+                val v = xavA64MovwK48(op, imm, sh)
+                val fx0 = if (op == "movz") (sh > 0L || (imm and 7L) == 0L) else (sh == 0L && (imm and 7L) == 7L)
+                val tagP = (fx0 != null || (fixnump(v) != null && xavA64GcConstTagP(v)))
                 val keepCi = (!(rd == st0[13]) && (st0[12] and xavBit(rd)) == 0L)
                 return xavA64GcUpdGpr(
                     st0,
                     rd,
-                    xavA64GcConstTagP(v),
-                    !(fx0 != null),
-                    fx0,
-                    null,
-                    v,
-                    if (keepCi != null) st0[12] else 0L,
-                    if (keepCi != null) st0[13] else -2L
-                )
-            }
-        }
-        op == "movn" -> {
-            val rd = xavI1(ins)
-            val imm = xavI2(ins)
-            val sh = xavI3(ins)
-            if (!(fixnump(rd) != null && fixnump(imm) != null && fixnump(sh) != null)) {
-                return st0
-            } else {
-                val v = (imm shl (sh * 16L)) xor -1L
-                val fx0 = (v and 7L) == 0L
-                val keepCi = (!(rd == st0[13]) && (st0[12] and xavBit(rd)) == 0L)
-                return xavA64GcUpdGpr(
-                    st0,
-                    rd,
-                    xavA64GcConstTagP(v),
-                    !(fx0 != null),
+                    tagP,
+                    (tagP != null && !(fx0 != null)),
                     fx0,
                     null,
                     v,
@@ -5510,18 +5489,30 @@ private fun xavA64GcStepGpr(ins: List<Any?>, st0: List<Any?>): List<Any?> {
             val rd = xavI1(ins)
             val imm = xavI2(ins)
             val sh0 = xavI3(ins)
-            if (!(fixnump(rd) != null && fixnump(imm) != null && fixnump(sh0) != null)) {
+            if (!(fixnump(rd) != null && fixnump(imm) != null && fixnump(sh0) != null && sh0 >= 0L && sh0 <= 3L)) {
                 return st0
             } else {
-                val sh = sh0 * 16L
-                val v = if (cs.containsKey(rd)) (cs[rd] and ((65535L shl sh) xor -1L)) or (imm shl sh) else null
-                val fx0 = (fixnump(v) != null && (v and 7L) == 0L)
+                val v = if (cs.containsKey(rd)) xavA64MovkK48(cs[rd], imm, sh0) else null
+                val fx0 = run {
+                    when {
+                        fixnump(v) != null -> {
+                            (v and 7L) == 0L
+                        }
+                        sh0 > 0L -> {
+                            xavA64GcRegPfixP(rd, pfix)
+                        }
+                        else -> {
+                            null
+                        }
+                    }
+                }
+                val tagP = (fx0 != null || (fixnump(v) != null && xavA64GcConstTagP(v)))
                 val keepCi = (!(rd == st0[13]) && (st0[12] and xavBit(rd)) == 0L)
                 return xavA64GcUpdGpr(
                     st0,
                     rd,
-                    (fixnump(v) != null && xavA64GcConstTagP(v)),
-                    (fixnump(v) != null && !(fx0 != null)),
+                    tagP,
+                    (tagP != null && !(fx0 != null)),
                     fx0,
                     null,
                     v,

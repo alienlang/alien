@@ -5675,13 +5675,14 @@ func xaAirM4bOptLFnPre(fn0 any) any {
 			}
 		}()
 		if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) {
-			return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(func() any { if alTruthy(cyc) { return xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2)) }; return xaAirOptLO2Pre(f2) }()))
+			f4 := xaAirOptLO2PostPre(xaAirOptLO2Pre(f2))
+			return xaAirOptLCseImm64Fn(func() any { if alTruthy(cyc) { return xaAirOptLHoistImm64Fn(f4) }; return f4 }())
 		} else if alTruthy(cyc) {
-			return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+			return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
 		} else {
 			f2p := func() any { if (alEq(f2, f00) && ((pm & 40) == 0)) { return f2 }; return xaAirOptLO2Pre(f2) }()
 			f2b := func() any { if (alEq(f2p, f00) && ((pm & 8) == 0)) { return f2p }; return xaAirOptBwFn(f2p) }()
-			return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(f2b))
+			return xaAirOptLCseImm64Fn(xaAirOptLO2PostPre(f2b))
 		}
 	}
 }

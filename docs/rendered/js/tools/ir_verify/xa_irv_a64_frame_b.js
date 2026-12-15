@@ -3432,7 +3432,7 @@ function xavA64GcFnFixVarsInsts(insts, cand, acc) {
                               )
                               : null
                           ),
-                          () => xavA64GcInstHasFixFactP(tail(tail(tail(it))))
+                          () => al_or(xavA64GcLselFixP(dst, rhs, acc), () => xavA64GcInstHasFixFactP(tail(tail(tail(it)))))
                         )
                     )
                 )
@@ -3484,11 +3484,11 @@ function xavA64GcFnFixVarsFp(blks, cand, jmap, bad, acc, rem) {
   }
 }
 
-/** Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis. */
+/** Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis. */
 // local
 /** @param {XaiStrIntMap} cand @param {XaiStrSet} acc @returns {XaiStrSet} */
 function xavA64GcFnFixVarsBlks(blks, cand, acc) {
-  const a1 = xavA64GcFnFixVarsBlksRaw(blks, cand, acc);
+  const a1 = xavA64GcFnFixVarsBlksRaw(blks, cand, xavA64GcEntryFixGuards(blks, acc));
   if ((!(al_truthy(xavA64GcAnyNonentryBparamsP(blks, null))))) {
     const a2 = xavA64GcFnFixVarsBlksRaw(blks, cand, a1);
     if ((al_len(a2) === al_len(a1))) {
@@ -5201,46 +5201,43 @@ function xavA64GcStepGpr(ins, st0) {
   const cs = al_at(st0, 9n);
   const pfix = al_at(st0, 14n);
   const om = al_at(st0, 15n);
-  if (al_eq(op, sym("movz"))) {
+  if ((al_eq(op, sym("movz")) || al_eq(op, sym("movn")))) {
     const rd = xavI1(ins);
     const imm = xavI2(ins);
     const sh = xavI3(ins);
-    if ((!(al_truthy(fixnump(rd)) && al_truthy(fixnump(imm)) && al_truthy(fixnump(sh))))) {
+    if ((!(al_truthy(fixnump(rd)) &&
+      al_truthy(fixnump(imm)) &&
+      al_truthy(fixnump(sh)) &&
+      (sh >= 0n) &&
+      (sh <= 3n)))) {
       return st0;
     } else {
-      const v = al_wrap((imm << (al_wrap((sh * 16n)) & 63n)));
-      const fx0 = al_bool(((v & 7n) === 0n));
+      const v = xavA64MovwK48(op, imm, sh);
+      const fx0 = (
+        al_eq(op, sym("movz"))
+          ? (al_bool((sh > 0n)) || al_bool(((imm & 7n) === 0n)))
+          : (al_bool((sh === 0n)) && al_bool(((imm & 7n) === 7n)))
+      );
+      const tagP = (al_truthy(fx0) ? fx0 : (al_truthy(fixnump(v)) ? xavA64GcConstTagP(v) : null));
       const keepCi = (al_bool((!(rd === al_at(st0, 13n)))) && al_bool(((al_at(st0, 12n) & xavBit(rd)) === 0n)));
-      return xavA64GcUpdGpr(st0, rd, xavA64GcConstTagP(v), al_bool((!al_truthy(fx0))), fx0, null, v, (al_truthy(keepCi) ? al_at(st0, 12n) : 0n), (al_truthy(keepCi) ? al_at(st0, 13n) : -2n));
-    }
-  } else if (al_eq(op, sym("movn"))) {
-    const rd = xavI1(ins);
-    const imm = xavI2(ins);
-    const sh = xavI3(ins);
-    if ((!(al_truthy(fixnump(rd)) && al_truthy(fixnump(imm)) && al_truthy(fixnump(sh))))) {
-      return st0;
-    } else {
-      const v = (al_wrap((imm << (al_wrap((sh * 16n)) & 63n))) ^ -1n);
-      const fx0 = al_bool(((v & 7n) === 0n));
-      const keepCi = (al_bool((!(rd === al_at(st0, 13n)))) && al_bool(((al_at(st0, 12n) & xavBit(rd)) === 0n)));
-      return xavA64GcUpdGpr(st0, rd, xavA64GcConstTagP(v), al_bool((!al_truthy(fx0))), fx0, null, v, (al_truthy(keepCi) ? al_at(st0, 12n) : 0n), (al_truthy(keepCi) ? al_at(st0, 13n) : -2n));
+      return xavA64GcUpdGpr(st0, rd, tagP, (al_truthy(tagP) ? al_bool((!al_truthy(fx0))) : null), fx0, null, v, (al_truthy(keepCi) ? al_at(st0, 12n) : 0n), (al_truthy(keepCi) ? al_at(st0, 13n) : -2n));
     }
   } else if (al_eq(op, sym("movk"))) {
     const rd = xavI1(ins);
     const imm = xavI2(ins);
     const sh0 = xavI3(ins);
-    if ((!(al_truthy(fixnump(rd)) && al_truthy(fixnump(imm)) && al_truthy(fixnump(sh0))))) {
+    if ((!(al_truthy(fixnump(rd)) &&
+      al_truthy(fixnump(imm)) &&
+      al_truthy(fixnump(sh0)) &&
+      (sh0 >= 0n) &&
+      (sh0 <= 3n)))) {
       return st0;
     } else {
-      const sh = al_wrap((sh0 * 16n));
-      const v = (
-        cs.has(rd)
-          ? (((cs.get(rd) ?? null) & (al_wrap((65535n << (sh & 63n))) ^ -1n)) | al_wrap((imm << (sh & 63n))))
-          : null
-      );
-      const fx0 = (al_truthy(fixnump(v)) ? al_bool(((v & 7n) === 0n)) : null);
+      const v = (cs.has(rd) ? xavA64MovkK48((cs.get(rd) ?? null), imm, sh0) : null);
+      const fx0 = (al_truthy(fixnump(v)) ? al_bool(((v & 7n) === 0n)) : ((sh0 > 0n) ? xavA64GcRegPfixP(rd, pfix) : null));
+      const tagP = (al_truthy(fx0) ? fx0 : (al_truthy(fixnump(v)) ? xavA64GcConstTagP(v) : null));
       const keepCi = (al_bool((!(rd === al_at(st0, 13n)))) && al_bool(((al_at(st0, 12n) & xavBit(rd)) === 0n)));
-      return xavA64GcUpdGpr(st0, rd, (al_truthy(fixnump(v)) ? xavA64GcConstTagP(v) : null), (al_truthy(fixnump(v)) ? al_bool((!al_truthy(fx0))) : null), fx0, null, v, (al_truthy(keepCi) ? al_at(st0, 12n) : 0n), (al_truthy(keepCi) ? al_at(st0, 13n) : -2n));
+      return xavA64GcUpdGpr(st0, rd, tagP, (al_truthy(tagP) ? al_bool((!al_truthy(fx0))) : null), fx0, null, v, (al_truthy(keepCi) ? al_at(st0, 12n) : 0n), (al_truthy(keepCi) ? al_at(st0, 13n) : -2n));
     }
   } else if (al_eq(op, sym("mov-rr"))) {
     const rd = xavI1(ins);

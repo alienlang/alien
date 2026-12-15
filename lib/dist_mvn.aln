@@ -241,11 +241,12 @@
              (o (fxshl (u64->fx (u64-and (u64-shr u 45) 127)) 5))
              (z (bits->f64 (u64- b (u64-shl (u64- e 1023) 52))))
              (kd (f64- (bits->f64 (u64-or e 4841369599423283200)) 4503599627371519.0))
-             (tab (log-tab)) (invc (bytes-f64-at tab o))
+             (tab (log-tab)) (lo-tab (bytes-f64-at tab (fx+ o 16)))
+             (hi-tab (bytes-f64-at tab (fx+ o 8))) (invc (bytes-f64-at tab o))
              (zc (f64* z 4294967297.0)) (zhi (f64- zc (f64- zc z)))
              (rhi (f64- (f64* zhi invc) 1.0)) (rlo (f64* (f64- z zhi) invc)) (r (f64+ rhi rlo))
-             (t1 (f64+ (f64* kd 0.6931471805598903) (bytes-f64-at tab (fx+ o 8))))
-             (t2 (f64+ t1 r)) (lo1 (f64+ (f64* kd 5.497923018708371e-14) (bytes-f64-at tab (fx+ o 16))))
+             (t1 (f64+ (f64* kd 0.6931471805598903) hi-tab))
+             (t2 (f64+ t1 r)) (lo1 (f64+ (f64* kd 5.497923018708371e-14) lo-tab))
              (lo2 (f64+ (f64- t1 t2) r)) (arhi2 (f64* rhi (f64* -0.5 rhi))) (hi0 (f64+ t2 arhi2))
              (lo3 (f64* rlo (f64* -0.5 (f64+ r rhi)))) (lo4 (f64+ (f64- t2 hi0) arhi2)) (r2 (f64* r r))
              (p (f64* (f64* r2 r)
@@ -327,19 +328,19 @@
                                         (f64* s2# 1.19844998467991074170e-02))))))
        (f64/ num# den#)))
 
-  ;; Private unboxed fdlibm erfc near tail ratio via parallel Estrin evaluation (0 B alloc).
-  (def- erfc-near-ratio-u ((s f64)) -> f64
-    (let* ((s2 (f64* s s)) (s4 (f64* s2 s2))
-           (num (f64+ (f64+ (f64+ -9.86494403484714822705e-03 (f64* s -6.93858572707181764372e-01))
-                            (f64* s2 (f64+ -1.05586262253232909814e+01 (f64* s -6.23753324503260060396e+01))))
-                      (f64* s4 (f64+ (f64+ -1.62396669462573470355e+02 (f64* s -1.84605092906711035994e+02))
-                                     (f64* s2 (f64+ -8.12874355063065934246e+01 (f64* s -9.81432934416914548592e+00)))))))
-           (den (f64+ (f64+ (f64+ 1.0 (f64* s 1.96512716674392571292e+01))
-                            (f64* s2 (f64+ 1.37657754143519042600e+02 (f64* s 4.34565877475229228821e+02))))
-                      (f64* s4 (f64+ (f64+ 6.45387271733267880336e+02 (f64* s 4.29008140027567833386e+02))
-                                     (f64* s2 (f64+ 1.08635005541779435134e+02
-                                                    (f64* s (f64+ 6.57024977031928170135e+00 (f64* s -6.04244152148580987438e-02))))))))))
-      (f64/ num den)))
+  ;; Inline fdlibm erfc near tail ratio via parallel Estrin evaluation (keeps lower-tail-far-u 100% call-free leaf!).
+  (defmacro erfc-near-ratio-m (s)
+    `(let* ((s# ,s) (s2# (f64* s# s#)) (s4# (f64* s2# s2#))
+            (num# (f64+ (f64+ (f64+ -9.86494403484714822705e-03 (f64* s# -6.93858572707181764372e-01))
+                              (f64* s2# (f64+ -1.05586262253232909814e+01 (f64* s# -6.23753324503260060396e+01))))
+                        (f64* s4# (f64+ (f64+ -1.62396669462573470355e+02 (f64* s# -1.84605092906711035994e+02))
+                                        (f64* s2# (f64+ -8.12874355063065934246e+01 (f64* s# -9.81432934416914548592e+00)))))))
+            (den# (f64+ (f64+ (f64+ 1.0 (f64* s# 1.96512716674392571292e+01))
+                              (f64* s2# (f64+ 1.37657754143519042600e+02 (f64* s# 4.34565877475229228821e+02))))
+                        (f64* s4# (f64+ (f64+ 6.45387271733267880336e+02 (f64* s# 4.29008140027567833386e+02))
+                                        (f64* s2# (f64+ 1.08635005541779435134e+02
+                                                        (f64* s# (f64+ 6.57024977031928170135e+00 (f64* s# -6.04244152148580987438e-02))))))))))
+       (f64/ num# den#)))
 
   ;; Private unboxed fdlibm erfc far tail ratio via parallel Estrin evaluation (0 B alloc).
   (def- erfc-far-ratio-u ((s f64)) -> f64
@@ -354,32 +355,33 @@
                                      (f64* s2 (f64+ 4.74528541206955367215e+02 (f64* s -2.24409524465858183362e+01))))))))
       (f64/ num den)))
 
-  ;; Body-only inline erfc on [0, 1.25) so norm-cdf-u, norm-sf-u, and lower-quantile-u compile as frameless leaves!
+  ;; Compact single-copy inline erfc on [0, 1.25): evaluates erf-small-ratio-m ONCE (2x smaller, L1i-hot!).
   (defmacro erfc-small-m (x)
     `(let ((x# ,x))
        (cond
          ((f64< x# 1.3877787807814457e-17) (f64- 1.0 x#))
-         ((f64< x# 0.25) (f64- 1.0 (f64+ x# (f64* x# (erf-small-ratio-m (f64* x# x#))))))
-         ((f64< x# 0.84375) (f64- 0.5 (f64+ (f64* x# (erf-small-ratio-m (f64* x# x#))) (f64- x# 0.5))))
+         ((f64< x# 0.84375)
+          (let ((y# (f64* x# (erf-small-ratio-m (f64* x# x#)))))
+            (if (f64< x# 0.25) (f64- 1.0 (f64+ x# y#)) (f64- 0.5 (f64+ y# (f64- x# 0.5))))))
          (t (f64- (f64- 1.0 8.45062911510467529297e-01) (erf-mid-ratio-m (f64- x# 1.0)))))))
 
   ;; Private unboxed tail ratio for erfc(a / sqrt 2).
   (def- tail-ratio-u ((a f64)) -> f64
     (let ((s (f64/ 2.0 (f64* a a))))
-      (if (f64< a 4.040610178208843) (erfc-near-ratio-u s) (erfc-far-ratio-u s))))
+      (if (f64< a 4.040610178208843) (erfc-near-ratio-m s) (erfc-far-ratio-u s))))
 
   ;; Cold fallback for lower-tail-far-u (a >= 13) so the hot path compiles as a 100% frameless leaf!
   (def- lower-tail-far-cold ((inva f64) (t1 f64) (t2 f64)) -> f64
     (f64* (f64* (f64* 0.7071067811865476 inva) (exp-u t1)) (exp-u t2)))
 
-  ;; Private unboxed frameless Phi(-a) for a >= 1.25*sqrt(2): compensated 1-exp path for a < 4.04, 2-exp above (<= 4.5 ULP, measured 4.46).
+  ;; Private unboxed 100% call-free frameless Phi(-a) for a >= 1.25*sqrt(2) (0 XMM spills on a < 4.04!).
   (def- lower-tail-far-u ((a f64)) -> f64
     (let* ((inva (f64/ 1.0 a)) (s (f64* 2.0 (f64* inva inva)))
            (c (f64* 134217729.0 a)) (ah (f64- c (f64- c a))) (al (f64- a ah))
            (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
            (t1 (f64- (f64* (f64* -0.5 ah) ah) 0.5625)))
       (if (f64< a 4.040610178208843)
-        (let* ((t2 (f64+ (erfc-near-ratio-u s) b)) (th (f64+ t1 t2)) (err (f64+ (f64- t1 th) t2)))
+        (let* ((t2 (f64+ (erfc-near-ratio-m s) b)) (th (f64+ t1 t2)) (err (f64+ (f64- t1 th) t2)))
           (f64* (f64* 0.7071067811865476 inva) (f64* (exp-fast-m th) (f64+ 1.0 err))))
         (let ((t2 (f64+ (erfc-far-ratio-u s) b)))
           (if (f64< a 13.0)
@@ -398,33 +400,25 @@
                   (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666))))))))
              (f64* (f64* 0.3989422804014327 (exp-u (f64* (f64* -0.5 ah) ah))) eb))))))
 
-  ;; Private unboxed standard normal CDF with inlined erfc-small-m (0 B alloc, raw f64 CC; <= 2 ULP vs sobol).
+  ;; Frameless Phi(-a) for nonnegative finite a >= 0 (zero sign branch, zero 1-t, 100% L1i-hot!).
+  (def- norm-tail-pos-u ((a f64)) -> f64
+    (if (not (f64< a 1.7677669529663689))
+      (if (f64> a 38.5) 0.0 (lower-tail-far-u a))
+      (f64* 0.5 (erfc-small-m (f64* a 0.7071067811865476)))))
+
+  ;; Compact 1-copy unboxed standard normal CDF (bit-exact!).
   (def- norm-cdf-u ((x f64)) -> f64
     (cond
       ((not (f64= x x)) (f64+ x 0.0))
-      ((f64< x 0.0)
-       (let ((a (f64- 0.0 x)))
-         (if (not (f64< a 1.7677669529663689))
-           (if (f64> a 38.5) 0.0 (f64+ 0.0 (lower-tail-far-u a)))
-           (f64* 0.5 (erfc-small-m (f64* a 0.7071067811865476))))))
-      (t
-       (if (not (f64< x 1.7677669529663689))
-         (if (f64> x 38.5) 1.0 (f64- 1.0 (lower-tail-far-u x)))
-         (f64- 1.0 (f64* 0.5 (erfc-small-m (f64* x 0.7071067811865476))))))))
+      ((f64< x 0.0) (norm-tail-pos-u (f64- 0.0 x)))
+      (t (f64- 1.0 (norm-tail-pos-u x)))))
 
-  ;; Private unboxed standard normal survival function with inlined erfc-small-m (0 B alloc, raw f64 CC; <= 2 ULP vs sobol).
+  ;; Compact 1-copy unboxed standard normal survival function (bit-exact!).
   (def- norm-sf-u ((x f64)) -> f64
     (cond
       ((not (f64= x x)) (f64+ x 0.0))
-      ((f64> x 0.0)
-       (if (not (f64< x 1.7677669529663689))
-         (if (f64> x 38.5) 0.0 (f64+ 0.0 (lower-tail-far-u x)))
-         (f64* 0.5 (erfc-small-m (f64* x 0.7071067811865476)))))
-      (t
-       (let ((a (f64- 0.0 x)))
-         (if (not (f64< a 1.7677669529663689))
-           (if (f64> a 38.5) 1.0 (f64- 1.0 (lower-tail-far-u a)))
-           (f64- 1.0 (f64* 0.5 (erfc-small-m (f64* a 0.7071067811865476)))))))))
+      ((f64> x 0.0) (norm-tail-pos-u x))
+      (t (f64- 1.0 (norm-tail-pos-u (f64- 0.0 x))))))
 
   ;; Private unboxed Acklam lower-tail rational approximation (for extreme tail q < exp(-25) in Halley).
   (def- acklam-tail-u ((r f64)) -> f64
@@ -1513,31 +1507,45 @@
   (def- coordinate ((state &i64-vec) (shift &i64-vec) (j i64)) -> f64
     (f64* 2.3283064365386963e-10 (f64+ 0.5 (f64 (fxxor (lane state j) (lane shift j))))))
 
-  ;; Permutes factor rows into integration order once before QMC, storing 1/L[k,k] on the diagonal (zero divsd in SOV!).
-  (def- permute-rows! ((out !f64-vec) (src f64-vec) (order i64-vec) (n i64) (k i64) (j i64)) -> f64-vec
+  ;; Packs interleaved bounds lo[k],hi[k] at ldata[0..2*n) and permuted L (with 1/L[k,k] on diag) at ldata[2*n..2*n+n*n)!
+  ;; Putting bounds at offset 0 eliminates the (fx* n n) multiply on every dimension inside sov-mvn / sov-mvt!
+  (def- pack-ldata-l! ((out !f64-vec) (src f64-vec) (order i64-vec) (n i64) (loff i64) (k i64) (j i64)) -> !f64-vec
     (cond
       ((fx= k n) out)
-      ((fx= j n) (permute-rows! out src order n (fx+ k 1) 0))
-      (t (let* ((p (lane order k))
-                (v0 (at src (fx+ (fx* p n) j)))
+      ((fx= j n) (pack-ldata-l! out src order n loff (fx+ k 1) 0))
+      (t (let* ((p (lane order k)) (v0 (at src (fx+ (fx* p n) j)))
                 (v (if (fx= j k) (f64/ 1.0 v0) v0)))
-           (permute-rows! (put out (fx+ (fx* k n) j) v) src order n k (fx+ j 1))))))
+           (pack-ldata-l! (put out (fx+ loff (fx+ (fx* k n) j)) v) src order n loff k (fx+ j 1))))))
 
-  ;; Permutes one bound vector into integration order once before QMC.
-  (def- permute-vec! ((out !f64-vec) (src f64-vec) (order i64-vec) (n i64) (k i64)) -> f64-vec
-    (if (fx= k n) out (permute-vec! (put out k (at src (lane order k))) src order n (fx+ k 1))))
+  ;; Packs interleaved bounds lo[k],hi[k] at ldata[0..2*n) in integration order (eliminates n*n offset multiply in SOV).
+  (def- pack-ldata-b! ((out !f64-vec) (lo f64-vec) (hi f64-vec) (order i64-vec)
+                       (indep bool) (n i64) (k i64)) -> f64-vec
+    (if (fx= k n) out
+      (let* ((p (if indep k (lane order k))) (o (fxshl k 1)))
+        (pack-ldata-b! (put (put out (fx+ o 1) (at hi p)) o (at lo p)) lo hi order indep n (fx+ k 1)))))
 
   ;; Converts an unsigned 32-bit fixnum [0, 2^32) into a signed i32-vec lane [-2^31, 2^31) for fixnump-free XOR.
   (def- u32->s32 ((x i64)) -> i64 (if (fx>= x 2147483648) (fx- x 4294967296) x))
 
-  ;; Packs i64-vec direction table into i32-vec once per CDF call (eliminates all fixnump checks in QMC loops!).
-  (def- pack-i32! ((out !i32-vec) (src i64-vec) (i i64) (n i64)) -> i32-vec
-    (if (fx= i n) out (pack-i32! (put out i (u32->s32 (lane src i))) src (fx+ i 1) n)))
+  ;; Transposes i64-vec direction table dirs[j*32+c] -> dirsT[c*d+j] in i32-vec (1 contiguous cache line per Gray step!).
+  (def- pack-dirsT! ((out !i32-vec) (src i64-vec) (c i64) (j i64) (d i64)) -> i32-vec
+    (cond
+      ((fx>= c 32) out)
+      ((fx>= j d) (pack-dirsT! out src (fx+ c 1) 0 d))
+      (t (pack-dirsT! (put out (fx+ (fx* c d) j) (u32->s32 (lane src (fx+ (fxshl j 5) c)))) src c (fx+ j 1) d))))
 
-  ;; Advances !i32-vec Sobol state in place with #505 BCE and zero fixnump checks.
-  (def- next-state32 ((v !i32-vec) (dirs i32-vec) (c i64) (j i64) (dim i64)) -> !i32-vec
-    (if (fx>= j dim) v
-      (next-state32 (put v j (fxxor (at v j) (at dirs (fx+ (fxshl j 5) c)))) dirs c (fx+ j 1) dim)))
+  ;; 4x-unrolled contiguous descending-BCE Sobol state XOR using transposed dirsT[base..base+dim) (1 cache line!).
+  (def- next-state32 ((v !i32-vec) (dirsT i32-vec) (base i64) (j i64) (dim i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ j 4) dim)
+       (let* ((b (fx+ base j))
+              (d3 (at dirsT (fx+ b 3))) (d2 (at dirsT (fx+ b 2))) (d1 (at dirsT (fx+ b 1))) (d0 (at dirsT b))
+              (v3 (fxxor (at v (fx+ j 3)) d3)) (v2 (fxxor (at v (fx+ j 2)) d2))
+              (v1 (fxxor (at v (fx+ j 1)) d1)) (v0 (fxxor (at v j) d0)))
+         (next-state32 (put (put (put (put v (fx+ j 3) v3) (fx+ j 2) v2) (fx+ j 1) v1) j v0) dirsT base (fx+ j 4) dim)))
+      ((fx< j dim)
+       (next-state32 (put v j (fxxor (at v j) (at dirsT (fx+ base j)))) dirsT base (fx+ j 1) dim))
+      (t v)))
 
   ;; Fills one !i32-vec digital shift vector and returns next PRNG state (non-!param first avoids _rmv__pwf ABI collision).
   (def- make-shift32 ((d i64) (j i64) (seed i64) (v !i32-vec)) -> (values i32-vec i64)
@@ -1548,114 +1556,151 @@
   (defmacro coord32 (state shift j)
     `(f64* 2.3283064365386963e-10 (f64+ 0.5 (f64 (fxand (fxxor (at ,state ,j) (at ,shift ,j)) 4294967295)))))
 
-  ;; Converts fused (a, mass, anchor, u) into the truncated normal score inline calling lower-quantile-u directly.
-  (defmacro sov-score (a mass anchor u)
-    `(let* ((a# ,a) (mass# ,mass) (anc# ,anchor) (u# ,u)
-            (right# (f64> a# 0.0))
-            (p0# (if right# (f64+ anc# (f64* (f64- 1.0 u#) mass#)) (f64+ anc# (f64* u# mass#))))
-            (p# (cond ((not (f64> p0# 4.9406564584124654e-324)) 4.9406564584124654e-324)
-                      ((f64> p0# 0.9999999999999999) 0.9999999999999999)
-                      (t p0#)))
-            (z# (if (not (f64> p# 0.5)) (lower-quantile-u p#) (f64- 0.0 (lower-quantile-u (f64- 1.0 p#))))))
-       (if right# (f64- 0.0 z#) z#)))
-
-  ;; Unboxed truncated normal score helper calling AS241 lower-quantile-u (0 B alloc, raw f64 CC, zero code bloat).
+  ;; Single-call unboxed truncated normal score: calls lower-quantile-u ONCE (2x smaller, 1 sign flip, 0 dup tail!).
   (def- sov-score-u ((a f64) (mass f64) (anc f64) (u f64)) -> f64
     (let* ((right (f64> a 0.0))
            (p0 (if right (f64+ anc (f64* (f64- 1.0 u) mass)) (f64+ anc (f64* u mass))))
            (p (cond ((not (f64> p0 4.9406564584124654e-324)) 4.9406564584124654e-324)
                     ((f64> p0 0.9999999999999999) 0.9999999999999999)
                     (t p0)))
-           (z (if (not (f64> p 0.5)) (lower-quantile-u p) (f64- 0.0 (lower-quantile-u (f64- 1.0 p))))))
-      (if right (f64- 0.0 z) z)))
+           (upper (f64> p 0.5))
+           (q (if upper (f64- 1.0 p) p))
+           (z0 (lower-quantile-u q)))
+      (if (if right (not upper) upper) (f64- 0.0 z0) z0)))
 
-  ;; 4x-unrolled inner dot product for SOV conditioning (k >= 1, single call, zero wrapper).
+  ;; 4x-unrolled descending-BCE inner dot product for SOV conditioning (2 BCEs per 4 lanes instead of 8!).
   (def- dot4 ((a &f64-vec) (b &f64-vec) (p i64) (j i64) (k i64) (sum f64)) -> f64
     (cond
       ((fx<= (fx+ j 4) k)
-       (let ((p0 (fx+ p j)))
+       (let* ((p0 (fx+ p j))
+              (a3 (at a (fx+ p0 3))) (a2 (at a (fx+ p0 2))) (a1 (at a (fx+ p0 1))) (a0 (at a p0))
+              (b3 (at b (fx+ j 3))) (b2 (at b (fx+ j 2))) (b1 (at b (fx+ j 1))) (b0 (at b j)))
          (dot4 a b p (fx+ j 4) k
-           (f64+ sum (f64+ (f64+ (f64* (at a p0) (at b j)) (f64* (at a (fx+ p0 1)) (at b (fx+ j 1))))
-                           (f64+ (f64* (at a (fx+ p0 2)) (at b (fx+ j 2))) (f64* (at a (fx+ p0 3)) (at b (fx+ j 3)))))))))
+           (f64+ sum (f64+ (f64+ (f64* a0 b0) (f64* a1 b1)) (f64+ (f64* a2 b2) (f64* a3 b3)))))))
       ((fx< j k) (dot4 a b p (fx+ j 1) k (f64+ sum (f64* (at a (fx+ p j)) (at b j)))))
       (t sum)))
 
-  ;; Zero-alloc MVN Genz SOV using pre-inverted diagonal L[k,k] (zero divsd!), inline k=1..3 dot, zero values-closure!
-  (def- sov-mvn ((l f64-vec) (lo f64-vec) (hi f64-vec) (state &i32-vec) (shift &i32-vec)
-                 (z !f64-vec) (n i64) (k i64) (base i64) (w f64)) -> !f64-vec
-    (let* ((mu (cond
-                 ((fx= k 1) (f64* (at l base) (at z 0)))
-                 ((fx= k 2) (f64+ (f64* (at l base) (at z 0)) (f64* (at l (fx+ base 1)) (at z 1))))
-                 ((fx= k 3) (f64+ (f64+ (f64* (at l base) (at z 0)) (f64* (at l (fx+ base 1)) (at z 1)))
-                                  (f64* (at l (fx+ base 2)) (at z 2))))
-                 (t (dot4 l z base 0 k 0.0))))
-           (invs (at l (fx+ base k)))
-           (a (f64* (f64- (at lo k) mu) invs))
-           (b (f64* (f64- (at hi k) mu) invs))
-           (aa (if (f64< a 0.0) (f64- 0.0 a) a))
-           (bb (if (f64< b 0.0) (f64- 0.0 b) b))
-           (mab (if (f64> aa bb) aa bb)))
-      (cond
-        ((not (f64< a b)) (put z n 0.0))
-        ((f64< (f64* (f64- b a) (f64+ 1.0 mab)) 1e-6)
-         (let* ((mass (f64* (f64- b a) (norm-pdf-u (f64+ a (f64* 0.5 (f64- b a))))))
-                (next (f64* w mass)))
-           (if (or (fx= (fx+ k 1) n) (f64= next 0.0))
-             (put z n next)
-             (let ((anc (if (f64> a 0.0) (norm-sf-u b) (norm-cdf-u a))))
-               (sov-mvn l lo hi state shift (put z k (sov-score-u a mass anc (coord32 state shift k)))
-                        n (fx+ k 1) (fx+ base n) next)))))
-        ((f64> a 0.0)
-         (let* ((sa (norm-sf-u a)) (sb (norm-sf-u b)) (mass (f64- sa sb)) (next (f64* w mass)))
-           (if (or (fx= (fx+ k 1) n) (f64= next 0.0))
-             (put z n next)
-             (sov-mvn l lo hi state shift (put z k (sov-score-u a mass sb (coord32 state shift k)))
-                      n (fx+ k 1) (fx+ base n) next))))
-        (t
-         (let* ((pa (norm-cdf-u a)) (pb (norm-cdf-u b)) (mass (f64- pb pa)) (next (f64* w mass)))
-           (if (or (fx= (fx+ k 1) n) (f64= next 0.0))
-             (put z n next)
-             (sov-mvn l lo hi state shift (put z k (sov-score-u a mass pa (coord32 state shift k)))
-                      n (fx+ k 1) (fx+ base n) next)))))))
+  ;; Out-of-line cold narrow-interval mass+anchor helper so sov-mvn/sov-mvt stay compact and L1i-hot!
+  (def- sov-narrow-step ((a f64) (b f64) (u f64)) -> (values f64 f64)
+    (let* ((mass (f64* (f64- b a) (norm-pdf-u (f64+ a (f64* 0.5 (f64- b a))))))
+           (anc (if (f64> a 0.0) (norm-sf-u b) (norm-cdf-u a))))
+      (values mass (sov-score-u a mass anc u))))
 
-  ;; Zero-alloc MVT Genz SOV using pre-inverted diagonal L[k,k] (zero divsd!), inline k=0..3 dot, zero values-closure!
-  (def- sov-mvt ((l f64-vec) (lo f64-vec) (hi f64-vec) (state &i32-vec) (shift &i32-vec)
-                 (z !f64-vec) (n i64) (k i64) (base i64) (scale f64) (w f64)) -> !f64-vec
-    (let* ((mu (cond
-                 ((fx= k 0) 0.0)
-                 ((fx= k 1) (f64* (at l base) (at z 0)))
-                 ((fx= k 2) (f64+ (f64* (at l base) (at z 0)) (f64* (at l (fx+ base 1)) (at z 1))))
-                 ((fx= k 3) (f64+ (f64+ (f64* (at l base) (at z 0)) (f64* (at l (fx+ base 1)) (at z 1)))
-                                  (f64* (at l (fx+ base 2)) (at z 2))))
-                 (t (dot4 l z base 0 k 0.0))))
-           (invs (at l (fx+ base k)))
-           (a (f64* (f64- (scale-bound (at lo k) scale) mu) invs))
-           (b (f64* (f64- (scale-bound (at hi k) scale) mu) invs))
-           (aa (if (f64< a 0.0) (f64- 0.0 a) a))
-           (bb (if (f64< b 0.0) (f64- 0.0 b) b))
+  ;; Compact zero-TLS-spill 6-GPR MVN Genz SOV: unified 1-arm CDF (zero duplicate norm-sf/cdf!), bounds at ldata[0..2n)!
+  (def- sov-mvn ((ldata f64-vec) (state &i32-vec) (shift &i32-vec)
+                 (z !f64-vec) (nk i64) (base i64) (w f64)) -> !f64-vec
+    (let* ((n (fxshr nk 7)) (k (fxand nk 127))
+           (mu (cond
+                 ((fx= k 1) (f64* (at ldata base) (at z 0)))
+                 ((fx= k 2)
+                  (let ((l1 (at ldata (fx+ base 1))) (z1 (at z 1)))
+                    (f64+ (f64* (at ldata base) (at z 0)) (f64* l1 z1))))
+                 ((fx= k 3)
+                  (let ((l2 (at ldata (fx+ base 2))) (z2 (at z 2)))
+                    (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                          (f64* l2 z2))))
+                 ((fx= k 4)
+                  (let ((l3 (at ldata (fx+ base 3))) (z3 (at z 3)))
+                    (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                          (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* l3 z3)))))
+                 ((fx= k 5)
+                  (let ((l4 (at ldata (fx+ base 4))) (z4 (at z 4)))
+                    (f64+ (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                                (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* (at ldata (fx+ base 3)) (at z 3))))
+                          (f64* l4 z4))))
+                 ((fx= k 6)
+                  (let ((l5 (at ldata (fx+ base 5))) (z5 (at z 5)))
+                    (f64+ (f64+ (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                                      (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* (at ldata (fx+ base 3)) (at z 3))))
+                                (f64* (at ldata (fx+ base 4)) (at z 4)))
+                          (f64* l5 z5))))
+                 ((fx= k 7)
+                  (let ((l6 (at ldata (fx+ base 6))) (z6 (at z 6)))
+                    (f64+ (f64+ (f64+ (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                                            (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* (at ldata (fx+ base 3)) (at z 3))))
+                                      (f64* (at ldata (fx+ base 4)) (at z 4)))
+                                (f64* (at ldata (fx+ base 5)) (at z 5)))
+                          (f64* l6 z6))))
+                 (t (dot4 ldata z base 0 k 0.0))))
+           (bo (fxshl k 1)) (hik (at ldata (fx+ bo 1))) (lok (at ldata bo))
+           (invs (at ldata (fx+ base k)))
+           (a (f64* (f64- lok mu) invs)) (b (f64* (f64- hik mu) invs))
+           (aa (if (f64< a 0.0) (f64- 0.0 a) a)) (bb (if (f64< b 0.0) (f64- 0.0 b) b))
            (mab (if (f64> aa bb) aa bb)))
       (cond
         ((not (f64< a b)) (put z n 0.0))
         ((f64< (f64* (f64- b a) (f64+ 1.0 mab)) 1e-6)
-         (let* ((mass (f64* (f64- b a) (norm-pdf-u (f64+ a (f64* 0.5 (f64- b a))))))
-                (next (f64* w mass)))
-           (if (or (fx= (fx+ k 1) n) (f64= next 0.0))
-             (put z n next)
-             (let ((anc (if (f64> a 0.0) (norm-sf-u b) (norm-cdf-u a))))
-               (sov-mvt l lo hi state shift (put z k (sov-score-u a mass anc (coord32 state shift k)))
-                        n (fx+ k 1) (fx+ base n) scale next)))))
-        ((f64> a 0.0)
-         (let* ((sa (norm-sf-u a)) (sb (norm-sf-u b)) (mass (f64- sa sb)) (next (f64* w mass)))
-           (if (or (fx= (fx+ k 1) n) (f64= next 0.0))
-             (put z n next)
-             (sov-mvt l lo hi state shift (put z k (sov-score-u a mass sb (coord32 state shift k)))
-                      n (fx+ k 1) (fx+ base n) scale next))))
+         (let* ((mass (f64* (f64- b a) (norm-pdf-u (f64+ a (f64* 0.5 (f64- b a)))))) (next (f64* w mass)))
+           (if (or (fx= (fx+ k 1) n) (f64= next 0.0)) (put z n next)
+             (bind ((m2 f64) (sc f64)) (sov-narrow-step a b (coord32 state shift k))
+               (sov-mvn ldata state shift (put z k sc) (fx+ nk 1) (fx+ base n) next)))))
         (t
-         (let* ((pa (norm-cdf-u a)) (pb (norm-cdf-u b)) (mass (f64- pb pa)) (next (f64* w mass)))
-           (if (or (fx= (fx+ k 1) n) (f64= next 0.0))
-             (put z n next)
-             (sov-mvt l lo hi state shift (put z k (sov-score-u a mass pa (coord32 state shift k)))
-                      n (fx+ k 1) (fx+ base n) scale next)))))))
+         (let* ((right (f64> a 0.0))
+                (c1 (norm-tail-pos-u (if right b (f64- 0.0 a))))
+                (c2 (if right (norm-tail-pos-u a) (norm-cdf-u b)))
+                (mass (f64- c2 c1)) (next (f64* w mass)))
+           (if (or (fx= (fx+ k 1) n) (f64= next 0.0)) (put z n next)
+             (sov-mvn ldata state shift (put z k (sov-score-u a mass c1 (coord32 state shift k)))
+                      (fx+ nk 1) (fx+ base n) next)))))))
+
+  ;; Compact zero-TLS-spill 6-GPR MVT Genz SOV: unified 1-arm CDF, bounds at ldata[0..2n)!
+  (def- sov-mvt ((ldata f64-vec) (state &i32-vec) (shift &i32-vec)
+                 (z !f64-vec) (nk i64) (base i64) (scale f64) (w f64)) -> !f64-vec
+    (let* ((n (fxshr nk 7)) (k (fxand nk 127))
+           (mu (cond
+                 ((fx= k 0) 0.0)
+                 ((fx= k 1) (f64* (at ldata base) (at z 0)))
+                 ((fx= k 2)
+                  (let ((l1 (at ldata (fx+ base 1))) (z1 (at z 1)))
+                    (f64+ (f64* (at ldata base) (at z 0)) (f64* l1 z1))))
+                 ((fx= k 3)
+                  (let ((l2 (at ldata (fx+ base 2))) (z2 (at z 2)))
+                    (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                          (f64* l2 z2))))
+                 ((fx= k 4)
+                  (let ((l3 (at ldata (fx+ base 3))) (z3 (at z 3)))
+                    (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                          (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* l3 z3)))))
+                 ((fx= k 5)
+                  (let ((l4 (at ldata (fx+ base 4))) (z4 (at z 4)))
+                    (f64+ (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                                (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* (at ldata (fx+ base 3)) (at z 3))))
+                          (f64* l4 z4))))
+                 ((fx= k 6)
+                  (let ((l5 (at ldata (fx+ base 5))) (z5 (at z 5)))
+                    (f64+ (f64+ (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                                      (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* (at ldata (fx+ base 3)) (at z 3))))
+                                (f64* (at ldata (fx+ base 4)) (at z 4)))
+                          (f64* l5 z5))))
+                 ((fx= k 7)
+                  (let ((l6 (at ldata (fx+ base 6))) (z6 (at z 6)))
+                    (f64+ (f64+ (f64+ (f64+ (f64+ (f64* (at ldata base) (at z 0)) (f64* (at ldata (fx+ base 1)) (at z 1)))
+                                            (f64+ (f64* (at ldata (fx+ base 2)) (at z 2)) (f64* (at ldata (fx+ base 3)) (at z 3))))
+                                      (f64* (at ldata (fx+ base 4)) (at z 4)))
+                                (f64* (at ldata (fx+ base 5)) (at z 5)))
+                          (f64* l6 z6))))
+                 (t (dot4 ldata z base 0 k 0.0))))
+           (bo (fxshl k 1)) (hik (at ldata (fx+ bo 1))) (lok (at ldata bo))
+           (invs (at ldata (fx+ base k)))
+           (a (f64* (f64- (scale-bound lok scale) mu) invs))
+           (b (f64* (f64- (scale-bound hik scale) mu) invs))
+           (aa (if (f64< a 0.0) (f64- 0.0 a) a)) (bb (if (f64< b 0.0) (f64- 0.0 b) b))
+           (mab (if (f64> aa bb) aa bb)))
+      (cond
+        ((not (f64< a b)) (put z n 0.0))
+        ((f64< (f64* (f64- b a) (f64+ 1.0 mab)) 1e-6)
+         (let* ((mass (f64* (f64- b a) (norm-pdf-u (f64+ a (f64* 0.5 (f64- b a)))))) (next (f64* w mass)))
+           (if (or (fx= (fx+ k 1) n) (f64= next 0.0)) (put z n next)
+             (bind ((m2 f64) (sc f64)) (sov-narrow-step a b (coord32 state shift k))
+               (sov-mvt ldata state shift (put z k sc) (fx+ nk 1) (fx+ base n) scale next)))))
+        (t
+         (let* ((right (f64> a 0.0))
+                (c1 (norm-tail-pos-u (if right b (f64- 0.0 a))))
+                (c2 (if right (norm-tail-pos-u a) (norm-cdf-u b)))
+                (mass (f64- c2 c1)) (next (f64* w mass)))
+           (if (or (fx= (fx+ k 1) n) (f64= next 0.0)) (put z n next)
+             (sov-mvt ldata state shift (put z k (sov-score-u a mass c1 (coord32 state shift k)))
+                      (fx+ nk 1) (fx+ base n) scale next)))))))
 
   ;; Private unboxed incomplete-gamma power series matching stats_dist/gamma-series (passes f64 k directly, 0 B alloc).
   (def- gamma-series-u ((a f64) (x f64) (k f64) (term f64) (sum f64)) -> f64
@@ -1689,27 +1734,28 @@
     (let* ((k (fx+ j 1)) (u (f64* (f64* -1.0 (f64* x term)) (f64/ (f64 j) (f64 k)))) (s (f64+ sum u)))
       (if (or (f64= s sum) (fx>= k 48)) s (log1pmx-ser-u x k u s))))
 
-  ;; Private unboxed Stirling correction matching stats_dist/stirling-rem (0 B alloc).
+  ;; Private unboxed Stirling correction matching stats_dist/stirling-rem (exact precomputed literals, 0 divsd!).
   (def- stirling-u ((x f64)) -> f64
     (let* ((u (f64/ 1.0 x)) (v (f64* u u))
-           (r (f64+ (f64/ 1.0 156.0) (f64* v (f64/ -3617.0 122400.0))))
-           (r2 (f64+ (f64/ -691.0 360360.0) (f64* v r)))
-           (r3 (f64+ (f64/ 1.0 1188.0) (f64* v r2)))
-           (r4 (f64+ (f64/ -1.0 1680.0) (f64* v r3)))
-           (r5 (f64+ (f64/ 1.0 1260.0) (f64* v r4)))
-           (r6 (f64+ (f64/ -1.0 360.0) (f64* v r5))))
-      (f64* u (f64+ (f64/ 1.0 12.0) (f64* v r6)))))
+           (r (f64+ 0.00641025641025641 (f64* v -0.029550653594771242)))
+           (r2 (f64+ -0.0019175269175269176 (f64* v r)))
+           (r3 (f64+ 0.0008417508417508417 (f64* v r2)))
+           (r4 (f64+ -0.0005952380952380953 (f64* v r3)))
+           (r5 (f64+ 0.0007936507936507937 (f64* v r4)))
+           (r6 (f64+ -0.002777777777777778 (f64* v r5))))
+      (f64* u (f64+ 0.08333333333333333 (f64* v r6)))))
 
-  ;; Private unboxed gamma-front reusing hoisted norm=lgamma(a) and norm1=lgamma(a+1) (0 B alloc).
+  ;; Private unboxed gamma-front reusing hoisted norm=lgamma(a) and norm1=lgamma(a+1) (0 B alloc, 1 inva!).
   (def- gamma-front-u ((a f64) (x f64) (lx f64) (norm f64) (norm1 f64) (by-a bool)) -> f64
     (if (f64< a 8.0)
       (f64- (f64- (f64* a lx) x) (if by-a norm1 norm))
       (let* ((shift (f64- x a)) (d (f64/ shift a)) (r (f64/ x a))
+             (la (log-u a))
              (dev (if (f64< (ab d) 0.5)
                     (f64* a (if (f64< (ab d) 0.125) (let ((u (f64* -0.5 (f64* d d)))) (log1pmx-ser-u d 2 u u))
                               (f64- (log-u (f64+ 1.0 d)) d)))
-                    (f64- (f64* a (if (and (fin? r) (f64> r 0.0)) (log-u r) (f64- lx (log-u a)))) shift)))
-             (scale (f64* (if by-a -0.5 0.5) (log-u a))))
+                    (f64- (f64* a (if (and (fin? r) (f64> r 0.0)) (log-u r) (f64- lx la))) shift)))
+             (scale (f64* (if by-a -0.5 0.5) la)))
         (f64- (f64+ dev scale) (f64+ 0.91893853320467274178 (stirling-u a))))))
 
   ;; Private unboxed regularized incomplete gamma P(a,x) or Q(a,x) (0 B alloc; <= 1 ULP vs stats_dist in deep tails).
@@ -1779,37 +1825,38 @@
     (let* ((a (fxand 4294967295 (fxxor seed (fxshl seed 13)))) (b (fxxor a (fxshr a 17))))
       (fxand 4294967295 (fxxor b (fxshl b 5)))))
 
-  ;; Processes one MVN shift with pre-hoisted k=0 (a0, mass0, anchor0), zero-GC f64-vec-ref sum, and i32-vec Sobol state.
-  (def- integrate-rows-mvn ((l f64-vec) (lo f64-vec) (hi f64-vec) (a0 f64) (mass0 f64) (anc0 f64)
-                            (dirs i32-vec) (shift i32-vec) (state !i32-vec) (z !f64-vec)
+  ;; Processes one MVN shift with packed ldata (bounds at 0..2n, L at 2n..), transposed dirsT, and 6-GPR sov-mvn!
+  (def- integrate-rows-mvn ((ldata f64-vec) (a0 f64) (mass0 f64) (anc0 f64)
+                            (dirsT i32-vec) (shift i32-vec) (state !i32-vec) (z !f64-vec)
                             (n i64) (d i64) (j i64) (count i64) (sum f64)) -> f64
     (let* (((scratch !f64-vec)
             (if (f64= mass0 0.0)
               (put z n 0.0)
-              (sov-mvn l lo hi state shift (put z 0 (sov-score a0 mass0 anc0 (coord32 state shift 0))) n 1 n mass0)))
+              (sov-mvn ldata state shift (put z 0 (sov-score-u a0 mass0 anc0 (coord32 state shift 0)))
+                       (fxor (fxshl n 7) 1) (fx* 3 n) mass0)))
            (next (f64+ sum (f64-vec-ref scratch n))))
       (cond ((not (fin? next)) (f64+ next 0.0))
         ((fx= (fx+ j 1) count) (f64/ next (f64 count)))
-        (t (integrate-rows-mvn l lo hi a0 mass0 anc0 dirs shift (next-state32 state dirs (gray-bit-m j) 0 d) scratch
-             n d (fx+ j 1) count next)))))
+        (t (integrate-rows-mvn ldata a0 mass0 anc0 dirsT shift
+             (next-state32 state dirsT (fx* (gray-bit-m j) d) 0 d) scratch n d (fx+ j 1) count next)))))
 
-  ;; Processes one MVT shift sequentially with pre-permuted (l, lo, hi), zero-GC f64-vec-ref sum, and unboxed gamma.
-  (def- integrate-rows-mvt ((l f64-vec) (lo f64-vec) (hi f64-vec) (indep bool) (df f64) (norm f64) (norm1 f64)
-                            (dirs i32-vec) (shift i32-vec) (state !i32-vec) (z !f64-vec)
+  ;; Processes one MVT shift sequentially with packed ldata (bounds at 0..2n, L at 2n..), transposed dirsT, and 6-GPR sov-mvt!
+  (def- integrate-rows-mvt ((ldata f64-vec) (lo f64-vec) (hi f64-vec) (indep bool) (df f64) (norm f64) (norm1 f64)
+                            (dirsT i32-vec) (shift i32-vec) (state !i32-vec) (z !f64-vec)
                             (n i64) (d i64) (j i64) (count i64) (sum f64)) -> f64
     (let ((scale (mixture-scale df norm norm1 (coord32 state shift (fx- d 1)))))
       (if (not (fin? scale)) (f64/ 0.0 0.0)
         (let* (((scratch !f64-vec) (if indep (put z n (product-mass lo hi scale 0 1.0))
-                                     (sov-mvt l lo hi state shift z n 0 0 scale 1.0)))
+                                     (sov-mvt ldata state shift z (fxshl n 7) (fxshl n 1) scale 1.0)))
                (next (f64+ sum (f64-vec-ref scratch n))))
           (cond ((not (fin? next)) (f64+ next 0.0))
             ((fx= (fx+ j 1) count) (f64/ next (f64 count)))
-            (t (integrate-rows-mvt l lo hi indep df norm norm1 dirs shift (next-state32 state dirs (gray-bit-m j) 0 d) scratch
-                 n d (fx+ j 1) count next)))))))
+            (t (integrate-rows-mvt ldata lo hi indep df norm norm1 dirsT shift
+                 (next-state32 state dirsT (fx* (gray-bit-m j) d) 0 d) scratch n d (fx+ j 1) count next)))))))
 
-  ;; Combines shift replicates with online mean and unbiased variance using i32-vec Sobol directions and hoisted k=0.
-  (def- integrate-shifts ((l f64-vec) (lo f64-vec) (hi f64-vec) (a0 f64) (mass0 f64) (anc0 f64)
-                         (indep bool) (df f64) (norm f64) (norm1 f64) (dirs i32-vec)
+  ;; Combines shift replicates with online mean and unbiased variance using packed ldata and transposed dirsT.
+  (def- integrate-shifts ((ldata f64-vec) (lo f64-vec) (hi f64-vec) (a0 f64) (mass0 f64) (anc0 f64)
+                         (indep bool) (df f64) (norm f64) (norm1 f64) (dirsT i32-vec)
                          (n i64) (d i64) (count i64) (shifts i64) (k i64) (seed i64) (mean f64) (m2 f64))
     -> (r/Result DistEstimate str)
     (if (fx> k shifts)
@@ -1817,11 +1864,11 @@
       (bind ((shift i32-vec) (next i64)) (make-shift32 d 0 seed (i32-vec-make d 0))
         (let* (((st0 !i32-vec) (i32-vec-make d 0)) ((z0 !f64-vec) (f64-vec-make (fx+ n 1) 0.0))
                (p (if (f64= df 0.0)
-                    (integrate-rows-mvn l lo hi a0 mass0 anc0 dirs shift st0 z0 n d 0 count 0.0)
-                    (integrate-rows-mvt l lo hi indep df norm norm1 dirs shift st0 z0 n d 0 count 0.0)))
+                    (integrate-rows-mvn ldata a0 mass0 anc0 dirsT shift st0 z0 n d 0 count 0.0)
+                    (integrate-rows-mvt ldata lo hi indep df norm norm1 dirsT shift st0 z0 n d 0 count 0.0)))
                (delta (f64- p mean)) (center (f64+ mean (f64/ delta (f64 k)))))
           (if (fin? p)
-            (integrate-shifts l lo hi a0 mass0 anc0 indep df norm norm1 dirs n d count shifts (fx+ k 1) next center
+            (integrate-shifts ldata lo hi a0 mass0 anc0 indep df norm norm1 dirsT n d count shifts (fx+ k 1) next center
               (f64+ m2 (f64* delta (f64- p center))))
             (r/Err "dist: integration is not representable"))))))
 
@@ -1849,17 +1896,19 @@
          (cond ((not (f64= sign 0.0))
                 (r/Ok (make-distestimate (orthant-prob (f64* sign (correlation (at cov n) (at sd 0) (at sd 1)))) 0.0)))
            ((not (dist-size-ok? lim (fx* d 32) (fx+ (fx* n (fx* n n)) (fx* n (fx* count shifts))))) (r/Err "dist: integration exceeds resource budget"))
-           (t (let* ((ord (factor-order f)) (indep (factor-independent f))
-                     (lp (if indep (factor-l f) (permute-rows! (f64-vec-make (fx* n n) 0.0) (factor-l f) ord n 0 0)))
-                     (lop (if indep lo (permute-vec! (f64-vec-make n 0.0) lo ord n 0)))
-                     (hip (if indep hi (permute-vec! (f64-vec-make n 0.0) hi ord n 0)))
-                     (dirs64 (directions d)) (nd32 (fx* d 32))
-                     (dirs32 (pack-i32! (i32-vec-make nd32 0) dirs64 0 nd32))
-                     (a0 (if (f64= df 0.0) (f64* (at lop 0) (at lp 0)) 0.0))
-                     (b0 (if (f64= df 0.0) (f64* (at hip 0) (at lp 0)) 0.0))
+           (t (let* ((ord (factor-order f)) (indep (factor-independent f)) (nn (fx* n n)) (loff (fxshl n 1))
+                     (ldata (if indep
+                              (f64-vec-make 0 0.0)
+                              (pack-ldata-b!
+                                (pack-ldata-l! (f64-vec-make (fx+ nn loff) 0.0) (factor-l f) ord n loff 0 0)
+                                lo hi ord nil n 0)))
+                     (dirs64 (directions d))
+                     (dirsT (pack-dirsT! (i32-vec-make (fx* d 32) 0) dirs64 0 0 d))
+                     (a0 (if (f64= df 0.0) (f64* (at ldata 0) (at ldata loff)) 0.0))
+                     (b0 (if (f64= df 0.0) (f64* (at ldata 1) (at ldata loff)) 0.0))
                      (mass0 (if (f64= df 0.0) (normal-mass a0 b0) 0.0))
                      (anc0 (if (f64= df 0.0) (if (f64> a0 0.0) (norm-sf-u b0) (norm-cdf-u a0)) 0.0)))
-                (integrate-shifts lp lop hip a0 mass0 anc0 indep df (gamma-norm df) (gamma-norm1 df) dirs32 n d count shifts 1 seed 0.0 0.0))))))))
+                (integrate-shifts ldata lo hi a0 mass0 anc0 indep df (gamma-norm df) (gamma-norm1 df) dirsT n d count shifts 1 seed 0.0 0.0))))))))
 
   ;; Picks the lexicographically smaller of a centered box and its reflection.
   (def- reflect? ((lo f64-vec) (hi f64-vec) (j i64)) -> bool

@@ -4209,7 +4209,12 @@ function xaAirOptLFnPre(fn0) {
       ? xaAirOptLO2Pre(f2)
       : xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))
   );
-  return xaAirOptLO2PostPre((al_truthy(wasmP) ? f3 : xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f3))));
+  const f4 = xaAirOptLO2PostPre(f3);
+  if (al_truthy(wasmP)) {
+    return f4;
+  } else {
+    return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f4));
+  }
 }
 
 function xaAirOptLFn(fn0) {

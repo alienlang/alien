@@ -4409,8 +4409,9 @@ function xaBeA64PeepHasMvStoreP(xs) {
 }
 
 /**
- * Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
- * Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+ * Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+ * Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+ * prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
  */
 // local
 function xaBeA64PeepEpiMvPref(rem) {
@@ -4428,16 +4429,16 @@ function xaBeA64PeepEpiMvPref(rem) {
     )
   );
   const r2 = (al_truthy(hasLdr) ? tail(r1) : r1);
-  const hasCnt = (
+  const hasCnt0 = (
     pairp(r2) &&
     (
       al_equal(head(r2), [sym("str-x"), 16n, 28n, 216n]) ||
       al_equal(head(r2), [sym("stur-x"), 16n, 28n, 216n])
     )
   );
-  const r3 = (al_truthy(hasCnt) ? tail(r2) : r2);
+  const r3 = (al_truthy(hasCnt0) ? tail(r2) : r2);
   const hasMov = (
-    al_truthy(hasCnt)
+    al_truthy(hasCnt0)
       ? (
         pairp(r3) &&
         (
@@ -4447,12 +4448,17 @@ function xaBeA64PeepEpiMvPref(rem) {
       )
       : null
   );
-  const p0 = [s0];
-  const p1 = (al_truthy(hasLdr) ? cons(head(r1), p0) : p0);
-  const p2 = (al_truthy(hasCnt) ? cons(head(r2), p1) : p1);
-  const p3 = (al_truthy(hasMov) ? cons(head(r3), p2) : p2);
-  const n = al_wrap((1n + al_wrap(((al_truthy(hasLdr) ? 1n : 0n) + al_wrap(((al_truthy(hasCnt) ? 1n : 0n) + (al_truthy(hasMov) ? 1n : 0n)))))));
-  return cons(n, p3);
+  const hasCnt = hasMov;
+  if (((al_equal(r, 16n) || al_equal(r, 17n)) && (!al_truthy(hasLdr)))) {
+    return null;
+  } else {
+    const p0 = [s0];
+    const p1 = (al_truthy(hasLdr) ? cons(head(r1), p0) : p0);
+    const p2 = (al_truthy(hasCnt) ? cons(head(r2), p1) : p1);
+    const p3 = (al_truthy(hasMov) ? cons(head(r3), p2) : p2);
+    const n = al_wrap((1n + al_wrap(((al_truthy(hasLdr) ? 1n : 0n) + al_wrap(((al_truthy(hasCnt) ? 1n : 0n) + (al_truthy(hasMov) ? 1n : 0n)))))));
+    return cons(n, p3);
+  }
 }
 
 /**
@@ -4486,7 +4492,11 @@ function xaBeA64PeepEpiMatch(term, revPref, hasMv) {
       return null;
     } else if (al_truthy(isMvPub)) {
       const mv = xaBeA64PeepEpiMvPref(rem);
-      return [al_wrap((n + head(mv))), null, cons(term, xaAppendFast(tail(mv), core))];
+      if ((mv === null)) {
+        return [n, null, cons(term, core)];
+      } else {
+        return [al_wrap((n + head(mv))), null, cons(term, xaAppendFast(tail(mv), core))];
+      }
     } else {
       return [n, hasClr, cons(term, core)];
     }

@@ -2886,7 +2886,10 @@ def xav_a64_gc_fn_fix_vars_insts(insts, cand: XaiStrIntMap, acc: XaiStrSet) -> X
                                                                                 if (al_equal(rop, "h.refine") or al_equal(rop, "l.copy") or al_equal(rop, "h.copy"))
                                                                                 else None
                                                                             ),
-                                                                            lambda: xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
+                                                                            lambda: al_or(
+                                                                                xav_a64_gc_lsel_fix_p(dst, rhs, acc),
+                                                                                lambda: xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2935,10 +2938,10 @@ def xav_a64_gc_fn_fix_vars_fp(blks, cand: XaiStrIntMap, jmap: dict[Any, Any], ba
         else:
             return xav_a64_gc_fn_fix_vars_fp(blks, cand, jmap, bad, a2, al_wrap((rem - 1)))
 
-# Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+# Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 # local
 def xav_a64_gc_fn_fix_vars_blks(blks, cand: XaiStrIntMap, acc: XaiStrSet) -> XaiStrSet:
-    a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, acc)
+    a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, xav_a64_gc_entry_fix_guards(blks, acc))
     if (not al_truthy(xav_a64_gc_any_nonentry_bparams_p(blks, None))):
         a2 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, a1)
         if al_num_eq(al_len(a2), al_len(a1)):
@@ -4413,53 +4416,48 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
     cs = al_at(st0, 9)
     pfix = al_at(st0, 14)
     om = al_at(st0, 15)
-    if al_eq(op, sym("movz")):
+    if (al_eq(op, sym("movz")) or al_eq(op, sym("movn"))):
         rd = xav_i1(ins)
         imm = xav_i2(ins)
         sh = xav_i3(ins)
-        if (not (al_truthy(fixnump(rd)) and al_truthy(fixnump(imm)) and al_truthy(fixnump(sh)))):
+        if (not (al_truthy(fixnump(rd)) and
+            al_truthy(fixnump(imm)) and
+            al_truthy(fixnump(sh)) and
+            (sh >= 0) and
+            (sh <= 3))):
             return st0
         else:
-            v = al_wrap((imm << (al_wrap((sh * 16)) & 63)))
-            fx0 = al_bool(al_num_eq((v & 7), 0))
+            v = xav_a64_movw_k48(op, imm, sh)
+            fx0 = (
+                (al_bool((sh > 0)) or al_bool(al_num_eq((imm & 7), 0)))
+                if al_eq(op, sym("movz"))
+                else (al_bool(al_num_eq(sh, 0)) and al_bool(al_num_eq((imm & 7), 7)))
+            )
+            tag_p = (fx0 if al_truthy(fx0) else (xav_a64_gc_const_tag_p(v) if al_truthy(fixnump(v)) else None))
             keep_ci = (
                 al_bool((not al_num_eq(rd, al_at(st0, 13)))) and
                 al_bool(al_num_eq((al_at(st0, 12) & xav_bit(rd)), 0))
             )
-            return xav_a64_gc_upd_gpr(st0, rd, xav_a64_gc_const_tag_p(v), al_bool((not al_truthy(fx0))), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
-    elif al_eq(op, sym("movn")):
-        rd = xav_i1(ins)
-        imm = xav_i2(ins)
-        sh = xav_i3(ins)
-        if (not (al_truthy(fixnump(rd)) and al_truthy(fixnump(imm)) and al_truthy(fixnump(sh)))):
-            return st0
-        else:
-            v = (al_wrap((imm << (al_wrap((sh * 16)) & 63))) ^ -1)
-            fx0 = al_bool(al_num_eq((v & 7), 0))
-            keep_ci = (
-                al_bool((not al_num_eq(rd, al_at(st0, 13)))) and
-                al_bool(al_num_eq((al_at(st0, 12) & xav_bit(rd)), 0))
-            )
-            return xav_a64_gc_upd_gpr(st0, rd, xav_a64_gc_const_tag_p(v), al_bool((not al_truthy(fx0))), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
+            return xav_a64_gc_upd_gpr(st0, rd, tag_p, (al_bool((not al_truthy(fx0))) if al_truthy(tag_p) else None), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
     elif al_eq(op, sym("movk")):
         rd = xav_i1(ins)
         imm = xav_i2(ins)
         sh0 = xav_i3(ins)
-        if (not (al_truthy(fixnump(rd)) and al_truthy(fixnump(imm)) and al_truthy(fixnump(sh0)))):
+        if (not (al_truthy(fixnump(rd)) and
+            al_truthy(fixnump(imm)) and
+            al_truthy(fixnump(sh0)) and
+            (sh0 >= 0) and
+            (sh0 <= 3))):
             return st0
         else:
-            sh = al_wrap((sh0 * 16))
-            v = (
-                ((cs.get(rd) & (al_wrap((65535 << (sh & 63))) ^ -1)) | al_wrap((imm << (sh & 63))))
-                if (rd in cs)
-                else None
-            )
-            fx0 = (al_bool(al_num_eq((v & 7), 0)) if al_truthy(fixnump(v)) else None)
+            v = (xav_a64_movk_k48(cs.get(rd), imm, sh0) if (rd in cs) else None)
+            fx0 = (al_bool(al_num_eq((v & 7), 0)) if al_truthy(fixnump(v)) else (xav_a64_gc_reg_pfix_p(rd, pfix) if (sh0 > 0) else None))
+            tag_p = (fx0 if al_truthy(fx0) else (xav_a64_gc_const_tag_p(v) if al_truthy(fixnump(v)) else None))
             keep_ci = (
                 al_bool((not al_num_eq(rd, al_at(st0, 13)))) and
                 al_bool(al_num_eq((al_at(st0, 12) & xav_bit(rd)), 0))
             )
-            return xav_a64_gc_upd_gpr(st0, rd, (xav_a64_gc_const_tag_p(v) if al_truthy(fixnump(v)) else None), (al_bool((not al_truthy(fx0))) if al_truthy(fixnump(v)) else None), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
+            return xav_a64_gc_upd_gpr(st0, rd, tag_p, (al_bool((not al_truthy(fx0))) if al_truthy(tag_p) else None), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
     elif al_eq(op, sym("mov-rr")):
         rd = xav_i1(ins)
         rs = xav_i2(ins)

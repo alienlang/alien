@@ -6142,7 +6142,12 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     }
   }();
   const auto f3 = al_if(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size")), [&]() { return xa_air_opt_l_o2_pre(f2); }, [&]() { return xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))); });
-  return xa_air_opt_l_o2_post_pre(al_if(al_truthy(wasm_p), [&]() { return f3; }, [&]() { return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f3)); }));
+  const auto f4 = xa_air_opt_l_o2_post_pre(f3);
+  if (al_truthy(wasm_p)) {
+    return f4;
+  } else {
+    return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f4));
+  }
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn(auto fn0) {

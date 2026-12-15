@@ -6070,7 +6070,19 @@ private fun xaAirR2S3fCinsts(insts: List<Any?>, i: Long, n: Long, b: Long, isLh:
                 null
             }
         }
-        val cv = if (bv == null && bv2 == null) xaAirR2S3fCmpVar(op, `as`, defM, swM, m8M) else null
+        val cv0 = if (bv == null && bv2 == null) xaAirR2S3fCmpVar(op, `as`, defM, swM, m8M) else null
+        val cv = run {
+            if (cv0 != null &&
+                (!(isLh != null) ||
+                    run {
+                        val cdp = defbM[cv0]
+                        (pairp(cdp) && !(cdp.first == b))
+                    })) {
+                cv0
+            } else {
+                null
+            }
+        }
         val tv = run {
             when {
                 bv != null -> {

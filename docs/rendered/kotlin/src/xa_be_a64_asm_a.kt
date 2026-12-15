@@ -3104,8 +3104,9 @@ private fun xaBeA64PeepHasMvStoreP(xs: Any?): Any? {
     }
 }
 
-// Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-// Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+// Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+// Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+// prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 private fun xaBeA64PeepEpiMvPref(rem: Any?): Any? {
     val s0 = rem.first
     val r = nth(1L, s0)
@@ -3114,20 +3115,25 @@ private fun xaBeA64PeepEpiMvPref(rem: Any?): Any? {
         pairp(r1) &&
         (r1.first == listOf("ldr-x", 16L, 29L, 0L) || r1.first == listOf("ldur-x", 16L, 29L, 0L)))
     val r2 = if (hasLdr != null) r1.second else r1
-    val hasCnt = (pairp(r2) &&
+    val hasCnt0 = (pairp(r2) &&
         (r2.first == listOf("str-x", 16L, 28L, 216L) || r2.first == listOf("stur-x", 16L, 28L, 216L)))
-    val r3 = if (hasCnt != null) r2.second else r2
-    val hasMov = (hasCnt != null &&
+    val r3 = if (hasCnt0 != null) r2.second else r2
+    val hasMov = (hasCnt0 != null &&
         pairp(r3) &&
         r3.first.first == "movz" &&
         nth(1L, r3.first) == 16L &&
         nth(3L, r3.first) == 0L)
-    val p0 = listOf(s0)
-    val p1 = if (hasLdr != null) Pair(r1.first, p0) else p0
-    val p2 = if (hasCnt != null) Pair(r2.first, p1) else p1
-    val p3 = if (hasMov != null) Pair(r3.first, p2) else p2
-    val n = 1L + ((if (hasLdr != null) 1L else 0L) + ((if (hasCnt != null) 1L else 0L) + (if (hasMov != null) 1L else 0L)))
-    return Pair(n, p3)
+    val hasCnt = hasMov
+    if ((r == 16L || r == 17L) && !(hasLdr != null)) {
+        return null
+    } else {
+        val p0 = listOf(s0)
+        val p1 = if (hasLdr != null) Pair(r1.first, p0) else p0
+        val p2 = if (hasCnt != null) Pair(r2.first, p1) else p1
+        val p3 = if (hasMov != null) Pair(r3.first, p2) else p2
+        val n = 1L + ((if (hasLdr != null) 1L else 0L) + ((if (hasCnt != null) 1L else 0L) + (if (hasMov != null) 1L else 0L)))
+        return Pair(n, p3)
+    }
 }
 
 // Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
@@ -3153,7 +3159,11 @@ private fun xaBeA64PeepEpiMatch(term: Any?, revPref: Any?, hasMv: Any?): Any? {
                 }
                 isMvPub != null -> {
                     val mv = xaBeA64PeepEpiMvPref(rem)
-                    return listOf(n + mv.first, null, Pair(term, xaAppendFast(mv.second, core)))
+                    if (mv == null) {
+                        return listOf(n, null, Pair(term, core))
+                    } else {
+                        return listOf(n + mv.first, null, Pair(term, xaAppendFast(mv.second, core)))
+                    }
                 }
                 else -> {
                     return listOf(n, hasClr, Pair(term, core))
