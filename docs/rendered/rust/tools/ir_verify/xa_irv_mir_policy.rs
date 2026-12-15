@@ -5187,10 +5187,11 @@ pub fn xav_amir_arity_need(m: i64) -> i64 {
 /// allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
 /// slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
 /// (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
-/// in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
-/// call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
-/// address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
-/// define (but in Tier A another unit's export) fail closed.
+/// in rsi must be a non-negative same-block constant covering them (`-1` is the variadic sentinel in `rt_call_clo`,
+/// which skips the fixed-arity check and passes raw `argc`/`argv` in `rdi`/`rsi`): a guarded closure call trusts the
+/// arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry address is
+/// xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not define (but
+/// in Tier A another unit's export) fail closed.
 // local
 fn xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: i64, rt_tbls: Val) -> String {
     if (!(al_truthy(&(xav_cfi_has_p(al_at(st, 14), 32, 7))))) {
@@ -5201,14 +5202,15 @@ fn xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: i64, rt_tbls: Va
         let amap = xav_rt_tbl(rt_tbls, 7, HashMap::new());
         let k = (if (!stringp(lbl)) { 0 } else { (if ext.contains_key(lbl) { ext.get(lbl) } else { 0 }) });
         let need = (if (stringp(lbl) && amap.contains_key(lbl)) { xav_amir_arity_need(amap.get(lbl)) } else { 0 });
-        let arity = (if (need > 0) { xav_amir_const_src(imap, al_wrap((idx - 1)), 6, 64) } else { 0 });
+        let arity = xav_amir_const_src(imap, al_wrap((idx - 1)), 6, 64);
         let nenv = (if (k > 0) { xav_amir_const_src(imap, al_wrap((idx - 1)), 2, 64) } else { 0 });
         if (!stringp(lbl)) {
             "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry"
         } else if ((!amap.contains_key(lbl)) &&
             (al_truthy(&(xav_rt_strict_unpriv_p(rt_tbls))) || al_truthy(&(xav_amir_fn_same_unit_p(lbl))))) {
             concat("rt_alloc_clo of ", lbl, ", a closure body this dump does not define (its captured slots are unknown)")
-        } else if ((need > 0) && ((!al_truthy(&(fixnump(arity)))) || ((arity >= 0) && (arity < need)))) {
+        } else if (((need > 0) && ((!al_truthy(&(fixnump(arity)))) || (arity < need))) ||
+            (al_truthy(&(fixnump(arity))) && (arity < 0))) {
             concat("rt_alloc_clo of ", lbl, " declares arity ", (if al_truthy(&(fixnump(arity))) { arity.to_string() } else { "<no same-block constant>" }), " in rsi, but its body reads ", need.to_string(), " argument registers")
         } else if (k == 0) {
             ""

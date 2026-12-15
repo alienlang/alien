@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2073,6 +2073,21 @@ def xav_a64_hdl_elig_m(st: list[Any], trap_p: bool) -> int:
 # which keeps it clear of the far-negative code-address markers.
 def xav_a64_k48_p(c: int) -> bool:
     return (al_bool((c >= -281474976710656)) and al_bool((c < 281474976710656)))
+
+# True when a tracked stack/TC byte offset lies inside `[-10^9, 10^9]`, preventing 61-bit fixnum wraparound.
+def xav_a64_off_ok_p(x: int) -> bool:
+    return (al_bool((x >= -1000000000)) and al_bool((x <= 1000000000)))
+
+# Add signed byte offsets `bo` and `delta`, returning `bo + delta` when both inputs and sum fit `[-10^9, 10^9]`, else nil.
+def xav_a64_off_add(bo: int, delta: int) -> int | None:
+    if (al_truthy(xav_a64_off_ok_p(bo)) and al_truthy(xav_a64_off_ok_p(delta))):
+        s = al_wrap((bo + delta))
+        if al_truthy(xav_a64_off_ok_p(s)):
+            return s
+        else:
+            return None
+    else:
+        return None
 
 # `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact
 # (xav-a64-k48-p: `hi` 0 or 65535, such as `movn rd 3 0`, -4, or a `movk rd 0 3` on a 48-bit constant), else

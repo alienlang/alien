@@ -2224,13 +2224,19 @@ def xav_a64_step_frame(ins: list[Any], st: list[Any], wmask: int, fn_name: str, 
                 return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": unaligned stack pointer sp (" + str(nsp) + ")"))
             elif (nsp > (fpo if (al_truthy(fr) or al_truthy(fps)) else 0)):
                 return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": stack pointer sp raised above frame base"))
+            elif (not al_truthy(xav_a64_off_ok_p(nsp))):
+                return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": stack pointer sp out of frame bounds"))
             else:
                 return (True, nsp, fr, fps, fpo, "")
     elif ((al_eq(op, sym("sub-ext")) or al_eq(op, sym("add-ext"))) and al_num_eq(xav_i1(ins), 31)):
         if (al_num_eq(xav_i2(ins), 31) and (xav_i3(ins) in consts)):
             mag = consts.get(xav_i3(ins))
-            nsp = (al_wrap((sp - mag)) if al_eq(op, sym("sub-ext")) else al_wrap((sp + mag)))
-            if ((mag > 0) and
+            nsp = (
+                xav_a64_off_add(sp, (al_wrap((0 - mag)) if al_eq(op, sym("sub-ext")) else mag))
+                if ((mag > 0) and al_truthy(xav_a64_off_ok_p(mag)))
+                else None
+            )
+            if (al_truthy(fixnump(nsp)) and
                 al_num_eq((nsp & 15), 0) and
                 (nsp <= (fpo if (al_truthy(fr) or al_truthy(fps)) else 0))):
                 return (True, nsp, fr, fps, fpo, "")
@@ -2380,10 +2386,18 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
             )
             delta = (al_wrap((0 - mag)) if (al_eq(op, sym("sub-i")) or al_eq(op, sym("sub-i12"))) else mag)
             if (al_num_eq(rn, 28) or (rn in tc_in)):
-                return (map_put(tc0, rd, al_wrap(((0 if al_num_eq(rn, 28) else tc_in.get(rn)) + delta))), stk0, unk0, ctop0, ccand0, crec0)
+                no = xav_a64_off_add((0 if al_num_eq(rn, 28) else tc_in.get(rn)), delta)
+                if al_truthy(fixnump(no)):
+                    return (map_put(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0)
+                else:
+                    return (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
             elif ((al_truthy(framed) and al_num_eq(rn, 29)) or al_num_eq(rn, 31) or (rn in stk_in)):
                 bo = (fp_off if al_num_eq(rn, 29) else (sp_off if al_num_eq(rn, 31) else stk_in.get(rn)))
-                return (tc0, map_put(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0)
+                no = xav_a64_off_add(bo, delta)
+                if al_truthy(fixnump(no)):
+                    return (tc0, map_put(stk0, rd, no), unk0, ctop0, ccand0, crec0)
+                else:
+                    return (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
             elif (al_eq(op, sym("add-i")) and
                 al_num_eq(delta, 32) and
                 (rn < 31) and
@@ -2403,7 +2417,11 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
             rn = xav_i2(ins)
             rm = xav_i3(ins)
             is_sub = (al_eq(op, sym("sub-r")) or al_eq(op, sym("sub-ext")))
-            has_c = (al_bool((rm in consts)) and al_bool((consts.get(rm) >= 0)))
+            has_c = (
+                (xav_a64_off_ok_p(consts.get(rm)) if (consts.get(rm) >= 0) else None)
+                if (rm in consts)
+                else None
+            )
             delta = (
                 (al_wrap((0 - consts.get(rm))) if al_truthy(is_sub) else consts.get(rm))
                 if al_truthy(has_c)
@@ -2412,17 +2430,23 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
             pm = (xav_a64_all_ptr_mask(st) | (xav_bit(31) if (al_eq(op, sym("add-ext")) or al_eq(op, sym("sub-ext"))) else 0))
             rm_ptr = (al_bool((rm < 31)) and al_bool((not al_num_eq((pm & xav_bit(rm)), 0))))
             if ((not al_truthy(rm_ptr)) and (al_num_eq(rn, 28) or (rn in tc_in))):
-                if al_truthy(has_c):
-                    return (map_put(tc0, rd, al_wrap(((0 if al_num_eq(rn, 28) else tc_in.get(rn)) + delta))), stk0, unk0, ctop0, ccand0, crec0)
+                no = (
+                    xav_a64_off_add((0 if al_num_eq(rn, 28) else tc_in.get(rn)), delta)
+                    if al_truthy(has_c)
+                    else None
+                )
+                if al_truthy(fixnump(no)):
+                    return (map_put(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0)
                 else:
                     return (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
             elif ((not al_truthy(rm_ptr)) and
                 ((al_truthy(framed) and al_num_eq(rn, 29)) or
                     ((al_eq(op, sym("add-ext")) or al_eq(op, sym("sub-ext"))) and al_num_eq(rn, 31)) or
                     (rn in stk_in))):
-                if al_truthy(has_c):
-                    bo = (fp_off if al_num_eq(rn, 29) else (sp_off if al_num_eq(rn, 31) else stk_in.get(rn)))
-                    return (tc0, map_put(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0)
+                bo = (fp_off if al_num_eq(rn, 29) else (sp_off if al_num_eq(rn, 31) else stk_in.get(rn)))
+                no = (xav_a64_off_add(bo, delta) if al_truthy(has_c) else None)
+                if al_truthy(fixnump(no)):
+                    return (tc0, map_put(stk0, rd, no), unk0, ctop0, ccand0, crec0)
                 else:
                     return (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
             elif (not al_num_eq((xav_a64_gpr_val_read_mask(ins) & pm), 0)):

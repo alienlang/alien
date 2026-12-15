@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 19 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 20 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6522,7 +6522,129 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   };
 }
 
-/// Expected rejection reasons for `xav-air-neg-soundness-cases` and `xav-air-neg-vpack-cases`.
+/// Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes.
+// local
+[[nodiscard]] std::vector<AlVal> xav_air_neg_clo_fpx_cases() {
+  return std::vector<AlVal>{
+    al_cons("air-mir-neg-alloc-clo-arity-neg1", al_list(
+      al_sym("xa-air-mir-dump"),
+      "neg",
+      nullptr,
+      nullptr,
+      al_list(
+        al_list(
+          "xfn_clo_n1_body",
+          int64_t{0},
+          int64_t{32},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_clo_n1_body"),
+            al_list(int64_t{1}, int64_t{0}, int64_t{7}),
+            al_list(int64_t{23}, int64_t{0}, int64_t{6}),
+            al_list(int64_t{23}, int64_t{0}, int64_t{2}),
+            al_list(int64_t{23}, int64_t{0}, int64_t{1}),
+            al_list(int64_t{23}, int64_t{0}, int64_t{8}),
+            al_list(int64_t{23}, int64_t{0}, int64_t{9}),
+            al_list(int64_t{21})
+          )
+        ),
+        al_list(
+          "xfn_clo_n1_main",
+          int64_t{0},
+          int64_t{32},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_clo_n1_main"),
+            al_list(int64_t{18}, int64_t{5}),
+            al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+            al_list(int64_t{20}, int64_t{0}),
+            al_list(int64_t{12}, int64_t{4}, int64_t{16}),
+            al_list(int64_t{15}, int64_t{7}, "xfn_clo_n1_body"),
+            al_list(int64_t{4}, int64_t{6}, int64_t{-1}),
+            al_list(int64_t{4}, int64_t{2}, int64_t{0}),
+            al_list(int64_t{4}, int64_t{1}, int64_t{7}),
+            al_list(int64_t{9}, "rt_alloc_clo"),
+            al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+            al_list(int64_t{19}, int64_t{5}),
+            al_list(int64_t{21})
+          )
+        )
+      )
+    )),
+    al_cons("air-mir-neg-alloc-clo-arity-neg1-zero", al_list(
+      al_sym("xa-air-mir-dump"),
+      "neg",
+      nullptr,
+      nullptr,
+      al_list(
+        al_list(
+          "xfn_clo_n2_body",
+          int64_t{0},
+          int64_t{32},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_clo_n2_body"),
+            al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+            al_list(int64_t{21})
+          )
+        ),
+        al_list(
+          "xfn_clo_n2_main",
+          int64_t{0},
+          int64_t{32},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_clo_n2_main"),
+            al_list(int64_t{18}, int64_t{5}),
+            al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+            al_list(int64_t{20}, int64_t{0}),
+            al_list(int64_t{12}, int64_t{4}, int64_t{16}),
+            al_list(int64_t{15}, int64_t{7}, "xfn_clo_n2_body"),
+            al_list(int64_t{4}, int64_t{6}, int64_t{-1}),
+            al_list(int64_t{4}, int64_t{2}, int64_t{0}),
+            al_list(int64_t{4}, int64_t{1}, int64_t{7}),
+            al_list(int64_t{9}, "rt_alloc_clo"),
+            al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+            al_list(int64_t{19}, int64_t{5}),
+            al_list(int64_t{21})
+          )
+        )
+      )
+    )),
+    xav_amir_neg(
+      "air-mir-neg-fpx-vfmadd231pd-110",
+      "xfn_fpx_n1",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_fpx_n1"),
+      al_list(int64_t{110}, int64_t{0}, int64_t{1}, int64_t{2}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-fpx-vfmadd231sd-161",
+      "xfn_fpx_n2",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_fpx_n2"),
+      al_list(int64_t{161}, int64_t{0}, int64_t{1}, int64_t{2}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-fpx-vfmadd213pd-175",
+      "xfn_fpx_n3",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_fpx_n3"),
+      al_list(int64_t{175}, int64_t{0}, int64_t{1}, int64_t{2}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{21})
+    ),
+  };
+}
+
+/// Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`.
 [[nodiscard]] XaiStrPairList xav_air_neg_expected_soundness() {
   return al_list(
     al_cons("air-mir-neg-rep-movsb-rsi-root", "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
@@ -6545,7 +6667,12 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
     al_cons("air-neg-vpack-wide4-scalar-ops", "f/entry: v.pack requires two (vec f64 2) operands"),
     al_cons("air-neg-vpack-mixed-lanes", "f/entry: v.pack (vec f64 2) requires two f64 or two (vec f64 2) operands"),
     al_cons("air-neg-vpack-dst-mty-mismatch", "f/entry: v.pack needs one destination matching its (type T)"),
-    al_cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))")
+    al_cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))"),
+    al_cons("air-mir-neg-alloc-clo-arity-neg1", "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers"),
+    al_cons("air-mir-neg-alloc-clo-arity-neg1-zero", "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers"),
+    al_cons("air-mir-neg-fpx-vfmadd231pd-110", "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard"),
+    al_cons("air-mir-neg-fpx-vfmadd231sd-161", "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard"),
+    al_cons("air-mir-neg-fpx-vfmadd213pd-175", "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard")
   );
 }
 
@@ -6617,6 +6744,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       xav_air_neg_u64_cases(),
       xav_air_neg_soundness_cases(),
       xav_air_neg_vpack_cases(),
+      xav_air_neg_clo_fpx_cases(),
       xav_air_neg_leaf_cases(),
       xav_air_neg_nilm_cases()
     ),

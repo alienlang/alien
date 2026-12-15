@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -5472,11 +5472,214 @@ xav_a64_csp_neg_movw_cases() ->
         ]
     ].
 
+%% Negative AArch64 MIR and A-CSP fixtures sealing 61-bit fixnum wraparound in `tc`/`stk` pointer offsets,
+%% `sub-ext` stack-frame sizing, and A-CSP `add-r-lsl`/`add-r`/`and-bm` constant folding.
+% local
+% -spec xav_a64_neg_wrap_cases() -> list().
+xav_a64_neg_wrap_cases() ->
+    [
+        [
+            "a64-neg-subext-sp-140tb",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_sp",
+                0,
+                [
+                    [lbl, "xfn_wrap_sp"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [movz, 1, 32768, 2],
+                    ['sub-ext', 31, 31, 1],
+                    ['add-ext', 31, 31, 1],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unaligned or out-of-range sp ext adjustment"
+        ],
+        [
+            "a64-neg-tc-add-k48-overflow",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_tc",
+                0,
+                [
+                    [lbl, "xfn_wrap_tc"],
+                    ['mov-rr', 0, 28],
+                    [movz, 1, 65535, 2],
+                    ['add-r', 0, 0, 1],
+                    [movz, 3, 0, 0],
+                    ['str-x', 3, 0, 232],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ]
+            ),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-stk-sub-k48-overflow",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_stk",
+                0,
+                [
+                    [lbl, "xfn_wrap_stk"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['mov-rr', 0, 29],
+                    [movz, 1, 65535, 2],
+                    ['sub-r', 0, 0, 1],
+                    [movz, 3, 7, 0],
+                    ['stur-x', 3, 0, -16],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-csp-neg-addrlsl-61bit-wrap-tag3",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_lsl3",
+                1,
+                [
+                    [lbl, "xfn_wrap_lsl3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 1, 0],
+                    ['stur-x', 16, 29, -8],
+                    [movz, 17, 7, 0],
+                    ['stur-x', 17, 29, -16],
+                    [movz, 0, 3, 0],
+                    [movz, 1, 1, 2],
+                    ['add-r-lsl', 16, 0, 1, 29],
+                    ['stur-x', 16, 29, -16],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+        ],
+        [
+            "a64-csp-neg-addrlsl-61bit-wrap-nil",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_lsl7",
+                1,
+                [
+                    [lbl, "xfn_wrap_lsl7"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 1, 0],
+                    ['stur-x', 16, 29, -8],
+                    [movz, 17, 7, 0],
+                    ['stur-x', 17, 29, -16],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 1, 2],
+                    ['add-r-lsl', 16, 0, 1, 29],
+                    ['stur-x', 16, 29, -16],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+        ],
+        [
+            "a64-csp-neg-addr-dbl-61bit-wrap-nil",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_dbl7",
+                1,
+                [
+                    [lbl, "xfn_wrap_dbl7"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 1, 0],
+                    ['stur-x', 16, 29, -8],
+                    [movz, 17, 7, 0],
+                    ['stur-x', 17, 29, -16],
+                    [movz, 1, 32768, 2],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-i', 1, 1, 7],
+                    ['stur-x', 1, 29, -16],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+        ],
+        [
+            "a64-csp-neg-andbm-imms59-wrap-nil",
+            true,
+            xav_a64_csp_t_dump(
+                "xfn_wrap_bm7",
+                1,
+                [
+                    [lbl, "xfn_wrap_bm7"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 1, 0],
+                    ['stur-x', 16, 29, -8],
+                    [movz, 17, 7, 0],
+                    ['stur-x', 17, 29, -16],
+                    [movz, 1, 0, 0],
+                    ['orr-bm', 1, 1, 0, 59],
+                    ['add-i', 1, 1, 1],
+                    ['add-r', 1, 1, 1],
+                    ['add-i', 1, 1, 7],
+                    ['stur-x', 1, 29, -16],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-16]"
+        ]
+    ].
+
 %% All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ xav_a64_neg_x27_pin_cases()))))))))))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_gc_bm0_csel_cases() ++ (xav_a64_neg_r703_cases() ++ (xav_a64_neg_l2_cases() ++ (xav_a64_csp_neg_r1074_cases() ++ (xav_a64_csp_neg_tag0_cases() ++ (xav_a64_csp_neg_movw_cases() ++ (xav_a64_neg_wrap_cases() ++ xav_a64_neg_x27_pin_cases())))))))))))))).
 
 %% `xs` without its first `k` elements.
 % local
