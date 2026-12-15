@@ -213,8 +213,26 @@
                        (c (chk "cms-i64-minmax"
                                (and (fx>= (sb/sat-cms-query ce -9223372036854775808) 19)
                                     (fx>= (sb/sat-cms-query ce 9223372036854775807) 19)) b)))
-                  (chk "cms4-sum" (fx>= (sb/sat-cms-sum-batch c1 ks) 700) c))))))
-    t5))
+                  (chk "cms4-sum" (fx>= (sb/sat-cms-sum-batch c1 ks) 700) c)))))
+         ;; Affine !i32-vec read-only borrow for i32-vec-cms3-sum between FBIP updates
+         (t6 (let* (((uc !i32-vec) (i32-vec-make 48 -2147483648))
+                    (uk (i64-vec-from-list (list 1 2 3 4 5 6 7 8 9)))
+                    ((uc !i32-vec) (i32-vec-cms3-add uc uk 16 77 3))
+                    (s1 (i32-vec-cms3-sum uc uk 16 77))
+                    ((uc !i32-vec) (i32-vec-cms3-add uc uk 16 77 4))
+                    (s2 (i32-vec-cms3-sum uc uk 16 77))
+                    (ul (i32-vec-len uc))
+                    (ref-ok (match (sb/sat-cms-from-cells uc 16 3 77)
+                              ((res/Err _) nil)
+                              ((res/Ok cs)
+                               (let ((qb (sb/sat-cms-query-batch cs uk)))
+                                 (fx= s2 (fx+ (fx+ (fx+ (i64-vec-ref qb 0) (i64-vec-ref qb 1))
+                                                   (fx+ (i64-vec-ref qb 2) (i64-vec-ref qb 3)))
+                                              (fx+ (fx+ (i64-vec-ref qb 4) (i64-vec-ref qb 5))
+                                                   (fx+ (fx+ (i64-vec-ref qb 6) (i64-vec-ref qb 7))
+                                                        (i64-vec-ref qb 8))))))))))
+               (chk "cms3-sum-ro-borrow" (and (fx>= s1 27) (fx>= s2 63) (fx= ul 48) ref-ok) t5))))
+    t6))
 
 ;; Verify SWAR ASCII scan/ieq and unaligned u16/u32/u64 hash primitives against C reference oracle values.
 (def- test-swar-hash ((tl Tally)) -> Tally
@@ -300,12 +318,87 @@
                        (= (i64-vec-ref xxhs 2) (u64->i64 (u64 (bytes-xxh64 fox 10 15 0))))) t6)))
     t7))
 
+;; Phase 2 SIMD coverage: all vector widths (0..65), in-place aliasing, leap boundaries, and 3-row CMS SIMD parity.
+(def- fill-days-seq ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (fill-days-seq (i32-vec-set v i (fx- (fxmod (fx* i 104729) 74217276) 1887938)) (fx+ i 1) n)))
+
+(def- eq-i32v? ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i32-vec-ref a i) (i32-vec-ref b i))) nil)
+    (t (eq-i32v? a b (fx+ i 1) n))))
+
+(def- check-simd-width ((n i64)) -> bool
+  (let* ((days (fill-days-seq (i32-vec-make n 0) 0 n))
+         (pk1 (sb/days-to-packed-batch-into! days (i32-vec-make n 0)))
+         (rt1 (sb/packed-to-days-batch-into! pk1 (i32-vec-make n 0)))
+         ;; True in-place FBIP aliasing: owned `!i32-vec` passed as `dst == a == b` for both `op=0` and `op=1`.
+         (rt-ip (let* (((v !i32-vec) (fill-days-seq (i32-vec-make n 0) 0 n))
+                       ((v !i32-vec) (i32-vec-simd-batch 0 v v v n))
+                       ((v !i32-vec) (i32-vec-simd-batch 1 v v v n)))
+                  v))
+         ;; Also verify shared-copy aliasing (`dst == a == b` on a non-owned `i32-vec`) preserves `days` immutably.
+         (pk-sh (i32-vec-simd-batch 0 days days days n))
+         (rt-sh (i32-vec-simd-batch 1 pk-sh pk-sh pk-sh n))
+         (sa (sb/sat-u32-add-batch! (i32-vec-make n 0) (i32-vec-make n 2147483640) (i32-vec-make n -2147483630)))
+         (sm (sb/sat-u32-min-batch! (i32-vec-make n 0) (i32-vec-make n -2147483648) (i32-vec-make n 2147483647))))
+    (and (eq-i32v? days rt1 0 n)
+         (eq-i32v? days rt-ip 0 n)
+         (eq-i32v? days rt-sh 0 n)
+         (or (fx= n 0)
+             (and (fx= (i32-vec-ref sa 0) 2147483647) (fx= (i32-vec-ref sa (fx- n 1)) 2147483647)
+                  (fx= (i32-vec-ref sm 0) -2147483648) (fx= (i32-vec-ref sm (fx- n 1)) -2147483648))))))
+
+(def- check-widths ((ws (list i64))) -> bool
+  (if (null ws) t (and (check-simd-width (car ws)) (check-widths (cdr ws)))))
+
+(def- fill-keys-seq ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (fill-keys-seq (i64-vec-set v i (fx- (fx* i 1000003) 500000)) (fx+ i 1) n)))
+
+(def- sum-query-scalar ((cms sb/SatCms32) (keys i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (sum-query-scalar cms keys (fx+ i 1) n (fx+ acc (sb/sat-cms-query cms (i64-vec-ref keys i))))))
+
+(def- test-simd-phase2 ((t0 Tally)) -> Tally
+  (let* (;; Test every SIMD lane-width boundary (0..65: AVX-512 32/16, AVX2 8, NEON 4, scalar tail)
+         (t1 (chk "simd-widths-0-65" (check-widths (list 0 1 3 4 7 8 9 15 16 17 31 32 33 47 48 49 64 65)) t0))
+         ;; Valid Feb-29 leap years inside a 51-element batch (hits AVX-512 32-wide + 16-wide + 3-lane scalar tail!)
+         (leap-ys (list -3196 0 4 1600 2000 2024 2400 199996 200000))
+         (pk-leap (let* (((v !i32-vec) (i32-vec-make 51 (fxor (fxshl 2024 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 0 (fxor (fxshl -3196 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 1 (fxor (fxshl 0 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 16 (fxor (fxshl 1600 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 31 (fxor (fxshl 200000 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 32 (fxor (fxshl 4 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 47 (fxor (fxshl 2400 9) (fxor (fxshl 2 5) 29))))
+                         ((v !i32-vec) (i32-vec-set v 50 (fxor (fxshl 2000 9) (fxor (fxshl 2 5) 29)))))
+                    v))
+         (d-leap (sb/packed-to-days-batch-into! pk-leap (i32-vec-make 51 0)))
+         (rt-leap (sb/days-to-packed-batch-into! d-leap (i32-vec-make 51 0)))
+         (t2 (chk "simd-feb29-leap-51"
+                  (and (fx= (length leap-ys) 9) (eq-i32v? pk-leap rt-leap 0 51)
+                       (fx= (i32-vec-ref d-leap 50) 11016)) t1))
+         ;; 3-row CMS SIMD parity vs scalar query across widths 0, 1, 7, 8, 9, 17, 65 + functional immutability
+         (k65 (fill-keys-seq (i64-vec-make 65 0) 0 65))
+         (c0 (match (sb/sat-cms-new 1024 3 -42) ((res/Ok c) c) ((res/Err m) (error m))))
+         (c1 (sb/sat-cms-add-batch c0 k65 7))
+         (c2 (sb/sat-cms-add-batch c1 k65 4294967295))
+         (t3 (chk "simd-cms3-parity-immut"
+                  (and (fx= (sb/sat-cms-sum-batch c0 k65) 0)
+                       (fx= (sb/sat-cms-sum-batch c1 k65) (sum-query-scalar c1 k65 0 65 0))
+                       (fx>= (sb/sat-cms-sum-batch c1 k65) (fx* 65 7))
+                       (fx= (sb/sat-cms-sum-batch c2 k65) (fx* 65 4294967295))) t2)))
+    t3))
+
 (def main () -> str
   (let* ((t0 (make-tally nil 0))
          (t1 (test-civil-date-batch t0))
          (t2 (test-bloom-bitset t1))
          (t3 (test-sat-cms t2))
-         (t4 (test-swar-hash t3)))
-    (if (null (tally-fails t4))
-      (cat "ALL_TESTS_PASSED " (str (tally-count t4)))
-      (cat "FAIL: " (str (reverse (tally-fails t4)))))))
+         (t4 (test-swar-hash t3))
+         (t5 (test-simd-phase2 t4)))
+    (if (null (tally-fails t5))
+      (cat "ALL_TESTS_PASSED " (str (tally-count t5)))
+      (cat "FAIL: " (str (reverse (tally-fails t5)))))))

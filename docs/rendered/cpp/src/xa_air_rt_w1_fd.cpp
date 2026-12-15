@@ -3260,7 +3260,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       sexp(al_sym("=="), al_sym("c0"), int64_t{50}),
                       sexp(al_sym("=="), al_sym("c1"), int64_t{0})
                     ),
-                    sexp(al_sym("set!"), al_sym("v"), sexp(al_sym("and"), al_sym("hw"), int64_t{-21})),
+                    sexp(al_sym("set!"), al_sym("v"), sexp(al_sym("and"), al_sym("hw"), int64_t{-117})),
                     sexp(
                       al_sym("if"),
                       sexp(
@@ -3268,7 +3268,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         sexp(al_sym("=="), al_sym("c0"), int64_t{51}),
                         sexp(al_sym("=="), al_sym("c1"), int64_t{0})
                       ),
-                      sexp(al_sym("set!"), al_sym("v"), sexp(al_sym("and"), al_sym("hw"), int64_t{-17})),
+                      sexp(al_sym("set!"), al_sym("v"), sexp(al_sym("and"), al_sym("hw"), int64_t{-113})),
                       sexp(al_sym("set!"), al_sym("v"), al_sym("hw"))
                     )
                   )

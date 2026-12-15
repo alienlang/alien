@@ -896,7 +896,10 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["vecx_sub", 3],
         vec!["vecx_take", 2],
         vec!["vecx_drop", 2],
-        vec!["vecx_tail", 1]
+        vec!["vecx_tail", 1],
+        vec!["i32_vec_simd_batch", 5],
+        vec!["i32_vec_cms3_add", 5],
+        vec!["i32_vec_cms3_sum", 4]
     ], __th_3);
     xa_air_rt_bclo_add_specs(xa_word_u64_bclo_specs(), __th_4)
 }

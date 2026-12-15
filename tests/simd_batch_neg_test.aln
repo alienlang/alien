@@ -1,0 +1,45 @@
+;;; Negative validation tests for `i32-vec-simd-batch` civil-date domain & leap-year rejection.
+;;; Exercises 32-bit shift-wraparound boundaries (`+/-2^30`, `INT32_MIN`, `INT32_MAX`) and invalid
+;;; proleptic Gregorian dates across SIMD widths (1, 8, 16, 32, 49) and lane positions.
+
+(import simd_batch :as sb)
+
+;; True when calling `i32-vec-simd-batch` with `op` and a single bad value at `idx` in length `n` raises an error.
+(def- rejects-at? ((op i64) (good i64) (bad i64) (n i64) (idx i64)) -> bool !try
+  (let* ((a (i32-vec-set (i32-vec-make n good) idx bad))
+         (r (xa-try (lambda () (i32-vec-simd-batch op (i32-vec-make n 0) a a n)))))
+    (eq (vec-ref r 0) 'err)))
+
+;; Check every bad value across widths `ws` at first, middle, and last lane positions.
+(def- check-bad-widths ((op i64) (good i64) (bad i64) (ws (list i64))) -> bool !try
+  (if (null ws) t
+    (let ((n (car ws)))
+      (and (rejects-at? op good bad n 0)
+           (rejects-at? op good bad n (fx/ n 2))
+           (rejects-at? op good bad n (fx- n 1))
+           (check-bad-widths op good bad (cdr ws))))))
+
+;; Check every value in `bads` fails for all widths `ws`.
+(def- check-all-bad ((op i64) (good i64) (bads (list i64)) (ws (list i64))) -> bool !try
+  (if (null bads) t
+    (and (check-bad-widths op good (car bads) ws)
+         (check-all-bad op good (cdr bads) ws))))
+
+;; Pack `(y, m, d)` without validation to construct invalid packed-date probes.
+(def- raw-pk ((y i64) (m i64) (d i64)) -> i64
+  (fxor (fxshl y 9) (fxor (fxshl m 5) d)))
+
+;; Verify out-of-range epoch days (including `k * 2^30` wraparound probes) and invalid packed dates are rejected.
+(def main () -> str !try
+  (let* ((ws (list 1 8 16 32 49))
+         (bad-days (list -2147483648 -1073741824 -1887939 72329338 1073741824 1073741924 2147483647))
+         (bad-pks (list (raw-pk -3200 1 1) (raw-pk 200001 1 1)
+                        (raw-pk 2024 0 1) (raw-pk 2024 13 1) (raw-pk 2024 15 1)
+                        (raw-pk 2024 1 0) (raw-pk 2024 4 31) (raw-pk 2024 2 30) (raw-pk 2024 2 31)
+                        (raw-pk 1900 2 29) (raw-pk 2023 2 29) (raw-pk 2100 2 29) (raw-pk -3199 2 29)))
+         (ok-d (check-all-bad 0 0 bad-days ws))
+         (ok-p (check-all-bad 1 (raw-pk 2024 2 29) bad-pks ws))
+         (ok-lib (eq (vec-ref (xa-try (lambda () (sb/days-to-packed-batch-into! (i32-vec-make 16 1073741824) (i32-vec-make 16 0)))) 0) 'err)))
+    (if (and ok-d ok-p ok-lib)
+      "SIMD_BATCH_NEG_OK"
+      (cat "FAIL: ok-d=" (str ok-d) " ok-p=" (str ok-p) " ok-lib=" (str ok-lib)))))

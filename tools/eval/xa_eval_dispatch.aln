@@ -163,6 +163,9 @@
     (i32-vec-add (xae-b-i32-vec-add arg-vals genv))
     (i32-vec-dot (xae-b-i32-vec-dot arg-vals genv))
     (i32-vec-sum (xae-b-i32-vec-sum arg-vals genv))
+    (i32-vec-simd-batch (xae-b-i32-vec-simd-batch arg-vals genv))
+    (i32-vec-cms3-add (xae-b-i32-vec-cms3-add arg-vals genv))
+    (i32-vec-cms3-sum (xae-b-i32-vec-cms3-sum arg-vals genv))
     (u8-vec-make (xae-b-u8-vec-make arg-vals genv))
     (u8-vec-from-list (xae-b-u8-vec-from-list arg-vals genv))
     (u8-vecp (xae-b-u8-vecp arg-vals genv))
@@ -362,7 +365,7 @@
       f64-vec-from-list f64-vec-dot f64-vec-add f64-vec-mul f64-vec-scale f64-vec-axpy
       i64-vec-make i64-vec-from-list i64-vec-sum
       f32-vec-make f32-vec-from-list f32-vec-dot f32-vec-add f32-vec-scale
-      i32-vec-make i32-vec-from-list i32-vec-sum
+      i32-vec-make i32-vec-from-list i32-vec-sum i32-vec-simd-batch i32-vec-cms3-add i32-vec-cms3-sum
       u8-vec-make u8-vec-from-list u8-vec-sum
       bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-u32-at bytes-u64-at bytes-i64-at
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64
@@ -458,6 +461,7 @@
                  f32-vec-set f32-vec-dot f32-vec-add f32-vec-scale f32-vec-sum
                  i32-vec-make i32-vec-from-list i32-vecp i32-vec-len i32-vec-ref
                  i32-vec-set i32-vec-add i32-vec-dot i32-vec-sum
+                 i32-vec-simd-batch i32-vec-cms3-add i32-vec-cms3-sum
                  u8-vec-make u8-vec-from-list u8-vecp u8-vec-len u8-vec-ref
                  u8-vec-set u8-vec-copy-str u8-vec-copy-str-2d u8-vec-blit-2d u8-vec-find u8-vec-sum
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64< f64> f64=

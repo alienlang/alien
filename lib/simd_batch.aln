@@ -23,7 +23,7 @@
           hsieh-hash32 murmur3-hash32 murmur3-fmix64-batch! crc32c-batch! xxh64-batch!
           CivilDateBatch make-civildatebatch civildatebatch-years civildatebatch-months civildatebatch-days
           days-to-packed-batch packed-to-days-batch days-to-ymd-batch ymd-to-days-batch
-          days-to-packed-batch-into! ymd-to-days-batch-into!)
+          days-to-packed-batch-into! packed-to-days-batch-into! ymd-to-days-batch-into!)
 
   (import result :as res)
 
@@ -537,41 +537,19 @@
   (defmacro sat-min2-biased (a b)
     `(let ((__a ,a) (__b ,b)) (if (fx< __b __a) __b __a)))
 
-  ;; 4x-unrolled elementwise saturating u32 addition over biased i32-vec lanes.
-  (def- sat-add-loop ((dst !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !i32-vec) (i32-vec-set dst i (sat-add2-biased (i32-vec-ref a i) (i32-vec-ref b i))))
-              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (sat-add2-biased (i32-vec-ref a (fx+ i 1)) (i32-vec-ref b (fx+ i 1)))))
-              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (sat-add2-biased (i32-vec-ref a (fx+ i 2)) (i32-vec-ref b (fx+ i 2))))))
-         (sat-add-loop (i32-vec-set d3 (fx+ i 3) (sat-add2-biased (i32-vec-ref a (fx+ i 3)) (i32-vec-ref b (fx+ i 3))))
-                       a b (fx+ i 4) n)))
-      ((fx>= i n) dst)
-      (t (sat-add-loop (i32-vec-set dst i (sat-add2-biased (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n))))
-
+  ;; Hardware-accelerated elementwise saturating u32 addition over biased i32-vec lanes.
   (def sat-u32-add-batch! ((dst !i32-vec) (a i32-vec) (b i32-vec)) -> !i32-vec
     (let ((n (i32-vec-len a)))
       (if (or (not (fx= (i32-vec-len b) n)) (not (fx= (i32-vec-len dst) n)))
         (error "simd_batch: sat-u32-add-batch! length mismatch")
-        (sat-add-loop dst a b 0 n))))
+        (i32-vec-simd-batch 2 dst a b n))))
 
-  ;; 4x-unrolled elementwise unsigned u32 min over biased i32-vec lanes.
-  (def- sat-min-loop ((dst !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !i32-vec) (i32-vec-set dst i (sat-min2-biased (i32-vec-ref a i) (i32-vec-ref b i))))
-              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (sat-min2-biased (i32-vec-ref a (fx+ i 1)) (i32-vec-ref b (fx+ i 1)))))
-              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (sat-min2-biased (i32-vec-ref a (fx+ i 2)) (i32-vec-ref b (fx+ i 2))))))
-         (sat-min-loop (i32-vec-set d3 (fx+ i 3) (sat-min2-biased (i32-vec-ref a (fx+ i 3)) (i32-vec-ref b (fx+ i 3))))
-                       a b (fx+ i 4) n)))
-      ((fx>= i n) dst)
-      (t (sat-min-loop (i32-vec-set dst i (sat-min2-biased (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n))))
-
+  ;; Hardware-accelerated elementwise unsigned u32 min over biased i32-vec lanes.
   (def sat-u32-min-batch! ((dst !i32-vec) (a i32-vec) (b i32-vec)) -> !i32-vec
     (let ((n (i32-vec-len a)))
       (if (or (not (fx= (i32-vec-len b) n)) (not (fx= (i32-vec-len dst) n)))
         (error "simd_batch: sat-u32-min-batch! length mismatch")
-        (sat-min-loop dst a b 0 n))))
+        (i32-vec-simd-batch 3 dst a b n))))
 
   ;; 4x-unrolled saturating u32 scalar add over biased i32-vec lanes.
   (def- sat-adds-loop ((dst !i32-vec) (src i32-vec) (delta i64) (i i64) (n i64)) -> !i32-vec
@@ -602,23 +580,6 @@
             (__b (u64-and (u64* (u64-xor __a (u64-shr __a 13)) -1028477387) 4294967295)))
        (u64->fx (u64-and (u64-shr (u64* ,uw (u64-xor __b (u64-shr __b 16))) 32) 1048575))))
 
-  ;; 3-row saturating u32 increment for one 64-bit hash h.
-  (defmacro cms-sat-add3! (v h w uw w2 weight)
-    `(let* ((__h ,h)
-            (__x0 (u64-and __h 4294967295))
-            (__st (u64-or (u64-shr __h 32) 1))
-            (__x1 (u64-and (u64+ __x0 __st) 4294967295))
-            (__x2 (u64-and (u64+ __x1 __st) 4294967295))
-            (__c0 (cms-col-u64 __x0 ,uw))
-            (__c1 (fx+ ,w (cms-col-u64 __x1 ,uw)))
-            (__c2 (fx+ ,w2 (cms-col-u64 __x2 ,uw)))
-            (__v0 (sat-add-biased (i32-vec-ref ,v __c0) ,weight))
-            ((,v !i32-vec) (i32-vec-set ,v __c0 __v0))
-            (__v1 (sat-add-biased (i32-vec-ref ,v __c1) ,weight))
-            ((,v !i32-vec) (i32-vec-set ,v __c1 __v1))
-            (__v2 (sat-add-biased (i32-vec-ref ,v __c2) ,weight)))
-       (i32-vec-set ,v __c2 __v2)))
-
   ;; 3-row branchless unsigned u32 minimum lookup for one 64-bit hash h (returns unsigned u32 in [0, 2^32-1]).
   (defmacro cms-sat-qry3 (v h w uw w2)
     `(let* ((__h ,h)
@@ -630,24 +591,6 @@
             (__p1 (i32-vec-ref ,v (fx+ ,w (cms-col-u64 __x1 ,uw))))
             (__p2 (i32-vec-ref ,v (fx+ ,w2 (cms-col-u64 __x2 ,uw)))))
        (sat-u32-decode (sat-min2-biased (sat-min2-biased __p0 __p1) __p2))))
-
-  ;; 4x-ILP 3-row saturating u32 CMS batch update loop.
-  (def- cms-sat-add3-loop ((v !i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (seed i64) (weight i64)) -> !i32-vec
-    (let ((uw (u64 w)) (w2 (fxshl w 1)) (us (u64 seed)))
-      (cond
-        ((fx<= (fx+ i 4) n)
-         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
-                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
-                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
-                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
-                ((v !i32-vec) (cms-sat-add3! v h0 w uw w2 weight))
-                ((v !i32-vec) (cms-sat-add3! v h1 w uw w2 weight))
-                ((v !i32-vec) (cms-sat-add3! v h2 w uw w2 weight))
-                ((v !i32-vec) (cms-sat-add3! v h3 w uw w2 weight)))
-           (cms-sat-add3-loop v keys (fx+ i 4) n w seed weight)))
-        ((fx>= i n) v)
-        (t (cms-sat-add3-loop (cms-sat-add3! v (fmix64-u64 (u64 (i64-vec-ref keys i)) us) w uw w2 weight)
-                              keys (fx+ i 1) n w seed weight)))))
 
   ;; General-depth row saturating increment helper.
   (def- cms-sat-add-rows ((v !i32-vec) (row i64) (end i64) (w i64) (x i64) (st i64) (weight i64)) -> !i32-vec
@@ -697,7 +640,7 @@
         ((or (fx< weight 0) (fx> weight 4294967295))
          (error "simd_batch: sat-cms-add-batch-raw! weight out of u32 range"))
         ((fx= weight 0) cells)
-        ((fx= depth 3) (cms-sat-add3-loop cells keys 0 (i64-vec-len keys) width seed weight))
+        ((fx= depth 3) (i32-vec-cms3-add cells keys width seed weight))
         (t (cms-sat-add-gen-loop cells keys 0 (i64-vec-len keys) width nc seed weight)))))
 
   ;; Copy i32-vec into fresh owned !i32-vec (4x unrolled).
@@ -713,10 +656,14 @@
 
   ;; Functional saturating u32 CMS batch update returning updated SatCms32.
   (def sat-cms-add-batch ((cms SatCms32) (keys i64-vec) (weight i64)) -> SatCms32
-    (let* ((c (satcms32-cells cms)) (nc (i32-vec-len c))
-           (w (satcms32-width cms)) (d (satcms32-depth cms)) (s (satcms32-seed cms))
-           ((dst !i32-vec) (copy-i32v-loop c (i32-vec-make nc -2147483648) 0 nc)))
-      (make-satcms32 (sat-cms-add-batch-raw! dst keys w d s weight) w d s)))
+    (let ((c (satcms32-cells cms)) (w (satcms32-width cms)) (d (satcms32-depth cms)) (s (satcms32-seed cms)))
+      (cond
+        ((or (fx< weight 0) (fx> weight 4294967295))
+         (error "simd_batch: sat-cms-add-batch weight out of u32 range"))
+        ((fx= d 3) (make-satcms32 (i32-vec-cms3-add c keys w s weight) w d s))
+        (t (let* ((nc (i32-vec-len c))
+                  ((dst !i32-vec) (copy-i32v-loop c (i32-vec-make nc -2147483648) 0 nc)))
+             (make-satcms32 (sat-cms-add-batch-raw! dst keys w d s weight) w d s))))))
 
   ;; Single-key saturating u32 CMS point estimate (accepts any signed 64-bit int in [-2^63, 2^63-1], matching i64-vec).
   (def sat-cms-query ((cms SatCms32) (key int)) -> i64
@@ -761,22 +708,6 @@
         (cms-qry3-loop v keys (i64-vec-make n 0) 0 n w s)
         (cms-qry-gen-loop v keys (i64-vec-make n 0) 0 n w (fx* w d) s))))
 
-  ;; 4x-ILP 3-row CMS batch estimate sum (zero allocation).
-  (def- cms-sum3-loop ((v i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (seed i64) (acc i64)) -> i64
-    (let ((uw (u64 w)) (w2 (fxshl w 1)) (us (u64 seed)))
-      (cond
-        ((fx<= (fx+ i 4) n)
-         (let* ((h0 (fmix64-u64 (u64 (i64-vec-ref keys i)) us))
-                (h1 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 1))) us))
-                (h2 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 2))) us))
-                (h3 (fmix64-u64 (u64 (i64-vec-ref keys (fx+ i 3))) us))
-                (s (fx+ (fx+ (cms-sat-qry3 v h0 w uw w2) (cms-sat-qry3 v h1 w uw w2))
-                        (fx+ (cms-sat-qry3 v h2 w uw w2) (cms-sat-qry3 v h3 w uw w2)))))
-           (cms-sum3-loop v keys (fx+ i 4) n w seed (fx+ acc s))))
-        ((fx>= i n) acc)
-        (t (cms-sum3-loop v keys (fx+ i 1) n w seed
-                          (fx+ acc (cms-sat-qry3 v (fmix64-u64 (u64 (i64-vec-ref keys i)) us) w uw w2)))))))
-
   (def- cms-sum-gen-loop ((v i32-vec) (keys i64-vec) (i i64) (n i64) (w i64) (end i64) (seed i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let* ((h (fmix64-u64 (u64 (i64-vec-ref keys i)) (u64 seed)))
@@ -789,16 +720,16 @@
     (let ((v (satcms32-cells cms)) (w (satcms32-width cms)) (d (satcms32-depth cms))
           (s (satcms32-seed cms)) (n (i64-vec-len keys)))
       (if (fx= d 3)
-        (cms-sum3-loop v keys 0 n w s 0)
+        (i32-vec-cms3-sum v keys w s)
         (cms-sum-gen-loop v keys 0 n w (fx* w d) s 0))))
 
-  ;; Merge two compatible SatCms32 sketches via exact saturating u32 addition.
+  ;; Merge two compatible SatCms32 sketches via hardware-accelerated exact saturating u32 addition.
   (def sat-cms-merge ((a SatCms32) (b SatCms32)) -> (res/Result SatCms32 str)
     (let ((w (satcms32-width a)) (d (satcms32-depth a)) (s (satcms32-seed a)))
       (if (or (not (fx= w (satcms32-width b))) (not (fx= d (satcms32-depth b))) (not (fx= s (satcms32-seed b))))
         (res/Err "simd_batch: sat-cms-merge incompatible dimensions or seed")
         (let* ((ca (satcms32-cells a)) (cb (satcms32-cells b)) (nc (i32-vec-len ca)))
-          (res/Ok (make-satcms32 (sat-add-loop (i32-vec-make nc -2147483648) ca cb 0 nc) w d s))))))
+          (res/Ok (make-satcms32 (i32-vec-simd-batch 2 (i32-vec-make nc -2147483648) ca cb nc) w d s))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Unaligned u16/u32/u64 SWAR/SIMD ASCII Scan & Hash Helpers
@@ -1054,22 +985,6 @@
   ;; Columnar batch of proleptic Gregorian civil dates (parallel i32-vec columns).
   (struct CivilDateBatch (years i32-vec) (months i32-vec) (days i32-vec))
 
-  ;; Inline 8-era Neri-Schneider days -> signed packed (y<<9)|(m<<5)|d for z = day + 1888244 in [306, 74217581].
-  (defmacro batch-d2p-z-m (z)
-    `(let* ((n1# (fx+ (fxshl ,z 2) 3))
-            (c# (fxshr (fx* n1# 30103606) 42))
-            (r# (fxshr (fx- n1# (fx* c# 146097)) 2))
-            (n2# (fx+ (fxshl r# 2) 3))
-            (yoc# (fxshr (fx* n2# 11758980) 34))
-            (doy# (fxshr (fx- n2# (fx* yoc# 1461)) 2))
-            (n3# (fx+ (fx* 2141 doy#) 197913))
-            (mm# (fxshr n3# 16))
-            (d# (fx+ (fxshr (fx* (fxand n3# 65535) 125379) 28) 1))
-            (yy# (fx- (fx+ (fx* c# 100) yoc#) 3200)))
-       (if (fx< mm# 13)
-         (fxor (fxshl yy# 9) (fxor (fxshl mm# 5) d#))
-         (fxor (fxshl (fx+ yy# 1) 9) (fxor (fxshl (fx- mm# 12) 5) d#)))))
-
   ;; Inline 8-era Hinnant/Neri-Schneider (y, m, d) -> epoch days for y in [-3199, 200000].
   (defmacro batch-y2d-m (y m d)
     `(let* ((y# ,y) (m# ,m) (d# ,d)
@@ -1094,35 +1009,12 @@
          (or (fx<= d 28)
              (fx<= d (if (fx= m 2) (if (proleptic-leap? y) 29 28) (fx+ 30 (fxand (fxshr 5546 m) 1)))))))
 
-  ;; 4x-unrolled batch days -> packed (y<<9)|(m<<5)|d loop with single-mask 4-lane domain fast-check.
-  (def- batch-d2p-loop ((days i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((z0 (fx+ (i32-vec-ref days i) 1888244))
-              (z1 (fx+ (i32-vec-ref days (fx+ i 1)) 1888244))
-              (z2 (fx+ (i32-vec-ref days (fx+ i 2)) 1888244))
-              (z3 (fx+ (i32-vec-ref days (fx+ i 3)) 1888244))
-              (m4 (fxor (fxor (fx- z0 306) (fx- z1 306)) (fxor (fx- z2 306) (fx- z3 306)))))
-         (if (or (fx= (fxand m4 -67108864) 0)
-                 (and (fx>= z0 306) (fx<= z0 74217581) (fx>= z1 306) (fx<= z1 74217581)
-                      (fx>= z2 306) (fx<= z2 74217581) (fx>= z3 306) (fx<= z3 74217581)))
-           (let* (((o1 !i32-vec) (i32-vec-set out i (batch-d2p-z-m z0)))
-                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (batch-d2p-z-m z1)))
-                  ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (batch-d2p-z-m z2))))
-             (batch-d2p-loop days (i32-vec-set o3 (fx+ i 3) (batch-d2p-z-m z3)) (fx+ i 4) n))
-           (error "simd_batch: batch day out of supported range [-1887938, 72329337]"))))
-      ((fx>= i n) out)
-      (t (let ((z (fx+ (i32-vec-ref days i) 1888244)))
-           (if (or (fx< z 306) (fx> z 74217581))
-             (error "simd_batch: batch day out of supported range [-1887938, 72329337]")
-             (batch-d2p-loop days (i32-vec-set out i (batch-d2p-z-m z)) (fx+ i 1) n))))))
-
-  ;; Zero-allocation FBIP batch conversion of epoch days into preallocated packed !i32-vec out.
+  ;; Zero-allocation FBIP SIMD batch conversion of epoch days into preallocated packed !i32-vec out.
   (def days-to-packed-batch-into! ((days i32-vec) (out !i32-vec)) -> !i32-vec
     (let ((n (i32-vec-len days)))
       (if (not (fx= (i32-vec-len out) n))
         (error "simd_batch: days-to-packed-batch-into! length mismatch")
-        (batch-d2p-loop days out 0 n))))
+        (i32-vec-simd-batch 0 out days days n))))
 
   ;; Validate all days in [-1887938, 72329337] before allocating for non-raising Result API.
   (def- batch-days-ok? ((days i32-vec) (i i64) (n i64)) -> bool
@@ -1147,38 +1039,7 @@
     (let ((n (i32-vec-len days)))
       (if (not (batch-days-ok? days 0 n))
         (res/Err "simd_batch: batch day out of supported range [-1887938, 72329337]")
-        (res/Ok (batch-d2p-loop days (i32-vec-make n 0) 0 n)))))
-
-  ;; Unpack signed packed dates into separate year, month, and day !i32-vec outputs (4x unrolled).
-  (def- unpack-y-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((o1 !i32-vec) (i32-vec-set out i (fxshr (i32-vec-ref pk i) 9)))
-              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxshr (i32-vec-ref pk (fx+ i 1)) 9)))
-              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxshr (i32-vec-ref pk (fx+ i 2)) 9))))
-         (unpack-y-loop pk (i32-vec-set o3 (fx+ i 3) (fxshr (i32-vec-ref pk (fx+ i 3)) 9)) (fx+ i 4) n)))
-      ((fx>= i n) out)
-      (t (unpack-y-loop pk (i32-vec-set out i (fxshr (i32-vec-ref pk i) 9)) (fx+ i 1) n))))
-
-  (def- unpack-m-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((o1 !i32-vec) (i32-vec-set out i (fxand (fxshr (i32-vec-ref pk i) 5) 15)))
-              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxand (fxshr (i32-vec-ref pk (fx+ i 1)) 5) 15)))
-              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxand (fxshr (i32-vec-ref pk (fx+ i 2)) 5) 15))))
-         (unpack-m-loop pk (i32-vec-set o3 (fx+ i 3) (fxand (fxshr (i32-vec-ref pk (fx+ i 3)) 5) 15)) (fx+ i 4) n)))
-      ((fx>= i n) out)
-      (t (unpack-m-loop pk (i32-vec-set out i (fxand (fxshr (i32-vec-ref pk i) 5) 15)) (fx+ i 1) n))))
-
-  (def- unpack-d-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((o1 !i32-vec) (i32-vec-set out i (fxand (i32-vec-ref pk i) 31)))
-              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) (fxand (i32-vec-ref pk (fx+ i 1)) 31)))
-              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) (fxand (i32-vec-ref pk (fx+ i 2)) 31))))
-         (unpack-d-loop pk (i32-vec-set o3 (fx+ i 3) (fxand (i32-vec-ref pk (fx+ i 3)) 31)) (fx+ i 4) n)))
-      ((fx>= i n) out)
-      (t (unpack-d-loop pk (i32-vec-set out i (fxand (i32-vec-ref pk i) 31)) (fx+ i 1) n))))
+        (res/Ok (i32-vec-simd-batch 0 (i32-vec-make n 0) days days n)))))
 
   ;; Convert a batch of epoch days in [-1887938, 72329337] into separate (years, months, days) i32-vec columns.
   (def days-to-ymd-batch ((days i32-vec)) -> (res/Result CivilDateBatch str)
@@ -1186,9 +1047,9 @@
       ((res/Err m) (res/Err m))
       ((res/Ok pk)
        (let ((n (i32-vec-len pk)))
-         (res/Ok (make-civildatebatch (unpack-y-loop pk (i32-vec-make n 0) 0 n)
-                                      (unpack-m-loop pk (i32-vec-make n 0) 0 n)
-                                      (unpack-d-loop pk (i32-vec-make n 0) 0 n)))))))
+         (res/Ok (make-civildatebatch (i32-vec-simd-batch 4 (i32-vec-make n 0) pk pk n)
+                                      (i32-vec-simd-batch 5 (i32-vec-make n 0) pk pk n)
+                                      (i32-vec-simd-batch 6 (i32-vec-make n 0) pk pk n)))))))
 
   ;; 4x-unrolled batch (ys, ms, ds) -> epoch days loop (caller validated proleptic dates).
   (def- batch-y2d-loop ((ys i32-vec) (ms i32-vec) (ds i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -1231,33 +1092,23 @@
          (res/Err "simd_batch: invalid proleptic Gregorian date in batch"))
         (t (res/Ok (batch-y2d-loop ys ms ds (i32-vec-make n 0) 0 n))))))
 
-  ;; Validate and convert packed signed (y<<9)|(m<<5)|d i32-vec to epoch days (4x unrolled).
+  ;; Validate packed signed (y<<9)|(m<<5)|d i32-vec dates before allocating for non-raising Result API.
   (def- batch-p2d-ok? ((pk i32-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((p (i32-vec-ref pk i)))
         (and (proleptic-date-ok? (fxshr p 9) (fxand (fxshr p 5) 15) (fxand p 31))
              (batch-p2d-ok? pk (fx+ i 1) n)))))
 
-  (def- batch-p2d-loop ((pk i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((p0 (i32-vec-ref pk i)) (p1 (i32-vec-ref pk (fx+ i 1)))
-              (p2 (i32-vec-ref pk (fx+ i 2))) (p3 (i32-vec-ref pk (fx+ i 3)))
-              (d0 (batch-y2d-m (fxshr p0 9) (fxand (fxshr p0 5) 15) (fxand p0 31)))
-              (d1 (batch-y2d-m (fxshr p1 9) (fxand (fxshr p1 5) 15) (fxand p1 31)))
-              (d2 (batch-y2d-m (fxshr p2 9) (fxand (fxshr p2 5) 15) (fxand p2 31)))
-              (d3 (batch-y2d-m (fxshr p3 9) (fxand (fxshr p3 5) 15) (fxand p3 31)))
-              ((o1 !i32-vec) (i32-vec-set out i d0))
-              ((o2 !i32-vec) (i32-vec-set o1 (fx+ i 1) d1))
-              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 2) d2)))
-         (batch-p2d-loop pk (i32-vec-set o3 (fx+ i 3) d3) (fx+ i 4) n)))
-      ((fx>= i n) out)
-      (t (let ((p (i32-vec-ref pk i)))
-           (batch-p2d-loop pk (i32-vec-set out i (batch-y2d-m (fxshr p 9) (fxand (fxshr p 5) 15) (fxand p 31))) (fx+ i 1) n)))))
+  ;; Zero-allocation FBIP SIMD batch conversion of validated packed signed (y<<9)|(m<<5)|d into preallocated !i32-vec out.
+  (def packed-to-days-batch-into! ((packed i32-vec) (out !i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len packed)))
+      (if (not (fx= (i32-vec-len out) n))
+        (error "simd_batch: packed-to-days-batch-into! length mismatch")
+        (i32-vec-simd-batch 1 out packed packed n))))
 
   ;; Convert packed signed (y<<9)|(m<<5)|d i32-vec back to epoch days with full proleptic Gregorian validation.
   (def packed-to-days-batch ((packed i32-vec)) -> (res/Result i32-vec str)
     (let ((n (i32-vec-len packed)))
       (if (not (batch-p2d-ok? packed 0 n))
         (res/Err "simd_batch: invalid proleptic Gregorian date in packed batch")
-        (res/Ok (batch-p2d-loop packed (i32-vec-make n 0) 0 n))))))
+        (res/Ok (i32-vec-simd-batch 1 (i32-vec-make n 0) packed packed n))))))

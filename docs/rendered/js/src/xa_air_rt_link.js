@@ -925,7 +925,10 @@ function xaAirRtBcloTableB(m1) {
     ["vecx_sub", 3n],
     ["vecx_take", 2n],
     ["vecx_drop", 2n],
-    ["vecx_tail", 1n]
+    ["vecx_tail", 1n],
+    ["i32_vec_simd_batch", 5n],
+    ["i32_vec_cms3_add", 5n],
+    ["i32_vec_cms3_sum", 4n]
   ], __th_3);
   return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), __th_4);
 }

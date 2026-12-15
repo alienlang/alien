@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 205 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 231 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p_win/2, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_xmm_ok_p/2, xa_be_x64_leaf_mins_ok_p_opts/3, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_dbg/2, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/6, xa_be_x64_leaf_emit_blks/6, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir_opts/7, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_first_lbl/1, xa_be_x64_leaf_index/3, xa_be_x64_emit_export_c_tramps_loop_opt/7, xa_be_x64_emit_export_c_tramps_loop_opt2/8, xa_be_x64_emit_export_c_tramps_td_data/8, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_lib_lifecycle_wrappers_td_opt/3, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_lower_isa/8, xa_md_bytes_loop/2, xa_md_rex/2, xa_md_modrm/2, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
 
@@ -3884,8 +3884,8 @@ xa_md_vex(Acc, Mmmmm, W, L, Vvvv, Opc, Reg, Rm, Imm) ->
     ).
 
 %% Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
-%% bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
-%% `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
+%% bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ), bit 5 = AVX-512F (+ OSXSAVE ZMM), bit 6 = AVX-512DQ (+ bit 5).
+%% `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2/VPCLMULQDQ/AVX-512F/DQ; `=3` clears VPCLMULQDQ/AVX-512F/DQ.
 % local
 xa_rt_media_probe_x64_ir() ->
     lists:reverse(xa_asm(
@@ -3939,10 +3939,10 @@ xa_rt_media_probe_x64_ir() ->
     jcc("e", 10),
     cmp_ri(0, 51),
     jcc("ne", 1),
-    mov_ri(6, -17),
+    mov_ri(6, -113),
     jmp(4),
     label(10),
-    mov_ri(6, -21),
+    mov_ri(6, -117),
     jmp(4),
     label(9),
     add_ri(4, 24),
@@ -3978,6 +3978,7 @@ xa_rt_media_probe_x64_ir() ->
     jcc("ne", 8),
     xor_rr(1, 1),
     xgetbv(),
+    mov_rr(10, 0),
     and_ri(0, 6),
     cmp_ri(0, 6),
     jcc("ne", 8),
@@ -3987,6 +3988,16 @@ xa_rt_media_probe_x64_ir() ->
     test_ri(3, 32),
     jcc("e", 8),
     or_ri(8, 4),
+    and_ri(10, 230),
+    cmp_ri(10, 230),
+    jcc("ne", 11),
+    test_ri(3, 65536),
+    jcc("e", 11),
+    or_ri(8, 32),
+    test_ri(3, 131072),
+    jcc("e", 11),
+    or_ri(8, 64),
+    label(11),
     test_ri(1, 1024),
     jcc("e", 8),
     test_ri(8, 2),
@@ -4154,6 +4165,1074 @@ xa_rt_adler32_x64_ir() ->
     A1 = xa_md_adler_ssse3_onto(xa_md_adler_avx_onto(A0)),
     lists:reverse(xa_asm(A1, label(9), shl_ri(9, 16), or_rr(9, 8), mov_rr(0, 9), add_ri(4, 40), ret())).
 
+%% --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
+%% Parse unsigned decimal integer in `s[i..e)`.
+% local
+xa_sbx_du(S, I, E, Acc) ->
+    case (I >= E) of
+        true -> Acc;
+        false -> xa_sbx_du(S, al_wrap((I + 1)), E, al_wrap((al_wrap((Acc * 10)) + al_wrap((al_at(S, I) - 48)))))
+    end.
+
+%% Parse optional-sign decimal integer in `s[i..e)`.
+% local
+xa_sbx_di(S, I, E) ->
+    case ((I < E) andalso (al_at(S, I) =:= 45)) of
+        true -> al_wrap((0 - xa_sbx_du(S, al_wrap((I + 1)), E, 0)));
+        false -> xa_sbx_du(S, I, E, 0)
+    end.
+
+%% Split space-separated signed decimal integers in `s[i..e)` into a list.
+% local
+xa_sbx_ints(S, I, E, Acc) ->
+    case (I >= E) of
+        true -> lists:reverse(Acc);
+        false ->
+            Sp = string_find(S, " ", I),
+            Nx = case ((Sp < 0) orelse (Sp > E)) of
+                true -> E;
+                false -> Sp
+            end,
+            xa_sbx_ints(S, al_wrap((Nx + 1)), E, al_cons(xa_sbx_di(S, I, Nx), Acc))
+    end.
+
+%% Emit raw machine-code byte list `bs` onto `acc`.
+% local
+xa_sbx_raw(Bs, Acc) ->
+    xa_asm(Acc, ascii(xa_md_bytes_loop(Bs, nil))).
+
+%% Emit space-separated raw machine-code bytes string `s` onto `acc`.
+% local
+xa_sbx_raws(S, Acc) ->
+    xa_sbx_raw(xa_sbx_ints(S, 0, al_len(S), nil), Acc).
+
+%% Emit one 512-bit EVEX (`zmm-p`) with opmask `k` or 256-bit VEX register-register instruction.
+% local
+xa_sbx_rrk(ZmmP, Mm, W, V, Opc, Reg, Rm, Imm, K, Acc) ->
+    case al_truthy(ZmmP) of
+        true ->
+            P0 = ((((case ((Reg band 8) == 0) of
+    true -> 128;
+    false -> 0
+end + case ((Rm band 16) == 0) of
+    true -> 64;
+    false -> 0
+end) + case ((Rm band 8) == 0) of
+    true -> 32;
+    false -> 0
+end) + case ((Reg band 16) == 0) of
+    true -> 16;
+    false -> 0
+end) + Mm),
+            P1 = (((W * 128) + ((15 - (V band 15)) * 8)) + 5),
+            P2 = ((64 + case ((V band 16) == 0) of
+    true -> 8;
+    false -> 0
+end) + K),
+            M = xa_md_modrm(Reg, Rm),
+            xa_sbx_raw(
+                case (Imm < 0) of
+                    true -> [98, P0, P1, P2, Opc, M];
+                    false -> [98, P0, P1, P2, Opc, M, Imm]
+                end,
+                Acc
+            );
+        false -> xa_md_vex(Acc, Mm, W, 1, V, Opc, Reg, Rm, Imm)
+    end.
+
+%% Emit one unmasked EVEX/VEX register-register instruction.
+% local
+xa_sbx_rr(ZmmP, Mm, W, V, Opc, Reg, Rm, Imm, Acc) ->
+    xa_sbx_rrk(ZmmP, Mm, W, V, Opc, Reg, Rm, Imm, 0, Acc).
+
+%% Emit a list of EVEX/VEX or raw-byte instruction descriptors onto `acc`.
+% local
+xa_sbx_rrs(ZmmP, Ops, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            xa_sbx_rrs(
+                ZmmP,
+                al_cdr(Ops),
+                case is_number(al_car(O)) of
+                    true ->
+                        xa_sbx_rrk(
+                            ZmmP,
+                            al_car(O),
+                            al_car(al_cdr(O)),
+                            al_nth(2, O),
+                            al_nth(3, O),
+                            al_nth(4, O),
+                            al_nth(5, O),
+                            al_nth(6, O),
+                            case (al_len(O) > 7) of
+                                true -> al_nth(7, O);
+                                false -> 0
+                            end,
+                            Acc
+                        );
+                    false -> xa_sbx_raw(al_cdr(O), Acc)
+                end
+            )
+    end.
+
+%% Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1).
+% local
+xa_sbx_rr_str(ZmmP, S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Sc = string_find(S, ";", I),
+            E = case (Sc < 0) of
+                true -> N;
+                false -> Sc
+            end,
+            Acc2 = case (al_at(S, I) =:= 114) of
+                true -> xa_sbx_raw(xa_sbx_ints(S, al_wrap((I + 2)), E, nil), Acc);
+                false ->
+                    O = xa_sbx_ints(S, I, E, nil),
+                    Ol = al_len(O),
+                    xa_sbx_rrk(
+                        ZmmP,
+                        al_car(O),
+                        al_car(al_cdr(O)),
+                        al_nth(2, O),
+                        al_nth(3, O),
+                        al_nth(4, O),
+                        al_nth(5, O),
+                        case (Ol > 6) of
+                            true -> al_nth(6, O);
+                            false -> -1
+                        end,
+                        case (Ol > 7) of
+                            true -> al_nth(7, O);
+                            false -> 0
+                        end,
+                        Acc
+                    )
+            end,
+            xa_sbx_rr_str(ZmmP, S, al_wrap((E + 1)), N, Acc2)
+    end.
+
+%% Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`.
+% local
+xa_sbx_rs(ZmmP, S, Acc) ->
+    xa_sbx_rr_str(ZmmP, S, 0, al_len(S), Acc).
+
+%% Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`.
+% local
+xa_sbx_mem(ZmmP, StoreP, Reg, Base, Disp64, Acc) ->
+    Opc = case al_truthy(StoreP) of
+        true -> 127;
+        false -> 111
+    end,
+    M = ((case (Disp64 > 0) of
+    true -> 64;
+    false -> 0
+end + (al_mod(Reg, 8) * 8)) + al_mod(Base, 8)),
+    T0 = case (al_mod(Base, 8) == 4) of
+        true -> [Opc, M, 36];
+        false -> [Opc, M]
+    end,
+    Tail = case (Disp64 > 0) of
+        true -> (T0 ++ [Disp64]);
+        false -> T0
+    end,
+    case al_truthy(ZmmP) of
+        true ->
+            xa_sbx_raw(
+                ([
+                    98,
+                    ((((case ((Reg band 8) == 0) of
+                        true -> 128;
+                        false -> 0
+                    end + 64) + case ((Base band 8) == 0) of
+                        true -> 32;
+                        false -> 0
+                    end) + case ((Reg band 16) == 0) of
+                        true -> 16;
+                        false -> 0
+                    end) + 1),
+                    126,
+                    72
+                ] ++ Tail),
+                Acc
+            );
+        false ->
+            xa_sbx_raw(
+                ([
+                    196,
+                    (((case (Reg >= 8) of
+                        true -> 0;
+                        false -> 128
+                    end + 64) + case (Base >= 8) of
+                        true -> 0;
+                        false -> 32
+                    end) + 1),
+                    126
+                ] ++ Tail),
+                Acc
+            )
+    end.
+
+%% Broadcast 32-bit immediate `val` into ZMM/YMM register `dst`.
+% local
+xa_sbx_bcast(ZmmP, Dst, Val, Acc) ->
+    A0 = xa_asm(Acc, mov_ri(0, Val)),
+    case al_truthy(ZmmP) of
+        true -> xa_sbx_rr(true, 2, 0, 0, 124, Dst, 0, -1, A0);
+        false -> xa_md_vex(xa_md_vex(A0, 1, 0, 0, 0, 110, Dst, 0, -1), 2, 0, 1, 0, 88, Dst, Dst, -1)
+    end.
+
+%% Broadcast `(reg val ...)` pairs from list `xs`.
+% local
+xa_sbx_bc_lp(ZmmP, Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xa_sbx_bc_lp(ZmmP, al_cdr(al_cdr(Xs)), xa_sbx_bcast(ZmmP, al_car(Xs), al_car(al_cdr(Xs)), Acc))
+    end.
+
+%% Broadcast space-separated `reg val` pairs from string `s`.
+% local
+xa_sbx_bcasts(ZmmP, S, Acc) ->
+    case (S =:= "") of
+        true -> Acc;
+        false -> xa_sbx_bc_lp(ZmmP, xa_sbx_ints(S, 0, al_len(S), nil), Acc)
+    end.
+
+%% Spill 16 `i32` lookup-table entries onto `[rsp + idx]` for `vpermd` table loads.
+% local
+xa_sbx_tbl_st(Vals, Idx, Acc) ->
+    case (Vals =:= nil orelse Vals =:= []) of
+        true -> Acc;
+        false -> xa_sbx_tbl_st(al_cdr(Vals), (Idx + 4), xa_asm(Acc, mov_ri(0, al_car(Vals)), mov_mr32(4, Idx, 0)))
+    end.
+
+%% Load 16-lane `i32` `vpermd` table from string `s` into ZMM register `dst`.
+% local
+xa_sbx_load_tbl(Dst, S, Acc) ->
+    xa_sbx_mem(true, nil, Dst, 4, 0, xa_sbx_tbl_st(xa_sbx_ints(S, 0, al_len(S), nil), 0, Acc)).
+
+%% Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes.
+% local
+xa_sbx_mulhi(ZmmP, Dst, Src, Mulr, Sh, T0, T1, Acc) ->
+    case al_truthy(ZmmP) of
+        true ->
+            A0 = xa_sbx_rrs(
+                true,
+                [
+                    [1, 0, 0, 112, T1, Src, 245],
+                    [1, 1, Src, 244, T0, Mulr, -1],
+                    [1, 1, T1, 244, T1, Mulr, -1],
+                    [1, 1, T0, 115, 2, T0, 32],
+                    [1, 0, 0, 111, T0, T1, -1, 5]
+                ],
+                Acc
+            ),
+            case (Sh == 32) of
+                true -> xa_sbx_rr(true, 1, 0, 0, 111, Dst, T0, -1, A0);
+                false -> xa_sbx_rr(true, 1, 0, Dst, 114, 2, T0, (Sh - 32), A0)
+            end;
+        false ->
+            xa_sbx_rrs(
+                nil,
+                [
+                    [1, 0, 0, 112, T1, Src, 245],
+                    [1, 1, Src, 244, T0, Mulr, -1],
+                    [1, 1, T1, 244, T1, Mulr, -1],
+                    [1, 1, T0, 115, 2, T0, Sh],
+                    [1, 1, T1, 115, 2, T1, Sh],
+                    [1, 1, T1, 115, 6, T1, 32],
+                    [1, 0, T0, 235, Dst, T1, -1]
+                ],
+                Acc
+            )
+    end.
+
+%% Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`.
+% local
+xa_sbx_hmax(ZmmP, Vreg, LLp, Acc) ->
+    xa_asm(
+        xa_sbx_mem(ZmmP, true, Vreg, 4, 0, Acc),
+        xor_rr(0, 0),
+        mov_ri(10, 0),
+        label(LLp),
+        add_rr(10, 4),
+        mov_rm32(11, 10, 0),
+        sub_rr(10, 4),
+        cmp_rr(11, 0),
+        cmovcc("a", 0, 11),
+        add_ri(10, 4),
+        cmp_ri(
+            10,
+            case al_truthy(ZmmP) of
+                true -> 64;
+                false -> 32
+            end
+        ),
+        jcc("b", LLp)
+    ).
+
+%% Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
+% local
+xa_sbx_d2p_fast(ZmmP, B0, B1, B2, B3, B4, Acc) ->
+    A0 = case al_truthy(ZmmP) of
+        true ->
+            xa_sbx_raws(
+                "197 196 69 249",
+                xa_sbx_rrs(true, [[1, 0, B0, 254, B4, 29, -1], [3, 0, B4, 30, 1, 30, 6]], Acc)
+            );
+        false -> Acc
+    end,
+    A0_1 = xa_sbx_rrs(ZmmP, [[1, 0, B0, 114, 6, B0, 2], [1, 0, B0, 254, B0, 8, -1]], A0),
+    A1 = begin
+        _Th1 = A0_1,
+        _Th2 = xa_sbx_mulhi(ZmmP, B1, B0, 9, 42, B2, B3, _Th1),
+        _Th3 = xa_sbx_rrs(
+            ZmmP,
+            [[2, 0, B1, 64, B2, 10, -1], [1, 0, B0, 250, B0, B2, -1], [1, 0, B0, 235, B0, 7, -1]],
+            _Th2
+        ),
+        _Th4 = xa_sbx_mulhi(ZmmP, B2, B0, 11, 32, B3, B4, _Th3),
+        xa_sbx_rrs(
+            ZmmP,
+            [[2, 0, B2, 64, B3, 12, -1], [1, 0, B0, 250, B0, B3, -1], [1, 0, B0, 114, 2, B0, 2]],
+            _Th4
+        )
+    end,
+    case al_truthy(ZmmP) of
+        true ->
+            xa_sbx_rrs(
+                true,
+                [
+                    [3, 0, B0, 30, 2, 15, 6],
+                    [2, 0, B0, 64, B3, 13, -1],
+                    [1, 0, B3, 254, B3, 14, -1],
+                    [1, 0, B3, 114, 2, B3, 16],
+                    [2, 0, B3, 54, B4, 25, -1],
+                    [1, 0, B0, 250, B0, B4, -1],
+                    [2, 0, B1, 64, B1, 6, -1],
+                    [1, 0, B1, 254, B1, B2, -1],
+                    [1, 0, B1, 254, B1, 28, -1, 2],
+                    [1, 0, B1, 250, B1, 27, -1],
+                    [1, 0, B3, 250, B3, 26, -1, 2],
+                    [1, 0, B1, 114, 6, B1, 9],
+                    [1, 0, B3, 114, 6, B3, 5],
+                    [3, 0, B3, 37, B0, B1, 254]
+                ],
+                A1
+            );
+        false ->
+            xa_sbx_rrs(
+                nil,
+                [
+                    [2, 0, B0, 64, B0, 13, -1],
+                    [1, 0, B0, 254, B0, 14, -1],
+                    [1, 0, B3, 114, 2, B0, 16],
+                    [1, 0, B0, 114, 6, B0, 16],
+                    [1, 0, B0, 114, 2, B0, 16],
+                    [2, 0, B0, 64, B0, 15, -1],
+                    [1, 0, B0, 114, 2, B0, 26],
+                    [1, 0, B4, 114, 2, 7, 1],
+                    [1, 0, B0, 254, B0, B4, -1],
+                    [1, 0, B3, 254, B4, 7, -1],
+                    [1, 0, B4, 114, 2, B4, 4],
+                    [2, 0, B1, 64, B1, 6, -1],
+                    [1, 0, B1, 254, B1, B2, -1],
+                    [1, 0, B1, 254, B1, B4, -1],
+                    [1, 0, B2, 114, 6, 6, 5],
+                    [1, 0, B1, 250, B1, B2, -1],
+                    [1, 0, B2, 114, 6, B4, 3],
+                    [1, 0, B4, 114, 6, B4, 2],
+                    [1, 0, B2, 254, B2, B4, -1],
+                    [1, 0, B3, 250, B3, B2, -1],
+                    [1, 0, B1, 114, 6, B1, 9],
+                    [1, 0, B3, 114, 6, B3, 5],
+                    [1, 0, B1, 235, B1, B3, -1],
+                    [1, 0, B1, 235, B0, B0, -1]
+                ],
+                A1
+            )
+    end.
+
+%% Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`.
+% local
+xa_sbx_p2d_zmm_step(B0, B1, B2, B3, B4, B5, Acc) ->
+    xa_sbx_rrs(
+        true,
+        [
+            [1, 0, B0, 219, B5, 10, -1],
+            [3, 0, B5, 30, 1, 11, 0],
+            [r, 197, 204, 69, 241],
+            [1, 0, B1, 114, 4, B0, 9],
+            [1, 0, B2, 114, 2, B0, 5],
+            [1, 0, B2, 219, B2, 6, -1],
+            [1, 0, B0, 219, B0, 7, -1],
+            [1, 0, B1, 254, B5, 16, -1],
+            [3, 0, B5, 30, 1, 15, 6],
+            [2, 0, B2, 54, B4, 17, -1],
+            [1, 0, B0, 250, B5, 18, -1],
+            [3, 0, B5, 30, 2, B4, 5],
+            [r, 197, 196, 69, 249, 197, 196, 69, 250],
+            [2, 0, B2, 54, B3, 29, -1],
+            [3, 0, B2, 30, 2, 14, 1],
+            [1, 0, B1, 250, B1, 18, -1, 2],
+            [1, 0, B1, 254, B1, 8, -1],
+            [1, 0, B4, 114, 2, B1, 2],
+            [2, 0, B4, 64, B5, 9, -1],
+            [1, 0, B5, 114, 2, B5, 21],
+            [1, 0, B4, 250, B4, B5, -1],
+            [1, 0, B5, 114, 2, B5, 2],
+            [1, 0, B4, 254, B4, B5, -1],
+            [2, 0, B1, 64, B1, 12, -1],
+            [1, 0, B1, 254, B1, B4, -1],
+            [1, 0, B3, 254, B3, B0, -1],
+            [1, 0, B1, 254, B0, B3, -1],
+            [1, 0, B0, 250, B0, 13, -1]
+        ],
+        Acc
+    ).
+
+%% Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass).
+% local
+xa_sbx_p2d_arm(ZmmP, Lb, Acc) ->
+    case al_truthy(ZmmP) of
+        true ->
+            A0 = begin
+                _Th1 = xa_asm(
+                    Acc,
+                    label((Lb + 5)),
+                    cmp_ri(7, 1),
+                    jcc("ne", (Lb + 10)),
+                    mov_rr(10, 2),
+                    mov_rr(11, 6),
+                    mov_rr(9, 8)
+                ),
+                _Th2 = xa_sbx_raws("197 196 71 255", _Th1),
+                _Th3 = xa_sbx_load_tbl(17, "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0", _Th2),
+                _Th4 = xa_sbx_load_tbl(29, "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0", _Th3),
+                xa_sbx_bcasts(
+                    true,
+                    "6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1",
+                    _Th4
+                )
+            end,
+            A1 = xa_asm(
+                begin
+                    _Th1_2 = xa_asm(
+                        begin
+                            _Th1_1 = xa_asm(A0, label((Lb + 6)), cmp_ri(9, 32), jcc("b", (Lb + 7))),
+                            _Th2_1 = xa_sbx_raws("197 204 71 246", _Th1_1),
+                            _Th3_1 = xa_sbx_mem(true, nil, 0, 10, 0, _Th2_1),
+                            _Th4_1 = xa_sbx_mem(true, nil, 23, 10, 1, _Th3_1),
+                            _Th5 = xa_sbx_p2d_zmm_step(0, 1, 2, 3, 4, 5, _Th4_1),
+                            _Th6 = xa_sbx_p2d_zmm_step(23, 24, 25, 26, 27, 28, _Th5),
+                            xa_sbx_raws("197 248 152 246", _Th6)
+                        end,
+                        jcc("ne", 91),
+                        label(92)
+                    ),
+                    _Th2_2 = xa_sbx_mem(true, true, 0, 11, 0, _Th1_2),
+                    xa_sbx_mem(true, true, 23, 11, 1, _Th2_2)
+                end,
+                add_ri(10, 128),
+                add_ri(11, 128),
+                sub_ri(9, 32),
+                jcc("ne", (Lb + 6)),
+                label((Lb + 7)),
+                cmp_ri(9, 0),
+                jcc("e", (Lb + 8))
+            ),
+            A2 = xa_asm(
+                xa_sbx_raws(
+                    "197 248 152 255",
+                    xa_asm(
+                        xa_sbx_mem(
+                            true,
+                            true,
+                            0,
+                            11,
+                            0,
+                            xa_asm(
+                                begin
+                                    _Th1_3 = A1,
+                                    _Th2_3 = xa_sbx_raws("197 204 71 246", _Th1_3),
+                                    _Th3_2 = xa_sbx_mem(true, nil, 0, 10, 0, _Th2_3),
+                                    _Th4_2 = xa_sbx_p2d_zmm_step(0, 1, 2, 3, 4, 5, _Th3_2),
+                                    xa_sbx_raws("197 248 152 246", _Th4_2)
+                                end,
+                                jcc("ne", 91),
+                                label(93)
+                            )
+                        ),
+                        label((Lb + 8))
+                    )
+                ),
+                jcc("ne", 98),
+                jmp(99)
+            ),
+            xa_asm(
+                A2,
+                label(91),
+                mov_ri(1, 32),
+                cmp_rr(9, 1),
+                cmovcc("b", 1, 9),
+                shl_ri(1, 2),
+                mov_rr(0, 10),
+                add_rr(1, 10),
+                label(94),
+                movsxd_rm32(7, 0, 0),
+                and_ri(7, 511),
+                cmp_ri(7, 93),
+                jcc("b", 95),
+                cmp_ri(7, 95),
+                jcc("a", 95),
+                cmp_ri(7, 93),
+                jcc("ne", 98),
+                movsxd_rm32(7, 0, 0),
+                sar_ri(7, 9),
+                add_ri(7, 3200),
+                test_ri(7, 3),
+                jcc("ne", 98),
+                mov_rr(2, 7),
+                shr_ri(2, 2),
+                imul_rri(2, 2, 83887),
+                shr_ri(2, 21),
+                mov_rr(6, 2),
+                imul_rri(6, 6, 100),
+                cmp_rr(6, 7),
+                jcc("ne", 95),
+                test_ri(2, 3),
+                jcc("ne", 98),
+                label(95),
+                add_ri(0, 4),
+                cmp_rr(0, 1),
+                jcc("b", 94),
+                mov_ri(7, 1),
+                cmp_ri(9, 32),
+                jcc("ae", 92),
+                jmp(93)
+            );
+        false ->
+            A0_1 = xa_sbx_bcasts(
+                nil,
+                "6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14",
+                xa_asm(Acc, label((Lb + 5)), cmp_ri(7, 1), jcc("ne", (Lb + 10)), mov_rr(10, 2), mov_rr(9, 8))
+            ),
+            A1_1 = xa_asm(
+                xa_sbx_rs(
+                    nil,
+                    "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0",
+                    xa_sbx_mem(nil, nil, 0, 10, 0, xa_asm(A0_1, label((Lb + 6))))
+                ),
+                add_ri(10, 32),
+                sub_ri(9, 8),
+                jcc("ne", (Lb + 6))
+            ),
+            A2_1 = xa_sbx_bcasts(
+                nil,
+                "8 3200 10 153 11 13108 12 365 13 1888245 14 3 15 2",
+                xa_asm(
+                    xa_sbx_hmax(
+                        nil,
+                        7,
+                        (Lb + 8),
+                        xa_asm(xa_sbx_hmax(nil, 6, (Lb + 7), A1_1), mov_ri(11, 203199), cmp_rr(0, 11), jcc("a", 98))
+                    ),
+                    cmp_ri(0, 44),
+                    jcc("a", 98),
+                    mov_rr(10, 2),
+                    mov_rr(11, 6),
+                    mov_rr(9, 8)
+                )
+            ),
+            xa_asm(
+                xa_sbx_mem(
+                    nil,
+                    true,
+                    0,
+                    11,
+                    0,
+                    xa_sbx_rs(
+                        nil,
+                        "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 2 250 3 14;1 0 3 114 2 3 31;1 0 1 250 1 3;1 0 1 254 1 8;1 0 4 114 2 1 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 4 250 4 5;1 0 5 114 2 5 2;1 0 4 254 4 5;1 0 2 250 2 14;1 0 5 114 6 3 3;1 0 3 114 6 3 2;1 0 5 254 5 3;1 0 2 254 2 5;2 0 2 64 2 10;1 0 2 254 2 15;2 0 2 64 2 11;1 0 2 114 2 2 16;2 0 1 64 1 12;1 0 1 254 1 4;1 0 2 254 2 0;1 0 1 254 0 2;1 0 0 250 0 13",
+                        xa_sbx_mem(nil, nil, 0, 10, 0, xa_asm(A2_1, label((Lb + 9))))
+                    )
+                ),
+                add_ri(10, 32),
+                add_ri(11, 32),
+                sub_ri(9, 8),
+                jcc("ne", (Lb + 9)),
+                jmp(99)
+            )
+    end.
+
+%% Emit one unary or binary lane-wise vector loop arm for `op` in `2..6`.
+% local
+xa_sbx_op_arm(ZmmP, LE, LL, LNx, Op, TwoP, Pre, Ops, Acc) ->
+    Step = case al_truthy(ZmmP) of
+        true -> 64;
+        false -> 32
+    end,
+    Lanes = case al_truthy(ZmmP) of
+        true -> 16;
+        false -> 8
+    end,
+    A0 = xa_asm(
+        xa_sbx_bcasts(
+            ZmmP,
+            Pre,
+            xa_asm(Acc, label(LE), cmp_ri(7, Op), jcc("ne", LNx), mov_rr(10, 2), mov_rr(11, 6), mov_rr(9, 8))
+        ),
+        label(LL)
+    ),
+    A1 = xa_sbx_mem(ZmmP, nil, 0, 10, 0, A0),
+    A1_1 = case al_truthy(TwoP) of
+        true -> xa_sbx_mem(ZmmP, nil, 1, 1, 0, A1);
+        false -> A1
+    end,
+    A2 = xa_asm(xa_sbx_mem(ZmmP, true, 0, 11, 0, xa_sbx_rs(ZmmP, Ops, A1_1)), add_ri(10, Step)),
+    xa_asm(
+        case al_truthy(TwoP) of
+            true -> xa_asm(A2, add_ri(1, Step));
+            false -> A2
+        end,
+        add_ri(11, Step),
+        sub_ri(9, Lanes),
+        jcc("ne", LL),
+        jmp(99)
+    ).
+
+%% Emit all lane-wise vector arms (`op = 0..6`) for either AVX-512 (`zmm-p = t`) or AVX2 (`zmm-p = nil`).
+% local
+xa_sbx_vec_arms(ZmmP, Lb, Acc) ->
+    A0 = case al_truthy(ZmmP) of
+        true ->
+            Z0 = begin
+                _Th1 = xa_asm(
+                    Acc,
+                    label(Lb),
+                    cmp_ri(7, 0),
+                    jcc("ne", (Lb + 5)),
+                    mov_rr(10, 2),
+                    mov_rr(11, 6),
+                    mov_rr(9, 8),
+                    mov_ri(0, 43690)
+                ),
+                _Th2 = xa_sbx_raws("197 248 146 232 197 196 71 255", _Th1),
+                _Th3 = xa_sbx_load_tbl(25, "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0", _Th2),
+                xa_sbx_bcasts(
+                    true,
+                    "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275",
+                    _Th3
+                )
+            end,
+            Z1 = xa_asm(
+                begin
+                    _Th1_1 = xa_asm(Z0, label((Lb + 1)), cmp_ri(9, 32), jcc("b", (Lb + 3))),
+                    _Th2_1 = xa_sbx_mem(true, nil, 0, 10, 0, _Th1_1),
+                    _Th3_1 = xa_sbx_mem(true, nil, 16, 10, 1, _Th2_1),
+                    _Th4 = xa_sbx_d2p_fast(true, 0, 1, 2, 3, 4, _Th3_1),
+                    _Th5 = xa_sbx_d2p_fast(true, 16, 17, 18, 19, 20, _Th4),
+                    _Th6 = xa_sbx_mem(true, true, 0, 11, 0, _Th5),
+                    xa_sbx_mem(true, true, 16, 11, 1, _Th6)
+                end,
+                add_ri(10, 128),
+                add_ri(11, 128),
+                sub_ri(9, 32),
+                jcc("ne", (Lb + 1)),
+                label((Lb + 3)),
+                cmp_ri(9, 0),
+                jcc("e", (Lb + 4))
+            ),
+            xa_asm(
+                xa_sbx_raws(
+                    "197 248 152 255",
+                    xa_asm(
+                        begin
+                            _Th1_2 = Z1,
+                            _Th2_2 = xa_sbx_mem(true, nil, 0, 10, 0, _Th1_2),
+                            _Th3_2 = xa_sbx_d2p_fast(true, 0, 1, 2, 3, 4, _Th2_2),
+                            xa_sbx_mem(true, true, 0, 11, 0, _Th3_2)
+                        end,
+                        label((Lb + 4))
+                    )
+                ),
+                jcc("ne", 98),
+                jmp(99)
+            );
+        false ->
+            Y1 = xa_asm(
+                xa_sbx_rs(
+                    nil,
+                    "1 0 0 254 0 1;2 0 2 63 2 0",
+                    xa_sbx_mem(
+                        nil,
+                        nil,
+                        0,
+                        10,
+                        0,
+                        xa_asm(
+                            xa_sbx_bcasts(
+                                nil,
+                                "1 1887938 2 0",
+                                xa_asm(Acc, label(Lb), cmp_ri(7, 0), jcc("ne", (Lb + 5)), mov_rr(10, 2), mov_rr(9, 8))
+                            ),
+                            label((Lb + 1))
+                        )
+                    )
+                ),
+                add_ri(10, 32),
+                sub_ri(9, 8),
+                jcc("ne", (Lb + 1))
+            ),
+            Y2 = xa_sbx_bcasts(
+                nil,
+                "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345",
+                xa_asm(
+                    xa_sbx_hmax(nil, 2, (Lb + 2), Y1),
+                    mov_ri(11, 74217275),
+                    cmp_rr(0, 11),
+                    jcc("a", 98),
+                    mov_rr(10, 2),
+                    mov_rr(11, 6),
+                    mov_rr(9, 8)
+                )
+            ),
+            xa_asm(
+                begin
+                    _Th1_3 = xa_asm(Y2, label((Lb + 4))),
+                    _Th2_3 = xa_sbx_mem(nil, nil, 0, 10, 0, _Th1_3),
+                    _Th3_3 = xa_sbx_d2p_fast(nil, 0, 1, 2, 3, 4, _Th2_3),
+                    xa_sbx_mem(nil, true, 0, 11, 0, _Th3_3)
+                end,
+                add_ri(10, 32),
+                add_ri(11, 32),
+                sub_ri(9, 8),
+                jcc("ne", (Lb + 4)),
+                jmp(99)
+            )
+    end,
+    _Th1_4 = xa_sbx_p2d_arm(ZmmP, Lb, A0),
+    _Th2_4 = xa_sbx_op_arm(
+        ZmmP,
+        (Lb + 10),
+        (Lb + 11),
+        (Lb + 12),
+        2,
+        true,
+        "4 -2147483648 5 -1",
+        "1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4",
+        _Th1_4
+    ),
+    _Th3_4 = xa_sbx_op_arm(ZmmP, (Lb + 12), (Lb + 13), (Lb + 14), 3, true, "", "2 0 0 57 0 1", _Th2_4),
+    _Th4_1 = xa_sbx_op_arm(ZmmP, (Lb + 14), (Lb + 15), (Lb + 16), 4, nil, "", "1 0 0 114 4 0 9", _Th3_4),
+    _Th5_1 = xa_sbx_op_arm(
+        ZmmP,
+        (Lb + 16),
+        (Lb + 17),
+        (Lb + 18),
+        5,
+        nil,
+        "",
+        "1 0 0 114 6 0 23;1 0 0 114 2 0 28",
+        _Th4_1
+    ),
+    xa_sbx_op_arm(
+        ZmmP,
+        (Lb + 18),
+        (Lb + 19),
+        99,
+        6,
+        nil,
+        "",
+        "1 0 0 114 6 0 27;1 0 0 114 2 0 27",
+        _Th5_1
+    ).
+
+%% Emit AVX-512DQ 8-wide 64-bit `fmix64` + `vpmovqd` split into `ymm0` (lo32) and `ymm1` (hi32 | 1).
+% local
+xa_sbx_fmix8_zmm(Acc) ->
+    xa_sbx_rr(
+        nil,
+        1,
+        0,
+        1,
+        235,
+        1,
+        14,
+        -1,
+        xa_sbx_rs(
+            true,
+            "1 1 0 239 0 18;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 16;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 17;1 1 4 115 2 0 33;1 1 0 239 0 4;1 1 1 115 2 0 32;r 98 242 126 72 53 192 98 242 126 72 53 201",
+            xa_asm(xa_sbx_mem(true, nil, 0, 2, 0, Acc), add_ri(2, 64))
+        )
+    ).
+
+%% Emit 3-row lockstep AVX2 Murmur3 finalizer + Lemire fast-range column indices (`ymm0, ymm2, ymm3`).
+% local
+xa_sbx_cms_col8x3(Acc) ->
+    _Th1 = xa_sbx_rs(
+        nil,
+        "1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 10;2 0 2 64 2 10;2 0 3 64 3 10;1 0 4 114 2 0 13;1 0 5 114 2 2 13;1 0 6 114 2 3 13;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 11;2 0 2 64 2 11;2 0 3 64 3 11;1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6",
+        Acc
+    ),
+    _Th2 = xa_sbx_mulhi(nil, 0, 0, 12, 32, 4, 5, _Th1),
+    _Th3 = xa_sbx_mulhi(nil, 2, 2, 12, 32, 4, 5, _Th2),
+    xa_sbx_mulhi(nil, 3, 3, 12, 32, 4, 5, _Th3).
+
+%% Emit x86-64 SysV `rt_simd_batch_hw(rdi=opm, rsi=p0, rdx=p1, rcx=p2, r8=p3, r9=p4) -> rax`.
+% local
+xa_x64_simd_batch_ir() ->
+    A2 = xa_sbx_vec_arms(
+        true,
+        45,
+        xa_sbx_vec_arms(
+            nil,
+            20,
+            xa_asm(
+                nil,
+                label("rt_simd_batch_hw"),
+                mov_rr(10, 7),
+                shr_ri(10, 8),
+                and_ri(7, 255),
+                cmp_ri(7, 7),
+                jcc("ae", 70),
+                sub_ri(4, 72),
+                cmp_ri(10, 3),
+                jcc("ae", 45)
+            )
+        )
+    ),
+    C0 = xa_md_vex(
+        xa_md_vex(
+            xa_sbx_bcasts(
+                nil,
+                "10 -2048144789 11 -1028477387 13 -2147483648 14 1",
+                xa_asm(
+                    A2,
+                    label(70),
+                    push(3),
+                    push(12),
+                    push(13),
+                    push(14),
+                    sub_ri(4, 136),
+                    mov_mr(4, 112, 8),
+                    mov_mr(4, 120, 10),
+                    mov_mr(4, 128, 7),
+                    mov_rr(10, 1),
+                    shl_ri(10, 2),
+                    add_rr(10, 6),
+                    mov_mr(4, 96, 10),
+                    mov_rr(10, 1),
+                    shl_ri(10, 3),
+                    add_rr(10, 6),
+                    mov_mr(4, 104, 10),
+                    mov_ri(12, 4283543511),
+                    shl_ri(12, 32),
+                    mov_ri(0, 3981806797),
+                    or_rr(12, 0),
+                    mov_ri(13, 3301882366),
+                    shl_ri(13, 32),
+                    mov_ri(0, 444984403),
+                    or_rr(13, 0)
+                )
+            ),
+            1,
+            0,
+            0,
+            0,
+            110,
+            12,
+            1,
+            -1
+        ),
+        2,
+        0,
+        1,
+        0,
+        88,
+        12,
+        12,
+        -1
+    ),
+    C1 = xa_sbx_rs(
+        true,
+        "2 1 0 124 16 12;2 1 0 124 17 13;2 1 0 124 18 14",
+        xa_asm(
+            xa_sbx_rr(
+                nil,
+                1,
+                0,
+                15,
+                239,
+                15,
+                15,
+                -1,
+                xa_asm(
+                    C0,
+                    cmp_ri(7, 7),
+                    jcc("ne", 71),
+                    mov_rm(14, 9, 0),
+                    mov_rm(3, 9, 8),
+                    mov_ri(7, 2147483647),
+                    jmp(72),
+                    label(71),
+                    mov_rr(14, 9)
+                )
+            ),
+            label(72),
+            mov_rm(0, 4, 120),
+            cmp_ri(0, 4),
+            jcc("ne", 73)
+        )
+    ),
+    C2 = xa_asm(
+        xa_sbx_fmix8_zmm(
+            xa_asm(
+                C1,
+                label(73),
+                mov_rm(0, 4, 120),
+                cmp_ri(0, 4),
+                jcc("e", 75),
+                mov_ri(1, 0),
+                label(74),
+                mov_rm(0, 2, 0),
+                mov_rm(9, 2, 8),
+                add_ri(2, 16),
+                xor_rr(0, 14),
+                xor_rr(9, 14),
+                mov_rr(10, 0),
+                mov_rr(11, 9),
+                shr_ri(10, 33),
+                shr_ri(11, 33),
+                xor_rr(0, 10),
+                xor_rr(9, 11),
+                imul_rr(0, 12),
+                imul_rr(9, 12),
+                mov_rr(10, 0),
+                mov_rr(11, 9),
+                shr_ri(10, 33),
+                shr_ri(11, 33),
+                xor_rr(0, 10),
+                xor_rr(9, 11),
+                imul_rr(0, 13),
+                imul_rr(9, 13),
+                mov_rr(10, 0),
+                mov_rr(11, 9),
+                shr_ri(10, 33),
+                shr_ri(11, 33),
+                xor_rr(0, 10),
+                xor_rr(9, 11),
+                add_rr(1, 4),
+                mov_mr32(1, 0, 0),
+                mov_mr32(1, 4, 9),
+                shr_ri(0, 32),
+                shr_ri(9, 32),
+                or_ri(0, 1),
+                or_ri(9, 1),
+                mov_mr32(1, 32, 0),
+                mov_mr32(1, 36, 9),
+                sub_rr(1, 4),
+                add_ri(1, 8),
+                cmp_ri(1, 32),
+                jcc("b", 74),
+                vmovdqu_ym(0, 4, 0),
+                vmovdqu_ym(1, 4, 32),
+                jmp(76),
+                label(75)
+            )
+        ),
+        label(76)
+    ),
+    C3 = xa_asm(
+        xa_sbx_cms_col8x3(xa_sbx_rs(nil, "1 0 0 254 2 1;1 0 2 254 3 1", C2)),
+        mov_rm(10, 4, 96),
+        mov_rm(11, 4, 104),
+        mov_rm(0, 4, 128),
+        cmp_ri(0, 7),
+        jcc("ne", 78),
+        vmovdqu_my(4, 0, 0),
+        vmovdqu_my(4, 32, 2),
+        vmovdqu_my(4, 64, 3),
+        mov_ri(1, 0),
+        label(77),
+        add_rr(1, 4),
+        mov_rm32(0, 1, 0),
+        shl_ri(0, 2),
+        add_rr(0, 6),
+        movsxd_rm32(9, 0, 0),
+        add_rr(9, 3),
+        cmp_rr(9, 7),
+        cmovcc("g", 9, 7),
+        mov_mr32(0, 0, 9),
+        mov_rm32(0, 1, 32),
+        shl_ri(0, 2),
+        add_rr(0, 10),
+        movsxd_rm32(9, 0, 0),
+        add_rr(9, 3),
+        cmp_rr(9, 7),
+        cmovcc("g", 9, 7),
+        mov_mr32(0, 0, 9),
+        mov_rm32(0, 1, 64),
+        shl_ri(0, 2),
+        add_rr(0, 11),
+        movsxd_rm32(9, 0, 0),
+        add_rr(9, 3),
+        cmp_rr(9, 7),
+        cmovcc("g", 9, 7),
+        mov_mr32(0, 0, 9),
+        sub_rr(1, 4),
+        add_ri(1, 4),
+        cmp_ri(1, 32),
+        jcc("b", 77),
+        jmp(79),
+        label(78)
+    ),
+    lists:reverse(xa_asm(
+    xa_sbx_rs(
+        nil,
+        "1 0 7 118 7 7;r 196 226 69 144 36 134;1 0 7 118 7 7;r 196 194 69 144 44 146;1 0 7 118 7 7;r 196 194 69 144 52 155;2 0 4 57 4 5;2 0 4 57 4 6;1 0 4 239 4 13;2 0 0 53 5 4;3 0 0 57 4 6 1;2 0 0 53 6 6;1 0 15 212 15 5;1 0 15 212 15 6",
+        C3
+    ),
+    label(79),
+    sub_ri(8, 8),
+    jcc("ne", 73),
+    mov_rm(0, 4, 128),
+    cmp_ri(0, 7),
+    jcc("ne", 88),
+    mov_rm(0, 4, 112),
+    jmp(89),
+    label(88),
+    vmovdqu_my(4, 0, 15),
+    mov_rm(0, 4, 0),
+    mov_rm(9, 4, 8),
+    add_rr(0, 9),
+    mov_rm(9, 4, 16),
+    add_rr(0, 9),
+    mov_rm(9, 4, 24),
+    add_rr(0, 9),
+    label(89),
+    vzeroupper(),
+    add_ri(4, 136),
+    pop(14),
+    pop(13),
+    pop(12),
+    pop(3),
+    ret(),
+    label(98),
+    vzeroupper(),
+    mov_ri(0, -1),
+    add_ri(4, 72),
+    ret(),
+    label(99),
+    vzeroupper(),
+    mov_rr(0, 8),
+    add_ri(4, 72),
+    ret()
+)).
+
 %% Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 xa_x64_media_leaf_ir(Fname) ->
     R4 = xa_x64_r4_media_leaf_ir(Fname),
@@ -4165,7 +5244,10 @@ xa_x64_media_leaf_ir(Fname) ->
                 true -> xa_x64_crc32_ieee_ir();
                 false -> case (Fname =:= "rt_adler32_hw") of
                     true -> xa_rt_adler32_x64_ir();
-                    false -> error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " ++ Fname))
+                    false -> case (Fname =:= "rt_simd_batch_hw") of
+                        true -> xa_x64_simd_batch_ir();
+                        false -> error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " ++ Fname))
+                    end
                 end
             end
         end

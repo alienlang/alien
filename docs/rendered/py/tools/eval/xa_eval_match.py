@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 22 effectful]
 # effects: sys-exec=1, io=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2827,6 +2827,35 @@ def xae_b_i32_vec_dot(args, genv):
         return xae_i32_dot_loop(a, b, 0, al_len(a), 0)
 
 xae_def_b(xae_b_i32_vec_sum, "i32-vec-sum", i32_vec_sum, i32vec)
+
+# Builtin handler for i32-vec-simd-batch delegating to the host SIMD/portable batch primitive.
+def xae_b_i32_vec_simd_batch(args, genv):
+    xae_arity_exact(args, 5, "i32-vec-simd-batch")
+    op = xae_expect_cidx(nth(0, args), "i32-vec-simd-batch")
+    n = xae_expect_cidx(nth(4, args), "i32-vec-simd-batch")
+    dst = xae_expect_i32vec(nth(1, args), "i32-vec-simd-batch")
+    a = xae_expect_i32vec(nth(2, args), "i32-vec-simd-batch")
+    b = xae_expect_i32vec(nth(3, args), "i32-vec-simd-batch")
+    return i32_vec_simd_batch(op, dst, a, b, n)
+
+# Builtin handler for i32-vec-cms3-add delegating to the host 3-row saturating CMS batch-add primitive.
+def xae_b_i32_vec_cms3_add(args, genv):
+    xae_arity_exact(args, 5, "i32-vec-cms3-add")
+    c = xae_expect_i32vec(nth(0, args), "i32-vec-cms3-add")
+    k = xae_expect_i64vec(nth(1, args), "i32-vec-cms3-add")
+    w = xae_expect_cidx(nth(2, args), "i32-vec-cms3-add")
+    s = xae_expect_cidx(nth(3, args), "i32-vec-cms3-add")
+    wt = xae_expect_cidx(nth(4, args), "i32-vec-cms3-add")
+    return i32_vec_cms3_add(c, k, w, s, wt)
+
+# Builtin handler for i32-vec-cms3-sum delegating to the host 3-row saturating CMS batch-query-sum primitive.
+def xae_b_i32_vec_cms3_sum(args, genv):
+    xae_arity4(args, "i32-vec-cms3-sum")
+    c = xae_expect_i32vec(nth(0, args), "i32-vec-cms3-sum")
+    k = xae_expect_i64vec(nth(1, args), "i32-vec-cms3-sum")
+    w = xae_expect_cidx(nth(2, args), "i32-vec-cms3-sum")
+    s = xae_expect_cidx(nth(3, args), "i32-vec-cms3-sum")
+    return i32_vec_cms3_sum(c, k, w, s)
 
 xae_def_b(xae_b_u8_vecp, "u8-vecp", u8_vecp, any)
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1094,7 +1094,9 @@ def xav_fp_dec_evex(s: str, p0: int, p: int, end: int, pc: int) -> list[Any]:
                 else (xav_fp_vex_m1_imm8_p(op) if al_num_eq(map_sel, 1) else None)
             )
             p_end = (al_wrap((p_imm + 1)) if ((p_imm >= 0) and al_truthy(has_imm)) else p_imm)
-            fpx = sym("avx512")
+            pp = (e1 & 3)
+            fpx = (sym("avx512-fma") if (al_num_eq(map_sel, 2) and al_num_eq(pp, 1) and al_truthy(xav_fp_fma3_op_p(op))) else (sym("avx512-f16c") if ((al_num_eq(map_sel, 2) and al_num_eq(pp, 1) and al_num_eq(op, 19)) or
+                (al_num_eq(map_sel, 3) and al_num_eq(pp, 1) and al_num_eq(op, 29))) else sym("avx512")))
             wr_p = xav_fp_vex_wr_op_p(map_sel, op)
             rip_p = al_at(mr, 4)
             rip_a = (al_wrap((al_wrap((pc + al_wrap((p_end - p0)))) + al_at(mr, 5))) if al_truthy(rip_p) else 0)
@@ -2445,6 +2447,12 @@ def xav_fp_hw_avx2_rt_p(nm: str) -> bool:
         )
     )
 
+# Template-pinned `rt` SIMD batch HW leaf (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
+# AVX-512F+DQ modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+# local
+def xav_fp_hw_avx512_rt_p(nm: str) -> bool:
+    return al_equal(nm, "rt_simd_batch_hw")
+
 # Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 # local
 def xav_fp_rtsv_p(nm: str) -> bool:
@@ -2861,7 +2869,8 @@ def xav_fp_seed_entries(nm: str, pcs: list[Any], o2i: dict[Any, Any], states: li
             return xav_fp_seed_entries(nm, tail(pcs), o2i, head(r), tail(r))
 
 # Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
-# `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
+# `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only),
+# 2 self-probed HW `stub` or template-pinned AVX-512 `rt` leaf (`xav-fp-hw-avx512-rt-p`, allows `'avx2`/`'avx512`; never `'fma`/`'f16c`).
 # local
 def xav_fp_check_item_fpx(insts: list[Any], states: list[Any], i: int, n: int, nm: str, u_fma: bool, hw_mode: int) -> list[Any]:
     if (i >= n):
@@ -2873,6 +2882,13 @@ def xav_fp_check_item_fpx(insts: list[Any], states: list[Any], i: int, n: int, n
         gm = (0 if (st is None) else al_at(st, 0))
         if (al_eq(fpx, sym("f16c")) and al_num_eq((gm & 2), 0)):
             return [(nm + "@" + str(al_at(ins, 0)) + ": unguarded F16C instruction (never excused by fpre)"), None]
+        elif (al_eq(fpx, sym("avx512-f16c")) and al_num_eq((gm & 8), 0)):
+            return [
+                (nm + "@" + str(al_at(ins, 0)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+                None
+            ]
+        elif (al_eq(fpx, sym("avx512-f16c")) and al_num_eq((gm & 2), 0)):
+            return [(nm + "@" + str(al_at(ins, 0)) + ": unguarded F16C instruction (never excused by fpre)"), None]
         elif (al_eq(fpx, sym("sse41")) and al_num_eq((gm & 4), 0)):
             return [
                 (nm + "@" + str(al_at(ins, 0)) + ": unguarded SSE4.1 roundsd instruction (never excused by fpre)"),
@@ -2883,7 +2899,12 @@ def xav_fp_check_item_fpx(insts: list[Any], states: list[Any], i: int, n: int, n
                 (nm + "@" + str(al_at(ins, 0)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
                 None
             ]
-        elif (al_eq(fpx, sym("fma")) and al_num_eq((gm & 1), 0)):
+        elif (al_eq(fpx, sym("avx512-fma")) and al_num_eq((gm & 8), 0)):
+            return [
+                (nm + "@" + str(al_at(ins, 0)) + ": unguarded AVX-512 EVEX instruction (never excused by fpre)"),
+                None
+            ]
+        elif ((al_eq(fpx, sym("fma")) or al_eq(fpx, sym("avx512-fma"))) and al_num_eq((gm & 1), 0)):
             return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, True, hw_mode)
         elif (al_eq(fpx, sym("avx2")) and al_num_eq(hw_mode, 0) and al_num_eq((gm & 1), 0)):
             return xav_fp_check_item_fpx(insts, states, al_wrap((i + 1)), n, nm, True, hw_mode)
@@ -3529,7 +3550,8 @@ def xav_fp_run_guards(iv: list[Any], i: int, n: int, insts_v: list[Any], o2i_v: 
             return [al_at(r1, 0), states_v, p0]
         else:
             sts1 = xav_fp_guard_wl(al_at(r1, 2), ins_v, ni, o2i, al_at(r1, 1), g_fma, g_f16, g_s41, g_512, call_ok_m)
-            hw_mode = (2 if (al_eq(al_at(it, 1), sym("stub")) and al_truthy(xav_fp_hw_avx2_stub_p(nm))) else (1 if (al_eq(al_at(it, 1), sym("rt")) and al_truthy(xav_fp_hw_avx2_rt_p(nm))) else 0))
+            hw_mode = (2 if ((al_eq(al_at(it, 1), sym("stub")) and al_truthy(xav_fp_hw_avx2_stub_p(nm))) or
+                (al_eq(al_at(it, 1), sym("rt")) and al_truthy(xav_fp_hw_avx512_rt_p(nm)))) else (1 if (al_eq(al_at(it, 1), sym("rt")) and al_truthy(xav_fp_hw_avx2_rt_p(nm))) else 0))
             fr = xav_fp_check_item_fpx(ins_v, sts1, 0, ni, nm, None, hw_mode)
             if (not al_equal(al_at(fr, 0), "")):
                 return [al_at(fr, 0), states_v, p0]
@@ -3934,6 +3956,10 @@ def xav_fpre_decoder_unit_tests() -> str:
     s41_ret = xav_fp_u_bytes([102, 15, 58, 11, 192, 9, 195], None)
     vpmullq_ret = xav_fp_u_bytes([98, 242, 245, 40, 64, 194, 195], None)
     vprolq_ret = xav_fp_u_bytes([98, 241, 253, 40, 114, 201, 7, 195], None)
+    evex_fma_ret = xav_fp_u_bytes([98, 242, 125, 72, 184, 192, 195], None)
+    evex_ph2ps_ret = xav_fp_u_bytes([98, 242, 125, 72, 19, 192, 195], None)
+    evex_ps2ph_ret = xav_fp_u_bytes([98, 243, 125, 72, 29, 192, 0, 195], None)
+    evex_pmovusdw_ret = xav_fp_u_bytes([98, 242, 126, 72, 19, 192, 195], None)
     tail_r11 = (xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + fma_ret)
     tail_rbx = (xav_fp_u_bytes([72, 133, 219, 117, 1, 195], None) + fma_ret)
     c_ptra = (xav_fp_u_bytes([72, 141, 5], None) + xav_fp_u_rel32(al_wrap((st + 7)), tgt) + xav_fp_u_bytes([72, 131, 192, 40, 255, 224], None))
@@ -4195,6 +4221,78 @@ def xav_fpre_decoder_unit_tests() -> str:
             vpmullq_ret,
             "unguarded AVX-512 EVEX instruction"
         ],
+        ["hw-rt-simdbatch-avx512-ok", "rt_simd_batch_hw", sym("rt"), evex_pmovusdw_ret, "GUARDED"],
+        [
+            "hw-rt-simdbatch-evex-fma-rej",
+            "rt_simd_batch_hw",
+            sym("rt"),
+            evex_fma_ret,
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-fma-only-rej",
+            "rt_simd_batch_hw",
+            sym("rt"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_fma) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_fma_ret),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-ph2ps-rej",
+            "rt_simd_batch_hw",
+            sym("rt"),
+            evex_ph2ps_ret,
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-ph2ps-f16-rej",
+            "rt_simd_batch_hw",
+            sym("rt"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_f16) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_ph2ps_ret),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "hw-rt-simdbatch-evex-ps2ph-f16-rej",
+            "rt_simd_batch_hw",
+            sym("rt"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_f16) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_ps2ph_ret),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "evex-pmovusdw-512-ok",
+            "xfn_u",
+            sym("user"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_512) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_pmovusdw_ret),
+            "GUARDED"
+        ],
+        [
+            "evex-ph2ps-f16-only-rej",
+            "xfn_u",
+            sym("user"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_f16) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_ph2ps_ret),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "evex-ph2ps-512-only-rej",
+            "xfn_u",
+            sym("user"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_512) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_ph2ps_ret),
+            "unguarded F16C instruction"
+        ],
+        [
+            "evex-fma-fma-only-rej",
+            "xfn_u",
+            sym("user"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_fma) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_fma_ret),
+            "unguarded AVX-512 EVEX instruction"
+        ],
+        [
+            "evex-fma-512-ok",
+            "xfn_u",
+            sym("user"),
+            (xav_fp_u_bytes([76, 139, 29], None) + xav_fp_u_rel32(al_wrap((st + 7)), g_512) + xav_fp_u_bytes([77, 133, 219, 117, 1, 195], None) + evex_fma_ret),
+            "GUARDED"
+        ],
+        ["evex-fma-unguarded-rej", "xfn_u", sym("user"), evex_fma_ret, "unguarded AVX-512 EVEX instruction"],
         ["highbyte", "rt_unit", sym("rt"), c_hb1, "UNGUARDED"],
         ["highbyte2", "rt_unit", sym("rt"), c_hb2, "UNGUARDED"]
     ]

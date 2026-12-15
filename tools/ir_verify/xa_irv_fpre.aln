@@ -769,7 +769,11 @@
                (p-imm (at mr 0))
                (has-imm (or (fx= map-sel 3) (and (fx= map-sel 1) (xav-fp-vex-m1-imm8-p op))))
                (p-end (if (and (fx>= p-imm 0) has-imm) (fx+ p-imm 1) p-imm))
-               (fpx 'avx512)
+               (pp (fxand e1 3))
+               (fpx (cond
+                      ((and (fx= map-sel 2) (fx= pp 1) (xav-fp-fma3-op-p op)) 'avx512-fma)
+                      ((or (and (fx= map-sel 2) (fx= pp 1) (fx= op 19)) (and (fx= map-sel 3) (fx= pp 1) (fx= op 29))) 'avx512-f16c)
+                      (t 'avx512)))
                (wr-p (xav-fp-vex-wr-op-p map-sel op))
                (rip-p (at mr 4))
                (rip-a (if rip-p (fx+ (fx+ pc (fx- p-end p0)) (at mr 5)) 0))
@@ -1129,6 +1133,11 @@
       (equal nm "rt_r5_vp8l_xform_hw") (equal nm "rt_r5_idct8x8_hw")
       (equal nm "rt_r5_fdct8x8_hw") (equal nm "rt_r5_vp8_lpf_hw")))
 
+;; Template-pinned `rt` SIMD batch HW leaf (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
+;; AVX-512F+DQ modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+(def- xav-fp-hw-avx512-rt-p ((nm str)) -> bool
+  (equal nm "rt_simd_batch_hw"))
+
 ;; Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 (def- xav-fp-rtsv-p ((nm str)) -> bool
   (or (equal nm "rt_str_range_to_sym") (equal nm "rt_b_string_append") (equal nm "rt_b_string_length")
@@ -1403,7 +1412,8 @@
           (xav-fp-seed-entries nm (cdr pcs) o2i (car r) (cdr r)))))))
 
 ;; Scan one item's decoded instructions with computed guard states: unreachable code is UNGUARDED (`gm = 0`).
-;; `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only), 2 self-probed HW `stub` (`'avx2`/`'avx512`).
+;; `hw-mode`: 0 normal, 1 template-pinned media HW `rt` leaf (allows `'avx2` only),
+;; 2 self-probed HW `stub` or template-pinned AVX-512 `rt` leaf (`xav-fp-hw-avx512-rt-p`, allows `'avx2`/`'avx512`; never `'fma`/`'f16c`).
 (def- xav-fp-check-item-fpx ((insts vec) (states vec) (i i64) (n i64) (nm str) (u-fma bool) (hw-mode i64)) -> vec
   (if (fx>= i n)
     (vec "" u-fma)
@@ -1412,11 +1422,17 @@
       (cond
         ((and (eq fpx 'f16c) (fx= (fxand gm 2) 0))
          (vec (cat nm "@" (str (at ins 0)) ": unguarded F16C instruction (never excused by fpre)") nil))
+        ((and (eq fpx 'avx512-f16c) (fx= (fxand gm 8) 0))
+         (vec (cat nm "@" (str (at ins 0)) ": unguarded AVX-512 EVEX instruction (never excused by fpre)") nil))
+        ((and (eq fpx 'avx512-f16c) (fx= (fxand gm 2) 0))
+         (vec (cat nm "@" (str (at ins 0)) ": unguarded F16C instruction (never excused by fpre)") nil))
         ((and (eq fpx 'sse41) (fx= (fxand gm 4) 0))
          (vec (cat nm "@" (str (at ins 0)) ": unguarded SSE4.1 roundsd instruction (never excused by fpre)") nil))
         ((and (eq fpx 'avx512) (not (fx= hw-mode 2)) (fx= (fxand gm 8) 0))
          (vec (cat nm "@" (str (at ins 0)) ": unguarded AVX-512 EVEX instruction (never excused by fpre)") nil))
-        ((and (eq fpx 'fma) (fx= (fxand gm 1) 0))
+        ((and (eq fpx 'avx512-fma) (fx= (fxand gm 8) 0))
+         (vec (cat nm "@" (str (at ins 0)) ": unguarded AVX-512 EVEX instruction (never excused by fpre)") nil))
+        ((and (or (eq fpx 'fma) (eq fpx 'avx512-fma)) (fx= (fxand gm 1) 0))
          (xav-fp-check-item-fpx insts states (fx+ i 1) n nm t hw-mode))
         ((and (eq fpx 'avx2) (fx= hw-mode 0) (fx= (fxand gm 1) 0))
          (xav-fp-check-item-fpx insts states (fx+ i 1) n nm t hw-mode))
@@ -1841,7 +1857,8 @@
       (if (not (equal (at r1 0) ""))
         (vec (at r1 0) states-v p0)
         (let* ((sts1 (xav-fp-guard-wl (at r1 2) ins-v ni o2i (at r1 1) g-fma g-f16 g-s41 g-512 call-ok-m))
-               (hw-mode (cond ((and (eq (at it 1) 'stub) (xav-fp-hw-avx2-stub-p nm)) 2)
+               (hw-mode (cond ((or (and (eq (at it 1) 'stub) (xav-fp-hw-avx2-stub-p nm))
+                                   (and (eq (at it 1) 'rt) (xav-fp-hw-avx512-rt-p nm))) 2)
                               ((and (eq (at it 1) 'rt) (xav-fp-hw-avx2-rt-p nm)) 1)
                               (t 0)))
                (fr (xav-fp-check-item-fpx ins-v sts1 0 ni nm nil hw-mode)))
@@ -2141,6 +2158,10 @@
          (s41-ret (xav-fp-u-bytes '(102 15 58 11 192 9 195) nil))
          (vpmullq-ret (xav-fp-u-bytes '(98 242 245 40 64 194 195) nil))
          (vprolq-ret (xav-fp-u-bytes '(98 241 253 40 114 201 7 195) nil))
+         (evex-fma-ret (xav-fp-u-bytes '(98 242 125 72 184 192 195) nil))
+         (evex-ph2ps-ret (xav-fp-u-bytes '(98 242 125 72 19 192 195) nil))
+         (evex-ps2ph-ret (xav-fp-u-bytes '(98 243 125 72 29 192 0 195) nil))
+         (evex-pmovusdw-ret (xav-fp-u-bytes '(98 242 126 72 19 192 195) nil))
          (tail-r11 (cat (xav-fp-u-bytes '(77 133 219 117 1 195) nil) fma-ret))
          (tail-rbx (cat (xav-fp-u-bytes '(72 133 219 117 1 195) nil) fma-ret))
          (c-ptra (cat (xav-fp-u-bytes '(72 141 5) nil) (xav-fp-u-rel32 (fx+ st 7) tgt) (xav-fp-u-bytes '(72 131 192 40 255 224) nil)))
@@ -2219,6 +2240,34 @@
                       (list "hw-rt-adler32-avx2-ok" "rt_adler32_hw" 'rt (xav-fp-u-bytes '(196 225 101 246 254 195) nil) "GUARDED")
                       (list "hw-rt-adler32-fma-still-p0" "rt_adler32_hw" 'rt fma-ret "UNGUARDED")
                       (list "hw-rt-adler32-avx512-reject" "rt_adler32_hw" 'rt vpmullq-ret "unguarded AVX-512 EVEX instruction")
+                      (list "hw-rt-simdbatch-avx512-ok" "rt_simd_batch_hw" 'rt evex-pmovusdw-ret "GUARDED")
+                      (list "hw-rt-simdbatch-evex-fma-rej" "rt_simd_batch_hw" 'rt evex-fma-ret "unguarded AVX-512 EVEX instruction")
+                      (list "hw-rt-simdbatch-evex-fma-only-rej" "rt_simd_batch_hw" 'rt
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-fma)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-fma-ret) "unguarded AVX-512 EVEX instruction")
+                      (list "hw-rt-simdbatch-evex-ph2ps-rej" "rt_simd_batch_hw" 'rt evex-ph2ps-ret "unguarded AVX-512 EVEX instruction")
+                      (list "hw-rt-simdbatch-evex-ph2ps-f16-rej" "rt_simd_batch_hw" 'rt
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-f16)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-ph2ps-ret) "unguarded AVX-512 EVEX instruction")
+                      (list "hw-rt-simdbatch-evex-ps2ph-f16-rej" "rt_simd_batch_hw" 'rt
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-f16)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-ps2ph-ret) "unguarded AVX-512 EVEX instruction")
+                      (list "evex-pmovusdw-512-ok" "xfn_u" 'user
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-512)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-pmovusdw-ret) "GUARDED")
+                      (list "evex-ph2ps-f16-only-rej" "xfn_u" 'user
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-f16)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-ph2ps-ret) "unguarded AVX-512 EVEX instruction")
+                      (list "evex-ph2ps-512-only-rej" "xfn_u" 'user
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-512)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-ph2ps-ret) "unguarded F16C instruction")
+                      (list "evex-fma-fma-only-rej" "xfn_u" 'user
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-fma)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-fma-ret) "unguarded AVX-512 EVEX instruction")
+                      (list "evex-fma-512-ok" "xfn_u" 'user
+                            (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-512)
+                                 (xav-fp-u-bytes '(77 133 219 117 1 195) nil) evex-fma-ret) "GUARDED")
+                      (list "evex-fma-unguarded-rej" "xfn_u" 'user evex-fma-ret "unguarded AVX-512 EVEX instruction")
                       (list "highbyte" "rt_unit" 'rt c-hb1 "UNGUARDED")
                       (list "highbyte2" "rt_unit" 'rt c-hb2 "UNGUARDED")))
          (e1 (xav-fp-u-run-cases cases)))

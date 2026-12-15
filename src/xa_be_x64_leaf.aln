@@ -2012,8 +2012,8 @@
     (xa-md-emit-bytes acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
 
 ;; Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
-;; bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
-;; `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
+;; bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ), bit 5 = AVX-512F (+ OSXSAVE ZMM), bit 6 = AVX-512DQ (+ bit 5).
+;; `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2/VPCLMULQDQ/AVX-512F/DQ; `=3` clears VPCLMULQDQ/AVX-512F/DQ.
 (def- xa-rt-media-probe-x64-ir ()
   (reverse
     (xa-asm nil
@@ -2041,9 +2041,9 @@
       (cmp-ri 0 49) (jcc "e" 9)
       (cmp-ri 0 50) (jcc "e" 10)
       (cmp-ri 0 51) (jcc "ne" 1)
-      (mov-ri 6 -17) (jmp 4)
+      (mov-ri 6 -113) (jmp 4)
       (label 10)
-      (mov-ri 6 -21) (jmp 4)
+      (mov-ri 6 -117) (jmp 4)
       (label 9)
       (add-ri 4 24) (mov-ri 0 1) (ret)
       (label 4)
@@ -2059,9 +2059,13 @@
       (label 7)
       (cmp-ri 11 7) (jcc "b" 8)
       (mov-rr 10 9) (and-ri 10 402653184) (cmp-ri 10 402653184) (jcc "ne" 8)
-      (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" 8)
+      (xor-rr 1 1) (xgetbv) (mov-rr 10 0) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" 8)
       (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" 8)
       (or-ri 8 4)
+      (and-ri 10 230) (cmp-ri 10 230) (jcc "ne" 11)
+      (test-ri 3 65536) (jcc "e" 11) (or-ri 8 32)
+      (test-ri 3 131072) (jcc "e" 11) (or-ri 8 64)
+      (label 11)
       (test-ri 1 1024) (jcc "e" 8)
       (test-ri 8 2) (jcc "e" 8)
       (or-ri 8 16)
@@ -2133,6 +2137,159 @@
          (a1 (xa-md-adler-ssse3-onto (xa-md-adler-avx-onto a0))))
     (reverse (xa-asm a1 (label 9) (shl-ri 9 16) (or-rr 9 8) (mov-rr 0 9) (add-ri 4 40) (ret)))))
 
+;; --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
+;; Parse unsigned decimal integer in `s[i..e)`.
+(def- xa-sbx-du (s i e acc) (if (fx>= i e) acc (xa-sbx-du s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (at s i) 48)))))
+;; Parse optional-sign decimal integer in `s[i..e)`.
+(def- xa-sbx-di (s i e) (if (and (fx< i e) (fx= (at s i) 45)) (fx- 0 (xa-sbx-du s (fx+ i 1) e 0)) (xa-sbx-du s i e 0)))
+;; Split space-separated signed decimal integers in `s[i..e)` into a list.
+(def- xa-sbx-ints (s i e acc)
+  (if (fx>= i e) (reverse acc) (let* ((sp (string-find s " " i)) (nx (if (or (fx< sp 0) (fx> sp e)) e sp))) (xa-sbx-ints s (fx+ nx 1) e (cons (xa-sbx-di s i nx) acc)))))
+;; Emit raw machine-code byte list `bs` onto `acc`.
+(def- xa-sbx-raw (bs acc) (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
+;; Emit space-separated raw machine-code bytes string `s` onto `acc`.
+(def- xa-sbx-raws (s acc) (xa-sbx-raw (xa-sbx-ints s 0 (len s) nil) acc))
+;; Emit one 512-bit EVEX (`zmm-p`) with opmask `k` or 256-bit VEX register-register instruction.
+(def- xa-sbx-rrk (zmm-p mm w v opc reg rm imm k acc)
+  (if zmm-p
+    (let* ((p0 (+ (if (= (fxand reg 8) 0) 128 0) (if (= (fxand rm 16) 0) 64 0) (if (= (fxand rm 8) 0) 32 0) (if (= (fxand reg 16) 0) 16 0) mm))
+           (p1 (+ (* w 128) (* (- 15 (fxand v 15)) 8) 5)) (p2 (+ 64 (if (= (fxand v 16) 0) 8 0) k)) (m (xa-md-modrm reg rm)))
+      (xa-sbx-raw (if (< imm 0) (list 98 p0 p1 p2 opc m) (list 98 p0 p1 p2 opc m imm)) acc))
+    (xa-md-vex acc mm w 1 v opc reg rm imm)))
+;; Emit one unmasked EVEX/VEX register-register instruction.
+(def- xa-sbx-rr (zmm-p mm w v opc reg rm imm acc) (xa-sbx-rrk zmm-p mm w v opc reg rm imm 0 acc))
+;; Emit a list of EVEX/VEX or raw-byte instruction descriptors onto `acc`.
+(def- xa-sbx-rrs (zmm-p ops acc)
+  (if (null ops) acc
+    (let ((o (car ops)))
+      (xa-sbx-rrs zmm-p (cdr ops)
+        (if (numberp (car o)) (xa-sbx-rrk zmm-p (car o) (cadr o) (nth 2 o) (nth 3 o) (nth 4 o) (nth 5 o) (nth 6 o) (if (> (length o) 7) (nth 7 o) 0) acc) (xa-sbx-raw (cdr o) acc))))))
+;; Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1).
+(def- xa-sbx-rr-str (zmm-p s i n acc)
+  (if (fx>= i n) acc
+    (let* ((sc (string-find s ";" i)) (e (if (fx< sc 0) n sc))
+           (acc2 (if (fx= (at s i) 114) (xa-sbx-raw (xa-sbx-ints s (fx+ i 2) e nil) acc)
+                   (let* ((o (xa-sbx-ints s i e nil)) (ol (length o)))
+                     (xa-sbx-rrk zmm-p (car o) (cadr o) (nth 2 o) (nth 3 o) (nth 4 o) (nth 5 o) (if (> ol 6) (nth 6 o) -1) (if (> ol 7) (nth 7 o) 0) acc)))))
+      (xa-sbx-rr-str zmm-p s (fx+ e 1) n acc2))))
+;; Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`.
+(def- xa-sbx-rs (zmm-p s acc) (xa-sbx-rr-str zmm-p s 0 (len s) acc))
+;; Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`.
+(def- xa-sbx-mem (zmm-p store-p reg base disp64 acc)
+  (let* ((opc (if store-p 127 111)) (m (+ (if (> disp64 0) 64 0) (* (mod reg 8) 8) (mod base 8)))
+         (t0 (if (= (mod base 8) 4) (list opc m 36) (list opc m))) (tail (if (> disp64 0) (append t0 (list disp64)) t0)))
+    (if zmm-p (xa-sbx-raw (append (list 98 (+ (if (= (fxand reg 8) 0) 128 0) 64 (if (= (fxand base 8) 0) 32 0) (if (= (fxand reg 16) 0) 16 0) 1) 126 72) tail) acc)
+      (xa-sbx-raw (append (list 196 (+ (if (>= reg 8) 0 128) 64 (if (>= base 8) 0 32) 1) 126) tail) acc))))
+;; Broadcast 32-bit immediate `val` into ZMM/YMM register `dst`.
+(def- xa-sbx-bcast (zmm-p dst val acc) (let ((a0 (xa-asm acc (mov-ri 0 val)))) (if zmm-p (xa-sbx-rr t 2 0 0 124 dst 0 -1 a0) (xa-md-vex (xa-md-vex a0 1 0 0 0 110 dst 0 -1) 2 0 1 0 88 dst dst -1))))
+;; Broadcast `(reg val ...)` pairs from list `xs`.
+(def- xa-sbx-bc-lp (zmm-p xs acc) (if (null xs) acc (xa-sbx-bc-lp zmm-p (cddr xs) (xa-sbx-bcast zmm-p (car xs) (cadr xs) acc))))
+;; Broadcast space-separated `reg val` pairs from string `s`.
+(def- xa-sbx-bcasts (zmm-p s acc) (if (equal s "") acc (xa-sbx-bc-lp zmm-p (xa-sbx-ints s 0 (len s) nil) acc)))
+;; Spill 16 `i32` lookup-table entries onto `[rsp + idx]` for `vpermd` table loads.
+(def- xa-sbx-tbl-st (vals idx acc) (if (null vals) acc (xa-sbx-tbl-st (cdr vals) (+ idx 4) (xa-asm acc (mov-ri 0 (car vals)) (mov-mr32 4 idx 0)))))
+;; Load 16-lane `i32` `vpermd` table from string `s` into ZMM register `dst`.
+(def- xa-sbx-load-tbl (dst s acc) (xa-sbx-mem t nil dst 4 0 (xa-sbx-tbl-st (xa-sbx-ints s 0 (len s) nil) 0 acc)))
+;; Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes.
+(def- xa-sbx-mulhi (zmm-p dst src mulr sh t0 t1 acc)
+  (if zmm-p
+    (let ((a0 (xa-sbx-rrs t (list (list 1 0 0 112 t1 src 245) (list 1 1 src 244 t0 mulr -1) (list 1 1 t1 244 t1 mulr -1) (list 1 1 t0 115 2 t0 32) (list 1 0 0 111 t0 t1 -1 5)) acc)))
+      (if (= sh 32) (xa-sbx-rr t 1 0 0 111 dst t0 -1 a0) (xa-sbx-rr t 1 0 dst 114 2 t0 (- sh 32) a0)))
+    (xa-sbx-rrs nil (list (list 1 0 0 112 t1 src 245) (list 1 1 src 244 t0 mulr -1) (list 1 1 t1 244 t1 mulr -1) (list 1 1 t0 115 2 t0 sh) (list 1 1 t1 115 2 t1 sh) (list 1 1 t1 115 6 t1 32) (list 1 0 t0 235 dst t1 -1)) acc)))
+;; Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`.
+(def- xa-sbx-hmax (zmm-p vreg l-lp acc)
+  (xa-asm (xa-sbx-mem zmm-p t vreg 4 0 acc) (xor-rr 0 0) (mov-ri 10 0) (label l-lp) (add-rr 10 4) (mov-rm32 11 10 0) (sub-rr 10 4) (cmp-rr 11 0) (cmovcc "a" 0 11) (add-ri 10 4) (cmp-ri 10 (if zmm-p 64 32)) (jcc "b" l-lp)))
+;; Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
+(def- xa-sbx-d2p-fast (zmm-p b0 b1 b2 b3 b4 acc)
+  (let* ((a0 (if zmm-p (xa-sbx-raws "197 196 69 249" (xa-sbx-rrs t (list (list 1 0 b0 254 b4 29 -1) (list 3 0 b4 30 1 30 6)) acc)) acc))
+         (a0 (xa-sbx-rrs zmm-p (list (list 1 0 b0 114 6 b0 2) (list 1 0 b0 254 b0 8 -1)) a0))
+         (a1 (->> a0 (xa-sbx-mulhi zmm-p b1 b0 9 42 b2 b3) (xa-sbx-rrs zmm-p (list (list 2 0 b1 64 b2 10 -1) (list 1 0 b0 250 b0 b2 -1) (list 1 0 b0 235 b0 7 -1)))
+               (xa-sbx-mulhi zmm-p b2 b0 11 32 b3 b4) (xa-sbx-rrs zmm-p (list (list 2 0 b2 64 b3 12 -1) (list 1 0 b0 250 b0 b3 -1) (list 1 0 b0 114 2 b0 2))))))
+    (if zmm-p
+      (xa-sbx-rrs t (list (list 3 0 b0 30 2 15 6) (list 2 0 b0 64 b3 13 -1) (list 1 0 b3 254 b3 14 -1) (list 1 0 b3 114 2 b3 16) (list 2 0 b3 54 b4 25 -1) (list 1 0 b0 250 b0 b4 -1) (list 2 0 b1 64 b1 6 -1) (list 1 0 b1 254 b1 b2 -1) (list 1 0 b1 254 b1 28 -1 2) (list 1 0 b1 250 b1 27 -1) (list 1 0 b3 250 b3 26 -1 2) (list 1 0 b1 114 6 b1 9) (list 1 0 b3 114 6 b3 5) (list 3 0 b3 37 b0 b1 254)) a1)
+      (xa-sbx-rrs nil (list (list 2 0 b0 64 b0 13 -1) (list 1 0 b0 254 b0 14 -1) (list 1 0 b3 114 2 b0 16) (list 1 0 b0 114 6 b0 16) (list 1 0 b0 114 2 b0 16) (list 2 0 b0 64 b0 15 -1) (list 1 0 b0 114 2 b0 26) (list 1 0 b4 114 2 7 1) (list 1 0 b0 254 b0 b4 -1) (list 1 0 b3 254 b4 7 -1) (list 1 0 b4 114 2 b4 4) (list 2 0 b1 64 b1 6 -1) (list 1 0 b1 254 b1 b2 -1) (list 1 0 b1 254 b1 b4 -1) (list 1 0 b2 114 6 6 5) (list 1 0 b1 250 b1 b2 -1) (list 1 0 b2 114 6 b4 3) (list 1 0 b4 114 6 b4 2) (list 1 0 b2 254 b2 b4 -1) (list 1 0 b3 250 b3 b2 -1) (list 1 0 b1 114 6 b1 9) (list 1 0 b3 114 6 b3 5) (list 1 0 b1 235 b1 b3 -1) (list 1 0 b1 235 b0 b0 -1)) a1))))
+;; Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`.
+(def- xa-sbx-p2d-zmm-step (b0 b1 b2 b3 b4 b5 acc)
+  (xa-sbx-rrs t (list (list 1 0 b0 219 b5 10 -1) (list 3 0 b5 30 1 11 0) (list 'r 197 204 69 241) (list 1 0 b1 114 4 b0 9) (list 1 0 b2 114 2 b0 5) (list 1 0 b2 219 b2 6 -1) (list 1 0 b0 219 b0 7 -1) (list 1 0 b1 254 b5 16 -1) (list 3 0 b5 30 1 15 6) (list 2 0 b2 54 b4 17 -1) (list 1 0 b0 250 b5 18 -1) (list 3 0 b5 30 2 b4 5) (list 'r 197 196 69 249 197 196 69 250) (list 2 0 b2 54 b3 29 -1) (list 3 0 b2 30 2 14 1) (list 1 0 b1 250 b1 18 -1 2) (list 1 0 b1 254 b1 8 -1) (list 1 0 b4 114 2 b1 2) (list 2 0 b4 64 b5 9 -1) (list 1 0 b5 114 2 b5 21) (list 1 0 b4 250 b4 b5 -1) (list 1 0 b5 114 2 b5 2) (list 1 0 b4 254 b4 b5 -1) (list 2 0 b1 64 b1 12 -1) (list 1 0 b1 254 b1 b4 -1) (list 1 0 b3 254 b3 b0 -1) (list 1 0 b1 254 b0 b3 -1) (list 1 0 b0 250 b0 13 -1)) acc))
+;; Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass).
+(def- xa-sbx-p2d-arm (zmm-p lb acc)
+  (if zmm-p
+    (let* ((a0 (->> (xa-asm acc (label (+ lb 5)) (cmp-ri 7 1) (jcc "ne" (+ lb 10)) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8)) (xa-sbx-raws "197 196 71 255") (xa-sbx-load-tbl 17 "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0") (xa-sbx-load-tbl 29 "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0") (xa-sbx-bcasts t "6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1")))
+           (a1 (xa-asm (->> (xa-asm (->> (xa-asm a0 (label (+ lb 6)) (cmp-ri 9 32) (jcc "b" (+ lb 7))) (xa-sbx-raws "197 204 71 246") (xa-sbx-mem t nil 0 10 0) (xa-sbx-mem t nil 23 10 1) (xa-sbx-p2d-zmm-step 0 1 2 3 4 5) (xa-sbx-p2d-zmm-step 23 24 25 26 27 28) (xa-sbx-raws "197 248 152 246")) (jcc "ne" 91) (label 92)) (xa-sbx-mem t t 0 11 0) (xa-sbx-mem t t 23 11 1)) (add-ri 10 128) (add-ri 11 128) (sub-ri 9 32) (jcc "ne" (+ lb 6)) (label (+ lb 7)) (cmp-ri 9 0) (jcc "e" (+ lb 8))))
+           (a2 (xa-asm (xa-sbx-raws "197 248 152 255" (xa-asm (xa-sbx-mem t t 0 11 0 (xa-asm (->> a1 (xa-sbx-raws "197 204 71 246") (xa-sbx-mem t nil 0 10 0) (xa-sbx-p2d-zmm-step 0 1 2 3 4 5) (xa-sbx-raws "197 248 152 246")) (jcc "ne" 91) (label 93))) (label (+ lb 8)))) (jcc "ne" 98) (jmp 99))))
+      (xa-asm a2 (label 91) (mov-ri 1 32) (cmp-rr 9 1) (cmovcc "b" 1 9) (shl-ri 1 2) (mov-rr 0 10) (add-rr 1 10) (label 94) (movsxd-rm32 7 0 0) (and-ri 7 511) (cmp-ri 7 93) (jcc "b" 95) (cmp-ri 7 95) (jcc "a" 95) (cmp-ri 7 93) (jcc "ne" 98) (movsxd-rm32 7 0 0) (sar-ri 7 9) (add-ri 7 3200) (test-ri 7 3) (jcc "ne" 98) (mov-rr 2 7) (shr-ri 2 2) (imul-rri 2 2 83887) (shr-ri 2 21) (mov-rr 6 2) (imul-rri 6 6 100) (cmp-rr 6 7) (jcc "ne" 95) (test-ri 2 3) (jcc "ne" 98) (label 95) (add-ri 0 4) (cmp-rr 0 1) (jcc "b" 94) (mov-ri 7 1) (cmp-ri 9 32) (jcc "ae" 92) (jmp 93)))
+    (let* ((a0 (xa-sbx-bcasts nil "6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14" (xa-asm acc (label (+ lb 5)) (cmp-ri 7 1) (jcc "ne" (+ lb 10)) (mov-rr 10 2) (mov-rr 9 8))))
+           (a1 (xa-asm (xa-sbx-rs nil "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0" (xa-sbx-mem nil nil 0 10 0 (xa-asm a0 (label (+ lb 6))))) (add-ri 10 32) (sub-ri 9 8) (jcc "ne" (+ lb 6))))
+           (a2 (xa-sbx-bcasts nil "8 3200 10 153 11 13108 12 365 13 1888245 14 3 15 2" (xa-asm (xa-sbx-hmax nil 7 (+ lb 8) (xa-asm (xa-sbx-hmax nil 6 (+ lb 7) a1) (mov-ri 11 203199) (cmp-rr 0 11) (jcc "a" 98))) (cmp-ri 0 44) (jcc "a" 98) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8)))))
+      (xa-asm (xa-sbx-mem nil t 0 11 0 (xa-sbx-rs nil "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 2 250 3 14;1 0 3 114 2 3 31;1 0 1 250 1 3;1 0 1 254 1 8;1 0 4 114 2 1 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 4 250 4 5;1 0 5 114 2 5 2;1 0 4 254 4 5;1 0 2 250 2 14;1 0 5 114 6 3 3;1 0 3 114 6 3 2;1 0 5 254 5 3;1 0 2 254 2 5;2 0 2 64 2 10;1 0 2 254 2 15;2 0 2 64 2 11;1 0 2 114 2 2 16;2 0 1 64 1 12;1 0 1 254 1 4;1 0 2 254 2 0;1 0 1 254 0 2;1 0 0 250 0 13" (xa-sbx-mem nil nil 0 10 0 (xa-asm a2 (label (+ lb 9)))))) (add-ri 10 32) (add-ri 11 32) (sub-ri 9 8) (jcc "ne" (+ lb 9)) (jmp 99)))))
+;; Emit one unary or binary lane-wise vector loop arm for `op` in `2..6`.
+(def- xa-sbx-op-arm (zmm-p l-e l-l l-nx op two-p pre ops acc)
+  (let* ((step (if zmm-p 64 32)) (lanes (if zmm-p 16 8))
+         (a0 (xa-asm (xa-sbx-bcasts zmm-p pre (xa-asm acc (label l-e) (cmp-ri 7 op) (jcc "ne" l-nx) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8))) (label l-l)))
+         (a1 (xa-sbx-mem zmm-p nil 0 10 0 a0)) (a1 (if two-p (xa-sbx-mem zmm-p nil 1 1 0 a1) a1))
+         (a2 (xa-asm (xa-sbx-mem zmm-p t 0 11 0 (xa-sbx-rs zmm-p ops a1)) (add-ri 10 step))))
+    (xa-asm (if two-p (xa-asm a2 (add-ri 1 step)) a2) (add-ri 11 step) (sub-ri 9 lanes) (jcc "ne" l-l) (jmp 99))))
+;; Emit all lane-wise vector arms (`op = 0..6`) for either AVX-512 (`zmm-p = t`) or AVX2 (`zmm-p = nil`).
+(def- xa-sbx-vec-arms (zmm-p lb acc)
+  (let* ((a0 (if zmm-p
+               (let* ((z0 (->> (xa-asm acc (label lb) (cmp-ri 7 0) (jcc "ne" (+ lb 5)) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8) (mov-ri 0 43690))
+                            (xa-sbx-raws "197 248 146 232 197 196 71 255") (xa-sbx-load-tbl 25 "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0")
+                            (xa-sbx-bcasts t "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275")))
+                      (z1 (xa-asm (->> (xa-asm z0 (label (+ lb 1)) (cmp-ri 9 32) (jcc "b" (+ lb 3))) (xa-sbx-mem t nil 0 10 0) (xa-sbx-mem t nil 16 10 1)
+                                    (xa-sbx-d2p-fast t 0 1 2 3 4) (xa-sbx-d2p-fast t 16 17 18 19 20) (xa-sbx-mem t t 0 11 0) (xa-sbx-mem t t 16 11 1))
+                            (add-ri 10 128) (add-ri 11 128) (sub-ri 9 32) (jcc "ne" (+ lb 1)) (label (+ lb 3)) (cmp-ri 9 0) (jcc "e" (+ lb 4)))))
+                 (xa-asm (xa-sbx-raws "197 248 152 255" (xa-asm (->> z1 (xa-sbx-mem t nil 0 10 0) (xa-sbx-d2p-fast t 0 1 2 3 4) (xa-sbx-mem t t 0 11 0)) (label (+ lb 4)))) (jcc "ne" 98) (jmp 99)))
+               (let* ((y1 (xa-asm (xa-sbx-rs nil "1 0 0 254 0 1;2 0 2 63 2 0"
+                            (xa-sbx-mem nil nil 0 10 0 (xa-asm (xa-sbx-bcasts nil "1 1887938 2 0" (xa-asm acc (label lb) (cmp-ri 7 0) (jcc "ne" (+ lb 5)) (mov-rr 10 2) (mov-rr 9 8))) (label (+ lb 1)))))
+                            (add-ri 10 32) (sub-ri 9 8) (jcc "ne" (+ lb 1))))
+                      (y2 (xa-sbx-bcasts nil "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345"
+                            (xa-asm (xa-sbx-hmax nil 2 (+ lb 2) y1) (mov-ri 11 74217275) (cmp-rr 0 11) (jcc "a" 98) (mov-rr 10 2) (mov-rr 11 6) (mov-rr 9 8)))))
+                 (xa-asm (->> (xa-asm y2 (label (+ lb 4))) (xa-sbx-mem nil nil 0 10 0) (xa-sbx-d2p-fast nil 0 1 2 3 4) (xa-sbx-mem nil t 0 11 0)) (add-ri 10 32) (add-ri 11 32) (sub-ri 9 8) (jcc "ne" (+ lb 4)) (jmp 99))))))
+    (->> (xa-sbx-p2d-arm zmm-p lb a0)
+      (xa-sbx-op-arm zmm-p (+ lb 10) (+ lb 11) (+ lb 12) 2 t "4 -2147483648 5 -1" "1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4")
+      (xa-sbx-op-arm zmm-p (+ lb 12) (+ lb 13) (+ lb 14) 3 t "" "2 0 0 57 0 1")
+      (xa-sbx-op-arm zmm-p (+ lb 14) (+ lb 15) (+ lb 16) 4 nil "" "1 0 0 114 4 0 9")
+      (xa-sbx-op-arm zmm-p (+ lb 16) (+ lb 17) (+ lb 18) 5 nil "" "1 0 0 114 6 0 23;1 0 0 114 2 0 28")
+      (xa-sbx-op-arm zmm-p (+ lb 18) (+ lb 19) 99 6 nil "" "1 0 0 114 6 0 27;1 0 0 114 2 0 27"))))
+;; Emit AVX-512DQ 8-wide 64-bit `fmix64` + `vpmovqd` split into `ymm0` (lo32) and `ymm1` (hi32 | 1).
+(def- xa-sbx-fmix8-zmm (acc)
+  (xa-sbx-rr nil 1 0 1 235 1 14 -1 (xa-sbx-rs t "1 1 0 239 0 18;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 16;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 17;1 1 4 115 2 0 33;1 1 0 239 0 4;1 1 1 115 2 0 32;r 98 242 126 72 53 192 98 242 126 72 53 201" (xa-asm (xa-sbx-mem t nil 0 2 0 acc) (add-ri 2 64)))))
+;; Emit 3-row lockstep AVX2 Murmur3 finalizer + Lemire fast-range column indices (`ymm0, ymm2, ymm3`).
+(def- xa-sbx-cms-col8x3 (acc)
+  (->> (xa-sbx-rs nil "1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 10;2 0 2 64 2 10;2 0 3 64 3 10;1 0 4 114 2 0 13;1 0 5 114 2 2 13;1 0 6 114 2 3 13;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 11;2 0 2 64 2 11;2 0 3 64 3 11;1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6" acc)
+    (xa-sbx-mulhi nil 0 0 12 32 4 5) (xa-sbx-mulhi nil 2 2 12 32 4 5) (xa-sbx-mulhi nil 3 3 12 32 4 5)))
+;; Emit x86-64 SysV `rt_simd_batch_hw(rdi=opm, rsi=p0, rdx=p1, rcx=p2, r8=p3, r9=p4) -> rax`.
+(def- xa-x64-simd-batch-ir ()
+  (let* ((a2 (xa-sbx-vec-arms t 45 (xa-sbx-vec-arms nil 20 (xa-asm nil (label "rt_simd_batch_hw") (mov-rr 10 7) (shr-ri 10 8)
+               (and-ri 7 255) (cmp-ri 7 7) (jcc "ae" 70) (sub-ri 4 72) (cmp-ri 10 3) (jcc "ae" 45)))))
+         (c0 (xa-md-vex (xa-md-vex (xa-sbx-bcasts nil "10 -2048144789 11 -1028477387 13 -2147483648 14 1"
+               (xa-asm a2 (label 70) (push 3) (push 12) (push 13) (push 14) (sub-ri 4 136) (mov-mr 4 112 8) (mov-mr 4 120 10) (mov-mr 4 128 7)
+                 (mov-rr 10 1) (shl-ri 10 2) (add-rr 10 6) (mov-mr 4 96 10) (mov-rr 10 1) (shl-ri 10 3) (add-rr 10 6) (mov-mr 4 104 10)
+                 (mov-ri 12 4283543511) (shl-ri 12 32) (mov-ri 0 3981806797) (or-rr 12 0)
+                 (mov-ri 13 3301882366) (shl-ri 13 32) (mov-ri 0 444984403) (or-rr 13 0))) 1 0 0 0 110 12 1 -1) 2 0 1 0 88 12 12 -1))
+         (c1 (xa-sbx-rs t "2 1 0 124 16 12;2 1 0 124 17 13;2 1 0 124 18 14"
+               (xa-asm (xa-sbx-rr nil 1 0 15 239 15 15 -1 (xa-asm c0 (cmp-ri 7 7) (jcc "ne" 71) (mov-rm 14 9 0) (mov-rm 3 9 8) (mov-ri 7 2147483647) (jmp 72) (label 71) (mov-rr 14 9)))
+                 (label 72) (mov-rm 0 4 120) (cmp-ri 0 4) (jcc "ne" 73))))
+         (c2 (xa-asm (xa-sbx-fmix8-zmm (xa-asm c1 (label 73) (mov-rm 0 4 120) (cmp-ri 0 4) (jcc "e" 75) (mov-ri 1 0) (label 74)
+               (mov-rm 0 2 0) (mov-rm 9 2 8) (add-ri 2 16) (xor-rr 0 14) (xor-rr 9 14)
+               (mov-rr 10 0) (mov-rr 11 9) (shr-ri 10 33) (shr-ri 11 33) (xor-rr 0 10) (xor-rr 9 11) (imul-rr 0 12) (imul-rr 9 12)
+               (mov-rr 10 0) (mov-rr 11 9) (shr-ri 10 33) (shr-ri 11 33) (xor-rr 0 10) (xor-rr 9 11) (imul-rr 0 13) (imul-rr 9 13)
+               (mov-rr 10 0) (mov-rr 11 9) (shr-ri 10 33) (shr-ri 11 33) (xor-rr 0 10) (xor-rr 9 11)
+               (add-rr 1 4) (mov-mr32 1 0 0) (mov-mr32 1 4 9) (shr-ri 0 32) (shr-ri 9 32) (or-ri 0 1) (or-ri 9 1) (mov-mr32 1 32 0) (mov-mr32 1 36 9)
+               (sub-rr 1 4) (add-ri 1 8) (cmp-ri 1 32) (jcc "b" 74) (vmovdqu-ym 0 4 0) (vmovdqu-ym 1 4 32) (jmp 76) (label 75))) (label 76)))
+         (c3 (xa-asm (xa-sbx-cms-col8x3 (xa-sbx-rs nil "1 0 0 254 2 1;1 0 2 254 3 1" c2))
+               (mov-rm 10 4 96) (mov-rm 11 4 104) (mov-rm 0 4 128) (cmp-ri 0 7) (jcc "ne" 78)
+               (vmovdqu-my 4 0 0) (vmovdqu-my 4 32 2) (vmovdqu-my 4 64 3) (mov-ri 1 0) (label 77) (add-rr 1 4)
+               (mov-rm32 0 1 0) (shl-ri 0 2) (add-rr 0 6) (movsxd-rm32 9 0 0) (add-rr 9 3) (cmp-rr 9 7) (cmovcc "g" 9 7) (mov-mr32 0 0 9)
+               (mov-rm32 0 1 32) (shl-ri 0 2) (add-rr 0 10) (movsxd-rm32 9 0 0) (add-rr 9 3) (cmp-rr 9 7) (cmovcc "g" 9 7) (mov-mr32 0 0 9)
+               (mov-rm32 0 1 64) (shl-ri 0 2) (add-rr 0 11) (movsxd-rm32 9 0 0) (add-rr 9 3) (cmp-rr 9 7) (cmovcc "g" 9 7) (mov-mr32 0 0 9)
+               (sub-rr 1 4) (add-ri 1 4) (cmp-ri 1 32) (jcc "b" 77) (jmp 79) (label 78))))
+    (reverse (xa-asm (xa-sbx-rs nil "1 0 7 118 7 7;r 196 226 69 144 36 134;1 0 7 118 7 7;r 196 194 69 144 44 146;1 0 7 118 7 7;r 196 194 69 144 52 155;2 0 4 57 4 5;2 0 4 57 4 6;1 0 4 239 4 13;2 0 0 53 5 4;3 0 0 57 4 6 1;2 0 0 53 6 6;1 0 15 212 15 5;1 0 15 212 15 6" c3)
+               (label 79) (sub-ri 8 8) (jcc "ne" 73) (mov-rm 0 4 128) (cmp-ri 0 7) (jcc "ne" 88) (mov-rm 0 4 112) (jmp 89)
+               (label 88) (vmovdqu-my 4 0 15) (mov-rm 0 4 0) (mov-rm 9 4 8) (add-rr 0 9) (mov-rm 9 4 16) (add-rr 0 9) (mov-rm 9 4 24) (add-rr 0 9)
+               (label 89) (vzeroupper) (add-ri 4 136) (pop 14) (pop 13) (pop 12) (pop 3) (ret)
+               (label 98) (vzeroupper) (mov-ri 0 -1) (add-ri 4 72) (ret) (label 99) (vzeroupper) (mov-rr 0 8) (add-ri 4 72) (ret)))))
+
 ;; Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 (def xa-x64-media-leaf-ir (fname)
   (let ((r4 (xa-x64-r4-media-leaf-ir fname)))
@@ -2141,6 +2298,7 @@
       ((equal fname "rt_media_hw_probe") (xa-rt-media-probe-x64-ir))
       ((equal fname "rt_crc32_ieee_hw") (xa-x64-crc32-ieee-ir))
       ((equal fname "rt_adler32_hw") (xa-rt-adler32-x64-ir))
+      ((equal fname "rt_simd_batch_hw") (xa-x64-simd-batch-ir))
       (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname))))))
 
 ;; Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
