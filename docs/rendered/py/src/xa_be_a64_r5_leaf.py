@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -625,7 +625,7 @@ def xa_r5a_dup_s4_full(vd, c, acc):
     return cons(xa_r4a_r2(1308888064, vd, 14), a0)
 
 # Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
-# Clobbers v0, v1, v2, v3, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h).
+# Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h). Preserves v2!
 # local
 def xa_r5a_fancy_ch(r0, r1, v_lo, v_hi, sub128, acc):
     a0 = (
@@ -676,44 +676,23 @@ def xa_r5a_fancy_ch(r0, r1, v_lo, v_hi, sub128, acc):
                                                                                                                                                                                         lambda __th_23:
                                                                                                                                                                                             (
                                                                                                                                                                                                 lambda __th_24:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_25:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_26:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_27:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda __th_28:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda __th_29:
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                lambda __th_30:
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        lambda __th_31:
-                                                                                                                                                                                                                                                            cons([sym("v-add"), sym("h8"), 30, 31, 30], __th_31)
-                                                                                                                                                                                                                                                    )(cons(xa_r4a_r2(1864107008, 28, 28), __th_30))
-                                                                                                                                                                                                                                            )(cons([sym("v-add"), sym("h8"), 28, 31, 28], __th_29))
-                                                                                                                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 31, 31, 27], __th_28))
-                                                                                                                                                                                                                            )(cons([sym("v-add"), sym("h8"), 31, 31, 29], __th_27))
-                                                                                                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 31, 29, 29], __th_26))
-                                                                                                                                                                                                            )(cons([sym("v-add"), sym("h8"), 30, 30, 1], __th_25))
-                                                                                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 30, 30, 0], __th_24))
-                                                                                                                                                                                            )(cons([sym("v-add"), sym("h8"), 30, 0, 0], __th_23))
-                                                                                                                                                                                    )(cons(xa_r4a_r2(789095424, 1, 1), __th_22))
-                                                                                                                                                                            )(cons(xa_r4a_r2(789095424, 0, 0), __th_21))
-                                                                                                                                                                    )(cons([sym("ldr-d"), 1, 15, 0], __th_20))
-                                                                                                                                                            )(cons([sym("ldr-d"), 0, 14, 0], __th_19))
-                                                                                                                                                    )(cons([sym("add-i"), 15, r1, 2], __th_18))
-                                                                                                                                            )(cons([sym("add-i"), 14, r0, 2], __th_17))
-                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 29, 29, 1], __th_16))
-                                                                                                                            )(cons([sym("v-add"), sym("h8"), 29, 29, 0], __th_15))
-                                                                                                                    )(cons([sym("v-add"), sym("h8"), 29, 0, 0], __th_14))
+                                                                                                                                                                                                    cons([sym("v-add"), sym("h8"), 30, 31, 30], __th_24)
+                                                                                                                                                                                            )(cons(xa_r4a_r2(1864107008, 28, 28), __th_23))
+                                                                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 28, 31, 28], __th_22))
+                                                                                                                                                                            )(cons([sym("v-add"), sym("h8"), 31, 31, 27], __th_21))
+                                                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 31, 31, 29], __th_20))
+                                                                                                                                                            )(cons([sym("v-add"), sym("h8"), 31, 29, 29], __th_19))
+                                                                                                                                                    )(cons([sym("raw-u32"), 1847486429], __th_18))
+                                                                                                                                            )(cons([sym("v-ext"), 29, 28, 30, 2], __th_17))
+                                                                                                                                    )(cons([sym("v-add"), sym("h8"), 30, 30, 1], __th_16))
+                                                                                                                            )(cons([sym("v-add"), sym("h8"), 30, 30, 0], __th_15))
+                                                                                                                    )(cons([sym("v-add"), sym("h8"), 30, 0, 0], __th_14))
                                                                                                             )(cons(xa_r4a_r2(789095424, 1, 1), __th_13))
                                                                                                     )(cons(xa_r4a_r2(789095424, 0, 0), __th_12))
                                                                                             )(cons([sym("ldr-d"), 1, 15, 0], __th_11))
                                                                                     )(cons([sym("ldr-d"), 0, 14, 0], __th_10))
-                                                                            )(cons([sym("add-i"), 15, r1, 1], __th_9))
-                                                                    )(cons([sym("add-i"), 14, r0, 1], __th_8))
+                                                                            )(cons([sym("add-i"), 15, r1, 2], __th_9))
+                                                                    )(cons([sym("add-i"), 14, r0, 2], __th_8))
                                                             )(cons([sym("v-add"), sym("h8"), 28, 28, 1], __th_7))
                                                     )(cons([sym("v-add"), sym("h8"), 28, 28, 0], __th_6))
                                             )(cons([sym("v-add"), sym("h8"), 28, 0, 0], __th_5))
@@ -905,6 +884,35 @@ def xa_r5a_vp8_yuv8(vy, vu, vv, acc):
     )((1863361536 if al_truthy(is_hi) else 789619712), (1314998272 if al_truthy(is_hi) else 241256448)))
     return half(half(acc, None), True)
 
+# Convert 8 pixels (vy/vu/vv in 8h) -> R/G/B u8 directly into v16/v17/v18 (lo8 if !is-hi, hi8 if is-hi) via 8-wide 16-bit sqdmulh.8h!
+# Bit-exact across all 256^3 (Y,U,V) triples. Hoisted 8h: v20=19077, v21=26149, v22=6419, v23=13320, v24=282, v25=-14234, v26=8708, v2=-17685.
+# local
+def xa_r5a_vp8_yuv8_h8(vy, vu, vv, is_hi, acc):
+    qop = (1847666688 if al_truthy(is_hi) else 773924864)
+    __th_1 = acc
+    __th_2 = cons(xa_r4a_r2(1326928896, 28, vy), __th_1)
+    __th_3 = cons(xa_r4a_r2(1326928896, 29, vu), __th_2)
+    __th_4 = cons(xa_r4a_r2(1326928896, 30, vv), __th_3)
+    __th_5 = cons(xa_r4a_r3(1314960384, 28, 28, 20), __th_4)
+    __th_6 = cons(xa_r4a_r3(1314960384, 31, 30, 21), __th_5)
+    __th_7 = cons([sym("v-add"), sym("h8"), 3, 28, 25], __th_6)
+    __th_8 = cons([sym("v-add"), sym("h8"), 31, 3, 31], __th_7)
+    __th_9 = cons(xa_r4a_r2(1327105024, 31, 31), __th_8)
+    __th_10 = cons(xa_r4a_r2(qop, 16, 31), __th_9)
+    __th_11 = cons(xa_r4a_r3(1314960384, 31, 29, 22), __th_10)
+    __th_12 = cons(xa_r4a_r3(1314960384, 3, 30, 23), __th_11)
+    __th_13 = cons([sym("v-sub"), sym("h8"), 31, 28, 31], __th_12)
+    __th_14 = cons([sym("v-sub"), sym("h8"), 31, 31, 3], __th_13)
+    __th_15 = cons([sym("v-add"), sym("h8"), 31, 31, 26], __th_14)
+    __th_16 = cons(xa_r4a_r2(1327105024, 31, 31), __th_15)
+    __th_17 = cons(xa_r4a_r2(qop, 17, 31), __th_16)
+    __th_18 = cons(xa_r4a_r3(1314960384, 31, 29, 24), __th_17)
+    __th_19 = cons([sym("v-add"), sym("h8"), 3, 28, 2], __th_18)
+    __th_20 = cons([sym("v-add"), sym("h8"), 31, 3, 31], __th_19)
+    __th_21 = cons(xa_r4a_r3(1314917376, 31, 31, 29), __th_20)
+    __th_22 = cons(xa_r4a_r2(1327105024, 31, 31), __th_21)
+    return cons(xa_r4a_r2(qop, 18, 31), __th_22)
+
 # Emit AArch64 NEON `flt 10` color kernels: bpp=11/12 (JPEG 4:2:0 RGB24 st3.16b) & bpp=14/15 (VP8 fancy RGBA32 st4.16b)!
 # bpp=12/14 accept a 32B pointer descriptor pp={u0p, u1p, v0p, v1p} for direct zero-copy planar I420 conversion!
 # Entry: x1=dp, x2=yp, x3=c0p/pp, x4=rb, x5=bpp, x15=fbm>>12. Uses only x0..x17, v0..v7, v16..v31!
@@ -1015,58 +1023,57 @@ def xa_r5a_color_onto(acc):
     __th_103 = cons([sym("add-i"), 1, 1, 8], __th_102)
     __th_104 = cons([sym("add-i"), 2, 2, 2], __th_103)
     __th_105 = cons([sym("mov-rr"), 12, 6], __th_104)
-    __th_106 = xa_r5a_dup_s4_full(20, 19077, __th_105)
-    __th_107 = xa_r5a_dup_s4_full(21, 26149, __th_106)
-    __th_108 = xa_r5a_dup_s4_full(22, 6419, __th_107)
-    __th_109 = xa_r5a_dup_s4_full(23, 13320, __th_108)
-    __th_110 = xa_r5a_dup_s4_full(24, 33050, __th_109)
-    __th_111 = xa_r5a_dup_s4_full(25, -14234, __th_110)
-    __th_112 = xa_r5a_dup_s4_full(26, 8708, __th_111)
-    __th_113 = cons([sym("movz"), 14, 8, 0], __th_112)
-    __th_114 = cons(xa_r4a_r2(1308756992, 27, 14), __th_113)
-    __th_115 = cons([sym("raw-u32"), 1325918195], __th_114)
-    __th_116 = cons([sym("lbl"), ".Lr5a_vflp"], __th_115)
-    __th_117 = cons([sym("cmp-i"), 7, 3], __th_116)
-    __th_118 = cons([sym("bcond"), "eq", ".Lr5a_vfnr"], __th_117)
-    __th_119 = xa_r5a_fancy_ch(3, 9, 4, 5, None, __th_118)
-    __th_120 = xa_r5a_fancy_ch(10, 11, 6, 7, None, __th_119)
-    __th_121 = cons([sym("b"), ".Lr5a_vfcv"], __th_120)
-    __th_122 = cons([sym("lbl"), ".Lr5a_vfnr"], __th_121)
-    __th_123 = cons([sym("add-i"), 14, 3, 1], __th_122)
-    __th_124 = cons([sym("ldr-d"), 4, 14, 0], __th_123)
-    __th_125 = cons([sym("add-i"), 15, 10, 1], __th_124)
-    __th_126 = cons([sym("ldr-d"), 6, 15, 0], __th_125)
-    __th_127 = cons([sym("raw-u32"), 1308899460], __th_126)
-    __th_128 = cons([sym("raw-u32"), 1309030598], __th_127)
-    __th_129 = cons(xa_r4a_r2(1862837248, 5, 4), __th_128)
-    __th_130 = cons(xa_r4a_r2(789095424, 4, 4), __th_129)
-    __th_131 = cons(xa_r4a_r2(1862837248, 7, 6), __th_130)
-    __th_132 = cons(xa_r4a_r2(789095424, 6, 6), __th_131)
-    __th_133 = cons([sym("lbl"), ".Lr5a_vfcv"], __th_132)
-    __th_134 = cons(xa_r4a_r2(1019282432, 0, 2), __th_133)
-    __th_135 = cons(xa_r4a_r2(1862837248, 1, 0), __th_134)
-    __th_136 = cons(xa_r4a_r2(789095424, 0, 0), __th_135)
-    __th_137 = xa_r5a_dup_s4_full(18, -17685, __th_136)
-    __th_138 = xa_r5a_vp8_yuv8(0, 4, 6, __th_137)
-    __th_139 = cons([sym("v-mov"), 0, 28], __th_138)
-    __th_140 = cons([sym("v-mov"), 4, 29], __th_139)
-    __th_141 = cons([sym("v-mov"), 6, 30], __th_140)
-    __th_142 = xa_r5a_vp8_yuv8(1, 5, 7, __th_141)
-    __th_143 = cons(xa_r4a_r2(773924864, 16, 0), __th_142)
-    __th_144 = cons(xa_r4a_r2(773924864, 17, 4), __th_143)
-    __th_145 = cons(xa_r4a_r2(773924864, 18, 6), __th_144)
-    __th_146 = cons(xa_r4a_r2(1847666688, 16, 28), __th_145)
-    __th_147 = cons(xa_r4a_r2(1847666688, 17, 29), __th_146)
-    __th_148 = cons(xa_r4a_r2(1847666688, 18, 30), __th_147)
-    __th_149 = cons([sym("raw-u32"), 1285488688], __th_148)
-    __th_150 = cons([sym("add-i"), 3, 3, 8], __th_149)
-    __th_151 = cons([sym("add-i"), 9, 9, 8], __th_150)
-    __th_152 = cons([sym("add-i"), 10, 10, 8], __th_151)
-    __th_153 = cons([sym("add-i"), 11, 11, 8], __th_152)
-    __th_154 = cons([sym("sub-i"), 12, 12, 16], __th_153)
-    __th_155 = cons([sym("cbnz"), 12, ".Lr5a_vflp"], __th_154)
-    __th_156 = cons([sym("mov-rr"), 0, 6], __th_155)
-    return cons([sym("b"), ".Lr5a_col_r"], __th_156)
+    __th_106 = cons([sym("movz"), 14, 19077, 0], __th_105)
+    __th_107 = cons([sym("v-dup-gpr"), sym("h8"), 20, 14], __th_106)
+    __th_108 = cons([sym("movz"), 14, 26149, 0], __th_107)
+    __th_109 = cons([sym("v-dup-gpr"), sym("h8"), 21, 14], __th_108)
+    __th_110 = cons([sym("movz"), 14, 6419, 0], __th_109)
+    __th_111 = cons([sym("v-dup-gpr"), sym("h8"), 22, 14], __th_110)
+    __th_112 = cons([sym("movz"), 14, 13320, 0], __th_111)
+    __th_113 = cons([sym("v-dup-gpr"), sym("h8"), 23, 14], __th_112)
+    __th_114 = cons([sym("movz"), 14, 282, 0], __th_113)
+    __th_115 = cons([sym("v-dup-gpr"), sym("h8"), 24, 14], __th_114)
+    __th_116 = cons([sym("movz"), 14, 51302, 0], __th_115)
+    __th_117 = cons([sym("v-dup-gpr"), sym("h8"), 25, 14], __th_116)
+    __th_118 = cons([sym("movz"), 14, 8708, 0], __th_117)
+    __th_119 = cons([sym("v-dup-gpr"), sym("h8"), 26, 14], __th_118)
+    __th_120 = cons([sym("movz"), 14, 47851, 0], __th_119)
+    __th_121 = cons([sym("v-dup-gpr"), sym("h8"), 2, 14], __th_120)
+    __th_122 = cons([sym("movz"), 14, 8, 0], __th_121)
+    __th_123 = cons([sym("v-dup-gpr"), sym("h8"), 27, 14], __th_122)
+    __th_124 = cons([sym("raw-u32"), 1325918195], __th_123)
+    __th_125 = cons([sym("lbl"), ".Lr5a_vflp"], __th_124)
+    __th_126 = cons([sym("cmp-i"), 7, 3], __th_125)
+    __th_127 = cons([sym("bcond"), "eq", ".Lr5a_vfnr"], __th_126)
+    __th_128 = xa_r5a_fancy_ch(3, 9, 4, 5, None, __th_127)
+    __th_129 = xa_r5a_fancy_ch(10, 11, 6, 7, None, __th_128)
+    __th_130 = cons([sym("b"), ".Lr5a_vfcv"], __th_129)
+    __th_131 = cons([sym("lbl"), ".Lr5a_vfnr"], __th_130)
+    __th_132 = cons([sym("add-i"), 14, 3, 1], __th_131)
+    __th_133 = cons([sym("ldr-d"), 4, 14, 0], __th_132)
+    __th_134 = cons([sym("add-i"), 15, 10, 1], __th_133)
+    __th_135 = cons([sym("ldr-d"), 6, 15, 0], __th_134)
+    __th_136 = cons([sym("raw-u32"), 1308899460], __th_135)
+    __th_137 = cons([sym("raw-u32"), 1309030598], __th_136)
+    __th_138 = cons(xa_r4a_r2(1862837248, 5, 4), __th_137)
+    __th_139 = cons(xa_r4a_r2(789095424, 4, 4), __th_138)
+    __th_140 = cons(xa_r4a_r2(1862837248, 7, 6), __th_139)
+    __th_141 = cons(xa_r4a_r2(789095424, 6, 6), __th_140)
+    __th_142 = cons([sym("lbl"), ".Lr5a_vfcv"], __th_141)
+    __th_143 = cons(xa_r4a_r2(1019282432, 0, 2), __th_142)
+    __th_144 = cons(xa_r4a_r2(1862837248, 1, 0), __th_143)
+    __th_145 = cons(xa_r4a_r2(789095424, 0, 0), __th_144)
+    __th_146 = xa_r5a_vp8_yuv8_h8(0, 4, 6, None, __th_145)
+    __th_147 = xa_r5a_vp8_yuv8_h8(1, 5, 7, True, __th_146)
+    __th_148 = cons([sym("raw-u32"), 1285488688], __th_147)
+    __th_149 = cons([sym("add-i"), 3, 3, 8], __th_148)
+    __th_150 = cons([sym("add-i"), 9, 9, 8], __th_149)
+    __th_151 = cons([sym("add-i"), 10, 10, 8], __th_150)
+    __th_152 = cons([sym("add-i"), 11, 11, 8], __th_151)
+    __th_153 = cons([sym("sub-i"), 12, 12, 16], __th_152)
+    __th_154 = cons([sym("cbnz"), 12, ".Lr5a_vflp"], __th_153)
+    __th_155 = cons([sym("mov-rr"), 0, 6], __th_154)
+    return cons([sym("b"), ".Lr5a_col_r"], __th_155)
 
 # Emit inline AArch64 MSB-aligned SWAR big-endian 32-bit JPEG refill into (x24=bb_msb, x25=bc) from x22=src (x23=safe_end).
 # Uses x0, x1, x2, x6 scratch; reads send_ptr from [sp+536].
