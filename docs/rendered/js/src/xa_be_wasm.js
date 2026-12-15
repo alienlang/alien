@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 233 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4104,6 +4104,21 @@ function xaBeWasmWasiImports(wasi) {
   }
 }
 
+/** Collapse provably writable closed-world single-param PTW wrappers, fold `sandbox == 2`, and shake dead user fns. */
+// local
+function xaBeWasmPrepUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps, shakeP) {
+  const l0 = (
+    (al_truthy(shakeP) && (!al_truthy(libP)) && (exps === null))
+      ? xaAirOptNoSb2Mod(xaAirPtwCollapseCwMod(lmod, new Map(), topFn))
+      : lmod
+  );
+  if (al_truthy(shakeP)) {
+    return xaBeWasmShakeUserLmod(l0, cmod, topFn, fnLblMap, libP, exps);
+  } else {
+    return l0;
+  }
+}
+
 /**
  * Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
  * Lowering marks modules with validated extern-c imports privileged for FFI.
@@ -4120,7 +4135,7 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
   const td = tgtDesc;
   const wasi = xaTgtWasiP(td);
   const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
-  const lmod1 = (al_truthy(shakeP) ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod);
+  const lmod1 = xaBeWasmPrepUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps, shakeP);
   const wlPr = xaBeWasmPrepLeafMod(lmod1, exps, td);
   const lmod2 = xaBeWasmSpecF64Mod(xaBeWasmSpecPrintMod(head(wlPr), dataMap), cmod, td);
   const bcloTbl = xaAirRtBcloTable();

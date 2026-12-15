@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_map_inter/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -2115,6 +2115,7 @@ xa_be_wasm_diet_no_f64_one(Nm) ->
     ].
 
 %% Zero-float stubs for `rt_b_f64_{add,sub,mul,div}` when `has-f64` is provably false.
+%% No-float arithmetic and `rt_b_int` overrides when closed-world analysis proves no `f64` values exist.
 % local
 xa_be_wasm_diet_no_f64_arith(RtSet) ->
     R0 = case (not al_null(maps:get("rt_b_f64_div", RtSet, nil))) of
@@ -2129,9 +2130,29 @@ xa_be_wasm_diet_no_f64_arith(RtSet) ->
         true -> al_cons(xa_be_wasm_diet_no_f64_one("rt_b_f64_sub"), R1);
         false -> R1
     end,
-    case (not al_null(maps:get("rt_b_f64_add", RtSet, nil))) of
+    R3 = case (not al_null(maps:get("rt_b_f64_add", RtSet, nil))) of
         true -> al_cons(xa_be_wasm_diet_no_f64_one("rt_b_f64_add"), R2);
         false -> R2
+    end,
+    case (not al_null(maps:get("rt_b_int", RtSet, nil))) of
+        true ->
+            al_cons([
+    routine,
+    "rt_b_int",
+    [[x, val]],
+    '->',
+    [val],
+    [attrs, noguard],
+    [
+        'let*',
+        [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+        ['if', ['or', ['==', tg, 0], ['==', tg, 6]], [ret, x]],
+        ['if', ['==', tg, 2], [tailcall, "rt_b_string_to_number", x]],
+        ['call-void', "rt_err_expects", [data, "rt_d_ef_int"], w],
+        [ret, [nil]]
+    ]
+], R3);
+        false -> R3
     end.
 
 %% Compact HAMT map entrypoints delegating to the generic `rt_w1d_map_put_slow` / `rt_w1d_map_find_slow` routines,
@@ -4901,25 +4922,22 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP, McuP) ->
                 R0
             )
     end,
-    R0b = case al_truthy(CompactP) of
-        true ->
+    R0b0 = xa_append_fast(
+        xa_be_wasm_diet_compact_gc_loops(),
+        xa_append_fast(
+            xa_be_wasm_diet_compact_gc_run(),
             xa_append_fast(
-                xa_be_wasm_diet_compact_gc_loops(),
+                xa_be_wasm_diet_compact_heap_routines(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_gc_run(),
-                    xa_append_fast(
-                        xa_be_wasm_diet_compact_sha256_routine(),
-                        xa_append_fast(
-                            xa_be_wasm_diet_compact_heap_routines(),
-                            xa_append_fast(
-                                xa_be_wasm_diet_compact_vec_routines(),
-                                xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), R0a)
-                            )
-                        )
-                    )
+                    xa_be_wasm_diet_compact_vec_routines(),
+                    xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), R0a)
                 )
-            );
-        false -> R0a
+            )
+        )
+    ),
+    R0b = case al_truthy(CompactP) of
+        true -> xa_append_fast(xa_be_wasm_diet_compact_sha256_routine(), R0b0);
+        false -> R0b0
     end,
     R0c = case (not al_null(maps:get("has-map", Caps, nil))) of
         true -> R0b;
@@ -5003,7 +5021,7 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP, McuP) ->
     [tailcall, "rt_w1n_f64_parse_general", s, slen]
 ], R1),
     R3 = xa_append_fast(
-        xa_be_wasm_diet_fmt_num_routines(HasBig, CompactP),
+        xa_be_wasm_diet_fmt_num_routines(HasBig, true),
         xa_append_fast(
             xa_be_wasm_diet_strbuf_i64_routines(),
             xa_append_fast(
@@ -6352,7 +6370,16 @@ xa_be_wasm_insts_has_ps_p(Insts, I, N) ->
             end
     end.
 
-%% Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`.
+%% True when runtime builtin `nm` always returns a tagged integer (fixnum tag 0 or BigInt tag 6).
+% local
+xa_be_wasm_int_rt_p(Nm) ->
+    xa_be_wasm_str_case(
+        Nm,
+        (("rt_b_i64_vec_ref")("rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_i64_to_val", "rt_u64_to_val", "rt_b_int", "rt_b_f64_to_int", "rt_b_len", "rt_b_length", "rt_b_string_length", "rt_b_vec_len", "rt_b_i64_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len"))(true),
+        else_(nil)
+    ).
+
+%% Collect direct string-typed and integer-typed (fixnum/BigInt) SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 % local
 xa_be_wasm_sf_insts(Insts, I, N, Dm, Sm, Fm) ->
     case (I >= N) of
@@ -6367,74 +6394,113 @@ xa_be_wasm_sf_insts(Insts, I, N, Dm, Sm, Fm) ->
                     Op = al_str(xa_air_inst_op(Ins)),
                     Args = xa_air_inst_args(Ins),
                     Fk = xa_air_h2l_extract_fact_kind(xa_air_inst_facts(Ins)),
+                    V0 = case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= var)) of
+                        true -> xa_air_v_op_arg1(al_car(Args));
+                        false -> nil
+                    end,
                     IsS = case (Fk =:= "string") of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            case case (Op =:= "h.const") of
+                            case case ((Op =:= "h.refine") orelse (Op =:= "l.copy")) of
                                 true ->
-                                    case (is_list(Args) andalso Args =/= []) of
-                                        true ->
-                                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-str') of
-                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                _ ->
-                                                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') of
-                                                        true ->
-                                                            begin
-                                                                E = case (Dm =:= nil orelse Dm =:= []) of
-                                                                    true -> nil;
-                                                                    false -> maps:get(xa_air_v_op_arg1(al_car(Args)), Dm, nil)
-                                                                end,
-                                                                ((is_list(E) andalso E =/= []) andalso (al_nth(0, E) =:= "string"))
-                                                            end;
-                                                        false -> nil
-                                                    end
-                                            end;
-                                        false -> nil
-                                    end;
+                                    case al_truthy(V0) of true -> (not al_null(maps:get(V0, Sm, nil))); false -> nil end;
                                 false -> nil
                             end of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
-                                    case ((Op =:= "l.tag") andalso
-                                        al_pairp(al_cdr(Args)) andalso
-                                        (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
-                                        (xa_air_v_op_arg1(al_nth(1, Args)) =:= 2)) of
+                                    case case (Op =:= "h.const") of
+                                        true ->
+                                            case (is_list(Args) andalso Args =/= []) of
+                                                true ->
+                                                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-str') of
+                                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                        _ ->
+                                                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') of
+                                                                true ->
+                                                                    begin
+                                                                        E = case (Dm =:= nil orelse Dm =:= []) of
+                                                                            true -> nil;
+                                                                            false -> maps:get(xa_air_v_op_arg1(al_car(Args)), Dm, nil)
+                                                                        end,
+                                                                        ((is_list(E) andalso E =/= []) andalso (al_nth(0, E) =:= "string"))
+                                                                    end;
+                                                                false -> nil
+                                                            end
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end of
                                         AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                         _ ->
-                                            case (Op =:= "call.rt") of
-                                                true ->
-                                                    xa_be_wasm_str_rt_p(xa_air_v_callee_name(Args));
-                                                false -> nil
+                                            case ((Op =:= "l.tag") andalso
+                                                al_pairp(al_cdr(Args)) andalso
+                                                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+                                                (xa_air_v_op_arg1(al_nth(1, Args)) =:= 2)) of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (Op =:= "call.rt") of
+                                                        true ->
+                                                            xa_be_wasm_str_rt_p(xa_air_v_callee_name(Args));
+                                                        false -> nil
+                                                    end
                                             end
                                     end
                             end
                     end,
                     IsF = case (Fk =:= "fix") of
-                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                         _ ->
-                            case (Op =:= "l.fix.word") of
-                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                            case (Fk =:= "int") of
+                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                 _ ->
-                                    case (Op =:= "h.const") of
-                                        true ->
-                                            case (is_list(Args) andalso Args =/= []) of
+                                    case (Op =:= "l.fix.word") of
+                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                        _ ->
+                                            case case ((Op =:= "h.refine") orelse (Op =:= "l.copy")) of
                                                 true ->
-                                                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') of
-                                                        true ->
-                                                            case is_number(xa_air_v_op_arg1(al_car(Args))) of
-                                                                true ->
-                                                                    case (not is_float(xa_air_v_op_arg1(al_car(Args)))) of
-                                                                        true ->
-                                                                            xa_be_a64_fixnum_fits(xa_air_v_op_arg1(al_car(Args)));
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
+                                                    case al_truthy(V0) of true -> (not al_null(maps:get(V0, Fm, nil))); false -> nil end;
                                                 false -> nil
-                                            end;
-                                        false -> nil
+                                            end of
+                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                _ ->
+                                                    case ((Op =:= "l.tag") andalso
+                                                        al_pairp(al_cdr(Args)) andalso
+                                                        (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+                                                        (xa_air_v_op_arg1(al_nth(1, Args)) =:= 0)) of
+                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                        _ ->
+                                                            case case (Op =:= "call.rt") of
+                                                                true ->
+                                                                    xa_be_wasm_int_rt_p(xa_air_v_callee_name(Args));
+                                                                false -> nil
+                                                            end of
+                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                _ ->
+                                                                    case (Op =:= "h.const") of
+                                                                        true ->
+                                                                            case (is_list(Args) andalso Args =/= []) of
+                                                                                true ->
+                                                                                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') of
+                                                                                        true ->
+                                                                                            case is_number(xa_air_v_op_arg1(al_car(Args))) of
+                                                                                                true ->
+                                                                                                    case (not is_float(xa_air_v_op_arg1(al_car(Args)))) of
+                                                                                                        true ->
+                                                                                                            xa_be_a64_fixnum_fits(xa_air_v_op_arg1(al_car(Args)));
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end
+                                                            end
+                                                    end
+                                            end
                                     end
                             end
                     end,
@@ -7241,7 +7307,11 @@ xa_be_wasm_sf_seed_params(Ps, Sm, Fm) ->
             Fs = xa_air_v_param_facts(P),
             Kf = xa_air_v_get_fact(Fs, "kind"),
             IsS = ((is_list(Kf) andalso Kf =/= []) andalso (al_str(al_cdr(Kf)) =:= "string")),
-            IsF = xa_air_v_has_fact_p(Fs, "fix"),
+            IsF = case xa_air_v_has_fact_p(Fs, "fix") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    ((is_list(Kf) andalso Kf =/= []) andalso (al_str(al_cdr(Kf)) =:= "int"))
+            end,
             xa_be_wasm_sf_seed_params(
                 al_cdr(Ps),
                 case al_truthy(IsS) of
@@ -7281,13 +7351,14 @@ xa_be_wasm_spec_print_fns(Fns, Dm, Acc) ->
                         Fg = xa_be_wasm_seed_fix_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), #{}),
                         Feff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), Fg),
                         Sm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Eff, al_nth(0, St)),
+                        Fm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Feff, al_nth(1, St)),
                         xa_air_mk_fn(
                             xa_air_fn_name(Fn),
                             xa_air_fn_params(Fn),
                             xa_air_fn_rets(Fn),
                             xa_air_fn_effects(Fn),
                             xa_air_fn_caps(Fn),
-                            xa_be_wasm_spec_blks(Blks, 0, Nb, Reach, Eff, Feff, Sm, al_nth(1, St), nil),
+                            xa_be_wasm_spec_blks(Blks, 0, Nb, Reach, Eff, Feff, Sm, Fm, nil),
                             xa_air_fn_valtbl(Fn),
                             xa_air_fn_valord(Fn),
                             xa_air_fn_blkidx(Fn),

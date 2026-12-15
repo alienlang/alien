@@ -451,7 +451,13 @@ pub fn xa_air_m4b_stage1_user_mt_fpc(forms: Val, caps_str: Val, shk: Val, pure: 
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod0, cmod0b);
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod0, bclo_refs0);
     let lmod = if ((!al_truthy(&(uses_jit_p))) && xa_cmod_sandbox_p(cmod0b).is_none()) {
-        xa_air_opt_no_sb2_mod(lmod0)
+        xa_air_opt_no_sb2_mod(
+            if ((!al_truthy(&(xa_cmod_out_obj_p(cmod0b)))) && (!al_truthy(&(xa_cmod_lib_mode_p(cmod0b))))) {
+                xa_air_ptw_collapse_cw_mod(lmod0, xa_host_export_names_for(cmod0b), top_fn)
+            } else {
+                lmod0
+            }
+        )
     } else {
         lmod0
     };
@@ -2527,7 +2533,15 @@ fn xa_air_m4b_finish_hmod_chk(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
     let bclo_refs0 = xa_air_m4b_collect_bclo_refs_tbl(lmod0b, cmod0b, bclo_tbl);
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod0b, bclo_refs0);
     let lmod = if ((!al_truthy(&(uses_jit_p))) && xa_cmod_sandbox_p(cmod0b).is_none()) {
-        xa_air_opt_no_sb2_mod(lmod0b)
+        xa_air_opt_no_sb2_mod(
+            if (prof.is_none() &&
+                    (!al_truthy(&(xa_cmod_out_obj_p(cmod0b)))) &&
+                    (!al_truthy(&(xa_cmod_lib_mode_p(cmod0b))))) {
+                xa_air_ptw_collapse_cw_mod(lmod0b, xa_host_export_names_for(cmod0b), top_fn)
+            } else {
+                lmod0b
+            }
+        )
     } else {
         lmod0b
     };
