@@ -2289,15 +2289,36 @@
 ;; ef without the keys ks.
 (def xa-be-leaf-iv-ef-drop (ef ks) (if (null ks) ef (xa-be-leaf-iv-ef-drop (del ef (car ks)) (cdr ks))))
 
-;; Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), and
-;; readers of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from
-;; unchanged `l.val.bits`/`h.refine` aliases).
+;; Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
+;; of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
+;; `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
+;; state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
+;; parameter it feeds, leaving the stored state short of a fixpoint.
 (def xa-be-leaf-iv-dependents-ck (st b ck)
   (let* ((cfg (get st "cfg"))
          (s1 (xa-be-leaf-iv-ref-tgts (xa-be-leaf-iv-succs cfg b) nil))
-         (s2 (if (null ck) s1 (xa-be-leaf-iv-readers st ck s1)))
+         (s2 (if (null ck) s1 (xa-be-leaf-iv-arg-tgts st ck (xa-be-leaf-iv-readers st ck s1))))
          (kids (get st "kids")))
     (xa-append-fast (if (has kids b) (get kids b) nil) s2)))
+
+;; acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+(def xa-be-leaf-iv-arg-tgts (st ck acc)
+  (if (null ck)
+    acc
+    (let ((k (xa-be-leaf-iv-ckey (get st "cfg") (car ck))) (kt (get st "ktgts")))
+      (xa-be-leaf-iv-arg-tgts st (cdr ck) (if (has kt k) (xa-append-fast (get kt k) acc) acc)))))
+
+;; Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
+(def xa-be-leaf-iv-ktgts (cfg b nb acc)
+  (if (fx>= b nb) acc (xa-be-leaf-iv-ktgts cfg (fx+ b 1) nb (xa-be-leaf-iv-ktgts-rs cfg (xa-be-leaf-iv-succs cfg b) acc))))
+(def xa-be-leaf-iv-ktgts-rs (cfg rs acc)
+  (if (null rs) acc (xa-be-leaf-iv-ktgts-rs cfg (cdr rs) (xa-be-leaf-iv-ktgts-as cfg (nth 2 (car rs)) (nth 1 (car rs)) acc))))
+(def xa-be-leaf-iv-ktgts-as (cfg as tgt acc)
+  (cond ((null as) acc)
+        ((and (pairp (car as)) (eq (car (car as)) 'var) (stringp (nth 1 (car as))))
+         (let* ((k (xa-be-leaf-iv-ckey cfg (nth 1 (car as)))) (cur (if (has acc k) (get acc k) nil)))
+           (xa-be-leaf-iv-ktgts-as cfg (cdr as) tgt (if (member tgt cur) acc (put acc k (cons tgt cur))))))
+        (t (xa-be-leaf-iv-ktgts-as cfg (cdr as) tgt acc))))
 
 ;; Targets of successor refs rs.
 (def xa-be-leaf-iv-ref-tgts (rs acc) (if (null rs) acc (xa-be-leaf-iv-ref-tgts (cdr rs) (cons (nth 1 (car rs)) acc))))
@@ -2478,6 +2499,7 @@
                         (list "cfg" cfg "rpo" rpo "pos" pos "idom" idom "seeds" seeds
                               "loops" (xa-be-leaf-iv-loops cfg rpo idom (map)) "um" (map)
                               "kuses" (xa-be-leaf-iv-kuses cfg (map-keys (get cfg "uses")) (get cfg "uses") (map))
+                              "ktgts" (xa-be-leaf-iv-ktgts cfg 0 nb (map))
                               "kids" (xa-be-leaf-iv-kids rpo idom (map))
                               "imp-ps" ips "imp-ns" ins "imp" (map)
                               "vals" (map) "bc" (map) "env" (map) "eenv" (map) "reach" (map) "grow" (map) "vis" (map) "ef" (map))))
