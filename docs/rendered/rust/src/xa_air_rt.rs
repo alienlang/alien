@@ -935,124 +935,49 @@ pub fn xa_air_rt_target_pal_sys_p(target: Val) -> Val {
 
 /// Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 pub fn xa_air_rt_sys_pal_name(sname: Val) -> Val {
-    if (sname == "mmap") {
-        "rt_pal_sys_mmap"
-    } else if (sname == "munmap") {
-        "rt_pal_munmap"
-    } else if (sname == "mprotect") {
-        "rt_pal_mprotect"
-    } else if (sname == "madvise") {
-        "rt_pal_madvise"
-    } else if (sname == "close") {
-        "rt_pal_close"
-    } else if (sname == "read") {
-        "rt_pal_read"
-    } else if (sname == "write") {
-        "rt_pal_write"
-    } else if (sname == "openat") {
-        "rt_pal_sys_openat"
-    } else if (sname == "exit_group") {
-        "rt_pal_exit"
-    } else if (sname == "sched_yield") {
-        "rt_pal_sched_yield"
-    } else if (sname == "gettid") {
-        "rt_pal_tid"
-    } else if (sname == "getrandom") {
-        "rt_pal_sys_getrandom"
-    } else if (sname == "clock_gettime") {
-        "rt_pal_sys_clock_gettime"
-    } else if (sname == "nanosleep") {
-        "rt_pal_sys_nanosleep"
-    } else if (sname == "futex") {
-        "rt_pal_sys_futex"
-    } else if (sname == "fcntl") {
-        "rt_pal_sys_fcntl"
-    } else if (sname == "socket") {
-        "rt_pal_socket"
-    } else if (sname == "bind") {
-        "rt_pal_bind"
-    } else if (sname == "listen") {
-        "rt_pal_listen"
-    } else if (sname == "accept4") {
-        "rt_pal_sys_accept4"
-    } else if (sname == "connect") {
-        "rt_pal_connect"
-    } else if (sname == "sendto") {
-        "rt_pal_sendto"
-    } else if (sname == "recvfrom") {
-        "rt_pal_recvfrom"
-    } else if (sname == "setsockopt") {
-        "rt_pal_setsockopt"
-    } else if (sname == "shutdown") {
-        "rt_pal_shutdown"
-    } else if (sname == "ppoll") {
-        "rt_pal_sys_ppoll"
-    } else if (sname == "pipe2") {
-        "rt_pal_sys_pipe2"
-    } else if (sname == "mkdirat") {
-        "rt_pal_sys_mkdirat"
-    } else if (sname == "unlinkat") {
-        "rt_pal_sys_unlinkat"
-    } else if (sname == "renameat") {
-        "rt_pal_sys_renameat"
-    } else if (sname == "readlinkat") {
-        "rt_pal_sys_readlinkat"
-    } else if (sname == "getcwd") {
-        "rt_pal_getcwd"
-    } else if (sname == "fchmod") {
-        "rt_pal_sys_fchmod"
-    } else if (sname == "fchmodat") {
-        "rt_pal_sys_fchmodat"
-    } else if (sname == "wait4") {
-        "rt_pal_sys_wait4"
-    } else if (sname == "kill") {
-        "rt_pal_sys_kill"
-    } else if (sname == "dup3") {
-        "rt_pal_sys_dup3"
-    } else if (sname == "ioctl") {
-        "rt_pal_sys_ioctl"
-    } else if (sname == "rt_sigaction") {
-        "rt_pal_sys_sigaction"
-    } else if (sname == "prlimit64") {
-        "rt_pal_sys_prlimit64"
-    } else if (sname == "getrlimit") {
-        "rt_pal_sys_getrlimit"
-    } else if (sname == "prctl") {
-        "rt_pal_sys_enosys5"
-    } else if (sname == "seccomp") {
-        "rt_pal_sys_enosys3"
-    } else if (sname == "close_range") {
-        "rt_pal_sys_enosys3"
-    } else if (sname == "clone") {
-        "rt_pal_sys_enosys5"
-    } else if (sname == "execve") {
-        "rt_pal_sys_enosys3"
-    } else if (sname == "statx") {
-        "rt_pal_sys_statx"
-    } else if (sname == "newfstatat") {
-        "rt_pal_sys_fstatat"
-    } else if (sname == "getdents64") {
-        "rt_pal_sys_enosys3"
-    } else if (sname == "pread64") {
-        "rt_pal_sys_enosys4"
-    } else if (sname == "pwrite64") {
-        "rt_pal_sys_enosys4"
-    } else if (sname == "fdatasync") {
-        "rt_pal_sys_enosys1"
-    } else if (sname == "ftruncate") {
-        "rt_pal_sys_enosys2"
-    } else if (sname == "fallocate") {
-        "rt_pal_sys_enosys4"
-    } else if (sname == "fsync") {
-        "rt_pal_sys_enosys1"
-    } else if (sname == "flock") {
-        "rt_pal_sys_enosys2"
-    } else if (sname == "io_uring_setup") {
-        "rt_pal_sys_enosys2"
-    } else if (sname == "io_uring_enter") {
-        "rt_pal_sys_enosys6"
-    } else {
-        "rt_pal_sys_enosys0"
+    match xa_kv_code(
+    sname,
+    " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:4 pwrite64:4 fdatasync:1 ftruncate:2 fallocate:4 fsync:1 flock:2 io_uring_setup:2 io_uring_enter:6 "
+) {
+        112 => {
+            concat("rt_pal_", sname)
+        }
+        115 => {
+            concat("rt_pal_sys_", sname)
+        }
+        49 => {
+            "rt_pal_sys_enosys1"
+        }
+        50 => {
+            "rt_pal_sys_enosys2"
+        }
+        51 => {
+            "rt_pal_sys_enosys3"
+        }
+        52 => {
+            "rt_pal_sys_enosys4"
+        }
+        53 => {
+            "rt_pal_sys_enosys5"
+        }
+        54 => {
+            "rt_pal_sys_enosys6"
+        }
+        101 => {
+            "rt_pal_exit"
+        }
+        116 => {
+            "rt_pal_tid"
+        }
+        97 => {
+            "rt_pal_sys_sigaction"
+        }
+        102 => {
+            "rt_pal_sys_fstatat"
+        }
+        _ => {
+            "rt_pal_sys_enosys0"
+        }
     }
 }
 

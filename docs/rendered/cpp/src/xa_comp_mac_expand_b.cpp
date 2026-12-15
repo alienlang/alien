@@ -1819,83 +1819,36 @@ inline std::string al_string_downcase(std::string s) {
 /// True when `hn` is a supported direct-host builtin and `argc` matches its exact arity.
 // local
 [[nodiscard]] AlVal xa_fev_bi_arity_ok_p(auto hn, auto argc) {
-  if (al_truthy(xa_str_in(hn, "list", "append", "cat", "string-append"))) {
-    return true;
-  } else if (al_truthy(xa_str_in(
+  const auto xar_case_k = xa_kv_code(
     hn,
-    "car",
-    "cdr",
-    "caar",
-    "cadr",
-    "cdar",
-    "cddr",
-    "reverse",
-    "null",
-    "not",
-    "pairp",
-    "symbolp",
-    "stringp",
-    "numberp",
-    "f64p",
-    "vecp",
-    "str",
-    "symbol-to-string",
-    "sym",
-    "string-to-symbol",
-    "string-downcase",
-    "len",
-    "length",
-    "string-length",
-    "bytes-concat",
-    "bytes-byte",
-    "bytes-u32",
-    "format-sexp",
-    "error",
-    "__xam_spl",
-    "xa-std-proper-list-p"
-  ))) {
-    return (argc == int64_t{1});
-  } else if (al_truthy(xa_str_in(
-    hn,
-    "cons",
-    "nth",
-    "eq",
-    "equal",
-    "member",
-    "assoc",
-    "char-code-at",
-    "at",
-    "byte",
-    "fx+",
-    "fx-",
-    "fx*",
-    "fx/",
-    "fxmod",
-    "fx=",
-    "fx<",
-    "fx>",
-    "fx<=",
-    "fx>=",
-    "-",
-    "/",
-    "mod",
-    "=",
-    "<",
-    ">",
-    "<=",
-    ">=",
-    "__xam_mg",
-    "__xam_len",
-    "__xam_drop"
-  ))) {
-    return (argc == int64_t{2});
-  } else if (al_equal(hn, "+") || al_equal(hn, "*")) {
-    return (argc >= int64_t{2});
-  } else if (al_truthy(xa_str_in(hn, "sub", "substring", "string-find", "string-eq-at"))) {
-    return (argc == int64_t{3});
-  } else {
-    return nullptr;
+    " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+  );
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{42}:
+      {
+        return true;
+      }
+      case int64_t{49}:
+      {
+        return (argc == int64_t{1});
+      }
+      case int64_t{50}:
+      {
+        return (argc == int64_t{2});
+      }
+      case int64_t{43}:
+      {
+        return (argc >= int64_t{2});
+      }
+      case int64_t{51}:
+      {
+        return (argc == int64_t{3});
+      }
+      default: break;
+    }
   }
+  return nullptr;
 }
 
 /// True when every binding in a `let`/`let*` header is a plain `(sym init)` form (rejecting duplicate binders in `let`).
