@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 16 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -18,6 +18,7 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
   const m = a % b;
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Serialize a list of (low32 high32) 64-bit word pairs into little-endian bytes for static .rodata. */
 // local
@@ -47,10 +48,38 @@ function xaAirRtW1dB2bU64Bytes(hs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Static BLAKE2b and Argon2 data: 64-byte little-endian IV table and parameter validation error messages. */
+/** Scale one SIGMA row of 16 word indices into 16 byte offsets (`8 * idx`), prepending onto `acc`. */
+// local
+function xaAirRtW1dB2bSigmaRowBytes(row: unknown, acc: unknown): unknown {
+  if ((row === null)) {
+    return acc;
+  } else {
+    return xaAirRtW1dB2bSigmaRowBytes(tail(row), cons(al_wrap((head(row) << 3n)), acc));
+  }
+}
+
+/** Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`). */
+// local
+function xaAirRtW1dB2bSigmaBytes(rows: unknown, acc: unknown): unknown {
+  if ((rows === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1dB2bSigmaBytes(tail(rows), xaAirRtW1dB2bSigmaRowBytes(head(rows), acc));
+  }
+}
+
+/** Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages. */
 export function xaAirRtW1dBlake2bData(): unknown {
   return [
-    [sym("data"), "rt_d_blake2b_iv", "raw", xaAirRtW1dB2bU64Bytes(xaAirRtW1dSha512IvHalves(), null)],
+    [
+      sym("data"),
+      "rt_d_blake2b_iv",
+      "raw",
+      xaAppendFast(
+        xaAirRtW1dB2bU64Bytes(xaAirRtW1dSha512IvHalves(), null),
+        xaAirRtW1dB2bSigmaBytes(xaAirRtW1dB2bSigma(), null)
+      )
+    ],
     [
       sym("data"),
       "rt_d_blake2b_bad",
@@ -85,17 +114,43 @@ function xaAirRtW1dB2bSigma(): unknown {
   ];
 }
 
-/** Emit one RFC 7693 G(v, a, b, c, d, m[mx], m[my]) quarter-round; two-step rotates match xa-air-rotl-match. */
+/** Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`. */
 // local
-function xaAirRtW1dB2bG(va: unknown, vb: unknown, vc: unknown, vd: unknown, mx: unknown, my: unknown): unknown {
+function xaAirRtW1dB2bG(va: unknown, vb: unknown, vc: unknown, vd: unknown, jx: unknown, jy: unknown): unknown {
   return [
-    [sym("set!"), va, [sym("+"), [sym("+"), va, vb], [sym("load"), sym("i64"), sym("bp"), (mx * 8n)]]],
+    [
+      sym("set!"),
+      va,
+      [
+        sym("+"),
+        [sym("+"), va, vb],
+        [
+          sym("load"),
+          sym("i64"),
+          sym("bp"),
+          [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("sp"), jx]]
+        ]
+      ]
+    ],
     [sym("set!"), vd, [sym("xor"), vd, va]],
     [sym("set!"), vd, [sym("or"), [sym("shr"), vd, 32n], [sym("shl"), vd, 32n]]],
     [sym("set!"), vc, [sym("+"), vc, vd]],
     [sym("set!"), vb, [sym("xor"), vb, vc]],
     [sym("set!"), vb, [sym("or"), [sym("shr"), vb, 24n], [sym("shl"), vb, 40n]]],
-    [sym("set!"), va, [sym("+"), [sym("+"), va, vb], [sym("load"), sym("i64"), sym("bp"), (my * 8n)]]],
+    [
+      sym("set!"),
+      va,
+      [
+        sym("+"),
+        [sym("+"), va, vb],
+        [
+          sym("load"),
+          sym("i64"),
+          sym("bp"),
+          [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("sp"), jy]]
+        ]
+      ]
+    ],
     [sym("set!"), vd, [sym("xor"), vd, va]],
     [sym("set!"), vd, [sym("or"), [sym("shr"), vd, 16n], [sym("shl"), vd, 48n]]],
     [sym("set!"), vc, [sym("+"), vc, vd]],
@@ -104,54 +159,23 @@ function xaAirRtW1dB2bG(va: unknown, vb: unknown, vc: unknown, vd: unknown, mx: 
   ];
 }
 
-/** Emit all eight G quarter-rounds (four column, four diagonal) for one SIGMA row. */
+/** Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`. */
 // local
-function xaAirRtW1dB2bRound(row: unknown): unknown {
-  const __th_1 = xaAirRtW1dB2bG(sym("v3"), sym("v4"), sym("v9"), sym("v14"), nth(14n, row), nth(15n, row));
-  const __th_2 = xaAppendFast(
-    xaAirRtW1dB2bG(sym("v2"), sym("v7"), sym("v8"), sym("v13"), nth(12n, row), nth(13n, row)),
-    __th_1
-  );
-  const __th_3 = xaAppendFast(
-    xaAirRtW1dB2bG(sym("v1"), sym("v6"), sym("v11"), sym("v12"), nth(10n, row), nth(11n, row)),
-    __th_2
-  );
-  const __th_4 = xaAppendFast(
-    xaAirRtW1dB2bG(sym("v0"), sym("v5"), sym("v10"), sym("v15"), nth(8n, row), nth(9n, row)),
-    __th_3
-  );
-  const __th_5 = xaAppendFast(
-    xaAirRtW1dB2bG(sym("v3"), sym("v7"), sym("v11"), sym("v15"), nth(6n, row), nth(7n, row)),
-    __th_4
-  );
-  const __th_6 = xaAppendFast(
-    xaAirRtW1dB2bG(sym("v2"), sym("v6"), sym("v10"), sym("v14"), nth(4n, row), nth(5n, row)),
-    __th_5
-  );
-  const __th_7 = xaAppendFast(
-    xaAirRtW1dB2bG(sym("v1"), sym("v5"), sym("v9"), sym("v13"), nth(2n, row), nth(3n, row)),
-    __th_6
-  );
-  return xaAppendFast(
-    xaAirRtW1dB2bG(sym("v0"), sym("v4"), sym("v8"), sym("v12"), nth(0n, row), nth(1n, row)),
-    __th_7
-  );
+function xaAirRtW1dB2bRound(): unknown {
+  const __th_1 = xaAirRtW1dB2bG(sym("v3"), sym("v4"), sym("v9"), sym("v14"), 14n, 15n);
+  const __th_2 = xaAppendFast(xaAirRtW1dB2bG(sym("v2"), sym("v7"), sym("v8"), sym("v13"), 12n, 13n), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtW1dB2bG(sym("v1"), sym("v6"), sym("v11"), sym("v12"), 10n, 11n), __th_2);
+  const __th_4 = xaAppendFast(xaAirRtW1dB2bG(sym("v0"), sym("v5"), sym("v10"), sym("v15"), 8n, 9n), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtW1dB2bG(sym("v3"), sym("v7"), sym("v11"), sym("v15"), 6n, 7n), __th_4);
+  const __th_6 = xaAppendFast(xaAirRtW1dB2bG(sym("v2"), sym("v6"), sym("v10"), sym("v14"), 4n, 5n), __th_5);
+  const __th_7 = xaAppendFast(xaAirRtW1dB2bG(sym("v1"), sym("v5"), sym("v9"), sym("v13"), 2n, 3n), __th_6);
+  return xaAppendFast(xaAirRtW1dB2bG(sym("v0"), sym("v4"), sym("v8"), sym("v12"), 0n, 1n), __th_7);
 }
 
-/** Flatten all twelve unrolled BLAKE2b rounds in order with compile-time constant message offsets. */
-// local
-function xaAirRtW1dB2bRounds(rows: unknown, acc: unknown): unknown {
-  if ((rows === null)) {
-    return acc;
-  } else {
-    return xaAirRtW1dB2bRounds(tail(rows), xaAppendFast(acc, xaAirRtW1dB2bRound(head(rows))));
-  }
-}
-
-/** Fully unrolled constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`. */
+/** Compact constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`. */
 // local
 function xaAirRtW1dBlake2bCompressRoutine(): unknown {
-  const rounds = xaAirRtW1dB2bRounds(xaAirRtW1dB2bSigma(), null);
+  const body = xaAirRtW1dB2bRound();
   return [
     sym("routine"),
     "rt_w1d_blake2b_compress",
@@ -170,6 +194,8 @@ function xaAirRtW1dBlake2bCompressRoutine(): unknown {
       [
         [sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("blk")]],
         [sym("iv"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_blake2b_iv"]]]],
+        [sym("sp"), sym("ptr"), [sym("ptr+"), sym("iv"), 64n]],
+        [sym("r"), sym("i64"), 0n],
         [sym("v0"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 0n]],
         [sym("v1"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 8n]],
         [sym("v2"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 16n]],
@@ -187,7 +213,13 @@ function xaAirRtW1dBlake2bCompressRoutine(): unknown {
         [sym("v14"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("iv"), 48n], sym("f0")]],
         [sym("v15"), sym("i64"), [sym("load"), sym("i64"), sym("iv"), 56n]]
       ],
-      cons(sym("progn"), rounds),
+      [
+        sym("while"),
+        [sym("<"), sym("r"), 12n],
+        cons(sym("progn"), body),
+        [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 16n]],
+        [sym("set!"), sym("r"), [sym("+"), sym("r"), 1n]]
+      ],
       [
         sym("store"),
         sym("i64"),

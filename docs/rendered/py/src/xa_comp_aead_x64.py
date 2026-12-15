@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 276 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 258 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -26,12 +27,10 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 
 # Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
-# local
 def xa_aead_emit_bytes(acc, bs):
     return xa_asm(acc, ascii(xa_md_bytes_loop(bs, None)))
 
 # Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
-# local
 def xa_aead_store_u32s(acc, tmp, off, ws):
     if (ws is None):
         return acc
@@ -44,21 +43,18 @@ def xa_aead_load_xmm128(acc, xmm, tmp, off, ws):
     return xa_asm(xa_aead_store_u32s(acc, tmp, off, ws), movdqu_xm(xmm, 4, off))
 
 # Emit `66 [REX] 0F opc2 ModRM` (e.g., pand=0xDB, por=0xEB).
-# local
 def xa_aead_sse2(acc, opc2, dst, src):
     rex = xa_md_rex(dst, src)
     m = xa_md_modrm(dst, src)
     return xa_aead_emit_bytes(acc, ([102, 15, opc2, m] if al_num_eq(rex, 0) else [102, rex, 15, opc2, m]))
 
 # Emit `66 [REX] 0F 38 opc3 ModRM` (aesenc=0xDC, aesenclast=0xDD).
-# local
 def xa_aead_sse38(acc, opc3, dst, src):
     rex = xa_md_rex(dst, src)
     m = xa_md_modrm(dst, src)
     return xa_aead_emit_bytes(acc, ([102, 15, 56, opc3, m] if al_num_eq(rex, 0) else [102, rex, 15, 56, opc3, m]))
 
 # Emit `66 [REX] 0F 3A opc3 ModRM imm8` (aeskeygenassist=0xDF, pclmulqdq=0x44).
-# local
 def xa_aead_sse3a_imm(acc, opc3, dst, src, imm):
     rex = xa_md_rex(dst, src)
     m = xa_md_modrm(dst, src)
@@ -82,57 +78,30 @@ def xa_aead_vex256(acc, mmmmm, vvvv, opc, reg, rm, imm):
     return xa_aead_emit_bytes(acc, ([196, b1, b2, opc, m] if (imm < 0) else [196, b1, b2, opc, m, imm]))
 
 # Emit `aesenc dst, src`.
-# local
 def xa_aead_aesenc(acc, dst, src):
     return xa_aead_sse38(acc, 220, dst, src)
 
 # Emit `aesenclast dst, src`.
-# local
 def xa_aead_aesenclast(acc, dst, src):
     return xa_aead_sse38(acc, 221, dst, src)
 
 # Emit `aeskeygenassist dst, src, imm8`.
-# local
 def xa_aead_aeskeygen(acc, dst, src, imm):
     return xa_aead_sse3a_imm(acc, 223, dst, src, imm)
 
 # Emit `pclmulqdq dst, src, imm8`.
-# local
 def xa_aead_pclmul(acc, dst, src, imm):
     return xa_aead_sse3a_imm(acc, 68, dst, src, imm)
 
 # Emit `pslldq dst, imm8` (byte shift left).
-# local
 def xa_aead_pslldq(acc, dst, imm):
     return xa_aead_sse_shift(acc, 115, 7, dst, imm)
 
-# Emit `psrldq dst, imm8` (byte shift right).
-# local
-def xa_aead_psrldq(acc, dst, imm):
-    return xa_aead_sse_shift(acc, 115, 3, dst, imm)
-
-# Emit `psllq dst, imm8` (64-bit lane shift left).
-# local
-def xa_aead_psllq(acc, dst, imm):
-    return xa_aead_sse_shift(acc, 115, 6, dst, imm)
-
-# Emit `psrlq dst, imm8` (64-bit lane shift right).
-# local
-def xa_aead_psrlq(acc, dst, imm):
-    return xa_aead_sse_shift(acc, 115, 2, dst, imm)
-
-# Emit `psrad dst, imm8` (32-bit lane arithmetic shift right).
-# local
-def xa_aead_psrad(acc, dst, imm):
-    return xa_aead_sse_shift(acc, 114, 4, dst, imm)
-
 # Emit `pand dst, src`.
-# local
 def xa_aead_pand(acc, dst, src):
     return xa_aead_sse2(acc, 219, dst, src)
 
 # Emit `por dst, src`.
-# local
 def xa_aead_por(acc, dst, src):
     return xa_aead_sse2(acc, 235, dst, src)
 
@@ -141,30 +110,10 @@ def xa_aead_por(acc, dst, src):
 def xa_aead_vpshufd(acc, dst, src, imm):
     return xa_aead_vex256(acc, 1, 0, 112, dst, src, imm)
 
-# Emit `vpslld dst, src, imm8` (256-bit AVX2).
-# local
-def xa_aead_vpslld(acc, dst, src, imm):
-    return xa_aead_vex256(acc, 1, dst, 114, 6, src, imm)
-
-# Emit `vpsrld dst, src, imm8` (256-bit AVX2).
-# local
-def xa_aead_vpsrld(acc, dst, src, imm):
-    return xa_aead_vex256(acc, 1, dst, 114, 2, src, imm)
-
 # Emit `vpor dst, src1, src2` (256-bit AVX2).
 # local
 def xa_aead_vpor(acc, dst, src1, src2):
     return xa_aead_vex256(acc, 1, src1, 235, dst, src2, -1)
-
-# Emit `vinserti128 dst, src1, xmm_src2, imm8`.
-# local
-def xa_aead_vinserti128(acc, dst, src1, src2, imm):
-    return xa_aead_vex256(acc, 3, src1, 56, dst, src2, imm)
-
-# Emit `vextracti128 xmm_dst, ymm_src, imm8`.
-# local
-def xa_aead_vextracti128(acc, dst, src, imm):
-    return xa_aead_vex256(acc, 3, 0, 57, src, dst, imm)
 
 # Little-endian bytes of the displacement `v` as disp8 (`n` = 1) or disp32 (`n` = 4).
 # local
@@ -215,23 +164,12 @@ def xa_aead_stq(acc, base, disp, r):
 def xa_aead_addq_m(acc, r, base, disp):
     return xa_aead_gm(acc, [3], r, base, disp, None)
 
-# Emit `adc r64, [base + disp]`.
-# local
-def xa_aead_adcq_m(acc, r, base, disp):
-    return xa_aead_gm(acc, [19], r, base, disp, None)
-
 # Emit `xor r64, [base + disp]`.
 # local
 def xa_aead_xorq_m(acc, r, base, disp):
     return xa_aead_gm(acc, [51], r, base, disp, None)
 
-# Emit `imul r64, [base + disp]` (low 64 bits of the product).
-# local
-def xa_aead_imulq_m(acc, r, base, disp):
-    return xa_aead_gm(acc, [15, 175], r, base, disp, None)
-
 # Emit `adc r64, imm8` (sign-extended imm8).
-# local
 def xa_aead_adc_ri8(acc, r, imm):
     return xa_aead_emit_bytes(acc, [(72 + (1 if (r >= 8) else 0)), 131, (208 + (r % 8)), (imm & 255)])
 
@@ -283,7 +221,6 @@ def xa_aead_ypshufb_m(acc, dst, src, base, disp):
     return xa_aead_vxm(acc, 1, 1, 2, src, 0, dst, base, disp, -1)
 
 # Emit `vbroadcasti128 ymm, [base + disp]`.
-# local
 def xa_aead_ybcast_m(acc, y, base, disp):
     return xa_aead_vxm(acc, 1, 1, 2, 0, 90, y, base, disp, -1)
 
@@ -373,7 +310,6 @@ def xa_aead_mulx_m(acc, hi, lo, base, disp):
     ))
 
 # Emit `vzeroall` (clears every ymm register, including key and keystream material).
-# local
 def xa_aead_vzeroall(acc):
     return xa_aead_emit_bytes(acc, [197, 252, 119])
 
@@ -475,6 +411,10 @@ def xa_rt_aead_probe_onto(acc):
         xor_rr(1, 1),
         cpuid(),
         mov_rr(9, 1),
+        test_ri(9, 512),
+        jcc("e", ".Laead_probe_chk_aes"),
+        or_ri(8, 32),
+        label(".Laead_probe_chk_aes"),
         mov_rr(10, 9),
         and_ri(10, 33554946),
         cmp_ri(10, 33554946),
@@ -695,7 +635,7 @@ def xa_aead_ghash_reduce(acc):
 def xa_aead_ghash_fold(acc):
     a4 = xa_asm(acc, pxor_xx(14, 12), pxor_xx(14, 13), movdqa_xx(15, 14))
     a5 = xa_aead_pslldq(a4, 15, 8)
-    a6 = xa_aead_psrldq(a5, 14, 8)
+    a6 = xa_aead_sse_shift(a5, 115, 3, 14, 8)
     return xa_aead_ghash_reduce(xa_asm(a6, pxor_xx(12, 15), pxor_xx(13, 14)))
 
 # Emit reflected GF(2^128) multiply-reduce: xmm10 = GHASH_mul(xmm10, xmm8=H1, xmm9=H_mid, xmm7=poly).
@@ -713,10 +653,10 @@ def xa_aead_ghash_mul(acc):
 # local
 def xa_aead_ghash_init_h(acc):
     a0 = xa_asm(acc, pshufd_xxi(12, 8, 255))
-    a1 = xa_aead_psrad(a0, 12, 31)
+    a1 = xa_aead_sse_shift(a0, 114, 4, 12, 31)
     a2 = xa_asm(a1, movdqa_xx(13, 8), movdqa_xx(14, 8))
-    a3 = xa_aead_psllq(a2, 13, 1)
-    a4 = xa_aead_psrlq(a3, 14, 63)
+    a3 = xa_aead_sse_shift(a2, 115, 6, 13, 1)
+    a4 = xa_aead_sse_shift(a3, 115, 2, 14, 63)
     a5 = xa_aead_pslldq(a4, 14, 8)
     a6 = xa_aead_por(a5, 13, 14)
     a7 = xa_aead_load_xmm128(a6, 14, 0, 256, [1, 0, 0, 3254779904])
@@ -870,7 +810,7 @@ def xa_aead_yghash_acc(acc, c, j, first):
 # Fold the two 128-bit lanes of ymm `r` into xmm `r` (VEX.128, temporary xmm15).
 # local
 def xa_aead_yfold_lanes(acc, r):
-    return xa_aead_xvpxor(xa_aead_vextracti128(acc, 15, r, 1), r, r, 15)
+    return xa_aead_xvpxor(xa_aead_vex256(acc, 3, 0, 57, r, 15, 1), r, r, 15)
 
 # Emit the aggregated 8-block GHASH of the big-endian block pairs in ymm `c0`..`c3` (memory order) into xmm10:
 # X = (X ^ C0) * H^8 ^ C1 * H^7 ^ ... ^ C7 * H. The block products do not depend on X; X * H^8 is added after the
@@ -994,7 +934,7 @@ def xa_aead_vaes_setup(acc, nr, p):
 # local
 def xa_aead_vaes_ctr(acc, nr, p):
     a0 = xa_asm(
-        xa_aead_vinserti128(xa_asm(
+        xa_aead_vex256(xa_asm(
             acc,
             mov_rm(0, 8, 72),
             and_ri(0, 72),
@@ -1003,7 +943,7 @@ def xa_aead_vaes_ctr(acc, nr, p):
             cmp_ri(1, 128),
             jcc("b", (p + "_bulk4")),
             vzeroupper()
-        ), 11, 11, 11, 1),
+        ), 3, 11, 56, 11, 11, 1),
         cmp_ri(9, 0),
         jcc("ne", (p + "_v8o"))
     )
@@ -1047,7 +987,7 @@ def xa_aead_zghash_part(acc, nr, q, qk, xin, init, red):
         xin
     )
     if al_truthy(red):
-        return xa_aead_xvpxor(xa_aead_vextracti128(xa_aead_vx(xa_aead_ev(xa_aead_zreduce(xa_aead_z3(a0, 3, 1, 37, 14, 8, 9, 150), 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 1, 1, 9, 239, 9, 12, -1), 12, 9, 1), 10, 9, 12)
+        return xa_aead_xvpxor(xa_aead_vex256(xa_aead_vx(xa_aead_ev(xa_aead_zreduce(xa_aead_z3(a0, 3, 1, 37, 14, 8, 9, 150), 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 1, 1, 9, 239, 9, 12, -1), 3, 0, 57, 9, 12, 1), 10, 9, 12)
     else:
         return a0
 
@@ -1082,11 +1022,6 @@ def xa_aead_zxor_out(acc, ds, i):
 def xa_aead_zstep(acc, nr, g, ds):
     gl = reverse(g)
     return xa_aead_zxor_out(xa_aead_ystitch(xa_aead_zctr(acc), 0, nr, gl, al_div((al_len(gl) + nr), (nr + 1)), True), ds, 0)
-
-# Load the 4 ciphertext quads at `[rsi]` into zmm4..zmm7.
-# local
-def xa_aead_zld4(acc):
-    return xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(acc, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192)
 
 # Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r).
 # local
@@ -1191,15 +1126,15 @@ def xa_aead_zaes_ctr(acc, nr, p):
         cmp_ri(1, 512),
         jcc("b", (p + "_zo1"))
     )
-    a6 = xa_aead_zstep(xa_aead_zld4(a5), nr, xa_aead_zghash_part(None, nr, 1216, 704, True, True, None), [0, 1, 2, 3])
+    a6 = xa_aead_zstep(xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a5, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192), nr, xa_aead_zghash_part(None, nr, 1216, 704, True, True, None), [0, 1, 2, 3])
     a7 = xa_asm(
-        xa_aead_zstep(xa_aead_zld4(a6), nr, xa_aead_zghash_part(None, nr, 960, 448, None, None, True), [0, 1, 2, 3]),
+        xa_aead_zstep(xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a6, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192), nr, xa_aead_zghash_part(None, nr, 960, 448, None, None, True), [0, 1, 2, 3]),
         jmp((p + "_zo")),
         label((p + "_zo1")),
         cmp_ri(1, 256),
         jcc("b", (p + "_zx"))
     )
-    a8 = xa_aead_zstep(xa_aead_zld4(a7), nr, xa_aead_zghash_part(None, nr, 960, 448, True, True, True), [0, 1, 2, 3])
+    a8 = xa_aead_zstep(xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a7, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192), nr, xa_aead_zghash_part(None, nr, 960, 448, True, True, True), [0, 1, 2, 3])
     return xa_asm(
         xa_aead_zexit(xa_aead_gcm_ztail(xa_asm(a8, label((p + "_zx"))), nr, p)),
         label((p + "_z_skip"))
@@ -1507,9 +1442,7 @@ def xa_aead_gcm_setup_onto(acc, nr, p):
     )
     return xa_asm(xa_aead_ghash_partial(a9, (p + "_aad"), True), label((p + "_aad_done")), mov_rm(8, 4, 272))
 
-# Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
-# before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-# zmm loop wiped zmm16..zmm31).
+# Zero the 1472-byte GCM frame and xmm0..xmm15 (used on SSE/AVX2 paths).
 # local
 def xa_aead_gcm_wipe(acc):
     return xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(acc, pxor_xx(1, 1)), 0, 92), 0)
@@ -1520,11 +1453,14 @@ def xa_aead_gcm_wipe(acc):
 def xa_aead_gcm_wipe_any(acc, p):
     a0 = xa_asm(acc, mov_rm(9, 8, 72), test_ri(9, 64), jcc("e", (p + "_wsse")))
     return xa_asm(
-        xa_aead_gcm_wipe(xa_asm(
-            xa_aead_vzeroall(xa_aead_zwipe_frame(xa_aead_zxor(a0, 0, 0, 0), 0, 23)),
-            jmp((p + "_wdone")),
-            label((p + "_wsse"))
-        )),
+        xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(
+            xa_asm(
+                xa_aead_vzeroall(xa_aead_zwipe_frame(xa_aead_zxor(a0, 0, 0, 0), 0, 23)),
+                jmp((p + "_wdone")),
+                label((p + "_wsse"))
+            ),
+            pxor_xx(1, 1)
+        ), 0, 92), 0),
         label((p + "_wdone"))
     )
 
@@ -1616,7 +1552,7 @@ def xa_rt_aead_gcm256_onto(acc):
 # else via mul. Leaves d0 = r8:r14 = h0*r0 + h1*s1 and r10:r9 = h0*r1 + h1*r0 (clobbers rax, rdx).
 # local
 def xa_aead_poly_head(acc, base, disp, bmi2):
-    a0 = xa_aead_adc_ri8(xa_aead_adcq_m(xa_aead_addq_m(acc, 14, base, disp), 3, base, (disp + 8)), 5, 1)
+    a0 = xa_aead_adc_ri8(xa_aead_gm(xa_aead_addq_m(acc, 14, base, disp), [19], 3, base, (disp + 8), None), 5, 1)
     if al_truthy(bmi2):
         a1 = xa_aead_mulx_m(xa_aead_mulx(xa_asm(a0, mov_rr(2, 14)), 8, 14, 11), 10, 9, 4, 920)
         a2 = xa_aead_mulx_m(xa_asm(a1, mov_rr(2, 3)), 3, 0, 4, 928)
@@ -1643,7 +1579,7 @@ def xa_aead_poly_head(acc, base, disp, bmi2):
 # local
 def xa_aead_poly_blk(acc, base, disp, bmi2):
     a0 = xa_aead_adc_ri8(xa_asm(
-        xa_aead_imulq_m(xa_asm(xa_aead_poly_head(acc, base, disp, bmi2), mov_rr(3, 5)), 3, 4, 928),
+        xa_aead_gm(xa_asm(xa_aead_poly_head(acc, base, disp, bmi2), mov_rr(3, 5)), [15, 175], 3, 4, 928, None),
         add_rr(9, 3),
         mov_rr(3, 8)
     ), 10, 0)
@@ -1699,7 +1635,7 @@ def xa_aead_yrot(acc, b, tmp, n, v512):
     if al_truthy(v512):
         return xa_aead_vprold(acc, b, b, n)
     else:
-        return xa_aead_vpor(xa_aead_vpslld(xa_aead_vpsrld(acc, tmp, b, (32 - n)), b, b, n), b, b, tmp)
+        return xa_aead_vpor(xa_aead_vex256(xa_aead_vex256(acc, 1, tmp, 114, 2, b, (32 - n)), 1, b, 114, 6, b, n), b, b, tmp)
 
 # Emit `a += b; d ^= a; d <<<= (16 or 8)` for all 4 groups: vprold when `v512`, else the vpshufb byte-rotate mask
 # at `[rsp + moff]` (224 for 16, 256 for 8).
@@ -1842,8 +1778,8 @@ def xa_aead_cc8_poly_key(acc, off):
 def xa_aead_cc8_setup(acc):
     a0 = xa_aead_stq(xa_asm(acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), sub_ri(4, 2272)), 4, 912, 7)
     a1 = xa_aead_store_u32s(a0, 0, 0, [1634760805, 857760878, 2036477234, 1797285236, 1634760805, 857760878, 2036477234, 1797285236])
-    a2 = xa_aead_ybcast_m(xa_aead_ldq(a1, 0, 7, 0), 0, 0, 0)
-    a3 = xa_aead_yst(xa_aead_ybcast_m(xa_aead_yst(a2, 4, 32, 0), 0, 0, 16), 4, 64, 0)
+    a2 = xa_aead_vxm(xa_aead_ldq(a1, 0, 7, 0), 1, 1, 2, 0, 90, 0, 0, 0, -1)
+    a3 = xa_aead_yst(xa_aead_vxm(xa_aead_yst(a2, 4, 32, 0), 1, 1, 2, 0, 90, 0, 0, 16, -1), 4, 64, 0)
     a4 = xa_asm(
         xa_aead_ldq(a3, 6, 7, 8),
         mov_ri(0, 1),
@@ -1855,7 +1791,7 @@ def xa_aead_cc8_setup(acc):
         mov_rm32(0, 6, 8),
         mov_mr32(4, 908, 0)
     )
-    a5 = xa_aead_ypaddd_m(xa_aead_store_u32s(xa_aead_ybcast_m(a4, 0, 4, 896), 0, 320, [0, 0, 0, 0, 1, 0, 0, 0]), 0, 0, 4, 320)
+    a5 = xa_aead_ypaddd_m(xa_aead_store_u32s(xa_aead_vxm(a4, 1, 1, 2, 0, 90, 0, 4, 896, -1), 0, 320, [0, 0, 0, 0, 1, 0, 0, 0]), 0, 0, 4, 320)
     a6 = xa_aead_store_u32s(xa_aead_yst(a5, 4, 96, 0), 0, 320, [2, 0, 0, 0, 2, 0, 0, 0])
     a7 = xa_aead_yst(xa_aead_ypaddd_m(xa_aead_yst(xa_aead_ypaddd_m(a6, 0, 0, 4, 320), 4, 128, 0), 0, 0, 4, 320), 4, 160, 0)
     a8 = xa_aead_yst(xa_aead_ypaddd_m(a7, 0, 0, 4, 320), 4, 192, 0)
@@ -1875,17 +1811,11 @@ def xa_aead_cc8_setup(acc):
 def xa_aead_cc8_small(acc):
     a0 = xa_aead_cc8_batch(xa_asm(acc, label(".Lcc_small"), mov_ri(0, 0), mov_mr32(4, 208, 0)), ".Lcc_bs", None, True, None)
     return xa_asm(
-        xa_aead_ldq(xa_aead_cc8_aad(xa_aead_cc8_poly_key(a0, 832), ".Lcc_saad"), 0, 4, 952),
+        xa_aead_ldq(xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_cc8_poly_key(a0, 832), 7, 4, 912), 1, 7, 16), 6, 7, 24), ".Lcc_saad")), 0, 4, 952),
         cmp_ri(0, 0),
         jcc("e", ".Lcc_hrest"),
         jmp(".Lcc_tgo")
     )
-
-# Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
-# out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
-# local
-def xa_aead_cc8_aad(acc, p):
-    return xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
 
 # Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
 # local
@@ -1894,8 +1824,11 @@ def xa_aead_cc8_io(acc):
     a3 = xa_aead_ldq(xa_asm(xa_aead_stq(a2, 4, 952, 8), mov_rr(1, 7)), 8, 0, 64)
     return xa_aead_stq(xa_asm(a3, test_rr(8, 8), cmovcc("ne", 1, 6)), 4, 968, 1)
 
+# Hash the AAD, then set rsi = in, rdi = out, rcx = ciphertext base, remaining length at `[rsp + 952]`.
+def xa_aead_cc8_aad(acc, p):
+    return xa_aead_cc8_io(xa_aead_poly_buf(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
+
 # Emit `rsi += 512; rdi += 512; [rsp + 952] -= 512`.
-# local
 def xa_aead_cc8_advance(acc):
     return xa_aead_stq(xa_asm(xa_aead_ldq(xa_asm(acc, add_ri(6, 512), add_ri(7, 512)), 0, 4, 952), sub_ri(0, 512)), 4, 952, 0)
 
@@ -1909,7 +1842,10 @@ def xa_aead_cc8_bulk(acc, p, fast):
         jcc("b", ".Lcc_tail")
     )
     return xa_asm(
-        xa_aead_cc8_advance(xa_aead_cc8_batch(a2, (p + "_b1"), True, None, fast)),
+        xa_aead_stq(xa_asm(
+            xa_aead_ldq(xa_asm(xa_aead_cc8_batch(a2, (p + "_b1"), True, None, fast), add_ri(6, 512), add_ri(7, 512)), 0, 4, 952),
+            sub_ri(0, 512)
+        ), 4, 952, 0),
         jmp((p + "_loop"))
     )
 
@@ -1940,7 +1876,7 @@ def xa_aead_cc8_tail(acc):
 def xa_aead_cc8_final(acc):
     a0 = xa_aead_adc_ri8(xa_asm(acc, mov_rr(8, 14), add_ri(8, 5), mov_rr(9, 3)), 9, 0)
     a1 = xa_asm(xa_aead_adc_ri8(a0, 5, 0), shr_ri(5, 2), cmovcc("ne", 14, 8), cmovcc("ne", 3, 9))
-    a2 = xa_aead_adcq_m(xa_aead_addq_m(a1, 14, 4, 936), 3, 4, 944)
+    a2 = xa_aead_gm(xa_aead_addq_m(a1, 14, 4, 936), [19], 3, 4, 944, None)
     a3 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(a2, 0, 4, 912), 2, 0, 56), 8, 0, 64)
     a4 = xa_asm(
         xa_aead_stq(xa_aead_stq(xa_asm(a3, test_rr(8, 8), jcc("ne", ".Lcc_chk")), 2, 0, 14), 2, 8, 3),
@@ -1980,7 +1916,6 @@ def xa_rt_aead_chacha20_onto(acc):
     return xa_simd_cc8_dec(xa_simd_cc8_vg(xa_aead_cc8_small(xa_aead_cc8_final(xa_aead_cc8_tail(xa_aead_cc8_bulk(xa_aead_cc8_bulk(a0, ".Lcz", True), ".Lcc", None))))))
 
 # Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).
-# local
 def xa_aead_rorx(acc, dst, src, imm):
     return xa_aead_emit_bytes(acc, [
         196,
@@ -2002,25 +1937,15 @@ def xa_aead_andn(acc, dst, a, b):
         xa_md_modrm(dst, b)
     ])
 
-# Emit VEX.128 `vpsrlq` (`ext` 2) or `vpsllq` (`ext` 6) `xmm_dst, xmm_src, imm8`.
-# local
-def xa_aead_xshq(acc, ext, dst, src, imm):
-    return xa_aead_vx(acc, 0, 1, 1, dst, 115, ext, src, imm)
-
-# Emit VEX.128 `vpaddq xmm_dst, xmm_a, xmm_b`.
-# local
-def xa_aead_xpaddq(acc, dst, a, b):
-    return xa_aead_vx(acc, 0, 1, 1, a, 212, dst, b, -1)
-
 # Emit `t ^= rotr(x, r)` on both 64-bit lanes of xmm `x` (temporary `u`).
 # local
 def xa_aead_xrotr_acc(acc, t, u, x, r):
-    return xa_aead_xvpxor(xa_aead_xvpxor(xa_aead_xshq(xa_aead_xshq(acc, 2, u, x, r), 6, 12, x, (64 - r)), t, t, u), t, t, 12)
+    return xa_aead_xvpxor(xa_aead_xvpxor(xa_aead_vx(xa_aead_vx(acc, 0, 1, 1, u, 115, 2, x, r), 0, 1, 1, 12, 115, 6, x, (64 - r)), t, t, u), t, t, 12)
 
 # Emit `t = rotr(x, r1) ^ rotr(x, r2) ^ (x >> s)` on both lanes of xmm `x` (temporaries `u`, xmm12): s0 or s1.
 # local
 def xa_aead_xsigma(acc, t, u, x, r1, r2, s):
-    return xa_aead_xrotr_acc(xa_aead_xrotr_acc(xa_aead_xshq(acc, 2, t, x, s), t, u, x, r1), t, u, x, r2)
+    return xa_aead_xrotr_acc(xa_aead_xrotr_acc(xa_aead_vx(acc, 0, 1, 1, t, 115, 2, x, s), t, u, x, r1), t, u, x, r2)
 
 # Emit schedule step `s` (0..31) for words 2s + 16 and 2s + 17 into the ring register xmm(s mod 8), then store
 # W + K for them at [rsp + 128 + 16 s] (K from its frame copy at [rsp + 704]).
@@ -2034,7 +1959,7 @@ def xa_aead_sha512_xsched(acc, s):
     x7 = ((j + 7) % 8)
     a0 = xa_aead_vx(xa_aead_vx(acc, 0, 1, 3, x1, 15, 8, x0, 8), 0, 1, 3, x5, 15, 9, x4, 8)
     a1 = xa_aead_xsigma(xa_aead_xsigma(a0, 10, 11, 8, 1, 8, 7), 8, 11, x7, 19, 61, 6)
-    a2 = xa_aead_xpaddq(xa_aead_xpaddq(xa_aead_xpaddq(a1, x0, x0, 10), x0, x0, 9), x0, x0, 8)
+    a2 = xa_aead_vx(xa_aead_vx(xa_aead_vx(a1, 0, 1, 1, x0, 212, x0, 10, -1), 0, 1, 1, x0, 212, x0, 9, -1), 0, 1, 1, x0, 212, x0, 8, -1)
     return xa_aead_vxm(xa_aead_vxm(a2, 0, 1, 1, x0, 212, 9, 4, (832 + (16 * s)), -1), 0, 2, 1, 0, 127, 9, 4, (128 + (16 * s)), -1)
 
 # Emit the 16 big-endian message words of the block at rsi into xmm0..xmm7 and W + K into [rsp + 0..127].
@@ -2653,7 +2578,7 @@ def xa_pq_vmovq_rax(acc, x):
 # (x + 2^b) >> (b + 1) is zero (OR-accumulated in ymm8, one branch on the aggregate), jump to .Lntt_skip.
 # local
 def xa_pq_ntt_gate(acc, pfx, b):
-    a0 = xa_aead_vx(xa_pq_vmovq_rax(xa_asm(acc, mov_ri(0, 1), shl_ri(0, b)), 1), 1, 1, 2, 0, 89, 9, 1, -1)
+    a0 = xa_aead_vx(xa_aead_emit_bytes(xa_asm(acc, mov_ri(0, 1), shl_ri(0, b)), [196, 225, 249, 110, (192 + (8 * 1))]), 1, 1, 2, 0, 89, 9, 1, -1)
     a1 = xa_asm(xa_pq_v3(a0, 1, 239, 8, 8, 8, -1), mov_rr(0, 7), mov_ri(10, 64), label((pfx + "g")))
     a2 = xa_pq_v3(xa_pq_vsh(xa_pq_v3(xa_aead_yld(a1, 0, 0, 0), 1, 212, 0, 0, 9, -1), 115, 2, 0, 0, (b + 1)), 1, 235, 8, 8, 0, -1)
     return xa_asm(
@@ -2697,11 +2622,6 @@ def xa_pq_gate_loop(acc, pfx, base, n, b):
         sub_ri(10, 1),
         jcc("ne", pfx)
     )
-
-# Set ymm9 = 2^b in every qword and clear the ymm8 accumulator.
-# local
-def xa_pq_gate_init(acc, b):
-    return xa_pq_v3(xa_aead_vx(xa_pq_vmovq_rax(xa_asm(acc, mov_ri(0, 1), shl_ri(0, b)), 1), 1, 1, 2, 0, 89, 9, 1, -1), 1, 239, 8, 8, 8, -1)
 
 # ML-DSA pointwise products over 64 vectors: d = mont(a b), or reduce32(mont(a b) + d) when acc (ymm13..15 hold
 # 2^22, q^-1 and q), each sign-extended into its qword.
@@ -2796,7 +2716,7 @@ def xa_rt_pqmul_avx2_onto(acc):
         cmp_ri(1, 2),
         jcc("ae", ".Lpm_kem")
     )
-    g0 = xa_pq_gate_loop(xa_pq_gate_loop(xa_pq_gate_init(a0, 29), ".Lpm_ga", 6, 64, 29), ".Lpm_gb", 2, 64, 29)
+    g0 = xa_pq_gate_loop(xa_pq_gate_loop(xa_pq_v3(xa_aead_vx(xa_pq_vmovq_rax(xa_asm(a0, mov_ri(0, 1), shl_ri(0, 29)), 1), 1, 1, 2, 0, 89, 9, 1, -1), 1, 239, 8, 8, 8, -1), ".Lpm_ga", 6, 64, 29), ".Lpm_gb", 2, 64, 29)
     g1 = xa_asm(g0, cmp_ri(1, 0), jcc("e", ".Lpm_gd"))
     g2 = xa_asm(xa_pq_gate_loop(g1, ".Lpm_gc", 7, 64, 29), label(".Lpm_gd"))
     g3 = xa_asm(xa_aead_vx(g2, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip"))
@@ -2804,7 +2724,7 @@ def xa_rt_pqmul_avx2_onto(acc):
     d1 = xa_asm(d0, cmp_ri(1, 0), jcc("ne", ".Lpm_dacc"))
     d2 = xa_asm(xa_pq_mul_dsa(d1, ".Lpm_d0", None), jmp(".Lpm_done"), label(".Lpm_dacc"))
     d3 = xa_asm(xa_pq_mul_dsa(d2, ".Lpm_d1", True), jmp(".Lpm_done"), label(".Lpm_kem"))
-    k1 = xa_pq_kem_gate(xa_pq_gate_init(d3, 15))
+    k1 = xa_pq_kem_gate(xa_pq_v3(xa_aead_vx(xa_pq_vmovq_rax(xa_asm(d3, mov_ri(0, 1), shl_ri(0, 15)), 1), 1, 1, 2, 0, 89, 9, 1, -1), 1, 239, 8, 8, 8, -1))
     k2 = xa_asm(xa_aead_vx(k1, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip"))
     k3 = xa_pq_mul_kem(xa_pq_bcast(xa_pq_bcast(k2, 15, 3329), 14, 62209), ".Lpm_k")
     sk = xa_asm(
@@ -2942,144 +2862,55 @@ def xa_rt_env_cpuid_probe_onto(acc, lbl, pfx, envw, ebx_mask, fail_val, ok_val, 
 def xa_rt_pqc_probe_onto(acc):
     return xa_rt_env_cpuid_probe_onto(acc, "rt_pqc_hw_probe", ".Lpqp_", [1162431553, 1330536270, 1599555679, 1027821904], 32, 5, 7, 2147549184, 15)
 
+# True when any runtime symbol name in `names` is present in `rt-names`.
+def xa_aead_any_rt_p(names, rt_names):
+    if (names is None):
+        return None
+    elif (not (xa_sb_has_p(head(names), rt_names) is None)):
+        return True
+    else:
+        return xa_aead_any_rt_p(tail(names), rt_names)
+
 # True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 def xa_rt_aead_needed_p(rt_names):
-    return (
-        True
-        if (not (xa_sb_has_p("rt_b_bytes_aes128_ecb_block", rt_names) is None))
-        else (
-            True
-            if (not (xa_sb_has_p("rt_b_bytes_aes128_gcm_seal", rt_names) is None))
-            else (
-                True
-                if (not (xa_sb_has_p("rt_b_bytes_aes128_gcm_open", rt_names) is None))
-                else (
-                    True
-                    if (not (xa_sb_has_p("rt_b_bytes_aes256_gcm_seal", rt_names) is None))
-                    else (
-                        True
-                        if (not (xa_sb_has_p("rt_b_bytes_aes256_gcm_open", rt_names) is None))
-                        else (
-                            True
-                            if (not (xa_sb_has_p("rt_b_bytes_aes128_gcm_seal_iv", rt_names) is None))
-                            else (
-                                True
-                                if (not (xa_sb_has_p("rt_b_bytes_aes128_gcm_open_iv", rt_names) is None))
-                                else (
-                                    True
-                                    if (not (xa_sb_has_p("rt_b_bytes_aes256_gcm_seal_iv", rt_names) is None))
-                                    else (
-                                        True
-                                        if (not (xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", rt_names) is None))
-                                        else (
-                                            True
-                                            if (not (xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names) is None))
-                                            else (
-                                                True
-                                                if (not (xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names) is None))
-                                                else (
-                                                    True
-                                                    if (not (xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_seal", rt_names) is None))
-                                                    else (
-                                                        True
-                                                        if (not (xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", rt_names) is None))
-                                                        else (
-                                                            True
-                                                            if (not (xa_sb_has_p("rt_b_secret_slot_aead_seal", rt_names) is None))
-                                                            else (
-                                                                True
-                                                                if (not (xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names) is None))
-                                                                else (
-                                                                    True
-                                                                    if (not (xa_sb_has_p("rt_b_secret_slot_aead_seal_into", rt_names) is None))
-                                                                    else (
-                                                                        True
-                                                                        if (not (xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", rt_names) is None))
-                                                                        else (
-                                                                            True
-                                                                            if (not (xa_sb_has_p("rt_b_secret_slot_aead_open_into", rt_names) is None))
-                                                                            else (
-                                                                                True
-                                                                                if (not (xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names) is None))
-                                                                                else (
-                                                                                    True
-                                                                                    if (not (xa_sb_has_p("rt_b_secret_slot_tls13_seal", rt_names) is None))
-                                                                                    else (
-                                                                                        True
-                                                                                        if (not (xa_sb_has_p("rt_b_secret_slot_tls13_open", rt_names) is None))
-                                                                                        else (
-                                                                                            True
-                                                                                            if (not (xa_sb_has_p("rt_b_secret_slot_quic_1rtt_seal_into", rt_names) is None))
-                                                                                            else (
-                                                                                                True
-                                                                                                if (not (xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_seal_into", rt_names) is None))
-                                                                                                else (
-                                                                                                    True
-                                                                                                    if (not (xa_sb_has_p("rt_b_secret_slot_quic_1rtt_open_into", rt_names) is None))
-                                                                                                    else (
-                                                                                                        True
-                                                                                                        if (not (xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_open_into", rt_names) is None))
-                                                                                                        else (
-                                                                                                            True
-                                                                                                            if (not (xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names) is None))
-                                                                                                            else (
-                                                                                                                True
-                                                                                                                if (not (xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names) is None))
-                                                                                                                else (
-                                                                                                                    True
-                                                                                                                    if (not (xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names) is None))
-                                                                                                                    else (
-                                                                                                                        True
-                                                                                                                        if (not (xa_sb_has_p("rt_b_bytes_sha512", rt_names) is None))
-                                                                                                                        else (
-                                                                                                                            True
-                                                                                                                            if (not (xa_sb_has_p("rt_b_bytes_sha384", rt_names) is None))
-                                                                                                                            else (
-                                                                                                                                True
-                                                                                                                                if (not (xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names) is None))
-                                                                                                                                else (
-                                                                                                                                    True
-                                                                                                                                    if (not (xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names) is None))
-                                                                                                                                    else (
-                                                                                                                                        True
-                                                                                                                                        if (not (xa_sb_has_p("rt_w1d_aead_hw_flags", rt_names) is None))
-                                                                                                                                        else (
-                                                                                                                                            True
-                                                                                                                                            if (not (xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names) is None))
-                                                                                                                                            else xa_rt_aead_simd_needed_p(rt_names)
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return al_or(
+        xa_aead_any_rt_p([
+            "rt_b_bytes_aes128_ecb_block",
+            "rt_b_bytes_aes128_gcm_seal",
+            "rt_b_bytes_aes128_gcm_open",
+            "rt_b_bytes_aes256_gcm_seal",
+            "rt_b_bytes_aes256_gcm_open",
+            "rt_b_bytes_aes128_gcm_seal_iv",
+            "rt_b_bytes_aes128_gcm_open_iv",
+            "rt_b_bytes_aes256_gcm_seal_iv",
+            "rt_b_bytes_aes256_gcm_open_iv",
+            "rt_b_bytes_chacha20_poly1305_seal",
+            "rt_b_bytes_chacha20_poly1305_open",
+            "rt_b_bytes_aes256_gcm_siv_seal",
+            "rt_b_bytes_aes256_gcm_siv_open",
+            "rt_b_secret_slot_aead_seal",
+            "rt_b_secret_slot_aead_open",
+            "rt_b_secret_slot_aead_seal_into",
+            "rt_fbip_secret_slot_aead_seal_into",
+            "rt_b_secret_slot_aead_open_into",
+            "rt_fbip_secret_slot_aead_open_into",
+            "rt_b_secret_slot_tls13_seal",
+            "rt_b_secret_slot_tls13_open",
+            "rt_b_secret_slot_quic_1rtt_seal_into",
+            "rt_fbip_secret_slot_quic_1rtt_seal_into",
+            "rt_b_secret_slot_quic_1rtt_open_into",
+            "rt_fbip_secret_slot_quic_1rtt_open_into",
+            "rt_b_secret_slot_aes128_ecb",
+            "rt_b_secret_slot_hmac_into",
+            "rt_b_secret_slot_hkdf_expand",
+            "rt_b_bytes_sha512",
+            "rt_b_bytes_sha384",
+            "rt_b_i32_vec_argon2_fill_block",
+            "rt_fbip_i32_vec_argon2_fill_block",
+            "rt_w1d_aead_hw_flags",
+            "rt_w1d_pqc_hw_flags"
+        ], rt_names),
+        lambda: xa_rt_aead_simd_needed_p(rt_names)
     )
 
 # Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
@@ -3125,7 +2956,6 @@ def xa_rt_aead_x64_ir():
     )
 
 # Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
-# local
 def xa_ecc_adx(acc, pfx, dst, src):
     return xa_aead_emit_bytes(acc, [
         pfx,
@@ -3210,7 +3040,7 @@ def xa_ecc_red25519(acc):
     return xa_ecc_store4(a5, 8)
 
 # One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-# deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3) — zero adc0 tail.
+# deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
 # local
 def xa_ecc_pstep(acc, i):
     t = (8 + i)
@@ -3236,18 +3066,13 @@ def xa_ecc_redp256_reg(acc):
     a4 = xa_ecc_grp1_i8(xa_asm(a3, sbb_rr(15, 6)), 3, 3, 0)
     return xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
 
-# [rdi] = r8..r15 * 2^-256 mod p, canonical.
-# local
-def xa_ecc_redp256(acc):
-    return xa_ecc_store4(xa_ecc_redp256_reg(acc), 12)
-
 # Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 # local
 def xa_ecc_red(acc, f):
     if al_num_eq(f, 0):
         return xa_ecc_red25519(acc)
     else:
-        return xa_ecc_redp256(acc)
+        return xa_ecc_store4(xa_ecc_redp256_reg(acc), 12)
 
 # Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
 # local
@@ -3477,11 +3302,6 @@ def xa_ecc_cswap4(acc, oa, ob, k):
             xor_rr(9, 10)
         ), 4, (oa + k), 8), 4, (ob + k), 9), oa, ob, (k + 8))
 
-# Constant-time scalar swap of 32-byte stack slots `[rsp + oa]` and `[rsp + ob]` when `bit-off` low bit is 1.
-# local
-def xa_ecc_cswap_stk(acc, oa, ob, bit_off):
-    return xa_ecc_cswap4(xa_asm(acc, mov_rm(0, 4, bit_off), and_ri(0, 1), neg_r(0)), oa, ob, 0)
-
 # Fused leaf epilogue: wipe `ny` 32-byte stack slots via legacy SSE2 (zero AVX transition penalty), release `fsz`
 # bytes, zero scratch GPRs and return 1.
 # local
@@ -3678,7 +3498,12 @@ def xa_rt_ed_add_onto(acc):
         mov_mr(4, 336, 2),
         mov_mr(4, 344, 1)
     )
-    a1 = xa_ecc_cswap_stk(xa_ecc_run_seq(a0, 0, 320, 328, [[sym("copy"), 256, cons(sym("q"), 0)], [sym("copy"), 288, cons(sym("q"), 32)]]), 256, 288, 336)
+    a1 = xa_ecc_cswap4(xa_asm(
+        xa_ecc_run_seq(a0, 0, 320, 328, [[sym("copy"), 256, cons(sym("q"), 0)], [sym("copy"), 288, cons(sym("q"), 32)]]),
+        mov_rm(0, 4, 336),
+        and_ri(0, 1),
+        neg_r(0)
+    ), 256, 288, 0)
     a2 = xa_asm(
         xa_ecc_run_seq(a1, 0, 320, 328, [
             [sym("sub"), 0, cons(sym("p"), 32), cons(sym("p"), 0)],
@@ -3703,12 +3528,17 @@ def xa_rt_ed_add_onto(acc):
         [sym("mul"), 64, cons(sym("p"), 96), cons(sym("q"), 96)],
         [sym("mul"), 96, cons(sym("p"), 64), cons(sym("q"), 64)]
     ])
-    a5 = xa_ecc_cswap_stk(xa_ecc_run_seq(xa_asm(a4, label(".Leda_t")), 0, 320, 328, [
-        [sym("sub"), 128, 32, 0],
-        [sym("add"), 224, 32, 0],
-        [sym("sub"), 160, 96, 64],
-        [sym("add"), 192, 96, 64]
-    ]), 160, 192, 336)
+    a5 = xa_ecc_cswap4(xa_asm(
+        xa_ecc_run_seq(xa_asm(a4, label(".Leda_t")), 0, 320, 328, [
+            [sym("sub"), 128, 32, 0],
+            [sym("add"), 224, 32, 0],
+            [sym("sub"), 160, 96, 64],
+            [sym("add"), 192, 96, 64]
+        ]),
+        mov_rm(0, 4, 336),
+        and_ri(0, 1),
+        neg_r(0)
+    ), 160, 192, 0)
     a6 = xa_asm(
         xa_ecc_run_seq(a5, 0, 320, 328, [
             [sym("mul"), cons(sym("p"), 0), 128, 160],
@@ -3778,7 +3608,7 @@ def xa_rt_ecc_lookup_onto(acc):
         cmp_ri(8, 8),
         cmovcc("b", 10, 8)
     )
-    a1 = xa_aead_vx(xa_aead_vpsrld(xa_aead_vx(xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1), 1, 1, 1, 8, 118, 9, 8, -1), 9, 9, 31), 1, 1, 1, 9, 254, 6, 9, -1)
+    a1 = xa_aead_vx(xa_aead_vex256(xa_aead_vx(xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1), 1, 1, 1, 8, 118, 9, 8, -1), 1, 9, 114, 2, 9, 31), 1, 1, 1, 9, 254, 6, 9, -1)
     a2 = xa_asm(
         xa_aead_vzeroall(xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e8(a1, 0)), label(".Llkp_c2"))),
         xor_rr(9, 9),
@@ -3795,12 +3625,6 @@ def xa_rt_ecc_lookup_onto(acc):
     a5 = xa_asm(xa_aead_yst(xa_aead_yst(a4, 7, 0, 0), 7, 32, 1), cmp_ri(2, 3), jcc("ne", ".Llkp_dn"))
     return xa_ecc_lkp_exit(xa_asm(xa_aead_yst(a5, 7, 64, 2), label(".Llkp_dn")))
 
-# Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-# and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-# local
-def xa_rt_ecc_probe_onto(acc):
-    return xa_rt_env_cpuid_probe_onto(acc, "rt_ecc_hw_probe", ".Lecp_", [1162431553, 1330536270, 1599555679, 1027818309], 524576, 1, 3, 0, 0)
-
 # True when the field VM is present in the shaken runtime routine set `rt-names`.
 def xa_rt_ecc_needed_p(rt_names):
     return al_bool((not (xa_sb_has_p("rt_w1d_ecc_hw_flags", rt_names) is None)))
@@ -3808,7 +3632,7 @@ def xa_rt_ecc_needed_p(rt_names):
 # Emit the ECC probe, eight field arithmetic leaves, four fused point-op leaves, the AVX2 lookup leaf, and the P-384 leaves.
 def xa_rt_ecc_x64_ir():
     return xa_append_fast(
-        reverse(xa_rt_ecc_lookup_onto(xa_rt_ed_add_onto(xa_rt_ed_dbl_onto(xa_rt_p256_madd_onto(xa_rt_p256_dbl_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_probe_onto(None), "rt_fe25519_mul_hw", 0), "rt_fe25519_sq_hw", 0), "rt_p256_mont_mul_hw", 1), "rt_p256_mont_sq_hw", 1), "rt_fe25519_add_hw", 0, None), "rt_fe25519_sub_hw", 0, True), "rt_p256_add_hw", 1, None), "rt_p256_sub_hw", 1, True))))))),
+        reverse(xa_rt_ecc_lookup_onto(xa_rt_ed_add_onto(xa_rt_ed_dbl_onto(xa_rt_p256_madd_onto(xa_rt_p256_dbl_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_env_cpuid_probe_onto(None, "rt_ecc_hw_probe", ".Lecp_", [1162431553, 1330536270, 1599555679, 1027818309], 524576, 1, 3, 0, 0), "rt_fe25519_mul_hw", 0), "rt_fe25519_sq_hw", 0), "rt_p256_mont_mul_hw", 1), "rt_p256_mont_sq_hw", 1), "rt_fe25519_add_hw", 0, None), "rt_fe25519_sub_hw", 0, True), "rt_p256_add_hw", 1, None), "rt_p256_sub_hw", 1, True))))))),
         xa_rt_p384_x64_ir()
     )
 
@@ -3822,11 +3646,6 @@ def xa_modexp_adx_m(acc, pfx, dst, base, disp):
             cons(15, cons(56, cons(246, xa_aead_memop(dst, base, disp))))
         )
     ))
-
-# Emit `sbb r64, [base + disp]`.
-# local
-def xa_modexp_sbbq_m(acc, dst, base, disp):
-    return xa_aead_gm(acc, [27], dst, base, disp, None)
 
 # Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
 # local
@@ -3908,7 +3727,7 @@ def xa_modexp_sos_reduce(acc, pfx):
         label((pfx + "ro")),
         mov_rm(7, 4, 8)
     )
-    a1 = xa_aead_imulq_m(xa_aead_ldq(a0, 2, 7, 0), 2, 14, 1040)
+    a1 = xa_aead_gm(xa_aead_ldq(a0, 2, 7, 0), [15, 175], 2, 14, 1040, None)
     a2 = xa_asm(a1, mov_rr(6, 13), mov_rr(1, 15), xor_rr(10, 10))
     a3 = xa_modexp_madd_loop(a2, (pfx + "r8"), (pfx + "r4"), (pfx + "r1c"), (pfx + "r1"), (pfx + "rd"))
     a4 = xa_aead_stq(xa_asm(
@@ -3935,7 +3754,10 @@ def xa_modexp_sos_reduce(acc, pfx):
         xor_rr(9, 9),
         label((pfx + "sb"))
     )
-    a6 = xa_aead_stq(xa_asm(xa_modexp_sbbq_m(xa_asm(xa_aead_ldq(a5, 0, 6, 0), add_rr(9, 9)), 0, 8, 0), sbb_rr(9, 9)), 7, 0, 0)
+    a6 = xa_aead_stq(xa_asm(
+        xa_aead_gm(xa_asm(xa_aead_ldq(a5, 0, 6, 0), add_rr(9, 9)), [27], 0, 8, 0, None),
+        sbb_rr(9, 9)
+    ), 7, 0, 0)
     a7 = xa_asm(
         a6,
         add_ri(6, 8),
@@ -4261,7 +4083,10 @@ def xa_rt_mont_rmodn_hw_onto(acc):
         shr_ri(0, 63),
         mov_rr(8, 0)
     )
-    a4 = xa_aead_stq(xa_asm(xa_modexp_sbbq_m(xa_asm(xa_aead_stq(a3, 7, 0, 10), add_rr(9, 9)), 10, 6, 0), sbb_rr(9, 9)), 3, 0, 10)
+    a4 = xa_aead_stq(xa_asm(
+        xa_aead_gm(xa_asm(xa_aead_stq(a3, 7, 0, 10), add_rr(9, 9)), [27], 10, 6, 0, None),
+        sbb_rr(9, 9)
+    ), 3, 0, 10)
     a5 = xa_asm(
         a4,
         add_ri(7, 8),
@@ -4310,17 +4135,11 @@ def xa_rt_mont_rmodn_hw_onto(acc):
         ret()
     )
 
-# Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-# and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-# local
-def xa_rt_modexp_probe_onto(acc):
-    return xa_rt_env_cpuid_probe_onto(acc, "rt_modexp_hw_probe", ".Lmep_", [1162431553, 1330536270, 1599555679, 1027886925], 524576, 1, 3, 0, 0)
-
 # True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
 def xa_rt_modexp_needed_p(rt_names):
     return al_bool((not (xa_sb_has_p("rt_w1d_modexp_hw_flags", rt_names) is None)))
 
 # Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
 def xa_rt_modexp_x64_ir():
-    return reverse(xa_rt_mont_rmodn_hw_onto(xa_rt_mont_gather_hw_onto(xa_rt_mont_sqr_hw_onto(xa_rt_mont_mul_hw_onto(xa_rt_modexp_probe_onto(None))))))
+    return reverse(xa_rt_mont_rmodn_hw_onto(xa_rt_mont_gather_hw_onto(xa_rt_mont_sqr_hw_onto(xa_rt_mont_mul_hw_onto(xa_rt_env_cpuid_probe_onto(None, "rt_modexp_hw_probe", ".Lmep_", [1162431553, 1330536270, 1599555679, 1027886925], 524576, 1, 3, 0, 0))))))
 

@@ -654,8 +654,9 @@ xca_step_bm(C, St, Ins, Idx) ->
             end,
             Mask = xca_bm_av(N, Immr, Imms),
             A = xca_rz(St, Rn),
+            Ut = ((N =:= 1) andalso (Immr =:= 61) andalso (Imms =:= 60)),
             R = case al_truthy(xav_str_starts_with_p(S, "and")) of
-                true -> xct_and(A, Mask);
+                true -> xct_and_raw(A, Mask, Ut);
                 false -> case al_truthy(xav_str_starts_with_p(S, "orr")) of
                     true -> xct_or(A, Mask);
                     false -> xct_xor(A, Mask)
@@ -1693,14 +1694,36 @@ end, K2, T2}
     end.
 
 %% Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-%% writes it, with distinct value numbers for the two loaded words: (values c st).
+%% writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 % -spec xca_ld_pair(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), integer()) -> any().
 xca_ld_pair(C, St, Idx, K1, K2, B, Off, W) ->
     {values, C1, St1, X1, Y1} = xca_ld(C, St, Idx, K1, B, -1, 1, Off, W, nil, xcb_fresh(Idx)),
     {values, C2, St2, X2, Y2} = xca_ld(C1, St, Idx, K2, B, -1, 1, al_wrap((Off + W)), W, nil, (xcb_fresh(Idx) ++ "p")),
-    {values, C2, case (K1 =:= 31) of
-    true -> St2;
-    false -> xcb_set_vn(St2, K1, xcb_reg(St1, K1), xcb_vn(St1, K1))
+    So = case (W =:= 8) of
+        true -> xct_so(xcb_reg(St, B));
+        false -> nil
+    end,
+    O1 = case (So =:= nil orelse So =:= []) of
+        true -> nil;
+        false -> xcb_fx_add(So, Off)
+    end,
+    Sv1 = case (O1 =:= nil orelse O1 =:= []) of
+        true -> nil;
+        false -> maps:get(("sv" ++ al_str(O1)), al_at(St1, 3), nil)
+    end,
+    St3 = case (K1 =:= 31) of
+        true -> St2;
+        false -> xcb_set_vn(St2, K1, xcb_reg(St1, K1), xcb_vn(St1, K1))
+    end,
+    {values, C2, case (Sv1 =:= nil orelse Sv1 =:= []) of
+    true -> St3;
+    false ->
+        al_vec([
+            al_at(St3, 0),
+            al_at(St3, 1),
+            al_at(St3, 2),
+            al_put(al_at(St3, 3), ("sv" ++ al_str(al_car(Sv1))), Sv1)
+        ])
 end}.
 
 %% PC-relative address materialization and literal-pool style global loads/stores.
@@ -1763,7 +1786,7 @@ xca_step_adr(C, St, Ins, Idx) ->
             end,
             P = case al_truthy(CodeP) of
                 true -> xct_pub();
-                false -> xct_ptr_av(("g:" ++ al_str(Lbl)), "obj")
+                false -> xcb_gptr_av(Lbl)
             end,
             case (Op =:= 'adr-lbl') of
                 true -> St1 = xca_wz(St, R1, P, xcb_fresh(Idx)),
@@ -2423,9 +2446,9 @@ end, Ins),
                     false -> case al_truthy(Sg) of
                         true -> al_cons(St, xcb_sgn_refine(St, Sp, xcb_vn(St, al_nth(1, Ins))));
                         false -> case ((Op =:= cbz) andalso (not (Rvn =:= nil orelse Rvn =:= []))) of
-                            true -> al_cons(St, xcb_apply_diz(St, Rvn));
+                            true -> al_cons(St, xcb_apply_diz(St, Sp, Rvn));
                             false -> case ((Op =:= cbnz) andalso (not (Rvn =:= nil orelse Rvn =:= []))) of
-                                true -> al_cons(xcb_apply_diz(St, Rvn), St);
+                                true -> al_cons(xcb_apply_diz(St, Sp, Rvn), St);
                                 false -> al_cons(St, St)
                             end
                         end

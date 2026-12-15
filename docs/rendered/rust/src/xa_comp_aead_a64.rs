@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -17,14 +17,40 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// Compact register-argument AArch64 IR builders (thread-last `acc` for `->>`, zero static-quote `.bss` overhead).
+// local
+fn xa_a64_c1(a: Val, acc: Val) -> Val {
+    cons(vec![a], acc)
+}
+
+// local
+fn xa_a64_c2(a: Val, b: Val, acc: Val) -> Val {
+    cons(vec![a, b], acc)
+}
+
+// local
+fn xa_a64_c3(a: Val, b: Val, c: Val, acc: Val) -> Val {
+    cons(vec![a, b, c], acc)
+}
+
+// local
+fn xa_a64_c4(a: Val, b: Val, c: Val, d: Val, acc: Val) -> Val {
+    cons(vec![a, b, c, d], acc)
+}
+
+// local
+fn xa_a64_c5(a: Val, b: Val, c: Val, d: Val, e: Val, acc: Val) -> Val {
+    cons(vec![a, b, c, d, e], acc)
+}
+
 /// Emit `dst = SubWord(src)` for a 32-bit word: broadcast it to all four columns so ShiftRows is the identity, then
 /// AESE against the zero key in v6 (clobbers v7).
 // local
 fn xa_a64ae_subword(acc: Val, dst: Val, src: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("v-dup-gpr"), sym("s4"), 7, src], __th_1);
-    let __th_3 = cons(vec![sym("v-aese"), 7, 6], __th_2);
-    cons(vec![sym("v-umov-s"), dst, 7, 0], __th_3)
+    let __th_2 = xa_a64_c4(sym("v-dup-gpr"), sym("s4"), 7, src, __th_1);
+    let __th_3 = xa_a64_c3(sym("v-aese"), 7, 6, __th_2);
+    xa_a64_c4(sym("v-umov-s"), dst, 7, 0, __th_3)
 }
 
 /// Store 32-bit words from registers `regs` to consecutive `[sp + off]` slots.
@@ -65,9 +91,9 @@ fn xa_a64ae_exp_step(acc: Val, src: Val, rcon: Val, regs: Val, off: Val) -> Val 
     let a1 = if (rcon > 0) {
         {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("ror-i32"), 9, 9, 8], __th_1);
-            let __th_3 = cons(vec![sym("movz"), 10, rcon, 0], __th_2);
-            cons(vec![sym("eor-r"), 9, 9, 10], __th_3)
+            let __th_2 = xa_a64_c4(sym("ror-i32"), 9, 9, 8, __th_1);
+            let __th_3 = xa_a64_c4(sym("movz"), 10, rcon, 0, __th_2);
+            xa_a64_c4(sym("eor-r"), 9, 9, 10, __th_3)
         }
     } else {
         a0
@@ -164,8 +190,8 @@ fn xa_a64ae_product(acc: Val, op: Val, dst: Val, a: Val, h: Val, first: Val) -> 
         cons(vec![op, dst, a, h], acc)
     } else {
         let __th_1 = acc;
-        let __th_2 = cons(vec![op, 31, a, h], __th_1);
-        cons(vec![sym("v-eor"), dst, dst, 31], __th_2)
+        let __th_2 = xa_a64_c4(op, 31, a, h, __th_1);
+        xa_a64_c4(sym("v-eor"), dst, dst, 31, __th_2)
     }
 }
 
@@ -177,10 +203,10 @@ fn xa_a64ae_mul(acc: Val, a: Val, h: Val, first: Val) -> Val {
     let a1 = xa_a64ae_product(a0, sym("v-pmull2"), 5, a, h, first);
     xa_a64ae_product({
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("v-ext"), 31, a, a, 8], __th_1);
-        let __th_3 = cons(vec![sym("v-eor"), a, a, 31], __th_2);
-        let __th_4 = cons(vec![sym("v-ext"), 31, h, h, 8], __th_3);
-        cons(vec![sym("v-eor"), 31, 31, h], __th_4)
+        let __th_2 = xa_a64_c5(sym("v-ext"), 31, a, a, 8, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), a, a, 31, __th_2);
+        let __th_4 = xa_a64_c5(sym("v-ext"), 31, h, h, 8, __th_3);
+        xa_a64_c4(sym("v-eor"), 31, 31, h, __th_4)
     }, sym("v-pmull"), 6, a, 31, first)
 }
 
@@ -188,15 +214,15 @@ fn xa_a64ae_mul(acc: Val, a: Val, h: Val, first: Val) -> Val {
 // local
 fn xa_a64ae_reduce(acc: Val, out: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("v-eor"), 6, 6, 4], __th_1);
-    let __th_3 = cons(vec![sym("v-eor"), 6, 6, 5], __th_2);
-    let __th_4 = cons(vec![sym("v-ext"), 7, 4, 5, 8], __th_3);
-    let __th_5 = cons(vec![sym("v-eor"), 6, 6, 7], __th_4);
-    let __th_6 = cons(vec![sym("v-pmull2"), 7, 5, 15], __th_5);
-    let __th_7 = cons(vec![sym("v-eor"), 6, 6, 7], __th_6);
-    let __th_8 = cons(vec![sym("v-pmull2"), 7, 6, 15], __th_7);
-    let __th_9 = cons(vec![sym("v-zip1-d"), out, 4, 6], __th_8);
-    cons(vec![sym("v-eor"), out, out, 7], __th_9)
+    let __th_2 = xa_a64_c4(sym("v-eor"), 6, 6, 4, __th_1);
+    let __th_3 = xa_a64_c4(sym("v-eor"), 6, 6, 5, __th_2);
+    let __th_4 = xa_a64_c5(sym("v-ext"), 7, 4, 5, 8, __th_3);
+    let __th_5 = xa_a64_c4(sym("v-eor"), 6, 6, 7, __th_4);
+    let __th_6 = xa_a64_c4(sym("v-pmull2"), 7, 5, 15, __th_5);
+    let __th_7 = xa_a64_c4(sym("v-eor"), 6, 6, 7, __th_6);
+    let __th_8 = xa_a64_c4(sym("v-pmull2"), 7, 6, 15, __th_7);
+    let __th_9 = xa_a64_c4(sym("v-zip1-d"), out, 4, 6, __th_8);
+    xa_a64_c4(sym("v-eor"), out, out, 7, __th_9)
 }
 
 /// GHASH one raw block in v0 into X (v8): X = (X ^ rbit(v0)) * H.
@@ -204,8 +230,8 @@ fn xa_a64ae_reduce(acc: Val, out: Val) -> Val {
 fn xa_a64ae_hash1(acc: Val) -> Val {
     xa_a64ae_reduce(xa_a64ae_mul({
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-rbit"), 0, 0], __th_1);
-        cons(vec![sym("v-eor"), 0, 0, 8], __th_2)
+        let __th_2 = xa_a64_c3(sym("v-rbit"), 0, 0, __th_1);
+        xa_a64_c4(sym("v-eor"), 0, 0, 8, __th_2)
     }, 0, 11, true), 8)
 }
 
@@ -219,8 +245,8 @@ fn xa_a64ae_hash4(acc: Val, ptr: Val, i: Val, nr: Val) -> Val {
     } else {
         let a1 = {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("ldr-q"), 7, ptr, (16 * i)], __th_1);
-            cons(vec![sym("v-rbit"), 7, 7], __th_2)
+            let __th_2 = xa_a64_c4(sym("ldr-q"), 7, ptr, (16 * i), __th_1);
+            xa_a64_c3(sym("v-rbit"), 7, 7, __th_2)
         };
         let a2 = (if (i == 0) { cons(vec![sym("v-eor"), 7, 7, 8], a1) } else { a1 });
         xa_a64ae_hash4(xa_a64ae_mul(a2, 7, (14 - i), (i == 0)), ptr, (i + 1), nr)
@@ -232,18 +258,18 @@ fn xa_a64ae_hash4(acc: Val, ptr: Val, i: Val, nr: Val) -> Val {
 // local
 fn xa_a64ae_partial(acc: Val, lbl: Val, src: Val, cnt: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("str-x"), 31, 31, 240], __th_1);
-    let __th_3 = cons(vec![sym("str-x"), 31, 31, 248], __th_2);
-    let __th_4 = cons(vec![sym("movz"), 16, 240, 0], __th_3);
-    let __th_5 = cons(vec![sym("sub-i"), src, src, 240], __th_4);
-    let __th_6 = cons(vec![sym("add-i"), cnt, cnt, 240], __th_5);
-    let __th_7 = cons(vec![sym("lbl"), lbl], __th_6);
-    let __th_8 = cons(vec![sym("ldr-rb"), 17, src, 16, 0], __th_7);
-    let __th_9 = cons(vec![sym("str-rb"), 17, 31, 16, 0], __th_8);
-    let __th_10 = cons(vec![sym("add-i"), 16, 16, 1], __th_9);
-    let __th_11 = cons(vec![sym("cmp-r"), 16, cnt], __th_10);
-    let __th_12 = cons(vec![sym("bcond"), "lo", lbl], __th_11);
-    cons(vec![sym("ldr-q"), 0, 31, 240], __th_12)
+    let __th_2 = xa_a64_c4(sym("str-x"), 31, 31, 240, __th_1);
+    let __th_3 = xa_a64_c4(sym("str-x"), 31, 31, 248, __th_2);
+    let __th_4 = xa_a64_c4(sym("movz"), 16, 240, 0, __th_3);
+    let __th_5 = xa_a64_c4(sym("sub-i"), src, src, 240, __th_4);
+    let __th_6 = xa_a64_c4(sym("add-i"), cnt, cnt, 240, __th_5);
+    let __th_7 = xa_a64_c2(sym("lbl"), lbl, __th_6);
+    let __th_8 = xa_a64_c5(sym("ldr-rb"), 17, src, 16, 0, __th_7);
+    let __th_9 = xa_a64_c5(sym("str-rb"), 17, 31, 16, 0, __th_8);
+    let __th_10 = xa_a64_c4(sym("add-i"), 16, 16, 1, __th_9);
+    let __th_11 = xa_a64_c3(sym("cmp-r"), 16, cnt, __th_10);
+    let __th_12 = xa_a64_c3(sym("bcond"), "lo", lbl, __th_11);
+    xa_a64_c4(sym("ldr-q"), 0, 31, 240, __th_12)
 }
 
 /// GHASH `len` bytes at `[ptr]` (4-block aggregated, then 1-block, then zero-padded partial) into X; label prefix
@@ -253,27 +279,27 @@ fn xa_a64ae_partial(acc: Val, lbl: Val, src: Val, cnt: Val) -> Val {
 fn xa_a64ae_hash_buf(acc: Val, p: Val, ptr: Val, len_2: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("lbl"), concat(p, "4")], __th_1);
-        let __th_3 = cons(vec![sym("cmp-i"), len_2, 64], __th_2);
-        cons(vec![sym("bcond"), "lo", concat(p, "1")], __th_3)
+        let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "4"), __th_1);
+        let __th_3 = xa_a64_c3(sym("cmp-i"), len_2, 64, __th_2);
+        xa_a64_c3(sym("bcond"), "lo", concat(p, "1"), __th_3)
     };
     let a1 = {
         let __th_1 = xa_a64ae_hash4(a0, ptr, 0, 0);
-        let __th_2 = cons(vec![sym("add-i"), ptr, ptr, 64], __th_1);
-        let __th_3 = cons(vec![sym("sub-i"), len_2, len_2, 64], __th_2);
-        let __th_4 = cons(vec![sym("b"), concat(p, "4")], __th_3);
-        let __th_5 = cons(vec![sym("lbl"), concat(p, "1")], __th_4);
-        let __th_6 = cons(vec![sym("cmp-i"), len_2, 16], __th_5);
-        let __th_7 = cons(vec![sym("bcond"), "lo", concat(p, "r")], __th_6);
-        let __th_8 = cons(vec![sym("ldr-q"), 0, ptr, 0], __th_7);
-        let __th_9 = cons(vec![sym("add-i"), ptr, ptr, 16], __th_8);
-        cons(vec![sym("sub-i"), len_2, len_2, 16], __th_9)
+        let __th_2 = xa_a64_c4(sym("add-i"), ptr, ptr, 64, __th_1);
+        let __th_3 = xa_a64_c4(sym("sub-i"), len_2, len_2, 64, __th_2);
+        let __th_4 = xa_a64_c2(sym("b"), concat(p, "4"), __th_3);
+        let __th_5 = xa_a64_c2(sym("lbl"), concat(p, "1"), __th_4);
+        let __th_6 = xa_a64_c3(sym("cmp-i"), len_2, 16, __th_5);
+        let __th_7 = xa_a64_c3(sym("bcond"), "lo", concat(p, "r"), __th_6);
+        let __th_8 = xa_a64_c4(sym("ldr-q"), 0, ptr, 0, __th_7);
+        let __th_9 = xa_a64_c4(sym("add-i"), ptr, ptr, 16, __th_8);
+        xa_a64_c4(sym("sub-i"), len_2, len_2, 16, __th_9)
     };
     let a2 = {
         let __th_1 = xa_a64ae_hash1(a1);
-        let __th_2 = cons(vec![sym("b"), concat(p, "1")], __th_1);
-        let __th_3 = cons(vec![sym("lbl"), concat(p, "r")], __th_2);
-        cons(vec![sym("cbz"), len_2, concat(p, "d")], __th_3)
+        let __th_2 = xa_a64_c2(sym("b"), concat(p, "1"), __th_1);
+        let __th_3 = xa_a64_c2(sym("lbl"), concat(p, "r"), __th_2);
+        xa_a64_c3(sym("cbz"), len_2, concat(p, "d"), __th_3)
     };
     cons(
         vec![sym("lbl"), concat(p, "d")],
@@ -285,8 +311,8 @@ fn xa_a64ae_hash_buf(acc: Val, p: Val, ptr: Val, len_2: Val) -> Val {
 // local
 fn xa_a64ae_ctr_next(acc: Val, b: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("v-add"), sym("s4"), 9, 9, 10], __th_1);
-    cons(vec![sym("v-rev32"), b, 9], __th_2)
+    let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 9, 9, 10, __th_1);
+    xa_a64_c3(sym("v-rev32"), b, 9, __th_2)
 }
 
 /// Load round keys rk[i..nr] from `[base + off + 16*i]` into v(16 + i).
@@ -316,50 +342,50 @@ fn xa_a64ae_store_keys_base(acc: Val, base: Val, off: Val, i: Val, nr: Val) -> V
 fn xa_a64ae_gcm_prologue(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 352], __th_1);
-        let __th_3 = cons(vec![sym("stp-d-off"), 8, 9, 31, 36], __th_2);
-        let __th_4 = cons(vec![sym("stp-d-off"), 10, 11, 31, 38], __th_3);
-        let __th_5 = cons(vec![sym("stp-d-off"), 12, 13, 31, 40], __th_4);
-        let __th_6 = cons(vec![sym("stp-d-off"), 14, 15, 31, 42], __th_5);
-        let __th_7 = cons(vec![sym("mov-rr"), 15, 0], __th_6);
-        let __th_8 = cons(vec![sym("movz"), 9, 135, 0], __th_7);
-        let __th_9 = cons(vec![sym("v-dup-gpr"), sym("d2"), 15, 9], __th_8);
-        let __th_10 = cons(vec![sym("ldr-x"), 11, 15, 88], __th_9);
-        let __th_11 = cons(vec![sym("ldr-x"), 12, 15, 96], __th_10);
-        let __th_12 = cons(vec![sym("cmp-i"), 12, 2], __th_11);
-        cons(vec![sym("bcond"), "ne", concat(p, "_kexp")], __th_12)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 352, __th_1);
+        let __th_3 = xa_a64_c5(sym("stp-d-off"), 8, 9, 31, 36, __th_2);
+        let __th_4 = xa_a64_c5(sym("stp-d-off"), 10, 11, 31, 38, __th_3);
+        let __th_5 = xa_a64_c5(sym("stp-d-off"), 12, 13, 31, 40, __th_4);
+        let __th_6 = xa_a64_c5(sym("stp-d-off"), 14, 15, 31, 42, __th_5);
+        let __th_7 = xa_a64_c3(sym("mov-rr"), 15, 0, __th_6);
+        let __th_8 = xa_a64_c4(sym("movz"), 9, 135, 0, __th_7);
+        let __th_9 = xa_a64_c4(sym("v-dup-gpr"), sym("d2"), 15, 9, __th_8);
+        let __th_10 = xa_a64_c4(sym("ldr-x"), 11, 15, 88, __th_9);
+        let __th_11 = xa_a64_c4(sym("ldr-x"), 12, 15, 96, __th_10);
+        let __th_12 = xa_a64_c3(sym("cmp-i"), 12, 2, __th_11);
+        xa_a64_c3(sym("bcond"), "ne", concat(p, "_kexp"), __th_12)
     };
     let a1 = {
         let __th_1 = xa_a64ae_load_keys_base(a0, 11, 64, 0, nr);
-        let __th_2 = cons(vec![sym("ldr-q"), 11, 11, 304], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 12, 11, 320], __th_2);
-        let __th_4 = cons(vec![sym("ldr-q"), 13, 11, 336], __th_3);
-        let __th_5 = cons(vec![sym("ldr-q"), 14, 11, 352], __th_4);
-        let __th_6 = cons(vec![sym("b"), concat(p, "_kdone")], __th_5);
-        let __th_7 = cons(vec![sym("lbl"), concat(p, "_kexp")], __th_6);
-        cons(vec![sym("ldr-x"), 11, 15, 0], __th_7)
+        let __th_2 = xa_a64_c4(sym("ldr-q"), 11, 11, 304, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 12, 11, 320, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-q"), 13, 11, 336, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-q"), 14, 11, 352, __th_4);
+        let __th_6 = xa_a64_c2(sym("b"), concat(p, "_kdone"), __th_5);
+        let __th_7 = xa_a64_c2(sym("lbl"), concat(p, "_kexp"), __th_6);
+        xa_a64_c4(sym("ldr-x"), 11, 15, 0, __th_7)
     };
     let a2 = {
         let __th_1 = xa_a64ae_enc1(cons(vec![sym("v-movi0"), 0], xa_a64ae_expand(a1, nr)), 0, nr);
-        let __th_2 = cons(vec![sym("v-rbit"), 11, 0], __th_1);
-        cons(vec![sym("v-mov"), 0, 11], __th_2)
+        let __th_2 = xa_a64_c3(sym("v-rbit"), 11, 0, __th_1);
+        xa_a64_c3(sym("v-mov"), 0, 11, __th_2)
     };
     let a3 = xa_a64ae_reduce(xa_a64ae_mul(a2, 0, 11, true), 12);
     let a4 = xa_a64ae_reduce(xa_a64ae_mul(cons(vec![sym("v-mov"), 0, 12], a3), 0, 11, true), 13);
     let a5 = {
         let __th_1 = xa_a64ae_reduce(xa_a64ae_mul(cons(vec![sym("v-mov"), 0, 13], a4), 0, 11, true), 14);
-        let __th_2 = cons(vec![sym("ldr-x"), 11, 15, 88], __th_1);
-        let __th_3 = cons(vec![sym("ldr-x"), 12, 15, 96], __th_2);
-        let __th_4 = cons(vec![sym("cmp-i"), 12, 1], __th_3);
-        cons(vec![sym("bcond"), "ne", concat(p, "_kdone")], __th_4)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 11, 15, 88, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 12, 15, 96, __th_2);
+        let __th_4 = xa_a64_c3(sym("cmp-i"), 12, 1, __th_3);
+        xa_a64_c3(sym("bcond"), "ne", concat(p, "_kdone"), __th_4)
     };
     let a6 = {
         let __th_1 = xa_a64ae_store_keys_base(a5, 11, 64, 0, nr);
-        let __th_2 = cons(vec![sym("str-q"), 11, 11, 304], __th_1);
-        let __th_3 = cons(vec![sym("str-q"), 12, 11, 320], __th_2);
-        let __th_4 = cons(vec![sym("str-q"), 13, 11, 336], __th_3);
-        let __th_5 = cons(vec![sym("str-q"), 14, 11, 352], __th_4);
-        cons(vec![sym("lbl"), concat(p, "_kdone")], __th_5)
+        let __th_2 = xa_a64_c4(sym("str-q"), 11, 11, 304, __th_1);
+        let __th_3 = xa_a64_c4(sym("str-q"), 12, 11, 320, __th_2);
+        let __th_4 = xa_a64_c4(sym("str-q"), 13, 11, 336, __th_3);
+        let __th_5 = xa_a64_c4(sym("str-q"), 14, 11, 352, __th_4);
+        xa_a64_c2(sym("lbl"), concat(p, "_kdone"), __th_5)
     };
     a6
 }
@@ -370,33 +396,33 @@ fn xa_a64ae_gcm_prologue(acc: Val, nr: Val, p: Val) -> Val {
 fn xa_a64ae_gcm_j0(acc: Val, p: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("ldr-x"), 2, 15, 8], __th_1);
-        let __th_3 = cons(vec![sym("ldr-x"), 3, 15, 80], __th_2);
-        let __th_4 = cons(vec![sym("cmp-i"), 3, 12], __th_3);
-        let __th_5 = cons(vec![sym("bcond"), "ne", concat(p, "_j0_iv")], __th_4);
-        let __th_6 = cons(vec![sym("ldr-x"), 10, 2, 0], __th_5);
-        let __th_7 = cons(vec![sym("ldr-w"), 11, 2, 8], __th_6);
-        let __th_8 = cons(vec![sym("str-x"), 10, 31, 240], __th_7);
-        let __th_9 = cons(vec![sym("str-w"), 11, 31, 248], __th_8);
-        let __th_10 = cons(vec![sym("movz"), 12, 256, 1], __th_9);
-        let __th_11 = cons(vec![sym("str-w"), 12, 31, 252], __th_10);
-        let __th_12 = cons(vec![sym("ldr-q"), 9, 31, 240], __th_11);
-        let __th_13 = cons(vec![sym("b"), concat(p, "_j0_done")], __th_12);
-        let __th_14 = cons(vec![sym("lbl"), concat(p, "_j0_iv")], __th_13);
-        cons(vec![sym("v-movi0"), 8], __th_14)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 2, 15, 8, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 3, 15, 80, __th_2);
+        let __th_4 = xa_a64_c3(sym("cmp-i"), 3, 12, __th_3);
+        let __th_5 = xa_a64_c3(sym("bcond"), "ne", concat(p, "_j0_iv"), __th_4);
+        let __th_6 = xa_a64_c4(sym("ldr-x"), 10, 2, 0, __th_5);
+        let __th_7 = xa_a64_c4(sym("ldr-w"), 11, 2, 8, __th_6);
+        let __th_8 = xa_a64_c4(sym("str-x"), 10, 31, 240, __th_7);
+        let __th_9 = xa_a64_c4(sym("str-w"), 11, 31, 248, __th_8);
+        let __th_10 = xa_a64_c4(sym("movz"), 12, 256, 1, __th_9);
+        let __th_11 = xa_a64_c4(sym("str-w"), 12, 31, 252, __th_10);
+        let __th_12 = xa_a64_c4(sym("ldr-q"), 9, 31, 240, __th_11);
+        let __th_13 = xa_a64_c2(sym("b"), concat(p, "_j0_done"), __th_12);
+        let __th_14 = xa_a64_c2(sym("lbl"), concat(p, "_j0_iv"), __th_13);
+        xa_a64_c2(sym("v-movi0"), 8, __th_14)
     };
     let a1 = {
         let __th_1 = xa_a64ae_hash_buf(a0, concat(p, "_iv"), 2, 3);
-        let __th_2 = cons(vec![sym("str-x"), 31, 31, 240], __th_1);
-        let __th_3 = cons(vec![sym("ldr-x"), 14, 15, 80], __th_2);
-        let __th_4 = cons(vec![sym("ubfm"), 14, 14, 61, 60], __th_3);
-        let __th_5 = cons(vec![sym("rev"), 14, 14], __th_4);
-        let __th_6 = cons(vec![sym("str-x"), 14, 31, 248], __th_5);
-        cons(vec![sym("ldr-q"), 0, 31, 240], __th_6)
+        let __th_2 = xa_a64_c4(sym("str-x"), 31, 31, 240, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 14, 15, 80, __th_2);
+        let __th_4 = xa_a64_c5(sym("ubfm"), 14, 14, 61, 60, __th_3);
+        let __th_5 = xa_a64_c3(sym("rev"), 14, 14, __th_4);
+        let __th_6 = xa_a64_c4(sym("str-x"), 14, 31, 248, __th_5);
+        xa_a64_c4(sym("ldr-q"), 0, 31, 240, __th_6)
     };
     let __th_1 = xa_a64ae_hash1(a1);
-    let __th_2 = cons(vec![sym("v-rbit"), 9, 8], __th_1);
-    cons(vec![sym("lbl"), concat(p, "_j0_done")], __th_2)
+    let __th_2 = xa_a64_c3(sym("v-rbit"), 9, 8, __th_1);
+    xa_a64_c2(sym("lbl"), concat(p, "_j0_done"), __th_2)
 }
 
 /// Emit GCM setup: J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
@@ -405,19 +431,19 @@ fn xa_a64ae_gcm_j0(acc: Val, p: Val) -> Val {
 fn xa_a64ae_gcm_setup(acc: Val, nr: Val, p: Val) -> Val {
     let a4 = cons(vec![sym("v-mov"), 0, 9], xa_a64ae_gcm_j0(acc, p));
     let __th_1 = xa_a64ae_enc1(a4, 0, nr);
-    let __th_2 = cons(vec![sym("str-q"), 0, 31, 256], __th_1);
-    let __th_3 = cons(vec![sym("v-rev32"), 9, 9], __th_2);
-    let __th_4 = cons(vec![sym("v-movi0"), 10], __th_3);
-    let __th_5 = cons(vec![sym("movz"), 12, 1, 0], __th_4);
-    let __th_6 = cons(vec![sym("v-ins-s"), 10, 12, 3], __th_5);
-    let __th_7 = cons(vec![sym("v-movi0"), 8], __th_6);
-    let __th_8 = cons(vec![sym("ldr-x"), 3, 15, 16], __th_7);
-    let __th_9 = cons(vec![sym("ldr-x"), 4, 15, 24], __th_8);
-    let __th_10 = cons(vec![sym("ldr-x"), 5, 15, 32], __th_9);
-    let __th_11 = cons(vec![sym("ldr-x"), 6, 15, 40], __th_10);
-    let __th_12 = cons(vec![sym("ldr-x"), 7, 15, 48], __th_11);
-    let __th_13 = cons(vec![sym("ldr-x"), 8, 15, 56], __th_12);
-    cons(vec![sym("ldr-x"), 9, 15, 64], __th_13)
+    let __th_2 = xa_a64_c4(sym("str-q"), 0, 31, 256, __th_1);
+    let __th_3 = xa_a64_c3(sym("v-rev32"), 9, 9, __th_2);
+    let __th_4 = xa_a64_c2(sym("v-movi0"), 10, __th_3);
+    let __th_5 = xa_a64_c4(sym("movz"), 12, 1, 0, __th_4);
+    let __th_6 = xa_a64_c4(sym("v-ins-s"), 10, 12, 3, __th_5);
+    let __th_7 = xa_a64_c2(sym("v-movi0"), 8, __th_6);
+    let __th_8 = xa_a64_c4(sym("ldr-x"), 3, 15, 16, __th_7);
+    let __th_9 = xa_a64_c4(sym("ldr-x"), 4, 15, 24, __th_8);
+    let __th_10 = xa_a64_c4(sym("ldr-x"), 5, 15, 32, __th_9);
+    let __th_11 = xa_a64_c4(sym("ldr-x"), 6, 15, 40, __th_10);
+    let __th_12 = xa_a64_c4(sym("ldr-x"), 7, 15, 48, __th_11);
+    let __th_13 = xa_a64_c4(sym("ldr-x"), 8, 15, 56, __th_12);
+    xa_a64_c4(sym("ldr-x"), 9, 15, 64, __th_13)
 }
 
 /// Emit the next batch of CTR blocks in v0..v3, then load all input before storing any output.
@@ -434,18 +460,18 @@ fn xa_a64ae_ctr4_blocks(acc: Val, b: Val) -> Val {
 // local
 fn xa_a64ae_ctr4_store(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("ldr-q"), 4, 10, 0], __th_1);
-    let __th_3 = cons(vec![sym("ldr-q"), 5, 10, 16], __th_2);
-    let __th_4 = cons(vec![sym("ldr-q"), 6, 10, 32], __th_3);
-    let __th_5 = cons(vec![sym("ldr-q"), 7, 10, 48], __th_4);
-    let __th_6 = cons(vec![sym("v-eor"), 0, 0, 4], __th_5);
-    let __th_7 = cons(vec![sym("v-eor"), 1, 1, 5], __th_6);
-    let __th_8 = cons(vec![sym("v-eor"), 2, 2, 6], __th_7);
-    let __th_9 = cons(vec![sym("v-eor"), 3, 3, 7], __th_8);
-    let __th_10 = cons(vec![sym("str-q"), 0, 12, 0], __th_9);
-    let __th_11 = cons(vec![sym("str-q"), 1, 12, 16], __th_10);
-    let __th_12 = cons(vec![sym("str-q"), 2, 12, 32], __th_11);
-    cons(vec![sym("str-q"), 3, 12, 48], __th_12)
+    let __th_2 = xa_a64_c4(sym("ldr-q"), 4, 10, 0, __th_1);
+    let __th_3 = xa_a64_c4(sym("ldr-q"), 5, 10, 16, __th_2);
+    let __th_4 = xa_a64_c4(sym("ldr-q"), 6, 10, 32, __th_3);
+    let __th_5 = xa_a64_c4(sym("ldr-q"), 7, 10, 48, __th_4);
+    let __th_6 = xa_a64_c4(sym("v-eor"), 0, 0, 4, __th_5);
+    let __th_7 = xa_a64_c4(sym("v-eor"), 1, 1, 5, __th_6);
+    let __th_8 = xa_a64_c4(sym("v-eor"), 2, 2, 6, __th_7);
+    let __th_9 = xa_a64_c4(sym("v-eor"), 3, 3, 7, __th_8);
+    let __th_10 = xa_a64_c4(sym("str-q"), 0, 12, 0, __th_9);
+    let __th_11 = xa_a64_c4(sym("str-q"), 1, 12, 16, __th_10);
+    let __th_12 = xa_a64_c4(sym("str-q"), 2, 12, 32, __th_11);
+    xa_a64_c4(sym("str-q"), 3, 12, 48, __th_12)
 }
 
 /// Pipeline AES for the next batch with GHASH of the preceding batch (seal only). x13 is the pending output
@@ -454,33 +480,33 @@ fn xa_a64ae_ctr4_store(acc: Val) -> Val {
 fn xa_a64ae_gcm_ctr4(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("lbl"), concat(p, "_ctr")], __th_1);
-        let __th_3 = cons(vec![sym("mov-rr"), 10, 5], __th_2);
-        let __th_4 = cons(vec![sym("mov-rr"), 11, 6], __th_3);
-        let __th_5 = cons(vec![sym("mov-rr"), 12, 7], __th_4);
-        let __th_6 = cons(vec![sym("movz"), 13, 0, 0], __th_5);
-        let __th_7 = cons(vec![sym("lbl"), concat(p, "_b4")], __th_6);
-        let __th_8 = cons(vec![sym("cmp-i"), 11, 64], __th_7);
-        cons(vec![sym("bcond"), "lo", concat(p, "_drain")], __th_8)
+        let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "_ctr"), __th_1);
+        let __th_3 = xa_a64_c3(sym("mov-rr"), 10, 5, __th_2);
+        let __th_4 = xa_a64_c3(sym("mov-rr"), 11, 6, __th_3);
+        let __th_5 = xa_a64_c3(sym("mov-rr"), 12, 7, __th_4);
+        let __th_6 = xa_a64_c4(sym("movz"), 13, 0, 0, __th_5);
+        let __th_7 = xa_a64_c2(sym("lbl"), concat(p, "_b4"), __th_6);
+        let __th_8 = xa_a64_c3(sym("cmp-i"), 11, 64, __th_7);
+        xa_a64_c3(sym("bcond"), "lo", concat(p, "_drain"), __th_8)
     };
     let a1 = cons(vec![sym("cbnz"), 13, concat(p, "_stitched")], xa_a64ae_ctr4_blocks(a0, 0));
     let a2 = {
         let __th_1 = xa_a64ae_enc4(a1, 0, 5, nr);
-        let __th_2 = cons(vec![sym("b"), concat(p, "_aes_rest")], __th_1);
-        cons(vec![sym("lbl"), concat(p, "_stitched")], __th_2)
+        let __th_2 = xa_a64_c2(sym("b"), concat(p, "_aes_rest"), __th_1);
+        xa_a64_c2(sym("lbl"), concat(p, "_stitched"), __th_2)
     };
     let a3 = cons(vec![sym("lbl"), concat(p, "_aes_rest")], xa_a64ae_hash4(a2, 13, 0, nr));
     let a4 = {
         let __th_1 = xa_a64ae_ctr4_store(xa_a64ae_enc4(a3, 5, nr, nr));
-        let __th_2 = cons(vec![sym("cbnz"), 9, concat(p, "_next4")], __th_1);
-        let __th_3 = cons(vec![sym("mov-rr"), 13, 12], __th_2);
-        let __th_4 = cons(vec![sym("lbl"), concat(p, "_next4")], __th_3);
-        let __th_5 = cons(vec![sym("add-i"), 10, 10, 64], __th_4);
-        let __th_6 = cons(vec![sym("add-i"), 12, 12, 64], __th_5);
-        let __th_7 = cons(vec![sym("sub-i"), 11, 11, 64], __th_6);
-        let __th_8 = cons(vec![sym("b"), concat(p, "_b4")], __th_7);
-        let __th_9 = cons(vec![sym("lbl"), concat(p, "_drain")], __th_8);
-        cons(vec![sym("cbz"), 13, concat(p, "_b1")], __th_9)
+        let __th_2 = xa_a64_c3(sym("cbnz"), 9, concat(p, "_next4"), __th_1);
+        let __th_3 = xa_a64_c3(sym("mov-rr"), 13, 12, __th_2);
+        let __th_4 = xa_a64_c2(sym("lbl"), concat(p, "_next4"), __th_3);
+        let __th_5 = xa_a64_c4(sym("add-i"), 10, 10, 64, __th_4);
+        let __th_6 = xa_a64_c4(sym("add-i"), 12, 12, 64, __th_5);
+        let __th_7 = xa_a64_c4(sym("sub-i"), 11, 11, 64, __th_6);
+        let __th_8 = xa_a64_c2(sym("b"), concat(p, "_b4"), __th_7);
+        let __th_9 = xa_a64_c2(sym("lbl"), concat(p, "_drain"), __th_8);
+        xa_a64_c3(sym("cbz"), 13, concat(p, "_b1"), __th_9)
     };
     xa_a64ae_hash4(a4, 13, 0, 0)
 }
@@ -490,19 +516,19 @@ fn xa_a64ae_gcm_ctr4(acc: Val, nr: Val, p: Val) -> Val {
 fn xa_a64ae_gcm_ctr_bulk(acc: Val, nr: Val, p: Val) -> Val {
     let a3 = {
         let __th_1 = xa_a64ae_gcm_ctr4(acc, nr, p);
-        let __th_2 = cons(vec![sym("lbl"), concat(p, "_b1")], __th_1);
-        let __th_3 = cons(vec![sym("cmp-i"), 11, 16], __th_2);
-        cons(vec![sym("bcond"), "lo", concat(p, "_rem")], __th_3)
+        let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "_b1"), __th_1);
+        let __th_3 = xa_a64_c3(sym("cmp-i"), 11, 16, __th_2);
+        xa_a64_c3(sym("bcond"), "lo", concat(p, "_rem"), __th_3)
     };
     let a4 = {
         let __th_1 = xa_a64ae_enc1(xa_a64ae_ctr_next(a3, 0), 0, nr);
-        let __th_2 = cons(vec![sym("ldr-q"), 4, 10, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-eor"), 0, 0, 4], __th_2);
-        let __th_4 = cons(vec![sym("str-q"), 0, 12, 0], __th_3);
-        let __th_5 = cons(vec![sym("add-i"), 10, 10, 16], __th_4);
-        let __th_6 = cons(vec![sym("add-i"), 12, 12, 16], __th_5);
-        let __th_7 = cons(vec![sym("sub-i"), 11, 11, 16], __th_6);
-        cons(vec![sym("cbnz"), 9, concat(p, "_b1")], __th_7)
+        let __th_2 = xa_a64_c4(sym("ldr-q"), 4, 10, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), 0, 0, 4, __th_2);
+        let __th_4 = xa_a64_c4(sym("str-q"), 0, 12, 0, __th_3);
+        let __th_5 = xa_a64_c4(sym("add-i"), 10, 10, 16, __th_4);
+        let __th_6 = xa_a64_c4(sym("add-i"), 12, 12, 16, __th_5);
+        let __th_7 = xa_a64_c4(sym("sub-i"), 11, 11, 16, __th_6);
+        xa_a64_c3(sym("cbnz"), 9, concat(p, "_b1"), __th_7)
     };
     cons(vec![sym("b"), concat(p, "_b1")], xa_a64ae_hash1(a4))
 }
@@ -514,50 +540,50 @@ fn xa_a64ae_gcm_ctr_bulk(acc: Val, nr: Val, p: Val) -> Val {
 fn xa_a64ae_gcm_ctr_tail(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("lbl"), concat(p, "_rem")], __th_1);
-        let __th_3 = cons(vec![sym("cbnz"), 11, concat(p, "_hasrem")], __th_2);
-        let __th_4 = cons(vec![sym("cbnz"), 9, concat(p, "_pdone")], __th_3);
-        let __th_5 = cons(vec![sym("ldr-x"), 13, 15, 104], __th_4);
-        let __th_6 = cons(vec![sym("cbz"), 13, concat(p, "_pdone")], __th_5);
-        cons(vec![sym("lbl"), concat(p, "_hasrem")], __th_6)
+        let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "_rem"), __th_1);
+        let __th_3 = xa_a64_c3(sym("cbnz"), 11, concat(p, "_hasrem"), __th_2);
+        let __th_4 = xa_a64_c3(sym("cbnz"), 9, concat(p, "_pdone"), __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-x"), 13, 15, 104, __th_4);
+        let __th_6 = xa_a64_c3(sym("cbz"), 13, concat(p, "_pdone"), __th_5);
+        xa_a64_c2(sym("lbl"), concat(p, "_hasrem"), __th_6)
     };
     let a1 = {
         let __th_1 = xa_a64ae_enc1(xa_a64ae_ctr_next(a0, 0), 0, nr);
-        let __th_2 = cons(vec![sym("str-q"), 0, 31, 240], __th_1);
-        let __th_3 = cons(vec![sym("str-x"), 31, 31, 272], __th_2);
-        let __th_4 = cons(vec![sym("str-x"), 31, 31, 280], __th_3);
-        let __th_5 = cons(vec![sym("movz"), 16, 240, 0], __th_4);
-        let __th_6 = cons(vec![sym("sub-i"), 10, 10, 240], __th_5);
-        let __th_7 = cons(vec![sym("sub-i"), 12, 12, 240], __th_6);
-        let __th_8 = cons(vec![sym("add-i"), 11, 11, 240], __th_7);
-        let __th_9 = cons(vec![sym("cmp-r"), 16, 11], __th_8);
-        let __th_10 = cons(vec![sym("bcond"), "hs", concat(p, "_rtrl")], __th_9);
-        let __th_11 = cons(vec![sym("lbl"), concat(p, "_rlp")], __th_10);
-        let __th_12 = cons(vec![sym("ldr-rb"), 13, 10, 16, 0], __th_11);
-        let __th_13 = cons(vec![sym("ldr-rb"), 14, 31, 16, 0], __th_12);
-        let __th_14 = cons(vec![sym("eor-r"), 13, 13, 14], __th_13);
-        let __th_15 = cons(vec![sym("str-rb"), 13, 12, 16, 0], __th_14);
-        let __th_16 = cons(vec![sym("add-i"), 17, 16, 32], __th_15);
-        let __th_17 = cons(vec![sym("str-rb"), 13, 31, 17, 0], __th_16);
-        let __th_18 = cons(vec![sym("add-i"), 16, 16, 1], __th_17);
-        let __th_19 = cons(vec![sym("cmp-r"), 16, 11], __th_18);
-        let __th_20 = cons(vec![sym("bcond"), "lo", concat(p, "_rlp")], __th_19);
-        let __th_21 = cons(vec![sym("lbl"), concat(p, "_rtrl")], __th_20);
-        let __th_22 = cons(vec![sym("cbnz"), 9, concat(p, "_ok")], __th_21);
-        let __th_23 = cons(vec![sym("ldr-x"), 13, 15, 104], __th_22);
-        let __th_24 = cons(vec![sym("cbz"), 13, concat(p, "_rhash")], __th_23);
-        let __th_25 = cons(vec![sym("ubfm"), 13, 13, 0, 7], __th_24);
-        let __th_26 = cons(vec![sym("ldr-rb"), 14, 31, 16, 0], __th_25);
-        let __th_27 = cons(vec![sym("eor-r"), 13, 13, 14], __th_26);
-        let __th_28 = cons(vec![sym("str-rb"), 13, 12, 16, 0], __th_27);
-        let __th_29 = cons(vec![sym("add-i"), 17, 16, 32], __th_28);
-        let __th_30 = cons(vec![sym("str-rb"), 13, 31, 17, 0], __th_29);
-        let __th_31 = cons(vec![sym("lbl"), concat(p, "_rhash")], __th_30);
-        cons(vec![sym("ldr-q"), 0, 31, 272], __th_31)
+        let __th_2 = xa_a64_c4(sym("str-q"), 0, 31, 240, __th_1);
+        let __th_3 = xa_a64_c4(sym("str-x"), 31, 31, 272, __th_2);
+        let __th_4 = xa_a64_c4(sym("str-x"), 31, 31, 280, __th_3);
+        let __th_5 = xa_a64_c4(sym("movz"), 16, 240, 0, __th_4);
+        let __th_6 = xa_a64_c4(sym("sub-i"), 10, 10, 240, __th_5);
+        let __th_7 = xa_a64_c4(sym("sub-i"), 12, 12, 240, __th_6);
+        let __th_8 = xa_a64_c4(sym("add-i"), 11, 11, 240, __th_7);
+        let __th_9 = xa_a64_c3(sym("cmp-r"), 16, 11, __th_8);
+        let __th_10 = xa_a64_c3(sym("bcond"), "hs", concat(p, "_rtrl"), __th_9);
+        let __th_11 = xa_a64_c2(sym("lbl"), concat(p, "_rlp"), __th_10);
+        let __th_12 = xa_a64_c5(sym("ldr-rb"), 13, 10, 16, 0, __th_11);
+        let __th_13 = xa_a64_c5(sym("ldr-rb"), 14, 31, 16, 0, __th_12);
+        let __th_14 = xa_a64_c4(sym("eor-r"), 13, 13, 14, __th_13);
+        let __th_15 = xa_a64_c5(sym("str-rb"), 13, 12, 16, 0, __th_14);
+        let __th_16 = xa_a64_c4(sym("add-i"), 17, 16, 32, __th_15);
+        let __th_17 = xa_a64_c5(sym("str-rb"), 13, 31, 17, 0, __th_16);
+        let __th_18 = xa_a64_c4(sym("add-i"), 16, 16, 1, __th_17);
+        let __th_19 = xa_a64_c3(sym("cmp-r"), 16, 11, __th_18);
+        let __th_20 = xa_a64_c3(sym("bcond"), "lo", concat(p, "_rlp"), __th_19);
+        let __th_21 = xa_a64_c2(sym("lbl"), concat(p, "_rtrl"), __th_20);
+        let __th_22 = xa_a64_c3(sym("cbnz"), 9, concat(p, "_ok"), __th_21);
+        let __th_23 = xa_a64_c4(sym("ldr-x"), 13, 15, 104, __th_22);
+        let __th_24 = xa_a64_c3(sym("cbz"), 13, concat(p, "_rhash"), __th_23);
+        let __th_25 = xa_a64_c5(sym("ubfm"), 13, 13, 0, 7, __th_24);
+        let __th_26 = xa_a64_c5(sym("ldr-rb"), 14, 31, 16, 0, __th_25);
+        let __th_27 = xa_a64_c4(sym("eor-r"), 13, 13, 14, __th_26);
+        let __th_28 = xa_a64_c5(sym("str-rb"), 13, 12, 16, 0, __th_27);
+        let __th_29 = xa_a64_c4(sym("add-i"), 17, 16, 32, __th_28);
+        let __th_30 = xa_a64_c5(sym("str-rb"), 13, 31, 17, 0, __th_29);
+        let __th_31 = xa_a64_c2(sym("lbl"), concat(p, "_rhash"), __th_30);
+        xa_a64_c4(sym("ldr-q"), 0, 31, 272, __th_31)
     };
     let __th_1 = xa_a64ae_hash1(a1);
-    let __th_2 = cons(vec![sym("lbl"), concat(p, "_pdone")], __th_1);
-    cons(vec![sym("cbnz"), 9, concat(p, "_ok")], __th_2)
+    let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "_pdone"), __th_1);
+    xa_a64_c3(sym("cbnz"), 9, concat(p, "_ok"), __th_2)
 }
 
 /// Emit tag computation, seal store / open constant-time compare, and the common epilogue. Erase all 32 vector
@@ -566,52 +592,52 @@ fn xa_a64ae_gcm_ctr_tail(acc: Val, nr: Val, p: Val) -> Val {
 fn xa_a64ae_gcm_final(acc: Val, p: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("lbl"), concat(p, "_len")], __th_1);
-        let __th_3 = cons(vec![sym("ldr-x"), 13, 15, 24], __th_2);
-        let __th_4 = cons(vec![sym("ldr-x"), 14, 15, 40], __th_3);
-        let __th_5 = cons(vec![sym("cbnz"), 9, concat(p, "_len_nt")], __th_4);
-        let __th_6 = cons(vec![sym("ldr-x"), 16, 15, 104], __th_5);
-        let __th_7 = cons(vec![sym("cbz"), 16, concat(p, "_len_nt")], __th_6);
-        let __th_8 = cons(vec![sym("add-i"), 14, 14, 1], __th_7);
-        let __th_9 = cons(vec![sym("lbl"), concat(p, "_len_nt")], __th_8);
-        let __th_10 = cons(vec![sym("ubfm"), 13, 13, 61, 60], __th_9);
-        let __th_11 = cons(vec![sym("ubfm"), 14, 14, 61, 60], __th_10);
-        let __th_12 = cons(vec![sym("rev"), 13, 13], __th_11);
-        let __th_13 = cons(vec![sym("rev"), 14, 14], __th_12);
-        let __th_14 = cons(vec![sym("str-x"), 13, 31, 240], __th_13);
-        let __th_15 = cons(vec![sym("str-x"), 14, 31, 248], __th_14);
-        cons(vec![sym("ldr-q"), 0, 31, 240], __th_15)
+        let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "_len"), __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 13, 15, 24, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 14, 15, 40, __th_3);
+        let __th_5 = xa_a64_c3(sym("cbnz"), 9, concat(p, "_len_nt"), __th_4);
+        let __th_6 = xa_a64_c4(sym("ldr-x"), 16, 15, 104, __th_5);
+        let __th_7 = xa_a64_c3(sym("cbz"), 16, concat(p, "_len_nt"), __th_6);
+        let __th_8 = xa_a64_c4(sym("add-i"), 14, 14, 1, __th_7);
+        let __th_9 = xa_a64_c2(sym("lbl"), concat(p, "_len_nt"), __th_8);
+        let __th_10 = xa_a64_c5(sym("ubfm"), 13, 13, 61, 60, __th_9);
+        let __th_11 = xa_a64_c5(sym("ubfm"), 14, 14, 61, 60, __th_10);
+        let __th_12 = xa_a64_c3(sym("rev"), 13, 13, __th_11);
+        let __th_13 = xa_a64_c3(sym("rev"), 14, 14, __th_12);
+        let __th_14 = xa_a64_c4(sym("str-x"), 13, 31, 240, __th_13);
+        let __th_15 = xa_a64_c4(sym("str-x"), 14, 31, 248, __th_14);
+        xa_a64_c4(sym("ldr-q"), 0, 31, 240, __th_15)
     };
     let __th_1 = xa_a64ae_hash1(a0);
-    let __th_2 = cons(vec![sym("v-rbit"), 0, 8], __th_1);
-    let __th_3 = cons(vec![sym("ldr-q"), 1, 31, 256], __th_2);
-    let __th_4 = cons(vec![sym("v-eor"), 0, 0, 1], __th_3);
-    let __th_5 = cons(vec![sym("cbz"), 9, concat(p, "_st")], __th_4);
-    let __th_6 = cons(vec![sym("ldr-q"), 1, 8, 0], __th_5);
-    let __th_7 = cons(vec![sym("v-eor"), 0, 0, 1], __th_6);
-    let __th_8 = cons(vec![sym("v-umov-d"), 13, 0, 0], __th_7);
-    let __th_9 = cons(vec![sym("v-umov-d"), 14, 0, 1], __th_8);
-    let __th_10 = cons(vec![sym("orr-r"), 13, 13, 14], __th_9);
-    let __th_11 = cons(vec![sym("cbz"), 13, concat(p, "_ctr")], __th_10);
-    let __th_12 = cons(vec![sym("movz"), 0, 0, 0], __th_11);
-    let __th_13 = cons(vec![sym("b"), concat(p, "_ret")], __th_12);
-    let __th_14 = cons(vec![sym("lbl"), concat(p, "_st")], __th_13);
-    let __th_15 = cons(vec![sym("str-q"), 0, 8, 0], __th_14);
-    let __th_16 = cons(vec![sym("lbl"), concat(p, "_ok")], __th_15);
-    let __th_17 = cons(vec![sym("movz"), 0, 1, 0], __th_16);
-    let __th_18 = cons(vec![sym("lbl"), concat(p, "_ret")], __th_17);
+    let __th_2 = xa_a64_c3(sym("v-rbit"), 0, 8, __th_1);
+    let __th_3 = xa_a64_c4(sym("ldr-q"), 1, 31, 256, __th_2);
+    let __th_4 = xa_a64_c4(sym("v-eor"), 0, 0, 1, __th_3);
+    let __th_5 = xa_a64_c3(sym("cbz"), 9, concat(p, "_st"), __th_4);
+    let __th_6 = xa_a64_c4(sym("ldr-q"), 1, 8, 0, __th_5);
+    let __th_7 = xa_a64_c4(sym("v-eor"), 0, 0, 1, __th_6);
+    let __th_8 = xa_a64_c4(sym("v-umov-d"), 13, 0, 0, __th_7);
+    let __th_9 = xa_a64_c4(sym("v-umov-d"), 14, 0, 1, __th_8);
+    let __th_10 = xa_a64_c4(sym("orr-r"), 13, 13, 14, __th_9);
+    let __th_11 = xa_a64_c3(sym("cbz"), 13, concat(p, "_ctr"), __th_10);
+    let __th_12 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_11);
+    let __th_13 = xa_a64_c2(sym("b"), concat(p, "_ret"), __th_12);
+    let __th_14 = xa_a64_c2(sym("lbl"), concat(p, "_st"), __th_13);
+    let __th_15 = xa_a64_c4(sym("str-q"), 0, 8, 0, __th_14);
+    let __th_16 = xa_a64_c2(sym("lbl"), concat(p, "_ok"), __th_15);
+    let __th_17 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_16);
+    let __th_18 = xa_a64_c2(sym("lbl"), concat(p, "_ret"), __th_17);
     let __th_19 = xa_a64ae_wipe_all_vregs(__th_18);
-    let __th_20 = cons(vec![sym("ldp-d-off"), 8, 9, 31, 36], __th_19);
-    let __th_21 = cons(vec![sym("ldp-d-off"), 10, 11, 31, 38], __th_20);
-    let __th_22 = cons(vec![sym("ldp-d-off"), 12, 13, 31, 40], __th_21);
-    let __th_23 = cons(vec![sym("ldp-d-off"), 14, 15, 31, 42], __th_22);
+    let __th_20 = xa_a64_c5(sym("ldp-d-off"), 8, 9, 31, 36, __th_19);
+    let __th_21 = xa_a64_c5(sym("ldp-d-off"), 10, 11, 31, 38, __th_20);
+    let __th_22 = xa_a64_c5(sym("ldp-d-off"), 12, 13, 31, 40, __th_21);
+    let __th_23 = xa_a64_c5(sym("ldp-d-off"), 14, 15, 31, 42, __th_22);
     let __th_24 = xa_a64ae_wipe_gcm_frame(__th_23);
-    let __th_25 = cons(vec![sym("movz"), 1, 0, 0], __th_24);
-    let __th_26 = cons(vec![sym("movz"), 13, 0, 0], __th_25);
-    let __th_27 = cons(vec![sym("movz"), 14, 0, 0], __th_26);
-    let __th_28 = cons(vec![sym("movz"), 17, 0, 0], __th_27);
-    let __th_29 = cons(vec![sym("add-i"), 31, 31, 352], __th_28);
-    cons(vec![sym("ret")], __th_29)
+    let __th_25 = xa_a64_c4(sym("movz"), 1, 0, 0, __th_24);
+    let __th_26 = xa_a64_c4(sym("movz"), 13, 0, 0, __th_25);
+    let __th_27 = xa_a64_c4(sym("movz"), 14, 0, 0, __th_26);
+    let __th_28 = xa_a64_c4(sym("movz"), 17, 0, 0, __th_27);
+    let __th_29 = xa_a64_c4(sym("add-i"), 31, 31, 352, __th_28);
+    xa_a64_c1(sym("ret"), __th_29)
 }
 
 /// Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
@@ -622,8 +648,8 @@ fn xa_a64ae_gcm_ir(lbl: Val, nr: Val, p: Val) -> Val {
     let a1 = cons(vec![sym("cbz"), 9, concat(p, "_ctr")], xa_a64ae_hash_buf(a0, concat(p, "_aad"), 3, 4));
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("mov-rr"), 10, 5], __th_1);
-        cons(vec![sym("mov-rr"), 11, 6], __th_2)
+        let __th_2 = xa_a64_c3(sym("mov-rr"), 10, 5, __th_1);
+        xa_a64_c3(sym("mov-rr"), 11, 6, __th_2)
     };
     let a3 = cons(vec![sym("b"), concat(p, "_len")], xa_a64ae_hash_buf(a2, concat(p, "_auth"), 10, 11));
     let a4 = xa_a64ae_gcm_ctr_tail(xa_a64ae_gcm_ctr_bulk(a3, nr, p), nr, p);
@@ -707,15 +733,15 @@ fn xa_a64ae_zero_gprs(regs: Val, acc: Val) -> Val {
 fn xa_a64ae_dec1_loop(acc: Val, b: Val, r: Val) -> Val {
     if (r == 1) {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-aesimc"), 7, 17], __th_1);
-        let __th_3 = cons(vec![sym("v-aesd"), b, 7], __th_2);
-        cons(vec![sym("v-eor"), b, b, 16], __th_3)
+        let __th_2 = xa_a64_c3(sym("v-aesimc"), 7, 17, __th_1);
+        let __th_3 = xa_a64_c3(sym("v-aesd"), b, 7, __th_2);
+        xa_a64_c4(sym("v-eor"), b, b, 16, __th_3)
     } else {
         xa_a64ae_dec1_loop({
             let __th_1 = acc;
-            let __th_2 = cons(vec![sym("v-aesimc"), 7, (16 + r)], __th_1);
-            let __th_3 = cons(vec![sym("v-aesd"), b, 7], __th_2);
-            cons(vec![sym("v-aesimc"), b, b], __th_3)
+            let __th_2 = xa_a64_c3(sym("v-aesimc"), 7, (16 + r), __th_1);
+            let __th_3 = xa_a64_c3(sym("v-aesd"), b, 7, __th_2);
+            xa_a64_c3(sym("v-aesimc"), b, b, __th_3)
         }, b, (r - 1))
     }
 }
@@ -725,8 +751,8 @@ fn xa_a64ae_dec1_loop(acc: Val, b: Val, r: Val) -> Val {
 fn xa_a64ae_dec1(acc: Val, b: Val, nr: Val) -> Val {
     xa_a64ae_dec1_loop({
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-aesd"), b, (16 + nr)], __th_1);
-        cons(vec![sym("v-aesimc"), b, b], __th_2)
+        let __th_2 = xa_a64_c3(sym("v-aesd"), b, (16 + nr), __th_1);
+        xa_a64_c3(sym("v-aesimc"), b, b, __th_2)
     }, b, (nr - 1))
 }
 
@@ -735,53 +761,53 @@ fn xa_a64ae_dec1(acc: Val, b: Val, nr: Val) -> Val {
 fn xa_a64ae_ecb_gen_ir(lbl: Val) -> Val {
     let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 240], __th_1);
-        let __th_3 = cons(vec![sym("mov-rr"), 15, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldr-x"), 11, 15, 0], __th_3);
-        let __th_5 = cons(vec![sym("ldr-x"), 14, 15, 24], __th_4);
-        let __th_6 = cons(vec![sym("cmp-i"), 14, 14], __th_5);
-        cons(vec![sym("bcond"), "eq", ".La_aecb_256"], __th_6)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 240, __th_1);
+        let __th_3 = xa_a64_c3(sym("mov-rr"), 15, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 11, 15, 0, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-x"), 14, 15, 24, __th_4);
+        let __th_6 = xa_a64_c3(sym("cmp-i"), 14, 14, __th_5);
+        xa_a64_c3(sym("bcond"), "eq", ".La_aecb_256", __th_6)
     };
     let a1 = {
         let __th_1 = xa_a64ae_expand(a0, 10);
-        let __th_2 = cons(vec![sym("ldr-x"), 12, 15, 8], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 0, 12, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldr-x"), 14, 15, 32], __th_3);
-        cons(vec![sym("cbnz"), 14, ".La_aecb_128d"], __th_4)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 15, 8, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 14, 15, 32, __th_3);
+        xa_a64_c3(sym("cbnz"), 14, ".La_aecb_128d", __th_4)
     };
     let a2 = {
         let __th_1 = xa_a64ae_enc1(a1, 0, 10);
-        let __th_2 = cons(vec![sym("b"), ".La_aecb_st"], __th_1);
-        cons(vec![sym("lbl"), ".La_aecb_128d"], __th_2)
+        let __th_2 = xa_a64_c2(sym("b"), ".La_aecb_st", __th_1);
+        xa_a64_c2(sym("lbl"), ".La_aecb_128d", __th_2)
     };
     let a3 = {
         let __th_1 = xa_a64ae_dec1(a2, 0, 10);
-        let __th_2 = cons(vec![sym("b"), ".La_aecb_st"], __th_1);
-        cons(vec![sym("lbl"), ".La_aecb_256"], __th_2)
+        let __th_2 = xa_a64_c2(sym("b"), ".La_aecb_st", __th_1);
+        xa_a64_c2(sym("lbl"), ".La_aecb_256", __th_2)
     };
     let a4 = {
         let __th_1 = xa_a64ae_expand(a3, 14);
-        let __th_2 = cons(vec![sym("ldr-x"), 12, 15, 8], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 0, 12, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldr-x"), 14, 15, 32], __th_3);
-        cons(vec![sym("cbnz"), 14, ".La_aecb_256d"], __th_4)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 15, 8, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 14, 15, 32, __th_3);
+        xa_a64_c3(sym("cbnz"), 14, ".La_aecb_256d", __th_4)
     };
     let a5 = {
         let __th_1 = xa_a64ae_enc1(a4, 0, 14);
-        let __th_2 = cons(vec![sym("b"), ".La_aecb_st"], __th_1);
-        cons(vec![sym("lbl"), ".La_aecb_256d"], __th_2)
+        let __th_2 = xa_a64_c2(sym("b"), ".La_aecb_st", __th_1);
+        xa_a64_c2(sym("lbl"), ".La_aecb_256d", __th_2)
     };
     reverse(
         {
             let __th_1 = xa_a64ae_dec1(a5, 0, 14);
-            let __th_2 = cons(vec![sym("lbl"), ".La_aecb_st"], __th_1);
-            let __th_3 = cons(vec![sym("ldr-x"), 13, 15, 16], __th_2);
-            let __th_4 = cons(vec![sym("str-q"), 0, 13, 0], __th_3);
+            let __th_2 = xa_a64_c2(sym("lbl"), ".La_aecb_st", __th_1);
+            let __th_3 = xa_a64_c4(sym("ldr-x"), 13, 15, 16, __th_2);
+            let __th_4 = xa_a64_c4(sym("str-q"), 0, 13, 0, __th_3);
             let __th_5 = xa_a64ae_wipe_tail(240, __th_4);
             let __th_6 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 5, 6, 7, 8, 9], __th_5);
-            let __th_7 = cons(vec![sym("add-i"), 31, 31, 240], __th_6);
-            let __th_8 = cons(vec![sym("movz"), 0, 0, 0], __th_7);
-            cons(vec![sym("ret")], __th_8)
+            let __th_7 = xa_a64_c4(sym("add-i"), 31, 31, 240, __th_6);
+            let __th_8 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_7);
+            xa_a64_c1(sym("ret"), __th_8)
         }
     )
 }
@@ -791,35 +817,35 @@ fn xa_a64ae_ecb_gen_ir(lbl: Val) -> Val {
 fn xa_a64ae_cbcmac_ir(lbl: Val) -> Val {
     let a0 = xa_a64ae_expand({
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 176], __th_1);
-        let __th_3 = cons(vec![sym("mov-rr"), 15, 0], __th_2);
-        cons(vec![sym("ldr-x"), 11, 15, 0], __th_3)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 176, __th_1);
+        let __th_3 = xa_a64_c3(sym("mov-rr"), 15, 0, __th_2);
+        xa_a64_c4(sym("ldr-x"), 11, 15, 0, __th_3)
     }, 10);
     let a1 = {
         let __th_1 = a0;
-        let __th_2 = cons(vec![sym("ldr-x"), 12, 15, 8], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 0, 12, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldr-x"), 12, 15, 16], __th_3);
-        let __th_5 = cons(vec![sym("ldr-x"), 13, 15, 24], __th_4);
-        let __th_6 = cons(vec![sym("lbl"), ".La_cm_lp"], __th_5);
-        let __th_7 = cons(vec![sym("cbz"), 13, ".La_cm_dn"], __th_6);
-        let __th_8 = cons(vec![sym("ldr-q"), 1, 12, 0], __th_7);
-        cons(vec![sym("v-eor"), 0, 0, 1], __th_8)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 15, 8, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 12, 15, 16, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-x"), 13, 15, 24, __th_4);
+        let __th_6 = xa_a64_c2(sym("lbl"), ".La_cm_lp", __th_5);
+        let __th_7 = xa_a64_c3(sym("cbz"), 13, ".La_cm_dn", __th_6);
+        let __th_8 = xa_a64_c4(sym("ldr-q"), 1, 12, 0, __th_7);
+        xa_a64_c4(sym("v-eor"), 0, 0, 1, __th_8)
     };
     reverse(
         {
             let __th_1 = xa_a64ae_enc1(a1, 0, 10);
-            let __th_2 = cons(vec![sym("add-i"), 12, 12, 16], __th_1);
-            let __th_3 = cons(vec![sym("sub-i"), 13, 13, 1], __th_2);
-            let __th_4 = cons(vec![sym("b"), ".La_cm_lp"], __th_3);
-            let __th_5 = cons(vec![sym("lbl"), ".La_cm_dn"], __th_4);
-            let __th_6 = cons(vec![sym("ldr-x"), 13, 15, 32], __th_5);
-            let __th_7 = cons(vec![sym("str-q"), 0, 13, 0], __th_6);
+            let __th_2 = xa_a64_c4(sym("add-i"), 12, 12, 16, __th_1);
+            let __th_3 = xa_a64_c4(sym("sub-i"), 13, 13, 1, __th_2);
+            let __th_4 = xa_a64_c2(sym("b"), ".La_cm_lp", __th_3);
+            let __th_5 = xa_a64_c2(sym("lbl"), ".La_cm_dn", __th_4);
+            let __th_6 = xa_a64_c4(sym("ldr-x"), 13, 15, 32, __th_5);
+            let __th_7 = xa_a64_c4(sym("str-q"), 0, 13, 0, __th_6);
             let __th_8 = xa_a64ae_wipe_tail(176, __th_7);
             let __th_9 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 9], __th_8);
-            let __th_10 = cons(vec![sym("add-i"), 31, 31, 176], __th_9);
-            let __th_11 = cons(vec![sym("movz"), 0, 0, 0], __th_10);
-            cons(vec![sym("ret")], __th_11)
+            let __th_10 = xa_a64_c4(sym("add-i"), 31, 31, 176, __th_9);
+            let __th_11 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_10);
+            xa_a64_c1(sym("ret"), __th_11)
         }
     )
 }
@@ -829,80 +855,80 @@ fn xa_a64ae_cbcmac_ir(lbl: Val) -> Val {
 fn xa_a64ae_ctr_ir(lbl: Val) -> Val {
     let a0 = xa_a64ae_expand({
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 192], __th_1);
-        let __th_3 = cons(vec![sym("mov-rr"), 15, 0], __th_2);
-        cons(vec![sym("ldr-x"), 11, 15, 0], __th_3)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 192, __th_1);
+        let __th_3 = xa_a64_c3(sym("mov-rr"), 15, 0, __th_2);
+        xa_a64_c4(sym("ldr-x"), 11, 15, 0, __th_3)
     }, 10);
     let a1 = {
         let __th_1 = a0;
-        let __th_2 = cons(vec![sym("ldr-x"), 12, 15, 8], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 27, 12, 0], __th_2);
-        let __th_4 = cons(vec![sym("v-rev32"), 27, 27], __th_3);
-        let __th_5 = cons(vec![sym("v-movi0"), 28], __th_4);
-        let __th_6 = cons(vec![sym("movz"), 12, 1, 0], __th_5);
-        let __th_7 = cons(vec![sym("v-ins-s"), 28, 12, 3], __th_6);
-        let __th_8 = cons(vec![sym("ldr-x"), 10, 15, 16], __th_7);
-        let __th_9 = cons(vec![sym("ldr-x"), 11, 15, 24], __th_8);
-        let __th_10 = cons(vec![sym("ldr-x"), 12, 15, 32], __th_9);
-        let __th_11 = cons(vec![sym("lbl"), ".La_ctr_b4"], __th_10);
-        let __th_12 = cons(vec![sym("cmp-i"), 11, 64], __th_11);
-        let __th_13 = cons(vec![sym("bcond"), "lo", ".La_ctr_b1"], __th_12);
-        let __th_14 = cons(vec![sym("v-rev32"), 0, 27], __th_13);
-        let __th_15 = cons(vec![sym("v-add"), sym("s4"), 27, 27, 28], __th_14);
-        let __th_16 = cons(vec![sym("v-rev32"), 1, 27], __th_15);
-        let __th_17 = cons(vec![sym("v-add"), sym("s4"), 27, 27, 28], __th_16);
-        let __th_18 = cons(vec![sym("v-rev32"), 2, 27], __th_17);
-        let __th_19 = cons(vec![sym("v-add"), sym("s4"), 27, 27, 28], __th_18);
-        let __th_20 = cons(vec![sym("v-rev32"), 3, 27], __th_19);
-        cons(vec![sym("v-add"), sym("s4"), 27, 27, 28], __th_20)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 15, 8, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 27, 12, 0, __th_2);
+        let __th_4 = xa_a64_c3(sym("v-rev32"), 27, 27, __th_3);
+        let __th_5 = xa_a64_c2(sym("v-movi0"), 28, __th_4);
+        let __th_6 = xa_a64_c4(sym("movz"), 12, 1, 0, __th_5);
+        let __th_7 = xa_a64_c4(sym("v-ins-s"), 28, 12, 3, __th_6);
+        let __th_8 = xa_a64_c4(sym("ldr-x"), 10, 15, 16, __th_7);
+        let __th_9 = xa_a64_c4(sym("ldr-x"), 11, 15, 24, __th_8);
+        let __th_10 = xa_a64_c4(sym("ldr-x"), 12, 15, 32, __th_9);
+        let __th_11 = xa_a64_c2(sym("lbl"), ".La_ctr_b4", __th_10);
+        let __th_12 = xa_a64_c3(sym("cmp-i"), 11, 64, __th_11);
+        let __th_13 = xa_a64_c3(sym("bcond"), "lo", ".La_ctr_b1", __th_12);
+        let __th_14 = xa_a64_c3(sym("v-rev32"), 0, 27, __th_13);
+        let __th_15 = xa_a64_c5(sym("v-add"), sym("s4"), 27, 27, 28, __th_14);
+        let __th_16 = xa_a64_c3(sym("v-rev32"), 1, 27, __th_15);
+        let __th_17 = xa_a64_c5(sym("v-add"), sym("s4"), 27, 27, 28, __th_16);
+        let __th_18 = xa_a64_c3(sym("v-rev32"), 2, 27, __th_17);
+        let __th_19 = xa_a64_c5(sym("v-add"), sym("s4"), 27, 27, 28, __th_18);
+        let __th_20 = xa_a64_c3(sym("v-rev32"), 3, 27, __th_19);
+        xa_a64_c5(sym("v-add"), sym("s4"), 27, 27, 28, __th_20)
     };
     let a2 = {
         let __th_1 = xa_a64ae_ctr4_store(xa_a64ae_enc4(a1, 0, 10, 10));
-        let __th_2 = cons(vec![sym("add-i"), 10, 10, 64], __th_1);
-        let __th_3 = cons(vec![sym("add-i"), 12, 12, 64], __th_2);
-        let __th_4 = cons(vec![sym("sub-i"), 11, 11, 64], __th_3);
-        let __th_5 = cons(vec![sym("b"), ".La_ctr_b4"], __th_4);
-        let __th_6 = cons(vec![sym("lbl"), ".La_ctr_b1"], __th_5);
-        let __th_7 = cons(vec![sym("cmp-i"), 11, 16], __th_6);
-        let __th_8 = cons(vec![sym("bcond"), "lo", ".La_ctr_rem"], __th_7);
-        let __th_9 = cons(vec![sym("v-rev32"), 0, 27], __th_8);
-        cons(vec![sym("v-add"), sym("s4"), 27, 27, 28], __th_9)
+        let __th_2 = xa_a64_c4(sym("add-i"), 10, 10, 64, __th_1);
+        let __th_3 = xa_a64_c4(sym("add-i"), 12, 12, 64, __th_2);
+        let __th_4 = xa_a64_c4(sym("sub-i"), 11, 11, 64, __th_3);
+        let __th_5 = xa_a64_c2(sym("b"), ".La_ctr_b4", __th_4);
+        let __th_6 = xa_a64_c2(sym("lbl"), ".La_ctr_b1", __th_5);
+        let __th_7 = xa_a64_c3(sym("cmp-i"), 11, 16, __th_6);
+        let __th_8 = xa_a64_c3(sym("bcond"), "lo", ".La_ctr_rem", __th_7);
+        let __th_9 = xa_a64_c3(sym("v-rev32"), 0, 27, __th_8);
+        xa_a64_c5(sym("v-add"), sym("s4"), 27, 27, 28, __th_9)
     };
     let a3 = {
         let __th_1 = xa_a64ae_enc1(a2, 0, 10);
-        let __th_2 = cons(vec![sym("ldr-q"), 4, 10, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-eor"), 0, 0, 4], __th_2);
-        let __th_4 = cons(vec![sym("str-q"), 0, 12, 0], __th_3);
-        let __th_5 = cons(vec![sym("add-i"), 10, 10, 16], __th_4);
-        let __th_6 = cons(vec![sym("add-i"), 12, 12, 16], __th_5);
-        let __th_7 = cons(vec![sym("sub-i"), 11, 11, 16], __th_6);
-        let __th_8 = cons(vec![sym("b"), ".La_ctr_b1"], __th_7);
-        let __th_9 = cons(vec![sym("lbl"), ".La_ctr_rem"], __th_8);
-        let __th_10 = cons(vec![sym("cbz"), 11, ".La_ctr_dn"], __th_9);
-        cons(vec![sym("v-rev32"), 0, 27], __th_10)
+        let __th_2 = xa_a64_c4(sym("ldr-q"), 4, 10, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), 0, 0, 4, __th_2);
+        let __th_4 = xa_a64_c4(sym("str-q"), 0, 12, 0, __th_3);
+        let __th_5 = xa_a64_c4(sym("add-i"), 10, 10, 16, __th_4);
+        let __th_6 = xa_a64_c4(sym("add-i"), 12, 12, 16, __th_5);
+        let __th_7 = xa_a64_c4(sym("sub-i"), 11, 11, 16, __th_6);
+        let __th_8 = xa_a64_c2(sym("b"), ".La_ctr_b1", __th_7);
+        let __th_9 = xa_a64_c2(sym("lbl"), ".La_ctr_rem", __th_8);
+        let __th_10 = xa_a64_c3(sym("cbz"), 11, ".La_ctr_dn", __th_9);
+        xa_a64_c3(sym("v-rev32"), 0, 27, __th_10)
     };
     reverse(
         {
             let __th_1 = xa_a64ae_enc1(a3, 0, 10);
-            let __th_2 = cons(vec![sym("str-q"), 0, 31, 176], __th_1);
-            let __th_3 = cons(vec![sym("movz"), 16, 176, 0], __th_2);
-            let __th_4 = cons(vec![sym("sub-i"), 10, 10, 176], __th_3);
-            let __th_5 = cons(vec![sym("sub-i"), 12, 12, 176], __th_4);
-            let __th_6 = cons(vec![sym("add-i"), 11, 11, 176], __th_5);
-            let __th_7 = cons(vec![sym("lbl"), ".La_ctr_rlp"], __th_6);
-            let __th_8 = cons(vec![sym("ldr-rb"), 13, 10, 16, 0], __th_7);
-            let __th_9 = cons(vec![sym("ldr-rb"), 14, 31, 16, 0], __th_8);
-            let __th_10 = cons(vec![sym("eor-r"), 13, 13, 14], __th_9);
-            let __th_11 = cons(vec![sym("str-rb"), 13, 12, 16, 0], __th_10);
-            let __th_12 = cons(vec![sym("add-i"), 16, 16, 1], __th_11);
-            let __th_13 = cons(vec![sym("cmp-r"), 16, 11], __th_12);
-            let __th_14 = cons(vec![sym("bcond"), "lo", ".La_ctr_rlp"], __th_13);
-            let __th_15 = cons(vec![sym("lbl"), ".La_ctr_dn"], __th_14);
+            let __th_2 = xa_a64_c4(sym("str-q"), 0, 31, 176, __th_1);
+            let __th_3 = xa_a64_c4(sym("movz"), 16, 176, 0, __th_2);
+            let __th_4 = xa_a64_c4(sym("sub-i"), 10, 10, 176, __th_3);
+            let __th_5 = xa_a64_c4(sym("sub-i"), 12, 12, 176, __th_4);
+            let __th_6 = xa_a64_c4(sym("add-i"), 11, 11, 176, __th_5);
+            let __th_7 = xa_a64_c2(sym("lbl"), ".La_ctr_rlp", __th_6);
+            let __th_8 = xa_a64_c5(sym("ldr-rb"), 13, 10, 16, 0, __th_7);
+            let __th_9 = xa_a64_c5(sym("ldr-rb"), 14, 31, 16, 0, __th_8);
+            let __th_10 = xa_a64_c4(sym("eor-r"), 13, 13, 14, __th_9);
+            let __th_11 = xa_a64_c5(sym("str-rb"), 13, 12, 16, 0, __th_10);
+            let __th_12 = xa_a64_c4(sym("add-i"), 16, 16, 1, __th_11);
+            let __th_13 = xa_a64_c3(sym("cmp-r"), 16, 11, __th_12);
+            let __th_14 = xa_a64_c3(sym("bcond"), "lo", ".La_ctr_rlp", __th_13);
+            let __th_15 = xa_a64_c2(sym("lbl"), ".La_ctr_dn", __th_14);
             let __th_16 = xa_a64ae_wipe_tail(192, __th_15);
             let __th_17 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 9, 13, 14], __th_16);
-            let __th_18 = cons(vec![sym("add-i"), 31, 31, 192], __th_17);
-            let __th_19 = cons(vec![sym("movz"), 0, 0, 0], __th_18);
-            cons(vec![sym("ret")], __th_19)
+            let __th_18 = xa_a64_c4(sym("add-i"), 31, 31, 192, __th_17);
+            let __th_19 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_18);
+            xa_a64_c1(sym("ret"), __th_19)
         }
     )
 }
@@ -912,23 +938,23 @@ fn xa_a64ae_ctr_ir(lbl: Val) -> Val {
 fn xa_a64ae_ecb_ir(lbl: Val) -> Val {
     let a0 = xa_a64ae_expand({
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 176], __th_1);
-        cons(vec![sym("ldr-x"), 11, 0, 0], __th_2)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 176, __th_1);
+        xa_a64_c4(sym("ldr-x"), 11, 0, 0, __th_2)
     }, 10);
     reverse(
         {
             let __th_1 = xa_a64ae_enc1({
                 let __th_1 = a0;
-                let __th_2 = cons(vec![sym("ldr-x"), 12, 0, 8], __th_1);
-                cons(vec![sym("ldr-q"), 0, 12, 0], __th_2)
+                let __th_2 = xa_a64_c4(sym("ldr-x"), 12, 0, 8, __th_1);
+                xa_a64_c4(sym("ldr-q"), 0, 12, 0, __th_2)
             }, 0, 10);
-            let __th_2 = cons(vec![sym("ldr-x"), 13, 0, 16], __th_1);
-            let __th_3 = cons(vec![sym("str-q"), 0, 13, 0], __th_2);
+            let __th_2 = xa_a64_c4(sym("ldr-x"), 13, 0, 16, __th_1);
+            let __th_3 = xa_a64_c4(sym("str-q"), 0, 13, 0, __th_2);
             let __th_4 = xa_a64ae_wipe_tail(176, __th_3);
             let __th_5 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 9], __th_4);
-            let __th_6 = cons(vec![sym("add-i"), 31, 31, 176], __th_5);
-            let __th_7 = cons(vec![sym("movz"), 0, 0, 0], __th_6);
-            cons(vec![sym("ret")], __th_7)
+            let __th_6 = xa_a64_c4(sym("add-i"), 31, 31, 176, __th_5);
+            let __th_7 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_6);
+            xa_a64_c1(sym("ret"), __th_7)
         }
     )
 }
@@ -960,9 +986,9 @@ fn xa_a64cc_rot(acc: Val, x: Val, t: Val, n: Val) -> Val {
         cons(vec![sym("v-rev32-h"), x, x], acc)
     } else {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-shl-s4"), t, x, n], __th_1);
-        let __th_3 = cons(vec![sym("v-sri-s4"), t, x, (32 - n)], __th_2);
-        cons(vec![sym("v-mov"), x, t], __th_3)
+        let __th_2 = xa_a64_c4(sym("v-shl-s4"), t, x, n, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-sri-s4"), t, x, (32 - n), __th_2);
+        xa_a64_c3(sym("v-mov"), x, t, __th_3)
     }
 }
 
@@ -1022,8 +1048,8 @@ fn xa_a64cc_dround(acc: Val) -> Val {
 // local
 fn xa_a64cc_splat(acc: Val, off: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("v-dup-gpr"), sym("s4"), 16, 9], __th_1);
-    cons(vec![sym("str-q"), 16, 31, off], __th_2)
+    let __th_2 = xa_a64_c4(sym("v-dup-gpr"), sym("s4"), 16, 9, __th_1);
+    xa_a64_c4(sym("str-q"), 16, 31, off, __th_2)
 }
 
 /// Emit the splats of the 32-bit words at `[base + 4 i]`, i = 0.., into frame slots from `off`.
@@ -1053,15 +1079,15 @@ fn xa_a64cc_setup(acc: Val) -> Val {
     let a1 = xa_a64cc_splat_words(cons(vec![sym("ldr-x"), 10, 15, 0], a0), 10, 0, 8, 64);
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("movz"), 9, 0, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-dup-gpr"), sym("s4"), 16, 9], __th_2);
-        let __th_4 = cons(vec![sym("movz"), 10, 1, 0], __th_3);
-        let __th_5 = cons(vec![sym("v-ins-s"), 16, 10, 1], __th_4);
-        let __th_6 = cons(vec![sym("movz"), 10, 2, 0], __th_5);
-        let __th_7 = cons(vec![sym("v-ins-s"), 16, 10, 2], __th_6);
-        let __th_8 = cons(vec![sym("movz"), 10, 3, 0], __th_7);
-        let __th_9 = cons(vec![sym("v-ins-s"), 16, 10, 3], __th_8);
-        cons(vec![sym("str-q"), 16, 31, 192], __th_9)
+        let __th_2 = xa_a64_c4(sym("movz"), 9, 0, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-dup-gpr"), sym("s4"), 16, 9, __th_2);
+        let __th_4 = xa_a64_c4(sym("movz"), 10, 1, 0, __th_3);
+        let __th_5 = xa_a64_c4(sym("v-ins-s"), 16, 10, 1, __th_4);
+        let __th_6 = xa_a64_c4(sym("movz"), 10, 2, 0, __th_5);
+        let __th_7 = xa_a64_c4(sym("v-ins-s"), 16, 10, 2, __th_6);
+        let __th_8 = xa_a64_c4(sym("movz"), 10, 3, 0, __th_7);
+        let __th_9 = xa_a64_c4(sym("v-ins-s"), 16, 10, 3, __th_8);
+        xa_a64_c4(sym("str-q"), 16, 31, 192, __th_9)
     };
     xa_a64cc_splat_words(cons(vec![sym("ldr-x"), 10, 15, 8], a2), 10, 0, 3, 208)
 }
@@ -1075,9 +1101,9 @@ fn xa_a64cc_words(acc: Val, i: Val, add: Val) -> Val {
         xa_a64cc_words(if al_truthy(&(add)) {
             {
                 let __th_1 = acc;
-                let __th_2 = cons(vec![sym("ldp-q-off"), 16, 17, 31, i], __th_1);
-                let __th_3 = cons(vec![sym("v-add"), sym("s4"), i, i, 16], __th_2);
-                cons(vec![sym("v-add"), sym("s4"), (i + 1), (i + 1), 17], __th_3)
+                let __th_2 = xa_a64_c5(sym("ldp-q-off"), 16, 17, 31, i, __th_1);
+                let __th_3 = xa_a64_c5(sym("v-add"), sym("s4"), i, i, 16, __th_2);
+                xa_a64_c5(sym("v-add"), sym("s4"), (i + 1), (i + 1), 17, __th_3)
             }
         } else {
             cons(vec![sym("ldp-q-off"), i, (i + 1), 31, i], acc)
@@ -1091,18 +1117,18 @@ fn xa_a64cc_out_group(acc: Val, g: Val) -> Val {
     let w = (4 * g);
     let off = (256 + (16 * g));
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("v-zip1-s4"), 16, w, (w + 1)], __th_1);
-    let __th_3 = cons(vec![sym("v-zip2-s4"), 17, w, (w + 1)], __th_2);
-    let __th_4 = cons(vec![sym("v-zip1-s4"), 18, (w + 2), (w + 3)], __th_3);
-    let __th_5 = cons(vec![sym("v-zip2-s4"), 19, (w + 2), (w + 3)], __th_4);
-    let __th_6 = cons(vec![sym("v-zip1-d"), 20, 16, 18], __th_5);
-    let __th_7 = cons(vec![sym("v-zip2-d"), 21, 16, 18], __th_6);
-    let __th_8 = cons(vec![sym("v-zip1-d"), 22, 17, 19], __th_7);
-    let __th_9 = cons(vec![sym("v-zip2-d"), 23, 17, 19], __th_8);
-    let __th_10 = cons(vec![sym("str-q"), 20, 31, off], __th_9);
-    let __th_11 = cons(vec![sym("str-q"), 21, 31, (off + 64)], __th_10);
-    let __th_12 = cons(vec![sym("str-q"), 22, 31, (off + 128)], __th_11);
-    cons(vec![sym("str-q"), 23, 31, (off + 192)], __th_12)
+    let __th_2 = xa_a64_c4(sym("v-zip1-s4"), 16, w, (w + 1), __th_1);
+    let __th_3 = xa_a64_c4(sym("v-zip2-s4"), 17, w, (w + 1), __th_2);
+    let __th_4 = xa_a64_c4(sym("v-zip1-s4"), 18, (w + 2), (w + 3), __th_3);
+    let __th_5 = xa_a64_c4(sym("v-zip2-s4"), 19, (w + 2), (w + 3), __th_4);
+    let __th_6 = xa_a64_c4(sym("v-zip1-d"), 20, 16, 18, __th_5);
+    let __th_7 = xa_a64_c4(sym("v-zip2-d"), 21, 16, 18, __th_6);
+    let __th_8 = xa_a64_c4(sym("v-zip1-d"), 22, 17, 19, __th_7);
+    let __th_9 = xa_a64_c4(sym("v-zip2-d"), 23, 17, 19, __th_8);
+    let __th_10 = xa_a64_c4(sym("str-q"), 20, 31, off, __th_9);
+    let __th_11 = xa_a64_c4(sym("str-q"), 21, 31, (off + 64), __th_10);
+    let __th_12 = xa_a64_c4(sym("str-q"), 22, 31, (off + 128), __th_11);
+    xa_a64_c4(sym("str-q"), 23, 31, (off + 192), __th_12)
 }
 
 /// Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
@@ -1112,30 +1138,30 @@ fn xa_a64cc_batch(acc: Val, p: Val) -> Val {
     let a0 = xa_a64cc_words(cons(vec![sym("lbl"), concat(p, "_batch")], acc), 0, None);
     let a1 = xa_a64cc_dround({
         let __th_1 = a0;
-        let __th_2 = cons(vec![sym("movz"), 14, 10, 0], __th_1);
-        cons(vec![sym("lbl"), concat(p, "_round")], __th_2)
+        let __th_2 = xa_a64_c4(sym("movz"), 14, 10, 0, __th_1);
+        xa_a64_c2(sym("lbl"), concat(p, "_round"), __th_2)
     });
     let a2 = xa_a64cc_words({
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("sub-i"), 14, 14, 1], __th_1);
-        cons(vec![sym("cbnz"), 14, concat(p, "_round")], __th_2)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 14, 14, 1, __th_1);
+        xa_a64_c3(sym("cbnz"), 14, concat(p, "_round"), __th_2)
     }, 0, true);
     let a3 = {
         let __th_1 = xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(a2, 0), 1), 2), 3);
-        let __th_2 = cons(vec![sym("movz"), 14, 4, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-dup-gpr"), sym("s4"), 16, 14], __th_2);
-        let __th_4 = cons(vec![sym("ldr-q"), 17, 31, 192], __th_3);
-        let __th_5 = cons(vec![sym("v-add"), sym("s4"), 17, 17, 16], __th_4);
-        let __th_6 = cons(vec![sym("str-q"), 17, 31, 192], __th_5);
-        cons(vec![sym("movz"), 3, 256, 0], __th_6)
+        let __th_2 = xa_a64_c4(sym("movz"), 14, 4, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-dup-gpr"), sym("s4"), 16, 14, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-q"), 17, 31, 192, __th_3);
+        let __th_5 = xa_a64_c5(sym("v-add"), sym("s4"), 17, 17, 16, __th_4);
+        let __th_6 = xa_a64_c4(sym("str-q"), 17, 31, 192, __th_5);
+        xa_a64_c4(sym("movz"), 3, 256, 0, __th_6)
     };
     if (p == ".La_cd") {
         cons(vec![sym("b"), ".La_cd_chunk"], a3)
     } else {
         let __th_1 = a3;
-        let __th_2 = cons(vec![sym("cmp-i"), 4, 3], __th_1);
-        let __th_3 = cons(vec![sym("bcond"), "eq", ".La_cc_otk"], __th_2);
-        cons(vec![sym("b"), ".La_cc_chunk"], __th_3)
+        let __th_2 = xa_a64_c3(sym("cmp-i"), 4, 3, __th_1);
+        let __th_3 = xa_a64_c3(sym("bcond"), "eq", ".La_cc_otk", __th_2);
+        xa_a64_c2(sym("b"), ".La_cc_chunk", __th_3)
     }
 }
 
@@ -1143,21 +1169,21 @@ fn xa_a64cc_batch(acc: Val, p: Val) -> Val {
 // local
 fn xa_a64cc_poly_key(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("lbl"), ".La_cc_otk"], __th_1);
-    let __th_3 = cons(vec![sym("ldr-x"), 6, 31, 272], __th_2);
-    let __th_4 = cons(vec![sym("ldr-x"), 7, 31, 280], __th_3);
-    let __th_5 = cons(vec![sym("str-x"), 6, 31, 528], __th_4);
-    let __th_6 = cons(vec![sym("str-x"), 7, 31, 536], __th_5);
+    let __th_2 = xa_a64_c2(sym("lbl"), ".La_cc_otk", __th_1);
+    let __th_3 = xa_a64_c4(sym("ldr-x"), 6, 31, 272, __th_2);
+    let __th_4 = xa_a64_c4(sym("ldr-x"), 7, 31, 280, __th_3);
+    let __th_5 = xa_a64_c4(sym("str-x"), 6, 31, 528, __th_4);
+    let __th_6 = xa_a64_c4(sym("str-x"), 7, 31, 536, __th_5);
     let __th_7 = xa_be_a64_emit_imm64_onto(16, 1152921487695413247, __th_6);
-    let __th_8 = cons(vec![sym("ldr-x"), 11, 31, 256], __th_7);
-    let __th_9 = cons(vec![sym("ldr-x"), 12, 31, 264], __th_8);
-    let __th_10 = cons(vec![sym("and-r"), 11, 11, 16], __th_9);
-    let __th_11 = cons(vec![sym("and-r"), 12, 12, 16], __th_10);
-    let __th_12 = cons(vec![sym("and-bm"), 12, 12, 62, 61], __th_11);
-    let __th_13 = cons(vec![sym("add-r-lsr"), 13, 12, 12, 2], __th_12);
-    let __th_14 = cons(vec![sym("movz"), 8, 0, 0], __th_13);
-    let __th_15 = cons(vec![sym("movz"), 9, 0, 0], __th_14);
-    cons(vec![sym("movz"), 10, 0, 0], __th_15)
+    let __th_8 = xa_a64_c4(sym("ldr-x"), 11, 31, 256, __th_7);
+    let __th_9 = xa_a64_c4(sym("ldr-x"), 12, 31, 264, __th_8);
+    let __th_10 = xa_a64_c4(sym("and-r"), 11, 11, 16, __th_9);
+    let __th_11 = xa_a64_c4(sym("and-r"), 12, 12, 16, __th_10);
+    let __th_12 = xa_a64_c5(sym("and-bm"), 12, 12, 62, 61, __th_11);
+    let __th_13 = xa_a64_c5(sym("add-r-lsr"), 13, 12, 12, 2, __th_12);
+    let __th_14 = xa_a64_c4(sym("movz"), 8, 0, 0, __th_13);
+    let __th_15 = xa_a64_c4(sym("movz"), 9, 0, 0, __th_14);
+    xa_a64_c4(sym("movz"), 10, 0, 0, __th_15)
 }
 
 /// Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
@@ -1166,37 +1192,37 @@ fn xa_a64cc_poly_key(acc: Val) -> Val {
 // local
 fn xa_a64cc_poly_block(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("lbl"), ".La_cc_poly"], __th_1);
-    let __th_3 = cons(vec![sym("adds-r"), 8, 8, 6], __th_2);
-    let __th_4 = cons(vec![sym("adcs"), 9, 9, 7], __th_3);
-    let __th_5 = cons(vec![sym("adc"), 10, 10, 31], __th_4);
-    let __th_6 = cons(vec![sym("add-i"), 10, 10, 1], __th_5);
-    let __th_7 = cons(vec![sym("mul"), 14, 8, 11], __th_6);
-    let __th_8 = cons(vec![sym("umulh"), 16, 8, 11], __th_7);
-    let __th_9 = cons(vec![sym("mul"), 7, 9, 13], __th_8);
-    let __th_10 = cons(vec![sym("umulh"), 6, 9, 13], __th_9);
-    let __th_11 = cons(vec![sym("adds-r"), 14, 14, 7], __th_10);
-    let __th_12 = cons(vec![sym("adc"), 16, 16, 6], __th_11);
-    let __th_13 = cons(vec![sym("mul"), 7, 8, 12], __th_12);
-    let __th_14 = cons(vec![sym("umulh"), 17, 8, 12], __th_13);
-    let __th_15 = cons(vec![sym("mul"), 6, 9, 11], __th_14);
-    let __th_16 = cons(vec![sym("umulh"), 9, 9, 11], __th_15);
-    let __th_17 = cons(vec![sym("adds-r"), 7, 7, 6], __th_16);
-    let __th_18 = cons(vec![sym("adc"), 17, 17, 9], __th_17);
-    let __th_19 = cons(vec![sym("mul"), 6, 10, 13], __th_18);
-    let __th_20 = cons(vec![sym("adds-r"), 7, 7, 6], __th_19);
-    let __th_21 = cons(vec![sym("adc"), 17, 17, 31], __th_20);
-    let __th_22 = cons(vec![sym("mul"), 6, 10, 11], __th_21);
-    let __th_23 = cons(vec![sym("adds-r"), 9, 16, 7], __th_22);
-    let __th_24 = cons(vec![sym("adc"), 17, 17, 6], __th_23);
-    let __th_25 = cons(vec![sym("ubfm"), 6, 17, 2, 63], __th_24);
-    let __th_26 = cons(vec![sym("and-bm"), 10, 17, 0, 1], __th_25);
-    let __th_27 = cons(vec![sym("add-r-lsl"), 6, 6, 6, 2], __th_26);
-    let __th_28 = cons(vec![sym("adds-r"), 8, 14, 6], __th_27);
-    let __th_29 = cons(vec![sym("adcs"), 9, 9, 31], __th_28);
-    let __th_30 = cons(vec![sym("adc"), 10, 10, 31], __th_29);
-    let __th_31 = cons(vec![sym("cmp-i"), 4, 2], __th_30);
-    cons(vec![sym("bcond"), "ne", ".La_cc_next"], __th_31)
+    let __th_2 = xa_a64_c2(sym("lbl"), ".La_cc_poly", __th_1);
+    let __th_3 = xa_a64_c4(sym("adds-r"), 8, 8, 6, __th_2);
+    let __th_4 = xa_a64_c4(sym("adcs"), 9, 9, 7, __th_3);
+    let __th_5 = xa_a64_c4(sym("adc"), 10, 10, 31, __th_4);
+    let __th_6 = xa_a64_c4(sym("add-i"), 10, 10, 1, __th_5);
+    let __th_7 = xa_a64_c4(sym("mul"), 14, 8, 11, __th_6);
+    let __th_8 = xa_a64_c4(sym("umulh"), 16, 8, 11, __th_7);
+    let __th_9 = xa_a64_c4(sym("mul"), 7, 9, 13, __th_8);
+    let __th_10 = xa_a64_c4(sym("umulh"), 6, 9, 13, __th_9);
+    let __th_11 = xa_a64_c4(sym("adds-r"), 14, 14, 7, __th_10);
+    let __th_12 = xa_a64_c4(sym("adc"), 16, 16, 6, __th_11);
+    let __th_13 = xa_a64_c4(sym("mul"), 7, 8, 12, __th_12);
+    let __th_14 = xa_a64_c4(sym("umulh"), 17, 8, 12, __th_13);
+    let __th_15 = xa_a64_c4(sym("mul"), 6, 9, 11, __th_14);
+    let __th_16 = xa_a64_c4(sym("umulh"), 9, 9, 11, __th_15);
+    let __th_17 = xa_a64_c4(sym("adds-r"), 7, 7, 6, __th_16);
+    let __th_18 = xa_a64_c4(sym("adc"), 17, 17, 9, __th_17);
+    let __th_19 = xa_a64_c4(sym("mul"), 6, 10, 13, __th_18);
+    let __th_20 = xa_a64_c4(sym("adds-r"), 7, 7, 6, __th_19);
+    let __th_21 = xa_a64_c4(sym("adc"), 17, 17, 31, __th_20);
+    let __th_22 = xa_a64_c4(sym("mul"), 6, 10, 11, __th_21);
+    let __th_23 = xa_a64_c4(sym("adds-r"), 9, 16, 7, __th_22);
+    let __th_24 = xa_a64_c4(sym("adc"), 17, 17, 6, __th_23);
+    let __th_25 = xa_a64_c5(sym("ubfm"), 6, 17, 2, 63, __th_24);
+    let __th_26 = xa_a64_c5(sym("and-bm"), 10, 17, 0, 1, __th_25);
+    let __th_27 = xa_a64_c5(sym("add-r-lsl"), 6, 6, 6, 2, __th_26);
+    let __th_28 = xa_a64_c4(sym("adds-r"), 8, 14, 6, __th_27);
+    let __th_29 = xa_a64_c4(sym("adcs"), 9, 9, 31, __th_28);
+    let __th_30 = xa_a64_c4(sym("adc"), 10, 10, 31, __th_29);
+    let __th_31 = xa_a64_c3(sym("cmp-i"), 4, 2, __th_30);
+    xa_a64_c3(sym("bcond"), "ne", ".La_cc_next", __th_31)
 }
 
 /// Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
@@ -1204,62 +1230,62 @@ fn xa_a64cc_poly_block(acc: Val) -> Val {
 // local
 fn xa_a64cc_chunks(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("lbl"), ".La_cc_next"], __th_1);
-    let __th_3 = cons(vec![sym("cbz"), 2, ".La_cc_phase"], __th_2);
-    let __th_4 = cons(vec![sym("cbz"), 4, ".La_cc_chunk"], __th_3);
-    let __th_5 = cons(vec![sym("cmp-i"), 3, 512], __th_4);
-    let __th_6 = cons(vec![sym("bcond"), "hs", ".La_cc_batch"], __th_5);
-    let __th_7 = cons(vec![sym("lbl"), ".La_cc_chunk"], __th_6);
-    let __th_8 = cons(vec![sym("cmp-i"), 2, 16], __th_7);
-    let __th_9 = cons(vec![sym("bcond"), "lo", ".La_cc_tail"], __th_8);
-    let __th_10 = cons(vec![sym("ldr-q"), 24, 0, 0], __th_9);
-    let __th_11 = cons(vec![sym("add-i"), 0, 0, 16], __th_10);
-    let __th_12 = cons(vec![sym("sub-i"), 2, 2, 16], __th_11);
-    let __th_13 = cons(vec![sym("cbz"), 4, ".La_cc_auth"], __th_12);
-    let __th_14 = cons(vec![sym("ubfm"), 17, 3, 0, 8], __th_13);
-    let __th_15 = cons(vec![sym("ldr-rq"), 25, 31, 17, 0], __th_14);
-    let __th_16 = cons(vec![sym("v-eor"), 25, 25, 24], __th_15);
-    let __th_17 = cons(vec![sym("str-q"), 25, 1, 0], __th_16);
-    let __th_18 = cons(vec![sym("add-i"), 1, 1, 16], __th_17);
-    let __th_19 = cons(vec![sym("add-i"), 3, 3, 16], __th_18);
-    let __th_20 = cons(vec![sym("v-mov"), 24, 25], __th_19);
-    let __th_21 = cons(vec![sym("lbl"), ".La_cc_auth"], __th_20);
-    let __th_22 = cons(vec![sym("v-umov-d"), 6, 24, 0], __th_21);
-    let __th_23 = cons(vec![sym("v-umov-d"), 7, 24, 1], __th_22);
-    cons(vec![sym("b"), ".La_cc_poly"], __th_23)
+    let __th_2 = xa_a64_c2(sym("lbl"), ".La_cc_next", __th_1);
+    let __th_3 = xa_a64_c3(sym("cbz"), 2, ".La_cc_phase", __th_2);
+    let __th_4 = xa_a64_c3(sym("cbz"), 4, ".La_cc_chunk", __th_3);
+    let __th_5 = xa_a64_c3(sym("cmp-i"), 3, 512, __th_4);
+    let __th_6 = xa_a64_c3(sym("bcond"), "hs", ".La_cc_batch", __th_5);
+    let __th_7 = xa_a64_c2(sym("lbl"), ".La_cc_chunk", __th_6);
+    let __th_8 = xa_a64_c3(sym("cmp-i"), 2, 16, __th_7);
+    let __th_9 = xa_a64_c3(sym("bcond"), "lo", ".La_cc_tail", __th_8);
+    let __th_10 = xa_a64_c4(sym("ldr-q"), 24, 0, 0, __th_9);
+    let __th_11 = xa_a64_c4(sym("add-i"), 0, 0, 16, __th_10);
+    let __th_12 = xa_a64_c4(sym("sub-i"), 2, 2, 16, __th_11);
+    let __th_13 = xa_a64_c3(sym("cbz"), 4, ".La_cc_auth", __th_12);
+    let __th_14 = xa_a64_c5(sym("ubfm"), 17, 3, 0, 8, __th_13);
+    let __th_15 = xa_a64_c5(sym("ldr-rq"), 25, 31, 17, 0, __th_14);
+    let __th_16 = xa_a64_c4(sym("v-eor"), 25, 25, 24, __th_15);
+    let __th_17 = xa_a64_c4(sym("str-q"), 25, 1, 0, __th_16);
+    let __th_18 = xa_a64_c4(sym("add-i"), 1, 1, 16, __th_17);
+    let __th_19 = xa_a64_c4(sym("add-i"), 3, 3, 16, __th_18);
+    let __th_20 = xa_a64_c3(sym("v-mov"), 24, 25, __th_19);
+    let __th_21 = xa_a64_c2(sym("lbl"), ".La_cc_auth", __th_20);
+    let __th_22 = xa_a64_c4(sym("v-umov-d"), 6, 24, 0, __th_21);
+    let __th_23 = xa_a64_c4(sym("v-umov-d"), 7, 24, 1, __th_22);
+    xa_a64_c2(sym("b"), ".La_cc_poly", __th_23)
 }
 
 /// Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
 // local
 fn xa_a64cc_tail(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("lbl"), ".La_cc_tail"], __th_1);
-    let __th_3 = cons(vec![sym("str-x"), 31, 31, 512], __th_2);
-    let __th_4 = cons(vec![sym("str-x"), 31, 31, 520], __th_3);
-    let __th_5 = cons(vec![sym("movz"), 16, 0, 0], __th_4);
-    let __th_6 = cons(vec![sym("lbl"), ".La_cc_tail_byte"], __th_5);
-    let __th_7 = cons(vec![sym("ldr-rb"), 6, 0, 16, 0], __th_6);
-    let __th_8 = cons(vec![sym("cbz"), 4, ".La_cc_tail_auth"], __th_7);
-    let __th_9 = cons(vec![sym("add-r"), 17, 3, 16], __th_8);
-    let __th_10 = cons(vec![sym("ubfm"), 17, 17, 0, 8], __th_9);
-    let __th_11 = cons(vec![sym("ldr-rb"), 7, 31, 17, 0], __th_10);
-    let __th_12 = cons(vec![sym("eor-r"), 7, 7, 6], __th_11);
-    let __th_13 = cons(vec![sym("str-rb"), 7, 1, 16, 0], __th_12);
-    let __th_14 = cons(vec![sym("cmp-i"), 5, 0], __th_13);
-    let __th_15 = cons(vec![sym("csel"), 6, 7, 6, "eq"], __th_14);
-    let __th_16 = cons(vec![sym("lbl"), ".La_cc_tail_auth"], __th_15);
-    let __th_17 = cons(vec![sym("add-i"), 14, 16, 512], __th_16);
-    let __th_18 = cons(vec![sym("str-rb"), 6, 31, 14, 0], __th_17);
-    let __th_19 = cons(vec![sym("add-i"), 16, 16, 1], __th_18);
-    let __th_20 = cons(vec![sym("cmp-i"), 16, 15], __th_19);
-    let __th_21 = cons(vec![sym("bcond"), "hs", ".La_cc_tail_done"], __th_20);
-    let __th_22 = cons(vec![sym("cmp-r"), 16, 2], __th_21);
-    let __th_23 = cons(vec![sym("bcond"), "lo", ".La_cc_tail_byte"], __th_22);
-    let __th_24 = cons(vec![sym("lbl"), ".La_cc_tail_done"], __th_23);
-    let __th_25 = cons(vec![sym("movz"), 2, 0, 0], __th_24);
-    let __th_26 = cons(vec![sym("ldr-x"), 6, 31, 512], __th_25);
-    let __th_27 = cons(vec![sym("ldr-x"), 7, 31, 520], __th_26);
-    cons(vec![sym("b"), ".La_cc_poly"], __th_27)
+    let __th_2 = xa_a64_c2(sym("lbl"), ".La_cc_tail", __th_1);
+    let __th_3 = xa_a64_c4(sym("str-x"), 31, 31, 512, __th_2);
+    let __th_4 = xa_a64_c4(sym("str-x"), 31, 31, 520, __th_3);
+    let __th_5 = xa_a64_c4(sym("movz"), 16, 0, 0, __th_4);
+    let __th_6 = xa_a64_c2(sym("lbl"), ".La_cc_tail_byte", __th_5);
+    let __th_7 = xa_a64_c5(sym("ldr-rb"), 6, 0, 16, 0, __th_6);
+    let __th_8 = xa_a64_c3(sym("cbz"), 4, ".La_cc_tail_auth", __th_7);
+    let __th_9 = xa_a64_c4(sym("add-r"), 17, 3, 16, __th_8);
+    let __th_10 = xa_a64_c5(sym("ubfm"), 17, 17, 0, 8, __th_9);
+    let __th_11 = xa_a64_c5(sym("ldr-rb"), 7, 31, 17, 0, __th_10);
+    let __th_12 = xa_a64_c4(sym("eor-r"), 7, 7, 6, __th_11);
+    let __th_13 = xa_a64_c5(sym("str-rb"), 7, 1, 16, 0, __th_12);
+    let __th_14 = xa_a64_c3(sym("cmp-i"), 5, 0, __th_13);
+    let __th_15 = xa_a64_c5(sym("csel"), 6, 7, 6, "eq", __th_14);
+    let __th_16 = xa_a64_c2(sym("lbl"), ".La_cc_tail_auth", __th_15);
+    let __th_17 = xa_a64_c4(sym("add-i"), 14, 16, 512, __th_16);
+    let __th_18 = xa_a64_c5(sym("str-rb"), 6, 31, 14, 0, __th_17);
+    let __th_19 = xa_a64_c4(sym("add-i"), 16, 16, 1, __th_18);
+    let __th_20 = xa_a64_c3(sym("cmp-i"), 16, 15, __th_19);
+    let __th_21 = xa_a64_c3(sym("bcond"), "hs", ".La_cc_tail_done", __th_20);
+    let __th_22 = xa_a64_c3(sym("cmp-r"), 16, 2, __th_21);
+    let __th_23 = xa_a64_c3(sym("bcond"), "lo", ".La_cc_tail_byte", __th_22);
+    let __th_24 = xa_a64_c2(sym("lbl"), ".La_cc_tail_done", __th_23);
+    let __th_25 = xa_a64_c4(sym("movz"), 2, 0, 0, __th_24);
+    let __th_26 = xa_a64_c4(sym("ldr-x"), 6, 31, 512, __th_25);
+    let __th_27 = xa_a64_c4(sym("ldr-x"), 7, 31, 520, __th_26);
+    xa_a64_c2(sym("b"), ".La_cc_poly", __th_27)
 }
 
 /// End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
@@ -1267,53 +1293,53 @@ fn xa_a64cc_tail(acc: Val) -> Val {
 // local
 fn xa_a64cc_phase(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("lbl"), ".La_cc_phase"], __th_1);
-    let __th_3 = cons(vec![sym("cbnz"), 4, ".La_cc_lengths"], __th_2);
-    let __th_4 = cons(vec![sym("cmp-i"), 3, 1], __th_3);
-    let __th_5 = cons(vec![sym("bcond"), "eq", ".La_cc_lengths"], __th_4);
-    let __th_6 = cons(vec![sym("ldr-x"), 0, 15, 32], __th_5);
-    let __th_7 = cons(vec![sym("ldr-x"), 2, 15, 40], __th_6);
-    let __th_8 = cons(vec![sym("movz"), 3, 1, 0], __th_7);
-    let __th_9 = cons(vec![sym("cbnz"), 5, ".La_cc_next"], __th_8);
-    let __th_10 = cons(vec![sym("movz"), 4, 1, 0], __th_9);
-    let __th_11 = cons(vec![sym("ldr-x"), 1, 15, 48], __th_10);
-    let __th_12 = cons(vec![sym("movz"), 3, 320, 0], __th_11);
-    let __th_13 = cons(vec![sym("b"), ".La_cc_next"], __th_12);
-    let __th_14 = cons(vec![sym("lbl"), ".La_cc_lengths"], __th_13);
-    let __th_15 = cons(vec![sym("movz"), 4, 2, 0], __th_14);
-    let __th_16 = cons(vec![sym("ldr-x"), 6, 15, 24], __th_15);
-    cons(vec![sym("ldr-x"), 7, 15, 40], __th_16)
+    let __th_2 = xa_a64_c2(sym("lbl"), ".La_cc_phase", __th_1);
+    let __th_3 = xa_a64_c3(sym("cbnz"), 4, ".La_cc_lengths", __th_2);
+    let __th_4 = xa_a64_c3(sym("cmp-i"), 3, 1, __th_3);
+    let __th_5 = xa_a64_c3(sym("bcond"), "eq", ".La_cc_lengths", __th_4);
+    let __th_6 = xa_a64_c4(sym("ldr-x"), 0, 15, 32, __th_5);
+    let __th_7 = xa_a64_c4(sym("ldr-x"), 2, 15, 40, __th_6);
+    let __th_8 = xa_a64_c4(sym("movz"), 3, 1, 0, __th_7);
+    let __th_9 = xa_a64_c3(sym("cbnz"), 5, ".La_cc_next", __th_8);
+    let __th_10 = xa_a64_c4(sym("movz"), 4, 1, 0, __th_9);
+    let __th_11 = xa_a64_c4(sym("ldr-x"), 1, 15, 48, __th_10);
+    let __th_12 = xa_a64_c4(sym("movz"), 3, 320, 0, __th_11);
+    let __th_13 = xa_a64_c2(sym("b"), ".La_cc_next", __th_12);
+    let __th_14 = xa_a64_c2(sym("lbl"), ".La_cc_lengths", __th_13);
+    let __th_15 = xa_a64_c4(sym("movz"), 4, 2, 0, __th_14);
+    let __th_16 = xa_a64_c4(sym("ldr-x"), 6, 15, 24, __th_15);
+    xa_a64_c4(sym("ldr-x"), 7, 15, 40, __th_16)
 }
 
 /// Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
 // local
 fn xa_a64cc_tag(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("movz"), 14, 5, 0], __th_1);
-    let __th_3 = cons(vec![sym("adds-r"), 6, 8, 14], __th_2);
-    let __th_4 = cons(vec![sym("adcs"), 7, 9, 31], __th_3);
-    let __th_5 = cons(vec![sym("adc"), 10, 10, 31], __th_4);
-    let __th_6 = cons(vec![sym("cmp-i"), 10, 4], __th_5);
-    let __th_7 = cons(vec![sym("csel"), 8, 6, 8, "hs"], __th_6);
-    let __th_8 = cons(vec![sym("csel"), 9, 7, 9, "hs"], __th_7);
-    let __th_9 = cons(vec![sym("ldr-x"), 6, 31, 528], __th_8);
-    let __th_10 = cons(vec![sym("ldr-x"), 7, 31, 536], __th_9);
-    let __th_11 = cons(vec![sym("adds-r"), 8, 8, 6], __th_10);
-    let __th_12 = cons(vec![sym("adc"), 9, 9, 7], __th_11);
-    let __th_13 = cons(vec![sym("movz"), 0, 1, 0], __th_12);
-    let __th_14 = cons(vec![sym("cbnz"), 5, ".La_cc_verify"], __th_13);
-    let __th_15 = cons(vec![sym("ldr-x"), 14, 15, 56], __th_14);
-    let __th_16 = cons(vec![sym("str-x"), 8, 14, 0], __th_15);
-    let __th_17 = cons(vec![sym("str-x"), 9, 14, 8], __th_16);
-    let __th_18 = cons(vec![sym("b"), ".La_cc_exit"], __th_17);
-    let __th_19 = cons(vec![sym("lbl"), ".La_cc_verify"], __th_18);
-    let __th_20 = cons(vec![sym("ldr-x"), 14, 15, 56], __th_19);
-    let __th_21 = cons(vec![sym("ldr-x"), 6, 14, 0], __th_20);
-    let __th_22 = cons(vec![sym("ldr-x"), 7, 14, 8], __th_21);
-    let __th_23 = cons(vec![sym("eor-r"), 8, 8, 6], __th_22);
-    let __th_24 = cons(vec![sym("eor-r"), 9, 9, 7], __th_23);
-    let __th_25 = cons(vec![sym("orr-r"), 8, 8, 9], __th_24);
-    cons(vec![sym("cbz"), 8, ".La_cc_decrypt"], __th_25)
+    let __th_2 = xa_a64_c4(sym("movz"), 14, 5, 0, __th_1);
+    let __th_3 = xa_a64_c4(sym("adds-r"), 6, 8, 14, __th_2);
+    let __th_4 = xa_a64_c4(sym("adcs"), 7, 9, 31, __th_3);
+    let __th_5 = xa_a64_c4(sym("adc"), 10, 10, 31, __th_4);
+    let __th_6 = xa_a64_c3(sym("cmp-i"), 10, 4, __th_5);
+    let __th_7 = xa_a64_c5(sym("csel"), 8, 6, 8, "hs", __th_6);
+    let __th_8 = xa_a64_c5(sym("csel"), 9, 7, 9, "hs", __th_7);
+    let __th_9 = xa_a64_c4(sym("ldr-x"), 6, 31, 528, __th_8);
+    let __th_10 = xa_a64_c4(sym("ldr-x"), 7, 31, 536, __th_9);
+    let __th_11 = xa_a64_c4(sym("adds-r"), 8, 8, 6, __th_10);
+    let __th_12 = xa_a64_c4(sym("adc"), 9, 9, 7, __th_11);
+    let __th_13 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_12);
+    let __th_14 = xa_a64_c3(sym("cbnz"), 5, ".La_cc_verify", __th_13);
+    let __th_15 = xa_a64_c4(sym("ldr-x"), 14, 15, 56, __th_14);
+    let __th_16 = xa_a64_c4(sym("str-x"), 8, 14, 0, __th_15);
+    let __th_17 = xa_a64_c4(sym("str-x"), 9, 14, 8, __th_16);
+    let __th_18 = xa_a64_c2(sym("b"), ".La_cc_exit", __th_17);
+    let __th_19 = xa_a64_c2(sym("lbl"), ".La_cc_verify", __th_18);
+    let __th_20 = xa_a64_c4(sym("ldr-x"), 14, 15, 56, __th_19);
+    let __th_21 = xa_a64_c4(sym("ldr-x"), 6, 14, 0, __th_20);
+    let __th_22 = xa_a64_c4(sym("ldr-x"), 7, 14, 8, __th_21);
+    let __th_23 = xa_a64_c4(sym("eor-r"), 8, 8, 6, __th_22);
+    let __th_24 = xa_a64_c4(sym("eor-r"), 9, 9, 7, __th_23);
+    let __th_25 = xa_a64_c4(sym("orr-r"), 8, 8, 9, __th_24);
+    xa_a64_c3(sym("cbz"), 8, ".La_cc_decrypt", __th_25)
 }
 
 /// A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
@@ -1322,44 +1348,44 @@ fn xa_a64cc_tag(acc: Val) -> Val {
 // local
 fn xa_a64cc_open_end(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("movz"), 0, 0, 0], __th_1);
-    let __th_3 = cons(vec![sym("b"), ".La_cc_exit"], __th_2);
-    let __th_4 = cons(vec![sym("lbl"), ".La_cc_decrypt"], __th_3);
-    let __th_5 = cons(vec![sym("ldr-x"), 0, 15, 32], __th_4);
-    let __th_6 = cons(vec![sym("ldr-x"), 2, 15, 40], __th_5);
-    let __th_7 = cons(vec![sym("ldr-x"), 1, 15, 48], __th_6);
-    let __th_8 = cons(vec![sym("movz"), 3, 320, 0], __th_7);
-    let __th_9 = cons(vec![sym("lbl"), ".La_cd_next"], __th_8);
-    let __th_10 = cons(vec![sym("cbz"), 2, ".La_cd_done"], __th_9);
-    let __th_11 = cons(vec![sym("cmp-i"), 3, 512], __th_10);
-    let __th_12 = cons(vec![sym("bcond"), "hs", ".La_cd_batch"], __th_11);
-    let __th_13 = cons(vec![sym("lbl"), ".La_cd_chunk"], __th_12);
-    let __th_14 = cons(vec![sym("cmp-i"), 2, 16], __th_13);
-    let __th_15 = cons(vec![sym("bcond"), "lo", ".La_cd_tail"], __th_14);
-    let __th_16 = cons(vec![sym("ldr-q"), 24, 0, 0], __th_15);
-    let __th_17 = cons(vec![sym("add-i"), 0, 0, 16], __th_16);
-    let __th_18 = cons(vec![sym("sub-i"), 2, 2, 16], __th_17);
-    let __th_19 = cons(vec![sym("ubfm"), 17, 3, 0, 8], __th_18);
-    let __th_20 = cons(vec![sym("ldr-rq"), 25, 31, 17, 0], __th_19);
-    let __th_21 = cons(vec![sym("v-eor"), 25, 25, 24], __th_20);
-    let __th_22 = cons(vec![sym("str-q"), 25, 1, 0], __th_21);
-    let __th_23 = cons(vec![sym("add-i"), 1, 1, 16], __th_22);
-    let __th_24 = cons(vec![sym("add-i"), 3, 3, 16], __th_23);
-    let __th_25 = cons(vec![sym("b"), ".La_cd_next"], __th_24);
-    let __th_26 = cons(vec![sym("lbl"), ".La_cd_tail"], __th_25);
-    let __th_27 = cons(vec![sym("movz"), 16, 0, 0], __th_26);
-    let __th_28 = cons(vec![sym("lbl"), ".La_cd_byte"], __th_27);
-    let __th_29 = cons(vec![sym("ldr-rb"), 6, 0, 16, 0], __th_28);
-    let __th_30 = cons(vec![sym("add-r"), 17, 3, 16], __th_29);
-    let __th_31 = cons(vec![sym("ubfm"), 17, 17, 0, 8], __th_30);
-    let __th_32 = cons(vec![sym("ldr-rb"), 7, 31, 17, 0], __th_31);
-    let __th_33 = cons(vec![sym("eor-r"), 7, 7, 6], __th_32);
-    let __th_34 = cons(vec![sym("str-rb"), 7, 1, 16, 0], __th_33);
-    let __th_35 = cons(vec![sym("add-i"), 16, 16, 1], __th_34);
-    let __th_36 = cons(vec![sym("cmp-r"), 16, 2], __th_35);
-    let __th_37 = cons(vec![sym("bcond"), "lo", ".La_cd_byte"], __th_36);
-    let __th_38 = cons(vec![sym("lbl"), ".La_cd_done"], __th_37);
-    cons(vec![sym("movz"), 0, 1, 0], __th_38)
+    let __th_2 = xa_a64_c4(sym("movz"), 0, 0, 0, __th_1);
+    let __th_3 = xa_a64_c2(sym("b"), ".La_cc_exit", __th_2);
+    let __th_4 = xa_a64_c2(sym("lbl"), ".La_cc_decrypt", __th_3);
+    let __th_5 = xa_a64_c4(sym("ldr-x"), 0, 15, 32, __th_4);
+    let __th_6 = xa_a64_c4(sym("ldr-x"), 2, 15, 40, __th_5);
+    let __th_7 = xa_a64_c4(sym("ldr-x"), 1, 15, 48, __th_6);
+    let __th_8 = xa_a64_c4(sym("movz"), 3, 320, 0, __th_7);
+    let __th_9 = xa_a64_c2(sym("lbl"), ".La_cd_next", __th_8);
+    let __th_10 = xa_a64_c3(sym("cbz"), 2, ".La_cd_done", __th_9);
+    let __th_11 = xa_a64_c3(sym("cmp-i"), 3, 512, __th_10);
+    let __th_12 = xa_a64_c3(sym("bcond"), "hs", ".La_cd_batch", __th_11);
+    let __th_13 = xa_a64_c2(sym("lbl"), ".La_cd_chunk", __th_12);
+    let __th_14 = xa_a64_c3(sym("cmp-i"), 2, 16, __th_13);
+    let __th_15 = xa_a64_c3(sym("bcond"), "lo", ".La_cd_tail", __th_14);
+    let __th_16 = xa_a64_c4(sym("ldr-q"), 24, 0, 0, __th_15);
+    let __th_17 = xa_a64_c4(sym("add-i"), 0, 0, 16, __th_16);
+    let __th_18 = xa_a64_c4(sym("sub-i"), 2, 2, 16, __th_17);
+    let __th_19 = xa_a64_c5(sym("ubfm"), 17, 3, 0, 8, __th_18);
+    let __th_20 = xa_a64_c5(sym("ldr-rq"), 25, 31, 17, 0, __th_19);
+    let __th_21 = xa_a64_c4(sym("v-eor"), 25, 25, 24, __th_20);
+    let __th_22 = xa_a64_c4(sym("str-q"), 25, 1, 0, __th_21);
+    let __th_23 = xa_a64_c4(sym("add-i"), 1, 1, 16, __th_22);
+    let __th_24 = xa_a64_c4(sym("add-i"), 3, 3, 16, __th_23);
+    let __th_25 = xa_a64_c2(sym("b"), ".La_cd_next", __th_24);
+    let __th_26 = xa_a64_c2(sym("lbl"), ".La_cd_tail", __th_25);
+    let __th_27 = xa_a64_c4(sym("movz"), 16, 0, 0, __th_26);
+    let __th_28 = xa_a64_c2(sym("lbl"), ".La_cd_byte", __th_27);
+    let __th_29 = xa_a64_c5(sym("ldr-rb"), 6, 0, 16, 0, __th_28);
+    let __th_30 = xa_a64_c4(sym("add-r"), 17, 3, 16, __th_29);
+    let __th_31 = xa_a64_c5(sym("ubfm"), 17, 17, 0, 8, __th_30);
+    let __th_32 = xa_a64_c5(sym("ldr-rb"), 7, 31, 17, 0, __th_31);
+    let __th_33 = xa_a64_c4(sym("eor-r"), 7, 7, 6, __th_32);
+    let __th_34 = xa_a64_c5(sym("str-rb"), 7, 1, 16, 0, __th_33);
+    let __th_35 = xa_a64_c4(sym("add-i"), 16, 16, 1, __th_34);
+    let __th_36 = xa_a64_c3(sym("cmp-r"), 16, 2, __th_35);
+    let __th_37 = xa_a64_c3(sym("bcond"), "lo", ".La_cd_byte", __th_36);
+    let __th_38 = xa_a64_c2(sym("lbl"), ".La_cd_done", __th_37);
+    xa_a64_c4(sym("movz"), 0, 1, 0, __th_38)
 }
 
 /// Wipe starting words and keystream two vectors at a time with zero in v0.
@@ -1377,47 +1403,395 @@ fn xa_a64cc_wipe_pairs(acc: Val, i: Val) -> Val {
 fn xa_a64cc_ir(lbl: Val) -> Val {
     let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 64], __th_1);
-        let __th_3 = cons(vec![sym("stp-d-off"), 8, 9, 31, 0], __th_2);
-        let __th_4 = cons(vec![sym("stp-d-off"), 10, 11, 31, 2], __th_3);
-        let __th_5 = cons(vec![sym("stp-d-off"), 12, 13, 31, 4], __th_4);
-        let __th_6 = cons(vec![sym("stp-d-off"), 14, 15, 31, 6], __th_5);
-        let __th_7 = cons(vec![sym("sub-i"), 31, 31, 544], __th_6);
-        cons(vec![sym("mov-rr"), 15, 0], __th_7)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 64, __th_1);
+        let __th_3 = xa_a64_c5(sym("stp-d-off"), 8, 9, 31, 0, __th_2);
+        let __th_4 = xa_a64_c5(sym("stp-d-off"), 10, 11, 31, 2, __th_3);
+        let __th_5 = xa_a64_c5(sym("stp-d-off"), 12, 13, 31, 4, __th_4);
+        let __th_6 = xa_a64_c5(sym("stp-d-off"), 14, 15, 31, 6, __th_5);
+        let __th_7 = xa_a64_c4(sym("sub-i"), 31, 31, 544, __th_6);
+        xa_a64_c3(sym("mov-rr"), 15, 0, __th_7)
     };
     let a1 = {
         let __th_1 = xa_a64cc_poly_key({
             let __th_1 = xa_a64cc_setup(a0);
-            let __th_2 = cons(vec![sym("movz"), 4, 3, 0], __th_1);
-            cons(vec![sym("b"), ".La_cc_batch"], __th_2)
+            let __th_2 = xa_a64_c4(sym("movz"), 4, 3, 0, __th_1);
+            xa_a64_c2(sym("b"), ".La_cc_batch", __th_2)
         });
-        let __th_2 = cons(vec![sym("ldr-x"), 0, 15, 16], __th_1);
-        let __th_3 = cons(vec![sym("ldr-x"), 2, 15, 24], __th_2);
-        let __th_4 = cons(vec![sym("ldr-x"), 5, 15, 64], __th_3);
-        cons(vec![sym("movz"), 4, 0, 0], __th_4)
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 0, 15, 16, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 2, 15, 24, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 5, 15, 64, __th_3);
+        xa_a64_c4(sym("movz"), 4, 0, 0, __th_4)
     };
     let a2 = xa_a64cc_phase(xa_a64cc_tail(xa_a64cc_chunks(a1)));
     let a3 = xa_a64cc_open_end(xa_a64cc_tag(xa_a64cc_poly_block(a2)));
     let wiped = xa_a64cc_wipe_pairs(xa_a64ae_wipe_all_vregs(cons(vec![sym("lbl"), ".La_cc_exit"], a3)), 0);
     let a4 = {
         let __th_1 = wiped;
-        let __th_2 = cons(vec![sym("add-i"), 31, 31, 544], __th_1);
-        let __th_3 = cons(vec![sym("ldp-d-off"), 8, 9, 31, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldp-d-off"), 10, 11, 31, 2], __th_3);
-        let __th_5 = cons(vec![sym("ldp-d-off"), 12, 13, 31, 4], __th_4);
-        let __th_6 = cons(vec![sym("ldp-d-off"), 14, 15, 31, 6], __th_5);
-        let __th_7 = cons(vec![sym("stp-q-off"), 0, 0, 31, 0], __th_6);
-        cons(vec![sym("stp-q-off"), 0, 0, 31, 2], __th_7)
+        let __th_2 = xa_a64_c4(sym("add-i"), 31, 31, 544, __th_1);
+        let __th_3 = xa_a64_c5(sym("ldp-d-off"), 8, 9, 31, 0, __th_2);
+        let __th_4 = xa_a64_c5(sym("ldp-d-off"), 10, 11, 31, 2, __th_3);
+        let __th_5 = xa_a64_c5(sym("ldp-d-off"), 12, 13, 31, 4, __th_4);
+        let __th_6 = xa_a64_c5(sym("ldp-d-off"), 14, 15, 31, 6, __th_5);
+        let __th_7 = xa_a64_c5(sym("stp-q-off"), 0, 0, 31, 0, __th_6);
+        xa_a64_c5(sym("stp-q-off"), 0, 0, 31, 2, __th_7)
     };
     let a5 = xa_a64ae_zero_gprs(vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17], a4);
     reverse(
         xa_a64cc_batch(xa_a64cc_batch({
             let __th_1 = a5;
-            let __th_2 = cons(vec![sym("cmp-i"), 0, 0], __th_1);
-            let __th_3 = cons(vec![sym("add-i"), 31, 31, 64], __th_2);
-            cons(vec![sym("ret")], __th_3)
+            let __th_2 = xa_a64_c3(sym("cmp-i"), 0, 0, __th_1);
+            let __th_3 = xa_a64_c4(sym("add-i"), 31, 31, 64, __th_2);
+            xa_a64_c1(sym("ret"), __th_3)
         }, ".La_cc"), ".La_cd")
     )
+}
+
+/// One 4-wide NEON ChaCha20 quarter-round row step on `v0..v3` using temp `v16`.
+// local
+fn xa_a64cc1_qstep(acc: Val) -> Val {
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 0, 0, 1, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), 3, 3, 0, __th_2);
+        xa_a64_c3(sym("v-rev32-h"), 3, 3, __th_3)
+    };
+    let a1 = {
+        let __th_1 = a0;
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 2, 2, 3, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), 1, 1, 2, __th_2);
+        let __th_4 = xa_a64_c4(sym("v-shl-s4"), 16, 1, 12, __th_3);
+        let __th_5 = xa_a64_c4(sym("v-sri-s4"), 16, 1, 20, __th_4);
+        xa_a64_c3(sym("v-mov"), 1, 16, __th_5)
+    };
+    let a2 = {
+        let __th_1 = a1;
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 0, 0, 1, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), 3, 3, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("v-shl-s4"), 16, 3, 8, __th_3);
+        let __th_5 = xa_a64_c4(sym("v-sri-s4"), 16, 3, 24, __th_4);
+        xa_a64_c3(sym("v-mov"), 3, 16, __th_5)
+    };
+    let __th_1 = a2;
+    let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 2, 2, 3, __th_1);
+    let __th_3 = xa_a64_c4(sym("v-eor"), 1, 1, 2, __th_2);
+    let __th_4 = xa_a64_c4(sym("v-shl-s4"), 16, 1, 7, __th_3);
+    let __th_5 = xa_a64_c4(sym("v-sri-s4"), 16, 1, 25, __th_4);
+    xa_a64_c3(sym("v-mov"), 1, 16, __th_5)
+}
+
+/// One 4-wide NEON ChaCha20 double-round on `v0..v3` (`vext` diagonalize / undiagonalize).
+// local
+fn xa_a64cc1_dround(acc: Val) -> Val {
+    let a0 = {
+        let __th_1 = xa_a64cc1_qstep(acc);
+        let __th_2 = xa_a64_c5(sym("v-ext"), 1, 1, 1, 4, __th_1);
+        let __th_3 = xa_a64_c5(sym("v-ext"), 2, 2, 2, 8, __th_2);
+        xa_a64_c5(sym("v-ext"), 3, 3, 3, 12, __th_3)
+    };
+    let __th_1 = xa_a64cc1_qstep(a0);
+    let __th_2 = xa_a64_c5(sym("v-ext"), 1, 1, 1, 12, __th_1);
+    let __th_3 = xa_a64_c5(sym("v-ext"), 2, 2, 2, 8, __th_2);
+    xa_a64_c5(sym("v-ext"), 3, 3, 3, 4, __th_3)
+}
+
+/// Load ChaCha20 initial 4x4 state into `v4..v7` from `x15` = `{key(+0), nonce(+8), ctr(+16), ...}` (12 B nonce).
+// local
+fn xa_a64cc1_load_init(acc: Val) -> Val {
+    let a0 = {
+        let __th_1 = cons(vec![sym("v-movi0"), 4], acc);
+        let __th_2 = xa_be_a64_emit_imm64_onto(1, 1634760805, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-ins-s"), 4, 1, 0, __th_2);
+        let __th_4 = xa_be_a64_emit_imm64_onto(1, 857760878, __th_3);
+        let __th_5 = xa_a64_c4(sym("v-ins-s"), 4, 1, 1, __th_4);
+        let __th_6 = xa_be_a64_emit_imm64_onto(1, 2036477234, __th_5);
+        let __th_7 = xa_a64_c4(sym("v-ins-s"), 4, 1, 2, __th_6);
+        let __th_8 = xa_be_a64_emit_imm64_onto(1, 1797285236, __th_7);
+        xa_a64_c4(sym("v-ins-s"), 4, 1, 3, __th_8)
+    };
+    let a1 = {
+        let __th_1 = a0;
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 1, 15, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 5, 1, 0, __th_2);
+        xa_a64_c4(sym("ldr-q"), 6, 1, 16, __th_3)
+    };
+    let __th_1 = a1;
+    let __th_2 = xa_a64_c2(sym("v-movi0"), 7, __th_1);
+    let __th_3 = xa_a64_c4(sym("ldr-w"), 1, 15, 16, __th_2);
+    let __th_4 = xa_a64_c4(sym("v-ins-s"), 7, 1, 0, __th_3);
+    let __th_5 = xa_a64_c4(sym("ldr-x"), 2, 15, 8, __th_4);
+    let __th_6 = xa_a64_c4(sym("ldr-w"), 1, 2, 0, __th_5);
+    let __th_7 = xa_a64_c4(sym("v-ins-s"), 7, 1, 1, __th_6);
+    let __th_8 = xa_a64_c4(sym("ldr-w"), 1, 2, 4, __th_7);
+    let __th_9 = xa_a64_c4(sym("v-ins-s"), 7, 1, 2, __th_8);
+    let __th_10 = xa_a64_c4(sym("ldr-w"), 1, 2, 8, __th_9);
+    xa_a64_c4(sym("v-ins-s"), 7, 1, 3, __th_10)
+}
+
+/// Run 10 double-rounds on `v4..v7` -> `v0..v3` with feed-forward (loop counter `x3`, label `rlbl`).
+// local
+fn xa_a64cc1_run(acc: Val, rlbl: Val) -> Val {
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = xa_a64_c3(sym("v-mov"), 0, 4, __th_1);
+        let __th_3 = xa_a64_c3(sym("v-mov"), 1, 5, __th_2);
+        let __th_4 = xa_a64_c3(sym("v-mov"), 2, 6, __th_3);
+        let __th_5 = xa_a64_c3(sym("v-mov"), 3, 7, __th_4);
+        let __th_6 = xa_a64_c4(sym("movz"), 3, 10, 0, __th_5);
+        xa_a64_c2(sym("lbl"), rlbl, __th_6)
+    };
+    let a1 = {
+        let __th_1 = xa_a64cc1_dround(a0);
+        let __th_2 = xa_a64_c4(sym("sub-i"), 3, 3, 1, __th_1);
+        xa_a64_c3(sym("cbnz"), 3, rlbl, __th_2)
+    };
+    let __th_1 = a1;
+    let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 0, 0, 4, __th_1);
+    let __th_3 = xa_a64_c5(sym("v-add"), sym("s4"), 1, 1, 5, __th_2);
+    let __th_4 = xa_a64_c5(sym("v-add"), sym("s4"), 2, 2, 6, __th_3);
+    xa_a64_c5(sym("v-add"), sym("s4"), 3, 3, 7, __th_4)
+}
+
+/// Emit frameless NEON `rt_aead_chacha20_block_hw(x0 = ctx {key, nonce, ctr_u32, out64, hw_flags}) -> x0 = 1`.
+// local
+fn xa_a64cc_block_ir(lbl: Val) -> Val {
+    let a0 = xa_a64cc1_run(xa_a64cc1_load_init(cons(vec![sym("mov-rr"), 15, 0], vec![vec![sym("lbl"), lbl]])), ".La_ccb_r");
+    let a1 = {
+        let __th_1 = a0;
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 4, 15, 24, __th_1);
+        let __th_3 = xa_a64_c4(sym("str-q"), 0, 4, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("str-q"), 1, 4, 16, __th_3);
+        let __th_5 = xa_a64_c4(sym("str-q"), 2, 4, 32, __th_4);
+        xa_a64_c4(sym("str-q"), 3, 4, 48, __th_5)
+    };
+    let a2 = xa_a64ae_zero_vregs(a1, vec![0, 1, 2, 3, 4, 5, 6, 7, 16]);
+    let a3 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 5, 6, 15], a2);
+    reverse(
+        {
+            let __th_1 = a3;
+            let __th_2 = xa_a64_c3(sym("cmp-i"), 0, 0, __th_1);
+            let __th_3 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_2);
+            xa_a64_c1(sym("ret"), __th_3)
+        }
+    )
+}
+
+/// Emit initial 4-block splats `[sp+0..255]` from `x15` = `ctx` with arbitrary 32-bit `ctr` at `ctx+16`.
+// local
+fn xa_a64ccx_setup4(acc: Val) -> Val {
+    let a0 = xa_a64cc_sigma(acc, vec![1634760805, 857760878, 2036477234, 1797285236], 0);
+    let a1 = xa_a64cc_splat_words(cons(vec![sym("ldr-x"), 10, 15, 0], a0), 10, 0, 8, 64);
+    let a2 = {
+        let __th_1 = a1;
+        let __th_2 = xa_a64_c4(sym("ldr-w"), 9, 15, 16, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-dup-gpr"), sym("s4"), 16, 9, __th_2);
+        let __th_4 = xa_a64_c4(sym("add-i"), 10, 9, 1, __th_3);
+        let __th_5 = xa_a64_c4(sym("v-ins-s"), 16, 10, 1, __th_4);
+        let __th_6 = xa_a64_c4(sym("add-i"), 10, 9, 2, __th_5);
+        let __th_7 = xa_a64_c4(sym("v-ins-s"), 16, 10, 2, __th_6);
+        let __th_8 = xa_a64_c4(sym("add-i"), 10, 9, 3, __th_7);
+        let __th_9 = xa_a64_c4(sym("v-ins-s"), 16, 10, 3, __th_8);
+        xa_a64_c4(sym("str-q"), 16, 31, 192, __th_9)
+    };
+    xa_a64cc_splat_words(cons(vec![sym("ldr-x"), 10, 15, 8], a2), 10, 0, 3, 208)
+}
+
+/// Emit one 4-block NEON keystream generation into `[sp+256..511]` and advance `[sp+192]` by +4 (label `rlbl`).
+// local
+fn xa_a64ccx_gen4(acc: Val, rlbl: Val) -> Val {
+    let a0 = xa_a64cc_words(acc, 0, None);
+    let a1 = xa_a64cc_dround({
+        let __th_1 = a0;
+        let __th_2 = xa_a64_c4(sym("movz"), 14, 10, 0, __th_1);
+        xa_a64_c2(sym("lbl"), rlbl, __th_2)
+    });
+    let a2 = xa_a64cc_words({
+        let __th_1 = a1;
+        let __th_2 = xa_a64_c4(sym("sub-i"), 14, 14, 1, __th_1);
+        xa_a64_c3(sym("cbnz"), 14, rlbl, __th_2)
+    }, 0, true);
+    let __th_1 = xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(a2, 0), 1), 2), 3);
+    let __th_2 = xa_a64_c4(sym("movz"), 14, 4, 0, __th_1);
+    let __th_3 = xa_a64_c4(sym("v-dup-gpr"), sym("s4"), 16, 14, __th_2);
+    let __th_4 = xa_a64_c4(sym("ldr-q"), 17, 31, 192, __th_3);
+    let __th_5 = xa_a64_c5(sym("v-add"), sym("s4"), 17, 17, 16, __th_4);
+    xa_a64_c4(sym("str-q"), 17, 31, 192, __th_5)
+}
+
+/// Wipe 512-byte frame `[sp + 0..511]` two Q-vectors at a time using zero `v0`.
+// local
+fn xa_a64ccx_wipe512(acc: Val, i: Val) -> Val {
+    if (i >= 32) {
+        acc
+    } else {
+        xa_a64ccx_wipe512(cons(vec![sym("stp-q-off"), 0, 0, 31, i], acc), (i + 2))
+    }
+}
+
+/// Emit the 4-block NEON path (`len >= 256 B`) of `rt_aead_chacha20_xor_hw`.
+// local
+fn xa_a64ccx_bulk4(acc: Val) -> Val {
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = xa_a64_c2(sym("lbl"), ".La_ccx_b4", __th_1);
+        let __th_3 = xa_a64_c4(sym("sub-i"), 31, 31, 64, __th_2);
+        let __th_4 = xa_a64_c5(sym("stp-d-off"), 8, 9, 31, 0, __th_3);
+        let __th_5 = xa_a64_c5(sym("stp-d-off"), 10, 11, 31, 2, __th_4);
+        let __th_6 = xa_a64_c5(sym("stp-d-off"), 12, 13, 31, 4, __th_5);
+        let __th_7 = xa_a64_c5(sym("stp-d-off"), 14, 15, 31, 6, __th_6);
+        xa_a64_c4(sym("sub-i"), 31, 31, 512, __th_7)
+    };
+    let a1 = {
+        let __th_1 = xa_a64ccx_setup4(a0);
+        let __th_2 = xa_a64_c4(sym("ldr-x"), 0, 15, 24, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 1, 15, 40, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-x"), 2, 15, 32, __th_3);
+        let __th_5 = xa_a64_c2(sym("lbl"), ".La_ccx_4lp", __th_4);
+        let __th_6 = xa_a64_c3(sym("cmp-i"), 2, 256, __th_5);
+        xa_a64_c3(sym("bcond"), "lo", ".La_ccx_4rem", __th_6)
+    };
+    let a2 = {
+        let __th_1 = xa_a64ccx_gen4(a1, ".La_ccx_4r1");
+        let __th_2 = xa_a64_c4(sym("movz"), 3, 256, 0, __th_1);
+        let __th_3 = xa_a64_c2(sym("lbl"), ".La_ccx_4x", __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-q"), 24, 0, 0, __th_3);
+        let __th_5 = xa_a64_c4(sym("add-i"), 0, 0, 16, __th_4);
+        let __th_6 = xa_a64_c5(sym("ubfm"), 17, 3, 0, 8, __th_5);
+        let __th_7 = xa_a64_c5(sym("ldr-rq"), 25, 31, 17, 0, __th_6);
+        let __th_8 = xa_a64_c4(sym("v-eor"), 25, 25, 24, __th_7);
+        let __th_9 = xa_a64_c4(sym("str-q"), 25, 1, 0, __th_8);
+        let __th_10 = xa_a64_c4(sym("add-i"), 1, 1, 16, __th_9);
+        let __th_11 = xa_a64_c4(sym("add-i"), 3, 3, 16, __th_10);
+        let __th_12 = xa_a64_c3(sym("cmp-i"), 3, 512, __th_11);
+        let __th_13 = xa_a64_c3(sym("bcond"), "lo", ".La_ccx_4x", __th_12);
+        let __th_14 = xa_a64_c4(sym("sub-i"), 2, 2, 256, __th_13);
+        let __th_15 = xa_a64_c2(sym("b"), ".La_ccx_4lp", __th_14);
+        let __th_16 = xa_a64_c2(sym("lbl"), ".La_ccx_4rem", __th_15);
+        xa_a64_c3(sym("cbz"), 2, ".La_ccx_4wipe", __th_16)
+    };
+    let a3 = {
+        let __th_1 = xa_a64ccx_gen4(a2, ".La_ccx_4r2");
+        let __th_2 = xa_a64_c4(sym("movz"), 3, 256, 0, __th_1);
+        let __th_3 = xa_a64_c2(sym("lbl"), ".La_ccx_4t16", __th_2);
+        let __th_4 = xa_a64_c3(sym("cmp-i"), 2, 16, __th_3);
+        let __th_5 = xa_a64_c3(sym("bcond"), "lo", ".La_ccx_4t1", __th_4);
+        let __th_6 = xa_a64_c4(sym("ldr-q"), 24, 0, 0, __th_5);
+        let __th_7 = xa_a64_c4(sym("add-i"), 0, 0, 16, __th_6);
+        let __th_8 = xa_a64_c4(sym("sub-i"), 2, 2, 16, __th_7);
+        let __th_9 = xa_a64_c5(sym("ubfm"), 17, 3, 0, 8, __th_8);
+        let __th_10 = xa_a64_c5(sym("ldr-rq"), 25, 31, 17, 0, __th_9);
+        let __th_11 = xa_a64_c4(sym("v-eor"), 25, 25, 24, __th_10);
+        let __th_12 = xa_a64_c4(sym("str-q"), 25, 1, 0, __th_11);
+        let __th_13 = xa_a64_c4(sym("add-i"), 1, 1, 16, __th_12);
+        let __th_14 = xa_a64_c4(sym("add-i"), 3, 3, 16, __th_13);
+        let __th_15 = xa_a64_c2(sym("b"), ".La_ccx_4t16", __th_14);
+        let __th_16 = xa_a64_c2(sym("lbl"), ".La_ccx_4t1", __th_15);
+        let __th_17 = xa_a64_c3(sym("cbz"), 2, ".La_ccx_4wipe", __th_16);
+        let __th_18 = xa_a64_c4(sym("movz"), 16, 0, 0, __th_17);
+        let __th_19 = xa_a64_c2(sym("lbl"), ".La_ccx_4tb", __th_18);
+        let __th_20 = xa_a64_c5(sym("ldr-rb"), 6, 0, 16, 0, __th_19);
+        let __th_21 = xa_a64_c4(sym("add-r"), 17, 3, 16, __th_20);
+        let __th_22 = xa_a64_c5(sym("ubfm"), 17, 17, 0, 8, __th_21);
+        let __th_23 = xa_a64_c5(sym("ldr-rb"), 7, 31, 17, 0, __th_22);
+        let __th_24 = xa_a64_c4(sym("eor-r"), 7, 7, 6, __th_23);
+        let __th_25 = xa_a64_c5(sym("str-rb"), 7, 1, 16, 0, __th_24);
+        let __th_26 = xa_a64_c4(sym("add-i"), 16, 16, 1, __th_25);
+        let __th_27 = xa_a64_c3(sym("cmp-r"), 16, 2, __th_26);
+        xa_a64_c3(sym("bcond"), "lo", ".La_ccx_4tb", __th_27)
+    };
+    let a4 = {
+        let __th_1 = xa_a64ccx_wipe512(xa_a64ae_wipe_all_vregs(cons(vec![sym("lbl"), ".La_ccx_4wipe"], a3)), 0);
+        let __th_2 = xa_a64_c4(sym("add-i"), 31, 31, 512, __th_1);
+        let __th_3 = xa_a64_c5(sym("ldp-d-off"), 8, 9, 31, 0, __th_2);
+        let __th_4 = xa_a64_c5(sym("ldp-d-off"), 10, 11, 31, 2, __th_3);
+        let __th_5 = xa_a64_c5(sym("ldp-d-off"), 12, 13, 31, 4, __th_4);
+        let __th_6 = xa_a64_c5(sym("ldp-d-off"), 14, 15, 31, 6, __th_5);
+        let __th_7 = xa_a64_c5(sym("stp-q-off"), 0, 0, 31, 0, __th_6);
+        let __th_8 = xa_a64_c5(sym("stp-q-off"), 0, 0, 31, 2, __th_7);
+        xa_a64_c4(sym("add-i"), 31, 31, 64, __th_8)
+    };
+    let __th_1 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], a4);
+    let __th_2 = xa_a64_c3(sym("cmp-i"), 0, 0, __th_1);
+    let __th_3 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_2);
+    xa_a64_c1(sym("ret"), __th_3)
+}
+
+/// Emit NEON `rt_aead_chacha20_xor_hw(x0 = ctx {key, nonce, ctr_u32, in, len, out, hw_flags}) -> x0 = 1`.
+/// Uses 4-block NEON for `>= 256 B` and 1-block NEON (no `d8..d15` spills) for `< 256 B`; full wipe on exit.
+// local
+fn xa_a64cc_xor_ir(lbl: Val) -> Val {
+    let a0 = {
+        let __th_1 = vec![vec![sym("lbl"), lbl]];
+        let __th_2 = xa_a64_c3(sym("mov-rr"), 15, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-x"), 2, 15, 32, __th_2);
+        let __th_4 = xa_a64_c3(sym("cbz"), 2, ".La_ccx_ret1", __th_3);
+        let __th_5 = xa_a64_c3(sym("cmp-i"), 2, 256, __th_4);
+        let __th_6 = xa_a64_c3(sym("bcond"), "hs", ".La_ccx_b4", __th_5);
+        xa_a64_c4(sym("sub-i"), 31, 31, 64, __th_6)
+    };
+    let a1 = {
+        let __th_1 = xa_a64cc1_load_init(a0);
+        let __th_2 = xa_a64_c2(sym("v-movi0"), 17, __th_1);
+        let __th_3 = xa_a64_c4(sym("movz"), 3, 1, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("v-ins-s"), 17, 3, 0, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-x"), 0, 15, 24, __th_4);
+        let __th_6 = xa_a64_c4(sym("ldr-x"), 1, 15, 40, __th_5);
+        let __th_7 = xa_a64_c4(sym("ldr-x"), 2, 15, 32, __th_6);
+        let __th_8 = xa_a64_c2(sym("lbl"), ".La_ccx_s64", __th_7);
+        let __th_9 = xa_a64_c3(sym("cmp-i"), 2, 64, __th_8);
+        xa_a64_c3(sym("bcond"), "lo", ".La_ccx_srem", __th_9)
+    };
+    let a2 = {
+        let __th_1 = xa_a64cc1_run(a1, ".La_ccx_sr1");
+        let __th_2 = xa_a64_c4(sym("ldr-q"), 18, 0, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 19, 0, 16, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-q"), 20, 0, 32, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-q"), 21, 0, 48, __th_4);
+        let __th_6 = xa_a64_c4(sym("v-eor"), 0, 0, 18, __th_5);
+        let __th_7 = xa_a64_c4(sym("v-eor"), 1, 1, 19, __th_6);
+        let __th_8 = xa_a64_c4(sym("v-eor"), 2, 2, 20, __th_7);
+        let __th_9 = xa_a64_c4(sym("v-eor"), 3, 3, 21, __th_8);
+        let __th_10 = xa_a64_c4(sym("str-q"), 0, 1, 0, __th_9);
+        let __th_11 = xa_a64_c4(sym("str-q"), 1, 1, 16, __th_10);
+        let __th_12 = xa_a64_c4(sym("str-q"), 2, 1, 32, __th_11);
+        let __th_13 = xa_a64_c4(sym("str-q"), 3, 1, 48, __th_12);
+        let __th_14 = xa_a64_c5(sym("v-add"), sym("s4"), 7, 7, 17, __th_13);
+        let __th_15 = xa_a64_c4(sym("add-i"), 0, 0, 64, __th_14);
+        let __th_16 = xa_a64_c4(sym("add-i"), 1, 1, 64, __th_15);
+        let __th_17 = xa_a64_c4(sym("sub-i"), 2, 2, 64, __th_16);
+        let __th_18 = xa_a64_c2(sym("b"), ".La_ccx_s64", __th_17);
+        let __th_19 = xa_a64_c2(sym("lbl"), ".La_ccx_srem", __th_18);
+        xa_a64_c3(sym("cbz"), 2, ".La_ccx_swipe", __th_19)
+    };
+    let a3 = {
+        let __th_1 = xa_a64cc1_run(a2, ".La_ccx_sr2");
+        let __th_2 = xa_a64_c4(sym("str-q"), 0, 31, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("str-q"), 1, 31, 16, __th_2);
+        let __th_4 = xa_a64_c4(sym("str-q"), 2, 31, 32, __th_3);
+        let __th_5 = xa_a64_c4(sym("str-q"), 3, 31, 48, __th_4);
+        let __th_6 = xa_a64_c4(sym("movz"), 4, 0, 0, __th_5);
+        let __th_7 = xa_a64_c2(sym("lbl"), ".La_ccx_sb", __th_6);
+        let __th_8 = xa_a64_c5(sym("ldr-rb"), 5, 0, 4, 0, __th_7);
+        let __th_9 = xa_a64_c5(sym("ldr-rb"), 6, 31, 4, 0, __th_8);
+        let __th_10 = xa_a64_c4(sym("eor-r"), 5, 5, 6, __th_9);
+        let __th_11 = xa_a64_c5(sym("str-rb"), 5, 1, 4, 0, __th_10);
+        let __th_12 = xa_a64_c4(sym("add-i"), 4, 4, 1, __th_11);
+        let __th_13 = xa_a64_c3(sym("cmp-r"), 4, 2, __th_12);
+        xa_a64_c3(sym("bcond"), "lo", ".La_ccx_sb", __th_13)
+    };
+    let a4 = {
+        let __th_1 = xa_a64ae_zero_vregs(cons(vec![sym("lbl"), ".La_ccx_swipe"], a3), vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]);
+        let __th_2 = xa_a64_c5(sym("stp-q-off"), 0, 0, 31, 0, __th_1);
+        let __th_3 = xa_a64_c5(sym("stp-q-off"), 0, 0, 31, 2, __th_2);
+        xa_a64_c4(sym("add-i"), 31, 31, 64, __th_3)
+    };
+    let a5 = {
+        let __th_1 = xa_a64ae_zero_gprs(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], a4);
+        let __th_2 = xa_a64_c2(sym("lbl"), ".La_ccx_ret1", __th_1);
+        let __th_3 = xa_a64_c3(sym("cmp-i"), 0, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_3);
+        xa_a64_c1(sym("ret"), __th_4)
+    };
+    reverse(xa_a64ccx_bulk4(a5))
 }
 
 /// Rotating working-state register roles (i0 i1 i2 i3 i4) of double round `d` (period 5).
@@ -1459,18 +1833,18 @@ fn xa_a64ae_sha512_dround(acc: Val, d: Val) -> Val {
     let su = (d < 32);
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("ldr-q"), 16, 4, (16 * d)], __th_1);
-        let __th_3 = cons(vec![sym("v-add"), sym("d2"), 5, 16, w0], __th_2);
-        let __th_4 = cons(vec![sym("v-ext"), 6, i2, i3, 8], __th_3);
-        let __th_5 = cons(vec![sym("v-ext"), 5, 5, 5, 8], __th_4);
-        let __th_6 = cons(vec![sym("v-ext"), 7, i1, i2, 8], __th_5);
-        cons(vec![sym("v-add"), sym("d2"), i3, i3, 5], __th_6)
+        let __th_2 = xa_a64_c4(sym("ldr-q"), 16, 4, (16 * d), __th_1);
+        let __th_3 = xa_a64_c5(sym("v-add"), sym("d2"), 5, 16, w0, __th_2);
+        let __th_4 = xa_a64_c5(sym("v-ext"), 6, i2, i3, 8, __th_3);
+        let __th_5 = xa_a64_c5(sym("v-ext"), 5, 5, 5, 8, __th_4);
+        let __th_6 = xa_a64_c5(sym("v-ext"), 7, i1, i2, 8, __th_5);
+        xa_a64_c5(sym("v-add"), sym("d2"), i3, i3, 5, __th_6)
     };
     let a1 = if al_truthy(&(su)) {
         {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("v-ext"), 5, w3, w4, 8], __th_1);
-            cons(vec![sym("v-sha512su0"), w0, w1], __th_2)
+            let __th_2 = xa_a64_c5(sym("v-ext"), 5, w3, w4, 8, __th_1);
+            xa_a64_c3(sym("v-sha512su0"), w0, w1, __th_2)
         }
     } else {
         a0
@@ -1478,8 +1852,8 @@ fn xa_a64ae_sha512_dround(acc: Val, d: Val) -> Val {
     let a2 = cons(vec![sym("v-sha512h"), i3, 6, 7], a1);
     let a3 = (if al_truthy(&(su)) { cons(vec![sym("v-sha512su1"), w0, w2, 5], a2) } else { a2 });
     let __th_1 = a3;
-    let __th_2 = cons(vec![sym("v-add"), sym("d2"), i4, i1, i3], __th_1);
-    cons(vec![sym("v-sha512h2"), i3, i1, i0], __th_2)
+    let __th_2 = xa_a64_c5(sym("v-add"), sym("d2"), i4, i1, i3, __th_1);
+    xa_a64_c4(sym("v-sha512h2"), i3, i1, i0, __th_2)
 }
 
 /// Emit double rounds d..39.
@@ -1500,8 +1874,8 @@ fn xa_a64ae_load_wq(acc: Val, i: Val) -> Val {
     } else {
         xa_a64ae_load_wq({
             let __th_1 = acc;
-            let __th_2 = cons(vec![sym("ldr-q"), (24 + i), 1, (16 * i)], __th_1);
-            cons(vec![sym("v-rev64"), (24 + i), (24 + i)], __th_2)
+            let __th_2 = xa_a64_c4(sym("ldr-q"), (24 + i), 1, (16 * i), __th_1);
+            xa_a64_c3(sym("v-rev64"), (24 + i), (24 + i), __th_2)
         }, (i + 1))
     }
 }
@@ -1521,40 +1895,40 @@ fn xa_a64ae_zero_vregs(acc: Val, regs: Val) -> Val {
 fn xa_a64ae_sha512_ir(lbl: Val) -> Val {
     let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("ldr-q"), 20, 0, 0], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 21, 0, 16], __th_2);
-        let __th_4 = cons(vec![sym("ldr-q"), 22, 0, 32], __th_3);
-        let __th_5 = cons(vec![sym("ldr-q"), 23, 0, 48], __th_4);
-        let __th_6 = cons(vec![sym("mov-rr"), 4, 3], __th_5);
-        cons(vec![sym("lbl"), ".La_sha512_blk"], __th_6)
+        let __th_2 = xa_a64_c4(sym("ldr-q"), 20, 0, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 21, 0, 16, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-q"), 22, 0, 32, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldr-q"), 23, 0, 48, __th_4);
+        let __th_6 = xa_a64_c3(sym("mov-rr"), 4, 3, __th_5);
+        xa_a64_c2(sym("lbl"), ".La_sha512_blk", __th_6)
     };
     let a1 = xa_a64ae_load_wq(a0, 0);
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("add-i"), 1, 1, 128], __th_1);
-        let __th_3 = cons(vec![sym("v-mov"), 0, 20], __th_2);
-        let __th_4 = cons(vec![sym("v-mov"), 1, 21], __th_3);
-        let __th_5 = cons(vec![sym("v-mov"), 2, 22], __th_4);
-        cons(vec![sym("v-mov"), 3, 23], __th_5)
+        let __th_2 = xa_a64_c4(sym("add-i"), 1, 1, 128, __th_1);
+        let __th_3 = xa_a64_c3(sym("v-mov"), 0, 20, __th_2);
+        let __th_4 = xa_a64_c3(sym("v-mov"), 1, 21, __th_3);
+        let __th_5 = xa_a64_c3(sym("v-mov"), 2, 22, __th_4);
+        xa_a64_c3(sym("v-mov"), 3, 23, __th_5)
     };
     let a3 = {
         let __th_1 = xa_a64ae_sha512_drounds(a2, 0);
-        let __th_2 = cons(vec![sym("v-add"), sym("d2"), 20, 20, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-add"), sym("d2"), 21, 21, 1], __th_2);
-        let __th_4 = cons(vec![sym("v-add"), sym("d2"), 22, 22, 2], __th_3);
-        let __th_5 = cons(vec![sym("v-add"), sym("d2"), 23, 23, 3], __th_4);
-        let __th_6 = cons(vec![sym("sub-i"), 2, 2, 1], __th_5);
-        let __th_7 = cons(vec![sym("cbnz"), 2, ".La_sha512_blk"], __th_6);
-        let __th_8 = cons(vec![sym("str-q"), 20, 0, 0], __th_7);
-        let __th_9 = cons(vec![sym("str-q"), 21, 0, 16], __th_8);
-        let __th_10 = cons(vec![sym("str-q"), 22, 0, 32], __th_9);
-        cons(vec![sym("str-q"), 23, 0, 48], __th_10)
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("d2"), 20, 20, 0, __th_1);
+        let __th_3 = xa_a64_c5(sym("v-add"), sym("d2"), 21, 21, 1, __th_2);
+        let __th_4 = xa_a64_c5(sym("v-add"), sym("d2"), 22, 22, 2, __th_3);
+        let __th_5 = xa_a64_c5(sym("v-add"), sym("d2"), 23, 23, 3, __th_4);
+        let __th_6 = xa_a64_c4(sym("sub-i"), 2, 2, 1, __th_5);
+        let __th_7 = xa_a64_c3(sym("cbnz"), 2, ".La_sha512_blk", __th_6);
+        let __th_8 = xa_a64_c4(sym("str-q"), 20, 0, 0, __th_7);
+        let __th_9 = xa_a64_c4(sym("str-q"), 21, 0, 16, __th_8);
+        let __th_10 = xa_a64_c4(sym("str-q"), 22, 0, 32, __th_9);
+        xa_a64_c4(sym("str-q"), 23, 0, 48, __th_10)
     };
     reverse(
         {
             let __th_1 = xa_a64ae_zero_vregs(a3, vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
-            let __th_2 = cons(vec![sym("movz"), 0, 1, 0], __th_1);
-            cons(vec![sym("ret")], __th_2)
+            let __th_2 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_1);
+            xa_a64_c1(sym("ret"), __th_2)
         }
     )
 }
@@ -1587,42 +1961,42 @@ fn xa_a64ae_cap_probe(lbl: Val, env: Val, caps: Val) -> Val {
     reverse(
         {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("adr-lbl"), 9, "rt_cli_envp"], __th_1);
-            let __th_3 = cons(vec![sym("ldr-x"), 9, 9, 0], __th_2);
-            let __th_4 = cons(vec![sym("mov-rr"), 11, 0], __th_3);
-            let __th_5 = cons(vec![sym("movz"), 0, 1, 0], __th_4);
-            let __th_6 = cons(vec![sym("cbnz"), 9, env_lbl], __th_5);
-            let __th_7 = cons(vec![sym("cbz"), 11, ret_lbl], __th_6);
-            let __th_8 = cons(vec![sym("ubfm"), 11, 11, 1, 63], __th_7);
-            let __th_9 = cons(vec![sym("b"), cap_lbl], __th_8);
-            let __th_10 = cons(vec![sym("lbl"), env_lbl], __th_9);
-            let __th_11 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_10);
-            let __th_12 = cons(vec![sym("add-i"), 9, 9, 8], __th_11);
-            let __th_13 = cons(vec![sym("cbz"), 10, aux_lbl], __th_12);
-            let __th_14 = cons(vec![sym("movz"), 11, 0, 0], __th_13);
-            let __th_15 = cons(vec![sym("lbl"), cmp_lbl], __th_14);
-            let __th_16 = cons(vec![sym("ldr-b"), 12, 10, 0], __th_15);
-            let __th_17 = cons(vec![sym("ldr-rb"), 13, 31, 11, 0], __th_16);
-            let __th_18 = cons(vec![sym("cmp-r"), 12, 13], __th_17);
-            let __th_19 = cons(vec![sym("bcond"), "ne", env_lbl], __th_18);
-            let __th_20 = cons(vec![sym("cbz"), 13, ret_lbl], __th_19);
-            let __th_21 = cons(vec![sym("add-i"), 10, 10, 1], __th_20);
-            let __th_22 = cons(vec![sym("add-i"), 11, 11, 1], __th_21);
-            let __th_23 = cons(vec![sym("cmp-i"), 11, (1 + env.len())], __th_22);
-            let __th_24 = cons(vec![sym("bcond"), "lo", cmp_lbl], __th_23);
-            let __th_25 = cons(vec![sym("b"), ret_lbl], __th_24);
-            let __th_26 = cons(vec![sym("lbl"), aux_lbl], __th_25);
-            let __th_27 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_26);
-            let __th_28 = cons(vec![sym("ldr-x"), 11, 9, 8], __th_27);
-            let __th_29 = cons(vec![sym("add-i"), 9, 9, 16], __th_28);
-            let __th_30 = cons(vec![sym("cbz"), 10, ret_lbl], __th_29);
-            let __th_31 = cons(vec![sym("cmp-i"), 10, 16], __th_30);
-            let __th_32 = cons(vec![sym("bcond"), "ne", aux_lbl], __th_31);
-            let __th_33 = cons(vec![sym("lbl"), cap_lbl], __th_32);
+            let __th_2 = xa_a64_c3(sym("adr-lbl"), 9, "rt_cli_envp", __th_1);
+            let __th_3 = xa_a64_c4(sym("ldr-x"), 9, 9, 0, __th_2);
+            let __th_4 = xa_a64_c3(sym("mov-rr"), 11, 0, __th_3);
+            let __th_5 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_4);
+            let __th_6 = xa_a64_c3(sym("cbnz"), 9, env_lbl, __th_5);
+            let __th_7 = xa_a64_c3(sym("cbz"), 11, ret_lbl, __th_6);
+            let __th_8 = xa_a64_c5(sym("ubfm"), 11, 11, 1, 63, __th_7);
+            let __th_9 = xa_a64_c2(sym("b"), cap_lbl, __th_8);
+            let __th_10 = xa_a64_c2(sym("lbl"), env_lbl, __th_9);
+            let __th_11 = xa_a64_c4(sym("ldr-x"), 10, 9, 0, __th_10);
+            let __th_12 = xa_a64_c4(sym("add-i"), 9, 9, 8, __th_11);
+            let __th_13 = xa_a64_c3(sym("cbz"), 10, aux_lbl, __th_12);
+            let __th_14 = xa_a64_c4(sym("movz"), 11, 0, 0, __th_13);
+            let __th_15 = xa_a64_c2(sym("lbl"), cmp_lbl, __th_14);
+            let __th_16 = xa_a64_c4(sym("ldr-b"), 12, 10, 0, __th_15);
+            let __th_17 = xa_a64_c5(sym("ldr-rb"), 13, 31, 11, 0, __th_16);
+            let __th_18 = xa_a64_c3(sym("cmp-r"), 12, 13, __th_17);
+            let __th_19 = xa_a64_c3(sym("bcond"), "ne", env_lbl, __th_18);
+            let __th_20 = xa_a64_c3(sym("cbz"), 13, ret_lbl, __th_19);
+            let __th_21 = xa_a64_c4(sym("add-i"), 10, 10, 1, __th_20);
+            let __th_22 = xa_a64_c4(sym("add-i"), 11, 11, 1, __th_21);
+            let __th_23 = xa_a64_c3(sym("cmp-i"), 11, (1 + env.len()), __th_22);
+            let __th_24 = xa_a64_c3(sym("bcond"), "lo", cmp_lbl, __th_23);
+            let __th_25 = xa_a64_c2(sym("b"), ret_lbl, __th_24);
+            let __th_26 = xa_a64_c2(sym("lbl"), aux_lbl, __th_25);
+            let __th_27 = xa_a64_c4(sym("ldr-x"), 10, 9, 0, __th_26);
+            let __th_28 = xa_a64_c4(sym("ldr-x"), 11, 9, 8, __th_27);
+            let __th_29 = xa_a64_c4(sym("add-i"), 9, 9, 16, __th_28);
+            let __th_30 = xa_a64_c3(sym("cbz"), 10, ret_lbl, __th_29);
+            let __th_31 = xa_a64_c3(sym("cmp-i"), 10, 16, __th_30);
+            let __th_32 = xa_a64_c3(sym("bcond"), "ne", aux_lbl, __th_31);
+            let __th_33 = xa_a64_c2(sym("lbl"), cap_lbl, __th_32);
             let __th_34 = xa_a64ae_cap_flags(caps, ret_lbl, __th_33);
-            let __th_35 = cons(vec![sym("lbl"), ret_lbl], __th_34);
-            let __th_36 = cons(vec![sym("add-i"), 31, 31, 32], __th_35);
-            cons(vec![sym("ret")], __th_36)
+            let __th_35 = xa_a64_c2(sym("lbl"), ret_lbl, __th_34);
+            let __th_36 = xa_a64_c4(sym("add-i"), 31, 31, 32, __th_35);
+            xa_a64_c1(sym("ret"), __th_36)
         }
     )
 }
@@ -1646,8 +2020,8 @@ fn xa_a64kk_parity(acc: Val, x: Val) -> Val {
         let c = (25 + x);
         xa_a64kk_parity({
             let __th_1 = acc;
-            let __th_2 = cons(vec![sym("v-eor3"), c, x, (x + 5), (x + 10)], __th_1);
-            cons(vec![sym("v-eor3"), c, c, (x + 15), (x + 20)], __th_2)
+            let __th_2 = xa_a64_c5(sym("v-eor3"), c, x, (x + 5), (x + 10), __th_1);
+            xa_a64_c5(sym("v-eor3"), c, c, (x + 15), (x + 20), __th_2)
         }, (x + 1))
     }
 }
@@ -1698,8 +2072,8 @@ fn xa_a64kk_chi(acc: Val, i: Val) -> Val {
         let a0 = if (x == 0) {
             {
                 let __th_1 = acc;
-                let __th_2 = cons(vec![sym("v-mov"), 25, i], __th_1);
-                cons(vec![sym("v-mov"), 26, (i + 1)], __th_2)
+                let __th_2 = xa_a64_c3(sym("v-mov"), 25, i, __th_1);
+                xa_a64_c3(sym("v-mov"), 26, (i + 1), __th_2)
             }
         } else {
             acc
@@ -1715,41 +2089,41 @@ fn xa_a64kk_chi(acc: Val, i: Val) -> Val {
 fn xa_a64kk_ir(lbl: Val) -> Val {
     let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("sub-i"), 31, 31, 64], __th_1);
-        let __th_3 = cons(vec![sym("stp-d-off"), 8, 9, 31, 0], __th_2);
-        let __th_4 = cons(vec![sym("stp-d-off"), 10, 11, 31, 2], __th_3);
-        let __th_5 = cons(vec![sym("stp-d-off"), 12, 13, 31, 4], __th_4);
-        cons(vec![sym("stp-d-off"), 14, 15, 31, 6], __th_5)
+        let __th_2 = xa_a64_c4(sym("sub-i"), 31, 31, 64, __th_1);
+        let __th_3 = xa_a64_c5(sym("stp-d-off"), 8, 9, 31, 0, __th_2);
+        let __th_4 = xa_a64_c5(sym("stp-d-off"), 10, 11, 31, 2, __th_3);
+        let __th_5 = xa_a64_c5(sym("stp-d-off"), 12, 13, 31, 4, __th_4);
+        xa_a64_c5(sym("stp-d-off"), 14, 15, 31, 6, __th_5)
     };
     let a1 = {
         let __th_1 = xa_a64kk_lanes(a0, sym("ldr-d"), 0);
-        let __th_2 = cons(vec![sym("movz"), 2, 24, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-movi0"), 31], __th_2);
-        cons(vec![sym("lbl"), ".La_keccak_round"], __th_3)
+        let __th_2 = xa_a64_c4(sym("movz"), 2, 24, 0, __th_1);
+        let __th_3 = xa_a64_c2(sym("v-movi0"), 31, __th_2);
+        xa_a64_c2(sym("lbl"), ".La_keccak_round", __th_3)
     };
     let a2 = cons(vec![sym("v-mov"), 30, 1], xa_a64kk_theta(xa_a64kk_parity(a1, 0), 0));
     let a3 = {
         let __th_1 = xa_a64kk_chi(xa_a64kk_rhopi(a2, 1, xa_air_rt_w1d_kk_rho()), 0);
-        let __th_2 = cons(vec![sym("ldr-d"), 30, 1, 0], __th_1);
-        let __th_3 = cons(vec![sym("v-eor"), 0, 0, 30], __th_2);
-        let __th_4 = cons(vec![sym("add-i"), 1, 1, 8], __th_3);
-        let __th_5 = cons(vec![sym("sub-i"), 2, 2, 1], __th_4);
-        cons(vec![sym("cbnz"), 2, ".La_keccak_round"], __th_5)
+        let __th_2 = xa_a64_c4(sym("ldr-d"), 30, 1, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("v-eor"), 0, 0, 30, __th_2);
+        let __th_4 = xa_a64_c4(sym("add-i"), 1, 1, 8, __th_3);
+        let __th_5 = xa_a64_c4(sym("sub-i"), 2, 2, 1, __th_4);
+        xa_a64_c3(sym("cbnz"), 2, ".La_keccak_round", __th_5)
     };
     reverse(
         {
             let __th_1 = xa_a64ae_wipe_all_vregs(xa_a64kk_lanes(a3, sym("str-d"), 0));
-            let __th_2 = cons(vec![sym("ldp-d-off"), 8, 9, 31, 0], __th_1);
-            let __th_3 = cons(vec![sym("ldp-d-off"), 10, 11, 31, 2], __th_2);
-            let __th_4 = cons(vec![sym("ldp-d-off"), 12, 13, 31, 4], __th_3);
-            let __th_5 = cons(vec![sym("ldp-d-off"), 14, 15, 31, 6], __th_4);
-            let __th_6 = cons(vec![sym("str-q"), 0, 31, 0], __th_5);
-            let __th_7 = cons(vec![sym("str-q"), 0, 31, 16], __th_6);
-            let __th_8 = cons(vec![sym("str-q"), 0, 31, 32], __th_7);
-            let __th_9 = cons(vec![sym("str-q"), 0, 31, 48], __th_8);
-            let __th_10 = cons(vec![sym("add-i"), 31, 31, 64], __th_9);
-            let __th_11 = cons(vec![sym("movz"), 0, 1, 0], __th_10);
-            cons(vec![sym("ret")], __th_11)
+            let __th_2 = xa_a64_c5(sym("ldp-d-off"), 8, 9, 31, 0, __th_1);
+            let __th_3 = xa_a64_c5(sym("ldp-d-off"), 10, 11, 31, 2, __th_2);
+            let __th_4 = xa_a64_c5(sym("ldp-d-off"), 12, 13, 31, 4, __th_3);
+            let __th_5 = xa_a64_c5(sym("ldp-d-off"), 14, 15, 31, 6, __th_4);
+            let __th_6 = xa_a64_c4(sym("str-q"), 0, 31, 0, __th_5);
+            let __th_7 = xa_a64_c4(sym("str-q"), 0, 31, 16, __th_6);
+            let __th_8 = xa_a64_c4(sym("str-q"), 0, 31, 32, __th_7);
+            let __th_9 = xa_a64_c4(sym("str-q"), 0, 31, 48, __th_8);
+            let __th_10 = xa_a64_c4(sym("add-i"), 31, 31, 64, __th_9);
+            let __th_11 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_10);
+            xa_a64_c1(sym("ret"), __th_11)
         }
     )
 }
@@ -1758,14 +2132,14 @@ fn xa_a64kk_ir(lbl: Val) -> Val {
 // local
 fn xa_a64pq_mul(d: Val, a: Val, b: Val, acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("v-rev64-s4"), 16, b], __th_1);
-    let __th_3 = cons(vec![sym("v-mul"), sym("s4"), 16, a, 16], __th_2);
-    let __th_4 = cons(vec![sym("v-addp-s4"), 16, 16, 16], __th_3);
-    let __th_5 = cons(vec![sym("v-uzp1-s4"), 17, a, a], __th_4);
-    let __th_6 = cons(vec![sym("v-uzp1-s4"), 18, b, b], __th_5);
-    let __th_7 = cons(vec![sym("v-umull-s2"), d, 17, 18], __th_6);
-    let __th_8 = cons(vec![sym("v-shll-s2"), 16, 16], __th_7);
-    cons(vec![sym("v-add"), sym("d2"), d, d, 16], __th_8)
+    let __th_2 = xa_a64_c3(sym("v-rev64-s4"), 16, b, __th_1);
+    let __th_3 = xa_a64_c5(sym("v-mul"), sym("s4"), 16, a, 16, __th_2);
+    let __th_4 = xa_a64_c4(sym("v-addp-s4"), 16, 16, 16, __th_3);
+    let __th_5 = xa_a64_c4(sym("v-uzp1-s4"), 17, a, a, __th_4);
+    let __th_6 = xa_a64_c4(sym("v-uzp1-s4"), 18, b, b, __th_5);
+    let __th_7 = xa_a64_c4(sym("v-umull-s2"), d, 17, 18, __th_6);
+    let __th_8 = xa_a64_c3(sym("v-shll-s2"), 16, 16, __th_7);
+    xa_a64_c5(sym("v-add"), sym("d2"), d, d, 16, __th_8)
 }
 
 /// Emit a signed right shift, optionally wrapping its input to a signed 61-bit fixnum first.
@@ -1773,8 +2147,8 @@ fn xa_a64pq_mul(d: Val, a: Val, b: Val, acc: Val) -> Val {
 fn xa_a64pq_shift(d: Val, src: Val, sh: Val, wrap: Val, acc: Val) -> Val {
     if al_truthy(&(wrap)) {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-shl-d2"), d, src, 3], __th_1);
-        cons(vec![sym("v-sshr"), sym("d2"), d, d, (sh + 3)], __th_2)
+        let __th_2 = xa_a64_c4(sym("v-shl-d2"), d, src, 3, __th_1);
+        xa_a64_c5(sym("v-sshr"), sym("d2"), d, d, (sh + 3), __th_2)
     } else {
         cons(vec![sym("v-sshr"), sym("d2"), d, src, sh], acc)
     }
@@ -1785,22 +2159,22 @@ fn xa_a64pq_shift(d: Val, src: Val, sh: Val, wrap: Val, acc: Val) -> Val {
 fn xa_a64pq_mont(d: Val, src: Val, kem: Val, wrap: Val, acc: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-uzp1-s4"), 16, src, src], __th_1);
-        cons(vec![sym("v-mul"), sym("s2"), 16, 16, 22], __th_2)
+        let __th_2 = xa_a64_c4(sym("v-uzp1-s4"), 16, src, src, __th_1);
+        xa_a64_c5(sym("v-mul"), sym("s2"), 16, 16, 22, __th_2)
     };
     let a1 = if al_truthy(&(kem)) {
         {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("v-shl-s2"), 16, 16, 16], __th_1);
-            cons(vec![sym("v-sshr"), sym("s2"), 16, 16, 16], __th_2)
+            let __th_2 = xa_a64_c4(sym("v-shl-s2"), 16, 16, 16, __th_1);
+            xa_a64_c5(sym("v-sshr"), sym("s2"), 16, 16, 16, __th_2)
         }
     } else {
         a0
     };
     xa_a64pq_shift(d, d, (if al_truthy(&(kem)) { 16 } else { 32 }), wrap, {
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("v-smull-s2"), 16, 16, 21], __th_1);
-        cons(vec![sym("v-sub"), sym("d2"), d, src, 16], __th_2)
+        let __th_2 = xa_a64_c4(sym("v-smull-s2"), 16, 16, 21, __th_1);
+        xa_a64_c5(sym("v-sub"), sym("d2"), d, src, 16, __th_2)
     })
 }
 
@@ -1820,7 +2194,7 @@ fn xa_a64pq_constants(kem: Val, acc: Val) -> Val {
     let q = (if al_truthy(&(kem)) { 3329 } else { 8380417 });
     let __th_1 = acc;
     let __th_2 = xa_a64pq_const(sym("d2"), 20, q, __th_1);
-    let __th_3 = cons(vec![sym("v-dup-gpr"), sym("s2"), 21, 12], __th_2);
+    let __th_3 = xa_a64_c4(sym("v-dup-gpr"), sym("s2"), 21, 12, __th_2);
     let __th_4 = xa_a64pq_const(sym("s2"), 22, (if al_truthy(&(kem)) { 62209 } else { 58728449 }), __th_3);
     xa_a64pq_const(sym("d2"), 23, (if al_truthy(&(kem)) { 33554432 } else { 4194304 }), __th_4)
 }
@@ -1835,10 +2209,10 @@ fn xa_a64pq_reduce(d: Val, kem: Val, wrap: Val, acc: Val) -> Val {
     };
     let a1 = {
         let __th_1 = a0;
-        let __th_2 = cons(vec![sym("v-add"), sym("d2"), 19, 19, 23], __th_1);
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("d2"), 19, 19, 23, __th_1);
         let __th_3 = xa_a64pq_shift(19, 19, (if al_truthy(&(kem)) { 26 } else { 23 }), wrap, __th_2);
         let __th_4 = xa_a64pq_mul(19, 19, 20, __th_3);
-        cons(vec![sym("v-sub"), sym("d2"), d, d, 19], __th_4)
+        xa_a64_c5(sym("v-sub"), sym("d2"), d, d, 19, __th_4)
     };
     if al_truthy(&(wrap)) {
         xa_a64pq_shift(d, d, 0, true, a1)
@@ -1854,7 +2228,7 @@ fn xa_a64pq_butterfly(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
     if al_truthy(&(inv)) {
         let a0 = {
             let __th_1 = acc;
-            let __th_2 = cons(vec![sym("v-add"), sym("d2"), 2, 0, 1], __th_1);
+            let __th_2 = xa_a64_c5(sym("v-add"), sym("d2"), 2, 0, 1, __th_1);
             let __th_3 = cons(
                 if al_truthy(&(kem)) {
                     vec![sym("v-sub"), sym("d2"), 1, 1, 0]
@@ -1869,27 +2243,27 @@ fn xa_a64pq_butterfly(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
         let a1 = if al_truthy(&(kem)) {
             {
                 let __th_1 = a0;
-                let __th_2 = cons(vec![sym("cmp-i"), 3, 64], __th_1);
-                let __th_3 = cons(vec![sym("bcond"), "eq", concat(p, "red")], __th_2);
-                let __th_4 = cons(vec![sym("cmp-i"), 3, 256], __th_3);
-                let __th_5 = cons(vec![sym("bcond"), "ne", concat(p, "sum")], __th_4);
-                cons(vec![sym("lbl"), concat(p, "red")], __th_5)
+                let __th_2 = xa_a64_c3(sym("cmp-i"), 3, 64, __th_1);
+                let __th_3 = xa_a64_c3(sym("bcond"), "eq", concat(p, "red"), __th_2);
+                let __th_4 = xa_a64_c3(sym("cmp-i"), 3, 256, __th_3);
+                let __th_5 = xa_a64_c3(sym("bcond"), "ne", concat(p, "sum"), __th_4);
+                xa_a64_c2(sym("lbl"), concat(p, "red"), __th_5)
             }
         } else {
             a0
         };
         let __th_1 = a1;
         let __th_2 = xa_a64pq_reduce(2, kem, None, __th_1);
-        let __th_3 = cons(vec![sym("lbl"), concat(p, "sum")], __th_2);
-        cons(vec![sym("v-mov"), 0, 2], __th_3)
+        let __th_3 = xa_a64_c2(sym("lbl"), concat(p, "sum"), __th_2);
+        xa_a64_c3(sym("v-mov"), 0, 2, __th_3)
     } else {
         let a0 = {
             let __th_1 = acc;
             let __th_2 = xa_a64pq_mul(1, 1, 25, __th_1);
             let __th_3 = xa_a64pq_mont(1, 1, kem, None, __th_2);
-            let __th_4 = cons(vec![sym("v-sub"), sym("d2"), 2, 0, 1], __th_3);
-            let __th_5 = cons(vec![sym("v-add"), sym("d2"), 0, 0, 1], __th_4);
-            cons(vec![sym("v-mov"), 1, 2], __th_5)
+            let __th_4 = xa_a64_c5(sym("v-sub"), sym("d2"), 2, 0, 1, __th_3);
+            let __th_5 = xa_a64_c5(sym("v-add"), sym("d2"), 0, 0, 1, __th_4);
+            xa_a64_c3(sym("v-mov"), 1, 2, __th_5)
         };
         if al_truthy(&(kem)) {
             a0
@@ -1913,18 +2287,18 @@ fn xa_a64pq_ntt_io(p: Val, kem: Val, store: Val, acc: Val) -> Val {
     } else {
         {
             let __th_1 = acc;
-            let __th_2 = cons(vec![sym("cmp-i"), 3, 8], __th_1);
-            let __th_3 = cons(vec![sym("bcond"), "ne", wide], __th_2);
-            let __th_4 = cons(vec![dop, 0, 4, 0], __th_3);
-            let __th_5 = cons(vec![dop, 1, 5, 0], __th_4);
-            let __th_6 = cons(vec![sym("b"), end], __th_5);
-            cons(vec![sym("lbl"), wide], __th_6)
+            let __th_2 = xa_a64_c3(sym("cmp-i"), 3, 8, __th_1);
+            let __th_3 = xa_a64_c3(sym("bcond"), "ne", wide, __th_2);
+            let __th_4 = xa_a64_c4(dop, 0, 4, 0, __th_3);
+            let __th_5 = xa_a64_c4(dop, 1, 5, 0, __th_4);
+            let __th_6 = xa_a64_c2(sym("b"), end, __th_5);
+            xa_a64_c2(sym("lbl"), wide, __th_6)
         }
     };
     let __th_1 = a0;
-    let __th_2 = cons(vec![qop, 0, 4, 0], __th_1);
-    let __th_3 = cons(vec![qop, 1, 5, 0], __th_2);
-    cons(vec![sym("lbl"), end], __th_3)
+    let __th_2 = xa_a64_c4(qop, 0, 4, 0, __th_1);
+    let __th_3 = xa_a64_c4(qop, 1, 5, 0, __th_2);
+    xa_a64_c2(sym("lbl"), end, __th_3)
 }
 
 /// Emit the public layer, block and butterfly loops for one transform.
@@ -1933,16 +2307,8 @@ fn xa_a64pq_ntt_io(p: Val, kem: Val, store: Val, acc: Val) -> Val {
 fn xa_a64pq_ntt_layers(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
     let a0 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("add-i"), 7, 0, 2048], __th_1);
-        let __th_3 = cons(
-            vec![
-                sym("movz"),
-                3,
-                (if al_truthy(&(inv)) { (if al_truthy(&(kem)) { 16 } else { 8 }) } else { 1024 }),
-                0
-            ],
-            __th_2
-        );
+        let __th_2 = xa_a64_c4(sym("add-i"), 7, 0, 2048, __th_1);
+        let __th_3 = xa_a64_c4(sym("movz"), 3, (if al_truthy(&(inv)) { (if al_truthy(&(kem)) { 16 } else { 8 }) } else { 1024 }), 0, __th_2);
         let __th_4 = cons(
             if al_truthy(&(inv)) {
                 vec![sym("movz"), 10, (if al_truthy(&(kem)) { 127 } else { 255 }), 0]
@@ -1951,28 +2317,28 @@ fn xa_a64pq_ntt_layers(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
             },
             __th_3
         );
-        let __th_5 = cons(vec![sym("lbl"), concat(p, "layer")], __th_4);
-        let __th_6 = cons(vec![sym("mov-rr"), 4, 0], __th_5);
-        cons(vec![sym("movz"), 11, 16, 0], __th_6)
+        let __th_5 = xa_a64_c2(sym("lbl"), concat(p, "layer"), __th_4);
+        let __th_6 = xa_a64_c3(sym("mov-rr"), 4, 0, __th_5);
+        xa_a64_c4(sym("movz"), 11, 16, 0, __th_6)
     };
     let a1 = if al_truthy(&(kem)) {
         a0
     } else {
         {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("cmp-i"), 3, 8], __th_1);
-            let __th_3 = cons(vec![sym("bcond"), "ne", concat(p, "stride")], __th_2);
-            let __th_4 = cons(vec![sym("movz"), 11, 8, 0], __th_3);
-            cons(vec![sym("lbl"), concat(p, "stride")], __th_4)
+            let __th_2 = xa_a64_c3(sym("cmp-i"), 3, 8, __th_1);
+            let __th_3 = xa_a64_c3(sym("bcond"), "ne", concat(p, "stride"), __th_2);
+            let __th_4 = xa_a64_c4(sym("movz"), 11, 8, 0, __th_3);
+            xa_a64_c2(sym("lbl"), concat(p, "stride"), __th_4)
         }
     };
     let a2 = (if al_truthy(&(inv)) { cons(vec![sym("add-r-lsl"), 9, 2, 10, 2], a1) } else { a1 });
     let a3 = {
         let __th_1 = a2;
-        let __th_2 = cons(vec![sym("lbl"), concat(p, "block")], __th_1);
-        let __th_3 = cons(vec![sym("add-r"), 5, 4, 3], __th_2);
-        let __th_4 = cons(vec![sym("mov-rr"), 6, 5], __th_3);
-        let __th_5 = cons(vec![sym("ldrsw-x"), 12, 9, 0], __th_4);
+        let __th_2 = xa_a64_c2(sym("lbl"), concat(p, "block"), __th_1);
+        let __th_3 = xa_a64_c4(sym("add-r"), 5, 4, 3, __th_2);
+        let __th_4 = xa_a64_c3(sym("mov-rr"), 6, 5, __th_3);
+        let __th_5 = xa_a64_c4(sym("ldrsw-x"), 12, 9, 0, __th_4);
         cons(
             (if al_truthy(&(inv)) { vec![sym("sub-i"), 9, 9, 4] } else { vec![sym("add-i"), 9, 9, 4] }),
             __th_5
@@ -1985,30 +2351,30 @@ fn xa_a64pq_ntt_layers(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
     };
     let a5 = {
         let __th_1 = a4;
-        let __th_2 = cons(vec![sym("v-dup-gpr"), sym("d2"), 25, 12], __th_1);
-        let __th_3 = cons(vec![sym("lbl"), concat(p, "pair")], __th_2);
+        let __th_2 = xa_a64_c4(sym("v-dup-gpr"), sym("d2"), 25, 12, __th_1);
+        let __th_3 = xa_a64_c2(sym("lbl"), concat(p, "pair"), __th_2);
         let __th_4 = xa_a64pq_ntt_io(p, kem, None, __th_3);
         let __th_5 = xa_a64pq_butterfly(p, kem, inv, __th_4);
         let __th_6 = xa_a64pq_ntt_io(p, kem, true, __th_5);
-        let __th_7 = cons(vec![sym("add-r"), 4, 4, 11], __th_6);
-        let __th_8 = cons(vec![sym("add-r"), 5, 5, 11], __th_7);
-        let __th_9 = cons(vec![sym("cmp-r"), 4, 6], __th_8);
-        let __th_10 = cons(vec![sym("bcond"), "ne", concat(p, "pair")], __th_9);
-        let __th_11 = cons(vec![sym("mov-rr"), 4, 5], __th_10);
-        let __th_12 = cons(vec![sym("cmp-r"), 4, 7], __th_11);
-        cons(vec![sym("bcond"), "ne", concat(p, "block")], __th_12)
+        let __th_7 = xa_a64_c4(sym("add-r"), 4, 4, 11, __th_6);
+        let __th_8 = xa_a64_c4(sym("add-r"), 5, 5, 11, __th_7);
+        let __th_9 = xa_a64_c3(sym("cmp-r"), 4, 6, __th_8);
+        let __th_10 = xa_a64_c3(sym("bcond"), "ne", concat(p, "pair"), __th_9);
+        let __th_11 = xa_a64_c3(sym("mov-rr"), 4, 5, __th_10);
+        let __th_12 = xa_a64_c3(sym("cmp-r"), 4, 7, __th_11);
+        xa_a64_c3(sym("bcond"), "ne", concat(p, "block"), __th_12)
     };
     if al_truthy(&(inv)) {
         let __th_1 = a5;
-        let __th_2 = cons(vec![sym("ubfm"), 10, 10, 1, 63], __th_1);
-        let __th_3 = cons(vec![sym("add-r"), 3, 3, 3], __th_2);
-        let __th_4 = cons(vec![sym("cmp-i"), 3, (if al_truthy(&(kem)) { 1024 } else { 2048 })], __th_3);
-        cons(vec![sym("bcond"), "ne", concat(p, "layer")], __th_4)
+        let __th_2 = xa_a64_c5(sym("ubfm"), 10, 10, 1, 63, __th_1);
+        let __th_3 = xa_a64_c4(sym("add-r"), 3, 3, 3, __th_2);
+        let __th_4 = xa_a64_c3(sym("cmp-i"), 3, (if al_truthy(&(kem)) { 1024 } else { 2048 }), __th_3);
+        xa_a64_c3(sym("bcond"), "ne", concat(p, "layer"), __th_4)
     } else {
         let __th_1 = a5;
-        let __th_2 = cons(vec![sym("ubfm"), 3, 3, 1, 63], __th_1);
-        let __th_3 = cons(vec![sym("cmp-i"), 3, (if al_truthy(&(kem)) { 16 } else { 8 })], __th_2);
-        cons(vec![sym("bcond"), "hs", concat(p, "layer")], __th_3)
+        let __th_2 = xa_a64_c5(sym("ubfm"), 3, 3, 1, 63, __th_1);
+        let __th_3 = xa_a64_c3(sym("cmp-i"), 3, (if al_truthy(&(kem)) { 16 } else { 8 }), __th_2);
+        xa_a64_c3(sym("bcond"), "hs", concat(p, "layer"), __th_3)
     }
 }
 
@@ -2018,24 +2384,24 @@ fn xa_a64pq_kem_inv_final(acc: Val, p: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = xa_a64pq_const(sym("d2"), 25, 1441, __th_1);
     let __th_3 = xa_a64pq_const(sym("d2"), 26, 1397, __th_2);
-    let __th_4 = cons(vec![sym("mov-rr"), 4, 0], __th_3);
-    let __th_5 = cons(vec![sym("add-i"), 5, 0, 1024], __th_4);
-    let __th_6 = cons(vec![sym("mov-rr"), 6, 5], __th_5);
-    let __th_7 = cons(vec![sym("lbl"), concat(p, "scale")], __th_6);
-    let __th_8 = cons(vec![sym("ldr-q"), 0, 4, 0], __th_7);
-    let __th_9 = cons(vec![sym("ldr-q"), 1, 5, 0], __th_8);
-    let __th_10 = cons(vec![sym("v-add"), sym("d2"), 2, 0, 1], __th_9);
-    let __th_11 = cons(vec![sym("v-sub"), sym("d2"), 1, 1, 0], __th_10);
+    let __th_4 = xa_a64_c3(sym("mov-rr"), 4, 0, __th_3);
+    let __th_5 = xa_a64_c4(sym("add-i"), 5, 0, 1024, __th_4);
+    let __th_6 = xa_a64_c3(sym("mov-rr"), 6, 5, __th_5);
+    let __th_7 = xa_a64_c2(sym("lbl"), concat(p, "scale"), __th_6);
+    let __th_8 = xa_a64_c4(sym("ldr-q"), 0, 4, 0, __th_7);
+    let __th_9 = xa_a64_c4(sym("ldr-q"), 1, 5, 0, __th_8);
+    let __th_10 = xa_a64_c5(sym("v-add"), sym("d2"), 2, 0, 1, __th_9);
+    let __th_11 = xa_a64_c5(sym("v-sub"), sym("d2"), 1, 1, 0, __th_10);
     let __th_12 = xa_a64pq_mul(0, 2, 25, __th_11);
     let __th_13 = xa_a64pq_mul(1, 1, 26, __th_12);
     let __th_14 = xa_a64pq_mont(0, 0, true, None, __th_13);
     let __th_15 = xa_a64pq_mont(1, 1, true, None, __th_14);
-    let __th_16 = cons(vec![sym("str-q"), 0, 4, 0], __th_15);
-    let __th_17 = cons(vec![sym("str-q"), 1, 5, 0], __th_16);
-    let __th_18 = cons(vec![sym("add-i"), 4, 4, 16], __th_17);
-    let __th_19 = cons(vec![sym("add-i"), 5, 5, 16], __th_18);
-    let __th_20 = cons(vec![sym("cmp-r"), 4, 6], __th_19);
-    cons(vec![sym("bcond"), "ne", concat(p, "scale")], __th_20)
+    let __th_16 = xa_a64_c4(sym("str-q"), 0, 4, 0, __th_15);
+    let __th_17 = xa_a64_c4(sym("str-q"), 1, 5, 0, __th_16);
+    let __th_18 = xa_a64_c4(sym("add-i"), 4, 4, 16, __th_17);
+    let __th_19 = xa_a64_c4(sym("add-i"), 5, 5, 16, __th_18);
+    let __th_20 = xa_a64_c3(sym("cmp-r"), 4, 6, __th_19);
+    xa_a64_c3(sym("bcond"), "ne", concat(p, "scale"), __th_20)
 }
 
 /// Finish the remaining modes with the scalar routine's last reduction/scale and fixnum normalization.
@@ -2047,9 +2413,9 @@ fn xa_a64pq_ntt_final(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
         let a0 = (if al_truthy(&(inv)) { xa_a64pq_const(sym("d2"), 25, 41978, acc) } else { acc });
         let a1 = {
             let __th_1 = a0;
-            let __th_2 = cons(vec![sym("mov-rr"), 4, 0], __th_1);
-            let __th_3 = cons(vec![sym("lbl"), concat(p, "scale")], __th_2);
-            cons(vec![sym("ldr-q"), 0, 4, 0], __th_3)
+            let __th_2 = xa_a64_c3(sym("mov-rr"), 4, 0, __th_1);
+            let __th_3 = xa_a64_c2(sym("lbl"), concat(p, "scale"), __th_2);
+            xa_a64_c4(sym("ldr-q"), 0, 4, 0, __th_3)
         };
         let a2 = (if al_truthy(&(inv)) { {
             let __th_1 = a1;
@@ -2058,10 +2424,10 @@ fn xa_a64pq_ntt_final(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
         } } else { (if al_truthy(&(kem)) { xa_a64pq_reduce(0, true, None, a1) } else { a1 }) });
         let __th_1 = a2;
         let __th_2 = xa_a64pq_shift(0, 0, 0, true, __th_1);
-        let __th_3 = cons(vec![sym("str-q"), 0, 4, 0], __th_2);
-        let __th_4 = cons(vec![sym("add-i"), 4, 4, 16], __th_3);
-        let __th_5 = cons(vec![sym("cmp-r"), 4, 7], __th_4);
-        cons(vec![sym("bcond"), "ne", concat(p, "scale")], __th_5)
+        let __th_3 = xa_a64_c4(sym("str-q"), 0, 4, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("add-i"), 4, 4, 16, __th_3);
+        let __th_5 = xa_a64_c3(sym("cmp-r"), 4, 7, __th_4);
+        xa_a64_c3(sym("bcond"), "ne", concat(p, "scale"), __th_5)
     }
 }
 
@@ -2073,7 +2439,7 @@ fn xa_a64pq_ntt_mode(p: Val, kem: Val, inv: Val, acc: Val) -> Val {
     let __th_1 = a1;
     let __th_2 = xa_a64pq_ntt_layers(p, kem, inv, __th_1);
     let __th_3 = xa_a64pq_ntt_final(p, kem, inv, __th_2);
-    cons(vec![sym("b"), ".La_pqn_done"], __th_3)
+    xa_a64_c2(sym("b"), ".La_pqn_done", __th_3)
 }
 
 /// Clear the vector registers that held polynomial data before returning.
@@ -2088,20 +2454,20 @@ fn xa_a64pq_ntt_ir(lbl: Val) -> Val {
     reverse(
         {
             let __th_1 = vec![vec![sym("lbl"), lbl]];
-            let __th_2 = cons(vec![sym("cbz"), 1, ".La_pqn_df"], __th_1);
-            let __th_3 = cons(vec![sym("cmp-i"), 1, 1], __th_2);
-            let __th_4 = cons(vec![sym("bcond"), "eq", ".La_pqn_di"], __th_3);
-            let __th_5 = cons(vec![sym("cmp-i"), 1, 2], __th_4);
-            let __th_6 = cons(vec![sym("bcond"), "eq", ".La_pqn_kf"], __th_5);
-            let __th_7 = cons(vec![sym("b"), ".La_pqn_ki"], __th_6);
+            let __th_2 = xa_a64_c3(sym("cbz"), 1, ".La_pqn_df", __th_1);
+            let __th_3 = xa_a64_c3(sym("cmp-i"), 1, 1, __th_2);
+            let __th_4 = xa_a64_c3(sym("bcond"), "eq", ".La_pqn_di", __th_3);
+            let __th_5 = xa_a64_c3(sym("cmp-i"), 1, 2, __th_4);
+            let __th_6 = xa_a64_c3(sym("bcond"), "eq", ".La_pqn_kf", __th_5);
+            let __th_7 = xa_a64_c2(sym("b"), ".La_pqn_ki", __th_6);
             let __th_8 = xa_a64pq_ntt_mode(".La_pqn_df", None, None, __th_7);
             let __th_9 = xa_a64pq_ntt_mode(".La_pqn_di", None, true, __th_8);
             let __th_10 = xa_a64pq_ntt_mode(".La_pqn_kf", true, None, __th_9);
             let __th_11 = xa_a64pq_ntt_mode(".La_pqn_ki", true, true, __th_10);
-            let __th_12 = cons(vec![sym("lbl"), ".La_pqn_done"], __th_11);
+            let __th_12 = xa_a64_c2(sym("lbl"), ".La_pqn_done", __th_11);
             let __th_13 = xa_a64pq_clear(vec![0, 1, 2, 16, 17, 18, 19, 25], __th_12);
-            let __th_14 = cons(vec![sym("movz"), 0, 1, 0], __th_13);
-            cons(vec![sym("ret")], __th_14)
+            let __th_14 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_13);
+            xa_a64_c1(sym("ret"), __th_14)
         }
     )
 }
@@ -2112,24 +2478,24 @@ fn xa_a64pq_ntt_ir(lbl: Val) -> Val {
 fn xa_a64pq_mul_dsa(acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = xa_a64pq_constants(None, __th_1);
-    let __th_3 = cons(vec![sym("add-i"), 6, 0, 2048], __th_2);
-    let __th_4 = cons(vec![sym("lbl"), ".La_pqm_dsa"], __th_3);
-    let __th_5 = cons(vec![sym("ldr-q"), 0, 1, 0], __th_4);
-    let __th_6 = cons(vec![sym("ldr-q"), 1, 2, 0], __th_5);
+    let __th_3 = xa_a64_c4(sym("add-i"), 6, 0, 2048, __th_2);
+    let __th_4 = xa_a64_c2(sym("lbl"), ".La_pqm_dsa", __th_3);
+    let __th_5 = xa_a64_c4(sym("ldr-q"), 0, 1, 0, __th_4);
+    let __th_6 = xa_a64_c4(sym("ldr-q"), 1, 2, 0, __th_5);
     let __th_7 = xa_a64pq_mul(0, 0, 1, __th_6);
     let __th_8 = xa_a64pq_mont(0, 0, None, true, __th_7);
-    let __th_9 = cons(vec![sym("cbz"), 3, ".La_pqm_store"], __th_8);
-    let __th_10 = cons(vec![sym("ldr-q"), 1, 0, 0], __th_9);
-    let __th_11 = cons(vec![sym("v-add"), sym("d2"), 0, 0, 1], __th_10);
+    let __th_9 = xa_a64_c3(sym("cbz"), 3, ".La_pqm_store", __th_8);
+    let __th_10 = xa_a64_c4(sym("ldr-q"), 1, 0, 0, __th_9);
+    let __th_11 = xa_a64_c5(sym("v-add"), sym("d2"), 0, 0, 1, __th_10);
     let __th_12 = xa_a64pq_reduce(0, None, true, __th_11);
-    let __th_13 = cons(vec![sym("lbl"), ".La_pqm_store"], __th_12);
-    let __th_14 = cons(vec![sym("str-q"), 0, 0, 0], __th_13);
-    let __th_15 = cons(vec![sym("add-i"), 0, 0, 16], __th_14);
-    let __th_16 = cons(vec![sym("add-i"), 1, 1, 16], __th_15);
-    let __th_17 = cons(vec![sym("add-i"), 2, 2, 16], __th_16);
-    let __th_18 = cons(vec![sym("cmp-r"), 0, 6], __th_17);
-    let __th_19 = cons(vec![sym("bcond"), "ne", ".La_pqm_dsa"], __th_18);
-    cons(vec![sym("b"), ".La_pqm_done"], __th_19)
+    let __th_13 = xa_a64_c2(sym("lbl"), ".La_pqm_store", __th_12);
+    let __th_14 = xa_a64_c4(sym("str-q"), 0, 0, 0, __th_13);
+    let __th_15 = xa_a64_c4(sym("add-i"), 0, 0, 16, __th_14);
+    let __th_16 = xa_a64_c4(sym("add-i"), 1, 1, 16, __th_15);
+    let __th_17 = xa_a64_c4(sym("add-i"), 2, 2, 16, __th_16);
+    let __th_18 = xa_a64_c3(sym("cmp-r"), 0, 6, __th_17);
+    let __th_19 = xa_a64_c3(sym("bcond"), "ne", ".La_pqm_dsa", __th_18);
+    xa_a64_c2(sym("b"), ".La_pqm_done", __th_19)
 }
 
 /// Emit one ML-KEM coefficient pair at a time, summing products over the public term count first.
@@ -2137,46 +2503,46 @@ fn xa_a64pq_mul_dsa(acc: Val) -> Val {
 // local
 fn xa_a64pq_mul_kem(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("lbl"), ".La_pqm_kem"], __th_1);
+    let __th_2 = xa_a64_c2(sym("lbl"), ".La_pqm_kem", __th_1);
     let __th_3 = xa_a64pq_constants(true, __th_2);
-    let __th_4 = cons(vec![sym("ubfm"), 3, 3, 2, 63], __th_3);
-    let __th_5 = cons(vec![sym("add-i"), 6, 0, 2048], __th_4);
-    let __th_6 = cons(vec![sym("lbl"), ".La_pqm_pair"], __th_5);
-    let __th_7 = cons(vec![sym("mov-rr"), 7, 1], __th_6);
-    let __th_8 = cons(vec![sym("mov-rr"), 9, 2], __th_7);
-    let __th_9 = cons(vec![sym("mov-rr"), 10, 3], __th_8);
-    let __th_10 = cons(vec![sym("v-movi0"), 4], __th_9);
-    let __th_11 = cons(vec![sym("v-movi0"), 5], __th_10);
-    let __th_12 = cons(vec![sym("lbl"), ".La_pqm_term"], __th_11);
-    let __th_13 = cons(vec![sym("ldr-q"), 0, 7, 0], __th_12);
-    let __th_14 = cons(vec![sym("ldr-q"), 1, 9, 0], __th_13);
+    let __th_4 = xa_a64_c5(sym("ubfm"), 3, 3, 2, 63, __th_3);
+    let __th_5 = xa_a64_c4(sym("add-i"), 6, 0, 2048, __th_4);
+    let __th_6 = xa_a64_c2(sym("lbl"), ".La_pqm_pair", __th_5);
+    let __th_7 = xa_a64_c3(sym("mov-rr"), 7, 1, __th_6);
+    let __th_8 = xa_a64_c3(sym("mov-rr"), 9, 2, __th_7);
+    let __th_9 = xa_a64_c3(sym("mov-rr"), 10, 3, __th_8);
+    let __th_10 = xa_a64_c2(sym("v-movi0"), 4, __th_9);
+    let __th_11 = xa_a64_c2(sym("v-movi0"), 5, __th_10);
+    let __th_12 = xa_a64_c2(sym("lbl"), ".La_pqm_term", __th_11);
+    let __th_13 = xa_a64_c4(sym("ldr-q"), 0, 7, 0, __th_12);
+    let __th_14 = xa_a64_c4(sym("ldr-q"), 1, 9, 0, __th_13);
     let __th_15 = xa_a64pq_mul(2, 0, 1, __th_14);
-    let __th_16 = cons(vec![sym("v-add"), sym("d2"), 4, 4, 2], __th_15);
-    let __th_17 = cons(vec![sym("v-ext"), 1, 1, 1, 8], __th_16);
+    let __th_16 = xa_a64_c5(sym("v-add"), sym("d2"), 4, 4, 2, __th_15);
+    let __th_17 = xa_a64_c5(sym("v-ext"), 1, 1, 1, 8, __th_16);
     let __th_18 = xa_a64pq_mul(2, 0, 1, __th_17);
-    let __th_19 = cons(vec![sym("v-add"), sym("d2"), 5, 5, 2], __th_18);
-    let __th_20 = cons(vec![sym("add-r"), 7, 7, 4], __th_19);
-    let __th_21 = cons(vec![sym("add-i"), 9, 9, 2048], __th_20);
-    let __th_22 = cons(vec![sym("sub-i"), 10, 10, 1], __th_21);
-    let __th_23 = cons(vec![sym("cbnz"), 10, ".La_pqm_term"], __th_22);
-    let __th_24 = cons(vec![sym("ldrsw-x"), 12, 5, 0], __th_23);
-    let __th_25 = cons(vec![sym("v-dup-gpr"), sym("d2"), 25, 12], __th_24);
-    let __th_26 = cons(vec![sym("v-dup-elt"), sym("d2"), 0, 4, 1], __th_25);
+    let __th_19 = xa_a64_c5(sym("v-add"), sym("d2"), 5, 5, 2, __th_18);
+    let __th_20 = xa_a64_c4(sym("add-r"), 7, 7, 4, __th_19);
+    let __th_21 = xa_a64_c4(sym("add-i"), 9, 9, 2048, __th_20);
+    let __th_22 = xa_a64_c4(sym("sub-i"), 10, 10, 1, __th_21);
+    let __th_23 = xa_a64_c3(sym("cbnz"), 10, ".La_pqm_term", __th_22);
+    let __th_24 = xa_a64_c4(sym("ldrsw-x"), 12, 5, 0, __th_23);
+    let __th_25 = xa_a64_c4(sym("v-dup-gpr"), sym("d2"), 25, 12, __th_24);
+    let __th_26 = xa_a64_c5(sym("v-dup-elt"), sym("d2"), 0, 4, 1, __th_25);
     let __th_27 = xa_a64pq_mont(0, 0, true, true, __th_26);
     let __th_28 = xa_a64pq_mul(0, 0, 25, __th_27);
-    let __th_29 = cons(vec![sym("v-add"), sym("d2"), 0, 0, 4], __th_28);
-    let __th_30 = cons(vec![sym("v-ext"), 1, 5, 5, 8], __th_29);
-    let __th_31 = cons(vec![sym("v-add"), sym("d2"), 1, 1, 5], __th_30);
+    let __th_29 = xa_a64_c5(sym("v-add"), sym("d2"), 0, 0, 4, __th_28);
+    let __th_30 = xa_a64_c5(sym("v-ext"), 1, 5, 5, 8, __th_29);
+    let __th_31 = xa_a64_c5(sym("v-add"), sym("d2"), 1, 1, 5, __th_30);
     let __th_32 = xa_a64pq_mont(0, 0, true, true, __th_31);
     let __th_33 = xa_a64pq_mont(1, 1, true, true, __th_32);
-    let __th_34 = cons(vec![sym("v-zip1-d"), 0, 0, 1], __th_33);
-    let __th_35 = cons(vec![sym("str-q"), 0, 0, 0], __th_34);
-    let __th_36 = cons(vec![sym("add-i"), 0, 0, 16], __th_35);
-    let __th_37 = cons(vec![sym("add-i"), 1, 1, 16], __th_36);
-    let __th_38 = cons(vec![sym("add-i"), 2, 2, 16], __th_37);
-    let __th_39 = cons(vec![sym("add-i"), 5, 5, 8], __th_38);
-    let __th_40 = cons(vec![sym("cmp-r"), 0, 6], __th_39);
-    cons(vec![sym("bcond"), "ne", ".La_pqm_pair"], __th_40)
+    let __th_34 = xa_a64_c4(sym("v-zip1-d"), 0, 0, 1, __th_33);
+    let __th_35 = xa_a64_c4(sym("str-q"), 0, 0, 0, __th_34);
+    let __th_36 = xa_a64_c4(sym("add-i"), 0, 0, 16, __th_35);
+    let __th_37 = xa_a64_c4(sym("add-i"), 1, 1, 16, __th_36);
+    let __th_38 = xa_a64_c4(sym("add-i"), 2, 2, 16, __th_37);
+    let __th_39 = xa_a64_c4(sym("add-i"), 5, 5, 8, __th_38);
+    let __th_40 = xa_a64_c3(sym("cmp-r"), 0, 6, __th_39);
+    xa_a64_c3(sym("bcond"), "ne", ".La_pqm_pair", __th_40)
 }
 
 /// Emit rt_pqmul_avx2 (d, a, b, ctl, a_stride, signed_zetas) -> 1 for the validated spec.
@@ -2185,14 +2551,14 @@ fn xa_a64pq_mul_ir(lbl: Val) -> Val {
     reverse(
         {
             let __th_1 = vec![vec![sym("lbl"), lbl]];
-            let __th_2 = cons(vec![sym("cmp-i"), 3, 2], __th_1);
-            let __th_3 = cons(vec![sym("bcond"), "hs", ".La_pqm_kem"], __th_2);
+            let __th_2 = xa_a64_c3(sym("cmp-i"), 3, 2, __th_1);
+            let __th_3 = xa_a64_c3(sym("bcond"), "hs", ".La_pqm_kem", __th_2);
             let __th_4 = xa_a64pq_mul_dsa(__th_3);
             let __th_5 = xa_a64pq_mul_kem(__th_4);
-            let __th_6 = cons(vec![sym("lbl"), ".La_pqm_done"], __th_5);
+            let __th_6 = xa_a64_c2(sym("lbl"), ".La_pqm_done", __th_5);
             let __th_7 = xa_a64pq_clear(vec![0, 1, 2, 4, 5, 16, 17, 18, 19, 25], __th_6);
-            let __th_8 = cons(vec![sym("movz"), 0, 1, 0], __th_7);
-            cons(vec![sym("ret")], __th_8)
+            let __th_8 = xa_a64_c4(sym("movz"), 0, 1, 0, __th_7);
+            xa_a64_c1(sym("ret"), __th_8)
         }
     )
 }
@@ -2215,6 +2581,10 @@ pub fn xa_a64_aead_leaf_ir(fname: Val, lbl: Val) -> Val {
         xa_a64ae_gcm_ir(lbl, 14, ".La_g256")
     } else if (fname == "rt_aead_chacha20_avx2") {
         xa_a64cc_ir(lbl)
+    } else if (fname == "rt_aead_chacha20_block_hw") {
+        xa_a64cc_block_ir(lbl)
+    } else if (fname == "rt_aead_chacha20_xor_hw") {
+        xa_a64cc_xor_ir(lbl)
     } else if (fname == "rt_sha512_hw_probe") {
         xa_a64ae_cap_probe(lbl, "ALIEN_NO_HW_SHA=1", vec![vec![21, 3]])
     } else if (fname == "rt_pqc_hw_probe") {
@@ -2236,9 +2606,9 @@ pub fn xa_a64_aead_leaf_ir(fname: Val, lbl: Val) -> Val {
 // local
 fn xa_a64_sha1_k(acc: Val, vreg: Val, lo: Val, hi: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(vec![sym("movz"), 3, lo, 0], __th_1);
-    let __th_3 = cons(vec![sym("movk"), 3, hi, 1], __th_2);
-    cons(vec![sym("v-dup-gpr"), sym("s4"), vreg, 3], __th_3)
+    let __th_2 = xa_a64_c4(sym("movz"), 3, lo, 0, __th_1);
+    let __th_3 = xa_a64_c4(sym("movk"), 3, hi, 1, __th_2);
+    xa_a64_c4(sym("v-dup-gpr"), sym("s4"), vreg, 3, __th_3)
 }
 
 /// Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
@@ -2254,14 +2624,14 @@ fn xa_a64_sha1_group(acc: Val, g: Val) -> Val {
     let op = (if (g < 5) { sym("v-sha1c") } else { (if (g < 10) { sym("v-sha1p") } else { (if (g < 15) { sym("v-sha1m") } else { sym("v-sha1p") }) }) });
     let a1 = {
         let __th_1 = acc;
-        let __th_2 = cons(vec![sym("v-add"), sym("s4"), 3, m0, kreg], __th_1);
-        let __th_3 = cons(vec![sym("v-sha1h"), e_nxt, 0], __th_2);
-        cons(vec![op, 0, e_cur, 3], __th_3)
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 3, m0, kreg, __th_1);
+        let __th_3 = xa_a64_c3(sym("v-sha1h"), e_nxt, 0, __th_2);
+        xa_a64_c4(op, 0, e_cur, 3, __th_3)
     };
     if (g < 16) {
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("v-sha1su0"), m0, m1, m2], __th_1);
-        cons(vec![sym("v-sha1su1"), m0, m3], __th_2)
+        let __th_2 = xa_a64_c4(sym("v-sha1su0"), m0, m1, m2, __th_1);
+        xa_a64_c3(sym("v-sha1su1"), m0, m3, __th_2)
     } else {
         a1
     }
@@ -2281,42 +2651,42 @@ fn xa_a64_sha1_groups(acc: Val, g: Val) -> Val {
 pub fn xa_a64_sha1_hw_ir(lbl: Val) -> Val {
     let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("cmp-i"), 2, 0], __th_1);
-        cons(vec![sym("bcond"), "le", ".La_sha1_done"], __th_2)
+        let __th_2 = xa_a64_c3(sym("cmp-i"), 2, 0, __th_1);
+        xa_a64_c3(sym("bcond"), "le", ".La_sha1_done", __th_2)
     };
     let a1 = xa_a64_sha1_k(xa_a64_sha1_k(xa_a64_sha1_k(xa_a64_sha1_k(a0, 16, 31129, 23170), 17, 60321, 28377), 18, 48348, 36635), 19, 49622, 51810);
     let a2 = {
         let __th_1 = a1;
-        let __th_2 = cons(vec![sym("movz"), 3, 0, 0], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 0, 0, 0], __th_2);
-        let __th_4 = cons(vec![sym("ldr-s"), 1, 0, 16], __th_3);
-        let __th_5 = cons(vec![sym("lbl"), ".La_sha1_blk"], __th_4);
-        let __th_6 = cons(vec![sym("v-mov"), 20, 0], __th_5);
-        let __th_7 = cons(vec![sym("v-mov"), 21, 1], __th_6);
-        let __th_8 = cons(vec![sym("ldr-q"), 4, 1, 0], __th_7);
-        let __th_9 = cons(vec![sym("v-rev32"), 4, 4], __th_8);
-        let __th_10 = cons(vec![sym("ldr-q"), 5, 1, 16], __th_9);
-        let __th_11 = cons(vec![sym("v-rev32"), 5, 5], __th_10);
-        let __th_12 = cons(vec![sym("ldr-q"), 6, 1, 32], __th_11);
-        let __th_13 = cons(vec![sym("v-rev32"), 6, 6], __th_12);
-        let __th_14 = cons(vec![sym("ldr-q"), 7, 1, 48], __th_13);
-        let __th_15 = cons(vec![sym("v-rev32"), 7, 7], __th_14);
-        cons(vec![sym("add-i"), 1, 1, 64], __th_15)
+        let __th_2 = xa_a64_c4(sym("movz"), 3, 0, 0, __th_1);
+        let __th_3 = xa_a64_c4(sym("ldr-q"), 0, 0, 0, __th_2);
+        let __th_4 = xa_a64_c4(sym("ldr-s"), 1, 0, 16, __th_3);
+        let __th_5 = xa_a64_c2(sym("lbl"), ".La_sha1_blk", __th_4);
+        let __th_6 = xa_a64_c3(sym("v-mov"), 20, 0, __th_5);
+        let __th_7 = xa_a64_c3(sym("v-mov"), 21, 1, __th_6);
+        let __th_8 = xa_a64_c4(sym("ldr-q"), 4, 1, 0, __th_7);
+        let __th_9 = xa_a64_c3(sym("v-rev32"), 4, 4, __th_8);
+        let __th_10 = xa_a64_c4(sym("ldr-q"), 5, 1, 16, __th_9);
+        let __th_11 = xa_a64_c3(sym("v-rev32"), 5, 5, __th_10);
+        let __th_12 = xa_a64_c4(sym("ldr-q"), 6, 1, 32, __th_11);
+        let __th_13 = xa_a64_c3(sym("v-rev32"), 6, 6, __th_12);
+        let __th_14 = xa_a64_c4(sym("ldr-q"), 7, 1, 48, __th_13);
+        let __th_15 = xa_a64_c3(sym("v-rev32"), 7, 7, __th_14);
+        xa_a64_c4(sym("add-i"), 1, 1, 64, __th_15)
     };
     let a3 = {
         let __th_1 = xa_a64_sha1_groups(a2, 0);
-        let __th_2 = cons(vec![sym("v-add"), sym("s4"), 0, 0, 20], __th_1);
-        let __th_3 = cons(vec![sym("v-add"), sym("s4"), 1, 1, 21], __th_2);
-        let __th_4 = cons(vec![sym("subs-i"), 2, 2, 1], __th_3);
-        let __th_5 = cons(vec![sym("bcond"), "ne", ".La_sha1_blk"], __th_4);
-        let __th_6 = cons(vec![sym("str-q"), 0, 0, 0], __th_5);
-        cons(vec![sym("str-s"), 1, 0, 16], __th_6)
+        let __th_2 = xa_a64_c5(sym("v-add"), sym("s4"), 0, 0, 20, __th_1);
+        let __th_3 = xa_a64_c5(sym("v-add"), sym("s4"), 1, 1, 21, __th_2);
+        let __th_4 = xa_a64_c4(sym("subs-i"), 2, 2, 1, __th_3);
+        let __th_5 = xa_a64_c3(sym("bcond"), "ne", ".La_sha1_blk", __th_4);
+        let __th_6 = xa_a64_c4(sym("str-q"), 0, 0, 0, __th_5);
+        xa_a64_c4(sym("str-s"), 1, 0, 16, __th_6)
     };
     reverse(
         {
             let __th_1 = xa_a64ae_zero_vregs(a3, vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]);
-            let __th_2 = cons(vec![sym("lbl"), ".La_sha1_done"], __th_1);
-            cons(vec![sym("ret")], __th_2)
+            let __th_2 = xa_a64_c2(sym("lbl"), ".La_sha1_done", __th_1);
+            xa_a64_c1(sym("ret"), __th_2)
         }
     )
 }

@@ -725,9 +725,10 @@ func xcaStepBm(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		n := func() any { if alTruthy(xavStrEndsWithP(s, "0")) { return 0 }; return 1 }()
 		mask := xcaBmAv(n, immr, imms)
 		a := xcaRz(st, rn)
+		ut := ((n == 1) && (immr == 61) && (imms == 60))
 		r := func() any {
 			if alTruthy(xavStrStartsWithP(s, "and")) {
-				return xctAnd(a, mask)
+				return xctAndRaw(a, mask, ut)
 			} else if alTruthy(xavStrStartsWithP(s, "orr")) {
 				return xctOr(a, mask)
 			} else {
@@ -1602,11 +1603,26 @@ func xcaStepPair(c XaiCfgMap, st any, ins any, idx int64) any {
 }
 
 // Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-// writes it, with distinct value numbers for the two loaded words: (values c st).
+// writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 func xcaLdPair(c XaiCfgMap, st any, idx int64, k1 int64, k2 int64, b int64, off int64, w int64) (any, any) {
 	c1, st1, _, _ := xcaLd(c, st, idx, k1, b, -1, 1, off, w, nil, xcbFresh(idx))
 	c2, st2, _, _ := xcaLd(c1, st, idx, k2, b, -1, 1, alWrap((off + w)), w, nil, alCat(xcbFresh(idx), "p"))
-	return c2, func() any { if (k1 == 31) { return st2 }; return xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1)) }()
+	so := func() any { if (w == 8) { return xctSo(xcbReg(st, b)) }; return nil }()
+	o1 := func() any { if (so == nil) { return nil }; return xcbFxAdd(so, off) }()
+	sv1 := func() any { if (o1 == nil) { return nil }; return alGet(alAt(st1, 3), alCat("sv", alStr(o1))) }()
+	st3 := func() any { if (k1 == 31) { return st2 }; return xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1)) }()
+	return c2, func() any {
+		if (sv1 == nil) {
+			return st3
+		} else {
+			return []any{
+				alAt(st3, 0),
+				alAt(st3, 1),
+				alAt(st3, 2),
+				alPut(alAt(st3, 3), alCat("sv", alStr(alHead(sv1))), sv1),
+			}
+		}
+	}()
 }
 
 // PC-relative address materialization and literal-pool style global loads/stores.
@@ -1656,7 +1672,7 @@ func xcaStepAdr(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		), st, 3, nil
 	} else {
 		codeP := alOr(xavA64LocalLblP(lbl), func() any { return (!stringp(lbl)) })
-		p := func() any { if alTruthy(codeP) { return xctPub() }; return xctPtrAv(alCat("g:", alStr(lbl)), "obj") }()
+		p := func() any { if alTruthy(codeP) { return xctPub() }; return xcbGptrAv(lbl) }()
 		if alEq(op, alSym("adr-lbl")) {
 			st1 := xcaWz(st, r1, p, xcbFresh(idx))
 			return c, func() any { if ((!(r1 == 31)) && alTruthy(xcbFnHasJtblP(c, lbl))) { return xcbMarkJtb(st1, r1, lbl) }; return st1 }(), 0, nil
@@ -2357,9 +2373,9 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 			} else if alTruthy(sg) {
 				return alCons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))))
 			} else if (alEq(op, alSym("cbz")) && (!(rvn == nil))) {
-				return alCons(st, xcbApplyDiz(st, rvn))
+				return alCons(st, xcbApplyDiz(st, sp, rvn))
 			} else if (alEq(op, alSym("cbnz")) && (!(rvn == nil))) {
-				return alCons(xcbApplyDiz(st, rvn), st)
+				return alCons(xcbApplyDiz(st, sp, rvn), st)
 			} else {
 				return alCons(st, st)
 			}

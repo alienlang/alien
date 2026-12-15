@@ -1915,7 +1915,20 @@ private func xaCompRtLiveW1dSubs(_ visited: Any?, _ acc: Any?, _ em: Any?) -> An
         }
     }())
     let s7 = ((visited.index(forKey: "rt_d_sha1_iv") != nil) ? xaCompRtLiveFromForms(xaAirRtW1dSha1Data(), nil, visited, nil, s6.0, s6.1) : s6)
-    let s8 = ((visited.index(forKey: "rt_d_hmac_sha256_bad_st") != nil) ? xaCompRtLiveFromForms(xaAirRtW1dHmacData(), nil, visited, nil, s7.0, s7.1) : s7)
+    let s8 = ({
+        if ((visited.index(forKey: "rt_d_hmac_sha256_bad_st") != nil) ||
+            (visited.index(forKey: "rt_d_sha256_mid_bad_blk") != nil) ||
+            (visited.index(forKey: "rt_d_sha256_mid_bad_arg") != nil) ||
+            (visited.index(forKey: "rt_d_sha256_slice_bad_arg") != nil) ||
+            (visited.index(forKey: "rt_d_cc_bad_key") != nil) ||
+            (visited.index(forKey: "rt_d_cc_bad_nonce") != nil) ||
+            (visited.index(forKey: "rt_d_cc_bad_ctr") != nil) ||
+            (visited.index(forKey: "rt_d_cc_ctr_ovf") != nil)) {
+            return xaCompRtLiveFromForms(xaAirRtW1dHmacData(), nil, visited, nil, s7.0, s7.1)
+        } else {
+            return s7
+        }
+    }())
     let s9 = ({
         if ((visited.index(forKey: "rt_d_modexp_hw_flags") != nil) ||
             (visited.index(forKey: "rt_d_modexp_bad") != nil)) {

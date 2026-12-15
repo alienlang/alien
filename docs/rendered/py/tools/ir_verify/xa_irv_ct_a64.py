@@ -513,7 +513,8 @@ def xca_step_bm(c: XaiCfgMap, st, ins, idx: int):
         n = (0 if al_truthy(xav_str_ends_with_p(s, "0")) else 1)
         mask = xca_bm_av(n, immr, imms)
         a = xca_rz(st, rn)
-        r = (xct_and(a, mask) if al_truthy(xav_str_starts_with_p(s, "and")) else (xct_or(a, mask) if al_truthy(xav_str_starts_with_p(s, "orr")) else xct_xor(a, mask)))
+        ut = (al_bool(al_num_eq(n, 1)) and (al_bool(al_num_eq(immr, 61)) and al_bool(al_num_eq(imms, 60))))
+        r = (xct_and_raw(a, mask, ut) if al_truthy(xav_str_starts_with_p(s, "and")) else (xct_or(a, mask) if al_truthy(xav_str_starts_with_p(s, "orr")) else xct_xor(a, mask)))
         return (c, (
             xcb_set(st, 31, xct_with_rs(r, xct_rs(r), None))
             if al_num_eq(d, 31)
@@ -1181,11 +1182,19 @@ def xca_step_pair(c: XaiCfgMap, st, ins, idx: int):
             return (c1, st1, 0, None)
 
 # Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-# writes it, with distinct value numbers for the two loaded words: (values c st).
+# writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 def xca_ld_pair(c: XaiCfgMap, st, idx: int, k1: int, k2: int, b: int, off: int, w: int):
     c1, st1, x1, y1 = xca_ld(c, st, idx, k1, b, -1, 1, off, w, None, xcb_fresh(idx))
     c2, st2, x2, y2 = xca_ld(c1, st, idx, k2, b, -1, 1, al_wrap((off + w)), w, None, (xcb_fresh(idx) + "p"))
-    return (c2, (st2 if al_num_eq(k1, 31) else xcb_set_vn(st2, k1, xcb_reg(st1, k1), xcb_vn(st1, k1))))
+    so = (xct_so(xcb_reg(st, b)) if al_num_eq(w, 8) else None)
+    o1 = (None if (so is None) else xcb_fx_add(so, off))
+    sv1 = (None if (o1 is None) else (al_at(st1, 3)).get(("sv" + str(o1))))
+    st3 = (st2 if al_num_eq(k1, 31) else xcb_set_vn(st2, k1, xcb_reg(st1, k1), xcb_vn(st1, k1)))
+    return (c2, (
+        st3
+        if (sv1 is None)
+        else [al_at(st3, 0), al_at(st3, 1), al_at(st3, 2), map_put(al_at(st3, 3), ("sv" + str(head(sv1))), sv1)]
+    ))
 
 # PC-relative address materialization and literal-pool style global loads/stores.
 def xca_step_adr(c: XaiCfgMap, st, ins, idx: int):
@@ -1218,7 +1227,7 @@ def xca_step_adr(c: XaiCfgMap, st, ins, idx: int):
         return (xct_viol(c, (xcb_where(c, idx) + ": invalid AArch64 operand in " + str(op) + " (fail closed)")), st, 3, None)
     else:
         code_p = al_or(xav_a64_local_lbl_p(lbl), lambda: al_bool((not stringp(lbl))))
-        p = (xct_pub() if al_truthy(code_p) else xct_ptr_av(("g:" + str(lbl)), "obj"))
+        p = (xct_pub() if al_truthy(code_p) else xcb_gptr_av(lbl))
         if al_eq(op, sym("adr-lbl")):
             st1 = xca_wz(st, r1, p, xcb_fresh(idx))
             return (c, (
@@ -1741,7 +1750,7 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
         )
         rvn = (None if (al_truthy(bc) or al_truthy(tb) or al_truthy(secret)) else xcb_vn(st, nth(1, ins)))
         sp = xca_sp(st)
-        sts = (xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) if al_truthy(sg) else (cons(st, xcb_apply_diz(st, rvn)) if (al_eq(op, sym("cbz")) and (not (rvn is None))) else (cons(xcb_apply_diz(st, rvn), st) if (al_eq(op, sym("cbnz")) and (not (rvn is None))) else cons(st, st))))))
+        sts = (xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) if al_truthy(sg) else (cons(st, xcb_apply_diz(st, sp, rvn)) if (al_eq(op, sym("cbz")) and (not (rvn is None))) else (cons(xcb_apply_diz(st, sp, rvn), st) if (al_eq(op, sym("cbnz")) and (not (rvn is None))) else cons(st, st))))))
         return xca_cond_out(c1, sts, idx, dec, tgt)
 
 # Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -1017,6 +1017,22 @@ pub fn xae_b_bytes_sha256_slice(args: Val, genv: Val) -> Val {
         xae_raise("Runtime type error: bytes-sha256-slice expects i64");
     }
     bytes_sha256_slice(hdr, data, off, slen)
+}
+
+/// Builtin handler for RFC 8439 bytes-chacha20-block(key, counter, nonce) delegating directly to the compiled builtin.
+pub fn xae_b_bytes_chacha20_block(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("bytes-chacha20-block expects 3 arguments");
+    }
+    bytes_chacha20_block(nth(0, args), nth(1, args), nth(2, args))
+}
+
+/// Builtin handler for RFC 8439 bytes-chacha20-xor(key, counter, nonce, data) delegating directly to the compiled builtin.
+pub fn xae_b_bytes_chacha20_xor(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("bytes-chacha20-xor expects 4 arguments");
+    }
+    bytes_chacha20_xor(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
 }
 
 /// Builtin handler for symbol-to-string mapping nil to "nil" and rejecting non-symbols with Runtime type error.

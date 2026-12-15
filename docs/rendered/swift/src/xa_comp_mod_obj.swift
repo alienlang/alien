@@ -1529,6 +1529,8 @@ private func xaObjX64TrampsShaken(_ tcR15P: Any?, _ androidP: Any?, _ win64P: An
             (xaSbHasP("rt_aead_aes_ecb_hw", refM)) != nil ||
             (xaSbHasP("rt_aead_aes128_cbcmac_hw", refM)) != nil ||
             (xaSbHasP("rt_aead_aes128_ctr_hw", refM)) != nil ||
+            (xaSbHasP("rt_aead_chacha20_block_hw", refM)) != nil ||
+            (xaSbHasP("rt_aead_chacha20_xor_hw", refM)) != nil ||
             (xaSbHasP("rt_aead_aes128_gcm_hw", refM)) != nil ||
             (xaSbHasP("rt_aead_aes256_gcm_hw", refM)) != nil ||
             (xaSbHasP("rt_aead_chacha20_avx2", refM)) != nil ||

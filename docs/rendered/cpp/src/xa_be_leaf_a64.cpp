@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4787,6 +4787,71 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_zc_fast_body(auto c_sym, auto rt_zc_sym, auto nparams) {
+  if (nparams <= int64_t{6}) {
+    return al_list(
+      al_list(al_sym("lbl"), xa_be_leaf_fast_lbl(c_sym)),
+      al_list(al_sym("b"), rt_zc_sym)
+    );
+  } else {
+    const auto fsz = [&]() -> AlVal {
+      if (nparams == int64_t{7}) {
+        return int64_t{64};
+      } else if (nparams == int64_t{9}) {
+        return int64_t{80};
+      } else {
+        return int64_t{96};
+      }
+    }();
+    const auto d = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, nullptr, nullptr, fsz, nullptr);
+    const auto pack = [&]() -> AlVal {
+      if (nparams == int64_t{7}) {
+        return sexp(
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+          sexp(al_sym("str-x"), int64_t{6}, int64_t{31}, int64_t{48})
+        );
+      } else if (nparams == int64_t{9}) {
+        return sexp(
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+          sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
+          sexp(al_sym("ldr-x"), int64_t{9}, int64_t{29}, int64_t{16}),
+          sexp(al_sym("str-x"), int64_t{9}, int64_t{31}, int64_t{64})
+        );
+      } else {
+        return sexp(
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+          sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
+          sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{2}),
+          sexp(al_sym("ldp-off"), int64_t{11}, int64_t{12}, int64_t{29}, int64_t{4}),
+          sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{31}, int64_t{8}),
+          sexp(al_sym("stp-off"), int64_t{11}, int64_t{12}, int64_t{31}, int64_t{10})
+        );
+      }
+    }();
+    return al_cons(al_list(al_sym("lbl"), xa_be_leaf_fast_lbl(c_sym)), xa_append_fast(
+      xa_be_a64_leaf_prologue(d),
+      xa_append_fast(
+        pack,
+        xa_append_fast(
+          al_list(
+            sexp(al_sym("mov-rr"), int64_t{0}, int64_t{31}),
+            al_list(al_sym("bl"), rt_zc_sym)
+          ),
+          xa_be_a64_leaf_epilogue(d, sexp(al_sym("ret")))
+        )
+      )
+    ));
+  }
+}
+
 /// Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
 // local
 [[nodiscard]] AlVal xa_be_a64_leaf_zc_tramp_try(auto d, auto flbl, auto idx, auto general) {
@@ -4796,34 +4861,7 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto c_sym = xa_ffi_exp_c_sym(d);
     const auto slow = xa_be_leaf_slow_lbl(c_sym);
-    const auto fast = [&]() -> AlVal {
-      if (al_tail(m) <= int64_t{6}) {
-        return al_list(
-          al_list(al_sym("lbl"), xa_be_leaf_fast_lbl(c_sym)),
-          al_list(al_sym("b"), al_head(m))
-        );
-      } else {
-        const auto fd = xa_be_leaf_mk_desc("aarch64", "aapcs64", true, nullptr, nullptr, int64_t{96}, nullptr);
-        return al_cons(al_list(al_sym("lbl"), xa_be_leaf_fast_lbl(c_sym)), xa_append_fast(
-          xa_be_a64_leaf_prologue(fd),
-          xa_append_fast(
-            al_list(
-              sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
-              sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
-              sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
-              sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
-              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{2}),
-              sexp(al_sym("ldp-off"), int64_t{11}, int64_t{12}, int64_t{29}, int64_t{4}),
-              sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{31}, int64_t{8}),
-              sexp(al_sym("stp-off"), int64_t{11}, int64_t{12}, int64_t{31}, int64_t{10}),
-              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{31}),
-              al_list(al_sym("bl"), al_head(m))
-            ),
-            xa_be_a64_leaf_epilogue(fd, sexp(al_sym("ret")))
-          )
-        ));
-      }
-    }();
+    const auto fast = xa_be_a64_leaf_zc_fast_body(c_sym, al_head(m), al_tail(m));
     return xa_rev_prepend(
       xa_be_a64_leaf_entry_guards(c_sym, slow),
       xa_append_fast(fast, al_cons(al_list(al_sym("lbl"), slow), al_tail(general)))

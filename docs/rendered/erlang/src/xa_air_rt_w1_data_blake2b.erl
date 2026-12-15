@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_blake2b_data/0, xa_air_rt_w1d_blake2b_routines/0]).
 
@@ -17,10 +17,34 @@ xa_air_rt_w1d_b2b_u64_bytes(Hs, Acc) ->
             )
     end.
 
-%% Static BLAKE2b and Argon2 data: 64-byte little-endian IV table and parameter validation error messages.
+%% Scale one SIGMA row of 16 word indices into 16 byte offsets (`8 * idx`), prepending onto `acc`.
+% local
+xa_air_rt_w1d_b2b_sigma_row_bytes(Row, Acc) ->
+    case (Row =:= nil orelse Row =:= []) of
+        true -> Acc;
+        false -> xa_air_rt_w1d_b2b_sigma_row_bytes(al_cdr(Row), al_cons(al_wrap((al_car(Row) bsl 3)), Acc))
+    end.
+
+%% Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+% local
+xa_air_rt_w1d_b2b_sigma_bytes(Rows, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_rt_w1d_b2b_sigma_bytes(al_cdr(Rows), xa_air_rt_w1d_b2b_sigma_row_bytes(al_car(Rows), Acc))
+    end.
+
+%% Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
 xa_air_rt_w1d_blake2b_data() ->
     [
-        [data, "rt_d_blake2b_iv", "raw", xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_sha512_iv_halves(), nil)],
+        [
+            data,
+            "rt_d_blake2b_iv",
+            "raw",
+            xa_append_fast(
+                xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_sha512_iv_halves(), nil),
+                xa_air_rt_w1d_b2b_sigma_bytes(xa_air_rt_w1d_b2b_sigma(), nil)
+            )
+        ],
         [
             data,
             "rt_d_blake2b_bad",
@@ -53,17 +77,17 @@ xa_air_rt_w1d_b2b_sigma() ->
         [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3]
     ].
 
-%% Emit one RFC 7693 G(v, a, b, c, d, m[mx], m[my]) quarter-round; two-step rotates match xa-air-rotl-match.
+%% Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 % local
-xa_air_rt_w1d_b2b_g(Va, Vb, Vc, Vd, Mx, My) ->
+xa_air_rt_w1d_b2b_g(Va, Vb, Vc, Vd, Jx, Jy) ->
     [
-        ['set!', Va, ['+', ['+', Va, Vb], [load, i64, bp, (Mx * 8)]]],
+        ['set!', Va, ['+', ['+', Va, Vb], [load, i64, bp, [zext, i64, [load, i8, sp, Jx]]]]],
         ['set!', Vd, ['xor', Vd, Va]],
         ['set!', Vd, ['or', [shr, Vd, 32], [shl, Vd, 32]]],
         ['set!', Vc, ['+', Vc, Vd]],
         ['set!', Vb, ['xor', Vb, Vc]],
         ['set!', Vb, ['or', [shr, Vb, 24], [shl, Vb, 40]]],
-        ['set!', Va, ['+', ['+', Va, Vb], [load, i64, bp, (My * 8)]]],
+        ['set!', Va, ['+', ['+', Va, Vb], [load, i64, bp, [zext, i64, [load, i8, sp, Jy]]]]],
         ['set!', Vd, ['xor', Vd, Va]],
         ['set!', Vd, ['or', [shr, Vd, 16], [shl, Vd, 48]]],
         ['set!', Vc, ['+', Vc, Vd]],
@@ -71,30 +95,22 @@ xa_air_rt_w1d_b2b_g(Va, Vb, Vc, Vd, Mx, My) ->
         ['set!', Vb, ['or', [shr, Vb, 63], [shl, Vb, 1]]]
     ].
 
-%% Emit all eight G quarter-rounds (four column, four diagonal) for one SIGMA row.
+%% Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`.
 % local
-xa_air_rt_w1d_b2b_round(Row) ->
-    _Th1 = xa_air_rt_w1d_b2b_g(v3, v4, v9, v14, al_nth(14, Row), al_nth(15, Row)),
-    _Th2 = xa_append_fast(xa_air_rt_w1d_b2b_g(v2, v7, v8, v13, al_nth(12, Row), al_nth(13, Row)), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_w1d_b2b_g(v1, v6, v11, v12, al_nth(10, Row), al_nth(11, Row)), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_w1d_b2b_g(v0, v5, v10, v15, al_nth(8, Row), al_nth(9, Row)), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_w1d_b2b_g(v3, v7, v11, v15, al_nth(6, Row), al_nth(7, Row)), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_w1d_b2b_g(v2, v6, v10, v14, al_nth(4, Row), al_nth(5, Row)), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_w1d_b2b_g(v1, v5, v9, v13, al_nth(2, Row), al_nth(3, Row)), _Th6),
-    xa_append_fast(xa_air_rt_w1d_b2b_g(v0, v4, v8, v12, al_nth(0, Row), al_nth(1, Row)), _Th7).
+xa_air_rt_w1d_b2b_round() ->
+    _Th1 = xa_air_rt_w1d_b2b_g(v3, v4, v9, v14, 14, 15),
+    _Th2 = xa_append_fast(xa_air_rt_w1d_b2b_g(v2, v7, v8, v13, 12, 13), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_w1d_b2b_g(v1, v6, v11, v12, 10, 11), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_w1d_b2b_g(v0, v5, v10, v15, 8, 9), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_w1d_b2b_g(v3, v7, v11, v15, 6, 7), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_w1d_b2b_g(v2, v6, v10, v14, 4, 5), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_w1d_b2b_g(v1, v5, v9, v13, 2, 3), _Th6),
+    xa_append_fast(xa_air_rt_w1d_b2b_g(v0, v4, v8, v12, 0, 1), _Th7).
 
-%% Flatten all twelve unrolled BLAKE2b rounds in order with compile-time constant message offsets.
-% local
-xa_air_rt_w1d_b2b_rounds(Rows, Acc) ->
-    case (Rows =:= nil orelse Rows =:= []) of
-        true -> Acc;
-        false -> xa_air_rt_w1d_b2b_rounds(al_cdr(Rows), xa_append_fast(Acc, xa_air_rt_w1d_b2b_round(al_car(Rows))))
-    end.
-
-%% Fully unrolled constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
+%% Compact constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
 % local
 xa_air_rt_w1d_blake2b_compress_routine() ->
-    Rounds = xa_air_rt_w1d_b2b_rounds(xa_air_rt_w1d_b2b_sigma(), nil),
+    Body = xa_air_rt_w1d_b2b_round(),
     [
         routine,
         "rt_w1d_blake2b_compress",
@@ -107,6 +123,8 @@ xa_air_rt_w1d_blake2b_compress_routine() ->
             [
                 [bp, ptr, ['i64->ptr', blk]],
                 [iv, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_blake2b_iv"]]]],
+                [sp, ptr, ['ptr+', iv, 64]],
+                [r, i64, 0],
                 [v0, i64, [load, i64, st, 0]],
                 [v1, i64, [load, i64, st, 8]],
                 [v2, i64, [load, i64, st, 16]],
@@ -124,7 +142,13 @@ xa_air_rt_w1d_blake2b_compress_routine() ->
                 [v14, i64, ['xor', [load, i64, iv, 48], f0]],
                 [v15, i64, [load, i64, iv, 56]]
             ],
-            al_cons(progn, Rounds),
+            [
+                while,
+                ['<', r, 12],
+                al_cons(progn, Body),
+                ['set!', sp, ['ptr+', sp, 16]],
+                ['set!', r, ['+', r, 1]]
+            ],
             [store, i64, st, 0, ['xor', [load, i64, st, 0], ['xor', v0, v8]]],
             [store, i64, st, 8, ['xor', [load, i64, st, 8], ['xor', v1, v9]]],
             [store, i64, st, 16, ['xor', [load, i64, st, 16], ['xor', v2, v10]]],
@@ -750,12 +774,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
         false -> M
     end.
 
-al_nth(I, L) when is_list(L), I >= 0 ->
-    case I < length(L) of
-        true -> lists:nth(I + 1, L);
-        false -> nil
-    end;
-al_nth(_, _) -> nil.
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

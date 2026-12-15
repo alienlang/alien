@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 16 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,8 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alStr(x any) string {
 	switch v := x.(type) {
@@ -59,14 +61,37 @@ func xaAirRtW1dB2bU64Bytes(hs any, acc any) any {
 	}
 }
 
-// Static BLAKE2b and Argon2 data: 64-byte little-endian IV table and parameter validation error messages.
+// Scale one SIGMA row of 16 word indices into 16 byte offsets (`8 * idx`), prepending onto `acc`.
+// local
+func xaAirRtW1dB2bSigmaRowBytes(row any, acc any) any {
+	if (row == nil) {
+		return acc
+	} else {
+		return xaAirRtW1dB2bSigmaRowBytes(alTail(row), alCons(alWrap(alShl(alHead(row), 3)), acc))
+	}
+}
+
+// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+// local
+func xaAirRtW1dB2bSigmaBytes(rows any, acc any) any {
+	if (rows == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1dB2bSigmaBytes(alTail(rows), xaAirRtW1dB2bSigmaRowBytes(alHead(rows), acc))
+	}
+}
+
+// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
 func xaAirRtW1dBlake2bData() any {
 	return []any{
 		[]any{
 			alSym("data"),
 			"rt_d_blake2b_iv",
 			"raw",
-			xaAirRtW1dB2bU64Bytes(xaAirRtW1dSha512IvHalves(), nil),
+			xaAppendFast(
+				xaAirRtW1dB2bU64Bytes(xaAirRtW1dSha512IvHalves(), nil),
+				xaAirRtW1dB2bSigmaBytes(xaAirRtW1dB2bSigma(), nil),
+			),
 		},
 		[]any{
 			alSym("data"),
@@ -102,9 +127,9 @@ func xaAirRtW1dB2bSigma() any {
 	}
 }
 
-// Emit one RFC 7693 G(v, a, b, c, d, m[mx], m[my]) quarter-round; two-step rotates match xa-air-rotl-match.
+// Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 // local
-func xaAirRtW1dB2bG(va any, vb any, vc any, vd any, mx any, my any) any {
+func xaAirRtW1dB2bG(va any, vb any, vc any, vd any, jx any, jy any) any {
 	return []any{
 		[]any{
 			alSym("set!"),
@@ -112,7 +137,12 @@ func xaAirRtW1dB2bG(va any, vb any, vc any, vd any, mx any, my any) any {
 			[]any{
 				alSym("+"),
 				[]any{alSym("+"), va, vb},
-				[]any{alSym("load"), alSym("i64"), alSym("bp"), (mx * 8)},
+				[]any{
+					alSym("load"),
+					alSym("i64"),
+					alSym("bp"),
+					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("sp"), jx}},
+				},
 			},
 		},
 		[]any{alSym("set!"), vd, []any{alSym("xor"), vd, va}},
@@ -134,7 +164,12 @@ func xaAirRtW1dB2bG(va any, vb any, vc any, vd any, mx any, my any) any {
 			[]any{
 				alSym("+"),
 				[]any{alSym("+"), va, vb},
-				[]any{alSym("load"), alSym("i64"), alSym("bp"), (my * 8)},
+				[]any{
+					alSym("load"),
+					alSym("i64"),
+					alSym("bp"),
+					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("sp"), jy}},
+				},
 			},
 		},
 		[]any{alSym("set!"), vd, []any{alSym("xor"), vd, va}},
@@ -153,54 +188,29 @@ func xaAirRtW1dB2bG(va any, vb any, vc any, vd any, mx any, my any) any {
 	}
 }
 
-// Emit all eight G quarter-rounds (four column, four diagonal) for one SIGMA row.
+// Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`.
 // local
-func xaAirRtW1dB2bRound(row any) any {
-	__th_1 := xaAirRtW1dB2bG(alSym("v3"), alSym("v4"), alSym("v9"), alSym("v14"), nth(14, row), nth(15, row))
+func xaAirRtW1dB2bRound() any {
+	__th_1 := xaAirRtW1dB2bG(alSym("v3"), alSym("v4"), alSym("v9"), alSym("v14"), 14, 15)
 	__th_2 := xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v2"), alSym("v7"), alSym("v8"), alSym("v13"), nth(12, row), nth(13, row)),
+		xaAirRtW1dB2bG(alSym("v2"), alSym("v7"), alSym("v8"), alSym("v13"), 12, 13),
 		__th_1,
 	)
 	__th_3 := xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v1"), alSym("v6"), alSym("v11"), alSym("v12"), nth(10, row), nth(11, row)),
+		xaAirRtW1dB2bG(alSym("v1"), alSym("v6"), alSym("v11"), alSym("v12"), 10, 11),
 		__th_2,
 	)
-	__th_4 := xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v0"), alSym("v5"), alSym("v10"), alSym("v15"), nth(8, row), nth(9, row)),
-		__th_3,
-	)
-	__th_5 := xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v3"), alSym("v7"), alSym("v11"), alSym("v15"), nth(6, row), nth(7, row)),
-		__th_4,
-	)
-	__th_6 := xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v2"), alSym("v6"), alSym("v10"), alSym("v14"), nth(4, row), nth(5, row)),
-		__th_5,
-	)
-	__th_7 := xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v1"), alSym("v5"), alSym("v9"), alSym("v13"), nth(2, row), nth(3, row)),
-		__th_6,
-	)
-	return xaAppendFast(
-		xaAirRtW1dB2bG(alSym("v0"), alSym("v4"), alSym("v8"), alSym("v12"), nth(0, row), nth(1, row)),
-		__th_7,
-	)
+	__th_4 := xaAppendFast(xaAirRtW1dB2bG(alSym("v0"), alSym("v5"), alSym("v10"), alSym("v15"), 8, 9), __th_3)
+	__th_5 := xaAppendFast(xaAirRtW1dB2bG(alSym("v3"), alSym("v7"), alSym("v11"), alSym("v15"), 6, 7), __th_4)
+	__th_6 := xaAppendFast(xaAirRtW1dB2bG(alSym("v2"), alSym("v6"), alSym("v10"), alSym("v14"), 4, 5), __th_5)
+	__th_7 := xaAppendFast(xaAirRtW1dB2bG(alSym("v1"), alSym("v5"), alSym("v9"), alSym("v13"), 2, 3), __th_6)
+	return xaAppendFast(xaAirRtW1dB2bG(alSym("v0"), alSym("v4"), alSym("v8"), alSym("v12"), 0, 1), __th_7)
 }
 
-// Flatten all twelve unrolled BLAKE2b rounds in order with compile-time constant message offsets.
-// local
-func xaAirRtW1dB2bRounds(rows any, acc any) any {
-	if (rows == nil) {
-		return acc
-	} else {
-		return xaAirRtW1dB2bRounds(alTail(rows), xaAppendFast(acc, xaAirRtW1dB2bRound(alHead(rows))))
-	}
-}
-
-// Fully unrolled constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
+// Compact constant-time 12-round RFC 7693 compression function `rt_w1d_blake2b_compress`.
 // local
 func xaAirRtW1dBlake2bCompressRoutine() any {
-	rounds := xaAirRtW1dB2bRounds(xaAirRtW1dB2bSigma(), nil)
+	body := xaAirRtW1dB2bRound()
 	return []any{
 		alSym("routine"),
 		"rt_w1d_blake2b_compress",
@@ -223,6 +233,8 @@ func xaAirRtW1dBlake2bCompressRoutine() any {
 					alSym("ptr"),
 					[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_blake2b_iv"}}},
 				},
+				[]any{alSym("sp"), alSym("ptr"), []any{alSym("ptr+"), alSym("iv"), 64}},
+				[]any{alSym("r"), alSym("i64"), 0},
 				[]any{alSym("v0"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 0}},
 				[]any{alSym("v1"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 8}},
 				[]any{alSym("v2"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 16}},
@@ -252,7 +264,13 @@ func xaAirRtW1dBlake2bCompressRoutine() any {
 				},
 				[]any{alSym("v15"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("iv"), 56}},
 			},
-			alCons(alSym("progn"), rounds),
+			[]any{
+				alSym("while"),
+				[]any{alSym("<"), alSym("r"), 12},
+				alCons(alSym("progn"), body),
+				[]any{alSym("set!"), alSym("sp"), []any{alSym("ptr+"), alSym("sp"), 16}},
+				[]any{alSym("set!"), alSym("r"), []any{alSym("+"), alSym("r"), 1}},
+			},
 			[]any{
 				alSym("store"),
 				alSym("i64"),

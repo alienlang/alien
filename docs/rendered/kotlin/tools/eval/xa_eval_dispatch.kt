@@ -163,7 +163,7 @@ private fun xaeDispatchPureTail(bname: Any?, argVals: Any?, genv: Any?): Any? {
             val p = xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
             return p == 0L
         }
-        "ffi-ptr-add", "ffi-read-bytes", "ffi-write-bytes", "ffi-read-str", "ffi-read-cstr", "ffi-read-i64", "ffi-read-i64-fx", "ffi-write-i64", "ffi-read-i32", "ffi-read-u32", "ffi-write-i32", "ffi-read-f64", "ffi-write-f64", "ffi-read-f32", "ffi-write-f32", "ffi-read-u32-be", "ffi-write-u32-be", "ffi-read-u64-be", "ffi-write-u64-be", "ffi-find-json-special", "ffi-skip-json-ws", "ffi-read-u8", "ffi-write-u8", "ffi-memcpy", "ffi-memset", "ffi-span-eq", "ffi-memeq", "ffi-copy-at", "ffi-scan-copy-json-str", "ffi-parse-i64-to", "ffi-parse-f64-to", "ffi-read-leb128-to", "ffi-read-zigzag-to", "ffi-read-zigzag-array", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-zigzag-from", "ffi-write-zigzag-array", "ffi-write-i64-dec", "ffi-read-f64-vec", "ffi-read-f64-vec-into!", "ffi-write-f64-vec", "ffi-read-i64-vec", "ffi-write-i64-vec", "ffi-read-i32-vec", "ffi-read-i32-vec-into!", "ffi-write-i32-vec", "ffi-read-bytes-into!", "ffi-crc32c", "ffi-xxh64", "ffi-find-byte", "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr", "ffi-alloc-buf", "ffi-free-buf", "ffi-state-get", "ffi-state-set", "ffi-secret-alloc", "ffi-zeroize!", "secret-slot-from-ffi", "ffi-aes128-gcm-seal", "ffi-aes128-gcm-open", "ffi-aes256-gcm-seal", "ffi-aes256-gcm-open", "ffi-chacha20-poly1305-seal", "ffi-chacha20-poly1305-open", "ffi-sha256", "ffi-hmac-sha256" -> {
+        "ffi-ptr-add", "ffi-read-bytes", "ffi-write-bytes", "ffi-read-str", "ffi-read-cstr", "ffi-read-i64", "ffi-read-i64-fx", "ffi-write-i64", "ffi-read-i32", "ffi-read-u32", "ffi-write-i32", "ffi-read-f64", "ffi-write-f64", "ffi-read-f32", "ffi-write-f32", "ffi-read-u32-be", "ffi-write-u32-be", "ffi-read-u64-be", "ffi-write-u64-be", "ffi-find-json-special", "ffi-skip-json-ws", "ffi-read-u8", "ffi-write-u8", "ffi-memcpy", "ffi-memset", "ffi-span-eq", "ffi-memeq", "ffi-copy-at", "ffi-scan-copy-json-str", "ffi-parse-i64-to", "ffi-parse-f64-to", "ffi-read-leb128-to", "ffi-read-zigzag-to", "ffi-read-zigzag-array", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-zigzag-from", "ffi-write-zigzag-array", "ffi-write-i64-dec", "ffi-read-f64-vec", "ffi-read-f64-vec-into!", "ffi-write-f64-vec", "ffi-read-i64-vec", "ffi-write-i64-vec", "ffi-read-i32-vec", "ffi-read-i32-vec-into!", "ffi-write-i32-vec", "ffi-read-bytes-into!", "ffi-crc32c", "ffi-xxh64", "ffi-find-byte", "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr", "ffi-alloc-buf", "ffi-free-buf", "ffi-state-get", "ffi-state-set", "ffi-secret-alloc", "ffi-zeroize!", "secret-slot-from-ffi", "ffi-aes128-gcm-seal", "ffi-aes128-gcm-open", "ffi-aes256-gcm-seal", "ffi-aes256-gcm-open", "ffi-chacha20-poly1305-seal", "ffi-chacha20-poly1305-open", "ffi-sha256", "ffi-hmac-sha256", "ffi-chacha20-block", "ffi-chacha20-hp-mask", "ffi-chacha20-xor" -> {
             return xaeRaise("FFI error: cannot execute foreign memory builtin '" + bname.toString() + "' in alien-eval interpreter (compile with --out-obj)")
         }
         "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "sys-fd-read-bytes", "sys-fd-write-bytes" -> {
@@ -601,6 +601,12 @@ fun xaeDispatchPure1(bname: Any?, argVals: Any?, genv: Any?): Any? {
         "bytes-sha256-slice" -> {
             return xaeBBytesSha256Slice(argVals, genv)
         }
+        "bytes-chacha20-block" -> {
+            return xaeBBytesChacha20Block(argVals, genv)
+        }
+        "bytes-chacha20-xor" -> {
+            return xaeBBytesChacha20Xor(argVals, genv)
+        }
         "char-code" -> {
             return xaeBCharCode(argVals, genv)
         }
@@ -924,7 +930,7 @@ private fun xaeDispatchBuiltinGo(bname: Any?, argVals: Any?, genv: Any?): Any? {
         "strbuf-new", "strbuf-len", "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-slice!", "strbuf-push-i64!", "strbuf-push-backref!", "strbuf-to-str", "strbuf-clear!", "strbuf-push-u16!", "strbuf-push-u32!", "strbuf-push-u56!", "strbuf-push-u64!", "strbuf-push-f64!", "strbuf-push-f32!" -> {
             return xaeDispatchStrbuf(bname, argVals, genv)
         }
-        "read-file", "mmap-file", "write-file", "write-stdout", "append-file", "read-line", "bytes-write-file", "spawn", "make-pid", "send", "recv", "recv-timeout", "monitor", "node-listen", "node-connect", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-mkdir", "sys-rename", "sys-unlink", "sys-readdir", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "f64", "f64->int", "int", "string-to-number", "f64->str", "f64sqrt", "f64-floor", "f64-ceil", "f64-trunc", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "f64-vec-from-list", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-axpy", "i64-vec-make", "i64-vec-from-list", "i64-vec-sum", "f32-vec-make", "f32-vec-from-list", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-from-list", "i32-vec-sum", "i32-vec-simd-batch", "i32-vec-cms3-add", "i32-vec-cms3-sum", "u8-vec-make", "u8-vec-from-list", "u8-vec-sum", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "bytes-i64-at", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "f64-vec-make", "vec-make", "f64->bits", "bits->f64", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range", "u64", "u64->i64", "u64-not", "u64-bswap", "u64+", "u64-", "u64*", "u64-mulhi", "u64-div", "u64-rem", "u64-add-carry", "u64-sub-borrow", "u64-and", "u64-or", "u64-xor", "u64-shl", "u64-shr", "u64-sar", "u64-rotl", "u64-rotr", "u64=", "u64<", "u64<=", "u64>", "u64>=", "sha256", "hmac-sha256", "bytes-sha256-slice" -> {
+        "read-file", "mmap-file", "write-file", "write-stdout", "append-file", "read-line", "bytes-write-file", "spawn", "make-pid", "send", "recv", "recv-timeout", "monitor", "node-listen", "node-connect", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-mkdir", "sys-rename", "sys-unlink", "sys-readdir", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "f64", "f64->int", "int", "string-to-number", "f64->str", "f64sqrt", "f64-floor", "f64-ceil", "f64-trunc", "f64-fma", "f32-fma", "f16-bits->f32", "f32->f16-bits", "f64-vec-from-list", "f64-vec-dot", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-axpy", "i64-vec-make", "i64-vec-from-list", "i64-vec-sum", "f32-vec-make", "f32-vec-from-list", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-make", "i32-vec-from-list", "i32-vec-sum", "i32-vec-simd-batch", "i32-vec-cms3-add", "i32-vec-cms3-sum", "u8-vec-make", "u8-vec-from-list", "u8-vec-sum", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "bytes-patch-u32", "bytes-u32-at", "bytes-u64-at", "bytes-i64-at", "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low", "f64-vec-make", "vec-make", "f64->bits", "bits->f64", "i64-popcnt", "i64-ctz", "i64-clz", "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update", "adler32-combine", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-copy", "u8-vec-fill", "u8-vec-eq-range", "u64", "u64->i64", "u64-not", "u64-bswap", "u64+", "u64-", "u64*", "u64-mulhi", "u64-div", "u64-rem", "u64-add-carry", "u64-sub-borrow", "u64-and", "u64-or", "u64-xor", "u64-shl", "u64-shr", "u64-sar", "u64-rotl", "u64-rotr", "u64=", "u64<", "u64<=", "u64>", "u64>=", "sha256", "hmac-sha256", "bytes-sha256-slice", "bytes-chacha20-block", "bytes-chacha20-xor" -> {
             if (xaeGenvTryDepth(genv) > 0L) {
                 return xaeDispatchLeaf(bname, argVals, genv)
             } else {
@@ -1036,7 +1042,8 @@ fun xaeMakeEnvEx(isChild: Boolean): List<Any?> {
             "assoc", "member", "+", "-", "*", "/", "mod", "<", ">", "<=", ">=", "=",
             "string-length", "string-ref", "substring", "string-append",
             "string-downcase", "sha256", "hmac-sha256", "bytes-sha256-slice",
-            "char-code", "string-to-symbol", "symbol-to-string", "string-to-number",
+            "bytes-chacha20-block", "bytes-chacha20-xor", "char-code",
+            "string-to-symbol", "symbol-to-string", "string-to-number",
             "number-to-string", "funcall", "apply", "read-file", "mmap-file",
             "write-file", "write-stdout", "append-file", "read-line", "cli-args",
             "format-sexp", "format-program", "parse-lisp", "print", "print-err", "error"
@@ -1317,6 +1324,9 @@ fun xaeMakeEnvEx(isChild: Boolean): List<Any?> {
             "ffi-chacha20-poly1305-open",
             "ffi-sha256",
             "ffi-hmac-sha256",
+            "ffi-chacha20-block",
+            "ffi-chacha20-hp-mask",
+            "ffi-chacha20-xor",
             "sys-fd-read-ptr",
             "sys-fd-read-exact-ptr",
             "sys-fd-write-ptr",
@@ -1468,6 +1478,9 @@ fun xaeMakePureEnv(): List<Any?> {
             "ffi-chacha20-poly1305-open",
             "ffi-sha256",
             "ffi-hmac-sha256",
+            "ffi-chacha20-block",
+            "ffi-chacha20-hp-mask",
+            "ffi-chacha20-xor",
             "sys-fd-read-ptr",
             "sys-fd-read-exact-ptr",
             "sys-fd-write-ptr",

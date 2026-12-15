@@ -1093,6 +1093,9 @@ func xanImpureOpP(_ sym: Any?) -> Any? {
             s == "ffi-chacha20-poly1305-open" ||
             s == "ffi-sha256" ||
             s == "ffi-hmac-sha256" ||
+            s == "ffi-chacha20-block" ||
+            s == "ffi-chacha20-hp-mask" ||
+            s == "ffi-chacha20-xor" ||
             s == "ffi-ext-bytes-wrap" ||
             s == "mut-bytes-set-u8!" ||
             s == "mut-bytes-set-u16!" ||

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 11 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,101 +31,9 @@ export function xaAirRtW1dSha1Data(): unknown {
   ];
 }
 
-/** Emit the core state-update pair for one SHA-1 round `rnd` using current schedule word `w`. */
-// local
-function xaAirRtW1dSha1Step(rnd: unknown, va: unknown, vb: unknown, vc: unknown, vd: unknown, ve: unknown): unknown {
-  const fexpr = ((rnd < 20n) ? [sym("xor"), vd, [sym("and"), vb, [sym("xor"), vc, vd]]] : ((rnd < 40n) ? [sym("xor"), vb, [sym("xor"), vc, vd]] : ((rnd < 60n) ? [sym("or"), [sym("and"), vb, vc], [sym("and"), vd, [sym("or"), vb, vc]]] : [sym("xor"), vb, [sym("xor"), vc, vd]])));
-  const kconst = ((rnd < 20n) ? 1518500249n : ((rnd < 40n) ? 1859775393n : ((rnd < 60n) ? -1894007588n : -899497514n)));
-  return [
-    [
-      sym("set!"),
-      ve,
-      [
-        sym("+"),
-        [sym("+"), [sym("+"), ve, [sym("rotr32"), va, 27n]], [sym("+"), fexpr, kconst]],
-        sym("w")
-      ]
-    ],
-    [sym("set!"), vb, [sym("rotr32"), vb, 2n]]
-  ];
-}
-
-/** Emit cyclic 16-word message-schedule expansion and state update for SHA-1 round `rnd` in 16..79. */
-// local
-function xaAirRtW1dSha1SchedStep(rnd: unknown, va: unknown, vb: unknown, vc: unknown, vd: unknown, ve: unknown): unknown {
-  const s = (rnd & 15n);
-  const i2 = ((s + 2n) & 15n);
-  const i8 = ((s + 8n) & 15n);
-  const i13 = ((s + 13n) & 15n);
-  const wload = [
-    sym("set!"),
-    sym("w"),
-    [
-      sym("rotr32"),
-      [
-        sym("xor"),
-        [
-          sym("xor"),
-          [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("wp"), (i13 * 4n)]],
-          [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("wp"), (i8 * 4n)]]
-        ],
-        [
-          sym("xor"),
-          [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("wp"), (i2 * 4n)]],
-          [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("wp"), (s * 4n)]]
-        ]
-      ],
-      31n
-    ]
-  ];
-  const step = xaAirRtW1dSha1Step(rnd, va, vb, vc, vd, ve);
-  if ((rnd < 77n)) {
-    return cons(
-      wload,
-      cons([sym("store"), sym("i32"), sym("wp"), (s * 4n), [sym("trunc"), sym("i32"), sym("w")]], step)
-    );
-  } else {
-    return cons(wload, step);
-  }
-}
-
-/** Flatten all 80 unrolled SHA-1 rounds while rotating the five working variable names each step. */
-// local
-function xaAirRtW1dSha1Rounds(rnd: unknown, stvars: unknown, acc: unknown): unknown {
-  if ((rnd >= 80n)) {
-    return acc;
-  } else {
-    const va = nth(0n, stvars);
-    const vb = nth(1n, stvars);
-    const vc = nth(2n, stvars);
-    const vd = nth(3n, stvars);
-    const ve = nth(4n, stvars);
-    const nst = [ve, va, vb, vc, vd];
-    const stmts = ((rnd < 16n) ? (() => {
-      const step = xaAirRtW1dSha1Step(rnd, va, vb, vc, vd, ve);
-      if (((rnd & 1n) === 0n)) {
-        return cons(
-          [sym("set!"), sym("qw"), [sym("bswap64"), [sym("load"), sym("i64"), sym("bp"), (rnd * 4n)]]],
-          cons(
-            [sym("set!"), sym("w"), [sym("shr"), sym("qw"), 32n]],
-            cons([sym("store"), sym("i32"), sym("wp"), (rnd * 4n), [sym("trunc"), sym("i32"), sym("w")]], step)
-          )
-        );
-      } else {
-        return cons(
-          [sym("set!"), sym("w"), sym("qw")],
-          cons([sym("store"), sym("i32"), sym("wp"), (rnd * 4n), [sym("trunc"), sym("i32"), sym("w")]], step)
-        );
-      }
-    })() : xaAirRtW1dSha1SchedStep(rnd, va, vb, vc, vd, ve));
-    return xaAirRtW1dSha1Rounds((rnd + 1n), nst, xaAppendFast(acc, stmts));
-  }
-}
-
-/** Fully unrolled constant-time 80-round FIPS 180-4 SHA-1 multi-block compressor `rt_w1d_sha1_compress`. */
+/** Compact constant-time 80-round FIPS 180-4 SHA-1 multi-block SW fallback compressor `rt_w1d_sha1_compress`. */
 // local
 function xaAirRtW1dSha1CompressRoutine(): unknown {
-  const rounds = xaAirRtW1dSha1Rounds(0n, [sym("a"), sym("b"), sym("c"), sym("d"), sym("e")], null);
   return [
     sym("routine"),
     "rt_w1d_sha1_compress",
@@ -140,12 +48,7 @@ function xaAirRtW1dSha1CompressRoutine(): unknown {
     [sym("attrs"), sym("noguard")],
     [
       sym("let"),
-      [
-        [sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("blk")]],
-        [sym("rem"), sym("i64"), sym("nblks")],
-        [sym("qw"), sym("i64"), 0n],
-        [sym("w"), sym("i64"), 0n]
-      ],
+      [[sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("blk")]], [sym("rem"), sym("i64"), sym("nblks")]],
       [
         sym("while"),
         [sym(">"), sym("rem"), 0n],
@@ -156,9 +59,113 @@ function xaAirRtW1dSha1CompressRoutine(): unknown {
             [sym("b"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("st"), 4n]]],
             [sym("c"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("st"), 8n]]],
             [sym("d"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("st"), 12n]]],
-            [sym("e"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("st"), 16n]]]
+            [sym("e"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("st"), 16n]]],
+            [sym("rnd"), sym("i64"), 0n]
           ],
-          cons(sym("progn"), rounds),
+          [
+            sym("while"),
+            [sym("<"), sym("rnd"), 80n],
+            [
+              sym("let*"),
+              [
+                [sym("s"), sym("i64"), [sym("and"), sym("rnd"), 15n]],
+                [sym("s4"), sym("i64"), [sym("shl"), sym("s"), 2n]],
+                [
+                  sym("w"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("<"), sym("rnd"), 16n],
+                    [sym("zext"), sym("i64"), [sym("bswap32"), [sym("load"), sym("i32"), sym("bp"), sym("s4")]]],
+                    [
+                      sym("rotr32"),
+                      [
+                        sym("xor"),
+                        [
+                          sym("xor"),
+                          [
+                            sym("zext"),
+                            sym("i64"),
+                            [sym("load"), sym("i32"), sym("wp"), [sym("shl"), [sym("and"), [sym("+"), sym("s"), 13n], 15n], 2n]]
+                          ],
+                          [
+                            sym("zext"),
+                            sym("i64"),
+                            [sym("load"), sym("i32"), sym("wp"), [sym("shl"), [sym("and"), [sym("+"), sym("s"), 8n], 15n], 2n]]
+                          ]
+                        ],
+                        [
+                          sym("xor"),
+                          [
+                            sym("zext"),
+                            sym("i64"),
+                            [sym("load"), sym("i32"), sym("wp"), [sym("shl"), [sym("and"), [sym("+"), sym("s"), 2n], 15n], 2n]]
+                          ],
+                          [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("wp"), sym("s4")]]
+                        ]
+                      ],
+                      31n
+                    ]
+                  ]
+                ],
+                [
+                  sym("f"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("<"), sym("rnd"), 20n],
+                    [sym("xor"), sym("d"), [sym("and"), sym("b"), [sym("xor"), sym("c"), sym("d")]]],
+                    [
+                      sym("if"),
+                      [sym("<"), sym("rnd"), 40n],
+                      [sym("xor"), sym("b"), [sym("xor"), sym("c"), sym("d")]],
+                      [
+                        sym("if"),
+                        [sym("<"), sym("rnd"), 60n],
+                        [
+                          sym("or"),
+                          [sym("and"), sym("b"), sym("c")],
+                          [sym("and"), sym("d"), [sym("or"), sym("b"), sym("c")]]
+                        ],
+                        [sym("xor"), sym("b"), [sym("xor"), sym("c"), sym("d")]]
+                      ]
+                    ]
+                  ]
+                ],
+                [
+                  sym("k"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("<"), sym("rnd"), 20n],
+                    1518500249n,
+                    [
+                      sym("if"),
+                      [sym("<"), sym("rnd"), 40n],
+                      1859775393n,
+                      [sym("if"), [sym("<"), sym("rnd"), 60n], -1894007588n, -899497514n]
+                    ]
+                  ]
+                ],
+                [
+                  sym("t0"),
+                  sym("i64"),
+                  [
+                    sym("+"),
+                    [sym("+"), [sym("+"), sym("e"), [sym("rotr32"), sym("a"), 27n]], [sym("+"), sym("f"), sym("k")]],
+                    sym("w")
+                  ]
+                ]
+              ],
+              [sym("store"), sym("i32"), sym("wp"), sym("s4"), [sym("trunc"), sym("i32"), sym("w")]],
+              [sym("set!"), sym("e"), sym("d")],
+              [sym("set!"), sym("d"), sym("c")],
+              [sym("set!"), sym("c"), [sym("rotr32"), sym("b"), 2n]],
+              [sym("set!"), sym("b"), sym("a")],
+              [sym("set!"), sym("a"), sym("t0")],
+              [sym("set!"), sym("rnd"), [sym("+"), sym("rnd"), 1n]]
+            ]
+          ],
           [
             sym("store"),
             sym("i32"),
@@ -1827,7 +1834,7 @@ function xaAirRtW1dEccVmulRoutine(): unknown {
   ];
 }
 
-/** Target stubs for the AES ECB/CBC-MAC/CTR leaves (`a64-p` selects `a64-aead-hw` replacement on Linux AArch64). */
+/** Target stubs for the AES ECB/CBC-MAC/CTR and SIMD ChaCha20 leaves (`a64-p` selects `a64-aead-hw` replacement). */
 export function xaAirRtW1dAesBlkStubs(a64P: unknown): unknown {
   if (al_truthy(a64P)) {
     return [
@@ -1852,6 +1859,24 @@ export function xaAirRtW1dAesBlkStubs(a64P: unknown): unknown {
       [
         sym("routine"),
         "rt_aead_aes128_ctr_hw",
+        [[sym("ctx"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard"), sym("no-tc"), sym("noinline"), sym("a64-aead-hw")],
+        [sym("ret"), 0n]
+      ],
+      [
+        sym("routine"),
+        "rt_aead_chacha20_block_hw",
+        [[sym("ctx"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard"), sym("no-tc"), sym("noinline"), sym("a64-aead-hw")],
+        [sym("ret"), 0n]
+      ],
+      [
+        sym("routine"),
+        "rt_aead_chacha20_xor_hw",
         [[sym("ctx"), sym("i64")]],
         sym("->"),
         [sym("i64")],
@@ -1882,6 +1907,24 @@ export function xaAirRtW1dAesBlkStubs(a64P: unknown): unknown {
       [
         sym("routine"),
         "rt_aead_aes128_ctr_hw",
+        [[sym("ctx"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard"), sym("no-tc")],
+        [sym("ret"), 0n]
+      ],
+      [
+        sym("routine"),
+        "rt_aead_chacha20_block_hw",
+        [[sym("ctx"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard"), sym("no-tc")],
+        [sym("ret"), 0n]
+      ],
+      [
+        sym("routine"),
+        "rt_aead_chacha20_xor_hw",
         [[sym("ctx"), sym("i64")]],
         sym("->"),
         [sym("i64")],

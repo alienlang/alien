@@ -1674,7 +1674,14 @@ function xaCompRtLiveW1dSubs(visited, acc, em) {
       : s6
   );
   const s8 = (
-    visited.has("rt_d_hmac_sha256_bad_st")
+    (visited.has("rt_d_hmac_sha256_bad_st") ||
+      visited.has("rt_d_sha256_mid_bad_blk") ||
+      visited.has("rt_d_sha256_mid_bad_arg") ||
+      visited.has("rt_d_sha256_slice_bad_arg") ||
+      visited.has("rt_d_cc_bad_key") ||
+      visited.has("rt_d_cc_bad_nonce") ||
+      visited.has("rt_d_cc_bad_ctr") ||
+      visited.has("rt_d_cc_ctr_ovf"))
       ? xaCompRtLiveFromForms(xaAirRtW1dHmacData(), null, visited, null, head(s7), tail(s7))
       : s7
   );
