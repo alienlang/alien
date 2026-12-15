@@ -2809,14 +2809,15 @@
                    (xa-air-opt-l-fn-core f1) f1)))
         (cond
           ((xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
-           (xa-air-opt-l-o2-post-pre (xa-air-opt-l-cse-imm64-fn (if cyc (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-l-o2-pre f2)) (xa-air-opt-l-o2-pre f2)))))
+           (let ((f4 (xa-air-opt-l-o2-post-pre (xa-air-opt-l-o2-pre f2))))
+             (xa-air-opt-l-cse-imm64-fn (if cyc (xa-air-opt-l-hoist-imm64-fn f4) f4))))
           (cyc
-           (xa-air-opt-l-o2-post-pre (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn
-             (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))))
+           (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn
+             (xa-air-opt-l-o2-post-pre (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))))
           (t
            (let* ((f2p (if (and (eq f2 f00) (fx= (fxand pm 40) 0)) f2 (xa-air-opt-l-o2-pre f2)))
                   (f2b (if (and (eq f2p f00) (fx= (fxand pm 8) 0)) f2p (xa-air-opt-bw-fn f2p))))
-             (xa-air-opt-l-o2-post-pre (xa-air-opt-l-cse-imm64-fn f2b)))))))))
+             (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-o2-post-pre f2b)))))))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
 ;; (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
