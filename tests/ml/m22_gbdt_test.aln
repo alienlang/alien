@@ -479,6 +479,110 @@
                (lambda () (gb/gbdt-predict-leafwise m2 x 50000000)))))
     0))
 
+;; Test 5c: Exact log-domain split-gain ranking on direct-gain overflow, base-s=+Inf, and finite leaf-step scaling.
+(def test-split-gain-log-ranking () -> i64
+  (let* (;; 1. 13-row balanced MSE where bins 1..5 all overflow direct leaf-score-pos to +Inf (true pure gain 6e308 vs 2e308).
+         (x13 (mk-f64 (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
+         (y13 (mk-f64 (list 1.0e150 1.0e150 1.0e150 1.0e150 1.0e150 1.0e150
+                            -1.0e150 -1.0e150 -1.0e150 -1.0e150 -1.0e150 -1.0e150 0.0)))
+         (w13 (mk-f64 (list 1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0e-308
+                            1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0)))
+         (cfg1 (gb/make-gbdtcfg 1 1 32 1.0 0.0 0.0 1.0 1 42))
+         (p13-ob (gb/gbdt-predict (gb/gbdt-fit x13 y13 w13 13 1 cfg1) x13 13))
+         (p13-lw (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x13 y13 w13 13 1 2 cfg1) x13 13))
+         (_1 (assert-near (f64-vec-ref p13-ob 5) 1.0e150 1.0e138 "overflow split-gain oblivious picks pure bin 5"))
+         (_2 (assert-near (f64-vec-ref p13-ob 6) 0.0 1.0e138 "overflow split-gain oblivious right leaf clean"))
+         (_3 (assert-near (f64-vec-ref p13-lw 5) 1.0e150 1.0e138 "overflow split-gain leafwise picks pure bin 5"))
+         (_4 (assert-near (f64-vec-ref p13-lw 6) 0.0 1.0e138 "overflow split-gain leafwise right leaf clean"))
+         ;; 2. 15-row 2-feature dataset where child leaf {0..9} has parent base-s=+Inf yet dominates leaf {10..14} (0.625e308 > 0.04e308).
+         (x15 (mk-f64 (list 0.0 0.0 1.0 0.0 2.0 0.0 3.0 0.0 4.0 0.0
+                            5.0 0.0 6.0 0.0 7.0 0.0 8.0 0.0 9.0 0.0
+                            10.0 0.0 11.0 0.0 12.0 0.0 13.0 0.0 14.0 1.0)))
+         (y15 (mk-f64 (list 2.0e150 2.0e150 2.0e150 2.0e150 2.0e150
+                            1.0e150 1.0e150 1.0e150 1.0e150 1.0e150
+                            -0.2e150 -0.2e150 -0.2e150 -0.2e150 0.0)))
+         (w15 (mk-f64 (list 1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0e-308
+                            1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0e-308
+                            1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0)))
+         (cfg2 (gb/make-gbdtcfg 1 2 32 1.0 0.0 0.0 1.0 1 42))
+         (p15-ob (gb/gbdt-predict (gb/gbdt-fit x15 y15 w15 15 2 cfg2) x15 15))
+         (p15-lw (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x15 y15 w15 15 2 3 cfg1) x15 15))
+         (_5 (assert-near (f64-vec-ref p15-ob 0) 2.0e150 1.0e138 "base-s=+Inf oblivious splits upper subleaf"))
+         (_6 (assert-near (f64-vec-ref p15-ob 5) 1.0e150 1.0e138 "base-s=+Inf oblivious splits lower subleaf"))
+         (_7 (assert-near (f64-vec-ref p15-lw 0) 2.0e150 1.0e138 "base-s=+Inf leafwise splits upper subleaf"))
+         (_8 (assert-near (f64-vec-ref p15-lw 5) 1.0e150 1.0e138 "base-s=+Inf leafwise splits lower subleaf"))
+         ;; 3. Finite true leaf update 1e200 when (lg / den) alone overflows before multiplying g-scale=1e-110.
+         (x4 (mk-f64 (list 0.0 1.0 2.0 3.0)))
+         (y4 (mk-f64 (list 1.0e200 1.0e200 0.0 0.0)))
+         (w4 (mk-f64 (list 1.0e-310 1.0e-310 1.0e-310 1.0)))
+         (p4-ob (gb/gbdt-predict (gb/gbdt-fit x4 y4 w4 4 1 cfg1) x4 4))
+         (p4-lw (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x4 y4 w4 4 1 2 cfg1) x4 4))
+         (_9 (assert-near (f64-vec-ref p4-ob 1) 1.0e200 1.0e188 "extreme leaf-step oblivious picks pure bin 1"))
+         (_10 (assert-near (f64-vec-ref p4-lw 1) 1.0e200 1.0e188 "extreme leaf-step leafwise picks pure bin 1"))
+         ;; 4. Non-zero l2 > 0 mixed-sign overflow ranking (exercises l2 > 0 branch of split-gain-slog & signed log-sum-exp).
+         (cfg-l2 (gb/make-gbdtcfg 1 2 32 1.0 1.0e-309 0.0 1.0 1 42))
+         (p15-l2-ob (gb/gbdt-predict (gb/gbdt-fit x15 y15 w15 15 2 cfg-l2) x15 15))
+         (p15-l2-lw (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x15 y15 w15 15 2 3 cfg-l2) x15 15))
+         (_11 (assert-true (f64> (f64-vec-ref p15-l2-ob 0) (f64-vec-ref p15-l2-ob 5)) "l2>0 overflow oblivious ranks subleaves"))
+         (_12 (assert-true (f64> (f64-vec-ref p15-l2-lw 0) (f64-vec-ref p15-l2-lw 5)) "l2>0 overflow leafwise ranks subleaves")))
+    0))
+
+;; Test 5d: Mutant-killing pins for oblivious column compare (and vs or), slog-add same/opposite sign, and lw-node-min-log constant.
+(def test-split-gain-mutant-pins () -> i64
+  (let* ((cfg1 (gb/make-gbdtcfg 1 1 32 1.0 0.0 0.0 1.0 1 42))
+         ;; (a) Oblivious finite vs overflowing column compare in both column orders (kills and -> or mutant in pick-best-split).
+         (y5 (mk-f64 (list 1.0e150 1.0e150 -1.0e150 -1.0e150 0.0)))
+         (w5 (mk-f64 (list 1.0e-308 1.0e-308 1.0e-308 1.0e-308 1.0)))
+         (x5a (mk-f64 (list 0.0 0.0 1.0 0.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (x5b (mk-f64 (list 0.0 0.0 0.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (p5a (gb/gbdt-predict (gb/gbdt-fit x5a y5 w5 5 2 cfg1) x5a 5))
+         (p5b (gb/gbdt-predict (gb/gbdt-fit x5b y5 w5 5 2 cfg1) x5b 5))
+         (_a1 (assert-near (f64-vec-ref p5a 1) 1.0e150 1.0e138 "oblivious finite-then-overflow col picks overflow col 1"))
+         (_a2 (assert-near (f64-vec-ref p5b 1) 1.0e150 1.0e138 "oblivious overflow-then-finite col keeps overflow col 0"))
+         ;; (b1) slog-add same-sign smaller term: f1 gains 0.192e310 + 0.245e310 = 0.437e310 > f2 (0.320e310 + 0) > max(0.192,0.245).
+         (cfg2 (gb/make-gbdtcfg 1 2 32 1.0 0.0 0.0 1.0 1 42))
+         (x-ss (mk-f64 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0
+                             0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0 1.0
+                             1.0 0.0 1.0 1.0 0.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+                             1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+                             1.0 1.0 1.0)))
+         (y-ss (mk-f64 (list 1.0e150 1.0e150 1.0e150 1.0e150
+                             0.6e150 0.6e150 0.6e150 0.6e150
+                             -0.35e150 -0.35e150 -0.95e150 -0.95e150 -0.95e150 -0.95e150 -0.95e150 -0.95e150 0.0)))
+         (w-ss (mk-f64 (list 1.0e-310 1.0e-310 1.0e-310 1.0e-310
+                             1.0e-310 1.0e-310 1.0e-310 1.0e-310
+                             1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0)))
+         (p-ss (gb/gbdt-predict (gb/gbdt-fit x-ss y-ss w-ss 17 3 cfg2) x-ss 17))
+         (_b1 (assert-near (f64-vec-ref p-ss 8) -0.35e150 1.0e138 "slog-add same-sign smaller term selects f1"))
+         ;; (b2) slog-add opposite-sign subtraction: f1 gains +1.296e310 - 0.486e310 = +0.810e310 < f2 (+1.000e310 + 0).
+         (cfg-os (gb/make-gbdtcfg 1 2 32 1.0 6.0e-310 0.0 1.0 1 42))
+         (x-os (mk-f64 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 1.0 1.0 1.0 1.0
+                             0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0)))
+         (y-os (mk-f64 (list 1.0e150 1.0e150 1.0e150 0.6e150 0.0
+                             -0.9e150 -0.9e150 -0.9e150 -0.9e150)))
+         (w-os (mk-f64 (list 1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0
+                             1.0e-310 1.0e-310 1.0e-310 1.0e-310)))
+         (p-os (gb/gbdt-predict (gb/gbdt-fit x-os y-os w-os 9 3 cfg-os) x-os 9))
+         (_b2 (assert-near (f64-vec-ref p-os 3) 0.0 1.0e138 "slog-add opposite-sign subtraction selects f2"))
+         ;; (b3) slog-add opposite-sign winning sum: f1 gains +1.600e310 - 0.486e310 = +1.114e310 > f2 (+1.000e310 + 0).
+         (y-os3 (mk-f64 (list 1.0e150 1.0e150 1.0e150 1.0e150 0.0
+                              -0.9e150 -0.9e150 -0.9e150 -0.9e150)))
+         (p-os3 (gb/gbdt-predict (gb/gbdt-fit x-os y-os3 w-os 9 3 cfg-os) x-os 9))
+         (_b3 (assert-near (f64-vec-ref p-os3 3) 4.0e149 1.0e138 "slog-add opposite-sign winning sum selects f1"))
+         ;; (c) Log-domain min-gain threshold constant ln(1e-12) and G^2 scaling in lw-node-min-log (bs=+Inf, gain/base_s = eps^2).
+         (x5m (mk-f64 (list 0.0 1.0 2.0 3.0 4.0)))
+         (w5m (mk-f64 (list 1.0e-310 1.0e-310 1.0e-310 1.0e-310 1.0)))
+         (y-lo (mk-f64 (list 1.0000008e150 1.0000008e150 0.9999992e150 0.9999992e150 0.0)))
+         (y-hi (mk-f64 (list 1.00000125e150 1.00000125e150 0.99999875e150 0.99999875e150 0.0)))
+         (y-lo4 (mk-f64 (list 1.0000008e150 1.0000008e150 0.9999992e150 0.9999992e150 1.0e140)))
+         (p-lo (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x5m y-lo w5m 5 1 3 cfg1) x5m 5))
+         (p-hi (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x5m y-hi w5m 5 1 3 cfg1) x5m 5))
+         (p-lo4 (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x5m y-lo4 w5m 5 1 3 cfg1) x5m 5))
+         (_c1 (assert-true (f64= (f64-vec-ref p-lo 0) (f64-vec-ref p-lo 2)) "log min-gain rejects split below 1e-12*base_s"))
+         (_c2 (assert-true (f64> (f64- (f64-vec-ref p-hi 0) (f64-vec-ref p-hi 2)) 2.0e144) "log min-gain accepts split above 1e-12*base_s"))
+         (_c3 (assert-true (f64= (f64-vec-ref p-lo4 0) (f64-vec-ref p-lo4 2)) "log min-gain threshold scales with G^2")))
+    0))
+
 (def main () -> str !try
   (let* ((_1 (test-exact-mse-newton))
          (_2 (test-xor-logloss))
@@ -486,6 +590,8 @@
          (_4 (test-leafwise-gbdt))
          (_5 (test-numerical-hardening))
          (_5b (test-underflow-and-scale-pins))
+         (_5c (test-split-gain-log-ranking))
+         (_5d (test-split-gain-mutant-pins))
          (_6 (test-validation-and-bounds))
          (_7 (test-forged-models-and-cycles)))
     "M22_GBDT_OK"))

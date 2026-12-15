@@ -1115,6 +1115,19 @@
          (not (f64= h h))
          (not (f64= z z)))))
 
+;; Verifies hermite-eval handles degenerate zero-width intervals (ta == tb) without 0/0 NaN across scalar and AVX2 paths.
+(def reg-ode-hermite-zero-width () -> bool
+  (let* ((y2 (f64-vec-from-list '(3.0 4.0)))
+         (f2 (f64-vec-from-list '(1.0 2.0)))
+         (r2 (oc/hermite-eval 1.0 1.0 y2 f2 1.0 y2 f2))
+         (y4 (f64-vec-from-list '(1.0 2.0 3.0 4.0)))
+         (f4 (f64-vec-from-list '(5.0 6.0 7.0 8.0)))
+         (r4 (oc/hermite-eval 2.5 2.5 y4 f4 2.5 y4 f4))
+         (rn (oc/hermite-eval (f64/ 0.0 0.0) 1.0 y2 f2 1.0 y2 f2)))
+    (and (fx= (len r2) 2) (f64= (f64-vec-ref r2 0) 3.0) (f64= (f64-vec-ref r2 1) 4.0)
+         (fx= (len r4) 4) (f64= (f64-vec-ref r4 0) 1.0) (f64= (f64-vec-ref r4 3) 4.0)
+         (not (f64= (f64-vec-ref rn 0) (f64-vec-ref rn 0))))))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1169,5 +1182,6 @@
                     (tally "ode-core-guards" (reg-ode-core-guards))
                     (tally "interp-quad-guards" (reg-interp-quad-guards))
                     (tally "ode-sparse-core-guards" (reg-ode-sparse-core-guards))
-                    (tally "ode-fast-pow-extreme" (reg-ode-fast-pow-extreme)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=53 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ode-fast-pow-extreme" (reg-ode-fast-pow-extreme))
+                    (tally "ode-hermite-zero-width" (reg-ode-hermite-zero-width)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=54 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
