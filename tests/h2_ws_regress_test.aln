@@ -1307,6 +1307,49 @@
       (ck "ws-send-fragments rejects 64 MiB + 1 wire output"
           (res/err-p (ws/ws-send-fragments c 2 (list big32 (sub big32 0 33554405))))))))
 
+;; Repeats a chunk k times into a string via linear !strbuf (O(1) stack on Wasm32 --wasm-no-tail-call).
+(def- rep-str ((sb !strbuf) (chunk str) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str (strbuf-push-str! sb chunk) chunk (fx- k 1))))
+
+;; Encodes/decodes repeated response header blocks (date/host/server/etag) n times verifying exact steady-state parity.
+(def- resp-steady-ok ((enc hp/HpackEncoder) (dec hp/HpackDecoder) (fs (list hp/HpackField)) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (bind ((e2 hp/HpackEncoder) (w str)) (hp/hpack-encode enc fs)
+      (match (hp/hpack-decode dec w)
+        ((res/Err _) nil)
+        ((res/Ok pr)
+         (and (fx= (len (cdr pr)) (len fs))
+              (equal (hp/hpackfield-value (car (cdr pr))) "Tue, 15 Dec 2026 00:00:00 GMT")
+              (resp-steady-ok e2 (car pr) fs (fx- n 1))))))))
+
+;; Regression: response headers (date/host/server/etag) steady-state cache + long Huffman codes ({, [, $, 0xff)
+;; resuming 4B/step fast decode + 24..28B last-2-octet hash avalanche.
+(def- t-hpack-resp-and-long-huff ((tl Tally)) -> Tally
+  (let* ((lut (hf/huff-lut32-new))
+         (tbl (hf/huff-enc32-table-new))
+         (tail2k (rep-str (strbuf-new 2100) "/v1/orders?page=7&ok=true;token=0123456789abcdef" 42))
+         (s-brace (cat "{" tail2k "}"))
+         (s-brack (cat "[" tail2k "]"))
+         (s-high (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 255)) tail2k))
+         (rt-long (lambda ((src str)) -> bool
+                    (let* ((enc (strbuf-to-str (hf/huff-encode-full (strbuf-new 0) tbl src)))
+                           (d1 (hf/huff-decode-fast32-s-trusted lut enc 0 (len enc))))
+                      (and (equal d1 src)
+                           (bind ((d2 str) (er i64)) (hf/huff-decode-fast32 lut enc 0 (len enc))
+                             (and (fx= er 0) (equal d2 src)))))))
+         (rfs (list (hp/hpack-field "date" "Tue, 15 Dec 2026 00:00:00 GMT")
+                    (hp/hpack-field "host" "api.example.com")
+                    (hp/hpack-field "server" "alien-h2/1.0")
+                    (hp/hpack-field "etag" "\"v1-9a1f3e7b4c8d012e\"")
+                    (hp/hpack-field "x-trace-28" "0123456789abcdefghijklmnopXY"))))
+    (->> tl
+      (ck "repro: response headers date/host/server/etag steady-state encode/decode parity"
+          (resp-steady-ok (hp/hpack-encoder-new) (hp/hpack-decoder-new) rfs 8))
+      (ck "repro: dec32-long-sym resumes 4B/step fast decode after 13..30-bit codes ({, [, 0xff) across 2 KiB"
+          (and (funcall rt-long s-brace) (funcall rt-long s-brack) (funcall rt-long s-high)))
+      (ck "repro: 22..28B str-hash-inline distinguishes every trailing byte position"
+          (fullbyte-lens-ok "0123456789abcdefghijklmnopqrstuvwxyz" (list 22 24 27 28))))))
+
 ;; Runs every group and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1333,7 +1376,8 @@
               (t-hpack-fastpath-edge)
               (t-forged-limits-hardening)
               (t-h2-recv-window-ceiling)
-              (t-ws-output-ceiling))))
+              (t-ws-output-ceiling)
+              (t-hpack-resp-and-long-huff))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
