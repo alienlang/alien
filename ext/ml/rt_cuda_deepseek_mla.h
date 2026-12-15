@@ -6677,22 +6677,8 @@ static bool rt_ds_ct_tensor(RtState *st, RtStState *s, const RtStFile *f, const 
  * rt_st_upload_strided_rows guards every row (two sigaction calls and a mask-saving sigsetjmp each), which made the
  * 7168-row down-projection slices of a 671B checkpoint cost ~3 syscalls per row and dominated the load. */
 static bool rt_ds_guarded_rows(uint8_t *dst, const uint8_t *src, uint64_t rows, uint64_t src_pitch, uint64_t len) {
-    struct sigaction sa, old;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = rt_st_sigbus;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGBUS, &sa, &old) != 0) return false;
-    bool ok = true;
-    if (sigsetjmp(g_rt_st_jmp, 1) == 0) {
-        g_rt_st_guard = 1;
-        for (uint64_t i = 0; i < rows; ++i) memcpy(dst + i * len, src + i * src_pitch, (size_t)len);
-        g_rt_st_guard = 0;
-    } else {
-        ok = false;
-    }
-    g_rt_st_guard = 0;
-    sigaction(SIGBUS, &old, NULL);
-    return ok;
+    if (len > (uint64_t)SIZE_MAX || src_pitch > (uint64_t)SIZE_MAX) return false;
+    return rt_st_guarded_copy_rows(dst, (size_t)len, src, (size_t)src_pitch, (size_t)len, rows);
 }
 
 /* Streams rows [0, rows) x bytes [col_off, col_off + len) of a pitched shard slice at off into dense device rows at

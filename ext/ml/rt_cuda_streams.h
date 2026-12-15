@@ -587,6 +587,38 @@ static int rt_streams_get_active_sid(const RtState *st) {
     return ss ? ss->active_sid : 0;
 }
 
+/* Upper bound on distinct capture streams active in this session (default + live user + comm + aux + current). */
+static int rt_streams_capture_count(const RtState *st) {
+    if (!st) return 1;
+    int n = 1;
+    CUstream aux = st->cu.aux_stream;
+    if (!st->streams_state) {
+        if (aux && aux != st->cu.stream) n++;
+        return n;
+    }
+    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
+    bool saw_cur = (st->cu.stream == NULL || st->cu.stream == ss->default_stream);
+    bool saw_aux = (aux == NULL || aux == ss->default_stream);
+    for (int i = 1; i < RT_MAX_STREAMS; ++i) {
+        if (ss->stream_used[i] && ss->streams[i]) {
+            n++;
+            if (ss->streams[i] == st->cu.stream) saw_cur = true;
+            if (ss->streams[i] == aux) saw_aux = true;
+        }
+    }
+    if (ss->has_comm_stream && ss->comm_stream) {
+        n++;
+        if (ss->comm_stream == st->cu.stream) saw_cur = true;
+        if (ss->comm_stream == aux) saw_aux = true;
+    }
+    if (!saw_cur) {
+        n++;
+        if (st->cu.stream == aux) saw_aux = true;
+    }
+    if (!saw_aux) n++;
+    return n;
+}
+
 static int rt_streams_cap_slot(const RtCudaStreamsState *ss, CUstream s) {
     if (!ss || !s) return -1;
     if (s == ss->default_stream) return 0;

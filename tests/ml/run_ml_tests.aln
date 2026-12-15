@@ -1744,6 +1744,35 @@
       (run-modes-entry repo-dir alien "m13_bug_swarm_opus_rev2_r75_test" "tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln"
         nil "xa-cli-main" "M13_BUG_SWARM_OPUS_REV2_R75_PASSED" (list 'o1)))))
 
+;; Builds libalien_ml_rt.so if missing, links m19_lt_acc_and_ffi_safetensors_test, and runs it.
+(def- run-m19-lt-acc-ffi ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
+  -> (list i64) (!io !fs-ro !exec)
+  (let* ((rt-dir (sh/path-join repo-dir "ext/ml/build"))
+         (so-path (sh/path-join rt-dir "libalien_ml_rt.so"))
+         (need-so (not (sh/file-p so-path)))
+         (miss-cc (if need-so (missing-tool (list (list "gcc" "cc" "clang"))) nil)))
+    (if (not (null miss-cc))
+      (skip-modes "m19_lt_acc_and_ffi_safetensors_test" miss-cc (list 'o1) tally)
+      (let* ((so-ok (if (not need-so)
+                      t
+                      (fx= (at (sh/exec-in-dir repo-dir nil (list "make" "ml-runtime") "") 0) 0)))
+             (exe (sh/path-join tmp-dir "m19_lt_acc_ffi"))
+             (link-res (if so-ok
+                         (sh/exec-in-dir repo-dir nil
+                           (list alien "-O1" "--lib-dir" "lib"
+                                 "--file" "tests/ml/m19_lt_acc_and_ffi_safetensors_test.aln"
+                                 "--link-exe" exe "--link-lib" "alien_ml_rt" "--link-dir" rt-dir) "")
+                         (list 1 "" "make ml-runtime failed")))
+             (cur-ld (env-nonempty-nil "LD_LIBRARY_PATH"))
+             (ld-val (if (null cur-ld) rt-dir (cat rt-dir ":" cur-ld))))
+        (if (not (fx= (at link-res 0) 0))
+          (progn
+            (print "[FAIL] m19_lt_acc_and_ffi_safetensors_test: link failed")
+            (if (fx> (len (at link-res 2)) 0) (print (s/rstrip-nl (at link-res 2))) nil)
+            (tally-fail tally))
+          (run-marker-check repo-dir "m19_lt_acc_and_ffi_safetensors_test (LT_GEMM_ACC + FFI safetensors + >=20 live graphs)"
+            (list exe) (list (cons "LD_LIBRARY_PATH" ld-val)) "M19_ALL_TESTS_PASSED" tally))))))
+
 ;; Runs the M13 suite: static-plan, scale smoke, PyTorch/FX import, in-process FFI drivers, GPU plan perf,
 ;; A100 parity, Lean 4 ML proof checks, T12 gradual-typing regressions, and cross-backend / hybrid TBE suites.
 (def- run-m13 ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
@@ -1790,6 +1819,7 @@
       (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
         "M18_FP8_LT_FFI_OK")
+      (run-m19-lt-acc-ffi repo-dir alien tmp-dir)
       (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps try)"
         (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
         "M19_EVAL_RECSYS_OK")
