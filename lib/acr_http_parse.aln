@@ -122,16 +122,16 @@
   (def- ascii-lower ((s str)) -> str
     (bytes-ascii-downcase s))
 
-  ;; Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
+  ;; Advances index i past leading HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3; any byte above SP stops at once).
   (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (let ((b (byte s i))) (or (fx> b 32) (not (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10))))))
+    (if (or (fx>= i n) (let ((b (byte s i))) (or (fx> b 32) (not (or (fx= b 32) (fx= b 9))))))
       i
       (trim-left-idx s (fx+ i 1) n)))
 
-  ;; Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
+  ;; Retreats index hi past trailing HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3).
   (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
     (if (or (fx<= hi lo)
-            (let ((b (byte s (fx- hi 1)))) (or (fx> b 32) (not (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10))))))
+            (let ((b (byte s (fx- hi 1)))) (or (fx> b 32) (not (or (fx= b 32) (fx= b 9))))))
       hi
       (trim-right-idx s lo (fx- hi 1))))
 
@@ -681,17 +681,33 @@
   (def- header-has-token-ci-p ((val str) (target-lower str)) -> bool
     (header-has-token-ci-loop val 0 (len val) target-lower))
 
+  ;; Returns t if any string element of xs carries exact comma-separated token target-lower (case-insensitive).
+  (def- header-list-has-token-ci-p ((xs (list str)) (target-lower str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (stringp (car xs)) (header-has-token-ci-p (car xs) target-lower)) t)
+      (t (header-list-has-token-ci-p (cdr xs) target-lower))))
+
   ;; Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+  ;; Handles both single-string and list-valued Connection entries so repeated Connection lines never fail open.
   (def- should-keep-alive-p ((version str) (headers HttpHeaders)) -> bool
-    (let* ((conn0 (get headers "connection"))
-           (conn (if (stringp conn0) conn0 "")))
+    (let ((conn0 (get headers "connection")))
       (cond
-        ((or (null conn) (fx= (len conn) 0)) (not (equal version "HTTP/1.0")))
-        ((or (equal conn "keep-alive") (equal conn "Keep-Alive")) t)
-        ((or (equal conn "close") (equal conn "Close")) nil)
-        ((header-has-token-ci-p conn "close") nil)
-        ((equal version "HTTP/1.0") (header-has-token-ci-p conn "keep-alive"))
-        (t t))))
+        ((null conn0) (not (equal version "HTTP/1.0")))
+        ((stringp conn0)
+         (cond
+           ((fx= (len conn0) 0) (not (equal version "HTTP/1.0")))
+           ((or (equal conn0 "keep-alive") (equal conn0 "Keep-Alive")) t)
+           ((or (equal conn0 "close") (equal conn0 "Close")) nil)
+           ((header-has-token-ci-p conn0 "close") nil)
+           ((equal version "HTTP/1.0") (header-has-token-ci-p conn0 "keep-alive"))
+           (t t)))
+        ((pairp conn0)
+         (cond
+           ((header-list-has-token-ci-p conn0 "close") nil)
+           ((equal version "HTTP/1.0") (header-list-has-token-ci-p conn0 "keep-alive"))
+           (t t)))
+        (t (not (equal version "HTTP/1.0"))))))
 
   ;; Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
   ;; duplicate Host lines are rejected separately.

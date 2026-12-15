@@ -82,21 +82,37 @@
     (send parent 'cont-done)
     t))
 
-;; Verify http-parse-headers bounds/empty-line checks and read-exact-loop-dl negative-want handling.
+;; Verify http-parse-headers bounds/empty-line checks, read-exact-loop-dl negative-want handling,
+;; strict RFC 9110 OWS trimming (SP/HTAB only, never CR/LF), and list-valued Connection keep-alive checks.
 (def- check-http-parse-seals ((fails i64)) -> i64 !io
   (let* ((oob-n (hp/http-parse-headers "Host: a" 0 999))
          (neg-p (hp/http-parse-headers "Host: a" -1 7))
          (neg-n (hp/http-parse-headers "Host: a" 0 -1))
          (smug (hp/http-parse-headers "Host: a\r\n\r\nEvil: 1\r\n" 0 20))
          (neg-dl (hp/read-exact-loop-dl (hp/DlFd -1) "abcdef" -3 0))
+         (crlf-wire (hc/format-http-request-wire "example.com" 80 "GET" "/" (map "\r\nX-Evil" "1" "X-Ok\n" "2") "" nil))
          (f1 (check-ok "http-parse-headers-bounds-reject"
                (and (null oob-n) (null neg-p) (null neg-n)) fails))
-         (f2 (check-ok "http-parse-headers-empty-line-reject" (null smug) f1)))
-    (check-ok "read-exact-loop-dl-neg-want-safe"
-      (and (eq (hp/dlres-tag neg-dl) 'ok)
-           (equal (hp/dlres-data neg-dl) "")
-           (equal (hp/dlres-rest neg-dl) "abcdef"))
-      f2)))
+         (f2 (check-ok "http-parse-headers-empty-line-reject" (null smug) f1))
+         (f3 (check-ok "read-exact-loop-dl-neg-want-safe"
+               (and (eq (hp/dlres-tag neg-dl) 'ok)
+                    (equal (hp/dlres-data neg-dl) "")
+                    (equal (hp/dlres-rest neg-dl) "abcdef"))
+               f2))
+         (f4 (check-ok "ows-trim-excludes-cr-lf"
+               (and (equal (hp/http-trim-ows " \tfoo\t ") "foo")
+                    (equal (hp/http-trim-ows "\r\nfoo\r\n") "\r\nfoo\r\n")
+                    (fx= (hp/http-parse-nonneg-int " \t123\t ") 123)
+                    (fx= (hp/http-parse-nonneg-int "\r123\n") -1)
+                    (fx< (string-find crlf-wire "X-Evil" 0) 0)
+                    (fx< (string-find crlf-wire "X-Ok" 0) 0))
+               f3)))
+    (check-ok "should-keep-alive-handles-list-connection"
+      (and (not (hp/http-should-keep-alive-p "HTTP/1.1" (map "connection" (list "keep-alive" "close"))))
+           (hp/http-should-keep-alive-p "HTTP/1.1" (map "connection" (list "upgrade" "keep-alive")))
+           (hp/http-should-keep-alive-p "HTTP/1.0" (map "connection" (list "foo" "keep-alive")))
+           (not (hp/http-should-keep-alive-p "HTTP/1.0" (map "connection" (list "keep-alive" "close")))))
+      f4)))
 
 ;; Entry point executing all acr_http bug reproducers.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
