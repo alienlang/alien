@@ -39,7 +39,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - `--full`, every repetition: `mini_o1_a64`, `mini_o2_a64`, `deltablue_o2_a64`, `deltablue_o2_wasm32`, `pc_lib_o1` and `pc_lib_os`.
   - `--full`, first repetition only (exact counts, no need to repeat): `pc_lib_o1_a64`, `pc_lib_o2_a64`, `pc_lib_os_a64`, `mini_os_a64`, `deltablue_o1_a64`, `deltablue_os_a64`, `media_os_a64` (the `lib/media_ffi_decode_native.aln` JPEG/PNG/WebP/YUV decode bundle) and `browser_web_wasm32` (`examples/alien_browser/browser_wasm_web.aln` with its release flags).
   - `--heavy`: `stage2_self` (the built compiler compiling `src/xa_compiler_all.aln`).
-- **Real-world applications and libraries** (`app_*`; the report lists them first, before the microbenchmarks). Each one gets compile instructions and wall time (`compile.<id>.*`), output size (`size.<id>.bytes`), plus `.text/.data/.bss` for the x86-64 and AArch64 ELFs and the media library objects, and `gz9` for the compiled Wasm32 outputs. Every sized output must be well formed (ELF program headers or section table in bounds with code; a Wasm module whose sections tile the file and include code); a truncated or corrupt output is a harness error, never a size win:
+- **Real-world applications and libraries** (`app_*`; the report lists them first, before the microbenchmarks). Each one gets compile instructions and wall time (`compile.<id>.*`), output size (`size.<id>.bytes`), plus `.text/.data/.bss` for the x86-64 and AArch64 ELFs and the media and AlienDB Mobile native library objects, and `gz9` for the compiled Wasm32 outputs. Every sized output must be well formed (ELF program headers or section table in bounds with code; a Wasm module whose sections tile the file and include code); a truncated or corrupt output is a harness error, never a size win:
   - Self-hosted compiler: `stage2_self` and the compiler binary (`size.compiler.*`).
   - AlienBrowser: `browser_web_wasm32`, the lean live-web Wasm32 bundle with its 1 MiB ceiling.
   - AlienPic (AlienTouch):
@@ -53,11 +53,11 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
     - The selector `--only app_alienpic` picks all of them (the AOT size id keeps its older name, `size.alienpic_a64_aot.bytes`).
   - AlienDB:
     - `app_aliendb_x64` and `app_aliendb_a64` (`bench/db/bench_aliendb.aln`, `-O2` and `-Os`).
-    - `app_dbm_native_x64` (`-O2`) and `app_dbm_native_a64` (`-Os`): the AlienDB Mobile native C-ABI core library, `lib/db_mobile/profile_core_native.aln` (`--lib --strict-types --strict-c-abi`), measured by allocated section.
+    - `app_dbm_native_x64` (`-O2`) and `app_dbm_native_a64` (`-Os`): the AlienDB Mobile native C-ABI core library, `lib/db_mobile/profile_core_native.aln` (`--lib --strict-types --strict-c-abi`), measured by allocated section. These are Linux benchmark builds of the shipping library code: the repository's tests build it at `-O1` (x86-64, and the Android and iOS AArch64 targets) and its benchmarks at `-O2`.
     - `app_dbm_wasm32`: the AlienDB Mobile core profile, `lib/db_mobile/profile_core.aln`, Wasm32 `--lib`.
     - `app_db_offline_wasm32`: `examples/db/offline_wasm_app.aln`.
   - AlienWeb: `app_web_starter_x64` and `app_web_starter_a64` (`examples/web/starter_api.aln`, `--acr`).
-  - AlienNet: `app_os_net_x64` (`-O2`) and `app_os_net_a64` (`-Os`), the OS networking benchmark binary (`bench/os_net/baselines/alien_os_net_bench_bin.aln`: TCP, HPACK, QPACK and TLS 1.3 with every check active). These are the largest app compiles (about 160 billion instructions).
+  - AlienNet: `app_os_net_x64` (`-O2`) and `app_os_net_a64` (`-Os`), the OS networking benchmark binary (`bench/os_net/baselines/alien_os_net_bench_bin.aln`: TCP, HPACK, QPACK and TLS 1.3 with every check active). These are among the largest app compiles (about 160 billion instructions; only the AlienDB Mobile native x86-64 core is bigger, at about 171 billion).
   - Cryptography: `app_crypto_x64` and `app_crypto_a64` (`examples/crypto_ct_verified.aln`).
   - ML: `app_ml_retrieval_x64`, `_a64` and `_wasm32` (`examples/ml/typed_retrieval_demo.aln`).
   - Media codecs: `app_media_full_x64` and `app_media_full_a64` (`lib/media_ffi_full_native.aln`, decode plus encode, `-Os`). Each takes about 40 s, so they run in parallel with the rest of the first repetition.

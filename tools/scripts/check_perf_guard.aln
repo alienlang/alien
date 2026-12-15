@@ -150,7 +150,8 @@
 
 ;; ELF outputs (x86-64 and AArch64) whose code, data and zero-fill sizes are budgeted (size.<id>.text, .data, .bss),
 ;; so code growth cannot hide behind data or padding changes: executables by PT_LOAD segment, relocatable objects (the
-;; media libraries) by allocated section. The compiler binary is measured the same way (size.compiler.*).
+;; media and AlienDB Mobile native libraries) by allocated section. The compiler binary is measured the same way
+;; (size.compiler.*).
 (def- segment-outputs () -> (list str)
   (list "hello_o1_x64" "mini_o1_x64" "deltablue_o2_x64" "app_aliendb_x64" "app_web_starter_x64" "app_crypto_x64"
         "app_ml_retrieval_x64" "app_aliendb_a64" "app_web_starter_a64" "app_crypto_a64" "app_ml_retrieval_a64"
