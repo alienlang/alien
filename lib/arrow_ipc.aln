@@ -328,12 +328,25 @@
       (ok-let ((pre (buffers-of (cdr (car ps)) rs k (map))) (x (loc-load f (car (car ps)) sel (car pre) used)))
         (load-all f (cdr ps) sel rs (cdr pre) (cdr x) (cons (car x) acc)))))
 
-  ;; Reads every record batch of an open file in order under one materialized byte budget: all batches are
-  ;; planned first and their compressed buffers decompressed together in parallel.
+  ;; Single-pass direct loader for uncompressed files: locates and loads batches without plan-all/run-planned/buffers-of
+  ;; overhead, handing off seamlessly to parallel plan-all + run-planned if any batch uses compression.
+  (def- file-table-direct ((f File) (i i64) (cnt i64) (sel (vec i64)) (used i64) (empty-pre (map i64 m/Buf))
+                           (acc (list m/Batch))) -> (r/Result Table str)
+    (if (fx= i cnt) (r/Ok (make-table (file-schema f) (reverse acc) (file-meta f)))
+      (ok-let ((l (locate f i)))
+        (if (fx< (m/rbheader-codec (loc-hdr l)) 0)
+          (ok-let ((x (loc-load f l sel empty-pre used)))
+            (file-table-direct f (fx+ i 1) cnt sel (cdr x) empty-pre (cons (car x) acc)))
+          (ok-let ((js0 (loc-jobs f l sel))
+                   (ps-rest (plan-all f (fx+ i 1) sel (list (cons l js0))))
+                   (x (run-planned (plan-jobs ps-rest nil) used (file-lim f))))
+            (load-all f ps-rest sel (car x) 0 (cdr x) acc))))))
+
+  ;; Reads every record batch of an open file in order under one materialized byte budget: uncompressed files load
+  ;; directly in one pass; compressed batches are planned and decompressed together in parallel.
   (def file-table ((f File)) -> (r/Result Table str)
     (let ((sel (selection-of f nil)))
-      (ok-let ((ps (plan-all f 0 sel nil)) (x (run-planned (plan-jobs ps nil) (file-used f) (file-lim f))))
-        (load-all f ps sel (car x) 0 (cdr x) nil))))
+      (file-table-direct f 0 (file-batch-count f) sel (file-used f) (map) nil)))
 
   ;; Reads a whole file or stream (told apart by the file magic) under explicit limits.
   (def read-ipc-limited ((s str) (lim m/Limits)) -> (r/Result Table str)

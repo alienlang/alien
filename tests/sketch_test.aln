@@ -711,6 +711,30 @@
                 (equal (ok (sk/hll-add-range d12 -3 1041)) (ok (sk/hll-add-batch d12 (range-box-vec -3 0 1041 (vec-make 1041 0))))))
       "HLL u8 kernels match the boxed slow path, including rank 65-p suffixes")))
 
+;; Verifies 4x-unrolled HLL merge/sums and #505-BCE Bloom pack/unpack/union reject corrupt lanes at every offset 0..3 and tail.
+(def- unrolled-lane-validation-checks () -> bool
+  (let* ((d8 (empty-dense-hll 8 77))
+         (b0 (ok (sk/bloom-new 4000 0.01 91)))
+         (bl (len b0))
+         (k512 (seq-i64-vec (i64-vec-make 520 0) 10 0 520)))
+    (check (and (r/err-p (sk/hll-count (put d8 5 58)))
+                (r/err-p (sk/hll-count (put d8 6 58)))
+                (r/err-p (sk/hll-count (put d8 7 58)))
+                (r/err-p (sk/hll-count (put d8 8 58)))
+                (r/err-p (sk/hll-count (put d8 (fx- (len d8) 1) 58)))
+                (r/err-p (sk/hll-merge (put d8 6 58) d8))
+                (r/err-p (sk/hll-merge d8 (put d8 8 58)))
+                (r/err-p (sk/hll-merge (put d8 (fx- (len d8) 1) 58) d8))
+                (r/err-p (sk/bloom-merge (put b0 5 4294967296) b0))
+                (r/err-p (sk/bloom-merge (put b0 6 4294967296) b0))
+                (r/err-p (sk/bloom-merge (put b0 7 4294967296) b0))
+                (r/err-p (sk/bloom-merge (put b0 8 4294967296) b0))
+                (r/err-p (sk/bloom-merge b0 (put b0 (fx- bl 1) 4294967296)))
+                (r/err-p (sk/bloom-count-range (put b0 7 4294967296) 0 600))
+                (r/err-p (sk/bloom-count-range (put b0 (fx- bl 1) 4294967296) 0 600))
+                (r/err-p (sk/bloom-add-batch (put b0 8 4294967296) k512)))
+      "4x-unrolled HLL merge/sums and #505-BCE Bloom loops reject corrupt values at every lane offset")))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
@@ -720,5 +744,5 @@
            (hll-high-precision-checks) (batch-query-checks) (cms-sum-range-overflow-checks)
            (hll-fast-path-checks) (cms-fast-path-checks) (bloom-fast-path-checks) (hll-dup-batch-size-checks)
            (adversarial-fast-checks) (bloom-i64-and-unroll-checks)
-           (hll-kernel-exact-checks))
+           (hll-kernel-exact-checks) (unrolled-lane-validation-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
