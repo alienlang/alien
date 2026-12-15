@@ -552,7 +552,7 @@
       (if (and (eq (car rp) 'ok) (fx> (cdr rp) 0)) (free-all! sess (list (cdr rp))) t)
       (if (eq (car r) 'err) r (cons 'ok (cadr r)))))
 
-  ;; Reads a Q8_0 / Q4_0 tensor's GGUF blocks and packs them in one round trip, returning (ok . QuantWeight).
+  ;; Packs a Q8_0 / Q4_0 tensor directly from the GGUF file in one single-pass mmap round trip, returning (ok . QuantWeight).
   (def- load-quant! ((sess rt/RtSession) (g GgufFile) (ti GgufTensor) (heads i64)) -> (pair sym any)
     (!io !fs !net !try)
     (let* ((dims (gguftensor-dims ti))
@@ -564,12 +564,15 @@
         (t
          (let* ((n (nth 1 dims))
                 (k (car dims))
+                (p (fx/ (fx+ n 15) 16))
+                (np (fx+ p (fxand p 1)))
+                (sc-n (fx* (fx* np (fx/ k 32)) 16))
                 (sch (symbol-to-string scheme))
-                (args (cat " r:0 " (str n) " " (str k) " " (str heads)))
-                (r (rt/rt-batch-run sess nil (list 1 2)
-                                    (list (cat "FILE_READ " (gguffile-path g) " " (str (gguftensor-offset ti)) " u8 "
-                                               (str (gguftensor-nbytes ti)))
-                                          (cat "QD_PACK_W " sch args) (cat "QD_PACK_S " sch args)))))
+                (r (rt/rt-batch-run sess nil (list 1 0)
+                                    (list (cat "ALLOC f16 " (str sc-n) " UNINIT")
+                                          (cat "CPU_QD_PACK_FILE " sch " " (gguffile-path g) " "
+                                               (str (gguftensor-offset ti)) " " (str n) " " (str k) " "
+                                               (str heads) " r:0")))))
            (if (eq (car r) 'err) r
              (cons 'ok (quant/make-quantweight scheme n k 32 (nth 0 (cdr r)) (nth 1 (cdr r)) (gguftensor-nbytes ti)))))))))
 
