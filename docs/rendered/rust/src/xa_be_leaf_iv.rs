@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 258 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4150,15 +4150,61 @@ pub fn xa_be_leaf_iv_ef_drop(ef: Val, ks: Val) -> Val {
     }
 }
 
-/// Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), and
-/// readers of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from
-/// unchanged `l.val.bits`/`h.refine` aliases).
+/// Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
+/// of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
+/// `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
+/// state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
+/// parameter it feeds, leaving the stored state short of a fixpoint.
 pub fn xa_be_leaf_iv_dependents_ck(st: Val, b: Val, ck: Val) -> Val {
     let cfg = st.get("cfg");
     let s1 = xa_be_leaf_iv_ref_tgts(xa_be_leaf_iv_succs(cfg, b), None);
-    let s2 = (if ck.is_none() { s1 } else { xa_be_leaf_iv_readers(st, ck, s1) });
+    let s2 = if ck.is_none() {
+        s1
+    } else {
+        xa_be_leaf_iv_arg_tgts(st, ck, xa_be_leaf_iv_readers(st, ck, s1))
+    };
     let kids = st.get("kids");
     xa_append_fast((if kids.contains_key(b) { kids.get(b) } else { None }), s2)
+}
+
+/// acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+pub fn xa_be_leaf_iv_arg_tgts(st: Val, ck: Val, acc: Val) -> Val {
+    if ck.is_none() {
+        acc
+    } else {
+        let k = xa_be_leaf_iv_ckey(st.get("cfg"), head(ck));
+        let kt = st.get("ktgts");
+        xa_be_leaf_iv_arg_tgts(st, tail(ck), (if kt.contains_key(k) { xa_append_fast(kt.get(k), acc) } else { acc }))
+    }
+}
+
+/// Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
+pub fn xa_be_leaf_iv_ktgts(cfg: Val, b: Val, nb: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        xa_be_leaf_iv_ktgts(cfg, al_wrap((b + 1)), nb, xa_be_leaf_iv_ktgts_rs(cfg, xa_be_leaf_iv_succs(cfg, b), acc))
+    }
+}
+
+pub fn xa_be_leaf_iv_ktgts_rs(cfg: Val, rs: Val, acc: Val) -> Val {
+    if rs.is_none() {
+        acc
+    } else {
+        xa_be_leaf_iv_ktgts_rs(cfg, tail(rs), xa_be_leaf_iv_ktgts_as(cfg, nth(2, head(rs)), nth(1, head(rs)), acc))
+    }
+}
+
+pub fn xa_be_leaf_iv_ktgts_as(cfg: Val, as_: Val, tgt: Val, acc: Val) -> Val {
+    if as_.is_none() {
+        acc
+    } else if (pairp(head(as_)) && al_eq(head(head(as_)), sym("var")) && stringp(nth(1, head(as_)))) {
+        let k = xa_be_leaf_iv_ckey(cfg, nth(1, head(as_)));
+        let cur = (if acc.contains_key(k) { acc.get(k) } else { None });
+        xa_be_leaf_iv_ktgts_as(cfg, tail(as_), tgt, (if al_truthy(&(member(tgt, cur))) { acc } else { map_put(acc, k, cons(tgt, cur)) }))
+    } else {
+        xa_be_leaf_iv_ktgts_as(cfg, tail(as_), tgt, acc)
+    }
 }
 
 /// Targets of successor refs rs.
@@ -4511,6 +4557,8 @@ pub fn xa_be_leaf_iv_analyze(fn_: Val, seeds: Val) -> Val {
                 HashMap::new(),
                 "kuses",
                 xa_be_leaf_iv_kuses(cfg, map_keys(cfg.get("uses")), cfg.get("uses"), HashMap::new()),
+                "ktgts",
+                xa_be_leaf_iv_ktgts(cfg, 0, nb, HashMap::new()),
                 "kids",
                 xa_be_leaf_iv_kids(rpo, idom, HashMap::new()),
                 "imp-ps",
