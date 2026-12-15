@@ -7,6 +7,7 @@
 (import result :as res)
 (import vision :as vis)
 (import vision_core :as vc)
+(import vision_conv :as vconv)
 
 ;; Asserts cond is true or raises.
 (def- assert! ((ok bool) (msg str)) -> bool
@@ -286,11 +287,25 @@
         ((fx= r 1) (fuzz-loop (fx+ i 1) n (lcg st) lim oks (fx+ errs 1) raises))
         (t (fuzz-loop (fx+ i 1) n (lcg st) lim oks errs (fx+ raises 1)))))))
 
+;; Regression checks for vision_conv strip vector-ceiling and 61-bit wraparound bounds.
+(def- test-conv-strip-bounds () -> bool
+  (let* ((col (f64-vec-make 1000 0.0))
+         (cols (vec-make 100000 col))
+         (c4 (f64-vec-make 4 0.0)))
+    (and (assert! (is-err? (vconv/vision-gauss-cols-to-rows-f64 cols 100000 0 1000 (f64-vec-make 1 1.0) 0 'clamp))
+                  "gauss-cols-to-rows rejects sh*cw > 33554432")
+         (assert! (is-err? (vconv/vision-gauss-cols-to-rows-f64 (vec c4 c4 c4) 1 -1152921504606846976 -1152921504606846975
+                                                                (f64-vec-make 2 0.5) 1 'clamp))
+                  "gauss-cols-to-rows rejects extreme y0/y1 wraparound")
+         (assert! (is-err? (vconv/vision-hpass-cols-f64 (vec c4) 33554433 4 (f64-vec-make 1 1.0)))
+                  "hpass-cols rejects cw exceeding vector cap"))))
+
 ;; Quick crafted + 4,000-trial entry for all-modes & AArch64 testing.
 (def main () -> i64 (!io !try)
   (let ((probe (xa-try (lambda () -> i64 (error "expected-trap")))))
     (assert! (not (eq (at probe 0) 'ok)) "xa-try must report non-ok on raised error"))
   (test-crafted-hostile)
+  (test-conv-strip-bounds)
   (let* ((lim (vis/vision-limits 64 64 4096 16))
          (t0 (sys-time-ns))
          (st (fuzz-loop 0 4000 1337 lim 0 0 0))

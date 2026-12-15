@@ -157,33 +157,42 @@
   ;; Internal helper running validated Dual-AVX2 separable symmetric Gaussian blur over pre-padded halo columns cols[0..cw+2r-1] of 4-lane-aligned length mh4.
   (def vision-gauss-cols-to-rows-f64 ((cols (vec f64-vec)) (cw i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                                       (border BorderMode)) -> (res/Result f64-vec str)
-    (let* ((sh (fx- y1 y0))
-           (mh (fx+ sh (fxshl r 1)))
-           (mh4 (c/align4 mh))
-           (cw4 (c/align4 cw))
-           (mw (fx+ cw (fxshl r 1))))
-      (cond
-        ((or (fx<= cw 0) (fx<= sh 0) (fx< r 0)) (res/Err "vision: invalid gaussian strip dimensions"))
-        ((not (fx= (f64-vec-len kh) (fx+ r 1))) (res/Err "vision: gaussian half-kernel length mismatch"))
-        ((not (fx= (vec-len cols) mw)) (res/Err "vision: halo column count mismatch"))
-        ((not (check-cols-len cols 0 mw mh4)) (res/Err "vision: halo column length mismatch"))
-        (t (let* ((k0 (f64-vec-ref kh 0))
-                  (hy0 (fx- y0 r))
-                  (hcols (hpass-sym-halo-cols cols cw mh4 kh r k0 0 (vec-make cw (f64-vec-make 0 0.0))))
-                  (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-             (res/Ok (vpass-sym-f64-loop hrows (f64-vec-make (fx* sh cw) 0.0) y0 y1 hy0 y0 cw cw4 kh r k0)))))))
+    (let ((lim-v (c/vision-max-vec-elems)))
+      (if (or (fx<= cw 0) (fx> cw lim-v) (fx< r 0) (fx> r 1024)
+              (fx>= y0 y1) (fx< y0 -1000000000) (fx> y1 1000000000))
+        (res/Err "vision: invalid gaussian strip dimensions")
+        (let* ((sh (fx- y1 y0))
+               (out-n (c/checked-mul-max sh cw lim-v))
+               (mh (fx+ sh (fxshl r 1)))
+               (mh4 (c/align4 mh))
+               (cw4 (c/align4 cw))
+               (mw (fx+ cw (fxshl r 1))))
+          (cond
+            ((or (fx<= sh 0) (fx< out-n 0) (fx> mh4 lim-v) (fx> cw4 lim-v) (fx> mw lim-v))
+             (res/Err "vision: invalid gaussian strip dimensions"))
+            ((not (fx= (f64-vec-len kh) (fx+ r 1))) (res/Err "vision: gaussian half-kernel length mismatch"))
+            ((not (fx= (vec-len cols) mw)) (res/Err "vision: halo column count mismatch"))
+            ((not (check-cols-len cols 0 mw mh4)) (res/Err "vision: halo column length mismatch"))
+            (t (let* ((k0 (f64-vec-ref kh 0))
+                      (hy0 (fx- y0 r))
+                      (hcols (hpass-sym-halo-cols cols cw mh4 kh r k0 0 (vec-make cw (f64-vec-make 0 0.0))))
+                      (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
+                 (res/Ok (vpass-sym-f64-loop hrows (f64-vec-make out-n 0.0) y0 y1 hy0 y0 cw cw4 kh r k0)))))))))
 
   ;; Horizontal symmetric Gaussian pass over pre-padded halo columns cols[0 .. cw + 2r) (r = len kh - 1) of n lanes
   ;; each: column lx of the result is the f64-vec-axpy chain of kh over cols[lx + r], cols[lx + r -+ j] (taps 0, -1,
   ;; +1, -2, +2, ...), the same per-lane operations as the internal pass of vision-gauss-cols-to-rows-f64, so callers
   ;; can stack several planes in one column. Err on a shape mismatch.
   (def vision-hpass-cols-f64 ((cols (vec f64-vec)) (cw i64) (n i64) (kh f64-vec)) -> (res/Result (vec f64-vec) str)
-    (let* ((r (fx- (f64-vec-len kh) 1)) (mw (fx+ cw (fxshl r 1))))
-      (cond
-        ((or (fx<= cw 0) (fx<= n 0) (fx< r 0)) (res/Err "vision: invalid gaussian column pass dimensions"))
-        ((not (fx= (vec-len cols) mw)) (res/Err "vision: halo column count mismatch"))
-        ((not (check-cols-len cols 0 mw n)) (res/Err "vision: halo column length mismatch"))
-        (t (res/Ok (hpass-sym-halo-cols cols cw n kh r (f64-vec-ref kh 0) 0 (vec-make cw (f64-vec-make 0 0.0))))))))
+    (let* ((lim-v (c/vision-max-vec-elems))
+           (r (fx- (f64-vec-len kh) 1)))
+      (if (or (fx<= cw 0) (fx> cw lim-v) (fx<= n 0) (fx> n lim-v) (fx< r 0) (fx> r 1024))
+        (res/Err "vision: invalid gaussian column pass dimensions")
+        (let ((mw (fx+ cw (fxshl r 1))))
+          (cond
+            ((or (fx> mw lim-v) (not (fx= (vec-len cols) mw))) (res/Err "vision: halo column count mismatch"))
+            ((not (check-cols-len cols 0 mw n)) (res/Err "vision: halo column length mismatch"))
+            (t (res/Ok (hpass-sym-halo-cols cols cw n kh r (f64-vec-ref kh 0) 0 (vec-make cw (f64-vec-make 0 0.0))))))))))
 
   ;; Builds a normalized 1D Gaussian kernel of length (2*r + 1); radius=0 auto-selects ceil(3*sigma).
   (def vision-gaussian-kernel-opts ((sigma f64) (radius i64) (lim VisionLimits)) -> (res/Result f64-vec str)
