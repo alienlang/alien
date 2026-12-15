@@ -34295,17 +34295,21 @@ static int64_t rt_vit_now_ns(void) {
 typedef cublasStatus_t (*VtLtAlgoIdsFn)(RtLtHandle, int, int, int, int, int, int, int, int *, int *);
 typedef cublasStatus_t (*VtLtAlgoInitFn)(RtLtHandle, int, int, int, int, int, int, int, RtLtAlgo *);
 typedef cublasStatus_t (*VtLtAlgoCapFn)(const RtLtAlgo *, int, void *, size_t, size_t *);
-typedef cublasStatus_t (*VtLtAlgoCfgGetFn)(const RtLtAlgo *, int, void *, size_t, size_t *);
-static bool rt_vit_bf16_inplace_splitk(struct RtCublasLt *lt, const VtGemmEntry *e, const RtLtAlgo *algo) {
-    if (e->out_dt != DT_BF16 || !lt->lib) return false;
-    VtLtAlgoCfgGetFn cfg_get = (VtLtAlgoCfgGetFn)dlsym(lt->lib, "cublasLtMatmulAlgoConfigGetAttribute");
-    if (!cfg_get) return false;
-    int sk = 1;
-    uint32_t red = 0;
+static bool rt_vit_bf16_bad_splitk(const struct RtCublasLt *lt, const RtLtAlgo *algo, RtDtype out_dt) {
+    if (out_dt != DT_BF16) return false;
+    if (!lt || !lt->algo_cfg_get) return true;
+    int32_t sk = 0;
     size_t sz = 0;
-    (void)cfg_get(algo, 2, &sk, sizeof(sk), &sz);
-    (void)cfg_get(algo, 3, &red, sizeof(red), &sz);
-    return sk > 1 && red == 1u;
+    if (lt->algo_cfg_get(algo, RT_LT_ALGO_SPLITK_NUM, &sk, sizeof(sk), &sz) != CUBLAS_STATUS_SUCCESS ||
+        sz != sizeof(sk))
+        return true;
+    if (sk <= 1) return false;
+    uint32_t red = 0;
+    sz = 0;
+    if (lt->algo_cfg_get(algo, RT_LT_ALGO_REDUCTION_SCHEME, &red, sizeof(red), &sz) != CUBLAS_STATUS_SUCCESS ||
+        sz != sizeof(red))
+        return true;
+    return red != (uint32_t)RT_LT_RED_COMPUTE_TYPE;
 }
 static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d,
                               CUdeviceptr ws, CUevent ev0, CUevent ev1, float *best) {
@@ -34361,7 +34365,7 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
                         for (uint32_t red = 1; red <= 2 && !stop; ++red) {
                             int sk = splits[si];
                             if (sk > 1 && (!splitk || !(red_mask & red))) continue;
-                            if (sk > 1 && e->out_dt == DT_BF16 && red == 1u) continue;
+                            if (sk > 1 && e->out_dt == DT_BF16 && red != (uint32_t)RT_LT_RED_COMPUTE_TYPE) continue;
                             if (sk == 1 && red != 1) continue;
                             uint32_t r2 = sk > 1 ? red : 0u;
                             RtLtAlgo cfg = base;
@@ -34428,7 +34432,7 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
     /* Ramp GPU clocks to steady boost before timing candidate 0 (avoids cold-clock bias after weight I/O). */
     for (int i = 0; i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
-            rt_vit_bf16_inplace_splitk(lt, e, &cand[i].algo))
+            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt))
             continue;
         for (int r = 0; r < 12; ++r)
             (void)rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws);
@@ -34438,7 +34442,7 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
     float best = INFINITY;
     for (int i = 0; i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws ||
-            rt_vit_bf16_inplace_splitk(lt, e, &cand[i].algo))
+            rt_vit_bf16_bad_splitk(lt, &cand[i].algo, e->out_dt))
             continue;
         float ms = rt_vit_gemm_time(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws, ev0, ev1, 7, 0.f);
         if (ms < best) {
@@ -34527,10 +34531,14 @@ static VtGemmEntry *rt_vit_gemm_entry(RtState *st, VtGemmEntry key, CUdeviceptr 
         (void)lt->pref_set(c->pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &w, sizeof(w));
         c->pref_ws = key.ws;
     }
-    /* Use aggressive reduction schemes (all) for small GEMMs (better split-K discovery),
-     * conservative (inplace + compute type) for large GEMMs where existing heuristics are strong. */
+    /* For BF16 output, restrict split-K reduction to FP32 COMPUTE_TYPE (never INPLACE or OUTPUT_TYPE).
+     * For FP32 output, allow all reduction schemes on small GEMMs and inplace + compute type on large GEMMs. */
     {
-        const uint32_t reduction = (key.m <= 2048 && key.n <= 2048) ? 7u : 3u;
+        const uint32_t reduction =
+            (key.out_dt == DT_BF16)
+                ? (uint32_t)RT_LT_RED_COMPUTE_TYPE
+                : ((key.m <= 2048 && key.n <= 2048) ? (uint32_t)RT_LT_RED_ALL
+                                                    : (uint32_t)(RT_LT_RED_INPLACE | RT_LT_RED_COMPUTE_TYPE));
         (void)lt->pref_set(c->pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
     }
     VtGemmEntry *e = &c->e[free_slot];
