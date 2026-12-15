@@ -7,6 +7,7 @@
 ;;; compound set rows. Prints "ALL_TESTS_PASSED <n> checks" when every check holds, otherwise "FAIL: <labels>".
 
 (import sql :as sql)
+(import sql_num :as sn)
 (import sql_text :as st)
 (import result :as r)
 
@@ -1655,7 +1656,10 @@
       (ckb "sql_bind linear split-and-list 150 conjuncts" ok-and)
       (ckb "sql_agg stream-rows resize 130 groups" ok-agg)
       (ckb "sql_text split-on empty sep terminates" (equal (st/split-on "abc" "" 0 nil) (list "abc")))
-      (ckb "sql_text count-occ empty sep terminates" (fx= (st/count-occ "abc" "" 0 0) 0)))))
+      (ckb "sql_text count-occ empty sep terminates" (fx= (st/count-occ "abc" "" 0 0) 0))
+      (ck "sql_num real-text-e20 formats NaN as NaN" "NaN" (sn/real-text-e20 (f64/ 0.0 0.0)))
+      (ck "sql_num real-text-e20 formats +Inf as Inf" "Inf" (sn/real-text-e20 (f64/ 1.0 0.0)))
+      (ck "sql_num real-text-e20 formats -Inf as -Inf" "-Inf" (sn/real-text-e20 (f64/ -1.0 0.0))))))
 
 ;; Pure suite entry.
 (def main () -> str
