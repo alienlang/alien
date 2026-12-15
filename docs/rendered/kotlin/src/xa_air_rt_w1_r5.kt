@@ -5937,7 +5937,14 @@ private fun xaAirRtW1r5Vp8lDecExtRoutine(): Any? {
                     "impl",
                     listOf("wasm32", listOf("progn")),
                     listOf("windows", listOf("progn")),
-                    listOf("aarch64", listOf("progn")),
+                    listOf(
+                        "aarch64",
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 4L), 0L),
+                            xaR5aVp8lPortBody()
+                        )
+                    ),
                     listOf(
                         "portable",
                         listOf(
