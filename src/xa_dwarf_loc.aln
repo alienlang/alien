@@ -22,9 +22,7 @@
 ;; already resolved there; a refinement keeps the base type at its head).
 (def xa-dwl-f64-type-p (ty)
   (cond
-    ((stringp ty)
-     (or (equal ty "f64") (equal ty "f32") (equal ty "f64x2") (equal ty "f32x4")
-         (equal ty "i64x2") (equal ty "i32x4") (equal ty "i16x8") (equal ty "i8x16")))
+    ((stringp ty) (xa-set-has ty " f64 f32 f64x2 f32x4 i64x2 i32x4 i16x8 i8x16 "))
     ((symbolp ty) (xa-dwl-f64-type-p (symbol-to-string ty)))
     ((pairp ty) (xa-dwl-f64-type-p (car ty)))
     (t nil)))
