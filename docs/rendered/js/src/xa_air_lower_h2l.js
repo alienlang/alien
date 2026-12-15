@@ -1002,7 +1002,7 @@ function xaAirLR1wFn(fn) {
     return fn;
   } else {
     const fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn));
-    const smBs = (((mask & 4n) === 0n) ? null : xaAirLR1wSarmulRun(blocks, nb, fxIn));
+    const smBs = (((mask & 4n) === 0n) ? null : xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)));
     const bs1 = ((smBs === null) ? blocks : smBs);
     const fn1 = (
       (smBs === null)

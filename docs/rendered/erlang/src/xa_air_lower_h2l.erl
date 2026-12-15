@@ -933,7 +933,7 @@ xa_air_l_r1w_fn(Fn) ->
             FxIn = xa_air_l_r1w_fx_run(Blocks, Nb, xa_air_fn_blkidx(Fn)),
             SmBs = case ((Mask band 4) =:= 0) of
                 true -> nil;
-                false -> xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn)
+                false -> xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn, xa_air_fn_blkidx(Fn))
             end,
             Bs1 = case (SmBs =:= nil orelse SmBs =:= []) of
                 true -> Blocks;
