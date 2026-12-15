@@ -103,7 +103,7 @@
     (let ((cv (h5-attr-val doc nid "class")))
       (cond
         ((or (null cv) (fx= (len cls) 0)) nil)
-        ((h5/htmldoc-quirks doc)
+        ((fx= (h5/htmldoc-quirks doc) 1)
          (let ((lcv (bytes-ascii-downcase cv)) (lcl (bytes-ascii-downcase cls)))
            (has-word-tok? lcv lcl 0 (len lcv) (len lcl))))
         (t (has-word-tok? cv cls 0 (len cv) (len cls))))))
@@ -308,7 +308,7 @@
                    (idv (h5-attr-val doc nid "id"))
                    (want (unesc-ident (sub s (fx+ i 1) e))))
               (if (and (not (null idv))
-                       (if (h5/htmldoc-quirks doc)
+                       (if (fx= (h5/htmldoc-quirks doc) 1)
                          (equal (bytes-ascii-downcase idv) (bytes-ascii-downcase want))
                          (equal idv want)))
                 (match-compound-go? doc nid s e n depth rem1) (cons nil rem1))))

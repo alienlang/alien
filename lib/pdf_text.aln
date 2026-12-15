@@ -434,34 +434,40 @@
                  (dec (if (fx= (len cm) 0) es (dec-table tbl diffs cm))))
             (make-font base nil dec ws cm (map) dw sc spw (ascii-id-table? dec 32)))))))
 
-  ;; CID widths from a descendant font's /W array (both "c [w ...]" and "c1 c2 w" forms, at most 100000 entries).
+  ;; CID widths from a descendant font's /W array (both "c [w ...]" and "c1 c2 w" forms, at most 100000 cumulative entries).
   (def- cid-widths ((d rd/Doc) (w po/Obj)) -> (map i64 f64)
-    (match (rd/resolve-dict d w) ((po/PArr xs) (w-loop d xs 0 (map))) (_ (map))))
+    (match (rd/resolve-dict d w) ((po/PArr xs) (w-loop d xs 0 (map) 100000)) (_ (map))))
 
-  ;; Walks a /W array.
-  (def- w-loop ((d rd/Doc) (xs (vec po/Obj)) (i i64) (m (map i64 f64))) -> (map i64 f64)
-    (if (or (fx>= i (len xs)) (fx> (len m) 100000)) m
+  ;; Walks a /W array under a cumulative entry budget so overlapping ranges cannot bypass the 100k cap.
+  (def- w-loop ((d rd/Doc) (xs (vec po/Obj)) (i i64) (m (map i64 f64)) (rem i64)) -> (map i64 f64)
+    (if (or (fx>= i (len xs)) (fx<= rem 0)) m
       (let ((a (rd/resolve-dict d (at xs i))) (b (if (fx< (fx+ i 1) (len xs)) (rd/resolve-dict d (at xs (fx+ i 1))) (po/PNull))))
         (match b
-          ((po/PArr ws) (w-loop d xs (fx+ i 2) (w-list d ws (po/obj-int a 0) 0 m)))
+          ((po/PArr ws)
+           (let ((c0 (po/obj-int a 0)))
+             (if (or (fx< c0 0) (fx> c0 1048576))
+               (w-loop d xs (fx+ i 2) m (fx- rem 1))
+               (bind ((m2 (map i64 f64)) (rem2 i64)) (w-list d ws c0 0 m rem)
+                 (w-loop d xs (fx+ i 2) m2 rem2)))))
           (_ (let ((c-obj (if (fx< (fx+ i 2) (len xs)) (rd/resolve-dict d (at xs (fx+ i 2))) (po/PNull))))
                (if (and (fx< (fx+ i 2) (len xs)) (number? a) (number? b) (number? c-obj))
                  (let ((c1 (po/obj-int a 0)) (c2 (po/obj-int b 0)))
                    (if (or (fx< c1 0) (fx< c2 c1) (fx> (fx- c2 c1) 65536)) m
-                     (w-loop d xs (fx+ i 3) (w-range m c1 c2 (po/obj-num c-obj 0.0)))))
-                 (w-loop d xs (fx+ i 1) m))))))))
+                     (bind ((m2 (map i64 f64)) (rem2 i64)) (w-range m c1 c2 (po/obj-num c-obj 0.0) rem)
+                       (w-loop d xs (fx+ i 3) m2 rem2))))
+                 (w-loop d xs (fx+ i 1) m (fx- rem 1)))))))))
 
   ;; True for integer and real objects.
   (def- number? ((o po/Obj)) -> bool (match o ((po/PInt _) t) ((po/PReal _) t) (_ nil)))
 
-  ;; "c [w1 w2 ...]" entries.
-  (def- w-list ((d rd/Doc) (ws (vec po/Obj)) (c i64) (k i64) (m (map i64 f64))) -> (map i64 f64)
-    (if (or (fx>= k (len ws)) (fx> (len m) 100000)) m
-      (w-list d ws c (fx+ k 1) (put m (fx+ c k) (po/obj-num (rd/resolve-dict d (at ws k)) 0.0)))))
+  ;; "c [w1 w2 ...]" entries, decrementing the cumulative rem budget on every insertion.
+  (def- w-list ((d rd/Doc) (ws (vec po/Obj)) (c i64) (k i64) (m (map i64 f64)) (rem i64)) -> (values (map i64 f64) i64)
+    (if (or (fx>= k (len ws)) (fx<= rem 0)) (values m rem)
+      (w-list d ws c (fx+ k 1) (put m (fx+ c k) (po/obj-num (rd/resolve-dict d (at ws k)) 0.0)) (fx- rem 1))))
 
-  ;; "c1 c2 w" entries.
-  (def- w-range ((m (map i64 f64)) (c i64) (c2 i64) (w f64)) -> (map i64 f64)
-    (if (or (fx> c c2) (fx> (len m) 100000)) m (w-range (put m c w) (fx+ c 1) c2 w)))
+  ;; "c1 c2 w" entries, decrementing the cumulative rem budget on every insertion.
+  (def- w-range ((m (map i64 f64)) (c i64) (c2 i64) (w f64) (rem i64)) -> (values (map i64 f64) i64)
+    (if (or (fx> c c2) (fx<= rem 0)) (values m rem) (w-range (put m c w) (fx+ c 1) c2 w (fx- rem 1))))
 
   ;; Mean of positive CID widths (floored), for the default width of a font without /DW.
   (def- cid-default ((m (map i64 f64)) (sc i64) (fixed bool)) -> f64
