@@ -1551,7 +1551,8 @@
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
-         (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target))))
+         (fn1-raw (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target)))
+         (fn1 (if (null fn1-raw) nil (xa-air-l-r1w-fn fn1-raw))))
     (if (null fn1)
       (list air-fn mir0 ra0)
       (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc fn1 target nogc-fns) fn1 ipra-m))
@@ -1574,12 +1575,15 @@
          (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
            (fx- rem 1)))))))
 
-;; xa-be-x64-ra-remat-ipra without the AVX2 retry: product tags are legalized for GC-root rule R1 first
-;; (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
-;; unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
+;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
+;; and pre-RA remat runs (xa-air-ra-remat-presplit) BEFORE GC-root rule R1 product-tag legalization (xa-air-l-r1w-fn) so
+;; any `l.mul` + `l.mulh`/`l.umulh` pair brought adjacent by dropped offsets or split constants is legalized before
+;; fusion, then RA runs (re-legalizing spill-driven remat in `xa-be-x64-ra-remat-once`), and post-RA unguarded-param R1
+;; legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((air-fn0 (xa-be-x64-vsib-fold-fn (xa-air-l-r1w-fn air-fn00)))
-         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+  (let* ((air-fn0 (xa-be-x64-vsib-fold-fn air-fn00))
+         (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+         (air-fn (xa-air-l-r1w-fn air-fn1))
          (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m)))
     (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
 

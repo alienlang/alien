@@ -2251,7 +2251,7 @@
               (is-unbox (and (stringp tgt) (xav-rt-i64-unbox-p tgt)))
               (is-mv (and (not is-f64) (or (eq op 'blr) (not (stringp tgt)) (not (xav-str-starts-with-p tgt "rt_"))
                                            (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")
-                                           (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply"))))
+                                           (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_ffi_f64_dot_norm_ptr"))))
               (rr0 (if is-mv (fxor (fxand rr (fxxor 254 -1)) 261888) (fxor rr 262142)))
               (rr1 (xav-a64-gc-bset rr0 0 (or is-alloc is-f64 is-unbox)))
               (nfx1 (fxand (at st 5) (fxxor 262143 -1)))

@@ -771,6 +771,12 @@
                    "((cset 0 \"eq\") ((cmp-i 0 0) (bcond \"ne\" \".L1\") (ret)) (1 1 0) nil nil)"))))
          (nilm-3 (s/trim (os-run (list comp "--call" "xa-be-a64-peep-flags-dead-both-p" "--args"
                    "(((ret)) \".L1\" nil)"))))
+         (nilm-4 (s/trim (os-run (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                   "(((cmp-i 0 0) (bcond \"cs\" \".L1\") (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)"))))
+         (nilm-5 (s/trim (os-run (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                   "(((movz 0 0 0) (cmp-i 0 0) (bcond \"eq\" \".L1\") (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)"))))
+         (nilm-6 (s/trim (os-run (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                   "(((movz 0 7 0) (tst-bm 0 0 2) (bcond \"ne\" \".L1\") (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)"))))
          (raw-rb (s/trim (os-run (list comp "--call" "xa-be-a64-peep-pair-ldst-ex" "--args"
                    "(((lbl \"f\") (cbz 0 \".L1\") (b \".L2\") (lbl \".L1\") (raw-u32 3573751839) (ret) (lbl \".L2\") (raw-u32 3573751839) (ret)) nil nil)"))))
          (hvc-rb (s/trim (os-run (list comp "--call" "xa-be-a64-peep-pair-ldst-ex" "--args"
@@ -780,6 +786,8 @@
            (equal ccsw-adc "t") (equal ccsw-mrs "t")))
     (os-chk (cat "AArch64 cset+bcond & flags-dead-both handle flag-m=nil on local targets cleanly (" nilm-1 "/" nilm-2 "/" nilm-3 ")")
       (and (equal nilm-1 "nil") (equal nilm-2 "nil") (equal nilm-3 "nil")))
+    (os-chk "AArch64 peep-run-r6 handles nil flag-m/ref-m/back-m/edge-m cleanly on cmp-i/tst-bm local branches"
+      (and (s/contains nilm-4 "(lbl \".L1\")") (s/contains nilm-5 "(lbl \".L1\")") (s/contains nilm-6 "(lbl \".L1\")")))
     (os-chk "AArch64 ret-block dedup preserves raw-u32 and hvc return blocks"
       (and (s/contains raw-rb "(lbl \".L1\")") (s/contains raw-rb "(lbl \".L2\")")
            (s/contains hvc-rb "(lbl \".L1\")") (s/contains hvc-rb "(lbl \".L2\")")))))

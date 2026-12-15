@@ -975,7 +975,7 @@
              (let ((tg (if (equal tgt "rt_tail_guard") (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) tgt)))
                (cond
                  ((or (not (stringp tg)) (equal tg "rt_call_clo") (equal tg "rt_b_funcall")
-                      (equal tg "rt_b_apply") (equal tg "rt_tail_guard"))
+                      (equal tg "rt_b_apply") (equal tg "rt_tail_guard") (equal tg "rt_ffi_f64_dot_norm_ptr"))
                   (values t ttgts))
                  ((xav-str-starts-with-p tg "rt_") (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts))
                  ((not (has cfgm tg)) (values t ttgts))
@@ -1065,7 +1065,8 @@
 (def- xav-a64-tgt-may-mv-p (tgt (mv-pub xai-str-set) (cfgm any)) -> bool
   (cond
     ((not (stringp tgt)) t)
-    ((or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_tail_guard")) t)
+    ((or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply")
+         (equal tgt "rt_tail_guard") (equal tgt "rt_ffi_f64_dot_norm_ptr")) t)
     ((xav-str-starts-with-p tgt "rt_") nil)
     ((has mv-pub tgt) t)
     ((and (not (null cfgm)) (has cfgm tgt)) nil)

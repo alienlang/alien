@@ -786,6 +786,70 @@
         (cat "      (= (hi i64) (l.mulh a yb)) (= (lo i64) (l.mul a yb))\n"
              "      (= (lo2 i64) (l.mul lo yb)) (= (pv val) (l.fix.word lo2) (attr tag0 t))\n"
              "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))")) t)
+    (vec "r1_vsib_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_vsib_mh"
+        "  (func f_vsib_mh ((x val) (y val) (fv val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block entry ((x val) (y val) (fv val))"
+        "      (= (c val) (h.const (i 2166136261))) (= (cb i64) (l.val.bits c))"
+        "      (= (xb i64) (l.val.bits x)) (= (xs i64) (l.shl xb (i 3))) (= (a i64) (l.xor cb xs))"
+        "      (= (yb0 i64) (l.val.bits y)) (= (yb i64) (l.sar yb0 (i 3)))"
+        "      (= (idx i64) (l.and yb (i 8)))"
+        "      (= (lo i64) (l.mul a yb))"
+        "      (= (off i64) (l.add idx (i 11)))"
+        "      (= (hi i64) (l.mulh a yb))"
+        "      (= (vv (vec f64 2)) (v.load (type (vec f64 2)) fv off))"
+        "      (= (vv2 (vec f64 2)) (v.add vv vv))"
+        "      (v.store (type (vec f64 2)) fv off vv2)"
+        "      (= (pv val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))"
+        "      (= (z val) (call.rt (sym rt_b_cons) pv hv2))"
+        "      (= (z2 val) (call.rt (sym rt_b_cons) z pv)) (ret z2))))") "\n") t)
+    (vec "r1_vsib_rev_comm_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_vsib_rc_mh"
+        "  (func f_vsib_rc_mh ((x val) (y val) (fv val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block entry ((x val) (y val) (fv val))"
+        "      (= (c val) (h.const (i 2166136261))) (= (cb i64) (l.val.bits c))"
+        "      (= (xb i64) (l.val.bits x)) (= (xs i64) (l.shl xb (i 3))) (= (a i64) (l.xor cb xs))"
+        "      (= (yb0 i64) (l.val.bits y)) (= (yb i64) (l.sar yb0 (i 3)))"
+        "      (= (idx i64) (l.and yb (i 8)))"
+        "      (= (hi i64) (l.umulh yb a))"
+        "      (= (off i64) (l.add idx (i 11)))"
+        "      (= (lo i64) (l.mul a yb))"
+        "      (= (vv (vec f64 2)) (v.load (type (vec f64 2)) fv off))"
+        "      (= (vv2 (vec f64 2)) (v.add vv vv))"
+        "      (v.store (type (vec f64 2)) fv off vv2)"
+        "      (= (pv val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))"
+        "      (= (z val) (call.rt (sym rt_b_cons) pv hv2))"
+        "      (= (z2 val) (call.rt (sym rt_b_cons) z pv)) (ret z2))))") "\n") t)
+    (vec "r1_remat_presplit_mulh_strips" nil
+      (string-join (list
+        "(air-module r1_remat_mh"
+        "  (func f_remat_mh ((x val) (y val)) -> (val)"
+        "    (attrs (effects 511))"
+        "    (block entry ((x val) (y val))"
+        "      (= (c val) (h.const (i 2166136261))) (= (cb i64) (l.val.bits c))"
+        "      (= (xb i64) (l.val.bits x)) (= (xs i64) (l.shl xb (i 3))) (= (a i64) (l.xor cb xs))"
+        "      (= (yb0 i64) (l.val.bits y)) (= (yb i64) (l.sar yb0 (i 3)))"
+        "      (= (lo i64) (l.mul a yb))"
+        "      (= (k1 val) (h.const (i 111))) (= (k2 val) (h.const (i 222)))"
+        "      (= (k3 val) (h.const (i 333))) (= (k4 val) (h.const (i 444)))"
+        "      (= (k5 val) (h.const (i 555))) (= (k6 val) (h.const (i 666)))"
+        "      (= (hi i64) (l.mulh a yb))"
+        "      (= (pv val) (l.fix.word lo) (attr tag0 t))"
+        "      (= (hv i64) (l.shl hi (i 3))) (= (hv2 val) (l.fix.word hv) (attr tag0 t))"
+        "      (= (z1 val) (call.rt (sym rt_b_cons) pv hv2))"
+        "      (= (z2 val) (call.rt (sym rt_b_cons) z1 k1))"
+        "      (= (z3 val) (call.rt (sym rt_b_cons) z2 k2))"
+        "      (= (z4 val) (call.rt (sym rt_b_cons) z3 k3))"
+        "      (= (z5 val) (call.rt (sym rt_b_cons) z4 k4))"
+        "      (= (z6 val) (call.rt (sym rt_b_cons) z5 k5))"
+        "      (= (z7 val) (call.rt (sym rt_b_cons) z6 k6))"
+        "      (= (z8 val) (call.rt (sym rt_b_cons) z7 pv)) (ret z8))))") "\n") t)
     (vec "r1_pos_tag0_mul_unfused_no_mask" t
       (r1w-mulh-air-src "r1_mh_pos"
         (cat "      (= (lo i64) (l.mul a (i 16777619)))\n"
@@ -1051,6 +1115,26 @@
                     (test-r1w-alias-one "tailcall.u" "r1_self_tailcall_u_xfn_alias" comp dir))))
       (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
 
+;; Verify `alien-ir-verify --file` (x86-64 and AArch64) on multi-value `(ffi-f64-dot-norm-ptr ...)` callers
+;; (1-value, 2-value, 3-value `bind`, and tailcall) allocating across the returned boxed values.
+(def- test-r1w-dot-norm-irv ((comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (if (not (sh/exec-p irv))
+    0
+    (let ((src-p (join-path dir "dot_norm_mv_irv.aln")))
+      (write-file src-p
+        (string-join (list
+          "(def dot-tail (pa pb n) !ffi (ffi-f64-dot-norm-ptr pa pb n))"
+          "(def dot-1 (pa pb n) !ffi (let ((d (ffi-f64-dot-norm-ptr pa pb n))) (cons d nil)))"
+          "(def dot-2 (pa pb n) !ffi (bind (d n2) (ffi-f64-dot-norm-ptr pa pb n) (list d n2)))"
+          "(def dot-3 (pa pb n) !ffi (bind (d n2 ex) (ffi-f64-dot-norm-ptr pa pb n) (list d n2 ex)))"
+          "(def dot-tc (pa pb n) !ffi (bind (d n2) (dot-tail pa pb n) (list d n2)))"
+          "(def main () !ffi (let ((p (ffi-alloc-buf 4096))) (let ((r (list (dot-1 p p 0) (dot-2 p p 0) (dot-3 p p 0) (dot-tc p p 0)))) (ffi-free-buf p 4096) r)))")
+          "\n"))
+      (let ((ivx (sh/exec-cmd (list irv "--compiler" comp "--file" src-p) ""))
+            (iva (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--file" src-p) "")))
+        (fx+ (ck (fx= (at ivx 0) 0) "C3 alien-ir-verify x86-64 ffi-f64-dot-norm-ptr MV (1/2/3-bind + tailcall)" (cat (at ivx 1) (at ivx 2)))
+             (ck (fx= (at iva 0) 0) "C3 alien-ir-verify aarch64 ffi-f64-dot-norm-ptr MV (1/2/3-bind + tailcall)" (cat (at iva 1) (at iva 2))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -1062,7 +1146,8 @@
          (f1 (test-case1 alien comp irv dir))
          (f2 (test-case2 alien comp irv dir))
          (f3 (test-case3 alien comp irv dir))
-         (fails (fx+ f1 (fx+ f2 f3))))
+         (f4 (test-r1w-dot-norm-irv comp irv dir))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
     (if own (sh/rm-rf dir) nil)
     (if (fx= fails 0)
       (progn (print "[OK] o2_a64_w256_u64peel_r1w_test: ALL PASSED") 0)

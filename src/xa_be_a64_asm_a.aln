@@ -290,7 +290,7 @@
 ;; Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 (def xa-be-a64-peep-skip-unref-lbls (xs ref-m)
   (cond
-    ((null xs) xs)
+    ((or (null xs) (null ref-m)) xs)
     ((and (eq (car (car xs)) 'lbl)
           (xa-be-x64-peep-local-lbl-p (nth 1 (car xs)))
           (not (has ref-m (nth 1 (car xs)))))

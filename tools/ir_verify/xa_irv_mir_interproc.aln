@@ -287,7 +287,7 @@
        (values (if (and (not call-p) (equal tgt "rt_x64_wr_slow")) (fxor 1024 263) (xav-amir-rt-use-mask tgt))
                (cond ((not call-p) 0)
                      ((equal tgt "rt_x64_wr_slow") 1024)
-                     ((or (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_call_clo")) 263)
+                     ((or (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_call_clo") (equal tgt "rt_ffi_f64_dot_norm_ptr")) 263)
                      (t 1))
                nil))
       ((stringp tgt) (values 0 (if call-p 263 0) tgt))

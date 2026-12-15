@@ -1056,13 +1056,14 @@
     (sub lbl 0 (fx- (len lbl) 2))
     lbl))
 
-;; True for an indirect call, a direct user-function call, or a closure dispatcher that runs the callee and
-;; forwards its multi-value return registers (rt_b_funcall tail-jumps into rt_call_clo; rt_b_apply into its apply loop).
+;; True for an indirect call, a direct user-function call, or a multi-value runtime entry (`rt_call_clo`,
+;; `rt_b_apply`, `rt_b_funcall`, `rt_ffi_f64_dot_norm_ptr`) returning multiple tagged values via the MV protocol.
 (def xav-mv-user-call-p (lbl) -> bool
   (or (null lbl)
       (equal lbl "rt_call_clo")
       (equal lbl "rt_b_apply")
       (equal lbl "rt_b_funcall")
+      (equal lbl "rt_ffi_f64_dot_norm_ptr")
       (not (xav-str-starts-with-p lbl "rt_"))))
 
 ;; Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
@@ -1078,9 +1079,11 @@
        ;; Only clear MV regs (rdx/rcx/r8) when callee is statically proven to ALWAYS return >= 2/3/4 values!
        ;; Otherwise rdx/rcx/r8 are marked clobbered (4038) and only readable via mv-let's guarded cmovge.
        (let* ((is-f64abi (and (stringp lbl) (xav-str-ends-with-p lbl "$f64")))
-              (mvn0 (if (and (not (null lbl)) (not (xav-str-starts-with-p lbl "rt_")))
-                      (get-or fn-mv-min (xav-norm-callee-fn lbl) 1)
-                      1))
+              (mvn0 (cond
+                      ((equal lbl "rt_ffi_f64_dot_norm_ptr") 2)
+                      ((and (not (null lbl)) (not (xav-str-starts-with-p lbl "rt_")))
+                       (get-or fn-mv-min (xav-norm-callee-fn lbl) 1))
+                      (t 1)))
               (mvn (if (fx> mvn0 4) 1 mvn0))
               (gclr (cond ((fx>= mvn 4) 263)
                           ((fx= mvn 3) 7)
