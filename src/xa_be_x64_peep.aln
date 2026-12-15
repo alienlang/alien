@@ -2642,7 +2642,7 @@
                      (list rem lmv (cons imv (cons ibt (cons jnew tail-o))) (cons lbt (cons lj (cons l-jcc tail-l)))))))))))))))
 
 (def xa-be-x64-pp-r2-pass-ex4 (ir no-mv-ret-p unref-ok-p hb-lbl-ok-p)
-  (if (null ir) ir
+  (if (or (null ir) (xa-be-x64-lv-has-lcall-p ir nil nil)) ir
     (let* ((lt1 (xa-be-x64-pp-lbl-tails ir (map)))
            (rf1 (if (or (not unref-ok-p) (xa-be-x64-pp-has-indirect-lbl-p ir)) nil (xa-be-x64-pp-ref-lbls ir (map))))
            (st1 (xa-be-x64-pp-st32-disps ir (map))) (pm1 (xa-be-x64-pp-lbl-pos ir 0 (map)))

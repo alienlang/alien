@@ -38,6 +38,17 @@
             (if (fx>= rk 0) (fxand (xa-be-x64-lv-arity-use-mask rk) 64511) 14326)))))
       ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_")) 14326)
       (t 14327))))
+;; True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`).
+(def xa-be-x64-lv-has-lcall-p (xs (has59 bool) (hasll bool)) -> bool
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 9) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) t)
+        ((fx= op 59) (if hasll t (xa-be-x64-lv-has-lcall-p (cdr xs) t hasll)))
+        ((and (or (fx= op 15) (fx= op 16)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+         (if has59 t (xa-be-x64-lv-has-lcall-p (cdr xs) has59 t)))
+        ((and (fx= op 47) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (if has59 t (xa-be-x64-lv-has-lcall-p (cdr xs) has59 t)))
+        (t (xa-be-x64-lv-has-lcall-p (cdr xs) has59 hasll))))))
 ;; A lane of -1 was never written. Some cold-call root checks distinguish an absent lane from an explicit zero.
 (def xa-be-x64-lv-get (live-in bid)
   (let ((v (i64-vec-ref live-in bid)))
@@ -72,9 +83,12 @@
          (cond
            ((equal tgt "rt_tail_guard_chk") 65535)
            ((equal tgt "rt_x64_wr_slow") (fxor (fxand live 62463) 1040))
+           ((xa-be-x64-peep-local-lbl-p tgt) 131071)
            (t (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))))))
       (59
-       (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins)))))
+       (if (fx= ret-mask 131071)
+         131071
+         (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins))))))
       (1
        (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))) (fxshl 1 (nth 2 ins))))
       ((2 14 38 135 143 245 261)
@@ -152,7 +166,7 @@
       (else 131071))))
 ;; Summarize reversed straight-line IR (calls read the GC roots just as in `lv-step`).
 ;; Return packed `(use | kill << 17)`, or pair it with the unconsumed tail at the first conditional branch.
-(def xa-be-x64-lv-body-ud (rev-body (u i64) (k i64) call-arity-m)
+(def xa-be-x64-lv-body-ud (rev-body (u i64) (k i64) call-arity-m (lcall-p bool))
   (if (null rev-body)
     (fxor u (fxshl k 17))
     (let* ((ins (car rev-body))
@@ -165,107 +179,111 @@
           166 167 168 169 170 172 173 174 175 176 179 180 181 184 185 192 193 194 195
           198 199 200 201 202 203 204 205 206 208 209 212 213 214
           215 216 217 218 219 220 221 222 223 224 225 226 262 264 265 268 269 270 273 274 275 276)
-         (xa-be-x64-lv-body-ud rem u k call-arity-m))
+         (xa-be-x64-lv-body-ud rem u k call-arity-m lcall-p))
         (9
          (let ((tgt (cadr ins)))
            (cond
              ((equal tgt "rt_tail_guard_chk")
-              (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m))
+              (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m lcall-p))
              ((equal tgt "rt_x64_wr_slow")
-              (xa-be-x64-lv-body-ud rem (fxor (fxand u 62463) 1040) (fxor k 68608) call-arity-m))
+              (xa-be-x64-lv-body-ud rem (fxor (fxand u 62463) 1040) (fxor k 68608) call-arity-m lcall-p))
+             ((xa-be-x64-peep-local-lbl-p tgt)
+              (xa-be-x64-lv-body-ud rem 131071 k call-arity-m lcall-p))
              (t
               (xa-be-x64-lv-body-ud rem
                 (fxor (fxand u 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
                 (fxor k 69575)
-                call-arity-m)))))
+                call-arity-m lcall-p)))))
         (59
-         (xa-be-x64-lv-body-ud rem
-           (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (cadr ins))))
-           (fxor k 69575)
-           call-arity-m))
+         (if lcall-p
+           (xa-be-x64-lv-body-ud rem 131071 k call-arity-m lcall-p)
+           (xa-be-x64-lv-body-ud rem
+             (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (cadr ins))))
+             (fxor k 69575)
+             call-arity-m lcall-p)))
         ((1 2 14 38 56 77 78 189 135 139 143 245 261)
          (let ((db (fxshl 1 (cadr ins))))
-           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m)))
+           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m lcall-p)))
         ((3 39 136 144 72 73)
-         (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m lcall-p))
         ((4 15 16 70 80 84 93 132 271 272)
          (let ((db (fxshl 1 (cadr ins))))
-           (xa-be-x64-lv-body-ud rem (fxand u (fxxor 131071 db)) (fxor k db) call-arity-m)))
+           (xa-be-x64-lv-body-ud rem (fxand u (fxxor 131071 db)) (fxor k db) call-arity-m lcall-p)))
         ((10 13)
-         (xa-be-x64-lv-body-ud rem (fxor (fxand u 65535) (fxshl 1 (cadr ins))) (fxor k 65536) call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor (fxand u 65535) (fxshl 1 (cadr ins))) (fxor k 65536) call-arity-m lcall-p))
         ((11 12 31 32 33 266)
          (let ((db (fxshl 1 (cadr ins))))
            (if (xa-peep-nop-p ins)
-             (xa-be-x64-lv-body-ud rem (fxor u db) k call-arity-m)
-             (xa-be-x64-lv-body-ud rem (fxor (fxand u 65535) db) (fxor k 65536) call-arity-m))))
+             (xa-be-x64-lv-body-ud rem (fxor u db) k call-arity-m lcall-p)
+             (xa-be-x64-lv-body-ud rem (fxor (fxand u 65535) db) (fxor k 65536) call-arity-m lcall-p))))
         ((17 71 79 92)
-         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (nth 2 ins))) k call-arity-m))
-        (18 (xa-be-x64-lv-body-ud rem (fxor u (fxor 16 (fxshl 1 (cadr ins)))) k call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (nth 2 ins))) k call-arity-m lcall-p))
+        (18 (xa-be-x64-lv-body-ud rem (fxor u (fxor 16 (fxshl 1 (cadr ins)))) k call-arity-m lcall-p))
         (19
          (let ((db (fxshl 1 (cadr ins))))
-           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) 16) (fxor k db) call-arity-m)))
-        (20 (xa-be-x64-lv-body-ud rem (fxor u 16) k call-arity-m))
+           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) 16) (fxor k db) call-arity-m lcall-p)))
+        (20 (xa-be-x64-lv-body-ud rem (fxor u 16) k call-arity-m lcall-p))
         ((22 23 24 25 26 28)
          (xa-be-x64-lv-body-ud rem (fxor (fxand u 65535) (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins))))
-           (fxor k 65536) call-arity-m))
+           (fxor k 65536) call-arity-m lcall-p))
         (263
-         (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m lcall-p))
         ((27 163)
          (let ((d (cadr ins)) (s (nth 2 ins)))
            (if (fx= d s)
              (let ((db (fxor 65536 (fxshl 1 d))))
-               (xa-be-x64-lv-body-ud rem (fxand u (fxxor 131071 db)) (fxor k db) call-arity-m))
+               (xa-be-x64-lv-body-ud rem (fxand u (fxxor 131071 db)) (fxor k db) call-arity-m lcall-p))
              (xa-be-x64-lv-body-ud rem (fxor (fxand u 65535) (fxor (fxshl 1 d) (fxshl 1 s)))
-               (fxor k 65536) call-arity-m))))
+               (fxor k 65536) call-arity-m lcall-p))))
         ((29 30)
          (xa-be-x64-lv-body-ud rem (fxor u (fxor 65536 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))))
-           k call-arity-m))
+           k call-arity-m lcall-p))
         ((34 35 36 61 62 137 183 138 207)
-         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m lcall-p))
         (141
          (let ((d (cadr ins)))
            (if (and (pairp rem) (fx= (car (car rem)) 140) (fx= (nth 2 (car rem)) d))
              (let ((db (fxshl 1 d)))
-               (xa-be-x64-lv-body-ud (cdr rem) (fxor (fxand u (fxxor 131071 db)) 65536) (fxor k db) call-arity-m))
-             (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 d)) k call-arity-m))))
+               (xa-be-x64-lv-body-ud (cdr rem) (fxor (fxand u (fxxor 131071 db)) 65536) (fxor k db) call-arity-m lcall-p))
+             (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 d)) k call-arity-m lcall-p))))
         ((142 96 98 107 115 122 128 151)
-         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m lcall-p))
         (37
-         (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m lcall-p))
         ((40 42 44 187 120 148 246 247)
          (let ((db (fxshl 1 (cadr ins))))
            (xa-be-x64-lv-body-ud rem
              (fxor (fxand u (fxxor 131071 db)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
-             (fxor k db) call-arity-m)))
+             (fxor k db) call-arity-m lcall-p)))
         ((41 43 45 188 190 248)
          (xa-be-x64-lv-body-ud rem
            (fxor u (fxor (fxshl 1 (cadr ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
-           k call-arity-m))
-        (52 (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 4)) 1) (fxor k 4) call-arity-m))
-        ((54 55) (xa-be-x64-lv-body-ud rem (fxor u 194) k call-arity-m))
-        ((243 244) (xa-be-x64-lv-body-ud rem (fxor u 131) k call-arity-m))
-        ((57 58 67) (xa-be-x64-lv-body-ud rem (fxor u (fxor 2 (fxshl 1 (cadr ins)))) k call-arity-m))
-        ((63 64) (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 5)) (fxor 1 (fxshl 1 (cadr ins)))) (fxor k 5) call-arity-m))
-        ((65 66 238) (xa-be-x64-lv-body-ud rem (fxor u (fxor 5 (fxshl 1 (cadr ins)))) k call-arity-m))
-        (68 (xa-be-x64-lv-body-ud rem (fxand u (fxxor 131071 5)) (fxor k 5) call-arity-m))
+           k call-arity-m lcall-p))
+        (52 (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 4)) 1) (fxor k 4) call-arity-m lcall-p))
+        ((54 55) (xa-be-x64-lv-body-ud rem (fxor u 194) k call-arity-m lcall-p))
+        ((243 244) (xa-be-x64-lv-body-ud rem (fxor u 131) k call-arity-m lcall-p))
+        ((57 58 67) (xa-be-x64-lv-body-ud rem (fxor u (fxor 2 (fxshl 1 (cadr ins)))) k call-arity-m lcall-p))
+        ((63 64) (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 5)) (fxor 1 (fxshl 1 (cadr ins)))) (fxor k 5) call-arity-m lcall-p))
+        ((65 66 238) (xa-be-x64-lv-body-ud rem (fxor u (fxor 5 (fxshl 1 (cadr ins)))) k call-arity-m lcall-p))
+        (68 (xa-be-x64-lv-body-ud rem (fxand u (fxxor 131071 5)) (fxor k 5) call-arity-m lcall-p))
         (69
          (let ((db (fxor 65536 (fxshl 1 (cadr ins)))))
-           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m)))
+           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m lcall-p)))
         (74
          (xa-be-x64-lv-body-ud rem
            (fxor (fxand u 65535) (fxor 1 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))))
-           (fxor k 65536) call-arity-m))
-        (76 (xa-be-x64-lv-body-ud rem (fxor u (fxor 65536 (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))) k call-arity-m))
-        (140 (xa-be-x64-lv-body-ud rem (fxor u (fxor 65536 (fxshl 1 (nth 2 ins)))) k call-arity-m))
+           (fxor k 65536) call-arity-m lcall-p))
+        (76 (xa-be-x64-lv-body-ud rem (fxor u (fxor 65536 (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))) k call-arity-m lcall-p))
+        (140 (xa-be-x64-lv-body-ud rem (fxor u (fxor 65536 (fxshl 1 (nth 2 ins)))) k call-arity-m lcall-p))
         (145
          (let ((db (fxshl 1 (nth 2 ins))))
-           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 3 ins))) (fxor k db) call-arity-m)))
-        (91 (xa-be-x64-lv-body-ud rem (fxand u 65535) (fxor k 65536) call-arity-m))
+           (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 3 ins))) (fxor k db) call-arity-m lcall-p)))
+        (91 (xa-be-x64-lv-body-ud rem (fxand u 65535) (fxor k 65536) call-arity-m lcall-p))
         ((81 95 97 106 111 114 121 126 127 134 171)
-         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (nth 2 ins))) k call-arity-m))
-        ((196 197 210) (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m))
-        (211 (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m))
-        (else (xa-be-x64-lv-body-ud rem 131071 k call-arity-m))))))
+         (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (nth 2 ins))) k call-arity-m lcall-p))
+        ((196 197 210) (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m lcall-p))
+        (211 (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m lcall-p))
+        (else (xa-be-x64-lv-body-ud rem 131071 k call-arity-m lcall-p))))))
 ;; Split a flat x86-64 IR list into basic blocks at labels and unconditional terminators (keeping mid-block jccs
 ;; inside their block to keep block counts small), dropping unreferenced local labels inline (preserving `cold-first`),
 ;; tracking per-block `has-jcc-p` and whole-function `mv-ret-p` in a single pass.
@@ -311,8 +329,8 @@
 
 ;; Pre-resolve each mid-block conditional branch and summarize the straight-line segment after it.
 ;; The segments are consumed backwards, in the same order as the original instruction transfers.
-(def- xa-be-x64-lv-jcc-segments (rev-body lbl-to-bid call-arity-m acc)
-  (let ((uk (xa-be-x64-lv-body-ud rev-body 0 0 call-arity-m)))
+(def- xa-be-x64-lv-jcc-segments (rev-body lbl-to-bid call-arity-m lcall-p acc)
+  (let ((uk (xa-be-x64-lv-body-ud rev-body 0 0 call-arity-m lcall-p)))
     (if (not (pairp uk))
       (cons uk (reverse acc))
       (let* ((rest (cdr uk))
@@ -320,25 +338,26 @@
              (bid (get lbl-to-bid tgt))
              ;; Nonnegative encodes a local block ID; negative encodes the bitwise complement of an external mask.
              (edge (if (null bid) (if (equal tgt "rt_sb_stack_err") -12337 -65536) bid)))
-        (xa-be-x64-lv-jcc-segments (cdr rest) lbl-to-bid call-arity-m (cons (cons (car uk) edge) acc))))))
+        (xa-be-x64-lv-jcc-segments (cdr rest) lbl-to-bid call-arity-m lcall-p (cons (cons (car uk) edge) acc))))))
 
 ;; Prepare the terminal transfer and the ordered straight-line summaries of a block with internal branches.
 (def- xa-be-x64-lv-prep-jcc (rev-insts lbl-to-bid call-arity-m ret-mask)
   (let* ((ins (car rev-insts))
-         (op (car ins)))
+         (op (car ins))
+         (lcall-p (fx= ret-mask 131071)))
     (case op
       ((7 8)
        (let* ((tgt (cadr ins))
               (bid (get lbl-to-bid tgt))
-              (segs (xa-be-x64-lv-jcc-segments (cdr rev-insts) lbl-to-bid call-arity-m nil)))
+              (segs (xa-be-x64-lv-jcc-segments (cdr rev-insts) lbl-to-bid call-arity-m lcall-p nil)))
          (if (null bid)
            (list (car segs) 3 (fxor (fxand ret-mask 49160) (xa-be-x64-lv-call-use-mask tgt call-arity-m)) (cdr segs))
            (list (car segs) 2 bid (cdr segs)))))
       ((21 60)
-       (let ((segs (xa-be-x64-lv-jcc-segments (cdr rev-insts) lbl-to-bid call-arity-m nil)))
+       (let ((segs (xa-be-x64-lv-jcc-segments (cdr rev-insts) lbl-to-bid call-arity-m lcall-p nil)))
          (list (car segs) 3 (if (fx= op 21) ret-mask 65535) (cdr segs))))
       (else
-       (let ((segs (xa-be-x64-lv-jcc-segments rev-insts lbl-to-bid call-arity-m nil)))
+       (let ((segs (xa-be-x64-lv-jcc-segments rev-insts lbl-to-bid call-arity-m lcall-p nil)))
          (list (car segs) 0 0 (cdr segs)))))))
 
 ;; Precompute body and terminal transfers once so the sweeps visit only blocks and conditional edges.
@@ -348,7 +367,8 @@
     (let* ((b (car blks-list))
            (rev-insts (vec-ref b 2))
            (ft-p (vec-ref b 3))
-           (has-jcc (vec-ref b 4)))
+           (has-jcc (vec-ref b 4))
+           (lcall-p (fx= ret-mask 131071)))
       (if has-jcc
         (let* ((summary (xa-be-x64-lv-prep-jcc rev-insts lbl-to-bid call-arity-m ret-mask))
                (uk (car summary)))
@@ -360,7 +380,7 @@
             ((or (fx= lop 7) (fx= lop 8))
              (let* ((tgt (nth 1 last-ins))
                     (tbid (get lbl-to-bid tgt))
-                    (uk (xa-be-x64-lv-body-ud (cdr rev-insts) 0 0 call-arity-m)))
+                    (uk (xa-be-x64-lv-body-ud (cdr rev-insts) 0 0 call-arity-m lcall-p)))
                (if (not (null tbid))
                  (xa-be-x64-lv-prep-blks (cdr blks-list) lbl-to-bid call-arity-m ret-mask
                    (cons (vec (vec-ref b 0) (vec-ref b 1) rev-insts nil (fxand uk 131071) (fxshr uk 17) 2 tbid) acc))
@@ -369,15 +389,15 @@
                            (fxor (fxand ret-mask 49160) (xa-be-x64-lv-call-use-mask tgt call-arity-m)))
                          acc)))))
             ((fx= lop 21)
-             (let ((uk (xa-be-x64-lv-body-ud (cdr rev-insts) 0 0 call-arity-m)))
+             (let ((uk (xa-be-x64-lv-body-ud (cdr rev-insts) 0 0 call-arity-m lcall-p)))
                (xa-be-x64-lv-prep-blks (cdr blks-list) lbl-to-bid call-arity-m ret-mask
                  (cons (vec (vec-ref b 0) (vec-ref b 1) rev-insts nil (fxand uk 131071) (fxshr uk 17) 3 ret-mask) acc))))
             ((fx= lop 60)
-             (let ((uk (xa-be-x64-lv-body-ud (cdr rev-insts) 0 0 call-arity-m)))
+             (let ((uk (xa-be-x64-lv-body-ud (cdr rev-insts) 0 0 call-arity-m lcall-p)))
                (xa-be-x64-lv-prep-blks (cdr blks-list) lbl-to-bid call-arity-m ret-mask
                  (cons (vec (vec-ref b 0) (vec-ref b 1) rev-insts nil (fxand uk 131071) (fxshr uk 17) 3 65535) acc))))
             (t
-             (let ((uk (xa-be-x64-lv-body-ud rev-insts 0 0 call-arity-m)))
+             (let ((uk (xa-be-x64-lv-body-ud rev-insts 0 0 call-arity-m lcall-p)))
                (xa-be-x64-lv-prep-blks (cdr blks-list) lbl-to-bid call-arity-m ret-mask
                  (cons (vec (vec-ref b 0) (vec-ref b 1) rev-insts ft-p (fxand uk 131071) (fxshr uk 17) 0 0) acc))))))))))
 
@@ -1427,7 +1447,7 @@
            (sp (xa-be-x64-lv-split ir0 ref0 cold-first 0 nil nil nil mv-ret-p nil (map)))
            (blks-raw (nth 0 sp))
            (lbl-to-bid (nth 1 sp))
-           (ret-mask (if (nth 2 sp) 61759 61497)))
+           (ret-mask (cond ((xa-be-x64-lv-has-lcall-p ir0 nil nil) 131071) ((nth 2 sp) 61759) (t 61497))))
       (cond
         ((null blks-raw) ir0)
         ;; Single-block function with no internal jcc/self-loop: skip prep + fixpoint solver completely!
@@ -2961,7 +2981,8 @@
       (let* ((ref-m (xa-be-x64-collect-ref-lbls ir (map)))
              (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-fn) 0) 2))
              (sp (xa-be-x64-lv-split ir ref-m nil 0 nil nil nil mv-ret-p nil (map)))
-             (blks-raw (nth 0 sp)) (lbl-to-bid (nth 1 sp)) (ret-mask (if (nth 2 sp) 61759 61497)))
+             (blks-raw (nth 0 sp)) (lbl-to-bid (nth 1 sp))
+             (ret-mask (cond ((xa-be-x64-lv-has-lcall-p ir nil nil) 131071) ((nth 2 sp) 61759) (t 61497))))
         (if (null blks-raw) pair
           (let* ((blks (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid nil ret-mask nil)) (nb (vec-len blks))
                  (live-in-m (xa-be-x64-lv-solve blks nb))
