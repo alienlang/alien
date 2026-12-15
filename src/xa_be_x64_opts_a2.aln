@@ -1102,7 +1102,7 @@
         ((5 6 15 16 180)
          (let ((lbl (nth 2 ins)))
            (xa-be-x64-collect-ref-lbls (cdr xs) (if (xa-be-x64-peep-local-lbl-p lbl) (put m lbl t) m))))
-        ((7 8 17 47)
+        ((7 8 9 17 47)
          (let ((lbl (cadr ins)))
            (xa-be-x64-collect-ref-lbls (cdr xs) (if (xa-be-x64-peep-local-lbl-p lbl) (put m lbl t) m))))
         (else (xa-be-x64-collect-ref-lbls (cdr xs) m))))))
@@ -1630,7 +1630,7 @@
     nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((or (fx= op 9) (fx= op 21) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13)
+        ((or (and (fx= op 9) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) (fx= op 21) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13)
              (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 28)
              (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 163) (fx= op 266)) t)
         ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 76) (fx= op 140) (fx= op 29) (fx= op 30) (fx= op 263)) nil)
