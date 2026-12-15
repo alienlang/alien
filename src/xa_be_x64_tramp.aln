@@ -138,9 +138,8 @@
             (cons (list 71 ex-off 11))
             (xa-be-x64-tramp-load-alien-args (fx+ idx 1) n)))))))
 
-;; Emit return-value unmarshaling directly from `rax` into C-side save slot `[outer_c_rsp + 0]`, inlining
-;; register-only fixnum fast paths for `i64`/`int`/`u64`/`c-ptr`/`i32`/`u32`/`bool` (all slow `rt_ffi_val_to_*`
-;; unmarshalers are non-allocating, avoiding any store-to-load stall on `[rbp - 16]`).
+;; Emit return-value unmarshaling directly from `rax` into `[outer_c_rsp + 0]`, inlining register-only fixnum fast
+;; paths for scalar returns (non-allocating `rt_ffi_val_to_*` slow fallbacks).
 (def xa-be-x64-tramp-unmarshal-ret (ret-ty outer-off c-sym acc)
   (cond
     ((equal ret-ty "void") acc)
@@ -1291,19 +1290,16 @@
       (xa-be-x64-tramp-emit-const "0 .Ltramp_sh_cbp;3 9 0 1;3 9 8 5;3 9 16 8;15 0 rt_bad_ret;3 9 24 0;71 208 9"))))
 
 ;; Shared outlined SysV entry helper `__xa_x64_tramp_sysv_entry` (`rdi=&rbp[base-off]`, `rsi=l_catch_f`,
-;; `rdx=l_catch_r`, `r10=outer_rsp`, `rbp=tramp_rbp`, `rsp=tramp_rsp-8`).
+;; `rdx=l_catch_r`, `r10=outer_rsp`, `rbp=tramp_rbp`, `rsp=tramp_rsp-8`). Outermost non-reentrant host entries skip
+;; the 4-slot TC save (TC[320]=3, TC[504]=TC[73808], TC[65496]=0, TC[216]=0 on catch) and catch-return barrier
+;; (TC[208] is already 0, which rt_unwind_return dispatches directly to rt_bad_ret).
 (def- xa-be-x64-tramp-sh-entry (tc-r15-p acc)
   (let* ((a0 (->> acc
                (cons '(0 "__xa_x64_tramp_sysv_entry"))
                (xa-be-x64-tramp-emit-const "14 8 4 8;70 0 70040;70 11 70072;25 11 0;70 1 70064;25 11 1;5 ne .Ltramp_sh_rin;142 10 136 0;150 70040 1")))
          (a1 (xa-be-x64-tramp-clear-err-onto ".Ltramp_sh_clrf" a0))
-         (a2 (->> a1
-               (xa-be-x64-tramp-emit-const "70 11 320;3 7 -16 11;70 11 504;3 7 -24 11;70 11 65496;3 7 -80 11;70 11 216;3 7 -96 11;71 344 5;71 352 8;71 360 6")))
-         (a3 (if tc-r15-p
-               (cons (list 14 9 15 8704) a2)
-               (cons (list 11 9 8704) (cons (list 70 9 0) a2))))
-         (a4 (->> a3
-               (xa-be-x64-tramp-emit-const "142 9 0 0;3 9 8 5;3 9 16 8;15 0 rt_bad_ret;3 9 24 0;71 208 9")
+         (a4 (->> a1
+               (xa-be-x64-tramp-emit-const "71 344 5;71 352 8;71 360 6")
                (cons '(21))
                (xa-be-x64-tramp-emit-const "0 .Ltramp_sh_rin;142 10 136 1;11 0 1;71 70040 0")
                (cons '(9 "__xa_x64_tramp_tc_save"))
@@ -1313,16 +1309,14 @@
     (cons '(21) (xa-be-x64-tramp-sh-catch-barrier tc-r15-p a4))))
 
 ;; Shared outlined SysV normal-exit helper `__xa_x64_tramp_sysv_exit` (`rdi=&rbp[base-off]`, returns `r10=outer_rsp`).
-;; On outermost fast exit, clears `[rbp-8]=0` (dead marshaled args) and calls `rt_lib_exit_maybe_trim` so transient
-;; >8 MiB C-FFI allocations are reclaimed and `MADV_DONTNEED`-trimmed automatically with zero small-call overhead.
-;; In `%gs:` mode (`not tc-r15-p`), fuses host `%gs:` restoration directly at the tail so normal exit avoids an extra
-;; `call`/`ret` through `__xa_x64_tramp_gs_rest`.
+;; Inlines the fast trim guard before `rt_lib_exit_maybe_trim` and skips 4-slot TC restoration on outermost host exit;
+;; `%gs:` mode fuses host `%gs:` restoration at the tail. Single stack layout (`push rdi` / `pop rdi`) for exact CFI.
 (def- xa-be-x64-tramp-sh-exit (tc-r15-p acc)
   (let* ((a0 (->> acc
                (cons '(0 "__xa_x64_tramp_sysv_exit"))
                (xa-be-x64-tramp-emit-const "18 7;2 10 7 -120;2 11 10 136;28 11 11;5 ne .Ltramp_sh_rex;70 11 70064;28 11 11;5 e .Ltramp_sh_clnf;163 7 7;9 rt_ffi_cleanup_unwind;0 .Ltramp_sh_clnf")
                (xa-be-x64-tramp-clear-err-onto ".Ltramp_sh_cexf")
-               (xa-be-x64-tramp-emit-const "142 5 -8 0;9 rt_lib_exit_maybe_trim;163 0 0;71 208 0;71 200 0;71 224 0;19 7;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;71 70040 0;2 10 7 -120")))
+               (xa-be-x64-tramp-emit-const "70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 144;70 11 152;23 0 11;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;1 0 12;70 11 16;24 0 11;10 0 2097152;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 2097152;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;142 5 -8 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120")))
          (a1 (if tc-r15-p
                (cons '(21) a0)
                (xa-be-x64-tramp-emit-gs-restore-ret ".Ltramp_sh_ex_gsp" ".Ltramp_sh_ex_gsd"
@@ -1344,7 +1338,7 @@
                 (xa-be-x64-tramp-emit-const "18 7;4 3 7;4 14 7")))
          (af1 (if tc-r15-p af0 (cons (list 4 15 7) af0)))
          (af (->> af1
-               (xa-be-x64-tramp-emit-const "1 7 0;9 rt_ffi_set_last_err_val;2 7 4 0;2 7 7 -80;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;2 7 4 0;2 11 7 -16;71 320 11;2 11 7 -24;71 504 11;2 11 7 -80;71 65496 11;2 11 7 -96;71 216 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120")
+               (xa-be-x64-tramp-emit-const "1 7 0;9 rt_ffi_set_last_err_val;163 7 7;4 6 1;9 rt_arena_unwind_to_depth;163 7 7;9 rt_ffi_cleanup_unwind;150 208 0;150 63392 0;150 200 0;150 224 0;150 216 0;150 320 3;70 11 73808;71 504 11;71 70016 12;71 70024 13;150 70040 0;19 7;2 10 7 -120")
                (cons '(21))))
          (ar0 (->> af
                 (cons '(0 "__xa_x64_tramp_sysv_catch_r"))
@@ -1525,7 +1519,71 @@
           (cons (list 2 10 5 outer-off))
           (cons (list 0 l-epi-er)))))))
 
+;; Return t when `params`/`ret-ty` qualify for the inline scalar register-direct Tier-0 fast path (0..6 GPR scalar params,
+;; scalar/void return).
+(def- xa-be-x64-tramp-fast-sig-p (params ret-ty n)
+  (if (null params)
+    (or (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "u64") (equal ret-ty "c-ptr")
+        (equal ret-ty "i32") (equal ret-ty "u32") (equal ret-ty "bool") (equal ret-ty "void"))
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (and (fx< n 6)
+           (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr")
+               (equal fty "i32") (equal fty "u32") (equal fty "bool"))
+           (xa-be-x64-tramp-fast-sig-p (cdr params) ret-ty (fx+ n 1))))))
+
+;; Emit non-destructive in-place fixnum range checks for 0..6 scalar GPR args (branching to `l-sl` on overflow
+;; before modifying any incoming C argument register).
+(def- xa-be-x64-tramp-fast-chk-args (params idx l-sl acc)
+  (if (null params)
+    acc
+    (let ((fty (xa-be-x64-param-fty (car params)))
+          (reg (nth idx '(7 6 2 1 8 9))))
+      (xa-be-x64-tramp-fast-chk-args (cdr params) (fx+ idx 1) l-sl
+        (cond
+          ((or (equal fty "u64") (equal fty "c-ptr"))
+           (->> acc (cons (list 1 11 reg)) (cons (list 35 11 60)) (cons (list 28 11 11)) (cons (list 5 "ne" l-sl))))
+          ((or (equal fty "i64") (equal fty "int"))
+           (->> acc (cons (list 1 11 reg)) (cons (list 34 11 3)) (cons (list 36 11 3))
+                (cons (list 22 reg 11)) (cons (list 5 "ne" l-sl))))
+          (t acc))))))
+
+;; Tag 0..6 validated scalar GPR args in-place in SysV registers `rdi..r9` (zero stack spills/reloads).
+(def- xa-be-x64-tramp-fast-tag-args (params idx acc)
+  (if (null params)
+    acc
+    (let ((fty (xa-be-x64-param-fty (car params)))
+          (reg (nth idx '(7 6 2 1 8 9))))
+      (xa-be-x64-tramp-fast-tag-args (cdr params) (fx+ idx 1)
+        (cond
+          ((or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))
+           (cons (list 34 reg 3) acc))
+          ((equal fty "i32")
+           (->> acc (cons (list 145 32 reg reg)) (cons (list 34 reg 3))))
+          ((equal fty "u32")
+           (->> acc (cons (list 56 reg reg)) (cons (list 34 reg 3))))
+          ((equal fty "bool")
+           (->> acc (cons (list 31 reg 255)) (cons (list 28 reg reg)) (cons (list 4 11 7))
+                (cons (list 16 10 "rt_val_t")) (cons (list 76 "ne" 11 10)) (cons (list 1 reg 11))))
+          (t acc))))))
+
+;; Return t when `params` contains any 64-bit integer/pointer type that can overflow 61/60-bit fixnum range.
+(def- xa-be-x64-tramp-has-ovf-arg-p (params)
+  (if (null params)
+    nil
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr")
+          (xa-be-x64-tramp-has-ovf-arg-p (cdr params))))))
+
+;; Load 0..6 saved C GPR args from `[r10 + i*8]` directly into `rdi..r9` onto reversed `acc`.
+(def- xa-be-x64-tramp-fast-load-cargs (i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-be-x64-tramp-fast-load-cargs (fx+ i 1) n
+      (cons (list 2 (nth i '(7 6 2 1 8 9)) 10 (fx* i 8)) acc))))
+
 ;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`).
+;; Single unified frame (`rbp+216`) for exact DWARF CFI across all normal/catch paths; 0..6 scalar GPR exports skip
+;; GC-slot nil-fills and stack marshaling on the fixnum fast path, falling back to cold `.Ltramp_msl` on BigInt overflow.
 (def xa-be-x64-emit-export-c-tramp-sysv-v2-opt (c-sym alien-fn params ret-ty tc-r15-p on-err out-p)
   (let* ((nparams (xa-list-len params))
          (arg-cnts (xa-be-x64-count-param-tys params 0 0))
@@ -1543,6 +1601,9 @@
          (l-pr-er (cat ".Ltramp_prer_" c-sym))
          (l-dn-er (cat ".Ltramp_dner_" c-sym))
          (l-gs-keep (cat ".Ltramp_gsk_" c-sym))
+         (l-msl (cat ".Ltramp_msl_" c-sym))
+         (l-go (cat ".Ltramp_go_" c-sym))
+         (sc-fast-p (and out-p (xa-be-x64-tramp-fast-sig-p params ret-ty 0)))
          (a0-pre (->> (list (list 0 c-sym))
                    (cons (list 18 3)) (cons (list 18 5)) (cons (list 18 12))
                    (cons (list 18 13)) (cons (list 18 14)) (cons (list 18 15))
@@ -1564,14 +1625,21 @@
                   (xa-be-x64-tramp-emit-const "2 12 0 70016;2 13 0 70024;4 3 7;4 14 7;4 15 7"))))
          (a1 (->> a1b
                (xa-be-x64-tramp-emit-const "1 10 4;20 0;1 5 4")
-               (cons (list 20 m-slots))
+               (cons (list 20 (if sc-fast-p 0 m-slots)))
                (cons (list 12 4 frame-sz))
                (cons (list 3 5 outer-off 10))))
-         (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
+         (a2 (if sc-fast-p a1 (xa-be-x64-tramp-nil-slots 0 m-slots a1)))
          (a4 (xa-be-x64-tramp-sysv-entry-onto-opt c-sym tc-offs base-off tc-r15-p out-p a2))
-         (a5 (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off c-sym a4))
-         (a6 (xa-be-x64-tramp-load-alien-args 0
-               (if (and (fx> nparams 0) (fx<= nparams 6)) (fx- nparams 1) nparams) a5))
+         (a6 (if sc-fast-p
+               (->> a4
+                 (cons (list 2 10 5 outer-off))
+                 (xa-be-x64-tramp-fast-load-cargs 0 nparams)
+                 (xa-be-x64-tramp-fast-chk-args params 0 l-msl)
+                 (xa-be-x64-tramp-fast-tag-args params 0)
+                 (cons (list 0 l-go)))
+               (let ((a5 (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off c-sym a4)))
+                 (xa-be-x64-tramp-load-alien-args 0
+                   (if (and (fx> nparams 0) (fx<= nparams 6)) (fx- nparams 1) nparams) a5))))
          (a7 (cons (list 9 alien-fn) a6))
          (a8 (xa-be-x64-tramp-unmarshal-ret ret-ty outer-off c-sym a7))
          (a11 (xa-be-x64-tramp-sysv-exit-onto-opt c-sym tc-offs base-off outer-off nparams tc-r15-p out-p a8))
@@ -1582,27 +1650,40 @@
                 ((equal ret-ty "f64") (cons (list 95 0 10 0) a12))
                 ((equal ret-ty "f32") (cons (list 114 0 10 0) a12))
                 (t (cons (list 2 0 10 0) a12))))
+         (l-ep (cat ".Ltramp_ep_" c-sym))
          (a14 (->> a13
-                (xa-be-x64-tramp-emit-const "1 4 10;11 4 152")
-                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
-                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
-                (cons (list 21))))
-         (a17 (xa-be-x64-tramp-sysv-catch-onto-opt c-sym tc-offs base-off outer-off tc-r15-p out-p a14))
-         (a18 (cond (tc-r15-p a17) (out-p (cons '(9 "__xa_x64_tramp_gs_rest") a17))
-                    (t (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17))))
-         (a19 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a18))
-         (a20 (->> a19
-                (xa-be-x64-tramp-emit-const "1 4 10;11 4 152")
-                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
-                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
-                (cons (list 21))))
-         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
-         (a23 (->> a22
+                (cons (list 1 4 10))
+                (cons (list 0 l-ep))
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
-                (cons (list 21)))))
-    (reverse a23)))
+                (cons (list 21))))
+         (a15
+           (if (and sc-fast-p (xa-be-x64-tramp-has-ovf-arg-p params))
+             (->> (cons (list 142 5 -8 m-slots) (cons (list 0 l-msl) a14))
+               (xa-be-x64-tramp-nil-slots 0 m-slots)
+               (xa-be-x64-tramp-marshal-args-sysv params
+                 0
+                 0
+                 0
+                 0
+                 outer-off
+                 c-sym)
+               (xa-be-x64-tramp-load-alien-args 0 (fx- nparams 1))
+               (cons (list 7 l-go)))
+             a14))
+         (a17 (xa-be-x64-tramp-sysv-catch-onto-opt c-sym tc-offs base-off outer-off tc-r15-p out-p a15))
+         (a18 (cond (tc-r15-p a17) (out-p (cons '(9 "__xa_x64_tramp_gs_rest") a17))
+                    (t (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17))))
+         (a19 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a18)))
+    (->>
+      (->> a19
+        (cons (list 1 4 10))
+        (cons (list 7 l-ep)))
+      (cons (list 0 l-fail))
+      (xa-be-x64-tramp-err-ret-onto ret-ty on-err)
+      (cons (list 7 l-ep))
+      reverse)))
 
 ;; Emit self-contained SysV x86-64 FFI v2 export-c / callback trampoline with explicit `:on-error` sentinel.
 (def xa-be-x64-emit-export-c-tramp-sysv-v2-err (c-sym alien-fn params ret-ty tc-r15-p on-err)
