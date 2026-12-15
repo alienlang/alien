@@ -1,0 +1,921 @@
+;;; tools/scripts/perf_guard/formats.aln -- Binary format validators, section extractors,
+;;; ELF symbol-table reader, codec tree-shaking audit, file-cap invariants, and disassembly checks.
+
+(module perf_guard.formats
+  (export out-path file-sha256 magic-bytes count-lines generated-src-p
+          le le64
+          elf-rel-p elf-segments elf-sections elf-entry seg-violations has-seg-type
+          exec-range load-aligned-p seg-sum sec-sum secs-valid-p segs-valid-p
+          rel-valid-p rel-breakdown exec-breakdown elf-breakdown elf-sym-names
+          macho-valid-p macho-breakdown
+          coff-valid-p coff-breakdown
+          wasm-valid-p wasm-breakdown
+          emit-valid-p output-valid-p
+          codec-leak-syms check-codec-shake-leaks
+          check-file-caps disasm-bad-count)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; ===========================================================================
+  ;; Path, digest, magic, and text utilities
+  ;; ===========================================================================
+
+  ;; Resolves compile output path extension by artifact kind and target triple.
+  (def out-path ((work str) (id str) (kind str) (target str)) -> str
+    (cat work "/" id
+         (cond
+           ((equal kind "elf") ".elf")
+           ((s/starts-with target "wasm32") ".wasm")
+           ((s/contains target "windows") ".obj")
+           (t ".o"))))
+
+  ;; Returns lowercase hex SHA-256 digest of a regular file, or "" when unreadable.
+  (def file-sha256 ((path str)) -> str (!fs-ro !try)
+    (if (sh/file-p path)
+      (s/bytes-to-hex (sha256 (read-file path)))
+      ""))
+
+  ;; Expands symbolic 4-byte file magic names ("\x7fELF", "WASM") to raw bytes.
+  (def magic-bytes ((m str)) -> str
+    (cond
+      ((equal m "\x7fELF") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 127) "ELF")))
+      ((equal m "WASM") (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new 4) 0) "asm")))
+      (t m)))
+
+  ;; Counts newline bytes in t0 starting at index i (wc -l semantics).
+  (def count-lines ((t0 str) (i i64) (acc i64)) -> i64
+    (let ((p (bytes-find-byte t0 i 10)))
+      (if (fx< p 0) acc (count-lines t0 (fx+ p 1) (fx+ acc 1)))))
+
+  ;; True for generated src/ files excluded from hand-written LOC and file-cap checks.
+  (def generated-src-p ((name str)) -> bool
+    (or (equal name "xa_compiler_all.aln") (s/starts-with name "xa_air_rt_x64_tmpl_")))
+
+  ;; Reads a regular file's bytes, or "" if the path does not exist as a file.
+  (def- read-file-or-empty ((path str)) -> str (!fs-ro !try)
+    (if (sh/file-p path) (read-file path) ""))
+
+  ;; Extracts a NUL-padded fixed-width ASCII string from b[off..off+max-n).
+  (def- cstr-fixed ((b str) (off i64) (max-n i64)) -> str
+    (let* ((lim (fx+ off max-n))
+           (p (bytes-find-byte b off 0))
+           (end (if (and (fx>= p off) (fx< p lim)) p lim)))
+      (sub b off end)))
+
+  ;; Counts non-overlapping or overlapping occurrences of needle in t0 at or after i.
+  (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64
+    (let ((p (string-find t0 needle i)))
+      (if (fx< p 0) acc (count-sub t0 needle (fx+ p 1) (fx+ acc 1)))))
+
+  ;; ===========================================================================
+  ;; Little-endian integer decoding
+  ;; ===========================================================================
+
+  ;; Decodes an unsigned little-endian integer of n bytes (n <= 7) at offset i.
+  (def le ((b str) (i i64) (n i64)) -> i64
+    (if (fx<= n 0) 0 (fx+ (at b i) (fx* 256 (le b (fx+ i 1) (fx- n 1))))))
+
+  ;; Decodes a little-endian u64 at offset i, returning -1 if its upper 16 bits are non-zero.
+  (def le64 ((b str) (i i64)) -> i64
+    (if (or (not (fx= (at b (fx+ i 6)) 0)) (not (fx= (at b (fx+ i 7)) 0))) -1 (le b i 6)))
+
+  ;; Computes ceil(n / 4096) dirty pages, or 0 when n <= 0.
+  (def- dirty-pages ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx/ (fx+ n 4095) 4096)))
+
+  ;; ===========================================================================
+  ;; ELF64 validation, breakdowns, and symbol-table reader
+  ;; ===========================================================================
+
+  ;; True when b starts with a valid 64-byte little-endian ELF64 header.
+  (def- elf64-le-p ((b str)) -> bool
+    (and (fx>= (len b) 64)
+         (fx= (at b 0) 127) (fx= (at b 1) 69) (fx= (at b 2) 76) (fx= (at b 3) 70)
+         (fx= (at b 4) 2) (fx= (at b 5) 1)))
+
+  ;; True when b is an ELF64 little-endian relocatable object (e_type == ET_REL).
+  (def elf-rel-p ((b str)) -> bool
+    (and (elf64-le-p b) (fx= (le b 16 2) 1)))
+
+  ;; Returns ELF64 entry point e_entry, or -1 if b is too short or oversized.
+  (def elf-entry ((b str)) -> i64
+    (if (fx< (len b) 32) -1 (le64 b 24)))
+
+  ;; True when PT_LOAD offset and vaddr are congruent mod 4096 and mod p_align (power of 2, 0, or 1).
+  (def load-aligned-p ((off i64) (va i64) (al i64)) -> bool
+    (and (fx>= al 0) (fx= (fxmod off 4096) (fxmod va 4096))
+         (or (fx<= al 1) (and (fx= (fxand al (fx- al 1)) 0) (fx= (fxmod off al) (fxmod va al))))))
+
+  ;; Reads phnum ELF64 program headers as #(type flags filesz memsz offset vaddr align).
+  (def- phdr-loop ((b str) (off i64) (ent i64) (n i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((o (fx+ off (fx* i ent))))
+        (phdr-loop b off ent n (fx+ i 1)
+                   (cons (vec (le b o 4) (le b (fx+ o 4) 4) (le64 b (fx+ o 32)) (le64 b (fx+ o 40))
+                              (le64 b (fx+ o 8)) (le64 b (fx+ o 16)) (le64 b (fx+ o 48)))
+                         acc)))))
+
+  ;; True when all program header fields fit in bounds and every PT_LOAD satisfies size and alignment rules.
+  (def segs-valid-p ((segs (list any)) (n i64)) -> bool
+    (cond
+      ((null segs) t)
+      ((let ((sg (car segs)))
+         (or (fx< (at sg 2) 0) (fx< (at sg 3) 0) (fx< (at sg 4) 0) (fx< (at sg 5) 0) (fx< (at sg 6) 0)
+             (fx> (fx+ (at sg 4) (at sg 2)) n)
+             (and (fx= (at sg 0) 1) (fx> (at sg 2) (at sg 3)))
+             (and (fx= (at sg 0) 1) (not (load-aligned-p (at sg 4) (at sg 5) (at sg 6))))))
+       nil)
+      (t (segs-valid-p (cdr segs) n))))
+
+  ;; Parses ELF64 program headers into a validated list, or nil on malformed input.
+  (def elf-segments ((b str)) -> (list any)
+    (if (not (elf64-le-p b))
+      nil
+      (let* ((phoff (le64 b 32))
+             (phent (le b 54 2))
+             (phnum (le b 56 2)))
+        (if (or (fx< phoff 0) (fx< phent 56) (fx= phnum 0) (fx> (fx+ phoff (fx* phent phnum)) (len b)))
+          nil
+          (let ((segs (phdr-loop b phoff phent phnum 0 nil)))
+            (if (segs-valid-p segs (len b)) segs nil))))))
+
+  ;; Reads shnum ELF64 section headers as #(type flags size offset).
+  (def- shdr-loop ((b str) (off i64) (ent i64) (n i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((o (fx+ off (fx* i ent))))
+        (shdr-loop b off ent n (fx+ i 1)
+                   (cons (vec (le b (fx+ o 4) 4) (le64 b (fx+ o 8)) (le64 b (fx+ o 32)) (le64 b (fx+ o 24)))
+                         acc)))))
+
+  ;; True when every section field fits and every file-backed (non-SHT_NOBITS) section stays within n bytes.
+  (def secs-valid-p ((secs (list any)) (n i64)) -> bool
+    (cond
+      ((null secs) t)
+      ((let ((sc (car secs)))
+         (or (fx< (at sc 1) 0) (fx< (at sc 2) 0) (fx< (at sc 3) 0)
+             (and (not (fx= (at sc 0) 8)) (fx> (fx+ (at sc 3) (at sc 2)) n))))
+       nil)
+      (t (secs-valid-p (cdr secs) n))))
+
+  ;; Parses ELF64 section headers into a validated list of #(type flags size offset), or nil.
+  (def elf-sections ((b str)) -> (list any)
+    (if (not (elf64-le-p b))
+      nil
+      (let* ((shoff (le64 b 40))
+             (shent (le b 58 2))
+             (shnum (le b 60 2)))
+        (if (or (fx< shoff 0) (fx< shent 64) (fx= shnum 0) (fx> (fx+ shoff (fx* shent shnum)) (len b)))
+          nil
+          (let ((secs (shdr-loop b shoff shent shnum 0 nil)))
+            (if (secs-valid-p secs (len b)) secs nil))))))
+
+  ;; Sums PT_LOAD bytes: kind 1 = exec filesz; kind 2 = writable non-exec (part 1 = filesz, part 2 = bss).
+  (def seg-sum ((segs (list any)) (kind i64) (part i64) (acc i64)) -> i64
+    (if (null segs)
+      acc
+      (let* ((sg (car segs))
+             (load (fx= (at sg 0) 1))
+             (x (fx= (fxand (at sg 1) 1) 1))
+             (w (fx= (fxand (at sg 1) 2) 2))
+             (v (cond
+                  ((not load) 0)
+                  ((and (fx= kind 1) x) (at sg 2))
+                  ((and (fx= kind 2) w (not x)) (if (fx= part 1) (at sg 2) (fx- (at sg 3) (at sg 2))))
+                  (t 0))))
+        (seg-sum (cdr segs) kind part (fx+ acc v)))))
+
+  ;; Sums SHF_ALLOC section bytes: kind 1 = exec progbits, 2 = non-exec progbits, 3 = SHT_NOBITS.
+  (def sec-sum ((secs (list any)) (kind i64) (acc i64)) -> i64
+    (if (null secs)
+      acc
+      (let* ((sc (car secs))
+             (alloc (fx= (fxand (at sc 1) 2) 2))
+             (x (fx= (fxand (at sc 1) 4) 4))
+             (nobits (fx= (at sc 0) 8))
+             (hit (and alloc (cond ((fx= kind 1) (and x (not nobits)))
+                                   ((fx= kind 2) (and (not x) (not nobits)))
+                                   (t nobits)))))
+        (sec-sum (cdr secs) kind (if hit (fx+ acc (at sc 2)) acc)))))
+
+  ;; Counts ELF segment violations: kind 1 = W+X PT_LOAD, 2 = exec PT_GNU_STACK, 3 = PT_DYNAMIC/PT_INTERP.
+  (def seg-violations ((segs (list any)) (kind i64) (acc i64)) -> i64
+    (if (null segs)
+      acc
+      (let* ((sg (car segs))
+             (ty (at sg 0))
+             (fl (at sg 1))
+             (hit (cond
+                    ((fx= kind 1) (and (fx= ty 1) (fx= (fxand fl 3) 3)))
+                    ((fx= kind 2) (and (fx= ty 1685382481) (fx= (fxand fl 1) 1)))
+                    (t (or (fx= ty 2) (fx= ty 3))))))
+        (seg-violations (cdr segs) kind (if hit (fx+ acc 1) acc)))))
+
+  ;; True when any ELF program header has segment type ty.
+  (def has-seg-type ((segs (list any)) (ty i64)) -> bool
+    (cond
+      ((null segs) nil)
+      ((fx= (at (car segs) 0) ty) t)
+      (t (has-seg-type (cdr segs) ty))))
+
+  ;; Returns #(start stop) file offsets of the executable PT_LOAD containing entry, or nil.
+  (def exec-range ((segs (list any)) (entry i64)) -> any
+    (cond
+      ((or (null segs) (fx< entry 0)) nil)
+      ((let ((sg (car segs)))
+         (and (fx= (at sg 0) 1) (fx= (fxand (at sg 1) 1) 1)
+              (fx>= entry (at sg 5)) (fx< entry (fx+ (at sg 5) (at sg 2)))))
+       (let ((sg (car segs))) (vec (fx+ (at sg 4) (fx- entry (at sg 5))) (fx+ (at sg 4) (at sg 2)))))
+      (t (exec-range (cdr segs) entry))))
+
+  ;; Legacy 3-bucket #(text data bss) breakdown for ELF executables from PT_LOAD segments, or nil.
+  (def exec-breakdown ((segs (list any))) -> any
+    (if (null segs) nil (vec (seg-sum segs 1 0 0) (seg-sum segs 2 1 0) (seg-sum segs 2 2 0))))
+
+  ;; Legacy 3-bucket #(text data bss) breakdown for ELF relocatable objects from sections, or nil.
+  (def rel-breakdown ((secs (list any))) -> any
+    (if (null secs) nil (vec (sec-sum secs 1 0) (sec-sum secs 2 0) (sec-sum secs 3 0))))
+
+  ;; True when b is a well-formed ELF64 relocatable object with valid shstrndx and non-empty code.
+  (def rel-valid-p ((b str)) -> bool
+    (and (elf-rel-p b) (fx>= (le64 b 40) 64) (fx< (le b 62 2) (le b 60 2))
+         (pairp (elf-sections b)) (fx> (sec-sum (elf-sections b) 1 0) 0)))
+
+  ;; Inserts page interval #(lo hi) sorted by lo into a list of page intervals.
+  (def- insert-pg-rng ((r (vec i64)) (xs (list any))) -> (list any)
+    (cond
+      ((null xs) (list r))
+      ((fx<= (at r 0) (at (car xs) 0)) (cons r xs))
+      (t (cons (car xs) (insert-pg-rng r (cdr xs))))))
+
+  ;; Counts distinct 4 KiB pages covered by sorted #(lo hi) inclusive page intervals.
+  (def- count-pg-union ((xs (list any)) (cur-lo i64) (cur-hi i64) (acc i64)) -> i64
+    (if (null xs)
+      (if (fx>= cur-hi cur-lo) (fx+ acc (fx+ (fx- cur-hi cur-lo) 1)) acc)
+      (let ((lo (at (car xs) 0))
+            (hi (at (car xs) 1)))
+        (cond
+          ((fx< cur-hi cur-lo) (count-pg-union (cdr xs) lo hi acc))
+          ((fx<= lo (fx+ cur-hi 1)) (count-pg-union (cdr xs) cur-lo (if (fx> hi cur-hi) hi cur-hi) acc))
+          (t (count-pg-union (cdr xs) lo hi (fx+ acc (fx+ (fx- cur-hi cur-lo) 1))))))))
+
+  ;; Accumulates 4-bucket PT_LOAD sizes and exact writable virtual page union for ET_EXEC/ET_DYN ELFs.
+  (def- elf-exec-bk-loop ((segs (list any)) (tx i64) (ro i64) (da i64) (bs i64) (prngs (list any))) -> (vec i64)
+    (if (null segs)
+      (vec tx ro da bs 0 (count-pg-union prngs 1 0 0))
+      (let* ((sg (car segs))
+             (load (fx= (at sg 0) 1))
+             (fl (at sg 1))
+             (fsz (at sg 2))
+             (msz (at sg 3))
+             (va (at sg 5))
+             (x (fx= (fxand fl 1) 1))
+             (w (fx= (fxand fl 2) 2))
+             (r (fx= (fxand fl 4) 4))
+             (prngs1 (if (and load w (fx> msz 0))
+                       (insert-pg-rng (vec (fxshr va 12) (fxshr (fx+ va (fx- msz 1)) 12)) prngs)
+                       prngs)))
+        (elf-exec-bk-loop (cdr segs)
+                          (if (and load x) (fx+ tx fsz) tx)
+                          (if (and load r (not w) (not x)) (fx+ ro fsz) ro)
+                          (if (and load w (not x)) (fx+ da fsz) da)
+                          (if (and load w (not x)) (fx+ bs (fx- msz fsz)) bs)
+                          prngs1))))
+
+  ;; Accumulates 5-bucket section sizes #(text rodata data bss rela dirty_pages) for ET_REL ELFs.
+  (def- elf-rel-bk-loop ((secs (list any)) (tx i64) (ro i64) (da i64) (bs i64) (rl i64)) -> (vec i64)
+    (if (null secs)
+      (vec tx ro da bs rl (dirty-pages (fx+ da bs)))
+      (let* ((sc (car secs))
+             (ty (at sc 0))
+             (fl (at sc 1))
+             (sz (at sc 2))
+             (alloc (fx= (fxand fl 2) 2))
+             (w (fx= (fxand fl 1) 1))
+             (x (fx= (fxand fl 4) 4))
+             (nobits (fx= ty 8))
+             (is-rela (or (fx= ty 4) (fx= ty 9))))
+        (elf-rel-bk-loop (cdr secs)
+                         (if (and alloc x (not nobits)) (fx+ tx sz) tx)
+                         (if (and alloc (not w) (not x) (not nobits)) (fx+ ro sz) ro)
+                         (if (and alloc w (not x) (not nobits)) (fx+ da sz) da)
+                         (if (and alloc nobits) (fx+ bs sz) bs)
+                         (if is-rela (fx+ rl sz) rl)))))
+
+  ;; Returns #(text rodata data bss rela dirty_pages) for an ELF64 executable or relocatable, or nil.
+  (def elf-breakdown ((b str)) -> any
+    (if (elf-rel-p b)
+      (let ((secs (elf-sections b)))
+        (if (null secs) nil (elf-rel-bk-loop secs 0 0 0 0 0)))
+      (let ((segs (elf-segments b)))
+        (if (null segs) nil (elf-exec-bk-loop segs 0 0 0 0 nil)))))
+
+  ;; Reads non-empty symbol names from one SHT_SYMTAB slice.
+  ;; When export-only is t, requires an externally visible defined function:
+  ;; st_shndx != 0, binding in {STB_GLOBAL=1, STB_WEAK=2}, type == STT_FUNC (2), vis in {DEFAULT=0, PROTECTED=3}.
+  (def- read-symtab-names ((b str) (pos i64) (end i64) (entsz i64)
+                           (str-off i64) (str-sz i64) (export-only bool) (acc (list str))) -> (list str)
+    (if (fx> (fx+ pos entsz) end)
+      acc
+      (let* ((st-name (le b pos 4))
+             (st-info (at b (fx+ pos 4)))
+             (st-bind (fx/ st-info 16))
+             (st-type (fxand st-info 15))
+             (st-vis (fxand (at b (fx+ pos 5)) 3))
+             (st-shndx (le b (fx+ pos 6) 2))
+             (exp-ok (or (not export-only)
+                         (and (not (fx= st-shndx 0))
+                              (or (fx= st-bind 1) (fx= st-bind 2))
+                              (fx= st-type 2)
+                              (or (fx= st-vis 0) (fx= st-vis 3)))))
+             (acc1 (if (and exp-ok (fx> st-name 0) (fx< st-name str-sz))
+                     (let* ((s0 (fx+ str-off st-name))
+                            (send (fx+ str-off str-sz))
+                            (nul (bytes-find-byte b s0 0))
+                            (e (if (and (fx>= nul s0) (fx<= nul send)) nul send)))
+                       (if (fx> e s0) (cons (sub b s0 e) acc) acc))
+                     acc)))
+        (read-symtab-names b (fx+ pos entsz) end entsz str-off str-sz export-only acc1))))
+
+  ;; Scans ELF64 section headers for SHT_SYMTAB (2) and extracts symbol names via linked SHT_STRTAB (3).
+  (def- elf-symtab-scan ((b str) (shoff i64) (shent i64) (shnum i64)
+                         (i i64) (defined-only bool) (acc (list str))) -> (list str)
+    (if (fx>= i shnum)
+      (reverse acc)
+      (let* ((o (fx+ shoff (fx* i shent)))
+             (ty (le b (fx+ o 4) 4)))
+        (if (not (fx= ty 2))
+          (elf-symtab-scan b shoff shent shnum (fx+ i 1) defined-only acc)
+          (let* ((sym-off (le64 b (fx+ o 24)))
+                 (sym-sz (le64 b (fx+ o 32)))
+                 (link (le b (fx+ o 40) 4))
+                 (entsz (le64 b (fx+ o 56)))
+                 (n (len b)))
+            (if (or (fx< sym-off 0) (fx< sym-sz 0) (fx> (fx+ sym-off sym-sz) n)
+                    (fx< entsz 24) (fx<= link 0) (fx>= link shnum))
+              (elf-symtab-scan b shoff shent shnum (fx+ i 1) defined-only acc)
+              (let* ((so (fx+ shoff (fx* link shent)))
+                     (sty (le b (fx+ so 4) 4))
+                     (str-off (le64 b (fx+ so 24)))
+                     (str-sz (le64 b (fx+ so 32)))
+                     (acc1 (if (and (fx= sty 3) (fx>= str-off 0) (fx>= str-sz 0) (fx<= (fx+ str-off str-sz) n))
+                             (read-symtab-names b sym-off (fx+ sym-off sym-sz) entsz str-off str-sz defined-only acc)
+                             acc)))
+                (elf-symtab-scan b shoff shent shnum (fx+ i 1) defined-only acc1))))))))
+
+  ;; Extracts symbol names from ELF64 SHT_SYMTAB (all symbols when defined-only=nil, defined exports when t).
+  (def- elf-sym-names-opt ((b str) (defined-only bool)) -> (list str)
+    (if (not (elf64-le-p b))
+      nil
+      (let* ((shoff (le64 b 40))
+             (shent (le b 58 2))
+             (shnum (le b 60 2)))
+        (if (or (fx< shoff 64) (fx< shent 64) (fx= shnum 0) (fx> (fx+ shoff (fx* shent shnum)) (len b)))
+          nil
+          (elf-symtab-scan b shoff shent shnum 0 defined-only nil)))))
+
+  ;; Extracts all defined and referenced symbol names directly from ELF64 SHT_SYMTAB without external tools.
+  (def elf-sym-names ((b str)) -> (list str)
+    (elf-sym-names-opt b nil))
+
+  ;; ===========================================================================
+  ;; Mach-O64 validation and section breakdown
+  ;; ===========================================================================
+
+  ;; Walks nsects section_64 entries of an LC_SEGMENT_64, rejecting header-overlapping __TEXT,__text.
+  (def- macho-sects-loop ((b str) (so i64) (rem i64) (hdr-end i64) (tx i64) (co i64) (da i64) (dc i64)) -> any
+    (if (fx<= rem 0)
+      (vec tx co da dc)
+      (let* ((sz (le64 b (fx+ so 40)))
+             (foff (le b (fx+ so 48) 4))
+             (stype (fxand (le b (fx+ so 64) 4) 255))
+             (zf (or (fx= stype 1) (fx= stype 12) (fx= stype 18)))
+             (sn (cstr-fixed b so 16))
+             (gn (cstr-fixed b (fx+ so 16) 16))
+             (is-text (and (equal gn "__TEXT") (equal sn "__text"))))
+        (if (or (fx< sz 0) (and is-text zf)
+                (and is-text (fx> sz 0) (fx< foff hdr-end))
+                (and (not zf) (or (and (fx> sz 0) (fx= foff 0)) (fx> (fx+ foff sz) (len b)))))
+          nil
+          (macho-sects-loop b (fx+ so 80) (fx- rem 1) hdr-end
+                            (if is-text (fx+ tx sz) tx)
+                            (if (and (equal gn "__TEXT") (equal sn "__const")) (fx+ co sz) co)
+                            (if (and (equal gn "__DATA") (equal sn "__data")) (fx+ da sz) da)
+                            (if (equal gn "__DATA_CONST") (fx+ dc sz) dc))))))
+
+  ;; Walks ncmds Mach-O64 load commands in [off, end), validating command sizes and LC_SEGMENT_64 sections.
+  (def- macho-cmds-loop ((b str) (off i64) (end i64) (rem i64)
+                         (tx i64) (co i64) (da i64) (dc i64)) -> any
+    (if (fx<= rem 0)
+      (if (and (fx<= off end) (fx> tx 0)) (vec tx co da dc) nil)
+      (if (fx> (fx+ off 8) end)
+        nil
+        (let ((cmd (le b off 4))
+              (csz (le b (fx+ off 4) 4)))
+          (if (or (fx< csz 8) (fx> (fx+ off csz) end))
+            nil
+            (if (not (fx= cmd 25))
+              (macho-cmds-loop b (fx+ off csz) end (fx- rem 1) tx co da dc)
+              (if (fx< csz 72)
+                nil
+                (let ((foff (le64 b (fx+ off 40)))
+                      (fsz (le64 b (fx+ off 48)))
+                      (nsects (le b (fx+ off 64) 4)))
+                  (if (or (fx< foff 0) (fx< fsz 0) (fx> (fx+ foff fsz) (len b))
+                          (fx> (fx+ 72 (fx* nsects 80)) csz))
+                    nil
+                    (let ((acc (macho-sects-loop b (fx+ off 72) nsects end tx co da dc)))
+                      (if (null acc)
+                        nil
+                        (macho-cmds-loop b (fx+ off csz) end (fx- rem 1)
+                                         (at acc 0) (at acc 1) (at acc 2) (at acc 3)))))))))))))
+
+  ;; Parses and validates a Mach-O64 image, returning #(text const_bytes data data_const) or nil.
+  (def- macho-parse ((b str)) -> any
+    (if (fx< (len b) 32)
+      nil
+      (let ((magic (le b 0 4))
+            (cpu (le b 4 4))
+            (ncmds (le b 16 4))
+            (szcmds (le b 20 4)))
+        (if (and (fx= magic 4277009103)
+                 (or (fx= cpu 16777228) (fx= cpu 16777223))
+                 (fx> ncmds 0) (fx>= szcmds 8)
+                 (fx<= (fx+ 32 szcmds) (len b)))
+          (macho-cmds-loop b 32 (fx+ 32 szcmds) ncmds 0 0 0 0)
+          nil))))
+
+  ;; True when b is a valid Mach-O64 (ARM64 or x86_64) object/image with non-empty __TEXT,__text.
+  (def macho-valid-p ((b str)) -> bool
+    (not (null (macho-parse b))))
+
+  ;; Returns #(text const_bytes data data_const) for a valid Mach-O64 file, or nil.
+  (def macho-breakdown ((b str)) -> any
+    (macho-parse b))
+
+  ;; ===========================================================================
+  ;; COFF/PE64 validation and section breakdown
+  ;; ===========================================================================
+
+  ;; Returns COFF header byte offset (0 for raw COFF, e_lfanew+4 for PE64) or -1 if not x86-64 COFF/PE64.
+  (def- coff-header-off ((b str)) -> i64
+    (let ((n (len b)))
+      (cond
+        ((and (fx>= n 20) (fx= (le b 0 2) 34404)) 0)
+        ((and (fx>= n 64) (fx= (at b 0) 77) (fx= (at b 1) 90))
+         (let ((pe (le b 60 4)))
+           (if (and (fx>= pe 64) (fx<= (fx+ pe 24) n)
+                    (fx= (at b pe) 80) (fx= (at b (fx+ pe 1)) 69)
+                    (fx= (at b (fx+ pe 2)) 0) (fx= (at b (fx+ pe 3)) 0)
+                    (fx= (le b (fx+ pe 4) 2) 34404))
+             (fx+ pe 4)
+             -1)))
+        (t -1))))
+
+  ;; Walks COFF section headers, validating raw data ranges (past hdr-end) and .text IMAGE_SCN_CNT_CODE (0x20).
+  (def- coff-secs-loop ((b str) (so i64) (rem i64) (hdr-end i64)
+                        (tx i64) (rd i64) (da i64) (pd i64) (xd i64) (bs i64)) -> any
+    (if (fx<= rem 0)
+      (if (fx> tx 0) (vec tx rd da pd xd bs) nil)
+      (let* ((vsz (le b (fx+ so 8) 4))
+             (rsz (le b (fx+ so 16) 4))
+             (rptr (le b (fx+ so 20) 4))
+             (chars (le b (fx+ so 36) 4))
+             (uninit (not (fx= (fxand chars 128) 0)))
+             (is-code (not (fx= (fxand chars 32) 0)))
+             (nm (cstr-fixed b so 8))
+             (is-text (equal nm ".text"))
+             (bad-raw (and (not uninit) (fx> rsz 0) (or (fx< rptr hdr-end) (fx> (fx+ rptr rsz) (len b)))))
+             (bad-txt (and is-text (or uninit (not is-code) (fx= rsz 0) (fx< rptr hdr-end)))))
+        (if (or bad-raw bad-txt)
+          nil
+          (let ((sz (if (fx> vsz 0) vsz rsz)))
+            (coff-secs-loop b (fx+ so 40) (fx- rem 1) hdr-end
+                            (if is-text (fx+ tx sz) tx)
+                            (if (equal nm ".rdata") (fx+ rd sz) rd)
+                            (if (equal nm ".data") (fx+ da sz) da)
+                            (if (equal nm ".pdata") (fx+ pd sz) pd)
+                            (if (equal nm ".xdata") (fx+ xd sz) xd)
+                            (if (equal nm ".bss") (fx+ bs sz) bs)))))))
+
+  ;; Parses and validates an x86-64 COFF object or PE64 image, returning #(text rdata data pdata xdata bss) or nil.
+  (def- coff-parse ((b str)) -> any
+    (let ((hoff (coff-header-off b)))
+      (if (fx< hoff 0)
+        nil
+        (let* ((nsec (le b (fx+ hoff 2) 2))
+               (opt-sz (le b (fx+ hoff 16) 2))
+               (sec-off (fx+ (fx+ hoff 20) opt-sz))
+               (hdr-end (fx+ sec-off (fx* nsec 40))))
+          (if (and (fx> nsec 0) (fx<= hdr-end (len b)))
+            (coff-secs-loop b sec-off nsec hdr-end 0 0 0 0 0 0)
+            nil)))))
+
+  ;; True when b is a valid x86-64 COFF object or PE64 image with a non-empty .text section.
+  (def coff-valid-p ((b str)) -> bool
+    (not (null (coff-parse b))))
+
+  ;; Returns #(text rdata data pdata xdata bss) for a valid COFF/PE64 file, or nil.
+  (def coff-breakdown ((b str)) -> any
+    (coff-parse b))
+
+  ;; ===========================================================================
+  ;; Wasm32 validation and section breakdown
+  ;; ===========================================================================
+
+  ;; Decodes an unsigned LEB128 u32 (at most 5 bytes) at i as (value . next-offset), or nil.
+  (def- leb-u32 ((b str) (i i64) (acc i64) (mult i64) (k i64)) -> any
+    (if (or (fx>= i (len b)) (fx>= k 5))
+      nil
+      (let* ((x (at b i))
+             (v (fx+ acc (fx* (fxand x 127) mult))))
+        (if (fx< x 128) (cons v (fx+ i 1)) (leb-u32 b (fx+ i 1) v (fx* mult 128) (fx+ k 1))))))
+
+  ;; True when n Wasm code bodies exactly fill [i, end), each >= 2 bytes and ending with 0x0b.
+  (def- code-bodies-p ((b str) (i i64) (end i64) (n i64)) -> bool
+    (if (fx<= n 0)
+      (fx= i end)
+      (let ((sz (leb-u32 b i 0 1 0)))
+        (and (pairp sz) (fx>= (car sz) 2)
+             (let ((be (fx+ (cdr sz) (car sz))))
+               (and (fx<= be end) (fx= (at b (fx- be 1)) 11) (code-bodies-p b be end (fx- n 1))))))))
+
+  ;; True when byte v is a valid WebAssembly value type (i32..f64, v128, funcref, externref).
+  (def- wasm-valtype-p ((v i64)) -> bool
+    (or (fx= v 127) (fx= v 126) (fx= v 125) (fx= v 124) (fx= v 123) (fx= v 112) (fx= v 111)))
+
+  ;; Validates n consecutive Wasm value type bytes in [i, i + n).
+  (def- valtypes-ok-p ((b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((not (wasm-valtype-p (at b i))) nil)
+      (t (valtypes-ok-p b (fx+ i 1) (fx- n 1)))))
+
+  ;; True when integer idx is present in list xs.
+  (def- int-in-list-p ((idx i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= idx (car xs)) t) (t (int-in-list-p idx (cdr xs)))))
+
+  ;; Validates n Wasm Type section entries (each 0x60 + valid param valtypes + valid result valtypes).
+  ;; Returns (cons t void-type-indices) on exact fit to end, or nil on invalid payload.
+  (def- parse-type-entries ((b str) (i i64) (end i64) (idx i64) (n i64) (void-tys (list i64))) -> any
+    (if (fx<= n 0)
+      (if (fx= i end) (cons t void-tys) nil)
+      (if (or (fx>= i end) (not (fx= (at b i) 96)))
+        nil
+        (let ((np (leb-u32 b (fx+ i 1) 0 1 0)))
+          (if (or (not (pairp np)) (fx> (fx+ (cdr np) (car np)) end)
+                  (not (valtypes-ok-p b (cdr np) (car np))))
+            nil
+            (let ((nr (leb-u32 b (fx+ (cdr np) (car np)) 0 1 0)))
+              (if (or (not (pairp nr)) (fx> (fx+ (cdr nr) (car nr)) end)
+                      (not (valtypes-ok-p b (cdr nr) (car nr))))
+                nil
+                (parse-type-entries b (fx+ (cdr nr) (car nr)) end (fx+ idx 1) (fx- n 1)
+                                    (if (fx= (car nr) 0) (cons idx void-tys) void-tys)))))))))
+
+  ;; Validates n Wasm Tag section entries (each 0x00 + LEB type_idx referencing a void-result func type).
+  ;; Accepts n == 0 (valid empty Tag section vector).
+  (def- tag-entries-p ((b str) (i i64) (end i64) (n i64) (ntypes i64) (void-tys (list i64))) -> bool
+    (if (fx<= n 0)
+      (fx= i end)
+      (if (or (fx>= i end) (not (fx= (at b i) 0)))
+        nil
+        (let ((ti (leb-u32 b (fx+ i 1) 0 1 0)))
+          (and (pairp ti) (fx< (car ti) ntypes) (int-in-list-p (car ti) void-tys) (fx<= (cdr ti) end)
+               (tag-entries-p b (cdr ti) end (fx- n 1) ntypes void-tys))))))
+
+  ;; Verifies n function-section type indices in [i, end) are valid LEB128 values < ntypes.
+  (def- func-types-p ((b str) (i i64) (end i64) (n i64) (ntypes i64)) -> bool
+    (if (fx<= n 0)
+      (fx= i end)
+      (let ((ti (leb-u32 b i 0 1 0)))
+        (and (pairp ti) (fx< (car ti) ntypes) (fx<= (cdr ti) end)
+             (func-types-p b (cdr ti) end (fx- n 1) ntypes)))))
+
+  ;; Maps Wasm section id to canonical Wasm spec order (Tag=13 between Memory=5 and Global=6; DataCount=12 before Code=10).
+  (def- wasm-sec-rank ((id i64)) -> i64
+    (cond
+      ((fx<= id 5) id)
+      ((fx= id 13) 6)
+      ((fx<= id 9) (fx+ id 1))
+      ((fx= id 12) 11)
+      ((fx= id 10) 12)
+      ((fx= id 11) 13)
+      (t 99)))
+
+  ;; Walks Wasm sections from i, validating monotonic order, Type/Tag/Func payloads, and code bodies.
+  (def- wasm-sections ((b str) (i i64) (last-rank i64) (ntypes i64) (void-tys (list i64))
+                       (funcs i64) (bodies i64)) -> bool
+    (if (fx= i (len b))
+      (and (fx> ntypes 0) (fx> bodies 0) (fx= funcs bodies))
+      (let ((sz (leb-u32 b (fx+ i 1) 0 1 0)))
+        (and (fx<= (at b i) 13) (pairp sz)
+             (let* ((id (at b i))
+                    (rk (if (fx= id 0) last-rank (wasm-sec-rank id)))
+                    (ord-ok (or (fx= id 0) (fx> rk last-rank)))
+                    (end (fx+ (car sz) (cdr sz)))
+                    (need-cnt (or (fx= id 1) (fx= id 3) (fx= id 10) (fx= id 13)))
+                    (cnt (if need-cnt (leb-u32 b (cdr sz) 0 1 0) nil))
+                    (tp (if (and (fx= id 1) (pairp cnt) (fx<= (cdr cnt) end) (fx> (car cnt) 0))
+                          (parse-type-entries b (cdr cnt) end 0 (car cnt) nil)
+                          nil)))
+               (and ord-ok (fx<= end (len b))
+                    (or (not need-cnt) (and (pairp cnt) (fx<= (cdr cnt) end)))
+                    (or (not (fx= id 1)) (pairp tp))
+                    (or (not (fx= id 3)) (func-types-p b (cdr cnt) end (car cnt) ntypes))
+                    (or (not (fx= id 13)) (tag-entries-p b (cdr cnt) end (car cnt) ntypes void-tys))
+                    (or (not (fx= id 10)) (code-bodies-p b (cdr cnt) end (car cnt)))
+                    (wasm-sections b end rk
+                                   (if (fx= id 1) (car cnt) ntypes)
+                                   (if (fx= id 1) (cdr tp) void-tys)
+                                   (if (fx= id 3) (car cnt) funcs)
+                                   (if (fx= id 10) (car cnt) bodies))))))))
+
+  ;; True when b is a structurally valid Wasm32 version 1 module with tiled sections and valid code bodies.
+  (def wasm-valid-p ((b str)) -> bool
+    (and (fx>= (len b) 8)
+         (fx= (at b 0) 0) (fx= (at b 1) 97) (fx= (at b 2) 115) (fx= (at b 3) 109)
+         (fx= (le b 4 4) 1)
+         (wasm-sections b 8 0 0 nil 0 -1)))
+
+  ;; Sums Wasm section payload sizes for code (10), data (11), and custom (0) sections.
+  (def- wasm-bk-loop ((b str) (i i64) (code i64) (data i64) (cust i64)) -> (vec i64)
+    (if (fx>= i (len b))
+      (vec code data cust)
+      (let* ((id (at b i))
+             (sz (leb-u32 b (fx+ i 1) 0 1 0))
+             (n (car sz))
+             (end (fx+ (cdr sz) n)))
+        (wasm-bk-loop b end
+                      (if (fx= id 10) (fx+ code n) code)
+                      (if (fx= id 11) (fx+ data n) data)
+                      (if (fx= id 0) (fx+ cust n) cust)))))
+
+  ;; Returns #(code_bytes data_bytes custom_bytes) for a valid Wasm32 module, or nil.
+  (def wasm-breakdown ((b str)) -> any
+    (if (wasm-valid-p b) (wasm-bk-loop b 8 0 0 0) nil))
+
+  ;; ===========================================================================
+  ;; AMBC and target-dispatched output validation
+  ;; ===========================================================================
+
+  ;; Validates an emit output (AlienPic AArch64 AOT object, Wasm32 module, Swift/Kotlin source, or AMBC v1 bytecode).
+  (def emit-valid-p ((id str) (b str)) -> bool
+    (cond
+      ((equal id "app_alienpic_aot") (and (rel-valid-p b) (fx= (le b 18 2) 183)))
+      ((equal id "app_alienpic_wasm") (wasm-valid-p b))
+      ((equal id "app_alienpic_swift")
+       (and (fx>= (len b) 1024) (s/starts-with b "// G") (s/contains b "struct ")))
+      ((equal id "app_alienpic_kotlin")
+       (and (fx>= (len b) 1024) (s/starts-with b "pack") (s/contains b "package ") (s/contains b "fun ")))
+      (t (let ((n (len b)))
+           (and (fx>= n 80) (equal (sub b 0 4) "AMBC")
+                (fx= (le b 4 4) 1) (fx= (le b 8 4) n)
+                (equal (sha256 (sub b 0 (fx- n 32))) (sub b (fx- n 32) n)))))))
+
+  ;; Validates a compile output for target (Wasm32, Mach-O64 with CPU match, COFF/PE64, or ELF64 with target e_machine).
+  (def output-valid-p ((b str) (target str)) -> bool
+    (cond
+      ((s/starts-with target "wasm32") (wasm-valid-p b))
+      ((or (s/contains target "apple") (s/contains target "darwin") (s/contains target "ios"))
+       (and (macho-valid-p b)
+            (fx= (le b 4 4) (if (s/starts-with target "aarch64") 16777228 16777223))))
+      ((s/contains target "windows") (coff-valid-p b))
+      ((not (and (fx>= (len b) 20) (fx= (le b 18 2) (if (s/starts-with target "aarch64") 183 62)))) nil)
+      ((elf-rel-p b) (rel-valid-p b))
+      ((pairp (elf-segments b)) (fx> (seg-sum (elf-segments b) 1 0 0) 0))
+      (t nil)))
+
+  ;; ===========================================================================
+  ;; Single-codec tree-shaking symbol leak audit
+  ;; ===========================================================================
+
+  ;; Positive-control expected exported C symbol for each isolated single-codec object.
+  (def- codec-expected-export ((codec str)) -> str
+    (cond
+      ((equal codec "webp") "pg_webp_dec")
+      ((equal codec "jpeg") "pg_jpeg_dec")
+      ((equal codec "png") "pg_png_dec")
+      ((equal codec "gif") "pg_gif_dec")
+      ((equal codec "yuv") "pg_yuv_conv")
+      (t "")))
+
+  ;; Returns forbidden cross-codec symbol prefixes for each isolated single-codec target.
+  (def- codec-forbidden-prefixes ((codec str)) -> (list str)
+    (cond
+      ((equal codec "webp")
+       (list "pg_jpeg_" "pg_png_" "pg_gif_" "pg_yuv_"
+             "rt_w1r5_png_" "rt_r5_png_" "rt_b_r5_png_" "rt_fbip_r5_png_" "rt_fbip_u8_vec_png_" "rt_b_u8_vec_png_"
+             "rt_w1r5_inflate_" "rt_r5_inflate_" "rt_b_r5_inflate_" "rt_fbip_r5_inflate_"
+             "rt_w1r5_pal8_" "rt_b_r5_pal8_" "rt_fbip_r5_pal8_" "rt_crc32_" "rt_adler32_"
+             "rt_r5_media_ext_" "rt_w1r5_media_ext_" "rt_w1r5_media_row_" "rt_fbip_r5_media_"
+             "rt_w1r5_jpeg_" "rt_b_r5_jpeg_" "rt_w1r5_jprog_" "rt_w1r5_idct8x8" "rt_r5_jdec_" "rt_r5_idct8x8_"
+             "rt_w1r5_fdct" "rt_r5_fdct" "rt_fbip_r5_jpeg_" "rt_fbip_i32_vec_jpeg_" "rt_fbip_i64_vec_jpeg_"
+             "rt_fbip_r5_color_strip420" "rt_w1r5_color_strip420" "rt_w1r5_nv12_"))
+      ((equal codec "jpeg")
+       (list "pg_webp_" "pg_png_" "pg_gif_" "pg_yuv_"
+             "rt_w1r5_png_" "rt_r5_png_" "rt_b_r5_png_" "rt_fbip_r5_png_" "rt_fbip_u8_vec_png_" "rt_b_u8_vec_png_"
+             "rt_w1r5_inflate_" "rt_r5_inflate_" "rt_b_r5_inflate_" "rt_fbip_r5_inflate_"
+             "rt_w1r5_pal8_" "rt_b_r5_pal8_" "rt_fbip_r5_pal8_" "rt_crc32_" "rt_adler32_"
+             "rt_w1r5_vp8" "rt_r5_vp8" "rt_b_r5_vp8" "rt_w1r5_alpha_splice" "rt_fbip_r5_vp8"
+             "rt_fbip_r5_alpha_splice" "rt_fbip_i32_vec_vp8l" "rt_fbip_u8_vec_vp8"
+             "rt_w1r5_adiff" "rt_w1r5_clamp_s8" "rt_w1r5_nv12_"
+             "rt_w1r5_jpeg_enc_" "rt_fbip_r5_jpeg_enc_" "rt_w1r5_jpeg_emit_" "rt_fbip_r5_jpeg_emit_"
+             "rt_w1r5_fdct" "rt_r5_fdct" "rt_fbip_i64_vec_jpeg_"))
+      ((equal codec "png")
+       (list "pg_webp_" "pg_jpeg_" "pg_gif_" "pg_yuv_"
+             "rt_w1r5_vp8" "rt_r5_vp8" "rt_b_r5_vp8" "rt_w1r5_alpha_splice" "rt_fbip_r5_vp8"
+             "rt_fbip_r5_alpha_splice" "rt_fbip_i32_vec_vp8l" "rt_fbip_u8_vec_vp8"
+             "rt_w1r5_adiff" "rt_w1r5_clamp_s8"
+             "rt_w1r5_jpeg_" "rt_b_r5_jpeg_" "rt_w1r5_jprog_" "rt_w1r5_idct8x8" "rt_r5_jdec_" "rt_r5_idct8x8_"
+             "rt_w1r5_fdct" "rt_r5_fdct" "rt_fbip_r5_jpeg_" "rt_fbip_i32_vec_jpeg_" "rt_fbip_i64_vec_jpeg_"
+             "rt_r5_color_" "rt_b_r5_color_" "rt_w1r5_color" "rt_fbip_r5_color_" "rt_w1r5_nv12_"))
+      ((equal codec "gif")
+       (list "pg_webp_" "pg_jpeg_" "pg_png_" "pg_yuv_"
+             "rt_w1r5_png_" "rt_r5_png_" "rt_b_r5_png_" "rt_fbip_r5_png_" "rt_fbip_u8_vec_png_" "rt_b_u8_vec_png_"
+             "rt_w1r5_inflate_" "rt_r5_inflate_" "rt_b_r5_inflate_" "rt_fbip_r5_inflate_"
+             "rt_w1r5_pal8_" "rt_b_r5_pal8_" "rt_fbip_r5_pal8_" "rt_crc32_" "rt_adler32_"
+             "rt_w1r5_vp8" "rt_r5_vp8" "rt_b_r5_vp8" "rt_w1r5_alpha_splice" "rt_fbip_r5_vp8"
+             "rt_fbip_r5_alpha_splice" "rt_fbip_i32_vec_vp8l" "rt_fbip_u8_vec_vp8"
+             "rt_w1r5_adiff" "rt_w1r5_clamp_s8"
+             "rt_w1r5_jpeg_" "rt_b_r5_jpeg_" "rt_w1r5_jprog_" "rt_w1r5_idct8x8" "rt_r5_jdec_" "rt_r5_idct8x8_"
+             "rt_w1r5_fdct" "rt_r5_fdct" "rt_fbip_r5_jpeg_" "rt_fbip_i32_vec_jpeg_" "rt_fbip_i64_vec_jpeg_"
+             "rt_r5_color_" "rt_b_r5_color_" "rt_w1r5_color" "rt_fbip_r5_color_" "rt_w1r5_nv12_"))
+      ((equal codec "yuv")
+       (list "pg_webp_" "pg_jpeg_" "pg_png_" "pg_gif_"
+             "rt_r5_" "rt_w1r5_" "rt_b_r5_" "rt_fbip_r5_" "rt_crc32_" "rt_adler32_"
+             "rt_fbip_u8_vec_png_" "rt_b_u8_vec_png_" "rt_fbip_i32_vec_jpeg_" "rt_fbip_i64_vec_jpeg_"
+             "rt_fbip_i32_vec_vp8l_" "rt_fbip_u8_vec_vp8_"))
+      (t nil)))
+
+  ;; True when sym occurs in syms.
+  (def- has-sym-p ((sym str) (syms (list str))) -> bool
+    (cond
+      ((null syms) nil)
+      ((equal sym (car syms)) t)
+      (t (has-sym-p sym (cdr syms)))))
+
+  ;; True when sym begins with any prefix in pfxs.
+  (def- has-any-prefix-p ((sym str) (pfxs (list str))) -> bool
+    (cond
+      ((null pfxs) nil)
+      ((s/starts-with sym (car pfxs)) t)
+      (t (has-any-prefix-p sym (cdr pfxs)))))
+
+  ;; Filters syms to those forbidden for codec.
+  (def- collect-leak-syms ((syms (list str)) (pfxs (list str)) (acc (list str))) -> (list str)
+    (if (null syms)
+      (reverse acc)
+      (collect-leak-syms (cdr syms) pfxs
+                         (if (has-any-prefix-p (car syms) pfxs) (cons (car syms) acc) acc))))
+
+  ;; Returns forbidden cross-codec symbol names present in syms for codec.
+  (def codec-leak-syms ((codec str) (syms (list str))) -> (list str)
+    (let ((pfxs (codec-forbidden-prefixes codec)))
+      (if (null pfxs)
+        (list (cat "unknown-codec:" codec))
+        (collect-leak-syms syms pfxs nil))))
+
+  ;; Prepends formatted leak messages for one codec onto acc.
+  (def- prepend-leak-msgs ((codec str) (leaks (list str)) (acc (list str))) -> (list str)
+    (if (null leaks)
+      acc
+      (prepend-leak-msgs codec (cdr leaks) (cons (cat codec ": leaked symbol " (car leaks)) acc))))
+
+  ;; Loops over #(codec obj-path) pairs auditing ELF symbol tables for cross-codec leaks.
+  (def- shake-leaks-loop ((pairs (list any)) (cnt i64) (acc (list str))) -> (vec any) (!fs-ro !try)
+    (if (null pairs)
+      (vec cnt (reverse acc))
+      (let* ((pair (car pairs))
+             (codec (at pair 0))
+             (path (at pair 1))
+             (pfxs (codec-forbidden-prefixes codec)))
+        (cond
+          ((null pfxs)
+           (shake-leaks-loop (cdr pairs) (fx+ cnt 1) (cons (cat codec ": unknown codec name") acc)))
+          ((not (sh/file-p path))
+           (shake-leaks-loop (cdr pairs) (fx+ cnt 1) (cons (cat codec ": missing object " path) acc)))
+          (t
+           (let* ((raw (read-file path))
+                  (syms (elf-sym-names-opt raw nil))
+                  (def-syms (elf-sym-names-opt raw t))
+                  (want-exp (codec-expected-export codec)))
+             (cond
+               ((null syms)
+                (shake-leaks-loop (cdr pairs) (fx+ cnt 1)
+                                  (cons (cat codec ": unreadable or empty ELF symtab in " path) acc)))
+               ((and (not (equal want-exp "")) (not (has-sym-p want-exp def-syms)))
+                (shake-leaks-loop (cdr pairs) (fx+ cnt 1)
+                                  (cons (cat codec ": missing defined export " want-exp " in " path) acc)))
+               (t
+                (let ((leaks (collect-leak-syms syms pfxs nil)))
+                  (shake-leaks-loop (cdr pairs) (fx+ cnt (len leaks))
+                                    (prepend-leak-msgs codec leaks acc)))))))))))
+
+  ;; Audits isolated single-codec ELF objects for cross-codec symbol leaks; returns #(leak_count leak_details_list).
+  (def check-codec-shake-leaks ((codec-paths (list any))) -> (vec any) (!fs-ro !try)
+    (shake-leaks-loop codec-paths 0 nil))
+
+  ;; ===========================================================================
+  ;; Source, lib, and tools file-cap invariants
+  ;; ===========================================================================
+
+  ;; Recursively collects #(name lines) for .aln files under dir (skipping symlinks and optional generated src/).
+  (def- scan-aln-locs ((dir str) (skip-gen bool) (acc (list any))) -> (list any) (!fs-ro !try)
+    (if (sh/dir-p dir)
+      (scan-aln-loop (sys-readdir dir) dir skip-gen acc)
+      acc))
+
+  ;; Directory entry loop of scan-aln-locs.
+  (def- scan-aln-loop ((names (list any)) (dir str) (skip-gen bool) (acc (list any))) -> (list any) (!fs-ro !try)
+    (if (null names)
+      acc
+      (let* ((n (car names))
+             (p (cat dir "/" n))
+             (acc1 (cond
+                     ((or (equal n ".") (equal n "..") (sh/symlink-p p)) acc)
+                     ((sh/dir-p p) (scan-aln-locs p skip-gen acc))
+                     ((and (s/ends-with n ".aln") (not (and skip-gen (generated-src-p n))) (sh/file-p p))
+                      (cons (vec n (count-lines (read-file p) 0 0)) acc))
+                     (t acc))))
+        (scan-aln-loop (cdr names) dir skip-gen acc1))))
+
+  ;; Summarizes #(name lines) records into #(total_loc over_cap_count max_loc).
+  (def- summarize-locs ((xs (list any)) (cap i64) (tot i64) (over i64) (mx i64)) -> (vec i64)
+    (if (null xs)
+      (vec tot over mx)
+      (let ((k (at (car xs) 1)))
+        (summarize-locs (cdr xs) cap (fx+ tot k)
+                        (if (fx> k cap) (fx+ over 1) over)
+                        (if (fx> k mx) k mx)))))
+
+  ;; Inserts #(lines name) into a list sorted descending by lines.
+  (def- insert-loc-desc ((x (vec any)) (xs (list any))) -> (list any)
+    (cond
+      ((null xs) (list x))
+      ((fx> (at x 0) (at (car xs) 0)) (cons x xs))
+      (t (cons (car xs) (insert-loc-desc x (cdr xs))))))
+
+  ;; Sorts #(lines name) records descending by line count.
+  (def- sort-loc-desc ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (sort-loc-desc (cdr xs) (insert-loc-desc (car xs) acc))))
+
+  ;; Takes at most n elements from xs.
+  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Collects src/ files within 50 lines of the 3000-line cap as #(lines name).
+  (def- near-cap-recs ((xs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null xs) acc)
+      ((fx>= (at (car xs) 1) 2950) (near-cap-recs (cdr xs) (cons (vec (at (car xs) 1) (at (car xs) 0)) acc)))
+      (t (near-cap-recs (cdr xs) acc))))
+
+  ;; Formats near-cap records as human-readable notes.
+  (def- fmt-near-notes ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (fmt-near-notes (cdr xs)
+                      (cons (cat "src/" (at (car xs) 1) " has " (str (at (car xs) 0)) " lines (cap 3000)") acc))))
+
+  ;; Checks src/ (3000), lib/ (2000), and tools/ (3000) file caps; returns #(src_loc src_over src_max lib_loc lib_over tools_over near_notes).
+  (def check-file-caps ((root str)) -> (vec any) (!fs-ro !try)
+    (let* ((srcs (scan-aln-locs (cat root "/src") t nil))
+           (libs (scan-aln-locs (cat root "/lib") nil nil))
+           (tools (scan-aln-locs (cat root "/tools") nil nil))
+           (ss (summarize-locs srcs 3000 0 0 0))
+           (ls (summarize-locs libs 2000 0 0 0))
+           (ts (summarize-locs tools 3000 0 0 0))
+           (notes (fmt-near-notes (take-n (sort-loc-desc (near-cap-recs srcs nil) nil) 3 nil) nil)))
+      (vec (at ss 0) (at ss 1) (at ss 2) (at ls 0) (at ls 1) (at ts 1) notes)))
+
+  ;; ===========================================================================
+  ;; x86-64 disassembly hygiene check
+  ;; ===========================================================================
+
+  ;; Disassembles each x86-64 ELF executable segment from e_entry; returns #(ok_bool bad_count err_msg).
+  (def- disasm-loop ((objdump-bin str) (paths (list str)) (acc i64)) -> (vec any) (!io !fs-ro !exec !try)
+    (if (null paths)
+      (vec t acc "")
+      (let* ((path (car paths))
+             (b (read-file-or-empty path))
+             (rg (exec-range (elf-segments b) (elf-entry b))))
+        (if (null rg)
+          (vec nil 0 (cat "invariant.disasm_bad: no executable segment holds the entry point of " path))
+          (let* ((r (sh/exec-cmd (list objdump-bin "-D" "-b" "binary" "-m" "i386:x86-64"
+                                       (cat "--start-address=" (str (at rg 0)))
+                                       (cat "--stop-address=" (str (at rg 1))) path)
+                                 ""))
+                 (n (count-sub (at r 1) ":\t" 0 0)))
+            (if (and (fx= (at r 0) 0) (fx>= n 100))
+              (disasm-loop objdump-bin (cdr paths) (fx+ acc (count-sub (at r 1) "(bad)" 0 0)))
+              (vec nil 0 (cat "invariant.disasm_bad: objdump disassembled " (str n) " instructions of " path))))))))
+
+  ;; Counts "(bad)" x86-64 disassembly lines across ELF paths; returns #(ok_bool bad_count err_msg).
+  (def disasm-bad-count ((objdump-bin str) (paths (list str))) -> (vec any) (!io !fs-ro !exec !try)
+    (if (or (not (stringp objdump-bin)) (equal objdump-bin ""))
+      (vec nil 0 "invariant.disasm_bad: objdump binary missing")
+      (disasm-loop objdump-bin paths 0)))
+)

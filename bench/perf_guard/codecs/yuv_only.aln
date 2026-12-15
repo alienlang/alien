@@ -1,0 +1,25 @@
+;;; Isolated YUV-only C-ABI library workload for single-codec tree-shaking guard.
+
+(import result :as res)
+(import media_frame :as mf)
+(import media_yuv :as yuv)
+
+(export-c "pg_yuv_conv" pg-yuv-conv ((b c-bytes) (w i32) (h i32)) -> i32 :on-error -1)
+
+;; Converts a tightly packed NV12 byte buffer of dimensions w x h to RGBA8 and returns output width or -1.
+(def pg-yuv-conv ((b str) (w i64) (h i64)) -> i64
+  (let* ((y-bytes (fx* w h))
+         (cw (fxshr (fx+ w 1) 1))
+         (ch (fxshr (fx+ h 1) 1))
+         (uv-stride (fxshl cw 1))
+         (buf (u8-vec-copy-str (u8-vec-make (len b) 0) 0 b))
+         (p0 (mf/plane-make 0 0 w 1 w h 1))
+         (p1 (mf/plane-make 0 y-bytes uv-stride 2 cw ch 2))
+         (flim (mf/frame-default-limits))
+         (plim (mf/pipeline-default-limits)))
+    (match (mf/frame-make w h 'nv12 (vec buf) (vec p0 p1) flim)
+      ((res/Err _) -1)
+      ((res/Ok fr)
+       (match (yuv/yuv-to-rgba fr (yuv/YuvLibyuvBt601) flim plim)
+         ((res/Ok out) (mf/frame-width out))
+         ((res/Err _) -1))))))

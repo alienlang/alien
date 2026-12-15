@@ -1,0 +1,267 @@
+;;; tools/scripts/perf_guard/selftest.aln -- Pure unit and contract self-tests for Perf-Guard v3.0.
+
+(module perf_guard.selftest
+  (export self-test)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as js)
+  (import perf_guard.catalog :as pgc)
+  (import perf_guard.formats :as pgf)
+  (import perf_guard.measure :as pgm)
+  (import perf_guard.verdict :as pgv)
+  (import perf_guard.report :as pgr)
+
+  ;; Prints one self-test check result and returns updated failure count.
+  (def- st-check ((ok bool) (msg str) (fails i64)) -> i64 !io
+    (if ok
+      (progn (print (cat "  [PASS] " msg)) fails)
+      (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
+
+  ;; Appends n little-endian bytes of v to strbuf b.
+  (def- st-le ((b !strbuf) (v i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) b (st-le (strbuf-push-byte! b (fxand v 255)) (fxshr v 8) (fx- n 1))))
+
+  ;; Appends bytes to a self-test strbuf.
+  (def- st-bytes ((sb !strbuf) (bytes (list any))) -> !strbuf
+    (if (null bytes) sb (st-bytes (strbuf-push-byte! sb (car bytes)) (cdr bytes))))
+
+  ;; Builds a list of n zero bytes.
+  (def- st-zeros ((n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (st-zeros (fx- n 1) (cons 0 acc))))
+
+  ;; Builds a synthetic 80-byte AMBC file with version ver, length n, and SHA-256 trailer.
+  (def- st-ambc ((ver i64) (n i64)) -> str
+    (let ((body (strbuf-to-str (st-bytes (strbuf-push-str! (strbuf-new 64) "AMBC")
+                                         (append (list ver 0 0 0 n 0 0 0) (st-zeros 36 nil))))))
+      (cat body (sha256 body))))
+
+  ;; Builds a synthetic Wasm module with version 1 and the given section bytes.
+  (def- st-wasm ((bytes (list any))) -> str
+    (strbuf-to-str (st-bytes (strbuf-push-str! (strbuf-push-byte! (strbuf-new 64) 0) "asm")
+                             (append (list 1 0 0 0) bytes))))
+
+  ;; Appends 56-byte ELF64 program headers #(type flags filesz memsz).
+  (def- st-phdrs ((b !strbuf) (phs (list any))) -> !strbuf
+    (if (null phs)
+      b
+      (let ((p (car phs)))
+        (st-phdrs (st-le (st-le (st-le (st-le (st-le (st-le b (at p 0) 4) (at p 1) 4) 0 24)
+                                       (at p 2) 8) (at p 3) 8) 0 8)
+                  (cdr phs)))))
+
+  ;; Builds a synthetic ELF64 image with the given program headers.
+  (def- st-elf ((phs (list any))) -> str
+    (strbuf-to-str
+      (st-le (st-phdrs (st-le (st-le (st-le (st-le (st-le (st-le (st-le (st-le (st-le
+               (strbuf-push-str! (strbuf-push-byte! (strbuf-new 256) 127) "ELF")
+               2 1) 1 1) 0 26) 64 8) 0 14) 56 2) (len phs) 2) 0 6) 0 0) phs) 0 1500)))
+
+  ;; Sets e_machine (bytes 18..19) on a synthetic ELF64 image.
+  (def- st-machine ((e str) (m i64)) -> str
+    (cat (sub e 0 18) (strbuf-to-str (st-bytes (strbuf-new 2) (list m 0))) (sub e 20 (len e))))
+
+  ;; PMU, Cachegrind, CPU-list, RESULT, and GC parser tests.
+  (def- test-parse ((f i64)) -> i64 !io
+    (let* ((p4 (pgm/parse-perf-v3
+                 (cat "     1,234,567      instructions:u\n"
+                      "       900,000      cycles:u\n"
+                      "       210,000      branches:u\n"
+                      "         4,500      branch-misses:u\n"
+                      "       0.016636440 seconds time elapsed\n")))
+           (ps (pgm/parse-perf-v3
+                 (cat "     1,000      instructions:u  (45.00%)\n"
+                      "       <not supported> cycles:u\n"
+                      "       0.5 seconds time elapsed\n")))
+           (cg (pgm/parse-cachegrind
+                 (cat "==99== I   refs:      14,700,123\n"
+                      "==99== D1  misses:        16,627  (10,000 rd + 6,627 wr)\n"))))
+      (->> f
+        (st-check (and (fx= (at p4 0) 1234567) (fx= (at p4 1) 900000) (fx= (at p4 2) 210000)
+                       (fx= (at p4 3) 4500) (fx= (at p4 4) 16636))
+                  "parse-perf-v3: 4 PMU counters + elapsed_us")
+        (st-check (and (fx= (at ps 0) -1) (fx= (at ps 1) -1) (fx= (at ps 4) 500000))
+                  "parse-perf-v3: scaled or unsupported counters rejected")
+        (st-check (and (fx= (at cg 0) 14700123) (fx= (at cg 1) 16627))
+                  "parse-cachegrind: I refs and D1 misses")
+        (st-check (and (fx= (pgm/result-field "RESULT x median_us=4230 verify=OK" "median_us") 4230)
+                       (fx= (pgm/result-field "RESULT x not_median_us=1 verify=OK" "median_us") -1)
+                       (pgm/verified-p "RESULT x median_us=1 verify=OK")
+                       (not (pgm/verified-p "diag verify=OK\nRESULT x verify=FAIL")))
+                  "RESULT field and verify=OK parsing")
+        (st-check (and (fx= (pgm/gc-field "GC_COLLECTIONS=9 PEAK_LIVE=280 ALLOC_BYTES=28042760" "ALLOC_BYTES") 28042760)
+                       (fx= (pgm/gc-field "GC_COLLECTIONS=9 ALLOC_BYTES=1 ALLOC_BYTES=2" "ALLOC_BYTES") -1))
+                  "GC statistics field parsing")
+        (st-check (and (equal (pgm/parse-cpu-list "2-4,7,9\n") (list 2 3 4 7 9))
+                       (pgm/cpu-syntax-p "4,6,8-11" 0) (not (pgm/cpu-syntax-p "4-2" 0)))
+                  "CPU list syntax and parsing")
+        (st-check (s/contains (pgm/host-id-from "aarch64" "CPU implementer : 0x41\nCPU part : 0xd40\nFeatures : asimd aes sha2\n")
+                              "impl=0x41 part=0xd40")
+                  "host-id-from handles AArch64 implementer/part/features"))))
+
+  ;; Binary format, path, ELF/Wasm/AMBC, and codec leak checks.
+  (def- test-formats ((f i64)) -> i64 !io
+    (let* ((ok (st-elf (list (vec 1 5 1000 1000) (vec 1 6 200 900) (vec 1685382481 6 0 0))))
+           (bad (st-elf (list (vec 1 7 10 10) (vec 1685382481 7 0 0) (vec 3 4 0 0))))
+           (bd (pgf/elf-breakdown ok))
+           (wb (pgf/wasm-breakdown (st-wasm (list 0 3 1 97 0 1 4 1 96 0 0 3 2 1 0 10 4 1 2 0 11 11 2 0 0))))
+           (wb-notype (pgf/wasm-breakdown (st-wasm (list 3 2 1 0 10 4 1 2 0 11)))))
+      (->> f
+        (st-check (and (equal (pgf/out-path "/w" "b" "obj" "wasm32-web") "/w/b.wasm")
+                       (equal (pgf/out-path "/w" "w" "obj" "wasm32-wasi") "/w/w.wasm")
+                       (equal (pgf/out-path "/w" "p" "obj" "x86-64-pc-windows-msvc") "/w/p.obj")
+                       (equal (pgf/out-path "/w" "e" "elf" "x86-64-linux") "/w/e.elf"))
+                  "out-path handles wasm32-web, wasm32-wasi, win64 COFF, and ELF")
+        (st-check (and (not (null bd)) (fx= (at bd 0) 1000) (fx= (at bd 2) 200)
+                       (fx= (at bd 3) 700) (fx= (at bd 5) 1))
+                  "ELF 4-bucket breakdown + dirty_pages")
+        (st-check (and (fx= (pgf/seg-violations (pgf/elf-segments ok) 1 0) 0)
+                       (fx= (pgf/seg-violations (pgf/elf-segments bad) 1 0) 1)
+                       (fx= (pgf/seg-violations (pgf/elf-segments bad) 2 0) 1)
+                       (fx= (pgf/seg-violations (pgf/elf-segments bad) 3 0) 1))
+                  "ELF W+X, exec-stack, and dynamic hygiene violations")
+        (st-check (and (pgf/output-valid-p (st-machine (st-elf (list (vec 1 5 64 64))) 62) "x86-64-linux")
+                       (not (pgf/output-valid-p (st-machine (st-elf (list (vec 1 5 64 64))) 62) "aarch64-linux"))
+                       (not (pgf/macho-valid-p "not a macho"))
+                       (not (pgf/coff-valid-p "not a coff")))
+                  "output-valid-p machine dispatch and Mach-O/COFF rejection of garbage")
+        (st-check (and (not (null wb)) (null wb-notype) (fx= (at wb 0) 4) (fx= (at wb 1) 2) (fx= (at wb 2) 3)
+                       (pgf/emit-valid-p "app_alienpic_ambc" (st-ambc 1 80))
+                       (not (pgf/emit-valid-p "app_alienpic_ambc" (st-ambc 2 80))))
+                  "Wasm32 code/data/custom breakdown, Type-section check, and AMBC SHA-256 validation")
+        (st-check (and (null (pgf/codec-leak-syms "webp" (list "pg_webp_dec" "rt_w1r5_vp8_ext")))
+                       (pairp (pgf/codec-leak-syms "webp" (list "pg_webp_dec" "rt_w1r5_png_core"))))
+                  "codec-leak-syms catches WebP->PNG cross-codec leak"))))
+
+  ;; Schema v3 validation, two-gate verdict, abs_limit_bytes, strict checks, and ratcheting.
+  (def- test-verdict ((f i64)) -> i64 !io
+    (let* ((b0 (map "schema" "alien-perf-guard/v3" "notes" (vec "n")
+                    "tolerance_bp" (map "size" 200 "compile_insns" 500 "runtime_insns" 300 "cachegrind" 300 "wall" 1000)
+                    "ratchet_floor_bp" (map "size" 0 "compile_insns" 25 "runtime_insns" 25)
+                    "abs_limit_bytes" (map "size.codec_webp_only_a64.bytes" 4096)
+                    "workloads" (make-map) "debts" (vec) "raises" (vec) "goals" (make-map)
+                    "sizes" (map "size.codec_webp_only_a64.bytes" 526688 "invariant.codec_shake_leaks" 0)
+                    "profiles" (vec (map "host" "h1"
+                                         "metrics" (map "compile.hello_o1_x64.insns" 100000
+                                                        "runtime.copy_concat.cg_d1m" 150000
+                                                        "runtime.awfy_sieve.median_us" 10000)))))
+           (t1 (pgv/emit-budgets b0))
+           (d (pgv/budgets-from-text "mem" t1 (pgc/all-size-ids) (pgc/all-host-ids)))
+           (bad-tol (pgv/validate-budgets (put b0 "tolerance_bp" (map "size" 500)) (pgc/all-size-ids) (pgc/all-host-ids)))
+           (bad-key (pgv/validate-budgets (put b0 "bogus_top" 1) (pgc/all-size-ids) (pgc/all-host-ids)))
+           (prof (pgv/profile-metrics d "h1"))
+           (opts (map "perf-ok" t "quiet-ok" t "baseline" (map "compile.hello_o1_x64.insns" 100000)
+                      "once-wall-ids" (list "compile.stage2_self.wall_us") "warn-only-wall-ids" nil))
+           (r-codec (pgv/make-row d prof "size.codec_webp_only_a64.bytes" (list 534788) opts))
+           (r-g1 (pgv/make-row d prof "compile.hello_o1_x64.insns" (list 101500) opts))
+           (r-cg (pgv/make-row d prof "runtime.copy_concat.cg_d1m" (list 300000) opts))
+           (r-wall (pgv/make-row d prof "runtime.awfy_sieve.median_us" (list 13000 13000 13000) opts))
+           (r-cyc1 (pgv/verdict-at "cycles" 150000 100000 108000 100 t t nil 1))
+           (r-cyc3 (pgv/verdict-at "cycles" 150000 100000 108000 100 t t nil 3))
+           (r-cyc1-imp (pgv/verdict-at "cycles" 80000 100000 108000 100 t t nil 1))
+           (r-mem-r (pgv/ratchet (put d "profiles" (vec (map "host" "h1" "metrics" (map "mem.rss_arena_stream.peak_hwm_kb" 2000))))
+                                 "h1" (list (vec "mem.rss_arena_stream.peak_hwm_kb" "mem" 1500 2000 4048 "IMPROVED" -2500 1)) 1))
+           (r-info (pgv/make-row d prof "compile.stage2_self.wall_us" (list 99999) opts))
+           (r-live (pgv/make-row d (put prof "mem.hot_json.peak_live_bytes" 100000) "mem.hot_json.peak_live_bytes" (list 110000) opts)))
+      (->> f
+        (st-check (and (not (has d "error")) (equal (pgv/emit-budgets d) t1))
+                  "schema v3 emit/decode round trip")
+        (st-check (and (pairp bad-tol) (pairp bad-key))
+                  "schema v3 rejects widened tolerance_bp ceiling and unknown top-level keys")
+        (st-check (equal (at r-codec 5) "FAIL")
+                  "abs_limit_bytes catches +8.1 KB single-codec leak inside 2% percentage tolerance")
+        (st-check (equal (at r-g1 5) "FAIL")
+                  "Gate 1 --baseline fails +1.5% compile jump even under +5% cumulative budget")
+        (st-check (fx= (pgv/gate1-limit d "size.hello_o1_x64.rodata" "size" 0 t) 0)
+                  "Gate 1 treats zero size baseline as active limit 0")
+        (st-check (equal (at r-cg 5) "FAIL")
+                  "cachegrind D1 miss spike fails cleanly")
+        (st-check (equal (at r-wall 5) "FAIL")
+                  "quiet-core 3-rep wall > +25% fails even when perf is on")
+        (st-check (and (equal r-cyc1 "WARN") (equal r-cyc3 "FAIL") (equal r-cyc1-imp "PASS") (pairp (at r-mem-r 1)))
+                  "cycles n=1 warns/never IMPROVED, n=3 quiet fails, and deterministic mem n=1 ratchets")
+        (st-check (and (equal (at r-info 5) "INFO") (equal (at r-live 1) "mem") (equal (at r-live 5) "FAIL"))
+                  "once-wall-p classifies as INFO while mem.*.peak_live_bytes stays budgeted in mem")
+        (st-check (and (pairp (pgv/check-orphans t "" nil nil d prof (make-map) nil))
+                       (pairp (pgv/strict-check t nil nil t t prof (list (vec "size.x.bytes" "size" 1 -1 -1 "NEW" 0 1)) nil nil)))
+                  "check-orphans runs on sizes without perf and strict-new rejects NEW rows")
+        (st-check (and (equal (pgr/fmt-ratio-2 206 100) "2.06x over")
+                       (equal (pgr/fmt-ratio-2 90 100) "at/under goal")
+                       (equal (pgr/unit-of "runtime.leaf_cabi.alien_insns") " insns")
+                       (equal (pgr/unit-of "runtime.leaf_cabi.add1_ps") " ps/call"))
+                  "report fractional goal formatting and leaf_cabi units"))))
+
+  ;; Budget-diff tampering gate and baseline loader checks using temp files.
+  (def- test-budget-diff ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((td (sh/mktemp-dir "pg-st-diff-"))
+           (fb (cat td "/base.json"))
+           (fh (cat td "/head.json"))
+           (fe (cat td "/err_rep.json"))
+           (b0 (map "schema" "alien-perf-guard/v3" "notes" (vec) "tolerance_bp" (map "size" 200)
+                    "ratchet_floor_bp" (map "size" 0) "abs_limit_bytes" (make-map) "workloads" (make-map)
+                    "debts" (vec) "raises" (vec) "goals" (make-map)
+                    "sizes" (map "size.hello_o1_x64.bytes" 100000)
+                    "profiles" (vec (map "host" "h1" "metrics" (map "compile.hello_o1_x64.insns" 100000)))))
+           (_w0 (sh/write-atomic fb (pgv/emit-budgets b0) nil))
+           (_w1 (sh/write-atomic fh (pgv/emit-budgets (put b0 "sizes" (map "size.hello_o1_x64.bytes" 105000))) nil))
+           (e-raise (pgv/check-budget-diff-files fb fh "normal commit"))
+           (e-blanket (pgv/check-budget-diff-files fb fh "Perf-Budget-Waiver: blanket bypass attempt"))
+           (e-wrong-val (pgv/check-budget-diff-files fb fh "Perf-Budget-Raise: size.hello_o1_x64.bytes 100000->101000 tiny"))
+           (e-waive (pgv/check-budget-diff-files fb fh "Perf-Budget-Raise: size.hello_o1_x64.bytes 100000->105000 test"))
+           (_w2 (sh/write-atomic fh (pgv/emit-budgets (put b0 "sizes" (make-map))) nil))
+           (e-del (pgv/check-budget-diff-files fb fh "Perf-Budget-Raise: size.hello_o1_x64.bytes 100000->0 bad"))
+           (_w3 (sh/write-atomic fh (pgv/emit-budgets (put b0 "profiles" (vec (map "host" "h1" "metrics" (make-map))))) nil))
+           (e-emp (pgv/check-budget-diff-files fb fh "normal commit"))
+           (_w4 (sh/write-atomic fh (pgv/emit-budgets (put b0 "ratchet_floor_bp" (map "size" 2500))) nil))
+           (e-flr (pgv/check-budget-diff-files fb fh "normal commit"))
+           (_w5 (sh/write-atomic fh (pgv/emit-budgets (put b0 "profiles" (vec (map "host" "h2" "metrics" (map "compile.hello_o1_x64.insns" 100000))))) nil))
+           (e-ren-ok (pgv/check-budget-diff-files fb fh "Perf-Profile-Rename: h1 -> h2 :: extended host-id"))
+           (pa (map "host" "a" "metrics" (map "compile.hello_o1_x64.insns" 100000)))
+           (pb (map "host" "b" "metrics" (map "compile.hello_o1_x64.insns" 100000)))
+           (_w6 (sh/write-atomic fb (pgv/emit-budgets (put b0 "profiles" (vec pa pb))) nil))
+           (_w7 (sh/write-atomic fh (pgv/emit-budgets (put b0 "profiles" (vec pb))) nil))
+           (e-ren-ab (pgv/check-budget-diff-files fb fh "Perf-Profile-Rename: a -> b :: collide"))
+           (_w8 (sh/write-atomic fb (pgv/emit-budgets (put b0 "profiles" (vec pb pa))) nil))
+           (e-ren-ba (pgv/check-budget-diff-files fb fh "Perf-Profile-Rename: a -> b :: collide"))
+           (e-file-ref (pgv/check-budget-diff fb fh "normal commit"))
+           (_we (sh/write-atomic fe "{\"schema\":\"alien-perf-guard-report/v2\",\"status\":\"ERROR\",\"rows\":[]}\n" nil))
+           (b-err (pgv/load-baseline-map fe))
+           (_wn (sh/write-atomic fe "{\"schema\":\"alien-perf-guard-report/v2\",\"status\":\"PASS\",\"rows\":[{\"id\":\"size.hello_o1_x64.bytes\",\"value\":-1}]}\n" nil))
+           (b-neg (pgv/load-baseline-map fe))
+           (p-dup (pgm/parse-perf-v3 "100 cpu_core/instructions/u\n200 cpu_core/instructions/u\n"))
+           (p-hyb (pgm/parse-perf-v3 "100 cpu_core/instructions/u\n200 cpu_atom/instructions/u\n"))
+           (cfg2 (map "perf" nil "perf-full" nil "cpus" (list 1 2) "phys-cpus" (list 1 2)
+                      "compiles" nil "devloop-runs" nil "stage2" nil "leaf-bin" nil
+                      "lib-trim-bin" nil "lib-rss-bin" nil "valgrind-bin" nil "cg-runs" nil
+                      "runs" (pgc/runtime-catalog) "rss-runs" (pgc/rss-runs)))
+           (exp2 (pgc/expected-metrics cfg2))
+           (_rm (sh/rm-rf td)))
+      (->> f
+        (st-check (pairp e-raise) "check-budget-diff rejects unapproved +5% budget raise")
+        (st-check (pairp e-blanket) "check-budget-diff rejects blanket Perf-Budget-Waiver")
+        (st-check (pairp e-wrong-val) "check-budget-diff rejects mismatched old->new raise value")
+        (st-check (null e-waive) "check-budget-diff accepts exact Perf-Budget-Raise old->new trailer")
+        (st-check (pairp e-del) "check-budget-diff rejects deletion under Perf-Budget-Raise")
+        (st-check (pairp e-emp) "check-budget-diff rejects emptied host profile")
+        (st-check (pairp e-flr) "check-budget-diff rejects raised ratchet_floor_bp")
+        (st-check (null e-ren-ok) "check-budget-diff accepts Perf-Profile-Rename with non-increasing metrics")
+        (st-check (and (pairp e-ren-ab) (pairp e-ren-ba))
+                  "check-budget-diff rejects Perf-Profile-Rename colliding with unchanged profile regardless of order")
+        (st-check (and (pairp e-file-ref) (s/starts-with (car e-file-ref) "HARNESS: "))
+                  "check-budget-diff requires a real Git commit ref and rejects checkout file shadowing")
+        (st-check (and (has b-err "error") (has b-neg "error"))
+                  "load-baseline-map rejects ERROR, empty, and negative-value baseline reports")
+        (st-check (and (fx= (at p-dup 0) -1) (fx= (at p-hyb 0) 300))
+                  "parse-perf-v3 sums distinct hybrid PMU units and rejects duplicate units")
+        (st-check (and (not (pgc/member-str "runtime.acr_ring_mw.median_us" exp2))
+                       (not (pgc/member-str "mem.rss_acr_churn.peak_hwm_kb" exp2)))
+                  "expected-metrics excludes 4-worker ACR workloads on < 4 physical cores"))))
+
+  ;; Runs all self-test suites and returns total failure count.
+  (def self-test () -> i64 (!io !fs-ro !fs !exec !try)
+    (let ((f (test-budget-diff (test-verdict (test-formats (test-parse 0))))))
+      (print (if (fx= f 0)
+               "check_perf_guard self-test: ALL PASSED"
+               (cat "check_perf_guard self-test: " (str f) " FAILED")))
+      f))
+)

@@ -1,0 +1,27 @@
+;;; bench/perf_guard/lib_trim_mod.aln -- Fast standalone --lib module for quick-tier 48 MiB trim RSS guard.
+
+;; Touches and hashes every 4 KiB page of a 24 MiB buffer so all pages fault in and cannot be DCE'd.
+(def- touch-pages! ((v !u8-vec) (off i64) (n i64) (seed i64) (acc i64)) -> i64
+  (if (fx>= off n)
+    acc
+    (let* ((b (fxand (fx+ (fxshr off 12) seed) 255))
+           ((v1 !u8-vec) (u8-vec-set v off b))
+           (rd (u8-vec-ref v1 off)))
+      (touch-pages! v1 (fx+ off 4096) n seed (fxmod (fx+ (fx* acc 131) (fx+ 1 rd)) 2147483647)))))
+
+;; Allocates and touches 48 MiB (4 x 8 MiB pool-eligible + 1 x 16 MiB) of transient u8-vec memory.
+(def pg-transient-48m () -> i64
+  (let* ((s8 8388608)
+         (s16 16777216)
+         ((v1 !u8-vec) (u8-vec-make s8 65))
+         ((v2 !u8-vec) (u8-vec-make s8 66))
+         ((v3 !u8-vec) (u8-vec-make s8 67))
+         ((v4 !u8-vec) (u8-vec-make s8 68))
+         ((v5 !u8-vec) (u8-vec-make s16 69))
+         (h1 (touch-pages! v1 0 s8 13 7))
+         (h2 (touch-pages! v2 0 s8 19 h1))
+         (h3 (touch-pages! v3 0 s8 23 h2))
+         (h4 (touch-pages! v4 0 s8 29 h3)))
+    (touch-pages! v5 0 s16 31 h4)))
+
+(export-c "pg_transient_48m" pg-transient-48m () -> i64)
