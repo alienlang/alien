@@ -518,7 +518,7 @@
 
   ;; Intersect `cur` with every clip in `b0`-sorted `cs[k, nc)` containing `box-idx`, stopping as soon as `b0 > box-idx`.
   (def clip-for-box-sorted ((cs (vec PaintClip)) (k i64) (nc i64) (box-idx i64) (q i64) (scroll i64) (cur r/ClipRect)) -> r/ClipRect
-    (if (fx>= k nc)
+    (if (or (fx< k 0) (fx>= k nc) (fx>= k (len cs)))
       cur
       (let ((c (at cs k)))
         (cond
@@ -562,10 +562,10 @@
 
   ;; Compute CSS-px scrollbar thumb rect `(x, y, w, h)` along the right inner edge of a scroll container.
   (def clip-scrollbar-rect ((c PaintClip)) -> (tuple i64 i64 i64 i64)
-    (let* ((h (paintclip-h c))
-           (ch (ws/imax h (paintclip-content-h c)))
+    (let* ((h (ws/clampi (paintclip-h c) 0 10000000))
+           (ch (ws/imax 1 (ws/imax h (ws/clampi (paintclip-content-h c) 0 10000000))))
            (track-h (ws/imax 8 (fx- h 4)))
-           (thumb-h (ws/clampi (fx/ (fx* track-h h) ch) 12 track-h)))
+           (thumb-h (if (fx<= h 0) 8 (ws/clampi (fx/ (fx* track-h h) ch) 12 track-h))))
       (vec (fx- (fx+ (paintclip-x c) (paintclip-w c)) 5) (fx+ (paintclip-y c) 2) 3 thumb-h)))
 
   ;; True when any overflow clip in `cs[k, nc)` renders a scrollbar overlapping CSS rows `[s0, s1)`.
@@ -593,7 +593,8 @@
 
   ;; Remap overflow `PaintClip` ranges through visible-box prefix table `pf`, returning nil if any scrollbar overlaps `[s0, s1)`.
   (def view-remap-clips-if-safe ((cs (vec PaintClip)) (n i64) (pf i64-vec) (s0 i64) (s1 i64)) -> (? (vec PaintClip))
-    (let ((nc (len cs)))
-      (if (view-has-vis-sb? cs 0 nc s0 s1)
-        nil
-        (apply vec (reverse (view-remap-clips cs 0 nc n pf nil)))))))
+    (let ((nc (len cs)) (plen (i64-vec-len pf)))
+      (cond
+        ((view-has-vis-sb? cs 0 nc s0 s1) nil)
+        ((fx<= plen 0) (vec))
+        (t (apply vec (reverse (view-remap-clips cs 0 nc (ws/clampi n 0 (fx- plen 1)) pf nil))))))))
