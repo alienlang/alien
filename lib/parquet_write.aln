@@ -107,14 +107,17 @@
       ((Fixed _w x) (at x i))
       (_ "")))
 
-  ;; 4x-unrolled dense PLAIN INT32 writer into !strbuf (zero per-row validity check).
+  ;; 4x-unrolled dense PLAIN INT32 writer into !strbuf packing pairs into strbuf-push-u64! (2x fewer strbuf calls,
+  ;; raw untagged u64 loads -> zero BigInt boxing).
   (def- write-i32s-dense ((xs i64-vec) (i i64) (stop4 i64) (stop i64) (b !strbuf)) -> !strbuf
     (cond
       ((fx< i stop4)
-       (let* (((b1 !strbuf) (strbuf-push-u32! b (i64-vec-ref xs i)))
-              ((b2 !strbuf) (strbuf-push-u32! b1 (i64-vec-ref xs (fx+ i 1))))
-              ((b3 !strbuf) (strbuf-push-u32! b2 (i64-vec-ref xs (fx+ i 2)))))
-         (write-i32s-dense xs (fx+ i 4) stop4 stop (strbuf-push-u32! b3 (i64-vec-ref xs (fx+ i 3))))))
+       (let* ((p0 (u64-or (u64-and (u64 (i64-vec-ref xs i)) 4294967295)
+                          (u64-shl (u64 (i64-vec-ref xs (fx+ i 1))) 32)))
+              (p1 (u64-or (u64-and (u64 (i64-vec-ref xs (fx+ i 2))) 4294967295)
+                          (u64-shl (u64 (i64-vec-ref xs (fx+ i 3))) 32)))
+              ((b1 !strbuf) (strbuf-push-u64! b (u64->i64 p0))))
+         (write-i32s-dense xs (fx+ i 4) stop4 stop (strbuf-push-u64! b1 (u64->i64 p1)))))
       ((fx< i stop) (write-i32s-dense xs (fx+ i 1) stop4 stop (strbuf-push-u32! b (i64-vec-ref xs i))))
       (t b)))
 
@@ -475,19 +478,112 @@
   ;; Sums the byte lengths of a list of strings.
   (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
 
-  ;; Encodes all row groups of at most per rows each.
+  ;; Position-independent encoded chunk produced in parallel before assigning file offsets.
+  (struct ParChunk (hdr str) (body str) (raw i64) (cnt i64) (phys i64) (name str) (stats tc/Compact))
+
+  ;; One parallel write task: column index, NaN-free flag, and row slice [lo, hi).
+  (struct WriteTask (ci i64) (nf bool) (lo i64) (hi i64))
+
+  ;; Encodes one position-independent chunk (page body + compression + page header + min/max stats).
+  (def- encode-par-chunk ((c WColumn) (nf bool) (lo i64) (hi i64) (codec i64) (tab f64-vec)) -> (r/Result ParChunk str)
+    (match (page-body c nf lo hi tab)
+      ((r/Err e) (r/Err e))
+      ((r/Ok body)
+       (match (pack body codec)
+         ((r/Err e) (r/Err e))
+         ((r/Ok z)
+          (let* ((cnt (fx- hi lo))
+                 (dph (fields (list (cons 1 (i32f cnt)) (cons 2 (i32f 0)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map)))
+                 (ph (tc/encode (fields (list (cons 1 (i32f 0)) (cons 2 (i32f (len body))) (cons 3 (i32f (len z))) (cons 5 dph)) (map)))))
+            (match ph
+              ((r/Err e) (r/Err e))
+              ((r/Ok h)
+               (if (fx> (fx+ (len h) (len z)) (w/string-limit)) (r/Err (w/string-limit-error))
+                 (r/Ok (make-parchunk h z (fx+ (len h) (len body)) cnt (physical (wcolumn-data c))
+                                      (wcolumn-name c) (chunk-stats c nf lo hi tab))))))))))))
+
+  ;; Appends WriteTask descriptors for one row group [lo, hi) across all columns.
+  (def- push-rg-tasks ((ci i64) (nc i64) (nfs (vec bool)) (lo i64) (hi i64) (acc (list WriteTask))) -> (list WriteTask)
+    (if (fx>= ci nc) acc (push-rg-tasks (fx+ ci 1) nc nfs lo hi (cons (make-writetask ci (at nfs ci) lo hi) acc))))
+
+  ;; Builds the flat ordered list of WriteTask descriptors for all row groups.
+  (def- build-write-tasks ((lo i64) (n i64) (per i64) (nc i64) (nfs (vec bool)) (acc (list WriteTask))) -> (list WriteTask)
+    (if (and (fx>= lo n) (pairp acc)) (reverse acc)
+      (let ((hi (if (fx> (fx+ lo per) n) n (fx+ lo per))))
+        (build-write-tasks hi n per nc nfs (push-rg-tasks 0 nc nfs lo hi acc)))))
+
+  ;; Materializes sequential offsets and ColumnChunk/RowGroup Thrift metadata from parallel ParChunk results.
+  (def- assemble-par-rg ((rs (vec (r/Result ParChunk str))) (idx i64) (stop i64) (codec i64) (off i64)
+                         (parts (list str)) (metas (list tc/Compact)) (raw i64)) -> (r/Result GroupOut str)
+    (if (fx>= idx stop) (r/Ok (make-groupout (reverse parts) (reverse metas) raw))
+      (match (at rs idx)
+        ((r/Err e) (r/Err e))
+        ((r/Ok pc)
+         (let* ((h (parchunk-hdr pc)) (z (parchunk-body pc)) (csize (fx+ (len h) (len z)))
+                (meta (fields (list (cons 1 (i32f (parchunk-phys pc)))
+                                    (cons 2 (tc/Seq 9 5 (list (i32f 0) (i32f 3))))
+                                    (cons 3 (tc/Seq 9 8 (list (tc/Binary (parchunk-name pc)))))
+                                    (cons 4 (i32f codec)) (cons 5 (i64f (parchunk-cnt pc)))
+                                    (cons 6 (i64f (parchunk-raw pc))) (cons 7 (i64f csize))
+                                    (cons 9 (i64f off)) (cons 12 (parchunk-stats pc)))
+                              (map))))
+           (assemble-par-rg rs (fx+ idx 1) stop codec (fx+ off csize) (cons z (cons h parts))
+                            (cons (fields (list (cons 2 (i64f off)) (cons 3 meta)) (map)) metas)
+                            (fx+ raw (parchunk-raw pc))))))))
+
+  ;; Walks parallel ParChunk results group-by-group into exact bit-identical file parts and RowGroup metadata.
+  (def- assemble-par-groups ((rs (vec (r/Result ParChunk str))) (g i64) (ng i64) (nc i64) (codec i64) (off i64)
+                             (parts (list str)) (gs (list tc/Compact))) -> (r/Result (pair (list str) (list tc/Compact)) str)
+    (if (fx>= g ng) (r/Ok (cons (reverse parts) (reverse gs)))
+      (let ((base (fx* g nc)))
+        (match (assemble-par-rg rs base (fx+ base nc) codec off nil nil 0)
+          ((r/Err e) (r/Err e))
+          ((r/Ok x)
+           (let ((size (total-len (groupout-parts x) 0)))
+             (match (at rs base)
+               ((r/Err e) (r/Err e))
+               ((r/Ok pc0)
+                (assemble-par-groups rs (fx+ g 1) ng nc codec (fx+ off size) (rev-prepend (groupout-parts x) parts)
+                                     (cons (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x)))
+                                                         (cons 2 (i64f (groupout-raw x)))
+                                                         (cons 3 (i64f (parchunk-cnt pc0)))
+                                                         (cons 5 (i64f off)) (cons 6 (i64f size)))
+                                                   (map))
+                                           gs))))))))))
+
+  ;; Encodes all row groups of at most per rows each, using pmap-vec across chunks when parallel encoding pays off.
+  ;; Rejects impossible chunk counts (> 1,500,000, which always exceed the 64 MiB string limit at >= 51 B/chunk)
+  ;; before materializing the parallel task vector so apply vec never hits the 33,554,432 vector cap.
   (def- groups ((cs (list WColumn)) (nfs (list bool)) (lo i64) (n i64) (per i64) (codec i64) (off i64) (tab f64-vec)
                 (parts (list str)) (gs (list tc/Compact))) -> (r/Result (pair (list str) (list tc/Compact)) str)
+    (let* ((nc (len cs))
+           (ng (if (fx= n 0) 1 (fx+ (fx/ (fx- n 1) per) 1))))
+      (cond
+        ((fx> nc (fx/ 1500000 ng)) (r/Err (w/string-limit-error)))
+        ((and (fx= lo 0) (null gs) (or (fx>= ng 4) (fx>= (fx* nc ng) 4))
+              (or (and (not (fx= codec 0)) (fx>= (fx* n nc) 65536)) (fx>= n 262144) (fx>= (fx* n nc) 262144)))
+         (let* ((cv (apply vec cs)) (nfv (apply vec nfs))
+                (tasks (apply vec (build-write-tasks 0 n per nc nfv nil)))
+                (rs (pmap-vec (lambda ((tk WriteTask)) -> (r/Result ParChunk str)
+                                (encode-par-chunk (at cv (writetask-ci tk)) (writetask-nf tk)
+                                                  (writetask-lo tk) (writetask-hi tk) codec tab))
+                              tasks)))
+           (assemble-par-groups rs 0 ng nc codec off nil nil)))
+        (t (groups-seq cs nfs lo n per codec off tab parts gs)))))
+
+  ;; Sequential fallback encoder for small writes (< 4 chunks or tiny uncompressed tables).
+  (def- groups-seq ((cs (list WColumn)) (nfs (list bool)) (lo i64) (n i64) (per i64) (codec i64) (off i64) (tab f64-vec)
+                    (parts (list str)) (gs (list tc/Compact))) -> (r/Result (pair (list str) (list tc/Compact)) str)
     (if (and (fx>= lo n) (or (fx> n 0) (not (null gs)))) (r/Ok (cons (reverse parts) (reverse gs)))
       (let ((hi (if (fx> (fx+ lo per) n) n (fx+ lo per))))
         (match (group-chunks cs nfs lo hi codec off tab nil nil 0)
           ((r/Err e) (r/Err e))
           ((r/Ok x) (let ((size (total-len (groupout-parts x) 0)))
-                      (groups cs nfs hi n per codec (fx+ off size) tab (rev-prepend (groupout-parts x) parts)
-                              (cons (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x))) (cons 2 (i64f (groupout-raw x)))
-                                                  (cons 3 (i64f (fx- hi lo))) (cons 5 (i64f off)) (cons 6 (i64f size)))
-                                            (map))
-                                    gs))))))))
+                      (groups-seq cs nfs hi n per codec (fx+ off size) tab (rev-prepend (groupout-parts x) parts)
+                                  (cons (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x))) (cons 2 (i64f (groupout-raw x)))
+                                                      (cons 3 (i64f (fx- hi lo))) (cons 5 (i64f off)) (cons 6 (i64f size)))
+                                                (map))
+                                        gs))))))))
 
   ;; One leaf schema element.
   (def- element ((c WColumn)) -> tc/Compact
@@ -513,15 +609,24 @@
   (def- widths-ok? ((xs (vec str)) (v (? (vec bool))) (wd i64) (i i64)) -> bool
     (or (fx= i (len xs)) (and (or (not (valid? v i)) (fx= (len (at xs i)) wd)) (widths-ok? xs v wd (fx+ i 1)))))
 
-  ;; Fast dense INT32 range check (every signed 32-bit int is a 61-bit fixnum, so any BigInt is out of range).
-  (def- int32s-ok-dense? ((xs i64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((x (i64-vec-ref xs i)))
-        (and (fixnump x) (fx>= x -2147483648) (fx<= x 2147483647) (int32s-ok-dense? xs (fx+ i 1) n)))))
+  ;; 4x-unrolled dense INT32 range check via untagged u64 ((x + 2^31) >> 32 == 0 iff x in [-2^31, 2^31-1]; exact on BigInts).
+  (def- int32s-ok-dense? ((xs i64-vec) (i i64) (n4 i64) (n i64)) -> bool
+    (cond
+      ((fx< i n4)
+       (let* ((b0 (u64-shr (u64+ (u64 (i64-vec-ref xs i)) 2147483648) 32))
+              (b1 (u64-shr (u64+ (u64 (i64-vec-ref xs (fx+ i 1))) 2147483648) 32))
+              (b2 (u64-shr (u64+ (u64 (i64-vec-ref xs (fx+ i 2))) 2147483648) 32))
+              (b3 (u64-shr (u64+ (u64 (i64-vec-ref xs (fx+ i 3))) 2147483648) 32)))
+         (and (u64= (u64-or (u64-or b0 b1) (u64-or b2 b3)) 0)
+              (int32s-ok-dense? xs (fx+ i 4) n4 n))))
+      ((fx< i n)
+       (and (u64= (u64-shr (u64+ (u64 (i64-vec-ref xs i)) 2147483648) 32) 0)
+            (int32s-ok-dense? xs (fx+ i 1) n4 n)))
+      (t t)))
 
   ;; Every present INT32 value fits in 32 bits (placeholders at null rows are ignored).
   (def- int32s-ok? ((xs i64-vec) (v (? (vec bool))) (i i64)) -> bool
-    (cond ((null v) (int32s-ok-dense? xs i (len xs)))
+    (cond ((null v) (let ((n (len xs))) (int32s-ok-dense? xs i (fx- n 3) n)))
           ((fx= i (len xs)) t)
           ((not (at v i)) (int32s-ok? xs v (fx+ i 1)))
           (t (let ((x (i64-vec-ref xs i)))
