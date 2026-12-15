@@ -1948,7 +1948,7 @@
          (coff0 (get lp "coff"))
          (coff (if (numberp coff0) coff0 0))
          (zs (xa-be-leaf-iv-steps-z8-p steps))
-         (zx (and (xa-be-leaf-iv-z eh) zs))
+         (zx (and (not shl3) (xa-be-leaf-iv-z eh) zs))
          (zb (xa-be-leaf-iv-z bv))
          (ilo (xa-be-leaf-iv-lo eh))
          (ihi (xa-be-leaf-iv-hi eh))
@@ -2052,8 +2052,41 @@
     (list (xa-be-leaf-iv-plist st b frs ents ps ps 0 lp fr gs nil)
           (if fr
             (cons (get lp "slot")
-                  (if (nth 2 fr) 'bot (xa-be-leaf-iv-gfacts cfg gs (put (map) (get lp "xk") (nth 1 fr)))))
+                  (if (nth 2 fr) 'bot
+                    (xa-be-leaf-iv-gfacts cfg gs
+                      (xa-be-leaf-iv-shl3-facts cfg b lp (nth 1 fr) (put (map) (get lp "xk") (nth 1 fr))))))
             nil))))
+
+;; Propagate exact 8x continuation-edge bounds onto any header-defined `i64` `(l.shl xk (i 3))` when rule (f)
+;; proved `shl3` overflow-free (`smin <= 8 * cont-lo <= 8 * cont-hi <= smax`).
+(def- xa-be-leaf-iv-shl3-facts (cfg b lp cont m)
+  (if (not (and (get lp "shl3") (vecp cont)))
+    m
+    (let ((lo8 (* 8 (xa-be-leaf-iv-lo cont)))
+          (hi8 (* 8 (xa-be-leaf-iv-hi cont))))
+      (if (or (< lo8 (xa-be-leaf-iv-smin)) (> hi8 (xa-be-leaf-iv-smax)))
+        m
+        (let ((insts (xa-air-blk-insts (xa-air-v-blk-at (get cfg "blks") b)))
+              (av8 (xa-be-leaf-iv-sv t lo8 hi8 t)))
+          (xa-be-leaf-iv-shl3-insts cfg insts 0 (xa-air-v-ninsts insts) (get lp "xk") av8 m))))))
+
+;; Scan header instructions `insts[i..n)` for `(l.shl xk (i 3))` definitions to refine on the continuation edge.
+(def- xa-be-leaf-iv-shl3-insts (cfg insts i n xk av8 m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (as (xa-air-inst-args ins))
+           (m1 (if (and (equal (str (xa-air-inst-op ins)) "l.shl")
+                        (pairp ds) (null (cdr ds))
+                        (equal (str (xa-air-v-param-type (car ds))) "i64")
+                        (pairp as) (pairp (cdr as))
+                        (pairp (car as)) (eq (car (car as)) 'var)
+                        (equal (xa-be-leaf-iv-ckey cfg (nth 1 (car as))) xk)
+                        (equal (xa-be-leaf-iv-shcnt (nth 1 as)) 3))
+                 (put m (xa-be-leaf-iv-ckey cfg (xa-air-v-dst-name (car ds))) av8)
+                 m)))
+      (xa-be-leaf-iv-shl3-insts cfg insts (fx+ i 1) n xk av8 m1))))
 
 ;; Contributions at parameter j of block b from refs rs, plus the synthetic entry edge when b is the entry block.
 (def xa-be-leaf-iv-pcontribs (st b rs j ps)
