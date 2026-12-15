@@ -214,6 +214,7 @@ def xa_nte_kind_of(e, cx):
         return xa_nte_call_kind(string_downcase(str(head(e))), e, cx)
 
 # Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+# `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 def xa_nte_call_kind(hn, e, cx):
     fe = xa_sb_get_val(hn, nth(1, cx))
     if al_equal(hn, "__xa_ntguard"):
@@ -228,7 +229,12 @@ def xa_nte_call_kind(hn, e, cx):
     elif (not (xa_sb_get_val(hn, nth(0, cx)) is None)):
         return None
     else:
-        bt = xa_typ_builtin_ret(xa_bi_name(hn), xa_list_len(tail(e)))
+        bn = xa_bi_name(hn)
+        bt = (
+            "int"
+            if (al_equal(bn, "ffi-read-i64") or al_equal(bn, "ffi-ptr-add"))
+            else xa_typ_builtin_ret(bn, xa_list_len(tail(e)))
+        )
         if (al_equal(bt, 0) or pairp(bt)):
             return None
         else:

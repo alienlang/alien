@@ -228,6 +228,7 @@ pub fn xa_nte_kind_of(e: Val, cx: Val) -> Val {
 }
 
 /// Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+/// `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 pub fn xa_nte_call_kind(hn: Val, e: Val, cx: Val) -> Val {
     let fe = xa_sb_get_val(hn, nth(1, cx));
     if (hn == "__xa_ntguard") {
@@ -243,7 +244,12 @@ pub fn xa_nte_call_kind(hn: Val, e: Val, cx: Val) -> Val {
     } else if (!((xa_sb_get_val(hn, nth(0, cx))).is_none())) {
         None
     } else {
-        let bt = xa_typ_builtin_ret(xa_bi_name(hn), xa_list_len(tail(e)));
+        let bn = xa_bi_name(hn);
+        let bt = if ((bn == "ffi-read-i64") || (bn == "ffi-ptr-add")) {
+            "int"
+        } else {
+            xa_typ_builtin_ret(bn, xa_list_len(tail(e)))
+        };
         if ((bt == 0) || pairp(bt)) {
             None
         } else {

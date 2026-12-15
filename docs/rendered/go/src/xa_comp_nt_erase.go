@@ -363,6 +363,7 @@ func xaNteKindOf(e any, cx any) any {
 }
 
 // Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+// `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
 func xaNteCallKind(hn any, e any, cx any) any {
 	fe := xaSbGetVal(hn, nth(1, cx))
 	if alEqual(hn, "__xa_ntguard") {
@@ -378,7 +379,8 @@ func xaNteCallKind(hn any, e any, cx any) any {
 	} else if (!(xaSbGetVal(hn, nth(0, cx)) == nil)) {
 		return nil
 	} else {
-		bt := xaTypBuiltinRet(xaBiName(hn), xaListLen(alTail(e)))
+		bn := xaBiName(hn)
+		bt := func() any { if (alEqual(bn, "ffi-read-i64") || alEqual(bn, "ffi-ptr-add")) { return "int" }; return xaTypBuiltinRet(bn, xaListLen(alTail(e))) }()
 		if (alEqual(bt, 0) || pairp(bt)) {
 			return nil
 		} else {

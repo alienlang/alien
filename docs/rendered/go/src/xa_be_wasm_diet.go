@@ -1028,11 +1028,7 @@ func xaBeWasmDietSymCore() any {
 			[]any{
 				alSym("let*"),
 				[]any{
-					[]any{
-						alSym("sz"),
-						alSym("i64"),
-						[]any{alSym("and"), []any{alSym("+"), []any{alSym("+"), alSym("n"), 16}, 7}, -8},
-					},
+					[]any{alSym("sz"), alSym("i64"), []any{alSym("and"), []any{alSym("+"), alSym("n"), 24}, -8}},
 					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_old_alloc", alSym("sz")}},
 					[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}},
 				},
@@ -1044,6 +1040,7 @@ func xaBeWasmDietSymCore() any {
 					[]any{alSym("or"), []any{alSym("shl"), alSym("sz"), 8}, 16},
 				},
 				[]any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("n")},
+				[]any{alSym("store"), alSym("i64"), alSym("pp"), []any{alSym("-"), alSym("sz"), 8}, 0},
 				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 2}}},
 			},
 		},

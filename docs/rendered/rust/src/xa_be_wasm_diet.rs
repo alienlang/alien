@@ -736,12 +736,13 @@ fn xa_be_wasm_diet_sym_core() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("sz"), sym("i64"), vec![sym("and"), vec![sym("+"), vec![sym("+"), sym("n"), 16], 7], -8]],
+                    vec![sym("sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("n"), 24], -8]],
                     vec![sym("p"), sym("i64"), vec![sym("call"), "rt_old_alloc", sym("sz")]],
                     vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
                 ],
                 vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("sz"), 8], 16]],
                 vec![sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                vec![sym("store"), sym("i64"), sym("pp"), vec![sym("-"), sym("sz"), 8], 0],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 2]]]
             ]
         ],

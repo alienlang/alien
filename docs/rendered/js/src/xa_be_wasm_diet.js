@@ -745,12 +745,13 @@ function xaBeWasmDietSymCore() {
       [
         sym("let*"),
         [
-          [sym("sz"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), sym("n"), 16n], 7n], -8n]],
+          [sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 24n], -8n]],
           [sym("p"), sym("i64"), [sym("call"), "rt_old_alloc", sym("sz")]],
           [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
         ],
         [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("sz"), 8n], 16n]],
         [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+        [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("sz"), 8n], 0n],
         [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 2n]]]
       ]
     ],
