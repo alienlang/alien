@@ -366,18 +366,20 @@
         (if (or (fx< b 48) (fx> b 57)) (values 0 nil)
           (parse-i64-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
 
-  ;; Strictly parse an ASCII signed integer in s[start .. end) without raising; rejects overflow > 17 digits.
+  ;; Strictly parse an ASCII signed integer in s[start .. end) without raising; rejects out-of-bounds or > 17 digits.
   (def xlsx-parse-i64-slice ((s str) (start i64) (end i64)) -> (values i64 bool)
-    (let* ((a (skip-ws-l s start end)) (b (skip-ws-r s a end)))
-      (if (fx>= a b) (values 0 nil)
-        (let* ((ch (byte s a))
-               (neg (fx= ch 45))
-               (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a))
-               (dlen (fx- b d0)))
-          (if (or (fx<= dlen 0) (fx> dlen 17)) (values 0 nil)
-            (bind (mag ok) (parse-i64-digits s d0 b 0)
-              (if (not ok) (values 0 nil)
-                (values (if neg (fx- 0 mag) mag) t))))))))
+    (if (or (fx< start 0) (fx> end (len s)) (fx>= start end))
+      (values 0 nil)
+      (let* ((a (skip-ws-l s start end)) (b (skip-ws-r s a end)))
+        (if (fx>= a b) (values 0 nil)
+          (let* ((ch (byte s a))
+                 (neg (fx= ch 45))
+                 (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a))
+                 (dlen (fx- b d0)))
+            (if (or (fx<= dlen 0) (fx> dlen 17)) (values 0 nil)
+              (bind (mag ok) (parse-i64-digits s d0 b 0)
+                (if (not ok) (values 0 nil)
+                  (values (if neg (fx- 0 mag) mag) t)))))))))
 
   ;; Validate strict decimal float grammar in s[a .. b): [+-]? (digits ('.' digits?)? | '.' digits) ([eE] [+-]? digits)?.
   (def- valid-f64-syntax? ((s str) (a i64) (b i64)) -> bool
@@ -422,23 +424,25 @@
 
   ;; Strictly parse a finite ASCII decimal float in s[start .. end) without raising; zero-alloc on common decimals.
   (def xlsx-parse-f64-slice ((s str) (start i64) (end i64)) -> (values f64 bool)
-    (let* ((a (skip-ws-l s start end))
-           (b (skip-ws-r s a end)))
-      (if (fx>= a b)
-        (values 0.0 nil)
-        (let* ((ch (byte s a))
-               (neg (fx= ch 45))
-               (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a)))
-          (bind (mant frac fast-ok) (fast-decimal-loop s d0 b 0 0 -1)
-            (cond
-              (fast-ok
-               (let* ((mag (if (fx= frac 0) (f64 mant) (f64/ (f64 mant) (pow10-f64 frac)))))
-                 (values (if neg (f64- 0.0 mag) mag) t)))
-              ((or (fx> (fx- b a) 128) (not (valid-f64-syntax? s a b)))
-               (values 0.0 nil))
-              (t
-               (let ((v (f64 (sub s a b))))
-                 (if (xlsx-f64-finite? v) (values v t) (values 0.0 nil))))))))))
+    (if (or (fx< start 0) (fx> end (len s)) (fx>= start end))
+      (values 0.0 nil)
+      (let* ((a (skip-ws-l s start end))
+             (b (skip-ws-r s a end)))
+        (if (fx>= a b)
+          (values 0.0 nil)
+          (let* ((ch (byte s a))
+                 (neg (fx= ch 45))
+                 (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a)))
+            (bind (mant frac fast-ok) (fast-decimal-loop s d0 b 0 0 -1)
+              (cond
+                (fast-ok
+                 (let* ((mag (if (fx= frac 0) (f64 mant) (f64/ (f64 mant) (pow10-f64 frac)))))
+                   (values (if neg (f64- 0.0 mag) mag) t)))
+                ((or (fx> (fx- b a) 128) (not (valid-f64-syntax? s a b)))
+                 (values 0.0 nil))
+                (t
+                 (let ((v (f64 (sub s a b))))
+                   (if (xlsx-f64-finite? v) (values v t) (values 0.0 nil)))))))))))
 
   ;; Format a finite f64 compactly for XML: exact fixnum integers emit without ".0", and -0.0 normalizes to "0".
   (def xlsx-format-f64 ((x f64)) -> str
@@ -596,25 +600,38 @@
            (r/Ok ymd)
            (r/Ok (cat ymd "T" (pad-int (xlsxdate-hour dt) 2) ":" (pad-int (xlsxdate-minute dt) 2) ":" (pad-int (xlsxdate-second dt) 2))))))))
 
-  ;; Parse an ISO-8601 date/datetime cell string ("YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS") into an Excel serial.
+  ;; True iff s[i .. n) is an optional ISO-8601 fractional-second suffix (.digits) and/or trailing 'Z'.
+  (def- iso-time-tail-ok? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx= i n) t)
+      ((and (fx= (fx+ i 1) n) (fx= (byte s i) 90)) t)
+      ((fx= (byte s i) 46)
+       (let ((d1 (_cu/digit-end s (fx+ i 1) n)))
+         (and (fx> d1 (fx+ i 1))
+              (or (fx= d1 n) (and (fx= (fx+ d1 1) n) (fx= (byte s d1) 90))))))
+      (t nil)))
+
+  ;; Parse an ISO-8601 date/datetime cell string ("YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS[.frac][Z]") into an Excel serial.
   (def xlsx-parse-iso-date ((s str) (date1904 bool)) -> (r/Option f64)
     (let ((n (len s)))
       (if (or (fx< n 10) (not (fx= (byte s 4) 45)) (not (fx= (byte s 7) 45)))
         (r/None)
-        (bind (y oky) (xlsx-parse-i64-slice s 0 4)
-          (bind (m okm) (xlsx-parse-i64-slice s 5 7)
-            (bind (d okd) (xlsx-parse-i64-slice s 8 10)
+        (bind (y oky) (parse-i64-digits s 0 4 0)
+          (bind (m okm) (parse-i64-digits s 5 7 0)
+            (bind (d okd) (parse-i64-digits s 8 10 0)
               (cond
                 ((not (and oky okm okd)) (r/None))
+                ((fx= n 10)
+                 (r/result-to-option (xlsx-date-to-serial (make-xlsxdate y m d 0 0 0) date1904)))
                 ((and (fx>= n 19) (or (fx= (byte s 10) 84) (fx= (byte s 10) 32))
-                      (fx= (byte s 13) 58) (fx= (byte s 16) 58))
-                 (bind (hr okh) (xlsx-parse-i64-slice s 11 13)
-                   (bind (mn okmn) (xlsx-parse-i64-slice s 14 16)
-                     (bind (sc oks) (xlsx-parse-i64-slice s 17 19)
+                      (fx= (byte s 13) 58) (fx= (byte s 16) 58)
+                      (iso-time-tail-ok? s 19 n))
+                 (bind (hr okh) (parse-i64-digits s 11 13 0)
+                   (bind (mn okmn) (parse-i64-digits s 14 16 0)
+                     (bind (sc oks) (parse-i64-digits s 17 19 0)
                        (if (not (and okh okmn oks)) (r/None)
                          (r/result-to-option (xlsx-date-to-serial (make-xlsxdate y m d hr mn sc) date1904)))))))
-                (t
-                 (r/result-to-option (xlsx-date-to-serial (make-xlsxdate y m d 0 0 0) date1904))))))))))
+                (t (r/None)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Cell sorting, deduplication, and O(log N) lookup

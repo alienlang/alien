@@ -116,9 +116,10 @@
   ;; Numbers
   ;; ---------------------------------------------------------------------------
 
-  ;; True when the token [i, j) starts like a PDF number (sign, digit or point).
+  ;; True when the token [i, j) starts like a PDF number (sign, digit or point); false when out of bounds.
   (def number-token ((s str) (i i64) (j i64)) -> bool
-    (and (fx< i j) (let ((c (byte s i))) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46)))))
+    (and (fx>= i 0) (fx< i j) (fx<= j (len s))
+         (let ((c (byte s i))) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46)))))
 
   ;; Single-pass parser for a number body [i, j) after an optional sign: validates digits/dots and accumulates integer
   ;; value (saturated at 10^18 - 1) and decimal scale simultaneously (zero extra passes, zero multi-value closures).
@@ -135,7 +136,7 @@
           ((and (fx>= c 48) (fx<= c 57))
            (let ((d (fx- c 48)))
              (if (fx= dots 0)
-               (let ((nv (if (fx>= val 99999999999999999) 999999999999999999 (fx+ (fx* val 10) d))))
+               (let ((nv (if (fx> val 99999999999999999) 999999999999999999 (fx+ (fx* val 10) d))))
                  (parse-num-loop s k (fx+ i 1) j neg short (fx+ digits 1) 0 nv 0))
                (let ((nv (if short (fx+ (fx* val 10) d) val))
                      (ns (if short (fx* scale 10) scale)))
