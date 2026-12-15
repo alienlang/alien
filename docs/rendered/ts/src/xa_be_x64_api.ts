@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4019,20 +4019,35 @@ export function xaBeX64PpHoistBtMaskEx(ir: unknown, noMvRetP: unknown, relocOkP:
       })()
   );
   const irDm0 = xaBeX64PpDemoteMovsxdRx32Ex(head(hbm), noMvRetP, tail(hbm));
-  const sldR = (
+  const es32R = (
     al_eq(relocOkP, sym("o2"))
-      ? xaBeX64PpSinkLd32CmpEx(irDm0, noMvRetP, tail(hbm))
+      ? xaBeX64PpElimSext32(irDm0, noMvRetP, (al_eq(irDm0, head(hbm)) ? tail(hbm) : null))
       : cons(irDm0, tail(hbm))
   );
+  const irEs = head(es32R);
+  const sldR = (
+    al_eq(relocOkP, sym("o2"))
+      ? xaBeX64PpSinkLd32CmpEx(irEs, noMvRetP, (al_eq(irEs, irDm0) ? tail(es32R) : null))
+      : cons(irEs, tail(es32R))
+  );
   const irSld = head(sldR);
+  const irLf = (
+    al_eq(relocOkP, sym("o2"))
+      ? xaBeX64PpLcFma(irSld, noMvRetP, (al_eq(irSld, irEs) ? tail(sldR) : null))
+      : irSld
+  );
   const irLc = (
     al_eq(relocOkP, sym("o2"))
-      ? xaBeX64PpLcStlf(irSld, noMvRetP, (al_eq(irSld, irDm0) ? tail(sldR) : null))
-      : irSld
+      ? xaBeX64PpLcStlf(irLf, noMvRetP, ((al_eq(irLf, irSld) && al_eq(irSld, irEs)) ? tail(sldR) : null))
+      : irLf
   );
   const irDm1 = (
     al_truthy(relocOkP)
-      ? xaBeX64PpCmovStlfFwd(irLc, noMvRetP, ((al_eq(irLc, irSld) && al_eq(irSld, irDm0)) ? tail(hbm) : null))
+      ? xaBeX64PpCmovStlfFwd(irLc, noMvRetP, (
+        (al_eq(irLc, irLf) && al_eq(irLf, irSld) && al_eq(irSld, irEs) && al_eq(irEs, head(hbm)))
+          ? tail(hbm)
+          : null
+      ))
       : irLc
   );
   const irDm = xaBeX64PpThreadCmpJmp(irDm1);
@@ -6185,5 +6200,216 @@ export function xaBeX64PpAlignBackLoopsEx(ir: unknown, align64P: unknown): unkno
 
 export function xaBeX64PpAlignBackLoops(ir: unknown): unknown {
   return xaBeX64PpAlignBackLoopsEx(ir, null);
+}
+
+/**
+ * Build one fast-loop lane (`step = 0` or `1`) using cached `(ki1 kv1 ki2 kv2)` and scratch `(breg rsrc rdst rv)`.
+ * When `hmw-p` is true, copies `rdst -> rv` before shifting so `rdst` stays unshifted and bit-identical to original.
+ */
+// local
+function xaBeX64LcfLane(step: bigint, hmwP: boolean, pfx0F: unknown, p1Hd: unknown, p1Tl: unknown, pfx2: unknown, a: bigint, breg: bigint, off1: bigint, off2: bigint, lim: bigint, shk: bigint, disp: bigint, rsrc: bigint, rdst: bigint, rv: bigint, ki1: bigint, kv1: bigint, ki2: bigint, kv2: bigint, bail: unknown): unknown {
+  const s0 = xaBeX64LcfRwPfx(pfx0F, true, step, bail, null);
+  const s1 = xaBeX64LcfRwPfx(p1Hd, null, 0n, bail, null);
+  const chk = [
+    [120n, rsrc, a, breg, off1],
+    [22n, rsrc, ki1],
+    [5n, "ne", bail],
+    [120n, rsrc, a, breg, off2],
+    [22n, rsrc, ki2],
+    [5n, "ne", bail]
+  ];
+  const s2 = xaBeX64LcfRwPfx(pfx2, null, 0n, bail, null);
+  const __th_1 = (
+    al_truthy(hmwP)
+      ? [[1n, rv, rdst], [34n, rv, shk], [43n, a, rv, rsrc, disp]]
+      : [[34n, rdst, shk], [43n, a, rdst, rsrc, disp]]
+  );
+  const __th_2 = xaAppendFast(
+    [
+      [22n, rsrc, lim],
+      [5n, "ae", bail],
+      [22n, rdst, lim],
+      [5n, "ae", bail],
+      [22n, rdst, ki1],
+      [5n, "e", bail],
+      [22n, rdst, ki2],
+      [5n, "e", bail],
+      [34n, rsrc, shk],
+      [120n, rv, a, rsrc, disp],
+      [37n, rv, kv1],
+      [23n, rv, kv2],
+      [145n, 32n, rsrc, rv],
+      [22n, rsrc, rv],
+      [5n, "ne", bail]
+    ],
+    __th_1
+  );
+  const __th_3 = xaAppendFast(s2, __th_2);
+  const __th_4 = xaAppendFast(p1Tl, __th_3);
+  const __th_5 = xaAppendFast(chk, __th_4);
+  const __th_6 = xaAppendFast(s1, __th_5);
+  return xaAppendFast(s0, __th_6);
+}
+
+/** Rewrite `ir`: redirect ONLY the matched latch back-edge to `seed-l`, widen short branches, and append `stubs`. */
+export function xaBeX64LcfRwFn(xs: unknown, tailInc: unknown, thrP: boolean, iv: bigint, end: bigint, cc: string, exL: unknown, seedL: unknown, acc: unknown, stubs: unknown): unknown {
+  if ((xs === null)) {
+    return xaRevPrepend(acc, stubs);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (al_eq(xs, tailInc)) {
+      const inc = nth(0n, xs);
+      const rest = (al_truthy(thrP) ? tail(tail(xs)) : tail(tail(tail(tail(xs)))));
+      return xaBeX64LcfRwFn(rest, null, thrP, iv, end, cc, exL, seedL, cons([7n, exL], cons([5n, cc, seedL], cons([22n, iv, end], cons(inc, acc)))), stubs);
+    } else if ((op === 6n)) {
+      return xaBeX64LcfRwFn(tail(xs), tailInc, thrP, iv, end, cc, exL, seedL, cons([5n, nth(1n, ins), nth(2n, ins)], acc), stubs);
+    } else if ((op === 8n)) {
+      return xaBeX64LcfRwFn(tail(xs), tailInc, thrP, iv, end, cc, exL, seedL, cons([7n, nth(1n, ins)], acc), stubs);
+    } else {
+      return xaBeX64LcfRwFn(tail(xs), tailInc, thrP, iv, end, cc, exL, seedL, cons(ins, acc), stubs);
+    }
+  }
+}
+
+/** Build `.Llf_*_seed`, 2x-unrolled `.Llf_*_lp`, remainder, overflow, and bailout stubs (zeroing any written GC-root). */
+export function xaBeX64LcfBuildStubs(hit: unknown, lp: string): unknown {
+  const hdr = nth(0n, hit);
+  const pfx0 = nth(1n, hit);
+  const cc0 = nth(2n, hit);
+  const p1Hd = nth(3n, hit);
+  const p1Tl = nth(4n, hit);
+  const pfx2 = nth(5n, hit);
+  const a = nth(6n, hit);
+  const breg = nth(7n, hit);
+  const off1 = nth(8n, hit);
+  const off2 = nth(9n, hit);
+  const lim = nth(10n, hit);
+  const shk = nth(11n, hit);
+  const disp = nth(12n, hit);
+  const rsrc = nth(13n, hit);
+  const rdst = nth(14n, hit);
+  const rv = nth(15n, hit);
+  const iv = nth(16n, hit);
+  const end = nth(17n, hit);
+  const cc = nth(18n, hit);
+  const exL = nth(19n, hit);
+  const ks = nth(21n, hit);
+  const ki1 = nth(0n, ks);
+  const kv1 = nth(1n, ks);
+  const ki2 = nth(2n, ks);
+  const kv2 = nth(3n, ks);
+  const zm = nth(23n, hit);
+  const zgc = (() => {
+    const z0 = ((!((zm & 32768n) === 0n)) ? [[27n, 15n, 15n]] : null);
+    const z1 = ((!((zm & 16384n) === 0n)) ? cons([27n, 14n, 14n], z0) : z0);
+    if ((!((zm & 8n) === 0n))) {
+      return cons([27n, 3n, 3n], z1);
+    } else {
+      return z1;
+    }
+  })();
+  const hmwP = nth(24n, hit);
+  const seedL = (lp + "seed");
+  const lpL = (lp + "lp");
+  const remL = (lp + "rem");
+  const ovfL = (lp + "ovf");
+  const b0L = (lp + "b0");
+  const b1L = (lp + "b1");
+  const bsL = (lp + "bs");
+  const invCc = (al_equal(cc, "l") ? "ge" : "ae");
+  const rev0 = reverse(pfx0);
+  const p0Last = head(rev0);
+  const dropC1 = (
+    al_equal(cc0, "ne") &&
+    (
+      al_bool((head(p0Last) === 10n)) &&
+      (
+        pairp(p1Hd) &&
+        (
+          pairp(tail(p1Hd)) &&
+          (
+            al_bool((head(head(p1Hd)) === 10n)) &&
+            (
+              al_bool((nth(1n, head(p1Hd)) === nth(1n, p0Last))) &&
+              (
+                al_bool((!(al_equal(nth(2n, head(p1Hd)), nth(2n, p0Last))))) &&
+                (
+                  (al_bool((head(head(tail(p1Hd))) === 5n)) || al_bool((head(head(tail(p1Hd))) === 6n))) &&
+                  al_equal(nth(1n, head(tail(p1Hd))), "ne")
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+  const pfx0F = (
+    al_truthy(dropC1)
+      ? reverse(tail(rev0))
+      : xaAppendFast(pfx0, [[5n, xaBeX64LcfInvCc(cc0), bsL]])
+  );
+  const seedSeq = xaAppendFast(
+    [[0n, seedL]],
+    xaAppendFast(
+      xaBeX64LcfRwPfx(pfx0F, true, 0n, bsL, null),
+      xaAppendFast(
+        xaBeX64LcfRwPfx(p1Hd, null, 0n, bsL, null),
+        [
+          [120n, ki1, a, breg, off1],
+          [22n, ki1, lim],
+          [5n, "ae", bsL],
+          [1n, rsrc, ki1],
+          [34n, rsrc, shk],
+          [120n, kv1, a, rsrc, disp],
+          [14n, rsrc, kv1, 268435456n],
+          [10n, rsrc, 536870912n],
+          [5n, "ae", bsL],
+          [120n, ki2, a, breg, off2],
+          [22n, ki2, lim],
+          [5n, "ae", bsL],
+          [1n, rsrc, ki2],
+          [34n, rsrc, shk],
+          [120n, kv2, a, rsrc, disp],
+          [11n, end, -1n],
+          [5n, "o", ovfL],
+          [22n, iv, end],
+          [5n, invCc, remL]
+        ]
+      )
+    )
+  );
+  const lane0 = xaBeX64LcfLane(0n, hmwP, pfx0F, p1Hd, p1Tl, pfx2, a, breg, off1, off2, lim, shk, disp, rsrc, rdst, rv, ki1, kv1, ki2, kv2, b0L);
+  const lane1 = xaBeX64LcfLane(1n, hmwP, pfx0F, p1Hd, p1Tl, pfx2, a, breg, off1, off2, lim, shk, disp, rsrc, rdst, rv, ki1, kv1, ki2, kv2, b1L);
+  const tailSeq = xaAppendFast(
+    [[11n, iv, 2n], [22n, iv, end], [5n, cc, lpL], [0n, remL], [11n, end, 1n]],
+    xaAppendFast(
+      zgc,
+      xaAppendFast(
+        [
+          [22n, iv, end],
+          [5n, invCc, exL],
+          [7n, hdr],
+          [0n, ovfL],
+          [11n, end, 1n],
+          [7n, bsL],
+          [0n, b0L],
+          [11n, end, 1n],
+          [7n, bsL],
+          [0n, b1L],
+          [11n, end, 1n],
+          [11n, iv, 1n],
+          [7n, bsL],
+          [0n, bsL]
+        ],
+        xaAppendFast(zgc, [[7n, hdr]])
+      )
+    )
+  );
+  return xaAppendFast(
+    seedSeq,
+    xaAppendFast([[51n], [0n, lpL]], xaAppendFast(lane0, xaAppendFast(lane1, tailSeq)))
+  );
 }
 
