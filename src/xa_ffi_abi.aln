@@ -1867,7 +1867,7 @@
 ;;; identity, and every NULL, missing-NUL (> 16 MiB), trap, overflow, or active-error path bails cleanly to the
 ;;; unchanged general trampoline with all original C arguments intact.
 
-;; Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil.
+;; Map a whitelisted read-only string or shallow borrowed-pointer FFI runtime builtin to its `no-tc` helper, or nil.
 (def xa-ffi-cstr-rt-map (nm)
   (cond
     ((equal nm "rt_b_string_find") "rt_lib_cstr_find")
@@ -1877,13 +1877,23 @@
     ((equal nm "rt_b_bytes_skip_ws") "rt_lib_cstr_skip_ws")
     ((equal nm "rt_b_bytes_find_json_special") "rt_lib_cstr_find_json_special")
     ((equal nm "rt_b_bytes_find_html_special") "rt_lib_cstr_find_html_special")
+    ((equal nm "rt_ffi_find_byte") "rt_lib_ffi_find_byte")
+    ((equal nm "rt_ffi_crc32c") "rt_lib_ffi_crc32c")
+    ((equal nm "rt_ffi_memeq") "rt_lib_ffi_memeq")
+    ((equal nm "rt_ffi_memcpy") "rt_lib_ffi_memcpy")
+    ((equal nm "rt_ffi_memset") "rt_lib_ffi_memset")
     (t nil)))
 
-;; Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean).
+;; Report whether runtime routine `nm` mutates foreign memory (admitted only when no bailout can follow it).
+(def- xa-ffi-cstr-rt-mut-p (nm)
+  (or (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")))
+
+;; Report whether a whitelisted `rt_*` builtin always returns a tagged fixnum (not a boolean).
 (def xa-ffi-cstr-rt-fix-p (nm)
   (xa-be-x64-leaf-in-p nm
     '("rt_b_string_find" "rt_b_bytes_find_byte" "rt_b_bytes_find_byte_in"
-      "rt_b_bytes_skip_ws" "rt_b_bytes_find_json_special" "rt_b_bytes_find_html_special")))
+      "rt_b_bytes_skip_ws" "rt_b_bytes_find_json_special" "rt_b_bytes_find_html_special"
+      "rt_ffi_find_byte" "rt_ffi_crc32c" "rt_ffi_memcpy" "rt_ffi_memset")))
 
 ;; Report whether runtime routine `nm` is a cold trap or arithmetic overflow fallback safe to convert into leaf bailout.
 (def xa-ffi-cstr-rt-bail-p (nm)
@@ -1892,7 +1902,7 @@
            (and (fx>= (len nm) 11) (string-eq-at nm 0 "rt_w1d_err_"))
            (xa-be-x64-leaf-in-p nm
              '("rt_prim_oob" "rt_prim_oob_val" "rt_div_zero" "rt_b_error" "rt_sb_stack_err"
-               "rt_b_char_code_at" "rt_b_string_length"
+               "rt_b_char_code_at" "rt_b_string_length" "rt_ffi_read_u8" "rt_ffi_sb_cap_val"
                "rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2"
                "rt_b_lt" "rt_b_le" "rt_b_gt" "rt_b_ge" "rt_b_num_eq")))))
 
@@ -1922,8 +1932,8 @@
   (or (xa-be-x64-leaf-air-op-ok-p op)
       (xa-be-x64-leaf-in-p op '("l.add.ovf" "l.sub.ovf" "l.mul.ovf"))))
 
-;; Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
-(def- xa-ffi-cstr-load-check (op args)
+;; Classify a string or raw borrowed-pointer `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil.
+(def- xa-ffi-cstr-load-check (op args raw-ok-p)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) ""))
          (rem (if has-ty (cdr args) args))
@@ -1937,19 +1947,29 @@
             (cons 'len b))
            ((and (equal mty "i8") (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b))))
             (cons 'byte b))
+           ((and raw-ok-p (equal mty "i8") (equal d 0) (not (null (xa-ffi-cstr-op-var b))))
+            (cons 'raw-byte nil))
            (t nil))))
       ((and (or (equal op "l.loadx") (equal op "l.loadx.zext")) (fx= nrem 4))
        (let ((b (nth 0 rem))
              (sc (xa-ffi-cstr-op-immi (nth 2 rem)))
              (d (xa-ffi-cstr-op-immi (nth 3 rem))))
-         (if (and (equal mty "i8") (equal sc 1) (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b))))
-           (cons 'bytex b)
-           nil)))
+         (cond
+           ((and (equal mty "i8") (equal sc 1) (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b))))
+            (cons 'bytex b))
+           ((and raw-ok-p (equal mty "i8") (equal sc 1) (equal d 0) (not (null (xa-ffi-cstr-op-var b))))
+            (cons 'raw-bytex nil))
+           (t nil))))
       (t nil))))
 
+;; Report whether `op` is a pure non-bailing, non-overflow, non-memory scalar op safe after a mutating FFI helper.
+(def- xa-ffi-cstr-post-mut-op-p (op)
+  (and (xa-be-x64-leaf-air-op-ok-p op)
+       (not (xa-be-x64-leaf-in-p op '("l.add.ovf" "l.sub.ovf" "l.mul.ovf")))))
+
 ;; Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
-;; `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
-(def- xa-ffi-cstr-add-inst-rules (op args facts d0 fn-lbl-map idx st)
+;; `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail saw-mut)`.
+(def- xa-ffi-cstr-add-inst-rules (op args facts d0 fn-lbl-map idx raw-ok-p mut-ok-p st)
   (let* ((defs (nth 0 st))
          (fr (nth 1 st))
          (sr (nth 2 st))
@@ -1958,16 +1978,21 @@
          (lbs (nth 5 st))
          (ucs (nth 6 st))
          (hb (nth 7 st))
+         (smut (nth 8 st))
          (a0 (if (pairp args) (car args) nil)))
     (cond
+      ((and smut (not (or (equal op "h.const") (xa-ffi-cstr-post-mut-op-p op)))) 'fail)
       ((equal op "h.const")
        (cond
          ((and (pairp a0) (or (eq (car a0) 'imm-i) (eq (car a0) 'imm-nil) (eq (car a0) 'imm-t)))
-          (list defs (xa-be-x64-leaf-inst-rule op args d0 fr) sr br lit lbs ucs hb))
+          (list defs (xa-be-x64-leaf-inst-rule op args d0 fr) sr br lit lbs ucs hb smut))
          ((and (pairp a0) (eq (car a0) 'imm-data) (xa-ffi-cstr-facts-str-p facts) (not (null d0)))
-          (list defs fr (cons (cons d0 nil) sr) br t lbs ucs hb))
+          (list defs fr (cons (cons d0 nil) sr) br t lbs ucs hb smut))
          (t 'fail)))
-      ((xa-ffi-cstr-air-op-ok-p op)
+      ((and (equal op "l.tc.load") (pairp args) (pairp (cdr args))
+            (equal (xa-ffi-cstr-op-sym (nth 1 args)) "sandbox"))
+       (list defs fr sr br lit lbs ucs hb smut))
+      ((or (xa-ffi-cstr-air-op-ok-p op) (and raw-ok-p (equal op "l.i64.to.ptr")))
        (let* ((fr1 (xa-be-x64-leaf-inst-rule op args d0 fr))
               (sr1 (cond
                      ((null d0) sr)
@@ -1979,19 +2004,23 @@
                      ((and (equal op "h.refine") (pairp a0)) (cons (cons d0 (list a0)) br))
                      ((and (equal op "l.select") (fx= (xa-list-len args) 3)) (cons (cons d0 (cdr args)) br))
                      (t br))))
-         (list defs fr1 sr1 br1 lit lbs ucs hb)))
+         (list defs fr1 sr1 br1 lit lbs ucs hb smut)))
       ((or (equal op "l.load") (equal op "l.load.zext") (equal op "l.loadx") (equal op "l.loadx.zext"))
-       (let ((lc (xa-ffi-cstr-load-check op args)))
-         (if (null lc) 'fail (list defs fr sr br lit (cons (cdr lc) lbs) ucs hb))))
+       (let ((lc (xa-ffi-cstr-load-check op args raw-ok-p)))
+         (if (null lc) 'fail
+           (list defs fr sr br lit (if (null (cdr lc)) lbs (cons (cdr lc) lbs)) ucs hb smut))))
       ((equal op "call.rt")
        (let ((rt (xa-ffi-cstr-op-sym a0)))
          (cond
            ((null rt) 'fail)
            ((not (null (xa-ffi-cstr-rt-map rt)))
-            (let ((fr1 (if (and (not (null d0)) (xa-ffi-cstr-rt-fix-p rt)) (cons (cons d0 nil) fr) fr)))
-              (list defs fr1 sr br lit lbs ucs hb)))
+            (let ((is-mut (xa-ffi-cstr-rt-mut-p rt)))
+              (if (and is-mut (or (not mut-ok-p) smut))
+                'fail
+                (let ((fr1 (if (and (not (null d0)) (xa-ffi-cstr-rt-fix-p rt)) (cons (cons d0 nil) fr) fr)))
+                  (list defs fr1 sr br lit lbs ucs hb (or smut is-mut))))))
            ((xa-ffi-cstr-rt-bail-p rt)
-            (list defs fr sr br lit lbs ucs t))
+            (list defs fr sr br lit lbs ucs t smut))
            (t 'fail))))
       ((equal op "call")
        (let* ((cnm (xa-ffi-cstr-op-sym a0))
@@ -2001,11 +2030,11 @@
          (if (or (null hit) (not (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params (car hit))))))
            'fail
            (let ((fr1 (if (null d0) fr (cons (cons d0 (list (list 'fn-ret clbl))) fr))))
-             (list defs fr1 sr br lit lbs (cons (list clbl cargs d0 nil) ucs) hb)))))
+             (list defs fr1 sr br lit lbs (cons (list clbl cargs d0 nil) ucs) hb smut)))))
       (t 'fail))))
 
 ;; Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`.
-(def- xa-ffi-cstr-scan-insts (insts i n fn-lbl-map idx st)
+(def- xa-ffi-cstr-scan-insts (insts i n fn-lbl-map idx raw-ok-p mut-ok-p st)
   (if (fx>= i n)
     st
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -2017,13 +2046,13 @@
       (if (eq ndefs 'fail)
         'fail
         (let* ((d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
-               (st1 (list ndefs (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st)))
-               (st2 (xa-ffi-cstr-add-inst-rules op args facts d0 fn-lbl-map idx st1)))
-          (if (eq st2 'fail) 'fail (xa-ffi-cstr-scan-insts insts (fx+ i 1) n fn-lbl-map idx st2)))))))
+               (st1 (list ndefs (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st)))
+               (st2 (xa-ffi-cstr-add-inst-rules op args facts d0 fn-lbl-map idx raw-ok-p mut-ok-p st1)))
+          (if (eq st2 'fail) 'fail (xa-ffi-cstr-scan-insts insts (fx+ i 1) n fn-lbl-map idx raw-ok-p mut-ok-p st2)))))))
 
 ;; Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
-;; `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
-(def- xa-ffi-cstr-scan-blks (blks b nb entry fn-lbl-map idx acc)
+;; `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks has-mut)`.
+(def- xa-ffi-cstr-scan-blks (blks b nb entry fn-lbl-map idx raw-ok-p mut-ok-p acc)
   (if (fx>= b nb)
     acc
     (let* ((blk (xa-air-v-blk-at blks b))
@@ -2036,14 +2065,16 @@
            (insts (xa-air-blk-insts blk))
            (bst (if (or dup (eq defs1 'fail))
                   'fail
-                  (xa-ffi-cstr-scan-insts insts 0 (xa-air-v-ninsts insts) fn-lbl-map idx
-                    (list defs1 (nth 1 acc) (nth 2 acc) (nth 3 acc) (nth 4 acc) nil nil nil))))
+                  (xa-ffi-cstr-scan-insts insts 0 (xa-air-v-ninsts insts) fn-lbl-map idx raw-ok-p mut-ok-p
+                    (list defs1 (nth 1 acc) (nth 2 acc) (nth 3 acc) (nth 4 acc) nil nil nil nil))))
            (tm (xa-air-blk-term blk))
            (top (xa-air-term-op tm))
            (targs (xa-air-term-args tm)))
       (if (eq bst 'fail)
         'fail
         (let* ((hb (nth 7 bst))
+               (smut (nth 8 bst))
+               (hmut (or (nth 12 acc) smut))
                (is-trap (or (equal top "trap") (equal top "unreachable")))
                (is-bail (or hb is-trap))
                (bpm (if (fx= b 0) bpm0 (put bpm0 bname bnames)))
@@ -2055,39 +2086,43 @@
                (rets (nth 8 acc)))
           (cond
             ((and (fx= b 0) is-bail) 'fail)
+            ((and smut (or is-bail (not (equal top "ret")))) 'fail)
             (is-bail
-             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
-               (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs edges rets bpm pns bblks)))
+             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
+               (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs edges rets bpm pns bblks hmut)))
             ((and (equal top "ret") (fx= (xa-list-len targs) 1))
-             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
+             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
                (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs edges
-                     (cons (car targs) rets) bpm pns bblks)))
+                     (cons (car targs) rets) bpm pns bblks hmut)))
             ((and (equal top "jump") (fx= (xa-list-len targs) 1)
                   (xa-be-x64-leaf-bref-p (car targs)) (not (equal (nth 1 (car targs)) entry)))
-             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
+             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
                (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs
-                     (cons (cons (nth 1 (car targs)) (nth 2 (car targs))) edges) rets bpm pns bblks)))
+                     (cons (cons (nth 1 (car targs)) (nth 2 (car targs))) edges) rets bpm pns bblks hmut)))
             ((and (equal top "br") (fx= (xa-list-len targs) 3)
                   (xa-be-x64-leaf-bref-p (nth 1 targs)) (xa-be-x64-leaf-bref-p (nth 2 targs))
                   (not (equal (nth 1 (nth 1 targs)) entry)) (not (equal (nth 1 (nth 2 targs)) entry)))
-             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
+             (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
                (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs
                      (cons (cons (nth 1 (nth 1 targs)) (nth 2 (nth 1 targs)))
                        (cons (cons (nth 1 (nth 2 targs)) (nth 2 (nth 2 targs))) edges))
-                     rets bpm pns bblks)))
+                     rets bpm pns bblks hmut)))
             ((and (equal top "tailcall.rt") (pairp targs))
              (let ((rt (xa-ffi-cstr-op-sym (car targs))))
                (cond
                  ((null rt) 'fail)
                  ((not (null (xa-ffi-cstr-rt-map rt)))
-                  (let ((rets1 (if (xa-ffi-cstr-rt-fix-p rt) rets (cons (list 'non-fix) rets))))
-                    (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
-                      (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs edges rets1 bpm pns bblks))))
+                  (let ((is-mut (xa-ffi-cstr-rt-mut-p rt)))
+                    (if (and is-mut (not mut-ok-p))
+                      'fail
+                      (let ((rets1 (if (xa-ffi-cstr-rt-fix-p rt) rets (cons (list 'non-fix) rets))))
+                        (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
+                          (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs ucs edges rets1 bpm pns bblks (or hmut is-mut)))))))
                  ((xa-ffi-cstr-rt-bail-p rt)
                   (if (fx= b 0) 'fail
-                    (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
+                    (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
                       (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) (nth 5 acc) ucs
-                            edges rets bpm pns (put (nth 11 acc) bname t)))))
+                            edges rets bpm pns (put (nth 11 acc) bname t) hmut))))
                  (t 'fail))))
             ((and (equal top "tailcall") (pairp targs))
              (let* ((cnm (xa-ffi-cstr-op-sym (car targs)))
@@ -2096,10 +2131,10 @@
                     (cargs (cdr targs)))
                (if (or (null hit) (not (fx= (xa-list-len cargs) (xa-list-len (xa-air-fn-params (car hit))))))
                  'fail
-                 (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx
+                 (xa-ffi-cstr-scan-blks blks (fx+ b 1) nb entry fn-lbl-map idx raw-ok-p mut-ok-p
                    (list (nth 0 bst) (nth 1 bst) (nth 2 bst) (nth 3 bst) (nth 4 bst) lbs
                          (cons (list clbl cargs nil t) ucs) edges
-                         (cons (list 'fn-ret clbl) rets) bpm pns bblks)))))
+                         (cons (list 'fn-ret clbl) rets) bpm pns bblks hmut)))))
             (t 'fail)))))))
 
 ;; Seed parameter rules for boolean mask `mask` (`t` adds `(param-name)` to `rules`).
@@ -2246,14 +2281,14 @@
     (let ((v (xa-ffi-cstr-op-var (car args))))
       (xa-ffi-cstr-args-mask (cdr args) m (cons (and (not (null v)) (not (null (get m v)))) acc)))))
 
-;; Build initial `(list bs-mask str-mask fix-mask)` for root export `params`.
+;; Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed).
 (def- xa-ffi-cstr-root-masks (params bacc facc)
   (if (null params)
     (let ((bm (reverse bacc)))
       (list bm bm (reverse facc)))
     (let ((fty (xa-be-x64-param-fty (car params))))
       (xa-ffi-cstr-root-masks (cdr params)
-        (cons (equal fty "c-str") bacc)
+        (cons (or (equal fty "c-str") (equal fty "c-bytes")) bacc)
         (cons (xa-be-x64-leaf-int-fty-p fty) facc)))))
 
 ;; Merge two boolean masks componentwise: logical OR when `or-p` is true, logical AND otherwise.
@@ -2263,8 +2298,8 @@
     (xa-ffi-cstr-merge-mask (cdr a) (cdr b) or-p
       (cons (if or-p (or (car a) (car b)) (and (car a) (car b))) acc))))
 
-;; Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`.
-(def- xa-ffi-cstr-verify-one (fn bs-mask str-mask fix-mask fn-lbl-map idx)
+;; Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc has-mut)` or `'fail`.
+(def- xa-ffi-cstr-verify-one (fn bs-mask str-mask fix-mask fn-lbl-map idx raw-ok-p mut-ok-p)
   (let* ((fps (xa-air-fn-params fn))
          (rets (xa-air-fn-rets fn))
          (blks (xa-air-fn-blocks fn))
@@ -2277,12 +2312,12 @@
                      (not (fx= (xa-list-len fps) (xa-list-len bs-mask)))
                      (not (equal (xa-be-x64-leaf-names (xa-air-blk-params b0) nil) (xa-be-x64-leaf-names fps nil))))
                'fail
-               (xa-ffi-cstr-scan-blks blks 0 nb (xa-air-blk-name b0) fn-lbl-map idx
+               (xa-ffi-cstr-scan-blks blks 0 nb (xa-air-blk-name b0) fn-lbl-map idx raw-ok-p mut-ok-p
                  (list defs0
                        (xa-ffi-cstr-mask-rules fps fix-mask nil)
                        (xa-ffi-cstr-mask-rules fps str-mask nil)
                        (xa-ffi-cstr-mask-rules fps bs-mask nil)
-                       nil nil nil nil nil (map) nil (map)))))
+                       nil nil nil nil nil (map) nil (map) nil))))
          (srcs (if (eq st 'fail) 'fail (xa-be-x64-leaf-edge-srcs (nth 7 st) (nth 9 st) (map))))
          (fr (if (eq srcs 'fail) nil (xa-be-x64-leaf-bparam-rules (nth 10 st) srcs (nth 1 st))))
          (sr (if (eq srcs 'fail) nil (xa-be-x64-leaf-bparam-rules (nth 10 st) srcs (nth 2 st))))
@@ -2301,7 +2336,7 @@
              (p2 (xa-ffi-cstr-blks-bs-bits blks 0 nb bblks bsm (car p1) (cdr p1))))
         (if (not (xa-ffi-cstr-check-blks-uses blks 0 nb bblks bsm (car p2) (cdr p2)))
           'fail
-          (list fr (nth 8 st) (nth 4 st) (nth 6 st) bsm sm fm-local))))))
+          (list fr (nth 8 st) (nth 4 st) (nth 6 st) bsm sm fm-local (nth 12 st)))))))
 
 ;; Enqueue call-site targets from `ucalls` onto `wl`, merging `(bs-mask str-mask fix-mask)` when a callee is revisited.
 (def- xa-ffi-cstr-enq-calls (ucalls bsm sm fm-loc masks wl order)
@@ -2408,36 +2443,48 @@
     ((xa-ffi-cstr-u-acyclic-p (car order) (get cg (car order)) cg) (xa-ffi-cstr-cg-acyclic-p (cdr order) cg))
     (t nil)))
 
-;; Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil.
-(def- xa-ffi-cstr-verify-closure-wl (wl fn-lbl-map idx masks summaries order has-lit cg fuel)
+;; Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg has-mut)` or nil.
+(def- xa-ffi-cstr-verify-closure-wl (wl fn-lbl-map idx masks summaries order has-lit cg raw-ok-p mut-ok-p has-mut fuel)
   (cond
-    ((null wl) (list (reverse order) summaries has-lit cg))
+    ((null wl) (list (reverse order) summaries has-lit cg has-mut))
     ((or (fx<= fuel 0) (fx> (xa-list-len order) 16)) nil)
     (t
      (let* ((lbl (car wl))
             (hit (get idx lbl))
             (ms (get masks lbl))
             (res (if (null hit) 'fail
-                   (xa-ffi-cstr-verify-one (car hit) (nth 0 ms) (nth 1 ms) (nth 2 ms) fn-lbl-map idx))))
+                   (xa-ffi-cstr-verify-one (car hit) (nth 0 ms) (nth 1 ms) (nth 2 ms) fn-lbl-map idx raw-ok-p mut-ok-p))))
        (if (eq res 'fail)
          nil
          (let* ((enq (xa-ffi-cstr-enq-calls (nth 3 res) (nth 4 res) (nth 5 res) (nth 6 res) masks (cdr wl) order))
-                (lit1 (or has-lit (nth 2 res))))
+                (lit1 (or has-lit (nth 2 res)))
+                (mut1 (or has-mut (nth 7 res))))
            (xa-ffi-cstr-verify-closure-wl (nth 1 enq) fn-lbl-map idx (nth 0 enq)
-             (put summaries lbl (list (nth 0 res) (nth 1 res))) (nth 2 enq) lit1 (put cg lbl (nth 3 res)) (fx- fuel 1))))))))
+             (put summaries lbl (list (nth 0 res) (nth 1 res))) (nth 2 enq) lit1 (put cg lbl (nth 3 res))
+             raw-ok-p nil mut1 (fx- fuel 1))))))))
+
+;; Report whether `ret-ty` never bails on return conversion (required for mutating FFI helpers like `ffi-memcpy`).
+(def- xa-ffi-cstr-ret-nobail-p (ret-ty)
+  (or (equal ret-ty "void") (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "bool")))
 
 ;; Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil.
 (def xa-ffi-cstr-air-closure-ok (flbl params ret-ty fn-lbl-map idx)
   (let* ((rm (xa-ffi-cstr-root-masks params nil nil))
-         (r (xa-ffi-cstr-verify-closure-wl (list flbl) fn-lbl-map idx (put (map) flbl rm) (map) (list flbl) nil (map) 64)))
+         (has-bor (xa-be-x64-leaf-in-p t (nth 0 rm)))
+         (raw-ok-p (not has-bor))
+         (mut-ok-p (and raw-ok-p (xa-ffi-cstr-ret-nobail-p ret-ty)))
+         (r (xa-ffi-cstr-verify-closure-wl (list flbl) fn-lbl-map idx (put (map) flbl rm) (map) (list flbl) nil (map)
+              raw-ok-p mut-ok-p nil 64)))
     (if (null r)
       nil
       (let* ((order (nth 0 r))
              (sums (nth 1 r))
              (has-lit (nth 2 r))
              (cg (nth 3 r))
+             (has-mut (nth 4 r))
              (rcalled (xa-ffi-cstr-cg-reaches-p (xa-ffi-cstr-uc-lbls (get cg flbl) nil) flbl cg (map))))
         (cond
+          ((and has-mut (or (not (fx= (xa-list-len order) 1)) rcalled)) nil)
           ((not (xa-ffi-cstr-cg-acyclic-p order cg)) nil)
           ((not (xa-ffi-cstr-ret-fix-p ret-ty)) (list order has-lit rcalled))
           (t
